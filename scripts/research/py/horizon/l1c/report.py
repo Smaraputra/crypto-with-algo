@@ -501,6 +501,24 @@ def run_all(store: Store, market_ids: Sequence[int] | None = None) -> dict:
             top_ids = {id(r) for r in top_rows}
             without_top10_abs = _row_stats([r for r in ok_rows if id(r) not in top_ids])
 
+        flagged_days: list[str] | None = None
+        without_flagged_days: dict | None = None
+        if judged:
+            day_fn = getattr(store, "liq_day_inconsistency", None)
+            if day_fn is not None:
+                flagged_days = sorted(
+                    date_str
+                    for date_str, (n_inconsistent, n_rows) in day_fn().items()
+                    if n_rows > 0 and n_inconsistent / n_rows > lock.DAY_INCONSISTENT_FLAG
+                )
+                flagged_nums = {
+                    int(dt.datetime.fromisoformat(d).replace(tzinfo=dt.UTC).timestamp() * 1000) // lock.DAY_MS
+                    for d in flagged_days
+                }
+                kept = [r for r in ok_rows if r["day"] not in flagged_nums]
+                without_flagged_days = _row_stats(kept)
+                without_flagged_days["n_events_removed"] = len(ok_rows) - len(kept)
+
         judgement_dict = {
             "mean": mean_val,
             "boot_bound": boot_bound,
@@ -546,6 +564,8 @@ def run_all(store: Store, market_ids: Sequence[int] | None = None) -> dict:
             "account_run": account_run,
             "split_2026_07_10": split_2026_07_10,
             "without_top10_abs": without_top10_abs,
+            "flagged_days": flagged_days,
+            "without_flagged_days": without_flagged_days,
         }
 
         trials_dict[trial_id] = {

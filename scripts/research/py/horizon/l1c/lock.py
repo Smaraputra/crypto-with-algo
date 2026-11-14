@@ -66,24 +66,28 @@ real data carry no synthetic flag). The commands panel, register-check and event
    counts rows_side_inconsistent per day and rows_side_unchecked for null values). The run stops if, over the whole
    span, rows_side_inconsistent exceeds MAX_INCONSISTENT_SHARE = 0.1% of the liquidation rows. It reports the
    inconsistent and unchecked counts and the days that have any. Inconsistent rows stay in the volume on the taker
-   side. (iii) The Lighter hourly funding files (lighter/fetch_funding.py output: timestamp in unix seconds,
-   rate_long_pays as a fraction per hour) with their manifest. Store.check_funding stops the run before any return
-   unless every study market has a manifest line that is either status "empty" or status "ok" with ends_checked true
-   and either ended_early true (the market ended) or a last stamp within 2 hours of the span end. (iv) markets.json
-   for the market type and symbol. FOLD_FIRST_DATE is 2025-01-17 and HARD_LAST_DATE is 2026-10-31: nothing dated
-   2026-11-01 or later is ever read, with no override. Every fold and pass day in the span must have a manifest line
-   of the expected version with a matching file sha256, else the run stops. The command panel rewrites the fold into
-   one file per market (the columns above, the span only, a derived copy with no new information) and checks the price
-   scale of the perp markets listed in markets.json (the markets the study reads): any jump between consecutive
-   printed minutes of a market with |ln(last_px ratio)| above ln 5 is listed, and the run stops on any listed jump not
-   named in the tuple KNOWN_SCALE_JUMPS. The panel of this span (653 days, 475 markets, 65,174,352 rows) listed 1,426
-   jumps: 1,425 in markets that are not perp markets of markets.json (spot markets and about 220 market ids from 1000
-   up that markets.json does not list), which the study never reads, so the check skips them, and one in the perp
-   market 80 (MYX), a raw price break (785 before a 16-day gap, 37,910 after, 2026-10-08 10:50 UTC) that no hold or
-   control window can span, which is named in the tuple before any return is computed. Before the owner signs, the
-   lead runs the liquidation pass of the slice (liquidation volumes and counts, no price), the panel (it reads slice
-   prices only to list jumps above 5x) and a return-free event count. The earlier lighter-l1 confirm preflight had
-   recorded no scale break and no real move for the slice on its markets.
+   side. The slice alone is worse than the history: of its 153,739 liquidation rows 746 (0.49%) are inconsistent, on
+   16 days with at least 10 and up to 116 of 2,002 rows on 2026-10-14 (5.8%), while the whole span has 943 of
+   1,332,789 (0.071%). The limit is applied to the whole span as written and is not tightened after seeing this; rule
+   7 reports the judged trial without the flagged days. (iii) The Lighter hourly funding files
+   (lighter/fetch_funding.py output: timestamp in unix seconds, rate_long_pays as a fraction per hour) with their
+   manifest. Store.check_funding stops the run before any return unless every study market has a manifest line that is
+   either status "empty" or status "ok" with ends_checked true and either ended_early true (the market ended) or a
+   last stamp within 2 hours of the span end. (iv) markets.json for the market type and symbol. FOLD_FIRST_DATE is
+   2025-01-17 and HARD_LAST_DATE is 2026-10-31: nothing dated 2026-11-01 or later is ever read, with no override.
+   Every fold and pass day in the span must have a manifest line of the expected version with a matching file sha256,
+   else the run stops. The command panel rewrites the fold into one file per market (the columns above, the span only,
+   a derived copy with no new information) and checks the price scale of the perp markets listed in markets.json (the
+   markets the study reads): any jump between consecutive printed minutes of a market with |ln(last_px ratio)| above
+   ln 5 is listed, and the run stops on any listed jump not named in the tuple KNOWN_SCALE_JUMPS. The panel of this
+   span (653 days, 475 markets, 65,174,352 rows) listed 1,426 jumps: 1,425 in markets that are not perp markets of
+   markets.json (spot markets and about 220 market ids from 1000 up that markets.json does not list), which the study
+   never reads, so the check skips them, and one in the perp market 80 (MYX), a raw price break (785 before a 16-day
+   gap, 37,910 after, 2026-10-08 10:50 UTC) that no hold or control window can span, which is named in the tuple
+   before any return is computed. Before the owner signs, the lead runs the liquidation pass of the slice (liquidation
+   volumes and counts, no price), the panel (it reads slice prices only to list jumps above 5x) and a return-free
+   event count. The earlier lighter-l1 confirm preflight had recorded no scale break and no real move for the slice on
+   its markets.
 
 2. BURSTS (events). Per market and per side separately, minutes with liquidation volume of that side are merged into a
    burst when two consecutive such minutes have starts at most BURST_GAP_MS = 300,000 ms apart. A burst has a start
@@ -166,7 +170,9 @@ real data carry no synthetic flag). The commands panel, register-check and event
    most 10 positions open at once, events taken in time order); and, for the judged trial, the cluster and event
    statistics of this rule (n, mean, median, sd, share positive, t) split at 2026-07-10 (the day Lighter removed its
    oracle caps) and without the ten largest events by absolute return (all removed when fewer than ten exist). The
-   horizon-l1 view without 2025-10-10 is kept and is empty on this slice.
+   horizon-l1 view without 2025-10-10 is kept and is empty on this slice. The judged trial is also reported without
+   the flagged days: days on which more than DAY_INCONSISTENT_FLAG = 2% of the day's liquidation rows are inconsistent
+   (the day is the UTC day of D), with the list of flagged days.
 
 8. MATCHED CONTROLS (the claim line, computed in this run, adds no trial). Exactly as in horizon-l1: for each event with
    an entry fill, controls are decision times D' of the same market in the 30 days before the event's t0, with D' + 120
@@ -279,6 +285,7 @@ PASS_MIN_BOUND = 0.00013
 MIN_CLUSTERS = 30
 MAX_EXCLUDED_SHARE = 0.10
 MAX_INCONSISTENT_SHARE = 0.001
+DAY_INCONSISTENT_FLAG = 0.02  # a day is flagged when more than this share of its liquidation rows is inconsistent
 
 __all__ = ["JUDGED_TRIALS", "LEDGER_ID", "PREDICTION", "SIDES", "TRIALS", "TRIAL_IDS"]
 

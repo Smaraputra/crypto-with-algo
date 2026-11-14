@@ -539,6 +539,15 @@ class Store:
             "liquidation_rows": liquidation_rows,
         }
 
+    def liq_day_inconsistency(self) -> dict[str, tuple[int, int]]:
+        """Per ISO date of the study span: (rows_side_inconsistent, liquidation_rows) from the liquidation manifest."""
+        out: dict[str, tuple[int, int]] = {}
+        for day in self._liq_days:
+            date_str = day.isoformat()
+            entry = self._liq_manifest_by_date.get(date_str, {})
+            out[date_str] = (int(entry.get("rows_side_inconsistent", 0)), int(entry.get("liquidation_rows", 0)))
+        return out
+
     def files_read(self) -> dict[str, str]:
         """Relative path to sha256 of every file opened so far."""
         return dict(self._files_read)

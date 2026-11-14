@@ -1415,3 +1415,26 @@ def test_scale_check_covers_only_perp_markets_of_markets_json(tmp_path: Path) ->
     assert [j[0] for j in res["scale_jumps"]] == [1]
     # the panel still carries every market of the fold, only the check is scoped
     assert sorted(res["markets"]) == ["1", "2", "3"]
+
+
+def test_liq_day_inconsistency_reads_each_day_of_the_span_from_the_manifest(tmp_path: Path) -> None:
+    """Per-day (inconsistent, liquidation rows) pairs come from each day's own manifest line, keys missing read 0.
+
+    Day 1 carries (1, 10,000), day 2 (3, 50) and day 3 has its counter keys removed from the manifest line. Catches
+    span totals instead of per-day pairs, days swapped or dropped from the dict, rows and inconsistent rows swapped,
+    and a missing key raising or reading as something other than 0.
+    """
+    dirs = _build_liq_world(tmp_path, [(1, 10_000), (3, 50), (0, 0)])
+    manifest_path = dirs[2] / "manifest.jsonl"
+    lines = [json.loads(line) for line in manifest_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    for line in lines:
+        if line["date"] == "2025-01-19":
+            for key in ("rows_side_inconsistent", "rows_side_unchecked", "liquidation_rows"):
+                del line[key]
+    write_manifest_lines(manifest_path, lines)
+    store = data_mod.Store(*dirs)
+    assert store.liq_day_inconsistency() == {
+        "2025-01-17": (1, 10_000),
+        "2025-01-18": (3, 50),
+        "2025-01-19": (0, 0),
+    }

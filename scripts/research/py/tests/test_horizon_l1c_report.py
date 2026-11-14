@@ -1378,3 +1378,83 @@ def test_real_span_constants_of_the_grid() -> None:
     assert lock.HARD_END_MS == 1_793_491_200_000
     assert lock.HARD_END_MS == int(dt.datetime(2026, 11, 1, 0, 0, tzinfo=dt.UTC).timestamp() * 1000)
     assert data_mod.GRID0_MS + data_mod.N_MIN * 60_000 == lock.HARD_END_MS
+
+
+class _DayStore(FakeStore):
+    """FakeStore that also serves the per-day liquidation inconsistency counters of the manifest."""
+
+    def __init__(self, base: FakeStore, days: dict[str, tuple[int, int]]) -> None:
+        super().__init__(base._market_data)
+        self._days = days
+
+    def liq_day_inconsistency(self) -> dict[str, tuple[int, int]]:
+        return dict(self._days)
+
+
+def test_report_without_flagged_days_on_the_35_event_world(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Rule 7: the judged trial is also read without days whose inconsistent share is above DAY_INCONSISTENT_FLAG.
+
+    35 S events, one per UTC day, day d (1 to 35, epoch day d) returns 0.01 * ((d - 1) % 5 + 1). Manifest counters per
+    ISO date (epoch day in brackets): 1970-01-02 [1] (3, 100) 3% flagged. 1970-01-03 [2] (2, 100) exactly 2% not
+    flagged. 1970-01-04 [3] (21, 1000) 2.1% flagged. 1970-01-05 [4] (0, 0) no rows, never flagged. 1970-01-06 [5]
+    (20, 1000) exactly 2% not flagged. 1970-02-20 [50] (5, 100) 5% flagged but holds no event. Flagged: days 1 and 3
+    and 50. Removed events: days 1 (0.01) and 3 (0.03), so 2 events. The 33 left: sum 1.05 - 0.04 = 1.01 over 33.
+    Catches a flag at or above the limit instead of strictly above, a day with 0 rows flagged, flagged days limited to
+    days with events, an off-by-one UTC day (event removed on the wrong day), a missing removal count and a flagged
+    list that is not sorted or not of the whole span. The other judged views are untouched by the removal.
+    """
+    _patch_35_world(monkeypatch)
+    returns = {d: 0.01 * ((d - 1) % 5 + 1) for d in range(1, 36)}
+    days = {
+        "1970-02-20": (5, 100),
+        "1970-01-06": (20, 1000),
+        "1970-01-05": (0, 0),
+        "1970-01-04": (21, 1000),
+        "1970-01-03": (2, 100),
+        "1970-01-02": (3, 100),
+    }
+    _, base = make_35_event_world(exit_prices=[101.0, 102.0, 103.0, 104.0, 105.0])
+    res = run_all(_DayStore(base, days))
+    d = res["trials"]["S-120"]["descriptive"]
+
+    assert d["flagged_days"] == ["1970-01-02", "1970-01-04", "1970-02-20"]
+    view = d["without_flagged_days"]
+    assert view["n_events_removed"] == 2
+    kept = [returns[day] for day in range(1, 36) if day not in (1, 3)]
+    assert len(kept) == 33
+    assert sum(kept) == pytest.approx(1.01)
+    assert view["n_events"] == 33
+    assert view["n_clusters"] == 33
+    assert view["cluster_mean"] == pytest.approx(1.01 / 33)
+    assert view["event_mean"] == pytest.approx(1.01 / 33)
+    _assert_describe(view["cluster_describe"], kept)
+    _assert_describe(view["event_describe"], kept)
+    # the judged result itself still reads all 35 days
+    assert res["trials"]["S-120"]["judgement"]["n_clusters"] == 35
+    assert res["trials"]["S-120"]["judgement"]["mean"] == pytest.approx(1.05 / 35)
+
+
+def test_report_flagged_day_views_are_none_without_the_method_or_for_unjudged_trials(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A store without liq_day_inconsistency gives None for both keys, and unjudged trials give None for both.
+
+    Catches a crash on stores lacking the method (the fakes), an empty list or empty view in place of None, and the
+    views being computed for the five trials that are not judged.
+    """
+    _patch_35_world(monkeypatch)
+    _, plain = make_35_event_world()
+    res_plain = run_all(plain)
+    d = res_plain["trials"]["S-120"]["descriptive"]
+    assert d["flagged_days"] is None
+    assert d["without_flagged_days"] is None
+
+    _, base = make_35_event_world()
+    res = run_all(_DayStore(base, {"1970-01-02": (3, 100)}))
+    assert res["trials"]["S-120"]["descriptive"]["flagged_days"] == ["1970-01-02"]
+    assert res["trials"]["S-120"]["descriptive"]["without_flagged_days"]["n_events_removed"] == 1
+    for trial_id in ("S-30", "S-60", "B-30", "B-60", "B-120"):
+        for store_res in (res_plain, res):
+            desc = store_res["trials"][trial_id]["descriptive"]
+            assert desc["flagged_days"] is None
+            assert desc["without_flagged_days"] is None
