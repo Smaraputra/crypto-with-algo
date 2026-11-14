@@ -124,6 +124,10 @@ def _build_panel(fold_dir: Path | str, out_dir: Path | str) -> dict[str, Any]:
     if not markets_path.is_file():
         raise PanelError(f"missing markets.json: {markets_path}")
     markets_sha256 = sha256_file(markets_path)
+    markets_doc = json.loads(markets_path.read_text(encoding="utf-8"))
+    market_rows = markets_doc.get("order_books", markets_doc) if isinstance(markets_doc, dict) else markets_doc
+    # The scale check protects the markets the study reads: perp markets listed in markets.json (rule 1)
+    perp_ids = {int(m["market_id"]) for m in market_rows if m.get("market_type") == "perp"}
 
     fold_manifest_by_date = read_manifest(fold_manifest_path)
 
@@ -219,6 +223,9 @@ def _build_panel(fold_dir: Path | str, out_dir: Path | str) -> dict[str, Any]:
             "rows": market_row_counts[m_id],
             "sha256": file_sha,
         }
+
+        if m_id not in perp_ids:
+            continue
 
         panel_tbl = pq.read_table(out_file, columns=["minute", "last_px"])
         all_min = panel_tbl["minute"].to_numpy(zero_copy_only=False)

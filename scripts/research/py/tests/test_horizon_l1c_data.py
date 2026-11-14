@@ -1380,3 +1380,38 @@ def test_check_funding_ended_early_and_empty_pass(tmp_path: Path) -> None:
         ],
     )
     store.check_funding()
+
+
+def test_scale_check_covers_only_perp_markets_of_markets_json(tmp_path: Path) -> None:
+    """A 10x jump is listed for a perp market but not for a spot market or a market absent from markets.json.
+
+    Catches a scale check that stops the run for markets the study never reads (the fold carries every market id).
+    """
+    fold_dir = tmp_path / "fold"
+    panel_dir = tmp_path / "panel"
+    make_markets_json(
+        fold_dir / "markets.json",
+        [
+            {"market_id": 1, "symbol": "BTC", "market_type": "perp"},
+            {"market_id": 2, "symbol": "UNI/USDC", "market_type": "spot"},
+        ],
+    )
+    jump_minute = D3_MS + 60_000
+    d1_rows = [{"market_id": m, "minute": D1_MS, "last_px": 1000} for m in (1, 2, 3)]
+    d2_rows = [{"market_id": 1, "minute": D2_MS, "last_px": None}]
+    d3_rows = [{"market_id": m, "minute": jump_minute, "last_px": 10000} for m in (1, 2, 3)]
+    _, sha1 = make_fold_day(fold_dir / "v1" / "date=2025-01-17.parquet", d1_rows)
+    _, sha2 = make_fold_day(fold_dir / "v1" / "date=2025-01-18.parquet", d2_rows)
+    _, sha3 = make_fold_day(fold_dir / "v1" / "date=2025-01-19.parquet", d3_rows)
+    write_manifest_lines(
+        fold_dir / "manifest.jsonl",
+        [
+            {"date": "2025-01-17", "fold_version": "v1", "output_sha256": sha1, "output_rows": 3},
+            {"date": "2025-01-18", "fold_version": "v1", "output_sha256": sha2, "output_rows": 1},
+            {"date": "2025-01-19", "fold_version": "v1", "output_sha256": sha3, "output_rows": 3},
+        ],
+    )
+    res = panel.build_panel(fold_dir, panel_dir)
+    assert [j[0] for j in res["scale_jumps"]] == [1]
+    # the panel still carries every market of the fold, only the check is scoped
+    assert sorted(res["markets"]) == ["1", "2", "3"]

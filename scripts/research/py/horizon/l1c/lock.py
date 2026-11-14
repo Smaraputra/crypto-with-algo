@@ -74,13 +74,16 @@ real data carry no synthetic flag). The commands panel, register-check and event
    2026-11-01 or later is ever read, with no override. Every fold and pass day in the span must have a manifest line
    of the expected version with a matching file sha256, else the run stops. The command panel rewrites the fold into
    one file per market (the columns above, the span only, a derived copy with no new information) and checks the price
-   scale: any jump between consecutive printed minutes of a market with |ln(last_px ratio)| above ln 5 is listed, and
-   the run stops on any listed jump not named in the tuple KNOWN_SCALE_JUMPS. The horizon-l1 panel listed nine jumps
-   in three spot markets that the study never reads (2052, 2054, 2055); the list for this span is fixed from the panel
-   output before any return is computed. Before the owner signs, the lead runs the liquidation pass of the slice
-   (liquidation volumes and counts, no price), the panel (it reads slice prices only to list jumps above 5x) and a
-   return-free event count. The earlier lighter-l1 confirm preflight had recorded no scale break and no real move for
-   the slice on its markets.
+   scale of the perp markets listed in markets.json (the markets the study reads): any jump between consecutive
+   printed minutes of a market with |ln(last_px ratio)| above ln 5 is listed, and the run stops on any listed jump not
+   named in the tuple KNOWN_SCALE_JUMPS. The panel of this span (653 days, 475 markets, 65,174,352 rows) listed 1,426
+   jumps: 1,425 in markets that are not perp markets of markets.json (spot markets and about 220 market ids from 1000
+   up that markets.json does not list), which the study never reads, so the check skips them, and one in the perp
+   market 80 (MYX), a raw price break (785 before a 16-day gap, 37,910 after, 2026-10-08 10:50 UTC) that no hold or
+   control window can span, which is named in the tuple before any return is computed. Before the owner signs, the
+   lead runs the liquidation pass of the slice (liquidation volumes and counts, no price), the panel (it reads slice
+   prices only to list jumps above 5x) and a return-free event count. The earlier lighter-l1 confirm preflight had
+   recorded no scale break and no real move for the slice on its markets.
 
 2. BURSTS (events). Per market and per side separately, minutes with liquidation volume of that side are merged into a
    burst when two consecutive such minutes have starts at most BURST_GAP_MS = 300,000 ms apart. A burst has a start
@@ -253,18 +256,10 @@ SP_MIN_PAIRS = 200
 ACTIVITY_WINDOW_MIN = 1_440
 ACTIVITY_MIN_ACTIVE_MIN = 360
 SCALE_JUMP_LN = 1.6094379124341003  # ln 5
-# (market_id, minute start in ms), fixed from the panel output of 2026-11-14: nine jumps, all in spot markets
-KNOWN_SCALE_JUMPS: tuple[tuple[int, int], ...] = (
-    (2052, 1_770_944_400_000),
-    (2052, 1_770_944_460_000),
-    (2052, 1_770_944_640_000),
-    (2054, 1_776_354_120_000),
-    (2054, 1_776_356_520_000),
-    (2055, 1_771_584_900_000),
-    (2055, 1_771_585_020_000),
-    (2055, 1_771_592_640_000),
-    (2055, 1_771_596_720_000),
-)
+# (market_id, minute start in ms), fixed from the panel output of 2026-11-14: the one jump in a perp market of
+# markets.json. Market 80 (MYX) printed raw price 785 on 2026-09-22 and 37,910 on 2026-10-08 10:50 UTC after 16
+# days with no print: a denomination break that no trade or control price window can span.
+KNOWN_SCALE_JUMPS: tuple[tuple[int, int], ...] = ((80, 1_791_456_600_000),)
 
 CONTROLS_PER_EVENT = 5
 CONTROLS_MIN = 3
