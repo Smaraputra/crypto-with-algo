@@ -120,6 +120,7 @@ def get_constants() -> dict[str, Any]:
         "EXIT_OFFSETS_MIN": list(lock.EXIT_OFFSETS_MIN),
         "EXIT_SEARCH_MIN": lock.EXIT_SEARCH_MIN,
         "FILL_DELAY_MS": lock.FILL_DELAY_MS,
+        "JUDGED_TRIALS": list(lock.JUDGED_TRIALS),
         "MAX_EXCLUDED_SHARE": lock.MAX_EXCLUDED_SHARE,
         "MIN_CLUSTERS": lock.MIN_CLUSTERS,
         "PASS_MIN_BOUND": lock.PASS_MIN_BOUND,
@@ -561,9 +562,13 @@ def run_pipeline(
         mean_val = j.get("mean", trial.get("mean"))
         bound_val = j.get("bound", trial.get("bound"))
         passed = j.get("passed", trial.get("passed", False))
+        judged = j.get("judged", trial.get("judged", tid in lock.JUDGED_TRIALS))
         mean_str = "None" if mean_val is None else f"{mean_val:+.4f}"
         bound_str = "None" if bound_val is None else f"{bound_val:+.4f}"
-        summary_lines.append(f"{tid} clusters={n_clusters} mean={mean_str} bound={bound_str} passed={passed}")
+        if judged:
+            summary_lines.append(f"{tid} clusters={n_clusters} mean={mean_str} bound={bound_str} passed={passed}")
+        else:
+            summary_lines.append(f"{tid} clusters={n_clusters} mean={mean_str} descriptive")
 
     return result_obj, summary_lines
 

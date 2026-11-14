@@ -61,6 +61,23 @@ def get_symbol_class(symbol: str) -> str:
         return "unclassified"
 
 
+SPLIT_MS = int(dt.datetime(2026, 7, 10, tzinfo=dt.UTC).timestamp() * 1000)  # Lighter removed its oracle caps
+
+
+def _row_stats(rows: Sequence[dict]) -> dict:
+    """n_events, n_clusters (distinct UTC days), cluster_mean and event_mean of ok rows (NaN when empty)."""
+    days: dict[int, list[float]] = defaultdict(list)
+    for r in rows:
+        days[r["day"]].append(r["ret"])
+    clusters = [float(np.mean(v)) for v in days.values()]
+    return {
+        "n_events": len(rows),
+        "n_clusters": len(clusters),
+        "cluster_mean": float(np.mean(clusters)) if clusters else float("nan"),
+        "event_mean": float(np.mean([r["ret"] for r in rows])) if rows else float("nan"),
+    }
+
+
 def simulate_account(events: Sequence[dict], max_positions: int = 10, trade_usd: float = 10.0) -> dict:
     """Simulate account-following execution with a position cap."""
     if not events:
@@ -273,6 +290,7 @@ def run_all(store: Store, market_ids: Sequence[int] | None = None) -> dict:
         if hasattr(store, "_market_cache") and isinstance(store._market_cache, dict):
             store._market_cache.clear()
 
+    # drawn only for judged trials, in TRIAL_IDS order, so S-120 draws first and alone
     judgement_rng = np.random.default_rng(lock.BOOT_SEED)
     claim_rng = np.random.default_rng(lock.BOOT_SEED + 1)
     trials_dict: dict[str, dict] = {}
@@ -290,26 +308,36 @@ def run_all(store: Store, market_ids: Sequence[int] | None = None) -> dict:
         n_clusters = len(cluster_values)
         mean_val = float(np.mean(cluster_values)) if n_clusters > 0 else float("nan")
 
-        boot_bound = bootstrap_bound(
-            cluster_values,
-            judgement_rng,
-            resamples=lock.BOOT_RESAMPLES,
-            alpha=lock.TRIAL_ALPHA,
-        )
-        tb = t_bound(cluster_values, alpha=lock.TRIAL_ALPHA)
-        bound_val = float("nan") if (math.isnan(boot_bound) or math.isnan(tb)) else float(min(boot_bound, tb))
-
-        clause_a = bool(not math.isnan(mean_val) and mean_val >= lock.PASS_MIN_MEAN)
-        clause_b = bool(not math.isnan(bound_val) and bound_val > lock.PASS_MIN_BOUND)
-        clause_c = bool(n_clusters >= lock.MIN_CLUSTERS)
-
+        judged = trial_id in lock.JUDGED_TRIALS
         n_side_elig = side_eligible[side]
         if n_side_elig == 0:
             excluded_share = float("nan")
         else:
             excluded_share = float(side_no_entry_fill[side] / n_side_elig)
-        clause_d = bool(not math.isnan(excluded_share) and excluded_share <= lock.MAX_EXCLUDED_SHARE)
-        passed = bool(clause_a and clause_b and clause_c and clause_d)
+
+        boot_bound = float("nan")
+        tb = float("nan")
+        bound_val = float("nan")
+        clause_a: bool | None = None
+        clause_b: bool | None = None
+        clause_c: bool | None = None
+        clause_d: bool | None = None
+        passed = False
+        if judged:
+            boot_bound = bootstrap_bound(
+                cluster_values,
+                judgement_rng,
+                resamples=lock.BOOT_RESAMPLES,
+                alpha=lock.TRIAL_ALPHA,
+            )
+            tb = t_bound(cluster_values, alpha=lock.TRIAL_ALPHA)
+            bound_val = float("nan") if (math.isnan(boot_bound) or math.isnan(tb)) else float(min(boot_bound, tb))
+
+            clause_a = bool(not math.isnan(mean_val) and mean_val >= lock.PASS_MIN_MEAN)
+            clause_b = bool(not math.isnan(bound_val) and bound_val > lock.PASS_MIN_BOUND)
+            clause_c = bool(n_clusters >= lock.MIN_CLUSTERS)
+            clause_d = bool(not math.isnan(excluded_share) and excluded_share <= lock.MAX_EXCLUDED_SHARE)
+            passed = bool(clause_a and clause_b and clause_c and clause_d)
 
         claim_rows = [r for r in ok_rows if math.isfinite(r["excess"])]
         claim_day_groups = defaultdict(list)
@@ -461,6 +489,16 @@ def run_all(store: Store, market_ids: Sequence[int] | None = None) -> dict:
 
         account_run = simulate_account(ok_rows, max_positions=10, trade_usd=10.0)
 
+        split_2026_07_10: dict | None = None
+        without_top10_abs: dict | None = None
+        if judged:
+            before_rows = [r for r in ok_rows if r["d_ms"] < SPLIT_MS]
+            after_rows = [r for r in ok_rows if r["d_ms"] >= SPLIT_MS]
+            split_2026_07_10 = {"before": _row_stats(before_rows), "after": _row_stats(after_rows)}
+            top_rows = sorted(ok_rows, key=lambda r: abs(r["ret"]), reverse=True)[:10]
+            top_ids = {id(r) for r in top_rows}
+            without_top10_abs = _row_stats([r for r in ok_rows if id(r) not in top_ids])
+
         judgement_dict = {
             "mean": mean_val,
             "boot_bound": boot_bound,
@@ -473,6 +511,7 @@ def run_all(store: Store, market_ids: Sequence[int] | None = None) -> dict:
             "clause_c": clause_c,
             "clause_d": clause_d,
             "passed": passed,
+            "judged": judged,
         }
 
         claim_dict = {
@@ -503,6 +542,8 @@ def run_all(store: Store, market_ids: Sequence[int] | None = None) -> dict:
             "funding_sum": funding_sum,
             "entry_offset_profile": profile_dict,
             "account_run": account_run,
+            "split_2026_07_10": split_2026_07_10,
+            "without_top10_abs": without_top10_abs,
         }
 
         trials_dict[trial_id] = {
@@ -513,6 +554,7 @@ def run_all(store: Store, market_ids: Sequence[int] | None = None) -> dict:
             "claim": claim_dict,
             "descriptive": descriptive_dict,
             "passed": passed,
+            "judged": judged,
             "counts": counts_dict,
             "claim_mean": claim_mean,
             "claim_bound": claim_bound,
