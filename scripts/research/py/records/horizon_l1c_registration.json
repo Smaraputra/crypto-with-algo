@@ -1,0 +1,20 @@
+{
+ "fold_manifest_sha256": "f95f46b0d73ccbef2c4a6a48adb125a180dadf321f13ac4b73f27b707f2f9924",
+ "fold_trades_sha256": "5c26b9ac2eaf5d8462c32353c760480fc1b88350c5fb97162faf192d4e7461e4",
+ "funding_files_sha256": "5df11a483b359d07116e2cea34632d3c7dd018bd420eba57e4a24bd733856c68",
+ "funding_manifest_sha256": "9c82197a15a2775f7035b822571e8fe0eb7e11619724e3b2e6b645b0359cae4b",
+ "ledger_id": "horizon-l1c",
+ "lighter_lock_sha256": "9e2d9176442d05a1596d6f661286be3f2a90d95ed23987c5b72ce9a2b41a8e87",
+ "liq_manifest_sha256": "c2be2e949924be234bed6dc015472aa8e7285ffabbf765ac4b9f3108f0376c21",
+ "lock_digest": "44f8804f6b53a826b6b2bf95c3676f9ad93b0fcddfb17aecd3f3a30055ac6dcd",
+ "markets_sha256": "554d7a4d357a9d030734f1925d95857d95ced4604a8a331ade10e5f405fb1faa",
+ "owner_signature": {
+  "code_commit": "925d20980c6d4044290077f4b7aaadf387e4c315",
+  "date": "2026-11-14",
+  "how": "answered 'Sign as written' to the signature question in the Claude Code chat (2026-11-14), after the plain-language summary of the lock",
+  "lock_digest": "44f8804f6b53a826b6b2bf95c3676f9ad93b0fcddfb17aecd3f3a30055ac6dcd",
+  "prediction": "see PREDICTION in lock.py (a digest-covered constant), registered before any return of the slice"
+ },
+ "panel_manifest_sha256": "0359fb04da6eba544ce6800ba0a1ff67712f4cf255ccc34b6b154445411263d2",
+ "registered_utc": "2026-11-14T15:17:10Z"
+}
