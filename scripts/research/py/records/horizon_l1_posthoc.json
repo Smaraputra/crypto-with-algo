@@ -1,0 +1,386 @@
+{
+ "B-120": {
+  "2025_02_to_2025_09": {
+   "clusters": 149,
+   "events": 494,
+   "mean_bps": 20.8,
+   "median_cluster_bps": 14.8,
+   "sd_cluster_bps": 105.4,
+   "share_pos": 0.57,
+   "tbound_bps": -0.1
+  },
+  "2025_11_to_2026_06": {
+   "clusters": 159,
+   "events": 444,
+   "mean_bps": 10.7,
+   "median_cluster_bps": 5.4,
+   "sd_cluster_bps": 121.0,
+   "share_pos": 0.553,
+   "tbound_bps": -12.5
+  },
+  "2026_01_to_2026_06": {
+   "clusters": 108,
+   "events": 272,
+   "mean_bps": 9.4,
+   "median_cluster_bps": 3.0,
+   "sd_cluster_bps": 125.4,
+   "share_pos": 0.519,
+   "tbound_bps": -19.9
+  },
+  "all": {
+   "clusters": 338,
+   "events": 1153,
+   "mean_bps": 14.3,
+   "median_cluster_bps": 6.7,
+   "sd_cluster_bps": 110.1,
+   "share_pos": 0.547,
+   "tbound_bps": -0.1
+  },
+  "eth_btc_only": {
+   "clusters": 311,
+   "events": 776,
+   "mean_bps": 3.4,
+   "median_cluster_bps": 6.5,
+   "sd_cluster_bps": 86.5,
+   "share_pos": 0.559,
+   "tbound_bps": -8.4
+  },
+  "without_2025_10_10": {
+   "clusters": 337,
+   "events": 1142,
+   "mean_bps": 13.7,
+   "median_cluster_bps": 6.5,
+   "sd_cluster_bps": 109.7,
+   "share_pos": 0.546,
+   "tbound_bps": -0.6
+  },
+  "without_eth_btc": {
+   "clusters": 172,
+   "events": 377,
+   "mean_bps": 21.9,
+   "median_cluster_bps": 5.7,
+   "sd_cluster_bps": 344.8,
+   "share_pos": 0.529,
+   "tbound_bps": -41.7
+  },
+  "without_oct_2025": {
+   "clusters": 308,
+   "events": 938,
+   "mean_bps": 15.6,
+   "median_cluster_bps": 7.4,
+   "sd_cluster_bps": 113.6,
+   "share_pos": 0.562,
+   "tbound_bps": 0.0
+  }
+ },
+ "S-120": {
+  "2025_02_to_2025_09": {
+   "clusters": 174,
+   "events": 748,
+   "mean_bps": 23.3,
+   "median_cluster_bps": 22.7,
+   "sd_cluster_bps": 102.4,
+   "share_pos": 0.638,
+   "tbound_bps": 4.5
+  },
+  "2025_11_to_2026_06": {
+   "clusters": 195,
+   "events": 834,
+   "mean_bps": 11.5,
+   "median_cluster_bps": 13.4,
+   "sd_cluster_bps": 142.7,
+   "share_pos": 0.585,
+   "tbound_bps": -13.2
+  },
+  "2026_01_to_2026_06": {
+   "clusters": 138,
+   "events": 486,
+   "mean_bps": 7.8,
+   "median_cluster_bps": 14.8,
+   "sd_cluster_bps": 158.6,
+   "share_pos": 0.587,
+   "tbound_bps": -25.0
+  },
+  "all": {
+   "clusters": 398,
+   "events": 1895,
+   "mean_bps": 19.6,
+   "median_cluster_bps": 15.4,
+   "sd_cluster_bps": 133.0,
+   "share_pos": 0.603,
+   "tbound_bps": 3.6
+  },
+  "eth_btc_only": {
+   "clusters": 354,
+   "events": 1063,
+   "mean_bps": 12.5,
+   "median_cluster_bps": 12.4,
+   "sd_cluster_bps": 82.8,
+   "share_pos": 0.573,
+   "tbound_bps": 1.9
+  },
+  "leave_one_month_out": {
+   "2025-02": {
+    "clusters": 395,
+    "events": 1891,
+    "mean_bps": 21.2,
+    "median_cluster_bps": 15.8,
+    "sd_cluster_bps": 131.8,
+    "share_pos": 0.608,
+    "tbound_bps": 5.2
+   },
+   "2025-03": {
+    "clusters": 382,
+    "events": 1872,
+    "mean_bps": 19.1,
+    "median_cluster_bps": 14.7,
+    "sd_cluster_bps": 128.0,
+    "share_pos": 0.602,
+    "tbound_bps": 3.3
+   },
+   "2025-04": {
+    "clusters": 378,
+    "events": 1853,
+    "mean_bps": 19.0,
+    "median_cluster_bps": 14.5,
+    "sd_cluster_bps": 134.9,
+    "share_pos": 0.593,
+    "tbound_bps": 2.3
+   },
+   "2025-05": {
+    "clusters": 373,
+    "events": 1821,
+    "mean_bps": 19.0,
+    "median_cluster_bps": 14.6,
+    "sd_cluster_bps": 136.4,
+    "share_pos": 0.595,
+    "tbound_bps": 2.1
+   },
+   "2025-06": {
+    "clusters": 373,
+    "events": 1793,
+    "mean_bps": 19.8,
+    "median_cluster_bps": 16.2,
+    "sd_cluster_bps": 135.6,
+    "share_pos": 0.606,
+    "tbound_bps": 3.0
+   },
+   "2025-07": {
+    "clusters": 369,
+    "events": 1766,
+    "mean_bps": 20.5,
+    "median_cluster_bps": 17.6,
+    "sd_cluster_bps": 137.1,
+    "share_pos": 0.607,
+    "tbound_bps": 3.4
+   },
+   "2025-08": {
+    "clusters": 369,
+    "events": 1730,
+    "mean_bps": 18.4,
+    "median_cluster_bps": 14.7,
+    "sd_cluster_bps": 136.4,
+    "share_pos": 0.599,
+    "tbound_bps": 1.3
+   },
+   "2025-09": {
+    "clusters": 371,
+    "events": 1686,
+    "mean_bps": 17.9,
+    "median_cluster_bps": 14.3,
+    "sd_cluster_bps": 136.3,
+    "share_pos": 0.598,
+    "tbound_bps": 0.9
+   },
+   "2025-10": {
+    "clusters": 369,
+    "events": 1582,
+    "mean_bps": 17.0,
+    "median_cluster_bps": 16.2,
+    "sd_cluster_bps": 125.3,
+    "share_pos": 0.61,
+    "tbound_bps": 1.3
+   },
+   "2025-11": {
+    "clusters": 369,
+    "events": 1679,
+    "mean_bps": 19.5,
+    "median_cluster_bps": 15.2,
+    "sd_cluster_bps": 136.1,
+    "share_pos": 0.604,
+    "tbound_bps": 2.5
+   },
+   "2025-12": {
+    "clusters": 370,
+    "events": 1763,
+    "mean_bps": 19.5,
+    "median_cluster_bps": 16.3,
+    "sd_cluster_bps": 135.0,
+    "share_pos": 0.605,
+    "tbound_bps": 2.7
+   },
+   "2026-01": {
+    "clusters": 371,
+    "events": 1743,
+    "mean_bps": 19.9,
+    "median_cluster_bps": 15.2,
+    "sd_cluster_bps": 135.4,
+    "share_pos": 0.604,
+    "tbound_bps": 3.0
+   },
+   "2026-02": {
+    "clusters": 375,
+    "events": 1798,
+    "mean_bps": 22.0,
+    "median_cluster_bps": 15.5,
+    "sd_cluster_bps": 117.7,
+    "share_pos": 0.608,
+    "tbound_bps": 7.3
+   },
+   "2026-03": {
+    "clusters": 379,
+    "events": 1851,
+    "mean_bps": 19.3,
+    "median_cluster_bps": 15.2,
+    "sd_cluster_bps": 129.7,
+    "share_pos": 0.602,
+    "tbound_bps": 3.3
+   },
+   "2026-04": {
+    "clusters": 377,
+    "events": 1851,
+    "mean_bps": 21.5,
+    "median_cluster_bps": 16.3,
+    "sd_cluster_bps": 134.1,
+    "share_pos": 0.613,
+    "tbound_bps": 4.9
+   },
+   "2026-05": {
+    "clusters": 373,
+    "events": 1839,
+    "mean_bps": 21.0,
+    "median_cluster_bps": 15.8,
+    "sd_cluster_bps": 135.1,
+    "share_pos": 0.603,
+    "tbound_bps": 4.2
+   },
+   "2026-06": {
+    "clusters": 375,
+    "events": 1802,
+    "mean_bps": 18.3,
+    "median_cluster_bps": 14.4,
+    "sd_cluster_bps": 134.5,
+    "share_pos": 0.595,
+    "tbound_bps": 1.5
+   }
+  },
+  "top10_share_of_event_return": 0.793,
+  "top1pct_share_of_event_return": 0.916,
+  "without_2025_10_10": {
+   "clusters": 397,
+   "events": 1855,
+   "mean_bps": 16.9,
+   "median_cluster_bps": 15.2,
+   "sd_cluster_bps": 121.9,
+   "share_pos": 0.602,
+   "tbound_bps": 2.2
+  },
+  "without_eth_btc": {
+   "clusters": 263,
+   "events": 832,
+   "mean_bps": 30.5,
+   "median_cluster_bps": 16.9,
+   "sd_cluster_bps": 211.4,
+   "share_pos": 0.555,
+   "tbound_bps": -0.9
+  },
+  "without_oct_2025": {
+   "clusters": 369,
+   "events": 1582,
+   "mean_bps": 17.0,
+   "median_cluster_bps": 16.2,
+   "sd_cluster_bps": 125.3,
+   "share_pos": 0.61,
+   "tbound_bps": 1.3
+  }
+ },
+ "S-60": {
+  "2025_02_to_2025_09": {
+   "clusters": 174,
+   "events": 748,
+   "mean_bps": 9.8,
+   "median_cluster_bps": 12.1,
+   "sd_cluster_bps": 83.9,
+   "share_pos": 0.569,
+   "tbound_bps": -5.6
+  },
+  "2025_11_to_2026_06": {
+   "clusters": 195,
+   "events": 834,
+   "mean_bps": 8.6,
+   "median_cluster_bps": 11.6,
+   "sd_cluster_bps": 99.1,
+   "share_pos": 0.585,
+   "tbound_bps": -8.6
+  },
+  "2026_01_to_2026_06": {
+   "clusters": 138,
+   "events": 486,
+   "mean_bps": 7.1,
+   "median_cluster_bps": 11.9,
+   "sd_cluster_bps": 112.6,
+   "share_pos": 0.572,
+   "tbound_bps": -16.1
+  },
+  "all": {
+   "clusters": 398,
+   "events": 1895,
+   "mean_bps": 11.4,
+   "median_cluster_bps": 11.2,
+   "sd_cluster_bps": 101.0,
+   "share_pos": 0.573,
+   "tbound_bps": -0.8
+  },
+  "eth_btc_only": {
+   "clusters": 354,
+   "events": 1063,
+   "mean_bps": 6.3,
+   "median_cluster_bps": 4.1,
+   "sd_cluster_bps": 61.1,
+   "share_pos": 0.542,
+   "tbound_bps": -1.6
+  },
+  "without_2025_10_10": {
+   "clusters": 397,
+   "events": 1855,
+   "mean_bps": 9.1,
+   "median_cluster_bps": 11.1,
+   "sd_cluster_bps": 89.9,
+   "share_pos": 0.572,
+   "tbound_bps": -1.8
+  },
+  "without_eth_btc": {
+   "clusters": 263,
+   "events": 832,
+   "mean_bps": 16.8,
+   "median_cluster_bps": 9.2,
+   "sd_cluster_bps": 167.2,
+   "share_pos": 0.567,
+   "tbound_bps": -8.0
+  },
+  "without_oct_2025": {
+   "clusters": 369,
+   "events": 1582,
+   "mean_bps": 9.2,
+   "median_cluster_bps": 11.6,
+   "sd_cluster_bps": 92.1,
+   "share_pos": 0.577,
+   "tbound_bps": -2.4
+  }
+ },
+ "_meta": {
+  "note": "descriptive post-hoc cuts of the saved horizon-l1 rows, t bounds at level 0.05/6 only (not min with bootstrap)",
+  "script_sha256": "0efb0d5ca40064edbb07e32c74d495bd4e7b0251583d729617148bc6e674c866",
+  "source_result_sha256": "83e8d414aea6de55d924a35069f8d54eb5886972b9fcbdfd51baef8571b900c0"
+ }
+}

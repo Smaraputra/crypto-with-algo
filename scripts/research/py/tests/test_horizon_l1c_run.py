@@ -1182,3 +1182,136 @@ def test_event_count_releases_each_market_before_the_next(tmp_path: Path, monkey
     assert sorted(result["markets"]) == ["1", "2", "3"]
     assert stores.cache_sizes_at_read == [0, 0, 0]
     assert stores._market_cache == {}
+
+
+# -------------------------------------------------------------------------------------------------------------------
+# (5) funding coverage check (rule 1 (iii)) is called first, before any price read
+# -------------------------------------------------------------------------------------------------------------------
+
+
+class OrderStore(FakeStoreForRun):
+    """Fake store that records the order of check_funding and market reads in a shared list."""
+
+    log: list[str] = []
+    fail: bool = False
+
+    def check_funding(self) -> None:
+        self.log.append("check_funding")
+        if self.fail:
+            raise data_mod.DataError("market 7 funding ends at last_ts 1, before the required 2")
+
+    def market_ids(self) -> list[int]:
+        return [1]
+
+    def market(self, market_id: int) -> MarketData:
+        self.log.append("market")
+        return make_test_md(n_min=60, market_id=market_id)
+
+
+def _run_args(env: dict[str, Any], anchor_path: Path, out_path: Path) -> list[str]:
+    return [
+        "run",
+        "--fold-dir",
+        str(env["fold_dir"]),
+        "--panel-dir",
+        str(env["panel_dir"]),
+        "--liq-dir",
+        str(env["liq_dir"]),
+        "--funding-dir",
+        str(env["funding_dir"]),
+        "--anchor",
+        str(anchor_path),
+        "--out",
+        str(out_path),
+    ]
+
+
+def _write_anchor(env: dict[str, Any], tmp_path: Path) -> Path:
+    anchor_path = tmp_path / "anchor.json"
+    anchor = dict(env["expected_hashes"])
+    anchor["owner_signature"] = {"date": "2026-11-14", "lock_digest": lock.lock_digest()}
+    anchor_path.write_text(json.dumps(anchor), encoding="utf-8")
+    return anchor_path
+
+
+def test_run_calls_check_funding_before_run_all_and_any_price_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The order is check_funding, then run_all, then the first market read (run_all is the only reader here).
+
+    Catches a check that is missing, one called after run_all started reading prices, and one called after the
+    output was decided.
+    """
+    env = _setup_test_env(tmp_path, monkeypatch)
+    anchor_path = _write_anchor(env, tmp_path)
+    log: list[str] = []
+    OrderStore.log = log
+    OrderStore.fail = False
+
+    def fake_run_all(store: Any) -> dict[str, Any]:
+        log.append("run_all")
+        store.market(1)
+        return {"trials": {}}
+
+    monkeypatch.setattr(run_mod.report, "run_all", fake_run_all)
+    out_path = tmp_path / "result.json"
+    ret = main(_run_args(env, anchor_path, out_path), runner=MockGitRunner(), store_factory=OrderStore)
+    assert ret == 0
+    assert log == ["check_funding", "run_all", "market"]
+    assert out_path.is_file()
+
+
+def test_run_stops_with_exit_3_when_check_funding_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A failing coverage check: exit code 3 (a data error, not guard exit 2), run_all never runs, no output file."""
+    env = _setup_test_env(tmp_path, monkeypatch)
+    anchor_path = _write_anchor(env, tmp_path)
+    log: list[str] = []
+    OrderStore.log = log
+    OrderStore.fail = True
+    monkeypatch.setattr(run_mod.report, "run_all", lambda store: log.append("run_all") or {"trials": {}})
+    out_path = tmp_path / "result.json"
+    ret = main(_run_args(env, anchor_path, out_path), runner=MockGitRunner(), store_factory=OrderStore)
+    assert ret == 3
+    assert log == ["check_funding"]
+    assert not out_path.exists()
+    assert "market 7 funding ends at last_ts 1" in capsys.readouterr().err
+    with pytest.raises(data_mod.DataError):
+        run_mod.run_pipeline(
+            env["fold_dir"],
+            env["panel_dir"],
+            env["liq_dir"],
+            env["funding_dir"],
+            anchor_path,
+            out_path,
+            runner=MockGitRunner(),
+            store_factory=OrderStore,
+        )
+    assert not out_path.exists()
+
+
+def test_event_count_calls_check_funding_before_reading_markets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """event-count runs the coverage check right after the store is built: first call, and a failure reads nothing."""
+    monkeypatch.setattr(data_mod, "GRID0_MS", 0)
+    monkeypatch.setattr(data_mod, "N_MIN", 600)
+    log: list[str] = []
+    OrderStore.log = log
+    OrderStore.fail = False
+    run_mod.event_count_cmd(tmp_path, tmp_path, tmp_path, tmp_path, store_factory=OrderStore)
+    assert log == ["check_funding", "market"]
+
+    log.clear()
+    OrderStore.fail = True
+    with pytest.raises(data_mod.DataError, match="market 7"):
+        run_mod.event_count_cmd(tmp_path, tmp_path, tmp_path, tmp_path, store_factory=OrderStore)
+    assert log == ["check_funding"]
+    assert (
+        main(
+            ["event-count", "--fold-dir", "f", "--panel-dir", "p", "--liq-dir", "l", "--funding-dir", "d"],
+            store_factory=OrderStore,
+        )
+        == 3
+    )

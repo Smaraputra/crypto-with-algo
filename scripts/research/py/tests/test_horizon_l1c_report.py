@@ -554,13 +554,13 @@ def test_report_seed_and_generator_order_replay(monkeypatch: pytest.MonkeyPatch)
     assert j["t_bound"] == pytest.approx(t_bound(s120_values, alpha=lock.TRIAL_ALPHA), abs=1e-15)
     assert j["bound"] == pytest.approx(min(expected, j["t_bound"]), abs=1e-15)
 
-    # a generator that first drew for other trials gives another S-120 bound (so the replay above can fail)
+    # the reported S-120 bound is not the one a generator that first drew for other trials would give
     for before in (("S-30", "S-60"), ("S-30", "S-60", "B-30", "B-60", "B-120")):
         wrong = np.random.default_rng(lock.BOOT_SEED)
         for trial_id in before:
             bootstrap_bound(_cluster_values(rows, trial_id, "ret"), wrong, resamples=50, alpha=lock.TRIAL_ALPHA)
         wrong_bound = bootstrap_bound(s120_values, wrong, resamples=50, alpha=lock.TRIAL_ALPHA)
-        assert not math.isclose(expected, wrong_bound, rel_tol=0.0, abs_tol=1e-12), before
+        assert not math.isclose(j["boot_bound"], wrong_bound, rel_tol=0.0, abs_tol=1e-12), before
 
     # claim: one generator seeded BOOT_SEED + 1, drawn in TRIAL_IDS order over all six trial ids
     shared = np.random.default_rng(lock.BOOT_SEED + 1)
@@ -570,13 +570,16 @@ def test_report_seed_and_generator_order_replay(monkeypatch: pytest.MonkeyPatch)
         assert len(values) >= 2
         assert len(set(values.tolist())) >= 3, "cluster values must differ for the replay to mean something"
         expected_boot = bootstrap_bound(values, shared, resamples=50, alpha=lock.CLAIM_ALPHA)
-        fresh = bootstrap_bound(values, np.random.default_rng(lock.BOOT_SEED + 1), resamples=50, alpha=lock.CLAIM_ALPHA)
         expected_claim = min(expected_boot, t_bound(values, alpha=lock.CLAIM_ALPHA))
-        assert res["trials"][trial_id]["claim"]["claim_bound"] == pytest.approx(expected_claim, abs=1e-15)
-        if not math.isclose(expected_boot, fresh, rel_tol=0.0, abs_tol=1e-12):
+        reported = res["trials"][trial_id]["claim"]["claim_bound"]
+        assert reported == pytest.approx(expected_claim, abs=1e-15)
+        fresh = bootstrap_bound(values, np.random.default_rng(lock.BOOT_SEED + 1), resamples=50, alpha=lock.CLAIM_ALPHA)
+        fresh_claim = min(fresh, t_bound(values, alpha=lock.CLAIM_ALPHA))
+        if not math.isclose(reported, fresh_claim, rel_tol=0.0, abs_tol=1e-12):
             fresh_differs += 1
-    # the first trial is identical by construction, so a fresh generator per trial must differ on later trials
-    assert fresh_differs >= 1, "claim: a fresh generator per trial would give the same bounds"
+    # the first trial is identical by construction: on a later trial the reported claim bound must differ from the
+    # one a fresh generator per trial would give (this is on the code's output, not on the test's replay helper)
+    assert fresh_differs >= 1, "claim: a fresh generator per trial would give the same reported bounds"
 
 
 def test_report_bootstrap_draws_only_for_judged_trials(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1071,27 +1074,55 @@ def test_report_warm_up_event_is_counted_blocks_and_is_not_traded(monkeypatch: p
         assert [r["i0"] for r in _rows_of(res, f"S-{h}")] == [1500]
 
 
-def test_lock_digest_recomputation() -> None:
-    """lock_digest() equals the sha256 byte stream over sorted horizon/l1c/*.py files."""
-    l1_dir = Path(lock.__file__).resolve().parent
-    paths = sorted(l1_dir.glob("*.py"), key=lambda p: p.name)
-    names = [p.name for p in paths]
-
-    # Verify covered names include stats.py, run.py, report.py, and lock.py
-    assert "stats.py" in names
-    assert "run.py" in names
-    assert "report.py" in names
-    assert "lock.py" in names
-
+def _digest_of_folder(folder: Path) -> str:
+    """The lock_digest byte stream written out again: for each *.py sorted by name, name NUL bytes NUL."""
     h = hashlib.sha256()
-    for p in paths:
-        h.update(p.name.encode() + b"\0")
-        h.update(p.read_bytes())
+    for path in sorted(folder.glob("*.py"), key=lambda p: p.name):
+        h.update(path.name.encode() + b"\0")
+        h.update(path.read_bytes())
         h.update(b"\0")
-    expected_digest = h.hexdigest()
+    return h.hexdigest()
 
+
+def test_lock_digest_matches_independent_recomputation_over_real_files() -> None:
+    """lock.lock_digest() equals the sha256 recomputed here over the real horizon/l1c/*.py files.
+
+    Catches a digest over another folder (horizon/l1), one that skips a module, one that ignores names or the NUL
+    separators, and a cached stale value. The covered set must include stats.py, run.py, report.py and data.py.
+    """
+    l1c_dir = Path(lock.__file__).resolve().parent
+    assert l1c_dir.name == "l1c"
+    names = {p.name for p in l1c_dir.glob("*.py")}
+    assert {"stats.py", "run.py", "report.py", "data.py", "lock.py"} <= names
     lock.lock_digest.cache_clear()
-    assert lock.lock_digest() == expected_digest
+    assert lock.lock_digest() == _digest_of_folder(l1c_dir)
+
+
+def test_lock_digest_algorithm_changes_with_one_byte_of_any_file_in_a_copy(tmp_path: Path) -> None:
+    """The digest algorithm applied to a copy of the folder: identical copy, same digest, one changed byte, new digest.
+
+    The algorithm is written out in this test (the copy lives elsewhere, so lock_digest itself is not called on it).
+    Catches an algorithm that hashes file names only, hashes the folder path, or ignores one file's content.
+    """
+    l1c_dir = Path(lock.__file__).resolve().parent
+    original = _digest_of_folder(l1c_dir)
+    copy = tmp_path / "l1c"
+    copy.mkdir()
+    files = sorted(l1c_dir.glob("*.py"), key=lambda p: p.name)
+    for path in files:
+        (copy / path.name).write_bytes(path.read_bytes())
+    assert _digest_of_folder(copy) == original
+    for path in files:
+        target = copy / path.name
+        body = bytearray(path.read_bytes())
+        if body:
+            body[len(body) // 2] ^= 0x01
+        else:
+            body.append(1)
+        target.write_bytes(bytes(body))
+        assert _digest_of_folder(copy) != original, path.name
+        target.write_bytes(path.read_bytes())
+    assert _digest_of_folder(copy) == original
 
 
 def test_lock_constants_of_the_confirmation_read() -> None:
@@ -1114,41 +1145,32 @@ def test_lock_constants_of_the_confirmation_read() -> None:
     assert lock.TRIALS == 6
 
 
-def test_lock_digest_covers_l1c_files_only() -> None:
-    """lock_digest() hashes every horizon/l1c/*.py (stats.py and run.py included) and no horizon/l1 file.
+_EMPTY_DESCRIBE = {"n": 0, "mean": None, "median": None, "sd": None, "share_positive": None, "t": None}
 
-    Catches a digest built from the horizon/l1 folder, one that skips a module, and one that ignores file names or
-    contents (an edit of any l1c file, or a rename, must change the digest).
-    """
-    l1c_dir = Path(lock.__file__).resolve().parent
-    assert l1c_dir.name == "l1c"
-    paths = sorted(l1c_dir.glob("*.py"), key=lambda p: p.name)
-    names = {p.name for p in paths}
-    assert {"stats.py", "run.py", "report.py", "lock.py", "fold_liq.py", "data.py", "fills.py"} <= names
 
-    def digest(entries: list[tuple[str, bytes]]) -> str:
-        h = hashlib.sha256()
-        for name, body in entries:
-            h.update(name.encode() + b"\0")
-            h.update(body)
-            h.update(b"\0")
-        return h.hexdigest()
+def _expected_describe(values: Sequence[float]) -> dict[str, float]:
+    """Hand formulas of the rule 7 statistics: mean, median, sd (ddof 1), share above zero, t = mean / (sd / sqrt n)."""
+    n = len(values)
+    mean = sum(values) / n
+    ordered = sorted(values)
+    median = ordered[n // 2] if n % 2 else (ordered[n // 2 - 1] + ordered[n // 2]) / 2
+    sd = math.sqrt(sum((v - mean) ** 2 for v in values) / (n - 1))
+    return {
+        "n": n,
+        "mean": mean,
+        "median": median,
+        "sd": sd,
+        "share_positive": sum(1 for v in values if v > 0) / n,
+        "t": mean / (sd / math.sqrt(n)),
+    }
 
-    base = [(p.name, p.read_bytes()) for p in paths]
-    lock.lock_digest.cache_clear()
-    assert lock.lock_digest() == digest(base)
 
-    # the horizon/l1 folder, which stays frozen, gives another digest
-    l1_dir = l1c_dir.parent / "l1"
-    l1_entries = [(p.name, p.read_bytes()) for p in sorted(l1_dir.glob("*.py"), key=lambda p: p.name)]
-    assert l1_entries
-    assert digest(l1_entries) != lock.lock_digest()
-    # any content change of any l1c file and any added l1 file would change it
-    for i, (name, body) in enumerate(base):
-        changed = list(base)
-        changed[i] = (name, body + b"#")
-        assert digest(changed) != lock.lock_digest(), name
-    assert digest([*base, ("extra.py", b"")]) != lock.lock_digest()
+def _assert_describe(actual: dict, values: Sequence[float]) -> None:
+    expected = _expected_describe(values)
+    assert set(actual) == set(expected)
+    assert actual["n"] == expected["n"]
+    for key in ("mean", "median", "sd", "share_positive", "t"):
+        assert actual[key] == pytest.approx(expected[key], abs=1e-12), key
 
 
 def _split_world(monkeypatch: pytest.MonkeyPatch) -> MarketData:
@@ -1197,19 +1219,45 @@ def test_report_split_at_2026_07_10_and_without_top10_on_a_small_world(monkeypat
     split = d["split_2026_07_10"]
     assert set(split) == {"before", "after"}
     before, after = split["before"], split["after"]
-    assert set(before) == {"n_events", "n_clusters", "cluster_mean", "event_mean"}
+    stat_keys = {"n_events", "n_clusters", "cluster_mean", "event_mean", "cluster_describe", "event_describe"}
+    assert set(before) == stat_keys
+    assert set(after) == stat_keys
     assert (before["n_events"], before["n_clusters"]) == (3, 2)
     assert before["cluster_mean"] == pytest.approx(0.005)
     assert before["event_mean"] == pytest.approx(0.01)
     assert (after["n_events"], after["n_clusters"]) == (5, 2)
     assert after["cluster_mean"] == pytest.approx(0.0275)
     assert after["event_mean"] == pytest.approx(0.026)
+    # events before: +0.03, +0.01, -0.01 (mean 0.01, median 0.01, sd 0.02, 2 of 3 positive, t 0.01 / (0.02 / sqrt 3));
+    # clusters before: 0.02 (07-08) and -0.01 (07-09): mean 0.005, sd 0.03 / sqrt 2, 1 of 2 positive
+    _assert_describe(before["event_describe"], [0.03, 0.01, -0.01])
+    assert before["event_describe"]["sd"] == pytest.approx(0.02)
+    assert before["event_describe"]["t"] == pytest.approx(math.sqrt(3) / 2)
+    _assert_describe(before["cluster_describe"], [0.02, -0.01])
+    assert before["cluster_describe"]["share_positive"] == pytest.approx(0.5)
+    assert before["cluster_describe"]["t"] == pytest.approx(1 / 3)
+    # events after: +0.02, +0.05, +0.08, -0.03, +0.01 (mean 0.026, median 0.02, squared deviations sum 0.00692);
+    # clusters after: 0.035 (07-10) and 0.02 (07-11): mean 0.0275, sd 0.015 / sqrt 2, t 0.0275 / 0.0075
+    _assert_describe(after["event_describe"], [0.02, 0.05, 0.08, -0.03, 0.01])
+    assert after["event_describe"]["median"] == pytest.approx(0.02)
+    assert after["event_describe"]["sd"] == pytest.approx(math.sqrt(0.00692 / 4))
+    assert after["event_describe"]["share_positive"] == pytest.approx(0.8)
+    _assert_describe(after["cluster_describe"], [0.035, 0.02])
+    assert after["cluster_describe"]["share_positive"] == pytest.approx(1.0)
+    assert after["cluster_describe"]["t"] == pytest.approx(0.0275 / 0.0075)
     assert before["n_events"] + after["n_events"] == d["counts"]["ok"] == 8
     (row_b,) = [r for r in _rows_of(res, "S-120") if r["i0"] == 4312]
     assert row_b["d_ms"] == int(dt.datetime(2026, 7, 10, tzinfo=dt.UTC).timestamp() * 1000)
 
     top = d["without_top10_abs"]
-    assert top == {"n_events": 0, "n_clusters": 0, "cluster_mean": None, "event_mean": None}
+    assert top == {
+        "n_events": 0,
+        "n_clusters": 0,
+        "cluster_mean": None,
+        "event_mean": None,
+        "cluster_describe": _EMPTY_DESCRIBE,
+        "event_describe": _EMPTY_DESCRIBE,
+    }
     # the descriptive trials carry neither view
     assert res["trials"]["S-30"]["descriptive"]["split_2026_07_10"] is None
     assert res["trials"]["S-30"]["descriptive"]["without_top10_abs"] is None
@@ -1229,14 +1277,37 @@ def test_report_split_with_an_empty_part_and_without_top10_on_35_events(monkeypa
     res = run_all(store)
     d = res["trials"]["S-120"]["descriptive"]
     split = d["split_2026_07_10"]
-    assert split["after"] == {"n_events": 0, "n_clusters": 0, "cluster_mean": None, "event_mean": None}
+    assert split["after"] == {
+        "n_events": 0,
+        "n_clusters": 0,
+        "cluster_mean": None,
+        "event_mean": None,
+        "cluster_describe": _EMPTY_DESCRIBE,
+        "event_describe": _EMPTY_DESCRIBE,
+    }
     assert (split["before"]["n_events"], split["before"]["n_clusters"]) == (35, 35)
     assert split["before"]["cluster_mean"] == pytest.approx(0.03)
     assert split["before"]["event_mean"] == pytest.approx(0.03)
+    # 35 events: deviations of -0.02, -0.01, 0, 0.01, 0.02 seven times each, squares sum 7 x 0.001 = 0.007, median 0.03;
+    # one event per day, so the 35 cluster values are the same numbers
+    cycle = [0.01, 0.02, 0.03, 0.04, 0.05] * 7
+    for key in ("event_describe", "cluster_describe"):
+        _assert_describe(split["before"][key], cycle)
+        assert split["before"][key]["sd"] == pytest.approx(math.sqrt(0.007 / 34))
+        assert split["before"][key]["median"] == pytest.approx(0.03)
+        assert split["before"][key]["share_positive"] == pytest.approx(1.0)
     top = d["without_top10_abs"]
     assert (top["n_events"], top["n_clusters"]) == (25, 25)
     assert top["cluster_mean"] == pytest.approx(0.0232)
     assert top["event_mean"] == pytest.approx(0.0232)
+    # 25 left: seven each of 0.01, 0.02, 0.03 and four of 0.04. Median is the 13th value, 0.02. Squared deviations
+    # from 0.0232: 7 x 1.7424e-4 + 7 x 1.024e-5 + 7 x 4.624e-5 + 4 x 2.8224e-4 = 0.002744
+    left = [0.01] * 7 + [0.02] * 7 + [0.03] * 7 + [0.04] * 4
+    for key in ("event_describe", "cluster_describe"):
+        _assert_describe(top[key], left)
+        assert top[key]["median"] == pytest.approx(0.02)
+        assert top[key]["sd"] == pytest.approx(math.sqrt(0.002744 / 24))
+        assert top[key]["t"] == pytest.approx(0.0232 / (math.sqrt(0.002744 / 24) / 5))
 
 
 def test_report_top10_removal_is_by_absolute_return(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1256,3 +1327,54 @@ def test_report_top10_removal_is_by_absolute_return(monkeypatch: pytest.MonkeyPa
     assert (top["n_events"], top["n_clusters"]) == (25, 25)
     assert top["event_mean"] == pytest.approx(0.0004)
     assert top["cluster_mean"] == pytest.approx(0.0004)
+    # one +0.01 and 24 zeros: median 0, squared deviations sum 0.0096^2 + 24 x 0.0004^2 = 9.6e-5, sd sqrt(9.6e-5 / 24)
+    # = 0.002, one of 25 positive, t = 0.0004 / (0.002 / 5) = 1
+    for key in ("event_describe", "cluster_describe"):
+        _assert_describe(top[key], [0.01] + [0.0] * 24)
+        assert top[key]["median"] == pytest.approx(0.0)
+        assert top[key]["sd"] == pytest.approx(0.002)
+        assert top[key]["share_positive"] == pytest.approx(0.04)
+        assert top[key]["t"] == pytest.approx(1.0)
+
+
+def test_traded_filter_is_on_the_burst_end_not_the_decision_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Rule 2: an event is traded when E >= EVENTS_FROM, whatever its decision time D = E + 5 is.
+
+    EVENTS_FROM is minute 1,600. S burst 1596 to 1598 has E 1599 (one minute before) and D 1604 (after): not traded,
+    and no row. B burst 1597 to 1599 has E 1600 exactly: traded, eligible (D 1605, 1,440 active minutes behind it),
+    and its row exists. Counts: S 1 event and 0 traded, B 1 event and 1 traded. Catches a filter on D (the S event
+    would be traded) and a strict comparison on E (the B event would be dropped).
+    """
+    n_min = 1_900
+    _patch_small_world(monkeypatch, n_min)
+    monkeypatch.setattr(lock, "EVENTS_FROM_MS", 1_600 * lock.MINUTE_MS)
+    md = _flat_md(n_min)
+    e_s = _add_burst(md, "S", 1596, 3, 50_000.0)
+    e_b = _add_burst(md, "B", 1597, 3, 50_000.0)
+    assert (e_s, e_b) == (1599, 1600)
+    res = run_all(FakeStore(market_data={1: md}))
+    for h in lock.EXIT_OFFSETS_MIN:
+        s_counts = res["trials"][f"S-{h}"]["counts"]
+        b_counts = res["trials"][f"B-{h}"]["counts"]
+        assert (s_counts["events"], s_counts["traded_events"], s_counts["eligible"]) == (1, 0, 0)
+        assert (b_counts["events"], b_counts["traded_events"], b_counts["eligible"]) == (1, 1, 1)
+        assert _rows_of(res, f"S-{h}") == []
+        assert [r["i0"] for r in _rows_of(res, f"B-{h}")] == [1597]
+
+
+def test_real_span_constants_of_the_grid() -> None:
+    """With the real lock dates: GRID0 is 2025-01-17 00:00 UTC, the grid covers 653 days, the hard end is 2026-11-01.
+
+    2025-01-17 is day 20,105 since 1970-01-01 (55 years with 14 leap days is 20,089, plus 16): 20,105 x 86,400,000 ms
+    = 1,737,072,000,000. 2025-01-17 to 2026-01-17 is 365 days, to 2026-10-17 another 273 (31+28+31+30+31+30+31+31+30),
+    to 2026-10-31 another 14: 652 days apart, 653 days inclusive, 653 x 1,440 = 940,320 minutes. The hard end is the
+    next midnight, day 20,758: 1,793,491,200,000 ms. Catches a grid that starts a day off, a span that stops a day
+    early or late (an off-by-one in HARD_LAST_DATE or in the inclusive end), and a wrong time zone.
+    """
+    assert data_mod.GRID0_MS == 1_737_072_000_000
+    assert data_mod.GRID0_MS == int(dt.datetime(2025, 1, 17, tzinfo=dt.UTC).timestamp() * 1000)
+    assert (dt.date(2026, 10, 31) - dt.date(2025, 1, 17)).days + 1 == 653
+    assert data_mod.N_MIN == 653 * 1_440 == 940_320
+    assert lock.HARD_END_MS == 1_793_491_200_000
+    assert lock.HARD_END_MS == int(dt.datetime(2026, 11, 1, 0, 0, tzinfo=dt.UTC).timestamp() * 1000)
+    assert data_mod.GRID0_MS + data_mod.N_MIN * 60_000 == lock.HARD_END_MS

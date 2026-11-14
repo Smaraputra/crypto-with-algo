@@ -11,19 +11,24 @@ line failed for all six. This lock asks the same question of S-120 on the slice 
 tier 2 question (a decision for a small account), and a pass of this read is what rule 11 of the horizon-l1 lock
 required before anything else could happen.
 
-WHY IT IS NOT A SURE THING. Descriptive cuts of the saved horizon-l1 rows, made after its result and not part of its
-verdict, show that the S-120 mean is carried by a few events (the top 10 of 1,895 events hold 79% of the summed event
-return, the median event is +9 bps), that it read +23.3 bps in 2025-02 to 2025-09 and +11.5 bps in 2025-11 to 2026-06
-(+7.8 bps in 2026 alone, with a cluster standard deviation near 160 bps), and that removing any single month leaves the
-bound between +0.9 and +7.3 bps. The slice read here also falls after Lighter removed its oracle price caps on
-2026-07-10, which makes it a different regime. S-120 was picked as the passing trial of six, so its +19.6 bps is
-likely to be an overestimate of the true mean (the winner's curse).
+WHY IT IS NOT A SURE THING. Descriptive cuts of the saved horizon-l1 rows (scripts/research/py/records/
+horizon_l1_posthoc.json, made after its result and not part of its verdict) show that the S-120 mean is carried by a
+few events (the top 10 of 1,895 events hold 79% of the summed event return, the median event is +9 bps), that it read
++23.3 bps in 2025-02 to 2025-09 and +11.5 bps in 2025-11 to 2026-06 (+7.8 bps in 2026 alone, with a cluster standard
+deviation of 143 bps in 2025-11 to 2026-06 and 159 bps in 2026 alone), and that removing any single month leaves the t
+bound between +0.9 and +7.3 bps (+1.3, +0.9, +1.3 and +1.5 bps without August, September, October 2025 and June 2026),
+while the judged bound is the smaller of the bootstrap and t bounds and was about 1 bps lower than the t bound for the
+whole sample. The slice read here also falls after Lighter removed its oracle price caps on 2026-07-10, which makes it
+a different regime. S-120 was picked as the passing trial of six, so its +19.6 bps is likely to be an overestimate of
+the true mean (the winner's curse).
 
-HONEST POWER. The slice has 123 days, which gives about 100 day clusters. With a cluster standard deviation between 130
-and 160 bps the standard error is 13 to 16 bps, so the bound at level 0.05 clears +1.3 bps only when the sample mean is
-near 23 to 28 bps. If the true mean is +10 bps the chance of a pass is about 13%, at +20 bps about 35%, at +30 bps about
-75%. A fail is therefore weak evidence against the idea, a pass is moderate evidence for it, and the lock does not
-promise otherwise. Passing is not a licence to spend: it only keeps the idea alive for the owner's gates.
+HONEST POWER. The slice has 123 days, which gives about 100 day clusters. With a cluster standard deviation between
+130 and 160 bps the standard error is 13 to 16 bps, so the bound at level 0.05 clears +1.3 bps only when the sample
+mean is near 23 to 28 bps. If the true mean is +10 bps the chance of a pass is about 13 to 16%, at +20 bps about 31 to
+41%, at +30 bps about 55 to 71% (normal approximation, the two ends are the two standard deviations, and taking the
+smaller of two bounds costs a few more points). A fail is therefore weak evidence against the idea, a pass is moderate
+evidence for it, and the lock does not promise otherwise. Passing is not a licence to spend: it only keeps the idea
+alive for the owner's gates.
 
 CODE IS PART OF THE LOCK. lock_digest() is the sha256 of the bytes of every horizon/l1c/*.py file (sorted by name, this
 file included). Every result records that digest and the git HEAD commit. Any change to a horizon/l1c/*.py file after
@@ -52,23 +57,30 @@ real data carry no synthetic flag). The commands panel, register-check and event
    used. (ii) The liquidation pass (horizon/l1c/fold_liq.py, version l1v1, the same logic as horizon/l1/fold_liq.py
    with only its last date moved): per market and minute, liq_sell_usd (forced sells), liq_buy_usd (forced buys) and
    their row counts, from rows with trade_type liquidation only (other non-trade types are counted in its manifest and
-   ignored). The pass output of horizon-l1 for 2025-01-17 to 2026-06-30 (530 days) is reused unchanged, copied with its
-   manifest lines and file hashes, and the days 2026-07-01 to 2026-10-31 (123 days) are added by horizon/l1c/fold_liq.py
-   to that copy. The forced side is the taker side: the taker bought (forced buy) when is_maker_ask is true and sold
-   (forced sell) otherwise. Where the column taker_position_size_before is present the taker is closing its own
-   position (the pass counts rows_side_inconsistent per day and rows_side_unchecked for null values). The run stops if,
-   over the whole span, rows_side_inconsistent exceeds MAX_INCONSISTENT_SHARE = 0.1% of the liquidation rows. It
-   reports the inconsistent and unchecked counts and the days that have any. Inconsistent rows stay in the volume on the
-   taker side. (iii) The Lighter hourly funding files (lighter/fetch_funding.py output: timestamp in unix seconds,
-   rate_long_pays as a fraction per hour) with their manifest, which must cover to 2026-10-31. (iv) markets.json for the
-   market type and symbol. FOLD_FIRST_DATE is 2025-01-17 and HARD_LAST_DATE is 2026-10-31: nothing dated 2026-11-01 or
-   later is ever read, with no override. Every fold and pass day in the span must have a manifest line of the expected
-   version with a matching file sha256, else the run stops. The command panel rewrites the fold into one file per
-   market (the columns above, the span only, a derived copy with no new information) and checks the price scale: any
-   jump between consecutive printed minutes of a market with |ln(last_px ratio)| above ln 5 is listed, and the run
-   stops on any listed jump not named in the tuple KNOWN_SCALE_JUMPS. The horizon-l1 panel listed nine jumps in three
-   spot markets that the study never reads (2052, 2054, 2055); the list for this span is fixed from the panel output
-   before any return is computed.
+   ignored). The pass output of horizon-l1 for 2025-01-17 to 2026-06-30 (530 days) is reused unchanged, copied with
+   its manifest lines and file hashes (the first 530 lines of the combined manifest are byte-identical to the
+   horizon-l1 pass manifest, sha256 b77c575a0fe3e7ceeeaad859e981f65249211368dc839065c5c3ec7ca546366e, checked before
+   registration), and the days 2026-07-01 to 2026-10-31 (123 days) are added by horizon/l1c/fold_liq.py to that copy.
+   The forced side is the taker side: the taker bought (forced buy) when is_maker_ask is true and sold (forced sell)
+   otherwise. Where the column taker_position_size_before is present the taker is closing its own position (the pass
+   counts rows_side_inconsistent per day and rows_side_unchecked for null values). The run stops if, over the whole
+   span, rows_side_inconsistent exceeds MAX_INCONSISTENT_SHARE = 0.1% of the liquidation rows. It reports the
+   inconsistent and unchecked counts and the days that have any. Inconsistent rows stay in the volume on the taker
+   side. (iii) The Lighter hourly funding files (lighter/fetch_funding.py output: timestamp in unix seconds,
+   rate_long_pays as a fraction per hour) with their manifest. Store.check_funding stops the run before any return
+   unless every study market has a manifest line that is either status "empty" or status "ok" with ends_checked true
+   and either ended_early true (the market ended) or a last stamp within 2 hours of the span end. (iv) markets.json
+   for the market type and symbol. FOLD_FIRST_DATE is 2025-01-17 and HARD_LAST_DATE is 2026-10-31: nothing dated
+   2026-11-01 or later is ever read, with no override. Every fold and pass day in the span must have a manifest line
+   of the expected version with a matching file sha256, else the run stops. The command panel rewrites the fold into
+   one file per market (the columns above, the span only, a derived copy with no new information) and checks the price
+   scale: any jump between consecutive printed minutes of a market with |ln(last_px ratio)| above ln 5 is listed, and
+   the run stops on any listed jump not named in the tuple KNOWN_SCALE_JUMPS. The horizon-l1 panel listed nine jumps
+   in three spot markets that the study never reads (2052, 2054, 2055); the list for this span is fixed from the panel
+   output before any return is computed. Before the owner signs, the lead runs the liquidation pass of the slice
+   (liquidation volumes and counts, no price), the panel (it reads slice prices only to list jumps above 5x) and a
+   return-free event count. The earlier lighter-l1 confirm preflight had recorded no scale break and no real move for
+   the slice on its markets.
 
 2. BURSTS (events). Per market and per side separately, minutes with liquidation volume of that side are merged into a
    burst when two consecutive such minutes have starts at most BURST_GAP_MS = 300,000 ms apart. A burst has a start
@@ -124,31 +136,34 @@ real data carry no synthetic flag). The commands panel, register-check and event
 
 6. THE ONE JUDGED TRIAL. JUDGED_TRIALS = ("S-120",): forced-sell long, exit order at E + 120 minutes. The other five
    trial ids of horizon-l1 (S-30, S-60, B-30, B-60, B-120) are computed for the description (counts, means, clusters,
-   events, the claim line) and have no bound, no clauses and no verdict. The judged trial PASSES only if ALL of these
-   hold: (a) the mean of cluster values is at least PASS_MIN_MEAN = 0.0005 (5 basis points a trade); (b) the lower
-   bound is above PASS_MIN_BOUND = 0.00013 (1.3 basis points), where the bound is the smaller of the bootstrap bound and
-   the t bound, both one-sided at TRIAL_ALPHA = 0.05 (one trial), the bootstrap using numpy.random.default_rng(
-   BOOT_SEED) and drawing rng.integers(0, max(n, 1), size=(BOOT_RESAMPLES = 10,000, max(n, 1))) (n below 2 gives a NaN
-   bound), numpy.quantile(method="linear"), and the t bound being mean - t.ppf(1 - TRIAL_ALPHA, n - 1) x s / sqrt(n)
-   with ddof 1; (c) the number of clusters is at least MIN_CLUSTERS = 30; (d) the share of eligible events lost to a
-   missing entry fill is at most MAX_EXCLUDED_SHARE = 10% (events lost for the span end or for the retrigger rule are
-   not eligible events and are not counted here). The hurdles are those of horizon-l1 and nothing is tuned to this
-   slice. A pass keeps the liquidation reversal alive for the owner's gates (G1, G2, the fill probe G3) and for
-   nothing else. A fail closes the idea for tier 2 and no part of it is rerun with other settings: the slice is read
-   once and is then spent.
+   events, the claim line) and have no bound, no clauses and no verdict (their pass flag is false because they are not
+   judged, and their judged flag says so). The judged trial PASSES only if ALL of these hold: (a) the mean of cluster
+   values is at least PASS_MIN_MEAN = 0.0005 (5 basis points a trade); (b) the lower bound is above PASS_MIN_BOUND =
+   0.00013 (1.3 basis points), where the bound is the smaller of the bootstrap bound and the t bound, both one-sided
+   at TRIAL_ALPHA = 0.05 (one trial), the bootstrap using numpy.random.default_rng( BOOT_SEED) and drawing
+   rng.integers(0, max(n, 1), size=(BOOT_RESAMPLES = 10,000, max(n, 1))) (n below 2 gives a NaN bound),
+   numpy.quantile(method="linear"), and the t bound being mean - t.ppf(1 - TRIAL_ALPHA, n - 1) x s / sqrt(n) with ddof
+   1; (c) the number of clusters is at least MIN_CLUSTERS = 30; (d) the share of eligible events lost to a missing
+   entry fill is at most MAX_EXCLUDED_SHARE = 10% (events lost for the span end or for the retrigger rule are not
+   eligible events and are not counted here). The hurdles are those of horizon-l1 and nothing is tuned to this slice.
+   A pass keeps the liquidation reversal alive for the owner's gates (G1, G2, the fill probe G3) and for nothing else.
+   A fail closes the idea for tier 2 and no part of it is rerun with other settings: the slice is read once and is
+   then spent.
 
 7. REPORTED, NOT JUDGED (descriptive, no trial, cannot rescue a failed trial). For every trial id: the numbers of
-   bursts, candidates, events, eligible events, events with an entry fill, markets and clusters with the exclusion
-   reasons; the burst duration (median and 90th percentile); the mean, median, standard deviation, share positive and t
-   of cluster values and of event returns; the volume-weighted mean event return; the result by month, by symbol class
-   and by market (the ten largest by event count); the worst move against the trade inside the hold and the share of
-   events that moved more than 2% and more than 30% against the trade; the mean event return after adding 1 and 2 basis
-   points a side of extra cost; the fill latency at entry and exit; the number of flagged exits, ties and funding gaps;
-   the entry offset profile (entry at E + 5, 6, 10 and 15 minutes, exits unchanged, with eligibility and SPM
-   re-evaluated at E + the offset); the realised funding sum; a run the account could follow (10 USD per trade, at most
-   10 positions open at once, events taken in time order); and, for the judged trial, the same statistics split at
-   2026-07-10 (the day Lighter removed its oracle caps) and the result without the ten largest events by absolute
-   return.
+   bursts, candidates, events, eligible events, events with an entry fill (bursts, candidates and events count the
+   whole span from 2025-01-17, the later items count the slice), markets and clusters with the exclusion reasons; the
+   burst duration (median and 90th percentile); the mean, median, standard deviation, share positive and t of cluster
+   values and of event returns; the volume-weighted mean event return; the result by month, by symbol class and by
+   market (the ten largest by event count); the worst move against the trade inside the hold and the share of events
+   that moved more than 2% and more than 30% against the trade; the mean event return after adding 1 and 2 basis
+   points a side of extra cost; the fill latency at entry and exit; the number of flagged exits, ties and funding
+   gaps; the entry offset profile (entry at E + 5, 6, 10 and 15 minutes, exits unchanged, with eligibility and SPM
+   re-evaluated at E + the offset); the realised funding sum; a run the account could follow (10 USD per trade, at
+   most 10 positions open at once, events taken in time order); and, for the judged trial, the cluster and event
+   statistics of this rule (n, mean, median, sd, share positive, t) split at 2026-07-10 (the day Lighter removed its
+   oracle caps) and without the ten largest events by absolute return (all removed when fewer than ten exist). The
+   horizon-l1 view without 2025-10-10 is kept and is empty on this slice.
 
 8. MATCHED CONTROLS (the claim line, computed in this run, adds no trial). Exactly as in horizon-l1: for each event with
    an entry fill, controls are decision times D' of the same market in the 30 days before the event's t0, with D' + 120

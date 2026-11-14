@@ -1264,3 +1264,119 @@ def test_inconsistent_rows_without_liquidation_rows_raise(tmp_path: Path) -> Non
     dirs = _build_liq_world(tmp_path, [(1, 0), (0, 0), (0, 0)])
     with pytest.raises(data_mod.DataError, match="rows_side_inconsistent 1 of 0"):
         data_mod.Store(*dirs)
+
+
+# 2025-01-20 00:00 UTC is 20,108 days (55 years with 14 leap days is 20,089, plus 19 days) = 1,737,331,200 s, so the
+# patched span end minus 7,200 s is the last funding stamp a market that did not end early may carry.
+REQUIRED_LAST_TS = 1_737_324_000
+
+
+def _funding_check_world(tmp_path: Path, manifest_lines: list[dict[str, Any]]) -> data_mod.Store:
+    """Store over a three-day world with perp markets 1 and 2 (panel files) and spot market 3, given funding lines."""
+    fold_dir = tmp_path / "fold"
+    panel_dir = tmp_path / "panel"
+    liq_dir = tmp_path / "liq"
+    funding_dir = tmp_path / "funding"
+    make_markets_json(
+        fold_dir / "markets.json",
+        [
+            {"market_id": 1, "symbol": "BTC", "market_type": "perp"},
+            {"market_id": 2, "symbol": "ETH", "market_type": "perp"},
+            {"market_id": 3, "symbol": "BTC/USDC", "market_type": "spot"},
+        ],
+    )
+    rows = [{"market_id": m, "minute": D1_MS, "last_px": 100} for m in (1, 2, 3)]
+    fold_lines = []
+    liq_lines = []
+    for date, day_rows in (("2025-01-17", rows), ("2025-01-18", []), ("2025-01-19", [])):
+        _, fold_sha = make_fold_day(fold_dir / "v1" / f"date={date}.parquet", day_rows)
+        fold_lines.append({"date": date, "fold_version": "v1", "output_sha256": fold_sha, "output_rows": len(day_rows)})
+        _, liq_sha = make_liq_day(liq_dir / "v1" / f"date={date}.parquet", [])
+        liq_lines.append(
+            {
+                "date": date,
+                "fold_version": "l1v1",
+                "output_sha256": liq_sha,
+                "rows_side_inconsistent": 0,
+                "rows_side_unchecked": 0,
+                "liquidation_rows": 0,
+            }
+        )
+    write_manifest_lines(fold_dir / "manifest.jsonl", fold_lines)
+    panel.build_panel(fold_dir, panel_dir)
+    write_manifest_lines(liq_dir / "manifest.jsonl", liq_lines)
+    write_manifest_lines(funding_dir / "manifest.jsonl", manifest_lines)
+    return data_mod.Store(fold_dir, panel_dir, liq_dir, funding_dir)
+
+
+def _funding_line(market_id: int, **kwargs: Any) -> dict[str, Any]:
+    """A manifest line for a market that is fully covered unless kwargs say otherwise."""
+    line: dict[str, Any] = {
+        "market_id": market_id,
+        "status": "ok",
+        "last_ts": REQUIRED_LAST_TS,
+        "ended_early": False,
+        "ends_checked": True,
+    }
+    line.update(kwargs)
+    return line
+
+
+def test_check_funding_passes_for_covered_markets_and_ignores_spot(tmp_path: Path) -> None:
+    """Both perps covered (one exactly at the threshold, one later) and a spot market without a line: no error.
+
+    Catches a check that demands a line for the spot market or rejects last_ts exactly at HARD_END - 7,200 s.
+    """
+    store = _funding_check_world(tmp_path, [_funding_line(1), _funding_line(2, last_ts=REQUIRED_LAST_TS + 3_600)])
+    assert store.market_ids() == [1, 2]
+    store.check_funding()
+
+
+def test_check_funding_missing_manifest_line_raises(tmp_path: Path) -> None:
+    """Perp market 2 has no manifest line: DataError naming market 2 (a missing line must not pass silently)."""
+    store = _funding_check_world(tmp_path, [_funding_line(1)])
+    with pytest.raises(data_mod.DataError, match="market 2 has no funding manifest line"):
+        store.check_funding()
+
+
+def test_check_funding_failed_status_raises(tmp_path: Path) -> None:
+    """Status 'failed' on market 2 raises, naming the market and the status."""
+    store = _funding_check_world(tmp_path, [_funding_line(1), _funding_line(2, status="failed", last_ts=None)])
+    with pytest.raises(data_mod.DataError, match="market 2 funding manifest status is 'failed'"):
+        store.check_funding()
+
+
+def test_check_funding_ends_checked_false_raises(tmp_path: Path) -> None:
+    """Status ok but ends_checked False (and a missing key) raises: the end of the series was never verified."""
+    store = _funding_check_world(tmp_path, [_funding_line(1), _funding_line(2, ends_checked=False)])
+    with pytest.raises(data_mod.DataError, match="market 2 funding manifest line has ends_checked False"):
+        store.check_funding()
+    line = _funding_line(2)
+    del line["ends_checked"]
+    store2 = _funding_check_world(tmp_path / "second", [_funding_line(1), line])
+    with pytest.raises(data_mod.DataError, match="ends_checked None"):
+        store2.check_funding()
+
+
+def test_check_funding_last_ts_boundary(tmp_path: Path) -> None:
+    """Not ended early: last_ts one second below the threshold raises with the numbers, exactly at it passes.
+
+    Catches an off-by-one (a strict comparison would reject the exact value) and a missing coverage test.
+    """
+    store = _funding_check_world(tmp_path, [_funding_line(1), _funding_line(2, last_ts=REQUIRED_LAST_TS - 1)])
+    with pytest.raises(data_mod.DataError, match=rf"market 2 .*last_ts {REQUIRED_LAST_TS - 1}.*{REQUIRED_LAST_TS}"):
+        store.check_funding()
+    store_ok = _funding_check_world(tmp_path / "ok", [_funding_line(1), _funding_line(2, last_ts=REQUIRED_LAST_TS)])
+    store_ok.check_funding()
+
+
+def test_check_funding_ended_early_and_empty_pass(tmp_path: Path) -> None:
+    """A market that ended early may carry an old last_ts, and status 'empty' (no rows listed at all) passes."""
+    store = _funding_check_world(
+        tmp_path,
+        [
+            _funding_line(1, ended_early=True, last_ts=1_700_000_000),
+            {"market_id": 2, "status": "empty", "last_ts": None},
+        ],
+    )
+    store.check_funding()

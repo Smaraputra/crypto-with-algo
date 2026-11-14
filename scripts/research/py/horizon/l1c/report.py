@@ -65,7 +65,7 @@ SPLIT_MS = int(dt.datetime(2026, 7, 10, tzinfo=dt.UTC).timestamp() * 1000)  # Li
 
 
 def _row_stats(rows: Sequence[dict]) -> dict:
-    """n_events, n_clusters (distinct UTC days), cluster_mean and event_mean of ok rows (NaN when empty)."""
+    """Counts, means and descriptive statistics of cluster values and event returns of ok rows (rule 7 views)."""
     days: dict[int, list[float]] = defaultdict(list)
     for r in rows:
         days[r["day"]].append(r["ret"])
@@ -75,6 +75,8 @@ def _row_stats(rows: Sequence[dict]) -> dict:
         "n_clusters": len(clusters),
         "cluster_mean": float(np.mean(clusters)) if clusters else float("nan"),
         "event_mean": float(np.mean([r["ret"] for r in rows])) if rows else float("nan"),
+        "cluster_describe": describe(np.array(clusters, dtype=np.float64)),
+        "event_describe": describe(np.array([r["ret"] for r in rows], dtype=np.float64)),
     }
 
 

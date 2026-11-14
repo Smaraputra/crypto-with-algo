@@ -188,6 +188,9 @@ def event_count_cmd(
         store_factory = Store
 
     store = store_factory(fold_dir=fold_dir, panel_dir=panel_dir, liq_dir=liq_dir, funding_dir=funding_dir)
+    check_funding = getattr(store, "check_funding", None)
+    if check_funding is not None:
+        check_funding()
 
     markets_res: dict[str, Any] = {}
     total_counts: dict[str, Any] = {
@@ -517,6 +520,9 @@ def run_pipeline(
         store_factory = Store
 
     store = store_factory(fold_dir=fold_dir, panel_dir=panel_dir, liq_dir=liq_dir, funding_dir=funding_dir)
+    check_funding = getattr(store, "check_funding", None)
+    if check_funding is not None:
+        check_funding()
     trials_report = report.run_all(store)
 
     result_obj: dict[str, Any] = {

@@ -21,6 +21,7 @@ from horizon.l1c.events import (
     spread_median,
     x_series,
 )
+from horizon.l1c.report import run_all
 
 
 @pytest.fixture(autouse=True)
@@ -198,30 +199,68 @@ def test_select_events_retrigger() -> None:
     assert chain_events == [burst_a, burst_c]
 
 
+class _OneMarketStore:
+    """Duck-typed store with one market and no funding, enough for report.run_all."""
+
+    def __init__(self, md: MarketData) -> None:
+        self._md = md
+
+    def market_ids(self) -> list[int]:
+        return [self._md.market_id]
+
+    def market(self, market_id: int) -> MarketData:
+        return self._md
+
+    def funding(self, market_id: int) -> tuple[np.ndarray, np.ndarray]:
+        return np.array([], dtype=np.int64), np.array([], dtype=np.float64)
+
+    def liq_summary(self) -> dict[str, int]:
+        return {"days": 1, "rows_side_inconsistent": 0, "rows_side_unchecked": 0, "liquidation_rows": 0}
+
+
+def _make_flat_active(n_min: int) -> MarketData:
+    """Market with a print of both sides at 100.0, 600 ms into every minute, and 1,000 USD traded per minute."""
+    md = make_test_md(n_min=n_min)
+    md.present[:] = True
+    md.buy_usd[:] = 500.0
+    md.sell_usd[:] = 500.0
+    md.last_px[:] = 100.0
+    ts = np.arange(n_min, dtype=np.float64) * 60_000.0 + 600.0
+    for name in ("first_buy", "first_sell", "last_buy", "last_sell"):
+        getattr(md, f"{name}_px")[:] = 100.0
+        getattr(md, f"{name}_ts")[:] = ts
+    return md
+
+
 def test_warm_up_burst_blocks_a_later_candidate_but_is_not_traded(monkeypatch: pytest.MonkeyPatch) -> None:
     """Rule 3: an event before EVENTS_FROM still blocks a candidate inside 125 minutes, and is itself not traded.
 
     EVENTS_FROM is minute 1,000. Warm-up burst W (200 to 202, E 203), candidate X at 327 (327 - 203 = 124 < 125) and
-    candidate Y at 1,500. select_events keeps W and Y, the traded events (E at or after EVENTS_FROM) are only Y, and
-    without W the same candidate X would be an event. Catches a retrigger that forgets warm-up events (X would be an
-    event and be traded) and a traded set that keeps the warm-up event.
+    candidate Y at 1,500. select_events keeps W and Y, and the real report.run_all counts 3 bursts, 3 candidates, 2
+    events and 1 traded event per S trial, with a report row only for Y. Without W the same candidate X would be an
+    event. Catches a retrigger that forgets warm-up events (X would be an event and be traded) and a traded set that
+    keeps the warm-up event.
     """
     monkeypatch.setattr(lock, "EVENTS_FROM_MS", 1_000 * lock.MINUTE_MS)
-    md = make_test_md(n_min=2_000)
+    monkeypatch.setattr(lock, "BOOT_RESAMPLES", 50)
+    md = _make_flat_active(1_700)
     for i0 in (200, 327, 1500):
         md.liq_sell_usd[i0 : i0 + 3] = 50_000.0
         md.n_liq_sell[i0 : i0 + 3] = 1
 
     candidates = find_candidates(md, "S")
     assert [c.i0 for c in candidates] == [200, 327, 1500]
-
     events = select_events(candidates)
     assert [e.i0 for e in events] == [200, 1500]
-    traded = [e for e in events if md.ms_of(e.e_index) >= lock.EVENTS_FROM_MS]
-    assert [e.i0 for e in traded] == [1500]
-
     # Control: with the warm-up burst removed, X is no longer blocked
     assert [e.i0 for e in select_events(candidates[1:])] == [327, 1500]
+
+    res = run_all(_OneMarketStore(md))  # type: ignore[arg-type]
+    for h in lock.EXIT_OFFSETS_MIN:
+        counts = res["trials"][f"S-{h}"]["counts"]
+        assert (counts["bursts"], counts["candidates"], counts["events"], counts["traded_events"]) == (3, 3, 2, 1)
+        assert counts["eligible"] == 1
+        assert [r["i0"] for r in res["rows"] if r["trial_id"] == f"S-{h}"] == [1500]
 
 
 def test_x_series() -> None:

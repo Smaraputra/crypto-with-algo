@@ -490,6 +490,29 @@ class Store:
         self._funding_cache[market_id] = res
         return res
 
+    def check_funding(self) -> None:
+        """Stop unless every perp market's funding manifest line is usable and covers the span end (rule 1 (iii))."""
+        required_last_ts = lock.HARD_END_MS // 1000 - 7200
+        for m_id in self.market_ids():
+            entry = self._funding_manifest.get(m_id)
+            if entry is None:
+                raise DataError(f"market {m_id} has no funding manifest line")
+            status = entry.get("status")
+            if status not in ("ok", "empty"):
+                raise DataError(f"market {m_id} funding manifest status is {status!r}, expected 'ok' or 'empty'")
+            if status == "empty":
+                continue
+            if entry.get("ends_checked") is not True:
+                raise DataError(f"market {m_id} funding manifest line has ends_checked {entry.get('ends_checked')!r}")
+            if entry.get("ended_early") is True:
+                continue
+            last_ts = entry.get("last_ts")
+            if not isinstance(last_ts, int) or isinstance(last_ts, bool) or last_ts < required_last_ts:
+                raise DataError(
+                    f"market {m_id} funding ends at last_ts {last_ts!r}, before the required {required_last_ts} "
+                    f"(span end {lock.HARD_END_MS // 1000} minus 2 hours)"
+                )
+
     def liq_summary(self) -> dict[str, Any]:
         """Aggregate liquidation counters across days in the study span."""
         n_days = len(self._liq_days)
