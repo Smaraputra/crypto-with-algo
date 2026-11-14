@@ -176,6 +176,7 @@ services:
       XDG_CACHE_HOME: /tmp
       TAPE_DIR: /tape
       TAPE_MARKETS_FILE: /config/markets.json
+      TAPE_FAST_COINS: BTC,ETH,SOL
     command: ["node_modules/.bin/tsx", "scripts/ops/tape-recorder.ts"]
     init: true
     # Time for the shutdown flush (bounded at 20 s in the recorder).

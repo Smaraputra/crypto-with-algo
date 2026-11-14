@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added: tape recorder 100 ms streams for chosen coins, and fee and account fields on prints
+- **Why:** the tape sampled top of book once a second, with 100 ms rows only from 1 s before to 3 s after each 5-minute mark. A study of forecasts at 1 to 30 seconds with a 300 to 500 ms taker delay cannot be measured on that. Data infrastructure only: nothing here trades, scores or signals, and no test may read the tape before a pre-registration with its own read rule.
+- **New streams:** `lighter-100ms` and `binance-100ms`, one row every 100 ms all day for the coins in the new variable `TAPE_FAST_COINS` (at most 8, each must be in the markets file, default none). The compose file sets `BTC,ETH,SOL`. A 100 ms row has the fields and the late rule of a 1 s row and no `g`. With no fast coin the sampler output is unchanged (an independent replay of 20,000 wake-ups against the previous sampler gave identical rows).
+- **Prints:** `lighter-trades` rows keep `tfee`, `mfee` (raw `taker_fee`, `maker_fee`), `askAcct` and `bidAcct` (the accounts of the sell and the buy order, the taker is `bidAcct` when `buy` is true) when the venue sent a valid value. A field that is present but invalid is left out and counted (`badTradeFields` in the heartbeat log). The venue omits a fee field on many prints (55 of 114 in the recorded fixture have no `taker_fee`), most likely when the fee is zero, which is not confirmed in its documentation.
+- **Gaps:** a `backpressure` gap line now names its `stream`, so dropped 100 ms rows are not read as a loss of the 1 s rows or the prints of that venue.
+- **Limits:** `TAPE_BUFFER_SOFT_MB` is now 1 to 4 (7 streams, at most 14 files open at an hour change). Binance stays on `depth5@100ms`, so its state in a row can be up to 100 ms old.
+- **Universe script:** `scripts/research/lighter-universe.ts` gains `--tape-markets-out`, which writes the selected markets as the three-field markets file the recorder accepts, validated with the recorder's own parser. The selection rule and its hash are unchanged.
+- **Not done:** not deployed. The universe freeze has not run (90 of the 150 recorder runs existed on 2026-11-14).
+
 ### Added: horizon-l1 result: ONE TRIAL PASSES (S-120, forced-sell long held 115 minutes), the claim line does not (ledger stays 4,497)
 - **Run:** one registered run on 2026-11-14 (VPS, research image, no network, 3.5 minutes) at code digest `f43d62d0c716...8d39`, registration commit `cbead3c8`, anchor matched. Trimmed record `scripts/research/py/records/horizon_l1_result.json` (per-event rows removed, the full file `~/lighter-track/horizon-e1/out/horizon_l1_result.json` on the VPS has sha256 `83e8d414...00c0`).
 - **Judged result (day clusters, bound at level 0.05 / 6, clauses a mean at least +5 bps, b bound above +1.3 bps, c at least 30 clusters, d at most 10% lost entries):**
