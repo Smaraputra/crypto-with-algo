@@ -9,7 +9,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { FakeTapeSockets, type FakeTapeSocket } from '@/test/fake-tape-socket';
 
 import { TapeRecorder, type TapeRecorderConfig } from './recorder';
-import type { GapRow, Heartbeat, TapeMarket } from './types';
+import { isDroppableStream, STREAM_NAMES, type GapRow, type Heartbeat, type TapeMarket } from './types';
 
 const B = Date.UTC(2026, 10, 11, 12, 5, 0);
 const S = B - 3_000;
@@ -105,7 +105,11 @@ function print(id: number, tradeId: number) {
   };
 }
 
-async function startRecorder(config: Partial<TapeRecorderConfig> = {}, statfs?: () => Promise<{ bavail: number; bsize: number }>) {
+async function startRecorder(
+  config: Partial<TapeRecorderConfig> = {},
+  statfs?: () => Promise<{ bavail: number; bsize: number }>,
+  fastCoins?: readonly string[]
+) {
   const sockets = new FakeTapeSockets();
   const logs: Array<{ event: string; fields: Record<string, unknown> }> = [];
   const recorder = new TapeRecorder({
@@ -119,6 +123,7 @@ async function startRecorder(config: Partial<TapeRecorderConfig> = {}, statfs?: 
     // The real disk's free space is not what these tests are about.
     config: { ...config, sink: { minFreeBytes: 0, ...config.sink } },
     statfs,
+    fastCoins,
   });
   await recorder.start();
   const lighter = sockets.byUrl('lighter.test')[0];
@@ -174,6 +179,90 @@ describe('TapeRecorder', () => {
     expect(binance.closed).toBe(true);
   });
 
+  it('records a 100 ms row per tick for the fast coins on both venues, next to the unchanged 1 s, burst and print files', async () => {
+    const { recorder, lighter, binance, logs } = await startRecorder({}, undefined, ['BTC']);
+    expect(logs.find((l) => l.event === 'starting')?.fields).toMatchObject({ fastCoins: ['BTC'] });
+    lighter.open();
+    lighter.message(book(1, 0, 100, 101, 100, 'subscribed'));
+    vi.advanceTimersByTime(1_000);
+    binance.open();
+    vi.advanceTimersByTime(2_500);
+    lighter.message(print(1, 1));
+    binance.message(depth(101.5, 100.5));
+    vi.advanceTimersByTime(3_500);
+    expect(Date.now()).toBe(B + 4_000);
+
+    await recorder.stop('SIGTERM');
+
+    // Ticks S + 100 ms to B + 4,000 ms: 7,000 ms / 100 ms = 70 rows, BTC only (NVDA is not a fast coin).
+    const lighterFast = rows('lighter-100ms');
+    expect(lighterFast).toHaveLength(70);
+    expect(lighterFast.map((r) => r.t)).toEqual(Array.from({ length: 70 }, (_, i) => S + 100 + i * 100));
+    expect(lighterFast.every((r) => r.coin === 'BTC' && r.ok === true && !('g' in r))).toBe(true);
+    expect(lighterFast[0]).toMatchObject({ bid: 100, ask: 101, bidSz: 5, askSz: 5 });
+    // Exactly 10 rows in the second after the boundary.
+    expect(lighterFast.filter((r) => (r.t as number) > B && (r.t as number) <= B + 1_000)).toHaveLength(10);
+
+    // Binance: no depth frame until S + 3,500, so the 35 ticks up to it are ok:false, the next 35 are ok:true.
+    const binanceFast = rows('binance-100ms');
+    expect(binanceFast).toHaveLength(70);
+    expect(binanceFast.map((r) => r.ok)).toEqual([...Array(35).fill(false), ...Array(35).fill(true)]);
+    expect(binanceFast[69]).toMatchObject({ coin: 'BTC', t: B + 4_000, bid: 100.5, ask: 101.5 });
+
+    // The other files are what they were without fast coins.
+    expect(rows('lighter-1s')).toHaveLength(14);
+    expect(rows('binance-1s')).toHaveLength(7);
+    expect(rows('lighter-burst')).toHaveLength(82);
+    expect(rows('binance-burst')).toHaveLength(41);
+    expect(rows('lighter-trades')).toEqual([
+      { t: B + 500, recv: B + 500, coin: 'BTC', px: 100, sz: 0.5, usd: 50, buy: true, type: 'trade' },
+    ]);
+  });
+
+  it('writes a backpressure gap line with its stream and without a file key', async () => {
+    const { recorder, lighter, logs } = await startRecorder({ sink: { softLimitBytes: 1 } }, undefined, ['BTC']);
+    lighter.open();
+    lighter.message(book(1, 0, 100, 101, 100, 'subscribed'));
+    vi.advanceTimersByTime(2_000);
+    await recorder.stop('SIGTERM');
+    const lines = gapLines().filter((g) => g.reason === 'backpressure');
+    expect(lines.length).toBeGreaterThan(0);
+    expect(lines.map((g) => g.stream).sort()).toContain('lighter-100ms');
+    for (const g of lines) {
+      expect(g.stream).toBeDefined();
+      expect('file' in g).toBe(false);
+    }
+    // The logged copy has no file key either (not even an undefined one).
+    for (const l of logs.filter((x) => x.event === 'gap' && x.fields.reason === 'backpressure')) {
+      expect('file' in l.fields).toBe(false);
+      expect(l.fields.stream).toBeDefined();
+    }
+  });
+
+  it('gives a fast coin without a Binance symbol a Lighter 100ms file only', async () => {
+    const { recorder, lighter } = await startRecorder({}, undefined, ['NVDA']);
+    lighter.open();
+    lighter.message(book(1, 0, 100, 101, 100, 'subscribed'));
+    vi.advanceTimersByTime(1_000);
+    await recorder.stop('SIGTERM');
+    const fast = rows('lighter-100ms');
+    expect(fast).toHaveLength(10);
+    expect(fast.every((r) => r.coin === 'NVDA' && r.ok === false)).toBe(true);
+    expect(fs.existsSync(hourFile('binance-100ms'))).toBe(false);
+  });
+
+  it('refuses a fast coin that is not in the markets file', () => {
+    expect(
+      () =>
+        new TapeRecorder({
+          markets: MARKETS,
+          dir,
+          socketFactory: new FakeTapeSockets().factory,
+          fastCoins: ['BTC', 'DOGE'],
+        })
+    ).toThrow('DOGE');
+  });
+
   it('writes the heartbeat every minute with the row count and the last gap', async () => {
     const { recorder, lighter } = await startRecorder();
     lighter.open();
@@ -202,11 +291,42 @@ describe('TapeRecorder', () => {
     await recorder.stop('SIGTERM');
   });
 
+  it('reports the count of invalid optional print fields in the heartbeat log', async () => {
+    const { recorder, lighter, logs } = await startRecorder();
+    lighter.open();
+    lighter.message(book(1, 0, 100, 101, 100, 'subscribed'));
+    lighter.message(print(1, 1));
+    vi.advanceTimersByTime(10_000);
+    const bad = print(1, 2);
+    (bad.trades[0] as Record<string, unknown>).taker_fee = '1e3';
+    (bad.trades[0] as Record<string, unknown>).bid_account_id = -5;
+    lighter.message(bad);
+    for (let i = 0; i < 5; i++) {
+      vi.advanceTimersByTime(10_000);
+      lighter.message({ type: 'pong' });
+    }
+    const beats = logs.filter((l) => l.event === 'heartbeat');
+    expect(beats.at(-1)?.fields).toMatchObject({ badTradeFields: 2 });
+    await recorder.stop('SIGTERM');
+  });
+
   it('writes a process-start gap from the previous heartbeat', async () => {
     fs.writeFileSync(path.join(dir, 'heartbeat.json'), JSON.stringify({ t: S - 90_000, stopped: false }));
     const { recorder } = await startRecorder();
     await recorder.stop('SIGTERM');
     expect(gapLines()).toEqual([{ t: S, venue: 'tape', coin: null, reason: 'process-start', from: S - 90_000, to: S }]);
+  });
+
+  it('refuses a fast coin listed twice, naming it', () => {
+    expect(
+      () =>
+        new TapeRecorder({
+          markets: MARKETS,
+          dir,
+          socketFactory: new FakeTapeSockets().factory,
+          fastCoins: ['BTC', 'NVDA', 'BTC'],
+        })
+    ).toThrow('fast coin BTC is listed twice');
   });
 
   it('records a Lighter outage: rows go ok:false, then gaps for the connection and the market', async () => {
@@ -309,5 +429,14 @@ describe('TapeRecorder', () => {
     const b = recorder.stop('SIGINT');
     expect(a).toBe(b);
     await a;
+  });
+});
+
+describe('isDroppableStream', () => {
+  it('lets the sink drop burst and 100ms rows under pressure, never 1 s rows or prints', () => {
+    expect(STREAM_NAMES.filter(isDroppableStream)).toEqual(['lighter-burst', 'binance-burst', 'lighter-100ms', 'binance-100ms']);
+    expect(isDroppableStream('lighter-1s')).toBe(false);
+    expect(isDroppableStream('binance-1s')).toBe(false);
+    expect(isDroppableStream('lighter-trades')).toBe(false);
   });
 });

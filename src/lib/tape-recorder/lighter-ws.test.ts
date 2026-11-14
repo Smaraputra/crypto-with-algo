@@ -230,6 +230,7 @@ describe('LighterFeed on the captured BTC session', () => {
       .map((l) => parseLighterFrame(l.raw))
       .flatMap((f) => (f.kind === 'trades' && !f.snapshot ? f.trades : []));
     expect(h.trades).toHaveLength(live.length);
+    // The raw print carries taker_fee 280, maker_fee 28, ask_account_id 750523 and bid_account_id 270812.
     expect(h.trades[0]).toEqual({
       t: 1794376210323,
       recv: expect.any(Number),
@@ -239,6 +240,10 @@ describe('LighterFeed on the captured BTC session', () => {
       usd: 11.093085,
       buy: false,
       type: 'trade',
+      tfee: 280,
+      mfee: 28,
+      askAcct: 750523,
+      bidAcct: 270812,
     });
   });
 
@@ -621,5 +626,167 @@ describe('LighterFeed work per frame and per tick (regression for the CPU report
     }
     expect(ticks).toBe(41);
     expect(h.feed.workStats()).toEqual({ sorts: 2 * N, walks: 8 * N, summaries: N });
+  });
+});
+
+describe('Lighter print fee and account fields', () => {
+  /** A raw print frame: one print per entry, the base fields plus that entry. */
+  function printsText(extras: Array<Record<string, unknown>>): string {
+    return JSON.stringify({
+      channel: 'trade:1',
+      liquidation_trades: [],
+      nonce: 1,
+      type: 'update/trade',
+      trades: extras.map((extra, i) => ({
+        trade_id: 7 + i,
+        type: 'trade',
+        size: '0.5',
+        price: '100.0',
+        usd_amount: '50.0',
+        is_maker_ask: true,
+        timestamp: T0 + i,
+        ...extra,
+      })),
+    });
+  }
+
+  const printText = (extra: Record<string, unknown>) => printsText([extra]);
+
+  function parsedTrade(extra: Record<string, unknown>) {
+    const frame = parseLighterFrame(printText(extra));
+    if (frame.kind !== 'trades') throw new Error(`not a print frame: ${frame.kind}`);
+    expect(frame.trades).toHaveLength(1);
+    return frame.trades[0];
+  }
+
+  it('carries the fees and the two account ids when the venue sent them', () => {
+    const t = parsedTrade({ taker_fee: 280, maker_fee: 28, ask_account_id: 750523, bid_account_id: 270812 });
+    expect(t).toMatchObject({ id: 7, takerFee: 280, makerFee: 28, askAccount: 750523, bidAccount: 270812 });
+    expect('badFields' in t).toBe(false);
+  });
+
+  it('has none of the four keys and counts nothing when the venue sent none', () => {
+    const t = parsedTrade({});
+    for (const key of ['takerFee', 'makerFee', 'askAccount', 'bidAccount', 'badFields']) expect(key in t).toBe(false);
+  });
+
+  it.each([
+    [12, 12],
+    ['12', 12],
+    [0, 0],
+    ['0', 0],
+    ['9007199254740991', 9007199254740991],
+  ])('accepts the account id %j as %d', (raw, expected) => {
+    const t = parsedTrade({ ask_account_id: raw, bid_account_id: raw });
+    expect(t).toMatchObject({ askAccount: expected, bidAccount: expected });
+    expect('badFields' in t).toBe(false);
+  });
+
+  it.each([
+    [' '],
+    ['0x1A'],
+    ['1e3'],
+    [''],
+    [null],
+    [true],
+    [{}],
+    [-1],
+    [1.5],
+    [2 ** 53],
+    ['-1'],
+    ['1.5'],
+    ['abc'],
+    ['12345678901234567'],
+    ['9007199254740993'],
+  ])('omits an account id of %j, counts it once and still accepts the print', (bad) => {
+    for (const key of ['ask_account_id', 'bid_account_id']) {
+      const t = parsedTrade({ [key]: bad, taker_fee: 1 });
+      expect(key === 'ask_account_id' ? 'askAccount' in t : 'bidAccount' in t).toBe(false);
+      expect(t).toMatchObject({ id: 7, price: 100, takerFee: 1, badFields: 1 });
+    }
+  });
+
+  it.each([
+    [280, 280],
+    ['280', 280],
+    ['0.5', 0.5],
+    [0, 0],
+    [-1, -1],
+    ['-1', -1],
+  ])('accepts the fee %j as %d', (raw, expected) => {
+    const t = parsedTrade({ taker_fee: raw, maker_fee: raw });
+    expect(t).toMatchObject({ takerFee: expected, makerFee: expected });
+    expect('badFields' in t).toBe(false);
+  });
+
+  it.each([['x'], [' '], ['1e3'], ['Infinity'], [null], [{}], [''], ['.5'], ['1.'], ['+1'], ['0x10'], [true]])(
+    'omits a fee of %j, counts it once and still accepts the print',
+    (bad) => {
+      for (const key of ['taker_fee', 'maker_fee']) {
+        const t = parsedTrade({ [key]: bad, ask_account_id: 3 });
+        expect('takerFee' in t || 'makerFee' in t).toBe(false);
+        expect(t).toMatchObject({ id: 7, askAccount: 3, badFields: 1 });
+      }
+    }
+  );
+
+  it('counts every invalid optional field of a print', () => {
+    const t = parsedTrade({ taker_fee: 'x', maker_fee: 28, ask_account_id: -1, bid_account_id: '0x1' });
+    expect(t).toMatchObject({ makerFee: 28, badFields: 3 });
+    expect('takerFee' in t || 'askAccount' in t || 'bidAccount' in t).toBe(false);
+  });
+
+  it('writes tfee, mfee, askAcct and bidAcct on the row, and no such keys (nor a count) when absent or invalid', () => {
+    const h = harness();
+    const socket = openAndSubscribe(h);
+    socket.message(tradeFrame('subscribed', 1, [T0 - 1_000], [1]));
+    socket.message(printText({ trade_id: 8, taker_fee: 280, maker_fee: 28, ask_account_id: 750523, bid_account_id: 270812 }));
+    socket.message(printText({ trade_id: 9, timestamp: T0 + 10, ask_account_id: -1 }));
+    expect(h.trades).toHaveLength(2);
+    // openAndSubscribe advances the fake clock by 400 * 1 * 2 + 100 = 900 ms before the frames arrive.
+    expect(h.trades[0]).toEqual({
+      t: T0,
+      recv: T0 + 900,
+      coin: 'BTC',
+      px: 100,
+      sz: 0.5,
+      usd: 50,
+      buy: true,
+      type: 'trade',
+      tfee: 280,
+      mfee: 28,
+      askAcct: 750523,
+      bidAcct: 270812,
+    });
+    for (const key of ['tfee', 'mfee', 'askAcct', 'bidAcct', 'badFields']) expect(key in h.trades[1]).toBe(false);
+  });
+
+  it('counts the invalid optional fields of the recorded prints, once each, and still records every print', () => {
+    const h = harness();
+    const socket = openAndSubscribe(h);
+    socket.message(tradeFrame('subscribed', 1, [T0 - 1_000], [1]));
+    expect(h.feed.counters.badTradeFields).toBe(0);
+    const frame = printsText([
+      // 2 invalid: taker_fee "1e3" and ask_account_id "0x1A".
+      { taker_fee: '1e3', maker_fee: 5, ask_account_id: '0x1A', bid_account_id: 12 },
+      // 0 invalid.
+      { taker_fee: 280, bid_account_id: '34' },
+      // 1 invalid: maker_fee null.
+      { maker_fee: null },
+      // 0 invalid: the optional fields are simply absent.
+      {},
+    ]);
+    socket.message(frame);
+    expect(h.trades).toHaveLength(4);
+    expect(h.feed.counters.badTradeFields).toBe(3);
+    expect(h.trades[0]).toMatchObject({ mfee: 5, bidAcct: 12 });
+    expect('tfee' in h.trades[0] || 'askAcct' in h.trades[0]).toBe(false);
+    expect(h.trades[1]).toMatchObject({ tfee: 280, bidAcct: 34 });
+    expect('mfee' in h.trades[2]).toBe(false);
+    for (const row of h.trades) expect('badFields' in row).toBe(false);
+    // The same frame again is all duplicates: nothing is recorded and nothing is counted twice.
+    socket.message(frame);
+    expect(h.trades).toHaveLength(4);
+    expect(h.feed.counters.badTradeFields).toBe(3);
   });
 });

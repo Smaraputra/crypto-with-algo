@@ -35,11 +35,17 @@
  *
  * Usage:
  *   npx tsx scripts/research/lighter-universe.ts --snapshots-dir <DIR> --order-books <JSON> --out <JSON> [--min-runs 150]
+ *     [--tape-markets-out <JSON>]
+ * --tape-markets-out also writes the selected markets as a tape recorder markets file (coin,
+ * lighterMarketId and binanceSymbol only, the three fields that recorder accepts).
  */
 
 import { createHash } from 'node:crypto';
 import { readdirSync, readFileSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
+
+import { parseMarkets } from '@/lib/tape-recorder/markets';
+import type { TapeMarket } from '@/lib/tape-recorder/types';
 
 export const DEFAULT_MIN_RUNS = 150;
 export const MAX_ROUND_TRIP_BPS = 2.5;
@@ -98,6 +104,8 @@ export interface UniverseArgs {
   orderBooks: string;
   out: string;
   minRuns: number;
+  /** Optional second output: the same markets as a tape recorder markets file. */
+  tapeMarketsOut?: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -309,6 +317,14 @@ export function marketsHash(markets: readonly UniverseMarket[]): string {
   return createHash('sha256').update(JSON.stringify(markets)).digest('hex');
 }
 
+/**
+ * The markets file of the tape recorder (scripts/ops/tape-recorder.ts) accepts exactly three fields per
+ * market and rejects any other, so the universe rows are projected here. Order is the universe order.
+ */
+export function toTapeMarkets(markets: readonly UniverseMarket[]): TapeMarket[] {
+  return markets.map((m) => ({ coin: m.coin, lighterMarketId: m.lighterMarketId, binanceSymbol: m.binanceSymbol }));
+}
+
 /** Builds the full output object from parsed inputs. Pure. */
 export function buildUniverse(
   parsed: readonly ParsedSnapshotText[],
@@ -352,7 +368,7 @@ export function parseArgs(argv: string[]): UniverseArgs {
     const arg = argv[i];
     if (!arg.startsWith('--')) throw new Error(`Unexpected argument "${arg}"`);
     const key = arg.slice(2);
-    if (!['snapshots-dir', 'order-books', 'out', 'min-runs'].includes(key)) {
+    if (!['snapshots-dir', 'order-books', 'out', 'min-runs', 'tape-markets-out'].includes(key)) {
       throw new Error(`Unknown flag "${arg}"`);
     }
     const value = argv[i + 1];
@@ -377,11 +393,15 @@ export function parseArgs(argv: string[]): UniverseArgs {
     orderBooks: flags.get('order-books')!,
     out: flags.get('out')!,
     minRuns,
+    ...(flags.has('tape-markets-out') ? { tapeMarketsOut: flags.get('tape-markets-out')! } : {}),
   };
 }
 
 export function main(argv: string[] = process.argv.slice(2)): number {
   const args = parseArgs(argv);
+  if (args.tapeMarketsOut !== undefined && resolve(args.tapeMarketsOut) === resolve(args.out)) {
+    throw new Error(`--tape-markets-out and --out are the same file (${resolve(args.out)}), which would overwrite the universe`);
+  }
 
   const files = readdirSync(args.snapshotsDir)
     .filter((name) => name.endsWith('.jsonl'))
@@ -397,6 +417,13 @@ export function main(argv: string[] = process.argv.slice(2)): number {
 
   console.log(`lighter-universe: ${universe.markets.length} markets from ${universe.generatedFrom.runs} runs, written to ${args.out}`);
   console.log(`markets sha256 ${marketsHash(universe.markets)}`);
+  if (args.tapeMarketsOut !== undefined) {
+    // The recorder's own validation (not empty, at most 249 markets, no duplicate Binance symbol), so a bad file fails here.
+    const tapeText = JSON.stringify(toTapeMarkets(universe.markets), null, 2) + '\n';
+    parseMarkets(tapeText, `tape markets file ${args.tapeMarketsOut}`);
+    writeFileSync(args.tapeMarketsOut, tapeText);
+    console.log(`tape markets file written to ${args.tapeMarketsOut}`);
+  }
   return 0;
 }
 

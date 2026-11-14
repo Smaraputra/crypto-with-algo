@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 
-import { burstBoundary, Sampler, type SamplerSource } from './sampler';
+import { burstBoundary, Sampler, type SamplerDeps, type SamplerSource } from './sampler';
 import type { BurstRow, GapReport, QuoteRow, QuoteState, StreamName } from './types';
 
 const B = Date.UTC(2026, 10, 11, 12, 5, 0);
@@ -222,5 +222,150 @@ describe('Sampler', () => {
   it('throws if used before start', () => {
     const { sampler } = make();
     expect(() => sampler.advance(B)).toThrow('start');
+  });
+});
+
+describe('Sampler fast rows (continuous 100 ms)', () => {
+  function makeFast(fast: SamplerDeps['fast'], source?: SamplerSource) {
+    const rows: Array<{ stream: StreamName; row: QuoteRow | BurstRow }> = [];
+    const gaps: GapReport[] = [];
+    const sampler = new Sampler({
+      coins: { lighter: ['BTC', 'ETH'], binance: ['BTC', 'ETH'] },
+      source: source ?? { quote: () => state() },
+      emit: (stream, row) => rows.push({ stream, row }),
+      onGap: (g) => gaps.push(g),
+      fast,
+    });
+    return { sampler, rows, gaps };
+  }
+
+  it('emits a 100ms row every tick for the fast coin only, and leaves the 1 s rows as they are', () => {
+    const { sampler, rows } = makeFast({ lighter: ['BTC'], binance: ['BTC'] });
+    // The grid starts at B + 20,100. Ten ticks reach B + 21,000, a whole second, far from any burst window.
+    sampler.start(B + 20_030);
+    let emitted = 0;
+    for (let now = B + 20_100; now <= B + 21_000; now += 100) emitted += sampler.advance(now);
+    const expectedTs = Array.from({ length: 10 }, (_, i) => B + 20_100 + i * 100);
+    for (const stream of ['lighter-100ms', 'binance-100ms'] as const) {
+      const fast = of(rows, stream);
+      expect(fast.map((r) => r.row.t)).toEqual(expectedTs);
+      expect(fast.every((r) => r.row.coin === 'BTC' && r.row.ok && r.row.st === r.row.t)).toBe(true);
+      expect(fast.some((r) => 'g' in r.row)).toBe(false);
+    }
+    expect(rows.filter((r) => r.stream.endsWith('100ms') && r.row.coin === 'ETH')).toHaveLength(0);
+    // One whole second (B + 21,000): BTC and ETH on each venue, as before.
+    for (const stream of ['lighter-1s', 'binance-1s'] as const) {
+      expect(of(rows, stream).map((r) => [r.row.t, r.row.coin])).toEqual([
+        [B + 21_000, 'BTC'],
+        [B + 21_000, 'ETH'],
+      ]);
+    }
+    expect(of(rows, 'lighter-burst')).toHaveLength(0);
+    // 10 ticks x 2 venues of fast rows + 2 coins x 2 venues of 1 s rows.
+    expect(emitted).toBe(24);
+    expect(rows).toHaveLength(24);
+  });
+
+  it('has the same row shape as a 1 s row for the same tick', () => {
+    const { sampler, rows } = makeFast({ lighter: ['BTC'], binance: ['BTC'] });
+    sampler.start(B + 20_900);
+    sampler.advance(B + 21_000);
+    const oneSecond = rows.find((r) => r.stream === 'lighter-1s' && r.row.coin === 'BTC');
+    const fast = rows.find((r) => r.stream === 'lighter-100ms');
+    expect(fast?.row).toEqual(oneSecond?.row);
+  });
+
+  it('wakes at every tick while a fast list is non-empty, and as before when there is none', () => {
+    const { sampler } = makeFast({ lighter: ['BTC'], binance: [] });
+    sampler.start(B + 20_030);
+    for (let i = 0; i < 10; i++) {
+      expect(sampler.nextDue).toBe(sampler.nextTick);
+      expect(sampler.nextTick).toBe(B + 20_100 + i * 100);
+      sampler.advance(sampler.nextDue);
+    }
+    // Binance alone is enough as well.
+    const binanceOnly = makeFast({ lighter: [], binance: ['ETH'] });
+    binanceOnly.sampler.start(B + 20_030);
+    expect(binanceOnly.sampler.nextDue).toBe(B + 20_100);
+
+    for (const fast of [{ lighter: [], binance: [] }, undefined]) {
+      const none = makeFast(fast);
+      none.sampler.start(B + 20_030);
+      expect(none.sampler.nextTick).toBe(B + 20_100);
+      expect(none.sampler.nextDue).toBe(B + 21_000);
+    }
+  });
+
+  it('gives a fast coin both a burst row (with g) and a 100ms row (without g) inside a burst window', () => {
+    const { sampler, rows } = makeFast({ lighter: ['BTC'], binance: ['BTC'] });
+    sampler.start(B - 1_000);
+    sampler.advance(B - 900);
+    // B - 900 is not a whole second, so there is no 1 s row. Burst: 2 coins x 2 venues, fast: 1 coin x 2 venues.
+    expect(rows.map((r) => r.stream)).toEqual([
+      'lighter-burst',
+      'lighter-burst',
+      'binance-burst',
+      'binance-burst',
+      'lighter-100ms',
+      'binance-100ms',
+    ]);
+    for (const venue of ['lighter', 'binance'] as const) {
+      const burst = rows.find((r) => r.stream === `${venue}-burst` && r.row.coin === 'BTC')?.row as BurstRow;
+      const fast = rows.find((r) => r.stream === `${venue}-100ms`)?.row as QuoteRow;
+      expect(burst.g).toBe(B);
+      expect(fast).not.toHaveProperty('g');
+      expect(fast).toEqual({ ...burst, g: undefined });
+      expect(Object.keys(fast)).toEqual(Object.keys(burst).filter((k) => k !== 'g'));
+      expect(fast.t).toBe(B - 900);
+    }
+  });
+
+  it('orders a tick that is a whole second inside a burst window: 1 s rows, burst rows, then fast rows', () => {
+    const rows: StreamName[] = [];
+    const sampler = new Sampler({
+      coins: { lighter: ['BTC'], binance: ['BTC'] },
+      source: { quote: () => state() },
+      emit: (stream) => rows.push(stream),
+      onGap: () => undefined,
+      fast: { lighter: ['BTC'], binance: ['BTC'] },
+    });
+    sampler.start(B - 100);
+    expect(sampler.advance(B)).toBe(6);
+    expect(rows).toEqual(['lighter-1s', 'binance-1s', 'lighter-burst', 'binance-burst', 'lighter-100ms', 'binance-100ms']);
+  });
+
+  it('marks a 100ms row sampled more than 50 ms late ok:false, reason late, with null prices', () => {
+    const { sampler, rows } = makeFast({ lighter: ['BTC'], binance: ['BTC'] });
+    sampler.start(B + 20_000);
+    // The only tick is B + 20,100, sampled 51 ms late.
+    sampler.advance(B + 20_151);
+    const fast = rows.filter((r) => r.stream.endsWith('100ms'));
+    expect(fast).toHaveLength(2);
+    for (const { row } of fast) {
+      expect(row).toMatchObject({
+        t: B + 20_100,
+        st: B + 20_151,
+        ok: false,
+        reason: 'late',
+        bid: null,
+        ask: null,
+        bidSz: null,
+        askSz: null,
+        rt100: null,
+        rt1000: null,
+        rt5000: null,
+        rt20000: null,
+        exch: 1,
+        recv: 2,
+      });
+    }
+  });
+
+  it('gives a coin listed for one venue only a row on that venue', () => {
+    const { sampler, rows } = makeFast({ lighter: ['BTC'], binance: [] });
+    sampler.start(B + 20_000);
+    sampler.advance(B + 20_100);
+    expect(of(rows, 'lighter-100ms')).toHaveLength(1);
+    expect(of(rows, 'binance-100ms')).toHaveLength(0);
   });
 });
