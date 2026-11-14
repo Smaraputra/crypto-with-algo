@@ -22,13 +22,15 @@ whole sample. The slice read here also falls after Lighter removed its oracle pr
 a different regime. S-120 was picked as the passing trial of six, so its +19.6 bps is likely to be an overestimate of
 the true mean (the winner's curse).
 
-HONEST POWER. The slice has 123 days, which gives about 100 day clusters. With a cluster standard deviation between
-130 and 160 bps the standard error is 13 to 16 bps, so the bound at level 0.05 clears +1.3 bps only when the sample
-mean is near 23 to 28 bps. If the true mean is +10 bps the chance of a pass is about 13 to 16%, at +20 bps about 31 to
-41%, at +30 bps about 55 to 71% (normal approximation, the two ends are the two standard deviations, and taking the
-smaller of two bounds costs a few more points). A fail is therefore weak evidence against the idea, a pass is moderate
-evidence for it, and the lock does not promise otherwise. Passing is not a licence to spend: it only keeps the idea
-alive for the owner's gates.
+HONEST POWER. The return-free event count of 2026-11-14 found 189 eligible forced-sell events on 73 days (and 132
+forced-buy events on 59 days) in the slice: only 73 of its 123 days have an eligible S-120 event, ETH and BTC carry
+125 of the 189 events, and October has 70. So the judged trial has about 73 day clusters. With a cluster standard
+deviation between 130 and 160 bps the standard error is 15 to 19 bps, so the bound at level 0.05 clears +1.3 bps only
+when the sample mean is near 27 to 33 bps. If the true mean is +10 bps the chance of a pass is about 11 to 14%, at +20
+bps about 25 to 33%, at +30 bps about 45 to 59% (normal approximation, the two ends are the two standard deviations,
+and taking the smaller of two bounds costs a few more points). A fail is therefore weak evidence against the idea, a
+pass is moderate evidence for it, and the lock does not promise otherwise. Passing is not a licence to spend: it only
+keeps the idea alive for the owner's gates.
 
 CODE IS PART OF THE LOCK. lock_digest() is the sha256 of the bytes of every horizon/l1c/*.py file (sorted by name, this
 file included). Every result records that digest and the git HEAD commit. Any change to a horizon/l1c/*.py file after
@@ -203,9 +205,9 @@ real data carry no synthetic flag). The commands panel, register-check and event
 
 PREDICTION (registered before any run, also the constant PREDICTION below): "Registered 2026-11-14 by the lead before
 any return of the confirmation slice was computed: the judged trial S-120 passes all four clauses with probability about
-0.12. Its cluster mean on the slice is positive with probability about 0.65 and above +11 bps (the November 2025 to
+0.10. Its cluster mean on the slice is positive with probability about 0.65 and above +11 bps (the November 2025 to
 June 2026 reading) with probability about 0.4. The claim line (bound of the excess above zero) holds with probability
-about 0.1. The most likely failure is clause (b), a bound that cannot clear +1.3 bps with about 100 noisy day clusters,
+about 0.1. The most likely failure is clause (b), a bound that cannot clear +1.3 bps with about 73 noisy day clusters,
 not a negative mean."
 """
 
@@ -220,10 +222,10 @@ LEDGER_ID = "horizon-l1c"
 
 PREDICTION = (
     "Registered 2026-11-14 by the lead before any return of the confirmation slice was computed: the judged trial "
-    "S-120 passes all four clauses with probability about 0.12. Its cluster mean on the slice is positive with "
+    "S-120 passes all four clauses with probability about 0.10. Its cluster mean on the slice is positive with "
     "probability about 0.65 and above +11 bps (the November 2025 to June 2026 reading) with probability about 0.4. "
     "The claim line (bound of the excess above zero) holds with probability about 0.1. The most likely failure is "
-    "clause (b), a bound that cannot clear +1.3 bps with about 100 noisy day clusters, not a negative mean."
+    "clause (b), a bound that cannot clear +1.3 bps with about 73 noisy day clusters, not a negative mean."
 )
 
 SIDES = ("S", "B")
