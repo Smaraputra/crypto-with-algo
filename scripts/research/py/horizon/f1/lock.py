@@ -54,7 +54,8 @@ when its gap ends. The command run refuses to run unless both anchors and the co
 registration anchor's spec digest equals spec_digest() and carries the owner's signature, the signed code digest
 equals lock_digest(), every file it reads matches the tape manifest and the hash log, and no file of the three streams
 exists in a read-span day folder without a manifest line. A defect of the code found after the second signature is
-corrected only by an amendment the owner signs, recorded in the data anchor with the new code digest. A run that stops
+corrected only by an amendment the owner signs, committed beside the code signature when it is given and recorded
+in the data anchor with the new code digest. A run that stops
 with an error before it has written or printed any statistic of the read span is not the first real run: it is
 logged, corrected by such an amendment, and every attempt is listed in the result. After the first real run nothing
 changes: any change needs a new ledger id. The command run refuses to run when the git working tree
@@ -97,7 +98,8 @@ SYNTHETIC marker alone never disables a guard.
    a 99th percentile of 1,617 ms on Lighter, the server clock being NTP-synchronised, 3.5% of rows were not ok (almost
    all sampled more than 50 ms late), and st - recv was above 2,000 ms on 0.004% of Lighter rows and 0.008% of Binance
    rows. Before the signature the same numbers (the percentiles taken over distinct frames, that is distinct pairs of
-   exch and recv) and the share of usable decision seconds (rule 2) are measured on at least PRE_SPAN_DAYS full days
+   exch and recv), the share of usable decision seconds (rule 2) and, per coin, the share of fill ticks t +
+   FILL_DELAY_MS whose row cannot fill an order sent at t (rule 6) are measured on at least PRE_SPAN_DAYS full days
    of the 100 ms streams and replace this sentence, and LATENCY_P90_MS and FILL_DELAY_MS are set from them by the
    formula of rule 6. No funding data is read (rule 6 keeps every
    position inside one clock hour, and Lighter settles funding on the hour: all 15,664 stamps of each of three funding
@@ -193,12 +195,16 @@ SYNTHETIC marker alone never disables a guard.
    shows an old book because the feed lags cannot fill. FILL_DELAY_MS = VENUE_HOLD_MS + 2 x LATENCY_P90_MS, raised to
    a multiple of 100 ms and at least 500: 700 ms from the measurement of 2026-11-13, to be confirmed on the 100 ms
    streams before the signature. THE ENTRY is sent at the decision instant st(t) and its fill tick is T_e = t +
-   FILL_DELAY_MS. THE EXIT is sent at T_e + 1,000 h and its fill tick is T_x = T_e + 1,000 h + FILL_DELAY_MS. A buy
+   FILL_DELAY_MS. THE EXIT is sent at E + 1,000 h, E being the tick of the row that can fill the entry and was used
+   (T_e under (i) below, the later candidate under (ii) or (iii)), and its fill tick is T_x = E + 1,000 h +
+   FILL_DELAY_MS. exch is the venue's clock and the sending instants are the server's clock; the server is
+   NTP-synchronised and the offset is taken as negligible. A buy
    fills at a row's ask and a sell at its bid (a long buys at entry and sells at exit, a short the reverse). ONE FILL
    RULE for both: (i) when the row with the fill tick T can fill the order, the fill is at that row; (ii) otherwise,
    when a row that can fill the order exists with tick in (T, T + FILL_SEARCH_MS = 2,000], the fill is MOVED: the
    worse price for the trade of that first later row and of the last present row before T (for an entry with tick in
-   [t, T), for an exit with tick in [T_e, T)), each at its own ask or bid; (iii) otherwise, when a row that can fill
+   [t, T), for an exit with tick in [E, T); when no such earlier row exists the later row alone is used), each at its
+   own ask or bid; (iii) otherwise, when a row that can fill
    the order exists later in the same UTC day, the fill is a FALLBACK: the worse price for the trade of that first
    later row and of the last present row before T as in (ii), each at its own ask or bid and then moved against the
    trade by its own spread (price x (1 + spread / 10,000) for a buy, price x (1 - spread / 10,000) for a sell); (iv)
@@ -208,12 +214,14 @@ SYNTHETIC marker alone never disables a guard.
    USD, that row's price is mid x (1 + rt100 / 20,000) for a buy and mid x (1 - rt100 / 20,000) for a sell, or, when
    rt100 is null, the touched price moved against the trade by the row's spread. The coin is free again at T_x, or at
    the tick of the later row when a MOVED or FALLBACK exit had one; after a LOST order it is free at once, subject to
-   the 9 seconds. A trade whose exit ends after the next whole hour is flagged CROSSED, no funding is charged for it
+   the 9 seconds. A trade whose exit ends after the first whole hour following t is flagged CROSSED, no funding is
+   charged for it
    (a limit of the study, counted in the report), and it counts in every clause. The net return of a trade in bps is
    10,000 x ln(exit / entry) for a long and its negative for a short. For a run with another fill delay D (clause (e)
    and the descriptive runs of rule 8) the whole path is simulated again with D in place of FILL_DELAY_MS and the
    earliest match at s + D - (FILL_DELAY_MS - VENUE_HOLD_MS - LATENCY_P90_MS), the signals, targets and model
-   unchanged.
+   unchanged (a descriptive run with D below VENUE_HOLD_MS + LATENCY_P90_MS fills earlier than the venue allows and
+   is labelled so).
 
 7. UNITS, CLUSTERS AND THE THREE TRIALS. TRIAL_IDS = ("F-5", "F-10", "F-30"), one per horizon. The cluster is the UTC
    day of the decision second, and a cluster's value V is the SUM of the net returns of the trades decided that day,
@@ -227,8 +235,10 @@ SYNTHETIC marker alone never disables a guard.
    generator drawing for the trials in TRIAL_IDS order, rng.integers(0, max(n, 1), size=(BOOT_RESAMPLES = 10,000,
    max(n, 1))) (n below 2 gives a NaN bound), numpy.quantile(method="linear"), and the t bound being mean - t.ppf(1 -
    TRIAL_ALPHA, n - 1) x s / sqrt(n) with ddof 1; (c) the trial has at least MIN_TRADES = 640 trades; (d) the fit gate
-   of rule 5 holds at the trial's own horizon; (e) the mean net return over all trades is above zero when every fill
-   of rule 6 is taken with the fill delay LATE_FILL_MS = FILL_DELAY_MS + 500 (the last paragraph of rule 6). VERDICT:
+   of rule 5 holds at the trial's own horizon; (e) the mean net return over all trades is at least LATE_MIN_MEAN_BPS =
+   PASS_MIN_MEAN_BPS / 2 = 0.1 when every
+   fill of rule 6 is taken with the fill delay LATE_FILL_MS = FILL_DELAY_MS + 500 (the last paragraph of rule 6;
+   half the bar of clause (a), because the order's path to the venue is not measured until the fill probe). VERDICT:
    a trial that fails a data clause is INCONCLUSIVE, whatever its result clauses say, and is never a pass. Its result
    clauses are still reported, and when its mean net return over all trades is at or below zero it counts as a fail
    for closing the route. The span is spent all the same: asking the question again needs a new ledger id and a new
@@ -274,8 +284,8 @@ SYNTHETIC marker alone never disables a guard.
     this id (the total becomes 4,501 when it is the next entry after horizon-l1c).
 
 11. AFTER THIS READ. The judged span is read once and is then spent for this idea. A pass does not make the rule
-    validated: it supports a decision under the tier 2 plan, the fill probe and a forward paper record. A fail ends it.
-    Neither outcome starts a new search on these days.
+    validated: it supports a decision under the tier 2 plan, the fill probe and a forward paper record. A fail or an
+    INCONCLUSIVE verdict ends it on this span. No outcome starts a new search on these days.
 
 PREDICTION (registered before any run, also the constant PREDICTION below): "Registered 2026-11-15 by the lead before
 any day of the read span existed: at least one of the three trials passes with probability about 0.07 (an independent
@@ -382,6 +392,7 @@ MIN_TRADES = 640
 MIN_DAYS = 20
 MIN_USABLE_SECONDS = int(MIN_DAYS * DAY_S * len(COINS) * DAY_MIN_USABLE)
 MAX_LOST_SHARE = 0.10
+LATE_MIN_MEAN_BPS = PASS_MIN_MEAN_BPS / 2
 
 __all__ = ["COINS", "HORIZONS_S", "LEDGER_ID", "PREDICTION", "STREAMS", "TRIALS", "TRIAL_IDS"]
 
