@@ -32,7 +32,7 @@ function makeSyntheticCoin(
   startMs: number,
   bars: number,
   scoreFn: (i: number, t: number) => number,
-  priceFn: (i: number, t: number) => number = () => 100
+  priceFn: ((i: number, t: number) => number) | null = null
 ): CoinSeries {
   const t: number[] = [];
   const score: number[] = [];
@@ -41,7 +41,7 @@ function makeSyntheticCoin(
     const barT = startMs + i * BAR_MS;
     t.push(barT);
     score.push(scoreFn(i, barT));
-    perpOpen.set(barT, priceFn(i, barT));
+    perpOpen.set(barT, priceFn === null ? 100 : priceFn(i, barT));
   }
   return {
     symbol,
