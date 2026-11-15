@@ -1,0 +1,399 @@
+import { describe, expect, it } from 'vitest';
+import {
+  DEFAULT_CLI_CALLER,
+  parseTraderArgs,
+  TRADER_USAGE,
+  type ParsedCli,
+} from './cli-core';
+
+describe('parseTraderArgs', () => {
+  const fixedNow = Date.UTC(2026, 10, 15, 12, 0, 0); // 1763208000000
+
+  describe('accepted command examples with exact parsed object', () => {
+    it('parses status with default caller', () => {
+      const parsed = parseTraderArgs(['status'], fixedNow);
+      expect(parsed).toEqual<ParsedCli>({
+        command: { name: 'status' },
+        caller: DEFAULT_CLI_CALLER,
+      });
+    });
+
+    it('parses account with required book', () => {
+      const parsed = parseTraderArgs(['account', '--book', 'control'], fixedNow);
+      expect(parsed).toEqual<ParsedCli>({
+        command: { name: 'account', book: 'control' },
+        caller: DEFAULT_CLI_CALLER,
+      });
+    });
+
+    it('parses positions with all optional flags', () => {
+      const parsed = parseTraderArgs(
+        ['positions', '--book', 'p1a', '--status', 'open', '--limit', '50'],
+        fixedNow
+      );
+      expect(parsed).toEqual<ParsedCli>({
+        command: { name: 'positions', book: 'p1a', status: 'open', limit: 50 },
+        caller: DEFAULT_CLI_CALLER,
+      });
+    });
+
+    it('parses orders with all optional flags', () => {
+      const parsed = parseTraderArgs(
+        [
+          'orders',
+          '--book',
+          'manual',
+          '--status',
+          'resting',
+          '--from',
+          '2026-11-15',
+          '--to',
+          '2026-11-16',
+          '--limit',
+          '10',
+        ],
+        fixedNow
+      );
+      expect(parsed).toEqual<ParsedCli>({
+        command: {
+          name: 'orders',
+          book: 'manual',
+          status: 'resting',
+          fromMs: Date.UTC(2026, 10, 15),
+          toMs: Date.UTC(2026, 10, 16),
+          limit: 10,
+        },
+        caller: DEFAULT_CLI_CALLER,
+      });
+    });
+
+    it('parses fills with all optional flags', () => {
+      const parsed = parseTraderArgs(
+        ['fills', '--book', 'control', '--from', '1000', '--to', '2000', '--limit', '25'],
+        fixedNow
+      );
+      expect(parsed).toEqual<ParsedCli>({
+        command: {
+          name: 'fills',
+          book: 'control',
+          fromMs: 1000,
+          toMs: 2000,
+          limit: 25,
+        },
+        caller: DEFAULT_CLI_CALLER,
+      });
+    });
+
+    it('parses funding with all optional flags', () => {
+      const parsed = parseTraderArgs(
+        ['funding', '--book', 'p1a', '--from', '1000', '--to', '2000', '--limit', '5'],
+        fixedNow
+      );
+      expect(parsed).toEqual<ParsedCli>({
+        command: {
+          name: 'funding',
+          book: 'p1a',
+          fromMs: 1000,
+          toMs: 2000,
+          limit: 5,
+        },
+        caller: DEFAULT_CLI_CALLER,
+      });
+    });
+
+    it('parses scores with all optional flags', () => {
+      const parsed = parseTraderArgs(
+        ['scores', '--symbol', 'BTCUSDT', '--from', '1000', '--to', '2000', '--limit', '100'],
+        fixedNow
+      );
+      expect(parsed).toEqual<ParsedCli>({
+        command: {
+          name: 'scores',
+          symbol: 'BTCUSDT',
+          fromMs: 1000,
+          toMs: 2000,
+          limit: 100,
+        },
+        caller: DEFAULT_CLI_CALLER,
+      });
+    });
+
+    it('parses explain with positional orderId', () => {
+      const parsed = parseTraderArgs(['explain', 'ord-42'], fixedNow);
+      expect(parsed).toEqual<ParsedCli>({
+        command: { name: 'explain', orderId: 'ord-42' },
+        caller: DEFAULT_CLI_CALLER,
+      });
+    });
+
+    it('parses performance with explicit --to', () => {
+      const parsed = parseTraderArgs(
+        ['performance', '--book', 'control', '--from', '1000', '--to', '5000'],
+        fixedNow
+      );
+      expect(parsed).toEqual<ParsedCli>({
+        command: {
+          name: 'performance',
+          book: 'control',
+          fromMs: 1000,
+          toMs: 5000,
+        },
+        caller: DEFAULT_CLI_CALLER,
+      });
+    });
+
+    it('parses performance resolving missing --to to nowMs', () => {
+      const parsed = parseTraderArgs(
+        ['performance', '--book', 'control', '--from', '1000'],
+        fixedNow
+      );
+      expect(parsed).toEqual<ParsedCli>({
+        command: {
+          name: 'performance',
+          book: 'control',
+          fromMs: 1000,
+          toMs: fixedNow,
+        },
+        caller: DEFAULT_CLI_CALLER,
+      });
+    });
+
+    it('parses audit with all optional flags', () => {
+      const parsed = parseTraderArgs(
+        ['audit', '--kind', 'cli_call', '--from', '1000', '--to', '2000', '--limit', '30'],
+        fixedNow
+      );
+      expect(parsed).toEqual<ParsedCli>({
+        command: {
+          name: 'audit',
+          kind: 'cli_call',
+          fromMs: 1000,
+          toMs: 2000,
+          limit: 30,
+        },
+        caller: DEFAULT_CLI_CALLER,
+      });
+    });
+
+    it('parses changes command', () => {
+      const parsed = parseTraderArgs(['changes'], fixedNow);
+      expect(parsed).toEqual<ParsedCli>({
+        command: { name: 'changes' },
+        caller: DEFAULT_CLI_CALLER,
+      });
+    });
+
+    it('parses evaluate with positional symbol', () => {
+      const parsed = parseTraderArgs(['evaluate', 'SOLUSDT'], fixedNow);
+      expect(parsed).toEqual<ParsedCli>({
+        command: { name: 'evaluate', symbol: 'SOLUSDT' },
+        caller: DEFAULT_CLI_CALLER,
+      });
+    });
+
+    it('parses pause command', () => {
+      const parsed = parseTraderArgs(['pause'], fixedNow);
+      expect(parsed).toEqual<ParsedCli>({
+        command: { name: 'pause' },
+        caller: DEFAULT_CLI_CALLER,
+      });
+    });
+
+    it('parses resume command', () => {
+      const parsed = parseTraderArgs(['resume'], fixedNow);
+      expect(parsed).toEqual<ParsedCli>({
+        command: { name: 'resume' },
+        caller: DEFAULT_CLI_CALLER,
+      });
+    });
+
+    it('parses kill command', () => {
+      const parsed = parseTraderArgs(['kill'], fixedNow);
+      expect(parsed).toEqual<ParsedCli>({
+        command: { name: 'kill' },
+        caller: DEFAULT_CLI_CALLER,
+      });
+    });
+
+    it('parses unkill command', () => {
+      const parsed = parseTraderArgs(['unkill'], fixedNow);
+      expect(parsed).toEqual<ParsedCli>({
+        command: { name: 'unkill' },
+        caller: DEFAULT_CLI_CALLER,
+      });
+    });
+
+    it('parses flatten command', () => {
+      const parsed = parseTraderArgs(['flatten'], fixedNow);
+      expect(parsed).toEqual<ParsedCli>({
+        command: { name: 'flatten' },
+        caller: DEFAULT_CLI_CALLER,
+      });
+    });
+  });
+
+  describe('date forms and caller', () => {
+    it('accepts ISO date string (YYYY-MM-DD) read as UTC', () => {
+      const parsed = parseTraderArgs(
+        ['orders', '--from', '2026-11-15', '--to', '2026-11-16'],
+        fixedNow
+      );
+      expect(parsed.command).toMatchObject({
+        fromMs: Date.UTC(2026, 10, 15, 0, 0, 0),
+        toMs: Date.UTC(2026, 10, 16, 0, 0, 0),
+      });
+    });
+
+    it('accepts ISO date-time string read as UTC', () => {
+      const parsed = parseTraderArgs(
+        ['orders', '--from', '2026-11-15T08:00:00Z', '--to', '2026-11-15T12:00:00Z'],
+        fixedNow
+      );
+      expect(parsed.command).toMatchObject({
+        fromMs: Date.UTC(2026, 10, 15, 8, 0, 0),
+        toMs: Date.UTC(2026, 10, 15, 12, 0, 0),
+      });
+    });
+
+    it('accepts whole number epoch milliseconds', () => {
+      const parsed = parseTraderArgs(
+        ['orders', '--from', '1700000000000', '--to', '1700000050000'],
+        fixedNow
+      );
+      expect(parsed.command).toMatchObject({
+        fromMs: 1700000000000,
+        toMs: 1700000050000,
+      });
+    });
+
+    it('uses DEFAULT_CLI_CALLER when --caller is omitted', () => {
+      const parsed = parseTraderArgs(['status'], fixedNow);
+      expect(parsed.caller).toBe('cli');
+      expect(parsed.caller).toBe(DEFAULT_CLI_CALLER);
+    });
+
+    it('accepts valid custom caller', () => {
+      const parsed = parseTraderArgs(['status', '--caller', 'session.1:ops-user_99'], fixedNow);
+      expect(parsed.caller).toBe('session.1:ops-user_99');
+    });
+  });
+
+  describe('refusals for each rule', () => {
+    it('throws RangeError on empty argv', () => {
+      expect(() => parseTraderArgs([], fixedNow)).toThrow(RangeError);
+    });
+
+    it('throws RangeError on unknown command', () => {
+      expect(() => parseTraderArgs(['unknown_cmd'], fixedNow)).toThrow(RangeError);
+    });
+
+    it('throws RangeError on unknown flag for a command', () => {
+      expect(() => parseTraderArgs(['status', '--unknown'], fixedNow)).toThrow(RangeError);
+      expect(() => parseTraderArgs(['account', '--book', 'control', '--limit', '10'], fixedNow)).toThrow(
+        RangeError
+      );
+    });
+
+    it('throws RangeError on flag without value', () => {
+      expect(() => parseTraderArgs(['status', '--caller'], fixedNow)).toThrow(RangeError);
+      expect(() => parseTraderArgs(['account', '--book'], fixedNow)).toThrow(RangeError);
+      expect(() => parseTraderArgs(['account', '--book', '--caller', 'ops'], fixedNow)).toThrow(
+        RangeError
+      );
+    });
+
+    it('throws RangeError on repeated flag', () => {
+      expect(() =>
+        parseTraderArgs(['account', '--book', 'control', '--book', 'p1a'], fixedNow)
+      ).toThrow(RangeError);
+      expect(() => parseTraderArgs(['status', '--caller', 'a', '--caller', 'b'], fixedNow)).toThrow(
+        RangeError
+      );
+    });
+
+    it('throws RangeError on bad book', () => {
+      expect(() => parseTraderArgs(['account', '--book', 'bogus'], fixedNow)).toThrow(RangeError);
+      expect(() => parseTraderArgs(['positions', '--book', 'invalid'], fixedNow)).toThrow(RangeError);
+    });
+
+    it('throws RangeError on a position status given to orders', () => {
+      expect(() =>
+        parseTraderArgs(['orders', '--status', 'open'], fixedNow)
+      ).toThrow(RangeError);
+      expect(() =>
+        parseTraderArgs(['orders', '--status', 'closed'], fixedNow)
+      ).toThrow(RangeError);
+    });
+
+    it('throws RangeError on an order status given to positions', () => {
+      expect(() =>
+        parseTraderArgs(['positions', '--status', 'resting'], fixedNow)
+      ).toThrow(RangeError);
+      expect(() =>
+        parseTraderArgs(['positions', '--status', 'filled'], fixedNow)
+      ).toThrow(RangeError);
+    });
+
+    it('throws RangeError on lower-case symbol', () => {
+      expect(() => parseTraderArgs(['scores', '--symbol', 'btcusdt'], fixedNow)).toThrow(RangeError);
+      expect(() => parseTraderArgs(['evaluate', 'btcusdt'], fixedNow)).toThrow(RangeError);
+    });
+
+    it('throws RangeError on a 129-character order id', () => {
+      const longId = 'a'.repeat(129);
+      expect(() => parseTraderArgs(['explain', longId], fixedNow)).toThrow(RangeError);
+    });
+
+    it('throws RangeError on --to not after --from', () => {
+      // --to equal to --from
+      expect(() =>
+        parseTraderArgs(['orders', '--from', '1000', '--to', '1000'], fixedNow)
+      ).toThrow(RangeError);
+      // --to before --from
+      expect(() =>
+        parseTraderArgs(['orders', '--from', '2000', '--to', '1000'], fixedNow)
+      ).toThrow(RangeError);
+    });
+
+    it('throws RangeError on performance without --from', () => {
+      expect(() => parseTraderArgs(['performance', '--book', 'control'], fixedNow)).toThrow(
+        RangeError
+      );
+    });
+
+    it('throws RangeError on performance without --book', () => {
+      expect(() => parseTraderArgs(['performance', '--from', '1000'], fixedNow)).toThrow(RangeError);
+    });
+
+    it('throws RangeError on limit 0 and 1001', () => {
+      expect(() => parseTraderArgs(['positions', '--limit', '0'], fixedNow)).toThrow(RangeError);
+      expect(() => parseTraderArgs(['positions', '--limit', '1001'], fixedNow)).toThrow(RangeError);
+    });
+
+    it('throws RangeError on caller engine in any case', () => {
+      expect(() => parseTraderArgs(['status', '--caller', 'engine'], fixedNow)).toThrow(RangeError);
+      expect(() => parseTraderArgs(['status', '--caller', 'Engine'], fixedNow)).toThrow(RangeError);
+      expect(() => parseTraderArgs(['status', '--caller', 'ENGINE'], fixedNow)).toThrow(RangeError);
+    });
+
+    it('throws RangeError on caller api in any case', () => {
+      expect(() => parseTraderArgs(['status', '--caller', 'api'], fixedNow)).toThrow(RangeError);
+      expect(() => parseTraderArgs(['status', '--caller', 'Api'], fixedNow)).toThrow(RangeError);
+      expect(() => parseTraderArgs(['status', '--caller', 'API'], fixedNow)).toThrow(RangeError);
+    });
+
+    it('throws RangeError on caller with a space', () => {
+      expect(() => parseTraderArgs(['status', '--caller', 'user 1'], fixedNow)).toThrow(RangeError);
+    });
+  });
+
+  describe('TRADER_USAGE', () => {
+    it('lists every command with its flags, one line each', () => {
+      const lines = TRADER_USAGE.trim().split('\n');
+      expect(lines).toHaveLength(17);
+      for (const line of lines) {
+        expect(line.startsWith('trader.ts ')).toBe(true);
+      }
+    });
+  });
+});
