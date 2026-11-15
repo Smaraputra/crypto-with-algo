@@ -25,12 +25,20 @@ import {
   normalizeLimit,
   MAX_LIST_LIMIT,
   DEFAULT_LIST_LIMIT,
+  assertId,
+  assertBook,
+  assertSymbol,
+  countOrders,
+  countPositions,
 } from './store';
 import * as store from './store';
 import { TraderState } from '@/lib/models/trader-state';
+import { TraderAudit } from '@/lib/models/trader-audit';
 import {
   DEFAULT_ENGINE_STATE,
+  type OrderStatus,
   type TraderAuditRecord,
+  type TraderBook,
   type TraderFillRecord,
   type TraderOrderRecord,
   type TraderPositionRecord,
@@ -75,6 +83,44 @@ describe('trader store db integration', () => {
     closedAt: null,
     closeReason: null,
   };
+
+  const makeOrder = (over: Partial<TraderOrderRecord> = {}): TraderOrderRecord => ({ ...sampleOrder, ...over });
+  const makePosition = (over: Partial<TraderPositionRecord> = {}): TraderPositionRecord => ({
+    positionId: 'pos-make',
+    book: 'control',
+    engineVersion: 1,
+    ruleId: 'r1',
+    symbol: 'BTCUSDT',
+    side: 'long',
+    qty: 1,
+    entryPrice: 100,
+    entryT: 1000,
+    exitPlan: { timeStopAt: null, stopPrice: null },
+    status: 'open',
+    exitPrice: null,
+    exitT: null,
+    exitReason: null,
+    fees: 0,
+    funding: 0,
+    realisedPnl: null,
+    ...over,
+  });
+  const makeFill = (over: Partial<TraderFillRecord> = {}): TraderFillRecord => ({
+    fillId: 'fill-make',
+    orderId: 'ord-make',
+    book: 'control',
+    engineVersion: 1,
+    symbol: 'BTCUSDT',
+    side: 'buy',
+    price: 100,
+    qty: 1,
+    fee: 0.05,
+    liquidity: 'taker',
+    t: 1000,
+    bid: 99.9,
+    ask: 100,
+    ...over,
+  });
 
   it('insertOrder then getOrder returns deeply equal record without extra keys, and null for unknown', async () => {
     await insertOrder(sampleOrder);
@@ -546,7 +592,11 @@ describe('trader store db integration', () => {
 
   it('reads a null or missing kill or pause flag as set (fail closed)', async () => {
     await patchEngineState({ killed: true, paused: true });
-    await patchEngineState({ killed: null as unknown as boolean, paused: null as unknown as boolean });
+    // The store refuses a null flag, so the broken row is written past it.
+    await expect(
+      patchEngineState({ killed: null as unknown as boolean, paused: null as unknown as boolean })
+    ).rejects.toThrow(TypeError);
+    await TraderState.collection.updateOne({ key: 'engine' }, { $set: { killed: null, paused: null } });
     let state = await getEngineState();
     expect(state.killed).toBe(true);
     expect(state.paused).toBe(true);
@@ -572,6 +622,242 @@ describe('trader store db integration', () => {
     const state = await getEngineState();
     expect(state).toMatchObject({ paused: true, heartbeatAt: 7, engineVersion: 1 });
     expect(await TraderState.countDocuments()).toBe(1);
+  });
+
+  it('a state patch cannot rename the row, add a field or carry a wrong type', async () => {
+    await patchEngineState({ killed: true, changedBy: 'ops', changedAt: 5 });
+    await expect(patchEngineState({ key: 'other' } as never)).rejects.toThrow(RangeError);
+    await expect(patchEngineState({ $set: { killed: false } } as never)).rejects.toThrow(RangeError);
+    await expect(patchEngineState({ killed: 'false' } as never)).rejects.toThrow(TypeError);
+    await expect(patchEngineState({ heartbeatAt: Number.POSITIVE_INFINITY })).rejects.toThrow(RangeError);
+    await expect(patchEngineState({ changedBy: 'not a label!' })).rejects.toThrow(RangeError);
+    await expect(patchEngineState({ changedBy: { $ne: null } } as never)).rejects.toThrow(RangeError);
+    await expect(patchEngineState(null as never)).rejects.toThrow(TypeError);
+    // The kill survived every refused patch, and there is still exactly one row.
+    const state = await getEngineState();
+    expect(state.killed).toBe(true);
+    expect(state.changedBy).toBe('ops');
+    expect(await TraderState.countDocuments()).toBe(1);
+    expect(await TraderState.countDocuments({ key: 'engine' })).toBe(1);
+  });
+
+  it('closeOrder checks its patch and updateOpenPosition checks the exit plan', async () => {
+    await insertOrder(makeOrder({ orderId: 'co-1' }));
+    await expect(
+      closeOrder('co-1', { status: 'bogus' as never, closedAt: 10, closeReason: 'x' })
+    ).rejects.toThrow(RangeError);
+    await expect(
+      closeOrder('co-1', { status: 'resting' as never, closedAt: 10, closeReason: 'x' })
+    ).rejects.toThrow(RangeError);
+    await expect(
+      closeOrder('co-1', { status: 'cancelled', closedAt: Number.POSITIVE_INFINITY, closeReason: 'x' })
+    ).rejects.toThrow();
+    await expect(
+      closeOrder('co-1', { status: 'cancelled', closedAt: 10, closeReason: { $ne: null } as never })
+    ).rejects.toThrow(TypeError);
+    expect((await getOrder('co-1'))?.status).toBe('resting');
+
+    await insertPosition(makePosition({ positionId: 'xp-1', exitPlan: { timeStopAt: 500, stopPrice: 90 } }));
+    for (const bad of [
+      null,
+      { $ne: null },
+      { timeStopAt: Number.POSITIVE_INFINITY, stopPrice: null },
+      { timeStopAt: 500, stopPrice: -1 },
+      { timeStopAt: 500 },
+      { timeStopAt: 500, stopPrice: 90, extra: 1 },
+    ]) {
+      await expect(updateOpenPosition('xp-1', { exitPlan: bad as never })).rejects.toThrow();
+    }
+    expect((await getPosition('xp-1'))?.exitPlan).toEqual({ timeStopAt: 500, stopPrice: 90 });
+    expect(await updateOpenPosition('xp-1', { exitPlan: { timeStopAt: null, stopPrice: null } })).toBe(true);
+  });
+
+  it('insert functions refuse an id longer than 128 characters', async () => {
+    const long = 'x'.repeat(129);
+    await expect(insertOrder(makeOrder({ orderId: long }))).rejects.toThrow(TypeError);
+    await expect(insertOrder(makeOrder({ orderId: 'ok-1', replacesOrderId: long }))).rejects.toThrow(TypeError);
+    await expect(insertPosition(makePosition({ positionId: long }))).rejects.toThrow(TypeError);
+    await expect(insertFill(makeFill({ fillId: long }))).rejects.toThrow(TypeError);
+    await expect(insertFill(makeFill({ fillId: 'f-ok', orderId: long }))).rejects.toThrow(TypeError);
+    expect(await listOrders({})).toEqual([]);
+  });
+
+  it('input checks: an object in place of a book is refused before any query, also with rows present', async () => {
+    await insertOrder(makeOrder({ orderId: 'seed-1', book: 'control' }));
+    await insertOrder(makeOrder({ orderId: 'seed-2', book: 'manual', symbol: 'ETHUSDT' }));
+    await expect(countPositions({ book: { $ne: null } as never, status: 'open' })).rejects.toThrow(RangeError);
+    const badBook = { $ne: null } as unknown as TraderBook;
+    await expect(listOrders({ book: badBook })).rejects.toThrow(RangeError);
+    await expect(listFills({ book: badBook })).rejects.toThrow(RangeError);
+    await expect(listPositions({ book: badBook })).rejects.toThrow(RangeError);
+    await expect(listClosedPositions({ book: badBook, fromMs: 0, toMs: 1000 })).rejects.toThrow(RangeError);
+  });
+
+  it('input checks: listOrders rejects invalid symbol, status, empty book, and NaN fromMs', async () => {
+    await expect(listOrders({ symbol: { $gt: '' } as unknown as string })).rejects.toThrow(RangeError);
+    await expect(listOrders({ status: 'open' as unknown as OrderStatus })).rejects.toThrow(RangeError);
+    await expect(listOrders({ book: '' as unknown as TraderBook })).rejects.toThrow(RangeError);
+    await expect(listOrders({ fromMs: Number.NaN })).rejects.toThrow();
+  });
+
+  it('input checks: getOrder, getPosition, listAuditForOrder, closeOrder, closePosition, updateOpenPosition reject object id with TypeError', async () => {
+    const badId = { $ne: null } as unknown as string;
+    await expect(getOrder(badId)).rejects.toThrow(TypeError);
+    await expect(getPosition(badId)).rejects.toThrow(TypeError);
+    await expect(listAuditForOrder(badId)).rejects.toThrow(TypeError);
+    await expect(closePosition(badId, { exitPrice: 100, exitT: 1000, exitReason: 'tp', fees: 0, funding: 0, realisedPnl: 0 })).rejects.toThrow(TypeError);
+    await expect(updateOpenPosition(badId, { fees: 1 })).rejects.toThrow(TypeError);
+
+    // closeOrder with bad orderId writes nothing: existing resting order still rests
+    await insertOrder(sampleOrder);
+    await expect(closeOrder(badId, { status: 'cancelled', closedAt: 2000, closeReason: 'test' })).rejects.toThrow(TypeError);
+    const orderStillResting = await getOrder('ord-100');
+    expect(orderStillResting?.status).toBe('resting');
+
+    // closeOrder with bad patch.positionId rejects with TypeError
+    await expect(closeOrder('ord-100', { status: 'filled', closedAt: 2000, closeReason: 'test', positionId: badId })).rejects.toThrow(TypeError);
+  });
+
+  it('input checks: getOrder rejects id longer than 128 characters with TypeError', async () => {
+    await expect(getOrder('x'.repeat(129))).rejects.toThrow(TypeError);
+  });
+
+  it('input checks: insertOrder rejects invalid book and symbol with RangeError', async () => {
+    await expect(insertOrder({ ...sampleOrder, orderId: 'ord-bad-book', book: 'other' as unknown as TraderBook })).rejects.toThrow(RangeError);
+    expect(await getOrder('ord-bad-book')).toBeNull();
+
+    await expect(insertOrder({ ...sampleOrder, orderId: 'ord-bad-sym', symbol: 'btc/usdt' })).rejects.toThrow(RangeError);
+    expect(await getOrder('ord-bad-sym')).toBeNull();
+  });
+
+  it('input checks: appendAudit rejects bad kind with RangeError; writes with book: null and symbol: null and valid kind', async () => {
+    const badKindAudit: TraderAuditRecord = {
+      t: 1000,
+      kind: 'Bad Kind',
+      caller: 'engine',
+      engineVersion: 1,
+      book: null,
+      symbol: null,
+      detail: {},
+    };
+    await expect(appendAudit(badKindAudit)).rejects.toThrow(RangeError);
+
+    const validAudit: TraderAuditRecord = {
+      t: 1000,
+      kind: 'engine_start',
+      caller: 'engine',
+      engineVersion: 1,
+      book: null,
+      symbol: null,
+      detail: { ok: true },
+    };
+    await expect(appendAudit(validAudit)).resolves.toBeUndefined();
+    const rows = await listAudit({ kind: 'engine_start' });
+    expect(rows).toHaveLength(1);
+    expect(rows[0].book).toBeNull();
+    expect(rows[0].symbol).toBeNull();
+  });
+
+  it('countOrders and countPositions return exact counts and reject object filter', async () => {
+    // Insert 3 resting orders and 2 open positions in book 'control' (different symbols)
+    for (let i = 1; i <= 3; i++) {
+      await insertOrder({
+        ...sampleOrder,
+        orderId: `ctrl-ord-${i}`,
+        book: 'control',
+        symbol: `SYM${i}USDT`,
+        status: 'resting',
+      });
+    }
+    for (let i = 1; i <= 2; i++) {
+      await insertPosition({
+        positionId: `ctrl-pos-${i}`,
+        book: 'control',
+        engineVersion: 1,
+        ruleId: 'r1',
+        symbol: `SYM${i}USDT`,
+        side: 'long',
+        qty: 1,
+        entryPrice: 100,
+        entryT: 1000,
+        exitPlan: { timeStopAt: null, stopPrice: null },
+        status: 'open',
+        exitPrice: null,
+        exitT: null,
+        exitReason: null,
+        fees: 0,
+        funding: 0,
+        realisedPnl: null,
+      });
+    }
+
+    // 1 of each in 'manual'
+    await insertOrder({
+      ...sampleOrder,
+      orderId: 'man-ord-1',
+      book: 'manual',
+      symbol: 'BTCUSDT',
+      status: 'resting',
+    });
+    await insertPosition({
+      positionId: 'man-pos-1',
+      book: 'manual',
+      engineVersion: 1,
+      ruleId: 'r1',
+      symbol: 'BTCUSDT',
+      side: 'long',
+      qty: 1,
+      entryPrice: 100,
+      entryT: 1000,
+      exitPlan: { timeStopAt: null, stopPrice: null },
+      status: 'open',
+      exitPrice: null,
+      exitT: null,
+      exitReason: null,
+      fees: 0,
+      funding: 0,
+      realisedPnl: null,
+    });
+
+    const ctrlOrders = await countOrders({ book: 'control', status: 'resting' });
+    const ctrlPositions = await countPositions({ book: 'control', status: 'open' });
+    expect(ctrlOrders).toBe(3);
+    expect(ctrlPositions).toBe(2);
+
+    const manOrders = await countOrders({ book: 'manual', status: 'resting' });
+    const manPositions = await countPositions({ book: 'manual', status: 'open' });
+    expect(manOrders).toBe(1);
+    expect(manPositions).toBe(1);
+
+    await expect(countOrders({ book: { $ne: null } as unknown as TraderBook, status: 'resting' })).rejects.toThrow(RangeError);
+  });
+
+  it('ensureTraderIndexes creates sparse index on { detail.orderId: 1, t: 1 } in audit collection', async () => {
+    const indexes = await TraderAudit.collection.indexes();
+    const orderIndex = indexes.find(
+      (idx) => idx.key && idx.key['detail.orderId'] === 1 && idx.key.t === 1
+    );
+    expect(orderIndex).toBeDefined();
+    expect(orderIndex?.sparse).toBe(true);
+  });
+
+  it('exported guards assertId, assertBook, assertSymbol behave as specified', () => {
+    expect(assertId('orderId', 'ord-123')).toBe('ord-123');
+    expect(() => assertId('orderId', '')).toThrow(TypeError);
+    expect(() => assertId('orderId', 'a'.repeat(129))).toThrow(TypeError);
+    expect(() => assertId('orderId', { id: 1 })).toThrow(TypeError);
+
+    expect(assertBook('p1a')).toBe('p1a');
+    expect(assertBook('control')).toBe('control');
+    expect(assertBook('manual')).toBe('manual');
+    expect(() => assertBook('other')).toThrow(RangeError);
+    expect(() => assertBook({ $ne: null })).toThrow(RangeError);
+
+    expect(assertSymbol('BTCUSDT')).toBe('BTCUSDT');
+    expect(assertSymbol('A1')).toBe('A1');
+    expect(() => assertSymbol('A')).toThrow(RangeError);
+    expect(() => assertSymbol('btc/usdt')).toThrow(RangeError);
+    expect(() => assertSymbol({ $gt: '' })).toThrow(RangeError);
   });
 
   it('does not export forbidden deletion or forbidden update functions', () => {

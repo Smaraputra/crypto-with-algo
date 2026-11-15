@@ -25,6 +25,7 @@ const traderAuditSchema = new Schema<ITraderAudit>(
 
 traderAuditSchema.index({ t: -1 });
 traderAuditSchema.index({ kind: 1, t: -1 });
+traderAuditSchema.index({ 'detail.orderId': 1, t: 1 }, { sparse: true });
 
 export const TraderAudit =
   (mongoose.models.TraderAudit as mongoose.Model<ITraderAudit>) ||

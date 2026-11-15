@@ -45,6 +45,7 @@ describe('trader models schema tests', () => {
     expect(TraderAudit.schema.indexes()).toEqual([
       [{ t: -1 }, expect.not.objectContaining({ unique: true })],
       [{ kind: 1, t: -1 }, expect.not.objectContaining({ unique: true })],
+      [{ 'detail.orderId': 1, t: 1 }, expect.objectContaining({ sparse: true })],
     ]);
 
     // TraderState

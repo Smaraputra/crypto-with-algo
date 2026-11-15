@@ -230,6 +230,20 @@ describe('trader queries integration', () => {
     expect(explanation?.audit).toEqual([audit1, audit2]);
   });
 
+  it('getStatus(NaN) rejects with a RangeError', async () => {
+    await expect(getStatus(Number.NaN)).rejects.toThrow(RangeError);
+  });
+
+  it('explainOrder({ $ne: null }) rejects with a TypeError', async () => {
+    await expect(explainOrder({ $ne: null } as unknown as string)).rejects.toThrow(TypeError);
+  });
+
+  it('getPerformance rejects with RangeError if book is invalid object filter', async () => {
+    await expect(
+      getPerformance({ book: { $ne: null } as unknown as 'p1a', fromMs: 0, toMs: 10 })
+    ).rejects.toThrow(RangeError);
+  });
+
   it('getPerformance aggregates closed positions, orders by status, fills by liquidity', async () => {
     const fromMs = 1000;
     const toMs = 5000;

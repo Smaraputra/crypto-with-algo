@@ -5,6 +5,9 @@ import { TraderPosition } from '@/lib/models/trader-position';
 import { TraderState } from '@/lib/models/trader-state';
 import {
   DEFAULT_ENGINE_STATE,
+  ORDER_STATUSES,
+  POSITION_STATUSES,
+  TRADER_BOOKS,
   TRADER_STATE_KEY,
   type OrderStatus,
   type PositionStatus,
@@ -45,6 +48,116 @@ export function normalizeLimit(limit?: number): number {
 function assertFinite(name: string, value: number): void {
   if (typeof value !== 'number' || !Number.isFinite(value)) {
     throw new Error(`trader store: ${name} must be a finite number`);
+  }
+}
+
+/** For error messages: a string is quoted and cut to 40 characters, anything else is named by its type, never printed. */
+function formatValueType(value: unknown): string {
+  return typeof value === 'string' ? JSON.stringify(value.slice(0, 40)) : typeof value;
+}
+
+/** Throws a TypeError unless value is a string of 1 to 128 characters. Returns the value. */
+export function assertId(name: string, value: unknown): string {
+  if (typeof value !== 'string' || value.length < 1 || value.length > 128) {
+    throw new TypeError(`${name} must be a string of 1 to 128 characters, got ${formatValueType(value)}`);
+  }
+  return value;
+}
+
+/** Throws a RangeError unless value is one of TRADER_BOOKS. Returns the value. */
+export function assertBook(value: unknown): TraderBook {
+  if (typeof value !== 'string' || !(TRADER_BOOKS as readonly string[]).includes(value)) {
+    throw new RangeError(`book must be one of ${TRADER_BOOKS.join(', ')}, got ${formatValueType(value)}`);
+  }
+  return value as TraderBook;
+}
+
+const SYMBOL_REGEX = /^[A-Z0-9]{2,30}$/;
+
+/** Throws a RangeError unless value is a string matching /^[A-Z0-9]{2,30}$/. Returns the value. */
+export function assertSymbol(value: unknown): string {
+  if (typeof value !== 'string' || !SYMBOL_REGEX.test(value)) {
+    throw new RangeError(`symbol must match /^[A-Z0-9]{2,30}$/, got ${formatValueType(value)}`);
+  }
+  return value;
+}
+
+function assertOrderStatus(value: unknown): OrderStatus {
+  if (typeof value !== 'string' || !(ORDER_STATUSES as readonly string[]).includes(value)) {
+    throw new RangeError(`status must be one of ${ORDER_STATUSES.join(', ')}, got ${formatValueType(value)}`);
+  }
+  return value as OrderStatus;
+}
+
+function assertPositionStatus(value: unknown): PositionStatus {
+  if (typeof value !== 'string' || !(POSITION_STATUSES as readonly string[]).includes(value)) {
+    throw new RangeError(`status must be one of ${POSITION_STATUSES.join(', ')}, got ${formatValueType(value)}`);
+  }
+  return value as PositionStatus;
+}
+
+const AUDIT_KIND_REGEX = /^[a-z0-9_]{1,64}$/;
+
+function assertAuditKind(value: unknown): string {
+  if (typeof value !== 'string' || !AUDIT_KIND_REGEX.test(value)) {
+    throw new RangeError(`kind must match /^[a-z0-9_]{1,64}$/, got ${formatValueType(value)}`);
+  }
+  return value;
+}
+
+/** Throws unless plan is a plain object with exactly timeStopAt (null or finite) and stopPrice (null or finite and above 0). */
+function assertExitPlan(plan: unknown): TraderExitPlan {
+  if (plan === null || typeof plan !== 'object' || Array.isArray(plan)) {
+    throw new TypeError(`exitPlan must be an object, got ${plan === null ? 'null' : typeof plan}`);
+  }
+  const keys = Object.keys(plan);
+  if (keys.length !== 2 || !keys.includes('timeStopAt') || !keys.includes('stopPrice')) {
+    throw new TypeError('exitPlan must have exactly the fields timeStopAt and stopPrice');
+  }
+  const { timeStopAt, stopPrice } = plan as { timeStopAt: unknown; stopPrice: unknown };
+  if (timeStopAt !== null && (typeof timeStopAt !== 'number' || !Number.isFinite(timeStopAt))) {
+    throw new RangeError('exitPlan.timeStopAt must be null or a finite number');
+  }
+  if (stopPrice !== null && (typeof stopPrice !== 'number' || !Number.isFinite(stopPrice) || stopPrice <= 0)) {
+    throw new RangeError('exitPlan.stopPrice must be null or a finite number above 0');
+  }
+  return plan as TraderExitPlan;
+}
+
+const CHANGED_BY_REGEX = /^[A-Za-z0-9._:-]{1,64}$/;
+const STATE_BOOLEAN_KEYS = ['paused', 'killed'] as const;
+const STATE_NUMBER_KEYS = [
+  'changedAt',
+  'evaluateNowRequestedAt',
+  'flattenRequestedAt',
+  'heartbeatAt',
+  'engineVersion',
+] as const;
+
+/**
+ * Throws unless patch holds only known state fields of the right type. The key of the single row can
+ * never be patched: a renamed row would read back as the default state, which is not killed.
+ */
+function assertStatePatch(patch: unknown): void {
+  if (patch === null || typeof patch !== 'object' || Array.isArray(patch)) {
+    throw new TypeError('engine state patch must be an object');
+  }
+  const allowed = new Set<string>([...STATE_BOOLEAN_KEYS, ...STATE_NUMBER_KEYS, 'changedBy']);
+  const record = patch as Record<string, unknown>;
+  for (const key of Object.keys(record)) {
+    if (!allowed.has(key)) {
+      throw new RangeError(`engine state patch has an unknown field ${JSON.stringify(key.slice(0, 40))}`);
+    }
+    const value = record[key];
+    if ((STATE_BOOLEAN_KEYS as readonly string[]).includes(key)) {
+      if (typeof value !== 'boolean') throw new TypeError(`${key} must be a boolean`);
+    } else if (key === 'changedBy') {
+      if (value !== null && (typeof value !== 'string' || !CHANGED_BY_REGEX.test(value))) {
+        throw new RangeError('changedBy must be null or a caller label');
+      }
+    } else if (value !== null && (typeof value !== 'number' || !Number.isFinite(value))) {
+      throw new RangeError(`${key} must be null or a finite number`);
+    }
   }
 }
 
@@ -163,6 +276,12 @@ export async function ensureTraderIndexes(): Promise<void> {
 }
 
 export async function insertOrder(rec: TraderOrderRecord): Promise<void> {
+  assertBook(rec.book);
+  assertSymbol(rec.symbol);
+  // An id the read functions would refuse must never be stored: the row could not be closed.
+  assertId('orderId', rec.orderId);
+  if (rec.positionId !== null) assertId('positionId', rec.positionId);
+  if (rec.replacesOrderId !== null) assertId('replacesOrderId', rec.replacesOrderId);
   try {
     await TraderOrder.create(rec);
   } catch (err) {
@@ -174,6 +293,7 @@ export async function insertOrder(rec: TraderOrderRecord): Promise<void> {
 }
 
 export async function getOrder(orderId: string): Promise<TraderOrderRecord | null> {
+  assertId('orderId', orderId);
   const doc = await TraderOrder.findOne({ orderId }).lean();
   return doc ? mapOrder(doc as unknown as TraderOrderRecord) : null;
 }
@@ -188,6 +308,18 @@ export async function closeOrder(
     positionId?: string;
   }
 ): Promise<boolean> {
+  assertId('orderId', orderId);
+  if (patch.positionId !== undefined) {
+    assertId('positionId', patch.positionId);
+  }
+  // Update queries skip schema validators, so the patch is checked here.
+  if (assertOrderStatus(patch.status) === 'resting') {
+    throw new RangeError('status of a closed order must not be resting');
+  }
+  assertFinite('closedAt', patch.closedAt);
+  if (typeof patch.closeReason !== 'string' || patch.closeReason.length > 500) {
+    throw new TypeError('closeReason must be a string of at most 500 characters');
+  }
   const $set: Record<string, unknown> = {
     status: patch.status,
     closedAt: patch.closedAt,
@@ -209,9 +341,21 @@ export async function listOrders(q?: {
   limit?: number;
 }): Promise<TraderOrderRecord[]> {
   const filter: Record<string, unknown> = {};
-  if (q?.book) filter.book = q.book;
-  if (q?.symbol) filter.symbol = q.symbol;
-  if (q?.status) filter.status = q.status;
+  if (q?.book !== undefined) {
+    filter.book = assertBook(q.book);
+  }
+  if (q?.symbol !== undefined) {
+    filter.symbol = assertSymbol(q.symbol);
+  }
+  if (q?.status !== undefined) {
+    filter.status = assertOrderStatus(q.status);
+  }
+  if (q?.fromMs !== undefined) {
+    assertFinite('fromMs', q.fromMs);
+  }
+  if (q?.toMs !== undefined) {
+    assertFinite('toMs', q.toMs);
+  }
   if (q?.fromMs !== undefined || q?.toMs !== undefined) {
     const timeCond: Record<string, number> = {};
     if (q.fromMs !== undefined) timeCond.$gte = q.fromMs;
@@ -224,6 +368,10 @@ export async function listOrders(q?: {
 }
 
 export async function insertFill(rec: TraderFillRecord): Promise<void> {
+  assertBook(rec.book);
+  assertSymbol(rec.symbol);
+  assertId('fillId', rec.fillId);
+  assertId('orderId', rec.orderId);
   try {
     await TraderFill.create(rec);
   } catch (err) {
@@ -243,9 +391,21 @@ export async function listFills(q?: {
   limit?: number;
 }): Promise<TraderFillRecord[]> {
   const filter: Record<string, unknown> = {};
-  if (q?.book) filter.book = q.book;
-  if (q?.symbol) filter.symbol = q.symbol;
-  if (q?.orderId) filter.orderId = q.orderId;
+  if (q?.book !== undefined) {
+    filter.book = assertBook(q.book);
+  }
+  if (q?.symbol !== undefined) {
+    filter.symbol = assertSymbol(q.symbol);
+  }
+  if (q?.orderId !== undefined) {
+    filter.orderId = assertId('orderId', q.orderId);
+  }
+  if (q?.fromMs !== undefined) {
+    assertFinite('fromMs', q.fromMs);
+  }
+  if (q?.toMs !== undefined) {
+    assertFinite('toMs', q.toMs);
+  }
   if (q?.fromMs !== undefined || q?.toMs !== undefined) {
     const timeCond: Record<string, number> = {};
     if (q.fromMs !== undefined) timeCond.$gte = q.fromMs;
@@ -258,6 +418,10 @@ export async function listFills(q?: {
 }
 
 export async function insertPosition(rec: TraderPositionRecord): Promise<void> {
+  assertBook(rec.book);
+  assertSymbol(rec.symbol);
+  assertId('positionId', rec.positionId);
+  assertExitPlan(rec.exitPlan);
   try {
     await TraderPosition.create(rec);
   } catch (err) {
@@ -271,6 +435,7 @@ export async function insertPosition(rec: TraderPositionRecord): Promise<void> {
 }
 
 export async function getPosition(positionId: string): Promise<TraderPositionRecord | null> {
+  assertId('positionId', positionId);
   const doc = await TraderPosition.findOne({ positionId }).lean();
   return doc ? mapPosition(doc as unknown as TraderPositionRecord) : null;
 }
@@ -284,8 +449,10 @@ export async function updateOpenPosition(
     exitPlan?: TraderExitPlan;
   }
 ): Promise<boolean> {
+  assertId('positionId', positionId);
   if (patch.fees !== undefined) assertFinite('fees', patch.fees);
   if (patch.funding !== undefined) assertFinite('funding', patch.funding);
+  if (patch.exitPlan !== undefined) assertExitPlan(patch.exitPlan);
   const $set: Record<string, unknown> = {};
   if (patch.fees !== undefined) $set.fees = patch.fees;
   if (patch.funding !== undefined) $set.funding = patch.funding;
@@ -310,6 +477,7 @@ export async function closePosition(
     realisedPnl: number;
   }
 ): Promise<boolean> {
+  assertId('positionId', positionId);
   assertFinite('exitPrice', patch.exitPrice);
   if (patch.exitPrice <= 0) throw new Error('trader store: exitPrice must be above 0');
   assertFinite('exitT', patch.exitT);
@@ -342,9 +510,21 @@ export async function listPositions(q?: {
   limit?: number;
 }): Promise<TraderPositionRecord[]> {
   const filter: Record<string, unknown> = {};
-  if (q?.book) filter.book = q.book;
-  if (q?.symbol) filter.symbol = q.symbol;
-  if (q?.status) filter.status = q.status;
+  if (q?.book !== undefined) {
+    filter.book = assertBook(q.book);
+  }
+  if (q?.symbol !== undefined) {
+    filter.symbol = assertSymbol(q.symbol);
+  }
+  if (q?.status !== undefined) {
+    filter.status = assertPositionStatus(q.status);
+  }
+  if (q?.fromMs !== undefined) {
+    assertFinite('fromMs', q.fromMs);
+  }
+  if (q?.toMs !== undefined) {
+    assertFinite('toMs', q.toMs);
+  }
   if (q?.fromMs !== undefined || q?.toMs !== undefined) {
     const timeCond: Record<string, number> = {};
     if (q.fromMs !== undefined) timeCond.$gte = q.fromMs;
@@ -362,8 +542,11 @@ export async function listClosedPositions(q: {
   fromMs: number;
   toMs: number;
 }): Promise<TraderPositionRecord[]> {
+  const book = assertBook(q?.book);
+  assertFinite('fromMs', q?.fromMs);
+  assertFinite('toMs', q?.toMs);
   const filter = {
-    book: q.book,
+    book,
     status: 'closed' as const,
     exitT: { $gte: q.fromMs, $lt: q.toMs },
   };
@@ -375,6 +558,13 @@ export async function listClosedPositions(q: {
 }
 
 export async function appendAudit(row: TraderAuditRecord): Promise<void> {
+  if (row.book !== null) {
+    assertBook(row.book);
+  }
+  if (row.symbol !== null) {
+    assertSymbol(row.symbol);
+  }
+  assertAuditKind(row.kind);
   await TraderAudit.create(row);
 }
 
@@ -385,7 +575,15 @@ export async function listAudit(q?: {
   limit?: number;
 }): Promise<TraderAuditRecord[]> {
   const filter: Record<string, unknown> = {};
-  if (q?.kind) filter.kind = q.kind;
+  if (q?.kind !== undefined) {
+    filter.kind = assertAuditKind(q.kind);
+  }
+  if (q?.fromMs !== undefined) {
+    assertFinite('fromMs', q.fromMs);
+  }
+  if (q?.toMs !== undefined) {
+    assertFinite('toMs', q.toMs);
+  }
   if (q?.fromMs !== undefined || q?.toMs !== undefined) {
     const timeCond: Record<string, number> = {};
     if (q.fromMs !== undefined) timeCond.$gte = q.fromMs;
@@ -399,9 +597,7 @@ export async function listAudit(q?: {
 
 /** Audit rows whose detail.orderId equals orderId, oldest first, at most MAX_LIST_LIMIT. */
 export async function listAuditForOrder(orderId: string): Promise<TraderAuditRecord[]> {
-  if (typeof orderId !== 'string' || orderId.length === 0) {
-    throw new TypeError('orderId must be a non-empty string');
-  }
+  assertId('orderId', orderId);
   const docs = await TraderAudit.find({ 'detail.orderId': orderId })
     .sort({ t: 1 })
     .limit(MAX_LIST_LIMIT)
@@ -422,6 +618,7 @@ export async function getEngineState(): Promise<TraderEngineState> {
 export async function patchEngineState(
   patch: Partial<Omit<TraderEngineState, 'key'>>
 ): Promise<TraderEngineState> {
+  assertStatePatch(patch);
   const update =
     Object.keys(patch).length > 0
       ? { $set: patch }
@@ -442,4 +639,18 @@ export async function patchEngineState(
     doc = await run();
   }
   return mapState(doc as unknown as TraderEngineState);
+}
+
+/** Exact number of orders of a book in a status. */
+export async function countOrders(q: { book: TraderBook; status: OrderStatus }): Promise<number> {
+  const book = assertBook(q?.book);
+  const status = assertOrderStatus(q?.status);
+  return TraderOrder.countDocuments({ book, status });
+}
+
+/** Exact number of positions of a book in a status. */
+export async function countPositions(q: { book: TraderBook; status: PositionStatus }): Promise<number> {
+  const book = assertBook(q?.book);
+  const status = assertPositionStatus(q?.status);
+  return TraderPosition.countDocuments({ book, status });
 }

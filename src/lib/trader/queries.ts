@@ -1,4 +1,8 @@
 import {
+  assertBook,
+  assertId,
+  countOrders,
+  countPositions,
   getEngineState,
   getOrder,
   getPosition,
@@ -6,7 +10,6 @@ import {
   listClosedPositions,
   listFills,
   listOrders,
-  listPositions,
   MAX_LIST_LIMIT,
 } from './store';
 import {
@@ -28,19 +31,23 @@ export interface TraderStatus {
 
 /** One entry per TRADER_BOOKS value, in that order. */
 export async function getStatus(nowMs: number): Promise<TraderStatus> {
+  if (typeof nowMs !== 'number' || !Number.isFinite(nowMs)) {
+    throw new RangeError('nowMs must be a finite number');
+  }
+
   const state = await getEngineState();
   const heartbeatAgeMs = state.heartbeatAt !== null ? nowMs - state.heartbeatAt : null;
 
   const books = await Promise.all(
     TRADER_BOOKS.map(async (book) => {
       const [openPositions, restingOrders] = await Promise.all([
-        listPositions({ book, status: 'open', limit: MAX_LIST_LIMIT }),
-        listOrders({ book, status: 'resting', limit: MAX_LIST_LIMIT }),
+        countPositions({ book, status: 'open' }),
+        countOrders({ book, status: 'resting' }),
       ]);
       return {
         book,
-        openPositions: openPositions.length,
-        restingOrders: restingOrders.length,
+        openPositions,
+        restingOrders,
       };
     })
   );
@@ -61,6 +68,7 @@ export interface OrderExplanation {
 
 /** Everything recorded about one order. Null when the order does not exist. */
 export async function explainOrder(orderId: string): Promise<OrderExplanation | null> {
+  assertId('orderId', orderId);
   const order = await getOrder(orderId);
   if (!order) {
     return null;
@@ -110,6 +118,7 @@ export async function getPerformance(q: {
   fromMs: number;
   toMs: number;
 }): Promise<BookPerformance> {
+  assertBook(q?.book);
   if (!Number.isFinite(q.fromMs) || !Number.isFinite(q.toMs) || q.toMs <= q.fromMs) {
     throw new RangeError('fromMs and toMs must be finite numbers with fromMs < toMs');
   }

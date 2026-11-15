@@ -117,6 +117,53 @@ describe('trader api auth', () => {
     }
   });
 
+  it('secret with trailing newline in environment verifies true with matching bearer token', () => {
+    const secret40 = 'a'.repeat(40);
+    process.env.TRADER_API_SECRET = `${secret40}\n`;
+    const req = new NextRequest('http://localhost/api/trader/status', {
+      headers: { authorization: `Bearer ${secret40}` },
+    });
+    expect(verifyTraderSecret(req)).toBe(true);
+  });
+
+  it('secret that is 32 spaces verifies false', () => {
+    process.env.TRADER_API_SECRET = ' '.repeat(32);
+    const req = new NextRequest('http://localhost/api/trader/status', {
+      headers: { authorization: `Bearer ${' '.repeat(32)}` },
+    });
+    expect(verifyTraderSecret(req)).toBe(false);
+    // Refused as not configured (the trim), not merely as a bearer mismatch
+    expect(consoleErrorSpy).toHaveBeenCalledWith(
+      'TRADER_API_SECRET is not configured or shorter than 32 characters'
+    );
+  });
+
+  it('TRADER_API_SECRET equal to CRON_SECRET verifies false and does not log the secret', () => {
+    const secret40 = 'b'.repeat(40);
+    process.env.TRADER_API_SECRET = secret40;
+    process.env.CRON_SECRET = secret40;
+    const req = new NextRequest('http://localhost/api/trader/status', {
+      headers: { authorization: `Bearer ${secret40}` },
+    });
+    expect(verifyTraderSecret(req)).toBe(false);
+    expect(consoleErrorSpy).toHaveBeenCalledWith('TRADER_API_SECRET must not equal CRON_SECRET');
+    for (const call of consoleErrorSpy.mock.calls) {
+      for (const arg of call) {
+        expect(String(arg)).not.toContain(secret40);
+      }
+    }
+  });
+
+  it('CRON_SECRET unset leaves verification behaviour unchanged', () => {
+    delete process.env.CRON_SECRET;
+    const secret40 = 'c'.repeat(40);
+    process.env.TRADER_API_SECRET = secret40;
+    const req = new NextRequest('http://localhost/api/trader/status', {
+      headers: { authorization: `Bearer ${secret40}` },
+    });
+    expect(verifyTraderSecret(req)).toBe(true);
+  });
+
   it('callerLabel: a caller cannot claim a reserved label', () => {
     for (const reserved of ['engine', 'ENGINE', 'Engine', 'api']) {
       const req = new NextRequest('http://localhost/api/trader/status', {

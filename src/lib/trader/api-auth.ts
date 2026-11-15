@@ -1,3 +1,4 @@
+import { timingSafeEqual } from 'node:crypto';
 import { verifyBearerSecret } from '@/lib/cron-auth';
 import type { NextRequest } from 'next/server';
 
@@ -10,11 +11,26 @@ export const RESERVED_CALLERS: readonly string[] = ['engine', 'api'];
 
 /** True only when TRADER_API_SECRET is set (at least 32 characters) and the request carries it as a bearer token. */
 export function verifyTraderSecret(req: NextRequest): boolean {
-  const secret = process.env.TRADER_API_SECRET;
+  const rawSecret = process.env.TRADER_API_SECRET;
+  const secret = rawSecret ? rawSecret.trim() : '';
   if (!secret || secret.length < MIN_SECRET_LENGTH) {
     console.error('TRADER_API_SECRET is not configured or shorter than 32 characters');
     return false;
   }
+
+  const rawCronSecret = process.env.CRON_SECRET;
+  if (rawCronSecret !== undefined) {
+    const cronSecret = rawCronSecret.trim();
+    if (cronSecret.length > 0) {
+      const a = Buffer.from(secret);
+      const b = Buffer.from(cronSecret);
+      if (a.length === b.length && timingSafeEqual(a, b)) {
+        console.error('TRADER_API_SECRET must not equal CRON_SECRET');
+        return false;
+      }
+    }
+  }
+
   return verifyBearerSecret(req, secret);
 }
 
