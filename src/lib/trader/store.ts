@@ -27,6 +27,7 @@ import {
   type TraderOrderRecord,
   type TraderPositionRecord,
   type TraderScoreRecord,
+  type TraderStatePatch,
 } from './types';
 
 export class DuplicateRecordError extends Error {
@@ -357,6 +358,8 @@ function mapState(doc: TraderEngineState): TraderEngineState {
     lastEvaluatedBarT: doc.lastEvaluatedBarT ?? null,
     heartbeatAt: doc.heartbeatAt ?? null,
     engineVersion: doc.engineVersion ?? null,
+    leaseOwner: doc.leaseOwner ?? null,
+    leaseAt: doc.leaseAt ?? null,
   };
 }
 
@@ -725,7 +728,7 @@ export async function getEngineState(): Promise<TraderEngineState> {
 
 /** Upserts the single row and returns the state after the change. */
 export async function patchEngineState(
-  patch: Partial<Omit<TraderEngineState, 'key'>>
+  patch: TraderStatePatch
 ): Promise<TraderEngineState> {
   assertStatePatch(patch);
   const update =
@@ -748,6 +751,83 @@ export async function patchEngineState(
     doc = await run();
   }
   return mapState(doc as unknown as TraderEngineState);
+}
+
+export const ENGINE_LEASE_OWNER_REGEX = /^[A-Za-z0-9-]{8,64}$/;
+
+/**
+ * Takes the single engine lease for `owner`, or keeps it. True when owner holds it after the call.
+ * Never takes it from a live engine: a lease held by another owner is taken only when BOTH the
+ * lease and the heartbeat are older than staleMs. A row with no lease owner (written by an engine
+ * image from before the lease) is taken only when its heartbeat is null or older than staleMs.
+ */
+export async function acquireEngineLease(q: { owner: string; now: number; staleMs: number }): Promise<boolean> {
+  if (typeof q?.owner !== 'string') {
+    throw new TypeError(`owner must be a string matching ENGINE_LEASE_OWNER_REGEX, got ${formatValueType(q?.owner)}`);
+  }
+  if (!ENGINE_LEASE_OWNER_REGEX.test(q.owner)) {
+    throw new RangeError(`owner must match /^[A-Za-z0-9-]{8,64}$/, got ${formatValueType(q.owner)}`);
+  }
+  if (typeof q?.now !== 'number' || !Number.isFinite(q.now)) {
+    throw new RangeError(`now must be a finite number, got ${formatValueType(q?.now)}`);
+  }
+  if (typeof q?.staleMs !== 'number' || !Number.isFinite(q.staleMs) || q.staleMs <= 0) {
+    throw new RangeError(`staleMs must be a finite number above 0, got ${formatValueType(q?.staleMs)}`);
+  }
+
+  const cutoff = q.now - q.staleMs;
+  const filter: Record<string, unknown> = {
+    key: TRADER_STATE_KEY,
+    $or: [
+      { leaseOwner: q.owner },
+      {
+        $and: [
+          { $or: [{ leaseOwner: null }, { leaseAt: null }, { leaseAt: { $lt: cutoff } }] },
+          { $or: [{ heartbeatAt: null }, { heartbeatAt: { $lt: cutoff } }] },
+        ],
+      },
+    ],
+  };
+  const update = { $set: { leaseOwner: q.owner, leaseAt: q.now } };
+
+  try {
+    const doc = await TraderState.findOneAndUpdate(
+      filter,
+      update,
+      { upsert: true, returnDocument: 'after', setDefaultsOnInsert: true }
+    ).lean();
+    return doc !== null;
+  } catch (err) {
+    if (isDuplicateKeyError(err)) {
+      return false;
+    }
+    throw err;
+  }
+}
+
+/**
+ * The owner's heartbeat. Sets heartbeatAt, leaseAt and engineVersion in ONE conditional write, only
+ * while owner still holds the lease. False when it does not (nothing is written, no row is created).
+ */
+export async function renewEngineLease(q: { owner: string; now: number; engineVersion: number }): Promise<boolean> {
+  if (typeof q?.owner !== 'string') {
+    throw new TypeError(`owner must be a string matching ENGINE_LEASE_OWNER_REGEX, got ${formatValueType(q?.owner)}`);
+  }
+  if (!ENGINE_LEASE_OWNER_REGEX.test(q.owner)) {
+    throw new RangeError(`owner must match /^[A-Za-z0-9-]{8,64}$/, got ${formatValueType(q.owner)}`);
+  }
+  if (typeof q?.now !== 'number' || !Number.isFinite(q.now)) {
+    throw new RangeError(`now must be a finite number, got ${formatValueType(q?.now)}`);
+  }
+  if (typeof q?.engineVersion !== 'number' || !Number.isFinite(q.engineVersion)) {
+    throw new RangeError(`engineVersion must be a finite number, got ${formatValueType(q?.engineVersion)}`);
+  }
+
+  const res = await TraderState.updateOne(
+    { key: TRADER_STATE_KEY, leaseOwner: q.owner },
+    { $set: { heartbeatAt: q.now, leaseAt: q.now, engineVersion: q.engineVersion } }
+  );
+  return res.matchedCount === 1;
 }
 
 /** Exact number of orders of a book in a status. */

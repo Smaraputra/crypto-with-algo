@@ -19,9 +19,10 @@ import {
   type TraderOrderRecord,
   type TraderPositionRecord,
   type TraderScoreRecord,
+  type TraderStatePatch,
 } from './types';
 import type { EngineConfig, EngineDeps, EngineStore } from './engine';
-import { TraderEngine } from './engine';
+import { EngineLeaseHeldError, EngineLeaseLostError, TraderEngine } from './engine';
 import type { FundingRow } from './funding';
 import type { PerpScoreOutcome } from './perp-score';
 import type { MarkQuote } from './engine-account';
@@ -37,6 +38,7 @@ class FakeEngineStore implements EngineStore {
   accounts = new Map<TraderBook, TraderAccountRecord>();
   patchAccountDayCalls: Array<{ book: TraderBook; patch: Record<string, unknown> }> = [];
   closePositionCalls: Array<{ positionId: string; patch: Record<string, unknown> }> = [];
+  callHistory: Array<{ method: string; args?: unknown }> = [];
 
   throwOnGetEngineState = false;
   throwOnListPositionsBook: TraderBook | null = null;
@@ -65,6 +67,7 @@ class FakeEngineStore implements EngineStore {
     this.rejectRules.clear();
     this.methodCallCounts.clear();
     this.nthCallRejections.clear();
+    this.callHistory = [];
     this.rejectOnceOnPatchStateField = null;
     this.rejectOnAppendAuditKind = null;
     this.rejectOnInsertScoreSymbol = null;
@@ -73,7 +76,8 @@ class FakeEngineStore implements EngineStore {
     this.throwOnInsertOrder = false;
   }
 
-  private checkFailure(method: string): void {
+  private checkFailure(method: string, args?: unknown): void {
+    this.callHistory.push({ method, args });
     const count = (this.methodCallCounts.get(method) ?? 0) + 1;
     this.methodCallCounts.set(method, count);
 
@@ -91,6 +95,55 @@ class FakeEngineStore implements EngineStore {
     }
   }
 
+  async acquireEngineLease(args: { owner: string; now: number; staleMs: number }): Promise<boolean> {
+    this.checkFailure('acquireEngineLease', args);
+    const { owner, now, staleMs } = args;
+    if (typeof owner !== 'string' || !/^[A-Za-z0-9-]{8,64}$/.test(owner)) {
+      throw new RangeError('owner must match /^[A-Za-z0-9-]{8,64}$/');
+    }
+    if (typeof now !== 'number' || !Number.isFinite(now)) {
+      throw new RangeError('now must be a finite number');
+    }
+    if (typeof staleMs !== 'number' || !Number.isFinite(staleMs) || staleMs <= 0) {
+      throw new RangeError('staleMs must be a finite number > 0');
+    }
+
+    const { leaseOwner, leaseAt, heartbeatAt } = this.state;
+    const isOwner = leaseOwner === owner;
+    const leaseStaleOrNull = leaseOwner === null || leaseOwner === undefined || leaseAt === null || (now - leaseAt > staleMs);
+    const heartbeatStaleOrNull = heartbeatAt === null || heartbeatAt === undefined || (now - heartbeatAt > staleMs);
+    const canTakeover = leaseStaleOrNull && heartbeatStaleOrNull;
+
+    if (isOwner || canTakeover) {
+      this.state.leaseOwner = owner;
+      this.state.leaseAt = now;
+      return true;
+    }
+    return false;
+  }
+
+  async renewEngineLease(args: { owner: string; now: number; engineVersion: number }): Promise<boolean> {
+    this.checkFailure('renewEngineLease', args);
+    const { owner, now, engineVersion } = args;
+    if (typeof owner !== 'string' || !/^[A-Za-z0-9-]{8,64}$/.test(owner)) {
+      throw new RangeError('owner must match /^[A-Za-z0-9-]{8,64}$/');
+    }
+    if (typeof now !== 'number' || !Number.isFinite(now)) {
+      throw new RangeError('now must be a finite number');
+    }
+    if (typeof engineVersion !== 'number' || !Number.isFinite(engineVersion) || engineVersion <= 0) {
+      throw new RangeError('engineVersion must be a positive finite number');
+    }
+
+    if (this.state.leaseOwner !== owner) {
+      return false;
+    }
+    this.state.heartbeatAt = now;
+    this.state.leaseAt = now;
+    this.state.engineVersion = engineVersion;
+    return true;
+  }
+
   async getEngineState(): Promise<TraderEngineState> {
     this.checkFailure('getEngineState');
     if (this.throwOnGetEngineState) {
@@ -99,8 +152,8 @@ class FakeEngineStore implements EngineStore {
     return { ...this.state };
   }
 
-  async patchEngineState(patch: Partial<Omit<TraderEngineState, 'key'>>): Promise<TraderEngineState> {
-    this.checkFailure('patchEngineState');
+  async patchEngineState(patch: TraderStatePatch): Promise<TraderEngineState> {
+    this.checkFailure('patchEngineState', patch);
 
     if (patch === null || typeof patch !== 'object' || Array.isArray(patch)) {
       throw new TypeError('engine state patch must be an object');
@@ -157,7 +210,7 @@ class FakeEngineStore implements EngineStore {
   }
 
   async listPositions(q: { book: TraderBook; status: PositionStatus; limit?: number }): Promise<TraderPositionRecord[]> {
-    this.checkFailure('listPositions');
+    this.checkFailure('listPositions', q);
     if (this.throwOnListPositionsBook === q.book) {
       throw new Error(`database failure on listPositions for book ${q.book}`);
     }
@@ -167,7 +220,7 @@ class FakeEngineStore implements EngineStore {
   }
 
   async listClosedPositions(q: { book: TraderBook; fromMs: number; toMs: number }): Promise<TraderPositionRecord[]> {
-    this.checkFailure('listClosedPositions');
+    this.checkFailure('listClosedPositions', q);
     return this.positions
       .filter((p) => p.book === q.book && p.status === 'closed' && p.exitT !== null && p.exitT >= q.fromMs && p.exitT < q.toMs)
       .sort((a, b) => (a.exitT ?? 0) - (b.exitT ?? 0))
@@ -175,14 +228,14 @@ class FakeEngineStore implements EngineStore {
   }
 
   async listOrders(q: { status: OrderStatus; limit?: number }): Promise<TraderOrderRecord[]> {
-    this.checkFailure('listOrders');
+    this.checkFailure('listOrders', q);
     const filtered = this.orders.filter((o) => o.status === q.status);
     const limit = q.limit ?? 200;
     return filtered.slice(0, limit).map((o) => ({ ...o }));
   }
 
   async closeOrder(orderId: string, patch: { status: 'cancelled'; closedAt: number; closeReason: string }): Promise<boolean> {
-    this.checkFailure('closeOrder');
+    this.checkFailure('closeOrder', { orderId, patch });
     const order = this.orders.find((o) => o.orderId === orderId);
     if (!order || order.status !== 'resting') {
       return false;
@@ -194,7 +247,7 @@ class FakeEngineStore implements EngineStore {
   }
 
   async initAccount(rec: TraderAccountRecord): Promise<TraderAccountRecord> {
-    this.checkFailure('initAccount');
+    this.checkFailure('initAccount', rec);
     const existing = this.accounts.get(rec.book);
     if (existing) {
       return { ...existing };
@@ -208,7 +261,7 @@ class FakeEngineStore implements EngineStore {
     book: TraderBook,
     patch: { dayKey: string; equityAtDayStart: number; dayLowEquity: number; updatedAt: number }
   ): Promise<boolean> {
-    this.checkFailure('patchAccountDay');
+    this.checkFailure('patchAccountDay', { book, patch });
     const account = this.accounts.get(book);
     if (!account) {
       return false;
@@ -222,14 +275,14 @@ class FakeEngineStore implements EngineStore {
   }
 
   async sumRealised(book: TraderBook): Promise<{ realisedPnl: number; closed: number }> {
-    this.checkFailure('sumRealised');
+    this.checkFailure('sumRealised', { book });
     const closedPositions = this.positions.filter((p) => p.book === book && p.status === 'closed');
     const realisedPnl = closedPositions.reduce((acc, p) => acc + (p.realisedPnl ?? 0), 0);
     return { realisedPnl, closed: closedPositions.length };
   }
 
   async insertScore(rec: TraderScoreRecord): Promise<boolean> {
-    this.checkFailure('insertScore');
+    this.checkFailure('insertScore', rec);
     if (this.rejectOnInsertScoreSymbol && rec.symbol === this.rejectOnInsertScoreSymbol) {
       throw new Error(`simulated failure on insertScore for ${rec.symbol}`);
     }
@@ -247,7 +300,7 @@ class FakeEngineStore implements EngineStore {
   }
 
   async getScore(key: { symbol: string; interval: string; barT: number; engineVersion: number }): Promise<TraderScoreRecord | null> {
-    this.checkFailure('getScore');
+    this.checkFailure('getScore', key);
     const score = this.scores.find(
       (s) => s.symbol === key.symbol && s.interval === key.interval && s.barT === key.barT && s.engineVersion === key.engineVersion
     );
@@ -258,7 +311,7 @@ class FakeEngineStore implements EngineStore {
     key: { symbol: string; interval: string; barT: number; engineVersion: number },
     spotScore: number
   ): Promise<boolean> {
-    this.checkFailure('setScoreSpot');
+    this.checkFailure('setScoreSpot', { key, spotScore });
     const score = this.scores.find(
       (s) => s.symbol === key.symbol && s.interval === key.interval && s.barT === key.barT && s.engineVersion === key.engineVersion
     );
@@ -270,7 +323,7 @@ class FakeEngineStore implements EngineStore {
   }
 
   async insertPosition(rec: TraderPositionRecord): Promise<void> {
-    this.checkFailure('insertPosition');
+    this.checkFailure('insertPosition', rec);
     const duplicate = this.positions.some((p) => p.book === rec.book && p.symbol === rec.symbol && p.status === 'open');
     if (duplicate) {
       throw new DuplicateRecordError('traderpositions', `${rec.book}:${rec.symbol}`);
@@ -279,7 +332,7 @@ class FakeEngineStore implements EngineStore {
   }
 
   async insertOrder(rec: TraderOrderRecord): Promise<void> {
-    this.checkFailure('insertOrder');
+    this.checkFailure('insertOrder', rec);
     if (this.throwOnInsertOrder) {
       throw new Error('store failure on insertOrder');
     }
@@ -287,7 +340,7 @@ class FakeEngineStore implements EngineStore {
   }
 
   async insertFill(rec: TraderFillRecord): Promise<void> {
-    this.checkFailure('insertFill');
+    this.checkFailure('insertFill', rec);
     this.fills.push({ ...rec });
   }
 
@@ -302,7 +355,7 @@ class FakeEngineStore implements EngineStore {
       realisedPnl: number;
     }
   ): Promise<boolean> {
-    this.checkFailure('closePosition');
+    this.checkFailure('closePosition', { positionId, patch });
     this.closePositionCalls.push({ positionId, patch: { ...patch } });
     const pos = this.positions.find((p) => p.positionId === positionId && p.status === 'open');
     if (!pos) {
@@ -319,12 +372,12 @@ class FakeEngineStore implements EngineStore {
   }
 
   async sumFunding(positionId: string): Promise<number> {
-    this.checkFailure('sumFunding');
+    this.checkFailure('sumFunding', { positionId });
     return this.funding.filter((f) => f.positionId === positionId).reduce((acc, f) => acc + f.amount, 0);
   }
 
   async appendAudit(row: TraderAuditRecord): Promise<void> {
-    this.checkFailure('appendAudit');
+    this.checkFailure('appendAudit', row);
     if (this.rejectOnAppendAuditKind && row.kind === this.rejectOnAppendAuditKind) {
       throw new Error(`simulated failure on appendAudit for kind ${row.kind}`);
     }
@@ -332,7 +385,7 @@ class FakeEngineStore implements EngineStore {
   }
 
   async insertFunding(rec: TraderFundingRecord): Promise<boolean> {
-    this.checkFailure('insertFunding');
+    this.checkFailure('insertFunding', rec);
     if (typeof rec.amount !== 'number' || !Number.isFinite(rec.amount)) {
       throw new RangeError('amount must be a finite number');
     }
@@ -345,7 +398,7 @@ class FakeEngineStore implements EngineStore {
   }
 
   async updateOpenPosition(positionId: string, patch: { funding?: number }): Promise<boolean> {
-    this.checkFailure('updateOpenPosition');
+    this.checkFailure('updateOpenPosition', { positionId, patch });
     const pos = this.positions.find((p) => p.positionId === positionId && p.status === 'open');
     if (!pos) {
       return false;
@@ -357,7 +410,7 @@ class FakeEngineStore implements EngineStore {
   }
 
   async applyLateFunding(positionId: string, amount: number): Promise<boolean> {
-    this.checkFailure('applyLateFunding');
+    this.checkFailure('applyLateFunding', { positionId, amount });
     const pos = this.positions.find((p) => p.positionId === positionId && p.status === 'closed');
     if (!pos) {
       return false;
@@ -436,6 +489,7 @@ function makeTestSetup() {
     fetchFunding,
     filters,
     newId,
+    instanceId: 'engine-test-0001',
     sleep,
     log,
   };
@@ -482,6 +536,7 @@ function makeTestSetup() {
     maxMarkAgeMs: 5_000,
     fundingEveryMs: 300_000,
     heartbeatEveryMs: 60_000,
+    leaseStaleMs: 180_000,
     lateFundingWindowMs: 86_400_000,
     accountPersistEveryMs: 60_000,
     spotScoreWindowMs: 1_800_000,
@@ -2337,13 +2392,201 @@ describe('TraderEngine', () => {
 
     // patchEngineState rejects unknown key
     await expect(
-      store.patchEngineState({ unknownKey: 123 } as unknown as Partial<Omit<TraderEngineState, 'key'>>)
+      store.patchEngineState({ unknownKey: 123 } as unknown as TraderStatePatch)
     ).rejects.toThrow(RangeError);
 
     // patchEngineState rejects non-finite number
     await expect(
       store.patchEngineState({ lastEvaluatedBarT: Number.NaN })
     ).rejects.toThrow(RangeError);
+  });
+
+  describe('Engine lease (Brief 16 Part C)', () => {
+    it('1. start calls acquireEngineLease before any other store function, with instanceId, now and leaseStaleMs', async () => {
+      const setup = makeTestSetup();
+      const engine = new TraderEngine(setup.config, setup.deps);
+      await engine.start(T);
+      expect(setup.store.callHistory[0]).toEqual({
+        method: 'acquireEngineLease',
+        args: { owner: setup.deps.instanceId, now: T, staleMs: setup.config.leaseStaleMs },
+      });
+    });
+
+    it('2. Lease held by another fresh engine: start rejects with EngineLeaseHeldError and writes nothing; tick throws', async () => {
+      const setup = makeTestSetup();
+      setup.store.state.leaseOwner = 'engine-other-9999';
+      setup.store.state.leaseAt = T;
+      const engine = new TraderEngine(setup.config, setup.deps);
+
+      await expect(engine.start(T)).rejects.toThrow(EngineLeaseHeldError);
+
+      const forbidden = ['initAccount', 'listOrders', 'closeOrder', 'appendAudit', 'patchEngineState', 'renewEngineLease'];
+      for (const m of forbidden) {
+        expect(setup.store.callHistory.some((c) => c.method === m)).toBe(false);
+      }
+      await expect(engine.tick(T)).rejects.toThrow('tick called before start');
+    });
+
+    it('3. Old image row: heartbeat 10s old rejects with EngineLeaseHeldError; heartbeat 200s old succeeds', async () => {
+      const setup1 = makeTestSetup();
+      setup1.store.state.leaseOwner = null;
+      setup1.store.state.heartbeatAt = T - 10_000;
+      const engine1 = new TraderEngine(setup1.config, setup1.deps);
+      await expect(engine1.start(T)).rejects.toThrow(EngineLeaseHeldError);
+
+      const setup2 = makeTestSetup();
+      setup2.store.state.leaseOwner = null;
+      setup2.store.state.heartbeatAt = T - 200_000;
+      const engine2 = new TraderEngine(setup2.config, setup2.deps);
+      await expect(engine2.start(T)).resolves.not.toThrow();
+    });
+
+    it('4. start whose renewEngineLease answers false: rejects with EngineLeaseLostError, no engine_start audit row', async () => {
+      const setup = makeTestSetup();
+      setup.store.renewEngineLease = async () => false;
+      const engine = new TraderEngine(setup.config, setup.deps);
+
+      await expect(engine.start(T)).rejects.toThrow(EngineLeaseLostError);
+      expect(setup.store.audit.some((a) => a.kind === 'engine_start')).toBe(false);
+      await expect(engine.tick(T)).rejects.toThrow('tick called before start');
+    });
+
+    it('5. The engine_start audit row carries detail.instanceId', async () => {
+      const setup = makeTestSetup();
+      const engine = new TraderEngine(setup.config, setup.deps);
+      await engine.start(T);
+
+      const startAudit = setup.store.audit.find((a) => a.kind === 'engine_start');
+      expect(startAudit).toBeDefined();
+      expect((startAudit!.detail as Record<string, unknown>).instanceId).toBe(setup.deps.instanceId);
+    });
+
+    it('6. Takeover: next tick rejects with EngineLeaseLostError and no actions/writes happen', async () => {
+      const setup = makeTestSetup();
+      const engine = new TraderEngine(setup.config, setup.deps);
+      await engine.start(T);
+
+      setup.store.positions.push({
+        positionId: 'pos-takeover',
+        book: 'control',
+        engineVersion: 1,
+        ruleId: 'control-v8-perp-4h',
+        symbol: 'BTCUSDT',
+        side: 'long',
+        qty: 1,
+        entryPrice: 100,
+        entryT: T - 50_000,
+        leverage: 1,
+        liquidationPrice: null,
+        exitPlan: { timeStopAt: T + 100_000, stopPrice: null },
+        status: 'open',
+        exitPrice: null,
+        exitT: null,
+        exitReason: null,
+        fees: 0.05,
+        funding: 0,
+        realisedPnl: null,
+      });
+      setup.store.state.flattenRequestedAt = T + 100_000;
+
+      // Takeover: set fake's leaseOwner to 'engine-other-0002'
+      setup.store.state.leaseOwner = 'engine-other-0002';
+
+      const placeSpy = vi.spyOn(setup.broker, 'place');
+      const quoteSpy = vi.spyOn(setup.deps, 'quote');
+      setup.quotesMap.set('BTCUSDT', { bid: 100, ask: 100.2, t: T + 100_000 });
+
+      setup.store.callHistory = [];
+      const tickNow = T + 100_000;
+      await expect(engine.tick(tickNow)).rejects.toThrow(EngineLeaseLostError);
+
+      expect(placeSpy).not.toHaveBeenCalled();
+      expect(quoteSpy).not.toHaveBeenCalled();
+      expect(setup.scoreBarsCalls.length).toBe(0);
+      expect(setup.fetchFundingCalls.length).toBe(0);
+
+      const storeWrites = [
+        'closePosition',
+        'insertOrder',
+        'insertFill',
+        'insertPosition',
+        'patchEngineState',
+        'patchAccountDay',
+        'renewEngineLease',
+        'appendAudit',
+      ];
+      for (const w of storeWrites) {
+        expect(setup.store.callHistory.some((c) => c.method === w)).toBe(false);
+      }
+    });
+
+    it('7. Short-circuit after lease loss: next tick rejects with EngineLeaseLostError without calling getEngineState', async () => {
+      const setup = makeTestSetup();
+      const engine = new TraderEngine(setup.config, setup.deps);
+      await engine.start(T);
+
+      setup.store.state.leaseOwner = 'engine-other-0002';
+      await expect(engine.tick(T + 1000)).rejects.toThrow(EngineLeaseLostError);
+
+      setup.store.callHistory = [];
+      await expect(engine.tick(T + 2000)).rejects.toThrow(EngineLeaseLostError);
+      expect(setup.store.callHistory.some((c) => c.method === 'getEngineState')).toBe(false);
+    });
+
+    it('8. Heartbeat renewal: renewEngineLease called with instanceId, now and version; no patchEngineState with heartbeatAt', async () => {
+      const setup = makeTestSetup();
+      const engine = new TraderEngine(setup.config, setup.deps);
+      await engine.start(T);
+
+      setup.store.callHistory = [];
+      const patchStateSpy = vi.spyOn(setup.store, 'patchEngineState');
+
+      const tickNow = T + setup.config.heartbeatEveryMs;
+      await engine.tick(tickNow);
+
+      const renewCalls = setup.store.callHistory.filter((c) => c.method === 'renewEngineLease');
+      expect(renewCalls.length).toBe(1);
+      expect(renewCalls[0].args).toEqual({
+        owner: setup.deps.instanceId,
+        now: tickNow,
+        engineVersion: setup.config.engineVersion,
+      });
+
+      for (const call of patchStateSpy.mock.calls) {
+        const patch = call[0] as Record<string, unknown>;
+        expect('heartbeatAt' in patch).toBe(false);
+      }
+    });
+
+    it('9. Renewal answering false: tick rejects with EngineLeaseLostError and the next tick too', async () => {
+      const setup = makeTestSetup();
+      const engine = new TraderEngine(setup.config, setup.deps);
+      await engine.start(T);
+
+      setup.store.renewEngineLease = async () => false;
+
+      const tickNow = T + setup.config.heartbeatEveryMs;
+      await expect(engine.tick(tickNow)).rejects.toThrow(EngineLeaseLostError);
+
+      // Next tick also rejects
+      await expect(engine.tick(tickNow + 1000)).rejects.toThrow(EngineLeaseLostError);
+    });
+
+    it('10. Constructor validations for leaseStaleMs and instanceId', () => {
+      const setup = makeTestSetup();
+
+      // leaseStaleMs invalid
+      expect(() => new TraderEngine({ ...setup.config, leaseStaleMs: 0 }, setup.deps)).toThrow(RangeError);
+      expect(() => new TraderEngine({ ...setup.config, leaseStaleMs: Number.NaN }, setup.deps)).toThrow(RangeError);
+      expect(
+        () => new TraderEngine({ ...setup.config, leaseStaleMs: 2 * setup.config.heartbeatEveryMs - 1 }, setup.deps)
+      ).toThrow(RangeError);
+
+      // instanceId invalid
+      expect(() => new TraderEngine(setup.config, { ...setup.deps, instanceId: '' })).toThrow(RangeError);
+      expect(() => new TraderEngine(setup.config, { ...setup.deps, instanceId: 'short' })).toThrow(RangeError);
+      expect(() => new TraderEngine(setup.config, { ...setup.deps, instanceId: 'has space in it' })).toThrow(RangeError);
+    });
   });
 
   it('Source check: engine.ts contains buildOperatorFlatten( exactly once', () => {

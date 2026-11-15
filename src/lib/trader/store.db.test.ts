@@ -42,6 +42,9 @@ import {
   getScore,
   setScoreSpot,
   listScores,
+  acquireEngineLease,
+  renewEngineLease,
+  ENGINE_LEASE_OWNER_REGEX,
 } from './store';
 import * as store from './store';
 import { TraderState } from '@/lib/models/trader-state';
@@ -1328,5 +1331,214 @@ describe('trader store db integration', () => {
     );
     expect(scoreUnique).toBeDefined();
     expect(scoreUnique?.unique).toBe(true);
+  });
+
+  describe('engine lease (brief 16)', () => {
+    const OWNER_A = 'engine-aaaaaaaa';
+    const OWNER_B = 'engine-bbbbbbbb';
+    const STALE_MS = 180_000;
+
+    it('1. Empty collection: A acquires (true). getEngineState() then reads leaseOwner A, leaseAt now, paused: false, killed: false, heartbeatAt: null', async () => {
+      const now = 1_000_000;
+      const ok = await acquireEngineLease({ owner: OWNER_A, now, staleMs: STALE_MS });
+      expect(ok).toBe(true);
+      const state = await getEngineState();
+      expect(state.leaseOwner).toBe(OWNER_A);
+      expect(state.leaseAt).toBe(now);
+      expect(state.paused).toBe(false);
+      expect(state.killed).toBe(false);
+      expect(state.heartbeatAt).toBeNull();
+    });
+
+    it('2. A holds a fresh lease: B gets false, and the row is unchanged (compare the whole state before and after)', async () => {
+      const now = 1_000_000;
+      await acquireEngineLease({ owner: OWNER_A, now, staleMs: STALE_MS });
+      const before = await getEngineState();
+
+      const ok = await acquireEngineLease({ owner: OWNER_B, now: now + 1000, staleMs: STALE_MS });
+      expect(ok).toBe(false);
+      const after = await getEngineState();
+      expect(after).toEqual(before);
+    });
+
+    it('3. A acquires again later: true, leaseAt moves', async () => {
+      const now1 = 1_000_000;
+      await acquireEngineLease({ owner: OWNER_A, now: now1, staleMs: STALE_MS });
+      const now2 = 1_010_000;
+      const ok = await acquireEngineLease({ owner: OWNER_A, now: now2, staleMs: STALE_MS });
+      expect(ok).toBe(true);
+      const state = await getEngineState();
+      expect(state.leaseOwner).toBe(OWNER_A);
+      expect(state.leaseAt).toBe(now2);
+    });
+
+    it('4. As leaseAt and heartbeatAt both older than staleMs: B acquires, the row names B', async () => {
+      const now1 = 1_000_000;
+      await acquireEngineLease({ owner: OWNER_A, now: now1, staleMs: STALE_MS });
+      await renewEngineLease({ owner: OWNER_A, now: now1 + 1000, engineVersion: 1 });
+
+      const now2 = now1 + STALE_MS + 5000;
+      const ok = await acquireEngineLease({ owner: OWNER_B, now: now2, staleMs: STALE_MS });
+      expect(ok).toBe(true);
+      const state = await getEngineState();
+      expect(state.leaseOwner).toBe(OWNER_B);
+      expect(state.leaseAt).toBe(now2);
+    });
+
+    it('5. As leaseAt old but heartbeatAt fresh: B gets false. As leaseAt fresh but heartbeatAt old: B gets false', async () => {
+      const now = 1_000_000;
+      // Case 1: leaseAt old, heartbeatAt fresh
+      await acquireEngineLease({ owner: OWNER_A, now: now - STALE_MS - 1000, staleMs: STALE_MS });
+      await TraderState.collection.updateOne({ key: 'engine' }, { $set: { heartbeatAt: now - 1000 } });
+      let ok = await acquireEngineLease({ owner: OWNER_B, now, staleMs: STALE_MS });
+      expect(ok).toBe(false);
+
+      // Case 2: leaseAt fresh, heartbeatAt old
+      await acquireEngineLease({ owner: OWNER_A, now, staleMs: STALE_MS });
+      await TraderState.collection.updateOne({ key: 'engine' }, { $set: { heartbeatAt: now - STALE_MS - 1000 } });
+      ok = await acquireEngineLease({ owner: OWNER_B, now, staleMs: STALE_MS });
+      expect(ok).toBe(false);
+    });
+
+    it('6. The old images row (made with patchEngineState({ heartbeatAt }), no lease fields): heartbeat 10 s old gives false, heartbeat 200 s old gives true, heartbeatAt: null gives true', async () => {
+      const now = 1_000_000;
+      // Heartbeat 10s old
+      await patchEngineState({ heartbeatAt: now - 10_000 });
+      await TraderState.collection.updateOne({ key: 'engine' }, { $unset: { leaseOwner: '', leaseAt: '' } });
+      let ok = await acquireEngineLease({ owner: OWNER_A, now, staleMs: STALE_MS });
+      expect(ok).toBe(false);
+
+      // Heartbeat 200s old (STALE_MS is 180s)
+      await TraderState.collection.updateOne({ key: 'engine' }, { $set: { heartbeatAt: now - 200_000 } });
+      ok = await acquireEngineLease({ owner: OWNER_A, now, staleMs: STALE_MS });
+      expect(ok).toBe(true);
+
+      // Reset to old image row with heartbeatAt: null
+      await TraderState.collection.updateOne({ key: 'engine' }, { $set: { heartbeatAt: null }, $unset: { leaseOwner: '', leaseAt: '' } });
+      ok = await acquireEngineLease({ owner: OWNER_B, now, staleMs: STALE_MS });
+      expect(ok).toBe(true);
+      const state = await getEngineState();
+      expect(state.leaseOwner).toBe(OWNER_B);
+    });
+
+    it('7. Boundary: a heartbeat exactly now - staleMs old with no lease owner gives false (the comparison is strict), one millisecond older gives true', async () => {
+      const now = 1_000_000;
+      await TraderState.collection.updateOne(
+        { key: 'engine' },
+        { $set: { key: 'engine', heartbeatAt: now - STALE_MS }, $unset: { leaseOwner: '', leaseAt: '' } },
+        { upsert: true }
+      );
+      let ok = await acquireEngineLease({ owner: OWNER_A, now, staleMs: STALE_MS });
+      expect(ok).toBe(false);
+
+      await TraderState.collection.updateOne(
+        { key: 'engine' },
+        { $set: { heartbeatAt: now - STALE_MS - 1 } }
+      );
+      ok = await acquireEngineLease({ owner: OWNER_A, now, staleMs: STALE_MS });
+      expect(ok).toBe(true);
+    });
+
+    it('8. Two acquires at once on an empty collection (Promise.all of A and B): exactly one true, and the row names that one', async () => {
+      const now = 1_000_000;
+      const [resA, resB] = await Promise.all([
+        acquireEngineLease({ owner: OWNER_A, now, staleMs: STALE_MS }),
+        acquireEngineLease({ owner: OWNER_B, now, staleMs: STALE_MS }),
+      ]);
+      expect(Number(resA) + Number(resB)).toBe(1);
+      const winner = resA ? OWNER_A : OWNER_B;
+      const state = await getEngineState();
+      expect(state.leaseOwner).toBe(winner);
+      expect(state.leaseAt).toBe(now);
+    });
+
+    it('9. acquireEngineLease on a row with paused: true, killed: true, lastEvaluatedBarT and flattenRequestedAt set (and a stale heartbeat) leaves all of those and heartbeatAt unchanged', async () => {
+      const now = 1_000_000;
+      const staleHeartbeat = now - STALE_MS - 10_000;
+      await patchEngineState({
+        paused: true,
+        killed: true,
+        lastEvaluatedBarT: 500_000,
+        flattenRequestedAt: 600_000,
+        heartbeatAt: staleHeartbeat,
+      });
+
+      const ok = await acquireEngineLease({ owner: OWNER_A, now, staleMs: STALE_MS });
+      expect(ok).toBe(true);
+
+      const state = await getEngineState();
+      expect(state.leaseOwner).toBe(OWNER_A);
+      expect(state.leaseAt).toBe(now);
+      expect(state.paused).toBe(true);
+      expect(state.killed).toBe(true);
+      expect(state.lastEvaluatedBarT).toBe(500_000);
+      expect(state.flattenRequestedAt).toBe(600_000);
+      expect(state.heartbeatAt).toBe(staleHeartbeat);
+    });
+
+    it('10. renewEngineLease by the owner: true, and heartbeatAt, leaseAt, engineVersion are set. By another owner: false and the state is unchanged. On an empty collection: false and no row exists afterwards (TraderState.countDocuments() is 0)', async () => {
+      const now1 = 1_000_000;
+      const emptyRes = await renewEngineLease({ owner: OWNER_A, now: now1, engineVersion: 1 });
+      expect(emptyRes).toBe(false);
+      expect(await TraderState.countDocuments()).toBe(0);
+
+      await acquireEngineLease({ owner: OWNER_A, now: now1, staleMs: STALE_MS });
+      const now2 = 1_010_000;
+      const renewOk = await renewEngineLease({ owner: OWNER_A, now: now2, engineVersion: 1 });
+      expect(renewOk).toBe(true);
+      const stateAfterRenew = await getEngineState();
+      expect(stateAfterRenew.heartbeatAt).toBe(now2);
+      expect(stateAfterRenew.leaseAt).toBe(now2);
+      expect(stateAfterRenew.engineVersion).toBe(1);
+
+      const now3 = 1_020_000;
+      const renewOther = await renewEngineLease({ owner: OWNER_B, now: now3, engineVersion: 1 });
+      expect(renewOther).toBe(false);
+      const stateAfterOther = await getEngineState();
+      expect(stateAfterOther).toEqual(stateAfterRenew);
+    });
+
+    it('11. patchEngineState({ leaseOwner: engine-bbbbbbbb } as never) and { leaseAt: 1 } as never each reject with a RangeError, and the stored lease is unchanged. patchEngineState({ paused: true }) keeps leaseOwner and leaseAt', async () => {
+      const now = 1_000_000;
+      await acquireEngineLease({ owner: OWNER_A, now, staleMs: STALE_MS });
+
+      await expect(patchEngineState({ leaseOwner: OWNER_B } as never)).rejects.toThrow(RangeError);
+      await expect(patchEngineState({ leaseAt: 1 } as never)).rejects.toThrow(RangeError);
+
+      let state = await getEngineState();
+      expect(state.leaseOwner).toBe(OWNER_A);
+      expect(state.leaseAt).toBe(now);
+
+      await patchEngineState({ paused: true });
+      state = await getEngineState();
+      expect(state.paused).toBe(true);
+      expect(state.leaseOwner).toBe(OWNER_A);
+      expect(state.leaseAt).toBe(now);
+    });
+
+    it('12. Bad input rejects before any write (row count stays 0): owner \'\', \'short\', \'has space in it\', \'a$b-cccccccc\', an object { $ne: null }, now NaN, staleMs 0, staleMs NaN, engineVersion NaN', async () => {
+      expect(ENGINE_LEASE_OWNER_REGEX.test(OWNER_A)).toBe(true);
+      expect(ENGINE_LEASE_OWNER_REGEX.test('short')).toBe(false);
+
+      const badOwnersRange = ['', 'short', 'has space in it', 'a$b-cccccccc'];
+      for (const bad of badOwnersRange) {
+        await expect(acquireEngineLease({ owner: bad, now: 1000, staleMs: STALE_MS })).rejects.toThrow(RangeError);
+        await expect(renewEngineLease({ owner: bad, now: 1000, engineVersion: 1 })).rejects.toThrow(RangeError);
+      }
+
+      await expect(acquireEngineLease({ owner: { $ne: null } as never, now: 1000, staleMs: STALE_MS })).rejects.toThrow(TypeError);
+      await expect(renewEngineLease({ owner: { $ne: null } as never, now: 1000, engineVersion: 1 })).rejects.toThrow(TypeError);
+
+      await expect(acquireEngineLease({ owner: OWNER_A, now: Number.NaN, staleMs: STALE_MS })).rejects.toThrow(RangeError);
+      await expect(renewEngineLease({ owner: OWNER_A, now: Number.NaN, engineVersion: 1 })).rejects.toThrow(RangeError);
+
+      await expect(acquireEngineLease({ owner: OWNER_A, now: 1000, staleMs: 0 })).rejects.toThrow(RangeError);
+      await expect(acquireEngineLease({ owner: OWNER_A, now: 1000, staleMs: Number.NaN })).rejects.toThrow(RangeError);
+      await expect(acquireEngineLease({ owner: OWNER_A, now: 1000, staleMs: -100 })).rejects.toThrow(RangeError);
+
+      await expect(renewEngineLease({ owner: OWNER_A, now: 1000, engineVersion: Number.NaN })).rejects.toThrow(RangeError);
+
+      expect(await TraderState.countDocuments()).toBe(0);
+    });
   });
 });

@@ -37,7 +37,13 @@ import { CONTROL_RULE } from '@/lib/trader/rules';
 import { ENGINE_VERSION } from '@/lib/trader/version';
 import { PaperBroker, type BrokerConfig } from '@/lib/trader/paper-broker';
 import type { MarkQuote } from '@/lib/trader/engine-account';
-import { TraderEngine, type EngineConfig, type EngineDeps } from '@/lib/trader/engine';
+import {
+  TraderEngine,
+  EngineLeaseHeldError,
+  EngineLeaseLostError,
+  type EngineConfig,
+  type EngineDeps,
+} from '@/lib/trader/engine';
 import { readSpotScores, scorePerpBars } from '@/lib/trader/perp-score';
 import * as store from '@/lib/trader/store';
 import { ensureTraderIndexes } from '@/lib/trader/store';
@@ -146,6 +152,7 @@ export function traderEngineConfig(): EngineConfig {
     maxMarkAgeMs: 5_000,
     fundingEveryMs: 300_000,
     heartbeatEveryMs: 60_000,
+    leaseStaleMs: 180_000,
     lateFundingWindowMs: 86_400_000,
     accountPersistEveryMs: 60_000,
     spotScoreWindowMs: 1_800_000,
@@ -219,6 +226,42 @@ export function startLoop(
       }
     },
   };
+}
+
+/**
+ * Starts the engine, waiting while another engine holds the lease. True once started, false when
+ * `isStopping()` turned true while waiting. Any error other than EngineLeaseHeldError is thrown.
+ */
+export async function startWithLease(
+  engine: { start: (now: number) => Promise<void> },
+  opts: {
+    now: () => number;
+    sleep: (ms: number) => Promise<void>;
+    isStopping: () => boolean;
+    log: (event: string, data?: Record<string, unknown>) => void;
+    retryMs: number;
+    logEveryMs: number;
+  }
+): Promise<boolean> {
+  let lastLoggedAt = -Infinity;
+  while (!opts.isStopping()) {
+    try {
+      await engine.start(opts.now());
+      return true;
+    } catch (err) {
+      if (err instanceof EngineLeaseHeldError) {
+        const currentTime = opts.now();
+        if (currentTime - lastLoggedAt >= opts.logEveryMs) {
+          opts.log('lease-held');
+          lastLoggedAt = currentTime;
+        }
+        await opts.sleep(opts.retryMs);
+      } else {
+        throw err;
+      }
+    }
+  }
+  return false;
 }
 
 const FUNDING_FETCH_TIMEOUT_MS = 15_000;
@@ -390,6 +433,7 @@ export async function main(): Promise<number> {
           },
           filters: () => currentFilters,
           newId: () => randomUUID(),
+          instanceId: randomUUID(),
           sleep: (ms: number) => new Promise<void>((res) => setTimeout(res, ms)),
           log,
         };
@@ -397,9 +441,44 @@ export async function main(): Promise<number> {
         const engine = new TraderEngine(config, deps);
         engineRef = engine;
 
-        await engine.start(Date.now());
+        const started = await startWithLease(engine, {
+          now: Date.now,
+          sleep: (ms) => new Promise<void>((res) => setTimeout(res, ms)),
+          isStopping: () => signalled,
+          log,
+          retryMs: 15_000,
+          logEveryMs: 60_000,
+        });
 
+        if (!started) {
+          return;
+        }
+
+        let leaseLostHandled = false;
         const onError = (err: unknown) => {
+          if (err instanceof EngineLeaseLostError) {
+            if (!leaseLostHandled) {
+              leaseLostHandled = true;
+              log('lease-lost');
+              cleanup().then(
+                () => {
+                  removeListeners();
+                  resolve(1);
+                },
+                (cleanErr) => {
+                  log('stop-error', { error: errorMessage(cleanErr) });
+                  removeListeners();
+                  resolve(1);
+                }
+              );
+            }
+            return;
+          }
+
+          if (leaseLostHandled) {
+            return;
+          }
+
           log('tick-error', { error: errorMessage(err) });
         };
 

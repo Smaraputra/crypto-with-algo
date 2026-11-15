@@ -8,12 +8,13 @@ import {
   traderEngineConfig,
   toMarkQuote,
   startLoop,
+  startWithLease,
 } from './trader-engine';
 import { CONTROL_RULE } from '@/lib/trader/rules';
 import { ENGINE_VERSION } from '@/lib/trader/version';
 import { SIGNAL_SYMBOLS } from '@/lib/signals/signal-symbols';
 import { PaperBroker } from '@/lib/trader/paper-broker';
-import { TraderEngine, type EngineDeps } from '@/lib/trader/engine';
+import { EngineLeaseHeldError, TraderEngine, type EngineDeps } from '@/lib/trader/engine';
 import type { QuoteState } from '@/lib/tape-recorder/types';
 import { DEFAULT_BINANCE_WS_URL } from '@/lib/tape-recorder/binance-ws';
 
@@ -141,6 +142,8 @@ describe('traderEngineConfig and TRADER_BROKER_CONFIG', () => {
       store: {
         getEngineState: vi.fn(),
         patchEngineState: vi.fn(),
+        acquireEngineLease: vi.fn(),
+        renewEngineLease: vi.fn(),
         listPositions: vi.fn(),
         listClosedPositions: vi.fn(),
         listOrders: vi.fn(),
@@ -165,6 +168,7 @@ describe('traderEngineConfig and TRADER_BROKER_CONFIG', () => {
       fetchFunding: vi.fn(),
       filters: () => new Map(),
       newId: () => 'fake-id',
+      instanceId: 'engine-fake-0001',
       sleep: vi.fn(),
       log: vi.fn(),
     };
@@ -400,6 +404,152 @@ describe('startLoop', () => {
     vi.advanceTimersByTime(5000);
     await Promise.resolve();
     expect(inFlightFn).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('startWithLease and traderEngineConfig (Brief 16 Part D)', () => {
+  it('1. traderEngineConfig().leaseStaleMs is 180_000 and at least twice heartbeatEveryMs', () => {
+    const config = traderEngineConfig();
+    expect(config.leaseStaleMs).toBe(180_000);
+    expect(config.leaseStaleMs).toBeGreaterThanOrEqual(2 * config.heartbeatEveryMs);
+  });
+
+  it('2. startWithLease: start succeeds at once (true, one call, no sleep, no log)', async () => {
+    let startCalls = 0;
+    const fakeEngine = {
+      start: async () => {
+        startCalls++;
+      },
+    };
+    const sleepCalls: number[] = [];
+    const logs: Array<{ event: string; data?: Record<string, unknown> }> = [];
+
+    const res = await startWithLease(fakeEngine, {
+      now: () => 1000,
+      sleep: async (ms) => {
+        sleepCalls.push(ms);
+      },
+      isStopping: () => false,
+      log: (event, data) => logs.push({ event, data }),
+      retryMs: 15_000,
+      logEveryMs: 60_000,
+    });
+
+    expect(res).toBe(true);
+    expect(startCalls).toBe(1);
+    expect(sleepCalls).toHaveLength(0);
+    expect(logs).toHaveLength(0);
+  });
+
+  it('3. Held twice then free: true after three start calls, two sleeps of retryMs, lease-held logged once', async () => {
+    let startCalls = 0;
+    let clock = 1000;
+    const fakeEngine = {
+      start: async () => {
+        startCalls++;
+        if (startCalls <= 2) {
+          throw new EngineLeaseHeldError('held');
+        }
+      },
+    };
+    const sleepCalls: number[] = [];
+    const logs: Array<{ event: string; data?: Record<string, unknown> }> = [];
+
+    const res = await startWithLease(fakeEngine, {
+      now: () => clock,
+      sleep: async (ms) => {
+        sleepCalls.push(ms);
+        clock += ms;
+      },
+      isStopping: () => false,
+      log: (event, data) => logs.push({ event, data }),
+      retryMs: 15_000,
+      logEveryMs: 60_000,
+    });
+
+    expect(res).toBe(true);
+    expect(startCalls).toBe(3);
+    expect(sleepCalls).toEqual([15_000, 15_000]);
+    expect(logs.map((l) => l.event)).toEqual(['lease-held']);
+  });
+
+  it('4. Held for longer than logEveryMs (advance the fake clock in sleep): lease-held is logged again', async () => {
+    let startCalls = 0;
+    let clock = 1000;
+    const fakeEngine = {
+      start: async () => {
+        startCalls++;
+        if (startCalls <= 3) {
+          throw new EngineLeaseHeldError('held');
+        }
+      },
+    };
+    const logs: Array<{ event: string; data?: Record<string, unknown> }> = [];
+
+    const res = await startWithLease(fakeEngine, {
+      now: () => clock,
+      sleep: async () => {
+        clock += 70_000; // advance clock by more than logEveryMs (60_000)
+      },
+      isStopping: () => false,
+      log: (event, data) => logs.push({ event, data }),
+      retryMs: 15_000,
+      logEveryMs: 60_000,
+    });
+
+    expect(res).toBe(true);
+    expect(startCalls).toBe(4);
+    expect(logs.filter((l) => l.event === 'lease-held').length).toBeGreaterThanOrEqual(2);
+  });
+
+  it('5. isStopping turns true during the first sleep: returns false, start was called once', async () => {
+    let startCalls = 0;
+    let stopping = false;
+    const fakeEngine = {
+      start: async () => {
+        startCalls++;
+        throw new EngineLeaseHeldError('held');
+      },
+    };
+    const logs: Array<{ event: string; data?: Record<string, unknown> }> = [];
+
+    const res = await startWithLease(fakeEngine, {
+      now: () => 1000,
+      sleep: async () => {
+        stopping = true;
+      },
+      isStopping: () => stopping,
+      log: (event, data) => logs.push({ event, data }),
+      retryMs: 15_000,
+      logEveryMs: 60_000,
+    });
+
+    expect(res).toBe(false);
+    expect(startCalls).toBe(1);
+  });
+
+  it('6. start throws a plain Error: startWithLease rejects with it, no sleep', async () => {
+    let sleepCalled = false;
+    const fakeEngine = {
+      start: async () => {
+        throw new Error('database connection exploded');
+      },
+    };
+
+    await expect(
+      startWithLease(fakeEngine, {
+        now: () => 1000,
+        sleep: async () => {
+          sleepCalled = true;
+        },
+        isStopping: () => false,
+        log: () => {},
+        retryMs: 15_000,
+        logEveryMs: 60_000,
+      })
+    ).rejects.toThrow('database connection exploded');
+
+    expect(sleepCalled).toBe(false);
   });
 });
 

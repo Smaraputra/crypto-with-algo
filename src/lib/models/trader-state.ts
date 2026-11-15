@@ -22,6 +22,8 @@ const traderStateSchema = new Schema<ITraderState>(
     lastEvaluatedBarT: { type: Number, default: DEFAULT_ENGINE_STATE.lastEvaluatedBarT },
     heartbeatAt: { type: Number, default: DEFAULT_ENGINE_STATE.heartbeatAt },
     engineVersion: { type: Number, default: DEFAULT_ENGINE_STATE.engineVersion },
+    leaseOwner: { type: String, default: null },
+    leaseAt: { type: Number, default: null },
   },
   { timestamps: { createdAt: false, updatedAt: true }, minimize: false }
 );
