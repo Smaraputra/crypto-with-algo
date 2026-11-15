@@ -227,7 +227,7 @@ export function appendV9Columns(
     }
 
     // Helper to build partitioned/masked column arrays
-    function makeMaskedColumns(scoreName: 'dir' | 'trend', scoreArray: Float64Array): Array<{ name: string; values: Float64Array }> {
+    const makeMaskedColumns = (scoreName: 'dir' | 'trend', scoreArray: Float64Array): Array<{ name: string; values: Float64Array }> => {
       const colUp = new Float64Array(n).fill(NaN);
       const colDown = new Float64Array(n).fill(NaN);
       const colCons = new Float64Array(n).fill(NaN);
@@ -304,7 +304,7 @@ export function appendV9Columns(
         { name: `v9.${scoreName}.sessNewYork`, values: colSessNewYork },
         { name: `v9.${scoreName}.sessOff`, values: colSessOff },
       ];
-    }
+    };
 
     const dirCols = makeMaskedColumns('dir', dirAll);
     const trendCols = makeMaskedColumns('trend', trendAll);
