@@ -1,3 +1,74 @@
+/**
+ * v9 research columns: the v9 reversal-family direction (src/lib/signals/v9/direction.ts)
+ * and v8's trend category, each split by market state, appended to the factor matrices
+ * that factor-ic.ts measures. Only under --v9-columns: without the flag a report is unchanged.
+ *
+ * States, all known at the bar's close:
+ * - trend state: the three higher-timeframe readings the scorer stores (HTF EMA Cross,
+ *   HTF SMA Trend, HTF SuperTrend). All bullish is "up", all bearish is "down", anything
+ *   else is "cons". Per coin (`up`, `down`, `cons`) and BTC's state for every coin
+ *   (`btcUp`, `btcDown`, `btcCons`).
+ * - volatility state: the product's rule (src/lib/costs/volatility-regime.ts) on BTC's
+ *   hourly perp bars, `volHigh` and `volNormal`.
+ * - session: getLocalSession on the bar close, at 5m, 15m and 1h only.
+ *
+ * RESULT, 2026-11-15. One historical run, declared before it ran (design record, kept
+ * outside git: .superpowers/sdd/v9/spec.md sections 6.3 to 6.5). In-sample, before
+ * costs, forward return one bar ahead measured from one bar after the signal, dataset
+ * e84cd66dbe01 with the lockbox shut, image crypto-ops:v9-39645c13 on the VPS, reports
+ * under ~/lighter-track/horizon-e1/out/v9/reports/. Charged 13 trials (the v9 score, and
+ * 3 state splits x 2 scores x 2 judged timeframes), plus 1 for the per-coin statistic
+ * of v9-power.ts.
+ *
+ * Control: composite, every cat.* and every sig.* cell equals the v8 measurement of
+ * 2026-11-14 at 5m (162 cells), 15m (168) and 1h (168). At 4h the run with and without
+ * --v9-columns is identical, and both differ from that measurement by 25 rows at the
+ * start of the history (largest change in a cell 0.0003), because code merged after the
+ * archived v8 image changed the load path.
+ *
+ * (a) The v9 direction, correlation with the next bar's return (t), then the three
+ * equal calendar thirds of the timeframe's history:
+ *
+ *   tf    per coin, pooled      thirds 1, 2, 3              coin ranking        thirds 1, 2, 3
+ *   5m    +0.0221 (19.5)        not run                     not run             not run
+ *   15m   +0.0110 ( 6.2)        not run                     +0.0030 ( 1.4)      not run
+ *   1h    +0.0144 ( 9.2)        +0.0216  +0.0123  +0.0083   +0.0071 ( 4.1)      +0.0138  +0.0054  +0.0024
+ *   4h    +0.0165 ( 6.4)        +0.0125  +0.0186  +0.0159   -0.0030 (-1.0)      -0.0207  +0.0042  +0.0050
+ *
+ * v8's trend category on the same bars: 5m -0.0266 (-23.3), 15m -0.0116 (-6.4),
+ * 1h -0.0165 (-10.4), 4h +0.0011 (0.4) per coin. 1h coin ranking -0.0101 (-5.7).
+ *
+ * Reading: the reversal family leans the right way per coin at every timeframe, mostly
+ * as a market-wide effect (the coins bounce together). It is weak as a ranking of the
+ * ten coins and has faded at 1h. The trend category leans the wrong way below 4h.
+ *
+ * (b) The state test. Rules fixed before the run, applied at 1h and 4h on both axes:
+ * SWITCHED when two states have opposite signs in all three thirds and each has a
+ * full-history |t| of at least 3. GATED when the signs agree, one state is at least
+ * twice the other in all three thirds, and the weaker state's full-history |t| is
+ * under 2. NO RULE WAS MET on either axis at either timeframe, so state stays a
+ * displayed reading and switches nothing. Per coin, full history:
+ *
+ *   1h direction   up +0.0128 (4.2)   down +0.0198 (7.6)   cons +0.0103 (4.0)
+ *                  volHigh +0.0205 (5.6)   volNormal +0.0119 (6.4)
+ *                  Tokyo +0.0132   London +0.0087   overlap -0.0045 (-0.7)
+ *                  New York +0.0134   off hours +0.0216 (8.7)
+ *   4h direction   up +0.0108 (2.1)   down +0.0240 (5.2)   cons +0.0148 (3.4)
+ *                  volHigh +0.0439 (6.0)   volNormal +0.0092 (2.5)
+ *   4h trend       btcUp +0.0120 (2.7)   btcDown -0.0212 (-4.1)   btcCons -0.0084 (-1.9)
+ *
+ * Size differences that are NOT rules: at 4h the direction reads about five times
+ * larger in the high-volatility state in both thirds that have volatility data (the
+ * normal state's t is 2.5, not under 2). The 4h trend category has opposite signs when
+ * BTC trends up or down in thirds 1 and 3 but not in third 2, and one t is under 3.
+ * Acting on either would be choosing a rule after seeing the data.
+ *
+ * (c) Power of a forward test at 1h (v9-power.ts, the lab's own window and e-process,
+ * threshold 400, 24 months, 300 runs, 1-day blocks): the coin-ranking metric has mean X
+ * +0.0053 on SD 0.361 and crosses in 7 runs. The per-coin statistic has mean X +0.0005
+ * on SD 0.0846 and crosses in 1 run. With the mean removed, 1 and 0 runs cross. No
+ * forward slot is registered on these numbers.
+ */
 import { v9Direction, type V9Component, type V9Reading } from '@/lib/signals/v9/direction';
 import { getLocalSession } from '@/lib/market-sessions';
 import { volatilityRegime, type RegimeBar } from '@/lib/costs/volatility-regime';
