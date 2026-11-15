@@ -1,4 +1,4 @@
-import type { OrderSide, PositionSide } from './types';
+import type { OrderSide, PositionSide, PositionStatus } from './types';
 
 /** Hard caps of one book. Notionals are in quote units (USDT). */
 export interface RiskCaps {
@@ -28,10 +28,14 @@ export interface RiskState {
   pendingEntries: number;
   paused: boolean;
   killed: boolean;
+  /** Symbols of this book that hold an open position or a resting entry order. One-way mode: one position per symbol per book. */
+  busySymbols: readonly string[];
 }
 
 /** The stored position an exit acts on. */
 export interface RiskPosition {
+  symbol: string;
+  status: PositionStatus;
   side: PositionSide;
   qty: number;
   /** Quantity of exit orders already resting against this position. */
@@ -39,8 +43,8 @@ export interface RiskPosition {
 }
 
 export type RiskOrder =
-  | { role: 'entry'; notional: number }
-  | { role: 'exit'; side: OrderSide; qty: number; position: RiskPosition | null };
+  | { role: 'entry'; symbol: string; notional: number }
+  | { role: 'exit'; symbol: string; side: OrderSide; qty: number; position: RiskPosition | null };
 
 export const RISK_BLOCK_REASONS = [
   'invalid_order',
@@ -50,6 +54,7 @@ export const RISK_BLOCK_REASONS = [
   'invalid_state',
   'paused',
   'daily_loss_stop',
+  'symbol_busy',
   'order_notional_cap',
   'open_positions_cap',
   'gross_exposure_cap',
@@ -60,35 +65,151 @@ export type RiskDecision =
   | { allow: true }
   | { allow: false; reason: RiskBlockReason; detail: string };
 
-/** True when equityAtDayStart > 0 and (equityAtDayStart - min(equity, dayLowEquity)) / equityAtDayStart >= dailyLossStop. A non-finite input gives false. */
+const operatorFlattens = new WeakSet<object>();
+// Captured at load, so a later patch of WeakSet.prototype cannot forge or hide the marker.
+const weakSetHas = WeakSet.prototype.has;
+const weakSetAdd = WeakSet.prototype.add;
+const weakSetDelete = WeakSet.prototype.delete;
+
+const SYMBOL_PATTERN = /^[A-Z0-9]{2,30}$/;
+
+function isValidSymbol(symbol: unknown): symbol is string {
+  return typeof symbol === 'string' && SYMBOL_PATTERN.test(symbol);
+}
+
+function isValidOpenPosition(pos: RiskPosition | null | undefined): pos is RiskPosition {
+  return (
+    pos != null &&
+    isValidSymbol(pos.symbol) &&
+    pos.status === 'open' &&
+    (pos.side === 'long' || pos.side === 'short') &&
+    Number.isFinite(pos.qty) &&
+    pos.qty > 0 &&
+    Number.isFinite(pos.pendingExitQty) &&
+    pos.pendingExitQty >= 0
+  );
+}
+
+/**
+ * The reduce-only close of a stored position that still passes while the engine is killed.
+ * Only the operator flatten handler may call it, a rule module must never import it.
+ * Build it immediately before the check, from the position as it stands after this tick's
+ * applied exits. Check it once, place it once, then call consumeOperatorFlatten. Never queue,
+ * retry or reuse one: it carries the position it was built from, not the current one.
+ */
+export function buildOperatorFlatten(position: RiskPosition): RiskOrder | null {
+  if (position == null) {
+    return null;
+  }
+  // Each field is read once into a snapshot. The checks and the order use the snapshot only,
+  // so an input whose fields change between two reads cannot pass with other values.
+  const snapshot: RiskPosition = Object.freeze({
+    symbol: position.symbol,
+    status: position.status,
+    side: position.side,
+    qty: position.qty,
+    pendingExitQty: position.pendingExitQty,
+  });
+  if (!isValidOpenPosition(snapshot)) {
+    return null;
+  }
+  const remaining = snapshot.qty - snapshot.pendingExitQty;
+  const tol = snapshot.qty * 1e-9;
+  if (remaining <= tol) {
+    return null;
+  }
+  const side: OrderSide = snapshot.side === 'long' ? 'sell' : 'buy';
+  const order: RiskOrder = Object.freeze({
+    role: 'exit',
+    symbol: snapshot.symbol,
+    side,
+    qty: remaining,
+    position: snapshot,
+  });
+  weakSetAdd.call(operatorFlattens, order);
+  return order;
+}
+
+export function isOperatorFlatten(order: RiskOrder): boolean {
+  return order != null && typeof order === 'object' && weakSetHas.call(operatorFlattens, order);
+}
+
+/**
+ * Removes the operator flatten marker from an order, so it passes a killed check at most once.
+ * The caller consumes the marker when it places the order. Returns true when the order carried it.
+ */
+export function consumeOperatorFlatten(order: RiskOrder): boolean {
+  if (order == null || typeof order !== 'object') {
+    return false;
+  }
+  return weakSetDelete.call(operatorFlattens, order);
+}
+
+/**
+ * True when the daily loss stop has been reached or on broken input.
+ * A broken input counts as hit, so a caller that cancels resting entries
+ * on a hit also cancels them on broken state.
+ * Returns true when any of equityAtDayStart, equity, dayLowEquity, dailyLossStop
+ * is not finite, when equityAtDayStart <= 0, or when dailyLossStop is not in (0, 1].
+ * Otherwise returns true when
+ * (equityAtDayStart - min(equity, dayLowEquity)) / equityAtDayStart >= dailyLossStop.
+ */
 export function dailyLossStopHit(
   state: Pick<RiskState, 'equity' | 'equityAtDayStart' | 'dayLowEquity'>,
   caps: Pick<RiskCaps, 'dailyLossStop'>,
 ): boolean {
+  if (state == null || caps == null) {
+    return true;
+  }
   if (
     !Number.isFinite(state.equityAtDayStart) ||
     !Number.isFinite(state.equity) ||
     !Number.isFinite(state.dayLowEquity) ||
     !Number.isFinite(caps.dailyLossStop) ||
-    state.equityAtDayStart <= 0
+    state.equityAtDayStart <= 0 ||
+    caps.dailyLossStop <= 0 ||
+    caps.dailyLossStop > 1
   ) {
-    return false;
+    return true;
   }
   const lowest = Math.min(state.equity, state.dayLowEquity);
   const lossFraction = (state.equityAtDayStart - lowest) / state.equityAtDayStart;
   return lossFraction >= caps.dailyLossStop;
 }
 
-/** The state after an ALLOWED order is placed, as a new object: an entry adds its notional to pendingEntryNotional and 1 to pendingEntries, an exit changes nothing. The caller checks the next order against the returned state. */
+/**
+ * The state after an ALLOWED order is placed, as a new object.
+ * An entry adds its notional to pendingEntryNotional, 1 to pendingEntries,
+ * and appends its symbol to busySymbols. An exit returns an unchanged copy.
+ * The caller checks the next order against the returned state.
+ */
 export function applyAllowed(state: RiskState, order: RiskOrder): RiskState {
   if (order.role === 'entry') {
     return {
       ...state,
       pendingEntryNotional: state.pendingEntryNotional + order.notional,
       pendingEntries: state.pendingEntries + 1,
+      busySymbols: [...state.busySymbols, order.symbol],
     };
   }
   return { ...state };
+}
+
+/**
+ * The position after an ALLOWED exit order is placed, as a new object.
+ * For an exit order on the position's own symbol, pendingExitQty increases by order.qty.
+ * For an entry order, or an exit on another symbol, an unchanged copy is returned.
+ * The caller checks the next exit of the same tick against the returned position,
+ * and on every new tick it rebuilds pendingExitQty from the resting exit orders.
+ */
+export function applyAllowedExit(position: RiskPosition, order: RiskOrder): RiskPosition {
+  if (order.role === 'exit' && order.symbol === position.symbol) {
+    return {
+      ...position,
+      pendingExitQty: position.pendingExitQty + order.qty,
+    };
+  }
+  return { ...position };
 }
 
 export function checkOrder(order: RiskOrder, state: RiskState, caps: RiskCaps): RiskDecision {
@@ -100,6 +221,15 @@ export function checkOrder(order: RiskOrder, state: RiskState, caps: RiskCaps): 
       detail: `order role ${String((order as { role?: unknown }).role)} is invalid`,
     };
   }
+
+  if (!isValidSymbol(order.symbol)) {
+    return {
+      allow: false,
+      reason: 'invalid_order',
+      detail: `order symbol ${typeof order.symbol === 'string' ? JSON.stringify(order.symbol) : typeof order.symbol} must match ${SYMBOL_PATTERN.source}`,
+    };
+  }
+
   if (order.role === 'entry') {
     if (!Number.isFinite(order.notional) || order.notional <= 0) {
       return {
@@ -125,8 +255,8 @@ export function checkOrder(order: RiskOrder, state: RiskState, caps: RiskCaps): 
     }
   }
 
-  // 2. killed: unless state.killed === false. Any other value blocks every order.
-  if (state.killed !== false) {
+  // 2. killed: unless state.killed === false. Only an unconsumed operator flatten goes on to step 3.
+  if (state.killed !== false && !isOperatorFlatten(order)) {
     return {
       allow: false,
       reason: 'killed',
@@ -134,22 +264,22 @@ export function checkOrder(order: RiskOrder, state: RiskState, caps: RiskCaps): 
     };
   }
 
-  // 3. Exit: decided here and nothing below applies to it.
+  // 3. Exit: decided here, nothing below applies to it.
   if (order.role === 'exit') {
     const pos = order.position;
-    const isPosValid =
-      pos != null &&
-      (pos.side === 'long' || pos.side === 'short') &&
-      Number.isFinite(pos.qty) &&
-      pos.qty > 0 &&
-      Number.isFinite(pos.pendingExitQty) &&
-      pos.pendingExitQty >= 0;
-
-    if (!isPosValid) {
+    if (!isValidOpenPosition(pos)) {
       return {
         allow: false,
         reason: 'exit_not_reducing',
         detail: 'exit requires a valid open position',
+      };
+    }
+
+    if (pos.symbol !== order.symbol) {
+      return {
+        allow: false,
+        reason: 'exit_not_reducing',
+        detail: `exit symbol ${order.symbol} does not match position symbol ${pos.symbol}`,
       };
     }
 
@@ -165,12 +295,21 @@ export function checkOrder(order: RiskOrder, state: RiskState, caps: RiskCaps): 
       };
     }
 
-    const maxAllowedQty = pos.qty - pos.pendingExitQty + pos.qty * 1e-9;
-    if (order.qty > maxAllowedQty) {
+    const remaining = pos.qty - pos.pendingExitQty;
+    const tol = pos.qty * 1e-9;
+    if (remaining <= tol) {
       return {
         allow: false,
         reason: 'exit_not_reducing',
-        detail: `exit qty ${order.qty} exceeds remaining reducible quantity ${pos.qty - pos.pendingExitQty}`,
+        detail: 'nothing left to reduce',
+      };
+    }
+
+    if (order.qty > remaining + tol) {
+      return {
+        allow: false,
+        reason: 'exit_not_reducing',
+        detail: `exit qty ${order.qty} exceeds remaining reducible quantity ${remaining}`,
       };
     }
 
@@ -273,8 +412,15 @@ export function checkOrder(order: RiskOrder, state: RiskState, caps: RiskCaps): 
       detail: `pendingEntries ${state.pendingEntries} must be an integer >= 0`,
     };
   }
+  if (!Array.isArray(state.busySymbols) || !state.busySymbols.every((s) => typeof s === 'string')) {
+    return {
+      allow: false,
+      reason: 'invalid_state',
+      detail: 'busySymbols must be an array of strings',
+    };
+  }
 
-  // 6. paused: unless state.paused === false
+  // 6. paused
   if (state.paused !== false) {
     return {
       allow: false,
@@ -294,7 +440,16 @@ export function checkOrder(order: RiskOrder, state: RiskState, caps: RiskCaps): 
     };
   }
 
-  // 8. order_notional_cap
+  // 8. symbol_busy
+  if (state.busySymbols.includes(order.symbol)) {
+    return {
+      allow: false,
+      reason: 'symbol_busy',
+      detail: `symbol ${order.symbol} is busy`,
+    };
+  }
+
+  // 9. order_notional_cap
   if (order.notional > caps.maxOrderNotional) {
     return {
       allow: false,
@@ -303,7 +458,7 @@ export function checkOrder(order: RiskOrder, state: RiskState, caps: RiskCaps): 
     };
   }
 
-  // 9. open_positions_cap
+  // 10. open_positions_cap
   const projectedPositions = state.openPositions + state.pendingEntries + 1;
   if (projectedPositions > caps.maxOpenPositions) {
     return {
@@ -313,7 +468,7 @@ export function checkOrder(order: RiskOrder, state: RiskState, caps: RiskCaps): 
     };
   }
 
-  // 10. gross_exposure_cap
+  // 11. gross_exposure_cap
   const projectedExposure = state.openNotional + state.pendingEntryNotional + order.notional;
   const maxExposureLimit = caps.maxGrossExposure * state.equity;
   if (projectedExposure > maxExposureLimit) {
@@ -324,6 +479,5 @@ export function checkOrder(order: RiskOrder, state: RiskState, caps: RiskCaps): 
     };
   }
 
-  // 11. Otherwise
   return { allow: true };
 }
