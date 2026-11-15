@@ -111,8 +111,7 @@ export const CRON_JOBS: readonly CronJobSpec[] = [
  * Two reasons a job lands here. Either it does not run in the cron container at
  * all, so `docker/crontab.template` cannot see it and neither can
  * `withJobRun`, or it is fire-and-forget, so the moment its route returns tells
- * you nothing. The table is empty since the LLM panel, its only entry, was
- * retired on 2026-10-16.
+ * you nothing.
  */
 export interface DerivedJobSpec {
   job: string;
@@ -122,7 +121,15 @@ export interface DerivedJobSpec {
   derivedFrom: string;
 }
 
-export const DERIVED_JOBS: readonly DerivedJobSpec[] = [] as const;
+export const DERIVED_JOBS: readonly DerivedJobSpec[] = [
+  {
+    job: 'trader-engine',
+    schedule: 'continuous, heartbeat every minute',
+    expectedEverySeconds: MINUTE,
+    derivedFrom:
+      'traderstate.heartbeatAt, renewed every minute by the engine that holds the lease (the trader service in docker-compose.server.yml, scripts/ops/trader-engine.ts)',
+  },
+] as const;
 
 /**
  * A long-running process, not a crontab line, that writes its own heartbeat
