@@ -1,7 +1,6 @@
 // @vitest-environment node
 import { describe, expect, it } from 'vitest';
 import { trendStateAt, appendV9Columns, V9_COLUMN_CATEGORY } from './v9-columns';
-import { v9Direction } from '@/lib/signals/v9/direction';
 import type { FactorMatrix } from './factors';
 import type { RegimeBar } from '@/lib/costs/volatility-regime';
 
