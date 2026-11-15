@@ -123,6 +123,114 @@ export function pricedBarCount(
   return count;
 }
 
+export const PER_COIN_LOOKBACK_BARS = 720;
+export const PER_COIN_MIN_BARS = 500;
+export const PER_COIN_CLIP_SD = 3;
+
+/**
+ * The per-coin statistic declared in the v9 spec, section 6.4b, before it was
+ * computed on any data. Per bar closing at T (bar open t = T - interval):
+ *
+ *   r(i, T)  the coin's perp return from the 5m open at T + delay to the 5m
+ *            open at T + delay + interval (the lab-v1 window)
+ *   m, s     mean and population SD of the coin's own r over the
+ *            PER_COIN_LOOKBACK_BARS bars closing at T - 2 x interval and
+ *            earlier. Every one of those windows has ended before T, so the
+ *            scale is known when the position is taken. At least
+ *            PER_COIN_MIN_BARS of them must exist and s must be above zero.
+ *   u        (r - m) / (PER_COIN_CLIP_SD x s), cut to [-1, 1]
+ *   z        score / 100
+ *   X_T      the mean of z x u over the coins present, at least
+ *            LAB_MIN_CROSS_SECTION. A bar where every z is 0 yields no row.
+ *
+ * X is in [-1, 1] and its mean is about 0 when the scores say nothing about
+ * the standardised return, because u is centred on the coin's own trailing mean.
+ */
+export function perCoinXSeries(
+  panel: readonly PanelRow[],
+  perp5m: ReadonlyMap<string, ReadonlyMap<number, number>>,
+  intervalMs: number,
+  delayMs: number
+): Array<{ t: number; x: number }> {
+  if (panel.length === 0) return [];
+  let t0 = Infinity;
+  let t1 = -Infinity;
+  for (const row of panel) {
+    if (row.t < t0) t0 = row.t;
+    if (row.t > t1) t1 = row.t;
+  }
+  // The trailing scale reads bars before the first scored bar, so the grid starts earlier.
+  const gridStart = t0 - (PER_COIN_LOOKBACK_BARS + 2) * intervalMs;
+  const gridLen = Math.round((t1 - gridStart) / intervalMs) + 1;
+  const indexOf = (t: number): number => Math.round((t - gridStart) / intervalMs);
+
+  // Per symbol: the window return of every grid bar, and prefix sums over the bars that have one.
+  const stats = new Map<string, { r: Float64Array; cnt: Float64Array; sum: Float64Array; sum2: Float64Array }>();
+  const symbols = new Set(panel.map((row) => row.symbol));
+  for (const sym of symbols) {
+    const prices = perp5m.get(sym);
+    if (!prices) continue;
+    const r = new Float64Array(gridLen).fill(NaN);
+    const cnt = new Float64Array(gridLen + 1);
+    const sum = new Float64Array(gridLen + 1);
+    const sum2 = new Float64Array(gridLen + 1);
+    for (let g = 0; g < gridLen; g++) {
+      const T = gridStart + g * intervalMs + intervalMs;
+      const a = prices.get(T + delayMs);
+      const b = prices.get(T + delayMs + intervalMs);
+      const ok = a !== undefined && b !== undefined && Number.isFinite(a) && Number.isFinite(b) && a > 0 && b > 0;
+      const value = ok ? b / a - 1 : NaN;
+      r[g] = value;
+      cnt[g + 1] = cnt[g] + (ok ? 1 : 0);
+      sum[g + 1] = sum[g] + (ok ? value : 0);
+      sum2[g + 1] = sum2[g] + (ok ? value * value : 0);
+    }
+    stats.set(sym, { r, cnt, sum, sum2 });
+  }
+
+  const byT = new Map<number, Array<{ symbol: string; score: number }>>();
+  for (const row of panel) {
+    if (!Number.isFinite(row.score)) continue;
+    let list = byT.get(row.t);
+    if (!list) {
+      list = [];
+      byT.set(row.t, list);
+    }
+    list.push({ symbol: row.symbol, score: row.score });
+  }
+
+  const out: Array<{ t: number; x: number }> = [];
+  for (const t of Array.from(byT.keys()).sort((a, b) => a - b)) {
+    const g = indexOf(t);
+    // Trailing bars g - 2 back to g - 1 - LOOKBACK: prefix range [lo, hi).
+    const hi = g - 1;
+    const lo = hi - PER_COIN_LOOKBACK_BARS;
+    if (lo < 0) continue;
+    let total = 0;
+    let present = 0;
+    let anyNonZero = false;
+    for (const { symbol, score } of byT.get(t)!) {
+      const s = stats.get(symbol);
+      if (!s) continue;
+      const ret = s.r[g];
+      if (!Number.isFinite(ret)) continue;
+      const n = s.cnt[hi] - s.cnt[lo];
+      if (n < PER_COIN_MIN_BARS) continue;
+      const mean = (s.sum[hi] - s.sum[lo]) / n;
+      const variance = (s.sum2[hi] - s.sum2[lo]) / n - mean * mean;
+      if (!(variance > 0)) continue;
+      const u = Math.max(-1, Math.min(1, (ret - mean) / (PER_COIN_CLIP_SD * Math.sqrt(variance))));
+      const z = Math.max(-1, Math.min(1, score / 100));
+      if (z !== 0) anyNonZero = true;
+      total += z * u;
+      present++;
+    }
+    if (present < LAB_MIN_CROSS_SECTION || !anyNonZero) continue;
+    out.push({ t, x: total / present });
+  }
+  return out;
+}
+
 /**
  * Infers the time step in ms between bars in the series.
  */
@@ -232,6 +340,8 @@ export interface PowerArgs {
   seed: number;
   scales: number[];
   out: string;
+  /** ranking: the lab-v1 coin-ranking metric. percoin: the per-coin statistic of spec 6.4b. */
+  metric: 'ranking' | 'percoin';
 }
 
 function parseIntervalMs(raw: string): number {
@@ -275,6 +385,10 @@ export function parseArgs(argv: string[]): PowerArgs {
   const scales = scalesRaw.split(',').map((s) => Number(s.trim()));
   const out = flags.get('out');
   if (!out) throw new Error('--out is required');
+  const metric = flags.get('metric') ?? 'ranking';
+  if (metric !== 'ranking' && metric !== 'percoin') {
+    throw new Error(`--metric must be ranking or percoin, got "${metric}"`);
+  }
 
   return {
     panel,
@@ -288,6 +402,7 @@ export function parseArgs(argv: string[]): PowerArgs {
     seed,
     scales,
     out,
+    metric,
   };
 }
 
@@ -316,7 +431,10 @@ export async function runPowerSimulation(args: PowerArgs): Promise<void> {
   const delayMs = args.delayMin * 60_000;
   const blockMs = args.blockDays * 86_400_000;
 
-  const xSeries = labXSeries(panel, perp5m, intervalMs, delayMs);
+  const xSeries =
+    args.metric === 'percoin'
+      ? perCoinXSeries(panel, perp5m, intervalMs, delayMs)
+      : labXSeries(panel, perp5m, intervalMs, delayMs);
 
   const bars = xSeries.length;
   const mean = bars > 0 ? xSeries.reduce((s, r) => s + r.x, 0) / bars : 0;
@@ -355,6 +473,7 @@ export async function runPowerSimulation(args: PowerArgs): Promise<void> {
 
   const report = {
     args: {
+      metric: args.metric,
       interval: args.interval,
       delayMin: args.delayMin,
       calendarBars: args.bars,

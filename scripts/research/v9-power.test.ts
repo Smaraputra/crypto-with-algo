@@ -6,6 +6,9 @@ import { join } from 'node:path';
 import {
   blockBootstrapPower,
   labXSeries,
+  parseArgs as parsePowerArgs,
+  perCoinXSeries,
+  PER_COIN_LOOKBACK_BARS,
   pricedBarCount,
   type PanelRow,
 } from './v9-power';
@@ -268,5 +271,75 @@ describe('writePanel', () => {
     expect(() => parseFactorIcArgs(['--interval', '1h', '--panel-out', 'p.gz'])).toThrow('exactly one factor');
     expect(() => parseFactorIcArgs(['--interval', '1h', '--panel-out', 'p.gz', '--factors', 'a,b'])).toThrow('exactly one factor');
     expect(parseFactorIcArgs(['--interval', '1h', '--panel-out', 'p.gz', '--factors', 'v9.dir.all']).panelOut).toBe('p.gz');
+  });
+});
+
+describe('perCoinXSeries', () => {
+  const H = 3_600_000;
+  const delayMs = 600_000;
+  const t = 2_000 * H; // the scored bar opens here and closes at T = t + H
+
+  /** Ten coins on an hourly grid. Every bar before the scored one alternates +1% and -1%. */
+  function build(opts: { last?: number; override?: Record<number, number>; coins?: number; history?: number }) {
+    const coins = opts.coins ?? 10;
+    const history = opts.history ?? PER_COIN_LOOKBACK_BARS + 5;
+    const perp = new Map<string, Map<number, number>>();
+    for (let c = 0; c < coins; c++) {
+      const m = new Map<number, number>();
+      // Consecutive windows share their boundary price, so the prices form one path.
+      let price = 100;
+      for (let k = history; k >= 0; k--) {
+        const open = t - k * H; // bar open
+        const T = open + H;
+        const ret = k === 0 ? (opts.last ?? 0.03) : (opts.override?.[k] ?? (k % 2 === 0 ? 0.01 : -0.01));
+        m.set(T + delayMs, price);
+        price *= 1 + ret;
+        m.set(T + delayMs + H, price);
+      }
+      perp.set(`COIN_${c}`, m);
+    }
+    return perp;
+  }
+  const panelAt = (score: number, coins = 10): PanelRow[] =>
+    Array.from({ length: coins }, (_, c) => ({ t, symbol: `COIN_${c}`, score }));
+
+  it('is +1 when every coin is fully long and the return is three trailing SDs up', () => {
+    // Trailing returns are +-1%: mean 0, SD 1%. A +3% return is exactly 3 SDs, so u = 1.
+    const out = perCoinXSeries(panelAt(100), build({}), H, delayMs);
+    expect(out).toHaveLength(1);
+    expect(out[0].t).toBe(t);
+    expect(out[0].x).toBeCloseTo(1, 6);
+  });
+
+  it('scales with the score and flips with its sign', () => {
+    expect(perCoinXSeries(panelAt(-50), build({}), H, delayMs)[0].x).toBeCloseTo(-0.5, 6);
+    expect(perCoinXSeries(panelAt(50), build({ last: 0.015 }), H, delayMs)[0].x).toBeCloseTo(0.25, 6);
+  });
+
+  it('cuts the standardised return at one, so an extreme bar cannot dominate', () => {
+    expect(perCoinXSeries(panelAt(100), build({ last: 0.5 }), H, delayMs)[0].x).toBeCloseTo(1, 6);
+    expect(perCoinXSeries(panelAt(100), build({ last: -0.5 }), H, delayMs)[0].x).toBeCloseTo(-1, 6);
+  });
+
+  it('reads no window that is still open at T: the bar one hour back is never in the scale', () => {
+    const base = perCoinXSeries(panelAt(100), build({ last: 0.015 }), H, delayMs)[0].x;
+    // k = 1 is the bar closing at T - 1h. Its window ends at T + 10m, after T, so it must be ignored.
+    const k1 = perCoinXSeries(panelAt(100), build({ last: 0.015, override: { 1: 0.9 } }), H, delayMs)[0].x;
+    expect(k1).toBe(base);
+    // k = 2 closes at T - 2h and its window ended at T - 50m: it is in the scale.
+    const k2 = perCoinXSeries(panelAt(100), build({ last: 0.015, override: { 2: 0.9 } }), H, delayMs)[0].x;
+    expect(k2).not.toBe(base);
+  });
+
+  it('yields no row with too little history, fewer than eight coins, or every score zero', () => {
+    expect(perCoinXSeries(panelAt(100), build({ history: 300 }), H, delayMs)).toHaveLength(0);
+    expect(perCoinXSeries(panelAt(100, 7), build({ coins: 7 }), H, delayMs)).toHaveLength(0);
+    expect(perCoinXSeries(panelAt(0), build({}), H, delayMs)).toHaveLength(0);
+  });
+
+  it('parseArgs accepts the two metrics and rejects others', () => {
+    expect(parsePowerArgs(['--panel', 'p', '--out', 'o']).metric).toBe('ranking');
+    expect(parsePowerArgs(['--panel', 'p', '--out', 'o', '--metric', 'percoin']).metric).toBe('percoin');
+    expect(() => parsePowerArgs(['--panel', 'p', '--out', 'o', '--metric', 'x'])).toThrow('ranking or percoin');
   });
 });
