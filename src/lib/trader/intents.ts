@@ -73,7 +73,11 @@ export function sizeEntry(input: SizingInput): SizingResult {
     !Number.isFinite(input.filter.minQty) ||
     input.filter.minQty < 0 ||
     !Number.isFinite(input.filter.minNotional) ||
-    input.filter.minNotional < 0
+    input.filter.minNotional < 0 ||
+    (input.filter.marketStepSize !== undefined &&
+      (!Number.isFinite(input.filter.marketStepSize) || input.filter.marketStepSize <= 0)) ||
+    (input.filter.marketMinQty !== undefined &&
+      (!Number.isFinite(input.filter.marketMinQty) || input.filter.marketMinQty < 0))
   ) {
     return {
       ok: false,

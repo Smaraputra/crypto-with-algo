@@ -2,10 +2,10 @@ import type { ParsedVenueFilter } from '@/lib/venue-filters';
 import type { EnterIntent, SizingSkipReason } from './intents';
 import { sizeEntry } from './intents';
 import type { MarginConfig } from './margin';
-import { liquidationFee, liquidationPrice, realisedPnlOnClose } from './margin';
+import { liquidationFee, liquidationPrice, realisedPnlOnClose, validateMarginConfig } from './margin';
 import type { BrokerRejectReason, PaperBroker } from './paper-broker';
 import type { RiskBlockReason, RiskCaps, RiskOrder, RiskState } from './risk';
-import { checkOrder, consumeOperatorFlatten } from './risk';
+import { checkOrder, consumeOperatorFlatten, isOperatorFlatten } from './risk';
 import { DuplicateRecordError } from './store';
 import type {
   OrderSide,
@@ -92,8 +92,8 @@ export async function executeEntry(
     };
   }
 
-  // 2. filter undefined: skipped, no_filter
-  if (!filter) {
+  // 2. filter undefined, or the filter of another symbol: skipped, no_filter
+  if (!filter || filter.symbol !== intent.symbol) {
     const detail = `venue filter missing for ${intent.symbol}`;
     await deps.store.appendAudit({
       t: now,
@@ -116,10 +116,12 @@ export async function executeEntry(
     };
   }
 
-  // 3. quote = deps.broker.lastQuote(intent.symbol). Null: skipped, no_quote.
-  // The reference price is quote.ask for a long and quote.bid for a short.
-  const quote = deps.broker.lastQuote(intent.symbol);
-  if (!quote) {
+  // 3. The reference price is the price the broker would fill a market order at right now (the far
+  // touch moved by the slippage), so the notional that is sized and risk-checked is the notional
+  // that fills. No stored quote: skipped, no_quote.
+  const brokerSide: OrderSide = intent.side === 'long' ? 'buy' : 'sell';
+  const price = deps.broker.marketFillPrice(intent.symbol, brokerSide);
+  if (price === null) {
     const detail = `no quote available for ${intent.symbol}`;
     await deps.store.appendAudit({
       t: now,
@@ -142,7 +144,31 @@ export async function executeEntry(
     };
   }
 
-  const price = intent.side === 'long' ? quote.ask : quote.bid;
+  // A broken margin config must stop the entry before any order exists.
+  try {
+    validateMarginConfig(margin);
+  } catch (err) {
+    const detail = `margin config refused: ${err instanceof Error ? err.message : String(err)}`;
+    await deps.store.appendAudit({
+      t: now,
+      kind: 'entry_skipped',
+      caller,
+      engineVersion: deps.engineVersion,
+      book,
+      symbol: intent.symbol,
+      detail: {
+        symbol: intent.symbol,
+        reason: 'invalid_input',
+        detail,
+        score: intent.score,
+        signalBarT: intent.signalBarT,
+      },
+    });
+    return {
+      result: { status: 'skipped', reason: 'invalid_input', detail },
+      riskState,
+    };
+  }
 
   // 4. sizeEntry({ equity: riskState.equity, sizeFraction, leverage: margin.leverage, price, orderType: 'market', filter }).
   // Not ok: skipped with its reason and detail.
@@ -206,7 +232,6 @@ export async function executeEntry(
 
   // 6. orderId = deps.newId(). events = deps.broker.place(...)
   const orderId = deps.newId();
-  const brokerSide: OrderSide = intent.side === 'long' ? 'buy' : 'sell';
   const events = deps.broker.place(
     {
       orderId,
@@ -435,8 +460,13 @@ export async function executeExit(
 ): Promise<ExitResult> {
   const { position, riskOrder, riskState, caps, filter, ruleId, reason, now, caller } = args;
 
-  // 1. filter undefined: skipped, no_filter (no audit row)
-  if (!filter) {
+  // An operator flatten passes a killed check at most once and belongs to this one attempt. The
+  // marker is read here and removed on every path, also when the attempt is skipped or blocked.
+  const isOperatorFlattenOrder = isOperatorFlatten(riskOrder);
+
+  // 1. filter undefined, or the filter of another symbol: skipped, no_filter (no audit row)
+  if (!filter || filter.symbol !== position.symbol) {
+    consumeOperatorFlatten(riskOrder);
     return {
       status: 'skipped',
       reason: 'no_filter',
@@ -459,6 +489,7 @@ export async function executeExit(
     Math.abs(riskOrder.qty - position.qty) <= qtyTolerance;
 
   if (!matchesStoredPosition || riskOrder.role !== 'exit') {
+    consumeOperatorFlatten(riskOrder);
     const detail = 'exit order does not match open position';
     await deps.store.appendAudit({
       t: now,
@@ -482,8 +513,14 @@ export async function executeExit(
     };
   }
 
-  // 3. checkOrder(riskOrder, riskState, caps).
-  const decision = checkOrder(riskOrder, riskState, caps);
+  // 3. checkOrder(riskOrder, riskState, caps). The marker is removed right after the check,
+  // whatever it decided.
+  let decision: ReturnType<typeof checkOrder>;
+  try {
+    decision = checkOrder(riskOrder, riskState, caps);
+  } finally {
+    consumeOperatorFlatten(riskOrder);
+  }
   if (!decision.allow) {
     await deps.store.appendAudit({
       t: now,
@@ -507,8 +544,6 @@ export async function executeExit(
     };
   }
 
-  // Allowed: consume operator flatten marker immediately before broker placement
-  consumeOperatorFlatten(riskOrder);
 
   // 4. The order closes the position in full: side is riskOrder.side, qty is position.qty.
   const orderId = deps.newId();
@@ -650,6 +685,7 @@ export async function executeExit(
       funding,
       realisedPnl,
       reason,
+      operatorFlatten: isOperatorFlattenOrder,
     },
   });
 

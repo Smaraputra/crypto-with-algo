@@ -1183,6 +1183,54 @@ describe('trader store db integration', () => {
     expect(fetched?.realisedPnl).toBeCloseTo(4.98, 5);
   });
 
+  it('applyLateFunding honours expectedFunding parameter and rejects NaN expectedFunding', async () => {
+    const pos = makePosition({
+      positionId: 'pos-late-expected',
+      book: 'p1a',
+      status: 'open',
+      funding: 0,
+      realisedPnl: null,
+    });
+    await insertPosition(pos);
+
+    // Close position with funding 0.1 and realisedPnl 5
+    await closePosition('pos-late-expected', {
+      exitPrice: 100,
+      exitT: 2000,
+      exitReason: 'tp',
+      fees: 0.05,
+      funding: 0.1,
+      realisedPnl: 5,
+    });
+
+    // on a closed position with funding 0.1 and realisedPnl 5, applyLateFunding(id, 0.02, 0.1) returns true and gives 0.12 and 4.98
+    const res1 = await applyLateFunding('pos-late-expected', 0.02, 0.1);
+    expect(res1).toBe(true);
+
+    const fetched1 = await getPosition('pos-late-expected');
+    expect(fetched1?.funding).toBeCloseTo(0.12, 5);
+    expect(fetched1?.realisedPnl).toBeCloseTo(4.98, 5);
+
+    // a second identical call (stale expectation 0.1) returns false and changes nothing
+    const res2 = await applyLateFunding('pos-late-expected', 0.02, 0.1);
+    expect(res2).toBe(false);
+
+    const fetched2 = await getPosition('pos-late-expected');
+    expect(fetched2?.funding).toBeCloseTo(0.12, 5);
+    expect(fetched2?.realisedPnl).toBeCloseTo(4.98, 5);
+
+    // applyLateFunding(id, 0.02, Number.NaN) rejects
+    await expect(applyLateFunding('pos-late-expected', 0.02, Number.NaN)).rejects.toThrow(/expectedFunding/);
+
+    // and the two-argument form still works
+    const resTwo = await applyLateFunding('pos-late-expected', 0.02);
+    expect(resTwo).toBe(true);
+
+    const fetched3 = await getPosition('pos-late-expected');
+    expect(fetched3?.funding).toBeCloseTo(0.14, 5);
+    expect(fetched3?.realisedPnl).toBeCloseTo(4.96, 5);
+  });
+
   it('sumRealised aggregates closed positions of a book and returns count', async () => {
     // two closed positions (realisedPnl 5 and -2) and one open position in 'control'
     const p1 = makePosition({ positionId: 'p-sr-1', book: 'control', symbol: 'BTCUSDT' });

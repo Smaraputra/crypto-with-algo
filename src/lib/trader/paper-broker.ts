@@ -229,10 +229,7 @@ export class PaperBroker {
 
     // 4. Market order fill
     if (order.type === 'market') {
-      const price =
-        order.side === 'buy'
-          ? quote.ask * (1 + this.config.marketSlippageBps / 10000)
-          : quote.bid * (1 - this.config.marketSlippageBps / 10000);
+      const price = this.slippedPrice(quote, order.side);
       const fee = this.config.takerFee * price * order.qty;
       if (!Number.isFinite(price) || price <= 0 || !Number.isFinite(fee)) {
         return [{ kind: 'rejected', orderId: order.orderId, t, reason: 'invalid_order' }];
@@ -429,6 +426,26 @@ export class PaperBroker {
   lastQuote(symbol: string): BrokerQuote | null {
     const quote = this.quotes.get(symbol);
     return quote ? { ...quote } : null;
+  }
+
+  private slippedPrice(quote: BrokerQuote, side: OrderSide): number {
+    return side === 'buy'
+      ? quote.ask * (1 + this.config.marketSlippageBps / 10000)
+      : quote.bid * (1 - this.config.marketSlippageBps / 10000);
+  }
+
+  /**
+   * The price a market order of this side would fill at from the stored quote: the far touch moved
+   * by the slippage. Null when the symbol has no stored quote or the price is not a positive finite
+   * number. It does not test the quote's age: place() does.
+   */
+  marketFillPrice(symbol: string, side: OrderSide): number | null {
+    const quote = this.quotes.get(symbol);
+    if (!quote || (side !== 'buy' && side !== 'sell')) {
+      return null;
+    }
+    const price = this.slippedPrice(quote, side);
+    return Number.isFinite(price) && price > 0 ? price : null;
   }
 
   /** Ids of the restore orders the constructor refused, in the given order. */

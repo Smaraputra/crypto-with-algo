@@ -16,7 +16,7 @@ export interface FundingStore {
   insertFunding(rec: TraderFundingRecord): Promise<boolean>;
   sumFunding(positionId: string): Promise<number>;
   updateOpenPosition(positionId: string, patch: { funding?: number }): Promise<boolean>;
-  applyLateFunding(positionId: string, amount: number): Promise<boolean>;
+  applyLateFunding(positionId: string, amount: number, expectedFunding?: number): Promise<boolean>;
   appendAudit(row: TraderAuditRecord): Promise<void>;
 }
 
@@ -83,6 +83,10 @@ export interface FundingPassResult {
 /**
  * One funding pass over the given positions (open ones, and closed ones recent enough to still get a late settlement).
  * marks gives the engine's own mid per symbol, used only when a settlement row carries no mark price.
+ *
+ * Contract for the caller: take now BEFORE reading the positions, and never run two passes at once.
+ * A position read as open is charged every settlement up to now. If now were later than the read, a
+ * position that closed in between would be charged a settlement it was not open for.
  */
 export async function accrueFunding(
   args: {
@@ -102,7 +106,13 @@ export async function accrueFunding(
   }
 
   const groups = new Map<string, TraderPositionRecord[]>();
+  const seenPositionIds = new Set<string>();
   for (const pos of args.positions) {
+    // A position listed twice would be reconciled twice from one stale total.
+    if (seenPositionIds.has(pos.positionId)) {
+      continue;
+    }
+    seenPositionIds.add(pos.positionId);
     let list = groups.get(pos.symbol);
     if (!list) {
       list = [];
@@ -165,7 +175,8 @@ export async function accrueFunding(
             positionId: position.positionId,
             book: position.book,
             symbol: position.symbol,
-            fundingTime: row.fundingTime,
+            // Keyed by the nominal time, so two raw stamps of one settlement are one row.
+            fundingTime: nominalFundingTime(row.fundingTime),
             rate: row.rate,
             markPrice,
             markSource,
@@ -186,7 +197,7 @@ export async function accrueFunding(
               symbol: position.symbol,
               detail: {
                 positionId: position.positionId,
-                fundingTime: row.fundingTime,
+                fundingTime: nominalFundingTime(row.fundingTime),
                 rate: row.rate,
                 markPrice,
                 markSource,
@@ -207,7 +218,7 @@ export async function accrueFunding(
           if (position.status === 'open') {
             updated = await deps.store.updateOpenPosition(position.positionId, { funding: sum });
           } else if (position.status === 'closed') {
-            updated = await deps.store.applyLateFunding(position.positionId, sum - position.funding);
+            updated = await deps.store.applyLateFunding(position.positionId, sum - position.funding, position.funding);
           }
           if (updated) {
             reconciled += 1;

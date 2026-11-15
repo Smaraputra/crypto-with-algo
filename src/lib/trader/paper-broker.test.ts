@@ -1141,6 +1141,55 @@ describe('PaperBroker', () => {
     });
   });
 
+  describe('marketFillPrice', () => {
+    it('returns null before any quote and for another symbol', () => {
+      const broker = new PaperBroker(defaultConfig);
+      expect(broker.marketFillPrice('BTCUSDT', 'buy')).toBeNull();
+      expect(broker.marketFillPrice('BTCUSDT', 'sell')).toBeNull();
+
+      broker.onQuote(q(100.0, 100.1, 1000, 'BTCUSDT'), 1000);
+      expect(broker.marketFillPrice('ETHUSDT', 'buy')).toBeNull();
+      expect(broker.marketFillPrice('ETHUSDT', 'sell')).toBeNull();
+    });
+
+    it('computes fill price using slippage formula and matches market order fill price', () => {
+      const broker = new PaperBroker(defaultConfig);
+      broker.onQuote(q(100.0, 100.1, 1000, 'BTCUSDT'), 1000);
+
+      // Slippage is 2 bps = 0.0002
+      // buy: ask * (1 + 2 / 10000)
+      const expectedBuyPrice = 100.1 * (1 + 2 / 10000);
+      // sell: bid * (1 - 2 / 10000)
+      const expectedSellPrice = 100.0 * (1 - 2 / 10000);
+
+      const buyFillPrice = broker.marketFillPrice('BTCUSDT', 'buy');
+      const sellFillPrice = broker.marketFillPrice('BTCUSDT', 'sell');
+
+      expect(buyFillPrice).toBe(expectedBuyPrice);
+      expect(sellFillPrice).toBe(expectedSellPrice);
+
+      const buyEvents = broker.place(
+        makeOrder({ orderId: 'm-buy', type: 'market', side: 'buy', limitPrice: null }),
+        1000
+      );
+      expect(buyEvents).toHaveLength(1);
+      expect(buyEvents[0].kind).toBe('fill');
+      if (buyEvents[0].kind === 'fill') {
+        expect(buyEvents[0].price).toBe(buyFillPrice);
+      }
+
+      const sellEvents = broker.place(
+        makeOrder({ orderId: 'm-sell', type: 'market', side: 'sell', limitPrice: null }),
+        1000
+      );
+      expect(sellEvents).toHaveLength(1);
+      expect(sellEvents[0].kind).toBe('fill');
+      if (sellEvents[0].kind === 'fill') {
+        expect(sellEvents[0].price).toBe(sellFillPrice);
+      }
+    });
+  });
+
   it('prevents external mutation and maintains internal immutability', () => {
     const broker = new PaperBroker(defaultConfig);
 

@@ -13,6 +13,7 @@ import {
 } from './execution';
 import type { EnterIntent } from './intents';
 import type { MarginConfig } from './margin';
+import { realisedPnlOnClose } from './margin';
 import { PaperBroker } from './paper-broker';
 import type { RiskCaps, RiskOrder, RiskPosition, RiskState } from './risk';
 import { buildOperatorFlatten, isOperatorFlatten } from './risk';
@@ -181,14 +182,15 @@ describe('execution engine', () => {
       );
 
       const expectedPrice = 100.0 * 1.0002;
-      const expectedFee = 0.0005 * expectedPrice * 1;
-      const expectedNotional = 1 * expectedPrice;
+      const expectedQty = 0.999;
+      const expectedFee = 0.0005 * expectedPrice * expectedQty;
+      const expectedNotional = expectedQty * expectedPrice;
 
       expect(result).toEqual({
         status: 'filled',
         orderId: 'ord-1',
         positionId: 'ord-2',
-        qty: 1,
+        qty: expectedQty,
         price: expectedPrice,
         fee: expectedFee,
         notional: expectedNotional,
@@ -211,7 +213,7 @@ describe('execution engine', () => {
         ruleId: 'trend-pullback',
         symbol: 'BTCUSDT',
         side: 'long',
-        qty: 1,
+        qty: expectedQty,
         entryPrice: expectedPrice,
         entryT: 1000,
         leverage: 1,
@@ -238,7 +240,7 @@ describe('execution engine', () => {
         type: 'market',
         role: 'entry',
         limitPrice: null,
-        qty: 1,
+        qty: expectedQty,
         status: 'filled',
         positionId: 'ord-2',
         signalBarT: 900,
@@ -260,7 +262,7 @@ describe('execution engine', () => {
         symbol: 'BTCUSDT',
         side: 'buy',
         price: expectedPrice,
-        qty: 1,
+        qty: expectedQty,
         fee: expectedFee,
         liquidity: 'taker',
         t: 1000,
@@ -282,7 +284,7 @@ describe('execution engine', () => {
           positionId: 'ord-2',
           role: 'entry',
           side: 'buy',
-          qty: 1,
+          qty: expectedQty,
           price: expectedPrice,
           fee: expectedFee,
           notional: expectedNotional,
@@ -302,6 +304,51 @@ describe('execution engine', () => {
       expect(inputRiskState.busySymbols).toEqual([]);
       expect(inputRiskState.openNotional).toBe(0);
       expect(inputRiskState.equity).toBe(1000);
+    });
+
+    it('allows long entry with maxOrderNotional 100 and filled notional is <= 100', async () => {
+      const broker = new PaperBroker(defaultBrokerConfig);
+      broker.onQuote({ symbol: 'BTCUSDT', bid: 99.9, ask: 100.0, t: 1000 }, 1000);
+      const fake = makeFakeStore();
+      const deps: ExecDeps = {
+        store: fake.store,
+        broker,
+        newId: makeIdGen('ord'),
+        engineVersion: 1,
+      };
+
+      const intent: EnterIntent = {
+        kind: 'enter',
+        ruleId: 'trend-pullback',
+        symbol: 'BTCUSDT',
+        side: 'long',
+        orderType: 'market',
+        signalBarT: 900,
+        score: 80,
+        timeStopAt: 5000,
+        reason: 'trend confirmation',
+      };
+
+      const { result } = await executeEntry(
+        {
+          book: 'p1a',
+          intent,
+          riskState: baseRiskState,
+          caps: { ...defaultCaps, maxOrderNotional: 100 },
+          sizeFraction: 0.1,
+          margin: defaultMargin,
+          filter: defaultFilter,
+          now: 1000,
+          caller: 'engine',
+        },
+        deps
+      );
+
+      expect(result.status).toBe('filled');
+      if (result.status === 'filled') {
+        expect(result.notional).toBeLessThanOrEqual(100);
+        expect(result.qty * result.price).toBeLessThanOrEqual(100);
+      }
     });
 
     it('executes short entry with liquidationPrice close to price * 2 / 1.01', async () => {
@@ -346,7 +393,6 @@ describe('execution engine', () => {
       expect(result.status).toBe('filled');
       if (result.status === 'filled') {
         expect(result.price).toBeCloseTo(expectedPrice, 6);
-        // 100 USDT of margin at the bid 99.9 is 1.001 after rounding down to the 0.001 step
         expect(result.qty).toBe(1.001);
       }
 
@@ -366,14 +412,35 @@ describe('execution engine', () => {
         engineVersion: 1,
       };
 
-      const busyRiskState: RiskState = {
-        ...baseRiskState,
-        busySymbols: ['BTCUSDT'],
-        openPositions: 1,
-        openNotional: 100,
+      const intent1: EnterIntent = {
+        kind: 'enter',
+        ruleId: 'trend-pullback',
+        symbol: 'BTCUSDT',
+        side: 'long',
+        orderType: 'market',
+        signalBarT: 900,
+        score: 80,
+        timeStopAt: 5000,
+        reason: 'first entry',
       };
 
-      const intent: EnterIntent = {
+      const { result: firstResult, riskState: chainedRiskState } = await executeEntry(
+        {
+          book: 'p1a',
+          intent: intent1,
+          riskState: baseRiskState,
+          caps: defaultCaps,
+          sizeFraction: 0.1,
+          margin: defaultMargin,
+          filter: defaultFilter,
+          now: 1000,
+          caller: 'engine',
+        },
+        deps
+      );
+      expect(firstResult.status).toBe('filled');
+
+      const intent2: EnterIntent = {
         kind: 'enter',
         ruleId: 'trend-pullback',
         symbol: 'BTCUSDT',
@@ -388,8 +455,8 @@ describe('execution engine', () => {
       const { result, riskState } = await executeEntry(
         {
           book: 'p1a',
-          intent,
-          riskState: busyRiskState,
+          intent: intent2,
+          riskState: chainedRiskState,
           caps: defaultCaps,
           sizeFraction: 0.1,
           margin: defaultMargin,
@@ -405,13 +472,12 @@ describe('execution engine', () => {
         reason: 'symbol_busy',
         detail: 'symbol BTCUSDT is busy',
       });
-      expect(riskState).toBe(busyRiskState);
+      expect(riskState).toBe(chainedRiskState);
 
-      // Exactly one risk_block audit row and no position write
-      expect(fake.positions).toHaveLength(0);
-      expect(fake.orders).toHaveLength(0);
-      expect(fake.audits).toHaveLength(1);
-      expect(fake.audits[0]).toEqual({
+      expect(fake.positions).toHaveLength(1);
+      expect(fake.orders).toHaveLength(1);
+      expect(fake.audits).toHaveLength(2);
+      expect(fake.audits[1]).toEqual({
         t: 1000,
         kind: 'risk_block',
         caller: 'engine',
@@ -426,6 +492,117 @@ describe('execution engine', () => {
           signalBarT: 900,
         },
       });
+    });
+
+    it('skips entry with no_filter when filter symbol does not match intent symbol', async () => {
+      const broker = new PaperBroker(defaultBrokerConfig);
+      broker.onQuote({ symbol: 'BTCUSDT', bid: 99.9, ask: 100.0, t: 1000 }, 1000);
+      const fake = makeFakeStore();
+      const deps: ExecDeps = {
+        store: fake.store,
+        broker,
+        newId: makeIdGen('ord'),
+        engineVersion: 1,
+      };
+
+      const intent: EnterIntent = {
+        kind: 'enter',
+        ruleId: 'r1',
+        symbol: 'BTCUSDT',
+        side: 'long',
+        orderType: 'market',
+        signalBarT: 900,
+        score: 50,
+        timeStopAt: 5000,
+        reason: 'reason',
+      };
+
+      const dogeFilter: ParsedVenueFilter = { ...defaultFilter, symbol: 'DOGEUSDT' };
+
+      const { result, riskState } = await executeEntry(
+        {
+          book: 'p1a',
+          intent,
+          riskState: baseRiskState,
+          caps: defaultCaps,
+          sizeFraction: 0.1,
+          margin: defaultMargin,
+          filter: dogeFilter,
+          now: 1000,
+          caller: 'engine',
+        },
+        deps
+      );
+
+      expect(result).toEqual({
+        status: 'skipped',
+        reason: 'no_filter',
+        detail: 'venue filter missing for BTCUSDT',
+      });
+      expect(riskState).toBe(baseRiskState);
+      expect(fake.orders).toHaveLength(0);
+      expect(fake.positions).toHaveLength(0);
+      expect(fake.calls.map((c) => c.method)).toEqual(['appendAudit']);
+      expect(fake.audits).toHaveLength(1);
+      expect(fake.audits[0].kind).toBe('entry_skipped');
+      expect(fake.audits[0].detail.reason).toBe('no_filter');
+    });
+
+    it('skips entry with invalid_input when margin config fails validateMarginConfig', async () => {
+      const broker = new PaperBroker(defaultBrokerConfig);
+      broker.onQuote({ symbol: 'BTCUSDT', bid: 99.9, ask: 100.0, t: 1000 }, 1000);
+      const fake = makeFakeStore();
+      const deps: ExecDeps = {
+        store: fake.store,
+        broker,
+        newId: makeIdGen('ord'),
+        engineVersion: 1,
+      };
+
+      const intent: EnterIntent = {
+        kind: 'enter',
+        ruleId: 'r1',
+        symbol: 'BTCUSDT',
+        side: 'long',
+        orderType: 'market',
+        signalBarT: 900,
+        score: 50,
+        timeStopAt: 5000,
+        reason: 'reason',
+      };
+
+      const invalidMargin: MarginConfig = {
+        ...defaultMargin,
+        maintenanceMarginRate: 0,
+      };
+
+      const { result, riskState } = await executeEntry(
+        {
+          book: 'p1a',
+          intent,
+          riskState: baseRiskState,
+          caps: defaultCaps,
+          sizeFraction: 0.1,
+          margin: invalidMargin,
+          filter: defaultFilter,
+          now: 1000,
+          caller: 'engine',
+        },
+        deps
+      );
+
+      expect(result.status).toBe('skipped');
+      if (result.status === 'skipped') {
+        expect(result.reason).toBe('invalid_input');
+        expect(result.detail).toContain('maintenanceMarginRate');
+      }
+      expect(riskState).toBe(baseRiskState);
+      expect(fake.orders).toHaveLength(0);
+      expect(fake.positions).toHaveLength(0);
+      expect(fake.calls.map((c) => c.method)).toEqual(['appendAudit']);
+      expect(fake.audits).toHaveLength(1);
+      expect(fake.audits[0].kind).toBe('entry_skipped');
+      expect(fake.audits[0].detail.reason).toBe('invalid_input');
     });
 
     it('skips unsupported_order_type, no_filter, no_quote, invalid_input, below_min_notional and writes one entry_skipped audit row', async () => {
@@ -713,7 +890,7 @@ describe('execution engine', () => {
         type: 'market',
         role: 'entry',
         limitPrice: null,
-        qty: 1,
+        qty: 0.999,
         status: 'rejected',
         positionId: null,
         signalBarT: 900,
@@ -875,7 +1052,8 @@ describe('execution engine', () => {
 
       const expectedExitPrice = 104.9 * (1 - 0.0002);
       const expectedExitFee = 0.0005 * expectedExitPrice * 1;
-      const expectedRealisedPnl = 1 * (expectedExitPrice - entryPrice) - (entryFee + expectedExitFee) - 0.05;
+      const expectedTotalFees = entryFee + expectedExitFee;
+      const expectedRealisedPnl = 1 * (expectedExitPrice - entryPrice) - expectedTotalFees - 0.05;
 
       expect(result).toEqual({
         status: 'closed',
@@ -893,6 +1071,18 @@ describe('execution engine', () => {
         'insertFill',
         'appendAudit',
       ]);
+
+      // Assert full closePosition patch
+      const closeCall = fake.calls.find((c) => c.method === 'closePosition');
+      expect(closeCall?.args[0]).toBe('pos-1');
+      expect(closeCall?.args[1]).toEqual({
+        exitPrice: expectedExitPrice,
+        exitT: 2000,
+        exitReason: 'time stop hit',
+        fees: expectedTotalFees,
+        funding: 0.05,
+        realisedPnl: expectedRealisedPnl,
+      });
 
       // Order has role exit and ruleId
       expect(fake.orders[0]).toEqual({
@@ -916,6 +1106,37 @@ describe('execution engine', () => {
         closedAt: 2000,
         closeReason: 'filled',
       });
+
+      // Assert exit fill row
+      expect(fake.fills).toHaveLength(1);
+      const fill = fake.fills[0];
+      expect(fill).toEqual({
+        fillId: 'ord-1:1',
+        orderId: 'ord-1',
+        book: 'p1a',
+        engineVersion: 1,
+        symbol: 'BTCUSDT',
+        side: 'sell',
+        price: expectedExitPrice,
+        qty: 1,
+        fee: expectedExitFee,
+        liquidity: 'taker',
+        t: 2000,
+        bid: 104.9,
+        ask: 105.0,
+      });
+      expect(fill.fee).toBeGreaterThan(0);
+      expect(fill.fee).toBeCloseTo(defaultBrokerConfig.takerFee * expectedExitPrice * 1, 9);
+
+      // Assert audit row
+      expect(fake.audits).toHaveLength(1);
+      const audit = fake.audits[0];
+      expect(audit.kind).toBe('position_closed');
+      expect(audit.detail.fees).toBeCloseTo(expectedTotalFees, 6);
+      expect(audit.detail.funding).toBe(0.05);
+      expect(audit.detail.realisedPnl).toBeCloseTo(expectedRealisedPnl, 6);
+      expect(audit.detail.reason).toBe('time stop hit');
+      expect(audit.detail.operatorFlatten).toBe(false);
     });
 
     it('handles exit while killed: hand-built blocked with killed, buildOperatorFlatten closed', async () => {
@@ -1021,6 +1242,9 @@ describe('execution engine', () => {
         );
 
         expect(result.status).toBe('closed');
+        expect(fake.audits).toHaveLength(1);
+        expect(fake.audits[0].kind).toBe('position_closed');
+        expect(fake.audits[0].detail.operatorFlatten).toBe(true);
       }
     });
 
@@ -1124,7 +1348,8 @@ describe('execution engine', () => {
       // Helper to test each mismatch
       async function testMismatch(
         storedPos: TraderPositionRecord,
-        riskOrder: RiskOrder
+        riskOrder: RiskOrder,
+        riskState: RiskState = baseRiskState
       ) {
         const fake = makeFakeStore();
         const deps: ExecDeps = {
@@ -1137,7 +1362,7 @@ describe('execution engine', () => {
           {
             position: storedPos,
             riskOrder,
-            riskState: baseRiskState,
+            riskState,
             caps: defaultCaps,
             filter: defaultFilter,
             ruleId: 'r1',
@@ -1157,7 +1382,7 @@ describe('execution engine', () => {
         expect(fake.audits[0].detail.reason).toBe('exit_not_reducing');
       }
 
-      // Case 1: position.symbol differs while riskOrder.symbol matches its own position (ETHUSDT vs BTCUSDT)
+      // Case 1: position.symbol differs while riskOrder.symbol matches its own position (ETHUSDT vs BTCUSDT), tested while killed
       const ethFlatten = buildOperatorFlatten({
         symbol: 'ETHUSDT',
         status: 'open',
@@ -1165,7 +1390,7 @@ describe('execution engine', () => {
         qty: 1,
         pendingExitQty: 0,
       });
-      await testMismatch(baseStoredPosition, ethFlatten!);
+      await testMismatch(baseStoredPosition, ethFlatten!, { ...baseRiskState, killed: true });
 
       // Case 2: position.side differs
       await testMismatch(baseStoredPosition, {
@@ -1247,7 +1472,7 @@ describe('execution engine', () => {
       );
     });
 
-    it('consumes operator flatten on closed exit and on rejected exit', async () => {
+    it('consumes operator flatten on closed exit, rejected exit, no filter skip, tie block, and prevents reuse', async () => {
       const broker = new PaperBroker(defaultBrokerConfig);
       broker.onQuote({ symbol: 'BTCUSDT', bid: 104.9, ask: 105.0, t: 2000 }, 2000);
 
@@ -1339,6 +1564,134 @@ describe('execution engine', () => {
         );
         expect(result.status).toBe('rejected');
         expect(isOperatorFlatten(flattenOrder)).toBe(false);
+      }
+
+      // 3. Skip with no filter consumes operator flatten
+      {
+        const fake = makeFakeStore();
+        const deps: ExecDeps = {
+          store: fake.store,
+          broker,
+          newId: makeIdGen('ord'),
+          engineVersion: 1,
+        };
+        const flattenOrder = buildOperatorFlatten(riskPos)!;
+        expect(isOperatorFlatten(flattenOrder)).toBe(true);
+
+        const result = await executeExit(
+          {
+            position: storedPosition,
+            riskOrder: flattenOrder,
+            riskState: baseRiskState,
+            caps: defaultCaps,
+            filter: undefined,
+            ruleId: 'operator-flatten',
+            reason: 'flatten',
+            now: 2000,
+            caller: 'engine',
+          },
+          deps
+        );
+        expect(result.status).toBe('skipped');
+        expect(isOperatorFlatten(flattenOrder)).toBe(false);
+      }
+
+      // 4. Tie block (position mismatch) consumes operator flatten
+      {
+        const fake = makeFakeStore();
+        const deps: ExecDeps = {
+          store: fake.store,
+          broker,
+          newId: makeIdGen('ord'),
+          engineVersion: 1,
+        };
+        const riskPos2: RiskPosition = { ...riskPos, qty: 2 };
+        const flattenOrder = buildOperatorFlatten(riskPos2)!;
+        expect(isOperatorFlatten(flattenOrder)).toBe(true);
+
+        const result = await executeExit(
+          {
+            position: storedPosition, // stored position has qty 1
+            riskOrder: flattenOrder,
+            riskState: baseRiskState,
+            caps: defaultCaps,
+            filter: defaultFilter,
+            ruleId: 'operator-flatten',
+            reason: 'flatten',
+            now: 2000,
+            caller: 'engine',
+          },
+          deps
+        );
+        expect(result.status).toBe('blocked');
+        if (result.status === 'blocked') {
+          expect(result.reason).toBe('exit_not_reducing');
+        }
+        expect(isOperatorFlatten(flattenOrder)).toBe(false);
+      }
+
+      // 5. Reviewer scenario: flatten built for pos A blocked once cannot close pos B while killed
+      {
+        const fake = makeFakeStore();
+        const deps: ExecDeps = {
+          store: fake.store,
+          broker,
+          newId: makeIdGen('ord'),
+          engineVersion: 1,
+        };
+        const posA: RiskPosition = {
+          symbol: 'BTCUSDT',
+          status: 'open',
+          side: 'long',
+          qty: 1,
+          pendingExitQty: 0,
+        };
+        const flattenOrder = buildOperatorFlatten(posA)!;
+        expect(isOperatorFlatten(flattenOrder)).toBe(true);
+
+        // Attempt 1 for position A is blocked (stored position has qty 2)
+        const storedPosA: TraderPositionRecord = { ...storedPosition, qty: 2 };
+        const res1 = await executeExit(
+          {
+            position: storedPosA,
+            riskOrder: flattenOrder,
+            riskState: { ...baseRiskState, killed: true, openPositions: 1 },
+            caps: defaultCaps,
+            filter: defaultFilter,
+            ruleId: 'operator-flatten',
+            reason: 'flatten',
+            now: 2000,
+            caller: 'engine',
+          },
+          deps
+        );
+        expect(res1.status).toBe('blocked');
+        if (res1.status === 'blocked') {
+          expect(res1.reason).toBe('exit_not_reducing');
+        }
+        expect(isOperatorFlatten(flattenOrder)).toBe(false);
+
+        // Attempt 2 for position B with same symbol, side, qty 1, while killed
+        const storedPosB: TraderPositionRecord = { ...storedPosition, positionId: 'pos-B', qty: 1 };
+        const res2 = await executeExit(
+          {
+            position: storedPosB,
+            riskOrder: flattenOrder,
+            riskState: { ...baseRiskState, killed: true, openPositions: 1 },
+            caps: defaultCaps,
+            filter: defaultFilter,
+            ruleId: 'operator-flatten',
+            reason: 'flatten',
+            now: 2000,
+            caller: 'engine',
+          },
+          deps
+        );
+        expect(res2).toEqual({
+          status: 'blocked',
+          reason: 'killed',
+          detail: 'trading is killed',
+        });
       }
     });
 
@@ -1549,6 +1902,78 @@ describe('execution engine', () => {
       });
       expect(fake.calls).toHaveLength(0);
     });
+
+    it('skips exit with no_filter when filter symbol does not match position symbol', async () => {
+      const broker = new PaperBroker(defaultBrokerConfig);
+      broker.onQuote({ symbol: 'BTCUSDT', bid: 104.9, ask: 105.0, t: 2000 }, 2000);
+      const fake = makeFakeStore();
+      const deps: ExecDeps = {
+        store: fake.store,
+        broker,
+        newId: makeIdGen('ord'),
+        engineVersion: 1,
+      };
+
+      const storedPosition: TraderPositionRecord = {
+        positionId: 'pos-1',
+        book: 'p1a',
+        engineVersion: 1,
+        ruleId: 'r1',
+        symbol: 'BTCUSDT',
+        side: 'long',
+        qty: 1,
+        entryPrice: 100,
+        entryT: 1000,
+        leverage: 1,
+        liquidationPrice: null,
+        exitPlan: { timeStopAt: 5000, stopPrice: null },
+        status: 'open',
+        exitPrice: null,
+        exitT: null,
+        exitReason: null,
+        fees: 0.05,
+        funding: 0,
+        realisedPnl: null,
+      };
+
+      const riskOrder: RiskOrder = {
+        role: 'exit',
+        symbol: 'BTCUSDT',
+        side: 'sell',
+        qty: 1,
+        position: {
+          symbol: 'BTCUSDT',
+          status: 'open',
+          side: 'long',
+          qty: 1,
+          pendingExitQty: 0,
+        },
+      };
+
+      const dogeFilter: ParsedVenueFilter = { ...defaultFilter, symbol: 'DOGEUSDT' };
+
+      const result = await executeExit(
+        {
+          position: storedPosition,
+          riskOrder,
+          riskState: baseRiskState,
+          caps: defaultCaps,
+          filter: dogeFilter,
+          ruleId: 'r1',
+          reason: 'mismatched filter',
+          now: 2000,
+          caller: 'engine',
+        },
+        deps
+      );
+
+      expect(result).toEqual({
+        status: 'skipped',
+        reason: 'no_filter',
+        detail: 'venue filter missing for BTCUSDT',
+      });
+      expect(fake.calls).toHaveLength(0);
+    });
   });
 
   describe('executeLiquidation', () => {
@@ -1595,7 +2020,7 @@ describe('execution engine', () => {
       );
 
       const expectedFee = 198 * 0.0125; // 2.475
-      const expectedRealisedPnl = -98 - 0.05 - 2.475; // -100.525
+      const expectedRealisedPnl = realisedPnlOnClose('short', 1, 100, 198, 0.05 + expectedFee, 0);
 
       expect(result).toMatchObject({ status: 'closed', orderId: 'ord-1', price: 198 });
       if (result.status === 'closed') {
@@ -1611,6 +2036,17 @@ describe('execution engine', () => {
         'insertFill',
         'appendAudit',
       ]);
+
+      const closeCall = fake.calls.find((c) => c.method === 'closePosition');
+      expect(closeCall?.args[0]).toBe('pos-1');
+      expect(closeCall?.args[1]).toEqual({
+        exitPrice: 198,
+        exitT: 2000,
+        exitReason: 'liquidated',
+        fees: 0.05 + expectedFee,
+        funding: 0,
+        realisedPnl: expectedRealisedPnl,
+      });
 
       expect(fake.orders[0]).toEqual({
         orderId: 'ord-1',
@@ -1652,6 +2088,68 @@ describe('execution engine', () => {
 
       expect(fake.audits[0].kind).toBe('liquidation');
       expect(fake.audits[0].caller).toBe('engine');
+    });
+
+    it('liquidates position with non-zero funding total, setting funding to 0.4 and reducing realisedPnl by 0.4', async () => {
+      const broker = new PaperBroker(defaultBrokerConfig);
+      broker.onQuote({ symbol: 'BTCUSDT', bid: 197.9, ask: 198.1, t: 2000 }, 2000);
+      const fake = makeFakeStore({ fundingAmount: 0.4 });
+      const deps: ExecDeps = {
+        store: fake.store,
+        broker,
+        newId: makeIdGen('ord'),
+        engineVersion: 1,
+      };
+
+      const storedPosition: TraderPositionRecord = {
+        positionId: 'pos-1',
+        book: 'p1a',
+        engineVersion: 1,
+        ruleId: 'trend-pullback',
+        symbol: 'BTCUSDT',
+        side: 'short',
+        qty: 1,
+        entryPrice: 100,
+        entryT: 1000,
+        leverage: 1,
+        liquidationPrice: 198,
+        exitPlan: { timeStopAt: null, stopPrice: null },
+        status: 'open',
+        exitPrice: null,
+        exitT: null,
+        exitReason: null,
+        fees: 0.05,
+        funding: 0,
+        realisedPnl: null,
+      };
+
+      const result = await executeLiquidation(
+        {
+          position: storedPosition,
+          margin: defaultMargin,
+          now: 2000,
+        },
+        deps
+      );
+
+      const expectedFee = 198 * 0.0125;
+      const expectedRealisedPnl = realisedPnlOnClose('short', 1, 100, 198, 0.05 + expectedFee, 0.4);
+
+      expect(result).toMatchObject({ status: 'closed', orderId: 'ord-1', price: 198 });
+      if (result.status === 'closed') {
+        expect(result.realisedPnl).toBeCloseTo(expectedRealisedPnl, 9);
+      }
+
+      const closeCall = fake.calls.find((c) => c.method === 'closePosition');
+      expect(closeCall?.args[0]).toBe('pos-1');
+      expect(closeCall?.args[1]).toEqual({
+        exitPrice: 198,
+        exitT: 2000,
+        exitReason: 'liquidated',
+        fees: 0.05 + expectedFee,
+        funding: 0.4,
+        realisedPnl: expectedRealisedPnl,
+      });
     });
 
     it('uses liquidationPrice for bid and ask when broker has no quote', async () => {

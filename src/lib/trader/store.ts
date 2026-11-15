@@ -909,14 +909,22 @@ export async function sumFunding(positionId: string): Promise<number> {
   return result[0]?.total ?? 0;
 }
 
-/** Adds a settlement that arrived after the position closed: funding += amount and realisedPnl -= amount on a CLOSED position. Returns false, and writes nothing, when it is missing or open. */
-export async function applyLateFunding(positionId: string, amount: number): Promise<boolean> {
+/** Adds a settlement that arrived after the position closed: funding += amount and realisedPnl -= amount on a CLOSED position. Returns false, and writes nothing, when it is missing or open, or when expectedFunding is given and the stored funding differs from it. */
+export async function applyLateFunding(
+  positionId: string,
+  amount: number,
+  expectedFunding?: number
+): Promise<boolean> {
   assertId('positionId', positionId);
   assertFinite('amount', amount);
-  const res = await TraderPosition.updateOne(
-    { positionId, status: 'closed' },
-    { $inc: { funding: amount, realisedPnl: -amount } }
-  );
+  const filter: Record<string, unknown> = { positionId, status: 'closed' };
+  if (expectedFunding !== undefined) {
+    // The caller computed amount from this stored total. When the row has moved on since the caller
+    // read it, nothing is written, so one settlement can never be added twice from a stale read.
+    assertFinite('expectedFunding', expectedFunding);
+    filter.funding = expectedFunding;
+  }
+  const res = await TraderPosition.updateOne(filter, { $inc: { funding: amount, realisedPnl: -amount } });
   return res.matchedCount === 1;
 }
 

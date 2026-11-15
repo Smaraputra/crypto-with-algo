@@ -180,6 +180,54 @@ describe('intents sizing', () => {
       reason: 'invalid_input',
       detail: expect.any(String),
     });
+
+    expect(
+      sizeEntry({
+        ...validBase,
+        orderType: 'market',
+        filter: makeFilter({ marketMinQty: Number.NaN }),
+      })
+    ).toEqual({
+      ok: false,
+      reason: 'invalid_input',
+      detail: expect.any(String),
+    });
+
+    expect(
+      sizeEntry({
+        ...validBase,
+        orderType: 'limit',
+        filter: makeFilter({ marketMinQty: Number.NaN }),
+      })
+    ).toEqual({
+      ok: false,
+      reason: 'invalid_input',
+      detail: expect.any(String),
+    });
+
+    expect(
+      sizeEntry({
+        ...validBase,
+        orderType: 'market',
+        filter: makeFilter({ marketStepSize: 0 }),
+      })
+    ).toEqual({
+      ok: false,
+      reason: 'invalid_input',
+      detail: expect.any(String),
+    });
+
+    expect(
+      sizeEntry({
+        ...validBase,
+        orderType: 'limit',
+        filter: makeFilter({ marketStepSize: 0 }),
+      })
+    ).toEqual({
+      ok: false,
+      reason: 'invalid_input',
+      detail: expect.any(String),
+    });
   });
 
   it('uses marketStepSize and marketMinQty for market orders and ignores them for limit orders', () => {
