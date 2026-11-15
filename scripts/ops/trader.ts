@@ -13,9 +13,7 @@
  *   trader.ts flatten --caller owner
  *
  * Running inside the engine container:
- *   docker compose exec trader-engine npm run ops:trader -- status
- *   or:
- *   docker compose exec trader-engine node -r ts-node/register scripts/ops/trader.ts status
+ *   docker exec crypto-trader-paper node_modules/.bin/tsx scripts/ops/trader.ts status
  */
 
 import mongoose from 'mongoose';
@@ -334,6 +332,9 @@ export async function main(argv: readonly string[]): Promise<number> {
 
   let connected = false;
   try {
+    // Read-only towards the production collections: no index or collection command is sent to them.
+    mongoose.set('autoIndex', false);
+    mongoose.set('autoCreate', false);
     await connectDB();
     connected = true;
 

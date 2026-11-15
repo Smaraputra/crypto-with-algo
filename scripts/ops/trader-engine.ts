@@ -1,0 +1,447 @@
+/**
+ * Trader engine: the long-lived paper trading service process around TraderEngine.
+ *
+ * This process connects to MongoDB, reads venue symbol filters from Binance Futures,
+ * opens the perpetual order book stream (BinanceFeed, @depth5@100ms on fstream),
+ * builds the engine with version 1 configuration and ticks once per interval.
+ *
+ * It is a paper trader: it places no order on any venue, holds no key, has no API key,
+ * no signing code and no order endpoint.
+ *
+ * Started with:
+ *   node_modules/.bin/tsx scripts/ops/trader-engine.ts
+ *
+ * Environment variables:
+ *   MONGODB_URI              required, database connection string
+ *   TRADER_BINANCE_WS_URL    default wss://fstream.binance.com/public (must start with wss:// or ws://)
+ *   TRADER_TICK_MS           default 1000, whole number 250 to 5000
+ *
+ * Database access:
+ *   Writes only the trader* collections (traderaccounts, traderorders, traderfills,
+ *   traderpositions, traderfunding, traderscores, traderstate, traderaudit).
+ *   Reads historicalsnapshots, signaltemplates and globalsignals. Automatic index and collection
+ *   creation is switched off, so registering the models it only reads sends nothing to them.
+ */
+
+import { randomUUID } from 'node:crypto';
+import mongoose from 'mongoose';
+import { connectDB } from '@/lib/mongodb';
+import { fetchFundingRate, fetchPerpExchangeInfo } from '@/lib/binance-futures';
+import { parseVenueFilters, type ParsedVenueFilter } from '@/lib/venue-filters';
+import { DEFAULT_BINANCE_WS_URL, BinanceFeed } from '@/lib/tape-recorder/binance-ws';
+import { tapeSocketFactory, type TapeWebSocketConstructor } from '@/lib/tape-recorder/socket';
+import type { TapeMarket, QuoteState } from '@/lib/tape-recorder/types';
+import { BINANCE_FUTURES_MAKER_FEE, BINANCE_FUTURES_TAKER_FEE } from '@/lib/backtest/cost-model';
+import { SIGNAL_SYMBOLS } from '@/lib/signals/signal-symbols';
+import { CONTROL_RULE } from '@/lib/trader/rules';
+import { ENGINE_VERSION } from '@/lib/trader/version';
+import { PaperBroker, type BrokerConfig } from '@/lib/trader/paper-broker';
+import type { MarkQuote } from '@/lib/trader/engine-account';
+import { TraderEngine, type EngineConfig, type EngineDeps } from '@/lib/trader/engine';
+import { readSpotScores, scorePerpBars } from '@/lib/trader/perp-score';
+import * as store from '@/lib/trader/store';
+import { ensureTraderIndexes } from '@/lib/trader/store';
+
+export interface TraderEnv {
+  mongoUri: string;
+  binanceWsUrl: string;
+  tickMs: number;
+}
+
+/** Reads MONGODB_URI (required), TRADER_BINANCE_WS_URL (default DEFAULT_BINANCE_WS_URL, must start with wss:// or ws://) and TRADER_TICK_MS (default 1000, whole number 250 to 5000). */
+export function readTraderEnv(env: Record<string, string | undefined> = process.env): TraderEnv {
+  const mongoUri = env.MONGODB_URI?.trim();
+  if (!mongoUri) {
+    throw new Error('MONGODB_URI is required');
+  }
+
+  const rawWsUrl = env.TRADER_BINANCE_WS_URL?.trim();
+  const binanceWsUrl = rawWsUrl || DEFAULT_BINANCE_WS_URL;
+  if (!/^wss?:\/\//.test(binanceWsUrl)) {
+    throw new Error(`TRADER_BINANCE_WS_URL must start with wss:// or ws://, got "${binanceWsUrl}"`);
+  }
+
+  const rawTick = env.TRADER_TICK_MS?.trim();
+  let tickMs = 1000;
+  if (rawTick) {
+    if (!/^\d+$/.test(rawTick)) {
+      throw new Error(`TRADER_TICK_MS must be a whole number, got "${rawTick}"`);
+    }
+    const val = Number(rawTick);
+    if (val < 250 || val > 5000) {
+      throw new Error(`TRADER_TICK_MS must be 250 to 5000, got ${val}`);
+    }
+    tickMs = val;
+  }
+
+  return { mongoUri, binanceWsUrl, tickMs };
+}
+
+/** The feed markets of the signal coins: coin is the symbol without its USDT suffix, binanceSymbol the symbol, lighterMarketId 0 (unused by the Binance feed). */
+export function traderMarkets(symbols: readonly string[]): TapeMarket[] {
+  return symbols.map((symbol) => {
+    if (!symbol.endsWith('USDT') || symbol.length <= 4) {
+      throw new Error(`Symbol must end with USDT, got "${symbol}"`);
+    }
+    const coin = symbol.slice(0, -4);
+    return {
+      coin,
+      lighterMarketId: 0,
+      binanceSymbol: symbol,
+    };
+  });
+}
+
+export const TRADER_BROKER_CONFIG: BrokerConfig = {
+  makerFee: BINANCE_FUTURES_MAKER_FEE,
+  takerFee: BINANCE_FUTURES_TAKER_FEE,
+  marketSlippageBps: 2,
+  quoteStaleMs: 1500,
+  ackLatencyMs: 150,
+  maxFutureSkewMs: 100,
+};
+
+export function traderEngineConfig(): EngineConfig {
+  return {
+    engineVersion: ENGINE_VERSION,
+    symbols: [...SIGNAL_SYMBOLS],
+    interval: CONTROL_RULE.interval,
+    books: [
+      {
+        book: 'control',
+        startBalance: 1000,
+        // The maintenance margin rate is one flat model rate set above the venue's first-bracket rates for these coins, so the model liquidates no later than the venue would. The books run at 1x by the owner's decision of 2026-11-15.
+        margin: {
+          leverage: 1,
+          maintenanceMarginRate: 0.01,
+          liquidationFeeRate: 0.0125,
+        },
+        caps: {
+          maxGrossExposure: 1,
+          maxOrderNotional: 250,
+          maxOpenPositions: 10,
+          dailyLossStop: 0.05,
+        },
+        rule: CONTROL_RULE,
+      },
+      {
+        book: 'manual',
+        startBalance: 1000,
+        // The maintenance margin rate is one flat model rate set above the venue's first-bracket rates for these coins, so the model liquidates no later than the venue would. The books run at 1x by the owner's decision of 2026-11-15.
+        margin: {
+          leverage: 1,
+          maintenanceMarginRate: 0.01,
+          liquidationFeeRate: 0.0125,
+        },
+        caps: {
+          maxGrossExposure: 1,
+          maxOrderNotional: 250,
+          maxOpenPositions: 10,
+          dailyLossStop: 0.05,
+        },
+        rule: null,
+      },
+    ],
+    evaluateDelayMs: 75_000,
+    maxMarkAgeMs: 5_000,
+    fundingEveryMs: 300_000,
+    heartbeatEveryMs: 60_000,
+    lateFundingWindowMs: 86_400_000,
+    accountPersistEveryMs: 60_000,
+    spotScoreWindowMs: 1_800_000,
+  };
+}
+
+/**
+ * The engine's quote of a symbol from the feed state, or null.
+ * A depth stream pushes only when the book changes, so a quiet book is still the current book while
+ * the stream is alive. streamAliveAt is the engine clock when the stream last delivered any frame.
+ */
+export function toMarkQuote(
+  state: QuoteState | null,
+  now: number,
+  streamAliveAt: number | null,
+  aliveWithinMs: number,
+  quietWithinMs: number = QUIET_BOOK_MS
+): MarkQuote | null {
+  if (!state || !state.ok) return null;
+  const { bid, ask, recv } = state;
+  if (bid === null || ask === null || recv === null) return null;
+  if (!Number.isFinite(bid) || !Number.isFinite(ask)) return null;
+  if (bid <= 0 || ask <= bid) return null;
+  const isStreamAlive =
+    streamAliveAt !== null &&
+    now >= streamAliveAt &&
+    now - streamAliveAt <= aliveWithinMs;
+  // The stream being alive is known from ANY symbol's frames. One coin whose book has not changed
+  // for longer than quietWithinMs is not trusted as current on that evidence: it keeps its own
+  // receipt time, and the engine's age limits then refuse it.
+  const isQuietTooLong = now - recv > quietWithinMs;
+  const t = isStreamAlive && !isQuietTooLong ? now : recv;
+  return { bid, ask, t };
+}
+
+/** Runs fn every intervalMs, never two at once (a run that is still going makes the next one skip), until stop() is called. stop() resolves when the run in flight, if any, has ended. */
+export function startLoop(
+  fn: (now: number) => Promise<void>,
+  opts: { intervalMs: number; now: () => number; onError: (err: unknown) => void }
+): { stop: () => Promise<void> } {
+  let stopped = false;
+  let running = false;
+  let inFlightPromise: Promise<void> | null = null;
+
+  const timer = setInterval(() => {
+    if (stopped || running) return;
+    running = true;
+    const currentPromise = (async () => {
+      try {
+        await fn(opts.now());
+      } catch (err) {
+        try {
+          opts.onError(err);
+        } catch {
+          // onError must not throw out of the interval callback
+        }
+      } finally {
+        running = false;
+        inFlightPromise = null;
+      }
+    })();
+    inFlightPromise = currentPromise;
+  }, opts.intervalMs);
+
+  return {
+    async stop() {
+      stopped = true;
+      clearInterval(timer);
+      if (inFlightPromise) {
+        await inFlightPromise;
+      }
+    },
+  };
+}
+
+const FUNDING_FETCH_TIMEOUT_MS = 15_000;
+/** A book with no change for this long is not stamped as current, whatever the other symbols do. */
+export const QUIET_BOOK_MS = 10_000;
+const STATUS_EVERY_MS = 300_000;
+
+/** Rejects when the promise has not settled within ms. The promise itself is not cancelled. */
+export function withTimeout<T>(promise: Promise<T>, ms: number, what: string): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`${what} timed out after ${ms} ms`)), ms);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (err) => {
+        clearTimeout(timer);
+        reject(err);
+      }
+    );
+  });
+}
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+export async function main(): Promise<number> {
+  const env = readTraderEnv();
+  // This process only READS the production collections whose models it imports. Without this,
+  // connecting would send index and collection commands to them.
+  mongoose.set('autoIndex', false);
+  mongoose.set('autoCreate', false);
+  const Ctor = (globalThis as { WebSocket?: TapeWebSocketConstructor }).WebSocket;
+  if (!Ctor) {
+    throw new Error('No global WebSocket: the trader engine needs Node 22 or later');
+  }
+
+  // The feed logs (event, fields). The engine logs (level, { event, ...fields }). Both become one JSON
+  // line with a single event name, and the engine's level is kept beside it.
+  function log(first: string, data: Record<string, unknown> = {}): void {
+    const line =
+      typeof data.event === 'string'
+        ? { t: new Date().toISOString(), level: first, ...data }
+        : { t: new Date().toISOString(), event: first, ...data };
+    console.log(JSON.stringify(line));
+  }
+
+  return new Promise<number>((resolve) => {
+    let loopRef: { stop: () => Promise<void> } | null = null;
+    let engineRef: TraderEngine | null = null;
+    let feedRef: BinanceFeed | null = null;
+    let filterRefreshTimer: NodeJS.Timeout | null = null;
+    let dbConnected = false;
+    let signalled = false;
+
+    async function cleanup(): Promise<void> {
+      if (filterRefreshTimer) {
+        clearInterval(filterRefreshTimer);
+        filterRefreshTimer = null;
+      }
+      if (loopRef) {
+        await loopRef.stop();
+        loopRef = null;
+      }
+      if (engineRef) {
+        await engineRef.idle();
+        engineRef = null;
+      }
+      if (feedRef) {
+        feedRef.stop();
+        feedRef = null;
+      }
+      if (dbConnected) {
+        await mongoose.disconnect();
+        dbConnected = false;
+      }
+    }
+
+    const onSignal = (signal: NodeJS.Signals) => {
+      if (signalled) {
+        console.error(JSON.stringify({ event: 'forced-exit', signal }));
+        process.exit(1);
+      }
+      signalled = true;
+      cleanup().then(
+        () => {
+          removeListeners();
+          resolve(0);
+        },
+        (err) => {
+          log('stop-error', { error: errorMessage(err) });
+          removeListeners();
+          resolve(1);
+        }
+      );
+    };
+
+    function removeListeners(): void {
+      process.removeListener('SIGTERM', onSignal);
+      process.removeListener('SIGINT', onSignal);
+    }
+
+    process.on('SIGTERM', onSignal);
+    process.on('SIGINT', onSignal);
+
+    (async () => {
+      try {
+        await connectDB();
+        dbConnected = true;
+        await ensureTraderIndexes();
+
+        let currentFilters: ReadonlyMap<string, ParsedVenueFilter> = parseVenueFilters(
+          await fetchPerpExchangeInfo()
+        );
+        const FILTER_REFRESH_MS = 6 * 60 * 60 * 1000;
+        filterRefreshTimer = setInterval(async () => {
+          try {
+            const raw = await fetchPerpExchangeInfo();
+            currentFilters = parseVenueFilters(raw);
+          } catch (err) {
+            log('filters-refresh-error', { error: errorMessage(err) });
+          }
+        }, FILTER_REFRESH_MS);
+        filterRefreshTimer.unref?.();
+
+        const config = traderEngineConfig();
+        const feed = new BinanceFeed({
+          markets: traderMarkets(config.symbols),
+          baseUrl: env.binanceWsUrl,
+          socketFactory: tapeSocketFactory(Ctor),
+          now: Date.now,
+          log,
+          onGap: (gap) => log('feed-gap', gap),
+          config: { symbolStaleMs: QUIET_BOOK_MS },
+        });
+        feedRef = feed;
+        feed.start();
+
+        let lastFrames = feed.counters.frames;
+        let streamAliveAt: number | null = null;
+
+        const deps: EngineDeps = {
+          store,
+          broker: new PaperBroker(TRADER_BROKER_CONFIG),
+          quote: (symbol) =>
+            toMarkQuote(
+              feed.quote(symbol.replace(/USDT$/, '')),
+              Date.now(),
+              streamAliveAt,
+              2000
+            ),
+          scoreBars: (args) => scorePerpBars(args),
+          spotScores: readSpotScores,
+          fetchFunding: async (symbol, startTime, endTime) => {
+            // fetchFundingRate has no timeout of its own. A request that never answers would hold
+            // the engine's single funding pass open forever, so it is bounded here.
+            const rows = await withTimeout(
+              fetchFundingRate(symbol, 1000, startTime, endTime),
+              FUNDING_FETCH_TIMEOUT_MS,
+              `funding history of ${symbol}`
+            );
+            return rows.map((r) => ({
+              fundingTime: r.fundingTime,
+              rate: r.fundingRate,
+              markPrice: r.markPrice,
+            }));
+          },
+          filters: () => currentFilters,
+          newId: () => randomUUID(),
+          sleep: (ms: number) => new Promise<void>((res) => setTimeout(res, ms)),
+          log,
+        };
+
+        const engine = new TraderEngine(config, deps);
+        engineRef = engine;
+
+        await engine.start(Date.now());
+
+        const onError = (err: unknown) => {
+          log('tick-error', { error: errorMessage(err) });
+        };
+
+        let lastStatusAt = 0;
+        const loop = startLoop(
+          async (now) => {
+            if (feed.counters.frames !== lastFrames) {
+              lastFrames = feed.counters.frames;
+              streamAliveAt = now;
+            }
+            const report = await engine.tick(now);
+            const acted =
+              report.entries > 0 ||
+              report.exits > 0 ||
+              report.liquidations > 0 ||
+              report.flattened > 0 ||
+              report.scoringStarted !== null ||
+              report.evaluated !== null;
+            // One line when the engine did something, and a status line every five minutes.
+            if (acted || now - lastStatusAt >= STATUS_EVERY_MS) {
+              lastStatusAt = now;
+              log(acted ? 'tick' : 'status', { ...report, frames: feed.counters.frames });
+            }
+          },
+          { intervalMs: env.tickMs, now: Date.now, onError }
+        );
+        loopRef = loop;
+      } catch (err) {
+        log('start-error', { error: errorMessage(err) });
+        await cleanup();
+        removeListeners();
+        resolve(1);
+      }
+    })();
+  });
+}
+
+if (require.main === module) {
+  main()
+    .then((code) => process.exit(code))
+    .catch((err) => {
+      console.error(JSON.stringify({ event: 'fatal', error: errorMessage(err) }));
+      process.exit(1);
+    });
+}

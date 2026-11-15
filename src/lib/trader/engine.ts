@@ -758,7 +758,15 @@ export class TraderEngine {
         0,
         ...this.config.books.map((b) => (b.rule ? b.rule.maxEntryDelayMs : 0))
       );
-      if (everyFetchFailed && now - (pending.barT + barMs) <= longestEntryDelay) {
+      // A rate limit or ban answer (HTTP 429 or 418) is never retried: asking again is how a limit
+      // becomes a ban, and this server shares its address with production jobs.
+      const rateLimited = pending.outcomes.some(
+        (o) => o.status === 'skipped' && /HTTP (418|429)\b/.test(o.detail)
+      );
+      if (rateLimited) {
+        this.log('error', { event: 'scoring_rate_limited_no_retry', barT: pending.barT });
+      }
+      if (everyFetchFailed && !rateLimited && now - (pending.barT + barMs) <= longestEntryDelay) {
         this.pendingScoringResult = null;
         this.log('warn', { event: 'scoring_fetch_failed_will_retry', barT: pending.barT });
       }

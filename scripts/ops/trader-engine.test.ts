@@ -1,0 +1,414 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import fs from 'node:fs';
+import path from 'node:path';
+import {
+  readTraderEnv,
+  traderMarkets,
+  TRADER_BROKER_CONFIG,
+  traderEngineConfig,
+  toMarkQuote,
+  startLoop,
+} from './trader-engine';
+import { CONTROL_RULE } from '@/lib/trader/rules';
+import { ENGINE_VERSION } from '@/lib/trader/version';
+import { SIGNAL_SYMBOLS } from '@/lib/signals/signal-symbols';
+import { PaperBroker } from '@/lib/trader/paper-broker';
+import { TraderEngine, type EngineDeps } from '@/lib/trader/engine';
+import type { QuoteState } from '@/lib/tape-recorder/types';
+import { DEFAULT_BINANCE_WS_URL } from '@/lib/tape-recorder/binance-ws';
+
+describe('readTraderEnv', () => {
+  it('throws when MONGODB_URI is missing or empty', () => {
+    expect(() => readTraderEnv({})).toThrow(/MONGODB_URI/);
+    expect(() => readTraderEnv({ MONGODB_URI: '' })).toThrow(/MONGODB_URI/);
+    expect(() => readTraderEnv({ MONGODB_URI: '   ' })).toThrow(/MONGODB_URI/);
+  });
+
+  it('applies defaults when only MONGODB_URI is provided', () => {
+    const env = readTraderEnv({ MONGODB_URI: 'mongodb://localhost:27017/db' });
+    expect(env.mongoUri).toBe('mongodb://localhost:27017/db');
+    expect(env.binanceWsUrl).toBe(DEFAULT_BINANCE_WS_URL);
+    expect(env.tickMs).toBe(1000);
+  });
+
+  it('throws on invalid TRADER_TICK_MS values (100, 6000, abc)', () => {
+    expect(() =>
+      readTraderEnv({ MONGODB_URI: 'mongodb://localhost:27017/db', TRADER_TICK_MS: '100' })
+    ).toThrow();
+    expect(() =>
+      readTraderEnv({ MONGODB_URI: 'mongodb://localhost:27017/db', TRADER_TICK_MS: '6000' })
+    ).toThrow();
+    expect(() =>
+      readTraderEnv({ MONGODB_URI: 'mongodb://localhost:27017/db', TRADER_TICK_MS: 'abc' })
+    ).toThrow();
+  });
+
+  it('accepts valid TRADER_TICK_MS between 250 and 5000', () => {
+    const env = readTraderEnv({
+      MONGODB_URI: 'mongodb://localhost:27017/db',
+      TRADER_TICK_MS: '500',
+    });
+    expect(env.tickMs).toBe(500);
+  });
+
+  it('throws when TRADER_BINANCE_WS_URL does not start with ws:// or wss://', () => {
+    expect(() =>
+      readTraderEnv({
+        MONGODB_URI: 'mongodb://localhost:27017/db',
+        TRADER_BINANCE_WS_URL: 'http://x',
+      })
+    ).toThrow();
+  });
+
+  it('accepts valid TRADER_BINANCE_WS_URL', () => {
+    const env = readTraderEnv({
+      MONGODB_URI: 'mongodb://localhost:27017/db',
+      TRADER_BINANCE_WS_URL: 'wss://example.com/ws',
+    });
+    expect(env.binanceWsUrl).toBe('wss://example.com/ws');
+  });
+
+  it('never contains the URI value in any error message', () => {
+    const secretUri = 'mongodb://secret_user:super_secret_password@cluster.mongodb.net/test';
+    try {
+      readTraderEnv({
+        MONGODB_URI: secretUri,
+        TRADER_TICK_MS: 'abc',
+      });
+      expect.unreachable('expected readTraderEnv to throw');
+    } catch (err) {
+      expect((err as Error).message).not.toContain(secretUri);
+      expect((err as Error).message).not.toContain('super_secret_password');
+    }
+
+    try {
+      readTraderEnv({
+        MONGODB_URI: secretUri,
+        TRADER_BINANCE_WS_URL: 'http://invalid',
+      });
+      expect.unreachable('expected readTraderEnv to throw');
+    } catch (err) {
+      expect((err as Error).message).not.toContain(secretUri);
+      expect((err as Error).message).not.toContain('super_secret_password');
+    }
+  });
+});
+
+describe('traderMarkets', () => {
+  it('converts symbol list to tape market format', () => {
+    expect(traderMarkets(['BTCUSDT', 'ETHUSDT'])).toEqual([
+      { coin: 'BTC', lighterMarketId: 0, binanceSymbol: 'BTCUSDT' },
+      { coin: 'ETH', lighterMarketId: 0, binanceSymbol: 'ETHUSDT' },
+    ]);
+  });
+
+  it('throws for symbols that do not end in USDT', () => {
+    expect(() => traderMarkets(['BTC'])).toThrow(/USDT/);
+    expect(() => traderMarkets(['BTCUSD'])).toThrow(/USDT/);
+    expect(() => traderMarkets(['USDT'])).toThrow(/USDT/);
+    expect(() => traderMarkets(['SOLUSDC'])).toThrow(/USDT/);
+  });
+});
+
+describe('traderEngineConfig and TRADER_BROKER_CONFIG', () => {
+  it('has two books in order control and manual with expected properties', () => {
+    const config = traderEngineConfig();
+    expect(config.books).toHaveLength(2);
+    expect(config.books[0].book).toBe('control');
+    expect(config.books[1].book).toBe('manual');
+
+    expect(config.books[0].startBalance).toBe(1000);
+    expect(config.books[0].margin.leverage).toBe(1);
+    expect(config.books[0].rule).toEqual(CONTROL_RULE);
+
+    expect(config.books[1].startBalance).toBe(1000);
+    expect(config.books[1].margin.leverage).toBe(1);
+    expect(config.books[1].rule).toBeNull();
+
+    const p1a = config.books.find((b) => (b.book as string) === 'p1a');
+    expect(p1a).toBeUndefined();
+
+    expect(config.engineVersion).toBe(ENGINE_VERSION);
+    expect(config.symbols).toEqual([...SIGNAL_SYMBOLS]);
+    expect(config.interval).toBe(CONTROL_RULE.interval);
+  });
+
+  it('instantiates TraderEngine with fake deps and PaperBroker without throwing', () => {
+    const broker = new PaperBroker(TRADER_BROKER_CONFIG);
+    expect(broker).toBeDefined();
+
+    const fakeDeps: EngineDeps = {
+      store: {
+        getEngineState: vi.fn(),
+        patchEngineState: vi.fn(),
+        listPositions: vi.fn(),
+        listClosedPositions: vi.fn(),
+        listOrders: vi.fn(),
+        closeOrder: vi.fn(),
+        initAccount: vi.fn(),
+        patchAccountDay: vi.fn(),
+        sumRealised: vi.fn(),
+        insertScore: vi.fn(),
+        getScore: vi.fn(),
+        setScoreSpot: vi.fn(),
+        insertOrder: vi.fn(),
+        insertFill: vi.fn(),
+        patchPosition: vi.fn(),
+        insertAudit: vi.fn(),
+        insertFunding: vi.fn(),
+        listFundingSince: vi.fn(),
+      } as unknown as EngineDeps['store'],
+      broker,
+      quote: vi.fn(),
+      scoreBars: vi.fn(),
+      spotScores: vi.fn(),
+      fetchFunding: vi.fn(),
+      filters: () => new Map(),
+      newId: () => 'fake-id',
+      sleep: vi.fn(),
+      log: vi.fn(),
+    };
+
+    expect(() => new TraderEngine(traderEngineConfig(), fakeDeps)).not.toThrow();
+  });
+});
+
+describe('toMarkQuote', () => {
+  const baseValidState: QuoteState = {
+    ok: true,
+    bid: 100,
+    ask: 101,
+    bidSz: 1,
+    askSz: 1,
+    rt100: null,
+    rt1000: null,
+    rt5000: null,
+    rt20000: null,
+    exch: 890,
+    recv: 900,
+  };
+
+  it('does not stamp a book as current when that symbol has been quiet too long', () => {
+    // Other symbols keep the stream alive (streamAliveAt is fresh), this one last changed 59 s ago.
+    const quiet = { ...baseValidState, recv: 1_000 };
+    expect(toMarkQuote(quiet, 60_000, 59_900, 2000)).toEqual({ bid: 100, ask: 101, t: 1_000 });
+    // Exactly at the limit it is still current, one millisecond past it is not.
+    expect(toMarkQuote({ ...baseValidState, recv: 50_000 }, 60_000, 59_900, 2000)?.t).toBe(60_000);
+    expect(toMarkQuote({ ...baseValidState, recv: 49_999 }, 60_000, 59_900, 2000)?.t).toBe(49_999);
+    // The limit is a parameter.
+    expect(toMarkQuote({ ...baseValidState, recv: 58_000 }, 60_000, 59_900, 2000, 1_000)?.t).toBe(58_000);
+  });
+
+  it('returns null when state is null or ok is false', () => {
+    expect(toMarkQuote(null, 1000, 950, 2000)).toBeNull();
+    expect(toMarkQuote({ ...baseValidState, ok: false }, 1000, 950, 2000)).toBeNull();
+  });
+
+  it('returns null when bid or ask is null or not finite', () => {
+    expect(toMarkQuote({ ...baseValidState, bid: null }, 1000, 950, 2000)).toBeNull();
+    expect(toMarkQuote({ ...baseValidState, ask: null }, 1000, 950, 2000)).toBeNull();
+    expect(toMarkQuote({ ...baseValidState, bid: NaN }, 1000, 950, 2000)).toBeNull();
+    expect(toMarkQuote({ ...baseValidState, ask: Infinity }, 1000, 950, 2000)).toBeNull();
+  });
+
+  it('returns null when bid <= 0 or ask <= bid', () => {
+    expect(toMarkQuote({ ...baseValidState, bid: 0 }, 1000, 950, 2000)).toBeNull();
+    expect(toMarkQuote({ ...baseValidState, bid: -1 }, 1000, 950, 2000)).toBeNull();
+    expect(toMarkQuote({ ...baseValidState, bid: 100, ask: 100 }, 1000, 950, 2000)).toBeNull();
+    expect(toMarkQuote({ ...baseValidState, bid: 101, ask: 100 }, 1000, 950, 2000)).toBeNull();
+  });
+
+  it('returns null when recv is null', () => {
+    expect(toMarkQuote({ ...baseValidState, recv: null }, 1000, 950, 2000)).toBeNull();
+  });
+
+  it('returns now when stream is alive within aliveWithinMs', () => {
+    expect(toMarkQuote(baseValidState, 1000, 950, 2000)).toEqual({
+      bid: 100,
+      ask: 101,
+      t: 1000,
+    });
+  });
+
+  it('returns recv when streamAliveAt is null or older than aliveWithinMs', () => {
+    expect(toMarkQuote(baseValidState, 1000, null, 2000)).toEqual({
+      bid: 100,
+      ask: 101,
+      t: 900,
+    });
+    expect(toMarkQuote(baseValidState, 1000 + 2001, 1000, 2000)).toEqual({
+      bid: 100,
+      ask: 101,
+      t: 900,
+    });
+  });
+});
+
+describe('startLoop', () => {
+  beforeEach(() => {
+    vi.useFakeTimers();
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('calls fn once per interval', async () => {
+    const calls: number[] = [];
+    let fakeNow = 1000;
+    const fn = vi.fn(async (now: number) => {
+      calls.push(now);
+    });
+    const onError = vi.fn();
+    const loop = startLoop(fn, {
+      intervalMs: 1000,
+      now: () => fakeNow,
+      onError,
+    });
+
+    expect(calls).toHaveLength(0);
+
+    fakeNow = 2000;
+    vi.advanceTimersByTime(1000);
+    await Promise.resolve();
+    expect(calls).toEqual([2000]);
+
+    fakeNow = 3000;
+    vi.advanceTimersByTime(1000);
+    await Promise.resolve();
+    expect(calls).toEqual([2000, 3000]);
+
+    await loop.stop();
+  });
+
+  it('does not overlap runs and skips intervals when a run is still going', async () => {
+    let resolveRun: (() => void) | null = null;
+    const runStarts: number[] = [];
+    let fakeNow = 1000;
+    const slowFn = vi.fn((now: number) => {
+      runStarts.push(now);
+      return new Promise<void>((resolve) => {
+        resolveRun = resolve;
+      });
+    });
+    const loop = startLoop(slowFn, {
+      intervalMs: 1000,
+      now: () => fakeNow,
+      onError: vi.fn(),
+    });
+
+    // Interval 1: run 1 starts
+    fakeNow = 2000;
+    vi.advanceTimersByTime(1000);
+    await Promise.resolve();
+    expect(runStarts).toEqual([2000]);
+
+    // Interval 2, 3, 4: in-flight run is not finished, so calls are skipped
+    fakeNow = 3000;
+    vi.advanceTimersByTime(1000);
+    await Promise.resolve();
+    fakeNow = 4000;
+    vi.advanceTimersByTime(1000);
+    await Promise.resolve();
+    fakeNow = 5000;
+    vi.advanceTimersByTime(1000);
+    await Promise.resolve();
+    expect(runStarts).toEqual([2000]);
+
+    // Finish run 1
+    resolveRun!();
+    await Promise.resolve();
+    await Promise.resolve();
+
+    // Next interval runs fn
+    fakeNow = 6000;
+    vi.advanceTimersByTime(1000);
+    await Promise.resolve();
+    expect(runStarts).toEqual([2000, 6000]);
+
+    // Finish run 2 before stop
+    resolveRun!();
+    await Promise.resolve();
+
+    await loop.stop();
+  });
+
+  it('routes fn error to onError and continues looping', async () => {
+    const errors: unknown[] = [];
+    let callCount = 0;
+    const failFn = vi.fn(async () => {
+      callCount++;
+      if (callCount === 1) {
+        throw new Error('tick boom');
+      }
+    });
+    const loop = startLoop(failFn, {
+      intervalMs: 1000,
+      now: () => 12345,
+      onError: (err) => errors.push(err),
+    });
+
+    vi.advanceTimersByTime(1000);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(errors).toHaveLength(1);
+    expect((errors[0] as Error).message).toBe('tick boom');
+
+    vi.advanceTimersByTime(1000);
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(callCount).toBe(2);
+
+    await loop.stop();
+  });
+
+  it('waits for run in flight on stop and triggers no further calls', async () => {
+    let resolveRun: (() => void) | null = null;
+    let runFinished = false;
+    const inFlightFn = vi.fn(() => {
+      return new Promise<void>((resolve) => {
+        resolveRun = () => {
+          runFinished = true;
+          resolve();
+        };
+      });
+    });
+    const loop = startLoop(inFlightFn, {
+      intervalMs: 1000,
+      now: () => 12345,
+      onError: vi.fn(),
+    });
+
+    vi.advanceTimersByTime(1000);
+    await Promise.resolve();
+    expect(inFlightFn).toHaveBeenCalledTimes(1);
+
+    let stopResolved = false;
+    const stopPromise = loop.stop().then(() => {
+      stopResolved = true;
+    });
+
+    await Promise.resolve();
+    expect(stopResolved).toBe(false);
+    expect(runFinished).toBe(false);
+
+    resolveRun!();
+    await stopPromise;
+    expect(stopResolved).toBe(true);
+    expect(runFinished).toBe(true);
+
+    vi.advanceTimersByTime(5000);
+    await Promise.resolve();
+    expect(inFlightFn).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('source check', () => {
+  it('contains none of binance-demo, apiKey, signature, /fapi/v1/order', () => {
+    const source = fs.readFileSync(path.resolve(__dirname, 'trader-engine.ts'), 'utf8');
+    expect(source).not.toContain('binance-demo');
+    expect(source).not.toContain('apiKey');
+    expect(source).not.toContain('signature');
+    expect(source).not.toContain('/fapi/v1/order');
+  });
+});

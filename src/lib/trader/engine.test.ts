@@ -1951,6 +1951,38 @@ describe('TraderEngine', () => {
     expect(setup.store.state.lastEvaluatedBarT).toBe(barT);
   });
 
+  it('A rate limit answer is never retried: the bar is evaluated with no score', async () => {
+    const setup = makeTestSetup();
+    const engine = new TraderEngine(setup.config, setup.deps);
+    await engine.start(T);
+
+    setup.quotesMap.set('BTCUSDT', { bid: 100, ask: 100.2, t: T + 75_000 });
+    setup.setScoreOutcomes(
+      setup.config.symbols.map((sym) => ({
+        status: 'skipped',
+        reason: 'fetch_error',
+        detail: 'Binance futures /fapi/v1/klines failed: HTTP 429',
+        symbol: sym,
+        interval: '4h',
+        barT,
+      }))
+    );
+
+    const r1 = await engine.tick(T + 75_000);
+    expect(r1.scoringStarted).toBe(barT);
+    await engine.idle();
+
+    // Applied on the next tick as a finished bar, although an entry would still be allowed
+    const r2 = await engine.tick(T + 76_000);
+    expect(r2.evaluated).toBe(barT);
+    expect(setup.store.state.lastEvaluatedBarT).toBe(barT);
+    expect(setup.store.positions).toHaveLength(0);
+
+    // No further pass for that bar, also after the retry gate has passed
+    const r3 = await engine.tick(T + 75_000 + 31_000);
+    expect(r3.scoringStarted).toBeNull();
+  });
+
   it('Flatten: rate limiting, listPositions error, future request timestamp, and rule exit isolation', async () => {
     const setup = makeTestSetup();
     const engine = new TraderEngine(setup.config, setup.deps);
