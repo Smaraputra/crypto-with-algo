@@ -1040,6 +1040,11 @@ describe('parseArgs', () => {
     expect(args.expectManifestHash).toBe('abc123');
     expect(args.reportPath).toBe('/tmp/report.json');
   });
+
+  it('parses --v9-columns as boolean', () => {
+    expect(parseArgs(['--interval', '1h', '--v9-columns']).v9Columns).toBe(true);
+    expect(parseArgs(['--interval', '1h']).v9Columns).toBe(false);
+  });
 });
 
 describe('factor-ic --return-series perp', () => {
