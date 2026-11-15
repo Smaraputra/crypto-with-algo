@@ -144,7 +144,8 @@ function parseOrderId(raw: string): string {
   return raw;
 }
 
-function parseTime(flag: string, raw: string): number {
+/** Epoch milliseconds for a digits-only string, a YYYY-MM-DD date (00:00 UTC) or an ISO date-time (no zone means UTC). Null for anything else. */
+export function parseTimeValue(raw: string): number | null {
   if (/^\d+$/.test(raw)) {
     const ms = Number(raw);
     if (Number.isSafeInteger(ms) && ms >= 0) {
@@ -164,6 +165,14 @@ function parseTime(flag: string, raw: string): number {
     if (!Number.isNaN(ms)) {
       return ms;
     }
+  }
+  return null;
+}
+
+function parseTime(flag: string, raw: string): number {
+  const ms = parseTimeValue(raw);
+  if (ms !== null) {
+    return ms;
   }
   throw new RangeError(`invalid ${flag} timestamp ${JSON.stringify(raw)}\n\n${TRADER_USAGE}`);
 }

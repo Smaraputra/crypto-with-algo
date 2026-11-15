@@ -6,8 +6,8 @@ const MIN_SECRET_LENGTH = 32;
 const CALLER_REGEX = /^[A-Za-z0-9._:-]{1,64}$/;
 
 export const DEFAULT_CALLER = 'api';
-/** Labels the engine and the interface write themselves. A caller cannot claim them. */
-export const RESERVED_CALLERS: readonly string[] = ['engine', 'api'];
+/** Labels the engine, the interface, and the CLI write themselves. A caller cannot claim them. */
+export const RESERVED_CALLERS: readonly string[] = ['engine', 'api', 'cli'];
 
 /** True only when TRADER_API_SECRET is set (at least 32 characters) and the request carries it as a bearer token. */
 export function verifyTraderSecret(req: NextRequest): boolean {
