@@ -22,6 +22,8 @@ export interface BrokerOrder {
   createdAt: number;
   /** The order expires at the first event whose time is at or after this. Null never expires. */
   expiresAt: number | null;
+  /** True once the order has passed its arrival check at the venue. Only an arrived order can fill. Set by the broker. */
+  arrived: boolean;
 }
 
 export interface BrokerConfig {
@@ -33,7 +35,7 @@ export interface BrokerConfig {
   marketSlippageBps: number;
   /** Keep this small in production (about 500 ms): a market order fills at the stored quote. */
   quoteStaleMs: number;
-  /** Time an order needs to reach the venue. A limit order cannot fill before createdAt + ackLatencyMs. */
+  /** Time an order needs to reach the venue, keep it at or above the 100 ms snapshot interval of the feed. */
   ackLatencyMs: number;
   /** A quote stamped later than now + maxFutureSkewMs is dropped. */
   maxFutureSkewMs: number;
@@ -66,15 +68,22 @@ export type BrokerEvent =
   | { kind: 'expired'; orderId: string; t: number }
   | { kind: 'cancelled'; orderId: string; t: number };
 
-export type NewBrokerOrder = Omit<BrokerOrder, 'createdAt'>;
+export type NewBrokerOrder = Omit<BrokerOrder, 'createdAt' | 'arrived'>;
+
+export interface BrokerRestore {
+  /** Orders that were resting when the engine stopped, in placement order. */
+  orders: readonly BrokerOrder[];
+  /** The engine's clock at restore, epoch ms. */
+  now: number;
+}
 
 export class PaperBroker {
   private readonly config: BrokerConfig;
   private restingOrders: BrokerOrder[];
   private readonly quotes: Map<string, BrokerQuote>;
+  private readonly droppedRestoreOrderIds: string[];
 
-  /** resting restores orders after a restart, kept in the given order. */
-  constructor(config: BrokerConfig, resting?: readonly BrokerOrder[]) {
+  constructor(config: BrokerConfig, restore?: BrokerRestore) {
     if (!Number.isFinite(config.makerFee) || config.makerFee < 0) {
       throw new RangeError(`makerFee ${config.makerFee} must be a finite number >= 0`);
     }
@@ -87,75 +96,123 @@ export class PaperBroker {
     if (!Number.isFinite(config.quoteStaleMs) || config.quoteStaleMs <= 0) {
       throw new RangeError(`quoteStaleMs ${config.quoteStaleMs} must be a finite number > 0`);
     }
-    if (!Number.isFinite(config.ackLatencyMs) || config.ackLatencyMs < 0) {
-      throw new RangeError(`ackLatencyMs ${config.ackLatencyMs} must be a finite number >= 0`);
+    if (!Number.isFinite(config.ackLatencyMs) || config.ackLatencyMs <= 0) {
+      throw new RangeError(`ackLatencyMs ${config.ackLatencyMs} must be a finite number > 0`);
     }
     if (!Number.isFinite(config.maxFutureSkewMs) || config.maxFutureSkewMs < 0) {
       throw new RangeError(`maxFutureSkewMs ${config.maxFutureSkewMs} must be a finite number >= 0`);
+    }
+    if (config.maxFutureSkewMs > config.ackLatencyMs) {
+      throw new RangeError(
+        `maxFutureSkewMs ${config.maxFutureSkewMs} must be <= ackLatencyMs ${config.ackLatencyMs}`,
+      );
+    }
+
+    if (restore !== undefined && !Number.isFinite(restore.now)) {
+      throw new RangeError(`restore.now ${restore.now} must be a finite number`);
     }
 
     this.config = { ...config };
     this.restingOrders = [];
     this.quotes = new Map();
+    this.droppedRestoreOrderIds = [];
 
-    if (resting) {
+    if (restore) {
       const seenIds = new Set<string>();
-      for (const order of resting) {
-        // Only a well-formed limit order can rest. A restored market order or a missing limit
-        // price would otherwise reach the fill rule with a null price.
-        const wellFormed =
-          order.type === 'limit' &&
-          (order.side === 'buy' || order.side === 'sell') &&
-          typeof order.limitPrice === 'number' &&
-          Number.isFinite(order.limitPrice) &&
-          order.limitPrice > 0 &&
-          Number.isFinite(order.qty) &&
-          order.qty > 0 &&
-          Number.isFinite(order.tickSize) &&
-          order.tickSize > 0 &&
+      for (const order of restore.orders) {
+        if (order == null || typeof order !== 'object') {
+          this.droppedRestoreOrderIds.push(String(order));
+          continue;
+        }
+        const canRest =
+          typeof order.orderId === 'string' &&
+          order.orderId.length > 0 &&
+          typeof order.symbol === 'string' &&
+          order.symbol.length > 0 &&
+          this.isValidRestingLimit(order) &&
+          typeof order.createdAt === 'number' &&
           Number.isFinite(order.createdAt) &&
-          (order.expiresAt === null || Number.isFinite(order.expiresAt));
-        if (wellFormed && !seenIds.has(order.orderId)) {
+          order.createdAt <= restore.now;
+
+        if (canRest && !seenIds.has(order.orderId)) {
           seenIds.add(order.orderId);
-          this.restingOrders.push({ ...order });
+          this.restingOrders.push({
+            ...order,
+            // An order can only have arrived once its latency window has passed. A stored flag that
+            // says otherwise is not believed.
+            arrived: order.arrived === true && order.createdAt + this.config.ackLatencyMs <= restore.now,
+          });
+        } else {
+          this.droppedRestoreOrderIds.push(String(order.orderId));
         }
       }
     }
   }
 
+  private isValidRestingLimit(order: {
+    side: unknown;
+    type: unknown;
+    limitPrice: unknown;
+    qty: unknown;
+    tickSize: unknown;
+    expiresAt: unknown;
+  }): boolean {
+    if (order.side !== 'buy' && order.side !== 'sell') {
+      return false;
+    }
+    if (order.type !== 'limit') {
+      return false;
+    }
+    if (
+      typeof order.limitPrice !== 'number' ||
+      !Number.isFinite(order.limitPrice) ||
+      order.limitPrice <= 0
+    ) {
+      return false;
+    }
+    if (typeof order.qty !== 'number' || !Number.isFinite(order.qty) || order.qty <= 0) {
+      return false;
+    }
+    if (typeof order.tickSize !== 'number' || !Number.isFinite(order.tickSize) || order.tickSize <= 0) {
+      return false;
+    }
+    if (order.tickSize / order.limitPrice < 1e-12) {
+      return false;
+    }
+    if (
+      Math.abs(order.limitPrice / order.tickSize - Math.round(order.limitPrice / order.tickSize)) > 1e-6
+    ) {
+      return false;
+    }
+    if (order.expiresAt !== null && (typeof order.expiresAt !== 'number' || !Number.isFinite(order.expiresAt))) {
+      return false;
+    }
+    return true;
+  }
+
   /** Places an order at time t. */
   place(order: NewBrokerOrder, t: number): BrokerEvent[] {
     // 1. invalid_order checks
-    const isSideValid = order.side === 'buy' || order.side === 'sell';
-    const isTypeValid = order.type === 'limit' || order.type === 'market';
-    const isQtyValid = Number.isFinite(order.qty) && order.qty > 0;
-    const isTickValid = Number.isFinite(order.tickSize) && order.tickSize > 0;
     const isPlacementTimeValid = Number.isFinite(t);
     const isExpiryValid =
       order.expiresAt === null || (Number.isFinite(order.expiresAt) && order.expiresAt > t);
 
-    let isLimitValid = true;
-    if (order.type === 'limit') {
-      if (order.limitPrice === null || !Number.isFinite(order.limitPrice) || order.limitPrice <= 0) {
-        isLimitValid = false;
-      } else if (order.tickSize / order.limitPrice < 1e-12) {
-        isLimitValid = false;
-      } else if (
-        Math.abs(order.limitPrice / order.tickSize - Math.round(order.limitPrice / order.tickSize)) > 1e-6
-      ) {
-        isLimitValid = false;
-      }
+    if (!isPlacementTimeValid || !isExpiryValid) {
+      return [{ kind: 'rejected', orderId: order.orderId, t, reason: 'invalid_order' }];
     }
 
-    if (
-      !isSideValid ||
-      !isTypeValid ||
-      !isQtyValid ||
-      !isTickValid ||
-      !isPlacementTimeValid ||
-      !isExpiryValid ||
-      !isLimitValid
-    ) {
+    if (order.type === 'limit') {
+      if (!this.isValidRestingLimit(order)) {
+        return [{ kind: 'rejected', orderId: order.orderId, t, reason: 'invalid_order' }];
+      }
+    } else if (order.type === 'market') {
+      const isSideValid = order.side === 'buy' || order.side === 'sell';
+      const isQtyValid = Number.isFinite(order.qty) && order.qty > 0;
+      const isTickValid = Number.isFinite(order.tickSize) && order.tickSize > 0;
+      if (!isSideValid || !isQtyValid || !isTickValid) {
+        return [{ kind: 'rejected', orderId: order.orderId, t, reason: 'invalid_order' }];
+      }
+    } else {
       return [{ kind: 'rejected', orderId: order.orderId, t, reason: 'invalid_order' }];
     }
 
@@ -177,6 +234,9 @@ export class PaperBroker {
           ? quote.ask * (1 + this.config.marketSlippageBps / 10000)
           : quote.bid * (1 - this.config.marketSlippageBps / 10000);
       const fee = this.config.takerFee * price * order.qty;
+      if (!Number.isFinite(price) || price <= 0 || !Number.isFinite(fee)) {
+        return [{ kind: 'rejected', orderId: order.orderId, t, reason: 'invalid_order' }];
+      }
       return [
         {
           kind: 'fill',
@@ -207,6 +267,7 @@ export class PaperBroker {
     this.restingOrders.push({
       ...order,
       createdAt: t,
+      arrived: false,
     });
     return [{ kind: 'accepted', orderId: order.orderId, t }];
   }
@@ -259,60 +320,76 @@ export class PaperBroker {
     }
 
     // 3. Process resting orders: latency rejection or fill
+    // before arrival every doubt is resolved against the fill, so a move that may
+    // have happened while the order was on its way, or while the stream was silent,
+    // or while the engine was down, rejects the order instead of filling it.
     const processedEvents: BrokerEvent[] = [];
     const nextResting: BrokerOrder[] = [];
 
     for (const o of remainingAfterExpiry) {
-      if (o.symbol === quote.symbol && o.createdAt < quote.t) {
-        const liveAt = o.createdAt + this.config.ackLatencyMs;
-        const eps = o.tickSize * 1e-6;
-        const limitPrice = o.limitPrice!;
+      if (o.symbol !== quote.symbol) {
+        nextResting.push(o);
+        continue;
+      }
 
-        if (quote.t < liveAt) {
-          // In latency window (order on its way). If marketable, reject would_cross.
-          const marketable =
-            (o.side === 'buy' && limitPrice >= quote.ask - eps) ||
-            (o.side === 'sell' && limitPrice <= quote.bid + eps);
+      const liveAt = o.createdAt + this.config.ackLatencyMs;
+      const eps = o.tickSize * 1e-6;
+      const limitPrice = o.limitPrice!;
+      const marketable =
+        (o.side === 'buy' && limitPrice >= quote.ask - eps) ||
+        (o.side === 'sell' && limitPrice <= quote.bid + eps);
 
-          if (marketable) {
-            processedEvents.push({
-              kind: 'rejected',
-              orderId: o.orderId,
-              t: quote.t,
-              reason: 'would_cross',
-            });
-            continue;
-          }
-          nextResting.push(o);
-          continue;
-        }
-
-        // quote.t >= liveAt: through-by-one-tick fill rule
-        let isFilled = false;
-        if (o.side === 'buy' && quote.ask <= limitPrice - o.tickSize + eps) {
-          isFilled = true;
-        } else if (o.side === 'sell' && quote.bid >= limitPrice + o.tickSize - eps) {
-          isFilled = true;
-        }
-
-        if (isFilled) {
-          const fee = this.config.makerFee * limitPrice * o.qty;
+      if (!o.arrived) {
+        // Any accepted quote counts against an order that has not arrived, also one stamped at or
+        // before the placement time: it is newer than the quote the order was placed on.
+        if (marketable) {
           processedEvents.push({
-            kind: 'fill',
+            kind: 'rejected',
             orderId: o.orderId,
-            symbol: o.symbol,
-            side: o.side,
-            price: limitPrice,
-            qty: o.qty,
-            fee,
-            liquidity: 'maker',
             t: quote.t,
-            bid: quote.bid,
-            ask: quote.ask,
+            reason: 'would_cross',
           });
           continue;
         }
+        if (quote.t >= liveAt && now >= liveAt) {
+          nextResting.push({ ...o, arrived: true });
+          continue;
+        }
+        nextResting.push(o);
+        continue;
       }
+
+      if (o.createdAt >= quote.t) {
+        nextResting.push(o);
+        continue;
+      }
+
+      // Order arrived: existing through-by-one-tick fill rule
+      let isFilled = false;
+      if (o.side === 'buy' && quote.ask <= limitPrice - o.tickSize + eps) {
+        isFilled = true;
+      } else if (o.side === 'sell' && quote.bid >= limitPrice + o.tickSize - eps) {
+        isFilled = true;
+      }
+
+      if (isFilled) {
+        const fee = this.config.makerFee * limitPrice * o.qty;
+        processedEvents.push({
+          kind: 'fill',
+          orderId: o.orderId,
+          symbol: o.symbol,
+          side: o.side,
+          price: limitPrice,
+          qty: o.qty,
+          fee,
+          liquidity: 'maker',
+          t: quote.t,
+          bid: quote.bid,
+          ask: quote.ask,
+        });
+        continue;
+      }
+
       nextResting.push(o);
     }
 
@@ -352,5 +429,10 @@ export class PaperBroker {
   lastQuote(symbol: string): BrokerQuote | null {
     const quote = this.quotes.get(symbol);
     return quote ? { ...quote } : null;
+  }
+
+  /** Ids of the restore orders the constructor refused, in the given order. */
+  droppedOnRestore(): string[] {
+    return [...this.droppedRestoreOrderIds];
   }
 }
