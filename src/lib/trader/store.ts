@@ -354,6 +354,24 @@ export async function listPositions(q?: {
   return docs.map((d) => mapPosition(d as unknown as TraderPositionRecord));
 }
 
+/** Closed positions of a book with fromMs <= exitT < toMs, oldest first, at most MAX_LIST_LIMIT + 1 rows (the extra row lets a caller see that more exist). */
+export async function listClosedPositions(q: {
+  book: TraderBook;
+  fromMs: number;
+  toMs: number;
+}): Promise<TraderPositionRecord[]> {
+  const filter = {
+    book: q.book,
+    status: 'closed' as const,
+    exitT: { $gte: q.fromMs, $lt: q.toMs },
+  };
+  const docs = await TraderPosition.find(filter)
+    .sort({ exitT: 1 })
+    .limit(MAX_LIST_LIMIT + 1)
+    .lean();
+  return docs.map((d) => mapPosition(d as unknown as TraderPositionRecord));
+}
+
 export async function appendAudit(row: TraderAuditRecord): Promise<void> {
   await TraderAudit.create(row);
 }
@@ -374,6 +392,18 @@ export async function listAudit(q?: {
   }
   const lim = normalizeLimit(q?.limit);
   const docs = await TraderAudit.find(filter).sort({ t: -1 }).limit(lim).lean();
+  return docs.map((d) => mapAudit(d as unknown as TraderAuditRecord));
+}
+
+/** Audit rows whose detail.orderId equals orderId, oldest first, at most MAX_LIST_LIMIT. */
+export async function listAuditForOrder(orderId: string): Promise<TraderAuditRecord[]> {
+  if (typeof orderId !== 'string' || orderId.length === 0) {
+    throw new TypeError('orderId must be a non-empty string');
+  }
+  const docs = await TraderAudit.find({ 'detail.orderId': orderId })
+    .sort({ t: 1 })
+    .limit(MAX_LIST_LIMIT)
+    .lean();
   return docs.map((d) => mapAudit(d as unknown as TraderAuditRecord));
 }
 

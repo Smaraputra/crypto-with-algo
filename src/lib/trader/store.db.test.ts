@@ -16,8 +16,10 @@ import {
   updateOpenPosition,
   closePosition,
   listPositions,
+  listClosedPositions,
   appendAudit,
   listAudit,
+  listAuditForOrder,
   getEngineState,
   patchEngineState,
   normalizeLimit,
@@ -383,6 +385,108 @@ describe('trader store db integration', () => {
 
     const timeFiltered = await listAudit({ fromMs: 1000, toMs: 2000 });
     expect(timeFiltered).toEqual([audit1]);
+  });
+
+  it('listAuditForOrder returns only rows whose detail.orderId matches, oldest first, and throws TypeError for empty or non-string', async () => {
+    const row1: TraderAuditRecord = {
+      t: 1000,
+      kind: 'order_placed',
+      caller: 'engine',
+      engineVersion: 1,
+      book: 'p1a',
+      symbol: 'BTCUSDT',
+      detail: { orderId: 'ord-target' },
+    };
+    const row2: TraderAuditRecord = {
+      t: 2000,
+      kind: 'order_filled',
+      caller: 'engine',
+      engineVersion: 1,
+      book: 'p1a',
+      symbol: 'BTCUSDT',
+      detail: { orderId: 'ord-target', fillId: 'fill-1' },
+    };
+    const rowOther: TraderAuditRecord = {
+      t: 1500,
+      kind: 'order_placed',
+      caller: 'engine',
+      engineVersion: 1,
+      book: 'p1a',
+      symbol: 'ETHUSDT',
+      detail: { orderId: 'ord-other' },
+    };
+    const rowNoOrder: TraderAuditRecord = {
+      t: 1600,
+      kind: 'engine_start',
+      caller: 'engine',
+      engineVersion: 1,
+      book: null,
+      symbol: null,
+      detail: { note: 'started' },
+    };
+
+    await appendAudit(row1);
+    await appendAudit(row2);
+    await appendAudit(rowOther);
+    await appendAudit(rowNoOrder);
+
+    const matches = await listAuditForOrder('ord-target');
+    expect(matches).toEqual([row1, row2]);
+
+    await expect(listAuditForOrder('')).rejects.toThrow(TypeError);
+    await expect(listAuditForOrder({ $ne: null } as unknown as string)).rejects.toThrow(TypeError);
+  });
+
+  it('listClosedPositions includes exitT === fromMs, excludes exitT === toMs, excludes open positions and other books, oldest first', async () => {
+    const basePos: TraderPositionRecord = {
+      positionId: 'pos-1',
+      book: 'p1a',
+      engineVersion: 1,
+      ruleId: 'r1',
+      symbol: 'BTCUSDT',
+      side: 'long',
+      qty: 1,
+      entryPrice: 50000,
+      entryT: 500,
+      exitPlan: { timeStopAt: null, stopPrice: null },
+      status: 'open',
+      exitPrice: null,
+      exitT: null,
+      exitReason: null,
+      fees: 0.1,
+      funding: 0,
+      realisedPnl: null,
+    };
+
+    // p1a closed at exitT: 1000 (fromMs) -> included
+    const p1: TraderPositionRecord = { ...basePos, positionId: 'p1', symbol: 'BTCUSDT' };
+    // p1a closed at exitT: 2000 (between) -> included
+    const p2: TraderPositionRecord = { ...basePos, positionId: 'p2', symbol: 'ETHUSDT' };
+    // p1a closed at exitT: 3000 (toMs) -> excluded
+    const p3: TraderPositionRecord = { ...basePos, positionId: 'p3', symbol: 'SOLUSDT' };
+    // control closed at exitT: 1500 -> excluded (different book)
+    const pCtrl: TraderPositionRecord = { ...basePos, positionId: 'pCtrl', book: 'control', symbol: 'BTCUSDT' };
+    // p1a open position -> excluded
+    const pOpen: TraderPositionRecord = { ...basePos, positionId: 'pOpen', symbol: 'DOGEUSDT' };
+
+    await insertPosition(p1);
+    await closePosition('p1', { exitPrice: 51000, exitT: 1000, exitReason: 'tp', fees: 0.1, funding: 0, realisedPnl: 1000 });
+
+    await insertPosition(p2);
+    await closePosition('p2', { exitPrice: 52000, exitT: 2000, exitReason: 'tp', fees: 0.1, funding: 0, realisedPnl: 2000 });
+
+    await insertPosition(p3);
+    await closePosition('p3', { exitPrice: 53000, exitT: 3000, exitReason: 'tp', fees: 0.1, funding: 0, realisedPnl: 3000 });
+
+    await insertPosition(pCtrl);
+    await closePosition('pCtrl', { exitPrice: 51500, exitT: 1500, exitReason: 'tp', fees: 0.1, funding: 0, realisedPnl: 1500 });
+
+    await insertPosition(pOpen);
+
+    const results = await listClosedPositions({ book: 'p1a', fromMs: 1000, toMs: 3000 });
+    expect(results.map((p) => p.positionId)).toEqual(['p1', 'p2']);
+    expect(results[0].exitT).toBe(1000);
+    expect(results[1].exitT).toBe(2000);
   });
 
   it('getEngineState returns default copy with no write, patchEngineState updates and leaves 1 doc', async () => {

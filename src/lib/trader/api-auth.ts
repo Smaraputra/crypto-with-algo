@@ -1,0 +1,30 @@
+import { verifyBearerSecret } from '@/lib/cron-auth';
+import type { NextRequest } from 'next/server';
+
+const MIN_SECRET_LENGTH = 32;
+const CALLER_REGEX = /^[A-Za-z0-9._:-]{1,64}$/;
+
+export const DEFAULT_CALLER = 'api';
+
+/** True only when TRADER_API_SECRET is set (at least 32 characters) and the request carries it as a bearer token. */
+export function verifyTraderSecret(req: NextRequest): boolean {
+  const secret = process.env.TRADER_API_SECRET;
+  if (!secret || secret.length < MIN_SECRET_LENGTH) {
+    console.error('TRADER_API_SECRET is not configured or shorter than 32 characters');
+    return false;
+  }
+  return verifyBearerSecret(req, secret);
+}
+
+/** The caller label for the audit trail: header `x-trader-caller` when it matches /^[A-Za-z0-9._:-]{1,64}$/, else DEFAULT_CALLER. */
+export function callerLabel(req: NextRequest): string {
+  try {
+    const val = req.headers.get('x-trader-caller');
+    if (val && CALLER_REGEX.test(val)) {
+      return val;
+    }
+  } catch {
+    // callerLabel never throws
+  }
+  return DEFAULT_CALLER;
+}
