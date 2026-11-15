@@ -56,6 +56,16 @@ export interface LighterTrade {
   /** True when the taker bought (`is_maker_ask`). */
   buy: boolean;
   type: string;
+  /** Raw `taker_fee` as sent. Absent when the venue sent no valid number. */
+  takerFee?: number;
+  /** Raw `maker_fee` as sent. Absent when the venue sent no valid number. */
+  makerFee?: number;
+  /** Raw `ask_account_id`. Absent unless the venue sent a safe non-negative integer. */
+  askAccount?: number;
+  /** Raw `bid_account_id`. Absent unless the venue sent a safe non-negative integer. */
+  bidAccount?: number;
+  /** How many of the four optional fields were present but invalid. Set only when non-zero. Not written to the row. */
+  badFields?: number;
 }
 
 export type LighterFrame =
@@ -80,6 +90,24 @@ export type LighterFrame =
 function num(value: unknown): number {
   if (typeof value === 'string') return value.length > 0 ? Number(value) : NaN;
   return typeof value === 'number' ? value : NaN;
+}
+
+/**
+ * Strict readers for the four optional print fields (the required fields keep
+ * `num`). Each returns null for anything that is not an exact decimal: no
+ * whitespace, hex or exponent forms, no booleans, objects or nulls.
+ */
+const ACCOUNT_ID_TEXT = /^\d{1,16}$/;
+const FEE_TEXT = /^-?\d+(\.\d+)?$/;
+
+function strictAccountId(value: unknown): number | null {
+  const n = typeof value === 'number' ? value : typeof value === 'string' && ACCOUNT_ID_TEXT.test(value) ? Number(value) : NaN;
+  return Number.isSafeInteger(n) && n >= 0 ? n : null;
+}
+
+function strictFee(value: unknown): number | null {
+  const n = typeof value === 'number' ? value : typeof value === 'string' && FEE_TEXT.test(value) ? Number(value) : NaN;
+  return Number.isFinite(n) ? n : null;
 }
 
 function parseLevels(value: unknown): Level[] | null {
@@ -112,7 +140,7 @@ function parseTrade(raw: unknown): LighterTrade | null {
   const size = num(t.size);
   const usd = num(t.usd_amount);
   if (![id, timestamp, price, size, usd].every(Number.isFinite) || typeof t.is_maker_ask !== 'boolean') return null;
-  return {
+  const trade: LighterTrade = {
     id,
     timestamp,
     price,
@@ -121,6 +149,25 @@ function parseTrade(raw: unknown): LighterTrade | null {
     buy: t.is_maker_ask,
     type: typeof t.type === 'string' ? t.type : 'trade',
   };
+  // Optional fields: a key is set only for a valid value, so a malformed one never rejects the print.
+  // A field that is present but invalid is left out and counted in `badFields`.
+  let bad = 0;
+  const optional = (raw: unknown, read: (value: unknown) => number | null): number | undefined => {
+    if (raw === undefined) return undefined;
+    const value = read(raw);
+    if (value === null) bad++;
+    return value ?? undefined;
+  };
+  const takerFee = optional(t.taker_fee, strictFee);
+  const makerFee = optional(t.maker_fee, strictFee);
+  const askAccount = optional(t.ask_account_id, strictAccountId);
+  const bidAccount = optional(t.bid_account_id, strictAccountId);
+  if (takerFee !== undefined) trade.takerFee = takerFee;
+  if (makerFee !== undefined) trade.makerFee = makerFee;
+  if (askAccount !== undefined) trade.askAccount = askAccount;
+  if (bidAccount !== undefined) trade.bidAccount = bidAccount;
+  if (bad > 0) trade.badFields = bad;
+  return trade;
 }
 
 export function parseLighterFrame(text: string): LighterFrame {
@@ -251,7 +298,7 @@ export class LighterFeed {
   private stopped = false;
   private errorsLogged = 0;
   private invalidLogged = 0;
-  counters = { frames: 0, bookUpdates: 0, trades: 0, nonceBreaks: 0, invalid: 0, duplicateTrades: 0 };
+  counters = { frames: 0, bookUpdates: 0, trades: 0, nonceBreaks: 0, invalid: 0, duplicateTrades: 0, badTradeFields: 0 };
 
   constructor(private readonly deps: LighterFeedDeps) {
     this.cfg = { ...DEFAULT_CONNECTION_CONFIG, ...DEFAULT_LIGHTER_CONFIG, ...deps.config } as LighterFeedConfig;
@@ -489,7 +536,8 @@ export class LighterFeed {
       if (s.lastTradeTs === null || t.timestamp > s.lastTradeTs) s.lastTradeTs = t.timestamp;
       if (seedOnly) continue;
       this.counters.trades++;
-      this.deps.onTrade({
+      this.counters.badTradeFields += t.badFields ?? 0;
+      const row: TradeRow = {
         t: t.timestamp,
         recv,
         coin: s.market.coin,
@@ -498,7 +546,12 @@ export class LighterFeed {
         usd: t.usd,
         buy: t.buy,
         type: t.type,
-      });
+      };
+      if (t.takerFee !== undefined) row.tfee = t.takerFee;
+      if (t.makerFee !== undefined) row.mfee = t.makerFee;
+      if (t.askAccount !== undefined) row.askAcct = t.askAccount;
+      if (t.bidAccount !== undefined) row.bidAcct = t.bidAccount;
+      this.deps.onTrade(row);
     }
   }
 

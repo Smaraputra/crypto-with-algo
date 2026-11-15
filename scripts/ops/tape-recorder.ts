@@ -16,7 +16,12 @@
  *   YYYY-MM-DD/binance-1s-HH.jsonl.gz     the same from the 5-level Binance book
  *   YYYY-MM-DD/lighter-burst-HH.jsonl.gz  the same row every 100 ms from 1 s before
  *   YYYY-MM-DD/binance-burst-HH.jsonl.gz  to 3 s after every 5-minute boundary, with `g`
- *   YYYY-MM-DD/lighter-trades-HH.jsonl.gz every Lighter print
+ *   YYYY-MM-DD/lighter-100ms-HH.jsonl.gz  the same row every 100 ms, all day, for the coins in
+ *   YYYY-MM-DD/binance-100ms-HH.jsonl.gz  TAPE_FAST_COINS (no `g`)
+ *   YYYY-MM-DD/lighter-trades-HH.jsonl.gz every Lighter print, with the raw fees tfee and mfee and
+ *                                         the account ids askAcct (sell order) and bidAcct (buy order)
+ *                                         when the venue sent a valid value (a missing fee means not
+ *                                         sent, not zero; field notes in types.ts)
  *   gaps.jsonl                            append only, one line per span of lost data
  *   heartbeat.json                        rewritten every minute
  * Row fields and the read rule (use rows with ok true) are in src/lib/tape-recorder/types.ts.
@@ -36,9 +41,13 @@
  *                               served under /public, not /market)
  *   TAPE_LIGHTER_MSGS_PER_MIN   1 to 190, default 150 (Lighter allows 200 client messages a minute)
  *   TAPE_STALE_AFTER_MS         5000 to 600000, default 30000
- *   TAPE_BUFFER_SOFT_MB         1 to 6, default 4 (burst rows are dropped above this per stream, every
- *                               row above 4 times this; at most 10 streams are open at an hour change,
- *                               so 6 MB keeps the worst case under half of a 512 MB container)
+ *   TAPE_FAST_COINS             comma list of coins that also get a row every 100 ms all day (streams
+ *                               lighter-100ms and binance-100ms), default none, at most 8; each must be
+ *                               in the markets file
+ *   TAPE_BUFFER_SOFT_MB         1 to 4, default 4 (burst and 100ms rows are dropped above this per
+ *                               stream, every row above 4 times this; there are 7 streams, so at most
+ *                               14 are open at an hour change, and 4 MB x 4 x 14 = 224 MB stays under
+ *                               half of a 512 MB container)
  *   TAPE_MIN_FREE_GB            0 to 1000, default 10. Below this much free space on the TAPE_DIR volume
  *                               no row is written (feeds stay connected, gap reason disk-floor, shown in
  *                               the heartbeat) until space returns. 0 disables the floor.
@@ -63,6 +72,24 @@ export interface TapeEnv {
   staleAfterMs: number;
   softLimitBytes: number;
   minFreeBytes: number;
+  fastCoins: string[];
+}
+
+const MAX_FAST_COINS = 8;
+const FAST_COIN = /^[A-Z0-9]{1,15}$/;
+
+function fastCoinsEnv(env: Record<string, string | undefined>, key: string): string[] {
+  const raw = env[key]?.trim();
+  if (!raw) return [];
+  const coins = raw.split(',').map((c) => c.trim());
+  if (coins.some((c) => c === '')) throw new Error(`${key} has an empty entry, got "${raw}"`);
+  for (const coin of coins) {
+    if (!FAST_COIN.test(coin)) throw new Error(`${key} entry "${coin}" must match ${FAST_COIN}`);
+  }
+  const duplicate = coins.find((c, i) => coins.indexOf(c) !== i);
+  if (duplicate !== undefined) throw new Error(`${key} lists "${duplicate}" twice`);
+  if (coins.length > MAX_FAST_COINS) throw new Error(`${key} has ${coins.length} coins, at most ${MAX_FAST_COINS}`);
+  return coins;
 }
 
 function intEnv(env: Record<string, string | undefined>, key: string, fallback: number, min: number, max: number): number {
@@ -92,8 +119,9 @@ export function readTapeEnv(env: Record<string, string | undefined> = process.en
     binanceUrl: wsUrl(env, 'TAPE_BINANCE_WS_URL', DEFAULT_BINANCE_WS_URL),
     msgsPerMinute: intEnv(env, 'TAPE_LIGHTER_MSGS_PER_MIN', 150, 1, 190),
     staleAfterMs: intEnv(env, 'TAPE_STALE_AFTER_MS', 30_000, 5_000, 600_000),
-    softLimitBytes: intEnv(env, 'TAPE_BUFFER_SOFT_MB', 4, 1, 6) * 1024 * 1024,
+    softLimitBytes: intEnv(env, 'TAPE_BUFFER_SOFT_MB', 4, 1, 4) * 1024 * 1024,
     minFreeBytes: intEnv(env, 'TAPE_MIN_FREE_GB', 10, 0, 1000) * 1024 ** 3,
+    fastCoins: fastCoinsEnv(env, 'TAPE_FAST_COINS'),
   };
 }
 
@@ -113,6 +141,7 @@ export async function main(): Promise<number> {
     socketFactory: tapeSocketFactory(Ctor),
     lighterUrl: env.lighterUrl,
     binanceUrl: env.binanceUrl,
+    fastCoins: env.fastCoins,
     config: {
       lighter: { msgsPerMinute: env.msgsPerMinute, staleAfterMs: env.staleAfterMs },
       binance: { staleAfterMs: env.staleAfterMs },

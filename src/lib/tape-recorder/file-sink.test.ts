@@ -9,7 +9,7 @@ import { Writable } from 'node:stream';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import { hourFilePath, partFilePath, TapeSink, type SinkConfig, type SinkDeps } from './file-sink';
-import type { GapReport, GapRow, Heartbeat } from './types';
+import { STREAM_NAMES, type GapReport, type GapRow, type Heartbeat } from './types';
 
 const H12 = Date.UTC(2026, 10, 11, 12, 0, 0);
 const HOUR = 3_600_000;
@@ -240,10 +240,37 @@ describe('TapeSink backpressure', () => {
     s.tick(now);
     await new Promise((r) => setTimeout(r, 50));
     expect(s.write('lighter-burst', H12, { n: 5 }, true)).toBe(true);
-    expect(gaps).toEqual([{ venue: 'lighter', coin: null, reason: 'backpressure', from: H12 + 5_000, to: H12 + 6_000 }]);
+    expect(gaps).toEqual([
+      { venue: 'lighter', coin: null, reason: 'backpressure', from: H12 + 5_000, to: H12 + 6_000, stream: 'lighter-burst' },
+    ]);
     await s.closeAll();
     expect(readRows(file('lighter-burst', H12))).toEqual([{ n: 1 }, { n: 5 }]);
     expect(readRows(file('lighter-1s', H12))).toEqual([{ n: 4 }, { n: 6 }]);
+  });
+
+  it('names the 100ms stream in the gap and keeps every 1 s row written in the same period', async () => {
+    const s = sink({ softLimitBytes: 1, hardLimitBytes: 1e9 });
+    expect(s.write('lighter-100ms', H12, { n: 1 }, true)).toBe(true);
+    expect(s.write('lighter-100ms', H12 + 100, { n: 2 }, true)).toBe(false);
+    expect(s.write('lighter-1s', H12, { n: 10 }, false)).toBe(true);
+    expect(s.write('lighter-100ms', H12 + 200, { n: 3 }, true)).toBe(false);
+    expect(s.write('lighter-1s', H12 + 1_000, { n: 11 }, false)).toBe(true);
+    expect(s.write('lighter-1s', H12 + 2_000, { n: 12 }, false)).toBe(true);
+    expect(s.dropped).toBe(2);
+
+    now += 1_000;
+    s.tick(now);
+    await new Promise((r) => setTimeout(r, 50));
+    expect(s.write('lighter-100ms', H12 + 3_000, { n: 4 }, true)).toBe(true);
+    expect(s.write('lighter-1s', H12 + 3_000, { n: 13 }, false)).toBe(true);
+    // One gap, for the 100ms stream only, and no file key (nothing unpublished).
+    expect(gaps).toEqual([
+      { venue: 'lighter', coin: null, reason: 'backpressure', from: H12 + 5_000, to: H12 + 6_000, stream: 'lighter-100ms' },
+    ]);
+    expect(gaps[0]).not.toHaveProperty('file');
+    await s.closeAll();
+    expect(readRows(file('lighter-100ms', H12))).toEqual([{ n: 1 }, { n: 4 }]);
+    expect(readRows(file('lighter-1s', H12))).toEqual([{ n: 10 }, { n: 11 }, { n: 12 }, { n: 13 }]);
   });
 
   it('drops every row past the hard limit', async () => {
@@ -252,7 +279,8 @@ describe('TapeSink backpressure', () => {
     expect(s.write('binance-1s', H12, { n: 2 }, false)).toBe(false);
     await s.closeAll();
     expect(gaps).toHaveLength(1);
-    expect(gaps[0]).toMatchObject({ venue: 'binance', reason: 'backpressure' });
+    expect(gaps[0]).toMatchObject({ venue: 'binance', reason: 'backpressure', stream: 'binance-1s' });
+    expect(gaps[0]).not.toHaveProperty('file');
   });
 
   it('survives an unwritable folder by dropping rows', async () => {
@@ -527,6 +555,28 @@ describe('TapeSink crashed leftovers', () => {
     expect(names()).toEqual([`lighter-1s-12.jsonl.gz.1700.1.crashed-${now}`]);
   });
 
+  it.each([
+    ['lighter-100ms', 'lighter'],
+    ['binance-100ms', 'binance'],
+  ] as const)('reports a crashed %s file with its stream and venue', async (stream, venue) => {
+    leftover(`${stream}-12.jsonl.gz.1700.1.tmp`, truncatedGzip([{ t: H12 + 10 * 60_000, coin: 'BTC' }, { t: H12 + 10 * 60_000 + 100 }]));
+    fs.writeFileSync(path.join(dir, 'heartbeat.json'), JSON.stringify({ t: H12 + 20 * 60_000 }));
+    now = H12 + 25 * 60_000;
+    await sink().recoverStale();
+    expect(gaps).toEqual([
+      {
+        venue,
+        coin: null,
+        reason: 'crashed-file',
+        from: H12 + 10 * 60_000,
+        to: H12 + 20 * 60_000,
+        stream,
+        file: `2026-11-11/${stream}-12.jsonl.gz.1700.1.crashed-${now}`,
+      },
+    ]);
+    expect(names()).toEqual([`${stream}-12.jsonl.gz.1700.1.crashed-${now}`]);
+  });
+
   it('falls back to the hour start when no row is readable, and to the hour end when the heartbeat is later or missing', async () => {
     leftover('binance-burst-12.jsonl.gz.1700.2.tmp', 'not gzip at all');
     leftover('lighter-trades-12.jsonl.gz.1700.3.tmp', '');
@@ -634,13 +684,14 @@ describe('TapeSink closed hours (never reopened)', () => {
         return fs.createWriteStream(f);
       },
     });
-    for (const name of ['lighter-1s', 'binance-1s', 'lighter-burst', 'binance-burst', 'lighter-trades'] as const) {
+    for (const name of STREAM_NAMES) {
       s.write(name, H12, { n: 1 }, false);
     }
     s.write('lighter-1s', H12 + HOUR, { n: 2 }, false);
-    expect(new Set(opened).size).toBe(6);
+    expect(new Set(opened).size).toBe(8);
     const seqs = opened.map((p) => Number(/\.(\d+)\.tmp$/.exec(p)?.[1]));
-    expect(seqs).toEqual([1, 2, 3, 4, 5, 6]);
+    expect(seqs).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+    expect(opened.slice(0, 7).map((p) => /([a-z0-9]+-[a-z0-9]+)-12\.jsonl\.gz/.exec(p)?.[1])).toEqual([...STREAM_NAMES]);
     // A second sink started in the same millisecond still cannot reuse a path of a leftover: the leftover is renamed away first.
     await s.closeAll();
   });

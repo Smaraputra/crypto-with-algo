@@ -8,6 +8,11 @@ import { LATE_ROW_MS, type BurstRow, type GapReport, type QuoteRow, type QuoteSt
  *   1 s rows     every whole second, one row per coin per venue
  *   burst rows   every 100 ms from 1 s before to 3 s after every 5-minute UTC
  *                boundary (both ends included), the boundary `g` in the row
+ *   100ms rows   every 100 ms, all day, only for the coins in `fast` (one list
+ *                per venue), the same row as a 1 s row and no `g`. The stream
+ *                is self-contained: a tick that is also a whole second or
+ *                inside a burst window gets its 1 s or burst row as well.
+ *                Within a tick the order is 1 s rows, burst rows, 100ms rows.
  *
  * LATENESS. A row's `t` is always the grid tick, never the time it was
  * produced, and `st` is the real sampling time. A late call emits the missed
@@ -20,7 +25,9 @@ import { LATE_ROW_MS, type BurstRow, type GapReport, type QuoteRow, type QuoteSt
  *
  * WAKE-UPS. Between rows there is nothing to do, so `nextDue` names the next
  * tick that emits (a whole second or a burst tick) and the caller sleeps until
- * then: 1 wake-up a second outside the burst windows instead of 10.
+ * then: 1 wake-up a second outside the burst windows instead of 10. When a
+ * `fast` list is non-empty every tick emits, so `nextDue` is `nextTick` and the
+ * process wakes every 100 ms.
  */
 
 export const TICK_MS = 100;
@@ -45,7 +52,16 @@ export interface SamplerDeps {
   emit(stream: StreamName, row: QuoteRow | BurstRow): void;
   onGap(gap: GapReport): void;
   config?: Partial<SamplerConfig>;
+  /** Coins that also get a row every 100 ms, per venue. Absent or empty: no 100ms rows. */
+  fast?: Record<Venue, readonly string[]>;
 }
+
+type StreamPair = Record<Venue, StreamName>;
+
+const ONE_SECOND_STREAMS: StreamPair = { lighter: 'lighter-1s', binance: 'binance-1s' };
+const BURST_STREAMS: StreamPair = { lighter: 'lighter-burst', binance: 'binance-burst' };
+const FAST_STREAMS: StreamPair = { lighter: 'lighter-100ms', binance: 'binance-100ms' };
+const NO_COINS: Record<Venue, readonly string[]> = { lighter: [], binance: [] };
 
 /** The 5-minute boundary whose burst window contains `t`, or null. */
 export function burstBoundary(t: number): number | null {
@@ -58,9 +74,11 @@ export class Sampler {
   private readonly cfg: SamplerConfig;
   /** The next tick to emit. Null until `start`. */
   private cursor: number | null = null;
+  private readonly fast: Record<Venue, readonly string[]>;
 
   constructor(private readonly deps: SamplerDeps) {
     this.cfg = { ...DEFAULT_SAMPLER_CONFIG, ...deps.config };
+    this.fast = deps.fast ?? NO_COINS;
   }
 
   /** The first tick strictly after `now` becomes the first emitted row. */
@@ -77,6 +95,7 @@ export class Sampler {
   /** The next tick that emits at least one row. Never more than 1 s away. */
   get nextDue(): number {
     let t = this.nextTick;
+    if (this.fast.lighter.length > 0 || this.fast.binance.length > 0) return t;
     for (let i = 0; i < SECOND_MS / TICK_MS; i++, t += TICK_MS) {
       if (t % SECOND_MS === 0 || burstBoundary(t) !== null) return t;
     }
@@ -97,21 +116,22 @@ export class Sampler {
 
     let rows = 0;
     for (let t = this.cursor; t <= last; t += TICK_MS) {
-      if (t % SECOND_MS === 0) rows += this.sample(t, null, now);
+      if (t % SECOND_MS === 0) rows += this.sample(t, null, now, ONE_SECOND_STREAMS, this.deps.coins);
       const g = burstBoundary(t);
-      if (g !== null) rows += this.sample(t, g, now);
+      if (g !== null) rows += this.sample(t, g, now, BURST_STREAMS, this.deps.coins);
+      rows += this.sample(t, null, now, FAST_STREAMS, this.fast);
     }
     this.cursor = last + TICK_MS;
     return rows;
   }
 
-  private sample(t: number, g: number | null, st: number): number {
+  /** Emits one row per listed coin per venue into `streams`, with `g` when it is a burst row. */
+  private sample(t: number, g: number | null, st: number, streams: StreamPair, coins: Record<Venue, readonly string[]>): number {
     const late = st - t > LATE_ROW_MS;
     let rows = 0;
     for (const venue of ['lighter', 'binance'] as const) {
-      const stream: StreamName =
-        g === null ? (venue === 'lighter' ? 'lighter-1s' : 'binance-1s') : venue === 'lighter' ? 'lighter-burst' : 'binance-burst';
-      for (const coin of this.deps.coins[venue]) {
+      const stream = streams[venue];
+      for (const coin of coins[venue]) {
         const q = late ? NOT_QUOTED : (this.deps.source.quote(venue, coin) ?? NOT_QUOTED);
         const known = late ? this.deps.source.quote(venue, coin) : q;
         const row: QuoteRow = {

@@ -1,8 +1,10 @@
 // @vitest-environment node
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+
+import { parseMarkets } from '@/lib/tape-recorder/markets';
 
 import {
   COST_FIELDS,
@@ -15,6 +17,7 @@ import {
   parseSnapshotText,
   selectUniverse,
   toCostRow,
+  toTapeMarkets,
   type CostRow,
 } from './lighter-universe';
 
@@ -334,6 +337,38 @@ describe('parseArgs', () => {
     expect(() => parseArgs(['--snapshots-dir', 'd', '--order-books', 'o', '--out', 'u', '--min-runs', '0'])).toThrow(/positive integer/);
     expect(() => parseArgs(['--bogus', 'x'])).toThrow(/Unknown flag/);
   });
+
+  it('takes an optional tape markets path', () => {
+    const args = parseArgs(['--snapshots-dir', 'd', '--order-books', 'o.json', '--out', 'u.json', '--tape-markets-out', 't.json']);
+    expect(args.tapeMarketsOut).toBe('t.json');
+    expect('tapeMarketsOut' in parseArgs(['--snapshots-dir', 'd', '--order-books', 'o.json', '--out', 'u.json'])).toBe(false);
+    expect(() => parseArgs(['--snapshots-dir', 'd', '--order-books', 'o', '--out', 'u', '--tape-markets-out'])).toThrow(/Missing value/);
+  });
+});
+
+describe('toTapeMarkets', () => {
+  it('keeps only the three fields the tape recorder accepts, in universe order', () => {
+    const universe = selectUniverse(
+      [
+        ...lighterRows('ETH', 'ETH', { runs: 4, buy: 0.3, sell: 0.4 }),
+        ...binanceRows('ETH', 'ETHUSDT', 4),
+        ...lighterRows('SOL', 'SOL', { runs: 4, buy: 0.9, sell: 0.9 }),
+      ],
+      books,
+      4
+    );
+    expect(universe.map((m) => m.coin)).toEqual(['ETH', 'SOL']);
+
+    const tape = toTapeMarkets(universe);
+    expect(tape).toEqual([
+      { coin: 'ETH', lighterMarketId: 0, binanceSymbol: 'ETHUSDT' },
+      { coin: 'SOL', lighterMarketId: 2, binanceSymbol: null },
+    ]);
+    expect(Object.keys(tape[0])).toEqual(['coin', 'lighterMarketId', 'binanceSymbol']);
+    expect(parseMarkets(JSON.stringify(tape))).toEqual(tape);
+    // The full universe rows carry extra fields, which the recorder rejects: that is why the projection exists.
+    expect(() => parseMarkets(JSON.stringify(universe))).toThrow(/unknown field "tier"/);
+  });
 });
 
 describe('main', () => {
@@ -374,5 +409,75 @@ describe('main', () => {
     expect(parsed.generatedFrom).toEqual({ runs: 4, firstTs: 1000, lastTs: 1003, files: ['2026-11-10.jsonl'] });
     const printed = log.mock.calls.map((c) => String(c[0]));
     expect(printed.some((l) => l === `markets sha256 ${marketsHash(parsed.markets)}`)).toBe(true);
+  });
+
+  it('writes the tape markets file when asked, and only then', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'lighter-universe-'));
+    dirs.push(dir);
+    const snaps = join(dir, 'snaps');
+    const lines: string[] = [];
+    for (let i = 0; i < 4; i++) {
+      const ts = 1_000 + i;
+      lines.push(JSON.stringify({ ts, venue: 'lighter', coin: 'ETH', symbol: 'ETH', oiUsd: 5_000_000, buySlipBps: 0.3, sellSlipBps: 0.4 }));
+      lines.push(JSON.stringify({ ts, venue: 'binance', coin: 'ETH', symbol: 'ETHUSDT', oiUsd: 9_000_000, buySlipBps: 0.1, sellSlipBps: 0.1 }));
+    }
+    mkdirSync(snaps);
+    writeFileSync(join(snaps, '2026-11-10.jsonl'), lines.join('\n') + '\n');
+    const ob = join(dir, 'ob.json');
+    writeFileSync(ob, JSON.stringify(orderBooksJson));
+    const out = join(dir, 'u.json');
+    const tape = join(dir, 'tape-markets.json');
+
+    vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    expect(main(['--snapshots-dir', snaps, '--order-books', ob, '--out', out, '--min-runs', '4'])).toBe(0);
+    expect(existsSync(tape)).toBe(false);
+
+    expect(main(['--snapshots-dir', snaps, '--order-books', ob, '--out', out, '--min-runs', '4', '--tape-markets-out', tape])).toBe(0);
+    const text = readFileSync(tape, 'utf8');
+    expect(text.endsWith('\n')).toBe(true);
+    expect(parseMarkets(text)).toEqual([{ coin: 'ETH', lighterMarketId: 0, binanceSymbol: 'ETHUSDT' }]);
+  });
+
+  /** A snapshots folder with one market (ETH, 4 runs), the order books file and the three output paths. */
+  function tapeFixture() {
+    const dir = mkdtempSync(join(tmpdir(), 'lighter-universe-'));
+    dirs.push(dir);
+    const snaps = join(dir, 'snaps');
+    const lines: string[] = [];
+    for (let i = 0; i < 4; i++) {
+      const ts = 1_000 + i;
+      lines.push(JSON.stringify({ ts, venue: 'lighter', coin: 'ETH', symbol: 'ETH', oiUsd: 5_000_000, buySlipBps: 0.3, sellSlipBps: 0.4 }));
+      lines.push(JSON.stringify({ ts, venue: 'binance', coin: 'ETH', symbol: 'ETHUSDT', oiUsd: 9_000_000, buySlipBps: 0.1, sellSlipBps: 0.1 }));
+    }
+    mkdirSync(snaps);
+    writeFileSync(join(snaps, '2026-11-10.jsonl'), lines.join('\n') + '\n');
+    const ob = join(dir, 'ob.json');
+    writeFileSync(ob, JSON.stringify(orderBooksJson));
+    return { dir, snaps, ob, out: join(dir, 'u.json'), tape: join(dir, 'tape-markets.json') };
+  }
+
+  it('refuses a tape markets path that is the universe path, before writing either file', () => {
+    const { dir, snaps, ob, out } = tapeFixture();
+    vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const base = ['--snapshots-dir', snaps, '--order-books', ob, '--min-runs', '4'];
+    expect(() => main([...base, '--out', out, '--tape-markets-out', out])).toThrow(/--tape-markets-out and --out are the same file/);
+    // The same file spelled differently still counts.
+    expect(() => main([...base, '--out', out, '--tape-markets-out', join(dir, 'x', '..', 'u.json')])).toThrow(/same/);
+    expect(existsSync(out)).toBe(false);
+  });
+
+  it('refuses an empty universe for the tape markets file, naming the file, and writes no tape file', () => {
+    const { snaps, ob, out, tape } = tapeFixture();
+    vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    // The market has 4 runs and 5 are required, so nothing is selected.
+    let message = '';
+    try {
+      main(['--snapshots-dir', snaps, '--order-books', ob, '--out', out, '--min-runs', '5', '--tape-markets-out', tape]);
+    } catch (error) {
+      message = error instanceof Error ? error.message : String(error);
+    }
+    expect(message).toContain(tape);
+    expect(message).toContain('is empty');
+    expect(existsSync(tape)).toBe(false);
   });
 });

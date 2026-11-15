@@ -42,9 +42,10 @@ import type { GapReport, GapRow, Heartbeat, LogFn, StreamName } from './types';
  * never share a path.
  *
  * BACKPRESSURE. Rows are only queued in memory while a stream can take them.
- * Past `softLimitBytes` buffered in one stream, droppable rows (burst) are
+ * Past `softLimitBytes` buffered in one stream, droppable rows (burst and 100ms) are
  * dropped; past `hardLimitBytes` every row is. A drop episode is reported once,
- * when rows are accepted again, as a `backpressure` gap.
+ * when rows are accepted again, as a `backpressure` gap that names the `stream`
+ * whose rows were dropped (the other streams of the venue are not affected).
  *
  * DISK FLOOR. The volume is shared with other services. Free space is read
  * with statfs before the first write, once a minute and when a new hour file
@@ -363,7 +364,7 @@ export class TapeSink {
       return false;
     }
     if (stream.dropStart !== null) {
-      this.deps.onGap({ venue: venueOf(name), coin: null, reason: 'backpressure', from: stream.dropStart, to: now });
+      this.deps.onGap({ venue: venueOf(name), coin: null, reason: 'backpressure', from: stream.dropStart, to: now, stream: name });
       this.deps.log('backpressure-over', { stream: name, dropped: stream.dropped });
       stream.dropStart = null;
       stream.dropped = 0;
@@ -531,7 +532,7 @@ export class TapeSink {
 
   private async finish(stream: OpenStream): Promise<void> {
     if (stream.dropStart !== null) {
-      this.deps.onGap({ venue: venueOf(stream.name), coin: null, reason: 'backpressure', from: stream.dropStart, to: this.deps.now() });
+      this.deps.onGap({ venue: venueOf(stream.name), coin: null, reason: 'backpressure', from: stream.dropStart, to: this.deps.now(), stream: stream.name });
       stream.dropStart = null;
     }
     if (!stream.failure && stream.gz) {
@@ -615,7 +616,7 @@ export class TapeSink {
   }
 }
 
-const STREAM_FILE = /^(lighter-1s|binance-1s|lighter-burst|binance-burst|lighter-trades)-(\d{2})\.jsonl\.gz\b/;
+const STREAM_FILE = /^(lighter-1s|binance-1s|lighter-burst|binance-burst|lighter-100ms|binance-100ms|lighter-trades)-(\d{2})\.jsonl\.gz\b/;
 
 function venueOf(name: StreamName): 'lighter' | 'binance' {
   return name.startsWith('binance') ? 'binance' : 'lighter';

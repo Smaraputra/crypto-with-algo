@@ -5,15 +5,16 @@ import type { ConnectionConfig } from './connection';
 import { TapeSink, type SinkConfig, type StatfsResult } from './file-sink';
 import { DEFAULT_LIGHTER_WS_URL, LighterFeed, type LighterFeedConfig } from './lighter-ws';
 import { Sampler, type SamplerConfig } from './sampler';
-import type {
-  GapReport,
-  GapRow,
-  Heartbeat,
-  LogFn,
-  StreamName,
-  TapeMarket,
-  TapeSocketFactory,
-  Venue,
+import {
+  isDroppableStream,
+  type GapReport,
+  type GapRow,
+  type Heartbeat,
+  type LogFn,
+  type StreamName,
+  type TapeMarket,
+  type TapeSocketFactory,
+  type Venue,
 } from './types';
 
 /**
@@ -60,6 +61,11 @@ export interface TapeRecorderDeps {
   random?: () => number;
   log?: LogFn;
   config?: Partial<TapeRecorderConfig>;
+  /**
+   * Coins that also get a row every 100 ms, all day, on both venues (Binance
+   * only when the market has a Binance symbol). Each must be in `markets`.
+   */
+  fastCoins?: readonly string[];
   /** Free-space probe for the disk floor. Injected in tests. */
   statfs?: (dir: string) => Promise<StatfsResult>;
 }
@@ -91,6 +97,11 @@ export class TapeRecorder {
   } | null = null;
 
   constructor(private readonly deps: TapeRecorderDeps) {
+    const fastCoins = deps.fastCoins ?? [];
+    for (const [i, coin] of fastCoins.entries()) {
+      if (fastCoins.indexOf(coin) !== i) throw new Error(`fast coin ${coin} is listed twice`);
+      if (!deps.markets.some((m) => m.coin === coin)) throw new Error(`fast coin ${coin} is not in the markets file`);
+    }
     this.cfg = { ...DEFAULT_TAPE_RECORDER_CONFIG, ...deps.config };
     this.now = deps.now ?? (() => Date.now());
     this.log =
@@ -132,10 +143,14 @@ export class TapeRecorder {
           venue === 'lighter' ? this.lighter.quote(coin) : this.binance.quote(coin),
       },
       emit: (stream: StreamName, row) => {
-        this.sink.write(stream, row.t, row, stream.endsWith('burst'));
+        this.sink.write(stream, row.t, row, isDroppableStream(stream));
       },
       onGap,
       config: this.cfg.sampler,
+      fast: {
+        lighter: fastCoins,
+        binance: fastCoins.filter((coin) => deps.markets.some((m) => m.coin === coin && m.binanceSymbol !== null)),
+      },
     });
   }
 
@@ -151,6 +166,7 @@ export class TapeRecorder {
     this.log('starting', {
       markets: this.deps.markets.length,
       binanceSymbols: this.binance.symbolCount,
+      fastCoins: this.deps.fastCoins ?? [],
       dir: this.deps.dir,
     });
     if (this.stopping) return;
@@ -179,7 +195,8 @@ export class TapeRecorder {
       reason: gap.reason,
       from: gap.from,
       to: gap.to,
-      ...(gap.stream ? { stream: gap.stream, file: gap.file } : {}),
+      ...(gap.stream ? { stream: gap.stream } : {}),
+      ...(gap.file ? { file: gap.file } : {}),
     };
     this.lastGap = row;
     this.sink.appendGap(row);
@@ -250,6 +267,8 @@ export class TapeRecorder {
       eluPct: Math.round(eluDelta.utilization * 1000) / 10,
       lighterFramesPerSec: Math.round(lighterFrames / Math.max(seconds, 0.001)),
       binanceFramesPerSec: Math.round(binanceFrames / Math.max(seconds, 0.001)),
+      // Cumulative: optional print fields (fees, account ids) that were present but invalid and left out of the rows.
+      badTradeFields: this.lighter.counters.badTradeFields,
       bookLevels: levels,
       rssMb: Math.round(process.memoryUsage().rss / 1048576),
     };
