@@ -193,6 +193,67 @@ services:
         max-size: "10m"
         max-file: "3"
 
+  # The paper futures trader (scripts/ops/trader-engine.ts): USDT-M perpetuals
+  # on PAPER. It places no order on any venue and holds no API key. It writes
+  # only the trader* collections and reads historicalsnapshots, signaltemplates
+  # and globalsignals for its scores. Controls and questions go through
+  # /api/trader/<command> (TRADER_API_SECRET) or the CLI:
+  #   docker exec crypto-trader node_modules/.bin/tsx scripts/ops/trader.ts status
+  #
+  # Environment: ONE variable of the server's .env, the database address, taken
+  # by compose's own substitution. No env_file, so no other secret reaches it.
+  # It calls fapi.binance.com and fstream.binance.com directly.
+  #
+  # One engine at a time: an engine trades only while it holds the lease in the
+  # traderstate row, and a newcomer waits until the previous engine's heartbeat
+  # is 3 minutes old. So every restart pauses the engine for up to 3 minutes,
+  # and every image change is a restart (the deploy recreates this container).
+  # The engine restarts from the stored positions and the stored last evaluated
+  # bar, so a restart places no duplicate order. A restart inside the 10 minutes
+  # after a 4h close can make that bar's entries late, and a bar older than that
+  # is skipped, as the rule says.
+  #
+  # Hardening as for the tape service: non-root user, no capabilities, no
+  # privilege escalation, a read-only root filesystem, process and CPU limits.
+  trader:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: seeder
+    container_name: crypto-trader
+    restart: unless-stopped
+    user: "1000:1000"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m,uid=1000,gid=1000,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    cpus: 1
+    environment:
+      MONGODB_URI: ${MONGODB_URI:?Set MONGODB_URI}
+      NODE_OPTIONS: --max-old-space-size=384
+      HOME: /tmp
+      TMPDIR: /tmp
+      XDG_CACHE_HOME: /tmp
+    command: ["node_modules/.bin/tsx", "scripts/ops/trader-engine.ts"]
+    init: true
+    # Time for the tick in flight and the passes behind it to finish.
+    stop_grace_period: 30s
+    mem_limit: 512m
+    depends_on:
+      mongodb:
+        condition: service_healthy
+    networks:
+      - crypto-internal
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
 volumes:
   mongodb_data:
   redis_data:
