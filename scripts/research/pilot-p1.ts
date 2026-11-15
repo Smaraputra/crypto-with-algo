@@ -15,31 +15,52 @@
  * After the signature nothing in this file, in call-sim.ts or in the scoring code it reads may change
  * before the run. One run. A crash before any return is printed may be fixed and rerun, and the RESULT
  * block must say so.
+ * Review before the signature (Opus gate, 2026-11-15, no blocker, twelve findings, each checked by Claude
+ * against the code or the data): applied, the lead's own time bounds and the stressed cost comparison,
+ * the power statement at the decision's costs and at two levels, the universe written out, exact data
+ * checks in the runner, and the disclosures marked "disclosed" below. Not applied: a fixture test of the
+ * loader wiring (the runner's assembly and checks are tested on synthetic matrices instead).
  *
  * WHAT IS ALREADY KNOWN (disclosed):
- * - The lead: v8 TREND category at 4h, 16 hours ahead, top and bottom decile mean return by calendar
- *   third: +0.70 / +0.31, +0.20 / -0.16, +0.34 / +0.02 percent, against a drift of all bars of +0.41,
- *   +0.05, +0.02 (factor-ic reports on the VPS, 2026-11-15). Those deciles used whole-sample pooled
- *   cutoffs (quantileSpread in ic-stats.ts), so they were not knowable at the bar.
+ * - The lead: v8 TREND category at 4h, 16 hours ahead, top and bottom decile mean return over three
+ *   equal parts of the whole 4h history (2018-10-30 to 2021-05-20, then to 2023-12-10, then to
+ *   2026-06-30): +0.70 / +0.31, +0.20 / -0.16, +0.34 / +0.02 percent, against a drift of all bars of
+ *   +0.41, +0.05, +0.02 (factor-ic reports on the VPS, 2026-11-15). Those parts are NOT this lock's
+ *   thirds. The first and strongest lies wholly before this lock's span, and this lock's T1 sits inside
+ *   the weakest. The deciles used whole-sample pooled cutoffs (quantileSpread in ic-stats.ts), so they
+ *   were not knowable at the bar.
  * - It is market timing, not coin selection: the trend category's coin-ranking reading at 4h is +0.0034
  *   (t 1.1). It is one bet per bar across ten correlated coins.
- * - A long and short spread of 36 to 39 bps is about 18 to 19.5 bps per unit of gross exposure, against
- *   14 bps of taker costs for a round trip.
+ * - The long and short spread of 32 to 39 bps is about 16 to 19.5 bps per unit of gross exposure, against
+ *   a taker round trip of 14 bps at the registered costs and 18 bps at the stressed costs the decision
+ *   rule uses.
  * - The v8 composite at 4h has no such tail since 2021 (top / bottom +0.55 / +0.07, +0.06 / +0.02,
- *   -0.08 / -0.14 percent).
+ *   -0.08 / -0.14 percent over the same three parts).
  * - 2026-07-01 onward is not unread (direction-exit.ts read v8 calls through 2026-10-09 with the lockbox
  *   open, and the live record of the last 30 days was read on 2026-11-15). This lock reads nothing from
  *   2026-07-01 onward.
  *
  * DATA (frozen datasets, read through loaders with the lockbox shut):
+ * - Universe: BTCUSDT, ETHUSDT, BNBUSDT, SOLUSDT, XRPUSDT, ADAUSDT, DOGEUSDT, AVAXUSDT, DOTUSDT and
+ *   LINKUSDT (the 10 signal symbols on 2026-11-15).
  * - Scores: computeFactorMatrix through loadSymbolData (factor-ic.ts) at interval 4h, style
  *   swing_trading, on the spot 4h candles, snapshots and HTF rows of dataset e84cd66dbe01. Column
  *   cat.trend for P1-A and column composite for the control. A score at index i is the reading at the
  *   close of the spot bar that opens at t[i].
  * - Prices: the open of the USDT-M perpetual 4h bars of the same dataset (loadPerp, series klines).
  * - Funding: one row per settlement from dataset 11c87b9c8a97 (loadFunding).
- * - Universe: the 10 signal symbols (src/lib/signals/signal-symbols.ts).
- * - The runner aborts unless both manifests verify and their hashes start with the pinned prefixes.
+ * - Known defects (found by a timestamp-only check on 2026-11-15, no return was read): the perp 4h bars
+ *   of SOLUSDT and XRPUSDT lack 2022-02-26 00:00 to 2022-02-28 20:00 UTC (18 bars) and 2022-04-01 00:00
+ *   to 2022-04-02 20:00 UTC (12 bars). Every other coin has all 9,852 bars of the span. A signal whose
+ *   entry bar is missing is dropped, a position whose exit bar is missing exits at the first later open,
+ *   and its mark carries the last open forward meanwhile. In the hedged views an entry is also dropped
+ *   when BTCUSDT has no open at that bar (it always has one). SOLUSDT has settlements 2 and 4 hours
+ *   apart in part of the span (5,001 rows against 4,926), each charged at its own time. The spot 4h grid
+ *   has holes only before 2020-02-20.
+ * - The runner aborts unless both manifests verify, their hashes start with the pinned prefixes, the
+ *   dataset lists every coin's snapshot and HTF files, and each coin has exactly the pinned number of
+ *   perp opens in the span, a settlement at least every 8 hours across it, and a complete spot grid from
+ *   1,080 bars before the span to its end.
  *
  * POLICY P1-A (executed by simulate() in call-sim.ts, mode 'tail'):
  * - Cutoffs: per coin, the type 7 quantiles 0.9 and 0.1 of that coin's own finite readings at the 1,080
@@ -50,18 +71,25 @@
  * - Entry: at the open of the perp bar that opens when the signal bar closes, t[i] + 4h. The simulation
  *   assumes the order fills at that open, moved 2 bps against the trade. No delay is modelled.
  * - Exit: at the open of the perp bar 4 bars after the entry bar (16 hours). One position per coin, and a
- *   signal while the coin holds a position is ignored.
+ *   signal while the coin holds a position is ignored. Exits are processed before entries, so a signal
+ *   from the bar that closes at the exit moment re-enters at that same open and pays a second round trip
+ *   (disclosed, it works against the rule).
  * - Size: 10% of equity per coin at entry. Costs: 5 bps fee and 2 bps slippage per side, and every
- *   funding settlement inside (entry, exit] at its realised rate.
+ *   funding settlement inside (entry, exit] at its realised rate. Two small approximations (disclosed):
+ *   funding is charged on the entry notional, not the marked notional, and the exit fee is charged on the
+ *   notional at the exit open before slippage.
  *
  * CONTROL (same execution, mode 'threshold'): long when the v8 composite is above 28, short when it is
- * below -28 (TIER_BUY_CUTOFF, the calls the production chart draws).
+ * below -28 (TIER_BUY_CUTOFF). The composite here is the research re-computation with the style's default
+ * template weights. It stands for the calls the production chart draws, but the live scorer's stored
+ * weights and inputs were not compared with it (disclosed).
  *
  * SPAN: entries from 2022-01-01 00:00 UTC up to but excluding 2026-07-01 00:00 UTC. A position still open
  * at the end closes at the last perp open the lockbox allows (2026-06-30 20:00 UTC), so entries in the
- * last 16 hours are cut short. Calendar thirds by day: T1 2022-01-01 to 2023-06-30, T2 2023-07-01 to
- * 2024-12-31, T3 2025-01-01 to 2026-06-30. A third is a slice of the daily rows of ONE full-span
- * simulation, never a separate simulation.
+ * last 16 hours are cut short, and an entry at that last open closes at the same open and pays its costs
+ * with no exposure (disclosed, at most about 0.03 bps a day on T3). Calendar thirds by day: T1 2022-01-01
+ * to 2023-06-30, T2 2023-07-01 to 2024-12-31, T3 2025-01-01 to 2026-06-30. A third is a slice of the
+ * daily rows of ONE full-span simulation, never a separate simulation.
  *
  * VIEWS (six simulations per policy, the same six for P1-A and for the control. They are views of one
  * policy and add no trial):
@@ -72,13 +100,15 @@
  *   hedged          both sides, slippage 2 bps, every position paired with an opposite BTCUSDT position
  *                   of equal notional (BTCUSDT's own signals open nothing)
  *   hedgedStressed  the hedged view at slippage 4 bps
+ * The hedge is equal notional, not beta-neutral, so an alt's beta above 1 stays unhedged. The hedged views
+ * are a 9-coin book with gross exposure up to 180% of equity and twice the costs (disclosed).
  *
  * STATISTIC: per view, over the daily rows of the full span and of each third, dailyStats() with mean
  * block 10 days, 4,000 resamples and seed 20261115: the mean, the sample SD, the HAC t (lag 5), and the
  * lower 95% and 99.75% one-sided bounds of the stationary block bootstrap. Also the trade count (hedge
  * legs apart), the mean of the daily gross exposure (read at each day's first bar), the share of the
- * summed daily return that the best 5 days carry, the final equity, and per coin the trade count and the
- * summed pnl.
+ * summed daily return that the best 5 days carry (NaN when that sum is not above 0, and unstable when it
+ * is near 0), the final equity, and per coin the trade count and the summed pnl.
  *
  * DECISION RULE (owner's choice of 2026-11-15: stressed costs for both clauses). P1-A becomes the paper
  * engine's first rule only if BOTH hold:
@@ -88,11 +118,14 @@
  * fails, the engine starts with the control book only and no rule is called a candidate. The control runs
  * in the engine either way and is never promoted by this lock.
  *
- * POWER STATEMENT (descriptive): from the daily rows of P1-A's 'base' view over the full span, paths of N
- * days are drawn by a stationary block bootstrap (mean block 10 days, circular) for N in 180, 365, 730,
- * 1,095, 1,460, 1,825, 2,555 and 3,650, with 1,000 paths each. A path rejects when its HAC t (lag 5) is
- * above 1.645. The statement is the smallest N whose rejecting share is at least 0.8, or "not reached"
- * when none is, or "not defined" when the measured mean is not above 0.
+ * POWER STATEMENT (descriptive): from the daily rows of P1-A's 'stressed' view over the full span (the
+ * costs the decision rule uses) and, beside it, of its 'base' view, paths of N days are drawn by a
+ * stationary block bootstrap (mean block 10 days, circular) for N in 180, 365, 730, 1,095, 1,460, 1,825,
+ * 2,555 and 3,650, with 1,000 paths each. A path rejects at a level when its HAC t (lag 5) is above that
+ * level's bar: 1.645 (5% one-sided) and 2.807 (0.25% one-sided, the per-slot level of the forward lab
+ * lab-v2). Per view and level the statement is the smallest N whose rejecting share is at
+ * least 0.8, or "not reached" when none is, or "not defined" when the measured mean is not above 0. The
+ * measured mean is in-sample and comes after a selection, so every N is a lower bound.
  *
  * PREDICTION (Claude, recorded before the run): P1-A fails the decision rule with probability 0.65.
  *
@@ -103,12 +136,13 @@
  * commit.
  */
 
-import { mkdirSync, writeFileSync } from 'fs';
-import { dirname } from 'path';
+import { createHash } from 'crypto';
+import { mkdirSync, readFileSync, writeFileSync } from 'fs';
+import { dirname, join } from 'path';
 import { TIER_BUY_CUTOFF } from '@/lib/signals/calibration';
-import { SIGNAL_SYMBOLS } from '@/lib/signals/signal-symbols';
 import { createSeededRandom } from '@/lib/stats/seeded-random';
 import {
+  BAR_MS,
   type CoinSeries,
   type DailyRow,
   type PolicyParams,
@@ -137,21 +171,57 @@ export interface PilotConfig {
   stressedSlippageBps: number;
   hedgeSymbol: string;
   stats: { meanBlockDays: number; resamples: number; seed: number };
-  power: { gridDays: readonly number[]; paths: number; meanBlockDays: number; hacLag: number; rejectAboveT: number; targetShare: number; seed: number };
+  power: {
+    views: readonly ViewId[];
+    levels: ReadonlyArray<{ alpha: number; rejectAboveT: number }>;
+    gridDays: readonly number[];
+    paths: number;
+    meanBlockDays: number;
+    hacLag: number;
+    targetShare: number;
+    seed: number;
+  };
+  checks: {
+    /** Exact number of perp opens with span.startMs <= t < span.endMs, per symbol. */
+    perpBarsInSpan: Record<string, number>;
+    /** At least this many settlements with span.startMs <= t < span.endMs. */
+    minFundingRowsInSpan: number;
+    /** No two consecutive settlements in the span further apart than this, the first no later than this after span.startMs, the last no earlier than this before span.endMs. */
+    maxFundingGapMs: number;
+  };
   prediction: { p1aFailsDecisionRule: number };
   ledgerBefore: number;
   ledgerAfter: number;
 }
 
 const SHARED = {
-  lookbackBars: 1080, minBars: 540, upperQ: 0.9, lowerQ: 0.1, holdBars: 4,
-  sizeFraction: 0.1, feeRate: 0.0005, slippageBps: 2, sides: 'both', hedgeSymbol: null,
+  lookbackBars: 1080,
+  minBars: 540,
+  upperQ: 0.9,
+  lowerQ: 0.1,
+  holdBars: 4,
+  sizeFraction: 0.1,
+  feeRate: 0.0005,
+  slippageBps: 2,
+  sides: 'both',
+  hedgeSymbol: null,
 } as const;
 
 export const PILOT_P1_LOCK: PilotConfig = {
   id: 'pilot-p1',
   signature: null,
-  symbols: SIGNAL_SYMBOLS,
+  symbols: [
+    'BTCUSDT',
+    'ETHUSDT',
+    'BNBUSDT',
+    'SOLUSDT',
+    'XRPUSDT',
+    'ADAUSDT',
+    'DOGEUSDT',
+    'AVAXUSDT',
+    'DOTUSDT',
+    'LINKUSDT',
+  ],
   interval: '4h',
   datasetHashPrefix: 'e84cd66dbe01',
   fundingHashPrefix: '11c87b9c8a97',
@@ -168,7 +238,35 @@ export const PILOT_P1_LOCK: PilotConfig = {
   stressedSlippageBps: 4,
   hedgeSymbol: 'BTCUSDT',
   stats: { meanBlockDays: 10, resamples: 4000, seed: 20261115 },
-  power: { gridDays: [180, 365, 730, 1095, 1460, 1825, 2555, 3650], paths: 1000, meanBlockDays: 10, hacLag: 5, rejectAboveT: 1.645, targetShare: 0.8, seed: 20261115 },
+  power: {
+    views: ['stressed', 'base'],
+    levels: [
+      { alpha: 0.05, rejectAboveT: 1.645 },
+      { alpha: 0.0025, rejectAboveT: 2.807 },
+    ],
+    gridDays: [180, 365, 730, 1095, 1460, 1825, 2555, 3650],
+    paths: 1000,
+    meanBlockDays: 10,
+    hacLag: 5,
+    targetShare: 0.8,
+    seed: 20261115,
+  },
+  checks: {
+    perpBarsInSpan: {
+      BTCUSDT: 9852,
+      ETHUSDT: 9852,
+      BNBUSDT: 9852,
+      SOLUSDT: 9822,
+      XRPUSDT: 9822,
+      ADAUSDT: 9852,
+      DOGEUSDT: 9852,
+      AVAXUSDT: 9852,
+      DOTUSDT: 9852,
+      LINKUSDT: 9852,
+    },
+    minFundingRowsInSpan: 4926,
+    maxFundingGapMs: 28_800_000,
+  },
   prediction: { p1aFailsDecisionRule: 0.65 },
   ledgerBefore: 4512,
   ledgerAfter: 4514,
@@ -376,11 +474,17 @@ export function bootstrapPath(
   return out;
 }
 
+export interface PowerLevel {
+  alpha: number;
+  rejectAboveT: number;
+  rows: Array<{ days: number; rejectShare: number }>;
+  daysFor80: number | null;
+}
+
 export interface PowerStatement {
-  defined: boolean;                                   // false when the mean of rets is not above 0
+  defined: boolean;         // false when the mean of rets is not above 0
   measuredMean: number;
-  rows: Array<{ days: number; rejectShare: number }>; // empty when not defined
-  daysFor80: number | null;                           // null when not defined or not reached
+  levels: PowerLevel[];     // empty when not defined, else one per opts.levels in order
 }
 
 export function powerStatement(
@@ -393,45 +497,62 @@ export function powerStatement(
     return {
       defined: false,
       measuredMean: Number.isFinite(measuredMean) ? measuredMean : NaN,
-      rows: [],
-      daysFor80: null,
+      levels: [],
     };
   }
 
   const rng = createSeededRandom(opts.seed);
-  const rows: Array<{ days: number; rejectShare: number }> = [];
-  let daysFor80: number | null = null;
+  const levelRows: Array<Array<{ days: number; rejectShare: number }>> = opts.levels.map(() => []);
+  const levelDaysFor80: Array<number | null> = opts.levels.map(() => null);
 
   for (const days of opts.gridDays) {
-    let rejects = 0;
+    const rejectCounts = new Array<number>(opts.levels.length).fill(0);
     for (let p = 0; p < opts.paths; p++) {
       const idxs = bootstrapPath(n, days, opts.meanBlockDays, rng);
       const pathRets = idxs.map((i) => rets[i]);
       const { t } = hacTStatOfMean(pathRets, opts.hacLag);
-      if (Number.isFinite(t) && t > opts.rejectAboveT) {
-        rejects++;
+      if (Number.isFinite(t)) {
+        for (let li = 0; li < opts.levels.length; li++) {
+          if (t > opts.levels[li].rejectAboveT) {
+            rejectCounts[li]++;
+          }
+        }
       }
     }
-    const rejectShare = rejects / opts.paths;
-    rows.push({ days, rejectShare });
-    if (daysFor80 === null && rejectShare >= opts.targetShare) {
-      daysFor80 = days;
+    for (let li = 0; li < opts.levels.length; li++) {
+      const rejectShare = rejectCounts[li] / opts.paths;
+      levelRows[li].push({ days, rejectShare });
+      if (levelDaysFor80[li] === null && rejectShare >= opts.targetShare) {
+        levelDaysFor80[li] = days;
+      }
     }
   }
+
+  const levels: PowerLevel[] = opts.levels.map((lvl, li) => ({
+    alpha: lvl.alpha,
+    rejectAboveT: lvl.rejectAboveT,
+    rows: levelRows[li],
+    daysFor80: levelDaysFor80[li],
+  }));
 
   return {
     defined: true,
     measuredMean,
-    rows,
-    daysFor80,
+    levels,
   };
 }
 
 export interface PilotReport {
   lockId: string;
   policies: Record<PolicyId, { column: string; views: ViewReport[] }>; // views in VIEW_IDS order
-  decision: { clauseA: boolean; clauseB: boolean; promote: boolean; stressedThirdMeans: number[]; hedgedStressedMean: number };
-  power: PowerStatement;
+  decision: {
+    clauseA: boolean;
+    clauseB: boolean;
+    promote: boolean;
+    stressedThirdMeans: number[];
+    hedgedStressedMean: number;
+  };
+  power: Array<{ view: ViewId } & PowerStatement>;
 }
 
 /** Runs the six views of both policies, the decision rule and the power statement. */
@@ -440,7 +561,7 @@ export function runPilot(
   cfg: PilotConfig = PILOT_P1_LOCK
 ): PilotReport {
   const policiesResult: Partial<Record<PolicyId, { column: string; views: ViewReport[] }>> = {};
-  let p1aBaseDaily: DailyRow[] = [];
+  const p1aDailyByView = new Map<ViewId, DailyRow[]>();
   let p1aStressedThirdMeans: number[] = [];
   let p1aHedgedStressedMean = NaN;
 
@@ -452,9 +573,8 @@ export function runPilot(
       views.push(report);
 
       if (policy === 'P1-A') {
-        if (view === 'base') {
-          p1aBaseDaily = daily;
-        } else if (view === 'stressed') {
+        p1aDailyByView.set(view, daily);
+        if (view === 'stressed') {
           p1aStressedThirdMeans = report.thirds.map((t) => t.mean);
         } else if (view === 'hedgedStressed') {
           p1aHedgedStressedMean = report.full.mean;
@@ -478,10 +598,17 @@ export function runPilot(
     hedgedStressedMean: p1aHedgedStressedMean,
   };
 
-  const power = powerStatement(
-    p1aBaseDaily.map((r) => r.ret),
-    cfg.power
-  );
+  const power = cfg.power.views.map((view) => {
+    const daily = p1aDailyByView.get(view) ?? [];
+    const statement = powerStatement(
+      daily.map((r) => r.ret),
+      cfg.power
+    );
+    return {
+      view,
+      ...statement,
+    };
+  });
 
   return {
     lockId: cfg.id,
@@ -489,6 +616,234 @@ export function runPilot(
     decision,
     power,
   };
+}
+
+export interface LoadedSymbol {
+  symbol: string;
+  names: readonly string[];
+  values: ReadonlyArray<ArrayLike<number>>;
+  timestamps: readonly number[];
+  perp: ReadonlyArray<{ t: number; o: number }>;
+  funding: ReadonlyArray<{ t: number; rate: number }>;
+}
+
+export interface CoverageRow {
+  symbol: string;
+  scoreBars: number;
+  firstScoreT: number;
+  lastScoreT: number;
+  perpBars: number;
+  perpBarsInSpan: number;
+  firstPerpT: number;
+  lastPerpT: number;
+  fundingRows: number;
+  fundingRowsInSpan: number;
+}
+
+/** The files the dataset manifest must list: for each symbol `candles/<S>/4h.jsonl.gz`, `htf/<S>/4h.jsonl.gz`, `snapshots/<S>/4h.jsonl.gz`, `snapshots/<S>/1h.jsonl.gz`, `perp/<S>/4h.jsonl.gz`, in symbol order then this order. */
+export function requiredDatasetFiles(cfg: PilotConfig = PILOT_P1_LOCK): string[] {
+  const files: string[] = [];
+  for (const s of cfg.symbols) {
+    files.push(`candles/${s}/4h.jsonl.gz`);
+    files.push(`htf/${s}/4h.jsonl.gz`);
+    files.push(`snapshots/${s}/4h.jsonl.gz`);
+    files.push(`snapshots/${s}/1h.jsonl.gz`);
+    files.push(`perp/${s}/4h.jsonl.gz`);
+  }
+  return files;
+}
+
+/** For each symbol `funding/<S>/settlements.jsonl.gz`. */
+export function requiredFundingFiles(cfg: PilotConfig = PILOT_P1_LOCK): string[] {
+  return cfg.symbols.map((s) => `funding/${s}/settlements.jsonl.gz`);
+}
+
+/** Throws, naming every missing path, when a required path is not in `listed`. */
+export function assertFilesListed(
+  required: readonly string[],
+  listed: readonly string[],
+  what: string
+): void {
+  const listedSet = new Set(listed);
+  const missing = required.filter((path) => !listedSet.has(path));
+  if (missing.length > 0) {
+    throw new Error(`Missing ${what} files: ${missing.join(', ')}`);
+  }
+}
+
+/** Checks every loaded symbol and builds both policies' series. Throws on the first failed check, naming the symbol and the numbers. */
+export function assembleSeries(
+  loaded: readonly LoadedSymbol[],
+  cfg: PilotConfig = PILOT_P1_LOCK
+): { series: Record<PolicyId, CoinSeries[]>; coverage: CoverageRow[] } {
+  // 1. loaded.map(s => s.symbol) equals cfg.symbols exactly (same names, same order). Checked once, before the per-symbol checks.
+  if (loaded.length !== cfg.symbols.length) {
+    throw new Error(
+      `Loaded symbol count (${loaded.length}) !== config symbols count (${cfg.symbols.length})`
+    );
+  }
+  for (let i = 0; i < loaded.length; i++) {
+    if (loaded[i].symbol !== cfg.symbols[i]) {
+      throw new Error(
+        `Loaded symbol at index ${i} (${loaded[i].symbol}) !== config symbol (${cfg.symbols[i]})`
+      );
+    }
+  }
+
+  const series: Record<PolicyId, CoinSeries[]> = {
+    'P1-A': [],
+    CONTROL: [],
+  };
+  const coverage: CoverageRow[] = [];
+
+  const p1aColName = cfg.policies['P1-A'].column;
+  const controlColName = cfg.policies.CONTROL.column;
+  const lookbackBars = cfg.policies['P1-A'].params.lookbackBars;
+  const minBars = cfg.policies['P1-A'].params.minBars;
+  const startGridT = cfg.span.startMs - lookbackBars * BAR_MS;
+  const endGridT = cfg.span.endMs - BAR_MS;
+
+  for (const sym of loaded) {
+    // 2. Both policy columns exist in names.
+    const p1aColIdx = sym.names.indexOf(p1aColName);
+    if (p1aColIdx === -1) {
+      throw new Error(`Missing score column ${p1aColName} for ${sym.symbol}`);
+    }
+    const controlColIdx = sym.names.indexOf(controlColName);
+    if (controlColIdx === -1) {
+      throw new Error(`Missing score column ${controlColName} for ${sym.symbol}`);
+    }
+
+    // 3. Perp opens: the count of perp rows with a finite o > 0 and cfg.span.startMs <= t < cfg.span.endMs equals cfg.checks.perpBarsInSpan[symbol] exactly (a symbol missing from that record throws), and every such t is a multiple of BAR_MS.
+    const expectedPerpBars = cfg.checks.perpBarsInSpan[sym.symbol];
+    if (expectedPerpBars === undefined) {
+      throw new Error(`Symbol ${sym.symbol} missing from checks.perpBarsInSpan`);
+    }
+
+    let perpBarsInSpan = 0;
+    for (const r of sym.perp) {
+      if (r.t >= cfg.span.startMs && r.t < cfg.span.endMs) {
+        if (r.t % BAR_MS !== 0) {
+          throw new Error(
+            `Perp row timestamp ${r.t} is not a multiple of ${BAR_MS} for ${sym.symbol}`
+          );
+        }
+        if (Number.isFinite(r.o) && r.o > 0) {
+          perpBarsInSpan++;
+        }
+      }
+    }
+    if (perpBarsInSpan !== expectedPerpBars) {
+      throw new Error(
+        `Perp bars in span mismatch for ${sym.symbol}: expected ${expectedPerpBars}, got ${perpBarsInSpan}`
+      );
+    }
+
+    // 4. Funding: rows with a finite rate and cfg.span.startMs <= t < cfg.span.endMs, sorted by t: the count is at least cfg.checks.minFundingRowsInSpan, the first t <= cfg.span.startMs + cfg.checks.maxFundingGapMs, the last t >= cfg.span.endMs - cfg.checks.maxFundingGapMs, and no two consecutive rows are further apart than cfg.checks.maxFundingGapMs.
+    const fundingInSpan = sym.funding
+      .filter((r) => Number.isFinite(r.rate) && r.t >= cfg.span.startMs && r.t < cfg.span.endMs)
+      .map((r) => ({ t: r.t, rate: r.rate }))
+      .sort((a, b) => a.t - b.t);
+
+    const fundingRowsInSpan = fundingInSpan.length;
+    if (fundingRowsInSpan < cfg.checks.minFundingRowsInSpan) {
+      throw new Error(
+        `Funding rows in span too few for ${sym.symbol}: expected at least ${cfg.checks.minFundingRowsInSpan}, got ${fundingRowsInSpan}`
+      );
+    }
+    const firstFundingT = fundingInSpan[0].t;
+    const maxFirstT = cfg.span.startMs + cfg.checks.maxFundingGapMs;
+    if (firstFundingT > maxFirstT) {
+      throw new Error(
+        `First funding settlement for ${sym.symbol} at ${firstFundingT} is later than max allowed ${maxFirstT}`
+      );
+    }
+    const lastFundingT = fundingInSpan[fundingRowsInSpan - 1].t;
+    const minLastT = cfg.span.endMs - cfg.checks.maxFundingGapMs;
+    if (lastFundingT < minLastT) {
+      throw new Error(
+        `Last funding settlement for ${sym.symbol} at ${lastFundingT} is earlier than min allowed ${minLastT}`
+      );
+    }
+    for (let i = 1; i < fundingRowsInSpan; i++) {
+      const gap = fundingInSpan[i].t - fundingInSpan[i - 1].t;
+      if (gap > cfg.checks.maxFundingGapMs) {
+        throw new Error(
+          `Funding gap ${gap} ms between ${fundingInSpan[i - 1].t} and ${fundingInSpan[i].t} exceeds max ${cfg.checks.maxFundingGapMs} for ${sym.symbol}`
+        );
+      }
+    }
+
+    // 5. Spot grid: timestamps contains every multiple-of-BAR_MS step from cfg.span.startMs - lookbackBars * BAR_MS through cfg.span.endMs - BAR_MS inclusive, where lookbackBars is P1-A's (build a Set and walk the grid, report the first missing time).
+    const timestampSet = new Set(sym.timestamps);
+    for (let curT = startGridT; curT <= endGridT; curT += BAR_MS) {
+      if (!timestampSet.has(curT)) {
+        throw new Error(
+          `Spot grid missing timestamp ${curT} for ${sym.symbol} (range ${startGridT} to ${endGridT})`
+        );
+      }
+    }
+
+    // 6. Warm-up: at least P1-A's minBars finite P1-A scores at bars with t < cfg.span.startMs.
+    const p1aScores = sym.values[p1aColIdx];
+    let finiteP1aBeforeSpan = 0;
+    for (let i = 0; i < sym.timestamps.length; i++) {
+      if (sym.timestamps[i] < cfg.span.startMs) {
+        if (Number.isFinite(p1aScores[i])) {
+          finiteP1aBeforeSpan++;
+        }
+      }
+    }
+    if (finiteP1aBeforeSpan < minBars) {
+      throw new Error(
+        `Fewer than ${minBars} finite P1-A scores before span for ${sym.symbol} (found ${finiteP1aBeforeSpan})`
+      );
+    }
+
+    // 7. Then buildCoinSeries for each policy, and the coverage row.
+    const controlScores = sym.values[controlColIdx];
+    const p1aCoin = buildCoinSeries({
+      symbol: sym.symbol,
+      timestamps: sym.timestamps,
+      score: p1aScores,
+      perp: sym.perp,
+      funding: sym.funding,
+    });
+    const controlCoin = buildCoinSeries({
+      symbol: sym.symbol,
+      timestamps: sym.timestamps,
+      score: controlScores,
+      perp: sym.perp,
+      funding: sym.funding,
+    });
+    series['P1-A'].push(p1aCoin);
+    series.CONTROL.push(controlCoin);
+
+    coverage.push({
+      symbol: sym.symbol,
+      scoreBars: sym.timestamps.length,
+      firstScoreT: sym.timestamps[0] ?? NaN,
+      lastScoreT: sym.timestamps[sym.timestamps.length - 1] ?? NaN,
+      perpBars: sym.perp.length,
+      perpBarsInSpan,
+      firstPerpT: sym.perp[0]?.t ?? NaN,
+      lastPerpT: sym.perp[sym.perp.length - 1]?.t ?? NaN,
+      fundingRows: sym.funding.length,
+      fundingRowsInSpan,
+    });
+  }
+
+  return { series, coverage };
+}
+
+export function sourceHashes(): Record<string, string> {
+  const files = ['pilot-p1.ts', 'call-sim.ts'];
+  const result: Record<string, string> = {};
+  for (const file of files) {
+    const bytes = readFileSync(join(__dirname, file));
+    result[file] = createHash('sha256').update(bytes).digest('hex');
+  }
+  return result;
 }
 
 export function parseArgs(argv: readonly string[]): {
@@ -560,106 +915,40 @@ export async function main(
     );
   }
 
-  const series: Record<PolicyId, CoinSeries[]> = {
-    'P1-A': [],
-    CONTROL: [],
-  };
+  assertFilesListed(
+    requiredDatasetFiles(cfg),
+    datasetManifest.files.map((f) => f.path),
+    'dataset'
+  );
+  assertFilesListed(
+    requiredFundingFiles(cfg),
+    fundingManifest.files.map((f) => f.path),
+    'funding'
+  );
 
-  const coverage: Array<{
-    symbol: string;
-    scoreBars: number;
-    firstScoreT: number;
-    lastScoreT: number;
-    perpBars: number;
-    firstPerpT: number;
-    lastPerpT: number;
-    fundingRows: number;
-  }> = [];
-
+  const loaded: LoadedSymbol[] = [];
   for (const symbol of cfg.symbols) {
     const symData = loadSymbolData(datasetDir, symbol, cfg.interval, { allowLockbox: false });
     const perpRows = loadPerp(datasetDir, symbol, cfg.interval, 'klines').rows;
     const fundingRows = loadFunding(fundingDir, symbol).rows;
-
-    const hasPerpInSpan = perpRows.some(
-      (r) => Number.isFinite(r.o) && r.o > 0 && r.t >= cfg.span.startMs && r.t <= cfg.span.endMs
-    );
-    if (!hasPerpInSpan) {
-      throw new Error(`Sanity check failed for ${symbol}: no perp open inside the span`);
-    }
-
-    const hasFundingInSpan = fundingRows.some(
-      (r) => Number.isFinite(r.rate) && r.t >= cfg.span.startMs && r.t <= cfg.span.endMs
-    );
-    if (!hasFundingInSpan) {
-      throw new Error(`Sanity check failed for ${symbol}: no funding row inside the span`);
-    }
-
-    const p1aColName = cfg.policies['P1-A'].column;
-    const p1aColIdx = symData.matrix.names.indexOf(p1aColName);
-    if (p1aColIdx === -1) {
-      throw new Error(`Missing score column ${p1aColName} for ${symbol}`);
-    }
-    const p1aScores = symData.matrix.values[p1aColIdx];
-
-    const controlColName = cfg.policies.CONTROL.column;
-    const controlColIdx = symData.matrix.names.indexOf(controlColName);
-    if (controlColIdx === -1) {
-      throw new Error(`Missing score column ${controlColName} for ${symbol}`);
-    }
-    const controlScores = symData.matrix.values[controlColIdx];
-
-    const minBars = cfg.policies['P1-A'].params.minBars;
-    let finiteP1aBeforeSpan = 0;
-    for (let i = 0; i < symData.matrix.timestamps.length; i++) {
-      if (symData.matrix.timestamps[i] < cfg.span.startMs) {
-        if (Number.isFinite(p1aScores[i])) {
-          finiteP1aBeforeSpan++;
-        }
-      }
-    }
-    if (finiteP1aBeforeSpan < minBars) {
-      throw new Error(
-        `Sanity check failed for ${symbol}: fewer than ${minBars} finite P1-A scores before span (found ${finiteP1aBeforeSpan})`
-      );
-    }
-
-    const p1aCoin = buildCoinSeries({
+    loaded.push({
       symbol,
+      names: symData.matrix.names,
+      values: symData.matrix.values,
       timestamps: symData.matrix.timestamps,
-      score: p1aScores,
       perp: perpRows,
       funding: fundingRows,
-    });
-    const controlCoin = buildCoinSeries({
-      symbol,
-      timestamps: symData.matrix.timestamps,
-      score: controlScores,
-      perp: perpRows,
-      funding: fundingRows,
-    });
-
-    series['P1-A'].push(p1aCoin);
-    series.CONTROL.push(controlCoin);
-
-    coverage.push({
-      symbol,
-      scoreBars: symData.matrix.timestamps.length,
-      firstScoreT: symData.matrix.timestamps[0] ?? NaN,
-      lastScoreT: symData.matrix.timestamps[symData.matrix.timestamps.length - 1] ?? NaN,
-      perpBars: perpRows.length,
-      firstPerpT: perpRows[0]?.t ?? NaN,
-      lastPerpT: perpRows[perpRows.length - 1]?.t ?? NaN,
-      fundingRows: fundingRows.length,
     });
   }
 
+  const { series, coverage } = assembleSeries(loaded, cfg);
   const pilotReport = runPilot(series, cfg);
 
   const outputData = {
     lockId: cfg.id,
     commit,
     generatedAt: new Date().toISOString(),
+    sourceHashes: sourceHashes(),
     datasetHash: datasetManifest.datasetHash,
     fundingHash: fundingManifest.datasetHash,
     lockboxApplied: true,
@@ -689,12 +978,17 @@ export async function main(
   console.log(
     `Decision: clauseA=${pilotReport.decision.clauseA}, clauseB=${pilotReport.decision.clauseB}, promote=${pilotReport.decision.promote}`
   );
-  if (pilotReport.power.defined) {
-    console.log(
-      `Power statement: measuredMean=${(pilotReport.power.measuredMean * 10000).toFixed(2)} bps, daysFor80=${pilotReport.power.daysFor80 ?? 'not reached'}`
-    );
-  } else {
-    console.log('Power statement: not defined (mean not > 0)');
+
+  for (const p of pilotReport.power) {
+    if (p.defined) {
+      const meanBps = (p.measuredMean * 10000).toFixed(2);
+      const levelsStr = p.levels
+        .map((l) => `alpha ${l.alpha}: daysFor80=${l.daysFor80 ?? 'not reached'}`)
+        .join(', ');
+      console.log(`[power ${p.view}] mean: ${meanBps} bps, ${levelsStr}`);
+    } else {
+      console.log(`[power ${p.view}] not defined (mean not > 0)`);
+    }
   }
 
   return 0;

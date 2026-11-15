@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { describe, expect, it, vi } from 'vitest';
+import { createHash } from 'crypto';
 import { readFileSync } from 'fs';
 import { join } from 'path';
 import { SIGNAL_SYMBOLS } from '@/lib/signals/signal-symbols';
@@ -7,16 +8,22 @@ import { BAR_MS, DAY_MS, type CoinSeries, type DailyRow } from './call-sim';
 import {
   PILOT_P1_LOCK,
   VIEW_IDS,
+  assertFilesListed,
+  assembleSeries,
   bootstrapPath,
   buildCoinSeries,
   decide,
   main,
   parseArgs,
   powerStatement,
+  requiredDatasetFiles,
+  requiredFundingFiles,
   runPilot,
   runView,
   sliceDaily,
+  sourceHashes,
   viewParams,
+  type LoadedSymbol,
   type PilotConfig,
 } from './pilot-p1';
 
@@ -49,7 +56,20 @@ describe('PILOT_P1_LOCK specification', () => {
   it('matches required lock values and structure', () => {
     expect(PILOT_P1_LOCK.id).toBe('pilot-p1');
     expect(PILOT_P1_LOCK.signature).toBeNull();
-    expect(PILOT_P1_LOCK.symbols).toEqual(SIGNAL_SYMBOLS);
+    const LITERAL_SYMBOLS = [
+      'BTCUSDT',
+      'ETHUSDT',
+      'BNBUSDT',
+      'SOLUSDT',
+      'XRPUSDT',
+      'ADAUSDT',
+      'DOGEUSDT',
+      'AVAXUSDT',
+      'DOTUSDT',
+      'LINKUSDT',
+    ];
+    expect(PILOT_P1_LOCK.symbols).toEqual(LITERAL_SYMBOLS);
+    expect(PILOT_P1_LOCK.symbols).toEqual([...SIGNAL_SYMBOLS]);
     expect(PILOT_P1_LOCK.symbols.length).toBe(10);
     expect(PILOT_P1_LOCK.interval).toBe('4h');
     expect(PILOT_P1_LOCK.datasetHashPrefix).toBe('e84cd66dbe01');
@@ -84,14 +104,38 @@ describe('PILOT_P1_LOCK specification', () => {
     expect(PILOT_P1_LOCK.hedgeSymbol).toBe('BTCUSDT');
     expect(PILOT_P1_LOCK.stats).toEqual({ meanBlockDays: 10, resamples: 4000, seed: 20261115 });
     expect(PILOT_P1_LOCK.power).toEqual({
+      views: ['stressed', 'base'],
+      levels: [
+        { alpha: 0.05, rejectAboveT: 1.645 },
+        { alpha: 0.0025, rejectAboveT: 2.807 },
+      ],
       gridDays: [180, 365, 730, 1095, 1460, 1825, 2555, 3650],
       paths: 1000,
       meanBlockDays: 10,
       hacLag: 5,
-      rejectAboveT: 1.645,
       targetShare: 0.8,
       seed: 20261115,
     });
+    expect(PILOT_P1_LOCK.checks).toEqual({
+      perpBarsInSpan: {
+        BTCUSDT: 9852,
+        ETHUSDT: 9852,
+        BNBUSDT: 9852,
+        SOLUSDT: 9822,
+        XRPUSDT: 9822,
+        ADAUSDT: 9852,
+        DOGEUSDT: 9852,
+        AVAXUSDT: 9852,
+        DOTUSDT: 9852,
+        LINKUSDT: 9852,
+      },
+      minFundingRowsInSpan: 4926,
+      maxFundingGapMs: 28_800_000,
+    });
+    const perpSum = Object.values(PILOT_P1_LOCK.checks.perpBarsInSpan).reduce((s, v) => s + v, 0);
+    expect(perpSum).toBe(98460);
+    expect((PILOT_P1_LOCK.span.endMs - PILOT_P1_LOCK.span.startMs) / BAR_MS).toBe(9852);
+
     expect(PILOT_P1_LOCK.prediction.p1aFailsDecisionRule).toBe(0.65);
     expect(PILOT_P1_LOCK.ledgerBefore).toBe(4512);
     expect(PILOT_P1_LOCK.ledgerAfter).toBe(4514);
@@ -470,18 +514,15 @@ describe('powerStatement', () => {
   it('is not defined for empty series, all zeros, and negative-mean series', () => {
     const rEmpty = powerStatement([]);
     expect(rEmpty.defined).toBe(false);
-    expect(rEmpty.rows).toEqual([]);
-    expect(rEmpty.daysFor80).toBeNull();
+    expect(rEmpty.levels).toEqual([]);
 
     const rZeros = powerStatement([0, 0, 0, 0, 0]);
     expect(rZeros.defined).toBe(false);
-    expect(rZeros.rows).toEqual([]);
-    expect(rZeros.daysFor80).toBeNull();
+    expect(rZeros.levels).toEqual([]);
 
     const rNeg = powerStatement([-0.01, -0.02, -0.005]);
     expect(rNeg.defined).toBe(false);
-    expect(rNeg.rows).toEqual([]);
-    expect(rNeg.daysFor80).toBeNull();
+    expect(rNeg.levels).toEqual([]);
   });
 
   it('rejects with share 1 when mean is strong, and daysFor80 is null when mean is weak noise', () => {
@@ -501,8 +542,11 @@ describe('powerStatement', () => {
       paths: 100,
     });
     expect(resStrong.defined).toBe(true);
-    expect(resStrong.rows[0].rejectShare).toBe(1);
-    expect(resStrong.daysFor80).toBe(30);
+    expect(resStrong.levels).toHaveLength(2);
+    for (const lvl of resStrong.levels) {
+      expect(lvl.rows[0].rejectShare).toBe(1);
+      expect(lvl.daysFor80).toBe(30);
+    }
 
     // 1,000 seeded values with mean 0.00001 and noise SD 0.02 and grid [30, 60]
     const rawWeak: number[] = [];
@@ -520,15 +564,49 @@ describe('powerStatement', () => {
       paths: 100,
     });
     expect(resWeak.defined).toBe(true);
-    expect(resWeak.daysFor80).toBeNull();
-    for (const row of resWeak.rows) {
-      expect(row.rejectShare).toBeLessThan(0.5);
+    expect(resWeak.levels).toHaveLength(2);
+    for (const lvl of resWeak.levels) {
+      expect(lvl.daysFor80).toBeNull();
+      for (const row of lvl.rows) {
+        expect(row.rejectShare).toBeLessThan(0.5);
+      }
+    }
+  });
+
+  it('rejectShare of 0.0025 level is at most that of 0.05 level, and deterministic', () => {
+    // seeded series with mean 0.0005 and noise SD 0.005, grid [30, 60, 120], 200 paths
+    const raw: number[] = [];
+    let state = 777;
+    for (let i = 0; i < 1000; i++) {
+      state = (state * 1664525 + 1013904223) % 4294967296;
+      raw.push((state / 4294967296 - 0.5) * 0.005 * Math.sqrt(12));
+    }
+    const noiseMean = raw.reduce((s, v) => s + v, 0) / raw.length;
+    const rets = raw.map((n) => 0.0005 + (n - noiseMean));
+
+    const res1 = powerStatement(rets, {
+      ...PILOT_P1_LOCK.power,
+      gridDays: [30, 60, 120],
+      paths: 200,
+    });
+    expect(res1.defined).toBe(true);
+    expect(res1.levels).toHaveLength(2);
+    const lvl05 = res1.levels.find((l) => l.alpha === 0.05)!;
+    const lvl0025 = res1.levels.find((l) => l.alpha === 0.0025)!;
+    expect(lvl05).toBeDefined();
+    expect(lvl0025).toBeDefined();
+
+    for (let i = 0; i < lvl05.rows.length; i++) {
+      expect(lvl0025.rows[i].rejectShare).toBeLessThanOrEqual(lvl05.rows[i].rejectShare);
     }
 
-    // Identical output on same input twice
-    const run1 = powerStatement(strongRets, { ...PILOT_P1_LOCK.power, gridDays: [30, 60], paths: 50 });
-    const run2 = powerStatement(strongRets, { ...PILOT_P1_LOCK.power, gridDays: [30, 60], paths: 50 });
-    expect(run1).toEqual(run2);
+    // Same input twice gives identical output
+    const res2 = powerStatement(rets, {
+      ...PILOT_P1_LOCK.power,
+      gridDays: [30, 60, 120],
+      paths: 200,
+    });
+    expect(res1).toEqual(res2);
   });
 });
 
@@ -585,7 +663,220 @@ describe('runPilot', () => {
     const p1aHedgedStressed = rep1.policies['P1-A'].views.find((v) => v.view === 'hedgedStressed')!;
     expect(rep1.decision.hedgedStressedMean).toBe(p1aHedgedStressed.full.mean);
 
+    // power assertions:
+    expect(rep1.power.map((p) => p.view)).toEqual(testCfg.power.views);
+    const stressedPower = rep1.power.find((p) => p.view === 'stressed')!;
+    const p1aStressedView = rep1.policies['P1-A'].views[1];
+    expect(p1aStressedView.view).toBe('stressed');
+    expect(Math.abs(stressedPower.measuredMean - p1aStressedView.full.mean)).toBeLessThanOrEqual(1e-12);
+
     expect(rep1).toEqual(rep2);
+  });
+});
+
+describe('requiredDatasetFiles, requiredFundingFiles, assertFilesListed', () => {
+  it('lists expected required files and asserts presence correctly', () => {
+    const datasetFiles = requiredDatasetFiles();
+    expect(datasetFiles).toHaveLength(50);
+    expect(datasetFiles[0]).toBe('candles/BTCUSDT/4h.jsonl.gz');
+    expect(datasetFiles).toContain('snapshots/LINKUSDT/1h.jsonl.gz');
+
+    const fundingFiles = requiredFundingFiles();
+    expect(fundingFiles).toHaveLength(10);
+
+    expect(() => assertFilesListed(datasetFiles, datasetFiles, 'dataset')).not.toThrow();
+
+    const missingA = 'candles/BTCUSDT/4h.jsonl.gz';
+    const missingB = 'perp/ETHUSDT/4h.jsonl.gz';
+    const partial = datasetFiles.filter((f) => f !== missingA && f !== missingB);
+    expect(() => assertFilesListed(datasetFiles, partial, 'dataset')).toThrowError(
+      new RegExp(`(${missingA}.*${missingB}|${missingB}.*${missingA})`)
+    );
+  });
+});
+
+describe('assembleSeries', () => {
+  const startMs = Date.UTC(2022, 0, 1);
+  const span = { startMs, endMs: startMs + 10 * DAY_MS };
+  const syntheticCfg: PilotConfig = {
+    ...PILOT_P1_LOCK,
+    span,
+    symbols: ['BTCUSDT', 'ETHUSDT'],
+    policies: {
+      'P1-A': {
+        column: 'cat.trend',
+        params: { ...PILOT_P1_LOCK.policies['P1-A'].params, lookbackBars: 60, minBars: 30 },
+      },
+      CONTROL: {
+        column: 'composite',
+        params: { ...PILOT_P1_LOCK.policies.CONTROL.params, lookbackBars: 60, minBars: 30 },
+      },
+    },
+    checks: {
+      perpBarsInSpan: { BTCUSDT: 60, ETHUSDT: 60 },
+      minFundingRowsInSpan: 30,
+      maxFundingGapMs: 28_800_000,
+    },
+  };
+
+  function buildValidLoadedSymbol(symbol: string): LoadedSymbol {
+    // 70 bars before span + 60 bars in span = 130 bars total
+    const timestamps: number[] = [];
+    const catTrend: number[] = [];
+    const composite: number[] = [];
+    for (let i = -70; i < 60; i++) {
+      const t = startMs + i * BAR_MS;
+      timestamps.push(t);
+      catTrend.push(1.5);
+      composite.push(2.5);
+    }
+
+    // perp rows for every span bar
+    const perp: Array<{ t: number; o: number }> = [];
+    for (let i = 0; i < 60; i++) {
+      perp.push({ t: startMs + i * BAR_MS, o: 100 });
+    }
+
+    // funding row every 8 hours across span (10 days * 3 = 30 settlements)
+    const funding: Array<{ t: number; rate: number }> = [];
+    for (let i = 0; i < 30; i++) {
+      funding.push({ t: startMs + i * 8 * 3600_000, rate: 0.0001 });
+    }
+
+    return {
+      symbol,
+      names: ['composite', 'cat.trend'],
+      values: [composite, catTrend],
+      timestamps,
+      perp,
+      funding,
+    };
+  }
+
+  it('assembles valid loaded symbols into series and coverage', () => {
+    const loaded = [buildValidLoadedSymbol('BTCUSDT'), buildValidLoadedSymbol('ETHUSDT')];
+    const res = assembleSeries(loaded, syntheticCfg);
+
+    expect(res.series['P1-A']).toHaveLength(2);
+    expect(res.series.CONTROL).toHaveLength(2);
+
+    expect(res.series['P1-A'][0].score).toEqual(loaded[0].values[1]);
+    expect(res.series.CONTROL[0].score).toEqual(loaded[0].values[0]);
+
+    expect(res.coverage).toHaveLength(2);
+    expect(res.coverage[0].perpBarsInSpan).toBe(60);
+    expect(res.coverage[0].fundingRowsInSpan).toBe(30);
+    expect(res.coverage[1].perpBarsInSpan).toBe(60);
+    expect(res.coverage[1].fundingRowsInSpan).toBe(30);
+  });
+
+  it('throws an error naming the symbol when symbols are in the wrong order', () => {
+    const loaded = [buildValidLoadedSymbol('ETHUSDT'), buildValidLoadedSymbol('BTCUSDT')];
+    expect(() => assembleSeries(loaded, syntheticCfg)).toThrow(/ETHUSDT|BTCUSDT/);
+  });
+
+  it('throws an error naming the symbol when missing cat.trend column', () => {
+    const btc = buildValidLoadedSymbol('BTCUSDT');
+    btc.names = ['composite'];
+    btc.values = [btc.values[0]];
+    const loaded = [btc, buildValidLoadedSymbol('ETHUSDT')];
+    expect(() => assembleSeries(loaded, syntheticCfg)).toThrow(/BTCUSDT/);
+  });
+
+  it('throws an error naming the symbol when one perp bar is removed', () => {
+    const btc = buildValidLoadedSymbol('BTCUSDT');
+    btc.perp = btc.perp.slice(1);
+    const loaded = [btc, buildValidLoadedSymbol('ETHUSDT')];
+    expect(() => assembleSeries(loaded, syntheticCfg)).toThrow(/BTCUSDT/);
+  });
+
+  it('throws an error naming the symbol when one perp t is moved off grid', () => {
+    const btc = buildValidLoadedSymbol('BTCUSDT');
+    btc.perp = [{ t: btc.perp[0].t + 1000, o: btc.perp[0].o }, ...btc.perp.slice(1)];
+    const loaded = [btc, buildValidLoadedSymbol('ETHUSDT')];
+    expect(() => assembleSeries(loaded, syntheticCfg)).toThrow(/BTCUSDT/);
+  });
+
+  it('throws an error naming the symbol when a symbol is absent from perpBarsInSpan', () => {
+    const customCfg = {
+      ...syntheticCfg,
+      checks: {
+        ...syntheticCfg.checks,
+        perpBarsInSpan: { BTCUSDT: 60 },
+      },
+    };
+    const loaded = [buildValidLoadedSymbol('BTCUSDT'), buildValidLoadedSymbol('ETHUSDT')];
+    expect(() => assembleSeries(loaded, customCfg)).toThrow(/ETHUSDT/);
+  });
+
+  it('throws an error naming the symbol when funding has 29 rows', () => {
+    const btc = buildValidLoadedSymbol('BTCUSDT');
+    btc.funding = btc.funding.slice(1);
+    const loaded = [btc, buildValidLoadedSymbol('ETHUSDT')];
+    expect(() => assembleSeries(loaded, syntheticCfg)).toThrow(/BTCUSDT/);
+  });
+
+  it('throws an error naming the symbol when funding has a 16 hour hole', () => {
+    const btc = buildValidLoadedSymbol('BTCUSDT');
+    // Remove the 5th settlement (at 32h), creating gap from 24h to 40h (16h gap)
+    btc.funding = [btc.funding[0], btc.funding[1], btc.funding[2], btc.funding[3], ...btc.funding.slice(5)];
+    const loaded = [btc, buildValidLoadedSymbol('ETHUSDT')];
+    expect(() => assembleSeries(loaded, syntheticCfg)).toThrow(/BTCUSDT/);
+  });
+
+  it('throws an error naming the symbol when funding starts 12 hours after span start', () => {
+    const btc = buildValidLoadedSymbol('BTCUSDT');
+    btc.funding = btc.funding.map((f) => ({ ...f, t: f.t + 12 * 3600_000 }));
+    const loaded = [btc, buildValidLoadedSymbol('ETHUSDT')];
+    expect(() => assembleSeries(loaded, syntheticCfg)).toThrow(/BTCUSDT/);
+  });
+
+  it('throws an error naming the symbol when one spot timestamp is removed inside the span', () => {
+    const btc = buildValidLoadedSymbol('BTCUSDT');
+    const removeIdx = btc.timestamps.indexOf(startMs);
+    btc.timestamps = btc.timestamps.filter((_, idx) => idx !== removeIdx);
+    btc.values = [
+      (btc.values[0] as number[]).filter((_, idx) => idx !== removeIdx),
+      (btc.values[1] as number[]).filter((_, idx) => idx !== removeIdx),
+    ];
+    const loaded = [btc, buildValidLoadedSymbol('ETHUSDT')];
+    expect(() => assembleSeries(loaded, syntheticCfg)).toThrow(/BTCUSDT/);
+  });
+
+  it('throws an error naming the symbol when one spot timestamp is removed in lookback before span', () => {
+    const btc = buildValidLoadedSymbol('BTCUSDT');
+    const removeIdx = btc.timestamps.indexOf(startMs - 10 * BAR_MS);
+    btc.timestamps = btc.timestamps.filter((_, idx) => idx !== removeIdx);
+    btc.values = [
+      (btc.values[0] as number[]).filter((_, idx) => idx !== removeIdx),
+      (btc.values[1] as number[]).filter((_, idx) => idx !== removeIdx),
+    ];
+    const loaded = [btc, buildValidLoadedSymbol('ETHUSDT')];
+    expect(() => assembleSeries(loaded, syntheticCfg)).toThrow(/BTCUSDT/);
+  });
+
+  it('throws an error naming the symbol when scores are all NaN before the span', () => {
+    const btc = buildValidLoadedSymbol('BTCUSDT');
+    const catTrendNaN = (btc.values[1] as number[]).map((val, idx) =>
+      btc.timestamps[idx] < startMs ? NaN : val
+    );
+    btc.values = [btc.values[0], catTrendNaN];
+    const loaded = [btc, buildValidLoadedSymbol('ETHUSDT')];
+    expect(() => assembleSeries(loaded, syntheticCfg)).toThrow(/BTCUSDT/);
+  });
+});
+
+describe('sourceHashes', () => {
+  it('returns 64-character lowercase hex sha256 for pilot-p1.ts and call-sim.ts', () => {
+    const hashes = sourceHashes();
+    expect(Object.keys(hashes).sort()).toEqual(['call-sim.ts', 'pilot-p1.ts']);
+    expect(hashes['pilot-p1.ts']).toMatch(/^[0-9a-f]{64}$/);
+    expect(hashes['call-sim.ts']).toMatch(/^[0-9a-f]{64}$/);
+
+    const expectedSha = createHash('sha256')
+      .update(readFileSync(join(__dirname, 'pilot-p1.ts')))
+      .digest('hex');
+    expect(hashes['pilot-p1.ts']).toBe(expectedSha);
   });
 });
 
@@ -655,7 +946,7 @@ describe('main execution and guards', () => {
         ['--dataset-dir', '/nonexistent', '--funding-dir', '/nonexistent', '--out', '/nonexistent/x.json', '--commit', 'abc'],
         { ...PILOT_P1_LOCK, signature: { by: 'owner', date: '2026-11-15' } }
       )
-    ).rejects.toThrow();
+    ).rejects.toThrow(/manifest/i);
   });
 
   it('source guard: ensures forbidden strings are absent and draft status is present', () => {
