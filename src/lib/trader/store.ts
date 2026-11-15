@@ -167,13 +167,12 @@ const STATE_NUMBER_KEYS = [
   'flattenRequestedAt',
   'flattenHandledAt',
   'lastEvaluatedBarT',
-  'heartbeatAt',
-  'engineVersion',
 ] as const;
 
 /**
  * Throws unless patch holds only known state fields of the right type. The key of the single row can
  * never be patched: a renamed row would read back as the default state, which is not killed.
+ * The heartbeat, the engine version and the lease are written only by the lease functions.
  */
 function assertStatePatch(patch: unknown): void {
   if (patch === null || typeof patch !== 'object' || Array.isArray(patch)) {
@@ -826,6 +825,26 @@ export async function renewEngineLease(q: { owner: string; now: number; engineVe
   const res = await TraderState.updateOne(
     { key: TRADER_STATE_KEY, leaseOwner: q.owner },
     { $set: { heartbeatAt: q.now, leaseAt: q.now, engineVersion: q.engineVersion } }
+  );
+  return res.matchedCount === 1;
+}
+
+/**
+ * Gives the lease back on a clean stop: clears leaseOwner, leaseAt and heartbeatAt in ONE conditional
+ * write, only while owner still holds the lease, so the next engine can start at once. False when owner
+ * does not hold it (nothing is written, no row is created).
+ */
+export async function releaseEngineLease(q: { owner: string }): Promise<boolean> {
+  if (typeof q?.owner !== 'string') {
+    throw new TypeError(`owner must be a string matching ENGINE_LEASE_OWNER_REGEX, got ${formatValueType(q?.owner)}`);
+  }
+  if (!ENGINE_LEASE_OWNER_REGEX.test(q.owner)) {
+    throw new RangeError(`owner must match /^[A-Za-z0-9-]{8,64}$/, got ${formatValueType(q.owner)}`);
+  }
+
+  const res = await TraderState.updateOne(
+    { key: TRADER_STATE_KEY, leaseOwner: q.owner },
+    { $set: { leaseOwner: null, leaseAt: null, heartbeatAt: null } }
   );
   return res.matchedCount === 1;
 }

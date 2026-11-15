@@ -152,7 +152,7 @@ export const DEFAULT_ENGINE_STATE: TraderEngineState = {
 };
 
 /** What a caller may patch. The row key and the lease can never be patched. */
-export type TraderStatePatch = Partial<Omit<TraderEngineState, 'key' | 'leaseOwner' | 'leaseAt'>>;
+export type TraderStatePatch = Partial<Omit<TraderEngineState, 'key' | 'leaseOwner' | 'leaseAt' | 'heartbeatAt' | 'engineVersion'>>;
 
 /** One row per book: what the paper account started with and the day fields of the daily loss stop. */
 export interface TraderAccountRecord {

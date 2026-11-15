@@ -290,6 +290,51 @@ function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
 }
 
+/** A fresh id for this process's lease. Two processes never share one. */
+export function newEngineInstanceId(): string {
+  return randomUUID();
+}
+
+/**
+ * The loop's error callback. The first EngineLeaseLostError logs 'lease-lost' and calls onLeaseLost
+ * once. After that nothing is logged and nothing is called. Any other error before that logs 'tick-error'.
+ */
+export function createTickErrorHandler(opts: {
+  log: (event: string, data?: Record<string, unknown>) => void;
+  onLeaseLost: () => void;
+}): (err: unknown) => void {
+  let leaseLostHandled = false;
+  return (err: unknown) => {
+    if (err instanceof EngineLeaseLostError) {
+      if (!leaseLostHandled) {
+        leaseLostHandled = true;
+        opts.log('lease-lost');
+        opts.onLeaseLost();
+      }
+      return;
+    }
+    if (leaseLostHandled) {
+      return;
+    }
+    opts.log('tick-error', { error: errorMessage(err) });
+  };
+}
+
+/** Gives the lease back during shutdown, so the next engine can start at once. Never throws. */
+export async function releaseOnStop(
+  engine: { release: () => Promise<boolean> },
+  opts: { log: (event: string, data?: Record<string, unknown>) => void; timeoutMs: number }
+): Promise<void> {
+  try {
+    const released = await withTimeout(engine.release(), opts.timeoutMs, 'lease release');
+    if (released) {
+      opts.log('lease-released');
+    }
+  } catch (err) {
+    opts.log('lease-release-error', { error: errorMessage(err) });
+  }
+}
+
 export async function main(): Promise<number> {
   const env = readTraderEnv();
   // This process only READS the production collections whose models it imports. Without this,
@@ -330,6 +375,8 @@ export async function main(): Promise<number> {
       }
       if (engineRef) {
         await engineRef.idle();
+        // After a lost lease release() answers false by itself and writes nothing.
+        await releaseOnStop(engineRef, { log, timeoutMs: 5_000 });
         engineRef = null;
       }
       if (feedRef) {
@@ -433,7 +480,7 @@ export async function main(): Promise<number> {
           },
           filters: () => currentFilters,
           newId: () => randomUUID(),
-          instanceId: randomUUID(),
+          instanceId: newEngineInstanceId(),
           sleep: (ms: number) => new Promise<void>((res) => setTimeout(res, ms)),
           log,
         };
@@ -455,32 +502,31 @@ export async function main(): Promise<number> {
         }
 
         let leaseLostHandled = false;
-        const onError = (err: unknown) => {
-          if (err instanceof EngineLeaseLostError) {
-            if (!leaseLostHandled) {
-              leaseLostHandled = true;
-              log('lease-lost');
-              cleanup().then(
-                () => {
-                  removeListeners();
-                  resolve(1);
-                },
-                (cleanErr) => {
-                  log('stop-error', { error: errorMessage(cleanErr) });
-                  removeListeners();
-                  resolve(1);
-                }
-              );
+        const onLeaseLost = () => {
+          if (leaseLostHandled) return;
+          leaseLostHandled = true;
+          // A pass that never settles must not hold a process that may no longer trade.
+          const watchdog = setTimeout(() => {
+            console.error(JSON.stringify({ event: 'forced-exit', reason: 'lease-lost' }));
+            process.exit(1);
+          }, 30_000);
+          watchdog.unref?.();
+          cleanup().then(
+            () => {
+              clearTimeout(watchdog);
+              removeListeners();
+              resolve(1);
+            },
+            (cleanErr) => {
+              clearTimeout(watchdog);
+              log('stop-error', { error: errorMessage(cleanErr) });
+              removeListeners();
+              resolve(1);
             }
-            return;
-          }
-
-          if (leaseLostHandled) {
-            return;
-          }
-
-          log('tick-error', { error: errorMessage(err) });
+          );
         };
+
+        const onError = createTickErrorHandler({ log, onLeaseLost });
 
         let lastStatusAt = 0;
         const loop = startLoop(

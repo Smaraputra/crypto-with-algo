@@ -144,6 +144,16 @@ class FakeEngineStore implements EngineStore {
     return true;
   }
 
+  async releaseEngineLease(args: { owner: string }): Promise<boolean> {
+    this.checkFailure('releaseEngineLease', args);
+    if (this.state.leaseOwner === args.owner) {
+      this.state.leaseOwner = null;
+      this.state.leaseAt = null;
+      return true;
+    }
+    return false;
+  }
+
   async getEngineState(): Promise<TraderEngineState> {
     this.checkFailure('getEngineState');
     if (this.throwOnGetEngineState) {
@@ -168,8 +178,6 @@ class FakeEngineStore implements EngineStore {
       'flattenRequestedAt',
       'flattenHandledAt',
       'lastEvaluatedBarT',
-      'heartbeatAt',
-      'engineVersion',
     ]);
 
     const booleanKeys = ['paused', 'killed'];
@@ -179,8 +187,6 @@ class FakeEngineStore implements EngineStore {
       'flattenRequestedAt',
       'flattenHandledAt',
       'lastEvaluatedBarT',
-      'heartbeatAt',
-      'engineVersion',
     ];
 
     const record = patch as Record<string, unknown>;
@@ -2500,6 +2506,11 @@ describe('TraderEngine', () => {
       const tickNow = T + 100_000;
       await expect(engine.tick(tickNow)).rejects.toThrow(EngineLeaseLostError);
 
+      const leaseLostLog = setup.logs.find((l) => l.data.event === 'lease_lost');
+      expect(leaseLostLog).toBeDefined();
+      expect(leaseLostLog?.data.reason).toBe('owner_changed');
+      expect(leaseLostLog?.data.leaseOwner).toBe('engine-other-0002');
+
       expect(placeSpy).not.toHaveBeenCalled();
       expect(quoteSpy).not.toHaveBeenCalled();
       expect(setup.scoreBarsCalls.length).toBe(0);
@@ -2568,8 +2579,13 @@ describe('TraderEngine', () => {
       const tickNow = T + setup.config.heartbeatEveryMs;
       await expect(engine.tick(tickNow)).rejects.toThrow(EngineLeaseLostError);
 
+      const getEngineStateCallsBefore = setup.store.callHistory.filter((c) => c.method === 'getEngineState').length;
+
       // Next tick also rejects
       await expect(engine.tick(tickNow + 1000)).rejects.toThrow(EngineLeaseLostError);
+
+      const getEngineStateCallsAfter = setup.store.callHistory.filter((c) => c.method === 'getEngineState').length;
+      expect(getEngineStateCallsAfter).toBe(getEngineStateCallsBefore);
     });
 
     it('10. Constructor validations for leaseStaleMs and instanceId', () => {
@@ -2586,6 +2602,137 @@ describe('TraderEngine', () => {
       expect(() => new TraderEngine(setup.config, { ...setup.deps, instanceId: '' })).toThrow(RangeError);
       expect(() => new TraderEngine(setup.config, { ...setup.deps, instanceId: 'short' })).toThrow(RangeError);
       expect(() => new TraderEngine(setup.config, { ...setup.deps, instanceId: 'has space in it' })).toThrow(RangeError);
+    });
+
+    it('11. Foreign heartbeat mismatch rejects with EngineLeaseLostError and logs reason foreign_heartbeat', async () => {
+      const setup = makeTestSetup();
+      const engine = new TraderEngine(setup.config, setup.deps);
+      await engine.start(T);
+
+      // Mutate heartbeatAt in store to simulate foreign heartbeat write
+      setup.store.state.heartbeatAt = T + 500;
+
+      const placeSpy = vi.spyOn(setup.broker, 'place');
+      const quoteSpy = vi.spyOn(setup.deps, 'quote');
+
+      await expect(engine.tick(T + 1000)).rejects.toThrow(EngineLeaseLostError);
+
+      const leaseLostLog = setup.logs.find(
+        (l) => l.data.event === 'lease_lost' && l.data.reason === 'foreign_heartbeat'
+      );
+      expect(leaseLostLog).toBeDefined();
+      expect(leaseLostLog?.data.heartbeatAt).toBe(T + 500);
+      expect(leaseLostLog?.data.expected).toBe(T);
+
+      expect(placeSpy).not.toHaveBeenCalled();
+      expect(quoteSpy).not.toHaveBeenCalled();
+      expect(setup.scoreBarsCalls.length).toBe(0);
+      expect(setup.fetchFundingCalls.length).toBe(0);
+    });
+
+    it('12. Lease renewal runs before money steps; refused renewal aborts before any position close', async () => {
+      const setup = makeTestSetup();
+      const engine = new TraderEngine(setup.config, setup.deps);
+      await engine.start(T);
+
+      // Position that would exit at T + heartbeatEveryMs if money steps ran
+      const stopTime = T + setup.config.heartbeatEveryMs;
+      setup.store.positions.push({
+        positionId: 'pos-renewal-first',
+        book: 'control',
+        engineVersion: 1,
+        ruleId: 'control-v8-perp-4h',
+        symbol: 'BTCUSDT',
+        side: 'long',
+        qty: 1,
+        entryPrice: 100,
+        entryT: T,
+        leverage: 1,
+        liquidationPrice: null,
+        exitPlan: { timeStopAt: stopTime, stopPrice: null },
+        status: 'open',
+        exitPrice: null,
+        exitT: null,
+        exitReason: null,
+        fees: 0.05,
+        funding: 0,
+        realisedPnl: null,
+      });
+
+      setup.quotesMap.set('BTCUSDT', { bid: 105, ask: 105.1, t: stopTime });
+      setup.store.renewEngineLease = async () => false;
+
+      const closePositionSpy = vi.spyOn(setup.store, 'closePosition');
+
+      await expect(engine.tick(stopTime)).rejects.toThrow(EngineLeaseLostError);
+
+      const renewalLog = setup.logs.find(
+        (l) => l.data.event === 'lease_lost' && l.data.reason === 'renewal_refused'
+      );
+      expect(renewalLog).toBeDefined();
+      expect(closePositionSpy).not.toHaveBeenCalled();
+    });
+
+    it('13. Throw in money step does not skip renewal on subsequent tick if lease was not lost', async () => {
+      const setup = makeTestSetup();
+      const engine = new TraderEngine(setup.config, setup.deps);
+      await engine.start(T);
+
+      // Simulate failure during money step on an earlier tick (e.g. listPositions throws)
+      setup.store.throwOnListPositionsBook = 'control';
+      await engine.tick(T + 1000);
+      expect(setup.logs.some((l) => l.data.event === 'book_step_error')).toBe(true);
+
+      // Clear the failure and tick at heartbeat interval
+      setup.store.clearFailures();
+      const tickNow = T + setup.config.heartbeatEveryMs;
+      const r2 = await engine.tick(tickNow);
+
+      expect(r2).toBeDefined();
+      const renewCalls = setup.store.callHistory.filter((c) => c.method === 'renewEngineLease');
+      expect(renewCalls.length).toBe(1);
+      expect(renewCalls[0].args).toEqual({
+        owner: setup.deps.instanceId,
+        now: tickNow,
+        engineVersion: setup.config.engineVersion,
+      });
+    });
+
+    it('14. release() lifecycle: returns false before start, true after start, false on second call or after lease lost', async () => {
+      const setup = makeTestSetup();
+      const engine = new TraderEngine(setup.config, setup.deps);
+
+      // Before start: returns false, releaseEngineLease not called
+      const beforeStart = await engine.release();
+      expect(beforeStart).toBe(false);
+      expect(setup.store.callHistory.some((c) => c.method === 'releaseEngineLease')).toBe(false);
+
+      // Start engine
+      await engine.start(T);
+
+      // Successful release
+      const afterStart = await engine.release();
+      expect(afterStart).toBe(true);
+      expect(setup.store.state.leaseOwner).toBeNull();
+      expect(setup.store.state.leaseAt).toBeNull();
+
+      // Subsequent release returns false (started was set to false)
+      const secondRelease = await engine.release();
+      expect(secondRelease).toBe(false);
+
+      // Engine with lost lease: release returns false, releaseEngineLease not called
+      const setup2 = makeTestSetup();
+      const engine2 = new TraderEngine(setup2.config, setup2.deps);
+      await engine2.start(T);
+
+      // Lose lease via foreign takeover
+      setup2.store.state.leaseOwner = 'engine-other-9999';
+      await expect(engine2.tick(T + 1000)).rejects.toThrow(EngineLeaseLostError);
+
+      setup2.store.callHistory = [];
+      const lostRelease = await engine2.release();
+      expect(lostRelease).toBe(false);
+      expect(setup2.store.callHistory.some((c) => c.method === 'releaseEngineLease')).toBe(false);
     });
   });
 

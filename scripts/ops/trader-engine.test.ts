@@ -9,12 +9,15 @@ import {
   toMarkQuote,
   startLoop,
   startWithLease,
+  newEngineInstanceId,
+  createTickErrorHandler,
+  releaseOnStop,
 } from './trader-engine';
 import { CONTROL_RULE } from '@/lib/trader/rules';
 import { ENGINE_VERSION } from '@/lib/trader/version';
 import { SIGNAL_SYMBOLS } from '@/lib/signals/signal-symbols';
 import { PaperBroker } from '@/lib/trader/paper-broker';
-import { EngineLeaseHeldError, TraderEngine, type EngineDeps } from '@/lib/trader/engine';
+import { EngineLeaseHeldError, EngineLeaseLostError, TraderEngine, type EngineDeps } from '@/lib/trader/engine';
 import type { QuoteState } from '@/lib/tape-recorder/types';
 import { DEFAULT_BINANCE_WS_URL } from '@/lib/tape-recorder/binance-ws';
 
@@ -144,6 +147,7 @@ describe('traderEngineConfig and TRADER_BROKER_CONFIG', () => {
         patchEngineState: vi.fn(),
         acquireEngineLease: vi.fn(),
         renewEngineLease: vi.fn(),
+        releaseEngineLease: vi.fn(),
         listPositions: vi.fn(),
         listClosedPositions: vi.fn(),
         listOrders: vi.fn(),
@@ -550,6 +554,121 @@ describe('startWithLease and traderEngineConfig (Brief 16 Part D)', () => {
     ).rejects.toThrow('database connection exploded');
 
     expect(sleepCalled).toBe(false);
+  });
+});
+
+describe('newEngineInstanceId', () => {
+  it('returns a valid uuid string matching /^[A-Za-z0-9-]{8,64}$/', () => {
+    const id1 = newEngineInstanceId();
+    const id2 = newEngineInstanceId();
+    expect(id1).toMatch(/^[A-Za-z0-9-]{8,64}$/);
+    expect(id2).toMatch(/^[A-Za-z0-9-]{8,64}$/);
+    expect(id1).not.toBe(id2);
+  });
+});
+
+describe('createTickErrorHandler', () => {
+  it('logs tick-error and does not call onLeaseLost for non-lease errors', () => {
+    const logs: Array<{ event: string; data?: Record<string, unknown> }> = [];
+    const onLeaseLost = vi.fn();
+    const handler = createTickErrorHandler({
+      log: (event, data) => logs.push({ event, data }),
+      onLeaseLost,
+    });
+
+    handler(new Error('network glitch'));
+    expect(logs).toEqual([{ event: 'tick-error', data: { error: 'network glitch' } }]);
+    expect(onLeaseLost).not.toHaveBeenCalled();
+  });
+
+  it('handles EngineLeaseLostError: logs lease-lost and calls onLeaseLost once, ignores subsequent errors', () => {
+    const logs: Array<{ event: string; data?: Record<string, unknown> }> = [];
+    const onLeaseLost = vi.fn();
+    const handler = createTickErrorHandler({
+      log: (event, data) => logs.push({ event, data }),
+      onLeaseLost,
+    });
+
+    // First lease lost error
+    handler(new EngineLeaseLostError('lease gone'));
+    expect(logs).toEqual([{ event: 'lease-lost', data: undefined }]);
+    expect(onLeaseLost).toHaveBeenCalledTimes(1);
+
+    // Second lease lost error: ignored
+    handler(new EngineLeaseLostError('lease gone again'));
+    expect(logs).toHaveLength(1);
+    expect(onLeaseLost).toHaveBeenCalledTimes(1);
+
+    // Non-lease error after lease lost: ignored
+    handler(new Error('subsequent tick failure'));
+    expect(logs).toHaveLength(1);
+    expect(onLeaseLost).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('releaseOnStop', () => {
+  it('logs lease-released when release resolves true', async () => {
+    const logs: Array<{ event: string; data?: Record<string, unknown> }> = [];
+    const engine = {
+      release: vi.fn().mockResolvedValue(true),
+    };
+
+    await releaseOnStop(engine, {
+      log: (event, data) => logs.push({ event, data }),
+      timeoutMs: 1000,
+    });
+
+    expect(engine.release).toHaveBeenCalledTimes(1);
+    expect(logs).toEqual([{ event: 'lease-released', data: undefined }]);
+  });
+
+  it('does not log lease-released or release-error when release resolves false', async () => {
+    const logs: Array<{ event: string; data?: Record<string, unknown> }> = [];
+    const engine = {
+      release: vi.fn().mockResolvedValue(false),
+    };
+
+    await releaseOnStop(engine, {
+      log: (event, data) => logs.push({ event, data }),
+      timeoutMs: 1000,
+    });
+
+    expect(engine.release).toHaveBeenCalledTimes(1);
+    expect(logs).toHaveLength(0);
+  });
+
+  it('logs release-error when release rejects, does not throw', async () => {
+    const logs: Array<{ event: string; data?: Record<string, unknown> }> = [];
+    const engine = {
+      release: vi.fn().mockRejectedValue(new Error('store unavailable')),
+    };
+
+    await expect(
+      releaseOnStop(engine, {
+        log: (event, data) => logs.push({ event, data }),
+        timeoutMs: 1000,
+      })
+    ).resolves.not.toThrow();
+
+    expect(logs).toEqual([{ event: 'lease-release-error', data: { error: 'store unavailable' } }]);
+  });
+
+  it('logs release-error on timeout when release hangs past timeoutMs, does not throw', async () => {
+    const logs: Array<{ event: string; data?: Record<string, unknown> }> = [];
+    const engine = {
+      release: () => new Promise<boolean>(() => {}), // never settles
+    };
+
+    await expect(
+      releaseOnStop(engine, {
+        log: (event, data) => logs.push({ event, data }),
+        timeoutMs: 50,
+      })
+    ).resolves.not.toThrow();
+
+    expect(logs).toHaveLength(1);
+    expect(logs[0].event).toBe('lease-release-error');
+    expect((logs[0].data as Record<string, unknown>).error).toContain('timed out after 50 ms');
   });
 });
 
