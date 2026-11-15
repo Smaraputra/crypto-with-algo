@@ -55,7 +55,7 @@ function makeSyntheticCoin(
 describe('PILOT_P1_LOCK specification', () => {
   it('matches required lock values and structure', () => {
     expect(PILOT_P1_LOCK.id).toBe('pilot-p1');
-    expect(PILOT_P1_LOCK.signature).toBeNull();
+    expect(PILOT_P1_LOCK.signature).toEqual({ by: 'owner', date: '2026-11-15' });
     const LITERAL_SYMBOLS = [
       'BTCUSDT',
       'ETHUSDT',
@@ -955,6 +955,6 @@ describe('main execution and guards', () => {
     expect(content.includes('allowHoldoutA')).toBe(false);
     expect(content.includes('readJsonlGz')).toBe(false);
     expect(content.includes('parseJsonlGz')).toBe(false);
-    expect(content.includes('STATUS: DRAFT, unsigned')).toBe(true);
+    expect(content.includes('STATUS: SIGNED by the owner on 2026-11-15')).toBe(true);
   });
 });

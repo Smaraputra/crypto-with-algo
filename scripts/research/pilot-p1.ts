@@ -10,8 +10,9 @@
  * WHAT THIS CAN AND CANNOT SHOW: it picks the paper engine's first rule. It proves no edge. The span was
  * read before by many studies, the lead below was found on it, and a pass here is in-sample.
  *
- * STATUS: DRAFT, unsigned. The runner refuses to run while PILOT_P1_LOCK.signature is null. The owner
- * signs the text, the signature commit also charges the ledger, and the one run follows at that commit.
+ * STATUS: SIGNED by the owner on 2026-11-15 for the text at 93079d1b ("Sign as written"). This commit
+ * records the signature and charges the ledger, and the one run follows at this commit. The runner
+ * refuses to run while PILOT_P1_LOCK.signature is null.
  * After the signature nothing in this file, in call-sim.ts or in the scoring code it reads may change
  * before the run. One run. A crash before any return is printed may be fixed and rerun, and the RESULT
  * block must say so.
@@ -209,7 +210,7 @@ const SHARED = {
 
 export const PILOT_P1_LOCK: PilotConfig = {
   id: 'pilot-p1',
-  signature: null,
+  signature: { by: 'owner', date: '2026-11-15' },
   symbols: [
     'BTCUSDT',
     'ETHUSDT',
