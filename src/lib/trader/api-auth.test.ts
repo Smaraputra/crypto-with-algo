@@ -117,6 +117,19 @@ describe('trader api auth', () => {
     }
   });
 
+  it('callerLabel: a caller cannot claim a reserved label', () => {
+    for (const reserved of ['engine', 'ENGINE', 'Engine', 'api']) {
+      const req = new NextRequest('http://localhost/api/trader/status', {
+        headers: { 'x-trader-caller': reserved },
+      });
+      expect(callerLabel(req)).toBe(DEFAULT_CALLER);
+    }
+    const near = new NextRequest('http://localhost/api/trader/status', {
+      headers: { 'x-trader-caller': 'engine-2' },
+    });
+    expect(callerLabel(near)).toBe('engine-2');
+  });
+
   it('callerLabel: returns matching header or DEFAULT_CALLER', () => {
     expect(DEFAULT_CALLER).toBe('api');
 

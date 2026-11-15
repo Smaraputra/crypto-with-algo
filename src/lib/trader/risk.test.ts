@@ -554,4 +554,12 @@ describe('checkOrder and dailyLossStopHit', () => {
     const decision = checkOrder(frozenOrder, frozenState, frozenCaps);
     expect(decision).toEqual({ allow: true });
   });
+
+  it('blocks an exit whose position is undefined instead of throwing', () => {
+    const { caps, state } = createBaseFixture();
+    const order = { role: 'exit', side: 'sell', qty: 1, position: undefined } as unknown as RiskOrder;
+    const decision = checkOrder(order, state, caps);
+    expect(decision.allow).toBe(false);
+    if (!decision.allow) expect(decision.reason).toBe('exit_not_reducing');
+  });
 });

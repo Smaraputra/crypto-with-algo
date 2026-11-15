@@ -138,8 +138,10 @@ function mapAudit(doc: TraderAuditRecord): TraderAuditRecord {
 function mapState(doc: TraderEngineState): TraderEngineState {
   return {
     key: TRADER_STATE_KEY,
-    paused: Boolean(doc.paused),
-    killed: Boolean(doc.killed),
+    // Fail closed: only a stored false reads as false. A null or missing flag (an update skips the
+    // schema validators) reads as paused and killed, the same rule risk.ts applies.
+    paused: doc.paused !== false,
+    killed: doc.killed !== false,
     changedBy: doc.changedBy ?? null,
     changedAt: doc.changedAt ?? null,
     evaluateNowRequestedAt: doc.evaluateNowRequestedAt ?? null,

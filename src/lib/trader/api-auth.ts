@@ -5,6 +5,8 @@ const MIN_SECRET_LENGTH = 32;
 const CALLER_REGEX = /^[A-Za-z0-9._:-]{1,64}$/;
 
 export const DEFAULT_CALLER = 'api';
+/** Labels the engine and the interface write themselves. A caller cannot claim them. */
+export const RESERVED_CALLERS: readonly string[] = ['engine', 'api'];
 
 /** True only when TRADER_API_SECRET is set (at least 32 characters) and the request carries it as a bearer token. */
 export function verifyTraderSecret(req: NextRequest): boolean {
@@ -16,11 +18,11 @@ export function verifyTraderSecret(req: NextRequest): boolean {
   return verifyBearerSecret(req, secret);
 }
 
-/** The caller label for the audit trail: header `x-trader-caller` when it matches /^[A-Za-z0-9._:-]{1,64}$/, else DEFAULT_CALLER. */
+/** The caller label for the audit trail: header `x-trader-caller` when it matches /^[A-Za-z0-9._:-]{1,64}$/ and is not a reserved label (any case), else DEFAULT_CALLER. */
 export function callerLabel(req: NextRequest): string {
   try {
     const val = req.headers.get('x-trader-caller');
-    if (val && CALLER_REGEX.test(val)) {
+    if (val && CALLER_REGEX.test(val) && !RESERVED_CALLERS.includes(val.toLowerCase())) {
       return val;
     }
   } catch {

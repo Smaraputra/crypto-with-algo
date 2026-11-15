@@ -544,6 +544,24 @@ describe('trader store db integration', () => {
     expect(await closePosition('pos-guard', good)).toBe(true);
   });
 
+  it('reads a null or missing kill or pause flag as set (fail closed)', async () => {
+    await patchEngineState({ killed: true, paused: true });
+    await patchEngineState({ killed: null as unknown as boolean, paused: null as unknown as boolean });
+    let state = await getEngineState();
+    expect(state.killed).toBe(true);
+    expect(state.paused).toBe(true);
+
+    await TraderState.collection.updateOne({ key: 'engine' }, { $unset: { killed: '', paused: '' } });
+    state = await getEngineState();
+    expect(state.killed).toBe(true);
+    expect(state.paused).toBe(true);
+
+    await patchEngineState({ killed: false, paused: false });
+    state = await getEngineState();
+    expect(state.killed).toBe(false);
+    expect(state.paused).toBe(false);
+  });
+
   it('patchEngineState survives two first writers racing on an empty collection', async () => {
     const results = await Promise.all([
       patchEngineState({ paused: true }),

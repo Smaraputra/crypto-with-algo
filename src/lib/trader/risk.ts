@@ -138,7 +138,7 @@ export function checkOrder(order: RiskOrder, state: RiskState, caps: RiskCaps): 
   if (order.role === 'exit') {
     const pos = order.position;
     const isPosValid =
-      pos !== null &&
+      pos != null &&
       (pos.side === 'long' || pos.side === 'short') &&
       Number.isFinite(pos.qty) &&
       pos.qty > 0 &&
