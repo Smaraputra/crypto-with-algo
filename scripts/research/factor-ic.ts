@@ -501,6 +501,8 @@ import {
 } from './ic-stats';
 import { computeFactorMatrix, MARKET_OPTIONS_NAMES, type FactorMatrix } from './factors';
 import { appendCrossSymbolFactors, CROSS_SYMBOL_NAMES } from './cross-symbol-factors';
+import { appendV9Columns } from './v9-columns';
+import { type RegimeBar } from '@/lib/costs/volatility-regime';
 import {
   loadCandles,
   loadHtf,
@@ -572,6 +574,7 @@ export interface FactorIcArgs {
   /** Which close the forward return is measured on. spot reproduces every recorded table; perp is the traded venue. */
   returnSeries: 'spot' | 'perp';
   allowLockbox: boolean;
+  v9Columns: boolean;
   factors?: string[];
   cell?: { factor: string; horizon: number; symbol?: string };
   /** Abort if the loaded dataset's manifest.datasetHash does not equal this. */
@@ -652,7 +655,7 @@ function parseCell(value: string): { factor: string; horizon: number; symbol?: s
 
 // These two flags are presence-only switches (no following value), unlike
 // every other flag in this CLI.
-const BOOLEAN_FLAGS = new Set(['allow-lockbox', 'bootstrap-per-symbol', 'cross-sectional-demean']);
+const BOOLEAN_FLAGS = new Set(['allow-lockbox', 'bootstrap-per-symbol', 'cross-sectional-demean', 'v9-columns']);
 
 // Every flag that takes a following value. An unrecognized --flag is
 // rejected rather than silently absorbed as a no-op (and its value token
@@ -757,6 +760,7 @@ export function parseArgs(argv: string[], now: Date = new Date()): FactorIcArgs 
     minCrossSection: parseMinCrossSection(flags.get('min-cross-section')),
     returnSeries: parseReturnSeries(flags.get('return-series')),
     allowLockbox: booleans.has('allow-lockbox'),
+    v9Columns: booleans.has('v9-columns'),
     factors: flags.has('factors') ? parseList(flags.get('factors')!) : undefined,
     cell: flags.has('cell') ? parseCell(flags.get('cell')!) : undefined,
     expectManifestHash: flags.get('expect-manifest-hash'),
@@ -894,6 +898,23 @@ export function loadSymbolData(
   });
 
   return { symbol, matrix, lockboxApplied: !opts.allowLockbox };
+}
+
+/**
+ * BTCUSDT's hourly perp bars for the v9 volatility-state columns, or null
+ * (with one log line) when the dataset has none. Deliberately NOT cut at
+ * `--start`: the regime at a bar ranks the last complete UTC day against the
+ * 180 days BEFORE it, so a sub-period run needs the hours before its start.
+ * `volatilityRegime` reads nothing at or after the bar's own day, and the
+ * `--end` cut and the lockbox still apply.
+ */
+function loadBtcHourBars(datasetDir: string, allowLockbox: boolean, end: number | undefined): RegimeBar[] | null {
+  const rows = loadPerpSeries(datasetDir, 'BTCUSDT', '1h', 'klines', { allowLockbox, end });
+  if (!rows) {
+    console.error('[factor-ic] BTCUSDT: no 1h perp klines file, v9 volatility-state columns are NaN');
+    return null;
+  }
+  return rows.map((r) => ({ openTime: r.t, open: r.o, close: r.c, quoteVolume: r.qv }));
 }
 
 /** One perpetual series, or null when the dataset has no file for it. */
@@ -1316,6 +1337,13 @@ export async function buildFactorIcReport(args: FactorIcArgs): Promise<FactorIcR
   }
   appendCrossSymbolFactors(perSymbolData, args.minCrossSection);
 
+  if (args.v9Columns) {
+    appendV9Columns(perSymbolData, {
+      interval: args.interval,
+      btcHourBars: loadBtcHourBars(args.datasetDir, args.allowLockbox, args.end),
+    });
+  }
+
   const lockboxApplied = perSymbolData.every((s) => s.lockboxApplied);
 
   // Union of factor names across symbols' matrices, first-seen order (they
@@ -1692,6 +1720,7 @@ export async function runCell(args: FactorIcArgs): Promise<CellResult> {
   let crossSectionalDemean = args.crossSectionalDemean;
   let minCrossSection = args.minCrossSection;
   let returnSeries = args.returnSeries;
+  let v9Columns = args.v9Columns;
 
   if (args.reportPath) {
     const raw = JSON.parse(await readFile(args.reportPath, 'utf8'));
@@ -1712,6 +1741,7 @@ export async function runCell(args: FactorIcArgs): Promise<CellResult> {
     minCrossSection = report.minCrossSection ?? DEFAULT_MIN_CROSS_SECTION;
     returnSeries = report.returnSeries ?? 'spot';
     expectManifestHash = expectManifestHash ?? report.datasetManifestHash;
+    v9Columns = (report as { v9Columns?: boolean }).v9Columns ?? args.v9Columns;
   }
 
   const verify = await verifyManifest(args.datasetDir);
@@ -1740,6 +1770,12 @@ export async function runCell(args: FactorIcArgs): Promise<CellResult> {
     })
   );
   appendCrossSymbolFactors(all, minCrossSection);
+  if (v9Columns) {
+    appendV9Columns(all, {
+      interval: args.interval,
+      btcHourBars: loadBtcHourBars(args.datasetDir, allowLockboxOverride, endOverride),
+    });
+  }
   // Same precondition buildFactorIcReport applies: a symbol with no perpetual
   // bar at all would silently contribute nothing to a perp cell, so the
   // spot-versus-perp difference would look like a real number rather than a
