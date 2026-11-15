@@ -1,4 +1,4 @@
-import type { OrderRole } from './types';
+import type { OrderSide, PositionSide } from './types';
 
 /** Hard caps of one book. Notionals are in quote units (USDT). */
 export interface RiskCaps {
@@ -18,9 +18,11 @@ export interface RiskState {
   equity: number;
   /** Equity at 00:00 UTC of the current day. */
   equityAtDayStart: number;
-  /** Sum of the notionals of open positions. */
+  /** Lowest marked equity of the book since 00:00 UTC of the current day, the current value included. */
+  dayLowEquity: number;
+  /** Sum over open positions of absolute quantity times mark price. Never a net of longs against shorts. */
   openNotional: number;
-  /** Sum of the notionals of resting entry orders. */
+  /** Sum of price times quantity of resting entry orders. */
   pendingEntryNotional: number;
   openPositions: number;
   pendingEntries: number;
@@ -28,20 +30,26 @@ export interface RiskState {
   killed: boolean;
 }
 
-export interface RiskOrder {
-  role: OrderRole;
-  /** Price times quantity of the order. */
-  notional: number;
+/** The stored position an exit acts on. */
+export interface RiskPosition {
+  side: PositionSide;
+  qty: number;
+  /** Quantity of exit orders already resting against this position. */
+  pendingExitQty: number;
 }
 
+export type RiskOrder =
+  | { role: 'entry'; notional: number }
+  | { role: 'exit'; side: OrderSide; qty: number; position: RiskPosition | null };
+
 export const RISK_BLOCK_REASONS = [
-  'invalid_caps',
-  'invalid_state',
   'invalid_order',
   'killed',
+  'exit_not_reducing',
+  'invalid_caps',
+  'invalid_state',
   'paused',
   'daily_loss_stop',
-  'no_equity',
   'order_notional_cap',
   'open_positions_cap',
   'gross_exposure_cap',
@@ -52,37 +60,73 @@ export type RiskDecision =
   | { allow: true }
   | { allow: false; reason: RiskBlockReason; detail: string };
 
-/** True when the day's loss has reached the stop: equityAtDayStart > 0 and (equityAtDayStart - equity) / equityAtDayStart >= dailyLossStop. */
+/** True when equityAtDayStart > 0 and (equityAtDayStart - min(equity, dayLowEquity)) / equityAtDayStart >= dailyLossStop. A non-finite input gives false. */
 export function dailyLossStopHit(
-  state: Pick<RiskState, 'equity' | 'equityAtDayStart'>,
+  state: Pick<RiskState, 'equity' | 'equityAtDayStart' | 'dayLowEquity'>,
   caps: Pick<RiskCaps, 'dailyLossStop'>,
 ): boolean {
-  if (!Number.isFinite(state.equityAtDayStart) || state.equityAtDayStart <= 0) {
+  if (
+    !Number.isFinite(state.equityAtDayStart) ||
+    !Number.isFinite(state.equity) ||
+    !Number.isFinite(state.dayLowEquity) ||
+    !Number.isFinite(caps.dailyLossStop) ||
+    state.equityAtDayStart <= 0
+  ) {
     return false;
   }
-  const lossFraction = (state.equityAtDayStart - state.equity) / state.equityAtDayStart;
+  const lowest = Math.min(state.equity, state.dayLowEquity);
+  const lossFraction = (state.equityAtDayStart - lowest) / state.equityAtDayStart;
   return lossFraction >= caps.dailyLossStop;
 }
 
-export function checkOrder(order: RiskOrder, state: RiskState, caps: RiskCaps): RiskDecision {
-  // 3. invalid_order
-  if (!Number.isFinite(order.notional) || order.notional <= 0) {
+/** The state after an ALLOWED order is placed, as a new object: an entry adds its notional to pendingEntryNotional and 1 to pendingEntries, an exit changes nothing. The caller checks the next order against the returned state. */
+export function applyAllowed(state: RiskState, order: RiskOrder): RiskState {
+  if (order.role === 'entry') {
     return {
-      allow: false,
-      reason: 'invalid_order',
-      detail: `order notional ${order.notional} must be positive finite`,
+      ...state,
+      pendingEntryNotional: state.pendingEntryNotional + order.notional,
+      pendingEntries: state.pendingEntries + 1,
     };
   }
+  return { ...state };
+}
+
+export function checkOrder(order: RiskOrder, state: RiskState, caps: RiskCaps): RiskDecision {
+  // 1. invalid_order
   if (order.role !== 'entry' && order.role !== 'exit') {
     return {
       allow: false,
       reason: 'invalid_order',
-      detail: `order role ${String(order.role)} is invalid`,
+      detail: `order role ${String((order as { role?: unknown }).role)} is invalid`,
     };
   }
+  if (order.role === 'entry') {
+    if (!Number.isFinite(order.notional) || order.notional <= 0) {
+      return {
+        allow: false,
+        reason: 'invalid_order',
+        detail: `order notional ${order.notional} must be positive finite`,
+      };
+    }
+  } else {
+    if (order.side !== 'buy' && order.side !== 'sell') {
+      return {
+        allow: false,
+        reason: 'invalid_order',
+        detail: `exit side ${String(order.side)} must be buy or sell`,
+      };
+    }
+    if (!Number.isFinite(order.qty) || order.qty <= 0) {
+      return {
+        allow: false,
+        reason: 'invalid_order',
+        detail: `exit qty ${order.qty} must be positive finite`,
+      };
+    }
+  }
 
-  // 4. killed
-  if (state.killed) {
+  // 2. killed: unless state.killed === false. Any other value blocks every order.
+  if (state.killed !== false) {
     return {
       allow: false,
       reason: 'killed',
@@ -90,14 +134,50 @@ export function checkOrder(order: RiskOrder, state: RiskState, caps: RiskCaps): 
     };
   }
 
-  // An exit only reduces risk, so it is judged before the caps and the state are even validated:
-  // a broken cap or a NaN in the book state must never trap an open position.
-  // 5. exit allowed
+  // 3. Exit: decided here and nothing below applies to it.
   if (order.role === 'exit') {
+    const pos = order.position;
+    const isPosValid =
+      pos !== null &&
+      (pos.side === 'long' || pos.side === 'short') &&
+      Number.isFinite(pos.qty) &&
+      pos.qty > 0 &&
+      Number.isFinite(pos.pendingExitQty) &&
+      pos.pendingExitQty >= 0;
+
+    if (!isPosValid) {
+      return {
+        allow: false,
+        reason: 'exit_not_reducing',
+        detail: 'exit requires a valid open position',
+      };
+    }
+
+    const isOppositeSide =
+      (pos.side === 'long' && order.side === 'sell') ||
+      (pos.side === 'short' && order.side === 'buy');
+
+    if (!isOppositeSide) {
+      return {
+        allow: false,
+        reason: 'exit_not_reducing',
+        detail: `exit side ${order.side} is not opposite to position side ${pos.side}`,
+      };
+    }
+
+    const maxAllowedQty = pos.qty - pos.pendingExitQty + pos.qty * 1e-9;
+    if (order.qty > maxAllowedQty) {
+      return {
+        allow: false,
+        reason: 'exit_not_reducing',
+        detail: `exit qty ${order.qty} exceeds remaining reducible quantity ${pos.qty - pos.pendingExitQty}`,
+      };
+    }
+
     return { allow: true };
   }
 
-  // 1. invalid_caps
+  // 4. invalid_caps
   if (!Number.isFinite(caps.maxGrossExposure) || caps.maxGrossExposure <= 0) {
     return {
       allow: false,
@@ -135,7 +215,7 @@ export function checkOrder(order: RiskOrder, state: RiskState, caps: RiskCaps): 
     };
   }
 
-  // 2. invalid_state
+  // 5. invalid_state
   if (!Number.isFinite(state.equity)) {
     return {
       allow: false,
@@ -143,11 +223,18 @@ export function checkOrder(order: RiskOrder, state: RiskState, caps: RiskCaps): 
       detail: `equity ${state.equity} must be finite`,
     };
   }
-  if (!Number.isFinite(state.equityAtDayStart)) {
+  if (!Number.isFinite(state.equityAtDayStart) || state.equityAtDayStart <= 0) {
     return {
       allow: false,
       reason: 'invalid_state',
-      detail: `equityAtDayStart ${state.equityAtDayStart} must be finite`,
+      detail: `equityAtDayStart ${state.equityAtDayStart} must be positive finite`,
+    };
+  }
+  if (!Number.isFinite(state.dayLowEquity)) {
+    return {
+      allow: false,
+      reason: 'invalid_state',
+      detail: `dayLowEquity ${state.dayLowEquity} must be finite`,
     };
   }
   if (!Number.isFinite(state.openNotional) || state.openNotional < 0) {
@@ -187,8 +274,8 @@ export function checkOrder(order: RiskOrder, state: RiskState, caps: RiskCaps): 
     };
   }
 
-  // 6. paused
-  if (state.paused) {
+  // 6. paused: unless state.paused === false
+  if (state.paused !== false) {
     return {
       allow: false,
       reason: 'paused',
@@ -198,7 +285,8 @@ export function checkOrder(order: RiskOrder, state: RiskState, caps: RiskCaps): 
 
   // 7. daily_loss_stop
   if (dailyLossStopHit(state, caps)) {
-    const lossFraction = (state.equityAtDayStart - state.equity) / state.equityAtDayStart;
+    const lowest = Math.min(state.equity, state.dayLowEquity);
+    const lossFraction = (state.equityAtDayStart - lowest) / state.equityAtDayStart;
     return {
       allow: false,
       reason: 'daily_loss_stop',
@@ -206,16 +294,7 @@ export function checkOrder(order: RiskOrder, state: RiskState, caps: RiskCaps): 
     };
   }
 
-  // 8. no_equity
-  if (state.equity <= 0) {
-    return {
-      allow: false,
-      reason: 'no_equity',
-      detail: `equity ${state.equity} is <= 0`,
-    };
-  }
-
-  // 9. order_notional_cap
+  // 8. order_notional_cap
   if (order.notional > caps.maxOrderNotional) {
     return {
       allow: false,
@@ -224,7 +303,7 @@ export function checkOrder(order: RiskOrder, state: RiskState, caps: RiskCaps): 
     };
   }
 
-  // 10. open_positions_cap
+  // 9. open_positions_cap
   const projectedPositions = state.openPositions + state.pendingEntries + 1;
   if (projectedPositions > caps.maxOpenPositions) {
     return {
@@ -234,7 +313,7 @@ export function checkOrder(order: RiskOrder, state: RiskState, caps: RiskCaps): 
     };
   }
 
-  // 11. gross_exposure_cap
+  // 10. gross_exposure_cap
   const projectedExposure = state.openNotional + state.pendingEntryNotional + order.notional;
   const maxExposureLimit = caps.maxGrossExposure * state.equity;
   if (projectedExposure > maxExposureLimit) {
@@ -245,6 +324,6 @@ export function checkOrder(order: RiskOrder, state: RiskState, caps: RiskCaps): 
     };
   }
 
-  // 12. allow
+  // 11. Otherwise
   return { allow: true };
 }

@@ -31,8 +31,12 @@ export interface BrokerConfig {
   takerFee: number;
   /** A market order fills this many basis points beyond the far touch. */
   marketSlippageBps: number;
-  /** A quote older than this (ms) cannot be used to place an order. */
+  /** Keep this small in production (about 500 ms): a market order fills at the stored quote. */
   quoteStaleMs: number;
+  /** Time an order needs to reach the venue. A limit order cannot fill before createdAt + ackLatencyMs. */
+  ackLatencyMs: number;
+  /** A quote stamped later than now + maxFutureSkewMs is dropped. */
+  maxFutureSkewMs: number;
 }
 
 export const BROKER_REJECT_REASONS = [
@@ -69,8 +73,27 @@ export class PaperBroker {
   private restingOrders: BrokerOrder[];
   private readonly quotes: Map<string, BrokerQuote>;
 
-  /** `resting` restores orders after a restart, kept in the given order. */
+  /** resting restores orders after a restart, kept in the given order. */
   constructor(config: BrokerConfig, resting?: readonly BrokerOrder[]) {
+    if (!Number.isFinite(config.makerFee) || config.makerFee < 0) {
+      throw new RangeError(`makerFee ${config.makerFee} must be a finite number >= 0`);
+    }
+    if (!Number.isFinite(config.takerFee) || config.takerFee < 0) {
+      throw new RangeError(`takerFee ${config.takerFee} must be a finite number >= 0`);
+    }
+    if (!Number.isFinite(config.marketSlippageBps) || config.marketSlippageBps < 0) {
+      throw new RangeError(`marketSlippageBps ${config.marketSlippageBps} must be a finite number >= 0`);
+    }
+    if (!Number.isFinite(config.quoteStaleMs) || config.quoteStaleMs <= 0) {
+      throw new RangeError(`quoteStaleMs ${config.quoteStaleMs} must be a finite number > 0`);
+    }
+    if (!Number.isFinite(config.ackLatencyMs) || config.ackLatencyMs < 0) {
+      throw new RangeError(`ackLatencyMs ${config.ackLatencyMs} must be a finite number >= 0`);
+    }
+    if (!Number.isFinite(config.maxFutureSkewMs) || config.maxFutureSkewMs < 0) {
+      throw new RangeError(`maxFutureSkewMs ${config.maxFutureSkewMs} must be a finite number >= 0`);
+    }
+
     this.config = { ...config };
     this.restingOrders = [];
     this.quotes = new Map();
@@ -82,6 +105,7 @@ export class PaperBroker {
         // price would otherwise reach the fill rule with a null price.
         const wellFormed =
           order.type === 'limit' &&
+          (order.side === 'buy' || order.side === 'sell') &&
           typeof order.limitPrice === 'number' &&
           Number.isFinite(order.limitPrice) &&
           order.limitPrice > 0 &&
@@ -89,7 +113,8 @@ export class PaperBroker {
           order.qty > 0 &&
           Number.isFinite(order.tickSize) &&
           order.tickSize > 0 &&
-          Number.isFinite(order.createdAt);
+          Number.isFinite(order.createdAt) &&
+          (order.expiresAt === null || Number.isFinite(order.expiresAt));
         if (wellFormed && !seenIds.has(order.orderId)) {
           seenIds.add(order.orderId);
           this.restingOrders.push({ ...order });
@@ -101,15 +126,35 @@ export class PaperBroker {
   /** Places an order at time t. */
   place(order: NewBrokerOrder, t: number): BrokerEvent[] {
     // 1. invalid_order checks
+    const isSideValid = order.side === 'buy' || order.side === 'sell';
+    const isTypeValid = order.type === 'limit' || order.type === 'market';
+    const isQtyValid = Number.isFinite(order.qty) && order.qty > 0;
+    const isTickValid = Number.isFinite(order.tickSize) && order.tickSize > 0;
+    const isPlacementTimeValid = Number.isFinite(t);
+    const isExpiryValid =
+      order.expiresAt === null || (Number.isFinite(order.expiresAt) && order.expiresAt > t);
+
+    let isLimitValid = true;
+    if (order.type === 'limit') {
+      if (order.limitPrice === null || !Number.isFinite(order.limitPrice) || order.limitPrice <= 0) {
+        isLimitValid = false;
+      } else if (order.tickSize / order.limitPrice < 1e-12) {
+        isLimitValid = false;
+      } else if (
+        Math.abs(order.limitPrice / order.tickSize - Math.round(order.limitPrice / order.tickSize)) > 1e-6
+      ) {
+        isLimitValid = false;
+      }
+    }
+
     if (
-      !Number.isFinite(order.qty) ||
-      order.qty <= 0 ||
-      !Number.isFinite(order.tickSize) ||
-      order.tickSize <= 0 ||
-      !Number.isFinite(t) ||
-      (order.expiresAt !== null && (!Number.isFinite(order.expiresAt) || order.expiresAt <= t)) ||
-      (order.type === 'limit' &&
-        (order.limitPrice === null || !Number.isFinite(order.limitPrice) || order.limitPrice <= 0))
+      !isSideValid ||
+      !isTypeValid ||
+      !isQtyValid ||
+      !isTickValid ||
+      !isPlacementTimeValid ||
+      !isExpiryValid ||
+      !isLimitValid
     ) {
       return [{ kind: 'rejected', orderId: order.orderId, t, reason: 'invalid_order' }];
     }
@@ -168,6 +213,9 @@ export class PaperBroker {
 
   /** Cancels a resting order. Returns [] when the id is not resting. */
   cancel(orderId: string, t: number): BrokerEvent[] {
+    if (!Number.isFinite(t)) {
+      return [];
+    }
     const index = this.restingOrders.findIndex((o) => o.orderId === orderId);
     if (index === -1) {
       return [];
@@ -176,14 +224,16 @@ export class PaperBroker {
     return [{ kind: 'cancelled', orderId, t }];
   }
 
-  /** Feeds one top-of-book quote. */
-  onQuote(quote: BrokerQuote): BrokerEvent[] {
+  /** Feeds one top-of-book quote. now is the engine's own clock at receipt. */
+  onQuote(quote: BrokerQuote, now: number): BrokerEvent[] {
     if (
+      !Number.isFinite(now) ||
       !Number.isFinite(quote.bid) ||
       !Number.isFinite(quote.ask) ||
       !Number.isFinite(quote.t) ||
       quote.bid <= 0 ||
-      quote.ask <= quote.bid
+      quote.ask <= quote.bid ||
+      quote.t > now + this.config.maxFutureSkewMs
     ) {
       return [];
     }
@@ -208,14 +258,36 @@ export class PaperBroker {
       }
     }
 
-    // 3. Fill: remaining resting orders of quote.symbol with createdAt < quote.t
-    const fills: BrokerEvent[] = [];
+    // 3. Process resting orders: latency rejection or fill
+    const processedEvents: BrokerEvent[] = [];
     const nextResting: BrokerOrder[] = [];
 
     for (const o of remainingAfterExpiry) {
       if (o.symbol === quote.symbol && o.createdAt < quote.t) {
+        const liveAt = o.createdAt + this.config.ackLatencyMs;
         const eps = o.tickSize * 1e-6;
         const limitPrice = o.limitPrice!;
+
+        if (quote.t < liveAt) {
+          // In latency window (order on its way). If marketable, reject would_cross.
+          const marketable =
+            (o.side === 'buy' && limitPrice >= quote.ask - eps) ||
+            (o.side === 'sell' && limitPrice <= quote.bid + eps);
+
+          if (marketable) {
+            processedEvents.push({
+              kind: 'rejected',
+              orderId: o.orderId,
+              t: quote.t,
+              reason: 'would_cross',
+            });
+            continue;
+          }
+          nextResting.push(o);
+          continue;
+        }
+
+        // quote.t >= liveAt: through-by-one-tick fill rule
         let isFilled = false;
         if (o.side === 'buy' && quote.ask <= limitPrice - o.tickSize + eps) {
           isFilled = true;
@@ -225,7 +297,7 @@ export class PaperBroker {
 
         if (isFilled) {
           const fee = this.config.makerFee * limitPrice * o.qty;
-          fills.push({
+          processedEvents.push({
             kind: 'fill',
             orderId: o.orderId,
             symbol: o.symbol,
@@ -246,8 +318,8 @@ export class PaperBroker {
 
     this.restingOrders = nextResting;
 
-    // 4. Events returned in placement order, expiries first, then fills
-    return [...expiries, ...fills];
+    // 4. Events returned in placement order, expiries first, then rejections and fills
+    return [...expiries, ...processedEvents];
   }
 
   /** Expires orders by time alone (for symbols with no fresh quote). */

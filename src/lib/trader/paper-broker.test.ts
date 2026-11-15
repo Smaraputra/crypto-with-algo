@@ -2,17 +2,21 @@
 import { describe, expect, it } from 'vitest';
 import {
   type BrokerConfig,
+  type BrokerEvent,
   type BrokerOrder,
   type BrokerQuote,
   type NewBrokerOrder,
   PaperBroker,
 } from './paper-broker';
+import type { OrderSide, OrderType } from './types';
 
 const defaultConfig: BrokerConfig = {
   makerFee: 0.0002,
   takerFee: 0.0005,
   marketSlippageBps: 2,
   quoteStaleMs: 5000,
+  ackLatencyMs: 0,
+  maxFutureSkewMs: 1000,
 };
 
 const defaultSymbol = 'BTCUSDT';
@@ -20,6 +24,10 @@ const defaultTick = 0.1;
 
 function q(bid: number, ask: number, t: number, symbol = defaultSymbol): BrokerQuote {
   return { symbol, bid, ask, t };
+}
+
+function onQuote(broker: PaperBroker, quote: BrokerQuote, now: number = quote.t): BrokerEvent[] {
+  return broker.onQuote(quote, now);
 }
 
 function makeOrder(overrides: Partial<NewBrokerOrder> = {}): NewBrokerOrder {
@@ -37,36 +45,82 @@ function makeOrder(overrides: Partial<NewBrokerOrder> = {}): NewBrokerOrder {
 }
 
 describe('PaperBroker', () => {
+  it('validates config in constructor and throws RangeError naming the field', () => {
+    const invalidConfigs: [string, Partial<BrokerConfig>][] = [
+      ['makerFee', { makerFee: Number.NaN }],
+      ['takerFee', { takerFee: -0.0001 }],
+      ['marketSlippageBps', { marketSlippageBps: -50 }],
+      ['quoteStaleMs', { quoteStaleMs: Number.NaN }],
+      ['quoteStaleMs', { quoteStaleMs: 0 }],
+      ['ackLatencyMs', { ackLatencyMs: -1 }],
+      ['maxFutureSkewMs', { maxFutureSkewMs: Number.NaN }],
+    ];
+
+    for (const [field, patch] of invalidConfigs) {
+      expect(() => new PaperBroker({ ...defaultConfig, ...patch })).toThrowError(RangeError);
+      expect(() => new PaperBroker({ ...defaultConfig, ...patch })).toThrowError(
+        new RegExp(field),
+      );
+    }
+  });
+
   it('handles quote validity and drops invalid or older quotes', () => {
     const broker = new PaperBroker(defaultConfig);
 
-    expect(broker.onQuote(q(100.0, 100.0, 1000))).toEqual([]);
+    expect(onQuote(broker, q(100.0, 100.0, 1000))).toEqual([]);
     expect(broker.lastQuote(defaultSymbol)).toBeNull();
 
-    expect(broker.onQuote(q(100.1, 100.0, 1000))).toEqual([]);
+    expect(onQuote(broker, q(100.1, 100.0, 1000))).toEqual([]);
     expect(broker.lastQuote(defaultSymbol)).toBeNull();
 
-    expect(broker.onQuote(q(0, 100.0, 1000))).toEqual([]);
+    expect(onQuote(broker, q(0, 100.0, 1000))).toEqual([]);
     expect(broker.lastQuote(defaultSymbol)).toBeNull();
 
-    expect(broker.onQuote(q(-1, 100.0, 1000))).toEqual([]);
+    expect(onQuote(broker, q(-1, 100.0, 1000))).toEqual([]);
     expect(broker.lastQuote(defaultSymbol)).toBeNull();
 
-    expect(broker.onQuote(q(Number.NaN, 100.0, 1000))).toEqual([]);
+    expect(onQuote(broker, q(Number.NaN, 100.0, 1000))).toEqual([]);
     expect(broker.lastQuote(defaultSymbol)).toBeNull();
 
-    expect(broker.onQuote(q(100.0, Number.NaN, 1000))).toEqual([]);
+    expect(onQuote(broker, q(100.0, Number.NaN, 1000))).toEqual([]);
     expect(broker.lastQuote(defaultSymbol)).toBeNull();
 
-    expect(broker.onQuote(q(100.0, 100.1, Number.NaN))).toEqual([]);
+    expect(broker.onQuote(q(100.0, 100.1, Number.NaN), 1000)).toEqual([]);
     expect(broker.lastQuote(defaultSymbol)).toBeNull();
 
-    expect(broker.onQuote(q(100.0, 100.1, 2000))).toEqual([]);
+    expect(onQuote(broker, q(100.0, 100.1, 2000))).toEqual([]);
     expect(broker.lastQuote(defaultSymbol)).toEqual(q(100.0, 100.1, 2000));
 
     // Older quote after a newer one is ignored and lastQuote keeps the newer
-    expect(broker.onQuote(q(99.0, 99.5, 1000))).toEqual([]);
+    expect(onQuote(broker, q(99.0, 99.5, 1000), 2000)).toEqual([]);
     expect(broker.lastQuote(defaultSymbol)).toEqual(q(100.0, 100.1, 2000));
+  });
+
+  it('drops future quote beyond maxFutureSkewMs or when now is NaN', () => {
+    const broker = new PaperBroker(defaultConfig);
+    onQuote(broker, q(100.0, 100.1, 1000));
+    broker.place(makeOrder({ orderId: 'o1', limitPrice: 100.0, expiresAt: 5000 }), 1000);
+
+    // Initial check on a clean broker: future quote dropped and lastQuote stays null
+    const cleanBroker = new PaperBroker(defaultConfig);
+    expect(cleanBroker.onQuote(q(100.0, 100.1, 10_000_000), 1000)).toEqual([]);
+    expect(cleanBroker.lastQuote(defaultSymbol)).toBeNull();
+
+    // With resting order on broker: dropped quote leaves order resting
+    expect(broker.onQuote(q(100.0, 100.1, 10_000_000), 1000)).toEqual([]);
+    expect(broker.resting()).toHaveLength(1);
+
+    // Later normal quote at t 2000 (now 2000) is accepted
+    expect(broker.onQuote(q(100.0, 100.1, 2000), 2000)).toEqual([]);
+    expect(broker.lastQuote(defaultSymbol)).toEqual(q(100.0, 100.1, 2000));
+
+    // A quote stamped now + 1000 is accepted, now + 1001 is dropped
+    expect(broker.onQuote(q(100.0, 100.1, 3501), 2500)).toEqual([]);
+    expect(broker.onQuote(q(100.0, 100.1, 3500), 2500)).toEqual([]);
+    expect(broker.lastQuote(defaultSymbol)).toEqual(q(100.0, 100.1, 3500));
+
+    // A NaN now drops the quote
+    expect(broker.onQuote(q(100.0, 100.1, 3600), Number.NaN)).toEqual([]);
   });
 
   it('rejects with no_fresh_quote when appropriate and accepts within freshness window', () => {
@@ -77,14 +131,14 @@ describe('PaperBroker', () => {
       { kind: 'rejected', orderId: 'o1', t: 1000, reason: 'no_fresh_quote' },
     ]);
 
-    broker.onQuote(q(100.0, 100.1, 10000));
+    onQuote(broker, q(100.0, 100.1, 10000));
 
     // Placing 5,001 ms after the quote
     expect(broker.place(makeOrder({ orderId: 'o2' }), 15001)).toEqual([
       { kind: 'rejected', orderId: 'o2', t: 15001, reason: 'no_fresh_quote' },
     ]);
 
-    // Placing at a time before the quote's time
+    // Placing at a time before the quote time
     expect(broker.place(makeOrder({ orderId: 'o3' }), 9999)).toEqual([
       { kind: 'rejected', orderId: 'o3', t: 9999, reason: 'no_fresh_quote' },
     ]);
@@ -97,7 +151,7 @@ describe('PaperBroker', () => {
 
   it('rejects invalid_order for bad quantity, tickSize, limitPrice, or expiry', () => {
     const broker = new PaperBroker(defaultConfig);
-    broker.onQuote(q(100.0, 100.1, 1000));
+    onQuote(broker, q(100.0, 100.1, 1000));
 
     expect(broker.place(makeOrder({ qty: 0 }), 1000)).toEqual([
       { kind: 'rejected', orderId: 'o1', t: 1000, reason: 'invalid_order' },
@@ -140,9 +194,29 @@ describe('PaperBroker', () => {
     ]);
   });
 
+  it('rejects invalid_order for bad side, type, off tick grid, or sub-resolution tick', () => {
+    const broker = new PaperBroker(defaultConfig);
+    onQuote(broker, q(100.0, 100.1, 1000));
+
+    expect(broker.place(makeOrder({ side: 'BUY' as unknown as OrderSide }), 1000)).toEqual([
+      { kind: 'rejected', orderId: 'o1', t: 1000, reason: 'invalid_order' },
+    ]);
+    expect(broker.place(makeOrder({ type: 'stop' as unknown as OrderType }), 1000)).toEqual([
+      { kind: 'rejected', orderId: 'o1', t: 1000, reason: 'invalid_order' },
+    ]);
+    // off tick grid: limit 100.05 with tick 0.1
+    expect(broker.place(makeOrder({ limitPrice: 100.05, tickSize: 0.1 }), 1000)).toEqual([
+      { kind: 'rejected', orderId: 'o1', t: 1000, reason: 'invalid_order' },
+    ]);
+    // tickSize / limitPrice < 1e-12: limit 100 with tick 1e-15
+    expect(broker.place(makeOrder({ limitPrice: 100, tickSize: 1e-15 }), 1000)).toEqual([
+      { kind: 'rejected', orderId: 'o1', t: 1000, reason: 'invalid_order' },
+    ]);
+  });
+
   it('executes market buy and sell orders with slippage and taker fee', () => {
     const broker = new PaperBroker(defaultConfig);
-    broker.onQuote(q(100.0, 100.1, 1000));
+    onQuote(broker, q(100.0, 100.1, 1000));
 
     // Market buy: fills at ask * (1 + 2 / 10000) = 100.1 * 1.0002
     const expectedBuyPrice = 100.1 * 1.0002;
@@ -197,7 +271,7 @@ describe('PaperBroker', () => {
 
   it('enforces post-only rule for limit orders (would_cross check)', () => {
     const broker = new PaperBroker(defaultConfig);
-    broker.onQuote(q(100.0, 100.1, 1000));
+    onQuote(broker, q(100.0, 100.1, 1000));
 
     // Buy limit at 100.1 (ask) and 100.2 (> ask) rejected would_cross
     expect(broker.place(makeOrder({ orderId: 'b1', side: 'buy', limitPrice: 100.1 }), 1000)).toEqual([
@@ -223,20 +297,33 @@ describe('PaperBroker', () => {
     ]);
   });
 
+  it('enforces would-cross tolerance for floating point', () => {
+    const broker = new PaperBroker(defaultConfig);
+    onQuote(broker, q(0.7, 0.8, 1000));
+    // 0.7 + 0.1 is 0.7999999999999999, which is >= 0.8 - eps
+    const events = broker.place(
+      makeOrder({ orderId: 'b1', side: 'buy', limitPrice: 0.7 + 0.1, tickSize: 0.1 }),
+      1000,
+    );
+    expect(events).toEqual([
+      { kind: 'rejected', orderId: 'b1', t: 1000, reason: 'would_cross' },
+    ]);
+  });
+
   it('fills buy limit only when opposite side moves through by at least one tick', () => {
     const broker = new PaperBroker(defaultConfig);
-    broker.onQuote(q(100.0, 100.1, 1000));
+    onQuote(broker, q(100.0, 100.1, 1000));
 
     expect(broker.place(makeOrder({ orderId: 'o1', side: 'buy', limitPrice: 100.0, qty: 2 }), 1000)).toEqual([
       { kind: 'accepted', orderId: 'o1', t: 1000 },
     ]);
 
     // Touch: ask is 100.0 at t 2000 -> no fill
-    expect(broker.onQuote(q(99.9, 100.0, 2000))).toEqual([]);
+    expect(onQuote(broker, q(99.9, 100.0, 2000))).toEqual([]);
     expect(broker.resting()).toHaveLength(1);
 
     // Ask is one tick through: 99.9 at t 3000 -> fill at exactly 100.0
-    const events = broker.onQuote(q(99.8, 99.9, 3000));
+    const events = onQuote(broker, q(99.8, 99.9, 3000));
     expect(events).toEqual([
       {
         kind: 'fill',
@@ -257,12 +344,12 @@ describe('PaperBroker', () => {
 
   it('fills at exactly limitPrice when market moves more than one tick through', () => {
     const broker = new PaperBroker(defaultConfig);
-    broker.onQuote(q(100.0, 100.1, 1000));
+    onQuote(broker, q(100.0, 100.1, 1000));
 
     broker.place(makeOrder({ orderId: 'o1', side: 'buy', limitPrice: 100.0, qty: 1 }), 1000);
 
     // First later quote is 99.7 / 99.8 (deeply through)
-    const events = broker.onQuote(q(99.7, 99.8, 2000));
+    const events = onQuote(broker, q(99.7, 99.8, 2000));
     expect(events).toEqual([
       {
         kind: 'fill',
@@ -282,16 +369,16 @@ describe('PaperBroker', () => {
 
   it('fills sell limit only when bid moves through by at least one tick', () => {
     const broker = new PaperBroker(defaultConfig);
-    broker.onQuote(q(100.0, 100.1, 1000));
+    onQuote(broker, q(100.0, 100.1, 1000));
 
     broker.place(makeOrder({ orderId: 's1', side: 'sell', limitPrice: 100.1, qty: 1 }), 1000);
 
     // Touch: quote 100.1 / 100.2 does not fill
-    expect(broker.onQuote(q(100.1, 100.2, 2000))).toEqual([]);
+    expect(onQuote(broker, q(100.1, 100.2, 2000))).toEqual([]);
     expect(broker.resting()).toHaveLength(1);
 
     // One tick through: quote 100.2 / 100.3 fills at exactly 100.1
-    expect(broker.onQuote(q(100.2, 100.3, 3000))).toEqual([
+    expect(onQuote(broker, q(100.2, 100.3, 3000))).toEqual([
       {
         kind: 'fill',
         orderId: 's1',
@@ -311,46 +398,54 @@ describe('PaperBroker', () => {
 
   it('handles floating point tolerance correctly', () => {
     const broker = new PaperBroker(defaultConfig);
-    broker.onQuote(q(100.3, 100.4, 1000));
+    onQuote(broker, q(0.3, 0.4, 1000));
+    broker.place(makeOrder({ orderId: 'o1', side: 'buy', limitPrice: 0.3, tickSize: 0.1 }), 1000);
 
-    broker.place(makeOrder({ orderId: 'o1', side: 'buy', limitPrice: 100.3, tickSize: 0.1 }), 1000);
+    // quote 0.15 / 0.25 does not fill
+    expect(onQuote(broker, q(0.15, 0.25, 2000))).toEqual([]);
+    expect(broker.resting()).toHaveLength(1);
 
-    // Floating point ask: 100.3 - 0.1 is 100.19999999999999 -> fills
-    const floatingAsk = 100.3 - 0.1;
-    const events = broker.onQuote(q(100.0, floatingAsk, 2000));
-    expect(events).toHaveLength(1);
-    expect(events[0].kind).toBe('fill');
+    // quote 0.1 / 0.2 fills at exactly 0.3 (0.3 - 0.1 is 0.19999999999999998)
+    const events = onQuote(broker, q(0.1, 0.2, 3000));
+    expect(events).toEqual([
+      {
+        kind: 'fill',
+        orderId: 'o1',
+        symbol: defaultSymbol,
+        side: 'buy',
+        price: 0.3,
+        qty: 1,
+        fee: 0.0002 * 0.3 * 1,
+        liquidity: 'maker',
+        t: 3000,
+        bid: 0.1,
+        ask: 0.2,
+      },
+    ]);
     expect(broker.resting()).toEqual([]);
-
-    // Ask 100.25 does not fill
-    const broker2 = new PaperBroker(defaultConfig);
-    broker2.onQuote(q(100.3, 100.4, 1000));
-    broker2.place(makeOrder({ orderId: 'o2', side: 'buy', limitPrice: 100.3, tickSize: 0.1 }), 1000);
-    expect(broker2.onQuote(q(100.1, 100.25, 2000))).toEqual([]);
-    expect(broker2.resting()).toHaveLength(1);
   });
 
   it('does not fill order on quotes for another symbol', () => {
     const broker = new PaperBroker(defaultConfig);
-    broker.onQuote(q(100.0, 100.1, 1000, 'BTCUSDT'));
+    onQuote(broker, q(100.0, 100.1, 1000, 'BTCUSDT'));
     broker.place(makeOrder({ symbol: 'BTCUSDT', limitPrice: 100.0 }), 1000);
 
-    const events = broker.onQuote(q(50.0, 51.0, 2000, 'ETHUSDT'));
+    const events = onQuote(broker, q(50.0, 51.0, 2000, 'ETHUSDT'));
     expect(events).toEqual([]);
     expect(broker.resting()).toHaveLength(1);
   });
 
   it('does not fill order on a quote with the same time as placement', () => {
     const broker = new PaperBroker(defaultConfig);
-    broker.onQuote(q(100.0, 100.1, 900));
+    onQuote(broker, q(100.0, 100.1, 900));
     broker.place(makeOrder({ orderId: 'o1', side: 'buy', limitPrice: 100.0 }), 1000);
 
     // Quote stamped 1000 (same as placement) -> no fill
-    expect(broker.onQuote(q(99.8, 99.9, 1000))).toEqual([]);
+    expect(onQuote(broker, q(99.8, 99.9, 1000))).toEqual([]);
     expect(broker.resting()).toHaveLength(1);
 
     // Stamped 1001 -> fill
-    const events = broker.onQuote(q(99.8, 99.9, 1001));
+    const events = onQuote(broker, q(99.8, 99.9, 1001));
     expect(events).toHaveLength(1);
     expect(events[0].kind).toBe('fill');
     expect(broker.resting()).toEqual([]);
@@ -359,34 +454,34 @@ describe('PaperBroker', () => {
   it('expires order before fill when quote time reaches expiresAt', () => {
     // Case 1: expiresAt 3000, quote at 3000 -> expires, no fill
     const broker1 = new PaperBroker(defaultConfig);
-    broker1.onQuote(q(100.0, 100.1, 1000));
+    onQuote(broker1, q(100.0, 100.1, 1000));
     broker1.place(makeOrder({ orderId: 'o1', limitPrice: 100.0, expiresAt: 3000 }), 1000);
 
-    expect(broker1.onQuote(q(99.8, 99.9, 3000))).toEqual([
+    expect(onQuote(broker1, q(99.8, 99.9, 3000))).toEqual([
       { kind: 'expired', orderId: 'o1', t: 3000 },
     ]);
     expect(broker1.resting()).toEqual([]);
 
     // Case 2: expiresAt 3001, quote at 3000 -> fills
     const broker2 = new PaperBroker(defaultConfig);
-    broker2.onQuote(q(100.0, 100.1, 1000));
+    onQuote(broker2, q(100.0, 100.1, 1000));
     broker2.place(makeOrder({ orderId: 'o2', limitPrice: 100.0, expiresAt: 3001 }), 1000);
 
-    const events = broker2.onQuote(q(99.8, 99.9, 3000));
+    const events = onQuote(broker2, q(99.8, 99.9, 3000));
     expect(events).toHaveLength(1);
     expect(events[0].kind).toBe('fill');
   });
 
   it('expires resting order across symbols on any quote', () => {
     const broker = new PaperBroker(defaultConfig);
-    broker.onQuote(q(2000.0, 2001.0, 1000, 'ETHUSDT'));
+    onQuote(broker, q(2000.0, 2001.0, 1000, 'ETHUSDT'));
     broker.place(
       makeOrder({ orderId: 'eth1', symbol: 'ETHUSDT', limitPrice: 2000.0, expiresAt: 3000 }),
       1000,
     );
 
     // BTCUSDT quote at t 3000 expires ETHUSDT order
-    const events = broker.onQuote(q(100.0, 100.1, 3000, 'BTCUSDT'));
+    const events = onQuote(broker, q(100.0, 100.1, 3000, 'BTCUSDT'));
     expect(events).toEqual([
       { kind: 'expired', orderId: 'eth1', t: 3000 },
     ]);
@@ -395,7 +490,7 @@ describe('PaperBroker', () => {
 
   it('expires orders by time alone with onTime() and never fills', () => {
     const broker = new PaperBroker(defaultConfig);
-    broker.onQuote(q(100.0, 100.1, 1000));
+    onQuote(broker, q(100.0, 100.1, 1000));
     broker.place(makeOrder({ orderId: 'o1', expiresAt: 3000 }), 1000);
 
     expect(broker.onTime(2999)).toEqual([]);
@@ -412,7 +507,7 @@ describe('PaperBroker', () => {
 
   it('cancels resting order and ignores subsequent cancels and fills', () => {
     const broker = new PaperBroker(defaultConfig);
-    broker.onQuote(q(100.0, 100.1, 1000));
+    onQuote(broker, q(100.0, 100.1, 1000));
     broker.place(makeOrder({ orderId: 'o1', limitPrice: 100.0 }), 1000);
 
     expect(broker.cancel('o1', 2000)).toEqual([
@@ -421,12 +516,21 @@ describe('PaperBroker', () => {
     expect(broker.cancel('o1', 2000)).toEqual([]);
 
     // A cancelled order does not fill on a later through quote
-    expect(broker.onQuote(q(99.8, 99.9, 3000))).toEqual([]);
+    expect(onQuote(broker, q(99.8, 99.9, 3000))).toEqual([]);
+  });
+
+  it('cancel with NaN t returns [] and keeps order resting', () => {
+    const broker = new PaperBroker(defaultConfig);
+    onQuote(broker, q(100.0, 100.1, 1000));
+    broker.place(makeOrder({ orderId: 'o1', limitPrice: 100.0 }), 1000);
+
+    expect(broker.cancel('o1', Number.NaN)).toEqual([]);
+    expect(broker.resting()).toHaveLength(1);
   });
 
   it('rejects duplicate_order and keeps original order resting', () => {
     const broker = new PaperBroker(defaultConfig);
-    broker.onQuote(q(100.0, 100.1, 1000));
+    onQuote(broker, q(100.0, 100.1, 1000));
     broker.place(makeOrder({ orderId: 'o1', limitPrice: 100.0, qty: 1 }), 1000);
 
     expect(
@@ -443,38 +547,105 @@ describe('PaperBroker', () => {
 
   it('returns events in placement order with expiries first then fills', () => {
     const broker = new PaperBroker(defaultConfig);
-    broker.onQuote(q(100.0, 100.1, 1000));
+    onQuote(broker, q(100.0, 100.1, 1000));
 
     // Two resting buys placed in order A then B
     broker.place(makeOrder({ orderId: 'A', limitPrice: 100.0 }), 1000);
     broker.place(makeOrder({ orderId: 'B', limitPrice: 100.0 }), 1000);
 
-    const fillEvents = broker.onQuote(q(99.8, 99.9, 2000));
+    const fillEvents = onQuote(broker, q(99.8, 99.9, 2000));
     expect(fillEvents.map((e) => e.orderId)).toEqual(['A', 'B']);
 
     // One expiring and one filling: expiry comes first
     const broker2 = new PaperBroker(defaultConfig);
-    broker2.onQuote(q(100.0, 100.1, 1000));
+    onQuote(broker2, q(100.0, 100.1, 1000));
     broker2.place(makeOrder({ orderId: 'fillOrder', limitPrice: 100.0, expiresAt: null }), 1000);
     broker2.place(makeOrder({ orderId: 'expireOrder', limitPrice: 100.0, expiresAt: 3000 }), 1000);
 
-    const mixedEvents = broker2.onQuote(q(99.8, 99.9, 3000));
+    const mixedEvents = onQuote(broker2, q(99.8, 99.9, 3000));
     expect(mixedEvents.map((e) => ({ kind: e.kind, orderId: e.orderId }))).toEqual([
       { kind: 'expired', orderId: 'expireOrder' },
       { kind: 'fill', orderId: 'fillOrder' },
     ]);
   });
 
+  it('handles latency window: rejected would_cross if marketable, fills only when live', () => {
+    const latencyConfig: BrokerConfig = {
+      ...defaultConfig,
+      ackLatencyMs: 200,
+    };
+
+    // Case 1: through quote 99.8 / 99.9 at t 1100 does NOT fill and rejects would_cross
+    const broker1 = new PaperBroker(latencyConfig);
+    onQuote(broker1, q(100.0, 100.1, 1000));
+    broker1.place(makeOrder({ orderId: 'o1', side: 'buy', limitPrice: 100.0 }), 1000);
+    const events1 = onQuote(broker1, q(99.8, 99.9, 1100));
+    expect(events1).toEqual([
+      { kind: 'rejected', orderId: 'o1', t: 1100, reason: 'would_cross' },
+    ]);
+    expect(broker1.resting()).toEqual([]);
+
+    // Case 2: quote 99.9 / 100.0 at t 1100 (ask touches limit) also rejects would_cross
+    const broker2 = new PaperBroker(latencyConfig);
+    onQuote(broker2, q(100.0, 100.1, 1000));
+    broker2.place(makeOrder({ orderId: 'o2', side: 'buy', limitPrice: 100.0 }), 1000);
+    const events2 = onQuote(broker2, q(99.9, 100.0, 1100));
+    expect(events2).toEqual([
+      { kind: 'rejected', orderId: 'o2', t: 1100, reason: 'would_cross' },
+    ]);
+    expect(broker2.resting()).toEqual([]);
+
+    // Case 3: quote 100.0 / 100.1 at t 1100 does nothing, then through quote 99.8 / 99.9 at t 1200 (exactly liveAt) fills at 100.0 as maker
+    const broker3 = new PaperBroker(latencyConfig);
+    onQuote(broker3, q(100.0, 100.1, 1000));
+    broker3.place(makeOrder({ orderId: 'o3', side: 'buy', limitPrice: 100.0 }), 1000);
+    expect(onQuote(broker3, q(100.0, 100.1, 1100))).toEqual([]);
+    expect(broker3.resting()).toHaveLength(1);
+    const events3 = onQuote(broker3, q(99.8, 99.9, 1200));
+    expect(events3).toEqual([
+      {
+        kind: 'fill',
+        orderId: 'o3',
+        symbol: defaultSymbol,
+        side: 'buy',
+        price: 100.0,
+        qty: 1,
+        fee: 0.0002 * 100.0 * 1,
+        liquidity: 'maker',
+        t: 1200,
+        bid: 99.8,
+        ask: 99.9,
+      },
+    ]);
+    expect(broker3.resting()).toEqual([]);
+
+    // Case 4: dip and recovery: quote 100.0 / 100.1 at t 1100, then 100.0 / 100.1 at t 1250: no fill, order rests
+    const broker4 = new PaperBroker(latencyConfig);
+    onQuote(broker4, q(100.0, 100.1, 1000));
+    broker4.place(makeOrder({ orderId: 'o4', side: 'buy', limitPrice: 100.0 }), 1000);
+    expect(onQuote(broker4, q(100.0, 100.1, 1100))).toEqual([]);
+    expect(onQuote(broker4, q(100.0, 100.1, 1250))).toEqual([]);
+    expect(broker4.resting()).toHaveLength(1);
+  });
+
   it('drops a restored order that is not a well-formed limit order, so it can never fill at a null price', () => {
     const good = { ...makeOrder({ orderId: 'good', side: 'sell', type: 'limit', limitPrice: 100.1 }), createdAt: 500 };
     const noPrice = { ...makeOrder({ orderId: 'no-price', side: 'sell', type: 'limit', limitPrice: null }), createdAt: 500 };
     const market = { ...makeOrder({ orderId: 'market', side: 'sell', type: 'market', limitPrice: null }), createdAt: 500 };
-    const badQty = { ...makeOrder({ orderId: 'bad-qty', side: 'sell', type: 'limit', limitPrice: 100.1, qty: NaN }), createdAt: 500 };
+    const badQty = { ...makeOrder({ orderId: 'bad-qty', side: 'sell', type: 'limit', limitPrice: 100.1, qty: Number.NaN }), createdAt: 500 };
     const broker = new PaperBroker(defaultConfig, [good, noPrice, market, badQty]);
     expect(broker.resting().map((o) => o.orderId)).toEqual(['good']);
-    const events = broker.onQuote(q(100.2, 100.3, 1000));
+    const events = onQuote(broker, q(100.2, 100.3, 1000));
     expect(events).toHaveLength(1);
     expect(events[0]).toMatchObject({ kind: 'fill', orderId: 'good', price: 100.1 });
+  });
+
+  it('drops restored orders with NaN expiresAt or invalid side', () => {
+    const good = { ...makeOrder({ orderId: 'good', side: 'sell', type: 'limit', limitPrice: 100.1 }), createdAt: 500 };
+    const nanExpiry = { ...makeOrder({ orderId: 'nan-exp', side: 'sell', type: 'limit', limitPrice: 100.1, expiresAt: Number.NaN }), createdAt: 500 };
+    const badSide = { ...makeOrder({ orderId: 'bad-side', side: 'BUY' as unknown as OrderSide, type: 'limit', limitPrice: 100.1 }), createdAt: 500 };
+    const broker = new PaperBroker(defaultConfig, [good, nanExpiry, badSide]);
+    expect(broker.resting().map((o) => o.orderId)).toEqual(['good']);
   });
 
   it('restores resting orders in constructor and drops duplicate orderId', () => {
@@ -515,7 +686,7 @@ describe('PaperBroker', () => {
     const broker = new PaperBroker(defaultConfig, [orderA, orderB, orderDupA]);
     expect(broker.resting().map((o) => o.orderId)).toEqual(['A', 'B']);
 
-    const events = broker.onQuote(q(99.8, 99.9, 2000));
+    const events = onQuote(broker, q(99.8, 99.9, 2000));
     expect(events.map((e) => e.orderId)).toEqual(['A', 'B']);
     expect(events.every((e) => e.kind === 'fill')).toBe(true);
     expect(broker.resting()).toEqual([]);
@@ -525,7 +696,7 @@ describe('PaperBroker', () => {
     const broker = new PaperBroker(defaultConfig);
 
     const quoteInput = Object.freeze(q(100.0, 100.1, 1000));
-    expect(() => broker.onQuote(quoteInput)).not.toThrow();
+    expect(() => onQuote(broker, quoteInput)).not.toThrow();
 
     const orderInput = Object.freeze(makeOrder({ orderId: 'o1', limitPrice: 100.0 }));
     expect(() => broker.place(orderInput, 1000)).not.toThrow();
