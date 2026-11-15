@@ -153,6 +153,13 @@ export const LEDGER: readonly LedgerEntry[] = [
     source:
       'scripts/research/py/horizon/l1/lock.py (LEDGER_ID horizon-l1, TRIALS = 6: forced-sell long and forced-buy short x exits at E + 30, 60 and 120 minutes), taker orders 5 minutes after the end of a liquidation burst on Lighter perpetuals, one read of the fold and the liquidation-only pass 2025-01-17 to 2026-06-30 (the slice from 2026-07-01 stays unread). The matched-control claim line and the entry-offset profile add no trial. Registration anchor: scripts/research/py/records/horizon_l1_registration.json.',
   },
+  {
+    id: 'horizon-l1c',
+    date: '2026-11-14',
+    trials: 1,
+    source:
+      'scripts/research/py/horizon/l1c/lock.py (LEDGER_ID horizon-l1c, JUDGED_TRIALS = S-120 only): the confirmation read of the one passing trial of horizon-l1 (a long 5 minutes after forced selling ends, exit order at E + 120 minutes) on Lighter perpetuals for 2026-07-01 to 2026-10-31, one read, level 0.05, the same four clauses. The five other trial ids are computed for description only and the matched-control claim line, the 2026-07-10 split and the flagged-day view add no trial. Registration anchor: scripts/research/py/records/horizon_l1c_registration.json.',
+  },
 ];
 
 /** Sum of trials over the ledger, or over the entries up to and including `throughId`. */
