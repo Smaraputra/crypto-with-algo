@@ -167,6 +167,13 @@ export const LEDGER: readonly LedgerEntry[] = [
     source:
       'scripts/research/v9-columns.ts (RESULT block) and scripts/research/v9-power.ts: one historical run of the v9 reversal-family direction on dataset e84cd66dbe01, declared before it ran. 1 trial for the v9 score, 12 for the state test (3 state splits x 2 scores x 2 judged timeframes, no rule met), 1 for the per-coin forward statistic. In-sample and descriptive: no rule was promoted and no forward slot was registered (the two forward designs crossed in 7 and 1 of 300 simulated runs).',
   },
+  {
+    id: 'pilot-p1',
+    date: '2026-11-15',
+    trials: 2,
+    source:
+      'scripts/research/pilot-p1.ts PILOT_P1_LOCK (signed by the owner 2026-11-15): policy P1-A (4h trend-category tail rule, per-coin trailing cutoffs) and its control (v8 composite calls beyond 28), one run on datasets e84cd66dbe01 and 11c87b9c8a97 for 2022-01-01 to 2026-06-30. The six views per policy (stressed costs, long, short, BTC-hedged) and the power statement are views of the two trials and add none. It picks the paper engine first rule and proves no edge.',
+  },
 ];
 
 /** Sum of trials over the ledger, or over the entries up to and including `throughId`. */
