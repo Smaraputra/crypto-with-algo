@@ -81,6 +81,10 @@ export interface TraderPositionRecord {
   qty: number;
   entryPrice: number;
   entryT: number;
+  /** Leverage the position was opened at. Its initial margin is qty * entryPrice / leverage. */
+  leverage: number;
+  /** Isolated-margin liquidation price fixed at entry. Null when the model gives none (a 1x long). */
+  liquidationPrice: number | null;
   exitPlan: TraderExitPlan;
   status: PositionStatus;
   exitPrice: number | null;
@@ -119,6 +123,10 @@ export interface TraderEngineState {
   changedAt: number | null;
   evaluateNowRequestedAt: number | null;
   flattenRequestedAt: number | null;
+  /** When the engine finished the last flatten request. A request is open while flattenRequestedAt is later than this. */
+  flattenHandledAt: number | null;
+  /** Open time of the last bar whose entries the engine finished placing. */
+  lastEvaluatedBarT: number | null;
   heartbeatAt: number | null;
   engineVersion: number | null;
 }
@@ -131,6 +139,66 @@ export const DEFAULT_ENGINE_STATE: TraderEngineState = {
   changedAt: null,
   evaluateNowRequestedAt: null,
   flattenRequestedAt: null,
+  flattenHandledAt: null,
+  lastEvaluatedBarT: null,
   heartbeatAt: null,
   engineVersion: null,
 };
+
+/** One row per book: what the paper account started with and the day fields of the daily loss stop. */
+export interface TraderAccountRecord {
+  book: TraderBook;
+  /** Paper balance the book started with, in USDT. */
+  startBalance: number;
+  /** Leverage of new positions of this book. */
+  leverage: number;
+  /** UTC day (YYYY-MM-DD) the two day fields belong to. */
+  dayKey: string;
+  /** Equity at 00:00 UTC of dayKey, or at the first mark of that day. */
+  equityAtDayStart: number;
+  /** Lowest marked equity seen on dayKey. */
+  dayLowEquity: number;
+  updatedAt: number;
+}
+
+export const FUNDING_MARK_SOURCES = ['venue', 'feed_mid'] as const;
+export type FundingMarkSource = (typeof FUNDING_MARK_SOURCES)[number];
+
+/** One funding settlement charged to one position. Written once per (positionId, fundingTime). */
+export interface TraderFundingRecord {
+  positionId: string;
+  book: TraderBook;
+  symbol: string;
+  /** Settlement time of the venue, epoch ms. */
+  fundingTime: number;
+  /** The settled funding rate as a fraction (0.0001 is 1 bp). */
+  rate: number;
+  /** Mark price the payment was computed at. */
+  markPrice: number;
+  /** 'venue': the mark price of the venue's settlement row. 'feed_mid': the engine's own mid, used when the venue row carried none. */
+  markSource: FundingMarkSource;
+  side: PositionSide;
+  qty: number;
+  /** In quote units. Positive is paid by the book, negative is received. */
+  amount: number;
+  recordedAt: number;
+}
+
+/** One scored bar. The engine scores USDT-M perpetual bars, never spot bars. */
+export interface TraderScoreRecord {
+  symbol: string;
+  interval: string;
+  /** Open time of the scored bar. */
+  barT: number;
+  engineVersion: number;
+  /** Market the candles came from. */
+  source: 'perp';
+  score: number;
+  tier: string;
+  components: Array<{ category: string; score: number; weight: number }>;
+  /** What went in, for the explain query. */
+  inputs: { candles: number; htfCandles: number; hasFutures: boolean; hasSentiment: boolean; hasHtf: boolean };
+  /** The production v8 score of the same bar (computed on SPOT candles) when a stored row exists. Comparison only, never an input of a decision. */
+  spotScore: number | null;
+  createdAt: number;
+}

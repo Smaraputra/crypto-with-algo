@@ -1,0 +1,806 @@
+import type { ParsedVenueFilter } from '@/lib/venue-filters';
+import type { EnterIntent, SizingSkipReason } from './intents';
+import { sizeEntry } from './intents';
+import type { MarginConfig } from './margin';
+import { liquidationFee, liquidationPrice, realisedPnlOnClose } from './margin';
+import type { BrokerRejectReason, PaperBroker } from './paper-broker';
+import type { RiskBlockReason, RiskCaps, RiskOrder, RiskState } from './risk';
+import { checkOrder, consumeOperatorFlatten } from './risk';
+import { DuplicateRecordError } from './store';
+import type {
+  OrderSide,
+  TraderAuditRecord,
+  TraderBook,
+  TraderFillRecord,
+  TraderOrderRecord,
+  TraderPositionRecord,
+} from './types';
+
+/** The store functions this module writes through. The real store module satisfies it. */
+export interface ExecStore {
+  insertPosition(rec: TraderPositionRecord): Promise<void>;
+  insertOrder(rec: TraderOrderRecord): Promise<void>;
+  insertFill(rec: TraderFillRecord): Promise<void>;
+  closePosition(
+    positionId: string,
+    patch: {
+      exitPrice: number;
+      exitT: number;
+      exitReason: string;
+      fees: number;
+      funding: number;
+      realisedPnl: number;
+    }
+  ): Promise<boolean>;
+  sumFunding(positionId: string): Promise<number>;
+  appendAudit(row: TraderAuditRecord): Promise<void>;
+}
+
+export interface ExecDeps {
+  store: ExecStore;
+  broker: PaperBroker;
+  newId: () => string;
+  engineVersion: number;
+}
+
+export type EntryResult =
+  | { status: 'filled'; orderId: string; positionId: string; qty: number; price: number; fee: number; notional: number }
+  | { status: 'skipped'; reason: SizingSkipReason | 'no_quote' | 'no_filter' | 'unsupported_order_type'; detail: string }
+  | { status: 'blocked'; reason: RiskBlockReason; detail: string }
+  | { status: 'rejected'; reason: BrokerRejectReason }
+  | { status: 'conflict'; detail: string };
+
+export async function executeEntry(
+  args: {
+    book: TraderBook;
+    intent: EnterIntent;
+    riskState: RiskState;
+    caps: RiskCaps;
+    /** Fraction of equity posted as margin for the position. */
+    sizeFraction: number;
+    margin: MarginConfig;
+    filter: ParsedVenueFilter | undefined;
+    now: number;
+    /** 'engine' or a caller label, for the audit rows. */
+    caller: string;
+  },
+  deps: ExecDeps
+): Promise<{ result: EntryResult; riskState: RiskState }> {
+  const { book, intent, riskState, caps, sizeFraction, margin, filter, now, caller } = args;
+
+  // 1. intent.orderType !== 'market': skipped, unsupported_order_type
+  if (intent.orderType !== 'market') {
+    const detail = `orderType ${intent.orderType} is not supported, expected market`;
+    await deps.store.appendAudit({
+      t: now,
+      kind: 'entry_skipped',
+      caller,
+      engineVersion: deps.engineVersion,
+      book,
+      symbol: intent.symbol,
+      detail: {
+        symbol: intent.symbol,
+        reason: 'unsupported_order_type',
+        detail,
+        score: intent.score,
+        signalBarT: intent.signalBarT,
+      },
+    });
+    return {
+      result: { status: 'skipped', reason: 'unsupported_order_type', detail },
+      riskState,
+    };
+  }
+
+  // 2. filter undefined: skipped, no_filter
+  if (!filter) {
+    const detail = `venue filter missing for ${intent.symbol}`;
+    await deps.store.appendAudit({
+      t: now,
+      kind: 'entry_skipped',
+      caller,
+      engineVersion: deps.engineVersion,
+      book,
+      symbol: intent.symbol,
+      detail: {
+        symbol: intent.symbol,
+        reason: 'no_filter',
+        detail,
+        score: intent.score,
+        signalBarT: intent.signalBarT,
+      },
+    });
+    return {
+      result: { status: 'skipped', reason: 'no_filter', detail },
+      riskState,
+    };
+  }
+
+  // 3. quote = deps.broker.lastQuote(intent.symbol). Null: skipped, no_quote.
+  // The reference price is quote.ask for a long and quote.bid for a short.
+  const quote = deps.broker.lastQuote(intent.symbol);
+  if (!quote) {
+    const detail = `no quote available for ${intent.symbol}`;
+    await deps.store.appendAudit({
+      t: now,
+      kind: 'entry_skipped',
+      caller,
+      engineVersion: deps.engineVersion,
+      book,
+      symbol: intent.symbol,
+      detail: {
+        symbol: intent.symbol,
+        reason: 'no_quote',
+        detail,
+        score: intent.score,
+        signalBarT: intent.signalBarT,
+      },
+    });
+    return {
+      result: { status: 'skipped', reason: 'no_quote', detail },
+      riskState,
+    };
+  }
+
+  const price = intent.side === 'long' ? quote.ask : quote.bid;
+
+  // 4. sizeEntry({ equity: riskState.equity, sizeFraction, leverage: margin.leverage, price, orderType: 'market', filter }).
+  // Not ok: skipped with its reason and detail.
+  const sizing = sizeEntry({
+    equity: riskState.equity,
+    sizeFraction,
+    leverage: margin.leverage,
+    price,
+    orderType: 'market',
+    filter,
+  });
+  if (!sizing.ok) {
+    await deps.store.appendAudit({
+      t: now,
+      kind: 'entry_skipped',
+      caller,
+      engineVersion: deps.engineVersion,
+      book,
+      symbol: intent.symbol,
+      detail: {
+        symbol: intent.symbol,
+        reason: sizing.reason,
+        detail: sizing.detail,
+        score: intent.score,
+        signalBarT: intent.signalBarT,
+      },
+    });
+    return {
+      result: { status: 'skipped', reason: sizing.reason, detail: sizing.detail },
+      riskState,
+    };
+  }
+
+  // 5. checkOrder({ role: 'entry', symbol, notional: sizing.notional }, riskState, caps). Not allowed: blocked.
+  const riskDecision = checkOrder(
+    { role: 'entry', symbol: intent.symbol, notional: sizing.notional },
+    riskState,
+    caps
+  );
+  if (!riskDecision.allow) {
+    await deps.store.appendAudit({
+      t: now,
+      kind: 'risk_block',
+      caller,
+      engineVersion: deps.engineVersion,
+      book,
+      symbol: intent.symbol,
+      detail: {
+        symbol: intent.symbol,
+        reason: riskDecision.reason,
+        detail: riskDecision.detail,
+        score: intent.score,
+        signalBarT: intent.signalBarT,
+      },
+    });
+    return {
+      result: { status: 'blocked', reason: riskDecision.reason, detail: riskDecision.detail },
+      riskState,
+    };
+  }
+
+  // 6. orderId = deps.newId(). events = deps.broker.place(...)
+  const orderId = deps.newId();
+  const brokerSide: OrderSide = intent.side === 'long' ? 'buy' : 'sell';
+  const events = deps.broker.place(
+    {
+      orderId,
+      symbol: intent.symbol,
+      side: brokerSide,
+      type: 'market',
+      limitPrice: null,
+      qty: sizing.qty,
+      tickSize: filter.tickSize,
+      expiresAt: null,
+    },
+    now
+  );
+
+  const [firstEvent, ...extraEvents] = events;
+  if (!firstEvent || extraEvents.length > 0) {
+    throw new Error(`expected broker event, got ${events.length}`);
+  }
+
+  // A rejected event: write order row with status: 'rejected', then audit row order_rejected
+  if (firstEvent.kind === 'rejected') {
+    const orderRecord: TraderOrderRecord = {
+      orderId,
+      book,
+      engineVersion: deps.engineVersion,
+      ruleId: intent.ruleId,
+      symbol: intent.symbol,
+      side: brokerSide,
+      type: 'market',
+      role: 'entry',
+      limitPrice: null,
+      qty: sizing.qty,
+      status: 'rejected',
+      positionId: null,
+      signalBarT: intent.signalBarT,
+      replacesOrderId: null,
+      reason: intent.reason,
+      createdAt: now,
+      expiresAt: null,
+      closedAt: now,
+      closeReason: firstEvent.reason,
+    };
+    await deps.store.insertOrder(orderRecord);
+    await deps.store.appendAudit({
+      t: now,
+      kind: 'order_rejected',
+      caller,
+      engineVersion: deps.engineVersion,
+      book,
+      symbol: intent.symbol,
+      detail: { orderId, symbol: intent.symbol, reason: firstEvent.reason },
+    });
+    return {
+      result: { status: 'rejected', reason: firstEvent.reason },
+      riskState,
+    };
+  }
+
+  if (firstEvent.kind !== 'fill') {
+    throw new Error(`expected fill event from market order, got ${firstEvent.kind}`);
+  }
+
+  const fill = firstEvent;
+
+  // 7. On the fill, positionId = deps.newId() and write, in THIS order:
+  const positionId = deps.newId();
+  const positionRecord: TraderPositionRecord = {
+    positionId,
+    book,
+    engineVersion: deps.engineVersion,
+    ruleId: intent.ruleId,
+    symbol: intent.symbol,
+    side: intent.side,
+    qty: fill.qty,
+    entryPrice: fill.price,
+    entryT: fill.t,
+    leverage: margin.leverage,
+    liquidationPrice: liquidationPrice(intent.side, fill.price, margin),
+    exitPlan: { timeStopAt: intent.timeStopAt, stopPrice: null },
+    status: 'open',
+    exitPrice: null,
+    exitT: null,
+    exitReason: null,
+    fees: fill.fee,
+    funding: 0,
+    realisedPnl: null,
+  };
+
+  try {
+    await deps.store.insertPosition(positionRecord);
+  } catch (err) {
+    if (
+      err instanceof DuplicateRecordError ||
+      (err as { name?: string })?.name === 'DuplicateRecordError'
+    ) {
+      const detailMsg = (err as Error).message;
+      await deps.store.appendAudit({
+        t: now,
+        kind: 'entry_conflict',
+        caller,
+        engineVersion: deps.engineVersion,
+        book,
+        symbol: intent.symbol,
+        detail: { orderId, symbol: intent.symbol, detail: detailMsg },
+      });
+      return {
+        result: { status: 'conflict', detail: detailMsg },
+        riskState,
+      };
+    }
+    throw err;
+  }
+
+  // 7b. insertOrder
+  const orderRecord: TraderOrderRecord = {
+    orderId,
+    book,
+    engineVersion: deps.engineVersion,
+    ruleId: intent.ruleId,
+    symbol: intent.symbol,
+    side: fill.side,
+    type: 'market',
+    role: 'entry',
+    limitPrice: null,
+    qty: fill.qty,
+    status: 'filled',
+    positionId,
+    signalBarT: intent.signalBarT,
+    replacesOrderId: null,
+    reason: intent.reason,
+    createdAt: now,
+    expiresAt: null,
+    closedAt: fill.t,
+    closeReason: 'filled',
+  };
+  await deps.store.insertOrder(orderRecord);
+
+  // 7c. insertFill
+  const fillRecord: TraderFillRecord = {
+    fillId: `${orderId}:1`,
+    orderId,
+    book,
+    engineVersion: deps.engineVersion,
+    symbol: intent.symbol,
+    side: fill.side,
+    price: fill.price,
+    qty: fill.qty,
+    fee: fill.fee,
+    liquidity: fill.liquidity,
+    t: fill.t,
+    bid: fill.bid,
+    ask: fill.ask,
+  };
+  await deps.store.insertFill(fillRecord);
+
+  // 7d. appendAudit
+  const notional = fill.qty * fill.price;
+  await deps.store.appendAudit({
+    t: now,
+    kind: 'order_filled',
+    caller,
+    engineVersion: deps.engineVersion,
+    book,
+    symbol: intent.symbol,
+    detail: {
+      orderId,
+      positionId,
+      role: 'entry',
+      side: fill.side,
+      qty: fill.qty,
+      price: fill.price,
+      fee: fill.fee,
+      notional,
+      score: intent.score,
+      signalBarT: intent.signalBarT,
+    },
+  });
+
+  // 8. Result filled. The returned riskState is a NEW object
+  const nextRiskState: RiskState = {
+    ...riskState,
+    equity: riskState.equity - fill.fee,
+    openNotional: riskState.openNotional + notional,
+    openPositions: riskState.openPositions + 1,
+    busySymbols: [...riskState.busySymbols, intent.symbol],
+  };
+
+  return {
+    result: {
+      status: 'filled',
+      orderId,
+      positionId,
+      qty: fill.qty,
+      price: fill.price,
+      fee: fill.fee,
+      notional,
+    },
+    riskState: nextRiskState,
+  };
+}
+
+export type ExitResult =
+  | { status: 'closed'; orderId: string; price: number; fee: number; realisedPnl: number }
+  | { status: 'blocked'; reason: RiskBlockReason; detail: string }
+  | { status: 'rejected'; reason: BrokerRejectReason }
+  | { status: 'skipped'; reason: 'no_filter'; detail: string }
+  | { status: 'conflict'; detail: string };
+
+export async function executeExit(
+  args: {
+    /** The stored OPEN position to close in full. */
+    position: TraderPositionRecord;
+    /** The exit as the risk check sees it. Built by the caller. */
+    riskOrder: RiskOrder;
+    riskState: RiskState;
+    caps: RiskCaps;
+    filter: ParsedVenueFilter | undefined;
+    /** Stored as the order's ruleId, for example the rule id or 'operator-flatten'. */
+    ruleId: string;
+    /** Stored as the position's exitReason and the order's reason. */
+    reason: string;
+    now: number;
+    caller: string;
+  },
+  deps: ExecDeps
+): Promise<ExitResult> {
+  const { position, riskOrder, riskState, caps, filter, ruleId, reason, now, caller } = args;
+
+  // 1. filter undefined: skipped, no_filter (no audit row)
+  if (!filter) {
+    return {
+      status: 'skipped',
+      reason: 'no_filter',
+      detail: `venue filter missing for ${position.symbol}`,
+    };
+  }
+
+  // 2. The order that is checked must be the order that is placed, on the position that is closed.
+  // Result blocked with reason exit_not_reducing (and one risk_block audit row, as in step 3) unless ALL hold.
+  const checkedPosition = riskOrder.role === 'exit' ? riskOrder.position : null;
+  const qtyTolerance = position.qty * 1e-9;
+  const matchesStoredPosition =
+    position.status === 'open' &&
+    riskOrder.role === 'exit' &&
+    checkedPosition !== null &&
+    riskOrder.symbol === position.symbol &&
+    checkedPosition.symbol === position.symbol &&
+    checkedPosition.side === position.side &&
+    Math.abs(checkedPosition.qty - position.qty) <= qtyTolerance &&
+    Math.abs(riskOrder.qty - position.qty) <= qtyTolerance;
+
+  if (!matchesStoredPosition || riskOrder.role !== 'exit') {
+    const detail = 'exit order does not match open position';
+    await deps.store.appendAudit({
+      t: now,
+      kind: 'risk_block',
+      caller,
+      engineVersion: deps.engineVersion,
+      book: position.book,
+      symbol: position.symbol,
+      detail: {
+        symbol: position.symbol,
+        positionId: position.positionId,
+        reason: 'exit_not_reducing',
+        detail,
+        role: 'exit',
+      },
+    });
+    return {
+      status: 'blocked',
+      reason: 'exit_not_reducing',
+      detail,
+    };
+  }
+
+  // 3. checkOrder(riskOrder, riskState, caps).
+  const decision = checkOrder(riskOrder, riskState, caps);
+  if (!decision.allow) {
+    await deps.store.appendAudit({
+      t: now,
+      kind: 'risk_block',
+      caller,
+      engineVersion: deps.engineVersion,
+      book: position.book,
+      symbol: position.symbol,
+      detail: {
+        symbol: position.symbol,
+        positionId: position.positionId,
+        reason: decision.reason,
+        detail: decision.detail,
+        role: 'exit',
+      },
+    });
+    return {
+      status: 'blocked',
+      reason: decision.reason,
+      detail: decision.detail,
+    };
+  }
+
+  // Allowed: consume operator flatten marker immediately before broker placement
+  consumeOperatorFlatten(riskOrder);
+
+  // 4. The order closes the position in full: side is riskOrder.side, qty is position.qty.
+  const orderId = deps.newId();
+  const events = deps.broker.place(
+    {
+      orderId,
+      symbol: position.symbol,
+      side: riskOrder.side,
+      type: 'market',
+      limitPrice: null,
+      qty: position.qty,
+      tickSize: filter.tickSize,
+      expiresAt: null,
+    },
+    now
+  );
+
+  const [firstEvent, ...extraEvents] = events;
+  if (!firstEvent || extraEvents.length > 0) {
+    throw new Error(`expected broker event, got ${events.length}`);
+  }
+
+  // A rejected event: result rejected with the broker's reason. NO order row and NO audit row
+  if (firstEvent.kind === 'rejected') {
+    return {
+      status: 'rejected',
+      reason: firstEvent.reason,
+    };
+  }
+
+  if (firstEvent.kind !== 'fill') {
+    throw new Error(`expected fill event from market order, got ${firstEvent.kind}`);
+  }
+
+  const fill = firstEvent;
+
+  // 5. On the fill
+  const funding = await deps.store.sumFunding(position.positionId);
+  const fees = position.fees + fill.fee;
+  const realisedPnl = realisedPnlOnClose(
+    position.side,
+    position.qty,
+    position.entryPrice,
+    fill.price,
+    fees,
+    funding
+  );
+
+  // 5a. closePosition
+  const closed = await deps.store.closePosition(position.positionId, {
+    exitPrice: fill.price,
+    exitT: fill.t,
+    exitReason: reason,
+    fees,
+    funding,
+    realisedPnl,
+  });
+
+  if (!closed) {
+    const detailMsg = 'position is no longer open';
+    await deps.store.appendAudit({
+      t: now,
+      kind: 'exit_conflict',
+      caller,
+      engineVersion: deps.engineVersion,
+      book: position.book,
+      symbol: position.symbol,
+      detail: {
+        orderId,
+        positionId: position.positionId,
+        symbol: position.symbol,
+        detail: detailMsg,
+      },
+    });
+    return {
+      status: 'conflict',
+      detail: detailMsg,
+    };
+  }
+
+  // 5b. insertOrder
+  const orderRecord: TraderOrderRecord = {
+    orderId,
+    book: position.book,
+    engineVersion: deps.engineVersion,
+    ruleId,
+    symbol: position.symbol,
+    side: fill.side,
+    type: 'market',
+    role: 'exit',
+    limitPrice: null,
+    qty: fill.qty,
+    status: 'filled',
+    positionId: position.positionId,
+    signalBarT: null,
+    replacesOrderId: null,
+    reason,
+    createdAt: now,
+    expiresAt: null,
+    closedAt: fill.t,
+    closeReason: 'filled',
+  };
+  await deps.store.insertOrder(orderRecord);
+
+  // 5c. insertFill
+  const fillRecord: TraderFillRecord = {
+    fillId: `${orderId}:1`,
+    orderId,
+    book: position.book,
+    engineVersion: deps.engineVersion,
+    symbol: position.symbol,
+    side: fill.side,
+    price: fill.price,
+    qty: fill.qty,
+    fee: fill.fee,
+    liquidity: fill.liquidity,
+    t: fill.t,
+    bid: fill.bid,
+    ask: fill.ask,
+  };
+  await deps.store.insertFill(fillRecord);
+
+  // 5d. appendAudit
+  await deps.store.appendAudit({
+    t: now,
+    kind: 'position_closed',
+    caller,
+    engineVersion: deps.engineVersion,
+    book: position.book,
+    symbol: position.symbol,
+    detail: {
+      orderId,
+      positionId: position.positionId,
+      side: fill.side,
+      qty: fill.qty,
+      price: fill.price,
+      fee: fill.fee,
+      fees,
+      funding,
+      realisedPnl,
+      reason,
+    },
+  });
+
+  // 6. Result closed
+  return {
+    status: 'closed',
+    orderId,
+    price: fill.price,
+    fee: fill.fee,
+    realisedPnl,
+  };
+}
+
+export type LiquidationResult =
+  | { status: 'closed'; orderId: string; price: number; fee: number; realisedPnl: number }
+  | { status: 'conflict'; detail: string };
+
+/** Closes a position at its liquidation price with the liquidation fee. No broker order and no risk check: the venue would do this by force. */
+export async function executeLiquidation(
+  args: { position: TraderPositionRecord; margin: MarginConfig; now: number },
+  deps: ExecDeps
+): Promise<LiquidationResult> {
+  const { position, margin, now } = args;
+
+  if (position.status !== 'open') {
+    throw new RangeError(
+      `cannot liquidate position with status ${position.status}, expected open`
+    );
+  }
+  if (position.liquidationPrice === null) {
+    throw new RangeError('cannot liquidate position with null liquidationPrice');
+  }
+
+  const liq = position.liquidationPrice;
+  const fee = liquidationFee(position.qty, liq, margin);
+  const funding = await deps.store.sumFunding(position.positionId);
+  const fees = position.fees + fee;
+  const realisedPnl = realisedPnlOnClose(
+    position.side,
+    position.qty,
+    position.entryPrice,
+    liq,
+    fees,
+    funding
+  );
+
+  const orderId = deps.newId();
+
+  // 1. closePosition
+  const closed = await deps.store.closePosition(position.positionId, {
+    exitPrice: liq,
+    exitT: now,
+    exitReason: 'liquidated',
+    fees,
+    funding,
+    realisedPnl,
+  });
+
+  if (!closed) {
+    const detailMsg = 'position is no longer open';
+    await deps.store.appendAudit({
+      t: now,
+      kind: 'exit_conflict',
+      caller: 'engine',
+      engineVersion: deps.engineVersion,
+      book: position.book,
+      symbol: position.symbol,
+      detail: {
+        orderId,
+        positionId: position.positionId,
+        symbol: position.symbol,
+        detail: detailMsg,
+      },
+    });
+    return {
+      status: 'conflict',
+      detail: detailMsg,
+    };
+  }
+
+  // 2. insertOrder
+  const orderSide: OrderSide = position.side === 'long' ? 'sell' : 'buy';
+  const orderRecord: TraderOrderRecord = {
+    orderId,
+    book: position.book,
+    engineVersion: deps.engineVersion,
+    ruleId: 'liquidation',
+    symbol: position.symbol,
+    side: orderSide,
+    type: 'market',
+    role: 'exit',
+    limitPrice: null,
+    qty: position.qty,
+    status: 'filled',
+    positionId: position.positionId,
+    signalBarT: null,
+    replacesOrderId: null,
+    reason: 'mark price reached the liquidation price',
+    createdAt: now,
+    expiresAt: null,
+    closedAt: now,
+    closeReason: 'filled',
+  };
+  await deps.store.insertOrder(orderRecord);
+
+  // 3. insertFill
+  const quote = deps.broker.lastQuote(position.symbol);
+  const fillRecord: TraderFillRecord = {
+    fillId: `${orderId}:1`,
+    orderId,
+    book: position.book,
+    engineVersion: deps.engineVersion,
+    symbol: position.symbol,
+    side: orderSide,
+    price: liq,
+    qty: position.qty,
+    fee,
+    liquidity: 'taker',
+    t: now,
+    bid: quote?.bid ?? liq,
+    ask: quote?.ask ?? liq,
+  };
+  await deps.store.insertFill(fillRecord);
+
+  // 4. appendAudit
+  await deps.store.appendAudit({
+    t: now,
+    kind: 'liquidation',
+    caller: 'engine',
+    engineVersion: deps.engineVersion,
+    book: position.book,
+    symbol: position.symbol,
+    detail: {
+      orderId,
+      positionId: position.positionId,
+      side: orderSide,
+      qty: position.qty,
+      price: liq,
+      fee,
+      fees,
+      funding,
+      realisedPnl,
+      reason: 'mark price reached the liquidation price',
+    },
+  });
+
+  return {
+    status: 'closed',
+    orderId,
+    price: liq,
+    fee,
+    realisedPnl,
+  };
+}

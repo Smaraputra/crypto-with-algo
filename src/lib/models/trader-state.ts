@@ -18,6 +18,8 @@ const traderStateSchema = new Schema<ITraderState>(
     changedAt: { type: Number, default: DEFAULT_ENGINE_STATE.changedAt },
     evaluateNowRequestedAt: { type: Number, default: DEFAULT_ENGINE_STATE.evaluateNowRequestedAt },
     flattenRequestedAt: { type: Number, default: DEFAULT_ENGINE_STATE.flattenRequestedAt },
+    flattenHandledAt: { type: Number, default: DEFAULT_ENGINE_STATE.flattenHandledAt },
+    lastEvaluatedBarT: { type: Number, default: DEFAULT_ENGINE_STATE.lastEvaluatedBarT },
     heartbeatAt: { type: Number, default: DEFAULT_ENGINE_STATE.heartbeatAt },
     engineVersion: { type: Number, default: DEFAULT_ENGINE_STATE.engineVersion },
   },

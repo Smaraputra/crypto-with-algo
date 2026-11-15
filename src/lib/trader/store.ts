@@ -1,23 +1,32 @@
+import { TraderAccount } from '@/lib/models/trader-account';
 import { TraderAudit } from '@/lib/models/trader-audit';
 import { TraderFill } from '@/lib/models/trader-fill';
+import { TraderFunding } from '@/lib/models/trader-funding';
 import { TraderOrder } from '@/lib/models/trader-order';
 import { TraderPosition } from '@/lib/models/trader-position';
+import { TraderScore } from '@/lib/models/trader-score';
 import { TraderState } from '@/lib/models/trader-state';
 import {
   DEFAULT_ENGINE_STATE,
+  FUNDING_MARK_SOURCES,
   ORDER_STATUSES,
+  POSITION_SIDES,
   POSITION_STATUSES,
   TRADER_BOOKS,
   TRADER_STATE_KEY,
   type OrderStatus,
+  type PositionSide,
   type PositionStatus,
+  type TraderAccountRecord,
   type TraderAuditRecord,
   type TraderBook,
   type TraderEngineState,
   type TraderExitPlan,
   type TraderFillRecord,
+  type TraderFundingRecord,
   type TraderOrderRecord,
   type TraderPositionRecord,
+  type TraderScoreRecord,
 } from './types';
 
 export class DuplicateRecordError extends Error {
@@ -82,6 +91,24 @@ export function assertSymbol(value: unknown): string {
   return value;
 }
 
+const DAY_KEY_REGEX = /^\d{4}-\d{2}-\d{2}$/;
+
+function assertDayKey(dayKey: unknown): string {
+  if (typeof dayKey !== 'string' || !DAY_KEY_REGEX.test(dayKey)) {
+    throw new RangeError(`dayKey must match YYYY-MM-DD, got ${formatValueType(dayKey)}`);
+  }
+  return dayKey;
+}
+
+const INTERVAL_REGEX = /^[0-9]{1,2}[mhdw]$/;
+
+function assertInterval(value: unknown): string {
+  if (typeof value !== 'string' || !INTERVAL_REGEX.test(value)) {
+    throw new RangeError(`interval must match /^[0-9]{1,2}[mhdw]$/, got ${formatValueType(value)}`);
+  }
+  return value;
+}
+
 function assertOrderStatus(value: unknown): OrderStatus {
   if (typeof value !== 'string' || !(ORDER_STATUSES as readonly string[]).includes(value)) {
     throw new RangeError(`status must be one of ${ORDER_STATUSES.join(', ')}, got ${formatValueType(value)}`);
@@ -94,6 +121,13 @@ function assertPositionStatus(value: unknown): PositionStatus {
     throw new RangeError(`status must be one of ${POSITION_STATUSES.join(', ')}, got ${formatValueType(value)}`);
   }
   return value as PositionStatus;
+}
+
+function assertPositionSide(value: unknown): PositionSide {
+  if (typeof value !== 'string' || !(POSITION_SIDES as readonly string[]).includes(value)) {
+    throw new RangeError(`side must be one of ${POSITION_SIDES.join(', ')}, got ${formatValueType(value)}`);
+  }
+  return value as PositionSide;
 }
 
 const AUDIT_KIND_REGEX = /^[a-z0-9_]{1,64}$/;
@@ -130,6 +164,8 @@ const STATE_NUMBER_KEYS = [
   'changedAt',
   'evaluateNowRequestedAt',
   'flattenRequestedAt',
+  'flattenHandledAt',
+  'lastEvaluatedBarT',
   'heartbeatAt',
   'engineVersion',
 ] as const;
@@ -219,6 +255,8 @@ function mapPosition(doc: TraderPositionRecord): TraderPositionRecord {
     qty: doc.qty,
     entryPrice: doc.entryPrice,
     entryT: doc.entryT,
+    leverage: doc.leverage,
+    liquidationPrice: doc.liquidationPrice ?? null,
     exitPlan: {
       timeStopAt: doc.exitPlan?.timeStopAt ?? null,
       stopPrice: doc.exitPlan?.stopPrice ?? null,
@@ -230,6 +268,62 @@ function mapPosition(doc: TraderPositionRecord): TraderPositionRecord {
     fees: doc.fees ?? 0,
     funding: doc.funding ?? 0,
     realisedPnl: doc.realisedPnl ?? null,
+  };
+}
+
+function mapAccount(doc: TraderAccountRecord): TraderAccountRecord {
+  return {
+    book: doc.book,
+    startBalance: doc.startBalance,
+    leverage: doc.leverage,
+    dayKey: doc.dayKey,
+    equityAtDayStart: doc.equityAtDayStart,
+    dayLowEquity: doc.dayLowEquity,
+    updatedAt: doc.updatedAt,
+  };
+}
+
+function mapFunding(doc: TraderFundingRecord): TraderFundingRecord {
+  return {
+    positionId: doc.positionId,
+    book: doc.book,
+    symbol: doc.symbol,
+    fundingTime: doc.fundingTime,
+    rate: doc.rate,
+    markPrice: doc.markPrice,
+    markSource: doc.markSource,
+    side: doc.side,
+    qty: doc.qty,
+    amount: doc.amount,
+    recordedAt: doc.recordedAt,
+  };
+}
+
+function mapScore(doc: TraderScoreRecord): TraderScoreRecord {
+  return {
+    symbol: doc.symbol,
+    interval: doc.interval,
+    barT: doc.barT,
+    engineVersion: doc.engineVersion,
+    source: 'perp',
+    score: doc.score,
+    tier: doc.tier,
+    components: Array.isArray(doc.components)
+      ? doc.components.map((c) => ({
+          category: c.category,
+          score: c.score,
+          weight: c.weight,
+        }))
+      : [],
+    inputs: {
+      candles: doc.inputs?.candles ?? 0,
+      htfCandles: doc.inputs?.htfCandles ?? 0,
+      hasFutures: doc.inputs?.hasFutures ?? false,
+      hasSentiment: doc.inputs?.hasSentiment ?? false,
+      hasHtf: doc.inputs?.hasHtf ?? false,
+    },
+    spotScore: doc.spotScore ?? null,
+    createdAt: doc.createdAt,
   };
 }
 
@@ -259,12 +353,14 @@ function mapState(doc: TraderEngineState): TraderEngineState {
     changedAt: doc.changedAt ?? null,
     evaluateNowRequestedAt: doc.evaluateNowRequestedAt ?? null,
     flattenRequestedAt: doc.flattenRequestedAt ?? null,
+    flattenHandledAt: doc.flattenHandledAt ?? null,
+    lastEvaluatedBarT: doc.lastEvaluatedBarT ?? null,
     heartbeatAt: doc.heartbeatAt ?? null,
     engineVersion: doc.engineVersion ?? null,
   };
 }
 
-/** Builds every index of the five models (createIndexes on each). */
+/** Builds every index of the models (createIndexes on each). */
 export async function ensureTraderIndexes(): Promise<void> {
   await Promise.all([
     TraderOrder.createIndexes(),
@@ -272,6 +368,9 @@ export async function ensureTraderIndexes(): Promise<void> {
     TraderPosition.createIndexes(),
     TraderAudit.createIndexes(),
     TraderState.createIndexes(),
+    TraderAccount.createIndexes(),
+    TraderFunding.createIndexes(),
+    TraderScore.createIndexes(),
   ]);
 }
 
@@ -422,6 +521,16 @@ export async function insertPosition(rec: TraderPositionRecord): Promise<void> {
   assertSymbol(rec.symbol);
   assertId('positionId', rec.positionId);
   assertExitPlan(rec.exitPlan);
+  assertFinite('leverage', rec.leverage);
+  if (rec.leverage < 1) {
+    throw new Error('trader store: leverage must be at least 1');
+  }
+  if (rec.liquidationPrice !== null) {
+    assertFinite('liquidationPrice', rec.liquidationPrice);
+    if (rec.liquidationPrice <= 0) {
+      throw new Error('trader store: liquidationPrice must be above 0');
+    }
+  }
   try {
     await TraderPosition.create(rec);
   } catch (err) {
@@ -653,4 +762,271 @@ export async function countPositions(q: { book: TraderBook; status: PositionStat
   const book = assertBook(q?.book);
   const status = assertPositionStatus(q?.status);
   return TraderPosition.countDocuments({ book, status });
+}
+
+/** Inserts the account row of a book when none exists and returns the stored row either way. An existing row is never changed. */
+export async function initAccount(rec: TraderAccountRecord): Promise<TraderAccountRecord> {
+  assertBook(rec.book);
+  assertFinite('startBalance', rec.startBalance);
+  if (rec.startBalance <= 0) {
+    throw new Error('trader store: startBalance must be above 0');
+  }
+  assertFinite('leverage', rec.leverage);
+  if (rec.leverage < 1) {
+    throw new Error('trader store: leverage must be at least 1');
+  }
+  assertDayKey(rec.dayKey);
+  assertFinite('equityAtDayStart', rec.equityAtDayStart);
+  assertFinite('dayLowEquity', rec.dayLowEquity);
+  assertFinite('updatedAt', rec.updatedAt);
+
+  const run = () =>
+    TraderAccount.findOneAndUpdate(
+      { book: rec.book },
+      { $setOnInsert: { ...rec } },
+      { upsert: true, returnDocument: 'after' }
+    ).lean();
+
+  let doc;
+  try {
+    doc = await run();
+  } catch (err) {
+    if (!isDuplicateKeyError(err)) throw err;
+    doc = await run();
+  }
+  return mapAccount(doc as unknown as TraderAccountRecord);
+}
+
+export async function getAccount(book: TraderBook): Promise<TraderAccountRecord | null> {
+  assertBook(book);
+  const doc = await TraderAccount.findOne({ book }).lean();
+  return doc ? mapAccount(doc as unknown as TraderAccountRecord) : null;
+}
+
+/** Sets the day fields of an existing account row. Returns false, and writes nothing, when the book has no row. */
+export async function patchAccountDay(
+  book: TraderBook,
+  patch: { dayKey: string; equityAtDayStart: number; dayLowEquity: number; updatedAt: number }
+): Promise<boolean> {
+  assertBook(book);
+  assertDayKey(patch.dayKey);
+  assertFinite('equityAtDayStart', patch.equityAtDayStart);
+  assertFinite('dayLowEquity', patch.dayLowEquity);
+  assertFinite('updatedAt', patch.updatedAt);
+
+  const res = await TraderAccount.updateOne(
+    { book },
+    {
+      $set: {
+        dayKey: patch.dayKey,
+        equityAtDayStart: patch.equityAtDayStart,
+        dayLowEquity: patch.dayLowEquity,
+        updatedAt: patch.updatedAt,
+      },
+    }
+  );
+  return res.matchedCount === 1;
+}
+
+/** Writes one funding row. Returns false, and writes nothing, when a row for (positionId, fundingTime) exists. */
+export async function insertFunding(rec: TraderFundingRecord): Promise<boolean> {
+  assertId('positionId', rec.positionId);
+  assertBook(rec.book);
+  assertSymbol(rec.symbol);
+  assertFinite('fundingTime', rec.fundingTime);
+  assertFinite('rate', rec.rate);
+  assertFinite('markPrice', rec.markPrice);
+  if (rec.markPrice <= 0) {
+    throw new Error('trader store: markPrice must be above 0');
+  }
+  assertFinite('qty', rec.qty);
+  if (rec.qty <= 0) {
+    throw new Error('trader store: qty must be above 0');
+  }
+  assertFinite('amount', rec.amount);
+  assertFinite('recordedAt', rec.recordedAt);
+  if (!(FUNDING_MARK_SOURCES as readonly string[]).includes(rec.markSource)) {
+    throw new RangeError(
+      `markSource must be one of ${FUNDING_MARK_SOURCES.join(', ')}, got ${formatValueType(rec.markSource)}`
+    );
+  }
+  assertPositionSide(rec.side);
+
+  try {
+    await TraderFunding.create(rec);
+    return true;
+  } catch (err) {
+    if (isDuplicateKeyError(err)) {
+      return false;
+    }
+    throw err;
+  }
+}
+
+/** Newest first. */
+export async function listFunding(q?: {
+  positionId?: string;
+  book?: TraderBook;
+  symbol?: string;
+  fromMs?: number;
+  toMs?: number;
+  limit?: number;
+}): Promise<TraderFundingRecord[]> {
+  const filter: Record<string, unknown> = {};
+  if (q?.positionId !== undefined) {
+    filter.positionId = assertId('positionId', q.positionId);
+  }
+  if (q?.book !== undefined) {
+    filter.book = assertBook(q.book);
+  }
+  if (q?.symbol !== undefined) {
+    filter.symbol = assertSymbol(q.symbol);
+  }
+  if (q?.fromMs !== undefined) {
+    assertFinite('fromMs', q.fromMs);
+  }
+  if (q?.toMs !== undefined) {
+    assertFinite('toMs', q.toMs);
+  }
+  if (q?.fromMs !== undefined || q?.toMs !== undefined) {
+    const timeCond: Record<string, number> = {};
+    if (q.fromMs !== undefined) timeCond.$gte = q.fromMs;
+    if (q.toMs !== undefined) timeCond.$lt = q.toMs;
+    filter.fundingTime = timeCond;
+  }
+  const lim = normalizeLimit(q?.limit);
+  const docs = await TraderFunding.find(filter).sort({ fundingTime: -1 }).limit(lim).lean();
+  return docs.map((d) => mapFunding(d as unknown as TraderFundingRecord));
+}
+
+/** Sum of amount over the funding rows of one position (0 when none). */
+export async function sumFunding(positionId: string): Promise<number> {
+  assertId('positionId', positionId);
+  const result = await TraderFunding.aggregate<{ total: number }>([
+    { $match: { positionId } },
+    { $group: { _id: null, total: { $sum: '$amount' } } },
+  ]);
+  return result[0]?.total ?? 0;
+}
+
+/** Adds a settlement that arrived after the position closed: funding += amount and realisedPnl -= amount on a CLOSED position. Returns false, and writes nothing, when it is missing or open. */
+export async function applyLateFunding(positionId: string, amount: number): Promise<boolean> {
+  assertId('positionId', positionId);
+  assertFinite('amount', amount);
+  const res = await TraderPosition.updateOne(
+    { positionId, status: 'closed' },
+    { $inc: { funding: amount, realisedPnl: -amount } }
+  );
+  return res.matchedCount === 1;
+}
+
+/** Sum of realisedPnl over the closed positions of a book, and their count. */
+export async function sumRealised(book: TraderBook): Promise<{ realisedPnl: number; closed: number }> {
+  const b = assertBook(book);
+  const result = await TraderPosition.aggregate<{ realisedPnl: number; closed: number }>([
+    { $match: { book: b, status: 'closed' } },
+    { $group: { _id: null, realisedPnl: { $sum: '$realisedPnl' }, closed: { $sum: 1 } } },
+  ]);
+  if (!result || result.length === 0) {
+    return { realisedPnl: 0, closed: 0 };
+  }
+  return {
+    realisedPnl: result[0].realisedPnl ?? 0,
+    closed: result[0].closed ?? 0,
+  };
+}
+
+/** Writes one score row. Returns false, and writes nothing, when a row for (symbol, interval, barT, engineVersion) exists. */
+export async function insertScore(rec: TraderScoreRecord): Promise<boolean> {
+  assertSymbol(rec.symbol);
+  assertInterval(rec.interval);
+  assertFinite('barT', rec.barT);
+  assertFinite('engineVersion', rec.engineVersion);
+  assertFinite('score', rec.score);
+  assertFinite('createdAt', rec.createdAt);
+  if (rec.spotScore !== null && rec.spotScore !== undefined) {
+    assertFinite('spotScore', rec.spotScore);
+  }
+  try {
+    await TraderScore.create(rec);
+    return true;
+  } catch (err) {
+    if (isDuplicateKeyError(err)) {
+      return false;
+    }
+    throw err;
+  }
+}
+
+export async function getScore(key: {
+  symbol: string;
+  interval: string;
+  barT: number;
+  engineVersion: number;
+}): Promise<TraderScoreRecord | null> {
+  assertSymbol(key.symbol);
+  assertInterval(key.interval);
+  assertFinite('barT', key.barT);
+  assertFinite('engineVersion', key.engineVersion);
+  const doc = await TraderScore.findOne({
+    symbol: key.symbol,
+    interval: key.interval,
+    barT: key.barT,
+    engineVersion: key.engineVersion,
+  }).lean();
+  return doc ? mapScore(doc as unknown as TraderScoreRecord) : null;
+}
+
+/** Sets spotScore on an existing score row. Returns false when the row is missing. */
+export async function setScoreSpot(
+  key: { symbol: string; interval: string; barT: number; engineVersion: number },
+  spotScore: number
+): Promise<boolean> {
+  assertSymbol(key.symbol);
+  assertInterval(key.interval);
+  assertFinite('barT', key.barT);
+  assertFinite('engineVersion', key.engineVersion);
+  assertFinite('spotScore', spotScore);
+  const res = await TraderScore.updateOne(
+    {
+      symbol: key.symbol,
+      interval: key.interval,
+      barT: key.barT,
+      engineVersion: key.engineVersion,
+    },
+    { $set: { spotScore } }
+  );
+  return res.matchedCount === 1;
+}
+
+/** Newest bar first. */
+export async function listScores(q?: {
+  symbol?: string;
+  interval?: string;
+  fromMs?: number;
+  toMs?: number;
+  limit?: number;
+}): Promise<TraderScoreRecord[]> {
+  const filter: Record<string, unknown> = {};
+  if (q?.symbol !== undefined) {
+    filter.symbol = assertSymbol(q.symbol);
+  }
+  if (q?.interval !== undefined) {
+    filter.interval = assertInterval(q.interval);
+  }
+  if (q?.fromMs !== undefined) {
+    assertFinite('fromMs', q.fromMs);
+  }
+  if (q?.toMs !== undefined) {
+    assertFinite('toMs', q.toMs);
+  }
+  if (q?.fromMs !== undefined || q?.toMs !== undefined) {
+    const timeCond: Record<string, number> = {};
+    if (q.fromMs !== undefined) timeCond.$gte = q.fromMs;
+    if (q.toMs !== undefined) timeCond.$lt = q.toMs;
+    filter.barT = timeCond;
+  }
+  const lim = normalizeLimit(q?.limit);
+  const docs = await TraderScore.find(filter).sort({ barT: -1 }).limit(lim).lean();
+  return docs.map((d) => mapScore(d as unknown as TraderScoreRecord));
 }

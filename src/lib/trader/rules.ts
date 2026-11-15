@@ -1,0 +1,215 @@
+import { intervalToMs } from '@/lib/intervals';
+import { TIER_BUY_CUTOFF } from '@/lib/signals/calibration';
+import type { EnterIntent, ExitIntent } from './intents';
+import type { PositionSide, TraderBook } from './types';
+
+export interface ControlRuleConfig {
+  ruleId: string;
+  book: TraderBook;
+  interval: string;
+  /** Long strictly above +threshold, short strictly below -threshold. */
+  threshold: number;
+  /** The position closes this many bars after the entry bar opened. */
+  holdBars: number;
+  /** Fraction of equity posted as margin per position. */
+  sizeFraction: number;
+  /** No entry when the evaluation runs later than this after the bar close. */
+  maxEntryDelayMs: number;
+}
+
+export const CONTROL_RULE: ControlRuleConfig = {
+  ruleId: 'control-v8-perp-4h',
+  book: 'control',
+  interval: '4h',
+  threshold: TIER_BUY_CUTOFF,
+  holdBars: 4,
+  sizeFraction: 0.1,
+  maxEntryDelayMs: 600_000,
+};
+
+/** The reading of one coin for one closed bar. score is null when no score could be computed. */
+export interface RuleScore {
+  symbol: string;
+  /** Open time of the scored bar. */
+  barT: number;
+  score: number | null;
+}
+
+/** What the rule needs to know about an open position of its book. */
+export interface RuleOpenPosition {
+  positionId: string;
+  symbol: string;
+  side: PositionSide;
+  timeStopAt: number | null;
+  /** True when an exit order of this position is already resting or was already sent. */
+  exitPending: boolean;
+}
+
+export const ENTRY_SKIP_REASONS = [
+  'no_score',
+  'wrong_bar',
+  'inside_threshold',
+  'position_open',
+  'entry_pending',
+  'late',
+] as const;
+export type EntrySkipReason = (typeof ENTRY_SKIP_REASONS)[number];
+
+export interface EntryDecision {
+  intents: EnterIntent[];
+  /** One row per coin that produced no intent, for the audit trail. */
+  skips: Array<{ symbol: string; reason: EntrySkipReason; score: number | null }>;
+}
+
+/** Entries of the control rule for the bar that opened at barT, evaluated at now. */
+export function controlEntries(args: {
+  config: ControlRuleConfig;
+  barT: number;
+  now: number;
+  scores: readonly RuleScore[];
+  open: readonly RuleOpenPosition[];
+  /** Symbols of this book with an entry order resting or just sent. */
+  pendingEntrySymbols: readonly string[];
+}): EntryDecision {
+  if (!Number.isFinite(args.barT) || !Number.isFinite(args.now)) {
+    throw new RangeError(
+      `barT and now must be finite numbers (got barT=${args.barT}, now=${args.now})`
+    );
+  }
+  if (
+    !args.config ||
+    !Number.isFinite(args.config.threshold) ||
+    args.config.threshold <= 0 ||
+    !Number.isFinite(args.config.holdBars) ||
+    args.config.holdBars <= 0 ||
+    !Number.isFinite(args.config.maxEntryDelayMs) ||
+    args.config.maxEntryDelayMs <= 0
+  ) {
+    throw new RangeError(
+      'config threshold, holdBars and maxEntryDelayMs must be finite numbers > 0'
+    );
+  }
+
+  const barMs = intervalToMs(args.config.interval);
+  const barClose = args.barT + barMs;
+
+  if (args.now - barClose > args.config.maxEntryDelayMs || args.now < barClose) {
+    return {
+      intents: [],
+      skips: args.scores.map((row) => ({
+        symbol: row.symbol,
+        reason: 'late' as const,
+        score: row.score,
+      })),
+    };
+  }
+
+  const intents: EnterIntent[] = [];
+  const skips: Array<{
+    symbol: string;
+    reason: EntrySkipReason;
+    score: number | null;
+  }> = [];
+  const seenSymbols = new Set<string>();
+  const openSymbols = new Set(args.open.map((p) => p.symbol));
+  const pendingSymbols = new Set(args.pendingEntrySymbols);
+
+  for (const row of args.scores) {
+    if (seenSymbols.has(row.symbol)) {
+      continue;
+    }
+    seenSymbols.add(row.symbol);
+
+    if (row.barT !== args.barT) {
+      skips.push({ symbol: row.symbol, reason: 'wrong_bar', score: row.score });
+      continue;
+    }
+
+    if (row.score === null || !Number.isFinite(row.score)) {
+      skips.push({ symbol: row.symbol, reason: 'no_score', score: row.score });
+      continue;
+    }
+
+    if (openSymbols.has(row.symbol)) {
+      skips.push({ symbol: row.symbol, reason: 'position_open', score: row.score });
+      continue;
+    }
+
+    if (pendingSymbols.has(row.symbol)) {
+      skips.push({
+        symbol: row.symbol,
+        reason: 'entry_pending',
+        score: row.score,
+      });
+      continue;
+    }
+
+    const { threshold } = args.config;
+    if (row.score > threshold) {
+      const reason = `v8 composite on perp ${args.config.interval} bars ${row.score.toFixed(2)} above +${threshold}`;
+      intents.push({
+        kind: 'enter',
+        ruleId: args.config.ruleId,
+        symbol: row.symbol,
+        side: 'long',
+        orderType: 'market',
+        signalBarT: args.barT,
+        score: row.score,
+        timeStopAt: barClose + args.config.holdBars * barMs,
+        reason,
+      });
+    } else if (row.score < -threshold) {
+      const reason = `v8 composite on perp ${args.config.interval} bars ${row.score.toFixed(2)} below -${threshold}`;
+      intents.push({
+        kind: 'enter',
+        ruleId: args.config.ruleId,
+        symbol: row.symbol,
+        side: 'short',
+        orderType: 'market',
+        signalBarT: args.barT,
+        score: row.score,
+        timeStopAt: barClose + args.config.holdBars * barMs,
+        reason,
+      });
+    } else {
+      skips.push({
+        symbol: row.symbol,
+        reason: 'inside_threshold',
+        score: row.score,
+      });
+    }
+  }
+
+  return { intents, skips };
+}
+
+/** Exits of the control rule at now: one market exit for every open position whose time stop is reached and that has no exit pending. */
+export function controlExits(args: {
+  config: ControlRuleConfig;
+  now: number;
+  open: readonly RuleOpenPosition[];
+}): ExitIntent[] {
+  if (!Number.isFinite(args.now)) {
+    throw new RangeError(`now must be a finite number (got ${args.now})`);
+  }
+
+  const exits: ExitIntent[] = [];
+  for (const pos of args.open) {
+    if (
+      pos.timeStopAt !== null &&
+      args.now >= pos.timeStopAt &&
+      !pos.exitPending
+    ) {
+      exits.push({
+        kind: 'exit',
+        ruleId: args.config.ruleId,
+        symbol: pos.symbol,
+        positionId: pos.positionId,
+        orderType: 'market',
+        reason: 'time stop reached',
+      });
+    }
+  }
+
+  return exits;
+}
