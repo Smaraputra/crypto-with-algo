@@ -135,6 +135,46 @@
  *
  * TRIALS: the program ledger moves from 4,512 to 4,514 (P1-A and the control), charged in the signature
  * commit.
+ *
+ * RESULT, 2026-11-15. One run, no rerun, at the signature commit c6baaf3d, on the VPS from 10:10 to
+ * 10:16 UTC with no network (image crypto-ops:pilot-p1-c6baaf3d), datasets e84cd66dbe01 and 11c87b9c8a97.
+ * Source sha256 at the run: pilot-p1.ts e111aa952125, call-sim.ts 05aa61c10f5b. Every data check passed
+ * with the pinned counts. The decision was recomputed by hand from the report and agrees.
+ *
+ * DECISION: P1-A FAILS both clauses and is NOT promoted. The paper engine starts with the control book
+ * only, and no rule is a candidate. The recorded prediction (fails, probability 0.65) held.
+ *   (a) 'stressed' view, mean daily return by third: T1 +0.17, T2 +7.25, T3 -5.35 bps. T3 is negative.
+ *   (b) 'hedgedStressed' view, full span: -7.94 bps a day (HAC t -4.25).
+ *
+ * Mean daily return in bps of equity over 1,642 days, with (HAC t, lower 95% bound), the thirds
+ * T1 / T2 / T3, the trade count (hedge legs apart) and the final equity from 1:
+ *   P1-A base             +2.17 (t  0.70, -2.90)    +1.57 / +8.75 /  -3.86   5,990   1.22
+ *   P1-A stressed         +0.71 (t  0.23, -4.31)    +0.17 / +7.25 /  -5.35   5,990   0.96
+ *   P1-A long             +2.55 (t  1.22, -0.75)    -0.21 / +8.95 /  -1.15   2,909   1.44
+ *   P1-A short            -0.38 (t -0.16, -4.02)    +1.77 / -0.20 /  -2.70   3,082   0.84
+ *   P1-A hedged           -5.30 (t -2.83, -8.19)    -4.89 / -3.18 /  -7.84   5,414   0.40
+ *   P1-A hedgedStressed   -7.94 (t -4.25, -10.82)   -7.42 / -5.88 / -10.53   5,414   0.26
+ *   CONTROL base          -2.41 (t -1.47, -4.83)    -1.54 / -1.68 /  -4.01   2,650   0.65
+ *   CONTROL stressed      -3.06 (t -1.86, -5.46)    -2.14 / -2.44 /  -4.59   2,650   0.58
+ *   CONTROL long          -1.01 (t -0.98, -2.50)    -2.29 / +1.29 /  -2.06   1,108   0.84
+ *   CONTROL short         -1.40 (t -1.07, -3.41)    +0.75 / -2.97 /  -1.96   1,542   0.78
+ *   CONTROL hedged        -3.35 (t -3.22, -4.89)    -3.38 / -2.35 /  -4.32   2,326   0.57
+ *   CONTROL hedgedStressed -4.48 (t -4.29, -6.04)   -4.48 / -3.70 /  -5.28   2,326   0.47
+ *
+ * READING: P1-A's positive mean at the registered costs is not distinguishable from zero (t 0.70). It
+ * rests on T2 (+8.75) while T3 is negative, and it comes from the long leg, which is positive in T2 only.
+ * At stressed costs the book ends below where it started. The hedged view loses 5.30 bps a day, of which
+ * about 4.6 bps is the cost of the hedge legs themselves (3.3 trades a day x 10% of equity x 14 bps, an
+ * estimate from the trade count), so with the market move taken out about nothing is left before those
+ * costs. The control loses in every view, and in every third except its long leg in T2 and its short leg
+ * in T1. Mean daily gross exposure was 24% (P1-A) and 10% (control), 44% and 18% hedged.
+ *
+ * POWER STATEMENT: not reached at any N up to 3,650 days, in either view, at either level. The share of
+ * rejecting 3,650-day paths is 0.081 ('stressed') and 0.250 ('base') at 5%, and 0.005 and 0.032 at 0.25%.
+ * Ten years of forward days would not show a mean of this size.
+ *
+ * Report: ~/lighter-track/horizon-e1/out/pilot-p1/pilot-p1-result.json on the VPS (the run script
+ * ~/lighter-track/horizon-e1/tools/pilot-p1-run.sh refuses a second run while it exists).
  */
 
 import { createHash } from 'crypto';
