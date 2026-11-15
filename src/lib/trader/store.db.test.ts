@@ -30,6 +30,18 @@ import {
   assertSymbol,
   countOrders,
   countPositions,
+  initAccount,
+  getAccount,
+  patchAccountDay,
+  insertFunding,
+  listFunding,
+  sumFunding,
+  applyLateFunding,
+  sumRealised,
+  insertScore,
+  getScore,
+  setScoreSpot,
+  listScores,
 } from './store';
 import * as store from './store';
 import { TraderState } from '@/lib/models/trader-state';
@@ -37,11 +49,14 @@ import { TraderAudit } from '@/lib/models/trader-audit';
 import {
   DEFAULT_ENGINE_STATE,
   type OrderStatus,
+  type TraderAccountRecord,
   type TraderAuditRecord,
   type TraderBook,
   type TraderFillRecord,
+  type TraderFundingRecord,
   type TraderOrderRecord,
   type TraderPositionRecord,
+  type TraderScoreRecord,
 } from './types';
 
 let mongoServer: MongoMemoryServer;
@@ -95,6 +110,8 @@ describe('trader store db integration', () => {
     qty: 1,
     entryPrice: 100,
     entryT: 1000,
+    leverage: 1,
+    liquidationPrice: null,
     exitPlan: { timeStopAt: null, stopPrice: null },
     status: 'open',
     exitPrice: null,
@@ -271,6 +288,8 @@ describe('trader store db integration', () => {
       qty: 1,
       entryPrice: 50000,
       entryT: 1000,
+      leverage: 1,
+      liquidationPrice: null,
       exitPlan: { timeStopAt: null, stopPrice: null },
       status: 'open',
       exitPrice: null,
@@ -331,6 +350,8 @@ describe('trader store db integration', () => {
       qty: 2,
       entryPrice: 3000,
       entryT: 1000,
+      leverage: 1,
+      liquidationPrice: null,
       exitPlan: { timeStopAt: 5000, stopPrice: 3100 },
       status: 'open',
       exitPrice: null,
@@ -494,6 +515,8 @@ describe('trader store db integration', () => {
       qty: 1,
       entryPrice: 50000,
       entryT: 500,
+      leverage: 1,
+      liquidationPrice: null,
       exitPlan: { timeStopAt: null, stopPrice: null },
       status: 'open',
       exitPrice: null,
@@ -571,6 +594,8 @@ describe('trader store db integration', () => {
       qty: 1,
       entryPrice: 100,
       entryT: 1000,
+      leverage: 1,
+      liquidationPrice: null,
       exitPlan: { timeStopAt: null, stopPrice: null },
       status: 'open',
       exitPrice: null,
@@ -780,6 +805,8 @@ describe('trader store db integration', () => {
         qty: 1,
         entryPrice: 100,
         entryT: 1000,
+        leverage: 1,
+        liquidationPrice: null,
         exitPlan: { timeStopAt: null, stopPrice: null },
         status: 'open',
         exitPrice: null,
@@ -809,6 +836,8 @@ describe('trader store db integration', () => {
       qty: 1,
       entryPrice: 100,
       entryT: 1000,
+      leverage: 1,
+      liquidationPrice: null,
       exitPlan: { timeStopAt: null, stopPrice: null },
       status: 'open',
       exitPrice: null,
@@ -873,5 +902,383 @@ describe('trader store db integration', () => {
     for (const b of banned) {
       expect(exportedKeys).not.toContain(b);
     }
+  });
+
+  // --- Futures records tests (brief 09b) ---
+
+  it('engine state handles flattenHandledAt and lastEvaluatedBarT fields and rejects NaN', async () => {
+    const state0 = await getEngineState();
+    expect(state0.flattenHandledAt).toBeNull();
+    expect(state0.lastEvaluatedBarT).toBeNull();
+
+    const patched1 = await patchEngineState({ lastEvaluatedBarT: 1000, flattenHandledAt: 2000 });
+    expect(patched1.lastEvaluatedBarT).toBe(1000);
+    expect(patched1.flattenHandledAt).toBe(2000);
+
+    const fetched1 = await getEngineState();
+    expect(fetched1.lastEvaluatedBarT).toBe(1000);
+    expect(fetched1.flattenHandledAt).toBe(2000);
+
+    const patched2 = await patchEngineState({ paused: true });
+    expect(patched2.lastEvaluatedBarT).toBe(1000);
+    expect(patched2.flattenHandledAt).toBe(2000);
+    expect(patched2.paused).toBe(true);
+
+    await expect(patchEngineState({ lastEvaluatedBarT: Number.NaN })).rejects.toThrow(RangeError);
+  });
+
+  it('position leverage and liquidationPrice round-trip, rejects leverage < 1 and liquidationPrice <= 0', async () => {
+    const pos1 = makePosition({
+      positionId: 'pos-lev-1',
+      leverage: 1,
+      liquidationPrice: null,
+    });
+    await insertPosition(pos1);
+    const fetched1 = await getPosition('pos-lev-1');
+    expect(fetched1?.leverage).toBe(1);
+    expect(fetched1?.liquidationPrice).toBeNull();
+
+    const pos2 = makePosition({
+      positionId: 'pos-lev-2',
+      symbol: 'ETHUSDT',
+      leverage: 5,
+      liquidationPrice: 80.8,
+    });
+    await insertPosition(pos2);
+    const fetched2 = await getPosition('pos-lev-2');
+    expect(fetched2?.leverage).toBe(5);
+    expect(fetched2?.liquidationPrice).toBe(80.8);
+
+    const badLev = makePosition({
+      positionId: 'pos-bad-lev',
+      symbol: 'SOLUSDT',
+      leverage: 0.5,
+    });
+    await expect(insertPosition(badLev)).rejects.toThrow(/leverage/);
+    expect(await getPosition('pos-bad-lev')).toBeNull();
+
+    const badLiq = makePosition({
+      positionId: 'pos-bad-liq',
+      symbol: 'SOLUSDT',
+      leverage: 1,
+      liquidationPrice: -1,
+    });
+    await expect(insertPosition(badLiq)).rejects.toThrow(/liquidationPrice/);
+    expect(await getPosition('pos-bad-liq')).toBeNull();
+  });
+
+  it('initAccount stores and returns on first call, returns first row unchanged on second call, handles concurrent calls', async () => {
+    const acc1: TraderAccountRecord = {
+      book: 'p1a',
+      startBalance: 10000,
+      leverage: 5,
+      dayKey: '2026-11-15',
+      equityAtDayStart: 10000,
+      dayLowEquity: 9800,
+      updatedAt: 1000,
+    };
+    const res1 = await initAccount(acc1);
+    expect(res1).toEqual(acc1);
+
+    const acc1Different: TraderAccountRecord = {
+      book: 'p1a',
+      startBalance: 50000,
+      leverage: 10,
+      dayKey: '2026-11-16',
+      equityAtDayStart: 50000,
+      dayLowEquity: 49000,
+      updatedAt: 2000,
+    };
+    const res2 = await initAccount(acc1Different);
+    expect(res2).toEqual(acc1);
+
+    // Two concurrent first calls on an uninitialized book resolve to the same stored row
+    const accControlA: TraderAccountRecord = {
+      book: 'control',
+      startBalance: 20000,
+      leverage: 3,
+      dayKey: '2026-11-15',
+      equityAtDayStart: 20000,
+      dayLowEquity: 19500,
+      updatedAt: 1000,
+    };
+    const accControlB: TraderAccountRecord = {
+      book: 'control',
+      startBalance: 30000,
+      leverage: 4,
+      dayKey: '2026-11-15',
+      equityAtDayStart: 30000,
+      dayLowEquity: 29500,
+      updatedAt: 1000,
+    };
+    const [concurrent1, concurrent2] = await Promise.all([
+      initAccount(accControlA),
+      initAccount(accControlB),
+    ]);
+    expect(concurrent1).toEqual(concurrent2);
+    const inDb = await getAccount('control');
+    expect(inDb).toEqual(concurrent1);
+  });
+
+  it('getAccount of a book with no row is null, rejects invalid book with RangeError', async () => {
+    const acc = await getAccount('manual');
+    expect(acc).toBeNull();
+
+    await expect(getAccount({ $ne: null } as never)).rejects.toThrow(RangeError);
+  });
+
+  it('patchAccountDay returns false for non-existent row, updates fields, rejects invalid dayKey and NaN equity', async () => {
+    const noRow = await patchAccountDay('manual', {
+      dayKey: '2026-11-15',
+      equityAtDayStart: 1000,
+      dayLowEquity: 900,
+      updatedAt: 2000,
+    });
+    expect(noRow).toBe(false);
+
+    await initAccount({
+      book: 'manual',
+      startBalance: 5000,
+      leverage: 2,
+      dayKey: '2026-11-15',
+      equityAtDayStart: 5000,
+      dayLowEquity: 4900,
+      updatedAt: 1000,
+    });
+
+    const patched = await patchAccountDay('manual', {
+      dayKey: '2026-11-16',
+      equityAtDayStart: 5100,
+      dayLowEquity: 5050,
+      updatedAt: 2000,
+    });
+    expect(patched).toBe(true);
+
+    const fetched = await getAccount('manual');
+    expect(fetched?.dayKey).toBe('2026-11-16');
+    expect(fetched?.equityAtDayStart).toBe(5100);
+    expect(fetched?.dayLowEquity).toBe(5050);
+    expect(fetched?.updatedAt).toBe(2000);
+    expect(fetched?.startBalance).toBe(5000);
+    expect(fetched?.leverage).toBe(2);
+
+    await expect(
+      patchAccountDay('manual', {
+        dayKey: '2026-1-5',
+        equityAtDayStart: 5100,
+        dayLowEquity: 5050,
+        updatedAt: 2000,
+      })
+    ).rejects.toThrow(RangeError);
+
+    await expect(
+      patchAccountDay('manual', {
+        dayKey: '2026-11-16',
+        equityAtDayStart: Number.NaN,
+        dayLowEquity: 5050,
+        updatedAt: 2000,
+      })
+    ).rejects.toThrow();
+  });
+
+  it('insertFunding writes once, rejects duplicate with false keeping first amount, rejects NaN amount', async () => {
+    const fundingRow: TraderFundingRecord = {
+      positionId: 'pos-f-1',
+      book: 'p1a',
+      symbol: 'BTCUSDT',
+      fundingTime: 1000,
+      rate: 0.0001,
+      markPrice: 50000,
+      markSource: 'venue',
+      side: 'long',
+      qty: 1,
+      amount: 5,
+      recordedAt: 1001,
+    };
+    const first = await insertFunding(fundingRow);
+    expect(first).toBe(true);
+
+    const second = await insertFunding({ ...fundingRow, amount: 99 });
+    expect(second).toBe(false);
+
+    const list = await listFunding({ positionId: 'pos-f-1' });
+    expect(list).toHaveLength(1);
+    expect(list[0].amount).toBe(5);
+
+    await expect(insertFunding({ ...fundingRow, fundingTime: 2000, amount: Number.NaN })).rejects.toThrow();
+  });
+
+  it('listFunding by positionId returns newest first and honours fromMs and toMs; sumFunding aggregates', async () => {
+    const f1: TraderFundingRecord = {
+      positionId: 'pos-f-2',
+      book: 'p1a',
+      symbol: 'BTCUSDT',
+      fundingTime: 1000,
+      rate: 0.0001,
+      markPrice: 50000,
+      markSource: 'venue',
+      side: 'long',
+      qty: 1,
+      amount: 0.02,
+      recordedAt: 1001,
+    };
+    const f2: TraderFundingRecord = {
+      ...f1,
+      fundingTime: 2000,
+      amount: -0.05,
+      recordedAt: 2001,
+    };
+    const f3: TraderFundingRecord = {
+      ...f1,
+      fundingTime: 3000,
+      amount: 0.01,
+      recordedAt: 3001,
+    };
+    await insertFunding(f1);
+    await insertFunding(f2);
+    await insertFunding(f3);
+
+    const list = await listFunding({ positionId: 'pos-f-2' });
+    expect(list.map((r) => r.fundingTime)).toEqual([3000, 2000, 1000]);
+
+    const bounded = await listFunding({ positionId: 'pos-f-2', fromMs: 1000, toMs: 3000 });
+    expect(bounded.map((r) => r.fundingTime)).toEqual([2000, 1000]);
+
+    const sum = await sumFunding('pos-f-2');
+    expect(sum).toBeCloseTo(-0.02, 5);
+
+    const zero = await sumFunding('unknown-pos');
+    expect(zero).toBe(0);
+  });
+
+  it('applyLateFunding updates closed position and rejects open position', async () => {
+    const pos = makePosition({
+      positionId: 'pos-late-1',
+      book: 'p1a',
+      status: 'open',
+      funding: 0.1,
+      realisedPnl: null,
+    });
+    await insertPosition(pos);
+
+    // On open position, returns false and writes nothing
+    const resOpen = await applyLateFunding('pos-late-1', 0.02);
+    expect(resOpen).toBe(false);
+
+    // Close position with funding 0.1 and realisedPnl 5
+    await closePosition('pos-late-1', {
+      exitPrice: 100,
+      exitT: 2000,
+      exitReason: 'tp',
+      fees: 0.05,
+      funding: 0.1,
+      realisedPnl: 5,
+    });
+
+    const resClosed = await applyLateFunding('pos-late-1', 0.02);
+    expect(resClosed).toBe(true);
+
+    const fetched = await getPosition('pos-late-1');
+    expect(fetched?.funding).toBeCloseTo(0.12, 5);
+    expect(fetched?.realisedPnl).toBeCloseTo(4.98, 5);
+  });
+
+  it('sumRealised aggregates closed positions of a book and returns count', async () => {
+    // two closed positions (realisedPnl 5 and -2) and one open position in 'control'
+    const p1 = makePosition({ positionId: 'p-sr-1', book: 'control', symbol: 'BTCUSDT' });
+    const p2 = makePosition({ positionId: 'p-sr-2', book: 'control', symbol: 'ETHUSDT' });
+    const p3Open = makePosition({ positionId: 'p-sr-3', book: 'control', symbol: 'SOLUSDT' });
+    // one closed (9) in 'manual'
+    const pMan = makePosition({ positionId: 'p-sr-man', book: 'manual', symbol: 'BTCUSDT' });
+
+    await insertPosition(p1);
+    await closePosition('p-sr-1', { exitPrice: 100, exitT: 2000, exitReason: 'tp', fees: 0, funding: 0, realisedPnl: 5 });
+
+    await insertPosition(p2);
+    await closePosition('p-sr-2', { exitPrice: 100, exitT: 2000, exitReason: 'sl', fees: 0, funding: 0, realisedPnl: -2 });
+
+    await insertPosition(p3Open);
+
+    await insertPosition(pMan);
+    await closePosition('p-sr-man', { exitPrice: 100, exitT: 2000, exitReason: 'tp', fees: 0, funding: 0, realisedPnl: 9 });
+
+    const ctrlSum = await sumRealised('control');
+    expect(ctrlSum).toEqual({ realisedPnl: 3, closed: 2 });
+
+    const p1aSum = await sumRealised('p1a');
+    expect(p1aSum).toEqual({ realisedPnl: 0, closed: 0 });
+  });
+
+  it('insertScore writes once, getScore returns spotScore null, setScoreSpot updates spotScore, listScores sorts newest first, rejects invalid symbol', async () => {
+    const scoreRec: TraderScoreRecord = {
+      symbol: 'BTCUSDT',
+      interval: '1h',
+      barT: 1000,
+      engineVersion: 1,
+      source: 'perp',
+      score: 75.5,
+      tier: 'strong_long',
+      components: [{ category: 'trend', score: 80, weight: 1 }],
+      inputs: { candles: 100, htfCandles: 50, hasFutures: true, hasSentiment: true, hasHtf: true },
+      spotScore: null,
+      createdAt: 1000,
+    };
+
+    const first = await insertScore(scoreRec);
+    expect(first).toBe(true);
+
+    const dup = await insertScore({ ...scoreRec, score: 50 });
+    expect(dup).toBe(false);
+
+    const key = { symbol: 'BTCUSDT', interval: '1h', barT: 1000, engineVersion: 1 };
+    const fetched = await getScore(key);
+    expect(fetched).not.toBeNull();
+    expect(fetched?.score).toBe(75.5);
+    expect(fetched?.spotScore).toBeNull();
+    expect(fetched?.source).toBe('perp');
+
+    const spotRes = await setScoreSpot(key, 12.5);
+    expect(spotRes).toBe(true);
+
+    const fetchedAfterSpot = await getScore(key);
+    expect(fetchedAfterSpot?.spotScore).toBe(12.5);
+
+    const unknownKey = { symbol: 'ETHUSDT', interval: '1h', barT: 1000, engineVersion: 1 };
+    const spotUnknown = await setScoreSpot(unknownKey, 10);
+    expect(spotUnknown).toBe(false);
+
+    // listScores({ symbol }) returns newest bar first
+    const scoreRec2: TraderScoreRecord = {
+      ...scoreRec,
+      barT: 2000,
+      createdAt: 2000,
+    };
+    await insertScore(scoreRec2);
+
+    const scores = await listScores({ symbol: 'BTCUSDT' });
+    expect(scores.map((s) => s.barT)).toEqual([2000, 1000]);
+
+    await expect(insertScore({ ...scoreRec, symbol: { $ne: null } as never })).rejects.toThrow(RangeError);
+  });
+
+  it('ensureTraderIndexes creates unique index on traderfunding and traderscores', async () => {
+    const fundingIndexes = await mongoose.connection.db?.collection('traderfunding').indexes();
+    const fundingUnique = fundingIndexes?.find(
+      (idx) => idx.key && idx.key.positionId === 1 && idx.key.fundingTime === 1
+    );
+    expect(fundingUnique).toBeDefined();
+    expect(fundingUnique?.unique).toBe(true);
+
+    const scoreIndexes = await mongoose.connection.db?.collection('traderscores').indexes();
+    const scoreUnique = scoreIndexes?.find(
+      (idx) =>
+        idx.key &&
+        idx.key.symbol === 1 &&
+        idx.key.interval === 1 &&
+        idx.key.barT === 1 &&
+        idx.key.engineVersion === 1
+    );
+    expect(scoreUnique).toBeDefined();
+    expect(scoreUnique?.unique).toBe(true);
   });
 });

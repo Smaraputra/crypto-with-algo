@@ -42,6 +42,22 @@ const traderPositionSchema = new Schema<ITraderPosition>(
       },
     },
     entryT: { type: Number, required: true },
+    leverage: {
+      type: Number,
+      required: true,
+      validate: {
+        validator: (v: number) => typeof v === 'number' && Number.isFinite(v) && v >= 1,
+        message: 'leverage must be finite and >= 1',
+      },
+    },
+    liquidationPrice: {
+      type: Number,
+      default: null,
+      validate: {
+        validator: (v: number | null) => v === null || (typeof v === 'number' && Number.isFinite(v) && v > 0),
+        message: 'liquidationPrice must be null or finite and > 0',
+      },
+    },
     exitPlan: {
       type: exitPlanSchema,
       default: () => ({ timeStopAt: null, stopPrice: null }),
