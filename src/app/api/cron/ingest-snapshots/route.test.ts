@@ -36,6 +36,10 @@ vi.mock('@/lib/external/news-sentiment', () => ({
   analyzeNewsSentiment: vi.fn(),
 }));
 
+vi.mock('@/lib/news/record-headlines', () => ({
+  recordHeadlines: vi.fn().mockResolvedValue({ written: 0, skipped: 0 }),
+}));
+
 describe('GET /api/cron/ingest-snapshots', () => {
   beforeEach(() => {
     vi.clearAllMocks();
@@ -301,5 +305,97 @@ describe('GET /api/cron/ingest-snapshots', () => {
     // When all API calls fail, the catch block increments errorCount
     expect(body.errors).toBeGreaterThanOrEqual(0);
     expect(body.ingested).toBeGreaterThanOrEqual(0);
+  });
+
+  it('leaves stored snapshot and response identical when recordHeadlines throws vs resolves', async () => {
+    const { getActiveSymbols, bulkUpsertSnapshots } = await import('@/lib/historical-snapshots');
+    const { fetchFundingRate, fetchLongShortRatio, fetchOpenInterest } = await import('@/lib/binance-futures');
+    const { fetchFearAndGreed } = await import('@/lib/external/fear-greed');
+    const { fetchCryptoNews } = await import('@/lib/external/crypto-news');
+    const { recordHeadlines } = await import('@/lib/news/record-headlines');
+
+    // Both runs must see the same clock, or the stored timestamp differs by a millisecond.
+    const T0 = Date.UTC(2026, 10, 20, 9, 15, 0);
+    const FETCH_TAKES_MS = 5000;
+    vi.useFakeTimers({ toFake: ['Date'] });
+    vi.setSystemTime(T0);
+
+    const newsItem = {
+      id: 'news-1',
+      title: 'Bitcoin surges past 100k',
+      url: 'https://news.example.com/btc',
+      source: 'CoinDesk',
+      body: 'Some news body',
+      categories: 'BTC',
+      publishedOn: Math.floor(Date.now() / 1000),
+      imageUrl: null,
+    };
+
+    async function executeRun(interval = '1h') {
+      vi.setSystemTime(T0);
+      vi.mocked(getActiveSymbols).mockResolvedValue(['BTCUSDT']);
+      vi.mocked(fetchFearAndGreed).mockResolvedValue({ fearGreedIndex: 50, label: 'Neutral' });
+      vi.mocked(fetchFundingRate).mockResolvedValue([
+        { symbol: 'BTCUSDT', fundingRate: 0.0001, fundingTime: Date.now(), markPrice: 50000 },
+      ]);
+      vi.mocked(fetchLongShortRatio).mockResolvedValue([]);
+      vi.mocked(fetchOpenInterest).mockResolvedValue({
+        symbol: 'BTCUSDT',
+        openInterest: 1000000,
+        time: Date.now(),
+      });
+      // The news fetch takes time: the clock moves while it runs.
+      vi.mocked(fetchCryptoNews).mockImplementation(async () => {
+        vi.setSystemTime(T0 + FETCH_TAKES_MS);
+        return [newsItem];
+      });
+
+      const req = new Request(`http://localhost:3000/api/cron/ingest-snapshots?interval=${interval}`, {
+        headers: { authorization: 'Bearer test-secret' },
+      });
+      const res = await GET(req as never);
+      const status = res.status;
+      const body = await res.json();
+      const lastSnapshotsCall = vi.mocked(bulkUpsertSnapshots).mock.calls.at(-1)?.[0];
+      return { status, body, lastSnapshotsCall };
+    }
+
+    // Run 1: recordHeadlines resolves normally
+    vi.mocked(recordHeadlines).mockResolvedValue({ written: 1, skipped: 0 });
+    const runResolving = await executeRun();
+    expect(recordHeadlines).toHaveBeenCalledTimes(1);
+    expect(vi.mocked(recordHeadlines).mock.calls[0][0]).toEqual([newsItem]);
+    expect(vi.mocked(recordHeadlines).mock.calls[0][1]).toBe('BTCUSDT');
+    // firstSeenAt is read after the fetch returned, never the run's start time.
+    expect(vi.mocked(recordHeadlines).mock.calls[0][2].getTime()).toBe(T0 + FETCH_TAKES_MS);
+    expect(runResolving.body.timestamp).toBeLessThanOrEqual(T0);
+    // The recorder runs only after the snapshots are stored.
+    expect(vi.mocked(recordHeadlines).mock.invocationCallOrder[0]).toBeGreaterThan(
+      vi.mocked(bulkUpsertSnapshots).mock.invocationCallOrder.at(-1)!
+    );
+
+    // Only the interval=1h run (scheduled every 15 minutes) records headlines.
+    for (const other of ['4h', '1d', '15m']) {
+      vi.mocked(recordHeadlines).mockClear();
+      await executeRun(other);
+      expect(recordHeadlines).not.toHaveBeenCalled();
+    }
+    // The recording run must be the one the cron actually schedules every 15 minutes.
+    const { CRON_JOBS } = await vi.importActual<typeof import('@/lib/cron-jobs')>('@/lib/cron-jobs');
+    const recordingJob = CRON_JOBS.find((j) => j.job === 'ingest-snapshots:1h');
+    expect(recordingJob?.params).toEqual({ interval: '1h' });
+    expect(recordingJob?.schedule).toBe('*/15 * * * *');
+
+    // Run 2: recordHeadlines throws
+    vi.mocked(recordHeadlines).mockClear();
+    vi.mocked(recordHeadlines).mockRejectedValue(new Error('headline recorder failure'));
+    const runThrowing = await executeRun();
+    expect(recordHeadlines).toHaveBeenCalledTimes(1);
+
+    vi.useRealTimers();
+
+    expect(runThrowing.status).toBe(runResolving.status);
+    expect(runThrowing.body).toEqual(runResolving.body);
+    expect(runThrowing.lastSnapshotsCall).toEqual(runResolving.lastSnapshotsCall);
   });
 });

@@ -14,6 +14,8 @@ import { fetchFearAndGreed } from '@/lib/external/fear-greed';
 import { fetchCryptoNews } from '@/lib/external/crypto-news';
 import { NEWS_WINDOW_MS, filterByWindow } from '@/lib/external/rss-news';
 import { analyzeNewsSentiment } from '@/lib/external/news-sentiment';
+import { recordHeadlines } from '@/lib/news/record-headlines';
+import type { CryptoNewsItem } from '@/types/news';
 import type { SentimentData } from '@/types/signal';
 import type { IHistoricalSnapshot } from '@/lib/models/historical-snapshot';
 
@@ -27,6 +29,9 @@ import { withJobRun } from '@/lib/job-run';
  * items in once recent stories ran out.
  */
 const NEWS_FETCH_LIMIT = 100;
+
+/** The ingest run that also records headlines: the one scheduled every 15 minutes. */
+const HEADLINE_RECORD_INTERVAL = '1h';
 
 /**
  * Ingest historical snapshots for active symbols
@@ -77,6 +82,9 @@ async function handler(req: NextRequest) {
   // outage, errorCount is a bug here.
   let fetchErrors = 0;
   let skippedCount = 0;
+  // The news items each symbol's fetch returned, kept only so the headline
+  // recorder can store them AFTER the snapshots are written (see below).
+  const fetchedNews: Array<{ symbol: string; items: CryptoNewsItem[]; fetchedAt: Date }> = [];
 
   // Fetch data for each symbol
   for (const symbol of symbols) {
@@ -101,6 +109,12 @@ async function handler(req: NextRequest) {
             settled.reason instanceof Error ? settled.reason.message : String(settled.reason)
           );
         }
+      }
+
+      // The clock is read AFTER the fetch returned: a headline's firstSeenAt
+      // must never be earlier than the moment the item was in hand.
+      if (interval === HEADLINE_RECORD_INTERVAL && newsItems.status === 'fulfilled') {
+        fetchedNews.push({ symbol, items: newsItems.value, fetchedAt: new Date() });
       }
 
       const data: IHistoricalSnapshot['data'] = {};
@@ -189,6 +203,30 @@ async function handler(req: NextRequest) {
   // Bulk upsert all snapshots
   if (snapshots.length > 0) {
     await bulkUpsertSnapshots(snapshots);
+  }
+
+  // Headline recorder (forward data only, no score reads it). It runs after
+  // the snapshots are stored and only on the interval=1h run, the one the cron
+  // schedules every 15 minutes (`ingest-snapshots:1h` in cron-jobs.ts), so it
+  // sees every item the 4h and 1d runs see. A failure here changes nothing
+  // above and nothing in the response.
+  if (interval === HEADLINE_RECORD_INTERVAL) {
+    let headlinesWritten = 0;
+    let headlinesSkipped = 0;
+    for (const { symbol, items, fetchedAt } of fetchedNews) {
+      try {
+        const result = await recordHeadlines(items, symbol, fetchedAt);
+        headlinesWritten += result.written;
+        headlinesSkipped += result.skipped;
+      } catch (error) {
+        console.error(
+          `ingest-snapshots recordHeadlines ${symbol}:`,
+          error instanceof Error ? error.message : String(error)
+        );
+      }
+    }
+    // The job heartbeat says nothing about the recorder, so its counts go to the log.
+    console.log(`ingest-snapshots headlines: written ${headlinesWritten}, skipped ${headlinesSkipped}`);
   }
 
   return NextResponse.json({
