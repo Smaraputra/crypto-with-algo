@@ -1,0 +1,1088 @@
+import { intervalToMs } from '@/lib/intervals';
+import type { ParsedVenueFilter } from '@/lib/venue-filters';
+import {
+  type BookView,
+  markOf,
+  type MarkQuote,
+  riskStateOf,
+  rollDay,
+  utcDayKey,
+  viewBook,
+} from './engine-account';
+import {
+  executeEntry,
+  executeExit,
+  executeLiquidation,
+  type ExecStore,
+} from './execution';
+import { accrueFunding, type FundingRow, type FundingStore } from './funding';
+import { validateMarginConfig, type MarginConfig } from './margin';
+import type { PaperBroker } from './paper-broker';
+import type { PerpScoreOutcome } from './perp-score';
+import { buildOperatorFlatten, dailyLossStopHit, type RiskCaps, type RiskOrder } from './risk';
+import {
+  controlEntries,
+  controlExits,
+  type ControlRuleConfig,
+  type RuleOpenPosition,
+  type RuleScore,
+} from './rules';
+import type {
+  OrderStatus,
+  PositionStatus,
+  TraderAccountRecord,
+  TraderBook,
+  TraderEngineState,
+  TraderOrderRecord,
+  TraderPositionRecord,
+  TraderScoreRecord,
+} from './types';
+
+export interface EngineBookConfig {
+  book: TraderBook;
+  /** Paper balance of the book at its first start, in USDT. */
+  startBalance: number;
+  caps: RiskCaps;
+  margin: MarginConfig;
+  /** The rule trading this book. Null for a book no rule trades. */
+  rule: ControlRuleConfig | null;
+}
+
+export interface EngineConfig {
+  engineVersion: number;
+  symbols: readonly string[];
+  books: readonly EngineBookConfig[];
+  /** The bar length the rules run on, for example '4h'. */
+  interval: string;
+  /** Wait this long after a bar close before scoring it. */
+  evaluateDelayMs: number;
+  /** A quote older than this is no mark. */
+  maxMarkAgeMs: number;
+  fundingEveryMs: number;
+  heartbeatEveryMs: number;
+  /** Closed positions stay in the funding pass this long after their exit. */
+  lateFundingWindowMs: number;
+  /** The day fields of an account are written at most this often, except on a new day. */
+  accountPersistEveryMs: number;
+  /** Stop asking for the production score of a bar this long after its close. */
+  spotScoreWindowMs: number;
+}
+
+export interface EngineStore extends ExecStore, FundingStore {
+  getEngineState(): Promise<TraderEngineState>;
+  patchEngineState(patch: Partial<Omit<TraderEngineState, 'key'>>): Promise<TraderEngineState>;
+  listPositions(q: { book: TraderBook; status: PositionStatus; limit?: number }): Promise<TraderPositionRecord[]>;
+  listClosedPositions(q: { book: TraderBook; fromMs: number; toMs: number }): Promise<TraderPositionRecord[]>;
+  listOrders(q: { status: OrderStatus; limit?: number }): Promise<TraderOrderRecord[]>;
+  closeOrder(orderId: string, patch: { status: 'cancelled'; closedAt: number; closeReason: string }): Promise<boolean>;
+  initAccount(rec: TraderAccountRecord): Promise<TraderAccountRecord>;
+  patchAccountDay(
+    book: TraderBook,
+    patch: { dayKey: string; equityAtDayStart: number; dayLowEquity: number; updatedAt: number }
+  ): Promise<boolean>;
+  sumRealised(book: TraderBook): Promise<{ realisedPnl: number; closed: number }>;
+  insertScore(rec: TraderScoreRecord): Promise<boolean>;
+  getScore(key: { symbol: string; interval: string; barT: number; engineVersion: number }): Promise<TraderScoreRecord | null>;
+  setScoreSpot(key: { symbol: string; interval: string; barT: number; engineVersion: number }, spotScore: number): Promise<boolean>;
+}
+
+export interface EngineDeps {
+  store: EngineStore;
+  broker: PaperBroker;
+  /** The latest top of the perpetual's book for a symbol, stamped with the engine's own receipt time, or null. */
+  quote: (symbol: string) => MarkQuote | null;
+  scoreBars: (args: { symbols: readonly string[]; barT: number; now: number }) => Promise<PerpScoreOutcome[]>;
+  spotScores: (args: { symbols: readonly string[]; barT: number }) => Promise<Map<string, number>>;
+  fetchFunding: (symbol: string, startTime: number, endTime: number) => Promise<FundingRow[]>;
+  /** The futures venue's filters by symbol. */
+  filters: () => ReadonlyMap<string, ParsedVenueFilter>;
+  newId: () => string;
+  sleep: (ms: number) => Promise<void>;
+  log: (event: string, data: Record<string, unknown>) => void;
+}
+
+export interface TickReport {
+  now: number;
+  killed: boolean;
+  paused: boolean;
+  /** Books with an equity number this tick. */
+  marked: TraderBook[];
+  /** Books with at least one open position that had no usable mark. */
+  unmarked: TraderBook[];
+  liquidations: number;
+  exits: number;
+  flattened: number;
+  entries: number;
+  /** Open time of the bar whose scoring was started in this tick, or null. */
+  scoringStarted: number | null;
+  /** Open time of the bar whose entries were placed in this tick, or null. */
+  evaluated: number | null;
+  fundingStarted: boolean;
+}
+
+interface WaitingSpotBar {
+  barT: number;
+  symbols: string[];
+  until: number;
+  lastQueriedAt: number;
+  setSymbols: Set<string>;
+}
+
+/** Wait this long between two scoring attempts, so a failing venue is not asked every tick. */
+const SCORING_RETRY_MS = 30_000;
+
+export class TraderEngine {
+  private readonly config: EngineConfig;
+  private readonly deps: EngineDeps;
+  private started = false;
+  private readonly accounts = new Map<TraderBook, TraderAccountRecord>();
+  private readonly lastQuoteT = new Map<string, number>();
+  private readonly lastAccountPersistAt = new Map<TraderBook, number>();
+  private readonly lastUnmarkedLog = new Map<TraderBook, number>();
+  private readonly lastExitSkipLog = new Map<string, number>();
+  private lastHeartbeatAt: number | null = null;
+  private lastFundingStartedAt: number | null = null;
+  private fundingInFlight = false;
+  private fundingPromise: Promise<void> | null = null;
+  private inFlightScoringBarT: number | null = null;
+  private scoringPromise: Promise<void> | null = null;
+  private pendingScoringResult: { barT: number; outcomes: PerpScoreOutcome[] } | null = null;
+  private waitingSpotBars: WaitingSpotBar[] = [];
+  /** Books whose in-memory day fields differ from the stored row. */
+  private readonly accountDirty = new Set<TraderBook>();
+  private lastScoringStartedAt: number | null = null;
+  /**
+   * The quotes this engine works with, one per symbol, never stamped later than the tick that read
+   * them. Every step of a tick reads this snapshot, so a quote that arrives while a tick awaits the
+   * store cannot be newer than the tick's own clock.
+   */
+  private readonly quotes = new Map<string, MarkQuote>();
+  /** The last bar whose entries this process finished, also when the state write failed. */
+  private evaluatedBarInMemory: number | null = null;
+  /** A lastEvaluatedBarT that still has to reach the store. */
+  private pendingEvaluatedWrite: number | null = null;
+
+  /** A log sink that throws must never break a tick or turn into an unhandled rejection. */
+  private log(event: string, data: Record<string, unknown>): void {
+    try {
+      this.deps.log(event, data);
+    } catch {
+      // nothing can be done with a failing log sink
+    }
+  }
+
+  /** The quote of a symbol as this tick sees it: the snapshot taken in step 2. */
+  private quoteOf(symbol: string): MarkQuote | null {
+    return this.quotes.get(symbol) ?? null;
+  }
+
+  /** Writes the in-memory day fields of a book. Clears the dirty mark only when the write succeeded. */
+  private async persistAccount(book: TraderBook, now: number): Promise<void> {
+    const account = this.accounts.get(book);
+    if (!account) return;
+    await this.deps.store.patchAccountDay(book, {
+      dayKey: account.dayKey,
+      equityAtDayStart: account.equityAtDayStart,
+      dayLowEquity: account.dayLowEquity,
+      updatedAt: now,
+    });
+    this.lastAccountPersistAt.set(book, now);
+    this.accountDirty.delete(book);
+  }
+
+  constructor(config: EngineConfig, deps: EngineDeps) {
+    if (!Number.isInteger(config.engineVersion) || config.engineVersion <= 0) {
+      throw new RangeError('engineVersion must be a positive integer');
+    }
+    if (!Array.isArray(config.symbols) || config.symbols.length === 0 || new Set(config.symbols).size !== config.symbols.length) {
+      throw new RangeError('symbols must be a non-empty array with no duplicates');
+    }
+    if (!Array.isArray(config.books) || config.books.length === 0 || new Set(config.books.map((b) => b.book)).size !== config.books.length) {
+      throw new RangeError('books must be a non-empty array with no duplicate books');
+    }
+
+    const durations = [
+      ['evaluateDelayMs', config.evaluateDelayMs],
+      ['maxMarkAgeMs', config.maxMarkAgeMs],
+      ['fundingEveryMs', config.fundingEveryMs],
+      ['heartbeatEveryMs', config.heartbeatEveryMs],
+      ['lateFundingWindowMs', config.lateFundingWindowMs],
+      ['accountPersistEveryMs', config.accountPersistEveryMs],
+      ['spotScoreWindowMs', config.spotScoreWindowMs],
+    ] as const;
+
+    let barMs: number;
+    try {
+      barMs = intervalToMs(config.interval);
+    } catch {
+      barMs = Number.NaN;
+    }
+    if (!Number.isFinite(barMs) || barMs <= 0) {
+      throw new RangeError(`interval ${String(config.interval)} is not a known bar length`);
+    }
+
+    for (const [name, val] of durations) {
+      if (typeof val !== 'number' || !Number.isFinite(val) || val <= 0) {
+        throw new RangeError(`${name} must be a finite number > 0`);
+      }
+    }
+
+    for (const b of config.books) {
+      if (typeof b.startBalance !== 'number' || !Number.isFinite(b.startBalance) || b.startBalance <= 0) {
+        throw new RangeError(`book ${b.book} startBalance must be finite and > 0`);
+      }
+      validateMarginConfig(b.margin);
+      if (b.margin.leverage !== 1) {
+        throw new RangeError(`book ${b.book} margin.leverage must be 1 (margin availability check not implemented)`);
+      }
+      if (b.rule) {
+        if (b.rule.book !== b.book) {
+          throw new RangeError(`book ${b.book} rule configured on different book ${b.rule.book}`);
+        }
+        if (b.rule.interval !== config.interval) {
+          throw new RangeError(`book ${b.book} rule interval ${b.rule.interval} does not match config interval ${config.interval}`);
+        }
+      }
+    }
+
+    this.config = {
+      ...config,
+      symbols: [...config.symbols],
+      books: config.books.map((b) => ({ ...b })),
+    };
+    this.deps = deps;
+  }
+
+  async start(now: number): Promise<void> {
+    if (!Number.isFinite(now)) {
+      throw new RangeError('now must be a finite number');
+    }
+
+    // 1. initAccount for every book
+    for (const b of this.config.books) {
+      const account = await this.deps.store.initAccount({
+        book: b.book,
+        startBalance: b.startBalance,
+        leverage: b.margin.leverage,
+        dayKey: utcDayKey(now),
+        equityAtDayStart: b.startBalance,
+        dayLowEquity: b.startBalance,
+        updatedAt: now,
+      });
+      this.accounts.set(b.book, account);
+    }
+
+    // 2. Orders left in status resting belong to an earlier process and cannot be resting in this broker
+    const restingOrders = await this.deps.store.listOrders({ status: 'resting', limit: 1000 });
+    for (const order of restingOrders) {
+      await this.deps.store.closeOrder(order.orderId, {
+        status: 'cancelled',
+        closedAt: now,
+        closeReason: 'engine restart',
+      });
+      await this.deps.store.appendAudit({
+        t: now,
+        kind: 'order_cancelled',
+        caller: 'engine',
+        engineVersion: this.config.engineVersion,
+        book: order.book,
+        symbol: order.symbol,
+        detail: { orderId: order.orderId, reason: 'engine restart' },
+      });
+    }
+
+    // 3. patchEngineState({ heartbeatAt: now, engineVersion })
+    await this.deps.store.patchEngineState({
+      heartbeatAt: now,
+      engineVersion: this.config.engineVersion,
+    });
+    this.lastHeartbeatAt = now;
+
+    // Audit engine_start
+    await this.deps.store.appendAudit({
+      t: now,
+      kind: 'engine_start',
+      caller: 'engine',
+      engineVersion: this.config.engineVersion,
+      book: null,
+      symbol: null,
+      detail: {
+        engineVersion: this.config.engineVersion,
+        symbols: this.config.symbols,
+        books: this.config.books.map((b) => ({
+          book: b.book,
+          startBalance: b.startBalance,
+          leverage: b.margin.leverage,
+          ruleId: b.rule?.ruleId ?? null,
+        })),
+        interval: this.config.interval,
+      },
+    });
+
+    this.started = true;
+  }
+
+  async tick(now: number): Promise<TickReport> {
+    if (!this.started) {
+      throw new Error('tick called before start');
+    }
+    if (!Number.isFinite(now)) {
+      throw new RangeError('now must be a finite number');
+    }
+    const barMs = intervalToMs(this.config.interval);
+
+    // 1. State
+    let state: TraderEngineState;
+    try {
+      state = await this.deps.store.getEngineState();
+    } catch (err) {
+      this.log('error', { event: 'getEngineState_failed', error: String(err) });
+      return {
+        now,
+        killed: true,
+        paused: true,
+        marked: [],
+        unmarked: [],
+        liquidations: 0,
+        exits: 0,
+        flattened: 0,
+        entries: 0,
+        scoringStarted: null,
+        evaluated: null,
+        fundingStarted: false,
+      };
+    }
+
+    const killed = state.killed !== false;
+    const paused = state.paused !== false;
+
+    // 2. Quotes. Each symbol's quote is read ONCE per tick. The feed stamps a quote with its receipt
+    // time and keeps running while this tick awaits the store, so a quote can carry a time a few
+    // milliseconds past now. It is real data this tick already holds, so it is kept and stamped now.
+    for (const symbol of this.config.symbols) {
+      const raw = this.deps.quote(symbol);
+      if (raw === null) continue;
+      const quote: MarkQuote = { bid: raw.bid, ask: raw.ask, t: Math.min(raw.t, now) };
+      const lastT = this.lastQuoteT.get(symbol);
+      if (lastT !== undefined && quote.t <= lastT) continue;
+      const events = this.deps.broker.onQuote({ symbol, bid: quote.bid, ask: quote.ask, t: quote.t }, now);
+      const stored = this.deps.broker.lastQuote(symbol);
+      if (stored !== null && stored.t === quote.t && stored.bid === quote.bid && stored.ask === quote.ask) {
+        // Only a quote the broker accepted becomes the engine's quote.
+        this.quotes.set(symbol, quote);
+        this.lastQuoteT.set(symbol, quote.t);
+      }
+      if (events.length > 0) {
+        this.log('error', { event: 'unexpected_broker_quote_events', symbol, events });
+      }
+    }
+    const timeEvents = this.deps.broker.onTime(now);
+    if (timeEvents.length > 0) {
+      this.log('error', { event: 'unexpected_broker_time_events', events: timeEvents });
+    }
+
+    // 3. Books
+    const marked: TraderBook[] = [];
+    const unmarked: TraderBook[] = [];
+    const bookViews = new Map<TraderBook, BookView>();
+    const bookOpenPositions = new Map<TraderBook, TraderPositionRecord[]>();
+    /** Books whose open positions could not be read this tick. Nothing may be concluded about them. */
+    const unreadBooks = new Set<TraderBook>();
+
+    for (const bookConfig of this.config.books) {
+      const book = bookConfig.book;
+      try {
+        const open = await this.deps.store.listPositions({ book, status: 'open', limit: 1000 });
+        bookOpenPositions.set(book, open);
+        const realised = (await this.deps.store.sumRealised(book)).realisedPnl;
+
+        const quotesMap = new Map<string, MarkQuote | null>();
+        for (const pos of open) {
+          quotesMap.set(pos.symbol, this.quoteOf(pos.symbol));
+        }
+
+        const view = viewBook({
+          startBalance: bookConfig.startBalance,
+          realisedClosed: realised,
+          open,
+          quotes: quotesMap,
+          now,
+          maxMarkAgeMs: this.config.maxMarkAgeMs,
+        });
+        bookViews.set(book, view);
+
+        if (view.ok) {
+          marked.push(book);
+          const currentAccount = this.accounts.get(book)!;
+          const rolled = rollDay(currentAccount, view.account.equity, now);
+          const dayChanged = rolled.dayKey !== currentAccount.dayKey;
+          if (rolled !== currentAccount) {
+            this.accounts.set(book, rolled);
+            this.accountDirty.add(book);
+          }
+          // Written at once on a new day and when the day's low has reached the loss stop (a restart
+          // must not forget that the stop tripped). Any other change waits for the write interval.
+          const stopReached = dailyLossStopHit(
+            { equity: view.account.equity, equityAtDayStart: rolled.equityAtDayStart, dayLowEquity: rolled.dayLowEquity },
+            bookConfig.caps
+          );
+          if (this.accountDirty.has(book) && (dayChanged || stopReached)) {
+            await this.persistAccount(book, now);
+          }
+        } else {
+          unmarked.push(book);
+          const lastLog = this.lastUnmarkedLog.get(book) ?? -Infinity;
+          if (now - lastLog >= 60_000) {
+            this.log('warn', { event: 'unmarked_book', book, missing: view.missing });
+            this.lastUnmarkedLog.set(book, now);
+          }
+        }
+      } catch (err) {
+        if (!bookOpenPositions.has(book)) {
+          unreadBooks.add(book);
+        }
+        this.log('error', { event: 'book_step_error', book, error: String(err) });
+      }
+
+      // A change that fell inside the write interval is written on a later tick, marked or not, so a
+      // day low that was reached and left again still reaches the store.
+      try {
+        const lastPersist = this.lastAccountPersistAt.get(book) ?? -Infinity;
+        if (this.accountDirty.has(book) && now - lastPersist >= this.config.accountPersistEveryMs) {
+          await this.persistAccount(book, now);
+        }
+      } catch (err) {
+        this.log('error', { event: 'account_persist_error', book, error: String(err) });
+      }
+    }
+
+    const exec = {
+      store: this.deps.store,
+      broker: this.deps.broker,
+      newId: this.deps.newId,
+      engineVersion: this.config.engineVersion,
+    };
+
+    // 4. Liquidations
+    let liquidationsCount = 0;
+    const liquidatedPositionIds = new Set<string>();
+
+    for (const bookConfig of this.config.books) {
+      const book = bookConfig.book;
+      const view = bookViews.get(book);
+      if (!view || !view.ok) continue;
+
+      for (const posView of view.positions) {
+        if (posView.liquidated) {
+          const openList = bookOpenPositions.get(book) ?? [];
+          const pos = openList.find((p) => p.positionId === posView.positionId);
+          if (pos) {
+            // Marked before the call: a liquidation that throws must not be time-stopped or
+            // flattened at another price later in this tick.
+            liquidatedPositionIds.add(pos.positionId);
+            try {
+              const res = await executeLiquidation(
+                { position: pos, margin: bookConfig.margin, now },
+                exec
+              );
+              if (res.status === 'closed') {
+                liquidationsCount++;
+              }
+            } catch (err) {
+              this.log('error', { event: 'liquidation_error', positionId: pos.positionId, error: String(err) });
+            }
+          }
+        }
+      }
+    }
+
+    // 5. Flatten
+    let flattenedCount = 0;
+    const closedInFlattenIds = new Set<string>();
+    const isFlattenOpen =
+      state.flattenRequestedAt !== null &&
+      (state.flattenHandledAt === null || state.flattenRequestedAt > state.flattenHandledAt);
+
+    if (isFlattenOpen) {
+      // A book that could not be read may still hold positions, so the request stays open.
+      let anyRemainingOpen = unreadBooks.size > 0;
+
+      for (const bookConfig of this.config.books) {
+        const book = bookConfig.book;
+        const view = bookViews.get(book);
+        const account = this.accounts.get(book)!;
+        const openList = bookOpenPositions.get(book) ?? [];
+        const openSymbols = openList.map((p) => p.symbol);
+        const riskState = riskStateOf({
+          view: view ?? { ok: false, reason: 'no_mark', missing: [] },
+          account,
+          pendingEntries: [],
+          openSymbols,
+          paused,
+          killed,
+        });
+
+        for (const position of openList) {
+          if (liquidatedPositionIds.has(position.positionId)) continue;
+          // Whatever the outcome, the rule exit step leaves this position alone for this tick.
+          closedInFlattenIds.add(position.positionId);
+          try {
+            const riskOrder = buildOperatorFlatten({
+              symbol: position.symbol,
+              status: position.status,
+              side: position.side,
+              qty: position.qty,
+              pendingExitQty: 0,
+            });
+            if (riskOrder !== null) {
+              const res = await executeExit(
+                {
+                  position,
+                  riskOrder,
+                  riskState,
+                  caps: bookConfig.caps,
+                  filter: this.deps.filters().get(position.symbol),
+                  ruleId: 'operator-flatten',
+                  reason: 'operator flatten',
+                  now,
+                  caller: state.changedBy ?? 'api',
+                },
+                exec
+              );
+              if (res.status === 'closed') {
+                flattenedCount++;
+              } else {
+                anyRemainingOpen = true;
+                // A flatten that cannot finish must be visible, at most once a minute per position.
+                const lastLog = this.lastExitSkipLog.get(position.positionId) ?? -Infinity;
+                if (now - lastLog >= 60_000) {
+                  this.log('warn', {
+                    event: 'flatten_not_closed',
+                    positionId: position.positionId,
+                    symbol: position.symbol,
+                    status: res.status,
+                    reason: 'reason' in res ? res.reason : undefined,
+                    detail: 'detail' in res ? res.detail : undefined,
+                  });
+                  this.lastExitSkipLog.set(position.positionId, now);
+                }
+              }
+            } else {
+              // No flatten order could be built for a position that is listed as open.
+              anyRemainingOpen = true;
+              const lastLog = this.lastExitSkipLog.get(position.positionId) ?? -Infinity;
+              if (now - lastLog >= 60_000) {
+                this.log('error', { event: 'flatten_not_buildable', positionId: position.positionId });
+                this.lastExitSkipLog.set(position.positionId, now);
+              }
+            }
+          } catch (err) {
+            anyRemainingOpen = true;
+            this.log('error', { event: 'flatten_error', positionId: position.positionId, error: String(err) });
+          }
+        }
+      }
+
+      if (!anyRemainingOpen) {
+        // Never earlier than the request itself: a request stamped after this tick's clock (the
+        // operator's clock, or a write between two reads) would otherwise stay open forever.
+        await this.deps.store.patchEngineState({
+          flattenHandledAt: Math.max(now, state.flattenRequestedAt ?? now),
+        });
+        await this.deps.store.appendAudit({
+          t: now,
+          kind: 'flatten_done',
+          caller: state.changedBy ?? 'api',
+          engineVersion: this.config.engineVersion,
+          book: null,
+          symbol: null,
+          detail: {},
+        });
+      }
+    }
+
+    // 6. Rule exits
+    let exitsCount = 0;
+    const closedInExitsIds = new Set<string>();
+
+    if (!killed) {
+      for (const bookConfig of this.config.books) {
+        if (!bookConfig.rule) continue;
+        const book = bookConfig.book;
+        const rule = bookConfig.rule;
+        const view = bookViews.get(book);
+        const account = this.accounts.get(book)!;
+        const openList = bookOpenPositions.get(book) ?? [];
+        const stillOpen = openList.filter(
+          (p) => !liquidatedPositionIds.has(p.positionId) && !closedInFlattenIds.has(p.positionId)
+        );
+
+        const ruleOpenList: RuleOpenPosition[] = stillOpen.map((p) => ({
+          positionId: p.positionId,
+          symbol: p.symbol,
+          side: p.side,
+          timeStopAt: p.exitPlan.timeStopAt,
+          exitPending: false,
+        }));
+
+        const intents = controlExits({ config: rule, now, open: ruleOpenList });
+
+        const riskState = riskStateOf({
+          view: view ?? { ok: false, reason: 'no_mark', missing: [] },
+          account,
+          pendingEntries: [],
+          openSymbols: stillOpen.map((p) => p.symbol),
+          paused,
+          killed,
+        });
+
+        for (const intent of intents) {
+          const position = stillOpen.find((p) => p.positionId === intent.positionId);
+          if (!position) continue;
+
+          const riskOrder: RiskOrder = {
+            role: 'exit',
+            symbol: intent.symbol,
+            side: position.side === 'long' ? 'sell' : 'buy',
+            qty: position.qty,
+            position: {
+              symbol: position.symbol,
+              status: position.status,
+              side: position.side,
+              qty: position.qty,
+              pendingExitQty: 0,
+            },
+          };
+
+          try {
+            const res = await executeExit(
+              {
+                position,
+                riskOrder,
+                riskState,
+                caps: bookConfig.caps,
+                filter: this.deps.filters().get(intent.symbol),
+                ruleId: intent.ruleId,
+                reason: intent.reason,
+                now,
+                caller: 'engine',
+              },
+              exec
+            );
+            if (res.status === 'closed') {
+              exitsCount++;
+              closedInExitsIds.add(position.positionId);
+            } else if (res.status === 'rejected' || res.status === 'skipped') {
+              const lastLog = this.lastExitSkipLog.get(position.positionId) ?? -Infinity;
+              if (now - lastLog >= 60_000) {
+                this.log('warn', {
+                  event: 'exit_rejected_or_skipped',
+                  positionId: position.positionId,
+                  status: res.status,
+                  reason: 'reason' in res ? res.reason : undefined,
+                  detail: 'detail' in res ? res.detail : undefined,
+                });
+                this.lastExitSkipLog.set(position.positionId, now);
+              }
+            }
+          } catch (err) {
+            this.log('error', { event: 'rule_exit_error', positionId: position.positionId, error: String(err) });
+          }
+        }
+      }
+    }
+
+    // 7. Scoring. One pass at a time, whatever its bar, and never for a bar this process already
+    // finished.
+    let scoringStartedBarT: number | null = null;
+    if (!killed) {
+      const barT = Math.floor(now / barMs) * barMs - barMs;
+      const anyRule = this.config.books.some((b) => b.rule !== null);
+      const canStartScoring =
+        now >= barT + barMs + this.config.evaluateDelayMs &&
+        state.lastEvaluatedBarT !== barT &&
+        this.evaluatedBarInMemory !== barT &&
+        anyRule &&
+        this.inFlightScoringBarT === null &&
+        this.pendingScoringResult === null &&
+        (this.lastScoringStartedAt === null || now - this.lastScoringStartedAt >= SCORING_RETRY_MS);
+
+      if (canStartScoring) {
+        this.lastScoringStartedAt = now;
+        this.inFlightScoringBarT = barT;
+        scoringStartedBarT = barT;
+        // Started inside a promise chain, so a synchronous throw of the scorer is a rejection too.
+        const p: Promise<void> = Promise.resolve()
+          .then(() => this.deps.scoreBars({ symbols: this.config.symbols, barT, now }))
+          .then((outcomes) => {
+            this.pendingScoringResult = { barT, outcomes };
+          })
+          .catch((err) => {
+            this.log('error', { event: 'scoreBars_rejected', barT, error: String(err) });
+          })
+          .finally(() => {
+            // Only this pass's own marks are cleared.
+            if (this.inFlightScoringBarT === barT) {
+              this.inFlightScoringBarT = null;
+            }
+            if (this.scoringPromise === p) {
+              this.scoringPromise = null;
+            }
+          });
+        this.scoringPromise = p;
+      }
+    }
+
+    // A lastEvaluatedBarT that could not be written earlier is tried again.
+    if (this.pendingEvaluatedWrite !== null) {
+      try {
+        await this.deps.store.patchEngineState({ lastEvaluatedBarT: this.pendingEvaluatedWrite });
+        this.pendingEvaluatedWrite = null;
+      } catch (err) {
+        this.log('error', { event: 'evaluated_write_failed', barT: this.pendingEvaluatedWrite, error: String(err) });
+      }
+    }
+
+    // 8. Entries
+    let evaluatedBarT: number | null = null;
+    let entriesCount = 0;
+
+    // A scoring pass in which every coin failed to fetch is a venue or network fault, not a reading.
+    // While an entry would still be allowed, the bar is left unevaluated and step 7 tries again.
+    if (this.pendingScoringResult !== null) {
+      const pending = this.pendingScoringResult;
+      const everyFetchFailed =
+        pending.outcomes.length > 0 &&
+        pending.outcomes.every((o) => o.status === 'skipped' && o.reason === 'fetch_error');
+      const longestEntryDelay = Math.max(
+        0,
+        ...this.config.books.map((b) => (b.rule ? b.rule.maxEntryDelayMs : 0))
+      );
+      if (everyFetchFailed && now - (pending.barT + barMs) <= longestEntryDelay) {
+        this.pendingScoringResult = null;
+        this.log('warn', { event: 'scoring_fetch_failed_will_retry', barT: pending.barT });
+      }
+    }
+
+    if (this.pendingScoringResult !== null) {
+      const { barT, outcomes } = this.pendingScoringResult;
+      this.pendingScoringResult = null;
+
+      // 8a. One score row per scored outcome. The score the rule reads is the STORED one: when a row
+      // of this bar already exists (a restart, a second pass), its score is used, so a decision can
+      // always be explained from the stored row. A score that is not a finite number is no score.
+      const ruleScoreBySymbol = new Map<string, number | null>();
+      for (const outcome of outcomes) {
+        if (outcome.status !== 'scored' || !Number.isFinite(outcome.score)) {
+          ruleScoreBySymbol.set(outcome.symbol, null);
+          continue;
+        }
+        const key = {
+          symbol: outcome.symbol,
+          interval: this.config.interval,
+          barT,
+          engineVersion: this.config.engineVersion,
+        };
+        try {
+          const inserted = await this.deps.store.insertScore({
+            ...key,
+            source: 'perp',
+            score: outcome.score,
+            tier: outcome.tier,
+            components: outcome.components,
+            inputs: outcome.inputs,
+            spotScore: null,
+            createdAt: now,
+          });
+          if (inserted) {
+            ruleScoreBySymbol.set(outcome.symbol, outcome.score);
+          } else {
+            const stored = await this.deps.store.getScore(key);
+            ruleScoreBySymbol.set(outcome.symbol, stored ? stored.score : null);
+          }
+        } catch (err) {
+          // No stored row, no decision from this coin.
+          ruleScoreBySymbol.set(outcome.symbol, null);
+          this.log('error', { event: 'insertScore_failed', symbol: outcome.symbol, barT, error: String(err) });
+        }
+      }
+
+      // 8b & 8c: unless killed. One book's failure does not stop the others.
+      if (!killed) {
+        for (const bookConfig of this.config.books) {
+          if (!bookConfig.rule) continue;
+          const book = bookConfig.book;
+          const rule = bookConfig.rule;
+
+          try {
+            const ruleScores: RuleScore[] = outcomes.map((o) => ({
+              symbol: o.symbol,
+              barT: o.barT,
+              score: ruleScoreBySymbol.get(o.symbol) ?? null,
+            }));
+
+            // Re-read open positions after steps 4-6
+            const openAfterSteps = await this.deps.store.listPositions({ book, status: 'open', limit: 1000 });
+            const ruleOpenPositions: RuleOpenPosition[] = openAfterSteps.map((p) => ({
+              positionId: p.positionId,
+              symbol: p.symbol,
+              side: p.side,
+              timeStopAt: p.exitPlan.timeStopAt,
+              exitPending: false,
+            }));
+
+            const decision = controlEntries({
+              config: rule,
+              barT,
+              now,
+              scores: ruleScores,
+              open: ruleOpenPositions,
+              pendingEntrySymbols: [],
+            });
+
+            await this.deps.store.appendAudit({
+              t: now,
+              kind: 'evaluate',
+              caller: 'engine',
+              engineVersion: this.config.engineVersion,
+              book,
+              symbol: null,
+              detail: {
+                barT,
+                ruleId: rule.ruleId,
+                intents: decision.intents.length,
+                skips: decision.skips,
+                scores: outcomes.map((o) => ({
+                  symbol: o.symbol,
+                  score: ruleScoreBySymbol.get(o.symbol) ?? null,
+                  status: o.status,
+                  ...(o.status === 'skipped' ? { reason: o.reason } : {}),
+                })),
+              },
+            });
+
+            // Rebuild view for first riskState, from the tick's quote snapshot
+            const realised = (await this.deps.store.sumRealised(book)).realisedPnl;
+            const quotesMap = new Map<string, MarkQuote | null>();
+            for (const pos of openAfterSteps) {
+              quotesMap.set(pos.symbol, this.quoteOf(pos.symbol));
+            }
+            const rebuiltView = viewBook({
+              startBalance: bookConfig.startBalance,
+              realisedClosed: realised,
+              open: openAfterSteps,
+              quotes: quotesMap,
+              now,
+              maxMarkAgeMs: this.config.maxMarkAgeMs,
+            });
+
+            let currentRiskState = riskStateOf({
+              view: rebuiltView,
+              account: this.accounts.get(book)!,
+              pendingEntries: [],
+              openSymbols: openAfterSteps.map((p) => p.symbol),
+              paused,
+              killed,
+            });
+
+            for (const intent of decision.intents) {
+              try {
+                const { result, riskState: nextRiskState } = await executeEntry(
+                  {
+                    book,
+                    intent,
+                    riskState: currentRiskState,
+                    caps: bookConfig.caps,
+                    sizeFraction: rule.sizeFraction,
+                    margin: bookConfig.margin,
+                    filter: this.deps.filters().get(intent.symbol),
+                    now,
+                    caller: 'engine',
+                  },
+                  exec
+                );
+                currentRiskState = nextRiskState;
+                if (result.status === 'filled') {
+                  entriesCount++;
+                }
+              } catch (err) {
+                // The position may have been written while the new risk state was lost, so the
+                // book's remaining intents of this bar are not placed.
+                const message = err instanceof Error ? err.message : String(err);
+                this.log('error', { event: 'executeEntry_throw', book, symbol: intent.symbol, error: message });
+                try {
+                  await this.deps.store.appendAudit({
+                    t: now,
+                    kind: 'entry_error',
+                    caller: 'engine',
+                    engineVersion: this.config.engineVersion,
+                    book,
+                    symbol: intent.symbol,
+                    detail: { message },
+                  });
+                } catch (auditErr) {
+                  this.log('error', { event: 'entry_error_audit_failed', book, error: String(auditErr) });
+                }
+                break;
+              }
+            }
+          } catch (err) {
+            this.log('error', { event: 'book_entries_error', book, barT, error: String(err) });
+          }
+        }
+      }
+
+      // 8d. The bar is finished for this process whatever happens to the state write. The stored
+      // value never moves backwards (an old bar's late result must not undo a newer bar).
+      this.evaluatedBarInMemory =
+        this.evaluatedBarInMemory === null ? barT : Math.max(this.evaluatedBarInMemory, barT);
+      evaluatedBarT = barT;
+      if (state.lastEvaluatedBarT === null || barT > state.lastEvaluatedBarT) {
+        try {
+          await this.deps.store.patchEngineState({ lastEvaluatedBarT: barT });
+        } catch (err) {
+          this.pendingEvaluatedWrite = barT;
+          this.log('error', { event: 'evaluated_write_failed', barT, error: String(err) });
+        }
+      }
+
+      const scoredSymbols = outcomes
+        .filter((o) => typeof ruleScoreBySymbol.get(o.symbol) === 'number')
+        .map((o) => o.symbol);
+      if (scoredSymbols.length > 0) {
+        this.waitingSpotBars.push({
+          barT,
+          symbols: scoredSymbols,
+          until: barT + barMs + this.config.spotScoreWindowMs,
+          lastQueriedAt: now,
+          setSymbols: new Set(),
+        });
+      }
+    }
+
+    // 9. Production scores
+    const remainingWaitingBars: WaitingSpotBar[] = [];
+    for (const item of this.waitingSpotBars) {
+      if (now > item.until) {
+        continue;
+      }
+      if (now - item.lastQueriedAt >= 60_000) {
+        item.lastQueriedAt = now;
+        try {
+          const map = await this.deps.spotScores({ symbols: this.config.symbols, barT: item.barT });
+          for (const [sym, score] of map) {
+            if (item.symbols.includes(sym) && !item.setSymbols.has(sym)) {
+              const ok = await this.deps.store.setScoreSpot(
+                { symbol: sym, interval: this.config.interval, barT: item.barT, engineVersion: this.config.engineVersion },
+                score
+              );
+              if (ok) {
+                item.setSymbols.add(sym);
+              }
+            }
+          }
+        } catch (err) {
+          this.log('error', { event: 'spotScores_error', barT: item.barT, error: String(err) });
+        }
+      }
+      const allSet = item.symbols.every((s) => item.setSymbols.has(s));
+      if (!allSet) {
+        remainingWaitingBars.push(item);
+      }
+    }
+    this.waitingSpotBars = remainingWaitingBars;
+
+    // 10. Funding
+    let fundingStarted = false;
+    if (
+      !this.fundingInFlight &&
+      (this.lastFundingStartedAt === null || now - this.lastFundingStartedAt >= this.config.fundingEveryMs)
+    ) {
+      this.fundingInFlight = true;
+      this.lastFundingStartedAt = now;
+      fundingStarted = true;
+
+      const allPositions: TraderPositionRecord[] = [];
+      for (const b of this.config.books) {
+        try {
+          const open = await this.deps.store.listPositions({ book: b.book, status: 'open', limit: 1000 });
+          const closed = await this.deps.store.listClosedPositions({
+            book: b.book,
+            fromMs: now - this.config.lateFundingWindowMs,
+            toMs: now + 1,
+          });
+          allPositions.push(...open, ...closed);
+        } catch (err) {
+          this.log('error', { event: 'funding_list_positions_error', book: b.book, error: String(err) });
+        }
+      }
+
+      const marks = new Map<string, number | null>();
+      for (const sym of this.config.symbols) {
+        marks.set(sym, markOf(this.quoteOf(sym), now, this.config.maxMarkAgeMs));
+      }
+
+      const p = accrueFunding(
+        { positions: allPositions, marks, now },
+        {
+          store: this.deps.store,
+          fetchFunding: this.deps.fetchFunding,
+          sleep: this.deps.sleep,
+          engineVersion: this.config.engineVersion,
+        }
+      )
+        .then((res) => {
+          this.log('info', {
+            event: 'accrueFunding_settled',
+            charged: res.charged,
+            reconciled: res.reconciled,
+            skippedNoMark: res.skippedNoMark,
+            errorCount: res.errors.length,
+          });
+        })
+        .catch((err) => {
+          this.log('error', { event: 'accrueFunding_rejected', error: String(err) });
+        })
+        .finally(() => {
+          this.fundingInFlight = false;
+          this.fundingPromise = null;
+        });
+      this.fundingPromise = p;
+    }
+
+    // 11. Heartbeat
+    if (this.lastHeartbeatAt === null || now - this.lastHeartbeatAt >= this.config.heartbeatEveryMs) {
+      await this.deps.store.patchEngineState({
+        heartbeatAt: now,
+        engineVersion: this.config.engineVersion,
+      });
+      this.lastHeartbeatAt = now;
+    }
+
+    return {
+      now,
+      killed,
+      paused,
+      marked,
+      unmarked,
+      liquidations: liquidationsCount,
+      exits: exitsCount,
+      flattened: flattenedCount,
+      entries: entriesCount,
+      scoringStarted: scoringStartedBarT,
+      evaluated: evaluatedBarT,
+      fundingStarted,
+    };
+  }
+
+  async idle(): Promise<void> {
+    const promises: Array<Promise<unknown>> = [];
+    if (this.scoringPromise) {
+      promises.push(this.scoringPromise.catch(() => {}));
+    }
+    if (this.fundingPromise) {
+      promises.push(this.fundingPromise.catch(() => {}));
+    }
+    await Promise.all(promises);
+  }
+}
