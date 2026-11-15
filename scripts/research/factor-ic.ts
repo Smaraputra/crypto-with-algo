@@ -483,6 +483,7 @@ import { execFileSync } from 'child_process';
 import { existsSync } from 'fs';
 import { mkdir, readFile, writeFile } from 'fs/promises';
 import { dirname, join } from 'path';
+import { gzipSync } from 'zlib';
 import { mapToSnapshotInterval, LS_Z_WARMUP_MS } from '@/lib/backtest/snapshot-series';
 import {
   barIcSeries,
@@ -575,6 +576,8 @@ export interface FactorIcArgs {
   returnSeries: 'spot' | 'perp';
   allowLockbox: boolean;
   v9Columns: boolean;
+  /** --panel-out: write the one factor named by --factors as a score panel (see writePanel). */
+  panelOut?: string;
   factors?: string[];
   cell?: { factor: string; horizon: number; symbol?: string };
   /** Abort if the loaded dataset's manifest.datasetHash does not equal this. */
@@ -680,6 +683,7 @@ const VALUE_FLAGS = new Set([
   'cell',
   'expect-manifest-hash',
   'report',
+  'panel-out',
 ]);
 
 /** Pure CLI argument parsing. `now` is injectable so default-taskId tests are deterministic. */
@@ -737,6 +741,10 @@ export function parseArgs(argv: string[], now: Date = new Date()): FactorIcArgs 
     throw new Error('--interval is required');
   }
 
+  if (flags.has('panel-out') && (!flags.has('factors') || parseList(flags.get('factors')!).length !== 1)) {
+    throw new Error('--panel-out requires --factors to name exactly one factor');
+  }
+
   const taskId = flags.get('task-id') ?? defaultTaskId(interval, now);
   const out = flags.get('out') ?? `data/research/reports/factor-ic-${interval}-${taskId}.json`;
 
@@ -761,6 +769,7 @@ export function parseArgs(argv: string[], now: Date = new Date()): FactorIcArgs 
     returnSeries: parseReturnSeries(flags.get('return-series')),
     allowLockbox: booleans.has('allow-lockbox'),
     v9Columns: booleans.has('v9-columns'),
+    panelOut: flags.get('panel-out'),
     factors: flags.has('factors') ? parseList(flags.get('factors')!) : undefined,
     cell: flags.has('cell') ? parseCell(flags.get('cell')!) : undefined,
     expectManifestHash: flags.get('expect-manifest-hash'),
@@ -898,6 +907,43 @@ export function loadSymbolData(
   });
 
   return { symbol, matrix, lockboxApplied: !opts.allowLockbox };
+}
+
+/**
+ * --panel-out: the per-symbol, per-bar values of ONE factor as gzip JSONL rows
+ * `{ t, symbol, score }`, `t` the bar OPEN time, non-finite values left out,
+ * sorted by (t, symbol). It carries scores only, never a return: the reader
+ * (v9-power.ts) prices its own windows.
+ */
+export async function writePanel(
+  outPath: string,
+  factors: string[] | undefined,
+  perSymbolData: ReadonlyArray<{ symbol: string; matrix: FactorMatrix }>
+): Promise<number> {
+  if (!factors || factors.length !== 1) {
+    throw new Error('--panel-out requires --factors to name exactly one factor');
+  }
+  const name = factors[0];
+  const rows: Array<{ t: number; symbol: string; score: number }> = [];
+  let found = false;
+  for (const { symbol, matrix } of perSymbolData) {
+    const idx = matrix.names.indexOf(name);
+    if (idx === -1) continue;
+    found = true;
+    const values = matrix.values[idx];
+    for (let i = 0; i < matrix.timestamps.length; i++) {
+      if (Number.isFinite(values[i])) rows.push({ t: matrix.timestamps[i], symbol, score: values[i] });
+    }
+  }
+  if (!found) {
+    throw new Error(`--panel-out: factor "${name}" is in no symbol's matrix (is --v9-columns missing?)`);
+  }
+  rows.sort((a, b) => a.t - b.t || (a.symbol < b.symbol ? -1 : a.symbol > b.symbol ? 1 : 0));
+  const text = rows.map((r) => JSON.stringify(r)).join('\n') + (rows.length > 0 ? '\n' : '');
+  await mkdir(dirname(outPath), { recursive: true });
+  await writeFile(outPath, gzipSync(Buffer.from(text, 'utf8')));
+  console.error(`[factor-ic] wrote panel ${outPath} (${rows.length} rows)`);
+  return rows.length;
 }
 
 /**
@@ -1342,6 +1388,10 @@ export async function buildFactorIcReport(args: FactorIcArgs): Promise<FactorIcR
       interval: args.interval,
       btcHourBars: loadBtcHourBars(args.datasetDir, args.allowLockbox, args.end),
     });
+  }
+
+  if (args.panelOut) {
+    await writePanel(args.panelOut, args.factors, perSymbolData);
   }
 
   const lockboxApplied = perSymbolData.every((s) => s.lockboxApplied);
