@@ -83,6 +83,9 @@ function createClient(
   return { client, calls };
 }
 
+/** Any control character (Unicode category Cc). */
+const ANY_CONTROL_CHAR = new RegExp('\\p{Cc}', 'u');
+
 describe('TelegramClient', () => {
   afterEach(() => {
     vi.useRealTimers();
@@ -783,7 +786,7 @@ describe('TelegramClient', () => {
       { status: 400 }
     );
     const e = (await ctl.client.sendMessage({ text: 'x' }).catch((er) => er)) as Error;
-    expect(e.message).not.toMatch(/[\u0000-\u001f\u007f]/);
+    expect(e.message).not.toMatch(ANY_CONTROL_CHAR);
     expect(e.message).toContain('bad');
   });
 
@@ -793,7 +796,7 @@ describe('TelegramClient', () => {
     const err = (await c.sendMessage({ text: 'x' }).catch((e) => e)) as Error;
     expect(err).toBeInstanceOf(TelegramUnknownOutcomeError);
     expect(err.message.length).toBeLessThanOrEqual(300);
-    expect(err.message).not.toMatch(/[\u0000-\u001f]/);
+    expect(err.message).not.toMatch(ANY_CONTROL_CHAR);
   });
 
   it('31. the request method cannot be reached from outside the class', () => {

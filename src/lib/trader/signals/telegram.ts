@@ -5,8 +5,12 @@ export const TELEGRAM_MAX_TIMEOUT_MS = 120_000;
 
 /** A surrogate half without its partner. JSON would carry it as an escape and Telegram refuses the text. */
 const LONE_SURROGATE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/;
-/** Control characters of a foreign text: they could fake a second log line. */
-const CONTROL_CHARS = /[\u0000-\u001f\u007f-\u009f]+/g;
+/**
+ * Control characters of a foreign text (the Unicode category Cc: U+0000 to U+001F and U+007F to
+ * U+009F): they could fake a second log line. Built from a string because the category escape
+ * needs a newer compile target than this project's.
+ */
+const CONTROL_CHARS = new RegExp('\\p{Cc}+', 'gu');
 
 const TOKEN_PATTERN = /^\d{5,20}:[A-Za-z0-9_-]{20,}$/;
 const CHAT_ID_PATTERN = /^(?:-?\d{5,20}|@[A-Za-z0-9_]{5,32})$/;
