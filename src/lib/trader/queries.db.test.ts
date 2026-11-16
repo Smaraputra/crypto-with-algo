@@ -2,6 +2,7 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import mongoose from 'mongoose';
 import { MongoMemoryServer } from 'mongodb-memory-server';
+import { TraderState } from '@/lib/models/trader-state';
 import {
   appendAudit,
   closePosition,
@@ -9,7 +10,6 @@ import {
   insertFill,
   insertOrder,
   insertPosition,
-  patchEngineState,
 } from './store';
 import {
   DEFAULT_ENGINE_STATE,
@@ -57,7 +57,7 @@ describe('trader queries integration', () => {
   });
 
   it('getStatus after patchEngineState, one open position in p1a and two resting orders in control', async () => {
-    await patchEngineState({ heartbeatAt: 1000 });
+    await TraderState.updateOne({ key: 'engine' }, { $set: { heartbeatAt: 1000 } }, { upsert: true });
 
     const openPos: TraderPositionRecord = {
       positionId: 'pos-p1a-1',

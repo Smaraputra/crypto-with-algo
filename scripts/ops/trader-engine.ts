@@ -37,7 +37,13 @@ import { CONTROL_RULE } from '@/lib/trader/rules';
 import { ENGINE_VERSION } from '@/lib/trader/version';
 import { PaperBroker, type BrokerConfig } from '@/lib/trader/paper-broker';
 import type { MarkQuote } from '@/lib/trader/engine-account';
-import { TraderEngine, type EngineConfig, type EngineDeps } from '@/lib/trader/engine';
+import {
+  TraderEngine,
+  EngineLeaseHeldError,
+  EngineLeaseLostError,
+  type EngineConfig,
+  type EngineDeps,
+} from '@/lib/trader/engine';
 import { readSpotScores, scorePerpBars } from '@/lib/trader/perp-score';
 import * as store from '@/lib/trader/store';
 import { ensureTraderIndexes } from '@/lib/trader/store';
@@ -146,6 +152,7 @@ export function traderEngineConfig(): EngineConfig {
     maxMarkAgeMs: 5_000,
     fundingEveryMs: 300_000,
     heartbeatEveryMs: 60_000,
+    leaseStaleMs: 180_000,
     lateFundingWindowMs: 86_400_000,
     accountPersistEveryMs: 60_000,
     spotScoreWindowMs: 1_800_000,
@@ -221,6 +228,42 @@ export function startLoop(
   };
 }
 
+/**
+ * Starts the engine, waiting while another engine holds the lease. True once started, false when
+ * `isStopping()` turned true while waiting. Any error other than EngineLeaseHeldError is thrown.
+ */
+export async function startWithLease(
+  engine: { start: (now: number) => Promise<void> },
+  opts: {
+    now: () => number;
+    sleep: (ms: number) => Promise<void>;
+    isStopping: () => boolean;
+    log: (event: string, data?: Record<string, unknown>) => void;
+    retryMs: number;
+    logEveryMs: number;
+  }
+): Promise<boolean> {
+  let lastLoggedAt = -Infinity;
+  while (!opts.isStopping()) {
+    try {
+      await engine.start(opts.now());
+      return true;
+    } catch (err) {
+      if (err instanceof EngineLeaseHeldError) {
+        const currentTime = opts.now();
+        if (currentTime - lastLoggedAt >= opts.logEveryMs) {
+          opts.log('lease-held');
+          lastLoggedAt = currentTime;
+        }
+        await opts.sleep(opts.retryMs);
+      } else {
+        throw err;
+      }
+    }
+  }
+  return false;
+}
+
 const FUNDING_FETCH_TIMEOUT_MS = 15_000;
 /** A book with no change for this long is not stamped as current, whatever the other symbols do. */
 export const QUIET_BOOK_MS = 10_000;
@@ -245,6 +288,69 @@ export function withTimeout<T>(promise: Promise<T>, ms: number, what: string): P
 
 function errorMessage(err: unknown): string {
   return err instanceof Error ? err.message : String(err);
+}
+
+/** A fresh id for this process's lease. Two processes never share one. */
+export function newEngineInstanceId(): string {
+  return randomUUID();
+}
+
+/**
+ * The loop's error callback. The first EngineLeaseLostError logs 'lease-lost' and calls onLeaseLost
+ * once. After that nothing is logged and nothing is called. Any other error before that logs 'tick-error'.
+ */
+export function createTickErrorHandler(opts: {
+  log: (event: string, data?: Record<string, unknown>) => void;
+  onLeaseLost: () => void;
+}): (err: unknown) => void {
+  let leaseLostHandled = false;
+  return (err: unknown) => {
+    if (err instanceof EngineLeaseLostError) {
+      if (!leaseLostHandled) {
+        leaseLostHandled = true;
+        opts.log('lease-lost');
+        opts.onLeaseLost();
+      }
+      return;
+    }
+    if (leaseLostHandled) {
+      return;
+    }
+    opts.log('tick-error', { error: errorMessage(err) });
+  };
+}
+
+/** Gives the lease back during shutdown, so the next engine can start at once. Never throws. */
+export async function releaseOnStop(
+  engine: { release: () => Promise<boolean> },
+  opts: { log: (event: string, data?: Record<string, unknown>) => void; timeoutMs: number }
+): Promise<void> {
+  try {
+    const released = await withTimeout(engine.release(), opts.timeoutMs, 'lease release');
+    if (released) {
+      opts.log('lease-released');
+    }
+  } catch (err) {
+    opts.log('lease-release-error', { error: errorMessage(err) });
+  }
+}
+
+/**
+ * Stops the loop, waits for the passes in flight, then gives the lease back, in that order.
+ * Never throws for the release (see releaseOnStop). A loop or engine that is null is skipped.
+ */
+export async function stopEngine(
+  loop: { stop: () => Promise<void> } | null,
+  engine: { idle: () => Promise<void>; release: () => Promise<boolean> } | null,
+  opts: { log: (event: string, data?: Record<string, unknown>) => void; releaseTimeoutMs: number }
+): Promise<void> {
+  if (loop) {
+    await loop.stop();
+  }
+  if (engine) {
+    await engine.idle();
+    await releaseOnStop(engine, { log: opts.log, timeoutMs: opts.releaseTimeoutMs });
+  }
 }
 
 export async function main(): Promise<number> {
@@ -275,19 +381,28 @@ export async function main(): Promise<number> {
     let filterRefreshTimer: NodeJS.Timeout | null = null;
     let dbConnected = false;
     let signalled = false;
+    let stopping = false;
+    let cleanupPromise: Promise<void> | null = null;
 
-    async function cleanup(): Promise<void> {
+    // One cleanup per process: a second caller (a signal during a lost-lease shutdown, or the
+    // reverse) waits for the first instead of disconnecting underneath it.
+    function cleanup(): Promise<void> {
+      stopping = true;
+      if (!cleanupPromise) {
+        cleanupPromise = runCleanup();
+      }
+      return cleanupPromise;
+    }
+
+    async function runCleanup(): Promise<void> {
+      const loop = loopRef;
+      const engine = engineRef;
+      loopRef = null;
+      engineRef = null;
+      await stopEngine(loop, engine, { log, releaseTimeoutMs: 5_000 });
       if (filterRefreshTimer) {
         clearInterval(filterRefreshTimer);
         filterRefreshTimer = null;
-      }
-      if (loopRef) {
-        await loopRef.stop();
-        loopRef = null;
-      }
-      if (engineRef) {
-        await engineRef.idle();
-        engineRef = null;
       }
       if (feedRef) {
         feedRef.stop();
@@ -390,6 +505,7 @@ export async function main(): Promise<number> {
           },
           filters: () => currentFilters,
           newId: () => randomUUID(),
+          instanceId: newEngineInstanceId(),
           sleep: (ms: number) => new Promise<void>((res) => setTimeout(res, ms)),
           log,
         };
@@ -397,11 +513,46 @@ export async function main(): Promise<number> {
         const engine = new TraderEngine(config, deps);
         engineRef = engine;
 
-        await engine.start(Date.now());
+        const started = await startWithLease(engine, {
+          now: Date.now,
+          sleep: (ms) => new Promise<void>((res) => setTimeout(res, ms)),
+          isStopping: () => stopping,
+          log,
+          retryMs: 15_000,
+          logEveryMs: 60_000,
+        });
 
-        const onError = (err: unknown) => {
-          log('tick-error', { error: errorMessage(err) });
+        // A stop that began while start was in flight has already given the lease back.
+        if (!started || stopping) {
+          return;
+        }
+
+        let leaseLostHandled = false;
+        const onLeaseLost = () => {
+          if (leaseLostHandled) return;
+          leaseLostHandled = true;
+          // A pass that never settles must not hold a process that may no longer trade.
+          const watchdog = setTimeout(() => {
+            console.error(JSON.stringify({ event: 'forced-exit', reason: 'lease-lost' }));
+            process.exit(1);
+          }, 30_000);
+          watchdog.unref?.();
+          cleanup().then(
+            () => {
+              clearTimeout(watchdog);
+              removeListeners();
+              resolve(1);
+            },
+            (cleanErr) => {
+              clearTimeout(watchdog);
+              log('stop-error', { error: errorMessage(cleanErr) });
+              removeListeners();
+              resolve(1);
+            }
+          );
         };
+
+        const onError = createTickErrorHandler({ log, onLeaseLost });
 
         let lastStatusAt = 0;
         const loop = startLoop(

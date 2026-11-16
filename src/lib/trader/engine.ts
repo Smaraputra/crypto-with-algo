@@ -36,7 +36,13 @@ import type {
   TraderOrderRecord,
   TraderPositionRecord,
   TraderScoreRecord,
+  TraderStatePatch,
 } from './types';
+
+/** Another engine holds the lease. Thrown by start() before anything is written. */
+export class EngineLeaseHeldError extends Error {}
+/** This engine no longer holds the lease. Thrown by tick(), and by start() when its first heartbeat is refused. */
+export class EngineLeaseLostError extends Error {}
 
 export interface EngineBookConfig {
   book: TraderBook;
@@ -60,6 +66,7 @@ export interface EngineConfig {
   maxMarkAgeMs: number;
   fundingEveryMs: number;
   heartbeatEveryMs: number;
+  leaseStaleMs: number;
   /** Closed positions stay in the funding pass this long after their exit. */
   lateFundingWindowMs: number;
   /** The day fields of an account are written at most this often, except on a new day. */
@@ -70,7 +77,10 @@ export interface EngineConfig {
 
 export interface EngineStore extends ExecStore, FundingStore {
   getEngineState(): Promise<TraderEngineState>;
-  patchEngineState(patch: Partial<Omit<TraderEngineState, 'key'>>): Promise<TraderEngineState>;
+  patchEngineState(patch: TraderStatePatch): Promise<TraderEngineState>;
+  acquireEngineLease(args: { owner: string; now: number; staleMs: number }): Promise<boolean>;
+  renewEngineLease(args: { owner: string; now: number; engineVersion: number }): Promise<boolean>;
+  releaseEngineLease(args: { owner: string; heartbeatAt: number | null }): Promise<boolean>;
   listPositions(q: { book: TraderBook; status: PositionStatus; limit?: number }): Promise<TraderPositionRecord[]>;
   listClosedPositions(q: { book: TraderBook; fromMs: number; toMs: number }): Promise<TraderPositionRecord[]>;
   listOrders(q: { status: OrderStatus; limit?: number }): Promise<TraderOrderRecord[]>;
@@ -97,6 +107,7 @@ export interface EngineDeps {
   /** The futures venue's filters by symbol. */
   filters: () => ReadonlyMap<string, ParsedVenueFilter>;
   newId: () => string;
+  instanceId: string;
   sleep: (ms: number) => Promise<void>;
   log: (event: string, data: Record<string, unknown>) => void;
 }
@@ -135,6 +146,10 @@ export class TraderEngine {
   private readonly config: EngineConfig;
   private readonly deps: EngineDeps;
   private started = false;
+  private leaseHeld = false;
+  private leaseLost = false;
+  private attemptedHeartbeatAt: number | null = null;
+  private startPromise: Promise<void> | null = null;
   private readonly accounts = new Map<TraderBook, TraderAccountRecord>();
   private readonly lastQuoteT = new Map<string, number>();
   private readonly lastAccountPersistAt = new Map<TraderBook, number>();
@@ -206,6 +221,7 @@ export class TraderEngine {
       ['maxMarkAgeMs', config.maxMarkAgeMs],
       ['fundingEveryMs', config.fundingEveryMs],
       ['heartbeatEveryMs', config.heartbeatEveryMs],
+      ['leaseStaleMs', config.leaseStaleMs],
       ['lateFundingWindowMs', config.lateFundingWindowMs],
       ['accountPersistEveryMs', config.accountPersistEveryMs],
       ['spotScoreWindowMs', config.spotScoreWindowMs],
@@ -225,6 +241,14 @@ export class TraderEngine {
       if (typeof val !== 'number' || !Number.isFinite(val) || val <= 0) {
         throw new RangeError(`${name} must be a finite number > 0`);
       }
+    }
+
+    if (config.leaseStaleMs < 2 * config.heartbeatEveryMs) {
+      throw new RangeError('leaseStaleMs must be >= 2 * heartbeatEveryMs');
+    }
+
+    if (typeof deps.instanceId !== 'string' || !/^[A-Za-z0-9-]{8,64}$/.test(deps.instanceId)) {
+      throw new RangeError('instanceId must match /^[A-Za-z0-9-]{8,64}$/');
     }
 
     for (const b of config.books) {
@@ -254,9 +278,33 @@ export class TraderEngine {
   }
 
   async start(now: number): Promise<void> {
+    // Kept so idle() can wait for it: a stop that arrives while start is still writing must not give
+    // the lease back underneath it.
+    const run = this.runStart(now);
+    this.startPromise = run;
+    try {
+      await run;
+    } finally {
+      if (this.startPromise === run) {
+        this.startPromise = null;
+      }
+    }
+  }
+
+  private async runStart(now: number): Promise<void> {
     if (!Number.isFinite(now)) {
       throw new RangeError('now must be a finite number');
     }
+
+    const acquired = await this.deps.store.acquireEngineLease({
+      owner: this.deps.instanceId,
+      now,
+      staleMs: this.config.leaseStaleMs,
+    });
+    if (!acquired) {
+      throw new EngineLeaseHeldError(`Engine lease is held by another instance`);
+    }
+    this.leaseHeld = true;
 
     // 1. initAccount for every book
     for (const b of this.config.books) {
@@ -291,11 +339,15 @@ export class TraderEngine {
       });
     }
 
-    // 3. patchEngineState({ heartbeatAt: now, engineVersion })
-    await this.deps.store.patchEngineState({
-      heartbeatAt: now,
+    // 3. renewEngineLease
+    const renewed = await this.deps.store.renewEngineLease({
+      owner: this.deps.instanceId,
+      now,
       engineVersion: this.config.engineVersion,
     });
+    if (!renewed) {
+      throw new EngineLeaseLostError('Engine lease renewal failed on start');
+    }
     this.lastHeartbeatAt = now;
 
     // Audit engine_start
@@ -307,6 +359,7 @@ export class TraderEngine {
       book: null,
       symbol: null,
       detail: {
+        instanceId: this.deps.instanceId,
         engineVersion: this.config.engineVersion,
         symbols: this.config.symbols,
         books: this.config.books.map((b) => ({
@@ -323,6 +376,9 @@ export class TraderEngine {
   }
 
   async tick(now: number): Promise<TickReport> {
+    if (this.leaseLost) {
+      throw new EngineLeaseLostError('Engine lease was lost');
+    }
     if (!this.started) {
       throw new Error('tick called before start');
     }
@@ -351,6 +407,51 @@ export class TraderEngine {
         evaluated: null,
         fundingStarted: false,
       };
+    }
+
+    if (state.leaseOwner !== this.deps.instanceId) {
+      this.leaseLost = true;
+      this.log('error', { event: 'lease_lost', reason: 'owner_changed', leaseOwner: state.leaseOwner });
+      throw new EngineLeaseLostError(`Engine lease lost to ${state.leaseOwner}`);
+    }
+
+    // While this engine holds the lease it is the only writer of heartbeatAt. Another value means
+    // another engine is alive (an image from before the lease writes its heartbeat without looking
+    // at the lease), so this one stops rather than trade beside it.
+    if (state.heartbeatAt !== this.lastHeartbeatAt) {
+      if (this.attemptedHeartbeatAt !== null && state.heartbeatAt === this.attemptedHeartbeatAt) {
+        this.lastHeartbeatAt = this.attemptedHeartbeatAt;
+        this.attemptedHeartbeatAt = null;
+        this.log('warn', { event: 'heartbeat_adopted', heartbeatAt: state.heartbeatAt });
+      } else {
+        this.leaseLost = true;
+        this.log('error', {
+          event: 'lease_lost',
+          reason: 'foreign_heartbeat',
+          heartbeatAt: state.heartbeatAt,
+          expected: this.lastHeartbeatAt,
+        });
+        throw new EngineLeaseLostError(
+          `Engine lease heartbeat mismatch: expected ${this.lastHeartbeatAt}, got ${state.heartbeatAt}`
+        );
+      }
+    }
+
+    // The heartbeat is renewed here, before the money steps, so a throw further down cannot skip it.
+    if (this.lastHeartbeatAt === null || now - this.lastHeartbeatAt >= this.config.heartbeatEveryMs) {
+      this.attemptedHeartbeatAt = now;
+      const renewed = await this.deps.store.renewEngineLease({
+        owner: this.deps.instanceId,
+        now,
+        engineVersion: this.config.engineVersion,
+      });
+      if (!renewed) {
+        this.leaseLost = true;
+        this.log('error', { event: 'lease_lost', reason: 'renewal_refused' });
+        throw new EngineLeaseLostError('Engine lease renewal failed on heartbeat');
+      }
+      this.lastHeartbeatAt = now;
+      this.attemptedHeartbeatAt = null;
     }
 
     const killed = state.killed !== false;
@@ -1058,15 +1159,6 @@ export class TraderEngine {
       this.fundingPromise = p;
     }
 
-    // 11. Heartbeat
-    if (this.lastHeartbeatAt === null || now - this.lastHeartbeatAt >= this.config.heartbeatEveryMs) {
-      await this.deps.store.patchEngineState({
-        heartbeatAt: now,
-        engineVersion: this.config.engineVersion,
-      });
-      this.lastHeartbeatAt = now;
-    }
-
     return {
       now,
       killed,
@@ -1083,8 +1175,29 @@ export class TraderEngine {
     };
   }
 
+  /**
+   * Gives the lease back on a clean stop. Call it after the loop has stopped and idle() has settled.
+   * False when this engine never took the lease or has lost it (nothing is written then).
+   * After it, tick() throws 'tick called before start'.
+   */
+  async release(): Promise<boolean> {
+    if (!this.leaseHeld || this.leaseLost) {
+      return false;
+    }
+    this.leaseHeld = false;
+    this.started = false;
+    return this.deps.store.releaseEngineLease({
+      owner: this.deps.instanceId,
+      heartbeatAt: this.lastHeartbeatAt,
+    });
+  }
+
+  /** Settles once a start in flight and the background scoring and funding passes have settled. Never rejects. */
   async idle(): Promise<void> {
     const promises: Array<Promise<unknown>> = [];
+    if (this.startPromise) {
+      promises.push(this.startPromise.catch(() => {}));
+    }
     if (this.scoringPromise) {
       promises.push(this.scoringPromise.catch(() => {}));
     }

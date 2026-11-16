@@ -129,6 +129,10 @@ export interface TraderEngineState {
   lastEvaluatedBarT: number | null;
   heartbeatAt: number | null;
   engineVersion: number | null;
+  /** Instance id of the one engine process that may trade. Written only by the store's lease functions. */
+  leaseOwner: string | null;
+  /** When that instance last took or renewed the lease. */
+  leaseAt: number | null;
 }
 
 export const DEFAULT_ENGINE_STATE: TraderEngineState = {
@@ -143,7 +147,12 @@ export const DEFAULT_ENGINE_STATE: TraderEngineState = {
   lastEvaluatedBarT: null,
   heartbeatAt: null,
   engineVersion: null,
+  leaseOwner: null,
+  leaseAt: null,
 };
+
+/** What a caller may patch. The row key and the lease can never be patched. */
+export type TraderStatePatch = Partial<Omit<TraderEngineState, 'key' | 'leaseOwner' | 'leaseAt' | 'heartbeatAt' | 'engineVersion'>>;
 
 /** One row per book: what the paper account started with and the day fields of the daily loss stop. */
 export interface TraderAccountRecord {
