@@ -387,6 +387,11 @@ describe('TelegramClient', () => {
 
     const normalText = 'ordinary text without secrets';
     expect(client.redact(normalText)).toBe(normalText);
+
+    // The chat id is stripped as well, the numeric form and the @name form.
+    expect(client.redact(`Bad Request: chat ${CHAT} not found`)).toBe('Bad Request: chat [chat] not found');
+    const named = new TelegramClient({ token: TOKEN, chatId: '@my_channel' });
+    expect(named.redact('chat @my_channel not found')).toBe('chat [chat] not found');
   });
 
   it('12. no secret in enumerable properties, message, stack or string representation across errors', async () => {
