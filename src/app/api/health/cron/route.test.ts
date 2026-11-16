@@ -10,6 +10,7 @@ vi.mock('@/lib/mongodb', () => ({ connectDB: vi.fn() }));
 const mocks = vi.hoisted(() => ({
   heartbeatFind: vi.fn(),
   cronRunFindOne: vi.fn(),
+  getEngineState: vi.fn(),
 }));
 
 vi.mock('@/lib/models/job-heartbeat', () => ({
@@ -17,6 +18,9 @@ vi.mock('@/lib/models/job-heartbeat', () => ({
 }));
 vi.mock('@/lib/models/cron-run', () => ({
   CronRun: { findOne: mocks.cronRunFindOne },
+}));
+vi.mock('@/lib/trader/store', () => ({
+  getEngineState: mocks.getEngineState,
 }));
 
 const SECRET = 'test-secret';
@@ -66,6 +70,20 @@ beforeEach(() => {
   mocks.cronRunFindOne.mockReturnValue(
     findOneReturning({ status: 'completed', completedAt: new Date(now), scheduledAt: new Date(now) })
   );
+  mocks.getEngineState.mockResolvedValue({
+    key: 'engine',
+    heartbeatAt: now,
+    engineVersion: 1,
+    paused: false,
+    killed: false,
+    leaseOwner: 'engine-aaaaaaaa',
+    changedBy: null,
+    changedAt: null,
+    evaluateNowRequestedAt: null,
+    flattenRequestedAt: null,
+    flattenHandledAt: null,
+    lastEvaluatedBarT: null,
+  });
 });
 
 describe('GET /api/health/cron', () => {
@@ -74,6 +92,7 @@ describe('GET /api/health/cron', () => {
 
     expect(res.status).toBe(401);
     expect(mocks.heartbeatFind).not.toHaveBeenCalled();
+    expect(mocks.getEngineState).not.toHaveBeenCalled();
   });
 
   it('returns 200 and ok when every job is healthy', async () => {
@@ -99,6 +118,97 @@ describe('GET /api/health/cron', () => {
       expect(body.jobs.some((j: { job: string }) => j.job === spec.job)).toBe(true);
     }
     expect(body.jobs.some((j: { job: string }) => j.job === 'llm-panel')).toBe(false);
+  });
+
+  it('reports trader-engine with healthy state and only engineVersion, paused and killed in lastResult', async () => {
+    const res = await GET(request());
+    const body = await res.json();
+
+    expect(res.status).toBe(200);
+    expect(JSON.stringify(body)).not.toContain('leaseOwner');
+    const traderJob = body.jobs.find((j: { job: string }) => j.job === 'trader-engine');
+    expect(traderJob).toBeDefined();
+    expect(traderJob.state).toBe('healthy');
+    expect(traderJob.lastResult).toEqual({
+      engineVersion: 1,
+      paused: false,
+      killed: false,
+    });
+  });
+
+  it('flags trader-engine as overdue when heartbeat is 10 minutes old', async () => {
+    mocks.getEngineState.mockResolvedValue({
+      heartbeatAt: now - 10 * 60 * 1000,
+      engineVersion: 1,
+      paused: false,
+      killed: false,
+    });
+
+    const res = await GET(request());
+    const body = await res.json();
+
+    expect(res.status).toBe(503);
+    expect(body.status).toBe('degraded');
+    const traderJob = body.jobs.find((j: { job: string }) => j.job === 'trader-engine');
+    expect(traderJob.state).toBe('overdue');
+  });
+
+  it('flags trader-engine as never_ran when heartbeatAt is null with 30-day observation anchor', async () => {
+    mocks.getEngineState.mockResolvedValue({
+      heartbeatAt: null,
+      engineVersion: 1,
+      paused: false,
+      killed: false,
+    });
+
+    const res = await GET(request());
+    const body = await res.json();
+
+    expect(res.status).toBe(503);
+    expect(body.status).toBe('degraded');
+    const traderJob = body.jobs.find((j: { job: string }) => j.job === 'trader-engine');
+    expect(traderJob.state).toBe('never_ran');
+  });
+
+  it('reports trader-engine as healthy when paused and killed with fresh heartbeat', async () => {
+    mocks.getEngineState.mockResolvedValue({
+      heartbeatAt: now,
+      engineVersion: 1,
+      paused: true,
+      killed: true,
+    });
+
+    const res = await GET(request());
+    const body = await res.json();
+
+    expect(res.status).toBe(200);
+    expect(body.status).toBe('ok');
+    const traderJob = body.jobs.find((j: { job: string }) => j.job === 'trader-engine');
+    expect(traderJob.state).toBe('healthy');
+    expect(traderJob.lastResult).toEqual({
+      engineVersion: 1,
+      paused: true,
+      killed: true,
+    });
+  });
+
+  it('returns 503 instead of 500 when getEngineState rejects, logging error', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    mocks.getEngineState.mockRejectedValue(new Error('engine store unreachable'));
+
+    const res = await GET(request());
+    const body = await res.json();
+
+    expect(res.status).toBe(503);
+    expect(body.status).toBe('degraded');
+    expect(body.jobs).toHaveLength(HEARTBEAT_JOBS.length + SERVICE_JOBS.length + DERIVED_JOBS.length);
+    const traderJob = body.jobs.find((j: { job: string }) => j.job === 'trader-engine');
+    expect(traderJob.state).toBe('never_ran');
+    expect(errorSpy).toHaveBeenCalledWith(
+      'cron health: trader engine state unreadable:',
+      'engine store unreachable'
+    );
+    errorSpy.mockRestore();
   });
 
   it('stays 200 when a daily job has no heartbeat but recording only just began', async () => {

@@ -1,0 +1,3030 @@
+// @vitest-environment node
+import * as fs from 'node:fs';
+import * as path from 'node:path';
+import { describe, expect, it, vi } from 'vitest';
+import type { ParsedVenueFilter } from '@/lib/venue-filters';
+import { DuplicateRecordError } from './store';
+import { PaperBroker } from './paper-broker';
+import { CONTROL_RULE } from './rules';
+import {
+  DEFAULT_ENGINE_STATE,
+  type OrderStatus,
+  type PositionStatus,
+  type TraderAccountRecord,
+  type TraderAuditRecord,
+  type TraderBook,
+  type TraderEngineState,
+  type TraderFillRecord,
+  type TraderFundingRecord,
+  type TraderOrderRecord,
+  type TraderPositionRecord,
+  type TraderScoreRecord,
+  type TraderStatePatch,
+} from './types';
+import type { EngineConfig, EngineDeps, EngineStore } from './engine';
+import { EngineLeaseHeldError, EngineLeaseLostError, TraderEngine } from './engine';
+import type { FundingRow } from './funding';
+import type { PerpScoreOutcome } from './perp-score';
+import type { MarkQuote } from './engine-account';
+
+class FakeEngineStore implements EngineStore {
+  state: TraderEngineState = { ...DEFAULT_ENGINE_STATE };
+  positions: TraderPositionRecord[] = [];
+  orders: TraderOrderRecord[] = [];
+  fills: TraderFillRecord[] = [];
+  audit: TraderAuditRecord[] = [];
+  funding: TraderFundingRecord[] = [];
+  scores: TraderScoreRecord[] = [];
+  accounts = new Map<TraderBook, TraderAccountRecord>();
+  patchAccountDayCalls: Array<{ book: TraderBook; patch: Record<string, unknown> }> = [];
+  closePositionCalls: Array<{ positionId: string; patch: Record<string, unknown> }> = [];
+  callHistory: Array<{ method: string; args?: unknown }> = [];
+
+  throwOnGetEngineState = false;
+  throwOnListPositionsBook: TraderBook | null = null;
+  throwOnInsertOrder = false;
+
+  private rejectRules = new Map<string, { once: boolean; error: Error }>();
+  private methodCallCounts = new Map<string, number>();
+  private nthCallRejections = new Map<string, { n: number; error: Error }>();
+  rejectOnceOnPatchStateField: string | null = null;
+  rejectOnAppendAuditKind: string | null = null;
+  rejectOnInsertScoreSymbol: string | null = null;
+
+  rejectOnce(method: string, error: Error = new Error(`simulated failure on ${method}`)): void {
+    this.rejectRules.set(method, { once: true, error });
+  }
+
+  rejectAlways(method: string, error: Error = new Error(`simulated failure on ${method}`)): void {
+    this.rejectRules.set(method, { once: false, error });
+  }
+
+  rejectOnNthCall(method: string, n: number, error: Error = new Error(`simulated failure on call ${n} of ${method}`)): void {
+    this.nthCallRejections.set(method, { n, error });
+  }
+
+  clearFailures(): void {
+    this.rejectRules.clear();
+    this.methodCallCounts.clear();
+    this.nthCallRejections.clear();
+    this.callHistory = [];
+    this.rejectOnceOnPatchStateField = null;
+    this.rejectOnAppendAuditKind = null;
+    this.rejectOnInsertScoreSymbol = null;
+    this.throwOnGetEngineState = false;
+    this.throwOnListPositionsBook = null;
+    this.throwOnInsertOrder = false;
+  }
+
+  private checkFailure(method: string, args?: unknown): void {
+    this.callHistory.push({ method, args });
+    const count = (this.methodCallCounts.get(method) ?? 0) + 1;
+    this.methodCallCounts.set(method, count);
+
+    const nth = this.nthCallRejections.get(method);
+    if (nth && nth.n === count) {
+      throw nth.error;
+    }
+
+    const rule = this.rejectRules.get(method);
+    if (rule) {
+      if (rule.once) {
+        this.rejectRules.delete(method);
+      }
+      throw rule.error;
+    }
+  }
+
+  async acquireEngineLease(args: { owner: string; now: number; staleMs: number }): Promise<boolean> {
+    this.checkFailure('acquireEngineLease', args);
+    const { owner, now, staleMs } = args;
+    if (typeof owner !== 'string' || !/^[A-Za-z0-9-]{8,64}$/.test(owner)) {
+      throw new RangeError('owner must match /^[A-Za-z0-9-]{8,64}$/');
+    }
+    if (typeof now !== 'number' || !Number.isFinite(now)) {
+      throw new RangeError('now must be a finite number');
+    }
+    if (typeof staleMs !== 'number' || !Number.isFinite(staleMs) || staleMs <= 0) {
+      throw new RangeError('staleMs must be a finite number > 0');
+    }
+
+    const { leaseOwner, leaseAt, heartbeatAt } = this.state;
+    const isOwner = leaseOwner === owner;
+    const leaseStaleOrNull = leaseOwner === null || leaseOwner === undefined || leaseAt === null || (now - leaseAt > staleMs);
+    const heartbeatStaleOrNull = heartbeatAt === null || heartbeatAt === undefined || (now - heartbeatAt > staleMs);
+    const canTakeover = leaseStaleOrNull && heartbeatStaleOrNull;
+
+    if (isOwner || canTakeover) {
+      this.state.leaseOwner = owner;
+      this.state.leaseAt = now;
+      return true;
+    }
+    return false;
+  }
+
+  async renewEngineLease(args: { owner: string; now: number; engineVersion: number }): Promise<boolean> {
+    this.checkFailure('renewEngineLease', args);
+    const { owner, now, engineVersion } = args;
+    if (typeof owner !== 'string' || !/^[A-Za-z0-9-]{8,64}$/.test(owner)) {
+      throw new RangeError('owner must match /^[A-Za-z0-9-]{8,64}$/');
+    }
+    if (typeof now !== 'number' || !Number.isFinite(now)) {
+      throw new RangeError('now must be a finite number');
+    }
+    if (typeof engineVersion !== 'number' || !Number.isFinite(engineVersion) || engineVersion <= 0) {
+      throw new RangeError('engineVersion must be a positive finite number');
+    }
+
+    if (this.state.leaseOwner !== owner) {
+      return false;
+    }
+    this.state.heartbeatAt = now;
+    this.state.leaseAt = now;
+    this.state.engineVersion = engineVersion;
+    return true;
+  }
+
+  async releaseEngineLease(args: { owner: string; heartbeatAt: number | null }): Promise<boolean> {
+    this.checkFailure('releaseEngineLease', args);
+    const { owner, heartbeatAt } = args;
+    if (typeof owner !== 'string' || !/^[A-Za-z0-9-]{8,64}$/.test(owner)) {
+      throw new RangeError('owner must match /^[A-Za-z0-9-]{8,64}$/');
+    }
+    if (heartbeatAt !== null && (typeof heartbeatAt !== 'number' || !Number.isFinite(heartbeatAt))) {
+      throw new RangeError('heartbeatAt must be null or a finite number');
+    }
+    if (this.state.leaseOwner === owner && this.state.heartbeatAt === heartbeatAt) {
+      this.state.leaseOwner = null;
+      this.state.leaseAt = null;
+      this.state.heartbeatAt = null;
+      return true;
+    }
+    return false;
+  }
+
+  async getEngineState(): Promise<TraderEngineState> {
+    this.checkFailure('getEngineState');
+    if (this.throwOnGetEngineState) {
+      throw new Error('database failure on getEngineState');
+    }
+    return { ...this.state };
+  }
+
+  async patchEngineState(patch: TraderStatePatch): Promise<TraderEngineState> {
+    this.checkFailure('patchEngineState', patch);
+
+    if (patch === null || typeof patch !== 'object' || Array.isArray(patch)) {
+      throw new TypeError('engine state patch must be an object');
+    }
+
+    const allowed = new Set([
+      'paused',
+      'killed',
+      'changedBy',
+      'changedAt',
+      'evaluateNowRequestedAt',
+      'flattenRequestedAt',
+      'flattenHandledAt',
+      'lastEvaluatedBarT',
+    ]);
+
+    const booleanKeys = ['paused', 'killed'];
+    const numberKeys = [
+      'changedAt',
+      'evaluateNowRequestedAt',
+      'flattenRequestedAt',
+      'flattenHandledAt',
+      'lastEvaluatedBarT',
+    ];
+
+    const record = patch as Record<string, unknown>;
+    for (const key of Object.keys(record)) {
+      if (!allowed.has(key)) {
+        throw new RangeError(`engine state patch has an unknown field ${JSON.stringify(key.slice(0, 40))}`);
+      }
+      const val = record[key];
+      if (booleanKeys.includes(key)) {
+        if (typeof val !== 'boolean') {
+          throw new RangeError(`${key} must be a boolean`);
+        }
+      } else if (numberKeys.includes(key)) {
+        if (val !== null && (typeof val !== 'number' || !Number.isFinite(val))) {
+          throw new RangeError(`${key} must be null or a finite number`);
+        }
+      }
+    }
+
+    if (this.rejectOnceOnPatchStateField && this.rejectOnceOnPatchStateField in record) {
+      this.rejectOnceOnPatchStateField = null;
+      throw new Error('simulated failure on patchEngineState field');
+    }
+
+    this.state = { ...this.state, ...patch };
+    return { ...this.state };
+  }
+
+  async listPositions(q: { book: TraderBook; status: PositionStatus; limit?: number }): Promise<TraderPositionRecord[]> {
+    this.checkFailure('listPositions', q);
+    if (this.throwOnListPositionsBook === q.book) {
+      throw new Error(`database failure on listPositions for book ${q.book}`);
+    }
+    const filtered = this.positions.filter((p) => p.book === q.book && p.status === q.status);
+    const limit = q.limit ?? 200;
+    return filtered.slice(0, limit).map((p) => ({ ...p }));
+  }
+
+  async listClosedPositions(q: { book: TraderBook; fromMs: number; toMs: number }): Promise<TraderPositionRecord[]> {
+    this.checkFailure('listClosedPositions', q);
+    return this.positions
+      .filter((p) => p.book === q.book && p.status === 'closed' && p.exitT !== null && p.exitT >= q.fromMs && p.exitT < q.toMs)
+      .sort((a, b) => (a.exitT ?? 0) - (b.exitT ?? 0))
+      .map((p) => ({ ...p }));
+  }
+
+  async listOrders(q: { status: OrderStatus; limit?: number }): Promise<TraderOrderRecord[]> {
+    this.checkFailure('listOrders', q);
+    const filtered = this.orders.filter((o) => o.status === q.status);
+    const limit = q.limit ?? 200;
+    return filtered.slice(0, limit).map((o) => ({ ...o }));
+  }
+
+  async closeOrder(orderId: string, patch: { status: 'cancelled'; closedAt: number; closeReason: string }): Promise<boolean> {
+    this.checkFailure('closeOrder', { orderId, patch });
+    const order = this.orders.find((o) => o.orderId === orderId);
+    if (!order || order.status !== 'resting') {
+      return false;
+    }
+    order.status = patch.status;
+    order.closedAt = patch.closedAt;
+    order.closeReason = patch.closeReason;
+    return true;
+  }
+
+  async initAccount(rec: TraderAccountRecord): Promise<TraderAccountRecord> {
+    this.checkFailure('initAccount', rec);
+    const existing = this.accounts.get(rec.book);
+    if (existing) {
+      return { ...existing };
+    }
+    const saved = { ...rec };
+    this.accounts.set(rec.book, saved);
+    return { ...saved };
+  }
+
+  async patchAccountDay(
+    book: TraderBook,
+    patch: { dayKey: string; equityAtDayStart: number; dayLowEquity: number; updatedAt: number }
+  ): Promise<boolean> {
+    this.checkFailure('patchAccountDay', { book, patch });
+    const account = this.accounts.get(book);
+    if (!account) {
+      return false;
+    }
+    this.patchAccountDayCalls.push({ book, patch: { ...patch } });
+    account.dayKey = patch.dayKey;
+    account.equityAtDayStart = patch.equityAtDayStart;
+    account.dayLowEquity = patch.dayLowEquity;
+    account.updatedAt = patch.updatedAt;
+    return true;
+  }
+
+  async sumRealised(book: TraderBook): Promise<{ realisedPnl: number; closed: number }> {
+    this.checkFailure('sumRealised', { book });
+    const closedPositions = this.positions.filter((p) => p.book === book && p.status === 'closed');
+    const realisedPnl = closedPositions.reduce((acc, p) => acc + (p.realisedPnl ?? 0), 0);
+    return { realisedPnl, closed: closedPositions.length };
+  }
+
+  async insertScore(rec: TraderScoreRecord): Promise<boolean> {
+    this.checkFailure('insertScore', rec);
+    if (this.rejectOnInsertScoreSymbol && rec.symbol === this.rejectOnInsertScoreSymbol) {
+      throw new Error(`simulated failure on insertScore for ${rec.symbol}`);
+    }
+    if (typeof rec.score !== 'number' || !Number.isFinite(rec.score)) {
+      throw new RangeError('score must be a finite number');
+    }
+    const exists = this.scores.some(
+      (s) => s.symbol === rec.symbol && s.interval === rec.interval && s.barT === rec.barT && s.engineVersion === rec.engineVersion
+    );
+    if (exists) {
+      return false;
+    }
+    this.scores.push({ ...rec });
+    return true;
+  }
+
+  async getScore(key: { symbol: string; interval: string; barT: number; engineVersion: number }): Promise<TraderScoreRecord | null> {
+    this.checkFailure('getScore', key);
+    const score = this.scores.find(
+      (s) => s.symbol === key.symbol && s.interval === key.interval && s.barT === key.barT && s.engineVersion === key.engineVersion
+    );
+    return score ? { ...score } : null;
+  }
+
+  async setScoreSpot(
+    key: { symbol: string; interval: string; barT: number; engineVersion: number },
+    spotScore: number
+  ): Promise<boolean> {
+    this.checkFailure('setScoreSpot', { key, spotScore });
+    const score = this.scores.find(
+      (s) => s.symbol === key.symbol && s.interval === key.interval && s.barT === key.barT && s.engineVersion === key.engineVersion
+    );
+    if (!score) {
+      return false;
+    }
+    score.spotScore = spotScore;
+    return true;
+  }
+
+  async insertPosition(rec: TraderPositionRecord): Promise<void> {
+    this.checkFailure('insertPosition', rec);
+    const duplicate = this.positions.some((p) => p.book === rec.book && p.symbol === rec.symbol && p.status === 'open');
+    if (duplicate) {
+      throw new DuplicateRecordError('traderpositions', `${rec.book}:${rec.symbol}`);
+    }
+    this.positions.push({ ...rec });
+  }
+
+  async insertOrder(rec: TraderOrderRecord): Promise<void> {
+    this.checkFailure('insertOrder', rec);
+    if (this.throwOnInsertOrder) {
+      throw new Error('store failure on insertOrder');
+    }
+    this.orders.push({ ...rec });
+  }
+
+  async insertFill(rec: TraderFillRecord): Promise<void> {
+    this.checkFailure('insertFill', rec);
+    this.fills.push({ ...rec });
+  }
+
+  async closePosition(
+    positionId: string,
+    patch: {
+      exitPrice: number;
+      exitT: number;
+      exitReason: string;
+      fees: number;
+      funding: number;
+      realisedPnl: number;
+    }
+  ): Promise<boolean> {
+    this.checkFailure('closePosition', { positionId, patch });
+    this.closePositionCalls.push({ positionId, patch: { ...patch } });
+    const pos = this.positions.find((p) => p.positionId === positionId && p.status === 'open');
+    if (!pos) {
+      return false;
+    }
+    pos.status = 'closed';
+    pos.exitPrice = patch.exitPrice;
+    pos.exitT = patch.exitT;
+    pos.exitReason = patch.exitReason;
+    pos.fees = patch.fees;
+    pos.funding = patch.funding;
+    pos.realisedPnl = patch.realisedPnl;
+    return true;
+  }
+
+  async sumFunding(positionId: string): Promise<number> {
+    this.checkFailure('sumFunding', { positionId });
+    return this.funding.filter((f) => f.positionId === positionId).reduce((acc, f) => acc + f.amount, 0);
+  }
+
+  async appendAudit(row: TraderAuditRecord): Promise<void> {
+    this.checkFailure('appendAudit', row);
+    if (this.rejectOnAppendAuditKind && row.kind === this.rejectOnAppendAuditKind) {
+      throw new Error(`simulated failure on appendAudit for kind ${row.kind}`);
+    }
+    this.audit.push({ ...row });
+  }
+
+  async insertFunding(rec: TraderFundingRecord): Promise<boolean> {
+    this.checkFailure('insertFunding', rec);
+    if (typeof rec.amount !== 'number' || !Number.isFinite(rec.amount)) {
+      throw new RangeError('amount must be a finite number');
+    }
+    const exists = this.funding.some((f) => f.positionId === rec.positionId && f.fundingTime === rec.fundingTime);
+    if (exists) {
+      return false;
+    }
+    this.funding.push({ ...rec });
+    return true;
+  }
+
+  async updateOpenPosition(positionId: string, patch: { funding?: number }): Promise<boolean> {
+    this.checkFailure('updateOpenPosition', { positionId, patch });
+    const pos = this.positions.find((p) => p.positionId === positionId && p.status === 'open');
+    if (!pos) {
+      return false;
+    }
+    if (patch.funding !== undefined) {
+      pos.funding = patch.funding;
+    }
+    return true;
+  }
+
+  async applyLateFunding(positionId: string, amount: number): Promise<boolean> {
+    this.checkFailure('applyLateFunding', { positionId, amount });
+    const pos = this.positions.find((p) => p.positionId === positionId && p.status === 'closed');
+    if (!pos) {
+      return false;
+    }
+    pos.funding += amount;
+    pos.realisedPnl = (pos.realisedPnl ?? 0) - amount;
+    return true;
+  }
+}
+
+function makeFilterMap(symbols: readonly string[]): Map<string, ParsedVenueFilter> {
+  const map = new Map<string, ParsedVenueFilter>();
+  for (const sym of symbols) {
+    map.set(sym, {
+      symbol: sym,
+      status: 'TRADING',
+      stepSize: 0.001,
+      minQty: 0.001,
+      minNotional: 5,
+      tickSize: 0.1,
+    });
+  }
+  return map;
+}
+
+function makeTestSetup() {
+  const store = new FakeEngineStore();
+  const broker = new PaperBroker({
+    makerFee: 0.0002,
+    takerFee: 0.0005,
+    marketSlippageBps: 2,
+    quoteStaleMs: 5000,
+    ackLatencyMs: 100,
+    maxFutureSkewMs: 100,
+  });
+
+  const quotesMap = new Map<string, MarkQuote | null>();
+  const logs: Array<{ event: string; data: Record<string, unknown> }> = [];
+  let idCounter = 0;
+  const newId = () => `id-${++idCounter}`;
+  const sleep = async () => {};
+  const log = (event: string, data: Record<string, unknown>) => {
+    logs.push({ event, data });
+  };
+
+  let nextScoreOutcomes: PerpScoreOutcome[] = [];
+  const scoreBarsCalls: Array<{ symbols: readonly string[]; barT: number; now: number }> = [];
+  const scoreBars = async (args: { symbols: readonly string[]; barT: number; now: number }): Promise<PerpScoreOutcome[]> => {
+    scoreBarsCalls.push(args);
+    return [...nextScoreOutcomes];
+  };
+
+  const spotScoresCalls: Array<{ symbols: readonly string[]; barT: number }> = [];
+  let nextSpotScores = new Map<string, number>();
+  const spotScores = async (args: { symbols: readonly string[]; barT: number }): Promise<Map<string, number>> => {
+    spotScoresCalls.push(args);
+    return new Map(nextSpotScores);
+  };
+
+  const fetchFundingCalls: Array<{ symbol: string; startTime: number; endTime: number }> = [];
+  let nextFundingRows: FundingRow[] = [];
+  const fetchFunding = async (symbol: string, startTime: number, endTime: number): Promise<FundingRow[]> => {
+    fetchFundingCalls.push({ symbol, startTime, endTime });
+    return [...nextFundingRows];
+  };
+
+  const filterMap = makeFilterMap(['BTCUSDT', 'ETHUSDT', 'SOLUSDT']);
+  const filters = () => filterMap;
+
+  const deps: EngineDeps = {
+    store,
+    broker,
+    quote: (symbol: string) => quotesMap.get(symbol) ?? null,
+    scoreBars,
+    spotScores,
+    fetchFunding,
+    filters,
+    newId,
+    instanceId: 'engine-test-0001',
+    sleep,
+    log,
+  };
+
+  const config: EngineConfig = {
+    engineVersion: 1,
+    symbols: ['BTCUSDT', 'ETHUSDT', 'SOLUSDT'],
+    books: [
+      {
+        book: 'control',
+        startBalance: 1000,
+        caps: {
+          maxGrossExposure: 1,
+          maxOrderNotional: 200,
+          maxOpenPositions: 10,
+          dailyLossStop: 0.05,
+        },
+        margin: {
+          leverage: 1,
+          maintenanceMarginRate: 0.01,
+          liquidationFeeRate: 0.0125,
+        },
+        rule: CONTROL_RULE,
+      },
+      {
+        book: 'manual',
+        startBalance: 1000,
+        caps: {
+          maxGrossExposure: 1,
+          maxOrderNotional: 200,
+          maxOpenPositions: 10,
+          dailyLossStop: 0.05,
+        },
+        margin: {
+          leverage: 1,
+          maintenanceMarginRate: 0.01,
+          liquidationFeeRate: 0.0125,
+        },
+        rule: null,
+      },
+    ],
+    interval: '4h',
+    evaluateDelayMs: 75_000,
+    maxMarkAgeMs: 5_000,
+    fundingEveryMs: 300_000,
+    heartbeatEveryMs: 60_000,
+    leaseStaleMs: 180_000,
+    lateFundingWindowMs: 86_400_000,
+    accountPersistEveryMs: 60_000,
+    spotScoreWindowMs: 1_800_000,
+  };
+
+  return {
+    store,
+    broker,
+    quotesMap,
+    logs,
+    newId,
+    deps,
+    config,
+    scoreBarsCalls,
+    spotScoresCalls,
+    fetchFundingCalls,
+    setScoreOutcomes: (outcomes: PerpScoreOutcome[]) => {
+      nextScoreOutcomes = outcomes;
+    },
+    setSpotScores: (map: Map<string, number>) => {
+      nextSpotScores = map;
+    },
+    setFundingRows: (rows: FundingRow[]) => {
+      nextFundingRows = rows;
+    },
+  };
+}
+
+describe('TraderEngine', () => {
+  const T = Date.UTC(2026, 10, 16, 0); // bar close time
+  const barT = T - 14_400_000; // bar open time
+
+  it('Constructor: RangeError for invalid parameters', () => {
+    const setup = makeTestSetup();
+
+    // empty symbols
+    expect(() => new TraderEngine({ ...setup.config, symbols: [] }, setup.deps)).toThrow(RangeError);
+
+    // repeated symbol
+    expect(() => new TraderEngine({ ...setup.config, symbols: ['BTCUSDT', 'BTCUSDT'] }, setup.deps)).toThrow(RangeError);
+
+    // repeated book
+    expect(
+      () =>
+        new TraderEngine(
+          {
+            ...setup.config,
+            books: [setup.config.books[0], setup.config.books[0]],
+          },
+          setup.deps
+        )
+    ).toThrow(RangeError);
+
+    // evaluateDelayMs: 0
+    expect(() => new TraderEngine({ ...setup.config, evaluateDelayMs: 0 }, setup.deps)).toThrow(RangeError);
+
+    // rule configured on the wrong book
+    expect(
+      () =>
+        new TraderEngine(
+          {
+            ...setup.config,
+            books: [
+              {
+                ...setup.config.books[0],
+                book: 'manual',
+                rule: { ...CONTROL_RULE, book: 'control' },
+              },
+            ],
+          },
+          setup.deps
+        )
+    ).toThrow(RangeError);
+
+    // book with margin.leverage: 2 (message says margin availability check not implemented)
+    expect(
+      () =>
+        new TraderEngine(
+          {
+            ...setup.config,
+            books: [
+              {
+                ...setup.config.books[0],
+                margin: { ...setup.config.books[0].margin, leverage: 2 },
+              },
+            ],
+          },
+          setup.deps
+        )
+    ).toThrow(RangeError);
+
+    // unknown interval
+    expect(() => new TraderEngine({ ...setup.config, interval: '7x' }, setup.deps)).toThrow(RangeError);
+  });
+
+  it('tick before start throws an Error', async () => {
+    const setup = makeTestSetup();
+    const engine = new TraderEngine(setup.config, setup.deps);
+    await expect(engine.tick(T)).rejects.toThrow(Error);
+  });
+
+  it('start: creates account rows, cancels resting orders, writes engine_start and heartbeat', async () => {
+    const setup = makeTestSetup();
+
+    setup.store.orders.push({
+      orderId: 'old-resting-1',
+      book: 'control',
+      engineVersion: 1,
+      ruleId: 'control-v8-perp-4h',
+      symbol: 'BTCUSDT',
+      side: 'buy',
+      type: 'market',
+      role: 'entry',
+      limitPrice: null,
+      qty: 1,
+      status: 'resting',
+      positionId: null,
+      signalBarT: null,
+      replacesOrderId: null,
+      reason: 'earlier run',
+      createdAt: T - 1000,
+      expiresAt: null,
+      closedAt: null,
+      closeReason: null,
+    });
+
+    const engine = new TraderEngine(setup.config, setup.deps);
+    await engine.start(T);
+
+    expect(setup.store.accounts.has('control')).toBe(true);
+    expect(setup.store.accounts.has('manual')).toBe(true);
+    expect(setup.store.accounts.get('control')?.startBalance).toBe(1000);
+
+    const oldOrder = setup.store.orders.find((o) => o.orderId === 'old-resting-1');
+    expect(oldOrder?.status).toBe('cancelled');
+    expect(oldOrder?.closeReason).toBe('engine restart');
+
+    const cancelAudit = setup.store.audit.find((a) => a.kind === 'order_cancelled');
+    expect(cancelAudit).toBeDefined();
+
+    const startAudit = setup.store.audit.find((a) => a.kind === 'engine_start');
+    expect(startAudit).toBeDefined();
+    expect(startAudit?.detail.engineVersion).toBe(1);
+
+    expect(setup.store.state.heartbeatAt).toBe(T);
+
+    const setup2Config: EngineConfig = {
+      ...setup.config,
+      books: [
+        {
+          ...setup.config.books[0],
+          startBalance: 5000,
+        },
+      ],
+    };
+    const engine2 = new TraderEngine(setup2Config, setup.deps);
+    await engine2.start(T + 1000);
+    expect(setup.store.accounts.get('control')?.startBalance).toBe(1000);
+  });
+
+  it('Entry flow: scores, delays, placing entries, auditing', async () => {
+    const setup = makeTestSetup();
+    const engine = new TraderEngine(setup.config, setup.deps);
+    await engine.start(T);
+
+    setup.quotesMap.set('BTCUSDT', { bid: 100, ask: 100.2, t: T + 74_000 });
+    setup.quotesMap.set('ETHUSDT', { bid: 50, ask: 50.1, t: T + 74_000 });
+    setup.quotesMap.set('SOLUSDT', { bid: 20, ask: 20.04, t: T + 74_000 });
+
+    setup.setScoreOutcomes([
+      {
+        status: 'scored',
+        symbol: 'BTCUSDT',
+        interval: '4h',
+        barT,
+        score: 40,
+        tier: 'strong_buy',
+        confidence: 0.8,
+        components: [{ category: 'momentum', score: 40, weight: 1 }],
+        inputs: { candles: 100, htfCandles: 100, hasFutures: true, hasSentiment: false, hasHtf: true },
+      },
+      {
+        status: 'scored',
+        symbol: 'ETHUSDT',
+        interval: '4h',
+        barT,
+        score: -35,
+        tier: 'strong_sell',
+        confidence: 0.8,
+        components: [{ category: 'momentum', score: -35, weight: 1 }],
+        inputs: { candles: 100, htfCandles: 100, hasFutures: true, hasSentiment: false, hasHtf: true },
+      },
+      {
+        status: 'scored',
+        symbol: 'SOLUSDT',
+        interval: '4h',
+        barT,
+        score: 10,
+        tier: 'neutral',
+        confidence: 0.5,
+        components: [{ category: 'momentum', score: 10, weight: 1 }],
+        inputs: { candles: 100, htfCandles: 100, hasFutures: true, hasSentiment: false, hasHtf: true },
+      },
+    ]);
+
+    const r1 = await engine.tick(T + 74_000);
+    expect(r1.scoringStarted).toBeNull();
+    expect(r1.entries).toBe(0);
+
+    setup.quotesMap.set('BTCUSDT', { bid: 100, ask: 100.2, t: T + 75_000 });
+    setup.quotesMap.set('ETHUSDT', { bid: 50, ask: 50.1, t: T + 75_000 });
+    setup.quotesMap.set('SOLUSDT', { bid: 20, ask: 20.04, t: T + 75_000 });
+
+    const r2 = await engine.tick(T + 75_000);
+    expect(r2.scoringStarted).toBe(barT);
+    expect(r2.evaluated).toBeNull();
+    expect(r2.entries).toBe(0);
+
+    await engine.idle();
+
+    setup.quotesMap.set('BTCUSDT', { bid: 100, ask: 100.2, t: T + 76_000 });
+    setup.quotesMap.set('ETHUSDT', { bid: 50, ask: 50.1, t: T + 76_000 });
+    setup.quotesMap.set('SOLUSDT', { bid: 20, ask: 20.04, t: T + 76_000 });
+
+    const r3 = await engine.tick(T + 76_000);
+    expect(r3.evaluated).toBe(barT);
+    expect(r3.entries).toBe(2);
+
+    const btcPos = setup.store.positions.find((p) => p.book === 'control' && p.symbol === 'BTCUSDT');
+    expect(btcPos).toBeDefined();
+    expect(btcPos?.side).toBe('long');
+    expect(btcPos?.exitPlan.timeStopAt).toBe(T + 4 * 14_400_000);
+
+    const ethPos = setup.store.positions.find((p) => p.book === 'control' && p.symbol === 'ETHUSDT');
+    expect(ethPos).toBeDefined();
+    expect(ethPos?.side).toBe('short');
+    expect(ethPos?.exitPlan.timeStopAt).toBe(T + 4 * 14_400_000);
+
+    expect(setup.store.scores.length).toBe(3);
+    for (const score of setup.store.scores) {
+      expect(score.source).toBe('perp');
+    }
+
+    const evalAudit = setup.store.audit.find((a) => a.kind === 'evaluate');
+    expect(evalAudit).toBeDefined();
+    const detail = evalAudit?.detail as { skips: Array<{ symbol: string; reason: string }> };
+    expect(detail.skips.some((s) => s.symbol === 'SOLUSDT' && s.reason === 'inside_threshold')).toBe(true);
+
+    expect(setup.store.state.lastEvaluatedBarT).toBe(barT);
+
+    // Further tick starts no new scoring for that bar: tick more than 30s later to prove
+    // the retry gate is not what stops it, and assert the scorer fake was called exactly once for the bar.
+    const r4 = await engine.tick(T + 120_000);
+    expect(r4.scoringStarted).toBeNull();
+    const callsForBar = setup.scoreBarsCalls.filter((c) => c.barT === barT);
+    expect(callsForBar.length).toBe(1);
+  });
+
+  it('Restart safety: no second position placed if bar is re-scored', async () => {
+    const setup = makeTestSetup();
+    const engine = new TraderEngine(setup.config, setup.deps);
+    await engine.start(T);
+
+    setup.quotesMap.set('BTCUSDT', { bid: 100, ask: 100.2, t: T + 75_000 });
+    setup.quotesMap.set('ETHUSDT', { bid: 50, ask: 50.1, t: T + 75_000 });
+    setup.quotesMap.set('SOLUSDT', { bid: 20, ask: 20.04, t: T + 75_000 });
+
+    setup.setScoreOutcomes([
+      {
+        status: 'scored',
+        symbol: 'BTCUSDT',
+        interval: '4h',
+        barT,
+        score: 40,
+        tier: 'strong_buy',
+        confidence: 0.8,
+        components: [],
+        inputs: { candles: 100, htfCandles: 100, hasFutures: true, hasSentiment: false, hasHtf: true },
+      },
+      {
+        status: 'scored',
+        symbol: 'SOLUSDT',
+        interval: '4h',
+        barT,
+        score: 10,
+        tier: 'neutral',
+        confidence: 0.5,
+        components: [],
+        inputs: { candles: 100, htfCandles: 100, hasFutures: true, hasSentiment: false, hasHtf: true },
+      },
+    ]);
+
+    await engine.tick(T + 75_000);
+    await engine.idle();
+
+    setup.quotesMap.set('BTCUSDT', { bid: 100, ask: 100.2, t: T + 76_000 });
+    setup.quotesMap.set('ETHUSDT', { bid: 50, ask: 50.1, t: T + 76_000 });
+    setup.quotesMap.set('SOLUSDT', { bid: 20, ask: 20.04, t: T + 76_000 });
+    await engine.tick(T + 76_000);
+    expect(setup.store.positions.filter((p) => p.status === 'open').length).toBe(1);
+
+    const scoresBefore = setup.store.scores.map((s) => ({ ...s }));
+
+    // New engine on same store, lastEvaluatedBarT reset to null (its own memory is empty)
+    setup.store.state.lastEvaluatedBarT = null;
+    const engine2 = new TraderEngine(setup.config, setup.deps);
+    await engine2.start(T + 80_000);
+
+    // Give second scoring pass DIFFERENT scores for a coin inside threshold the first time (SOLUSDT: 10 then 60)
+    setup.setScoreOutcomes([
+      {
+        status: 'scored',
+        symbol: 'BTCUSDT',
+        interval: '4h',
+        barT,
+        score: 40,
+        tier: 'strong_buy',
+        confidence: 0.8,
+        components: [],
+        inputs: { candles: 100, htfCandles: 100, hasFutures: true, hasSentiment: false, hasHtf: true },
+      },
+      {
+        status: 'scored',
+        symbol: 'SOLUSDT',
+        interval: '4h',
+        barT,
+        score: 60,
+        tier: 'strong_buy',
+        confidence: 0.8,
+        components: [],
+        inputs: { candles: 100, htfCandles: 100, hasFutures: true, hasSentiment: false, hasHtf: true },
+      },
+    ]);
+
+    setup.quotesMap.set('BTCUSDT', { bid: 100, ask: 100.2, t: T + 80_000 });
+    setup.quotesMap.set('ETHUSDT', { bid: 50, ask: 50.1, t: T + 80_000 });
+    setup.quotesMap.set('SOLUSDT', { bid: 20, ask: 20.04, t: T + 80_000 });
+    await engine2.tick(T + 80_000);
+    await engine2.idle();
+
+    setup.quotesMap.set('BTCUSDT', { bid: 100, ask: 100.2, t: T + 81_000 });
+    setup.quotesMap.set('ETHUSDT', { bid: 50, ask: 50.1, t: T + 81_000 });
+    setup.quotesMap.set('SOLUSDT', { bid: 20, ask: 20.04, t: T + 81_000 });
+    const r = await engine2.tick(T + 81_000);
+    expect(r.entries).toBe(0);
+    expect(setup.store.positions.filter((p) => p.status === 'open').length).toBe(1);
+
+    // Score rows of the bar are unchanged
+    expect(setup.store.scores).toEqual(scoresBefore);
+
+    // The rule read the stored 10 and skipped SOLUSDT as inside_threshold, BTCUSDT as position_open
+    const evalAudits = setup.store.audit.filter((a) => a.kind === 'evaluate');
+    const lastEval = evalAudits[evalAudits.length - 1];
+    const skips = (lastEval.detail as { skips: Array<{ symbol: string; reason: string }> }).skips;
+    expect(skips.some((s) => s.symbol === 'BTCUSDT' && s.reason === 'position_open')).toBe(true);
+    expect(skips.some((s) => s.symbol === 'SOLUSDT' && s.reason === 'inside_threshold')).toBe(true);
+  });
+
+  it('Paused: entries blocked with risk_block, exits still occur', async () => {
+    const setup = makeTestSetup();
+    const engine = new TraderEngine(setup.config, setup.deps);
+    await engine.start(T);
+
+    setup.store.positions.push({
+      positionId: 'pos-paused-exit',
+      book: 'control',
+      engineVersion: 1,
+      ruleId: 'control-v8-perp-4h',
+      symbol: 'SOLUSDT',
+      side: 'long',
+      qty: 1,
+      entryPrice: 20,
+      entryT: T - 50_000,
+      leverage: 1,
+      liquidationPrice: null,
+      exitPlan: { timeStopAt: T + 76_000, stopPrice: null },
+      status: 'open',
+      exitPrice: null,
+      exitT: null,
+      exitReason: null,
+      fees: 0.01,
+      funding: 0,
+      realisedPnl: null,
+    });
+
+    setup.store.state.paused = true;
+    setup.quotesMap.set('BTCUSDT', { bid: 100, ask: 100.2, t: T + 75_000 });
+    setup.quotesMap.set('SOLUSDT', { bid: 20, ask: 20.04, t: T + 75_000 });
+
+    setup.setScoreOutcomes([
+      {
+        status: 'scored',
+        symbol: 'BTCUSDT',
+        interval: '4h',
+        barT,
+        score: 40,
+        tier: 'strong_buy',
+        confidence: 0.8,
+        components: [],
+        inputs: { candles: 100, htfCandles: 100, hasFutures: true, hasSentiment: false, hasHtf: true },
+      },
+    ]);
+
+    await engine.tick(T + 75_000);
+    await engine.idle();
+
+    setup.quotesMap.set('BTCUSDT', { bid: 100, ask: 100.2, t: T + 76_000 });
+    setup.quotesMap.set('SOLUSDT', { bid: 20, ask: 20.04, t: T + 76_000 });
+
+    const r = await engine.tick(T + 76_000);
+    expect(r.evaluated).toBe(barT);
+    expect(r.entries).toBe(0);
+    expect(r.exits).toBe(1);
+
+    const riskBlocks = setup.store.audit.filter((a) => a.kind === 'risk_block');
+    expect(riskBlocks.some((a) => (a.detail as { reason: string }).reason === 'paused')).toBe(true);
+  });
+
+  it('Killed: no scoring starts, rule exits blocked, flatten closes open positions', async () => {
+    const setup = makeTestSetup();
+    const engine = new TraderEngine(setup.config, setup.deps);
+    await engine.start(T);
+
+    setup.store.positions.push({
+      positionId: 'pos-killed-exit',
+      book: 'control',
+      engineVersion: 1,
+      ruleId: 'control-v8-perp-4h',
+      symbol: 'BTCUSDT',
+      side: 'long',
+      qty: 1,
+      entryPrice: 100,
+      entryT: T - 50_000,
+      leverage: 1,
+      liquidationPrice: null,
+      exitPlan: { timeStopAt: T + 50_000, stopPrice: null },
+      status: 'open',
+      exitPrice: null,
+      exitT: null,
+      exitReason: null,
+      fees: 0.05,
+      funding: 0,
+      realisedPnl: null,
+    });
+
+    setup.store.state.killed = true;
+    setup.quotesMap.set('BTCUSDT', { bid: 100, ask: 100.2, t: T + 75_000 });
+
+    const r1 = await engine.tick(T + 75_000);
+    expect(r1.scoringStarted).toBeNull();
+    expect(r1.exits).toBe(0);
+    expect(r1.flattened).toBe(0);
+
+    // Assert that NO risk_block audit row and no order row was written for it
+    expect(setup.store.audit.filter((a) => a.kind === 'risk_block').length).toBe(0);
+    expect(setup.store.orders.filter((o) => o.positionId === 'pos-killed-exit').length).toBe(0);
+    const posBeforeFlatten = setup.store.positions.find((p) => p.positionId === 'pos-killed-exit');
+    expect(posBeforeFlatten?.status).toBe('open');
+
+    // Operator flatten requested
+    setup.store.state.flattenRequestedAt = T + 76_000;
+    setup.store.state.changedBy = 'operator-alice';
+    setup.quotesMap.set('BTCUSDT', { bid: 100, ask: 100.2, t: T + 76_000 });
+
+    const r2 = await engine.tick(T + 76_000);
+    expect(r2.flattened).toBe(1);
+    expect(setup.store.state.flattenHandledAt).toBe(T + 76_000);
+
+    const pos = setup.store.positions.find((p) => p.positionId === 'pos-killed-exit');
+    expect(pos?.status).toBe('closed');
+    expect(pos?.exitReason).toBe('operator flatten');
+
+    const flattenAudit = setup.store.audit.find((a) => a.kind === 'flatten_done');
+    expect(flattenAudit).toBeDefined();
+
+    // With killed: null (cast), engine behaves as killed: no scoring starts, rule exits write nothing, flatten still closes
+    (setup.store.state as unknown as { killed: unknown }).killed = null;
+    setup.store.state.flattenRequestedAt = null;
+    setup.store.state.flattenHandledAt = null;
+
+    setup.store.positions.push({
+      positionId: 'pos-killed-null',
+      book: 'control',
+      engineVersion: 1,
+      ruleId: 'control-v8-perp-4h',
+      symbol: 'BTCUSDT',
+      side: 'long',
+      qty: 1,
+      entryPrice: 100,
+      entryT: T - 50_000,
+      leverage: 1,
+      liquidationPrice: null,
+      exitPlan: { timeStopAt: T + 77_000, stopPrice: null },
+      status: 'open',
+      exitPrice: null,
+      exitT: null,
+      exitReason: null,
+      fees: 0.05,
+      funding: 0,
+      realisedPnl: null,
+    });
+
+    const ordersCountBefore = setup.store.orders.length;
+    const r3 = await engine.tick(T + 77_000);
+    expect(r3.killed).toBe(true);
+    expect(r3.scoringStarted).toBeNull();
+    expect(setup.store.orders.length).toBe(ordersCountBefore);
+    const posNull = setup.store.positions.find((p) => p.positionId === 'pos-killed-null');
+    expect(posNull?.status).toBe('open');
+
+    setup.store.state.flattenRequestedAt = T + 78_000;
+    setup.quotesMap.set('BTCUSDT', { bid: 100, ask: 100.2, t: T + 78_000 });
+    const r4 = await engine.tick(T + 78_000);
+    expect(r4.flattened).toBe(1);
+    expect(posNull?.status).toBe('closed');
+    expect(posNull?.exitReason).toBe('operator flatten');
+  });
+
+  it('Flatten retry: stale quote leaves request open, fresh quote completes it', async () => {
+    const setup = makeTestSetup();
+    const engine = new TraderEngine(setup.config, setup.deps);
+    await engine.start(T);
+
+    setup.store.positions.push({
+      positionId: 'pos-flatten-retry',
+      book: 'control',
+      engineVersion: 1,
+      ruleId: 'control-v8-perp-4h',
+      symbol: 'BTCUSDT',
+      side: 'long',
+      qty: 1,
+      entryPrice: 100,
+      entryT: T - 50_000,
+      leverage: 1,
+      liquidationPrice: null,
+      exitPlan: { timeStopAt: null, stopPrice: null },
+      status: 'open',
+      exitPrice: null,
+      exitT: null,
+      exitReason: null,
+      fees: 0.05,
+      funding: 0,
+      realisedPnl: null,
+    });
+
+    setup.store.state.flattenRequestedAt = T + 10_000;
+    setup.quotesMap.set('BTCUSDT', { bid: 100, ask: 100.2, t: T + 1000 });
+
+    const r1 = await engine.tick(T + 10_000);
+    expect(r1.flattened).toBe(0);
+    expect(setup.store.state.flattenHandledAt).toBeNull();
+
+    setup.quotesMap.set('BTCUSDT', { bid: 100, ask: 100.2, t: T + 11_000 });
+    const r2 = await engine.tick(T + 11_000);
+    expect(r2.flattened).toBe(1);
+    expect(setup.store.state.flattenHandledAt).toBe(T + 11_000);
+  });
+
+  it('Time stop: closes at timeStopAt by market order with correct realisedPnl net of fees', async () => {
+    const setup = makeTestSetup();
+    const engine = new TraderEngine(setup.config, setup.deps);
+    await engine.start(T);
+
+    const stopTime = T + 100_000;
+    setup.store.positions.push({
+      positionId: 'pos-time-stop',
+      book: 'control',
+      engineVersion: 1,
+      ruleId: 'control-v8-perp-4h',
+      symbol: 'BTCUSDT',
+      side: 'long',
+      qty: 1,
+      entryPrice: 100,
+      entryT: T,
+      leverage: 1,
+      liquidationPrice: null,
+      exitPlan: { timeStopAt: stopTime, stopPrice: null },
+      status: 'open',
+      exitPrice: null,
+      exitT: null,
+      exitReason: null,
+      fees: 0.05,
+      funding: 0,
+      realisedPnl: null,
+    });
+
+    setup.quotesMap.set('BTCUSDT', { bid: 105, ask: 105.1, t: stopTime - 1 });
+
+    const r1 = await engine.tick(stopTime - 1);
+    expect(r1.exits).toBe(0);
+
+    setup.quotesMap.set('BTCUSDT', { bid: 105, ask: 105.1, t: stopTime });
+    const r2 = await engine.tick(stopTime);
+    expect(r2.exits).toBe(1);
+
+    const pos = setup.store.positions.find((p) => p.positionId === 'pos-time-stop');
+    expect(pos?.status).toBe('closed');
+    expect(pos?.exitReason).toBe('time stop reached');
+    expect(pos?.fees).toBeGreaterThan(0.05);
+
+    // Price move minus entry fee minus exit fee, to 9 digits:
+    // long qty 1 sold into bid 105 with 2 bps slippage gives exit price 104.979
+    // exit fee is 0.0005 * 104.979 = 0.0524895
+    // price move is 104.979 - 100 = 4.979
+    // realisedPnl = 4.979 - 0.05 - 0.0524895 = 4.8765105
+    const exitOrder = setup.store.orders.find((o) => o.positionId === 'pos-time-stop' && o.role === 'exit');
+    expect(exitOrder).toBeDefined();
+    const exitFill = setup.store.fills.find((f) => f.orderId === exitOrder!.orderId);
+    expect(exitFill).toBeDefined();
+    const priceMove = (exitFill!.price - pos!.entryPrice) * pos!.qty;
+    const expectedPnl = priceMove - 0.05 - exitFill!.fee;
+    expect(pos?.realisedPnl).not.toBeNull();
+    expect(pos!.realisedPnl!).toBeCloseTo(expectedPnl, 9);
+    expect(pos!.realisedPnl!).toBeCloseTo(4.8765105, 9);
+  });
+
+  it('Mark and day fields: rollDay updates dayLowEquity and persists on day change or interval', async () => {
+    const setup = makeTestSetup();
+    const engine = new TraderEngine(setup.config, setup.deps);
+
+    // Anchor near the end of a UTC day: 23:59:50 UTC
+    const T_endOfDay = Date.UTC(2026, 10, 16, 23, 59, 50);
+    await engine.start(T_endOfDay);
+
+    setup.store.positions.push({
+      positionId: 'pos-mark-day',
+      book: 'control',
+      engineVersion: 1,
+      ruleId: 'control-v8-perp-4h',
+      symbol: 'BTCUSDT',
+      side: 'long',
+      qty: 1,
+      entryPrice: 100,
+      entryT: T_endOfDay,
+      leverage: 1,
+      liquidationPrice: null,
+      exitPlan: { timeStopAt: null, stopPrice: null },
+      status: 'open',
+      exitPrice: null,
+      exitT: null,
+      exitReason: null,
+      fees: 0.05,
+      funding: 0,
+      realisedPnl: null,
+    });
+
+    setup.quotesMap.set('BTCUSDT', { bid: 89.9, ask: 90.1, t: T_endOfDay });
+    await engine.tick(T_endOfDay);
+    const controlCalls = () => setup.store.patchAccountDayCalls.filter((c) => c.book === 'control');
+    expect(controlCalls().length).toBe(1);
+    expect(controlCalls()[0].patch.dayLowEquity).toBeLessThan(1000);
+    expect(controlCalls()[0].patch.dayKey).toBe('2026-11-16');
+
+    // Next UTC day arrives LESS than accountPersistEveryMs (60s) after the last write:
+    // 15 seconds later (00:00:05 UTC next day), writes at once
+    const nextDay = T_endOfDay + 15_000;
+    setup.quotesMap.set('BTCUSDT', { bid: 89.9, ask: 90.1, t: nextDay });
+    await engine.tick(nextDay);
+    expect(controlCalls().length).toBe(2);
+    expect(controlCalls()[1].patch.dayKey).toBe('2026-11-17');
+  });
+
+  it('Unmarked book: missing quote puts book in unmarked and skips entries/exits cleanly', async () => {
+    const setup = makeTestSetup();
+    const engine = new TraderEngine(setup.config, setup.deps);
+    await engine.start(T);
+
+    setup.store.positions.push({
+      positionId: 'pos-unmarked',
+      book: 'control',
+      engineVersion: 1,
+      ruleId: 'control-v8-perp-4h',
+      symbol: 'BTCUSDT',
+      side: 'long',
+      qty: 1,
+      entryPrice: 100,
+      entryT: T,
+      leverage: 1,
+      liquidationPrice: null,
+      exitPlan: { timeStopAt: T + 76_000, stopPrice: null },
+      status: 'open',
+      exitPrice: null,
+      exitT: null,
+      exitReason: null,
+      fees: 0.05,
+      funding: 0,
+      realisedPnl: null,
+    });
+
+    // Provide quotes at T + 75_000 stamped T + 70_000 (age 5000ms = maxMarkAgeMs)
+    setup.quotesMap.set('BTCUSDT', { bid: 100, ask: 100.2, t: T + 70_000 });
+    setup.quotesMap.set('ETHUSDT', { bid: 50, ask: 50.1, t: T + 70_000 });
+    setup.setScoreOutcomes([
+      {
+        status: 'scored',
+        symbol: 'ETHUSDT',
+        interval: '4h',
+        barT,
+        score: -35,
+        tier: 'strong_sell',
+        confidence: 0.8,
+        components: [],
+        inputs: { candles: 100, htfCandles: 100, hasFutures: true, hasSentiment: false, hasHtf: true },
+      },
+    ]);
+    await engine.tick(T + 75_000);
+    await engine.idle();
+
+    // At T + 76_000, BTCUSDT has no new quote, so its stored quote is 6000ms old (> maxMarkAgeMs 5000ms).
+    // Supply fresh quote for ETHUSDT so broker has a fresh quote for entry intent.
+    setup.quotesMap.set('BTCUSDT', null);
+    setup.quotesMap.set('ETHUSDT', { bid: 50, ask: 50.1, t: T + 76_000 });
+
+    const r = await engine.tick(T + 76_000);
+    expect(r.unmarked).toContain('control');
+    expect(r.exits).toBe(0);
+
+    // Open position remains untouched, time-stop exit wrote nothing to the store
+    const pos = setup.store.positions.find((p) => p.positionId === 'pos-unmarked');
+    expect(pos?.status).toBe('open');
+    expect(setup.store.closePositionCalls.length).toBe(0);
+    expect(setup.store.orders.filter((o) => o.role === 'exit').length).toBe(0);
+
+    // Entry result path: entry_skipped audit rows with reason invalid_input
+    const entrySkips = setup.store.audit.filter((a) => a.kind === 'entry_skipped');
+    expect(entrySkips.some((a) => (a.detail as { reason: string }).reason === 'invalid_input')).toBe(true);
+  });
+
+  it('Liquidation: liquidated position closed at liq price, rule exits do not touch it', async () => {
+    const setup = makeTestSetup();
+    const engine = new TraderEngine(setup.config, setup.deps);
+    await engine.start(T);
+
+    setup.store.positions.push({
+      positionId: 'pos-liquidate',
+      book: 'control',
+      engineVersion: 1,
+      ruleId: 'control-v8-perp-4h',
+      symbol: 'BTCUSDT',
+      side: 'short',
+      qty: 1,
+      entryPrice: 100,
+      entryT: T,
+      leverage: 1,
+      liquidationPrice: 110,
+      exitPlan: { timeStopAt: T + 100_000, stopPrice: null },
+      status: 'open',
+      exitPrice: null,
+      exitT: null,
+      exitReason: null,
+      fees: 0.05,
+      funding: 0,
+      realisedPnl: null,
+    });
+
+    setup.quotesMap.set('BTCUSDT', { bid: 110.9, ask: 111.1, t: T + 100_000 });
+
+    const r = await engine.tick(T + 100_000);
+    expect(r.liquidations).toBe(1);
+    expect(r.exits).toBe(0);
+
+    const pos = setup.store.positions.find((p) => p.positionId === 'pos-liquidate');
+    expect(pos?.status).toBe('closed');
+    expect(pos?.exitPrice).toBe(110);
+    expect(pos?.exitReason).toBe('liquidated');
+
+    // Assert no exit_conflict audit row exists after the tick and closePosition called exactly once
+    expect(setup.store.audit.filter((a) => a.kind === 'exit_conflict').length).toBe(0);
+    const closeCalls = setup.store.closePositionCalls.filter((c) => c.positionId === 'pos-liquidate');
+    expect(closeCalls.length).toBe(1);
+  });
+
+  it('Funding: first tick starts pass, next within 300s does not, settles owed funding', async () => {
+    const setup = makeTestSetup();
+    const engine = new TraderEngine(setup.config, setup.deps);
+    await engine.start(T);
+
+    setup.store.positions.push({
+      positionId: 'pos-funding',
+      book: 'control',
+      engineVersion: 1,
+      ruleId: 'control-v8-perp-4h',
+      symbol: 'BTCUSDT',
+      side: 'long',
+      qty: 1,
+      entryPrice: 100,
+      entryT: T - 3600_000,
+      leverage: 1,
+      liquidationPrice: null,
+      exitPlan: { timeStopAt: null, stopPrice: null },
+      status: 'open',
+      exitPrice: null,
+      exitT: null,
+      exitReason: null,
+      fees: 0.05,
+      funding: 0,
+      realisedPnl: null,
+    });
+
+    setup.quotesMap.set('BTCUSDT', { bid: 100, ask: 100.2, t: T });
+    setup.setFundingRows([{ fundingTime: T - 1800_000, rate: 0.0001, markPrice: 100 }]);
+
+    const r1 = await engine.tick(T);
+    expect(r1.fundingStarted).toBe(true);
+
+    const r2 = await engine.tick(T + 10_000);
+    expect(r2.fundingStarted).toBe(false);
+
+    await engine.idle();
+
+    expect(setup.store.funding.length).toBe(1);
+    const pos = setup.store.positions.find((p) => p.positionId === 'pos-funding');
+    expect(pos?.funding).toBeGreaterThan(0);
+  });
+
+  it('Production scores: asked after evaluation, once per min, stopped after window', async () => {
+    const setup = makeTestSetup();
+    const engine = new TraderEngine(setup.config, setup.deps);
+    await engine.start(T);
+
+    setup.quotesMap.set('BTCUSDT', { bid: 100, ask: 100.2, t: T + 75_000 });
+    setup.quotesMap.set('ETHUSDT', { bid: 50, ask: 50.1, t: T + 75_000 });
+    setup.setScoreOutcomes([
+      {
+        status: 'scored',
+        symbol: 'BTCUSDT',
+        interval: '4h',
+        barT,
+        score: 40,
+        tier: 'strong_buy',
+        confidence: 0.8,
+        components: [],
+        inputs: { candles: 100, htfCandles: 100, hasFutures: true, hasSentiment: false, hasHtf: true },
+      },
+      {
+        status: 'scored',
+        symbol: 'ETHUSDT',
+        interval: '4h',
+        barT,
+        score: -35,
+        tier: 'strong_sell',
+        confidence: 0.8,
+        components: [],
+        inputs: { candles: 100, htfCandles: 100, hasFutures: true, hasSentiment: false, hasHtf: true },
+      },
+    ]);
+
+    await engine.tick(T + 75_000);
+    await engine.idle();
+
+    setup.quotesMap.set('BTCUSDT', { bid: 100, ask: 100.2, t: T + 76_000 });
+    setup.quotesMap.set('ETHUSDT', { bid: 50, ask: 50.1, t: T + 76_000 });
+    await engine.tick(T + 76_000);
+
+    // Tick within 60s does not query spotScores
+    setup.quotesMap.set('BTCUSDT', { bid: 100, ask: 100.2, t: T + 100_000 });
+    setup.quotesMap.set('ETHUSDT', { bid: 50, ask: 50.1, t: T + 100_000 });
+    await engine.tick(T + 100_000);
+    expect(setup.spotScoresCalls.length).toBe(0);
+
+    // Tick 60s after evaluation asks spotScores: supply score for BTCUSDT only, keeping ETHUSDT waiting
+    setup.setSpotScores(new Map([['BTCUSDT', 42]]));
+    setup.quotesMap.set('BTCUSDT', { bid: 100, ask: 100.2, t: T + 136_000 });
+    setup.quotesMap.set('ETHUSDT', { bid: 50, ask: 50.1, t: T + 136_000 });
+    await engine.tick(T + 136_000);
+    expect(setup.spotScoresCalls.length).toBe(1);
+
+    const score = setup.store.scores.find((s) => s.symbol === 'BTCUSDT');
+    expect(score?.spotScore).toBe(42);
+
+    // 60s later, bar is still waiting for ETHUSDT, so spotScores is called a second time
+    setup.quotesMap.set('BTCUSDT', { bid: 100, ask: 100.2, t: T + 200_000 });
+    setup.quotesMap.set('ETHUSDT', { bid: 50, ask: 50.1, t: T + 200_000 });
+    await engine.tick(T + 200_000);
+    expect(setup.spotScoresCalls.length).toBe(2);
+
+    // After window, nothing asked even though ETHUSDT is still waiting without a production score
+    const pastWindow = barT + 14_400_000 + setup.config.spotScoreWindowMs + 10_000;
+    setup.quotesMap.set('BTCUSDT', { bid: 100, ask: 100.2, t: pastWindow });
+    setup.quotesMap.set('ETHUSDT', { bid: 50, ask: 50.1, t: pastWindow });
+    await engine.tick(pastWindow);
+    expect(setup.spotScoresCalls.length).toBe(2);
+  });
+
+  it('Heartbeat: written at start, not at 59s, written at 60s', async () => {
+    const setup = makeTestSetup();
+    const engine = new TraderEngine(setup.config, setup.deps);
+    await engine.start(T);
+    expect(setup.store.state.heartbeatAt).toBe(T);
+
+    await engine.tick(T + 59_000);
+    expect(setup.store.state.heartbeatAt).toBe(T);
+
+    await engine.tick(T + 60_000);
+    expect(setup.store.state.heartbeatAt).toBe(T + 60_000);
+  });
+
+  it('Rejected getEngineState: does nothing and reports killed: true, paused: true', async () => {
+    const setup = makeTestSetup();
+    const engine = new TraderEngine(setup.config, setup.deps);
+    await engine.start(T);
+
+    setup.store.throwOnGetEngineState = true;
+    const report = await engine.tick(T + 1000);
+    expect(report.killed).toBe(true);
+    expect(report.paused).toBe(true);
+    expect(report.marked).toEqual([]);
+    expect(setup.logs.some((l) => l.event === 'error')).toBe(true);
+  });
+
+  it('Throw from one book listPositions does not stop the other book', async () => {
+    const setup = makeTestSetup();
+    const engine = new TraderEngine(setup.config, setup.deps);
+    await engine.start(T);
+
+    setup.store.throwOnListPositionsBook = 'control';
+    const report = await engine.tick(T + 1000);
+    expect(report.marked).toContain('manual');
+    expect(setup.logs.some((l) => l.event === 'error')).toBe(true);
+  });
+
+  it('insertOrder throws during first of two entries: first pos exists, second stopped, entry_error logged', async () => {
+    const setup = makeTestSetup();
+    const engine = new TraderEngine(setup.config, setup.deps);
+    await engine.start(T);
+
+    setup.quotesMap.set('BTCUSDT', { bid: 100, ask: 100.2, t: T + 75_000 });
+    setup.quotesMap.set('ETHUSDT', { bid: 50, ask: 50.1, t: T + 75_000 });
+
+    setup.setScoreOutcomes([
+      {
+        status: 'scored',
+        symbol: 'BTCUSDT',
+        interval: '4h',
+        barT,
+        score: 40,
+        tier: 'strong_buy',
+        confidence: 0.8,
+        components: [],
+        inputs: { candles: 100, htfCandles: 100, hasFutures: true, hasSentiment: false, hasHtf: true },
+      },
+      {
+        status: 'scored',
+        symbol: 'ETHUSDT',
+        interval: '4h',
+        barT,
+        score: -35,
+        tier: 'strong_sell',
+        confidence: 0.8,
+        components: [],
+        inputs: { candles: 100, htfCandles: 100, hasFutures: true, hasSentiment: false, hasHtf: true },
+      },
+    ]);
+
+    await engine.tick(T + 75_000);
+    await engine.idle();
+
+    setup.store.throwOnInsertOrder = true;
+
+    setup.quotesMap.set('BTCUSDT', { bid: 100, ask: 100.2, t: T + 76_000 });
+    setup.quotesMap.set('ETHUSDT', { bid: 50, ask: 50.1, t: T + 76_000 });
+
+    const r = await engine.tick(T + 76_000);
+    expect(r.entries).toBe(0);
+
+    expect(setup.store.positions.some((p) => p.symbol === 'BTCUSDT')).toBe(true);
+    expect(setup.store.positions.some((p) => p.symbol === 'ETHUSDT')).toBe(false);
+    expect(setup.store.audit.some((a) => a.kind === 'entry_error')).toBe(true);
+  });
+
+  it('Quote arriving mid-tick: clamped to now, marks books, liquidates, fills entry, and deduplicates', async () => {
+    const setup = makeTestSetup();
+    const engine = new TraderEngine(setup.config, setup.deps);
+    await engine.start(T);
+
+    // Open short BTCUSDT position with liquidationPrice 110
+    setup.store.positions.push({
+      positionId: 'pos-mid-tick-liq',
+      book: 'control',
+      engineVersion: 1,
+      ruleId: 'control-v8-perp-4h',
+      symbol: 'BTCUSDT',
+      side: 'short',
+      qty: 1,
+      entryPrice: 100,
+      entryT: T - 50_000,
+      leverage: 1,
+      liquidationPrice: 110,
+      exitPlan: { timeStopAt: null, stopPrice: null },
+      status: 'open',
+      exitPrice: null,
+      exitT: null,
+      exitReason: null,
+      fees: 0.05,
+      funding: 0,
+      realisedPnl: null,
+    });
+
+    // Scorer intent for SOLUSDT (buy signal)
+    setup.setScoreOutcomes([
+      {
+        status: 'scored',
+        symbol: 'SOLUSDT',
+        interval: '4h',
+        barT,
+        score: 40,
+        tier: 'strong_buy',
+        confidence: 0.8,
+        components: [],
+        inputs: { candles: 100, htfCandles: 100, hasFutures: true, hasSentiment: false, hasHtf: true },
+      },
+    ]);
+
+    // Initial tick to start scoring
+    setup.quotesMap.set('BTCUSDT', { bid: 100, ask: 100.2, t: T + 75_000 });
+    setup.quotesMap.set('ETHUSDT', { bid: 50, ask: 50.1, t: T + 75_000 });
+    setup.quotesMap.set('SOLUSDT', { bid: 20, ask: 20.04, t: T + 75_000 });
+    await engine.tick(T + 75_000);
+    await engine.idle();
+
+    // Quotes arriving mid-tick stamped now + 50
+    const tickTime = T + 76_000;
+    setup.quotesMap.set('BTCUSDT', { bid: 110.9, ask: 111.1, t: tickTime + 50 }); // mid 111 >= 110 liq price
+    setup.quotesMap.set('SOLUSDT', { bid: 20, ask: 20.04, t: tickTime + 50 }); // entry intent
+    setup.quotesMap.set('ETHUSDT', { bid: 50, ask: 50.1, t: tickTime + 50 });
+
+    const r = await engine.tick(tickTime);
+    expect(r.marked).toContain('control');
+    expect(r.liquidations).toBe(1);
+    expect(r.entries).toBe(1);
+
+    const liqPos = setup.store.positions.find((p) => p.positionId === 'pos-mid-tick-liq');
+    expect(liqPos?.status).toBe('closed');
+    expect(liqPos?.exitReason).toBe('liquidated');
+
+    const solPos = setup.store.positions.find((p) => p.symbol === 'SOLUSDT' && p.status === 'open');
+    expect(solPos).toBeDefined();
+
+    // Quote stamped later than now is accepted once, and a second tick with the same quote does not feed broker again
+    const onQuoteSpy = vi.spyOn(setup.broker, 'onQuote');
+    await engine.tick(tickTime);
+    expect(onQuoteSpy).not.toHaveBeenCalled();
+    onQuoteSpy.mockRestore();
+  });
+
+  it('Killed between scoring and entries: stores scores, skips evaluate and entries, marks bar evaluated', async () => {
+    const setup = makeTestSetup();
+    const engine = new TraderEngine(setup.config, setup.deps);
+    await engine.start(T);
+
+    setup.quotesMap.set('BTCUSDT', { bid: 100, ask: 100.2, t: T + 75_000 });
+    setup.setScoreOutcomes([
+      {
+        status: 'scored',
+        symbol: 'BTCUSDT',
+        interval: '4h',
+        barT,
+        score: 40,
+        tier: 'strong_buy',
+        confidence: 0.8,
+        components: [],
+        inputs: { candles: 100, htfCandles: 100, hasFutures: true, hasSentiment: false, hasHtf: true },
+      },
+    ]);
+
+    const r1 = await engine.tick(T + 75_000);
+    expect(r1.scoringStarted).toBe(barT);
+    await engine.idle();
+
+    // Kill flag set before result is applied
+    setup.store.state.killed = true;
+
+    setup.quotesMap.set('BTCUSDT', { bid: 100, ask: 100.2, t: T + 76_000 });
+    const r2 = await engine.tick(T + 76_000);
+
+    // Score rows stored
+    expect(setup.store.scores.length).toBe(1);
+    expect(setup.store.scores[0].symbol).toBe('BTCUSDT');
+
+    // NO evaluate audit row and no entry is written
+    expect(setup.store.audit.filter((a) => a.kind === 'evaluate').length).toBe(0);
+    expect(setup.store.positions.filter((p) => p.status === 'open').length).toBe(0);
+    expect(r2.entries).toBe(0);
+
+    // Bar is marked evaluated
+    expect(r2.evaluated).toBe(barT);
+    expect(setup.store.state.lastEvaluatedBarT).toBe(barT);
+  });
+
+  it('Non-finite score outcome and insertScore rejection: coins marked no_score, others go on', async () => {
+    const setup = makeTestSetup();
+    const engine = new TraderEngine(setup.config, setup.deps);
+    await engine.start(T);
+
+    setup.quotesMap.set('BTCUSDT', { bid: 100, ask: 100.2, t: T + 75_000 });
+    setup.quotesMap.set('ETHUSDT', { bid: 50, ask: 50.1, t: T + 75_000 });
+    setup.quotesMap.set('SOLUSDT', { bid: 20, ask: 20.04, t: T + 75_000 });
+
+    setup.setScoreOutcomes([
+      {
+        status: 'scored',
+        symbol: 'BTCUSDT',
+        interval: '4h',
+        barT,
+        score: Number.NaN,
+        tier: 'neutral',
+        confidence: 0.5,
+        components: [],
+        inputs: { candles: 100, htfCandles: 100, hasFutures: true, hasSentiment: false, hasHtf: true },
+      },
+      {
+        status: 'scored',
+        symbol: 'ETHUSDT',
+        interval: '4h',
+        barT,
+        score: -35,
+        tier: 'strong_sell',
+        confidence: 0.8,
+        components: [],
+        inputs: { candles: 100, htfCandles: 100, hasFutures: true, hasSentiment: false, hasHtf: true },
+      },
+      {
+        status: 'scored',
+        symbol: 'SOLUSDT',
+        interval: '4h',
+        barT,
+        score: 40,
+        tier: 'strong_buy',
+        confidence: 0.8,
+        components: [],
+        inputs: { candles: 100, htfCandles: 100, hasFutures: true, hasSentiment: false, hasHtf: true },
+      },
+    ]);
+
+    await engine.tick(T + 75_000);
+    await engine.idle();
+
+    // insertScore rejects for SOLUSDT
+    setup.store.rejectOnInsertScoreSymbol = 'SOLUSDT';
+
+    setup.quotesMap.set('BTCUSDT', { bid: 100, ask: 100.2, t: T + 76_000 });
+    setup.quotesMap.set('ETHUSDT', { bid: 50, ask: 50.1, t: T + 76_000 });
+    setup.quotesMap.set('SOLUSDT', { bid: 20, ask: 20.04, t: T + 76_000 });
+
+    // Tick does not throw
+    const r = await engine.tick(T + 76_000);
+
+    // BTCUSDT gives no score row, SOLUSDT gives no score row, ETHUSDT stored
+    expect(setup.store.scores.some((s) => s.symbol === 'BTCUSDT')).toBe(false);
+    expect(setup.store.scores.some((s) => s.symbol === 'SOLUSDT')).toBe(false);
+    expect(setup.store.scores.some((s) => s.symbol === 'ETHUSDT')).toBe(true);
+
+    const evalAudit = setup.store.audit.find((a) => a.kind === 'evaluate');
+    expect(evalAudit).toBeDefined();
+    const skips = (evalAudit!.detail as { skips: Array<{ symbol: string; reason: string }> }).skips;
+    expect(skips.some((s) => s.symbol === 'BTCUSDT' && s.reason === 'no_score')).toBe(true);
+    expect(skips.some((s) => s.symbol === 'SOLUSDT' && s.reason === 'no_score')).toBe(true);
+
+    // Other coin (ETHUSDT) is entered
+    expect(r.entries).toBe(1);
+    expect(setup.store.positions.some((p) => p.symbol === 'ETHUSDT' && p.status === 'open')).toBe(true);
+  });
+
+  it('Step 8 isolation: sumRealised rejection stops entries but marks evaluated, entry_error audit failure does not throw', async () => {
+    const setup = makeTestSetup();
+    const engine = new TraderEngine(setup.config, setup.deps);
+    await engine.start(T);
+
+    setup.quotesMap.set('BTCUSDT', { bid: 100, ask: 100.2, t: T + 75_000 });
+    setup.setScoreOutcomes([
+      {
+        status: 'scored',
+        symbol: 'BTCUSDT',
+        interval: '4h',
+        barT,
+        score: 40,
+        tier: 'strong_buy',
+        confidence: 0.8,
+        components: [],
+        inputs: { candles: 100, htfCandles: 100, hasFutures: true, hasSentiment: false, hasHtf: true },
+      },
+    ]);
+
+    await engine.tick(T + 75_000);
+    await engine.idle();
+
+    // Reset call counts and inject rejection on 3rd sumRealised call during the evaluation tick
+    // (calls 1 and 2 occur in step 3 for control and manual; call 3 occurs in step 8 for control).
+    setup.store.clearFailures();
+    setup.store.rejectOnNthCall('sumRealised', 3);
+
+    setup.quotesMap.set('BTCUSDT', { bid: 100, ask: 100.2, t: T + 76_000 });
+    const r = await engine.tick(T + 76_000);
+
+    // Writes no entry, logs book_entries_error, still marks bar evaluated, tick resolves
+    expect(r.entries).toBe(0);
+    expect(setup.logs.some((l) => (l.data as Record<string, unknown>).event === 'book_entries_error')).toBe(true);
+    expect(r.evaluated).toBe(barT);
+    expect(setup.store.state.lastEvaluatedBarT).toBe(barT);
+
+    // Part B: entry_error audit rejecting does not make the tick throw
+    const setup2 = makeTestSetup();
+    const engine2 = new TraderEngine(setup2.config, setup2.deps);
+    await engine2.start(T);
+
+    setup2.quotesMap.set('BTCUSDT', { bid: 100, ask: 100.2, t: T + 75_000 });
+    setup2.setScoreOutcomes([
+      {
+        status: 'scored',
+        symbol: 'BTCUSDT',
+        interval: '4h',
+        barT,
+        score: 40,
+        tier: 'strong_buy',
+        confidence: 0.8,
+        components: [],
+        inputs: { candles: 100, htfCandles: 100, hasFutures: true, hasSentiment: false, hasHtf: true },
+      },
+    ]);
+    await engine2.tick(T + 75_000);
+    await engine2.idle();
+
+    setup2.store.throwOnInsertOrder = true;
+    setup2.store.rejectOnAppendAuditKind = 'entry_error';
+
+    setup2.quotesMap.set('BTCUSDT', { bid: 100, ask: 100.2, t: T + 76_000 });
+    await expect(engine2.tick(T + 76_000)).resolves.toBeDefined();
+    expect(setup2.logs.some((l) => (l.data as Record<string, unknown>).event === 'entry_error_audit_failed')).toBe(true);
+  });
+
+  it('State write failure: patchEngineState rejecting once retries and lands on later tick without re-scoring', async () => {
+    const setup = makeTestSetup();
+    const engine = new TraderEngine(setup.config, setup.deps);
+    await engine.start(T);
+
+    setup.quotesMap.set('BTCUSDT', { bid: 100, ask: 100.2, t: T + 75_000 });
+    setup.setScoreOutcomes([
+      {
+        status: 'scored',
+        symbol: 'BTCUSDT',
+        interval: '4h',
+        barT,
+        score: 40,
+        tier: 'strong_buy',
+        confidence: 0.8,
+        components: [],
+        inputs: { candles: 100, htfCandles: 100, hasFutures: true, hasSentiment: false, hasHtf: true },
+      },
+    ]);
+
+    await engine.tick(T + 75_000);
+    await engine.idle();
+
+    // Reject once on patching lastEvaluatedBarT
+    setup.store.rejectOnceOnPatchStateField = 'lastEvaluatedBarT';
+
+    setup.quotesMap.set('BTCUSDT', { bid: 100, ask: 100.2, t: T + 76_000 });
+    const r1 = await engine.tick(T + 76_000);
+
+    // Tick resolves, entries stand, but store write failed
+    expect(r1.entries).toBe(1);
+    expect(setup.store.positions.some((p) => p.symbol === 'BTCUSDT' && p.status === 'open')).toBe(true);
+    expect(setup.store.state.lastEvaluatedBarT).toBeNull();
+
+    // Later tick more than 30s on does NOT start scoring again, and write is retried and lands
+    setup.quotesMap.set('BTCUSDT', { bid: 100, ask: 100.2, t: T + 115_000 });
+    const r2 = await engine.tick(T + 115_000);
+    expect(r2.scoringStarted).toBeNull();
+    expect(setup.store.state.lastEvaluatedBarT).toBe(barT);
+  });
+
+  it('lastEvaluatedBarT never moves backwards: store is not patched with an older bar', async () => {
+    const setup = makeTestSetup();
+    const engine = new TraderEngine(setup.config, setup.deps);
+    await engine.start(T);
+
+    setup.quotesMap.set('BTCUSDT', { bid: 100, ask: 100.2, t: T + 75_000 });
+    setup.setScoreOutcomes([
+      {
+        status: 'scored',
+        symbol: 'BTCUSDT',
+        interval: '4h',
+        barT,
+        score: 40,
+        tier: 'strong_buy',
+        confidence: 0.8,
+        components: [],
+        inputs: { candles: 100, htfCandles: 100, hasFutures: true, hasSentiment: false, hasHtf: true },
+      },
+    ]);
+
+    await engine.tick(T + 75_000);
+    await engine.idle();
+
+    // Set stored value newer than barT
+    const newerBarT = barT + 14_400_000;
+    setup.store.state.lastEvaluatedBarT = newerBarT;
+
+    setup.quotesMap.set('BTCUSDT', { bid: 100, ask: 100.2, t: T + 76_000 });
+    await engine.tick(T + 76_000);
+
+    // Stored value remains newer barT
+    expect(setup.store.state.lastEvaluatedBarT).toBe(newerBarT);
+  });
+
+  it('Old pass does not clear a newer pass: promise resolved by hand, B1 applied as late, B2 evaluated once', async () => {
+    const setup = makeTestSetup();
+    const engine = new TraderEngine(setup.config, setup.deps);
+    await engine.start(T);
+
+    const b2OpenT = T;
+    const b2CloseT = T + 14_400_000;
+
+    let resolveB1: (val: PerpScoreOutcome[]) => void;
+    const b1Promise = new Promise<PerpScoreOutcome[]>((resolve) => {
+      resolveB1 = resolve;
+    });
+
+    let b2CallCount = 0;
+    setup.deps.scoreBars = async (args) => {
+      setup.scoreBarsCalls.push(args);
+      if (args.barT === barT) {
+        return b1Promise;
+      }
+      b2CallCount++;
+      return [
+        {
+          status: 'scored',
+          symbol: 'BTCUSDT',
+          interval: '4h',
+          barT: args.barT,
+          score: 40,
+          tier: 'strong_buy',
+          confidence: 0.8,
+          components: [],
+          inputs: { candles: 100, htfCandles: 100, hasFutures: true, hasSentiment: false, hasHtf: true },
+        },
+      ];
+    };
+
+    // Start B1 pass
+    setup.quotesMap.set('BTCUSDT', { bid: 100, ask: 100.2, t: T + 75_000 });
+    const r1 = await engine.tick(T + 75_000);
+    expect(r1.scoringStarted).toBe(barT);
+
+    // Move now to B2 evaluation time: NO second pass starts while B1 is in flight
+    const b2EvalTime = b2CloseT + 75_000;
+    setup.quotesMap.set('BTCUSDT', { bid: 100, ask: 100.2, t: b2EvalTime });
+    const r2 = await engine.tick(b2EvalTime);
+    expect(r2.scoringStarted).toBeNull();
+    expect(b2CallCount).toBe(0);
+
+    // Resolve B1 by hand
+    resolveB1!([
+      {
+        status: 'scored',
+        symbol: 'BTCUSDT',
+        interval: '4h',
+        barT,
+        score: 40,
+        tier: 'strong_buy',
+        confidence: 0.8,
+        components: [],
+        inputs: { candles: 100, htfCandles: 100, hasFutures: true, hasSentiment: false, hasHtf: true },
+      },
+    ]);
+    await engine.idle();
+
+    // Next tick: B1 is applied as late (no entries)
+    setup.quotesMap.set('BTCUSDT', { bid: 100, ask: 100.2, t: b2EvalTime + 1000 });
+    const r3 = await engine.tick(b2EvalTime + 1000);
+    expect(r3.evaluated).toBe(barT);
+    expect(r3.entries).toBe(0);
+    const evalAudit = setup.store.audit.find((a) => a.kind === 'evaluate' && (a.detail as Record<string, unknown>).barT === barT);
+    expect(evalAudit).toBeDefined();
+    const skips = (evalAudit!.detail as { skips: Array<{ symbol: string; reason: string }> }).skips;
+    expect(skips.some((s) => s.symbol === 'BTCUSDT' && s.reason === 'late')).toBe(true);
+
+    // Tick 30s after retry gate starts B2
+    const b2StartTick = b2EvalTime + 35_000;
+    setup.quotesMap.set('BTCUSDT', { bid: 100, ask: 100.2, t: b2StartTick });
+    const r4 = await engine.tick(b2StartTick);
+    expect(r4.scoringStarted).toBe(b2OpenT);
+    expect(b2CallCount).toBe(1);
+
+    await engine.idle();
+
+    // B2 evaluated exactly once
+    setup.quotesMap.set('BTCUSDT', { bid: 100, ask: 100.2, t: b2StartTick + 1000 });
+    const r5 = await engine.tick(b2StartTick + 1000);
+    expect(r5.evaluated).toBe(b2OpenT);
+    expect(r5.entries).toBe(1);
+
+    // Further tick starts no new pass
+    setup.quotesMap.set('BTCUSDT', { bid: 100, ask: 100.2, t: b2StartTick + 40_000 });
+    const r6 = await engine.tick(b2StartTick + 40_000);
+    expect(r6.scoringStarted).toBeNull();
+    expect(b2CallCount).toBe(1);
+  });
+
+  it('Synchronous throw from the scorer: tick resolves, error logged, tick 30s later starts new pass', async () => {
+    const setup = makeTestSetup();
+    const engine = new TraderEngine(setup.config, setup.deps);
+    await engine.start(T);
+
+    setup.deps.scoreBars = () => {
+      throw new Error('sync scorer crash');
+    };
+
+    setup.quotesMap.set('BTCUSDT', { bid: 100, ask: 100.2, t: T + 75_000 });
+    const r1 = await engine.tick(T + 75_000);
+    expect(r1.scoringStarted).toBe(barT);
+    expect(setup.logs.some((l) => (l.data as Record<string, unknown>).event === 'scoreBars_rejected')).toBe(true);
+
+    // Restore working scorer
+    setup.deps.scoreBars = async (args) => {
+      setup.scoreBarsCalls.push(args);
+      return [];
+    };
+
+    // Tick 30s later starts a new pass
+    setup.quotesMap.set('BTCUSDT', { bid: 100, ask: 100.2, t: T + 105_000 });
+    const r2 = await engine.tick(T + 105_000);
+    expect(r2.scoringStarted).toBe(barT);
+  });
+
+  it('Retry gate: all fetch_error retried after 30s, not evaluated in between, evaluated after maxEntryDelayMs', async () => {
+    const setup = makeTestSetup();
+    const engine = new TraderEngine(setup.config, setup.deps);
+    await engine.start(T);
+
+    setup.quotesMap.set('BTCUSDT', { bid: 100, ask: 100.2, t: T + 75_000 });
+    setup.setScoreOutcomes(
+      setup.config.symbols.map((sym) => ({
+        status: 'skipped',
+        reason: 'fetch_error',
+        detail: 'simulated fetch error',
+        symbol: sym,
+        interval: '4h',
+        barT,
+      }))
+    );
+
+    // Start scoring
+    const r1 = await engine.tick(T + 75_000);
+    expect(r1.scoringStarted).toBe(barT);
+    await engine.idle();
+
+    // 29s after start: does not start new pass, bar not marked evaluated
+    setup.quotesMap.set('BTCUSDT', { bid: 100, ask: 100.2, t: T + 75_000 + 29_000 });
+    const r2 = await engine.tick(T + 75_000 + 29_000);
+    expect(r2.scoringStarted).toBeNull();
+    expect(r2.evaluated).toBeNull();
+    expect(setup.store.state.lastEvaluatedBarT).toBeNull();
+
+    // 30s after start: starts a new pass
+    setup.quotesMap.set('BTCUSDT', { bid: 100, ask: 100.2, t: T + 75_000 + 30_000 });
+    const r3 = await engine.tick(T + 75_000 + 30_000);
+    expect(r3.scoringStarted).toBe(barT);
+    await engine.idle();
+
+    // Past maxEntryDelayMs (600_000 ms after bar close T): all-fetch_error IS marked evaluated
+    const pastDelay = T + 600_001;
+    setup.quotesMap.set('BTCUSDT', { bid: 100, ask: 100.2, t: pastDelay });
+    const r4 = await engine.tick(pastDelay);
+    expect(r4.evaluated).toBe(barT);
+    expect(setup.store.state.lastEvaluatedBarT).toBe(barT);
+  });
+
+  it('A rate limit answer is never retried: the bar is evaluated with no score', async () => {
+    const setup = makeTestSetup();
+    const engine = new TraderEngine(setup.config, setup.deps);
+    await engine.start(T);
+
+    setup.quotesMap.set('BTCUSDT', { bid: 100, ask: 100.2, t: T + 75_000 });
+    setup.setScoreOutcomes(
+      setup.config.symbols.map((sym) => ({
+        status: 'skipped',
+        reason: 'fetch_error',
+        detail: 'Binance futures /fapi/v1/klines failed: HTTP 429',
+        symbol: sym,
+        interval: '4h',
+        barT,
+      }))
+    );
+
+    const r1 = await engine.tick(T + 75_000);
+    expect(r1.scoringStarted).toBe(barT);
+    await engine.idle();
+
+    // Applied on the next tick as a finished bar, although an entry would still be allowed
+    const r2 = await engine.tick(T + 76_000);
+    expect(r2.evaluated).toBe(barT);
+    expect(setup.store.state.lastEvaluatedBarT).toBe(barT);
+    expect(setup.store.positions).toHaveLength(0);
+
+    // No further pass for that bar, also after the retry gate has passed
+    const r3 = await engine.tick(T + 75_000 + 31_000);
+    expect(r3.scoringStarted).toBeNull();
+  });
+
+  it('Flatten: rate limiting, listPositions error, future request timestamp, and rule exit isolation', async () => {
+    const setup = makeTestSetup();
+    const engine = new TraderEngine(setup.config, setup.deps);
+    await engine.start(T);
+
+    // Scenario 1: With stale quote, request stays open and exactly 1 flatten_not_closed log across 5 ticks in 1 min
+    setup.store.positions.push({
+      positionId: 'pos-stale-flatten',
+      book: 'control',
+      engineVersion: 1,
+      ruleId: 'control-v8-perp-4h',
+      symbol: 'BTCUSDT',
+      side: 'long',
+      qty: 1,
+      entryPrice: 100,
+      entryT: T - 50_000,
+      leverage: 1,
+      liquidationPrice: null,
+      exitPlan: { timeStopAt: T + 1000, stopPrice: null },
+      status: 'open',
+      exitPrice: null,
+      exitT: null,
+      exitReason: null,
+      fees: 0.05,
+      funding: 0,
+      realisedPnl: null,
+    });
+
+    setup.store.state.flattenRequestedAt = T + 10_000;
+    setup.quotesMap.set('BTCUSDT', { bid: 100, ask: 100.2, t: T + 1000 }); // stale quote
+
+    for (let i = 0; i < 5; i++) {
+      await engine.tick(T + 10_000 + i * 10_000);
+    }
+    const notClosedLogs = setup.logs.filter((l) => (l.data as Record<string, unknown>).event === 'flatten_not_closed');
+    expect(notClosedLogs.length).toBe(1);
+    expect(setup.store.state.flattenHandledAt).toBeNull();
+
+    // Scenario 4: Position tried by flatten (and not closed due to stale quote) past its time stop gets no rule exit attempt
+    expect(setup.store.orders.filter((o) => o.role === 'exit' && o.ruleId !== 'operator-flatten').length).toBe(0);
+
+    // Scenario 2: With one book's listPositions rejecting, request stays open (no flatten_done row)
+    const setup2 = makeTestSetup();
+    const engine2 = new TraderEngine(setup2.config, setup2.deps);
+    await engine2.start(T);
+
+    setup2.store.state.flattenRequestedAt = T + 10_000;
+    setup2.store.throwOnListPositionsBook = 'manual';
+    setup2.quotesMap.set('BTCUSDT', { bid: 100, ask: 100.2, t: T + 10_000 });
+    setup2.quotesMap.set('ETHUSDT', { bid: 50, ask: 50.1, t: T + 10_000 });
+    setup2.quotesMap.set('SOLUSDT', { bid: 20, ask: 20.04, t: T + 10_000 });
+
+    await engine2.tick(T + 10_000);
+    expect(setup2.store.state.flattenHandledAt).toBeNull();
+    expect(setup2.store.audit.some((a) => a.kind === 'flatten_done')).toBe(false);
+
+    // Scenario 3: Request stamped 3s after tick now is handled once: flattenHandledAt equals request time, second tick writes no second flatten_done row
+    const setup3 = makeTestSetup();
+    const engine3 = new TraderEngine(setup3.config, setup3.deps);
+    await engine3.start(T);
+
+    const nowTick = T + 10_000;
+    setup3.store.state.flattenRequestedAt = nowTick + 3000;
+    setup3.quotesMap.set('BTCUSDT', { bid: 100, ask: 100.2, t: nowTick });
+    setup3.quotesMap.set('ETHUSDT', { bid: 50, ask: 50.1, t: nowTick });
+    setup3.quotesMap.set('SOLUSDT', { bid: 20, ask: 20.04, t: nowTick });
+
+    await engine3.tick(nowTick);
+    expect(setup3.store.state.flattenHandledAt).toBe(nowTick + 3000);
+    expect(setup3.store.audit.filter((a) => a.kind === 'flatten_done').length).toBe(1);
+
+    await engine3.tick(nowTick + 4000);
+    expect(setup3.store.audit.filter((a) => a.kind === 'flatten_done').length).toBe(1);
+  });
+
+  it('Liquidation that throws: position not time-stopped and not flattened in same tick, next tick liquidates it', async () => {
+    const setup = makeTestSetup();
+    const engine = new TraderEngine(setup.config, setup.deps);
+    await engine.start(T);
+
+    setup.store.positions.push({
+      positionId: 'pos-liq-throw',
+      book: 'control',
+      engineVersion: 1,
+      ruleId: 'control-v8-perp-4h',
+      symbol: 'BTCUSDT',
+      side: 'short',
+      qty: 1,
+      entryPrice: 100,
+      entryT: T - 50_000,
+      leverage: 1,
+      liquidationPrice: 110,
+      exitPlan: { timeStopAt: T + 100_000, stopPrice: null },
+      status: 'open',
+      exitPrice: null,
+      exitT: null,
+      exitReason: null,
+      fees: 0.05,
+      funding: 0,
+      realisedPnl: null,
+    });
+
+    setup.store.state.flattenRequestedAt = T + 100_000;
+    setup.quotesMap.set('BTCUSDT', { bid: 110.9, ask: 111.1, t: T + 100_000 });
+
+    // closePosition rejects once
+    setup.store.rejectOnce('closePosition');
+
+    const r1 = await engine.tick(T + 100_000);
+    expect(r1.liquidations).toBe(0);
+    expect(r1.exits).toBe(0);
+    expect(r1.flattened).toBe(0);
+    expect(setup.logs.some((l) => (l.data as Record<string, unknown>).event === 'liquidation_error')).toBe(true);
+
+    const posStillOpen = setup.store.positions.find((p) => p.positionId === 'pos-liq-throw');
+    expect(posStillOpen?.status).toBe('open');
+
+    // Next tick liquidates it
+    setup.quotesMap.set('BTCUSDT', { bid: 110.9, ask: 111.1, t: T + 101_000 });
+    const r2 = await engine.tick(T + 101_000);
+    expect(r2.liquidations).toBe(1);
+    expect(posStillOpen?.status).toBe('closed');
+    expect(posStillOpen?.exitReason).toBe('liquidated');
+  });
+
+  it('Day fields: low reached and left is persisted by sec 60, daily loss stop written on same tick', async () => {
+    const setup = makeTestSetup();
+    const engine = new TraderEngine(setup.config, setup.deps);
+
+    // Start engine 1 second before UTC day boundary (23:59:59 UTC)
+    const T_yesterday = T - 1000;
+    await engine.start(T_yesterday);
+
+    setup.store.positions.push({
+      positionId: 'pos-day-fields',
+      book: 'control',
+      engineVersion: 1,
+      ruleId: 'control-v8-perp-4h',
+      symbol: 'BTCUSDT',
+      side: 'long',
+      qty: 1,
+      entryPrice: 100,
+      entryT: T_yesterday,
+      leverage: 1,
+      liquidationPrice: null,
+      exitPlan: { timeStopAt: null, stopPrice: null },
+      status: 'open',
+      exitPrice: null,
+      exitT: null,
+      exitReason: null,
+      fees: 0.05,
+      funding: 0,
+      realisedPnl: null,
+    });
+
+    // Tick at T crosses into new UTC day -> dayChanged writes at once!
+    setup.quotesMap.set('BTCUSDT', { bid: 100, ask: 100.2, t: T });
+    await engine.tick(T);
+    const controlCalls = () => setup.store.patchAccountDayCalls.filter((c) => c.book === 'control');
+    expect(controlCalls().length).toBe(1);
+    expect(controlCalls()[0].patch.dayKey).toBe('2026-11-16');
+
+    // Low reached at second 10 (mid drops to 60 -> equity drops to 959.95)
+    setup.quotesMap.set('BTCUSDT', { bid: 59.9, ask: 60.1, t: T + 10_000 });
+    await engine.tick(T + 10_000);
+    expect(controlCalls().length).toBe(1); // not written yet (< 60s, daily loss stop is 5% = 950, 959.95 > 950)
+
+    // Left again at second 11 (mid rebounds to 80 -> equity 979.95)
+    setup.quotesMap.set('BTCUSDT', { bid: 79.9, ask: 80.1, t: T + 11_000 });
+    await engine.tick(T + 11_000);
+    expect(controlCalls().length).toBe(1);
+
+    // Persisted by second 60 on a tick where equity did not change
+    setup.quotesMap.set('BTCUSDT', { bid: 79.9, ask: 80.1, t: T + 60_000 });
+    await engine.tick(T + 60_000);
+    expect(controlCalls().length).toBe(2);
+    expect(controlCalls()[1].patch.dayLowEquity).toBe(959.95);
+
+    // Low reaching daily loss stop (equity <= 950, mid 40 gives equity 939.95) is written on same tick
+    setup.quotesMap.set('BTCUSDT', { bid: 39.9, ask: 40.1, t: T + 65_000 });
+    await engine.tick(T + 65_000);
+    expect(controlCalls().length).toBe(3);
+    expect(controlCalls()[2].patch.dayLowEquity).toBe(939.95);
+  });
+
+  it('Day fields: dirty row is written on a tick where the book is unmarked', async () => {
+    const setup = makeTestSetup();
+    const engine = new TraderEngine(setup.config, setup.deps);
+
+    const T_yesterday = T - 1000;
+    await engine.start(T_yesterday);
+
+    setup.store.positions.push({
+      positionId: 'pos-day-dirty-unmarked',
+      book: 'control',
+      engineVersion: 1,
+      ruleId: 'control-v8-perp-4h',
+      symbol: 'BTCUSDT',
+      side: 'long',
+      qty: 1,
+      entryPrice: 100,
+      entryT: T_yesterday,
+      leverage: 1,
+      liquidationPrice: null,
+      exitPlan: { timeStopAt: null, stopPrice: null },
+      status: 'open',
+      exitPrice: null,
+      exitT: null,
+      exitReason: null,
+      fees: 0.05,
+      funding: 0,
+      realisedPnl: null,
+    });
+
+    // Write at T due to day change
+    setup.quotesMap.set('BTCUSDT', { bid: 100, ask: 100.2, t: T });
+    await engine.tick(T);
+    const controlCalls = () => setup.store.patchAccountDayCalls.filter((c) => c.book === 'control');
+    expect(controlCalls().length).toBe(1);
+
+    // Low reached at second 10 (equity drops to 979.95 > 950, setting dirty row without hitting stop)
+    setup.quotesMap.set('BTCUSDT', { bid: 79.9, ask: 80.1, t: T + 10_000 });
+    await engine.tick(T + 10_000);
+    expect(controlCalls().length).toBe(1);
+
+    // At second 70 (> 60s after last persist), quote is missing, making book unmarked
+    setup.quotesMap.set('BTCUSDT', null);
+    const r = await engine.tick(T + 70_000);
+    expect(r.unmarked).toContain('control');
+
+    // Dirty row was written on the unmarked tick
+    expect(controlCalls().length).toBe(2);
+    expect(controlCalls()[1].patch.dayLowEquity).toBe(979.95);
+  });
+
+  it('A log sink that throws does not break a tick on an unmarked book', async () => {
+    const setup = makeTestSetup();
+    const engine = new TraderEngine(setup.config, setup.deps);
+    await engine.start(T);
+
+    setup.deps.log = () => {
+      throw new Error('log sink failure');
+    };
+
+    // Open position with no quote triggers warning log for unmarked book
+    setup.store.positions.push({
+      positionId: 'pos-log-throw',
+      book: 'control',
+      engineVersion: 1,
+      ruleId: 'control-v8-perp-4h',
+      symbol: 'BTCUSDT',
+      side: 'long',
+      qty: 1,
+      entryPrice: 100,
+      entryT: T,
+      leverage: 1,
+      liquidationPrice: null,
+      exitPlan: { timeStopAt: null, stopPrice: null },
+      status: 'open',
+      exitPrice: null,
+      exitT: null,
+      exitReason: null,
+      fees: 0.05,
+      funding: 0,
+      realisedPnl: null,
+    });
+    setup.quotesMap.set('BTCUSDT', null);
+
+    await expect(engine.tick(T + 1000)).resolves.toBeDefined();
+  });
+
+  it('Rule exits skip a flatten-closed position', async () => {
+    const setup = makeTestSetup();
+    const engine = new TraderEngine(setup.config, setup.deps);
+    await engine.start(T);
+
+    setup.store.positions.push({
+      positionId: 'pos-flatten-skip-rule-exit',
+      book: 'control',
+      engineVersion: 1,
+      ruleId: 'control-v8-perp-4h',
+      symbol: 'BTCUSDT',
+      side: 'long',
+      qty: 1,
+      entryPrice: 100,
+      entryT: T - 50_000,
+      leverage: 1,
+      liquidationPrice: null,
+      exitPlan: { timeStopAt: T + 10_000, stopPrice: null },
+      status: 'open',
+      exitPrice: null,
+      exitT: null,
+      exitReason: null,
+      fees: 0.05,
+      funding: 0,
+      realisedPnl: null,
+    });
+
+    setup.store.state.killed = false;
+    setup.store.state.flattenRequestedAt = T + 10_000;
+    setup.quotesMap.set('BTCUSDT', { bid: 100, ask: 100.2, t: T + 10_000 });
+
+    const r = await engine.tick(T + 10_000);
+    expect(r.flattened).toBe(1);
+    expect(r.exits).toBe(0);
+
+    const pos = setup.store.positions.find((p) => p.positionId === 'pos-flatten-skip-rule-exit');
+    expect(pos?.status).toBe('closed');
+    expect(pos?.exitReason).toBe('operator flatten');
+
+    const exitOrders = setup.store.orders.filter((o) => o.role === 'exit' && o.positionId === pos?.positionId);
+    expect(exitOrders.length).toBe(1);
+    expect(exitOrders[0].reason).toBe('operator flatten');
+  });
+
+  it('FakeEngineStore: rejects invalid input as strictly as the real store', async () => {
+    const store = new FakeEngineStore();
+
+    // insertScore rejects non-finite score
+    await expect(
+      store.insertScore({
+        symbol: 'BTCUSDT',
+        interval: '4h',
+        barT,
+        engineVersion: 1,
+        source: 'perp',
+        score: Number.NaN,
+        tier: 'neutral',
+        components: [],
+        inputs: { candles: 100, htfCandles: 100, hasFutures: true, hasSentiment: false, hasHtf: true },
+        spotScore: null,
+        createdAt: T,
+      })
+    ).rejects.toThrow(RangeError);
+
+    // insertFunding rejects non-finite amount
+    await expect(
+      store.insertFunding({
+        positionId: 'p1',
+        book: 'control',
+        symbol: 'BTCUSDT',
+        fundingTime: T,
+        rate: 0.0001,
+        markPrice: 100,
+        markSource: 'venue',
+        side: 'long',
+        qty: 1,
+        amount: Number.NaN,
+        recordedAt: T,
+      })
+    ).rejects.toThrow(RangeError);
+
+    // patchEngineState rejects unknown key
+    await expect(
+      store.patchEngineState({ unknownKey: 123 } as unknown as TraderStatePatch)
+    ).rejects.toThrow(RangeError);
+
+    // patchEngineState rejects non-finite number
+    await expect(
+      store.patchEngineState({ lastEvaluatedBarT: Number.NaN })
+    ).rejects.toThrow(RangeError);
+  });
+
+  describe('Engine lease (Brief 16 Part C)', () => {
+    it('1. start calls acquireEngineLease before any other store function, with instanceId, now and leaseStaleMs', async () => {
+      const setup = makeTestSetup();
+      const engine = new TraderEngine(setup.config, setup.deps);
+      await engine.start(T);
+      expect(setup.store.callHistory[0]).toEqual({
+        method: 'acquireEngineLease',
+        args: { owner: setup.deps.instanceId, now: T, staleMs: setup.config.leaseStaleMs },
+      });
+    });
+
+    it('2. Lease held by another fresh engine: start rejects with EngineLeaseHeldError and writes nothing; tick throws', async () => {
+      const setup = makeTestSetup();
+      setup.store.state.leaseOwner = 'engine-other-9999';
+      setup.store.state.leaseAt = T;
+      const engine = new TraderEngine(setup.config, setup.deps);
+
+      await expect(engine.start(T)).rejects.toThrow(EngineLeaseHeldError);
+
+      const forbidden = ['initAccount', 'listOrders', 'closeOrder', 'appendAudit', 'patchEngineState', 'renewEngineLease'];
+      for (const m of forbidden) {
+        expect(setup.store.callHistory.some((c) => c.method === m)).toBe(false);
+      }
+      await expect(engine.tick(T)).rejects.toThrow('tick called before start');
+    });
+
+    it('3. Old image row: heartbeat 10s old rejects with EngineLeaseHeldError; heartbeat 200s old succeeds', async () => {
+      const setup1 = makeTestSetup();
+      setup1.store.state.leaseOwner = null;
+      setup1.store.state.heartbeatAt = T - 10_000;
+      const engine1 = new TraderEngine(setup1.config, setup1.deps);
+      await expect(engine1.start(T)).rejects.toThrow(EngineLeaseHeldError);
+
+      const setup2 = makeTestSetup();
+      setup2.store.state.leaseOwner = null;
+      setup2.store.state.heartbeatAt = T - 200_000;
+      const engine2 = new TraderEngine(setup2.config, setup2.deps);
+      await expect(engine2.start(T)).resolves.not.toThrow();
+    });
+
+    it('4. start whose renewEngineLease answers false: rejects with EngineLeaseLostError, no engine_start audit row', async () => {
+      const setup = makeTestSetup();
+      setup.store.renewEngineLease = async () => false;
+      const engine = new TraderEngine(setup.config, setup.deps);
+
+      await expect(engine.start(T)).rejects.toThrow(EngineLeaseLostError);
+      expect(setup.store.audit.some((a) => a.kind === 'engine_start')).toBe(false);
+      await expect(engine.tick(T)).rejects.toThrow('tick called before start');
+    });
+
+    it('5. The engine_start audit row carries detail.instanceId', async () => {
+      const setup = makeTestSetup();
+      const engine = new TraderEngine(setup.config, setup.deps);
+      await engine.start(T);
+
+      const startAudit = setup.store.audit.find((a) => a.kind === 'engine_start');
+      expect(startAudit).toBeDefined();
+      expect((startAudit!.detail as Record<string, unknown>).instanceId).toBe(setup.deps.instanceId);
+    });
+
+    it('6. Takeover: next tick rejects with EngineLeaseLostError and no actions/writes happen', async () => {
+      const setup = makeTestSetup();
+      const engine = new TraderEngine(setup.config, setup.deps);
+      await engine.start(T);
+
+      setup.store.positions.push({
+        positionId: 'pos-takeover',
+        book: 'control',
+        engineVersion: 1,
+        ruleId: 'control-v8-perp-4h',
+        symbol: 'BTCUSDT',
+        side: 'long',
+        qty: 1,
+        entryPrice: 100,
+        entryT: T - 50_000,
+        leverage: 1,
+        liquidationPrice: null,
+        exitPlan: { timeStopAt: T + 100_000, stopPrice: null },
+        status: 'open',
+        exitPrice: null,
+        exitT: null,
+        exitReason: null,
+        fees: 0.05,
+        funding: 0,
+        realisedPnl: null,
+      });
+      setup.store.state.flattenRequestedAt = T + 100_000;
+
+      // Takeover: set fake's leaseOwner to 'engine-other-0002'
+      setup.store.state.leaseOwner = 'engine-other-0002';
+
+      const placeSpy = vi.spyOn(setup.broker, 'place');
+      const quoteSpy = vi.spyOn(setup.deps, 'quote');
+      setup.quotesMap.set('BTCUSDT', { bid: 100, ask: 100.2, t: T + 100_000 });
+
+      setup.store.callHistory = [];
+      const tickNow = T + 100_000;
+      await expect(engine.tick(tickNow)).rejects.toThrow(EngineLeaseLostError);
+
+      const leaseLostLog = setup.logs.find((l) => l.data.event === 'lease_lost');
+      expect(leaseLostLog).toBeDefined();
+      expect(leaseLostLog?.data.reason).toBe('owner_changed');
+      expect(leaseLostLog?.data.leaseOwner).toBe('engine-other-0002');
+
+      expect(placeSpy).not.toHaveBeenCalled();
+      expect(quoteSpy).not.toHaveBeenCalled();
+      expect(setup.scoreBarsCalls.length).toBe(0);
+      expect(setup.fetchFundingCalls.length).toBe(0);
+
+      const storeWrites = [
+        'closePosition',
+        'insertOrder',
+        'insertFill',
+        'insertPosition',
+        'patchEngineState',
+        'patchAccountDay',
+        'renewEngineLease',
+        'appendAudit',
+      ];
+      for (const w of storeWrites) {
+        expect(setup.store.callHistory.some((c) => c.method === w)).toBe(false);
+      }
+    });
+
+    it('7. Short-circuit after lease loss: next tick rejects with EngineLeaseLostError without calling getEngineState', async () => {
+      const setup = makeTestSetup();
+      const engine = new TraderEngine(setup.config, setup.deps);
+      await engine.start(T);
+
+      setup.store.state.leaseOwner = 'engine-other-0002';
+      await expect(engine.tick(T + 1000)).rejects.toThrow(EngineLeaseLostError);
+
+      setup.store.callHistory = [];
+      await expect(engine.tick(T + 2000)).rejects.toThrow(EngineLeaseLostError);
+      expect(setup.store.callHistory.some((c) => c.method === 'getEngineState')).toBe(false);
+    });
+
+    it('8. Heartbeat renewal: renewEngineLease called with instanceId, now and version; no patchEngineState with heartbeatAt', async () => {
+      const setup = makeTestSetup();
+      const engine = new TraderEngine(setup.config, setup.deps);
+      await engine.start(T);
+
+      setup.store.callHistory = [];
+      const patchStateSpy = vi.spyOn(setup.store, 'patchEngineState');
+
+      const tickNow = T + setup.config.heartbeatEveryMs;
+      await engine.tick(tickNow);
+
+      const renewCalls = setup.store.callHistory.filter((c) => c.method === 'renewEngineLease');
+      expect(renewCalls.length).toBe(1);
+      expect(renewCalls[0].args).toEqual({
+        owner: setup.deps.instanceId,
+        now: tickNow,
+        engineVersion: setup.config.engineVersion,
+      });
+
+      for (const call of patchStateSpy.mock.calls) {
+        const patch = call[0] as Record<string, unknown>;
+        expect('heartbeatAt' in patch).toBe(false);
+      }
+    });
+
+    it('9. Renewal answering false: tick rejects with EngineLeaseLostError and the next tick too', async () => {
+      const setup = makeTestSetup();
+      const engine = new TraderEngine(setup.config, setup.deps);
+      await engine.start(T);
+
+      setup.store.renewEngineLease = async () => false;
+
+      const tickNow = T + setup.config.heartbeatEveryMs;
+      await expect(engine.tick(tickNow)).rejects.toThrow(EngineLeaseLostError);
+
+      const getEngineStateCallsBefore = setup.store.callHistory.filter((c) => c.method === 'getEngineState').length;
+
+      // Next tick also rejects
+      await expect(engine.tick(tickNow + 1000)).rejects.toThrow(EngineLeaseLostError);
+
+      const getEngineStateCallsAfter = setup.store.callHistory.filter((c) => c.method === 'getEngineState').length;
+      expect(getEngineStateCallsAfter).toBe(getEngineStateCallsBefore);
+    });
+
+    it('10. Constructor validations for leaseStaleMs and instanceId', () => {
+      const setup = makeTestSetup();
+
+      // leaseStaleMs invalid
+      expect(() => new TraderEngine({ ...setup.config, leaseStaleMs: 0 }, setup.deps)).toThrow(RangeError);
+      expect(() => new TraderEngine({ ...setup.config, leaseStaleMs: Number.NaN }, setup.deps)).toThrow(RangeError);
+      expect(
+        () => new TraderEngine({ ...setup.config, leaseStaleMs: 2 * setup.config.heartbeatEveryMs - 1 }, setup.deps)
+      ).toThrow(RangeError);
+
+      // instanceId invalid
+      expect(() => new TraderEngine(setup.config, { ...setup.deps, instanceId: '' })).toThrow(RangeError);
+      expect(() => new TraderEngine(setup.config, { ...setup.deps, instanceId: 'short' })).toThrow(RangeError);
+      expect(() => new TraderEngine(setup.config, { ...setup.deps, instanceId: 'has space in it' })).toThrow(RangeError);
+    });
+
+    it('11. Foreign heartbeat mismatch rejects with EngineLeaseLostError and logs reason foreign_heartbeat', async () => {
+      const setup = makeTestSetup();
+      const engine = new TraderEngine(setup.config, setup.deps);
+      await engine.start(T);
+
+      // Mutate heartbeatAt in store to simulate foreign heartbeat write
+      setup.store.state.heartbeatAt = T + 500;
+
+      const placeSpy = vi.spyOn(setup.broker, 'place');
+      const quoteSpy = vi.spyOn(setup.deps, 'quote');
+
+      await expect(engine.tick(T + 1000)).rejects.toThrow(EngineLeaseLostError);
+
+      const leaseLostLog = setup.logs.find(
+        (l) => l.data.event === 'lease_lost' && l.data.reason === 'foreign_heartbeat'
+      );
+      expect(leaseLostLog).toBeDefined();
+      expect(leaseLostLog?.data.heartbeatAt).toBe(T + 500);
+      expect(leaseLostLog?.data.expected).toBe(T);
+
+      expect(placeSpy).not.toHaveBeenCalled();
+      expect(quoteSpy).not.toHaveBeenCalled();
+      expect(setup.scoreBarsCalls.length).toBe(0);
+      expect(setup.fetchFundingCalls.length).toBe(0);
+    });
+
+    it('12. Lease renewal runs before money steps; refused renewal aborts before any position close', async () => {
+      const setup = makeTestSetup();
+      const engine = new TraderEngine(setup.config, setup.deps);
+      await engine.start(T);
+
+      // Position that would exit at T + heartbeatEveryMs if money steps ran
+      const stopTime = T + setup.config.heartbeatEveryMs;
+      setup.store.positions.push({
+        positionId: 'pos-renewal-first',
+        book: 'control',
+        engineVersion: 1,
+        ruleId: 'control-v8-perp-4h',
+        symbol: 'BTCUSDT',
+        side: 'long',
+        qty: 1,
+        entryPrice: 100,
+        entryT: T,
+        leverage: 1,
+        liquidationPrice: null,
+        exitPlan: { timeStopAt: stopTime, stopPrice: null },
+        status: 'open',
+        exitPrice: null,
+        exitT: null,
+        exitReason: null,
+        fees: 0.05,
+        funding: 0,
+        realisedPnl: null,
+      });
+
+      setup.quotesMap.set('BTCUSDT', { bid: 105, ask: 105.1, t: stopTime });
+      setup.store.renewEngineLease = async () => false;
+
+      const closePositionSpy = vi.spyOn(setup.store, 'closePosition');
+
+      await expect(engine.tick(stopTime)).rejects.toThrow(EngineLeaseLostError);
+
+      const renewalLog = setup.logs.find(
+        (l) => l.data.event === 'lease_lost' && l.data.reason === 'renewal_refused'
+      );
+      expect(renewalLog).toBeDefined();
+      expect(closePositionSpy).not.toHaveBeenCalled();
+    });
+
+    it('13. Throw in money step does not skip renewal on subsequent tick if lease was not lost', async () => {
+      const setup = makeTestSetup();
+      const engine = new TraderEngine(setup.config, setup.deps);
+      await engine.start(T);
+
+      // Simulate failure during money step on an earlier tick (e.g. listPositions throws)
+      setup.store.throwOnListPositionsBook = 'control';
+      await engine.tick(T + 1000);
+      expect(setup.logs.some((l) => l.data.event === 'book_step_error')).toBe(true);
+
+      // Clear the failure and tick at heartbeat interval
+      setup.store.clearFailures();
+      const tickNow = T + setup.config.heartbeatEveryMs;
+      const r2 = await engine.tick(tickNow);
+
+      expect(r2).toBeDefined();
+      const renewCalls = setup.store.callHistory.filter((c) => c.method === 'renewEngineLease');
+      expect(renewCalls.length).toBe(1);
+      expect(renewCalls[0].args).toEqual({
+        owner: setup.deps.instanceId,
+        now: tickNow,
+        engineVersion: setup.config.engineVersion,
+      });
+    });
+
+    it('14. release() lifecycle: returns false before start, true after start, false on second call or after lease lost', async () => {
+      const setup = makeTestSetup();
+      const engine = new TraderEngine(setup.config, setup.deps);
+
+      // Before start: returns false, releaseEngineLease not called
+      const beforeStart = await engine.release();
+      expect(beforeStart).toBe(false);
+      expect(setup.store.callHistory.some((c) => c.method === 'releaseEngineLease')).toBe(false);
+
+      // Start engine
+      await engine.start(T);
+
+      // Successful release
+      const afterStart = await engine.release();
+      expect(afterStart).toBe(true);
+      expect(setup.store.state.leaseOwner).toBeNull();
+      expect(setup.store.state.leaseAt).toBeNull();
+      expect(setup.store.state.heartbeatAt).toBeNull();
+
+      // Subsequent release returns false (started was set to false)
+      const secondRelease = await engine.release();
+      expect(secondRelease).toBe(false);
+
+      // Engine with lost lease: release returns false, releaseEngineLease not called
+      const setup2 = makeTestSetup();
+      const engine2 = new TraderEngine(setup2.config, setup2.deps);
+      await engine2.start(T);
+
+      // Lose lease via foreign takeover
+      setup2.store.state.leaseOwner = 'engine-other-9999';
+      await expect(engine2.tick(T + 1000)).rejects.toThrow(EngineLeaseLostError);
+
+      setup2.store.callHistory = [];
+      const lostRelease = await engine2.release();
+      expect(lostRelease).toBe(false);
+      expect(setup2.store.callHistory.some((c) => c.method === 'releaseEngineLease')).toBe(false);
+    });
+
+    it('1. Adoption: heartbeat due, the fake\'s renewEngineLease applies the write to the fake state and then throws new Error(\'connection reset\') once. That tick rejects with that error. The next tick (store healthy) does NOT reject: the log has heartbeat_adopted, the lost flag is not set (a further tick runs normally), and no second foreign report follows', async () => {
+      const setup = makeTestSetup();
+      const engine = new TraderEngine(setup.config, setup.deps);
+      await engine.start(T);
+
+      const renewTime = T + setup.config.heartbeatEveryMs;
+      let throwOnce = true;
+      setup.store.renewEngineLease = async (args) => {
+        setup.store.state.heartbeatAt = args.now;
+        setup.store.state.leaseAt = args.now;
+        setup.store.state.engineVersion = args.engineVersion;
+        if (throwOnce) {
+          throwOnce = false;
+          throw new Error('connection reset');
+        }
+        return true;
+      };
+
+      await expect(engine.tick(renewTime)).rejects.toThrow('connection reset');
+
+      const nextTime = renewTime + 1000;
+      await expect(engine.tick(nextTime)).resolves.toBeDefined();
+
+      const adoptedLog = setup.logs.find(
+        (l) => l.event === 'warn' && (l.data as Record<string, unknown>).event === 'heartbeat_adopted' && (l.data as Record<string, unknown>).heartbeatAt === renewTime
+      );
+      expect(adoptedLog).toBeDefined();
+
+      const furtherTime = nextTime + 1000;
+      await expect(engine.tick(furtherTime)).resolves.toBeDefined();
+
+      const foreignLogs = setup.logs.filter((l) => (l.data as Record<string, unknown>).reason === 'foreign_heartbeat');
+      expect(foreignLogs).toHaveLength(0);
+    });
+
+    it('2. A renewal that throws WITHOUT writing: that tick rejects with the error, the next tick renews again (one more renewEngineLease call with the new tick\'s now) and runs normally. The lost flag is not set', async () => {
+      const setup = makeTestSetup();
+      const engine = new TraderEngine(setup.config, setup.deps);
+      await engine.start(T);
+
+      const renewTime = T + setup.config.heartbeatEveryMs;
+      let throwOnce = true;
+      const originalRenew = setup.store.renewEngineLease.bind(setup.store);
+      setup.store.renewEngineLease = async (args) => {
+        if (throwOnce) {
+          throwOnce = false;
+          throw new Error('socket hang up');
+        }
+        return originalRenew(args);
+      };
+
+      await expect(engine.tick(renewTime)).rejects.toThrow('socket hang up');
+
+      setup.store.callHistory = [];
+      const nextTime = renewTime + 1000;
+      await expect(engine.tick(nextTime)).resolves.toBeDefined();
+
+      const renewCalls = setup.store.callHistory.filter((c) => c.method === 'renewEngineLease');
+      expect(renewCalls).toHaveLength(1);
+      expect(renewCalls[0].args).toEqual({
+        owner: setup.deps.instanceId,
+        now: nextTime,
+        engineVersion: setup.config.engineVersion,
+      });
+
+      await expect(engine.tick(nextTime + 1000)).resolves.toBeDefined();
+    });
+
+    it('3. A foreign heartbeat that is OLDER than the expected one (stored value lower than lastHeartbeatAt) is a lost lease too, and so is a stored null', async () => {
+      const setup1 = makeTestSetup();
+      const engine1 = new TraderEngine(setup1.config, setup1.deps);
+      await engine1.start(T);
+      setup1.store.state.heartbeatAt = T - 1000;
+      await expect(engine1.tick(T + 1000)).rejects.toThrow(EngineLeaseLostError);
+      expect(setup1.logs.some((l) => (l.data as Record<string, unknown>).event === 'lease_lost' && (l.data as Record<string, unknown>).reason === 'foreign_heartbeat')).toBe(true);
+
+      const setup2 = makeTestSetup();
+      const engine2 = new TraderEngine(setup2.config, setup2.deps);
+      await engine2.start(T);
+      setup2.store.state.heartbeatAt = null;
+      await expect(engine2.tick(T + 1000)).rejects.toThrow(EngineLeaseLostError);
+      expect(setup2.logs.some((l) => (l.data as Record<string, unknown>).event === 'lease_lost' && (l.data as Record<string, unknown>).reason === 'foreign_heartbeat')).toBe(true);
+    });
+
+    it('4. An adopted value must be the attempted one: after a thrown renewal, a stored heartbeat that is neither the last written nor the attempted value is a lost lease', async () => {
+      const setup = makeTestSetup();
+      const engine = new TraderEngine(setup.config, setup.deps);
+      await engine.start(T);
+
+      const renewTime = T + setup.config.heartbeatEveryMs;
+      setup.store.renewEngineLease = async () => {
+        throw new Error('connection reset');
+      };
+
+      await expect(engine.tick(renewTime)).rejects.toThrow('connection reset');
+
+      setup.store.state.heartbeatAt = renewTime + 999;
+      await expect(engine.tick(renewTime + 1000)).rejects.toThrow(EngineLeaseLostError);
+      expect(setup.logs.some((l) => (l.data as Record<string, unknown>).event === 'lease_lost' && (l.data as Record<string, unknown>).reason === 'foreign_heartbeat')).toBe(true);
+    });
+
+    it('5. The lost flag after a foreign heartbeat: the tick rejects with EngineLeaseLostError, then release() answers false and the fake\'s releaseEngineLease was never called, and a further tick rejects without a new getEngineState call', async () => {
+      const setup = makeTestSetup();
+      const engine = new TraderEngine(setup.config, setup.deps);
+      await engine.start(T);
+
+      setup.store.state.heartbeatAt = T + 999;
+      await expect(engine.tick(T + 1000)).rejects.toThrow(EngineLeaseLostError);
+
+      setup.store.callHistory = [];
+      const released = await engine.release();
+      expect(released).toBe(false);
+      expect(setup.store.callHistory.some((c) => c.method === 'releaseEngineLease')).toBe(false);
+
+      setup.store.callHistory = [];
+      await expect(engine.tick(T + 2000)).rejects.toThrow(EngineLeaseLostError);
+      expect(setup.store.callHistory.some((c) => c.method === 'getEngineState')).toBe(false);
+    });
+
+    it('6. release() hands over the heartbeat it wrote: after a start and one renewing tick, releaseEngineLease is called once with { owner, heartbeatAt: <that tick\'s now> }', async () => {
+      const setup = makeTestSetup();
+      const engine = new TraderEngine(setup.config, setup.deps);
+      await engine.start(T);
+
+      const renewTime = T + setup.config.heartbeatEveryMs;
+      await engine.tick(renewTime);
+
+      setup.store.callHistory = [];
+      const ok = await engine.release();
+      expect(ok).toBe(true);
+
+      const releaseCalls = setup.store.callHistory.filter((c) => c.method === 'releaseEngineLease');
+      expect(releaseCalls).toHaveLength(1);
+      expect(releaseCalls[0].args).toEqual({
+        owner: setup.deps.instanceId,
+        heartbeatAt: renewTime,
+      });
+    });
+
+    it('7. After release() a tick rejects with tick called before start, and a second release() answers false without a store call', async () => {
+      const setup = makeTestSetup();
+      const engine = new TraderEngine(setup.config, setup.deps);
+      await engine.start(T);
+
+      const ok = await engine.release();
+      expect(ok).toBe(true);
+
+      await expect(engine.tick(T + 1000)).rejects.toThrow('tick called before start');
+
+      setup.store.callHistory = [];
+      const secondOk = await engine.release();
+      expect(secondOk).toBe(false);
+      expect(setup.store.callHistory.some((c) => c.method === 'releaseEngineLease')).toBe(false);
+    });
+
+    it('8. start failing after the acquire (the fake\'s initAccount throws): start rejects, then release() answers true and the fake\'s state has no lease owner. start refused the lease (EngineLeaseHeldError): release() answers false, no store call', async () => {
+      const setup1 = makeTestSetup();
+      const engine1 = new TraderEngine(setup1.config, setup1.deps);
+      setup1.store.initAccount = async () => {
+        throw new Error('initAccount exploded');
+      };
+
+      await expect(engine1.start(T)).rejects.toThrow('initAccount exploded');
+      const releaseAfterFailedStart = await engine1.release();
+      expect(releaseAfterFailedStart).toBe(true);
+      expect(setup1.store.state.leaseOwner).toBeNull();
+
+      const setup2 = makeTestSetup();
+      const engine2 = new TraderEngine(setup2.config, setup2.deps);
+      setup2.store.state.leaseOwner = 'another-instance';
+      setup2.store.state.leaseAt = T;
+      setup2.store.state.heartbeatAt = T;
+      await expect(engine2.start(T)).rejects.toThrow(EngineLeaseHeldError);
+
+      setup2.store.callHistory = [];
+      const releaseAfterHeld = await engine2.release();
+      expect(releaseAfterHeld).toBe(false);
+      expect(setup2.store.callHistory.some((c) => c.method === 'releaseEngineLease')).toBe(false);
+    });
+
+    it('9. idle() waits for a start in flight, so a release during shutdown comes after every write of start', async () => {
+      const setup = makeTestSetup();
+      const engine = new TraderEngine(setup.config, setup.deps);
+      let openGate: () => void = () => {};
+      const gate = new Promise<void>((resolve) => {
+        openGate = resolve;
+      });
+      const realInitAccount = setup.store.initAccount.bind(setup.store);
+      setup.store.initAccount = async (rec) => {
+        await gate;
+        return realInitAccount(rec);
+      };
+
+      const starting = engine.start(T);
+      // Let start get past the acquire and block inside initAccount.
+      for (let i = 0; i < 20; i++) await Promise.resolve();
+      expect(setup.store.state.leaseOwner).toBe(setup.deps.instanceId);
+
+      let idleSettled = false;
+      const idling = engine.idle().then(() => {
+        idleSettled = true;
+      });
+      for (let i = 0; i < 20; i++) await Promise.resolve();
+      expect(idleSettled).toBe(false);
+
+      openGate();
+      await starting;
+      await idling;
+      expect(idleSettled).toBe(true);
+
+      expect(await engine.release()).toBe(true);
+      const methods = setup.store.callHistory.map((c) => c.method);
+      const lastStartWrite = Math.max(methods.lastIndexOf('renewEngineLease'), methods.lastIndexOf('appendAudit'));
+      expect(methods.indexOf('releaseEngineLease')).toBeGreaterThan(lastStartWrite);
+      expect(setup.store.state.leaseOwner).toBeNull();
+    });
+
+    it('10. idle() settles when the start in flight fails, and when no start was ever called', async () => {
+      const setup = makeTestSetup();
+      const engine = new TraderEngine(setup.config, setup.deps);
+      await expect(engine.idle()).resolves.toBeUndefined();
+
+      setup.store.initAccount = async () => {
+        throw new Error('initAccount exploded');
+      };
+      const starting = engine.start(T);
+      const idling = engine.idle();
+      await expect(starting).rejects.toThrow('initAccount exploded');
+      await expect(idling).resolves.toBeUndefined();
+    });
+
+    it('11. A clean stop while an adoption is pending leaves the row alone (release answers false)', async () => {
+      const setup = makeTestSetup();
+      const engine = new TraderEngine(setup.config, setup.deps);
+      await engine.start(T);
+      const realRenew = setup.store.renewEngineLease.bind(setup.store);
+      setup.store.renewEngineLease = async (args) => {
+        await realRenew(args);
+        throw new Error('connection reset');
+      };
+      const dueAt = T + setup.config.heartbeatEveryMs;
+      await expect(engine.tick(dueAt)).rejects.toThrow('connection reset');
+      expect(setup.store.state.heartbeatAt).toBe(dueAt);
+
+      setup.store.callHistory = [];
+      expect(await engine.release()).toBe(false);
+      const call = setup.store.callHistory.find((c) => c.method === 'releaseEngineLease');
+      expect(call?.args).toEqual({ owner: setup.deps.instanceId, heartbeatAt: T });
+      expect(setup.store.state.leaseOwner).toBe(setup.deps.instanceId);
+      expect(setup.store.state.heartbeatAt).toBe(dueAt);
+    });
+
+    it('12. The adopting tick does not renew again', async () => {
+      const setup = makeTestSetup();
+      const engine = new TraderEngine(setup.config, setup.deps);
+      await engine.start(T);
+      const realRenew = setup.store.renewEngineLease.bind(setup.store);
+      let failOnce = true;
+      setup.store.renewEngineLease = async (args) => {
+        const answer = await realRenew(args);
+        if (failOnce) {
+          failOnce = false;
+          throw new Error('connection reset');
+        }
+        return answer;
+      };
+      const dueAt = T + setup.config.heartbeatEveryMs;
+      await expect(engine.tick(dueAt)).rejects.toThrow('connection reset');
+
+      setup.store.callHistory = [];
+      await engine.tick(dueAt + 1_000);
+      expect(setup.store.callHistory.some((c) => c.method === 'renewEngineLease')).toBe(false);
+      expect(setup.store.state.heartbeatAt).toBe(dueAt);
+    });
+  });
+
+  it('Source check: engine.ts contains buildOperatorFlatten( exactly once', () => {
+    const enginePath = path.resolve(__dirname, 'engine.ts');
+    const source = fs.readFileSync(enginePath, 'utf8');
+    const matches = source.match(/buildOperatorFlatten\(/g);
+    expect(matches).not.toBeNull();
+    expect(matches?.length).toBe(1);
+  });
+});

@@ -5,6 +5,7 @@ import { connectDB } from '@/lib/mongodb';
 import { DERIVED_JOBS, HEARTBEAT_JOBS, SERVICE_JOBS } from '@/lib/cron-jobs';
 import { classifyJob, isAllHealthy, summarize, type JobHealth, type JobState } from '@/lib/cron-health';
 import { JobHeartbeat, type IJobHeartbeat } from '@/lib/models/job-heartbeat';
+import { getEngineState } from '@/lib/trader/store';
 
 export const dynamic = 'force-dynamic';
 
@@ -82,11 +83,37 @@ export async function GET(req: NextRequest) {
 
 /**
  * State for a job with no heartbeat row, read from whatever record it does
- * leave behind. See `DERIVED_JOBS` for why each one is here. No derived job
- * exists since the LLM panel was retired, so a new entry reads as never_ran
- * until it gets a reader here.
+ * leave behind. See `DERIVED_JOBS` for why each one is here. For trader-engine,
+ * liveness is read from traderstate.heartbeatAt; any unhandled derived job
+ * reads as never_ran.
  */
 async function derivedState(job: string): Promise<JobState | null> {
+  if (job === 'trader-engine') {
+    try {
+      const state = await getEngineState();
+      if (state.heartbeatAt == null) {
+        return null;
+      }
+      return {
+        lastRunAt: new Date(state.heartbeatAt),
+        lastSuccessAt: new Date(state.heartbeatAt),
+        lastStatus: 'success',
+        consecutiveFailures: 0,
+        lastResult: {
+          engineVersion: state.engineVersion,
+          paused: state.paused,
+          killed: state.killed,
+        },
+      };
+    } catch (error) {
+      console.error(
+        'cron health: trader engine state unreadable:',
+        error instanceof Error ? error.message : 'Unknown error'
+      );
+      return null;
+    }
+  }
+
   console.warn(`cron health: no state reader for derived job ${job}`);
   return null;
 }

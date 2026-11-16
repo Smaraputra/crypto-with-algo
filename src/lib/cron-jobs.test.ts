@@ -208,6 +208,19 @@ describe('CRON_JOBS table', () => {
 });
 
 describe('DERIVED_JOBS', () => {
+  it('holds trader-engine with 60s cadence deriving from traderstate.heartbeatAt', () => {
+    const job = DERIVED_JOBS.find((j) => j.job === 'trader-engine');
+    expect(job).toBeDefined();
+    expect(job?.expectedEverySeconds).toBe(60);
+    expect(job?.derivedFrom).toContain('traderstate.heartbeatAt');
+  });
+
+  it('keeps trader-engine out of HEARTBEAT_JOB_NAMES, CRON_JOB_NAMES and the crontab template', () => {
+    expect(HEARTBEAT_JOB_NAMES).not.toContain('trader-engine');
+    expect(CRON_JOB_NAMES).not.toContain('trader-engine');
+    expect(TEMPLATE).not.toContain('trader-engine');
+  });
+
   it('no longer expects the retired LLM panel anywhere', () => {
     // Retired 2026-10-16 with its VPS host crontab line. Kept as a derived job,
     // it read the newest stored call, went overdue and held /api/health/cron at 503.
