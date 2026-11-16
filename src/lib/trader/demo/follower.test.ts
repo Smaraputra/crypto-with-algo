@@ -167,6 +167,26 @@ class FakeFollowerStore implements FollowerStore {
     this.calls.push({ method: 'recordDemoResult', args: q });
     this.checkThrow('recordDemoResult');
     const p = q.patch;
+    // The range checks of the real recordDemoResult.
+    if (p.venueOrderId !== undefined && p.venueOrderId !== null) {
+      if (!Number.isSafeInteger(p.venueOrderId) || p.venueOrderId <= 0) {
+        throw new RangeError('venueOrderId must be a whole number above 0 or null');
+      }
+    }
+    if (p.venueCode !== undefined && p.venueCode !== null && !Number.isSafeInteger(p.venueCode)) {
+      throw new RangeError('venueCode must be a whole number or null');
+    }
+    if (p.executedQty !== undefined && p.executedQty !== null) {
+      if (!Number.isFinite(p.executedQty) || p.executedQty < 0) {
+        throw new RangeError('executedQty must be at least 0');
+      }
+    }
+    for (const name of ['avgPrice', 'venueBid', 'venueAsk', 'venueT'] as const) {
+      const value = p[name];
+      if (value !== undefined && value !== null && !(Number.isFinite(value) && value > 0)) {
+        throw new RangeError(`${name} must be above 0 or null`);
+      }
+    }
     if (p.status === 'filled' || p.status === 'partial') {
       if (typeof p.executedQty !== 'number' || !(p.executedQty > 0)) {
         throw new RangeError(`a ${p.status} result needs an executedQty above 0`);
@@ -3013,6 +3033,342 @@ describe('DemoFollower', () => {
     await f.tick(T + 3_500);
     expect(s.demoOrders.size).toBe(0);
     expect(venueCalls(v, 'marketOrder')).toBe(0);
+  });
+
+  // Second Opus review of the loop, 2026-11-16.
+
+  it('58. An entry row that is out of attempts is given up without a send and without a halt', async () => {
+    store.demoOrders.set(
+      basePaperOrder.orderId,
+      openRow({ attempts: 3, paperT: T + 100_000, createdAt: T + 100_000, claimedBy: 'inst-test-01', claimedAt: T + 100_000 })
+    );
+    const follower = new DemoFollower(config, deps);
+    await follower.tick(T + 101_000);
+    const row = store.demoOrders.get(basePaperOrder.orderId)!;
+    expect(row.status).toBe('rejected');
+    expect(row.reason).toBe('gave_up');
+    expect(venueCalls(venue, 'marketOrder')).toBe(0);
+    expect(store.state.halted).toBe(false);
+  });
+
+  it('59. The orphan check reads the paper book once a reconcile period, not every tick', async () => {
+    seedHeldEntry();
+    const follower = new DemoFollower(config, deps);
+    for (const dt of [0, 1_000, 2_000, 30_000, 59_000]) await follower.tick(T + dt);
+    expect(storeCalls(store, 'listPaperOpenSymbols')).toBe(1);
+    await follower.tick(T + 60_000);
+    expect(storeCalls(store, 'listPaperOpenSymbols')).toBe(2);
+  });
+
+  it('60. A new entry in a coin the rows already hold is skipped as symbol_already_open', async () => {
+    seedHeldEntry();
+    const again: TraderOrderRecord = {
+      ...basePaperOrder,
+      orderId: '66666666-6666-4666-8666-666666666666',
+      positionId: '77777777-7777-4777-8777-777777777777',
+      createdAt: T + 100_000,
+      closedAt: T + 100_000,
+    };
+    store.paperOrders.push(again);
+    store.paperFills.set(again.orderId, { ...basePaperFill, fillId: 'fill-again', orderId: again.orderId, t: T + 100_000 });
+    const follower = new DemoFollower(config, deps);
+    await follower.tick(T + 101_000);
+    const row = store.demoOrders.get(again.orderId)!;
+    expect(row.status).toBe('skipped');
+    expect(row.reason).toBe('symbol_already_open');
+    expect(venueCalls(venue, 'marketOrder')).toBe(0);
+  });
+
+  it('61. The daily cap counts the sends since 00:00 UTC, not since now', async () => {
+    // One send an hour ago, today (T is 04:01 UTC), and a cap of one a day.
+    store.demoOrders.set(
+      '88888888-8888-4888-8888-888888888888',
+      openRow({
+        paperOrderId: '88888888-8888-4888-8888-888888888888',
+        clientOrderId: 'td-88888888888848888888888888888888',
+        symbol: 'BTCUSDT',
+        status: 'rejected',
+        reason: 'venue_refused',
+        attempts: 1,
+        sentAt: T - 3_600_000,
+        createdAt: T - 3_600_000,
+      })
+    );
+    store.paperOrders.push(basePaperOrder);
+    store.paperFills.set(basePaperOrder.orderId, basePaperFill);
+    const follower = new DemoFollower({ ...config, maxOrdersPerDay: 1 }, deps);
+    await follower.tick(T + 1_000);
+    const row = store.demoOrders.get(basePaperOrder.orderId)!;
+    expect(row.status).toBe('skipped');
+    expect(row.reason).toBe('over_daily_order_cap');
+    expect(venueCalls(venue, 'marketOrder')).toBe(0);
+  });
+
+  it('62. A commission is stored only when every fill was charged in USDT, and a commission of 0 is stored', async () => {
+    const trade = (commission: number, commissionAsset: string): DemoUserTrade => ({
+      id: 1,
+      orderId: 99999,
+      symbol: 'XRPUSDT',
+      side: 'BUY',
+      price: 0.5123,
+      qty: 100,
+      realizedPnl: 0,
+      commission,
+      commissionAsset,
+      time: T,
+    });
+    seedHeldEntry();
+    store.demoOrders.get(basePaperOrder.orderId)!.commission = null;
+    store.demoOrders.get(basePaperOrder.orderId)!.createdAt = T;
+    venue.orderTradesMap.set(99999, [trade(0.02, 'USDT'), trade(0.0001, 'BNB')]);
+    const follower = new DemoFollower(config, deps);
+    await follower.tick(T + 1_000);
+    expect(store.demoOrders.get(basePaperOrder.orderId)!.commission).toBeNull();
+
+    venue.orderTradesMap.set(99999, [trade(0, 'USDT')]);
+    await follower.tick(T + 2_000);
+    expect(store.demoOrders.get(basePaperOrder.orderId)!.commission).toBe(0);
+  });
+
+  it('63. A venue answer with a price of 0 and a time of 0 is stored as null, never as 0', async () => {
+    seedHeldEntry();
+    addPaperExit(T + 100_000);
+    venue.marketOrderQueue.push(venueOrder({ status: 'EXPIRED', executedQty: 0, avgPrice: 0, updateTime: 0 }));
+    const follower = new DemoFollower(config, deps);
+    await expect(follower.tick(T + 101_000)).resolves.toBeUndefined();
+    const row = store.demoOrders.get(EXIT_ID)!;
+    expect(row.status).toBe('rejected');
+    expect(row.avgPrice).toBeNull();
+    expect(row.venueT).toBeNull();
+    expect(row.executedQty).toBe(0);
+    expect(store.state.haltReason).toBe('exit_failed');
+  });
+
+  it('64. An exit row with a quantity of 0 is not sent and halts', async () => {
+    seedHeldEntry();
+    addPaperExit(T + 100_000);
+    store.demoOrders.set(EXIT_ID, exitRow({ qty: 0, createdAt: T + 100_000, claimedAt: T + 100_000 }));
+    const follower = new DemoFollower(config, deps);
+    await follower.tick(T + 101_000);
+    expect(venueCalls(venue, 'marketOrder')).toBe(0);
+    expect(store.demoOrders.get(EXIT_ID)!.reason).toBe('gave_up');
+    expect(store.state.haltReason).toBe('exit_failed');
+  });
+
+  it('65. A halt by the gate reconcile ends the tick: nothing is planned in it', async () => {
+    seedHeldEntry();
+    venue.positions = [XRP_HELD, { symbol: 'DOGEUSDT', positionAmt: 50, entryPrice: 0.1, unrealizedProfit: 0 }];
+    const follower = new DemoFollower(config, deps);
+    await follower.tick(T + 1_000);
+    expect(storeCalls(store, 'listPaperOrders')).toBe(1);
+    addPaperExit(T + 5_000);
+    await follower.tick(T + 6_000);
+    expect(store.state.haltReason).toBe('position_mismatch');
+    expect(storeCalls(store, 'listPaperOrders')).toBe(1);
+    expect(store.demoOrders.has(EXIT_ID)).toBe(false);
+    expect(venueCalls(venue, 'marketOrder')).toBe(0);
+  });
+
+  it('66. The age of an unresolved row counts from its creation, not from its last send', async () => {
+    store.demoOrders.set(
+      basePaperOrder.orderId,
+      openRow({ status: 'unknown', attempts: 2, createdAt: T - 200_000, sentAt: T - 10_000, claimedBy: 'inst-test-01', claimedAt: T - 10_000 })
+    );
+    venue.orderByClientIdMap.set('XRPUSDT:td-11111111111141118111111111111111', new Error('venue down'));
+    const follower = new DemoFollower(config, deps);
+    await follower.tick(T);
+    expect(store.state.haltReason).toBe('unresolved_order');
+  });
+
+  it('67. An exit fill without a price is confirmed by a query in the same tick', async () => {
+    seedHeldEntry();
+    addPaperExit(T + 100_000);
+    venue.marketOrderQueue.push(venueOrder({ avgPrice: 0 }));
+    venue.orderByClientIdMap.set(`XRPUSDT:${EXIT_CLIENT_ID}`, venueOrder({ avgPrice: 0.5125 }));
+    const follower = new DemoFollower(config, deps);
+    await follower.tick(T + 101_000);
+    const row = store.demoOrders.get(EXIT_ID)!;
+    expect(row.status).toBe('filled');
+    expect(row.avgPrice).toBe(0.5125);
+    expect(venueCalls(venue, 'orderByClientId')).toBe(1);
+    expect(venueCalls(venue, 'marketOrder')).toBe(1);
+  });
+
+  it('68. "No such order" about an order the venue once gave an id to is not believed: nothing is sent again', async () => {
+    seedHeldEntry();
+    addPaperExit(T + 100_000);
+    // The send was answered FILLED with order id 777 and no price, the confirm failed: unknown.
+    store.demoOrders.set(
+      EXIT_ID,
+      exitRow({ status: 'unknown', attempts: 1, venueOrderId: 777, venueStatus: 'FILLED', sentAt: T + 100_000, createdAt: T + 100_000, claimedAt: T + 100_000 })
+    );
+    venue.orderByClientIdMap.set(`XRPUSDT:${EXIT_CLIENT_ID}`, null);
+    const follower = new DemoFollower(config, deps);
+    await follower.tick(T + 140_000);
+    await follower.tick(T + 200_000);
+    expect(venueCalls(venue, 'marketOrder')).toBe(0);
+    expect(store.demoOrders.get(EXIT_ID)!.status).toBe('unknown');
+    expect(store.state.halted).toBe(false);
+    // It halts for its age instead.
+    await follower.tick(T + 221_000);
+    expect(store.state.haltReason).toBe('unresolved_order');
+    expect(venueCalls(venue, 'marketOrder')).toBe(0);
+
+    // The same for an entry: it is not ended as "not placed".
+    const s = new FakeFollowerStore();
+    const v = new FakeFollowerVenue();
+    s.demoOrders.set(
+      basePaperOrder.orderId,
+      openRow({ status: 'unknown', attempts: 1, venueOrderId: 101, venueStatus: 'FILLED', sentAt: T, claimedBy: 'inst-test-01', claimedAt: T })
+    );
+    await new DemoFollower(config, { ...deps, store: s, venue: v }).tick(T + 40_000);
+    expect(s.demoOrders.get(basePaperOrder.orderId)!.status).toBe('unknown');
+    expect(venueCalls(v, 'marketOrder')).toBe(0);
+  });
+
+  it('69. A query that returns another venue order id than the one the send was answered with halts', async () => {
+    seedHeldEntry();
+    addPaperExit(T + 100_000);
+    store.demoOrders.set(
+      EXIT_ID,
+      exitRow({ status: 'unknown', attempts: 1, venueOrderId: 777, venueStatus: 'FILLED', sentAt: T + 100_000, createdAt: T + 100_000, claimedAt: T + 100_000 })
+    );
+    venue.orderByClientIdMap.set(
+      `XRPUSDT:${EXIT_CLIENT_ID}`,
+      venueOrder({ orderId: 111, status: 'EXPIRED', executedQty: 0, avgPrice: 0 })
+    );
+    const follower = new DemoFollower(config, deps);
+    await follower.tick(T + 102_000);
+    expect(store.state.haltReason).toBe('order_id_conflict');
+    const row = store.demoOrders.get(EXIT_ID)!;
+    expect(row.status).toBe('unknown');
+    expect(row.venueOrderId).toBe(777);
+    expect(venueCalls(venue, 'marketOrder')).toBe(0);
+    expect(storeCalls(store, 'recordDemoResult')).toBe(0);
+  });
+
+  it('70. An entry that waited behind the gate while its paper position closed again is never opened', async () => {
+    venue.openPositionsError = new Error('venue down');
+    store.paperOrders.push({ ...basePaperOrder, createdAt: T + 1_000, closedAt: T + 1_000 });
+    store.paperFills.set(basePaperOrder.orderId, { ...basePaperFill, t: T + 1_000 });
+    addPaperExit(T + 2_000);
+    const follower = new DemoFollower(config, deps);
+    await follower.tick(T + 3_000);
+    // The entry waits (no row), its exit has nothing to close.
+    expect(store.demoOrders.has(basePaperOrder.orderId)).toBe(false);
+    expect(store.demoOrders.get(EXIT_ID)!.reason).toBe('no_demo_position');
+
+    // The venue is back and the entry is still fresh: it is skipped, not sent.
+    venue.openPositionsError = null;
+    await follower.tick(T + 9_000);
+    const row = store.demoOrders.get(basePaperOrder.orderId)!;
+    expect(row.status).toBe('skipped');
+    expect(row.reason).toBe('stale');
+    expect(venueCalls(venue, 'marketOrder')).toBe(0);
+  });
+
+  it('71. The orphan clock starts over with a halt and an unhalt', async () => {
+    seedHeldEntry();
+    store.paperOrders.length = 0;
+    store.paperOpenSymbols = [];
+    const follower = new DemoFollower(config, deps);
+    await follower.tick(T);
+    await follower.tick(T + 300_000);
+    // Halted for 15 minutes by an operator, then unhalted.
+    store.state.halted = true;
+    await follower.tick(T + 360_000);
+    store.state.halted = false;
+    store.state.changedAt = T + 1_260_000;
+    await follower.tick(T + 1_260_000);
+    expect(store.state.halted).toBe(false);
+    await follower.tick(T + 1_260_000 + 540_000);
+    expect(store.state.halted).toBe(false);
+    await follower.tick(T + 1_260_000 + 600_000);
+    expect(store.state.haltReason).toBe('orphan_position');
+  });
+
+  it('71b. Each of the two resets of the orphan clock works alone', async () => {
+    // (a) A halt a tick reads, cleared by hand: changedAt does not move.
+    seedHeldEntry();
+    store.paperOrders.length = 0;
+    store.paperOpenSymbols = [];
+    const follower = new DemoFollower(config, deps);
+    await follower.tick(T);
+    await follower.tick(T + 300_000);
+    store.state.halted = true;
+    await follower.tick(T + 360_000);
+    store.state.halted = false;
+    await follower.tick(T + 900_000);
+    expect(store.state.halted).toBe(false);
+    await follower.tick(T + 900_000 + 600_000);
+    expect(store.state.haltReason).toBe('orphan_position');
+
+    // (b) An unhalt no tick saw the halt of: only changedAt moves.
+    const s = new FakeFollowerStore();
+    const v = new FakeFollowerVenue();
+    seedHeldEntry(s, v);
+    s.paperOrders.length = 0;
+    s.paperOpenSymbols = [];
+    const f = new DemoFollower(config, { ...deps, store: s, venue: v });
+    await f.tick(T);
+    await f.tick(T + 300_000);
+    s.state.changedAt = T + 800_000;
+    await f.tick(T + 900_000);
+    expect(s.state.halted).toBe(false);
+    await f.tick(T + 900_000 + 600_000);
+    expect(s.state.haltReason).toBe('orphan_position');
+  });
+
+  it('72. A reconcile that fails for any reason is not repeated inside the settle time', async () => {
+    // (a) The venue reports a position without a usable quantity: a failed read, nothing is stored.
+    venue.positions = [{ symbol: 'XRPUSDT', positionAmt: Number.NaN, entryPrice: 0, unrealizedProfit: 0 }];
+    const follower = new DemoFollower(config, deps);
+    await expect(follower.tick(T)).resolves.toBeUndefined();
+    expect(storeCalls(store, 'recordDemoReconcile')).toBe(0);
+    expect(allLogs.some((l) => l.event === 'demo_venue_error')).toBe(true);
+    await follower.tick(T + 1_000);
+    expect(venueCalls(venue, 'openPositions')).toBe(1);
+    await follower.tick(T + 5_000);
+    expect(venueCalls(venue, 'openPositions')).toBe(2);
+    expect(store.state.halted).toBe(false);
+
+    // (b) The store refuses the reconcile record: the tick rejects, and the venue is not read
+    // again on the next tick.
+    const s = new FakeFollowerStore();
+    const v = new FakeFollowerVenue();
+    const f = new DemoFollower(config, { ...deps, store: s, venue: v });
+    s.throwOn('recordDemoReconcile');
+    await expect(f.tick(T)).rejects.toThrow('simulated store failure');
+    expect(venueCalls(v, 'openPositions')).toBe(1);
+    await f.tick(T + 1_000);
+    expect(venueCalls(v, 'openPositions')).toBe(1);
+    await f.tick(T + 5_000);
+    expect(venueCalls(v, 'openPositions')).toBe(2);
+    expect(s.state.lastReconcileOk).toBe(true);
+  });
+
+  it('73. Entries wait from the first sight of a mismatch, and go once the recheck is clean', async () => {
+    const follower = new DemoFollower(config, deps);
+    await follower.tick(T);
+    expect(store.state.lastReconcileOk).toBe(true);
+
+    // The minute's reconcile sees a position nobody expects.
+    venue.positions = [{ symbol: 'DOGEUSDT', positionAmt: 50, entryPrice: 0.1, unrealizedProfit: 0 }];
+    await follower.tick(T + 60_000);
+    expect(store.state.lastReconcileOk).toBe(false);
+
+    // A fresh entry arrives before the recheck: it waits.
+    store.paperOrders.push({ ...basePaperOrder, createdAt: T + 61_000, closedAt: T + 61_000 });
+    store.paperFills.set(basePaperOrder.orderId, { ...basePaperFill, t: T + 61_000 });
+    await follower.tick(T + 62_000);
+    expect(store.demoOrders.has(basePaperOrder.orderId)).toBe(false);
+    expect(venueCalls(venue, 'marketOrder')).toBe(0);
+
+    // The venue was only a moment behind: the recheck is clean and the entry goes.
+    venue.positions = [];
+    await follower.tick(T + 65_000);
+    expect(store.state.halted).toBe(false);
+    expect(store.demoOrders.get(basePaperOrder.orderId)!.status).toBe('filled');
   });
 
   it('56. The constructor needs the two new limits and the monotonic clock', () => {

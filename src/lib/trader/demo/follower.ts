@@ -200,6 +200,11 @@ export class DemoFollower {
     this.recheckDueAt = null;
   }
 
+  private resetOrphanClock(): void {
+    this.orphanSince.clear();
+    this.lastOrphanCheckAt = null;
+  }
+
   private async halt(reason: string, now: number, mismatches?: DemoMismatch[]): Promise<boolean> {
     // Set before the write: when the write throws, this tick still stops.
     this.haltCalled = true;
@@ -571,6 +576,12 @@ export class DemoFollower {
       }
 
       if (found !== null) {
+        // The venue answered this row's send with an order id before. Another id under the same
+        // client order id means two orders share it, and neither answer can be trusted.
+        if (row.venueOrderId !== null && found.orderId !== row.venueOrderId) {
+          await this.halt('order_id_conflict', now);
+          return true;
+        }
         const c = classifyVenueOrder(found);
         if (c.status === 'unknown') {
           return false;
@@ -593,6 +604,12 @@ export class DemoFollower {
 
       // The venue does not know the order. This soon it proves nothing: the order may still land.
       if (insideBackoff) {
+        return false;
+      }
+      // It answered the send with an order id, so the order existed. "Unknown" now contradicts
+      // that: nothing is sent again, and the row halts for its age if this goes on.
+      if (row.venueOrderId !== null) {
+        this.deps.log('demo_venue_error', { error: 'the venue no longer knows an order it accepted' });
         return false;
       }
       if (row.role === 'entry' && now - row.paperT > this.config.maxEntryLagMs) {
@@ -712,11 +729,21 @@ export class DemoFollower {
       stepOf: (s) => this.deps.filters().get(s)?.stepSize,
     });
 
+    // A position the venue reported without a usable number is a failed read, not a mismatch.
+    if (r.mismatches.some((m) => !Number.isFinite(m.expected) || !Number.isFinite(m.actual))) {
+      this.lastFailedReconcileAt = now;
+      this.deps.log('demo_venue_error', { error: 'the venue reported a position without a usable quantity' });
+      return false;
+    }
+
+    // Stamped before the write: when the store throws, the next try still waits the settle time.
+    this.lastFailedReconcileAt = now;
     await this.deps.store.recordDemoReconcile({
       now,
       ok: r.ok,
       mismatches: r.mismatches,
     });
+    this.lastFailedReconcileAt = null;
     this.lastReconcileAt = now;
     this.deps.log('demo_reconcile', { ok: r.ok, count: r.mismatches.length });
 
@@ -729,6 +756,8 @@ export class DemoFollower {
 
     if (!halted && this.config.enabled) {
       if (this.recheckDueAt === null) {
+        // Entries wait from the first sight of a mismatch. The recheck opens the gate or halts.
+        this.hasCompletedOkReconcile = false;
         this.recheckDueAt = now + this.config.settleMs;
         return false;
       } else if (now >= this.recheckDueAt) {
@@ -807,6 +836,7 @@ export class DemoFollower {
     // halt itself came and went between two ticks.
     if (this.lastSeenChangedAt !== undefined && state.changedAt !== this.lastSeenChangedAt) {
       this.closeGate();
+      this.resetOrphanClock();
     }
     this.lastSeenChangedAt = state.changedAt;
 
@@ -815,6 +845,8 @@ export class DemoFollower {
       // A halt closes the gate again: after the operator's unhalt no new entry is planned before a
       // fresh reconcile has passed, whatever was seen before or during the halt.
       this.closeGate();
+      // The time spent halted is not time an exit was missing: the count starts over.
+      this.resetOrphanClock();
       return;
     }
 
@@ -898,7 +930,7 @@ export class DemoFollower {
         toMs: now + 1,
       });
 
-      const plan = planDemoOrder({
+      const planned = planDemoOrder({
         order,
         fill,
         entryRow,
@@ -909,6 +941,15 @@ export class DemoFollower {
         heldSymbols: held,
         sendsToday,
       });
+
+      // An entry that waited (behind the gate, or through a restart) while its paper position was
+      // already closed again must not be opened now: no exit would ever follow it.
+      const closedAlready =
+        order.role === 'entry' &&
+        order.positionId !== null &&
+        orders.some((o) => o.role === 'exit' && o.positionId === order.positionId);
+      const plan: typeof planned =
+        closedAlready && planned.action === 'send' ? { action: 'skip', reason: 'stale' } : planned;
 
       const holds =
         order.role === 'exit' &&
