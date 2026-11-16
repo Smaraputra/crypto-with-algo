@@ -3,8 +3,10 @@ import { TraderDemoStateModel } from '@/lib/models/trader-demo-state';
 import { assertId, assertSymbol, normalizeLimit } from '@/lib/trader/store';
 import {
   DEFAULT_DEMO_STATE,
+  DEMO_FLATTEN_RESULTS,
   DEMO_ORDER_STATUSES,
   TRADER_DEMO_STATE_KEY,
+  type DemoFlattenResult,
   type DemoMismatch,
   type DemoOrderStatus,
   type TraderDemoOrderRecord,
@@ -111,6 +113,14 @@ function mapDemoState(doc: TraderDemoState): TraderDemoState {
           actual: m.actual,
         }))
       : [],
+    flattenRequestedAt: doc.flattenRequestedAt ?? null,
+    flattenRequestedBy: doc.flattenRequestedBy ?? null,
+    flattenHandledAt: doc.flattenHandledAt ?? null,
+    flattenResult:
+      typeof doc.flattenResult === 'string' &&
+      (DEMO_FLATTEN_RESULTS as readonly string[]).includes(doc.flattenResult)
+        ? (doc.flattenResult as DemoFlattenResult)
+        : null,
   };
 }
 
@@ -539,6 +549,10 @@ export async function demoHeartbeat(q: {
       lastReconcileAt: DEFAULT_DEMO_STATE.lastReconcileAt,
       lastReconcileOk: DEFAULT_DEMO_STATE.lastReconcileOk,
       lastMismatches: DEFAULT_DEMO_STATE.lastMismatches,
+      flattenRequestedAt: null,
+      flattenRequestedBy: null,
+      flattenHandledAt: null,
+      flattenResult: null,
     },
   };
 
@@ -591,6 +605,10 @@ export async function haltDemo(q: {
     enabled: DEFAULT_DEMO_STATE.enabled,
     lastReconcileAt: DEFAULT_DEMO_STATE.lastReconcileAt,
     lastReconcileOk: DEFAULT_DEMO_STATE.lastReconcileOk,
+    flattenRequestedAt: null,
+    flattenRequestedBy: null,
+    flattenHandledAt: null,
+    flattenResult: null,
   };
   if (q.mismatches === undefined) {
     $setOnInsert.lastMismatches = [];
@@ -692,6 +710,10 @@ export async function recordDemoReconcile(q: {
       heartbeatAt: DEFAULT_DEMO_STATE.heartbeatAt,
       instanceId: DEFAULT_DEMO_STATE.instanceId,
       enabled: DEFAULT_DEMO_STATE.enabled,
+      flattenRequestedAt: null,
+      flattenRequestedBy: null,
+      flattenHandledAt: null,
+      flattenResult: null,
     },
   };
 
@@ -704,4 +726,93 @@ export async function recordDemoReconcile(q: {
       throw err;
     }
   }
+}
+
+/**
+ * Records an operator's flatten request on every state row: `flattenRequestedAt = now`,
+ * `flattenRequestedBy = caller`, `flattenHandledAt = null`, `flattenResult = null`. A request made
+ * while an earlier one is pending replaces it. When no state row exists one is created (not halted,
+ * with the defaults). Never touches `halted`, `haltReason`, `haltedAt`, `changedBy` or `changedAt`.
+ * Returns the new state.
+ */
+export async function requestDemoFlatten(q: { caller: string; now: number }): Promise<TraderDemoState> {
+  assertReasonOrCaller('caller', q?.caller);
+  assertFiniteNumber('now', q?.now);
+
+  const update = {
+    $set: {
+      flattenRequestedAt: q.now,
+      flattenRequestedBy: q.caller,
+      flattenHandledAt: null,
+      flattenResult: null,
+    },
+  };
+
+  const res = await TraderDemoStateModel.updateMany({ key: TRADER_DEMO_STATE_KEY }, update);
+  if (res.matchedCount === 0) {
+    const $setOnInsert = {
+      key: TRADER_DEMO_STATE_KEY,
+      halted: DEFAULT_DEMO_STATE.halted,
+      haltReason: DEFAULT_DEMO_STATE.haltReason,
+      haltedAt: DEFAULT_DEMO_STATE.haltedAt,
+      changedBy: DEFAULT_DEMO_STATE.changedBy,
+      changedAt: DEFAULT_DEMO_STATE.changedAt,
+      heartbeatAt: DEFAULT_DEMO_STATE.heartbeatAt,
+      instanceId: DEFAULT_DEMO_STATE.instanceId,
+      enabled: DEFAULT_DEMO_STATE.enabled,
+      lastReconcileAt: DEFAULT_DEMO_STATE.lastReconcileAt,
+      lastReconcileOk: DEFAULT_DEMO_STATE.lastReconcileOk,
+      lastMismatches: DEFAULT_DEMO_STATE.lastMismatches,
+      flattenRequestedAt: q.now,
+      flattenRequestedBy: q.caller,
+      flattenHandledAt: null,
+      flattenResult: null,
+    };
+    try {
+      await TraderDemoStateModel.updateOne(
+        { key: TRADER_DEMO_STATE_KEY },
+        { $setOnInsert },
+        { upsert: true }
+      );
+    } catch (err) {
+      if (isDuplicateKeyError(err)) {
+        await TraderDemoStateModel.updateMany({ key: TRADER_DEMO_STATE_KEY }, update);
+      } else {
+        throw err;
+      }
+    }
+  }
+
+  return getDemoState();
+}
+
+/**
+ * Marks the pending flatten request as handled: `flattenHandledAt = now`, `flattenResult = result`,
+ * on every state row that has a request and no handled time at or after it. True when a row matched.
+ * Never touches any other field.
+ */
+export async function markDemoFlattenHandled(q: { now: number; result: DemoFlattenResult }): Promise<boolean> {
+  assertFiniteNumber('now', q?.now);
+  if (!DEMO_FLATTEN_RESULTS.includes(q?.result)) {
+    throw new RangeError(`result must be one of ${DEMO_FLATTEN_RESULTS.join(', ')}`);
+  }
+
+  const filter = {
+    key: TRADER_DEMO_STATE_KEY as typeof TRADER_DEMO_STATE_KEY,
+    flattenRequestedAt: { $ne: null },
+    $or: [
+      { flattenHandledAt: null },
+      { $expr: { $lt: ['$flattenHandledAt', '$flattenRequestedAt'] } },
+    ],
+  };
+
+  const update = {
+    $set: {
+      flattenHandledAt: q.now,
+      flattenResult: q.result,
+    },
+  };
+
+  const res = await TraderDemoStateModel.updateMany(filter, update);
+  return res.matchedCount > 0;
 }

@@ -23,10 +23,14 @@ import {
   haltDemo,
   unhaltDemo,
   recordDemoReconcile,
+  requestDemoFlatten,
+  markDemoFlattenHandled,
 } from './store';
 import {
   DEFAULT_DEMO_STATE,
   DEMO_BOOK,
+  isFlattenPending,
+  type DemoFlattenResult,
   type DemoOrderStatus,
   type TraderDemoOrderRecord,
 } from './types';
@@ -880,5 +884,205 @@ describe('trader demo store db integration', () => {
         patch: { status: 'filled', executedQty: 0.1, avgPrice: 50_000 },
       })
     ).toBe(true);
+  });
+
+  it('25. isFlattenPending: false for default state, true for { flattenRequestedAt: 10, flattenHandledAt: null }, false for { 10, 10 } and { 10, 11 }, true for { 10, 9 }, false for { flattenRequestedAt: null, flattenHandledAt: 5 } and for a requested time of NaN', () => {
+    expect(isFlattenPending(DEFAULT_DEMO_STATE)).toBe(false);
+    expect(isFlattenPending({ flattenRequestedAt: 10, flattenHandledAt: null })).toBe(true);
+    expect(isFlattenPending({ flattenRequestedAt: 10, flattenHandledAt: 10 })).toBe(false);
+    expect(isFlattenPending({ flattenRequestedAt: 10, flattenHandledAt: 11 })).toBe(false);
+    expect(isFlattenPending({ flattenRequestedAt: 10, flattenHandledAt: 9 })).toBe(true);
+    expect(isFlattenPending({ flattenRequestedAt: null, flattenHandledAt: 5 })).toBe(false);
+    expect(isFlattenPending({ flattenRequestedAt: Number.NaN, flattenHandledAt: null })).toBe(false);
+  });
+
+  it('26. getDemoState on an empty database returns the four fields as null. After demoHeartbeat, after haltDemo and after recordDemoReconcile on an empty database (three separate cases) the stored row has the four fields as null', async () => {
+    const emptyState = await getDemoState();
+    expect(emptyState.flattenRequestedAt).toBeNull();
+    expect(emptyState.flattenRequestedBy).toBeNull();
+    expect(emptyState.flattenHandledAt).toBeNull();
+    expect(emptyState.flattenResult).toBeNull();
+
+    // Case 1: after demoHeartbeat on empty db
+    await mongoose.connection.db?.dropDatabase();
+    await ensureDemoIndexes();
+    await demoHeartbeat({ instanceId: 'inst-test-1111', now: 1_000, enabled: true });
+    const s1 = await getDemoState();
+    expect(s1.flattenRequestedAt).toBeNull();
+    expect(s1.flattenRequestedBy).toBeNull();
+    expect(s1.flattenHandledAt).toBeNull();
+    expect(s1.flattenResult).toBeNull();
+
+    // Case 2: after haltDemo on empty db
+    await mongoose.connection.db?.dropDatabase();
+    await ensureDemoIndexes();
+    await haltDemo({ reason: 'test_halt', now: 1_000 });
+    const s2 = await getDemoState();
+    expect(s2.flattenRequestedAt).toBeNull();
+    expect(s2.flattenRequestedBy).toBeNull();
+    expect(s2.flattenHandledAt).toBeNull();
+    expect(s2.flattenResult).toBeNull();
+
+    // Case 3: after recordDemoReconcile on empty db
+    await mongoose.connection.db?.dropDatabase();
+    await ensureDemoIndexes();
+    await recordDemoReconcile({ now: 1_000, ok: true, mismatches: [] });
+    const s3 = await getDemoState();
+    expect(s3.flattenRequestedAt).toBeNull();
+    expect(s3.flattenRequestedBy).toBeNull();
+    expect(s3.flattenHandledAt).toBeNull();
+    expect(s3.flattenResult).toBeNull();
+  });
+
+  it('27. requestDemoFlatten({ caller: "owner", now: 1_000 }) on an empty database: returns a state with flattenRequestedAt 1000, flattenRequestedBy "owner", flattenHandledAt null, flattenResult null, halted false, and exactly one state row exists', async () => {
+    const state = await requestDemoFlatten({ caller: 'owner', now: 1_000 });
+    expect(state.flattenRequestedAt).toBe(1_000);
+    expect(state.flattenRequestedBy).toBe('owner');
+    expect(state.flattenHandledAt).toBeNull();
+    expect(state.flattenResult).toBeNull();
+    expect(state.halted).toBe(false);
+    expect(await TraderDemoStateModel.countDocuments()).toBe(1);
+  });
+
+  it('28. requestDemoFlatten on a halted row keeps halted, haltReason, haltedAt, changedBy, changedAt, heartbeatAt, lastReconcileOk exactly as they were', async () => {
+    await haltDemo({ reason: 'position_mismatch', now: 1_000 });
+    await demoHeartbeat({ instanceId: 'inst-test-1111', now: 1_500, enabled: true });
+    await recordDemoReconcile({ now: 1_600, ok: false, mismatches: [] });
+    const before = await getDemoState();
+    expect(before.halted).toBe(true);
+
+    const after = await requestDemoFlatten({ caller: 'operator', now: 2_000 });
+    expect(after.halted).toBe(before.halted);
+    expect(after.haltReason).toBe(before.haltReason);
+    expect(after.haltedAt).toBe(before.haltedAt);
+    expect(after.changedBy).toBe(before.changedBy);
+    expect(after.changedAt).toBe(before.changedAt);
+    expect(after.heartbeatAt).toBe(before.heartbeatAt);
+    expect(after.lastReconcileOk).toBe(before.lastReconcileOk);
+    expect(after.flattenRequestedAt).toBe(2_000);
+    expect(after.flattenRequestedBy).toBe('operator');
+  });
+
+  it('29. markDemoFlattenHandled({ now: 2_000, result: "done" }) after a request: true, the state has flattenHandledAt 2000 and flattenResult "done", isFlattenPending is false. A second call: false, nothing changes. With no request at all: false and no row is created', async () => {
+    // With no request at all on empty db: false and no row is created
+    const noReq = await markDemoFlattenHandled({ now: 1_000, result: 'done' });
+    expect(noReq).toBe(false);
+    expect(await TraderDemoStateModel.countDocuments()).toBe(0);
+
+    // Make a request
+    await requestDemoFlatten({ caller: 'operator', now: 1_500 });
+
+    // markDemoFlattenHandled after a request
+    const first = await markDemoFlattenHandled({ now: 2_000, result: 'done' });
+    expect(first).toBe(true);
+
+    const state = await getDemoState();
+    expect(state.flattenHandledAt).toBe(2_000);
+    expect(state.flattenResult).toBe('done');
+    expect(isFlattenPending(state)).toBe(false);
+
+    // A second call: false, nothing changes
+    const second = await markDemoFlattenHandled({ now: 2_500, result: 'done' });
+    expect(second).toBe(false);
+
+    const stateAfterSecond = await getDemoState();
+    expect(stateAfterSecond.flattenHandledAt).toBe(2_000);
+    expect(stateAfterSecond.flattenResult).toBe('done');
+  });
+
+  it('30. A new request after a handled one is pending again: requestDemoFlatten({ now: 3_000 }) gives flattenHandledAt null and flattenResult null, and markDemoFlattenHandled({ now: 4_000, result: "gave_up" }) is true again', async () => {
+    await requestDemoFlatten({ caller: 'operator', now: 1_000 });
+    await markDemoFlattenHandled({ now: 2_000, result: 'done' });
+
+    const newReqState = await requestDemoFlatten({ caller: 'operator', now: 3_000 });
+    expect(newReqState.flattenRequestedAt).toBe(3_000);
+    expect(newReqState.flattenHandledAt).toBeNull();
+    expect(newReqState.flattenResult).toBeNull();
+    expect(isFlattenPending(newReqState)).toBe(true);
+
+    const markAgain = await markDemoFlattenHandled({ now: 4_000, result: 'gave_up' });
+    expect(markAgain).toBe(true);
+
+    const finalState = await getDemoState();
+    expect(finalState.flattenHandledAt).toBe(4_000);
+    expect(finalState.flattenResult).toBe('gave_up');
+    expect(isFlattenPending(finalState)).toBe(false);
+  });
+
+  it('31. markDemoFlattenHandled with a result outside the list, with now NaN, and requestDemoFlatten with an empty caller, a caller of 65 characters and now Infinity: each a RangeError and nothing is written', async () => {
+    await expect(
+      markDemoFlattenHandled({ now: 1_000, result: 'invalid_result' as DemoFlattenResult })
+    ).rejects.toThrow(RangeError);
+
+    await expect(
+      markDemoFlattenHandled({ now: Number.NaN, result: 'done' })
+    ).rejects.toThrow(RangeError);
+
+    await expect(
+      requestDemoFlatten({ caller: '', now: 1_000 })
+    ).rejects.toThrow(RangeError);
+
+    await expect(
+      requestDemoFlatten({ caller: 'a'.repeat(65), now: 1_000 })
+    ).rejects.toThrow(RangeError);
+
+    await expect(
+      requestDemoFlatten({ caller: 'operator', now: Number.POSITIVE_INFINITY })
+    ).rejects.toThrow(RangeError);
+
+    expect(await TraderDemoStateModel.countDocuments()).toBe(0);
+  });
+
+  it('32. With two state rows and no unique index (drop the indexes of TraderDemoStateModel.collection, insert two raw rows with key: "demo"): requestDemoFlatten writes both rows, markDemoFlattenHandled marks both, and no third row appears', async () => {
+    await TraderDemoStateModel.collection.dropIndexes();
+    await TraderDemoStateModel.collection.insertOne({ key: 'demo', halted: false, heartbeatAt: 500 });
+    await TraderDemoStateModel.collection.insertOne({ key: 'demo', halted: true, haltReason: 'position_mismatch', haltedAt: 700 });
+    expect(await TraderDemoStateModel.collection.countDocuments()).toBe(2);
+
+    const reqState = await requestDemoFlatten({ caller: 'operator', now: 1_000 });
+    expect(reqState.flattenRequestedAt).toBe(1_000);
+    expect(reqState.flattenRequestedBy).toBe('operator');
+
+    let rows = await TraderDemoStateModel.collection.find({ key: 'demo' }).toArray();
+    expect(rows).toHaveLength(2);
+    expect(rows.every((r) => r.flattenRequestedAt === 1_000 && r.flattenRequestedBy === 'operator')).toBe(true);
+
+    const marked = await markDemoFlattenHandled({ now: 2_000, result: 'done' });
+    expect(marked).toBe(true);
+
+    rows = await TraderDemoStateModel.collection.find({ key: 'demo' }).toArray();
+    expect(rows).toHaveLength(2);
+    expect(rows.every((r) => r.flattenHandledAt === 2_000 && r.flattenResult === 'done')).toBe(true);
+  });
+
+  it('33. unhaltDemo after a halt keeps a pending flatten request as it is (the four fields unchanged)', async () => {
+    await haltDemo({ reason: 'position_mismatch', now: 1_000 });
+    await requestDemoFlatten({ caller: 'operator', now: 1_500 });
+
+    const stateBefore = await getDemoState();
+    expect(stateBefore.halted).toBe(true);
+    expect(stateBefore.flattenRequestedAt).toBe(1_500);
+    expect(stateBefore.flattenRequestedBy).toBe('operator');
+    expect(stateBefore.flattenHandledAt).toBeNull();
+    expect(stateBefore.flattenResult).toBeNull();
+
+    const stateAfter = await unhaltDemo({ caller: 'operator-unhalt', now: 2_000 });
+    expect(stateAfter.halted).toBe(false);
+    expect(stateAfter.changedBy).toBe('operator-unhalt');
+    expect(stateAfter.changedAt).toBe(2_000);
+    expect(stateAfter.flattenRequestedAt).toBe(1_500);
+    expect(stateAfter.flattenRequestedBy).toBe('operator');
+    expect(stateAfter.flattenHandledAt).toBeNull();
+    expect(stateAfter.flattenResult).toBeNull();
+  });
+
+  it('34. markDemoFlattenHandled on a state row that never had a request answers false and writes nothing', async () => {
+    await demoHeartbeat({ instanceId: 'instance-0001', now: 500, enabled: true });
+    expect(await markDemoFlattenHandled({ now: 2_000, result: 'done' })).toBe(false);
+    const state = await getDemoState();
+    expect(state.flattenRequestedAt).toBeNull();
+    expect(state.flattenHandledAt).toBeNull();
+    expect(state.flattenResult).toBeNull();
+    expect(await TraderDemoStateModel.countDocuments()).toBe(1);
   });
 });

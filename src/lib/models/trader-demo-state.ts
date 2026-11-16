@@ -1,6 +1,7 @@
 import mongoose, { Schema, type Document } from 'mongoose';
 import {
   DEFAULT_DEMO_STATE,
+  DEMO_FLATTEN_RESULTS,
   TRADER_DEMO_STATE_KEY,
   type DemoMismatch,
   type TraderDemoState,
@@ -69,6 +70,23 @@ const traderDemoStateSchema = new Schema<ITraderDemoState>(
     lastMismatches: {
       type: [mismatchSchema],
       default: () => [],
+    },
+    flattenRequestedAt: {
+      type: Number,
+      default: DEFAULT_DEMO_STATE.flattenRequestedAt,
+    },
+    flattenRequestedBy: {
+      type: String,
+      default: DEFAULT_DEMO_STATE.flattenRequestedBy,
+    },
+    flattenHandledAt: {
+      type: Number,
+      default: DEFAULT_DEMO_STATE.flattenHandledAt,
+    },
+    flattenResult: {
+      type: String,
+      enum: [...DEMO_FLATTEN_RESULTS, null],
+      default: DEFAULT_DEMO_STATE.flattenResult,
     },
   },
   { timestamps: false, minimize: false }
