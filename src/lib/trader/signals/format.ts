@@ -1,0 +1,337 @@
+import type {
+  SignalLevelKey,
+  SignalTouches,
+  TraderSignalRecord,
+} from './types';
+import { SIGNAL_STATUS_LINE } from './types';
+import { formatSignalPrice } from './levels';
+import { pairLabel } from './plan';
+import type { SignalRecord } from './record';
+
+function pad2(n: number): string {
+  return String(n).padStart(2, '0');
+}
+
+function formatUtc(ms: number): string {
+  const d = new Date(ms);
+  const yyyy = d.getUTCFullYear();
+  const mm = pad2(d.getUTCMonth() + 1);
+  const dd = pad2(d.getUTCDate());
+  const hh = pad2(d.getUTCHours());
+  const min = pad2(d.getUTCMinutes());
+  return `${yyyy}-${mm}-${dd} ${hh}:${min} UTC`;
+}
+
+function formatUtcTime(ms: number): string {
+  const d = new Date(ms);
+  const hh = pad2(d.getUTCHours());
+  const min = pad2(d.getUTCMinutes());
+  return `${hh}:${min}`;
+}
+
+/** A signed figure. A value that rounds to zero carries no sign. */
+function signed(value: number, digits: number): string {
+  const text = value.toFixed(digits);
+  if (Number(text) === 0) {
+    return (0).toFixed(digits);
+  }
+  return value > 0 ? `+${text}` : text;
+}
+
+function formatPct(fraction: number): string {
+  return `${signed(fraction * 100, 2)}%`;
+}
+
+function formatSignedUsdt(amount: number): string {
+  return `${signed(amount, 2)} USDT`;
+}
+
+export function formatSignalMessage(input: {
+  signal: Pick<
+    TraderSignalRecord,
+    'symbol' | 'side' | 'entryPrice' | 'entryT' | 'timeStopAt' | 'levels' | 'reasons' | 'postable'
+  >;
+  /** Minutes since the entry, used only when postable is 'late'. */
+  lateMinutes: number;
+  maxChars: number;
+}): string {
+  const { signal, lateMinutes, maxChars } = input;
+  const direction = signal.side === 'long' ? 'Long' : 'Short';
+
+  function buildWithReasons(lines: string[]): string {
+    const parts: string[] = [];
+    if (signal.postable === 'late') {
+      parts.push(`LATE: entry was ${lateMinutes} min ago`);
+      parts.push('');
+    }
+    parts.push('SIGNAL');
+    parts.push('');
+    parts.push(`PAIR: ${pairLabel(signal.symbol)}`);
+    parts.push(`DIRECTION: ${direction}`);
+    parts.push(`Entry Price: ${formatSignalPrice(signal.symbol, signal.entryPrice)}`);
+
+    if (signal.levels !== null) {
+      parts.push(
+        `TP1: ${formatSignalPrice(signal.symbol, signal.levels.tp1)} (+${(signal.levels.tp1Pct * 100).toFixed(2)}%)`
+      );
+      parts.push(
+        `TP2: ${formatSignalPrice(signal.symbol, signal.levels.tp2)} (+${(signal.levels.tp2Pct * 100).toFixed(2)}%)`
+      );
+      parts.push(
+        `SL1: ${formatSignalPrice(signal.symbol, signal.levels.sl1)} (-${(signal.levels.sl1Pct * 100).toFixed(2)}%)`
+      );
+      const floorSuffix = signal.levels.flooredOrCapped ? ' (floor)' : '';
+      parts.push(
+        `SL2: ${formatSignalPrice(signal.symbol, signal.levels.sl2)} (-${(signal.levels.sl2Pct * 100).toFixed(2)}%)${floorSuffix}`
+      );
+    } else {
+      parts.push('Levels: unavailable (the bars could not be read)');
+    }
+
+    parts.push('');
+    parts.push('Reason');
+    for (const r of lines) {
+      parts.push(`- ${r}`);
+    }
+
+    parts.push('');
+    if (signal.timeStopAt !== null) {
+      parts.push(`Time stop: ${formatUtc(signal.timeStopAt)} (the paper trade exits here)`);
+    } else {
+      parts.push('Time stop: not set');
+    }
+    parts.push(SIGNAL_STATUS_LINE);
+
+    return parts.join('\n');
+  }
+
+  const initialReasons =
+    signal.reasons?.lines && signal.reasons.lines.length > 0
+      ? [...signal.reasons.lines]
+      : ['(no reason recorded)'];
+
+  const currentReasons = [...initialReasons];
+  let msg = buildWithReasons(currentReasons);
+  if (msg.length <= maxChars) {
+    return msg;
+  }
+
+  while (currentReasons.length > 1) {
+    currentReasons.pop();
+    msg = buildWithReasons(currentReasons);
+    if (msg.length <= maxChars) {
+      return msg;
+    }
+  }
+
+  const firstReason = currentReasons[0];
+  let low = 0;
+  let high = firstReason.length;
+  let bestReason = '';
+  while (low <= high) {
+    const mid = Math.floor((low + high) / 2);
+    const candidateReason = firstReason.slice(0, mid) + '...';
+    const candidateMsg = buildWithReasons([candidateReason]);
+    if (candidateMsg.length <= maxChars) {
+      bestReason = candidateReason;
+      low = mid + 1;
+    } else {
+      high = mid - 1;
+    }
+  }
+
+  return buildWithReasons([bestReason]);
+}
+
+export function formatTouchMessage(input: {
+  signal: Pick<TraderSignalRecord, 'symbol' | 'side' | 'entryPrice' | 'levels'>;
+  newlyTouched: readonly SignalLevelKey[];
+  touches: SignalTouches;
+  /** Close time of the bar that touched. */
+  at: number;
+}): string {
+  const { signal, newlyTouched, touches, at } = input;
+  const lines: string[] = [];
+
+  const direction = signal.side === 'long' ? 'Long' : 'Short';
+  lines.push(`${pairLabel(signal.symbol)} ${direction}, entry ${formatSignalPrice(signal.symbol, signal.entryPrice)}`);
+
+  const stops = newlyTouched.filter((k) => k.startsWith('sl'));
+  const targets = newlyTouched.filter((k) => k.startsWith('tp'));
+  const ordered = [...stops, ...targets];
+
+  for (const key of ordered) {
+    const upper = key.toUpperCase();
+    if (signal.levels !== null) {
+      let price = 0;
+      let pct = '';
+      if (key === 'tp1') {
+        price = signal.levels.tp1;
+        pct = `+${(signal.levels.tp1Pct * 100).toFixed(2)}%`;
+      } else if (key === 'tp2') {
+        price = signal.levels.tp2;
+        pct = `+${(signal.levels.tp2Pct * 100).toFixed(2)}%`;
+      } else if (key === 'sl1') {
+        price = signal.levels.sl1;
+        pct = `-${(signal.levels.sl1Pct * 100).toFixed(2)}%`;
+      } else if (key === 'sl2') {
+        price = signal.levels.sl2;
+        pct = `-${(signal.levels.sl2Pct * 100).toFixed(2)}%`;
+      }
+      lines.push(`${upper} touched: ${formatSignalPrice(signal.symbol, price)} (${pct}) at ${formatUtc(at)}`);
+    }
+  }
+
+  const hasAmbiguous = newlyTouched.some((k) => touches.ambiguous.includes(k));
+  if (hasAmbiguous) {
+    lines.push('A target and a stop were touched inside one minute bar. Their order is not known, the stop is counted first.');
+  }
+
+  const hasTarget = newlyTouched.some((k) => k.startsWith('tp'));
+  const hasStop = newlyTouched.some((k) => k.startsWith('sl'));
+  if (hasTarget && hasStop) {
+    lines.push('Overlay levels. The paper trade has no target and no stop and is still open.');
+  } else if (hasTarget) {
+    lines.push('Overlay level. The paper trade has no target and is still open.');
+  } else {
+    lines.push('Overlay level. The paper trade has no stop and is still open.');
+  }
+
+  return lines.join('\n');
+}
+
+export function formatDemoEntryMessage(input: {
+  signal: Pick<TraderSignalRecord, 'symbol' | 'side' | 'entryPrice'>;
+  demoAvg: number;
+  gapBps: number | null;
+}): string {
+  const { signal, demoAvg, gapBps } = input;
+  const direction = signal.side === 'long' ? 'Long' : 'Short';
+  const gapPart = gapBps !== null ? `gap ${signed(gapBps, 1)} bps` : 'gap n/a';
+
+  return [
+    `${pairLabel(signal.symbol)} ${direction}, entry ${formatSignalPrice(signal.symbol, signal.entryPrice)}`,
+    `Demo venue fill: ${formatSignalPrice(signal.symbol, demoAvg)} (paper ${formatSignalPrice(signal.symbol, signal.entryPrice)}, ${gapPart})`,
+  ].join('\n');
+}
+
+export function formatCloseMessage(input: {
+  signal: Pick<TraderSignalRecord, 'symbol' | 'side' | 'entryPrice' | 'levels' | 'touches' | 'closed' | 'demo'>;
+  record: SignalRecord;
+}): string {
+  const { signal, record } = input;
+  const lines: string[] = [];
+
+  const direction = signal.side === 'long' ? 'Long' : 'Short';
+  lines.push(`${pairLabel(signal.symbol)} ${direction}, entry ${formatSignalPrice(signal.symbol, signal.entryPrice)}`);
+
+  const exitPrice = signal.closed?.exitPrice ?? 0;
+  const exitT = signal.closed?.exitT ?? 0;
+  const exitReason = signal.closed?.exitReason || 'no reason recorded';
+  lines.push(`CLOSED at ${formatSignalPrice(signal.symbol, exitPrice)} on ${formatUtc(exitT)} (${exitReason})`);
+
+  const grossPct = signal.closed?.grossPct ?? 0;
+  const realisedPnl = signal.closed?.realisedPnl ?? 0;
+  lines.push(`Paper result: ${formatPct(grossPct)} before costs, ${formatSignedUsdt(realisedPnl)} after fees and funding`);
+
+  if (signal.demo.exitAvg !== null && Number.isFinite(signal.demo.exitAvg) && signal.demo.exitAvg > 0) {
+    lines.push(`Demo venue exit: ${formatSignalPrice(signal.symbol, signal.demo.exitAvg)}`);
+  }
+
+  const touchedList: Array<{ key: SignalLevelKey; time: number; label: string }> = [];
+  const t = signal.touches;
+  if (t.tp1T !== null) touchedList.push({ key: 'tp1', time: t.tp1T, label: 'TP1' });
+  if (t.tp2T !== null) touchedList.push({ key: 'tp2', time: t.tp2T, label: 'TP2' });
+  if (t.sl1T !== null) touchedList.push({ key: 'sl1', time: t.sl1T, label: 'SL1' });
+  if (t.sl2T !== null) touchedList.push({ key: 'sl2', time: t.sl2T, label: 'SL2' });
+
+  if (touchedList.length === 0) {
+    lines.push('Levels touched: none');
+  } else {
+    const keyOrder: Record<SignalLevelKey, number> = { sl1: 0, sl2: 1, tp1: 2, tp2: 3 };
+    touchedList.sort((a, b) => {
+      if (a.time !== b.time) return a.time - b.time;
+      return keyOrder[a.key] - keyOrder[b.key];
+    });
+
+    const formattedTouched = touchedList.map((item) => {
+      const isAmbiguous = t.ambiguous.includes(item.key);
+      const unknownSuffix = isAmbiguous ? ' (order unknown)' : '';
+      return `${item.label} ${formatUtcTime(item.time)}${unknownSuffix}`;
+    });
+
+    lines.push(`Levels touched: ${formattedTouched.join(', ')}`);
+  }
+
+  const meanText = record.meanGrossPct !== null ? formatPct(record.meanGrossPct) : 'n/a';
+  lines.push(
+    `Record: ${record.closed} closed. First touch TP1 ${record.firstTarget}, SL1 ${record.firstStop}, neither ${record.firstNeither}. Touched TP1 ${record.touched.tp1}, TP2 ${record.touched.tp2}, SL1 ${record.touched.sl1}, SL2 ${record.touched.sl2}. Mean paper result ${meanText} before costs.`
+  );
+  lines.push('Descriptive record. It validates nothing, and a touch count is not a result.');
+
+  return lines.join('\n');
+}
+
+export function formatLegendMessage(): string {
+  return [
+    'LEGEND',
+    '',
+    "Every SIGNAL is an entry the paper trader's control rule just made: the v8 score of the closed 4h bar on the perpetual was above +28 (Long) or below -28 (Short).",
+    'Entry Price is the paper fill.',
+    "u is the coin's median 4h true range over the last 1000 bars.",
+    'SL1 = 1u (tight stop), SL2 = 2u (hard stop), TP1 = 2u, TP2 = 4u.',
+    'The four levels are an overlay. The paper trade and the demo venue trade have no target and no stop. They exit at the time stop, about 16 hours after the entry.',
+    'Replies under a signal report each level touched and how the paper trade closed.',
+    'No rule here is validated. This channel is a record, not advice.',
+  ].join('\n');
+}
+
+export function formatTestMessage(nowMs: number): string {
+  const sampleSignal: Pick<
+    TraderSignalRecord,
+    'symbol' | 'side' | 'entryPrice' | 'entryT' | 'timeStopAt' | 'levels' | 'reasons' | 'postable'
+  > = {
+    symbol: 'XRPUSDT',
+    side: 'long',
+    entryPrice: 0.9712,
+    entryT: nowMs,
+    timeStopAt: nowMs + 16 * 3_600_000,
+    levels: {
+      unitPct: 0.01,
+      sl1Pct: 0.01,
+      sl2Pct: 0.02,
+      tp1Pct: 0.02,
+      tp2Pct: 0.04,
+      flooredOrCapped: false,
+      bars: 1001,
+      tick: 0.0001,
+      tp1: 0.9906,
+      tp2: 1.01,
+      sl1: 0.9615,
+      sl2: 0.9518,
+    },
+    reasons: {
+      lines: [
+        'v8 composite on perp 4h bars 31.20 above +28',
+        'Trend +44.0: Price above SMA50 & SMA200, golden cross',
+      ],
+      source: 'recomputed',
+      parityOk: true,
+      dScore: 0,
+    },
+    postable: 'normal',
+  };
+
+  const signalText = formatSignalMessage({
+    signal: sampleSignal,
+    lateMinutes: 0,
+    maxChars: 4096,
+  });
+
+  return [
+    'TEST, NOT A SIGNAL',
+    `Sent by an operator at ${formatUtc(nowMs)} to check the channel.`,
+    '',
+    signalText,
+  ].join('\n');
+}
