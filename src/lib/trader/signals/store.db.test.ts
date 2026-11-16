@@ -726,6 +726,35 @@ describe('trader signals store db integration', () => {
     expect(await TraderSignalStateModel.countDocuments()).toBe(0);
   });
 
+  it('21b. claimSignalPost with expectedAttempts claims only a row with that count of claims, and refuses a count that is not a whole number', async () => {
+    const now = 5_000;
+    await insertSignalPost(post({ postKey: 'pk-cas', status: 'unknown', attempts: 1, notBefore: now }));
+    expect(await claimSignalPost({ postKey: 'pk-cas', owner: 'owner-12345678', now, expectedAttempts: 0 })).toBeNull();
+    const untouched = await getSignalPost('pk-cas');
+    expect(untouched?.status).toBe('unknown');
+    expect(untouched?.attempts).toBe(1);
+    expect(untouched?.claimedBy).toBeNull();
+
+    const claimed = await claimSignalPost({ postKey: 'pk-cas', owner: 'owner-12345678', now, expectedAttempts: 1 });
+    expect(claimed?.status).toBe('sending');
+    expect(claimed?.attempts).toBe(2);
+
+    for (const bad of [-1, 1.5, Number.NaN]) {
+      await expect(
+        claimSignalPost({ postKey: 'pk-cas', owner: 'owner-12345678', now, expectedAttempts: bad })
+      ).rejects.toThrow(RangeError);
+    }
+  });
+
+  it('21c. posts of one instant are listed in the order they were inserted', async () => {
+    const keys = ['pk-order-c', 'pk-order-a', 'pk-order-d', 'pk-order-b'];
+    for (const postKey of keys) {
+      await insertSignalPost(post({ postKey, status: 'pending', notBefore: 1_000, createdAt: 1_000 }));
+    }
+    const due = await listDueSignalPosts({ now: 2_000 });
+    expect(due.map((p) => p.postKey)).toEqual(keys);
+  });
+
   it('22. the state error text is cut to 300 characters, and a good send clears it', async () => {
     await recordSignalError({ error: 'e'.repeat(500), now: 1_000 });
     let state = await getSignalState();
