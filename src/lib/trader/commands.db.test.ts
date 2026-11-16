@@ -5,7 +5,16 @@ import { MongoMemoryServer } from 'mongodb-memory-server';
 import { ensureTraderIndexes, getEngineState, listAudit } from '@/lib/trader/store';
 import { TraderState } from '@/lib/models/trader-state';
 import { scorePerpBars } from '@/lib/trader/perp-score';
+import { TraderDemoStateModel } from '@/lib/models/trader-demo-state';
 import {
+  ensureDemoIndexes,
+  getDemoOrder,
+  getDemoState,
+  insertDemoOrder,
+} from '@/lib/trader/demo/store';
+import type { TraderDemoOrderRecord } from '@/lib/trader/demo/types';
+import {
+  CliOnlyCommandError,
   defaultTraderDeps,
   runTraderCommand,
   type TraderCallVia,
@@ -27,6 +36,7 @@ afterAll(async () => {
 beforeEach(async () => {
   await mongoose.connection.db?.dropDatabase();
   await ensureTraderIndexes();
+  await ensureDemoIndexes();
 });
 
 describe('runTraderCommand and defaultTraderDeps', () => {
@@ -37,8 +47,8 @@ describe('runTraderCommand and defaultTraderDeps', () => {
     scoreBars: scorePerpBars,
   };
 
-  it('1. status with no third argument writes exactly one audit row with kind cli_call', async () => {
-    await runTraderCommand({ command: { name: 'status' }, caller: 'cli-user' }, deps);
+  it('1. status with "cli" writes exactly one audit row with kind cli_call', async () => {
+    await runTraderCommand({ command: { name: 'status' }, caller: 'cli-user' }, deps, 'cli');
 
     const audit = await listAudit();
     expect(audit).toHaveLength(1);
@@ -89,8 +99,27 @@ describe('runTraderCommand and defaultTraderDeps', () => {
     expect(await TraderState.countDocuments()).toBe(0);
   });
 
+  it('4a. unkill reached with via "api" rejects with CliOnlyCommandError before any write, and the CLI can still undo the kill', async () => {
+    await runTraderCommand({ command: { name: 'kill' }, caller: 'owner' }, deps, 'cli');
+    const rowsAfterKill = (await listAudit()).length;
+
+    await expect(
+      runTraderCommand({ command: { name: 'unkill' }, caller: 'remote-admin' }, deps, 'api')
+    ).rejects.toThrow(CliOnlyCommandError);
+
+    expect((await getEngineState()).killed).toBe(true);
+    expect((await getEngineState()).changedBy).toBe('owner');
+    expect((await listAudit()).length).toBe(rowsAfterKill);
+
+    await runTraderCommand({ command: { name: 'unkill' }, caller: 'owner' }, deps, 'cli');
+    expect((await getEngineState()).killed).toBe(false);
+    const unkillRows = await listAudit({ kind: 'unkill' });
+    expect(unkillRows).toHaveLength(1);
+    expect(unkillRows[0].detail).toEqual({ command: 'unkill', args: {}, via: 'cli' });
+  });
+
   it('4b. a control typed in the CLI says via cli on its control row', async () => {
-    await runTraderCommand({ command: { name: 'kill' }, caller: 'owner' }, deps);
+    await runTraderCommand({ command: { name: 'kill' }, caller: 'owner' }, deps, 'cli');
 
     expect(await TraderState.countDocuments()).toBe(1);
     const audit = await listAudit({ kind: 'kill' });
@@ -104,5 +133,493 @@ describe('runTraderCommand and defaultTraderDeps', () => {
     expect(typeof prodDeps.fetchTop).toBe('function');
     expect(typeof prodDeps.scoreBars).toBe('function');
     expect(prodDeps.scoreBars).toBe(scorePerpBars);
+  });
+
+  it('9. demo with "cli" on an empty database returns default state, empty positions/rows, truncated false, 7-day window, one cli_call audit row', async () => {
+    const res = (await runTraderCommand(
+      { command: { name: 'demo' }, caller: 'cli-user' },
+      deps,
+      'cli'
+    )) as {
+      state: { halted: boolean };
+      positions: unknown[];
+      fromMs: number;
+      toMs: number;
+      summary: { rows: number };
+      rows: unknown[];
+      truncated: boolean;
+      note: string;
+    };
+
+    expect(res.state.halted).toBe(false);
+    expect(res.positions).toEqual([]);
+    expect(res.summary.rows).toBe(0);
+    expect(res.rows).toEqual([]);
+    expect(res.truncated).toBe(false);
+    expect(res.toMs).toBe(fixedNow + 1);
+    expect(res.fromMs).toBe(res.toMs - 7 * 86_400_000);
+
+    const audit = await listAudit();
+    expect(audit).toHaveLength(1);
+    expect(audit[0].kind).toBe('cli_call');
+    expect(audit[0].caller).toBe('cli-user');
+    expect(audit[0].detail).toEqual({ command: 'demo', args: {} });
+  });
+
+  it('10. demo over a seeded database: default window leaves old row out, positions over all rows, rows newest first, limit returns subset while summary unchanged', async () => {
+    const rowNewFilled: TraderDemoOrderRecord = {
+      paperOrderId: 'ord-filled-1',
+      paperPositionId: 'pos-1',
+      book: 'control',
+      engineVersion: 1,
+      symbol: 'XRPUSDT',
+      side: 'buy',
+      role: 'entry',
+      clientOrderId: 'td-filled-1',
+      paperQty: 195.3,
+      paperPrice: 0.512,
+      paperT: fixedNow - 1_000,
+      qty: 195.3,
+      reduceOnly: false,
+      status: 'filled',
+      reason: null,
+      venueCode: null,
+      venueOrderId: 101,
+      venueStatus: 'FILLED',
+      executedQty: 195.3,
+      avgPrice: 0.5123,
+      commission: null,
+      venueBid: null,
+      venueAsk: null,
+      attempts: 1,
+      claimedBy: null,
+      claimedAt: null,
+      sentAt: fixedNow - 1_000,
+      venueT: fixedNow - 900,
+      late: false,
+      createdAt: fixedNow - 1_000,
+      updatedAt: fixedNow - 1_000,
+    };
+
+    const rowNewSkipped: TraderDemoOrderRecord = {
+      paperOrderId: 'ord-skipped-1',
+      paperPositionId: 'pos-2',
+      book: 'control',
+      engineVersion: 1,
+      symbol: 'XRPUSDT',
+      side: 'buy',
+      role: 'entry',
+      clientOrderId: 'td-skipped-1',
+      paperQty: 100,
+      paperPrice: 0.512,
+      paperT: fixedNow - 2_000,
+      qty: null,
+      reduceOnly: false,
+      status: 'skipped',
+      reason: 'stale',
+      venueCode: null,
+      venueOrderId: null,
+      venueStatus: null,
+      executedQty: null,
+      avgPrice: null,
+      commission: null,
+      venueBid: null,
+      venueAsk: null,
+      attempts: 0,
+      claimedBy: null,
+      claimedAt: null,
+      sentAt: null,
+      venueT: null,
+      late: false,
+      createdAt: fixedNow - 2_000,
+      updatedAt: fixedNow - 2_000,
+    };
+
+    const eightDaysAgo = fixedNow - 8 * 86_400_000;
+    const rowOldFilled: TraderDemoOrderRecord = {
+      paperOrderId: 'ord-old-1',
+      paperPositionId: 'pos-old',
+      book: 'control',
+      engineVersion: 1,
+      symbol: 'XRPUSDT',
+      side: 'buy',
+      role: 'entry',
+      clientOrderId: 'td-old-1',
+      paperQty: 50,
+      paperPrice: 0.51,
+      paperT: eightDaysAgo,
+      qty: 50,
+      reduceOnly: false,
+      status: 'filled',
+      reason: null,
+      venueCode: null,
+      venueOrderId: 99,
+      venueStatus: 'FILLED',
+      executedQty: 50,
+      avgPrice: 0.5105,
+      commission: null,
+      venueBid: null,
+      venueAsk: null,
+      attempts: 1,
+      claimedBy: null,
+      claimedAt: null,
+      sentAt: eightDaysAgo,
+      venueT: eightDaysAgo + 100,
+      late: false,
+      createdAt: eightDaysAgo,
+      updatedAt: eightDaysAgo,
+    };
+
+    await insertDemoOrder(rowNewFilled);
+    await insertDemoOrder(rowNewSkipped);
+    await insertDemoOrder(rowOldFilled);
+
+    const res = (await runTraderCommand(
+      { command: { name: 'demo', limit: 1 }, caller: 'cli-user' },
+      deps,
+      'cli'
+    )) as {
+      positions: Array<{ symbol: string; qty: number }>;
+      summary: { rows: number; byStatus: { filled: number }; skipReasons: Record<string, number> };
+      rows: TraderDemoOrderRecord[];
+    };
+
+    // Default window leaves old row out
+    expect(res.summary.rows).toBe(2);
+    expect(res.summary.byStatus.filled).toBe(1);
+    expect(res.summary.skipReasons).toEqual({ stale: 1 });
+
+    // Positions hold XRPUSDT with 195.3 plus old row's quantity (50) = 245.3
+    expect(res.positions).toHaveLength(1);
+    expect(res.positions[0].symbol).toBe('XRPUSDT');
+    expect(res.positions[0].qty).toBeCloseTo(245.3, 6);
+
+    // Limit 1 returns 1 row (newest first, which is rowNewFilled)
+    expect(res.rows).toHaveLength(1);
+    expect(res.rows[0].paperOrderId).toBe('ord-filled-1');
+  });
+
+  it('11. demo-halt with "api": changed true, state halted with reason operator, two audit rows. Second demo-halt answers changed false keeping haltedAt', async () => {
+    const res1 = (await runTraderCommand(
+      { command: { name: 'demo-halt' }, caller: 'remote-admin' },
+      deps,
+      'api'
+    )) as { changed: boolean; state: { halted: boolean; haltReason: string; haltedAt: number } };
+
+    expect(res1.changed).toBe(true);
+    expect(res1.state.halted).toBe(true);
+    expect(res1.state.haltReason).toBe('operator');
+    expect(res1.state.haltedAt).toBe(fixedNow);
+
+    const audit = await listAudit();
+    expect(audit).toHaveLength(2);
+    const kinds = audit.map((a) => a.kind);
+    expect(kinds).toContain('api_call');
+    expect(kinds).toContain('demo_halt');
+    const haltRow = audit.find((a) => a.kind === 'demo_halt');
+    expect(haltRow?.detail).toEqual({
+      command: 'demo-halt',
+      args: {},
+      via: 'api',
+    });
+
+    // Move clock slightly for second halt
+    const depsLater: TraderCliDeps = {
+      ...deps,
+      now: () => fixedNow + 5000,
+    };
+
+    const res2 = (await runTraderCommand(
+      { command: { name: 'demo-halt' }, caller: 'remote-admin' },
+      depsLater,
+      'api'
+    )) as { changed: boolean; state: { halted: boolean; haltReason: string; haltedAt: number } };
+
+    expect(res2.changed).toBe(false);
+    expect(res2.state.halted).toBe(true);
+    expect(res2.state.haltReason).toBe('operator');
+    expect(res2.state.haltedAt).toBe(fixedNow);
+  });
+
+  it('12. demo-unhalt with "api" rejects with CliOnlyCommandError before write; with "cli" clears halt, sets changedBy and writes audit', async () => {
+    await runTraderCommand({ command: { name: 'demo-halt' }, caller: 'owner' }, deps, 'cli');
+    const rowsAfterHalt = (await listAudit()).length;
+
+    await expect(
+      runTraderCommand({ command: { name: 'demo-unhalt' }, caller: 'remote-admin' }, deps, 'api')
+    ).rejects.toThrow(CliOnlyCommandError);
+
+    const stateStillHalted = await getDemoState();
+    expect(stateStillHalted.halted).toBe(true);
+    expect((await listAudit()).length).toBe(rowsAfterHalt);
+
+    const resUnhalt = (await runTraderCommand(
+      { command: { name: 'demo-unhalt' }, caller: 'owner' },
+      deps,
+      'cli'
+    )) as { halted: boolean; changedBy: string };
+
+    expect(resUnhalt.halted).toBe(false);
+    expect(resUnhalt.changedBy).toBe('owner');
+
+    const unhaltRows = await listAudit({ kind: 'demo_unhalt' });
+    expect(unhaltRows).toHaveLength(1);
+    expect(unhaltRows[0].detail).toEqual({ command: 'demo-unhalt', args: {}, via: 'cli' });
+  });
+
+  it('13. demo-unhalt gives open rows a fresh count and nothing else', async () => {
+    const pendingRow: TraderDemoOrderRecord = {
+      paperOrderId: 'ord-pending-1',
+      paperPositionId: 'pos-p1',
+      book: 'control',
+      engineVersion: 1,
+      symbol: 'BTCUSDT',
+      side: 'buy',
+      role: 'entry',
+      clientOrderId: 'td-pending-1',
+      paperQty: 1,
+      paperPrice: 50000,
+      paperT: 1,
+      qty: 1,
+      reduceOnly: false,
+      status: 'pending',
+      reason: null,
+      venueCode: null,
+      venueOrderId: null,
+      venueStatus: null,
+      executedQty: null,
+      avgPrice: null,
+      commission: null,
+      venueBid: null,
+      venueAsk: null,
+      attempts: 3,
+      claimedBy: 'instance-0001',
+      claimedAt: 5,
+      sentAt: 5,
+      venueT: null,
+      late: false,
+      createdAt: 1,
+      updatedAt: 5,
+    };
+
+    const filledRow: TraderDemoOrderRecord = {
+      paperOrderId: 'ord-filled-2',
+      paperPositionId: 'pos-f1',
+      book: 'control',
+      engineVersion: 1,
+      symbol: 'BTCUSDT',
+      side: 'buy',
+      role: 'entry',
+      clientOrderId: 'td-filled-2',
+      paperQty: 1,
+      paperPrice: 50000,
+      paperT: 1,
+      qty: 1,
+      reduceOnly: false,
+      status: 'filled',
+      reason: null,
+      venueCode: null,
+      venueOrderId: 10,
+      venueStatus: 'FILLED',
+      executedQty: 1,
+      avgPrice: 50000,
+      commission: null,
+      venueBid: null,
+      venueAsk: null,
+      attempts: 2,
+      claimedBy: null,
+      claimedAt: null,
+      sentAt: 1,
+      venueT: 1,
+      late: false,
+      createdAt: 1,
+      updatedAt: 1,
+    };
+
+    await insertDemoOrder(pendingRow);
+    await insertDemoOrder(filledRow);
+
+    await runTraderCommand({ command: { name: 'demo-halt' }, caller: 'owner' }, deps, 'cli');
+    await runTraderCommand({ command: { name: 'demo-unhalt' }, caller: 'owner' }, deps, 'cli');
+
+    const checkedPending = await getDemoOrder('ord-pending-1');
+    expect(checkedPending?.attempts).toBe(0);
+    expect(checkedPending?.claimedBy).toBe('instance-0001');
+    expect(checkedPending?.claimedAt).toBe(5);
+    expect(checkedPending?.sentAt).toBe(5);
+
+    const checkedFilled = await getDemoOrder('ord-filled-2');
+    expect(checkedFilled?.attempts).toBe(2);
+  });
+
+  it('13b. demo-unhalt (cli) while nothing is halted: state unchanged, pending row keeps attempts, audit holds cli_call and demo_unhalt', async () => {
+    const pendingRow: TraderDemoOrderRecord = {
+      paperOrderId: 'ord-pending-keep',
+      paperPositionId: 'pos-keep',
+      book: 'control',
+      engineVersion: 1,
+      symbol: 'BTCUSDT',
+      side: 'buy',
+      role: 'entry',
+      clientOrderId: 'td-pending-keep',
+      paperQty: 1,
+      paperPrice: 50000,
+      paperT: 1,
+      qty: 1,
+      reduceOnly: false,
+      status: 'pending',
+      reason: null,
+      venueCode: null,
+      venueOrderId: null,
+      venueStatus: null,
+      executedQty: null,
+      avgPrice: null,
+      commission: null,
+      venueBid: null,
+      venueAsk: null,
+      attempts: 3,
+      claimedBy: null,
+      claimedAt: null,
+      sentAt: null,
+      venueT: null,
+      late: false,
+      createdAt: 1,
+      updatedAt: 1,
+    };
+
+    await insertDemoOrder(pendingRow);
+
+    const res = (await runTraderCommand(
+      { command: { name: 'demo-unhalt' }, caller: 'cli-user' },
+      deps,
+      'cli'
+    )) as { halted: boolean; changedBy: string | null };
+
+    expect(res.halted).toBe(false);
+    expect(res.changedBy).toBeNull();
+    // No state row was created on empty database
+    expect(await TraderDemoStateModel.countDocuments()).toBe(0);
+
+    const checked = await getDemoOrder('ord-pending-keep');
+    expect(checked?.attempts).toBe(3);
+
+    const audit = await listAudit();
+    const kinds = audit.map((a) => a.kind);
+    expect(kinds).toContain('cli_call');
+    expect(kinds).toContain('demo_unhalt');
+  });
+
+  it('13c. no demo command sends an index command: on a state collection without its index, two demo-halt calls leave one row and the index list unchanged', async () => {
+    await TraderDemoStateModel.collection.dropIndexes();
+    await TraderDemoStateModel.collection.insertOne({ key: 'placeholder-so-the-collection-exists' });
+    await TraderDemoStateModel.collection.deleteMany({});
+    const before = (await TraderDemoStateModel.collection.indexes()).map((i) => i.name).sort();
+
+    await runTraderCommand({ command: { name: 'demo-halt' }, caller: 'cli-user' }, deps, 'cli');
+    await runTraderCommand({ command: { name: 'demo-halt' }, caller: 'cli-user' }, deps, 'cli');
+    await runTraderCommand({ command: { name: 'demo' }, caller: 'cli-user' }, deps, 'cli');
+    await runTraderCommand({ command: { name: 'demo-unhalt' }, caller: 'cli-user' }, deps, 'cli');
+
+    expect(await TraderDemoStateModel.countDocuments()).toBe(1);
+    expect((await TraderDemoStateModel.collection.indexes()).map((i) => i.name).sort()).toEqual(before);
+    expect(before).toEqual(['_id_']);
+  });
+
+  it('13d. demo-halt still halts when the state collection holds two rows and no unique index (review 2026-11-16)', async () => {
+    await TraderDemoStateModel.collection.dropIndexes();
+    await TraderDemoStateModel.collection.insertOne({ key: 'demo', halted: false, heartbeatAt: 5 });
+    await TraderDemoStateModel.collection.insertOne({ key: 'demo', halted: false, heartbeatAt: 6 });
+
+    for (const via of ['api', 'cli'] as const) {
+      await TraderDemoStateModel.collection.updateMany({}, { $set: { halted: false } });
+      const res = (await runTraderCommand({ command: { name: 'demo-halt' }, caller: 'owner' }, deps, via)) as {
+        changed: boolean;
+        state: { halted: boolean; haltReason: string };
+      };
+      expect(res.changed, via).toBe(true);
+      expect(res.state.halted, via).toBe(true);
+      expect((await getDemoState()).halted, via).toBe(true);
+    }
+    expect(await listAudit({ kind: 'demo_halt' })).toHaveLength(2);
+
+    // And the CLI unhalt clears every row.
+    const after = (await runTraderCommand({ command: { name: 'demo-unhalt' }, caller: 'owner' }, deps, 'cli')) as {
+      halted: boolean;
+    };
+    expect(after.halted).toBe(false);
+    const raw = await TraderDemoStateModel.collection.find({ key: 'demo' }).toArray();
+    expect(raw).toHaveLength(2);
+    expect(raw.every((r) => r.halted === false)).toBe(true);
+  });
+
+  it('13e. demo returns 50 rows by default and says truncated only when the summary read its full 1000 rows', async () => {
+    const base = {
+      paperPositionId: 'pos-x',
+      book: 'control' as const,
+      engineVersion: 1,
+      symbol: 'XRPUSDT',
+      side: 'buy' as const,
+      role: 'entry' as const,
+      paperQty: 10,
+      paperPrice: 0.5,
+      qty: null,
+      reduceOnly: false,
+      status: 'skipped' as const,
+      reason: 'stale',
+      venueCode: null,
+      venueOrderId: null,
+      venueStatus: null,
+      executedQty: null,
+      avgPrice: null,
+      commission: null,
+      venueBid: null,
+      venueAsk: null,
+      attempts: 0,
+      claimedBy: null,
+      claimedAt: null,
+      sentAt: null,
+      venueT: null,
+      late: false,
+    };
+    const docs = (n: number, offset: number) =>
+      Array.from({ length: n }, (_, i) => ({
+        ...base,
+        paperOrderId: `ord-bulk-${offset + i}`,
+        clientOrderId: `td-bulk-${offset + i}`,
+        paperT: fixedNow - 10_000 - (offset + i),
+        createdAt: fixedNow - 10_000 - (offset + i),
+        updatedAt: fixedNow - 10_000 - (offset + i),
+      }));
+    type DemoAnswer = { rows: unknown[]; truncated: boolean; summary: { rows: number } };
+
+    await TraderDemoStateModel.db.collection('traderdemoorders').insertMany(docs(999, 0));
+    const under = (await runTraderCommand({ command: { name: 'demo' }, caller: 'cli-user' }, deps, 'cli')) as DemoAnswer;
+    expect(under.rows).toHaveLength(50);
+    expect(under.summary.rows).toBe(999);
+    expect(under.truncated).toBe(false);
+
+    await TraderDemoStateModel.db.collection('traderdemoorders').insertMany(docs(2, 999));
+    const over = (await runTraderCommand({ command: { name: 'demo' }, caller: 'cli-user' }, deps, 'cli')) as DemoAnswer;
+    expect(over.rows).toHaveLength(50);
+    expect(over.summary.rows).toBe(1000);
+    expect(over.truncated).toBe(true);
+  });
+
+  it('14. No demo command changes the engine state row: after kill then demo-halt, demo-unhalt (cli) and demo, getEngineState().killed is still true and changedBy is still the kills caller', async () => {
+    await runTraderCommand({ command: { name: 'kill' }, caller: 'killer' }, deps, 'cli');
+    expect((await getEngineState()).killed).toBe(true);
+    expect((await getEngineState()).changedBy).toBe('killer');
+
+    await runTraderCommand({ command: { name: 'demo-halt' }, caller: 'halver' }, deps, 'cli');
+    expect((await getEngineState()).killed).toBe(true);
+    expect((await getEngineState()).changedBy).toBe('killer');
+
+    await runTraderCommand({ command: { name: 'demo-unhalt' }, caller: 'unhalver' }, deps, 'cli');
+    expect((await getEngineState()).killed).toBe(true);
+    expect((await getEngineState()).changedBy).toBe('killer');
+
+    await runTraderCommand({ command: { name: 'demo' }, caller: 'reader' }, deps, 'cli');
+    expect((await getEngineState()).killed).toBe(true);
+    expect((await getEngineState()).changedBy).toBe('killer');
   });
 });

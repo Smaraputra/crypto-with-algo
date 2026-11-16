@@ -129,6 +129,13 @@ export const DERIVED_JOBS: readonly DerivedJobSpec[] = [
     derivedFrom:
       'traderstate.heartbeatAt, renewed every minute by the engine that holds the lease (the trader service in docker-compose.server.yml, scripts/ops/trader-engine.ts)',
   },
+  {
+    job: 'trader-demo',
+    schedule: 'continuous, heartbeat every 30 seconds',
+    expectedEverySeconds: MINUTE,
+    derivedFrom:
+      'traderdemostate.heartbeatAt, written by the demo follower (the trader-demo service in docker-compose.server.yml, scripts/ops/trader-demo.ts). Without a demo key the service idles and still writes its heartbeat. While its account check fails it writes none, so this line goes overdue.',
+  },
 ] as const;
 
 /**

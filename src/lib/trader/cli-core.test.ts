@@ -230,6 +230,52 @@ describe('parseTraderArgs', () => {
         caller: DEFAULT_CLI_CALLER,
       });
     });
+
+    it('1. demo with no flag parses to { name: "demo" } with default caller; with flags carries fromMs, toMs, limit, caller', () => {
+      const defaultParsed = parseTraderArgs(['demo'], fixedNow);
+      expect(defaultParsed).toEqual<ParsedCli>({
+        command: { name: 'demo' },
+        caller: DEFAULT_CLI_CALLER,
+      });
+
+      const fullParsed = parseTraderArgs(
+        ['demo', '--from', '2026-11-01', '--to', '2026-11-16', '--limit', '20', '--caller', 'owner'],
+        fixedNow
+      );
+      expect(fullParsed).toEqual<ParsedCli>({
+        command: {
+          name: 'demo',
+          fromMs: Date.UTC(2026, 10, 1),
+          toMs: Date.UTC(2026, 10, 16),
+          limit: 20,
+        },
+        caller: 'owner',
+      });
+    });
+
+    it('2. demo-halt and demo-unhalt parse to { name }, accept --caller, and refuse any other flag', () => {
+      expect(parseTraderArgs(['demo-halt'], fixedNow)).toEqual<ParsedCli>({
+        command: { name: 'demo-halt' },
+        caller: DEFAULT_CLI_CALLER,
+      });
+      expect(parseTraderArgs(['demo-halt', '--caller', 'ops'], fixedNow)).toEqual<ParsedCli>({
+        command: { name: 'demo-halt' },
+        caller: 'ops',
+      });
+      expect(() => parseTraderArgs(['demo-halt', '--limit', '10'], fixedNow)).toThrow(RangeError);
+      expect(() => parseTraderArgs(['demo-halt', 'extra'], fixedNow)).toThrow(RangeError);
+
+      expect(parseTraderArgs(['demo-unhalt'], fixedNow)).toEqual<ParsedCli>({
+        command: { name: 'demo-unhalt' },
+        caller: DEFAULT_CLI_CALLER,
+      });
+      expect(parseTraderArgs(['demo-unhalt', '--caller', 'ops'], fixedNow)).toEqual<ParsedCli>({
+        command: { name: 'demo-unhalt' },
+        caller: 'ops',
+      });
+      expect(() => parseTraderArgs(['demo-unhalt', '--limit', '10'], fixedNow)).toThrow(RangeError);
+      expect(() => parseTraderArgs(['demo-unhalt', 'extra'], fixedNow)).toThrow(RangeError);
+    });
   });
 
   describe('date forms and caller', () => {
@@ -385,12 +431,32 @@ describe('parseTraderArgs', () => {
     it('throws RangeError on caller with a space', () => {
       expect(() => parseTraderArgs(['status', '--caller', 'user 1'], fixedNow)).toThrow(RangeError);
     });
+
+    it('1. demo refusals: limit 0, limit 1001, book flag, positional argument, from later than to', () => {
+      expect(() => parseTraderArgs(['demo', '--limit', '0'], fixedNow)).toThrow(RangeError);
+      expect(() => parseTraderArgs(['demo', '--limit', '1001'], fixedNow)).toThrow(RangeError);
+      expect(() => parseTraderArgs(['demo', '--book', 'control'], fixedNow)).toThrow(RangeError);
+      expect(() => parseTraderArgs(['demo', 'positional'], fixedNow)).toThrow(RangeError);
+      expect(() => parseTraderArgs(['demo', '--from', '2026-11-16', '--to', '2026-11-01'], fixedNow)).toThrow(RangeError);
+    });
+
+    it('3. --caller demo and --caller DEMO throw a RangeError for any command', () => {
+      expect(() => parseTraderArgs(['status', '--caller', 'demo'], fixedNow)).toThrow(RangeError);
+      expect(() => parseTraderArgs(['status', '--caller', 'Demo'], fixedNow)).toThrow(RangeError);
+      expect(() => parseTraderArgs(['status', '--caller', 'DEMO'], fixedNow)).toThrow(RangeError);
+      expect(() => parseTraderArgs(['demo', '--caller', 'demo'], fixedNow)).toThrow(RangeError);
+      expect(() => parseTraderArgs(['demo', '--caller', 'DEMO'], fixedNow)).toThrow(RangeError);
+      expect(() => parseTraderArgs(['demo-halt', '--caller', 'demo'], fixedNow)).toThrow(RangeError);
+      expect(() => parseTraderArgs(['demo-halt', '--caller', 'DEMO'], fixedNow)).toThrow(RangeError);
+      expect(() => parseTraderArgs(['demo-unhalt', '--caller', 'demo'], fixedNow)).toThrow(RangeError);
+      expect(() => parseTraderArgs(['demo-unhalt', '--caller', 'DEMO'], fixedNow)).toThrow(RangeError);
+    });
   });
 
   describe('TRADER_USAGE', () => {
     it('lists every command with its flags, one line each', () => {
       const lines = TRADER_USAGE.trim().split('\n');
-      expect(lines).toHaveLength(17);
+      expect(lines).toHaveLength(20);
       for (const line of lines) {
         expect(line.startsWith('trader.ts ')).toBe(true);
       }

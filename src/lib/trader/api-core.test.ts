@@ -25,6 +25,7 @@ describe('api-core', () => {
       audit: '',
       changes: '',
       evaluate: 'symbol=BTCUSDT',
+      demo: '',
     };
 
     for (const name of READ_COMMANDS) {
@@ -37,6 +38,27 @@ describe('api-core', () => {
       const q = new URLSearchParams('');
       const cmd = parseApiCommand(name, 'POST', q, fixedNow);
       expect(cmd).toEqual({ name });
+    }
+  });
+
+  it('4. CONTROL_COMMAND_NAMES equals pause, resume, kill, flatten, demo-halt and READ_COMMANDS includes demo; unkill is CLI only', () => {
+    expect([...CONTROL_COMMAND_NAMES]).toEqual(['pause', 'resume', 'kill', 'flatten', 'demo-halt']);
+    expect((READ_COMMANDS as readonly string[]).includes('demo')).toBe(true);
+    expect((READ_COMMANDS as readonly string[]).includes('unkill')).toBe(false);
+    for (const method of ['POST', 'GET'] as const) {
+      for (const query of ['', 'caller=owner']) {
+        try {
+          parseApiCommand('unkill', method, new URLSearchParams(query), fixedNow);
+          expect.unreachable('Expected unkill to throw 404');
+        } catch (err) {
+          expect(err).toBeInstanceOf(ApiCommandError);
+          const apiErr = err as ApiCommandError;
+          expect(apiErr.status).toBe(404);
+          expect(apiErr.message).toBe('Unknown command');
+          expect(apiErr.issues).toEqual([]);
+          expect(apiErr.allow).toBeNull();
+        }
+      }
     }
   });
 
@@ -114,6 +136,88 @@ describe('api-core', () => {
     expect(evalApi).toEqual(evalCli);
   });
 
+  it('5. GET demo parity with cli-core, empty query, POST 405, and unknown parameter', () => {
+    const demoCli = parseTraderArgs(
+      ['demo', '--from', '2026-11-01', '--to', '2026-11-16', '--limit', '20'],
+      fixedNow
+    ).command;
+    const demoApi = parseApiCommand(
+      'demo',
+      'GET',
+      new URLSearchParams('from=2026-11-01&to=2026-11-16&limit=20'),
+      fixedNow
+    );
+    expect(demoApi).toEqual(demoCli);
+
+    expect(parseApiCommand('demo', 'GET', new URLSearchParams(''), fixedNow)).toEqual({
+      name: 'demo',
+    });
+
+    try {
+      parseApiCommand('demo', 'POST', new URLSearchParams(''), fixedNow);
+      expect.unreachable('Expected POST demo to throw 405');
+    } catch (err) {
+      expect(err).toBeInstanceOf(ApiCommandError);
+      const apiErr = err as ApiCommandError;
+      expect(apiErr.status).toBe(405);
+      expect(apiErr.allow).toBe('GET');
+    }
+
+    try {
+      parseApiCommand('demo', 'GET', new URLSearchParams('book=control'), fixedNow);
+      expect.unreachable('Expected demo?book=control to throw 400');
+    } catch (err) {
+      expect(err).toBeInstanceOf(ApiCommandError);
+      const apiErr = err as ApiCommandError;
+      expect(apiErr.status).toBe(400);
+      expect(apiErr.issues).toEqual([{ param: '(unknown)', message: 'unknown parameter' }]);
+    }
+  });
+
+  it('6. POST demo-halt returns { name: "demo-halt" }, GET is 405 with allow POST, query is 400', () => {
+    expect(parseApiCommand('demo-halt', 'POST', new URLSearchParams(''), fixedNow)).toEqual({
+      name: 'demo-halt',
+    });
+
+    try {
+      parseApiCommand('demo-halt', 'GET', new URLSearchParams(''), fixedNow);
+      expect.unreachable('Expected GET demo-halt to throw 405');
+    } catch (err) {
+      expect(err).toBeInstanceOf(ApiCommandError);
+      const apiErr = err as ApiCommandError;
+      expect(apiErr.status).toBe(405);
+      expect(apiErr.allow).toBe('POST');
+    }
+
+    try {
+      parseApiCommand('demo-halt', 'POST', new URLSearchParams('x=1'), fixedNow);
+      expect.unreachable('Expected POST demo-halt?x=1 to throw 400');
+    } catch (err) {
+      expect(err).toBeInstanceOf(ApiCommandError);
+      const apiErr = err as ApiCommandError;
+      expect(apiErr.status).toBe(400);
+      expect(apiErr.issues).toEqual([{ param: '(unknown)', message: 'unknown parameter' }]);
+    }
+  });
+
+  it('7. demo-unhalt with POST and with GET, with and without query, is 404 Unknown command with no issues and null allow', () => {
+    for (const method of ['POST', 'GET'] as const) {
+      for (const query of ['', 'caller=owner']) {
+        try {
+          parseApiCommand('demo-unhalt', method, new URLSearchParams(query), fixedNow);
+          expect.unreachable('Expected demo-unhalt to throw 404');
+        } catch (err) {
+          expect(err).toBeInstanceOf(ApiCommandError);
+          const apiErr = err as ApiCommandError;
+          expect(apiErr.status).toBe(404);
+          expect(apiErr.message).toBe('Unknown command');
+          expect(apiErr.issues).toEqual([]);
+          expect(apiErr.allow).toBeNull();
+        }
+      }
+    }
+  });
+
   it('3. 404 on unknown commands: nope, constructor, __proto__, toString, empty string, Status, status/x', () => {
     const invalidNames = ['nope', 'constructor', '__proto__', 'toString', '', 'Status', 'status/x'];
     for (const name of invalidNames) {
@@ -130,7 +234,7 @@ describe('api-core', () => {
     }
   });
 
-  it('4. 405 on method mismatch; 404 check wins over method check', () => {
+  it('4b. 405 on method mismatch; 404 check wins over method check', () => {
     // status with POST -> 405 with allow GET
     try {
       parseApiCommand('status', 'POST', new URLSearchParams(), fixedNow);
@@ -167,7 +271,7 @@ describe('api-core', () => {
     }
   });
 
-  it('5. 400 with exact issues for invalid requests', () => {
+  it('5b. 400 with exact issues for invalid requests', () => {
     const cases: Array<{
       name: string;
       method: 'GET' | 'POST';
@@ -292,7 +396,7 @@ describe('api-core', () => {
     }
   });
 
-  it('6. No echo: JSON.stringify of the issues does not contain bad values or unknown param names', () => {
+  it('6b. No echo: JSON.stringify of the issues does not contain bad values or unknown param names', () => {
     const badCases: Array<{
       name: string;
       method: 'GET' | 'POST';
@@ -319,7 +423,7 @@ describe('api-core', () => {
     }
   });
 
-  it('7. Two bad parameters give two issues', () => {
+  it('7b. Two bad parameters give two issues', () => {
     // positions with invalid book and invalid limit
     try {
       parseApiCommand('positions', 'GET', new URLSearchParams('book=bad&limit=9999'), fixedNow);

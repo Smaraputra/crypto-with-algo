@@ -11,6 +11,7 @@ const mocks = vi.hoisted(() => ({
   heartbeatFind: vi.fn(),
   cronRunFindOne: vi.fn(),
   getEngineState: vi.fn(),
+  getDemoState: vi.fn(),
 }));
 
 vi.mock('@/lib/models/job-heartbeat', () => ({
@@ -21,6 +22,9 @@ vi.mock('@/lib/models/cron-run', () => ({
 }));
 vi.mock('@/lib/trader/store', () => ({
   getEngineState: mocks.getEngineState,
+}));
+vi.mock('@/lib/trader/demo/store', () => ({
+  getDemoState: mocks.getDemoState,
 }));
 
 const SECRET = 'test-secret';
@@ -83,6 +87,13 @@ beforeEach(() => {
     flattenRequestedAt: null,
     flattenHandledAt: null,
     lastEvaluatedBarT: null,
+  });
+  mocks.getDemoState.mockResolvedValue({
+    key: 'demo',
+    heartbeatAt: now,
+    instanceId: 'demo-aaaaaaaa',
+    enabled: true,
+    halted: false,
   });
 });
 
@@ -320,5 +331,83 @@ describe('GET /api/health/cron', () => {
 
     expect(res.status).toBe(500);
     expect((await res.json()).error).toBe('Internal server error');
+  });
+
+  it('test 9: reports trader-demo with healthy state when heartbeat is 20 s old, overdue when 10 minutes old, and never_ran when null', async () => {
+    // 20 s old heartbeat: healthy
+    mocks.getDemoState.mockResolvedValue({
+      key: 'demo',
+      heartbeatAt: now - 20 * 1000,
+      instanceId: 'demo-instance-1',
+      enabled: true,
+      halted: false,
+    });
+    const resHealthy = await GET(request());
+    const bodyHealthy = await resHealthy.json();
+    expect(resHealthy.status).toBe(200);
+    const demoJobHealthy = bodyHealthy.jobs.find((j: { job: string }) => j.job === 'trader-demo');
+    expect(demoJobHealthy).toBeDefined();
+    expect(demoJobHealthy.state).toBe('healthy');
+
+    // 10 minutes old heartbeat: overdue
+    mocks.getDemoState.mockResolvedValue({
+      key: 'demo',
+      heartbeatAt: now - 10 * 60 * 1000,
+      instanceId: 'demo-instance-1',
+      enabled: true,
+      halted: false,
+    });
+    const resOverdue = await GET(request());
+    const bodyOverdue = await resOverdue.json();
+    expect(resOverdue.status).toBe(503);
+    const demoJobOverdue = bodyOverdue.jobs.find((j: { job: string }) => j.job === 'trader-demo');
+    expect(demoJobOverdue).toBeDefined();
+    expect(demoJobOverdue.state).toBe('overdue');
+
+    // null heartbeat: never_ran (same state as trader-engine)
+    mocks.getDemoState.mockResolvedValue({
+      key: 'demo',
+      heartbeatAt: null,
+      instanceId: 'demo-instance-1',
+      enabled: false,
+      halted: false,
+    });
+    const resNull = await GET(request());
+    const bodyNull = await resNull.json();
+    expect(resNull.status).toBe(503);
+    const demoJobNull = bodyNull.jobs.find((j: { job: string }) => j.job === 'trader-demo');
+    expect(demoJobNull).toBeDefined();
+    expect(demoJobNull.state).toBe('never_ran');
+  });
+
+  it('test 10: a demo state that cannot be read is never_ran, not healthy (review 2026-11-16)', async () => {
+    mocks.getDemoState.mockRejectedValue(new Error('db down'));
+    const res = await GET(request());
+    const body = await res.json();
+    expect(res.status).toBe(503);
+    expect(body.jobs.find((j: { job: string }) => j.job === 'trader-demo').state).toBe('never_ran');
+  });
+
+  it('test 11: a halted follower with a fresh heartbeat is healthy, and the answer carries three fields of its state and no more', async () => {
+    mocks.getDemoState.mockResolvedValue({
+      key: 'demo',
+      heartbeatAt: now - 5_000,
+      instanceId: 'demo-instance-1',
+      enabled: true,
+      halted: true,
+      haltReason: 'position_mismatch',
+      haltedAt: now - 60_000,
+      changedBy: 'owner',
+      changedAt: now - 120_000,
+      lastReconcileAt: now - 30_000,
+      lastReconcileOk: false,
+      lastMismatches: [{ symbol: 'XRPUSDT', expected: 1, actual: 0 }],
+    });
+    const res = await GET(request());
+    const body = await res.json();
+    expect(res.status).toBe(200);
+    const job = body.jobs.find((j: { job: string }) => j.job === 'trader-demo');
+    expect(job.state).toBe('healthy');
+    expect(job.lastResult).toEqual({ instanceId: 'demo-instance-1', enabled: true, halted: true });
   });
 });

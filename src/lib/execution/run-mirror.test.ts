@@ -96,7 +96,18 @@ class FakeClient extends BinanceDemoClient {
   }
   async marketOrder(args: { symbol: string; side: string; quantity: number; reduceOnly?: boolean }) {
     this.record(`market:${args.side}:${args.quantity}${args.reduceOnly ? ':reduceOnly' : ''}`);
-    return { orderId: 1, status: 'FILLED' };
+    return {
+      orderId: 1,
+      clientOrderId: '',
+      symbol: args.symbol,
+      status: 'FILLED',
+      side: args.side,
+      origQty: args.quantity,
+      executedQty: args.quantity,
+      avgPrice: 0,
+      reduceOnly: args.reduceOnly === true,
+      updateTime: 0,
+    };
   }
   async conditionalOrder(args: { type: string; triggerPrice: number }) {
     this.record(`algo:${args.type}:${args.triggerPrice}`);

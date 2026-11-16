@@ -20,7 +20,8 @@ export type TraderCommand =
   | { name: 'audit'; kind?: string; fromMs?: number; toMs?: number; limit?: number }
   | { name: 'changes' }
   | { name: 'evaluate'; symbol: string }
-  | { name: 'pause' | 'resume' | 'kill' | 'unkill' | 'flatten' };
+  | { name: 'demo'; fromMs?: number; toMs?: number; limit?: number }
+  | { name: 'pause' | 'resume' | 'kill' | 'unkill' | 'flatten' | 'demo-halt' | 'demo-unhalt' };
 
 export interface ParsedCli {
   command: TraderCommand;
@@ -48,6 +49,9 @@ export const TRADER_USAGE = [
   'trader.ts kill [--caller <caller>]',
   'trader.ts unkill [--caller <caller>]',
   'trader.ts flatten [--caller <caller>]',
+  'trader.ts demo [--from <time>] [--to <time>] [--limit <1..1000>] [--caller <caller>]',
+  'trader.ts demo-halt [--caller <caller>]',
+  'trader.ts demo-unhalt [--caller <caller>]',
 ].join('\n');
 
 const COMMAND_NAMES = new Set<string>([
@@ -68,6 +72,9 @@ const COMMAND_NAMES = new Set<string>([
   'kill',
   'unkill',
   'flatten',
+  'demo',
+  'demo-halt',
+  'demo-unhalt',
 ]);
 
 const ALLOWED_FLAGS: Record<string, ReadonlySet<string>> = {
@@ -88,6 +95,9 @@ const ALLOWED_FLAGS: Record<string, ReadonlySet<string>> = {
   kill: new Set(['--caller']),
   unkill: new Set(['--caller']),
   flatten: new Set(['--caller']),
+  demo: new Set(['--caller', '--from', '--to', '--limit']),
+  'demo-halt': new Set(['--caller']),
+  'demo-unhalt': new Set(['--caller']),
 };
 
 const CALLER_REGEX = /^[A-Za-z0-9._:-]{1,64}$/;
@@ -99,7 +109,7 @@ function parseCaller(raw: string): string {
     throw new RangeError(`--caller must match /^[A-Za-z0-9._:-]{1,64}$/, got ${JSON.stringify(raw)}\n\n${TRADER_USAGE}`);
   }
   const lower = raw.toLowerCase();
-  if (lower === 'engine' || lower === 'api') {
+  if (lower === 'engine' || lower === 'api' || lower === 'demo') {
     throw new RangeError(`--caller must not be reserved label ${JSON.stringify(raw)}\n\n${TRADER_USAGE}`);
   }
   return raw;
@@ -397,11 +407,28 @@ export function parseTraderArgs(argv: readonly string[], nowMs: number): ParsedC
       command = { name: 'evaluate', symbol };
       break;
     }
+    case 'demo': {
+      const fromMs = flags.has('--from') ? parseTime('--from', flags.get('--from')!) : undefined;
+      const toMs = flags.has('--to') ? parseTime('--to', flags.get('--to')!) : undefined;
+      if (fromMs !== undefined && toMs !== undefined && toMs <= fromMs) {
+        throw new RangeError(`--to (${toMs}) must be strictly after --from (${fromMs})\n\n${TRADER_USAGE}`);
+      }
+      const limit = flags.has('--limit') ? parseLimit(flags.get('--limit')!) : undefined;
+      command = {
+        name: 'demo',
+        ...(fromMs !== undefined && { fromMs }),
+        ...(toMs !== undefined && { toMs }),
+        ...(limit !== undefined && { limit }),
+      };
+      break;
+    }
     case 'pause':
     case 'resume':
     case 'kill':
     case 'unkill':
-    case 'flatten': {
+    case 'flatten':
+    case 'demo-halt':
+    case 'demo-unhalt': {
       command = { name: commandName };
       break;
     }

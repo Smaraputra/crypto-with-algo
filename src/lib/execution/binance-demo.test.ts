@@ -6,7 +6,9 @@ import {
   BinanceDemoClient,
   DEMO_BASE_URL,
   DemoExecutionError,
+  DemoNetworkError,
   WritesDisabledError,
+  CLIENT_ORDER_ID_PATTERN,
   roundToStep,
   roundToTick,
 } from './binance-demo';
@@ -32,8 +34,12 @@ function stubFetch(body: unknown, init: { ok?: boolean; status?: number } = {}) 
   return { impl: impl as unknown as typeof fetch, calls };
 }
 
-function client(over: Partial<DemoClientOptions> = {}, body: unknown = {}) {
-  const { impl, calls } = stubFetch(body);
+function client(
+  over: Partial<DemoClientOptions> = {},
+  body: unknown = {},
+  init: { ok?: boolean; status?: number } = {}
+) {
+  const { impl, calls } = stubFetch(body, init);
   const c = new BinanceDemoClient({ apiKey: KEY, apiSecret: SECRET, fetchImpl: impl, ...over });
   return { c, calls };
 }
@@ -104,6 +110,7 @@ describe('writes are refused unless explicitly enabled', () => {
     await expect(c.cancelAlgoOrder('BTCUSDT', 1)).rejects.toThrow(WritesDisabledError);
     await expect(c.cancelAllOpenOrders('BTCUSDT')).rejects.toThrow(WritesDisabledError);
     await expect(c.setLeverage('BTCUSDT', 5)).rejects.toThrow(WritesDisabledError);
+    await expect(c.setMarginType('BTCUSDT', 'ISOLATED')).rejects.toThrow(WritesDisabledError);
     expect(calls).toHaveLength(0);
   });
 
@@ -340,5 +347,466 @@ describe('rounding to the venue grid', () => {
     expect(roundToTick(76000.17, 0.1)).toBe(76000.2);
     expect(roundToTick(0.123456, 0.00001)).toBe(0.12346);
     expect(roundToTick(5, 0)).toBe(5);
+  });
+});
+
+describe('timeouts and network errors (Part A)', () => {
+  it('1. timeoutMs of 0, -1, NaN, Infinity: constructor throws RangeError, default client builds', () => {
+    for (const bad of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      expect(() => new BinanceDemoClient({ apiKey: KEY, apiSecret: SECRET, timeoutMs: bad })).toThrow(RangeError);
+    }
+    expect(() => new BinanceDemoClient({ apiKey: KEY, apiSecret: SECRET })).not.toThrow();
+  });
+
+  it('2. fetch that never resolves: timeoutMs 1000 rejects with DemoNetworkError (timedOut true, redacted)', async () => {
+    vi.useFakeTimers();
+    try {
+      const fetchImpl = vi.fn((_url: string | URL | Request, init?: RequestInit) => {
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => {
+            reject(new Error('The operation was aborted'));
+          });
+        });
+      });
+      const c = new BinanceDemoClient({
+        apiKey: KEY,
+        apiSecret: SECRET,
+        timeoutMs: 1000,
+        fetchImpl: fetchImpl as unknown as typeof fetch,
+      });
+      const promise = c.usdtBalance();
+      const errPromise = promise.catch((e) => e);
+      await vi.advanceTimersByTimeAsync(1000);
+      const err = (await errPromise) as DemoNetworkError;
+      expect(err).toBeInstanceOf(DemoNetworkError);
+      expect(err.timedOut).toBe(true);
+      expect(err.message).toContain('timed out');
+      expect(err.message).not.toContain(KEY);
+      expect(err.message).not.toContain(SECRET);
+      expect(err.message).not.toMatch(/signature=[0-9a-f]+/i);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('3. fetch that rejects with TypeError: rejects with DemoNetworkError (timedOut false, redacted)', async () => {
+    const fetchImpl = vi.fn().mockRejectedValue(
+      new TypeError(`fetch failed: https://demo-fapi.binance.com/x?signature=abcdef0123&k=${KEY}`)
+    );
+    const c = new BinanceDemoClient({ apiKey: KEY, apiSecret: SECRET, fetchImpl: fetchImpl as unknown as typeof fetch });
+    const err = (await c.usdtBalance().catch((e) => e)) as DemoNetworkError;
+    expect(err).toBeInstanceOf(DemoNetworkError);
+    expect(err.timedOut).toBe(false);
+    expect(err.message).not.toContain(KEY);
+    expect(err.message).not.toMatch(/signature=[0-9a-f]+/i);
+  });
+
+  it('4. slow but successful fetch: resolves and timer is cleared without unhandled rejection', async () => {
+    vi.useFakeTimers();
+    try {
+      const fetchImpl = vi.fn((_url: string | URL | Request, init?: RequestInit) => {
+        return new Promise<Response>((resolve, reject) => {
+          const timer = setTimeout(() => {
+            resolve({
+              ok: true,
+              status: 200,
+              text: async () => JSON.stringify([{ asset: 'USDT', balance: '100' }]),
+            } as Response);
+          }, 500);
+          init?.signal?.addEventListener('abort', () => {
+            clearTimeout(timer);
+            reject(new Error('aborted'));
+          });
+        });
+      });
+      const c = new BinanceDemoClient({
+        apiKey: KEY,
+        apiSecret: SECRET,
+        timeoutMs: 1000,
+        fetchImpl: fetchImpl as unknown as typeof fetch,
+      });
+      const promise = c.usdtBalance();
+      await vi.advanceTimersByTimeAsync(500);
+      await expect(promise).resolves.toBe(100);
+      await vi.advanceTimersByTimeAsync(2000);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe('order results and new reads (Part B)', () => {
+  it('5. marketOrder with writes on: sends type=MARKET, newOrderRespType=RESULT, newClientOrderId and returns parsed DemoOrderResult', async () => {
+    const { c, calls } = client(
+      { writesEnabled: true },
+      {
+        orderId: 77,
+        clientOrderId: 'td-abc',
+        symbol: 'XRPUSDT',
+        status: 'FILLED',
+        side: 'BUY',
+        origQty: '12.5',
+        executedQty: '12.5',
+        avgPrice: '0.5123',
+        reduceOnly: false,
+        updateTime: 1700000000123,
+      }
+    );
+    const res = await c.marketOrder({
+      symbol: 'XRPUSDT',
+      side: 'BUY',
+      quantity: 12.5,
+      newClientOrderId: 'td-abc',
+    });
+    const q = new URL(calls[0].url).searchParams;
+    expect(q.get('type')).toBe('MARKET');
+    expect(q.get('newOrderRespType')).toBe('RESULT');
+    expect(q.get('newClientOrderId')).toBe('td-abc');
+    expect(res).toEqual({
+      orderId: 77,
+      clientOrderId: 'td-abc',
+      symbol: 'XRPUSDT',
+      status: 'FILLED',
+      side: 'BUY',
+      origQty: 12.5,
+      executedQty: 12.5,
+      avgPrice: 0.5123,
+      reduceOnly: false,
+      updateTime: 1700000000123,
+    });
+  });
+
+  it('6. marketOrder refuses bad quantity or client id without fetch; throws WritesDisabledError when writes off', async () => {
+    const { c: offClient, calls: offCalls } = client({ writesEnabled: false });
+    await expect(offClient.marketOrder({ symbol: 'XRPUSDT', side: 'BUY', quantity: Number.NaN })).rejects.toThrow(
+      WritesDisabledError
+    );
+    expect(offCalls).toHaveLength(0);
+
+    const { c, calls } = client({ writesEnabled: true });
+    for (const badQty of [0, -1, Number.NaN, Number.POSITIVE_INFINITY]) {
+      await expect(c.marketOrder({ symbol: 'XRPUSDT', side: 'BUY', quantity: badQty })).rejects.toThrow(RangeError);
+    }
+    expect(CLIENT_ORDER_ID_PATTERN.test('td-abc')).toBe(true);
+    for (const badId of ['a'.repeat(37), 'has space', 'has#hash']) {
+      expect(CLIENT_ORDER_ID_PATTERN.test(badId)).toBe(false);
+      await expect(
+        c.marketOrder({ symbol: 'XRPUSDT', side: 'BUY', quantity: 1, newClientOrderId: badId })
+      ).rejects.toThrow(RangeError);
+    }
+    expect(calls).toHaveLength(0);
+  });
+
+  it('7. answer without an order id makes marketOrder reject with DemoExecutionError', async () => {
+    const { c } = client({ writesEnabled: true }, { status: 'FILLED' });
+    await expect(c.marketOrder({ symbol: 'XRPUSDT', side: 'BUY', quantity: 1 })).rejects.toThrow(
+      DemoExecutionError
+    );
+  });
+
+  it('8. parseOrder details through orderByClientId: reduceOnly string true reads true, missing fields default to 0', async () => {
+    const { c } = client(
+      {},
+      {
+        orderId: 88,
+        clientOrderId: 'id-88',
+        symbol: 'BTCUSDT',
+        status: 'NEW',
+        side: 'SELL',
+        origQty: '2',
+        reduceOnly: 'true',
+      }
+    );
+    const res = await c.orderByClientId('BTCUSDT', 'id-88');
+    expect(res).toEqual({
+      orderId: 88,
+      clientOrderId: 'id-88',
+      symbol: 'BTCUSDT',
+      status: 'NEW',
+      side: 'SELL',
+      origQty: 2,
+      executedQty: 0,
+      avgPrice: 0,
+      reduceOnly: true,
+      updateTime: 0,
+    });
+  });
+
+  it('9. orderByClientId: calls signed GET /fapi/v1/order, -2013 gives null, -1021 propagates, bad id throws RangeError, works read-only', async () => {
+    const { c, calls } = client({}, { orderId: 99, clientOrderId: 'order-valid', symbol: 'BTCUSDT', status: 'NEW' });
+    const res = await c.orderByClientId('BTCUSDT', 'order-valid');
+    expect(res?.orderId).toBe(99);
+    const url = new URL(calls[0].url);
+    expect(url.pathname).toBe('/fapi/v1/order');
+    expect(url.searchParams.get('symbol')).toBe('BTCUSDT');
+    expect(url.searchParams.get('origClientOrderId')).toBe('order-valid');
+    expect(url.searchParams.get('signature')).not.toBeNull();
+    expect(calls[0].headers['X-MBX-APIKEY']).toBe(KEY);
+
+    const notFound = client({}, { code: -2013, msg: 'Order does not exist.' }, { ok: false, status: 400 });
+    await expect(notFound.c.orderByClientId('BTCUSDT', 'order-valid')).resolves.toBeNull();
+
+    const otherErr = client(
+      {},
+      { code: -1021, msg: 'Timestamp for this request was 1000ms ahead' },
+      { ok: false, status: 400 }
+    );
+    const err = (await otherErr.c.orderByClientId('BTCUSDT', 'order-valid').catch((e) => e)) as DemoExecutionError;
+    expect(err).toBeInstanceOf(DemoExecutionError);
+    expect(err.code).toBe(-1021);
+
+    const { c: noFetchClient, calls: noFetchCalls } = client();
+    await expect(noFetchClient.orderByClientId('BTCUSDT', 'bad client id space')).rejects.toThrow(RangeError);
+    expect(noFetchCalls).toHaveLength(0);
+  });
+
+  it('10. openOrders: symbol parameter optional, returns parsed list, non-array body throws DemoExecutionError', async () => {
+    const { c: c1, calls: calls1 } = client({}, [
+      { orderId: 1, symbol: 'BTCUSDT', status: 'NEW' },
+      { orderId: 2, symbol: 'ETHUSDT', status: 'NEW' },
+    ]);
+    const orders1 = await c1.openOrders();
+    expect(orders1).toHaveLength(2);
+    expect(orders1[0].orderId).toBe(1);
+    expect(orders1[1].orderId).toBe(2);
+    const url1 = new URL(calls1[0].url);
+    expect(url1.pathname).toBe('/fapi/v1/openOrders');
+    expect(url1.searchParams.get('symbol')).toBeNull();
+
+    const { c: c2, calls: calls2 } = client({}, [
+      { orderId: 3, symbol: 'BTCUSDT', status: 'NEW' },
+      { orderId: 4, symbol: 'BTCUSDT', status: 'NEW' },
+    ]);
+    const orders2 = await c2.openOrders('BTCUSDT');
+    expect(orders2).toHaveLength(2);
+    const url2 = new URL(calls2[0].url);
+    expect(url2.searchParams.get('symbol')).toBe('BTCUSDT');
+
+    const { c: c3 } = client({}, { error: 'not a list' });
+    await expect(c3.openOrders()).rejects.toThrow(DemoExecutionError);
+  });
+
+  it('11. orderTrades: calls GET /fapi/v1/userTrades with orderId and limit=100, maps numbers', async () => {
+    const { c, calls } = client({}, [
+      {
+        id: '101',
+        orderId: '77',
+        symbol: 'BTCUSDT',
+        side: 'BUY',
+        price: '76010.5',
+        qty: '0.002',
+        realizedPnl: '0',
+        commission: '0.0760105',
+        commissionAsset: 'USDT',
+        time: '1790000000000',
+      },
+    ]);
+    const trades = await c.orderTrades('BTCUSDT', 77);
+    expect(trades[0]).toEqual({
+      id: 101,
+      orderId: 77,
+      symbol: 'BTCUSDT',
+      side: 'BUY',
+      price: 76010.5,
+      qty: 0.002,
+      realizedPnl: 0,
+      commission: 0.0760105,
+      commissionAsset: 'USDT',
+      time: 1790000000000,
+    });
+    const url = new URL(calls[0].url);
+    expect(url.pathname).toBe('/fapi/v1/userTrades');
+    expect(url.searchParams.get('symbol')).toBe('BTCUSDT');
+    expect(url.searchParams.get('orderId')).toBe('77');
+    expect(url.searchParams.get('limit')).toBe('100');
+  });
+
+  it('12. bookTicker: unsigned call, returns bid/ask/time, validates bid/ask positive and bid <= ask', async () => {
+    const { c, calls } = client({}, { bidPrice: '0.5120', askPrice: '0.5121', time: 5 });
+    const quote = await c.bookTicker('XRPUSDT');
+    expect(quote).toEqual({ bid: 0.512, ask: 0.5121, time: 5 });
+    const url = new URL(calls[0].url);
+    expect(url.pathname).toBe('/fapi/v1/ticker/bookTicker');
+    expect(url.searchParams.get('symbol')).toBe('XRPUSDT');
+    expect(url.searchParams.get('signature')).toBeNull();
+    expect(calls[0].headers['X-MBX-APIKEY']).toBeUndefined();
+
+    const { c: cZeroBid } = client({}, { bidPrice: '0', askPrice: '0.5121' });
+    await expect(cZeroBid.bookTicker('XRPUSDT')).rejects.toThrow(DemoExecutionError);
+
+    const { c: cNoAsk } = client({}, { bidPrice: '0.5120' });
+    await expect(cNoAsk.bookTicker('XRPUSDT')).rejects.toThrow(DemoExecutionError);
+
+    const { c: cCrossed } = client({}, { bidPrice: '0.5121', askPrice: '0.5120' });
+    await expect(cCrossed.bookTicker('XRPUSDT')).rejects.toThrow(DemoExecutionError);
+  });
+});
+
+describe('margin type (Part C)', () => {
+  it('13. setMarginType: writes check, POST /fapi/v1/marginType, swallows -4046, propagates -4168', async () => {
+    const { c: offClient, calls: offCalls } = client({ writesEnabled: false });
+    await expect(offClient.setMarginType('BTCUSDT', 'ISOLATED')).rejects.toThrow(WritesDisabledError);
+    expect(offCalls).toHaveLength(0);
+
+    const { c, calls } = client({ writesEnabled: true }, {});
+    await c.setMarginType('BTCUSDT', 'ISOLATED');
+    expect(calls[0].method).toBe('POST');
+    const url = new URL(calls[0].url);
+    expect(url.pathname).toBe('/fapi/v1/marginType');
+    expect(url.searchParams.get('symbol')).toBe('BTCUSDT');
+    expect(url.searchParams.get('marginType')).toBe('ISOLATED');
+
+    const cAlreadySet = client(
+      { writesEnabled: true },
+      { code: -4046, msg: 'No need to change margin type.' },
+      { ok: false, status: 400 }
+    );
+    await expect(cAlreadySet.c.setMarginType('BTCUSDT', 'ISOLATED')).resolves.toBeUndefined();
+
+    const cOtherError = client(
+      { writesEnabled: true },
+      { code: -4168, msg: 'Margin type cannot be modified with open orders' },
+      { ok: false, status: 400 }
+    );
+    const err = (await cOtherError.c.setMarginType('BTCUSDT', 'ISOLATED').catch((e) => e)) as DemoExecutionError;
+    expect(err).toBeInstanceOf(DemoExecutionError);
+    expect(err.code).toBe(-4168);
+  });
+});
+
+describe('answers that must never be read as a known outcome (review 2026-11-16)', () => {
+  it('14. the abort timer is cleared after a success, a network error and a venue error', async () => {
+    vi.useFakeTimers();
+    try {
+      const ok = client({}, [{ asset: 'USDT', balance: '100' }]);
+      await expect(ok.c.usdtBalance()).resolves.toBe(100);
+      expect(vi.getTimerCount()).toBe(0);
+
+      const failing = vi.fn().mockRejectedValue(new TypeError('fetch failed'));
+      const c2 = new BinanceDemoClient({ apiKey: KEY, apiSecret: SECRET, fetchImpl: failing as unknown as typeof fetch });
+      await expect(c2.usdtBalance()).rejects.toBeInstanceOf(DemoNetworkError);
+      expect(vi.getTimerCount()).toBe(0);
+
+      const refused = client({}, { code: -1021, msg: 'x' }, { ok: false, status: 400 });
+      await expect(refused.c.usdtBalance()).rejects.toBeInstanceOf(DemoExecutionError);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('15. every request refuses to follow a redirect', async () => {
+    const seen: RequestInit[] = [];
+    const fetchImpl = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      seen.push(init ?? {});
+      return { ok: true, status: 200, text: async () => '[]' } as Response;
+    });
+    const c = new BinanceDemoClient({ apiKey: KEY, apiSecret: SECRET, fetchImpl: fetchImpl as unknown as typeof fetch });
+    await c.openOrders();
+    expect(seen[0].redirect).toBe('error');
+  });
+
+  it('16. the client order id pattern refuses @, % and the empty string', () => {
+    for (const bad of ['a@b', 'a%b', '', 'a b', 'a'.repeat(37)]) {
+      expect(CLIENT_ORDER_ID_PATTERN.test(bad)).toBe(false);
+    }
+    expect(CLIENT_ORDER_ID_PATTERN.test('td-0123456789abcdef0123456789abcdef')).toBe(true);
+  });
+
+  it('17. a 502 page, a 504 page and an empty 400 are a DemoExecutionError with a null code, never a DemoNetworkError', async () => {
+    for (const [status, body] of [
+      [502, '<html>Bad Gateway</html>'],
+      [504, '<html>Gateway Timeout</html>'],
+      [400, ''],
+    ] as const) {
+      const { c } = client({ writesEnabled: true }, body, { ok: false, status });
+      const err = (await c
+        .marketOrder({ symbol: 'XRPUSDT', side: 'BUY', quantity: 1 })
+        .catch((e) => e)) as DemoExecutionError;
+      expect(err).toBeInstanceOf(DemoExecutionError);
+      expect(err).not.toBeInstanceOf(DemoNetworkError);
+      expect(err.status).toBe(status);
+      expect(err.code).toBeNull();
+    }
+  });
+
+  it('18. a venue code sent as a string is read as a number: "-2013" on a 400 gives null, "-4046" is swallowed', async () => {
+    const notFound = client({}, { code: '-2013', msg: 'Order does not exist.' }, { ok: false, status: 400 });
+    await expect(notFound.c.orderByClientId('BTCUSDT', 'order-valid')).resolves.toBeNull();
+    const same = client({ writesEnabled: true }, { code: '-4046', msg: 'No need' }, { ok: false, status: 400 });
+    await expect(same.c.setMarginType('BTCUSDT', 'ISOLATED')).resolves.toBeUndefined();
+  });
+
+  it('19. orderByClientId gives null for HTTP 400 with -2013 ONLY: every other answer rejects', async () => {
+    const cases: Array<[unknown, { ok?: boolean; status?: number }]> = [
+      // -2013 on another status (an overloaded gateway relaying a code).
+      [{ code: -2013, msg: 'Order does not exist.' }, { ok: false, status: 503 }],
+      [{ code: -2013, msg: 'Order does not exist.' }, { ok: false, status: 404 }],
+      // A 400 that is not readable.
+      ['<html>Bad Request</html>', { ok: false, status: 400 }],
+      ['', { ok: false, status: 400 }],
+      // A 200 that is not an order.
+      ['', { ok: true, status: 200 }],
+      ['null', { ok: true, status: 200 }],
+      [[], { ok: true, status: 200 }],
+      [{ code: -2013, msg: 'Order does not exist.' }, { ok: true, status: 200 }],
+      [{ orderId: null, clientOrderId: 'order-valid', symbol: 'BTCUSDT', status: 'FILLED' }, {}],
+      [{ orderId: '', clientOrderId: 'order-valid', symbol: 'BTCUSDT', status: 'FILLED' }, {}],
+      [{ orderId: 0, clientOrderId: 'order-valid', symbol: 'BTCUSDT', status: 'FILLED' }, {}],
+      [{ orderId: 1.5, clientOrderId: 'order-valid', symbol: 'BTCUSDT', status: 'FILLED' }, {}],
+      // An order without a status word.
+      [{ orderId: 5, clientOrderId: 'order-valid', symbol: 'BTCUSDT' }, {}],
+      [{ orderId: 5, clientOrderId: 'order-valid', symbol: 'BTCUSDT', status: '' }, {}],
+      // Another order than the one asked for.
+      [{ orderId: 5, clientOrderId: 'other', symbol: 'BTCUSDT', status: 'FILLED' }, {}],
+      [{ orderId: 5, clientOrderId: 'order-valid', symbol: 'ETHUSDT', status: 'FILLED' }, {}],
+      [{ orderId: 5, symbol: 'BTCUSDT', status: 'FILLED' }, {}],
+    ];
+    for (const [body, init] of cases) {
+      const { c } = client({}, body, init);
+      const out = await c.orderByClientId('BTCUSDT', 'order-valid').then(
+        (v) => ({ resolved: v }),
+        (e) => ({ rejected: e })
+      );
+      expect(out, JSON.stringify(body)).toHaveProperty('rejected');
+      expect((out as { rejected: unknown }).rejected).toBeInstanceOf(DemoExecutionError);
+    }
+  });
+
+  it('20. marketOrder: an answer that is not an order rejects with a null code, a FILLED answer with avgPrice "0.00" keeps 0', async () => {
+    for (const body of ['null', '', { orderId: 9 }, { orderId: 9, status: '' }, { orderId: 0, status: 'FILLED' }]) {
+      const { c } = client({ writesEnabled: true }, body);
+      const err = (await c
+        .marketOrder({ symbol: 'XRPUSDT', side: 'BUY', quantity: 1 })
+        .catch((e) => e)) as DemoExecutionError;
+      expect(err, JSON.stringify(body)).toBeInstanceOf(DemoExecutionError);
+      expect(err.code).toBeNull();
+    }
+    // The demo venue's real answer to a filled market order (verified 2026-11-16).
+    const { c } = client(
+      { writesEnabled: true },
+      {
+        orderId: 77,
+        clientOrderId: 'td-abc',
+        symbol: 'XRPUSDT',
+        status: 'FILLED',
+        side: 'BUY',
+        origQty: '12.5',
+        executedQty: '12.5',
+        avgPrice: '0.00',
+      }
+    );
+    const res = await c.marketOrder({ symbol: 'XRPUSDT', side: 'BUY', quantity: 12.5, newClientOrderId: 'td-abc' });
+    expect(res.executedQty).toBe(12.5);
+    expect(res.avgPrice).toBe(0);
+  });
+
+  it('21. orderTrades: a body that is not a list, or a fill without a usable commission, rejects', async () => {
+    const notList = client({}, { code: 200, msg: 'x' });
+    await expect(notList.c.orderTrades('BTCUSDT', 77)).rejects.toBeInstanceOf(DemoExecutionError);
+    const noCommission = client({}, [{ id: 1, orderId: 77, symbol: 'BTCUSDT', side: 'BUY', price: '1', qty: '1' }]);
+    await expect(noCommission.c.orderTrades('BTCUSDT', 77)).rejects.toBeInstanceOf(DemoExecutionError);
+    const empty = client({}, []);
+    await expect(empty.c.orderTrades('BTCUSDT', 77)).resolves.toEqual([]);
   });
 });

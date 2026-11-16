@@ -254,6 +254,52 @@ services:
         max-size: "10m"
         max-file: "3"
 
+  # The demo follower of the paper trader. It is handed the demo key by name (app and recorder load
+  # the whole env file and so see it too). Its client can reach no venue but the demo host, and it
+  # sends nothing unless TRADER_DEMO_ENABLED is true. Compose strips quotes and trailing spaces from
+  # an env file value, so "true" in quotes turns it on as well.
+  trader-demo:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: seeder
+    container_name: crypto-trader-demo
+    restart: unless-stopped
+    user: "1000:1000"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m,uid=1000,gid=1000,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    cpus: 1
+    environment:
+      MONGODB_URI: ${MONGODB_URI:?Set MONGODB_URI}
+      BINANCE_DEMO_API_KEY: ${BINANCE_DEMO_API_KEY:-}
+      BINANCE_DEMO_API_SECRET: ${BINANCE_DEMO_API_SECRET:-}
+      TRADER_DEMO_ENABLED: ${TRADER_DEMO_ENABLED:-false}
+      NODE_OPTIONS: --max-old-space-size=256
+      HOME: /tmp
+      TMPDIR: /tmp
+      XDG_CACHE_HOME: /tmp
+    command: ["node_modules/.bin/tsx", "scripts/ops/trader-demo.ts"]
+    init: true
+    # Time for the tick in flight and the passes behind it to finish.
+    stop_grace_period: 30s
+    mem_limit: 384m
+    depends_on:
+      mongodb:
+        condition: service_healthy
+    networks:
+      - crypto-internal
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
 volumes:
   mongodb_data:
   redis_data:

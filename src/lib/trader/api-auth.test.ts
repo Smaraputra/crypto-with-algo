@@ -164,8 +164,8 @@ describe('trader api auth', () => {
     expect(verifyTraderSecret(req)).toBe(true);
   });
 
-  it('callerLabel: a caller cannot claim a reserved label', () => {
-    for (const reserved of ['engine', 'ENGINE', 'Engine', 'api', 'cli', 'CLI']) {
+  it('8. callerLabel: a caller cannot claim a reserved label (header x-trader-caller: demo and Demo gives default caller api)', () => {
+    for (const reserved of ['engine', 'ENGINE', 'Engine', 'api', 'cli', 'CLI', 'demo', 'Demo', 'DEMO']) {
       const req = new NextRequest('http://localhost/api/trader/status', {
         headers: { 'x-trader-caller': reserved },
       });
