@@ -32,6 +32,7 @@ import {
   DemoFollower,
   type FollowerConfig,
   type FollowerStore,
+  type FollowerVenue,
 } from '@/lib/trader/demo/follower';
 import {
   DEMO_BOOK,
@@ -265,10 +266,38 @@ function withTimeout<T>(promise: Promise<T>, ms: number, what: string): Promise<
   });
 }
 
-export async function main(): Promise<number> {
-  const log = makeLogger();
-  const env = readDemoEnv(process.env);
-  log('starting', { enabled: env.enabled, hasKeys: env.hasKeys, tickMs: env.tickMs });
+/** What the service needs from the venue client: the filters, the preflight calls, and whatever the follower uses. */
+export type ServiceVenue = PreflightVenue & FollowerVenue & {
+  venueFilters(): Promise<ReadonlyMap<string, DemoVenueFilter>>;
+};
+
+export interface ServiceDeps {
+  log: (event: string, data?: Record<string, unknown>) => void;
+  connect(): Promise<void>;
+  disconnect(): Promise<void>;
+  ensureIndexes(): Promise<void>;
+  /** Null when no key is configured. */
+  makeClient(options: { writesEnabled: boolean }): ServiceVenue | null;
+  heartbeat(q: { instanceId: string; now: number; enabled: boolean }): Promise<void>;
+  getState(): Promise<{ enabled: boolean | null; halted: boolean; lastReconcileOk: boolean | null }>;
+  makeFollower(
+    config: FollowerConfig,
+    parts: { venue: ServiceVenue; filters: () => ReadonlyMap<string, DemoVenueFilter>; instanceId: string }
+  ): { tick(now: number): Promise<void> };
+  /** Wall clock, epoch ms. */
+  now(): number;
+  /** A clock that never jumps, ms. */
+  monotonicMs(): number;
+  newInstanceId(): string;
+  /** Registers the stop handler (SIGTERM and SIGINT in production). Called once. */
+  onStop(handler: () => void): void;
+}
+
+export const TICK_STUCK_MS = 120_000;
+
+/** The whole life of the service. Resolves with the process exit code. */
+export async function runService(env: DemoEnv, deps: ServiceDeps): Promise<number> {
+  deps.log('starting', { enabled: env.enabled, hasKeys: env.hasKeys, tickMs: env.tickMs });
 
   // Stop signals are handled from here on, also while the start is still waiting for the venue.
   // An object, not a bare variable: the flag is set by the signal handler, and a loop that tests it
@@ -308,53 +337,47 @@ export async function main(): Promise<number> {
   const onSignal = () => {
     if (stop.requested) return;
     stop.requested = true;
-    log('stopping');
+    deps.log('stopping');
     wakeSleep();
     signalStop();
   };
-  process.on('SIGTERM', onSignal);
-  process.on('SIGINT', onSignal);
-
-  // Like the engine: this process sends no index or collection command of its own accord. The
-  // demo collections' indexes are built explicitly below.
-  mongoose.set('autoIndex', false);
-  mongoose.set('autoCreate', false);
+  deps.onStop(onSignal);
 
   try {
-    await connectDB();
+    await deps.connect();
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    log('start-error', { error: msg });
+    deps.log('start-error', { error: msg });
     return 1;
   }
 
   try {
-    await ensureDemoIndexes();
+    await deps.ensureIndexes();
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    log('indexes-failed', { error: msg });
-    await mongoose.disconnect().catch(() => {});
+    deps.log('indexes-failed', { error: msg });
+    await deps.disconnect().catch(() => {});
     return 1;
   }
 
-  const instanceId = randomUUID();
+  const instanceId = deps.newInstanceId();
   const wiring = demoWiring(env);
 
-  const client = env.hasKeys ? BinanceDemoClient.fromEnv(wiring.clientOptions) : null;
+  const client = env.hasKeys ? deps.makeClient(wiring.clientOptions) : null;
   if (!client) {
     // No key: nothing to follow with. The process stays up (an exit would make compose restart it
     // in a loop) and keeps its heartbeat, so the health route reads "running as configured". It
     // touches no venue.
-    log('no-keys');
+    deps.log('no-keys');
     while (!stop.requested) {
       try {
-        await demoStore.demoHeartbeat({ instanceId, now: Date.now(), enabled: false });
+        await deps.heartbeat({ instanceId, now: deps.now(), enabled: false });
       } catch (hbErr) {
-        log('heartbeat-failed', { error: (hbErr instanceof Error ? hbErr.message : String(hbErr)).slice(0, 300) });
+        deps.log('heartbeat-failed', { error: (hbErr instanceof Error ? hbErr.message : String(hbErr)).slice(0, 300) });
       }
       await sleepInterruptible(30_000);
     }
-    await mongoose.disconnect().catch(() => {});
+    await deps.disconnect().catch(() => {});
     return 0;
   }
 
@@ -366,13 +389,13 @@ export async function main(): Promise<number> {
       break;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      log('filters-failed', { error: msg });
+      deps.log('filters-failed', { error: msg });
       await sleepInterruptible(30_000);
     }
   }
 
   if (stop.requested || !currentFilters) {
-    await mongoose.disconnect().catch(() => {});
+    await deps.disconnect().catch(() => {});
     return 0;
   }
 
@@ -382,7 +405,7 @@ export async function main(): Promise<number> {
       currentFilters = await client.venueFilters();
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
-      log('filter-refresh-failed', { error: msg });
+      deps.log('filter-refresh-failed', { error: msg });
     }
   }, 60 * 60 * 1000);
   filterRefreshTimer.unref?.();
@@ -393,7 +416,7 @@ export async function main(): Promise<number> {
     const preflightRes = await runPreflight(client, {
       enabled: wiring.preflightEnabled,
       symbols: SIGNAL_SYMBOLS,
-      log,
+      log: deps.log,
       shouldStop: () => stop.requested,
     });
     if (preflightRes.ok) {
@@ -402,68 +425,81 @@ export async function main(): Promise<number> {
     if (stop.requested) {
       break;
     }
-    log('preflight-failed', { reason: preflightRes.reason, detail: preflightRes.detail.slice(0, 300) });
+    deps.log('preflight-failed', { reason: preflightRes.reason, detail: preflightRes.detail.slice(0, 300) });
     await sleepInterruptible(30_000);
   }
 
   if (stop.requested) {
     if (filterRefreshTimer) clearInterval(filterRefreshTimer);
-    await mongoose.disconnect().catch(() => {});
+    await deps.disconnect().catch(() => {});
     return 0;
   }
 
   // Step 7: build follower
-  let lastTruncatedLogAt = 0;
-  const onTruncated = () => {
-    const now = Date.now();
-    if (now - lastTruncatedLogAt >= 60_000) {
-      lastTruncatedLogAt = now;
-      log('paper-orders-truncated');
-    }
-  };
-
-  const store = buildFollowerStore(onTruncated);
-  const follower = new DemoFollower(wiring.followerConfig, {
+  const follower = deps.makeFollower(wiring.followerConfig, {
     venue: client,
-    store,
     filters: () => currentFilters!,
     instanceId,
-    engineVersion: ENGINE_VERSION,
-    monotonicMs: () => performance.now(),
-    newId: () => randomUUID(),
-    log,
   });
 
   // Step 8: The loop
   let inFlightPromise: Promise<void> | null = null;
   let running = false;
+  let tickStartedMono: number | null = null;
   let lastStatusAt = 0;
   const lastErrorLogByMsg = new Map<string, number>();
 
-  const loopTimer = setInterval(() => {
-    if (stop.requested || running) return;
+  let watchdogTriggered = false;
+  let triggerWatchdog: ((code: number) => void) | null = null;
+  const watchdogPromise = new Promise<number>((resolve) => {
+    triggerWatchdog = resolve;
+  });
+
+  const loopTimer = setInterval(async () => {
+    if (stop.requested || watchdogTriggered) return;
+    if (running) {
+      if (tickStartedMono !== null) {
+        const age = deps.monotonicMs() - tickStartedMono;
+        if (age > TICK_STUCK_MS) {
+          watchdogTriggered = true;
+          deps.log('tick-stuck', { ms: age });
+          clearInterval(loopTimer);
+          if (filterRefreshTimer) clearInterval(filterRefreshTimer);
+          // Compose restarts the container, and the follower's rows make that restart safe
+          // (a row that may be on the venue is asked about before it is sent again).
+          try {
+            await withTimeout(deps.disconnect(), 5_000, 'disconnect');
+          } catch {
+            // A dead database cannot hold the exit
+          }
+          triggerWatchdog!(1);
+        }
+      }
+      return;
+    }
     running = true;
+    tickStartedMono = deps.monotonicMs();
     const p = (async () => {
       try {
         // The follower stamps a send with this time and trusts "the venue has no such order" a
         // fixed time after it, so it is read right here and never before another await.
-        await follower.tick(Date.now());
+        await follower.tick(deps.now());
       } catch (err) {
         const msg = (err instanceof Error ? err.message : String(err)).slice(0, 300);
-        const at = Date.now();
+        const at = deps.now();
         const lastErrAt = lastErrorLogByMsg.get(msg) ?? 0;
         if (at - lastErrAt >= 60_000) {
           if (lastErrorLogByMsg.size >= 100) lastErrorLogByMsg.clear();
           lastErrorLogByMsg.set(msg, at);
-          log('tick-error', { error: msg });
+          deps.log('tick-error', { error: msg });
         }
       }
-      const at = Date.now();
+      const at = deps.now();
       if (at - lastStatusAt >= 5 * 60 * 1000) {
         lastStatusAt = at;
         try {
-          const st = await store.getDemoState();
-          log('status', {
+          const st = await deps.getState();
+          deps.log('status', {
             enabled: st.enabled,
             halted: st.halted,
             lastReconcileOk: st.lastReconcileOk,
@@ -474,25 +510,98 @@ export async function main(): Promise<number> {
       }
     })().finally(() => {
       running = false;
+      tickStartedMono = null;
       inFlightPromise = null;
     });
     inFlightPromise = p;
   }, env.tickMs);
 
-  // Step 9: wait for a stop signal, then one cleanup.
-  await stopRequested;
-  clearInterval(loopTimer);
-  if (filterRefreshTimer) clearInterval(filterRefreshTimer);
-  if (inFlightPromise) {
-    try {
-      await withTimeout(inFlightPromise, 20_000, 'in-flight tick');
-    } catch {
-      // The tick in flight did not finish in time. Its row is claimed with its send time, so the
-      // next start asks the venue before it sends anything again.
+  const normalStopPromise = (async () => {
+    await stopRequested;
+    clearInterval(loopTimer);
+    if (filterRefreshTimer) clearInterval(filterRefreshTimer);
+    if (inFlightPromise) {
+      try {
+        await withTimeout(inFlightPromise, 20_000, 'in-flight tick');
+      } catch {
+        // The tick in flight did not finish in time. Its row is claimed with its send time, so the
+        // next start asks the venue before it sends anything again.
+      }
     }
-  }
-  await mongoose.disconnect().catch(() => {});
-  return 0;
+    await deps.disconnect().catch(() => {});
+    return 0;
+  })();
+
+  return Promise.race([normalStopPromise, watchdogPromise]);
+}
+
+/** The real dependencies: mongoose, BinanceDemoClient.fromEnv, the demo store, DemoFollower, process signals. */
+export function productionDeps(logger: (event: string, data?: Record<string, unknown>) => void = makeLogger()): ServiceDeps {
+  const log = logger;
+  return {
+    log,
+    connect: async () => {
+      // Like the engine: this process sends no index or collection command of its own accord. The
+      // demo collections' indexes are built explicitly below.
+      mongoose.set('autoIndex', false);
+      mongoose.set('autoCreate', false);
+      await connectDB();
+    },
+    disconnect: async () => {
+      await mongoose.disconnect();
+    },
+    ensureIndexes: async () => {
+      await ensureDemoIndexes();
+    },
+    makeClient: (options: { writesEnabled: boolean }) => {
+      return BinanceDemoClient.fromEnv(options);
+    },
+    heartbeat: async (q) => {
+      await demoStore.demoHeartbeat(q);
+    },
+    getState: async () => {
+      const st = await demoStore.getDemoState();
+      return {
+        enabled: st.enabled,
+        halted: st.halted,
+        lastReconcileOk: st.lastReconcileOk,
+      };
+    },
+    makeFollower: (config, parts) => {
+      let lastTruncatedLogAt = 0;
+      const onTruncated = () => {
+        const now = Date.now();
+        if (now - lastTruncatedLogAt >= 60_000) {
+          lastTruncatedLogAt = now;
+          log('paper-orders-truncated');
+        }
+      };
+      const store = buildFollowerStore(onTruncated);
+      return new DemoFollower(config, {
+        venue: parts.venue,
+        store,
+        filters: parts.filters,
+        instanceId: parts.instanceId,
+        engineVersion: ENGINE_VERSION,
+        monotonicMs: () => performance.now(),
+        newId: () => randomUUID(),
+        log,
+      });
+    },
+    now: () => Date.now(),
+    monotonicMs: () => performance.now(),
+    newInstanceId: () => randomUUID(),
+    onStop: (handler: () => void) => {
+      process.on('SIGTERM', handler);
+      process.on('SIGINT', handler);
+    },
+  };
+}
+
+export async function main(): Promise<number> {
+  const log = makeLogger();
+  const env = readDemoEnv(process.env);
+  return runService(env, productionDeps(log));
 }
 
 if (require.main === module) {
