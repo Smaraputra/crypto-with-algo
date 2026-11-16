@@ -26,6 +26,7 @@ describe('api-core', () => {
       changes: '',
       evaluate: 'symbol=BTCUSDT',
       demo: '',
+      signals: '',
     };
 
     for (const name of READ_COMMANDS) {
@@ -41,8 +42,20 @@ describe('api-core', () => {
     }
   });
 
-  it('2. CONTROL_COMMAND_NAMES equals pause, resume, kill, flatten, demo-halt, demo-flatten and READ_COMMANDS includes demo; unkill is CLI only', () => {
-    expect([...CONTROL_COMMAND_NAMES]).toEqual(['pause', 'resume', 'kill', 'flatten', 'demo-halt', 'demo-flatten']);
+  it('2. CONTROL_COMMAND_NAMES equals pause, resume, kill, flatten, demo-halt, demo-flatten, signals-mute and READ_COMMANDS includes demo and signals; unkill and signals-unmute are CLI only', () => {
+    expect([...CONTROL_COMMAND_NAMES]).toEqual([
+      'pause',
+      'resume',
+      'kill',
+      'flatten',
+      'demo-halt',
+      'demo-flatten',
+      'signals-mute',
+    ]);
+    expect([...CONTROL_COMMAND_NAMES][CONTROL_COMMAND_NAMES.length - 1]).toBe('signals-mute');
+    expect((CONTROL_COMMAND_NAMES as readonly string[]).includes('signals-unmute')).toBe(false);
+    expect((READ_COMMANDS as readonly string[]).includes('signals')).toBe(true);
+    expect((READ_COMMANDS as readonly string[]).includes('signals-unmute')).toBe(false);
     expect((READ_COMMANDS as readonly string[]).includes('demo')).toBe(true);
     expect((READ_COMMANDS as readonly string[]).includes('unkill')).toBe(false);
     for (const method of ['POST', 'GET'] as const) {
@@ -200,6 +213,36 @@ describe('api-core', () => {
     }
   });
 
+  it('5b. GET signals?limit=5 returns a command deeply equal to what parseTraderArgs returns for signals --limit 5. GET signals returns { name: "signals" }. POST signals is a 405 with allow GET. GET signals?from=2026-11-01 is a 400', () => {
+    const signalsCli = parseTraderArgs(['signals', '--limit', '5'], fixedNow).command;
+    const signalsApi = parseApiCommand('signals', 'GET', new URLSearchParams('limit=5'), fixedNow);
+    expect(signalsApi).toEqual(signalsCli);
+
+    expect(parseApiCommand('signals', 'GET', new URLSearchParams(''), fixedNow)).toEqual({
+      name: 'signals',
+    });
+
+    try {
+      parseApiCommand('signals', 'POST', new URLSearchParams(''), fixedNow);
+      expect.unreachable('Expected POST signals to throw 405');
+    } catch (err) {
+      expect(err).toBeInstanceOf(ApiCommandError);
+      const apiErr = err as ApiCommandError;
+      expect(apiErr.status).toBe(405);
+      expect(apiErr.allow).toBe('GET');
+    }
+
+    try {
+      parseApiCommand('signals', 'GET', new URLSearchParams('from=2026-11-01'), fixedNow);
+      expect.unreachable('Expected GET signals?from=2026-11-01 to throw 400');
+    } catch (err) {
+      expect(err).toBeInstanceOf(ApiCommandError);
+      const apiErr = err as ApiCommandError;
+      expect(apiErr.status).toBe(400);
+      expect(apiErr.issues).toEqual([{ param: '(unknown)', message: 'unknown parameter' }]);
+    }
+  });
+
   it('6. POST demo-halt returns { name: "demo-halt" }, GET is 405 with allow POST, query is 400', () => {
     expect(parseApiCommand('demo-halt', 'POST', new URLSearchParams(''), fixedNow)).toEqual({
       name: 'demo-halt',
@@ -226,8 +269,34 @@ describe('api-core', () => {
     }
   });
 
-  it('4. demo-unhalt and unkill are still a 404 over POST and GET', () => {
-    for (const cmd of ['demo-unhalt', 'unkill'] as const) {
+  it('6b. POST signals-mute returns { name: "signals-mute" }. GET signals-mute is a 405 with allow POST. POST signals-mute?x=1 is a 400', () => {
+    expect(parseApiCommand('signals-mute', 'POST', new URLSearchParams(''), fixedNow)).toEqual({
+      name: 'signals-mute',
+    });
+
+    try {
+      parseApiCommand('signals-mute', 'GET', new URLSearchParams(''), fixedNow);
+      expect.unreachable('Expected GET signals-mute to throw 405');
+    } catch (err) {
+      expect(err).toBeInstanceOf(ApiCommandError);
+      const apiErr = err as ApiCommandError;
+      expect(apiErr.status).toBe(405);
+      expect(apiErr.allow).toBe('POST');
+    }
+
+    try {
+      parseApiCommand('signals-mute', 'POST', new URLSearchParams('x=1'), fixedNow);
+      expect.unreachable('Expected POST signals-mute?x=1 to throw 400');
+    } catch (err) {
+      expect(err).toBeInstanceOf(ApiCommandError);
+      const apiErr = err as ApiCommandError;
+      expect(apiErr.status).toBe(400);
+      expect(apiErr.issues).toEqual([{ param: '(unknown)', message: 'unknown parameter' }]);
+    }
+  });
+
+  it('4. signals-unmute, demo-unhalt and unkill are a 404 Unknown command over POST and GET', () => {
+    for (const cmd of ['signals-unmute', 'demo-unhalt', 'unkill'] as const) {
       for (const method of ['POST', 'GET'] as const) {
         for (const query of ['', 'caller=owner']) {
           try {
