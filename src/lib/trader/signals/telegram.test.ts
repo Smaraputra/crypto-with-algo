@@ -483,6 +483,27 @@ describe('TelegramClient', () => {
     await expect(cRefused.pinMessage(42)).rejects.toBeInstanceOf(TelegramApiError);
   });
 
+  it('14b. checkChat posts the chat id to getChat, resolves on an object, and tells a refusal from an unknown outcome', async () => {
+    const { client, calls } = createClient({ ok: true, result: { id: -1001234567890, type: 'channel' } });
+    await expect(client.checkChat()).resolves.toBeUndefined();
+    expect(calls).toHaveLength(1);
+    expect(calls[0].url).toBe(`https://api.telegram.org/bot${TOKEN}/getChat`);
+    expect(calls[0].method).toBe('POST');
+    expect(calls[0].body).toEqual({ chat_id: CHAT });
+
+    const forbidden = createClient(
+      { ok: false, error_code: 403, description: 'Forbidden: bot is not a member of the channel chat' },
+      { status: 403 }
+    );
+    await expect(forbidden.client.checkChat()).rejects.toMatchObject({ name: 'TelegramApiError', status: 403 });
+
+    const notFound = createClient({ ok: false, error_code: 400, description: 'Bad Request: chat not found' }, { status: 400 });
+    await expect(notFound.client.checkChat()).rejects.toBeInstanceOf(TelegramApiError);
+
+    const odd = createClient({ ok: true, result: true });
+    await expect(odd.client.checkChat()).rejects.toBeInstanceOf(TelegramUnknownOutcomeError);
+  });
+
   it('14. getMe posts to getMe with empty body, parses id and username, handles 401 and invalid result', async () => {
     const { client: c1, calls: calls1 } = createClient({
       ok: true,

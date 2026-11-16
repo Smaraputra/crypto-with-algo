@@ -39,6 +39,8 @@ export const RESENT_LINE = 'Resent: the first send timed out, this may be a dupl
 export const CREDENTIALS_RETRY_MS = 300_000;
 /** A signal's 4h bars are asked for again this long after a try that gave no levels. */
 export const LEVELS_RETRY_EVERY_MS = 20_000;
+/** A position without its entry order is left for a later pass while it is younger than this. */
+export const ENTRY_ORDER_WAIT_MS = 60_000;
 /** After any failed bar read no bar is read at all for this long, whatever the signal. */
 export const BARS_BACKOFF_MS = 15_000;
 
@@ -351,6 +353,10 @@ export class SignalNotifier {
         symbol: position.symbol,
         role: 'entry',
       });
+      if (order === null && now - position.entryT < ENTRY_ORDER_WAIT_MS) {
+        // The engine writes a position a moment before its entry order: the next pass has both.
+        continue;
+      }
       // Without the order: the 4h bar that closed last before the entry.
       const signalBarT =
         order?.signalBarT ?? Math.floor(position.entryT / SIGNAL_BAR_MS) * SIGNAL_BAR_MS - SIGNAL_BAR_MS;
@@ -783,14 +789,15 @@ export class SignalNotifier {
         continue;
       }
 
-      // `attempts` counts claims. A post whose outcome is unknown after two claims had its second chance.
-      if (post.status === 'unknown' && post.attempts >= 2) {
+      // `attempts` counts claims. A post whose outcome is unknown after two claims had its second
+      // chance, and a test message has none: an operator sent it and looks at the channel.
+      if (post.status === 'unknown' && (post.attempts >= 2 || post.kind === 'test')) {
         await store.recordSignalPostOutcome({
           postKey: post.postKey,
           owner,
           now,
           status: 'failed',
-          lastError: 'the outcome of two sends is not known',
+          lastError: post.kind === 'test' ? 'a test message is never resent' : 'the outcome of two sends is not known',
         });
         continue;
       }

@@ -25,6 +25,7 @@ import { computeSignalLevels } from './levels';
 import { TelegramApiError, TelegramUnknownOutcomeError } from './telegram';
 import {
   BARS_BACKOFF_MS,
+  ENTRY_ORDER_WAIT_MS,
   CREDENTIALS_RETRY_MS,
   LEVELS_RETRY_EVERY_MS,
   delayedLine,
@@ -2457,7 +2458,7 @@ describe('SignalNotifier', () => {
     bare.store.state.sinceT = T;
     bare.store.state.legendMessageId = 1;
     bare.store.paperPositions.push(bare.basePosition);
-    await bare.notifier.tick(T + 10_000);
+    await bare.notifier.tick(T + ENTRY_ORDER_WAIT_MS);
     expect(bare.store.signals.get('pos-base')).toMatchObject({
       signalBarT: Date.UTC(2026, 10, 17, 0, 0, 0),
       score: null,
@@ -2755,6 +2756,7 @@ describe('SignalNotifier', () => {
     const two = createTestHarness({ fetchBars1mThrows: true });
     seedBase(two);
     two.store.paperPositions.push({ ...two.basePosition, positionId: 'pos-two', symbol: 'ETHUSDT', entryPrice: 3000 });
+    two.store.paperOrders.push({ ...two.baseOrder, orderId: 'ord-entry-two', positionId: 'pos-two', symbol: 'ETHUSDT' });
     const twoCalls = spyBars(two);
     await two.notifier.tick(T + 10_000);
     expect(two.store.signals.size).toBe(2);
@@ -2905,6 +2907,41 @@ describe('SignalNotifier', () => {
     expect(rSender.sendCalls.length).toBe(2);
     expect(rSender.sendCalls[0].text.endsWith(delayedLine(12))).toBe(true);
     expect(rSender.sendCalls[1].text).toBe(r.store.posts.get(touchKey)!.text);
+  });
+
+  it('65. A test message left sending by a send-test that died is ended, never resent. A position without its entry order waits for it, for ENTRY_ORDER_WAIT_MS at most.', async () => {
+    const h = createTestHarness();
+    h.store.state.sinceT = T;
+    h.store.state.legendMessageId = 1;
+    const sender = h.deps.sender as FakeSender;
+    h.store.posts.set('test:1', postRow({ postKey: 'test:1', positionId: null, kind: 'test', status: 'sending', claimedBy: 'cli-instance-1', claimedAt: T, attempts: 1 }));
+    const released = T + SIGNAL_CONFIG_DEFAULTS.claimStaleMs + 1_000;
+    await h.notifier.tick(released);
+    expect(h.store.posts.get('test:1')!.status).toBe('unknown');
+    await h.notifier.tick(released + SIGNAL_CONFIG_DEFAULTS.unknownRetryMs);
+    expect(h.store.posts.get('test:1')!.status).toBe('failed');
+    expect(h.store.posts.get('test:1')!.lastError).toBe('a test message is never resent');
+    expect(sender.sendCalls.length).toBe(0);
+    // Only a test message of unknown outcome is ended: one that was never sent goes out.
+    h.store.posts.set('test:2', postRow({ postKey: 'test:2', positionId: null, kind: 'test', createdAt: released, notBefore: released }));
+    await h.notifier.tick(released + SIGNAL_CONFIG_DEFAULTS.unknownRetryMs + 2_000);
+    expect(h.store.posts.get('test:2')!.status).toBe('sent');
+    expect(sender.sendCalls.length).toBe(1);
+
+    const young = createTestHarness();
+    young.store.state.sinceT = T;
+    young.store.state.legendMessageId = 1;
+    young.store.paperPositions.push(young.basePosition);
+    await young.notifier.tick(T + 5_000);
+    await young.notifier.tick(T + ENTRY_ORDER_WAIT_MS - 1);
+    expect(young.store.signals.size).toBe(0);
+    // The order arrives: the row carries its bar and its reason.
+    young.store.paperOrders.push(young.baseOrder);
+    await young.notifier.tick(T + ENTRY_ORDER_WAIT_MS - 1 + 1_000);
+    expect(young.store.signals.get('pos-base')).toMatchObject({
+      signalBarT: young.baseOrder.signalBarT,
+      engineReason: young.baseOrder.reason,
+    });
   });
 
   it('27. No log call of the whole test file has a key named token, chatId or text, and no value containing the string bot1234 (assert in an afterEach).', () => {

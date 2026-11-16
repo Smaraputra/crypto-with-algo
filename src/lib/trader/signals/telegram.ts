@@ -212,6 +212,17 @@ export class TelegramClient {
     return { id: rawId, username };
   }
 
+  /**
+   * Asks Telegram for the configured chat. Resolves when the bot can see it. getMe proves the
+   * token only: a wrong chat id, or a bot that was removed from the channel, shows here.
+   */
+  async checkChat(): Promise<void> {
+    const raw = await this.#request<unknown>('getChat', { chat_id: this.#chatId });
+    if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new TelegramUnknownOutcomeError('getChat result was not an object', false);
+    }
+  }
+
   /** Sends plain text to the configured chat. Resolves with Telegram message id. */
   async sendMessage(args: {
     text: string;
