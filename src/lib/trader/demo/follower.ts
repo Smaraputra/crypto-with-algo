@@ -15,10 +15,14 @@ import {
 } from './plan';
 import type { DemoResultPatch } from './store';
 import {
+  DEMO_ADJUSTMENT_POSITION_ID,
   DEMO_BOOK,
   DEMO_CALLER,
   DEMO_FINAL_STATUSES,
+  DEMO_FLATTEN_POSITION_ID,
+  isFlattenPending,
   type DemoConfig,
+  type DemoFlattenResult,
   type DemoMismatch,
   type TraderDemoOrderRecord,
   type TraderDemoState,
@@ -63,6 +67,7 @@ export interface FollowerStore {
   demoHeartbeat: typeof import('./store').demoHeartbeat;
   haltDemo: typeof import('./store').haltDemo;
   recordDemoReconcile: typeof import('./store').recordDemoReconcile;
+  markDemoFlattenHandled: typeof import('./store').markDemoFlattenHandled;
   appendAudit(row: TraderAuditRecord): Promise<void>;
 }
 
@@ -93,6 +98,8 @@ export interface FollowerDeps {
   engineVersion: number;
   /** A clock that only moves forward, in ms (performance.now in the service). Used to age a tick. */
   monotonicMs: () => number;
+  /** A new lower-case UUID (randomUUID in the service). */
+  newId: () => string;
   log: (event: string, data?: Record<string, unknown>) => void;
 }
 
@@ -109,6 +116,13 @@ const OUTCOME_UNKNOWN_CODES: readonly number[] = [-1000, -1001, -1006, -1007, -1
 const GATE_MAX_AGE_PERIODS = 5;
 
 const MAX_REMEMBERED_SKIPS = 5_000;
+
+/** A flatten request that is not finished after this long ends `gave_up`. */
+export const FLATTEN_DEADLINE_MS = 300_000;
+/** The most orders one flatten request may send in all. */
+export const MAX_FLATTEN_SENDS = 30;
+/** The most orders one flatten request may send for one coin. A coin the venue will not fill must not use up the others' turns. */
+export const MAX_FLATTEN_SENDS_PER_SYMBOL = 3;
 
 /** Pure helper: true only for a DemoExecutionError that says for certain that no order exists. */
 export function isDefiniteRefusal(err: unknown): boolean {
@@ -152,6 +166,14 @@ export class DemoFollower {
   private readonly orphanSince = new Map<string, number>();
   private readonly skippedOrderIds = new Set<string>();
 
+  private flattenSends = 0;
+  private flattenFor: number | null = null;
+  private readonly flattenSendsBySymbol = new Map<string, number>();
+  /** Time of the last flatten step that failed on the venue. The next try waits the settle time. */
+  private flattenFailedAt: number | null = null;
+  /** Time the venue was first read flat while the rows still held something. */
+  private flattenFlatSince: number | null = null;
+
   constructor(config: FollowerConfig, deps: FollowerDeps) {
     const positiveFields: Array<[string, number]> = [
       ['claimStaleMs', config.claimStaleMs],
@@ -188,6 +210,10 @@ export class DemoFollower {
 
     if (typeof deps.monotonicMs !== 'function') {
       throw new RangeError('monotonicMs must be a function');
+    }
+
+    if (typeof deps.newId !== 'function') {
+      throw new RangeError('newId must be a function');
     }
 
     this.config = config;
@@ -589,13 +615,23 @@ export class DemoFollower {
         if ((c.status === 'filled' || c.status === 'partial') && !(found.avgPrice > 0)) {
           return false;
         }
-        if (row.role === 'exit' && c.status === 'rejected') {
+        // A row a flatten left open is only ever settled here: whatever its order did, nothing
+        // halts for it and nothing is sent again (point 5 ends it).
+        const leftover = row.paperPositionId === DEMO_FLATTEN_POSITION_ID;
+        if (row.role === 'exit' && c.status === 'rejected' && !leftover) {
           await this.endExitWithoutFill(row, found, c.reason, null, now);
           return true;
         }
 
-        await this.recordOutcome(row, found, c.status, c.reason, null, now);
-        if (row.role === 'exit' && c.status === 'partial') {
+        await this.recordOutcome(
+          row,
+          found,
+          c.status,
+          c.status === 'rejected' ? (c.reason ?? 'no_fill') : c.reason,
+          null,
+          now
+        );
+        if (row.role === 'exit' && c.status === 'partial' && !leftover) {
           await this.halt('exit_partial', now);
           return true;
         }
@@ -623,6 +659,16 @@ export class DemoFollower {
     }
 
     // 5. Send
+    // A row a flatten left open belongs to a request that is over. Nobody asked for its order any
+    // more, so it is ended, never sent again.
+    if (row.paperPositionId === DEMO_FLATTEN_POSITION_ID) {
+      await this.recordResultWithClaimIfNeeded(
+        row,
+        { status: 'rejected', reason: 'flatten_ended' },
+        now
+      );
+      return false;
+    }
     if (!this.config.enabled) {
       return false;
     }
@@ -812,6 +858,371 @@ export class DemoFollower {
     }
   }
 
+  private async finish(
+    result: DemoFlattenResult,
+    state: TraderDemoState,
+    now: number
+  ): Promise<void> {
+    if (state.flattenRequestedAt === null) return;
+    // Pinned to the request this run worked on: one that replaced it meanwhile stays pending.
+    const handled = await this.deps.store.markDemoFlattenHandled({
+      now,
+      result,
+      requestedAt: state.flattenRequestedAt,
+    });
+    if (handled) {
+      await this.deps.store.appendAudit({
+        t: now,
+        // The operator's command writes 'demo_flatten'. This is how it ended.
+        kind: 'demo_flatten_result',
+        caller: DEMO_CALLER,
+        engineVersion: this.deps.engineVersion,
+        book: DEMO_BOOK,
+        symbol: null,
+        detail: {
+          result,
+          sends: this.flattenSends,
+          requestedBy: state.flattenRequestedBy,
+        },
+      });
+      this.deps.log('demo_flatten', {
+        result,
+        sends: this.flattenSends,
+      });
+    }
+    this.closeGate();
+    this.resetOrphanClock();
+  }
+
+  private async runFlatten(now: number, state: TraderDemoState): Promise<void> {
+    // F0, the count
+    if (this.flattenFor !== state.flattenRequestedAt) {
+      this.flattenFor = state.flattenRequestedAt;
+      this.flattenSends = 0;
+      this.flattenSendsBySymbol.clear();
+      this.flattenFailedAt = null;
+      this.flattenFlatSince = null;
+    }
+
+    // F1, a dry run
+    if (!this.config.enabled) {
+      await this.finish('disabled', state, now);
+      return;
+    }
+
+    // F2, halt
+    if (!state.halted) {
+      await this.halt('flatten', now);
+    }
+
+    // F3, the deadline
+    if (state.flattenRequestedAt !== null && now - state.flattenRequestedAt > FLATTEN_DEADLINE_MS) {
+      await this.finish('gave_up', state, now);
+      return;
+    }
+
+    // F4, open rows
+    const open = await this.deps.store.listOpenDemoOrders();
+    for (const row of open) {
+      // Another instance holds a live claim
+      if (
+        row.claimedBy !== null &&
+        row.claimedBy !== this.deps.instanceId &&
+        row.claimedAt !== null &&
+        now - row.claimedAt < this.config.claimStaleMs
+      ) {
+        return;
+      }
+
+      // row.sentAt === null (it never went to the venue)
+      if (row.sentAt === null) {
+        const recorded = await this.recordResultWithClaimIfNeeded(
+          row,
+          { status: 'rejected', reason: 'flattened' },
+          now
+        );
+        if (!recorded) {
+          return;
+        }
+        continue;
+      }
+
+      // row.sentAt !== null (it may be on the venue)
+      if (now - row.sentAt < 2_000) {
+        return;
+      }
+
+      let found: DemoOrderResult | null = null;
+      try {
+        found = await this.deps.venue.orderByClientId(row.symbol, row.clientOrderId);
+      } catch (err) {
+        this.deps.log('demo_venue_error', { error: errText(err) });
+        return;
+      }
+
+      if (found !== null) {
+        if (row.venueOrderId !== null && found.orderId !== row.venueOrderId) {
+          await this.finish('gave_up', state, now);
+          return;
+        }
+        const c = classifyVenueOrder(found);
+        if (c.status === 'unknown') {
+          return;
+        }
+        if ((c.status === 'filled' || c.status === 'partial') && !(found.avgPrice > 0)) {
+          return;
+        }
+        const reason = c.status === 'rejected' ? (c.reason ?? 'no_fill') : c.reason;
+        await this.recordOutcome(row, found, c.status, reason, null, now);
+        // No halt call here, whatever the role
+        continue;
+      }
+
+      // found === null
+      if (now - row.sentAt < this.config.retryBackoffMs) {
+        return;
+      }
+      if (row.venueOrderId !== null) {
+        return;
+      }
+      const recorded = await this.recordResultWithClaimIfNeeded(
+        row,
+        { status: 'rejected', reason: 'not_placed' },
+        now
+      );
+      if (!recorded) {
+        return;
+      }
+    }
+
+    const openRemaining = await this.deps.store.listOpenDemoOrders();
+    if (openRemaining.length > 0) {
+      return;
+    }
+
+    // F5, the venue
+    if (this.lastSendAt !== null && now - this.lastSendAt < this.config.settleMs) {
+      return;
+    }
+    // A step that failed on the venue is not tried again at once: every tick would repeat three
+    // weighted reads.
+    if (this.flattenFailedAt !== null && now - this.flattenFailedAt < this.config.settleMs) {
+      return;
+    }
+
+    let positions: DemoPosition[];
+    let resting: number;
+    try {
+      const [pos, openReg, openAlgo] = await Promise.all([
+        this.deps.venue.openPositions(),
+        this.deps.venue.openOrders(),
+        this.deps.venue.openAlgoOrders(),
+      ]);
+      positions = pos;
+      resting = openReg.length + openAlgo.length;
+    } catch (err) {
+      this.flattenFailedAt = now;
+      this.deps.log('demo_venue_error', { error: errText(err) });
+      return;
+    }
+    this.flattenFailedAt = null;
+
+    if (resting > 0) {
+      await this.finish('open_order_on_venue', state, now);
+      return;
+    }
+
+    for (const p of positions) {
+      if (typeof p.positionAmt !== 'number' || !Number.isFinite(p.positionAmt)) {
+        this.flattenFailedAt = now;
+        this.deps.log('demo_venue_error', {
+          error: 'the venue reported a position without a usable quantity',
+        });
+        return;
+      }
+    }
+
+    const held = positions
+      .filter((p) => Number.isFinite(p.positionAmt) && p.positionAmt !== 0)
+      .sort((a, b) => a.symbol.localeCompare(b.symbol));
+
+    // F6, one order per tick
+    if (held.length > 0) {
+      this.flattenFlatSince = null;
+      // The coin with the fewest orders so far in this request goes next, so one coin the venue
+      // will not fill cannot keep the others from being closed.
+      const sendsOf = (symbol: string) => this.flattenSendsBySymbol.get(symbol) ?? 0;
+      const open = held.filter((h) => sendsOf(h.symbol) < MAX_FLATTEN_SENDS_PER_SYMBOL);
+      if (open.length === 0 || this.flattenSends >= MAX_FLATTEN_SENDS) {
+        await this.finish('gave_up', state, now);
+        return;
+      }
+      const p = open.reduce((best, h) => (sendsOf(h.symbol) < sendsOf(best.symbol) ? h : best));
+      if (!this.tickIsYoung()) {
+        return;
+      }
+      const side: 'buy' | 'sell' = p.positionAmt > 0 ? 'sell' : 'buy';
+      const qty = Math.abs(p.positionAmt);
+
+      let touch: { bid: number; ask: number; time: number } | null = null;
+      try {
+        touch = await this.deps.venue.bookTicker(p.symbol);
+      } catch {
+        touch = null;
+      }
+      const price = touch ? (side === 'sell' ? touch.bid : touch.ask) : p.entryPrice;
+      if (!(price > 0)) {
+        this.flattenFailedAt = now;
+        this.deps.log('demo_venue_error', { error: 'invalid price for flatten order' });
+        return;
+      }
+
+      const id = this.deps.newId();
+      const row: TraderDemoOrderRecord = {
+        paperOrderId: id,
+        paperPositionId: DEMO_FLATTEN_POSITION_ID,
+        book: DEMO_BOOK,
+        engineVersion: this.deps.engineVersion,
+        symbol: p.symbol,
+        side,
+        role: 'exit',
+        clientOrderId: demoClientOrderId(id),
+        paperQty: qty,
+        paperPrice: price,
+        paperT: now,
+        qty,
+        reduceOnly: true,
+        status: 'pending',
+        reason: null,
+        venueCode: null,
+        venueOrderId: null,
+        venueStatus: null,
+        executedQty: null,
+        avgPrice: null,
+        commission: null,
+        venueBid: null,
+        venueAsk: null,
+        attempts: 0,
+        claimedBy: this.deps.instanceId,
+        claimedAt: now,
+        sentAt: null,
+        venueT: null,
+        late: true,
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      const inserted = await this.deps.store.insertDemoOrder(row);
+      if (!inserted) {
+        return;
+      }
+      const claimed = await this.deps.store.claimDemoSend({
+        paperOrderId: id,
+        owner: this.deps.instanceId,
+        now,
+        claimStaleMs: this.config.claimStaleMs,
+        expectedAttempts: 0,
+      });
+      if (claimed === null) {
+        return;
+      }
+
+      this.flattenSends += 1;
+      this.flattenSendsBySymbol.set(p.symbol, sendsOf(p.symbol) + 1);
+      await this.send(claimed, now);
+      return;
+    }
+
+    // F7, the rows. The venue holds nothing.
+    const rows = await this.deps.store.sumDemoPositions();
+    if (rows.length > 0) {
+      // The rows are about to be rewritten on the venue's word that it is flat. One empty answer
+      // is not enough for that: it must be read flat twice, a settle time apart.
+      if (this.flattenFlatSince === null) {
+        this.flattenFlatSince = now;
+        return;
+      }
+      if (now - this.flattenFlatSince < this.config.settleMs) {
+        return;
+      }
+    }
+    for (const entry of rows) {
+      let touch: { bid: number; ask: number; time: number } | null = null;
+      try {
+        touch = await this.deps.venue.bookTicker(entry.symbol);
+      } catch {
+        touch = null;
+      }
+      if (!touch) {
+        this.flattenFailedAt = now;
+        this.deps.log('demo_venue_error', { error: 'missing bookTicker for adjustment' });
+        return;
+      }
+
+      const id = this.deps.newId();
+      const rowQty = entry.qty;
+      const side: 'buy' | 'sell' = rowQty > 0 ? 'sell' : 'buy';
+      const absQty = Math.abs(rowQty);
+
+      // NO venue call stands behind this row. It is purely internal bookkeeping to align rows with a flat venue.
+      const adjRow: TraderDemoOrderRecord = {
+        paperOrderId: id,
+        paperPositionId: DEMO_ADJUSTMENT_POSITION_ID,
+        book: DEMO_BOOK,
+        engineVersion: this.deps.engineVersion,
+        symbol: entry.symbol,
+        side,
+        role: 'exit',
+        clientOrderId: demoClientOrderId(id),
+        paperQty: absQty,
+        paperPrice: side === 'sell' ? touch.bid : touch.ask,
+        paperT: now,
+        qty: absQty,
+        reduceOnly: true,
+        status: 'filled',
+        reason: 'adjustment',
+        venueCode: null,
+        venueOrderId: null,
+        venueStatus: null,
+        executedQty: absQty,
+        avgPrice: null,
+        commission: 0,
+        venueBid: null,
+        venueAsk: null,
+        attempts: 0,
+        claimedBy: null,
+        claimedAt: null,
+        sentAt: null,
+        venueT: null,
+        late: true,
+        createdAt: now,
+        updatedAt: now,
+      };
+
+      const written = await this.deps.store.insertDemoOrder(adjRow);
+      if (!written) {
+        continue;
+      }
+      await this.deps.store.appendAudit({
+        t: now,
+        kind: 'demo_adjust',
+        caller: DEMO_CALLER,
+        engineVersion: this.deps.engineVersion,
+        book: DEMO_BOOK,
+        symbol: entry.symbol,
+        detail: { paperOrderId: id, symbol: entry.symbol, qty: rowQty },
+      });
+      this.deps.log('demo_adjust', { paperOrderId: id, symbol: entry.symbol, qty: rowQty });
+    }
+
+    const remaining = await this.deps.store.sumDemoPositions();
+    if (remaining.length > 0) {
+      await this.finish('gave_up', state, now);
+      return;
+    }
+    await this.finish('done', state, now);
+  }
+
   async tick(now: number): Promise<void> {
     if (typeof now !== 'number' || !Number.isFinite(now)) {
       throw new RangeError('now must be a finite number');
@@ -839,6 +1250,11 @@ export class DemoFollower {
       this.resetOrphanClock();
     }
     this.lastSeenChangedAt = state.changedAt;
+
+    if (isFlattenPending(state)) {
+      await this.runFlatten(now, state);
+      return;
+    }
 
     if (state.halted) {
       await this.runStep6Reconcile(now, true);
@@ -924,7 +1340,8 @@ export class DemoFollower {
         order.role === 'exit' && order.positionId
           ? await this.deps.store.findDemoEntry(order.positionId)
           : null;
-      const held = (await this.deps.store.sumDemoPositions()).map((p) => p.symbol);
+      const sumPositions = await this.deps.store.sumDemoPositions();
+      const held = sumPositions.map((p) => p.symbol);
       const sendsToday = await this.deps.store.countDemoSends({
         fromMs: utcDayStart(now),
         toMs: now + 1,
@@ -948,15 +1365,24 @@ export class DemoFollower {
         order.role === 'entry' &&
         order.positionId !== null &&
         orders.some((o) => o.role === 'exit' && o.positionId === order.positionId);
-      const plan: typeof planned =
+      let plan: typeof planned =
         closedAlready && planned.action === 'send' ? { action: 'skip', reason: 'stale' } : planned;
 
-      const holds =
+      let holds =
         order.role === 'exit' &&
         entryRow !== null &&
         entryRow.role === 'entry' &&
         (entryRow.status === 'filled' || entryRow.status === 'partial') &&
         (entryRow.executedQty ?? 0) > 0;
+
+      if (order.role === 'exit' && entryRow !== null) {
+        const rowQty = sumPositions.find((p) => p.symbol === order.symbol)?.qty ?? 0;
+        const direction = entryRow.side === 'buy' ? 1 : -1;
+        if (Math.sign(rowQty) !== direction) {
+          plan = { action: 'skip', reason: 'no_demo_position' };
+          holds = false;
+        }
+      }
 
       if (holds && plan.action === 'skip') {
         if (plan.reason === 'disabled') {

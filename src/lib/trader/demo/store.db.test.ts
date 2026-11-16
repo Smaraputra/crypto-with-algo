@@ -965,7 +965,7 @@ describe('trader demo store db integration', () => {
 
   it('29. markDemoFlattenHandled({ now: 2_000, result: "done" }) after a request: true, the state has flattenHandledAt 2000 and flattenResult "done", isFlattenPending is false. A second call: false, nothing changes. With no request at all: false and no row is created', async () => {
     // With no request at all on empty db: false and no row is created
-    const noReq = await markDemoFlattenHandled({ now: 1_000, result: 'done' });
+    const noReq = await markDemoFlattenHandled({ now: 1_000, result: 'done', requestedAt: 1_500 });
     expect(noReq).toBe(false);
     expect(await TraderDemoStateModel.countDocuments()).toBe(0);
 
@@ -973,7 +973,7 @@ describe('trader demo store db integration', () => {
     await requestDemoFlatten({ caller: 'operator', now: 1_500 });
 
     // markDemoFlattenHandled after a request
-    const first = await markDemoFlattenHandled({ now: 2_000, result: 'done' });
+    const first = await markDemoFlattenHandled({ now: 2_000, result: 'done', requestedAt: 1_500 });
     expect(first).toBe(true);
 
     const state = await getDemoState();
@@ -982,7 +982,7 @@ describe('trader demo store db integration', () => {
     expect(isFlattenPending(state)).toBe(false);
 
     // A second call: false, nothing changes
-    const second = await markDemoFlattenHandled({ now: 2_500, result: 'done' });
+    const second = await markDemoFlattenHandled({ now: 2_500, result: 'done', requestedAt: 1_500 });
     expect(second).toBe(false);
 
     const stateAfterSecond = await getDemoState();
@@ -992,7 +992,7 @@ describe('trader demo store db integration', () => {
 
   it('30. A new request after a handled one is pending again: requestDemoFlatten({ now: 3_000 }) gives flattenHandledAt null and flattenResult null, and markDemoFlattenHandled({ now: 4_000, result: "gave_up" }) is true again', async () => {
     await requestDemoFlatten({ caller: 'operator', now: 1_000 });
-    await markDemoFlattenHandled({ now: 2_000, result: 'done' });
+    await markDemoFlattenHandled({ now: 2_000, result: 'done', requestedAt: 1_000 });
 
     const newReqState = await requestDemoFlatten({ caller: 'operator', now: 3_000 });
     expect(newReqState.flattenRequestedAt).toBe(3_000);
@@ -1000,7 +1000,7 @@ describe('trader demo store db integration', () => {
     expect(newReqState.flattenResult).toBeNull();
     expect(isFlattenPending(newReqState)).toBe(true);
 
-    const markAgain = await markDemoFlattenHandled({ now: 4_000, result: 'gave_up' });
+    const markAgain = await markDemoFlattenHandled({ now: 4_000, result: 'gave_up', requestedAt: 3_000 });
     expect(markAgain).toBe(true);
 
     const finalState = await getDemoState();
@@ -1011,11 +1011,11 @@ describe('trader demo store db integration', () => {
 
   it('31. markDemoFlattenHandled with a result outside the list, with now NaN, and requestDemoFlatten with an empty caller, a caller of 65 characters and now Infinity: each a RangeError and nothing is written', async () => {
     await expect(
-      markDemoFlattenHandled({ now: 1_000, result: 'invalid_result' as DemoFlattenResult })
+      markDemoFlattenHandled({ now: 1_000, result: 'invalid_result' as DemoFlattenResult, requestedAt: 1_000 })
     ).rejects.toThrow(RangeError);
 
     await expect(
-      markDemoFlattenHandled({ now: Number.NaN, result: 'done' })
+      markDemoFlattenHandled({ now: Number.NaN, result: 'done', requestedAt: 1_000 })
     ).rejects.toThrow(RangeError);
 
     await expect(
@@ -1047,7 +1047,7 @@ describe('trader demo store db integration', () => {
     expect(rows).toHaveLength(2);
     expect(rows.every((r) => r.flattenRequestedAt === 1_000 && r.flattenRequestedBy === 'operator')).toBe(true);
 
-    const marked = await markDemoFlattenHandled({ now: 2_000, result: 'done' });
+    const marked = await markDemoFlattenHandled({ now: 2_000, result: 'done', requestedAt: 1_000 });
     expect(marked).toBe(true);
 
     rows = await TraderDemoStateModel.collection.find({ key: 'demo' }).toArray();
@@ -1078,11 +1078,28 @@ describe('trader demo store db integration', () => {
 
   it('34. markDemoFlattenHandled on a state row that never had a request answers false and writes nothing', async () => {
     await demoHeartbeat({ instanceId: 'instance-0001', now: 500, enabled: true });
-    expect(await markDemoFlattenHandled({ now: 2_000, result: 'done' })).toBe(false);
+    expect(await markDemoFlattenHandled({ now: 2_000, result: 'done', requestedAt: 1_000 })).toBe(false);
     const state = await getDemoState();
     expect(state.flattenRequestedAt).toBeNull();
     expect(state.flattenHandledAt).toBeNull();
     expect(state.flattenResult).toBeNull();
     expect(await TraderDemoStateModel.countDocuments()).toBe(1);
+  });
+  it('35. markDemoFlattenHandled marks only the request it names: one that replaced it stays pending', async () => {
+    await requestDemoFlatten({ caller: 'operator', now: 1_000 });
+    // A second request lands while the follower still works on the first.
+    await requestDemoFlatten({ caller: 'operator', now: 1_800 });
+    expect(await markDemoFlattenHandled({ now: 2_000, result: 'done', requestedAt: 1_000 })).toBe(false);
+    let state = await getDemoState();
+    expect(state.flattenRequestedAt).toBe(1_800);
+    expect(state.flattenHandledAt).toBeNull();
+    expect(isFlattenPending(state)).toBe(true);
+
+    expect(await markDemoFlattenHandled({ now: 2_500, result: 'done', requestedAt: 1_800 })).toBe(true);
+    state = await getDemoState();
+    expect(state.flattenHandledAt).toBe(2_500);
+    await expect(
+      markDemoFlattenHandled({ now: 3_000, result: 'done', requestedAt: Number.NaN })
+    ).rejects.toThrow(RangeError);
   });
 });

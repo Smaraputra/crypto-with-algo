@@ -787,19 +787,25 @@ export async function requestDemoFlatten(q: { caller: string; now: number }): Pr
 }
 
 /**
- * Marks the pending flatten request as handled: `flattenHandledAt = now`, `flattenResult = result`,
- * on every state row that has a request and no handled time at or after it. True when a row matched.
- * Never touches any other field.
+ * Marks ONE flatten request as handled: `flattenHandledAt = now`, `flattenResult = result`, on every
+ * state row whose `flattenRequestedAt` equals `requestedAt` and that has no handled time at or after
+ * it. True when a row matched. A request that replaced the one the caller worked on is left pending:
+ * it gets its own run. Never touches any other field.
  */
-export async function markDemoFlattenHandled(q: { now: number; result: DemoFlattenResult }): Promise<boolean> {
+export async function markDemoFlattenHandled(q: {
+  now: number;
+  result: DemoFlattenResult;
+  requestedAt: number;
+}): Promise<boolean> {
   assertFiniteNumber('now', q?.now);
+  assertFiniteNumber('requestedAt', q?.requestedAt);
   if (!DEMO_FLATTEN_RESULTS.includes(q?.result)) {
     throw new RangeError(`result must be one of ${DEMO_FLATTEN_RESULTS.join(', ')}`);
   }
 
   const filter = {
     key: TRADER_DEMO_STATE_KEY as typeof TRADER_DEMO_STATE_KEY,
-    flattenRequestedAt: { $ne: null },
+    flattenRequestedAt: q.requestedAt,
     $or: [
       { flattenHandledAt: null },
       { $expr: { $lt: ['$flattenHandledAt', '$flattenRequestedAt'] } },

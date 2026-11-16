@@ -150,6 +150,7 @@ export function buildFollowerStore(onTruncated?: () => void): FollowerStore {
     demoHeartbeat: demoStore.demoHeartbeat,
     haltDemo: demoStore.haltDemo,
     recordDemoReconcile: demoStore.recordDemoReconcile,
+    markDemoFlattenHandled: demoStore.markDemoFlattenHandled,
     appendAudit: traderStore.appendAudit,
   };
 }
@@ -429,6 +430,7 @@ export async function main(): Promise<number> {
     instanceId,
     engineVersion: ENGINE_VERSION,
     monotonicMs: () => performance.now(),
+    newId: () => randomUUID(),
     log,
   });
 

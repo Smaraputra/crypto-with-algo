@@ -13,6 +13,8 @@ import {
   DEFAULT_DEMO_STATE,
   DEMO_BOOK,
   DEMO_CONFIG_DEFAULTS,
+  isFlattenPending,
+  type DemoFlattenResult,
   type DemoMismatch,
   type TraderDemoOrderRecord,
   type TraderDemoState,
@@ -318,6 +320,22 @@ class FakeFollowerStore implements FollowerStore {
     this.state.lastMismatches = [...q.mismatches];
   }
 
+  async markDemoFlattenHandled(q: {
+    now: number;
+    result: DemoFlattenResult;
+    requestedAt: number;
+  }): Promise<boolean> {
+    this.calls.push({ method: 'markDemoFlattenHandled', args: q });
+    this.checkThrow('markDemoFlattenHandled');
+    // The real rule: only the request it names, and only while that one is pending.
+    if (this.state.flattenRequestedAt !== q.requestedAt || !isFlattenPending(this.state)) {
+      return false;
+    }
+    this.state.flattenHandledAt = q.now;
+    this.state.flattenResult = q.result;
+    return true;
+  }
+
   async appendAudit(row: TraderAuditRecord): Promise<void> {
     this.calls.push({ method: 'appendAudit', args: row });
     this.checkThrow('appendAudit');
@@ -452,6 +470,13 @@ describe('DemoFollower', () => {
   let deps: FollowerDeps;
   /** The monotonic clock the follower ages a tick with. A test moves it to make a tick slow. */
   let mono = 0;
+  let nextIdCount = 0;
+
+  function testNewId(): string {
+    nextIdCount += 1;
+    const suffix = String(nextIdCount).padStart(12, '0');
+    return `00000000-0000-4000-9000-${suffix}`;
+  }
 
   const basePaperOrder: TraderOrderRecord = {
     orderId: '11111111-1111-4111-8111-111111111111',
@@ -504,6 +529,7 @@ describe('DemoFollower', () => {
       orphanHaltMs: 600_000,
     };
     mono = 0;
+    nextIdCount = 0;
     deps = {
       venue,
       store,
@@ -511,6 +537,7 @@ describe('DemoFollower', () => {
       instanceId: 'inst-test-01',
       engineVersion: 1,
       monotonicMs: () => mono,
+      newId: testNewId,
       log: (event, data) => {
         allLogs.push({ event, data });
       },
@@ -2601,6 +2628,15 @@ describe('DemoFollower', () => {
     });
   }
 
+  function requestFlatten(t: number, s: FakeFollowerStore = store): void {
+    s.state.halted = true;
+    s.state.haltReason = 'flatten';
+    s.state.flattenRequestedAt = t;
+    s.state.flattenRequestedBy = 'owner';
+    s.state.flattenHandledAt = null;
+    s.state.flattenResult = null;
+  }
+
   it('39. An exit the venue accepted and ended without a fill is never sent again: the row ends and the follower halts', async () => {
     seedHeldEntry();
     addPaperExit(T + 57_600_000);
@@ -3377,5 +3413,1072 @@ describe('DemoFollower', () => {
     expect(
       () => new DemoFollower(config, { ...deps, monotonicMs: undefined as unknown as () => number })
     ).toThrow(RangeError);
+  });
+
+  it('74. A flat venue and empty rows', async () => {
+    requestFlatten(T);
+    const follower = new DemoFollower(config, deps);
+    await follower.tick(T + 1_000);
+
+    expect(store.state.flattenHandledAt).toBe(T + 1_000);
+    expect(store.state.flattenResult).toBe('done');
+    expect(store.state.halted).toBe(true);
+    expect(venueCalls(venue, 'marketOrder')).toBe(0);
+
+    const flattens = store.auditRows.filter((a) => a.kind === 'demo_flatten_result');
+    expect(flattens.length).toBe(1);
+    expect(flattens[0].caller).toBe('demo');
+    expect(flattens[0].book).toBe('control');
+    expect(flattens[0].symbol).toBeNull();
+    expect(flattens[0].detail).toEqual({ result: 'done', sends: 0, requestedBy: 'owner' });
+  });
+
+  it('75. One held position, the happy path', async () => {
+    seedHeldEntry();
+    requestFlatten(T + 10_000);
+
+    const follower = new DemoFollower(config, deps);
+    await follower.tick(T + 10_000);
+
+    const marketCalls = venue.calls.filter((c) => c.method === 'marketOrder');
+    expect(marketCalls.length).toBe(1);
+    expect(marketCalls[0].args).toEqual({
+      symbol: 'XRPUSDT',
+      side: 'SELL',
+      quantity: 195.3,
+      reduceOnly: true,
+      newClientOrderId: 'td-00000000000040009000000000000001',
+    });
+
+    const flattenRow = store.demoOrders.get('00000000-0000-4000-9000-000000000001')!;
+    expect(flattenRow).toBeDefined();
+    expect(flattenRow.paperPositionId).toBe('flatten');
+    expect(flattenRow.late).toBe(true);
+    expect(flattenRow.status).toBe('filled');
+
+    // The test then sets venue.positions = []
+    venue.positions = [];
+
+    // A tick inside the settle time (1 s later) reads no venue position
+    const openPosBefore = venueCalls(venue, 'openPositions');
+    await follower.tick(T + 11_000);
+    expect(venueCalls(venue, 'openPositions')).toBe(openPosBefore);
+
+    // A tick 5 s later ends done with sends: 1, sumDemoPositions is empty, and NO adjustment row was written
+    await follower.tick(T + 16_000);
+    expect(store.state.flattenResult).toBe('done');
+
+    const flattens = store.auditRows.filter((a) => a.kind === 'demo_flatten_result');
+    expect(flattens.length).toBe(1);
+    expect(flattens[0].detail.sends).toBe(1);
+
+    const held = await store.sumDemoPositions();
+    expect(held).toEqual([]);
+
+    expect(store.auditRows.some((a) => a.kind === 'demo_adjust')).toBe(false);
+    expect(Array.from(store.demoOrders.values()).some((r) => r.paperPositionId === 'adjustment')).toBe(false);
+  });
+
+  it('76. A short position is closed with a BUY', async () => {
+    store.demoOrders.set(
+      'entry-short-btc',
+      openRow({
+        paperOrderId: 'entry-short-btc',
+        symbol: 'BTCUSDT',
+        side: 'sell',
+        role: 'entry',
+        status: 'filled',
+        executedQty: 0.002,
+        avgPrice: 60_000,
+      })
+    );
+    venue.positions = [{ symbol: 'BTCUSDT', positionAmt: -0.002, entryPrice: 60_000, unrealizedProfit: 0 }];
+    requestFlatten(T);
+
+    const follower = new DemoFollower(config, deps);
+    await follower.tick(T);
+
+    const marketCalls = venue.calls.filter((c) => c.method === 'marketOrder');
+    expect(marketCalls.length).toBe(1);
+    expect(marketCalls[0].args).toEqual({
+      symbol: 'BTCUSDT',
+      side: 'BUY',
+      quantity: 0.002,
+      reduceOnly: true,
+      newClientOrderId: 'td-00000000000040009000000000000001',
+    });
+  });
+
+  it('77. The venue holds what the rows do not know', async () => {
+    venue.positions = [{ symbol: 'DOGEUSDT', positionAmt: 50, entryPrice: 0.1, unrealizedProfit: 0 }];
+    requestFlatten(T);
+
+    const follower = new DemoFollower(config, deps);
+    await follower.tick(T);
+
+    const marketCalls = venue.calls.filter((c) => c.method === 'marketOrder');
+    expect(marketCalls.length).toBe(1);
+    expect(marketCalls[0].args).toEqual({
+      symbol: 'DOGEUSDT',
+      side: 'SELL',
+      quantity: 50,
+      reduceOnly: true,
+      newClientOrderId: 'td-00000000000040009000000000000001',
+    });
+
+    venue.positions = [];
+    await follower.tick(T + 6_000);
+    // The first flat read rewrites nothing.
+    expect(Array.from(store.demoOrders.values()).filter((r) => r.paperPositionId === 'adjustment')).toHaveLength(0);
+    expect(store.state.flattenResult).toBeNull();
+    await follower.tick(T + 11_000);
+
+    const adjustRows = Array.from(store.demoOrders.values()).filter(
+      (r) => r.paperPositionId === 'adjustment'
+    );
+    expect(adjustRows.length).toBe(1);
+    const adj = adjustRows[0];
+    // A buy is priced at the ask.
+    expect(adj.paperPrice).toBe(0.5124);
+    expect(adj.status).toBe('filled');
+    expect(adj.reason).toBe('adjustment');
+    expect(adj.side).toBe('buy');
+    expect(adj.executedQty).toBe(50);
+    expect(adj.avgPrice).toBeNull();
+    expect(adj.venueOrderId).toBeNull();
+    expect(adj.commission).toBe(0);
+
+    const adjustAudits = store.auditRows.filter((a) => a.kind === 'demo_adjust');
+    expect(adjustAudits.length).toBe(1);
+    expect(adjustAudits[0].symbol).toBe('DOGEUSDT');
+    expect(adjustAudits[0].detail).toEqual({
+      paperOrderId: adj.paperOrderId,
+      symbol: 'DOGEUSDT',
+      qty: -50,
+    });
+
+    expect(store.state.flattenResult).toBe('done');
+    expect(await store.sumDemoPositions()).toEqual([]);
+  });
+
+  it('78. The rows hold what the venue does not', async () => {
+    seedHeldEntry();
+    venue.positions = [];
+    requestFlatten(T);
+
+    const follower = new DemoFollower(config, deps);
+    await follower.tick(T);
+    expect(Array.from(store.demoOrders.values()).filter((r) => r.paperPositionId === 'adjustment')).toHaveLength(0);
+    await follower.tick(T + 4_999);
+    expect(Array.from(store.demoOrders.values()).filter((r) => r.paperPositionId === 'adjustment')).toHaveLength(0);
+    await follower.tick(T + 5_000);
+
+    expect(venueCalls(venue, 'marketOrder')).toBe(0);
+
+    const adjustRows = Array.from(store.demoOrders.values()).filter(
+      (r) => r.paperPositionId === 'adjustment'
+    );
+    expect(adjustRows.length).toBe(1);
+    expect(adjustRows[0].side).toBe('sell');
+    expect(adjustRows[0].executedQty).toBe(195.3);
+    // A sell is priced at the bid.
+    expect(adjustRows[0].paperPrice).toBe(0.5122);
+
+    expect(await store.sumDemoPositions()).toEqual([]);
+    expect(store.state.flattenResult).toBe('done');
+  });
+
+  it('79. Two positions take two ticks', async () => {
+    venue.positions = [
+      { symbol: 'XRPUSDT', positionAmt: 195.3, entryPrice: 0.5123, unrealizedProfit: 0 },
+      { symbol: 'BTCUSDT', positionAmt: -0.002, entryPrice: 60_000, unrealizedProfit: 0 },
+    ];
+    requestFlatten(T);
+
+    const follower = new DemoFollower(config, deps);
+    await follower.tick(T);
+
+    let marketCalls = venue.calls.filter((c) => c.method === 'marketOrder');
+    expect(marketCalls.length).toBe(1);
+    expect(marketCalls[0].args).toEqual({
+      symbol: 'BTCUSDT',
+      side: 'BUY',
+      quantity: 0.002,
+      reduceOnly: true,
+      newClientOrderId: 'td-00000000000040009000000000000001',
+    });
+
+    venue.positions = [{ symbol: 'XRPUSDT', positionAmt: 195.3, entryPrice: 0.5123, unrealizedProfit: 0 }];
+
+    await follower.tick(T + 6_000);
+
+    marketCalls = venue.calls.filter((c) => c.method === 'marketOrder');
+    expect(marketCalls.length).toBe(2);
+    expect(marketCalls[1].args).toEqual({
+      symbol: 'XRPUSDT',
+      side: 'SELL',
+      quantity: 195.3,
+      reduceOnly: true,
+      newClientOrderId: 'td-00000000000040009000000000000002',
+    });
+  });
+
+  it('80. A dry run', async () => {
+    config.enabled = false;
+    venue.positions = [XRP_HELD];
+    requestFlatten(T);
+    store.state.halted = false;
+
+    const follower = new DemoFollower(config, deps);
+    await follower.tick(T);
+
+    expect(store.state.flattenResult).toBe('disabled');
+    expect(venueCalls(venue, 'marketOrder')).toBe(0);
+    expect(storeCalls(store, 'haltDemo')).toBe(0);
+    expect(store.demoOrders.size).toBe(0);
+  });
+
+  it('81. Not halted yet', async () => {
+    seedHeldEntry();
+    store.state.halted = false;
+    store.state.haltReason = null;
+    store.state.flattenRequestedAt = T;
+    store.state.flattenRequestedBy = 'owner';
+    store.state.flattenHandledAt = null;
+    store.state.flattenResult = null;
+
+    const follower = new DemoFollower(config, deps);
+    await follower.tick(T);
+
+    expect(storeCalls(store, 'haltDemo')).toBe(1);
+    expect(store.state.haltReason).toBe('flatten');
+    expect(venueCalls(venue, 'marketOrder')).toBe(1);
+  });
+
+  it('82. An open row that never went to the venue', async () => {
+    const unplacedExit = exitRow({
+      sentAt: null,
+      status: 'pending',
+    });
+    store.demoOrders.set(unplacedExit.paperOrderId, unplacedExit);
+    venue.positions = [XRP_HELD];
+    requestFlatten(T);
+
+    const follower = new DemoFollower(config, deps);
+    await follower.tick(T);
+
+    expect(store.demoOrders.get(unplacedExit.paperOrderId)!.status).toBe('rejected');
+    expect(store.demoOrders.get(unplacedExit.paperOrderId)!.reason).toBe('flattened');
+    expect(venueCalls(venue, 'orderByClientId')).toBe(0);
+    expect(venueCalls(venue, 'marketOrder')).toBe(1);
+  });
+
+  it('83. An open row that may be on the venue', async () => {
+    // (a) The query answers FILLED with a price: the row is filled, and the venue (which the test sets flat) needs no order: done.
+    const sA = new FakeFollowerStore();
+    const vA = new FakeFollowerVenue();
+    const rowA = exitRow({ sentAt: T - 40_000, createdAt: T - 40_000, status: 'unknown' });
+    sA.demoOrders.set(rowA.paperOrderId, rowA);
+    vA.orderByClientIdMap.set(`${rowA.symbol}:${rowA.clientOrderId}`, venueOrder({
+      orderId: 101,
+      status: 'FILLED',
+      executedQty: 195.3,
+      avgPrice: 0.5123,
+    }));
+    vA.positions = [];
+    requestFlatten(T, sA);
+    const fA = new DemoFollower(config, { ...deps, store: sA, venue: vA });
+    await fA.tick(T);
+    expect(sA.demoOrders.get(rowA.paperOrderId)!.status).toBe('filled');
+    expect(venueCalls(vA, 'marketOrder')).toBe(0);
+    // The fill left the rows short against a flat venue: they are set right after a second flat read.
+    expect(sA.state.flattenResult).toBeNull();
+    await fA.tick(T + 5_000);
+    expect(sA.state.flattenResult).toBe('done');
+    expect(await sA.sumDemoPositions()).toEqual([]);
+
+    // (b) The query answers NEW: nothing is sent and the request stays pending.
+    const sB = new FakeFollowerStore();
+    const vB = new FakeFollowerVenue();
+    const rowB = exitRow({ sentAt: T - 40_000, createdAt: T - 40_000, status: 'unknown' });
+    sB.demoOrders.set(rowB.paperOrderId, rowB);
+    vB.orderByClientIdMap.set(`${rowB.symbol}:${rowB.clientOrderId}`, venueOrder({
+      orderId: 102,
+      status: 'NEW',
+      executedQty: 0,
+    }));
+    vB.positions = [XRP_HELD];
+    requestFlatten(T, sB);
+    const fB = new DemoFollower(config, { ...deps, store: sB, venue: vB });
+    await fB.tick(T);
+    expect(venueCalls(vB, 'marketOrder')).toBe(0);
+    expect(sB.state.flattenHandledAt).toBeNull();
+
+    // (c) The query answers null: the row is rejected with not_placed and the flatten goes on.
+    const sC = new FakeFollowerStore();
+    const vC = new FakeFollowerVenue();
+    const rowC = exitRow({ sentAt: T - 40_000, createdAt: T - 40_000, status: 'unknown', venueOrderId: null });
+    sC.demoOrders.set(rowC.paperOrderId, rowC);
+    vC.orderByClientIdMap.set(`${rowC.symbol}:${rowC.clientOrderId}`, null);
+    vC.positions = [XRP_HELD];
+    requestFlatten(T, sC);
+    const fC = new DemoFollower(config, { ...deps, store: sC, venue: vC });
+    await fC.tick(T);
+    expect(sC.demoOrders.get(rowC.paperOrderId)!.status).toBe('rejected');
+    expect(sC.demoOrders.get(rowC.paperOrderId)!.reason).toBe('not_placed');
+    expect(venueCalls(vC, 'marketOrder')).toBe(1);
+
+    // (d) The query answers null but the row holds venueOrderId: 777: the row stays open and the request stays pending.
+    const sD = new FakeFollowerStore();
+    const vD = new FakeFollowerVenue();
+    const rowD = exitRow({ sentAt: T - 40_000, createdAt: T - 40_000, status: 'unknown', venueOrderId: 777 });
+    sD.demoOrders.set(rowD.paperOrderId, rowD);
+    vD.orderByClientIdMap.set(`${rowD.symbol}:${rowD.clientOrderId}`, null);
+    vD.positions = [XRP_HELD];
+    requestFlatten(T, sD);
+    const fD = new DemoFollower(config, { ...deps, store: sD, venue: vD });
+    await fD.tick(T);
+    expect(sD.demoOrders.get(rowD.paperOrderId)!.status).toBe('unknown');
+    expect(sD.state.flattenHandledAt).toBeNull();
+    expect(venueCalls(vD, 'marketOrder')).toBe(0);
+
+    // (e) The query answers another order id than the row's venueOrderId: the request ends gave_up.
+    const sE = new FakeFollowerStore();
+    const vE = new FakeFollowerVenue();
+    const rowE = exitRow({ sentAt: T - 40_000, createdAt: T - 40_000, status: 'unknown', venueOrderId: 777 });
+    sE.demoOrders.set(rowE.paperOrderId, rowE);
+    vE.orderByClientIdMap.set(`${rowE.symbol}:${rowE.clientOrderId}`, venueOrder({
+      orderId: 999,
+      status: 'FILLED',
+      executedQty: 195.3,
+      avgPrice: 0.5123,
+    }));
+    requestFlatten(T, sE);
+    const fE = new DemoFollower(config, { ...deps, store: sE, venue: vE });
+    await fE.tick(T);
+    expect(sE.state.flattenResult).toBe('gave_up');
+
+    // (f) The row was sent 1 s ago: no query.
+    const sF = new FakeFollowerStore();
+    const vF = new FakeFollowerVenue();
+    const rowF = exitRow({ sentAt: T - 1_000, createdAt: T - 1_000, status: 'unknown' });
+    sF.demoOrders.set(rowF.paperOrderId, rowF);
+    requestFlatten(T, sF);
+    const fF = new DemoFollower(config, { ...deps, store: sF, venue: vF });
+    await fF.tick(T);
+    expect(venueCalls(vF, 'orderByClientId')).toBe(0);
+  });
+
+  it('84. A row claimed by a live other instance stops the flatten for this tick', async () => {
+    const row = exitRow({
+      claimedBy: 'inst-other-99',
+      claimedAt: T - 10_000,
+      sentAt: T - 10_000,
+      status: 'unknown',
+    });
+    store.demoOrders.set(row.paperOrderId, row);
+    venue.positions = [XRP_HELD];
+    requestFlatten(T);
+
+    const follower = new DemoFollower(config, deps);
+    await follower.tick(T);
+
+    expect(venueCalls(venue, 'orderByClientId')).toBe(0);
+    expect(venueCalls(venue, 'openPositions')).toBe(0);
+    expect(venueCalls(venue, 'marketOrder')).toBe(0);
+    expect(store.state.flattenHandledAt).toBeNull();
+  });
+
+  it('85. A resting order on the venue', async () => {
+    venue.openOrdersList = [venueOrder({ status: 'NEW' })];
+    requestFlatten(T);
+
+    const follower = new DemoFollower(config, deps);
+    await follower.tick(T);
+
+    expect(store.state.flattenResult).toBe('open_order_on_venue');
+    expect(venueCalls(venue, 'marketOrder')).toBe(0);
+  });
+
+  it('86. A venue that cannot be read', async () => {
+    venue.openPositionsError = new Error('simulated network drop');
+    requestFlatten(T);
+
+    const follower = new DemoFollower(config, deps);
+    await expect(follower.tick(T)).resolves.toBeUndefined();
+
+    expect(venueCalls(venue, 'marketOrder')).toBe(0);
+    expect(store.state.flattenHandledAt).toBeNull();
+    expect(allLogs.some((l) => l.event === 'demo_venue_error')).toBe(true);
+  });
+
+  it('87. The deadline', async () => {
+    // At exactly 300,000 ms it is still worked on
+    const s1 = new FakeFollowerStore();
+    const v1 = new FakeFollowerVenue();
+    v1.positions = [XRP_HELD];
+    requestFlatten(T, s1);
+    const f1 = new DemoFollower(config, { ...deps, store: s1, venue: v1 });
+    await f1.tick(T + 300_000);
+    expect(venueCalls(v1, 'openPositions')).toBe(1);
+    expect(venueCalls(v1, 'marketOrder')).toBe(1);
+
+    // A pending request 300,001 ms old ends gave_up without a venue call
+    const s2 = new FakeFollowerStore();
+    const v2 = new FakeFollowerVenue();
+    v2.positions = [XRP_HELD];
+    requestFlatten(T, s2);
+    const f2 = new DemoFollower(config, { ...deps, store: s2, venue: v2 });
+    await f2.tick(T + 300_001);
+    expect(s2.state.flattenResult).toBe('gave_up');
+    expect(venueCalls(v2, 'openPositions')).toBe(0);
+    expect(venueCalls(v2, 'marketOrder')).toBe(0);
+  });
+
+  it('88. The order limit of one coin', async () => {
+    // The venue keeps holding the position whatever is sent.
+    venue.positions = [XRP_HELD];
+    requestFlatten(T);
+
+    const follower = new DemoFollower(config, deps);
+    for (let i = 0; i <= 6; i++) {
+      await follower.tick(T + i * 6_000);
+    }
+
+    const sent = venue.calls.filter((c) => c.method === 'marketOrder').map((c) => (c.args as { newClientOrderId: string }).newClientOrderId);
+    expect(sent).toHaveLength(3);
+    expect(new Set(sent).size).toBe(3);
+    expect(store.state.flattenResult).toBe('gave_up');
+  });
+
+  it('89. A flatten order the venue refuses for certain', async () => {
+    venue.positions = [XRP_HELD];
+    requestFlatten(T);
+
+    venue.marketOrderQueue.push(
+      new DemoExecutionError('ReduceOnly Order is rejected.', 400, -2022)
+    );
+
+    const follower = new DemoFollower(config, deps);
+    await follower.tick(T);
+
+    const row1 = store.demoOrders.get('00000000-0000-4000-9000-000000000001')!;
+    expect(row1).toBeDefined();
+    expect(row1.status).toBe('pending');
+    expect(row1.venueCode).toBe(-2022);
+
+    await follower.tick(T + 10_000);
+    expect(venueCalls(venue, 'marketOrder')).toBe(1);
+
+    await follower.tick(T + 35_000);
+
+    expect(store.demoOrders.get('00000000-0000-4000-9000-000000000001')!.status).toBe('rejected');
+    expect(store.demoOrders.get('00000000-0000-4000-9000-000000000001')!.reason).toBe('not_placed');
+
+    const marketCalls = venue.calls.filter((c) => c.method === 'marketOrder');
+    expect(marketCalls.length).toBe(2);
+    expect(marketCalls[1].args).toEqual({
+      symbol: 'XRPUSDT',
+      side: 'SELL',
+      quantity: 195.3,
+      reduceOnly: true,
+      newClientOrderId: 'td-00000000000040009000000000000002',
+    });
+  });
+
+  it('90. A flatten order with an unknown outcome', async () => {
+    venue.positions = [XRP_HELD];
+    requestFlatten(T);
+
+    venue.marketOrderQueue.push(new DemoNetworkError('timeout', true));
+
+    const follower = new DemoFollower(config, deps);
+    await follower.tick(T);
+
+    const row = store.demoOrders.get('00000000-0000-4000-9000-000000000001')!;
+    expect(row.status).toBe('unknown');
+
+    venue.orderByClientIdMap.set(
+      `XRPUSDT:td-00000000000040009000000000000001`,
+      venueOrder({
+        orderId: 555,
+        clientOrderId: 'td-00000000000040009000000000000001',
+        status: 'FILLED',
+        executedQty: 195.3,
+        avgPrice: 0.5123,
+      })
+    );
+    venue.positions = [];
+
+    await follower.tick(T + 2_500);
+
+    // The row is settled by the query. The venue is not read yet: an order of unknown outcome
+    // counts as a send, and the settle time runs from it.
+    expect(store.demoOrders.get('00000000-0000-4000-9000-000000000001')!.status).toBe('filled');
+    expect(store.state.flattenResult).toBeNull();
+    expect(venueCalls(venue, 'openPositions')).toBe(1);
+
+    // The fill left the rows short against a flat venue: two flat reads a settle time apart.
+    await follower.tick(T + 5_000);
+    expect(store.state.flattenResult).toBeNull();
+    await follower.tick(T + 10_000);
+    expect(store.state.flattenResult).toBe('done');
+    expect(venueCalls(venue, 'marketOrder')).toBe(1);
+  });
+
+  it('91. An old tick sends nothing', async () => {
+    venue.positions = [XRP_HELD];
+    requestFlatten(T);
+
+    const origOpenPositions = venue.openPositions.bind(venue);
+    venue.openPositions = async () => {
+      mono += 6_000;
+      return origOpenPositions();
+    };
+
+    const follower = new DemoFollower(config, deps);
+    await follower.tick(T);
+
+    expect(store.demoOrders.size).toBe(0);
+    expect(venueCalls(venue, 'marketOrder')).toBe(0);
+  });
+
+  it('92. Nothing else runs while a flatten is pending', async () => {
+    requestFlatten(T);
+    store.paperOrders.push(basePaperOrder);
+    store.paperFills.set(basePaperOrder.orderId, basePaperFill);
+
+    const follower = new DemoFollower(config, deps);
+    await follower.tick(T);
+
+    expect(store.state.flattenResult).toBe('done');
+    expect(storeCalls(store, 'listPaperOrders')).toBe(0);
+    expect(store.demoOrders.has(basePaperOrder.orderId)).toBe(false);
+
+    expect(store.state.halted).toBe(true);
+    await follower.tick(T + 1_000);
+    expect(storeCalls(store, 'listPaperOrders')).toBe(0);
+    expect(store.demoOrders.has(basePaperOrder.orderId)).toBe(false);
+  });
+
+  it('93. The count starts over with a new request', async () => {
+    seedHeldEntry();
+    requestFlatten(T);
+
+    const follower = new DemoFollower(config, deps);
+    await follower.tick(T);
+    venue.positions = [];
+    await follower.tick(T + 6_000);
+    expect(store.state.flattenResult).toBe('done');
+
+    const firstAudit = store.auditRows.find((a) => a.kind === 'demo_flatten_result')!;
+    expect(firstAudit.detail.sends).toBe(1);
+
+    requestFlatten(T + 100_000);
+    await follower.tick(T + 100_000);
+
+    const audits = store.auditRows.filter((a) => a.kind === 'demo_flatten_result');
+    expect(audits.length).toBe(2);
+    expect(audits[1].detail.sends).toBe(0);
+    expect(store.state.flattenResult).toBe('done');
+  });
+
+  it('94. Part C, an exit after a flatten', async () => {
+    seedHeldEntry();
+    requestFlatten(T);
+
+    const follower = new DemoFollower(config, deps);
+    await follower.tick(T);
+    venue.positions = [];
+    await follower.tick(T + 6_000);
+    expect(store.state.flattenResult).toBe('done');
+    expect(venueCalls(venue, 'marketOrder')).toBe(1);
+
+    store.state.halted = false;
+    store.state.changedAt = T + 10_000;
+
+    addPaperExit(T + 11_000);
+    await follower.tick(T + 11_000);
+
+    const exitRecord = store.demoOrders.get(EXIT_ID)!;
+    expect(exitRecord).toBeDefined();
+    expect(exitRecord.status).toBe('skipped');
+    expect(exitRecord.reason).toBe('no_demo_position');
+    expect(venueCalls(venue, 'marketOrder')).toBe(1);
+    expect(store.state.halted).toBe(false);
+  });
+
+  it('95. Part C does not touch a normal exit', async () => {
+    seedHeldEntry();
+    addPaperExit(T + 1_000);
+
+    const follower = new DemoFollower(config, deps);
+    await follower.tick(T + 1_000);
+
+    const exitRecord = store.demoOrders.get(EXIT_ID)!;
+    expect(exitRecord).toBeDefined();
+    expect(exitRecord.status).toBe('filled');
+    expect(venueCalls(venue, 'marketOrder')).toBe(1);
+  });
+
+  it('96. The constructor refuses a missing newId with a RangeError', () => {
+    expect(
+      () => new DemoFollower(config, { ...deps, newId: undefined as unknown as () => string })
+    ).toThrow(RangeError);
+    expect(
+      () => new DemoFollower(config, { ...deps, newId: 'not-a-fn' as unknown as () => string })
+    ).toThrow(RangeError);
+  });
+
+  it('97. finish runs once', async () => {
+    requestFlatten(T);
+    store.markDemoFlattenHandled = async () => false;
+
+    const follower = new DemoFollower(config, deps);
+    await follower.tick(T);
+
+    expect(store.auditRows.some((a) => a.kind === 'demo_flatten_result')).toBe(false);
+  });
+
+  // Main session review of the flatten, 2026-11-16.
+
+  it('98. A working order found during a flatten writes nothing and keeps the request pending', async () => {
+    seedHeldEntry();
+    addPaperExit(T + 100_000);
+    store.demoOrders.set(
+      EXIT_ID,
+      exitRow({ status: 'unknown', attempts: 1, sentAt: T + 100_000, createdAt: T + 100_000, claimedAt: T + 100_000 })
+    );
+    venue.orderByClientIdMap.set(`XRPUSDT:${EXIT_CLIENT_ID}`, venueOrder({ status: 'NEW', executedQty: 0, avgPrice: 0 }));
+    requestFlatten(T + 130_000);
+    const follower = new DemoFollower(config, deps);
+    await follower.tick(T + 140_000);
+    expect(storeCalls(store, 'recordDemoResult')).toBe(0);
+    expect(venueCalls(venue, 'openPositions')).toBe(0);
+    expect(venueCalls(venue, 'marketOrder')).toBe(0);
+    expect(store.state.flattenResult).toBeNull();
+  });
+
+  it('99. A row that cannot be ended (its claim is lost) stops the flatten before the venue is read', async () => {
+    seedHeldEntry();
+    addPaperExit(T + 100_000);
+    // Sent 40 s ago by another instance whose claim is stale: the outcome needs a claim to be written.
+    store.demoOrders.set(
+      EXIT_ID,
+      exitRow({
+        status: 'unknown',
+        attempts: 1,
+        sentAt: T + 60_000,
+        createdAt: T + 60_000,
+        claimedBy: 'inst-other-9',
+        claimedAt: T + 60_000,
+      })
+    );
+    venue.orderByClientIdMap.set(`XRPUSDT:${EXIT_CLIENT_ID}`, venueOrder());
+    store.claimDemoSend = async (q) => {
+      store.calls.push({ method: 'claimDemoSend', args: q });
+      return null;
+    };
+    requestFlatten(T + 130_000);
+    const follower = new DemoFollower(config, deps);
+    await follower.tick(T + 140_000);
+    expect(store.demoOrders.get(EXIT_ID)!.status).toBe('unknown');
+    expect(venueCalls(venue, 'openPositions')).toBe(0);
+    expect(venueCalls(venue, 'marketOrder')).toBe(0);
+    expect(store.state.flattenResult).toBeNull();
+  });
+
+  it('100. A flatten row whose claim is refused is not sent', async () => {
+    seedHeldEntry();
+    requestFlatten(T + 100_000);
+    store.claimDemoSend = async (q) => {
+      store.calls.push({ method: 'claimDemoSend', args: q });
+      return null;
+    };
+    const follower = new DemoFollower(config, deps);
+    await follower.tick(T + 101_000);
+    expect(storeCalls(store, 'claimDemoSend')).toBe(1);
+    expect(venueCalls(venue, 'marketOrder')).toBe(0);
+    expect(store.state.flattenResult).toBeNull();
+  });
+
+  it('101. When the rows cannot be brought to zero the request ends gave_up, never done', async () => {
+    // The rows hold a position the venue does not, and the bookkeeping row cannot be written.
+    seedHeldEntry();
+    venue.positions = [];
+    requestFlatten(T + 100_000);
+    const realInsert = store.insertDemoOrder.bind(store);
+    store.insertDemoOrder = async (rec) => {
+      if (rec.paperPositionId === 'adjustment') {
+        store.calls.push({ method: 'insertDemoOrder', args: rec });
+        return false;
+      }
+      return realInsert(rec);
+    };
+    const follower = new DemoFollower(config, deps);
+    await follower.tick(T + 101_000);
+    await follower.tick(T + 106_000);
+    expect(store.state.flattenResult).toBe('gave_up');
+    expect(venueCalls(venue, 'marketOrder')).toBe(0);
+    expect(store.state.halted).toBe(true);
+    // A row that was not written is not audited as written.
+    expect(store.auditRows.filter((a) => a.kind === 'demo_adjust')).toHaveLength(0);
+  });
+
+  // Opus review of the flatten, 2026-11-16.
+
+  const BTC_HELD: DemoPosition = { symbol: 'BTCUSDT', positionAmt: 0.002, entryPrice: 76_000, unrealizedProfit: 0 };
+  const adjustments = (s: FakeFollowerStore = store) =>
+    Array.from(s.demoOrders.values()).filter((r) => r.paperPositionId === 'adjustment');
+  const flattenRows = (s: FakeFollowerStore = store) =>
+    Array.from(s.demoOrders.values()).filter((r) => r.paperPositionId === 'flatten');
+
+  it('102. Every coin gets its turn: one the venue will not fill does not keep another from being closed', async () => {
+    seedHeldEntry();
+    venue.positions = [BTC_HELD, XRP_HELD];
+    requestFlatten(T + 100_000);
+    // Each BTC order expires unfilled, each XRP order fills.
+    const answer = (args: unknown): DemoOrderResult => {
+      const a = args as { symbol: string; newClientOrderId: string; quantity: number };
+      if (a.symbol === 'BTCUSDT') {
+        return venueOrder({ orderId: 900 + venue.calls.length, clientOrderId: a.newClientOrderId, symbol: 'BTCUSDT', status: 'EXPIRED', origQty: a.quantity, executedQty: 0, avgPrice: 0 });
+      }
+      venue.positions = venue.positions.filter((p) => p.symbol !== 'XRPUSDT');
+      return venueOrder({ orderId: 900 + venue.calls.length, clientOrderId: a.newClientOrderId, executedQty: a.quantity });
+    };
+    for (let i = 0; i < 8; i++) venue.marketOrderQueue.push(answer);
+    const follower = new DemoFollower(config, deps);
+    for (let i = 0; i < 8; i++) await follower.tick(T + 101_000 + i * 6_000);
+
+    const symbols = venue.calls.filter((c) => c.method === 'marketOrder').map((c) => (c.args as { symbol: string }).symbol);
+    // BTC first (alphabetical tie), then XRP, then BTC twice more: its limit of three.
+    expect(symbols).toEqual(['BTCUSDT', 'XRPUSDT', 'BTCUSDT', 'BTCUSDT']);
+    expect(flattenRows().find((r) => r.symbol === 'XRPUSDT')!.status).toBe('filled');
+    expect(store.state.flattenResult).toBe('gave_up');
+  });
+
+  it('103. The flatten order carries the venue quantity, not the rows quantity', async () => {
+    seedHeldEntry();
+    store.demoOrders.get(basePaperOrder.orderId)!.executedQty = 100;
+    venue.positions = [XRP_HELD];
+    requestFlatten(T + 100_000);
+    await new DemoFollower(config, deps).tick(T + 101_000);
+    const order = venue.calls.find((c) => c.method === 'marketOrder')!.args as { quantity: number };
+    expect(order.quantity).toBe(195.3);
+  });
+
+  it('104. A position the venue reports without a usable number stops the flatten and is not read again at once', async () => {
+    seedHeldEntry();
+    venue.positions = [{ symbol: 'XRPUSDT', positionAmt: Number.NaN, entryPrice: 0.5, unrealizedProfit: 0 }];
+    requestFlatten(T + 100_000);
+    const follower = new DemoFollower(config, deps);
+    await follower.tick(T + 101_000);
+    await follower.tick(T + 102_000);
+    expect(venueCalls(venue, 'openPositions')).toBe(1);
+    await follower.tick(T + 106_000);
+    expect(venueCalls(venue, 'openPositions')).toBe(2);
+    expect(venueCalls(venue, 'marketOrder')).toBe(0);
+    expect(adjustments()).toHaveLength(0);
+    expect(store.state.flattenResult).toBeNull();
+  });
+
+  it('105. A venue that cannot be read is asked again only after the settle time', async () => {
+    seedHeldEntry();
+    venue.openPositionsError = new Error('429');
+    requestFlatten(T + 100_000);
+    const follower = new DemoFollower(config, deps);
+    for (const dt of [0, 1_000, 2_000, 3_000, 4_000]) await follower.tick(T + 101_000 + dt);
+    expect(venueCalls(venue, 'openPositions')).toBe(1);
+    await follower.tick(T + 106_000);
+    expect(venueCalls(venue, 'openPositions')).toBe(2);
+  });
+
+  it('106. A resting conditional order also ends the request open_order_on_venue', async () => {
+    seedHeldEntry();
+    venue.openAlgoOrdersList = [{ algoId: 1 }];
+    requestFlatten(T + 100_000);
+    await new DemoFollower(config, deps).tick(T + 101_000);
+    expect(store.state.flattenResult).toBe('open_order_on_venue');
+    expect(venueCalls(venue, 'marketOrder')).toBe(0);
+  });
+
+  it('107. The flatten row is priced at the touch (bid for a sell, ask for a buy), or at the entry price when the touch fails', async () => {
+    seedHeldEntry();
+    requestFlatten(T + 100_000);
+    await new DemoFollower(config, deps).tick(T + 101_000);
+    expect(flattenRows()[0].side).toBe('sell');
+    expect(flattenRows()[0].paperPrice).toBe(0.5122);
+
+    const s = new FakeFollowerStore();
+    const v = new FakeFollowerVenue();
+    v.positions = [{ symbol: 'XRPUSDT', positionAmt: -195.3, entryPrice: 0.5123, unrealizedProfit: 0 }];
+    requestFlatten(T + 100_000, s);
+    await new DemoFollower(config, { ...deps, store: s, venue: v }).tick(T + 101_000);
+    expect(flattenRows(s)[0].side).toBe('buy');
+    expect(flattenRows(s)[0].paperPrice).toBe(0.5124);
+
+    const s2 = new FakeFollowerStore();
+    const v2 = new FakeFollowerVenue();
+    v2.positions = [XRP_HELD];
+    v2.bookTickerError = new Error('no quote');
+    requestFlatten(T + 100_000, s2);
+    await new DemoFollower(config, { ...deps, store: s2, venue: v2 }).tick(T + 101_000);
+    expect(venueCalls(v2, 'marketOrder')).toBe(1);
+    expect(flattenRows(s2)[0].paperPrice).toBe(0.5123);
+  });
+
+  it('108. An open row found ended without a fill is closed in the records and the flatten goes on in the same tick', async () => {
+    seedHeldEntry();
+    addPaperExit(T + 50_000);
+    store.demoOrders.set(EXIT_ID, exitRow({ status: 'unknown', attempts: 1, sentAt: T + 60_000, createdAt: T + 60_000, claimedAt: T + 60_000 }));
+    venue.orderByClientIdMap.set(`XRPUSDT:${EXIT_CLIENT_ID}`, venueOrder({ status: 'EXPIRED', executedQty: 0, avgPrice: 0 }));
+    requestFlatten(T + 100_000);
+    await new DemoFollower(config, deps).tick(T + 101_000);
+    expect(store.demoOrders.get(EXIT_ID)!.status).toBe('rejected');
+    expect(store.demoOrders.get(EXIT_ID)!.reason).toBe('no_fill');
+    expect(venueCalls(venue, 'marketOrder')).toBe(1);
+  });
+
+  it('109. Open rows of a dead instance are taken over and ended, then the flatten goes on', async () => {
+    // Never sent, claimed 120 s ago by another instance.
+    seedHeldEntry();
+    addPaperExit(T + 50_000);
+    store.demoOrders.set(EXIT_ID, exitRow({ claimedBy: 'inst-other-9', claimedAt: T - 19_000, createdAt: T - 19_000 }));
+    requestFlatten(T + 100_000);
+    await new DemoFollower(config, deps).tick(T + 101_000);
+    expect(store.demoOrders.get(EXIT_ID)!.status).toBe('rejected');
+    expect(store.demoOrders.get(EXIT_ID)!.reason).toBe('flattened');
+    expect(store.demoOrders.get(EXIT_ID)!.claimedBy).toBe('inst-test-01');
+    expect(venueCalls(venue, 'marketOrder')).toBe(1);
+
+    // Sent 120 s ago by another instance, the venue does not know it.
+    const s = new FakeFollowerStore();
+    const v = new FakeFollowerVenue();
+    seedHeldEntry(s, v);
+    addPaperExit(T + 50_000, s);
+    s.demoOrders.set(EXIT_ID, exitRow({ status: 'unknown', attempts: 1, sentAt: T - 19_000, claimedBy: 'inst-other-9', claimedAt: T - 19_000, createdAt: T - 19_000 }));
+    requestFlatten(T + 100_000, s);
+    await new DemoFollower(config, { ...deps, store: s, venue: v }).tick(T + 101_000);
+    expect(s.demoOrders.get(EXIT_ID)!.status).toBe('rejected');
+    expect(s.demoOrders.get(EXIT_ID)!.reason).toBe('not_placed');
+    expect(s.demoOrders.get(EXIT_ID)!.claimedBy).toBe('inst-test-01');
+    expect(venueCalls(v, 'marketOrder')).toBe(1);
+  });
+
+  it('110. Without a quote no bookkeeping row is written, and with two coins both are set right', async () => {
+    seedHeldEntry();
+    venue.positions = [];
+    venue.bookTickerError = new Error('no quote');
+    requestFlatten(T + 100_000);
+    const follower = new DemoFollower(config, deps);
+    await follower.tick(T + 101_000);
+    await follower.tick(T + 106_000);
+    expect(adjustments()).toHaveLength(0);
+    expect(store.state.flattenResult).toBeNull();
+    // Not tried again at once.
+    const quotes = venueCalls(venue, 'bookTicker');
+    await follower.tick(T + 107_000);
+    expect(venueCalls(venue, 'bookTicker')).toBe(quotes);
+
+    // Two coins in the rows, the venue flat.
+    const s = new FakeFollowerStore();
+    const v = new FakeFollowerVenue();
+    seedHeldEntry(s, v);
+    s.demoOrders.set(
+      '99999999-9999-4999-8999-999999999999',
+      openRow({
+        paperOrderId: '99999999-9999-4999-8999-999999999999',
+        clientOrderId: 'td-99999999999949998999999999999999',
+        symbol: 'BTCUSDT',
+        side: 'sell',
+        status: 'filled',
+        attempts: 1,
+        sentAt: T,
+        executedQty: 0.002,
+        avgPrice: 76_000,
+        commission: 0.01,
+      })
+    );
+    v.positions = [];
+    requestFlatten(T + 100_000, s);
+    const f = new DemoFollower(config, { ...deps, store: s, venue: v });
+    await f.tick(T + 101_000);
+    await f.tick(T + 106_000);
+    expect(adjustments(s).map((r) => `${r.symbol}:${r.side}:${r.executedQty}`).sort()).toEqual([
+      'BTCUSDT:buy:0.002',
+      'XRPUSDT:sell:195.3',
+    ]);
+    expect(s.state.flattenResult).toBe('done');
+    expect(s.auditRows.filter((a) => a.kind === 'demo_adjust')).toHaveLength(2);
+  });
+
+  it('111. One wrongly empty answer of the venue does not rewrite the rows', async () => {
+    seedHeldEntry();
+    requestFlatten(T + 100_000);
+    const follower = new DemoFollower(config, deps);
+    // The venue answers "no positions" once, although it holds one.
+    venue.positions = [];
+    await follower.tick(T + 101_000);
+    expect(adjustments()).toHaveLength(0);
+    venue.positions = [XRP_HELD];
+    await follower.tick(T + 106_000);
+    expect(adjustments()).toHaveLength(0);
+    expect(venueCalls(venue, 'marketOrder')).toBe(1);
+    // The order filled, so the rows and the flat venue agree: done, with no bookkeeping row at all.
+    venue.positions = [];
+    await follower.tick(T + 112_000);
+    expect(adjustments()).toHaveLength(0);
+    expect(store.state.flattenResult).toBe('done');
+    expect(await store.sumDemoPositions()).toEqual([]);
+  });
+
+  it('111b. The two flat reads must be a settle time apart, and a position seen in between starts the count over', async () => {
+    // The rows hold XRP, the venue does not (closed by hand).
+    seedHeldEntry();
+    venue.positions = [];
+    requestFlatten(T + 100_000);
+    const follower = new DemoFollower(config, deps);
+    await follower.tick(T + 101_000);
+    // A position shows up in another coin and is closed by the flatten.
+    venue.positions = [BTC_HELD];
+    venue.marketOrderQueue.push((args: unknown) => {
+      const a = args as { newClientOrderId: string; quantity: number };
+      venue.positions = [];
+      return venueOrder({ orderId: 801, clientOrderId: a.newClientOrderId, symbol: 'BTCUSDT', origQty: a.quantity, executedQty: a.quantity, avgPrice: 76_000 });
+    });
+    await follower.tick(T + 106_000);
+    expect(venueCalls(venue, 'marketOrder')).toBe(1);
+    expect(adjustments()).toHaveLength(0);
+    // Flat again: this is the FIRST flat read of a new count, so nothing is rewritten yet.
+    await follower.tick(T + 112_000);
+    expect(adjustments()).toHaveLength(0);
+    expect(store.state.flattenResult).toBeNull();
+    await follower.tick(T + 117_000);
+    expect(store.state.flattenResult).toBe('done');
+    expect(adjustments().map((r) => r.symbol).sort()).toEqual(['BTCUSDT', 'XRPUSDT']);
+  });
+
+  it('112. A halt that cannot be written rejects the tick before anything is sent', async () => {
+    seedHeldEntry();
+    store.state.flattenRequestedAt = T + 100_000;
+    store.state.flattenRequestedBy = 'owner';
+    store.throwOn('haltDemo');
+    const follower = new DemoFollower(config, deps);
+    await expect(follower.tick(T + 101_000)).rejects.toThrow('simulated store failure');
+    expect(venueCalls(venue, 'marketOrder')).toBe(0);
+    expect(venueCalls(venue, 'openPositions')).toBe(0);
+  });
+
+  it('113. A flatten row left open by a request that is over is settled, never sent again, and halts nothing', async () => {
+    const leftover = (over: Partial<TraderDemoOrderRecord>): TraderDemoOrderRecord =>
+      openRow({
+        paperOrderId: '00000000-0000-4000-9000-0000000000aa',
+        clientOrderId: 'td-0000000000004000900000000000 00aa'.replace(' ', ''),
+        paperPositionId: 'flatten',
+        role: 'exit',
+        side: 'sell',
+        reduceOnly: true,
+        late: true,
+        claimedBy: 'inst-test-01',
+        claimedAt: T,
+        ...over,
+      });
+    const key = 'XRPUSDT:td-000000000000400090000000000000aa';
+    // (a) Sent, unknown, and the venue does not know it: ended, not sent.
+    seedHeldEntry();
+    store.demoOrders.set('00000000-0000-4000-9000-0000000000aa', leftover({ status: 'unknown', attempts: 1, sentAt: T }));
+    venue.orderByClientIdMap.set(key, null);
+    await new DemoFollower(config, deps).tick(T + 40_000);
+    expect(store.demoOrders.get('00000000-0000-4000-9000-0000000000aa')!.reason).toBe('flatten_ended');
+    expect(venueCalls(venue, 'marketOrder')).toBe(0);
+    expect(store.state.halted).toBe(false);
+
+    // (b) The venue knows it as ended without a fill: recorded, and nothing halts.
+    const s = new FakeFollowerStore();
+    const v = new FakeFollowerVenue();
+    seedHeldEntry(s, v);
+    s.demoOrders.set('00000000-0000-4000-9000-0000000000aa', leftover({ status: 'unknown', attempts: 1, sentAt: T }));
+    v.orderByClientIdMap.set(key, venueOrder({ clientOrderId: 'td-000000000000400090000000000000aa', status: 'EXPIRED', executedQty: 0, avgPrice: 0 }));
+    await new DemoFollower(config, { ...deps, store: s, venue: v }).tick(T + 40_000);
+    expect(s.demoOrders.get('00000000-0000-4000-9000-0000000000aa')!.status).toBe('rejected');
+    expect(s.demoOrders.get('00000000-0000-4000-9000-0000000000aa')!.reason).toBe('no_fill');
+    expect(s.state.halted).toBe(false);
+    expect(venueCalls(v, 'marketOrder')).toBe(0);
+
+    // (c) Never sent: ended, also in a dry run.
+    const s2 = new FakeFollowerStore();
+    const v2 = new FakeFollowerVenue();
+    s2.demoOrders.set('00000000-0000-4000-9000-0000000000aa', leftover({}));
+    await new DemoFollower({ ...config, enabled: false }, { ...deps, store: s2, venue: v2 }).tick(T + 40_000);
+    expect(s2.demoOrders.get('00000000-0000-4000-9000-0000000000aa')!.reason).toBe('flatten_ended');
+    expect(venueCalls(v2, 'marketOrder')).toBe(0);
+  });
+
+  it('114. A request that is replaced while the follower works is not marked handled by the old run', async () => {
+    requestFlatten(T + 100_000);
+    const realSum = store.sumDemoPositions.bind(store);
+    store.sumDemoPositions = async () => {
+      // A second request lands during this tick.
+      store.state.flattenRequestedAt = T + 100_500;
+      return realSum();
+    };
+    const follower = new DemoFollower(config, deps);
+    await follower.tick(T + 101_000);
+    expect(store.state.flattenHandledAt).toBeNull();
+    expect(store.auditRows.filter((a) => a.kind === 'demo_flatten_result')).toHaveLength(0);
+    // The new request gets its own run.
+    store.sumDemoPositions = realSum;
+    await follower.tick(T + 107_000);
+    expect(store.state.flattenResult).toBe('done');
+    expect(store.auditRows.filter((a) => a.kind === 'demo_flatten_result')).toHaveLength(1);
+  });
+
+  it('116. The limit of orders in all: eleven coins that never close end the request after thirty orders', async () => {
+    venue.positions = Array.from({ length: 11 }, (_, i) => ({
+      symbol: `C${String(i).padStart(2, '0')}USDT`,
+      positionAmt: 10,
+      entryPrice: 1,
+      unrealizedProfit: 0,
+    }));
+    requestFlatten(T + 100_000);
+    const follower = new DemoFollower(config, deps);
+    // 36 ticks 6 s apart are 216 s, inside the deadline.
+    for (let i = 0; i < 36; i++) await follower.tick(T + 101_000 + i * 6_000);
+    const symbols = venue.calls.filter((c) => c.method === 'marketOrder').map((c) => (c.args as { symbol: string }).symbol);
+    expect(symbols).toHaveLength(30);
+    // Round robin: after 30 orders eight coins had three, three coins had two.
+    const counts = new Map<string, number>();
+    for (const sym of symbols) counts.set(sym, (counts.get(sym) ?? 0) + 1);
+    expect(Math.max(...counts.values())).toBe(3);
+    expect(Math.min(...counts.values())).toBe(2);
+    expect(counts.size).toBe(11);
+    expect(store.state.flattenResult).toBe('gave_up');
+  });
+
+  it('115. An exit of a position the rows hold the other way round is skipped, not sent', async () => {
+    // The entry row is a filled buy, but the rows net short in that coin.
+    seedHeldEntry();
+    store.demoOrders.set(
+      '99999999-9999-4999-8999-999999999999',
+      openRow({
+        paperOrderId: '99999999-9999-4999-8999-999999999999',
+        clientOrderId: 'td-99999999999949998999999999999999',
+        paperPositionId: 'adjustment',
+        role: 'exit',
+        side: 'sell',
+        status: 'filled',
+        executedQty: 300,
+        commission: 0,
+        late: true,
+      })
+    );
+    venue.positions = [{ symbol: 'XRPUSDT', positionAmt: -104.7, entryPrice: 0.5, unrealizedProfit: 0 }];
+    addPaperExit(T + 100_000);
+    const follower = new DemoFollower(config, deps);
+    await follower.tick(T + 101_000);
+    expect(store.demoOrders.get(EXIT_ID)!.status).toBe('skipped');
+    expect(store.demoOrders.get(EXIT_ID)!.reason).toBe('no_demo_position');
+    expect(venueCalls(venue, 'marketOrder')).toBe(0);
+    expect(store.state.halted).toBe(false);
   });
 });

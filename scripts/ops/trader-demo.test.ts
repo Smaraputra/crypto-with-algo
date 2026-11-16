@@ -120,6 +120,7 @@ describe('scripts/ops/trader-demo.test.ts', () => {
         instanceId: 'test-instance-1234',
         engineVersion: 1,
         monotonicMs: () => 100,
+        newId: () => '00000000-0000-4000-9000-000000000001',
         log: () => {},
       };
 
