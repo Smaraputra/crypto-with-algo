@@ -377,4 +377,32 @@ describe('createTraderHandler real database integration', () => {
     expect(stateStillHalted.halted).toBe(true);
     expect((await listAudit()).length).toBe(rowsBeforeUnhalt);
   });
+
+  it('12. POST demo-flatten answers 200, the stored demo state is halted with a pending request. GET demo-flatten answers 405. POST demo-unhalt afterwards still answers 404 and the state stays halted', async () => {
+    const postRes = await call(POST, 'POST', 'demo-flatten');
+    expect(postRes.status).toBe(200);
+
+    const stateAfterFlatten = await getDemoState();
+    expect(stateAfterFlatten.halted).toBe(true);
+    expect(stateAfterFlatten.haltReason).toBe('flatten');
+    expect(stateAfterFlatten.flattenRequestedAt).toBe(NOW);
+    expect(stateAfterFlatten.flattenRequestedBy).toBe('api');
+    expect(stateAfterFlatten.flattenHandledAt).toBeNull();
+    expect(stateAfterFlatten.flattenResult).toBeNull();
+
+    const getRes = await call(GET, 'GET', 'demo-flatten');
+    expect(getRes.status).toBe(405);
+
+    const unknown = await call(POST, 'POST', 'no-such-command');
+    expect(unknown.status).toBe(404);
+
+    const unhaltRes = await call(POST, 'POST', 'demo-unhalt');
+    expect(unhaltRes.status).toBe(404);
+    expect(unhaltRes.body).toEqual(unknown.body);
+
+    const stateStillHalted = await getDemoState();
+    expect(stateStillHalted.halted).toBe(true);
+    expect(stateStillHalted.flattenRequestedAt).toBe(NOW);
+    expect(stateStillHalted.flattenHandledAt).toBeNull();
+  });
 });

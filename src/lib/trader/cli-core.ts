@@ -21,7 +21,7 @@ export type TraderCommand =
   | { name: 'changes' }
   | { name: 'evaluate'; symbol: string }
   | { name: 'demo'; fromMs?: number; toMs?: number; limit?: number }
-  | { name: 'pause' | 'resume' | 'kill' | 'unkill' | 'flatten' | 'demo-halt' | 'demo-unhalt' };
+  | { name: 'pause' | 'resume' | 'kill' | 'unkill' | 'flatten' | 'demo-halt' | 'demo-unhalt' | 'demo-flatten' };
 
 export interface ParsedCli {
   command: TraderCommand;
@@ -51,6 +51,7 @@ export const TRADER_USAGE = [
   'trader.ts flatten [--caller <caller>]',
   'trader.ts demo [--from <time>] [--to <time>] [--limit <1..1000>] [--caller <caller>]',
   'trader.ts demo-halt [--caller <caller>]',
+  'trader.ts demo-flatten [--caller <caller>]',
   'trader.ts demo-unhalt [--caller <caller>]',
 ].join('\n');
 
@@ -74,6 +75,7 @@ const COMMAND_NAMES = new Set<string>([
   'flatten',
   'demo',
   'demo-halt',
+  'demo-flatten',
   'demo-unhalt',
 ]);
 
@@ -97,6 +99,7 @@ const ALLOWED_FLAGS: Record<string, ReadonlySet<string>> = {
   flatten: new Set(['--caller']),
   demo: new Set(['--caller', '--from', '--to', '--limit']),
   'demo-halt': new Set(['--caller']),
+  'demo-flatten': new Set(['--caller']),
   'demo-unhalt': new Set(['--caller']),
 };
 
@@ -428,6 +431,7 @@ export function parseTraderArgs(argv: readonly string[], nowMs: number): ParsedC
     case 'unkill':
     case 'flatten':
     case 'demo-halt':
+    case 'demo-flatten':
     case 'demo-unhalt': {
       command = { name: commandName };
       break;
