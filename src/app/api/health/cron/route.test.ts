@@ -12,6 +12,7 @@ const mocks = vi.hoisted(() => ({
   cronRunFindOne: vi.fn(),
   getEngineState: vi.fn(),
   getDemoState: vi.fn(),
+  getSignalState: vi.fn(),
 }));
 
 vi.mock('@/lib/models/job-heartbeat', () => ({
@@ -25,6 +26,9 @@ vi.mock('@/lib/trader/store', () => ({
 }));
 vi.mock('@/lib/trader/demo/store', () => ({
   getDemoState: mocks.getDemoState,
+}));
+vi.mock('@/lib/trader/signals/store', () => ({
+  getSignalState: mocks.getSignalState,
 }));
 
 const SECRET = 'test-secret';
@@ -94,6 +98,19 @@ beforeEach(() => {
     instanceId: 'demo-aaaaaaaa',
     enabled: true,
     halted: false,
+  });
+  mocks.getSignalState.mockResolvedValue({
+    key: 'signals',
+    heartbeatAt: now,
+    instanceId: 'signals-aaaaaaaa',
+    mode: 'live',
+    muted: false,
+    mutedBy: null,
+    mutedAt: null,
+    sinceT: null,
+    legendMessageId: null,
+    lastSendOkAt: null,
+    lastError: null,
   });
 });
 
@@ -409,5 +426,90 @@ describe('GET /api/health/cron', () => {
     const job = body.jobs.find((j: { job: string }) => j.job === 'trader-demo');
     expect(job.state).toBe('healthy');
     expect(job.lastResult).toEqual({ instanceId: 'demo-instance-1', enabled: true, halted: true });
+  });
+
+  it('test 12: trader-signals is healthy with a heartbeat 20 s old, overdue (and the route answers 503) with one 10 minutes old, and never_ran with a null heartbeat', async () => {
+    // 20 s old heartbeat: healthy
+    mocks.getSignalState.mockResolvedValue({
+      key: 'signals',
+      heartbeatAt: now - 20 * 1000,
+      instanceId: 'signals-instance-1',
+      mode: 'live',
+      muted: false,
+    });
+    const resHealthy = await GET(request());
+    const bodyHealthy = await resHealthy.json();
+    expect(resHealthy.status).toBe(200);
+    const signalJobHealthy = bodyHealthy.jobs.find((j: { job: string }) => j.job === 'trader-signals');
+    expect(signalJobHealthy).toBeDefined();
+    expect(signalJobHealthy.state).toBe('healthy');
+
+    // 10 minutes old heartbeat: overdue
+    mocks.getSignalState.mockResolvedValue({
+      key: 'signals',
+      heartbeatAt: now - 10 * 60 * 1000,
+      instanceId: 'signals-instance-1',
+      mode: 'live',
+      muted: false,
+    });
+    const resOverdue = await GET(request());
+    const bodyOverdue = await resOverdue.json();
+    expect(resOverdue.status).toBe(503);
+    const signalJobOverdue = bodyOverdue.jobs.find((j: { job: string }) => j.job === 'trader-signals');
+    expect(signalJobOverdue).toBeDefined();
+    expect(signalJobOverdue.state).toBe('overdue');
+
+    // null heartbeat: never_ran
+    mocks.getSignalState.mockResolvedValue({
+      key: 'signals',
+      heartbeatAt: null,
+      instanceId: 'signals-instance-1',
+      mode: 'live',
+      muted: false,
+    });
+    const resNull = await GET(request());
+    const bodyNull = await resNull.json();
+    expect(resNull.status).toBe(503);
+    const signalJobNull = bodyNull.jobs.find((j: { job: string }) => j.job === 'trader-signals');
+    expect(signalJobNull).toBeDefined();
+    expect(signalJobNull.state).toBe('never_ran');
+  });
+
+  it('test 13: a signal state that cannot be read (getSignalState rejects) is never_ran, not healthy, and the route answers 503', async () => {
+    mocks.getSignalState.mockRejectedValue(new Error('signal state db down'));
+    const res = await GET(request());
+    const body = await res.json();
+    expect(res.status).toBe(503);
+    const job = body.jobs.find((j: { job: string }) => j.job === 'trader-signals');
+    expect(job).toBeDefined();
+    expect(job.state).toBe('never_ran');
+  });
+
+  it('test 14: a muted notifier in a dry run with a fresh heartbeat is healthy, and lastResult equals { instanceId: "signals-instance-1", mode: "dry_run", muted: true } exactly, for a state that also carries mutedBy, mutedAt, sinceT, legendMessageId, lastSendOkAt and a lastError of "sendMessage refused: Unauthorized"', async () => {
+    mocks.getSignalState.mockResolvedValue({
+      key: 'signals',
+      heartbeatAt: now - 5_000,
+      instanceId: 'signals-instance-1',
+      mode: 'dry_run',
+      muted: true,
+      mutedBy: 'operator',
+      mutedAt: now - 60_000,
+      sinceT: now - 120_000,
+      legendMessageId: 12345,
+      lastSendOkAt: now - 30_000,
+      lastError: 'sendMessage refused: Unauthorized',
+    });
+    const res = await GET(request());
+    const body = await res.json();
+    expect(res.status).toBe(200);
+    const job = body.jobs.find((j: { job: string }) => j.job === 'trader-signals');
+    expect(job).toBeDefined();
+    expect(job.state).toBe('healthy');
+    expect(job.lastResult).toEqual({
+      instanceId: 'signals-instance-1',
+      mode: 'dry_run',
+      muted: true,
+    });
+    expect(JSON.stringify(body)).not.toContain('Unauthorized');
   });
 });

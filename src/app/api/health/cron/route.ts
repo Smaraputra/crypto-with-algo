@@ -7,6 +7,7 @@ import { classifyJob, isAllHealthy, summarize, type JobHealth, type JobState } f
 import { JobHeartbeat, type IJobHeartbeat } from '@/lib/models/job-heartbeat';
 import { getEngineState } from '@/lib/trader/store';
 import { getDemoState } from '@/lib/trader/demo/store';
+import { getSignalState } from '@/lib/trader/signals/store';
 
 export const dynamic = 'force-dynamic';
 
@@ -86,7 +87,8 @@ export async function GET(req: NextRequest) {
  * State for a job with no heartbeat row, read from whatever record it does
  * leave behind. See `DERIVED_JOBS` for why each one is here. For trader-engine,
  * liveness is read from traderstate.heartbeatAt; any unhandled derived job
- * reads as never_ran.
+ * reads as never_ran. For trader-signals, liveness is read from
+ * tradersignalstate.heartbeatAt.
  */
 async function derivedState(job: string): Promise<JobState | null> {
   if (job === 'trader-engine') {
@@ -136,6 +138,33 @@ async function derivedState(job: string): Promise<JobState | null> {
     } catch (error) {
       console.error(
         'cron health: trader demo state unreadable:',
+        error instanceof Error ? error.message : 'Unknown error'
+      );
+      return null;
+    }
+  }
+
+  if (job === 'trader-signals') {
+    try {
+      const state = await getSignalState();
+      if (state.heartbeatAt == null) {
+        return null;
+      }
+      // A muted notifier and a dry run with a fresh heartbeat read healthy: the mute and the mode are reported by the signals command, not by the health route.
+      return {
+        lastRunAt: new Date(state.heartbeatAt),
+        lastSuccessAt: new Date(state.heartbeatAt),
+        lastStatus: 'success',
+        consecutiveFailures: 0,
+        lastResult: {
+          instanceId: state.instanceId,
+          mode: state.mode,
+          muted: state.muted,
+        },
+      };
+    } catch (error) {
+      console.error(
+        'cron health: trader signals state unreadable:',
         error instanceof Error ? error.message : 'Unknown error'
       );
       return null;
