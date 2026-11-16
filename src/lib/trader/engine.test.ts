@@ -144,11 +144,19 @@ class FakeEngineStore implements EngineStore {
     return true;
   }
 
-  async releaseEngineLease(args: { owner: string }): Promise<boolean> {
+  async releaseEngineLease(args: { owner: string; heartbeatAt: number | null }): Promise<boolean> {
     this.checkFailure('releaseEngineLease', args);
-    if (this.state.leaseOwner === args.owner) {
+    const { owner, heartbeatAt } = args;
+    if (typeof owner !== 'string' || !/^[A-Za-z0-9-]{8,64}$/.test(owner)) {
+      throw new RangeError('owner must match /^[A-Za-z0-9-]{8,64}$/');
+    }
+    if (heartbeatAt !== null && (typeof heartbeatAt !== 'number' || !Number.isFinite(heartbeatAt))) {
+      throw new RangeError('heartbeatAt must be null or a finite number');
+    }
+    if (this.state.leaseOwner === owner && this.state.heartbeatAt === heartbeatAt) {
       this.state.leaseOwner = null;
       this.state.leaseAt = null;
+      this.state.heartbeatAt = null;
       return true;
     }
     return false;
@@ -2715,6 +2723,7 @@ describe('TraderEngine', () => {
       expect(afterStart).toBe(true);
       expect(setup.store.state.leaseOwner).toBeNull();
       expect(setup.store.state.leaseAt).toBeNull();
+      expect(setup.store.state.heartbeatAt).toBeNull();
 
       // Subsequent release returns false (started was set to false)
       const secondRelease = await engine.release();
@@ -2732,6 +2741,186 @@ describe('TraderEngine', () => {
       setup2.store.callHistory = [];
       const lostRelease = await engine2.release();
       expect(lostRelease).toBe(false);
+      expect(setup2.store.callHistory.some((c) => c.method === 'releaseEngineLease')).toBe(false);
+    });
+
+    it('1. Adoption: heartbeat due, the fake\'s renewEngineLease applies the write to the fake state and then throws new Error(\'connection reset\') once. That tick rejects with that error. The next tick (store healthy) does NOT reject: the log has heartbeat_adopted, the lost flag is not set (a further tick runs normally), and no second foreign report follows', async () => {
+      const setup = makeTestSetup();
+      const engine = new TraderEngine(setup.config, setup.deps);
+      await engine.start(T);
+
+      const renewTime = T + setup.config.heartbeatEveryMs;
+      let throwOnce = true;
+      setup.store.renewEngineLease = async (args) => {
+        setup.store.state.heartbeatAt = args.now;
+        setup.store.state.leaseAt = args.now;
+        setup.store.state.engineVersion = args.engineVersion;
+        if (throwOnce) {
+          throwOnce = false;
+          throw new Error('connection reset');
+        }
+        return true;
+      };
+
+      await expect(engine.tick(renewTime)).rejects.toThrow('connection reset');
+
+      const nextTime = renewTime + 1000;
+      await expect(engine.tick(nextTime)).resolves.toBeDefined();
+
+      const adoptedLog = setup.logs.find(
+        (l) => l.event === 'warn' && (l.data as Record<string, unknown>).event === 'heartbeat_adopted' && (l.data as Record<string, unknown>).heartbeatAt === renewTime
+      );
+      expect(adoptedLog).toBeDefined();
+
+      const furtherTime = nextTime + 1000;
+      await expect(engine.tick(furtherTime)).resolves.toBeDefined();
+
+      const foreignLogs = setup.logs.filter((l) => (l.data as Record<string, unknown>).reason === 'foreign_heartbeat');
+      expect(foreignLogs).toHaveLength(0);
+    });
+
+    it('2. A renewal that throws WITHOUT writing: that tick rejects with the error, the next tick renews again (one more renewEngineLease call with the new tick\'s now) and runs normally. The lost flag is not set', async () => {
+      const setup = makeTestSetup();
+      const engine = new TraderEngine(setup.config, setup.deps);
+      await engine.start(T);
+
+      const renewTime = T + setup.config.heartbeatEveryMs;
+      let throwOnce = true;
+      const originalRenew = setup.store.renewEngineLease.bind(setup.store);
+      setup.store.renewEngineLease = async (args) => {
+        if (throwOnce) {
+          throwOnce = false;
+          throw new Error('socket hang up');
+        }
+        return originalRenew(args);
+      };
+
+      await expect(engine.tick(renewTime)).rejects.toThrow('socket hang up');
+
+      setup.store.callHistory = [];
+      const nextTime = renewTime + 1000;
+      await expect(engine.tick(nextTime)).resolves.toBeDefined();
+
+      const renewCalls = setup.store.callHistory.filter((c) => c.method === 'renewEngineLease');
+      expect(renewCalls).toHaveLength(1);
+      expect(renewCalls[0].args).toEqual({
+        owner: setup.deps.instanceId,
+        now: nextTime,
+        engineVersion: setup.config.engineVersion,
+      });
+
+      await expect(engine.tick(nextTime + 1000)).resolves.toBeDefined();
+    });
+
+    it('3. A foreign heartbeat that is OLDER than the expected one (stored value lower than lastHeartbeatAt) is a lost lease too, and so is a stored null', async () => {
+      const setup1 = makeTestSetup();
+      const engine1 = new TraderEngine(setup1.config, setup1.deps);
+      await engine1.start(T);
+      setup1.store.state.heartbeatAt = T - 1000;
+      await expect(engine1.tick(T + 1000)).rejects.toThrow(EngineLeaseLostError);
+      expect(setup1.logs.some((l) => (l.data as Record<string, unknown>).event === 'lease_lost' && (l.data as Record<string, unknown>).reason === 'foreign_heartbeat')).toBe(true);
+
+      const setup2 = makeTestSetup();
+      const engine2 = new TraderEngine(setup2.config, setup2.deps);
+      await engine2.start(T);
+      setup2.store.state.heartbeatAt = null;
+      await expect(engine2.tick(T + 1000)).rejects.toThrow(EngineLeaseLostError);
+      expect(setup2.logs.some((l) => (l.data as Record<string, unknown>).event === 'lease_lost' && (l.data as Record<string, unknown>).reason === 'foreign_heartbeat')).toBe(true);
+    });
+
+    it('4. An adopted value must be the attempted one: after a thrown renewal, a stored heartbeat that is neither the last written nor the attempted value is a lost lease', async () => {
+      const setup = makeTestSetup();
+      const engine = new TraderEngine(setup.config, setup.deps);
+      await engine.start(T);
+
+      const renewTime = T + setup.config.heartbeatEveryMs;
+      setup.store.renewEngineLease = async () => {
+        throw new Error('connection reset');
+      };
+
+      await expect(engine.tick(renewTime)).rejects.toThrow('connection reset');
+
+      setup.store.state.heartbeatAt = renewTime + 999;
+      await expect(engine.tick(renewTime + 1000)).rejects.toThrow(EngineLeaseLostError);
+      expect(setup.logs.some((l) => (l.data as Record<string, unknown>).event === 'lease_lost' && (l.data as Record<string, unknown>).reason === 'foreign_heartbeat')).toBe(true);
+    });
+
+    it('5. The lost flag after a foreign heartbeat: the tick rejects with EngineLeaseLostError, then release() answers false and the fake\'s releaseEngineLease was never called, and a further tick rejects without a new getEngineState call', async () => {
+      const setup = makeTestSetup();
+      const engine = new TraderEngine(setup.config, setup.deps);
+      await engine.start(T);
+
+      setup.store.state.heartbeatAt = T + 999;
+      await expect(engine.tick(T + 1000)).rejects.toThrow(EngineLeaseLostError);
+
+      setup.store.callHistory = [];
+      const released = await engine.release();
+      expect(released).toBe(false);
+      expect(setup.store.callHistory.some((c) => c.method === 'releaseEngineLease')).toBe(false);
+
+      setup.store.callHistory = [];
+      await expect(engine.tick(T + 2000)).rejects.toThrow(EngineLeaseLostError);
+      expect(setup.store.callHistory.some((c) => c.method === 'getEngineState')).toBe(false);
+    });
+
+    it('6. release() hands over the heartbeat it wrote: after a start and one renewing tick, releaseEngineLease is called once with { owner, heartbeatAt: <that tick\'s now> }', async () => {
+      const setup = makeTestSetup();
+      const engine = new TraderEngine(setup.config, setup.deps);
+      await engine.start(T);
+
+      const renewTime = T + setup.config.heartbeatEveryMs;
+      await engine.tick(renewTime);
+
+      setup.store.callHistory = [];
+      const ok = await engine.release();
+      expect(ok).toBe(true);
+
+      const releaseCalls = setup.store.callHistory.filter((c) => c.method === 'releaseEngineLease');
+      expect(releaseCalls).toHaveLength(1);
+      expect(releaseCalls[0].args).toEqual({
+        owner: setup.deps.instanceId,
+        heartbeatAt: renewTime,
+      });
+    });
+
+    it('7. After release() a tick rejects with tick called before start, and a second release() answers false without a store call', async () => {
+      const setup = makeTestSetup();
+      const engine = new TraderEngine(setup.config, setup.deps);
+      await engine.start(T);
+
+      const ok = await engine.release();
+      expect(ok).toBe(true);
+
+      await expect(engine.tick(T + 1000)).rejects.toThrow('tick called before start');
+
+      setup.store.callHistory = [];
+      const secondOk = await engine.release();
+      expect(secondOk).toBe(false);
+      expect(setup.store.callHistory.some((c) => c.method === 'releaseEngineLease')).toBe(false);
+    });
+
+    it('8. start failing after the acquire (the fake\'s initAccount throws): start rejects, then release() answers true and the fake\'s state has no lease owner. start refused the lease (EngineLeaseHeldError): release() answers false, no store call', async () => {
+      const setup1 = makeTestSetup();
+      const engine1 = new TraderEngine(setup1.config, setup1.deps);
+      setup1.store.initAccount = async () => {
+        throw new Error('initAccount exploded');
+      };
+
+      await expect(engine1.start(T)).rejects.toThrow('initAccount exploded');
+      const releaseAfterFailedStart = await engine1.release();
+      expect(releaseAfterFailedStart).toBe(true);
+      expect(setup1.store.state.leaseOwner).toBeNull();
+
+      const setup2 = makeTestSetup();
+      const engine2 = new TraderEngine(setup2.config, setup2.deps);
+      setup2.store.state.leaseOwner = 'another-instance';
+      setup2.store.state.leaseAt = T;
+      setup2.store.state.heartbeatAt = T;
+      await expect(engine2.start(T)).rejects.toThrow(EngineLeaseHeldError);
+
+      setup2.store.callHistory = [];
+      const releaseAfterHeld = await engine2.release();
+      expect(releaseAfterHeld).toBe(false);
       expect(setup2.store.callHistory.some((c) => c.method === 'releaseEngineLease')).toBe(false);
     });
   });

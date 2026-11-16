@@ -831,19 +831,24 @@ export async function renewEngineLease(q: { owner: string; now: number; engineVe
 
 /**
  * Gives the lease back on a clean stop: clears leaseOwner, leaseAt and heartbeatAt in ONE conditional
- * write, only while owner still holds the lease, so the next engine can start at once. False when owner
- * does not hold it (nothing is written, no row is created).
+ * write, only while owner still holds the lease and heartbeatAt matches the one this engine wrote last,
+ * so the next engine can start at once. A heartbeat this engine did not write (an engine of an image
+ * from before the lease is alive) is left alone and the answer is false. False when owner does not hold
+ * it (nothing is written, no row is created).
  */
-export async function releaseEngineLease(q: { owner: string }): Promise<boolean> {
+export async function releaseEngineLease(q: { owner: string; heartbeatAt: number | null }): Promise<boolean> {
   if (typeof q?.owner !== 'string') {
     throw new TypeError(`owner must be a string matching ENGINE_LEASE_OWNER_REGEX, got ${formatValueType(q?.owner)}`);
   }
   if (!ENGINE_LEASE_OWNER_REGEX.test(q.owner)) {
     throw new RangeError(`owner must match /^[A-Za-z0-9-]{8,64}$/, got ${formatValueType(q.owner)}`);
   }
+  if (q?.heartbeatAt !== null && (typeof q?.heartbeatAt !== 'number' || !Number.isFinite(q.heartbeatAt))) {
+    throw new RangeError(`heartbeatAt must be null or a finite number, got ${formatValueType(q?.heartbeatAt)}`);
+  }
 
   const res = await TraderState.updateOne(
-    { key: TRADER_STATE_KEY, leaseOwner: q.owner },
+    { key: TRADER_STATE_KEY, leaseOwner: q.owner, heartbeatAt: q.heartbeatAt },
     { $set: { leaseOwner: null, leaseAt: null, heartbeatAt: null } }
   );
   return res.matchedCount === 1;

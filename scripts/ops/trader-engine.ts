@@ -335,6 +335,24 @@ export async function releaseOnStop(
   }
 }
 
+/**
+ * Stops the loop, waits for the passes in flight, then gives the lease back, in that order.
+ * Never throws for the release (see releaseOnStop). A loop or engine that is null is skipped.
+ */
+export async function stopEngine(
+  loop: { stop: () => Promise<void> } | null,
+  engine: { idle: () => Promise<void>; release: () => Promise<boolean> } | null,
+  opts: { log: (event: string, data?: Record<string, unknown>) => void; releaseTimeoutMs: number }
+): Promise<void> {
+  if (loop) {
+    await loop.stop();
+  }
+  if (engine) {
+    await engine.idle();
+    await releaseOnStop(engine, { log: opts.log, timeoutMs: opts.releaseTimeoutMs });
+  }
+}
+
 export async function main(): Promise<number> {
   const env = readTraderEnv();
   // This process only READS the production collections whose models it imports. Without this,
@@ -365,19 +383,14 @@ export async function main(): Promise<number> {
     let signalled = false;
 
     async function cleanup(): Promise<void> {
+      const loop = loopRef;
+      const engine = engineRef;
+      loopRef = null;
+      engineRef = null;
+      await stopEngine(loop, engine, { log, releaseTimeoutMs: 5_000 });
       if (filterRefreshTimer) {
         clearInterval(filterRefreshTimer);
         filterRefreshTimer = null;
-      }
-      if (loopRef) {
-        await loopRef.stop();
-        loopRef = null;
-      }
-      if (engineRef) {
-        await engineRef.idle();
-        // After a lost lease release() answers false by itself and writes nothing.
-        await releaseOnStop(engineRef, { log, timeoutMs: 5_000 });
-        engineRef = null;
       }
       if (feedRef) {
         feedRef.stop();

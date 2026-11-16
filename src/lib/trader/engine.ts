@@ -80,7 +80,7 @@ export interface EngineStore extends ExecStore, FundingStore {
   patchEngineState(patch: TraderStatePatch): Promise<TraderEngineState>;
   acquireEngineLease(args: { owner: string; now: number; staleMs: number }): Promise<boolean>;
   renewEngineLease(args: { owner: string; now: number; engineVersion: number }): Promise<boolean>;
-  releaseEngineLease(args: { owner: string }): Promise<boolean>;
+  releaseEngineLease(args: { owner: string; heartbeatAt: number | null }): Promise<boolean>;
   listPositions(q: { book: TraderBook; status: PositionStatus; limit?: number }): Promise<TraderPositionRecord[]>;
   listClosedPositions(q: { book: TraderBook; fromMs: number; toMs: number }): Promise<TraderPositionRecord[]>;
   listOrders(q: { status: OrderStatus; limit?: number }): Promise<TraderOrderRecord[]>;
@@ -146,7 +146,9 @@ export class TraderEngine {
   private readonly config: EngineConfig;
   private readonly deps: EngineDeps;
   private started = false;
+  private leaseHeld = false;
   private leaseLost = false;
+  private attemptedHeartbeatAt: number | null = null;
   private readonly accounts = new Map<TraderBook, TraderAccountRecord>();
   private readonly lastQuoteT = new Map<string, number>();
   private readonly lastAccountPersistAt = new Map<TraderBook, number>();
@@ -287,6 +289,7 @@ export class TraderEngine {
     if (!acquired) {
       throw new EngineLeaseHeldError(`Engine lease is held by another instance`);
     }
+    this.leaseHeld = true;
 
     // 1. initAccount for every book
     for (const b of this.config.books) {
@@ -401,20 +404,27 @@ export class TraderEngine {
     // another engine is alive (an image from before the lease writes its heartbeat without looking
     // at the lease), so this one stops rather than trade beside it.
     if (state.heartbeatAt !== this.lastHeartbeatAt) {
-      this.leaseLost = true;
-      this.log('error', {
-        event: 'lease_lost',
-        reason: 'foreign_heartbeat',
-        heartbeatAt: state.heartbeatAt,
-        expected: this.lastHeartbeatAt,
-      });
-      throw new EngineLeaseLostError(
-        `Engine lease heartbeat mismatch: expected ${this.lastHeartbeatAt}, got ${state.heartbeatAt}`
-      );
+      if (this.attemptedHeartbeatAt !== null && state.heartbeatAt === this.attemptedHeartbeatAt) {
+        this.lastHeartbeatAt = this.attemptedHeartbeatAt;
+        this.attemptedHeartbeatAt = null;
+        this.log('warn', { event: 'heartbeat_adopted', heartbeatAt: state.heartbeatAt });
+      } else {
+        this.leaseLost = true;
+        this.log('error', {
+          event: 'lease_lost',
+          reason: 'foreign_heartbeat',
+          heartbeatAt: state.heartbeatAt,
+          expected: this.lastHeartbeatAt,
+        });
+        throw new EngineLeaseLostError(
+          `Engine lease heartbeat mismatch: expected ${this.lastHeartbeatAt}, got ${state.heartbeatAt}`
+        );
+      }
     }
 
     // The heartbeat is renewed here, before the money steps, so a throw further down cannot skip it.
     if (this.lastHeartbeatAt === null || now - this.lastHeartbeatAt >= this.config.heartbeatEveryMs) {
+      this.attemptedHeartbeatAt = now;
       const renewed = await this.deps.store.renewEngineLease({
         owner: this.deps.instanceId,
         now,
@@ -426,6 +436,7 @@ export class TraderEngine {
         throw new EngineLeaseLostError('Engine lease renewal failed on heartbeat');
       }
       this.lastHeartbeatAt = now;
+      this.attemptedHeartbeatAt = null;
     }
 
     const killed = state.killed !== false;
@@ -1151,15 +1162,19 @@ export class TraderEngine {
 
   /**
    * Gives the lease back on a clean stop. Call it after the loop has stopped and idle() has settled.
-   * False when this engine never started or has lost the lease (nothing is written then).
+   * False when this engine never took the lease or has lost it (nothing is written then).
    * After it, tick() throws 'tick called before start'.
    */
   async release(): Promise<boolean> {
-    if (!this.started || this.leaseLost) {
+    if (!this.leaseHeld || this.leaseLost) {
       return false;
     }
+    this.leaseHeld = false;
     this.started = false;
-    return this.deps.store.releaseEngineLease({ owner: this.deps.instanceId });
+    return this.deps.store.releaseEngineLease({
+      owner: this.deps.instanceId,
+      heartbeatAt: this.lastHeartbeatAt,
+    });
   }
 
   async idle(): Promise<void> {

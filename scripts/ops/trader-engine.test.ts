@@ -12,6 +12,7 @@ import {
   newEngineInstanceId,
   createTickErrorHandler,
   releaseOnStop,
+  stopEngine,
 } from './trader-engine';
 import { CONTROL_RULE } from '@/lib/trader/rules';
 import { ENGINE_VERSION } from '@/lib/trader/version';
@@ -669,6 +670,111 @@ describe('releaseOnStop', () => {
     expect(logs).toHaveLength(1);
     expect(logs[0].event).toBe('lease-release-error');
     expect((logs[0].data as Record<string, unknown>).error).toContain('timed out after 50 ms');
+  });
+});
+
+describe('stopEngine', () => {
+  it('1. stopEngine order: with spies that record their calls and a stop and an idle that resolve later, the recorded order is stop, idle, release, and release is not called before idle has resolved', async () => {
+    const order: string[] = [];
+    let idleResolved = false;
+    let releaseCalledBeforeIdleResolved = false;
+
+    const loop = {
+      stop: vi.fn(async () => {
+        order.push('stop');
+        await new Promise((res) => setTimeout(res, 20));
+      }),
+    };
+
+    const engine = {
+      idle: vi.fn(async () => {
+        order.push('idle');
+        await new Promise((res) => setTimeout(res, 20));
+        idleResolved = true;
+      }),
+      release: vi.fn(async () => {
+        if (!idleResolved) {
+          releaseCalledBeforeIdleResolved = true;
+        }
+        order.push('release');
+        return true;
+      }),
+    };
+
+    const logs: Array<{ event: string; data?: Record<string, unknown> }> = [];
+    await stopEngine(loop, engine, {
+      log: (event, data) => logs.push({ event, data }),
+      releaseTimeoutMs: 1000,
+    });
+
+    expect(order).toEqual(['stop', 'idle', 'release']);
+    expect(releaseCalledBeforeIdleResolved).toBe(false);
+    expect(engine.release).toHaveBeenCalledTimes(1);
+    expect(logs).toEqual([{ event: 'lease-released', data: undefined }]);
+  });
+
+  it('2. stopEngine(null, null, ...) resolves and logs nothing. With a loop and a null engine only stop is called', async () => {
+    const logs: Array<{ event: string; data?: Record<string, unknown> }> = [];
+    await expect(
+      stopEngine(null, null, {
+        log: (event, data) => logs.push({ event, data }),
+        releaseTimeoutMs: 1000,
+      })
+    ).resolves.not.toThrow();
+    expect(logs).toHaveLength(0);
+
+    const loop = {
+      stop: vi.fn().mockResolvedValue(undefined),
+    };
+    await expect(
+      stopEngine(loop, null, {
+        log: (event, data) => logs.push({ event, data }),
+        releaseTimeoutMs: 1000,
+      })
+    ).resolves.not.toThrow();
+    expect(loop.stop).toHaveBeenCalledTimes(1);
+    expect(logs).toHaveLength(0);
+  });
+
+  it('3. release rejecting: stopEngine resolves, lease-release-error is logged', async () => {
+    const logs: Array<{ event: string; data?: Record<string, unknown> }> = [];
+    const loop = {
+      stop: vi.fn().mockResolvedValue(undefined),
+    };
+    const engine = {
+      idle: vi.fn().mockResolvedValue(undefined),
+      release: vi.fn().mockRejectedValue(new Error('mongo connection failed')),
+    };
+
+    await expect(
+      stopEngine(loop, engine, {
+        log: (event, data) => logs.push({ event, data }),
+        releaseTimeoutMs: 1000,
+      })
+    ).resolves.not.toThrow();
+
+    expect(logs).toEqual([{ event: 'lease-release-error', data: { error: 'mongo connection failed' } }]);
+  });
+
+  it('4. stop rejecting: stopEngine rejects with that error and release is NOT called (a loop that could not be stopped may still tick)', async () => {
+    const logs: Array<{ event: string; data?: Record<string, unknown> }> = [];
+    const loop = {
+      stop: vi.fn().mockRejectedValue(new Error('loop stop failed')),
+    };
+    const engine = {
+      idle: vi.fn().mockResolvedValue(undefined),
+      release: vi.fn().mockResolvedValue(true),
+    };
+
+    await expect(
+      stopEngine(loop, engine, {
+        log: (event, data) => logs.push({ event, data }),
+        releaseTimeoutMs: 1000,
+      })
+    ).rejects.toThrow('loop stop failed');
+
+    expect(engine.release).not.toHaveBeenCalled();
+    expect(logs).toHaveLength(0);
   });
 });
 

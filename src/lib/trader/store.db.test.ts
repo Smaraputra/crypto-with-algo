@@ -1570,7 +1570,7 @@ describe('trader store db integration', () => {
       await acquireEngineLease({ owner: OWNER_A, now, staleMs: STALE_MS });
       await renewEngineLease({ owner: OWNER_A, now: now + 1000, engineVersion: 1 });
 
-      const ok = await releaseEngineLease({ owner: OWNER_A });
+      const ok = await releaseEngineLease({ owner: OWNER_A, heartbeatAt: now + 1000 });
       expect(ok).toBe(true);
 
       const state = await getEngineState();
@@ -1585,7 +1585,7 @@ describe('trader store db integration', () => {
 
     it('15. releaseEngineLease by another owner: false, state unchanged. On an empty collection: false, no row created. Bad owner (\'\', \'short\', an object): rejects before any write', async () => {
       // Empty collection
-      const emptyOk = await releaseEngineLease({ owner: OWNER_A });
+      const emptyOk = await releaseEngineLease({ owner: OWNER_A, heartbeatAt: null });
       expect(emptyOk).toBe(false);
       expect(await TraderState.countDocuments()).toBe(0);
 
@@ -1594,15 +1594,15 @@ describe('trader store db integration', () => {
       await acquireEngineLease({ owner: OWNER_A, now, staleMs: STALE_MS });
       const before = await getEngineState();
 
-      const otherOk = await releaseEngineLease({ owner: OWNER_B });
+      const otherOk = await releaseEngineLease({ owner: OWNER_B, heartbeatAt: null });
       expect(otherOk).toBe(false);
       const after = await getEngineState();
       expect(after).toEqual(before);
 
       // Bad owners
-      await expect(releaseEngineLease({ owner: '' })).rejects.toThrow(RangeError);
-      await expect(releaseEngineLease({ owner: 'short' })).rejects.toThrow(RangeError);
-      await expect(releaseEngineLease({ owner: { $ne: null } as never })).rejects.toThrow(TypeError);
+      await expect(releaseEngineLease({ owner: '', heartbeatAt: null })).rejects.toThrow(RangeError);
+      await expect(releaseEngineLease({ owner: 'short', heartbeatAt: null })).rejects.toThrow(RangeError);
+      await expect(releaseEngineLease({ owner: { $ne: null } as never, heartbeatAt: null })).rejects.toThrow(TypeError);
     });
 
     it('16. After A releases, B acquires at once (true) although As lease and heartbeat were written one second ago', async () => {
@@ -1610,7 +1610,7 @@ describe('trader store db integration', () => {
       await acquireEngineLease({ owner: OWNER_A, now: now - 1000, staleMs: STALE_MS });
       await renewEngineLease({ owner: OWNER_A, now: now - 1000, engineVersion: 1 });
 
-      const released = await releaseEngineLease({ owner: OWNER_A });
+      const released = await releaseEngineLease({ owner: OWNER_A, heartbeatAt: now - 1000 });
       expect(released).toBe(true);
 
       const bAcquired = await acquireEngineLease({ owner: OWNER_B, now, staleMs: STALE_MS });
@@ -1650,6 +1650,69 @@ describe('trader store db integration', () => {
       } finally {
         spy.mockRestore();
       }
+    });
+
+    it('1. The owner releases with the stored heartbeat: true, the three fields are null', async () => {
+      const now = 1_000_000;
+      await acquireEngineLease({ owner: OWNER_A, now, staleMs: STALE_MS });
+      await renewEngineLease({ owner: OWNER_A, now: now + 500, engineVersion: 1 });
+
+      const ok = await releaseEngineLease({ owner: OWNER_A, heartbeatAt: now + 500 });
+      expect(ok).toBe(true);
+
+      const state = await getEngineState();
+      expect(state.leaseOwner).toBeNull();
+      expect(state.leaseAt).toBeNull();
+      expect(state.heartbeatAt).toBeNull();
+    });
+
+    it('2. The owner releases with ANOTHER heartbeat value than the stored one (the stored one is newer, and also one where it is older): false, and the stored leaseOwner, leaseAt and heartbeatAt are unchanged', async () => {
+      const now = 1_000_000;
+      await acquireEngineLease({ owner: OWNER_A, now, staleMs: STALE_MS });
+      await renewEngineLease({ owner: OWNER_A, now: 5000, engineVersion: 1 });
+      const before = await getEngineState();
+
+      // Stored heartbeat is newer (5000) than call's heartbeatAt (4000)
+      const olderOk = await releaseEngineLease({ owner: OWNER_A, heartbeatAt: 4000 });
+      expect(olderOk).toBe(false);
+      expect(await getEngineState()).toEqual(before);
+
+      // Stored heartbeat is older (5000) than call's heartbeatAt (6000)
+      const newerOk = await releaseEngineLease({ owner: OWNER_A, heartbeatAt: 6000 });
+      expect(newerOk).toBe(false);
+      expect(await getEngineState()).toEqual(before);
+    });
+
+    it('3. The owner releases with heartbeatAt: null while the row has no heartbeat (acquired, never renewed): true. The same call while the row carries a heartbeat: false', async () => {
+      const now = 1_000_000;
+      // Acquired, never renewed: row has no heartbeat (heartbeatAt: null)
+      await acquireEngineLease({ owner: OWNER_A, now, staleMs: STALE_MS });
+      const okAcquiredOnly = await releaseEngineLease({ owner: OWNER_A, heartbeatAt: null });
+      expect(okAcquiredOnly).toBe(true);
+      const state1 = await getEngineState();
+      expect(state1.leaseOwner).toBeNull();
+
+      // Acquired and renewed: row carries a heartbeat
+      await acquireEngineLease({ owner: OWNER_A, now: now + 1000, staleMs: STALE_MS });
+      await renewEngineLease({ owner: OWNER_A, now: now + 2000, engineVersion: 1 });
+      const before = await getEngineState();
+      const okWithHeartbeat = await releaseEngineLease({ owner: OWNER_A, heartbeatAt: null });
+      expect(okWithHeartbeat).toBe(false);
+      expect(await getEngineState()).toEqual(before);
+    });
+
+    it('4. heartbeatAt of NaN, Infinity, a string, undefined: each rejects with a RangeError and nothing is written', async () => {
+      const now = 1_000_000;
+      await acquireEngineLease({ owner: OWNER_A, now, staleMs: STALE_MS });
+      await renewEngineLease({ owner: OWNER_A, now: now + 1000, engineVersion: 1 });
+      const before = await getEngineState();
+
+      await expect(releaseEngineLease({ owner: OWNER_A, heartbeatAt: Number.NaN })).rejects.toThrow(RangeError);
+      await expect(releaseEngineLease({ owner: OWNER_A, heartbeatAt: Number.POSITIVE_INFINITY })).rejects.toThrow(RangeError);
+      await expect(releaseEngineLease({ owner: OWNER_A, heartbeatAt: '123' as never })).rejects.toThrow(RangeError);
+      await expect(releaseEngineLease({ owner: OWNER_A, heartbeatAt: undefined as never })).rejects.toThrow(RangeError);
+
+      expect(await getEngineState()).toEqual(before);
     });
   });
 });
