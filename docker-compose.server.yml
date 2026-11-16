@@ -300,6 +300,64 @@ services:
         max-size: "10m"
         max-file: "3"
 
+  # The signal notifier of the paper trader (scripts/ops/trader-signals.ts). It posts each entry of
+  # the book control to a private Telegram channel, with four overlay levels and a few reasons, and
+  # follows it until the paper trade closes. It places no order anywhere, holds no venue key and
+  # writes only tradersignals, tradersignalposts and tradersignalstate (its send-test adds one audit
+  # row). The script needs its argument: a bare call inside the container starts nothing.
+  #
+  # It is handed the bot token and the chat id by name (app and recorder load the whole env file and
+  # so see them too). Without both it is a DRY RUN: it records every signal and post and sends
+  # nothing, and a post recorded dry is never sent later. It calls fapi.binance.com for bars and
+  # api.telegram.org for messages.
+  #
+  # Never set NODE_DEBUG on this service: fetch debugging prints request addresses, and a Telegram
+  # address holds the token. The service refuses to build a sender while it is set.
+  #
+  # The test message, once the two variables are in the env file and the container was recreated:
+  #   docker exec crypto-trader-signals node_modules/.bin/tsx scripts/ops/trader-signals.ts send-test
+  trader-signals:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: seeder
+    container_name: crypto-trader-signals
+    restart: unless-stopped
+    user: "1000:1000"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m,uid=1000,gid=1000,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    cpus: 1
+    environment:
+      MONGODB_URI: ${MONGODB_URI:?Set MONGODB_URI}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_SIGNAL_CHAT_ID: ${TELEGRAM_SIGNAL_CHAT_ID:-}
+      NODE_OPTIONS: --max-old-space-size=384
+      HOME: /tmp
+      TMPDIR: /tmp
+      XDG_CACHE_HOME: /tmp
+    command: ["node_modules/.bin/tsx", "scripts/ops/trader-signals.ts", "service"]
+    init: true
+    # Time for the tick in flight to finish. A send cut off here is retried once, marked as a
+    # possible duplicate.
+    stop_grace_period: 30s
+    mem_limit: 512m
+    depends_on:
+      mongodb:
+        condition: service_healthy
+    networks:
+      - crypto-internal
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
 volumes:
   mongodb_data:
   redis_data:

@@ -221,6 +221,17 @@ describe('DERIVED_JOBS', () => {
     expect(TEMPLATE).not.toContain('trader-engine');
   });
 
+  it('trader-signals is a derived job with expectedEverySeconds 60, its derivedFrom names tradersignalstate.heartbeatAt and scripts/ops/trader-signals.ts, and it is in neither CRON_JOBS nor SERVICE_JOBS', () => {
+    const job = DERIVED_JOBS.find((j) => j.job === 'trader-signals');
+    expect(job).toBeDefined();
+    expect(job?.expectedEverySeconds).toBe(60);
+    expect(job?.derivedFrom).toContain('tradersignalstate.heartbeatAt');
+    expect(job?.derivedFrom).toContain('scripts/ops/trader-signals.ts');
+
+    expect(CRON_JOBS.some((j) => j.job === 'trader-signals')).toBe(false);
+    expect(SERVICE_JOBS.some((j) => j.job === 'trader-signals')).toBe(false);
+  });
+
   it('no longer expects the retired LLM panel anywhere', () => {
     // Retired 2026-10-16 with its VPS host crontab line. Kept as a derived job,
     // it read the newest stored call, went overdue and held /api/health/cron at 503.

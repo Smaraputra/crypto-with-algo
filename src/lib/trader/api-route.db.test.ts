@@ -8,6 +8,7 @@ import { TraderPosition } from '@/lib/models/trader-position';
 import { TraderScore } from '@/lib/models/trader-score';
 import { TraderState } from '@/lib/models/trader-state';
 import { ensureDemoIndexes, getDemoState } from '@/lib/trader/demo/store';
+import { ensureSignalIndexes, getSignalState } from '@/lib/trader/signals/store';
 import type { PerpScoreOutcome } from './perp-score';
 import { createTraderHandler } from './api-route';
 import {
@@ -67,6 +68,7 @@ beforeEach(async () => {
   await mongoose.connection.db?.dropDatabase();
   await ensureTraderIndexes();
   await ensureDemoIndexes();
+  await ensureSignalIndexes();
   deps.fetchTop.mockReset();
   deps.fetchTop.mockImplementation(async () => ({ bid: 100, ask: 100.1 }));
   deps.scoreBars.mockReset();
@@ -404,5 +406,54 @@ describe('createTraderHandler real database integration', () => {
     expect(stateStillHalted.halted).toBe(true);
     expect(stateStillHalted.flattenRequestedAt).toBe(NOW);
     expect(stateStillHalted.flattenHandledAt).toBeNull();
+  });
+
+  it('15. GET signals answers 200 with data.state.muted false. POST signals-mute answers 200 and the stored state is muted. POST signals-unmute and GET signals-unmute answer 404 with the same body as an unknown command, and the state stays muted', async () => {
+    const signalsGetRes = await call(GET, 'GET', 'signals');
+    expect(signalsGetRes.status).toBe(200);
+    expect(signalsGetRes.body.data.state.muted).toBe(false);
+
+    const muteRes = await call(POST, 'POST', 'signals-mute');
+    expect(muteRes.status).toBe(200);
+    const signalStateAfterMute = await getSignalState();
+    expect(signalStateAfterMute.muted).toBe(true);
+
+    const unknown = await call(POST, 'POST', 'no-such-command');
+    expect(unknown.status).toBe(404);
+
+    const rowsBeforeUnmute = (await listAudit()).length;
+    for (const [handler, method] of [
+      [POST, 'POST'],
+      [GET, 'GET'],
+    ] as const) {
+      const res = await call(handler, method, 'signals-unmute');
+      expect(res.status).toBe(404);
+      expect(res.body).toEqual(unknown.body);
+    }
+    expect(await listAudit({ kind: 'signals_unmute' })).toHaveLength(0);
+    expect((await listAudit()).length).toBe(rowsBeforeUnmute);
+
+    const stateStillMuted = await getSignalState();
+    expect(stateStillMuted.muted).toBe(true);
+  });
+
+  it('15b. Once muted, no HTTP command of the interface clears the mute: a second signals-mute, the signals read, and every other control leave it muted', async () => {
+    expect((await call(POST, 'POST', 'signals-mute')).status).toBe(200);
+    expect((await getSignalState()).muted).toBe(true);
+
+    const second = await call(POST, 'POST', 'signals-mute');
+    expect(second.status).toBe(200);
+    expect((await getSignalState()).muted).toBe(true);
+
+    const read = await call(GET, 'GET', 'signals');
+    expect(read.status).toBe(200);
+    expect(read.body.data.state.muted).toBe(true);
+    expect((await getSignalState()).muted).toBe(true);
+
+    for (const control of ['pause', 'resume', 'kill', 'flatten', 'demo-halt', 'demo-flatten']) {
+      const res = await call(POST, 'POST', control);
+      expect(res.status).toBe(200);
+      expect((await getSignalState()).muted).toBe(true);
+    }
   });
 });
