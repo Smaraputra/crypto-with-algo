@@ -42,14 +42,29 @@ function extractCommandArgs(command: TraderCommand): Record<string, unknown> {
 
 const CONTROL_COMMANDS = new Set(['pause', 'resume', 'kill', 'unkill', 'flatten']);
 
+/** Commands only the CLI may run. The HTTP parser never produces them; this is the second wall. */
+const CLI_ONLY_COMMANDS: ReadonlySet<string> = new Set(['unkill']);
+
+/** Thrown before any read or write when an HTTP caller reaches a command that is CLI only. */
+export class CliOnlyCommandError extends Error {
+  constructor() {
+    super('This command is available from the CLI only');
+    this.name = 'CliOnlyCommandError';
+  }
+}
+
 /** Runs one parsed command against the connected database and returns the object to send back. */
 export async function runTraderCommand(
   parsed: ParsedCli,
   deps: TraderCliDeps,
-  via: TraderCallVia = 'cli'
+  /** Required on purpose: 'cli' is the privileged side (it may undo a kill), so it is never a default. */
+  via: TraderCallVia
 ): Promise<unknown> {
   if (via !== 'cli' && via !== 'api') {
     throw new RangeError(`Unsupported via: ${via}`);
+  }
+  if (via !== 'cli' && CLI_ONLY_COMMANDS.has(parsed.command.name)) {
+    throw new CliOnlyCommandError();
   }
 
   const now = deps.now();

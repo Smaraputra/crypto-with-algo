@@ -6,6 +6,7 @@ import { ensureTraderIndexes, getEngineState, listAudit } from '@/lib/trader/sto
 import { TraderState } from '@/lib/models/trader-state';
 import { scorePerpBars } from '@/lib/trader/perp-score';
 import {
+  CliOnlyCommandError,
   defaultTraderDeps,
   runTraderCommand,
   type TraderCallVia,
@@ -37,8 +38,8 @@ describe('runTraderCommand and defaultTraderDeps', () => {
     scoreBars: scorePerpBars,
   };
 
-  it('1. status with no third argument writes exactly one audit row with kind cli_call', async () => {
-    await runTraderCommand({ command: { name: 'status' }, caller: 'cli-user' }, deps);
+  it('1. status with "cli" writes exactly one audit row with kind cli_call', async () => {
+    await runTraderCommand({ command: { name: 'status' }, caller: 'cli-user' }, deps, 'cli');
 
     const audit = await listAudit();
     expect(audit).toHaveLength(1);
@@ -89,8 +90,27 @@ describe('runTraderCommand and defaultTraderDeps', () => {
     expect(await TraderState.countDocuments()).toBe(0);
   });
 
+  it('4a. unkill reached with via "api" rejects with CliOnlyCommandError before any write, and the CLI can still undo the kill', async () => {
+    await runTraderCommand({ command: { name: 'kill' }, caller: 'owner' }, deps, 'cli');
+    const rowsAfterKill = (await listAudit()).length;
+
+    await expect(
+      runTraderCommand({ command: { name: 'unkill' }, caller: 'remote-admin' }, deps, 'api')
+    ).rejects.toThrow(CliOnlyCommandError);
+
+    expect((await getEngineState()).killed).toBe(true);
+    expect((await getEngineState()).changedBy).toBe('owner');
+    expect((await listAudit()).length).toBe(rowsAfterKill);
+
+    await runTraderCommand({ command: { name: 'unkill' }, caller: 'owner' }, deps, 'cli');
+    expect((await getEngineState()).killed).toBe(false);
+    const unkillRows = await listAudit({ kind: 'unkill' });
+    expect(unkillRows).toHaveLength(1);
+    expect(unkillRows[0].detail).toEqual({ command: 'unkill', args: {}, via: 'cli' });
+  });
+
   it('4b. a control typed in the CLI says via cli on its control row', async () => {
-    await runTraderCommand({ command: { name: 'kill' }, caller: 'owner' }, deps);
+    await runTraderCommand({ command: { name: 'kill' }, caller: 'owner' }, deps, 'cli');
 
     expect(await TraderState.countDocuments()).toBe(1);
     const audit = await listAudit({ kind: 'kill' });

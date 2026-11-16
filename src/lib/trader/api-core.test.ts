@@ -40,6 +40,26 @@ describe('api-core', () => {
     }
   });
 
+  it('1b. unkill is CLI only: it is not a control name here, and POST or GET unkill is a 404 with no issues', () => {
+    expect([...CONTROL_COMMAND_NAMES]).toEqual(['pause', 'resume', 'kill', 'flatten']);
+    expect((READ_COMMANDS as readonly string[]).includes('unkill')).toBe(false);
+    for (const method of ['POST', 'GET'] as const) {
+      for (const query of ['', 'caller=owner']) {
+        try {
+          parseApiCommand('unkill', method, new URLSearchParams(query), fixedNow);
+          expect.unreachable('Expected unkill to throw 404');
+        } catch (err) {
+          expect(err).toBeInstanceOf(ApiCommandError);
+          const apiErr = err as ApiCommandError;
+          expect(apiErr.status).toBe(404);
+          expect(apiErr.message).toBe('Unknown command');
+          expect(apiErr.issues).toEqual([]);
+          expect(apiErr.allow).toBeNull();
+        }
+      }
+    }
+  });
+
   it('2. Parity: for orders (all 5 params), scores, performance (with and without to), explain and evaluate, returns command deeply equal to parseTraderArgs', () => {
     // orders (all 5 parameters)
     const ordersCli = parseTraderArgs(

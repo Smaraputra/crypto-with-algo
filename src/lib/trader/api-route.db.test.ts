@@ -119,32 +119,51 @@ describe('createTraderHandler real database integration', () => {
       via: 'api',
     });
 
-    // Verify unkill and flatten in the same test sequence
-    const unkillRes = await call(POST, 'POST', 'unkill');
-    expect(unkillRes.status).toBe(200);
-    expect(unkillRes.body.data.killed).toBe(false);
-
     const flattenRes = await call(POST, 'POST', 'flatten');
     expect(flattenRes.status).toBe(200);
     expect(flattenRes.body.data.paused).toBe(true);
     expect(flattenRes.body.data.flattenRequestedAt).toBe(NOW);
+    expect(flattenRes.body.data.killed).toBe(true);
   });
 
-  it('3. After test 2 kill in the same test: POST unkill gives killed: false, and POST flatten gives paused: true and flattenRequestedAt equal to NOW', async () => {
+  it('3. unkill is not an HTTP command: after a kill, POST and GET unkill answer 404 like an unknown name, the state stays killed and no row is written', async () => {
     const killRes = await call(POST, 'POST', 'kill', '', {
       'x-trader-caller': 'owner-phone',
     });
     expect(killRes.status).toBe(200);
     expect(killRes.body.data.killed).toBe(true);
+    const rowsAfterKill = (await listAudit()).length;
 
-    const unkillRes = await call(POST, 'POST', 'unkill');
-    expect(unkillRes.status).toBe(200);
-    expect(unkillRes.body.data.killed).toBe(false);
+    const unknown = await call(POST, 'POST', 'no-such-command');
+    expect(unknown.status).toBe(404);
 
-    const flattenRes = await call(POST, 'POST', 'flatten');
-    expect(flattenRes.status).toBe(200);
-    expect(flattenRes.body.data.paused).toBe(true);
-    expect(flattenRes.body.data.flattenRequestedAt).toBe(NOW);
+    for (const [handler, method, query] of [
+      [POST, 'POST', ''],
+      [GET, 'GET', ''],
+      [POST, 'POST', 'force=1'],
+    ] as const) {
+      const res = await call(handler, method, 'unkill', query, { 'x-trader-caller': 'someone-else' });
+      expect(res.status).toBe(404);
+      expect(res.body).toEqual(unknown.body);
+    }
+
+    const state = await getEngineState();
+    expect(state.killed).toBe(true);
+    expect(state.changedBy).toBe('owner-phone');
+    expect(await listAudit({ kind: 'unkill' })).toHaveLength(0);
+    expect((await listAudit()).length).toBe(rowsAfterKill);
+  });
+
+  it('3b. No HTTP control clears a kill: after a kill, POST pause, resume and flatten each answer 200 and leave killed true', async () => {
+    const killRes = await call(POST, 'POST', 'kill');
+    expect(killRes.body.data.killed).toBe(true);
+
+    for (const name of ['pause', 'resume', 'flatten', 'kill'] as const) {
+      const res = await call(POST, 'POST', name);
+      expect(res.status).toBe(200);
+      expect(res.body.data.killed).toBe(true);
+      expect((await getEngineState()).killed).toBe(true);
+    }
   });
 
   it('4. GET kill changes nothing: 405, the stored state is not killed, no audit row exists', async () => {

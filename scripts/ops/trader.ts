@@ -46,7 +46,7 @@ export async function main(argv: readonly string[]): Promise<number> {
     await connectDB();
     connected = true;
 
-    const result = await runTraderCommand(parsed, defaultTraderDeps());
+    const result = await runTraderCommand(parsed, defaultTraderDeps(), 'cli');
     console.log(JSON.stringify(result, null, 2));
     return 0;
   } catch (err) {

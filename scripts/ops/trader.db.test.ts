@@ -56,7 +56,7 @@ describe('runTraderCommand database integration', () => {
       caller: 'test-caller',
     };
 
-    const res = (await runTraderCommand(parsed, deps)) as {
+    const res = (await runTraderCommand(parsed, deps, 'cli')) as {
       state: { paused: boolean; killed: boolean };
       heartbeatAgeMs: number | null;
       books: Array<{ book: string; openPositions: number; restingOrders: number }>;
@@ -89,7 +89,7 @@ describe('runTraderCommand database integration', () => {
   it('pause, resume, kill, unkill: each sets its flag, sets changedBy and changedAt, and writes two audit rows; kill then resume leaves killed true', async () => {
     // pause
     const p1: ParsedCli = { command: { name: 'pause' }, caller: 'op1' };
-    const r1 = (await runTraderCommand(p1, deps)) as {
+    const r1 = (await runTraderCommand(p1, deps, 'cli')) as {
       paused: boolean;
       killed: boolean;
       changedBy: string | null;
@@ -109,7 +109,7 @@ describe('runTraderCommand database integration', () => {
 
     // kill
     const p2: ParsedCli = { command: { name: 'kill' }, caller: 'op2' };
-    const r2 = (await runTraderCommand(p2, deps)) as {
+    const r2 = (await runTraderCommand(p2, deps, 'cli')) as {
       paused: boolean;
       killed: boolean;
       changedBy: string | null;
@@ -122,7 +122,7 @@ describe('runTraderCommand database integration', () => {
 
     // resume (paused -> false; killed should remain true)
     const p3: ParsedCli = { command: { name: 'resume' }, caller: 'op3' };
-    const r3 = (await runTraderCommand(p3, deps)) as {
+    const r3 = (await runTraderCommand(p3, deps, 'cli')) as {
       paused: boolean;
       killed: boolean;
       changedBy: string | null;
@@ -134,7 +134,7 @@ describe('runTraderCommand database integration', () => {
 
     // unkill
     const p4: ParsedCli = { command: { name: 'unkill' }, caller: 'op4' };
-    const r4 = (await runTraderCommand(p4, deps)) as {
+    const r4 = (await runTraderCommand(p4, deps, 'cli')) as {
       paused: boolean;
       killed: boolean;
       changedBy: string | null;
@@ -150,7 +150,7 @@ describe('runTraderCommand database integration', () => {
 
   it('flatten: sets paused: true and flattenRequestedAt: now, leaves killed unchanged', async () => {
     const parsed: ParsedCli = { command: { name: 'flatten' }, caller: 'desk' };
-    const res = (await runTraderCommand(parsed, deps)) as {
+    const res = (await runTraderCommand(parsed, deps, 'cli')) as {
       paused: boolean;
       killed: boolean;
       flattenRequestedAt: number | null;
@@ -174,7 +174,7 @@ describe('runTraderCommand database integration', () => {
   it('account --book control: with open long, closed position and fetchTop 103.9/104.1; handles null top and missing account', async () => {
     // Missing account row returns { book: 'control', account: null }
     const pEmpty: ParsedCli = { command: { name: 'account', book: 'control' }, caller: 'test' };
-    const resEmpty = (await runTraderCommand(pEmpty, deps)) as { book: string; account: null };
+    const resEmpty = (await runTraderCommand(pEmpty, deps, 'cli')) as { book: string; account: null };
     expect(resEmpty).toEqual({ book: 'control', account: null });
 
     // Seed account row
@@ -246,7 +246,7 @@ describe('runTraderCommand database integration', () => {
     topQuotes['BTCUSDT'] = { bid: 103.9, ask: 104.1 };
 
     const pActive: ParsedCli = { command: { name: 'account', book: 'control' }, caller: 'test' };
-    const resActive = (await runTraderCommand(pActive, deps)) as {
+    const resActive = (await runTraderCommand(pActive, deps, 'cli')) as {
       book: string;
       startBalance: number;
       leverage: number;
@@ -283,7 +283,7 @@ describe('runTraderCommand database integration', () => {
 
     // With fetchTop returning null the view is { ok: false, reason: 'no_mark', ... }
     topQuotes['BTCUSDT'] = null;
-    const resNoMark = (await runTraderCommand(pActive, deps)) as {
+    const resNoMark = (await runTraderCommand(pActive, deps, 'cli')) as {
       view: { ok: boolean; reason?: string };
     };
     expect(resNoMark.view.ok).toBe(false);
@@ -337,7 +337,7 @@ describe('runTraderCommand database integration', () => {
 
     const positions = (await runTraderCommand(
       { command: { name: 'positions', book: 'control', status: 'open' }, caller: 'c' },
-      deps
+      deps, 'cli'
     )) as Array<{ positionId: string }>;
     expect(positions).toHaveLength(1);
     expect(positions[0].positionId).toBe('p-1');
@@ -388,7 +388,7 @@ describe('runTraderCommand database integration', () => {
 
     const orders = (await runTraderCommand(
       { command: { name: 'orders', fromMs: 500, toMs: 2000 }, caller: 'c' },
-      deps
+      deps, 'cli'
     )) as Array<{ orderId: string }>;
     expect(orders).toHaveLength(1);
     expect(orders[0].orderId).toBe('o-1');
@@ -436,7 +436,7 @@ describe('runTraderCommand database integration', () => {
 
     const scores = (await runTraderCommand(
       { command: { name: 'scores', symbol: 'BTCUSDT' }, caller: 'c' },
-      deps
+      deps, 'cli'
     )) as Array<{ barT: number; score: number }>;
     expect(scores).toHaveLength(2);
     expect(scores[0].barT).toBe(2000); // newest first
@@ -447,7 +447,7 @@ describe('runTraderCommand database integration', () => {
     // Unknown id returns null
     const resNull = await runTraderCommand(
       { command: { name: 'explain', orderId: 'unknown' }, caller: 'c' },
-      deps
+      deps, 'cli'
     );
     expect(resNull).toBeNull();
 
@@ -529,7 +529,7 @@ describe('runTraderCommand database integration', () => {
 
     const exp = (await runTraderCommand(
       { command: { name: 'explain', orderId: 'ord-10' }, caller: 'c' },
-      deps
+      deps, 'cli'
     )) as {
       order: { orderId: string };
       fills: Array<{ fillId: string }>;
@@ -567,7 +567,7 @@ describe('runTraderCommand database integration', () => {
 
     const res = (await runTraderCommand(
       { command: { name: 'evaluate', symbol: 'BTCUSDT' }, caller: 'evaluator' },
-      deps
+      deps, 'cli'
     )) as {
       symbol: string;
       barT: number;
@@ -605,7 +605,7 @@ describe('runTraderCommand database integration', () => {
 
     const resSkip = (await runTraderCommand(
       { command: { name: 'evaluate', symbol: 'BTCUSDT' }, caller: 'evaluator' },
-      deps
+      deps, 'cli'
     )) as {
       decision: {
         intents: unknown[];
@@ -617,7 +617,7 @@ describe('runTraderCommand database integration', () => {
   });
 
   it('changes returns ENGINE_CHANGES', async () => {
-    const res = await runTraderCommand({ command: { name: 'changes' }, caller: 'c' }, deps);
+    const res = await runTraderCommand({ command: { name: 'changes' }, caller: 'c' }, deps, 'cli');
     expect(res).toEqual(ENGINE_CHANGES);
   });
 
@@ -627,7 +627,7 @@ describe('runTraderCommand database integration', () => {
       book: 'not-a-real-book',
     } as unknown as TraderCommand;
     await expect(
-      runTraderCommand({ command: badCommand, caller: 'c' }, deps)
+      runTraderCommand({ command: badCommand, caller: 'c' }, deps, 'cli')
     ).rejects.toThrow(RangeError);
   });
 });
