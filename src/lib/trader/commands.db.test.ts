@@ -10,9 +10,10 @@ import {
   ensureDemoIndexes,
   getDemoOrder,
   getDemoState,
+  haltDemo,
   insertDemoOrder,
 } from '@/lib/trader/demo/store';
-import type { TraderDemoOrderRecord } from '@/lib/trader/demo/types';
+import type { TraderDemoOrderRecord, TraderDemoState } from '@/lib/trader/demo/types';
 import {
   CliOnlyCommandError,
   defaultTraderDeps,
@@ -621,5 +622,175 @@ describe('runTraderCommand and defaultTraderDeps', () => {
     await runTraderCommand({ command: { name: 'demo' }, caller: 'reader' }, deps, 'cli');
     expect((await getEngineState()).killed).toBe(true);
     expect((await getEngineState()).changedBy).toBe('killer');
+  });
+
+  it('5. demo-flatten with "api" on an empty database: the result has haltChanged true, the state is halted with the reason flatten, flattenRequestedAt equals the fixed now, flattenRequestedBy equals the caller, flattenHandledAt and flattenResult are null. The audit holds an api_call row and a demo_flatten row whose detail is { command: "demo-flatten", args: {}, via: "api" }', async () => {
+    const res = (await runTraderCommand(
+      { command: { name: 'demo-flatten' }, caller: 'remote-admin' },
+      deps,
+      'api'
+    )) as { haltChanged: boolean; state: TraderDemoState };
+
+    expect(res.haltChanged).toBe(true);
+    expect(res.state.halted).toBe(true);
+    expect(res.state.haltReason).toBe('flatten');
+    expect(res.state.haltedAt).toBe(fixedNow);
+    expect(res.state.flattenRequestedAt).toBe(fixedNow);
+    expect(res.state.flattenRequestedBy).toBe('remote-admin');
+    expect(res.state.flattenHandledAt).toBeNull();
+    expect(res.state.flattenResult).toBeNull();
+
+    const storedState = await getDemoState();
+    expect(storedState.halted).toBe(true);
+    expect(storedState.haltReason).toBe('flatten');
+    expect(storedState.haltedAt).toBe(fixedNow);
+    expect(storedState.flattenRequestedAt).toBe(fixedNow);
+    expect(storedState.flattenRequestedBy).toBe('remote-admin');
+    expect(storedState.flattenHandledAt).toBeNull();
+    expect(storedState.flattenResult).toBeNull();
+
+    const audit = await listAudit();
+    expect(audit).toHaveLength(2);
+    const kinds = audit.map((a) => a.kind);
+    expect(kinds).toContain('api_call');
+    expect(kinds).toContain('demo_flatten');
+    const flattenRow = audit.find((a) => a.kind === 'demo_flatten');
+    expect(flattenRow?.detail).toEqual({
+      command: 'demo-flatten',
+      args: {},
+      via: 'api',
+    });
+  });
+
+  it('6. demo-flatten on a follower that is already halted with the reason position_mismatch: haltChanged false, the reason and haltedAt are unchanged, the request is recorded', async () => {
+    await haltDemo({ reason: 'position_mismatch', now: fixedNow - 1000 });
+
+    const res = (await runTraderCommand(
+      { command: { name: 'demo-flatten' }, caller: 'remote-admin' },
+      deps,
+      'api'
+    )) as { haltChanged: boolean; state: TraderDemoState };
+
+    expect(res.haltChanged).toBe(false);
+    expect(res.state.halted).toBe(true);
+    expect(res.state.haltReason).toBe('position_mismatch');
+    expect(res.state.haltedAt).toBe(fixedNow - 1000);
+    expect(res.state.flattenRequestedAt).toBe(fixedNow);
+    expect(res.state.flattenRequestedBy).toBe('remote-admin');
+    expect(res.state.flattenHandledAt).toBeNull();
+    expect(res.state.flattenResult).toBeNull();
+
+    const stored = await getDemoState();
+    expect(stored.halted).toBe(true);
+    expect(stored.haltReason).toBe('position_mismatch');
+    expect(stored.haltedAt).toBe(fixedNow - 1000);
+    expect(stored.flattenRequestedAt).toBe(fixedNow);
+    expect(stored.flattenRequestedBy).toBe('remote-admin');
+  });
+
+  it('7. A second demo-flatten 5 s later replaces the request time and keeps the halt', async () => {
+    await runTraderCommand(
+      { command: { name: 'demo-flatten' }, caller: 'first-caller' },
+      deps,
+      'api'
+    );
+
+    const depsLater: TraderCliDeps = {
+      ...deps,
+      now: () => fixedNow + 5000,
+    };
+
+    const res2 = (await runTraderCommand(
+      { command: { name: 'demo-flatten' }, caller: 'second-caller' },
+      depsLater,
+      'api'
+    )) as { haltChanged: boolean; state: TraderDemoState };
+
+    expect(res2.haltChanged).toBe(false);
+    expect(res2.state.halted).toBe(true);
+    expect(res2.state.haltReason).toBe('flatten');
+    expect(res2.state.haltedAt).toBe(fixedNow);
+    expect(res2.state.flattenRequestedAt).toBe(fixedNow + 5000);
+    expect(res2.state.flattenRequestedBy).toBe('second-caller');
+    expect(res2.state.flattenHandledAt).toBeNull();
+    expect(res2.state.flattenResult).toBeNull();
+  });
+
+  it('8. demo-flatten then demo-unhalt with "api": the unhalt is refused with CliOnlyCommandError and the state is still halted with the request pending. With "cli" the unhalt clears the halt and the request is STILL pending (the four flatten fields unchanged)', async () => {
+    await runTraderCommand(
+      { command: { name: 'demo-flatten' }, caller: 'operator' },
+      deps,
+      'api'
+    );
+
+    await expect(
+      runTraderCommand({ command: { name: 'demo-unhalt' }, caller: 'operator' }, deps, 'api')
+    ).rejects.toThrow(CliOnlyCommandError);
+
+    const stateStillHalted = await getDemoState();
+    expect(stateStillHalted.halted).toBe(true);
+    expect(stateStillHalted.haltReason).toBe('flatten');
+    expect(stateStillHalted.flattenRequestedAt).toBe(fixedNow);
+    expect(stateStillHalted.flattenRequestedBy).toBe('operator');
+    expect(stateStillHalted.flattenHandledAt).toBeNull();
+    expect(stateStillHalted.flattenResult).toBeNull();
+
+    const resUnhalt = (await runTraderCommand(
+      { command: { name: 'demo-unhalt' }, caller: 'owner' },
+      deps,
+      'cli'
+    )) as { halted: boolean; changedBy: string };
+
+    expect(resUnhalt.halted).toBe(false);
+    expect(resUnhalt.changedBy).toBe('owner');
+
+    const stateAfterCliUnhalt = await getDemoState();
+    expect(stateAfterCliUnhalt.halted).toBe(false);
+    expect(stateAfterCliUnhalt.flattenRequestedAt).toBe(fixedNow);
+    expect(stateAfterCliUnhalt.flattenRequestedBy).toBe('operator');
+    expect(stateAfterCliUnhalt.flattenHandledAt).toBeNull();
+    expect(stateAfterCliUnhalt.flattenResult).toBeNull();
+  });
+
+  it('9. demo-flatten changes nothing in the engine state row: after kill then demo-flatten, getEngineState().killed is still true and its changedBy is the kill caller', async () => {
+    await runTraderCommand({ command: { name: 'kill' }, caller: 'killer' }, deps, 'cli');
+    expect((await getEngineState()).killed).toBe(true);
+    expect((await getEngineState()).changedBy).toBe('killer');
+
+    await runTraderCommand({ command: { name: 'demo-flatten' }, caller: 'flatten-caller' }, deps, 'api');
+    expect((await getEngineState()).killed).toBe(true);
+    expect((await getEngineState()).changedBy).toBe('killer');
+  });
+
+  it('10. demo-flatten sends no index command: on a state collection without its unique index (drop the indexes, as test 13c does), the index list is unchanged after the command', async () => {
+    await TraderDemoStateModel.collection.dropIndexes();
+    await TraderDemoStateModel.collection.insertOne({ key: 'placeholder-so-the-collection-exists' });
+    await TraderDemoStateModel.collection.deleteMany({});
+    const before = (await TraderDemoStateModel.collection.indexes()).map((i) => i.name).sort();
+
+    await runTraderCommand({ command: { name: 'demo-flatten' }, caller: 'cli-user' }, deps, 'cli');
+
+    expect(await TraderDemoStateModel.countDocuments()).toBe(1);
+    expect((await TraderDemoStateModel.collection.indexes()).map((i) => i.name).sort()).toEqual(before);
+    expect(before).toEqual(['_id_']);
+  });
+
+  it('11. demo after a demo-flatten shows the four flatten fields in state', async () => {
+    await runTraderCommand(
+      { command: { name: 'demo-flatten' }, caller: 'operator' },
+      deps,
+      'api'
+    );
+
+    const res = (await runTraderCommand(
+      { command: { name: 'demo' }, caller: 'reader' },
+      deps,
+      'cli'
+    )) as { state: TraderDemoState };
+
+    expect(res.state.flattenRequestedAt).toBe(fixedNow);
+    expect(res.state.flattenRequestedBy).toBe('operator');
+    expect(res.state.flattenHandledAt).toBeNull();
+    expect(res.state.flattenResult).toBeNull();
   });
 });

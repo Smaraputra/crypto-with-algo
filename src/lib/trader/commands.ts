@@ -5,6 +5,7 @@ import {
   getDemoState,
   haltDemo,
   listDemoOrders,
+  requestDemoFlatten,
   sumDemoPositions,
   unhaltDemo,
 } from '@/lib/trader/demo/store';
@@ -55,6 +56,7 @@ const CONTROL_COMMANDS = new Set([
   'unkill',
   'flatten',
   'demo-halt',
+  'demo-flatten',
   'demo-unhalt',
 ]);
 
@@ -328,6 +330,14 @@ export async function runTraderCommand(
     case 'demo-halt': {
       const changed = await haltDemo({ reason: 'operator', now });
       result = { changed, state: await getDemoState() };
+      break;
+    }
+    case 'demo-flatten': {
+      // Halt first: from here on the follower plans and sends nothing but the flatten itself, and
+      // only the CLI (demo-unhalt) lets it run again.
+      const changed = await haltDemo({ reason: 'flatten', now });
+      const state = await requestDemoFlatten({ caller: parsed.caller, now });
+      result = { haltChanged: changed, state };
       break;
     }
     case 'demo-unhalt': {

@@ -105,6 +105,21 @@ export interface DemoMismatch {
   actual: number;
 }
 
+/** How a flatten request ended. */
+export const DEMO_FLATTEN_RESULTS = ['done', 'disabled', 'open_order_on_venue', 'gave_up'] as const;
+export type DemoFlattenResult = (typeof DEMO_FLATTEN_RESULTS)[number];
+/** `paperPositionId` of a row the follower sent to close a venue position on a flatten request. It mirrors no paper order. */
+export const DEMO_FLATTEN_POSITION_ID = 'flatten';
+/** `paperPositionId` of a bookkeeping row that brings the follower's rows back in line with a flat venue. No order stands behind it. */
+export const DEMO_ADJUSTMENT_POSITION_ID = 'adjustment';
+/** True while a flatten request waits for the follower. */
+export function isFlattenPending(state: Pick<TraderDemoState, 'flattenRequestedAt' | 'flattenHandledAt'>): boolean {
+  if (typeof state.flattenRequestedAt !== 'number' || !Number.isFinite(state.flattenRequestedAt)) {
+    return false;
+  }
+  return state.flattenHandledAt === null || state.flattenHandledAt < state.flattenRequestedAt;
+}
+
 /** The single state row of the follower. */
 export interface TraderDemoState {
   key: typeof TRADER_DEMO_STATE_KEY;
@@ -123,6 +138,14 @@ export interface TraderDemoState {
   lastReconcileAt: number | null;
   lastReconcileOk: boolean | null;
   lastMismatches: DemoMismatch[];
+  /** Time of the operator's last flatten request, or null. */
+  flattenRequestedAt: number | null;
+  /** Caller label of that request. */
+  flattenRequestedBy: string | null;
+  /** Time the follower finished (or gave up on) that request. Null while it is pending. */
+  flattenHandledAt: number | null;
+  /** One of DEMO_FLATTEN_RESULTS once handled. */
+  flattenResult: DemoFlattenResult | null;
 }
 
 export const DEFAULT_DEMO_STATE: TraderDemoState = {
@@ -138,6 +161,10 @@ export const DEFAULT_DEMO_STATE: TraderDemoState = {
   lastReconcileAt: null,
   lastReconcileOk: null,
   lastMismatches: [],
+  flattenRequestedAt: null,
+  flattenRequestedBy: null,
+  flattenHandledAt: null,
+  flattenResult: null,
 };
 
 /** Limits of the follower. A change of any of them is recorded in the changelog. */

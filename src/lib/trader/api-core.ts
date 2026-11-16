@@ -30,8 +30,9 @@ export const READ_COMMANDS = [
  * The controls an HTTP caller may send. `unkill` and `demo-unhalt` are absent on purpose (owner decision 2026-11-16):
  * undoing a kill or halt needs a shell on the server (the CLI), so a holder of the API secret can stop the
  * engine or follower but cannot start them again. Over HTTP the names answer 404 like any unknown command.
+ * demo-flatten is allowed over HTTP because it also halts the follower, and only the CLI clears a halt.
  */
-export const CONTROL_COMMAND_NAMES = ['pause', 'resume', 'kill', 'flatten', 'demo-halt'] as const;
+export const CONTROL_COMMAND_NAMES = ['pause', 'resume', 'kill', 'flatten', 'demo-halt', 'demo-flatten'] as const;
 
 export type TraderHttpMethod = 'GET' | 'POST';
 
@@ -80,6 +81,7 @@ const ALLOWED_PARAMS: Record<string, ReadonlySet<string>> = {
   flatten: new Set([]),
   demo: new Set(['from', 'to', 'limit']),
   'demo-halt': new Set([]),
+  'demo-flatten': new Set([]),
 };
 
 const REQUIRED_PARAMS: Record<string, readonly string[]> = {
@@ -386,6 +388,7 @@ export function parseApiCommand(
     case 'kill':
     case 'flatten':
     case 'demo-halt':
+    case 'demo-flatten':
       return { name };
     default:
       throw new ApiCommandError(404, 'Unknown command');
