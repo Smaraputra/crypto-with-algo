@@ -276,6 +276,19 @@ describe('parseTraderArgs', () => {
       expect(() => parseTraderArgs(['demo-unhalt', '--limit', '10'], fixedNow)).toThrow(RangeError);
       expect(() => parseTraderArgs(['demo-unhalt', 'extra'], fixedNow)).toThrow(RangeError);
     });
+
+    it('1. demo-flatten parses to { name: "demo-flatten" } with the default caller, accepts --caller owner, and refuses any other flag and a positional argument with a RangeError', () => {
+      expect(parseTraderArgs(['demo-flatten'], fixedNow)).toEqual({
+        command: { name: 'demo-flatten' },
+        caller: DEFAULT_CLI_CALLER,
+      });
+      expect(parseTraderArgs(['demo-flatten', '--caller', 'owner'], fixedNow)).toEqual({
+        command: { name: 'demo-flatten' },
+        caller: 'owner',
+      });
+      expect(() => parseTraderArgs(['demo-flatten', '--limit', '10'], fixedNow)).toThrow(RangeError);
+      expect(() => parseTraderArgs(['demo-flatten', 'extra'], fixedNow)).toThrow(RangeError);
+    });
   });
 
   describe('date forms and caller', () => {
@@ -450,13 +463,15 @@ describe('parseTraderArgs', () => {
       expect(() => parseTraderArgs(['demo-halt', '--caller', 'DEMO'], fixedNow)).toThrow(RangeError);
       expect(() => parseTraderArgs(['demo-unhalt', '--caller', 'demo'], fixedNow)).toThrow(RangeError);
       expect(() => parseTraderArgs(['demo-unhalt', '--caller', 'DEMO'], fixedNow)).toThrow(RangeError);
+      expect(() => parseTraderArgs(['demo-flatten', '--caller', 'demo'], fixedNow)).toThrow(RangeError);
+      expect(() => parseTraderArgs(['demo-flatten', '--caller', 'DEMO'], fixedNow)).toThrow(RangeError);
     });
   });
 
   describe('TRADER_USAGE', () => {
     it('lists every command with its flags, one line each', () => {
       const lines = TRADER_USAGE.trim().split('\n');
-      expect(lines).toHaveLength(20);
+      expect(lines).toHaveLength(21);
       for (const line of lines) {
         expect(line.startsWith('trader.ts ')).toBe(true);
       }

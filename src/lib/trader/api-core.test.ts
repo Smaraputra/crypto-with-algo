@@ -41,8 +41,8 @@ describe('api-core', () => {
     }
   });
 
-  it('4. CONTROL_COMMAND_NAMES equals pause, resume, kill, flatten, demo-halt and READ_COMMANDS includes demo; unkill is CLI only', () => {
-    expect([...CONTROL_COMMAND_NAMES]).toEqual(['pause', 'resume', 'kill', 'flatten', 'demo-halt']);
+  it('2. CONTROL_COMMAND_NAMES equals pause, resume, kill, flatten, demo-halt, demo-flatten and READ_COMMANDS includes demo; unkill is CLI only', () => {
+    expect([...CONTROL_COMMAND_NAMES]).toEqual(['pause', 'resume', 'kill', 'flatten', 'demo-halt', 'demo-flatten']);
     expect((READ_COMMANDS as readonly string[]).includes('demo')).toBe(true);
     expect((READ_COMMANDS as readonly string[]).includes('unkill')).toBe(false);
     for (const method of ['POST', 'GET'] as const) {
@@ -62,7 +62,33 @@ describe('api-core', () => {
     }
   });
 
-  it('2. Parity: for orders (all 5 params), scores, performance (with and without to), explain and evaluate, returns command deeply equal to parseTraderArgs', () => {
+  it('3. POST demo-flatten returns { name: "demo-flatten" }, GET is 405 with allow POST, POST demo-flatten?x=1 is a 400', () => {
+    expect(parseApiCommand('demo-flatten', 'POST', new URLSearchParams(''), fixedNow)).toEqual({
+      name: 'demo-flatten',
+    });
+
+    try {
+      parseApiCommand('demo-flatten', 'GET', new URLSearchParams(''), fixedNow);
+      expect.unreachable('Expected GET demo-flatten to throw 405');
+    } catch (err) {
+      expect(err).toBeInstanceOf(ApiCommandError);
+      const apiErr = err as ApiCommandError;
+      expect(apiErr.status).toBe(405);
+      expect(apiErr.allow).toBe('POST');
+    }
+
+    try {
+      parseApiCommand('demo-flatten', 'POST', new URLSearchParams('x=1'), fixedNow);
+      expect.unreachable('Expected POST demo-flatten?x=1 to throw 400');
+    } catch (err) {
+      expect(err).toBeInstanceOf(ApiCommandError);
+      const apiErr = err as ApiCommandError;
+      expect(apiErr.status).toBe(400);
+      expect(apiErr.issues).toEqual([{ param: '(unknown)', message: 'unknown parameter' }]);
+    }
+  });
+
+  it('2b. Parity: for orders (all 5 params), scores, performance (with and without to), explain and evaluate, returns command deeply equal to parseTraderArgs', () => {
     // orders (all 5 parameters)
     const ordersCli = parseTraderArgs(
       ['orders', '--book', 'control', '--status', 'filled', '--from', '2025-11-10', '--to', '2025-11-12', '--limit', '50'],
@@ -200,25 +226,27 @@ describe('api-core', () => {
     }
   });
 
-  it('7. demo-unhalt with POST and with GET, with and without query, is 404 Unknown command with no issues and null allow', () => {
-    for (const method of ['POST', 'GET'] as const) {
-      for (const query of ['', 'caller=owner']) {
-        try {
-          parseApiCommand('demo-unhalt', method, new URLSearchParams(query), fixedNow);
-          expect.unreachable('Expected demo-unhalt to throw 404');
-        } catch (err) {
-          expect(err).toBeInstanceOf(ApiCommandError);
-          const apiErr = err as ApiCommandError;
-          expect(apiErr.status).toBe(404);
-          expect(apiErr.message).toBe('Unknown command');
-          expect(apiErr.issues).toEqual([]);
-          expect(apiErr.allow).toBeNull();
+  it('4. demo-unhalt and unkill are still a 404 over POST and GET', () => {
+    for (const cmd of ['demo-unhalt', 'unkill'] as const) {
+      for (const method of ['POST', 'GET'] as const) {
+        for (const query of ['', 'caller=owner']) {
+          try {
+            parseApiCommand(cmd, method, new URLSearchParams(query), fixedNow);
+            expect.unreachable(`Expected ${cmd} to throw 404`);
+          } catch (err) {
+            expect(err).toBeInstanceOf(ApiCommandError);
+            const apiErr = err as ApiCommandError;
+            expect(apiErr.status).toBe(404);
+            expect(apiErr.message).toBe('Unknown command');
+            expect(apiErr.issues).toEqual([]);
+            expect(apiErr.allow).toBeNull();
+          }
         }
       }
     }
   });
 
-  it('3. 404 on unknown commands: nope, constructor, __proto__, toString, empty string, Status, status/x', () => {
+  it('3b. 404 on unknown commands: nope, constructor, __proto__, toString, empty string, Status, status/x', () => {
     const invalidNames = ['nope', 'constructor', '__proto__', 'toString', '', 'Status', 'status/x'];
     for (const name of invalidNames) {
       try {
