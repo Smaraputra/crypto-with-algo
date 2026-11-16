@@ -11,10 +11,10 @@ import {
   type SignalClose,
   type SignalConfig,
   type SignalMode,
+  type SignalPostKind,
   type SignalPostStatus,
   type SignalReasons,
   type SignalSide,
-  type SignalTouches,
   type TraderSignalPostRecord,
   type TraderSignalRecord,
 } from './types';
@@ -37,8 +37,52 @@ export const TRACK_PAGE = 99;
 export const MAX_TRACK_PAGES_PER_TICK = 5;
 export const RESENT_LINE = 'Resent: the first send timed out, this may be a duplicate.';
 export const CREDENTIALS_RETRY_MS = 300_000;
+/** A signal's 4h bars are asked for again this long after a try that gave no levels. */
+export const LEVELS_RETRY_EVERY_MS = 20_000;
+/** After any failed bar read no bar is read at all for this long, whatever the signal. */
+export const BARS_BACKOFF_MS = 15_000;
+
+/** The last line of a signal message that waited longer than `lateAfterMs` between its creation and its send. */
+export function delayedLine(minutes: number): string {
+  return `Delayed: this message waited ${minutes} min before it was sent.`;
+}
 
 const INSTANCE_ID_PATTERN = /^[A-Za-z0-9-]{8,64}$/;
+const LEGEND_KEY = 'legend:v1';
+
+function errorText(err: unknown): string {
+  return (err instanceof Error ? err.message : String(err)).slice(0, 300);
+}
+
+/** The average price of a demo row that filled, or null. */
+function filledAvg(row: TraderDemoOrderRecord | null): number | null {
+  if (
+    row !== null &&
+    (row.status === 'filled' || row.status === 'partial') &&
+    typeof row.avgPrice === 'number' &&
+    Number.isFinite(row.avgPrice) &&
+    row.avgPrice > 0
+  ) {
+    return row.avgPrice;
+  }
+  return null;
+}
+
+/** The exit of a position that is closed with a usable time and price, or null. */
+function closedExit(position: TraderPositionRecord | null): { exitT: number; exitPrice: number } | null {
+  if (
+    position !== null &&
+    position.status === 'closed' &&
+    typeof position.exitT === 'number' &&
+    Number.isFinite(position.exitT) &&
+    typeof position.exitPrice === 'number' &&
+    Number.isFinite(position.exitPrice) &&
+    position.exitPrice > 0
+  ) {
+    return { exitT: position.exitT, exitPrice: position.exitPrice };
+  }
+  return null;
+}
 
 /** What the notifier needs from Telegram. TelegramClient satisfies it. */
 export interface SignalSender {
@@ -102,6 +146,17 @@ export interface NotifierDeps {
   log: (event: string, data?: Record<string, unknown>) => void;
 }
 
+/**
+ * Turns each position of the paper trader's control book into messages: one signal, then replies.
+ *
+ * One pass (`tick`) does four things. The heartbeat. On the poll cadence: new positions become
+ * signal rows, and every unfinished signal is brought forward (levels, reasons, the signal post,
+ * the demo fill, the touches, the close). Then at most ONE message is sent.
+ *
+ * What the order of the writes guarantees: a post is inserted BEFORE the field that marks its
+ * cause as handled, and its key says what it reports. So a pass that dies half way is repeated by
+ * the next one without losing a reply and without creating a second one.
+ */
 export class SignalNotifier {
   readonly #config: SignalConfig;
   readonly #deps: NotifierDeps;
@@ -110,7 +165,12 @@ export class SignalNotifier {
   #lastHeartbeatAt: number | null = null;
   #lastPollAt: number | null = null;
   #lastSendAt: number | null = null;
+  /** No bar is read before this time (set by a failed read). */
+  #barsRetryAt = 0;
   readonly #lastTrackAt = new Map<string, number>();
+  readonly #lastLevelsTryAt = new Map<string, number>();
+  /** Signals whose signal post is known to exist. */
+  readonly #posted = new Set<string>();
   readonly #skippedPositions = new Set<string>();
 
   constructor(config: SignalConfig, deps: NotifierDeps) {
@@ -160,23 +220,12 @@ export class SignalNotifier {
     return this.#mode;
   }
 
-  async #getFollowUpStatus(positionId: string): Promise<SignalPostStatus> {
-    if (this.getMode() === 'dry_run') {
-      return 'dry';
-    }
-    const parent = await this.#deps.store.getSignalPost(`${positionId}:signal`);
-    if (!parent || parent.status === 'dry' || parent.status === 'skipped_old' || parent.status === 'failed') {
-      return 'skipped_old';
-    }
-    return 'pending';
-  }
-
   async tick(now: number): Promise<void> {
     if (typeof now !== 'number' || !Number.isFinite(now)) {
       throw new RangeError('now must be a finite number');
     }
 
-    // Step 1, heartbeat
+    // The heartbeat. None with bad credentials, so the health line goes overdue.
     if (
       (this.#lastHeartbeatAt === null || now - this.#lastHeartbeatAt >= this.#config.heartbeatEveryMs) &&
       this.getMode() !== 'bad_credentials'
@@ -189,707 +238,660 @@ export class SignalNotifier {
       this.#lastHeartbeatAt = now;
     }
 
-    // Step 2, state
-    const state = await this.#deps.store.getSignalState();
     if (this.#sinceT === null) {
       this.#sinceT = await this.#deps.store.ensureSignalSince({ now });
     }
-    const sinceT = this.#sinceT;
 
-    // Step 3, new positions
     if (this.#lastPollAt === null || now - this.#lastPollAt >= this.#config.pollEveryMs) {
+      await this.#discover(now, this.#sinceT);
+      await this.#follow(now);
+      await this.#legend(now);
+      // Set once the pass is through: one that a store error ended is repeated by the next tick.
       this.#lastPollAt = now;
-      const positions = await this.#deps.store.listPaperPositions({
-        fromMs: Math.max(sinceT, now - this.#config.lookbackMs),
-      });
-      positions.sort((a, b) => a.entryT - b.entryT);
+    }
 
-      const existingSet = new Set<string>();
-      for (let i = 0; i < positions.length; i += 1000) {
-        const chunkIds = positions.slice(i, i + 1000).map((p) => p.positionId);
-        if (chunkIds.length > 0) {
-          const existingSignals = await this.#deps.store.getSignalsByPositionIds(chunkIds);
-          for (const s of existingSignals) {
-            existingSet.add(s.positionId);
-          }
-        }
-      }
+    await this.#send(now);
+  }
 
-      for (const position of positions) {
-        if (existingSet.has(position.positionId) || position.entryT < sinceT) {
-          continue;
-        }
+  /** One bar read behind the shared backoff. Never throws. */
+  async #readBars(
+    now: number,
+    what: { event: string; positionId: string },
+    symbol: string,
+    interval: string,
+    limit: number,
+    startTime?: number,
+    endTime?: number
+  ): Promise<OHLCV[] | 'backoff' | 'error'> {
+    if (now < this.#barsRetryAt) {
+      return 'backoff';
+    }
+    try {
+      const bars = await this.#deps.fetchBars(symbol, interval, limit, startTime, endTime);
+      return Array.isArray(bars) ? bars : [];
+    } catch (err) {
+      this.#barsRetryAt = now + BARS_BACKOFF_MS;
+      this.#deps.log(what.event, { positionId: what.positionId, error: errorText(err) });
+      return 'error';
+    }
+  }
 
-        const side = signalSide(position.side);
-        if (side === null || !Number.isFinite(position.entryPrice) || position.entryPrice <= 0) {
-          if (!this.#skippedPositions.has(position.positionId)) {
-            this.#skippedPositions.add(position.positionId);
-            this.#deps.log('signal_skip', { positionId: position.positionId });
-          }
-          continue;
-        }
+  #newPost(
+    now: number,
+    q: {
+      postKey: string;
+      positionId: string | null;
+      kind: SignalPostKind;
+      text: string;
+      replyToKey: string | null;
+      status: SignalPostStatus;
+    }
+  ): TraderSignalPostRecord {
+    return {
+      ...q,
+      notBefore: now,
+      claimedBy: null,
+      claimedAt: null,
+      attempts: 0,
+      messageId: null,
+      sentAt: null,
+      lastError: null,
+      createdAt: now,
+      updatedAt: now,
+    };
+  }
 
-        const order = await this.#deps.store.findPaperOrder({
-          positionId: position.positionId,
-          symbol: position.symbol,
-          role: 'entry',
-        });
-        const signalBarT =
-          order?.signalBarT ??
-          Math.floor(position.entryT / SIGNAL_BAR_MS) * SIGNAL_BAR_MS - SIGNAL_BAR_MS;
-        const engineReason = order?.reason ?? null;
+  /** The first status of a reply: there must be a signal message to reply to. */
+  async #followUpStatus(positionId: string): Promise<SignalPostStatus> {
+    if (this.getMode() === 'dry_run') {
+      return 'dry';
+    }
+    const parent = await this.#deps.store.getSignalPost(`${positionId}:signal`);
+    if (!parent || parent.status === 'dry' || parent.status === 'skipped_old' || parent.status === 'failed') {
+      return 'skipped_old';
+    }
+    return 'pending';
+  }
 
-        const score = await this.#deps.store.getScore({
-          symbol: position.symbol,
-          interval: SIGNAL_BAR_INTERVAL,
-          barT: signalBarT,
-          engineVersion: position.engineVersion,
-        });
+  /** New positions become signal rows. */
+  async #discover(now: number, sinceT: number): Promise<void> {
+    const positions = await this.#deps.store.listPaperPositions({
+      fromMs: Math.max(sinceT, now - this.#config.lookbackMs),
+    });
+    positions.sort((a, b) => a.entryT - b.entryT);
 
-        const rec: TraderSignalRecord = {
-          positionId: position.positionId,
-          book: position.book,
-          ruleId: position.ruleId,
-          engineVersion: position.engineVersion,
-          symbol: position.symbol,
-          side,
-          signalBarT,
-          entryT: position.entryT,
-          entryPrice: position.entryPrice,
-          score: score?.score ?? null,
-          engineReason,
-          timeStopAt: position.exitPlan?.timeStopAt ?? null,
-          levels: null,
-          reasons: null,
-          firstSeenAt: now,
-          postable: classifyLateness(now - position.entryT, this.#config),
-          trackedUntil: position.entryT,
-          touches: { ...EMPTY_SIGNAL_TOUCHES, ambiguous: [] },
-          closed: null,
-          demo: { entryAvg: null, exitAvg: null },
-          finished: false,
-          createdAt: now,
-          updatedAt: now,
-        };
-
-        const inserted = await this.#deps.store.insertSignal(rec);
-        if (!inserted) {
-          continue;
-        }
-        existingSet.add(rec.positionId);
+    const existing = new Set<string>();
+    for (let i = 0; i < positions.length; i += 1000) {
+      const chunkIds = positions.slice(i, i + 1000).map((p) => p.positionId);
+      const rows = await this.#deps.store.getSignalsByPositionIds(chunkIds);
+      for (const row of rows) {
+        existing.add(row.positionId);
       }
     }
 
-    // Step 4, each unfinished signal
-    const unfinishedSignals = await this.#deps.store.listUnfinishedSignals();
-    unfinishedSignals.sort((a, b) => a.entryT - b.entryT);
+    for (const position of positions) {
+      if (existing.has(position.positionId) || position.entryT < sinceT) {
+        continue;
+      }
 
-    for (const signal of unfinishedSignals) {
-      const currentSignal: TraderSignalRecord = {
-        ...signal,
-        touches: { ...signal.touches, ambiguous: [...signal.touches.ambiguous] },
-        demo: { ...signal.demo },
-        closed: signal.closed ? { ...signal.closed } : null,
+      const side = signalSide(position.side);
+      if (side === null || !Number.isFinite(position.entryPrice) || position.entryPrice <= 0) {
+        if (!this.#skippedPositions.has(position.positionId)) {
+          if (this.#skippedPositions.size >= 1000) {
+            this.#skippedPositions.clear();
+          }
+          this.#skippedPositions.add(position.positionId);
+          this.#deps.log('signal_skip', { positionId: position.positionId });
+        }
+        continue;
+      }
+
+      const order = await this.#deps.store.findPaperOrder({
+        positionId: position.positionId,
+        symbol: position.symbol,
+        role: 'entry',
+      });
+      // Without the order: the 4h bar that closed last before the entry.
+      const signalBarT =
+        order?.signalBarT ?? Math.floor(position.entryT / SIGNAL_BAR_MS) * SIGNAL_BAR_MS - SIGNAL_BAR_MS;
+      const score = await this.#deps.store.getScore({
+        symbol: position.symbol,
+        interval: SIGNAL_BAR_INTERVAL,
+        barT: signalBarT,
+        engineVersion: position.engineVersion,
+      });
+
+      const rec: TraderSignalRecord = {
+        positionId: position.positionId,
+        book: position.book,
+        ruleId: position.ruleId,
+        engineVersion: position.engineVersion,
+        symbol: position.symbol,
+        side,
+        signalBarT,
+        entryT: position.entryT,
+        entryPrice: position.entryPrice,
+        score: score?.score ?? null,
+        engineReason: order?.reason ?? null,
+        timeStopAt: position.exitPlan?.timeStopAt ?? null,
+        levels: null,
+        reasons: null,
+        firstSeenAt: now,
+        postable: classifyLateness(now - position.entryT, this.#config),
+        trackedUntil: position.entryT,
+        touches: { ...EMPTY_SIGNAL_TOUCHES, ambiguous: [] },
+        closed: null,
+        demo: { entryAvg: null, exitAvg: null },
+        finished: false,
+        createdAt: now,
+        updatedAt: now,
       };
+      await this.#deps.store.insertSignal(rec);
+    }
+  }
 
-      // 4a, levels
-      if (currentSignal.levels === null && now - currentSignal.firstSeenAt <= this.#config.levelsRetryForMs) {
-        let raw: OHLCV[] | null = null;
-        try {
-          raw = await this.#deps.fetchBars(
-            currentSignal.symbol,
-            '4h',
-            this.#config.levelBars + 2,
-            undefined,
-            currentSignal.signalBarT + SIGNAL_BAR_MS - 1
+  /** Every unfinished signal is brought forward as far as it can go now. */
+  async #follow(now: number): Promise<void> {
+    const unfinished = await this.#deps.store.listUnfinishedSignals();
+    unfinished.sort((a, b) => a.entryT - b.entryT);
+
+    for (const stored of unfinished) {
+      // A local copy that this pass updates with what it wrote. Nothing is read twice.
+      const signal: TraderSignalRecord = {
+        ...stored,
+        touches: { ...stored.touches, ambiguous: [...stored.touches.ambiguous] },
+        demo: { ...stored.demo },
+        closed: stored.closed ? { ...stored.closed } : null,
+      };
+      const id = signal.positionId;
+      const signalKey = `${id}:signal`;
+
+      let posted = this.#posted.has(id);
+      if (!posted && (await this.#deps.store.getSignalPost(signalKey)) !== null) {
+        posted = true;
+        this.#posted.add(id);
+      }
+
+      if (!posted) {
+        const ready = await this.#prepare(now, signal);
+        if (!ready) {
+          // Nothing of a signal is followed before its message exists: a reply needs a parent.
+          continue;
+        }
+        const text = formatSignalMessage({
+          signal,
+          lateMinutes: Math.round((signal.firstSeenAt - signal.entryT) / 60_000),
+          maxChars: this.#config.maxMessageChars,
+        });
+        const status: SignalPostStatus =
+          signal.postable === 'skipped_old' ? 'skipped_old' : this.getMode() === 'dry_run' ? 'dry' : 'pending';
+        await this.#deps.store.insertSignalPost(
+          this.#newPost(now, { postKey: signalKey, positionId: id, kind: 'signal', text, replyToKey: null, status })
+        );
+        this.#posted.add(id);
+        this.#lastLevelsTryAt.delete(id);
+      }
+
+      // The demo venue's entry fill.
+      if (signal.demo.entryAvg === null && now - signal.firstSeenAt <= this.#config.demoFillWaitMs) {
+        const entryOrder = await this.#deps.store.findPaperOrder({ positionId: id, symbol: signal.symbol, role: 'entry' });
+        const demoAvg = entryOrder === null ? null : filledAvg(await this.#deps.store.getDemoOrder(entryOrder.orderId));
+        if (demoAvg !== null) {
+          await this.#deps.store.insertSignalPost(
+            this.#newPost(now, {
+              postKey: `${id}:demo_entry`,
+              positionId: id,
+              kind: 'demo_entry',
+              text: formatDemoEntryMessage({
+                signal,
+                demoAvg,
+                gapBps: fillGapBps(signal.side === 'long' ? 'buy' : 'sell', signal.entryPrice, demoAvg),
+              }),
+              replyToKey: signalKey,
+              status: await this.#followUpStatus(id),
+            })
           );
-        } catch (err) {
-          this.#deps.log('signal_levels_retry', {
-            positionId: currentSignal.positionId,
-            error: err instanceof Error ? err.message : String(err),
-          });
-          raw = null;
-        }
-
-        if (raw !== null) {
-          const closed = raw.filter((b) => b.timestamp <= currentSignal.signalBarT);
-          if (closed.length === 0) {
-            this.#deps.log('signal_levels_retry', { positionId: currentSignal.positionId });
-          } else {
-            const levels = computeSignalLevels({
-              symbol: currentSignal.symbol,
-              side: currentSignal.side,
-              entryPrice: currentSignal.entryPrice,
-              bars: closed,
-            });
-            if (levels !== null) {
-              const written = await this.#deps.store.setSignalLevels({
-                positionId: currentSignal.positionId,
-                levels,
-                now,
-              });
-              if (written) {
-                currentSignal.levels = levels;
-                currentSignal.updatedAt = now;
-              }
-            }
-          }
-        }
-      }
-      const levelsSettled =
-        currentSignal.levels !== null ||
-        now - currentSignal.firstSeenAt > this.#config.levelsRetryForMs;
-
-      // 4b, reasons
-      if (currentSignal.reasons === null) {
-        const scoreRow = await this.#deps.store.getScore({
-          symbol: currentSignal.symbol,
-          interval: SIGNAL_BAR_INTERVAL,
-          barT: currentSignal.signalBarT,
-          engineVersion: currentSignal.engineVersion,
-        });
-        const reasons = await this.#deps.reasons({
-          symbol: currentSignal.symbol,
-          side: currentSignal.side,
-          signalBarT: currentSignal.signalBarT,
-          now,
-          engineReason: currentSignal.engineReason,
-          stored: scoreRow ? { score: scoreRow.score, components: scoreRow.components } : null,
-        });
-        const written = await this.#deps.store.setSignalReasons({
-          positionId: currentSignal.positionId,
-          reasons,
-          now,
-        });
-        if (written) {
-          currentSignal.reasons = reasons;
-          currentSignal.updatedAt = now;
+          await this.#deps.store.setSignalDemoFill({ positionId: id, which: 'entryAvg', price: demoAvg, now });
+          signal.demo.entryAvg = demoAvg;
         }
       }
 
-      // 4c, the signal post
-      if (levelsSettled && currentSignal.reasons !== null) {
-        const existingPost = await this.#deps.store.getSignalPost(`${currentSignal.positionId}:signal`);
-        if (existingPost === null) {
-          let postStatus: SignalPostStatus;
-          if (currentSignal.postable === 'skipped_old') {
-            postStatus = 'skipped_old';
-          } else if (this.getMode() === 'dry_run') {
-            postStatus = 'dry';
-          } else {
-            postStatus = 'pending';
-          }
-          const text = formatSignalMessage({
-            signal: currentSignal,
-            lateMinutes: Math.round((currentSignal.firstSeenAt - currentSignal.entryT) / 60_000),
-            maxChars: this.#config.maxMessageChars,
-          });
-          const postRec: TraderSignalPostRecord = {
-            postKey: `${currentSignal.positionId}:signal`,
-            positionId: currentSignal.positionId,
-            kind: 'signal',
-            text,
-            replyToKey: null,
-            status: postStatus,
-            notBefore: now,
-            claimedBy: null,
-            claimedAt: null,
-            attempts: 0,
-            messageId: null,
-            sentAt: null,
-            lastError: null,
-            createdAt: now,
-            updatedAt: now,
-          };
-          await this.#deps.store.insertSignalPost(postRec);
+      const position = await this.#deps.store.getPaperPosition(id);
+      const exit = closedExit(position);
+      // The close time of the last 1m bar that ends at or before the exit.
+      const exitBoundary = exit === null ? null : Math.floor(exit.exitT / 60_000) * 60_000;
+
+      // Touches. An open signal is read once per trackEveryMs, a closed one until its last bar.
+      let frontier = false;
+      if (signal.levels !== null) {
+        const lastTrack = this.#lastTrackAt.get(id);
+        const due =
+          exitBoundary !== null
+            ? signal.trackedUntil < exitBoundary
+            : lastTrack === undefined || now - lastTrack >= this.#config.trackEveryMs;
+        if (due) {
+          frontier = await this.#track(now, signal, exit);
         }
       }
 
-      // 4d, the demo entry fill
-      if (
-        currentSignal.demo.entryAvg === null &&
-        now - currentSignal.firstSeenAt <= this.#config.demoFillWaitMs
-      ) {
-        const entryOrder = await this.#deps.store.findPaperOrder({
-          positionId: currentSignal.positionId,
-          symbol: currentSignal.symbol,
-          role: 'entry',
-        });
-        if (entryOrder !== null) {
-          const demoRow = await this.#deps.store.getDemoOrder(entryOrder.orderId);
-          if (
-            demoRow &&
-            (demoRow.status === 'filled' || demoRow.status === 'partial') &&
-            typeof demoRow.avgPrice === 'number' &&
-            Number.isFinite(demoRow.avgPrice) &&
-            demoRow.avgPrice > 0
-          ) {
-            const written = await this.#deps.store.setSignalDemoFill({
-              positionId: currentSignal.positionId,
-              which: 'entryAvg',
-              price: demoRow.avgPrice,
-              now,
-            });
-            if (written) {
-              currentSignal.demo.entryAvg = demoRow.avgPrice;
-              currentSignal.updatedAt = now;
-              const followUpStatus = await this.#getFollowUpStatus(currentSignal.positionId);
-              const gapBps = fillGapBps(
-                currentSignal.side === 'long' ? 'buy' : 'sell',
-                currentSignal.entryPrice,
-                demoRow.avgPrice
-              );
-              const demoPost: TraderSignalPostRecord = {
-                postKey: `${currentSignal.positionId}:demo_entry`,
-                positionId: currentSignal.positionId,
-                kind: 'demo_entry',
-                text: formatDemoEntryMessage({
-                  signal: currentSignal,
-                  demoAvg: demoRow.avgPrice,
-                  gapBps,
-                }),
-                replyToKey: `${currentSignal.positionId}:signal`,
-                status: followUpStatus,
-                notBefore: now,
-                claimedBy: null,
-                claimedAt: null,
-                attempts: 0,
-                messageId: null,
-                sentAt: null,
-                lastError: null,
-                createdAt: now,
-                updatedAt: now,
-              };
-              await this.#deps.store.insertSignalPost(demoPost);
-            }
-          }
-        }
+      if (exit === null || exitBoundary === null) {
+        continue;
       }
 
-      // 4e, the position
-      const position = await this.#deps.store.getPaperPosition(currentSignal.positionId);
-      const isClosed = Boolean(
-        position &&
-          position.status === 'closed' &&
-          typeof position.exitT === 'number' &&
-          Number.isFinite(position.exitT) &&
-          typeof position.exitPrice === 'number' &&
-          Number.isFinite(position.exitPrice) &&
-          position.exitPrice > 0
-      );
-
-      // 4f, touches
-      // False when the bars could not be read, or when a tick's pages ran out before the bars did
-      // (a long catch-up): the close waits for the rest.
-      let trackReachedEnd = true;
-      if (
-        currentSignal.levels !== null &&
-        (isClosed ||
-          !this.#lastTrackAt.has(currentSignal.positionId) ||
-          now - this.#lastTrackAt.get(currentSignal.positionId)! >= this.#config.trackEveryMs)
-      ) {
-        this.#lastTrackAt.set(currentSignal.positionId, now);
-        trackReachedEnd = false;
-        for (let page = 0; page < MAX_TRACK_PAGES_PER_TICK; page++) {
-          let rawBars: OHLCV[];
-          try {
-            rawBars = await this.#deps.fetchBars(
-              currentSignal.symbol,
-              '1m',
-              TRACK_PAGE,
-              currentSignal.trackedUntil
-            );
-          } catch (err) {
-            this.#deps.log('signal_track_error', {
-              positionId: currentSignal.positionId,
-              error: err instanceof Error ? err.message : String(err),
-            });
-            break;
-          }
-
-          const kept = rawBars.filter((b) => {
-            const closeTime = b.timestamp + 60_000;
-            if (closeTime > now) return false;
-            if (
-              isClosed &&
-              position?.exitT !== null &&
-              position?.exitT !== undefined &&
-              closeTime > position.exitT
-            ) {
-              return false;
-            }
-            return true;
-          });
-
-          const r = applyTouches({
-            side: currentSignal.side,
-            levels: currentSignal.levels,
-            touches: currentSignal.touches,
-            bars: kept,
-            fromMs: currentSignal.trackedUntil,
-          });
-
-          let advanced = false;
-          if (r.trackedUntil !== null && r.trackedUntil > currentSignal.trackedUntil) {
-            advanced = true;
-            await this.#deps.store.recordSignalTouches({
-              positionId: currentSignal.positionId,
-              touches: r.touches,
-              trackedUntil: r.trackedUntil,
-              now,
-            });
-            currentSignal.touches = r.touches;
-            currentSignal.trackedUntil = r.trackedUntil;
-            currentSignal.updatedAt = now;
-
-            if (r.newlyTouched.length > 0) {
-              let earliestTouchTime = Infinity;
-              for (const k of r.newlyTouched) {
-                const t = r.touches[`${k}T` as keyof SignalTouches] as number | null;
-                if (t !== null && t < earliestTouchTime) {
-                  earliestTouchTime = t;
-                }
-              }
-              const at = Number.isFinite(earliestTouchTime) ? earliestTouchTime : r.trackedUntil;
-              const postStatus = await this.#getFollowUpStatus(currentSignal.positionId);
-              const touchPost: TraderSignalPostRecord = {
-                postKey: `${currentSignal.positionId}:touch:${r.trackedUntil}`,
-                positionId: currentSignal.positionId,
-                kind: 'touch',
-                text: formatTouchMessage({
-                  signal: currentSignal,
-                  newlyTouched: r.newlyTouched,
-                  touches: r.touches,
-                  at,
-                }),
-                replyToKey: `${currentSignal.positionId}:signal`,
-                status: postStatus,
-                notBefore: now,
-                claimedBy: null,
-                claimedAt: null,
-                attempts: 0,
-                messageId: null,
-                sentAt: null,
-                lastError: null,
-                createdAt: now,
-                updatedAt: now,
-              };
-              await this.#deps.store.insertSignalPost(touchPost);
-            }
-          }
-
-          // The end of what can be judged now: a short page, a bar past `now` or past the exit, or nothing new.
-          if (rawBars.length < TRACK_PAGE || kept.length < rawBars.length || !advanced) {
-            trackReachedEnd = true;
-            break;
-          }
-        }
+      // The close waits until every bar up to the exit was judged. When the bars cannot be had,
+      // it goes out after skipAfterMs with what was tracked.
+      const tracked =
+        signal.levels === null ||
+        signal.trackedUntil >= exitBoundary ||
+        frontier ||
+        now - exit.exitT > this.#config.skipAfterMs;
+      if (!tracked) {
+        continue;
       }
 
-      // 4g, the close
-      if (isClosed && trackReachedEnd) {
-        const exitT = position!.exitT!;
-        const exitPrice = position!.exitPrice!;
-
-        // The demo follower sends its exit some seconds after the paper exit. A signal whose entry
-        // it followed waits for that fill, for demoFillWaitMs after the exit at most.
-        let demoExitAvg: number | null = null;
-        const exitOrder = await this.#deps.store.findPaperOrder({
-          positionId: currentSignal.positionId,
-          symbol: currentSignal.symbol,
-          role: 'exit',
-        });
-        if (exitOrder !== null) {
-          const demoExitRow = await this.#deps.store.getDemoOrder(exitOrder.orderId);
-          if (
-            demoExitRow &&
-            (demoExitRow.status === 'filled' || demoExitRow.status === 'partial') &&
-            typeof demoExitRow.avgPrice === 'number' &&
-            Number.isFinite(demoExitRow.avgPrice) &&
-            demoExitRow.avgPrice > 0
-          ) {
-            demoExitAvg = demoExitRow.avgPrice;
-          }
-        }
+      // The demo follower sends its exit some seconds after the paper exit. A signal whose entry
+      // it followed waits for that fill, for demoFillWaitMs after the exit at most.
+      let demoExitAvg = signal.demo.exitAvg;
+      if (demoExitAvg === null) {
+        const exitOrder = await this.#deps.store.findPaperOrder({ positionId: id, symbol: signal.symbol, role: 'exit' });
+        const demoRow = exitOrder === null ? null : await this.#deps.store.getDemoOrder(exitOrder.orderId);
+        demoExitAvg = filledAvg(demoRow);
         if (
-          currentSignal.demo.entryAvg !== null &&
           demoExitAvg === null &&
-          now - exitT <= this.#config.demoFillWaitMs
+          signal.closed === null &&
+          signal.demo.entryAvg !== null &&
+          demoRow?.status !== 'skipped' &&
+          now - exit.exitT <= this.#config.demoFillWaitMs
         ) {
           continue;
         }
+      }
 
-        const exitReason = position!.exitReason ?? null;
-        const realisedPnl =
-          typeof position!.realisedPnl === 'number' && Number.isFinite(position!.realisedPnl)
-            ? position!.realisedPnl
-            : 0;
-        const gross = grossMovePct(currentSignal.side, currentSignal.entryPrice, exitPrice);
-        const grossPct = gross ?? 0;
+      // The close is written once. A pass that finds it written uses it as stored.
+      if (signal.closed === null) {
         const closedRec: SignalClose = {
-          exitT,
-          exitPrice,
-          exitReason,
-          realisedPnl,
-          grossPct,
+          exitT: exit.exitT,
+          exitPrice: exit.exitPrice,
+          exitReason: position?.exitReason ?? null,
+          realisedPnl:
+            typeof position?.realisedPnl === 'number' && Number.isFinite(position.realisedPnl) ? position.realisedPnl : 0,
+          grossPct: grossMovePct(signal.side, signal.entryPrice, exit.exitPrice) ?? 0,
         };
-        await this.#deps.store.closeSignal({
-          positionId: currentSignal.positionId,
-          closed: closedRec,
-          now,
-        });
-        currentSignal.closed = closedRec;
-        currentSignal.updatedAt = now;
+        const written = await this.#deps.store.closeSignal({ positionId: id, closed: closedRec, now });
+        if (!written) {
+          continue;
+        }
+        signal.closed = closedRec;
+      }
+      if (demoExitAvg !== null && signal.demo.exitAvg === null) {
+        const written = await this.#deps.store.setSignalDemoFill({ positionId: id, which: 'exitAvg', price: demoExitAvg, now });
+        if (written) {
+          signal.demo.exitAvg = demoExitAvg;
+        }
+      }
 
-        if (demoExitAvg !== null) {
-          const writtenExitAvg = await this.#deps.store.setSignalDemoFill({
-            positionId: currentSignal.positionId,
-            which: 'exitAvg',
-            price: demoExitAvg,
-            now,
-          });
-          if (writtenExitAvg) {
-            currentSignal.demo.exitAvg = demoExitAvg;
-            currentSignal.updatedAt = now;
+      const record = summariseSignals(await this.#deps.store.listClosedSignals());
+      await this.#deps.store.insertSignalPost(
+        this.#newPost(now, {
+          postKey: `${id}:close`,
+          positionId: id,
+          kind: 'close',
+          text: formatCloseMessage({ signal, record }),
+          replyToKey: signalKey,
+          status: await this.#followUpStatus(id),
+        })
+      );
+      await this.#deps.store.finishSignal({ positionId: id, now });
+      this.#lastTrackAt.delete(id);
+      this.#lastLevelsTryAt.delete(id);
+      this.#posted.delete(id);
+    }
+  }
+
+  /**
+   * Levels and reasons of a signal that has no message yet. True when the message can be written:
+   * the reasons are stored, and the levels are stored or were tried for and the time for them is over.
+   */
+  async #prepare(now: number, signal: TraderSignalRecord): Promise<boolean> {
+    const id = signal.positionId;
+
+    if (signal.levels === null) {
+      const lastTry = this.#lastLevelsTryAt.get(id);
+      if (lastTry === undefined || now - lastTry >= LEVELS_RETRY_EVERY_MS) {
+        const raw = await this.#readBars(
+          now,
+          { event: 'signal_levels_retry', positionId: id },
+          signal.symbol,
+          SIGNAL_BAR_INTERVAL,
+          this.#config.levelBars + 2,
+          undefined,
+          signal.signalBarT + SIGNAL_BAR_MS - 1
+        );
+        if (raw !== 'backoff') {
+          this.#lastLevelsTryAt.set(id, now);
+        }
+        if (Array.isArray(raw)) {
+          // The bars up to the signal bar: the bar the entry happened in is not one of them.
+          const closed = raw.filter((b) => b.timestamp <= signal.signalBarT);
+          const levels =
+            closed.length === 0
+              ? null
+              : computeSignalLevels({ symbol: signal.symbol, side: signal.side, entryPrice: signal.entryPrice, bars: closed });
+          if (levels === null) {
+            this.#deps.log('signal_levels_retry', { positionId: id, bars: closed.length });
+          } else {
+            const written = await this.#deps.store.setSignalLevels({ positionId: id, levels, now });
+            if (!written) {
+              // Somebody else wrote them: the next pass reads the stored ones.
+              return false;
+            }
+            signal.levels = levels;
           }
         }
-
-        const closedSignals = await this.#deps.store.listClosedSignals();
-        const record = summariseSignals(closedSignals);
-        const postStatus = await this.#getFollowUpStatus(currentSignal.positionId);
-        const closePost: TraderSignalPostRecord = {
-          postKey: `${currentSignal.positionId}:close`,
-          positionId: currentSignal.positionId,
-          kind: 'close',
-          text: formatCloseMessage({ signal: currentSignal, record }),
-          replyToKey: `${currentSignal.positionId}:signal`,
-          status: postStatus,
-          notBefore: now,
-          claimedBy: null,
-          claimedAt: null,
-          attempts: 0,
-          messageId: null,
-          sentAt: null,
-          lastError: null,
-          createdAt: now,
-          updatedAt: now,
-        };
-        await this.#deps.store.insertSignalPost(closePost);
-        await this.#deps.store.finishSignal({ positionId: currentSignal.positionId, now });
-        currentSignal.finished = true;
-        this.#lastTrackAt.delete(currentSignal.positionId);
       }
     }
 
-    // Step 5, the legend
-    if (this.getMode() === 'live' && state.legendMessageId === null) {
-      const existingLegend = await this.#deps.store.getSignalPost('legend:v1');
-      if (existingLegend === null) {
-        const legendPost: TraderSignalPostRecord = {
-          postKey: 'legend:v1',
+    if (signal.reasons === null) {
+      const scoreRow = await this.#deps.store.getScore({
+        symbol: signal.symbol,
+        interval: SIGNAL_BAR_INTERVAL,
+        barT: signal.signalBarT,
+        engineVersion: signal.engineVersion,
+      });
+      const reasons = await this.#deps.reasons({
+        symbol: signal.symbol,
+        side: signal.side,
+        signalBarT: signal.signalBarT,
+        now,
+        engineReason: signal.engineReason,
+        stored: scoreRow ? { score: scoreRow.score, components: scoreRow.components } : null,
+      });
+      const written = await this.#deps.store.setSignalReasons({ positionId: id, reasons, now });
+      if (!written) {
+        return false;
+      }
+      signal.reasons = reasons;
+    }
+
+    return (
+      signal.levels !== null ||
+      (now - signal.firstSeenAt > this.#config.levelsRetryForMs && this.#lastLevelsTryAt.has(id))
+    );
+  }
+
+  /**
+   * Judges closed 1m bars against the levels, from `trackedUntil` on. True when the pass ended at
+   * the last bar that can be judged now, false when a read failed or the pages ran out first.
+   * A bar that touches a level ends its step: the touch post is keyed by that bar's close time and
+   * is inserted before the touch is stored, so a repeated pass finds it and adds no second one.
+   */
+  async #track(
+    now: number,
+    signal: TraderSignalRecord,
+    exit: { exitT: number; exitPrice: number } | null
+  ): Promise<boolean> {
+    const id = signal.positionId;
+    const levels = signal.levels;
+    if (levels === null) {
+      return true;
+    }
+    this.#lastTrackAt.set(id, now);
+
+    for (let page = 0; page < MAX_TRACK_PAGES_PER_TICK; page++) {
+      const raw = await this.#readBars(
+        now,
+        { event: 'signal_track_error', positionId: id },
+        signal.symbol,
+        '1m',
+        TRACK_PAGE,
+        signal.trackedUntil
+      );
+      if (!Array.isArray(raw)) {
+        return false;
+      }
+
+      // Only bars that are closed now, and for a closed position only those that ended by its exit.
+      const kept = raw.filter((b) => {
+        const closeTime = b.timestamp + 60_000;
+        return closeTime <= now && (exit === null || closeTime <= exit.exitT);
+      });
+
+      let r = applyTouches({ side: signal.side, levels, touches: signal.touches, bars: kept, fromMs: signal.trackedUntil });
+      let cut = false;
+      if (r.newlyTouched.length > 0 && r.trackedUntil !== null) {
+        const touched = r.touches;
+        const times = r.newlyTouched.map((k) => touched[`${k}T`]).filter((t): t is number => t !== null);
+        const firstTouchT = Math.min(...times);
+        if (firstTouchT < r.trackedUntil) {
+          r = applyTouches({
+            side: signal.side,
+            levels,
+            touches: signal.touches,
+            bars: kept.filter((b) => b.timestamp + 60_000 <= firstTouchT),
+            fromMs: signal.trackedUntil,
+          });
+          cut = true;
+        }
+      }
+
+      const advanced = r.trackedUntil !== null && r.trackedUntil > signal.trackedUntil;
+      if (advanced && r.trackedUntil !== null) {
+        if (r.newlyTouched.length > 0) {
+          await this.#deps.store.insertSignalPost(
+            this.#newPost(now, {
+              postKey: `${id}:touch:${r.trackedUntil}`,
+              positionId: id,
+              kind: 'touch',
+              text: formatTouchMessage({ signal, newlyTouched: r.newlyTouched, touches: r.touches, at: r.trackedUntil }),
+              replyToKey: `${id}:signal`,
+              status: await this.#followUpStatus(id),
+            })
+          );
+        }
+        await this.#deps.store.recordSignalTouches({ positionId: id, touches: r.touches, trackedUntil: r.trackedUntil, now });
+        signal.touches = r.touches;
+        signal.trackedUntil = r.trackedUntil;
+      }
+
+      if (cut && advanced) {
+        // The bars after the touch are judged in the next step, from the new trackedUntil.
+        continue;
+      }
+      if (raw.length < TRACK_PAGE || kept.length < raw.length || !advanced) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  /** The legend message, once, in live mode. */
+  async #legend(now: number): Promise<void> {
+    if (this.getMode() !== 'live') {
+      return;
+    }
+    const state = await this.#deps.store.getSignalState();
+    if (state.legendMessageId !== null) {
+      return;
+    }
+    const existing = await this.#deps.store.getSignalPost(LEGEND_KEY);
+    if (existing === null) {
+      await this.#deps.store.insertSignalPost(
+        this.#newPost(now, {
+          postKey: LEGEND_KEY,
           positionId: null,
           kind: 'legend',
           text: formatLegendMessage(),
           replyToKey: null,
           status: 'pending',
-          notBefore: now,
-          claimedBy: null,
-          claimedAt: null,
-          attempts: 0,
-          messageId: null,
-          sentAt: null,
-          lastError: null,
-          createdAt: now,
-          updatedAt: now,
-        };
-        await this.#deps.store.insertSignalPost(legendPost);
-      }
+        })
+      );
+    } else if (existing.status === 'sent' && existing.messageId !== null) {
+      // Sent by a pass that died before it stored the id.
+      await this.#deps.store.setSignalLegendMessageId({ messageId: existing.messageId, now });
+    }
+  }
+
+  /** At most one send. */
+  async #send(now: number): Promise<void> {
+    const sender = this.#deps.sender;
+    if (this.getMode() !== 'live' || sender === null) {
+      return;
+    }
+    if (this.#lastSendAt !== null && now - this.#lastSendAt < this.#config.sendGapMs) {
+      return;
+    }
+    // Read right before the send: a mute set while this pass was busy counts.
+    const state = await this.#deps.store.getSignalState();
+    if (state.muted) {
+      return;
     }
 
-    // Step 6, send
-    if (
-      this.getMode() === 'live' &&
-      this.#deps.sender !== null &&
-      !state.muted &&
-      (this.#lastSendAt === null || now - this.#lastSendAt >= this.#config.sendGapMs)
-    ) {
-      await this.#deps.store.releaseStaleSignalPosts({
-        now,
-        claimStaleMs: this.#config.claimStaleMs,
-        retryAfterMs: this.#config.unknownRetryMs,
-      });
+    const store = this.#deps.store;
+    const owner = this.#deps.instanceId;
+    await store.releaseStaleSignalPosts({
+      now,
+      claimStaleMs: this.#config.claimStaleMs,
+      retryAfterMs: this.#config.unknownRetryMs,
+    });
 
-      const due = await this.#deps.store.listDueSignalPosts({ now, limit: 10 });
-      for (const post of due) {
-        if (now - post.createdAt > this.#config.skipAfterMs) {
-          await this.#deps.store.skipSignalPost({ postKey: post.postKey, now });
-          continue;
-        }
-
-        let replyToMessageId: number | undefined;
-        if (post.replyToKey !== null) {
-          const parent = await this.#deps.store.getSignalPost(post.replyToKey);
-          if (parent && parent.status === 'sent' && parent.messageId !== null) {
-            replyToMessageId = parent.messageId;
-          } else if (
-            parent &&
-            (parent.status === 'pending' || parent.status === 'sending' || parent.status === 'unknown')
-          ) {
-            // Skip this post for this tick (it waits)
-            continue;
-          } else {
-            await this.#deps.store.skipSignalPost({ postKey: post.postKey, now });
-            continue;
-          }
-        }
-
-        if (post.status === 'unknown' && post.attempts >= 2) {
-          const claimed = await this.#deps.store.claimSignalPost({
-            postKey: post.postKey,
-            owner: this.#deps.instanceId,
-            now,
-          });
-          if (claimed) {
-            await this.#deps.store.recordSignalPostOutcome({
-              postKey: post.postKey,
-              owner: this.#deps.instanceId,
-              now,
-              status: 'failed',
-              lastError: 'the outcome of two sends is not known',
-            });
-          }
-          continue;
-        }
-
-        const wasUnknown = post.status === 'unknown';
-        const claimed = await this.#deps.store.claimSignalPost({
-          postKey: post.postKey,
-          owner: this.#deps.instanceId,
-          now,
-        });
-        if (!claimed) {
-          continue;
-        }
-
-        let text = claimed.text;
-        if (wasUnknown) {
-          const suffix = `\n\n${RESENT_LINE}`;
-          if (text.length + suffix.length > this.#config.maxMessageChars) {
-            text = text.slice(0, this.#config.maxMessageChars - suffix.length) + suffix;
-          } else {
-            text = text + suffix;
-          }
-        }
-
-        this.#lastSendAt = now;
-        // Only the send itself is inside the try: an error of the store after it must reject the
-        // tick, and must never be read as a send of unknown outcome.
-        let result: { messageId: number } | null = null;
-        let sendError: unknown = null;
-        try {
-          result = await this.#deps.sender.sendMessage({
-            text,
-            ...(replyToMessageId !== undefined ? { replyToMessageId } : {}),
-          });
-        } catch (err) {
-          sendError = err ?? new Error('sendMessage rejected without a reason');
-        }
-
-        if (result !== null) {
-          await this.#deps.store.recordSignalPostSent({
-            postKey: claimed.postKey,
-            owner: this.#deps.instanceId,
-            messageId: result.messageId,
-            now,
-          });
-          await this.#deps.store.recordSignalSendOk({ now });
-          this.#deps.log('signal_sent', { postKey: claimed.postKey, kind: claimed.kind });
-
-          if (claimed.kind === 'legend') {
-            try {
-              await this.#deps.sender.pinMessage(result.messageId);
-            } catch (err) {
-              this.#deps.log('signal_pin_failed', {
-                messageId: result.messageId,
-                error: err instanceof Error ? err.message : String(err),
-              });
-            }
-            await this.#deps.store.setSignalLegendMessageId({
-              messageId: result.messageId,
-              now,
-            });
-          }
-        } else if (isTelegramRefusal(sendError)) {
-          const err = sendError;
-          const badCredentials = err.status === 401 || err.status === 403 || err.status === 404;
-          if (wasUnknown) {
-            // The first send of this post may have arrived, so a later try could not be told from a
-            // third message. A resend that Telegram refuses, for any reason, ends the post.
-            await this.#deps.store.recordSignalPostOutcome({
-              postKey: claimed.postKey,
-              owner: this.#deps.instanceId,
-              now,
-              status: 'failed',
-              lastError: `the first send may have arrived, the resend was refused: ${err.message}`,
-            });
-          } else if (err.retryAfterSec !== null) {
-            await this.#deps.store.recordSignalPostOutcome({
-              postKey: claimed.postKey,
-              owner: this.#deps.instanceId,
-              now,
-              status: 'pending',
-              notBefore: now + err.retryAfterSec * 1000 + 1000,
-              lastError: err.message,
-            });
-          } else if (badCredentials) {
-            await this.#deps.store.recordSignalPostOutcome({
-              postKey: claimed.postKey,
-              owner: this.#deps.instanceId,
-              now,
-              status: 'pending',
-              notBefore: now + CREDENTIALS_RETRY_MS,
-              lastError: err.message,
-            });
-          } else {
-            await this.#deps.store.recordSignalPostOutcome({
-              postKey: claimed.postKey,
-              owner: this.#deps.instanceId,
-              now,
-              status: 'failed',
-              lastError: err.message,
-            });
-          }
-          if (err.retryAfterSec === null) {
-            await this.#deps.store.recordSignalError({ error: err.message, now });
-          }
-          if (err.retryAfterSec === null && badCredentials) {
-            this.setMode('bad_credentials');
-            this.#deps.log('signal_bad_credentials', {
-              status: err.status,
-              error: err.message,
-            });
-          }
-        } else {
-          const errMessage = sendError instanceof Error ? sendError.message : String(sendError);
-          // One send whose outcome is not known is tried once more, marked. A second one ends the post.
-          const mayRetry = !wasUnknown && claimed.attempts < 2;
-          await this.#deps.store.recordSignalPostOutcome({
-            postKey: claimed.postKey,
-            owner: this.#deps.instanceId,
-            now,
-            status: mayRetry ? 'unknown' : 'failed',
-            ...(mayRetry ? { notBefore: now + this.#config.unknownRetryMs } : {}),
-            lastError: errMessage,
-          });
-          this.#deps.log('signal_unknown', {
-            postKey: claimed.postKey,
-            attempts: claimed.attempts,
-            error: errMessage,
-          });
-        }
-
-        break;
+    const due = await store.listDueSignalPosts({ now, limit: 10 });
+    for (const post of due) {
+      if (now - post.createdAt > this.#config.skipAfterMs) {
+        await store.skipSignalPost({ postKey: post.postKey, now });
+        continue;
       }
+
+      let replyToMessageId: number | undefined;
+      if (post.replyToKey !== null) {
+        const parent = await store.getSignalPost(post.replyToKey);
+        if (parent && parent.status === 'sent' && parent.messageId !== null) {
+          replyToMessageId = parent.messageId;
+        } else if (parent && (parent.status === 'pending' || parent.status === 'sending' || parent.status === 'unknown')) {
+          // It waits for its parent.
+          continue;
+        } else {
+          await store.skipSignalPost({ postKey: post.postKey, now });
+          continue;
+        }
+      }
+
+      // The claim succeeds only on the row as it was listed (the same count of claims). A row
+      // that another process took and gave back in between is left for a later pass, which then
+      // sees its real status.
+      const claimed = await store.claimSignalPost({ postKey: post.postKey, owner, now, expectedAttempts: post.attempts });
+      if (!claimed) {
+        continue;
+      }
+
+      // `attempts` counts claims. A post whose outcome is unknown after two claims had its second chance.
+      if (post.status === 'unknown' && post.attempts >= 2) {
+        await store.recordSignalPostOutcome({
+          postKey: post.postKey,
+          owner,
+          now,
+          status: 'failed',
+          lastError: 'the outcome of two sends is not known',
+        });
+        continue;
+      }
+
+      const wasUnknown = post.status === 'unknown';
+      const extra: string[] = [];
+      if (claimed.kind === 'signal' && now - claimed.createdAt > this.#config.lateAfterMs) {
+        extra.push(delayedLine(Math.round((now - claimed.createdAt) / 60_000)));
+      }
+      if (wasUnknown) {
+        extra.push(RESENT_LINE);
+      }
+      let text = claimed.text;
+      if (extra.length > 0) {
+        const suffix = `\n\n${extra.join('\n')}`;
+        const room = this.#config.maxMessageChars - suffix.length;
+        text = (text.length > room ? text.slice(0, Math.max(0, room)) : text) + suffix;
+      }
+
+      this.#lastSendAt = now;
+      // Only the send itself is inside the try: an error of the store after it must reject the
+      // tick, and must never be read as a send of unknown outcome.
+      let result: { messageId: number } | null = null;
+      let sendError: unknown = null;
+      try {
+        result = await sender.sendMessage({ text, ...(replyToMessageId !== undefined ? { replyToMessageId } : {}) });
+      } catch (err) {
+        sendError = err ?? new Error('sendMessage rejected without a reason');
+      }
+
+      if (result !== null) {
+        await store.recordSignalPostSent({ postKey: claimed.postKey, owner, messageId: result.messageId, now });
+        await store.recordSignalSendOk({ now });
+        this.#deps.log('signal_sent', { postKey: claimed.postKey, kind: claimed.kind });
+
+        if (claimed.kind === 'legend') {
+          try {
+            await sender.pinMessage(result.messageId);
+          } catch (err) {
+            this.#deps.log('signal_pin_failed', { messageId: result.messageId, error: errorText(err) });
+          }
+          await store.setSignalLegendMessageId({ messageId: result.messageId, now });
+        }
+      } else if (isTelegramRefusal(sendError)) {
+        const err = sendError;
+        const waits = err.retryAfterSec !== null;
+        const badCredentials = !waits && (err.status === 401 || err.status === 403 || err.status === 404);
+        if (wasUnknown) {
+          // The first send of this post may have arrived, so a later try could not be told from a
+          // third message. A resend that Telegram refuses, for any reason, ends the post.
+          await store.recordSignalPostOutcome({
+            postKey: claimed.postKey,
+            owner,
+            now,
+            status: 'failed',
+            lastError: `the first send may have arrived, the resend was refused: ${err.message}`,
+          });
+        } else if (err.retryAfterSec !== null) {
+          await store.recordSignalPostOutcome({
+            postKey: claimed.postKey,
+            owner,
+            now,
+            status: 'pending',
+            notBefore: now + err.retryAfterSec * 1000 + 1000,
+            lastError: err.message,
+          });
+        } else if (badCredentials) {
+          await store.recordSignalPostOutcome({
+            postKey: claimed.postKey,
+            owner,
+            now,
+            status: 'pending',
+            notBefore: now + CREDENTIALS_RETRY_MS,
+            lastError: err.message,
+          });
+        } else {
+          await store.recordSignalPostOutcome({ postKey: claimed.postKey, owner, now, status: 'failed', lastError: err.message });
+        }
+        if (!waits) {
+          await store.recordSignalError({ error: err.message, now });
+        }
+        if (badCredentials) {
+          this.setMode('bad_credentials');
+          this.#deps.log('signal_bad_credentials', { status: err.status, error: errorText(err) });
+        }
+      } else {
+        const message = errorText(sendError);
+        // One send whose outcome is not known is tried once more, marked. A second one ends the post.
+        const mayRetry = !wasUnknown && claimed.attempts < 2;
+        await store.recordSignalPostOutcome({
+          postKey: claimed.postKey,
+          owner,
+          now,
+          status: mayRetry ? 'unknown' : 'failed',
+          ...(mayRetry ? { notBefore: now + this.#config.unknownRetryMs } : {}),
+          lastError: message,
+        });
+        this.#deps.log('signal_unknown', { postKey: claimed.postKey, attempts: claimed.attempts, error: message });
+      }
+
+      break;
     }
   }
 }

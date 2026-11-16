@@ -6,6 +6,7 @@ import { ensureTraderIndexes, getEngineState, listAudit } from '@/lib/trader/sto
 import { TraderState } from '@/lib/models/trader-state';
 import { scorePerpBars } from '@/lib/trader/perp-score';
 import { TraderDemoStateModel } from '@/lib/models/trader-demo-state';
+import { TraderSignalStateModel } from '@/lib/models/trader-signal-state';
 import {
   ensureDemoIndexes,
   getDemoOrder,
@@ -13,6 +14,13 @@ import {
   haltDemo,
   insertDemoOrder,
 } from '@/lib/trader/demo/store';
+import {
+  ensureSignalIndexes,
+  getSignalState,
+  insertSignal,
+  insertSignalPost,
+} from '@/lib/trader/signals/store';
+import { SIGNAL_POST_STATUSES, type TraderSignalPostRecord, type TraderSignalRecord } from '@/lib/trader/signals/types';
 import type { TraderDemoOrderRecord, TraderDemoState } from '@/lib/trader/demo/types';
 import {
   CliOnlyCommandError,
@@ -38,6 +46,7 @@ beforeEach(async () => {
   await mongoose.connection.db?.dropDatabase();
   await ensureTraderIndexes();
   await ensureDemoIndexes();
+  await ensureSignalIndexes();
 });
 
 describe('runTraderCommand and defaultTraderDeps', () => {
@@ -792,5 +801,320 @@ describe('runTraderCommand and defaultTraderDeps', () => {
     expect(res.state.flattenRequestedBy).toBe('operator');
     expect(res.state.flattenHandledAt).toBeNull();
     expect(res.state.flattenResult).toBeNull();
+  });
+
+  it('9. signals with "cli" on an empty database: the default state (muted false, mode null), every post status 0, record.closed 0, signals: [], the three reasons counts 0, and one cli_call audit row. The serialised result holds no key named token, chatId or chat_id', async () => {
+    const res = (await runTraderCommand(
+      { command: { name: 'signals' }, caller: 'cli-user' },
+      deps,
+      'cli'
+    )) as {
+      state: { muted: boolean; mode: string | null };
+      posts: Record<string, number>;
+      record: { closed: number };
+      signals: unknown[];
+      reasons: { recomputed: number; categories: number; parityFailed: number };
+      note: string;
+    };
+
+    expect(res.state.muted).toBe(false);
+    expect(res.state.mode).toBeNull();
+    for (const status of SIGNAL_POST_STATUSES) {
+      expect(res.posts[status]).toBe(0);
+    }
+    expect(res.record.closed).toBe(0);
+    expect((res as unknown as { recordTruncated: boolean }).recordTruncated).toBe(false);
+    expect(res.signals).toEqual([]);
+    expect(res.reasons).toEqual({ recomputed: 0, categories: 0, parityFailed: 0 });
+
+    const audit = await listAudit();
+    expect(audit).toHaveLength(1);
+    expect(audit[0].kind).toBe('cli_call');
+    expect(audit[0].caller).toBe('cli-user');
+    expect(audit[0].detail).toEqual({ command: 'signals', args: {} });
+
+    const serialized = JSON.stringify(res);
+    expect(serialized).not.toContain('token');
+    expect(serialized).not.toContain('chatId');
+    expect(serialized).not.toContain('chat_id');
+  });
+
+  it('10. signals over a seeded database (through insertSignal: one open signal with reasons.source: "recomputed", one closed signal with a target touched first and reasons.parityOk: false, and through insertSignalPost one sent and one dry post): record.closed 1 and record.firstTarget 1, posts.sent 1 and posts.dry 1, reasons is { recomputed: 1, categories: 1, parityFailed: 1 }, signals newest entry first, and limit: 1 returns one signal while the record still counts the closed one', async () => {
+    const baseLevels = {
+      unitPct: 0.01,
+      sl1Pct: 0.01,
+      sl2Pct: 0.02,
+      tp1Pct: 0.02,
+      tp2Pct: 0.04,
+      flooredOrCapped: false,
+      bars: 100,
+      tick: 0.01,
+      tp1: 102,
+      tp2: 104,
+      sl1: 99,
+      sl2: 98,
+    };
+
+    const openSignal: TraderSignalRecord = {
+      positionId: 'pos-open',
+      book: 'control',
+      ruleId: 'r1',
+      engineVersion: 1,
+      symbol: 'BTCUSDT',
+      side: 'long',
+      signalBarT: fixedNow - 600_000,
+      entryT: fixedNow - 500_000,
+      entryPrice: 100,
+      score: 30,
+      engineReason: 'rule trigger',
+      timeStopAt: fixedNow + 3600_000,
+      levels: baseLevels,
+      reasons: {
+        lines: ['recomputed reason line'],
+        source: 'recomputed',
+        parityOk: true,
+        dScore: 0,
+      },
+      firstSeenAt: fixedNow - 490_000,
+      postable: 'normal',
+      trackedUntil: fixedNow - 100_000,
+      touches: {
+        tp1T: null,
+        tp2T: null,
+        sl1T: null,
+        sl2T: null,
+        ambiguous: [],
+      },
+      closed: null,
+      demo: { entryAvg: 100, exitAvg: null },
+      finished: false,
+      createdAt: fixedNow - 500_000,
+      updatedAt: fixedNow - 100_000,
+    };
+
+    const closedSignal: TraderSignalRecord = {
+      positionId: 'pos-closed',
+      book: 'control',
+      ruleId: 'r1',
+      engineVersion: 1,
+      symbol: 'ETHUSDT',
+      side: 'long',
+      signalBarT: fixedNow - 1_200_000,
+      entryT: fixedNow - 1_000_000,
+      entryPrice: 100,
+      score: 25,
+      engineReason: 'rule trigger',
+      timeStopAt: fixedNow - 200_000,
+      levels: baseLevels,
+      reasons: {
+        lines: ['categories reason line'],
+        source: 'categories',
+        parityOk: false,
+        dScore: null,
+      },
+      firstSeenAt: fixedNow - 990_000,
+      postable: 'normal',
+      trackedUntil: fixedNow - 200_000,
+      touches: {
+        tp1T: fixedNow - 400_000,
+        tp2T: null,
+        sl1T: null,
+        sl2T: null,
+        ambiguous: [],
+      },
+      closed: {
+        exitT: fixedNow - 200_000,
+        exitPrice: 102,
+        exitReason: 'target',
+        realisedPnl: 2,
+        grossPct: 0.02,
+      },
+      demo: { entryAvg: 100, exitAvg: 102 },
+      finished: true,
+      createdAt: fixedNow - 1_000_000,
+      updatedAt: fixedNow - 200_000,
+    };
+
+    const sentPost: TraderSignalPostRecord = {
+      postKey: 'pos-closed:signal',
+      positionId: 'pos-closed',
+      kind: 'signal',
+      text: 'sent post text',
+      replyToKey: null,
+      status: 'sent',
+      notBefore: fixedNow - 950_000,
+      claimedBy: 'inst-1',
+      claimedAt: fixedNow - 950_000,
+      attempts: 1,
+      messageId: 1001,
+      sentAt: fixedNow - 950_000,
+      lastError: null,
+      createdAt: fixedNow - 950_000,
+      updatedAt: fixedNow - 950_000,
+    };
+
+    const dryPost: TraderSignalPostRecord = {
+      postKey: 'pos-open:signal',
+      positionId: 'pos-open',
+      kind: 'signal',
+      text: 'dry post text',
+      replyToKey: null,
+      status: 'dry',
+      notBefore: fixedNow - 450_000,
+      claimedBy: null,
+      claimedAt: null,
+      attempts: 0,
+      messageId: null,
+      sentAt: null,
+      lastError: null,
+      createdAt: fixedNow - 450_000,
+      updatedAt: fixedNow - 450_000,
+    };
+
+    await insertSignal(openSignal);
+    await insertSignal(closedSignal);
+    await insertSignalPost(sentPost);
+    await insertSignalPost(dryPost);
+
+    type SignalsResult = {
+      record: { closed: number; firstTarget: number };
+      posts: { sent: number; dry: number };
+      reasons: { recomputed: number; categories: number; parityFailed: number };
+      signals: TraderSignalRecord[];
+    };
+
+    const fullRes = (await runTraderCommand(
+      { command: { name: 'signals' }, caller: 'cli-user' },
+      deps,
+      'cli'
+    )) as SignalsResult;
+
+    expect(fullRes.record.closed).toBe(1);
+    expect(fullRes.record.firstTarget).toBe(1);
+    expect(fullRes.posts.sent).toBe(1);
+    expect(fullRes.posts.dry).toBe(1);
+    expect(fullRes.reasons).toEqual({ recomputed: 1, categories: 1, parityFailed: 1 });
+    expect(fullRes.signals).toHaveLength(2);
+    // Newest entry first: pos-open (entryT -500_000) before pos-closed (entryT -1_000_000)
+    expect(fullRes.signals[0].positionId).toBe('pos-open');
+    expect(fullRes.signals[1].positionId).toBe('pos-closed');
+
+    // limit: 1 returns one signal while record still counts the closed one
+    const limitRes = (await runTraderCommand(
+      { command: { name: 'signals', limit: 1 }, caller: 'cli-user' },
+      deps,
+      'cli'
+    )) as SignalsResult;
+
+    expect(limitRes.signals).toHaveLength(1);
+    expect(limitRes.signals[0].positionId).toBe('pos-open');
+    expect(limitRes.record.closed).toBe(1);
+    expect(limitRes.record.firstTarget).toBe(1);
+
+    // A signal whose reasons are not written yet, and one whose parity was never judged, count in none of the three.
+    await insertSignal({ ...openSignal, positionId: 'pos-no-reasons', entryT: fixedNow - 400_000, reasons: null });
+    await insertSignal({
+      ...openSignal,
+      positionId: 'pos-no-parity',
+      entryT: fixedNow - 300_000,
+      reasons: { lines: ['engine reason only'], source: 'categories', parityOk: null, dScore: null },
+    });
+    const moreRes = (await runTraderCommand(
+      { command: { name: 'signals' }, caller: 'cli-user' },
+      deps,
+      'cli'
+    )) as SignalsResult;
+    expect(moreRes.signals).toHaveLength(4);
+    expect(moreRes.reasons).toEqual({ recomputed: 1, categories: 2, parityFailed: 1 });
+  });
+
+  it('11. signals-mute with "api": the stored state is muted with mutedBy the caller, and the audit holds an api_call row and a signals_mute row whose detail is { command: "signals-mute", args: {}, via: "api" }', async () => {
+    const res = (await runTraderCommand(
+      { command: { name: 'signals-mute' }, caller: 'remote-admin' },
+      deps,
+      'api'
+    )) as { muted: boolean; mutedBy: string };
+
+    expect(res.muted).toBe(true);
+    expect(res.mutedBy).toBe('remote-admin');
+
+    const state = await getSignalState();
+    expect(state.muted).toBe(true);
+    expect(state.mutedBy).toBe('remote-admin');
+
+    const audit = await listAudit();
+    expect(audit).toHaveLength(2);
+    const kinds = audit.map((a) => a.kind);
+    expect(kinds).toContain('api_call');
+    expect(kinds).toContain('signals_mute');
+    const muteRow = audit.find((a) => a.kind === 'signals_mute');
+    expect(muteRow?.detail).toEqual({
+      command: 'signals-mute',
+      args: {},
+      via: 'api',
+    });
+  });
+
+  it('12. signals-unmute with "api" rejects with CliOnlyCommandError before any write: the state stays muted and the audit row count is unchanged. With "cli" it clears the mute and writes a signals_unmute row with via: "cli"', async () => {
+    await runTraderCommand({ command: { name: 'signals-mute' }, caller: 'owner' }, deps, 'cli');
+    const rowsAfterMute = (await listAudit()).length;
+
+    await expect(
+      runTraderCommand({ command: { name: 'signals-unmute' }, caller: 'remote-admin' }, deps, 'api')
+    ).rejects.toThrow(CliOnlyCommandError);
+
+    const stateStillMuted = await getSignalState();
+    expect(stateStillMuted.muted).toBe(true);
+    expect((await listAudit()).length).toBe(rowsAfterMute);
+
+    const resUnmute = (await runTraderCommand(
+      { command: { name: 'signals-unmute' }, caller: 'owner' },
+      deps,
+      'cli'
+    )) as { muted: boolean; mutedBy: string };
+
+    expect(resUnmute.muted).toBe(false);
+    expect(resUnmute.mutedBy).toBe('owner');
+
+    const stateAfterCliUnmute = await getSignalState();
+    expect(stateAfterCliUnmute.muted).toBe(false);
+
+    const unmuteRows = await listAudit({ kind: 'signals_unmute' });
+    expect(unmuteRows).toHaveLength(1);
+    expect(unmuteRows[0].detail).toEqual({ command: 'signals-unmute', args: {}, via: 'cli' });
+  });
+
+  it('13. No signal command changes the engine state row or the demo state row: after kill and demo-halt, then signals-mute, signals-unmute (cli) and signals, getEngineState().killed is still true and getDemoState().halted is still true', async () => {
+    await runTraderCommand({ command: { name: 'kill' }, caller: 'killer' }, deps, 'cli');
+    await runTraderCommand({ command: { name: 'demo-halt' }, caller: 'halver' }, deps, 'cli');
+    expect((await getEngineState()).killed).toBe(true);
+    expect((await getDemoState()).halted).toBe(true);
+
+    await runTraderCommand({ command: { name: 'signals-mute' }, caller: 'muter' }, deps, 'cli');
+    expect((await getEngineState()).killed).toBe(true);
+    expect((await getDemoState()).halted).toBe(true);
+
+    await runTraderCommand({ command: { name: 'signals-unmute' }, caller: 'unmuter' }, deps, 'cli');
+    expect((await getEngineState()).killed).toBe(true);
+    expect((await getDemoState()).halted).toBe(true);
+
+    await runTraderCommand({ command: { name: 'signals' }, caller: 'reader' }, deps, 'cli');
+    expect((await getEngineState()).killed).toBe(true);
+    expect((await getDemoState()).halted).toBe(true);
+  });
+
+  it('14. No signal command sends an index command: on a tradersignalstate collection without its unique index (drop the indexes, as test 13c does for the demo state), the index list is unchanged after signals-mute, signals and signals-unmute, and exactly one state row exists', async () => {
+    await TraderSignalStateModel.collection.dropIndexes();
+    await TraderSignalStateModel.collection.insertOne({ key: 'placeholder-so-the-collection-exists' });
+    await TraderSignalStateModel.collection.deleteMany({});
+    const before = (await TraderSignalStateModel.collection.indexes()).map((i) => i.name).sort();
+
+    await runTraderCommand({ command: { name: 'signals-mute' }, caller: 'cli-user' }, deps, 'cli');
+    await runTraderCommand({ command: { name: 'signals' }, caller: 'cli-user' }, deps, 'cli');
+    await runTraderCommand({ command: { name: 'signals-unmute' }, caller: 'cli-user' }, deps, 'cli');
+
+    expect(await TraderSignalStateModel.countDocuments()).toBe(1);
+    expect((await TraderSignalStateModel.collection.indexes()).map((i) => i.name).sort()).toEqual(before);
+    expect(before).toEqual(['_id_']);
   });
 });

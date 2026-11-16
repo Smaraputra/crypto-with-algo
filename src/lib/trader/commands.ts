@@ -15,6 +15,17 @@ import { scorePerpBars } from '@/lib/trader/perp-score';
 import { explainOrder, getPerformance, getStatus } from '@/lib/trader/queries';
 import { CONTROL_RULE, controlEntries, type RuleScore } from '@/lib/trader/rules';
 import {
+  countSignalPosts,
+  getSignalState,
+  listClosedSignals,
+  listSignals,
+  setSignalMuted,
+} from '@/lib/trader/signals/store';
+import { summariseSignals } from '@/lib/trader/signals/record';
+
+/** The most closed signals `listClosedSignals` reads (oldest first). At this count the record no longer covers every signal. */
+const CLOSED_SIGNALS_READ_CAP = 5000;
+import {
   appendAudit,
   getAccount,
   getScore,
@@ -58,10 +69,12 @@ const CONTROL_COMMANDS = new Set([
   'demo-halt',
   'demo-flatten',
   'demo-unhalt',
+  'signals-mute',
+  'signals-unmute',
 ]);
 
 /** Commands only the CLI may run. The HTTP parser never produces them; this is the second wall. */
-const CLI_ONLY_COMMANDS: ReadonlySet<string> = new Set(['unkill', 'demo-unhalt']);
+const CLI_ONLY_COMMANDS: ReadonlySet<string> = new Set(['unkill', 'demo-unhalt', 'signals-unmute']);
 
 /** Thrown before any read or write when an HTTP caller reaches a command that is CLI only. */
 export class CliOnlyCommandError extends Error {
@@ -342,6 +355,38 @@ export async function runTraderCommand(
     }
     case 'demo-unhalt': {
       result = await unhaltDemo({ caller: parsed.caller, now });
+      break;
+    }
+    case 'signals': {
+      const [state, posts, latest, closed] = await Promise.all([
+        getSignalState(),
+        countSignalPosts(),
+        listSignals({ limit: command.limit ?? 20 }),
+        listClosedSignals(),
+      ]);
+      result = {
+        state,
+        posts,
+        record: summariseSignals(closed),
+        /** True when the record reached the read cap, so it covers the oldest signals only. */
+        recordTruncated: closed.length >= CLOSED_SIGNALS_READ_CAP,
+        /** How the reasons of the signals listed below were built (the listed ones only, not all of the record). */
+        reasons: {
+          recomputed: latest.filter((s) => s.reasons?.source === 'recomputed').length,
+          categories: latest.filter((s) => s.reasons?.source === 'categories').length,
+          parityFailed: latest.filter((s) => s.reasons?.parityOk === false).length,
+        },
+        signals: latest,
+        note: 'the four levels are an overlay: the paper trade has no target and no stop. This record validates nothing.',
+      };
+      break;
+    }
+    case 'signals-mute': {
+      result = await setSignalMuted({ muted: true, caller: parsed.caller, now });
+      break;
+    }
+    case 'signals-unmute': {
+      result = await setSignalMuted({ muted: false, caller: parsed.caller, now });
       break;
     }
   }

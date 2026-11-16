@@ -550,7 +550,7 @@ export async function listSignalPosts(q: { positionId: string }): Promise<Trader
   return docs.map((d) => mapSignalPost(d as unknown as TraderSignalPostRecord));
 }
 
-/** Posts whose status is 'pending' or 'unknown' and whose `notBefore` is at or before `now`, oldest `createdAt` first, at most `limit` (default 20). */
+/** Posts whose status is 'pending' or 'unknown' and whose `notBefore` is at or before `now`, oldest `createdAt` first (posts of one instant in the order they were inserted), at most `limit` (default 20). */
 export async function listDueSignalPosts(q: {
   now: number;
   limit?: number;
@@ -561,7 +561,7 @@ export async function listDueSignalPosts(q: {
     status: { $in: ['pending', 'unknown'] },
     notBefore: { $lte: q.now },
   })
-    .sort({ createdAt: 1 })
+    .sort({ createdAt: 1, _id: 1 })
     .limit(lim)
     .lean();
   return docs.map((d) => mapSignalPost(d as unknown as TraderSignalPostRecord));
@@ -571,21 +571,33 @@ export async function listDueSignalPosts(q: {
  * Takes the right to send a post, in ONE atomic update that succeeds only when the status is
  * 'pending' or 'unknown' AND `notBefore <= now`. It sets status 'sending', `claimedBy`, `claimedAt`
  * and adds 1 to `attempts`. Returns the updated row, or null.
+ *
+ * With `expectedAttempts` the claim also needs `attempts` to equal it: a caller that decided from a
+ * listed row claims that row and no later state of it (another process may have claimed and
+ * released it in between, and then its status means something else).
  */
 export async function claimSignalPost(q: {
   postKey: string;
   owner: string;
   now: number;
+  expectedAttempts?: number;
 }): Promise<TraderSignalPostRecord | null> {
   assertId('postKey', q?.postKey);
   assertOwnerOrInstanceId('owner', q?.owner);
   assertFiniteNumber('now', q?.now);
+  if (
+    q.expectedAttempts !== undefined &&
+    (typeof q.expectedAttempts !== 'number' || !Number.isInteger(q.expectedAttempts) || q.expectedAttempts < 0)
+  ) {
+    throw new RangeError('expectedAttempts must be a whole number, 0 or above');
+  }
 
   const doc = await TraderSignalPost.findOneAndUpdate(
     {
       postKey: q.postKey,
       status: { $in: ['pending', 'unknown'] },
       notBefore: { $lte: q.now },
+      ...(q.expectedAttempts !== undefined ? { attempts: q.expectedAttempts } : {}),
     },
     {
       $set: {

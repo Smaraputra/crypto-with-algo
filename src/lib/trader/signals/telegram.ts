@@ -80,7 +80,7 @@ export class TelegramClient {
     this.#fetchImpl = options.fetchImpl ?? fetch;
   }
 
-  /** Strips the token (and anything shaped like bot<digits>:<chars>) out of text bound for a log or an error. */
+  /** Strips the token (and anything shaped like bot<digits>:<chars>) and the chat id out of text bound for a log or an error. */
   redact(text: string): string {
     let out = text;
     out = out.replace(/bot\d+:[A-Za-z0-9_-]+/g, '[redacted]');
@@ -91,6 +91,8 @@ export class TelegramClient {
         out = out.split(secretPart).join('[redacted]');
       }
     }
+    // The chat id is an address and not a credential, but it has no place in a log or a stored error either.
+    out = out.split(this.#chatId).join('[chat]');
     return out;
   }
 

@@ -6,6 +6,7 @@ import {
   type PositionStatus,
   type TraderBook,
 } from './types';
+import { SIGNAL_CALLER } from './signals/types';
 
 export type TraderCommand =
   | { name: 'status' }
@@ -21,7 +22,8 @@ export type TraderCommand =
   | { name: 'changes' }
   | { name: 'evaluate'; symbol: string }
   | { name: 'demo'; fromMs?: number; toMs?: number; limit?: number }
-  | { name: 'pause' | 'resume' | 'kill' | 'unkill' | 'flatten' | 'demo-halt' | 'demo-unhalt' | 'demo-flatten' };
+  | { name: 'signals'; limit?: number }
+  | { name: 'pause' | 'resume' | 'kill' | 'unkill' | 'flatten' | 'demo-halt' | 'demo-unhalt' | 'demo-flatten' | 'signals-mute' | 'signals-unmute' };
 
 export interface ParsedCli {
   command: TraderCommand;
@@ -53,6 +55,9 @@ export const TRADER_USAGE = [
   'trader.ts demo-halt [--caller <caller>]',
   'trader.ts demo-flatten [--caller <caller>]',
   'trader.ts demo-unhalt [--caller <caller>]',
+  'trader.ts signals [--limit <1..1000>] [--caller <caller>]',
+  'trader.ts signals-mute [--caller <caller>]',
+  'trader.ts signals-unmute [--caller <caller>]',
 ].join('\n');
 
 const COMMAND_NAMES = new Set<string>([
@@ -77,6 +82,9 @@ const COMMAND_NAMES = new Set<string>([
   'demo-halt',
   'demo-flatten',
   'demo-unhalt',
+  'signals',
+  'signals-mute',
+  'signals-unmute',
 ]);
 
 const ALLOWED_FLAGS: Record<string, ReadonlySet<string>> = {
@@ -101,6 +109,9 @@ const ALLOWED_FLAGS: Record<string, ReadonlySet<string>> = {
   'demo-halt': new Set(['--caller']),
   'demo-flatten': new Set(['--caller']),
   'demo-unhalt': new Set(['--caller']),
+  signals: new Set(['--caller', '--limit']),
+  'signals-mute': new Set(['--caller']),
+  'signals-unmute': new Set(['--caller']),
 };
 
 const CALLER_REGEX = /^[A-Za-z0-9._:-]{1,64}$/;
@@ -112,7 +123,7 @@ function parseCaller(raw: string): string {
     throw new RangeError(`--caller must match /^[A-Za-z0-9._:-]{1,64}$/, got ${JSON.stringify(raw)}\n\n${TRADER_USAGE}`);
   }
   const lower = raw.toLowerCase();
-  if (lower === 'engine' || lower === 'api' || lower === 'demo') {
+  if (lower === 'engine' || lower === 'api' || lower === 'demo' || lower === SIGNAL_CALLER) {
     throw new RangeError(`--caller must not be reserved label ${JSON.stringify(raw)}\n\n${TRADER_USAGE}`);
   }
   return raw;
@@ -425,6 +436,14 @@ export function parseTraderArgs(argv: readonly string[], nowMs: number): ParsedC
       };
       break;
     }
+    case 'signals': {
+      const limit = flags.has('--limit') ? parseLimit(flags.get('--limit')!) : undefined;
+      command = {
+        name: 'signals',
+        ...(limit !== undefined && { limit }),
+      };
+      break;
+    }
     case 'pause':
     case 'resume':
     case 'kill':
@@ -432,7 +451,9 @@ export function parseTraderArgs(argv: readonly string[], nowMs: number): ParsedC
     case 'flatten':
     case 'demo-halt':
     case 'demo-flatten':
-    case 'demo-unhalt': {
+    case 'demo-unhalt':
+    case 'signals-mute':
+    case 'signals-unmute': {
       command = { name: commandName };
       break;
     }

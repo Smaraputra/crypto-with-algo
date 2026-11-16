@@ -21,9 +21,13 @@ import {
   type TraderSignalState,
 } from './types';
 import { formatSignalMessage, formatTouchMessage, formatCloseMessage, formatDemoEntryMessage } from './format';
+import { computeSignalLevels } from './levels';
 import { TelegramApiError, TelegramUnknownOutcomeError } from './telegram';
 import {
+  BARS_BACKOFF_MS,
   CREDENTIALS_RETRY_MS,
+  LEVELS_RETRY_EVERY_MS,
+  delayedLine,
   MAX_TRACK_PAGES_PER_TICK,
   NotifierDeps,
   NotifierStore,
@@ -267,13 +271,19 @@ class FakeNotifierStore implements NotifierStore {
     return due.slice(0, lim).map((p) => ({ ...p }));
   }
 
-  async claimSignalPost(q: { postKey: string; owner: string; now: number }): Promise<TraderSignalPostRecord | null> {
+  async claimSignalPost(q: {
+    postKey: string;
+    owner: string;
+    now: number;
+    expectedAttempts?: number;
+  }): Promise<TraderSignalPostRecord | null> {
     this.calls.push({ method: 'claimSignalPost', args: q });
     this.checkThrow('claimSignalPost');
     const p = this.posts.get(q.postKey);
     if (!p) return null;
     if (p.status !== 'pending' && p.status !== 'unknown') return null;
     if (p.notBefore > q.now) return null;
+    if (q.expectedAttempts !== undefined && p.attempts !== q.expectedAttempts) return null;
     p.status = 'sending';
     p.claimedBy = q.owner;
     p.claimedAt = q.now;
@@ -507,6 +517,8 @@ function createTestHarness(overrides?: {
   const instanceId = overrides?.instanceId ?? 'instance-12345678';
   const config: SignalConfig = {
     ...SIGNAL_CONFIG_DEFAULTS,
+    // Every tick of a test is a full pass. The poll cadence has its own test.
+    pollEveryMs: 1,
     ...overrides?.config,
   };
 
@@ -2231,7 +2243,10 @@ describe('SignalNotifier', () => {
     expect(h.store.signals.get('pos-base')!.closed).toBeNull();
     expect(h.store.posts.get('pos-base:close')).toBeUndefined();
     h.setFetchBars1mThrows(false);
+    // Inside the backoff after the failed read no bar is read, so it stays open.
     await h.notifier.tick(EXIT_T + 11_000);
+    expect(h.store.signals.get('pos-base')!.closed).toBeNull();
+    await h.notifier.tick(EXIT_T + 10_000 + BARS_BACKOFF_MS);
     expect(h.store.signals.get('pos-base')!.finished).toBe(true);
   });
 
@@ -2316,12 +2331,580 @@ describe('SignalNotifier', () => {
     expect(h.store.posts.get('pos-base:signal')).toBeUndefined();
 
     h.store.setSignalLevels = realSetLevels;
-    await h.notifier.tick(T + 11_000);
+    await h.notifier.tick(T + 10_000 + LEVELS_RETRY_EVERY_MS);
     const row = h.store.signals.get('pos-base')!;
     expect(row.levels).not.toBeNull();
     expect(h.store.posts.get('pos-base:signal')!.text).toBe(
       formatSignalMessage({ signal: row, lateMinutes: 0, maxChars: SIGNAL_CONFIG_DEFAULTS.maxMessageChars })
     );
+  });
+
+  const spyBars = (h: ReturnType<typeof createTestHarness>) => {
+    const calls: Array<{ interval: string; limit: number; startTime?: number; endTime?: number }> = [];
+    const real = h.deps.fetchBars;
+    h.deps.fetchBars = async (symbol, interval, limit, startTime, endTime) => {
+      calls.push({ interval, limit, startTime, endTime });
+      return real(symbol, interval, limit, startTime, endTime);
+    };
+    return calls;
+  };
+  const postRow = (overrides: Partial<TraderSignalPostRecord>): TraderSignalPostRecord => ({
+    postKey: 'p1:signal',
+    positionId: 'p1',
+    kind: 'signal',
+    text: 'frozen text',
+    replyToKey: null,
+    status: 'pending',
+    notBefore: T,
+    claimedBy: null,
+    claimedAt: null,
+    attempts: 0,
+    messageId: null,
+    sentAt: null,
+    lastError: null,
+    createdAt: T,
+    updatedAt: T,
+    ...overrides,
+  });
+
+  it('45. New positions and unfinished signals are looked at once per pollEveryMs. Sends go on between two polls.', async () => {
+    const h = createTestHarness({ config: { pollEveryMs: SIGNAL_CONFIG_DEFAULTS.pollEveryMs } });
+    seedBase(h);
+    h.store.state.legendMessageId = null;
+    const sender = h.deps.sender as FakeSender;
+    const count = (method: string) => h.store.calls.filter((c) => c.method === method).length;
+
+    await h.notifier.tick(T + 10_000);
+    expect(count('listPaperPositions')).toBe(1);
+    expect(count('listUnfinishedSignals')).toBe(1);
+    expect(sender.sendCalls.length).toBe(1);
+    for (let s = 11; s <= 19; s++) {
+      await h.notifier.tick(T + s * 1_000);
+    }
+    expect(count('listPaperPositions')).toBe(1);
+    expect(count('listUnfinishedSignals')).toBe(1);
+    expect(count('getPaperPosition')).toBe(1);
+    // The legend went out between the two polls.
+    expect(sender.sendCalls.length).toBe(2);
+    await h.notifier.tick(T + 10_000 + SIGNAL_CONFIG_DEFAULTS.pollEveryMs);
+    expect(count('listPaperPositions')).toBe(2);
+    expect(count('listUnfinishedSignals')).toBe(2);
+  });
+
+  it('46. The levels come from the 4h bars up to the signal bar: the bar the entry happened in is left out, the signal bar is in, and the read asks for levelBars + 2 bars ending with the signal bar.', async () => {
+    const h = createTestHarness();
+    seedBase(h);
+    const barT = h.baseOrder.signalBarT!;
+    const mk = (timestamp: number, range: number): OHLCV => ({ timestamp, open: 1, high: 1 + range, low: 1, close: 1, volume: 1 });
+    const all = [
+      mk(barT - 3 * SIGNAL_BAR_MS, 0.01),
+      mk(barT - 2 * SIGNAL_BAR_MS, 0.02),
+      mk(barT - SIGNAL_BAR_MS, 0.04),
+      mk(barT, 0.08),
+      mk(barT + SIGNAL_BAR_MS, 0.16),
+    ];
+    const calls: Array<{ limit: number; startTime?: number; endTime?: number }> = [];
+    const real = h.deps.fetchBars;
+    h.deps.fetchBars = async (symbol, interval, limit, startTime, endTime) => {
+      if (interval !== '4h') return real(symbol, interval, limit, startTime, endTime);
+      calls.push({ limit, startTime, endTime });
+      return all;
+    };
+
+    const levelsOf = (bars: OHLCV[]) => computeSignalLevels({ symbol: 'XRPUSDT', side: 'long', entryPrice: 0.9712, bars });
+    const expected = levelsOf(all.slice(0, 4));
+    // The fixture tells the three windows apart.
+    expect(expected).not.toEqual(levelsOf(all));
+    expect(expected).not.toEqual(levelsOf(all.slice(0, 3)));
+
+    await h.notifier.tick(T + 10_000);
+    expect(calls).toEqual([
+      { limit: SIGNAL_CONFIG_DEFAULTS.levelBars + 2, startTime: undefined, endTime: barT + SIGNAL_BAR_MS - 1 },
+    ]);
+    expect(h.store.signals.get('pos-base')!.levels).toEqual(expected);
+  });
+
+  it('47. The signal row: its fields come from the position, its entry order and the stored score, and the lateness is measured from the entry.', async () => {
+    const h = createTestHarness();
+    seedBase(h);
+    h.store.state.sinceT = T - 58 * 60_000;
+    await h.notifier.tick(T + 360_000);
+    const row = h.store.signals.get('pos-base')!;
+    expect(row).toMatchObject({
+      positionId: 'pos-base',
+      book: 'control',
+      ruleId: 'control',
+      engineVersion: 8,
+      symbol: 'XRPUSDT',
+      side: 'long',
+      signalBarT: h.baseOrder.signalBarT,
+      entryT: T,
+      entryPrice: 0.9712,
+      score: 31.2,
+      engineReason: h.baseOrder.reason,
+      timeStopAt: T + 57_600_000,
+      firstSeenAt: T + 360_000,
+      postable: 'late',
+      trackedUntil: T,
+      closed: null,
+      demo: { entryAvg: null, exitAvg: null },
+      finished: false,
+    });
+    expect(h.store.posts.get('pos-base:signal')!.text.startsWith('LATE: entry was 6 min ago\n')).toBe(true);
+
+    // Without the entry order and the score: the 4h bar that closed last before the entry.
+    const bare = createTestHarness();
+    bare.store.state.sinceT = T;
+    bare.store.state.legendMessageId = 1;
+    bare.store.paperPositions.push(bare.basePosition);
+    await bare.notifier.tick(T + 10_000);
+    expect(bare.store.signals.get('pos-base')).toMatchObject({
+      signalBarT: Date.UTC(2026, 10, 17, 0, 0, 0),
+      score: null,
+      engineReason: null,
+      postable: 'normal',
+    });
+  });
+
+  it('48. A signal message that waited longer than lateAfterMs says so. With a resend both lines are there, and the text never passes maxMessageChars.', async () => {
+    const muted = async (waitMs: number) => {
+      const h = createTestHarness();
+      seedBase(h);
+      h.store.state.muted = true;
+      await h.notifier.tick(T + 10_000);
+      h.store.state.muted = false;
+      await h.notifier.tick(T + 10_000 + waitMs);
+      return h;
+    };
+
+    const late = await muted(600_000);
+    const lateSend = (late.deps.sender as FakeSender).sendCalls[0];
+    const frozen = late.store.posts.get('pos-base:signal')!.text;
+    expect(lateSend.text).toBe(`${frozen}\n\n${delayedLine(10)}`);
+    expect(delayedLine(10)).toBe('Delayed: this message waited 10 min before it was sent.');
+
+    const onTime = await muted(SIGNAL_CONFIG_DEFAULTS.lateAfterMs);
+    expect((onTime.deps.sender as FakeSender).sendCalls[0].text).toBe(onTime.store.posts.get('pos-base:signal')!.text);
+
+    // Delayed and resent.
+    const both = createTestHarness();
+    seedBase(both);
+    const bothSender = both.deps.sender as FakeSender;
+    bothSender.sendMessageResponses.push(new TelegramUnknownOutcomeError('timeout', true));
+    both.store.state.muted = true;
+    await both.notifier.tick(T + 10_000);
+    both.store.state.muted = false;
+    await both.notifier.tick(T + 10_000 + 600_000);
+    await both.notifier.tick(T + 10_000 + 600_000 + SIGNAL_CONFIG_DEFAULTS.unknownRetryMs);
+    expect(bothSender.sendCalls.length).toBe(2);
+    expect(bothSender.sendCalls[1].text).toBe(
+      `${both.store.posts.get('pos-base:signal')!.text}\n\n${delayedLine(11)}\n${RESENT_LINE}`
+    );
+
+    // A text that fills the limit is cut to make room for the line.
+    const full = createTestHarness({ config: { maxMessageChars: frozen.length } });
+    seedBase(full);
+    const fullSender = full.deps.sender as FakeSender;
+    fullSender.sendMessageResponses.push(new TelegramUnknownOutcomeError('timeout', true));
+    await full.notifier.tick(T + 10_000);
+    await full.notifier.tick(T + 10_000 + SIGNAL_CONFIG_DEFAULTS.unknownRetryMs);
+    expect(fullSender.sendCalls[0].text.length).toBe(frozen.length);
+    expect(fullSender.sendCalls[1].text.length).toBe(frozen.length);
+    expect(fullSender.sendCalls[1].text.endsWith(`\n\n${RESENT_LINE}`)).toBe(true);
+  });
+
+  it('49. A mute that is set while the pass is busy holds the send of that same pass.', async () => {
+    const h = createTestHarness();
+    seedBase(h);
+    const real = h.deps.fetchBars;
+    h.deps.fetchBars = async (symbol, interval, limit, startTime, endTime) => {
+      h.store.state.muted = true;
+      return real(symbol, interval, limit, startTime, endTime);
+    };
+    await h.notifier.tick(T + 10_000);
+    expect(h.store.posts.get('pos-base:signal')!.status).toBe('pending');
+    expect((h.deps.sender as FakeSender).sendCalls.length).toBe(0);
+  });
+
+  it('50. The gap between two sends counts from a send that was tried, also when Telegram refused it.', async () => {
+    const h = createTestHarness();
+    seedBase(h);
+    h.store.state.legendMessageId = null;
+    const sender = h.deps.sender as FakeSender;
+    sender.sendMessageResponses.push(new TelegramApiError('Bad Request: chat not found', 400, 400, null));
+    await h.notifier.tick(T + 10_000);
+    expect(sender.sendCalls.length).toBe(1);
+    expect(h.store.posts.get('pos-base:signal')!.status).toBe('failed');
+    await h.notifier.tick(T + 10_500);
+    expect(sender.sendCalls.length).toBe(1);
+    await h.notifier.tick(T + 10_000 + SIGNAL_CONFIG_DEFAULTS.sendGapMs);
+    expect(sender.sendCalls.length).toBe(2);
+    expect(h.store.posts.get('legend:v1')!.status).toBe('sent');
+  });
+
+  it('51. The close is sent as a reply to the signal. A post is sent at exactly skipAfterMs of age and skipped one millisecond later.', async () => {
+    const h = createTestHarness();
+    seedBase(h);
+    const sender = h.deps.sender as FakeSender;
+    await h.notifier.tick(T + 10_000);
+    const signalMessageId = h.store.posts.get('pos-base:signal')!.messageId;
+    expect(signalMessageId).not.toBeNull();
+    closeBasePosition(h);
+    await h.notifier.tick(EXIT_T + 10_000);
+    const closePost = h.store.posts.get('pos-base:close')!;
+    expect(closePost.status).toBe('sent');
+    expect(closePost.createdAt).toBe(EXIT_T + 10_000);
+    const closeSend = sender.sendCalls[sender.sendCalls.length - 1];
+    expect(closeSend.text).toBe(closePost.text);
+    expect(closeSend.replyToMessageId).toBe(signalMessageId);
+
+    const aged = async (ageMs: number) => {
+      const a = createTestHarness();
+      seedBase(a);
+      a.store.state.muted = true;
+      await a.notifier.tick(T + 10_000);
+      a.store.state.muted = false;
+      await a.notifier.tick(T + 10_000 + ageMs);
+      return a;
+    };
+    const atLimit = await aged(SIGNAL_CONFIG_DEFAULTS.skipAfterMs);
+    expect(atLimit.store.posts.get('pos-base:signal')!.status).toBe('sent');
+    const past = await aged(SIGNAL_CONFIG_DEFAULTS.skipAfterMs + 1);
+    expect(past.store.posts.get('pos-base:signal')!.status).toBe('skipped_old');
+    expect((past.deps.sender as FakeSender).sendCalls.length).toBe(0);
+  });
+
+  it('52. A refusal with status 403 or 404 is bad credentials like a 401.', async () => {
+    for (const status of [401, 403, 404]) {
+      const h = createTestHarness();
+      seedBase(h);
+      (h.deps.sender as FakeSender).sendMessageResponses.push(new TelegramApiError('refused', status, status, null));
+      await h.notifier.tick(T + 10_000);
+      expect(h.notifier.getMode()).toBe('bad_credentials');
+      const post = h.store.posts.get('pos-base:signal')!;
+      expect(post.status).toBe('pending');
+      expect(post.notBefore).toBe(T + 10_000 + CREDENTIALS_RETRY_MS);
+    }
+  });
+
+  it('53. The legend: only in live mode, pinned by its own message id, and its id is stored again when a pass died after the send.', async () => {
+    const h = createTestHarness();
+    seedBase(h);
+    h.store.state.legendMessageId = null;
+    const sender = h.deps.sender as FakeSender;
+    h.notifier.setMode('bad_credentials');
+    await h.notifier.tick(T + 10_000);
+    expect(h.store.posts.has('legend:v1')).toBe(false);
+    h.notifier.setMode('live');
+    await h.notifier.tick(T + 11_000);
+    expect(h.store.posts.get('legend:v1')!.status).toBe('pending');
+    await h.notifier.tick(T + 11_000 + SIGNAL_CONFIG_DEFAULTS.sendGapMs);
+    const legend = h.store.posts.get('legend:v1')!;
+    expect(legend.status).toBe('sent');
+    expect(sender.pinCalls.map((c) => c.messageId)).toEqual([legend.messageId]);
+    expect(h.store.state.legendMessageId).toBe(legend.messageId);
+
+    const repair = createTestHarness();
+    repair.store.state.sinceT = T;
+    repair.store.state.legendMessageId = null;
+    repair.store.posts.set('legend:v1', postRow({ postKey: 'legend:v1', positionId: null, kind: 'legend', status: 'sent', messageId: 55, sentAt: T }));
+    await repair.notifier.tick(T + 10_000);
+    expect(repair.store.state.legendMessageId).toBe(55);
+    expect((repair.deps.sender as FakeSender).sendCalls.length).toBe(0);
+  });
+
+  it('54. The reasons are built from the stored score of the signal bar, and the message waits until they are stored.', async () => {
+    const h = createTestHarness();
+    seedBase(h);
+    const seen: unknown[] = [];
+    const realReasons = h.deps.reasons;
+    h.deps.reasons = async (args) => {
+      seen.push(args);
+      return realReasons(args);
+    };
+    const realSetReasons = h.store.setSignalReasons.bind(h.store);
+    h.store.setSignalReasons = async () => false;
+    await h.notifier.tick(T + 10_000);
+    expect(seen[0]).toEqual({
+      symbol: 'XRPUSDT',
+      side: 'long',
+      signalBarT: h.baseOrder.signalBarT,
+      now: T + 10_000,
+      engineReason: h.baseOrder.reason,
+      stored: { score: 31.2, components: h.baseScore.components },
+    });
+    expect(h.store.posts.get('pos-base:signal')).toBeUndefined();
+
+    h.store.setSignalReasons = realSetReasons;
+    await h.notifier.tick(T + 11_000);
+    const row = h.store.signals.get('pos-base')!;
+    expect(row.reasons).not.toBeNull();
+    expect(h.store.posts.get('pos-base:signal')!.text).toBe(
+      formatSignalMessage({ signal: row, lateMinutes: 0, maxChars: SIGNAL_CONFIG_DEFAULTS.maxMessageChars })
+    );
+  });
+
+  it('55. A reply whose parent is being sent right now waits, and does not hold back the posts behind it.', async () => {
+    const h = createTestHarness();
+    h.store.state.sinceT = T;
+    h.store.state.legendMessageId = null;
+    const sender = h.deps.sender as FakeSender;
+    h.store.posts.set('p1:signal', postRow({ status: 'sending', claimedBy: 'other-instance-1', claimedAt: T + 9_000, attempts: 1 }));
+    h.store.posts.set('p1:demo_entry', postRow({ postKey: 'p1:demo_entry', kind: 'demo_entry', replyToKey: 'p1:signal', createdAt: T + 1 }));
+    await h.notifier.tick(T + 10_000);
+    expect(h.store.posts.get('p1:demo_entry')!.status).toBe('pending');
+    expect(h.store.posts.get('p1:signal')!.status).toBe('sending');
+    expect(sender.sendCalls.length).toBe(1);
+    expect(sender.sendCalls[0].text).toBe(h.store.posts.get('legend:v1')!.text);
+  });
+
+  it('56. Nothing of a signal is followed before its message exists: a demo fill seen while the levels are still missing becomes a reply once the signal is posted.', async () => {
+    const h = createTestHarness({ fetchBars4hThrows: true });
+    seedBase(h);
+    const sender = h.deps.sender as FakeSender;
+    h.store.demoOrders.set('ord-entry-base', demoOrderRow('ord-entry-base', 'entry', 'filled', 0.9715));
+    await h.notifier.tick(T + 10_000);
+    expect(h.store.posts.size).toBe(0);
+    expect(h.store.signals.get('pos-base')!.demo.entryAvg).toBeNull();
+    expect(h.store.calls.some((c) => c.method === 'getPaperPosition')).toBe(false);
+
+    h.setFetchBars4hThrows(false);
+    await h.notifier.tick(T + 10_000 + LEVELS_RETRY_EVERY_MS);
+    expect(h.store.posts.get('pos-base:signal')!.status).toBe('sent');
+    expect(h.store.posts.get('pos-base:demo_entry')!.status).toBe('pending');
+    await h.notifier.tick(T + 10_000 + LEVELS_RETRY_EVERY_MS + SIGNAL_CONFIG_DEFAULTS.sendGapMs);
+    expect(h.store.posts.get('pos-base:demo_entry')!.status).toBe('sent');
+    expect(sender.sendCalls[1].replyToMessageId).toBe(h.store.posts.get('pos-base:signal')!.messageId);
+  });
+
+  it('57. A pass that dies between a post and the field that marks its cause loses no reply and creates no second one.', async () => {
+    const h = createTestHarness();
+    seedBase(h);
+    await h.notifier.tick(T + 10_000);
+    h.oneMinuteBars.push(tp1Bar(0));
+    h.store.throwOn('recordSignalTouches');
+    await expect(h.notifier.tick(T + 130_000)).rejects.toThrow('simulated store failure');
+    const touchKey = `pos-base:touch:${FIRST_MINUTE + 60_000}`;
+    expect(h.store.posts.has(touchKey)).toBe(true);
+    expect(h.store.signals.get('pos-base')!.touches.tp1T).toBeNull();
+    await h.notifier.tick(T + 130_000 + SIGNAL_CONFIG_DEFAULTS.trackEveryMs);
+    expect(h.store.signals.get('pos-base')!.touches.tp1T).toBe(FIRST_MINUTE + 60_000);
+    expect([...h.store.posts.keys()].filter((k) => k.includes(':touch:'))).toEqual([touchKey]);
+
+    const d = createTestHarness();
+    seedBase(d);
+    d.store.demoOrders.set('ord-entry-base', demoOrderRow('ord-entry-base', 'entry', 'filled', 0.9715));
+    d.store.throwOn('setSignalDemoFill');
+    await expect(d.notifier.tick(T + 10_000)).rejects.toThrow('simulated store failure');
+    expect(d.store.posts.has('pos-base:demo_entry')).toBe(true);
+    expect(d.store.signals.get('pos-base')!.demo.entryAvg).toBeNull();
+    await d.notifier.tick(T + 11_000);
+    expect(d.store.signals.get('pos-base')!.demo.entryAvg).toBe(0.9715);
+    expect([...d.store.posts.keys()].filter((k) => k.endsWith(':demo_entry'))).toEqual(['pos-base:demo_entry']);
+  });
+
+  it('58. The close message is written from the stored close: a pass that died after storing it does not compute it again from a position that changed.', async () => {
+    const h = createTestHarness();
+    seedBase(h);
+    await h.notifier.tick(T + 10_000);
+    closeBasePosition(h);
+    h.store.throwOn('insertSignalPost');
+    await expect(h.notifier.tick(EXIT_T + 10_000)).rejects.toThrow('simulated store failure');
+    expect(h.store.signals.get('pos-base')!.closed!.realisedPnl).toBe(0.05);
+    expect(h.store.signals.get('pos-base')!.finished).toBe(false);
+
+    h.store.paperPositions = [{ ...h.store.paperPositions[0], realisedPnl: -0.25, exitPrice: 0.9 }];
+    await h.notifier.tick(EXIT_T + 11_000);
+    const row = h.store.signals.get('pos-base')!;
+    expect(row.finished).toBe(true);
+    expect(row.closed).toMatchObject({ realisedPnl: 0.05, exitPrice: 0.9788 });
+    const text = h.store.posts.get('pos-base:close')!.text;
+    expect(text).toContain('CLOSED at 0.9788');
+    expect(text).toContain('+0.05 USDT');
+    expect(h.store.calls.filter((c) => c.method === 'closeSignal').length).toBe(1);
+  });
+
+  it('59. Bar reads are bounded: a signal without levels asks again every LEVELS_RETRY_EVERY_MS, a closed signal that waits reads its bars once, and one failed read stops every other read of the pass.', async () => {
+    const h = createTestHarness({ fetchBars4hThrows: true });
+    seedBase(h);
+    const calls = spyBars(h);
+    for (let s = 0; s <= 180; s++) {
+      await h.notifier.tick(T + 10_000 + s * 1_000);
+    }
+    expect(calls.filter((c) => c.interval === '4h').length).toBe(10);
+    expect(h.store.posts.size).toBe(0);
+    // Past the time for the levels the signal goes out without them.
+    await h.notifier.tick(T + 10_000 + 181_000);
+    expect(h.store.posts.get('pos-base:signal')!.text).toContain('Levels: unavailable (the bars could not be read)');
+
+    const c = createTestHarness();
+    seedBase(c);
+    c.store.demoOrders.set('ord-entry-base', demoOrderRow('ord-entry-base', 'entry', 'filled', 0.9715));
+    await c.notifier.tick(T + 10_000);
+    closeBasePosition(c);
+    const exitBoundary = Math.floor(EXIT_T / 60_000) * 60_000;
+    c.oneMinuteBars.push({ ...quietBar(0), timestamp: exitBoundary - 60_000 });
+    const closedCalls = spyBars(c);
+    for (let s = 1; s <= 120; s++) {
+      await c.notifier.tick(EXIT_T + s * 1_000);
+    }
+    expect(c.store.signals.get('pos-base')!.trackedUntil).toBe(exitBoundary);
+    expect(c.store.signals.get('pos-base')!.closed).toBeNull();
+    expect(closedCalls.filter((x) => x.interval === '1m').length).toBe(1);
+
+    const two = createTestHarness({ fetchBars1mThrows: true });
+    seedBase(two);
+    two.store.paperPositions.push({ ...two.basePosition, positionId: 'pos-two', symbol: 'ETHUSDT', entryPrice: 3000 });
+    const twoCalls = spyBars(two);
+    await two.notifier.tick(T + 10_000);
+    expect(two.store.signals.size).toBe(2);
+    expect(twoCalls.filter((x) => x.interval === '1m').length).toBe(1);
+    // Inside the backoff no bar is read at all, after it one is.
+    await two.notifier.tick(T + 10_000 + BARS_BACKOFF_MS - 1);
+    expect(twoCalls.filter((x) => x.interval === '1m').length).toBe(1);
+  });
+
+  it('60. Two levels touched in different minutes of one pass: two posts, each keyed and timed by its own bar.', async () => {
+    const h = createTestHarness();
+    seedBase(h);
+    await h.notifier.tick(T + 10_000);
+    h.oneMinuteBars.push(quietBar(0), tp1Bar(1), quietBar(2), { ...quietBar(3), high: 1.011 }, quietBar(4));
+    await h.notifier.tick(FIRST_MINUTE + 300_000 + 1_000);
+    const firstKey = `pos-base:touch:${FIRST_MINUTE + 120_000}`;
+    const secondKey = `pos-base:touch:${FIRST_MINUTE + 240_000}`;
+    expect([...h.store.posts.keys()].filter((k) => k.includes(':touch:')).sort()).toEqual([firstKey, secondKey]);
+    const row = h.store.signals.get('pos-base')!;
+    expect(row.touches).toMatchObject({ tp1T: FIRST_MINUTE + 120_000, tp2T: FIRST_MINUTE + 240_000, sl1T: null, sl2T: null });
+    expect(row.trackedUntil).toBe(FIRST_MINUTE + 300_000);
+    expect(h.store.posts.get(firstKey)!.text).toBe(
+      formatTouchMessage({
+        signal: row,
+        newlyTouched: ['tp1'],
+        touches: { ...row.touches, tp2T: null },
+        at: FIRST_MINUTE + 120_000,
+      })
+    );
+    expect(h.store.posts.get(secondKey)!.text).toBe(
+      formatTouchMessage({ signal: row, newlyTouched: ['tp2'], touches: row.touches, at: FIRST_MINUTE + 240_000 })
+    );
+  });
+
+  it('61. A post that another process claimed and gave back after it was listed is not sent on the stale listing. The next pass sees it as unknown and resends it marked.', async () => {
+    const h = createTestHarness();
+    seedBase(h);
+    const sender = h.deps.sender as FakeSender;
+    const realList = h.store.listDueSignalPosts.bind(h.store);
+    let once = true;
+    h.store.listDueSignalPosts = async (q) => {
+      const listed = await realList(q);
+      if (once && listed.length > 0) {
+        once = false;
+        // Another process: claimed it, its send timed out, and its retry time has passed already.
+        const row = h.store.posts.get(listed[0].postKey)!;
+        row.attempts += 1;
+        row.status = 'unknown';
+        row.notBefore = q.now - 1;
+      }
+      return listed;
+    };
+    await h.notifier.tick(T + 10_000);
+    expect(sender.sendCalls.length).toBe(0);
+    expect(h.store.posts.get('pos-base:signal')!.status).toBe('unknown');
+    await h.notifier.tick(T + 11_200);
+    expect(sender.sendCalls.length).toBe(1);
+    expect(sender.sendCalls[0].text.endsWith(RESENT_LINE)).toBe(true);
+  });
+
+  it('62. Exits: a closed row without a price is not an exit, a bar that ends after an early exit is not counted, and a bar that ends exactly now is.', async () => {
+    const z = createTestHarness();
+    seedBase(z);
+    await z.notifier.tick(T + 10_000);
+    z.store.paperPositions = [{ ...z.basePosition, status: 'closed', exitT: EXIT_T, exitPrice: 0, exitReason: 'x', realisedPnl: 0 }];
+    await z.notifier.tick(EXIT_T + 10_000);
+    expect(z.store.signals.get('pos-base')!.closed).toBeNull();
+
+    // An exit two hours in, long before the time stop.
+    const e = createTestHarness();
+    seedBase(e);
+    await e.notifier.tick(T + 10_000);
+    const early = T + 7_200_000;
+    const earlyBoundary = Math.floor(early / 60_000) * 60_000;
+    e.oneMinuteBars.push({ ...tp1Bar(0), timestamp: earlyBoundary });
+    e.store.paperPositions = [{ ...e.basePosition, status: 'closed', exitT: early, exitPrice: 0.98, exitReason: 'flatten', realisedPnl: 0.1 }];
+    await e.notifier.tick(early + 180_000);
+    expect(e.store.signals.get('pos-base')!.finished).toBe(true);
+    expect(e.store.signals.get('pos-base')!.touches.tp1T).toBeNull();
+
+    const n = createTestHarness();
+    seedBase(n);
+    await n.notifier.tick(T + 10_000);
+    n.oneMinuteBars.push(tp1Bar(1));
+    await n.notifier.tick(FIRST_MINUTE + 120_000);
+    expect(n.store.signals.get('pos-base')!.touches.tp1T).toBe(FIRST_MINUTE + 120_000);
+  });
+
+  it('63. The close goes out with what was tracked once the bars could not be had for skipAfterMs. A demo exit the follower skipped is not waited for. A close that another writer stored first is not posted from this pass.', async () => {
+    const h = createTestHarness();
+    seedBase(h);
+    await h.notifier.tick(T + 10_000);
+    closeBasePosition(h);
+    h.setFetchBars1mThrows(true);
+    await h.notifier.tick(EXIT_T + 10_000);
+    await h.notifier.tick(EXIT_T + SIGNAL_CONFIG_DEFAULTS.skipAfterMs);
+    expect(h.store.signals.get('pos-base')!.closed).toBeNull();
+    await h.notifier.tick(EXIT_T + SIGNAL_CONFIG_DEFAULTS.skipAfterMs + 1_000);
+    expect(h.store.signals.get('pos-base')!.finished).toBe(true);
+    expect(h.store.posts.get('pos-base:close')!.text).toContain('Levels touched: none');
+
+    const s = createTestHarness();
+    seedBase(s);
+    s.store.demoOrders.set('ord-entry-base', demoOrderRow('ord-entry-base', 'entry', 'filled', 0.9715));
+    await s.notifier.tick(T + 10_000);
+    closeBasePosition(s);
+    s.store.demoOrders.set('ord-exit-base', demoOrderRow('ord-exit-base', 'exit', 'skipped', 0.9789));
+    await s.notifier.tick(EXIT_T + 2_000);
+    expect(s.store.signals.get('pos-base')!.finished).toBe(true);
+    expect(s.store.signals.get('pos-base')!.demo.exitAvg).toBeNull();
+
+    const w = createTestHarness();
+    seedBase(w);
+    await w.notifier.tick(T + 10_000);
+    closeBasePosition(w);
+    w.store.closeSignal = async () => false;
+    await w.notifier.tick(EXIT_T + 10_000);
+    expect(w.store.posts.get('pos-base:close')).toBeUndefined();
+    expect(w.store.signals.get('pos-base')!.finished).toBe(false);
+  });
+
+  it('64. The age that ends a post counts from its creation, not from a later retry time. A reply carries no delay line.', async () => {
+    const h = createTestHarness();
+    seedBase(h);
+    const sender = h.deps.sender as FakeSender;
+    sender.sendMessageResponses.push(new TelegramApiError('Too Many Requests', 429, 429, 17));
+    await h.notifier.tick(T + 10_000);
+    expect(h.store.posts.get('pos-base:signal')!.notBefore).toBe(T + 10_000 + 18_000);
+    h.store.state.muted = true;
+    await h.notifier.tick(T + 60_000);
+    h.store.state.muted = false;
+    await h.notifier.tick(T + 10_000 + SIGNAL_CONFIG_DEFAULTS.skipAfterMs + 5_000);
+    expect(h.store.posts.get('pos-base:signal')!.status).toBe('skipped_old');
+    expect(sender.sendCalls.length).toBe(1);
+
+    const r = createTestHarness();
+    seedBase(r);
+    const rSender = r.deps.sender as FakeSender;
+    r.store.state.muted = true;
+    await r.notifier.tick(T + 10_000);
+    r.oneMinuteBars.push(tp1Bar(0));
+    await r.notifier.tick(T + 130_000);
+    const touchKey = `pos-base:touch:${FIRST_MINUTE + 60_000}`;
+    expect(r.store.posts.get(touchKey)!.status).toBe('pending');
+    r.store.state.muted = false;
+    await r.notifier.tick(T + 130_000 + 600_000);
+    await r.notifier.tick(T + 130_000 + 600_000 + SIGNAL_CONFIG_DEFAULTS.sendGapMs);
+    expect(rSender.sendCalls.length).toBe(2);
+    expect(rSender.sendCalls[0].text.endsWith(delayedLine(12))).toBe(true);
+    expect(rSender.sendCalls[1].text).toBe(r.store.posts.get(touchKey)!.text);
   });
 
   it('27. No log call of the whole test file has a key named token, chatId or text, and no value containing the string bot1234 (assert in an afterEach).', () => {
