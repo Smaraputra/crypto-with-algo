@@ -23,14 +23,15 @@ export const READ_COMMANDS = [
   'audit',
   'changes',
   'evaluate',
+  'demo',
 ] as const;
 
 /**
- * The controls an HTTP caller may send. `unkill` is absent on purpose (owner decision 2026-11-16):
- * undoing a kill needs a shell on the server (the CLI), so a holder of the API secret can stop the
- * engine but cannot start it again. Over HTTP the name answers 404 like any unknown command.
+ * The controls an HTTP caller may send. `unkill` and `demo-unhalt` are absent on purpose (owner decision 2026-11-16):
+ * undoing a kill or halt needs a shell on the server (the CLI), so a holder of the API secret can stop the
+ * engine or follower but cannot start them again. Over HTTP the names answer 404 like any unknown command.
  */
-export const CONTROL_COMMAND_NAMES = ['pause', 'resume', 'kill', 'flatten'] as const;
+export const CONTROL_COMMAND_NAMES = ['pause', 'resume', 'kill', 'flatten', 'demo-halt'] as const;
 
 export type TraderHttpMethod = 'GET' | 'POST';
 
@@ -77,6 +78,8 @@ const ALLOWED_PARAMS: Record<string, ReadonlySet<string>> = {
   resume: new Set([]),
   kill: new Set([]),
   flatten: new Set([]),
+  demo: new Set(['from', 'to', 'limit']),
+  'demo-halt': new Set([]),
 };
 
 const REQUIRED_PARAMS: Record<string, readonly string[]> = {
@@ -371,10 +374,18 @@ export function parseApiCommand(
       return { name: 'changes' };
     case 'evaluate':
       return { name: 'evaluate', symbol: parsedSymbol! };
+    case 'demo':
+      return {
+        name: 'demo',
+        ...(parsedFromMs !== undefined && { fromMs: parsedFromMs }),
+        ...(parsedToMs !== undefined && { toMs: parsedToMs }),
+        ...(parsedLimit !== undefined && { limit: parsedLimit }),
+      };
     case 'pause':
     case 'resume':
     case 'kill':
     case 'flatten':
+    case 'demo-halt':
       return { name };
     default:
       throw new ApiCommandError(404, 'Unknown command');

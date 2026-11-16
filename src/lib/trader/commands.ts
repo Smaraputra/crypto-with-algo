@@ -1,6 +1,14 @@
 import { fetchDepth } from '@/lib/binance-futures';
 import { intervalToMs } from '@/lib/intervals';
 import type { ParsedCli, TraderCommand } from '@/lib/trader/cli-core';
+import {
+  getDemoState,
+  haltDemo,
+  listDemoOrders,
+  sumDemoPositions,
+  unhaltDemo,
+} from '@/lib/trader/demo/store';
+import { summariseDemo } from '@/lib/trader/demo/plan';
 import { viewBook, type MarkQuote } from '@/lib/trader/engine-account';
 import { scorePerpBars } from '@/lib/trader/perp-score';
 import { explainOrder, getPerformance, getStatus } from '@/lib/trader/queries';
@@ -40,10 +48,18 @@ function extractCommandArgs(command: TraderCommand): Record<string, unknown> {
   return args;
 }
 
-const CONTROL_COMMANDS = new Set(['pause', 'resume', 'kill', 'unkill', 'flatten']);
+const CONTROL_COMMANDS = new Set([
+  'pause',
+  'resume',
+  'kill',
+  'unkill',
+  'flatten',
+  'demo-halt',
+  'demo-unhalt',
+]);
 
 /** Commands only the CLI may run. The HTTP parser never produces them; this is the second wall. */
-const CLI_ONLY_COMMANDS: ReadonlySet<string> = new Set(['unkill']);
+const CLI_ONLY_COMMANDS: ReadonlySet<string> = new Set(['unkill', 'demo-unhalt']);
 
 /** Thrown before any read or write when an HTTP caller reaches a command that is CLI only. */
 export class CliOnlyCommandError extends Error {
@@ -283,6 +299,41 @@ export async function runTraderCommand(
       });
       break;
     }
+    case 'demo': {
+      const toMs = command.toMs ?? now + 1;
+      const fromMs = command.fromMs ?? toMs - 7 * 86_400_000;
+      const [state, positions, windowRows] = await Promise.all([
+        getDemoState(),
+        sumDemoPositions(),
+        listDemoOrders({ fromMs, toMs, limit: 1000 }),
+      ]);
+      result = {
+        state,
+        positions,
+        fromMs,
+        toMs,
+        summary: summariseDemo(windowRows),
+        /** True when the summary read its full 1000 rows, so the window may hold more. */
+        truncated: windowRows.length === 1000,
+        rows: windowRows.slice(0, command.limit ?? 50),
+        note: 'venue fills are on the DEMO venue, whose order book is not the live one',
+      };
+      break;
+    }
+    // The two demo controls send NO index command, on purpose. A halt must not depend on anything
+    // else succeeding: an index build fails when the state collection already holds two rows, and
+    // the halt behind it would never happen. The store is safe without the index (haltDemo never
+    // inserts a second row, getDemoState is halted when any row is, unhaltDemo clears every row),
+    // and the follower's service builds the indexes when it starts.
+    case 'demo-halt': {
+      const changed = await haltDemo({ reason: 'operator', now });
+      result = { changed, state: await getDemoState() };
+      break;
+    }
+    case 'demo-unhalt': {
+      result = await unhaltDemo({ caller: parsed.caller, now });
+      break;
+    }
   }
 
   const commandBook = 'book' in command && command.book ? command.book : null;
@@ -304,7 +355,7 @@ export async function runTraderCommand(
   if (CONTROL_COMMANDS.has(command.name)) {
     await appendAudit({
       t: now,
-      kind: command.name,
+      kind: command.name.replace(/-/g, '_'),
       caller: parsed.caller,
       engineVersion: ENGINE_VERSION,
       book: null,
