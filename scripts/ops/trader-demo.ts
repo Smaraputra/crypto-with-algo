@@ -270,7 +270,9 @@ export async function main(): Promise<number> {
   log('starting', { enabled: env.enabled, hasKeys: env.hasKeys, tickMs: env.tickMs });
 
   // Stop signals are handled from here on, also while the start is still waiting for the venue.
-  let stopping = false;
+  // An object, not a bare variable: the flag is set by the signal handler, and a loop that tests it
+  // must be seen to test something that can change.
+  const stop = { requested: false };
   let sleepResolve: (() => void) | null = null;
   let sleepTimer: NodeJS.Timeout | null = null;
   let signalStop: () => void = () => {};
@@ -279,7 +281,7 @@ export async function main(): Promise<number> {
   });
 
   const sleepInterruptible = (ms: number): Promise<void> => {
-    if (stopping) return Promise.resolve();
+    if (stop.requested) return Promise.resolve();
     return new Promise<void>((res) => {
       sleepResolve = res;
       sleepTimer = setTimeout(() => {
@@ -303,8 +305,8 @@ export async function main(): Promise<number> {
   };
 
   const onSignal = () => {
-    if (stopping) return;
-    stopping = true;
+    if (stop.requested) return;
+    stop.requested = true;
     log('stopping');
     wakeSleep();
     signalStop();
@@ -343,7 +345,7 @@ export async function main(): Promise<number> {
     // in a loop) and keeps its heartbeat, so the health route reads "running as configured". It
     // touches no venue.
     log('no-keys');
-    while (!stopping) {
+    while (!stop.requested) {
       try {
         await demoStore.demoHeartbeat({ instanceId, now: Date.now(), enabled: false });
       } catch (hbErr) {
@@ -357,7 +359,7 @@ export async function main(): Promise<number> {
 
   // Step 5: venueFilters, retry first read every 30 s on failure
   let currentFilters: ReadonlyMap<string, DemoVenueFilter> | null = null;
-  while (!stopping) {
+  while (!stop.requested) {
     try {
       currentFilters = await client.venueFilters();
       break;
@@ -368,7 +370,7 @@ export async function main(): Promise<number> {
     }
   }
 
-  if (stopping || !currentFilters) {
+  if (stop.requested || !currentFilters) {
     await mongoose.disconnect().catch(() => {});
     return 0;
   }
@@ -386,24 +388,24 @@ export async function main(): Promise<number> {
 
   // Step 6: Preflight until it passes. No heartbeat is written while it fails: a follower that
   // cannot pass its account check is not running, and the health route must show that.
-  while (!stopping) {
+  while (!stop.requested) {
     const preflightRes = await runPreflight(client, {
       enabled: wiring.preflightEnabled,
       symbols: SIGNAL_SYMBOLS,
       log,
-      shouldStop: () => stopping,
+      shouldStop: () => stop.requested,
     });
     if (preflightRes.ok) {
       break;
     }
-    if (stopping) {
+    if (stop.requested) {
       break;
     }
     log('preflight-failed', { reason: preflightRes.reason, detail: preflightRes.detail.slice(0, 300) });
     await sleepInterruptible(30_000);
   }
 
-  if (stopping) {
+  if (stop.requested) {
     if (filterRefreshTimer) clearInterval(filterRefreshTimer);
     await mongoose.disconnect().catch(() => {});
     return 0;
@@ -437,7 +439,7 @@ export async function main(): Promise<number> {
   const lastErrorLogByMsg = new Map<string, number>();
 
   const loopTimer = setInterval(() => {
-    if (stopping || running) return;
+    if (stop.requested || running) return;
     running = true;
     const p = (async () => {
       try {
