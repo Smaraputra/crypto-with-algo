@@ -309,6 +309,39 @@ describe('format', () => {
       'A target and a stop were touched inside one minute bar. Their order is not known, the stop is counted first.\n' +
       'Overlay levels. The paper trade has no target and no stop and is still open.';
     expect(bothAmbiguous).toBe(expectedBoth);
+
+    // Two levels touched in different minutes and reported in one message: each line has its own time.
+    const twoTimes = recordOutput(
+      formatTouchMessage({
+        signal,
+        newlyTouched: ['tp1', 'tp2'],
+        touches: {
+          tp1T: Date.UTC(2026, 10, 17, 19, 14),
+          tp2T: Date.UTC(2026, 10, 17, 20, 3),
+          sl1T: null,
+          sl2T: null,
+          ambiguous: [],
+        },
+        at: Date.UTC(2026, 10, 17, 19, 14),
+      })
+    );
+    expect(twoTimes).toBe(
+      'XRP/USDT Long, entry 0.9712\n' +
+        'TP1 touched: 0.9906 (+2.00%) at 2026-11-17 19:14 UTC\n' +
+        'TP2 touched: 1.0100 (+4.00%) at 2026-11-17 20:03 UTC\n' +
+        'Overlay level. The paper trade has no target and is still open.'
+    );
+
+    // A level whose own time is missing falls back to `at`.
+    const fallback = recordOutput(
+      formatTouchMessage({
+        signal,
+        newlyTouched: ['tp1'],
+        touches: { tp1T: null, tp2T: null, sl1T: null, sl2T: null, ambiguous: [] },
+        at: Date.UTC(2026, 10, 17, 21, 30),
+      })
+    );
+    expect(fallback).toContain('TP1 touched: 0.9906 (+2.00%) at 2026-11-17 21:30 UTC');
   });
 
   it('24b. formatTouchMessage for a short: the heading reads Short and a stop sits above the entry.', () => {

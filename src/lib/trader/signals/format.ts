@@ -147,7 +147,7 @@ export function formatTouchMessage(input: {
   signal: Pick<TraderSignalRecord, 'symbol' | 'side' | 'entryPrice' | 'levels'>;
   newlyTouched: readonly SignalLevelKey[];
   touches: SignalTouches;
-  /** Close time of the bar that touched. */
+  /** Close time of the bar that touched. Used for a level whose own time is missing from `touches`. */
   at: number;
 }): string {
   const { signal, newlyTouched, touches, at } = input;
@@ -178,7 +178,11 @@ export function formatTouchMessage(input: {
         price = signal.levels.sl2;
         pct = `-${(signal.levels.sl2Pct * 100).toFixed(2)}%`;
       }
-      lines.push(`${upper} touched: ${formatSignalPrice(signal.symbol, price)} (${pct}) at ${formatUtc(at)}`);
+      // Each level carries its own time: one message can report levels touched in different minutes.
+      const ownTime = touches[`${key}T`];
+      lines.push(
+        `${upper} touched: ${formatSignalPrice(signal.symbol, price)} (${pct}) at ${formatUtc(ownTime ?? at)}`
+      );
     }
   }
 
