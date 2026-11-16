@@ -6,6 +6,7 @@ import { DERIVED_JOBS, HEARTBEAT_JOBS, SERVICE_JOBS } from '@/lib/cron-jobs';
 import { classifyJob, isAllHealthy, summarize, type JobHealth, type JobState } from '@/lib/cron-health';
 import { JobHeartbeat, type IJobHeartbeat } from '@/lib/models/job-heartbeat';
 import { getEngineState } from '@/lib/trader/store';
+import { getDemoState } from '@/lib/trader/demo/store';
 
 export const dynamic = 'force-dynamic';
 
@@ -108,6 +109,33 @@ async function derivedState(job: string): Promise<JobState | null> {
     } catch (error) {
       console.error(
         'cron health: trader engine state unreadable:',
+        error instanceof Error ? error.message : 'Unknown error'
+      );
+      return null;
+    }
+  }
+
+  if (job === 'trader-demo') {
+    try {
+      const state = await getDemoState();
+      if (state.heartbeatAt == null) {
+        return null;
+      }
+      // A halted follower with a fresh heartbeat reads healthy: the halt is reported by the demo command, not by the health route.
+      return {
+        lastRunAt: new Date(state.heartbeatAt),
+        lastSuccessAt: new Date(state.heartbeatAt),
+        lastStatus: 'success',
+        consecutiveFailures: 0,
+        lastResult: {
+          instanceId: state.instanceId,
+          enabled: state.enabled,
+          halted: state.halted,
+        },
+      };
+    } catch (error) {
+      console.error(
+        'cron health: trader demo state unreadable:',
         error instanceof Error ? error.message : 'Unknown error'
       );
       return null;
