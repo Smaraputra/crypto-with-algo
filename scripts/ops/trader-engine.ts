@@ -381,8 +381,20 @@ export async function main(): Promise<number> {
     let filterRefreshTimer: NodeJS.Timeout | null = null;
     let dbConnected = false;
     let signalled = false;
+    let stopping = false;
+    let cleanupPromise: Promise<void> | null = null;
 
-    async function cleanup(): Promise<void> {
+    // One cleanup per process: a second caller (a signal during a lost-lease shutdown, or the
+    // reverse) waits for the first instead of disconnecting underneath it.
+    function cleanup(): Promise<void> {
+      stopping = true;
+      if (!cleanupPromise) {
+        cleanupPromise = runCleanup();
+      }
+      return cleanupPromise;
+    }
+
+    async function runCleanup(): Promise<void> {
       const loop = loopRef;
       const engine = engineRef;
       loopRef = null;
@@ -504,13 +516,14 @@ export async function main(): Promise<number> {
         const started = await startWithLease(engine, {
           now: Date.now,
           sleep: (ms) => new Promise<void>((res) => setTimeout(res, ms)),
-          isStopping: () => signalled,
+          isStopping: () => stopping,
           log,
           retryMs: 15_000,
           logEveryMs: 60_000,
         });
 
-        if (!started) {
+        // A stop that began while start was in flight has already given the lease back.
+        if (!started || stopping) {
           return;
         }
 

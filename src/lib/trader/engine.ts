@@ -149,6 +149,7 @@ export class TraderEngine {
   private leaseHeld = false;
   private leaseLost = false;
   private attemptedHeartbeatAt: number | null = null;
+  private startPromise: Promise<void> | null = null;
   private readonly accounts = new Map<TraderBook, TraderAccountRecord>();
   private readonly lastQuoteT = new Map<string, number>();
   private readonly lastAccountPersistAt = new Map<TraderBook, number>();
@@ -277,6 +278,20 @@ export class TraderEngine {
   }
 
   async start(now: number): Promise<void> {
+    // Kept so idle() can wait for it: a stop that arrives while start is still writing must not give
+    // the lease back underneath it.
+    const run = this.runStart(now);
+    this.startPromise = run;
+    try {
+      await run;
+    } finally {
+      if (this.startPromise === run) {
+        this.startPromise = null;
+      }
+    }
+  }
+
+  private async runStart(now: number): Promise<void> {
     if (!Number.isFinite(now)) {
       throw new RangeError('now must be a finite number');
     }
@@ -1177,8 +1192,12 @@ export class TraderEngine {
     });
   }
 
+  /** Settles once a start in flight and the background scoring and funding passes have settled. Never rejects. */
   async idle(): Promise<void> {
     const promises: Array<Promise<unknown>> = [];
+    if (this.startPromise) {
+      promises.push(this.startPromise.catch(() => {}));
+    }
     if (this.scoringPromise) {
       promises.push(this.scoringPromise.catch(() => {}));
     }

@@ -2923,6 +2923,101 @@ describe('TraderEngine', () => {
       expect(releaseAfterHeld).toBe(false);
       expect(setup2.store.callHistory.some((c) => c.method === 'releaseEngineLease')).toBe(false);
     });
+
+    it('9. idle() waits for a start in flight, so a release during shutdown comes after every write of start', async () => {
+      const setup = makeTestSetup();
+      const engine = new TraderEngine(setup.config, setup.deps);
+      let openGate: () => void = () => {};
+      const gate = new Promise<void>((resolve) => {
+        openGate = resolve;
+      });
+      const realInitAccount = setup.store.initAccount.bind(setup.store);
+      setup.store.initAccount = async (rec) => {
+        await gate;
+        return realInitAccount(rec);
+      };
+
+      const starting = engine.start(T);
+      // Let start get past the acquire and block inside initAccount.
+      for (let i = 0; i < 20; i++) await Promise.resolve();
+      expect(setup.store.state.leaseOwner).toBe(setup.deps.instanceId);
+
+      let idleSettled = false;
+      const idling = engine.idle().then(() => {
+        idleSettled = true;
+      });
+      for (let i = 0; i < 20; i++) await Promise.resolve();
+      expect(idleSettled).toBe(false);
+
+      openGate();
+      await starting;
+      await idling;
+      expect(idleSettled).toBe(true);
+
+      expect(await engine.release()).toBe(true);
+      const methods = setup.store.callHistory.map((c) => c.method);
+      const lastStartWrite = Math.max(methods.lastIndexOf('renewEngineLease'), methods.lastIndexOf('appendAudit'));
+      expect(methods.indexOf('releaseEngineLease')).toBeGreaterThan(lastStartWrite);
+      expect(setup.store.state.leaseOwner).toBeNull();
+    });
+
+    it('10. idle() settles when the start in flight fails, and when no start was ever called', async () => {
+      const setup = makeTestSetup();
+      const engine = new TraderEngine(setup.config, setup.deps);
+      await expect(engine.idle()).resolves.toBeUndefined();
+
+      setup.store.initAccount = async () => {
+        throw new Error('initAccount exploded');
+      };
+      const starting = engine.start(T);
+      const idling = engine.idle();
+      await expect(starting).rejects.toThrow('initAccount exploded');
+      await expect(idling).resolves.toBeUndefined();
+    });
+
+    it('11. A clean stop while an adoption is pending leaves the row alone (release answers false)', async () => {
+      const setup = makeTestSetup();
+      const engine = new TraderEngine(setup.config, setup.deps);
+      await engine.start(T);
+      const realRenew = setup.store.renewEngineLease.bind(setup.store);
+      setup.store.renewEngineLease = async (args) => {
+        await realRenew(args);
+        throw new Error('connection reset');
+      };
+      const dueAt = T + setup.config.heartbeatEveryMs;
+      await expect(engine.tick(dueAt)).rejects.toThrow('connection reset');
+      expect(setup.store.state.heartbeatAt).toBe(dueAt);
+
+      setup.store.callHistory = [];
+      expect(await engine.release()).toBe(false);
+      const call = setup.store.callHistory.find((c) => c.method === 'releaseEngineLease');
+      expect(call?.args).toEqual({ owner: setup.deps.instanceId, heartbeatAt: T });
+      expect(setup.store.state.leaseOwner).toBe(setup.deps.instanceId);
+      expect(setup.store.state.heartbeatAt).toBe(dueAt);
+    });
+
+    it('12. The adopting tick does not renew again', async () => {
+      const setup = makeTestSetup();
+      const engine = new TraderEngine(setup.config, setup.deps);
+      await engine.start(T);
+      const realRenew = setup.store.renewEngineLease.bind(setup.store);
+      let failOnce = true;
+      setup.store.renewEngineLease = async (args) => {
+        const answer = await realRenew(args);
+        if (failOnce) {
+          failOnce = false;
+          throw new Error('connection reset');
+        }
+        return answer;
+      };
+      const dueAt = T + setup.config.heartbeatEveryMs;
+      await expect(engine.tick(dueAt)).rejects.toThrow('connection reset');
+
+      setup.store.callHistory = [];
+      await engine.tick(dueAt + 1_000);
+      expect(setup.store.callHistory.some((c) => c.method === 'renewEngineLease')).toBe(false);
+      expect(setup.store.state.heartbeatAt).toBe(dueAt);
+    });
   });
 
   it('Source check: engine.ts contains buildOperatorFlatten( exactly once', () => {
