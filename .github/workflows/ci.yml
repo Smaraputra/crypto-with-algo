@@ -40,7 +40,11 @@ jobs:
           node-version: 20
           cache: npm
       - run: npm ci --legacy-peer-deps
+      # The type check of the production build ran out of heap here too on 2026-11-17 (Node's
+      # default limit), as it did in the e2e job earlier that day.
       - run: npm run build
+        env:
+          NODE_OPTIONS: --max-old-space-size=4096
 
   e2e:
     # ubuntu-latest moved to 26.04, where Playwright 1.58.2 cannot install Chromium; pinned until Playwright supports it.
@@ -66,7 +70,7 @@ jobs:
       - run: npm ci --legacy-peer-deps
       - run: npx playwright install --with-deps chromium
       # The production build ran out of heap in this job twice on 2026-11-17 (Node's default limit,
-      # beside the MongoDB service), while the same build passed in the build job.
+      # beside the MongoDB service).
       - run: npm run build
         env:
           NODE_OPTIONS: --max-old-space-size=4096
