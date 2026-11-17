@@ -37,6 +37,12 @@ export interface TailCutoffs {
   toBarT: number;
 }
 
+/**
+ * The cutoffs of the bar that opens at barT, from the readings of the lookbackBars bars before it.
+ * The window is a span of TIME. On a complete grid that is the lock's index window. A bar with no
+ * stored reading is a missing reading in its slot, as a NaN is in the lock's series: it is not
+ * counted, and the window never reaches further back to make up for it.
+ */
 export function tailCutoffs(
   history: ReadonlyArray<{ barT: number; value: number }>,
   q: { barT: number; barMs: number } & TailParams

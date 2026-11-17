@@ -46,6 +46,7 @@ import {
 } from '@/lib/trader/engine';
 import { readSpotScores, scorePerpBars } from '@/lib/trader/perp-score';
 import * as store from '@/lib/trader/store';
+import { ensureReadingIndexes, getReading, insertReading } from '@/lib/trader/readings-store';
 import { ensureTraderIndexes } from '@/lib/trader/store';
 
 export interface TraderEnv {
@@ -446,6 +447,16 @@ export async function main(): Promise<number> {
         await connectDB();
         dbConnected = true;
         await ensureTraderIndexes();
+        // The readings history is not needed to trade. Its unique index is what makes a reading
+        // write-once, so when the index cannot be built (duplicate rows from a write made without
+        // it) the engine trades as before and appends no reading until an operator has repaired it.
+        let appendReadings = true;
+        try {
+          await ensureReadingIndexes();
+        } catch (err) {
+          appendReadings = false;
+          log('reading-indexes-failed', { error: errorMessage(err) });
+        }
 
         let currentFilters: ReadonlyMap<string, ParsedVenueFilter> = parseVenueFilters(
           await fetchPerpExchangeInfo()
@@ -461,7 +472,7 @@ export async function main(): Promise<number> {
         }, FILTER_REFRESH_MS);
         filterRefreshTimer.unref?.();
 
-        const config = traderEngineConfig();
+        const config: EngineConfig = { ...traderEngineConfig(), appendReadings };
         const feed = new BinanceFeed({
           markets: traderMarkets(config.symbols),
           baseUrl: env.binanceWsUrl,
@@ -478,7 +489,7 @@ export async function main(): Promise<number> {
         let streamAliveAt: number | null = null;
 
         const deps: EngineDeps = {
-          store,
+          store: { ...store, insertReading, getReading },
           broker: new PaperBroker(TRADER_BROKER_CONFIG),
           quote: (symbol) =>
             toMarkQuote(

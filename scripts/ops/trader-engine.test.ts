@@ -159,6 +159,8 @@ describe('traderEngineConfig and TRADER_BROKER_CONFIG', () => {
         insertScore: vi.fn(),
         getScore: vi.fn(),
         setScoreSpot: vi.fn(),
+        insertReading: vi.fn(),
+        getReading: vi.fn(),
         insertOrder: vi.fn(),
         insertFill: vi.fn(),
         patchPosition: vi.fn(),

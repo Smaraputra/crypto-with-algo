@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import mongoose from 'mongoose';
 import { MongoMemoryServer } from 'mongodb-memory-server';
 import { TraderReading } from '@/lib/models/trader-reading';
@@ -390,5 +390,48 @@ describe('readings-store', () => {
     expect(rawDoc).not.toBeNull();
     expect('secret' in (rawDoc as object)).toBe(false);
     expect((rawDoc as Record<string, unknown>).secret).toBeUndefined();
+  });
+
+  it('13. An insert error that is not a duplicate is thrown, not read as "exists".', async () => {
+    const spy = vi.spyOn(TraderReading, 'create').mockRejectedValueOnce(new Error('boom') as never);
+    await expect(insertReading(reading())).rejects.toThrow('boom');
+    spy.mockRestore();
+    expect(await TraderReading.countDocuments()).toBe(0);
+  });
+
+  it('14. getReading reads by the whole key: the row of another interval is returned for that interval only.', async () => {
+    await insertReading(reading({ interval: '4h', value: 1 }));
+    await insertReading(reading({ interval: '1h', value: 2 }));
+    const key = { symbol: 'XRPUSDT', kind: 'trend' as const, scorerVersion: 8, barT: BAR * 10 };
+    expect((await getReading({ ...key, interval: '1h' }))?.value).toBe(2);
+    expect((await getReading({ ...key, interval: '4h' }))?.value).toBe(1);
+  });
+
+  it('15. A window is oldest first whatever the order of the writes.', async () => {
+    for (const i of [7, 3, 9, 1, 5]) {
+      await insertReading(reading({ barT: BAR * i, value: i }));
+    }
+    const rows = await listReadingWindow({
+      symbol: 'XRPUSDT',
+      interval: '4h',
+      kind: 'trend',
+      scorerVersion: 8,
+      fromBarT: BAR,
+      toBarT: BAR * 9,
+    });
+    expect(rows.map((r) => r.barT)).toEqual([1, 3, 5, 7, 9].map((i) => BAR * i));
+  });
+
+  it('16. Write-once rests on the unique index: without it a second insert of one key succeeds, and the index can then not be built. (Every writer builds the index first and stops when that fails.)', async () => {
+    await TraderReading.collection.dropIndexes();
+    expect(await insertReading(reading({ value: 1 }))).toBe(true);
+    expect(await insertReading(reading({ value: 2 }))).toBe(true);
+    expect(await TraderReading.countDocuments()).toBe(2);
+    await expect(ensureReadingIndexes()).rejects.toThrow();
+    // Cleared again, the index builds.
+    await TraderReading.deleteMany({});
+    await ensureReadingIndexes();
+    expect(await insertReading(reading({ value: 1 }))).toBe(true);
+    expect(await insertReading(reading({ value: 2 }))).toBe(false);
   });
 });

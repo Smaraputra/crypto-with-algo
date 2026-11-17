@@ -18,6 +18,7 @@ import { DEFAULT_TEMPLATE_WEIGHTS } from '@/lib/models/signal-template';
 export const TREND_READING_MISSES = [
   'bar_missing',
   'insufficient_candles',
+  'unordered_bars',
   'score_error',
   'not_finite',
 ] as const;
@@ -47,8 +48,11 @@ export function trendOfComponents(
 
 /**
  * The v8 trend category score of the bar that opened at barT, from closed perpetual bars.
- * `bars`: oldest first. The caller passes only bars that are closed, or passes a barT whose bar is
- * closed (every bar with timestamp <= barT is then closed too). Bars after barT are ignored.
+ * `bars`: oldest first, one per timestamp. The caller passes only bars that are closed, or passes a
+ * barT whose bar is closed (every bar with timestamp <= barT is then closed too): this function does
+ * not know the time. Bars after barT are ignored. One answer of the venue is ascending and unique,
+ * pages put together by a caller may not be, so a window that is not strictly ascending is refused
+ * (a repeated or swapped bar would give a reading that looks valid and is not the engine's).
  */
 export function trendReadingAt(
   bars: readonly OHLCV[],
@@ -85,6 +89,17 @@ export function trendReadingAt(
       reason: 'insufficient_candles',
       detail: `Insufficient candles: ${window.length} < ${want}`,
     };
+  }
+
+  for (let i = 1; i < window.length; i++) {
+    if (!(window[i].timestamp > window[i - 1].timestamp)) {
+      return {
+        ok: false,
+        barT,
+        reason: 'unordered_bars',
+        detail: `Bars are not strictly ascending at ${window[i].timestamp}`,
+      };
+    }
   }
 
   const scorer = deps?.scoreBar ?? scoreBar;

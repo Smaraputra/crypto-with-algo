@@ -1,4 +1,5 @@
 import { intervalToMs } from '@/lib/intervals';
+import { SCORER_CONFIG_VERSION } from '@/lib/signals/config-version';
 import type { ParsedVenueFilter } from '@/lib/venue-filters';
 import {
   type BookView,
@@ -27,17 +28,23 @@ import {
   type RuleOpenPosition,
   type RuleScore,
 } from './rules';
+import { trendOfComponents } from './trend-readings';
 import type {
   OrderStatus,
   PositionStatus,
+  ReadingKind,
   TraderAccountRecord,
   TraderBook,
   TraderEngineState,
   TraderOrderRecord,
   TraderPositionRecord,
+  TraderReadingRecord,
   TraderScoreRecord,
   TraderStatePatch,
 } from './types';
+
+/** A stored reading and a newly computed one for the same bar may differ by this much before it is reported. */
+export const READING_TOLERANCE = 1e-6;
 
 /** Another engine holds the lease. Thrown by start() before anything is written. */
 export class EngineLeaseHeldError extends Error {}
@@ -69,6 +76,8 @@ export interface EngineConfig {
   leaseStaleMs: number;
   /** Closed positions stay in the funding pass this long after their exit. */
   lateFundingWindowMs: number;
+  /** False: no reading is appended to the readings history (its index could not be built). Default true. */
+  appendReadings?: boolean;
   /** The day fields of an account are written at most this often, except on a new day. */
   accountPersistEveryMs: number;
   /** Stop asking for the production score of a bar this long after its close. */
@@ -94,6 +103,15 @@ export interface EngineStore extends ExecStore, FundingStore {
   insertScore(rec: TraderScoreRecord): Promise<boolean>;
   getScore(key: { symbol: string; interval: string; barT: number; engineVersion: number }): Promise<TraderScoreRecord | null>;
   setScoreSpot(key: { symbol: string; interval: string; barT: number; engineVersion: number }, spotScore: number): Promise<boolean>;
+  /** Writes one reading. False when a reading of that bar exists (it is never overwritten). */
+  insertReading(rec: TraderReadingRecord): Promise<boolean>;
+  getReading(key: {
+    symbol: string;
+    interval: string;
+    kind: ReadingKind;
+    scorerVersion: number;
+    barT: number;
+  }): Promise<TraderReadingRecord | null>;
 }
 
 export interface EngineDeps {
@@ -881,6 +899,22 @@ export class TraderEngine {
       // of this bar already exists (a restart, a second pass), its score is used, so a decision can
       // always be explained from the stored row. A score that is not a finite number is no score.
       const ruleScoreBySymbol = new Map<string, number | null>();
+      // The trend reading of each coin's STORED score row, for the readings history (step 8c2).
+      const trendBySymbol = new Map<string, { value: number; candles: number }>();
+      const keepTrend = (
+        symbol: string,
+        row: { components: ReadonlyArray<{ category: string; score: number }>; inputs: { candles: number } }
+      ): void => {
+        // Never throws: it runs inside the block that decides a coin's rule score.
+        try {
+          const value = trendOfComponents(row.components);
+          if (value !== null && Number.isInteger(row.inputs.candles) && row.inputs.candles >= 1) {
+            trendBySymbol.set(symbol, { value, candles: row.inputs.candles });
+          }
+        } catch {
+          // no reading for this coin
+        }
+      };
       for (const outcome of outcomes) {
         if (outcome.status !== 'scored' || !Number.isFinite(outcome.score)) {
           ruleScoreBySymbol.set(outcome.symbol, null);
@@ -905,9 +939,13 @@ export class TraderEngine {
           });
           if (inserted) {
             ruleScoreBySymbol.set(outcome.symbol, outcome.score);
+            keepTrend(outcome.symbol, outcome);
           } else {
             const stored = await this.deps.store.getScore(key);
             ruleScoreBySymbol.set(outcome.symbol, stored ? stored.score : null);
+            if (stored) {
+              keepTrend(outcome.symbol, stored);
+            }
           }
         } catch (err) {
           // No stored row, no decision from this coin.
@@ -1038,6 +1076,62 @@ export class TraderEngine {
           } catch (err) {
             this.log('error', { event: 'book_entries_error', book, barT, error: String(err) });
           }
+        }
+      }
+
+      // 8c2. The readings history: one trend reading per coin per bar, taken from the stored score
+      // row. It comes after the entries, so it delays no order, and it is written for every bar that
+      // was scored, also when a kill arrived after the scoring began. (A killed engine scores no bar,
+      // so a kill, like downtime, leaves a gap that the seed script fills.) A reading is never
+      // overwritten: one that exists and differs is reported. A failure here loses one reading and
+      // nothing else.
+      for (const [symbol, trend] of this.config.appendReadings === false ? [] : trendBySymbol) {
+        const readingKey = {
+          symbol,
+          interval: this.config.interval,
+          kind: 'trend' as const,
+          scorerVersion: SCORER_CONFIG_VERSION,
+          barT,
+        };
+        try {
+          const written = await this.deps.store.insertReading({
+            ...readingKey,
+            value: trend.value,
+            source: 'engine',
+            candles: trend.candles,
+            createdAt: now,
+          });
+          if (!written) {
+            const existing = await this.deps.store.getReading(readingKey);
+            if (existing && Math.abs(existing.value - trend.value) > READING_TOLERANCE) {
+              this.log('error', {
+                event: 'reading_mismatch',
+                symbol,
+                barT,
+                stored: existing.value,
+                computed: trend.value,
+                storedSource: existing.source,
+              });
+              await this.deps.store.appendAudit({
+                t: now,
+                kind: 'reading_mismatch',
+                caller: 'engine',
+                engineVersion: this.config.engineVersion,
+                book: null,
+                symbol,
+                detail: {
+                  barT,
+                  kind: readingKey.kind,
+                  scorerVersion: readingKey.scorerVersion,
+                  stored: existing.value,
+                  computed: trend.value,
+                  storedSource: existing.source,
+                },
+              });
+            }
+          }
+        } catch (err) {
+          this.log('error', { event: 'reading_step_failed', symbol, barT, error: String(err) });
         }
       }
 

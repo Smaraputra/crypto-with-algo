@@ -193,7 +193,6 @@ export interface TraderFundingRecord {
   recordedAt: number;
 }
 
-/** One scored bar. The engine scores USDT-M perpetual bars, never spot bars. */
 export const READING_KINDS = ['trend'] as const;
 export type ReadingKind = (typeof READING_KINDS)[number];
 
@@ -222,6 +221,7 @@ export interface TraderReadingRecord {
   createdAt: number;
 }
 
+/** One scored bar. The engine scores USDT-M perpetual bars, never spot bars. */
 export interface TraderScoreRecord {
   symbol: string;
   interval: string;

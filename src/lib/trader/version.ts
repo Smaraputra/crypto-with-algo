@@ -1,4 +1,8 @@
-/** The engine version stamped on every row. Any change of a rule, a cap, a size or the fill model is a new version with a line in ENGINE_CHANGES. */
+/**
+ * The engine version stamped on every row. Any change of a rule, a cap, a size or the fill model is a
+ * new version with a line in ENGINE_CHANGES. A change of SCORER_CONFIG_VERSION changes what every
+ * rule reads, so it is such a change too (score rows carry no scorer version of their own).
+ */
 export const ENGINE_VERSION = 1;
 
 export interface EngineChange {

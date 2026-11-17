@@ -266,4 +266,27 @@ describe('tail', () => {
     expect(tailSignal(15, { upper: null, lower: -10 })).toBe(0);
     expect(tailSignal(15, { upper: 10, lower: null })).toBe(0);
   });
+
+  it('8. A row that is not a finite number still holds its bar: of two rows at one barT the first counts also when it is NaN, so the later finite row is not used.', () => {
+    const q = { barT: 1000, barMs: 10, lookbackBars: 5, minReadings: 1, upperQ: 0.9, lowerQ: 0.1 };
+    const res = tailCutoffs(
+      [
+        { barT: 950, value: Number.NaN },
+        { barT: 950, value: 7 },
+        { barT: 960, value: 3 },
+      ],
+      q
+    );
+    expect(res.used).toBe(1);
+    expect(res.upper).toBe(3);
+    expect(res.lower).toBe(3);
+  });
+
+  it('9. The two quantiles are taken as given, not as mirror images: upperQ 0.75 and lowerQ 0.1 of [1, 2, 3, 4, 5] are 4 and 1 * (1 - 0.4) + 2 * 0.4.', () => {
+    const history = [1, 2, 3, 4, 5].map((value, i) => ({ barT: 950 + i * 10, value }));
+    const res = tailCutoffs(history, { barT: 1000, barMs: 10, lookbackBars: 5, minReadings: 1, upperQ: 0.75, lowerQ: 0.1 });
+    expect(res.used).toBe(5);
+    expect(res.upper).toBe(4);
+    expect(res.lower).toBe(1 * (1 - 0.4) + 2 * 0.4);
+  });
 });

@@ -569,4 +569,42 @@ describe('trend-readings', () => {
     expect(() => trendReadingAt([], BASE_BART + 1, 'XRPUSDT')).toThrow(RangeError);
     expect(() => trendReadingAt([], NaN, 'XRPUSDT')).toThrow(RangeError);
   });
+
+  it('11. Bars that are not strictly ascending are refused: a repeated bar and two swapped bars inside the window each read unordered_bars, and the same bars in order read ok.', () => {
+    const barT = BASE_BART + 519 * BAR_MS;
+    const clean = makeBars(520, 777, barT);
+    expect(trendReadingAt(clean, barT, 'XRPUSDT').ok).toBe(true);
+
+    const repeated = [...clean.slice(0, 270), clean[269], ...clean.slice(270)];
+    expect(trendReadingAt(repeated, barT, 'XRPUSDT')).toMatchObject({ ok: false, reason: 'unordered_bars' });
+
+    const swapped = [...clean];
+    [swapped[300], swapped[301]] = [swapped[301], swapped[300]];
+    expect(trendReadingAt(swapped, barT, 'XRPUSDT')).toMatchObject({ ok: false, reason: 'unordered_bars' });
+
+    // Disorder older than the window does not matter: those bars are not scored.
+    const oldSwap = [...clean];
+    [oldSwap[2], oldSwap[3]] = [oldSwap[3], oldSwap[2]];
+    expect(trendReadingAt(oldSwap, barT, 'XRPUSDT')).toEqual(trendReadingAt(clean, barT, 'XRPUSDT'));
+    expect(TREND_READING_MISSES).toContain('unordered_bars');
+  });
+
+  it('12. A long series after the bar changes nothing: the reading at a bar with 2,000 later bars behind it equals the reading from the bars up to it.', () => {
+    const all = makeBars(2600, 4242, BASE_BART + 2599 * BAR_MS);
+    const barT = all[599].timestamp;
+    const upTo = all.slice(0, 600);
+    const withLater = trendReadingAt(all, barT, 'XRPUSDT');
+    const alone = trendReadingAt(upTo, barT, 'XRPUSDT');
+    expect(withLater.ok).toBe(true);
+    expect(withLater).toEqual(alone);
+  });
+
+  it('13. A scorer that answers without a components list gives not_finite, never a throw.', () => {
+    const barT = BASE_BART + 499 * BAR_MS;
+    const bars = makeBars(500, 31, barT);
+    const res = trendReadingAt(bars, barT, 'XRPUSDT', {
+      scoreBar: () => ({ score: 1 }) as unknown as CompositeSignal,
+    });
+    expect(res).toMatchObject({ ok: false, reason: 'not_finite' });
+  });
 });
