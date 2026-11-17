@@ -18,11 +18,13 @@ import {
   type TraderFundingRecord,
   type TraderOrderRecord,
   type TraderPositionRecord,
+  type TraderReadingRecord,
   type TraderScoreRecord,
   type TraderStatePatch,
 } from './types';
 import type { EngineConfig, EngineDeps, EngineStore } from './engine';
-import { EngineLeaseHeldError, EngineLeaseLostError, TraderEngine } from './engine';
+import { EngineLeaseHeldError, EngineLeaseLostError, READING_TOLERANCE, TraderEngine } from './engine';
+import { SCORER_CONFIG_VERSION } from '@/lib/signals/config-version';
 import type { FundingRow } from './funding';
 import type { PerpScoreOutcome } from './perp-score';
 import type { MarkQuote } from './engine-account';
@@ -35,6 +37,7 @@ class FakeEngineStore implements EngineStore {
   audit: TraderAuditRecord[] = [];
   funding: TraderFundingRecord[] = [];
   scores: TraderScoreRecord[] = [];
+  readings: TraderReadingRecord[] = [];
   accounts = new Map<TraderBook, TraderAccountRecord>();
   patchAccountDayCalls: Array<{ book: TraderBook; patch: Record<string, unknown> }> = [];
   closePositionCalls: Array<{ positionId: string; patch: Record<string, unknown> }> = [];
@@ -319,6 +322,45 @@ class FakeEngineStore implements EngineStore {
       (s) => s.symbol === key.symbol && s.interval === key.interval && s.barT === key.barT && s.engineVersion === key.engineVersion
     );
     return score ? { ...score } : null;
+  }
+
+  async insertReading(rec: TraderReadingRecord): Promise<boolean> {
+    this.checkFailure('insertReading', rec);
+    if (typeof rec.value !== 'number' || !Number.isFinite(rec.value)) {
+      throw new RangeError('value must be a finite number');
+    }
+    const exists = this.readings.some(
+      (r) =>
+        r.symbol === rec.symbol &&
+        r.interval === rec.interval &&
+        r.kind === rec.kind &&
+        r.scorerVersion === rec.scorerVersion &&
+        r.barT === rec.barT
+    );
+    if (exists) {
+      return false;
+    }
+    this.readings.push({ ...rec });
+    return true;
+  }
+
+  async getReading(key: {
+    symbol: string;
+    interval: string;
+    kind: string;
+    scorerVersion: number;
+    barT: number;
+  }): Promise<TraderReadingRecord | null> {
+    this.checkFailure('getReading', key);
+    const found = this.readings.find(
+      (r) =>
+        r.symbol === key.symbol &&
+        r.interval === key.interval &&
+        r.kind === key.kind &&
+        r.scorerVersion === key.scorerVersion &&
+        r.barT === key.barT
+    );
+    return found ? { ...found } : null;
   }
 
   async setScoreSpot(
@@ -3026,5 +3068,326 @@ describe('TraderEngine', () => {
     const matches = source.match(/buildOperatorFlatten\(/g);
     expect(matches).not.toBeNull();
     expect(matches?.length).toBe(1);
+  });
+});
+
+describe('TraderEngine readings history', () => {
+  const T = Date.UTC(2026, 10, 16, 0); // bar close time
+  const barT = T - 14_400_000; // bar open time
+
+  const scored = (
+    symbol: string,
+    score: number,
+    trend: number | null,
+    candles = 500
+  ): PerpScoreOutcome => ({
+    status: 'scored',
+    symbol,
+    interval: '4h',
+    barT,
+    score,
+    tier: 'neutral',
+    confidence: 0.5,
+    components:
+      trend === null
+        ? [{ category: 'momentum', score: 5, weight: 1 }]
+        : [
+            { category: 'trend', score: trend, weight: 0.4 },
+            { category: 'momentum', score: 5, weight: 0.6 },
+          ],
+    inputs: { candles, htfCandles: 500, hasFutures: true, hasSentiment: true, hasHtf: true },
+  });
+
+  const setQuotes = (setup: ReturnType<typeof makeTestSetup>, t: number): void => {
+    setup.quotesMap.set('BTCUSDT', { bid: 100, ask: 100.2, t });
+    setup.quotesMap.set('ETHUSDT', { bid: 50, ask: 50.1, t });
+    setup.quotesMap.set('SOLUSDT', { bid: 20, ask: 20.04, t });
+  };
+
+  /** Starts an engine and runs the two ticks that score and evaluate the bar. */
+  const runBar = async (setup: ReturnType<typeof makeTestSetup>, outcomes: PerpScoreOutcome[]) => {
+    const engine = new TraderEngine(setup.config, setup.deps);
+    await engine.start(T);
+    setup.setScoreOutcomes(outcomes);
+    setQuotes(setup, T + 75_000);
+    await engine.tick(T + 75_000);
+    await engine.idle();
+    setQuotes(setup, T + 76_000);
+    const report = await engine.tick(T + 76_000);
+    return { engine, report };
+  };
+
+  it('writes one trend reading per scored coin, from the stored score row, and none for a coin without one', async () => {
+    const setup = makeTestSetup();
+    await runBar(setup, [
+      scored('BTCUSDT', 10, 41.25),
+      scored('ETHUSDT', 12, null),
+      { status: 'skipped', symbol: 'SOLUSDT', interval: '4h', barT, reason: 'fetch_error', detail: 'x' },
+    ]);
+
+    expect(setup.store.readings).toEqual([
+      {
+        symbol: 'BTCUSDT',
+        interval: '4h',
+        kind: 'trend',
+        scorerVersion: SCORER_CONFIG_VERSION,
+        barT,
+        value: 41.25,
+        source: 'engine',
+        candles: 500,
+        createdAt: T + 76_000,
+      },
+    ]);
+  });
+
+  it('a later tick of the same bar writes nothing more, and with appendReadings false no reading is written at all', async () => {
+    const setup = makeTestSetup();
+    const { engine } = await runBar(setup, [scored('BTCUSDT', 10, 41.25)]);
+    const calls = () => setup.store.callHistory.filter((c) => c.method === 'insertReading').length;
+    expect(calls()).toBe(1);
+    setQuotes(setup, T + 77_000);
+    await engine.tick(T + 77_000);
+    await engine.idle();
+    setQuotes(setup, T + 110_000);
+    await engine.tick(T + 110_000);
+    expect(calls()).toBe(1);
+    expect(setup.store.readings).toHaveLength(1);
+
+    const outcomes = [scored('BTCUSDT', 10, 5), scored('ETHUSDT', -35, -60), scored('SOLUSDT', 40, 70)];
+    const on = makeTestSetup();
+    await runBar(on, outcomes);
+    const off = makeTestSetup();
+    off.config = { ...off.config, appendReadings: false };
+    const offRun = await runBar(off, outcomes);
+    expect(offRun.report.entries).toBe(2);
+    expect(off.store.readings).toEqual([]);
+    expect(off.store.callHistory.some((c) => c.method === 'insertReading')).toBe(false);
+    expect(off.store.orders).toEqual(on.store.orders);
+    expect(off.store.audit).toEqual(on.store.audit);
+  });
+
+  it('a composite that is not a finite number, or a trend that is not, gives no reading', async () => {
+    const setup = makeTestSetup();
+    await runBar(setup, [
+      scored('BTCUSDT', Number.NaN, 30),
+      scored('ETHUSDT', 10, Number.NaN),
+      scored('SOLUSDT', 10, 0),
+    ]);
+    expect(setup.store.readings.map((r) => [r.symbol, r.value])).toEqual([['SOLUSDT', 0]]);
+
+    // A row that does not say how many candles it scored is no reading either.
+    const noCandles = makeTestSetup();
+    await runBar(noCandles, [scored('BTCUSDT', 10, 30, 0), scored('ETHUSDT', 10, 31, 499.5), scored('SOLUSDT', 10, 32, 1)]);
+    expect(noCandles.store.readings.map((r) => [r.symbol, r.value, r.candles])).toEqual([['SOLUSDT', 32, 1]]);
+  });
+
+  it('the reading is the STORED row`s trend when a score row of the bar exists already', async () => {
+    const setup = makeTestSetup();
+    setup.store.scores.push({
+      symbol: 'BTCUSDT',
+      interval: '4h',
+      barT,
+      engineVersion: 1,
+      source: 'perp',
+      score: 10,
+      tier: 'neutral',
+      components: [{ category: 'trend', score: 12, weight: 1 }],
+      inputs: { candles: 499, htfCandles: 1, hasFutures: false, hasSentiment: false, hasHtf: false },
+      spotScore: null,
+      createdAt: T,
+    });
+    await runBar(setup, [scored('BTCUSDT', 10, 99)]);
+    expect(setup.store.readings).toHaveLength(1);
+    expect(setup.store.readings[0]).toMatchObject({ symbol: 'BTCUSDT', value: 12, candles: 499 });
+  });
+
+  it('an existing reading is never overwritten: equal within the tolerance is silent, a different one is audited', async () => {
+    const existing = (value: number): TraderReadingRecord => ({
+      symbol: 'BTCUSDT',
+      interval: '4h',
+      kind: 'trend',
+      scorerVersion: SCORER_CONFIG_VERSION,
+      barT,
+      value,
+      source: 'seed',
+      candles: 500,
+      createdAt: T - 1,
+    });
+
+    const same = makeTestSetup();
+    same.store.readings.push(existing(41.25 + READING_TOLERANCE / 2));
+    await runBar(same, [scored('BTCUSDT', 10, 41.25)]);
+    expect(same.store.readings).toEqual([existing(41.25 + READING_TOLERANCE / 2)]);
+    expect(same.store.audit.filter((a) => a.kind === 'reading_mismatch')).toEqual([]);
+    expect(same.logs.some((l) => l.data.event === 'reading_mismatch')).toBe(false);
+
+    const other = makeTestSetup();
+    other.store.readings.push(existing(40));
+    await runBar(other, [scored('BTCUSDT', 10, 41.25)]);
+    expect(other.store.readings).toEqual([existing(40)]);
+    expect(other.logs.filter((l) => l.data.event === 'reading_mismatch')).toHaveLength(1);
+    expect(other.store.audit.filter((a) => a.kind === 'reading_mismatch')).toEqual([
+      {
+        t: T + 76_000,
+        kind: 'reading_mismatch',
+        caller: 'engine',
+        engineVersion: 1,
+        book: null,
+        symbol: 'BTCUSDT',
+        detail: {
+          barT,
+          kind: 'trend',
+          scorerVersion: SCORER_CONFIG_VERSION,
+          stored: 40,
+          computed: 41.25,
+          storedSource: 'seed',
+        },
+      },
+    ]);
+
+    // A reading of another scorer version is another history: it does not block the write.
+    const version = makeTestSetup();
+    version.store.readings.push({ ...existing(40), scorerVersion: SCORER_CONFIG_VERSION + 1 });
+    await runBar(version, [scored('BTCUSDT', 10, 41.25)]);
+    expect(version.store.readings).toHaveLength(2);
+    expect(version.store.audit.filter((a) => a.kind === 'reading_mismatch')).toEqual([]);
+  });
+
+  it('a failed reading write loses that reading only: the tick resolves, the other coins are written, the entries are those of a run without the failure', async () => {
+    const outcomes = [scored('BTCUSDT', 10, 5), scored('ETHUSDT', -35, -60), scored('SOLUSDT', 40, 70)];
+
+    const clean = makeTestSetup();
+    const cleanRun = await runBar(clean, outcomes);
+
+    const failing = makeTestSetup();
+    failing.store.rejectOnce('insertReading');
+    const failingRun = await runBar(failing, outcomes);
+
+    expect(cleanRun.report.entries).toBe(2);
+    expect(failingRun.report.entries).toBe(2);
+    expect(failing.store.orders).toEqual(clean.store.orders);
+    expect(failing.store.positions).toEqual(clean.store.positions);
+    expect(failing.store.fills).toEqual(clean.store.fills);
+    expect(failing.store.audit).toEqual(clean.store.audit);
+    expect(clean.store.readings.map((r) => r.symbol)).toEqual(['BTCUSDT', 'ETHUSDT', 'SOLUSDT']);
+    expect(failing.store.readings.map((r) => r.symbol)).toEqual(['ETHUSDT', 'SOLUSDT']);
+    expect(
+      failing.logs.filter((l) => l.data.event === 'reading_step_failed').map((l) => l.data.symbol)
+    ).toEqual(['BTCUSDT']);
+  });
+
+  it('the readings are written after every entry of the bar, and also when a kill arrives after the scoring began', async () => {
+    const outcomes = [scored('BTCUSDT', 10, 5), scored('ETHUSDT', -35, -60), scored('SOLUSDT', 40, 70)];
+
+    const setup = makeTestSetup();
+    await runBar(setup, outcomes);
+    const methods = setup.store.callHistory.map((c) => c.method);
+    const firstReading = methods.indexOf('insertReading');
+    const lastOrder = methods.lastIndexOf('insertOrder');
+    expect(lastOrder).toBeGreaterThan(-1);
+    expect(firstReading).toBeGreaterThan(lastOrder);
+
+    // The kill lands between the tick that started the scoring and the tick that evaluates it.
+    const killed = makeTestSetup();
+    const engine = new TraderEngine(killed.config, killed.deps);
+    await engine.start(T);
+    killed.setScoreOutcomes(outcomes);
+    setQuotes(killed, T + 75_000);
+    await engine.tick(T + 75_000);
+    await engine.idle();
+    killed.store.state = { ...killed.store.state, killed: true };
+    setQuotes(killed, T + 76_000);
+    const report = await engine.tick(T + 76_000);
+    expect(report.entries).toBe(0);
+    expect(killed.store.orders).toEqual([]);
+    expect(killed.store.scores).toHaveLength(3);
+    expect(killed.store.readings.map((r) => [r.symbol, r.value])).toEqual([
+      ['BTCUSDT', 5],
+      ['ETHUSDT', -60],
+      ['SOLUSDT', 70],
+    ]);
+  });
+
+  it('the tolerance is 1e-6 in absolute terms and two-sided, and a row the engine itself wrote is compared like any other', async () => {
+    expect(READING_TOLERANCE).toBe(1e-6);
+    const row = (value: number, source: 'engine' | 'seed'): TraderReadingRecord => ({
+      symbol: 'BTCUSDT',
+      interval: '4h',
+      kind: 'trend',
+      scorerVersion: SCORER_CONFIG_VERSION,
+      barT,
+      value,
+      source,
+      candles: 500,
+      createdAt: T - 1,
+    });
+    const mismatches = async (stored: number, source: 'engine' | 'seed' = 'seed') => {
+      const setup = makeTestSetup();
+      setup.store.readings.push(row(stored, source));
+      await runBar(setup, [scored('BTCUSDT', 10, 40)]);
+      return setup.store.audit.filter((a) => a.kind === 'reading_mismatch').length;
+    };
+    expect(await mismatches(40 + 5e-7)).toBe(0);
+    expect(await mismatches(40 - 5e-7)).toBe(0);
+    expect(await mismatches(40 + 2e-6)).toBe(1);
+    expect(await mismatches(40 - 2e-6)).toBe(1);
+    expect(await mismatches(42.5)).toBe(1);
+    expect(await mismatches(37.5)).toBe(1);
+    expect(await mismatches(42.5, 'engine')).toBe(1);
+  });
+
+  it('a failure anywhere in the reading step (the read of the existing row, the audit of a mismatch) leaves the bar finished and the entries as they were', async () => {
+    const outcomes = [scored('BTCUSDT', 10, 5), scored('ETHUSDT', -35, -60), scored('SOLUSDT', 40, 70)];
+    const existing: TraderReadingRecord = {
+      symbol: 'BTCUSDT',
+      interval: '4h',
+      kind: 'trend',
+      scorerVersion: SCORER_CONFIG_VERSION,
+      barT,
+      value: 99,
+      source: 'seed',
+      candles: 500,
+      createdAt: T - 1,
+    };
+
+    const clean = makeTestSetup();
+    await runBar(clean, outcomes);
+
+    const readFails = makeTestSetup();
+    readFails.store.readings.push({ ...existing });
+    readFails.store.rejectOnce('getReading');
+    const readRun = await runBar(readFails, outcomes);
+    expect(readRun.report.entries).toBe(2);
+    expect(readFails.store.state.lastEvaluatedBarT).toBe(barT);
+    expect(readFails.store.orders).toEqual(clean.store.orders);
+    expect(readFails.store.readings.map((r) => r.symbol)).toEqual(['BTCUSDT', 'ETHUSDT', 'SOLUSDT']);
+    expect(readFails.logs.filter((l) => l.data.event === 'reading_step_failed')).toHaveLength(1);
+
+    const auditFails = makeTestSetup();
+    auditFails.store.readings.push({ ...existing });
+    auditFails.store.rejectOnAppendAuditKind = 'reading_mismatch';
+    const auditRun = await runBar(auditFails, outcomes);
+    expect(auditRun.report.entries).toBe(2);
+    expect(auditFails.store.state.lastEvaluatedBarT).toBe(barT);
+    expect(auditFails.store.orders).toEqual(clean.store.orders);
+    expect(auditFails.store.readings.map((r) => r.symbol)).toEqual(['BTCUSDT', 'ETHUSDT', 'SOLUSDT']);
+    expect(auditFails.logs.filter((l) => l.data.event === 'reading_step_failed')).toHaveLength(1);
+  });
+
+  it('a coin whose score row could not be stored gets no reading, and a paused engine still writes its readings', async () => {
+    const outcomes = [scored('BTCUSDT', 10, 5), scored('ETHUSDT', -35, -60), scored('SOLUSDT', 40, 70)];
+
+    const noRow = makeTestSetup();
+    noRow.store.rejectOnInsertScoreSymbol = 'SOLUSDT';
+    await runBar(noRow, outcomes);
+    expect(noRow.store.scores.map((s) => s.symbol)).toEqual(['BTCUSDT', 'ETHUSDT']);
+    expect(noRow.store.readings.map((r) => r.symbol)).toEqual(['BTCUSDT', 'ETHUSDT']);
+
+    const paused = makeTestSetup();
+    paused.store.state = { ...paused.store.state, paused: true };
+    const run = await runBar(paused, outcomes);
+    expect(run.report.entries).toBe(0);
+    expect(paused.store.orders.filter((o) => o.status === 'filled')).toEqual([]);
+    expect(paused.store.readings.map((r) => r.symbol)).toEqual(['BTCUSDT', 'ETHUSDT', 'SOLUSDT']);
   });
 });

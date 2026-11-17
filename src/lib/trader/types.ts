@@ -193,6 +193,34 @@ export interface TraderFundingRecord {
   recordedAt: number;
 }
 
+export const READING_KINDS = ['trend'] as const;
+export type ReadingKind = (typeof READING_KINDS)[number];
+
+export const READING_SOURCES = ['engine', 'seed'] as const;
+export type ReadingSource = (typeof READING_SOURCES)[number];
+
+/**
+ * One category reading of one closed bar, kept as a history a rule can rank a new reading against.
+ * Unique by (symbol, interval, kind, scorerVersion, barT). It carries no engine version on purpose:
+ * an engine version starts new score rows, and a history must outlive that. Written once and never
+ * updated. A reading that is not a finite number is not stored: it is a missing bar.
+ */
+export interface TraderReadingRecord {
+  symbol: string;
+  interval: string;
+  /** Open time of the bar the reading belongs to. */
+  barT: number;
+  kind: ReadingKind;
+  /** SCORER_CONFIG_VERSION of the code that computed it. Readings of another version are another history. */
+  scorerVersion: number;
+  value: number;
+  /** 'engine': taken from the score row the engine stored for the bar. 'seed': computed by the seed script from perpetual klines. */
+  source: ReadingSource;
+  /** How many closed bars the scoring window held. */
+  candles: number;
+  createdAt: number;
+}
+
 /** One scored bar. The engine scores USDT-M perpetual bars, never spot bars. */
 export interface TraderScoreRecord {
   symbol: string;
