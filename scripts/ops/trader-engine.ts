@@ -46,7 +46,8 @@ import {
 } from '@/lib/trader/engine';
 import { readSpotScores, scorePerpBars } from '@/lib/trader/perp-score';
 import * as store from '@/lib/trader/store';
-import { ensureReadingIndexes, getReading, insertReading } from '@/lib/trader/readings-store';
+import { ensureReadingIndexes, getReading, insertReading, listReadingWindow } from '@/lib/trader/readings-store';
+import { P1A_RULE } from '@/lib/trader/rules-tail';
 import { ensureTraderIndexes } from '@/lib/trader/store';
 
 export interface TraderEnv {
@@ -130,6 +131,26 @@ export function traderEngineConfig(): EngineConfig {
           dailyLossStop: 0.05,
         },
         rule: CONTROL_RULE,
+      },
+      {
+        // The trend rule P1-A (engine version 2). It failed its pre-registered test and runs by the
+        // owner's override of 2026-11-17 as a forward record. Same balance, margin and caps as the
+        // control, in its own account. It comes after the control, so the control's entries of a
+        // bar are placed first.
+        book: 'p1a',
+        startBalance: 1000,
+        margin: {
+          leverage: 1,
+          maintenanceMarginRate: 0.01,
+          liquidationFeeRate: 0.0125,
+        },
+        caps: {
+          maxGrossExposure: 1,
+          maxOrderNotional: 250,
+          maxOpenPositions: 10,
+          dailyLossStop: 0.05,
+        },
+        rule: P1A_RULE,
       },
       {
         book: 'manual',
@@ -489,7 +510,7 @@ export async function main(): Promise<number> {
         let streamAliveAt: number | null = null;
 
         const deps: EngineDeps = {
-          store: { ...store, insertReading, getReading },
+          store: { ...store, insertReading, getReading, listReadingWindow },
           broker: new PaperBroker(TRADER_BROKER_CONFIG),
           quote: (symbol) =>
             toMarkQuote(

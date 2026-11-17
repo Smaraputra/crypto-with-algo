@@ -6,6 +6,7 @@ import type { ParsedVenueFilter } from '@/lib/venue-filters';
 import { DuplicateRecordError } from './store';
 import { PaperBroker } from './paper-broker';
 import { CONTROL_RULE } from './rules';
+import { P1A_RULE, type TailRuleConfig } from './rules-tail';
 import {
   DEFAULT_ENGINE_STATE,
   type OrderStatus,
@@ -53,6 +54,7 @@ class FakeEngineStore implements EngineStore {
   rejectOnceOnPatchStateField: string | null = null;
   rejectOnAppendAuditKind: string | null = null;
   rejectOnInsertScoreSymbol: string | null = null;
+  rejectOnListReadingWindowSymbol: string | null = null;
 
   rejectOnce(method: string, error: Error = new Error(`simulated failure on ${method}`)): void {
     this.rejectRules.set(method, { once: true, error });
@@ -74,6 +76,7 @@ class FakeEngineStore implements EngineStore {
     this.rejectOnceOnPatchStateField = null;
     this.rejectOnAppendAuditKind = null;
     this.rejectOnInsertScoreSymbol = null;
+    this.rejectOnListReadingWindowSymbol = null;
     this.throwOnGetEngineState = false;
     this.throwOnListPositionsBook = null;
     this.throwOnInsertOrder = false;
@@ -361,6 +364,32 @@ class FakeEngineStore implements EngineStore {
         r.barT === key.barT
     );
     return found ? { ...found } : null;
+  }
+
+  async listReadingWindow(q: {
+    symbol: string;
+    interval: string;
+    kind: string;
+    scorerVersion: number;
+    fromBarT: number;
+    toBarT: number;
+  }): Promise<Array<{ barT: number; value: number }>> {
+    this.checkFailure('listReadingWindow', q);
+    if (this.rejectOnListReadingWindowSymbol === q.symbol) {
+      throw new Error(`simulated failure on listReadingWindow for ${q.symbol}`);
+    }
+    return this.readings
+      .filter(
+        (r) =>
+          r.symbol === q.symbol &&
+          r.interval === q.interval &&
+          r.kind === q.kind &&
+          r.scorerVersion === q.scorerVersion &&
+          r.barT >= q.fromBarT &&
+          r.barT <= q.toBarT
+      )
+      .sort((a, b) => a.barT - b.barT)
+      .map((r) => ({ barT: r.barT, value: r.value }));
   }
 
   async setScoreSpot(
@@ -3163,7 +3192,13 @@ describe('TraderEngine readings history', () => {
     expect(off.store.readings).toEqual([]);
     expect(off.store.callHistory.some((c) => c.method === 'insertReading')).toBe(false);
     expect(off.store.orders).toEqual(on.store.orders);
-    expect(off.store.audit).toEqual(on.store.audit);
+    // The start row says which of the two ran. Every other audit row is the same.
+    const startDetail = (s: ReturnType<typeof makeTestSetup>) =>
+      (s.store.audit.find((a) => a.kind === 'engine_start')!.detail as { appendReadings: boolean }).appendReadings;
+    expect(startDetail(on)).toBe(true);
+    expect(startDetail(off)).toBe(false);
+    const withoutStart = (s: ReturnType<typeof makeTestSetup>) => s.store.audit.filter((a) => a.kind !== 'engine_start');
+    expect(withoutStart(off)).toEqual(withoutStart(on));
   });
 
   it('a composite that is not a finite number, or a trend that is not, gives no reading', async () => {
@@ -3389,5 +3424,593 @@ describe('TraderEngine readings history', () => {
     expect(run.report.entries).toBe(0);
     expect(paused.store.orders.filter((o) => o.status === 'filled')).toEqual([]);
     expect(paused.store.readings.map((r) => r.symbol)).toEqual(['BTCUSDT', 'ETHUSDT', 'SOLUSDT']);
+  });
+});
+
+describe('TraderEngine tail rule book', () => {
+  const BAR = 14_400_000;
+  const T = Date.UTC(2026, 10, 16, 0); // bar close time
+  const barT = T - BAR; // bar open time
+  const SYMBOLS = ['BTCUSDT', 'ETHUSDT', 'SOLUSDT'] as const;
+
+  /** The trend rule with a window short enough to write out: 20 bars, at least 10 readings. */
+  const TEST_TAIL: TailRuleConfig = { ...P1A_RULE, lookbackBars: 20, minReadings: 10 };
+  /** Twenty readings -10 to 9: the type 7 cutoffs are 7.1 above and -8.1 below. */
+  const TWENTY = Array.from({ length: 20 }, (_, i) => i - 10);
+
+  const scored = (symbol: string, score: number, trend: number | null): PerpScoreOutcome => ({
+    status: 'scored',
+    symbol,
+    interval: '4h',
+    barT,
+    score,
+    tier: 'neutral',
+    confidence: 0.5,
+    components:
+      trend === null
+        ? [{ category: 'momentum', score: 5, weight: 1 }]
+        : [
+            { category: 'trend', score: trend, weight: 0.4 },
+            { category: 'momentum', score: 5, weight: 0.6 },
+          ],
+    inputs: { candles: 500, htfCandles: 500, hasFutures: true, hasSentiment: true, hasHtf: true },
+  });
+
+  const setQuotes = (setup: ReturnType<typeof makeTestSetup>, t: number): void => {
+    setup.quotesMap.set('BTCUSDT', { bid: 100, ask: 100.2, t });
+    setup.quotesMap.set('ETHUSDT', { bid: 50, ask: 50.1, t });
+    setup.quotesMap.set('SOLUSDT', { bid: 20, ask: 20.04, t });
+  };
+
+  /** Adds the tail book between the control and the manual book, as production orders them. */
+  const withTail = (setup: ReturnType<typeof makeTestSetup>, rule: TailRuleConfig = TEST_TAIL) => {
+    const [control, manual] = setup.config.books;
+    setup.config = { ...setup.config, books: [control, { ...control, book: 'p1a', rule }, manual] };
+    return setup;
+  };
+
+  const reading = (symbol: string, t: number, value: number, over: Partial<TraderReadingRecord> = {}): TraderReadingRecord => ({
+    symbol,
+    interval: '4h',
+    kind: 'trend',
+    scorerVersion: SCORER_CONFIG_VERSION,
+    barT: t,
+    value,
+    source: 'seed',
+    candles: 500,
+    createdAt: T - 1,
+    ...over,
+  });
+
+  /** Stores values[0] one bar before the signal bar, values[1] two bars before, and so on. */
+  const seedHistory = (setup: ReturnType<typeof makeTestSetup>, symbol: string, values: readonly number[] = TWENTY): void => {
+    values.forEach((value, i) => {
+      setup.store.readings.push(reading(symbol, barT - (i + 1) * BAR, value));
+    });
+  };
+  const seedAll = (setup: ReturnType<typeof makeTestSetup>): void => {
+    for (const symbol of SYMBOLS) seedHistory(setup, symbol);
+  };
+
+  /** Starts an engine and runs the two ticks that score and evaluate the bar. */
+  const runBar = async (setup: ReturnType<typeof makeTestSetup>, outcomes: PerpScoreOutcome[]) => {
+    const engine = new TraderEngine(setup.config, setup.deps);
+    await engine.start(T);
+    setup.setScoreOutcomes(outcomes);
+    setQuotes(setup, T + 75_000);
+    await engine.tick(T + 75_000);
+    await engine.idle();
+    setQuotes(setup, T + 76_000);
+    const report = await engine.tick(T + 76_000);
+    return { engine, report };
+  };
+
+  const tailRow = (setup: ReturnType<typeof makeTestSetup>) => {
+    const rows = setup.store.audit.filter((a) => a.kind === 'evaluate' && a.book === 'p1a');
+    expect(rows).toHaveLength(1);
+    return rows[0].detail as {
+      intents: number;
+      skips: Array<{ symbol: string; reason: string; score: number | null }>;
+      scores: Array<{ symbol: string; score: number | null; status: string }>;
+      tail: {
+        historyTrusted: boolean;
+        windowReadFailed: string[];
+        coins: Array<{ symbol: string; reading: number | null; upper: number | null; lower: number | null; readingsUsed: number }>;
+      };
+    };
+  };
+  const windowCalls = (setup: ReturnType<typeof makeTestSetup>) =>
+    setup.store.callHistory.filter((c) => c.method === 'listReadingWindow').map((c) => c.args);
+  const tailPositions = (setup: ReturnType<typeof makeTestSetup>) =>
+    setup.store.positions.filter((p) => p.book === 'p1a').map((p) => [p.symbol, p.side]);
+
+  // The composite and the trend disagree on purpose: the control reads the one, the tail rule the other.
+  const OUTCOMES = [scored('BTCUSDT', -35, 41.25), scored('ETHUSDT', -35, -60), scored('SOLUSDT', 40, 5)];
+
+  it('the control book trades the same bar the same way with and without the tail book, and its orders are placed before the tail book reads a window', async () => {
+    const alone = makeTestSetup();
+    seedAll(alone);
+    const aloneRun = await runBar(alone, OUTCOMES);
+
+    const both = withTail(makeTestSetup());
+    seedAll(both);
+    const bothRun = await runBar(both, OUTCOMES);
+
+    const ofControl = (s: ReturnType<typeof makeTestSetup>) => ({
+      orders: s.store.orders.filter((o) => o.book === 'control'),
+      positions: s.store.positions.filter((p) => p.book === 'control'),
+      fills: s.store.fills.filter((f) => f.book === 'control'),
+      audit: s.store.audit.filter((a) => a.book === 'control'),
+      account: s.store.accounts.get('control'),
+      // The score rows and the spot scores asked for belong to the bar, not to a book: the tail
+      // book must not change which coins count as scored.
+      scores: s.store.scores,
+      spotCalls: s.spotScoresCalls,
+    });
+    expect(ofControl(alone).orders).toHaveLength(3);
+    expect(ofControl(alone).audit.length).toBeGreaterThan(0);
+    expect(ofControl(both)).toEqual(ofControl(alone));
+    expect(aloneRun.report.entries).toBe(3);
+    expect(bothRun.report.entries).toBe(5);
+
+    // The same holds when the trend and the composite name different coins as scored: a coin with
+    // a trend and no finite composite, and the ticks that ask for the spot scores afterwards.
+    const mixed = [scored('BTCUSDT', -35, 41.25), scored('ETHUSDT', Number.NaN, -60), scored('SOLUSDT', 40, null)];
+    const later = async (s: ReturnType<typeof makeTestSetup>) => {
+      s.setSpotScores(new Map([['BTCUSDT', 11], ['ETHUSDT', 22], ['SOLUSDT', 33]]));
+      const run = await runBar(s, mixed);
+      for (const dt of [140_000, 200_000, 260_000]) {
+        setQuotes(s, T + dt);
+        await run.engine.tick(T + dt);
+        await run.engine.idle();
+      }
+    };
+    const aloneMixed = makeTestSetup();
+    seedAll(aloneMixed);
+    await later(aloneMixed);
+    const bothMixed = withTail(makeTestSetup());
+    seedAll(bothMixed);
+    await later(bothMixed);
+    const spotWrites = (s: ReturnType<typeof makeTestSetup>) =>
+      s.store.callHistory.filter((c) => c.method === 'setScoreSpot').map((c) => c.args);
+    // The spot score is written for the coins with a stored composite, BTC and SOL, with or without the tail book.
+    expect(aloneMixed.store.scores.map((r) => [r.symbol, r.spotScore])).toEqual([
+      ['BTCUSDT', 11],
+      ['SOLUSDT', 33],
+    ]);
+    expect(spotWrites(aloneMixed).length).toBeGreaterThan(0);
+    expect(spotWrites(bothMixed)).toEqual(spotWrites(aloneMixed));
+    expect(ofControl(bothMixed)).toEqual(ofControl(aloneMixed));
+
+    const controlEvaluate = both.store.audit.find((a) => a.kind === 'evaluate' && a.book === 'control');
+    expect(controlEvaluate).toBeDefined();
+    expect('tail' in (controlEvaluate!.detail as Record<string, unknown>)).toBe(false);
+    expect((controlEvaluate!.detail as { scores: Array<{ score: number }> }).scores.map((s) => s.score)).toEqual([-35, -35, 40]);
+
+    const history = both.store.callHistory;
+    const lastControlOrder = history.reduce(
+      (last, c, i) => (c.method === 'insertOrder' && (c.args as TraderOrderRecord).book === 'control' ? i : last),
+      -1
+    );
+    const firstWindow = history.findIndex((c) => c.method === 'listReadingWindow');
+    expect(lastControlOrder).toBeGreaterThan(-1);
+    expect(firstWindow).toBeGreaterThan(lastControlOrder);
+    expect(alone.store.callHistory.some((c) => c.method === 'listReadingWindow')).toBe(false);
+    // The readings history is the same whoever trades.
+    expect(both.store.readings).toEqual(alone.store.readings);
+  });
+
+  it('the tail book enters from the stored trend readings: long above the upper cutoff, short below the lower, in its own book, also against the control', async () => {
+    const setup = withTail(makeTestSetup());
+    seedAll(setup);
+    await runBar(setup, OUTCOMES);
+
+    const positions = setup.store.positions.filter((p) => p.book === 'p1a');
+    expect(positions.map((p) => [p.symbol, p.side, p.ruleId, p.exitPlan.timeStopAt, p.engineVersion])).toEqual([
+      ['BTCUSDT', 'long', 'p1a-trend-tail-perp-4h', T + 4 * BAR, 1],
+      ['ETHUSDT', 'short', 'p1a-trend-tail-perp-4h', T + 4 * BAR, 1],
+    ]);
+    // The control holds the same coins, BTC the other way round.
+    expect(setup.store.positions.filter((p) => p.book === 'control').map((p) => [p.symbol, p.side])).toEqual([
+      ['BTCUSDT', 'short'],
+      ['ETHUSDT', 'short'],
+      ['SOLUSDT', 'long'],
+    ]);
+
+    const orders = setup.store.orders.filter((o) => o.book === 'p1a');
+    expect(orders.map((o) => [o.symbol, o.side, o.type, o.role, o.status, o.signalBarT, o.ruleId, o.reason])).toEqual([
+      ['BTCUSDT', 'buy', 'market', 'entry', 'filled', barT, 'p1a-trend-tail-perp-4h', 'v8 trend on perp 4h bars 41.25 above its 3.3-day 90th percentile 7.10'],
+      ['ETHUSDT', 'sell', 'market', 'entry', 'filled', barT, 'p1a-trend-tail-perp-4h', 'v8 trend on perp 4h bars -60.00 below its 3.3-day 10th percentile -8.10'],
+    ]);
+    // 10% of 1,000 USDT at 1x: 100 USDT of notional each, from the book's own account.
+    expect(positions[0].qty * positions[0].entryPrice).toBeGreaterThan(99);
+    expect(positions[0].qty * positions[0].entryPrice).toBeLessThanOrEqual(100.1);
+    expect(setup.store.accounts.get('p1a')?.startBalance).toBe(1000);
+
+    const rows = setup.store.audit.filter((a) => a.kind === 'evaluate' && a.book === 'p1a');
+    expect(rows).toHaveLength(1);
+    const coin = (symbol: string, value: number) => ({
+      symbol,
+      reading: value,
+      upper: expect.closeTo(7.1, 9),
+      lower: expect.closeTo(-8.1, 9),
+      readingsUsed: 20,
+      fromBarT: barT - 20 * BAR,
+      toBarT: barT - BAR,
+    });
+    expect(rows[0].detail).toEqual({
+      barT,
+      ruleId: 'p1a-trend-tail-perp-4h',
+      intents: 2,
+      skips: [{ symbol: 'SOLUSDT', reason: 'inside_cutoffs', score: 5 }],
+      scores: [
+        { symbol: 'BTCUSDT', score: 41.25, status: 'scored' },
+        { symbol: 'ETHUSDT', score: -60, status: 'scored' },
+        { symbol: 'SOLUSDT', score: 5, status: 'scored' },
+      ],
+      tail: {
+        reading: 'trend',
+        scorerVersion: SCORER_CONFIG_VERSION,
+        lookbackBars: 20,
+        minReadings: 10,
+        upperQ: 0.9,
+        lowerQ: 0.1,
+        historyTrusted: true,
+        windowReadFailed: [],
+        coins: [coin('BTCUSDT', 41.25), coin('ETHUSDT', -60), coin('SOLUSDT', 5)],
+      },
+    });
+  });
+
+  it('a coin with fewer readings than the minimum is skipped as short_history, one with exactly the minimum is decided', async () => {
+    const setup = withTail(makeTestSetup());
+    seedHistory(setup, 'BTCUSDT', TWENTY.slice(0, 9));
+    seedHistory(setup, 'ETHUSDT', [-5, -4, -3, -2, -1, 0, 1, 2, 3, 4]);
+    await runBar(setup, [scored('BTCUSDT', 0, 41.25), scored('ETHUSDT', 0, -60), scored('SOLUSDT', 0, 70)]);
+
+    expect(tailPositions(setup)).toEqual([['ETHUSDT', 'short']]);
+    const detail = tailRow(setup);
+    expect(detail.intents).toBe(1);
+    expect(detail.skips).toEqual([
+      { symbol: 'BTCUSDT', reason: 'short_history', score: 41.25 },
+      { symbol: 'SOLUSDT', reason: 'short_history', score: 70 },
+    ]);
+    expect(detail.tail.coins.map((c) => [c.symbol, c.readingsUsed, c.upper === null, c.lower === null])).toEqual([
+      ['BTCUSDT', 9, true, true],
+      ['ETHUSDT', 10, false, false],
+      ['SOLUSDT', 0, true, true],
+    ]);
+  });
+
+  it('the window asked for is the rule`s: the 1,080 bars before the signal bar for P1-A, by coin, kind and scorer version', async () => {
+    const real = withTail(makeTestSetup(), P1A_RULE);
+    await runBar(real, OUTCOMES);
+    expect(windowCalls(real)).toEqual(
+      SYMBOLS.map((symbol) => ({
+        symbol,
+        interval: '4h',
+        kind: 'trend',
+        scorerVersion: SCORER_CONFIG_VERSION,
+        fromBarT: barT - 1080 * BAR,
+        toBarT: barT - BAR,
+      }))
+    );
+    expect(tailPositions(real)).toEqual([]);
+    expect(tailRow(real).skips.map((s) => s.reason)).toEqual(['short_history', 'short_history', 'short_history']);
+
+    // Rows that are not in the window change nothing: the signal bar itself, a bar before the window,
+    // another scorer version, another interval.
+    const noisy = withTail(makeTestSetup());
+    seedAll(noisy);
+    for (const symbol of SYMBOLS) {
+      noisy.store.readings.push(reading(symbol, barT - 21 * BAR, 1000));
+      noisy.store.readings.push(reading(symbol, barT - 5 * BAR, 1000, { scorerVersion: SCORER_CONFIG_VERSION + 1 }));
+      noisy.store.readings.push(reading(symbol, barT - 5 * BAR, 1000, { interval: '1h' }));
+    }
+    noisy.store.readings.push(reading('SOLUSDT', barT, 5));
+    await runBar(noisy, OUTCOMES);
+    expect(windowCalls(noisy).map((q) => [(q as { fromBarT: number }).fromBarT, (q as { toBarT: number }).toBarT])).toEqual([
+      [barT - 20 * BAR, barT - BAR],
+      [barT - 20 * BAR, barT - BAR],
+      [barT - 20 * BAR, barT - BAR],
+    ]);
+    expect(tailRow(noisy).tail.coins.map((c) => c.readingsUsed)).toEqual([20, 20, 20]);
+    expect(tailRow(noisy).tail.coins[0].upper).toBeCloseTo(7.1, 9);
+    expect(tailPositions(noisy)).toEqual([
+      ['BTCUSDT', 'long'],
+      ['ETHUSDT', 'short'],
+    ]);
+  });
+
+  it('a window that cannot be read gives that coin no decision and stops nothing else', async () => {
+    const clean = withTail(makeTestSetup());
+    seedAll(clean);
+    await runBar(clean, OUTCOMES);
+
+    const setup = withTail(makeTestSetup());
+    seedAll(setup);
+    setup.store.rejectOnListReadingWindowSymbol = 'BTCUSDT';
+    const run = await runBar(setup, OUTCOMES);
+
+    expect(tailPositions(setup)).toEqual([['ETHUSDT', 'short']]);
+    expect(run.report.entries).toBe(4);
+    expect(setup.store.state.lastEvaluatedBarT).toBe(barT);
+    const detail = tailRow(setup);
+    expect(detail.skips).toEqual([
+      { symbol: 'BTCUSDT', reason: 'no_score', score: null },
+      { symbol: 'SOLUSDT', reason: 'inside_cutoffs', score: 5 },
+    ]);
+    expect(detail.scores[0]).toEqual({ symbol: 'BTCUSDT', score: null, status: 'scored' });
+    expect(detail.tail.windowReadFailed).toEqual(['BTCUSDT']);
+    expect(detail.tail.coins[0]).toMatchObject({ symbol: 'BTCUSDT', reading: null, upper: null, readingsUsed: 0 });
+    expect(
+      setup.logs.filter((l) => l.data.event === 'listReadingWindow_failed').map((l) => [l.data.book, l.data.symbol, l.data.barT])
+    ).toEqual([['p1a', 'BTCUSDT', barT]]);
+    // The control and the readings of the bar are those of a run without the failure.
+    expect(setup.store.orders.filter((o) => o.book === 'control')).toEqual(clean.store.orders.filter((o) => o.book === 'control'));
+    expect(setup.store.readings).toEqual(clean.store.readings);
+    expect(clean.store.readings.filter((r) => r.barT === barT).map((r) => r.symbol)).toEqual(['BTCUSDT', 'ETHUSDT', 'SOLUSDT']);
+  });
+
+  it('without the readings index (appendReadings false) the tail book reads no window and enters nothing, and the control trades as before', async () => {
+    const on = withTail(makeTestSetup());
+    seedAll(on);
+    await runBar(on, OUTCOMES);
+
+    const off = withTail(makeTestSetup());
+    seedAll(off);
+    off.config = { ...off.config, appendReadings: false };
+    const run = await runBar(off, OUTCOMES);
+
+    expect(run.report.entries).toBe(3);
+    expect(tailPositions(off)).toEqual([]);
+    expect(windowCalls(off)).toEqual([]);
+    const detail = tailRow(off);
+    expect(detail.tail.historyTrusted).toBe(false);
+    expect(detail.skips).toEqual([
+      { symbol: 'BTCUSDT', reason: 'short_history', score: 41.25 },
+      { symbol: 'ETHUSDT', reason: 'short_history', score: -60 },
+      { symbol: 'SOLUSDT', reason: 'short_history', score: 5 },
+    ]);
+    expect(off.store.orders.filter((o) => o.book === 'control')).toEqual(on.store.orders.filter((o) => o.book === 'control'));
+    expect(tailRow(on).tail.historyTrusted).toBe(true);
+  });
+
+  it('the reading is the trend of the STORED score row, and a coin without a stored trend gets no decision and no window read', async () => {
+    const setup = withTail(makeTestSetup());
+    seedAll(setup);
+    // A row of this bar exists already (a restart): its trend decides, not the new outcome's.
+    setup.store.scores.push({
+      symbol: 'BTCUSDT',
+      interval: '4h',
+      barT,
+      engineVersion: 1,
+      source: 'perp',
+      score: 0,
+      tier: 'neutral',
+      components: [{ category: 'trend', score: 41.25, weight: 1 }],
+      inputs: { candles: 500, htfCandles: 1, hasFutures: false, hasSentiment: false, hasHtf: false },
+      spotScore: null,
+      createdAt: T,
+    });
+    await runBar(setup, [
+      scored('BTCUSDT', 0, -60),
+      // No trend component in the row.
+      scored('ETHUSDT', 0, null),
+      // A composite that is not a number stores no row, so the trend of the outcome is not used.
+      scored('SOLUSDT', Number.NaN, 70),
+    ]);
+
+    expect(tailPositions(setup)).toEqual([['BTCUSDT', 'long']]);
+    expect(tailRow(setup).skips).toEqual([
+      { symbol: 'ETHUSDT', reason: 'no_score', score: null },
+      { symbol: 'SOLUSDT', reason: 'no_score', score: null },
+    ]);
+    expect(windowCalls(setup).map((q) => (q as { symbol: string }).symbol)).toEqual(['BTCUSDT']);
+
+    // A coin that was not scored at all is in the row with its status and no decision.
+    const skipped = withTail(makeTestSetup());
+    seedAll(skipped);
+    await runBar(skipped, [
+      scored('BTCUSDT', 0, 41.25),
+      { status: 'skipped', symbol: 'ETHUSDT', interval: '4h', barT, reason: 'fetch_error', detail: 'x' },
+      scored('SOLUSDT', 0, 5),
+    ]);
+    expect(tailPositions(skipped)).toEqual([['BTCUSDT', 'long']]);
+    expect(tailRow(skipped).scores).toEqual([
+      { symbol: 'BTCUSDT', score: 41.25, status: 'scored' },
+      { symbol: 'ETHUSDT', score: null, status: 'skipped', reason: 'fetch_error' },
+      { symbol: 'SOLUSDT', score: 5, status: 'scored' },
+    ]);
+    // It is in the decision too, as a coin with no reading.
+    expect(tailRow(skipped).skips).toEqual([
+      { symbol: 'ETHUSDT', reason: 'no_score', score: null },
+      { symbol: 'SOLUSDT', reason: 'inside_cutoffs', score: 5 },
+    ]);
+    expect(tailRow(skipped).tail.coins.map((c) => c.symbol)).toEqual(['BTCUSDT', 'ETHUSDT', 'SOLUSDT']);
+    expect(windowCalls(skipped).map((q) => (q as { symbol: string }).symbol)).toEqual(['BTCUSDT', 'SOLUSDT']);
+  });
+
+  it('one position per coin per book: an open position of the tail book blocks its entry, one of the control does not', async () => {
+    const position = (book: TraderBook, positionId: string): TraderPositionRecord => ({
+      positionId,
+      book,
+      engineVersion: 1,
+      ruleId: book === 'p1a' ? 'p1a-trend-tail-perp-4h' : 'control-v8-perp-4h',
+      symbol: 'BTCUSDT',
+      side: 'long',
+      qty: 1,
+      entryPrice: 100,
+      entryT: T - BAR,
+      leverage: 1,
+      liquidationPrice: null,
+      exitPlan: { timeStopAt: T + 3 * BAR, stopPrice: null },
+      status: 'open',
+      exitPrice: null,
+      exitT: null,
+      exitReason: null,
+      fees: 0.05,
+      funding: 0,
+      realisedPnl: null,
+    });
+    const outcomes = [scored('BTCUSDT', 0, 41.25), scored('ETHUSDT', 0, 5), scored('SOLUSDT', 0, 5)];
+
+    const own = withTail(makeTestSetup());
+    seedAll(own);
+    own.store.positions.push(position('p1a', 'pos-own'));
+    await runBar(own, outcomes);
+    expect(own.store.positions.filter((p) => p.book === 'p1a').map((p) => p.positionId)).toEqual(['pos-own']);
+    expect(tailRow(own).skips[0]).toEqual({ symbol: 'BTCUSDT', reason: 'position_open', score: 41.25 });
+    // Its window is read and recorded all the same: the row shows what the reading was ranked against.
+    expect(tailRow(own).tail.coins[0]).toMatchObject({ symbol: 'BTCUSDT', reading: 41.25, readingsUsed: 20 });
+    expect(tailRow(own).tail.coins[0].upper).toBeCloseTo(7.1, 9);
+
+    const other = withTail(makeTestSetup());
+    seedAll(other);
+    other.store.positions.push(position('control', 'pos-control'));
+    await runBar(other, outcomes);
+    expect(tailPositions(other)).toEqual([['BTCUSDT', 'long']]);
+    expect(other.store.positions.find((p) => p.positionId === 'pos-control')?.status).toBe('open');
+  });
+
+  it('a position of the tail book closes at its time stop, by an exit order of that book and rule', async () => {
+    const setup = withTail(makeTestSetup());
+    const engine = new TraderEngine(setup.config, setup.deps);
+    await engine.start(T);
+    const stopTime = T + 100_000;
+    setup.store.positions.push({
+      positionId: 'pos-tail-stop',
+      book: 'p1a',
+      engineVersion: 1,
+      ruleId: 'p1a-trend-tail-perp-4h',
+      symbol: 'BTCUSDT',
+      side: 'short',
+      qty: 1,
+      entryPrice: 100,
+      entryT: T,
+      leverage: 1,
+      liquidationPrice: null,
+      exitPlan: { timeStopAt: stopTime, stopPrice: null },
+      status: 'open',
+      exitPrice: null,
+      exitT: null,
+      exitReason: null,
+      fees: 0.05,
+      funding: 0,
+      realisedPnl: null,
+    });
+
+    setup.quotesMap.set('BTCUSDT', { bid: 95, ask: 95.1, t: stopTime - 1 });
+    expect((await engine.tick(stopTime - 1)).exits).toBe(0);
+    setup.quotesMap.set('BTCUSDT', { bid: 95, ask: 95.1, t: stopTime });
+    expect((await engine.tick(stopTime)).exits).toBe(1);
+
+    const pos = setup.store.positions.find((p) => p.positionId === 'pos-tail-stop');
+    expect(pos?.status).toBe('closed');
+    expect(pos?.exitReason).toBe('time stop reached');
+    const exit = setup.store.orders.filter((o) => o.positionId === 'pos-tail-stop' && o.role === 'exit');
+    expect(exit.map((o) => [o.book, o.ruleId, o.side, o.type, o.status])).toEqual([
+      ['p1a', 'p1a-trend-tail-perp-4h', 'buy', 'market', 'filled'],
+    ]);
+  });
+
+  it('the constructor refuses a tail rule whose window makes no sense, and names the rule in the start row', async () => {
+    const bad = (over: Partial<TailRuleConfig>) => () => {
+      const setup = withTail(makeTestSetup(), { ...TEST_TAIL, ...over });
+      return new TraderEngine(setup.config, setup.deps);
+    };
+    expect(bad({})).not.toThrow();
+    expect(bad({ minReadings: 20 })).not.toThrow();
+    expect(bad({ minReadings: 21 })).toThrow(RangeError);
+    expect(bad({ minReadings: 0 })).toThrow(RangeError);
+    expect(bad({ minReadings: 10.5 })).toThrow(RangeError);
+    expect(bad({ lookbackBars: 0, minReadings: 0 })).toThrow(RangeError);
+    expect(bad({ lookbackBars: 20.5 })).toThrow(RangeError);
+    expect(bad({ lowerQ: 0.9, upperQ: 0.9 })).toThrow(RangeError);
+    expect(bad({ lowerQ: 0 })).toThrow(RangeError);
+    expect(bad({ upperQ: 1 })).toThrow(RangeError);
+    expect(bad({ reading: 'composite' as 'trend' })).toThrow(RangeError);
+    expect(bad({ book: 'control' })).toThrow(RangeError);
+    expect(bad({ interval: '1h' })).toThrow(RangeError);
+
+    const setup = withTail(makeTestSetup());
+    const engine = new TraderEngine(setup.config, setup.deps);
+    await engine.start(T);
+    const start = setup.store.audit.find((a) => a.kind === 'engine_start');
+    expect((start?.detail as { appendReadings: boolean }).appendReadings).toBe(true);
+    expect((start?.detail as { books: Array<{ book: string; ruleId: string | null }> }).books.map((b) => [b.book, b.ruleId])).toEqual([
+      ['control', 'control-v8-perp-4h'],
+      ['p1a', 'p1a-trend-tail-perp-4h'],
+      ['manual', null],
+    ]);
+  });
+
+  it('a bar whose scores arrive after the entry window is not entered by the tail book, and an outcome of another bar is not taken for the signal bar', async () => {
+    // The scoring starts in time and its result is applied 11 minutes after the close.
+    const late = withTail(makeTestSetup());
+    seedAll(late);
+    const engine = new TraderEngine(late.config, late.deps);
+    await engine.start(T);
+    late.setScoreOutcomes(OUTCOMES);
+    setQuotes(late, T + 75_000);
+    await engine.tick(T + 75_000);
+    await engine.idle();
+    setQuotes(late, T + 660_000);
+    const report = await engine.tick(T + 660_000);
+    expect(report.evaluated).toBe(barT);
+    expect(report.entries).toBe(0);
+    expect(late.store.orders).toEqual([]);
+    const lateRow = tailRow(late);
+    expect(lateRow.intents).toBe(0);
+    expect(lateRow.skips.map((s) => s.reason)).toEqual(['late', 'late', 'late']);
+    expect(lateRow.tail.coins).toEqual([]);
+    // One tick inside the window, for contrast: 10 minutes after the close is still in time.
+    const inTime = withTail(makeTestSetup());
+    seedAll(inTime);
+    const engine2 = new TraderEngine(inTime.config, inTime.deps);
+    await engine2.start(T);
+    inTime.setScoreOutcomes(OUTCOMES);
+    setQuotes(inTime, T + 75_000);
+    await engine2.tick(T + 75_000);
+    await engine2.idle();
+    setQuotes(inTime, T + 600_000);
+    await engine2.tick(T + 600_000);
+    expect(tailPositions(inTime)).toEqual([
+      ['BTCUSDT', 'long'],
+      ['ETHUSDT', 'short'],
+    ]);
+
+    // The scorer hands back a row of the bar before for one coin: that coin is skipped as wrong_bar.
+    const stale = withTail(makeTestSetup());
+    seedAll(stale);
+    await runBar(stale, [{ ...scored('BTCUSDT', 0, 41.25), barT: barT - BAR }, scored('ETHUSDT', 0, -60), scored('SOLUSDT', 0, 5)]);
+    expect(tailPositions(stale).filter(([symbol]) => symbol === 'BTCUSDT')).toEqual([]);
+    expect(tailRow(stale).skips.find((s) => s.symbol === 'BTCUSDT')?.reason).toBe('wrong_bar');
+  });
+
+  it('a killed engine evaluates no tail book, and a paused one records the decision and places nothing', async () => {
+    const killed = withTail(makeTestSetup());
+    seedAll(killed);
+    const engine = new TraderEngine(killed.config, killed.deps);
+    await engine.start(T);
+    killed.setScoreOutcomes(OUTCOMES);
+    setQuotes(killed, T + 75_000);
+    await engine.tick(T + 75_000);
+    await engine.idle();
+    killed.store.state = { ...killed.store.state, killed: true };
+    setQuotes(killed, T + 76_000);
+    await engine.tick(T + 76_000);
+    expect(killed.store.audit.filter((a) => a.kind === 'evaluate')).toEqual([]);
+    expect(windowCalls(killed)).toEqual([]);
+    expect(killed.store.orders).toEqual([]);
+
+    const paused = withTail(makeTestSetup());
+    seedAll(paused);
+    paused.store.state = { ...paused.store.state, paused: true };
+    const run = await runBar(paused, OUTCOMES);
+    expect(run.report.entries).toBe(0);
+    expect(tailRow(paused).intents).toBe(2);
+    expect(tailPositions(paused)).toEqual([]);
+    expect(paused.store.orders.filter((o) => o.status === 'filled')).toEqual([]);
   });
 });

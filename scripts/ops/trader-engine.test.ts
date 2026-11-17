@@ -15,6 +15,7 @@ import {
   stopEngine,
 } from './trader-engine';
 import { CONTROL_RULE } from '@/lib/trader/rules';
+import { P1A_RULE } from '@/lib/trader/rules-tail';
 import { ENGINE_VERSION } from '@/lib/trader/version';
 import { SIGNAL_SYMBOLS } from '@/lib/signals/signal-symbols';
 import { PaperBroker } from '@/lib/trader/paper-broker';
@@ -116,22 +117,23 @@ describe('traderMarkets', () => {
 });
 
 describe('traderEngineConfig and TRADER_BROKER_CONFIG', () => {
-  it('has two books in order control and manual with expected properties', () => {
+  it('has three books in the order control, p1a, manual: the trend rule trades its own book with the control`s balance, margin and caps', () => {
     const config = traderEngineConfig();
-    expect(config.books).toHaveLength(2);
-    expect(config.books[0].book).toBe('control');
-    expect(config.books[1].book).toBe('manual');
+    expect(config.books.map((b) => b.book)).toEqual(['control', 'p1a', 'manual']);
 
     expect(config.books[0].startBalance).toBe(1000);
     expect(config.books[0].margin.leverage).toBe(1);
     expect(config.books[0].rule).toEqual(CONTROL_RULE);
 
-    expect(config.books[1].startBalance).toBe(1000);
-    expect(config.books[1].margin.leverage).toBe(1);
-    expect(config.books[1].rule).toBeNull();
+    expect(config.books[1].rule).toEqual(P1A_RULE);
+    expect(config.books[1].rule?.book).toBe('p1a');
+    expect(config.books[1].startBalance).toBe(config.books[0].startBalance);
+    expect(config.books[1].margin).toEqual(config.books[0].margin);
+    expect(config.books[1].caps).toEqual(config.books[0].caps);
 
-    const p1a = config.books.find((b) => (b.book as string) === 'p1a');
-    expect(p1a).toBeUndefined();
+    expect(config.books[2].startBalance).toBe(1000);
+    expect(config.books[2].margin.leverage).toBe(1);
+    expect(config.books[2].rule).toBeNull();
 
     expect(config.engineVersion).toBe(ENGINE_VERSION);
     expect(config.symbols).toEqual([...SIGNAL_SYMBOLS]);
@@ -161,6 +163,7 @@ describe('traderEngineConfig and TRADER_BROKER_CONFIG', () => {
         setScoreSpot: vi.fn(),
         insertReading: vi.fn(),
         getReading: vi.fn(),
+        listReadingWindow: vi.fn(),
         insertOrder: vi.fn(),
         insertFill: vi.fn(),
         patchPosition: vi.fn(),
