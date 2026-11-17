@@ -1,6 +1,6 @@
 import { intervalToMs } from '@/lib/intervals';
 import type { EnterIntent } from './intents';
-import type { ControlRuleConfig, EntrySkipReason, RuleOpenPosition } from './rules';
+import { CONTROL_RULE, type ControlRuleConfig, type EntrySkipReason, type RuleOpenPosition } from './rules';
 import { tailCutoffs, tailSignal } from './tail';
 import type { TraderBook } from './types';
 
@@ -42,6 +42,9 @@ export const P1A_RULE: TailRuleConfig = {
   sizeFraction: 0.1,
   maxEntryDelayMs: 600_000,
 };
+
+/** Every rule that trades a book, for looking a rule up by its id. The engine's book order is set by its own config. */
+export const BOOK_RULES: readonly BookRuleConfig[] = [CONTROL_RULE, P1A_RULE];
 
 /** One coin's reading of the signal bar and its stored history. */
 export interface TailRuleReading {
