@@ -376,13 +376,30 @@ export async function listUnfinishedSignals(): Promise<TraderSignalRecord[]> {
   return docs.map((d) => mapSignal(d as unknown as TraderSignalRecord));
 }
 
-/** Every row with `closed` set, oldest first, at most 5000 (for the running record). */
-export async function listClosedSignals(): Promise<TraderSignalRecord[]> {
-  const docs = await TraderSignal.find({ closed: { $ne: null } })
-    .sort({ entryT: 1 })
-    .limit(5000)
+const BOOK_REGEX = /^[A-Za-z0-9_-]{1,64}$/;
+
+/** The most closed signals `listClosedSignals` reads. At this count a record covers the newest signals only. */
+export const CLOSED_SIGNALS_READ_CAP = 5000;
+
+/**
+ * The rows with `closed` set, oldest first (for the running record). With `book` only the rows of
+ * that book: a signal belongs to the rule of its book, and each rule's record counts its own
+ * signals. Past CLOSED_SIGNALS_READ_CAP rows it is the NEWEST ones that are read, so the signal
+ * that closed last is always counted.
+ */
+export async function listClosedSignals(q?: { book?: string }): Promise<TraderSignalRecord[]> {
+  const filter: Record<string, unknown> = { closed: { $ne: null } };
+  if (q?.book !== undefined) {
+    if (typeof q.book !== 'string' || !BOOK_REGEX.test(q.book)) {
+      throw new RangeError('book must match /^[A-Za-z0-9_-]{1,64}$/');
+    }
+    filter.book = q.book;
+  }
+  const docs = await TraderSignal.find(filter)
+    .sort({ entryT: -1 })
+    .limit(CLOSED_SIGNALS_READ_CAP)
     .lean();
-  return docs.map((d) => mapSignal(d as unknown as TraderSignalRecord));
+  return docs.reverse().map((d) => mapSignal(d as unknown as TraderSignalRecord));
 }
 
 /** Sets the levels ONLY when the row has none. True when it wrote. */

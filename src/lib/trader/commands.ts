@@ -15,6 +15,7 @@ import { scorePerpBars } from '@/lib/trader/perp-score';
 import { explainOrder, getPerformance, getStatus } from '@/lib/trader/queries';
 import { CONTROL_RULE, controlEntries, type RuleScore } from '@/lib/trader/rules';
 import {
+  CLOSED_SIGNALS_READ_CAP,
   countSignalPosts,
   getSignalState,
   listClosedSignals,
@@ -22,9 +23,8 @@ import {
   setSignalMuted,
 } from '@/lib/trader/signals/store';
 import { summariseSignals } from '@/lib/trader/signals/record';
+import { SIGNAL_RULES } from '@/lib/trader/signals/types';
 
-/** The most closed signals `listClosedSignals` reads (oldest first). At this count the record no longer covers every signal. */
-const CLOSED_SIGNALS_READ_CAP = 5000;
 import {
   appendAudit,
   getAccount,
@@ -358,18 +358,29 @@ export async function runTraderCommand(
       break;
     }
     case 'signals': {
-      const [state, posts, latest, closed] = await Promise.all([
+      const [state, posts, latest] = await Promise.all([
         getSignalState(),
         countSignalPosts(),
         listSignals({ limit: command.limit ?? 20 }),
-        listClosedSignals(),
       ]);
+      // One record per rule: each counts the closed signals of its own rule, as the close messages do.
+      const records = await Promise.all(
+        SIGNAL_RULES.map(async (rule) => {
+          const closed = await listClosedSignals({ book: rule.book });
+          return {
+            rule: rule.tag,
+            book: rule.book,
+            ruleId: rule.ruleId,
+            record: summariseSignals(closed),
+            /** True when the record reached the read cap, so it covers the newest signals only. */
+            truncated: closed.length >= CLOSED_SIGNALS_READ_CAP,
+          };
+        })
+      );
       result = {
         state,
         posts,
-        record: summariseSignals(closed),
-        /** True when the record reached the read cap, so it covers the oldest signals only. */
-        recordTruncated: closed.length >= CLOSED_SIGNALS_READ_CAP,
+        records,
         /** How the reasons of the signals listed below were built (the listed ones only, not all of the record). */
         reasons: {
           recomputed: latest.filter((s) => s.reasons?.source === 'recomputed').length,
@@ -377,7 +388,7 @@ export async function runTraderCommand(
           parityFailed: latest.filter((s) => s.reasons?.parityOk === false).length,
         },
         signals: latest,
-        note: 'the four levels are an overlay: the paper trade has no target and no stop. This record validates nothing.',
+        note: 'the four levels are an overlay: the paper trade has no target and no stop. These records validate nothing. A signal`s score is the v8 composite of its bar for every rule (the trend rule decides on the trend reading, which is in its reasons).',
       };
       break;
     }

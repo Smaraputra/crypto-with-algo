@@ -1,7 +1,12 @@
+import { DEMO_BOOK } from '@/lib/trader/demo/types';
+import { CONTROL_RULE } from '@/lib/trader/rules';
+import { P1A_RULE } from '@/lib/trader/rules-tail';
+import type { TraderBook } from '@/lib/trader/types';
+
 /**
- * The signal notifier: each position the paper trader's control rule opens becomes one signal
- * message on a private Telegram channel, with four price levels and a few reasons, and is then
- * followed until the paper trade closes.
+ * The signal notifier: each position a rule of the paper trader opens becomes one signal message
+ * on a private Telegram channel, with four price levels and a few reasons, and is then followed
+ * until the paper trade closes. Two rules post to the one channel, each message names its rule.
  *
  * What it is NOT. The four levels are an OVERLAY that is printed and tracked. The paper trade has no
  * stop and no target of its own and exits at its time stop, and the demo follower repeats exactly
@@ -10,11 +15,71 @@
  *
  * Owner decisions of 2026-11-16: a private channel, the control rule as the source, SL1 a tight stop
  * and SL2 the hard stop, every signal tracked, the levels sized from the existing rule (SL2 two
- * median true ranges, TP2 four, tier 1 half of each).
+ * median true ranges, TP2 four, tier 1 half of each). Owner decisions of 2026-11-17: the trend rule
+ * P1-A as a second source, on the same channel, tagged.
  */
 
-/** The paper book whose entries become signals. */
-export const SIGNAL_BOOK = 'control' as const;
+/** The one status line every signal message of the control rule ends with. */
+export const SIGNAL_STATUS_LINE =
+  'Status: unvalidated paper rule. v8 measured: no edge. TP and SL exits on it raised the win rate, not the result.';
+
+/** The status line of the trend rule P1-A. */
+export const SIGNAL_STATUS_LINE_P1A =
+  "Status: P1-A failed its pre-registered test. It runs by the owner's override as a forward record and validates nothing.";
+
+/** One rule whose entries become signals. */
+export interface SignalRule {
+  /** The paper book the rule trades. A position belongs to the rule of its book. */
+  book: TraderBook;
+  ruleId: string;
+  /** The name in the RULE line of every message and in the record line. */
+  tag: string;
+  /** The last line of every signal message of this rule. */
+  statusLine: string;
+  /** What the reason lines explain: the v8 composite, or the trend reading alone. */
+  reasonFocus: 'composite' | 'trend';
+  /** True when the demo follower repeats this book's orders on the demo venue. */
+  mirrored: boolean;
+}
+
+/** The rules that post, in the order their books are read. */
+export const SIGNAL_RULES: readonly SignalRule[] = [
+  {
+    book: CONTROL_RULE.book,
+    ruleId: CONTROL_RULE.ruleId,
+    tag: 'CONTROL',
+    statusLine: SIGNAL_STATUS_LINE,
+    reasonFocus: 'composite',
+    mirrored: CONTROL_RULE.book === DEMO_BOOK,
+  },
+  {
+    book: P1A_RULE.book,
+    ruleId: P1A_RULE.ruleId,
+    tag: 'P1-A',
+    statusLine: SIGNAL_STATUS_LINE_P1A,
+    reasonFocus: 'trend',
+    mirrored: P1A_RULE.book === DEMO_BOOK,
+  },
+];
+
+/**
+ * The rule of a signal, by its book. A row of a book that no rule here trades (none is written
+ * today) reads as its own rule id, explained by the composite, not mirrored.
+ */
+export function signalRuleOf(signal: { book: string; ruleId: string }): SignalRule {
+  const known = SIGNAL_RULES.find((r) => r.book === signal.book);
+  if (known) {
+    return known;
+  }
+  return {
+    book: signal.book as TraderBook,
+    ruleId: signal.ruleId,
+    tag: signal.ruleId,
+    statusLine: 'Status: unvalidated paper rule.',
+    reasonFocus: 'composite',
+    mirrored: false,
+  };
+}
 
 /** Caller label of the notifier's own audit rows. An operator cannot claim it. */
 export const SIGNAL_CALLER = 'signals';
@@ -119,7 +184,7 @@ export interface TraderSignalRecord {
   /** The paper entry: time and fill price. */
   entryT: number;
   entryPrice: number;
-  /** The engine's stored score of the signal bar, or null when the row was not found. */
+  /** The engine's stored v8 composite of the signal bar (for every rule), or null when the row was not found. */
   score: number | null;
   /** The engine's own reason text of the entry order, or null. */
   engineReason: string | null;
@@ -157,7 +222,7 @@ export const SIGNAL_POST_FINAL_STATUSES: readonly SignalPostStatus[] = ['sent', 
 
 /** The outbox: one row per message. Unique by postKey, and the row is the claim to send. */
 export interface TraderSignalPostRecord {
-  /** '<positionId>:signal', '<positionId>:demo_entry', '<positionId>:touch:<n>', '<positionId>:close', 'legend:v1', 'test:<ms>'. */
+  /** '<positionId>:signal', '<positionId>:demo_entry', '<positionId>:touch:<n>', '<positionId>:close', 'legend:v2', 'test:<ms>'. */
   postKey: string;
   positionId: string | null;
   kind: SignalPostKind;
@@ -261,7 +326,3 @@ export const SIGNAL_CONFIG_DEFAULTS: SignalConfig = {
   heartbeatEveryMs: 30_000,
   maxMessageChars: 4096,
 };
-
-/** The one status line every signal message ends with. */
-export const SIGNAL_STATUS_LINE =
-  'Status: unvalidated paper rule. v8 measured: no edge. TP and SL exits on it raised the win rate, not the result.';

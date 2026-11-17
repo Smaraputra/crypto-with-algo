@@ -4,6 +4,8 @@ import mongoose from 'mongoose';
 import { MongoMemoryServer } from 'mongodb-memory-server';
 import { ensureTraderIndexes, getEngineState, listAudit } from '@/lib/trader/store';
 import { TraderState } from '@/lib/models/trader-state';
+import { TraderSignal } from '@/lib/models/trader-signal';
+import { CLOSED_SIGNALS_READ_CAP } from '@/lib/trader/signals/store';
 import { scorePerpBars } from '@/lib/trader/perp-score';
 import { TraderDemoStateModel } from '@/lib/models/trader-demo-state';
 import { TraderSignalStateModel } from '@/lib/models/trader-signal-state';
@@ -811,7 +813,7 @@ describe('runTraderCommand and defaultTraderDeps', () => {
     )) as {
       state: { muted: boolean; mode: string | null };
       posts: Record<string, number>;
-      record: { closed: number };
+      records: Array<{ rule: string; book: string; ruleId: string; record: { closed: number; meanGrossPct: number | null }; truncated: boolean }>;
       signals: unknown[];
       reasons: { recomputed: number; categories: number; parityFailed: number };
       note: string;
@@ -822,8 +824,13 @@ describe('runTraderCommand and defaultTraderDeps', () => {
     for (const status of SIGNAL_POST_STATUSES) {
       expect(res.posts[status]).toBe(0);
     }
-    expect(res.record.closed).toBe(0);
-    expect((res as unknown as { recordTruncated: boolean }).recordTruncated).toBe(false);
+    // One record per rule, in the order of the rules, each empty.
+    expect(res.records.map((r) => [r.rule, r.book, r.ruleId, r.record.closed, r.record.meanGrossPct, r.truncated])).toEqual([
+      ['CONTROL', 'control', 'control-v8-perp-4h', 0, null, false],
+      ['P1-A', 'p1a', 'p1a-trend-tail-perp-4h', 0, null, false],
+    ]);
+    expect('record' in res).toBe(false);
+    expect('recordTruncated' in res).toBe(false);
     expect(res.signals).toEqual([]);
     expect(res.reasons).toEqual({ recomputed: 0, categories: 0, parityFailed: 0 });
 
@@ -895,7 +902,7 @@ describe('runTraderCommand and defaultTraderDeps', () => {
     const closedSignal: TraderSignalRecord = {
       positionId: 'pos-closed',
       book: 'control',
-      ruleId: 'r1',
+      ruleId: 'control-v8-perp-4h',
       engineVersion: 1,
       symbol: 'ETHUSDT',
       side: 'long',
@@ -977,7 +984,7 @@ describe('runTraderCommand and defaultTraderDeps', () => {
     await insertSignalPost(dryPost);
 
     type SignalsResult = {
-      record: { closed: number; firstTarget: number };
+      records: Array<{ rule: string; record: { closed: number; firstTarget: number; firstNeither: number; meanGrossPct: number | null } }>;
       posts: { sent: number; dry: number };
       reasons: { recomputed: number; categories: number; parityFailed: number };
       signals: TraderSignalRecord[];
@@ -989,8 +996,11 @@ describe('runTraderCommand and defaultTraderDeps', () => {
       'cli'
     )) as SignalsResult;
 
-    expect(fullRes.record.closed).toBe(1);
-    expect(fullRes.record.firstTarget).toBe(1);
+    const recordOf = (res: SignalsResult, rule: string) => res.records.find((r) => r.rule === rule)!.record;
+    expect(fullRes.records.map((r) => r.rule)).toEqual(['CONTROL', 'P1-A']);
+    expect(recordOf(fullRes, 'CONTROL').closed).toBe(1);
+    expect(recordOf(fullRes, 'CONTROL').firstTarget).toBe(1);
+    expect(recordOf(fullRes, 'P1-A').closed).toBe(0);
     expect(fullRes.posts.sent).toBe(1);
     expect(fullRes.posts.dry).toBe(1);
     expect(fullRes.reasons).toEqual({ recomputed: 1, categories: 1, parityFailed: 1 });
@@ -1008,8 +1018,8 @@ describe('runTraderCommand and defaultTraderDeps', () => {
 
     expect(limitRes.signals).toHaveLength(1);
     expect(limitRes.signals[0].positionId).toBe('pos-open');
-    expect(limitRes.record.closed).toBe(1);
-    expect(limitRes.record.firstTarget).toBe(1);
+    expect(recordOf(limitRes, 'CONTROL').closed).toBe(1);
+    expect(recordOf(limitRes, 'CONTROL').firstTarget).toBe(1);
 
     // A signal whose reasons are not written yet, and one whose parity was never judged, count in none of the three.
     await insertSignal({ ...openSignal, positionId: 'pos-no-reasons', entryT: fixedNow - 400_000, reasons: null });
@@ -1026,6 +1036,45 @@ describe('runTraderCommand and defaultTraderDeps', () => {
     )) as SignalsResult;
     expect(moreRes.signals).toHaveLength(4);
     expect(moreRes.reasons).toEqual({ recomputed: 1, categories: 2, parityFailed: 1 });
+
+    // Closed signals of the trend rule count in its own record and leave the control's as it was.
+    // A closed signal of a book that no rule here trades counts in neither.
+    await insertSignal({
+      ...closedSignal,
+      positionId: 'pos-p1a-closed',
+      book: 'p1a',
+      ruleId: 'p1a-trend-tail-perp-4h',
+      touches: { tp1T: null, tp2T: null, sl1T: null, sl2T: null, ambiguous: [] },
+      closed: { ...closedSignal.closed!, grossPct: -0.03 },
+    });
+    await insertSignal({ ...closedSignal, positionId: 'pos-other-closed', book: 'manual', ruleId: 'some-other-rule' });
+    const twoRules = (await runTraderCommand(
+      { command: { name: 'signals' }, caller: 'cli-user' },
+      deps,
+      'cli'
+    )) as SignalsResult;
+    expect(recordOf(twoRules, 'CONTROL')).toMatchObject({ closed: 1, firstTarget: 1, meanGrossPct: 0.02 });
+    expect(recordOf(twoRules, 'P1-A')).toMatchObject({ closed: 1, firstTarget: 0, firstNeither: 1, meanGrossPct: -0.03 });
+    expect((twoRules as unknown as { records: Array<{ truncated: boolean }> }).records.map((r) => r.truncated)).toEqual([false, false]);
+    expect((twoRules as unknown as { note: string }).note).toContain('score is the v8 composite of its bar for every rule');
+
+    // A record that reached the read cap says so, for its own rule only.
+    await TraderSignal.insertMany(
+      Array.from({ length: CLOSED_SIGNALS_READ_CAP - 1 }, (_, i) => ({
+        ...closedSignal,
+        positionId: `pos-cap-${i}`,
+        entryT: closedSignal.entryT + 1 + i,
+      }))
+    );
+    const capped = (await runTraderCommand(
+      { command: { name: 'signals', limit: 1 }, caller: 'cli-user' },
+      deps,
+      'cli'
+    )) as unknown as { records: Array<{ rule: string; truncated: boolean; record: { closed: number } }> };
+    expect(capped.records.map((r) => [r.rule, r.record.closed, r.truncated])).toEqual([
+      ['CONTROL', CLOSED_SIGNALS_READ_CAP, true],
+      ['P1-A', 1, false],
+    ]);
   });
 
   it('11. signals-mute with "api": the stored state is muted with mutedBy the caller, and the audit holds an api_call row and a signals_mute row whose detail is { command: "signals-mute", args: {}, via: "api" }', async () => {
