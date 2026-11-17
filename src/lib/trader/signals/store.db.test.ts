@@ -13,6 +13,7 @@ import {
   listSignals,
   listUnfinishedSignals,
   listClosedSignals,
+  CLOSED_SIGNALS_READ_CAP,
   setSignalLevels,
   setSignalReasons,
   recordSignalTouches,
@@ -40,7 +41,6 @@ import {
 import {
   DEFAULT_SIGNAL_STATE,
   EMPTY_SIGNAL_TOUCHES,
-  SIGNAL_BOOK,
   SIGNAL_POST_STATUSES,
   type SignalClose,
   type SignalLevels,
@@ -74,7 +74,7 @@ function signal(overrides: Partial<TraderSignalRecord> = {}): TraderSignalRecord
   const positionId = overrides.positionId ?? `pos-${Math.random().toString(36).slice(2, 10)}`;
   return {
     positionId,
-    book: overrides.book ?? SIGNAL_BOOK,
+    book: overrides.book ?? 'control',
     ruleId: overrides.ruleId ?? 'rule-1',
     engineVersion: overrides.engineVersion ?? 1,
     symbol: overrides.symbol ?? 'BTCUSDT',
@@ -201,11 +201,45 @@ describe('trader signals store db integration', () => {
     const closedList = await listClosedSignals();
     expect(closedList.map((s) => s.positionId)).toEqual(['pos-2']);
 
+    // By book: each rule's record reads the closed signals of its own book, oldest first.
+    await insertSignal(signal({ positionId: 'pos-4', entryT: 500, finished: true, closed: sampleClose, book: 'p1a', ruleId: 'p1a-trend-tail-perp-4h' }));
+    await insertSignal(signal({ positionId: 'pos-5', entryT: 2500, finished: false, closed: sampleClose, book: 'p1a', ruleId: 'p1a-trend-tail-perp-4h' }));
+    await insertSignal(signal({ positionId: 'pos-6', entryT: 2600, finished: false, closed: null, book: 'p1a', ruleId: 'p1a-trend-tail-perp-4h' }));
+    expect((await listClosedSignals()).map((s) => s.positionId)).toEqual(['pos-4', 'pos-2', 'pos-5']);
+    expect((await listClosedSignals({})).map((s) => s.positionId)).toEqual(['pos-4', 'pos-2', 'pos-5']);
+    expect((await listClosedSignals({ book: 'p1a' })).map((s) => s.positionId)).toEqual(['pos-4', 'pos-5']);
+    expect((await listClosedSignals({ book: 'control' })).map((s) => s.positionId)).toEqual(['pos-2']);
+    expect(await listClosedSignals({ book: 'no-such-book' })).toEqual([]);
+    for (const bad of ['', 'a b', 'x'.repeat(65), { $ne: null }, 5, null]) {
+      await expect(listClosedSignals({ book: bad as unknown as string })).rejects.toThrow(RangeError);
+    }
+
     const ids = Array.from({ length: 1001 }, (_, i) => `pos-overflow-${i}`);
     await expect(getSignalsByPositionIds(ids)).rejects.toThrow(RangeError);
 
     const fetchedIds = await getSignalsByPositionIds(['pos-1', 'pos-3']);
     expect(fetchedIds.length).toBe(2);
+  });
+
+  it('3b. listClosedSignals past its cap reads the NEWEST closed signals, oldest of them first: the one that closed last is always in the record.', async () => {
+    expect(CLOSED_SIGNALS_READ_CAP).toBe(5000);
+    const rows = Array.from({ length: CLOSED_SIGNALS_READ_CAP + 2 }, (_, i) =>
+      signal({ positionId: `pos-cap-${i}`, entryT: 1_000 + i, finished: true, closed: sampleClose, book: i === 1 ? 'p1a' : 'control' })
+    );
+    await TraderSignal.insertMany(rows);
+
+    const all = await listClosedSignals();
+    expect(all).toHaveLength(CLOSED_SIGNALS_READ_CAP);
+    expect(all[0].positionId).toBe('pos-cap-2');
+    expect(all[all.length - 1].positionId).toBe(`pos-cap-${CLOSED_SIGNALS_READ_CAP + 1}`);
+    expect(all[1].entryT).toBeGreaterThan(all[0].entryT);
+
+    // 5,001 rows of the control book: the oldest one falls out, the newest stays.
+    const control = await listClosedSignals({ book: 'control' });
+    expect(control).toHaveLength(CLOSED_SIGNALS_READ_CAP);
+    expect(control[0].positionId).toBe('pos-cap-2');
+    expect(control[control.length - 1].positionId).toBe(`pos-cap-${CLOSED_SIGNALS_READ_CAP + 1}`);
+    expect((await listClosedSignals({ book: 'p1a' })).map((s) => s.positionId)).toEqual(['pos-cap-1']);
   });
 
   it('4. setSignalLevels writes once: the second call with OTHER levels answers false and the first levels stay. The same for setSignalReasons and for closeSignal.', async () => {

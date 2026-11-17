@@ -3,7 +3,9 @@ import { TIER_BUY_CUTOFF } from '@/lib/signals/calibration';
 import type { EnterIntent, ExitIntent } from './intents';
 import type { PositionSide, TraderBook } from './types';
 
+/** A rule that enters on a fixed level of the composite score. The other kind is the tail rule in rules-tail.ts. */
 export interface ControlRuleConfig {
+  kind: 'threshold';
   ruleId: string;
   book: TraderBook;
   interval: string;
@@ -18,6 +20,7 @@ export interface ControlRuleConfig {
 }
 
 export const CONTROL_RULE: ControlRuleConfig = {
+  kind: 'threshold',
   ruleId: 'control-v8-perp-4h',
   book: 'control',
   interval: '4h',
@@ -52,6 +55,9 @@ export const ENTRY_SKIP_REASONS = [
   'position_open',
   'entry_pending',
   'late',
+  // The tail rule's own two:
+  'short_history',
+  'inside_cutoffs',
 ] as const;
 export type EntrySkipReason = (typeof ENTRY_SKIP_REASONS)[number];
 
@@ -183,9 +189,9 @@ export function controlEntries(args: {
   return { intents, skips };
 }
 
-/** Exits of the control rule at now: one market exit for every open position whose time stop is reached and that has no exit pending. */
+/** Exits of a time-stop rule at now (the control and the tail rule alike): one market exit for every open position whose time stop is reached and that has no exit pending. */
 export function controlExits(args: {
-  config: ControlRuleConfig;
+  config: { ruleId: string };
   now: number;
   open: readonly RuleOpenPosition[];
 }): ExitIntent[] {

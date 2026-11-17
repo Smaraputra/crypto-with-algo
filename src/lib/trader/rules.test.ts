@@ -15,6 +15,7 @@ describe('trader rules: control rule', () => {
   const barClose = barT + barMs;
 
   it('has expected CONTROL_RULE default configuration values', () => {
+    expect(CONTROL_RULE.kind).toBe('threshold');
     expect(CONTROL_RULE.threshold).toBe(28);
     expect(CONTROL_RULE.holdBars).toBe(4);
     expect(CONTROL_RULE.sizeFraction).toBe(0.1);

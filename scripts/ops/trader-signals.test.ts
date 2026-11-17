@@ -5,6 +5,8 @@ import {
   signalNotifierConfig,
   parseSignalsArgs,
   buildNotifierStore,
+  buildReasonsFor,
+  notifierDeps,
   runService,
   runSendTest,
   TICK_STUCK_MS,
@@ -28,9 +30,12 @@ import {
 } from '@/lib/trader/signals/telegram';
 import { formatTestMessage } from '@/lib/trader/signals/format';
 import { ENGINE_VERSION } from '@/lib/trader/version';
+import * as binanceFutures from '@/lib/binance-futures';
 import * as traderStore from '@/lib/trader/store';
 import * as demoStore from '@/lib/trader/demo/store';
 import * as signalsStore from '@/lib/trader/signals/store';
+import * as compositeReasons from '@/lib/trader/signals/reasons';
+import * as trendReasons from '@/lib/trader/signals/reasons-trend';
 import type { TraderOrderRecord, TraderPositionRecord } from '@/lib/trader/types';
 
 const FAKE_TOKEN = 'bot1234567:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
@@ -890,11 +895,25 @@ describe('scripts/ops/trader-signals.ts', () => {
       const p2: TraderPositionRecord = { ...p1, positionId: 'pos-2', entryT: 100 };
       const p3: TraderPositionRecord = { ...p1, positionId: 'pos-3', entryT: 200 };
 
-      const listPositionsSpy = vi.spyOn(traderStore, 'listPositions').mockResolvedValue([p1, p3, p2]);
+      // One read per rule book (the control, then the trend rule), merged oldest entry first.
+      const p4: TraderPositionRecord = { ...p1, positionId: 'pos-4', book: 'p1a', entryT: 250 };
+      const p5: TraderPositionRecord = { ...p1, positionId: 'pos-5', book: 'p1a', entryT: 50 };
+      const listPositionsSpy = vi
+        .spyOn(traderStore, 'listPositions')
+        .mockImplementation(async (q) => (q?.book === 'control' ? [p1, p3, p2] : q?.book === 'p1a' ? [p4, p5] : []));
       const resPositions = await store.listPaperPositions({ fromMs: 5 });
 
-      expect(listPositionsSpy).toHaveBeenCalledWith({ book: 'control', fromMs: 5, limit: 1000 });
-      expect(resPositions.map((p) => p.entryT)).toEqual([100, 200, 300]);
+      expect(listPositionsSpy.mock.calls).toEqual([
+        [{ book: 'control', fromMs: 5, limit: 1000 }],
+        [{ book: 'p1a', fromMs: 5, limit: 1000 }],
+      ]);
+      expect(resPositions.map((p) => [p.positionId, p.entryT])).toEqual([
+        ['pos-5', 50],
+        ['pos-2', 100],
+        ['pos-3', 200],
+        ['pos-4', 250],
+        ['pos-1', 300],
+      ]);
       listPositionsSpy.mockRestore();
 
       const o1: TraderOrderRecord = {
@@ -922,12 +941,21 @@ describe('scripts/ops/trader-signals.ts', () => {
       const o3: TraderOrderRecord = { ...o1, orderId: 'ord-3', positionId: 'pos-target', role: 'entry' }; // matches both!
 
       const listOrdersSpy = vi.spyOn(traderStore, 'listOrders').mockResolvedValue([o1, o2, o3]);
-      const resOrder = await store.findPaperOrder({ positionId: 'pos-target', symbol: 'ETHUSDT', role: 'entry' });
+      const resOrder = await store.findPaperOrder({ book: 'control', positionId: 'pos-target', symbol: 'ETHUSDT', role: 'entry' });
       expect(listOrdersSpy).toHaveBeenCalledWith({ book: 'control', symbol: 'ETHUSDT', status: 'filled', limit: 1000 });
       expect(resOrder?.orderId).toBe('ord-3');
 
-      const resNotFound = await store.findPaperOrder({ positionId: 'pos-missing', symbol: 'ETHUSDT', role: 'entry' });
+      const resNotFound = await store.findPaperOrder({ book: 'control', positionId: 'pos-missing', symbol: 'ETHUSDT', role: 'entry' });
       expect(resNotFound).toBeNull();
+
+      // An order is looked for in the book that was asked for, and only in a book that posts.
+      listOrdersSpy.mockClear();
+      await store.findPaperOrder({ book: 'p1a', positionId: 'pos-target', symbol: 'ETHUSDT', role: 'entry' });
+      expect(listOrdersSpy.mock.calls).toEqual([[{ book: 'p1a', symbol: 'ETHUSDT', status: 'filled', limit: 1000 }]]);
+      listOrdersSpy.mockClear();
+      expect(await store.findPaperOrder({ book: 'manual', positionId: 'pos-target', symbol: 'ETHUSDT', role: 'entry' })).toBeNull();
+      expect(await store.findPaperOrder({ book: 'nonsense', positionId: 'pos-target', symbol: 'ETHUSDT', role: 'entry' })).toBeNull();
+      expect(listOrdersSpy).not.toHaveBeenCalled();
       listOrdersSpy.mockRestore();
 
       // Check remaining delegations
@@ -990,6 +1018,45 @@ describe('scripts/ops/trader-signals.ts', () => {
         outcomeRecords,
       };
     }
+
+    it('16c. buildReasonsFor: a signal of the trend rule gets the trend reasons, any other the composite reasons, each with the arguments it was given and without the focus.', async () => {
+      const composite = { lines: ['composite'], source: 'recomputed' as const, parityOk: true, dScore: 0 };
+      const trend = { lines: ['trend'], source: 'recomputed' as const, parityOk: true, dScore: 0 };
+      const compositeSpy = vi.spyOn(compositeReasons, 'buildSignalReasons').mockResolvedValue(composite);
+      const trendSpy = vi.spyOn(trendReasons, 'buildTrendReasons').mockResolvedValue(trend);
+      const args = {
+        symbol: 'XRPUSDT',
+        side: 'long' as const,
+        signalBarT: 100,
+        now: 200,
+        engineReason: 'why',
+        stored: { score: 3, components: [{ category: 'trend', score: 44, weight: 1 }] },
+      };
+
+      expect(await buildReasonsFor({ focus: 'trend', ...args })).toBe(trend);
+      expect(trendSpy.mock.calls).toEqual([[args]]);
+      expect(compositeSpy).not.toHaveBeenCalled();
+
+      expect(await buildReasonsFor({ focus: 'composite', ...args })).toBe(composite);
+      expect(compositeSpy.mock.calls).toEqual([[args]]);
+      expect(trendSpy).toHaveBeenCalledTimes(1);
+
+      compositeSpy.mockRestore();
+      trendSpy.mockRestore();
+    });
+
+    it('16d. notifierDeps: the production notifier gets the reasons of both rules, the perpetual klines, and the sender, instance id and log it was handed.', () => {
+      const log = vi.fn();
+      const sender = { sendMessage: vi.fn(), pinMessage: vi.fn() };
+      const deps = notifierDeps({ sender, instanceId: 'instance-12345678' }, log);
+      expect(deps.reasons).toBe(buildReasonsFor);
+      expect(deps.fetchBars).toBe(binanceFutures.fetchPerpKlinesOhlcv);
+      expect(deps.sender).toBe(sender);
+      expect(deps.instanceId).toBe('instance-12345678');
+      expect(deps.log).toBe(log);
+      expect(deps.store.listClosedSignals).toBe(signalsStore.listClosedSignals);
+      expect(notifierDeps({ sender: null, instanceId: 'instance-12345678' }, log).sender).toBeNull();
+    });
 
     it('17. runSendTest, missing credentials: one printed line with ok: false and step: credentials, resolves 2, connect never called. Invalid: the same with the other text. nodeDebug true: resolves 2 and makeSender is never called.', async () => {
       // Missing

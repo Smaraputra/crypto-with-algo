@@ -25,11 +25,12 @@ import * as signalsStore from '@/lib/trader/signals/store';
 import {
   CREDENTIALS_RETRY_MS,
   SignalNotifier,
+  type NotifierDeps,
   type NotifierStore,
   type SignalSender,
 } from '@/lib/trader/signals/notifier';
 import {
-  SIGNAL_BOOK,
+  SIGNAL_RULES,
   SIGNAL_CALLER,
   SIGNAL_CONFIG_DEFAULTS,
   type SignalConfig,
@@ -40,7 +41,9 @@ import {
   isTelegramRefusal,
   telegramFromEnv,
 } from '@/lib/trader/signals/telegram';
-import { buildSignalReasons } from '@/lib/trader/signals/reasons';
+import * as compositeReasons from '@/lib/trader/signals/reasons';
+import * as trendReasons from '@/lib/trader/signals/reasons-trend';
+import type { TraderPositionRecord } from '@/lib/trader/types';
 import { formatTestMessage } from '@/lib/trader/signals/format';
 
 export interface SignalsEnv {
@@ -87,21 +90,38 @@ export function parseSignalsArgs(argv: readonly string[]): 'service' | 'send-tes
   throw new RangeError('Usage: trader-signals.ts service | send-test');
 }
 
+/** The reasons of a signal, built for what its rule reads: the trend alone, or the v8 composite. */
+export function buildReasonsFor(input: Parameters<NotifierDeps['reasons']>[0]): ReturnType<NotifierDeps['reasons']> {
+  const { focus, ...args } = input;
+  return focus === 'trend' ? trendReasons.buildTrendReasons(args) : compositeReasons.buildSignalReasons(args);
+}
+
 /** The paper reads, the demo read and the signal store bound into the notifier store interface. */
 export function buildNotifierStore(): NotifierStore {
   return {
     listPaperPositions: async (q) => {
-      const positions = await traderStore.listPositions({
-        book: SIGNAL_BOOK,
-        fromMs: q.fromMs,
-        limit: 1000,
-      });
-      return positions.slice().sort((a, b) => a.entryT - b.entryT);
+      // One read per rule book, in the order of SIGNAL_RULES, then oldest entry first.
+      const positions: TraderPositionRecord[] = [];
+      for (const rule of SIGNAL_RULES) {
+        positions.push(
+          ...(await traderStore.listPositions({
+            book: rule.book,
+            fromMs: q.fromMs,
+            limit: 1000,
+          }))
+        );
+      }
+      return positions.sort((a, b) => a.entryT - b.entryT);
     },
     getPaperPosition: traderStore.getPosition,
     findPaperOrder: async (q) => {
+      // Only the books that post: an order is looked for in its position's own book.
+      const rule = SIGNAL_RULES.find((r) => r.book === q.book);
+      if (!rule) {
+        return null;
+      }
       const orders = await traderStore.listOrders({
-        book: SIGNAL_BOOK,
+        book: rule.book,
         symbol: q.symbol,
         status: 'filled',
         limit: 1000,
@@ -633,6 +653,21 @@ function makeLogger() {
   };
 }
 
+/** What the production notifier runs on: the stores, the perpetual klines, the reasons of both rules. */
+export function notifierDeps(
+  parts: { sender: SignalSender | null; instanceId: string },
+  log: (event: string, data?: Record<string, unknown>) => void
+): NotifierDeps {
+  return {
+    store: buildNotifierStore(),
+    fetchBars: fetchPerpKlinesOhlcv,
+    sender: parts.sender,
+    reasons: buildReasonsFor,
+    instanceId: parts.instanceId,
+    log,
+  };
+}
+
 export function productionDeps(
   logger: (event: string, data?: Record<string, unknown>) => void = makeLogger()
 ): ServiceDeps {
@@ -655,14 +690,7 @@ export function productionDeps(
       return { sender: made.client, reason: made.reason };
     },
     makeNotifier: (config, parts) => {
-      return new SignalNotifier(config, {
-        store: buildNotifierStore(),
-        fetchBars: fetchPerpKlinesOhlcv,
-        sender: parts.sender,
-        reasons: (args) => buildSignalReasons(args),
-        instanceId: parts.instanceId,
-        log,
-      });
+      return new SignalNotifier(config, notifierDeps(parts, log));
     },
     getState: async () => {
       const st = await signalsStore.getSignalState();

@@ -13,8 +13,12 @@ import { summariseDemo } from '@/lib/trader/demo/plan';
 import { viewBook, type MarkQuote } from '@/lib/trader/engine-account';
 import { scorePerpBars } from '@/lib/trader/perp-score';
 import { explainOrder, getPerformance, getStatus } from '@/lib/trader/queries';
+import { listReadingWindow } from '@/lib/trader/readings-store';
 import { CONTROL_RULE, controlEntries, type RuleScore } from '@/lib/trader/rules';
+import { BOOK_RULES, P1A_RULE, tailEntries, type TailDetail } from '@/lib/trader/rules-tail';
+import { SCORER_CONFIG_VERSION } from '@/lib/signals/config-version';
 import {
+  CLOSED_SIGNALS_READ_CAP,
   countSignalPosts,
   getSignalState,
   listClosedSignals,
@@ -22,9 +26,9 @@ import {
   setSignalMuted,
 } from '@/lib/trader/signals/store';
 import { summariseSignals } from '@/lib/trader/signals/record';
+import { SIGNAL_RULES } from '@/lib/trader/signals/types';
+import { trendOfComponents } from '@/lib/trader/trend-readings';
 
-/** The most closed signals `listClosedSignals` reads (oldest first). At this count the record no longer covers every signal. */
-const CLOSED_SIGNALS_READ_CAP = 5000;
 import {
   appendAudit,
   getAccount,
@@ -105,7 +109,23 @@ export async function runTraderCommand(
   switch (command.name) {
     case 'status': {
       const status = await getStatus(now);
-      result = { ...status, engineVersionOfCode: ENGINE_VERSION };
+      // What the running engine said when it last started: its version, and whether it keeps the
+      // readings history (false switches the trend rule off until an operator has repaired the index).
+      const starts = await listAudit({ kind: 'engine_start', limit: 1 });
+      const start = starts[0] ?? null;
+      const startDetail = (start?.detail ?? {}) as { appendReadings?: unknown };
+      result = {
+        ...status,
+        engineVersionOfCode: ENGINE_VERSION,
+        lastStart:
+          start === null
+            ? null
+            : {
+                t: start.t,
+                engineVersion: start.engineVersion,
+                appendReadings: typeof startDetail.appendReadings === 'boolean' ? startDetail.appendReadings : null,
+              },
+      };
       break;
     }
     case 'account': {
@@ -211,14 +231,48 @@ export async function runTraderCommand(
         result = null;
         break;
       }
+      // The score row is the one the order was decided on: the bar of the order's own rule, written
+      // by the engine version that placed it (not the version of this code).
+      const rule = BOOK_RULES.find((r) => r.ruleId === exp.order.ruleId) ?? null;
+      const interval = rule?.interval ?? CONTROL_RULE.interval;
       let score = null;
       if (exp.order.signalBarT !== null) {
         score = await getScore({
           symbol: exp.order.symbol,
-          interval: CONTROL_RULE.interval,
+          interval,
           barT: exp.order.signalBarT,
-          engineVersion: ENGINE_VERSION,
+          engineVersion: exp.order.engineVersion,
         });
+      }
+      if (rule?.kind === 'tail' && exp.order.signalBarT !== null) {
+        // A tail rule's decision also rested on the cutoffs, kept in the evaluate row of its bar.
+        // The row is the newest one written no later than the order: the engine stamps both with
+        // the time of the same tick, and a bar evaluated again after a restart writes a later row.
+        const barClose = exp.order.signalBarT + intervalToMs(interval);
+        const rows = await listAudit({
+          kind: 'evaluate',
+          fromMs: barClose,
+          toMs: Math.min(barClose + rule.maxEntryDelayMs, exp.order.createdAt) + 1,
+          limit: 100,
+        });
+        let tail: (TailDetail & { scorerVersion: number | null }) | null = null;
+        for (const row of rows) {
+          const detail = row.detail as {
+            barT?: unknown;
+            tail?: { scorerVersion?: unknown; coins?: unknown };
+          };
+          if (row.book !== exp.order.book || detail.barT !== exp.order.signalBarT || !Array.isArray(detail.tail?.coins)) {
+            continue;
+          }
+          const coin = (detail.tail.coins as TailDetail[]).find((c) => c?.symbol === exp.order.symbol);
+          if (coin) {
+            const version = detail.tail.scorerVersion;
+            tail = { ...coin, scorerVersion: typeof version === 'number' ? version : null };
+            break;
+          }
+        }
+        result = { ...exp, score, tail };
+        break;
       }
       result = { ...exp, score };
       break;
@@ -264,11 +318,54 @@ export async function runTraderCommand(
         open: [],
         pendingEntrySymbols: [],
       });
+      // The trend rule on the same dry outcome: its reading is the trend of the outcome (the engine
+      // takes it from the row it stores), ranked against the stored readings of the bars before.
+      let reading =
+        outcome &&
+        outcome.status === 'scored' &&
+        Number.isFinite(outcome.score) &&
+        Number.isInteger(outcome.inputs.candles) &&
+        outcome.inputs.candles >= 1
+          ? trendOfComponents(outcome.components)
+          : null;
+      let history: Array<{ barT: number; value: number }> = [];
+      let windowError: string | null = null;
+      if (reading !== null) {
+        try {
+          history = await listReadingWindow({
+            symbol: command.symbol,
+            interval: P1A_RULE.interval,
+            kind: P1A_RULE.reading,
+            scorerVersion: SCORER_CONFIG_VERSION,
+            fromBarT: barT - P1A_RULE.lookbackBars * barMs,
+            toBarT: barT - barMs,
+          });
+        } catch (err) {
+          reading = null;
+          windowError = err instanceof Error ? err.message : String(err);
+        }
+      }
+      const tailDecision = tailEntries({
+        config: P1A_RULE,
+        barT,
+        now: barT + barMs,
+        readings: [{ symbol: command.symbol, barT, reading, history }],
+        open: [],
+        pendingEntrySymbols: [],
+      });
       result = {
         symbol: command.symbol,
         barT,
         outcome,
         decision,
+        tail: {
+          book: P1A_RULE.book,
+          ruleId: P1A_RULE.ruleId,
+          reading,
+          scorerVersion: SCORER_CONFIG_VERSION,
+          windowError,
+          decision: tailDecision,
+        },
         note: 'dry run on perpetual bars, nothing stored',
       };
       break;
@@ -358,18 +455,29 @@ export async function runTraderCommand(
       break;
     }
     case 'signals': {
-      const [state, posts, latest, closed] = await Promise.all([
+      const [state, posts, latest] = await Promise.all([
         getSignalState(),
         countSignalPosts(),
         listSignals({ limit: command.limit ?? 20 }),
-        listClosedSignals(),
       ]);
+      // One record per rule: each counts the closed signals of its own rule, as the close messages do.
+      const records = await Promise.all(
+        SIGNAL_RULES.map(async (rule) => {
+          const closed = await listClosedSignals({ book: rule.book });
+          return {
+            rule: rule.tag,
+            book: rule.book,
+            ruleId: rule.ruleId,
+            record: summariseSignals(closed),
+            /** True when the record reached the read cap, so it covers the newest signals only. */
+            truncated: closed.length >= CLOSED_SIGNALS_READ_CAP,
+          };
+        })
+      );
       result = {
         state,
         posts,
-        record: summariseSignals(closed),
-        /** True when the record reached the read cap, so it covers the oldest signals only. */
-        recordTruncated: closed.length >= CLOSED_SIGNALS_READ_CAP,
+        records,
         /** How the reasons of the signals listed below were built (the listed ones only, not all of the record). */
         reasons: {
           recomputed: latest.filter((s) => s.reasons?.source === 'recomputed').length,
@@ -377,7 +485,7 @@ export async function runTraderCommand(
           parityFailed: latest.filter((s) => s.reasons?.parityOk === false).length,
         },
         signals: latest,
-        note: 'the four levels are an overlay: the paper trade has no target and no stop. This record validates nothing.',
+        note: 'the four levels are an overlay: the paper trade has no target and no stop. These records validate nothing. A signal`s score is the v8 composite of its bar for every rule (the trend rule decides on the trend reading, which is in its reasons).',
       };
       break;
     }

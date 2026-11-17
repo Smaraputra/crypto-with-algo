@@ -14,9 +14,11 @@ import {
   type SignalPostKind,
   type SignalPostStatus,
   type SignalReasons,
+  type SignalRule,
   type SignalSide,
   type TraderSignalPostRecord,
   type TraderSignalRecord,
+  signalRuleOf,
 } from './types';
 import { computeSignalLevels } from './levels';
 import { classifyLateness, fillGapBps, grossMovePct, signalSide } from './plan';
@@ -50,7 +52,10 @@ export function delayedLine(minutes: number): string {
 }
 
 const INSTANCE_ID_PATTERN = /^[A-Za-z0-9-]{8,64}$/;
-const LEGEND_KEY = 'legend:v1';
+/** The legend of the two rules. A channel that got an older legend gets this one too. */
+export const LEGEND_KEY = 'legend:v2';
+/** Keys of the legends before it. */
+export const OLDER_LEGEND_KEYS: readonly string[] = ['legend:v1'];
 
 function errorText(err: unknown): string {
   return (err instanceof Error ? err.message : String(err)).slice(0, 300);
@@ -93,11 +98,16 @@ export interface SignalSender {
 }
 
 export interface NotifierStore {
-  /** Positions of SIGNAL_BOOK entered at or after fromMs, open or closed. */
+  /** Positions of every book in SIGNAL_RULES entered at or after fromMs, open or closed. */
   listPaperPositions(q: { fromMs: number }): Promise<TraderPositionRecord[]>;
   getPaperPosition(positionId: string): Promise<TraderPositionRecord | null>;
-  /** The entry or the exit order of a position, or null. */
-  findPaperOrder(q: { positionId: string; symbol: string; role: 'entry' | 'exit' }): Promise<TraderOrderRecord | null>;
+  /** The entry or the exit order of a position, in the position's own book, or null. */
+  findPaperOrder(q: {
+    book: string;
+    positionId: string;
+    symbol: string;
+    role: 'entry' | 'exit';
+  }): Promise<TraderOrderRecord | null>;
   getScore(key: { symbol: string; interval: string; barT: number; engineVersion: number }): Promise<TraderScoreRecord | null>;
   /** The demo follower's row of a paper order, or null. */
   getDemoOrder(paperOrderId: string): Promise<TraderDemoOrderRecord | null>;
@@ -134,8 +144,9 @@ export interface NotifierDeps {
   fetchBars: (symbol: string, interval: string, limit: number, startTime?: number, endTime?: number) => Promise<OHLCV[]>;
   /** Null in a dry run. */
   sender: SignalSender | null;
-  /** The reasons of one signal. Never throws (buildSignalReasons). */
+  /** The reasons of one signal, built for what its rule reads. Never throws (buildSignalReasons, buildTrendReasons). */
   reasons: (args: {
+    focus: SignalRule['reasonFocus'];
     symbol: string;
     side: SignalSide;
     signalBarT: number;
@@ -149,7 +160,9 @@ export interface NotifierDeps {
 }
 
 /**
- * Turns each position of the paper trader's control book into messages: one signal, then replies.
+ * Turns each position of the paper trader's rule books into messages: one signal, then replies.
+ * Every message names its rule. Only the mirrored book's signals look at the demo venue, and each
+ * close carries the record of its own rule.
  *
  * One pass (`tick`) does four things. The heartbeat. On the poll cadence: new positions become
  * signal rows, and every unfinished signal is brought forward (levels, reasons, the signal post,
@@ -171,6 +184,8 @@ export class SignalNotifier {
   #barsRetryAt = 0;
   readonly #lastTrackAt = new Map<string, number>();
   readonly #lastLevelsTryAt = new Map<string, number>();
+  /** True once this channel is known to have the current legend (or to need none). */
+  #legendDone = false;
   /** Signals whose signal post is known to exist. */
   readonly #posted = new Set<string>();
   readonly #skippedPositions = new Set<string>();
@@ -349,6 +364,7 @@ export class SignalNotifier {
       }
 
       const order = await this.#deps.store.findPaperOrder({
+        book: position.book,
         positionId: position.positionId,
         symbol: position.symbol,
         role: 'entry',
@@ -411,6 +427,7 @@ export class SignalNotifier {
       };
       const id = signal.positionId;
       const signalKey = `${id}:signal`;
+      const rule = signalRuleOf(signal);
 
       let posted = this.#posted.has(id);
       if (!posted && (await this.#deps.store.getSignalPost(signalKey)) !== null) {
@@ -426,6 +443,7 @@ export class SignalNotifier {
         }
         const text = formatSignalMessage({
           signal,
+          rule,
           lateMinutes: Math.round((signal.firstSeenAt - signal.entryT) / 60_000),
           maxChars: this.#config.maxMessageChars,
         });
@@ -438,9 +456,14 @@ export class SignalNotifier {
         this.#lastLevelsTryAt.delete(id);
       }
 
-      // The demo venue's entry fill.
-      if (signal.demo.entryAvg === null && now - signal.firstSeenAt <= this.#config.demoFillWaitMs) {
-        const entryOrder = await this.#deps.store.findPaperOrder({ positionId: id, symbol: signal.symbol, role: 'entry' });
+      // The demo venue's entry fill, for a rule the follower repeats there.
+      if (rule.mirrored && signal.demo.entryAvg === null && now - signal.firstSeenAt <= this.#config.demoFillWaitMs) {
+        const entryOrder = await this.#deps.store.findPaperOrder({
+          book: signal.book,
+          positionId: id,
+          symbol: signal.symbol,
+          role: 'entry',
+        });
         const demoAvg = entryOrder === null ? null : filledAvg(await this.#deps.store.getDemoOrder(entryOrder.orderId));
         if (demoAvg !== null) {
           await this.#deps.store.insertSignalPost(
@@ -450,6 +473,7 @@ export class SignalNotifier {
               kind: 'demo_entry',
               text: formatDemoEntryMessage({
                 signal,
+                rule,
                 demoAvg,
                 gapBps: fillGapBps(signal.side === 'long' ? 'buy' : 'sell', signal.entryPrice, demoAvg),
               }),
@@ -476,7 +500,7 @@ export class SignalNotifier {
             ? signal.trackedUntil < exitBoundary
             : lastTrack === undefined || now - lastTrack >= this.#config.trackEveryMs;
         if (due) {
-          frontier = await this.#track(now, signal, exit);
+          frontier = await this.#track(now, signal, rule, exit);
         }
       }
 
@@ -496,10 +520,16 @@ export class SignalNotifier {
       }
 
       // The demo follower sends its exit some seconds after the paper exit. A signal whose entry
-      // it followed waits for that fill, for demoFillWaitMs after the exit at most.
+      // it followed waits for that fill, for demoFillWaitMs after the exit at most. A rule that is
+      // not repeated on the demo venue has no demo exit to look for.
       let demoExitAvg = signal.demo.exitAvg;
-      if (demoExitAvg === null) {
-        const exitOrder = await this.#deps.store.findPaperOrder({ positionId: id, symbol: signal.symbol, role: 'exit' });
+      if (rule.mirrored && demoExitAvg === null) {
+        const exitOrder = await this.#deps.store.findPaperOrder({
+          book: signal.book,
+          positionId: id,
+          symbol: signal.symbol,
+          role: 'exit',
+        });
         const demoRow = exitOrder === null ? null : await this.#deps.store.getDemoOrder(exitOrder.orderId);
         demoExitAvg = filledAvg(demoRow);
         if (
@@ -536,13 +566,14 @@ export class SignalNotifier {
         }
       }
 
-      const record = summariseSignals(await this.#deps.store.listClosedSignals());
+      // The record of this signal's own rule: the closed signals of its book, as the tag is.
+      const record = summariseSignals(await this.#deps.store.listClosedSignals({ book: rule.book }));
       await this.#deps.store.insertSignalPost(
         this.#newPost(now, {
           postKey: `${id}:close`,
           positionId: id,
           kind: 'close',
-          text: formatCloseMessage({ signal, record }),
+          text: formatCloseMessage({ signal, rule, record }),
           replyToKey: signalKey,
           status: await this.#followUpStatus(id),
         })
@@ -605,6 +636,7 @@ export class SignalNotifier {
         engineVersion: signal.engineVersion,
       });
       const reasons = await this.#deps.reasons({
+        focus: signalRuleOf(signal).reasonFocus,
         symbol: signal.symbol,
         side: signal.side,
         signalBarT: signal.signalBarT,
@@ -634,6 +666,7 @@ export class SignalNotifier {
   async #track(
     now: number,
     signal: TraderSignalRecord,
+    rule: Pick<SignalRule, 'tag'>,
     exit: { exitT: number; exitPrice: number } | null
   ): Promise<boolean> {
     const id = signal.positionId;
@@ -688,7 +721,7 @@ export class SignalNotifier {
               postKey: `${id}:touch:${r.trackedUntil}`,
               positionId: id,
               kind: 'touch',
-              text: formatTouchMessage({ signal, newlyTouched: r.newlyTouched, touches: r.touches, at: r.trackedUntil }),
+              text: formatTouchMessage({ signal, rule, newlyTouched: r.newlyTouched, touches: r.touches, at: r.trackedUntil }),
               replyToKey: `${id}:signal`,
               status: await this.#followUpStatus(id),
             })
@@ -710,18 +743,33 @@ export class SignalNotifier {
     return false;
   }
 
-  /** The legend message, once, in live mode. */
+  /**
+   * The legend message, once, in live mode. A channel that already has a legend gets this one when
+   * the one it has is an older legend (its post exists under an older key).
+   */
   async #legend(now: number): Promise<void> {
-    if (this.getMode() !== 'live') {
+    if (this.getMode() !== 'live' || this.#legendDone) {
       return;
     }
-    const state = await this.#deps.store.getSignalState();
-    if (state.legendMessageId !== null) {
-      return;
-    }
-    const existing = await this.#deps.store.getSignalPost(LEGEND_KEY);
+    const store = this.#deps.store;
+    const state = await store.getSignalState();
+    const existing = await store.getSignalPost(LEGEND_KEY);
     if (existing === null) {
-      await this.#deps.store.insertSignalPost(
+      if (state.legendMessageId !== null) {
+        let older = false;
+        for (const key of OLDER_LEGEND_KEYS) {
+          if ((await store.getSignalPost(key)) !== null) {
+            older = true;
+            break;
+          }
+        }
+        if (!older) {
+          // A legend is out and nothing says it is an older one.
+          this.#legendDone = true;
+          return;
+        }
+      }
+      await store.insertSignalPost(
         this.#newPost(now, {
           postKey: LEGEND_KEY,
           positionId: null,
@@ -732,8 +780,11 @@ export class SignalNotifier {
         })
       );
     } else if (existing.status === 'sent' && existing.messageId !== null) {
-      // Sent by a pass that died before it stored the id.
-      await this.#deps.store.setSignalLegendMessageId({ messageId: existing.messageId, now });
+      if (state.legendMessageId !== existing.messageId) {
+        // Sent by a pass that died before it stored the id, or the stored id is an older legend's.
+        await store.setSignalLegendMessageId({ messageId: existing.messageId, now });
+      }
+      this.#legendDone = true;
     }
   }
 
@@ -762,7 +813,14 @@ export class SignalNotifier {
 
     const due = await store.listDueSignalPosts({ now, limit: 10 });
     for (const post of due) {
-      if (now - post.createdAt > this.#config.skipAfterMs) {
+      // A legend under an older key is never sent: the channel gets the current legend only.
+      if (post.kind === 'legend' && post.postKey !== LEGEND_KEY) {
+        await store.skipSignalPost({ postKey: post.postKey, now });
+        continue;
+      }
+      // A message that waited too long is not sent. The legend does not go stale: one held back
+      // by a mute or by refused credentials still goes out, or the channel would never get it.
+      if (post.kind !== 'legend' && now - post.createdAt > this.#config.skipAfterMs) {
         await store.skipSignalPost({ postKey: post.postKey, now });
         continue;
       }

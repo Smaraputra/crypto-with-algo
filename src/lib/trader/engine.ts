@@ -24,10 +24,11 @@ import { buildOperatorFlatten, dailyLossStopHit, type RiskCaps, type RiskOrder }
 import {
   controlEntries,
   controlExits,
-  type ControlRuleConfig,
+  type EntryDecision,
   type RuleOpenPosition,
   type RuleScore,
 } from './rules';
+import { tailEntries, type BookRuleConfig, type TailDetail, type TailRuleReading } from './rules-tail';
 import { trendOfComponents } from './trend-readings';
 import type {
   OrderStatus,
@@ -57,8 +58,8 @@ export interface EngineBookConfig {
   startBalance: number;
   caps: RiskCaps;
   margin: MarginConfig;
-  /** The rule trading this book. Null for a book no rule trades. */
-  rule: ControlRuleConfig | null;
+  /** The rule trading this book: a threshold rule or a tail rule. Null for a book no rule trades. */
+  rule: BookRuleConfig | null;
 }
 
 export interface EngineConfig {
@@ -112,6 +113,15 @@ export interface EngineStore extends ExecStore, FundingStore {
     scorerVersion: number;
     barT: number;
   }): Promise<TraderReadingRecord | null>;
+  /** Every stored reading with fromBarT <= barT <= toBarT, oldest first, with no row cap. */
+  listReadingWindow(q: {
+    symbol: string;
+    interval: string;
+    kind: ReadingKind;
+    scorerVersion: number;
+    fromBarT: number;
+    toBarT: number;
+  }): Promise<Array<{ barT: number; value: number }>>;
 }
 
 export interface EngineDeps {
@@ -284,6 +294,20 @@ export class TraderEngine {
         if (b.rule.interval !== config.interval) {
           throw new RangeError(`book ${b.book} rule interval ${b.rule.interval} does not match config interval ${config.interval}`);
         }
+        if (b.rule.kind === 'tail') {
+          const r = b.rule;
+          if (
+            r.reading !== 'trend' ||
+            !Number.isInteger(r.lookbackBars) ||
+            r.lookbackBars < 1 ||
+            !Number.isInteger(r.minReadings) ||
+            r.minReadings < 1 ||
+            r.minReadings > r.lookbackBars ||
+            !(r.lowerQ > 0 && r.lowerQ < r.upperQ && r.upperQ < 1)
+          ) {
+            throw new RangeError(`book ${b.book} tail rule window parameters are not valid`);
+          }
+        }
       }
     }
 
@@ -387,6 +411,9 @@ export class TraderEngine {
           ruleId: b.rule?.ruleId ?? null,
         })),
         interval: this.config.interval,
+        // False when the readings index could not be built: no reading is appended and a tail
+        // rule enters nothing for the life of this process.
+        appendReadings: this.config.appendReadings !== false,
       },
     });
 
@@ -978,14 +1005,78 @@ export class TraderEngine {
               exitPending: false,
             }));
 
-            const decision = controlEntries({
-              config: rule,
-              barT,
-              now,
-              scores: ruleScores,
-              open: ruleOpenPositions,
-              pendingEntrySymbols: [],
-            });
+            let decision: EntryDecision;
+            // What a tail rule's decision rested on, for the audit row. Null for a threshold rule.
+            let tailAudit: Record<string, unknown> | null = null;
+            // The value the rule decided on, by coin, for the `scores` of the audit row: the composite
+            // for a threshold rule, the trend reading for a tail rule. A tail rule keeps its own map
+            // and never writes into ruleScoreBySymbol, which the spot scores of the bar are keyed on.
+            let readingBySymbol: ReadonlyMap<string, number | null> = ruleScoreBySymbol;
+
+            if (rule.kind === 'tail') {
+              // The reading is the trend of the STORED score row, and it is ranked against the
+              // stored readings of the bars before. A coin whose window cannot be read gets no
+              // decision. Without the readings index (appendReadings false) the history is not
+              // trusted, so every coin reads as a short history and nothing is entered.
+              const historyTrusted = this.config.appendReadings !== false;
+              const tailReadings: TailRuleReading[] = [];
+              const trendReadings = new Map<string, number | null>();
+              // Coins whose window could not be read: they read as no_score, and the row says why.
+              const windowReadFailed: string[] = [];
+              for (const o of outcomes) {
+                let reading = trendBySymbol.get(o.symbol)?.value ?? null;
+                let history: Array<{ barT: number; value: number }> = [];
+                if (historyTrusted && reading !== null) {
+                  try {
+                    history = await this.deps.store.listReadingWindow({
+                      symbol: o.symbol,
+                      interval: this.config.interval,
+                      kind: rule.reading,
+                      scorerVersion: SCORER_CONFIG_VERSION,
+                      fromBarT: barT - rule.lookbackBars * barMs,
+                      toBarT: barT - barMs,
+                    });
+                  } catch (err) {
+                    reading = null;
+                    windowReadFailed.push(o.symbol);
+                    this.log('error', { event: 'listReadingWindow_failed', book, symbol: o.symbol, barT, error: String(err) });
+                  }
+                }
+                trendReadings.set(o.symbol, reading);
+                tailReadings.push({ symbol: o.symbol, barT: o.barT, reading, history });
+              }
+              const tailDecision = tailEntries({
+                config: rule,
+                barT,
+                now,
+                readings: tailReadings,
+                open: ruleOpenPositions,
+                pendingEntrySymbols: [],
+              });
+              decision = tailDecision;
+              readingBySymbol = trendReadings;
+              const coins: TailDetail[] = tailDecision.detail;
+              tailAudit = {
+                reading: rule.reading,
+                scorerVersion: SCORER_CONFIG_VERSION,
+                lookbackBars: rule.lookbackBars,
+                minReadings: rule.minReadings,
+                upperQ: rule.upperQ,
+                lowerQ: rule.lowerQ,
+                historyTrusted,
+                windowReadFailed,
+                coins,
+              };
+            } else {
+              decision = controlEntries({
+                config: rule,
+                barT,
+                now,
+                scores: ruleScores,
+                open: ruleOpenPositions,
+                pendingEntrySymbols: [],
+              });
+            }
 
             await this.deps.store.appendAudit({
               t: now,
@@ -1001,10 +1092,11 @@ export class TraderEngine {
                 skips: decision.skips,
                 scores: outcomes.map((o) => ({
                   symbol: o.symbol,
-                  score: ruleScoreBySymbol.get(o.symbol) ?? null,
+                  score: readingBySymbol.get(o.symbol) ?? null,
                   status: o.status,
                   ...(o.status === 'skipped' ? { reason: o.reason } : {}),
                 })),
+                ...(tailAudit !== null ? { tail: tailAudit } : {}),
               },
             });
 
