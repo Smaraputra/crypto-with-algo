@@ -1,9 +1,10 @@
 import type {
   SignalLevelKey,
+  SignalRule,
   SignalTouches,
   TraderSignalRecord,
 } from './types';
-import { SIGNAL_STATUS_LINE } from './types';
+import { SIGNAL_RULES } from './types';
 import { formatSignalPrice } from './levels';
 import { pairLabel } from './plan';
 import type { SignalRecord } from './record';
@@ -46,16 +47,23 @@ function formatSignedUsdt(amount: number): string {
   return `${signed(amount, 2)} USDT`;
 }
 
+/** The line that names the rule: in every signal, and first in every reply. */
+function ruleLine(rule: Pick<SignalRule, 'tag'>): string {
+  return `RULE: ${rule.tag}`;
+}
+
 export function formatSignalMessage(input: {
   signal: Pick<
     TraderSignalRecord,
     'symbol' | 'side' | 'entryPrice' | 'entryT' | 'timeStopAt' | 'levels' | 'reasons' | 'postable'
   >;
+  /** The rule that made the entry: its tag and its status line. */
+  rule: Pick<SignalRule, 'tag' | 'statusLine'>;
   /** Minutes since the entry, used only when postable is 'late'. */
   lateMinutes: number;
   maxChars: number;
 }): string {
-  const { signal, lateMinutes, maxChars } = input;
+  const { signal, rule, lateMinutes, maxChars } = input;
   const direction = signal.side === 'long' ? 'Long' : 'Short';
 
   function buildWithReasons(lines: string[]): string {
@@ -66,6 +74,7 @@ export function formatSignalMessage(input: {
     }
     parts.push('SIGNAL');
     parts.push('');
+    parts.push(ruleLine(rule));
     parts.push(`PAIR: ${pairLabel(signal.symbol)}`);
     parts.push(`DIRECTION: ${direction}`);
     parts.push(`Entry Price: ${formatSignalPrice(signal.symbol, signal.entryPrice)}`);
@@ -100,7 +109,7 @@ export function formatSignalMessage(input: {
     } else {
       parts.push('Time stop: not set');
     }
-    parts.push(SIGNAL_STATUS_LINE);
+    parts.push(rule.statusLine);
 
     return parts.join('\n');
   }
@@ -145,13 +154,14 @@ export function formatSignalMessage(input: {
 
 export function formatTouchMessage(input: {
   signal: Pick<TraderSignalRecord, 'symbol' | 'side' | 'entryPrice' | 'levels'>;
+  rule: Pick<SignalRule, 'tag'>;
   newlyTouched: readonly SignalLevelKey[];
   touches: SignalTouches;
   /** Close time of the bar that touched. Used for a level whose own time is missing from `touches`. */
   at: number;
 }): string {
-  const { signal, newlyTouched, touches, at } = input;
-  const lines: string[] = [];
+  const { signal, rule, newlyTouched, touches, at } = input;
+  const lines: string[] = [ruleLine(rule)];
 
   const direction = signal.side === 'long' ? 'Long' : 'Short';
   lines.push(`${pairLabel(signal.symbol)} ${direction}, entry ${formatSignalPrice(signal.symbol, signal.entryPrice)}`);
@@ -206,14 +216,16 @@ export function formatTouchMessage(input: {
 
 export function formatDemoEntryMessage(input: {
   signal: Pick<TraderSignalRecord, 'symbol' | 'side' | 'entryPrice'>;
+  rule: Pick<SignalRule, 'tag'>;
   demoAvg: number;
   gapBps: number | null;
 }): string {
-  const { signal, demoAvg, gapBps } = input;
+  const { signal, rule, demoAvg, gapBps } = input;
   const direction = signal.side === 'long' ? 'Long' : 'Short';
   const gapPart = gapBps !== null ? `gap ${signed(gapBps, 1)} bps` : 'gap n/a';
 
   return [
+    ruleLine(rule),
     `${pairLabel(signal.symbol)} ${direction}, entry ${formatSignalPrice(signal.symbol, signal.entryPrice)}`,
     `Demo venue fill: ${formatSignalPrice(signal.symbol, demoAvg)} (paper ${formatSignalPrice(signal.symbol, signal.entryPrice)}, ${gapPart})`,
   ].join('\n');
@@ -221,10 +233,12 @@ export function formatDemoEntryMessage(input: {
 
 export function formatCloseMessage(input: {
   signal: Pick<TraderSignalRecord, 'symbol' | 'side' | 'entryPrice' | 'levels' | 'touches' | 'closed' | 'demo'>;
+  rule: Pick<SignalRule, 'tag'>;
+  /** The running record of the closed signals of this rule only. */
   record: SignalRecord;
 }): string {
-  const { signal, record } = input;
-  const lines: string[] = [];
+  const { signal, rule, record } = input;
+  const lines: string[] = [ruleLine(rule)];
 
   const direction = signal.side === 'long' ? 'Long' : 'Short';
   lines.push(`${pairLabel(signal.symbol)} ${direction}, entry ${formatSignalPrice(signal.symbol, signal.entryPrice)}`);
@@ -269,7 +283,7 @@ export function formatCloseMessage(input: {
 
   const meanText = record.meanGrossPct !== null ? formatPct(record.meanGrossPct) : 'n/a';
   lines.push(
-    `Record: ${record.closed} closed. First touch TP1 ${record.firstTarget}, SL1 ${record.firstStop}, neither ${record.firstNeither}. Touched TP1 ${record.touched.tp1}, TP2 ${record.touched.tp2}, SL1 ${record.touched.sl1}, SL2 ${record.touched.sl2}. Mean paper result ${meanText} before costs.`
+    `Record (${rule.tag}): ${record.closed} closed. First touch TP1 ${record.firstTarget}, SL1 ${record.firstStop}, neither ${record.firstNeither}. Touched TP1 ${record.touched.tp1}, TP2 ${record.touched.tp2}, SL1 ${record.touched.sl1}, SL2 ${record.touched.sl2}. Mean paper result ${meanText} before costs.`
   );
   lines.push('Descriptive record. It validates nothing, and a touch count is not a result.');
 
@@ -280,12 +294,17 @@ export function formatLegendMessage(): string {
   return [
     'LEGEND',
     '',
-    "Every SIGNAL is an entry the paper trader's control rule just made: the v8 score of the closed 4h bar on the perpetual was above +28 (Long) or below -28 (Short).",
+    'Every SIGNAL is an entry one of two paper rules just made on a USDT perpetual. Its RULE line says which.',
+    'CONTROL: the v8 score of the closed 4h bar was above +28 (Long) or below -28 (Short).',
+    "P1-A: the v8 trend reading of the closed 4h bar was above the coin's own 90th percentile of the last 180 days and above 0 (Long), or below its 10th percentile and below 0 (Short).",
+    "P1-A failed its pre-registered test: +2.2 bps of equity a day on history, t 0.70, not distinguishable from zero, and negative once hedged. It runs by the owner's override. CONTROL lost in every view of the same test.",
+    'Each rule holds one position per coin at most, in its own paper book. Both can hold the same coin, also in opposite directions.',
     'Entry Price is the paper fill.',
     "u is the coin's median 4h true range over the last 1000 bars.",
     'SL1 = 1u (tight stop), SL2 = 2u (hard stop), TP1 = 2u, TP2 = 4u.',
-    'The four levels are an overlay. The paper trade and the demo venue trade have no target and no stop. They exit at the time stop, about 16 hours after the entry.',
-    'Replies under a signal report each level touched and how the paper trade closed.',
+    'The four levels are an overlay. No paper trade has a target or a stop. Each exits at its time stop, about 16 hours after the entry.',
+    'Only CONTROL is repeated on the demo venue, so only its signals get a demo fill line.',
+    'Replies under a signal report each level touched and how the paper trade closed. A record counts the closed signals of its own rule.',
     'No rule here is validated. This channel is a record, not advice.',
   ].join('\n');
 }
@@ -328,6 +347,7 @@ export function formatTestMessage(nowMs: number): string {
 
   const signalText = formatSignalMessage({
     signal: sampleSignal,
+    rule: SIGNAL_RULES[0],
     lateMinutes: 0,
     maxChars: 4096,
   });
