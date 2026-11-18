@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed: concise signal texts with a DESCRIPTION line and no disclaimers
+- **Why:** the owner (2026-11-18), after the notifier went live on the private channel: "make sure all the signal message is clear concise and accurate, we dont need any kind of disclaimer", with a `DESCRIPTION:` line below `RULE:`. The owner approved the exact texts first.
+- **Signal:** `DESCRIPTION:` follows `RULE:` and is built from the rule's own constants (`describeControlRule`, `describeTailRule` in `signals/types.ts`), so a retune changes it. The exit moves up beside the levels (`Exit: <time> (time stop)`, or the T80-DYN information exit with its time limit). The status lines are gone. The first reason line is cut at its first `; `, which only held the entry kind already shown on the Entry Price line.
+- **Accuracy fixes:** the T80-DYN stop reads as a loss for both sides (`Stop: 591.44 (-2.02%)`, it read `+2.02%` on a short, the same sign as its targets). The demo reply says `x bps better than paper`, `worse` or `same` (it read `gap -2.5 bps` for a better fill).
+- **Replies and the close:** a touch ends `Still open, exits <time>` (CONTROL, P1-A) or `Still open` (T80-DYN), the ambiguity line is one sentence, the close reads `Result:` and `Demo exit:`, the record line drops the tag and the touch counts, and the `Descriptive record` line is gone.
+- **Legend:** `legend:v4` replaces `legend:v3` (pinned once, an older legend still waiting is never sent): the three descriptions, the T80-DYN mechanics, the level sizes, nothing else.
+- **Unchanged:** the engine, every rule, what is posted and when, the stored rows. Messages already stored keep their old text.
+
 ### Added: the frozen Lighter market universe of the quote tape (2026-11-18)
 - **What:** `scripts/research/lighter-universe-2026-11.json`, the output of `scripts/research/lighter-universe.ts` on the 186 hourly venue-recorder runs of 2026-11-10 to 2026-11-18 and Lighter's order book list of 2026-11-18: 24 markets (BTC, ETH, SOL, XAU, SPY, XAG, NVDA, AAPL, QQQ, AMZN, TSLA, META, MU, SNDK, SPCX, XRP, MSFT, CRCL, BNB, ZEC, AMD, SKHY, EURUSD, NEAR), markets sha256 `07f0ff355d17`.
 - **Why:** the universe freeze of the horizon plan. The first run (2026-11-17, 163 runs) gave 8 markets without SOL, because the rule counts runs that priced both slippage fields and SOL had 140. The rule was not changed. The second run passes the check that BTC, ETH and SOL are in it (owner: "Install now").
