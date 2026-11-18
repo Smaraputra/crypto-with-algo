@@ -535,6 +535,26 @@ export type ExitResult =
   | { status: 'skipped'; reason: 'no_filter'; detail: string }
   | { status: 'conflict'; detail: string };
 
+/**
+ * True when the exit order that is risk-checked is the order that will be placed, on the stored open
+ * position it closes in full: same symbol, the checked position's side and quantity equal the stored
+ * ones, and the order's quantity is the position's (within 1e-9 of it).
+ */
+export function exitMatchesPosition(position: TraderPositionRecord, riskOrder: RiskOrder): boolean {
+  const checkedPosition = riskOrder.role === 'exit' ? riskOrder.position : null;
+  const qtyTolerance = position.qty * 1e-9;
+  return (
+    position.status === 'open' &&
+    riskOrder.role === 'exit' &&
+    checkedPosition !== null &&
+    riskOrder.symbol === position.symbol &&
+    checkedPosition.symbol === position.symbol &&
+    checkedPosition.side === position.side &&
+    Math.abs(checkedPosition.qty - position.qty) <= qtyTolerance &&
+    Math.abs(riskOrder.qty - position.qty) <= qtyTolerance
+  );
+}
+
 export async function executeExit(
   args: {
     /** The stored OPEN position to close in full. */
@@ -574,19 +594,7 @@ export async function executeExit(
 
   // 2. The order that is checked must be the order that is placed, on the position that is closed.
   // Result blocked with reason exit_not_reducing (and one risk_block audit row, as in step 3) unless ALL hold.
-  const checkedPosition = riskOrder.role === 'exit' ? riskOrder.position : null;
-  const qtyTolerance = position.qty * 1e-9;
-  const matchesStoredPosition =
-    position.status === 'open' &&
-    riskOrder.role === 'exit' &&
-    checkedPosition !== null &&
-    riskOrder.symbol === position.symbol &&
-    checkedPosition.symbol === position.symbol &&
-    checkedPosition.side === position.side &&
-    Math.abs(checkedPosition.qty - position.qty) <= qtyTolerance &&
-    Math.abs(riskOrder.qty - position.qty) <= qtyTolerance;
-
-  if (!matchesStoredPosition || riskOrder.role !== 'exit') {
+  if (!exitMatchesPosition(position, riskOrder) || riskOrder.role !== 'exit') {
     consumeOperatorFlatten(riskOrder);
     const detail = 'exit order does not match open position';
     await deps.store.appendAudit({
