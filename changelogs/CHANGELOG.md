@@ -15,6 +15,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Legend:** `legend:v4` replaces `legend:v3` (pinned once, an older legend still waiting is never sent): the three descriptions, the T80-DYN mechanics, the level sizes, nothing else.
 - **Unchanged:** the engine, every rule, what is posted and when, the stored rows. Messages already stored keep their old text.
 
+### Added: the frozen Lighter market universe of the quote tape (2026-11-18)
+- **What:** `scripts/research/lighter-universe-2026-11.json`, the output of `scripts/research/lighter-universe.ts` on the 186 hourly venue-recorder runs of 2026-11-10 to 2026-11-18 and Lighter's order book list of 2026-11-18: 24 markets (BTC, ETH, SOL, XAU, SPY, XAG, NVDA, AAPL, QQQ, AMZN, TSLA, META, MU, SNDK, SPCX, XRP, MSFT, CRCL, BNB, ZEC, AMD, SKHY, EURUSD, NEAR), markets sha256 `07f0ff355d17`.
+- **Why:** the universe freeze of the horizon plan. The first run (2026-11-17, 163 runs) gave 8 markets without SOL, because the rule counts runs that priced both slippage fields and SOL had 140. The rule was not changed. The second run passes the check that BTC, ETH and SOL are in it (owner: "Install now").
+- **Installed on the server 2026-11-18 16:23:57 UTC:** the tape's market file (`~/lighter-track/tools/tape-markets.json`) now holds these 24 (the 28 provisional markets lose HYPE, GOOGL, INTC, STRC, MSTR and DRAM and gain AMD and EURUSD), and `crypto-tape` was restarted (a 2.4 s process-start gap in its gaps file). The 100 ms streams of BTC, ETH and SOL, which `horizon-f1` reads, are unchanged.
+
 ### Added: the signal notifier posts the dynamic T80 book as T80-DYN
 - **Why:** engine version 3 (PR #190) trades the T80 signal in two paired paper books. The owner's decisions of 2026-11-18: only the dynamic twin `t80d` posts, on the same private channel, tagged, and P1-A and T80-DYN both post when they enter the same coin on the same bar. The static twin `t80` never posts.
 - **What it validates:** nothing. Every T80-DYN signal carries its own status line: an unvalidated paper rule on a new signal, run by the owner's override as a paired forward record.
