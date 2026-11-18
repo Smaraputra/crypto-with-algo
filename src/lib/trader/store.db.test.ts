@@ -16,6 +16,7 @@ import {
   updateOpenPosition,
   closePosition,
   listPositions,
+  listOpenPositionBooks,
   listClosedPositions,
   appendAudit,
   listAudit,
@@ -506,6 +507,18 @@ describe('trader store db integration', () => {
 
     await expect(listAuditForOrder('')).rejects.toThrow(TypeError);
     await expect(listAuditForOrder({ $ne: null } as unknown as string)).rejects.toThrow(TypeError);
+  });
+
+  it('listOpenPositionBooks lists each book with an open position once, sorted, also a book this image does not know', async () => {
+    expect(await listOpenPositionBooks()).toEqual([]);
+    await insertPosition(makePosition({ positionId: 'ob-1', book: 'p1a', symbol: 'BTCUSDT' }));
+    await insertPosition(makePosition({ positionId: 'ob-2', book: 'p1a', symbol: 'ETHUSDT' }));
+    await insertPosition(makePosition({ positionId: 'ob-3', book: 'control', symbol: 'BTCUSDT' }));
+    await closePosition('ob-3', { exitPrice: 1, exitT: 2000, exitReason: 'time stop reached', fees: 0, funding: 0, realisedPnl: 0 });
+    await insertPosition(makePosition({ positionId: 'ob-4', book: 'manual', symbol: 'SOLUSDT' }));
+    // A book written by a newer engine version, which this image's schema does not list.
+    await mongoose.connection.collection('traderpositions').insertOne({ positionId: 'ob-5', book: 't80d', symbol: 'XRPUSDT', status: 'open' });
+    expect(await listOpenPositionBooks()).toEqual(['manual', 'p1a', 't80d']);
   });
 
   it('listClosedPositions includes exitT === fromMs, excludes exitT === toMs, excludes open positions and other books, oldest first', async () => {

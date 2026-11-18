@@ -1,0 +1,4031 @@
+{
+ "accounts": [
+  {
+   "book": "control",
+   "dayKey": "2026-11-17",
+   "dayLowEquity": 998.7836951003401,
+   "equityAtDayStart": 999.8100711300799,
+   "leverage": 1,
+   "startBalance": 1000,
+   "updatedAt": 1794907800000
+  },
+  {
+   "book": "p1a",
+   "dayKey": "2026-11-17",
+   "dayLowEquity": 898.7268897302105,
+   "equityAtDayStart": 899.4549203550706,
+   "leverage": 1,
+   "startBalance": 1000,
+   "updatedAt": 1794907800000
+  },
+  {
+   "book": "manual",
+   "dayKey": "2026-11-17",
+   "dayLowEquity": 1000,
+   "equityAtDayStart": 1000,
+   "leverage": 1,
+   "startBalance": 1000,
+   "updatedAt": 1794873630000
+  }
+ ],
+ "audit": [
+  {
+   "book": null,
+   "caller": "engine",
+   "detail": {
+    "appendReadings": true,
+    "books": [
+     {
+      "book": "control",
+      "leverage": 1,
+      "ruleId": "control-v8-perp-4h",
+      "startBalance": 1000
+     },
+     {
+      "book": "p1a",
+      "leverage": 1,
+      "ruleId": "p1a-trend-tail-perp-4h",
+      "startBalance": 1000
+     },
+     {
+      "book": "manual",
+      "leverage": 1,
+      "ruleId": null,
+      "startBalance": 1000
+     }
+    ],
+    "engineVersion": 2,
+    "instanceId": "engine-test-0001",
+    "interval": "4h",
+    "symbols": [
+     "BTCUSDT",
+     "ETHUSDT",
+     "SOLUSDT"
+    ]
+   },
+   "engineVersion": 2,
+   "kind": "engine_start",
+   "symbol": null,
+   "t": 1794844740000
+  },
+  {
+   "book": "control",
+   "caller": "engine",
+   "detail": {
+    "barT": 1794816000000,
+    "intents": 0,
+    "ruleId": "control-v8-perp-4h",
+    "scores": [
+     {
+      "score": 0,
+      "status": "scored",
+      "symbol": "BTCUSDT"
+     },
+     {
+      "score": 0,
+      "status": "scored",
+      "symbol": "ETHUSDT"
+     },
+     {
+      "score": 0,
+      "status": "scored",
+      "symbol": "SOLUSDT"
+     }
+    ],
+    "skips": [
+     {
+      "reason": "late",
+      "score": 0,
+      "symbol": "BTCUSDT"
+     },
+     {
+      "reason": "late",
+      "score": 0,
+      "symbol": "ETHUSDT"
+     },
+     {
+      "reason": "late",
+      "score": 0,
+      "symbol": "SOLUSDT"
+     }
+    ]
+   },
+   "engineVersion": 2,
+   "kind": "evaluate",
+   "symbol": null,
+   "t": 1794844771000
+  },
+  {
+   "book": "p1a",
+   "caller": "engine",
+   "detail": {
+    "barT": 1794816000000,
+    "intents": 0,
+    "ruleId": "p1a-trend-tail-perp-4h",
+    "scores": [
+     {
+      "score": 0,
+      "status": "scored",
+      "symbol": "BTCUSDT"
+     },
+     {
+      "score": 0,
+      "status": "scored",
+      "symbol": "ETHUSDT"
+     },
+     {
+      "score": 0,
+      "status": "scored",
+      "symbol": "SOLUSDT"
+     }
+    ],
+    "skips": [
+     {
+      "reason": "late",
+      "score": 0,
+      "symbol": "BTCUSDT"
+     },
+     {
+      "reason": "late",
+      "score": 0,
+      "symbol": "ETHUSDT"
+     },
+     {
+      "reason": "late",
+      "score": 0,
+      "symbol": "SOLUSDT"
+     }
+    ],
+    "tail": {
+     "coins": [],
+     "historyTrusted": true,
+     "lookbackBars": 1080,
+     "lowerQ": 0.1,
+     "minReadings": 540,
+     "reading": "trend",
+     "scorerVersion": 8,
+     "upperQ": 0.9,
+     "windowReadFailed": []
+    }
+   },
+   "engineVersion": 2,
+   "kind": "evaluate",
+   "symbol": null,
+   "t": 1794844771000
+  },
+  {
+   "book": null,
+   "caller": "engine",
+   "detail": {
+    "barT": 1794816000000,
+    "computed": 0,
+    "kind": "trend",
+    "scorerVersion": 8,
+    "stored": -23,
+    "storedSource": "seed"
+   },
+   "engineVersion": 2,
+   "kind": "reading_mismatch",
+   "symbol": "BTCUSDT",
+   "t": 1794844771000
+  },
+  {
+   "book": null,
+   "caller": "engine",
+   "detail": {
+    "barT": 1794816000000,
+    "computed": 0,
+    "kind": "trend",
+    "scorerVersion": 8,
+    "stored": -10,
+    "storedSource": "seed"
+   },
+   "engineVersion": 2,
+   "kind": "reading_mismatch",
+   "symbol": "ETHUSDT",
+   "t": 1794844771000
+  },
+  {
+   "book": null,
+   "caller": "engine",
+   "detail": {
+    "barT": 1794816000000,
+    "computed": 0,
+    "kind": "trend",
+    "scorerVersion": 8,
+    "stored": 3,
+    "storedSource": "seed"
+   },
+   "engineVersion": 2,
+   "kind": "reading_mismatch",
+   "symbol": "SOLUSDT",
+   "t": 1794844771000
+  },
+  {
+   "book": "control",
+   "caller": "engine",
+   "detail": {
+    "barT": 1794830400000,
+    "intents": 2,
+    "ruleId": "control-v8-perp-4h",
+    "scores": [
+     {
+      "score": 35,
+      "status": "scored",
+      "symbol": "BTCUSDT"
+     },
+     {
+      "score": -40,
+      "status": "scored",
+      "symbol": "ETHUSDT"
+     },
+     {
+      "score": 5,
+      "status": "scored",
+      "symbol": "SOLUSDT"
+     }
+    ],
+    "skips": [
+     {
+      "reason": "inside_threshold",
+      "score": 5,
+      "symbol": "SOLUSDT"
+     }
+    ]
+   },
+   "engineVersion": 2,
+   "kind": "evaluate",
+   "symbol": null,
+   "t": 1794844876000
+  },
+  {
+   "book": "control",
+   "caller": "engine",
+   "detail": {
+    "fee": 0.04995938988,
+    "notional": 99.91877975999999,
+    "orderId": "#1",
+    "positionId": "#2",
+    "price": 100.32006,
+    "qty": 0.996,
+    "role": "entry",
+    "score": 35,
+    "side": "buy",
+    "signalBarT": 1794830400000
+   },
+   "engineVersion": 2,
+   "kind": "order_filled",
+   "symbol": "BTCUSDT",
+   "t": 1794844876000
+  },
+  {
+   "book": "control",
+   "caller": "engine",
+   "detail": {
+    "fee": 0.049989800040000004,
+    "notional": 99.97960008000001,
+    "orderId": "#3",
+    "positionId": "#4",
+    "price": 50.089980000000004,
+    "qty": 1.996,
+    "role": "entry",
+    "score": -40,
+    "side": "sell",
+    "signalBarT": 1794830400000
+   },
+   "engineVersion": 2,
+   "kind": "order_filled",
+   "symbol": "ETHUSDT",
+   "t": 1794844876000
+  },
+  {
+   "book": "p1a",
+   "caller": "engine",
+   "detail": {
+    "barT": 1794830400000,
+    "intents": 2,
+    "ruleId": "p1a-trend-tail-perp-4h",
+    "scores": [
+     {
+      "score": 55,
+      "status": "scored",
+      "symbol": "BTCUSDT"
+     },
+     {
+      "score": 10,
+      "status": "scored",
+      "symbol": "ETHUSDT"
+     },
+     {
+      "score": -58,
+      "status": "scored",
+      "symbol": "SOLUSDT"
+     }
+    ],
+    "skips": [
+     {
+      "reason": "inside_cutoffs",
+      "score": 10,
+      "symbol": "ETHUSDT"
+     }
+    ],
+    "tail": {
+     "coins": [
+      {
+       "fromBarT": 1779278400000,
+       "lower": -48,
+       "reading": 55,
+       "readingsUsed": 1080,
+       "symbol": "BTCUSDT",
+       "toBarT": 1794816000000,
+       "upper": 48.10000000000002
+      },
+      {
+       "fromBarT": 1779278400000,
+       "lower": -48.099999999999994,
+       "reading": 10,
+       "readingsUsed": 1080,
+       "symbol": "ETHUSDT",
+       "toBarT": 1794816000000,
+       "upper": 48
+      },
+      {
+       "fromBarT": 1779278400000,
+       "lower": -48,
+       "reading": -58,
+       "readingsUsed": 1080,
+       "symbol": "SOLUSDT",
+       "toBarT": 1794816000000,
+       "upper": 48
+      }
+     ],
+     "historyTrusted": true,
+     "lookbackBars": 1080,
+     "lowerQ": 0.1,
+     "minReadings": 540,
+     "reading": "trend",
+     "scorerVersion": 8,
+     "upperQ": 0.9,
+     "windowReadFailed": []
+    }
+   },
+   "engineVersion": 2,
+   "kind": "evaluate",
+   "symbol": null,
+   "t": 1794844876000
+  },
+  {
+   "book": "p1a",
+   "caller": "engine",
+   "detail": {
+    "fee": 0.04995938988,
+    "notional": 99.91877975999999,
+    "orderId": "#5",
+    "positionId": "#6",
+    "price": 100.32006,
+    "qty": 0.996,
+    "role": "entry",
+    "score": 55,
+    "side": "buy",
+    "signalBarT": 1794830400000
+   },
+   "engineVersion": 2,
+   "kind": "order_filled",
+   "symbol": "BTCUSDT",
+   "t": 1794844876000
+  },
+  {
+   "book": "p1a",
+   "caller": "engine",
+   "detail": {
+    "fee": 0.04999000000000001,
+    "notional": 99.98000000000002,
+    "orderId": "#7",
+    "positionId": "#8",
+    "price": 19.996000000000002,
+    "qty": 5,
+    "role": "entry",
+    "score": -58,
+    "side": "sell",
+    "signalBarT": 1794830400000
+   },
+   "engineVersion": 2,
+   "kind": "order_filled",
+   "symbol": "SOLUSDT",
+   "t": 1794844876000
+  },
+  {
+   "book": "control",
+   "caller": "engine",
+   "detail": {
+    "barT": 1794844800000,
+    "intents": 1,
+    "ruleId": "control-v8-perp-4h",
+    "scores": [
+     {
+      "score": 3,
+      "status": "scored",
+      "symbol": "BTCUSDT"
+     },
+     {
+      "score": -2,
+      "status": "scored",
+      "symbol": "ETHUSDT"
+     },
+     {
+      "score": 50,
+      "status": "scored",
+      "symbol": "SOLUSDT"
+     }
+    ],
+    "skips": [
+     {
+      "reason": "position_open",
+      "score": 3,
+      "symbol": "BTCUSDT"
+     },
+     {
+      "reason": "position_open",
+      "score": -2,
+      "symbol": "ETHUSDT"
+     }
+    ]
+   },
+   "engineVersion": 2,
+   "kind": "evaluate",
+   "symbol": null,
+   "t": 1794859276000
+  },
+  {
+   "book": "control",
+   "caller": "engine",
+   "detail": {
+    "detail": "trading is paused",
+    "reason": "paused",
+    "score": 50,
+    "signalBarT": 1794844800000,
+    "symbol": "SOLUSDT"
+   },
+   "engineVersion": 2,
+   "kind": "risk_block",
+   "symbol": "SOLUSDT",
+   "t": 1794859276000
+  },
+  {
+   "book": "p1a",
+   "caller": "engine",
+   "detail": {
+    "barT": 1794844800000,
+    "intents": 0,
+    "ruleId": "p1a-trend-tail-perp-4h",
+    "scores": [
+     {
+      "score": 4,
+      "status": "scored",
+      "symbol": "BTCUSDT"
+     },
+     {
+      "score": -5,
+      "status": "scored",
+      "symbol": "ETHUSDT"
+     },
+     {
+      "score": -10,
+      "status": "scored",
+      "symbol": "SOLUSDT"
+     }
+    ],
+    "skips": [
+     {
+      "reason": "position_open",
+      "score": 4,
+      "symbol": "BTCUSDT"
+     },
+     {
+      "reason": "inside_cutoffs",
+      "score": -5,
+      "symbol": "ETHUSDT"
+     },
+     {
+      "reason": "position_open",
+      "score": -10,
+      "symbol": "SOLUSDT"
+     }
+    ],
+    "tail": {
+     "coins": [
+      {
+       "fromBarT": 1779292800000,
+       "lower": -48,
+       "reading": 4,
+       "readingsUsed": 1080,
+       "symbol": "BTCUSDT",
+       "toBarT": 1794830400000,
+       "upper": 49
+      },
+      {
+       "fromBarT": 1779292800000,
+       "lower": -48.099999999999994,
+       "reading": -5,
+       "readingsUsed": 1080,
+       "symbol": "ETHUSDT",
+       "toBarT": 1794830400000,
+       "upper": 48
+      },
+      {
+       "fromBarT": 1779292800000,
+       "lower": -48.099999999999994,
+       "reading": -10,
+       "readingsUsed": 1080,
+       "symbol": "SOLUSDT",
+       "toBarT": 1794830400000,
+       "upper": 48
+      }
+     ],
+     "historyTrusted": true,
+     "lookbackBars": 1080,
+     "lowerQ": 0.1,
+     "minReadings": 540,
+     "reading": "trend",
+     "scorerVersion": 8,
+     "upperQ": 0.9,
+     "windowReadFailed": []
+    }
+   },
+   "engineVersion": 2,
+   "kind": "evaluate",
+   "symbol": null,
+   "t": 1794859276000
+  },
+  {
+   "book": "p1a",
+   "caller": "engine",
+   "detail": {
+    "fee": 2.4747524752475254,
+    "fees": 2.5247424752475256,
+    "funding": 0,
+    "orderId": "#9",
+    "positionId": "#8",
+    "price": 39.5960396039604,
+    "qty": 5,
+    "realisedPnl": -100.5249404950495,
+    "reason": "mark price reached the liquidation price",
+    "side": "buy"
+   },
+   "engineVersion": 2,
+   "kind": "liquidation",
+   "symbol": "SOLUSDT",
+   "t": 1794862800000
+  },
+  {
+   "book": "control",
+   "caller": "engine",
+   "detail": {
+    "amount": 0.00996,
+    "fundingTime": 1794873600000,
+    "late": false,
+    "markPrice": 100,
+    "markSource": "venue",
+    "positionId": "#2",
+    "rate": 0.0001
+   },
+   "engineVersion": 2,
+   "kind": "funding",
+   "symbol": "BTCUSDT",
+   "t": 1794873630000
+  },
+  {
+   "book": "p1a",
+   "caller": "engine",
+   "detail": {
+    "amount": 0.00996,
+    "fundingTime": 1794873600000,
+    "late": false,
+    "markPrice": 100,
+    "markSource": "venue",
+    "positionId": "#6",
+    "rate": 0.0001
+   },
+   "engineVersion": 2,
+   "kind": "funding",
+   "symbol": "BTCUSDT",
+   "t": 1794873630000
+  },
+  {
+   "book": "control",
+   "caller": "engine",
+   "detail": {
+    "amount": -0.009980000000000001,
+    "fundingTime": 1794873600000,
+    "late": false,
+    "markPrice": 50,
+    "markSource": "venue",
+    "positionId": "#4",
+    "rate": 0.0001
+   },
+   "engineVersion": 2,
+   "kind": "funding",
+   "symbol": "ETHUSDT",
+   "t": 1794873630000
+  },
+  {
+   "book": "control",
+   "caller": "engine",
+   "detail": {
+    "barT": 1794859200000,
+    "intents": 0,
+    "ruleId": "control-v8-perp-4h",
+    "scores": [
+     {
+      "score": 10,
+      "status": "scored",
+      "symbol": "BTCUSDT"
+     },
+     {
+      "score": -45,
+      "status": "scored",
+      "symbol": "ETHUSDT"
+     },
+     {
+      "score": -3,
+      "status": "scored",
+      "symbol": "SOLUSDT"
+     }
+    ],
+    "skips": [
+     {
+      "reason": "position_open",
+      "score": 10,
+      "symbol": "BTCUSDT"
+     },
+     {
+      "reason": "position_open",
+      "score": -45,
+      "symbol": "ETHUSDT"
+     },
+     {
+      "reason": "inside_threshold",
+      "score": -3,
+      "symbol": "SOLUSDT"
+     }
+    ]
+   },
+   "engineVersion": 2,
+   "kind": "evaluate",
+   "symbol": null,
+   "t": 1794873676000
+  },
+  {
+   "book": "p1a",
+   "caller": "engine",
+   "detail": {
+    "barT": 1794859200000,
+    "intents": 1,
+    "ruleId": "p1a-trend-tail-perp-4h",
+    "scores": [
+     {
+      "score": 12,
+      "status": "scored",
+      "symbol": "BTCUSDT"
+     },
+     {
+      "score": -59,
+      "status": "scored",
+      "symbol": "ETHUSDT"
+     },
+     {
+      "score": 2,
+      "status": "scored",
+      "symbol": "SOLUSDT"
+     }
+    ],
+    "skips": [
+     {
+      "reason": "position_open",
+      "score": 12,
+      "symbol": "BTCUSDT"
+     },
+     {
+      "reason": "inside_cutoffs",
+      "score": 2,
+      "symbol": "SOLUSDT"
+     }
+    ],
+    "tail": {
+     "coins": [
+      {
+       "fromBarT": 1779307200000,
+       "lower": -48,
+       "reading": 12,
+       "readingsUsed": 1080,
+       "symbol": "BTCUSDT",
+       "toBarT": 1794844800000,
+       "upper": 48.10000000000002
+      },
+      {
+       "fromBarT": 1779307200000,
+       "lower": -48,
+       "reading": -59,
+       "readingsUsed": 1080,
+       "symbol": "ETHUSDT",
+       "toBarT": 1794844800000,
+       "upper": 48
+      },
+      {
+       "fromBarT": 1779307200000,
+       "lower": -48.099999999999994,
+       "reading": 2,
+       "readingsUsed": 1080,
+       "symbol": "SOLUSDT",
+       "toBarT": 1794844800000,
+       "upper": 48
+      }
+     ],
+     "historyTrusted": true,
+     "lookbackBars": 1080,
+     "lowerQ": 0.1,
+     "minReadings": 540,
+     "reading": "trend",
+     "scorerVersion": 8,
+     "upperQ": 0.9,
+     "windowReadFailed": []
+    }
+   },
+   "engineVersion": 2,
+   "kind": "evaluate",
+   "symbol": null,
+   "t": 1794873676000
+  },
+  {
+   "book": "p1a",
+   "caller": "engine",
+   "detail": {
+    "fee": 0.04495575705,
+    "notional": 89.9115141,
+    "orderId": "#10",
+    "positionId": "#11",
+    "price": 50.089980000000004,
+    "qty": 1.795,
+    "role": "entry",
+    "score": -59,
+    "side": "sell",
+    "signalBarT": 1794859200000
+   },
+   "engineVersion": 2,
+   "kind": "order_filled",
+   "symbol": "ETHUSDT",
+   "t": 1794873676000
+  },
+  {
+   "book": null,
+   "caller": "engine",
+   "detail": {
+    "appendReadings": true,
+    "books": [
+     {
+      "book": "control",
+      "leverage": 1,
+      "ruleId": "control-v8-perp-4h",
+      "startBalance": 1000
+     },
+     {
+      "book": "p1a",
+      "leverage": 1,
+      "ruleId": "p1a-trend-tail-perp-4h",
+      "startBalance": 1000
+     },
+     {
+      "book": "manual",
+      "leverage": 1,
+      "ruleId": null,
+      "startBalance": 1000
+     }
+    ],
+    "engineVersion": 2,
+    "instanceId": "engine-golden-0002",
+    "interval": "4h",
+    "symbols": [
+     "BTCUSDT",
+     "ETHUSDT",
+     "SOLUSDT"
+    ]
+   },
+   "engineVersion": 2,
+   "kind": "engine_start",
+   "symbol": null,
+   "t": 1794880810000
+  },
+  {
+   "book": "control",
+   "caller": "engine",
+   "detail": {
+    "barT": 1794873600000,
+    "intents": 0,
+    "ruleId": "control-v8-perp-4h",
+    "scores": [
+     {
+      "score": 40,
+      "status": "scored",
+      "symbol": "BTCUSDT"
+     },
+     {
+      "score": 1,
+      "status": "scored",
+      "symbol": "ETHUSDT"
+     },
+     {
+      "score": 1,
+      "status": "scored",
+      "symbol": "SOLUSDT"
+     }
+    ],
+    "skips": [
+     {
+      "reason": "late",
+      "score": 40,
+      "symbol": "BTCUSDT"
+     },
+     {
+      "reason": "late",
+      "score": 1,
+      "symbol": "ETHUSDT"
+     },
+     {
+      "reason": "late",
+      "score": 1,
+      "symbol": "SOLUSDT"
+     }
+    ]
+   },
+   "engineVersion": 2,
+   "kind": "evaluate",
+   "symbol": null,
+   "t": 1794891601000
+  },
+  {
+   "book": "p1a",
+   "caller": "engine",
+   "detail": {
+    "barT": 1794873600000,
+    "intents": 0,
+    "ruleId": "p1a-trend-tail-perp-4h",
+    "scores": [
+     {
+      "score": 57,
+      "status": "scored",
+      "symbol": "BTCUSDT"
+     },
+     {
+      "score": 1,
+      "status": "scored",
+      "symbol": "ETHUSDT"
+     },
+     {
+      "score": 1,
+      "status": "scored",
+      "symbol": "SOLUSDT"
+     }
+    ],
+    "skips": [
+     {
+      "reason": "late",
+      "score": 57,
+      "symbol": "BTCUSDT"
+     },
+     {
+      "reason": "late",
+      "score": 1,
+      "symbol": "ETHUSDT"
+     },
+     {
+      "reason": "late",
+      "score": 1,
+      "symbol": "SOLUSDT"
+     }
+    ],
+    "tail": {
+     "coins": [],
+     "historyTrusted": true,
+     "lookbackBars": 1080,
+     "lowerQ": 0.1,
+     "minReadings": 540,
+     "reading": "trend",
+     "scorerVersion": 8,
+     "upperQ": 0.9,
+     "windowReadFailed": []
+    }
+   },
+   "engineVersion": 2,
+   "kind": "evaluate",
+   "symbol": null,
+   "t": 1794891601000
+  },
+  {
+   "book": "control",
+   "caller": "engine",
+   "detail": {
+    "fee": 0.049989200160000004,
+    "fees": 0.09994859004000001,
+    "funding": 0.00996,
+    "operatorFlatten": false,
+    "orderId": "#12",
+    "positionId": "#2",
+    "price": 100.37992000000001,
+    "qty": 0.996,
+    "realisedPnl": -0.05028803003998539,
+    "reason": "time stop reached",
+    "side": "sell"
+   },
+   "engineVersion": 2,
+   "kind": "position_closed",
+   "symbol": "BTCUSDT",
+   "t": 1794902400000
+  },
+  {
+   "book": "control",
+   "caller": "engine",
+   "detail": {
+    "fee": 0.05020943988,
+    "fees": 0.10019923992,
+    "funding": -0.009980000000000001,
+    "operatorFlatten": false,
+    "orderId": "#13",
+    "positionId": "#4",
+    "price": 50.31005999999999,
+    "qty": 1.996,
+    "realisedPnl": -0.5294989199199776,
+    "reason": "time stop reached",
+    "side": "buy"
+   },
+   "engineVersion": 2,
+   "kind": "position_closed",
+   "symbol": "ETHUSDT",
+   "t": 1794902400000
+  },
+  {
+   "book": "p1a",
+   "caller": "engine",
+   "detail": {
+    "fee": 0.049989200160000004,
+    "fees": 0.09994859004000001,
+    "funding": 0.00996,
+    "operatorFlatten": false,
+    "orderId": "#14",
+    "positionId": "#6",
+    "price": 100.37992000000001,
+    "qty": 0.996,
+    "realisedPnl": -0.05028803003998539,
+    "reason": "time stop reached",
+    "side": "sell"
+   },
+   "engineVersion": 2,
+   "kind": "position_closed",
+   "symbol": "BTCUSDT",
+   "t": 1794902400000
+  },
+  {
+   "book": "control",
+   "caller": "engine",
+   "detail": {
+    "amount": -0.00498,
+    "fundingTime": 1794902400000,
+    "late": true,
+    "markPrice": 100,
+    "markSource": "venue",
+    "positionId": "#2",
+    "rate": -0.00005
+   },
+   "engineVersion": 2,
+   "kind": "funding",
+   "symbol": "BTCUSDT",
+   "t": 1794902400000
+  },
+  {
+   "book": "p1a",
+   "caller": "engine",
+   "detail": {
+    "amount": -0.00498,
+    "fundingTime": 1794902400000,
+    "late": true,
+    "markPrice": 100,
+    "markSource": "venue",
+    "positionId": "#6",
+    "rate": -0.00005
+   },
+   "engineVersion": 2,
+   "kind": "funding",
+   "symbol": "BTCUSDT",
+   "t": 1794902400000
+  },
+  {
+   "book": "control",
+   "caller": "engine",
+   "detail": {
+    "amount": 0.0049900000000000005,
+    "fundingTime": 1794902400000,
+    "late": true,
+    "markPrice": 50,
+    "markSource": "venue",
+    "positionId": "#4",
+    "rate": -0.00005
+   },
+   "engineVersion": 2,
+   "kind": "funding",
+   "symbol": "ETHUSDT",
+   "t": 1794902400000
+  },
+  {
+   "book": "p1a",
+   "caller": "engine",
+   "detail": {
+    "amount": 0.0044875,
+    "fundingTime": 1794902400000,
+    "late": false,
+    "markPrice": 50,
+    "markSource": "venue",
+    "positionId": "#11",
+    "rate": -0.00005
+   },
+   "engineVersion": 2,
+   "kind": "funding",
+   "symbol": "ETHUSDT",
+   "t": 1794902400000
+  },
+  {
+   "book": "control",
+   "caller": "engine",
+   "detail": {
+    "barT": 1794888000000,
+    "intents": 1,
+    "ruleId": "control-v8-perp-4h",
+    "scores": [
+     {
+      "score": 33,
+      "status": "scored",
+      "symbol": "BTCUSDT"
+     },
+     {
+      "score": -1,
+      "status": "scored",
+      "symbol": "ETHUSDT"
+     },
+     {
+      "score": 2,
+      "status": "scored",
+      "symbol": "SOLUSDT"
+     }
+    ],
+    "skips": [
+     {
+      "reason": "inside_threshold",
+      "score": -1,
+      "symbol": "ETHUSDT"
+     },
+     {
+      "reason": "inside_threshold",
+      "score": 2,
+      "symbol": "SOLUSDT"
+     }
+    ]
+   },
+   "engineVersion": 2,
+   "kind": "evaluate",
+   "symbol": null,
+   "t": 1794902476000
+  },
+  {
+   "book": "control",
+   "caller": "engine",
+   "detail": {
+    "fee": 0.0499584897,
+    "notional": 99.9169794,
+    "orderId": "#15",
+    "positionId": "#16",
+    "price": 100.5201,
+    "qty": 0.994,
+    "role": "entry",
+    "score": 33,
+    "side": "buy",
+    "signalBarT": 1794888000000
+   },
+   "engineVersion": 2,
+   "kind": "order_filled",
+   "symbol": "BTCUSDT",
+   "t": 1794902476000
+  },
+  {
+   "book": "p1a",
+   "caller": "engine",
+   "detail": {
+    "barT": 1794888000000,
+    "intents": 1,
+    "ruleId": "p1a-trend-tail-perp-4h",
+    "scores": [
+     {
+      "score": 52,
+      "status": "scored",
+      "symbol": "BTCUSDT"
+     },
+     {
+      "score": -1,
+      "status": "scored",
+      "symbol": "ETHUSDT"
+     },
+     {
+      "score": 3,
+      "status": "scored",
+      "symbol": "SOLUSDT"
+     }
+    ],
+    "skips": [
+     {
+      "reason": "position_open",
+      "score": -1,
+      "symbol": "ETHUSDT"
+     },
+     {
+      "reason": "inside_cutoffs",
+      "score": 3,
+      "symbol": "SOLUSDT"
+     }
+    ],
+    "tail": {
+     "coins": [
+      {
+       "fromBarT": 1779336000000,
+       "lower": -48,
+       "reading": 52,
+       "readingsUsed": 1080,
+       "symbol": "BTCUSDT",
+       "toBarT": 1794873600000,
+       "upper": 49
+      },
+      {
+       "fromBarT": 1779336000000,
+       "lower": -48.099999999999994,
+       "reading": -1,
+       "readingsUsed": 1080,
+       "symbol": "ETHUSDT",
+       "toBarT": 1794873600000,
+       "upper": 48
+      },
+      {
+       "fromBarT": 1779336000000,
+       "lower": -48.099999999999994,
+       "reading": 3,
+       "readingsUsed": 1080,
+       "symbol": "SOLUSDT",
+       "toBarT": 1794873600000,
+       "upper": 48
+      }
+     ],
+     "historyTrusted": true,
+     "lookbackBars": 1080,
+     "lowerQ": 0.1,
+     "minReadings": 540,
+     "reading": "trend",
+     "scorerVersion": 8,
+     "upperQ": 0.9,
+     "windowReadFailed": []
+    }
+   },
+   "engineVersion": 2,
+   "kind": "evaluate",
+   "symbol": null,
+   "t": 1794902476000
+  },
+  {
+   "book": "p1a",
+   "caller": "engine",
+   "detail": {
+    "fee": 0.044932484700000004,
+    "notional": 89.8649694,
+    "orderId": "#17",
+    "positionId": "#18",
+    "price": 100.5201,
+    "qty": 0.894,
+    "role": "entry",
+    "score": 52,
+    "side": "buy",
+    "signalBarT": 1794888000000
+   },
+   "engineVersion": 2,
+   "kind": "order_filled",
+   "symbol": "BTCUSDT",
+   "t": 1794902476000
+  },
+  {
+   "book": "control",
+   "caller": "golden-op",
+   "detail": {
+    "fee": 0.04969006,
+    "fees": 0.0996485497,
+    "funding": 0,
+    "operatorFlatten": true,
+    "orderId": "#19",
+    "positionId": "#16",
+    "price": 99.98,
+    "qty": 0.994,
+    "realisedPnl": -0.6365079496999955,
+    "reason": "operator flatten",
+    "side": "sell"
+   },
+   "engineVersion": 2,
+   "kind": "position_closed",
+   "symbol": "BTCUSDT",
+   "t": 1794906005000
+  },
+  {
+   "book": "p1a",
+   "caller": "golden-op",
+   "detail": {
+    "fee": 0.04497374295,
+    "fees": 0.0899295,
+    "funding": 0.0044875,
+    "operatorFlatten": true,
+    "orderId": "#20",
+    "positionId": "#11",
+    "price": 50.11002,
+    "qty": 1.795,
+    "realisedPnl": -0.13038879999999015,
+    "reason": "operator flatten",
+    "side": "buy"
+   },
+   "engineVersion": 2,
+   "kind": "position_closed",
+   "symbol": "ETHUSDT",
+   "t": 1794906005000
+  },
+  {
+   "book": "p1a",
+   "caller": "golden-op",
+   "detail": {
+    "fee": 0.04469106,
+    "fees": 0.0896235447,
+    "funding": 0,
+    "operatorFlatten": true,
+    "orderId": "#21",
+    "positionId": "#18",
+    "price": 99.98,
+    "qty": 0.894,
+    "realisedPnl": -0.5724729446999959,
+    "reason": "operator flatten",
+    "side": "sell"
+   },
+   "engineVersion": 2,
+   "kind": "position_closed",
+   "symbol": "BTCUSDT",
+   "t": 1794906005000
+  },
+  {
+   "book": null,
+   "caller": "golden-op",
+   "detail": {},
+   "engineVersion": 2,
+   "kind": "flatten_done",
+   "symbol": null,
+   "t": 1794906005000
+  }
+ ],
+ "fetchFundingCalls": [
+  {
+   "endTime": 1794848400000,
+   "startTime": 1794844876000,
+   "symbol": "BTCUSDT"
+  },
+  {
+   "endTime": 1794848400000,
+   "startTime": 1794844876000,
+   "symbol": "ETHUSDT"
+  },
+  {
+   "endTime": 1794848400000,
+   "startTime": 1794844876000,
+   "symbol": "SOLUSDT"
+  },
+  {
+   "endTime": 1794852000000,
+   "startTime": 1794844876000,
+   "symbol": "BTCUSDT"
+  },
+  {
+   "endTime": 1794852000000,
+   "startTime": 1794844876000,
+   "symbol": "ETHUSDT"
+  },
+  {
+   "endTime": 1794852000000,
+   "startTime": 1794844876000,
+   "symbol": "SOLUSDT"
+  },
+  {
+   "endTime": 1794855600000,
+   "startTime": 1794844876000,
+   "symbol": "BTCUSDT"
+  },
+  {
+   "endTime": 1794855600000,
+   "startTime": 1794844876000,
+   "symbol": "ETHUSDT"
+  },
+  {
+   "endTime": 1794855600000,
+   "startTime": 1794844876000,
+   "symbol": "SOLUSDT"
+  },
+  {
+   "endTime": 1794857400000,
+   "startTime": 1794844876000,
+   "symbol": "BTCUSDT"
+  },
+  {
+   "endTime": 1794857400000,
+   "startTime": 1794844876000,
+   "symbol": "ETHUSDT"
+  },
+  {
+   "endTime": 1794857400000,
+   "startTime": 1794844876000,
+   "symbol": "SOLUSDT"
+  },
+  {
+   "endTime": 1794859275000,
+   "startTime": 1794844876000,
+   "symbol": "BTCUSDT"
+  },
+  {
+   "endTime": 1794859275000,
+   "startTime": 1794844876000,
+   "symbol": "ETHUSDT"
+  },
+  {
+   "endTime": 1794859275000,
+   "startTime": 1794844876000,
+   "symbol": "SOLUSDT"
+  },
+  {
+   "endTime": 1794861000000,
+   "startTime": 1794844876000,
+   "symbol": "BTCUSDT"
+  },
+  {
+   "endTime": 1794861000000,
+   "startTime": 1794844876000,
+   "symbol": "ETHUSDT"
+  },
+  {
+   "endTime": 1794861000000,
+   "startTime": 1794844876000,
+   "symbol": "SOLUSDT"
+  },
+  {
+   "endTime": 1794862800000,
+   "startTime": 1794844876000,
+   "symbol": "BTCUSDT"
+  },
+  {
+   "endTime": 1794862800000,
+   "startTime": 1794844876000,
+   "symbol": "ETHUSDT"
+  },
+  {
+   "endTime": 1794862800000,
+   "startTime": 1794844876000,
+   "symbol": "SOLUSDT"
+  },
+  {
+   "endTime": 1794864600000,
+   "startTime": 1794844876000,
+   "symbol": "BTCUSDT"
+  },
+  {
+   "endTime": 1794864600000,
+   "startTime": 1794844876000,
+   "symbol": "ETHUSDT"
+  },
+  {
+   "endTime": 1794864600000,
+   "startTime": 1794844876000,
+   "symbol": "SOLUSDT"
+  },
+  {
+   "endTime": 1794871800000,
+   "startTime": 1794844876000,
+   "symbol": "BTCUSDT"
+  },
+  {
+   "endTime": 1794871800000,
+   "startTime": 1794844876000,
+   "symbol": "ETHUSDT"
+  },
+  {
+   "endTime": 1794871800000,
+   "startTime": 1794844876000,
+   "symbol": "SOLUSDT"
+  },
+  {
+   "endTime": 1794873630000,
+   "startTime": 1794844876000,
+   "symbol": "BTCUSDT"
+  },
+  {
+   "endTime": 1794873630000,
+   "startTime": 1794844876000,
+   "symbol": "ETHUSDT"
+  },
+  {
+   "endTime": 1794873630000,
+   "startTime": 1794844876000,
+   "symbol": "SOLUSDT"
+  },
+  {
+   "endTime": 1794877200000,
+   "startTime": 1794844876000,
+   "symbol": "BTCUSDT"
+  },
+  {
+   "endTime": 1794877200000,
+   "startTime": 1794844876000,
+   "symbol": "ETHUSDT"
+  },
+  {
+   "endTime": 1794877200000,
+   "startTime": 1794844876000,
+   "symbol": "SOLUSDT"
+  },
+  {
+   "endTime": 1794880811000,
+   "startTime": 1794844876000,
+   "symbol": "BTCUSDT"
+  },
+  {
+   "endTime": 1794880811000,
+   "startTime": 1794844876000,
+   "symbol": "ETHUSDT"
+  },
+  {
+   "endTime": 1794880811000,
+   "startTime": 1794844876000,
+   "symbol": "SOLUSDT"
+  },
+  {
+   "endTime": 1794886200000,
+   "startTime": 1794844876000,
+   "symbol": "BTCUSDT"
+  },
+  {
+   "endTime": 1794886200000,
+   "startTime": 1794844876000,
+   "symbol": "ETHUSDT"
+  },
+  {
+   "endTime": 1794886200000,
+   "startTime": 1794844876000,
+   "symbol": "SOLUSDT"
+  },
+  {
+   "endTime": 1794888075000,
+   "startTime": 1794844876000,
+   "symbol": "BTCUSDT"
+  },
+  {
+   "endTime": 1794888075000,
+   "startTime": 1794844876000,
+   "symbol": "ETHUSDT"
+  },
+  {
+   "endTime": 1794888075000,
+   "startTime": 1794844876000,
+   "symbol": "SOLUSDT"
+  },
+  {
+   "endTime": 1794891600000,
+   "startTime": 1794844876000,
+   "symbol": "BTCUSDT"
+  },
+  {
+   "endTime": 1794891600000,
+   "startTime": 1794844876000,
+   "symbol": "ETHUSDT"
+  },
+  {
+   "endTime": 1794891600000,
+   "startTime": 1794844876000,
+   "symbol": "SOLUSDT"
+  },
+  {
+   "endTime": 1794900600000,
+   "startTime": 1794844876000,
+   "symbol": "BTCUSDT"
+  },
+  {
+   "endTime": 1794900600000,
+   "startTime": 1794844876000,
+   "symbol": "ETHUSDT"
+  },
+  {
+   "endTime": 1794900600000,
+   "startTime": 1794844876000,
+   "symbol": "SOLUSDT"
+  },
+  {
+   "endTime": 1794902400000,
+   "startTime": 1794844876000,
+   "symbol": "BTCUSDT"
+  },
+  {
+   "endTime": 1794902400000,
+   "startTime": 1794844876000,
+   "symbol": "ETHUSDT"
+  },
+  {
+   "endTime": 1794902400000,
+   "startTime": 1794844876000,
+   "symbol": "SOLUSDT"
+  },
+  {
+   "endTime": 1794906005000,
+   "startTime": 1794844876000,
+   "symbol": "BTCUSDT"
+  },
+  {
+   "endTime": 1794906005000,
+   "startTime": 1794844876000,
+   "symbol": "ETHUSDT"
+  },
+  {
+   "endTime": 1794906005000,
+   "startTime": 1794844876000,
+   "symbol": "SOLUSDT"
+  },
+  {
+   "endTime": 1794907800000,
+   "startTime": 1794844876000,
+   "symbol": "BTCUSDT"
+  },
+  {
+   "endTime": 1794907800000,
+   "startTime": 1794844876000,
+   "symbol": "ETHUSDT"
+  },
+  {
+   "endTime": 1794907800000,
+   "startTime": 1794844876000,
+   "symbol": "SOLUSDT"
+  }
+ ],
+ "fills": [
+  {
+   "ask": 100.3,
+   "bid": 100.2,
+   "book": "control",
+   "engineVersion": 2,
+   "fee": 0.04995938988,
+   "fillId": "id-1:1",
+   "liquidity": "taker",
+   "orderId": "#1",
+   "price": 100.32006,
+   "qty": 0.996,
+   "side": "buy",
+   "symbol": "BTCUSDT",
+   "t": 1794844876000
+  },
+  {
+   "ask": 50.2,
+   "bid": 50.1,
+   "book": "control",
+   "engineVersion": 2,
+   "fee": 0.049989800040000004,
+   "fillId": "id-3:1",
+   "liquidity": "taker",
+   "orderId": "#3",
+   "price": 50.089980000000004,
+   "qty": 1.996,
+   "side": "sell",
+   "symbol": "ETHUSDT",
+   "t": 1794844876000
+  },
+  {
+   "ask": 100.3,
+   "bid": 100.2,
+   "book": "p1a",
+   "engineVersion": 2,
+   "fee": 0.04995938988,
+   "fillId": "id-5:1",
+   "liquidity": "taker",
+   "orderId": "#5",
+   "price": 100.32006,
+   "qty": 0.996,
+   "side": "buy",
+   "symbol": "BTCUSDT",
+   "t": 1794844876000
+  },
+  {
+   "ask": 20.1,
+   "bid": 20,
+   "book": "p1a",
+   "engineVersion": 2,
+   "fee": 0.04999000000000001,
+   "fillId": "id-7:1",
+   "liquidity": "taker",
+   "orderId": "#7",
+   "price": 19.996000000000002,
+   "qty": 5,
+   "side": "sell",
+   "symbol": "SOLUSDT",
+   "t": 1794844876000
+  },
+  {
+   "ask": 44.3,
+   "bid": 44.2,
+   "book": "p1a",
+   "engineVersion": 2,
+   "fee": 2.4747524752475254,
+   "fillId": "id-9:1",
+   "liquidity": "taker",
+   "orderId": "#9",
+   "price": 39.5960396039604,
+   "qty": 5,
+   "side": "buy",
+   "symbol": "SOLUSDT",
+   "t": 1794862800000
+  },
+  {
+   "ask": 50.2,
+   "bid": 50.1,
+   "book": "p1a",
+   "engineVersion": 2,
+   "fee": 0.04495575705,
+   "fillId": "id-10:1",
+   "liquidity": "taker",
+   "orderId": "#10",
+   "price": 50.089980000000004,
+   "qty": 1.795,
+   "side": "sell",
+   "symbol": "ETHUSDT",
+   "t": 1794873676000
+  },
+  {
+   "ask": 100.5,
+   "bid": 100.4,
+   "book": "control",
+   "engineVersion": 2,
+   "fee": 0.049989200160000004,
+   "fillId": "id-12:1",
+   "liquidity": "taker",
+   "orderId": "#12",
+   "price": 100.37992000000001,
+   "qty": 0.996,
+   "side": "sell",
+   "symbol": "BTCUSDT",
+   "t": 1794902400000
+  },
+  {
+   "ask": 50.3,
+   "bid": 50.2,
+   "book": "control",
+   "engineVersion": 2,
+   "fee": 0.05020943988,
+   "fillId": "id-13:1",
+   "liquidity": "taker",
+   "orderId": "#13",
+   "price": 50.31005999999999,
+   "qty": 1.996,
+   "side": "buy",
+   "symbol": "ETHUSDT",
+   "t": 1794902400000
+  },
+  {
+   "ask": 100.5,
+   "bid": 100.4,
+   "book": "p1a",
+   "engineVersion": 2,
+   "fee": 0.049989200160000004,
+   "fillId": "id-14:1",
+   "liquidity": "taker",
+   "orderId": "#14",
+   "price": 100.37992000000001,
+   "qty": 0.996,
+   "side": "sell",
+   "symbol": "BTCUSDT",
+   "t": 1794902400000
+  },
+  {
+   "ask": 100.5,
+   "bid": 100.4,
+   "book": "control",
+   "engineVersion": 2,
+   "fee": 0.0499584897,
+   "fillId": "id-15:1",
+   "liquidity": "taker",
+   "orderId": "#15",
+   "price": 100.5201,
+   "qty": 0.994,
+   "side": "buy",
+   "symbol": "BTCUSDT",
+   "t": 1794902476000
+  },
+  {
+   "ask": 100.5,
+   "bid": 100.4,
+   "book": "p1a",
+   "engineVersion": 2,
+   "fee": 0.044932484700000004,
+   "fillId": "id-17:1",
+   "liquidity": "taker",
+   "orderId": "#17",
+   "price": 100.5201,
+   "qty": 0.894,
+   "side": "buy",
+   "symbol": "BTCUSDT",
+   "t": 1794902476000
+  },
+  {
+   "ask": 100.1,
+   "bid": 100,
+   "book": "control",
+   "engineVersion": 2,
+   "fee": 0.04969006,
+   "fillId": "id-19:1",
+   "liquidity": "taker",
+   "orderId": "#19",
+   "price": 99.98,
+   "qty": 0.994,
+   "side": "sell",
+   "symbol": "BTCUSDT",
+   "t": 1794906005000
+  },
+  {
+   "ask": 50.1,
+   "bid": 50,
+   "book": "p1a",
+   "engineVersion": 2,
+   "fee": 0.04497374295,
+   "fillId": "id-20:1",
+   "liquidity": "taker",
+   "orderId": "#20",
+   "price": 50.11002,
+   "qty": 1.795,
+   "side": "buy",
+   "symbol": "ETHUSDT",
+   "t": 1794906005000
+  },
+  {
+   "ask": 100.1,
+   "bid": 100,
+   "book": "p1a",
+   "engineVersion": 2,
+   "fee": 0.04469106,
+   "fillId": "id-21:1",
+   "liquidity": "taker",
+   "orderId": "#21",
+   "price": 99.98,
+   "qty": 0.894,
+   "side": "sell",
+   "symbol": "BTCUSDT",
+   "t": 1794906005000
+  }
+ ],
+ "funding": [
+  {
+   "amount": 0.00996,
+   "book": "control",
+   "fundingTime": 1794873600000,
+   "markPrice": 100,
+   "markSource": "venue",
+   "positionId": "#2",
+   "qty": 0.996,
+   "rate": 0.0001,
+   "recordedAt": 1794873630000,
+   "side": "long",
+   "symbol": "BTCUSDT"
+  },
+  {
+   "amount": 0.00996,
+   "book": "p1a",
+   "fundingTime": 1794873600000,
+   "markPrice": 100,
+   "markSource": "venue",
+   "positionId": "#6",
+   "qty": 0.996,
+   "rate": 0.0001,
+   "recordedAt": 1794873630000,
+   "side": "long",
+   "symbol": "BTCUSDT"
+  },
+  {
+   "amount": -0.009980000000000001,
+   "book": "control",
+   "fundingTime": 1794873600000,
+   "markPrice": 50,
+   "markSource": "venue",
+   "positionId": "#4",
+   "qty": 1.996,
+   "rate": 0.0001,
+   "recordedAt": 1794873630000,
+   "side": "short",
+   "symbol": "ETHUSDT"
+  },
+  {
+   "amount": -0.00498,
+   "book": "control",
+   "fundingTime": 1794902400000,
+   "markPrice": 100,
+   "markSource": "venue",
+   "positionId": "#2",
+   "qty": 0.996,
+   "rate": -0.00005,
+   "recordedAt": 1794902400000,
+   "side": "long",
+   "symbol": "BTCUSDT"
+  },
+  {
+   "amount": -0.00498,
+   "book": "p1a",
+   "fundingTime": 1794902400000,
+   "markPrice": 100,
+   "markSource": "venue",
+   "positionId": "#6",
+   "qty": 0.996,
+   "rate": -0.00005,
+   "recordedAt": 1794902400000,
+   "side": "long",
+   "symbol": "BTCUSDT"
+  },
+  {
+   "amount": 0.0049900000000000005,
+   "book": "control",
+   "fundingTime": 1794902400000,
+   "markPrice": 50,
+   "markSource": "venue",
+   "positionId": "#4",
+   "qty": 1.996,
+   "rate": -0.00005,
+   "recordedAt": 1794902400000,
+   "side": "short",
+   "symbol": "ETHUSDT"
+  },
+  {
+   "amount": 0.0044875,
+   "book": "p1a",
+   "fundingTime": 1794902400000,
+   "markPrice": 50,
+   "markSource": "venue",
+   "positionId": "#11",
+   "qty": 1.795,
+   "rate": -0.00005,
+   "recordedAt": 1794902400000,
+   "side": "short",
+   "symbol": "ETHUSDT"
+  }
+ ],
+ "logs": [
+  {
+   "data": {
+    "charged": 0,
+    "errorCount": 0,
+    "event": "accrueFunding_settled",
+    "reconciled": 0,
+    "skippedNoMark": 0
+   },
+   "event": "info"
+  },
+  {
+   "data": {
+    "barT": 1794816000000,
+    "computed": 0,
+    "event": "reading_mismatch",
+    "stored": -23,
+    "storedSource": "seed",
+    "symbol": "BTCUSDT"
+   },
+   "event": "error"
+  },
+  {
+   "data": {
+    "barT": 1794816000000,
+    "computed": 0,
+    "event": "reading_mismatch",
+    "stored": -10,
+    "storedSource": "seed",
+    "symbol": "ETHUSDT"
+   },
+   "event": "error"
+  },
+  {
+   "data": {
+    "barT": 1794816000000,
+    "computed": 0,
+    "event": "reading_mismatch",
+    "stored": 3,
+    "storedSource": "seed",
+    "symbol": "SOLUSDT"
+   },
+   "event": "error"
+  },
+  {
+   "data": {
+    "charged": 0,
+    "errorCount": 0,
+    "event": "accrueFunding_settled",
+    "reconciled": 0,
+    "skippedNoMark": 0
+   },
+   "event": "info"
+  },
+  {
+   "data": {
+    "charged": 0,
+    "errorCount": 0,
+    "event": "accrueFunding_settled",
+    "reconciled": 0,
+    "skippedNoMark": 0
+   },
+   "event": "info"
+  },
+  {
+   "data": {
+    "charged": 0,
+    "errorCount": 0,
+    "event": "accrueFunding_settled",
+    "reconciled": 0,
+    "skippedNoMark": 0
+   },
+   "event": "info"
+  },
+  {
+   "data": {
+    "charged": 0,
+    "errorCount": 0,
+    "event": "accrueFunding_settled",
+    "reconciled": 0,
+    "skippedNoMark": 0
+   },
+   "event": "info"
+  },
+  {
+   "data": {
+    "charged": 0,
+    "errorCount": 0,
+    "event": "accrueFunding_settled",
+    "reconciled": 0,
+    "skippedNoMark": 0
+   },
+   "event": "info"
+  },
+  {
+   "data": {
+    "charged": 0,
+    "errorCount": 0,
+    "event": "accrueFunding_settled",
+    "reconciled": 0,
+    "skippedNoMark": 0
+   },
+   "event": "info"
+  },
+  {
+   "data": {
+    "charged": 0,
+    "errorCount": 0,
+    "event": "accrueFunding_settled",
+    "reconciled": 0,
+    "skippedNoMark": 0
+   },
+   "event": "info"
+  },
+  {
+   "data": {
+    "charged": 0,
+    "errorCount": 0,
+    "event": "accrueFunding_settled",
+    "reconciled": 0,
+    "skippedNoMark": 0
+   },
+   "event": "info"
+  },
+  {
+   "data": {
+    "charged": 0,
+    "errorCount": 0,
+    "event": "accrueFunding_settled",
+    "reconciled": 0,
+    "skippedNoMark": 0
+   },
+   "event": "info"
+  },
+  {
+   "data": {
+    "charged": 3,
+    "errorCount": 0,
+    "event": "accrueFunding_settled",
+    "reconciled": 3,
+    "skippedNoMark": 0
+   },
+   "event": "info"
+  },
+  {
+   "data": {
+    "charged": 0,
+    "errorCount": 0,
+    "event": "accrueFunding_settled",
+    "reconciled": 0,
+    "skippedNoMark": 0
+   },
+   "event": "info"
+  },
+  {
+   "data": {
+    "charged": 0,
+    "errorCount": 0,
+    "event": "accrueFunding_settled",
+    "reconciled": 0,
+    "skippedNoMark": 0
+   },
+   "event": "info"
+  },
+  {
+   "data": {
+    "charged": 0,
+    "errorCount": 0,
+    "event": "accrueFunding_settled",
+    "reconciled": 0,
+    "skippedNoMark": 0
+   },
+   "event": "info"
+  },
+  {
+   "data": {
+    "charged": 0,
+    "errorCount": 0,
+    "event": "accrueFunding_settled",
+    "reconciled": 0,
+    "skippedNoMark": 0
+   },
+   "event": "info"
+  },
+  {
+   "data": {
+    "charged": 0,
+    "errorCount": 0,
+    "event": "accrueFunding_settled",
+    "reconciled": 0,
+    "skippedNoMark": 0
+   },
+   "event": "info"
+  },
+  {
+   "data": {
+    "charged": 0,
+    "errorCount": 0,
+    "event": "accrueFunding_settled",
+    "reconciled": 0,
+    "skippedNoMark": 0
+   },
+   "event": "info"
+  },
+  {
+   "data": {
+    "charged": 4,
+    "errorCount": 0,
+    "event": "accrueFunding_settled",
+    "reconciled": 4,
+    "skippedNoMark": 0
+   },
+   "event": "info"
+  },
+  {
+   "data": {
+    "charged": 0,
+    "errorCount": 0,
+    "event": "accrueFunding_settled",
+    "reconciled": 0,
+    "skippedNoMark": 0
+   },
+   "event": "info"
+  },
+  {
+   "data": {
+    "charged": 0,
+    "errorCount": 0,
+    "event": "accrueFunding_settled",
+    "reconciled": 0,
+    "skippedNoMark": 0
+   },
+   "event": "info"
+  }
+ ],
+ "orders": [
+  {
+   "book": "control",
+   "closeReason": "filled",
+   "closedAt": 1794844876000,
+   "createdAt": 1794844876000,
+   "engineVersion": 2,
+   "expiresAt": null,
+   "limitPrice": null,
+   "orderId": "#1",
+   "positionId": "#2",
+   "qty": 0.996,
+   "reason": "v8 composite on perp 4h bars 35.00 above +28",
+   "replacesOrderId": null,
+   "role": "entry",
+   "ruleId": "control-v8-perp-4h",
+   "side": "buy",
+   "signalBarT": 1794830400000,
+   "status": "filled",
+   "symbol": "BTCUSDT",
+   "type": "market"
+  },
+  {
+   "book": "control",
+   "closeReason": "filled",
+   "closedAt": 1794844876000,
+   "createdAt": 1794844876000,
+   "engineVersion": 2,
+   "expiresAt": null,
+   "limitPrice": null,
+   "orderId": "#3",
+   "positionId": "#4",
+   "qty": 1.996,
+   "reason": "v8 composite on perp 4h bars -40.00 below -28",
+   "replacesOrderId": null,
+   "role": "entry",
+   "ruleId": "control-v8-perp-4h",
+   "side": "sell",
+   "signalBarT": 1794830400000,
+   "status": "filled",
+   "symbol": "ETHUSDT",
+   "type": "market"
+  },
+  {
+   "book": "p1a",
+   "closeReason": "filled",
+   "closedAt": 1794844876000,
+   "createdAt": 1794844876000,
+   "engineVersion": 2,
+   "expiresAt": null,
+   "limitPrice": null,
+   "orderId": "#5",
+   "positionId": "#6",
+   "qty": 0.996,
+   "reason": "v8 trend on perp 4h bars 55.00 above its 180-day 90th percentile 48.10",
+   "replacesOrderId": null,
+   "role": "entry",
+   "ruleId": "p1a-trend-tail-perp-4h",
+   "side": "buy",
+   "signalBarT": 1794830400000,
+   "status": "filled",
+   "symbol": "BTCUSDT",
+   "type": "market"
+  },
+  {
+   "book": "p1a",
+   "closeReason": "filled",
+   "closedAt": 1794844876000,
+   "createdAt": 1794844876000,
+   "engineVersion": 2,
+   "expiresAt": null,
+   "limitPrice": null,
+   "orderId": "#7",
+   "positionId": "#8",
+   "qty": 5,
+   "reason": "v8 trend on perp 4h bars -58.00 below its 180-day 10th percentile -48.00",
+   "replacesOrderId": null,
+   "role": "entry",
+   "ruleId": "p1a-trend-tail-perp-4h",
+   "side": "sell",
+   "signalBarT": 1794830400000,
+   "status": "filled",
+   "symbol": "SOLUSDT",
+   "type": "market"
+  },
+  {
+   "book": "p1a",
+   "closeReason": "filled",
+   "closedAt": 1794862800000,
+   "createdAt": 1794862800000,
+   "engineVersion": 2,
+   "expiresAt": null,
+   "limitPrice": null,
+   "orderId": "#9",
+   "positionId": "#8",
+   "qty": 5,
+   "reason": "mark price reached the liquidation price",
+   "replacesOrderId": null,
+   "role": "exit",
+   "ruleId": "liquidation",
+   "side": "buy",
+   "signalBarT": null,
+   "status": "filled",
+   "symbol": "SOLUSDT",
+   "type": "market"
+  },
+  {
+   "book": "p1a",
+   "closeReason": "filled",
+   "closedAt": 1794873676000,
+   "createdAt": 1794873676000,
+   "engineVersion": 2,
+   "expiresAt": null,
+   "limitPrice": null,
+   "orderId": "#10",
+   "positionId": "#11",
+   "qty": 1.795,
+   "reason": "v8 trend on perp 4h bars -59.00 below its 180-day 10th percentile -48.00",
+   "replacesOrderId": null,
+   "role": "entry",
+   "ruleId": "p1a-trend-tail-perp-4h",
+   "side": "sell",
+   "signalBarT": 1794859200000,
+   "status": "filled",
+   "symbol": "ETHUSDT",
+   "type": "market"
+  },
+  {
+   "book": "control",
+   "closeReason": "filled",
+   "closedAt": 1794902400000,
+   "createdAt": 1794902400000,
+   "engineVersion": 2,
+   "expiresAt": null,
+   "limitPrice": null,
+   "orderId": "#12",
+   "positionId": "#2",
+   "qty": 0.996,
+   "reason": "time stop reached",
+   "replacesOrderId": null,
+   "role": "exit",
+   "ruleId": "control-v8-perp-4h",
+   "side": "sell",
+   "signalBarT": null,
+   "status": "filled",
+   "symbol": "BTCUSDT",
+   "type": "market"
+  },
+  {
+   "book": "control",
+   "closeReason": "filled",
+   "closedAt": 1794902400000,
+   "createdAt": 1794902400000,
+   "engineVersion": 2,
+   "expiresAt": null,
+   "limitPrice": null,
+   "orderId": "#13",
+   "positionId": "#4",
+   "qty": 1.996,
+   "reason": "time stop reached",
+   "replacesOrderId": null,
+   "role": "exit",
+   "ruleId": "control-v8-perp-4h",
+   "side": "buy",
+   "signalBarT": null,
+   "status": "filled",
+   "symbol": "ETHUSDT",
+   "type": "market"
+  },
+  {
+   "book": "p1a",
+   "closeReason": "filled",
+   "closedAt": 1794902400000,
+   "createdAt": 1794902400000,
+   "engineVersion": 2,
+   "expiresAt": null,
+   "limitPrice": null,
+   "orderId": "#14",
+   "positionId": "#6",
+   "qty": 0.996,
+   "reason": "time stop reached",
+   "replacesOrderId": null,
+   "role": "exit",
+   "ruleId": "p1a-trend-tail-perp-4h",
+   "side": "sell",
+   "signalBarT": null,
+   "status": "filled",
+   "symbol": "BTCUSDT",
+   "type": "market"
+  },
+  {
+   "book": "control",
+   "closeReason": "filled",
+   "closedAt": 1794902476000,
+   "createdAt": 1794902476000,
+   "engineVersion": 2,
+   "expiresAt": null,
+   "limitPrice": null,
+   "orderId": "#15",
+   "positionId": "#16",
+   "qty": 0.994,
+   "reason": "v8 composite on perp 4h bars 33.00 above +28",
+   "replacesOrderId": null,
+   "role": "entry",
+   "ruleId": "control-v8-perp-4h",
+   "side": "buy",
+   "signalBarT": 1794888000000,
+   "status": "filled",
+   "symbol": "BTCUSDT",
+   "type": "market"
+  },
+  {
+   "book": "p1a",
+   "closeReason": "filled",
+   "closedAt": 1794902476000,
+   "createdAt": 1794902476000,
+   "engineVersion": 2,
+   "expiresAt": null,
+   "limitPrice": null,
+   "orderId": "#17",
+   "positionId": "#18",
+   "qty": 0.894,
+   "reason": "v8 trend on perp 4h bars 52.00 above its 180-day 90th percentile 49.00",
+   "replacesOrderId": null,
+   "role": "entry",
+   "ruleId": "p1a-trend-tail-perp-4h",
+   "side": "buy",
+   "signalBarT": 1794888000000,
+   "status": "filled",
+   "symbol": "BTCUSDT",
+   "type": "market"
+  },
+  {
+   "book": "control",
+   "closeReason": "filled",
+   "closedAt": 1794906005000,
+   "createdAt": 1794906005000,
+   "engineVersion": 2,
+   "expiresAt": null,
+   "limitPrice": null,
+   "orderId": "#19",
+   "positionId": "#16",
+   "qty": 0.994,
+   "reason": "operator flatten",
+   "replacesOrderId": null,
+   "role": "exit",
+   "ruleId": "operator-flatten",
+   "side": "sell",
+   "signalBarT": null,
+   "status": "filled",
+   "symbol": "BTCUSDT",
+   "type": "market"
+  },
+  {
+   "book": "p1a",
+   "closeReason": "filled",
+   "closedAt": 1794906005000,
+   "createdAt": 1794906005000,
+   "engineVersion": 2,
+   "expiresAt": null,
+   "limitPrice": null,
+   "orderId": "#20",
+   "positionId": "#11",
+   "qty": 1.795,
+   "reason": "operator flatten",
+   "replacesOrderId": null,
+   "role": "exit",
+   "ruleId": "operator-flatten",
+   "side": "buy",
+   "signalBarT": null,
+   "status": "filled",
+   "symbol": "ETHUSDT",
+   "type": "market"
+  },
+  {
+   "book": "p1a",
+   "closeReason": "filled",
+   "closedAt": 1794906005000,
+   "createdAt": 1794906005000,
+   "engineVersion": 2,
+   "expiresAt": null,
+   "limitPrice": null,
+   "orderId": "#21",
+   "positionId": "#18",
+   "qty": 0.894,
+   "reason": "operator flatten",
+   "replacesOrderId": null,
+   "role": "exit",
+   "ruleId": "operator-flatten",
+   "side": "sell",
+   "signalBarT": null,
+   "status": "filled",
+   "symbol": "BTCUSDT",
+   "type": "market"
+  }
+ ],
+ "patchAccountDayCalls": [
+  {
+   "book": "control",
+   "patch": {
+    "dayKey": "2026-11-16",
+    "dayLowEquity": 999.71047113008,
+    "equityAtDayStart": 1000,
+    "updatedAt": 1794845000000
+   }
+  },
+  {
+   "book": "p1a",
+   "patch": {
+    "dayKey": "2026-11-16",
+    "dayLowEquity": 999.5602708501201,
+    "equityAtDayStart": 1000,
+    "updatedAt": 1794845000000
+   }
+  },
+  {
+   "book": "p1a",
+   "patch": {
+    "dayKey": "2026-11-16",
+    "dayLowEquity": 999.1618708501201,
+    "equityAtDayStart": 1000,
+    "updatedAt": 1794848400000
+   }
+  },
+  {
+   "book": "control",
+   "patch": {
+    "dayKey": "2026-11-16",
+    "dayLowEquity": 999.61087113008,
+    "equityAtDayStart": 1000,
+    "updatedAt": 1794855600000
+   }
+  },
+  {
+   "book": "p1a",
+   "patch": {
+    "dayKey": "2026-11-16",
+    "dayLowEquity": 878.7594708501201,
+    "equityAtDayStart": 1000,
+    "updatedAt": 1794862800000
+   }
+  },
+  {
+   "book": "control",
+   "patch": {
+    "dayKey": "2026-11-17",
+    "dayLowEquity": 999.8100711300799,
+    "equityAtDayStart": 999.8100711300799,
+    "updatedAt": 1794873630000
+   }
+  },
+  {
+   "book": "p1a",
+   "patch": {
+    "dayKey": "2026-11-17",
+    "dayLowEquity": 899.4549203550706,
+    "equityAtDayStart": 899.4549203550706,
+    "updatedAt": 1794873630000
+   }
+  },
+  {
+   "book": "manual",
+   "patch": {
+    "dayKey": "2026-11-17",
+    "dayLowEquity": 1000,
+    "equityAtDayStart": 1000,
+    "updatedAt": 1794873630000
+   }
+  },
+  {
+   "book": "control",
+   "patch": {
+    "dayKey": "2026-11-17",
+    "dayLowEquity": 999.61129113008,
+    "equityAtDayStart": 999.8100711300799,
+    "updatedAt": 1794877200000
+   }
+  },
+  {
+   "book": "p1a",
+   "patch": {
+    "dayKey": "2026-11-17",
+    "dayLowEquity": 899.0733686980205,
+    "equityAtDayStart": 899.4549203550706,
+    "updatedAt": 1794877200000
+   }
+  },
+  {
+   "book": "p1a",
+   "patch": {
+    "dayKey": "2026-11-17",
+    "dayLowEquity": 899.0339686980205,
+    "equityAtDayStart": 899.4549203550706,
+    "updatedAt": 1794880811000
+   }
+  },
+  {
+   "book": "control",
+   "patch": {
+    "dayKey": "2026-11-17",
+    "dayLowEquity": 999.4202030500401,
+    "equityAtDayStart": 999.8100711300799,
+    "updatedAt": 1794902475000
+   }
+  },
+  {
+   "book": "control",
+   "patch": {
+    "dayKey": "2026-11-17",
+    "dayLowEquity": 998.90296516034,
+    "equityAtDayStart": 999.8100711300799,
+    "updatedAt": 1794906005000
+   }
+  },
+  {
+   "book": "p1a",
+   "patch": {
+    "dayKey": "2026-11-17",
+    "dayLowEquity": 898.9868704331606,
+    "equityAtDayStart": 899.4549203550706,
+    "updatedAt": 1794906005000
+   }
+  },
+  {
+   "book": "control",
+   "patch": {
+    "dayKey": "2026-11-17",
+    "dayLowEquity": 998.7836951003401,
+    "equityAtDayStart": 999.8100711300799,
+    "updatedAt": 1794907800000
+   }
+  },
+  {
+   "book": "p1a",
+   "patch": {
+    "dayKey": "2026-11-17",
+    "dayLowEquity": 898.7268897302105,
+    "equityAtDayStart": 899.4549203550706,
+    "updatedAt": 1794907800000
+   }
+  }
+ ],
+ "positions": [
+  {
+   "book": "control",
+   "engineVersion": 2,
+   "entryPrice": 100.32006,
+   "entryT": 1794844876000,
+   "exitPlan": {
+    "stopPrice": null,
+    "timeStopAt": 1794902400000
+   },
+   "exitPrice": 100.37992000000001,
+   "exitReason": "time stop reached",
+   "exitT": 1794902400000,
+   "fees": 0.09994859004000001,
+   "funding": 0.00498,
+   "leverage": 1,
+   "liquidationPrice": null,
+   "positionId": "#2",
+   "qty": 0.996,
+   "realisedPnl": -0.04530803003998539,
+   "ruleId": "control-v8-perp-4h",
+   "side": "long",
+   "status": "closed",
+   "symbol": "BTCUSDT"
+  },
+  {
+   "book": "control",
+   "engineVersion": 2,
+   "entryPrice": 50.089980000000004,
+   "entryT": 1794844876000,
+   "exitPlan": {
+    "stopPrice": null,
+    "timeStopAt": 1794902400000
+   },
+   "exitPrice": 50.31005999999999,
+   "exitReason": "time stop reached",
+   "exitT": 1794902400000,
+   "fees": 0.10019923992,
+   "funding": -0.0049900000000000005,
+   "leverage": 1,
+   "liquidationPrice": 99.1880792079208,
+   "positionId": "#4",
+   "qty": 1.996,
+   "realisedPnl": -0.5344889199199776,
+   "ruleId": "control-v8-perp-4h",
+   "side": "short",
+   "status": "closed",
+   "symbol": "ETHUSDT"
+  },
+  {
+   "book": "p1a",
+   "engineVersion": 2,
+   "entryPrice": 100.32006,
+   "entryT": 1794844876000,
+   "exitPlan": {
+    "stopPrice": null,
+    "timeStopAt": 1794902400000
+   },
+   "exitPrice": 100.37992000000001,
+   "exitReason": "time stop reached",
+   "exitT": 1794902400000,
+   "fees": 0.09994859004000001,
+   "funding": 0.00498,
+   "leverage": 1,
+   "liquidationPrice": null,
+   "positionId": "#6",
+   "qty": 0.996,
+   "realisedPnl": -0.04530803003998539,
+   "ruleId": "p1a-trend-tail-perp-4h",
+   "side": "long",
+   "status": "closed",
+   "symbol": "BTCUSDT"
+  },
+  {
+   "book": "p1a",
+   "engineVersion": 2,
+   "entryPrice": 19.996000000000002,
+   "entryT": 1794844876000,
+   "exitPlan": {
+    "stopPrice": null,
+    "timeStopAt": 1794902400000
+   },
+   "exitPrice": 39.5960396039604,
+   "exitReason": "liquidated",
+   "exitT": 1794862800000,
+   "fees": 2.5247424752475256,
+   "funding": 0,
+   "leverage": 1,
+   "liquidationPrice": 39.5960396039604,
+   "positionId": "#8",
+   "qty": 5,
+   "realisedPnl": -100.5249404950495,
+   "ruleId": "p1a-trend-tail-perp-4h",
+   "side": "short",
+   "status": "closed",
+   "symbol": "SOLUSDT"
+  },
+  {
+   "book": "p1a",
+   "engineVersion": 2,
+   "entryPrice": 50.089980000000004,
+   "entryT": 1794873676000,
+   "exitPlan": {
+    "stopPrice": null,
+    "timeStopAt": 1794931200000
+   },
+   "exitPrice": 50.11002,
+   "exitReason": "operator flatten",
+   "exitT": 1794906005000,
+   "fees": 0.0899295,
+   "funding": 0.0044875,
+   "leverage": 1,
+   "liquidationPrice": 99.1880792079208,
+   "positionId": "#11",
+   "qty": 1.795,
+   "realisedPnl": -0.13038879999999015,
+   "ruleId": "p1a-trend-tail-perp-4h",
+   "side": "short",
+   "status": "closed",
+   "symbol": "ETHUSDT"
+  },
+  {
+   "book": "control",
+   "engineVersion": 2,
+   "entryPrice": 100.5201,
+   "entryT": 1794902476000,
+   "exitPlan": {
+    "stopPrice": null,
+    "timeStopAt": 1794960000000
+   },
+   "exitPrice": 99.98,
+   "exitReason": "operator flatten",
+   "exitT": 1794906005000,
+   "fees": 0.0996485497,
+   "funding": 0,
+   "leverage": 1,
+   "liquidationPrice": null,
+   "positionId": "#16",
+   "qty": 0.994,
+   "realisedPnl": -0.6365079496999955,
+   "ruleId": "control-v8-perp-4h",
+   "side": "long",
+   "status": "closed",
+   "symbol": "BTCUSDT"
+  },
+  {
+   "book": "p1a",
+   "engineVersion": 2,
+   "entryPrice": 100.5201,
+   "entryT": 1794902476000,
+   "exitPlan": {
+    "stopPrice": null,
+    "timeStopAt": 1794960000000
+   },
+   "exitPrice": 99.98,
+   "exitReason": "operator flatten",
+   "exitT": 1794906005000,
+   "fees": 0.0896235447,
+   "funding": 0,
+   "leverage": 1,
+   "liquidationPrice": null,
+   "positionId": "#18",
+   "qty": 0.894,
+   "realisedPnl": -0.5724729446999959,
+   "ruleId": "p1a-trend-tail-perp-4h",
+   "side": "long",
+   "status": "closed",
+   "symbol": "BTCUSDT"
+  }
+ ],
+ "readings": [
+  {
+   "barT": 1794830400000,
+   "candles": 500,
+   "createdAt": 1794844876000,
+   "interval": "4h",
+   "kind": "trend",
+   "scorerVersion": 8,
+   "source": "engine",
+   "symbol": "BTCUSDT",
+   "value": 55
+  },
+  {
+   "barT": 1794830400000,
+   "candles": 500,
+   "createdAt": 1794844876000,
+   "interval": "4h",
+   "kind": "trend",
+   "scorerVersion": 8,
+   "source": "engine",
+   "symbol": "ETHUSDT",
+   "value": 10
+  },
+  {
+   "barT": 1794830400000,
+   "candles": 500,
+   "createdAt": 1794844876000,
+   "interval": "4h",
+   "kind": "trend",
+   "scorerVersion": 8,
+   "source": "engine",
+   "symbol": "SOLUSDT",
+   "value": -58
+  },
+  {
+   "barT": 1794844800000,
+   "candles": 500,
+   "createdAt": 1794859276000,
+   "interval": "4h",
+   "kind": "trend",
+   "scorerVersion": 8,
+   "source": "engine",
+   "symbol": "BTCUSDT",
+   "value": 4
+  },
+  {
+   "barT": 1794844800000,
+   "candles": 500,
+   "createdAt": 1794859276000,
+   "interval": "4h",
+   "kind": "trend",
+   "scorerVersion": 8,
+   "source": "engine",
+   "symbol": "ETHUSDT",
+   "value": -5
+  },
+  {
+   "barT": 1794844800000,
+   "candles": 500,
+   "createdAt": 1794859276000,
+   "interval": "4h",
+   "kind": "trend",
+   "scorerVersion": 8,
+   "source": "engine",
+   "symbol": "SOLUSDT",
+   "value": -10
+  },
+  {
+   "barT": 1794859200000,
+   "candles": 500,
+   "createdAt": 1794873676000,
+   "interval": "4h",
+   "kind": "trend",
+   "scorerVersion": 8,
+   "source": "engine",
+   "symbol": "BTCUSDT",
+   "value": 12
+  },
+  {
+   "barT": 1794859200000,
+   "candles": 500,
+   "createdAt": 1794873676000,
+   "interval": "4h",
+   "kind": "trend",
+   "scorerVersion": 8,
+   "source": "engine",
+   "symbol": "ETHUSDT",
+   "value": -59
+  },
+  {
+   "barT": 1794859200000,
+   "candles": 500,
+   "createdAt": 1794873676000,
+   "interval": "4h",
+   "kind": "trend",
+   "scorerVersion": 8,
+   "source": "engine",
+   "symbol": "SOLUSDT",
+   "value": 2
+  },
+  {
+   "barT": 1794873600000,
+   "candles": 500,
+   "createdAt": 1794891601000,
+   "interval": "4h",
+   "kind": "trend",
+   "scorerVersion": 8,
+   "source": "engine",
+   "symbol": "BTCUSDT",
+   "value": 57
+  },
+  {
+   "barT": 1794873600000,
+   "candles": 500,
+   "createdAt": 1794891601000,
+   "interval": "4h",
+   "kind": "trend",
+   "scorerVersion": 8,
+   "source": "engine",
+   "symbol": "ETHUSDT",
+   "value": 1
+  },
+  {
+   "barT": 1794873600000,
+   "candles": 500,
+   "createdAt": 1794891601000,
+   "interval": "4h",
+   "kind": "trend",
+   "scorerVersion": 8,
+   "source": "engine",
+   "symbol": "SOLUSDT",
+   "value": 1
+  },
+  {
+   "barT": 1794888000000,
+   "candles": 500,
+   "createdAt": 1794902476000,
+   "interval": "4h",
+   "kind": "trend",
+   "scorerVersion": 8,
+   "source": "engine",
+   "symbol": "BTCUSDT",
+   "value": 52
+  },
+  {
+   "barT": 1794888000000,
+   "candles": 500,
+   "createdAt": 1794902476000,
+   "interval": "4h",
+   "kind": "trend",
+   "scorerVersion": 8,
+   "source": "engine",
+   "symbol": "ETHUSDT",
+   "value": -1
+  },
+  {
+   "barT": 1794888000000,
+   "candles": 500,
+   "createdAt": 1794902476000,
+   "interval": "4h",
+   "kind": "trend",
+   "scorerVersion": 8,
+   "source": "engine",
+   "symbol": "SOLUSDT",
+   "value": 3
+  }
+ ],
+ "reports": [
+  {
+   "entries": 0,
+   "evaluated": null,
+   "exits": 0,
+   "flattened": 0,
+   "fundingStarted": true,
+   "killed": false,
+   "liquidations": 0,
+   "marked": [
+    "control",
+    "p1a",
+    "manual"
+   ],
+   "now": 1794844770000,
+   "paused": false,
+   "scoringStarted": 1794816000000,
+   "unmarked": []
+  },
+  {
+   "entries": 0,
+   "evaluated": 1794816000000,
+   "exits": 0,
+   "flattened": 0,
+   "fundingStarted": false,
+   "killed": false,
+   "liquidations": 0,
+   "marked": [
+    "control",
+    "p1a",
+    "manual"
+   ],
+   "now": 1794844771000,
+   "paused": false,
+   "scoringStarted": null,
+   "unmarked": []
+  },
+  {
+   "entries": 0,
+   "evaluated": null,
+   "exits": 0,
+   "flattened": 0,
+   "fundingStarted": false,
+   "killed": false,
+   "liquidations": 0,
+   "marked": [
+    "control",
+    "p1a",
+    "manual"
+   ],
+   "now": 1794844875000,
+   "paused": false,
+   "scoringStarted": 1794830400000,
+   "unmarked": []
+  },
+  {
+   "entries": 4,
+   "evaluated": 1794830400000,
+   "exits": 0,
+   "flattened": 0,
+   "fundingStarted": false,
+   "killed": false,
+   "liquidations": 0,
+   "marked": [
+    "control",
+    "p1a",
+    "manual"
+   ],
+   "now": 1794844876000,
+   "paused": false,
+   "scoringStarted": null,
+   "unmarked": []
+  },
+  {
+   "entries": 0,
+   "evaluated": null,
+   "exits": 0,
+   "flattened": 0,
+   "fundingStarted": false,
+   "killed": false,
+   "liquidations": 0,
+   "marked": [
+    "control",
+    "p1a",
+    "manual"
+   ],
+   "now": 1794845000000,
+   "paused": false,
+   "scoringStarted": null,
+   "unmarked": []
+  },
+  {
+   "entries": 0,
+   "evaluated": null,
+   "exits": 0,
+   "flattened": 0,
+   "fundingStarted": true,
+   "killed": false,
+   "liquidations": 0,
+   "marked": [
+    "control",
+    "p1a",
+    "manual"
+   ],
+   "now": 1794848400000,
+   "paused": false,
+   "scoringStarted": null,
+   "unmarked": []
+  },
+  {
+   "entries": 0,
+   "evaluated": null,
+   "exits": 0,
+   "flattened": 0,
+   "fundingStarted": true,
+   "killed": false,
+   "liquidations": 0,
+   "marked": [
+    "control",
+    "p1a",
+    "manual"
+   ],
+   "now": 1794852000000,
+   "paused": false,
+   "scoringStarted": null,
+   "unmarked": []
+  },
+  {
+   "entries": 0,
+   "evaluated": null,
+   "exits": 0,
+   "flattened": 0,
+   "fundingStarted": true,
+   "killed": false,
+   "liquidations": 0,
+   "marked": [
+    "control",
+    "p1a",
+    "manual"
+   ],
+   "now": 1794855600000,
+   "paused": false,
+   "scoringStarted": null,
+   "unmarked": []
+  },
+  {
+   "entries": 0,
+   "evaluated": null,
+   "exits": 0,
+   "flattened": 0,
+   "fundingStarted": true,
+   "killed": false,
+   "liquidations": 0,
+   "marked": [
+    "control",
+    "p1a",
+    "manual"
+   ],
+   "now": 1794857400000,
+   "paused": true,
+   "scoringStarted": null,
+   "unmarked": []
+  },
+  {
+   "entries": 0,
+   "evaluated": null,
+   "exits": 0,
+   "flattened": 0,
+   "fundingStarted": true,
+   "killed": false,
+   "liquidations": 0,
+   "marked": [
+    "control",
+    "p1a",
+    "manual"
+   ],
+   "now": 1794859275000,
+   "paused": true,
+   "scoringStarted": 1794844800000,
+   "unmarked": []
+  },
+  {
+   "entries": 0,
+   "evaluated": 1794844800000,
+   "exits": 0,
+   "flattened": 0,
+   "fundingStarted": false,
+   "killed": false,
+   "liquidations": 0,
+   "marked": [
+    "control",
+    "p1a",
+    "manual"
+   ],
+   "now": 1794859276000,
+   "paused": true,
+   "scoringStarted": null,
+   "unmarked": []
+  },
+  {
+   "entries": 0,
+   "evaluated": null,
+   "exits": 0,
+   "flattened": 0,
+   "fundingStarted": true,
+   "killed": false,
+   "liquidations": 0,
+   "marked": [
+    "control",
+    "p1a",
+    "manual"
+   ],
+   "now": 1794861000000,
+   "paused": false,
+   "scoringStarted": null,
+   "unmarked": []
+  },
+  {
+   "entries": 0,
+   "evaluated": null,
+   "exits": 0,
+   "flattened": 0,
+   "fundingStarted": true,
+   "killed": false,
+   "liquidations": 1,
+   "marked": [
+    "control",
+    "p1a",
+    "manual"
+   ],
+   "now": 1794862800000,
+   "paused": false,
+   "scoringStarted": null,
+   "unmarked": []
+  },
+  {
+   "entries": 0,
+   "evaluated": null,
+   "exits": 0,
+   "flattened": 0,
+   "fundingStarted": true,
+   "killed": false,
+   "liquidations": 0,
+   "marked": [
+    "control",
+    "p1a",
+    "manual"
+   ],
+   "now": 1794864600000,
+   "paused": false,
+   "scoringStarted": null,
+   "unmarked": []
+  },
+  {
+   "entries": 0,
+   "evaluated": null,
+   "exits": 0,
+   "flattened": 0,
+   "fundingStarted": true,
+   "killed": false,
+   "liquidations": 0,
+   "marked": [
+    "control",
+    "p1a",
+    "manual"
+   ],
+   "now": 1794871800000,
+   "paused": false,
+   "scoringStarted": null,
+   "unmarked": []
+  },
+  {
+   "entries": 0,
+   "evaluated": null,
+   "exits": 0,
+   "flattened": 0,
+   "fundingStarted": true,
+   "killed": false,
+   "liquidations": 0,
+   "marked": [
+    "control",
+    "p1a",
+    "manual"
+   ],
+   "now": 1794873630000,
+   "paused": false,
+   "scoringStarted": null,
+   "unmarked": []
+  },
+  {
+   "entries": 0,
+   "evaluated": null,
+   "exits": 0,
+   "flattened": 0,
+   "fundingStarted": false,
+   "killed": false,
+   "liquidations": 0,
+   "marked": [
+    "control",
+    "p1a",
+    "manual"
+   ],
+   "now": 1794873675000,
+   "paused": false,
+   "scoringStarted": 1794859200000,
+   "unmarked": []
+  },
+  {
+   "entries": 1,
+   "evaluated": 1794859200000,
+   "exits": 0,
+   "flattened": 0,
+   "fundingStarted": false,
+   "killed": false,
+   "liquidations": 0,
+   "marked": [
+    "control",
+    "p1a",
+    "manual"
+   ],
+   "now": 1794873676000,
+   "paused": false,
+   "scoringStarted": null,
+   "unmarked": []
+  },
+  {
+   "entries": 0,
+   "evaluated": null,
+   "exits": 0,
+   "flattened": 0,
+   "fundingStarted": true,
+   "killed": false,
+   "liquidations": 0,
+   "marked": [
+    "control",
+    "p1a",
+    "manual"
+   ],
+   "now": 1794877200000,
+   "paused": false,
+   "scoringStarted": null,
+   "unmarked": []
+  },
+  {
+   "entries": 0,
+   "evaluated": null,
+   "exits": 0,
+   "flattened": 0,
+   "fundingStarted": true,
+   "killed": false,
+   "liquidations": 0,
+   "marked": [
+    "control",
+    "p1a",
+    "manual"
+   ],
+   "now": 1794880811000,
+   "paused": false,
+   "scoringStarted": null,
+   "unmarked": []
+  },
+  {
+   "entries": 0,
+   "evaluated": null,
+   "exits": 0,
+   "flattened": 0,
+   "fundingStarted": true,
+   "killed": true,
+   "liquidations": 0,
+   "marked": [
+    "control",
+    "p1a",
+    "manual"
+   ],
+   "now": 1794886200000,
+   "paused": false,
+   "scoringStarted": null,
+   "unmarked": []
+  },
+  {
+   "entries": 0,
+   "evaluated": null,
+   "exits": 0,
+   "flattened": 0,
+   "fundingStarted": true,
+   "killed": true,
+   "liquidations": 0,
+   "marked": [
+    "control",
+    "p1a",
+    "manual"
+   ],
+   "now": 1794888075000,
+   "paused": false,
+   "scoringStarted": null,
+   "unmarked": []
+  },
+  {
+   "entries": 0,
+   "evaluated": null,
+   "exits": 0,
+   "flattened": 0,
+   "fundingStarted": false,
+   "killed": true,
+   "liquidations": 0,
+   "marked": [
+    "control",
+    "p1a",
+    "manual"
+   ],
+   "now": 1794888076000,
+   "paused": false,
+   "scoringStarted": null,
+   "unmarked": []
+  },
+  {
+   "entries": 0,
+   "evaluated": null,
+   "exits": 0,
+   "flattened": 0,
+   "fundingStarted": true,
+   "killed": false,
+   "liquidations": 0,
+   "marked": [
+    "control",
+    "p1a",
+    "manual"
+   ],
+   "now": 1794891600000,
+   "paused": false,
+   "scoringStarted": 1794873600000,
+   "unmarked": []
+  },
+  {
+   "entries": 0,
+   "evaluated": 1794873600000,
+   "exits": 0,
+   "flattened": 0,
+   "fundingStarted": false,
+   "killed": false,
+   "liquidations": 0,
+   "marked": [
+    "control",
+    "p1a",
+    "manual"
+   ],
+   "now": 1794891601000,
+   "paused": false,
+   "scoringStarted": null,
+   "unmarked": []
+  },
+  {
+   "entries": 0,
+   "evaluated": null,
+   "exits": 0,
+   "flattened": 0,
+   "fundingStarted": true,
+   "killed": false,
+   "liquidations": 0,
+   "marked": [
+    "control",
+    "p1a",
+    "manual"
+   ],
+   "now": 1794900600000,
+   "paused": false,
+   "scoringStarted": null,
+   "unmarked": []
+  },
+  {
+   "entries": 0,
+   "evaluated": null,
+   "exits": 3,
+   "flattened": 0,
+   "fundingStarted": true,
+   "killed": false,
+   "liquidations": 0,
+   "marked": [
+    "control",
+    "p1a",
+    "manual"
+   ],
+   "now": 1794902400000,
+   "paused": false,
+   "scoringStarted": null,
+   "unmarked": []
+  },
+  {
+   "entries": 0,
+   "evaluated": null,
+   "exits": 0,
+   "flattened": 0,
+   "fundingStarted": false,
+   "killed": false,
+   "liquidations": 0,
+   "marked": [
+    "control",
+    "p1a",
+    "manual"
+   ],
+   "now": 1794902475000,
+   "paused": false,
+   "scoringStarted": 1794888000000,
+   "unmarked": []
+  },
+  {
+   "entries": 2,
+   "evaluated": 1794888000000,
+   "exits": 0,
+   "flattened": 0,
+   "fundingStarted": false,
+   "killed": false,
+   "liquidations": 0,
+   "marked": [
+    "control",
+    "p1a",
+    "manual"
+   ],
+   "now": 1794902476000,
+   "paused": false,
+   "scoringStarted": null,
+   "unmarked": []
+  },
+  {
+   "entries": 0,
+   "evaluated": null,
+   "exits": 0,
+   "flattened": 3,
+   "fundingStarted": true,
+   "killed": false,
+   "liquidations": 0,
+   "marked": [
+    "control",
+    "p1a",
+    "manual"
+   ],
+   "now": 1794906005000,
+   "paused": false,
+   "scoringStarted": null,
+   "unmarked": []
+  },
+  {
+   "entries": 0,
+   "evaluated": null,
+   "exits": 0,
+   "flattened": 0,
+   "fundingStarted": true,
+   "killed": false,
+   "liquidations": 0,
+   "marked": [
+    "control",
+    "p1a",
+    "manual"
+   ],
+   "now": 1794907800000,
+   "paused": false,
+   "scoringStarted": null,
+   "unmarked": []
+  }
+ ],
+ "scores": [
+  {
+   "barT": 1794816000000,
+   "components": [
+    {
+     "category": "trend",
+     "score": 0,
+     "weight": 0.4
+    },
+    {
+     "category": "momentum",
+     "score": 5,
+     "weight": 0.6
+    }
+   ],
+   "createdAt": 1794844771000,
+   "engineVersion": 2,
+   "inputs": {
+    "candles": 500,
+    "hasFutures": true,
+    "hasHtf": true,
+    "hasSentiment": true,
+    "htfCandles": 500
+   },
+   "interval": "4h",
+   "score": 0,
+   "source": "perp",
+   "spotScore": null,
+   "symbol": "BTCUSDT",
+   "tier": "neutral"
+  },
+  {
+   "barT": 1794816000000,
+   "components": [
+    {
+     "category": "trend",
+     "score": 0,
+     "weight": 0.4
+    },
+    {
+     "category": "momentum",
+     "score": 5,
+     "weight": 0.6
+    }
+   ],
+   "createdAt": 1794844771000,
+   "engineVersion": 2,
+   "inputs": {
+    "candles": 500,
+    "hasFutures": true,
+    "hasHtf": true,
+    "hasSentiment": true,
+    "htfCandles": 500
+   },
+   "interval": "4h",
+   "score": 0,
+   "source": "perp",
+   "spotScore": null,
+   "symbol": "ETHUSDT",
+   "tier": "neutral"
+  },
+  {
+   "barT": 1794816000000,
+   "components": [
+    {
+     "category": "trend",
+     "score": 0,
+     "weight": 0.4
+    },
+    {
+     "category": "momentum",
+     "score": 5,
+     "weight": 0.6
+    }
+   ],
+   "createdAt": 1794844771000,
+   "engineVersion": 2,
+   "inputs": {
+    "candles": 500,
+    "hasFutures": true,
+    "hasHtf": true,
+    "hasSentiment": true,
+    "htfCandles": 500
+   },
+   "interval": "4h",
+   "score": 0,
+   "source": "perp",
+   "spotScore": null,
+   "symbol": "SOLUSDT",
+   "tier": "neutral"
+  },
+  {
+   "barT": 1794830400000,
+   "components": [
+    {
+     "category": "trend",
+     "score": 55,
+     "weight": 0.4
+    },
+    {
+     "category": "momentum",
+     "score": 5,
+     "weight": 0.6
+    }
+   ],
+   "createdAt": 1794844876000,
+   "engineVersion": 2,
+   "inputs": {
+    "candles": 500,
+    "hasFutures": true,
+    "hasHtf": true,
+    "hasSentiment": true,
+    "htfCandles": 500
+   },
+   "interval": "4h",
+   "score": 35,
+   "source": "perp",
+   "spotScore": 30,
+   "symbol": "BTCUSDT",
+   "tier": "neutral"
+  },
+  {
+   "barT": 1794830400000,
+   "components": [
+    {
+     "category": "trend",
+     "score": 10,
+     "weight": 0.4
+    },
+    {
+     "category": "momentum",
+     "score": 5,
+     "weight": 0.6
+    }
+   ],
+   "createdAt": 1794844876000,
+   "engineVersion": 2,
+   "inputs": {
+    "candles": 500,
+    "hasFutures": true,
+    "hasHtf": true,
+    "hasSentiment": true,
+    "htfCandles": 500
+   },
+   "interval": "4h",
+   "score": -40,
+   "source": "perp",
+   "spotScore": -38,
+   "symbol": "ETHUSDT",
+   "tier": "neutral"
+  },
+  {
+   "barT": 1794830400000,
+   "components": [
+    {
+     "category": "trend",
+     "score": -58,
+     "weight": 0.4
+    },
+    {
+     "category": "momentum",
+     "score": 5,
+     "weight": 0.6
+    }
+   ],
+   "createdAt": 1794844876000,
+   "engineVersion": 2,
+   "inputs": {
+    "candles": 500,
+    "hasFutures": true,
+    "hasHtf": true,
+    "hasSentiment": true,
+    "htfCandles": 500
+   },
+   "interval": "4h",
+   "score": 5,
+   "source": "perp",
+   "spotScore": 4,
+   "symbol": "SOLUSDT",
+   "tier": "neutral"
+  },
+  {
+   "barT": 1794844800000,
+   "components": [
+    {
+     "category": "trend",
+     "score": 4,
+     "weight": 0.4
+    },
+    {
+     "category": "momentum",
+     "score": 5,
+     "weight": 0.6
+    }
+   ],
+   "createdAt": 1794859276000,
+   "engineVersion": 2,
+   "inputs": {
+    "candles": 500,
+    "hasFutures": true,
+    "hasHtf": true,
+    "hasSentiment": true,
+    "htfCandles": 500
+   },
+   "interval": "4h",
+   "score": 3,
+   "source": "perp",
+   "spotScore": 30,
+   "symbol": "BTCUSDT",
+   "tier": "neutral"
+  },
+  {
+   "barT": 1794844800000,
+   "components": [
+    {
+     "category": "trend",
+     "score": -5,
+     "weight": 0.4
+    },
+    {
+     "category": "momentum",
+     "score": 5,
+     "weight": 0.6
+    }
+   ],
+   "createdAt": 1794859276000,
+   "engineVersion": 2,
+   "inputs": {
+    "candles": 500,
+    "hasFutures": true,
+    "hasHtf": true,
+    "hasSentiment": true,
+    "htfCandles": 500
+   },
+   "interval": "4h",
+   "score": -2,
+   "source": "perp",
+   "spotScore": -38,
+   "symbol": "ETHUSDT",
+   "tier": "neutral"
+  },
+  {
+   "barT": 1794844800000,
+   "components": [
+    {
+     "category": "trend",
+     "score": -10,
+     "weight": 0.4
+    },
+    {
+     "category": "momentum",
+     "score": 5,
+     "weight": 0.6
+    }
+   ],
+   "createdAt": 1794859276000,
+   "engineVersion": 2,
+   "inputs": {
+    "candles": 500,
+    "hasFutures": true,
+    "hasHtf": true,
+    "hasSentiment": true,
+    "htfCandles": 500
+   },
+   "interval": "4h",
+   "score": 50,
+   "source": "perp",
+   "spotScore": 4,
+   "symbol": "SOLUSDT",
+   "tier": "neutral"
+  },
+  {
+   "barT": 1794859200000,
+   "components": [
+    {
+     "category": "trend",
+     "score": 12,
+     "weight": 0.4
+    },
+    {
+     "category": "momentum",
+     "score": 5,
+     "weight": 0.6
+    }
+   ],
+   "createdAt": 1794873676000,
+   "engineVersion": 2,
+   "inputs": {
+    "candles": 500,
+    "hasFutures": true,
+    "hasHtf": true,
+    "hasSentiment": true,
+    "htfCandles": 500
+   },
+   "interval": "4h",
+   "score": 10,
+   "source": "perp",
+   "spotScore": null,
+   "symbol": "BTCUSDT",
+   "tier": "neutral"
+  },
+  {
+   "barT": 1794859200000,
+   "components": [
+    {
+     "category": "trend",
+     "score": -59,
+     "weight": 0.4
+    },
+    {
+     "category": "momentum",
+     "score": 5,
+     "weight": 0.6
+    }
+   ],
+   "createdAt": 1794873676000,
+   "engineVersion": 2,
+   "inputs": {
+    "candles": 500,
+    "hasFutures": true,
+    "hasHtf": true,
+    "hasSentiment": true,
+    "htfCandles": 500
+   },
+   "interval": "4h",
+   "score": -45,
+   "source": "perp",
+   "spotScore": null,
+   "symbol": "ETHUSDT",
+   "tier": "neutral"
+  },
+  {
+   "barT": 1794859200000,
+   "components": [
+    {
+     "category": "trend",
+     "score": 2,
+     "weight": 0.4
+    },
+    {
+     "category": "momentum",
+     "score": 5,
+     "weight": 0.6
+    }
+   ],
+   "createdAt": 1794873676000,
+   "engineVersion": 2,
+   "inputs": {
+    "candles": 500,
+    "hasFutures": true,
+    "hasHtf": true,
+    "hasSentiment": true,
+    "htfCandles": 500
+   },
+   "interval": "4h",
+   "score": -3,
+   "source": "perp",
+   "spotScore": null,
+   "symbol": "SOLUSDT",
+   "tier": "neutral"
+  },
+  {
+   "barT": 1794873600000,
+   "components": [
+    {
+     "category": "trend",
+     "score": 57,
+     "weight": 0.4
+    },
+    {
+     "category": "momentum",
+     "score": 5,
+     "weight": 0.6
+    }
+   ],
+   "createdAt": 1794891601000,
+   "engineVersion": 2,
+   "inputs": {
+    "candles": 500,
+    "hasFutures": true,
+    "hasHtf": true,
+    "hasSentiment": true,
+    "htfCandles": 500
+   },
+   "interval": "4h",
+   "score": 40,
+   "source": "perp",
+   "spotScore": null,
+   "symbol": "BTCUSDT",
+   "tier": "neutral"
+  },
+  {
+   "barT": 1794873600000,
+   "components": [
+    {
+     "category": "trend",
+     "score": 1,
+     "weight": 0.4
+    },
+    {
+     "category": "momentum",
+     "score": 5,
+     "weight": 0.6
+    }
+   ],
+   "createdAt": 1794891601000,
+   "engineVersion": 2,
+   "inputs": {
+    "candles": 500,
+    "hasFutures": true,
+    "hasHtf": true,
+    "hasSentiment": true,
+    "htfCandles": 500
+   },
+   "interval": "4h",
+   "score": 1,
+   "source": "perp",
+   "spotScore": null,
+   "symbol": "ETHUSDT",
+   "tier": "neutral"
+  },
+  {
+   "barT": 1794873600000,
+   "components": [
+    {
+     "category": "trend",
+     "score": 1,
+     "weight": 0.4
+    },
+    {
+     "category": "momentum",
+     "score": 5,
+     "weight": 0.6
+    }
+   ],
+   "createdAt": 1794891601000,
+   "engineVersion": 2,
+   "inputs": {
+    "candles": 500,
+    "hasFutures": true,
+    "hasHtf": true,
+    "hasSentiment": true,
+    "htfCandles": 500
+   },
+   "interval": "4h",
+   "score": 1,
+   "source": "perp",
+   "spotScore": null,
+   "symbol": "SOLUSDT",
+   "tier": "neutral"
+  },
+  {
+   "barT": 1794888000000,
+   "components": [
+    {
+     "category": "trend",
+     "score": 52,
+     "weight": 0.4
+    },
+    {
+     "category": "momentum",
+     "score": 5,
+     "weight": 0.6
+    }
+   ],
+   "createdAt": 1794902476000,
+   "engineVersion": 2,
+   "inputs": {
+    "candles": 500,
+    "hasFutures": true,
+    "hasHtf": true,
+    "hasSentiment": true,
+    "htfCandles": 500
+   },
+   "interval": "4h",
+   "score": 33,
+   "source": "perp",
+   "spotScore": null,
+   "symbol": "BTCUSDT",
+   "tier": "neutral"
+  },
+  {
+   "barT": 1794888000000,
+   "components": [
+    {
+     "category": "trend",
+     "score": -1,
+     "weight": 0.4
+    },
+    {
+     "category": "momentum",
+     "score": 5,
+     "weight": 0.6
+    }
+   ],
+   "createdAt": 1794902476000,
+   "engineVersion": 2,
+   "inputs": {
+    "candles": 500,
+    "hasFutures": true,
+    "hasHtf": true,
+    "hasSentiment": true,
+    "htfCandles": 500
+   },
+   "interval": "4h",
+   "score": -1,
+   "source": "perp",
+   "spotScore": null,
+   "symbol": "ETHUSDT",
+   "tier": "neutral"
+  },
+  {
+   "barT": 1794888000000,
+   "components": [
+    {
+     "category": "trend",
+     "score": 3,
+     "weight": 0.4
+    },
+    {
+     "category": "momentum",
+     "score": 5,
+     "weight": 0.6
+    }
+   ],
+   "createdAt": 1794902476000,
+   "engineVersion": 2,
+   "inputs": {
+    "candles": 500,
+    "hasFutures": true,
+    "hasHtf": true,
+    "hasSentiment": true,
+    "htfCandles": 500
+   },
+   "interval": "4h",
+   "score": 2,
+   "source": "perp",
+   "spotScore": null,
+   "symbol": "SOLUSDT",
+   "tier": "neutral"
+  }
+ ],
+ "spotScoresCalls": [
+  {
+   "barT": 1794830400000,
+   "symbols": [
+    "BTCUSDT",
+    "ETHUSDT",
+    "SOLUSDT"
+   ]
+  },
+  {
+   "barT": 1794844800000,
+   "symbols": [
+    "BTCUSDT",
+    "ETHUSDT",
+    "SOLUSDT"
+   ]
+  }
+ ],
+ "state": {
+  "changedAt": null,
+  "changedBy": "golden-op",
+  "engineVersion": 2,
+  "evaluateNowRequestedAt": null,
+  "flattenHandledAt": 1794906005000,
+  "flattenRequestedAt": 1794906000000,
+  "heartbeatAt": 1794907800000,
+  "key": "engine",
+  "killed": false,
+  "lastEvaluatedBarT": 1794888000000,
+  "leaseAt": 1794907800000,
+  "leaseOwner": "engine-golden-0002",
+  "paused": false
+ }
+}

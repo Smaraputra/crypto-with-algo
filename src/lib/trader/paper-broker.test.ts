@@ -18,6 +18,7 @@ const defaultConfig: BrokerConfig = {
   quoteStaleMs: 5000,
   ackLatencyMs: 100,
   maxFutureSkewMs: 100,
+  maxArrivalGapMs: 3000,
 };
 
 const defaultSymbol = 'BTCUSDT';
@@ -58,6 +59,9 @@ describe('PaperBroker', () => {
       ['ackLatencyMs', { ackLatencyMs: 0 }],
       ['ackLatencyMs', { ackLatencyMs: Number.NaN }],
       ['maxFutureSkewMs', { maxFutureSkewMs: Number.NaN }],
+      ['maxArrivalGapMs', { maxArrivalGapMs: Number.NaN }],
+      ['maxArrivalGapMs', { maxArrivalGapMs: 0 }],
+      ['maxArrivalGapMs', { maxArrivalGapMs: -1 }],
       ['maxFutureSkewMs', { maxFutureSkewMs: -1 }],
     ];
 
@@ -644,12 +648,15 @@ describe('PaperBroker', () => {
     expect(byId.get('stringy')?.arrived).toBe(false);
     expect(byId.size).toBe(4);
     expect(broker.droppedOnRestore()).toEqual(['null', 'no-symbol', '']);
-    // The young order cannot fill 1 ms after it was placed
+    // The young order cannot fill 1 ms after it was placed. The arrived one does not fill on a quote
+    // stamped at the restore time (a replayed tape is no new price), only on a later quote.
     expect(broker.onQuote(q(99.8, 99.9, 10_000), 10_000)).toEqual([
       { kind: 'rejected', orderId: 'young', t: 10_000, reason: 'would_cross' },
-      { kind: 'fill', orderId: 'edge', symbol: defaultSymbol, side: 'buy', price: 100.0, qty: 1, fee: 0.0002 * 100.0, liquidity: 'maker', t: 10_000, bid: 99.8, ask: 99.9 },
       { kind: 'rejected', orderId: 'at-now', t: 10_000, reason: 'would_cross' },
       { kind: 'rejected', orderId: 'stringy', t: 10_000, reason: 'would_cross' },
+    ]);
+    expect(broker.onQuote(q(99.8, 99.9, 10_001), 10_001)).toEqual([
+      { kind: 'fill', orderId: 'edge', symbol: defaultSymbol, side: 'buy', price: 100.0, qty: 1, fee: 0.0002 * 100.0, liquidity: 'maker', t: 10_001, bid: 99.8, ask: 99.9 },
     ]);
     expect(() => new PaperBroker(defaultConfig, { orders: [], now: Number.POSITIVE_INFINITY })).toThrowError(
       RangeError,
@@ -712,27 +719,133 @@ describe('PaperBroker', () => {
     expect(broker.resting()).toEqual([]);
   });
 
-  it('cancels resting order and ignores subsequent cancels and fills', () => {
+  it('a cancel takes effect after the latency: the order still fills on a through quote before then', () => {
     const broker = new PaperBroker(defaultConfig);
     onQuote(broker, q(100.0, 100.1, 1000));
     broker.place(makeOrder({ orderId: 'o1', limitPrice: 100.0 }), 1000);
+    onQuote(broker, q(100.0, 100.1, 1100)); // arrival
 
-    expect(broker.cancel('o1', 2000)).toEqual([
-      { kind: 'cancelled', orderId: 'o1', t: 2000 },
+    expect(broker.cancel('o1', 2000)).toBe(true);
+    expect(broker.cancelPending('o1')).toBe(true);
+    // A second ask keeps the first time: the cancel still lands at 2100, not 2150.
+    expect(broker.cancel('o1', 2050)).toBe(true);
+    expect(onQuote(broker, q(99.8, 99.9, 2099))).toEqual([
+      { kind: 'fill', orderId: 'o1', symbol: defaultSymbol, side: 'buy', price: 100.0, qty: 1, fee: 0.0002 * 100.0, liquidity: 'maker', t: 2099, bid: 99.8, ask: 99.9 },
     ]);
-    expect(broker.cancel('o1', 2000)).toEqual([]);
+    expect(broker.resting()).toEqual([]);
+    expect(broker.cancelPending('o1')).toBe(false);
+    expect(broker.cancel('o1', 2100)).toBe(false);
 
-    // A cancelled order does not fill on a later through quote
-    expect(onQuote(broker, q(99.8, 99.9, 3000))).toEqual([]);
+    // The second ask did not move the cancel: a through quote between the two times finds it cancelled.
+    const again = new PaperBroker(defaultConfig);
+    onQuote(again, q(100.0, 100.1, 1000));
+    again.place(makeOrder({ orderId: 'o1', limitPrice: 100.0 }), 1000);
+    onQuote(again, q(100.0, 100.1, 1100));
+    again.cancel('o1', 2000);
+    again.cancel('o1', 2050);
+    expect(onQuote(again, q(99.8, 99.9, 2120))).toEqual([{ kind: 'cancelled', orderId: 'o1', t: 2120 }]);
   });
 
-  it('cancel with NaN t returns [] and keeps order resting', () => {
+  it('a pending cancel ends the order at the first quote at or after its time, of any symbol, before a fill on that quote', () => {
     const broker = new PaperBroker(defaultConfig);
     onQuote(broker, q(100.0, 100.1, 1000));
     broker.place(makeOrder({ orderId: 'o1', limitPrice: 100.0 }), 1000);
+    broker.place(makeOrder({ orderId: 'o2', limitPrice: 99.0 }), 1000);
+    onQuote(broker, q(100.0, 100.1, 1100)); // both arrive
+    broker.cancel('o1', 2000);
+    broker.cancel('o2', 2040);
 
-    expect(broker.cancel('o1', Number.NaN)).toEqual([]);
+    // Through quote exactly at o1's cancel time: the cancel has reached the venue, no fill.
+    expect(onQuote(broker, q(99.8, 99.9, 2100))).toEqual([{ kind: 'cancelled', orderId: 'o1', t: 2100 }]);
+    // A quote of another symbol after o2's cancel time ends o2.
+    expect(onQuote(broker, q(50.0, 50.1, 2140, 'ETHUSDT'))).toEqual([{ kind: 'cancelled', orderId: 'o2', t: 2140 }]);
+    expect(broker.resting()).toEqual([]);
+    // Nothing fills afterwards.
+    expect(onQuote(broker, q(98.0, 98.1, 3000))).toEqual([]);
+  });
+
+  it('onTime ends a pending cancel by time alone, and an expiry before the cancel time wins', () => {
+    const broker = new PaperBroker(defaultConfig);
+    onQuote(broker, q(100.0, 100.1, 1000));
+    broker.place(makeOrder({ orderId: 'o1', limitPrice: 100.0 }), 1000);
+    broker.place(makeOrder({ orderId: 'o2', limitPrice: 100.0, expiresAt: 2050 }), 1000);
+    broker.cancel('o1', 2000);
+    broker.cancel('o2', 2000);
+
+    expect(broker.onTime(2099)).toEqual([{ kind: 'expired', orderId: 'o2', t: 2099 }]);
+    expect(broker.resting().map((o) => o.orderId)).toEqual(['o1']);
+    expect(broker.onTime(2100)).toEqual([{ kind: 'cancelled', orderId: 'o1', t: 2100 }]);
+    expect(broker.resting()).toEqual([]);
+
+    // Both times passed before one observation: the earlier one decides.
+    const both = new PaperBroker(defaultConfig);
+    onQuote(both, q(100.0, 100.1, 1000));
+    both.place(makeOrder({ orderId: 'exp-first', limitPrice: 100.0, expiresAt: 2050 }), 1000);
+    both.place(makeOrder({ orderId: 'cancel-first', limitPrice: 99.0, expiresAt: 2500 }), 1000);
+    both.cancel('exp-first', 2000); // lands 2100, after the expiry
+    both.cancel('cancel-first', 2000); // lands 2100, before the expiry
+    expect(both.onTime(3000)).toEqual([
+      { kind: 'expired', orderId: 'exp-first', t: 3000 },
+      { kind: 'cancelled', orderId: 'cancel-first', t: 3000 },
+    ]);
+  });
+
+  it('cancel returns false for an order that expired, was rejected or was never placed, and for a time that is not finite', () => {
+    const broker = new PaperBroker(defaultConfig);
+    onQuote(broker, q(100.0, 100.1, 1000));
+    broker.place(makeOrder({ orderId: 'o1', limitPrice: 100.0, expiresAt: 1500 }), 1000);
+    broker.place(makeOrder({ orderId: 'o2', limitPrice: 99.0 }), 1000);
+    expect(broker.onTime(1500)).toEqual([{ kind: 'expired', orderId: 'o1', t: 1500 }]);
+    expect(broker.cancel('o1', 1600)).toBe(false);
+    expect(broker.cancel('never', 1600)).toBe(false);
+    expect(broker.place(makeOrder({ orderId: 'o3', limitPrice: 100.1 }), 1000)).toEqual([
+      { kind: 'rejected', orderId: 'o3', t: 1000, reason: 'would_cross' },
+    ]);
+    expect(broker.cancel('o3', 1600)).toBe(false);
+
+    expect(broker.cancel('o2', Number.NaN)).toBe(false);
+    expect(broker.cancelPending('o2')).toBe(false);
     expect(broker.resting()).toHaveLength(1);
+    expect(broker.onTime(1_000_000)).toEqual([]);
+  });
+
+  it('rejects as arrival_gap an order whose first quote at or after its arrival time comes more than maxArrivalGapMs later', () => {
+    const broker = new PaperBroker(defaultConfig); // ackLatencyMs 100, maxArrivalGapMs 3000
+    onQuote(broker, q(100.0, 100.1, 1000));
+    broker.place(makeOrder({ orderId: 'buy', limitPrice: 100.0 }), 1000);
+    broker.place(makeOrder({ orderId: 'sell', side: 'sell', limitPrice: 100.1 }), 1000);
+    // liveAt 1100. The stream is silent until 4101: the venue judged the orders on prices never seen.
+    expect(onQuote(broker, q(100.0, 100.1, 4101))).toEqual([
+      { kind: 'rejected', orderId: 'buy', t: 4101, reason: 'arrival_gap' },
+      { kind: 'rejected', orderId: 'sell', t: 4101, reason: 'arrival_gap' },
+    ]);
+    expect(broker.resting()).toEqual([]);
+  });
+
+  it('a quote exactly maxArrivalGapMs after the arrival time still marks the arrival', () => {
+    const broker = new PaperBroker(defaultConfig);
+    onQuote(broker, q(100.0, 100.1, 1000));
+    broker.place(makeOrder({ orderId: 'o1', limitPrice: 100.0 }), 1000);
+    expect(onQuote(broker, q(100.0, 100.1, 4100))).toEqual([]);
+    expect(broker.resting()[0].arrived).toBe(true);
+    expect(onQuote(broker, q(99.8, 99.9, 4101))).toEqual([
+      { kind: 'fill', orderId: 'o1', symbol: defaultSymbol, side: 'buy', price: 100.0, qty: 1, fee: 0.0002 * 100.0, liquidity: 'maker', t: 4101, bid: 99.8, ask: 99.9 },
+    ]);
+  });
+
+  it('a second quote with the timestamp of the arrival quote does not fill, a later one does', () => {
+    const broker = new PaperBroker(defaultConfig);
+    onQuote(broker, q(100.0, 100.1, 1000));
+    broker.place(makeOrder({ orderId: 'buy', limitPrice: 100.0 }), 1000);
+    broker.place(makeOrder({ orderId: 'sell', side: 'sell', limitPrice: 100.1 }), 1000);
+    expect(onQuote(broker, q(100.0, 100.1, 1100))).toEqual([]); // both arrive on this quote
+    // Same timestamp, through both orders: one moment, no fill.
+    expect(onQuote(broker, q(99.8, 99.9, 1100))).toEqual([]);
+    expect(onQuote(broker, q(100.2, 100.3, 1100))).toEqual([]);
+    expect(broker.resting()).toHaveLength(2);
+    expect(onQuote(broker, q(100.2, 100.3, 1101))).toEqual([
+      { kind: 'fill', orderId: 'sell', symbol: defaultSymbol, side: 'sell', price: 100.1, qty: 1, fee: 0.0002 * 100.1, liquidity: 'maker', t: 1101, bid: 100.2, ask: 100.3 },
+    ]);
   });
 
   it('rejects duplicate_order and keeps original order resting', () => {

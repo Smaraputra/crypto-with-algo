@@ -83,6 +83,8 @@ export type PerpScoreOutcome =
       score: number;
       tier: string;
       confidence: number;
+      /** Close of the scored bar (the last closed perp bar). Not stored with the score row. */
+      close?: number;
       components: Array<{ category: string; score: number; weight: number }>;
       inputs: { candles: number; htfCandles: number; hasFutures: boolean; hasSentiment: boolean; hasHtf: boolean };
     }
@@ -254,6 +256,7 @@ export async function scorePerpBars(
       score: signal.score,
       tier: signal.tier,
       confidence: signal.confidence,
+      close: closed[closed.length - 1].close,
       components: signal.components.map((c) => ({
         category: c.category,
         score: c.score,

@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  maxTraderTickMs,
   readTraderEnv,
   traderMarkets,
   TRADER_BROKER_CONFIG,
@@ -55,6 +56,14 @@ describe('readTraderEnv', () => {
       TRADER_TICK_MS: '500',
     });
     expect(env.tickMs).toBe(500);
+  });
+
+  it('caps TRADER_TICK_MS where a limit order still arrives: 3000 ms gap minus 150 ms latency minus 1000 ms is 1850', () => {
+    expect(maxTraderTickMs()).toBe(1850);
+    expect(readTraderEnv({ MONGODB_URI: 'mongodb://localhost:27017/db', TRADER_TICK_MS: '1850' }).tickMs).toBe(1850);
+    expect(() => readTraderEnv({ MONGODB_URI: 'mongodb://localhost:27017/db', TRADER_TICK_MS: '1851' })).toThrow(
+      'TRADER_TICK_MS must be 250 to 1850, got 1851'
+    );
   });
 
   it('throws when TRADER_BINANCE_WS_URL does not start with ws:// or wss://', () => {
@@ -138,6 +147,11 @@ describe('traderEngineConfig and TRADER_BROKER_CONFIG', () => {
     expect(config.engineVersion).toBe(ENGINE_VERSION);
     expect(config.symbols).toEqual([...SIGNAL_SYMBOLS]);
     expect(config.interval).toBe(CONTROL_RULE.interval);
+  });
+
+  it('the production broker config: 150 ms to reach the venue, an arrival judged on a quote at most 3 s later, an empty book', () => {
+    expect(TRADER_BROKER_CONFIG).toMatchObject({ marketSlippageBps: 2, quoteStaleMs: 1500, ackLatencyMs: 150, maxFutureSkewMs: 100, maxArrivalGapMs: 3000 });
+    expect(new PaperBroker(TRADER_BROKER_CONFIG).resting()).toEqual([]);
   });
 
   it('instantiates TraderEngine with fake deps and PaperBroker without throwing', () => {

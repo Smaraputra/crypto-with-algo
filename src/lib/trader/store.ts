@@ -612,6 +612,15 @@ export async function closePosition(
   return res.matchedCount === 1;
 }
 
+/**
+ * The distinct books that hold at least one open position, sorted. Read as stored, so a book this image
+ * does not know (written by a newer engine version) is listed too.
+ */
+export async function listOpenPositionBooks(): Promise<string[]> {
+  const books = await TraderPosition.distinct('book', { status: 'open' });
+  return books.map((b) => String(b)).sort();
+}
+
 export async function listPositions(q?: {
   book?: TraderBook;
   symbol?: string;

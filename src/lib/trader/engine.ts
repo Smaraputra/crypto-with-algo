@@ -14,21 +14,32 @@ import {
   executeEntry,
   executeExit,
   executeLiquidation,
+  type ExecDeps,
   type ExecStore,
 } from './execution';
+import { settleBrokerEvents, type FollowUp, type PendingEntry, type PendingExit } from './engine-orders';
+import { placeLimitEntry, placeLimitExit } from './execution-limit';
 import { accrueFunding, type FundingRow, type FundingStore } from './funding';
 import { validateMarginConfig, type MarginConfig } from './margin';
-import type { PaperBroker } from './paper-broker';
+import type { BrokerEvent, PaperBroker } from './paper-broker';
 import type { PerpScoreOutcome } from './perp-score';
-import { buildOperatorFlatten, dailyLossStopHit, type RiskCaps, type RiskOrder } from './risk';
+import { buildOperatorFlatten, dailyLossStopHit, type RiskCaps, type RiskOrder, type RiskState } from './risk';
 import {
+  PROTECTIVE_STOP_REASON,
+  TIME_STOP_REASON,
   controlEntries,
   controlExits,
   type EntryDecision,
   type RuleOpenPosition,
   type RuleScore,
 } from './rules';
-import { tailEntries, type BookRuleConfig, type TailDetail, type TailRuleReading } from './rules-tail';
+import {
+  MAX_MANAGED_REST_MS,
+  tailEntries,
+  type BookRuleConfig,
+  type TailDetail,
+  type TailRuleReading,
+} from './rules-tail';
 import { trendOfComponents } from './trend-readings';
 import type {
   OrderStatus,
@@ -92,9 +103,10 @@ export interface EngineStore extends ExecStore, FundingStore {
   renewEngineLease(args: { owner: string; now: number; engineVersion: number }): Promise<boolean>;
   releaseEngineLease(args: { owner: string; heartbeatAt: number | null }): Promise<boolean>;
   listPositions(q: { book: TraderBook; status: PositionStatus; limit?: number }): Promise<TraderPositionRecord[]>;
+  /** The distinct books holding an open position, as stored (also books this image does not know). */
+  listOpenPositionBooks(): Promise<string[]>;
   listClosedPositions(q: { book: TraderBook; fromMs: number; toMs: number }): Promise<TraderPositionRecord[]>;
   listOrders(q: { status: OrderStatus; limit?: number }): Promise<TraderOrderRecord[]>;
-  closeOrder(orderId: string, patch: { status: 'cancelled'; closedAt: number; closeReason: string }): Promise<boolean>;
   initAccount(rec: TraderAccountRecord): Promise<TraderAccountRecord>;
   patchAccountDay(
     book: TraderBook,
@@ -204,6 +216,109 @@ export class TraderEngine {
   private evaluatedBarInMemory: number | null = null;
   /** A lastEvaluatedBarT that still has to reach the store. */
   private pendingEvaluatedWrite: number | null = null;
+  /** Entry limit orders resting on the broker, by order id. Never restored: a restart cancels them. */
+  private readonly pendingEntries = new Map<string, PendingEntry>();
+  /** Exit limit orders resting on the broker, by order id. Never restored: a restart cancels them. */
+  private readonly pendingExits = new Map<string, PendingExit>();
+  /** What the broker's events left to do in step 6b: market fallbacks and closes after a cancel. */
+  private followUps: FollowUp[] = [];
+  private lastPendingMismatchLog = -Infinity;
+
+  /** The resting entry orders of a book, as the risk state counts them. */
+  private pendingOf(book: TraderBook): Array<{ symbol: string; notional: number }> {
+    const out: Array<{ symbol: string; notional: number }> = [];
+    for (const p of this.pendingEntries.values()) {
+      if (p.book === book) out.push({ symbol: p.symbol, notional: p.notional });
+    }
+    return out;
+  }
+
+  /** The resting exit order of a position, or null. */
+  private pendingExitOf(positionId: string): PendingExit | null {
+    for (const x of this.pendingExits.values()) {
+      if (x.positionId === positionId) return x;
+    }
+    return null;
+  }
+
+  /**
+   * True while an exit of the position is on its way: a resting exit order, or a market close that
+   * step 6b still has to send. No other exit is decided for it.
+   */
+  private exitPendingFor(positionId: string): boolean {
+    return (
+      this.pendingExitOf(positionId) !== null ||
+      this.followUps.some((f) => f.kind !== 'entry_fallback' && f.pending.positionId === positionId)
+    );
+  }
+
+  /** Asks the broker to cancel a resting exit, keeping the first cause asked. */
+  private cancelExit(x: PendingExit, cause: NonNullable<PendingExit['cancelCause']>, now: number): void {
+    if (x.cancelCause !== null) return;
+    x.cancelCause = cause;
+    this.deps.broker.cancel(x.orderId, now);
+    this.log('info', { event: 'pending_exit_cancel', orderId: x.orderId, book: x.book, positionId: x.positionId, cause });
+  }
+
+  /** Settles the broker's events, keeps their follow-ups and returns the fills it wrote. */
+  private async settle(
+    events: BrokerEvent[],
+    now: number,
+    exec: ExecDeps,
+    logUnmatched: (unmatched: BrokerEvent[]) => void
+  ): Promise<{ entries: number; exits: number }> {
+    const bookOfPosition = new Map<string, TraderBook>();
+    for (const x of this.pendingExits.values()) bookOfPosition.set(x.positionId, x.book);
+    try {
+      const res = await settleBrokerEvents(events, {
+        now,
+        caller: 'engine',
+        deps: exec,
+        pendingEntries: this.pendingEntries,
+        pendingExits: this.pendingExits,
+        openPosition: async (positionId) => {
+          const book = bookOfPosition.get(positionId);
+          if (book === undefined) return null;
+          const open = await this.deps.store.listPositions({ book, status: 'open', limit: 1000 });
+          return open.find((p) => p.positionId === positionId) ?? null;
+        },
+      });
+      if (res.unmatched.length > 0) logUnmatched(res.unmatched);
+      for (const e of res.errors) this.log('error', { event: 'settle_error', orderId: e.orderId, error: e.error });
+      this.followUps.push(...res.followUps);
+      return { entries: res.entriesFilled, exits: res.exitsFilled };
+    } catch (err) {
+      this.log('error', { event: 'settle_failed', error: String(err) });
+      return { entries: 0, exits: 0 };
+    }
+  }
+
+  /**
+   * Logs, at most once a minute, when the engine's resting orders and the broker's differ. A broker
+   * order the engine does not track (a store write that threw after the broker accepted it) is
+   * cancelled, and its stored row, when one was written, is closed: nothing would write its fill.
+   */
+  private async checkPendingAgainstBroker(now: number): Promise<void> {
+    const broker = this.deps.broker.resting().map((o) => o.orderId).sort();
+    const engine = [...this.pendingEntries.keys(), ...this.pendingExits.keys()].sort();
+    const same = broker.length === engine.length && broker.every((id, i) => id === engine[i]);
+    if (same) return;
+    for (const id of broker) {
+      if (!this.pendingEntries.has(id) && !this.pendingExits.has(id) && !this.deps.broker.cancelPending(id)) {
+        this.deps.broker.cancel(id, now);
+        this.log('error', { event: 'untracked_order_cancel', orderId: id });
+        try {
+          await this.deps.store.closeOrder(id, { status: 'cancelled', closedAt: now, closeReason: 'cancelled: not tracked by the engine' });
+        } catch (err) {
+          this.log('error', { event: 'untracked_order_close_failed', orderId: id, error: String(err) });
+        }
+      }
+    }
+    if (now - this.lastPendingMismatchLog >= 60_000) {
+      this.lastPendingMismatchLog = now;
+      this.log('error', { event: 'pending_mismatch', broker, engine });
+    }
+  }
 
   /** A log sink that throws must never break a tick or turn into an unhandled rejection. */
   private log(event: string, data: Record<string, unknown>): void {
@@ -307,6 +422,12 @@ export class TraderEngine {
           ) {
             throw new RangeError(`book ${b.book} tail rule window parameters are not valid`);
           }
+          if (r.managed !== undefined) {
+            const restMs = r.managed?.restMs;
+            if (typeof restMs !== 'number' || !Number.isFinite(restMs) || restMs <= 0 || restMs > MAX_MANAGED_REST_MS) {
+              throw new RangeError(`book ${b.book} managed restMs must be a finite number > 0 and <= ${MAX_MANAGED_REST_MS}`);
+            }
+          }
         }
       }
     }
@@ -337,6 +458,11 @@ export class TraderEngine {
     if (!Number.isFinite(now)) {
       throw new RangeError('now must be a finite number');
     }
+    // The engine never restores a resting order: the store rows of an earlier process are cancelled
+    // below, so a broker that already holds orders could fill what the store says is cancelled.
+    if (this.deps.broker.resting().length > 0) {
+      throw new RangeError('the broker must start empty: the engine never restores resting orders');
+    }
 
     const acquired = await this.deps.store.acquireEngineLease({
       owner: this.deps.instanceId,
@@ -362,6 +488,28 @@ export class TraderEngine {
       this.accounts.set(b.book, account);
     }
 
+    // 1b. A book that holds open positions and is not in this configuration is not marked, exited,
+    // charged funding or flattened by this process (a rollback to an image that does not know it).
+    // Recorded, never refused: the configured books trade on.
+    try {
+      const configured = new Set<string>(this.config.books.map((b) => b.book));
+      const strays = (await this.deps.store.listOpenPositionBooks()).filter((b) => !configured.has(b));
+      if (strays.length > 0) {
+        this.log('error', { event: 'books_not_configured', books: strays });
+        await this.deps.store.appendAudit({
+          t: now,
+          kind: 'books_not_configured',
+          caller: 'engine',
+          engineVersion: this.config.engineVersion,
+          book: null,
+          symbol: null,
+          detail: { books: strays },
+        });
+      }
+    } catch (err) {
+      this.log('error', { event: 'books_not_configured_check_failed', error: String(err) });
+    }
+
     // 2. Orders left in status resting belong to an earlier process and cannot be resting in this broker
     const restingOrders = await this.deps.store.listOrders({ status: 'resting', limit: 1000 });
     for (const order of restingOrders) {
@@ -379,6 +527,29 @@ export class TraderEngine {
         symbol: order.symbol,
         detail: { orderId: order.orderId, reason: 'engine restart' },
       });
+      // What the cancel lost: an entry is lost, an exit is lost unless it was a time stop, which fires
+      // again on its own.
+      if (order.role === 'entry') {
+        await this.deps.store.appendAudit({
+          t: now,
+          kind: 'entry_lost',
+          caller: 'engine',
+          engineVersion: this.config.engineVersion,
+          book: order.book,
+          symbol: order.symbol,
+          detail: { orderId: order.orderId, symbol: order.symbol, signalBarT: order.signalBarT, cause: 'engine restart' },
+        });
+      } else if (order.reason !== TIME_STOP_REASON) {
+        await this.deps.store.appendAudit({
+          t: now,
+          kind: 'exit_lost',
+          caller: 'engine',
+          engineVersion: this.config.engineVersion,
+          book: order.book,
+          symbol: order.symbol,
+          detail: { orderId: order.orderId, positionId: order.positionId, reason: order.reason, cause: 'engine restart' },
+        });
+      }
     }
 
     // 3. renewEngineLease
@@ -502,6 +673,16 @@ export class TraderEngine {
     const killed = state.killed !== false;
     const paused = state.paused !== false;
 
+    const exec: ExecDeps = {
+      store: this.deps.store,
+      broker: this.deps.broker,
+      newId: this.deps.newId,
+      engineVersion: this.config.engineVersion,
+    };
+    // Fills of resting limit orders written in step 2, counted in the report with the market ones.
+    let makerEntries = 0;
+    let makerExits = 0;
+
     // 2. Quotes. Each symbol's quote is read ONCE per tick. The feed stamps a quote with its receipt
     // time and keeps running while this tick awaits the store, so a quote can carry a time a few
     // milliseconds past now. It is real data this tick already holds, so it is kept and stamped now.
@@ -518,14 +699,25 @@ export class TraderEngine {
         this.quotes.set(symbol, quote);
         this.lastQuoteT.set(symbol, quote.t);
       }
+      // The events of resting limit orders are settled before the books are marked. An event of no
+      // order this engine placed keeps the old log line.
       if (events.length > 0) {
-        this.log('error', { event: 'unexpected_broker_quote_events', symbol, events });
+        const filled = await this.settle(events, now, exec, (unmatched) =>
+          this.log('error', { event: 'unexpected_broker_quote_events', symbol, events: unmatched })
+        );
+        makerEntries += filled.entries;
+        makerExits += filled.exits;
       }
     }
     const timeEvents = this.deps.broker.onTime(now);
     if (timeEvents.length > 0) {
-      this.log('error', { event: 'unexpected_broker_time_events', events: timeEvents });
+      const filled = await this.settle(timeEvents, now, exec, (unmatched) =>
+        this.log('error', { event: 'unexpected_broker_time_events', events: unmatched })
+      );
+      makerEntries += filled.entries;
+      makerExits += filled.exits;
     }
+    await this.checkPendingAgainstBroker(now);
 
     // 3. Books
     const marked: TraderBook[] = [];
@@ -602,12 +794,13 @@ export class TraderEngine {
       }
     }
 
-    const exec = {
-      store: this.deps.store,
-      broker: this.deps.broker,
-      newId: this.deps.newId,
-      engineVersion: this.config.engineVersion,
-    };
+    // 3b. Resting entries of a book are cancelled when the book may not enter: a kill, a pause, a hit
+    // daily loss stop, or open and resting notional above the gross exposure cap. A kill also cancels
+    // resting exits (every rule exit is blocked while killed). The cancel lands after the broker's
+    // latency and its event is settled in step 2 of a later tick.
+    for (const bookConfig of this.config.books) {
+      this.guardPending(bookConfig, bookViews.get(bookConfig.book), now, paused, killed);
+    }
 
     // 4. Liquidations
     let liquidationsCount = 0;
@@ -626,6 +819,8 @@ export class TraderEngine {
             // Marked before the call: a liquidation that throws must not be time-stopped or
             // flattened at another price later in this tick.
             liquidatedPositionIds.add(pos.positionId);
+            const restingExit = this.pendingExitOf(pos.positionId);
+            if (restingExit !== null) this.cancelExit(restingExit, 'liquidation', now);
             try {
               const res = await executeLiquidation(
                 { position: pos, margin: bookConfig.margin, now },
@@ -653,6 +848,19 @@ export class TraderEngine {
       // A book that could not be read may still hold positions, so the request stays open.
       let anyRemainingOpen = unreadBooks.size > 0;
 
+      // A resting entry would open a position after the flatten. It is cancelled, and the request
+      // stays open until every cancel has landed.
+      for (const p of this.pendingEntries.values()) {
+        if (p.cancelCause === null) {
+          p.cancelCause = 'flatten';
+          this.deps.broker.cancel(p.orderId, now);
+          this.log('info', { event: 'pending_entry_cancel', orderId: p.orderId, book: p.book, symbol: p.symbol, cause: 'flatten' });
+        }
+      }
+      if (this.pendingEntries.size > 0) {
+        anyRemainingOpen = true;
+      }
+
       for (const bookConfig of this.config.books) {
         const book = bookConfig.book;
         const view = bookViews.get(book);
@@ -662,7 +870,7 @@ export class TraderEngine {
         const riskState = riskStateOf({
           view: view ?? { ok: false, reason: 'no_mark', missing: [] },
           account,
-          pendingEntries: [],
+          pendingEntries: this.pendingOf(book),
           openSymbols,
           paused,
           killed,
@@ -672,6 +880,14 @@ export class TraderEngine {
           if (liquidatedPositionIds.has(position.positionId)) continue;
           // Whatever the outcome, the rule exit step leaves this position alone for this tick.
           closedInFlattenIds.add(position.positionId);
+          // A resting exit must be gone before the flatten's market order, or the position could be
+          // closed twice. The request stays open and the flatten closes it once the cancel has landed.
+          const restingExit = this.pendingExitOf(position.positionId);
+          if (restingExit !== null) {
+            this.cancelExit(restingExit, 'flatten', now);
+            anyRemainingOpen = true;
+            continue;
+          }
           try {
             const riskOrder = buildOperatorFlatten({
               symbol: position.symbol,
@@ -749,94 +965,30 @@ export class TraderEngine {
 
     // 6. Rule exits
     let exitsCount = 0;
-    const closedInExitsIds = new Set<string>();
 
     if (!killed) {
       for (const bookConfig of this.config.books) {
         if (!bookConfig.rule) continue;
-        const book = bookConfig.book;
-        const rule = bookConfig.rule;
-        const view = bookViews.get(book);
-        const account = this.accounts.get(book)!;
-        const openList = bookOpenPositions.get(book) ?? [];
+        const openList = bookOpenPositions.get(bookConfig.book) ?? [];
         const stillOpen = openList.filter(
           (p) => !liquidatedPositionIds.has(p.positionId) && !closedInFlattenIds.has(p.positionId)
         );
-
-        const ruleOpenList: RuleOpenPosition[] = stillOpen.map((p) => ({
-          positionId: p.positionId,
-          symbol: p.symbol,
-          side: p.side,
-          timeStopAt: p.exitPlan.timeStopAt,
-          exitPending: false,
-        }));
-
-        const intents = controlExits({ config: rule, now, open: ruleOpenList });
-
-        const riskState = riskStateOf({
-          view: view ?? { ok: false, reason: 'no_mark', missing: [] },
-          account,
-          pendingEntries: [],
-          openSymbols: stillOpen.map((p) => p.symbol),
+        exitsCount += await this.exitBook({
+          bookConfig,
+          rule: bookConfig.rule,
+          view: bookViews.get(bookConfig.book),
+          stillOpen,
+          now,
           paused,
           killed,
+          exec,
         });
-
-        for (const intent of intents) {
-          const position = stillOpen.find((p) => p.positionId === intent.positionId);
-          if (!position) continue;
-
-          const riskOrder: RiskOrder = {
-            role: 'exit',
-            symbol: intent.symbol,
-            side: position.side === 'long' ? 'sell' : 'buy',
-            qty: position.qty,
-            position: {
-              symbol: position.symbol,
-              status: position.status,
-              side: position.side,
-              qty: position.qty,
-              pendingExitQty: 0,
-            },
-          };
-
-          try {
-            const res = await executeExit(
-              {
-                position,
-                riskOrder,
-                riskState,
-                caps: bookConfig.caps,
-                filter: this.deps.filters().get(intent.symbol),
-                ruleId: intent.ruleId,
-                reason: intent.reason,
-                now,
-                caller: 'engine',
-              },
-              exec
-            );
-            if (res.status === 'closed') {
-              exitsCount++;
-              closedInExitsIds.add(position.positionId);
-            } else if (res.status === 'rejected' || res.status === 'skipped') {
-              const lastLog = this.lastExitSkipLog.get(position.positionId) ?? -Infinity;
-              if (now - lastLog >= 60_000) {
-                this.log('warn', {
-                  event: 'exit_rejected_or_skipped',
-                  positionId: position.positionId,
-                  status: res.status,
-                  reason: 'reason' in res ? res.reason : undefined,
-                  detail: 'detail' in res ? res.detail : undefined,
-                });
-                this.lastExitSkipLog.set(position.positionId, now);
-              }
-            }
-          } catch (err) {
-            this.log('error', { event: 'rule_exit_error', positionId: position.positionId, error: String(err) });
-          }
-        }
       }
     }
+
+    // 6b. The market orders the broker's events left: fallbacks of limits that rested unfilled or were
+    // rejected, and closes that waited for a cancel. Also while killed, to record what the kill lost.
+    const followed = await this.runFollowUps(now, paused, killed, exec);
 
     // 7. Scoring. One pass at a time, whatever its bar, and never for a bar this process already
     // finished.
@@ -928,6 +1080,13 @@ export class TraderEngine {
       const ruleScoreBySymbol = new Map<string, number | null>();
       // The trend reading of each coin's STORED score row, for the readings history (step 8c2).
       const trendBySymbol = new Map<string, { value: number; candles: number }>();
+      // The close of the signal bar, the reference price of a managed book's limit entry.
+      const closeBySymbol = new Map<string, number>();
+      for (const o of outcomes) {
+        if (o.status === 'scored' && typeof o.close === 'number' && Number.isFinite(o.close) && o.close > 0) {
+          closeBySymbol.set(o.symbol, o.close);
+        }
+      }
       const keepTrend = (
         symbol: string,
         row: { components: ReadonlyArray<{ category: string; score: number }>; inputs: { candles: number } }
@@ -1002,7 +1161,7 @@ export class TraderEngine {
               symbol: p.symbol,
               side: p.side,
               timeStopAt: p.exitPlan.timeStopAt,
-              exitPending: false,
+              exitPending: this.exitPendingFor(p.positionId),
             }));
 
             let decision: EntryDecision;
@@ -1051,7 +1210,7 @@ export class TraderEngine {
                 now,
                 readings: tailReadings,
                 open: ruleOpenPositions,
-                pendingEntrySymbols: [],
+                pendingEntrySymbols: this.pendingOf(book).map((p) => p.symbol),
               });
               decision = tailDecision;
               readingBySymbol = trendReadings;
@@ -1074,7 +1233,7 @@ export class TraderEngine {
                 now,
                 scores: ruleScores,
                 open: ruleOpenPositions,
-                pendingEntrySymbols: [],
+                pendingEntrySymbols: this.pendingOf(book).map((p) => p.symbol),
               });
             }
 
@@ -1100,71 +1259,17 @@ export class TraderEngine {
               },
             });
 
-            // Rebuild view for first riskState, from the tick's quote snapshot
-            const realised = (await this.deps.store.sumRealised(book)).realisedPnl;
-            const quotesMap = new Map<string, MarkQuote | null>();
-            for (const pos of openAfterSteps) {
-              quotesMap.set(pos.symbol, this.quoteOf(pos.symbol));
-            }
-            const rebuiltView = viewBook({
-              startBalance: bookConfig.startBalance,
-              realisedClosed: realised,
-              open: openAfterSteps,
-              quotes: quotesMap,
+            entriesCount += await this.placeEntries({
+              bookConfig,
+              rule,
+              decision,
+              openAfterSteps,
+              closeBySymbol,
               now,
-              maxMarkAgeMs: this.config.maxMarkAgeMs,
-            });
-
-            let currentRiskState = riskStateOf({
-              view: rebuiltView,
-              account: this.accounts.get(book)!,
-              pendingEntries: [],
-              openSymbols: openAfterSteps.map((p) => p.symbol),
               paused,
               killed,
+              exec,
             });
-
-            for (const intent of decision.intents) {
-              try {
-                const { result, riskState: nextRiskState } = await executeEntry(
-                  {
-                    book,
-                    intent,
-                    riskState: currentRiskState,
-                    caps: bookConfig.caps,
-                    sizeFraction: rule.sizeFraction,
-                    margin: bookConfig.margin,
-                    filter: this.deps.filters().get(intent.symbol),
-                    now,
-                    caller: 'engine',
-                  },
-                  exec
-                );
-                currentRiskState = nextRiskState;
-                if (result.status === 'filled') {
-                  entriesCount++;
-                }
-              } catch (err) {
-                // The position may have been written while the new risk state was lost, so the
-                // book's remaining intents of this bar are not placed.
-                const message = err instanceof Error ? err.message : String(err);
-                this.log('error', { event: 'executeEntry_throw', book, symbol: intent.symbol, error: message });
-                try {
-                  await this.deps.store.appendAudit({
-                    t: now,
-                    kind: 'entry_error',
-                    caller: 'engine',
-                    engineVersion: this.config.engineVersion,
-                    book,
-                    symbol: intent.symbol,
-                    detail: { message },
-                  });
-                } catch (auditErr) {
-                  this.log('error', { event: 'entry_error_audit_failed', book, error: String(auditErr) });
-                }
-                break;
-              }
-            }
           } catch (err) {
             this.log('error', { event: 'book_entries_error', book, barT, error: String(err) });
           }
@@ -1352,13 +1457,516 @@ export class TraderEngine {
       marked,
       unmarked,
       liquidations: liquidationsCount,
-      exits: exitsCount,
+      exits: exitsCount + makerExits + followed.exits,
       flattened: flattenedCount,
-      entries: entriesCount,
+      entries: entriesCount + makerEntries + followed.entries,
       scoringStarted: scoringStartedBarT,
       evaluated: evaluatedBarT,
       fundingStarted,
     };
+  }
+
+  /**
+   * Step 3b for one book: cancels its resting entries when it may not enter (kill, pause, a hit daily
+   * loss stop, open plus resting notional above the gross exposure cap), and its resting exits on a
+   * kill. An unmarked book keeps its entries: they can only fill on fresh quotes.
+   */
+  private guardPending(
+    bookConfig: EngineBookConfig,
+    view: BookView | undefined,
+    now: number,
+    paused: boolean,
+    killed: boolean
+  ): void {
+    const book = bookConfig.book;
+    const entries = [...this.pendingEntries.values()].filter((p) => p.book === book && p.cancelCause === null);
+    if (entries.length > 0) {
+      let cause: string | null = null;
+      if (killed) {
+        cause = 'kill';
+      } else if (paused) {
+        cause = 'pause';
+      } else if (view !== undefined && view.ok) {
+        const account = this.accounts.get(book)!;
+        const resting = this.pendingOf(book).reduce((n, p) => n + p.notional, 0);
+        if (
+          dailyLossStopHit(
+            { equity: view.account.equity, equityAtDayStart: account.equityAtDayStart, dayLowEquity: account.dayLowEquity },
+            bookConfig.caps
+          )
+        ) {
+          cause = 'daily loss stop';
+        } else if (view.account.openNotional + resting > bookConfig.caps.maxGrossExposure * view.account.equity) {
+          cause = 'exposure cap';
+        }
+      }
+      if (cause !== null) {
+        for (const p of entries) {
+          p.cancelCause = cause;
+          this.deps.broker.cancel(p.orderId, now);
+          this.log('info', { event: 'pending_entry_cancel', orderId: p.orderId, book, symbol: p.symbol, cause });
+        }
+      }
+    }
+    if (killed) {
+      for (const x of [...this.pendingExits.values()]) {
+        if (x.book === book) this.cancelExit(x, 'kill', now);
+      }
+    }
+  }
+
+  /** The book's open positions and a risk state built from them and the tick's quotes. */
+  private async freshRiskState(
+    bookConfig: EngineBookConfig,
+    now: number,
+    paused: boolean,
+    killed: boolean
+  ): Promise<{ riskState: RiskState; open: TraderPositionRecord[] }> {
+    const book = bookConfig.book;
+    const open = await this.deps.store.listPositions({ book, status: 'open', limit: 1000 });
+    const realised = (await this.deps.store.sumRealised(book)).realisedPnl;
+    const quotesMap = new Map<string, MarkQuote | null>();
+    for (const pos of open) quotesMap.set(pos.symbol, this.quoteOf(pos.symbol));
+    const view = viewBook({
+      startBalance: bookConfig.startBalance,
+      realisedClosed: realised,
+      open,
+      quotes: quotesMap,
+      now,
+      maxMarkAgeMs: this.config.maxMarkAgeMs,
+    });
+    const riskState = riskStateOf({
+      view,
+      account: this.accounts.get(book)!,
+      pendingEntries: this.pendingOf(book),
+      openSymbols: open.map((p) => p.symbol),
+      paused,
+      killed,
+    });
+    return { riskState, open };
+  }
+
+  /** Step 6b: the follow-ups the broker's events left, in order. Returns the entries and exits filled. */
+  private async runFollowUps(
+    now: number,
+    paused: boolean,
+    killed: boolean,
+    exec: ExecDeps
+  ): Promise<{ entries: number; exits: number }> {
+    const work = this.followUps;
+    this.followUps = [];
+    let entries = 0;
+    let exits = 0;
+    for (const f of work) {
+      try {
+        if (f.kind === 'entry_fallback') {
+          if (await this.entryFallback(f, now, paused, killed, exec)) entries++;
+        } else if (await this.exitAfterLimit(f, now, killed, exec)) {
+          exits++;
+        }
+      } catch (err) {
+        this.log('error', { event: 'follow_up_error', kind: f.kind, orderId: f.pending.orderId, error: String(err) });
+      }
+    }
+    return { entries, exits };
+  }
+
+  private async lostEntry(f: Extract<FollowUp, { kind: 'entry_fallback' }>, now: number, cause: string): Promise<void> {
+    const p = f.pending;
+    await this.deps.store.appendAudit({
+      t: now,
+      kind: 'entry_lost',
+      caller: 'engine',
+      engineVersion: this.config.engineVersion,
+      book: p.book,
+      symbol: p.symbol,
+      detail: { orderId: f.replacesOrderId, symbol: p.symbol, signalBarT: p.intent.signalBarT, cause },
+    });
+  }
+
+  /**
+   * The market entry after a limit entry rested unfilled or was rejected: sized again from the current
+   * equity, caps checked again, never at or after the fallback deadline. True when it filled.
+   */
+  private async entryFallback(
+    f: Extract<FollowUp, { kind: 'entry_fallback' }>,
+    now: number,
+    paused: boolean,
+    killed: boolean,
+    exec: ExecDeps
+  ): Promise<boolean> {
+    const p = f.pending;
+    if (now >= p.fallbackDeadline) {
+      await this.lostEntry(f, now, 'fallback deadline passed');
+      return false;
+    }
+    if (killed) {
+      await this.lostEntry(f, now, 'kill');
+      return false;
+    }
+    const bookConfig = this.config.books.find((b) => b.book === p.book);
+    if (bookConfig === undefined) {
+      await this.lostEntry(f, now, 'book not configured');
+      return false;
+    }
+    const { riskState } = await this.freshRiskState(bookConfig, now, paused, killed);
+    const { result } = await executeEntry(
+      {
+        book: p.book,
+        intent: { ...p.intent, orderType: 'market', reason: `${p.intent.reason}; ${f.why}` },
+        riskState,
+        caps: bookConfig.caps,
+        sizeFraction: p.sizeFraction,
+        margin: p.margin,
+        filter: this.deps.filters().get(p.symbol),
+        now,
+        caller: 'engine',
+        replacesOrderId: f.replacesOrderId,
+        stopPct: p.stopPct,
+      },
+      exec
+    );
+    if (result.status === 'filled') return true;
+    await this.lostEntry(f, now, `market fallback ${result.status}: ${'reason' in result ? result.reason : result.detail}`);
+    return false;
+  }
+
+  /**
+   * The market close after a limit exit rested unfilled or was rejected (its trigger's reason), or after
+   * a cancel asked by the protective stop (reason 'protective stop'). A flatten's cancel needs nothing
+   * here: the open flatten request closes the position in step 5. True when it closed.
+   */
+  private async exitAfterLimit(
+    f: Exclude<FollowUp, { kind: 'entry_fallback' }>,
+    now: number,
+    killed: boolean,
+    exec: ExecDeps
+  ): Promise<boolean> {
+    const x = f.pending;
+    if (f.kind === 'exit_after_cancel' && f.cause === 'flatten') return false;
+    const isStop = f.kind === 'exit_after_cancel';
+    if (killed) {
+      // Every rule exit is blocked while killed. A time stop fires again after the kill, an information
+      // exit is lost, and a stop is held past its level.
+      if (isStop) {
+        this.log('error', { event: 'stop_blocked_by_kill', positionId: x.positionId, book: x.book });
+      } else if (x.trigger === 'info') {
+        await this.deps.store.appendAudit({
+          t: now,
+          kind: 'exit_lost',
+          caller: 'engine',
+          engineVersion: this.config.engineVersion,
+          book: x.book,
+          symbol: x.symbol,
+          detail: { orderId: x.orderId, positionId: x.positionId, reason: x.reason, cause: 'kill' },
+        });
+      }
+      return false;
+    }
+    const bookConfig = this.config.books.find((b) => b.book === x.book);
+    if (bookConfig === undefined) return false;
+    const { riskState, open } = await this.freshRiskState(bookConfig, now, false, killed);
+    // Gone already: a fill inside the cancel latency, a liquidation, a flatten.
+    const position = open.find((p) => p.positionId === x.positionId);
+    if (position === undefined) return false;
+    const riskOrder: RiskOrder = {
+      role: 'exit',
+      symbol: position.symbol,
+      side: position.side === 'long' ? 'sell' : 'buy',
+      qty: position.qty,
+      position: { symbol: position.symbol, status: position.status, side: position.side, qty: position.qty, pendingExitQty: 0 },
+    };
+    const res = await executeExit(
+      {
+        position,
+        riskOrder,
+        riskState,
+        caps: bookConfig.caps,
+        filter: this.deps.filters().get(position.symbol),
+        ruleId: x.ruleId,
+        reason: isStop ? PROTECTIVE_STOP_REASON : x.reason,
+        now,
+        caller: 'engine',
+        replacesOrderId: isStop ? x.orderId : f.replacesOrderId,
+      },
+      exec
+    );
+    if (res.status === 'closed') return true;
+    // A close the venue refused for want of a fresh quote is tried again on the next tick.
+    if (res.status === 'rejected') this.followUps.push(f);
+    const lastLog = this.lastExitSkipLog.get(x.positionId) ?? -Infinity;
+    if (now - lastLog >= 60_000) {
+      this.log('warn', {
+        event: 'exit_after_limit_not_closed',
+        positionId: x.positionId,
+        status: res.status,
+        reason: 'reason' in res ? res.reason : undefined,
+        detail: 'detail' in res ? res.detail : undefined,
+      });
+      this.lastExitSkipLog.set(x.positionId, now);
+    }
+    return false;
+  }
+
+  /** Step 6 for one rule book: the rule's exits of the positions still open after steps 4 and 5. Returns the number closed. */
+  private async exitBook(args: {
+    bookConfig: EngineBookConfig;
+    rule: BookRuleConfig;
+    view: BookView | undefined;
+    stillOpen: TraderPositionRecord[];
+    now: number;
+    paused: boolean;
+    killed: boolean;
+    exec: ExecDeps;
+  }): Promise<number> {
+    const { bookConfig, rule, view, stillOpen, now, paused, killed, exec } = args;
+    const book = bookConfig.book;
+    const account = this.accounts.get(book)!;
+    const managed = rule.kind === 'tail' ? rule.managed : undefined;
+    let exits = 0;
+    const ruleOpenList: RuleOpenPosition[] = stillOpen.map((p) => ({
+      positionId: p.positionId,
+      symbol: p.symbol,
+      side: p.side,
+      timeStopAt: p.exitPlan.timeStopAt,
+      exitPending: this.exitPendingFor(p.positionId),
+    }));
+
+    const intents = controlExits({ config: rule, now, open: ruleOpenList });
+
+    const riskState = riskStateOf({
+      view: view ?? { ok: false, reason: 'no_mark', missing: [] },
+      account,
+      pendingEntries: this.pendingOf(book),
+      openSymbols: stillOpen.map((p) => p.symbol),
+      paused,
+      killed,
+    });
+
+    for (const intent of intents) {
+      const position = stillOpen.find((p) => p.positionId === intent.positionId);
+      if (!position) continue;
+
+      const riskOrder: RiskOrder = {
+        role: 'exit',
+        symbol: intent.symbol,
+        side: position.side === 'long' ? 'sell' : 'buy',
+        qty: position.qty,
+        position: {
+          symbol: position.symbol,
+          status: position.status,
+          side: position.side,
+          qty: position.qty,
+          pendingExitQty: 0,
+        },
+      };
+
+      try {
+        // A managed book exits a time stop by a post-only limit at the touch. Once the rest has run out
+        // since the time stop (an order lost to a restart, no quote to place one), it goes to market.
+        const timeStopAt = position.exitPlan.timeStopAt;
+        if (managed !== undefined && timeStopAt !== null && now - timeStopAt < managed.restMs) {
+          const placed = await placeLimitExit(
+            {
+              position,
+              riskOrder,
+              riskState,
+              caps: bookConfig.caps,
+              filter: this.deps.filters().get(intent.symbol),
+              ruleId: intent.ruleId,
+              reason: intent.reason,
+              now,
+              caller: 'engine',
+              restMs: managed.restMs,
+            },
+            exec
+          );
+          if (placed.status === 'resting') {
+            this.pendingExits.set(placed.orderId, {
+              orderId: placed.orderId,
+              book,
+              positionId: position.positionId,
+              symbol: position.symbol,
+              ruleId: intent.ruleId,
+              reason: intent.reason,
+              trigger: 'time',
+              placedAt: now,
+              restMs: managed.restMs,
+              cancelCause: null,
+            });
+          } else {
+            const lastLog = this.lastExitSkipLog.get(position.positionId) ?? -Infinity;
+            if (now - lastLog >= 60_000) {
+              this.log('warn', {
+                event: 'limit_exit_not_placed',
+                positionId: position.positionId,
+                status: placed.status,
+                reason: placed.reason,
+              });
+              this.lastExitSkipLog.set(position.positionId, now);
+            }
+          }
+          continue;
+        }
+        const res = await executeExit(
+          {
+            position,
+            riskOrder,
+            riskState,
+            caps: bookConfig.caps,
+            filter: this.deps.filters().get(intent.symbol),
+            ruleId: intent.ruleId,
+            reason: intent.reason,
+            now,
+            caller: 'engine',
+          },
+          exec
+        );
+        if (res.status === 'closed') {
+          exits++;
+        } else if (res.status === 'rejected' || res.status === 'skipped') {
+          const lastLog = this.lastExitSkipLog.get(position.positionId) ?? -Infinity;
+          if (now - lastLog >= 60_000) {
+            this.log('warn', {
+              event: 'exit_rejected_or_skipped',
+              positionId: position.positionId,
+              status: res.status,
+              reason: 'reason' in res ? res.reason : undefined,
+              detail: 'detail' in res ? res.detail : undefined,
+            });
+            this.lastExitSkipLog.set(position.positionId, now);
+          }
+        }
+      } catch (err) {
+        this.log('error', { event: 'rule_exit_error', positionId: position.positionId, error: String(err) });
+      }
+    }
+    return exits;
+  }
+
+  /** Step 8c for one rule book: places the decision's entries in order. Returns the number filled. */
+  private async placeEntries(args: {
+    bookConfig: EngineBookConfig;
+    rule: BookRuleConfig;
+    decision: EntryDecision;
+    openAfterSteps: TraderPositionRecord[];
+    /** The signal bar's close by coin: the reference price of a managed book's limit entry. */
+    closeBySymbol: ReadonlyMap<string, number>;
+    now: number;
+    paused: boolean;
+    killed: boolean;
+    exec: ExecDeps;
+  }): Promise<number> {
+    const { bookConfig, rule, decision, openAfterSteps, closeBySymbol, now, paused, killed, exec } = args;
+    const managed = rule.kind === 'tail' ? rule.managed : undefined;
+    const book = bookConfig.book;
+    let entries = 0;
+    // Rebuild view for first riskState, from the tick's quote snapshot
+    const realised = (await this.deps.store.sumRealised(book)).realisedPnl;
+    const quotesMap = new Map<string, MarkQuote | null>();
+    for (const pos of openAfterSteps) {
+      quotesMap.set(pos.symbol, this.quoteOf(pos.symbol));
+    }
+    const rebuiltView = viewBook({
+      startBalance: bookConfig.startBalance,
+      realisedClosed: realised,
+      open: openAfterSteps,
+      quotes: quotesMap,
+      now,
+      maxMarkAgeMs: this.config.maxMarkAgeMs,
+    });
+
+    let currentRiskState = riskStateOf({
+      view: rebuiltView,
+      account: this.accounts.get(book)!,
+      pendingEntries: this.pendingOf(book),
+      openSymbols: openAfterSteps.map((p) => p.symbol),
+      paused,
+      killed,
+    });
+
+    for (const intent of decision.intents) {
+      try {
+        if (managed !== undefined) {
+          // A post-only limit at the signal bar's close. It rests restMs, then a market order replaces it.
+          const filter = this.deps.filters().get(intent.symbol);
+          const { result, riskState: nextRiskState } = await placeLimitEntry(
+            {
+              book,
+              intent,
+              referencePrice: closeBySymbol.get(intent.symbol) ?? Number.NaN,
+              riskState: currentRiskState,
+              caps: bookConfig.caps,
+              sizeFraction: rule.sizeFraction,
+              margin: bookConfig.margin,
+              filter,
+              now,
+              caller: 'engine',
+              restMs: managed.restMs,
+            },
+            exec
+          );
+          currentRiskState = nextRiskState;
+          if (result.status === 'resting' && filter !== undefined) {
+            this.pendingEntries.set(result.orderId, {
+              orderId: result.orderId,
+              book,
+              symbol: intent.symbol,
+              intent,
+              notional: result.notional,
+              margin: bookConfig.margin,
+              tickSize: filter.tickSize,
+              stopPct: null,
+              sizeFraction: rule.sizeFraction,
+              placedAt: now,
+              restMs: managed.restMs,
+              fallbackDeadline:
+                intent.signalBarT + intervalToMs(this.config.interval) + rule.maxEntryDelayMs + managed.restMs,
+              cancelCause: null,
+            });
+          }
+          continue;
+        }
+        const { result, riskState: nextRiskState } = await executeEntry(
+          {
+            book,
+            intent,
+            riskState: currentRiskState,
+            caps: bookConfig.caps,
+            sizeFraction: rule.sizeFraction,
+            margin: bookConfig.margin,
+            filter: this.deps.filters().get(intent.symbol),
+            now,
+            caller: 'engine',
+          },
+          exec
+        );
+        currentRiskState = nextRiskState;
+        if (result.status === 'filled') {
+          entries++;
+        }
+      } catch (err) {
+        // The position may have been written while the new risk state was lost, so the
+        // book's remaining intents of this bar are not placed.
+        const message = err instanceof Error ? err.message : String(err);
+        this.log('error', { event: 'executeEntry_throw', book, symbol: intent.symbol, error: message });
+        try {
+          await this.deps.store.appendAudit({
+            t: now,
+            kind: 'entry_error',
+            caller: 'engine',
+            engineVersion: this.config.engineVersion,
+            book,
+            symbol: intent.symbol,
+            detail: { message },
+          });
+        } catch (auditErr) {
+          this.log('error', { event: 'entry_error_audit_failed', book, error: String(auditErr) });
+        }
+        break;
+      }
+    }
+    return entries;
   }
 
   /**

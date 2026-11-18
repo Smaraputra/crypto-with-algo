@@ -249,6 +249,10 @@ describe('scorePerpBars unit tests', () => {
     if (outcomes[0].status === 'scored') {
       expect(outcomes[0].barT).toBe(BASE_BART);
       expect(outcomes[0].inputs.candles).toBe(500);
+      // The close is the signal bar's own (index 499), never the forming bar's (index 500).
+      expect(bars501[499].timestamp).toBe(BASE_BART);
+      expect(bars501[500].close).not.toBe(bars501[499].close);
+      expect(outcomes[0].close).toBe(bars501[499].close);
     }
   });
 

@@ -56,7 +56,15 @@ export interface TraderEnv {
   tickMs: number;
 }
 
-/** Reads MONGODB_URI (required), TRADER_BINANCE_WS_URL (default DEFAULT_BINANCE_WS_URL, must start with wss:// or ws://) and TRADER_TICK_MS (default 1000, whole number 250 to 5000). */
+/**
+ * The slowest tick a limit order survives: its arrival is judged on the next tick's quote, which must
+ * come within the broker's arrival gap after the order's latency, with a second to spare for a slow tick.
+ */
+export function maxTraderTickMs(): number {
+  return TRADER_BROKER_CONFIG.maxArrivalGapMs - TRADER_BROKER_CONFIG.ackLatencyMs - 1000;
+}
+
+/** Reads MONGODB_URI (required), TRADER_BINANCE_WS_URL (default DEFAULT_BINANCE_WS_URL, must start with wss:// or ws://) and TRADER_TICK_MS (default 1000, whole number 250 to maxTraderTickMs(), 1850). */
 export function readTraderEnv(env: Record<string, string | undefined> = process.env): TraderEnv {
   const mongoUri = env.MONGODB_URI?.trim();
   if (!mongoUri) {
@@ -76,8 +84,8 @@ export function readTraderEnv(env: Record<string, string | undefined> = process.
       throw new Error(`TRADER_TICK_MS must be a whole number, got "${rawTick}"`);
     }
     const val = Number(rawTick);
-    if (val < 250 || val > 5000) {
-      throw new Error(`TRADER_TICK_MS must be 250 to 5000, got ${val}`);
+    if (val < 250 || val > maxTraderTickMs()) {
+      throw new Error(`TRADER_TICK_MS must be 250 to ${maxTraderTickMs()}, got ${val}`);
     }
     tickMs = val;
   }
@@ -107,6 +115,7 @@ export const TRADER_BROKER_CONFIG: BrokerConfig = {
   quoteStaleMs: 1500,
   ackLatencyMs: 150,
   maxFutureSkewMs: 100,
+  maxArrivalGapMs: 3000,
 };
 
 export function traderEngineConfig(): EngineConfig {
