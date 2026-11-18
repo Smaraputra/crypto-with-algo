@@ -93,6 +93,8 @@ export interface EngineStore extends ExecStore, FundingStore {
   renewEngineLease(args: { owner: string; now: number; engineVersion: number }): Promise<boolean>;
   releaseEngineLease(args: { owner: string; heartbeatAt: number | null }): Promise<boolean>;
   listPositions(q: { book: TraderBook; status: PositionStatus; limit?: number }): Promise<TraderPositionRecord[]>;
+  /** The distinct books holding an open position, as stored (also books this image does not know). */
+  listOpenPositionBooks(): Promise<string[]>;
   listClosedPositions(q: { book: TraderBook; fromMs: number; toMs: number }): Promise<TraderPositionRecord[]>;
   listOrders(q: { status: OrderStatus; limit?: number }): Promise<TraderOrderRecord[]>;
   initAccount(rec: TraderAccountRecord): Promise<TraderAccountRecord>;
@@ -360,6 +362,28 @@ export class TraderEngine {
         updatedAt: now,
       });
       this.accounts.set(b.book, account);
+    }
+
+    // 1b. A book that holds open positions and is not in this configuration is not marked, exited,
+    // charged funding or flattened by this process (a rollback to an image that does not know it).
+    // Recorded, never refused: the configured books trade on.
+    try {
+      const configured = new Set<string>(this.config.books.map((b) => b.book));
+      const strays = (await this.deps.store.listOpenPositionBooks()).filter((b) => !configured.has(b));
+      if (strays.length > 0) {
+        this.log('error', { event: 'books_not_configured', books: strays });
+        await this.deps.store.appendAudit({
+          t: now,
+          kind: 'books_not_configured',
+          caller: 'engine',
+          engineVersion: this.config.engineVersion,
+          book: null,
+          symbol: null,
+          detail: { books: strays },
+        });
+      }
+    } catch (err) {
+      this.log('error', { event: 'books_not_configured_check_failed', error: String(err) });
     }
 
     // 2. Orders left in status resting belong to an earlier process and cannot be resting in this broker

@@ -1853,6 +1853,64 @@ describe('TraderEngine', () => {
     ).rejects.toThrow(RangeError);
   });
 
+  describe('Start check of books that hold open positions and are not configured', () => {
+    const strayPosition = (book: TraderBook, symbol: string): TraderPositionRecord => ({
+      positionId: `stray-${book}-${symbol}`,
+      book,
+      engineVersion: 3,
+      ruleId: 'some-rule',
+      symbol,
+      side: 'long',
+      qty: 1,
+      entryPrice: 100,
+      entryT: T - 10_000,
+      leverage: 1,
+      liquidationPrice: null,
+      exitPlan: { timeStopAt: T + 1_000_000, stopPrice: null },
+      status: 'open',
+      exitPrice: null,
+      exitT: null,
+      exitReason: null,
+      fees: 0,
+      funding: 0,
+      realisedPnl: null,
+    });
+
+    it('writes one books_not_configured audit row and log line naming each stray book, and starts', async () => {
+      const setup = makeTestSetup();
+      setup.store.positions.push(strayPosition('p1a', 'BTCUSDT'), strayPosition('p1a', 'ETHUSDT'));
+      setup.store.positions.push(strayPosition('t80d' as TraderBook, 'SOLUSDT'));
+      setup.store.positions.push({ ...strayPosition('control', 'BTCUSDT') });
+      const engine = new TraderEngine(setup.config, setup.deps);
+      await engine.start(T);
+      const rows = setup.store.audit.filter((a) => a.kind === 'books_not_configured');
+      expect(rows).toHaveLength(1);
+      expect(rows[0]).toMatchObject({ t: T, caller: 'engine', book: null, symbol: null, detail: { books: ['p1a', 't80d'] } });
+      expect(setup.logs.filter((l) => l.event === 'error' && l.data.event === 'books_not_configured')).toEqual([
+        { event: 'error', data: { event: 'books_not_configured', books: ['p1a', 't80d'] } },
+      ]);
+      expect(setup.store.audit.some((a) => a.kind === 'engine_start')).toBe(true);
+      await expect(engine.tick(T + 1000)).resolves.toBeDefined();
+    });
+
+    it('writes nothing when every book with an open position is configured', async () => {
+      const setup = makeTestSetup();
+      setup.store.positions.push(strayPosition('control', 'BTCUSDT'), strayPosition('manual', 'ETHUSDT'));
+      await new TraderEngine(setup.config, setup.deps).start(T);
+      expect(setup.store.audit.filter((a) => a.kind === 'books_not_configured')).toEqual([]);
+      expect(setup.logs.filter((l) => String(l.data.event).startsWith('books_not_configured'))).toEqual([]);
+    });
+
+    it('a failing read is logged and does not stop the start', async () => {
+      const setup = makeTestSetup();
+      setup.store.rejectOnce('listOpenPositionBooks');
+      const engine = new TraderEngine(setup.config, setup.deps);
+      await engine.start(T);
+      expect(setup.logs.some((l) => l.data.event === 'books_not_configured_check_failed')).toBe(true);
+      expect(setup.store.audit.some((a) => a.kind === 'engine_start')).toBe(true);
+    });
+  });
+
   describe('Engine lease (Brief 16 Part C)', () => {
     it('1. start calls acquireEngineLease before any other store function, with instanceId, now and leaseStaleMs', async () => {
       const setup = makeTestSetup();

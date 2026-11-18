@@ -236,6 +236,11 @@ export class FakeEngineStore implements EngineStore {
     return filtered.slice(0, limit).map((p) => ({ ...p }));
   }
 
+  async listOpenPositionBooks(): Promise<string[]> {
+    this.checkFailure('listOpenPositionBooks');
+    return [...new Set(this.positions.filter((p) => p.status === 'open').map((p) => p.book as string))].sort();
+  }
+
   async listClosedPositions(q: { book: TraderBook; fromMs: number; toMs: number }): Promise<TraderPositionRecord[]> {
     this.checkFailure('listClosedPositions', q);
     return this.positions
