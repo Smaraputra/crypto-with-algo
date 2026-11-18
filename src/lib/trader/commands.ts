@@ -15,7 +15,7 @@ import { scorePerpBars } from '@/lib/trader/perp-score';
 import { explainOrder, getPerformance, getStatus } from '@/lib/trader/queries';
 import { listReadingWindow } from '@/lib/trader/readings-store';
 import { CONTROL_RULE, controlEntries, type RuleScore } from '@/lib/trader/rules';
-import { BOOK_RULES, P1A_RULE, tailEntries, type TailDetail } from '@/lib/trader/rules-tail';
+import { BOOK_RULES, P1A_RULE, tailEntries, type TailDetail, type TailRuleConfig } from '@/lib/trader/rules-tail';
 import { SCORER_CONFIG_VERSION } from '@/lib/signals/config-version';
 import {
   CLOSED_SIGNALS_READ_CAP,
@@ -353,6 +353,25 @@ export async function runTraderCommand(
         open: [],
         pendingEntrySymbols: [],
       });
+      // Every trend rule's dry decision on the same reading and window (P1-A, T80 and its dynamic
+      // twin rank over the same 1,080 bars). The dynamic twin's stop distance and exits are not dry
+      // run here: its entries also need the bar's stop unit.
+      const tails = BOOK_RULES.filter((r): r is TailRuleConfig => r.kind === 'tail').map((r) => ({
+        book: r.book,
+        ruleId: r.ruleId,
+        managed: r.managed !== undefined,
+        decision:
+          r.lookbackBars === P1A_RULE.lookbackBars
+            ? tailEntries({
+                config: r,
+                barT,
+                now: barT + barMs,
+                readings: [{ symbol: command.symbol, barT, reading, history }],
+                open: [],
+                pendingEntrySymbols: [],
+              })
+            : null,
+      }));
       result = {
         symbol: command.symbol,
         barT,
@@ -366,6 +385,7 @@ export async function runTraderCommand(
           windowError,
           decision: tailDecision,
         },
+        tails,
         note: 'dry run on perpetual bars, nothing stored',
       };
       break;

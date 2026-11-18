@@ -300,7 +300,7 @@ describe('runTraderCommand with two rules', () => {
       note: string;
     };
 
-  it('evaluate gives the dry decision of both rules: the control on the composite, the trend rule on the trend against the stored window', async () => {
+  it('evaluate gives the dry decision of every rule: the control on the composite, the trend rules on the trend against the stored window', async () => {
     await seed('BTCUSDT', 540);
     // Rows that are not this coin's window: another coin, another scorer version, another interval.
     await seed('ETHUSDT', 30);
@@ -342,6 +342,15 @@ describe('runTraderCommand with two rules', () => {
     expect(long.tail.decision.detail[0].upper).toBeGreaterThan(7.9);
     expect(long.tail.decision.detail[0].upper).toBeLessThan(9);
     expect(long.tail.decision.detail[0].lower).toBeLessThan(-7.9);
+
+    // Every trend rule on the same reading and window: P1-A, and the T80 twins at their 80th percentile
+    // (which a reading of 41.25 also passes). The twins decide alike: only their book and rule differ.
+    const tails = (long as unknown as { tails: Array<{ book: string; ruleId: string; managed: boolean; decision: { intents: Array<{ side: string; ruleId: string }> } }> }).tails;
+    expect(tails.map((t) => [t.book, t.managed, t.decision.intents.map((i) => [i.side, i.ruleId])])).toEqual([
+      ['p1a', false, [['long', 'p1a-trend-tail-perp-4h']]],
+      ['t80', false, [['long', 't80-trend-tail-perp-4h']]],
+      ['t80d', true, [['long', 't80d-trend-tail-managed-perp-4h']]],
+    ]);
 
     fakeOutcomes = [outcome(40, -41.25)];
     const short = await evaluate();

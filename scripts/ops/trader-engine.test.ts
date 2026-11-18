@@ -16,7 +16,7 @@ import {
   stopEngine,
 } from './trader-engine';
 import { CONTROL_RULE } from '@/lib/trader/rules';
-import { P1A_RULE } from '@/lib/trader/rules-tail';
+import { P1A_RULE, T80_RULE, T80D_RULE } from '@/lib/trader/rules-tail';
 import { ENGINE_VERSION } from '@/lib/trader/version';
 import { SIGNAL_SYMBOLS } from '@/lib/signals/signal-symbols';
 import { PaperBroker } from '@/lib/trader/paper-broker';
@@ -126,9 +126,9 @@ describe('traderMarkets', () => {
 });
 
 describe('traderEngineConfig and TRADER_BROKER_CONFIG', () => {
-  it('has three books in the order control, p1a, manual: the trend rule trades its own book with the control`s balance, margin and caps', () => {
+  it('has five books in the order control, p1a, t80, t80d, manual: each rule trades its own book with the control`s balance, margin and caps', () => {
     const config = traderEngineConfig();
-    expect(config.books.map((b) => b.book)).toEqual(['control', 'p1a', 'manual']);
+    expect(config.books.map((b) => b.book)).toEqual(['control', 'p1a', 't80', 't80d', 'manual']);
 
     expect(config.books[0].startBalance).toBe(1000);
     expect(config.books[0].margin.leverage).toBe(1);
@@ -140,9 +140,18 @@ describe('traderEngineConfig and TRADER_BROKER_CONFIG', () => {
     expect(config.books[1].margin).toEqual(config.books[0].margin);
     expect(config.books[1].caps).toEqual(config.books[0].caps);
 
-    expect(config.books[2].startBalance).toBe(1000);
-    expect(config.books[2].margin.leverage).toBe(1);
-    expect(config.books[2].rule).toBeNull();
+    // The T80 twins: the static before the dynamic, each in its own account with the control's terms.
+    expect(config.books[2].rule).toEqual(T80_RULE);
+    expect(config.books[3].rule).toEqual(T80D_RULE);
+    for (const i of [2, 3]) {
+      expect(config.books[i].startBalance).toBe(config.books[0].startBalance);
+      expect(config.books[i].margin).toEqual(config.books[0].margin);
+      expect(config.books[i].caps).toEqual(config.books[0].caps);
+    }
+
+    expect(config.books[4].startBalance).toBe(1000);
+    expect(config.books[4].margin.leverage).toBe(1);
+    expect(config.books[4].rule).toBeNull();
 
     expect(config.engineVersion).toBe(ENGINE_VERSION);
     expect(config.symbols).toEqual([...SIGNAL_SYMBOLS]);
@@ -195,9 +204,14 @@ describe('traderEngineConfig and TRADER_BROKER_CONFIG', () => {
       instanceId: 'engine-fake-0001',
       sleep: vi.fn(),
       log: vi.fn(),
+      stopUnits: vi.fn(),
     };
 
     expect(() => new TraderEngine(traderEngineConfig(), fakeDeps)).not.toThrow();
+    // The managed book has a protective stop: without the stop units the engine refuses to start.
+    expect(() => new TraderEngine(traderEngineConfig(), { ...fakeDeps, stopUnits: undefined })).toThrow(
+      'book t80d has a protective stop and the engine has no stopUnits dependency'
+    );
   });
 });
 

@@ -47,7 +47,8 @@ import {
 import { readSpotScores, scorePerpBars } from '@/lib/trader/perp-score';
 import * as store from '@/lib/trader/store';
 import { ensureReadingIndexes, getReading, insertReading, listReadingWindow } from '@/lib/trader/readings-store';
-import { P1A_RULE } from '@/lib/trader/rules-tail';
+import { P1A_RULE, T80_RULE, T80D_RULE } from '@/lib/trader/rules-tail';
+import { perpStopUnits } from '@/lib/trader/stop-units';
 import { ensureTraderIndexes } from '@/lib/trader/store';
 
 export interface TraderEnv {
@@ -160,6 +161,44 @@ export function traderEngineConfig(): EngineConfig {
           dailyLossStop: 0.05,
         },
         rule: P1A_RULE,
+      },
+      {
+        // Engine version 3, the static twin T80 (owner request of 2026-11-18): the 4h trend rule at the
+        // 80th and 20th percentiles, traded as the control. Unvalidated, run by the owner's override as a
+        // forward record paired with its dynamic twin.
+        book: 't80',
+        startBalance: 1000,
+        margin: {
+          leverage: 1,
+          maintenanceMarginRate: 0.01,
+          liquidationFeeRate: 0.0125,
+        },
+        caps: {
+          maxGrossExposure: 1,
+          maxOrderNotional: 250,
+          maxOpenPositions: 10,
+          dailyLossStop: 0.05,
+        },
+        rule: T80_RULE,
+      },
+      {
+        // The dynamic twin T80-DYN: the same signal, a limit entry at the signal close and limit exits
+        // at the touch (15 minutes, then market), a protective stop, an information exit, at most 24
+        // hours. It comes after its static twin.
+        book: 't80d',
+        startBalance: 1000,
+        margin: {
+          leverage: 1,
+          maintenanceMarginRate: 0.01,
+          liquidationFeeRate: 0.0125,
+        },
+        caps: {
+          maxGrossExposure: 1,
+          maxOrderNotional: 250,
+          maxOpenPositions: 10,
+          dailyLossStop: 0.05,
+        },
+        rule: T80D_RULE,
       },
       {
         book: 'manual',
@@ -529,6 +568,9 @@ export async function main(): Promise<number> {
               2000
             ),
           scoreBars: (args) => scorePerpBars(args),
+          // The protective stop distances of a bar for the managed book (version 3): one perp kline
+          // request per coin, 250 ms apart, in the background scoring pass.
+          stopUnits: (args) => perpStopUnits({ ...args, interval: CONTROL_RULE.interval, paceMs: 250 }),
           spotScores: readSpotScores,
           fetchFunding: async (symbol, startTime, endTime) => {
             // fetchFundingRate has no timeout of its own. A request that never answers would hold
