@@ -385,7 +385,7 @@ describe('api-core', () => {
         name: 'positions',
         method: 'GET',
         query: 'book=x',
-        expectedIssue: { param: 'book', message: 'must be one of p1a, control, manual' },
+        expectedIssue: { param: 'book', message: 'must be one of p1a, control, manual, t80, t80d' },
       },
       {
         name: 'positions',
@@ -532,7 +532,7 @@ describe('api-core', () => {
       expect(apiErr.issues).toHaveLength(2);
       expect(apiErr.issues).toContainEqual({
         param: 'book',
-        message: 'must be one of p1a, control, manual',
+        message: 'must be one of p1a, control, manual, t80, t80d',
       });
       expect(apiErr.issues).toContainEqual({
         param: 'limit',

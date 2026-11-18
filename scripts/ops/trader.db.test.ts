@@ -50,7 +50,7 @@ describe('runTraderCommand database integration', () => {
     fakeOutcomes = [];
   });
 
-  it('status on an empty database: default state, three books with zero counts, and one cli_call audit row was written', async () => {
+  it('status on an empty database: default state, five books with zero counts, and one cli_call audit row was written', async () => {
     const parsed: ParsedCli = {
       command: { name: 'status' },
       caller: 'test-caller',
@@ -70,6 +70,8 @@ describe('runTraderCommand database integration', () => {
       { book: 'p1a', openPositions: 0, restingOrders: 0 },
       { book: 'control', openPositions: 0, restingOrders: 0 },
       { book: 'manual', openPositions: 0, restingOrders: 0 },
+      { book: 't80', openPositions: 0, restingOrders: 0 },
+      { book: 't80d', openPositions: 0, restingOrders: 0 },
     ]);
     expect(res.engineVersionOfCode).toBe(ENGINE_VERSION);
 

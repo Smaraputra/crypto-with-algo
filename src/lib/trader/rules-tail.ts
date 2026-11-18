@@ -6,11 +6,24 @@ import type { TraderBook } from './types';
 
 /**
  * How a managed book executes its rule: a post-only limit entry at the signal bar's close and a
- * post-only limit exit at the touch, each resting restMs before a market order replaces it.
+ * post-only limit exit at the touch, each resting restMs before a market order replaces it. The
+ * optional parts add a protective stop, an information exit and a longer hold (engine version 3).
  */
 export interface ManagedPlan {
   /** A limit entry or exit rests this long, then a market order replaces it. At most one hour. */
   restMs: number;
+  /**
+   * The protective stop is this many median true ranges of the last 1,000 closed perp bars up to the
+   * signal bar, through stopsFor (floored at 0.5%, capped at 25%). Only 2 exists. Absent: no stop.
+   */
+  stopUnits?: 2;
+  /**
+   * The information exit: at each bar close the reading is ranked again on the entry's window with
+   * the quantiles moved this far toward the centre. Absent: no information exit.
+   */
+  exitShift?: number;
+  /** The position closes at the latest this many bars after the signal bar closed. Absent: holdBars. */
+  maxHoldBars?: number;
 }
 
 /** The longest rest of a managed limit order. */
@@ -57,8 +70,40 @@ export const P1A_RULE: TailRuleConfig = {
   maxEntryDelayMs: 600_000,
 };
 
+/**
+ * Engine version 3, the static twin: the 4h trend rule at the 80th and 20th percentiles, traded as the
+ * control (market entry, 16-hour time stop). Unvalidated, run by the owner's override as a forward
+ * record paired with its dynamic twin.
+ */
+export const T80_RULE: TailRuleConfig = {
+  kind: 'tail',
+  ruleId: 't80-trend-tail-perp-4h',
+  book: 't80',
+  interval: '4h',
+  reading: 'trend',
+  lookbackBars: 1080,
+  minReadings: 540,
+  upperQ: 0.8,
+  lowerQ: 0.2,
+  holdBars: 4,
+  sizeFraction: 0.1,
+  maxEntryDelayMs: 600_000,
+};
+
+/**
+ * Engine version 3, the dynamic twin: the same signal, a limit entry at the signal close and limit
+ * exits at the touch (15 minutes, then market), a protective stop of 2 median true ranges, an
+ * information exit at the 60th and 40th percentiles (or the reading crossing 0), at most 24 hours.
+ */
+export const T80D_RULE: TailRuleConfig = {
+  ...T80_RULE,
+  ruleId: 't80d-trend-tail-managed-perp-4h',
+  book: 't80d',
+  managed: { restMs: 900_000, stopUnits: 2, exitShift: 0.2, maxHoldBars: 6 },
+};
+
 /** Every rule that trades a book, for looking a rule up by its id. The engine's book order is set by its own config. */
-export const BOOK_RULES: readonly BookRuleConfig[] = [CONTROL_RULE, P1A_RULE];
+export const BOOK_RULES: readonly BookRuleConfig[] = [CONTROL_RULE, P1A_RULE, T80_RULE, T80D_RULE];
 
 /** One coin's reading of the signal bar and its stored history. */
 export interface TailRuleReading {
