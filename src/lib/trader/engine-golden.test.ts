@@ -299,7 +299,9 @@ describe('engine golden record (market path, books control, p1a, manual)', () =>
     expect(run.setup.store.orders.some((o) => o.book === 't80d')).toBe(true);
     // Leave out what names every book (the start rows, the logs, the tick reports, the funding asks).
     const comparable = (snap: Record<string, unknown>) => {
-      const { logs: _logs, reports: _reports, fetchFundingCalls: _fetch, ...rest } = snap as Record<string, unknown> & { audit: Array<{ kind: string }> };
+      const rest = Object.fromEntries(
+        Object.entries(snap).filter(([key]) => !['logs', 'reports', 'fetchFundingCalls'].includes(key))
+      ) as Record<string, unknown>;
       return {
         ...rest,
         audit: (rest.audit as Array<{ kind: string }>).filter((a) => a.kind !== 'engine_start'),
