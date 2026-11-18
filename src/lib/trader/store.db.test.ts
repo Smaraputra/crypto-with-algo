@@ -1367,6 +1367,58 @@ describe('trader store db integration', () => {
     await expect(insertScore({ ...scoreRec, symbol: { $ne: null } as never })).rejects.toThrow(RangeError);
   });
 
+  it('a score row keeps its SuperTrend direction: 1 and -1 are stored and read back, an absent or null one reads null, anything else is refused before a write, and a row written before the field existed reads null', async () => {
+    const rec = (barT: number, extra: Partial<TraderScoreRecord> = {}): TraderScoreRecord => ({
+      symbol: 'BTCUSDT',
+      interval: '4h',
+      barT,
+      engineVersion: 3,
+      source: 'perp',
+      score: 12.5,
+      tier: 'neutral',
+      components: [{ category: 'trend', score: 80, weight: 1 }],
+      inputs: { candles: 500, htfCandles: 500, hasFutures: true, hasSentiment: true, hasHtf: true },
+      spotScore: null,
+      createdAt: 1000,
+      ...extra,
+    });
+    const key = (barT: number) => ({ symbol: 'BTCUSDT', interval: '4h', barT, engineVersion: 3 });
+
+    expect(await insertScore(rec(14_400_000, { supertrendDir: 1 }))).toBe(true);
+    expect(await insertScore(rec(28_800_000, { supertrendDir: -1 }))).toBe(true);
+    expect(await insertScore(rec(43_200_000, { supertrendDir: null }))).toBe(true);
+    expect(await insertScore(rec(57_600_000))).toBe(true);
+    expect((await getScore(key(14_400_000)))?.supertrendDir).toBe(1);
+    expect((await getScore(key(28_800_000)))?.supertrendDir).toBe(-1);
+    expect((await getScore(key(43_200_000)))?.supertrendDir).toBeNull();
+    expect((await getScore(key(57_600_000)))?.supertrendDir).toBeNull();
+    expect((await listScores({ symbol: 'BTCUSDT' })).map((s) => s.supertrendDir)).toEqual([null, null, -1, 1]);
+
+    const before = await mongoose.connection.db!.collection('traderscores').countDocuments({});
+    for (const bad of [0, 2, -2, 0.5, Number.NaN, '1']) {
+      await expect(insertScore(rec(72_000_000, { supertrendDir: bad as never }))).rejects.toThrow(/supertrendDir/);
+    }
+    expect(await mongoose.connection.db!.collection('traderscores').countDocuments({})).toBe(before);
+
+    // A document from before the field existed, written as the older code wrote it.
+    await mongoose.connection.db!.collection('traderscores').insertOne({
+      symbol: 'BTCUSDT',
+      interval: '4h',
+      barT: 86_400_000,
+      engineVersion: 3,
+      source: 'perp',
+      score: 1,
+      tier: 'neutral',
+      components: [{ category: 'trend', score: 5, weight: 1 }],
+      inputs: { candles: 500, htfCandles: 500, hasFutures: true, hasSentiment: true, hasHtf: true },
+      spotScore: null,
+      createdAt: 1000,
+    });
+    const old = await getScore(key(86_400_000));
+    expect(old?.components).toEqual([{ category: 'trend', score: 5, weight: 1 }]);
+    expect(old?.supertrendDir).toBeNull();
+  });
+
   it('ensureTraderIndexes creates unique index on traderfunding and traderscores', async () => {
     const fundingIndexes = await mongoose.connection.db?.collection('traderfunding').indexes();
     const fundingUnique = fundingIndexes?.find(

@@ -2,10 +2,16 @@ import { describe, expect, it } from 'vitest';
 import {
   MAX_SERIES_STEPS,
   TREND_READING_MISSES,
+  kindReadingOf,
+  readingRowAt,
+  readingRowSeries,
   trendOfComponents,
   trendReadingAt,
   trendReadingSeries,
 } from './trend-readings';
+import { PRICE4_CATEGORIES, price4OfComponents, readingOf } from './reading-kinds';
+import { READING_KINDS } from './types';
+import { scoreBar } from '@/lib/signals/score-bar';
 import {
   PERP_SCORE_INTERVAL,
   PERP_SCORE_STYLE,
@@ -606,5 +612,156 @@ describe('trend-readings', () => {
       scoreBar: () => ({ score: 1 }) as unknown as CompositeSignal,
     });
     expect(res).toMatchObject({ ok: false, reason: 'not_finite' });
+  });
+
+  it('14. Mirror of the live engine for every kind: the four price categories, price4, and the SuperTrend direction of readingRowAt equal what scorePerpBars returns, with full inputs and with none, and the direction is the SuperTrend vote inside the trend category. Both directions occur.', async () => {
+    const directions = new Set<number>();
+    for (const seed of [12345, 777, 4242, 9001]) {
+      const series = makeBars(520, seed, BASE_BART + 519 * BAR_MS);
+      for (const index of [500, 508, 515, 519]) {
+        const barT = series[index].timestamp;
+        const formingBarT = barT + BAR_MS;
+        const now = barT + BAR_MS + 75_000;
+        const ltfClose = barT + BAR_MS;
+        const fetch4h = (limit: number) => series.filter((b) => b.timestamp <= formingBarT).slice(-limit);
+        const full: PerpScoreDeps = {
+          fetchOhlcv: async (_symbol, interval, limit) =>
+            interval === '4h' ? fetch4h(limit) : interval === '1d' ? make1dBars(500, 99999, ltfClose - intervalToMs('1d')) : [],
+          storedFutures: async () => buildFixtureFutures(ltfClose),
+          newsSentiment: async () => new Map([['XRPUSDT', { count: 12, avgSentiment: 0.55 }]]),
+          fearAndGreed: async () => FIXTURE_FEAR_GREED,
+          weights: async () => CUSTOM_WEIGHTS,
+          sleep: async () => {},
+        };
+        const minimal: PerpScoreDeps = {
+          fetchOhlcv: async (_symbol, interval, limit) => {
+            if (interval === '4h') return fetch4h(limit);
+            throw new Error('HTF 1d fetch error');
+          },
+          storedFutures: async () => null,
+          newsSentiment: async () => new Map(),
+          fearAndGreed: async () => {
+            throw new Error('Fear & Greed unavailable');
+          },
+          weights: async (style) => DEFAULT_TEMPLATE_WEIGHTS[style],
+          sleep: async () => {},
+        };
+
+        const barsUpToBarT = series.filter((b) => b.timestamp <= barT);
+        const row = readingRowAt(barsUpToBarT, barT, 'XRPUSDT');
+        expect(row.ok).toBe(true);
+        if (!row.ok) continue;
+        expect(row.candles).toBe(500);
+        expect(row.supertrendDir === 1 || row.supertrendDir === -1).toBe(true);
+        directions.add(row.supertrendDir as number);
+
+        // The direction is the vote the trend category was scored with.
+        const signal = scoreBar({
+          candles: barsUpToBarT.slice(-500),
+          symbol: 'XRPUSDT',
+          interval: '4h',
+          style: PERP_SCORE_STYLE,
+          futures: null,
+          sentiment: null,
+          weights: DEFAULT_TEMPLATE_WEIGHTS[PERP_SCORE_STYLE],
+          htfContext: null,
+        });
+        const vote = signal.components.find((c) => c.category === 'trend')!.signals.find((sg) => sg.name === 'SuperTrend')!;
+        expect(vote.direction === 'bullish' ? 1 : vote.direction === 'bearish' ? -1 : 0).toBe(row.supertrendDir);
+
+        for (const deps of [full, minimal]) {
+          const [outcome] = await scorePerpBars({ symbols: ['XRPUSDT'], barT, now, paceMs: 0 }, deps);
+          expect(outcome.status).toBe('scored');
+          if (outcome.status !== 'scored') continue;
+          expect(outcome.supertrendDir).toBe(row.supertrendDir);
+          for (const category of PRICE4_CATEGORIES) {
+            const engine = outcome.components.find((c) => c.category === category)!.score;
+            const seed4 = row.components.find((c) => c.category === category)!.score;
+            expect(Number.isFinite(engine)).toBe(true);
+            expect(seed4).toBe(engine);
+          }
+          for (const kind of READING_KINDS) {
+            const fromEngine = readingOf(kind, outcome);
+            const fromRow = kindReadingOf(kind, row);
+            expect(fromEngine).not.toBeNull();
+            expect(fromRow.ok).toBe(true);
+            if (fromRow.ok) {
+              expect(fromRow.value).toBe(fromEngine);
+              expect(fromRow.candles).toBe(500);
+            }
+          }
+          expect(price4OfComponents(row.components)).toBe(price4OfComponents(outcome.components));
+        }
+      }
+    }
+    expect([...directions].sort()).toEqual([-1, 1]);
+  });
+
+  it('15. kindReadingOf: a miss is passed on unchanged, a row without a finite reading of the kind is not_finite with the kind in its detail (the trend text is the old one), and trendReadingAt is kindReadingOf of the row.', () => {
+    const series = makeBars(520, 12345, BASE_BART + 519 * BAR_MS);
+    const barT = series[510].timestamp;
+    const row = readingRowAt(series, barT, 'XRPUSDT');
+    expect(row.ok).toBe(true);
+    expect(trendReadingAt(series, barT, 'XRPUSDT')).toEqual(kindReadingOf('trend', row));
+
+    const miss = readingRowAt(series.slice(0, 100), series[99].timestamp, 'XRPUSDT');
+    expect(miss).toMatchObject({ ok: false, reason: 'insufficient_candles' });
+    for (const kind of READING_KINDS) {
+      expect(kindReadingOf(kind, miss)).toBe(miss);
+    }
+
+    const bare = { ok: true as const, barT, components: [{ category: 'trend', score: 12 }], supertrendDir: null, candles: 500 };
+    expect(kindReadingOf('trend', bare)).toEqual({ ok: true, barT, value: 12, candles: 500 });
+    expect(kindReadingOf('momentum', bare)).toEqual({ ok: false, barT, reason: 'not_finite', detail: 'no finite momentum reading' });
+    expect(kindReadingOf('price4', bare)).toEqual({ ok: false, barT, reason: 'not_finite', detail: 'no finite price4 reading' });
+    expect(kindReadingOf('supertrend', bare)).toEqual({ ok: false, barT, reason: 'not_finite', detail: 'no finite supertrend reading' });
+    expect(kindReadingOf('trend', { ...bare, components: [] })).toEqual({
+      ok: false,
+      barT,
+      reason: 'not_finite',
+      detail: 'no finite trend component',
+    });
+    expect(kindReadingOf('supertrend', { ...bare, supertrendDir: -1 })).toEqual({ ok: true, barT, value: -1, candles: 500 });
+  });
+
+  it('16. readingRowSeries is readingRowAt at every grid step, oldest first, and trendReadingSeries is its trend view. The same bounds are refused.', () => {
+    const series = makeBars(520, 12345, BASE_BART + 519 * BAR_MS);
+    const from = series[505].timestamp;
+    const to = series[510].timestamp;
+    const rows = readingRowSeries(series, from, to, 'XRPUSDT');
+    expect(rows).toHaveLength(6);
+    rows.forEach((row, i) => {
+      expect(row).toEqual(readingRowAt(series, from + i * BAR_MS, 'XRPUSDT'));
+    });
+    expect(trendReadingSeries(series, from, to, 'XRPUSDT')).toEqual(rows.map((row) => kindReadingOf('trend', row)));
+    expect(() => readingRowSeries(series, to, from, 'XRPUSDT')).toThrow(RangeError);
+    expect(() => readingRowSeries(series, from + 1, to, 'XRPUSDT')).toThrow(RangeError);
+    expect(() => readingRowSeries(series, from, from + MAX_SERIES_STEPS * BAR_MS, 'XRPUSDT')).toThrow(RangeError);
+  });
+
+  it('17. The direction never breaks a row: a SuperTrend that throws, or answers something other than up or down, gives supertrendDir null and the categories as they were. up is 1 and down is -1.', () => {
+    const series = makeBars(520, 12345, BASE_BART + 519 * BAR_MS);
+    const barT = series[510].timestamp;
+    const plain = readingRowAt(series, barT, 'XRPUSDT');
+    expect(plain.ok).toBe(true);
+    if (!plain.ok) return;
+    const withDir = (superTrend: (candles: OHLCV[]) => { current: { direction: unknown } }) =>
+      readingRowAt(series, barT, 'XRPUSDT', { scoreBar, superTrend });
+    const thrown = withDir(() => {
+      throw new Error('no SuperTrend');
+    });
+    expect(thrown).toEqual({ ...plain, supertrendDir: null });
+    expect(withDir(() => ({ current: { direction: 'sideways' } }))).toEqual({ ...plain, supertrendDir: null });
+    expect(withDir(() => ({ current: { direction: 'up' } }))).toEqual({ ...plain, supertrendDir: 1 });
+    expect(withDir(() => ({ current: { direction: 'down' } }))).toEqual({ ...plain, supertrendDir: -1 });
+    // The window the direction is computed on is the scored one: the last 500 bars up to barT.
+    let seen: OHLCV[] = [];
+    withDir((candles) => {
+      seen = candles;
+      return { current: { direction: 'up' } };
+    });
+    expect(seen).toHaveLength(500);
+    expect(seen[seen.length - 1].timestamp).toBe(barT);
+    expect(seen[0].timestamp).toBe(barT - 499 * BAR_MS);
   });
 });

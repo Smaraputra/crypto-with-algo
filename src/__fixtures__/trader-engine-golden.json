@@ -1895,6 +1895,7 @@
     "barT": 1794816000000,
     "computed": 0,
     "event": "reading_mismatch",
+    "kind": "trend",
     "stored": -23,
     "storedSource": "seed",
     "symbol": "BTCUSDT"
@@ -1906,6 +1907,7 @@
     "barT": 1794816000000,
     "computed": 0,
     "event": "reading_mismatch",
+    "kind": "trend",
     "stored": -10,
     "storedSource": "seed",
     "symbol": "ETHUSDT"
@@ -1917,6 +1919,7 @@
     "barT": 1794816000000,
     "computed": 0,
     "event": "reading_mismatch",
+    "kind": "trend",
     "stored": 3,
     "storedSource": "seed",
     "symbol": "SOLUSDT"
@@ -2728,6 +2731,39 @@
  ],
  "readings": [
   {
+   "barT": 1794816000000,
+   "candles": 500,
+   "createdAt": 1794844771000,
+   "interval": "4h",
+   "kind": "momentum",
+   "scorerVersion": 8,
+   "source": "engine",
+   "symbol": "BTCUSDT",
+   "value": 5
+  },
+  {
+   "barT": 1794816000000,
+   "candles": 500,
+   "createdAt": 1794844771000,
+   "interval": "4h",
+   "kind": "momentum",
+   "scorerVersion": 8,
+   "source": "engine",
+   "symbol": "ETHUSDT",
+   "value": 5
+  },
+  {
+   "barT": 1794816000000,
+   "candles": 500,
+   "createdAt": 1794844771000,
+   "interval": "4h",
+   "kind": "momentum",
+   "scorerVersion": 8,
+   "source": "engine",
+   "symbol": "SOLUSDT",
+   "value": 5
+  },
+  {
    "barT": 1794830400000,
    "candles": 500,
    "createdAt": 1794844876000,
@@ -2737,6 +2773,17 @@
    "source": "engine",
    "symbol": "BTCUSDT",
    "value": 55
+  },
+  {
+   "barT": 1794830400000,
+   "candles": 500,
+   "createdAt": 1794844876000,
+   "interval": "4h",
+   "kind": "momentum",
+   "scorerVersion": 8,
+   "source": "engine",
+   "symbol": "BTCUSDT",
+   "value": 5
   },
   {
    "barT": 1794830400000,
@@ -2754,11 +2801,33 @@
    "candles": 500,
    "createdAt": 1794844876000,
    "interval": "4h",
+   "kind": "momentum",
+   "scorerVersion": 8,
+   "source": "engine",
+   "symbol": "ETHUSDT",
+   "value": 5
+  },
+  {
+   "barT": 1794830400000,
+   "candles": 500,
+   "createdAt": 1794844876000,
+   "interval": "4h",
    "kind": "trend",
    "scorerVersion": 8,
    "source": "engine",
    "symbol": "SOLUSDT",
    "value": -58
+  },
+  {
+   "barT": 1794830400000,
+   "candles": 500,
+   "createdAt": 1794844876000,
+   "interval": "4h",
+   "kind": "momentum",
+   "scorerVersion": 8,
+   "source": "engine",
+   "symbol": "SOLUSDT",
+   "value": 5
   },
   {
    "barT": 1794844800000,
@@ -2776,6 +2845,17 @@
    "candles": 500,
    "createdAt": 1794859276000,
    "interval": "4h",
+   "kind": "momentum",
+   "scorerVersion": 8,
+   "source": "engine",
+   "symbol": "BTCUSDT",
+   "value": 5
+  },
+  {
+   "barT": 1794844800000,
+   "candles": 500,
+   "createdAt": 1794859276000,
+   "interval": "4h",
    "kind": "trend",
    "scorerVersion": 8,
    "source": "engine",
@@ -2787,11 +2867,33 @@
    "candles": 500,
    "createdAt": 1794859276000,
    "interval": "4h",
+   "kind": "momentum",
+   "scorerVersion": 8,
+   "source": "engine",
+   "symbol": "ETHUSDT",
+   "value": 5
+  },
+  {
+   "barT": 1794844800000,
+   "candles": 500,
+   "createdAt": 1794859276000,
+   "interval": "4h",
    "kind": "trend",
    "scorerVersion": 8,
    "source": "engine",
    "symbol": "SOLUSDT",
    "value": -10
+  },
+  {
+   "barT": 1794844800000,
+   "candles": 500,
+   "createdAt": 1794859276000,
+   "interval": "4h",
+   "kind": "momentum",
+   "scorerVersion": 8,
+   "source": "engine",
+   "symbol": "SOLUSDT",
+   "value": 5
   },
   {
    "barT": 1794859200000,
@@ -2809,6 +2911,17 @@
    "candles": 500,
    "createdAt": 1794873676000,
    "interval": "4h",
+   "kind": "momentum",
+   "scorerVersion": 8,
+   "source": "engine",
+   "symbol": "BTCUSDT",
+   "value": 5
+  },
+  {
+   "barT": 1794859200000,
+   "candles": 500,
+   "createdAt": 1794873676000,
+   "interval": "4h",
    "kind": "trend",
    "scorerVersion": 8,
    "source": "engine",
@@ -2820,11 +2933,33 @@
    "candles": 500,
    "createdAt": 1794873676000,
    "interval": "4h",
+   "kind": "momentum",
+   "scorerVersion": 8,
+   "source": "engine",
+   "symbol": "ETHUSDT",
+   "value": 5
+  },
+  {
+   "barT": 1794859200000,
+   "candles": 500,
+   "createdAt": 1794873676000,
+   "interval": "4h",
    "kind": "trend",
    "scorerVersion": 8,
    "source": "engine",
    "symbol": "SOLUSDT",
    "value": 2
+  },
+  {
+   "barT": 1794859200000,
+   "candles": 500,
+   "createdAt": 1794873676000,
+   "interval": "4h",
+   "kind": "momentum",
+   "scorerVersion": 8,
+   "source": "engine",
+   "symbol": "SOLUSDT",
+   "value": 5
   },
   {
    "barT": 1794873600000,
@@ -2842,6 +2977,17 @@
    "candles": 500,
    "createdAt": 1794891601000,
    "interval": "4h",
+   "kind": "momentum",
+   "scorerVersion": 8,
+   "source": "engine",
+   "symbol": "BTCUSDT",
+   "value": 5
+  },
+  {
+   "barT": 1794873600000,
+   "candles": 500,
+   "createdAt": 1794891601000,
+   "interval": "4h",
    "kind": "trend",
    "scorerVersion": 8,
    "source": "engine",
@@ -2853,11 +2999,33 @@
    "candles": 500,
    "createdAt": 1794891601000,
    "interval": "4h",
+   "kind": "momentum",
+   "scorerVersion": 8,
+   "source": "engine",
+   "symbol": "ETHUSDT",
+   "value": 5
+  },
+  {
+   "barT": 1794873600000,
+   "candles": 500,
+   "createdAt": 1794891601000,
+   "interval": "4h",
    "kind": "trend",
    "scorerVersion": 8,
    "source": "engine",
    "symbol": "SOLUSDT",
    "value": 1
+  },
+  {
+   "barT": 1794873600000,
+   "candles": 500,
+   "createdAt": 1794891601000,
+   "interval": "4h",
+   "kind": "momentum",
+   "scorerVersion": 8,
+   "source": "engine",
+   "symbol": "SOLUSDT",
+   "value": 5
   },
   {
    "barT": 1794888000000,
@@ -2875,6 +3043,17 @@
    "candles": 500,
    "createdAt": 1794902476000,
    "interval": "4h",
+   "kind": "momentum",
+   "scorerVersion": 8,
+   "source": "engine",
+   "symbol": "BTCUSDT",
+   "value": 5
+  },
+  {
+   "barT": 1794888000000,
+   "candles": 500,
+   "createdAt": 1794902476000,
+   "interval": "4h",
    "kind": "trend",
    "scorerVersion": 8,
    "source": "engine",
@@ -2886,11 +3065,33 @@
    "candles": 500,
    "createdAt": 1794902476000,
    "interval": "4h",
+   "kind": "momentum",
+   "scorerVersion": 8,
+   "source": "engine",
+   "symbol": "ETHUSDT",
+   "value": 5
+  },
+  {
+   "barT": 1794888000000,
+   "candles": 500,
+   "createdAt": 1794902476000,
+   "interval": "4h",
    "kind": "trend",
    "scorerVersion": 8,
    "source": "engine",
    "symbol": "SOLUSDT",
    "value": 3
+  },
+  {
+   "barT": 1794888000000,
+   "candles": 500,
+   "createdAt": 1794902476000,
+   "interval": "4h",
+   "kind": "momentum",
+   "scorerVersion": 8,
+   "source": "engine",
+   "symbol": "SOLUSDT",
+   "value": 5
   }
  ],
  "reports": [
@@ -3481,6 +3682,7 @@
    "score": 0,
    "source": "perp",
    "spotScore": null,
+   "supertrendDir": null,
    "symbol": "BTCUSDT",
    "tier": "neutral"
   },
@@ -3511,6 +3713,7 @@
    "score": 0,
    "source": "perp",
    "spotScore": null,
+   "supertrendDir": null,
    "symbol": "ETHUSDT",
    "tier": "neutral"
   },
@@ -3541,6 +3744,7 @@
    "score": 0,
    "source": "perp",
    "spotScore": null,
+   "supertrendDir": null,
    "symbol": "SOLUSDT",
    "tier": "neutral"
   },
@@ -3571,6 +3775,7 @@
    "score": 35,
    "source": "perp",
    "spotScore": 30,
+   "supertrendDir": null,
    "symbol": "BTCUSDT",
    "tier": "neutral"
   },
@@ -3601,6 +3806,7 @@
    "score": -40,
    "source": "perp",
    "spotScore": -38,
+   "supertrendDir": null,
    "symbol": "ETHUSDT",
    "tier": "neutral"
   },
@@ -3631,6 +3837,7 @@
    "score": 5,
    "source": "perp",
    "spotScore": 4,
+   "supertrendDir": null,
    "symbol": "SOLUSDT",
    "tier": "neutral"
   },
@@ -3661,6 +3868,7 @@
    "score": 3,
    "source": "perp",
    "spotScore": 30,
+   "supertrendDir": null,
    "symbol": "BTCUSDT",
    "tier": "neutral"
   },
@@ -3691,6 +3899,7 @@
    "score": -2,
    "source": "perp",
    "spotScore": -38,
+   "supertrendDir": null,
    "symbol": "ETHUSDT",
    "tier": "neutral"
   },
@@ -3721,6 +3930,7 @@
    "score": 50,
    "source": "perp",
    "spotScore": 4,
+   "supertrendDir": null,
    "symbol": "SOLUSDT",
    "tier": "neutral"
   },
@@ -3751,6 +3961,7 @@
    "score": 10,
    "source": "perp",
    "spotScore": null,
+   "supertrendDir": null,
    "symbol": "BTCUSDT",
    "tier": "neutral"
   },
@@ -3781,6 +3992,7 @@
    "score": -45,
    "source": "perp",
    "spotScore": null,
+   "supertrendDir": null,
    "symbol": "ETHUSDT",
    "tier": "neutral"
   },
@@ -3811,6 +4023,7 @@
    "score": -3,
    "source": "perp",
    "spotScore": null,
+   "supertrendDir": null,
    "symbol": "SOLUSDT",
    "tier": "neutral"
   },
@@ -3841,6 +4054,7 @@
    "score": 40,
    "source": "perp",
    "spotScore": null,
+   "supertrendDir": null,
    "symbol": "BTCUSDT",
    "tier": "neutral"
   },
@@ -3871,6 +4085,7 @@
    "score": 1,
    "source": "perp",
    "spotScore": null,
+   "supertrendDir": null,
    "symbol": "ETHUSDT",
    "tier": "neutral"
   },
@@ -3901,6 +4116,7 @@
    "score": 1,
    "source": "perp",
    "spotScore": null,
+   "supertrendDir": null,
    "symbol": "SOLUSDT",
    "tier": "neutral"
   },
@@ -3931,6 +4147,7 @@
    "score": 33,
    "source": "perp",
    "spotScore": null,
+   "supertrendDir": null,
    "symbol": "BTCUSDT",
    "tier": "neutral"
   },
@@ -3961,6 +4178,7 @@
    "score": -1,
    "source": "perp",
    "spotScore": null,
+   "supertrendDir": null,
    "symbol": "ETHUSDT",
    "tier": "neutral"
   },
@@ -3991,6 +4209,7 @@
    "score": 2,
    "source": "perp",
    "spotScore": null,
+   "supertrendDir": null,
    "symbol": "SOLUSDT",
    "tier": "neutral"
   }

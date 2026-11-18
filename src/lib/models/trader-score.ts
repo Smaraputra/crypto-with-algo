@@ -55,6 +55,14 @@ const traderScoreSchema = new Schema<ITraderScore>(
     tier: { type: String, required: true },
     components: { type: [scoreComponentSchema], default: [] },
     inputs: { type: scoreInputsSchema, required: true },
+    supertrendDir: {
+      type: Number,
+      default: null,
+      validate: {
+        validator: (v: number | null) => v === null || v === 1 || v === -1,
+        message: 'supertrendDir must be null, 1 or -1',
+      },
+    },
     spotScore: {
       type: Number,
       default: null,
