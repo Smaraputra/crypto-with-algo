@@ -45,6 +45,7 @@ describe('record', () => {
         exitReason: 'tp',
         realisedPnl: 2,
         grossPct: 0.02,
+        exitKind: null,
       },
     };
 
@@ -63,6 +64,7 @@ describe('record', () => {
         exitReason: 'sl',
         realisedPnl: -2,
         grossPct: -0.02,
+        exitKind: null,
       },
     };
 
@@ -81,6 +83,7 @@ describe('record', () => {
         exitReason: 'time stop',
         realisedPnl: 3,
         grossPct: 0.03,
+        exitKind: null,
       },
     };
 
@@ -138,6 +141,7 @@ describe('record', () => {
       exitReason: 'time stop reached',
       realisedPnl: 0,
       grossPct,
+      exitKind: null,
     });
     const rows: Array<Pick<TraderSignalRecord, 'touches' | 'closed' | 'levels'>> = [
       // Both targets.

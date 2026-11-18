@@ -9,7 +9,9 @@ import {
   SIGNAL_POST_STATUSES,
   TRADER_SIGNAL_STATE_KEY,
   type SignalClose,
+  type SignalEntryKind,
   type SignalLevels,
+  type SignalManaged,
   type SignalMode,
   type SignalPostStatus,
   type SignalReasons,
@@ -155,7 +157,30 @@ function assertClose(closed: unknown): SignalClose {
   }
   assertFiniteNumber('closed.realisedPnl', c.realisedPnl);
   assertFinitePercentage('closed.grossPct', c.grossPct);
+  if (c.exitKind !== undefined && c.exitKind !== null && c.exitKind !== 'limit' && c.exitKind !== 'market') {
+    throw new RangeError("closed.exitKind must be 'limit', 'market' or null");
+  }
   return closed as SignalClose;
+}
+
+const ENTRY_KINDS: readonly SignalEntryKind[] = ['limit', 'fallback', 'reentry', 'market', 'unknown'];
+
+/** A row's `managed` field: null, or the stop price (null or above 0) and a known entry kind. Else a RangeError. */
+function assertManaged(managed: unknown): SignalManaged | null {
+  if (managed === null || managed === undefined) {
+    return null;
+  }
+  if (typeof managed !== 'object') {
+    throw new RangeError('managed must be an object or null');
+  }
+  const m = managed as Record<string, unknown>;
+  if (m.stopPrice !== null && m.stopPrice !== undefined && (typeof m.stopPrice !== 'number' || !Number.isFinite(m.stopPrice) || m.stopPrice <= 0)) {
+    throw new RangeError('managed.stopPrice must be null or a finite number above 0');
+  }
+  if (typeof m.entryKind !== 'string' || !(ENTRY_KINDS as readonly string[]).includes(m.entryKind)) {
+    throw new RangeError(`managed.entryKind must be one of ${ENTRY_KINDS.join(', ')}`);
+  }
+  return managed as SignalManaged;
 }
 
 function isDuplicateKeyError(err: unknown): boolean {
@@ -193,6 +218,12 @@ function mapSignal(doc: TraderSignalRecord): TraderSignalRecord {
           sl2: doc.levels.sl2,
         }
       : null,
+    managed: doc.managed
+      ? {
+          stopPrice: doc.managed.stopPrice ?? null,
+          entryKind: doc.managed.entryKind,
+        }
+      : null,
     reasons: doc.reasons
       ? {
           lines: [...doc.reasons.lines],
@@ -218,6 +249,7 @@ function mapSignal(doc: TraderSignalRecord): TraderSignalRecord {
           exitReason: doc.closed.exitReason ?? null,
           realisedPnl: doc.closed.realisedPnl,
           grossPct: doc.closed.grossPct,
+          exitKind: doc.closed.exitKind ?? null,
         }
       : null,
     demo: {
@@ -308,6 +340,7 @@ export async function ensureSignalIndexes(): Promise<void> {
 /** False when a row for that position already exists. */
 export async function insertSignal(rec: TraderSignalRecord): Promise<boolean> {
   assertId('positionId', rec?.positionId);
+  assertManaged(rec?.managed);
   try {
     await TraderSignal.create(rec);
     return true;

@@ -10,6 +10,8 @@ import {
   SIGNAL_MODES,
   type SignalClose,
   type SignalConfig,
+  type SignalEntryKind,
+  type SignalManaged,
   type SignalMode,
   type SignalPostKind,
   type SignalPostStatus,
@@ -32,6 +34,7 @@ import {
   formatTouchMessage,
 } from './format';
 import { isTelegramRefusal } from './telegram';
+import { REENTRY_REASON_SUFFIX } from '@/lib/trader/rules';
 
 export const SIGNAL_BAR_INTERVAL = '4h';
 export const SIGNAL_BAR_MS = 14_400_000;
@@ -52,10 +55,39 @@ export function delayedLine(minutes: number): string {
 }
 
 const INSTANCE_ID_PATTERN = /^[A-Za-z0-9-]{8,64}$/;
-/** The legend of the two rules. A channel that got an older legend gets this one too. */
-export const LEGEND_KEY = 'legend:v2';
+/** The legend of the three rules. A channel that got an older legend gets this one too. */
+export const LEGEND_KEY = 'legend:v3';
 /** Keys of the legends before it. */
-export const OLDER_LEGEND_KEYS: readonly string[] = ['legend:v1'];
+export const OLDER_LEGEND_KEYS: readonly string[] = ['legend:v1', 'legend:v2'];
+export { REENTRY_REASON_SUFFIX };
+
+/** The engine closes a position a moment before it writes the exit order. A managed close waits this long after the exit for that row. */
+export const EXIT_ORDER_WAIT_MS = 60_000;
+
+/** How a managed book's entry order filled. No order found: unknown. */
+export function entryKindOf(order: TraderOrderRecord | null): SignalEntryKind {
+  if (order === null) {
+    return 'unknown';
+  }
+  if (order.type === 'limit') {
+    return 'limit';
+  }
+  if (order.replacesOrderId !== null && order.replacesOrderId !== undefined) {
+    return 'fallback';
+  }
+  if (typeof order.reason === 'string' && order.reason.endsWith(REENTRY_REASON_SUFFIX)) {
+    return 'reentry';
+  }
+  return 'market';
+}
+
+/** How a managed book's exit order filled: a limit at the touch, or any other order as a market one. No order: null. */
+export function exitKindOf(order: TraderOrderRecord | null): 'limit' | 'market' | null {
+  if (order === null) {
+    return null;
+  }
+  return order.type === 'limit' ? 'limit' : 'market';
+}
 
 function errorText(err: unknown): string {
   return (err instanceof Error ? err.message : String(err)).slice(0, 300);
@@ -383,6 +415,11 @@ export class SignalNotifier {
         engineVersion: position.engineVersion,
       });
 
+      const rule = signalRuleOf(position);
+      const managed: SignalManaged | null = rule.managed
+        ? { stopPrice: position.exitPlan?.stopPrice ?? null, entryKind: entryKindOf(order) }
+        : null;
+
       const rec: TraderSignalRecord = {
         positionId: position.positionId,
         book: position.book,
@@ -397,6 +434,7 @@ export class SignalNotifier {
         engineReason: order?.reason ?? null,
         timeStopAt: position.exitPlan?.timeStopAt ?? null,
         levels: null,
+        managed,
         reasons: null,
         firstSeenAt: now,
         postable: classifyLateness(now - position.entryT, this.#config),
@@ -545,6 +583,18 @@ export class SignalNotifier {
 
       // The close is written once. A pass that finds it written uses it as stored.
       if (signal.closed === null) {
+        // How the exit filled, for a rule whose message says so. Read from the exit order of the position's own book.
+        const exitOrder = rule.managed
+          ? await this.#deps.store.findPaperOrder({
+              book: signal.book,
+              positionId: id,
+              symbol: signal.symbol,
+              role: 'exit',
+            })
+          : null;
+        if (rule.managed && exitOrder === null && now - exit.exitT < EXIT_ORDER_WAIT_MS) {
+          continue;
+        }
         const closedRec: SignalClose = {
           exitT: exit.exitT,
           exitPrice: exit.exitPrice,
@@ -552,6 +602,7 @@ export class SignalNotifier {
           realisedPnl:
             typeof position?.realisedPnl === 'number' && Number.isFinite(position.realisedPnl) ? position.realisedPnl : 0,
           grossPct: grossMovePct(signal.side, signal.entryPrice, exit.exitPrice) ?? 0,
+          exitKind: exitKindOf(exitOrder),
         };
         const written = await this.#deps.store.closeSignal({ positionId: id, closed: closedRec, now });
         if (!written) {
@@ -666,7 +717,7 @@ export class SignalNotifier {
   async #track(
     now: number,
     signal: TraderSignalRecord,
-    rule: Pick<SignalRule, 'tag'>,
+    rule: Pick<SignalRule, 'tag' | 'managed'>,
     exit: { exitT: number; exitPrice: number } | null
   ): Promise<boolean> {
     const id = signal.positionId;
@@ -715,13 +766,23 @@ export class SignalNotifier {
 
       const advanced = r.trackedUntil !== null && r.trackedUntil > signal.trackedUntil;
       if (advanced && r.trackedUntil !== null) {
-        if (r.newlyTouched.length > 0) {
+        // A managed book has a real stop in place of SL1 and SL2: touching those makes no post (the
+        // touch is still stored). The order inside one bar between a target and an overlay stop means
+        // nothing for it either, so its message carries no ambiguity line.
+        const announced = rule.managed ? r.newlyTouched.filter((k) => k.startsWith('tp')) : r.newlyTouched;
+        if (announced.length > 0) {
           await this.#deps.store.insertSignalPost(
             this.#newPost(now, {
               postKey: `${id}:touch:${r.trackedUntil}`,
               positionId: id,
               kind: 'touch',
-              text: formatTouchMessage({ signal, rule, newlyTouched: r.newlyTouched, touches: r.touches, at: r.trackedUntil }),
+              text: formatTouchMessage({
+                signal,
+                rule,
+                newlyTouched: announced,
+                touches: rule.managed ? { ...r.touches, ambiguous: [] } : r.touches,
+                at: r.trackedUntil,
+              }),
               replyToKey: `${id}:signal`,
               status: await this.#followUpStatus(id),
             })

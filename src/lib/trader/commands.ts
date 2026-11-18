@@ -527,7 +527,7 @@ export async function runTraderCommand(
           parityFailed: latest.filter((s) => s.reasons?.parityOk === false).length,
         },
         signals: latest,
-        note: 'the four levels are an overlay: the paper trade has no target and no stop. These records validate nothing. A signal`s score is the v8 composite of its bar for every rule (the trend rule decides on the trend reading, which is in its reasons).',
+        note: 'the four levels are an overlay: the paper trades of CONTROL and P1-A have no target and no stop, T80-DYN has a real stop and its TP levels are an overlay. The SL1 and SL2 counts of the T80-DYN record are touches of the overlay levels, not stop-outs. These records validate nothing. A signal`s score is the v8 composite of its bar for every rule (the trend rules P1-A and T80-DYN decide on the trend reading, which is in their reasons).',
       };
       break;
     }

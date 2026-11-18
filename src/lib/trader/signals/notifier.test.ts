@@ -12,6 +12,7 @@ import {
   SIGNAL_CONFIG_DEFAULTS,
   SIGNAL_RULES,
   SIGNAL_STATUS_LINE_P1A,
+  SIGNAL_STATUS_LINE_T80D,
   type SignalClose,
   type SignalConfig,
   type SignalLevels,
@@ -28,6 +29,7 @@ import { TelegramApiError, TelegramUnknownOutcomeError } from './telegram';
 import {
   BARS_BACKOFF_MS,
   ENTRY_ORDER_WAIT_MS,
+  EXIT_ORDER_WAIT_MS,
   CREDENTIALS_RETRY_MS,
   LEGEND_KEY,
   LEVELS_RETRY_EVERY_MS,
@@ -47,6 +49,7 @@ import {
 const T = Date.UTC(2026, 10, 17, 4, 1, 15);
 const CONTROL = SIGNAL_RULES[0];
 const P1A = SIGNAL_RULES[1];
+const T80D = SIGNAL_RULES[2];
 
 class FakeNotifierStore implements NotifierStore {
   calls: Array<{ method: string; args?: unknown }> = [];
@@ -96,10 +99,18 @@ class FakeNotifierStore implements NotifierStore {
   }): Promise<TraderOrderRecord | null> {
     this.calls.push({ method: 'findPaperOrder', args: q });
     this.checkThrow('findPaperOrder');
-    // As the real store: only the orders of the book that was asked for are looked at.
-    const o = this.paperOrders.find(
-      (ord) => ord.book === q.book && ord.positionId === q.positionId && ord.symbol === q.symbol && ord.role === q.role
-    );
+    // As the real store: only the FILLED orders of the book that was asked for, newest first.
+    const o = this.paperOrders
+      .map((ord, i) => ({ ord, i }))
+      .filter(
+        ({ ord }) =>
+          ord.status === 'filled' &&
+          ord.book === q.book &&
+          ord.positionId === q.positionId &&
+          ord.symbol === q.symbol &&
+          ord.role === q.role
+      )
+      .sort((a, b) => b.ord.createdAt - a.ord.createdAt || b.i - a.i)[0]?.ord;
     return o ? { ...o } : null;
   }
 
@@ -1823,6 +1834,7 @@ describe('SignalNotifier', () => {
       exitReason: 'time stop reached',
       realisedPnl: 0.05,
       grossPct: (0.9788 - 0.9712) / 0.9712,
+      exitKind: null,
     });
     const closePost = h.store.posts.get('pos-base:close')!;
     expect(closePost.replyToKey).toBe('pos-base:signal');
@@ -3118,12 +3130,13 @@ describe('SignalNotifier', () => {
       engineReason: null,
       timeStopAt: null,
       levels: null,
+      managed: null,
       reasons: null,
       firstSeenAt: T - SIGNAL_BAR_MS,
       postable: 'normal',
       trackedUntil: T - SIGNAL_BAR_MS,
       touches: { tp1T: null, tp2T: null, sl1T: null, sl2T: null, ambiguous: [] },
-      closed: { exitT: T - 1, exitPrice: 101, exitReason: 'time stop reached', realisedPnl: 1, grossPct },
+      closed: { exitT: T - 1, exitPrice: 101, exitReason: 'time stop reached', realisedPnl: 1, grossPct, exitKind: null },
       demo: { entryAvg: null, exitAvg: null },
       finished: true,
       createdAt: T - SIGNAL_BAR_MS,
@@ -3213,9 +3226,9 @@ describe('SignalNotifier', () => {
     ).toEqual([{ book: 'p1a' }, { book: 'control' }]);
   });
 
-  it('69. The legend of the two rules: a channel that already has an older legend gets the new one, pinned, and a channel whose legend is not known to be older gets none.', async () => {
-    expect(LEGEND_KEY).toBe('legend:v2');
-    expect(OLDER_LEGEND_KEYS).toEqual(['legend:v1']);
+  it('69. The legend of the three rules: a channel that already has an older legend gets the new one, pinned, and a channel whose legend is not known to be older gets none.', async () => {
+    expect(LEGEND_KEY).toBe('legend:v3');
+    expect(OLDER_LEGEND_KEYS).toEqual(['legend:v1', 'legend:v2']);
 
     // An older legend was sent and its id is stored.
     const h = createTestHarness();
@@ -3228,6 +3241,7 @@ describe('SignalNotifier', () => {
     expect(legend.status).toBe('sent');
     expect(legend.kind).toBe('legend');
     expect(legend.text).toContain('P1-A failed its pre-registered test');
+    expect(legend.text).toContain('T80-DYN:');
     expect(sender.sendCalls.map((c) => c.text)).toEqual([legend.text]);
     expect(sender.pinCalls.map((c) => c.messageId)).toEqual([legend.messageId]);
     expect(h.store.state.legendMessageId).toBe(legend.messageId);
@@ -3318,6 +3332,386 @@ describe('SignalNotifier', () => {
     const legend = held.store.posts.get(LEGEND_KEY)!;
     expect(legend.status).toBe('sent');
     expect((held.deps.sender as FakeSender).sendCalls.map((c) => c.text)).toEqual([legend.text]);
+  });
+
+  // The managed book t80d (rule T80-DYN): a real stop, limit fills, an information exit.
+  const T80D_STOP = 0.9518;
+  const seedT80d = (
+    h: ReturnType<typeof createTestHarness>,
+    over: { position?: Partial<TraderPositionRecord>; order?: Partial<TraderOrderRecord> | null } = {}
+  ) => {
+    const position: TraderPositionRecord = {
+      ...h.basePosition,
+      positionId: 'pos-t80d',
+      book: 't80d',
+      ruleId: 't80d-trend-tail-managed-perp-4h',
+      exitPlan: { timeStopAt: T + 86_400_000, stopPrice: T80D_STOP },
+      ...over.position,
+    };
+    const order: TraderOrderRecord | null =
+      over.order === null
+        ? null
+        : {
+            ...h.baseOrder,
+            orderId: 'ord-entry-t80d',
+            book: 't80d',
+            ruleId: 't80d-trend-tail-managed-perp-4h',
+            positionId: position.positionId,
+            symbol: position.symbol,
+            type: 'limit',
+            limitPrice: position.entryPrice,
+            reason: 'v8 trend on perp 4h bars 71.20 above its 180-day 80th percentile 58.10',
+            ...over.order,
+          };
+    h.store.state.sinceT = T;
+    h.store.state.legendMessageId = 1;
+    h.store.paperPositions.push(position);
+    if (order !== null) {
+      h.store.paperOrders.push(order);
+    }
+    h.store.scores.set(`${position.symbol}:${SIGNAL_BAR_INTERVAL}:${h.baseOrder.signalBarT}:8`, { ...h.baseScore, symbol: position.symbol });
+    return { position, order };
+  };
+
+  it('71. A t80d position becomes a managed row: the stop comes from the position and the entry kind from the entry order (limit, fallback, re-entry, plain market, no order). A control position gets managed: null.', async () => {
+    const cases: Array<{ kind: string; order: Partial<TraderOrderRecord> | null; expiredFirst?: boolean }> = [
+      { kind: 'limit', order: { type: 'limit' } },
+      { kind: 'fallback', order: { type: 'market', limitPrice: null, replacesOrderId: 'ord-limit-rested' } },
+      {
+        kind: 'reentry',
+        order: { type: 'market', limitPrice: null, reason: 'v8 trend reading above its 80th percentile; market after the earlier position closed' },
+      },
+      { kind: 'market', order: { type: 'market', limitPrice: null } },
+      { kind: 'unknown', order: null },
+      // A limit that expired unfilled is not the entry order: the filled market order that replaced it is.
+      {
+        kind: 'fallback',
+        order: { type: 'market', limitPrice: null, replacesOrderId: 'ord-entry-t80d-expired', createdAt: T + 900_000 },
+        expiredFirst: true,
+      },
+    ];
+    for (const c of cases) {
+      const h = createTestHarness();
+      seedT80d(h, { order: c.order });
+      if (c.expiredFirst) {
+        h.store.paperOrders.unshift({
+          ...h.store.paperOrders[0],
+          orderId: 'ord-entry-t80d-expired',
+          type: 'limit',
+          limitPrice: 0.9712,
+          replacesOrderId: null,
+          status: 'expired',
+          createdAt: T,
+        });
+      }
+      // Without an entry order the engine may still be writing it: wait out the grace time.
+      await h.notifier.tick(c.order === null ? T + ENTRY_ORDER_WAIT_MS + 1_000 : T + 10_000);
+      const row = h.store.signals.get('pos-t80d')!;
+      expect(row.managed).toEqual({ stopPrice: T80D_STOP, entryKind: c.kind });
+      expect(row.book).toBe('t80d');
+
+      const post = h.store.posts.get('pos-t80d:signal')!;
+      expect(post.text).toBe(
+        formatSignalMessage({ signal: row, rule: T80D, lateMinutes: 0, maxChars: SIGNAL_CONFIG_DEFAULTS.maxMessageChars })
+      );
+      expect(post.text).toContain('RULE: T80-DYN');
+      expect(post.text).toContain('Stop (real): 0.9518 (-2.00%)');
+      expect(post.text).not.toContain('SL1');
+      expect(post.text.split('\n').find((l) => l.startsWith('Entry Price'))).toBe(
+        {
+          limit: 'Entry Price: 0.9712 (limit fill)',
+          fallback: 'Entry Price: 0.9712 (market after the limit did not fill)',
+          reentry: 'Entry Price: 0.9712 (market after the earlier position closed)',
+          market: 'Entry Price: 0.9712',
+          unknown: 'Entry Price: 0.9712',
+        }[c.kind]
+      );
+      expect(h.reasonCalls.map((r) => r.focus)).toEqual(['trend']);
+    }
+
+    // A position with no protective stop: the row says so and so does the message.
+    const noStop = createTestHarness();
+    seedT80d(noStop, { position: { exitPlan: { timeStopAt: T + 86_400_000, stopPrice: null } } });
+    await noStop.notifier.tick(T + 10_000);
+    expect(noStop.store.signals.get('pos-t80d')!.managed).toEqual({ stopPrice: null, entryKind: 'limit' });
+    expect(noStop.store.posts.get('pos-t80d:signal')!.text).toContain('Stop (real): not set');
+
+    // A rule that is not managed gets no managed field, and its message has no real stop.
+    const control = createTestHarness();
+    control.store.state.sinceT = T;
+    control.store.state.legendMessageId = 1;
+    control.store.paperPositions.push({ ...control.basePosition, exitPlan: { timeStopAt: T + 57_600_000, stopPrice: 0.9 } });
+    control.store.paperOrders.push(control.baseOrder);
+    control.store.scores.set(`XRPUSDT:${SIGNAL_BAR_INTERVAL}:${control.baseOrder.signalBarT}:8`, control.baseScore);
+    await control.notifier.tick(T + 10_000);
+    expect(control.store.signals.get('pos-base')!.managed).toBeNull();
+    expect(control.store.posts.get('pos-base:signal')!.text).not.toContain('Stop (real)');
+    expect(control.store.posts.get('pos-base:signal')!.text).toContain('Time stop:');
+  });
+
+  it('72. The close of a t80d signal stores how the exit order filled (limit, market, none) and says so in its text. A control close stores null.', async () => {
+    const exitT = T + 20_000_000;
+    const cases: Array<{ exit: Partial<TraderOrderRecord> | null; kind: 'limit' | 'market' | null; suffix: string }> = [
+      { exit: { type: 'limit', limitPrice: 0.9788 }, kind: 'limit', suffix: '(limit fill)' },
+      { exit: { type: 'market', limitPrice: null }, kind: 'market', suffix: '(market)' },
+      { exit: null, kind: null, suffix: '' },
+    ];
+    for (const c of cases) {
+      const h = createTestHarness();
+      seedT80d(h);
+      await h.notifier.tick(T + 10_000);
+      h.store.paperPositions = [
+        {
+          ...h.store.paperPositions[0],
+          status: 'closed',
+          exitT,
+          exitPrice: 0.9788,
+          exitReason: 'information exit',
+          realisedPnl: 0.05,
+        },
+      ];
+      if (c.exit !== null) {
+        h.store.paperOrders.push({
+          ...h.baseOrder,
+          orderId: 'ord-exit-t80d',
+          book: 't80d',
+          ruleId: 't80d-trend-tail-managed-perp-4h',
+          positionId: 'pos-t80d',
+          side: 'sell',
+          role: 'exit',
+          signalBarT: null,
+          reason: 'information exit',
+          ...c.exit,
+        });
+      }
+      await h.notifier.tick(exitT + 10_000);
+      if (c.exit === null) {
+        // No exit order yet: the close waits for it, EXIT_ORDER_WAIT_MS after the exit at most.
+        expect(h.store.signals.get('pos-t80d')!.closed).toBeNull();
+        expect(h.store.posts.has('pos-t80d:close')).toBe(false);
+        await h.notifier.tick(exitT + EXIT_ORDER_WAIT_MS + 10_000);
+      }
+
+      const row = h.store.signals.get('pos-t80d')!;
+      expect(row.finished).toBe(true);
+      expect(row.closed).toMatchObject({ exitPrice: 0.9788, exitReason: 'information exit', exitKind: c.kind });
+      const close = h.store.posts.get('pos-t80d:close')!;
+      expect(close.text.split('\n')[2]).toBe(
+        `CLOSED at 0.9788 on 2026-11-17 09:34 UTC (information exit)${c.suffix === '' ? '' : ` ${c.suffix}`}`
+      );
+      expect(close.text).toContain('Record (T80-DYN): 1 closed. Mean paper result');
+      expect(close.text).not.toContain('First touch');
+      // The demo venue is not asked about a book it does not follow.
+      expect(h.store.calls.filter((call) => call.method === 'getDemoOrder')).toEqual([]);
+      expect(h.store.calls.filter((call) => call.method === 'listClosedSignals').map((call) => call.args)).toEqual([{ book: 't80d' }]);
+    }
+
+    // The exit order written a moment after the position closed is still read: the first pass waits, the next stores its kind.
+    const late = createTestHarness();
+    seedT80d(late);
+    await late.notifier.tick(T + 10_000);
+    late.store.paperPositions = [
+      { ...late.store.paperPositions[0], status: 'closed', exitT, exitPrice: 0.9788, exitReason: 'information exit', realisedPnl: 0.05 },
+    ];
+    await late.notifier.tick(exitT + 1_000);
+    expect(late.store.signals.get('pos-t80d')!.closed).toBeNull();
+    late.store.paperOrders.push({
+      ...late.baseOrder,
+      orderId: 'ord-exit-t80d',
+      book: 't80d',
+      ruleId: 't80d-trend-tail-managed-perp-4h',
+      positionId: 'pos-t80d',
+      side: 'sell',
+      type: 'limit',
+      limitPrice: 0.9788,
+      role: 'exit',
+      signalBarT: null,
+      reason: 'information exit',
+    });
+    await late.notifier.tick(exitT + 11_000);
+    expect(late.store.signals.get('pos-t80d')!.closed?.exitKind).toBe('limit');
+
+    // The control close keeps its text and stores no exit kind, whatever its exit order was.
+    const control = createTestHarness();
+    seedBase(control);
+    await control.notifier.tick(T + 10_000);
+    control.store.paperPositions = [
+      { ...control.basePosition, status: 'closed', exitT, exitPrice: 0.9788, exitReason: 'time_stop', realisedPnl: 0.05 },
+    ];
+    control.store.paperOrders.push({
+      ...control.baseOrder,
+      orderId: 'ord-exit-base',
+      side: 'sell',
+      type: 'limit',
+      limitPrice: 0.9788,
+      role: 'exit',
+      signalBarT: null,
+      reason: 'time stop',
+    });
+    await control.notifier.tick(exitT + 10_000);
+    await control.notifier.tick(exitT + 20_000);
+    const controlRow = control.store.signals.get('pos-base')!;
+    expect(controlRow.closed?.exitKind).toBeNull();
+    expect(control.store.posts.get('pos-base:close')!.text.split('\n')[2]).toBe(
+      'CLOSED at 0.9788 on 2026-11-17 09:34 UTC (time_stop)'
+    );
+  });
+
+  it('73. A managed signal makes no touch post for SL1 or SL2 (the touch is still stored), a TP1 touch posts as before, and a bar that touches a target and a stop posts the target without an ambiguity line. A control signal still posts the stop.', async () => {
+    const h = createTestHarness();
+    seedT80d(h);
+    await h.notifier.tick(T + 10_000);
+    expect(h.store.posts.get('pos-t80d:signal')!.status).toBe('sent');
+
+    // A bar that reaches SL1 (0.9615) and not SL2 (0.9518).
+    const slClose = T + 60_000 + 60_000;
+    h.oneMinuteBars.push({ timestamp: T + 60_000, open: 0.9712, high: 0.9750, low: 0.96, close: 0.9650, volume: 1000 });
+    await h.notifier.tick(T + 130_000);
+    const afterStop = h.store.signals.get('pos-t80d')!;
+    expect(afterStop.touches.sl1T).toBe(slClose);
+    expect(afterStop.trackedUntil).toBe(slClose);
+    expect([...h.store.posts.keys()].filter((k) => k.startsWith('pos-t80d:touch:'))).toEqual([]);
+
+    // A bar that reaches SL2 as well: still no post.
+    const sl2Close = T + 150_000 + 60_000;
+    h.oneMinuteBars.push({ timestamp: T + 150_000, open: 0.9650, high: 0.9660, low: 0.95, close: 0.9550, volume: 1000 });
+    await h.notifier.tick(T + 230_000);
+    expect(h.store.signals.get('pos-t80d')!.touches.sl2T).toBe(sl2Close);
+    expect([...h.store.posts.keys()].filter((k) => k.startsWith('pos-t80d:touch:'))).toEqual([]);
+
+    // TP1 (0.9906) posts, alone in its message.
+    const tpClose = T + 250_000 + 60_000;
+    h.oneMinuteBars.push({ timestamp: T + 250_000, open: 0.9550, high: 0.9910, low: 0.9540, close: 0.9900, volume: 1000 });
+    await h.notifier.tick(T + 330_000);
+    const touchKeys = [...h.store.posts.keys()].filter((k) => k.startsWith('pos-t80d:touch:'));
+    expect(touchKeys).toEqual([`pos-t80d:touch:${tpClose}`]);
+    const tpPost = h.store.posts.get(touchKeys[0])!;
+    expect(tpPost.text.split('\n')[0]).toBe('RULE: T80-DYN');
+    expect(tpPost.text).toContain('TP1 touched: 0.9906 (+2.00%)');
+    expect(tpPost.text).not.toContain('SL');
+    expect(tpPost.text).not.toContain('Their order is not known');
+
+    // A target and a stop in one bar on a fresh managed signal: the target posts, the stop does not.
+    const both = createTestHarness();
+    seedT80d(both);
+    await both.notifier.tick(T + 10_000);
+    both.oneMinuteBars.push({ timestamp: T + 60_000, open: 0.9712, high: 0.995, low: 0.96, close: 0.97, volume: 1000 });
+    await both.notifier.tick(T + 130_000);
+    const bothPost = both.store.posts.get(`pos-t80d:touch:${T + 120_000}`)!;
+    expect(bothPost.text).toBe(
+      formatTouchMessage({
+        signal: both.store.signals.get('pos-t80d')!,
+        rule: T80D,
+        newlyTouched: ['tp1'],
+        touches: { ...both.store.signals.get('pos-t80d')!.touches, ambiguous: [] },
+        at: T + 120_000,
+      })
+    );
+    expect(bothPost.text).not.toContain('SL1');
+    expect(both.store.signals.get('pos-t80d')!.touches.sl1T).toBe(T + 120_000);
+
+    // The control signal is unchanged: the same bar posts the stop and the ambiguity line.
+    const control = createTestHarness();
+    seedBase(control);
+    await control.notifier.tick(T + 10_000);
+    control.oneMinuteBars.push({ timestamp: T + 60_000, open: 0.9712, high: 0.995, low: 0.96, close: 0.97, volume: 1000 });
+    await control.notifier.tick(T + 130_000);
+    const controlPost = control.store.posts.get(`pos-base:touch:${T + 120_000}`)!;
+    expect(controlPost.text).toContain('SL1 touched');
+    expect(controlPost.text).toContain('Their order is not known');
+  });
+
+  it('74. A channel that has legend:v2 gets legend:v3 once, pinned. A legend:v2 still waiting in the outbox is skipped, never sent.', async () => {
+    expect(LEGEND_KEY).toBe('legend:v3');
+    const h = createTestHarness();
+    h.store.state.sinceT = T;
+    h.store.state.legendMessageId = 66;
+    h.store.posts.set('legend:v2', postRow({ postKey: 'legend:v2', positionId: null, kind: 'legend', status: 'sent', messageId: 66, sentAt: T }));
+    const sender = h.deps.sender as FakeSender;
+    await h.notifier.tick(T + 10_000);
+    const legend = h.store.posts.get('legend:v3')!;
+    expect(legend.status).toBe('sent');
+    expect(legend.text).toContain('T80-DYN:');
+    expect(sender.sendCalls.map((c) => c.text)).toEqual([legend.text]);
+    expect(sender.pinCalls.map((c) => c.messageId)).toEqual([legend.messageId]);
+    expect(h.store.state.legendMessageId).toBe(legend.messageId);
+    await h.notifier.tick(T + 20_000);
+    await h.notifier.tick(T + 30_000);
+    expect(sender.sendCalls.length).toBe(1);
+    expect(h.store.posts.get('legend:v2')!.status).toBe('sent');
+
+    const waiting = createTestHarness();
+    waiting.store.state.sinceT = T;
+    waiting.store.state.legendMessageId = null;
+    waiting.store.posts.set(
+      'legend:v2',
+      postRow({ postKey: 'legend:v2', positionId: null, kind: 'legend', text: 'the v2 legend', status: 'pending' })
+    );
+    await waiting.notifier.tick(T + 10_000);
+    await waiting.notifier.tick(T + 20_000);
+    expect(waiting.store.posts.get('legend:v2')!.status).toBe('skipped_old');
+    expect((waiting.deps.sender as FakeSender).sendCalls.map((c) => c.text)).toEqual([waiting.store.posts.get('legend:v3')!.text]);
+  });
+
+  it('75. A t80d position that was entered before the notifier first ran, or that is older than the look-back, gets no row and no post. One first seen more than an hour after its entry is tracked but not posted.', async () => {
+    // Entered one millisecond before the first start: never announced.
+    const early = createTestHarness();
+    seedT80d(early, { position: { entryT: T - 1 } });
+    early.store.state.sinceT = T;
+    await early.notifier.tick(T + 10_000);
+    expect(early.store.signals.size).toBe(0);
+    expect([...early.store.posts.keys()].filter((k) => k.includes(':signal'))).toEqual([]);
+    expect((early.deps.sender as FakeSender).sendCalls.filter((c) => c.text.includes('T80-DYN') && c.text.startsWith('SIGNAL'))).toEqual([]);
+
+    // After the start, but beyond the look-back window of the pass.
+    const old = createTestHarness();
+    seedT80d(old);
+    old.store.state.sinceT = T - 3 * 86_400_000;
+    await old.notifier.tick(T + SIGNAL_CONFIG_DEFAULTS.lookbackMs + 10_000);
+    expect(old.store.signals.size).toBe(0);
+    expect(old.store.posts.has('pos-t80d:signal')).toBe(false);
+
+    // Inside the look-back but first seen too late: a row, a skipped post, nothing sent.
+    const late = createTestHarness();
+    seedT80d(late);
+    late.store.state.sinceT = T;
+    await late.notifier.tick(T + SIGNAL_CONFIG_DEFAULTS.skipAfterMs + 60_000);
+    expect(late.store.signals.get('pos-t80d')).toMatchObject({ postable: 'skipped_old', managed: { stopPrice: T80D_STOP, entryKind: 'limit' } });
+    expect(late.store.posts.get('pos-t80d:signal')!.status).toBe('skipped_old');
+    expect((late.deps.sender as FakeSender).sendCalls.filter((c) => c.text.startsWith('SIGNAL'))).toEqual([]);
+  });
+
+  it('76. P1-A and T80-DYN enter the same coin on the same side and bar: both post, each tagged with its own status line and its own levels, and neither asks for a demo fill.', async () => {
+    const h = createTestHarness();
+    seedP1a(h, { entryT: T + 1 });
+    seedT80d(h, { position: { entryT: T + 2 } });
+    for (let i = 1; i <= 4; i++) {
+      await h.notifier.tick(T + i * 10_000);
+    }
+
+    const trend = h.store.signals.get('pos-p1a')!;
+    const dyn = h.store.signals.get('pos-t80d')!;
+    expect([trend.book, trend.symbol, trend.side, trend.signalBarT]).toEqual(['p1a', dyn.symbol, dyn.side, dyn.signalBarT]);
+    expect(trend.managed).toBeNull();
+    expect(dyn.managed).toEqual({ stopPrice: T80D_STOP, entryKind: 'limit' });
+
+    const p1aText = h.store.posts.get('pos-p1a:signal')!.text;
+    const dynText = h.store.posts.get('pos-t80d:signal')!.text;
+    expect(p1aText.split('\n')[2]).toBe('RULE: P1-A');
+    expect(dynText.split('\n')[2]).toBe('RULE: T80-DYN');
+    expect(p1aText.endsWith(SIGNAL_STATUS_LINE_P1A)).toBe(true);
+    expect(dynText.endsWith(SIGNAL_STATUS_LINE_T80D)).toBe(true);
+    expect(p1aText).toContain('SL2: ');
+    expect(p1aText).toContain('Time stop: ');
+    expect(p1aText).not.toContain('Stop (real)');
+    expect(dynText).toContain('Stop (real): 0.9518 (-2.00%)');
+    expect(dynText).not.toContain('SL2: ');
+
+    expect(h.store.posts.has('pos-p1a:demo_entry')).toBe(false);
+    expect(h.store.posts.has('pos-t80d:demo_entry')).toBe(false);
+    expect(h.store.calls.filter((c) => c.method === 'getDemoOrder')).toEqual([]);
+    const sent = (h.deps.sender as FakeSender).sendCalls.map((c) => c.text.split('\n').find((l) => l.startsWith('RULE: ')));
+    expect(sent.sort()).toEqual(['RULE: P1-A', 'RULE: T80-DYN']);
   });
 
   it('27. No log call of the whole test file has a key named token, chatId or text, and no value containing the string bot1234 (assert in an afterEach).', () => {

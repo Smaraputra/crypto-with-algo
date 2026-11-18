@@ -86,6 +86,7 @@ function signal(overrides: Partial<TraderSignalRecord> = {}): TraderSignalRecord
     engineReason: overrides.engineReason !== undefined ? overrides.engineReason : null,
     timeStopAt: overrides.timeStopAt !== undefined ? overrides.timeStopAt : null,
     levels: overrides.levels !== undefined ? overrides.levels : null,
+    managed: overrides.managed !== undefined ? overrides.managed : null,
     reasons: overrides.reasons !== undefined ? overrides.reasons : null,
     firstSeenAt: overrides.firstSeenAt ?? 1_000_000,
     postable: overrides.postable ?? 'normal',
@@ -148,6 +149,7 @@ const sampleClose: SignalClose = {
   exitReason: 'tp1 touched',
   realisedPnl: 200,
   grossPct: 0.04,
+  exitKind: null,
 };
 
 describe('trader signals store db integration', () => {
@@ -240,6 +242,58 @@ describe('trader signals store db integration', () => {
     expect(control[0].positionId).toBe('pos-cap-2');
     expect(control[control.length - 1].positionId).toBe(`pos-cap-${CLOSED_SIGNALS_READ_CAP + 1}`);
     expect((await listClosedSignals({ book: 'p1a' })).map((s) => s.positionId)).toEqual(['pos-cap-1']);
+  });
+
+  it('3b. The managed field and the exit kind are written and read back. A row written before they existed reads as managed null and exitKind null. A bad managed value is refused.', async () => {
+    const managed = { stopPrice: 49000.5, entryKind: 'fallback' as const };
+    await insertSignal(signal({ positionId: 'pos-managed-1', book: 't80d', managed }));
+    expect((await getSignal('pos-managed-1'))?.managed).toEqual(managed);
+    await insertSignal(signal({ positionId: 'pos-managed-2', book: 't80d', managed: { stopPrice: null, entryKind: 'limit' } }));
+    expect((await getSignal('pos-managed-2'))?.managed).toEqual({ stopPrice: null, entryKind: 'limit' });
+    await insertSignal(signal({ positionId: 'pos-managed-3', book: 't80d', managed: { stopPrice: 1.5, entryKind: 'unknown' } }));
+    expect((await getSignal('pos-managed-3'))?.managed).toEqual({ stopPrice: 1.5, entryKind: 'unknown' });
+    await insertSignal(signal({ positionId: 'pos-plain-1' }));
+    expect((await getSignal('pos-plain-1'))?.managed).toBeNull();
+
+    expect(await closeSignal({ positionId: 'pos-managed-1', closed: { ...sampleClose, exitKind: 'limit' }, now: 4000 })).toBe(true);
+    expect((await getSignal('pos-managed-1'))?.closed?.exitKind).toBe('limit');
+    expect(await closeSignal({ positionId: 'pos-managed-2', closed: { ...sampleClose, exitKind: 'market' }, now: 4000 })).toBe(true);
+    expect((await getSignal('pos-managed-2'))?.closed?.exitKind).toBe('market');
+    expect(await closeSignal({ positionId: 'pos-plain-1', closed: sampleClose, now: 4000 })).toBe(true);
+    expect((await getSignal('pos-plain-1'))?.closed?.exitKind).toBeNull();
+    const closedBook = await listClosedSignals({ book: 't80d' });
+    expect(closedBook.map((r) => [r.positionId, r.managed?.entryKind, r.closed?.exitKind]).sort()).toEqual([
+      ['pos-managed-1', 'fallback', 'limit'],
+      ['pos-managed-2', 'limit', 'market'],
+    ]);
+
+    // Refused: an unknown entry kind, a stop of 0, an exit kind outside the list.
+    await expect(
+      insertSignal(signal({ positionId: 'pos-bad-1', managed: { stopPrice: 1, entryKind: 'fast' as unknown as 'limit' } }))
+    ).rejects.toThrow(RangeError);
+    await expect(
+      insertSignal(signal({ positionId: 'pos-bad-2', managed: { stopPrice: 0, entryKind: 'limit' } }))
+    ).rejects.toThrow(RangeError);
+    await expect(
+      closeSignal({ positionId: 'pos-bad-3', closed: { ...sampleClose, exitKind: 'stop' as unknown as 'limit' }, now: 1 })
+    ).rejects.toThrow(RangeError);
+    expect(await TraderSignal.countDocuments({ positionId: { $in: ['pos-bad-1', 'pos-bad-2', 'pos-bad-3'] } })).toBe(0);
+
+    // A document written by the engine before this change has neither field (inserted as it was, bypassing the model).
+    const legacy = signal({ positionId: 'pos-legacy-1', closed: sampleClose, finished: true }) as unknown as Record<string, unknown>;
+    delete legacy.managed;
+    const legacyClosed = { ...(legacy.closed as Record<string, unknown>) };
+    delete legacyClosed.exitKind;
+    legacy.closed = legacyClosed;
+    await TraderSignal.collection.insertOne(legacy);
+    const raw = (await TraderSignal.collection.findOne({ positionId: 'pos-legacy-1' })) as Record<string, unknown>;
+    expect('managed' in raw).toBe(false);
+    expect('exitKind' in (raw.closed as Record<string, unknown>)).toBe(false);
+    const old = await getSignal('pos-legacy-1');
+    expect(old?.managed).toBeNull();
+    expect(old?.closed?.exitKind).toBeNull();
+    expect((await listClosedSignals()).find((r) => r.positionId === 'pos-legacy-1')?.closed?.exitKind).toBeNull();
+    expect((await listUnfinishedSignals()).some((r) => r.positionId === 'pos-legacy-1')).toBe(false);
   });
 
   it('4. setSignalLevels writes once: the second call with OTHER levels answers false and the first levels stay. The same for setSignalReasons and for closeSignal.', async () => {

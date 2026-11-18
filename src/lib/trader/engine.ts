@@ -29,6 +29,7 @@ import type { PerpScoreOutcome } from './perp-score';
 import { buildOperatorFlatten, dailyLossStopHit, type RiskCaps, type RiskOrder, type RiskState } from './risk';
 import {
   PROTECTIVE_STOP_REASON,
+  REENTRY_REASON_SUFFIX,
   TIME_STOP_REASON,
   controlEntries,
   controlExits,
@@ -2089,7 +2090,7 @@ export class TraderEngine {
         const { result } = await executeEntry(
           {
             book: r.book,
-            intent: { ...r.intent, orderType: 'market', reason: `${r.intent.reason}; market after the earlier position closed` },
+            intent: { ...r.intent, orderType: 'market', reason: `${r.intent.reason}${REENTRY_REASON_SUFFIX}` },
             riskState,
             caps: bookConfig.caps,
             sizeFraction: bookConfig.rule.sizeFraction,
