@@ -39,6 +39,12 @@ export interface BrokerConfig {
   ackLatencyMs: number;
   /** A quote stamped later than now + maxFutureSkewMs is dropped. */
   maxFutureSkewMs: number;
+  /**
+   * An order not yet arrived is judged on the first quote at or after its arrival time. When that
+   * quote comes more than this long after the arrival time, the venue judged the order on prices the
+   * engine never saw, so it is rejected as arrival_gap.
+   */
+  maxArrivalGapMs: number;
 }
 
 export const BROKER_REJECT_REASONS = [
@@ -46,6 +52,7 @@ export const BROKER_REJECT_REASONS = [
   'duplicate_order',
   'no_fresh_quote',
   'would_cross',
+  'arrival_gap',
 ] as const;
 export type BrokerRejectReason = (typeof BROKER_REJECT_REASONS)[number];
 
@@ -70,6 +77,14 @@ export type BrokerEvent =
 
 export type NewBrokerOrder = Omit<BrokerOrder, 'createdAt' | 'arrived'>;
 
+/** A resting order with the broker's own bookkeeping, never handed out. */
+interface RestingOrder extends BrokerOrder {
+  /** Time of the quote that marked the arrival. Only a later quote can fill the order. Null before arrival. */
+  arrivedQuoteT: number | null;
+  /** The cancel asked for this order takes effect at this time, until then it can still fill. Null: no cancel asked. */
+  cancelAt: number | null;
+}
+
 export interface BrokerRestore {
   /** Orders that were resting when the engine stopped, in placement order. */
   orders: readonly BrokerOrder[];
@@ -79,7 +94,7 @@ export interface BrokerRestore {
 
 export class PaperBroker {
   private readonly config: BrokerConfig;
-  private restingOrders: BrokerOrder[];
+  private restingOrders: RestingOrder[];
   private readonly quotes: Map<string, BrokerQuote>;
   private readonly droppedRestoreOrderIds: string[];
 
@@ -106,6 +121,9 @@ export class PaperBroker {
       throw new RangeError(
         `maxFutureSkewMs ${config.maxFutureSkewMs} must be <= ackLatencyMs ${config.ackLatencyMs}`,
       );
+    }
+    if (!Number.isFinite(config.maxArrivalGapMs) || config.maxArrivalGapMs <= 0) {
+      throw new RangeError(`maxArrivalGapMs ${config.maxArrivalGapMs} must be a finite number > 0`);
     }
 
     if (restore !== undefined && !Number.isFinite(restore.now)) {
@@ -136,11 +154,16 @@ export class PaperBroker {
 
         if (canRest && !seenIds.has(order.orderId)) {
           seenIds.add(order.orderId);
+          // An order can only have arrived once its latency window has passed. A stored flag that
+          // says otherwise is not believed.
+          const arrived = order.arrived === true && order.createdAt + this.config.ackLatencyMs <= restore.now;
           this.restingOrders.push({
             ...order,
-            // An order can only have arrived once its latency window has passed. A stored flag that
-            // says otherwise is not believed.
-            arrived: order.arrived === true && order.createdAt + this.config.ackLatencyMs <= restore.now,
+            arrived,
+            // A restored order can only fill on a quote after the restore: a replayed tape stamped
+            // at or before it is not a new price.
+            arrivedQuoteT: arrived ? restore.now : null,
+            cancelAt: null,
           });
         } else {
           this.droppedRestoreOrderIds.push(String(order.orderId));
@@ -265,21 +288,44 @@ export class PaperBroker {
       ...order,
       createdAt: t,
       arrived: false,
+      arrivedQuoteT: null,
+      cancelAt: null,
     });
     return [{ kind: 'accepted', orderId: order.orderId, t }];
   }
 
-  /** Cancels a resting order. Returns [] when the id is not resting. */
-  cancel(orderId: string, t: number): BrokerEvent[] {
+  /**
+   * Asks for a resting order to be cancelled at time t. The cancel needs ackLatencyMs to reach the
+   * venue: until t + ackLatencyMs the order can still fill or expire, and its 'cancelled' event comes
+   * from the first onQuote or onTime at or after that time. True when the order was resting and its
+   * cancel is now pending (a second ask keeps the first time). False for an order that is not
+   * resting (filled, expired, rejected, cancelled or never placed) or a time that is not finite.
+   */
+  cancel(orderId: string, t: number): boolean {
     if (!Number.isFinite(t)) {
-      return [];
+      return false;
     }
-    const index = this.restingOrders.findIndex((o) => o.orderId === orderId);
-    if (index === -1) {
-      return [];
+    const order = this.restingOrders.find((o) => o.orderId === orderId);
+    if (!order) {
+      return false;
     }
-    this.restingOrders.splice(index, 1);
-    return [{ kind: 'cancelled', orderId, t }];
+    if (order.cancelAt === null) {
+      order.cancelAt = t + this.config.ackLatencyMs;
+    }
+    return true;
+  }
+
+  /** The end of a resting order at time t by its expiry or its pending cancel, whichever came first, or null. */
+  private endAt(o: RestingOrder, t: number): BrokerEvent | null {
+    const expired = o.expiresAt !== null && o.expiresAt <= t;
+    const cancelled = o.cancelAt !== null && o.cancelAt <= t;
+    if (expired && (!cancelled || o.expiresAt! <= o.cancelAt!)) {
+      return { kind: 'expired', orderId: o.orderId, t };
+    }
+    if (cancelled) {
+      return { kind: 'cancelled', orderId: o.orderId, t };
+    }
+    return null;
   }
 
   /** Feeds one top-of-book quote. now is the engine's own clock at receipt. */
@@ -304,13 +350,15 @@ export class PaperBroker {
     // 1. Store the quote
     this.quotes.set(quote.symbol, { ...quote });
 
-    // 2. Expire: every resting order (ANY symbol) with expiresAt !== null && expiresAt <= quote.t
+    // 2. Expire or cancel: every resting order (ANY symbol) whose expiry or pending cancel is at or
+    // before quote.t. A cancel that has reached the venue beats a fill on this quote.
     const expiries: BrokerEvent[] = [];
-    const remainingAfterExpiry: BrokerOrder[] = [];
+    const remainingAfterExpiry: RestingOrder[] = [];
 
     for (const o of this.restingOrders) {
-      if (o.expiresAt !== null && o.expiresAt <= quote.t) {
-        expiries.push({ kind: 'expired', orderId: o.orderId, t: quote.t });
+      const end = this.endAt(o, quote.t);
+      if (end !== null) {
+        expiries.push(end);
       } else {
         remainingAfterExpiry.push(o);
       }
@@ -321,7 +369,7 @@ export class PaperBroker {
     // have happened while the order was on its way, or while the stream was silent,
     // or while the engine was down, rejects the order instead of filling it.
     const processedEvents: BrokerEvent[] = [];
-    const nextResting: BrokerOrder[] = [];
+    const nextResting: RestingOrder[] = [];
 
     for (const o of remainingAfterExpiry) {
       if (o.symbol !== quote.symbol) {
@@ -349,14 +397,27 @@ export class PaperBroker {
           continue;
         }
         if (quote.t >= liveAt && now >= liveAt) {
-          nextResting.push({ ...o, arrived: true });
+          // The venue judged the order at liveAt. A quote much later than that says nothing about
+          // the prices it met, so the doubt goes against the order.
+          if (quote.t - liveAt > this.config.maxArrivalGapMs) {
+            processedEvents.push({
+              kind: 'rejected',
+              orderId: o.orderId,
+              t: quote.t,
+              reason: 'arrival_gap',
+            });
+            continue;
+          }
+          nextResting.push({ ...o, arrived: true, arrivedQuoteT: quote.t });
           continue;
         }
         nextResting.push(o);
         continue;
       }
 
-      if (o.createdAt >= quote.t) {
+      // Only a quote later than the one that marked the arrival can fill: two quotes with one
+      // timestamp are one moment, and a replayed tape is no new price.
+      if (o.createdAt >= quote.t || (o.arrivedQuoteT !== null && quote.t <= o.arrivedQuoteT)) {
         nextResting.push(o);
         continue;
       }
@@ -396,18 +457,19 @@ export class PaperBroker {
     return [...expiries, ...processedEvents];
   }
 
-  /** Expires orders by time alone (for symbols with no fresh quote). */
+  /** Expires orders, and ends pending cancels, by time alone (for symbols with no fresh quote). */
   onTime(t: number): BrokerEvent[] {
     if (!Number.isFinite(t)) {
       return [];
     }
 
     const expiries: BrokerEvent[] = [];
-    const remaining: BrokerOrder[] = [];
+    const remaining: RestingOrder[] = [];
 
     for (const o of this.restingOrders) {
-      if (o.expiresAt !== null && o.expiresAt <= t) {
-        expiries.push({ kind: 'expired', orderId: o.orderId, t });
+      const end = this.endAt(o, t);
+      if (end !== null) {
+        expiries.push(end);
       } else {
         remaining.push(o);
       }
@@ -417,9 +479,26 @@ export class PaperBroker {
     return expiries;
   }
 
-  /** Copies of the resting orders, in placement order. */
+  /** Copies of the resting orders, in placement order, also those whose cancel is pending. */
   resting(): BrokerOrder[] {
-    return this.restingOrders.map((o) => ({ ...o }));
+    return this.restingOrders.map((o) => ({
+      orderId: o.orderId,
+      symbol: o.symbol,
+      side: o.side,
+      type: o.type,
+      limitPrice: o.limitPrice,
+      qty: o.qty,
+      tickSize: o.tickSize,
+      createdAt: o.createdAt,
+      expiresAt: o.expiresAt,
+      arrived: o.arrived,
+    }));
+  }
+
+  /** True while a cancel asked for this resting order has not taken effect. */
+  cancelPending(orderId: string): boolean {
+    const o = this.restingOrders.find((x) => x.orderId === orderId);
+    return o !== undefined && o.cancelAt !== null;
   }
 
   /** The last accepted quote of a symbol, or null. */

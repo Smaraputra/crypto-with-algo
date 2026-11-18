@@ -107,6 +107,7 @@ export const TRADER_BROKER_CONFIG: BrokerConfig = {
   quoteStaleMs: 1500,
   ackLatencyMs: 150,
   maxFutureSkewMs: 100,
+  maxArrivalGapMs: 3000,
 };
 
 export function traderEngineConfig(): EngineConfig {

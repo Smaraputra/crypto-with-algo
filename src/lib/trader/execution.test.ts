@@ -103,6 +103,7 @@ const defaultBrokerConfig = {
   quoteStaleMs: 5000,
   ackLatencyMs: 100,
   maxFutureSkewMs: 100,
+  maxArrivalGapMs: 3000,
 };
 
 const defaultMargin: MarginConfig = {
