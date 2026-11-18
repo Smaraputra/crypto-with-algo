@@ -94,7 +94,6 @@ export interface EngineStore extends ExecStore, FundingStore {
   listPositions(q: { book: TraderBook; status: PositionStatus; limit?: number }): Promise<TraderPositionRecord[]>;
   listClosedPositions(q: { book: TraderBook; fromMs: number; toMs: number }): Promise<TraderPositionRecord[]>;
   listOrders(q: { status: OrderStatus; limit?: number }): Promise<TraderOrderRecord[]>;
-  closeOrder(orderId: string, patch: { status: 'cancelled'; closedAt: number; closeReason: string }): Promise<boolean>;
   initAccount(rec: TraderAccountRecord): Promise<TraderAccountRecord>;
   patchAccountDay(
     book: TraderBook,

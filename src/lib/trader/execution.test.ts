@@ -86,6 +86,15 @@ function makeFakeStore(options?: {
       calls.push({ method: 'appendAudit', args: [row] });
       audits.push(row);
     },
+    async closeOrder(orderId, patch): Promise<boolean> {
+      calls.push({ method: 'closeOrder', args: [orderId, patch] });
+      const order = orders.find((o) => o.orderId === orderId);
+      if (!order || order.status !== 'resting') {
+        return false;
+      }
+      Object.assign(order, patch);
+      return true;
+    },
   };
 
   return { store, calls, positions, orders, fills, audits };

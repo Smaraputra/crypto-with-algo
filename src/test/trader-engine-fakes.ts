@@ -251,7 +251,10 @@ export class FakeEngineStore implements EngineStore {
     return filtered.slice(0, limit).map((o) => ({ ...o }));
   }
 
-  async closeOrder(orderId: string, patch: { status: 'cancelled'; closedAt: number; closeReason: string }): Promise<boolean> {
+  async closeOrder(
+    orderId: string,
+    patch: { status: Exclude<OrderStatus, 'resting'>; closedAt: number; closeReason: string; positionId?: string }
+  ): Promise<boolean> {
     this.checkFailure('closeOrder', { orderId, patch });
     const order = this.orders.find((o) => o.orderId === orderId);
     if (!order || order.status !== 'resting') {
@@ -260,6 +263,9 @@ export class FakeEngineStore implements EngineStore {
     order.status = patch.status;
     order.closedAt = patch.closedAt;
     order.closeReason = patch.closeReason;
+    if (patch.positionId !== undefined) {
+      order.positionId = patch.positionId;
+    }
     return true;
   }
 

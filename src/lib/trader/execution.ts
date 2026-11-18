@@ -1,14 +1,17 @@
+import { roundPrice } from '@/lib/trade-plan/venue';
 import type { ParsedVenueFilter } from '@/lib/venue-filters';
 import type { EnterIntent, SizingSkipReason } from './intents';
 import { sizeEntry } from './intents';
 import type { MarginConfig } from './margin';
 import { liquidationFee, liquidationPrice, realisedPnlOnClose, validateMarginConfig } from './margin';
-import type { BrokerRejectReason, PaperBroker } from './paper-broker';
+import type { BrokerEvent, BrokerRejectReason, PaperBroker } from './paper-broker';
 import type { RiskBlockReason, RiskCaps, RiskOrder, RiskState } from './risk';
 import { checkOrder, consumeOperatorFlatten, isOperatorFlatten } from './risk';
 import { DuplicateRecordError } from './store';
 import type {
   OrderSide,
+  OrderStatus,
+  PositionSide,
   TraderAuditRecord,
   TraderBook,
   TraderFillRecord,
@@ -34,6 +37,34 @@ export interface ExecStore {
   ): Promise<boolean>;
   sumFunding(positionId: string): Promise<number>;
   appendAudit(row: TraderAuditRecord): Promise<void>;
+  /** Moves a resting order out of 'resting'. False, and nothing written, when it is missing or not resting. */
+  closeOrder(
+    orderId: string,
+    patch: { status: Exclude<OrderStatus, 'resting'>; closedAt: number; closeReason: string; positionId?: string }
+  ): Promise<boolean>;
+}
+
+/** A broker fill as the fill writers take it. */
+export type BrokerFill = Extract<BrokerEvent, { kind: 'fill' }>;
+
+/**
+ * How a fill writer handles the order row. insert: a market order, whose row is written once, filled.
+ * close: a resting limit order, whose row exists and is moved to filled.
+ */
+export type FillOrderRow = { kind: 'insert'; replacesOrderId: string | null } | { kind: 'close' };
+
+/**
+ * The protective stop of a position: stopPct below the fill for a long, above it for a short, rounded
+ * to the tick. Null when the position has no stop (stopPct null).
+ */
+export function stopPriceOf(side: PositionSide, fillPrice: number, stopPct: number | null, tickSize: number): number | null {
+  if (stopPct === null) {
+    return null;
+  }
+  if (!(stopPct > 0 && stopPct < 1) || !(fillPrice > 0) || !(tickSize > 0)) {
+    throw new RangeError(`stop of ${stopPct} on price ${fillPrice} with tick ${tickSize} is not valid`);
+  }
+  return roundPrice(side === 'long' ? fillPrice * (1 - stopPct) : fillPrice * (1 + stopPct), tickSize);
 }
 
 export interface ExecDeps {
@@ -63,10 +94,16 @@ export async function executeEntry(
     now: number;
     /** 'engine' or a caller label, for the audit rows. */
     caller: string;
+    /** The limit order this market order replaces (a fallback after the limit rested unfilled). Default null. */
+    replacesOrderId?: string | null;
+    /** The protective stop as a fraction of the fill price. Default null: no stop. */
+    stopPct?: number | null;
   },
   deps: ExecDeps
 ): Promise<{ result: EntryResult; riskState: RiskState }> {
   const { book, intent, riskState, caps, sizeFraction, margin, filter, now, caller } = args;
+  const replacesOrderId = args.replacesOrderId ?? null;
+  const stopPct = args.stopPct ?? null;
 
   // 1. intent.orderType !== 'market': skipped, unsupported_order_type
   if (intent.orderType !== 'market') {
@@ -267,7 +304,7 @@ export async function executeEntry(
       status: 'rejected',
       positionId: null,
       signalBarT: intent.signalBarT,
-      replacesOrderId: null,
+      replacesOrderId,
       reason: intent.reason,
       createdAt: now,
       expiresAt: null,
@@ -294,121 +331,27 @@ export async function executeEntry(
     throw new Error(`expected fill event from market order, got ${firstEvent.kind}`);
   }
 
-  const fill = firstEvent;
-
-  // 7. On the fill, positionId = deps.newId() and write, in THIS order:
-  const positionId = deps.newId();
-  const positionRecord: TraderPositionRecord = {
-    positionId,
-    book,
-    engineVersion: deps.engineVersion,
-    ruleId: intent.ruleId,
-    symbol: intent.symbol,
-    side: intent.side,
-    qty: fill.qty,
-    entryPrice: fill.price,
-    entryT: fill.t,
-    leverage: margin.leverage,
-    liquidationPrice: liquidationPrice(intent.side, fill.price, margin),
-    exitPlan: { timeStopAt: intent.timeStopAt, stopPrice: null },
-    status: 'open',
-    exitPrice: null,
-    exitT: null,
-    exitReason: null,
-    fees: fill.fee,
-    funding: 0,
-    realisedPnl: null,
-  };
-
-  try {
-    await deps.store.insertPosition(positionRecord);
-  } catch (err) {
-    if (
-      err instanceof DuplicateRecordError ||
-      (err as { name?: string })?.name === 'DuplicateRecordError'
-    ) {
-      const detailMsg = (err as Error).message;
-      await deps.store.appendAudit({
-        t: now,
-        kind: 'entry_conflict',
-        caller,
-        engineVersion: deps.engineVersion,
-        book,
-        symbol: intent.symbol,
-        detail: { orderId, symbol: intent.symbol, detail: detailMsg },
-      });
-      return {
-        result: { status: 'conflict', detail: detailMsg },
-        riskState,
-      };
-    }
-    throw err;
-  }
-
-  // 7b. insertOrder
-  const orderRecord: TraderOrderRecord = {
-    orderId,
-    book,
-    engineVersion: deps.engineVersion,
-    ruleId: intent.ruleId,
-    symbol: intent.symbol,
-    side: fill.side,
-    type: 'market',
-    role: 'entry',
-    limitPrice: null,
-    qty: fill.qty,
-    status: 'filled',
-    positionId,
-    signalBarT: intent.signalBarT,
-    replacesOrderId: null,
-    reason: intent.reason,
-    createdAt: now,
-    expiresAt: null,
-    closedAt: fill.t,
-    closeReason: 'filled',
-  };
-  await deps.store.insertOrder(orderRecord);
-
-  // 7c. insertFill
-  const fillRecord: TraderFillRecord = {
-    fillId: `${orderId}:1`,
-    orderId,
-    book,
-    engineVersion: deps.engineVersion,
-    symbol: intent.symbol,
-    side: fill.side,
-    price: fill.price,
-    qty: fill.qty,
-    fee: fill.fee,
-    liquidity: fill.liquidity,
-    t: fill.t,
-    bid: fill.bid,
-    ask: fill.ask,
-  };
-  await deps.store.insertFill(fillRecord);
-
-  // 7d. appendAudit
-  const notional = fill.qty * fill.price;
-  await deps.store.appendAudit({
-    t: now,
-    kind: 'order_filled',
-    caller,
-    engineVersion: deps.engineVersion,
-    book,
-    symbol: intent.symbol,
-    detail: {
+  const written = await writeEntryFill(
+    {
+      book,
+      intent,
       orderId,
-      positionId,
-      role: 'entry',
-      side: fill.side,
-      qty: fill.qty,
-      price: fill.price,
-      fee: fill.fee,
-      notional,
-      score: intent.score,
-      signalBarT: intent.signalBarT,
+      fill: firstEvent,
+      margin,
+      placedAt: now,
+      now,
+      caller,
+      stopPct,
+      tickSize: filter.tickSize,
+      order: { kind: 'insert', replacesOrderId },
     },
-  });
+    deps
+  );
+  if (written.status === 'conflict') {
+    return { result: written, riskState };
+  }
+  const { positionId, notional } = written;
+  const fill = firstEvent;
 
   // 8. Result filled. The returned riskState is a NEW object
   const nextRiskState: RiskState = {
@@ -433,6 +376,158 @@ export async function executeEntry(
   };
 }
 
+/**
+ * Writes the rows of a filled entry, in this order: position, order, fill, audit. The order row is
+ * inserted (market) or moved from resting to filled with the position's id (limit). A position that is
+ * already open for the book and symbol is a conflict: an entry_conflict row and no position, order
+ * insert or fill row (a resting limit row is still closed as filled, so it is never left resting).
+ */
+export async function writeEntryFill(
+  args: {
+    book: TraderBook;
+    intent: EnterIntent;
+    orderId: string;
+    fill: BrokerFill;
+    margin: MarginConfig;
+    /** When the order was placed: the createdAt of an inserted order row. */
+    placedAt: number;
+    /** The time of the audit rows. */
+    now: number;
+    caller: string;
+    /** The protective stop as a fraction of the fill price, or null for none. */
+    stopPct: number | null;
+    tickSize: number;
+    order: FillOrderRow;
+  },
+  deps: ExecDeps
+): Promise<{ status: 'filled'; positionId: string; notional: number } | { status: 'conflict'; detail: string }> {
+  const { book, intent, orderId, fill, margin, placedAt, now, caller, stopPct, tickSize, order } = args;
+  const stopPrice = stopPriceOf(intent.side, fill.price, stopPct, tickSize);
+
+  // 7. On the fill, positionId = deps.newId() and write, in THIS order:
+  const positionId = deps.newId();
+  const positionRecord: TraderPositionRecord = {
+    positionId,
+    book,
+    engineVersion: deps.engineVersion,
+    ruleId: intent.ruleId,
+    symbol: intent.symbol,
+    side: intent.side,
+    qty: fill.qty,
+    entryPrice: fill.price,
+    entryT: fill.t,
+    leverage: margin.leverage,
+    liquidationPrice: liquidationPrice(intent.side, fill.price, margin),
+    exitPlan: { timeStopAt: intent.timeStopAt, stopPrice },
+    status: 'open',
+    exitPrice: null,
+    exitT: null,
+    exitReason: null,
+    fees: fill.fee,
+    funding: 0,
+    realisedPnl: null,
+  };
+
+  try {
+    await deps.store.insertPosition(positionRecord);
+  } catch (err) {
+    if (
+      err instanceof DuplicateRecordError ||
+      (err as { name?: string })?.name === 'DuplicateRecordError'
+    ) {
+      const detailMsg = (err as Error).message;
+      if (order.kind === 'close') {
+        await deps.store.closeOrder(orderId, { status: 'filled', closedAt: fill.t, closeReason: 'filled: position conflict' });
+      }
+      await deps.store.appendAudit({
+        t: now,
+        kind: 'entry_conflict',
+        caller,
+        engineVersion: deps.engineVersion,
+        book,
+        symbol: intent.symbol,
+        detail: { orderId, symbol: intent.symbol, detail: detailMsg },
+      });
+      return { status: 'conflict', detail: detailMsg };
+    }
+    throw err;
+  }
+
+  // 7b. The order row
+  if (order.kind === 'insert') {
+    const orderRecord: TraderOrderRecord = {
+      orderId,
+      book,
+      engineVersion: deps.engineVersion,
+      ruleId: intent.ruleId,
+      symbol: intent.symbol,
+      side: fill.side,
+      type: 'market',
+      role: 'entry',
+      limitPrice: null,
+      qty: fill.qty,
+      status: 'filled',
+      positionId,
+      signalBarT: intent.signalBarT,
+      replacesOrderId: order.replacesOrderId,
+      reason: intent.reason,
+      createdAt: placedAt,
+      expiresAt: null,
+      closedAt: fill.t,
+      closeReason: 'filled',
+    };
+    await deps.store.insertOrder(orderRecord);
+  } else {
+    await deps.store.closeOrder(orderId, { status: 'filled', closedAt: fill.t, closeReason: 'filled', positionId });
+  }
+
+  // 7c. insertFill
+  const fillRecord: TraderFillRecord = {
+    fillId: `${orderId}:1`,
+    orderId,
+    book,
+    engineVersion: deps.engineVersion,
+    symbol: intent.symbol,
+    side: fill.side,
+    price: fill.price,
+    qty: fill.qty,
+    fee: fill.fee,
+    liquidity: fill.liquidity,
+    t: fill.t,
+    bid: fill.bid,
+    ask: fill.ask,
+  };
+  await deps.store.insertFill(fillRecord);
+
+  // 7d. appendAudit. A market entry without a stop or a replaced order writes the same row as before.
+  const notional = fill.qty * fill.price;
+  await deps.store.appendAudit({
+    t: now,
+    kind: 'order_filled',
+    caller,
+    engineVersion: deps.engineVersion,
+    book,
+    symbol: intent.symbol,
+    detail: {
+      orderId,
+      positionId,
+      role: 'entry',
+      side: fill.side,
+      qty: fill.qty,
+      price: fill.price,
+      fee: fill.fee,
+      notional,
+      score: intent.score,
+      signalBarT: intent.signalBarT,
+      ...(order.kind === 'close' ? { liquidity: fill.liquidity } : {}),
+      ...(order.kind === 'insert' && order.replacesOrderId !== null ? { replacesOrderId: order.replacesOrderId } : {}),
+      ...(stopPrice !== null ? { stopPrice } : {}),
+    },
+  });
+
+  return { status: 'filled', positionId, notional };
+}
+
 export type ExitResult =
   | { status: 'closed'; orderId: string; price: number; fee: number; realisedPnl: number }
   | { status: 'blocked'; reason: RiskBlockReason; detail: string }
@@ -455,10 +550,13 @@ export async function executeExit(
     reason: string;
     now: number;
     caller: string;
+    /** The limit exit this market order replaces (a fallback after the limit rested unfilled). Default null. */
+    replacesOrderId?: string | null;
   },
   deps: ExecDeps
 ): Promise<ExitResult> {
   const { position, riskOrder, riskState, caps, filter, ruleId, reason, now, caller } = args;
+  const replacesOrderId = args.replacesOrderId ?? null;
 
   // An operator flatten passes a killed check at most once and belongs to this one attempt. The
   // marker is read here and removed on every path, also when the attempt is skipped or blocked.
@@ -578,7 +676,48 @@ export async function executeExit(
     throw new Error(`expected fill event from market order, got ${firstEvent.kind}`);
   }
 
-  const fill = firstEvent;
+  return writeExitFill(
+    {
+      position,
+      orderId,
+      fill: firstEvent,
+      ruleId,
+      reason,
+      placedAt: now,
+      now,
+      caller,
+      operatorFlatten: isOperatorFlattenOrder,
+      order: { kind: 'insert', replacesOrderId },
+    },
+    deps
+  );
+}
+
+/**
+ * Writes the rows of a filled exit, in this order: position closed, order, fill, audit. The order row is
+ * inserted (market) or moved from resting to filled (limit). A position that is no longer open is a
+ * conflict: an exit_conflict row and nothing else (a resting limit row is still closed as filled).
+ */
+export async function writeExitFill(
+  args: {
+    /** The stored OPEN position the fill closes in full. */
+    position: TraderPositionRecord;
+    orderId: string;
+    fill: BrokerFill;
+    ruleId: string;
+    /** Stored as the position's exitReason (and the order's reason when the row is inserted). */
+    reason: string;
+    /** When the order was placed: the createdAt of an inserted order row. */
+    placedAt: number;
+    /** The time of the audit rows. */
+    now: number;
+    caller: string;
+    operatorFlatten: boolean;
+    order: FillOrderRow;
+  },
+  deps: ExecDeps
+): Promise<Extract<ExitResult, { status: 'closed' | 'conflict' }>> {
+  const { position, orderId, fill, ruleId, reason, placedAt, now, caller, operatorFlatten, order } = args;
 
   // 5. On the fill
   const funding = await deps.store.sumFunding(position.positionId);
@@ -604,6 +743,9 @@ export async function executeExit(
 
   if (!closed) {
     const detailMsg = 'position is no longer open';
+    if (order.kind === 'close') {
+      await deps.store.closeOrder(orderId, { status: 'filled', closedAt: fill.t, closeReason: 'filled: position no longer open' });
+    }
     await deps.store.appendAudit({
       t: now,
       kind: 'exit_conflict',
@@ -624,29 +766,33 @@ export async function executeExit(
     };
   }
 
-  // 5b. insertOrder
-  const orderRecord: TraderOrderRecord = {
-    orderId,
-    book: position.book,
-    engineVersion: deps.engineVersion,
-    ruleId,
-    symbol: position.symbol,
-    side: fill.side,
-    type: 'market',
-    role: 'exit',
-    limitPrice: null,
-    qty: fill.qty,
-    status: 'filled',
-    positionId: position.positionId,
-    signalBarT: null,
-    replacesOrderId: null,
-    reason,
-    createdAt: now,
-    expiresAt: null,
-    closedAt: fill.t,
-    closeReason: 'filled',
-  };
-  await deps.store.insertOrder(orderRecord);
+  // 5b. The order row
+  if (order.kind === 'insert') {
+    const orderRecord: TraderOrderRecord = {
+      orderId,
+      book: position.book,
+      engineVersion: deps.engineVersion,
+      ruleId,
+      symbol: position.symbol,
+      side: fill.side,
+      type: 'market',
+      role: 'exit',
+      limitPrice: null,
+      qty: fill.qty,
+      status: 'filled',
+      positionId: position.positionId,
+      signalBarT: null,
+      replacesOrderId: order.replacesOrderId,
+      reason,
+      createdAt: placedAt,
+      expiresAt: null,
+      closedAt: fill.t,
+      closeReason: 'filled',
+    };
+    await deps.store.insertOrder(orderRecord);
+  } else {
+    await deps.store.closeOrder(orderId, { status: 'filled', closedAt: fill.t, closeReason: 'filled' });
+  }
 
   // 5c. insertFill
   const fillRecord: TraderFillRecord = {
@@ -666,7 +812,7 @@ export async function executeExit(
   };
   await deps.store.insertFill(fillRecord);
 
-  // 5d. appendAudit
+  // 5d. appendAudit. A market exit that replaces nothing writes the same row as before.
   await deps.store.appendAudit({
     t: now,
     kind: 'position_closed',
@@ -685,7 +831,9 @@ export async function executeExit(
       funding,
       realisedPnl,
       reason,
-      operatorFlatten: isOperatorFlattenOrder,
+      operatorFlatten,
+      ...(order.kind === 'close' ? { liquidity: fill.liquidity } : {}),
+      ...(order.kind === 'insert' && order.replacesOrderId !== null ? { replacesOrderId: order.replacesOrderId } : {}),
     },
   });
 
