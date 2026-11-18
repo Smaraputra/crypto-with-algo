@@ -894,6 +894,23 @@ export class TraderEngine {
       if (this.pendingEntries.size > 0) {
         anyRemainingOpen = true;
       }
+      // A planned re-entry would open a position after the flatten: it is dropped.
+      for (const [positionId, r] of [...this.reentries]) {
+        this.reentries.delete(positionId);
+        try {
+          await this.deps.store.appendAudit({
+            t: now,
+            kind: 'entry_lost',
+            caller: 'engine',
+            engineVersion: this.config.engineVersion,
+            book: r.book,
+            symbol: r.intent.symbol,
+            detail: { orderId: null, symbol: r.intent.symbol, signalBarT: r.intent.signalBarT, cause: 'flatten' },
+          });
+        } catch (err) {
+          this.log('error', { event: 'entry_lost_audit_failed', positionId, error: String(err) });
+        }
+      }
 
       for (const bookConfig of this.config.books) {
         const book = bookConfig.book;
@@ -1070,19 +1087,21 @@ export class TraderEngine {
         const needsUnits = this.config.books.some(
           (b) => b.rule?.kind === 'tail' && b.rule.managed?.stopUnits !== undefined
         );
+        // The stop distances of the bar are asked beside the scores, not after them, so the other
+        // books' entries wait for the longer of the two, never for their sum. A failure leaves every
+        // coin without one: the managed books enter nothing on this bar.
+        const unitsPromise: Promise<StopUnitsResult | null> =
+          needsUnits && this.deps.stopUnits
+            ? Promise.resolve()
+                .then(() => this.deps.stopUnits!({ symbols: this.config.symbols, barT, now }))
+                .catch((err) => {
+                  this.log('error', { event: 'stopUnits_rejected', barT, error: String(err) });
+                  return null;
+                })
+            : Promise.resolve(null);
         const p: Promise<void> = Promise.resolve()
-          .then(() => this.deps.scoreBars({ symbols: this.config.symbols, barT, now }))
-          .then(async (outcomes) => {
-            // The stop distances of the bar, for the managed books' entries. A failure leaves every coin
-            // without one: those books enter nothing on this bar.
-            let units: StopUnitsResult | null = null;
-            if (needsUnits && this.deps.stopUnits) {
-              try {
-                units = await this.deps.stopUnits({ symbols: this.config.symbols, barT, now });
-              } catch (err) {
-                this.log('error', { event: 'stopUnits_rejected', barT, error: String(err) });
-              }
-            }
+          .then(() => Promise.all([this.deps.scoreBars({ symbols: this.config.symbols, barT, now }), unitsPromise]))
+          .then(([outcomes, units]) => {
             this.pendingScoringResult = { barT, outcomes, units };
           })
           .catch((err) => {
@@ -1308,7 +1327,7 @@ export class TraderEngine {
                   barMs,
                   readings: tailReadings.map((r) => ({
                     symbol: r.symbol,
-                    reading: r.reading,
+                    reading: trendBySymbol.get(r.symbol)?.value ?? null,
                     history: r.history,
                     windowReadFailed: windowReadFailed.includes(r.symbol),
                   })),
@@ -2010,6 +2029,19 @@ export class TraderEngine {
       });
       return;
     }
+    // A time stop tries again on the next tick and goes to market once the rest has passed. An
+    // information exit is decided once a bar: a refused one is lost until the next close, and says so.
+    if (trigger === 'info') {
+      await this.deps.store.appendAudit({
+        t: now,
+        kind: 'exit_lost',
+        caller: 'engine',
+        engineVersion: this.config.engineVersion,
+        book: bookConfig.book,
+        symbol: position.symbol,
+        detail: { orderId: null, positionId: position.positionId, reason, cause: `limit exit ${placed.status}: ${placed.reason}` },
+      });
+    }
     const lastLog = this.lastExitSkipLog.get(position.positionId) ?? -Infinity;
     if (now - lastLog >= 60_000) {
       this.log('warn', { event: 'limit_exit_not_placed', positionId: position.positionId, trigger, status: placed.status, reason: placed.reason });
@@ -2156,8 +2188,15 @@ export class TraderEngine {
             },
             exec
           );
-          if (res.status === 'closed') exits++;
-          else this.log('warn', { event: 'stop_exit_not_closed', positionId: position.positionId, status: res.status });
+          if (res.status === 'closed') {
+            exits++;
+          } else {
+            const lastLog = this.lastExitSkipLog.get(position.positionId) ?? -Infinity;
+            if (now - lastLog >= 60_000) {
+              this.log('warn', { event: 'stop_exit_not_closed', positionId: position.positionId, status: res.status });
+              this.lastExitSkipLog.set(position.positionId, now);
+            }
+          }
         } catch (err) {
           this.log('error', { event: 'stop_exit_error', positionId: position.positionId, error: String(err) });
         }

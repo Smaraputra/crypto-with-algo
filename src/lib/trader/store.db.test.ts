@@ -17,6 +17,7 @@ import {
   closePosition,
   listPositions,
   listOpenPositionBooks,
+  listPairRows,
   listClosedPositions,
   appendAudit,
   listAudit,
@@ -519,6 +520,44 @@ describe('trader store db integration', () => {
     // A book written by a newer engine version, which this image's schema does not list.
     await mongoose.connection.collection('traderpositions').insertOne({ positionId: 'ob-5', book: 't80d', symbol: 'XRPUSDT', status: 'open' });
     expect(await listOpenPositionBooks()).toEqual(['manual', 'p1a', 't80d']);
+  });
+
+  it('listPairRows reads the twins only: entries and positions of the span, exits until the grace after it, and the audit kinds of a pair report', async () => {
+    const day = 86_400_000;
+    const from = 10 * day;
+    const to = 20 * day;
+    const grace = 2 * day;
+    const entry = (orderId: string, book: 't80' | 't80d' | 'p1a', createdAt: number) =>
+      makeOrder({ orderId, book, createdAt, role: 'entry', status: 'filled', type: 'market', limitPrice: null, expiresAt: null, closedAt: createdAt, closeReason: 'filled' });
+    const exit = (orderId: string, createdAt: number) =>
+      makeOrder({ orderId, book: 't80d', createdAt, role: 'exit', status: 'filled', type: 'market', limitPrice: null, expiresAt: null, closedAt: createdAt, closeReason: 'filled', signalBarT: null, positionId: 'p-in' });
+    for (const o of [
+      entry('e-in', 't80', from),
+      entry('e-in-d', 't80d', to - 1),
+      entry('e-before', 't80', from - 1),
+      entry('e-after', 't80', to),
+      entry('e-other', 'p1a', from + 1),
+      exit('x-grace', to + grace - 1),
+      exit('x-late', to + grace),
+    ]) {
+      await insertOrder(o);
+    }
+    await insertPosition(makePosition({ positionId: 'p-in', book: 't80d', entryT: from + 5 }));
+    await insertPosition(makePosition({ positionId: 'p-out', book: 't80', symbol: 'ETHUSDT', entryT: to }));
+    await insertPosition(makePosition({ positionId: 'p-other', book: 'p1a', symbol: 'SOLUSDT', entryT: from + 5 }));
+    for (const [kind, book, t] of [
+      ['evaluate', 't80', from],
+      ['reentry_planned', 't80d', from + 1],
+      ['order_filled', 't80', from + 2],
+      ['entry_lost', 'p1a', from + 3],
+      ['entry_lost', 't80d', to],
+    ] as const) {
+      await appendAudit({ t, kind, caller: 'engine', engineVersion: 3, book, symbol: null, detail: {} });
+    }
+    const rows = await listPairRows({ books: ['t80', 't80d'], fromMs: from, toMs: to, exitGraceMs: grace });
+    expect(rows.orders.map((o) => o.orderId).sort()).toEqual(['e-in', 'e-in-d', 'x-grace']);
+    expect(rows.positions.map((p) => p.positionId)).toEqual(['p-in']);
+    expect(rows.audit.map((a) => a.kind)).toEqual(['evaluate', 'reentry_planned']);
   });
 
   it('listClosedPositions includes exitT === fromMs, excludes exitT === toMs, excludes open positions and other books, oldest first', async () => {

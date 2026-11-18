@@ -718,8 +718,8 @@ export async function listAudit(q?: {
 /**
  * Every row a pair report reads for the given books, with no row cap: entry orders created and
  * positions entered in [fromMs, toMs), exit orders created in [fromMs, toMs + exitGraceMs) (so a
- * position entered in the span is found closed), and the evaluate, entry_lost, risk_block and
- * entry_skipped audit rows of [fromMs, toMs). Oldest first.
+ * position entered in the span is found closed), and the evaluate, entry_lost, risk_block,
+ * entry_skipped and reentry_planned audit rows of [fromMs, toMs). Oldest first.
  */
 export async function listPairRows(q: {
   books: readonly TraderBook[];
@@ -739,7 +739,7 @@ export async function listPairRows(q: {
     TraderPosition.find({ book: { $in: books }, entryT: { $gte: q.fromMs, $lt: q.toMs } }).sort({ entryT: 1 }).lean(),
     TraderAudit.find({
       book: { $in: books },
-      kind: { $in: ['evaluate', 'entry_lost', 'risk_block', 'entry_skipped'] },
+      kind: { $in: ['evaluate', 'entry_lost', 'risk_block', 'entry_skipped', 'reentry_planned'] },
       t: { $gte: q.fromMs, $lt: q.toMs },
     })
       .sort({ t: 1 })

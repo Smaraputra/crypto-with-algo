@@ -277,11 +277,18 @@ describe('engine version 3: the managed plan', () => {
     expect(report.exits).toBe(1);
     expect(position.status).toBe('closed');
     expect(position.exitReason).toMatch(/^reading fell back/);
+    // The market close names the limit exit it replaces, which was cancelled for the new signal.
+    const exitOrders = p1aOrders(setup).filter((o) => o.role === 'exit');
+    expect(exitOrders.map((o) => [o.type, o.status])).toEqual([['limit', 'cancelled'], ['market', 'filled']]);
+    expect(exitOrders[0].closeReason).toBe('cancelled: signal');
+    expect(exitOrders[1].replacesOrderId).toBe(exitOrders[0].orderId);
     const short = setup.store.positions.find((p) => p.book === 'p1a' && p.status === 'open')!;
     // Sized again at the market (101 less 2 bps) from the equity after the long's close (about 1000.86):
     // 100.086 / 100.9798 floored to the step is 0.991. The stop is 2% above the fill, on the tick: 103.
     expect(short).toMatchObject({ side: 'short', qty: 0.991, exitPlan: { timeStopAt: T + BAR + 6 * BAR, stopPrice: 103 } });
     expect(short.entryPrice).toBeCloseTo(101.0 * (1 - 0.0002), 10);
+    const reentry = p1aOrders(setup).find((o) => o.role === 'entry' && o.positionId === short.positionId)!;
+    expect(reentry.reason).toMatch(/; market after the earlier position closed$/);
   });
 
   it('10. a same-direction signal on the bar of the time stop: the resting time-stop exit goes to market and the long is entered again', async () => {
@@ -374,6 +381,157 @@ describe('engine version 3: a re-entry waits for the close', () => {
     await tickAt(setup, engine, T + BAR + 77_000, [101.0, 101.2]);
     expect(position.status).toBe('closed');
     expect(setup.store.positions.filter((p) => p.book === 'p1a' && p.side === 'short' && p.status === 'open')).toHaveLength(1);
+  });
+});
+
+describe('engine version 3: guards found in review', () => {
+  it('16. a flatten drops a planned re-entry: entry_lost with cause flatten, and no position after flatten_done', async () => {
+    const { setup } = setupDyn();
+    const engine = new TraderEngine(setup.config, setup.deps);
+    await engine.start(T);
+    const position = await openLong(setup, engine);
+    setup.setScoreOutcomes([scored(T, 'BTCUSDT', -9, 101), scored(T, 'ETHUSDT', 0, 50), scored(T, 'SOLUSDT', 0, 20)]);
+    await tickAt(setup, engine, T + BAR + 75_000, [101.0, 101.2]);
+    await tickAt(setup, engine, T + BAR + 76_000, [101.0, 101.2]); // re-entry planned, exit cancel asked
+    setup.store.state.flattenRequestedAt = T + BAR + 76_500;
+    await tickAt(setup, engine, T + BAR + 77_000, [101.0, 101.2]);
+    await tickAt(setup, engine, T + BAR + 78_000, [101.0, 101.2]);
+    expect(position.status).toBe('closed');
+    expect(p1aAudit(setup, 'entry_lost').map((a) => a.detail.cause)).toEqual(['flatten']);
+    expect(setup.store.audit.filter((a) => a.kind === 'flatten_done')).toHaveLength(1);
+    expect(setup.store.positions.filter((p) => p.book === 'p1a' && p.status === 'open')).toEqual([]);
+  });
+
+  it('17. no second exit for one position: an information exit is not decided while the time-stop exit rests, and a stop and a time stop on one tick close once', async () => {
+    const a = setupDyn();
+    const engine = new TraderEngine(a.setup.config, a.setup.deps);
+    await engine.start(T);
+    await openLong(a.setup, engine);
+    await tickAt(a.setup, engine, T + 6 * BAR, [101.0, 101.2]); // the time-stop exit rests
+    await tickAt(a.setup, engine, T + 6 * BAR + 1000, [101.0, 101.2]);
+    // The bar of the time stop: reading -5 is inside the 60th percentile (an information exit) but no signal.
+    a.setup.setScoreOutcomes([scored(T + 5 * BAR, 'BTCUSDT', -5, 101), scored(T + 5 * BAR, 'ETHUSDT', 0, 50), scored(T + 5 * BAR, 'SOLUSDT', 0, 20)]);
+    await tickAt(a.setup, engine, T + 6 * BAR + 75_000, [101.0, 101.2]);
+    await tickAt(a.setup, engine, T + 6 * BAR + 76_000, [101.0, 101.2]);
+    expect(p1aOrders(a.setup).filter((o) => o.role === 'exit')).toHaveLength(1);
+    const detail = (p1aAudit(a.setup, 'evaluate').at(-1)!.detail as { tail: { exits: Array<{ why: string }> } }).tail.exits;
+    expect(detail).toMatchObject([{ decision: 'hold', why: 'exit_pending' }]);
+
+    const b = setupDyn();
+    const engine2 = new TraderEngine(b.setup.config, b.setup.deps);
+    await engine2.start(T);
+    const position = await openLong(b.setup, engine2);
+    // At the time stop the bid is already below the stop: the stop closes it, no limit exit is placed.
+    const report = await tickAt(b.setup, engine2, T + 6 * BAR, [97.0, 97.1]);
+    expect(report.exits).toBe(1);
+    expect(position.exitReason).toBe('protective stop');
+    expect(p1aOrders(b.setup).filter((o) => o.role === 'exit').map((o) => o.type)).toEqual(['market']);
+  });
+
+  it('18. an information exit refused at placement is recorded as exit_lost; a failed window reads window_failed', async () => {
+    const { setup } = setupDyn();
+    const engine = new TraderEngine(setup.config, setup.deps);
+    await engine.start(T);
+    const position = await openLong(setup, engine);
+    setup.setScoreOutcomes([scored(T, 'BTCUSDT', 1, 101), scored(T, 'ETHUSDT', 0, 50), scored(T, 'SOLUSDT', 0, 20)]);
+    await tickAt(setup, engine, T + BAR + 75_000, [101.0, 101.2]);
+    // The evaluation tick has no new BTC quote: the touch is 1 bar old, the limit is refused (no fresh quote).
+    setup.quotesMap.set('ETHUSDT', { bid: 50, ask: 50.1, t: T + BAR + 76_000 });
+    await engine.tick(T + BAR + 81_000);
+    await engine.idle();
+    expect(position.status).toBe('open');
+    expect(p1aAudit(setup, 'exit_lost').map((a) => a.detail)).toEqual([
+      { orderId: null, positionId: position.positionId, reason: 'reading fell back: 1.00 < 60th pct 1.40', cause: 'limit exit rejected: no_fresh_quote' },
+    ]);
+
+    // A failed window read on the next bar: the information exit holds and says why.
+    const failed = setupDyn();
+    const engine2 = new TraderEngine(failed.setup.config, failed.setup.deps);
+    await engine2.start(T);
+    const pos2 = await openLong(failed.setup, engine2);
+    failed.setup.store.rejectOnListReadingWindowSymbol = 'BTCUSDT';
+    failed.setup.setScoreOutcomes([scored(T, 'BTCUSDT', 1, 101), scored(T, 'ETHUSDT', 0, 50), scored(T, 'SOLUSDT', 0, 20)]);
+    await tickAt(failed.setup, engine2, T + BAR + 75_000, [101.0, 101.2]);
+    await tickAt(failed.setup, engine2, T + BAR + 76_000, [101.0, 101.2]);
+    const exits = (p1aAudit(failed.setup, 'evaluate').at(-1)!.detail as { tail: { exits: unknown[] } }).tail.exits;
+    expect(exits).toMatchObject([{ positionId: pos2.positionId, reading: 1, decision: 'hold', why: 'window_failed' }]);
+    expect(pos2.status).toBe('open');
+    expect(p1aOrders(failed.setup).filter((o) => o.role === 'exit')).toEqual([]);
+  });
+
+  it('19. a kill while an information exit rests: exit_cancelled with trigger info and exit_lost', async () => {
+    const { setup } = setupDyn();
+    const engine = new TraderEngine(setup.config, setup.deps);
+    await engine.start(T);
+    const position = await openLong(setup, engine);
+    setup.setScoreOutcomes([scored(T, 'BTCUSDT', 1, 101), scored(T, 'ETHUSDT', 0, 50), scored(T, 'SOLUSDT', 0, 20)]);
+    await tickAt(setup, engine, T + BAR + 75_000, [101.0, 101.2]);
+    await tickAt(setup, engine, T + BAR + 76_000, [101.0, 101.2]); // the information exit rests
+    setup.store.state.killed = true;
+    await tickAt(setup, engine, T + BAR + 77_000, [101.0, 101.2]);
+    await tickAt(setup, engine, T + BAR + 78_000, [101.0, 101.2]);
+    expect(p1aAudit(setup, 'exit_cancelled').map((a) => a.detail)).toMatchObject([{ cause: 'kill', trigger: 'info' }]);
+    expect(p1aAudit(setup, 'exit_lost').map((a) => a.detail.cause)).toEqual(['kill']);
+    expect(position.status).toBe('open');
+  });
+
+  it('20. the other books do not wait for the stop units: the control enters on the evaluation tick while the units are still being asked', async () => {
+    const { setup } = setupDyn();
+    let release: (v: StopUnitsResult) => void = () => {};
+    setup.deps = { ...setup.deps, stopUnits: () => new Promise<StopUnitsResult>((resolve) => { release = resolve; }) };
+    const engine = new TraderEngine(setup.config, setup.deps);
+    await engine.start(T);
+    setup.setScoreOutcomes([scored(T - BAR, 'BTCUSDT', 8, 100.05), scored(T - BAR, 'ETHUSDT', 0, 50), scored(T - BAR, 'SOLUSDT', 0, 20)].map((o) => ({ ...o, score: o.symbol === 'BTCUSDT' ? 40 : 0 })));
+    setup.quotesMap.set('BTCUSDT', { bid: 100.0, ask: 100.2, t: T + 75_000 });
+    await engine.tick(T + 75_000);
+    // The scores are in, the units are not: nothing is evaluated yet, for any book.
+    await new Promise((r) => setTimeout(r, 0));
+    setup.quotesMap.set('BTCUSDT', { bid: 100.0, ask: 100.2, t: T + 76_000 });
+    await engine.tick(T + 76_000);
+    expect(setup.store.positions.filter((p) => p.book === 'control')).toEqual([]);
+    release({ units: new Map([['BTCUSDT', unit(0.02)]]), missing: [] });
+    await engine.idle();
+    setup.quotesMap.set('BTCUSDT', { bid: 100.0, ask: 100.2, t: T + 77_000 });
+    await engine.tick(T + 77_000);
+    await engine.idle();
+    expect(setup.store.positions.filter((p) => p.book === 'control').map((p) => p.symbol)).toEqual(['BTCUSDT']);
+  });
+});
+
+describe('engine version 3: more guards', () => {
+  it('21. a coin whose exit is already being cancelled for its stop is not planned for a re-entry: position_open', async () => {
+    const { setup } = setupDyn();
+    const engine = new TraderEngine(setup.config, setup.deps);
+    await engine.start(T);
+    const position = await openLong(setup, engine);
+    await tickAt(setup, engine, T + 6 * BAR, [101.0, 101.2]); // the time-stop exit rests
+    await tickAt(setup, engine, T + 6 * BAR + 1000, [101.0, 101.2]);
+    setup.setScoreOutcomes([scored(T + 5 * BAR, 'BTCUSDT', 8, 101.1), scored(T + 5 * BAR, 'ETHUSDT', 0, 50), scored(T + 5 * BAR, 'SOLUSDT', 0, 20)]);
+    await tickAt(setup, engine, T + 6 * BAR + 75_000, [101.0, 101.2]);
+    // On the evaluation tick the bid is below the stop: step 6 asks the cancel for the stop before step 8 decides.
+    await tickAt(setup, engine, T + 6 * BAR + 76_000, [97.9, 98.0]);
+    expect(p1aAudit(setup, 'reentry_planned')).toEqual([]);
+    const skips = (p1aAudit(setup, 'evaluate').at(-1)!.detail as { skips: Array<{ symbol: string; reason: string }> }).skips;
+    expect(skips).toContainEqual({ symbol: 'BTCUSDT', reason: 'position_open', score: 8 });
+    await tickAt(setup, engine, T + 6 * BAR + 77_000, [97.9, 98.0]);
+    expect(position.exitReason).toBe('protective stop');
+    expect(setup.store.positions.filter((p) => p.book === 'p1a' && p.status === 'open')).toEqual([]);
+  });
+
+  it('22. an information exit whose limit expires on the tick a kill is seen is lost to the kill, with no market close', async () => {
+    const { setup } = setupDyn();
+    const engine = new TraderEngine(setup.config, setup.deps);
+    await engine.start(T);
+    const position = await openLong(setup, engine);
+    setup.setScoreOutcomes([scored(T, 'BTCUSDT', 1, 101), scored(T, 'ETHUSDT', 0, 50), scored(T, 'SOLUSDT', 0, 20)]);
+    await tickAt(setup, engine, T + BAR + 75_000, [101.0, 101.2]);
+    await tickAt(setup, engine, T + BAR + 76_000, [101.0, 101.2]);
+    await tickAt(setup, engine, T + BAR + 77_000, [101.0, 101.2]);
+    setup.store.state.killed = true;
+    await tickAt(setup, engine, T + BAR + 76_000 + 900_000, [100.9, 101.0]);
+    expect(p1aOrders(setup).filter((o) => o.role === 'exit').map((o) => [o.type, o.status])).toEqual([['limit', 'expired']]);
+    expect(p1aAudit(setup, 'exit_lost').map((a) => a.detail.cause)).toEqual(['kill']);
+    expect(position.status).toBe('open');
   });
 });
 

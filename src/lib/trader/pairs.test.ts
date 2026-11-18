@@ -364,6 +364,7 @@ describe('engine version 3 task 53 pairs report', () => {
     expect(report.dynamicExitKinds).toEqual({
       maker: 1,
       fallback: 1,
+      forced: 0,
       market: 1,
     });
 
@@ -826,5 +827,65 @@ describe('engine version 3 task 53 pairs report', () => {
     expect(report.closedPairs).toBe(100);
     expect(report.means).toBeNull();
     expect(report.meansWithheld).toBe('no closed pair with matching sides');
+  });
+
+  it('14. A market close after a cancelled limit is forced, not a fallback; a re-entry lost to a restart reads reentry_planned; the means carry their n; one coin on two bars is two keys', () => {
+    // The dynamic exits: one fallback (the limit expired), one forced (the limit was cancelled for a stop).
+    const orders: TraderOrderRecord[] = [
+      makeOrder({ orderId: 'd-1', book: 'p1a', signalBarT: 1000, symbol: 'BTCUSDT', positionId: 'pd-1', type: 'limit' }),
+      makeOrder({ orderId: 'd-2', book: 'p1a', signalBarT: 2000, symbol: 'BTCUSDT', positionId: 'pd-2', type: 'limit' }),
+      makeOrder({ orderId: 'x-lim-1', book: 'p1a', role: 'exit', type: 'limit', status: 'expired', positionId: 'pd-1', signalBarT: null }),
+      makeOrder({ orderId: 'x-mkt-1', book: 'p1a', role: 'exit', status: 'filled', positionId: 'pd-1', signalBarT: null, replacesOrderId: 'x-lim-1' }),
+      makeOrder({ orderId: 'x-lim-2', book: 'p1a', role: 'exit', type: 'limit', status: 'cancelled', positionId: 'pd-2', signalBarT: null }),
+      makeOrder({ orderId: 'x-mkt-2', book: 'p1a', role: 'exit', status: 'filled', positionId: 'pd-2', signalBarT: null, replacesOrderId: 'x-lim-2' }),
+      // The static twin entered BTC on both bars, and ETH on bar 1000, which the dynamic twin planned as a re-entry.
+      makeOrder({ orderId: 's-1', book: 'control', signalBarT: 1000, symbol: 'BTCUSDT', positionId: 'ps-1' }),
+      makeOrder({ orderId: 's-2', book: 'control', signalBarT: 2000, symbol: 'BTCUSDT', positionId: 'ps-2' }),
+      makeOrder({ orderId: 's-3', book: 'control', signalBarT: 1000, symbol: 'ETHUSDT', positionId: 'ps-3' }),
+    ];
+    const closed = { status: 'closed' as const, exitPrice: 101, exitT: 5000, realisedPnl: 1 };
+    const positions = [
+      makePosition({ positionId: 'pd-1', book: 'p1a', ...closed }),
+      makePosition({ positionId: 'pd-2', book: 'p1a', ...closed }),
+      makePosition({ positionId: 'ps-1', book: 'control', ...closed }),
+      makePosition({ positionId: 'ps-2', book: 'control', ...closed }),
+    ];
+    const audit = [makeAudit({ kind: 'reentry_planned', book: 'p1a', symbol: 'ETHUSDT', detail: { symbol: 'ETHUSDT', signalBarT: 1000 } })];
+    const report = pairReport({ staticBook: 'control', dynamicBook: 'p1a', orders, positions, audit });
+    expect(report.dynamicExitKinds).toEqual({ maker: 0, fallback: 1, forced: 1, market: 0 });
+    // One coin on two bars is two pairs, not one.
+    expect(report.pairs).toBe(2);
+    expect(report.closedPairs).toBe(2);
+    expect(report.unpaired.onlyStatic).toEqual({ reentry_planned: 1 });
+  });
+
+  it('15. The means carry the n they were taken over', () => {
+    const orders: TraderOrderRecord[] = [];
+    const positions: TraderPositionRecord[] = [];
+    for (let i = 0; i < 100; i++) {
+      orders.push(
+        makeOrder({ orderId: `s-${i}`, book: 'control', signalBarT: 3_000_000 + i, symbol: 'BTCUSDT', positionId: `ps-${i}` }),
+        makeOrder({ orderId: `d-${i}`, book: 'p1a', signalBarT: 3_000_000 + i, symbol: 'BTCUSDT', positionId: `pd-${i}` })
+      );
+      const closed = { status: 'closed' as const, side: 'long' as const, qty: 1, entryPrice: 100, exitPrice: 101, entryT: 0, exitT: 3_600_000, fees: 0, funding: 0, realisedPnl: 1 };
+      positions.push(makePosition({ positionId: `ps-${i}`, book: 'control', ...closed }), makePosition({ positionId: `pd-${i}`, book: 'p1a', ...closed }));
+    }
+    const report = pairReport({ staticBook: 'control', dynamicBook: 'p1a', orders, positions, audit: [] });
+    expect(report.means?.n).toBe(100);
+    expect(report.means?.diff).toBe(0);
+  });
+
+  it('16. Of two filled entries of one book with one key, the earlier is the one counted', () => {
+    const orders: TraderOrderRecord[] = [
+      makeOrder({ orderId: 's', book: 'control', signalBarT: 7000, symbol: 'BTCUSDT', positionId: 'ps' }),
+      // Listed in both orders, so neither the first nor the last one listed wins by position.
+      makeOrder({ orderId: 'd-early', book: 'p1a', signalBarT: 7000, symbol: 'BTCUSDT', positionId: 'pd-early', createdAt: 1000, type: 'limit' }),
+      makeOrder({ orderId: 'd-late', book: 'p1a', signalBarT: 7000, symbol: 'BTCUSDT', positionId: 'pd-late', createdAt: 2000 }),
+    ];
+    for (const list of [orders, [orders[0], orders[2], orders[1]]]) {
+      const report = pairReport({ staticBook: 'control', dynamicBook: 'p1a', orders: list, positions: [], audit: [] });
+      expect(report.dynamicEntryKinds).toEqual({ maker: 1, fallback: 0, market: 0 });
+      expect(report.pairs).toBe(1);
+    }
   });
 });

@@ -13,9 +13,13 @@ export const PAIR_EXIT_GRACE_MS = 2 * 86_400_000;
 export const PAIR_MIN_N = 100;
 
 export type EntryKind = 'maker' | 'fallback' | 'market';
+/** An exit's kind: as an entry's, or forced (a market close after its limit was cancelled for a stop or a new signal). */
+export type ExitKind = EntryKind | 'forced';
 export type ExitCategory = 'time_stop' | 'stop' | 'information' | 'liquidation' | 'flatten' | 'other';
 
 export interface PairMeans {
+  /** The pairs the means are taken over: the closed pairs whose two positions have the same side. */
+  n: number;
   /** Mean of (dynamic minus static) realised PnL over entry notional (qty times entry price), net of fees and funding. */
   diff: number;
   /** Mean of side * (static entry - dynamic entry) / static entry. */
@@ -48,7 +52,7 @@ export interface PairReport {
   /** Closed positions by exit category. */
   exits: { static: Record<ExitCategory, number>; dynamic: Record<ExitCategory, number> };
   /** The dynamic twin's closed positions by the kind of their filled exit order. */
-  dynamicExitKinds: Record<EntryKind, number>;
+  dynamicExitKinds: Record<ExitKind, number>;
   /** Null below PAIR_MIN_N closed pairs. */
   means: PairMeans | null;
   /** 'fewer than 100 closed pairs' (or 'no closed pair with matching sides') when means is null, else null. */
@@ -177,7 +181,18 @@ function findUnpairedReason(
     }
   }
 
-  // 6. otherwise unknown
+  // 6. a re-entry planned for that book and key that never came (a restart lost it)
+  for (const row of audit) {
+    if (row.book === otherBook && row.kind === 'reentry_planned') {
+      const detail = row.detail as { signalBarT?: unknown; symbol?: unknown } | undefined;
+      const rowSymbol = row.symbol ?? detail?.symbol;
+      if (detail && detail.signalBarT === signalBarT && rowSymbol === symbol) {
+        return 'reentry_planned';
+      }
+    }
+  }
+
+  // 7. otherwise unknown
   return 'unknown';
 }
 
@@ -264,16 +279,20 @@ export function pairReport(input: {
     }
   }
 
-  const dynamicExitKinds: Record<EntryKind, number> = {
+  const dynamicExitKinds: Record<ExitKind, number> = {
     maker: 0,
     fallback: 0,
+    forced: 0,
     market: 0,
   };
+  const orderById = new Map(input.orders.map((o) => [o.orderId, o]));
   for (const pos of input.positions) {
     if (pos.book === input.dynamicBook && pos.status === 'closed') {
       const exitOrder = dynamicExitOrders.get(pos.positionId);
       if (exitOrder) {
-        dynamicExitKinds[orderKind(exitOrder)]++;
+        const kind = orderKind(exitOrder);
+        const replaced = exitOrder.replacesOrderId !== null ? orderById.get(exitOrder.replacesOrderId) : undefined;
+        dynamicExitKinds[kind === 'fallback' && replaced?.status === 'cancelled' ? 'forced' : kind]++;
       }
     }
   }
@@ -419,6 +438,7 @@ export function pairReport(input: {
       }
 
       means = {
+        n,
         diff: sumDiff / n,
         entryPrice: sumEntryPrice / n,
         exitPrice: sumExitPrice / n,
