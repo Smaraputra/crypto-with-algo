@@ -4,6 +4,18 @@ import { CONTROL_RULE, type ControlRuleConfig, type EntrySkipReason, type RuleOp
 import { tailCutoffs, tailSignal } from './tail';
 import type { TraderBook } from './types';
 
+/**
+ * How a managed book executes its rule: a post-only limit entry at the signal bar's close and a
+ * post-only limit exit at the touch, each resting restMs before a market order replaces it.
+ */
+export interface ManagedPlan {
+  /** A limit entry or exit rests this long, then a market order replaces it. At most one hour. */
+  restMs: number;
+}
+
+/** The longest rest of a managed limit order. */
+export const MAX_MANAGED_REST_MS = 3_600_000;
+
 /** A rule that enters when a reading is in the tail of that coin's own recent readings. */
 export interface TailRuleConfig {
   kind: 'tail';
@@ -24,6 +36,8 @@ export interface TailRuleConfig {
   sizeFraction: number;
   /** No entry when the evaluation runs later than this after the bar close. */
   maxEntryDelayMs: number;
+  /** Absent: market orders, as the control. Present: limit orders as the plan says. */
+  managed?: ManagedPlan;
 }
 
 export type BookRuleConfig = ControlRuleConfig | TailRuleConfig;

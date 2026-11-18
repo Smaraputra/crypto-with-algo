@@ -192,6 +192,9 @@ export function controlEntries(args: {
 /** The reason of a time-stop exit. A time stop fires again by its own condition, so losing its order loses nothing. */
 export const TIME_STOP_REASON = 'time stop reached';
 
+/** The reason of an exit by the protective stop. */
+export const PROTECTIVE_STOP_REASON = 'protective stop';
+
 /** Exits of a time-stop rule at now (the control and the tail rule alike): one market exit for every open position whose time stop is reached and that has no exit pending. */
 export function controlExits(args: {
   config: { ruleId: string };
