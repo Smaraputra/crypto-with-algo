@@ -1,6 +1,7 @@
 import type {
   SignalLevelKey,
   SignalRule,
+  SignalSide,
   SignalTouches,
   TraderSignalRecord,
 } from './types';
@@ -53,25 +54,24 @@ function entryKindSuffix(managed: TraderSignalRecord['managed'] | undefined): st
     case 'limit':
       return ' (limit fill)';
     case 'fallback':
-      return ' (market after the limit did not fill)';
+      return ' (market, limit did not fill)';
     case 'reentry':
-      return ' (market after the earlier position closed)';
+      return ' (market re-entry)';
     default:
       return '';
   }
 }
 
-/** The real stop of a managed signal, with its distance from the entry (below it for a long, above it for a short). */
+/** The real stop of a managed signal, with its distance from the entry (always a minus sign). */
 function realStopLine(
-  signal: Pick<TraderSignalRecord, 'symbol' | 'side' | 'entryPrice' | 'managed'>
+  signal: Pick<TraderSignalRecord, 'symbol' | 'entryPrice' | 'managed'>
 ): string {
   const stop = signal.managed?.stopPrice ?? null;
   if (stop === null) {
-    return 'Stop (real): not set';
+    return 'Stop: not set';
   }
   const pct = (Math.abs(stop / signal.entryPrice - 1) * 100).toFixed(2);
-  const sign = signal.side === 'long' ? '-' : '+';
-  return `Stop (real): ${formatSignalPrice(signal.symbol, stop)} (${sign}${pct}%)`;
+  return `Stop: ${formatSignalPrice(signal.symbol, stop)} (-${pct}%)`;
 }
 
 /** The line that names the rule: in every signal, and first in every reply. */
@@ -79,19 +79,42 @@ function ruleLine(rule: Pick<SignalRule, 'tag'>): string {
   return `RULE: ${rule.tag}`;
 }
 
+function exitLine(
+  managed: boolean,
+  side: SignalSide,
+  timeStopAt: number | null
+): string {
+  if (!managed) {
+    if (timeStopAt !== null) {
+      return `Exit: ${formatUtc(timeStopAt)} (time stop)`;
+    }
+    return 'Exit: time stop not set';
+  }
+  const trigger =
+    side === 'long'
+      ? 'at a 4h close when the trend reading falls below its 60th percentile or to 0'
+      : 'at a 4h close when the trend reading rises above its 40th percentile or to 0';
+  const limit =
+    timeStopAt !== null
+      ? `, by ${formatUtc(timeStopAt)} at the latest`
+      : ', time limit not set';
+  return `Exit: ${trigger}${limit}`;
+}
+
 export function formatSignalMessage(input: {
   signal: Pick<
     TraderSignalRecord,
     'symbol' | 'side' | 'entryPrice' | 'entryT' | 'timeStopAt' | 'levels' | 'reasons' | 'postable' | 'managed'
   >;
-  /** The rule that made the entry: its tag, its status line and whether its book is managed (a real stop, limit fills). */
-  rule: Pick<SignalRule, 'tag' | 'statusLine' | 'managed'>;
+  /** The rule that made the entry: its tag, its description and whether its book is managed (a real stop, limit fills). */
+  rule: Pick<SignalRule, 'tag' | 'description' | 'managed'>;
   /** Minutes since the entry, used only when postable is 'late'. */
   lateMinutes: number;
   maxChars: number;
 }): string {
   const { signal, rule, lateMinutes, maxChars } = input;
   const direction = signal.side === 'long' ? 'Long' : 'Short';
+  const managed = rule.managed;
 
   function buildWithReasons(lines: string[]): string {
     const parts: string[] = [];
@@ -102,9 +125,9 @@ export function formatSignalMessage(input: {
     parts.push('SIGNAL');
     parts.push('');
     parts.push(ruleLine(rule));
+    parts.push(`DESCRIPTION: ${rule.description}`);
     parts.push(`PAIR: ${pairLabel(signal.symbol)}`);
     parts.push(`DIRECTION: ${direction}`);
-    const managed = rule.managed;
     parts.push(
       `Entry Price: ${formatSignalPrice(signal.symbol, signal.entryPrice)}${managed ? entryKindSuffix(signal.managed) : ''}`
     );
@@ -113,12 +136,11 @@ export function formatSignalMessage(input: {
     }
 
     if (signal.levels !== null) {
-      const overlay = managed ? ' (overlay)' : '';
       parts.push(
-        `TP1: ${formatSignalPrice(signal.symbol, signal.levels.tp1)} (+${(signal.levels.tp1Pct * 100).toFixed(2)}%)${overlay}`
+        `TP1: ${formatSignalPrice(signal.symbol, signal.levels.tp1)} (+${(signal.levels.tp1Pct * 100).toFixed(2)}%)`
       );
       parts.push(
-        `TP2: ${formatSignalPrice(signal.symbol, signal.levels.tp2)} (+${(signal.levels.tp2Pct * 100).toFixed(2)}%)${overlay}`
+        `TP2: ${formatSignalPrice(signal.symbol, signal.levels.tp2)} (+${(signal.levels.tp2Pct * 100).toFixed(2)}%)`
       );
       if (!managed) {
         parts.push(
@@ -133,40 +155,29 @@ export function formatSignalMessage(input: {
       parts.push('Levels: unavailable (the bars could not be read)');
     }
 
+    parts.push(exitLine(managed, signal.side, signal.timeStopAt));
+
     parts.push('');
     parts.push('Reason');
     for (const r of lines) {
       parts.push(`- ${r}`);
     }
 
-    parts.push('');
-    if (managed) {
-      parts.push(
-        signal.side === 'long'
-          ? 'Exit: at a 4h close with the trend reading below its 60th percentile or at or below 0'
-          : 'Exit: at a 4h close with the trend reading above its 40th percentile or at or above 0'
-      );
-      parts.push(
-        signal.timeStopAt !== null
-          ? `Time limit: ${formatUtc(signal.timeStopAt)} (the exit starts here at the latest)`
-          : 'Time limit: not set'
-      );
-    } else if (signal.timeStopAt !== null) {
-      parts.push(`Time stop: ${formatUtc(signal.timeStopAt)} (the paper trade exits here)`);
-    } else {
-      parts.push('Time stop: not set');
-    }
-    parts.push(rule.statusLine);
-
     return parts.join('\n');
   }
 
-  const initialReasons =
+  const rawReasons =
     signal.reasons?.lines && signal.reasons.lines.length > 0
       ? [...signal.reasons.lines]
       : ['(no reason recorded)'];
 
-  const currentReasons = [...initialReasons];
+  // Only a managed book's engine reason carries the entry kind after '; ', and its Entry Price line already says it.
+  const semiIdx = managed ? rawReasons[0].indexOf('; ') : -1;
+  if (semiIdx !== -1) {
+    rawReasons[0] = rawReasons[0].slice(0, semiIdx);
+  }
+
+  const currentReasons = [...rawReasons];
   let msg = buildWithReasons(currentReasons);
   if (msg.length <= maxChars) {
     return msg;
@@ -200,8 +211,8 @@ export function formatSignalMessage(input: {
 }
 
 export function formatTouchMessage(input: {
-  signal: Pick<TraderSignalRecord, 'symbol' | 'side' | 'entryPrice' | 'levels'>;
-  rule: Pick<SignalRule, 'tag'>;
+  signal: Pick<TraderSignalRecord, 'symbol' | 'side' | 'entryPrice' | 'levels' | 'timeStopAt'>;
+  rule: Pick<SignalRule, 'tag' | 'managed'>;
   newlyTouched: readonly SignalLevelKey[];
   touches: SignalTouches;
   /** Close time of the bar that touched. Used for a level whose own time is missing from `touches`. */
@@ -245,17 +256,13 @@ export function formatTouchMessage(input: {
 
   const hasAmbiguous = newlyTouched.some((k) => touches.ambiguous.includes(k));
   if (hasAmbiguous) {
-    lines.push('A target and a stop were touched inside one minute bar. Their order is not known, the stop is counted first.');
+    lines.push('TP and SL touched in the same minute, order unknown.');
   }
 
-  const hasTarget = newlyTouched.some((k) => k.startsWith('tp'));
-  const hasStop = newlyTouched.some((k) => k.startsWith('sl'));
-  if (hasTarget && hasStop) {
-    lines.push('Overlay levels. The paper trade has no target and no stop and is still open.');
-  } else if (hasTarget) {
-    lines.push('Overlay level. The paper trade has no target and is still open.');
+  if (!rule.managed && signal.timeStopAt !== null) {
+    lines.push(`Still open, exits ${formatUtc(signal.timeStopAt)}`);
   } else {
-    lines.push('Overlay level. The paper trade has no stop and is still open.');
+    lines.push('Still open');
   }
 
   return lines.join('\n');
@@ -269,12 +276,26 @@ export function formatDemoEntryMessage(input: {
 }): string {
   const { signal, rule, demoAvg, gapBps } = input;
   const direction = signal.side === 'long' ? 'Long' : 'Short';
-  const gapPart = gapBps !== null ? `gap ${signed(gapBps, 1)} bps` : 'gap n/a';
+  const price = formatSignalPrice(signal.symbol, demoAvg);
+
+  let fillLine: string;
+  if (gapBps === null) {
+    fillLine = `Demo fill: ${price}`;
+  } else {
+    const rounded = Number(gapBps.toFixed(1));
+    if (rounded === 0) {
+      fillLine = `Demo fill: ${price}, same as paper`;
+    } else if (rounded < 0) {
+      fillLine = `Demo fill: ${price}, ${Math.abs(gapBps).toFixed(1)} bps better than paper`;
+    } else {
+      fillLine = `Demo fill: ${price}, ${gapBps.toFixed(1)} bps worse than paper`;
+    }
+  }
 
   return [
     ruleLine(rule),
     `${pairLabel(signal.symbol)} ${direction}, entry ${formatSignalPrice(signal.symbol, signal.entryPrice)}`,
-    `Demo venue fill: ${formatSignalPrice(signal.symbol, demoAvg)} (paper ${formatSignalPrice(signal.symbol, signal.entryPrice)}, ${gapPart})`,
+    fillLine,
   ].join('\n');
 }
 
@@ -299,10 +320,10 @@ export function formatCloseMessage(input: {
 
   const grossPct = signal.closed?.grossPct ?? 0;
   const realisedPnl = signal.closed?.realisedPnl ?? 0;
-  lines.push(`Paper result: ${formatPct(grossPct)} before costs, ${formatSignedUsdt(realisedPnl)} after fees and funding`);
+  lines.push(`Result: ${formatPct(grossPct)} before costs, ${formatSignedUsdt(realisedPnl)} net of fees and funding`);
 
   if (signal.demo.exitAvg !== null && Number.isFinite(signal.demo.exitAvg) && signal.demo.exitAvg > 0) {
-    lines.push(`Demo venue exit: ${formatSignalPrice(signal.symbol, signal.demo.exitAvg)}`);
+    lines.push(`Demo exit: ${formatSignalPrice(signal.symbol, signal.demo.exitAvg)}`);
   }
 
   const touchedList: Array<{ key: SignalLevelKey; time: number; label: string }> = [];
@@ -336,34 +357,30 @@ export function formatCloseMessage(input: {
 
   const meanText = record.meanGrossPct !== null ? formatPct(record.meanGrossPct) : 'n/a';
   if (rule.managed) {
-    lines.push(`Record (${rule.tag}): ${record.closed} closed. Mean paper result ${meanText} before costs.`);
+    lines.push(`Record: ${record.closed} closed, mean ${meanText} before costs.`);
   } else {
     lines.push(
-      `Record (${rule.tag}): ${record.closed} closed. First touch TP1 ${record.firstTarget}, SL1 ${record.firstStop}, neither ${record.firstNeither}. Touched TP1 ${record.touched.tp1}, TP2 ${record.touched.tp2}, SL1 ${record.touched.sl1}, SL2 ${record.touched.sl2}. Mean paper result ${meanText} before costs.`
+      `Record: ${record.closed} closed, mean ${meanText} before costs. First touch TP1 ${record.firstTarget}, SL1 ${record.firstStop}, neither ${record.firstNeither}.`
     );
   }
-  lines.push('Descriptive record. It validates nothing, and a touch count is not a result.');
 
   return lines.join('\n');
 }
 
 export function formatLegendMessage(): string {
+  const [control, p1a, t80d] = SIGNAL_RULES;
   return [
     'LEGEND',
     '',
-    'Every SIGNAL is an entry one of three paper rules just made on a USDT perpetual. Its RULE line says which.',
-    'CONTROL: the v8 score of the closed 4h bar was above +28 (Long) or below -28 (Short).',
-    "P1-A: the v8 trend reading of the closed 4h bar was above the coin's own 90th percentile of the last 180 days and above 0 (Long), or below its 10th percentile and below 0 (Short).",
-    "P1-A failed its pre-registered test: +2.2 bps of equity a day on history, t 0.70, not distinguishable from zero, and negative once hedged. It runs by the owner's override. CONTROL lost in every view of the same test.",
-    "T80-DYN: the v8 trend reading of the closed 4h bar was above the coin's own 80th percentile of the last 180 days and above 0 (Long), or below its 20th and below 0 (Short). It loosens the cutoffs of P1-A, has no test behind it and validates nothing. It enters by a post-only limit at the bar's close or the touch, whichever is the better price, and goes to market when the limit is rejected or has not filled in 15 minutes. Its stop is real, 2u from the fill (at least 0.5%, at most 25%), and closes at market. It exits at a 4h close where the reading is back inside its 60th (Long) or 40th (Short) percentile or has crossed 0, and after about 24 hours at the latest, by a limit at the touch that goes to market after 15 minutes. A twin trades the same signal with market orders, no stop and a 16 hour exit in its own book and does not post.",
-    'Each rule holds one position per coin at most, in its own paper book. Several rules can hold the same coin, also in opposite directions.',
-    'Entry Price is the paper fill.',
-    "u is the coin's median 4h true range over the last 1000 bars.",
-    'SL1 = 1u (tight stop), SL2 = 2u (hard stop), TP1 = 2u, TP2 = 4u.',
-    'The levels are an overlay. CONTROL and P1-A have no target or stop of their own and each exits at its time stop, about 16 hours after the entry. T80-DYN shows TP1 and TP2 as an overlay and its real stop in place of SL1 and SL2.',
-    'Only CONTROL is repeated on the demo venue, so only its signals get a demo fill line.',
-    'Replies under a signal report each level touched (for T80-DYN only TP1 and TP2) and how the paper trade closed. A record counts the closed signals of its own rule.',
-    'No rule here is validated. This channel is a record, not advice.',
+    'Each SIGNAL is an entry by one of three paper rules on a Binance USDT-M perpetual, named in its RULE line.',
+    `${control.tag}: ${control.description}`,
+    `${p1a.tag}: ${p1a.description}`,
+    `${t80d.tag}: ${t80d.description}`,
+    "T80-DYN in detail: a post-only limit entry at the bar's close or the touch, whichever is the better price, then market when the limit is rejected or has not filled in 15 minutes. Its real stop is 2u from the fill (at least 0.5%, at most 25%) and closes at market. It exits at a 4h close where the reading is back inside its 60th (Long) or 40th (Short) percentile or has crossed 0, within 24 hours, by a limit at the touch that goes to market after 15 minutes.",
+    "Levels: u is the coin's median 4h true range over the last 1000 bars. TP1 2u, TP2 4u, SL1 1u, SL2 2u. The T80-DYN stop is its SL2.",
+    'Each rule holds at most one position per coin. Different rules can hold the same coin, also in opposite directions.',
+    'Entry Price is the paper fill. Only CONTROL is repeated on the demo venue.',
+    "Replies under a signal report the levels touched and the close, with the rule's running record.",
   ].join('\n');
 }
 
@@ -412,8 +429,7 @@ export function formatTestMessage(nowMs: number): string {
   });
 
   return [
-    'TEST, NOT A SIGNAL',
-    `Sent by an operator at ${formatUtc(nowMs)} to check the channel.`,
+    `TEST, not a signal (${formatUtc(nowMs)})`,
     '',
     signalText,
   ].join('\n');

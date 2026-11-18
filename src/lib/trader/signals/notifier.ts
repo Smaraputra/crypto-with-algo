@@ -55,10 +55,10 @@ export function delayedLine(minutes: number): string {
 }
 
 const INSTANCE_ID_PATTERN = /^[A-Za-z0-9-]{8,64}$/;
-/** The legend of the three rules. A channel that got an older legend gets this one too. */
-export const LEGEND_KEY = 'legend:v3';
+/** The legend of the three rules, concise texts. A channel that got an older legend gets this one too. */
+export const LEGEND_KEY = 'legend:v4';
 /** Keys of the legends before it. */
-export const OLDER_LEGEND_KEYS: readonly string[] = ['legend:v1', 'legend:v2'];
+export const OLDER_LEGEND_KEYS: readonly string[] = ['legend:v1', 'legend:v2', 'legend:v3'];
 export { REENTRY_REASON_SUFFIX };
 
 /** The engine closes a position a moment before it writes the exit order. A managed close waits this long after the exit for that row. */

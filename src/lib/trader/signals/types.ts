@@ -1,21 +1,23 @@
 import { DEMO_BOOK } from '@/lib/trader/demo/types';
-import { CONTROL_RULE } from '@/lib/trader/rules';
-import { P1A_RULE, T80D_RULE } from '@/lib/trader/rules-tail';
+import { CONTROL_RULE, type ControlRuleConfig } from '@/lib/trader/rules';
+import { P1A_RULE, T80D_RULE, type TailRuleConfig } from '@/lib/trader/rules-tail';
 import type { TraderBook } from '@/lib/trader/types';
+import { intervalToMs } from '@/lib/intervals';
 
 /**
  * The signal notifier: each position a rule of the paper trader opens becomes one signal message
  * on a private Telegram channel, with four price levels and a few reasons, and is then followed
  * until the paper trade closes. Three rules post to the one channel, each message names its rule.
  *
- * What it is NOT. The four levels are an OVERLAY that is printed and tracked. The paper trade of CONTROL
- * and P1-A has no stop and no target of its own and exits at its time stop, and the demo follower repeats exactly
- * that. Nothing here changes the engine, its rule or its record. No rule is validated: the tracking
- * is a descriptive forward record, it tests nothing and adds no trial to the research ledger.
+ * The paper trade of CONTROL and P1-A has no stop and no target of its own and exits at its time stop,
+ * and the demo follower repeats exactly that. Nothing here changes the engine, its rule or its record.
+ * No rule is validated: the tracking is a descriptive forward record, it tests nothing and adds no
+ * trial to the research ledger. The messages carry no disclaimer (owner, 2026-11-18): each signal
+ * names its rule and describes it in one DESCRIPTION line.
  *
  * Engine version 3 adds a third source, the managed book t80d (tag T80-DYN). Unlike the other two it has
  * a REAL protective stop and limit fills, and its message says so: its SL1 and SL2 are not printed
- * (the real stop replaces them) and its TP1 and TP2 stay an overlay.
+ * (the real stop replaces them).
  *
  * Owner decisions of 2026-11-16: a private channel, the control rule as the source, SL1 a tight stop
  * and SL2 the hard stop, every signal tracked, the levels sized from the existing rule (SL2 two
@@ -23,17 +25,29 @@ import type { TraderBook } from '@/lib/trader/types';
  * P1-A as a second source, on the same channel, tagged.
  */
 
-/** The one status line every signal message of the control rule ends with. */
-export const SIGNAL_STATUS_LINE =
-  'Status: unvalidated paper rule. v8 measured: no edge. TP and SL exits on it raised the win rate, not the result.';
+function barHours(interval: string): number {
+  return intervalToMs(interval) / 3_600_000;
+}
 
-/** The status line of the trend rule P1-A. */
-export const SIGNAL_STATUS_LINE_P1A =
-  "Status: P1-A failed its pre-registered test. It runs by the owner's override as a forward record and validates nothing.";
+/** 'v8 score of the closed 4h bar above +28 (Long) or below -28 (Short). Market entry, exit after 16h. TP and SL are not traded.' */
+export function describeControlRule(rule: ControlRuleConfig): string {
+  const hold = rule.holdBars * barHours(rule.interval);
+  return `v8 score of the closed ${rule.interval} bar above +${rule.threshold} (Long) or below -${rule.threshold} (Short). Market entry, exit after ${hold}h. TP and SL are not traded.`;
+}
 
-/** The status line of the managed trend rule T80-DYN. */
-export const SIGNAL_STATUS_LINE_T80D =
-  "Status: unvalidated paper rule on a new signal. It runs by the owner's override as a paired forward record and validates nothing.";
+/** The trend rules. A managed rule (limit entry, real stop, information exit) says so. */
+export function describeTailRule(rule: TailRuleConfig): string {
+  const top = Math.round((1 - rule.upperQ) * 100);
+  const bottom = Math.round(rule.lowerQ * 100);
+  const days = Math.round((rule.lookbackBars * barHours(rule.interval)) / 24);
+  const signal = `v8 trend reading of the closed ${rule.interval} bar in the coin's top ${top}% of the last ${days} days and above 0 (Long), or bottom ${bottom}% and below 0 (Short).`;
+  if (rule.managed) {
+    const limit = (rule.managed.maxHoldBars ?? rule.holdBars) * barHours(rule.interval);
+    return `${signal} Limit entry, real stop, exits when the trend fades or after ${limit}h. TP is not traded.`;
+  }
+  const hold = rule.holdBars * barHours(rule.interval);
+  return `${signal} Market entry, exit after ${hold}h. TP and SL are not traded.`;
+}
 
 /** One rule whose entries become signals. */
 export interface SignalRule {
@@ -42,8 +56,8 @@ export interface SignalRule {
   ruleId: string;
   /** The name in the RULE line of every message and in the record line. */
   tag: string;
-  /** The last line of every signal message of this rule. */
-  statusLine: string;
+  /** The DESCRIPTION line of every signal message of this rule, built from the rule's own constants. */
+  description: string;
   /** What the reason lines explain: the v8 composite, or the trend reading alone. */
   reasonFocus: 'composite' | 'trend';
   /** True when the demo follower repeats this book's orders on the demo venue. */
@@ -58,7 +72,7 @@ export const SIGNAL_RULES: readonly SignalRule[] = [
     book: CONTROL_RULE.book,
     ruleId: CONTROL_RULE.ruleId,
     tag: 'CONTROL',
-    statusLine: SIGNAL_STATUS_LINE,
+    description: describeControlRule(CONTROL_RULE),
     reasonFocus: 'composite',
     mirrored: CONTROL_RULE.book === DEMO_BOOK,
     managed: false,
@@ -67,7 +81,7 @@ export const SIGNAL_RULES: readonly SignalRule[] = [
     book: P1A_RULE.book,
     ruleId: P1A_RULE.ruleId,
     tag: 'P1-A',
-    statusLine: SIGNAL_STATUS_LINE_P1A,
+    description: describeTailRule(P1A_RULE),
     reasonFocus: 'trend',
     mirrored: P1A_RULE.book === DEMO_BOOK,
     managed: false,
@@ -76,7 +90,7 @@ export const SIGNAL_RULES: readonly SignalRule[] = [
     book: T80D_RULE.book,
     ruleId: T80D_RULE.ruleId,
     tag: 'T80-DYN',
-    statusLine: SIGNAL_STATUS_LINE_T80D,
+    description: describeTailRule(T80D_RULE),
     reasonFocus: 'trend',
     mirrored: T80D_RULE.book === DEMO_BOOK,
     managed: true,
@@ -96,7 +110,7 @@ export function signalRuleOf(signal: { book: string; ruleId: string }): SignalRu
     book: signal.book as TraderBook,
     ruleId: signal.ruleId,
     tag: signal.ruleId,
-    statusLine: 'Status: unvalidated paper rule.',
+    description: `Paper rule ${signal.ruleId}.`,
     reasonFocus: 'composite',
     mirrored: false,
     managed: false,
@@ -258,7 +272,7 @@ export const SIGNAL_POST_FINAL_STATUSES: readonly SignalPostStatus[] = ['sent', 
 
 /** The outbox: one row per message. Unique by postKey, and the row is the claim to send. */
 export interface TraderSignalPostRecord {
-  /** '<positionId>:signal', '<positionId>:demo_entry', '<positionId>:touch:<n>', '<positionId>:close', 'legend:v3', 'test:<ms>'. */
+  /** '<positionId>:signal', '<positionId>:demo_entry', '<positionId>:touch:<n>', '<positionId>:close', 'legend:v4', 'test:<ms>'. */
   postKey: string;
   positionId: string | null;
   kind: SignalPostKind;
