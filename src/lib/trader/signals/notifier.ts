@@ -34,6 +34,7 @@ import {
   formatTouchMessage,
 } from './format';
 import { isTelegramRefusal } from './telegram';
+import { REENTRY_REASON_SUFFIX } from '@/lib/trader/rules';
 
 export const SIGNAL_BAR_INTERVAL = '4h';
 export const SIGNAL_BAR_MS = 14_400_000;
@@ -58,13 +59,15 @@ const INSTANCE_ID_PATTERN = /^[A-Za-z0-9-]{8,64}$/;
 export const LEGEND_KEY = 'legend:v3';
 /** Keys of the legends before it. */
 export const OLDER_LEGEND_KEYS: readonly string[] = ['legend:v1', 'legend:v2'];
-/** The ending of the reason of a managed book's market entry after its earlier position closed (engine.ts). */
-export const REENTRY_REASON_SUFFIX = '; market after the earlier position closed';
+export { REENTRY_REASON_SUFFIX };
 
-/** How a managed book's entry order filled. No order read: a plain market entry. */
+/** The engine closes a position a moment before it writes the exit order. A managed close waits this long after the exit for that row. */
+export const EXIT_ORDER_WAIT_MS = 60_000;
+
+/** How a managed book's entry order filled. No order found: unknown. */
 export function entryKindOf(order: TraderOrderRecord | null): SignalEntryKind {
   if (order === null) {
-    return 'market';
+    return 'unknown';
   }
   if (order.type === 'limit') {
     return 'limit';
@@ -589,6 +592,9 @@ export class SignalNotifier {
               role: 'exit',
             })
           : null;
+        if (rule.managed && exitOrder === null && now - exit.exitT < EXIT_ORDER_WAIT_MS) {
+          continue;
+        }
         const closedRec: SignalClose = {
           exitT: exit.exitT,
           exitPrice: exit.exitPrice,

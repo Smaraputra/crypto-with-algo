@@ -163,7 +163,7 @@ function assertClose(closed: unknown): SignalClose {
   return closed as SignalClose;
 }
 
-const ENTRY_KINDS: readonly SignalEntryKind[] = ['limit', 'fallback', 'reentry', 'market'];
+const ENTRY_KINDS: readonly SignalEntryKind[] = ['limit', 'fallback', 'reentry', 'market', 'unknown'];
 
 /** A row's `managed` field: null, or the stop price (null or above 0) and a known entry kind. Else a RangeError. */
 function assertManaged(managed: unknown): SignalManaged | null {

@@ -29,6 +29,7 @@ import { TelegramApiError, TelegramUnknownOutcomeError } from './telegram';
 import {
   BARS_BACKOFF_MS,
   ENTRY_ORDER_WAIT_MS,
+  EXIT_ORDER_WAIT_MS,
   CREDENTIALS_RETRY_MS,
   LEGEND_KEY,
   LEVELS_RETRY_EVERY_MS,
@@ -98,10 +99,18 @@ class FakeNotifierStore implements NotifierStore {
   }): Promise<TraderOrderRecord | null> {
     this.calls.push({ method: 'findPaperOrder', args: q });
     this.checkThrow('findPaperOrder');
-    // As the real store: only the orders of the book that was asked for are looked at.
-    const o = this.paperOrders.find(
-      (ord) => ord.book === q.book && ord.positionId === q.positionId && ord.symbol === q.symbol && ord.role === q.role
-    );
+    // As the real store: only the FILLED orders of the book that was asked for, newest first.
+    const o = this.paperOrders
+      .map((ord, i) => ({ ord, i }))
+      .filter(
+        ({ ord }) =>
+          ord.status === 'filled' &&
+          ord.book === q.book &&
+          ord.positionId === q.positionId &&
+          ord.symbol === q.symbol &&
+          ord.role === q.role
+      )
+      .sort((a, b) => b.ord.createdAt - a.ord.createdAt || b.i - a.i)[0]?.ord;
     return o ? { ...o } : null;
   }
 
@@ -3365,7 +3374,7 @@ describe('SignalNotifier', () => {
   };
 
   it('71. A t80d position becomes a managed row: the stop comes from the position and the entry kind from the entry order (limit, fallback, re-entry, plain market, no order). A control position gets managed: null.', async () => {
-    const cases: Array<{ kind: string; order: Partial<TraderOrderRecord> | null }> = [
+    const cases: Array<{ kind: string; order: Partial<TraderOrderRecord> | null; expiredFirst?: boolean }> = [
       { kind: 'limit', order: { type: 'limit' } },
       { kind: 'fallback', order: { type: 'market', limitPrice: null, replacesOrderId: 'ord-limit-rested' } },
       {
@@ -3373,11 +3382,28 @@ describe('SignalNotifier', () => {
         order: { type: 'market', limitPrice: null, reason: 'v8 trend reading above its 80th percentile; market after the earlier position closed' },
       },
       { kind: 'market', order: { type: 'market', limitPrice: null } },
-      { kind: 'market', order: null },
+      { kind: 'unknown', order: null },
+      // A limit that expired unfilled is not the entry order: the filled market order that replaced it is.
+      {
+        kind: 'fallback',
+        order: { type: 'market', limitPrice: null, replacesOrderId: 'ord-entry-t80d-expired', createdAt: T + 900_000 },
+        expiredFirst: true,
+      },
     ];
     for (const c of cases) {
       const h = createTestHarness();
       seedT80d(h, { order: c.order });
+      if (c.expiredFirst) {
+        h.store.paperOrders.unshift({
+          ...h.store.paperOrders[0],
+          orderId: 'ord-entry-t80d-expired',
+          type: 'limit',
+          limitPrice: 0.9712,
+          replacesOrderId: null,
+          status: 'expired',
+          createdAt: T,
+        });
+      }
       // Without an entry order the engine may still be writing it: wait out the grace time.
       await h.notifier.tick(c.order === null ? T + ENTRY_ORDER_WAIT_MS + 1_000 : T + 10_000);
       const row = h.store.signals.get('pos-t80d')!;
@@ -3397,6 +3423,7 @@ describe('SignalNotifier', () => {
           fallback: 'Entry Price: 0.9712 (market after the limit did not fill)',
           reentry: 'Entry Price: 0.9712 (market after the earlier position closed)',
           market: 'Entry Price: 0.9712',
+          unknown: 'Entry Price: 0.9712',
         }[c.kind]
       );
       expect(h.reasonCalls.map((r) => r.focus)).toEqual(['trend']);
@@ -3458,6 +3485,12 @@ describe('SignalNotifier', () => {
         });
       }
       await h.notifier.tick(exitT + 10_000);
+      if (c.exit === null) {
+        // No exit order yet: the close waits for it, EXIT_ORDER_WAIT_MS after the exit at most.
+        expect(h.store.signals.get('pos-t80d')!.closed).toBeNull();
+        expect(h.store.posts.has('pos-t80d:close')).toBe(false);
+        await h.notifier.tick(exitT + EXIT_ORDER_WAIT_MS + 10_000);
+      }
 
       const row = h.store.signals.get('pos-t80d')!;
       expect(row.finished).toBe(true);
@@ -3472,6 +3505,31 @@ describe('SignalNotifier', () => {
       expect(h.store.calls.filter((call) => call.method === 'getDemoOrder')).toEqual([]);
       expect(h.store.calls.filter((call) => call.method === 'listClosedSignals').map((call) => call.args)).toEqual([{ book: 't80d' }]);
     }
+
+    // The exit order written a moment after the position closed is still read: the first pass waits, the next stores its kind.
+    const late = createTestHarness();
+    seedT80d(late);
+    await late.notifier.tick(T + 10_000);
+    late.store.paperPositions = [
+      { ...late.store.paperPositions[0], status: 'closed', exitT, exitPrice: 0.9788, exitReason: 'information exit', realisedPnl: 0.05 },
+    ];
+    await late.notifier.tick(exitT + 1_000);
+    expect(late.store.signals.get('pos-t80d')!.closed).toBeNull();
+    late.store.paperOrders.push({
+      ...late.baseOrder,
+      orderId: 'ord-exit-t80d',
+      book: 't80d',
+      ruleId: 't80d-trend-tail-managed-perp-4h',
+      positionId: 'pos-t80d',
+      side: 'sell',
+      type: 'limit',
+      limitPrice: 0.9788,
+      role: 'exit',
+      signalBarT: null,
+      reason: 'information exit',
+    });
+    await late.notifier.tick(exitT + 11_000);
+    expect(late.store.signals.get('pos-t80d')!.closed?.exitKind).toBe('limit');
 
     // The control close keeps its text and stores no exit kind, whatever its exit order was.
     const control = createTestHarness();

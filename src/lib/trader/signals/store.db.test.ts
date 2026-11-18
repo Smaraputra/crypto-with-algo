@@ -250,6 +250,8 @@ describe('trader signals store db integration', () => {
     expect((await getSignal('pos-managed-1'))?.managed).toEqual(managed);
     await insertSignal(signal({ positionId: 'pos-managed-2', book: 't80d', managed: { stopPrice: null, entryKind: 'limit' } }));
     expect((await getSignal('pos-managed-2'))?.managed).toEqual({ stopPrice: null, entryKind: 'limit' });
+    await insertSignal(signal({ positionId: 'pos-managed-3', book: 't80d', managed: { stopPrice: 1.5, entryKind: 'unknown' } }));
+    expect((await getSignal('pos-managed-3'))?.managed).toEqual({ stopPrice: 1.5, entryKind: 'unknown' });
     await insertSignal(signal({ positionId: 'pos-plain-1' }));
     expect((await getSignal('pos-plain-1'))?.managed).toBeNull();
 

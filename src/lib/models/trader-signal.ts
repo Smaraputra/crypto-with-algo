@@ -66,7 +66,7 @@ const signalCloseSchema = new Schema<SignalClose>(
 const signalManagedSchema = new Schema<SignalManaged>(
   {
     stopPrice: { type: Number, default: null },
-    entryKind: { type: String, required: true, enum: ['limit', 'fallback', 'reentry', 'market'] },
+    entryKind: { type: String, required: true, enum: ['limit', 'fallback', 'reentry', 'market', 'unknown'] },
   },
   { _id: false }
 );

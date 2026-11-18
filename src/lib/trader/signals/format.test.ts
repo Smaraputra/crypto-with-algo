@@ -1,8 +1,10 @@
 import { describe, it, expect } from 'vitest';
 import { CONTROL_RULE } from '@/lib/trader/rules';
-import { P1A_RULE, T80D_RULE } from '@/lib/trader/rules-tail';
+import { P1A_RULE, T80_RULE, T80D_RULE } from '@/lib/trader/rules-tail';
+import { computeStopUnit } from '@/lib/trader/stop-unit';
+import type { OHLCV } from '@/types/market';
 import { DEMO_BOOK } from '@/lib/trader/demo/types';
-import type { SignalLevels, SignalReasons, TraderSignalRecord } from './types';
+import type { SignalLevelKey, SignalLevels, SignalReasons, TraderSignalRecord } from './types';
 import {
   SIGNAL_RULES,
   SIGNAL_STATUS_LINE,
@@ -615,7 +617,7 @@ describe('format', () => {
       'CONTROL: the v8 score of the closed 4h bar was above +28 (Long) or below -28 (Short).\n' +
       "P1-A: the v8 trend reading of the closed 4h bar was above the coin's own 90th percentile of the last 180 days and above 0 (Long), or below its 10th percentile and below 0 (Short).\n" +
       "P1-A failed its pre-registered test: +2.2 bps of equity a day on history, t 0.70, not distinguishable from zero, and negative once hedged. It runs by the owner's override. CONTROL lost in every view of the same test.\n" +
-      "T80-DYN: the v8 trend reading of the closed 4h bar was above the coin's own 80th percentile of the last 180 days and above 0 (Long), or below its 20th and below 0 (Short). It enters by a limit at the bar's close and goes to market when that has not filled in 15 minutes. Its stop is real, 2u from the fill, and closes at market. It exits at the first 4h close where the reading is back inside its 60th (Long) or 40th (Short) percentile or has crossed 0, and after about 24 hours at the latest, by a limit at the touch that goes to market after 15 minutes. It has no test behind it and validates nothing.\n" +
+      "T80-DYN: the v8 trend reading of the closed 4h bar was above the coin's own 80th percentile of the last 180 days and above 0 (Long), or below its 20th and below 0 (Short). It loosens the cutoffs of P1-A, has no test behind it and validates nothing. It enters by a post-only limit at the bar's close or the touch, whichever is the better price, and goes to market when the limit is rejected or has not filled in 15 minutes. Its stop is real, 2u from the fill (at least 0.5%, at most 25%), and closes at market. It exits at a 4h close where the reading is back inside its 60th (Long) or 40th (Short) percentile or has crossed 0, and after about 24 hours at the latest, by a limit at the touch that goes to market after 15 minutes. A twin trades the same signal with market orders, no stop and a 16 hour exit in its own book and does not post.\n" +
       'Each rule holds one position per coin at most, in its own paper book. Several rules can hold the same coin, also in opposite directions.\n' +
       'Entry Price is the paper fill.\n' +
       "u is the coin's median 4h true range over the last 1000 bars.\n" +
@@ -837,7 +839,7 @@ describe('format', () => {
         'Reason\n' +
         '- v8 trend on perp 4h bars 71.20 above its 180-day 80th percentile 58.10\n' +
         '- Price above SMA50 & SMA200, golden cross\n\n' +
-        'Exit: the first 4h close with the trend reading below its 60th percentile or at or below 0\n' +
+        'Exit: at a 4h close with the trend reading below its 60th percentile or at or below 0\n' +
         'Time limit: 2026-11-18 16:00 UTC (the exit starts here at the latest)\n' +
         "Status: unvalidated paper rule on a new signal. It runs by the owner's override as a paired forward record and validates nothing."
     );
@@ -866,7 +868,7 @@ describe('format', () => {
       'TP2: 0.9324 (+4.00%) (overlay)',
     ]);
     expect(fallback).toContain(
-      '\nExit: the first 4h close with the trend reading above its 40th percentile or at or above 0\nTime limit: 2026-11-18 16:00 UTC (the exit starts here at the latest)\n'
+      '\nExit: at a 4h close with the trend reading above its 40th percentile or at or above 0\nTime limit: 2026-11-18 16:00 UTC (the exit starts here at the latest)\n'
     );
 
     const entryLine = (text: string) => text.split('\n').find((l) => l.startsWith('Entry Price'));
@@ -913,7 +915,7 @@ describe('format', () => {
       formatSignalMessage({ signal: managedSignal({ timeStopAt: null }), rule: T80D, lateMinutes: 0, maxChars: 4096 })
     );
     expect(noTimeStop).toContain(
-      '\nExit: the first 4h close with the trend reading below its 60th percentile or at or below 0\nTime limit: not set\n'
+      '\nExit: at a 4h close with the trend reading below its 60th percentile or at or below 0\nTime limit: not set\n'
     );
 
     // A cut message keeps the real stop, the exit rule and the rule's own status line.
@@ -1001,6 +1003,19 @@ describe('format', () => {
       })
     );
     expect(noTarget).toContain('Levels touched: none');
+
+    // A target touched in the same minute as an overlay stop: a managed close lists the target without '(order unknown)', P1-A keeps it.
+    const sameMinute = Date.UTC(2026, 10, 17, 19, 14);
+    const ambiguousSignal = {
+      ...closeSignal('limit'),
+      touches: { tp1T: sameMinute, tp2T: null, sl1T: sameMinute, sl2T: null, ambiguous: ['tp1', 'sl1'] as SignalLevelKey[] },
+    };
+    expect(recordOutput(formatCloseMessage({ signal: ambiguousSignal, rule: T80D, record })).split('\n')[4]).toBe(
+      'Levels touched: TP1 19:14'
+    );
+    expect(recordOutput(formatCloseMessage({ signal: ambiguousSignal, rule: P1A, record })).split('\n')[4]).toBe(
+      'Levels touched: SL1 19:14 (order unknown), TP1 19:14 (order unknown)'
+    );
     expect(noTarget).toContain('Record (T80-DYN): 0 closed. Mean paper result n/a before costs.');
 
     // A rule that is not managed prints no exit kind and lists every touched level, as before.
@@ -1010,6 +1025,22 @@ describe('format', () => {
     expect(p1a[5]).toBe(
       'Record (P1-A): 3 closed. First touch TP1 2, SL1 1, neither 0. Touched TP1 2, TP2 0, SL1 1, SL2 0. Mean paper result +0.21% before costs.'
     );
+  });
+
+  it('35. The T80-DYN texts state the values of T80D_RULE, its static twin and the stop unit. A change of any of them must change the texts: 80th and 20th, 15 minutes, 2u, 60th and 40th, 24 hours, 0.5% and 25%, 16 hours.', () => {
+    expect(T80D_RULE).toMatchObject({ book: 't80d', interval: '4h', reading: 'trend', lookbackBars: 1080, upperQ: 0.8, lowerQ: 0.2 });
+    // 1,080 bars of 4h are the 180 days the texts name. maxHoldBars 6 of 4h is the 24 hours.
+    expect(T80D_RULE.lookbackBars * 4).toBe(180 * 24);
+    expect(T80D_RULE.managed).toEqual({ restMs: 900_000, stopUnits: 2, exitShift: 0.2, maxHoldBars: 6 });
+    expect(T80_RULE).toMatchObject({ book: 't80', interval: '4h', reading: 'trend', lookbackBars: 1080, upperQ: 0.8, lowerQ: 0.2, holdBars: 4 });
+    expect(T80_RULE.managed).toBeUndefined();
+
+    const H = 14_400_000;
+    const bar = (i: number, high: number, low: number, close: number): OHLCV => ({ timestamp: i * H, open: close, high, low, close, volume: 1 });
+    const flat = Array.from({ length: 10 }, (_, i) => bar(i, 100, 100, 100));
+    expect(computeStopUnit(flat, 9 * H)!.pct).toBeCloseTo(0.005, 12);
+    const wild = Array.from({ length: 10 }, (_, i) => (i % 2 === 1 ? bar(i, 300, 100, 300) : bar(i, 100, 30, 30)));
+    expect(computeStopUnit(wild, 9 * H)!.pct).toBe(0.25);
   });
 
   it('28. No function\'s output contains an em dash, an en dash or an emoji (assert over every output of this test file), and none is longer than 4096 characters.', () => {

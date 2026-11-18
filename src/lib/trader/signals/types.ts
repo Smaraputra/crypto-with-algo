@@ -177,7 +177,7 @@ export const EMPTY_SIGNAL_TOUCHES: SignalTouches = {
 };
 
 /** How the entry of a managed signal filled: a limit fill, a market order after the limit rested, a market re-entry, or a plain market order. */
-export type SignalEntryKind = 'limit' | 'fallback' | 'reentry' | 'market';
+export type SignalEntryKind = 'limit' | 'fallback' | 'reentry' | 'market' | 'unknown';
 
 /** What a managed book adds to a signal: its real stop and how the entry filled. */
 export interface SignalManaged {

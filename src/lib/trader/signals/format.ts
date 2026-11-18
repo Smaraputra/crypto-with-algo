@@ -143,8 +143,8 @@ export function formatSignalMessage(input: {
     if (managed) {
       parts.push(
         signal.side === 'long'
-          ? 'Exit: the first 4h close with the trend reading below its 60th percentile or at or below 0'
-          : 'Exit: the first 4h close with the trend reading above its 40th percentile or at or above 0'
+          ? 'Exit: at a 4h close with the trend reading below its 60th percentile or at or below 0'
+          : 'Exit: at a 4h close with the trend reading above its 40th percentile or at or above 0'
       );
       parts.push(
         signal.timeStopAt !== null
@@ -325,7 +325,8 @@ export function formatCloseMessage(input: {
     });
 
     const formattedTouched = touchedList.map((item) => {
-      const isAmbiguous = t.ambiguous.includes(item.key);
+      // A managed book lists only its targets, so the order against an overlay stop means nothing there.
+      const isAmbiguous = !rule.managed && t.ambiguous.includes(item.key);
       const unknownSuffix = isAmbiguous ? ' (order unknown)' : '';
       return `${item.label} ${formatUtcTime(item.time)}${unknownSuffix}`;
     });
@@ -354,7 +355,7 @@ export function formatLegendMessage(): string {
     'CONTROL: the v8 score of the closed 4h bar was above +28 (Long) or below -28 (Short).',
     "P1-A: the v8 trend reading of the closed 4h bar was above the coin's own 90th percentile of the last 180 days and above 0 (Long), or below its 10th percentile and below 0 (Short).",
     "P1-A failed its pre-registered test: +2.2 bps of equity a day on history, t 0.70, not distinguishable from zero, and negative once hedged. It runs by the owner's override. CONTROL lost in every view of the same test.",
-    "T80-DYN: the v8 trend reading of the closed 4h bar was above the coin's own 80th percentile of the last 180 days and above 0 (Long), or below its 20th and below 0 (Short). It enters by a limit at the bar's close and goes to market when that has not filled in 15 minutes. Its stop is real, 2u from the fill, and closes at market. It exits at the first 4h close where the reading is back inside its 60th (Long) or 40th (Short) percentile or has crossed 0, and after about 24 hours at the latest, by a limit at the touch that goes to market after 15 minutes. It has no test behind it and validates nothing.",
+    "T80-DYN: the v8 trend reading of the closed 4h bar was above the coin's own 80th percentile of the last 180 days and above 0 (Long), or below its 20th and below 0 (Short). It loosens the cutoffs of P1-A, has no test behind it and validates nothing. It enters by a post-only limit at the bar's close or the touch, whichever is the better price, and goes to market when the limit is rejected or has not filled in 15 minutes. Its stop is real, 2u from the fill (at least 0.5%, at most 25%), and closes at market. It exits at a 4h close where the reading is back inside its 60th (Long) or 40th (Short) percentile or has crossed 0, and after about 24 hours at the latest, by a limit at the touch that goes to market after 15 minutes. A twin trades the same signal with market orders, no stop and a 16 hour exit in its own book and does not post.",
     'Each rule holds one position per coin at most, in its own paper book. Several rules can hold the same coin, also in opposite directions.',
     'Entry Price is the paper fill.',
     "u is the coin's median 4h true range over the last 1000 bars.",
