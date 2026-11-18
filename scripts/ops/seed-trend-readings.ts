@@ -18,8 +18,12 @@
  * Exit codes: 0 good, 1 a coin failed or a stored value differs from the computed one, 2 usage,
  * 3 nothing differs but a coin is not ready (too few readings for the rule, no stored score row to
  * be checked against, or readings left unwritten). A SuperTrend direction is one of two values, so
- * the kind supertrend needs SEED_MIN_DIRECTION_ROWS stored score rows that carry a direction, and
- * rows from before the direction was stored are no evidence for it.
+ * the kind supertrend needs SEED_MIN_DIRECTION_ROWS stored score rows with the direction field, and
+ * rows from before the field existed are no evidence for it (a row that has the field and holds
+ * null is evidence, and differs from any computed direction). Because equal directions say little
+ * about the window they were computed on, the kind supertrend also compares the TREND of the same
+ * scoring pass with the trend of every stored score row: a seed that scored another window differs
+ * there.
  */
 
 import mongoose from 'mongoose';
@@ -171,7 +175,7 @@ export interface ScoreRowLite {
   engineVersion: number;
   components: ReadonlyArray<{ category: string; score: number }>;
   candles: number;
-  /** The row's SuperTrend direction. Null or absent on rows written before it was stored. */
+  /** The row's SuperTrend direction. Undefined: the row was written before the field existed. Null: the row has the field and holds no direction. */
   supertrendDir?: number | null;
 }
 
@@ -252,8 +256,12 @@ export interface SymbolSeedReport {
       engineVersion: number;
       stored: number | null;
       computed: number | null;
+      /** Set to 'trend' when the difference is in the window check of the kind supertrend, not in the kind itself. */
+      reading?: ReadingKind;
     }>;
     candlesNotWindow: Array<{ barT: number; engineVersion: number; candles: number }>;
+    /** The kind supertrend only: stored score rows whose trend was compared with the trend of the same pass (the window check). */
+    trendRows?: number;
   };
   /** Write mode only. */
   written?: { inserted: number; existed: number };
@@ -285,6 +293,7 @@ export interface SeedReport {
   /** True when the venue answered HTTP 418 or 429 and the run stopped asking it. */
   rateLimited: boolean;
   symbols: SymbolSeedReport[];
+  /** Sums over the entries. An entry is a coin and a kind, so with several kinds coinsFailed and coinsNotReady count coin and kind pairs. */
   totals: {
     longSignals: number;
     shortSignals: number;
@@ -390,8 +399,12 @@ export async function runSeed(
       shared.oldestBarT = merged.length > 0 ? merged[0].timestamp : null;
 
       // 2. Compute: each bar is scored once, and every kind is read from that one score.
+      // The kind supertrend is checked through the trend of the same pass too, so the trend is
+      // computed with it also when it was not asked for (it is then compared, never written).
+      const passKinds: readonly ReadingKind[] =
+        kinds.includes('supertrend') && !kinds.includes('trend') ? [...kinds, 'trend'] : kinds;
       const seriesByKind: Partial<Record<ReadingKind, TrendReading[]>> = deps.kindReadings
-        ? deps.kindReadings(merged, fromBarT, lastBarT, symbol, kinds)
+        ? deps.kindReadings(merged, fromBarT, lastBarT, symbol, passKinds)
         : { trend: deps.readings(merged, fromBarT, lastBarT, symbol) };
 
       // The stored score rows, read once and BEFORE anything is written: a reading is written once,
@@ -437,11 +450,12 @@ export async function runSeed(
         const scoreDifferent: NonNullable<SymbolSeedReport['scoreRows']>['different'] = [];
         const candlesNotWindow: NonNullable<SymbolSeedReport['scoreRows']>['candlesNotWindow'] = [];
         for (const row of scoreRowsList) {
-          const storedVal = kind === 'trend' ? trendOfComponents(row.components) : readingOf(kind, row);
-          if (kind === 'supertrend' && storedVal === null) {
-            // A row from before the direction was stored says nothing about it.
+          if (kind === 'supertrend' && row.supertrendDir === undefined) {
+            // A row from before the direction was stored says nothing about it. (A row that has the
+            // field and holds null is evidence: it differs from any computed direction.)
             continue;
           }
+          const storedVal = kind === 'trend' ? trendOfComponents(row.components) : readingOf(kind, row);
           evidenceRows++;
           const compVal = computedByBarT.get(row.barT) ?? null;
           if (storedVal !== null && compVal !== null) {
@@ -461,13 +475,44 @@ export async function runSeed(
             candlesNotWindow.push({ barT: row.barT, engineVersion: row.engineVersion, candles: row.candles });
           }
         }
-        const scoreRows = {
+        const scoreRows: NonNullable<SymbolSeedReport['scoreRows']> = {
           rows: evidenceRows,
           equal: scoreEqual,
           maxAbsDiff: scoreMaxAbsDiff,
           different: scoreDifferent,
           candlesNotWindow,
         };
+        if (kind === 'supertrend') {
+          // The window check: the trend of this pass against the trend of EVERY stored score row,
+          // with or without a direction. Equal directions cannot show that the right window was
+          // scored, an equal trend can.
+          const trendSeries = seriesByKind.trend;
+          if (!Array.isArray(trendSeries)) {
+            throw new Error('no computed trend readings to check the window of the kind supertrend');
+          }
+          const trendByBarT = new Map<number, number | null>();
+          for (const r of trendSeries) {
+            trendByBarT.set(r.barT, r.ok ? r.value : null);
+          }
+          for (const row of scoreRowsList) {
+            const storedTrend = trendOfComponents(row.components);
+            const computedTrend = trendByBarT.get(row.barT) ?? null;
+            if (
+              storedTrend === null ||
+              computedTrend === null ||
+              Math.abs(storedTrend - computedTrend) > SEED_TOLERANCE
+            ) {
+              scoreDifferent.push({
+                barT: row.barT,
+                engineVersion: row.engineVersion,
+                stored: storedTrend,
+                computed: computedTrend,
+                reading: 'trend',
+              });
+            }
+          }
+          scoreRows.trendRows = scoreRowsList.length;
+        }
         partial.scoreRows = scoreRows;
         const minEvidence = kind === 'supertrend' ? SEED_MIN_DIRECTION_ROWS : 1;
         const tooLittleEvidence = scoreRows.rows < minEvidence;
@@ -673,7 +718,9 @@ export function productionSeedDeps(): SeedDeps {
         engineVersion: d.engineVersion,
         components: d.components.map((c) => ({ category: c.category, score: c.score })),
         candles: d.inputs.candles,
-        supertrendDir: d.supertrendDir ?? null,
+        // Undefined when the document has no such field (lean() applies no default): a row from
+        // before the direction was stored. Null stays null.
+        supertrendDir: d.supertrendDir,
       }));
     },
     now: () => Date.now(),

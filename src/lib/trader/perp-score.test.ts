@@ -244,7 +244,7 @@ describe('scorePerpBars unit tests', () => {
       const [outcome] = await scorePerpBars({ symbols: ['BTCUSDT'], barT: BASE_BART, now: BASE_LTF_CLOSE + 60_000 }, deps);
       expect(outcome.status).toBe('scored');
       if (outcome.status !== 'scored') continue;
-      const expected = computeSuperTrend(candles4h).current.direction === 'up' ? 1 : -1;
+      const expected = computeSuperTrend(candles4h, 10, 3).current.direction === 'up' ? 1 : -1;
       expect(outcome.supertrendDir).toBe(expected);
       seen.add(expected);
     }

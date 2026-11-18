@@ -16,8 +16,7 @@ import { PERP_SCORE_INTERVAL, PERP_SCORE_STYLE } from './perp-score';
 import { getStyleConfig } from '@/lib/indicators/style-configs';
 import { intervalToMs } from '@/lib/intervals';
 import { DEFAULT_TEMPLATE_WEIGHTS } from '@/lib/models/signal-template';
-import { computeSuperTrend } from '@/lib/indicators/supertrend';
-import { readingOf, supertrendDirOf } from './reading-kinds';
+import { readingOf, supertrendVoteOf } from './reading-kinds';
 import type { ReadingKind } from './types';
 
 export const TREND_READING_MISSES = [
@@ -40,7 +39,7 @@ export type ReadingRowResult =
       barT: number;
       /** Category and score of every component the scorer returned. Only the four price categories are the engine's. */
       components: Array<{ category: string; score: number }>;
-      /** SuperTrend direction (10, 3) of the window: +1 up, -1 down, null when it could not be computed. */
+      /** SuperTrend direction (10, 3) of the window, read from the trend category's own SuperTrend vote: +1 up, -1 down, null when the score holds no such vote. */
       supertrendDir: 1 | -1 | null;
       candles: number;
     }
@@ -48,8 +47,6 @@ export type ReadingRowResult =
 
 export interface ReadingRowDeps {
   scoreBar: (input: ScoreBarInput) => CompositeSignal;
-  /** The SuperTrend of the window. Default: computeSuperTrend, the call scoreBar itself makes. */
-  superTrend?: (candles: OHLCV[]) => { current: { direction: unknown } };
 }
 
 /** The most grid steps trendReadingSeries computes in one call. */
@@ -180,21 +177,23 @@ export function readingRowAt(
     };
   }
 
-  const components =
-    signal && Array.isArray(signal.components)
-      ? signal.components
-          .filter((c) => c !== null && typeof c === 'object')
-          .map((c) => ({ category: c.category, score: c.score }))
-      : [];
-
-  // The direction of the same window by the same call scoreBar makes. It cannot fail where the
-  // scoring succeeded, and if it ever does the bar has no direction, not a wrong one.
-  let supertrendDir: 1 | -1 | null = null;
-  try {
-    supertrendDir = supertrendDirOf((deps?.superTrend ?? computeSuperTrend)(window).current.direction);
-  } catch {
-    supertrendDir = null;
+  // Category and score of every component. An entry that is not an object, or cannot be read, is
+  // left out: a scorer's odd answer gives no reading, never a throw.
+  const components: Array<{ category: string; score: number }> = [];
+  if (signal && Array.isArray(signal.components)) {
+    for (const c of signal.components) {
+      try {
+        if (c !== null && typeof c === 'object') {
+          components.push({ category: c.category, score: c.score });
+        }
+      } catch {
+        // an entry that cannot be read is no component
+      }
+    }
   }
+
+  // The direction is the SuperTrend vote of this very score, so it is the direction of this window.
+  const supertrendDir = supertrendVoteOf(signal ? signal.components : null);
 
   return {
     ok: true,

@@ -12,6 +12,7 @@ import {
 import { PRICE4_CATEGORIES, price4OfComponents, readingOf } from './reading-kinds';
 import { READING_KINDS } from './types';
 import { scoreBar } from '@/lib/signals/score-bar';
+import { computeSuperTrend } from '@/lib/indicators/supertrend';
 import {
   PERP_SCORE_INTERVAL,
   PERP_SCORE_STYLE,
@@ -739,29 +740,136 @@ describe('trend-readings', () => {
     expect(() => readingRowSeries(series, from, from + MAX_SERIES_STEPS * BAR_MS, 'XRPUSDT')).toThrow(RangeError);
   });
 
-  it('17. The direction never breaks a row: a SuperTrend that throws, or answers something other than up or down, gives supertrendDir null and the categories as they were. up is 1 and down is -1.', () => {
+  it('17. The direction is the trend category`s own SuperTrend vote: bullish is 1, bearish is -1, and a score with no vote, two votes, another word, or no trend category gives null with the categories as they were. An entry that is not an object or cannot be read is left out and nothing throws.', () => {
     const series = makeBars(520, 12345, BASE_BART + 519 * BAR_MS);
     const barT = series[510].timestamp;
     const plain = readingRowAt(series, barT, 'XRPUSDT');
     expect(plain.ok).toBe(true);
     if (!plain.ok) return;
-    const withDir = (superTrend: (candles: OHLCV[]) => { current: { direction: unknown } }) =>
-      readingRowAt(series, barT, 'XRPUSDT', { scoreBar, superTrend });
-    const thrown = withDir(() => {
-      throw new Error('no SuperTrend');
+
+    type Vote = { name: string; direction: string; strength: number; description: string };
+    /** The real score with the trend category's signals rewritten. */
+    const withVotes = (edit: (signals: Vote[]) => Vote[]) =>
+      readingRowAt(series, barT, 'XRPUSDT', {
+        scoreBar: (input: ScoreBarInput) => {
+          const real = scoreBar(input);
+          return {
+            ...real,
+            components: real.components.map((c) =>
+              c.category === 'trend' ? { ...c, signals: edit(c.signals as Vote[]) } : c
+            ),
+          } as CompositeSignal;
+        },
+      });
+    const vote = (direction: string): Vote => ({ name: 'SuperTrend', direction, strength: 60, description: 'x' });
+    const others = (signals: Vote[]) => signals.filter((v) => v.name !== 'SuperTrend');
+
+    expect(withVotes((sg) => [...others(sg), vote('bullish')])).toEqual({ ...plain, supertrendDir: 1 });
+    expect(withVotes((sg) => [...others(sg), vote('bearish')])).toEqual({ ...plain, supertrendDir: -1 });
+    expect(withVotes((sg) => others(sg))).toEqual({ ...plain, supertrendDir: null });
+    expect(withVotes((sg) => [...others(sg), vote('bullish'), vote('bullish')])).toEqual({ ...plain, supertrendDir: null });
+    expect(withVotes((sg) => [...others(sg), vote('neutral')])).toEqual({ ...plain, supertrendDir: null });
+    expect(withVotes((sg) => [...others(sg), vote('up')])).toEqual({ ...plain, supertrendDir: null });
+    // The vote is found by its name whatever its place among the signals.
+    expect(withVotes((sg) => [vote('bearish'), ...others(sg)])).toEqual({ ...plain, supertrendDir: -1 });
+
+    // Odd answers of a scorer: no reading of what cannot be read, never a throw.
+    const odd = (components: unknown[]) =>
+      readingRowAt(series, barT, 'XRPUSDT', {
+        scoreBar: () => ({ score: 1, components }) as unknown as CompositeSignal,
+      });
+    const throwing = {
+      get category(): string {
+        throw new Error('unreadable');
+      },
+      score: 1,
+    };
+    const row = odd([null, undefined, 7, 'trend', throwing, { category: 'momentum', score: 4 }]);
+    expect(row).toEqual({ ok: true, barT, components: [{ category: 'momentum', score: 4 }], supertrendDir: null, candles: 500 });
+    expect(kindReadingOf('trend', row)).toMatchObject({ ok: false, reason: 'not_finite' });
+    expect(kindReadingOf('momentum', row)).toEqual({ ok: true, barT, value: 4, candles: 500 });
+    expect(odd([{ category: 'trend', score: 9, signals: 'none' }])).toMatchObject({ ok: true, supertrendDir: null });
+    expect(trendReadingAt(series, barT, 'XRPUSDT', { scoreBar: () => ({ score: 1, components: [null, { category: 'trend', score: 9 }] }) as unknown as CompositeSignal })).toEqual({
+      ok: true,
+      barT,
+      value: 9,
+      candles: 500,
     });
-    expect(thrown).toEqual({ ...plain, supertrendDir: null });
-    expect(withDir(() => ({ current: { direction: 'sideways' } }))).toEqual({ ...plain, supertrendDir: null });
-    expect(withDir(() => ({ current: { direction: 'up' } }))).toEqual({ ...plain, supertrendDir: 1 });
-    expect(withDir(() => ({ current: { direction: 'down' } }))).toEqual({ ...plain, supertrendDir: -1 });
-    // The window the direction is computed on is the scored one: the last 500 bars up to barT.
-    let seen: OHLCV[] = [];
-    withDir((candles) => {
-      seen = candles;
-      return { current: { direction: 'up' } };
-    });
-    expect(seen).toHaveLength(500);
-    expect(seen[seen.length - 1].timestamp).toBe(barT);
-    expect(seen[0].timestamp).toBe(barT - 499 * BAR_MS);
   });
+
+  it('18. The stored direction is SuperTrend with period 10 and multiplier 3 of the scored 500 bars, on the seed side and on the engine side, over 800 windows that hold flips and that a period of 14 or a multiplier of 2 would get wrong.', async () => {
+    let windows = 0;
+    let flips = 0;
+    let period14Differs = 0;
+    let multiplier2Differs = 0;
+    /** A sideways walk with short wicks, so the SuperTrend turns often. */
+    const choppy = (count: number, seed: number, endBarT: number): OHLCV[] => {
+      const rand = mulberry32(seed);
+      const out: OHLCV[] = [];
+      let price = 100;
+      for (let i = 0; i < count; i++) {
+        const open = price;
+        const close = Math.max(20, open + (rand() - 0.5) * 6);
+        const volume = 1000 + rand() * 500;
+        out.push({
+          timestamp: endBarT - (count - 1 - i) * BAR_MS,
+          open,
+          high: Math.max(open, close) + rand() * 0.4,
+          low: Math.min(open, close) - rand() * 0.4,
+          close,
+          volume,
+          takerBuyVolume: volume * (0.4 + rand() * 0.2),
+        });
+        price = close;
+      }
+      return out;
+    };
+    for (const seed of [2026, 1118, 31, 4242]) {
+      const series = choppy(700, seed, BASE_BART + 699 * BAR_MS);
+      const from = series[500].timestamp;
+      const to = series[699].timestamp;
+      const rows = readingRowSeries(series, from, to, 'XRPUSDT');
+      expect(rows).toHaveLength(200);
+      let previous: number | null = null;
+      for (const row of rows) {
+        expect(row.ok).toBe(true);
+        if (!row.ok) continue;
+        const window = series.filter((b) => b.timestamp <= row.barT).slice(-500);
+        expect(window).toHaveLength(500);
+        const expected = computeSuperTrend(window, 10, 3).current.direction === 'up' ? 1 : -1;
+        expect(row.supertrendDir).toBe(expected);
+        if ((computeSuperTrend(window, 14, 3).current.direction === 'up' ? 1 : -1) !== expected) period14Differs++;
+        if ((computeSuperTrend(window, 10, 2).current.direction === 'up' ? 1 : -1) !== expected) multiplier2Differs++;
+        if (previous !== null && previous !== expected) flips++;
+        previous = expected;
+        windows++;
+
+        // The engine's scoring of the same bar stores the same direction.
+        const barT = row.barT;
+        const [outcome] = await scorePerpBars(
+          { symbols: ['XRPUSDT'], barT, now: barT + BAR_MS + 75_000, paceMs: 0 },
+          {
+            fetchOhlcv: async (_symbol, interval, limit) =>
+              interval === '4h' ? series.filter((b) => b.timestamp <= barT + BAR_MS).slice(-limit) : [],
+            storedFutures: async () => null,
+            newsSentiment: async () => new Map(),
+            fearAndGreed: async () => {
+              throw new Error('Fear & Greed unavailable');
+            },
+            weights: async (style) => DEFAULT_TEMPLATE_WEIGHTS[style],
+            sleep: async () => {},
+          }
+        );
+        expect(outcome.status).toBe('scored');
+        if (outcome.status === 'scored') {
+          expect(outcome.supertrendDir).toBe(expected);
+        }
+      }
+    }
+    expect(windows).toBe(800);
+    // The test has power: the direction turns inside the windows, and other parameters disagree on some of them.
+    expect(flips).toBeGreaterThanOrEqual(20);
+    expect(period14Differs).toBeGreaterThanOrEqual(5);
+    expect(multiplier2Differs).toBeGreaterThanOrEqual(50);
+  }, 120_000);
 });

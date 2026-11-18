@@ -12,7 +12,7 @@ import {
   price4OfComponents,
   readingOf,
   readingsOfRow,
-  supertrendDirOf,
+  supertrendVoteOf,
 } from './reading-kinds';
 
 const components = [
@@ -123,15 +123,37 @@ describe('reading-kinds', () => {
     expect(price4OfComponents(null as never)).toBeNull();
   });
 
-  it("10. supertrendDirOf: 'up' is 1, 'down' is -1, and 'UP', '', 1, -1, null and undefined are null", () => {
-    expect(supertrendDirOf('up')).toBe(1);
-    expect(supertrendDirOf('down')).toBe(-1);
-    expect(supertrendDirOf('UP')).toBeNull();
-    expect(supertrendDirOf('')).toBeNull();
-    expect(supertrendDirOf(1)).toBeNull();
-    expect(supertrendDirOf(-1)).toBeNull();
-    expect(supertrendDirOf(null)).toBeNull();
-    expect(supertrendDirOf(undefined)).toBeNull();
+  it("10. supertrendVoteOf: the one signal named 'SuperTrend' of the one trend component, 'bullish' is 1 and 'bearish' is -1, wherever it stands among the signals. No vote, two votes, another direction, no or two trend components, signals that are not a list, and components that are not a list are null. It never throws.", () => {
+    const vote = (direction: unknown) => ({ name: 'SuperTrend', direction, strength: 60, description: 'x' });
+    const sma = { name: 'SMA', direction: 'bearish', strength: 40, description: 'x' };
+    const scored = (signals: unknown, category = 'trend') => ({ category, score: 5, weight: 0, weightedScore: 0, signals });
+    const momentum = scored([vote('bearish')], 'momentum');
+
+    expect(supertrendVoteOf([momentum, scored([sma, vote('bullish')])])).toBe(1);
+    expect(supertrendVoteOf([scored([vote('bearish'), sma]), momentum])).toBe(-1);
+    // A SuperTrend vote of another category is not the trend's.
+    expect(supertrendVoteOf([momentum, scored([sma])])).toBeNull();
+    expect(supertrendVoteOf([scored([])])).toBeNull();
+    expect(supertrendVoteOf([scored([vote('bullish'), vote('bullish')])])).toBeNull();
+    expect(supertrendVoteOf([scored([vote('bullish'), vote('bearish')])])).toBeNull();
+    for (const direction of ['neutral', 'up', 'down', 'BULLISH', '', 1, -1, null, undefined]) {
+      expect(supertrendVoteOf([scored([vote(direction)])])).toBeNull();
+    }
+    expect(supertrendVoteOf([momentum])).toBeNull();
+    expect(supertrendVoteOf([scored([vote('bullish')]), scored([vote('bullish')])])).toBeNull();
+    for (const signals of [undefined, null, 'SuperTrend', { name: 'SuperTrend', direction: 'bullish' }]) {
+      expect(supertrendVoteOf([scored(signals)])).toBeNull();
+    }
+    for (const bad of [null, undefined, 'x', 5, {}, [null, undefined, 3, 'trend']]) {
+      expect(supertrendVoteOf(bad)).toBeNull();
+    }
+    expect(supertrendVoteOf([scored([null, 7, sma, vote('bearish')])])).toBe(-1);
+    const throwing = {
+      get category(): string {
+        throw new Error('unreadable');
+      },
+    };
+    expect(supertrendVoteOf([throwing, scored([vote('bullish')])])).toBeNull();
   });
 
   it("11. readingOf per kind on { components, supertrendDir: -1 }: 'trend' is -57.1, 'momentum' is -41.3, 'price4' equals price4OfComponents(components), 'supertrend' is -1. With supertrendDir: 1 'supertrend' is 1", () => {
@@ -186,5 +208,22 @@ describe('reading-kinds', () => {
     for (const kind of READING_KINDS) {
       expect(emptyResult[kind]).toBeNull();
     }
+  });
+
+  it('15. price4 is summed in the order trend, momentum, volume, volatility whatever the order of the entries: a row where another order of adding gives another last digit reads -17.014285714285712 exactly, listed forwards, backwards and shuffled', () => {
+    const row = [
+      { category: 'trend', score: 7.2 },
+      { category: 'momentum', score: -26.9 },
+      { category: 'volume', score: -88.4 },
+      { category: 'volatility', score: 1.5 },
+    ];
+    const forwards = (3 / 7) * 7.2 + (2 / 7) * -26.9 + (1 / 7) * -88.4 + (1 / 7) * 1.5;
+    const backwards = (1 / 7) * 1.5 + (1 / 7) * -88.4 + (2 / 7) * -26.9 + (3 / 7) * 7.2;
+    // The two orders differ in the last digit for this row: that is what makes it a test of the order.
+    expect(forwards).toBe(-17.014285714285712);
+    expect(backwards).not.toBe(forwards);
+    expect(price4OfComponents(row)).toBe(-17.014285714285712);
+    expect(price4OfComponents([...row].reverse())).toBe(-17.014285714285712);
+    expect(price4OfComponents([row[2], row[0], row[3], row[1]])).toBe(-17.014285714285712);
   });
 });

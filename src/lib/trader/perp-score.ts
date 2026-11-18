@@ -30,8 +30,7 @@ import { intervalToMs } from '@/lib/intervals';
 import { dropOpenBars } from '@/lib/candle-ingestion';
 import { getConfirmationInterval } from '@/lib/signals/htf';
 import { scoreBar } from '@/lib/signals/score-bar';
-import { computeSuperTrend } from '@/lib/indicators/supertrend';
-import { supertrendDirOf } from './reading-kinds';
+import { supertrendVoteOf } from './reading-kinds';
 import { GlobalSignal } from '@/lib/models/global-signal';
 import { SCORER_CONFIG_VERSION } from '@/lib/signals/config-version';
 
@@ -88,7 +87,7 @@ export type PerpScoreOutcome =
       /** Close of the scored bar (the last closed perp bar). Not stored with the score row. */
       close?: number;
       components: Array<{ category: string; score: number; weight: number }>;
-      /** SuperTrend direction (10, 3) of the scored window, the one the trend category votes with: +1 up, -1 down. Null or absent when it could not be computed. */
+      /** SuperTrend direction (10, 3) of the scored window, read from the trend category's own SuperTrend vote: +1 up, -1 down. Null or absent when the score holds no such vote. */
       supertrendDir?: 1 | -1 | null;
       inputs: { candles: number; htfCandles: number; hasFutures: boolean; hasSentiment: boolean; hasHtf: boolean };
     }
@@ -252,13 +251,8 @@ export async function scorePerpBars(
       continue;
     }
 
-    // The direction of the scored window, by the same call scoreBar makes for its trend category.
-    let supertrendDir: 1 | -1 | null = null;
-    try {
-      supertrendDir = supertrendDirOf(computeSuperTrend(closed).current.direction);
-    } catch {
-      supertrendDir = null;
-    }
+    // The direction of the scored window: the SuperTrend vote the trend category was scored with.
+    const supertrendDir = supertrendVoteOf(signal.components);
 
     outcomes.push({
       status: 'scored',

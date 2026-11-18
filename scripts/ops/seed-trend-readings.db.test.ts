@@ -232,6 +232,7 @@ describe('readings seed against stored score rows', () => {
           candles: 499,
           supertrendDir: null,
         },
+        // The raw document never had the field: undefined, so the seed can tell it from a stored null.
         {
           barT: 102 * BAR,
           engineVersion: 2,
@@ -240,7 +241,7 @@ describe('readings seed against stored score rows', () => {
             { category: 'momentum', score: -4 },
           ],
           candles: 499,
-          supertrendDir: null,
+          supertrendDir: undefined,
         },
         {
           barT: 102 * BAR,
@@ -285,6 +286,8 @@ describe('readings seed against stored score rows', () => {
           maxAbsDiff: 0,
           different: [],
           candlesNotWindow: [],
+          // The kind supertrend also compares the trend of the same pass with every stored row.
+          ...(entry.kind === 'supertrend' ? { trendRows: 3 } : {}),
         });
         expect(entry.written).toStrictEqual({ inserted: 12, existed: 0 });
         expect(entry.after).toStrictEqual({ equal: 12, different: [], maxAbsDiff: 0, toWrite: 0 });
@@ -373,14 +376,19 @@ describe('readings seed against stored score rows', () => {
   );
 
   it(
-    '4. rows without a direction are no evidence for the direction: with the three engine rows stored without it, the supertrend entry is not ready, says 0 of 3, and writes nothing, while the other kinds are checked against those rows and written',
+    '4. rows without the direction field are no evidence for the direction: with the three engine rows stored without it, the supertrend entry is not ready, says 0 of 3, and writes nothing, while the other kinds are checked against those rows and written',
     async () => {
       for (const barT of ENGINE_BARS) {
         const outcome = await engineOutcome(barT);
         expect(outcome.supertrendDir === 1 || outcome.supertrendDir === -1).toBe(true);
         expect(outcome.inputs.candles).toBe(500);
-        expect(await insertScore(scoreRecord(outcome, { supertrendDir: null }))).toBe(true);
+        expect(await insertScore(scoreRecord(outcome))).toBe(true);
       }
+      // Take the field away, as on rows written before it existed.
+      await mongoose.connection.db!.collection('traderscores').updateMany({}, { $unset: { supertrendDir: '' } });
+      const raw = await mongoose.connection.db!.collection('traderscores').find({}).toArray();
+      expect(raw).toHaveLength(3);
+      expect(raw.every((d) => !('supertrendDir' in d))).toBe(true);
 
       const { exitCode, report } = await runSeed(options('write'), seedDeps());
       expect(exitCode).toBe(SEED_EXIT_NOT_READY);
@@ -396,6 +404,7 @@ describe('readings seed against stored score rows', () => {
         maxAbsDiff: 0,
         different: [],
         candlesNotWindow: [],
+        trendRows: 3,
       });
       expect(stEntry.writeSkipped).toBe(
         '0 stored score rows carry a SuperTrend direction, 3 needed to check the computed readings against'
@@ -417,6 +426,95 @@ describe('readings seed against stored score rows', () => {
       }
 
       expect(await TraderReading.countDocuments({ kind: 'supertrend' })).toBe(0);
+    },
+    60_000
+  );
+
+  it(
+    '5. a row that has the field and holds null is evidence: the model stores null when no direction is given, the seed reads it as a stored null against its computed direction, names the row, exits 1 and writes no supertrend reading',
+    async () => {
+      const outcomes: Array<Extract<PerpScoreOutcome, { status: 'scored' }>> = [];
+      for (const barT of ENGINE_BARS) {
+        const outcome = await engineOutcome(barT);
+        outcomes.push(outcome);
+        // The newest row is stored without a direction: the model's default writes null.
+        const record = scoreRecord(outcome);
+        if (barT === LAST) {
+          delete record.supertrendDir;
+        }
+        expect(await insertScore(record)).toBe(true);
+      }
+      const newest = await mongoose.connection.db!.collection('traderscores').findOne({ barT: LAST });
+      expect(newest !== null && 'supertrendDir' in newest).toBe(true);
+      expect(newest?.supertrendDir).toBeNull();
+
+      const { exitCode, report } = await runSeed(options('write'), seedDeps());
+      expect(exitCode).toBe(SEED_EXIT_FAILED);
+      const stEntry = report.symbols.find((r) => r.kind === 'supertrend');
+      if (!stEntry) {
+        throw new Error('supertrend entry not found');
+      }
+      expect(stEntry.scoreRows?.rows).toBe(3);
+      expect(stEntry.scoreRows?.equal).toBe(2);
+      expect(stEntry.scoreRows?.different).toStrictEqual([
+        { barT: LAST, engineVersion: 3, stored: null, computed: outcomes[2].supertrendDir },
+      ]);
+      expect(stEntry.writeSkipped).toBe('stored score rows differ from the computed readings');
+      expect(await TraderReading.countDocuments({ kind: 'supertrend' })).toBe(0);
+      expect(await TraderReading.countDocuments({})).toBe(36);
+    },
+    60_000
+  );
+
+  it(
+    '6. the window check: a direction-only seed also compares the trend of its pass with every stored row, so a stored row whose trend differs stops the supertrend writes although its direction agrees, and with clean rows the direction is written and no trend reading is',
+    async () => {
+      const directionOnly = (mode: 'check' | 'write'): SeedOptions => ({ ...options(mode), kinds: ['supertrend'] });
+      const outcomes: Array<Extract<PerpScoreOutcome, { status: 'scored' }>> = [];
+      for (const barT of ENGINE_BARS) {
+        const outcome = await engineOutcome(barT);
+        outcomes.push(outcome);
+        expect(await insertScore(scoreRecord(outcome))).toBe(true);
+      }
+
+      const clean = await runSeed(directionOnly('write'), seedDeps());
+      expect(clean.exitCode).toBe(SEED_EXIT_OK);
+      expect(clean.report.kinds).toStrictEqual(['supertrend']);
+      expect(clean.report.symbols.map((r) => r.kind)).toStrictEqual(['supertrend']);
+      expect(clean.report.symbols[0].scoreRows).toStrictEqual({
+        rows: 3,
+        equal: 3,
+        maxAbsDiff: 0,
+        different: [],
+        candlesNotWindow: [],
+        trendRows: 3,
+      });
+      expect(await TraderReading.countDocuments({ kind: 'supertrend' })).toBe(12);
+      expect(await TraderReading.countDocuments({})).toBe(12);
+
+      // The same rows, the middle one with another trend score (its direction untouched).
+      await mongoose.connection.db!.dropDatabase();
+      await ensureReadingIndexes();
+      const storedTrend = outcomes[1].components.find((c) => c.category === 'trend')!.score;
+      for (const outcome of outcomes) {
+        const record = scoreRecord(outcome);
+        if (outcome.barT === LAST - BAR) {
+          record.components = record.components.map((c) => (c.category === 'trend' ? { ...c, score: c.score + 1 } : c));
+        }
+        expect(await insertScore(record)).toBe(true);
+      }
+      const shifted = await runSeed(directionOnly('write'), seedDeps());
+      expect(shifted.exitCode).toBe(SEED_EXIT_FAILED);
+      const entry = shifted.report.symbols[0];
+      expect(entry.scoreRows?.rows).toBe(3);
+      expect(entry.scoreRows?.equal).toBe(3);
+      expect(entry.scoreRows?.trendRows).toBe(3);
+      expect(entry.scoreRows?.different).toStrictEqual([
+        { barT: LAST - BAR, engineVersion: 3, stored: storedTrend + 1, computed: storedTrend, reading: 'trend' },
+      ]);
+      expect(entry.writeSkipped).toBe('stored score rows differ from the computed readings');
+      expect(entry.written).toStrictEqual({ inserted: 0, existed: 0 });
+      expect(await TraderReading.countDocuments({})).toBe(0);
     },
     60_000
   );

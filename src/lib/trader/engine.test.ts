@@ -2775,9 +2775,9 @@ describe('TraderEngine readings history', () => {
     const trendRows = (s: ReturnType<typeof makeTestSetup>) => s.store.readings.filter((r) => r.kind === 'trend');
     expect(trendRows(same)).toEqual([existing(41.25 + READING_TOLERANCE / 2)]);
     // The momentum reading of the same row has no stored one and is written.
-    expect(same.store.readings.map((r) => [r.kind, r.value, r.source])).toEqual([
-      ['trend', 41.25 + READING_TOLERANCE / 2, 'seed'],
-      ['momentum', 5, 'engine'],
+    expect(same.store.readings.map((r) => [r.symbol, r.kind, r.value, r.source, r.candles, r.barT, r.createdAt])).toEqual([
+      ['BTCUSDT', 'trend', 41.25 + READING_TOLERANCE / 2, 'seed', 500, barT, T - 1],
+      ['BTCUSDT', 'momentum', 5, 'engine', 500, barT, T + 76_000],
     ]);
     expect(same.store.audit.filter((a) => a.kind === 'reading_mismatch')).toEqual([]);
     expect(same.logs.some((l) => l.data.event === 'reading_mismatch')).toBe(false);
@@ -2786,6 +2786,21 @@ describe('TraderEngine readings history', () => {
     other.store.readings.push(existing(40));
     await runBar(other, [scored('BTCUSDT', 10, 41.25)]);
     expect(trendRows(other)).toEqual([existing(40)]);
+    // The whole history of the bar: the stored trend untouched, the momentum written whole.
+    expect(other.store.readings).toEqual([
+      existing(40),
+      {
+        symbol: 'BTCUSDT',
+        interval: '4h',
+        kind: 'momentum',
+        scorerVersion: SCORER_CONFIG_VERSION,
+        barT,
+        value: 5,
+        source: 'engine',
+        candles: 500,
+        createdAt: T + 76_000,
+      },
+    ]);
     expect(other.logs.filter((l) => l.data.event === 'reading_mismatch').map((l) => l.data.kind)).toEqual(['trend']);
     expect(other.logs.filter((l) => l.data.event === 'reading_mismatch')).toHaveLength(1);
     expect(other.store.audit.filter((a) => a.kind === 'reading_mismatch')).toEqual([
@@ -2956,6 +2971,35 @@ describe('TraderEngine readings history', () => {
     expect(auditFails.store.orders).toEqual(clean.store.orders);
     expect(rowsOf(auditFails)).toEqual(sixRows);
     expect(auditFails.logs.filter((l) => l.data.event === 'reading_step_failed')).toHaveLength(1);
+  });
+
+  it('a score row whose components cannot all be read costs that coin its trend reading and nothing else: its rule score stands, the control trades it as in a clean run, and no score failure is logged', async () => {
+    const outcomes = [scored('BTCUSDT', 10, 5), scored('ETHUSDT', -35, -60), scored('SOLUSDT', 40, 70)];
+    const clean = makeTestSetup();
+    const cleanRun = await runBar(clean, outcomes);
+
+    const odd = makeTestSetup();
+    const sol = scored('SOLUSDT', 40, 70);
+    if (sol.status === 'scored') {
+      // A null entry: reading the trend of this row throws inside the engine.
+      sol.components = [null as never, ...sol.components];
+    }
+    const oddRun = await runBar(odd, [outcomes[0], outcomes[1], sol]);
+
+    expect(cleanRun.report.entries).toBe(2);
+    expect(oddRun.report.entries).toBe(2);
+    const trades = (s: ReturnType<typeof makeTestSetup>) => s.store.orders.map((o) => `${o.book} ${o.symbol} ${o.side} ${o.status}`);
+    expect(trades(clean)).toContain('control SOLUSDT buy filled');
+    expect(trades(odd)).toEqual(trades(clean));
+    expect(odd.logs.some((l) => l.data.event === 'insertScore_failed')).toBe(false);
+    expect(odd.store.state.lastEvaluatedBarT).toBe(barT);
+    expect(odd.store.readings.map((r) => `${r.symbol} ${r.kind}`)).toEqual([
+      'BTCUSDT trend',
+      'BTCUSDT momentum',
+      'ETHUSDT trend',
+      'ETHUSDT momentum',
+      'SOLUSDT momentum',
+    ]);
   });
 
   it('a coin whose score row could not be stored gets no reading, and a paused engine still writes its readings', async () => {

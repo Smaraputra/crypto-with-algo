@@ -75,15 +75,33 @@ export function price4OfComponents(
   return val;
 }
 
-/** 'up' is 1, 'down' is -1, anything else is null. */
-export function supertrendDirOf(direction: unknown): 1 | -1 | null {
-  if (direction === 'up') {
-    return 1;
+/**
+ * The SuperTrend direction a scored bar's trend category voted with: the one signal named
+ * 'SuperTrend' of the one component with the category 'trend'. 'bullish' is 1, 'bearish' is -1.
+ * Null when there is no such single vote or it says anything else. Never throws. Reading the vote,
+ * and not computing the indicator a second time, makes the stored direction the scorer's own by
+ * construction.
+ */
+export function supertrendVoteOf(components: unknown): 1 | -1 | null {
+  try {
+    if (!Array.isArray(components)) {
+      return null;
+    }
+    const trend = components.filter((c) => c !== null && typeof c === 'object' && c.category === 'trend');
+    if (trend.length !== 1 || !Array.isArray(trend[0].signals)) {
+      return null;
+    }
+    const votes = (trend[0].signals as unknown[]).filter(
+      (v) => v !== null && typeof v === 'object' && (v as { name?: unknown }).name === 'SuperTrend'
+    );
+    if (votes.length !== 1) {
+      return null;
+    }
+    const direction = (votes[0] as { direction?: unknown }).direction;
+    return direction === 'bullish' ? 1 : direction === 'bearish' ? -1 : null;
+  } catch {
+    return null;
   }
-  if (direction === 'down') {
-    return -1;
-  }
-  return null;
 }
 
 /**
