@@ -14,6 +14,7 @@ import {
   executeEntry,
   executeExit,
   executeLiquidation,
+  type ExecDeps,
   type ExecStore,
 } from './execution';
 import { accrueFunding, type FundingRow, type FundingStore } from './funding';
@@ -601,7 +602,7 @@ export class TraderEngine {
       }
     }
 
-    const exec = {
+    const exec: ExecDeps = {
       store: this.deps.store,
       broker: this.deps.broker,
       newId: this.deps.newId,
@@ -748,92 +749,24 @@ export class TraderEngine {
 
     // 6. Rule exits
     let exitsCount = 0;
-    const closedInExitsIds = new Set<string>();
 
     if (!killed) {
       for (const bookConfig of this.config.books) {
         if (!bookConfig.rule) continue;
-        const book = bookConfig.book;
-        const rule = bookConfig.rule;
-        const view = bookViews.get(book);
-        const account = this.accounts.get(book)!;
-        const openList = bookOpenPositions.get(book) ?? [];
+        const openList = bookOpenPositions.get(bookConfig.book) ?? [];
         const stillOpen = openList.filter(
           (p) => !liquidatedPositionIds.has(p.positionId) && !closedInFlattenIds.has(p.positionId)
         );
-
-        const ruleOpenList: RuleOpenPosition[] = stillOpen.map((p) => ({
-          positionId: p.positionId,
-          symbol: p.symbol,
-          side: p.side,
-          timeStopAt: p.exitPlan.timeStopAt,
-          exitPending: false,
-        }));
-
-        const intents = controlExits({ config: rule, now, open: ruleOpenList });
-
-        const riskState = riskStateOf({
-          view: view ?? { ok: false, reason: 'no_mark', missing: [] },
-          account,
-          pendingEntries: [],
-          openSymbols: stillOpen.map((p) => p.symbol),
+        exitsCount += await this.exitBook({
+          bookConfig,
+          rule: bookConfig.rule,
+          view: bookViews.get(bookConfig.book),
+          stillOpen,
+          now,
           paused,
           killed,
+          exec,
         });
-
-        for (const intent of intents) {
-          const position = stillOpen.find((p) => p.positionId === intent.positionId);
-          if (!position) continue;
-
-          const riskOrder: RiskOrder = {
-            role: 'exit',
-            symbol: intent.symbol,
-            side: position.side === 'long' ? 'sell' : 'buy',
-            qty: position.qty,
-            position: {
-              symbol: position.symbol,
-              status: position.status,
-              side: position.side,
-              qty: position.qty,
-              pendingExitQty: 0,
-            },
-          };
-
-          try {
-            const res = await executeExit(
-              {
-                position,
-                riskOrder,
-                riskState,
-                caps: bookConfig.caps,
-                filter: this.deps.filters().get(intent.symbol),
-                ruleId: intent.ruleId,
-                reason: intent.reason,
-                now,
-                caller: 'engine',
-              },
-              exec
-            );
-            if (res.status === 'closed') {
-              exitsCount++;
-              closedInExitsIds.add(position.positionId);
-            } else if (res.status === 'rejected' || res.status === 'skipped') {
-              const lastLog = this.lastExitSkipLog.get(position.positionId) ?? -Infinity;
-              if (now - lastLog >= 60_000) {
-                this.log('warn', {
-                  event: 'exit_rejected_or_skipped',
-                  positionId: position.positionId,
-                  status: res.status,
-                  reason: 'reason' in res ? res.reason : undefined,
-                  detail: 'detail' in res ? res.detail : undefined,
-                });
-                this.lastExitSkipLog.set(position.positionId, now);
-              }
-            }
-          } catch (err) {
-            this.log('error', { event: 'rule_exit_error', positionId: position.positionId, error: String(err) });
-          }
-        }
       }
     }
 
@@ -1099,71 +1032,16 @@ export class TraderEngine {
               },
             });
 
-            // Rebuild view for first riskState, from the tick's quote snapshot
-            const realised = (await this.deps.store.sumRealised(book)).realisedPnl;
-            const quotesMap = new Map<string, MarkQuote | null>();
-            for (const pos of openAfterSteps) {
-              quotesMap.set(pos.symbol, this.quoteOf(pos.symbol));
-            }
-            const rebuiltView = viewBook({
-              startBalance: bookConfig.startBalance,
-              realisedClosed: realised,
-              open: openAfterSteps,
-              quotes: quotesMap,
+            entriesCount += await this.placeEntries({
+              bookConfig,
+              rule,
+              decision,
+              openAfterSteps,
               now,
-              maxMarkAgeMs: this.config.maxMarkAgeMs,
-            });
-
-            let currentRiskState = riskStateOf({
-              view: rebuiltView,
-              account: this.accounts.get(book)!,
-              pendingEntries: [],
-              openSymbols: openAfterSteps.map((p) => p.symbol),
               paused,
               killed,
+              exec,
             });
-
-            for (const intent of decision.intents) {
-              try {
-                const { result, riskState: nextRiskState } = await executeEntry(
-                  {
-                    book,
-                    intent,
-                    riskState: currentRiskState,
-                    caps: bookConfig.caps,
-                    sizeFraction: rule.sizeFraction,
-                    margin: bookConfig.margin,
-                    filter: this.deps.filters().get(intent.symbol),
-                    now,
-                    caller: 'engine',
-                  },
-                  exec
-                );
-                currentRiskState = nextRiskState;
-                if (result.status === 'filled') {
-                  entriesCount++;
-                }
-              } catch (err) {
-                // The position may have been written while the new risk state was lost, so the
-                // book's remaining intents of this bar are not placed.
-                const message = err instanceof Error ? err.message : String(err);
-                this.log('error', { event: 'executeEntry_throw', book, symbol: intent.symbol, error: message });
-                try {
-                  await this.deps.store.appendAudit({
-                    t: now,
-                    kind: 'entry_error',
-                    caller: 'engine',
-                    engineVersion: this.config.engineVersion,
-                    book,
-                    symbol: intent.symbol,
-                    detail: { message },
-                  });
-                } catch (auditErr) {
-                  this.log('error', { event: 'entry_error_audit_failed', book, error: String(auditErr) });
-                }
-                break;
-              }
-            }
           } catch (err) {
             this.log('error', { event: 'book_entries_error', book, barT, error: String(err) });
           }
@@ -1358,6 +1236,177 @@ export class TraderEngine {
       evaluated: evaluatedBarT,
       fundingStarted,
     };
+  }
+
+  /** Step 6 for one rule book: the rule's exits of the positions still open after steps 4 and 5. Returns the number closed. */
+  private async exitBook(args: {
+    bookConfig: EngineBookConfig;
+    rule: BookRuleConfig;
+    view: BookView | undefined;
+    stillOpen: TraderPositionRecord[];
+    now: number;
+    paused: boolean;
+    killed: boolean;
+    exec: ExecDeps;
+  }): Promise<number> {
+    const { bookConfig, rule, view, stillOpen, now, paused, killed, exec } = args;
+    const book = bookConfig.book;
+    const account = this.accounts.get(book)!;
+    let exits = 0;
+    const ruleOpenList: RuleOpenPosition[] = stillOpen.map((p) => ({
+      positionId: p.positionId,
+      symbol: p.symbol,
+      side: p.side,
+      timeStopAt: p.exitPlan.timeStopAt,
+      exitPending: false,
+    }));
+
+    const intents = controlExits({ config: rule, now, open: ruleOpenList });
+
+    const riskState = riskStateOf({
+      view: view ?? { ok: false, reason: 'no_mark', missing: [] },
+      account,
+      pendingEntries: [],
+      openSymbols: stillOpen.map((p) => p.symbol),
+      paused,
+      killed,
+    });
+
+    for (const intent of intents) {
+      const position = stillOpen.find((p) => p.positionId === intent.positionId);
+      if (!position) continue;
+
+      const riskOrder: RiskOrder = {
+        role: 'exit',
+        symbol: intent.symbol,
+        side: position.side === 'long' ? 'sell' : 'buy',
+        qty: position.qty,
+        position: {
+          symbol: position.symbol,
+          status: position.status,
+          side: position.side,
+          qty: position.qty,
+          pendingExitQty: 0,
+        },
+      };
+
+      try {
+        const res = await executeExit(
+          {
+            position,
+            riskOrder,
+            riskState,
+            caps: bookConfig.caps,
+            filter: this.deps.filters().get(intent.symbol),
+            ruleId: intent.ruleId,
+            reason: intent.reason,
+            now,
+            caller: 'engine',
+          },
+          exec
+        );
+        if (res.status === 'closed') {
+          exits++;
+        } else if (res.status === 'rejected' || res.status === 'skipped') {
+          const lastLog = this.lastExitSkipLog.get(position.positionId) ?? -Infinity;
+          if (now - lastLog >= 60_000) {
+            this.log('warn', {
+              event: 'exit_rejected_or_skipped',
+              positionId: position.positionId,
+              status: res.status,
+              reason: 'reason' in res ? res.reason : undefined,
+              detail: 'detail' in res ? res.detail : undefined,
+            });
+            this.lastExitSkipLog.set(position.positionId, now);
+          }
+        }
+      } catch (err) {
+        this.log('error', { event: 'rule_exit_error', positionId: position.positionId, error: String(err) });
+      }
+    }
+    return exits;
+  }
+
+  /** Step 8c for one rule book: places the decision's entries in order. Returns the number filled. */
+  private async placeEntries(args: {
+    bookConfig: EngineBookConfig;
+    rule: BookRuleConfig;
+    decision: EntryDecision;
+    openAfterSteps: TraderPositionRecord[];
+    now: number;
+    paused: boolean;
+    killed: boolean;
+    exec: ExecDeps;
+  }): Promise<number> {
+    const { bookConfig, rule, decision, openAfterSteps, now, paused, killed, exec } = args;
+    const book = bookConfig.book;
+    let entries = 0;
+    // Rebuild view for first riskState, from the tick's quote snapshot
+    const realised = (await this.deps.store.sumRealised(book)).realisedPnl;
+    const quotesMap = new Map<string, MarkQuote | null>();
+    for (const pos of openAfterSteps) {
+      quotesMap.set(pos.symbol, this.quoteOf(pos.symbol));
+    }
+    const rebuiltView = viewBook({
+      startBalance: bookConfig.startBalance,
+      realisedClosed: realised,
+      open: openAfterSteps,
+      quotes: quotesMap,
+      now,
+      maxMarkAgeMs: this.config.maxMarkAgeMs,
+    });
+
+    let currentRiskState = riskStateOf({
+      view: rebuiltView,
+      account: this.accounts.get(book)!,
+      pendingEntries: [],
+      openSymbols: openAfterSteps.map((p) => p.symbol),
+      paused,
+      killed,
+    });
+
+    for (const intent of decision.intents) {
+      try {
+        const { result, riskState: nextRiskState } = await executeEntry(
+          {
+            book,
+            intent,
+            riskState: currentRiskState,
+            caps: bookConfig.caps,
+            sizeFraction: rule.sizeFraction,
+            margin: bookConfig.margin,
+            filter: this.deps.filters().get(intent.symbol),
+            now,
+            caller: 'engine',
+          },
+          exec
+        );
+        currentRiskState = nextRiskState;
+        if (result.status === 'filled') {
+          entries++;
+        }
+      } catch (err) {
+        // The position may have been written while the new risk state was lost, so the
+        // book's remaining intents of this bar are not placed.
+        const message = err instanceof Error ? err.message : String(err);
+        this.log('error', { event: 'executeEntry_throw', book, symbol: intent.symbol, error: message });
+        try {
+          await this.deps.store.appendAudit({
+            t: now,
+            kind: 'entry_error',
+            caller: 'engine',
+            engineVersion: this.config.engineVersion,
+            book,
+            symbol: intent.symbol,
+            detail: { message },
+          });
+        } catch (auditErr) {
+          this.log('error', { event: 'entry_error_audit_failed', book, error: String(auditErr) });
+        }
+        break;
+      }
+    }
+    return entries;
   }
 
   /**
