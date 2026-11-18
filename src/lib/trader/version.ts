@@ -3,7 +3,7 @@
  * new version with a line in ENGINE_CHANGES. A change of SCORER_CONFIG_VERSION changes what every
  * rule reads, so it is such a change too (score rows carry no scorer version of their own).
  */
-export const ENGINE_VERSION = 2;
+export const ENGINE_VERSION = 3;
 
 export interface EngineChange {
   version: number;
@@ -24,5 +24,11 @@ export const ENGINE_CHANGES: readonly EngineChange[] = [
     date: '2026-11-17',
     summary:
       'A second rule, P1-A (p1a-trend-tail-perp-4h), in its own book p1a (1,000 USDT, 1x, the caps of the control). Its reading is the v8 trend category of the closed 4h bar on USDT-M perpetual bars, kept in traderreadings. It enters long when the reading is above its own 90th percentile of the 1,080 bars before (180 days, at least 540 readings, type 7 quantile) and above 0, and short when it is below the 10th percentile and below 0. Entry, exit, size and one position per coin are those of the control. P1-A failed its pre-registered decision rule in pilot P1, where it was read on spot candles. It runs by the owner override of 2026-11-17 as a descriptive forward record that validates nothing. The control book and its rule are unchanged.',
+  },
+  {
+    version: 3,
+    date: '2026-11-18',
+    summary:
+      'Two paired books on one new signal, by the owner override of 2026-11-18 as a paired forward record that validates nothing. The signal (T80): the v8 trend reading of the closed 4h perpetual bar above its own 80th percentile of the 1,080 bars before and above 0 is long, below the 20th and below 0 is short. Book t80, the static twin: market entry after the close and a time stop 16 hours after the entry bar opened, as the control. Book t80d, the dynamic twin: a post-only limit entry at the signal bar close (floored to the tick, never better than the touch) that rests 15 minutes and is then replaced by a market order; a protective stop of 2 median true ranges of the last 1,000 closed perpetual 4h bars up to the signal bar, floored at 0.5% and capped at 25% (the notifier SL2), set from the fill and executed at market on a fresh quote; an information exit when the reading falls back inside its 60th (long) or 40th (short) percentile of the same window or crosses 0, checked at each 4h close; at most 6 bars (24 hours) after the signal bar closed. Its time stop and information exit are post-only limits at the touch that rest 15 minutes and then go to market; the stop is always a market order. When a coin signals again while its exit rests, the exit goes to market and the new entry follows at market (owner decision). The paper broker fills a limit only when the quote trades one tick through it, so maker fills are undercounted and the ones counted are the most adversely selected. Both books: 1,000 USDT, 1x, the control caps, 10% of equity. The pair report (pairs --signal t80) shows counts only below 100 closed pairs. The control, P1-A and manual books are unchanged.',
   },
 ];
