@@ -1,17 +1,21 @@
 import { DEMO_BOOK } from '@/lib/trader/demo/types';
 import { CONTROL_RULE } from '@/lib/trader/rules';
-import { P1A_RULE } from '@/lib/trader/rules-tail';
+import { P1A_RULE, T80D_RULE } from '@/lib/trader/rules-tail';
 import type { TraderBook } from '@/lib/trader/types';
 
 /**
  * The signal notifier: each position a rule of the paper trader opens becomes one signal message
  * on a private Telegram channel, with four price levels and a few reasons, and is then followed
- * until the paper trade closes. Two rules post to the one channel, each message names its rule.
+ * until the paper trade closes. Three rules post to the one channel, each message names its rule.
  *
- * What it is NOT. The four levels are an OVERLAY that is printed and tracked. The paper trade has no
- * stop and no target of its own and exits at its time stop, and the demo follower repeats exactly
+ * What it is NOT. The four levels are an OVERLAY that is printed and tracked. The paper trade of CONTROL
+ * and P1-A has no stop and no target of its own and exits at its time stop, and the demo follower repeats exactly
  * that. Nothing here changes the engine, its rule or its record. No rule is validated: the tracking
  * is a descriptive forward record, it tests nothing and adds no trial to the research ledger.
+ *
+ * Engine version 3 adds a third source, the managed book t80d (tag T80-DYN). Unlike the other two it has
+ * a REAL protective stop and limit fills, and its message says so: its SL1 and SL2 are not printed
+ * (the real stop replaces them) and its TP1 and TP2 stay an overlay.
  *
  * Owner decisions of 2026-11-16: a private channel, the control rule as the source, SL1 a tight stop
  * and SL2 the hard stop, every signal tracked, the levels sized from the existing rule (SL2 two
@@ -27,6 +31,10 @@ export const SIGNAL_STATUS_LINE =
 export const SIGNAL_STATUS_LINE_P1A =
   "Status: P1-A failed its pre-registered test. It runs by the owner's override as a forward record and validates nothing.";
 
+/** The status line of the managed trend rule T80-DYN. */
+export const SIGNAL_STATUS_LINE_T80D =
+  "Status: unvalidated paper rule on a new signal. It runs by the owner's override as a paired forward record and validates nothing.";
+
 /** One rule whose entries become signals. */
 export interface SignalRule {
   /** The paper book the rule trades. A position belongs to the rule of its book. */
@@ -40,6 +48,8 @@ export interface SignalRule {
   reasonFocus: 'composite' | 'trend';
   /** True when the demo follower repeats this book's orders on the demo venue. */
   mirrored: boolean;
+  /** True when the book has a real protective stop and limit fills (t80d). Its message shows the real stop. */
+  managed: boolean;
 }
 
 /** The rules that post, in the order their books are read. */
@@ -51,6 +61,7 @@ export const SIGNAL_RULES: readonly SignalRule[] = [
     statusLine: SIGNAL_STATUS_LINE,
     reasonFocus: 'composite',
     mirrored: CONTROL_RULE.book === DEMO_BOOK,
+    managed: false,
   },
   {
     book: P1A_RULE.book,
@@ -59,6 +70,16 @@ export const SIGNAL_RULES: readonly SignalRule[] = [
     statusLine: SIGNAL_STATUS_LINE_P1A,
     reasonFocus: 'trend',
     mirrored: P1A_RULE.book === DEMO_BOOK,
+    managed: false,
+  },
+  {
+    book: T80D_RULE.book,
+    ruleId: T80D_RULE.ruleId,
+    tag: 'T80-DYN',
+    statusLine: SIGNAL_STATUS_LINE_T80D,
+    reasonFocus: 'trend',
+    mirrored: T80D_RULE.book === DEMO_BOOK,
+    managed: true,
   },
 ];
 
@@ -78,6 +99,7 @@ export function signalRuleOf(signal: { book: string; ruleId: string }): SignalRu
     statusLine: 'Status: unvalidated paper rule.',
     reasonFocus: 'composite',
     mirrored: false,
+    managed: false,
   };
 }
 
@@ -154,6 +176,16 @@ export const EMPTY_SIGNAL_TOUCHES: SignalTouches = {
   ambiguous: [],
 };
 
+/** How the entry of a managed signal filled: a limit fill, a market order after the limit rested, a market re-entry, or a plain market order. */
+export type SignalEntryKind = 'limit' | 'fallback' | 'reentry' | 'market';
+
+/** What a managed book adds to a signal: its real stop and how the entry filled. */
+export interface SignalManaged {
+  /** The protective stop of the paper position, or null when the position has none. */
+  stopPrice: number | null;
+  entryKind: SignalEntryKind;
+}
+
 /** How the paper trade ended. */
 export interface SignalClose {
   exitT: number;
@@ -163,6 +195,8 @@ export interface SignalClose {
   realisedPnl: number;
   /** Price move in the signal's direction as a fraction of the entry, before costs. */
   grossPct: number;
+  /** How the exit order filled: 'limit' at the touch, 'market' for any other order, null when no exit order was found or the row is older than this field. */
+  exitKind: 'limit' | 'market' | null;
 }
 
 /** The demo venue's fills of the same trade, when the follower sent them. */
@@ -192,6 +226,8 @@ export interface TraderSignalRecord {
   timeStopAt: number | null;
   /** Null until the bars could be read. A signal is posted without levels when they stay unavailable. */
   levels: SignalLevels | null;
+  /** Set for a rule whose book is managed, null for the others and for rows written before engine version 3. */
+  managed: SignalManaged | null;
   reasons: SignalReasons | null;
   firstSeenAt: number;
   postable: SignalPostable;
@@ -222,7 +258,7 @@ export const SIGNAL_POST_FINAL_STATUSES: readonly SignalPostStatus[] = ['sent', 
 
 /** The outbox: one row per message. Unique by postKey, and the row is the claim to send. */
 export interface TraderSignalPostRecord {
-  /** '<positionId>:signal', '<positionId>:demo_entry', '<positionId>:touch:<n>', '<positionId>:close', 'legend:v2', 'test:<ms>'. */
+  /** '<positionId>:signal', '<positionId>:demo_entry', '<positionId>:touch:<n>', '<positionId>:close', 'legend:v3', 'test:<ms>'. */
   postKey: string;
   positionId: string | null;
   kind: SignalPostKind;

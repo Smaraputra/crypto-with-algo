@@ -4,6 +4,7 @@ import {
   type SignalClose,
   type SignalDemo,
   type SignalLevels,
+  type SignalManaged,
   type SignalReasons,
   type SignalTouches,
   type TraderSignalRecord,
@@ -57,6 +58,15 @@ const signalCloseSchema = new Schema<SignalClose>(
     exitReason: { type: String, default: null },
     realisedPnl: { type: Number, required: true },
     grossPct: { type: Number, required: true },
+    exitKind: { type: String, enum: ['limit', 'market'], default: null },
+  },
+  { _id: false }
+);
+
+const signalManagedSchema = new Schema<SignalManaged>(
+  {
+    stopPrice: { type: Number, default: null },
+    entryKind: { type: String, required: true, enum: ['limit', 'fallback', 'reentry', 'market'] },
   },
   { _id: false }
 );
@@ -95,6 +105,7 @@ const traderSignalSchema = new Schema<ITraderSignal>(
     engineReason: { type: String, default: null },
     timeStopAt: { type: Number, default: null },
     levels: { type: signalLevelsSchema, default: null },
+    managed: { type: signalManagedSchema, default: null },
     reasons: { type: signalReasonsSchema, default: null },
     firstSeenAt: { type: Number, required: true },
     postable: {

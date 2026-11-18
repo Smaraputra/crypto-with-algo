@@ -895,21 +895,26 @@ describe('scripts/ops/trader-signals.ts', () => {
       const p2: TraderPositionRecord = { ...p1, positionId: 'pos-2', entryT: 100 };
       const p3: TraderPositionRecord = { ...p1, positionId: 'pos-3', entryT: 200 };
 
-      // One read per rule book (the control, then the trend rule), merged oldest entry first.
+      // One read per rule book (the control, the trend rule, the managed trend rule), merged oldest entry first.
       const p4: TraderPositionRecord = { ...p1, positionId: 'pos-4', book: 'p1a', entryT: 250 };
       const p5: TraderPositionRecord = { ...p1, positionId: 'pos-5', book: 'p1a', entryT: 50 };
+      const p6: TraderPositionRecord = { ...p1, positionId: 'pos-6', book: 't80d', entryT: 150 };
       const listPositionsSpy = vi
         .spyOn(traderStore, 'listPositions')
-        .mockImplementation(async (q) => (q?.book === 'control' ? [p1, p3, p2] : q?.book === 'p1a' ? [p4, p5] : []));
+        .mockImplementation(async (q) =>
+          q?.book === 'control' ? [p1, p3, p2] : q?.book === 'p1a' ? [p4, p5] : q?.book === 't80d' ? [p6] : []
+        );
       const resPositions = await store.listPaperPositions({ fromMs: 5 });
 
       expect(listPositionsSpy.mock.calls).toEqual([
         [{ book: 'control', fromMs: 5, limit: 1000 }],
         [{ book: 'p1a', fromMs: 5, limit: 1000 }],
+        [{ book: 't80d', fromMs: 5, limit: 1000 }],
       ]);
       expect(resPositions.map((p) => [p.positionId, p.entryT])).toEqual([
         ['pos-5', 50],
         ['pos-2', 100],
+        ['pos-6', 150],
         ['pos-3', 200],
         ['pos-4', 250],
         ['pos-1', 300],
@@ -952,6 +957,9 @@ describe('scripts/ops/trader-signals.ts', () => {
       listOrdersSpy.mockClear();
       await store.findPaperOrder({ book: 'p1a', positionId: 'pos-target', symbol: 'ETHUSDT', role: 'entry' });
       expect(listOrdersSpy.mock.calls).toEqual([[{ book: 'p1a', symbol: 'ETHUSDT', status: 'filled', limit: 1000 }]]);
+      listOrdersSpy.mockClear();
+      await store.findPaperOrder({ book: 't80d', positionId: 'pos-target', symbol: 'ETHUSDT', role: 'exit' });
+      expect(listOrdersSpy.mock.calls).toEqual([[{ book: 't80d', symbol: 'ETHUSDT', status: 'filled', limit: 1000 }]]);
       listOrdersSpy.mockClear();
       expect(await store.findPaperOrder({ book: 'manual', positionId: 'pos-target', symbol: 'ETHUSDT', role: 'entry' })).toBeNull();
       expect(await store.findPaperOrder({ book: 'nonsense', positionId: 'pos-target', symbol: 'ETHUSDT', role: 'entry' })).toBeNull();
