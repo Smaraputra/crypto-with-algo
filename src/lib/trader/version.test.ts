@@ -13,7 +13,7 @@ describe('trader engine version', () => {
   it('has last version equal to ENGINE_VERSION', () => {
     const last = ENGINE_CHANGES[ENGINE_CHANGES.length - 1];
     expect(last.version).toBe(ENGINE_VERSION);
-    expect(ENGINE_VERSION).toBe(2);
+    expect(ENGINE_VERSION).toBe(3);
   });
 
   it('has valid YYYY-MM-DD dates', () => {

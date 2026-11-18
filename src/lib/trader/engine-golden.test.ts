@@ -23,7 +23,8 @@ import { TraderEngine, type EngineBookConfig, type EngineConfig, type EngineDeps
 import type { FundingRow } from './funding';
 import type { PerpScoreOutcome } from './perp-score';
 import { CONTROL_RULE } from './rules';
-import { P1A_RULE } from './rules-tail';
+import { P1A_RULE, T80_RULE, T80D_RULE } from './rules-tail';
+import type { StopUnitsResult } from './stop-units';
 import type { TraderBook } from './types';
 
 const FIXTURE = path.join(__dirname, '../../__fixtures__/trader-engine-golden.json');
@@ -64,6 +65,8 @@ const outcomesFor = (barT: number): PerpScoreOutcome[] =>
       score,
       tier: 'neutral',
       confidence: 0.5,
+      // The bar's close: not stored with the score row, read only by a managed book's limit entry.
+      close: BASE[symbol],
       components: [
         { category: 'trend', score: trend, weight: 0.4 },
         { category: 'momentum', score: 5, weight: 0.6 },
@@ -278,5 +281,36 @@ describe('engine golden record (market path, books control, p1a, manual)', () =>
     expect(setup.store.readings.some((r) => r.source === 'engine')).toBe(true);
     expect(new Set(setup.store.positions.map((p) => p.book))).toEqual(new Set(['control', 'p1a']));
     expect(setup.store.state.leaseOwner).toBe('engine-golden-0002');
+  });
+
+  it('the rows of control, p1a and manual are unchanged with the two version 3 books configured', async () => {
+    const base = makeTestSetup().config.books[0];
+    const extra: EngineBookConfig[] = [
+      { ...base, book: 't80', rule: T80_RULE },
+      { ...base, book: 't80d', rule: T80D_RULE },
+    ];
+    const units: StopUnitsResult = {
+      units: new Map(SYMBOLS.map((symbol) => [symbol, { pct: 0.02, medianTrueRangePct: 0.01, ranges: 1000, flooredOrCapped: false }])),
+      missing: [],
+    };
+    const run = await runGolden(goldenConfig(extra), { stopUnits: async () => units });
+    // The new books did trade in the run, so the comparison is not empty.
+    expect(run.setup.store.orders.some((o) => o.book === 't80')).toBe(true);
+    expect(run.setup.store.orders.some((o) => o.book === 't80d')).toBe(true);
+    // Leave out what names every book (the start rows, the logs, the tick reports, the funding asks).
+    const comparable = (snap: Record<string, unknown>) => {
+      const rest = Object.fromEntries(
+        Object.entries(snap).filter(([key]) => !['logs', 'reports', 'fetchFundingCalls'].includes(key))
+      ) as Record<string, unknown>;
+      return {
+        ...rest,
+        audit: (rest.audit as Array<{ kind: string }>).filter((a) => a.kind !== 'engine_start'),
+        // A fill id is its order's id plus a suffix, which the id normaliser does not reach: rebuild it
+        // from the normalised order id.
+        fills: (rest.fills as Array<{ fillId: string; orderId: string }>).map((f) => ({ ...f, fillId: `${f.orderId}:${f.fillId.split(':').pop()}` })),
+      };
+    };
+    const recorded = JSON.parse(fs.readFileSync(FIXTURE, 'utf8'));
+    expect(comparable(snapshotOf(run))).toEqual(comparable(recorded));
   });
 });

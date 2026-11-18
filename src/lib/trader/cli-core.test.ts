@@ -526,10 +526,27 @@ describe('parseTraderArgs', () => {
   describe('TRADER_USAGE', () => {
     it('lists every command with its flags, one line each', () => {
       const lines = TRADER_USAGE.trim().split('\n');
-      expect(lines).toHaveLength(24);
+      expect(lines).toHaveLength(25);
       for (const line of lines) {
         expect(line.startsWith('trader.ts ')).toBe(true);
       }
+    });
+  });
+
+  describe('pairs', () => {
+    it('parses the signal and an optional span, and refuses an unknown signal or a span that ends first', () => {
+      expect(parseTraderArgs(['pairs', '--signal', 't80'], fixedNow)).toEqual({ command: { name: 'pairs', signal: 't80' }, caller: 'cli' });
+      expect(parseTraderArgs(['pairs', '--signal', 't80', '--from', '2026-11-18', '--to', '2026-11-25'], fixedNow).command).toEqual({
+        name: 'pairs',
+        signal: 't80',
+        fromMs: Date.UTC(2026, 10, 18),
+        toMs: Date.UTC(2026, 10, 25),
+      });
+      expect(() => parseTraderArgs(['pairs'], fixedNow)).toThrow('pairs command requires --signal');
+      expect(() => parseTraderArgs(['pairs', '--signal', 'p1a'], fixedNow)).toThrow('--signal must be one of t80');
+      expect(() => parseTraderArgs(['pairs', '--signal', 'constructor'], fixedNow)).toThrow('--signal must be one of t80');
+      expect(() => parseTraderArgs(['pairs', '--signal', 't80', '--from', '2026-11-25', '--to', '2026-11-18'], fixedNow)).toThrow('must be strictly after');
+      expect(() => parseTraderArgs(['pairs', '--signal', 't80', '--book', 't80'], fixedNow)).toThrow();
     });
   });
 });

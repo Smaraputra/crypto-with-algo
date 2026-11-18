@@ -58,6 +58,10 @@ export const ENTRY_SKIP_REASONS = [
   // The tail rule's own two:
   'short_history',
   'inside_cutoffs',
+  // A managed book with a protective stop enters no coin whose stop distance is unknown.
+  'no_stop_unit',
+  // A managed book enters no coin whose stop would lie beyond the liquidation price.
+  'stop_beyond_liquidation',
 ] as const;
 export type EntrySkipReason = (typeof ENTRY_SKIP_REASONS)[number];
 

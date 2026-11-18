@@ -15,7 +15,7 @@ import { scorePerpBars } from '@/lib/trader/perp-score';
 import { explainOrder, getPerformance, getStatus } from '@/lib/trader/queries';
 import { listReadingWindow } from '@/lib/trader/readings-store';
 import { CONTROL_RULE, controlEntries, type RuleScore } from '@/lib/trader/rules';
-import { BOOK_RULES, P1A_RULE, tailEntries, type TailDetail } from '@/lib/trader/rules-tail';
+import { BOOK_RULES, P1A_RULE, tailEntries, type TailDetail, type TailRuleConfig } from '@/lib/trader/rules-tail';
 import { SCORER_CONFIG_VERSION } from '@/lib/signals/config-version';
 import {
   CLOSED_SIGNALS_READ_CAP,
@@ -28,6 +28,7 @@ import {
 import { summariseSignals } from '@/lib/trader/signals/record';
 import { SIGNAL_RULES } from '@/lib/trader/signals/types';
 import { trendOfComponents } from '@/lib/trader/trend-readings';
+import { PAIR_EXIT_GRACE_MS, PAIR_SIGNALS, pairReport } from '@/lib/trader/pairs';
 
 import {
   appendAudit,
@@ -37,6 +38,7 @@ import {
   listFills,
   listFunding,
   listOrders,
+  listPairRows,
   listPositions,
   listScores,
   patchEngineState,
@@ -294,6 +296,26 @@ export async function runTraderCommand(
       });
       break;
     }
+    case 'pairs': {
+      // The pair report of a signal's two twins (engine version 3): counts always, means only at 100
+      // closed pairs. Read only. From the start of time to now unless a span is given.
+      const twins = PAIR_SIGNALS[command.signal];
+      const fromMs = command.fromMs ?? 0;
+      const toMs = command.toMs ?? now;
+      const rows = await listPairRows({
+        books: [twins.staticBook, twins.dynamicBook],
+        fromMs,
+        toMs,
+        exitGraceMs: PAIR_EXIT_GRACE_MS,
+      });
+      result = {
+        signal: command.signal,
+        fromMs,
+        toMs,
+        ...pairReport({ staticBook: twins.staticBook, dynamicBook: twins.dynamicBook, ...rows }),
+      };
+      break;
+    }
     case 'changes': {
       result = ENGINE_CHANGES;
       break;
@@ -353,6 +375,25 @@ export async function runTraderCommand(
         open: [],
         pendingEntrySymbols: [],
       });
+      // Every trend rule's dry decision on the same reading and window (P1-A, T80 and its dynamic
+      // twin rank over the same 1,080 bars). The dynamic twin's stop distance and exits are not dry
+      // run here: its entries also need the bar's stop unit.
+      const tails = BOOK_RULES.filter((r): r is TailRuleConfig => r.kind === 'tail').map((r) => ({
+        book: r.book,
+        ruleId: r.ruleId,
+        managed: r.managed !== undefined,
+        decision:
+          r.lookbackBars === P1A_RULE.lookbackBars
+            ? tailEntries({
+                config: r,
+                barT,
+                now: barT + barMs,
+                readings: [{ symbol: command.symbol, barT, reading, history }],
+                open: [],
+                pendingEntrySymbols: [],
+              })
+            : null,
+      }));
       result = {
         symbol: command.symbol,
         barT,
@@ -366,6 +407,7 @@ export async function runTraderCommand(
           windowError,
           decision: tailDecision,
         },
+        tails,
         note: 'dry run on perpetual bars, nothing stored',
       };
       break;

@@ -1,3 +1,4 @@
+import { PAIR_SIGNALS, type PairSignal } from '@/lib/trader/pairs';
 import { z } from 'zod';
 import { SIGNAL_SYMBOLS } from '@/lib/signals/signal-symbols';
 import { parseTimeValue, type TraderCommand } from './cli-core';
@@ -25,6 +26,7 @@ export const READ_COMMANDS = [
   'evaluate',
   'demo',
   'signals',
+  'pairs',
 ] as const;
 
 /**
@@ -86,6 +88,7 @@ const ALLOWED_PARAMS: Record<string, ReadonlySet<string>> = {
   'demo-flatten': new Set([]),
   signals: new Set(['limit']),
   'signals-mute': new Set([]),
+  pairs: new Set(['signal', 'from', 'to']),
 };
 
 const REQUIRED_PARAMS: Record<string, readonly string[]> = {
@@ -93,6 +96,7 @@ const REQUIRED_PARAMS: Record<string, readonly string[]> = {
   explain: ['orderId'],
   performance: ['book', 'from'],
   evaluate: ['symbol'],
+  pairs: ['signal'],
 };
 
 const bookSchema = z
@@ -207,6 +211,16 @@ export function parseApiCommand(
   let parsedOrderId: string | undefined;
   let parsedFromMs: number | undefined;
   let parsedToMs: number | undefined;
+  let parsedSignal: PairSignal | undefined;
+
+  if (query.has('signal') && !repeatedKeys.has('signal')) {
+    const raw = query.get('signal')!;
+    if (Object.prototype.hasOwnProperty.call(PAIR_SIGNALS, raw)) {
+      parsedSignal = raw as PairSignal;
+    } else {
+      issues.push({ param: 'signal', message: `must be one of ${Object.keys(PAIR_SIGNALS).join(', ')}` });
+    }
+  }
 
   if (query.has('book') && !repeatedKeys.has('book')) {
     const raw = query.get('book')!;
@@ -391,6 +405,13 @@ export function parseApiCommand(
       return {
         name: 'signals',
         ...(parsedLimit !== undefined && { limit: parsedLimit }),
+      };
+    case 'pairs':
+      return {
+        name: 'pairs',
+        signal: parsedSignal!,
+        ...(parsedFromMs !== undefined && { fromMs: parsedFromMs }),
+        ...(parsedToMs !== undefined && { toMs: parsedToMs }),
       };
     case 'pause':
     case 'resume':
