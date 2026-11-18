@@ -952,4 +952,27 @@ describe('execution-limit', () => {
     expect(await exitAt('long', 101.0, 101.2)).toBe(101.2);
     expect(await exitAt('short', 99.0, 99.2)).toBe(99.0);
   });
+
+  it('14. placeLimitExit refused by the broker (a stale quote) writes no order row and no audit row, like a refused market exit', async () => {
+    const { store, orders, audits } = makeFakeStore();
+    const broker = new PaperBroker(defaultBrokerConfig);
+    broker.onQuote({ symbol: 'BTCUSDT', bid: 101.0, ask: 101.1, t: 1000 }, 1000);
+    const now = 1000 + 5001; // older than quoteStaleMs 5000
+    const position: TraderPositionRecord = { ...baseLongPosition, positionId: 'pos-stale', side: 'long', qty: 1, entryPrice: 100 };
+    const riskOrder: RiskOrder = {
+      role: 'exit',
+      symbol: 'BTCUSDT',
+      side: 'sell',
+      qty: 1,
+      position: { symbol: 'BTCUSDT', status: 'open', side: 'long', qty: 1, pendingExitQty: 0 },
+    };
+    const res = await placeLimitExit(
+      { position, riskOrder, riskState: baseRiskState, caps: defaultCaps, filter: defaultFilter, ruleId: 'r', reason: 'time stop reached', now, caller: 'engine', restMs: 900_000 },
+      { store, broker, newId: makeIdGen('ord'), engineVersion: 3 }
+    );
+    expect(res).toEqual({ status: 'rejected', reason: 'no_fresh_quote' });
+    expect(orders).toEqual([]);
+    expect(audits).toEqual([]);
+    expect(broker.resting()).toEqual([]);
+  });
 });

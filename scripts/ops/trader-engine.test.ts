@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
+  maxTraderTickMs,
   readTraderEnv,
   traderMarkets,
   TRADER_BROKER_CONFIG,
@@ -55,6 +56,14 @@ describe('readTraderEnv', () => {
       TRADER_TICK_MS: '500',
     });
     expect(env.tickMs).toBe(500);
+  });
+
+  it('caps TRADER_TICK_MS where a limit order still arrives: 3000 ms gap minus 150 ms latency minus 1000 ms is 1850', () => {
+    expect(maxTraderTickMs()).toBe(1850);
+    expect(readTraderEnv({ MONGODB_URI: 'mongodb://localhost:27017/db', TRADER_TICK_MS: '1850' }).tickMs).toBe(1850);
+    expect(() => readTraderEnv({ MONGODB_URI: 'mongodb://localhost:27017/db', TRADER_TICK_MS: '1851' })).toThrow(
+      'TRADER_TICK_MS must be 250 to 1850, got 1851'
+    );
   });
 
   it('throws when TRADER_BINANCE_WS_URL does not start with ws:// or wss://', () => {

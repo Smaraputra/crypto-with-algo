@@ -531,44 +531,9 @@ export async function placeLimitExit(
     throw new Error(`expected broker event, got ${events.length}`);
   }
 
+  // A refused exit writes nothing, as a refused market exit writes nothing: the engine tries again on
+  // the next tick, and a row per try would fill the store during a feed outage.
   if (firstEvent.kind === 'rejected') {
-    const orderRecord: TraderOrderRecord = {
-      orderId,
-      book: position.book,
-      engineVersion: deps.engineVersion,
-      ruleId,
-      symbol: position.symbol,
-      side: riskOrder.side,
-      type: 'limit',
-      role: 'exit',
-      limitPrice,
-      qty: position.qty,
-      status: 'rejected',
-      positionId: position.positionId,
-      signalBarT: null,
-      replacesOrderId: null,
-      reason,
-      createdAt: now,
-      expiresAt,
-      closedAt: now,
-      closeReason: firstEvent.reason,
-    };
-    await deps.store.insertOrder(orderRecord);
-    await deps.store.appendAudit({
-      t: now,
-      kind: 'order_rejected',
-      caller,
-      engineVersion: deps.engineVersion,
-      book: position.book,
-      symbol: position.symbol,
-      detail: {
-        orderId,
-        symbol: position.symbol,
-        reason: firstEvent.reason,
-        role: 'exit',
-        positionId: position.positionId,
-      },
-    });
     return {
       status: 'rejected',
       reason: firstEvent.reason,

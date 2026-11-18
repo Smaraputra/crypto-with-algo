@@ -848,6 +848,19 @@ export class TraderEngine {
       // A book that could not be read may still hold positions, so the request stays open.
       let anyRemainingOpen = unreadBooks.size > 0;
 
+      // A resting entry would open a position after the flatten. It is cancelled, and the request
+      // stays open until every cancel has landed.
+      for (const p of this.pendingEntries.values()) {
+        if (p.cancelCause === null) {
+          p.cancelCause = 'flatten';
+          this.deps.broker.cancel(p.orderId, now);
+          this.log('info', { event: 'pending_entry_cancel', orderId: p.orderId, book: p.book, symbol: p.symbol, cause: 'flatten' });
+        }
+      }
+      if (this.pendingEntries.size > 0) {
+        anyRemainingOpen = true;
+      }
+
       for (const bookConfig of this.config.books) {
         const book = bookConfig.book;
         const view = bookViews.get(book);
