@@ -2,6 +2,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
+import { PaperBroker } from './paper-broker';
 import { CONTROL_RULE } from './rules';
 import { P1A_RULE, type TailRuleConfig } from './rules-tail';
 import {
@@ -128,6 +129,10 @@ describe('TraderEngine', () => {
 
     const cancelAudit = setup.store.audit.find((a) => a.kind === 'order_cancelled');
     expect(cancelAudit).toBeDefined();
+    // The resting entry of the earlier process is lost, and named so.
+    expect(setup.store.audit.filter((a) => a.kind === 'entry_lost').map((a) => a.detail)).toEqual([
+      { orderId: 'old-resting-1', symbol: 'BTCUSDT', signalBarT: null, cause: 'engine restart' },
+    ]);
 
     const startAudit = setup.store.audit.find((a) => a.kind === 'engine_start');
     expect(startAudit).toBeDefined();
@@ -1851,6 +1856,83 @@ describe('TraderEngine', () => {
     await expect(
       store.patchEngineState({ lastEvaluatedBarT: Number.NaN })
     ).rejects.toThrow(RangeError);
+  });
+
+  describe('Start never restores a resting order', () => {
+    const restingLimit = (orderId: string, role: 'entry' | 'exit', reason: string): TraderOrderRecord => ({
+      orderId,
+      book: 'control',
+      engineVersion: 3,
+      ruleId: 'some-rule',
+      symbol: 'ETHUSDT',
+      side: 'sell',
+      type: 'limit',
+      role,
+      limitPrice: 50.1,
+      qty: 1,
+      status: 'resting',
+      positionId: role === 'exit' ? `pos-${orderId}` : null,
+      signalBarT: role === 'entry' ? T - 14_400_000 : null,
+      replacesOrderId: null,
+      reason,
+      createdAt: T - 60_000,
+      expiresAt: T + 840_000,
+      closedAt: null,
+      closeReason: null,
+    });
+
+    it('cancels resting limit entries and exits of an earlier process: entry_lost, exit_lost for an information exit, nothing more for a time stop', async () => {
+      const setup = makeTestSetup();
+      setup.store.orders.push(
+        restingLimit('lim-entry', 'entry', 'trend reading above its 80th percentile'),
+        restingLimit('lim-info', 'exit', 'reading fell back: 31.20 < 60th pct 36.10'),
+        restingLimit('lim-time', 'exit', 'time stop reached')
+      );
+      await new TraderEngine(setup.config, setup.deps).start(T);
+
+      for (const id of ['lim-entry', 'lim-info', 'lim-time']) {
+        const o = setup.store.orders.find((x) => x.orderId === id)!;
+        expect(o.status).toBe('cancelled');
+        expect(o.closeReason).toBe('engine restart');
+        expect(o.closedAt).toBe(T);
+      }
+      expect(setup.store.audit.filter((a) => a.kind === 'order_cancelled')).toHaveLength(3);
+      expect(setup.store.audit.filter((a) => a.kind === 'entry_lost').map((a) => a.detail)).toEqual([
+        { orderId: 'lim-entry', symbol: 'ETHUSDT', signalBarT: T - 14_400_000, cause: 'engine restart' },
+      ]);
+      expect(setup.store.audit.filter((a) => a.kind === 'exit_lost').map((a) => a.detail)).toEqual([
+        { orderId: 'lim-info', positionId: 'pos-lim-info', reason: 'reading fell back: 31.20 < 60th pct 36.10', cause: 'engine restart' },
+      ]);
+      expect(setup.broker.resting()).toEqual([]);
+    });
+
+    it('refuses to start with a broker that already holds a resting order, before writing anything', async () => {
+      const setup = makeTestSetup();
+      const restored = new PaperBroker(
+        { makerFee: 0.0002, takerFee: 0.0005, marketSlippageBps: 2, quoteStaleMs: 5000, ackLatencyMs: 100, maxFutureSkewMs: 100, maxArrivalGapMs: 3000 },
+        {
+          now: T,
+          orders: [
+            {
+              orderId: 'restored-1',
+              symbol: 'BTCUSDT',
+              side: 'buy',
+              type: 'limit',
+              limitPrice: 100,
+              qty: 1,
+              tickSize: 0.1,
+              createdAt: T - 1000,
+              expiresAt: null,
+              arrived: true,
+            },
+          ],
+        }
+      );
+      const engine = new TraderEngine(setup.config, { ...setup.deps, broker: restored });
+      await expect(engine.start(T)).rejects.toThrow('the broker must start empty');
+      expect(setup.store.callHistory).toEqual([]);
+      expect(setup.store.state.leaseOwner).toBeNull();
+    });
   });
 
   describe('Start check of books that hold open positions and are not configured', () => {

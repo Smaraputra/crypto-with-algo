@@ -23,6 +23,7 @@ import type { PaperBroker } from './paper-broker';
 import type { PerpScoreOutcome } from './perp-score';
 import { buildOperatorFlatten, dailyLossStopHit, type RiskCaps, type RiskOrder } from './risk';
 import {
+  TIME_STOP_REASON,
   controlEntries,
   controlExits,
   type EntryDecision,
@@ -339,6 +340,11 @@ export class TraderEngine {
     if (!Number.isFinite(now)) {
       throw new RangeError('now must be a finite number');
     }
+    // The engine never restores a resting order: the store rows of an earlier process are cancelled
+    // below, so a broker that already holds orders could fill what the store says is cancelled.
+    if (this.deps.broker.resting().length > 0) {
+      throw new RangeError('the broker must start empty: the engine never restores resting orders');
+    }
 
     const acquired = await this.deps.store.acquireEngineLease({
       owner: this.deps.instanceId,
@@ -403,6 +409,29 @@ export class TraderEngine {
         symbol: order.symbol,
         detail: { orderId: order.orderId, reason: 'engine restart' },
       });
+      // What the cancel lost: an entry is lost, an exit is lost unless it was a time stop, which fires
+      // again on its own.
+      if (order.role === 'entry') {
+        await this.deps.store.appendAudit({
+          t: now,
+          kind: 'entry_lost',
+          caller: 'engine',
+          engineVersion: this.config.engineVersion,
+          book: order.book,
+          symbol: order.symbol,
+          detail: { orderId: order.orderId, symbol: order.symbol, signalBarT: order.signalBarT, cause: 'engine restart' },
+        });
+      } else if (order.reason !== TIME_STOP_REASON) {
+        await this.deps.store.appendAudit({
+          t: now,
+          kind: 'exit_lost',
+          caller: 'engine',
+          engineVersion: this.config.engineVersion,
+          book: order.book,
+          symbol: order.symbol,
+          detail: { orderId: order.orderId, positionId: order.positionId, reason: order.reason, cause: 'engine restart' },
+        });
+      }
     }
 
     // 3. renewEngineLease

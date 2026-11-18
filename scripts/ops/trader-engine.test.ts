@@ -140,6 +140,11 @@ describe('traderEngineConfig and TRADER_BROKER_CONFIG', () => {
     expect(config.interval).toBe(CONTROL_RULE.interval);
   });
 
+  it('the production broker config: 150 ms to reach the venue, an arrival judged on a quote at most 3 s later, an empty book', () => {
+    expect(TRADER_BROKER_CONFIG).toMatchObject({ marketSlippageBps: 2, quoteStaleMs: 1500, ackLatencyMs: 150, maxFutureSkewMs: 100, maxArrivalGapMs: 3000 });
+    expect(new PaperBroker(TRADER_BROKER_CONFIG).resting()).toEqual([]);
+  });
+
   it('instantiates TraderEngine with fake deps and PaperBroker without throwing', () => {
     const broker = new PaperBroker(TRADER_BROKER_CONFIG);
     expect(broker).toBeDefined();
