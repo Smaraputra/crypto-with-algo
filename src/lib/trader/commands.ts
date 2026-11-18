@@ -28,6 +28,7 @@ import {
 import { summariseSignals } from '@/lib/trader/signals/record';
 import { SIGNAL_RULES } from '@/lib/trader/signals/types';
 import { trendOfComponents } from '@/lib/trader/trend-readings';
+import { PAIR_EXIT_GRACE_MS, PAIR_SIGNALS, pairReport } from '@/lib/trader/pairs';
 
 import {
   appendAudit,
@@ -37,6 +38,7 @@ import {
   listFills,
   listFunding,
   listOrders,
+  listPairRows,
   listPositions,
   listScores,
   patchEngineState,
@@ -292,6 +294,26 @@ export async function runTraderCommand(
         toMs: command.toMs,
         limit: command.limit ?? 100,
       });
+      break;
+    }
+    case 'pairs': {
+      // The pair report of a signal's two twins (engine version 3): counts always, means only at 100
+      // closed pairs. Read only. From the start of time to now unless a span is given.
+      const twins = PAIR_SIGNALS[command.signal];
+      const fromMs = command.fromMs ?? 0;
+      const toMs = command.toMs ?? now;
+      const rows = await listPairRows({
+        books: [twins.staticBook, twins.dynamicBook],
+        fromMs,
+        toMs,
+        exitGraceMs: PAIR_EXIT_GRACE_MS,
+      });
+      result = {
+        signal: command.signal,
+        fromMs,
+        toMs,
+        ...pairReport({ staticBook: twins.staticBook, dynamicBook: twins.dynamicBook, ...rows }),
+      };
       break;
     }
     case 'changes': {

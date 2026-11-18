@@ -1,5 +1,14 @@
 import type { TraderAuditRecord, TraderBook, TraderOrderRecord, TraderPositionRecord } from './types';
 
+/** The paired signals: each has a static twin and a dynamic twin book (engine version 3). */
+export const PAIR_SIGNALS = {
+  t80: { staticBook: 't80', dynamicBook: 't80d' },
+} as const satisfies Record<string, { staticBook: TraderBook; dynamicBook: TraderBook }>;
+export type PairSignal = keyof typeof PAIR_SIGNALS;
+
+/** How long after the span the exits of its positions are still read: the longest hold plus its rest. */
+export const PAIR_EXIT_GRACE_MS = 2 * 86_400_000;
+
 /** No mean of any kind is shown below this many closed pairs. Fixed before the first trade. */
 export const PAIR_MIN_N = 100;
 

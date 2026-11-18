@@ -715,6 +715,43 @@ export async function listAudit(q?: {
   return docs.map((d) => mapAudit(d as unknown as TraderAuditRecord));
 }
 
+/**
+ * Every row a pair report reads for the given books, with no row cap: entry orders created and
+ * positions entered in [fromMs, toMs), exit orders created in [fromMs, toMs + exitGraceMs) (so a
+ * position entered in the span is found closed), and the evaluate, entry_lost, risk_block and
+ * entry_skipped audit rows of [fromMs, toMs). Oldest first.
+ */
+export async function listPairRows(q: {
+  books: readonly TraderBook[];
+  fromMs: number;
+  toMs: number;
+  exitGraceMs: number;
+}): Promise<{ orders: TraderOrderRecord[]; positions: TraderPositionRecord[]; audit: TraderAuditRecord[] }> {
+  const books = q.books.map((b) => assertBook(b));
+  assertFinite('fromMs', q.fromMs);
+  assertFinite('toMs', q.toMs);
+  assertFinite('exitGraceMs', q.exitGraceMs);
+  const [entryDocs, exitDocs, positionDocs, auditDocs] = await Promise.all([
+    TraderOrder.find({ book: { $in: books }, role: 'entry', createdAt: { $gte: q.fromMs, $lt: q.toMs } }).sort({ createdAt: 1 }).lean(),
+    TraderOrder.find({ book: { $in: books }, role: 'exit', createdAt: { $gte: q.fromMs, $lt: q.toMs + q.exitGraceMs } })
+      .sort({ createdAt: 1 })
+      .lean(),
+    TraderPosition.find({ book: { $in: books }, entryT: { $gte: q.fromMs, $lt: q.toMs } }).sort({ entryT: 1 }).lean(),
+    TraderAudit.find({
+      book: { $in: books },
+      kind: { $in: ['evaluate', 'entry_lost', 'risk_block', 'entry_skipped'] },
+      t: { $gte: q.fromMs, $lt: q.toMs },
+    })
+      .sort({ t: 1 })
+      .lean(),
+  ]);
+  return {
+    orders: [...entryDocs, ...exitDocs].map((d) => mapOrder(d as unknown as TraderOrderRecord)),
+    positions: positionDocs.map((d) => mapPosition(d as unknown as TraderPositionRecord)),
+    audit: auditDocs.map((d) => mapAudit(d as unknown as TraderAuditRecord)),
+  };
+}
+
 /** Audit rows whose detail.orderId equals orderId, oldest first, at most MAX_LIST_LIMIT. */
 export async function listAuditForOrder(orderId: string): Promise<TraderAuditRecord[]> {
   assertId('orderId', orderId);

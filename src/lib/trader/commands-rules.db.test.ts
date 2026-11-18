@@ -418,4 +418,44 @@ describe('runTraderCommand with two rules', () => {
     expect(again.tail.windowError).toBeNull();
     expect(again.tail.decision.intents.map((i) => i.side)).toEqual(['long']);
   });
+
+  it('pairs reads both twins of a signal, joins their entries by signal bar and coin, and shows counts only below 100 closed pairs', async () => {
+    const at = barClose + 76_000;
+    const row = (orderId: string, book: TraderBook, symbol: string, over: Record<string, unknown> = {}) => ({
+      ...order(orderId, book, 3, barT, symbol, at),
+      ruleId: book,
+      positionId: `pos-${orderId}`,
+      ...over,
+    });
+    await insertOrder(row('s-btc', 't80', 'BTCUSDT'));
+    await insertOrder(row('d-btc', 't80d', 'BTCUSDT', { type: 'limit', limitPrice: 100 }));
+    await insertOrder(row('s-eth', 't80', 'ETHUSDT'));
+    // Another book and a row before the span are not read.
+    await insertOrder(row('p-btc', 'p1a', 'BTCUSDT'));
+    await insertOrder(row('s-old', 't80', 'SOLUSDT', { createdAt: barClose - 30 * 86_400_000 }));
+    await appendAudit({ t: at, kind: 'evaluate', caller: 'engine', engineVersion: 3, book: 't80d', symbol: null, detail: { barT, skips: [{ symbol: 'ETHUSDT', reason: 'no_stop_unit', score: 8 }] } });
+
+    const report = (await runTraderCommand(
+      { command: { name: 'pairs', signal: 't80', fromMs: barClose - 86_400_000, toMs: barClose + 3_600_000 }, caller: 'c' },
+      deps,
+      'cli'
+    )) as Record<string, unknown>;
+    // Without a span the report ends now: the rows written after now are not read.
+    const untilNow = (await runTraderCommand({ command: { name: 'pairs', signal: 't80' }, caller: 'c' }, deps, 'cli')) as Record<string, unknown>;
+    expect(untilNow).toMatchObject({ fromMs: 0, toMs: fixedNow, entries: { static: 1, dynamic: 0 } });
+    expect(report).toMatchObject({
+      signal: 't80',
+      fromMs: barClose - 86_400_000,
+      toMs: barClose + 3_600_000,
+      staticBook: 't80',
+      dynamicBook: 't80d',
+      entries: { static: 2, dynamic: 1 },
+      dynamicEntryKinds: { maker: 1, fallback: 0, market: 0 },
+      pairs: 1,
+      closedPairs: 0,
+      unpaired: { onlyStatic: { no_stop_unit: 1 }, onlyDynamic: {} },
+      means: null,
+      meansWithheld: 'fewer than 100 closed pairs',
+    });
+  });
 });

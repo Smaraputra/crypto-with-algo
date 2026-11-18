@@ -27,6 +27,7 @@ describe('api-core', () => {
       evaluate: 'symbol=BTCUSDT',
       demo: '',
       signals: '',
+      pairs: 'signal=t80',
     };
 
     for (const name of READ_COMMANDS) {
@@ -617,5 +618,27 @@ describe('api-core', () => {
       expect(apiErr.issues).toEqual([{ param: '(unknown)', message: 'unknown parameter' }]);
       expect(JSON.stringify(apiErr.issues)).not.toContain('book[$ne]');
     }
+  });
+
+  it('pairs: the signal is required and must be a known one, from and to are optional', () => {
+    expect(parseApiCommand('pairs', 'GET', new URLSearchParams('signal=t80'), fixedNow)).toEqual({ name: 'pairs', signal: 't80' });
+    expect(parseApiCommand('pairs', 'GET', new URLSearchParams('signal=t80&from=2026-11-18&to=2026-11-25'), fixedNow)).toEqual({
+      name: 'pairs',
+      signal: 't80',
+      fromMs: Date.UTC(2026, 10, 18),
+      toMs: Date.UTC(2026, 10, 25),
+    });
+    const refused = (query: string) => {
+      try {
+        parseApiCommand('pairs', 'GET', new URLSearchParams(query), fixedNow);
+        return null;
+      } catch (err) {
+        return (err as { issues: unknown }).issues;
+      }
+    };
+    expect(refused('')).toEqual([{ param: 'signal', message: 'required' }]);
+    expect(refused('signal=p1a')).toEqual([{ param: 'signal', message: 'must be one of t80' }]);
+    expect(refused('signal=toString')).toEqual([{ param: 'signal', message: 'must be one of t80' }]);
+    expect(() => parseApiCommand('pairs', 'POST', new URLSearchParams('signal=t80'), fixedNow)).toThrow('Method not allowed');
   });
 });
