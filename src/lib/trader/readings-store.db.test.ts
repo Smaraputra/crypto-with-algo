@@ -11,7 +11,7 @@ import {
   insertReading,
   listReadingWindow,
 } from './readings-store';
-import type { TraderReadingRecord } from './types';
+import { READING_KINDS, type TraderReadingRecord } from './types';
 
 let mongoServer: MongoMemoryServer;
 
@@ -272,7 +272,7 @@ describe('readings-store', () => {
     expect(res).toEqual([]);
   });
 
-  it('9. Values that are not finite are refused before any write: value of NaN, Infinity and -Infinity each reject with a RangeError and the collection stays empty. The same for a barT off the 4h grid, a candles of 0, a candles of 1.5, a scorerVersion of 0, a kind of \'momentum\' and a source of \'manual\'.', async () => {
+  it('9. Values that are not finite are refused before any write: value of NaN, Infinity and -Infinity each reject with a RangeError and the collection stays empty. The same for a barT off the 4h grid, a candles of 0, a candles of 1.5, a scorerVersion of 0, a kind of \'volume\' and a source of \'manual\'.', async () => {
     await expect(insertReading(reading({ value: NaN }))).rejects.toThrow(RangeError);
     await expect(insertReading(reading({ value: Infinity }))).rejects.toThrow(RangeError);
     await expect(insertReading(reading({ value: -Infinity }))).rejects.toThrow(RangeError);
@@ -280,7 +280,7 @@ describe('readings-store', () => {
     await expect(insertReading(reading({ candles: 0 }))).rejects.toThrow(RangeError);
     await expect(insertReading(reading({ candles: 1.5 }))).rejects.toThrow(RangeError);
     await expect(insertReading(reading({ scorerVersion: 0 }))).rejects.toThrow(RangeError);
-    await expect(insertReading(reading({ kind: 'momentum' as never }))).rejects.toThrow(RangeError);
+    await expect(insertReading(reading({ kind: 'volume' as never }))).rejects.toThrow(RangeError);
     await expect(insertReading(reading({ source: 'manual' as never }))).rejects.toThrow(RangeError);
 
     expect(await TraderReading.countDocuments()).toBe(0);
@@ -433,5 +433,31 @@ describe('readings-store', () => {
     await ensureReadingIndexes();
     expect(await insertReading(reading({ value: 1 }))).toBe(true);
     expect(await insertReading(reading({ value: 2 }))).toBe(false);
+  });
+
+  it('17. The four kinds are four histories: one reading of each kind (trend, price4, momentum, supertrend) for the same coin and bar inserts as its own row, getReading returns each kind\'s own value, a window of one kind holds only that kind, and a second write of a kind is refused while the others stay.', async () => {
+    const values = { trend: 42.5, price4: 17.25, momentum: -8.5, supertrend: -1 } as const;
+    for (const kind of READING_KINDS) {
+      await expect(insertReading(reading({ kind, value: values[kind] }))).resolves.toBe(true);
+    }
+    expect(await TraderReading.countDocuments({})).toBe(4);
+    for (const kind of READING_KINDS) {
+      const doc = await getReading({ symbol: 'XRPUSDT', interval: '4h', kind, scorerVersion: 8, barT: BAR * 10 });
+      expect(doc?.value).toBe(values[kind]);
+      expect(doc?.kind).toBe(kind);
+      const window = await listReadingWindow({
+        symbol: 'XRPUSDT',
+        interval: '4h',
+        kind,
+        scorerVersion: 8,
+        fromBarT: BAR * 10,
+        toBarT: BAR * 10,
+      });
+      expect(window).toEqual([{ barT: BAR * 10, value: values[kind] }]);
+    }
+    await expect(insertReading(reading({ kind: 'supertrend', value: 1 }))).resolves.toBe(false);
+    const kept = await getReading({ symbol: 'XRPUSDT', interval: '4h', kind: 'supertrend', scorerVersion: 8, barT: BAR * 10 });
+    expect(kept?.value).toBe(-1);
+    expect(await TraderReading.countDocuments({})).toBe(4);
   });
 });
