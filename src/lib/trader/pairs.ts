@@ -1,0 +1,440 @@
+import type { TraderAuditRecord, TraderBook, TraderOrderRecord, TraderPositionRecord } from './types';
+
+/** No mean of any kind is shown below this many closed pairs. Fixed before the first trade. */
+export const PAIR_MIN_N = 100;
+
+export type EntryKind = 'maker' | 'fallback' | 'market';
+export type ExitCategory = 'time_stop' | 'stop' | 'information' | 'liquidation' | 'flatten' | 'other';
+
+export interface PairMeans {
+  /** Mean of (dynamic minus static) realised PnL over entry notional (qty times entry price), net of fees and funding. */
+  diff: number;
+  /** Mean of side * (static entry - dynamic entry) / static entry. */
+  entryPrice: number;
+  /** Mean of side * (dynamic exit - static exit) / static entry. */
+  exitPrice: number;
+  /** Mean of -((dynamic fees + funding) / dynamic notional - (static fees + funding) / static notional). */
+  costs: number;
+  /** Mean of diff - (entryPrice + exitPrice + costs). */
+  residual: number;
+  /** Mean of (dynamic hold - static hold) in hours, a hold being exitT - entryT. */
+  holdHours: number;
+  /** Mean diff by the dynamic entry's kind, with its count. A kind with no pair is absent. */
+  byDynamicEntry: Partial<Record<EntryKind, { n: number; diff: number }>>;
+}
+
+export interface PairReport {
+  staticBook: TraderBook;
+  dynamicBook: TraderBook;
+  /** Filled entries of each twin. */
+  entries: { static: number; dynamic: number };
+  /** The dynamic twin's filled entries by kind. */
+  dynamicEntryKinds: Record<EntryKind, number>;
+  /** Signals both twins entered. */
+  pairs: number;
+  /** Pairs whose two positions are both closed with a realised PnL. */
+  closedPairs: number;
+  /** Signals one twin entered and the other did not, by the reason found for the twin that did not. */
+  unpaired: { onlyStatic: Record<string, number>; onlyDynamic: Record<string, number> };
+  /** Closed positions by exit category. */
+  exits: { static: Record<ExitCategory, number>; dynamic: Record<ExitCategory, number> };
+  /** The dynamic twin's closed positions by the kind of their filled exit order. */
+  dynamicExitKinds: Record<EntryKind, number>;
+  /** Null below PAIR_MIN_N closed pairs. */
+  means: PairMeans | null;
+  /** 'fewer than 100 closed pairs' (or 'no closed pair with matching sides') when means is null, else null. */
+  meansWithheld: string | null;
+}
+
+/** The exit category of a stored exitReason. */
+export function exitCategory(exitReason: string | null): ExitCategory {
+  if (exitReason === null) {
+    return 'other';
+  }
+  if (exitReason === 'time stop reached') {
+    return 'time_stop';
+  }
+  if (exitReason === 'protective stop') {
+    return 'stop';
+  }
+  if (exitReason.startsWith('reading fell back') || exitReason.startsWith('reading crossed zero')) {
+    return 'information';
+  }
+  if (exitReason === 'liquidated') {
+    return 'liquidation';
+  }
+  if (exitReason === 'operator flatten') {
+    return 'flatten';
+  }
+  return 'other';
+}
+
+/** The kind of a filled order: maker for a limit order, fallback for a market order that replaces another, else market. */
+export function orderKind(order: Pick<TraderOrderRecord, 'type' | 'replacesOrderId'>): EntryKind {
+  if (order.type === 'limit') {
+    return 'maker';
+  }
+  if (order.replacesOrderId !== null) {
+    return 'fallback';
+  }
+  return 'market';
+}
+
+function getFilledEntries(orders: readonly TraderOrderRecord[], book: TraderBook): Map<string, TraderOrderRecord> {
+  const map = new Map<string, TraderOrderRecord>();
+  for (const order of orders) {
+    if (
+      order.book === book &&
+      order.role === 'entry' &&
+      order.status === 'filled' &&
+      order.positionId !== null &&
+      order.signalBarT !== null
+    ) {
+      const key = `${order.signalBarT}|${order.symbol}`;
+      const existing = map.get(key);
+      if (!existing || order.createdAt < existing.createdAt) {
+        map.set(key, order);
+      }
+    }
+  }
+  return map;
+}
+
+function findUnpairedReason(
+  otherBook: TraderBook,
+  signalBarT: number,
+  symbol: string,
+  audit: readonly TraderAuditRecord[],
+  orders: readonly TraderOrderRecord[]
+): string {
+  // 1. Evaluate audit row of that book with detail.barT === signalBarT whose detail.skips holds an entry with this symbol
+  for (const row of audit) {
+    if (row.book === otherBook && row.kind === 'evaluate') {
+      const detail = row.detail as { barT?: unknown; skips?: unknown } | undefined;
+      if (detail && detail.barT === signalBarT && Array.isArray(detail.skips)) {
+        const skip = detail.skips.find(
+          (s: unknown) => typeof s === 'object' && s !== null && (s as { symbol?: unknown }).symbol === symbol
+        ) as { reason?: unknown } | undefined;
+        if (skip && typeof skip.reason === 'string') {
+          return skip.reason;
+        }
+      }
+    }
+  }
+
+  // 2. entry_lost row of that book with detail.signalBarT === signalBarT and symbol equal
+  for (const row of audit) {
+    if (row.book === otherBook && row.kind === 'entry_lost') {
+      const detail = row.detail as { signalBarT?: unknown; cause?: unknown; symbol?: unknown } | undefined;
+      const rowSymbol = row.symbol ?? detail?.symbol;
+      if (detail && detail.signalBarT === signalBarT && rowSymbol === symbol) {
+        return `entry_lost:${detail.cause ?? 'unknown'}`;
+      }
+    }
+  }
+
+  // 3. risk_block row of that book with detail.signalBarT === signalBarT and symbol equal
+  for (const row of audit) {
+    if (row.book === otherBook && row.kind === 'risk_block') {
+      const detail = row.detail as { signalBarT?: unknown; reason?: unknown; symbol?: unknown } | undefined;
+      const rowSymbol = row.symbol ?? detail?.symbol;
+      if (detail && detail.signalBarT === signalBarT && rowSymbol === symbol) {
+        return `risk_block:${detail.reason ?? 'unknown'}`;
+      }
+    }
+  }
+
+  // 4. entry_skipped row of that book with detail.signalBarT === signalBarT and symbol equal
+  for (const row of audit) {
+    if (row.book === otherBook && row.kind === 'entry_skipped') {
+      const detail = row.detail as { signalBarT?: unknown; reason?: unknown; symbol?: unknown } | undefined;
+      const rowSymbol = row.symbol ?? detail?.symbol;
+      if (detail && detail.signalBarT === signalBarT && rowSymbol === symbol) {
+        return `entry_skipped:${detail.reason ?? 'unknown'}`;
+      }
+    }
+  }
+
+  // 5. order of that book with role: 'entry', status: 'rejected' and the same key
+  for (const order of orders) {
+    if (
+      order.book === otherBook &&
+      order.role === 'entry' &&
+      order.status === 'rejected' &&
+      order.signalBarT === signalBarT &&
+      order.symbol === symbol
+    ) {
+      return `rejected:${order.closeReason ?? ''}`;
+    }
+  }
+
+  // 6. otherwise unknown
+  return 'unknown';
+}
+
+interface ClosedPairMatch {
+  dynamicOrder: TraderOrderRecord;
+  posStatic: TraderPositionRecord;
+  posDynamic: TraderPositionRecord;
+}
+
+export function pairReport(input: {
+  staticBook: TraderBook;
+  dynamicBook: TraderBook;
+  orders: readonly TraderOrderRecord[];
+  positions: readonly TraderPositionRecord[];
+  audit: readonly TraderAuditRecord[];
+}): PairReport {
+  const staticEntries = getFilledEntries(input.orders, input.staticBook);
+  const dynamicEntries = getFilledEntries(input.orders, input.dynamicBook);
+
+  const dynamicEntryKinds: Record<EntryKind, number> = {
+    maker: 0,
+    fallback: 0,
+    market: 0,
+  };
+  for (const order of dynamicEntries.values()) {
+    dynamicEntryKinds[orderKind(order)]++;
+  }
+
+  // Index positions by book and positionId
+  const staticPositions = new Map<string, TraderPositionRecord>();
+  const dynamicPositions = new Map<string, TraderPositionRecord>();
+  for (const pos of input.positions) {
+    if (pos.book === input.staticBook) {
+      staticPositions.set(pos.positionId, pos);
+    } else if (pos.book === input.dynamicBook) {
+      dynamicPositions.set(pos.positionId, pos);
+    }
+  }
+
+  // Exits by category
+  const exits: PairReport['exits'] = {
+    static: {
+      time_stop: 0,
+      stop: 0,
+      information: 0,
+      liquidation: 0,
+      flatten: 0,
+      other: 0,
+    },
+    dynamic: {
+      time_stop: 0,
+      stop: 0,
+      information: 0,
+      liquidation: 0,
+      flatten: 0,
+      other: 0,
+    },
+  };
+
+  for (const pos of input.positions) {
+    if (pos.status === 'closed') {
+      const category = exitCategory(pos.exitReason);
+      if (pos.book === input.staticBook) {
+        exits.static[category]++;
+      } else if (pos.book === input.dynamicBook) {
+        exits.dynamic[category]++;
+      }
+    }
+  }
+
+  // Dynamic exit kinds: for each closed dynamic position, its filled exit order
+  const dynamicExitOrders = new Map<string, TraderOrderRecord>();
+  for (const order of input.orders) {
+    if (
+      order.book === input.dynamicBook &&
+      order.role === 'exit' &&
+      order.status === 'filled' &&
+      order.positionId !== null
+    ) {
+      const existing = dynamicExitOrders.get(order.positionId);
+      if (!existing || order.createdAt < existing.createdAt) {
+        dynamicExitOrders.set(order.positionId, order);
+      }
+    }
+  }
+
+  const dynamicExitKinds: Record<EntryKind, number> = {
+    maker: 0,
+    fallback: 0,
+    market: 0,
+  };
+  for (const pos of input.positions) {
+    if (pos.book === input.dynamicBook && pos.status === 'closed') {
+      const exitOrder = dynamicExitOrders.get(pos.positionId);
+      if (exitOrder) {
+        dynamicExitKinds[orderKind(exitOrder)]++;
+      }
+    }
+  }
+
+  // Pairs and closed pairs
+  let pairsCount = 0;
+  const closedPairs: ClosedPairMatch[] = [];
+
+  for (const [key, staticOrder] of staticEntries) {
+    const dynamicOrder = dynamicEntries.get(key);
+    if (!dynamicOrder) {
+      continue;
+    }
+    pairsCount++;
+
+    const posStatic = staticPositions.get(staticOrder.positionId!);
+    const posDynamic = dynamicPositions.get(dynamicOrder.positionId!);
+
+    if (
+      posStatic &&
+      posDynamic &&
+      posStatic.status === 'closed' &&
+      posStatic.realisedPnl !== null &&
+      posStatic.exitPrice !== null &&
+      posStatic.exitT !== null &&
+      posDynamic.status === 'closed' &&
+      posDynamic.realisedPnl !== null &&
+      posDynamic.exitPrice !== null &&
+      posDynamic.exitT !== null
+    ) {
+      closedPairs.push({
+        dynamicOrder,
+        posStatic,
+        posDynamic,
+      });
+    }
+  }
+
+  // Unpaired
+  const unpaired: PairReport['unpaired'] = {
+    onlyStatic: {},
+    onlyDynamic: {},
+  };
+
+  for (const [key, staticOrder] of staticEntries) {
+    if (!dynamicEntries.has(key)) {
+      const reason = findUnpairedReason(
+        input.dynamicBook,
+        staticOrder.signalBarT!,
+        staticOrder.symbol,
+        input.audit,
+        input.orders
+      );
+      unpaired.onlyStatic[reason] = (unpaired.onlyStatic[reason] ?? 0) + 1;
+    }
+  }
+
+  for (const [key, dynamicOrder] of dynamicEntries) {
+    if (!staticEntries.has(key)) {
+      const reason = findUnpairedReason(
+        input.staticBook,
+        dynamicOrder.signalBarT!,
+        dynamicOrder.symbol,
+        input.audit,
+        input.orders
+      );
+      unpaired.onlyDynamic[reason] = (unpaired.onlyDynamic[reason] ?? 0) + 1;
+    }
+  }
+
+  // Means calculation
+  const closedPairsCount = closedPairs.length;
+  let means: PairMeans | null = null;
+  let meansWithheld: string | null = null;
+
+  if (closedPairsCount < PAIR_MIN_N) {
+    means = null;
+    meansWithheld = 'fewer than 100 closed pairs';
+  } else {
+    meansWithheld = null;
+    // Leave out pairs whose sides differ
+    const eligible = closedPairs.filter((cp) => cp.posStatic.side === cp.posDynamic.side);
+    const n = eligible.length;
+
+    if (n === 0) {
+      // Never a fabricated zero: with no pair to average there is no mean.
+      means = null;
+      meansWithheld = 'no closed pair with matching sides';
+    } else {
+      let sumDiff = 0;
+      let sumEntryPrice = 0;
+      let sumExitPrice = 0;
+      let sumCosts = 0;
+      let sumResidual = 0;
+      let sumHoldHours = 0;
+
+      const kindSums = new Map<EntryKind, { n: number; sumDiff: number }>();
+
+      for (const cp of eligible) {
+        const sideMultiplier = cp.posStatic.side === 'long' ? 1 : -1;
+        const entryStatic = cp.posStatic.entryPrice;
+        const entryDynamic = cp.posDynamic.entryPrice;
+        const exitStatic = cp.posStatic.exitPrice!;
+        const exitDynamic = cp.posDynamic.exitPrice!;
+        const notionalStatic = cp.posStatic.qty * entryStatic;
+        const notionalDynamic = cp.posDynamic.qty * entryDynamic;
+
+        const pnlStatic = cp.posStatic.realisedPnl!;
+        const pnlDynamic = cp.posDynamic.realisedPnl!;
+        const feesFundingStatic = cp.posStatic.fees + cp.posStatic.funding;
+        const feesFundingDynamic = cp.posDynamic.fees + cp.posDynamic.funding;
+
+        const diff = pnlDynamic / notionalDynamic - pnlStatic / notionalStatic;
+        const entryPrice = (sideMultiplier * (entryStatic - entryDynamic)) / entryStatic;
+        const exitPrice = (sideMultiplier * (exitDynamic - exitStatic)) / entryStatic;
+        const costs = -(feesFundingDynamic / notionalDynamic - feesFundingStatic / notionalStatic);
+        const residual = diff - (entryPrice + exitPrice + costs);
+        const holdHours =
+          (cp.posDynamic.exitT! - cp.posDynamic.entryT - (cp.posStatic.exitT! - cp.posStatic.entryT)) / 3_600_000;
+
+        sumDiff += diff;
+        sumEntryPrice += entryPrice;
+        sumExitPrice += exitPrice;
+        sumCosts += costs;
+        sumResidual += residual;
+        sumHoldHours += holdHours;
+
+        const k = orderKind(cp.dynamicOrder);
+        const currentKind = kindSums.get(k) ?? { n: 0, sumDiff: 0 };
+        currentKind.n++;
+        currentKind.sumDiff += diff;
+        kindSums.set(k, currentKind);
+      }
+
+      const byDynamicEntry: PairMeans['byDynamicEntry'] = {};
+      for (const [k, v] of kindSums) {
+        if (v.n > 0) {
+          byDynamicEntry[k] = {
+            n: v.n,
+            diff: v.sumDiff / v.n,
+          };
+        }
+      }
+
+      means = {
+        diff: sumDiff / n,
+        entryPrice: sumEntryPrice / n,
+        exitPrice: sumExitPrice / n,
+        costs: sumCosts / n,
+        residual: sumResidual / n,
+        holdHours: sumHoldHours / n,
+        byDynamicEntry,
+      };
+    }
+  }
+
+  return {
+    staticBook: input.staticBook,
+    dynamicBook: input.dynamicBook,
+    entries: {
+      static: staticEntries.size,
+      dynamic: dynamicEntries.size,
+    },
+    dynamicEntryKinds,
+    pairs: pairsCount,
+    closedPairs: closedPairsCount,
+    unpaired,
+    exits,
+    dynamicExitKinds,
+    means,
+    meansWithheld,
+  };
+}
