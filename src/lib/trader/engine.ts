@@ -46,7 +46,9 @@ import {
   type TailRuleConfig,
   type TailRuleReading,
 } from './rules-tail';
+import { readingOf } from './reading-kinds';
 import { trendOfComponents } from './trend-readings';
+import { READING_KINDS } from './types';
 import type {
   OrderStatus,
   PositionStatus,
@@ -1168,8 +1170,10 @@ export class TraderEngine {
       // of this bar already exists (a restart, a second pass), its score is used, so a decision can
       // always be explained from the stored row. A score that is not a finite number is no score.
       const ruleScoreBySymbol = new Map<string, number | null>();
-      // The trend reading of each coin's STORED score row, for the readings history (step 8c2).
+      // The trend reading of each coin's STORED score row: what the tail rules rank.
       const trendBySymbol = new Map<string, { value: number; candles: number }>();
+      // Every reading of each coin's STORED score row, by kind, for the readings history (step 8c2).
+      const readingsBySymbol = new Map<string, { candles: number; kept: Array<{ kind: ReadingKind; value: number }> }>();
       // The close of the signal bar, the reference price of a managed book's limit entry.
       const closeBySymbol = new Map<string, number>();
       for (const o of outcomes) {
@@ -1177,18 +1181,41 @@ export class TraderEngine {
           closeBySymbol.set(o.symbol, o.close);
         }
       }
-      const keepTrend = (
+      const keepReadings = (
         symbol: string,
-        row: { components: ReadonlyArray<{ category: string; score: number }>; inputs: { candles: number } }
+        row: {
+          components: ReadonlyArray<{ category: string; score: number }>;
+          inputs: { candles: number };
+          supertrendDir?: number | null;
+        }
       ): void => {
         // Never throws: it runs inside the block that decides a coin's rule score.
+        const kept: Array<{ kind: ReadingKind; value: number }> = [];
         try {
           const value = trendOfComponents(row.components);
           if (value !== null && Number.isInteger(row.inputs.candles) && row.inputs.candles >= 1) {
             trendBySymbol.set(symbol, { value, candles: row.inputs.candles });
+            kept.push({ kind: 'trend', value });
           }
         } catch {
-          // no reading for this coin
+          // no trend reading for this coin
+        }
+        // The other kinds, each on its own: one that cannot be read takes nothing from the others.
+        for (const kind of READING_KINDS) {
+          if (kind === 'trend') {
+            continue;
+          }
+          try {
+            const value = readingOf(kind, row);
+            if (value !== null && Number.isInteger(row.inputs.candles) && row.inputs.candles >= 1) {
+              kept.push({ kind, value });
+            }
+          } catch {
+            // no reading of this kind for this coin
+          }
+        }
+        if (kept.length > 0) {
+          readingsBySymbol.set(symbol, { candles: row.inputs.candles, kept });
         }
       };
       for (const outcome of outcomes) {
@@ -1210,17 +1237,18 @@ export class TraderEngine {
             tier: outcome.tier,
             components: outcome.components,
             inputs: outcome.inputs,
+            supertrendDir: outcome.supertrendDir === 1 ? 1 : outcome.supertrendDir === -1 ? -1 : null,
             spotScore: null,
             createdAt: now,
           });
           if (inserted) {
             ruleScoreBySymbol.set(outcome.symbol, outcome.score);
-            keepTrend(outcome.symbol, outcome);
+            keepReadings(outcome.symbol, outcome);
           } else {
             const stored = await this.deps.store.getScore(key);
             ruleScoreBySymbol.set(outcome.symbol, stored ? stored.score : null);
             if (stored) {
-              keepTrend(outcome.symbol, stored);
+              keepReadings(outcome.symbol, stored);
             }
           }
         } catch (err) {
@@ -1462,59 +1490,62 @@ export class TraderEngine {
         }
       }
 
-      // 8c2. The readings history: one trend reading per coin per bar, taken from the stored score
-      // row. It comes after the entries, so it delays no order, and it is written for every bar that
-      // was scored, also when a kill arrived after the scoring began. (A killed engine scores no bar,
-      // so a kill, like downtime, leaves a gap that the seed script fills.) A reading is never
-      // overwritten: one that exists and differs is reported. A failure here loses one reading and
-      // nothing else.
-      for (const [symbol, trend] of this.config.appendReadings === false ? [] : trendBySymbol) {
-        const readingKey = {
-          symbol,
-          interval: this.config.interval,
-          kind: 'trend' as const,
-          scorerVersion: SCORER_CONFIG_VERSION,
-          barT,
-        };
-        try {
-          const written = await this.deps.store.insertReading({
-            ...readingKey,
-            value: trend.value,
-            source: 'engine',
-            candles: trend.candles,
-            createdAt: now,
-          });
-          if (!written) {
-            const existing = await this.deps.store.getReading(readingKey);
-            if (existing && Math.abs(existing.value - trend.value) > READING_TOLERANCE) {
-              this.log('error', {
-                event: 'reading_mismatch',
-                symbol,
-                barT,
-                stored: existing.value,
-                computed: trend.value,
-                storedSource: existing.source,
-              });
-              await this.deps.store.appendAudit({
-                t: now,
-                kind: 'reading_mismatch',
-                caller: 'engine',
-                engineVersion: this.config.engineVersion,
-                book: null,
-                symbol,
-                detail: {
+      // 8c2. The readings history: one reading of each kind per coin per bar (trend, price4, momentum,
+      // supertrend), taken from the stored score row. It comes after the entries, so it delays no
+      // order, and it is written for every bar that was scored, also when a kill arrived after the
+      // scoring began. (A killed engine scores no bar, so a kill, like downtime, leaves a gap that the
+      // seed script fills.) A reading is never overwritten: one that exists and differs is reported.
+      // A failure here loses one reading and nothing else.
+      for (const [symbol, row] of this.config.appendReadings === false ? [] : readingsBySymbol) {
+        for (const reading of row.kept) {
+          const readingKey = {
+            symbol,
+            interval: this.config.interval,
+            kind: reading.kind,
+            scorerVersion: SCORER_CONFIG_VERSION,
+            barT,
+          };
+          try {
+            const written = await this.deps.store.insertReading({
+              ...readingKey,
+              value: reading.value,
+              source: 'engine',
+              candles: row.candles,
+              createdAt: now,
+            });
+            if (!written) {
+              const existing = await this.deps.store.getReading(readingKey);
+              if (existing && Math.abs(existing.value - reading.value) > READING_TOLERANCE) {
+                this.log('error', {
+                  event: 'reading_mismatch',
+                  symbol,
                   barT,
                   kind: readingKey.kind,
-                  scorerVersion: readingKey.scorerVersion,
                   stored: existing.value,
-                  computed: trend.value,
+                  computed: reading.value,
                   storedSource: existing.source,
-                },
-              });
+                });
+                await this.deps.store.appendAudit({
+                  t: now,
+                  kind: 'reading_mismatch',
+                  caller: 'engine',
+                  engineVersion: this.config.engineVersion,
+                  book: null,
+                  symbol,
+                  detail: {
+                    barT,
+                    kind: readingKey.kind,
+                    scorerVersion: readingKey.scorerVersion,
+                    stored: existing.value,
+                    computed: reading.value,
+                    storedSource: existing.source,
+                  },
+                });
+              }
             }
+          } catch (err) {
+            this.log('error', { event: 'reading_step_failed', symbol, barT, kind: readingKey.kind, error: String(err) });
           }
-        } catch (err) {
-          this.log('error', { event: 'reading_step_failed', symbol, barT, error: String(err) });
         }
       }
 

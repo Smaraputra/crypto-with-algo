@@ -30,6 +30,7 @@ import { intervalToMs } from '@/lib/intervals';
 import { dropOpenBars } from '@/lib/candle-ingestion';
 import { getConfirmationInterval } from '@/lib/signals/htf';
 import { scoreBar } from '@/lib/signals/score-bar';
+import { supertrendVoteOf } from './reading-kinds';
 import { GlobalSignal } from '@/lib/models/global-signal';
 import { SCORER_CONFIG_VERSION } from '@/lib/signals/config-version';
 
@@ -86,6 +87,8 @@ export type PerpScoreOutcome =
       /** Close of the scored bar (the last closed perp bar). Not stored with the score row. */
       close?: number;
       components: Array<{ category: string; score: number; weight: number }>;
+      /** SuperTrend direction (10, 3) of the scored window, read from the trend category's own SuperTrend vote: +1 up, -1 down. Null or absent when the score holds no such vote. */
+      supertrendDir?: 1 | -1 | null;
       inputs: { candles: number; htfCandles: number; hasFutures: boolean; hasSentiment: boolean; hasHtf: boolean };
     }
   | { status: 'skipped'; symbol: string; interval: string; barT: number; reason: PerpScoreSkipReason; detail: string };
@@ -248,6 +251,9 @@ export async function scorePerpBars(
       continue;
     }
 
+    // The direction of the scored window: the SuperTrend vote the trend category was scored with.
+    const supertrendDir = supertrendVoteOf(signal.components);
+
     outcomes.push({
       status: 'scored',
       symbol,
@@ -262,6 +268,7 @@ export async function scorePerpBars(
         score: c.score,
         weight: c.weight,
       })),
+      supertrendDir,
       inputs: {
         candles: closed.length,
         htfCandles,

@@ -193,7 +193,13 @@ export interface TraderFundingRecord {
   recordedAt: number;
 }
 
-export const READING_KINDS = ['trend'] as const;
+/**
+ * The readings a history is kept of, each from the stored score row of a closed bar:
+ * 'trend' and 'momentum' are v8 category scores, 'price4' is the fixed-weight composite of the four
+ * price categories (trend, momentum, volume, volatility), 'supertrend' is the SuperTrend direction
+ * of the scoring window (+1 up, -1 down).
+ */
+export const READING_KINDS = ['trend', 'price4', 'momentum', 'supertrend'] as const;
 export type ReadingKind = (typeof READING_KINDS)[number];
 
 export const READING_SOURCES = ['engine', 'seed'] as const;
@@ -235,6 +241,8 @@ export interface TraderScoreRecord {
   components: Array<{ category: string; score: number; weight: number }>;
   /** What went in, for the explain query. */
   inputs: { candles: number; htfCandles: number; hasFutures: boolean; hasSentiment: boolean; hasHtf: boolean };
+  /** SuperTrend direction (10, 3) of the scoring window: +1 up, -1 down. Null or absent on rows written before it was stored. */
+  supertrendDir?: 1 | -1 | null;
   /** The production v8 score of the same bar (computed on SPOT candles) when a stored row exists. Comparison only, never an input of a decision. */
   spotScore: number | null;
   createdAt: number;

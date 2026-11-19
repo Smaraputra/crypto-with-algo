@@ -3,9 +3,11 @@ import type { OHLCV } from '@/types/market';
 import { SIGNAL_SYMBOLS } from '@/lib/signals/signal-symbols';
 import { SCORER_CONFIG_VERSION } from '@/lib/signals/config-version';
 import { P1A_TAIL_PARAMS, countTailSignals } from '@/lib/trader/seed-plan';
-import type { TrendReading } from '@/lib/trader/trend-readings';
-import type { TraderReadingRecord } from '@/lib/trader/types';
+import { kindReadingOf, readingRowAt, type TrendReading } from '@/lib/trader/trend-readings';
+import { READING_KINDS, type ReadingKind, type TraderReadingRecord } from '@/lib/trader/types';
 import {
+  SEED_MIN_DIRECTION_ROWS,
+  productionSeedDeps,
   SEED_EXIT_FAILED,
   SEED_EXIT_NOT_READY,
   SEED_EXIT_OK,
@@ -156,13 +158,29 @@ const BARS = series(50, 60);
 
 describe('parseSeedArgs', () => {
   it('1. --check gives the defaults, --write with --bars and --symbols gives those values, and everything else is the usage error', () => {
-    expect(parseSeedArgs(['--check'])).toEqual({ mode: 'check', bars: 2160, countBars: 1080, symbols: SIGNAL_SYMBOLS });
+    expect(parseSeedArgs(['--check'])).toEqual({
+      mode: 'check',
+      bars: 2160,
+      countBars: 1080,
+      symbols: SIGNAL_SYMBOLS,
+      kinds: ['trend'],
+    });
     expect(parseSeedArgs(['--write', '--bars', '1080', '--symbols', 'BTCUSDT,ETHUSDT'])).toEqual({
       mode: 'write',
       bars: 1080,
       countBars: 1080,
       symbols: ['BTCUSDT', 'ETHUSDT'],
+      kinds: ['trend'],
     });
+    // --kind: a list of the reading kinds, in the order given.
+    expect(parseSeedArgs(['--check', '--kind', 'price4,momentum']).kinds).toEqual(['price4', 'momentum']);
+    expect(parseSeedArgs(['--kind', 'supertrend', '--write']).kinds).toEqual(['supertrend']);
+    expect(parseSeedArgs(['--check', '--kind', 'trend,price4,momentum,supertrend']).kinds).toEqual([
+      'trend',
+      'price4',
+      'momentum',
+      'supertrend',
+    ]);
     expect(parseSeedArgs(['--bars', '4000', '--check']).bars).toBe(4000);
 
     const bad: string[][] = [
@@ -185,6 +203,14 @@ describe('parseSeedArgs', () => {
       ['--check', '--symbols', 'BTCUSDT', '--symbols', 'ETHUSDT'],
       ['--check', '--verbose'],
       ['check'],
+      ['--check', '--kind'],
+      ['--check', '--kind', ''],
+      ['--check', '--kind', 'volume'],
+      ['--check', '--kind', 'Trend'],
+      ['--check', '--kind', 'trend,'],
+      // A kind given twice would be written and counted twice.
+      ['--check', '--kind', 'trend,trend'],
+      ['--check', '--kind', 'trend', '--kind', 'price4'],
     ];
     for (const argv of bad) {
       expect(() => parseSeedArgs(argv), argv.join(' ')).toThrow(RangeError);
@@ -515,7 +541,7 @@ describe('runSeed', () => {
       { mode: 'write', symbols: ['BTCUSDT', 'ETHUSDT'], ...OPT },
       { ...base.deps, fetchOhlcv }
     );
-    expect(report.symbols[0]).toEqual({ symbol: 'BTCUSDT', error: 'n'.repeat(300) });
+    expect(report.symbols[0]).toEqual({ symbol: 'BTCUSDT', kind: 'trend', error: 'n'.repeat(300) });
     expect(report.symbols[1]).toMatchObject({
       symbol: 'ETHUSDT',
       ready: true,
@@ -567,8 +593,12 @@ describe('runSeed', () => {
       );
       expect(calls).toBe(2);
       expect(report.symbols[0].ready).toBe(true);
-      expect(report.symbols[1]).toEqual({ symbol: 'ETHUSDT', error: `Binance futures /fapi/v1/klines failed: HTTP ${status}` });
-      expect(report.symbols[2]).toEqual({ symbol: 'SOLUSDT', error: SEED_NOT_ASKED });
+      expect(report.symbols[1]).toEqual({
+        symbol: 'ETHUSDT',
+        kind: 'trend',
+        error: `Binance futures /fapi/v1/klines failed: HTTP ${status}`,
+      });
+      expect(report.symbols[2]).toEqual({ symbol: 'SOLUSDT', kind: 'trend', error: SEED_NOT_ASKED });
       expect(report.rateLimited).toBe(true);
       expect(report.totals.coinsFailed).toBe(2);
       expect(exitCode).toBe(SEED_EXIT_FAILED);
@@ -798,5 +828,494 @@ describe('runMain', () => {
     });
     expect(await runMain(['--check', '--symbols', 'BTCUSDT'], badClose.io)).toBe(SEED_EXIT_OK);
     expect(badClose.out).toHaveLength(1);
+  });
+});
+
+describe('runSeed with several kinds', () => {
+  const ALL: readonly ReadingKind[] = ['trend', 'price4', 'momentum', 'supertrend'];
+
+  /** What the stub computes for a kind at a bar of a coin. */
+  function kv(kind: ReadingKind, barT: number, symbol: string): number {
+    const v = valueOf(barT, symbol);
+    return kind === 'trend' ? v : kind === 'momentum' ? -2 * v + 1 : kind === 'price4' ? v / 2 + 3 : v >= 0 ? 1 : -1;
+  }
+
+  /** A stored score row whose own readings are the stub's: volume is chosen so that price4 comes out, volatility is 0. */
+  function scoreRow(barT: number, symbol: string, extra: Partial<ScoreRowLite> = {}): ScoreRowLite {
+    const trend = kv('trend', barT, symbol);
+    const momentum = kv('momentum', barT, symbol);
+    return {
+      barT,
+      engineVersion: 3,
+      components: [
+        { category: 'trend', score: trend },
+        { category: 'momentum', score: momentum },
+        // price4 = (3 trend + 2 momentum + volume + volatility) / 7
+        { category: 'volume', score: 7 * kv('price4', barT, symbol) - 3 * trend - 2 * momentum },
+        { category: 'volatility', score: 0 },
+      ],
+      candles: WINDOW,
+      supertrendDir: kv('supertrend', barT, symbol),
+      ...extra,
+    };
+  }
+
+  function kindDeps(
+    barsBySymbol: Record<string, OHLCV[]>,
+    store: ReturnType<typeof makeStore>,
+    rows: (q: { symbol: string; toBarT: number }) => ScoreRowLite[],
+    overrides: Partial<SeedDeps> = {}
+  ) {
+    const calls: Array<{ symbol: string; kinds: readonly ReadingKind[] }> = [];
+    let trendOnlyCalls = 0;
+    const kindReadings: NonNullable<SeedDeps['kindReadings']> = (_bars, fromBarT, toBarT, symbol, kinds) => {
+      calls.push({ symbol, kinds: [...kinds] });
+      const out: Partial<Record<ReadingKind, TrendReading[]>> = {};
+      for (const kind of kinds) {
+        const list: TrendReading[] = [];
+        for (let t = fromBarT; t <= toBarT; t += BAR) {
+          list.push({ ok: true, barT: t, value: kv(kind, t, symbol), candles: WINDOW });
+        }
+        out[kind] = list;
+      }
+      return out;
+    };
+    const made = makeDeps(barsBySymbol, store, {
+      kindReadings,
+      readings: () => {
+        trendOnlyCalls += 1;
+        return [];
+      },
+      listScoreRows: async (q) => rows(q),
+      ...overrides,
+    });
+    return { ...made, calls, trendOnlyCalls: () => trendOnlyCalls };
+  }
+
+  const threeRows = (q: { symbol: string; toBarT: number }) =>
+    [q.toBarT - 2 * BAR, q.toBarT - BAR, q.toBarT].map((t) => scoreRow(t, q.symbol));
+
+  it('K1. one pass: every bar is scored once per coin for all the kinds, the report has one entry per coin and kind in the order asked, and only the trend entry carries the rule count', async () => {
+    const store = makeStore();
+    const { deps, calls, trendOnlyCalls, fetchCalls } = kindDeps({ BTCUSDT: BARS, ETHUSDT: BARS }, store, threeRows);
+    const { report, exitCode } = await runSeed({ mode: 'check', symbols: ['BTCUSDT', 'ETHUSDT'], kinds: ALL, ...OPT }, deps);
+
+    expect(calls).toEqual([
+      { symbol: 'BTCUSDT', kinds: ['trend', 'price4', 'momentum', 'supertrend'] },
+      { symbol: 'ETHUSDT', kinds: ['trend', 'price4', 'momentum', 'supertrend'] },
+    ]);
+    expect(trendOnlyCalls()).toBe(0);
+    expect(fetchCalls.map((c) => c.symbol)).toEqual(['BTCUSDT', 'ETHUSDT']);
+    expect(report.kinds).toEqual(['trend', 'price4', 'momentum', 'supertrend']);
+    expect(report.symbols.map((r) => `${r.symbol} ${r.kind}`)).toEqual([
+      'BTCUSDT trend',
+      'BTCUSDT price4',
+      'BTCUSDT momentum',
+      'BTCUSDT supertrend',
+      'ETHUSDT trend',
+      'ETHUSDT price4',
+      'ETHUSDT momentum',
+      'ETHUSDT supertrend',
+    ]);
+    for (const entry of report.symbols) {
+      expect(entry.computed).toEqual({ finite: 12, missing: [] });
+      expect(entry.before).toEqual({ equal: 0, different: [], maxAbsDiff: 0, toWrite: 12 });
+      expect(entry.scoreRows?.rows).toBe(3);
+      expect(entry.scoreRows?.equal).toBe(3);
+      expect(entry.scoreRows?.different).toEqual([]);
+      expect(entry.scoreRows?.maxAbsDiff).toBeLessThan(1e-9);
+      expect(entry.venueCalls).toBe(1);
+      expect(entry.barsFetched).toBe(51);
+      expect(entry.ready).toBe(true);
+      expect('count' in entry).toBe(entry.kind === 'trend');
+    }
+    expect(store.inserts).toEqual([]);
+    expect(report.totals).toMatchObject({ coinsFailed: 0, coinsNotReady: 0, mismatches: 0 });
+    expect(exitCode).toBe(SEED_EXIT_OK);
+
+    // The default is the kind trend alone, through the same pass when it is there.
+    const single = kindDeps({ BTCUSDT: BARS }, makeStore(), threeRows);
+    const one = await runSeed({ mode: 'check', symbols: ['BTCUSDT'], ...OPT }, single.deps);
+    expect(single.calls).toEqual([{ symbol: 'BTCUSDT', kinds: ['trend'] }]);
+    expect(one.report.kinds).toEqual(['trend']);
+    expect(one.report.symbols.map((r) => r.kind)).toEqual(['trend']);
+  });
+
+  it('K2. write mode writes each kind under its own key with its own values, kind after kind and oldest first, and a second run writes nothing', async () => {
+    const store = makeStore();
+    const { deps } = kindDeps({ BTCUSDT: BARS }, store, threeRows);
+    const options: SeedOptions = { mode: 'write', symbols: ['BTCUSDT'], kinds: ['price4', 'momentum', 'supertrend'], ...OPT };
+    const { report, exitCode } = await runSeed(options, deps);
+
+    expect(store.inserts).toHaveLength(36);
+    expect(store.inserts.map((r) => r.kind)).toEqual([
+      ...Array(12).fill('price4'),
+      ...Array(12).fill('momentum'),
+      ...Array(12).fill('supertrend'),
+    ]);
+    for (const kind of ['price4', 'momentum', 'supertrend'] as const) {
+      const rows = store.inserts.filter((r) => r.kind === kind);
+      expect(rows.map((r) => r.barT)).toEqual(Array.from({ length: 12 }, (_, i) => FROM + i * BAR));
+      expect(rows.every((r) => r.value === kv(kind, r.barT, 'BTCUSDT'))).toBe(true);
+      expect(rows.every((r) => r.source === 'seed' && r.candles === WINDOW && r.createdAt === NOW_20M)).toBe(true);
+    }
+    expect(new Set(store.inserts.filter((r) => r.kind === 'supertrend').map((r) => r.value))).toEqual(new Set([1, -1]));
+    expect(store.records.some((r) => r.kind === 'trend')).toBe(false);
+    for (const entry of report.symbols) {
+      expect(entry.written).toEqual({ inserted: 12, existed: 0 });
+      expect(entry.after).toMatchObject({ equal: 12, different: [], toWrite: 0 });
+      expect('count' in entry).toBe(false);
+    }
+    expect(exitCode).toBe(SEED_EXIT_OK);
+
+    const again = await runSeed(options, deps);
+    expect(store.inserts).toHaveLength(36);
+    expect(again.report.symbols.map((r) => r.written)).toEqual(Array(3).fill({ inserted: 0, existed: 0 }));
+    expect(again.exitCode).toBe(SEED_EXIT_OK);
+  });
+
+  it('K3. the evidence is judged per kind: a stored score row whose momentum differs stops the momentum writes of that coin only, and a stored reading of one kind is not taken for another', async () => {
+    const store = makeStore();
+    const rows = (q: { symbol: string; toBarT: number }) => {
+      const list = threeRows(q);
+      list[1] = {
+        ...list[1],
+        components: list[1].components.map((c) => (c.category === 'momentum' ? { ...c, score: c.score + 0.5 } : c)),
+      };
+      return list;
+    };
+    // A stored price4 reading that equals the computed TREND of that bar, not its price4: it must be
+    // compared with the price4 and found different.
+    store.records.push({ ...storedRow('BTCUSDT', FROM, kv('trend', FROM, 'BTCUSDT')), kind: 'price4' });
+    const { deps } = kindDeps({ BTCUSDT: BARS }, store, rows);
+    const { report, exitCode } = await runSeed(
+      { mode: 'write', symbols: ['BTCUSDT'], kinds: ['trend', 'price4', 'momentum'], ...OPT },
+      deps
+    );
+    const [trend, price4, momentum] = report.symbols;
+
+    // The momentum change moved that row's price4 by 2/7 * 0.5 as well: both kinds are stopped, trend is not.
+    expect(trend.scoreRows).toMatchObject({ rows: 3, equal: 3, different: [] });
+    expect(trend.written).toEqual({ inserted: 12, existed: 0 });
+    expect(trend.ready).toBe(true);
+
+    expect(momentum.scoreRows?.different).toEqual([
+      {
+        barT: LAST - BAR,
+        engineVersion: 3,
+        stored: kv('momentum', LAST - BAR, 'BTCUSDT') + 0.5,
+        computed: kv('momentum', LAST - BAR, 'BTCUSDT'),
+      },
+    ]);
+    expect(momentum.writeSkipped).toBe('stored score rows differ from the computed readings');
+    expect(momentum.written).toEqual({ inserted: 0, existed: 0 });
+    expect(momentum.ready).toBe(false);
+
+    expect(price4.before?.different).toEqual([
+      { barT: FROM, stored: kv('trend', FROM, 'BTCUSDT'), computed: kv('price4', FROM, 'BTCUSDT') },
+    ]);
+    expect(price4.writeSkipped).toBe('stored readings differ from the computed ones');
+    expect(price4.scoreRows?.different).toHaveLength(1);
+    expect(price4.scoreRows?.maxAbsDiff).toBeCloseTo(1 / 7, 9);
+
+    expect(store.inserts.every((r) => r.kind === 'trend')).toBe(true);
+    expect(store.inserts).toHaveLength(12);
+    expect(report.totals.mismatches).toBe(3);
+    expect(exitCode).toBe(SEED_EXIT_FAILED);
+  });
+
+  it('K4. the SuperTrend direction needs stored rows that carry one: rows without a direction are no evidence, fewer than three are too few, three equal ones pass, and a different one is a mismatch', async () => {
+    expect(SEED_MIN_DIRECTION_ROWS).toBe(3);
+    const run = async (rows: (q: { symbol: string; toBarT: number }) => ScoreRowLite[]) => {
+      const store = makeStore();
+      const { deps } = kindDeps({ BTCUSDT: BARS }, store, rows);
+      const out = await runSeed({ mode: 'write', symbols: ['BTCUSDT'], kinds: ['momentum', 'supertrend'], ...OPT }, deps);
+      return { ...out, store, momentum: out.report.symbols[0], direction: out.report.symbols[1] };
+    };
+
+    // Five rows from before the direction was stored: evidence for momentum, none for the direction.
+    const older = await run((q) =>
+      [4, 3, 2, 1, 0].map((k) => {
+        const row = scoreRow(q.toBarT - k * BAR, q.symbol);
+        delete row.supertrendDir;
+        return row;
+      })
+    );
+    expect(older.momentum.scoreRows?.rows).toBe(5);
+    expect(older.momentum.written).toEqual({ inserted: 12, existed: 0 });
+    expect(older.direction.scoreRows).toStrictEqual({
+      rows: 0,
+      equal: 0,
+      maxAbsDiff: 0,
+      different: [],
+      candlesNotWindow: [],
+      trendRows: 5,
+    });
+    expect(older.direction.writeSkipped).toBe(
+      '0 stored score rows carry a SuperTrend direction, 3 needed to check the computed readings against'
+    );
+    expect(older.direction.notReady).toEqual([
+      '0 stored score rows carry a SuperTrend direction, 3 needed',
+      '12 readings not written',
+    ]);
+    expect(older.store.inserts.some((r) => r.kind === 'supertrend')).toBe(false);
+    expect(older.exitCode).toBe(SEED_EXIT_NOT_READY);
+
+    // Two with a direction (and three without the field): still too few.
+    const two = await run((q) =>
+      [4, 3, 2, 1, 0].map((k) => {
+        const row = scoreRow(q.toBarT - k * BAR, q.symbol);
+        if (k >= 2) {
+          delete row.supertrendDir;
+        }
+        return row;
+      })
+    );
+    expect(two.direction.scoreRows?.rows).toBe(2);
+    expect(two.direction.notReady).toEqual([
+      '2 stored score rows carry a SuperTrend direction, 3 needed',
+      '12 readings not written',
+    ]);
+    expect(two.store.inserts.some((r) => r.kind === 'supertrend')).toBe(false);
+    expect(two.exitCode).toBe(SEED_EXIT_NOT_READY);
+
+    // Three that agree.
+    const three = await run(threeRows);
+    expect(three.direction.scoreRows).toMatchObject({ rows: 3, equal: 3, different: [] });
+    expect(three.direction.written).toEqual({ inserted: 12, existed: 0 });
+    expect(three.direction.ready).toBe(true);
+    expect(three.exitCode).toBe(SEED_EXIT_OK);
+
+    // One of three says the other direction.
+    const flipped = await run((q) => {
+      const list = threeRows(q);
+      list[2] = { ...list[2], supertrendDir: -kv('supertrend', q.toBarT, q.symbol) };
+      return list;
+    });
+    expect(flipped.direction.scoreRows?.different).toEqual([
+      {
+        barT: LAST,
+        engineVersion: 3,
+        stored: -kv('supertrend', LAST, 'BTCUSDT'),
+        computed: kv('supertrend', LAST, 'BTCUSDT'),
+      },
+    ]);
+    expect(flipped.direction.writeSkipped).toBe('stored score rows differ from the computed readings');
+    expect(flipped.store.inserts.some((r) => r.kind === 'supertrend')).toBe(false);
+    expect(flipped.momentum.written).toEqual({ inserted: 12, existed: 0 });
+    expect(flipped.exitCode).toBe(SEED_EXIT_FAILED);
+
+    // A row that HAS the field and holds null is evidence, not a row to skip: it differs from the computed direction.
+    const storedNull = await run((q) => {
+      const list = threeRows(q);
+      list[0] = { ...list[0], supertrendDir: null };
+      return list;
+    });
+    expect(storedNull.direction.scoreRows?.rows).toBe(3);
+    expect(storedNull.direction.scoreRows?.equal).toBe(2);
+    expect(storedNull.direction.scoreRows?.different).toEqual([
+      { barT: LAST - 2 * BAR, engineVersion: 3, stored: null, computed: kv('supertrend', LAST - 2 * BAR, 'BTCUSDT') },
+    ]);
+    expect(storedNull.direction.writeSkipped).toBe('stored score rows differ from the computed readings');
+    expect(storedNull.store.inserts.some((r) => r.kind === 'supertrend')).toBe(false);
+    expect(storedNull.exitCode).toBe(SEED_EXIT_FAILED);
+  });
+
+  it('K8. the window check of the kind supertrend: the trend of the same pass is compared with the trend of every stored score row, with or without a direction, so a seed that scored another window is stopped although its directions agree. A direction-only run computes the trend with it and writes only directions', async () => {
+    // Directions agree on all three rows, the trend of an older row without a direction does not.
+    const rows = (q: { symbol: string; toBarT: number }) => {
+      const old = scoreRow(q.toBarT - 3 * BAR, q.symbol);
+      delete old.supertrendDir;
+      old.components = old.components.map((c) => (c.category === 'trend' ? { ...c, score: c.score + 0.25 } : c));
+      return [old, ...threeRows(q)];
+    };
+    const store = makeStore();
+    const made = kindDeps({ BTCUSDT: BARS }, store, rows);
+    const out = await runSeed({ mode: 'write', symbols: ['BTCUSDT'], kinds: ['supertrend'], ...OPT }, made.deps);
+
+    // The pass was asked for the trend too, and the report holds the one kind asked.
+    expect(made.calls).toEqual([{ symbol: 'BTCUSDT', kinds: ['supertrend', 'trend'] }]);
+    expect(out.report.kinds).toEqual(['supertrend']);
+    expect(out.report.symbols.map((r) => r.kind)).toEqual(['supertrend']);
+    const entry = out.report.symbols[0];
+    expect(entry.scoreRows?.rows).toBe(3);
+    expect(entry.scoreRows?.equal).toBe(3);
+    expect(entry.scoreRows?.trendRows).toBe(4);
+    expect(entry.scoreRows?.different).toEqual([
+      {
+        barT: LAST - 3 * BAR,
+        engineVersion: 3,
+        stored: kv('trend', LAST - 3 * BAR, 'BTCUSDT') + 0.25,
+        computed: kv('trend', LAST - 3 * BAR, 'BTCUSDT'),
+        reading: 'trend',
+      },
+    ]);
+    expect(entry.writeSkipped).toBe('stored score rows differ from the computed readings');
+    expect(entry.ready).toBe(false);
+    expect(store.inserts).toEqual([]);
+    expect(out.report.totals.mismatches).toBe(1);
+    expect(out.exitCode).toBe(SEED_EXIT_FAILED);
+
+    // A stored row without a trend score fails the window check as well.
+    const noTrend = kindDeps({ BTCUSDT: BARS }, makeStore(), (q) => {
+      const list = threeRows(q);
+      list[1] = { ...list[1], components: list[1].components.filter((c) => c.category !== 'trend') };
+      return list;
+    });
+    const noTrendRun = await runSeed({ mode: 'write', symbols: ['BTCUSDT'], kinds: ['supertrend'], ...OPT }, noTrend.deps);
+    expect(noTrendRun.report.symbols[0].scoreRows?.different).toEqual([
+      { barT: LAST - BAR, engineVersion: 3, stored: null, computed: kv('trend', LAST - BAR, 'BTCUSDT'), reading: 'trend' },
+    ]);
+    expect(noTrendRun.exitCode).toBe(SEED_EXIT_FAILED);
+
+    // Clean rows: the directions are written, and no trend reading is (it was computed to compare).
+    const cleanStore = makeStore();
+    const clean = kindDeps({ BTCUSDT: BARS }, cleanStore, threeRows);
+    const cleanRun = await runSeed({ mode: 'write', symbols: ['BTCUSDT'], kinds: ['supertrend'], ...OPT }, clean.deps);
+    expect(cleanRun.exitCode).toBe(SEED_EXIT_OK);
+    expect(cleanRun.report.symbols[0].scoreRows).toMatchObject({ rows: 3, equal: 3, different: [], trendRows: 3 });
+    expect(cleanStore.inserts).toHaveLength(12);
+    expect(cleanStore.inserts.every((r) => r.kind === 'supertrend')).toBe(true);
+
+    // With the trend asked as well, the pass is asked once for each kind, in the order given.
+    const both = kindDeps({ BTCUSDT: BARS }, makeStore(), threeRows);
+    await runSeed({ mode: 'check', symbols: ['BTCUSDT'], kinds: ['supertrend', 'trend'], ...OPT }, both.deps);
+    expect(both.calls).toEqual([{ symbol: 'BTCUSDT', kinds: ['supertrend', 'trend'] }]);
+    const without = kindDeps({ BTCUSDT: BARS }, makeStore(), threeRows);
+    await runSeed({ mode: 'check', symbols: ['BTCUSDT'], kinds: ['price4', 'momentum'], ...OPT }, without.deps);
+    expect(without.calls).toEqual([{ symbol: 'BTCUSDT', kinds: ['price4', 'momentum'] }]);
+  });
+
+  it('K5. options that cannot run are refused before any venue call: a kind other than trend without the one-pass dependency, an empty list, a kind twice, an unknown kind', async () => {
+    const plain = makeDeps({ BTCUSDT: BARS }, makeStore());
+    await expect(
+      runSeed({ mode: 'check', symbols: ['BTCUSDT'], kinds: ['price4'], ...OPT }, plain.deps)
+    ).rejects.toThrow(RangeError);
+    await expect(
+      runSeed({ mode: 'check', symbols: ['BTCUSDT'], kinds: ['trend', 'momentum'], ...OPT }, plain.deps)
+    ).rejects.toThrow(RangeError);
+    const withPass = kindDeps({ BTCUSDT: BARS }, makeStore(), threeRows);
+    for (const kinds of [[], ['trend', 'trend'], ['volume'], ['trend', 'volume']]) {
+      await expect(
+        runSeed({ mode: 'check', symbols: ['BTCUSDT'], kinds: kinds as ReadingKind[], ...OPT }, withPass.deps)
+      ).rejects.toThrow(RangeError);
+    }
+    expect(plain.fetchCalls).toEqual([]);
+    expect(withPass.fetchCalls).toEqual([]);
+    expect(withPass.calls).toEqual([]);
+  });
+
+  it('K6. a failure inside one kind keeps the kinds done before it, marks that kind and the ones after it failed, and the next coin is done in full. A rate limit leaves one entry per kind for every coin not asked', async () => {
+    const store = makeStore();
+    let n = 0;
+    const insertReading: SeedDeps['insertReading'] = async (rec) => {
+      n += 1;
+      // The 16th write: BTC's fourth momentum reading (12 price4 readings went before).
+      if (n === 16) {
+        throw new Error('db down');
+      }
+      return store.insertReading(rec);
+    };
+    const { deps } = kindDeps({ BTCUSDT: BARS, ETHUSDT: BARS }, store, threeRows, { insertReading });
+    const { report, exitCode } = await runSeed(
+      { mode: 'write', symbols: ['BTCUSDT', 'ETHUSDT'], kinds: ['price4', 'momentum', 'supertrend'], ...OPT },
+      deps
+    );
+    expect(report.symbols.map((r) => `${r.symbol} ${r.kind} ${r.error ?? 'ok'}`)).toEqual([
+      'BTCUSDT price4 ok',
+      'BTCUSDT momentum db down',
+      'BTCUSDT supertrend db down',
+      'ETHUSDT price4 ok',
+      'ETHUSDT momentum ok',
+      'ETHUSDT supertrend ok',
+    ]);
+    expect(report.symbols[0]).toMatchObject({ written: { inserted: 12, existed: 0 }, ready: true });
+    expect(report.symbols[1]).toMatchObject({ venueCalls: 1, before: { toWrite: 12 }, written: { inserted: 3, existed: 0 } });
+    expect(report.symbols[2]).toEqual({
+      symbol: 'BTCUSDT',
+      kind: 'supertrend',
+      venueCalls: 1,
+      fromBarT: FROM,
+      lastBarT: LAST,
+      barsFetched: 51,
+      oldestBarT: BARS[0].timestamp,
+      error: 'db down',
+    });
+    expect(store.records.filter((r) => r.symbol === 'BTCUSDT').map((r) => r.kind)).toEqual([
+      ...Array(12).fill('price4'),
+      ...Array(3).fill('momentum'),
+    ]);
+    expect(store.records.filter((r) => r.symbol === 'ETHUSDT')).toHaveLength(36);
+    expect(report.totals).toMatchObject({ coinsFailed: 2, coinsNotReady: 0 });
+    expect(exitCode).toBe(SEED_EXIT_FAILED);
+
+    const limited = kindDeps({ BTCUSDT: BARS, ETHUSDT: BARS, SOLUSDT: BARS }, makeStore(), threeRows);
+    const fetchOhlcv: SeedDeps['fetchOhlcv'] = async (symbol, ...rest) => {
+      if (symbol === 'ETHUSDT') {
+        throw Object.assign(new Error('HTTP 429'), { status: 429 });
+      }
+      return limited.deps.fetchOhlcv(symbol, ...rest);
+    };
+    const out = await runSeed(
+      { mode: 'check', symbols: ['BTCUSDT', 'ETHUSDT', 'SOLUSDT'], kinds: ['price4', 'momentum'], ...OPT },
+      { ...limited.deps, fetchOhlcv }
+    );
+    expect(out.report.rateLimited).toBe(true);
+    expect(out.report.symbols.map((r) => `${r.symbol} ${r.kind} ${r.error ?? 'ok'}`)).toEqual([
+      'BTCUSDT price4 ok',
+      'BTCUSDT momentum ok',
+      'ETHUSDT price4 HTTP 429',
+      'ETHUSDT momentum HTTP 429',
+      `SOLUSDT price4 ${SEED_NOT_ASKED}`,
+      `SOLUSDT momentum ${SEED_NOT_ASKED}`,
+    ]);
+    expect(out.report.symbols[2]).toStrictEqual({ symbol: 'ETHUSDT', kind: 'price4', error: 'HTTP 429' });
+    expect(limited.fetchCalls.map((c) => c.symbol)).toEqual(['BTCUSDT']);
+  });
+
+  it('K7. production: the one pass gives for every kind the reading of the real score row of each bar, and its trend series is the series the trend-only path computes', () => {
+    // 520 deterministic bars with moving prices and a taker volume, as the venue's klines have.
+    let seed = 20261118;
+    const rand = () => {
+      seed = (seed * 1664525 + 1013904223) % 4294967296;
+      return seed / 4294967296;
+    };
+    const bars: OHLCV[] = [];
+    let price = 100;
+    for (let i = 0; i < 520; i++) {
+      const open = price;
+      const close = Math.max(10, open + (rand() - 0.48) * 4);
+      const volume = 1000 + rand() * 500;
+      bars.push({
+        timestamp: (1000 + i) * BAR,
+        open,
+        high: Math.max(open, close) + rand() * 2 + 0.1,
+        low: Math.max(1, Math.min(open, close) - (rand() * 2 + 0.1)),
+        close,
+        volume,
+        takerBuyVolume: volume * (0.4 + rand() * 0.2),
+      });
+      price = close;
+    }
+    const from = bars[510].timestamp;
+    const to = bars[519].timestamp;
+    const deps = productionSeedDeps();
+    expect(deps.window).toBe(500);
+    const byKind = deps.kindReadings!(bars, from, to, 'BTCUSDT', READING_KINDS);
+    expect(Object.keys(byKind).sort()).toEqual([...READING_KINDS].sort());
+    expect(byKind.trend).toEqual(deps.readings(bars, from, to, 'BTCUSDT'));
+    for (const kind of READING_KINDS) {
+      const list = byKind[kind]!;
+      expect(list).toHaveLength(10);
+      list.forEach((reading, i) => {
+        const expected = kindReadingOf(kind, readingRowAt(bars, from + i * BAR, 'BTCUSDT'));
+        expect(reading).toEqual(expected);
+        expect(reading.ok).toBe(true);
+      });
+    }
+    expect(new Set(byKind.supertrend!.map((r) => (r.ok ? r.value : 0))).size).toBeGreaterThanOrEqual(1);
+    expect(byKind.supertrend!.every((r) => r.ok && (r.value === 1 || r.value === -1))).toBe(true);
+    // Only the kinds asked are computed.
+    expect(Object.keys(deps.kindReadings!(bars, from, to, 'BTCUSDT', ['momentum']))).toEqual(['momentum']);
   });
 });

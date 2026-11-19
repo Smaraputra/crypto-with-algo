@@ -10,7 +10,14 @@
  * and the tick reports are compared with the fixture recorded at 86081359, before the limit path was
  * wired. A change that alters any of them for these books fails here.
  *
- * Re-record ONLY when a change of these books is intended and reviewed:
+ * Re-recorded once on 2026-11-18 for the reading kinds (no book changed): the run was first shown to
+ * equal the fixture of 86081359 with `supertrendDir` dropped from the score rows, the readings of
+ * the kinds other than trend filtered out and `kind` removed from the reading_mismatch log lines.
+ * The scripted rows hold a trend and a momentum score only, so the record holds no price4 and no
+ * supertrend reading: engine.test.ts covers those.
+ *
+ * Re-record ONLY when a change of these books, or of what the engine stores beside them, is intended
+ * and reviewed:
  *   TRADER_GOLDEN_WRITE=1 npx vitest run src/lib/trader/engine-golden.test.ts
  * The write run fails on purpose, so a fixture is never written and passed in one go.
  */

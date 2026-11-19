@@ -6,6 +6,7 @@ import {
   scorePerpBars,
 } from './perp-score';
 import { scoreBar } from '@/lib/signals/score-bar';
+import { computeSuperTrend } from '@/lib/indicators/supertrend';
 import { htfContextFromClosed } from '@/lib/signals/scoring-inputs';
 import { getStyleConfig } from '@/lib/indicators/style-configs';
 import { intervalToMs } from '@/lib/intervals';
@@ -216,7 +217,38 @@ describe('scorePerpBars unit tests', () => {
         hasSentiment: true,
         hasHtf: true,
       });
+      // The direction is the SuperTrend vote the trend category was scored with.
+      const vote = expectedSignal.components
+        .find((c) => c.category === 'trend')!
+        .signals.find((sg) => sg.name === 'SuperTrend')!;
+      expect(['bullish', 'bearish']).toContain(vote.direction);
+      expect(outcome.supertrendDir).toBe(vote.direction === 'bullish' ? 1 : -1);
     }
+  });
+
+  it('1b. supertrendDir is +1 for an up and -1 for a down SuperTrend of the scored 500 bars, over series that give both, and the forming bar does not move it', async () => {
+    const seen = new Set<number>();
+    for (const seed of [101, 7, 31, 58, 404, 9001]) {
+      const candles4h = makeDeterministicCandles({ count: 500, interval: '4h', endOpenTime: BASE_BART, seed });
+      const forming: OHLCV = {
+        ...candles4h[candles4h.length - 1],
+        timestamp: BASE_BART + intervalToMs('4h'),
+        // A forming bar far away from the last close: it would flip any SuperTrend if it were read.
+        high: candles4h[candles4h.length - 1].close * 3,
+        low: candles4h[candles4h.length - 1].close / 3,
+        close: seed % 2 === 0 ? candles4h[candles4h.length - 1].close * 3 : candles4h[candles4h.length - 1].close / 3,
+      };
+      const { deps } = createMockDeps({
+        fetchOhlcv: async (_symbol, interval) => (interval === '4h' ? [...candles4h, forming] : []),
+      });
+      const [outcome] = await scorePerpBars({ symbols: ['BTCUSDT'], barT: BASE_BART, now: BASE_LTF_CLOSE + 60_000 }, deps);
+      expect(outcome.status).toBe('scored');
+      if (outcome.status !== 'scored') continue;
+      const expected = computeSuperTrend(candles4h, 10, 3).current.direction === 'up' ? 1 : -1;
+      expect(outcome.supertrendDir).toBe(expected);
+      seen.add(expected);
+    }
+    expect([...seen].sort()).toEqual([-1, 1]);
   });
 
   it('2. The forming bar is dropped when fetchOhlcv returns 501 bars ending at barT + barMs', async () => {

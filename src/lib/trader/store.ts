@@ -322,6 +322,7 @@ function mapScore(doc: TraderScoreRecord): TraderScoreRecord {
       hasSentiment: doc.inputs?.hasSentiment ?? false,
       hasHtf: doc.inputs?.hasHtf ?? false,
     },
+    supertrendDir: doc.supertrendDir === 1 ? 1 : doc.supertrendDir === -1 ? -1 : null,
     spotScore: doc.spotScore ?? null,
     createdAt: doc.createdAt,
   };
@@ -1104,6 +1105,9 @@ export async function insertScore(rec: TraderScoreRecord): Promise<boolean> {
   assertFinite('createdAt', rec.createdAt);
   if (rec.spotScore !== null && rec.spotScore !== undefined) {
     assertFinite('spotScore', rec.spotScore);
+  }
+  if (rec.supertrendDir !== null && rec.supertrendDir !== undefined && rec.supertrendDir !== 1 && rec.supertrendDir !== -1) {
+    throw new Error('trader store: supertrendDir must be null, 1 or -1');
   }
   try {
     await TraderScore.create(rec);
