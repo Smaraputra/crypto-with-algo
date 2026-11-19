@@ -567,6 +567,142 @@ describe('engine version 6: the dynamic STF book', () => {
     expect(position.status).toBe('open');
   });
 
+  /** Bar 0: BTC turns down (the bar before was up) with a trend of -8, close 99.95. The limit fills as maker at 100. */
+  async function openShort(setup: ReturnType<typeof makeTestSetup>, engine: TraderEngine) {
+    storeDirection(setup, 'BTCUSDT', T - 2 * BAR, 1);
+    storeDirection(setup, 'ETHUSDT', T - 2 * BAR, 1);
+    storeDirection(setup, 'SOLUSDT', T - 2 * BAR, 1);
+    setup.setScoreOutcomes([scored(T - BAR, 'BTCUSDT', -8, -1, 99.95), scored(T - BAR, 'ETHUSDT', 0, 1, 50), scored(T - BAR, 'SOLUSDT', 0, 1, 20)]);
+    await tickAt(setup, engine, T + 75_000, [99.8, 100.0]);
+    await tickAt(setup, engine, T + 76_000, [99.8, 100.0]);
+    await tickAt(setup, engine, T + 77_000, [99.8, 100.0]);
+    await tickAt(setup, engine, T + 78_000, [100.2, 100.3]);
+    setup.setScoreOutcomes([]);
+    return setup.store.positions.find((p) => p.book === 'stfd' && p.symbol === 'BTCUSDT')!;
+  }
+
+  it('18. a short leaves when the direction turns up, by a limit at the bid, and with the trend above 0 the long follows as a re-entry whose audit row names the coin', async () => {
+    const setup = setupBooks([STFD_RULE]);
+    const engine = new TraderEngine(setup.config, setup.deps);
+    await engine.start(T);
+    const position = await openShort(setup, engine);
+    expect(position).toMatchObject({ side: 'short', entryPrice: 100, exitPlan: { timeStopAt: T + 6 * BAR, stopPrice: 102 } });
+    // Bar 1 turns up with the trend still below 0: the exit only.
+    await runBar(setup, engine, T, [scored(T, 'BTCUSDT', -3, 1, 99), ...quiet(T)], [99.0, 99.2]);
+    expect(evaluateRows(setup, 'stfd')[1].flip.exits).toEqual([
+      { positionId: position.positionId, symbol: 'BTCUSDT', side: 'short', direction: 1, decision: 'close', why: 'turned' },
+    ]);
+    const exit = ordersOf(setup, 'stfd').find((o) => o.role === 'exit')!;
+    expect(exit).toMatchObject({ side: 'buy', type: 'limit', status: 'resting', limitPrice: 99.0, reason: 'direction turned: SuperTrend up' });
+    expect(setup.store.audit.filter((a) => a.kind === 'reentry_planned')).toEqual([]);
+
+    // The same turn with the trend above 0 is also a long signal: the re-entry is planned for the coin.
+    const reversing = setupBooks([STFD_RULE]);
+    const second = new TraderEngine(reversing.config, reversing.deps);
+    await second.start(T);
+    const short = await openShort(reversing, second);
+    await runBar(reversing, second, T, [scored(T, 'BTCUSDT', 4, 1, 99), ...quiet(T)], [99.0, 99.2]);
+    const planned = reversing.store.audit.filter((a) => a.kind === 'reentry_planned');
+    expect(planned.map((a) => [a.book, a.symbol, (a.detail as { side: string; positionId: string }).side, (a.detail as { positionId: string }).positionId])).toEqual([
+      ['stfd', 'BTCUSDT', 'long', short.positionId],
+    ]);
+  });
+
+  it('19. the direction exit needs no trend reading: a long leaves on a turn down of a bar whose row has none, and nothing is entered on it', async () => {
+    const setup = setupBooks([STFD_RULE]);
+    const engine = new TraderEngine(setup.config, setup.deps);
+    await engine.start(T);
+    const position = await openLong(setup, engine);
+    await runBar(setup, engine, T, [scored(T, 'BTCUSDT', null, -1, 101), ...quiet(T)], [101.0, 101.2]);
+    const row = evaluateRows(setup, 'stfd')[1];
+    expect(row.flip.exits).toMatchObject([{ positionId: position.positionId, direction: -1, decision: 'close', why: 'turned' }]);
+    expect(row.skips[0]).toEqual({ symbol: 'BTCUSDT', reason: 'no_direction', score: null });
+    expect(ordersOf(setup, 'stfd').filter((o) => o.role === 'exit').map((o) => [o.type, o.status, o.reason])).toEqual([
+      ['limit', 'resting', 'direction turned: SuperTrend down'],
+    ]);
+  });
+
+  it('20. never two exits for one position: a turn on the bar of the time limit, while the time-limit exit rests, is held as exit_pending', async () => {
+    const setup = setupBooks([STFD_RULE]);
+    const engine = new TraderEngine(setup.config, setup.deps);
+    await engine.start(T);
+    const position = await openLong(setup, engine);
+    for (let k = 0; k < 5; k++) {
+      await runBar(setup, engine, T + k * BAR, [scored(T + k * BAR, 'BTCUSDT', 5, 1, 101), ...quiet(T + k * BAR)], [101.0, 101.2]);
+    }
+    expect(position.status).toBe('open');
+    // The time limit at the close of the sixth bar: the limit exit rests before the bar is evaluated.
+    await tickAt(setup, engine, T + 6 * BAR + 1_000, [101.0, 101.2]);
+    await tickAt(setup, engine, T + 6 * BAR + 2_000, [101.0, 101.2]);
+    expect(ordersOf(setup, 'stfd').filter((o) => o.role === 'exit').map((o) => [o.status, o.reason])).toEqual([['resting', 'time stop reached']]);
+    // That bar turns down, with the trend above 0 (no new signal).
+    await runBar(setup, engine, T + 5 * BAR, [scored(T + 5 * BAR, 'BTCUSDT', 3, -1, 101), ...quiet(T + 5 * BAR)], [101.0, 101.2]);
+    const rows = evaluateRows(setup, 'stfd');
+    expect(rows[rows.length - 1].flip.exits).toEqual([
+      { positionId: position.positionId, symbol: 'BTCUSDT', side: 'long', direction: -1, decision: 'hold', why: 'exit_pending' },
+    ]);
+    expect(ordersOf(setup, 'stfd').filter((o) => o.role === 'exit').map((o) => [o.type, o.status, o.reason])).toEqual([
+      ['limit', 'resting', 'time stop reached'],
+    ]);
+  });
+
+  it('21. a stop that is cancelling the resting exit on the evaluation tick keeps the coin closed to a new signal: position_open, no re-entry planned, one market close', async () => {
+    const setup = setupBooks([STFD_RULE]);
+    const engine = new TraderEngine(setup.config, setup.deps);
+    await engine.start(T);
+    const position = await openLong(setup, engine);
+    for (let k = 0; k < 5; k++) {
+      await runBar(setup, engine, T + k * BAR, [scored(T + k * BAR, 'BTCUSDT', 5, 1, 101), ...quiet(T + k * BAR)], [101.0, 101.2]);
+    }
+    await tickAt(setup, engine, T + 6 * BAR + 1_000, [101.0, 101.2]);
+    await tickAt(setup, engine, T + 6 * BAR + 2_000, [101.0, 101.2]); // the time-limit exit rests
+    // The sixth bar turns down with the trend below 0 (a short signal), and on the tick that evaluates
+    // it the stop of the long (98) is touched: the stop cancels the resting exit first.
+    setup.setScoreOutcomes([scored(T + 5 * BAR, 'BTCUSDT', -4, -1, 101), ...quiet(T + 5 * BAR)]);
+    await tickAt(setup, engine, T + 6 * BAR + 75_000, [101.0, 101.2]);
+    await tickAt(setup, engine, T + 6 * BAR + 76_000, [97.9, 98.0]);
+    expect(setup.logs.some((l) => l.data.event === 'pending_exit_cancel' && l.data.cause === 'stop')).toBe(true);
+    const rows = evaluateRows(setup, 'stfd');
+    expect(rows[rows.length - 1].skips[0]).toEqual({ symbol: 'BTCUSDT', reason: 'position_open', score: -4 });
+    expect(setup.store.audit.filter((a) => a.kind === 'reentry_planned')).toEqual([]);
+    await tickAt(setup, engine, T + 6 * BAR + 77_000, [97.9, 98.0]);
+    expect(position).toMatchObject({ status: 'closed', exitReason: 'protective stop' });
+    expect(ordersOf(setup, 'stfd').filter((o) => o.role === 'exit').map((o) => [o.type, o.status])).toEqual([
+      ['limit', 'cancelled'],
+      ['market', 'filled'],
+    ]);
+    expect(positionsOf(setup, 'stfd')).toEqual(['BTCUSDT long closed']);
+  });
+
+  it('22. a bar evaluated too late to be entered asks for no direction before, and its direction exit still runs', async () => {
+    const setup = setupBooks([STFD_RULE]);
+    const engine = new TraderEngine(setup.config, setup.deps);
+    await engine.start(T);
+    const position = await openLong(setup, engine);
+    const asked = countDirectionReads(setup);
+    // Bar 1 is scored 11 minutes after its close: every coin is late.
+    setup.setScoreOutcomes([scored(T, 'BTCUSDT', -4, -1, 101), ...quiet(T)]);
+    await tickAt(setup, engine, T + BAR + 660_000, [101.0, 101.2]);
+    await tickAt(setup, engine, T + BAR + 661_000, [101.0, 101.2]);
+    const row = evaluateRows(setup, 'stfd')[1];
+    expect(row.skips.map((k) => k.reason)).toEqual(['late', 'late', 'late']);
+    expect(row.flip.previousReadFailed).toEqual([]);
+    expect(asked.filter((a) => a.endsWith(' -1'))).toEqual([]);
+    expect(row.flip.exits).toMatchObject([{ positionId: position.positionId, decision: 'close', why: 'turned' }]);
+    expect(setup.store.audit.filter((a) => a.kind === 'reentry_planned')).toEqual([]);
+
+    // Exactly 10 minutes after the close is still in time: the direction before is read and the turn enters.
+    const onTime = setupBooks([STF_RULE]);
+    storeDirection(onTime, 'BTCUSDT', T - 2 * BAR, -1);
+    const second = new TraderEngine(onTime.config, onTime.deps);
+    await second.start(T);
+    onTime.setScoreOutcomes([scored(T - BAR, 'BTCUSDT', 5, 1)]);
+    await tickAt(onTime, second, T + 599_000, [100.0, 100.2]);
+    await tickAt(onTime, second, T + 600_000, [100.0, 100.2]);
+    expect(evaluateRows(onTime, 'stf')[0].flip.coins).toEqual([{ symbol: 'BTCUSDT', direction: 1, previous: -1, trend: 5 }]);
+    expect(positionsOf(onTime, 'stf')).toEqual(['BTCUSDT long open']);
+  });
+
   it('14. the protective stop of the dynamic STF book fires at market, and a kill holds it with one log line', async () => {
     const setup = setupBooks([STFD_RULE]);
     const engine = new TraderEngine(setup.config, setup.deps);

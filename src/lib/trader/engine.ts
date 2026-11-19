@@ -1527,11 +1527,14 @@ export class TraderEngine {
               const trendValues = new Map<string, number | null>();
               // Coins whose previous direction could not be read: they read as no_direction.
               const previousReadFailed: string[] = [];
+              // A bar evaluated too late to be entered needs no direction before: its exits read only
+              // the bar's own direction.
+              const enterable = now >= barT + barMs && now - (barT + barMs) <= rule.maxEntryDelayMs;
               for (const o of outcomes) {
                 const direction = directionOf(o.symbol);
                 const trend = trendBySymbol.get(o.symbol)?.value ?? null;
                 let previous: number | null = null;
-                if (historyTrusted && direction !== null) {
+                if (historyTrusted && enterable && direction !== null) {
                   let read = previousDirectionMemo.get(o.symbol);
                   if (read === undefined) {
                     try {

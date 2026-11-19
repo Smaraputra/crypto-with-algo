@@ -654,4 +654,18 @@ describe('rules-flip', () => {
     expect(readingsExit).toEqual(readingsExitCopy);
     expect(exitRes1).toEqual(exitRes2);
   });
+  it('15. directionExits: a position whose exit is pending reads exit_pending also when its coin has no direction or no row', () => {
+    const result = directionExits({
+      readings: [{ symbol: 'A', direction: null }],
+      open: [
+        { positionId: 'a', symbol: 'A', side: 'long', exitPending: true },
+        { positionId: 'b', symbol: 'B', side: 'short', exitPending: true },
+      ],
+    });
+    expect(result.exits).toEqual([]);
+    expect(result.detail.map((d) => [d.positionId, d.direction, d.decision, d.why])).toEqual([
+      ['a', null, 'hold', 'exit_pending'],
+      ['b', null, 'hold', 'exit_pending'],
+    ]);
+  });
 });

@@ -3833,7 +3833,7 @@ describe('SignalNotifier', () => {
     expect(h.store.posts.has('pos-mt90d:demo_entry')).toBe(false);
   });
 
-  it('79. An stfd position posts as STF-DYN: a managed row with its real stop, the description of the flip rule, reasons asked with the focus trend and the engine reason of the turn, the exit on the direction, a close that carries the direction reason, and no demo reply.', async () => {
+  it('79. An stfd position posts as STF-DYN: a managed row with its real stop, the description of the flip rule, reasons asked with the focus trend and the engine reason of the turn, the exit on the direction, and no demo reply.', async () => {
     const STF_REASON = 'SuperTrend turned up on perp 4h bars, v8 trend 12.30 above 0';
     const h = createTestHarness();
     const position: TraderPositionRecord = {

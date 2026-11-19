@@ -962,4 +962,41 @@ describe('runTraderCommand with two rules', () => {
     const mt = await runTraderCommand({ command: { name: 'pairs', signal: 'mt90', ...span }, caller: 'c' }, deps, 'cli');
     expect(mt).toMatchObject({ staticBook: 'mt90', dynamicBook: 'mt90d', entries: { static: 0, dynamic: 1 }, pairs: 0 });
   });
+
+  it('evaluate at any time in the bar dry-runs every rule as of the close of the last closed bar, and explain of a flip-rule exit order (no signal bar) carries no flip field', async () => {
+    await seed('BTCUSDT', 540);
+    await TraderReading.insertMany([reading('BTCUSDT', barT - BAR, -1, { kind: 'supertrend' })]);
+    fakeOutcomes = [turned(41.25, 1)];
+    // Two hours after the close, far past the 10 minutes an entry may be late.
+    const later: TraderCliDeps = { ...deps, now: () => fixedNow + 2 * 3_600_000 };
+    const res = (await runTraderCommand({ command: { name: 'evaluate', symbol: 'BTCUSDT' }, caller: 'c' }, later, 'cli')) as {
+      barT: number;
+      tail: { decision: { intents: Array<{ side: string }> } };
+      flips: DryFlip[];
+    };
+    expect(res.barT).toBe(barT);
+    expect(res.tail.decision.intents.map((i) => i.side)).toEqual(['long']);
+    expect(res.flips.map((f) => f.decision.intents.map((i) => i.side))).toEqual([['long'], ['long']]);
+
+    await insertOrder({
+      ...order('ord-flip-exit', 'stfd', 6, null),
+      ruleId: 'stfd-supertrend-flip-managed-perp-4h',
+      side: 'sell' as const,
+      role: 'exit' as const,
+      reason: 'direction turned: SuperTrend down',
+    });
+    // A row that a search from the start of time would find.
+    await appendAudit({
+      t: BAR + 1000,
+      kind: 'evaluate',
+      caller: 'engine',
+      engineVersion: 6,
+      book: 'stfd',
+      symbol: null,
+      detail: { barT: 0, ruleId: 'stfd-supertrend-flip-managed-perp-4h', flip: { scorerVersion: 8, coins: [{ symbol: 'BTCUSDT', direction: 1, previous: -1, trend: 1 }] } },
+    });
+    const exp = await explain('ord-flip-exit');
+    expect('flip' in exp).toBe(false);
+    expect(exp.score).toBeNull();
+  });
 });

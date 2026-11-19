@@ -1038,6 +1038,20 @@ describe('format', () => {
     expect(recordOutput(formatCloseMessage({ signal: closeSignal(null), rule: T80D, record })).split('\n')[2]).toBe(
       'CLOSED at 0.9788 on 2026-11-18 08:00 UTC (information exit)'
     );
+    // An STF-DYN close carries the engine's direction reason, and reads like every managed close.
+    const turnedClose = closeSignal('limit');
+    expect(
+      recordOutput(
+        formatCloseMessage({ signal: { ...turnedClose, closed: { ...turnedClose.closed!, exitReason: 'direction turned: SuperTrend down' } }, rule: STFD, record })
+      ).split('\n')
+    ).toEqual([
+      'RULE: STF-DYN',
+      'XRP/USDT Long, entry 0.9712',
+      'CLOSED at 0.9788 on 2026-11-18 08:00 UTC (direction turned: SuperTrend down) (limit fill)',
+      'Result: +0.78% before costs, +0.05 USDT net of fees and funding',
+      'Levels touched: TP1 19:14',
+      'Record: 3 closed, mean +0.21% before costs.',
+    ]);
 
     // No target touched: none, even when a stop level was touched. A missing mean reads n/a.
     const noTarget = recordOutput(
