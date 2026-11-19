@@ -4,6 +4,13 @@ import type { EntrySkipReason, RuleOpenPosition } from './rules';
 import type { ManagedPlan } from './rules-tail';
 import type { PositionSide, TraderBook } from './types';
 
+/**
+ * The direction a flip rule reads: SuperTrend with the period and the multiplier the trend category of
+ * the score row votes with (the defaults of computeSuperTrend, pinned by a test). The rule's texts
+ * name it from here.
+ */
+export const FLIP_DIRECTION = { name: 'SuperTrend', period: 10, multiplier: 3 } as const;
+
 /** A rule that enters when a stored direction turns and the trend reading agrees with the new direction. */
 export interface FlipRuleConfig {
   kind: 'flip';
@@ -346,3 +353,33 @@ export function directionExits(args: {
 
   return { exits, detail };
 }
+
+/**
+ * Engine version 6, the static twin of STF: the SuperTrend direction (10, 3) of the closed 4h
+ * perpetual bar differs from the stored direction of the bar before, and the v8 trend reading of the
+ * bar has the sign of the new direction. Up with the trend above 0 is long, down with the trend below
+ * 0 is short. Traded as the control (market entry, 16-hour time stop). Unvalidated, run by the
+ * owner's override as a forward record paired with its dynamic twin.
+ */
+export const STF_RULE: FlipRuleConfig = {
+  kind: 'flip',
+  ruleId: 'stf-supertrend-flip-perp-4h',
+  book: 'stf',
+  interval: '4h',
+  holdBars: 4,
+  sizeFraction: 0.1,
+  maxEntryDelayMs: 600_000,
+};
+
+/**
+ * Engine version 6, the dynamic twin of STF: the same signal with the managed plan of engine version
+ * 3 (limit entry at the signal close, limit exits at the touch, 15 minutes then market, a protective
+ * stop of 2 median true ranges, at most 24 hours). Its information exit is the direction turning
+ * against the position.
+ */
+export const STFD_RULE: FlipRuleConfig = {
+  ...STF_RULE,
+  ruleId: 'stfd-supertrend-flip-managed-perp-4h',
+  book: 'stfd',
+  managed: { restMs: 900_000, stopUnits: 2, exit: 'direction', maxHoldBars: 6 },
+};

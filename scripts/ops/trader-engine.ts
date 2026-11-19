@@ -48,6 +48,7 @@ import { readSpotScores, scorePerpBars } from '@/lib/trader/perp-score';
 import * as store from '@/lib/trader/store';
 import { ensureReadingIndexes, getReading, insertReading, listReadingWindow } from '@/lib/trader/readings-store';
 import { MT90_RULE, MT90D_RULE, P1A_RULE, PC90_RULE, PC90D_RULE, T80_RULE, T80D_RULE } from '@/lib/trader/rules-tail';
+import { STF_RULE, STFD_RULE } from '@/lib/trader/rules-flip';
 import { perpStopUnits } from '@/lib/trader/stop-units';
 import { ensureTraderIndexes } from '@/lib/trader/store';
 
@@ -276,6 +277,44 @@ export function traderEngineConfig(): EngineConfig {
           dailyLossStop: 0.05,
         },
         rule: MT90D_RULE,
+      },
+      {
+        // Engine version 6, the static twin STF (owner go of 2026-11-18): a turn of the SuperTrend
+        // direction with the trend reading on the side of the new direction, traded as the control.
+        // Unvalidated, run by the owner's override as a forward record paired with its dynamic twin.
+        book: 'stf',
+        startBalance: 1000,
+        margin: {
+          leverage: 1,
+          maintenanceMarginRate: 0.01,
+          liquidationFeeRate: 0.0125,
+        },
+        caps: {
+          maxGrossExposure: 1,
+          maxOrderNotional: 250,
+          maxOpenPositions: 10,
+          dailyLossStop: 0.05,
+        },
+        rule: STF_RULE,
+      },
+      {
+        // The dynamic twin STF-DYN: the same signal with the managed plan of version 3 and a direction
+        // exit (the position leaves when the direction turns against it), at most 24 hours. It comes
+        // after its static twin.
+        book: 'stfd',
+        startBalance: 1000,
+        margin: {
+          leverage: 1,
+          maintenanceMarginRate: 0.01,
+          liquidationFeeRate: 0.0125,
+        },
+        caps: {
+          maxGrossExposure: 1,
+          maxOrderNotional: 250,
+          maxOpenPositions: 10,
+          dailyLossStop: 0.05,
+        },
+        rule: STFD_RULE,
       },
       {
         book: 'manual',

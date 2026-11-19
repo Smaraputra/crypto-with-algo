@@ -1,6 +1,7 @@
 import { intervalToMs } from '@/lib/intervals';
 import type { EnterIntent } from './intents';
 import { CONTROL_RULE, type ControlRuleConfig, type EntrySkipReason, type RuleOpenPosition } from './rules';
+import { STF_RULE, STFD_RULE, type FlipRuleConfig } from './rules-flip';
 import { gateMedian, medianGate } from './median-gate';
 import { tailCutoffs, tailSignal } from './tail';
 import type { TraderBook } from './types';
@@ -25,6 +26,12 @@ export interface ManagedPlan {
   exitShift?: number;
   /** The position closes at the latest this many bars after the signal bar closed. Absent: holdBars. */
   maxHoldBars?: number;
+  /**
+   * What the information exit watches. 'reading' (the default, a tail rule): the ranked reading
+   * falling back, which needs exitShift. 'direction' (a flip rule, engine version 6): the stored
+   * direction turning against the position, which takes no exitShift.
+   */
+  exit?: 'reading' | 'direction';
 }
 
 /** The longest rest of a managed limit order. */
@@ -72,7 +79,7 @@ export interface TailRuleConfig {
   gate?: { reading: TailReadingKind };
 }
 
-export type BookRuleConfig = ControlRuleConfig | TailRuleConfig;
+export type BookRuleConfig = ControlRuleConfig | TailRuleConfig | FlipRuleConfig;
 
 export const P1A_RULE: TailRuleConfig = {
   kind: 'tail',
@@ -200,6 +207,8 @@ export const BOOK_RULES: readonly BookRuleConfig[] = [
   PC90D_RULE,
   MT90_RULE,
   MT90D_RULE,
+  STF_RULE,
+  STFD_RULE,
 ];
 
 /** One coin's reading of the signal bar and its stored history. */

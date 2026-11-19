@@ -30,6 +30,7 @@ import { TraderEngine, type EngineBookConfig, type EngineConfig, type EngineDeps
 import type { FundingRow } from './funding';
 import type { PerpScoreOutcome } from './perp-score';
 import { CONTROL_RULE } from './rules';
+import { STF_RULE, STFD_RULE } from './rules-flip';
 import { MT90_RULE, MT90D_RULE, P1A_RULE, PC90_RULE, PC90D_RULE, T80_RULE, T80D_RULE } from './rules-tail';
 import type { StopUnitsResult } from './stop-units';
 import type { TraderBook } from './types';
@@ -389,6 +390,53 @@ describe('engine golden record (market path, books control, p1a, manual)', () =>
       expect(rows.some((r) => (r.detail as { skips: Array<{ reason: string }> }).skips.some((k) => k.reason === 'gate_missing'))).toBe(true);
       expect(run.setup.store.orders.filter((o) => o.book === book)).toEqual([]);
     }
+    const comparable = (snap: Record<string, unknown>) => {
+      const rest = Object.fromEntries(
+        Object.entries(snap).filter(([key]) => !['logs', 'reports', 'fetchFundingCalls'].includes(key))
+      ) as Record<string, unknown>;
+      return {
+        ...rest,
+        audit: (rest.audit as Array<{ kind: string }>).filter((a) => a.kind !== 'engine_start'),
+        fills: (rest.fills as Array<{ fillId: string; orderId: string }>).map((f) => ({ ...f, fillId: `${f.orderId}:${f.fillId.split(':').pop()}` })),
+      };
+    };
+    const recorded = JSON.parse(fs.readFileSync(FIXTURE, 'utf8'));
+    expect(comparable(snapshotOf(run))).toEqual(comparable(recorded));
+  });
+
+  it('the rows of control, p1a and manual are unchanged with the books of versions 3 to 6 configured, and the STF books decide every bar without trading (the scenario stores no direction)', async () => {
+    const base = makeTestSetup().config.books[0];
+    const extra: EngineBookConfig[] = [
+      { ...base, book: 't80', rule: T80_RULE },
+      { ...base, book: 't80d', rule: T80D_RULE },
+      { ...base, book: 'pc90', rule: PC90_RULE },
+      { ...base, book: 'pc90d', rule: PC90D_RULE },
+      { ...base, book: 'mt90', rule: MT90_RULE },
+      { ...base, book: 'mt90d', rule: MT90D_RULE },
+      { ...base, book: 'stf', rule: STF_RULE },
+      { ...base, book: 'stfd', rule: STFD_RULE },
+    ];
+    const units: StopUnitsResult = {
+      units: new Map(SYMBOLS.map((symbol) => [symbol, { pct: 0.02, medianTrueRangePct: 0.01, ranges: 1000, flooredOrCapped: false }])),
+      missing: [],
+    };
+    const run = await runGolden(goldenConfig(extra), { stopUnits: async () => units });
+    const reasons = new Set<string>();
+    for (const book of ['stf', 'stfd'] as const) {
+      const rows = run.setup.store.audit.filter((a) => a.kind === 'evaluate' && a.book === book);
+      expect(rows.length).toBeGreaterThanOrEqual(4);
+      for (const row of rows) {
+        const detail = row.detail as { flip: { direction: string; confirm: string; historyTrusted: boolean }; skips: Array<{ reason: string }> };
+        expect('tail' in detail).toBe(false);
+        expect(detail.flip).toMatchObject({ direction: 'supertrend', confirm: 'trend', historyTrusted: true });
+        for (const k of detail.skips) {
+          reasons.add(k.reason);
+        }
+      }
+    }
+    // The scenario's score rows carry no SuperTrend direction, so every coin reads no_direction and nothing is traded.
+    expect([...reasons].sort()).toEqual(['late', 'no_direction']);
+    expect(run.setup.store.orders.filter((o) => o.book === 'stf' || o.book === 'stfd')).toEqual([]);
     const comparable = (snap: Record<string, unknown>) => {
       const rest = Object.fromEntries(
         Object.entries(snap).filter(([key]) => !['logs', 'reports', 'fetchFundingCalls'].includes(key))
