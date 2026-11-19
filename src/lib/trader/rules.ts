@@ -62,6 +62,10 @@ export const ENTRY_SKIP_REASONS = [
   'no_stop_unit',
   // A managed book enters no coin whose stop would lie beyond the liquidation price.
   'stop_beyond_liquidation',
+  // A gated tail rule (engine version 5): the gate reading is on the wrong side of its median, or
+  // there is no gate reading or no median to judge it by.
+  'gate_closed',
+  'gate_missing',
 ] as const;
 export type EntrySkipReason = (typeof ENTRY_SKIP_REASONS)[number];
 

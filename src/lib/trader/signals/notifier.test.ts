@@ -49,6 +49,7 @@ const CONTROL = SIGNAL_RULES[0];
 const P1A = SIGNAL_RULES[1];
 const T80D = SIGNAL_RULES[2];
 const PC90D = SIGNAL_RULES[3];
+const MT90D = SIGNAL_RULES[4];
 
 class FakeNotifierStore implements NotifierStore {
   calls: Array<{ method: string; args?: unknown }> = [];
@@ -3225,9 +3226,9 @@ describe('SignalNotifier', () => {
     ).toEqual([{ book: 'p1a' }, { book: 'control' }]);
   });
 
-  it('69. The legend of the four rules: a channel that already has an older legend gets the new one, pinned, and a channel whose legend is not known to be older gets none.', async () => {
-    expect(LEGEND_KEY).toBe('legend:v5');
-    expect(OLDER_LEGEND_KEYS).toEqual(['legend:v1', 'legend:v2', 'legend:v3', 'legend:v4']);
+  it('69. The legend of the five rules: a channel that already has an older legend gets the new one, pinned, and a channel whose legend is not known to be older gets none.', async () => {
+    expect(LEGEND_KEY).toBe('legend:v6');
+    expect(OLDER_LEGEND_KEYS).toEqual(['legend:v1', 'legend:v2', 'legend:v3', 'legend:v4', 'legend:v5']);
 
     // An older legend was sent and its id is stored.
     const h = createTestHarness();
@@ -3620,18 +3621,19 @@ describe('SignalNotifier', () => {
     expect(controlPost.text).toContain('TP and SL touched in the same minute, order unknown.');
   });
 
-  it('74. A channel that has legend:v4 gets legend:v5 once, pinned. A legend:v4 still waiting in the outbox is skipped, never sent.', async () => {
-    expect(LEGEND_KEY).toBe('legend:v5');
+  it('74. A channel that has legend:v5 gets legend:v6 once, pinned. A legend:v5 still waiting in the outbox is skipped, never sent.', async () => {
+    expect(LEGEND_KEY).toBe('legend:v6');
     const h = createTestHarness();
     h.store.state.sinceT = T;
     h.store.state.legendMessageId = 66;
-    h.store.posts.set('legend:v4', postRow({ postKey: 'legend:v4', positionId: null, kind: 'legend', status: 'sent', messageId: 66, sentAt: T }));
+    h.store.posts.set('legend:v5', postRow({ postKey: 'legend:v5', positionId: null, kind: 'legend', status: 'sent', messageId: 66, sentAt: T }));
     const sender = h.deps.sender as FakeSender;
     await h.notifier.tick(T + 10_000);
-    const legend = h.store.posts.get('legend:v5')!;
+    const legend = h.store.posts.get('legend:v6')!;
     expect(legend.status).toBe('sent');
     expect(legend.text).toContain('T80-DYN:');
     expect(legend.text).toContain('PC90-DYN:');
+    expect(legend.text).toContain('MT90-DYN:');
     expect(legend.text).toBe(formatLegendMessage());
     expect(sender.sendCalls.map((c) => c.text)).toEqual([legend.text]);
     expect(sender.pinCalls.map((c) => c.messageId)).toEqual([legend.messageId]);
@@ -3639,19 +3641,19 @@ describe('SignalNotifier', () => {
     await h.notifier.tick(T + 20_000);
     await h.notifier.tick(T + 30_000);
     expect(sender.sendCalls.length).toBe(1);
-    expect(h.store.posts.get('legend:v4')!.status).toBe('sent');
+    expect(h.store.posts.get('legend:v5')!.status).toBe('sent');
 
     const waiting = createTestHarness();
     waiting.store.state.sinceT = T;
     waiting.store.state.legendMessageId = null;
     waiting.store.posts.set(
-      'legend:v4',
-      postRow({ postKey: 'legend:v4', positionId: null, kind: 'legend', text: 'the v4 legend', status: 'pending' })
+      'legend:v5',
+      postRow({ postKey: 'legend:v5', positionId: null, kind: 'legend', text: 'the v5 legend', status: 'pending' })
     );
     await waiting.notifier.tick(T + 10_000);
     await waiting.notifier.tick(T + 20_000);
-    expect(waiting.store.posts.get('legend:v4')!.status).toBe('skipped_old');
-    expect((waiting.deps.sender as FakeSender).sendCalls.map((c) => c.text)).toEqual([waiting.store.posts.get('legend:v5')!.text]);
+    expect(waiting.store.posts.get('legend:v5')!.status).toBe('skipped_old');
+    expect((waiting.deps.sender as FakeSender).sendCalls.map((c) => c.text)).toEqual([waiting.store.posts.get('legend:v6')!.text]);
   });
 
   it('75. A t80d position that was entered before the notifier first ran, or that is older than the look-back, gets no row and no post. One first seen more than an hour after its entry is tracked but not posted.', async () => {
@@ -3784,6 +3786,48 @@ describe('SignalNotifier', () => {
     const exits = ['pos-t80d', 'pos-pc90d'].map((id) => all.store.posts.get(`${id}:signal`)!.text.split('\n').find((l) => l.startsWith('Exit'))!);
     expect(exits[0]).toContain('the trend reading falls below its 60th percentile');
     expect(exits[1]).toContain('the price composite falls below its 70th percentile');
+  });
+
+  it('78. An mt90d position posts as MT90-DYN: a managed row, the gated description, reasons asked with the focus trend and the engine reason that carries the gate, the trend exit at the 70th percentile, and no demo reply.', async () => {
+    const MT_REASON = 'v8 trend on perp 4h bars 71.20 above its 180-day 90th percentile 65.10, v8 momentum 12.30 above its 180-day median 4.10';
+    const h = createTestHarness();
+    const position: TraderPositionRecord = {
+      ...h.basePosition,
+      positionId: 'pos-mt90d',
+      book: 'mt90d',
+      ruleId: 'mt90d-trend-momentum-gate-managed-perp-4h',
+      exitPlan: { timeStopAt: T + 86_400_000, stopPrice: T80D_STOP },
+    };
+    h.store.state.sinceT = T;
+    h.store.state.legendMessageId = 1;
+    h.store.paperPositions.push(position);
+    h.store.paperOrders.push({
+      ...h.baseOrder,
+      orderId: 'ord-entry-mt90d',
+      book: 'mt90d',
+      ruleId: 'mt90d-trend-momentum-gate-managed-perp-4h',
+      positionId: position.positionId,
+      symbol: position.symbol,
+      type: 'limit',
+      limitPrice: position.entryPrice,
+      reason: MT_REASON,
+    });
+    h.store.scores.set(`${position.symbol}:${SIGNAL_BAR_INTERVAL}:${h.baseOrder.signalBarT}:8`, { ...h.baseScore, symbol: position.symbol });
+    await h.notifier.tick(T + 10_000);
+
+    const row = h.store.signals.get('pos-mt90d')!;
+    expect([row.book, row.ruleId]).toEqual(['mt90d', 'mt90d-trend-momentum-gate-managed-perp-4h']);
+    expect(row.managed).toEqual({ stopPrice: T80D_STOP, entryKind: 'limit' });
+    expect(h.reasonCalls.map((c) => [c.focus, c.engineReason])).toEqual([['trend', MT_REASON]]);
+    const post = h.store.posts.get('pos-mt90d:signal')!;
+    expect(post.text).toBe(formatSignalMessage({ signal: row, rule: MT90D, lateMinutes: 0, maxChars: SIGNAL_CONFIG_DEFAULTS.maxMessageChars }));
+    const lines = post.text.split('\n');
+    expect(lines[2]).toBe('RULE: MT90-DYN');
+    expect(lines[3]).toBe(`DESCRIPTION: ${MT90D.description}`);
+    expect(lines[3]).toContain('with momentum above (Long) or below (Short) its 180-day median');
+    expect(post.text).toContain(`- ${MT_REASON}`);
+    expect(lines.find((l) => l.startsWith('Exit'))).toMatch(/^Exit: at a 4h close when the trend reading falls below its 70th percentile or to 0, by /);
+    expect(h.store.posts.has('pos-mt90d:demo_entry')).toBe(false);
   });
 
   it('27. No log call of the whole test file has a key named token, chatId or text, and no value containing the string bot1234 (assert in an afterEach).', () => {

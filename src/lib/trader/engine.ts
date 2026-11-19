@@ -435,6 +435,7 @@ export class TraderEngine {
           const r = b.rule;
           if (
             !(TAIL_READING_KINDS as readonly string[]).includes(r.reading) ||
+            (r.gate !== undefined && !(TAIL_READING_KINDS as readonly string[]).includes(r.gate?.reading)) ||
             !Number.isInteger(r.lookbackBars) ||
             r.lookbackBars < 1 ||
             !Number.isInteger(r.minReadings) ||
@@ -1312,38 +1313,48 @@ export class TraderEngine {
               // trusted, so every coin reads as a short history and nothing is entered.
               const historyTrusted = this.config.appendReadings !== false;
               const ruleKind: ReadingKind = rule.reading;
-              const currentOf = (symbol: string): number | null =>
-                ruleKind === 'trend'
+              const readingOfKind = (kind: ReadingKind, symbol: string): number | null =>
+                kind === 'trend'
                   ? (trendBySymbol.get(symbol)?.value ?? null)
-                  : (readingsBySymbol.get(symbol)?.kept.find((k) => k.kind === ruleKind)?.value ?? null);
+                  : (readingsBySymbol.get(symbol)?.kept.find((k) => k.kind === kind)?.value ?? null);
+              const currentOf = (symbol: string): number | null => readingOfKind(ruleKind, symbol);
+              // One read per coin, kind and window, shared by every book of the bar (a failed read too).
+              const readWindow = async (symbol: string, kind: ReadingKind, fromBarT: number, logExtra: Record<string, unknown>) => {
+                const memoKey = `${symbol}|${kind}|${fromBarT}`;
+                let read = windowMemo.get(memoKey);
+                if (read === undefined) {
+                  try {
+                    const rows = await this.deps.store.listReadingWindow({
+                      symbol,
+                      interval: this.config.interval,
+                      kind,
+                      scorerVersion: SCORER_CONFIG_VERSION,
+                      fromBarT,
+                      toBarT: barT - barMs,
+                    });
+                    read = { ok: true, rows };
+                  } catch (err) {
+                    read = { ok: false };
+                    this.log('error', { event: 'listReadingWindow_failed', book, symbol, barT, ...logExtra, error: String(err) });
+                  }
+                  windowMemo.set(memoKey, read);
+                }
+                return read;
+              };
+              const gateKind: ReadingKind | null = rule.gate !== undefined ? rule.gate.reading : null;
               const tailReadings: TailRuleReading[] = [];
               const trendReadings = new Map<string, number | null>();
               // Coins whose window could not be read: they read as no_score, and the row says why.
               const windowReadFailed: string[] = [];
+              // A gated rule: coins whose gate window could not be read. They read as gate_missing,
+              // and their exits are not touched (the gate decides entries only).
+              const gateWindowReadFailed: string[] = [];
               for (const o of outcomes) {
                 let reading = currentOf(o.symbol);
                 let history: Array<{ barT: number; value: number }> = [];
+                const fromBarT = barT - rule.lookbackBars * barMs;
                 if (historyTrusted && reading !== null) {
-                  const fromBarT = barT - rule.lookbackBars * barMs;
-                  const memoKey = `${o.symbol}|${rule.reading}|${fromBarT}`;
-                  let read = windowMemo.get(memoKey);
-                  if (read === undefined) {
-                    try {
-                      const rows = await this.deps.store.listReadingWindow({
-                        symbol: o.symbol,
-                        interval: this.config.interval,
-                        kind: rule.reading,
-                        scorerVersion: SCORER_CONFIG_VERSION,
-                        fromBarT,
-                        toBarT: barT - barMs,
-                      });
-                      read = { ok: true, rows };
-                    } catch (err) {
-                      read = { ok: false };
-                      this.log('error', { event: 'listReadingWindow_failed', book, symbol: o.symbol, barT, error: String(err) });
-                    }
-                    windowMemo.set(memoKey, read);
-                  }
+                  const read = await readWindow(o.symbol, rule.reading, fromBarT, {});
                   if (read.ok) {
                     history = read.rows;
                   } else {
@@ -1351,8 +1362,24 @@ export class TraderEngine {
                     windowReadFailed.push(o.symbol);
                   }
                 }
+                let gate: TailRuleReading['gate'];
+                if (gateKind !== null) {
+                  let gateValue = readingOfKind(gateKind, o.symbol);
+                  // Null: the gate window was not read (the audit row then says windowRead false).
+                  let gateHistory: Array<{ barT: number; value: number }> | null = null;
+                  if (historyTrusted && reading !== null && gateValue !== null) {
+                    const read = await readWindow(o.symbol, gateKind, fromBarT, { gate: gateKind });
+                    if (read.ok) {
+                      gateHistory = read.rows;
+                    } else {
+                      gateValue = null;
+                      gateWindowReadFailed.push(o.symbol);
+                    }
+                  }
+                  gate = { reading: gateValue, history: gateHistory };
+                }
                 trendReadings.set(o.symbol, reading);
-                tailReadings.push({ symbol: o.symbol, barT: o.barT, reading, history });
+                tailReadings.push({ symbol: o.symbol, barT: o.barT, reading, history, ...(gate !== undefined ? { gate } : {}) });
               }
               const managed = rule.managed;
               // A managed book's information exits of this bar come first, so a close and an entry can
@@ -1450,6 +1477,7 @@ export class TraderEngine {
                 lowerQ: rule.lowerQ,
                 historyTrusted,
                 windowReadFailed,
+                ...(gateKind !== null ? { gate: gateKind, gateWindowReadFailed } : {}),
                 coins,
                 ...(infoDetail !== null ? { exits: infoDetail } : {}),
                 ...(unitAudit !== null ? { stopUnits: unitAudit } : {}),

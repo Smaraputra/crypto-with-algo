@@ -1,13 +1,13 @@
 import { DEMO_BOOK } from '@/lib/trader/demo/types';
 import { CONTROL_RULE, type ControlRuleConfig } from '@/lib/trader/rules';
-import { P1A_RULE, PC90D_RULE, T80D_RULE, type TailReadingKind, type TailRuleConfig } from '@/lib/trader/rules-tail';
+import { MT90D_RULE, P1A_RULE, PC90D_RULE, T80D_RULE, type TailReadingKind, type TailRuleConfig } from '@/lib/trader/rules-tail';
 import type { TraderBook } from '@/lib/trader/types';
 import { intervalToMs } from '@/lib/intervals';
 
 /**
  * The signal notifier: each position a rule of the paper trader opens becomes one signal message
  * on a private Telegram channel, with four price levels and a few reasons, and is then followed
- * until the paper trade closes. Four rules post to the one channel, each message names its rule.
+ * until the paper trade closes. Five rules post to the one channel, each message names its rule.
  *
  * The paper trade of CONTROL and P1-A has no stop and no target of its own and exits at its time stop,
  * and the demo follower repeats exactly that. Nothing here changes the engine, its rule or its record.
@@ -18,7 +18,9 @@ import { intervalToMs } from '@/lib/intervals';
  * Engine version 3 adds a third source, the managed book t80d (tag T80-DYN). Unlike the other two it has
  * a REAL protective stop and limit fills, and its message says so: its SL1 and SL2 are not printed
  * (the real stop replaces them). Engine version 4 adds a fourth, the managed book pc90d (tag
- * PC90-DYN), which ranks the price composite in place of the trend. Every text of a managed rule
+ * PC90-DYN), which ranks the price composite in place of the trend. Engine version 5 adds a fifth,
+ * the managed book mt90d (tag MT90-DYN): the trend tail of P1-A entered only when the momentum is
+ * on the side of its own median. Every text of a managed rule
  * (its description, its exit line, its paragraph of the legend) is built from the rule's own constants.
  *
  * Owner decisions of 2026-11-16: a private channel, the control rule as the source, SL1 a tight stop
@@ -38,14 +40,15 @@ export function describeControlRule(rule: ControlRuleConfig): string {
 }
 
 /** How the texts name the reading a tail rule ranks: in its description, in its fade clause and in its exit line. */
-export const TAIL_READING_WORDS: Readonly<Record<TailReadingKind, { described: string; fades: string; exit: string }>> = {
-  trend: { described: 'v8 trend reading', fades: 'the trend fades', exit: 'trend reading' },
+export const TAIL_READING_WORDS: Readonly<Record<TailReadingKind, { described: string; fades: string; exit: string; gate: string }>> = {
+  trend: { described: 'v8 trend reading', fades: 'the trend fades', exit: 'trend reading', gate: 'the trend reading' },
   price4: {
     described: 'v8 price composite (trend, momentum, volume, volatility)',
     fades: 'the composite fades',
     exit: 'price composite',
+    gate: 'the price composite',
   },
-  momentum: { described: 'v8 momentum reading', fades: 'the momentum fades', exit: 'momentum reading' },
+  momentum: { described: 'v8 momentum reading', fades: 'the momentum fades', exit: 'momentum reading', gate: 'momentum' },
 };
 
 /** The tail rules. A managed rule (limit entry, real stop, information exit) says so. */
@@ -54,7 +57,12 @@ export function describeTailRule(rule: TailRuleConfig): string {
   const top = Math.round((1 - rule.upperQ) * 100);
   const bottom = Math.round(rule.lowerQ * 100);
   const days = Math.round((rule.lookbackBars * barHours(rule.interval)) / 24);
-  const signal = `${words.described} of the closed ${rule.interval} bar in the coin's top ${top}% of the last ${days} days and above 0 (Long), or bottom ${bottom}% and below 0 (Short).`;
+  // A gated rule names its gate: 'with momentum above (Long) or below (Short) its 180-day median'.
+  const gate =
+    rule.gate !== undefined
+      ? `, with ${TAIL_READING_WORDS[rule.gate.reading].gate} above (Long) or below (Short) its ${days}-day median`
+      : '';
+  const signal = `${words.described} of the closed ${rule.interval} bar in the coin's top ${top}% of the last ${days} days and above 0 (Long), or bottom ${bottom}% and below 0 (Short)${gate}.`;
   if (rule.managed) {
     const limit = (rule.managed.maxHoldBars ?? rule.holdBars) * barHours(rule.interval);
     return `${signal} Limit entry, real stop, exits when ${words.fades} or after ${limit}h. TP is not traded.`;
@@ -146,6 +154,18 @@ export const SIGNAL_RULES: readonly SignalRule[] = [
     mirrored: PC90D_RULE.book === DEMO_BOOK,
     managed: true,
     exit: managedExitOf(PC90D_RULE),
+  },
+  {
+    book: MT90D_RULE.book,
+    ruleId: MT90D_RULE.ruleId,
+    tag: 'MT90-DYN',
+    description: describeTailRule(MT90D_RULE),
+    // The engine reason carries the gate (', v8 momentum 12.30 above its 180-day median 4.10'), and the
+    // other lines explain the trend reading, as for P1-A and T80-DYN.
+    reasonFocus: 'trend',
+    mirrored: MT90D_RULE.book === DEMO_BOOK,
+    managed: true,
+    exit: managedExitOf(MT90D_RULE),
   },
 ];
 
@@ -325,7 +345,7 @@ export const SIGNAL_POST_FINAL_STATUSES: readonly SignalPostStatus[] = ['sent', 
 
 /** The outbox: one row per message. Unique by postKey, and the row is the claim to send. */
 export interface TraderSignalPostRecord {
-  /** '<positionId>:signal', '<positionId>:demo_entry', '<positionId>:touch:<n>', '<positionId>:close', 'legend:v5', 'test:<ms>'. */
+  /** '<positionId>:signal', '<positionId>:demo_entry', '<positionId>:touch:<n>', '<positionId>:close', 'legend:v6', 'test:<ms>'. */
   postKey: string;
   positionId: string | null;
   kind: SignalPostKind;

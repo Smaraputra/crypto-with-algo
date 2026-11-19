@@ -47,7 +47,7 @@ import {
 import { readSpotScores, scorePerpBars } from '@/lib/trader/perp-score';
 import * as store from '@/lib/trader/store';
 import { ensureReadingIndexes, getReading, insertReading, listReadingWindow } from '@/lib/trader/readings-store';
-import { P1A_RULE, PC90_RULE, PC90D_RULE, T80_RULE, T80D_RULE } from '@/lib/trader/rules-tail';
+import { MT90_RULE, MT90D_RULE, P1A_RULE, PC90_RULE, PC90D_RULE, T80_RULE, T80D_RULE } from '@/lib/trader/rules-tail';
 import { perpStopUnits } from '@/lib/trader/stop-units';
 import { ensureTraderIndexes } from '@/lib/trader/store';
 
@@ -237,6 +237,45 @@ export function traderEngineConfig(): EngineConfig {
           dailyLossStop: 0.05,
         },
         rule: PC90D_RULE,
+      },
+      {
+        // Engine version 5, the static twin MT90 (owner go of 2026-11-18): P1-A's trend tail, entered
+        // only when the momentum reading is above (long) or below (short) its own median, traded as
+        // the control. Unvalidated, run by the owner's override as a forward record paired with its
+        // dynamic twin.
+        book: 'mt90',
+        startBalance: 1000,
+        margin: {
+          leverage: 1,
+          maintenanceMarginRate: 0.01,
+          liquidationFeeRate: 0.0125,
+        },
+        caps: {
+          maxGrossExposure: 1,
+          maxOrderNotional: 250,
+          maxOpenPositions: 10,
+          dailyLossStop: 0.05,
+        },
+        rule: MT90_RULE,
+      },
+      {
+        // The dynamic twin MT90-DYN: the same signal and gate with the managed plan of version 3 (limit
+        // entry, protective stop, information exit on the trend at the 70th and 30th percentiles, at
+        // most 24 hours). It comes after its static twin.
+        book: 'mt90d',
+        startBalance: 1000,
+        margin: {
+          leverage: 1,
+          maintenanceMarginRate: 0.01,
+          liquidationFeeRate: 0.0125,
+        },
+        caps: {
+          maxGrossExposure: 1,
+          maxOrderNotional: 250,
+          maxOpenPositions: 10,
+          dailyLossStop: 0.05,
+        },
+        rule: MT90D_RULE,
       },
       {
         book: 'manual',

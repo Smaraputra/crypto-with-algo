@@ -1,6 +1,6 @@
 import { describe, it, expect } from 'vitest';
 import { CONTROL_RULE, REENTRY_REASON_SUFFIX } from '@/lib/trader/rules';
-import { P1A_RULE, PC90_RULE, PC90D_RULE, T80_RULE, T80D_RULE } from '@/lib/trader/rules-tail';
+import { MT90_RULE, MT90D_RULE, P1A_RULE, PC90_RULE, PC90D_RULE, T80_RULE, T80D_RULE } from '@/lib/trader/rules-tail';
 import { computeStopUnit } from '@/lib/trader/stop-unit';
 import { percentileLabel } from '@/lib/trader/rules-managed';
 import type { OHLCV } from '@/types/market';
@@ -56,6 +56,7 @@ const CONTROL = SIGNAL_RULES[0];
 const P1A = SIGNAL_RULES[1];
 const T80D = SIGNAL_RULES[2];
 const PC90D = SIGNAL_RULES[3];
+const MT90D = SIGNAL_RULES[4];
 
 describe('format', () => {
   const outputsToAudit: string[] = [];
@@ -616,12 +617,13 @@ describe('format', () => {
     const expectedLegend = [
       'LEGEND',
       '',
-      'Each SIGNAL is an entry by one of four paper rules on a Binance USDT-M perpetual, named in its RULE line.',
+      'Each SIGNAL is an entry by one of five paper rules on a Binance USDT-M perpetual, named in its RULE line.',
       'CONTROL: v8 score of the closed 4h bar above +28 (Long) or below -28 (Short). Market entry, exit after 16h. TP and SL are not traded.',
       "P1-A: v8 trend reading of the closed 4h bar in the coin's top 10% of the last 180 days and above 0 (Long), or bottom 10% and below 0 (Short). Market entry, exit after 16h. TP and SL are not traded.",
       "T80-DYN: v8 trend reading of the closed 4h bar in the coin's top 20% of the last 180 days and above 0 (Long), or bottom 20% and below 0 (Short). Limit entry, real stop, exits when the trend fades or after 24h. TP is not traded.",
       "PC90-DYN: v8 price composite (trend, momentum, volume, volatility) of the closed 4h bar in the coin's top 10% of the last 180 days and above 0 (Long), or bottom 10% and below 0 (Short). Limit entry, real stop, exits when the composite fades or after 24h. TP is not traded.",
-      "T80-DYN and PC90-DYN in detail: a post-only limit entry at the bar's close or the touch, whichever is the better price, then market when the limit is rejected or has not filled in 15 minutes. The real stop is 2u from the fill (at least 0.5%, at most 25%) and closes at market. Each exits at a 4h close where its reading is back inside its exit percentile (T80-DYN the 60th for a Long and the 40th for a Short, PC90-DYN the 70th and the 30th) or has crossed 0, within 24 hours, by a limit at the touch that goes to market after 15 minutes.",
+      "MT90-DYN: v8 trend reading of the closed 4h bar in the coin's top 10% of the last 180 days and above 0 (Long), or bottom 10% and below 0 (Short), with momentum above (Long) or below (Short) its 180-day median. Limit entry, real stop, exits when the trend fades or after 24h. TP is not traded.",
+      "T80-DYN, PC90-DYN and MT90-DYN in detail: a post-only limit entry at the bar's close or the touch, whichever is the better price, then market when the limit is rejected or has not filled in 15 minutes. The real stop is 2u from the fill (at least 0.5%, at most 25%) and closes at market. Each exits at a 4h close where the reading it ranks is back inside its exit percentile (T80-DYN the 60th for a Long and the 40th for a Short, PC90-DYN the 70th and the 30th, MT90-DYN the 70th and the 30th) or has crossed 0, within 24 hours, by a limit at the touch that goes to market after 15 minutes.",
       "Levels: u is the coin's median 4h true range over the last 1000 bars. TP1 2u, TP2 4u, SL1 1u, SL2 2u. The stop of a dynamic rule is its SL2.",
       'Each rule holds at most one position per coin. Different rules can hold the same coin, also in opposite directions.',
       'Entry Price is the paper fill. Only CONTROL is repeated on the demo venue.',
@@ -641,7 +643,7 @@ describe('format', () => {
     expect(testMsg).not.toContain('T80-DYN');
   });
 
-  it('29. The four rules: books and rule ids are the engine`s, only the control is mirrored on the demo venue, t80d and pc90d are managed and carry their exit words, each has its own description.', () => {
+  it('29. The five rules: books and rule ids are the engine`s, only the control is mirrored on the demo venue, t80d, pc90d and mt90d are managed and carry their exit words, each has its own description.', () => {
     expect(SIGNAL_RULES).toEqual([
       {
         book: 'control',
@@ -683,12 +685,23 @@ describe('format', () => {
         managed: true,
         exit: { reading: 'price composite', upperPct: 70, lowerPct: 30 },
       },
+      {
+        book: 'mt90d',
+        ruleId: 'mt90d-trend-momentum-gate-managed-perp-4h',
+        tag: 'MT90-DYN',
+        description: describeTailRule(MT90D_RULE),
+        reasonFocus: 'trend',
+        mirrored: false,
+        managed: true,
+        exit: { reading: 'trend reading', upperPct: 70, lowerPct: 30 },
+      },
     ]);
     expect([PC90D.book, PC90D.ruleId]).toEqual([PC90D_RULE.book, PC90D_RULE.ruleId]);
-    expect(new Set(SIGNAL_RULES.map((r) => r.tag)).size).toBe(4);
-    expect(new Set(SIGNAL_RULES.map((r) => r.description)).size).toBe(4);
+    expect([MT90D.book, MT90D.ruleId]).toEqual([MT90D_RULE.book, MT90D_RULE.ruleId]);
+    expect(new Set(SIGNAL_RULES.map((r) => r.tag)).size).toBe(5);
+    expect(new Set(SIGNAL_RULES.map((r) => r.description)).size).toBe(5);
     expect([T80D.book, T80D.ruleId]).toEqual([T80D_RULE.book, T80D_RULE.ruleId]);
-    expect(SIGNAL_RULES.filter((r) => r.managed).map((r) => r.book)).toEqual(['t80d', 'pc90d']);
+    expect(SIGNAL_RULES.filter((r) => r.managed).map((r) => r.book)).toEqual(['t80d', 'pc90d', 'mt90d']);
     expect([CONTROL.book, CONTROL.ruleId]).toEqual([CONTROL_RULE.book, CONTROL_RULE.ruleId]);
     expect([P1A.book, P1A.ruleId]).toEqual([P1A_RULE.book, P1A_RULE.ruleId]);
     expect(SIGNAL_RULES.filter((r) => r.mirrored).map((r) => r.book)).toEqual([DEMO_BOOK]);
@@ -701,7 +714,8 @@ describe('format', () => {
     expect(signalRuleOf({ book: 'pc90d', ruleId: 'pc90d-price4-tail-managed-perp-4h' })).toBe(PC90D);
     // The static twins post nothing: their rows would read as an unknown book.
     expect(signalRuleOf({ book: 'pc90', ruleId: 'pc90-price4-tail-perp-4h' }).tag).toBe('pc90-price4-tail-perp-4h');
-    expect(SIGNAL_RULES.some((r) => r.book === 'pc90' || r.book === 't80')).toBe(false);
+    expect(SIGNAL_RULES.some((r) => r.book === 'pc90' || r.book === 't80' || r.book === 'mt90')).toBe(false);
+    expect(signalRuleOf({ book: 'mt90d', ruleId: 'mt90d-trend-momentum-gate-managed-perp-4h' })).toBe(MT90D);
     // A book no rule here trades: named by its rule id, never mirrored, fallback description.
     expect(signalRuleOf({ book: 'manual', ruleId: 'some-rule' })).toEqual({
       book: 'manual',
@@ -1399,6 +1413,7 @@ describe('format', () => {
     expect(text).toContain(`${P1A.tag}: ${P1A.description}`);
     expect(text).toContain(`${T80D.tag}: ${T80D.description}`);
     expect(text).toContain(`${PC90D.tag}: ${PC90D.description}`);
+    expect(text).toContain(`${MT90D.tag}: ${MT90D.description}`);
   });
 
   it('45. No signal text of any rule, fallback rule, touch, demo, close, legend or test message contains banned words.', () => {
@@ -1455,6 +1470,16 @@ describe('format', () => {
       "v8 trend reading of the closed 4h bar in the coin's top 20% of the last 180 days and above 0 (Long), or bottom 20% and below 0 (Short). Limit entry, real stop, exits when the trend fades or after 24h. TP is not traded."
     );
     expect(Object.keys(TAIL_READING_WORDS)).toEqual(['trend', 'price4', 'momentum']);
+    // A gated rule names its gate (engine version 5).
+    expect(describeTailRule(MT90D_RULE)).toBe(
+      "v8 trend reading of the closed 4h bar in the coin's top 10% of the last 180 days and above 0 (Long), or bottom 10% and below 0 (Short), with momentum above (Long) or below (Short) its 180-day median. Limit entry, real stop, exits when the trend fades or after 24h. TP is not traded."
+    );
+    expect(describeTailRule(MT90_RULE)).toBe(
+      "v8 trend reading of the closed 4h bar in the coin's top 10% of the last 180 days and above 0 (Long), or bottom 10% and below 0 (Short), with momentum above (Long) or below (Short) its 180-day median. Market entry, exit after 16h. TP and SL are not traded."
+    );
+    expect(describeTailRule({ ...PC90_RULE, gate: { reading: 'trend' } })).toContain(', with the trend reading above (Long) or below (Short) its 180-day median.');
+    expect(describeTailRule({ ...T80_RULE, gate: { reading: 'price4' } })).toContain(', with the price composite above (Long) or below (Short) its 180-day median.');
+    expect(managedExitOf(MT90D_RULE)).toEqual({ reading: 'trend reading', upperPct: 70, lowerPct: 30 });
 
     expect(managedExitOf(T80D_RULE)).toEqual({ reading: 'trend reading', upperPct: 60, lowerPct: 40 });
     expect(managedExitOf(PC90D_RULE)).toEqual({ reading: 'price composite', upperPct: 70, lowerPct: 30 });
@@ -1609,7 +1634,7 @@ describe('format', () => {
       `CONTROL: ${CONTROL.description}`,
       `P1-A: ${P1A.description}`,
       `T80-DYN: ${T80D.description}`,
-      "T80-DYN in detail: a post-only limit entry at the bar's close or the touch, whichever is the better price, then market when the limit is rejected or has not filled in 15 minutes. The real stop is 2u from the fill (at least 0.5%, at most 25%) and closes at market. It exits at a 4h close where its reading is back inside its exit percentile (T80-DYN the 60th for a Long and the 40th for a Short) or has crossed 0, within 24 hours, by a limit at the touch that goes to market after 15 minutes.",
+      "T80-DYN in detail: a post-only limit entry at the bar's close or the touch, whichever is the better price, then market when the limit is rejected or has not filled in 15 minutes. The real stop is 2u from the fill (at least 0.5%, at most 25%) and closes at market. It exits at a 4h close where the reading it ranks is back inside its exit percentile (T80-DYN the 60th for a Long and the 40th for a Short) or has crossed 0, within 24 hours, by a limit at the touch that goes to market after 15 minutes.",
       "Levels: u is the coin's median 4h true range over the last 1000 bars. TP1 2u, TP2 4u, SL1 1u, SL2 2u. The stop of a dynamic rule is its SL2.",
       'Each rule holds at most one position per coin. Different rules can hold the same coin, also in opposite directions.',
       'Entry Price is the paper fill. Only CONTROL is repeated on the demo venue.',
@@ -1636,6 +1661,79 @@ describe('format', () => {
     // The default is every rule that posts.
     expect(formatLegendMessage()).toBe(formatLegendMessage(SIGNAL_RULES));
     expect(formatLegendMessage().length).toBeLessThan(4096);
+  });
+
+  it('50. Full MT90-DYN long signal exact match: the gate in its description and its first reason line, the trend exit at the 70th percentile.', () => {
+    const levels: SignalLevels = {
+      unitPct: 0.01,
+      sl1Pct: 0.01,
+      sl2Pct: 0.02,
+      tp1Pct: 0.02,
+      tp2Pct: 0.04,
+      flooredOrCapped: false,
+      bars: 1001,
+      tick: 0.01,
+      tp1: 102,
+      tp2: 104,
+      sl1: 99,
+      sl2: 98,
+    };
+    const text = recordOutput(
+      formatSignalMessage({
+        signal: {
+          symbol: 'SOLUSDT',
+          side: 'long',
+          entryPrice: 100,
+          entryT: Date.UTC(2026, 10, 19, 4, 1),
+          timeStopAt: Date.UTC(2026, 10, 20, 4),
+          levels,
+          reasons: {
+            lines: [
+              'v8 trend on perp 4h bars 61.15 above its 180-day 90th percentile 58.10, v8 momentum 12.30 above its 180-day median 4.10; market after the limit rested 15 min unfilled',
+              'Price above SMA50 & SMA200, golden cross',
+              'SuperTrend bullish',
+            ],
+            source: 'recomputed',
+            parityOk: true,
+            dScore: 0,
+          },
+          postable: 'normal',
+          managed: { stopPrice: 98, entryKind: 'fallback' },
+        },
+        rule: MT90D,
+        lateMinutes: 0,
+        maxChars: 4096,
+      })
+    );
+    expect(text).toBe(
+      [
+        'SIGNAL',
+        '',
+        'RULE: MT90-DYN',
+        "DESCRIPTION: v8 trend reading of the closed 4h bar in the coin's top 10% of the last 180 days and above 0 (Long), or bottom 10% and below 0 (Short), with momentum above (Long) or below (Short) its 180-day median. Limit entry, real stop, exits when the trend fades or after 24h. TP is not traded.",
+        'PAIR: SOL/USDT',
+        'DIRECTION: Long',
+        'Entry Price: 100.00 (market, limit did not fill)',
+        'Stop: 98.00 (-2.00%)',
+        'TP1: 102.00 (+2.00%)',
+        'TP2: 104.00 (+4.00%)',
+        'Exit: at a 4h close when the trend reading falls below its 70th percentile or to 0, by 2026-11-20 04:00 UTC at the latest',
+        '',
+        'Reason',
+        '- v8 trend on perp 4h bars 61.15 above its 180-day 90th percentile 58.10, v8 momentum 12.30 above its 180-day median 4.10',
+        '- Price above SMA50 & SMA200, golden cross',
+        '- SuperTrend bullish',
+      ].join('\n')
+    );
+  });
+
+  it('51. The MT90-DYN texts state the values of MT90D_RULE and its static twin: the trend at the 90th and 10th, the momentum gate at its median of the same 180 days, the exit at the 70th and 30th, the managed plan of T80-DYN.', () => {
+    expect(MT90D_RULE).toMatchObject({ book: 'mt90d', interval: '4h', reading: 'trend', lookbackBars: 1080, upperQ: 0.9, lowerQ: 0.1, gate: { reading: 'momentum' } });
+    expect(MT90D_RULE.managed).toEqual(T80D_RULE.managed);
+    expect(MT90_RULE).toMatchObject({ book: 'mt90', reading: 'trend', lookbackBars: 1080, upperQ: 0.9, lowerQ: 0.1, holdBars: 4, gate: { reading: 'momentum' } });
+    expect(MT90_RULE.managed).toBeUndefined();
+    // A gate on another window length names that length.
+    expect(describeTailRule({ ...MT90D_RULE, lookbackBars: 540 })).toContain('its 90-day median.');
   });
 
   it('28. No function\'s output contains an em dash, an en dash or an emoji (assert over every output of this test file), and none is longer than 4096 characters.', () => {

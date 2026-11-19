@@ -896,7 +896,7 @@ describe('scripts/ops/trader-signals.ts', () => {
       const p2: TraderPositionRecord = { ...p1, positionId: 'pos-2', entryT: 100 };
       const p3: TraderPositionRecord = { ...p1, positionId: 'pos-3', entryT: 200 };
 
-      // One read per rule book (the control, the trend rule, the managed trend rule, the managed composite rule), merged oldest entry first.
+      // One read per rule book (the control, the trend rule, the managed trend rule, the managed composite rule, the managed gated trend rule), merged oldest entry first.
       const p4: TraderPositionRecord = { ...p1, positionId: 'pos-4', book: 'p1a', entryT: 250 };
       const p5: TraderPositionRecord = { ...p1, positionId: 'pos-5', book: 'p1a', entryT: 50 };
       const p6: TraderPositionRecord = { ...p1, positionId: 'pos-6', book: 't80d', entryT: 150 };
@@ -912,6 +912,7 @@ describe('scripts/ops/trader-signals.ts', () => {
         [{ book: 'p1a', fromMs: 5, limit: 1000 }],
         [{ book: 't80d', fromMs: 5, limit: 1000 }],
         [{ book: 'pc90d', fromMs: 5, limit: 1000 }],
+        [{ book: 'mt90d', fromMs: 5, limit: 1000 }],
       ]);
       expect(resPositions.map((p) => [p.positionId, p.entryT])).toEqual([
         ['pos-5', 50],

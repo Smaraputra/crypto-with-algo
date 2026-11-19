@@ -3,7 +3,7 @@
  * new version with a line in ENGINE_CHANGES. A change of SCORER_CONFIG_VERSION changes what every
  * rule reads, so it is such a change too (score rows carry no scorer version of their own).
  */
-export const ENGINE_VERSION = 4;
+export const ENGINE_VERSION = 5;
 
 export interface EngineChange {
   version: number;
@@ -36,5 +36,11 @@ export const ENGINE_CHANGES: readonly EngineChange[] = [
     date: '2026-11-19',
     summary:
       'Two more paired books on a second signal, by the owner override of 2026-11-18 as a paired forward record that validates nothing. The signal (PC90): the price composite price4 of the closed 4h perpetual bar (the four price categories of the v8 score with fixed weights, 3/7 trend, 2/7 momentum, 1/7 volume, 1/7 volatility, taken from the stored score row and kept in traderreadings) above its own 90th percentile of the 1,080 bars before and above 0 is long, below the 10th and below 0 is short. Book pc90, the static twin: market entry after the close and a time stop 16 hours after the entry bar opened, as the control. Book pc90d, the dynamic twin: the managed plan of version 3 unchanged (post-only limit entry at the signal bar close resting 15 minutes then market, a protective stop of 2 median true ranges floored at 0.5% and capped at 25%, post-only limit exits at the touch resting 15 minutes then market, at most 24 hours), with the information exit when the composite falls back inside its 70th (long) or 30th (short) percentile of the same window or crosses 0. A tail rule now ranks the reading its config names (trend, price4 or momentum): the rules of versions 2 and 3 name the trend and are unchanged. Both books: 1,000 USDT, 1x, the control caps, 10% of equity. The pair report takes --signal pc90. The control, P1-A, T80, T80-DYN and manual books are unchanged.',
+  },
+  {
+    version: 5,
+    date: '2026-11-19',
+    summary:
+      'Two more paired books on a third signal, by the owner override of 2026-11-18 as a paired forward record that validates nothing. The signal (MT90): the trend tail of P1-A (the v8 trend reading of the closed 4h perpetual bar above its own 90th percentile of the 1,080 bars before and above 0 is long, below the 10th and below 0 is short), entered only when a gate agrees: the v8 momentum reading of the same bar above (long) or below (short) its own median of the same window (type 7 quantile at 0.5, at least 540 readings). A momentum equal to its median, a missing momentum reading or too few readings is no entry (skips gate_closed and gate_missing). The gate decides entries only. Book mt90, the static twin: market entry after the close and a time stop 16 hours after the entry bar opened, as the control. Book mt90d, the dynamic twin: the managed plan of version 3 unchanged, with the information exit when the trend falls back inside its 70th (long) or 30th (short) percentile of the same window or crosses 0. A tail rule may now carry a gate on a second stored reading. Both books: 1,000 USDT, 1x, the control caps, 10% of equity. The pair report takes --signal mt90. The control, P1-A, T80, T80-DYN, PC90, PC90-DYN and manual books are unchanged.',
   },
 ];

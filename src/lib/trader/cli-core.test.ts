@@ -538,6 +538,8 @@ describe('parseTraderArgs', () => {
       expect(parseTraderArgs(['pairs', '--signal', 't80'], fixedNow)).toEqual({ command: { name: 'pairs', signal: 't80' }, caller: 'cli' });
       expect(parseTraderArgs(['pairs', '--signal', 'pc90'], fixedNow)).toEqual({ command: { name: 'pairs', signal: 'pc90' }, caller: 'cli' });
       expect(parseTraderArgs(['account', '--book', 'pc90d'], fixedNow)).toEqual({ command: { name: 'account', book: 'pc90d' }, caller: 'cli' });
+      expect(parseTraderArgs(['pairs', '--signal', 'mt90'], fixedNow)).toEqual({ command: { name: 'pairs', signal: 'mt90' }, caller: 'cli' });
+      expect(parseTraderArgs(['account', '--book', 'mt90d'], fixedNow)).toEqual({ command: { name: 'account', book: 'mt90d' }, caller: 'cli' });
       expect(parseTraderArgs(['pairs', '--signal', 't80', '--from', '2026-11-18', '--to', '2026-11-25'], fixedNow).command).toEqual({
         name: 'pairs',
         signal: 't80',

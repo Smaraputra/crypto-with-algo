@@ -362,9 +362,25 @@ describe('runTraderCommand with two rules', () => {
       // The PC90 twins rank the price composite: this outcome holds only a trend score, so it has none.
       ['pc90', false, 'price4', null, []],
       ['pc90d', true, 'price4', null, []],
+      // The MT90 twins rank the trend and enter only when the momentum agrees: this outcome holds no
+      // momentum score, so the gate has nothing to judge.
+      ['mt90', false, 'trend', 41.25, []],
+      ['mt90d', true, 'trend', 41.25, []],
     ]);
     expect(tails[3].decision.skips).toEqual([{ symbol: 'BTCUSDT', reason: 'no_score', score: null }]);
+    expect(tails[5].decision.skips).toEqual([{ symbol: 'BTCUSDT', reason: 'gate_missing', score: 41.25 }]);
     expect(tails.every((t) => t.windowError === null)).toBe(true);
+    // Only a gated rule reports its gate.
+    const gates = (long as unknown as { tails: Array<{ book: string; gate?: unknown }> }).tails.map((t) => [t.book, t.gate ?? null]);
+    expect(gates).toEqual([
+      ['p1a', null],
+      ['t80', null],
+      ['t80d', null],
+      ['pc90', null],
+      ['pc90d', null],
+      ['mt90', { reading: 'momentum', value: null, windowError: null }],
+      ['mt90d', { reading: 'momentum', value: null, windowError: null }],
+    ]);
 
     fakeOutcomes = [outcome(40, -41.25)];
     const short = await evaluate();
@@ -460,6 +476,81 @@ describe('runTraderCommand with two rules', () => {
     expect(by(tails, 'p1a').decision.intents.map((i) => i.side)).toEqual(['long']);
   });
 
+  it('evaluate of the gated MT90 twins: the trend tail enters only when the momentum is on its side of the median of the stored momentum readings, and the gate is reported with its reading, median and window', async () => {
+    // Trend readings -10 to 10 cycling (90th percentile about 8), momentum readings 0 to 20 cycling (median 10).
+    await seed('BTCUSDT', 540);
+    await TraderReading.insertMany(
+      Array.from({ length: 540 }, (_, i) => reading('BTCUSDT', barT - (i + 1) * BAR, i % 21, { kind: 'momentum' }))
+    );
+    const withMomentum = (trend: number, momentum: number): PerpScoreOutcome => ({
+      status: 'scored',
+      symbol: 'BTCUSDT',
+      interval: '4h',
+      barT,
+      score: 0,
+      tier: 'neutral',
+      confidence: 0.5,
+      components: [
+        { category: 'trend', score: trend, weight: 0.27 },
+        { category: 'momentum', score: momentum, weight: 0.18 },
+      ],
+      inputs: { candles: 500, htfCandles: 5, hasFutures: true, hasSentiment: false, hasHtf: false },
+    });
+    type DryTail = {
+      book: string;
+      gate?: { reading: string; value: number | null; windowError: string | null };
+      decision: {
+        intents: Array<{ side: string; ruleId: string; reason: string }>;
+        skips: Array<{ symbol: string; reason: string; score: number | null }>;
+        detail: Array<{ gate?: { reading: number | null; median: number | null; readingsUsed: number } }>;
+      };
+    };
+    const tailsOf = async () => ((await evaluate()) as unknown as { tails: DryTail[] }).tails;
+    const by = (tails: DryTail[], book: string) => tails.find((t) => t.book === book)!;
+
+    // A trend in its long tail with momentum 15 above its median 10: both twins enter long.
+    fakeOutcomes = [withMomentum(41.25, 15)];
+    let tails = await tailsOf();
+    for (const book of ['mt90', 'mt90d']) {
+      const t = by(tails, book);
+      expect(t.gate).toEqual({ reading: 'momentum', value: 15, windowError: null });
+      expect(t.decision.detail[0].gate).toEqual({ reading: 15, median: 10, readingsUsed: 540 });
+      expect(t.decision.intents.map((i) => i.side)).toEqual(['long']);
+      expect(t.decision.intents[0].reason).toMatch(
+        /^v8 trend on perp 4h bars 41\.25 above its 180-day 90th percentile \d+\.\d\d, v8 momentum 15\.00 above its 180-day median 10\.00$/
+      );
+    }
+    expect(by(tails, 'mt90').decision.intents[0].ruleId).toBe('mt90-trend-momentum-gate-perp-4h');
+    expect(by(tails, 'mt90d').decision.intents[0].ruleId).toBe('mt90d-trend-momentum-gate-managed-perp-4h');
+    // P1-A on the same bar enters without a gate.
+    expect(by(tails, 'p1a').decision.intents.map((i) => i.side)).toEqual(['long']);
+
+    // The same trend with momentum 5 below the median: gate_closed, while P1-A still enters.
+    fakeOutcomes = [withMomentum(41.25, 5)];
+    tails = await tailsOf();
+    expect(by(tails, 'mt90').decision.intents).toEqual([]);
+    expect(by(tails, 'mt90').decision.skips).toEqual([{ symbol: 'BTCUSDT', reason: 'gate_closed', score: 41.25 }]);
+    expect(by(tails, 'p1a').decision.intents.map((i) => i.side)).toEqual(['long']);
+
+    // A momentum equal to the median is closed too.
+    fakeOutcomes = [withMomentum(41.25, 10)];
+    tails = await tailsOf();
+    expect(by(tails, 'mt90d').decision.skips.map((k) => k.reason)).toEqual(['gate_closed']);
+
+    // A short: the trend in its low tail and momentum below the median.
+    fakeOutcomes = [withMomentum(-41.25, 3)];
+    tails = await tailsOf();
+    expect(by(tails, 'mt90').decision.intents.map((i) => i.side)).toEqual(['short']);
+    expect(by(tails, 'mt90').decision.intents[0].reason).toMatch(/, v8 momentum 3\.00 below its 180-day median 10\.00$/);
+
+    // Without stored momentum readings there is no median: gate_missing.
+    await TraderReading.deleteMany({ kind: 'momentum' });
+    fakeOutcomes = [withMomentum(41.25, 15)];
+    tails = await tailsOf();
+    expect(by(tails, 'mt90').decision.skips).toEqual([{ symbol: 'BTCUSDT', reason: 'gate_missing', score: 41.25 }]);
+    expect(by(tails, 'mt90').decision.detail[0].gate).toEqual({ reading: 15, median: null, readingsUsed: 0 });
+  });
+
   it('evaluate of the trend rule: a short window is short_history, and an outcome with no usable trend has no reading', async () => {
     await seed('BTCUSDT', 539);
     fakeOutcomes = [outcome(0, 41.25)];
@@ -509,6 +600,8 @@ describe('runTraderCommand with two rules', () => {
         ['t80d', null, 'window read failed'],
         ['pc90', null, null],
         ['pc90d', null, null],
+        ['mt90', null, 'window read failed'],
+        ['mt90d', null, 'window read failed'],
       ]);
     } finally {
       spy.mockRestore();
@@ -553,6 +646,108 @@ describe('runTraderCommand with two rules', () => {
       entries: { static: 1, dynamic: 1 },
       pairs: 0,
     });
+  });
+
+  it('pairs --signal mt90 reads the MT90 twins and only them: the static twin is mt90, the dynamic twin mt90d', async () => {
+    const at = barClose + 76_000;
+    const row = (orderId: string, book: TraderBook, symbol: string, over: Record<string, unknown> = {}) => ({
+      ...order(orderId, book, 5, barT, symbol, at),
+      ruleId: book,
+      positionId: `pos-${orderId}`,
+      ...over,
+    });
+    await insertOrder(row('mt-s-btc', 'mt90', 'BTCUSDT'));
+    await insertOrder(row('mt-s-sol', 'mt90', 'SOLUSDT'));
+    await insertOrder(row('mt-d-btc', 'mt90d', 'BTCUSDT', { type: 'limit', limitPrice: 100 }));
+    // A PC90-DYN entry of the coin the static MT90 twin entered alone: it is not an MT90 pair.
+    await insertOrder(row('pc-d-sol', 'pc90d', 'SOLUSDT', { type: 'limit', limitPrice: 100 }));
+    const span = { fromMs: barClose - 86_400_000, toMs: barClose + 3_600_000 };
+    const res = await runTraderCommand({ command: { name: 'pairs', signal: 'mt90', ...span }, caller: 'c' }, deps, 'cli');
+    expect(res).toMatchObject({
+      signal: 'mt90',
+      staticBook: 'mt90',
+      dynamicBook: 'mt90d',
+      entries: { static: 2, dynamic: 1 },
+      dynamicEntryKinds: { maker: 1, fallback: 0, market: 0 },
+      pairs: 1,
+      closedPairs: 0,
+      means: null,
+    });
+    const pc = await runTraderCommand({ command: { name: 'pairs', signal: 'pc90', ...span }, caller: 'c' }, deps, 'cli');
+    expect(pc).toMatchObject({ staticBook: 'pc90', dynamicBook: 'pc90d', entries: { static: 0, dynamic: 1 }, pairs: 0 });
+  });
+
+  it('evaluate of the gated twins when a window cannot be read: a failed momentum window is named by the gate and skips gate_missing, a failed trend window is the rule`s own error with no gate read, and a rule without a gate carries no gate key', async () => {
+    await seed('BTCUSDT', 540);
+    await TraderReading.insertMany(
+      Array.from({ length: 540 }, (_, i) => reading('BTCUSDT', barT - (i + 1) * BAR, i % 21, { kind: 'momentum' }))
+    );
+    fakeOutcomes = [
+      {
+        status: 'scored',
+        symbol: 'BTCUSDT',
+        interval: '4h',
+        barT,
+        score: 0,
+        tier: 'neutral',
+        confidence: 0.5,
+        components: [
+          { category: 'trend', score: 41.25, weight: 0.27 },
+          { category: 'momentum', score: 15, weight: 0.18 },
+        ],
+        inputs: { candles: 500, htfCandles: 5, hasFutures: true, hasSentiment: false, hasHtf: false },
+      },
+    ];
+    type Tail = Record<string, unknown> & {
+      book: string;
+      value: number | null;
+      windowError: string | null;
+      gate?: { reading: string; value: number | null; windowError: string | null };
+      decision: { skips: unknown[]; intents: unknown[] };
+    };
+    const real = readingsStore.listReadingWindow;
+    const tailsWith = async (failKind: string) => {
+      const kinds: string[] = [];
+      const spy = vi.spyOn(readingsStore, 'listReadingWindow').mockImplementation(async (q) => {
+        kinds.push(q.kind);
+        if (q.kind === failKind) {
+          throw new Error(`${failKind} window down`);
+        }
+        return real(q);
+      });
+      try {
+        return { tails: ((await evaluate()) as unknown as { tails: Tail[] }).tails, kinds };
+      } finally {
+        spy.mockRestore();
+      }
+    };
+
+    // The momentum window fails: the trend is read and stands, the gate says why it has no value.
+    const momentumDown = await tailsWith('momentum');
+    for (const t of momentumDown.tails.filter((x) => x.book === 'mt90' || x.book === 'mt90d')) {
+      expect(t.value).toBe(41.25);
+      expect(t.windowError).toBeNull();
+      expect(t.gate).toEqual({ reading: 'momentum', value: null, windowError: 'momentum window down' });
+      expect(t.decision.intents).toEqual([]);
+      expect(t.decision.skips).toEqual([{ symbol: 'BTCUSDT', reason: 'gate_missing', score: 41.25 }]);
+    }
+    // One read of each kind, shared by every rule.
+    expect(momentumDown.kinds.sort()).toEqual(['momentum', 'trend']);
+    // A rule without a gate has no gate key at all (not a null one), and enters on the trend.
+    const ungated = momentumDown.tails.filter((x) => !x.book.startsWith('mt90'));
+    expect(ungated.map((t) => t.book)).toEqual(['p1a', 't80', 't80d', 'pc90', 'pc90d']);
+    expect(ungated.every((t) => !('gate' in t))).toBe(true);
+    expect(ungated.find((t) => t.book === 'p1a')!.decision.intents).toHaveLength(1);
+
+    // The trend window fails: that is the rule's own window error, the gate window is not read and the gate reports no error.
+    const trendDown = await tailsWith('trend');
+    for (const t of trendDown.tails.filter((x) => x.book === 'mt90' || x.book === 'mt90d')) {
+      expect(t.value).toBeNull();
+      expect(t.windowError).toBe('trend window down');
+      expect(t.gate).toEqual({ reading: 'momentum', value: 15, windowError: null });
+      expect(t.decision.skips).toEqual([{ symbol: 'BTCUSDT', reason: 'no_score', score: null }]);
+    }
+    expect(trendDown.kinds).toEqual(['trend']);
   });
 
   it('pairs reads both twins of a signal, joins their entries by signal bar and coin, and shows counts only below 100 closed pairs', async () => {
