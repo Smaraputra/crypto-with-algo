@@ -39,6 +39,7 @@ import {
 } from './rules';
 import {
   MAX_MANAGED_REST_MS,
+  TAIL_READING_KINDS,
   tailEntries,
   type BookRuleConfig,
   type ManagedPlan,
@@ -48,7 +49,7 @@ import {
 } from './rules-tail';
 import { readingOf } from './reading-kinds';
 import { trendOfComponents } from './trend-readings';
-import { READING_KINDS } from './types';
+import { READING_KINDS, TRADER_BOOKS } from './types';
 import type {
   OrderStatus,
   PositionStatus,
@@ -433,7 +434,7 @@ export class TraderEngine {
         if (b.rule.kind === 'tail') {
           const r = b.rule;
           if (
-            r.reading !== 'trend' ||
+            !(TAIL_READING_KINDS as readonly string[]).includes(r.reading) ||
             !Number.isInteger(r.lookbackBars) ||
             r.lookbackBars < 1 ||
             !Number.isInteger(r.minReadings) ||
@@ -547,9 +548,17 @@ export class TraderEngine {
       this.log('error', { event: 'books_not_configured_check_failed', error: String(err) });
     }
 
-    // 2. Orders left in status resting belong to an earlier process and cannot be resting in this broker
+    // 2. Orders left in status resting belong to an earlier process and cannot be resting in this broker.
+    // An order of a book this image does not know (after a rollback below the version that added the
+    // book) is cancelled like any other, and its audit rows name the book in their detail: an audit row
+    // cannot carry an unknown book, and a start that stopped there would cancel one order per restart
+    // while no book traded.
+    const knownBooks = new Set<string>(TRADER_BOOKS);
     const restingOrders = await this.deps.store.listOrders({ status: 'resting', limit: 1000 });
     for (const order of restingOrders) {
+      const bookKnown = knownBooks.has(order.book);
+      const auditBook = bookKnown ? order.book : null;
+      const unknownBook = bookKnown ? {} : { book: String(order.book) };
       await this.deps.store.closeOrder(order.orderId, {
         status: 'cancelled',
         closedAt: now,
@@ -560,9 +569,9 @@ export class TraderEngine {
         kind: 'order_cancelled',
         caller: 'engine',
         engineVersion: this.config.engineVersion,
-        book: order.book,
+        book: auditBook,
         symbol: order.symbol,
-        detail: { orderId: order.orderId, reason: 'engine restart' },
+        detail: { orderId: order.orderId, reason: 'engine restart', ...unknownBook },
       });
       // What the cancel lost: an entry is lost, an exit is lost unless it was a time stop, which fires
       // again on its own.
@@ -572,9 +581,9 @@ export class TraderEngine {
           kind: 'entry_lost',
           caller: 'engine',
           engineVersion: this.config.engineVersion,
-          book: order.book,
+          book: auditBook,
           symbol: order.symbol,
-          detail: { orderId: order.orderId, symbol: order.symbol, signalBarT: order.signalBarT, cause: 'engine restart' },
+          detail: { orderId: order.orderId, symbol: order.symbol, signalBarT: order.signalBarT, cause: 'engine restart', ...unknownBook },
         });
       } else if (order.reason !== TIME_STOP_REASON) {
         await this.deps.store.appendAudit({
@@ -582,9 +591,9 @@ export class TraderEngine {
           kind: 'exit_lost',
           caller: 'engine',
           engineVersion: this.config.engineVersion,
-          book: order.book,
+          book: auditBook,
           symbol: order.symbol,
-          detail: { orderId: order.orderId, positionId: order.positionId, reason: order.reason, cause: 'engine restart' },
+          detail: { orderId: order.orderId, positionId: order.positionId, reason: order.reason, cause: 'engine restart', ...unknownBook },
         });
       }
     }
@@ -1296,17 +1305,23 @@ export class TraderEngine {
             let readingBySymbol: ReadonlyMap<string, number | null> = ruleScoreBySymbol;
 
             if (rule.kind === 'tail') {
-              // The reading is the trend of the STORED score row, and it is ranked against the
-              // stored readings of the bars before. A coin whose window cannot be read gets no
+              // The reading is the rule's own kind of the STORED score row (the trend for P1-A and
+              // T80, the price composite for PC90), and it is ranked against the stored readings of
+              // that kind of the bars before. A coin whose window cannot be read gets no
               // decision. Without the readings index (appendReadings false) the history is not
               // trusted, so every coin reads as a short history and nothing is entered.
               const historyTrusted = this.config.appendReadings !== false;
+              const ruleKind: ReadingKind = rule.reading;
+              const currentOf = (symbol: string): number | null =>
+                ruleKind === 'trend'
+                  ? (trendBySymbol.get(symbol)?.value ?? null)
+                  : (readingsBySymbol.get(symbol)?.kept.find((k) => k.kind === ruleKind)?.value ?? null);
               const tailReadings: TailRuleReading[] = [];
               const trendReadings = new Map<string, number | null>();
               // Coins whose window could not be read: they read as no_score, and the row says why.
               const windowReadFailed: string[] = [];
               for (const o of outcomes) {
-                let reading = trendBySymbol.get(o.symbol)?.value ?? null;
+                let reading = currentOf(o.symbol);
                 let history: Array<{ barT: number; value: number }> = [];
                 if (historyTrusted && reading !== null) {
                   const fromBarT = barT - rule.lookbackBars * barMs;
@@ -1356,7 +1371,7 @@ export class TraderEngine {
                   barMs,
                   readings: tailReadings.map((r) => ({
                     symbol: r.symbol,
-                    reading: trendBySymbol.get(r.symbol)?.value ?? null,
+                    reading: currentOf(r.symbol),
                     history: r.history,
                     windowReadFailed: windowReadFailed.includes(r.symbol),
                   })),

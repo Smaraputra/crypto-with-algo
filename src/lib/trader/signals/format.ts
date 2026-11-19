@@ -79,21 +79,37 @@ function ruleLine(rule: Pick<SignalRule, 'tag'>): string {
   return `RULE: ${rule.tag}`;
 }
 
+/** 60 is '60th', 41 '41st', 12 '12th'. */
+function ordinal(n: number): string {
+  const mod100 = n % 100;
+  if (mod100 >= 11 && mod100 <= 13) {
+    return `${n}th`;
+  }
+  const suffix = n % 10 === 1 ? 'st' : n % 10 === 2 ? 'nd' : n % 10 === 3 ? 'rd' : 'th';
+  return `${n}${suffix}`;
+}
+
+/** The exit line. A managed rule's line states its own information exit: the reading it watches and the percentile of its side. */
 function exitLine(
-  managed: boolean,
+  rule: Pick<SignalRule, 'managed' | 'exit'>,
   side: SignalSide,
   timeStopAt: number | null
 ): string {
-  if (!managed) {
+  if (!rule.managed) {
     if (timeStopAt !== null) {
       return `Exit: ${formatUtc(timeStopAt)} (time stop)`;
     }
     return 'Exit: time stop not set';
   }
+  const exit = rule.exit;
+  if (exit === null) {
+    // A managed rule without an information exit leaves at its time limit (or its stop).
+    return timeStopAt !== null ? `Exit: by ${formatUtc(timeStopAt)} at the latest` : 'Exit: time limit not set';
+  }
   const trigger =
     side === 'long'
-      ? 'at a 4h close when the trend reading falls below its 60th percentile or to 0'
-      : 'at a 4h close when the trend reading rises above its 40th percentile or to 0';
+      ? `at a 4h close when the ${exit.reading} falls below its ${ordinal(exit.upperPct)} percentile or to 0`
+      : `at a 4h close when the ${exit.reading} rises above its ${ordinal(exit.lowerPct)} percentile or to 0`;
   const limit =
     timeStopAt !== null
       ? `, by ${formatUtc(timeStopAt)} at the latest`
@@ -106,8 +122,8 @@ export function formatSignalMessage(input: {
     TraderSignalRecord,
     'symbol' | 'side' | 'entryPrice' | 'entryT' | 'timeStopAt' | 'levels' | 'reasons' | 'postable' | 'managed'
   >;
-  /** The rule that made the entry: its tag, its description and whether its book is managed (a real stop, limit fills). */
-  rule: Pick<SignalRule, 'tag' | 'description' | 'managed'>;
+  /** The rule that made the entry: its tag, its description, whether its book is managed (a real stop, limit fills) and its information exit. */
+  rule: Pick<SignalRule, 'tag' | 'description' | 'managed' | 'exit'>;
   /** Minutes since the entry, used only when postable is 'late'. */
   lateMinutes: number;
   maxChars: number;
@@ -155,7 +171,7 @@ export function formatSignalMessage(input: {
       parts.push('Levels: unavailable (the bars could not be read)');
     }
 
-    parts.push(exitLine(managed, signal.side, signal.timeStopAt));
+    parts.push(exitLine(rule, signal.side, signal.timeStopAt));
 
     parts.push('');
     parts.push('Reason');
@@ -367,21 +383,59 @@ export function formatCloseMessage(input: {
   return lines.join('\n');
 }
 
-export function formatLegendMessage(): string {
-  const [control, p1a, t80d] = SIGNAL_RULES;
-  return [
+/** 'A', 'A and B', 'A, B and C'. */
+function listOf(items: readonly string[]): string {
+  if (items.length <= 1) {
+    return items.join('');
+  }
+  return `${items.slice(0, -1).join(', ')} and ${items[items.length - 1]}`;
+}
+
+const NUMBER_WORDS = ['zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten'];
+
+/**
+ * The legend, built from the rules that post: one line per rule (its tag and description), one
+ * paragraph for the managed rules (their entry, stop and exit, with each rule's own exit
+ * percentiles), then the levels and the replies.
+ */
+export function formatLegendMessage(rules: readonly SignalRule[] = SIGNAL_RULES): string {
+  const count = NUMBER_WORDS[rules.length] ?? String(rules.length);
+  const lines = [
     'LEGEND',
     '',
-    'Each SIGNAL is an entry by one of three paper rules on a Binance USDT-M perpetual, named in its RULE line.',
-    `${control.tag}: ${control.description}`,
-    `${p1a.tag}: ${p1a.description}`,
-    `${t80d.tag}: ${t80d.description}`,
-    "T80-DYN in detail: a post-only limit entry at the bar's close or the touch, whichever is the better price, then market when the limit is rejected or has not filled in 15 minutes. Its real stop is 2u from the fill (at least 0.5%, at most 25%) and closes at market. It exits at a 4h close where the reading is back inside its 60th (Long) or 40th (Short) percentile or has crossed 0, within 24 hours, by a limit at the touch that goes to market after 15 minutes.",
-    "Levels: u is the coin's median 4h true range over the last 1000 bars. TP1 2u, TP2 4u, SL1 1u, SL2 2u. The T80-DYN stop is its SL2.",
-    'Each rule holds at most one position per coin. Different rules can hold the same coin, also in opposite directions.',
-    'Entry Price is the paper fill. Only CONTROL is repeated on the demo venue.',
-    "Replies under a signal report the levels touched and the close, with the rule's running record.",
-  ].join('\n');
+    `Each SIGNAL is an entry by one of ${count} paper rules on a Binance USDT-M perpetual, named in its RULE line.`,
+    ...rules.map((r) => `${r.tag}: ${r.description}`),
+  ];
+  const dynamic = rules.filter((r) => r.managed);
+  if (dynamic.length > 0) {
+    const withExit = dynamic.filter((r): r is SignalRule & { exit: NonNullable<SignalRule['exit']> } => r.exit !== null);
+    const percentiles = withExit
+      .map((r, i) =>
+        i === 0
+          ? `${r.tag} the ${ordinal(r.exit.upperPct)} for a Long and the ${ordinal(r.exit.lowerPct)} for a Short`
+          : `${r.tag} the ${ordinal(r.exit.upperPct)} and the ${ordinal(r.exit.lowerPct)}`
+      )
+      .join(', ');
+    const exits =
+      withExit.length > 0
+        ? ` ${dynamic.length === 1 ? 'It exits' : 'Each exits'} at a 4h close where its reading is back inside its exit percentile (${percentiles}) or has crossed 0, within 24 hours, by a limit at the touch that goes to market after 15 minutes.`
+        : '';
+    lines.push(
+      `${listOf(dynamic.map((r) => r.tag))} in detail: a post-only limit entry at the bar's close or the touch, whichever is the better price, then market when the limit is rejected or has not filled in 15 minutes. The real stop is 2u from the fill (at least 0.5%, at most 25%) and closes at market.${exits}`
+    );
+  }
+  lines.push(
+    `Levels: u is the coin's median 4h true range over the last 1000 bars. TP1 2u, TP2 4u, SL1 1u, SL2 2u.${dynamic.length > 0 ? ' The stop of a dynamic rule is its SL2.' : ''}`
+  );
+  lines.push('Each rule holds at most one position per coin. Different rules can hold the same coin, also in opposite directions.');
+  const mirrored = rules.filter((r) => r.mirrored).map((r) => r.tag);
+  lines.push(
+    mirrored.length === 0
+      ? 'Entry Price is the paper fill.'
+      : `Entry Price is the paper fill. Only ${listOf(mirrored)} ${mirrored.length === 1 ? 'is' : 'are'} repeated on the demo venue.`
+  );
+  lines.push("Replies under a signal report the levels touched and the close, with the rule's running record.");
+  return lines.join('\n');
 }
 
 export function formatTestMessage(nowMs: number): string {

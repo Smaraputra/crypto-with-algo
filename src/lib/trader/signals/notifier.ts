@@ -55,10 +55,10 @@ export function delayedLine(minutes: number): string {
 }
 
 const INSTANCE_ID_PATTERN = /^[A-Za-z0-9-]{8,64}$/;
-/** The legend of the three rules, concise texts. A channel that got an older legend gets this one too. */
-export const LEGEND_KEY = 'legend:v4';
+/** The legend of the four rules (PC90-DYN since engine version 4), built from the rules. A channel that got an older legend gets this one too. */
+export const LEGEND_KEY = 'legend:v5';
 /** Keys of the legends before it. */
-export const OLDER_LEGEND_KEYS: readonly string[] = ['legend:v1', 'legend:v2', 'legend:v3'];
+export const OLDER_LEGEND_KEYS: readonly string[] = ['legend:v1', 'legend:v2', 'legend:v3', 'legend:v4'];
 export { REENTRY_REASON_SUFFIX };
 
 /** The engine closes a position a moment before it writes the exit order. A managed close waits this long after the exit for that row. */
@@ -176,7 +176,7 @@ export interface NotifierDeps {
   fetchBars: (symbol: string, interval: string, limit: number, startTime?: number, endTime?: number) => Promise<OHLCV[]>;
   /** Null in a dry run. */
   sender: SignalSender | null;
-  /** The reasons of one signal, built for what its rule reads. Never throws (buildSignalReasons, buildTrendReasons). */
+  /** The reasons of one signal, built for what its rule reads. Never throws (buildSignalReasons, buildTrendReasons, buildPrice4Reasons). */
   reasons: (args: {
     focus: SignalRule['reasonFocus'];
     symbol: string;

@@ -16,6 +16,7 @@ import { explainOrder, getPerformance, getStatus } from '@/lib/trader/queries';
 import { listReadingWindow } from '@/lib/trader/readings-store';
 import { CONTROL_RULE, controlEntries, type RuleScore } from '@/lib/trader/rules';
 import { BOOK_RULES, P1A_RULE, tailEntries, type TailDetail, type TailRuleConfig } from '@/lib/trader/rules-tail';
+import { readingOf } from '@/lib/trader/reading-kinds';
 import { SCORER_CONFIG_VERSION } from '@/lib/signals/config-version';
 import {
   CLOSED_SIGNALS_READ_CAP,
@@ -340,60 +341,91 @@ export async function runTraderCommand(
         open: [],
         pendingEntrySymbols: [],
       });
-      // The trend rule on the same dry outcome: its reading is the trend of the outcome (the engine
-      // takes it from the row it stores), ranked against the stored readings of the bars before.
-      let reading =
+      // The tail rules on the same dry outcome: each rule's reading is its own kind of the outcome
+      // (the engine takes it from the row it stores), ranked against the stored readings of that
+      // kind of the bars before. A window is read once per kind and length.
+      const dryRow =
         outcome &&
         outcome.status === 'scored' &&
         Number.isFinite(outcome.score) &&
         Number.isInteger(outcome.inputs.candles) &&
         outcome.inputs.candles >= 1
-          ? trendOfComponents(outcome.components)
+          ? outcome
           : null;
-      let history: Array<{ barT: number; value: number }> = [];
-      let windowError: string | null = null;
-      if (reading !== null) {
-        try {
-          history = await listReadingWindow({
-            symbol: command.symbol,
-            interval: P1A_RULE.interval,
-            kind: P1A_RULE.reading,
-            scorerVersion: SCORER_CONFIG_VERSION,
-            fromBarT: barT - P1A_RULE.lookbackBars * barMs,
-            toBarT: barT - barMs,
-          });
-        } catch (err) {
-          reading = null;
-          windowError = err instanceof Error ? err.message : String(err);
+      const windows = new Map<string, { history: Array<{ barT: number; value: number }>; error: string | null }>();
+      const windowOf = async (rule: TailRuleConfig) => {
+        const key = `${rule.reading}|${rule.lookbackBars}`;
+        let read = windows.get(key);
+        if (read === undefined) {
+          try {
+            read = {
+              history: await listReadingWindow({
+                symbol: command.symbol,
+                interval: rule.interval,
+                kind: rule.reading,
+                scorerVersion: SCORER_CONFIG_VERSION,
+                fromBarT: barT - rule.lookbackBars * barMs,
+                toBarT: barT - barMs,
+              }),
+              error: null,
+            };
+          } catch (err) {
+            read = { history: [], error: err instanceof Error ? err.message : String(err) };
+          }
+          windows.set(key, read);
         }
+        return read;
+      };
+      const dryTail = async (rule: TailRuleConfig) => {
+        let value =
+          dryRow === null
+            ? null
+            : rule.reading === 'trend'
+              ? trendOfComponents(dryRow.components)
+              : readingOf(rule.reading, dryRow);
+        let history: Array<{ barT: number; value: number }> = [];
+        let windowError: string | null = null;
+        if (value !== null) {
+          const read = await windowOf(rule);
+          if (read.error !== null) {
+            value = null;
+            windowError = read.error;
+          } else {
+            history = read.history;
+          }
+        }
+        const dryDecision = tailEntries({
+          config: rule,
+          barT,
+          now: barT + barMs,
+          readings: [{ symbol: command.symbol, barT, reading: value, history }],
+          open: [],
+          pendingEntrySymbols: [],
+        });
+        return { value, windowError, decision: dryDecision };
+      };
+      const p1a = await dryTail(P1A_RULE);
+      const reading = p1a.value;
+      const windowError = p1a.windowError;
+      const tailDecision = p1a.decision;
+      // Every tail rule's dry decision on its own reading and window. A dynamic twin's stop distance
+      // and exits are not dry run here: its entries also need the bar's stop unit.
+      const tails: Array<Record<string, unknown>> = [];
+      for (const r of BOOK_RULES) {
+        if (r.kind !== 'tail') {
+          continue;
+        }
+        const dry = await dryTail(r);
+        tails.push({
+          book: r.book,
+          ruleId: r.ruleId,
+          managed: r.managed !== undefined,
+          reading: r.reading,
+          value: dry.value,
+          windowError: dry.windowError,
+          decision: dry.decision,
+        });
       }
-      const tailDecision = tailEntries({
-        config: P1A_RULE,
-        barT,
-        now: barT + barMs,
-        readings: [{ symbol: command.symbol, barT, reading, history }],
-        open: [],
-        pendingEntrySymbols: [],
-      });
-      // Every trend rule's dry decision on the same reading and window (P1-A, T80 and its dynamic
-      // twin rank over the same 1,080 bars). The dynamic twin's stop distance and exits are not dry
-      // run here: its entries also need the bar's stop unit.
-      const tails = BOOK_RULES.filter((r): r is TailRuleConfig => r.kind === 'tail').map((r) => ({
-        book: r.book,
-        ruleId: r.ruleId,
-        managed: r.managed !== undefined,
-        decision:
-          r.lookbackBars === P1A_RULE.lookbackBars
-            ? tailEntries({
-                config: r,
-                barT,
-                now: barT + barMs,
-                readings: [{ symbol: command.symbol, barT, reading, history }],
-                open: [],
-                pendingEntrySymbols: [],
-              })
-            : null,
-      }));
       result = {
         symbol: command.symbol,
         barT,
