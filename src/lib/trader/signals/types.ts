@@ -1,13 +1,13 @@
 import { DEMO_BOOK } from '@/lib/trader/demo/types';
 import { CONTROL_RULE, type ControlRuleConfig } from '@/lib/trader/rules';
-import { P1A_RULE, T80D_RULE, type TailRuleConfig } from '@/lib/trader/rules-tail';
+import { P1A_RULE, PC90D_RULE, T80D_RULE, type TailReadingKind, type TailRuleConfig } from '@/lib/trader/rules-tail';
 import type { TraderBook } from '@/lib/trader/types';
 import { intervalToMs } from '@/lib/intervals';
 
 /**
  * The signal notifier: each position a rule of the paper trader opens becomes one signal message
  * on a private Telegram channel, with four price levels and a few reasons, and is then followed
- * until the paper trade closes. Three rules post to the one channel, each message names its rule.
+ * until the paper trade closes. Four rules post to the one channel, each message names its rule.
  *
  * The paper trade of CONTROL and P1-A has no stop and no target of its own and exits at its time stop,
  * and the demo follower repeats exactly that. Nothing here changes the engine, its rule or its record.
@@ -17,7 +17,9 @@ import { intervalToMs } from '@/lib/intervals';
  *
  * Engine version 3 adds a third source, the managed book t80d (tag T80-DYN). Unlike the other two it has
  * a REAL protective stop and limit fills, and its message says so: its SL1 and SL2 are not printed
- * (the real stop replaces them).
+ * (the real stop replaces them). Engine version 4 adds a fourth, the managed book pc90d (tag
+ * PC90-DYN), which ranks the price composite in place of the trend. Every text of a managed rule
+ * (its description, its exit line, its paragraph of the legend) is built from the rule's own constants.
  *
  * Owner decisions of 2026-11-16: a private channel, the control rule as the source, SL1 a tight stop
  * and SL2 the hard stop, every signal tracked, the levels sized from the existing rule (SL2 two
@@ -35,18 +37,53 @@ export function describeControlRule(rule: ControlRuleConfig): string {
   return `v8 score of the closed ${rule.interval} bar above +${rule.threshold} (Long) or below -${rule.threshold} (Short). Market entry, exit after ${hold}h. TP and SL are not traded.`;
 }
 
-/** The trend rules. A managed rule (limit entry, real stop, information exit) says so. */
+/** How the texts name the reading a tail rule ranks: in its description, in its fade clause and in its exit line. */
+export const TAIL_READING_WORDS: Readonly<Record<TailReadingKind, { described: string; fades: string; exit: string }>> = {
+  trend: { described: 'v8 trend reading', fades: 'the trend fades', exit: 'trend reading' },
+  price4: {
+    described: 'v8 price composite (trend, momentum, volume, volatility)',
+    fades: 'the composite fades',
+    exit: 'price composite',
+  },
+  momentum: { described: 'v8 momentum reading', fades: 'the momentum fades', exit: 'momentum reading' },
+};
+
+/** The tail rules. A managed rule (limit entry, real stop, information exit) says so. */
 export function describeTailRule(rule: TailRuleConfig): string {
+  const words = TAIL_READING_WORDS[rule.reading];
   const top = Math.round((1 - rule.upperQ) * 100);
   const bottom = Math.round(rule.lowerQ * 100);
   const days = Math.round((rule.lookbackBars * barHours(rule.interval)) / 24);
-  const signal = `v8 trend reading of the closed ${rule.interval} bar in the coin's top ${top}% of the last ${days} days and above 0 (Long), or bottom ${bottom}% and below 0 (Short).`;
+  const signal = `${words.described} of the closed ${rule.interval} bar in the coin's top ${top}% of the last ${days} days and above 0 (Long), or bottom ${bottom}% and below 0 (Short).`;
   if (rule.managed) {
     const limit = (rule.managed.maxHoldBars ?? rule.holdBars) * barHours(rule.interval);
-    return `${signal} Limit entry, real stop, exits when the trend fades or after ${limit}h. TP is not traded.`;
+    return `${signal} Limit entry, real stop, exits when ${words.fades} or after ${limit}h. TP is not traded.`;
   }
   const hold = rule.holdBars * barHours(rule.interval);
   return `${signal} Market entry, exit after ${hold}h. TP and SL are not traded.`;
+}
+
+/** The information exit of a managed tail rule, as its texts state it. */
+export interface SignalExitWords {
+  /** How the exit line names the reading: 'trend reading', 'price composite'. */
+  reading: string;
+  /** The percentile a Long leaves below: the rule's upper quantile less its exit shift, as a whole number. */
+  upperPct: number;
+  /** The percentile a Short leaves above: the rule's lower quantile plus its exit shift. */
+  lowerPct: number;
+}
+
+/** The exit words of a tail rule. Null when the rule is not managed or has no information exit. */
+export function managedExitOf(rule: TailRuleConfig): SignalExitWords | null {
+  const shift = rule.managed?.exitShift;
+  if (shift === undefined) {
+    return null;
+  }
+  return {
+    reading: TAIL_READING_WORDS[rule.reading].exit,
+    upperPct: Math.round((rule.upperQ - shift) * 100),
+    lowerPct: Math.round((rule.lowerQ + shift) * 100),
+  };
 }
 
 /** One rule whose entries become signals. */
@@ -58,12 +95,14 @@ export interface SignalRule {
   tag: string;
   /** The DESCRIPTION line of every signal message of this rule, built from the rule's own constants. */
   description: string;
-  /** What the reason lines explain: the v8 composite, or the trend reading alone. */
-  reasonFocus: 'composite' | 'trend';
+  /** What the reason lines explain: the v8 composite, the trend reading alone, or the four price categories of the price composite. */
+  reasonFocus: 'composite' | 'trend' | 'price4';
   /** True when the demo follower repeats this book's orders on the demo venue. */
   mirrored: boolean;
-  /** True when the book has a real protective stop and limit fills (t80d). Its message shows the real stop. */
+  /** True when the book has a real protective stop and limit fills (t80d, pc90d). Its message shows the real stop. */
   managed: boolean;
+  /** The information exit of a managed rule, for its exit line and the legend. Null for a rule without one. */
+  exit: SignalExitWords | null;
 }
 
 /** The rules that post, in the order their books are read. */
@@ -76,6 +115,7 @@ export const SIGNAL_RULES: readonly SignalRule[] = [
     reasonFocus: 'composite',
     mirrored: CONTROL_RULE.book === DEMO_BOOK,
     managed: false,
+    exit: null,
   },
   {
     book: P1A_RULE.book,
@@ -85,6 +125,7 @@ export const SIGNAL_RULES: readonly SignalRule[] = [
     reasonFocus: 'trend',
     mirrored: P1A_RULE.book === DEMO_BOOK,
     managed: false,
+    exit: null,
   },
   {
     book: T80D_RULE.book,
@@ -94,6 +135,17 @@ export const SIGNAL_RULES: readonly SignalRule[] = [
     reasonFocus: 'trend',
     mirrored: T80D_RULE.book === DEMO_BOOK,
     managed: true,
+    exit: managedExitOf(T80D_RULE),
+  },
+  {
+    book: PC90D_RULE.book,
+    ruleId: PC90D_RULE.ruleId,
+    tag: 'PC90-DYN',
+    description: describeTailRule(PC90D_RULE),
+    reasonFocus: 'price4',
+    mirrored: PC90D_RULE.book === DEMO_BOOK,
+    managed: true,
+    exit: managedExitOf(PC90D_RULE),
   },
 ];
 
@@ -114,6 +166,7 @@ export function signalRuleOf(signal: { book: string; ruleId: string }): SignalRu
     reasonFocus: 'composite',
     mirrored: false,
     managed: false,
+    exit: null,
   };
 }
 
@@ -272,7 +325,7 @@ export const SIGNAL_POST_FINAL_STATUSES: readonly SignalPostStatus[] = ['sent', 
 
 /** The outbox: one row per message. Unique by postKey, and the row is the claim to send. */
 export interface TraderSignalPostRecord {
-  /** '<positionId>:signal', '<positionId>:demo_entry', '<positionId>:touch:<n>', '<positionId>:close', 'legend:v4', 'test:<ms>'. */
+  /** '<positionId>:signal', '<positionId>:demo_entry', '<positionId>:touch:<n>', '<positionId>:close', 'legend:v5', 'test:<ms>'. */
   postKey: string;
   positionId: string | null;
   kind: SignalPostKind;

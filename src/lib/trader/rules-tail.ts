@@ -29,6 +29,17 @@ export interface ManagedPlan {
 /** The longest rest of a managed limit order. */
 export const MAX_MANAGED_REST_MS = 3_600_000;
 
+/** The stored reading kinds a tail rule can rank: the ones on a continuous scale. (The SuperTrend direction is one of two values and has no tail.) */
+export const TAIL_READING_KINDS = ['trend', 'price4', 'momentum'] as const;
+export type TailReadingKind = (typeof TAIL_READING_KINDS)[number];
+
+/** How an entry reason names each reading. The trend text is the one stored since engine version 2. */
+export const TAIL_READING_LABELS: Readonly<Record<TailReadingKind, string>> = {
+  trend: 'v8 trend',
+  price4: 'v8 price composite',
+  momentum: 'v8 momentum',
+};
+
 /** A rule that enters when a reading is in the tail of that coin's own recent readings. */
 export interface TailRuleConfig {
   kind: 'tail';
@@ -36,7 +47,7 @@ export interface TailRuleConfig {
   book: TraderBook;
   interval: string;
   /** Which stored reading the rule ranks. */
-  reading: 'trend';
+  reading: TailReadingKind;
   /** The window: this many bars before the signal bar. */
   lookbackBars: number;
   /** No decision with fewer readings than this in the window. */
@@ -102,8 +113,50 @@ export const T80D_RULE: TailRuleConfig = {
   managed: { restMs: 900_000, stopUnits: 2, exitShift: 0.2, maxHoldBars: 6 },
 };
 
+/**
+ * Engine version 4, the static twin of PC90: the price composite `price4` (the four price categories
+ * of the v8 score with fixed weights: 3/7 trend, 2/7 momentum, 1/7 volume, 1/7 volatility) of the
+ * closed 4h perpetual bar above its own 90th percentile of the 1,080 bars before and above 0 is long,
+ * below the 10th and below 0 is short. Traded as the control (market entry, 16-hour time stop).
+ * Unvalidated, run by the owner's override as a forward record paired with its dynamic twin.
+ */
+export const PC90_RULE: TailRuleConfig = {
+  kind: 'tail',
+  ruleId: 'pc90-price4-tail-perp-4h',
+  book: 'pc90',
+  interval: '4h',
+  reading: 'price4',
+  lookbackBars: 1080,
+  minReadings: 540,
+  upperQ: 0.9,
+  lowerQ: 0.1,
+  holdBars: 4,
+  sizeFraction: 0.1,
+  maxEntryDelayMs: 600_000,
+};
+
+/**
+ * Engine version 4, the dynamic twin of PC90: the same signal with the managed plan of engine version
+ * 3 unchanged (limit entry at the signal close, limit exits at the touch, 15 minutes then market, a
+ * protective stop of 2 median true ranges, at most 24 hours). Its information exit is the composite
+ * falling back inside its 70th (long) or 30th (short) percentile, or crossing 0.
+ */
+export const PC90D_RULE: TailRuleConfig = {
+  ...PC90_RULE,
+  ruleId: 'pc90d-price4-tail-managed-perp-4h',
+  book: 'pc90d',
+  managed: { restMs: 900_000, stopUnits: 2, exitShift: 0.2, maxHoldBars: 6 },
+};
+
 /** Every rule that trades a book, for looking a rule up by its id. The engine's book order is set by its own config. */
-export const BOOK_RULES: readonly BookRuleConfig[] = [CONTROL_RULE, P1A_RULE, T80_RULE, T80D_RULE];
+export const BOOK_RULES: readonly BookRuleConfig[] = [
+  CONTROL_RULE,
+  P1A_RULE,
+  T80_RULE,
+  T80D_RULE,
+  PC90_RULE,
+  PC90D_RULE,
+];
 
 /** One coin's reading of the signal bar and its stored history. */
 export interface TailRuleReading {
@@ -152,9 +205,9 @@ function toOrdinal(n: number): string {
   }
 }
 
-/** The words of an entry: 'v8 trend on perp 4h bars 41.20 above its 180-day 90th percentile 37.85'. */
+/** The words of an entry: 'v8 trend on perp 4h bars 41.20 above its 180-day 90th percentile 37.85'. The reading is named by its kind (the trend when the config names none). */
 export function tailReasonText(args: {
-  config: Pick<TailRuleConfig, 'interval' | 'lookbackBars' | 'upperQ' | 'lowerQ'>;
+  config: Pick<TailRuleConfig, 'interval' | 'lookbackBars' | 'upperQ' | 'lowerQ'> & { reading?: TailReadingKind };
   side: 'long' | 'short';
   reading: number;
   cutoff: number;
@@ -166,7 +219,11 @@ export function tailReasonText(args: {
   const n = Math.round(q * 100);
   const ordinal = toOrdinal(n);
   const rel = args.side === 'long' ? 'above' : 'below';
-  return `v8 trend on perp ${args.config.interval} bars ${args.reading.toFixed(2)} ${rel} its ${daysStr}-day ${ordinal} percentile ${args.cutoff.toFixed(2)}`;
+  const label = TAIL_READING_LABELS[args.config.reading ?? 'trend'];
+  if (label === undefined) {
+    throw new RangeError(`no label for the reading '${String(args.config.reading)}'`);
+  }
+  return `${label} on perp ${args.config.interval} bars ${args.reading.toFixed(2)} ${rel} its ${daysStr}-day ${ordinal} percentile ${args.cutoff.toFixed(2)}`;
 }
 
 /** Entries of a tail rule for the bar that opened at barT, evaluated at now. */
@@ -196,9 +253,9 @@ export function tailEntries(args: {
       'config holdBars and maxEntryDelayMs must be finite numbers > 0'
     );
   }
-  if (config.reading !== 'trend') {
+  if (!(TAIL_READING_KINDS as readonly string[]).includes(config.reading)) {
     throw new RangeError(
-      `config reading must be 'trend' (got '${config.reading}')`
+      `config reading must be one of ${TAIL_READING_KINDS.join(', ')} (got '${config.reading}')`
     );
   }
   if (

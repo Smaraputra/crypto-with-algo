@@ -43,6 +43,7 @@ import {
 } from '@/lib/trader/signals/telegram';
 import * as compositeReasons from '@/lib/trader/signals/reasons';
 import * as trendReasons from '@/lib/trader/signals/reasons-trend';
+import * as price4Reasons from '@/lib/trader/signals/reasons-price4';
 import type { TraderPositionRecord } from '@/lib/trader/types';
 import { formatTestMessage } from '@/lib/trader/signals/format';
 
@@ -90,10 +91,16 @@ export function parseSignalsArgs(argv: readonly string[]): 'service' | 'send-tes
   throw new RangeError('Usage: trader-signals.ts service | send-test');
 }
 
-/** The reasons of a signal, built for what its rule reads: the trend alone, or the v8 composite. */
+/** The reasons of a signal, built for what its rule reads: the trend alone, the four price categories of the price composite, or the v8 composite. */
 export function buildReasonsFor(input: Parameters<NotifierDeps['reasons']>[0]): ReturnType<NotifierDeps['reasons']> {
   const { focus, ...args } = input;
-  return focus === 'trend' ? trendReasons.buildTrendReasons(args) : compositeReasons.buildSignalReasons(args);
+  if (focus === 'trend') {
+    return trendReasons.buildTrendReasons(args);
+  }
+  if (focus === 'price4') {
+    return price4Reasons.buildPrice4Reasons(args);
+  }
+  return compositeReasons.buildSignalReasons(args);
 }
 
 /** The paper reads, the demo read and the signal store bound into the notifier store interface. */

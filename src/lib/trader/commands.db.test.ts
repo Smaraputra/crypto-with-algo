@@ -829,6 +829,7 @@ describe('runTraderCommand and defaultTraderDeps', () => {
       ['CONTROL', 'control', 'control-v8-perp-4h', 0, null, false],
       ['P1-A', 'p1a', 'p1a-trend-tail-perp-4h', 0, null, false],
       ['T80-DYN', 't80d', 't80d-trend-tail-managed-perp-4h', 0, null, false],
+      ['PC90-DYN', 'pc90d', 'pc90d-price4-tail-managed-perp-4h', 0, null, false],
     ]);
     expect('record' in res).toBe(false);
     expect('recordTruncated' in res).toBe(false);
@@ -1001,7 +1002,8 @@ describe('runTraderCommand and defaultTraderDeps', () => {
     )) as SignalsResult;
 
     const recordOf = (res: SignalsResult, rule: string) => res.records.find((r) => r.rule === rule)!.record;
-    expect(fullRes.records.map((r) => r.rule)).toEqual(['CONTROL', 'P1-A', 'T80-DYN']);
+    expect(fullRes.records.map((r) => r.rule)).toEqual(['CONTROL', 'P1-A', 'T80-DYN', 'PC90-DYN']);
+    expect(recordOf(fullRes, 'PC90-DYN').closed).toBe(0);
     expect(recordOf(fullRes, 'CONTROL').closed).toBe(1);
     expect(recordOf(fullRes, 'CONTROL').firstTarget).toBe(1);
     expect(recordOf(fullRes, 'P1-A').closed).toBe(0);
@@ -1060,7 +1062,7 @@ describe('runTraderCommand and defaultTraderDeps', () => {
     )) as SignalsResult;
     expect(recordOf(twoRules, 'CONTROL')).toMatchObject({ closed: 1, firstTarget: 1, meanGrossPct: 0.02 });
     expect(recordOf(twoRules, 'P1-A')).toMatchObject({ closed: 1, firstTarget: 0, firstNeither: 1, meanGrossPct: -0.03 });
-    expect((twoRules as unknown as { records: Array<{ truncated: boolean }> }).records.map((r) => r.truncated)).toEqual([false, false, false]);
+    expect((twoRules as unknown as { records: Array<{ truncated: boolean }> }).records.map((r) => r.truncated)).toEqual([false, false, false, false]);
     expect((twoRules as unknown as { note: string }).note).toContain('score is the v8 composite of its bar for every rule');
 
     // A record that reached the read cap says so, for its own rule only.
@@ -1080,6 +1082,7 @@ describe('runTraderCommand and defaultTraderDeps', () => {
       ['CONTROL', CLOSED_SIGNALS_READ_CAP, true],
       ['P1-A', 1, false],
       ['T80-DYN', 0, false],
+      ['PC90-DYN', 0, false],
     ]);
   });
 

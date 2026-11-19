@@ -21,7 +21,7 @@ import {
   type TraderSignalRecord,
   type TraderSignalState,
 } from './types';
-import { formatSignalMessage, formatTouchMessage, formatCloseMessage, formatDemoEntryMessage } from './format';
+import { formatSignalMessage, formatTouchMessage, formatCloseMessage, formatDemoEntryMessage, formatLegendMessage } from './format';
 import { computeSignalLevels } from './levels';
 import { TelegramApiError, TelegramUnknownOutcomeError } from './telegram';
 import {
@@ -48,6 +48,7 @@ const T = Date.UTC(2026, 10, 17, 4, 1, 15);
 const CONTROL = SIGNAL_RULES[0];
 const P1A = SIGNAL_RULES[1];
 const T80D = SIGNAL_RULES[2];
+const PC90D = SIGNAL_RULES[3];
 
 class FakeNotifierStore implements NotifierStore {
   calls: Array<{ method: string; args?: unknown }> = [];
@@ -3224,9 +3225,9 @@ describe('SignalNotifier', () => {
     ).toEqual([{ book: 'p1a' }, { book: 'control' }]);
   });
 
-  it('69. The legend of the three rules: a channel that already has an older legend gets the new one, pinned, and a channel whose legend is not known to be older gets none.', async () => {
-    expect(LEGEND_KEY).toBe('legend:v4');
-    expect(OLDER_LEGEND_KEYS).toEqual(['legend:v1', 'legend:v2', 'legend:v3']);
+  it('69. The legend of the four rules: a channel that already has an older legend gets the new one, pinned, and a channel whose legend is not known to be older gets none.', async () => {
+    expect(LEGEND_KEY).toBe('legend:v5');
+    expect(OLDER_LEGEND_KEYS).toEqual(['legend:v1', 'legend:v2', 'legend:v3', 'legend:v4']);
 
     // An older legend was sent and its id is stored.
     const h = createTestHarness();
@@ -3619,36 +3620,38 @@ describe('SignalNotifier', () => {
     expect(controlPost.text).toContain('TP and SL touched in the same minute, order unknown.');
   });
 
-  it('74. A channel that has legend:v3 gets legend:v4 once, pinned. A legend:v3 still waiting in the outbox is skipped, never sent.', async () => {
-    expect(LEGEND_KEY).toBe('legend:v4');
+  it('74. A channel that has legend:v4 gets legend:v5 once, pinned. A legend:v4 still waiting in the outbox is skipped, never sent.', async () => {
+    expect(LEGEND_KEY).toBe('legend:v5');
     const h = createTestHarness();
     h.store.state.sinceT = T;
     h.store.state.legendMessageId = 66;
-    h.store.posts.set('legend:v3', postRow({ postKey: 'legend:v3', positionId: null, kind: 'legend', status: 'sent', messageId: 66, sentAt: T }));
+    h.store.posts.set('legend:v4', postRow({ postKey: 'legend:v4', positionId: null, kind: 'legend', status: 'sent', messageId: 66, sentAt: T }));
     const sender = h.deps.sender as FakeSender;
     await h.notifier.tick(T + 10_000);
-    const legend = h.store.posts.get('legend:v4')!;
+    const legend = h.store.posts.get('legend:v5')!;
     expect(legend.status).toBe('sent');
     expect(legend.text).toContain('T80-DYN:');
+    expect(legend.text).toContain('PC90-DYN:');
+    expect(legend.text).toBe(formatLegendMessage());
     expect(sender.sendCalls.map((c) => c.text)).toEqual([legend.text]);
     expect(sender.pinCalls.map((c) => c.messageId)).toEqual([legend.messageId]);
     expect(h.store.state.legendMessageId).toBe(legend.messageId);
     await h.notifier.tick(T + 20_000);
     await h.notifier.tick(T + 30_000);
     expect(sender.sendCalls.length).toBe(1);
-    expect(h.store.posts.get('legend:v3')!.status).toBe('sent');
+    expect(h.store.posts.get('legend:v4')!.status).toBe('sent');
 
     const waiting = createTestHarness();
     waiting.store.state.sinceT = T;
     waiting.store.state.legendMessageId = null;
     waiting.store.posts.set(
-      'legend:v3',
-      postRow({ postKey: 'legend:v3', positionId: null, kind: 'legend', text: 'the v3 legend', status: 'pending' })
+      'legend:v4',
+      postRow({ postKey: 'legend:v4', positionId: null, kind: 'legend', text: 'the v4 legend', status: 'pending' })
     );
     await waiting.notifier.tick(T + 10_000);
     await waiting.notifier.tick(T + 20_000);
-    expect(waiting.store.posts.get('legend:v3')!.status).toBe('skipped_old');
-    expect((waiting.deps.sender as FakeSender).sendCalls.map((c) => c.text)).toEqual([waiting.store.posts.get('legend:v4')!.text]);
+    expect(waiting.store.posts.get('legend:v4')!.status).toBe('skipped_old');
+    expect((waiting.deps.sender as FakeSender).sendCalls.map((c) => c.text)).toEqual([waiting.store.posts.get('legend:v5')!.text]);
   });
 
   it('75. A t80d position that was entered before the notifier first ran, or that is older than the look-back, gets no row and no post. One first seen more than an hour after its entry is tracked but not posted.', async () => {
@@ -3712,6 +3715,75 @@ describe('SignalNotifier', () => {
     expect(h.store.calls.filter((c) => c.method === 'getDemoOrder')).toEqual([]);
     const sent = (h.deps.sender as FakeSender).sendCalls.map((c) => c.text.split('\n').find((l) => l.startsWith('RULE: ')));
     expect(sent.sort()).toEqual(['RULE: P1-A', 'RULE: T80-DYN']);
+  });
+
+  it('77. A pc90d position posts as PC90-DYN: a managed row with its real stop, the description and exit line of the price composite rule, reasons asked with the focus price4, a close with the short record line. With P1-A and T80-DYN on the same coin and bar all three post, each under its own tag.', async () => {
+    const PC_REASON = 'v8 price composite on perp 4h bars 44.10 above its 180-day 90th percentile 37.20';
+    const seedPc90d = (h: ReturnType<typeof createTestHarness>, entryT: number) => {
+      const position: TraderPositionRecord = {
+        ...h.basePosition,
+        positionId: 'pos-pc90d',
+        book: 'pc90d',
+        ruleId: 'pc90d-price4-tail-managed-perp-4h',
+        entryT,
+        exitPlan: { timeStopAt: T + 86_400_000, stopPrice: T80D_STOP },
+      };
+      h.store.state.sinceT = T;
+      h.store.state.legendMessageId = 1;
+      h.store.paperPositions.push(position);
+      h.store.paperOrders.push({
+        ...h.baseOrder,
+        orderId: 'ord-entry-pc90d',
+        book: 'pc90d',
+        ruleId: 'pc90d-price4-tail-managed-perp-4h',
+        positionId: position.positionId,
+        symbol: position.symbol,
+        type: 'limit',
+        limitPrice: position.entryPrice,
+        reason: PC_REASON,
+      });
+      h.store.scores.set(`${position.symbol}:${SIGNAL_BAR_INTERVAL}:${h.baseOrder.signalBarT}:8`, { ...h.baseScore, symbol: position.symbol });
+      return position;
+    };
+
+    const h = createTestHarness();
+    seedPc90d(h, T);
+    await h.notifier.tick(T + 10_000);
+    const row = h.store.signals.get('pos-pc90d')!;
+    expect([row.book, row.ruleId]).toEqual(['pc90d', 'pc90d-price4-tail-managed-perp-4h']);
+    expect(row.managed).toEqual({ stopPrice: T80D_STOP, entryKind: 'limit' });
+    expect(h.reasonCalls.map((c) => [c.focus, c.symbol, c.engineReason])).toEqual([['price4', 'XRPUSDT', PC_REASON]]);
+
+    const post = h.store.posts.get('pos-pc90d:signal')!;
+    expect(post.text).toBe(formatSignalMessage({ signal: row, rule: PC90D, lateMinutes: 0, maxChars: SIGNAL_CONFIG_DEFAULTS.maxMessageChars }));
+    const lines = post.text.split('\n');
+    expect(lines[2]).toBe('RULE: PC90-DYN');
+    expect(lines[3]).toBe(`DESCRIPTION: ${PC90D.description}`);
+    expect(lines[3]).toContain('v8 price composite (trend, momentum, volume, volatility)');
+    expect(post.text).toContain('Entry Price: 0.9712 (limit fill)');
+    expect(post.text).toContain('Stop: 0.9518 (-2.00%)');
+    expect(post.text).not.toContain('SL1');
+    expect(lines.find((l) => l.startsWith('Exit'))).toMatch(
+      /^Exit: at a 4h close when the price composite falls below its 70th percentile or to 0, by \d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC at the latest$/
+    );
+    // Not mirrored: no demo reply is asked for.
+    expect(h.store.posts.has('pos-pc90d:demo_entry')).toBe(false);
+    expect(h.store.calls.filter((c) => c.method === 'getDemoOrder')).toEqual([]);
+
+    // The three trend and composite rules on one coin and bar: three posts, three tags.
+    const all = createTestHarness();
+    seedP1a(all, { entryT: T + 1 });
+    seedT80d(all, { position: { entryT: T + 2 } });
+    seedPc90d(all, T + 3);
+    for (let i = 1; i <= 4; i++) {
+      await all.notifier.tick(T + i * 10_000);
+    }
+    const tags = (all.deps.sender as FakeSender).sendCalls.map((c) => c.text.split('\n').find((l) => l.startsWith('RULE: ')));
+    expect(tags.sort()).toEqual(['RULE: P1-A', 'RULE: PC90-DYN', 'RULE: T80-DYN']);
+    expect(all.reasonCalls.map((c) => c.focus).sort()).toEqual(['price4', 'trend', 'trend']);
+    const exits = ['pos-t80d', 'pos-pc90d'].map((id) => all.store.posts.get(`${id}:signal`)!.text.split('\n').find((l) => l.startsWith('Exit'))!);
+    expect(exits[0]).toContain('the trend reading falls below its 60th percentile');
+    expect(exits[1]).toContain('the price composite falls below its 70th percentile');
   });
 
   it('27. No log call of the whole test file has a key named token, chatId or text, and no value containing the string bot1234 (assert in an afterEach).', () => {
