@@ -39,6 +39,7 @@ import {
 } from './rules';
 import {
   MAX_MANAGED_REST_MS,
+  TAIL_READING_KINDS,
   tailEntries,
   type BookRuleConfig,
   type ManagedPlan,
@@ -433,7 +434,7 @@ export class TraderEngine {
         if (b.rule.kind === 'tail') {
           const r = b.rule;
           if (
-            r.reading !== 'trend' ||
+            !(TAIL_READING_KINDS as readonly string[]).includes(r.reading) ||
             !Number.isInteger(r.lookbackBars) ||
             r.lookbackBars < 1 ||
             !Number.isInteger(r.minReadings) ||
@@ -1296,17 +1297,23 @@ export class TraderEngine {
             let readingBySymbol: ReadonlyMap<string, number | null> = ruleScoreBySymbol;
 
             if (rule.kind === 'tail') {
-              // The reading is the trend of the STORED score row, and it is ranked against the
-              // stored readings of the bars before. A coin whose window cannot be read gets no
+              // The reading is the rule's own kind of the STORED score row (the trend for P1-A and
+              // T80, the price composite for PC90), and it is ranked against the stored readings of
+              // that kind of the bars before. A coin whose window cannot be read gets no
               // decision. Without the readings index (appendReadings false) the history is not
               // trusted, so every coin reads as a short history and nothing is entered.
               const historyTrusted = this.config.appendReadings !== false;
+              const ruleKind: ReadingKind = rule.reading;
+              const currentOf = (symbol: string): number | null =>
+                ruleKind === 'trend'
+                  ? (trendBySymbol.get(symbol)?.value ?? null)
+                  : (readingsBySymbol.get(symbol)?.kept.find((k) => k.kind === ruleKind)?.value ?? null);
               const tailReadings: TailRuleReading[] = [];
               const trendReadings = new Map<string, number | null>();
               // Coins whose window could not be read: they read as no_score, and the row says why.
               const windowReadFailed: string[] = [];
               for (const o of outcomes) {
-                let reading = trendBySymbol.get(o.symbol)?.value ?? null;
+                let reading = currentOf(o.symbol);
                 let history: Array<{ barT: number; value: number }> = [];
                 if (historyTrusted && reading !== null) {
                   const fromBarT = barT - rule.lookbackBars * barMs;
@@ -1356,7 +1363,7 @@ export class TraderEngine {
                   barMs,
                   readings: tailReadings.map((r) => ({
                     symbol: r.symbol,
-                    reading: trendBySymbol.get(r.symbol)?.value ?? null,
+                    reading: currentOf(r.symbol),
                     history: r.history,
                     windowReadFailed: windowReadFailed.includes(r.symbol),
                   })),

@@ -3,7 +3,7 @@
  * new version with a line in ENGINE_CHANGES. A change of SCORER_CONFIG_VERSION changes what every
  * rule reads, so it is such a change too (score rows carry no scorer version of their own).
  */
-export const ENGINE_VERSION = 3;
+export const ENGINE_VERSION = 4;
 
 export interface EngineChange {
   version: number;
@@ -30,5 +30,11 @@ export const ENGINE_CHANGES: readonly EngineChange[] = [
     date: '2026-11-18',
     summary:
       'Two paired books on one new signal, by the owner override of 2026-11-18 as a paired forward record that validates nothing. The signal (T80): the v8 trend reading of the closed 4h perpetual bar above its own 80th percentile of the 1,080 bars before and above 0 is long, below the 20th and below 0 is short. Book t80, the static twin: market entry after the close and a time stop 16 hours after the entry bar opened, as the control. Book t80d, the dynamic twin: a post-only limit entry at the signal bar close (floored to the tick, never better than the touch) that rests 15 minutes and is then replaced by a market order; a protective stop of 2 median true ranges of the last 1,000 closed perpetual 4h bars up to the signal bar, floored at 0.5% and capped at 25% (the notifier SL2), set from the fill and executed at market on a fresh quote; an information exit when the reading falls back inside its 60th (long) or 40th (short) percentile of the same window or crosses 0, checked at each 4h close; at most 6 bars (24 hours) after the signal bar closed. Its time stop and information exit are post-only limits at the touch that rest 15 minutes and then go to market; the stop is always a market order. When a coin signals again while its exit rests, the exit goes to market and the new entry follows at market (owner decision). The paper broker fills a limit only when the quote trades one tick through it, so maker fills are undercounted and the ones counted are the most adversely selected. Both books: 1,000 USDT, 1x, the control caps, 10% of equity. The pair report (pairs --signal t80) shows counts only below 100 closed pairs. The control, P1-A and manual books are unchanged.',
+  },
+  {
+    version: 4,
+    date: '2026-11-19',
+    summary:
+      'Two more paired books on a second signal, by the owner override of 2026-11-18 as a paired forward record that validates nothing. The signal (PC90): the price composite price4 of the closed 4h perpetual bar (the four price categories of the v8 score with fixed weights, 3/7 trend, 2/7 momentum, 1/7 volume, 1/7 volatility, taken from the stored score row and kept in traderreadings) above its own 90th percentile of the 1,080 bars before and above 0 is long, below the 10th and below 0 is short. Book pc90, the static twin: market entry after the close and a time stop 16 hours after the entry bar opened, as the control. Book pc90d, the dynamic twin: the managed plan of version 3 unchanged (post-only limit entry at the signal bar close resting 15 minutes then market, a protective stop of 2 median true ranges floored at 0.5% and capped at 25%, post-only limit exits at the touch resting 15 minutes then market, at most 24 hours), with the information exit when the composite falls back inside its 70th (long) or 30th (short) percentile of the same window or crosses 0. A tail rule now ranks the reading its config names (trend, price4 or momentum): the rules of versions 2 and 3 name the trend and are unchanged. Both books: 1,000 USDT, 1x, the control caps, 10% of equity. The pair report takes --signal pc90. The control, P1-A, T80, T80-DYN and manual books are unchanged.',
   },
 ];

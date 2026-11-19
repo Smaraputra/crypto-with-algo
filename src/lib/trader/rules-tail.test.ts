@@ -589,7 +589,7 @@ describe('trader rules: tail rule', () => {
 
     expect(() =>
       tailEntries({
-        config: { ...SMALL, reading: 'momentum' as unknown as 'trend' },
+        config: { ...SMALL, reading: 'supertrend' as unknown as 'trend' },
         barT,
         now: barClose + 60_000,
         readings: [],

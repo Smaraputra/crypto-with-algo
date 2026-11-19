@@ -345,12 +345,26 @@ describe('runTraderCommand with two rules', () => {
 
     // Every trend rule on the same reading and window: P1-A, and the T80 twins at their 80th percentile
     // (which a reading of 41.25 also passes). The twins decide alike: only their book and rule differ.
-    const tails = (long as unknown as { tails: Array<{ book: string; ruleId: string; managed: boolean; decision: { intents: Array<{ side: string; ruleId: string }> } }> }).tails;
-    expect(tails.map((t) => [t.book, t.managed, t.decision.intents.map((i) => [i.side, i.ruleId])])).toEqual([
-      ['p1a', false, [['long', 'p1a-trend-tail-perp-4h']]],
-      ['t80', false, [['long', 't80-trend-tail-perp-4h']]],
-      ['t80d', true, [['long', 't80d-trend-tail-managed-perp-4h']]],
+    type DryTail = {
+      book: string;
+      ruleId: string;
+      managed: boolean;
+      reading: string;
+      value: number | null;
+      windowError: string | null;
+      decision: { intents: Array<{ side: string; ruleId: string; reason: string }>; skips: Array<{ symbol: string; reason: string; score: number | null }> };
+    };
+    const tails = (long as unknown as { tails: DryTail[] }).tails;
+    expect(tails.map((t) => [t.book, t.managed, t.reading, t.value, t.decision.intents.map((i) => [i.side, i.ruleId])])).toEqual([
+      ['p1a', false, 'trend', 41.25, [['long', 'p1a-trend-tail-perp-4h']]],
+      ['t80', false, 'trend', 41.25, [['long', 't80-trend-tail-perp-4h']]],
+      ['t80d', true, 'trend', 41.25, [['long', 't80d-trend-tail-managed-perp-4h']]],
+      // The PC90 twins rank the price composite: this outcome holds only a trend score, so it has none.
+      ['pc90', false, 'price4', null, []],
+      ['pc90d', true, 'price4', null, []],
     ]);
+    expect(tails[3].decision.skips).toEqual([{ symbol: 'BTCUSDT', reason: 'no_score', score: null }]);
+    expect(tails.every((t) => t.windowError === null)).toBe(true);
 
     fakeOutcomes = [outcome(40, -41.25)];
     const short = await evaluate();
@@ -367,6 +381,83 @@ describe('runTraderCommand with two rules', () => {
     expect(await TraderScore.countDocuments()).toBe(0);
     expect(await TraderOrder.countDocuments()).toBe(0);
     expect(await TraderPosition.countDocuments()).toBe(0);
+  });
+
+  it('evaluate runs each tail rule on its own reading and its own window: the PC90 twins rank the price composite against the stored price4 readings, the trend rules the trend against the stored trend readings', async () => {
+    // Two windows of 540 bars that tell the kinds apart: trend readings -10 to 10, price4 readings 100 to 120.
+    await seed('BTCUSDT', 540);
+    await TraderReading.insertMany(
+      Array.from({ length: 540 }, (_, i) => reading('BTCUSDT', barT - (i + 1) * BAR, 100 + (i % 21), { kind: 'price4' }))
+    );
+    const full = (trend: number, momentum: number, volume: number, volatility: number): PerpScoreOutcome => ({
+      status: 'scored',
+      symbol: 'BTCUSDT',
+      interval: '4h',
+      barT,
+      score: 0,
+      tier: 'neutral',
+      confidence: 0.5,
+      components: [
+        { category: 'trend', score: trend, weight: 0.27 },
+        { category: 'momentum', score: momentum, weight: 0.18 },
+        { category: 'volume', score: volume, weight: 0.09 },
+        { category: 'volatility', score: volatility, weight: 0.09 },
+      ],
+      inputs: { candles: 500, htfCandles: 5, hasFutures: true, hasSentiment: false, hasHtf: false },
+    });
+    type DryTail = {
+      book: string;
+      reading: string;
+      value: number | null;
+      decision: {
+        intents: Array<{ side: string; ruleId: string; reason: string; score: number }>;
+        skips: Array<{ symbol: string; reason: string; score: number | null }>;
+        detail: Array<{ reading: number | null; upper: number | null; lower: number | null; readingsUsed: number }>;
+      };
+    };
+    const tailsOf = async () => ((await evaluate()) as unknown as { tails: DryTail[] }).tails;
+    const by = (tails: DryTail[], book: string) => tails.find((t) => t.book === book)!;
+
+    // price4 = (3 * 3 + 2 * 400 + 200 + 200) / 7 = 1209 / 7 = 172.71: above the price4 window (at most 120).
+    // The trend itself, 3, is inside the trend window's cutoffs.
+    fakeOutcomes = [full(3, 400, 200, 200)];
+    const composite = (3 / 7) * 3 + (2 / 7) * 400 + (1 / 7) * 200 + (1 / 7) * 200;
+    expect(composite).toBeCloseTo(1209 / 7, 9);
+    let tails = await tailsOf();
+    expect(by(tails, 'p1a').value).toBe(3);
+    expect(by(tails, 'p1a').decision.intents).toEqual([]);
+    expect(by(tails, 'p1a').decision.skips).toEqual([{ symbol: 'BTCUSDT', reason: 'inside_cutoffs', score: 3 }]);
+    expect(by(tails, 't80').decision.intents).toEqual([]);
+    for (const book of ['pc90', 'pc90d']) {
+      const t = by(tails, book);
+      expect(t.reading).toBe('price4');
+      expect(t.value).toBe(composite);
+      expect(t.decision.detail[0]).toMatchObject({ reading: composite, readingsUsed: 540 });
+      // The cutoffs are those of the price4 window (100 to 120), not of the trend window (-10 to 10).
+      expect(t.decision.detail[0].upper).toBeGreaterThan(117);
+      expect(t.decision.detail[0].lower).toBeGreaterThan(99);
+      expect(t.decision.intents.map((i) => [i.side, i.score])).toEqual([['long', composite]]);
+      expect(t.decision.intents[0].reason).toMatch(/^v8 price composite on perp 4h bars 172\.71 above its 180-day 90th percentile 11\d\.\d\d$/);
+    }
+    expect(by(tails, 'pc90').decision.intents[0].ruleId).toBe('pc90-price4-tail-perp-4h');
+    expect(by(tails, 'pc90d').decision.intents[0].ruleId).toBe('pc90d-price4-tail-managed-perp-4h');
+
+    // The other way round: a trend of 41.25 passes the trend cutoffs, a composite of 110 is inside the price4 window.
+    // (3 * 41.25 + 2 * 250 + 100 + 46.25) / 7 = 770 / 7 = 110
+    fakeOutcomes = [full(41.25, 250, 100, 46.25)];
+    tails = await tailsOf();
+    expect(by(tails, 'p1a').decision.intents.map((i) => i.side)).toEqual(['long']);
+    expect(by(tails, 't80d').decision.intents.map((i) => i.side)).toEqual(['long']);
+    expect(by(tails, 'pc90').value).toBeCloseTo(110, 9);
+    expect(by(tails, 'pc90').decision.intents).toEqual([]);
+    expect(by(tails, 'pc90').decision.skips.map((k) => k.reason)).toEqual(['inside_cutoffs']);
+
+    // Without a stored price4 window the composite has a short history, while the trend rules still decide.
+    await TraderReading.deleteMany({ kind: 'price4' });
+    fakeOutcomes = [full(41.25, 400, 200, 200)];
+    tails = await tailsOf();
+    expect(by(tails, 'pc90').decision.skips.map((k) => k.reason)).toEqual(['short_history']);
+    expect(by(tails, 'p1a').decision.intents.map((i) => i.side)).toEqual(['long']);
   });
 
   it('evaluate of the trend rule: a short window is short_history, and an outcome with no usable trend has no reading', async () => {
@@ -417,6 +508,42 @@ describe('runTraderCommand with two rules', () => {
     const again = await evaluate();
     expect(again.tail.windowError).toBeNull();
     expect(again.tail.decision.intents.map((i) => i.side)).toEqual(['long']);
+  });
+
+  it('pairs --signal pc90 reads the PC90 twins and only them, and the T80 report does not read the PC90 books', async () => {
+    const at = barClose + 76_000;
+    const row = (orderId: string, book: TraderBook, symbol: string, over: Record<string, unknown> = {}) => ({
+      ...order(orderId, book, 4, barT, symbol, at),
+      ruleId: book,
+      positionId: `pos-${orderId}`,
+      ...over,
+    });
+    await insertOrder(row('pc-s-btc', 'pc90', 'BTCUSDT'));
+    await insertOrder(row('pc-d-btc', 'pc90d', 'BTCUSDT', { type: 'limit', limitPrice: 100 }));
+    await insertOrder(row('pc-s-sol', 'pc90', 'SOLUSDT'));
+    await insertOrder(row('t-s-btc', 't80', 'BTCUSDT'));
+    await insertOrder(row('t-d-eth', 't80d', 'ETHUSDT'));
+    const span = { fromMs: barClose - 86_400_000, toMs: barClose + 3_600_000 };
+    const pairsOf = async (signal: 't80' | 'pc90') =>
+      (await runTraderCommand({ command: { name: 'pairs', signal, ...span }, caller: 'c' }, deps, 'cli')) as Record<string, unknown>;
+
+    expect(await pairsOf('pc90')).toMatchObject({
+      signal: 'pc90',
+      staticBook: 'pc90',
+      dynamicBook: 'pc90d',
+      entries: { static: 2, dynamic: 1 },
+      dynamicEntryKinds: { maker: 1, fallback: 0, market: 0 },
+      pairs: 1,
+      closedPairs: 0,
+      means: null,
+    });
+    expect(await pairsOf('t80')).toMatchObject({
+      signal: 't80',
+      staticBook: 't80',
+      dynamicBook: 't80d',
+      entries: { static: 1, dynamic: 1 },
+      pairs: 0,
+    });
   });
 
   it('pairs reads both twins of a signal, joins their entries by signal bar and coin, and shows counts only below 100 closed pairs', async () => {

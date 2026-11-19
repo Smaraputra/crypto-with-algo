@@ -1,8 +1,9 @@
 import type { TraderAuditRecord, TraderBook, TraderOrderRecord, TraderPositionRecord } from './types';
 
-/** The paired signals: each has a static twin and a dynamic twin book (engine version 3). */
+/** The paired signals: each has a static twin and a dynamic twin book (T80 since engine version 3, PC90 since version 4). */
 export const PAIR_SIGNALS = {
   t80: { staticBook: 't80', dynamicBook: 't80d' },
+  pc90: { staticBook: 'pc90', dynamicBook: 'pc90d' },
 } as const satisfies Record<string, { staticBook: TraderBook; dynamicBook: TraderBook }>;
 export type PairSignal = keyof typeof PAIR_SIGNALS;
 

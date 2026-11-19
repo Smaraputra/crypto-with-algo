@@ -47,7 +47,7 @@ import {
 import { readSpotScores, scorePerpBars } from '@/lib/trader/perp-score';
 import * as store from '@/lib/trader/store';
 import { ensureReadingIndexes, getReading, insertReading, listReadingWindow } from '@/lib/trader/readings-store';
-import { P1A_RULE, T80_RULE, T80D_RULE } from '@/lib/trader/rules-tail';
+import { P1A_RULE, PC90_RULE, PC90D_RULE, T80_RULE, T80D_RULE } from '@/lib/trader/rules-tail';
 import { perpStopUnits } from '@/lib/trader/stop-units';
 import { ensureTraderIndexes } from '@/lib/trader/store';
 
@@ -199,6 +199,44 @@ export function traderEngineConfig(): EngineConfig {
           dailyLossStop: 0.05,
         },
         rule: T80D_RULE,
+      },
+      {
+        // Engine version 4, the static twin PC90 (owner go of 2026-11-18): the price composite price4
+        // at its 90th and 10th percentiles, traded as the control. Unvalidated, run by the owner's
+        // override as a forward record paired with its dynamic twin.
+        book: 'pc90',
+        startBalance: 1000,
+        margin: {
+          leverage: 1,
+          maintenanceMarginRate: 0.01,
+          liquidationFeeRate: 0.0125,
+        },
+        caps: {
+          maxGrossExposure: 1,
+          maxOrderNotional: 250,
+          maxOpenPositions: 10,
+          dailyLossStop: 0.05,
+        },
+        rule: PC90_RULE,
+      },
+      {
+        // The dynamic twin PC90-DYN: the same signal with the managed plan of version 3 (limit entry,
+        // protective stop, information exit at the 70th and 30th percentiles, at most 24 hours). It
+        // comes after its static twin.
+        book: 'pc90d',
+        startBalance: 1000,
+        margin: {
+          leverage: 1,
+          maintenanceMarginRate: 0.01,
+          liquidationFeeRate: 0.0125,
+        },
+        caps: {
+          maxGrossExposure: 1,
+          maxOrderNotional: 250,
+          maxOpenPositions: 10,
+          dailyLossStop: 0.05,
+        },
+        rule: PC90D_RULE,
       },
       {
         book: 'manual',

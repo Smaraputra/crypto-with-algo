@@ -49,6 +49,8 @@ describe('trader queries integration', () => {
       { book: 'manual', openPositions: 0, restingOrders: 0 },
       { book: 't80', openPositions: 0, restingOrders: 0 },
       { book: 't80d', openPositions: 0, restingOrders: 0 },
+      { book: 'pc90', openPositions: 0, restingOrders: 0 },
+      { book: 'pc90d', openPositions: 0, restingOrders: 0 },
     ]);
 
     const collections = ['traderorders', 'traderfills', 'traderpositions', 'traderaudit', 'traderstate'];
@@ -122,6 +124,8 @@ describe('trader queries integration', () => {
       { book: 'manual', openPositions: 0, restingOrders: 0 },
       { book: 't80', openPositions: 0, restingOrders: 0 },
       { book: 't80d', openPositions: 0, restingOrders: 0 },
+      { book: 'pc90', openPositions: 0, restingOrders: 0 },
+      { book: 'pc90d', openPositions: 0, restingOrders: 0 },
     ]);
   });
 
