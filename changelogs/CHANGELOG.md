@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed: the Deploy workflow reported success when the build on the server failed
+- **What happened (2026-11-19):** the deploy of the Next.js upgrade ran out of disk on the server during `npm ci` (the root disk was 100% full), the containers kept the previous image, and the workflow was green. Its ssh step returned the result of its last command, the image prune.
+- **Fix (`.github/workflows/deploy.yml`):** the remote script starts with `set -euo pipefail`, so a failed pull or build fails the job. After the build it checks that every container of the stack is running on the image its tag points at now, and fails otherwise. It prints the deployed commit and the free disk before and after.
+- **Disk guard:** the script refuses to build with less than 14 GB free on the server. The tape recorder writes nothing below 10 GB free and a cold build takes about 4 GB, so a build on a fuller disk stops the tape (it did: the tape refused rows from 02:01 to 10:36 UTC that day, with the nightly backup as the first cause).
+- **Timeout:** `command_timeout` 20 minutes (default 10), for a cold build of the six images.
+- **Checked:** the new checks were run on the server without the pull, build and prune steps: nine containers running on their current images, exit 0.
+
 ### Security: Next.js 16.4.2 to 16.4.6
 - **Why:** 16.4.5 is a security release with seven moderate advisories. `npm audit` named two for the installed 16.4.2 (GHSA-mfr8-8qww-v76h and GHSA-vc7v-qv4w-wrv8, both in `'use cache'`, which this app does not use). The release also fixes ones that can apply to a self-hosted app: response injection and disclosure when fetched responses are forwarded (GHSA-pc58-hwjq-p385), an SVG rejection bypass in image optimization (GHSA-7qx7-33qx-rqx2), and HttpOnly cookie exposure on Edge runtime routes (GHSA-f3mh-rxg3-f5g2). Whether any of them is reachable here was not analysed: the upgrade is the fix either way.
 - **What changed:** `next` and `eslint-config-next` to 16.4.6 (the current latest, published 2026-11-09). The lock file changes only the 12 Next.js packages (`next`, `eslint-config-next`, `@next/env`, `@next/eslint-plugin-next` and the `@next/swc-*` binaries). 16.4.3, 16.4.4 and 16.4.6 are bug-fix backports.
