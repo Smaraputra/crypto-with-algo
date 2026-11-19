@@ -181,7 +181,8 @@ describe('engine version 4: the rules', () => {
     for (const key of ['lookbackBars', 'minReadings', 'upperQ', 'lowerQ', 'holdBars', 'sizeFraction', 'maxEntryDelayMs', 'interval'] as const) {
       expect(PC90_RULE[key]).toBe(P1A_RULE[key]);
     }
-    expect(BOOK_RULES.map((r) => r.book)).toEqual(['control', 'p1a', 't80', 't80d', 'pc90', 'pc90d']);
+    // The rules of version 4 follow those of versions 1 to 3 (later versions add theirs after them).
+    expect(BOOK_RULES.map((r) => r.book).slice(0, 6)).toEqual(['control', 'p1a', 't80', 't80d', 'pc90', 'pc90d']);
     expect(new Set(BOOK_RULES.map((r) => r.ruleId)).size).toBe(BOOK_RULES.length);
     // The rules of versions 2 and 3 still rank the trend.
     expect([P1A_RULE.reading, T80_RULE.reading, T80D_RULE.reading]).toEqual(['trend', 'trend', 'trend']);
@@ -467,8 +468,8 @@ describe('engine version 4: the start sweep after a rollback', () => {
       closeReason: null,
     });
     setup.store.orders.push(
-      resting('ord-later-entry', 'mt90d', 'entry', 'a later version'),
-      resting('ord-later-exit', 'stfd', 'exit', 'direction turned'),
+      resting('ord-later-entry', 'xyzd', 'entry', 'a later version'),
+      resting('ord-later-exit', 'qqd', 'exit', 'direction turned'),
       resting('ord-known', 'pc90d', 'entry', 'v8 price composite')
     );
     // As the real store: an audit row of a book that is not in TRADER_BOOKS is refused.
@@ -490,10 +491,10 @@ describe('engine version 4: the start sweep after a rollback', () => {
     ]);
     const rows = setup.store.audit.filter((a) => ['order_cancelled', 'entry_lost', 'exit_lost'].includes(a.kind));
     expect(rows.map((a) => [a.kind, a.book, (a.detail as { orderId: string }).orderId, (a.detail as { book?: string }).book ?? null])).toEqual([
-      ['order_cancelled', null, 'ord-later-entry', 'mt90d'],
-      ['entry_lost', null, 'ord-later-entry', 'mt90d'],
-      ['order_cancelled', null, 'ord-later-exit', 'stfd'],
-      ['exit_lost', null, 'ord-later-exit', 'stfd'],
+      ['order_cancelled', null, 'ord-later-entry', 'xyzd'],
+      ['entry_lost', null, 'ord-later-entry', 'xyzd'],
+      ['order_cancelled', null, 'ord-later-exit', 'qqd'],
+      ['exit_lost', null, 'ord-later-exit', 'qqd'],
       ['order_cancelled', 'pc90d', 'ord-known', null],
       ['entry_lost', 'pc90d', 'ord-known', null],
     ]);

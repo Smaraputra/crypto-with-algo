@@ -1,6 +1,7 @@
 import { intervalToMs } from '@/lib/intervals';
 import type { EnterIntent } from './intents';
 import { CONTROL_RULE, type ControlRuleConfig, type EntrySkipReason, type RuleOpenPosition } from './rules';
+import { gateMedian, medianGate } from './median-gate';
 import { tailCutoffs, tailSignal } from './tail';
 import type { TraderBook } from './types';
 
@@ -62,6 +63,13 @@ export interface TailRuleConfig {
   maxEntryDelayMs: number;
   /** Absent: market orders, as the control. Present: limit orders as the plan says. */
   managed?: ManagedPlan;
+  /**
+   * A second reading that must agree before an entry (engine version 5): a long only when the gate
+   * reading of the signal bar is ABOVE its own median over the same window (the lookbackBars bars
+   * before, at least minReadings readings), a short only when it is BELOW it. It gates entries only,
+   * never an exit. Absent: no gate.
+   */
+  gate?: { reading: TailReadingKind };
 }
 
 export type BookRuleConfig = ControlRuleConfig | TailRuleConfig;
@@ -148,6 +156,40 @@ export const PC90D_RULE: TailRuleConfig = {
   managed: { restMs: 900_000, stopUnits: 2, exitShift: 0.2, maxHoldBars: 6 },
 };
 
+/**
+ * Engine version 5, the static twin of MT90: P1-A's trend tail (90th and 10th percentiles of the
+ * 1,080 bars before, above or below 0), entered only when the v8 momentum reading of the same bar is
+ * above (long) or below (short) its own median over the same window. Traded as the control.
+ * Unvalidated, run by the owner's override as a forward record paired with its dynamic twin.
+ */
+export const MT90_RULE: TailRuleConfig = {
+  kind: 'tail',
+  ruleId: 'mt90-trend-momentum-gate-perp-4h',
+  book: 'mt90',
+  interval: '4h',
+  reading: 'trend',
+  lookbackBars: 1080,
+  minReadings: 540,
+  upperQ: 0.9,
+  lowerQ: 0.1,
+  holdBars: 4,
+  sizeFraction: 0.1,
+  maxEntryDelayMs: 600_000,
+  gate: { reading: 'momentum' },
+};
+
+/**
+ * Engine version 5, the dynamic twin of MT90: the same signal and gate with the managed plan of
+ * engine version 3 unchanged. Its information exit is the trend back inside its 70th (long) or 30th
+ * (short) percentile, or crossing 0: the gate decides entries only.
+ */
+export const MT90D_RULE: TailRuleConfig = {
+  ...MT90_RULE,
+  ruleId: 'mt90d-trend-momentum-gate-managed-perp-4h',
+  book: 'mt90d',
+  managed: { restMs: 900_000, stopUnits: 2, exitShift: 0.2, maxHoldBars: 6 },
+};
+
 /** Every rule that trades a book, for looking a rule up by its id. The engine's book order is set by its own config. */
 export const BOOK_RULES: readonly BookRuleConfig[] = [
   CONTROL_RULE,
@@ -156,6 +198,8 @@ export const BOOK_RULES: readonly BookRuleConfig[] = [
   T80D_RULE,
   PC90_RULE,
   PC90D_RULE,
+  MT90_RULE,
+  MT90D_RULE,
 ];
 
 /** One coin's reading of the signal bar and its stored history. */
@@ -167,6 +211,8 @@ export interface TailRuleReading {
   reading: number | null;
   /** Stored readings of this coin. Rows outside the window are ignored. */
   history: ReadonlyArray<{ barT: number; value: number }>;
+  /** A gated rule only: the gate reading of the signal bar (null when there is none) and its stored history. */
+  gate?: { reading: number | null; history: ReadonlyArray<{ barT: number; value: number }> };
 }
 
 /** What the decision of one coin rested on, for the audit trail. */
@@ -178,6 +224,8 @@ export interface TailDetail {
   readingsUsed: number;
   fromBarT: number;
   toBarT: number;
+  /** A gated rule only: the gate reading, the median of its window and the readings it was taken over. */
+  gate?: { reading: number | null; median: number | null; readingsUsed: number };
 }
 
 export interface TailEntryDecision {
@@ -226,6 +274,24 @@ export function tailReasonText(args: {
   return `${label} on perp ${args.config.interval} bars ${args.reading.toFixed(2)} ${rel} its ${daysStr}-day ${ordinal} percentile ${args.cutoff.toFixed(2)}`;
 }
 
+/** The words a gated entry adds to its reason: ', v8 momentum 12.30 above its 180-day median 4.10'. */
+export function gateReasonText(args: {
+  config: Pick<TailRuleConfig, 'interval' | 'lookbackBars'> & { gate: { reading: TailReadingKind } };
+  side: 'long' | 'short';
+  value: number;
+  median: number;
+}): string {
+  const barMs = intervalToMs(args.config.interval);
+  const days = (args.config.lookbackBars * barMs) / 86_400_000;
+  const daysStr = Number.isInteger(days) ? `${days}` : days.toFixed(1);
+  const label = TAIL_READING_LABELS[args.config.gate.reading];
+  if (label === undefined) {
+    throw new RangeError(`no label for the gate reading '${String(args.config.gate.reading)}'`);
+  }
+  const rel = args.side === 'long' ? 'above' : 'below';
+  return `, ${label} ${args.value.toFixed(2)} ${rel} its ${daysStr}-day median ${args.median.toFixed(2)}`;
+}
+
 /** Entries of a tail rule for the bar that opened at barT, evaluated at now. */
 export function tailEntries(args: {
   config: TailRuleConfig;
@@ -256,6 +322,11 @@ export function tailEntries(args: {
   if (!(TAIL_READING_KINDS as readonly string[]).includes(config.reading)) {
     throw new RangeError(
       `config reading must be one of ${TAIL_READING_KINDS.join(', ')} (got '${config.reading}')`
+    );
+  }
+  if (config.gate !== undefined && !(TAIL_READING_KINDS as readonly string[]).includes(config.gate?.reading)) {
+    throw new RangeError(
+      `config gate reading must be one of ${TAIL_READING_KINDS.join(', ')} (got '${String(config.gate?.reading)}')`
     );
   }
   if (
@@ -331,6 +402,20 @@ export function tailEntries(args: {
     const isFiniteReading =
       row.reading !== null && Number.isFinite(row.reading);
 
+    const gateParams = {
+      barT: args.barT,
+      barMs,
+      lookbackBars: config.lookbackBars,
+      minReadings: config.minReadings,
+    };
+    const gateValue =
+      row.gate !== undefined && row.gate.reading !== null && Number.isFinite(row.gate.reading) ? row.gate.reading : null;
+    let gateDetail: TailDetail['gate'];
+    if (config.gate !== undefined) {
+      const gm = gateMedian(row.gate?.history ?? [], gateParams);
+      gateDetail = { reading: gateValue, median: gm.median, readingsUsed: gm.readingsUsed };
+    }
+
     detail.push({
       symbol: row.symbol,
       reading: isFiniteReading ? (row.reading as number) : null,
@@ -339,6 +424,7 @@ export function tailEntries(args: {
       readingsUsed: c.used,
       fromBarT: c.fromBarT,
       toBarT: c.toBarT,
+      ...(gateDetail !== undefined ? { gate: gateDetail } : {}),
     });
 
     if (!isFiniteReading) {
@@ -378,6 +464,26 @@ export function tailEntries(args: {
     }
 
     const s = tailSignal(row.reading, c);
+    // A gated rule enters only when its gate agrees with the side of the signal.
+    let gateText = '';
+    if (s !== 0 && config.gate !== undefined) {
+      const side = s === 1 ? 'long' : 'short';
+      const g = medianGate({ value: gateValue, history: row.gate?.history ?? [], side, params: gateParams });
+      if (!g.open) {
+        skips.push({
+          symbol: row.symbol,
+          reason: g.why === 'gate_closed' ? 'gate_closed' : 'gate_missing',
+          score: row.reading,
+        });
+        continue;
+      }
+      gateText = gateReasonText({
+        config: { ...config, gate: config.gate },
+        side,
+        value: g.value as number,
+        median: g.median as number,
+      });
+    }
     if (s === 1) {
       intents.push({
         kind: 'enter',
@@ -388,12 +494,13 @@ export function tailEntries(args: {
         signalBarT: args.barT,
         score: row.reading as number,
         timeStopAt: barClose + config.holdBars * barMs,
-        reason: tailReasonText({
-          config,
-          side: 'long',
-          reading: row.reading as number,
-          cutoff: c.upper!,
-        }),
+        reason:
+          tailReasonText({
+            config,
+            side: 'long',
+            reading: row.reading as number,
+            cutoff: c.upper!,
+          }) + gateText,
       });
     } else if (s === -1) {
       intents.push({
@@ -405,12 +512,13 @@ export function tailEntries(args: {
         signalBarT: args.barT,
         score: row.reading as number,
         timeStopAt: barClose + config.holdBars * barMs,
-        reason: tailReasonText({
-          config,
-          side: 'short',
-          reading: row.reading as number,
-          cutoff: c.lower!,
-        }),
+        reason:
+          tailReasonText({
+            config,
+            side: 'short',
+            reading: row.reading as number,
+            cutoff: c.lower!,
+          }) + gateText,
       });
     } else {
       skips.push({

@@ -15,7 +15,7 @@ import { scorePerpBars } from '@/lib/trader/perp-score';
 import { explainOrder, getPerformance, getStatus } from '@/lib/trader/queries';
 import { listReadingWindow } from '@/lib/trader/readings-store';
 import { CONTROL_RULE, controlEntries, type RuleScore } from '@/lib/trader/rules';
-import { BOOK_RULES, P1A_RULE, tailEntries, type TailDetail, type TailRuleConfig } from '@/lib/trader/rules-tail';
+import { BOOK_RULES, P1A_RULE, tailEntries, type TailDetail, type TailReadingKind, type TailRuleConfig } from '@/lib/trader/rules-tail';
 import { readingOf } from '@/lib/trader/reading-kinds';
 import { SCORER_CONFIG_VERSION } from '@/lib/signals/config-version';
 import {
@@ -353,8 +353,8 @@ export async function runTraderCommand(
           ? outcome
           : null;
       const windows = new Map<string, { history: Array<{ barT: number; value: number }>; error: string | null }>();
-      const windowOf = async (rule: TailRuleConfig) => {
-        const key = `${rule.reading}|${rule.lookbackBars}`;
+      const windowOf = async (rule: TailRuleConfig, kind: TailReadingKind) => {
+        const key = `${kind}|${rule.lookbackBars}`;
         let read = windows.get(key);
         if (read === undefined) {
           try {
@@ -362,7 +362,7 @@ export async function runTraderCommand(
               history: await listReadingWindow({
                 symbol: command.symbol,
                 interval: rule.interval,
-                kind: rule.reading,
+                kind,
                 scorerVersion: SCORER_CONFIG_VERSION,
                 fromBarT: barT - rule.lookbackBars * barMs,
                 toBarT: barT - barMs,
@@ -376,17 +376,14 @@ export async function runTraderCommand(
         }
         return read;
       };
+      const valueOf = (kind: TailReadingKind): number | null =>
+        dryRow === null ? null : kind === 'trend' ? trendOfComponents(dryRow.components) : readingOf(kind, dryRow);
       const dryTail = async (rule: TailRuleConfig) => {
-        let value =
-          dryRow === null
-            ? null
-            : rule.reading === 'trend'
-              ? trendOfComponents(dryRow.components)
-              : readingOf(rule.reading, dryRow);
+        let value = valueOf(rule.reading);
         let history: Array<{ barT: number; value: number }> = [];
         let windowError: string | null = null;
         if (value !== null) {
-          const read = await windowOf(rule);
+          const read = await windowOf(rule, rule.reading);
           if (read.error !== null) {
             value = null;
             windowError = read.error;
@@ -394,15 +391,37 @@ export async function runTraderCommand(
             history = read.history;
           }
         }
+        // A gated rule: the gate reading and its window, read as the engine reads them.
+        let gate: { reading: number | null; history: Array<{ barT: number; value: number }> } | undefined;
+        let gateWindowError: string | null = null;
+        if (rule.gate !== undefined) {
+          let gateValue = valueOf(rule.gate.reading);
+          let gateHistory: Array<{ barT: number; value: number }> = [];
+          if (value !== null && gateValue !== null) {
+            const read = await windowOf(rule, rule.gate.reading);
+            if (read.error !== null) {
+              gateValue = null;
+              gateWindowError = read.error;
+            } else {
+              gateHistory = read.history;
+            }
+          }
+          gate = { reading: gateValue, history: gateHistory };
+        }
         const dryDecision = tailEntries({
           config: rule,
           barT,
           now: barT + barMs,
-          readings: [{ symbol: command.symbol, barT, reading: value, history }],
+          readings: [{ symbol: command.symbol, barT, reading: value, history, ...(gate !== undefined ? { gate } : {}) }],
           open: [],
           pendingEntrySymbols: [],
         });
-        return { value, windowError, decision: dryDecision };
+        return {
+          value,
+          windowError,
+          gate: rule.gate !== undefined ? { reading: rule.gate.reading, value: gate?.reading ?? null, windowError: gateWindowError } : null,
+          decision: dryDecision,
+        };
       };
       const p1a = await dryTail(P1A_RULE);
       const reading = p1a.value;
@@ -423,6 +442,7 @@ export async function runTraderCommand(
           reading: r.reading,
           value: dry.value,
           windowError: dry.windowError,
+          ...(dry.gate !== null ? { gate: dry.gate } : {}),
           decision: dry.decision,
         });
       }

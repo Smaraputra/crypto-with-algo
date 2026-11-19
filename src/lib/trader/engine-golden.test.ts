@@ -30,7 +30,7 @@ import { TraderEngine, type EngineBookConfig, type EngineConfig, type EngineDeps
 import type { FundingRow } from './funding';
 import type { PerpScoreOutcome } from './perp-score';
 import { CONTROL_RULE } from './rules';
-import { P1A_RULE, PC90_RULE, PC90D_RULE, T80_RULE, T80D_RULE } from './rules-tail';
+import { MT90_RULE, MT90D_RULE, P1A_RULE, PC90_RULE, PC90D_RULE, T80_RULE, T80D_RULE } from './rules-tail';
 import type { StopUnitsResult } from './stop-units';
 import type { TraderBook } from './types';
 
@@ -344,6 +344,49 @@ describe('engine golden record (market path, books control, p1a, manual)', () =>
         expect(detail.tail.reading).toBe('price4');
         expect(detail.skips.every((k) => k.reason === 'no_score' || k.reason === 'late')).toBe(true);
       }
+      expect(run.setup.store.orders.filter((o) => o.book === book)).toEqual([]);
+    }
+    const comparable = (snap: Record<string, unknown>) => {
+      const rest = Object.fromEntries(
+        Object.entries(snap).filter(([key]) => !['logs', 'reports', 'fetchFundingCalls'].includes(key))
+      ) as Record<string, unknown>;
+      return {
+        ...rest,
+        audit: (rest.audit as Array<{ kind: string }>).filter((a) => a.kind !== 'engine_start'),
+        fills: (rest.fills as Array<{ fillId: string; orderId: string }>).map((f) => ({ ...f, fillId: `${f.orderId}:${f.fillId.split(':').pop()}` })),
+      };
+    };
+    const recorded = JSON.parse(fs.readFileSync(FIXTURE, 'utf8'));
+    expect(comparable(snapshotOf(run))).toEqual(comparable(recorded));
+  });
+
+  it('the rows of control, p1a and manual are unchanged with the books of versions 3 to 5 configured, and the MT90 books decide every bar without trading (no stored momentum history to take a median of)', async () => {
+    const base = makeTestSetup().config.books[0];
+    const extra: EngineBookConfig[] = [
+      { ...base, book: 't80', rule: T80_RULE },
+      { ...base, book: 't80d', rule: T80D_RULE },
+      { ...base, book: 'pc90', rule: PC90_RULE },
+      { ...base, book: 'pc90d', rule: PC90D_RULE },
+      { ...base, book: 'mt90', rule: MT90_RULE },
+      { ...base, book: 'mt90d', rule: MT90D_RULE },
+    ];
+    const units: StopUnitsResult = {
+      units: new Map(SYMBOLS.map((symbol) => [symbol, { pct: 0.02, medianTrueRangePct: 0.01, ranges: 1000, flooredOrCapped: false }])),
+      missing: [],
+    };
+    const run = await runGolden(goldenConfig(extra), { stopUnits: async () => units });
+    expect(run.setup.store.orders.some((o) => o.book === 't80d')).toBe(true);
+    for (const book of ['mt90', 'mt90d'] as const) {
+      const rows = run.setup.store.audit.filter((a) => a.kind === 'evaluate' && a.book === book);
+      expect(rows.length).toBeGreaterThanOrEqual(4);
+      for (const row of rows) {
+        const detail = row.detail as { tail: { reading: string; gate: string }; skips: Array<{ reason: string }> };
+        expect(detail.tail.reading).toBe('trend');
+        expect(detail.tail.gate).toBe('momentum');
+        expect(detail.skips.every((k) => ['gate_missing', 'inside_cutoffs', 'late', 'no_score'].includes(k.reason))).toBe(true);
+      }
+      // The trend did signal on these bars: the gate is what kept the books out.
+      expect(rows.some((r) => (r.detail as { skips: Array<{ reason: string }> }).skips.some((k) => k.reason === 'gate_missing'))).toBe(true);
       expect(run.setup.store.orders.filter((o) => o.book === book)).toEqual([]);
     }
     const comparable = (snap: Record<string, unknown>) => {
