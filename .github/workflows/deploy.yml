@@ -15,8 +15,44 @@ jobs:
           host: ${{ secrets.SSH_HOST }}
           username: ${{ secrets.SSH_USER }}
           key: ${{ secrets.SSH_PRIVATE_KEY }}
+          # A cold build (a lock file change rebuilds the dependency layer of six images) takes
+          # longer than the default 10 minutes allow on a busy server.
+          command_timeout: 20m
           script: |
+            # Stop at the first failing command, so a failed pull or build fails this job. Without
+            # it the job's result was the result of its last command, the image prune, and on
+            # 2026-11-19 a build that ran out of disk was reported as a successful deploy.
+            set -euo pipefail
             cd /opt/sites/crypto
             git pull origin main
+            echo "deploying $(git rev-parse --short HEAD)"
+
+            # The tape recorder writes nothing while the server has less than 10 GB free, and a
+            # cold build takes about 4 GB. Refuse to build when the two cannot both fit.
+            free_gb=$(df --output=avail -BG / | tail -1 | tr -dc '0-9')
+            echo "free disk before the build: ${free_gb} GB"
+            if [ "$free_gb" -lt 14 ]; then
+              echo "less than 14 GB free on the server: not building. Free space, then run this workflow again."
+              exit 1
+            fi
+
             docker compose -f docker-compose.server.yml up -d --build
             docker image prune -f
+
+            # Every container of the stack must be running, and on the image its tag points at now
+            # (a build that succeeded but did not replace a container is not a deploy).
+            bad=0
+            for c in $(docker compose -f docker-compose.server.yml ps -aq); do
+              name=$(docker inspect -f '{{.Name}}' "$c")
+              state=$(docker inspect -f '{{.State.Status}}' "$c")
+              image=$(docker inspect -f '{{.Config.Image}}' "$c")
+              want=$(docker image inspect -f '{{.Id}}' "$image")
+              have=$(docker inspect -f '{{.Image}}' "$c")
+              echo "$name $state $image"
+              if [ "$state" != "running" ] || [ "$want" != "$have" ]; then
+                echo "NOT DEPLOYED: $name is $state on image ${have#sha256:} (its tag points at ${want#sha256:})"
+                bad=1
+              fi
+            done
+            echo "free disk after the build: $(df --output=avail -BG / | tail -1 | tr -dc '0-9') GB"
+            exit "$bad"
