@@ -1365,7 +1365,8 @@ export class TraderEngine {
                 let gate: TailRuleReading['gate'];
                 if (gateKind !== null) {
                   let gateValue = readingOfKind(gateKind, o.symbol);
-                  let gateHistory: Array<{ barT: number; value: number }> = [];
+                  // Null: the gate window was not read (the audit row then says windowRead false).
+                  let gateHistory: Array<{ barT: number; value: number }> | null = null;
                   if (historyTrusted && reading !== null && gateValue !== null) {
                     const read = await readWindow(o.symbol, gateKind, fromBarT, { gate: gateKind });
                     if (read.ok) {

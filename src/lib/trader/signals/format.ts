@@ -418,7 +418,7 @@ export function formatLegendMessage(rules: readonly SignalRule[] = SIGNAL_RULES)
       .join(', ');
     const exits =
       withExit.length > 0
-        ? ` ${dynamic.length === 1 ? 'It exits' : 'Each exits'} at a 4h close where its reading is back inside its exit percentile (${percentiles}) or has crossed 0, within 24 hours, by a limit at the touch that goes to market after 15 minutes.`
+        ? ` ${dynamic.length === 1 ? 'It exits' : 'Each exits'} at a 4h close where the reading it ranks is back inside its exit percentile (${percentiles}) or has crossed 0, within 24 hours, by a limit at the touch that goes to market after 15 minutes.`
         : '';
     lines.push(
       `${listOf(dynamic.map((r) => r.tag))} in detail: a post-only limit entry at the bar's close or the touch, whichever is the better price, then market when the limit is rejected or has not filled in 15 minutes. The real stop is 2u from the fill (at least 0.5%, at most 25%) and closes at market.${exits}`

@@ -211,8 +211,12 @@ export interface TailRuleReading {
   reading: number | null;
   /** Stored readings of this coin. Rows outside the window are ignored. */
   history: ReadonlyArray<{ barT: number; value: number }>;
-  /** A gated rule only: the gate reading of the signal bar (null when there is none) and its stored history. */
-  gate?: { reading: number | null; history: ReadonlyArray<{ barT: number; value: number }> };
+  /**
+   * A gated rule only: the gate reading of the signal bar (null when there is none) and its stored
+   * history. A null history: the gate window was not read (no trend reading to judge, no gate
+   * reading, or the read failed).
+   */
+  gate?: { reading: number | null; history: ReadonlyArray<{ barT: number; value: number }> | null };
 }
 
 /** What the decision of one coin rested on, for the audit trail. */
@@ -224,8 +228,12 @@ export interface TailDetail {
   readingsUsed: number;
   fromBarT: number;
   toBarT: number;
-  /** A gated rule only: the gate reading, the median of its window and the readings it was taken over. */
-  gate?: { reading: number | null; median: number | null; readingsUsed: number };
+  /**
+   * A gated rule only: the gate reading, the median of its window and the readings it was taken over.
+   * `windowRead: false` when the gate window was not read, so that "no median" is not taken for an
+   * empty history.
+   */
+  gate?: { reading: number | null; median: number | null; readingsUsed: number; windowRead?: false };
 }
 
 export interface TailEntryDecision {
@@ -410,10 +418,16 @@ export function tailEntries(args: {
     };
     const gateValue =
       row.gate !== undefined && row.gate.reading !== null && Number.isFinite(row.gate.reading) ? row.gate.reading : null;
+    const gateHistory = row.gate?.history ?? null;
     let gateDetail: TailDetail['gate'];
     if (config.gate !== undefined) {
-      const gm = gateMedian(row.gate?.history ?? [], gateParams);
-      gateDetail = { reading: gateValue, median: gm.median, readingsUsed: gm.readingsUsed };
+      const gm = gateMedian(gateHistory ?? [], gateParams);
+      gateDetail = {
+        reading: gateValue,
+        median: gm.median,
+        readingsUsed: gm.readingsUsed,
+        ...(gateHistory === null ? { windowRead: false as const } : {}),
+      };
     }
 
     detail.push({
@@ -468,7 +482,7 @@ export function tailEntries(args: {
     let gateText = '';
     if (s !== 0 && config.gate !== undefined) {
       const side = s === 1 ? 'long' : 'short';
-      const g = medianGate({ value: gateValue, history: row.gate?.history ?? [], side, params: gateParams });
+      const g = medianGate({ value: gateValue, history: gateHistory ?? [], side, params: gateParams });
       if (!g.open) {
         skips.push({
           symbol: row.symbol,

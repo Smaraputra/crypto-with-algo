@@ -392,11 +392,11 @@ export async function runTraderCommand(
           }
         }
         // A gated rule: the gate reading and its window, read as the engine reads them.
-        let gate: { reading: number | null; history: Array<{ barT: number; value: number }> } | undefined;
+        let gate: { reading: number | null; history: Array<{ barT: number; value: number }> | null } | undefined;
         let gateWindowError: string | null = null;
         if (rule.gate !== undefined) {
           let gateValue = valueOf(rule.gate.reading);
-          let gateHistory: Array<{ barT: number; value: number }> = [];
+          let gateHistory: Array<{ barT: number; value: number }> | null = null;
           if (value !== null && gateValue !== null) {
             const read = await windowOf(rule, rule.gate.reading);
             if (read.error !== null) {

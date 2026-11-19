@@ -125,7 +125,7 @@ type EvaluateDetail = {
     gate?: string;
     windowReadFailed: string[];
     gateWindowReadFailed?: string[];
-    coins: Array<{ symbol: string; reading: number | null; gate?: { reading: number | null; median: number | null; readingsUsed: number } }>;
+    coins: Array<{ symbol: string; reading: number | null; gate?: { reading: number | null; median: number | null; readingsUsed: number; windowRead?: false } }>;
     exits?: Array<{ positionId: string; decision: string; why: string; reading: number | null }>;
   };
 };
@@ -341,9 +341,10 @@ describe('engine version 5: the static MT90 book', () => {
     ]);
     expect(row.tail.windowReadFailed).toEqual([]);
     expect(row.tail.gateWindowReadFailed).toEqual(['ETHUSDT']);
+    // The first two gate windows were not read (no gate reading, a failed read): the row says so.
     expect(row.tail.coins.map((c) => c.gate)).toEqual([
-      { reading: null, median: null, readingsUsed: 0 },
-      { reading: null, median: null, readingsUsed: 0 },
+      { reading: null, median: null, readingsUsed: 0, windowRead: false },
+      { reading: null, median: null, readingsUsed: 0, windowRead: false },
       { reading: 19, median: 19, readingsUsed: 20 },
     ]);
     // No momentum window is read for a coin without a momentum reading.
@@ -404,9 +405,63 @@ describe('engine version 5: what is read', () => {
     } as PerpScoreOutcome;
     await runBar(setup, engine, T - BAR, [momentumOnly, scored(T - BAR, 'ETHUSDT', 8, 25), scored(T - BAR, 'SOLUSDT', 0, 5)]);
     expect(evaluateRows(setup, 'mt90')[0].skips[0]).toEqual({ symbol: 'BTCUSDT', reason: 'no_score', score: null });
+    // The gate reading is there, its window was not read: the row does not pass that off as an empty history.
+    expect(evaluateRows(setup, 'mt90')[0].tail.coins[0].gate).toEqual({ reading: 25, median: null, readingsUsed: 0, windowRead: false });
+    expect(evaluateRows(setup, 'mt90')[0].tail.coins[1].gate).toEqual({ reading: 25, median: 19, readingsUsed: 20 });
     expect(windowReads(setup).filter((r) => r.startsWith('BTCUSDT'))).toEqual([]);
     expect(windowReads(setup).sort()).toEqual(['ETHUSDT momentum', 'ETHUSDT trend', 'SOLUSDT momentum', 'SOLUSDT trend']);
     expect(positionsOf(setup, 'mt90')).toEqual(['ETHUSDT long']);
+  });
+});
+
+describe('engine version 5: shared and trusted reads', () => {
+  it('15. the two MT90 books share one momentum window per coin, a failed one too: one read, one log line, and both books list the coin', async () => {
+    const setup = setupBooks([MT, MTD]);
+    const list = setup.store.listReadingWindow.bind(setup.store);
+    // Every read the engine asks for, the failing one too.
+    const asked: string[] = [];
+    setup.store.listReadingWindow = async (q) => {
+      asked.push(`${q.symbol} ${q.kind}`);
+      if (q.symbol === 'ETHUSDT' && q.kind === 'momentum') {
+        throw new Error('momentum window down');
+      }
+      return list(q);
+    };
+    const engine = new TraderEngine(setup.config, setup.deps);
+    await engine.start(T);
+    await runBar(setup, engine, T - BAR, [scored(T - BAR, 'BTCUSDT', 8, 25), scored(T - BAR, 'ETHUSDT', 8, 25), scored(T - BAR, 'SOLUSDT', -9, 5)]);
+    expect([...asked].sort()).toEqual([
+      'BTCUSDT momentum',
+      'BTCUSDT trend',
+      'ETHUSDT momentum',
+      'ETHUSDT trend',
+      'SOLUSDT momentum',
+      'SOLUSDT trend',
+    ]);
+    expect(setup.logs.filter((l) => l.data.event === 'listReadingWindow_failed')).toHaveLength(1);
+    for (const book of ['mt90', 'mt90d']) {
+      const [row] = evaluateRows(setup, book);
+      expect(row.tail.gateWindowReadFailed).toEqual(['ETHUSDT']);
+      expect(row.skips).toContainEqual({ symbol: 'ETHUSDT', reason: 'gate_missing', score: 8 });
+    }
+    expect(positionsOf(setup, 'mt90')).toEqual(['BTCUSDT long', 'SOLUSDT short']);
+  });
+
+  it('16. without the readings index (appendReadings false) no window is read, of the trend or of the gate, and the MT90 book enters nothing', async () => {
+    const setup = setupBooks([MT]);
+    setup.config = { ...setup.config, appendReadings: false };
+    const engine = new TraderEngine(setup.config, setup.deps);
+    await engine.start(T);
+    await runBar(setup, engine, T - BAR, [scored(T - BAR, 'BTCUSDT', 8, 25), scored(T - BAR, 'ETHUSDT', 8, 25), scored(T - BAR, 'SOLUSDT', -9, 5)]);
+    expect(windowReads(setup)).toEqual([]);
+    expect(positionsOf(setup, 'mt90')).toEqual([]);
+    const [row] = evaluateRows(setup, 'mt90');
+    expect(row.skips.map((k) => k.reason)).toEqual(['short_history', 'short_history', 'short_history']);
+    expect(row.tail.coins.map((c) => c.gate)).toEqual([
+      { reading: 25, median: null, readingsUsed: 0, windowRead: false },
+      { reading: 25, median: null, readingsUsed: 0, windowRead: false },
+      { reading: 5, median: null, readingsUsed: 0, windowRead: false },
+    ]);
   });
 });
 
