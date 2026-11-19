@@ -164,7 +164,7 @@ describe('engine version 5: the rules', () => {
     expect(MT90D_RULE.managed).toEqual(T80D_RULE.managed);
     // Without its gate, its book and its id, MT90 is P1-A.
     expect({ ...MT90_RULE, gate: undefined, ruleId: P1A_RULE.ruleId, book: P1A_RULE.book }).toEqual(P1A_RULE);
-    expect(BOOK_RULES.map((r) => r.book)).toEqual(['control', 'p1a', 't80', 't80d', 'pc90', 'pc90d', 'mt90', 'mt90d']);
+    expect(BOOK_RULES.slice(0, 8).map((r) => r.book)).toEqual(['control', 'p1a', 't80', 't80d', 'pc90', 'pc90d', 'mt90', 'mt90d']);
     expect(new Set(BOOK_RULES.map((r) => r.ruleId)).size).toBe(BOOK_RULES.length);
     // No earlier rule carries a gate.
     expect(BOOK_RULES.filter((r) => r.kind === 'tail' && r.gate !== undefined).map((r) => r.book)).toEqual(['mt90', 'mt90d']);

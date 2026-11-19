@@ -1,11 +1,13 @@
 import type {
+  SignalDirectionExitWords,
+  SignalExitWords,
   SignalLevelKey,
   SignalRule,
   SignalSide,
   SignalTouches,
   TraderSignalRecord,
 } from './types';
-import { SIGNAL_RULES } from './types';
+import { SIGNAL_RULES, isDirectionExit } from './types';
 import { formatSignalPrice } from './levels';
 import { pairLabel } from './plan';
 import type { SignalRecord } from './record';
@@ -106,8 +108,9 @@ function exitLine(
     // A managed rule without an information exit leaves at its time limit (or its stop).
     return timeStopAt !== null ? `Exit: by ${formatUtc(timeStopAt)} at the latest` : 'Exit: time limit not set';
   }
-  const trigger =
-    side === 'long'
+  const trigger = isDirectionExit(exit)
+    ? `at a 4h close when ${exit.direction} turns ${side === 'long' ? 'down' : 'up'}`
+    : side === 'long'
       ? `at a 4h close when the ${exit.reading} falls below its ${ordinal(exit.upperPct)} percentile or to 0`
       : `at a 4h close when the ${exit.reading} rises above its ${ordinal(exit.lowerPct)} percentile or to 0`;
   const limit =
@@ -408,7 +411,8 @@ export function formatLegendMessage(rules: readonly SignalRule[] = SIGNAL_RULES)
   ];
   const dynamic = rules.filter((r) => r.managed);
   if (dynamic.length > 0) {
-    const withExit = dynamic.filter((r): r is SignalRule & { exit: NonNullable<SignalRule['exit']> } => r.exit !== null);
+    const withExit = dynamic.filter((r): r is SignalRule & { exit: SignalExitWords } => r.exit !== null && !isDirectionExit(r.exit));
+    const withTurn = dynamic.filter((r): r is SignalRule & { exit: SignalDirectionExitWords } => r.exit !== null && isDirectionExit(r.exit));
     const percentiles = withExit
       .map((r, i) =>
         i === 0
@@ -416,10 +420,20 @@ export function formatLegendMessage(rules: readonly SignalRule[] = SIGNAL_RULES)
           : `${r.tag} the ${ordinal(r.exit.upperPct)} and the ${ordinal(r.exit.lowerPct)}`
       )
       .join(', ');
-    const exits =
-      withExit.length > 0
-        ? ` ${dynamic.length === 1 ? 'It exits' : 'Each exits'} at a 4h close where the reading it ranks is back inside its exit percentile (${percentiles}) or has crossed 0, within 24 hours, by a limit at the touch that goes to market after 15 minutes.`
-        : '';
+    // 'It exits' or 'Each exits' while every dynamic rule leaves the same way. Beside a rule that
+    // leaves another way, the rules of each way are named.
+    const all = dynamic.length === 1 ? 'It exits' : 'Each exits';
+    const subjectOf = (group: readonly SignalRule[], others: number): string =>
+      others === 0 ? all : group.length === 1 ? `${group[0].tag} exits` : `${listOf(group.map((r) => r.tag))} each exit`;
+    const order = 'within 24 hours, by a limit at the touch that goes to market after 15 minutes';
+    let exits = '';
+    if (withExit.length > 0) {
+      exits += ` ${subjectOf(withExit, withTurn.length)} at a 4h close where the reading it ranks is back inside its exit percentile (${percentiles}) or has crossed 0, ${order}.`;
+    }
+    if (withTurn.length > 0) {
+      const names = listOf([...new Set(withTurn.map((r) => r.exit.direction))]);
+      exits += ` ${subjectOf(withTurn, withExit.length)} at a 4h close where ${names} has turned against the position, ${withExit.length > 0 ? 'with the same time limit and the same limit order' : order}.`;
+    }
     lines.push(
       `${listOf(dynamic.map((r) => r.tag))} in detail: a post-only limit entry at the bar's close or the touch, whichever is the better price, then market when the limit is rejected or has not filled in 15 minutes. The real stop is 2u from the fill (at least 0.5%, at most 25%) and closes at market.${exits}`
     );

@@ -1,7 +1,8 @@
 // @vitest-environment node
 
 import { describe, expect, it } from 'vitest';
-import { exitCategory, orderKind, PAIR_MIN_N, pairReport } from './pairs';
+import { exitCategory, orderKind, PAIR_MIN_N, PAIR_SIGNALS, pairReport } from './pairs';
+import { DIRECTION_EXIT_PREFIX, directionExits } from './rules-flip';
 import type { TraderAuditRecord, TraderOrderRecord, TraderPositionRecord } from './types';
 
 function makeOrder(overrides: Partial<TraderOrderRecord> = {}): TraderOrderRecord {
@@ -82,6 +83,24 @@ describe('engine version 3 task 53 pairs report', () => {
     expect(exitCategory('reading fell back to baseline')).toBe('information');
     expect(exitCategory('reading crossed zero')).toBe('information');
     expect(exitCategory('reading crossed zero downwards')).toBe('information');
+    // The direction exit of a flip rule (engine version 6) is an information exit, in the engine's own words.
+    expect(DIRECTION_EXIT_PREFIX).toBe('direction turned');
+    expect(exitCategory('direction turned: SuperTrend down')).toBe('information');
+    expect(exitCategory('direction turned: SuperTrend up')).toBe('information');
+    for (const side of ['long', 'short'] as const) {
+      const turned = directionExits({
+        readings: [{ symbol: 'BTCUSDT', direction: side === 'long' ? -1 : 1 }],
+        open: [{ positionId: 'p', symbol: 'BTCUSDT', side, exitPending: false }],
+      });
+      expect(exitCategory(turned.exits[0].reason)).toBe('information');
+    }
+    expect(exitCategory('the direction turned')).toBe('other');
+    expect(PAIR_SIGNALS).toEqual({
+      t80: { staticBook: 't80', dynamicBook: 't80d' },
+      pc90: { staticBook: 'pc90', dynamicBook: 'pc90d' },
+      mt90: { staticBook: 'mt90', dynamicBook: 'mt90d' },
+      stf: { staticBook: 'stf', dynamicBook: 'stfd' },
+    });
     expect(exitCategory('liquidated')).toBe('liquidation');
     expect(exitCategory('operator flatten')).toBe('flatten');
     expect(exitCategory(null)).toBe('other');

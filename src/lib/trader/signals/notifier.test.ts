@@ -50,6 +50,7 @@ const P1A = SIGNAL_RULES[1];
 const T80D = SIGNAL_RULES[2];
 const PC90D = SIGNAL_RULES[3];
 const MT90D = SIGNAL_RULES[4];
+const STFD = SIGNAL_RULES[5];
 
 class FakeNotifierStore implements NotifierStore {
   calls: Array<{ method: string; args?: unknown }> = [];
@@ -3226,9 +3227,9 @@ describe('SignalNotifier', () => {
     ).toEqual([{ book: 'p1a' }, { book: 'control' }]);
   });
 
-  it('69. The legend of the five rules: a channel that already has an older legend gets the new one, pinned, and a channel whose legend is not known to be older gets none.', async () => {
-    expect(LEGEND_KEY).toBe('legend:v6');
-    expect(OLDER_LEGEND_KEYS).toEqual(['legend:v1', 'legend:v2', 'legend:v3', 'legend:v4', 'legend:v5']);
+  it('69. The legend of the six rules: a channel that already has an older legend gets the new one, pinned, and a channel whose legend is not known to be older gets none.', async () => {
+    expect(LEGEND_KEY).toBe('legend:v7');
+    expect(OLDER_LEGEND_KEYS).toEqual(['legend:v1', 'legend:v2', 'legend:v3', 'legend:v4', 'legend:v5', 'legend:v6']);
 
     // An older legend was sent and its id is stored.
     const h = createTestHarness();
@@ -3621,19 +3622,21 @@ describe('SignalNotifier', () => {
     expect(controlPost.text).toContain('TP and SL touched in the same minute, order unknown.');
   });
 
-  it('74. A channel that has legend:v5 gets legend:v6 once, pinned. A legend:v5 still waiting in the outbox is skipped, never sent.', async () => {
-    expect(LEGEND_KEY).toBe('legend:v6');
+  it('74. A channel that has legend:v6 gets legend:v7 once, pinned. A legend:v6 still waiting in the outbox is skipped, never sent.', async () => {
+    expect(LEGEND_KEY).toBe('legend:v7');
     const h = createTestHarness();
     h.store.state.sinceT = T;
     h.store.state.legendMessageId = 66;
-    h.store.posts.set('legend:v5', postRow({ postKey: 'legend:v5', positionId: null, kind: 'legend', status: 'sent', messageId: 66, sentAt: T }));
+    h.store.posts.set('legend:v6', postRow({ postKey: 'legend:v6', positionId: null, kind: 'legend', status: 'sent', messageId: 66, sentAt: T }));
     const sender = h.deps.sender as FakeSender;
     await h.notifier.tick(T + 10_000);
-    const legend = h.store.posts.get('legend:v6')!;
+    const legend = h.store.posts.get('legend:v7')!;
     expect(legend.status).toBe('sent');
     expect(legend.text).toContain('T80-DYN:');
     expect(legend.text).toContain('PC90-DYN:');
     expect(legend.text).toContain('MT90-DYN:');
+    expect(legend.text).toContain('STF-DYN:');
+    expect(legend.text).toContain('STF-DYN exits at a 4h close where SuperTrend has turned against the position');
     expect(legend.text).toBe(formatLegendMessage());
     expect(sender.sendCalls.map((c) => c.text)).toEqual([legend.text]);
     expect(sender.pinCalls.map((c) => c.messageId)).toEqual([legend.messageId]);
@@ -3641,19 +3644,19 @@ describe('SignalNotifier', () => {
     await h.notifier.tick(T + 20_000);
     await h.notifier.tick(T + 30_000);
     expect(sender.sendCalls.length).toBe(1);
-    expect(h.store.posts.get('legend:v5')!.status).toBe('sent');
+    expect(h.store.posts.get('legend:v6')!.status).toBe('sent');
 
     const waiting = createTestHarness();
     waiting.store.state.sinceT = T;
     waiting.store.state.legendMessageId = null;
     waiting.store.posts.set(
-      'legend:v5',
-      postRow({ postKey: 'legend:v5', positionId: null, kind: 'legend', text: 'the v5 legend', status: 'pending' })
+      'legend:v6',
+      postRow({ postKey: 'legend:v6', positionId: null, kind: 'legend', text: 'the v6 legend', status: 'pending' })
     );
     await waiting.notifier.tick(T + 10_000);
     await waiting.notifier.tick(T + 20_000);
-    expect(waiting.store.posts.get('legend:v5')!.status).toBe('skipped_old');
-    expect((waiting.deps.sender as FakeSender).sendCalls.map((c) => c.text)).toEqual([waiting.store.posts.get('legend:v6')!.text]);
+    expect(waiting.store.posts.get('legend:v6')!.status).toBe('skipped_old');
+    expect((waiting.deps.sender as FakeSender).sendCalls.map((c) => c.text)).toEqual([waiting.store.posts.get('legend:v7')!.text]);
   });
 
   it('75. A t80d position that was entered before the notifier first ran, or that is older than the look-back, gets no row and no post. One first seen more than an hour after its entry is tracked but not posted.', async () => {
@@ -3828,6 +3831,51 @@ describe('SignalNotifier', () => {
     expect(post.text).toContain(`- ${MT_REASON}`);
     expect(lines.find((l) => l.startsWith('Exit'))).toMatch(/^Exit: at a 4h close when the trend reading falls below its 70th percentile or to 0, by /);
     expect(h.store.posts.has('pos-mt90d:demo_entry')).toBe(false);
+  });
+
+  it('79. An stfd position posts as STF-DYN: a managed row with its real stop, the description of the flip rule, reasons asked with the focus trend and the engine reason of the turn, the exit on the direction, and no demo reply.', async () => {
+    const STF_REASON = 'SuperTrend turned up on perp 4h bars, v8 trend 12.30 above 0';
+    const h = createTestHarness();
+    const position: TraderPositionRecord = {
+      ...h.basePosition,
+      positionId: 'pos-stfd',
+      book: 'stfd',
+      ruleId: 'stfd-supertrend-flip-managed-perp-4h',
+      exitPlan: { timeStopAt: T + 86_400_000, stopPrice: T80D_STOP },
+    };
+    h.store.state.sinceT = T;
+    h.store.state.legendMessageId = 1;
+    h.store.paperPositions.push(position);
+    h.store.paperOrders.push({
+      ...h.baseOrder,
+      orderId: 'ord-entry-stfd',
+      book: 'stfd',
+      ruleId: 'stfd-supertrend-flip-managed-perp-4h',
+      positionId: position.positionId,
+      symbol: position.symbol,
+      type: 'limit',
+      limitPrice: position.entryPrice,
+      reason: STF_REASON,
+    });
+    h.store.scores.set(`${position.symbol}:${SIGNAL_BAR_INTERVAL}:${h.baseOrder.signalBarT}:8`, { ...h.baseScore, symbol: position.symbol });
+    await h.notifier.tick(T + 10_000);
+
+    const row = h.store.signals.get('pos-stfd')!;
+    expect([row.book, row.ruleId]).toEqual(['stfd', 'stfd-supertrend-flip-managed-perp-4h']);
+    expect(row.managed).toEqual({ stopPrice: T80D_STOP, entryKind: 'limit' });
+    expect(h.reasonCalls.map((c) => [c.focus, c.engineReason])).toEqual([['trend', STF_REASON]]);
+    const post = h.store.posts.get('pos-stfd:signal')!;
+    expect(post.text).toBe(formatSignalMessage({ signal: row, rule: STFD, lateMinutes: 0, maxChars: SIGNAL_CONFIG_DEFAULTS.maxMessageChars }));
+    const lines = post.text.split('\n');
+    expect(lines[2]).toBe('RULE: STF-DYN');
+    expect(lines[3]).toBe(`DESCRIPTION: ${STFD.description}`);
+    expect(lines[3]).toContain('SuperTrend (10, 3) of the closed 4h bar turns up');
+    expect(post.text).toContain(`- ${STF_REASON}`);
+    const exitLine = lines.find((l) => l.startsWith('Exit'))!;
+    expect(exitLine).toMatch(position.side === 'long' ? /^Exit: at a 4h close when SuperTrend turns down, by / : /^Exit: at a 4h close when SuperTrend turns up, by /);
+    expect(post.text).not.toContain('percentile');
+    expect(post.text).not.toMatch(/SL1|SL2/);
+    expect(h.store.posts.has('pos-stfd:demo_entry')).toBe(false);
   });
 
   it('27. No log call of the whole test file has a key named token, chatId or text, and no value containing the string bot1234 (assert in an afterEach).', () => {

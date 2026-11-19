@@ -1,13 +1,14 @@
 import { DEMO_BOOK } from '@/lib/trader/demo/types';
 import { CONTROL_RULE, type ControlRuleConfig } from '@/lib/trader/rules';
 import { MT90D_RULE, P1A_RULE, PC90D_RULE, T80D_RULE, type TailReadingKind, type TailRuleConfig } from '@/lib/trader/rules-tail';
+import { FLIP_DIRECTION, STFD_RULE, type FlipRuleConfig } from '@/lib/trader/rules-flip';
 import type { TraderBook } from '@/lib/trader/types';
 import { intervalToMs } from '@/lib/intervals';
 
 /**
  * The signal notifier: each position a rule of the paper trader opens becomes one signal message
  * on a private Telegram channel, with four price levels and a few reasons, and is then followed
- * until the paper trade closes. Five rules post to the one channel, each message names its rule.
+ * until the paper trade closes. Six rules post to the one channel, each message names its rule.
  *
  * The paper trade of CONTROL and P1-A has no stop and no target of its own and exits at its time stop,
  * and the demo follower repeats exactly that. Nothing here changes the engine, its rule or its record.
@@ -20,7 +21,9 @@ import { intervalToMs } from '@/lib/intervals';
  * (the real stop replaces them). Engine version 4 adds a fourth, the managed book pc90d (tag
  * PC90-DYN), which ranks the price composite in place of the trend. Engine version 5 adds a fifth,
  * the managed book mt90d (tag MT90-DYN): the trend tail of P1-A entered only when the momentum is
- * on the side of its own median. Every text of a managed rule
+ * on the side of its own median. Engine version 6 adds a sixth, the managed book stfd (tag STF-DYN):
+ * a turn of the SuperTrend direction with the trend reading on its side, which leaves when the
+ * direction turns back. Every text of a managed rule
  * (its description, its exit line, its paragraph of the legend) is built from the rule's own constants.
  *
  * Owner decisions of 2026-11-16: a private channel, the control rule as the source, SL1 a tight stop
@@ -71,6 +74,19 @@ export function describeTailRule(rule: TailRuleConfig): string {
   return `${signal} Market entry, exit after ${hold}h. TP and SL are not traded.`;
 }
 
+/** 'SuperTrend (10, 3) of the closed 4h bar turns up with the v8 trend reading above 0 (Long), or turns down with it below 0 (Short). ...' */
+export function describeFlipRule(rule: FlipRuleConfig): string {
+  const d = FLIP_DIRECTION;
+  const signal = `${d.name} (${d.period}, ${d.multiplier}) of the closed ${rule.interval} bar turns up with the v8 trend reading above 0 (Long), or turns down with it below 0 (Short).`;
+  if (rule.managed) {
+    const limit = (rule.managed.maxHoldBars ?? rule.holdBars) * barHours(rule.interval);
+    const leaves = rule.managed.exit === 'direction' ? `exits when ${d.name} turns back or after ${limit}h` : `exits after ${limit}h`;
+    return `${signal} Limit entry, real stop, ${leaves}. TP is not traded.`;
+  }
+  const hold = rule.holdBars * barHours(rule.interval);
+  return `${signal} Market entry, exit after ${hold}h. TP and SL are not traded.`;
+}
+
 /** The information exit of a managed tail rule, as its texts state it. */
 export interface SignalExitWords {
   /** How the exit line names the reading: 'trend reading', 'price composite'. */
@@ -94,6 +110,22 @@ export function managedExitOf(rule: TailRuleConfig): SignalExitWords | null {
   };
 }
 
+/** The information exit of a managed flip rule, as its texts state it: the direction turning against the position. */
+export interface SignalDirectionExitWords {
+  /** The indicator whose direction the exit watches: 'SuperTrend'. */
+  direction: string;
+}
+
+/** The exit words of a flip rule. Null when the rule is not managed or has no direction exit. */
+export function directionExitOf(rule: FlipRuleConfig): SignalDirectionExitWords | null {
+  return rule.managed?.exit === 'direction' ? { direction: FLIP_DIRECTION.name } : null;
+}
+
+/** True for the exit words of a direction exit. */
+export function isDirectionExit(exit: SignalExitWords | SignalDirectionExitWords): exit is SignalDirectionExitWords {
+  return 'direction' in exit;
+}
+
 /** One rule whose entries become signals. */
 export interface SignalRule {
   /** The paper book the rule trades. A position belongs to the rule of its book. */
@@ -107,10 +139,10 @@ export interface SignalRule {
   reasonFocus: 'composite' | 'trend' | 'price4';
   /** True when the demo follower repeats this book's orders on the demo venue. */
   mirrored: boolean;
-  /** True when the book has a real protective stop and limit fills (t80d, pc90d). Its message shows the real stop. */
+  /** True when the book has a real protective stop and limit fills (t80d, pc90d, mt90d, stfd). Its message shows the real stop. */
   managed: boolean;
-  /** The information exit of a managed rule, for its exit line and the legend. Null for a rule without one. */
-  exit: SignalExitWords | null;
+  /** The information exit of a managed rule, for its exit line and the legend: a reading falling back or a direction turning. Null for a rule without one. */
+  exit: SignalExitWords | SignalDirectionExitWords | null;
 }
 
 /** The rules that post, in the order their books are read. */
@@ -166,6 +198,18 @@ export const SIGNAL_RULES: readonly SignalRule[] = [
     mirrored: MT90D_RULE.book === DEMO_BOOK,
     managed: true,
     exit: managedExitOf(MT90D_RULE),
+  },
+  {
+    book: STFD_RULE.book,
+    ruleId: STFD_RULE.ruleId,
+    tag: 'STF-DYN',
+    description: describeFlipRule(STFD_RULE),
+    // The engine reason states the turn and the trend ('SuperTrend turned up on perp 4h bars, v8 trend
+    // 12.30 above 0'), and the other lines explain the trend reading.
+    reasonFocus: 'trend',
+    mirrored: STFD_RULE.book === DEMO_BOOK,
+    managed: true,
+    exit: directionExitOf(STFD_RULE),
   },
 ];
 

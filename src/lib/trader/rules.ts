@@ -66,6 +66,11 @@ export const ENTRY_SKIP_REASONS = [
   // there is no gate reading or no median to judge it by.
   'gate_closed',
   'gate_missing',
+  // A flip rule (engine version 6): no direction of the signal bar or of the bar before (or no trend
+  // reading to confirm it), the direction did not turn, or it turned against the sign of the trend.
+  'no_direction',
+  'no_flip',
+  'trend_disagrees',
 ] as const;
 export type EntrySkipReason = (typeof ENTRY_SKIP_REASONS)[number];
 

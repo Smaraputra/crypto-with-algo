@@ -13,9 +13,10 @@ import { summariseDemo } from '@/lib/trader/demo/plan';
 import { viewBook, type MarkQuote } from '@/lib/trader/engine-account';
 import { scorePerpBars } from '@/lib/trader/perp-score';
 import { explainOrder, getPerformance, getStatus } from '@/lib/trader/queries';
-import { listReadingWindow } from '@/lib/trader/readings-store';
+import { getReading, listReadingWindow } from '@/lib/trader/readings-store';
 import { CONTROL_RULE, controlEntries, type RuleScore } from '@/lib/trader/rules';
 import { BOOK_RULES, P1A_RULE, tailEntries, type TailDetail, type TailReadingKind, type TailRuleConfig } from '@/lib/trader/rules-tail';
+import { flipEntries, type FlipDetail } from '@/lib/trader/rules-flip';
 import { readingOf } from '@/lib/trader/reading-kinds';
 import { SCORER_CONFIG_VERSION } from '@/lib/signals/config-version';
 import {
@@ -277,6 +278,35 @@ export async function runTraderCommand(
         result = { ...exp, score, tail };
         break;
       }
+      if (rule?.kind === 'flip' && exp.order.signalBarT !== null) {
+        // A flip rule's decision rested on the two directions and the trend, kept in the evaluate
+        // row of its bar. The row is found as a tail rule's row is.
+        const barClose = exp.order.signalBarT + intervalToMs(interval);
+        const rows = await listAudit({
+          kind: 'evaluate',
+          fromMs: barClose,
+          toMs: Math.min(barClose + rule.maxEntryDelayMs, exp.order.createdAt) + 1,
+          limit: 100,
+        });
+        let flip: (FlipDetail & { scorerVersion: number | null }) | null = null;
+        for (const row of rows) {
+          const detail = row.detail as {
+            barT?: unknown;
+            flip?: { scorerVersion?: unknown; coins?: unknown };
+          };
+          if (row.book !== exp.order.book || detail.barT !== exp.order.signalBarT || !Array.isArray(detail.flip?.coins)) {
+            continue;
+          }
+          const coin = (detail.flip.coins as FlipDetail[]).find((c) => c?.symbol === exp.order.symbol);
+          if (coin) {
+            const version = detail.flip.scorerVersion;
+            flip = { ...coin, scorerVersion: typeof version === 'number' ? version : null };
+            break;
+          }
+        }
+        result = { ...exp, score, flip };
+        break;
+      }
       result = { ...exp, score };
       break;
     }
@@ -446,6 +476,51 @@ export async function runTraderCommand(
           decision: dry.decision,
         });
       }
+      // Every flip rule's dry decision: the direction and the trend of the same dry outcome, and the
+      // stored direction of the bar before, read once. A dynamic twin's exits are not dry run here.
+      const flips: Array<Record<string, unknown>> = [];
+      if (BOOK_RULES.some((r) => r.kind === 'flip')) {
+        const direction = dryRow === null ? null : readingOf('supertrend', dryRow);
+        const trend = valueOf('trend');
+        let previous: number | null = null;
+        let previousError: string | null = null;
+        if (direction !== null) {
+          try {
+            const row = await getReading({
+              symbol: command.symbol,
+              interval: CONTROL_RULE.interval,
+              kind: 'supertrend',
+              scorerVersion: SCORER_CONFIG_VERSION,
+              barT: barT - barMs,
+            });
+            previous = row ? row.value : null;
+          } catch (err) {
+            previousError = err instanceof Error ? err.message : String(err);
+          }
+        }
+        for (const r of BOOK_RULES) {
+          if (r.kind !== 'flip') {
+            continue;
+          }
+          flips.push({
+            book: r.book,
+            ruleId: r.ruleId,
+            managed: r.managed !== undefined,
+            direction,
+            previous,
+            previousError,
+            trend,
+            decision: flipEntries({
+              config: r,
+              barT,
+              now: barT + barMs,
+              readings: [{ symbol: command.symbol, barT, direction, previous, trend }],
+              open: [],
+              pendingEntrySymbols: [],
+            }),
+          });
+        }
+      }
       result = {
         symbol: command.symbol,
         barT,
@@ -460,6 +535,7 @@ export async function runTraderCommand(
           decision: tailDecision,
         },
         tails,
+        flips,
         note: 'dry run on perpetual bars, nothing stored',
       };
       break;

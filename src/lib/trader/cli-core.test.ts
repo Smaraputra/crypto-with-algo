@@ -5,6 +5,8 @@ import {
   TRADER_USAGE,
   type ParsedCli,
 } from './cli-core';
+import { PAIR_SIGNALS } from './pairs';
+import { TRADER_BOOKS } from './types';
 
 describe('parseTraderArgs', () => {
   const fixedNow = Date.UTC(2026, 10, 15, 12, 0, 0); // 1763208000000
@@ -539,6 +541,12 @@ describe('parseTraderArgs', () => {
       expect(parseTraderArgs(['pairs', '--signal', 'pc90'], fixedNow)).toEqual({ command: { name: 'pairs', signal: 'pc90' }, caller: 'cli' });
       expect(parseTraderArgs(['account', '--book', 'pc90d'], fixedNow)).toEqual({ command: { name: 'account', book: 'pc90d' }, caller: 'cli' });
       expect(parseTraderArgs(['pairs', '--signal', 'mt90'], fixedNow)).toEqual({ command: { name: 'pairs', signal: 'mt90' }, caller: 'cli' });
+      expect(parseTraderArgs(['pairs', '--signal', 'stf'], fixedNow)).toEqual({ command: { name: 'pairs', signal: 'stf' }, caller: 'cli' });
+      expect(parseTraderArgs(['account', '--book', 'stfd'], fixedNow)).toEqual({ command: { name: 'account', book: 'stfd' }, caller: 'cli' });
+      expect(parseTraderArgs(['positions', '--book', 'stf'], fixedNow)).toMatchObject({ command: { name: 'positions', book: 'stf' } });
+      // The usage names every signal and every book the parser takes.
+      expect(TRADER_USAGE).toContain(`pairs --signal <${Object.keys(PAIR_SIGNALS).join('|')}>`);
+      expect(TRADER_USAGE).toContain(`--book <${TRADER_BOOKS.join('|')}>`);
       expect(parseTraderArgs(['account', '--book', 'mt90d'], fixedNow)).toEqual({ command: { name: 'account', book: 'mt90d' }, caller: 'cli' });
       expect(parseTraderArgs(['pairs', '--signal', 't80', '--from', '2026-11-18', '--to', '2026-11-25'], fixedNow).command).toEqual({
         name: 'pairs',

@@ -913,6 +913,7 @@ describe('scripts/ops/trader-signals.ts', () => {
         [{ book: 't80d', fromMs: 5, limit: 1000 }],
         [{ book: 'pc90d', fromMs: 5, limit: 1000 }],
         [{ book: 'mt90d', fromMs: 5, limit: 1000 }],
+        [{ book: 'stfd', fromMs: 5, limit: 1000 }],
       ]);
       expect(resPositions.map((p) => [p.positionId, p.entryT])).toEqual([
         ['pos-5', 50],

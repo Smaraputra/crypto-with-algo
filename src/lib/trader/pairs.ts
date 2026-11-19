@@ -1,10 +1,12 @@
+import { DIRECTION_EXIT_PREFIX } from './rules-flip';
 import type { TraderAuditRecord, TraderBook, TraderOrderRecord, TraderPositionRecord } from './types';
 
-/** The paired signals: each has a static twin and a dynamic twin book (T80 since engine version 3, PC90 since version 4, MT90 since version 5). */
+/** The paired signals: each has a static twin and a dynamic twin book (T80 since engine version 3, PC90 since version 4, MT90 since version 5, STF since version 6). */
 export const PAIR_SIGNALS = {
   t80: { staticBook: 't80', dynamicBook: 't80d' },
   pc90: { staticBook: 'pc90', dynamicBook: 'pc90d' },
   mt90: { staticBook: 'mt90', dynamicBook: 'mt90d' },
+  stf: { staticBook: 'stf', dynamicBook: 'stfd' },
 } as const satisfies Record<string, { staticBook: TraderBook; dynamicBook: TraderBook }>;
 export type PairSignal = keyof typeof PAIR_SIGNALS;
 
@@ -72,7 +74,11 @@ export function exitCategory(exitReason: string | null): ExitCategory {
   if (exitReason === 'protective stop') {
     return 'stop';
   }
-  if (exitReason.startsWith('reading fell back') || exitReason.startsWith('reading crossed zero')) {
+  if (
+    exitReason.startsWith('reading fell back') ||
+    exitReason.startsWith('reading crossed zero') ||
+    exitReason.startsWith(DIRECTION_EXIT_PREFIX)
+  ) {
     return 'information';
   }
   if (exitReason === 'liquidated') {

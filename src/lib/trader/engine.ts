@@ -48,6 +48,7 @@ import {
   type TailRuleReading,
 } from './rules-tail';
 import { readingOf } from './reading-kinds';
+import { directionExits, flipEntries, type DirectionDetail, type FlipRuleConfig, type FlipRuleReading } from './rules-flip';
 import { trendOfComponents } from './trend-readings';
 import { READING_KINDS, TRADER_BOOKS } from './types';
 import type {
@@ -445,6 +446,20 @@ export class TraderEngine {
           ) {
             throw new RangeError(`book ${b.book} tail rule window parameters are not valid`);
           }
+        }
+        if (b.rule.kind === 'flip') {
+          const r = b.rule;
+          if (
+            !Number.isFinite(r.holdBars) ||
+            r.holdBars <= 0 ||
+            !Number.isFinite(r.maxEntryDelayMs) ||
+            r.maxEntryDelayMs <= 0
+          ) {
+            throw new RangeError(`book ${b.book} flip rule holdBars and maxEntryDelayMs must be finite numbers > 0`);
+          }
+        }
+        if (b.rule.kind === 'tail' || b.rule.kind === 'flip') {
+          const r = b.rule;
           if (r.managed !== undefined) {
             const m = r.managed;
             const restMs = m?.restMs;
@@ -457,11 +472,25 @@ export class TraderEngine {
             if (m.stopUnits !== undefined && typeof deps.stopUnits !== 'function') {
               throw new RangeError(`book ${b.book} has a protective stop and the engine has no stopUnits dependency`);
             }
-            if (
-              m.exitShift !== undefined &&
-              !(Number.isFinite(m.exitShift) && m.exitShift > 0 && r.lowerQ + m.exitShift < r.upperQ - m.exitShift)
-            ) {
-              throw new RangeError(`book ${b.book} managed exitShift must be > 0 and keep the exit quantiles apart`);
+            if (r.kind === 'tail') {
+              // A tail rule's information exit is the reading falling back.
+              if (m.exit !== undefined && m.exit !== 'reading') {
+                throw new RangeError(`book ${b.book} managed exit of a tail rule must be 'reading'`);
+              }
+              if (
+                m.exitShift !== undefined &&
+                !(Number.isFinite(m.exitShift) && m.exitShift > 0 && r.lowerQ + m.exitShift < r.upperQ - m.exitShift)
+              ) {
+                throw new RangeError(`book ${b.book} managed exitShift must be > 0 and keep the exit quantiles apart`);
+              }
+            } else {
+              // A flip rule's information exit is the direction turning: it has no quantile to shift.
+              if (m.exit !== undefined && m.exit !== 'direction') {
+                throw new RangeError(`book ${b.book} managed exit of a flip rule must be 'direction'`);
+              }
+              if (m.exitShift !== undefined) {
+                throw new RangeError(`book ${b.book} managed exitShift does not apply to a flip rule`);
+              }
             }
             if (m.maxHoldBars !== undefined && !(Number.isInteger(m.maxHoldBars) && m.maxHoldBars >= 1)) {
               throw new RangeError(`book ${b.book} managed maxHoldBars must be a whole number >= 1`);
@@ -1053,7 +1082,7 @@ export class TraderEngine {
       // in the log, at most once a minute per position.
       for (const bookConfig of this.config.books) {
         const rule = bookConfig.rule;
-        if (rule?.kind !== 'tail' || rule.managed?.stopUnits === undefined) continue;
+        if ((rule?.kind !== 'tail' && rule?.kind !== 'flip') || rule.managed?.stopUnits === undefined) continue;
         const open = (bookOpenPositions.get(bookConfig.book) ?? []).filter((p) => !liquidatedPositionIds.has(p.positionId));
         const hits = stopExits({
           open: open.map((p) => ({ positionId: p.positionId, symbol: p.symbol, side: p.side, stopPrice: p.exitPlan.stopPrice, exitPending: false })),
@@ -1098,7 +1127,7 @@ export class TraderEngine {
         scoringStartedBarT = barT;
         // Started inside a promise chain, so a synchronous throw of the scorer is a rejection too.
         const needsUnits = this.config.books.some(
-          (b) => b.rule?.kind === 'tail' && b.rule.managed?.stopUnits !== undefined
+          (b) => (b.rule?.kind === 'tail' || b.rule?.kind === 'flip') && b.rule.managed?.stopUnits !== undefined
         );
         // The stop distances of the bar are asked beside the scores, not after them, so the other
         // books' entries wait for the longer of the two, never for their sum. A failure leaves every
@@ -1272,6 +1301,8 @@ export class TraderEngine {
       // One read of a coin's reading window per bar, shared by every book that ranks that reading over
       // that window. A failed read is shared too: no book decides on that coin.
       const windowMemo = new Map<string, { ok: true; rows: Array<{ barT: number; value: number }> } | { ok: false }>();
+      // The stored direction of the bar before, read once per coin for every flip book of the bar (a failed read too).
+      const previousDirectionMemo = new Map<string, { ok: true; value: number | null } | { ok: false }>();
       if (!killed) {
         for (const bookConfig of this.config.books) {
           if (!bookConfig.rule) continue;
@@ -1300,6 +1331,8 @@ export class TraderEngine {
             let stopPctBySymbol: ReadonlyMap<string, number | null> = new Map();
             // What a tail rule's decision rested on, for the audit row. Null for a threshold rule.
             let tailAudit: Record<string, unknown> | null = null;
+            // The same for a flip rule.
+            let flipAudit: Record<string, unknown> | null = null;
             // The value the rule decided on, by coin, for the `scores` of the audit row: the composite
             // for a threshold rule, the trend reading for a tail rule. A tail rule keeps its own map
             // and never writes into ruleScoreBySymbol, which the spot scores of the bar are keyed on.
@@ -1482,6 +1515,132 @@ export class TraderEngine {
                 ...(infoDetail !== null ? { exits: infoDetail } : {}),
                 ...(unitAudit !== null ? { stopUnits: unitAudit } : {}),
               };
+            } else if (rule.kind === 'flip') {
+              // The direction is the SuperTrend direction of the STORED score row, the direction before
+              // it the stored supertrend reading of the bar before, and the trend the stored row's
+              // trend. Without the readings index (appendReadings false) the stored direction is not
+              // trusted: no previous direction is read and nothing is entered.
+              const historyTrusted = this.config.appendReadings !== false;
+              const directionOf = (symbol: string): number | null =>
+                readingsBySymbol.get(symbol)?.kept.find((k) => k.kind === 'supertrend')?.value ?? null;
+              const flipReadings: FlipRuleReading[] = [];
+              const trendValues = new Map<string, number | null>();
+              // Coins whose previous direction could not be read: they read as no_direction.
+              const previousReadFailed: string[] = [];
+              // A bar evaluated too late to be entered needs no direction before: its exits read only
+              // the bar's own direction.
+              const enterable = now >= barT + barMs && now - (barT + barMs) <= rule.maxEntryDelayMs;
+              for (const o of outcomes) {
+                const direction = directionOf(o.symbol);
+                const trend = trendBySymbol.get(o.symbol)?.value ?? null;
+                let previous: number | null = null;
+                if (historyTrusted && enterable && direction !== null) {
+                  let read = previousDirectionMemo.get(o.symbol);
+                  if (read === undefined) {
+                    try {
+                      const row = await this.deps.store.getReading({
+                        symbol: o.symbol,
+                        interval: this.config.interval,
+                        kind: 'supertrend',
+                        scorerVersion: SCORER_CONFIG_VERSION,
+                        barT: barT - barMs,
+                      });
+                      read = { ok: true, value: row ? row.value : null };
+                    } catch (err) {
+                      read = { ok: false };
+                      this.log('error', { event: 'previousDirection_failed', book, symbol: o.symbol, barT, error: String(err) });
+                    }
+                    previousDirectionMemo.set(o.symbol, read);
+                  }
+                  if (read.ok) {
+                    previous = read.value;
+                  } else {
+                    previousReadFailed.push(o.symbol);
+                  }
+                }
+                trendValues.set(o.symbol, trend);
+                flipReadings.push({ symbol: o.symbol, barT: o.barT, direction, previous, trend });
+              }
+              const managed = rule.managed;
+              // A managed book's direction exits of this bar come first, so a close and an entry can
+              // come from one bar. They need only the bar's own direction, never the one before.
+              let exitDetail: DirectionDetail[] | null = null;
+              if (managed?.exit === 'direction') {
+                const turned = directionExits({
+                  readings: outcomes.map((o) => ({ symbol: o.symbol, direction: directionOf(o.symbol) })),
+                  open: openAfterSteps.map((p) => ({
+                    positionId: p.positionId,
+                    symbol: p.symbol,
+                    side: p.side,
+                    exitPending: this.exitPendingFor(p.positionId),
+                  })),
+                });
+                exitDetail = turned.detail;
+                for (const x of turned.exits) {
+                  const position = openAfterSteps.find((p) => p.positionId === x.positionId);
+                  if (position !== undefined) {
+                    await this.placeManagedExit(bookConfig, rule, position, x.reason, 'info', now, paused, killed, exec);
+                  }
+                }
+              }
+              // As for a managed tail book: a coin whose exit rests is decided as if the position were gone.
+              const restingByCoin = new Map<string, PendingExit>();
+              if (managed !== undefined) {
+                for (const p of openAfterSteps) {
+                  const x = this.pendingExitOf(p.positionId);
+                  if (x !== null && x.cancelCause === null) restingByCoin.set(p.symbol, x);
+                }
+              }
+              const flipDecision = flipEntries({
+                config: rule,
+                barT,
+                now,
+                readings: flipReadings,
+                open: ruleOpenPositions.filter((p) => !restingByCoin.has(p.symbol)),
+                pendingEntrySymbols: this.pendingOf(book).map((p) => p.symbol),
+              });
+              decision = flipDecision;
+              let unitAudit: Record<string, unknown> | null = null;
+              if (managed !== undefined) {
+                const managedDecision = this.manageIntents({
+                  book,
+                  bookConfig,
+                  rule,
+                  managed,
+                  decision: flipDecision,
+                  units,
+                  closeBySymbol,
+                  restingByCoin,
+                  barT,
+                  barMs,
+                  now,
+                });
+                decision = managedDecision.decision;
+                stopPctBySymbol = managedDecision.stopPctBySymbol;
+                unitAudit = managedDecision.unitAudit;
+                for (const planned of managedDecision.reentries) {
+                  await this.deps.store.appendAudit({
+                    t: now,
+                    kind: 'reentry_planned',
+                    caller: 'engine',
+                    engineVersion: this.config.engineVersion,
+                    book,
+                    symbol: planned.symbol,
+                    detail: planned,
+                  });
+                }
+              }
+              readingBySymbol = trendValues;
+              flipAudit = {
+                direction: 'supertrend',
+                confirm: 'trend',
+                scorerVersion: SCORER_CONFIG_VERSION,
+                historyTrusted,
+                previousReadFailed,
+                coins: flipDecision.detail,
+                ...(exitDetail !== null ? { exits: exitDetail } : {}),
+                ...(unitAudit !== null ? { stopUnits: unitAudit } : {}),
+              };
             } else {
               decision = controlEntries({
                 config: rule,
@@ -1512,6 +1671,7 @@ export class TraderEngine {
                   ...(o.status === 'skipped' ? { reason: o.reason } : {}),
                 })),
                 ...(tailAudit !== null ? { tail: tailAudit } : {}),
+                ...(flipAudit !== null ? { flip: flipAudit } : {}),
               },
             });
 
@@ -1976,7 +2136,7 @@ export class TraderEngine {
   private manageIntents(args: {
     book: TraderBook;
     bookConfig: EngineBookConfig;
-    rule: TailRuleConfig;
+    rule: TailRuleConfig | FlipRuleConfig;
     managed: ManagedPlan;
     decision: EntryDecision;
     units: StopUnitsResult | null;
@@ -2056,7 +2216,7 @@ export class TraderEngine {
    */
   private async placeManagedExit(
     bookConfig: EngineBookConfig,
-    rule: TailRuleConfig,
+    rule: TailRuleConfig | FlipRuleConfig,
     position: TraderPositionRecord,
     reason: string,
     trigger: 'time' | 'info',
@@ -2202,14 +2362,14 @@ export class TraderEngine {
     const { bookConfig, rule, view, stillOpen, now, paused, killed, exec } = args;
     const book = bookConfig.book;
     const account = this.accounts.get(book)!;
-    const managed = rule.kind === 'tail' ? rule.managed : undefined;
+    const managed = rule.kind === 'tail' || rule.kind === 'flip' ? rule.managed : undefined;
     let exits = 0;
 
     // The protective stop comes before the time stop. A resting exit of the position is cancelled
     // first, and its market stop follows in step 6b once the cancel has landed: never two exits for
     // one position. A position whose close is already on its way is left alone.
     const stopped = new Set<string>();
-    if (managed?.stopUnits !== undefined && rule.kind === 'tail') {
+    if (managed?.stopUnits !== undefined && (rule.kind === 'tail' || rule.kind === 'flip')) {
       const hits = stopExits({
         open: stillOpen.map((p) => {
           const x = this.pendingExitOf(p.positionId);
@@ -2319,7 +2479,7 @@ export class TraderEngine {
         // A managed book exits a time stop by a post-only limit at the touch. Once the rest has run out
         // since the time stop (an order lost to a restart, no quote to place one), it goes to market.
         const timeStopAt = position.exitPlan.timeStopAt;
-        if (managed !== undefined && timeStopAt !== null && now - timeStopAt < managed.restMs && rule.kind === 'tail') {
+        if (managed !== undefined && timeStopAt !== null && now - timeStopAt < managed.restMs && (rule.kind === 'tail' || rule.kind === 'flip')) {
           await this.placeManagedExit(bookConfig, rule, position, intent.reason, 'time', now, paused, killed, exec);
           continue;
         }
@@ -2375,7 +2535,7 @@ export class TraderEngine {
     exec: ExecDeps;
   }): Promise<number> {
     const { bookConfig, rule, decision, openAfterSteps, closeBySymbol, stopPctBySymbol, now, paused, killed, exec } = args;
-    const managed = rule.kind === 'tail' ? rule.managed : undefined;
+    const managed = rule.kind === 'tail' || rule.kind === 'flip' ? rule.managed : undefined;
     const book = bookConfig.book;
     let entries = 0;
     // Rebuild view for first riskState, from the tick's quote snapshot

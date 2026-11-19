@@ -789,4 +789,214 @@ describe('runTraderCommand with two rules', () => {
       meansWithheld: 'fewer than 100 closed pairs',
     });
   });
+
+  type DryFlip = {
+    book: string;
+    ruleId: string;
+    managed: boolean;
+    direction: number | null;
+    previous: number | null;
+    previousError: string | null;
+    trend: number | null;
+    decision: {
+      intents: Array<{ side: string; ruleId: string; reason: string; timeStopAt: number; orderType: string }>;
+      skips: Array<{ symbol: string; reason: string; score: number | null }>;
+      detail: Array<{ symbol: string; direction: number | null; previous: number | null; trend: number | null }>;
+    };
+  };
+  const flipsOf = async () =>
+    ((await runTraderCommand({ command: { name: 'evaluate', symbol: 'BTCUSDT' }, caller: 'c' }, deps, 'cli')) as { flips: DryFlip[] }).flips;
+  const turned = (trend: number | null, dir: 1 | -1 | null): PerpScoreOutcome => ({
+    ...outcome(0, trend),
+    ...(dir === null ? {} : { supertrendDir: dir }),
+  });
+
+  it('evaluate dry-runs the flip rules: the direction and the trend of the dry outcome against the stored direction of the bar before, for the static and the dynamic STF twin alike', async () => {
+    // Rows that are not the direction before: another coin, another kind, another scorer version, another
+    // interval, and the bar two bars back.
+    await TraderReading.insertMany([
+      reading('ETHUSDT', barT - BAR, 1, { kind: 'supertrend' }),
+      reading('BTCUSDT', barT - BAR, 1, { kind: 'trend' }),
+      reading('BTCUSDT', barT - BAR, 1, { kind: 'supertrend', scorerVersion: SCORER_CONFIG_VERSION + 1 }),
+      reading('BTCUSDT', barT - BAR, 1, { kind: 'supertrend', interval: '1h' }),
+      reading('BTCUSDT', barT - 2 * BAR, 1, { kind: 'supertrend' }),
+    ]);
+    fakeOutcomes = [turned(41.25, 1)];
+    // No stored direction of the bar before: no decision.
+    const none = await flipsOf();
+    expect(none.map((f) => [f.book, f.ruleId, f.managed, f.direction, f.previous, f.previousError, f.trend])).toEqual([
+      ['stf', 'stf-supertrend-flip-perp-4h', false, 1, null, null, 41.25],
+      ['stfd', 'stfd-supertrend-flip-managed-perp-4h', true, 1, null, null, 41.25],
+    ]);
+    for (const f of none) {
+      expect(f.decision.intents).toEqual([]);
+      expect(f.decision.skips).toEqual([{ symbol: 'BTCUSDT', reason: 'no_direction', score: 41.25 }]);
+    }
+
+    // The bar before was down: a turn up with the trend above 0 is a long for both twins.
+    await TraderReading.insertMany([reading('BTCUSDT', barT - BAR, -1, { kind: 'supertrend' })]);
+    const long = await flipsOf();
+    expect(long.map((f) => [f.book, f.direction, f.previous, f.decision.intents.map((i) => [i.side, i.ruleId, i.orderType])])).toEqual([
+      ['stf', 1, -1, [['long', 'stf-supertrend-flip-perp-4h', 'market']]],
+      ['stfd', 1, -1, [['long', 'stfd-supertrend-flip-managed-perp-4h', 'market']]],
+    ]);
+    expect(long[0].decision.intents[0].reason).toBe('SuperTrend turned up on perp 4h bars, v8 trend 41.25 above 0');
+    expect(long[0].decision.intents[0].timeStopAt).toBe(barClose + 4 * BAR);
+    expect(long[0].decision.detail).toEqual([{ symbol: 'BTCUSDT', direction: 1, previous: -1, trend: 41.25 }]);
+
+    // The same direction as the bar before, a turn against the trend, and a row without a trend.
+    fakeOutcomes = [turned(41.25, -1)];
+    expect((await flipsOf()).map((f) => f.decision.skips[0].reason)).toEqual(['no_flip', 'no_flip']);
+    fakeOutcomes = [turned(-3, 1)];
+    expect((await flipsOf()).map((f) => f.decision.skips[0].reason)).toEqual(['trend_disagrees', 'trend_disagrees']);
+    fakeOutcomes = [turned(null, 1)];
+    expect((await flipsOf()).map((f) => [f.trend, f.decision.skips[0].reason])).toEqual([
+      [null, 'no_direction'],
+      [null, 'no_direction'],
+    ]);
+
+    // An outcome without a direction: none, and the direction before is not asked for.
+    const spy = vi.spyOn(readingsStore, 'getReading');
+    try {
+      fakeOutcomes = [turned(41.25, null)];
+      const blind = await flipsOf();
+      expect(blind.map((f) => [f.direction, f.previous, f.decision.skips[0].reason])).toEqual([
+        [null, null, 'no_direction'],
+        [null, null, 'no_direction'],
+      ]);
+      expect(spy).not.toHaveBeenCalled();
+      // With a direction it is read once for both twins, at the bar before, of the kind supertrend.
+      fakeOutcomes = [turned(41.25, 1)];
+      await flipsOf();
+      expect(spy.mock.calls.map((c) => c[0])).toEqual([
+        { symbol: 'BTCUSDT', interval: '4h', kind: 'supertrend', scorerVersion: SCORER_CONFIG_VERSION, barT: barT - BAR },
+      ]);
+    } finally {
+      spy.mockRestore();
+    }
+
+    // A direction before that cannot be read: said in the row, and no decision.
+    const failing = vi.spyOn(readingsStore, 'getReading').mockRejectedValue(new Error('direction read failed'));
+    try {
+      const failed = await flipsOf();
+      expect(failed.map((f) => [f.previous, f.previousError, f.decision.skips[0].reason])).toEqual([
+        [null, 'direction read failed', 'no_direction'],
+        [null, 'direction read failed', 'no_direction'],
+      ]);
+    } finally {
+      failing.mockRestore();
+    }
+    // Nothing was stored by any of it.
+    expect(await TraderScore.countDocuments()).toBe(0);
+    expect(await TraderOrder.countDocuments()).toBe(0);
+    expect(await TraderReading.countDocuments()).toBe(6);
+  });
+
+  it('explain of a flip-rule order adds the directions and the trend its decision rested on, from the evaluate row of its book and bar, and no tail detail', async () => {
+    const evaluate = (t: number, book: TraderBook, detail: Record<string, unknown>) =>
+      appendAudit({ t, kind: 'evaluate', caller: 'engine', engineVersion: 6, book, symbol: null, detail });
+    const coin = (symbol: string, direction: number, previous: number, trend: number) => ({ symbol, direction, previous, trend });
+    const flipOrder = (orderId: string, book: 'stf' | 'stfd', signalBarT: number, symbol = 'BTCUSDT') => ({
+      ...order(orderId, book, 6, signalBarT, symbol),
+      ruleId: book === 'stf' ? 'stf-supertrend-flip-perp-4h' : 'stfd-supertrend-flip-managed-perp-4h',
+    });
+    await insertScore(scoreRow(6, 3));
+    // An older row of the same book and bar: the newest one no later than the order counts.
+    await evaluate(barClose + 74_000, 'stfd', { barT, ruleId: 'stfd-supertrend-flip-managed-perp-4h', flip: { scorerVersion: 8, coins: [coin('BTCUSDT', 1, 1, 9)] } });
+    await evaluate(barClose + 75_000, 'stfd', {
+      barT,
+      ruleId: 'stfd-supertrend-flip-managed-perp-4h',
+      flip: { scorerVersion: 8, coins: [coin('ETHUSDT', -1, 1, -6), coin('BTCUSDT', 1, -1, 12.3)] },
+    });
+    // The static twin's row of the same bar, a row of the bar after, and a row written after the order.
+    await evaluate(barClose + 75_000, 'stf', { barT, ruleId: 'stf-supertrend-flip-perp-4h', flip: { scorerVersion: 8, coins: [coin('BTCUSDT', 1, -1, 77)] } });
+    await evaluate(barClose + BAR + 76_000, 'stfd', { barT: barT + BAR, ruleId: 'stfd-supertrend-flip-managed-perp-4h', flip: { scorerVersion: 8, coins: [coin('BTCUSDT', -1, 1, -99)] } });
+    await evaluate(barClose + 300_000, 'stfd', { barT, ruleId: 'stfd-supertrend-flip-managed-perp-4h', flip: { scorerVersion: 8, coins: [coin('BTCUSDT', -1, -1, 0)] } });
+    // Written after the right row and no later than the order (the list is newest first): the late result of the bar before.
+    await evaluate(barClose + 75_500, 'stfd', { barT: barT - BAR, ruleId: 'stfd-supertrend-flip-managed-perp-4h', flip: { scorerVersion: 8, coins: [coin('BTCUSDT', -1, 1, -55)] } });
+    await insertOrder(flipOrder('ord-flip', 'stfd', barT));
+    await insertOrder(flipOrder('ord-flip-static', 'stf', barT));
+    await insertOrder(flipOrder('ord-flip-sol', 'stfd', barT, 'SOLUSDT'));
+    await insertOrder(flipOrder('ord-flip-old', 'stfd', barT - 2 * BAR));
+    await insertOrder(order('ord-tail-beside', 'p1a', 6, barT));
+
+    const exp = (await explain('ord-flip')) as Awaited<ReturnType<typeof explain>> & { flip?: unknown };
+    expect(exp.score).toMatchObject({ score: 3, engineVersion: 6 });
+    expect(exp.flip).toEqual({ symbol: 'BTCUSDT', direction: 1, previous: -1, trend: 12.3, scorerVersion: 8 });
+    expect('tail' in exp).toBe(false);
+    expect(((await explain('ord-flip-static')) as { flip?: unknown }).flip).toEqual({ symbol: 'BTCUSDT', direction: 1, previous: -1, trend: 77, scorerVersion: 8 });
+    // A coin the row does not list, and a bar with no row: the field is there and null.
+    expect(((await explain('ord-flip-sol')) as { flip?: unknown }).flip).toBeNull();
+    expect(((await explain('ord-flip-old')) as { flip?: unknown }).flip).toBeNull();
+    // A tail rule's order carries no flip detail.
+    const tail = await explain('ord-tail-beside');
+    expect('flip' in tail).toBe(false);
+    expect(tail.tail).toBeNull();
+  });
+
+  it('pairs --signal stf reads the STF twins and only them, and a direction exit of the dynamic twin counts as an information exit', async () => {
+    const at = barClose + 76_000;
+    const row = (orderId: string, book: TraderBook, symbol: string, over: Record<string, unknown> = {}) => ({
+      ...order(orderId, book, 6, barT, symbol, at),
+      ruleId: book,
+      positionId: `pos-${orderId}`,
+      ...over,
+    });
+    await insertOrder(row('st-s-btc', 'stf', 'BTCUSDT'));
+    await insertOrder(row('st-s-sol', 'stf', 'SOLUSDT'));
+    await insertOrder(row('st-d-btc', 'stfd', 'BTCUSDT', { type: 'limit', limitPrice: 100 }));
+    // An MT90-DYN entry of the coin the static STF twin entered alone: it is not an STF pair.
+    await insertOrder(row('mt-d-sol', 'mt90d', 'SOLUSDT', { type: 'limit', limitPrice: 100 }));
+    const span = { fromMs: barClose - 86_400_000, toMs: barClose + 3_600_000 };
+    const res = await runTraderCommand({ command: { name: 'pairs', signal: 'stf', ...span }, caller: 'c' }, deps, 'cli');
+    expect(res).toMatchObject({
+      signal: 'stf',
+      staticBook: 'stf',
+      dynamicBook: 'stfd',
+      entries: { static: 2, dynamic: 1 },
+      dynamicEntryKinds: { maker: 1, fallback: 0, market: 0 },
+      pairs: 1,
+      closedPairs: 0,
+      means: null,
+    });
+    const mt = await runTraderCommand({ command: { name: 'pairs', signal: 'mt90', ...span }, caller: 'c' }, deps, 'cli');
+    expect(mt).toMatchObject({ staticBook: 'mt90', dynamicBook: 'mt90d', entries: { static: 0, dynamic: 1 }, pairs: 0 });
+  });
+
+  it('evaluate at any time in the bar dry-runs every rule as of the close of the last closed bar, and explain of a flip-rule exit order (no signal bar) carries no flip field', async () => {
+    await seed('BTCUSDT', 540);
+    await TraderReading.insertMany([reading('BTCUSDT', barT - BAR, -1, { kind: 'supertrend' })]);
+    fakeOutcomes = [turned(41.25, 1)];
+    // Two hours after the close, far past the 10 minutes an entry may be late.
+    const later: TraderCliDeps = { ...deps, now: () => fixedNow + 2 * 3_600_000 };
+    const res = (await runTraderCommand({ command: { name: 'evaluate', symbol: 'BTCUSDT' }, caller: 'c' }, later, 'cli')) as {
+      barT: number;
+      tail: { decision: { intents: Array<{ side: string }> } };
+      flips: DryFlip[];
+    };
+    expect(res.barT).toBe(barT);
+    expect(res.tail.decision.intents.map((i) => i.side)).toEqual(['long']);
+    expect(res.flips.map((f) => f.decision.intents.map((i) => i.side))).toEqual([['long'], ['long']]);
+
+    await insertOrder({
+      ...order('ord-flip-exit', 'stfd', 6, null),
+      ruleId: 'stfd-supertrend-flip-managed-perp-4h',
+      side: 'sell' as const,
+      role: 'exit' as const,
+      reason: 'direction turned: SuperTrend down',
+    });
+    // A row that a search from the start of time would find.
+    await appendAudit({
+      t: BAR + 1000,
+      kind: 'evaluate',
+      caller: 'engine',
+      engineVersion: 6,
+      book: 'stfd',
+      symbol: null,
+      detail: { barT: 0, ruleId: 'stfd-supertrend-flip-managed-perp-4h', flip: { scorerVersion: 8, coins: [{ symbol: 'BTCUSDT', direction: 1, previous: -1, trend: 1 }] } },
+    });
+    const exp = await explain('ord-flip-exit');
+    expect('flip' in exp).toBe(false);
+    expect(exp.score).toBeNull();
+  });
 });

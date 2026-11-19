@@ -76,6 +76,8 @@ describe('runTraderCommand database integration', () => {
       { book: 'pc90d', openPositions: 0, restingOrders: 0 },
       { book: 'mt90', openPositions: 0, restingOrders: 0 },
       { book: 'mt90d', openPositions: 0, restingOrders: 0 },
+      { book: 'stf', openPositions: 0, restingOrders: 0 },
+      { book: 'stfd', openPositions: 0, restingOrders: 0 },
     ]);
     expect(res.engineVersionOfCode).toBe(ENGINE_VERSION);
 

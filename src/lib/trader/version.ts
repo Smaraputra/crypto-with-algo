@@ -3,7 +3,7 @@
  * new version with a line in ENGINE_CHANGES. A change of SCORER_CONFIG_VERSION changes what every
  * rule reads, so it is such a change too (score rows carry no scorer version of their own).
  */
-export const ENGINE_VERSION = 5;
+export const ENGINE_VERSION = 6;
 
 export interface EngineChange {
   version: number;
@@ -42,5 +42,11 @@ export const ENGINE_CHANGES: readonly EngineChange[] = [
     date: '2026-11-19',
     summary:
       'Two more paired books on a third signal, by the owner override of 2026-11-18 as a paired forward record that validates nothing. The signal (MT90): the trend tail of P1-A (the v8 trend reading of the closed 4h perpetual bar above its own 90th percentile of the 1,080 bars before and above 0 is long, below the 10th and below 0 is short), entered only when a gate agrees: the v8 momentum reading of the same bar above (long) or below (short) its own median of the same window (type 7 quantile at 0.5, at least 540 readings). A momentum equal to its median, a missing momentum reading or too few readings is no entry (skips gate_closed and gate_missing). The gate decides entries only. Book mt90, the static twin: market entry after the close and a time stop 16 hours after the entry bar opened, as the control. Book mt90d, the dynamic twin: the managed plan of version 3 unchanged, with the information exit when the trend falls back inside its 70th (long) or 30th (short) percentile of the same window or crosses 0. A tail rule may now carry a gate on a second stored reading. Both books: 1,000 USDT, 1x, the control caps, 10% of equity. The pair report takes --signal mt90. The control, P1-A, T80, T80-DYN, PC90, PC90-DYN and manual books are unchanged.',
+  },
+  {
+    version: 6,
+    date: '2026-11-19',
+    summary:
+      'Two more paired books on a fourth signal, by the owner override of 2026-11-18 as a paired forward record that validates nothing. The signal (STF): the SuperTrend direction (period 10, multiplier 3, the one the trend category of the stored score row votes with) of the closed 4h perpetual bar differs from the stored direction of the bar before, and the v8 trend reading of the bar has the sign of the new direction: up with the trend above 0 is long, down with the trend below 0 is short. No direction of either bar or no trend reading is no entry, and nothing is entered while the readings history is not trusted. Book stf, the static twin: market entry after the close and a time stop 16 hours after the entry bar opened, as the control. Book stfd, the dynamic twin: the managed plan of version 3 (post-only limit entry at the signal bar close resting 15 minutes then market, a protective stop of 2 median true ranges floored at 0.5% and capped at 25%, post-only limit exits at the touch resting 15 minutes then market, at most 24 hours), with a direction exit in place of the reading exit: the position leaves at a 4h close whose direction is against it. A new rule kind, flip, beside the threshold and tail kinds. Both books: 1,000 USDT, 1x, the control caps, 10% of equity. The pair report takes --signal stf. Every earlier book is unchanged.',
   },
 ];
