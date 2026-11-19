@@ -26,7 +26,7 @@ import {
 import type { StopUnit } from './stop-unit';
 import type { StopUnitsResult } from './stop-units';
 import { tailCutoffs } from './tail';
-import type { ReadingKind } from './types';
+import { TRADER_BOOKS, type ReadingKind, type TraderBook, type TraderOrderRecord } from './types';
 
 const BAR = 14_400_000;
 const T = Date.UTC(2026, 10, 16, 0); // close of the first signal bar
@@ -417,5 +417,89 @@ describe('engine version 4: the dynamic PC90 book', () => {
     const trendEntry = setup.store.orders.find((o) => o.book === 't80d' && o.role === 'entry')!;
     expect(trendEntry).toMatchObject({ symbol: 'BTCUSDT', side: 'buy', type: 'limit' });
     expect(trendEntry.reason).toMatch(/^v8 trend on perp 4h bars 8\.00 above its 3\.3-day 80th percentile /);
+  });
+
+  it('11. a pc90d position whose later rows hold no price composite holds (no_reading) and never reads the trend', async () => {
+    const setup = setupBooks([PCD]);
+    const engine = new TraderEngine(setup.config, setup.deps);
+    await engine.start(T);
+    const position = await openLong(setup, engine);
+    // Bar 1: no volume category, so no composite. The trend 0 would be a zero cross for a trend rule.
+    setup.setScoreOutcomes([scored(T, 'BTCUSDT', 0, null, 101), scored(T, 'ETHUSDT', 0, 0, 50), scored(T, 'SOLUSDT', 0, 0, 20)]);
+    await tickAt(setup, engine, T + BAR + 75_000, [101.0, 101.2]);
+    await tickAt(setup, engine, T + BAR + 76_000, [101.0, 101.2]);
+    expect(evaluateRows(setup, 'pc90d')[1].tail.exits).toMatchObject([
+      { positionId: position.positionId, decision: 'hold', why: 'no_reading', reading: null },
+    ]);
+    expect(setup.store.orders.filter((o) => o.book === 'pc90d' && o.role === 'exit')).toEqual([]);
+    expect(position.status).toBe('open');
+    // Bar 2: a trend deep in its own tail and still no composite: the book still holds.
+    setup.setScoreOutcomes([scored(T + BAR, 'BTCUSDT', -9, null, 101), scored(T + BAR, 'ETHUSDT', 0, 0, 50), scored(T + BAR, 'SOLUSDT', 0, 0, 20)]);
+    await tickAt(setup, engine, T + 2 * BAR + 75_000, [101.0, 101.2]);
+    await tickAt(setup, engine, T + 2 * BAR + 76_000, [101.0, 101.2]);
+    expect(evaluateRows(setup, 'pc90d')[2].tail.exits).toMatchObject([{ decision: 'hold', why: 'no_reading', reading: null }]);
+    expect(position.status).toBe('open');
+  });
+});
+
+describe('engine version 4: the start sweep after a rollback', () => {
+  it('12. a resting order of a book this image does not know is cancelled at start with audit rows that carry no book and name it in their detail, the start goes on, and the orders of known books are cancelled as before', async () => {
+    const setup = setupBooks([PCD]);
+    const resting = (orderId: string, book: string, role: 'entry' | 'exit', reason: string): TraderOrderRecord => ({
+      orderId,
+      book: book as TraderBook,
+      engineVersion: 9,
+      ruleId: 'some-rule',
+      symbol: 'BTCUSDT',
+      side: 'buy',
+      type: 'limit',
+      role,
+      limitPrice: 100,
+      qty: 1,
+      status: 'resting',
+      positionId: role === 'exit' ? `pos-${orderId}` : null,
+      signalBarT: T - BAR,
+      replacesOrderId: null,
+      reason,
+      createdAt: T - 60_000,
+      expiresAt: T + 840_000,
+      closedAt: null,
+      closeReason: null,
+    });
+    setup.store.orders.push(
+      resting('ord-later-entry', 'mt90d', 'entry', 'a later version'),
+      resting('ord-later-exit', 'stfd', 'exit', 'direction turned'),
+      resting('ord-known', 'pc90d', 'entry', 'v8 price composite')
+    );
+    // As the real store: an audit row of a book that is not in TRADER_BOOKS is refused.
+    const append = setup.store.appendAudit.bind(setup.store);
+    setup.store.appendAudit = async (rec) => {
+      if (rec.book !== null && !(TRADER_BOOKS as readonly string[]).includes(rec.book)) {
+        throw new RangeError(`book must be one of ${TRADER_BOOKS.join(', ')}`);
+      }
+      return append(rec);
+    };
+
+    const engine = new TraderEngine(setup.config, setup.deps);
+    await expect(engine.start(T)).resolves.not.toThrow();
+
+    expect(setup.store.orders.map((o) => [o.orderId, o.status, o.closeReason])).toEqual([
+      ['ord-later-entry', 'cancelled', 'engine restart'],
+      ['ord-later-exit', 'cancelled', 'engine restart'],
+      ['ord-known', 'cancelled', 'engine restart'],
+    ]);
+    const rows = setup.store.audit.filter((a) => ['order_cancelled', 'entry_lost', 'exit_lost'].includes(a.kind));
+    expect(rows.map((a) => [a.kind, a.book, (a.detail as { orderId: string }).orderId, (a.detail as { book?: string }).book ?? null])).toEqual([
+      ['order_cancelled', null, 'ord-later-entry', 'mt90d'],
+      ['entry_lost', null, 'ord-later-entry', 'mt90d'],
+      ['order_cancelled', null, 'ord-later-exit', 'stfd'],
+      ['exit_lost', null, 'ord-later-exit', 'stfd'],
+      ['order_cancelled', 'pc90d', 'ord-known', null],
+      ['entry_lost', 'pc90d', 'ord-known', null],
+    ]);
+    // A known book's rows keep their old shape: no book in the detail.
+    expect(rows[4].detail).toEqual({ orderId: 'ord-known', reason: 'engine restart' });
+    // And the engine runs: the next tick is taken.
+    await expect(tickAt(setup, engine, T + 1_000, [100.0, 100.2])).resolves.toBeDefined();
   });
 });

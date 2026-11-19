@@ -501,6 +501,15 @@ describe('runTraderCommand with two rules', () => {
       expect(res.tail.decision.intents).toEqual([]);
       expect(res.tail.decision.skips).toEqual([{ symbol: 'BTCUSDT', reason: 'no_score', score: null }]);
       expect(res.decision.intents.map((i) => i.side)).toEqual(['short']);
+      // Every trend rule shares the one failed read and says why. The PC90 twins have no composite and asked for no window.
+      const tails = (res as unknown as { tails: Array<{ book: string; value: number | null; windowError: string | null }> }).tails;
+      expect(tails.map((t) => [t.book, t.value, t.windowError])).toEqual([
+        ['p1a', null, 'window read failed'],
+        ['t80', null, 'window read failed'],
+        ['t80d', null, 'window read failed'],
+        ['pc90', null, null],
+        ['pc90d', null, null],
+      ]);
     } finally {
       spy.mockRestore();
     }

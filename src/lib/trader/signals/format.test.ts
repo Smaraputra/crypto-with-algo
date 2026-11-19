@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest';
 import { CONTROL_RULE, REENTRY_REASON_SUFFIX } from '@/lib/trader/rules';
 import { P1A_RULE, PC90_RULE, PC90D_RULE, T80_RULE, T80D_RULE } from '@/lib/trader/rules-tail';
 import { computeStopUnit } from '@/lib/trader/stop-unit';
+import { percentileLabel } from '@/lib/trader/rules-managed';
 import type { OHLCV } from '@/types/market';
 import { DEMO_BOOK } from '@/lib/trader/demo/types';
 import type { SignalLevelKey, SignalLevels, SignalReasons, TraderSignalRecord } from './types';
@@ -1466,6 +1467,25 @@ describe('format', () => {
       upperPct: 80,
       lowerPct: 20,
     });
+    // The percentiles are rounded as the engine rounds them in its exit reasons: 0.85 less 0.2 is
+    // 0.6499999999999999 in floating point, the 65th percentile and not the 64th.
+    expect((0.85 - 0.2) * 100).toBeLessThan(65);
+    for (const [upperQ, lowerQ, exitShift] of [
+      [0.85, 0.15, 0.2],
+      [0.9, 0.1, 0.2],
+      [0.8, 0.2, 0.2],
+      [0.95, 0.05, 0.3],
+      [0.7, 0.3, 0.07],
+    ]) {
+      const exit = managedExitOf({ ...PC90D_RULE, upperQ, lowerQ, managed: { restMs: 900_000, exitShift } })!;
+      expect(percentileLabel(upperQ - exitShift)).toBe(`${exit.upperPct}${percentileLabel(upperQ - exitShift).replace(/^-?\d+/, '')}`);
+      expect(percentileLabel(lowerQ + exitShift)).toBe(`${exit.lowerPct}${percentileLabel(lowerQ + exitShift).replace(/^-?\d+/, '')}`);
+    }
+    expect(managedExitOf({ ...PC90D_RULE, upperQ: 0.85, lowerQ: 0.15, managed: { restMs: 900_000, exitShift: 0.2 } })).toEqual({
+      reading: 'price composite',
+      upperPct: 65,
+      lowerPct: 35,
+    });
   });
 
   it('47. Full PC90-DYN short signal exact match, the Long exit line, and a missing time limit.', () => {
@@ -1609,6 +1629,9 @@ describe('format', () => {
     expect(three).toContain('(T80-DYN the 60th for a Long and the 40th for a Short, PC90-DYN the 70th and the 30th, X-DYN the 55th and the 45th)');
     expect(three).toContain('\nEntry Price is the paper fill.\n');
     expect(three).not.toContain('demo venue');
+    // Two mirrored rules are named with "are".
+    const twoMirrored = recordOutput(formatLegendMessage([CONTROL, { ...P1A, mirrored: true }]));
+    expect(twoMirrored).toContain('Entry Price is the paper fill. Only CONTROL and P1-A are repeated on the demo venue.');
 
     // The default is every rule that posts.
     expect(formatLegendMessage()).toBe(formatLegendMessage(SIGNAL_RULES));

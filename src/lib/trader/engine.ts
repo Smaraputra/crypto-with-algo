@@ -49,7 +49,7 @@ import {
 } from './rules-tail';
 import { readingOf } from './reading-kinds';
 import { trendOfComponents } from './trend-readings';
-import { READING_KINDS } from './types';
+import { READING_KINDS, TRADER_BOOKS } from './types';
 import type {
   OrderStatus,
   PositionStatus,
@@ -548,9 +548,17 @@ export class TraderEngine {
       this.log('error', { event: 'books_not_configured_check_failed', error: String(err) });
     }
 
-    // 2. Orders left in status resting belong to an earlier process and cannot be resting in this broker
+    // 2. Orders left in status resting belong to an earlier process and cannot be resting in this broker.
+    // An order of a book this image does not know (after a rollback below the version that added the
+    // book) is cancelled like any other, and its audit rows name the book in their detail: an audit row
+    // cannot carry an unknown book, and a start that stopped there would cancel one order per restart
+    // while no book traded.
+    const knownBooks = new Set<string>(TRADER_BOOKS);
     const restingOrders = await this.deps.store.listOrders({ status: 'resting', limit: 1000 });
     for (const order of restingOrders) {
+      const bookKnown = knownBooks.has(order.book);
+      const auditBook = bookKnown ? order.book : null;
+      const unknownBook = bookKnown ? {} : { book: String(order.book) };
       await this.deps.store.closeOrder(order.orderId, {
         status: 'cancelled',
         closedAt: now,
@@ -561,9 +569,9 @@ export class TraderEngine {
         kind: 'order_cancelled',
         caller: 'engine',
         engineVersion: this.config.engineVersion,
-        book: order.book,
+        book: auditBook,
         symbol: order.symbol,
-        detail: { orderId: order.orderId, reason: 'engine restart' },
+        detail: { orderId: order.orderId, reason: 'engine restart', ...unknownBook },
       });
       // What the cancel lost: an entry is lost, an exit is lost unless it was a time stop, which fires
       // again on its own.
@@ -573,9 +581,9 @@ export class TraderEngine {
           kind: 'entry_lost',
           caller: 'engine',
           engineVersion: this.config.engineVersion,
-          book: order.book,
+          book: auditBook,
           symbol: order.symbol,
-          detail: { orderId: order.orderId, symbol: order.symbol, signalBarT: order.signalBarT, cause: 'engine restart' },
+          detail: { orderId: order.orderId, symbol: order.symbol, signalBarT: order.signalBarT, cause: 'engine restart', ...unknownBook },
         });
       } else if (order.reason !== TIME_STOP_REASON) {
         await this.deps.store.appendAudit({
@@ -583,9 +591,9 @@ export class TraderEngine {
           kind: 'exit_lost',
           caller: 'engine',
           engineVersion: this.config.engineVersion,
-          book: order.book,
+          book: auditBook,
           symbol: order.symbol,
-          detail: { orderId: order.orderId, positionId: order.positionId, reason: order.reason, cause: 'engine restart' },
+          detail: { orderId: order.orderId, positionId: order.positionId, reason: order.reason, cause: 'engine restart', ...unknownBook },
         });
       }
     }
