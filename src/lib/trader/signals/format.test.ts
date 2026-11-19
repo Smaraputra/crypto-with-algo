@@ -1,6 +1,8 @@
 import { describe, it, expect } from 'vitest';
 import { CONTROL_RULE, REENTRY_REASON_SUFFIX } from '@/lib/trader/rules';
 import { MT90_RULE, MT90D_RULE, P1A_RULE, PC90_RULE, PC90D_RULE, T80_RULE, T80D_RULE } from '@/lib/trader/rules-tail';
+import { FLIP_DIRECTION, STF_RULE, STFD_RULE, directionExits, flipReasonText } from '@/lib/trader/rules-flip';
+import { computeSuperTrend } from '@/lib/indicators/supertrend';
 import { computeStopUnit } from '@/lib/trader/stop-unit';
 import { percentileLabel } from '@/lib/trader/rules-managed';
 import type { OHLCV } from '@/types/market';
@@ -10,7 +12,10 @@ import {
   SIGNAL_RULES,
   TAIL_READING_WORDS,
   describeControlRule,
+  describeFlipRule,
   describeTailRule,
+  directionExitOf,
+  isDirectionExit,
   managedExitOf,
   signalRuleOf,
   type SignalRule,
@@ -57,6 +62,7 @@ const P1A = SIGNAL_RULES[1];
 const T80D = SIGNAL_RULES[2];
 const PC90D = SIGNAL_RULES[3];
 const MT90D = SIGNAL_RULES[4];
+const STFD = SIGNAL_RULES[5];
 
 describe('format', () => {
   const outputsToAudit: string[] = [];
@@ -617,13 +623,14 @@ describe('format', () => {
     const expectedLegend = [
       'LEGEND',
       '',
-      'Each SIGNAL is an entry by one of five paper rules on a Binance USDT-M perpetual, named in its RULE line.',
+      'Each SIGNAL is an entry by one of six paper rules on a Binance USDT-M perpetual, named in its RULE line.',
       'CONTROL: v8 score of the closed 4h bar above +28 (Long) or below -28 (Short). Market entry, exit after 16h. TP and SL are not traded.',
       "P1-A: v8 trend reading of the closed 4h bar in the coin's top 10% of the last 180 days and above 0 (Long), or bottom 10% and below 0 (Short). Market entry, exit after 16h. TP and SL are not traded.",
       "T80-DYN: v8 trend reading of the closed 4h bar in the coin's top 20% of the last 180 days and above 0 (Long), or bottom 20% and below 0 (Short). Limit entry, real stop, exits when the trend fades or after 24h. TP is not traded.",
       "PC90-DYN: v8 price composite (trend, momentum, volume, volatility) of the closed 4h bar in the coin's top 10% of the last 180 days and above 0 (Long), or bottom 10% and below 0 (Short). Limit entry, real stop, exits when the composite fades or after 24h. TP is not traded.",
       "MT90-DYN: v8 trend reading of the closed 4h bar in the coin's top 10% of the last 180 days and above 0 (Long), or bottom 10% and below 0 (Short), with momentum above (Long) or below (Short) its 180-day median. Limit entry, real stop, exits when the trend fades or after 24h. TP is not traded.",
-      "T80-DYN, PC90-DYN and MT90-DYN in detail: a post-only limit entry at the bar's close or the touch, whichever is the better price, then market when the limit is rejected or has not filled in 15 minutes. The real stop is 2u from the fill (at least 0.5%, at most 25%) and closes at market. Each exits at a 4h close where the reading it ranks is back inside its exit percentile (T80-DYN the 60th for a Long and the 40th for a Short, PC90-DYN the 70th and the 30th, MT90-DYN the 70th and the 30th) or has crossed 0, within 24 hours, by a limit at the touch that goes to market after 15 minutes.",
+      'STF-DYN: SuperTrend (10, 3) of the closed 4h bar turns up with the v8 trend reading above 0 (Long), or turns down with it below 0 (Short). Limit entry, real stop, exits when SuperTrend turns back or after 24h. TP is not traded.',
+      "T80-DYN, PC90-DYN, MT90-DYN and STF-DYN in detail: a post-only limit entry at the bar's close or the touch, whichever is the better price, then market when the limit is rejected or has not filled in 15 minutes. The real stop is 2u from the fill (at least 0.5%, at most 25%) and closes at market. T80-DYN, PC90-DYN and MT90-DYN each exit at a 4h close where the reading it ranks is back inside its exit percentile (T80-DYN the 60th for a Long and the 40th for a Short, PC90-DYN the 70th and the 30th, MT90-DYN the 70th and the 30th) or has crossed 0, within 24 hours, by a limit at the touch that goes to market after 15 minutes. STF-DYN exits at a 4h close where SuperTrend has turned against the position, with the same time limit and the same limit order.",
       "Levels: u is the coin's median 4h true range over the last 1000 bars. TP1 2u, TP2 4u, SL1 1u, SL2 2u. The stop of a dynamic rule is its SL2.",
       'Each rule holds at most one position per coin. Different rules can hold the same coin, also in opposite directions.',
       'Entry Price is the paper fill. Only CONTROL is repeated on the demo venue.',
@@ -643,7 +650,7 @@ describe('format', () => {
     expect(testMsg).not.toContain('T80-DYN');
   });
 
-  it('29. The five rules: books and rule ids are the engine`s, only the control is mirrored on the demo venue, t80d, pc90d and mt90d are managed and carry their exit words, each has its own description.', () => {
+  it('29. The six rules: books and rule ids are the engine`s, only the control is mirrored on the demo venue, t80d, pc90d, mt90d and stfd are managed and carry their exit words, each has its own description.', () => {
     expect(SIGNAL_RULES).toEqual([
       {
         book: 'control',
@@ -695,13 +702,26 @@ describe('format', () => {
         managed: true,
         exit: { reading: 'trend reading', upperPct: 70, lowerPct: 30 },
       },
+      {
+        book: 'stfd',
+        ruleId: 'stfd-supertrend-flip-managed-perp-4h',
+        tag: 'STF-DYN',
+        description: describeFlipRule(STFD_RULE),
+        reasonFocus: 'trend',
+        mirrored: false,
+        managed: true,
+        exit: { direction: 'SuperTrend' },
+      },
     ]);
+    expect([STFD.book, STFD.ruleId]).toEqual([STFD_RULE.book, STFD_RULE.ruleId]);
+    expect(signalRuleOf({ book: 'stfd', ruleId: 'stfd-supertrend-flip-managed-perp-4h' })).toBe(STFD);
+    expect(signalRuleOf({ book: 'stf', ruleId: 'stf-supertrend-flip-perp-4h' }).tag).toBe('stf-supertrend-flip-perp-4h');
     expect([PC90D.book, PC90D.ruleId]).toEqual([PC90D_RULE.book, PC90D_RULE.ruleId]);
     expect([MT90D.book, MT90D.ruleId]).toEqual([MT90D_RULE.book, MT90D_RULE.ruleId]);
-    expect(new Set(SIGNAL_RULES.map((r) => r.tag)).size).toBe(5);
-    expect(new Set(SIGNAL_RULES.map((r) => r.description)).size).toBe(5);
+    expect(new Set(SIGNAL_RULES.map((r) => r.tag)).size).toBe(6);
+    expect(new Set(SIGNAL_RULES.map((r) => r.description)).size).toBe(6);
     expect([T80D.book, T80D.ruleId]).toEqual([T80D_RULE.book, T80D_RULE.ruleId]);
-    expect(SIGNAL_RULES.filter((r) => r.managed).map((r) => r.book)).toEqual(['t80d', 'pc90d', 'mt90d']);
+    expect(SIGNAL_RULES.filter((r) => r.managed).map((r) => r.book)).toEqual(['t80d', 'pc90d', 'mt90d', 'stfd']);
     expect([CONTROL.book, CONTROL.ruleId]).toEqual([CONTROL_RULE.book, CONTROL_RULE.ruleId]);
     expect([P1A.book, P1A.ruleId]).toEqual([P1A_RULE.book, P1A_RULE.ruleId]);
     expect(SIGNAL_RULES.filter((r) => r.mirrored).map((r) => r.book)).toEqual([DEMO_BOOK]);
@@ -714,7 +734,7 @@ describe('format', () => {
     expect(signalRuleOf({ book: 'pc90d', ruleId: 'pc90d-price4-tail-managed-perp-4h' })).toBe(PC90D);
     // The static twins post nothing: their rows would read as an unknown book.
     expect(signalRuleOf({ book: 'pc90', ruleId: 'pc90-price4-tail-perp-4h' }).tag).toBe('pc90-price4-tail-perp-4h');
-    expect(SIGNAL_RULES.some((r) => r.book === 'pc90' || r.book === 't80' || r.book === 'mt90')).toBe(false);
+    expect(SIGNAL_RULES.some((r) => r.book === 'pc90' || r.book === 't80' || r.book === 'mt90' || r.book === 'stf')).toBe(false);
     expect(signalRuleOf({ book: 'mt90d', ruleId: 'mt90d-trend-momentum-gate-managed-perp-4h' })).toBe(MT90D);
     // A book no rule here trades: named by its rule id, never mirrored, fallback description.
     expect(signalRuleOf({ book: 'manual', ruleId: 'some-rule' })).toEqual({
@@ -1414,6 +1434,7 @@ describe('format', () => {
     expect(text).toContain(`${T80D.tag}: ${T80D.description}`);
     expect(text).toContain(`${PC90D.tag}: ${PC90D.description}`);
     expect(text).toContain(`${MT90D.tag}: ${MT90D.description}`);
+    expect(text).toContain(`${STFD.tag}: ${STFD.description}`);
   });
 
   it('45. No signal text of any rule, fallback rule, touch, demo, close, legend or test message contains banned words.', () => {
@@ -1734,6 +1755,187 @@ describe('format', () => {
     expect(MT90_RULE.managed).toBeUndefined();
     // A gate on another window length names that length.
     expect(describeTailRule({ ...MT90D_RULE, lookbackBars: 540 })).toContain('its 90-day median.');
+  });
+
+  it('52. Full STF-DYN signal exact match for both sides: the turn in its description and its first reason line, the exit on the direction, the real stop, no SL lines.', () => {
+    const levels: SignalLevels = {
+      unitPct: 0.01,
+      sl1Pct: 0.01,
+      sl2Pct: 0.02,
+      tp1Pct: 0.02,
+      tp2Pct: 0.04,
+      flooredOrCapped: false,
+      bars: 1001,
+      tick: 0.01,
+      tp1: 102,
+      tp2: 104,
+      sl1: 99,
+      sl2: 98,
+    };
+    const long = recordOutput(
+      formatSignalMessage({
+        signal: {
+          symbol: 'SOLUSDT',
+          side: 'long',
+          entryPrice: 100,
+          entryT: Date.UTC(2026, 10, 19, 16, 1),
+          timeStopAt: Date.UTC(2026, 10, 20, 16),
+          levels,
+          reasons: {
+            lines: [`${flipReasonText({ interval: '4h', side: 'long', trend: 12.3 })}; market after the limit rested 15 min unfilled`, 'SuperTrend bullish', 'Against: Price below SMA200'],
+            source: 'recomputed',
+            parityOk: true,
+            dScore: 0,
+          },
+          postable: 'normal',
+          managed: { stopPrice: 98, entryKind: 'limit' },
+        },
+        rule: STFD,
+        lateMinutes: 0,
+        maxChars: 4096,
+      })
+    );
+    expect(long).toBe(
+      [
+        'SIGNAL',
+        '',
+        'RULE: STF-DYN',
+        'DESCRIPTION: SuperTrend (10, 3) of the closed 4h bar turns up with the v8 trend reading above 0 (Long), or turns down with it below 0 (Short). Limit entry, real stop, exits when SuperTrend turns back or after 24h. TP is not traded.',
+        'PAIR: SOL/USDT',
+        'DIRECTION: Long',
+        'Entry Price: 100.00 (limit fill)',
+        'Stop: 98.00 (-2.00%)',
+        'TP1: 102.00 (+2.00%)',
+        'TP2: 104.00 (+4.00%)',
+        'Exit: at a 4h close when SuperTrend turns down, by 2026-11-20 16:00 UTC at the latest',
+        '',
+        'Reason',
+        '- SuperTrend turned up on perp 4h bars, v8 trend 12.30 above 0',
+        '- SuperTrend bullish',
+        '- Against: Price below SMA200',
+      ].join('\n')
+    );
+    const short = recordOutput(
+      formatSignalMessage({
+        signal: {
+          symbol: 'SOLUSDT',
+          side: 'short',
+          entryPrice: 100,
+          entryT: Date.UTC(2026, 10, 19, 16, 1),
+          timeStopAt: null,
+          levels: { ...levels, tp1: 98, tp2: 96, sl1: 101, sl2: 102 },
+          reasons: {
+            lines: [flipReasonText({ interval: '4h', side: 'short', trend: -7.5 })],
+            source: 'recomputed',
+            parityOk: true,
+            dScore: 0,
+          },
+          postable: 'normal',
+          managed: { stopPrice: 102, entryKind: 'reentry' },
+        },
+        rule: STFD,
+        lateMinutes: 0,
+        maxChars: 4096,
+      })
+    );
+    expect(short.split('\n').slice(5, 11)).toEqual([
+      'DIRECTION: Short',
+      'Entry Price: 100.00 (market re-entry)',
+      'Stop: 102.00 (-2.00%)',
+      'TP1: 98.00 (+2.00%)',
+      'TP2: 96.00 (+4.00%)',
+      'Exit: at a 4h close when SuperTrend turns up, time limit not set',
+    ]);
+    expect(short).toContain('- SuperTrend turned down on perp 4h bars, v8 trend -7.50 below 0');
+    for (const text of [long, short]) {
+      expect(text).not.toMatch(/SL1|SL2|percentile|overlay|Status:|validated|override|advice/);
+    }
+  });
+
+  it('53. The STF-DYN texts state the values of STFD_RULE, its static twin and the direction it reads: SuperTrend 10 and 3, the 4h bar, a direction exit, 15 minutes, 2u, 24 hours, 16 hours. A change of any of them must change the texts.', () => {
+    expect(STFD_RULE).toEqual({
+      kind: 'flip',
+      ruleId: 'stfd-supertrend-flip-managed-perp-4h',
+      book: 'stfd',
+      interval: '4h',
+      holdBars: 4,
+      sizeFraction: 0.1,
+      maxEntryDelayMs: 600_000,
+      managed: { restMs: 900_000, stopUnits: 2, exit: 'direction', maxHoldBars: 6 },
+    });
+    expect(STF_RULE).toEqual({ ...STFD_RULE, ruleId: 'stf-supertrend-flip-perp-4h', book: 'stf', managed: undefined });
+    expect('managed' in STF_RULE).toBe(false);
+    // The managed plan of the other dynamic rules, with the direction in place of the reading exit.
+    expect({ ...STFD_RULE.managed, exit: undefined, exitShift: 0.2 }).toEqual({ ...T80D_RULE.managed, exit: undefined });
+    expect(FLIP_DIRECTION).toEqual({ name: 'SuperTrend', period: 10, multiplier: 3 });
+    // 10 and 3 are the defaults of the SuperTrend the trend category votes with.
+    const candles: OHLCV[] = Array.from({ length: 80 }, (_, i) => {
+      const mid = 100 + 12 * Math.sin(i / 5) + (i % 7) - 3;
+      return { timestamp: i * 14_400_000, open: mid - 1, high: mid + 3, low: mid - 3, close: mid + ((i % 3) - 1), volume: 1000 };
+    });
+    const byDefault = computeSuperTrend(candles);
+    expect(byDefault).toEqual(computeSuperTrend(candles, FLIP_DIRECTION.period, FLIP_DIRECTION.multiplier));
+    expect(byDefault).not.toEqual(computeSuperTrend(candles, FLIP_DIRECTION.period + 1, FLIP_DIRECTION.multiplier));
+    expect(byDefault).not.toEqual(computeSuperTrend(candles, FLIP_DIRECTION.period, FLIP_DIRECTION.multiplier + 1));
+
+    expect(describeFlipRule(STFD_RULE)).toBe(
+      'SuperTrend (10, 3) of the closed 4h bar turns up with the v8 trend reading above 0 (Long), or turns down with it below 0 (Short). Limit entry, real stop, exits when SuperTrend turns back or after 24h. TP is not traded.'
+    );
+    expect(describeFlipRule(STF_RULE)).toBe(
+      'SuperTrend (10, 3) of the closed 4h bar turns up with the v8 trend reading above 0 (Long), or turns down with it below 0 (Short). Market entry, exit after 16h. TP and SL are not traded.'
+    );
+    // The texts follow the rule: another time limit, another hold, a managed plan without the direction exit.
+    expect(describeFlipRule({ ...STFD_RULE, managed: { ...STFD_RULE.managed!, maxHoldBars: 3 } })).toContain('exits when SuperTrend turns back or after 12h.');
+    expect(describeFlipRule({ ...STFD_RULE, managed: { restMs: 900_000, stopUnits: 2 } })).toContain('Limit entry, real stop, exits after 16h. TP is not traded.');
+    expect(describeFlipRule({ ...STF_RULE, holdBars: 2 })).toContain('Market entry, exit after 8h.');
+    expect(directionExitOf(STFD_RULE)).toEqual({ direction: 'SuperTrend' });
+    expect(directionExitOf(STF_RULE)).toBeNull();
+    expect(directionExitOf({ ...STFD_RULE, managed: { restMs: 900_000, stopUnits: 2 } })).toBeNull();
+    expect(isDirectionExit({ direction: 'SuperTrend' })).toBe(true);
+    expect(isDirectionExit({ reading: 'trend reading', upperPct: 60, lowerPct: 40 })).toBe(false);
+    // The exit line's words are the engine's: a long leaves on a turn down, a short on a turn up.
+    const turned = directionExits({
+      readings: [
+        { symbol: 'A', direction: -1 },
+        { symbol: 'B', direction: 1 },
+      ],
+      open: [
+        { positionId: 'a', symbol: 'A', side: 'long', exitPending: false },
+        { positionId: 'b', symbol: 'B', side: 'short', exitPending: false },
+      ],
+    });
+    expect(turned.exits.map((x) => x.reason)).toEqual(['direction turned: SuperTrend down', 'direction turned: SuperTrend up']);
+    // The legend states 15 minutes, 2u and 24 hours for every dynamic rule, STF-DYN included.
+    expect([STFD_RULE.managed?.restMs, STFD_RULE.managed?.stopUnits, STFD_RULE.managed?.maxHoldBars]).toEqual([900_000, 2, 6]);
+  });
+
+  it('54. The legend names how each dynamic rule leaves: a rule with a direction exit alone, beside one reading rule, beside several, and two direction rules.', () => {
+    const alone = recordOutput(formatLegendMessage([CONTROL, STFD]));
+    expect(alone.split('\n')[5]).toBe(
+      "STF-DYN in detail: a post-only limit entry at the bar's close or the touch, whichever is the better price, then market when the limit is rejected or has not filled in 15 minutes. The real stop is 2u from the fill (at least 0.5%, at most 25%) and closes at market. It exits at a 4h close where SuperTrend has turned against the position, within 24 hours, by a limit at the touch that goes to market after 15 minutes."
+    );
+    expect(alone).not.toContain('percentile');
+
+    const beside = recordOutput(formatLegendMessage([T80D, STFD]));
+    expect(beside).toContain(
+      'closes at market. T80-DYN exits at a 4h close where the reading it ranks is back inside its exit percentile (T80-DYN the 60th for a Long and the 40th for a Short) or has crossed 0, within 24 hours, by a limit at the touch that goes to market after 15 minutes. STF-DYN exits at a 4h close where SuperTrend has turned against the position, with the same time limit and the same limit order.'
+    );
+    expect(beside).toContain('T80-DYN and STF-DYN in detail:');
+
+    const second: SignalRule = { ...STFD, tag: 'Y-DYN' };
+    const two = recordOutput(formatLegendMessage([T80D, PC90D, STFD, second]));
+    expect(two).toContain('T80-DYN and PC90-DYN each exit at a 4h close where the reading it ranks');
+    expect(two).toContain('STF-DYN and Y-DYN each exit at a 4h close where SuperTrend has turned against the position, with the same time limit and the same limit order.');
+    const onlyTurns = recordOutput(formatLegendMessage([STFD, second]));
+    expect(onlyTurns).toContain('Each exits at a 4h close where SuperTrend has turned against the position, within 24 hours, by a limit at the touch that goes to market after 15 minutes.');
+
+    // Rules that leave on their reading only keep the earlier wording.
+    const readingOnly = recordOutput(formatLegendMessage([T80D, PC90D, MT90D]));
+    expect(readingOnly).toContain('closes at market. Each exits at a 4h close where the reading it ranks is back inside its exit percentile (');
+    // The legend of the six rules.
+    const all = formatLegendMessage();
+    expect(all.length).toBeLessThan(4096);
+    expect(all.split('\n')).toHaveLength(14);
   });
 
   it('28. No function\'s output contains an em dash, an en dash or an emoji (assert over every output of this test file), and none is longer than 4096 characters.', () => {
