@@ -24,6 +24,7 @@ import {
   runTraderCommand,
   type TraderCliDeps,
 } from '@/lib/trader/commands';
+import { writeFully } from '@/lib/write-fully';
 
 export { runTraderCommand, type TraderCliDeps };
 
@@ -47,7 +48,7 @@ export async function main(argv: readonly string[]): Promise<number> {
     connected = true;
 
     const result = await runTraderCommand(parsed, defaultTraderDeps(), 'cli');
-    console.log(JSON.stringify(result, null, 2));
+    await writeFully(`${JSON.stringify(result, null, 2)}\n`);
     return 0;
   } catch (err) {
     let message = 'internal error';
