@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed: the trader CLI cut its JSON short when piped
+- **Why:** `scripts/ops/trader.ts` printed its result with `console.log` and then called `process.exit`. Node writes to a pipe asynchronously, so a large result was cut at whatever the pipe had taken: on the VPS `audit --limit 1000` returned 65,536 to 196,608 of its 252,671 bytes, and the operator check script failed to parse it. Output written to a file was complete.
+- **Fix:** the CLI writes its result through `writeFully` (`src/lib/write-fully.ts`), which resolves once the stream has handed the whole text on, and only then exits. A stream error (a reader that went away) rejects it and ends the command with exit code 1 instead of an uncaught error.
+- **Test:** `src/lib/write-fully.test.ts` runs a child process that writes 4 MiB through a pipe and exits at once, and checks that every byte arrives.
+
 ### Added: engine version 4, the PC90 signal in two paired paper books, and PC90-DYN on the signal channel
 - **Why:** the owner's go of 2026-11-18 for engine versions 4 to 6 ("each of this as their own engine version", "Live as each is ready"; plan `~/.claude/plans/see-claude-plans-see-claude-plans-synthe-scalable-whistle.md`, design `~/.claude/plans/synthetic-stirring-crown.md`). Version 4 is the second paired signal on the dynamic layer of version 3.
 - **What it validates:** nothing. PC90 is an unvalidated paper rule on a new signal, run by the owner's override as a paired forward record. No historical return was read, so the ledger stays at 4,514. With six rule books the best pair will look good by luck: nothing is promoted from these records.
