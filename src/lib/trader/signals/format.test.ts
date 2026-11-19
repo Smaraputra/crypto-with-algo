@@ -1,15 +1,18 @@
 import { describe, it, expect } from 'vitest';
 import { CONTROL_RULE, REENTRY_REASON_SUFFIX } from '@/lib/trader/rules';
-import { P1A_RULE, T80_RULE, T80D_RULE } from '@/lib/trader/rules-tail';
+import { P1A_RULE, PC90_RULE, PC90D_RULE, T80_RULE, T80D_RULE } from '@/lib/trader/rules-tail';
 import { computeStopUnit } from '@/lib/trader/stop-unit';
 import type { OHLCV } from '@/types/market';
 import { DEMO_BOOK } from '@/lib/trader/demo/types';
 import type { SignalLevelKey, SignalLevels, SignalReasons, TraderSignalRecord } from './types';
 import {
   SIGNAL_RULES,
+  TAIL_READING_WORDS,
   describeControlRule,
   describeTailRule,
+  managedExitOf,
   signalRuleOf,
+  type SignalRule,
 } from './types';
 import type { SignalRecord } from './record';
 import {
@@ -51,6 +54,7 @@ const timeStopNov18 = Date.UTC(2026, 10, 18, 8, 0);
 const CONTROL = SIGNAL_RULES[0];
 const P1A = SIGNAL_RULES[1];
 const T80D = SIGNAL_RULES[2];
+const PC90D = SIGNAL_RULES[3];
 
 describe('format', () => {
   const outputsToAudit: string[] = [];
@@ -608,17 +612,20 @@ describe('format', () => {
   });
 
   it('27. formatLegendMessage equals the text above exactly. formatTestMessage starts with TEST, not a signal.', () => {
-    const expectedLegend =
-      'LEGEND\n\n' +
-      'Each SIGNAL is an entry by one of three paper rules on a Binance USDT-M perpetual, named in its RULE line.\n' +
-      'CONTROL: ' + CONTROL.description + '\n' +
-      'P1-A: ' + P1A.description + '\n' +
-      'T80-DYN: ' + T80D.description + '\n' +
-      "T80-DYN in detail: a post-only limit entry at the bar's close or the touch, whichever is the better price, then market when the limit is rejected or has not filled in 15 minutes. Its real stop is 2u from the fill (at least 0.5%, at most 25%) and closes at market. It exits at a 4h close where the reading is back inside its 60th (Long) or 40th (Short) percentile or has crossed 0, within 24 hours, by a limit at the touch that goes to market after 15 minutes.\n" +
-      "Levels: u is the coin's median 4h true range over the last 1000 bars. TP1 2u, TP2 4u, SL1 1u, SL2 2u. The T80-DYN stop is its SL2.\n" +
-      'Each rule holds at most one position per coin. Different rules can hold the same coin, also in opposite directions.\n' +
-      'Entry Price is the paper fill. Only CONTROL is repeated on the demo venue.\n' +
-      "Replies under a signal report the levels touched and the close, with the rule's running record.";
+    const expectedLegend = [
+      'LEGEND',
+      '',
+      'Each SIGNAL is an entry by one of four paper rules on a Binance USDT-M perpetual, named in its RULE line.',
+      'CONTROL: v8 score of the closed 4h bar above +28 (Long) or below -28 (Short). Market entry, exit after 16h. TP and SL are not traded.',
+      "P1-A: v8 trend reading of the closed 4h bar in the coin's top 10% of the last 180 days and above 0 (Long), or bottom 10% and below 0 (Short). Market entry, exit after 16h. TP and SL are not traded.",
+      "T80-DYN: v8 trend reading of the closed 4h bar in the coin's top 20% of the last 180 days and above 0 (Long), or bottom 20% and below 0 (Short). Limit entry, real stop, exits when the trend fades or after 24h. TP is not traded.",
+      "PC90-DYN: v8 price composite (trend, momentum, volume, volatility) of the closed 4h bar in the coin's top 10% of the last 180 days and above 0 (Long), or bottom 10% and below 0 (Short). Limit entry, real stop, exits when the composite fades or after 24h. TP is not traded.",
+      "T80-DYN and PC90-DYN in detail: a post-only limit entry at the bar's close or the touch, whichever is the better price, then market when the limit is rejected or has not filled in 15 minutes. The real stop is 2u from the fill (at least 0.5%, at most 25%) and closes at market. Each exits at a 4h close where its reading is back inside its exit percentile (T80-DYN the 60th for a Long and the 40th for a Short, PC90-DYN the 70th and the 30th) or has crossed 0, within 24 hours, by a limit at the touch that goes to market after 15 minutes.",
+      "Levels: u is the coin's median 4h true range over the last 1000 bars. TP1 2u, TP2 4u, SL1 1u, SL2 2u. The stop of a dynamic rule is its SL2.",
+      'Each rule holds at most one position per coin. Different rules can hold the same coin, also in opposite directions.',
+      'Entry Price is the paper fill. Only CONTROL is repeated on the demo venue.',
+      "Replies under a signal report the levels touched and the close, with the rule's running record.",
+    ].join('\n');
 
     const legend = recordOutput(formatLegendMessage());
     expect(legend).toBe(expectedLegend);
@@ -633,7 +640,7 @@ describe('format', () => {
     expect(testMsg).not.toContain('T80-DYN');
   });
 
-  it('29. The three rules: books and rule ids are the engine`s, only the control is mirrored on the demo venue, only t80d is managed, each has its own description.', () => {
+  it('29. The four rules: books and rule ids are the engine`s, only the control is mirrored on the demo venue, t80d and pc90d are managed and carry their exit words, each has its own description.', () => {
     expect(SIGNAL_RULES).toEqual([
       {
         book: 'control',
@@ -643,6 +650,7 @@ describe('format', () => {
         reasonFocus: 'composite',
         mirrored: true,
         managed: false,
+        exit: null,
       },
       {
         book: 'p1a',
@@ -652,6 +660,7 @@ describe('format', () => {
         reasonFocus: 'trend',
         mirrored: false,
         managed: false,
+        exit: null,
       },
       {
         book: 't80d',
@@ -661,10 +670,24 @@ describe('format', () => {
         reasonFocus: 'trend',
         mirrored: false,
         managed: true,
+        exit: { reading: 'trend reading', upperPct: 60, lowerPct: 40 },
+      },
+      {
+        book: 'pc90d',
+        ruleId: 'pc90d-price4-tail-managed-perp-4h',
+        tag: 'PC90-DYN',
+        description: describeTailRule(PC90D_RULE),
+        reasonFocus: 'price4',
+        mirrored: false,
+        managed: true,
+        exit: { reading: 'price composite', upperPct: 70, lowerPct: 30 },
       },
     ]);
+    expect([PC90D.book, PC90D.ruleId]).toEqual([PC90D_RULE.book, PC90D_RULE.ruleId]);
+    expect(new Set(SIGNAL_RULES.map((r) => r.tag)).size).toBe(4);
+    expect(new Set(SIGNAL_RULES.map((r) => r.description)).size).toBe(4);
     expect([T80D.book, T80D.ruleId]).toEqual([T80D_RULE.book, T80D_RULE.ruleId]);
-    expect(SIGNAL_RULES.filter((r) => r.managed).map((r) => r.book)).toEqual(['t80d']);
+    expect(SIGNAL_RULES.filter((r) => r.managed).map((r) => r.book)).toEqual(['t80d', 'pc90d']);
     expect([CONTROL.book, CONTROL.ruleId]).toEqual([CONTROL_RULE.book, CONTROL_RULE.ruleId]);
     expect([P1A.book, P1A.ruleId]).toEqual([P1A_RULE.book, P1A_RULE.ruleId]);
     expect(SIGNAL_RULES.filter((r) => r.mirrored).map((r) => r.book)).toEqual([DEMO_BOOK]);
@@ -674,6 +697,10 @@ describe('format', () => {
     expect(signalRuleOf({ book: 'p1a', ruleId: 'p1a-trend-tail-perp-4h' })).toBe(P1A);
     expect(signalRuleOf({ book: 'p1a', ruleId: 'control-v8-perp-4h' })).toBe(P1A);
     expect(signalRuleOf({ book: 't80d', ruleId: 't80d-trend-tail-managed-perp-4h' })).toBe(T80D);
+    expect(signalRuleOf({ book: 'pc90d', ruleId: 'pc90d-price4-tail-managed-perp-4h' })).toBe(PC90D);
+    // The static twins post nothing: their rows would read as an unknown book.
+    expect(signalRuleOf({ book: 'pc90', ruleId: 'pc90-price4-tail-perp-4h' }).tag).toBe('pc90-price4-tail-perp-4h');
+    expect(SIGNAL_RULES.some((r) => r.book === 'pc90' || r.book === 't80')).toBe(false);
     // A book no rule here trades: named by its rule id, never mirrored, fallback description.
     expect(signalRuleOf({ book: 'manual', ruleId: 'some-rule' })).toEqual({
       book: 'manual',
@@ -683,6 +710,7 @@ describe('format', () => {
       reasonFocus: 'composite',
       mirrored: false,
       managed: false,
+      exit: null,
     });
   });
 
@@ -1369,6 +1397,7 @@ describe('format', () => {
     expect(text).toContain(`${CONTROL.tag}: ${CONTROL.description}`);
     expect(text).toContain(`${P1A.tag}: ${P1A.description}`);
     expect(text).toContain(`${T80D.tag}: ${T80D.description}`);
+    expect(text).toContain(`${PC90D.tag}: ${PC90D.description}`);
   });
 
   it('45. No signal text of any rule, fallback rule, touch, demo, close, legend or test message contains banned words.', () => {
@@ -1409,6 +1438,181 @@ describe('format', () => {
         expect(output).not.toContain(banned);
       }
     }
+  });
+
+  it('46. describeTailRule names the reading of the rule: the PC90 twins read the price composite, the texts of the trend rules are the approved ones, and the exit words of a managed rule are its own quantiles less the shift.', () => {
+    expect(describeTailRule(PC90D_RULE)).toBe(
+      "v8 price composite (trend, momentum, volume, volatility) of the closed 4h bar in the coin's top 10% of the last 180 days and above 0 (Long), or bottom 10% and below 0 (Short). Limit entry, real stop, exits when the composite fades or after 24h. TP is not traded."
+    );
+    expect(describeTailRule(PC90_RULE)).toBe(
+      "v8 price composite (trend, momentum, volume, volatility) of the closed 4h bar in the coin's top 10% of the last 180 days and above 0 (Long), or bottom 10% and below 0 (Short). Market entry, exit after 16h. TP and SL are not traded."
+    );
+    expect(describeTailRule({ ...P1A_RULE, reading: 'momentum' })).toBe(
+      "v8 momentum reading of the closed 4h bar in the coin's top 10% of the last 180 days and above 0 (Long), or bottom 10% and below 0 (Short). Market entry, exit after 16h. TP and SL are not traded."
+    );
+    expect(describeTailRule(T80D_RULE)).toBe(
+      "v8 trend reading of the closed 4h bar in the coin's top 20% of the last 180 days and above 0 (Long), or bottom 20% and below 0 (Short). Limit entry, real stop, exits when the trend fades or after 24h. TP is not traded."
+    );
+    expect(Object.keys(TAIL_READING_WORDS)).toEqual(['trend', 'price4', 'momentum']);
+
+    expect(managedExitOf(T80D_RULE)).toEqual({ reading: 'trend reading', upperPct: 60, lowerPct: 40 });
+    expect(managedExitOf(PC90D_RULE)).toEqual({ reading: 'price composite', upperPct: 70, lowerPct: 30 });
+    expect(managedExitOf(P1A_RULE)).toBeNull();
+    expect(managedExitOf(PC90_RULE)).toBeNull();
+    // A managed plan without an information exit has no exit words.
+    expect(managedExitOf({ ...PC90D_RULE, managed: { restMs: 900_000, stopUnits: 2, maxHoldBars: 6 } })).toBeNull();
+    expect(managedExitOf({ ...PC90D_RULE, upperQ: 0.95, lowerQ: 0.05, managed: { restMs: 900_000, exitShift: 0.15 } })).toEqual({
+      reading: 'price composite',
+      upperPct: 80,
+      lowerPct: 20,
+    });
+  });
+
+  it('47. Full PC90-DYN short signal exact match, the Long exit line, and a missing time limit.', () => {
+    const levels: SignalLevels = {
+      unitPct: 0.010110206839441627,
+      sl1Pct: 0.010110206839441627,
+      sl2Pct: 0.020220413678883255,
+      tp1Pct: 0.020220413678883255,
+      tp2Pct: 0.04044082735776651,
+      flooredOrCapped: false,
+      bars: 1001,
+      tick: 0.01,
+      tp1: 568.05,
+      tp2: 556.35,
+      sl1: 585.6,
+      sl2: 591.44,
+    };
+    const signal = (side: 'long' | 'short', timeStopAt: number | null) => ({
+      symbol: 'BNBUSDT',
+      side,
+      entryPrice: 579.74,
+      entryT: Date.UTC(2026, 10, 18, 16, 16),
+      timeStopAt,
+      levels,
+      reasons: {
+        lines: [
+          'v8 price composite on perp 4h bars -37.34 below its 180-day 10th percentile -30.10; market after the limit rested 15 min unfilled',
+          'Trend -57.1 (weight 3/7)',
+          'Momentum -41.3 (weight 2/7)',
+          'Volume +12.5 (weight 1/7)',
+          'Volatility -20.0 (weight 1/7)',
+        ],
+        source: 'categories' as const,
+        parityOk: null,
+        dScore: null,
+      },
+      postable: 'normal' as const,
+      managed: { stopPrice: 591.44, entryKind: 'fallback' as const },
+    });
+    const text = recordOutput(
+      formatSignalMessage({ signal: signal('short', Date.UTC(2026, 10, 19, 16)), rule: PC90D, lateMinutes: 0, maxChars: 4096 })
+    );
+    expect(text).toBe(
+      [
+        'SIGNAL',
+        '',
+        'RULE: PC90-DYN',
+        "DESCRIPTION: v8 price composite (trend, momentum, volume, volatility) of the closed 4h bar in the coin's top 10% of the last 180 days and above 0 (Long), or bottom 10% and below 0 (Short). Limit entry, real stop, exits when the composite fades or after 24h. TP is not traded.",
+        'PAIR: BNB/USDT',
+        'DIRECTION: Short',
+        'Entry Price: 579.74 (market, limit did not fill)',
+        'Stop: 591.44 (-2.02%)',
+        'TP1: 568.05 (+2.02%)',
+        'TP2: 556.35 (+4.04%)',
+        'Exit: at a 4h close when the price composite rises above its 30th percentile or to 0, by 2026-11-19 16:00 UTC at the latest',
+        '',
+        'Reason',
+        '- v8 price composite on perp 4h bars -37.34 below its 180-day 10th percentile -30.10',
+        '- Trend -57.1 (weight 3/7)',
+        '- Momentum -41.3 (weight 2/7)',
+        '- Volume +12.5 (weight 1/7)',
+        '- Volatility -20.0 (weight 1/7)',
+      ].join('\n')
+    );
+    const exitOf = (t: string) => t.split('\n').find((l) => l.startsWith('Exit'));
+    const long = recordOutput(
+      formatSignalMessage({ signal: signal('long', Date.UTC(2026, 10, 19, 16)), rule: PC90D, lateMinutes: 0, maxChars: 4096 })
+    );
+    expect(exitOf(long)).toBe(
+      'Exit: at a 4h close when the price composite falls below its 70th percentile or to 0, by 2026-11-19 16:00 UTC at the latest'
+    );
+    const noLimit = recordOutput(formatSignalMessage({ signal: signal('short', null), rule: PC90D, lateMinutes: 0, maxChars: 4096 }));
+    expect(exitOf(noLimit)).toBe('Exit: at a 4h close when the price composite rises above its 30th percentile or to 0, time limit not set');
+
+    // The same signal under T80-DYN reads the trend at the 40th: the exit line is the rule's, not a constant.
+    const asT80 = recordOutput(
+      formatSignalMessage({ signal: signal('short', Date.UTC(2026, 10, 19, 16)), rule: T80D, lateMinutes: 0, maxChars: 4096 })
+    );
+    expect(exitOf(asT80)).toBe(
+      'Exit: at a 4h close when the trend reading rises above its 40th percentile or to 0, by 2026-11-19 16:00 UTC at the latest'
+    );
+    // A managed rule without an information exit leaves at its time limit.
+    const noExit: SignalRule = { ...PC90D, exit: null };
+    expect(exitOf(recordOutput(formatSignalMessage({ signal: signal('short', Date.UTC(2026, 10, 19, 16)), rule: noExit, lateMinutes: 0, maxChars: 4096 })))).toBe(
+      'Exit: by 2026-11-19 16:00 UTC at the latest'
+    );
+    expect(exitOf(recordOutput(formatSignalMessage({ signal: signal('short', null), rule: noExit, lateMinutes: 0, maxChars: 4096 })))).toBe(
+      'Exit: time limit not set'
+    );
+    // Ordinals of other percentiles.
+    const odd: SignalRule = { ...PC90D, exit: { reading: 'price composite', upperPct: 71, lowerPct: 22 } };
+    expect(exitOf(formatSignalMessage({ signal: signal('long', null), rule: odd, lateMinutes: 0, maxChars: 4096 }))).toContain('its 71st percentile');
+    expect(exitOf(formatSignalMessage({ signal: signal('short', null), rule: odd, lateMinutes: 0, maxChars: 4096 }))).toContain('its 22nd percentile');
+    const teens: SignalRule = { ...PC90D, exit: { reading: 'price composite', upperPct: 63, lowerPct: 12 } };
+    expect(exitOf(formatSignalMessage({ signal: signal('long', null), rule: teens, lateMinutes: 0, maxChars: 4096 }))).toContain('its 63rd percentile');
+    expect(exitOf(formatSignalMessage({ signal: signal('short', null), rule: teens, lateMinutes: 0, maxChars: 4096 }))).toContain('its 12th percentile');
+  });
+
+  it('48. The PC90-DYN texts state the values of PC90D_RULE and its static twin. A change of any of them must change the texts: price4, 90th and 10th, 180 days, 70th and 30th, 15 minutes, 2u, 24 hours, 16 hours.', () => {
+    expect(PC90D_RULE).toMatchObject({ book: 'pc90d', interval: '4h', reading: 'price4', lookbackBars: 1080, upperQ: 0.9, lowerQ: 0.1 });
+    expect(PC90D_RULE.lookbackBars * 4).toBe(180 * 24);
+    // The managed plan is the one the legend's paragraph describes for every dynamic rule.
+    expect(PC90D_RULE.managed).toEqual({ restMs: 900_000, stopUnits: 2, exitShift: 0.2, maxHoldBars: 6 });
+    expect(PC90D_RULE.managed).toEqual(T80D_RULE.managed);
+    expect(PC90_RULE).toMatchObject({ book: 'pc90', interval: '4h', reading: 'price4', lookbackBars: 1080, upperQ: 0.9, lowerQ: 0.1, holdBars: 4 });
+    expect(PC90_RULE.managed).toBeUndefined();
+    // A retune moves the texts with it.
+    const retuned = { ...PC90D_RULE, upperQ: 0.85, lowerQ: 0.15, lookbackBars: 540, managed: { restMs: 900_000, stopUnits: 2 as const, exitShift: 0.1, maxHoldBars: 3 } };
+    expect(describeTailRule(retuned)).toBe(
+      "v8 price composite (trend, momentum, volume, volatility) of the closed 4h bar in the coin's top 15% of the last 90 days and above 0 (Long), or bottom 15% and below 0 (Short). Limit entry, real stop, exits when the composite fades or after 12h. TP is not traded."
+    );
+    expect(managedExitOf(retuned)).toEqual({ reading: 'price composite', upperPct: 75, lowerPct: 25 });
+  });
+
+  it('49. The legend is built from the rules it is given: one line per rule, a paragraph for the managed ones with each rule`s exit percentiles, the count in words, and the mirrored rule by name.', () => {
+    const one = recordOutput(formatLegendMessage([CONTROL, P1A, T80D]));
+    expect(one.split('\n')).toEqual([
+      'LEGEND',
+      '',
+      'Each SIGNAL is an entry by one of three paper rules on a Binance USDT-M perpetual, named in its RULE line.',
+      `CONTROL: ${CONTROL.description}`,
+      `P1-A: ${P1A.description}`,
+      `T80-DYN: ${T80D.description}`,
+      "T80-DYN in detail: a post-only limit entry at the bar's close or the touch, whichever is the better price, then market when the limit is rejected or has not filled in 15 minutes. The real stop is 2u from the fill (at least 0.5%, at most 25%) and closes at market. It exits at a 4h close where its reading is back inside its exit percentile (T80-DYN the 60th for a Long and the 40th for a Short) or has crossed 0, within 24 hours, by a limit at the touch that goes to market after 15 minutes.",
+      "Levels: u is the coin's median 4h true range over the last 1000 bars. TP1 2u, TP2 4u, SL1 1u, SL2 2u. The stop of a dynamic rule is its SL2.",
+      'Each rule holds at most one position per coin. Different rules can hold the same coin, also in opposite directions.',
+      'Entry Price is the paper fill. Only CONTROL is repeated on the demo venue.',
+      "Replies under a signal report the levels touched and the close, with the rule's running record.",
+    ]);
+
+    // No managed rule: no paragraph, and the levels line does not speak of a dynamic stop.
+    const plain = recordOutput(formatLegendMessage([CONTROL, P1A]));
+    expect(plain).toContain('one of two paper rules');
+    expect(plain).not.toContain('in detail');
+    expect(plain).toContain('TP1 2u, TP2 4u, SL1 1u, SL2 2u.\nEach rule holds');
+
+    // Three managed rules are listed with a comma and an "and", and no rule is mirrored.
+    const third: SignalRule = { ...PC90D, tag: 'X-DYN', exit: { reading: 'x', upperPct: 55, lowerPct: 45 } };
+    const three = recordOutput(formatLegendMessage([P1A, T80D, PC90D, third]));
+    expect(three).toContain('T80-DYN, PC90-DYN and X-DYN in detail:');
+    expect(three).toContain('(T80-DYN the 60th for a Long and the 40th for a Short, PC90-DYN the 70th and the 30th, X-DYN the 55th and the 45th)');
+    expect(three).toContain('\nEntry Price is the paper fill.\n');
+    expect(three).not.toContain('demo venue');
+
+    // The default is every rule that posts.
+    expect(formatLegendMessage()).toBe(formatLegendMessage(SIGNAL_RULES));
+    expect(formatLegendMessage().length).toBeLessThan(4096);
   });
 
   it('28. No function\'s output contains an em dash, an en dash or an emoji (assert over every output of this test file), and none is longer than 4096 characters.', () => {

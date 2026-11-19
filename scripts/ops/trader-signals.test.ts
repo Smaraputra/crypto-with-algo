@@ -36,6 +36,7 @@ import * as demoStore from '@/lib/trader/demo/store';
 import * as signalsStore from '@/lib/trader/signals/store';
 import * as compositeReasons from '@/lib/trader/signals/reasons';
 import * as trendReasons from '@/lib/trader/signals/reasons-trend';
+import * as price4Reasons from '@/lib/trader/signals/reasons-price4';
 import type { TraderOrderRecord, TraderPositionRecord } from '@/lib/trader/types';
 
 const FAKE_TOKEN = 'bot1234567:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
@@ -895,7 +896,7 @@ describe('scripts/ops/trader-signals.ts', () => {
       const p2: TraderPositionRecord = { ...p1, positionId: 'pos-2', entryT: 100 };
       const p3: TraderPositionRecord = { ...p1, positionId: 'pos-3', entryT: 200 };
 
-      // One read per rule book (the control, the trend rule, the managed trend rule), merged oldest entry first.
+      // One read per rule book (the control, the trend rule, the managed trend rule, the managed composite rule), merged oldest entry first.
       const p4: TraderPositionRecord = { ...p1, positionId: 'pos-4', book: 'p1a', entryT: 250 };
       const p5: TraderPositionRecord = { ...p1, positionId: 'pos-5', book: 'p1a', entryT: 50 };
       const p6: TraderPositionRecord = { ...p1, positionId: 'pos-6', book: 't80d', entryT: 150 };
@@ -910,6 +911,7 @@ describe('scripts/ops/trader-signals.ts', () => {
         [{ book: 'control', fromMs: 5, limit: 1000 }],
         [{ book: 'p1a', fromMs: 5, limit: 1000 }],
         [{ book: 't80d', fromMs: 5, limit: 1000 }],
+        [{ book: 'pc90d', fromMs: 5, limit: 1000 }],
       ]);
       expect(resPositions.map((p) => [p.positionId, p.entryT])).toEqual([
         ['pos-5', 50],
@@ -1027,11 +1029,13 @@ describe('scripts/ops/trader-signals.ts', () => {
       };
     }
 
-    it('16c. buildReasonsFor: a signal of the trend rule gets the trend reasons, any other the composite reasons, each with the arguments it was given and without the focus.', async () => {
+    it('16c. buildReasonsFor: a signal of the trend rule gets the trend reasons, one of the price composite rule the price4 reasons, any other the composite reasons, each with the arguments it was given and without the focus.', async () => {
       const composite = { lines: ['composite'], source: 'recomputed' as const, parityOk: true, dScore: 0 };
       const trend = { lines: ['trend'], source: 'recomputed' as const, parityOk: true, dScore: 0 };
+      const price4 = { lines: ['price4'], source: 'categories' as const, parityOk: null, dScore: null };
       const compositeSpy = vi.spyOn(compositeReasons, 'buildSignalReasons').mockResolvedValue(composite);
       const trendSpy = vi.spyOn(trendReasons, 'buildTrendReasons').mockResolvedValue(trend);
+      const price4Spy = vi.spyOn(price4Reasons, 'buildPrice4Reasons').mockResolvedValue(price4);
       const args = {
         symbol: 'XRPUSDT',
         side: 'long' as const,
@@ -1048,9 +1052,16 @@ describe('scripts/ops/trader-signals.ts', () => {
       expect(await buildReasonsFor({ focus: 'composite', ...args })).toBe(composite);
       expect(compositeSpy.mock.calls).toEqual([[args]]);
       expect(trendSpy).toHaveBeenCalledTimes(1);
+      expect(price4Spy).not.toHaveBeenCalled();
+
+      expect(await buildReasonsFor({ focus: 'price4', ...args })).toBe(price4);
+      expect(price4Spy.mock.calls).toEqual([[args]]);
+      expect(trendSpy).toHaveBeenCalledTimes(1);
+      expect(compositeSpy).toHaveBeenCalledTimes(1);
 
       compositeSpy.mockRestore();
       trendSpy.mockRestore();
+      price4Spy.mockRestore();
     });
 
     it('16d. notifierDeps: the production notifier gets the reasons of both rules, the perpetual klines, and the sender, instance id and log it was handed.', () => {
