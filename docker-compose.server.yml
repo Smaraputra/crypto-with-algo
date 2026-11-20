@@ -176,6 +176,7 @@ services:
       XDG_CACHE_HOME: /tmp
       TAPE_DIR: /tape
       TAPE_MARKETS_FILE: /config/markets.json
+      TAPE_FAST_COINS: BTC,ETH,SOL
     command: ["node_modules/.bin/tsx", "scripts/ops/tape-recorder.ts"]
     init: true
     # Time for the shutdown flush (bounded at 20 s in the recorder).
@@ -186,6 +187,171 @@ services:
       - ${TAPE_MARKETS_HOST_FILE:-/home/smara/lighter-track/tools/tape-markets.json}:/config/markets.json:ro
     networks:
       - tape-net
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # The paper futures trader (scripts/ops/trader-engine.ts): USDT-M perpetuals
+  # on PAPER. It places no order on any venue and holds no API key. It writes
+  # only the trader* collections and reads historicalsnapshots, signaltemplates
+  # and globalsignals for its scores. Controls and questions go through
+  # /api/trader/<command> (TRADER_API_SECRET) or the CLI:
+  #   docker exec crypto-trader node_modules/.bin/tsx scripts/ops/trader.ts status
+  #
+  # Environment: ONE variable of the server's .env, the database address, taken
+  # by compose's own substitution. No env_file, so no other secret reaches it.
+  # It calls fapi.binance.com and fstream.binance.com directly.
+  #
+  # One engine at a time: an engine trades only while it holds the lease in the
+  # traderstate row, and a newcomer waits until the previous engine's heartbeat
+  # is 3 minutes old. So every restart pauses the engine for up to 3 minutes,
+  # and every image change is a restart (the deploy recreates this container).
+  # The engine restarts from the stored positions and the stored last evaluated
+  # bar, so a restart places no duplicate order. A restart inside the 10 minutes
+  # after a 4h close can make that bar's entries late, and a bar older than that
+  # is skipped, as the rule says.
+  #
+  # Hardening as for the tape service: non-root user, no capabilities, no
+  # privilege escalation, a read-only root filesystem, process and CPU limits.
+  trader:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: seeder
+    container_name: crypto-trader
+    restart: unless-stopped
+    user: "1000:1000"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m,uid=1000,gid=1000,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    cpus: 1
+    environment:
+      MONGODB_URI: ${MONGODB_URI:?Set MONGODB_URI}
+      NODE_OPTIONS: --max-old-space-size=384
+      HOME: /tmp
+      TMPDIR: /tmp
+      XDG_CACHE_HOME: /tmp
+    command: ["node_modules/.bin/tsx", "scripts/ops/trader-engine.ts"]
+    init: true
+    # Time for the tick in flight and the passes behind it to finish.
+    stop_grace_period: 30s
+    mem_limit: 512m
+    depends_on:
+      mongodb:
+        condition: service_healthy
+    networks:
+      - crypto-internal
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # The demo follower of the paper trader. It is handed the demo key by name (app and recorder load
+  # the whole env file and so see it too). Its client can reach no venue but the demo host, and it
+  # sends nothing unless TRADER_DEMO_ENABLED is true. Compose strips quotes and trailing spaces from
+  # an env file value, so "true" in quotes turns it on as well.
+  trader-demo:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: seeder
+    container_name: crypto-trader-demo
+    restart: unless-stopped
+    user: "1000:1000"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m,uid=1000,gid=1000,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    cpus: 1
+    environment:
+      MONGODB_URI: ${MONGODB_URI:?Set MONGODB_URI}
+      BINANCE_DEMO_API_KEY: ${BINANCE_DEMO_API_KEY:-}
+      BINANCE_DEMO_API_SECRET: ${BINANCE_DEMO_API_SECRET:-}
+      TRADER_DEMO_ENABLED: ${TRADER_DEMO_ENABLED:-false}
+      NODE_OPTIONS: --max-old-space-size=256
+      HOME: /tmp
+      TMPDIR: /tmp
+      XDG_CACHE_HOME: /tmp
+    command: ["node_modules/.bin/tsx", "scripts/ops/trader-demo.ts"]
+    init: true
+    # Time for the tick in flight and the passes behind it to finish.
+    stop_grace_period: 30s
+    mem_limit: 384m
+    depends_on:
+      mongodb:
+        condition: service_healthy
+    networks:
+      - crypto-internal
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # The signal notifier of the paper trader (scripts/ops/trader-signals.ts). It posts each entry of
+  # the book control to a private Telegram channel, with four overlay levels and a few reasons, and
+  # follows it until the paper trade closes. It places no order anywhere, holds no venue key and
+  # writes only tradersignals, tradersignalposts and tradersignalstate (its send-test adds one audit
+  # row). The script needs its argument: a bare call inside the container starts nothing.
+  #
+  # It is handed the bot token and the chat id by name (app and recorder load the whole env file and
+  # so see them too). Without both it is a DRY RUN: it records every signal and post and sends
+  # nothing, and a post recorded dry is never sent later. It calls fapi.binance.com for bars and
+  # api.telegram.org for messages.
+  #
+  # Never set NODE_DEBUG on this service: fetch debugging prints request addresses, and a Telegram
+  # address holds the token. The service refuses to build a sender while it is set.
+  #
+  # The test message, once the two variables are in the env file and the container was recreated:
+  #   docker exec crypto-trader-signals node_modules/.bin/tsx scripts/ops/trader-signals.ts send-test
+  trader-signals:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: seeder
+    container_name: crypto-trader-signals
+    restart: unless-stopped
+    user: "1000:1000"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m,uid=1000,gid=1000,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    cpus: 1
+    environment:
+      MONGODB_URI: ${MONGODB_URI:?Set MONGODB_URI}
+      TELEGRAM_BOT_TOKEN: ${TELEGRAM_BOT_TOKEN:-}
+      TELEGRAM_SIGNAL_CHAT_ID: ${TELEGRAM_SIGNAL_CHAT_ID:-}
+      NODE_OPTIONS: --max-old-space-size=384
+      HOME: /tmp
+      TMPDIR: /tmp
+      XDG_CACHE_HOME: /tmp
+    command: ["node_modules/.bin/tsx", "scripts/ops/trader-signals.ts", "service"]
+    init: true
+    # Time for the tick in flight to finish. A send cut off here is retried once, marked as a
+    # possible duplicate.
+    stop_grace_period: 30s
+    mem_limit: 512m
+    depends_on:
+      mongodb:
+        condition: service_healthy
+    networks:
+      - crypto-internal
     logging:
       driver: json-file
       options:

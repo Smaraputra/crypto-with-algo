@@ -160,6 +160,20 @@ export const LEDGER: readonly LedgerEntry[] = [
     source:
       'scripts/research/py/horizon/l1c/lock.py (LEDGER_ID horizon-l1c, JUDGED_TRIALS = S-120 only): the confirmation read of the one passing trial of horizon-l1 (a long 5 minutes after forced selling ends, exit order at E + 120 minutes) on Lighter perpetuals for 2026-07-01 to 2026-10-31, one read, level 0.05, the same four clauses. The five other trial ids are computed for description only and the matched-control claim line, the 2026-07-10 split and the flagged-day view add no trial. Registration anchor: scripts/research/py/records/horizon_l1c_registration.json.',
   },
+  {
+    id: 'v9-historical',
+    date: '2026-11-15',
+    trials: 14,
+    source:
+      'scripts/research/v9-columns.ts (RESULT block) and scripts/research/v9-power.ts: one historical run of the v9 reversal-family direction on dataset e84cd66dbe01, declared before it ran. 1 trial for the v9 score, 12 for the state test (3 state splits x 2 scores x 2 judged timeframes, no rule met), 1 for the per-coin forward statistic. In-sample and descriptive: no rule was promoted and no forward slot was registered (the two forward designs crossed in 7 and 1 of 300 simulated runs).',
+  },
+  {
+    id: 'pilot-p1',
+    date: '2026-11-15',
+    trials: 2,
+    source:
+      'scripts/research/pilot-p1.ts PILOT_P1_LOCK (signed by the owner 2026-11-15): policy P1-A (4h trend-category tail rule, per-coin trailing cutoffs) and its control (v8 composite calls beyond 28), one run on datasets e84cd66dbe01 and 11c87b9c8a97 for 2022-01-01 to 2026-06-30. The six views per policy (stressed costs, long, short, BTC-hedged) and the power statement are views of the two trials and add none. It picks the paper engine first rule and proves no edge.',
+  },
 ];
 
 /** Sum of trials over the ledger, or over the entries up to and including `throughId`. */

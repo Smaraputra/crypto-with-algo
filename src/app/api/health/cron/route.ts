@@ -5,6 +5,9 @@ import { connectDB } from '@/lib/mongodb';
 import { DERIVED_JOBS, HEARTBEAT_JOBS, SERVICE_JOBS } from '@/lib/cron-jobs';
 import { classifyJob, isAllHealthy, summarize, type JobHealth, type JobState } from '@/lib/cron-health';
 import { JobHeartbeat, type IJobHeartbeat } from '@/lib/models/job-heartbeat';
+import { getEngineState } from '@/lib/trader/store';
+import { getDemoState } from '@/lib/trader/demo/store';
+import { getSignalState } from '@/lib/trader/signals/store';
 
 export const dynamic = 'force-dynamic';
 
@@ -82,11 +85,92 @@ export async function GET(req: NextRequest) {
 
 /**
  * State for a job with no heartbeat row, read from whatever record it does
- * leave behind. See `DERIVED_JOBS` for why each one is here. No derived job
- * exists since the LLM panel was retired, so a new entry reads as never_ran
- * until it gets a reader here.
+ * leave behind. See `DERIVED_JOBS` for why each one is here. For trader-engine,
+ * liveness is read from traderstate.heartbeatAt; any unhandled derived job
+ * reads as never_ran. For trader-signals, liveness is read from
+ * tradersignalstate.heartbeatAt.
  */
 async function derivedState(job: string): Promise<JobState | null> {
+  if (job === 'trader-engine') {
+    try {
+      const state = await getEngineState();
+      if (state.heartbeatAt == null) {
+        return null;
+      }
+      return {
+        lastRunAt: new Date(state.heartbeatAt),
+        lastSuccessAt: new Date(state.heartbeatAt),
+        lastStatus: 'success',
+        consecutiveFailures: 0,
+        lastResult: {
+          engineVersion: state.engineVersion,
+          paused: state.paused,
+          killed: state.killed,
+        },
+      };
+    } catch (error) {
+      console.error(
+        'cron health: trader engine state unreadable:',
+        error instanceof Error ? error.message : 'Unknown error'
+      );
+      return null;
+    }
+  }
+
+  if (job === 'trader-demo') {
+    try {
+      const state = await getDemoState();
+      if (state.heartbeatAt == null) {
+        return null;
+      }
+      // A halted follower with a fresh heartbeat reads healthy: the halt is reported by the demo command, not by the health route.
+      return {
+        lastRunAt: new Date(state.heartbeatAt),
+        lastSuccessAt: new Date(state.heartbeatAt),
+        lastStatus: 'success',
+        consecutiveFailures: 0,
+        lastResult: {
+          instanceId: state.instanceId,
+          enabled: state.enabled,
+          halted: state.halted,
+        },
+      };
+    } catch (error) {
+      console.error(
+        'cron health: trader demo state unreadable:',
+        error instanceof Error ? error.message : 'Unknown error'
+      );
+      return null;
+    }
+  }
+
+  if (job === 'trader-signals') {
+    try {
+      const state = await getSignalState();
+      if (state.heartbeatAt == null) {
+        return null;
+      }
+      // A muted notifier and a dry run with a fresh heartbeat read healthy: the mute and the mode are reported by the signals command, not by the health route.
+      return {
+        lastRunAt: new Date(state.heartbeatAt),
+        lastSuccessAt: new Date(state.heartbeatAt),
+        lastStatus: 'success',
+        consecutiveFailures: 0,
+        lastResult: {
+          instanceId: state.instanceId,
+          mode: state.mode,
+          muted: state.muted,
+        },
+      };
+    } catch (error) {
+      console.error(
+        'cron health: trader signals state unreadable:',
+        error instanceof Error ? error.message : 'Unknown error'
+      );
+      return null;
+    }
+  }
+
   console.warn(`cron health: no state reader for derived job ${job}`);
   return null;
 }

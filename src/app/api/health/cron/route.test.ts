@@ -10,6 +10,9 @@ vi.mock('@/lib/mongodb', () => ({ connectDB: vi.fn() }));
 const mocks = vi.hoisted(() => ({
   heartbeatFind: vi.fn(),
   cronRunFindOne: vi.fn(),
+  getEngineState: vi.fn(),
+  getDemoState: vi.fn(),
+  getSignalState: vi.fn(),
 }));
 
 vi.mock('@/lib/models/job-heartbeat', () => ({
@@ -17,6 +20,15 @@ vi.mock('@/lib/models/job-heartbeat', () => ({
 }));
 vi.mock('@/lib/models/cron-run', () => ({
   CronRun: { findOne: mocks.cronRunFindOne },
+}));
+vi.mock('@/lib/trader/store', () => ({
+  getEngineState: mocks.getEngineState,
+}));
+vi.mock('@/lib/trader/demo/store', () => ({
+  getDemoState: mocks.getDemoState,
+}));
+vi.mock('@/lib/trader/signals/store', () => ({
+  getSignalState: mocks.getSignalState,
 }));
 
 const SECRET = 'test-secret';
@@ -66,6 +78,40 @@ beforeEach(() => {
   mocks.cronRunFindOne.mockReturnValue(
     findOneReturning({ status: 'completed', completedAt: new Date(now), scheduledAt: new Date(now) })
   );
+  mocks.getEngineState.mockResolvedValue({
+    key: 'engine',
+    heartbeatAt: now,
+    engineVersion: 1,
+    paused: false,
+    killed: false,
+    leaseOwner: 'engine-aaaaaaaa',
+    changedBy: null,
+    changedAt: null,
+    evaluateNowRequestedAt: null,
+    flattenRequestedAt: null,
+    flattenHandledAt: null,
+    lastEvaluatedBarT: null,
+  });
+  mocks.getDemoState.mockResolvedValue({
+    key: 'demo',
+    heartbeatAt: now,
+    instanceId: 'demo-aaaaaaaa',
+    enabled: true,
+    halted: false,
+  });
+  mocks.getSignalState.mockResolvedValue({
+    key: 'signals',
+    heartbeatAt: now,
+    instanceId: 'signals-aaaaaaaa',
+    mode: 'live',
+    muted: false,
+    mutedBy: null,
+    mutedAt: null,
+    sinceT: null,
+    legendMessageId: null,
+    lastSendOkAt: null,
+    lastError: null,
+  });
 });
 
 describe('GET /api/health/cron', () => {
@@ -74,6 +120,7 @@ describe('GET /api/health/cron', () => {
 
     expect(res.status).toBe(401);
     expect(mocks.heartbeatFind).not.toHaveBeenCalled();
+    expect(mocks.getEngineState).not.toHaveBeenCalled();
   });
 
   it('returns 200 and ok when every job is healthy', async () => {
@@ -99,6 +146,97 @@ describe('GET /api/health/cron', () => {
       expect(body.jobs.some((j: { job: string }) => j.job === spec.job)).toBe(true);
     }
     expect(body.jobs.some((j: { job: string }) => j.job === 'llm-panel')).toBe(false);
+  });
+
+  it('reports trader-engine with healthy state and only engineVersion, paused and killed in lastResult', async () => {
+    const res = await GET(request());
+    const body = await res.json();
+
+    expect(res.status).toBe(200);
+    expect(JSON.stringify(body)).not.toContain('leaseOwner');
+    const traderJob = body.jobs.find((j: { job: string }) => j.job === 'trader-engine');
+    expect(traderJob).toBeDefined();
+    expect(traderJob.state).toBe('healthy');
+    expect(traderJob.lastResult).toEqual({
+      engineVersion: 1,
+      paused: false,
+      killed: false,
+    });
+  });
+
+  it('flags trader-engine as overdue when heartbeat is 10 minutes old', async () => {
+    mocks.getEngineState.mockResolvedValue({
+      heartbeatAt: now - 10 * 60 * 1000,
+      engineVersion: 1,
+      paused: false,
+      killed: false,
+    });
+
+    const res = await GET(request());
+    const body = await res.json();
+
+    expect(res.status).toBe(503);
+    expect(body.status).toBe('degraded');
+    const traderJob = body.jobs.find((j: { job: string }) => j.job === 'trader-engine');
+    expect(traderJob.state).toBe('overdue');
+  });
+
+  it('flags trader-engine as never_ran when heartbeatAt is null with 30-day observation anchor', async () => {
+    mocks.getEngineState.mockResolvedValue({
+      heartbeatAt: null,
+      engineVersion: 1,
+      paused: false,
+      killed: false,
+    });
+
+    const res = await GET(request());
+    const body = await res.json();
+
+    expect(res.status).toBe(503);
+    expect(body.status).toBe('degraded');
+    const traderJob = body.jobs.find((j: { job: string }) => j.job === 'trader-engine');
+    expect(traderJob.state).toBe('never_ran');
+  });
+
+  it('reports trader-engine as healthy when paused and killed with fresh heartbeat', async () => {
+    mocks.getEngineState.mockResolvedValue({
+      heartbeatAt: now,
+      engineVersion: 1,
+      paused: true,
+      killed: true,
+    });
+
+    const res = await GET(request());
+    const body = await res.json();
+
+    expect(res.status).toBe(200);
+    expect(body.status).toBe('ok');
+    const traderJob = body.jobs.find((j: { job: string }) => j.job === 'trader-engine');
+    expect(traderJob.state).toBe('healthy');
+    expect(traderJob.lastResult).toEqual({
+      engineVersion: 1,
+      paused: true,
+      killed: true,
+    });
+  });
+
+  it('returns 503 instead of 500 when getEngineState rejects, logging error', async () => {
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    mocks.getEngineState.mockRejectedValue(new Error('engine store unreachable'));
+
+    const res = await GET(request());
+    const body = await res.json();
+
+    expect(res.status).toBe(503);
+    expect(body.status).toBe('degraded');
+    expect(body.jobs).toHaveLength(HEARTBEAT_JOBS.length + SERVICE_JOBS.length + DERIVED_JOBS.length);
+    const traderJob = body.jobs.find((j: { job: string }) => j.job === 'trader-engine');
+    expect(traderJob.state).toBe('never_ran');
+    expect(errorSpy).toHaveBeenCalledWith(
+      'cron health: trader engine state unreadable:',
+      'engine store unreachable'
+    );
+    errorSpy.mockRestore();
   });
 
   it('stays 200 when a daily job has no heartbeat but recording only just began', async () => {
@@ -210,5 +348,168 @@ describe('GET /api/health/cron', () => {
 
     expect(res.status).toBe(500);
     expect((await res.json()).error).toBe('Internal server error');
+  });
+
+  it('test 9: reports trader-demo with healthy state when heartbeat is 20 s old, overdue when 10 minutes old, and never_ran when null', async () => {
+    // 20 s old heartbeat: healthy
+    mocks.getDemoState.mockResolvedValue({
+      key: 'demo',
+      heartbeatAt: now - 20 * 1000,
+      instanceId: 'demo-instance-1',
+      enabled: true,
+      halted: false,
+    });
+    const resHealthy = await GET(request());
+    const bodyHealthy = await resHealthy.json();
+    expect(resHealthy.status).toBe(200);
+    const demoJobHealthy = bodyHealthy.jobs.find((j: { job: string }) => j.job === 'trader-demo');
+    expect(demoJobHealthy).toBeDefined();
+    expect(demoJobHealthy.state).toBe('healthy');
+
+    // 10 minutes old heartbeat: overdue
+    mocks.getDemoState.mockResolvedValue({
+      key: 'demo',
+      heartbeatAt: now - 10 * 60 * 1000,
+      instanceId: 'demo-instance-1',
+      enabled: true,
+      halted: false,
+    });
+    const resOverdue = await GET(request());
+    const bodyOverdue = await resOverdue.json();
+    expect(resOverdue.status).toBe(503);
+    const demoJobOverdue = bodyOverdue.jobs.find((j: { job: string }) => j.job === 'trader-demo');
+    expect(demoJobOverdue).toBeDefined();
+    expect(demoJobOverdue.state).toBe('overdue');
+
+    // null heartbeat: never_ran (same state as trader-engine)
+    mocks.getDemoState.mockResolvedValue({
+      key: 'demo',
+      heartbeatAt: null,
+      instanceId: 'demo-instance-1',
+      enabled: false,
+      halted: false,
+    });
+    const resNull = await GET(request());
+    const bodyNull = await resNull.json();
+    expect(resNull.status).toBe(503);
+    const demoJobNull = bodyNull.jobs.find((j: { job: string }) => j.job === 'trader-demo');
+    expect(demoJobNull).toBeDefined();
+    expect(demoJobNull.state).toBe('never_ran');
+  });
+
+  it('test 10: a demo state that cannot be read is never_ran, not healthy (review 2026-11-16)', async () => {
+    mocks.getDemoState.mockRejectedValue(new Error('db down'));
+    const res = await GET(request());
+    const body = await res.json();
+    expect(res.status).toBe(503);
+    expect(body.jobs.find((j: { job: string }) => j.job === 'trader-demo').state).toBe('never_ran');
+  });
+
+  it('test 11: a halted follower with a fresh heartbeat is healthy, and the answer carries three fields of its state and no more', async () => {
+    mocks.getDemoState.mockResolvedValue({
+      key: 'demo',
+      heartbeatAt: now - 5_000,
+      instanceId: 'demo-instance-1',
+      enabled: true,
+      halted: true,
+      haltReason: 'position_mismatch',
+      haltedAt: now - 60_000,
+      changedBy: 'owner',
+      changedAt: now - 120_000,
+      lastReconcileAt: now - 30_000,
+      lastReconcileOk: false,
+      lastMismatches: [{ symbol: 'XRPUSDT', expected: 1, actual: 0 }],
+    });
+    const res = await GET(request());
+    const body = await res.json();
+    expect(res.status).toBe(200);
+    const job = body.jobs.find((j: { job: string }) => j.job === 'trader-demo');
+    expect(job.state).toBe('healthy');
+    expect(job.lastResult).toEqual({ instanceId: 'demo-instance-1', enabled: true, halted: true });
+  });
+
+  it('test 12: trader-signals is healthy with a heartbeat 20 s old, overdue (and the route answers 503) with one 10 minutes old, and never_ran with a null heartbeat', async () => {
+    // 20 s old heartbeat: healthy
+    mocks.getSignalState.mockResolvedValue({
+      key: 'signals',
+      heartbeatAt: now - 20 * 1000,
+      instanceId: 'signals-instance-1',
+      mode: 'live',
+      muted: false,
+    });
+    const resHealthy = await GET(request());
+    const bodyHealthy = await resHealthy.json();
+    expect(resHealthy.status).toBe(200);
+    const signalJobHealthy = bodyHealthy.jobs.find((j: { job: string }) => j.job === 'trader-signals');
+    expect(signalJobHealthy).toBeDefined();
+    expect(signalJobHealthy.state).toBe('healthy');
+
+    // 10 minutes old heartbeat: overdue
+    mocks.getSignalState.mockResolvedValue({
+      key: 'signals',
+      heartbeatAt: now - 10 * 60 * 1000,
+      instanceId: 'signals-instance-1',
+      mode: 'live',
+      muted: false,
+    });
+    const resOverdue = await GET(request());
+    const bodyOverdue = await resOverdue.json();
+    expect(resOverdue.status).toBe(503);
+    const signalJobOverdue = bodyOverdue.jobs.find((j: { job: string }) => j.job === 'trader-signals');
+    expect(signalJobOverdue).toBeDefined();
+    expect(signalJobOverdue.state).toBe('overdue');
+
+    // null heartbeat: never_ran
+    mocks.getSignalState.mockResolvedValue({
+      key: 'signals',
+      heartbeatAt: null,
+      instanceId: 'signals-instance-1',
+      mode: 'live',
+      muted: false,
+    });
+    const resNull = await GET(request());
+    const bodyNull = await resNull.json();
+    expect(resNull.status).toBe(503);
+    const signalJobNull = bodyNull.jobs.find((j: { job: string }) => j.job === 'trader-signals');
+    expect(signalJobNull).toBeDefined();
+    expect(signalJobNull.state).toBe('never_ran');
+  });
+
+  it('test 13: a signal state that cannot be read (getSignalState rejects) is never_ran, not healthy, and the route answers 503', async () => {
+    mocks.getSignalState.mockRejectedValue(new Error('signal state db down'));
+    const res = await GET(request());
+    const body = await res.json();
+    expect(res.status).toBe(503);
+    const job = body.jobs.find((j: { job: string }) => j.job === 'trader-signals');
+    expect(job).toBeDefined();
+    expect(job.state).toBe('never_ran');
+  });
+
+  it('test 14: a muted notifier in a dry run with a fresh heartbeat is healthy, and lastResult equals { instanceId: "signals-instance-1", mode: "dry_run", muted: true } exactly, for a state that also carries mutedBy, mutedAt, sinceT, legendMessageId, lastSendOkAt and a lastError of "sendMessage refused: Unauthorized"', async () => {
+    mocks.getSignalState.mockResolvedValue({
+      key: 'signals',
+      heartbeatAt: now - 5_000,
+      instanceId: 'signals-instance-1',
+      mode: 'dry_run',
+      muted: true,
+      mutedBy: 'operator',
+      mutedAt: now - 60_000,
+      sinceT: now - 120_000,
+      legendMessageId: 12345,
+      lastSendOkAt: now - 30_000,
+      lastError: 'sendMessage refused: Unauthorized',
+    });
+    const res = await GET(request());
+    const body = await res.json();
+    expect(res.status).toBe(200);
+    const job = body.jobs.find((j: { job: string }) => j.job === 'trader-signals');
+    expect(job).toBeDefined();
+    expect(job.state).toBe('healthy');
+    expect(job.lastResult).toEqual({
+      instanceId: 'signals-instance-1',
+      mode: 'dry_run',
+      muted: true,
+    });
+    expect(JSON.stringify(body)).not.toContain('Unauthorized');
   });
 });

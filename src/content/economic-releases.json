@@ -1,0 +1,182 @@
+[
+  {
+    "event": "EMPLOYMENT",
+    "atMs": 1793971800000,
+    "source": "https://www.bls.gov/schedule/news_release/empsit.htm"
+  },
+  {
+    "event": "CPI",
+    "atMs": 1794317400000,
+    "source": "https://www.bls.gov/schedule/news_release/cpi.htm"
+  },
+  {
+    "event": "EMPLOYMENT",
+    "atMs": 1796391000000,
+    "source": "https://www.bls.gov/schedule/news_release/empsit.htm"
+  },
+  {
+    "event": "FOMC",
+    "atMs": 1796842800000,
+    "source": "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm"
+  },
+  {
+    "event": "CPI",
+    "atMs": 1796909400000,
+    "source": "https://www.bls.gov/schedule/news_release/cpi.htm"
+  },
+  {
+    "event": "EMPLOYMENT",
+    "atMs": 1799415000000,
+    "source": "https://www.bls.gov/schedule/news_release/empsit.htm"
+  },
+  {
+    "event": "CPI",
+    "atMs": 1799847000000,
+    "source": "https://www.bls.gov/schedule/news_release/cpi.htm"
+  },
+  {
+    "event": "FOMC",
+    "atMs": 1801076400000,
+    "source": "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm"
+  },
+  {
+    "event": "EMPLOYMENT",
+    "atMs": 1801834200000,
+    "source": "https://www.bls.gov/schedule/news_release/empsit.htm"
+  },
+  {
+    "event": "CPI",
+    "atMs": 1802352600000,
+    "source": "https://www.bls.gov/schedule/news_release/cpi.htm"
+  },
+  {
+    "event": "EMPLOYMENT",
+    "atMs": 1804253400000,
+    "source": "https://www.bls.gov/schedule/news_release/empsit.htm"
+  },
+  {
+    "event": "CPI",
+    "atMs": 1804685400000,
+    "source": "https://www.bls.gov/schedule/news_release/cpi.htm"
+  },
+  {
+    "event": "FOMC",
+    "atMs": 1805306400000,
+    "source": "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm"
+  },
+  {
+    "event": "EMPLOYMENT",
+    "atMs": 1806669000000,
+    "source": "https://www.bls.gov/schedule/news_release/empsit.htm"
+  },
+  {
+    "event": "CPI",
+    "atMs": 1807619400000,
+    "source": "https://www.bls.gov/schedule/news_release/cpi.htm"
+  },
+  {
+    "event": "FOMC",
+    "atMs": 1808935200000,
+    "source": "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm"
+  },
+  {
+    "event": "EMPLOYMENT",
+    "atMs": 1809693000000,
+    "source": "https://www.bls.gov/schedule/news_release/empsit.htm"
+  },
+  {
+    "event": "CPI",
+    "atMs": 1810125000000,
+    "source": "https://www.bls.gov/schedule/news_release/cpi.htm"
+  },
+  {
+    "event": "EMPLOYMENT",
+    "atMs": 1812112200000,
+    "source": "https://www.bls.gov/schedule/news_release/empsit.htm"
+  },
+  {
+    "event": "FOMC",
+    "atMs": 1812564000000,
+    "source": "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm"
+  },
+  {
+    "event": "CPI",
+    "atMs": 1812630600000,
+    "source": "https://www.bls.gov/schedule/news_release/cpi.htm"
+  },
+  {
+    "event": "EMPLOYMENT",
+    "atMs": 1814531400000,
+    "source": "https://www.bls.gov/schedule/news_release/empsit.htm"
+  },
+  {
+    "event": "CPI",
+    "atMs": 1815568200000,
+    "source": "https://www.bls.gov/schedule/news_release/cpi.htm"
+  },
+  {
+    "event": "FOMC",
+    "atMs": 1816797600000,
+    "source": "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm"
+  },
+  {
+    "event": "EMPLOYMENT",
+    "atMs": 1817555400000,
+    "source": "https://www.bls.gov/schedule/news_release/empsit.htm"
+  },
+  {
+    "event": "CPI",
+    "atMs": 1817987400000,
+    "source": "https://www.bls.gov/schedule/news_release/cpi.htm"
+  },
+  {
+    "event": "EMPLOYMENT",
+    "atMs": 1819974600000,
+    "source": "https://www.bls.gov/schedule/news_release/empsit.htm"
+  },
+  {
+    "event": "CPI",
+    "atMs": 1820925000000,
+    "source": "https://www.bls.gov/schedule/news_release/cpi.htm"
+  },
+  {
+    "event": "FOMC",
+    "atMs": 1821031200000,
+    "source": "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm"
+  },
+  {
+    "event": "EMPLOYMENT",
+    "atMs": 1822998600000,
+    "source": "https://www.bls.gov/schedule/news_release/empsit.htm"
+  },
+  {
+    "event": "CPI",
+    "atMs": 1823517000000,
+    "source": "https://www.bls.gov/schedule/news_release/cpi.htm"
+  },
+  {
+    "event": "EMPLOYMENT",
+    "atMs": 1825417800000,
+    "source": "https://www.bls.gov/schedule/news_release/empsit.htm"
+  },
+  {
+    "event": "CPI",
+    "atMs": 1825853400000,
+    "source": "https://www.bls.gov/schedule/news_release/cpi.htm"
+  },
+  {
+    "event": "FOMC",
+    "atMs": 1826478000000,
+    "source": "https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm"
+  },
+  {
+    "event": "EMPLOYMENT",
+    "atMs": 1827840600000,
+    "source": "https://www.bls.gov/schedule/news_release/empsit.htm"
+  },
+  {
+    "event": "CPI",
+    "atMs": 1828445400000,
+    "source": "https://www.bls.gov/schedule/news_release/cpi.htm"
+  }
+]

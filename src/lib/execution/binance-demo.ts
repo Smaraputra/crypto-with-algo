@@ -31,6 +31,24 @@ import { parseVenueFilters } from '@/lib/venue-filters';
  *    stepSize 0.0001 against 0.001, LINKUSDT minNotional 5 against 20), so
  *    sizing must use filters read from THIS venue at runtime, never the live
  *    table `src/lib/trade-plan/venue.ts` holds for the ticket.
+ *
+ * Added for the trader's demo follower, each verified against the demo account
+ * on 2026-11-16 with one small XRPUSDT order:
+ *
+ *  - The venue ACCEPTS a second market order with the same `newClientOrderId`
+ *    once the first has filled. A client order id is therefore NOT a guard
+ *    against a double send. A caller must never repeat a send whose outcome it
+ *    does not know before `orderByClientId` says the venue has no such order.
+ *  - The answer of a market order (`newOrderRespType=RESULT`) carries status,
+ *    quantities and the update time but NO average price, so `avgPrice` reads 0
+ *    there. `GET /fapi/v1/order` carries it: ask `orderByClientId` for the price.
+ *  - An unknown client order id answers -2013, a reduce-only order on a flat
+ *    account -2022, an unchanged margin type -4046 (also while a position is
+ *    held). Leverage can be set while a position is held.
+ *  - `userTrades` takes `orderId` and reports the commission in USDT (4 bps
+ *    taker on the demo account).
+ *  - Every request has a timeout. A request that got no answer raises
+ *    `DemoNetworkError`: for a write the outcome is then UNKNOWN.
  */
 
 export const DEMO_BASE_URL = 'https://demo-fapi.binance.com';
@@ -46,6 +64,16 @@ export class DemoExecutionError extends Error {
   }
 }
 
+/** The request did not get an answer: a timeout or a network failure. For a write the outcome is UNKNOWN, the order may or may not exist. */
+export class DemoNetworkError extends Error {
+  readonly timedOut: boolean;
+  constructor(message: string, timedOut: boolean) {
+    super(message);
+    this.name = 'DemoNetworkError';
+    this.timedOut = timedOut;
+  }
+}
+
 /** Writes were attempted on a client that was not enabled for them. */
 export class WritesDisabledError extends Error {
   constructor(action: string) {
@@ -53,6 +81,28 @@ export class WritesDisabledError extends Error {
     this.name = 'WritesDisabledError';
   }
 }
+
+export interface DemoOrderResult {
+  orderId: number;
+  clientOrderId: string;
+  symbol: string;
+  /** The venue's word: NEW, PARTIALLY_FILLED, FILLED, CANCELED, EXPIRED, REJECTED and so on. */
+  status: string;
+  side: string;
+  origQty: number;
+  executedQty: number;
+  /**
+   * 0 when the venue sent none. The answer of a market order POST carries none even when the order
+   * FILLED (verified 2026-11-16), so a 0 beside an executed quantity means "ask orderByClientId".
+   */
+  avgPrice: number;
+  reduceOnly: boolean;
+  /** The venue's update time of the order, epoch ms. 0 when the venue sent none. */
+  updateTime: number;
+}
+
+/** The pattern the venue accepts for a client order id. */
+export const CLIENT_ORDER_ID_PATTERN = /^[.A-Z:/a-z0-9_-]{1,36}$/;
 
 export interface DemoClientOptions {
   apiKey: string;
@@ -62,6 +112,7 @@ export interface DemoClientOptions {
   /** Every ordering method throws while this is false. */
   writesEnabled?: boolean;
   recvWindow?: number;
+  timeoutMs?: number;
   fetchImpl?: typeof fetch;
 }
 
@@ -111,6 +162,7 @@ export class BinanceDemoClient {
   private readonly apiSecret: string;
   private readonly baseUrl: string;
   private readonly recvWindow: number;
+  private readonly timeoutMs: number;
   private readonly doFetch: typeof fetch;
   readonly writesEnabled: boolean;
 
@@ -127,16 +179,23 @@ export class BinanceDemoClient {
     if (!options.apiKey || !options.apiSecret) {
       throw new Error('A demo client needs both BINANCE_DEMO_API_KEY and BINANCE_DEMO_API_SECRET');
     }
+    if (
+      options.timeoutMs !== undefined &&
+      (!Number.isFinite(options.timeoutMs) || options.timeoutMs <= 0)
+    ) {
+      throw new RangeError('timeoutMs must be a finite number above 0');
+    }
     this.apiKey = options.apiKey;
     this.apiSecret = options.apiSecret;
     this.baseUrl = baseUrl;
     this.writesEnabled = options.writesEnabled ?? false;
     this.recvWindow = options.recvWindow ?? 5000;
+    this.timeoutMs = options.timeoutMs ?? 10_000;
     this.doFetch = options.fetchImpl ?? fetch;
   }
 
   /** Builds a client from the environment, or returns why it could not. */
-  static fromEnv(options: { writesEnabled?: boolean } = {}): BinanceDemoClient | null {
+  static fromEnv(options: { writesEnabled?: boolean; timeoutMs?: number } = {}): BinanceDemoClient | null {
     const apiKey = process.env.BINANCE_DEMO_API_KEY;
     const apiSecret = process.env.BINANCE_DEMO_API_SECRET;
     if (!apiKey || !apiSecret) return null;
@@ -172,12 +231,41 @@ export class BinanceDemoClient {
   ): Promise<T> {
     const query = signed ? this.sign(params) : new URLSearchParams(params as Record<string, string>);
     const url = `${this.baseUrl}${path}${query.size > 0 ? `?${query}` : ''}`;
-    const res = await this.doFetch(url, {
-      method,
-      headers: signed ? { 'X-MBX-APIKEY': this.apiKey } : {},
-    });
 
-    const text = await res.text();
+    const controller = new AbortController();
+    let didTimeout = false;
+    const timer = setTimeout(() => {
+      didTimeout = true;
+      controller.abort();
+    }, this.timeoutMs);
+
+    let res: Response;
+    let text: string;
+    try {
+      res = await this.doFetch(url, {
+        method,
+        headers: signed ? { 'X-MBX-APIKEY': this.apiKey } : {},
+        signal: controller.signal,
+        // A redirect would carry the key header to another host. The venue never redirects.
+        redirect: 'error',
+      });
+      text = await res.text();
+    } catch (err: unknown) {
+      if (didTimeout) {
+        throw new DemoNetworkError(
+          this.redact(`${method} ${path} timed out after ${this.timeoutMs} ms`),
+          true
+        );
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new DemoNetworkError(
+        this.redact(`${method} ${path} failed: ${msg}`),
+        false
+      );
+    } finally {
+      clearTimeout(timer);
+    }
+
     let body: unknown;
     try {
       body = JSON.parse(text);
@@ -198,6 +286,51 @@ export class BinanceDemoClient {
     }
 
     return body as T;
+  }
+
+  /**
+   * An answer that is not an order (no object, no usable order id, no status word) throws with a
+   * code of null, which a caller must read as "outcome not known", never as a refusal.
+   */
+  private parseOrder(raw: Record<string, unknown>): DemoOrderResult {
+    if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new DemoExecutionError('order response was not an order', 200, null);
+    }
+    const rawId = raw.orderId;
+    const orderId = typeof rawId === 'number' || (typeof rawId === 'string' && rawId !== '') ? Number(rawId) : NaN;
+    if (!Number.isSafeInteger(orderId) || orderId <= 0) {
+      throw new DemoExecutionError('order response carried no order id', 200, null);
+    }
+    if (typeof raw.status !== 'string' || raw.status === '') {
+      throw new DemoExecutionError('order response carried no status', 200, null);
+    }
+    return {
+      orderId,
+      clientOrderId: String(raw.clientOrderId ?? ''),
+      symbol: String(raw.symbol ?? ''),
+      status: raw.status,
+      side: String(raw.side ?? ''),
+      origQty: Number(raw.origQty ?? 0),
+      executedQty: raw.executedQty !== undefined && raw.executedQty !== null ? Number(raw.executedQty) : 0,
+      avgPrice: raw.avgPrice !== undefined && raw.avgPrice !== null ? Number(raw.avgPrice) : 0,
+      reduceOnly: raw.reduceOnly === true || raw.reduceOnly === 'true',
+      updateTime: raw.updateTime !== undefined && raw.updateTime !== null ? Number(raw.updateTime) : 0,
+    };
+  }
+
+  private mapUserTrade(r: Record<string, unknown>): DemoUserTrade {
+    return {
+      id: Number(r.id),
+      orderId: Number(r.orderId),
+      symbol: String(r.symbol),
+      side: String(r.side),
+      price: Number(r.price),
+      qty: Number(r.qty),
+      realizedPnl: Number(r.realizedPnl),
+      commission: Number(r.commission),
+      commissionAsset: String(r.commissionAsset),
+      time: Number(r.time),
+    };
   }
 
   // --- reads ---
@@ -286,25 +419,89 @@ export class BinanceDemoClient {
     }));
   }
 
+  /**
+   * The order with this client id, or null when the venue does not know it. A null authorises a
+   * caller to send the order again, so it is given for exactly one answer: HTTP 400 with the code
+   * -2013 (verified 2026-11-16). Any other error propagates, and so does an answer that is an
+   * order with another client id or another symbol than the one asked for.
+   */
+  async orderByClientId(symbol: string, clientOrderId: string): Promise<DemoOrderResult | null> {
+    if (!CLIENT_ORDER_ID_PATTERN.test(clientOrderId)) {
+      throw new RangeError('clientOrderId does not match the venue pattern');
+    }
+    let raw: Record<string, unknown>;
+    try {
+      raw = await this.request<Record<string, unknown>>('GET', '/fapi/v1/order', {
+        symbol,
+        origClientOrderId: clientOrderId,
+      });
+    } catch (err) {
+      if (err instanceof DemoExecutionError && err.status === 400 && err.code === -2013) {
+        return null;
+      }
+      throw err;
+    }
+    const order = this.parseOrder(raw);
+    if (order.clientOrderId !== clientOrderId || order.symbol !== symbol) {
+      throw new DemoExecutionError('order answer is not the order asked for', 200, null);
+    }
+    return order;
+  }
+
+  /** Regular orders resting on the venue (not conditional ones, see openAlgoOrders). */
+  async openOrders(symbol?: string): Promise<DemoOrderResult[]> {
+    const body = await this.request<unknown>('GET', '/fapi/v1/openOrders', symbol ? { symbol } : {});
+    if (!Array.isArray(body)) {
+      throw new DemoExecutionError('openOrders did not return a list', 200, null);
+    }
+    return body.map((r) => this.parseOrder(r as Record<string, unknown>));
+  }
+
   /** Real fills, which is how the mirror learns what it actually paid. */
   async userTrades(symbol: string, startTime?: number): Promise<DemoUserTrade[]> {
-    const rows = await this.request<Array<Record<string, string>>>('GET', '/fapi/v1/userTrades', {
+    const rows = await this.request<Array<Record<string, unknown>>>('GET', '/fapi/v1/userTrades', {
       symbol,
       ...(startTime ? { startTime } : {}),
       limit: 100,
     });
-    return rows.map((r) => ({
-      id: Number(r.id),
-      orderId: Number(r.orderId),
-      symbol: r.symbol,
-      side: r.side,
-      price: Number(r.price),
-      qty: Number(r.qty),
-      realizedPnl: Number(r.realizedPnl),
-      commission: Number(r.commission),
-      commissionAsset: r.commissionAsset,
-      time: Number(r.time),
-    }));
+    return rows.map((r) => this.mapUserTrade(r));
+  }
+
+  /** Fills of one order, for its commission. An answer that is not a list of usable fills throws. */
+  async orderTrades(symbol: string, orderId: number): Promise<DemoUserTrade[]> {
+    const rows = await this.request<unknown>('GET', '/fapi/v1/userTrades', {
+      symbol,
+      orderId,
+      limit: 100,
+    });
+    if (!Array.isArray(rows)) {
+      throw new DemoExecutionError('userTrades did not return a list', 200, null);
+    }
+    const trades = rows.map((r) => this.mapUserTrade((r ?? {}) as Record<string, unknown>));
+    for (const t of trades) {
+      if (!Number.isFinite(t.commission) || !Number.isFinite(t.qty) || !Number.isFinite(t.price)) {
+        throw new DemoExecutionError('userTrades returned an unusable fill', 200, null);
+      }
+    }
+    return trades;
+  }
+
+  /** The venue's own best bid and ask. The demo venue has its own book, which is not the live one. */
+  async bookTicker(symbol: string): Promise<{ bid: number; ask: number; time: number }> {
+    const body = await this.request<Record<string, unknown>>(
+      'GET',
+      '/fapi/v1/ticker/bookTicker',
+      { symbol },
+      { signed: false }
+    );
+    const bid = Number((body as { bidPrice?: unknown })?.bidPrice);
+    const ask = Number((body as { askPrice?: unknown })?.askPrice);
+    const rawTime = (body as { time?: unknown })?.time;
+    const time = rawTime !== undefined && rawTime !== null && rawTime !== '' ? Number(rawTime) : 0;
+    if (!Number.isFinite(bid) || bid <= 0 || !Number.isFinite(ask) || ask <= 0 || ask < bid) {
+      throw new DemoExecutionError('bookTicker returned no usable quote', 200, null);
+    }
+    return { bid, ask, time: Number.isFinite(time) ? time : 0 };
   }
 
   // --- writes, all refused while writesEnabled is false ---
@@ -318,6 +515,19 @@ export class BinanceDemoClient {
     await this.request('POST', '/fapi/v1/leverage', { symbol, leverage });
   }
 
+  /** Sets the margin type of a symbol. The venue answers -4046 when it is already set, which counts as done. */
+  async setMarginType(symbol: string, marginType: 'ISOLATED' | 'CROSSED'): Promise<void> {
+    this.assertWrites(`set margin type on ${symbol}`);
+    try {
+      await this.request('POST', '/fapi/v1/marginType', { symbol, marginType });
+    } catch (err) {
+      if (err instanceof DemoExecutionError && err.code === -4046) {
+        return;
+      }
+      throw err;
+    }
+  }
+
   /** A market order. `reduceOnly` makes it an exit that can never open a position. */
   async marketOrder(args: {
     symbol: string;
@@ -325,16 +535,24 @@ export class BinanceDemoClient {
     quantity: number;
     reduceOnly?: boolean;
     newClientOrderId?: string;
-  }): Promise<{ orderId: number; status: string }> {
+  }): Promise<DemoOrderResult> {
     this.assertWrites(`place a market order on ${args.symbol}`);
-    return this.request('POST', '/fapi/v1/order', {
+    if (!Number.isFinite(args.quantity) || args.quantity <= 0) {
+      throw new RangeError('quantity must be a finite number above 0');
+    }
+    if (args.newClientOrderId !== undefined && !CLIENT_ORDER_ID_PATTERN.test(args.newClientOrderId)) {
+      throw new RangeError('newClientOrderId does not match the venue pattern');
+    }
+    const raw = await this.request<Record<string, unknown>>('POST', '/fapi/v1/order', {
       symbol: args.symbol,
       side: args.side,
       type: 'MARKET',
       quantity: args.quantity,
+      newOrderRespType: 'RESULT',
       ...(args.reduceOnly ? { reduceOnly: 'true' } : {}),
       ...(args.newClientOrderId ? { newClientOrderId: args.newClientOrderId } : {}),
     });
+    return this.parseOrder(raw);
   }
 
   /**

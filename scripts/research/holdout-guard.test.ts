@@ -39,6 +39,9 @@ describe('holdout guard', () => {
       // Reads the v8 re-score rows (a study output, 2025-10 onward, no segment A) for the parity report.
       'nv1-c1.ts',
       'rv-panel.ts',
+      // Reads the v9 score panel written by factor-ic --panel-out (a study output: scores only,
+      // already cut by the lockbox). Its prices come through loadPerp with the lockbox shut.
+      'v9-power.ts',
     ]);
   });
 });
