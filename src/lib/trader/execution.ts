@@ -54,6 +54,16 @@ export type BrokerFill = Extract<BrokerEvent, { kind: 'fill' }>;
 export type FillOrderRow = { kind: 'insert'; replacesOrderId: string | null } | { kind: 'close' };
 
 /**
+ * The time an order is stamped with. Since engine version 7 an order carries the moment it is SENT,
+ * which the caller gives as sentAt when it is later than the tick's clock (the tick that decides a
+ * bar runs for seconds). Without one, or with one that is not a later finite time, it is `now`, so
+ * every caller that passes none behaves as before.
+ */
+export function sendTimeOf(sentAt: number | undefined, now: number): number {
+  return typeof sentAt === 'number' && Number.isFinite(sentAt) && sentAt > now ? sentAt : now;
+}
+
+/**
  * The protective stop of a position: stopPct below the fill for a long, above it for a short, rounded
  * to the tick. Null when the position has no stop (stopPct null).
  */
@@ -92,6 +102,8 @@ export async function executeEntry(
     margin: MarginConfig;
     filter: ParsedVenueFilter | undefined;
     now: number;
+    /** The moment the order is sent, when later than now: it stamps the order and its fill. Audit rows keep now. */
+    sentAt?: number;
     /** 'engine' or a caller label, for the audit rows. */
     caller: string;
     /** The limit order this market order replaces (a fallback after the limit rested unfilled). Default null. */
@@ -102,6 +114,7 @@ export async function executeEntry(
   deps: ExecDeps
 ): Promise<{ result: EntryResult; riskState: RiskState }> {
   const { book, intent, riskState, caps, sizeFraction, margin, filter, now, caller } = args;
+  const sentAt = sendTimeOf(args.sentAt, now);
   const replacesOrderId = args.replacesOrderId ?? null;
   const stopPct = args.stopPct ?? null;
 
@@ -280,7 +293,7 @@ export async function executeEntry(
       tickSize: filter.tickSize,
       expiresAt: null,
     },
-    now
+    sentAt
   );
 
   const [firstEvent, ...extraEvents] = events;
@@ -306,9 +319,9 @@ export async function executeEntry(
       signalBarT: intent.signalBarT,
       replacesOrderId,
       reason: intent.reason,
-      createdAt: now,
+      createdAt: sentAt,
       expiresAt: null,
-      closedAt: now,
+      closedAt: sentAt,
       closeReason: firstEvent.reason,
     };
     await deps.store.insertOrder(orderRecord);
@@ -338,7 +351,7 @@ export async function executeEntry(
       orderId,
       fill: firstEvent,
       margin,
-      placedAt: now,
+      placedAt: sentAt,
       now,
       caller,
       stopPct,
@@ -569,6 +582,8 @@ export async function executeExit(
     /** Stored as the position's exitReason and the order's reason. */
     reason: string;
     now: number;
+    /** The moment the order is sent, when later than now: it stamps the order and its fill. Audit rows keep now. */
+    sentAt?: number;
     caller: string;
     /** The limit exit this market order replaces (a fallback after the limit rested unfilled). Default null. */
     replacesOrderId?: string | null;
@@ -576,6 +591,7 @@ export async function executeExit(
   deps: ExecDeps
 ): Promise<ExitResult> {
   const { position, riskOrder, riskState, caps, filter, ruleId, reason, now, caller } = args;
+  const sentAt = sendTimeOf(args.sentAt, now);
   const replacesOrderId = args.replacesOrderId ?? null;
 
   // An operator flatten passes a killed check at most once and belongs to this one attempt. The
@@ -664,7 +680,7 @@ export async function executeExit(
       tickSize: filter.tickSize,
       expiresAt: null,
     },
-    now
+    sentAt
   );
 
   const [firstEvent, ...extraEvents] = events;
@@ -691,7 +707,7 @@ export async function executeExit(
       fill: firstEvent,
       ruleId,
       reason,
-      placedAt: now,
+      placedAt: sentAt,
       now,
       caller,
       operatorFlatten: isOperatorFlattenOrder,

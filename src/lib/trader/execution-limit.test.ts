@@ -2,6 +2,7 @@
 import { describe, expect, it } from 'vitest';
 import type { ParsedVenueFilter } from '@/lib/venue-filters';
 import type { ExecDeps, ExecStore } from './execution';
+import { executeEntry, executeExit, sendTimeOf } from './execution';
 import { limitPriceFor, placeLimitEntry, placeLimitExit } from './execution-limit';
 import type { EnterIntent } from './intents';
 import type { MarginConfig } from './margin';
@@ -974,5 +975,119 @@ describe('execution-limit', () => {
     expect(orders).toEqual([]);
     expect(audits).toEqual([]);
     expect(broker.resting()).toEqual([]);
+  });
+
+  describe('engine version 7: the send time', () => {
+    const NOW = 1_000_000;
+    const SENT = NOW + 2_500; // the order goes out 2.5 s into the tick
+    const REST = 900_000;
+    const setup = (quoteT: number) => {
+      const fake = makeFakeStore();
+      const broker = new PaperBroker(defaultBrokerConfig);
+      broker.onQuote({ symbol: 'BTCUSDT', bid: 100.0, ask: 100.1, t: quoteT }, quoteT);
+      const deps: ExecDeps = { store: fake.store, broker, newId: makeIdGen('ord'), engineVersion: 7 };
+      return { ...fake, broker, deps };
+    };
+    const entryArgs = {
+      book: 'p1a' as const,
+      intent: baseEnterIntent,
+      referencePrice: 99.95,
+      riskState: baseRiskState,
+      caps: defaultCaps,
+      sizeFraction: 0.1,
+      margin: defaultMargin,
+      filter: defaultFilter,
+      now: NOW,
+      caller: 'engine',
+      restMs: REST,
+    };
+    const exitArgs = {
+      position: baseLongPosition,
+      riskOrder: baseExitRiskOrder,
+      riskState: { ...baseRiskState, openNotional: 100, openPositions: 1, busySymbols: ['BTCUSDT'] },
+      caps: defaultCaps,
+      filter: defaultFilter,
+      ruleId: 'trend-pullback',
+      reason: 'time stop reached',
+      now: NOW,
+      caller: 'engine',
+    };
+
+    it('15. sendTimeOf: a later finite time is the send time, anything else is now', () => {
+      expect(sendTimeOf(SENT, NOW)).toBe(SENT);
+      expect(sendTimeOf(undefined, NOW)).toBe(NOW);
+      expect(sendTimeOf(NOW, NOW)).toBe(NOW);
+      expect(sendTimeOf(NOW - 1, NOW)).toBe(NOW);
+      expect(sendTimeOf(Number.NaN, NOW)).toBe(NOW);
+      expect(sendTimeOf(Number.POSITIVE_INFINITY, NOW)).toBe(NOW);
+    });
+
+    it('16. a limit entry sent later than the tick started is stamped and rests from its send, at the broker and in its row, while its audit row keeps the tick time', async () => {
+      const { deps, broker, orders, audits } = setup(SENT);
+      const { result } = await placeLimitEntry({ ...entryArgs, sentAt: SENT }, deps);
+      expect(result).toMatchObject({ status: 'resting', expiresAt: SENT + REST });
+      expect(orders).toHaveLength(1);
+      expect(orders[0]).toMatchObject({ status: 'resting', createdAt: SENT, expiresAt: SENT + REST, closedAt: null });
+      expect(broker.resting()).toMatchObject([{ createdAt: SENT, expiresAt: SENT + REST, arrived: false }]);
+      // The order reaches the venue its latency after the SEND.
+      expect(broker.pendingArrivals()).toEqual([{ orderId: 'ord-1', symbol: 'BTCUSDT', liveAt: SENT + 100 }]);
+      expect(audits.map((a) => [a.kind, a.t])).toEqual([['order_placed', NOW]]);
+      expect((audits[0].detail as { expiresAt: number }).expiresAt).toBe(SENT + REST);
+
+      // Without a send time, or with one that is not later, everything is stamped with the tick time as before.
+      for (const sentAt of [undefined, NOW, NOW - 5, Number.NaN]) {
+        const plain = setup(NOW);
+        const res = await placeLimitEntry({ ...entryArgs, sentAt }, plain.deps);
+        expect(res.result).toMatchObject({ status: 'resting', expiresAt: NOW + REST });
+        expect(plain.orders[0]).toMatchObject({ createdAt: NOW, expiresAt: NOW + REST });
+        expect(plain.broker.resting()[0].createdAt).toBe(NOW);
+      }
+    });
+
+    it('17. a limit entry the broker refuses at its send is written as rejected at the send time, with the audit row at the tick time', async () => {
+      // The stored quote is 5.5 s older than the send: no fresh quote at the send.
+      const { deps, orders, audits, broker } = setup(SENT - 5_500);
+      const { result } = await placeLimitEntry({ ...entryArgs, sentAt: SENT }, deps);
+      expect(result).toEqual({ status: 'rejected', reason: 'no_fresh_quote' });
+      expect(orders).toMatchObject([{ status: 'rejected', createdAt: SENT, closedAt: SENT, expiresAt: SENT + REST, closeReason: 'no_fresh_quote' }]);
+      expect(audits.map((a) => [a.kind, a.t])).toEqual([['order_rejected', NOW]]);
+      expect(broker.resting()).toEqual([]);
+    });
+
+    it('18. a limit exit sent later is stamped and rests from its send, its audit row keeps the tick time', async () => {
+      const { deps, broker, orders, audits } = setup(SENT);
+      const result = await placeLimitExit({ ...exitArgs, sentAt: SENT, restMs: REST }, deps);
+      expect(result).toMatchObject({ status: 'resting', limitPrice: 100.1, expiresAt: SENT + REST });
+      expect(orders).toMatchObject([{ role: 'exit', status: 'resting', createdAt: SENT, expiresAt: SENT + REST }]);
+      expect(broker.resting()).toMatchObject([{ createdAt: SENT, expiresAt: SENT + REST }]);
+      expect(audits.map((a) => [a.kind, a.t])).toEqual([['order_placed', NOW]]);
+    });
+
+    it('19. a market entry and a market exit sent later fill at the send time: the order, the fill, the position entry and exit carry it, the audit rows keep the tick time', async () => {
+      const entry = setup(SENT);
+      const { result } = await executeEntry({ ...entryArgs, intent: { ...baseEnterIntent, orderType: 'market' }, sentAt: SENT }, entry.deps);
+      expect(result.status).toBe('filled');
+      expect(entry.orders).toMatchObject([{ type: 'market', status: 'filled', createdAt: SENT, closedAt: SENT }]);
+      expect(entry.fills).toMatchObject([{ t: SENT }]);
+      expect(entry.positions).toMatchObject([{ entryT: SENT }]);
+      // The fill row of the audit trail carries the fill's own time, every other row the tick time.
+      expect(entry.audits.every((a) => a.t === NOW || a.t === SENT)).toBe(true);
+      expect(entry.audits.filter((a) => a.t === NOW).length).toBeGreaterThan(0);
+
+      const exit = setup(SENT);
+      const closed = await executeExit({ ...exitArgs, sentAt: SENT }, exit.deps);
+      expect(closed.status).toBe('closed');
+      expect(exit.orders).toMatchObject([{ role: 'exit', type: 'market', status: 'filled', createdAt: SENT, closedAt: SENT }]);
+      expect(exit.fills).toMatchObject([{ t: SENT }]);
+      const close = exit.calls.find((c) => c.method === 'closePosition')!;
+      expect((close.args[1] as { exitT: number }).exitT).toBe(SENT);
+
+      // The stored quote at the tick time is older than the stale limit only when the send is far later: here it is fresh.
+      const plain = setup(NOW);
+      const before = await executeEntry({ ...entryArgs, intent: { ...baseEnterIntent, orderType: 'market' } }, plain.deps);
+      expect(before.result.status).toBe('filled');
+      expect(plain.orders).toMatchObject([{ createdAt: NOW, closedAt: NOW }]);
+      expect(plain.positions).toMatchObject([{ entryT: NOW }]);
+    });
   });
 });

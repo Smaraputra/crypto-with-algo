@@ -1,7 +1,7 @@
 import { decimalsOf } from '@/lib/trade-plan/venue';
 import type { ParsedVenueFilter } from '@/lib/venue-filters';
 import type { ExecDeps } from './execution';
-import { exitMatchesPosition } from './execution';
+import { exitMatchesPosition, sendTimeOf } from './execution';
 import type { EnterIntent, SizingSkipReason } from './intents';
 import { sizeEntry } from './intents';
 import type { MarginConfig } from './margin';
@@ -84,6 +84,8 @@ export async function placeLimitEntry(
     margin: MarginConfig;
     filter: ParsedVenueFilter | undefined;
     now: number;
+    /** The moment the order is sent, when later than now: it stamps the order and starts its rest. Audit rows keep now. */
+    sentAt?: number;
     caller: string;
     restMs: number;
   },
@@ -265,7 +267,8 @@ export async function placeLimitEntry(
 
   // 7. Place limit order with broker
   const orderId = deps.newId();
-  const expiresAt = now + restMs;
+  const sentAt = sendTimeOf(args.sentAt, now);
+  const expiresAt = sentAt + restMs;
   const events = deps.broker.place(
     {
       orderId,
@@ -277,7 +280,7 @@ export async function placeLimitEntry(
       tickSize: filter.tickSize,
       expiresAt,
     },
-    now
+    sentAt
   );
 
   const [firstEvent, ...extraEvents] = events;
@@ -302,9 +305,9 @@ export async function placeLimitEntry(
       signalBarT: intent.signalBarT,
       replacesOrderId: null,
       reason: intent.reason,
-      createdAt: now,
+      createdAt: sentAt,
       expiresAt,
-      closedAt: now,
+      closedAt: sentAt,
       closeReason: firstEvent.reason,
     };
     await deps.store.insertOrder(orderRecord);
@@ -348,7 +351,7 @@ export async function placeLimitEntry(
       signalBarT: intent.signalBarT,
       replacesOrderId: null,
       reason: orderReason,
-      createdAt: now,
+      createdAt: sentAt,
       expiresAt,
       closedAt: null,
       closeReason: null,
@@ -413,6 +416,8 @@ export async function placeLimitExit(
     ruleId: string;
     reason: string;
     now: number;
+    /** The moment the order is sent, when later than now: it stamps the order and starts its rest. Audit rows keep now. */
+    sentAt?: number;
     caller: string;
     restMs: number;
   },
@@ -511,7 +516,8 @@ export async function placeLimitExit(
 
   // 6. Place order on broker
   const orderId = deps.newId();
-  const expiresAt = now + restMs;
+  const sentAt = sendTimeOf(args.sentAt, now);
+  const expiresAt = sentAt + restMs;
   const events = deps.broker.place(
     {
       orderId,
@@ -523,7 +529,7 @@ export async function placeLimitExit(
       tickSize: filter.tickSize,
       expiresAt,
     },
-    now
+    sentAt
   );
 
   const [firstEvent, ...extraEvents] = events;
@@ -557,7 +563,7 @@ export async function placeLimitExit(
       signalBarT: null,
       replacesOrderId: null,
       reason,
-      createdAt: now,
+      createdAt: sentAt,
       expiresAt,
       closedAt: null,
       closeReason: null,
