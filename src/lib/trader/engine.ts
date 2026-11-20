@@ -48,6 +48,7 @@ import {
   type TailRuleReading,
 } from './rules-tail';
 import { readingOf } from './reading-kinds';
+import type { ArrivalAnswer } from './arrival-tape';
 import { directionExits, flipEntries, type DirectionDetail, type FlipRuleConfig, type FlipRuleReading } from './rules-flip';
 import { trendOfComponents } from './trend-readings';
 import { READING_KINDS, TRADER_BOOKS } from './types';
@@ -165,6 +166,18 @@ export interface EngineDeps {
   instanceId: string;
   sleep: (ms: number) => Promise<void>;
   log: (event: string, data: Record<string, unknown>) => void;
+  /**
+   * The send clock (engine version 7): the time at the moment an order goes out, which in a tick that
+   * runs for seconds is later than the `now` the tick started with. An order is stamped and priced
+   * with it. Absent: every order carries the tick's `now`, as before version 7 (the tests' clock).
+   */
+  clock?: () => number;
+  /**
+   * The feed's own receipts (engine version 7): the first quote the venue sent for a symbol at or
+   * after liveAt, handled no later than upTo. A limit order's arrival is judged on it. Absent, or
+   * with no receipt to give: the arrival is judged on the next tick's quote, as before version 7.
+   */
+  arrivals?: { arrivalQuote(symbol: string, liveAt: number, upTo: number): ArrivalAnswer };
 }
 
 export interface TickReport {
@@ -196,6 +209,12 @@ interface WaitingSpotBar {
 
 /** Wait this long between two scoring attempts, so a failing venue is not asked every tick. */
 const SCORING_RETRY_MS = 30_000;
+
+/**
+ * A send clock reading more than this far after the tick's time is a wrong clock and is ignored. A
+ * tick that decides a closed bar runs 2 to 3 seconds, so a reading 15 seconds ahead is not a slow tick.
+ */
+export const SEND_CLOCK_MAX_AHEAD_MS = 15_000;
 
 export class TraderEngine {
   private readonly config: EngineConfig;
@@ -235,6 +254,13 @@ export class TraderEngine {
    * store cannot be newer than the tick's own clock.
    */
   private readonly quotes = new Map<string, MarkQuote>();
+  /** Unarrived orders whose missing receipt (history lost, a late-handled frame) was already logged, by order id. */
+  private readonly arrivalMissLogged = new Set<string>();
+  /**
+   * Orders that had no receipt to judge them at some pass and were never judged by `arrive`, with the
+   * last miss. One that is no longer pending at a later pass was decided by the tick rule, or ended.
+   */
+  private readonly arrivalMisses = new Map<string, { symbol: string; liveAt: number; why: string }>();
   /** The last bar whose entries this process finished, also when the state write failed. */
   private evaluatedBarInMemory: number | null = null;
   /** A lastEvaluatedBarT that still has to reach the store. */
@@ -275,11 +301,169 @@ export class TraderEngine {
     );
   }
 
+  /** The last send time handed out and the tick it belongs to (sendClock). */
+  private lastSend: { tick: number; t: number } | null = null;
+
+  /** The tick whose far-ahead clock reading was logged already (once per tick). */
+  private sendClockAheadLoggedTick: number | null = null;
+
+  /**
+   * The send clock at this moment, never earlier than the tick's own clock and never earlier than a
+   * send time already handed out in this tick: a clock that steps back between two sends would
+   * otherwise stamp the second order before the quote the first one stored, and the broker would
+   * refuse it. The memory ends with the tick, so one wrong reading of the clock cannot hold later
+   * ticks in the future. A reading more than SEND_CLOCK_MAX_AHEAD_MS after the tick's time is a wrong
+   * clock, not a slow tick: it is ignored (and logged once a tick). Without a clock: the tick's.
+   */
+  private sendClock(now: number): number {
+    const clock = this.deps.clock;
+    if (clock === undefined) return now;
+    let t = now;
+    if (this.lastSend !== null && this.lastSend.tick === now && this.lastSend.t > t) t = this.lastSend.t;
+    try {
+      const c = clock();
+      if (Number.isFinite(c)) {
+        if (c > now + SEND_CLOCK_MAX_AHEAD_MS) {
+          if (this.sendClockAheadLoggedTick !== now) {
+            this.sendClockAheadLoggedTick = now;
+            this.log('warn', { event: 'send_clock_ahead', now, reading: c });
+          }
+        } else if (c > t) {
+          t = c;
+        }
+      }
+    } catch {
+      // A clock that throws is no clock: the tick's time stands.
+    }
+    this.lastSend = { tick: now, t };
+    return t;
+  }
+
+  /**
+   * The moment an order for this symbol goes out (engine version 7). It also prices the order at that
+   * moment: the symbol's quote is read again and stored at the broker, without judging any resting
+   * order (reprice). The send time is returned only when that quote was accepted and is no older, at
+   * the send, than the broker's quoteStaleMs (it would refuse the order otherwise). When no newer
+   * quote can be had (a quiet book), or the one the feed gives is too old for the broker (a stream
+   * that fell silent inside the tick), the order goes out on the stored quote: at that quote's own
+   * time when it is after the tick's clock, else at the tick's clock, which is what every order did
+   * before version 7. In the first case the order is stamped at the stored quote's time, which can be
+   * before the real send, and its deadlines (fallbacks, re-entries) are judged at that time, so never
+   * later than version 6 judged them. Without a send clock it is the tick's `now` and nothing is read.
+   */
+  private sendAt(symbol: string, now: number): number {
+    const sent = this.sendClock(now);
+    if (sent <= now) return now;
+    let raw: MarkQuote | null = null;
+    try {
+      raw = this.deps.quote(symbol);
+    } catch {
+      raw = null;
+    }
+    if (
+      raw !== null &&
+      this.deps.broker.reprice({ symbol, bid: raw.bid, ask: raw.ask, t: Math.min(raw.t, sent) }, sent) &&
+      sent - Math.min(raw.t, sent) <= this.deps.broker.quoteStaleMs
+    ) {
+      return sent;
+    }
+    const stored = this.deps.broker.lastQuote(symbol);
+    return stored !== null && stored.t > now && stored.t <= sent ? stored.t : now;
+  }
+
+  /**
+   * Arrivals (engine version 7): each resting order that has not arrived is judged on the first quote
+   * the venue sent for its coin at or after its arrival time, however long the tick that placed it
+   * ran and however late that quote was handled.
+   * The judgement can mark it arrived or reject it, it never fills (the tick's own quote, read after
+   * this, is the only one that can). An order with no receipt to judge it on is left to that quote
+   * (the tick rule of version 6), whatever the reason: a quiet book, a frame not handled yet, or a
+   * feed that is behind ('behind': the newest frame of the coin was handled well after the venue made
+   * it). Nothing is held back for a late receipt.
+   *
+   * arrival_from_tick, once, says: this order had no receipt to judge it, and it is no longer waiting.
+   * Either it arrived by the tick rule (outcome 'arrived'), or it ended without a receipt judging it
+   * (outcome 'ended': rejected by the tick rule, cancelled, expired or filled). It carries the last
+   * reason there was no receipt (why). While the feed is behind (why 'behind') the quote the tick
+   * holds can be a book from before the arrival, as in version 6, so the order may have arrived, or
+   * been rejected, on a book the venue no longer showed. The line exists so such orders can be counted.
+   */
+  private async judgeArrivals(now: number, exec: ExecDeps): Promise<void> {
+    const arrivals = this.deps.arrivals;
+    if (arrivals === undefined) return;
+    const pending = this.deps.broker.pendingArrivals();
+    const live = new Set<string>();
+    for (const p of pending) live.add(p.orderId);
+    for (const [orderId, miss] of [...this.arrivalMisses]) {
+      if (live.has(orderId)) continue;
+      this.arrivalMisses.delete(orderId);
+      this.log('info', {
+        event: 'arrival_from_tick',
+        orderId,
+        symbol: miss.symbol,
+        liveAt: miss.liveAt,
+        why: miss.why,
+        outcome: this.deps.broker.arrivalState(orderId) === 'arrived' ? 'arrived' : 'ended',
+      });
+    }
+    if (pending.length === 0) {
+      this.arrivalMissLogged.clear();
+      return;
+    }
+    const events: BrokerEvent[] = [];
+    for (const p of pending) {
+      if (now < p.liveAt) continue;
+      let answer: ArrivalAnswer;
+      try {
+        answer = arrivals.arrivalQuote(p.symbol, p.liveAt, now);
+      } catch (err) {
+        this.log('error', { event: 'arrival_read_failed', orderId: p.orderId, symbol: p.symbol, error: String(err) });
+        continue;
+      }
+      if (!answer.ok) {
+        this.arrivalMisses.set(p.orderId, { symbol: p.symbol, liveAt: p.liveAt, why: answer.why });
+        // 'none_yet' is the ordinary case (a quiet book, a frame not handled yet), 'behind' a late feed
+        // that only labels the later arrival_from_tick line. The others say the tape could not be used.
+        if (answer.why !== 'none_yet' && answer.why !== 'behind' && !this.arrivalMissLogged.has(p.orderId)) {
+          this.arrivalMissLogged.add(p.orderId);
+          this.log('warn', { event: 'arrival_not_from_receipt', orderId: p.orderId, symbol: p.symbol, liveAt: p.liveAt, why: answer.why });
+        }
+        continue;
+      }
+      const judged = this.deps.broker.arrive(p.orderId, answer.quote, now);
+      events.push(...judged);
+      const outcome =
+        judged.length > 0
+          ? judged.map((e) => (e.kind === 'rejected' ? e.reason : e.kind)).join(',')
+          : this.deps.broker.arrivalState(p.orderId) === 'arrived'
+            ? 'arrived'
+            : 'no_change';
+      if (outcome !== 'no_change') this.arrivalMisses.delete(p.orderId);
+      this.log('info', {
+        event: 'order_arrival',
+        orderId: p.orderId,
+        symbol: p.symbol,
+        liveAt: p.liveAt,
+        receiptT: answer.quote.t,
+        handledLateMs: answer.quote.handledLateMs,
+        outcome,
+      });
+    }
+    for (const id of this.arrivalMissLogged) {
+      if (!live.has(id)) this.arrivalMissLogged.delete(id);
+    }
+    if (events.length > 0) {
+      await this.settle(events, now, exec, (unmatched) =>
+        this.log('error', { event: 'unexpected_broker_arrival_events', events: unmatched })
+      );
+    }
+  }
+
   /** Asks the broker to cancel a resting exit, keeping the first cause asked. */
   private cancelExit(x: PendingExit, cause: NonNullable<PendingExit['cancelCause']>, now: number): void {
     if (x.cancelCause !== null) return;
     x.cancelCause = cause;
-    this.deps.broker.cancel(x.orderId, now);
+    this.deps.broker.cancel(x.orderId, this.sendClock(now));
     this.log('info', { event: 'pending_exit_cancel', orderId: x.orderId, book: x.book, positionId: x.positionId, cause });
   }
 
@@ -328,7 +512,7 @@ export class TraderEngine {
     if (same) return;
     for (const id of broker) {
       if (!this.pendingEntries.has(id) && !this.pendingExits.has(id) && !this.deps.broker.cancelPending(id)) {
-        this.deps.broker.cancel(id, now);
+        this.deps.broker.cancel(id, this.sendClock(now));
         this.log('error', { event: 'untracked_order_cancel', orderId: id });
         try {
           await this.deps.store.closeOrder(id, { status: 'cancelled', closedAt: now, closeReason: 'cancelled: not tracked by the engine' });
@@ -759,6 +943,9 @@ export class TraderEngine {
     let makerEntries = 0;
     let makerExits = 0;
 
+    // 2a. Arrivals of the orders placed in earlier ticks, on the feed's own receipts (engine version 7).
+    await this.judgeArrivals(now, exec);
+
     // 2. Quotes. Each symbol's quote is read ONCE per tick. The feed stamps a quote with its receipt
     // time and keeps running while this tick awaits the store, so a quote can carry a time a few
     // milliseconds past now. It is real data this tick already holds, so it is kept and stamped now.
@@ -929,7 +1116,7 @@ export class TraderEngine {
       for (const p of this.pendingEntries.values()) {
         if (p.cancelCause === null) {
           p.cancelCause = 'flatten';
-          this.deps.broker.cancel(p.orderId, now);
+          this.deps.broker.cancel(p.orderId, this.sendClock(now));
           this.log('info', { event: 'pending_entry_cancel', orderId: p.orderId, book: p.book, symbol: p.symbol, cause: 'flatten' });
         }
       }
@@ -1000,6 +1187,7 @@ export class TraderEngine {
                   ruleId: 'operator-flatten',
                   reason: 'operator flatten',
                   now,
+                  sentAt: this.sendAt(position.symbol, now),
                   caller: state.changedBy ?? 'api',
                 },
                 exec
@@ -1923,7 +2111,7 @@ export class TraderEngine {
       if (cause !== null) {
         for (const p of entries) {
           p.cancelCause = cause;
-          this.deps.broker.cancel(p.orderId, now);
+          this.deps.broker.cancel(p.orderId, this.sendClock(now));
           this.log('info', { event: 'pending_entry_cancel', orderId: p.orderId, book, symbol: p.symbol, cause });
         }
       }
@@ -2030,6 +2218,12 @@ export class TraderEngine {
       return false;
     }
     const { riskState } = await this.freshRiskState(bookConfig, now, paused, killed);
+    // The deadline counts at the moment the order would go out, not when the tick started.
+    const sentAt = this.sendAt(p.symbol, now);
+    if (sentAt >= p.fallbackDeadline) {
+      await this.lostEntry(f, now, 'fallback deadline passed');
+      return false;
+    }
     const { result } = await executeEntry(
       {
         book: p.book,
@@ -2040,6 +2234,7 @@ export class TraderEngine {
         margin: p.margin,
         filter: this.deps.filters().get(p.symbol),
         now,
+        sentAt,
         caller: 'engine',
         replacesOrderId: f.replacesOrderId,
         stopPct: p.stopPct,
@@ -2106,6 +2301,7 @@ export class TraderEngine {
         ruleId: x.ruleId,
         reason: isStop ? PROTECTIVE_STOP_REASON : x.reason,
         now,
+        sentAt: this.sendAt(position.symbol, now),
         caller: 'engine',
         replacesOrderId: f.kind === 'exit_after_cancel' ? x.orderId : f.replacesOrderId,
       },
@@ -2234,6 +2430,7 @@ export class TraderEngine {
       qty: position.qty,
       position: { symbol: position.symbol, status: position.status, side: position.side, qty: position.qty, pendingExitQty: 0 },
     };
+    const sentAt = this.sendAt(position.symbol, now);
     const placed = await placeLimitExit(
       {
         position,
@@ -2244,6 +2441,7 @@ export class TraderEngine {
         ruleId: rule.ruleId,
         reason,
         now,
+        sentAt,
         caller: 'engine',
         restMs: managed.restMs,
       },
@@ -2258,7 +2456,7 @@ export class TraderEngine {
         ruleId: rule.ruleId,
         reason,
         trigger,
-        placedAt: now,
+        placedAt: sentAt,
         restMs: managed.restMs,
         cancelCause: null,
       });
@@ -2321,6 +2519,12 @@ export class TraderEngine {
         const { riskState, open } = await this.freshRiskState(bookConfig, now, paused, killed);
         if (open.some((p) => p.positionId === positionId)) continue;
         this.reentries.delete(positionId);
+        // The deadline counts at the moment the order would go out, not when the tick started.
+        const sentAt = this.sendAt(r.intent.symbol, now);
+        if (sentAt > r.deadline) {
+          await lost('re-entry deadline passed');
+          continue;
+        }
         const { result } = await executeEntry(
           {
             book: r.book,
@@ -2331,6 +2535,7 @@ export class TraderEngine {
             margin: bookConfig.margin,
             filter: this.deps.filters().get(r.intent.symbol),
             now,
+            sentAt,
             caller: 'engine',
             stopPct: r.stopPct,
           },
@@ -2419,6 +2624,7 @@ export class TraderEngine {
               ruleId: rule.ruleId,
               reason: PROTECTIVE_STOP_REASON,
               now,
+              sentAt: this.sendAt(position.symbol, now),
               caller: 'engine',
             },
             exec
@@ -2493,6 +2699,7 @@ export class TraderEngine {
             ruleId: intent.ruleId,
             reason: intent.reason,
             now,
+            sentAt: this.sendAt(intent.symbol, now),
             caller: 'engine',
           },
           exec
@@ -2567,6 +2774,7 @@ export class TraderEngine {
         if (managed !== undefined) {
           // A post-only limit at the signal bar's close. It rests restMs, then a market order replaces it.
           const filter = this.deps.filters().get(intent.symbol);
+          const sentAt = this.sendAt(intent.symbol, now);
           const { result, riskState: nextRiskState } = await placeLimitEntry(
             {
               book,
@@ -2578,6 +2786,7 @@ export class TraderEngine {
               margin: bookConfig.margin,
               filter,
               now,
+              sentAt,
               caller: 'engine',
               restMs: managed.restMs,
             },
@@ -2595,7 +2804,7 @@ export class TraderEngine {
               tickSize: filter.tickSize,
               stopPct: stopPctBySymbol.get(intent.symbol) ?? null,
               sizeFraction: rule.sizeFraction,
-              placedAt: now,
+              placedAt: sentAt,
               restMs: managed.restMs,
               fallbackDeadline:
                 intent.signalBarT + intervalToMs(this.config.interval) + rule.maxEntryDelayMs + managed.restMs,
@@ -2614,6 +2823,7 @@ export class TraderEngine {
             margin: bookConfig.margin,
             filter: this.deps.filters().get(intent.symbol),
             now,
+            sentAt: this.sendAt(intent.symbol, now),
             caller: 'engine',
           },
           exec

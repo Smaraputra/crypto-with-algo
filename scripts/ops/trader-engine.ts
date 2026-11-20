@@ -30,12 +30,13 @@ import { fetchFundingRate, fetchPerpExchangeInfo } from '@/lib/binance-futures';
 import { parseVenueFilters, type ParsedVenueFilter } from '@/lib/venue-filters';
 import { DEFAULT_BINANCE_WS_URL, BinanceFeed } from '@/lib/tape-recorder/binance-ws';
 import { tapeSocketFactory, type TapeWebSocketConstructor } from '@/lib/tape-recorder/socket';
-import type { TapeMarket, QuoteState } from '@/lib/tape-recorder/types';
+import type { TapeMarket, TapeSocketFactory, QuoteState } from '@/lib/tape-recorder/types';
 import { BINANCE_FUTURES_MAKER_FEE, BINANCE_FUTURES_TAKER_FEE } from '@/lib/backtest/cost-model';
 import { SIGNAL_SYMBOLS } from '@/lib/signals/signal-symbols';
 import { CONTROL_RULE } from '@/lib/trader/rules';
 import { ENGINE_VERSION } from '@/lib/trader/version';
 import { PaperBroker, type BrokerConfig } from '@/lib/trader/paper-broker';
+import { ReceiptTape } from '@/lib/trader/arrival-tape';
 import type { MarkQuote } from '@/lib/trader/engine-account';
 import {
   TraderEngine,
@@ -59,8 +60,10 @@ export interface TraderEnv {
 }
 
 /**
- * The slowest tick a limit order survives: its arrival is judged on the next tick's quote, which must
- * come within the broker's arrival gap after the order's latency, with a second to spare for a slow tick.
+ * The slowest tick a limit order survives when the tick rule judges its arrival (the fallback, for a
+ * coin whose receipts cannot, and the rule of the engine before version 7): the next tick's quote must
+ * come within the broker's arrival gap after the order's latency, with a second to spare for a slow
+ * tick. An order judged on a receipt (engine version 7) does not depend on the tick's cadence.
  */
 export function maxTraderTickMs(): number {
   return TRADER_BROKER_CONFIG.maxArrivalGapMs - TRADER_BROKER_CONFIG.ackLatencyMs - 1000;
@@ -451,6 +454,66 @@ export async function startWithLease(
 }
 
 const FUNDING_FETCH_TIMEOUT_MS = 15_000;
+/** A tick that runs longer than this is logged as slow-tick: orders placed in it go out that much after it started. */
+export const SLOW_TICK_MS = 2_000;
+
+/**
+ * The socket factory the trader hands to its feed: every message goes to the feed's own handler
+ * first, then `afterFrame` runs. The feed (shared code with the tape recorder) is not changed, the
+ * trader only looks at it after each frame. A throw of `afterFrame` never reaches the socket.
+ */
+export function observingSocketFactory(inner: TapeSocketFactory, afterFrame: () => void): TapeSocketFactory {
+  return (url, handlers) =>
+    inner(url, {
+      ...handlers,
+      onMessage: (data) => {
+        handlers.onMessage(data);
+        try {
+          afterFrame();
+        } catch {
+          // An observer must never break the feed.
+        }
+      },
+    });
+}
+
+/**
+ * What runs after each frame (engine version 7). When the feed counted the frame (one of a closed
+ * connection is not counted), `onAlive` gets the receipt clock, and every symbol whose book was
+ * written by a newer frame is put on the receipt tape with the feed's own receipt and exchange
+ * times. The engine judges a limit order's arrival on that tape, and prices an order at its send on
+ * a quote that `onAlive` keeps current through a long tick.
+ */
+export function receiptRecorder(args: {
+  /** Null until the feed exists (the factory is built before it). */
+  feed: () => { counters: { frames: number }; quote: (coin: string) => QuoteState | null } | null;
+  symbols: readonly string[];
+  tape: ReceiptTape;
+  now: () => number;
+  onAlive: (t: number) => void;
+}): () => void {
+  let lastFrames: number | null = null;
+  const lastRecv = new Map<string, number>();
+  const lastExch = new Map<string, number | null>();
+  return () => {
+    const feed = args.feed();
+    if (feed === null) return;
+    if (lastFrames !== null && feed.counters.frames === lastFrames) return;
+    lastFrames = feed.counters.frames;
+    args.onAlive(args.now());
+    for (const symbol of args.symbols) {
+      const state = feed.quote(symbol.replace(/USDT$/, ''));
+      if (state === null || !state.ok || state.recv === null || state.bid === null || state.ask === null) continue;
+      // Several frames of one coin can be handled in one millisecond (a backlog delivered at once):
+      // each has its own venue time, so a changed venue time is a new frame too.
+      if (lastRecv.get(symbol) === state.recv && lastExch.get(symbol) === state.exch) continue;
+      lastRecv.set(symbol, state.recv);
+      lastExch.set(symbol, state.exch);
+      args.tape.record(symbol, { bid: state.bid, ask: state.ask, recv: state.recv, exch: state.exch });
+    }
+  };
+}
+
 /** A book with no change for this long is not stamped as current, whatever the other symbols do. */
 export const QUIET_BOOK_MS = 10_000;
 const STATUS_EVERY_MS = 300_000;
@@ -658,20 +721,36 @@ export async function main(): Promise<number> {
         filterRefreshTimer.unref?.();
 
         const config: EngineConfig = { ...traderEngineConfig(), appendReadings };
+        let streamAliveAt: number | null = null;
+        // The feed's receipts of the last seconds, for the arrival of limit orders (engine version 7).
+        const receiptTape = new ReceiptTape();
+        let feedForReceipts: BinanceFeed | null = null;
         const feed = new BinanceFeed({
           markets: traderMarkets(config.symbols),
           baseUrl: env.binanceWsUrl,
-          socketFactory: tapeSocketFactory(Ctor),
+          socketFactory: observingSocketFactory(
+            tapeSocketFactory(Ctor),
+            receiptRecorder({
+              feed: () => feedForReceipts,
+              symbols: config.symbols,
+              tape: receiptTape,
+              now: Date.now,
+              // Kept current per frame: a quote read late in a long tick is then still stamped as live.
+              onAlive: (t) => {
+                streamAliveAt = t;
+              },
+            })
+          ),
           now: Date.now,
           log,
           onGap: (gap) => log('feed-gap', gap),
           config: { symbolStaleMs: QUIET_BOOK_MS },
         });
+        feedForReceipts = feed;
         feedRef = feed;
         feed.start();
 
         let lastFrames = feed.counters.frames;
-        let streamAliveAt: number | null = null;
 
         const deps: EngineDeps = {
           store: { ...store, insertReading, getReading, listReadingWindow },
@@ -683,6 +762,10 @@ export async function main(): Promise<number> {
               streamAliveAt,
               2000
             ),
+          // Engine version 7: an order is stamped and priced when it is sent, and a limit order's
+          // arrival is judged on the feed's own receipts.
+          clock: Date.now,
+          arrivals: receiptTape,
           scoreBars: (args) => scorePerpBars(args),
           // The protective stop distances of a bar for the managed book (version 3): one perp kline
           // request per coin, 250 ms apart, in the background scoring pass.
@@ -710,6 +793,9 @@ export async function main(): Promise<number> {
         };
 
         const engine = new TraderEngine(config, deps);
+        // Read from the deps the engine was given, so the start log shows whether this process times its
+        // orders at the send (engine version 7) or would fall back to the tick's clock.
+        log('send-timing', { sendClock: deps.clock !== undefined, receiptTape: deps.arrivals !== undefined });
         engineRef = engine;
 
         const started = await startWithLease(engine, {
@@ -761,6 +847,7 @@ export async function main(): Promise<number> {
               streamAliveAt = now;
             }
             const report = await engine.tick(now);
+            const tookMs = Date.now() - now;
             const acted =
               report.entries > 0 ||
               report.exits > 0 ||
@@ -771,7 +858,11 @@ export async function main(): Promise<number> {
             // One line when the engine did something, and a status line every five minutes.
             if (acted || now - lastStatusAt >= STATUS_EVERY_MS) {
               lastStatusAt = now;
-              log(acted ? 'tick' : 'status', { ...report, frames: feed.counters.frames });
+              log(acted ? 'tick' : 'status', { ...report, frames: feed.counters.frames, tookMs, usualLagMs: receiptTape.usualLagMs() });
+            }
+            // Orders placed in a long tick go out that much after it started: say so every time.
+            if (tookMs > SLOW_TICK_MS) {
+              log('slow-tick', { now, tookMs, evaluated: report.evaluated, entries: report.entries, exits: report.exits });
             }
           },
           { intervalMs: env.tickMs, now: Date.now, onError }
