@@ -83,8 +83,6 @@ interface RestingOrder extends BrokerOrder {
   arrivedQuoteT: number | null;
   /** The cancel asked for this order takes effect at this time, until then it can still fill. Null: no cancel asked. */
   cancelAt: number | null;
-  /** Set by holdArrival: a tick quote does not judge this order's arrival. Always false once it has arrived. */
-  holdArrival: boolean;
 }
 
 export interface BrokerRestore {
@@ -166,7 +164,6 @@ export class PaperBroker {
             // at or before it is not a new price.
             arrivedQuoteT: arrived ? restore.now : null,
             cancelAt: null,
-            holdArrival: false,
           });
         } else {
           this.droppedRestoreOrderIds.push(String(order.orderId));
@@ -293,7 +290,6 @@ export class PaperBroker {
       arrived: false,
       arrivedQuoteT: null,
       cancelAt: null,
-      holdArrival: false,
     });
     return [{ kind: 'accepted', orderId: order.orderId, t }];
   }
@@ -364,24 +360,6 @@ export class PaperBroker {
       .map((o) => ({ orderId: o.orderId, symbol: o.symbol, liveAt: o.createdAt + this.config.ackLatencyMs }));
   }
 
-  /**
-   * Holds (or releases) the arrival judgement of a resting order that has not arrived: while held,
-   * onQuote neither rejects the order as would_cross nor marks it arrived. The caller holds an order
-   * whose arrival quote is known to be on its way (arrive judges it when it comes), because the quote
-   * onQuote holds is older than the arrival. The bound on the wait stays: a quote more than
-   * maxArrivalGapMs after the arrival time still rejects it as arrival_gap. Expiry and cancel are not
-   * affected. True when the order is resting and has not arrived (the flag is then set to `hold`),
-   * false, with nothing changed, for any other order.
-   */
-  holdArrival(orderId: string, hold: boolean): boolean {
-    const o = this.restingOrders.find((x) => x.orderId === orderId);
-    if (!o || o.arrived) {
-      return false;
-    }
-    o.holdArrival = hold;
-    return true;
-  }
-
   /** 'pending': resting and not arrived. 'arrived': resting and arrived. 'gone': not resting. */
   arrivalState(orderId: string): 'pending' | 'arrived' | 'gone' {
     const o = this.restingOrders.find((x) => x.orderId === orderId);
@@ -435,7 +413,6 @@ export class PaperBroker {
     }
     o.arrived = true;
     o.arrivedQuoteT = quote.t;
-    o.holdArrival = false;
     return [];
   }
 
@@ -507,22 +484,6 @@ export class PaperBroker {
       const marketable =
         (o.side === 'buy' && limitPrice >= quote.ask - eps) ||
         (o.side === 'sell' && limitPrice <= quote.bid + eps);
-
-      if (!o.arrived && o.holdArrival) {
-        // Held: the quote of the arrival is on its way (arrive judges it), and this quote is older
-        // than the arrival. It neither rejects nor arrives the order, only the bound on the wait applies.
-        if (quote.t >= liveAt && now >= liveAt && quote.t - liveAt > this.config.maxArrivalGapMs) {
-          processedEvents.push({
-            kind: 'rejected',
-            orderId: o.orderId,
-            t: quote.t,
-            reason: 'arrival_gap',
-          });
-          continue;
-        }
-        nextResting.push(o);
-        continue;
-      }
 
       if (!o.arrived) {
         // Any accepted quote counts against an order that has not arrived, also one stamped at or

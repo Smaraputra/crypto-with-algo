@@ -1561,7 +1561,7 @@ describe('PaperBroker', () => {
     });
   });
 
-  describe('engine version 7 follow-up: held arrivals and the state of an order', () => {
+  describe('engine version 7 follow-up: the state of an order', () => {
     /** A buy limit of 100.0 placed at 1000 (arrives at 1100), on a book of 99.9 / 100.2. */
     function resting(config: BrokerConfig = defaultConfig, orderId = 'o1', overrides: Partial<NewBrokerOrder> = {}) {
       const broker = new PaperBroker(config);
@@ -1611,99 +1611,7 @@ describe('PaperBroker', () => {
       expect(arr.arrivalState('x')).toBe('arrived');
     });
 
-    it('a held order is not rejected would_cross by a marketable tick quote, and the order stays resting and not arrived', () => {
-      const held = resting();
-      expect(held.holdArrival('o1', true)).toBe(true);
-      expect(onQuote(held, marketable(1150))).toEqual([]);
-      expect(held.resting()).toMatchObject([{ orderId: 'o1', arrived: false }]);
-      expect(held.arrivalState('o1')).toBe('pending');
-      // The same order, not held: rejected.
-      const free = resting();
-      expect(onQuote(free, marketable(1150))).toEqual([{ kind: 'rejected', orderId: 'o1', t: 1150, reason: 'would_cross' }]);
-    });
-
-    it('a held order is not marked arrived by a calm tick quote at or after its arrival time, so it cannot fill on the next one either', () => {
-      const held = resting();
-      held.holdArrival('o1', true);
-      expect(onQuote(held, calm(1100))).toEqual([]);
-      expect(onQuote(held, calm(1150))).toEqual([]);
-      expect(held.resting()[0].arrived).toBe(false);
-      // A price through the limit is no fill for an order that has not arrived.
-      expect(onQuote(held, q(99.7, 99.8, 1200))).toEqual([]);
-      expect(held.resting()[0].arrived).toBe(false);
-      const free = resting();
-      expect(onQuote(free, calm(1150))).toEqual([]);
-      expect(free.resting()[0].arrived).toBe(true);
-    });
-
-    it('a held order is still rejected arrival_gap past the bound, and not at the bound: a quote 3000 ms after the arrival time waits, 3001 rejects', () => {
-      const held = resting(); // arrives at 1100, bound 3000
-      held.holdArrival('o1', true);
-      expect(onQuote(held, calm(4100))).toEqual([]);
-      expect(held.resting()).toHaveLength(1);
-      expect(onQuote(held, calm(4101))).toEqual([{ kind: 'rejected', orderId: 'o1', t: 4101, reason: 'arrival_gap' }]);
-      expect(held.resting()).toEqual([]);
-      // Past the bound the reason is the gap also for a marketable quote (a free order says would_cross).
-      const held2 = resting();
-      held2.holdArrival('o1', true);
-      expect(onQuote(held2, marketable(4101))).toEqual([{ kind: 'rejected', orderId: 'o1', t: 4101, reason: 'arrival_gap' }]);
-      const free = resting();
-      expect(onQuote(free, marketable(4101))).toEqual([{ kind: 'rejected', orderId: 'o1', t: 4101, reason: 'would_cross' }]);
-    });
-
-    it('the bound looks at the quote time only from the arrival time on: an early quote and a marketable one before the arrival never reject a held order', () => {
-      const held = resting();
-      held.holdArrival('o1', true);
-      expect(onQuote(held, marketable(1050))).toEqual([]);
-      expect(onQuote(held, calm(1099))).toEqual([]);
-      expect(held.resting()).toHaveLength(1);
-    });
-
-    it('releasing the hold restores the old rule on the next quote: a marketable quote rejects, a calm one arrives', () => {
-      const a = resting();
-      a.holdArrival('o1', true);
-      expect(onQuote(a, marketable(1150))).toEqual([]);
-      expect(a.holdArrival('o1', false)).toBe(true);
-      expect(onQuote(a, marketable(1200))).toEqual([{ kind: 'rejected', orderId: 'o1', t: 1200, reason: 'would_cross' }]);
-
-      const b = resting();
-      b.holdArrival('o1', true);
-      expect(onQuote(b, calm(1150))).toEqual([]);
-      expect(b.holdArrival('o1', false)).toBe(true);
-      expect(onQuote(b, calm(1200))).toEqual([]);
-      expect(b.resting()[0].arrived).toBe(true);
-    });
-
-    it('arrive still judges a held order: a calm receipt marks it arrived, a marketable one rejects it, and a held order that arrived can fill', () => {
-      const a = resting();
-      a.holdArrival('o1', true);
-      expect(a.arrive('o1', { bid: 99.9, ask: 100.2, t: 1150 }, 1200)).toEqual([]);
-      expect(a.arrivalState('o1')).toBe('arrived');
-      // Only a quote after the arrival quote fills it.
-      expect(onQuote(a, q(99.7, 99.8, 1150))).toEqual([]);
-      expect(onQuote(a, q(99.7, 99.8, 1200)).map((e) => e.kind)).toEqual(['fill']);
-
-      const b = resting();
-      b.holdArrival('o1', true);
-      expect(b.arrive('o1', { bid: 99.8, ask: 100.0, t: 1150 }, 1200)).toEqual([{ kind: 'rejected', orderId: 'o1', t: 1150, reason: 'would_cross' }]);
-      expect(b.arrivalState('o1')).toBe('gone');
-    });
-
-    it('holdArrival is false and changes nothing for an arrived order, an order that is not resting, and a missing id', () => {
-      const broker = resting();
-      broker.arrive('o1', { bid: 99.9, ask: 100.2, t: 1150 }, 1200);
-      const before = broker.resting();
-      expect(broker.holdArrival('o1', true)).toBe(false);
-      expect(broker.holdArrival('o1', false)).toBe(false);
-      expect(broker.holdArrival('nope', true)).toBe(false);
-      expect(broker.resting()).toEqual(before);
-      // The arrived order still fills as before.
-      expect(onQuote(broker, q(99.7, 99.8, 1300)).map((e) => e.kind)).toEqual(['fill']);
-      // A filled order is not resting.
-      expect(broker.holdArrival('o1', true)).toBe(false);
-    });
-
-    it('a new order and a restored order are not held, and holdArrival on a pending one answers true', () => {
+    it('a new order and a restored order that has not arrived are pending and judged by the tick quote as before', () => {
       const broker = resting();
       expect(onQuote(broker, marketable(1150)).map((e) => e.kind)).toEqual(['rejected']);
 
@@ -1713,46 +1621,6 @@ describe('PaperBroker', () => {
       const restored = new PaperBroker(defaultConfig, { orders, now: 1050 });
       expect(restored.arrivalState('r1')).toBe('pending');
       expect(onQuote(restored, marketable(1150))).toEqual([{ kind: 'rejected', orderId: 'r1', t: 1150, reason: 'would_cross' }]);
-      const restored2 = new PaperBroker(defaultConfig, { orders, now: 1050 });
-      expect(restored2.holdArrival('r1', false)).toBe(true);
-      expect(restored2.holdArrival('r1', true)).toBe(true);
-      expect(onQuote(restored2, marketable(1150))).toEqual([]);
-    });
-
-    it('a held order still expires and still cancels at the same times, on a quote or on time alone', () => {
-      const exp = resting(defaultConfig, 'o1', { expiresAt: 2000 });
-      exp.holdArrival('o1', true);
-      expect(onQuote(exp, calm(1999))).toEqual([]);
-      expect(onQuote(exp, calm(2000))).toEqual([{ kind: 'expired', orderId: 'o1', t: 2000 }]);
-      expect(exp.resting()).toEqual([]);
-
-      const exp2 = resting(defaultConfig, 'o1', { expiresAt: 2000 });
-      exp2.holdArrival('o1', true);
-      expect(exp2.onTime(1999)).toEqual([]);
-      expect(exp2.onTime(2000)).toEqual([{ kind: 'expired', orderId: 'o1', t: 2000 }]);
-
-      const can = resting();
-      can.holdArrival('o1', true);
-      expect(can.cancel('o1', 1200)).toBe(true); // lands at 1300
-      expect(onQuote(can, marketable(1299))).toEqual([]);
-      expect(onQuote(can, marketable(1300))).toEqual([{ kind: 'cancelled', orderId: 'o1', t: 1300 }]);
-      expect(can.resting()).toEqual([]);
-
-      const can2 = resting();
-      can2.holdArrival('o1', true);
-      can2.cancel('o1', 1200);
-      expect(can2.onTime(1299)).toEqual([]);
-      expect(can2.onTime(1300)).toEqual([{ kind: 'cancelled', orderId: 'o1', t: 1300 }]);
-    });
-
-    it('a hold touches one order only: another order of the symbol is judged as before, and a quote of another symbol changes nothing', () => {
-      const broker = resting();
-      broker.place(makeOrder({ orderId: 'o2' }), 1000);
-      broker.holdArrival('o1', true);
-      expect(onQuote(broker, marketable(1150))).toEqual([{ kind: 'rejected', orderId: 'o2', t: 1150, reason: 'would_cross' }]);
-      expect(broker.resting().map((o) => o.orderId)).toEqual(['o1']);
-      expect(onQuote(broker, q(50, 50.1, 1160, 'ETHUSDT'))).toEqual([]);
-      expect(broker.arrivalState('o1')).toBe('pending');
     });
   });
 });

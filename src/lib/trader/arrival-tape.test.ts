@@ -472,15 +472,26 @@ describe('ReceiptTape', () => {
       const tape = new ReceiptTape();
       tape.record('BTCUSDT', { bid: 100, ask: 100.1, recv: MIN - 1, exch: MIN - 1 - 50 });
       tape.record('BTCUSDT', { bid: 100, ask: 100.1, recv: MIN, exch: MIN - 10 });
-      // Two minutes with the minima 50 and 10: the second smallest is 50 (in one minute it would be 10).
-      expect(tape.usualLagMs()).toBe(50);
+      // A third minute with the minimum 30. Three minutes with the minima 50, 10 and 30: the second smallest is 30.
+      // Were the two boundary receipts in one minute, the minima would be 10 and 30 and the usual lag 10.
+      at(tape, 'BTCUSDT', 2, 30);
+      expect(tape.usualLagMs()).toBe(30);
     });
 
-    it('29. with two minutes the second smallest of the minima, which is the larger of the two, and with three the middle one', () => {
+    it('29. with one or two minutes the smallest of the minima, with three or more the second smallest', () => {
+      const one = new ReceiptTape();
+      at(one, 'BTCUSDT', 1, 90);
+      at(one, 'BTCUSDT', 1, 20, 2_000);
+      expect(one.usualLagMs()).toBe(20);
+
       const two = new ReceiptTape();
       at(two, 'BTCUSDT', 1, 20);
       at(two, 'BTCUSDT', 2, 90);
-      expect(two.usualLagMs()).toBe(90);
+      expect(two.usualLagMs()).toBe(20);
+      const twoReversed = new ReceiptTape();
+      at(twoReversed, 'BTCUSDT', 1, 90);
+      at(twoReversed, 'BTCUSDT', 2, 20);
+      expect(twoReversed.usualLagMs()).toBe(20);
 
       const three = new ReceiptTape();
       at(three, 'BTCUSDT', 1, 90);
@@ -490,33 +501,70 @@ describe('ReceiptTape', () => {
       // Another symbol in an existing minute lowers that minute's minimum for everyone.
       at(three, 'ETHUSDT', 1, 5);
       expect(three.usualLagMs()).toBe(20);
+      // A fourth minute: the second smallest of [5, 20, 60, 40] is 20, and of [5, 20, 60, 1] it is 5.
+      at(three, 'BTCUSDT', 4, 40);
+      expect(three.usualLagMs()).toBe(20);
+      at(three, 'BTCUSDT', 5, 1);
+      expect(three.usualLagMs()).toBe(5);
     });
 
-    it('30. one receipt with a venue time far ahead, in a minute of its own, does not move the usual lag (the reviewer probe P6)', () => {
+    it('29b. T4: after a first minute at lag 120, a second minute that holds only late frames (lag 3,020) keeps the usual lag at 120, so the late frames are placed at the venue time and not at the time they were handled', () => {
+      const tape = new ReceiptTape();
+      at(tape, 'BTCUSDT', 1, 120);
+      at(tape, 'BTCUSDT', 2, 3_020, 1_000);
+      at(tape, 'BTCUSDT', 2, 3_020, 2_000);
+      expect(tape.usualLagMs()).toBe(120);
+      // The frames of minute 2 were made at 2 * MIN - 2,020 and 2 * MIN - 1,020 (placed 120 ms later). An order live
+      // at 2 * MIN - 1,500 meets the second one, handled 2,900 ms after its placed time (with the usual lag 3,020 it
+      // would be placed at its receipt time 2 * MIN + 2,000 and show no lateness).
+      expect(tape.arrivalQuote('BTCUSDT', 2 * MIN - 1_500, 3 * MIN)).toEqual({
+        ok: true,
+        quote: { bid: 100, ask: 100.1, t: 2 * MIN - 900, handledLateMs: 2_900 },
+      });
+    });
+
+    it('30. one receipt with a venue time far ahead, in a minute of its own among three or more, does not move the usual lag (the reviewer probe P6)', () => {
       const tape = new ReceiptTape();
       for (let rcv = 1_000_000; rcv < 1_010_000; rcv += 100) tape.record('BTCUSDT', { bid: 100, ask: 100.1, recv: rcv + 120, exch: rcv });
-      expect(tape.usualLagMs()).toBe(120);
-      // Minute 17 of receipt time starts at 1,020,000. One frame of ETH with a venue time 5 s ahead.
-      tape.record('ETHUSDT', { bid: 50, ask: 50.1, recv: 1_030_150, exch: 1_035_150 });
       for (let rcv = 1_030_000; rcv < 1_040_000; rcv += 100) tape.record('BTCUSDT', { bid: 100, ask: 100.1, recv: rcv + 120, exch: rcv });
-      // The second smallest of [120, -5000] is 120.
       expect(tape.usualLagMs()).toBe(120);
-      // An order that reached the venue at 1_032_000 meets the frame the venue made at 1_031_900 (placed at 1_032_020 with the usual lag 120).
-      const answer = tape.arrivalQuote('BTCUSDT', 1_032_000, 1_040_200);
-      expect(answer).toEqual({ ok: true, quote: { bid: 100, ask: 100.1, t: 1_032_020, handledLateMs: 0 } });
+      // Minute 18 of receipt time starts at 1,080,000. One frame of ETH with a venue time 5 s ahead.
+      tape.record('ETHUSDT', { bid: 50, ask: 50.1, recv: 1_090_150, exch: 1_095_150 });
+      for (let rcv = 1_090_000; rcv < 1_100_000; rcv += 100) tape.record('BTCUSDT', { bid: 100, ask: 100.1, recv: rcv + 120, exch: rcv });
+      // Three minutes [120, 120, -5000]: the second smallest is 120.
+      expect(tape.usualLagMs()).toBe(120);
+      // An order that reached the venue at 1_092_000 meets the frame the venue made at 1_091_900 (placed at 1_092_020 with the usual lag 120).
+      const answer = tape.arrivalQuote('BTCUSDT', 1_092_000, 1_100_200);
+      expect(answer).toEqual({ ok: true, quote: { bid: 100, ask: 100.1, t: 1_092_020, handledLateMs: 0 } });
+    });
+
+    it('30a. the limit that remains: an outlying venue time in the first two minutes of a process sets the usual lag until a third minute exists, and two outlier minutes among fifteen still move it', () => {
+      const early = new ReceiptTape();
+      at(early, 'BTCUSDT', 1, 120);
+      early.record('ETHUSDT', { bid: 50, ask: 50.1, recv: 2 * MIN + 1_000, exch: 2 * MIN + 6_000 });
+      expect(early.usualLagMs()).toBe(-5_000);
+      at(early, 'BTCUSDT', 3, 120);
+      expect(early.usualLagMs()).toBe(120);
+
+      const twice = new ReceiptTape();
+      for (const m of [1, 2, 3, 4]) at(twice, 'BTCUSDT', m, 120);
+      twice.record('ETHUSDT', { bid: 50, ask: 50.1, recv: 5 * MIN + 1_000, exch: 5 * MIN + 6_000 });
+      twice.record('ETHUSDT', { bid: 50, ask: 50.1, recv: 6 * MIN + 1_000, exch: 6 * MIN + 6_000 });
+      expect(twice.usualLagMs()).toBe(-5_000);
     });
 
     it('30b. a receipt faster than the usual lag is placed at its own receipt time, never after it', () => {
-      const tape = new ReceiptTape({ keepMs: 120_000 });
-      // Minute 1: the fastest frame has a lag of 100. Minute 2: 110. The usual lag is the second smallest, 110.
+      const tape = new ReceiptTape({ keepMs: 200_000 });
+      // Minute 1: the fastest frame has a lag of 100. Minutes 2 and 3: 110. The usual lag is the second smallest of [100, 110, 110], 110.
       tape.record('BTCUSDT', { bid: 100, ask: 100.1, recv: 60_000 + 1_100, exch: 60_000 + 1_000 });
       tape.record('BTCUSDT', { bid: 101, ask: 101.1, recv: 120_000 + 1_110, exch: 120_000 + 1_000 });
+      tape.record('BTCUSDT', { bid: 102, ask: 102.1, recv: 180_000 + 1_110, exch: 180_000 + 1_000 });
       expect(tape.usualLagMs()).toBe(110);
       // The first frame's venue time moved by 110 would be 61,110, ten ms after it was received.
-      const fast = tape.arrivalQuote('BTCUSDT', 61_050, 200_000);
+      const fast = tape.arrivalQuote('BTCUSDT', 61_050, 300_000);
       expect(fast).toEqual({ ok: true, quote: { bid: 100, ask: 100.1, t: 61_100, handledLateMs: 0 } });
       // An order live just after that receipt does not meet it: the next frame is its arrival quote.
-      const after = tape.arrivalQuote('BTCUSDT', 61_101, 200_000);
+      const after = tape.arrivalQuote('BTCUSDT', 61_101, 300_000);
       expect(after).toEqual({ ok: true, quote: { bid: 101, ask: 101.1, t: 121_110, handledLateMs: 0 } });
     });
 
@@ -524,7 +572,7 @@ describe('ReceiptTape', () => {
       const tape = new ReceiptTape();
       at(tape, 'BTCUSDT', 1, 120);
       at(tape, 'BTCUSDT', 2, 3_000);
-      expect(tape.usualLagMs()).toBe(3_000); // two minutes: the larger one, the cost of being robust to the low side
+      expect(tape.usualLagMs()).toBe(120); // two minutes: the smaller one
       at(tape, 'BTCUSDT', 3, 110);
       expect(tape.usualLagMs()).toBe(120);
       at(tape, 'BTCUSDT', 4, 3_500);

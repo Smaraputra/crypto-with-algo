@@ -28,7 +28,8 @@ export interface ReceiptTapeConfig {
   /**
    * When no receipt of a symbol can answer an arrival yet and the newest receipt handled by then was
    * handled at least this many ms after the venue made it (beyond the usual lag), the answer is
-   * 'behind': the feed of that symbol is late, and the tick's own book is not the book of the arrival.
+   * 'behind': the feed of that symbol is late, so the book the tick holds may be older than the
+   * arrival. It is a label for the log only: the engine treats it as 'none_yet'.
    */
   behindMs: number;
 }
@@ -48,8 +49,9 @@ export const LAG_BUCKETS_KEPT = 15;
  * Why arrivalQuote gave no quote: no frame of the coin from the arrival time on has been handled
  * yet, the receipts that could have held it were dropped, or no receipt has ever carried a venue
  * time, so none can be placed in time. 'behind' is a 'none_yet' with a reason: the newest frame of
- * the coin handled so far was handled well after the venue made it (behindMs), so the frame of the
- * arrival is most likely on its way and the book the tick holds is older than the arrival.
+ * the coin handled so far was handled well after the venue made it (behindMs), so the book the tick
+ * holds may be older than the arrival. The engine does nothing different for it (the tick rule
+ * decides, as in version 6) and writes the reason into its arrival_from_tick line.
  */
 export const ARRIVAL_MISSES = ['none_yet', 'history_lost', 'no_exchange_time', 'behind'] as const;
 export type ArrivalMiss = (typeof ARRIVAL_MISSES)[number];
@@ -67,10 +69,10 @@ export type ArrivalAnswer = { ok: true; quote: ArrivalQuote } | { ok: false; why
  * (recv - exch), which is the clock offset plus the fastest the feed gets.
  *
  * The usual lag is the SECOND SMALLEST of the per-minute minimum lags of the newest 15 minutes (the
- * smallest when only one minute has a receipt). One receipt with an outlying venue time, or a short
- * step of a clock, lowers the minimum of one minute only, and the second smallest passes over it. A
- * minute in which every frame came late raises one minute's minimum only, and the second smallest
- * of fifteen passes over that too. The window is fifteen minutes so that a lag that really changes
+ * smallest when only one or two minutes have a receipt, see usualLagMs). One receipt with an outlying
+ * venue time, or a short step of a clock, lowers the minimum of one minute only, and the second
+ * smallest passes over it. A minute in which every frame came late raises one minute's minimum only,
+ * and the second smallest of three or more passes over that too. The window is fifteen minutes so that a lag that really changes
  * (a clock that was set) is followed within that time.
  */
 export class ReceiptTape {
@@ -106,13 +108,22 @@ export class ReceiptTape {
   }
 
   /**
-   * The usual lag (recv - exch): the second smallest of the minimum lags of the newest minutes, the
-   * only one's minimum with a single minute, or null before the first receipt with a venue time.
+   * The usual lag (recv - exch), or null before the first receipt with a venue time. It is read from
+   * the per-minute minimum lags of the newest minutes: the SMALLEST minimum with one or two minutes,
+   * the SECOND SMALLEST with three or more. With two minutes the second smallest would be the larger
+   * one, and the newest minute may hold only a few late frames (review finding T4: in the second
+   * minute of a process the usual lag jumped to 3,020 ms after a first minute at 120 ms), so two
+   * minutes use the smaller. From three minutes on, the second smallest passes over one minute with an
+   * outlying venue time.
+   * Limits that remain: an outlying venue time in the first two minutes of a process sets the usual
+   * lag until a third minute exists, two outlier minutes within the 15 minute window still move it,
+   * and a step of the local clock is followed only after about 14 minutes (when the old minutes leave
+   * the window).
    */
   usualLagMs(): number | null {
     if (this.lagBuckets.size === 0) return null;
     const minima = [...this.lagBuckets.values()].sort((a, b) => a - b);
-    return minima.length === 1 ? minima[0] : minima[1];
+    return minima.length >= 3 ? minima[1] : minima[0];
   }
 
   private noteLag(recv: number, lag: number): void {

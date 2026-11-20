@@ -61,6 +61,11 @@ interface Opts {
   prodBroker?: boolean;
   /** The feed writes no frame of this coin to the tape from this time on (the venue made it before `from`). */
   silent?: { symbol: string; from: number };
+  /**
+   * The frame the venue made at `r` for this coin is handled `ms` after it, and the coin writes no
+   * later frame: a quiet coin whose last frame came late. The other coins are on time.
+   */
+  lateLast?: { symbol: string; r: number; ms: number };
 }
 
 function harness(rules: BookRuleConfig[], opts: Opts = {}) {
@@ -85,6 +90,7 @@ function harness(rules: BookRuleConfig[], opts: Opts = {}) {
     return { bid: cur[1], ask: cur[2] };
   };
   let taped: number | null = null;
+  let lateLastDone = false;
   const quiet = new Set(opts.quiet ?? []);
   /** The feed: one receipt per coin every 100 ms of the clock, up to t. */
   /** When the frame the venue made at r is handled. */
@@ -98,9 +104,15 @@ function harness(rules: BookRuleConfig[], opts: Opts = {}) {
       for (const symbol of SYMBOLS) {
         if (quiet.has(symbol)) continue;
         if (opts.silent && opts.silent.symbol === symbol && r >= opts.silent.from) continue;
+        if (opts.lateLast && opts.lateLast.symbol === symbol && r >= opts.lateLast.r) continue;
         tape.record(symbol, { ...priceAt(symbol, r), recv: handledAt(r), exch: opts.noExch ? null : r - 20 });
       }
       taped = r;
+    }
+    const ll = opts.lateLast;
+    if (ll && !lateLastDone && t >= ll.r + ll.ms && taped !== null && taped >= ll.r) {
+      lateLastDone = true;
+      tape.record(ll.symbol, { ...priceAt(ll.symbol, ll.r), recv: ll.r + ll.ms, exch: ll.r - 20 });
     }
   };
   let quoteFails: (symbol: string) => boolean = () => false;
@@ -637,16 +649,16 @@ describe('engine version 7: the send time in detail', () => {
   it('21b. the send clock never runs backwards inside a tick, and a wrong reading does not outlive its tick', async () => {
     const h = harness([STFD_RULE, STF_RULE]);
     await h.engine.start(T);
-    const readings = [EVAL + 55_000, EVAL + 300, Number.NaN, EVAL + 55_500, EVAL + 55_300, EVAL + 55_250];
+    const readings = [EVAL + 11_000, EVAL + 300, Number.NaN, EVAL + 11_500, EVAL + 11_300, EVAL + 11_250];
     depsOf(h).clock = () => readings.shift() as number;
     const sendClock = (now: number) => (h.engine as unknown as { sendClock(n: number): number }).sendClock(now);
-    expect(sendClock(EVAL)).toBe(EVAL + 55_000);
-    expect(sendClock(EVAL)).toBe(EVAL + 55_000); // the clock read EVAL + 300
-    expect(sendClock(EVAL)).toBe(EVAL + 55_000); // the clock read NaN
-    expect(sendClock(EVAL)).toBe(EVAL + 55_500);
+    expect(sendClock(EVAL)).toBe(EVAL + 11_000);
+    expect(sendClock(EVAL)).toBe(EVAL + 11_000); // the clock read EVAL + 300
+    expect(sendClock(EVAL)).toBe(EVAL + 11_000); // the clock read NaN
+    expect(sendClock(EVAL)).toBe(EVAL + 11_500);
     // The next tick starts from its own clock, not from the last send of the tick before (which lies after it).
-    expect(sendClock(EVAL + 55_200)).toBe(EVAL + 55_300);
-    expect(sendClock(EVAL + 55_200)).toBe(EVAL + 55_300); // the clock read EVAL + 55_250
+    expect(sendClock(EVAL + 11_200)).toBe(EVAL + 11_300);
+    expect(sendClock(EVAL + 11_200)).toBe(EVAL + 11_300); // the clock read EVAL + 11_250
     depsOf(h).clock = () => EVAL + 1_000;
     expect(sendClock(EVAL + 120_000)).toBe(EVAL + 120_000); // a clock behind the tick: the tick's time
   });
@@ -937,7 +949,7 @@ describe('engine version 7: review fixes', () => {
   const kinds = (h: ReturnType<typeof harness>) => h.orders('stfd').map((o) => [o.type, o.status, o.closeReason]);
   const fillsOf = (h: ReturnType<typeof harness>, book = 'stfd') => h.setup.store.fills.filter((f) => f.book === book).map((f) => [f.liquidity, f.price]);
 
-  it('34. a feed that is three seconds late, ticks one second apart: the venue refused the order at its arrival (the ask came down to the limit), and the engine says so in both timings of the next tick', async () => {
+  it('34. a feed that is three seconds late, ticks one second apart: when the next tick starts before the late frame is handled, the tick rule arrives the order as version 6 does (the known limit shared with version 6); when it starts after, the receipt ends it would_cross and the market fallback follows', async () => {
     const { sentAt, liveAt, venueT } = await timing();
     for (const nextTick of ['200 ms after the evaluating tick', 'after the late frame was handled'] as const) {
       const h = await lateHarness(STALL);
@@ -948,59 +960,74 @@ describe('engine version 7: review fixes', () => {
       expect(entry).toMatchObject({ createdAt: sentAt, status: 'resting', limitPrice: 100.0 });
       if (nextTick === 'after the late frame was handled') {
         await h.tick(venueT + STALL + 100);
+        await h.tick(venueT + STALL + 1_100);
+        expect(h.events('order_arrival')).toEqual([
+          { event: 'order_arrival', orderId: entry.orderId, symbol: 'BTCUSDT', liveAt, receiptT: venueT, handledLateMs: STALL, outcome: 'would_cross' },
+        ]);
+        expect(entry).toMatchObject({ status: 'rejected', closeReason: 'would_cross', closedAt: venueT });
+        expect(kinds(h)).toEqual([
+          ['limit', 'rejected', 'would_cross'],
+          ['market', 'filled', 'filled'],
+        ]);
+        expect(h.orders('stfd')[1].replacesOrderId).toBe(entry.orderId);
+        // No maker fill at the limit: the only fill is the market fallback, as a taker.
+        expect(fillsOf(h).map((f) => f[0])).toEqual(['taker']);
+        // Judged by a receipt, so the tick rule never decided it.
+        expect(h.events('arrival_from_tick')).toEqual([]);
       } else {
         const t1 = res.end + 200;
         expect(t1).toBeLessThan(venueT + STALL - 50);
         await h.tick(t1);
-        // The tick rule does not get to arrive the order on the book of three seconds ago.
-        expect(h.setup.deps.broker.resting()).toMatchObject([{ orderId: entry.orderId, arrived: false }]);
-        expect(h.events('arrival_waits_for_receipt')).toEqual([{ event: 'arrival_waits_for_receipt', orderId: entry.orderId, symbol: 'BTCUSDT', liveAt }]);
+        // The known limit, shared with version 6: the tick holds the book from three seconds ago and arrives the order on it.
+        expect(h.setup.deps.broker.resting()).toMatchObject([{ orderId: entry.orderId, arrived: true }]);
         expect(h.events('order_arrival')).toEqual([]);
-        await h.tick(venueT + STALL + 100);
+        expect(h.events('arrival_not_from_receipt')).toEqual([]);
+        // The next pass names it, once, with the reason the feed was behind.
+        await h.tick(t1 + 100);
+        await h.tick(t1 + 200);
+        expect(h.events('arrival_from_tick')).toEqual([
+          { event: 'arrival_from_tick', orderId: entry.orderId, symbol: 'BTCUSDT', liveAt, why: 'behind', outcome: 'arrived' },
+        ]);
+        // The receipt of the arrival comes later and judges nothing: the order has arrived.
+        await h.tick(venueT + STALL + 1_100);
+        expect(h.events('order_arrival')).toEqual([]);
+        expect(h.events('arrival_from_tick')).toHaveLength(1);
+        // Where the venue refused the order, the tick rule rests it, and the later tick quote (the book of the arrival) fills it as a
+        // maker at the limit: the one-way error of version 6 that this change does not remove.
+        expect(entry.status).toBe('filled');
+        expect(fillsOf(h)).toEqual([['maker', 100.0]]);
+        expect(h.orders('stfd').filter((o) => o.type === 'market')).toEqual([]);
       }
-      await h.tick(venueT + STALL + 1_100);
-      expect(h.events('order_arrival')).toEqual([
-        { event: 'order_arrival', orderId: entry.orderId, symbol: 'BTCUSDT', liveAt, receiptT: venueT, handledLateMs: STALL, outcome: 'would_cross' },
-      ]);
-      expect(entry).toMatchObject({ status: 'rejected', closeReason: 'would_cross', closedAt: venueT });
-      expect(kinds(h)).toEqual([
-        ['limit', 'rejected', 'would_cross'],
-        ['market', 'filled', 'filled'],
-      ]);
-      expect(h.orders('stfd')[1].replacesOrderId).toBe(entry.orderId);
-      // No maker fill at the limit: the only fill is the market fallback, as a taker.
-      expect(fillsOf(h).map((f) => f[0])).toEqual(['taker']);
-      // Judged by a receipt, so the tick rule never decided it.
-      expect(h.events('arrival_from_tick')).toEqual([]);
     }
   });
 
-  it('35. a feed that stays behind for longer than the arrival bound: the order is rejected arrival_gap, one line says the tick rule ended it, and the wait is logged once', async () => {
+  it('35. a feed that stays behind for longer than the arrival bound: the tick rule decides, as in version 6. A tick within the bound arrives the order, a first tick after it ends it arrival_gap, and arrival_from_tick says so in both', async () => {
     const { liveAt } = await timing();
-    const h = await lateHarness(6_000);
-    const res = await h.evaluate(btcLong(), 100);
-    const [entry] = h.orders('stfd');
-    // Ticks a second apart: the receipt of the arrival is handled six seconds after the venue made it.
-    let t = res.end + 200;
-    for (let i = 0; i < 2; i++, t += 1_000) {
-      await h.tick(t);
-      expect(entry).toMatchObject({ status: 'resting' });
-      expect(h.setup.deps.broker.resting()).toMatchObject([{ orderId: entry.orderId, arrived: false }]);
-    }
-    expect(h.events('arrival_waits_for_receipt')).toHaveLength(1);
-    // The first tick quote more than 3 s after the arrival time ends the order.
-    while (entry.status === 'resting') {
-      expect(t).toBeLessThan(liveAt + 6_000);
-      await h.tick(t);
-      t += 1_000;
-    }
+    // Within the bound: the first tick after the evaluating one is less than 3 s after the arrival time.
+    const early = await lateHarness(6_000);
+    const res = await early.evaluate(btcLong(), 100);
+    const [first] = early.orders('stfd');
+    const t1 = res.end + 200;
+    expect(t1 - liveAt).toBeLessThan(3_000);
+    await early.tick(t1);
+    expect(early.setup.deps.broker.resting()).toMatchObject([{ orderId: first.orderId, arrived: true }]);
+    await early.tick(t1 + 1_000);
+    await early.tick(t1 + 2_000);
+    expect(early.events('arrival_from_tick')).toEqual([{ event: 'arrival_from_tick', orderId: first.orderId, symbol: 'BTCUSDT', liveAt, why: 'behind', outcome: 'arrived' }]);
+    expect(early.events('order_arrival')).toEqual([]);
+
+    // Past the bound: the first tick that judges the order starts more than 3 s after its arrival time.
+    const late = await lateHarness(6_000);
+    await late.evaluate(btcLong(), 100);
+    const [entry] = late.orders('stfd');
+    await late.tick(liveAt + 3_500);
     expect(entry).toMatchObject({ status: 'rejected', closeReason: 'arrival_gap' });
     expect(entry.closedAt!).toBeGreaterThan(liveAt + 3_000);
-    expect(h.events('arrival_waits_for_receipt')).toHaveLength(1);
-    await h.tick(t);
-    expect(h.events('arrival_from_tick')).toEqual([{ event: 'arrival_from_tick', orderId: entry.orderId, symbol: 'BTCUSDT', liveAt, why: 'behind', outcome: 'gone' }]);
-    expect(h.events('order_arrival')).toEqual([]);
-    expect(fillsOf(h).map((f) => f[0])).toEqual(['taker']);
+    await late.tick(liveAt + 4_500);
+    expect(late.events('arrival_from_tick')).toEqual([{ event: 'arrival_from_tick', orderId: entry.orderId, symbol: 'BTCUSDT', liveAt, why: 'behind', outcome: 'ended' }]);
+    expect(late.events('arrival_not_from_receipt')).toEqual([]);
+    expect(late.events('order_arrival')).toEqual([]);
+    expect(fillsOf(late).map((f) => f[0])).toEqual(['taker']);
   });
 
   it('36. a coin that is quiet, whose last frame was on time: the tick rule arrives the order as before, and one arrival_from_tick line says so', async () => {
@@ -1012,7 +1039,6 @@ describe('engine version 7: review fixes', () => {
     await h.tick();
     expect(h.setup.deps.broker.resting()).toMatchObject([{ orderId: entry.orderId, arrived: true }]);
     expect(h.events('order_arrival')).toEqual([]);
-    expect(h.events('arrival_waits_for_receipt')).toEqual([]);
     expect(h.events('arrival_from_tick')).toEqual([]); // logged by the pass after the one the tick rule decided in
     await h.tick();
     await h.tick();
@@ -1020,6 +1046,27 @@ describe('engine version 7: review fixes', () => {
       { event: 'arrival_from_tick', orderId: entry.orderId, symbol: 'BTCUSDT', liveAt: entry.createdAt + 100, why: 'none_yet', outcome: 'arrived' },
     ]);
     expect(h.events('order_arrival')).toEqual([]);
+  });
+
+  it('36b. a coin that is quiet, whose last frame came 600 ms late (the reviewer finding T2): the tape says behind, the tick rule arrives the order and does not reject it, and the line carries behind', async () => {
+    // BTC's last frame is made 5 s before the evaluating tick and handled 600 ms late. The other coins stream on time.
+    const h = harness([STFD_RULE], { lateLast: { symbol: 'BTCUSDT', r: EVAL - 5_000, ms: 600 } });
+    await h.engine.start(T);
+    await h.evaluate(btcLong(), 100);
+    const [entry] = h.orders('stfd');
+    expect(h.tape.arrivalQuote('BTCUSDT', entry.createdAt + 100, h.clock.t)).toEqual({ ok: false, why: 'behind' });
+    await h.tick();
+    expect(entry.status).toBe('resting');
+    expect(h.setup.deps.broker.resting()).toMatchObject([{ orderId: entry.orderId, arrived: true }]);
+    await h.tick();
+    await h.tick();
+    expect(h.events('order_arrival')).toEqual([]);
+    expect(h.events('arrival_not_from_receipt')).toEqual([]);
+    expect(h.events('arrival_from_tick')).toEqual([
+      { event: 'arrival_from_tick', orderId: entry.orderId, symbol: 'BTCUSDT', liveAt: entry.createdAt + 100, why: 'behind', outcome: 'arrived' },
+    ]);
+    expect(h.orders('stfd')).toHaveLength(1);
+    expect(entry.closeReason).toBeNull();
   });
 
   it('37. the stream falls silent inside the tick (the reviewer probe P3): the market order is placed and filled as version 6 fills it, not refused as no_fresh_quote', async () => {
@@ -1137,8 +1184,8 @@ describe('engine version 7: review fixes', () => {
     expect(res.end - EVAL).toBeGreaterThan(1_000);
   });
 
-  it('41. the clock cap: a reading exactly 60 s after the tick is taken, one millisecond more is ignored and logged, a reading above is logged once a tick however often the clock is read', async () => {
-    expect(SEND_CLOCK_MAX_AHEAD_MS).toBe(60_000);
+  it('41. the clock cap: a reading exactly 15 s after the tick is taken, one millisecond more is ignored and logged, a reading above is logged once a tick however often the clock is read', async () => {
+    expect(SEND_CLOCK_MAX_AHEAD_MS).toBe(15_000);
     const h = harness([STFD_RULE, STF_RULE]);
     await h.engine.start(T);
     const sendClock = (now: number) => (h.engine as unknown as { sendClock(n: number): number }).sendClock(now);
@@ -1153,11 +1200,11 @@ describe('engine version 7: review fixes', () => {
     expect(h.events('send_clock_ahead')).toHaveLength(1);
     depsOf(h).clock = () => EVAL + 1_000 + 5_000;
     expect(sendClock(EVAL + 1_000)).toBe(EVAL + 6_000);
-    // The cap is counted from the tick's time, not from a send time already handed out: 55 s ahead is taken, 100 s ahead is not.
-    depsOf(h).clock = () => EVAL + 1_000 + 55_000;
-    expect(sendClock(EVAL + 1_000)).toBe(EVAL + 56_000);
+    // The cap is counted from the tick's time, not from a send time already handed out: 10 s ahead is taken, 100 s ahead is not.
+    depsOf(h).clock = () => EVAL + 1_000 + 10_000;
+    expect(sendClock(EVAL + 1_000)).toBe(EVAL + 11_000);
     depsOf(h).clock = () => EVAL + 1_000 + 100_000;
-    expect(sendClock(EVAL + 1_000)).toBe(EVAL + 56_000);
+    expect(sendClock(EVAL + 1_000)).toBe(EVAL + 11_000);
     // The next tick logs its own line (the 100 s reading above was the same tick, already logged).
     expect(h.events('send_clock_ahead')).toHaveLength(1);
     depsOf(h).clock = () => EVAL + 2_000 + SEND_CLOCK_MAX_AHEAD_MS + 1;
@@ -1198,7 +1245,7 @@ describe('engine version 7: review fixes', () => {
       if (keepClock) depsOf(h).arrivals = undefined;
       const broker = depsOf(h).broker;
       const calls: string[] = [];
-      for (const name of ['holdArrival', 'arrivalState', 'pendingArrivals', 'arrive'] as const) {
+      for (const name of ['arrivalState', 'pendingArrivals', 'arrive'] as const) {
         const real = (broker[name] as (...a: never[]) => unknown).bind(broker);
         (broker as unknown as Record<string, unknown>)[name] = (...a: never[]) => {
           calls.push(name);
@@ -1211,14 +1258,14 @@ describe('engine version 7: review fixes', () => {
       for (let i = 0; i < 4; i++) await h.tick();
       expect(h.orders('stfd')[0].status).toBe('resting');
       expect(depsOf(h).broker.resting()).toMatchObject([{ orderId: h.orders('stfd')[0].orderId, arrived: true }]);
-      const names = ['order_arrival', 'arrival_not_from_receipt', 'arrival_read_failed', 'arrival_waits_for_receipt', 'arrival_from_tick'];
+      const names = ['order_arrival', 'arrival_not_from_receipt', 'arrival_read_failed', 'arrival_from_tick'];
       for (const name of names) expect(h.events(name), name).toEqual([]);
       expect(calls).toEqual([]);
     }
   });
 
-  describe('what the engine tells the broker about each answer of the tape', () => {
-    /** The tape answers as scripted, per call of one order; the broker's holdArrival calls are recorded. */
+  describe('what the engine does with each answer of the tape', () => {
+    /** The tape answers as scripted, per call of one order. */
     async function scripted() {
       const h = harness([STFD_RULE]);
       const script: Array<(liveAt: number, upTo: number) => ArrivalAnswerLike | 'throw'> = [];
@@ -1231,76 +1278,71 @@ describe('engine version 7: review fixes', () => {
           return answer as never;
         },
       };
-      const broker = depsOf(h).broker;
-      const holds: Array<[string, boolean]> = [];
-      const real = broker.holdArrival.bind(broker);
-      broker.holdArrival = (id: string, hold: boolean) => {
-        holds.push([id, hold]);
-        return real(id, hold);
-      };
       await h.engine.start(T);
       await h.evaluate(btcLong(), 0); // sent at EVAL, arrives at EVAL + 100
       const [entry] = h.orders('stfd');
-      return { h, script, holds, entry };
+      return { h, script, entry };
     }
     type ArrivalAnswerLike = { ok: false; why: 'none_yet' | 'history_lost' | 'no_exchange_time' | 'behind' } | { ok: true; quote: { bid: number; ask: number; t: number; handledLateMs: number } };
     const miss = (why: 'none_yet' | 'history_lost' | 'no_exchange_time' | 'behind') => () => ({ ok: false, why }) as ArrivalAnswerLike;
 
-    it('44. behind holds the order, and every other answer, a tape that throws and a tick before the arrival time release it', async () => {
-      const held = await scripted();
-      held.script.push(miss('behind'), miss('behind'));
-      await held.h.tick(EVAL + 200);
-      await held.h.tick(EVAL + 300);
-      expect(held.holds).toEqual([[held.entry.orderId, true], [held.entry.orderId, true]]);
-      expect(held.h.setup.deps.broker.resting()).toMatchObject([{ orderId: held.entry.orderId, arrived: false }]);
-      // The wait is logged once, however many passes.
-      expect(held.h.events('arrival_waits_for_receipt')).toEqual([{ event: 'arrival_waits_for_receipt', orderId: held.entry.orderId, symbol: 'BTCUSDT', liveAt: EVAL + 100 }]);
-
-      const releases: Array<[string, (liveAt: number, upTo: number) => ArrivalAnswerLike | 'throw']> = [
-        ['none_yet', miss('none_yet')],
-        ['history_lost', miss('history_lost')],
-        ['no_exchange_time', miss('no_exchange_time')],
-        ['a tape that throws', () => 'throw'],
+    it('44. behind is left to the tick rule like none_yet and is no warning, history_lost and no_exchange_time warn once, a tape that throws is logged, and a tick before the arrival time does not ask the tape', async () => {
+      const answers: Array<[string, (liveAt: number, upTo: number) => ArrivalAnswerLike | 'throw', 'none_yet' | 'history_lost' | 'no_exchange_time' | 'behind' | null]> = [
+        ['behind', miss('behind'), 'behind'],
+        ['none_yet', miss('none_yet'), 'none_yet'],
+        ['history_lost', miss('history_lost'), 'history_lost'],
+        ['no_exchange_time', miss('no_exchange_time'), 'no_exchange_time'],
+        ['a tape that throws', () => 'throw', null],
       ];
-      for (const [name, answer] of releases) {
+      for (const [name, answer, why] of answers) {
         const r = await scripted();
         r.script.push(answer);
         await r.h.tick(EVAL + 200);
-        expect(r.holds, name).toEqual([[r.entry.orderId, false]]);
-        expect(r.h.events('arrival_waits_for_receipt'), name).toEqual([]);
+        // Whatever the answer, the tick rule arrives the order on the tick's own quote.
+        expect(r.h.setup.deps.broker.resting(), name).toMatchObject([{ orderId: r.entry.orderId, arrived: true }]);
+        const warns = r.h.events('arrival_not_from_receipt');
+        if (why === 'history_lost' || why === 'no_exchange_time') {
+          expect(warns, name).toEqual([{ event: 'arrival_not_from_receipt', orderId: r.entry.orderId, symbol: 'BTCUSDT', liveAt: EVAL + 100, why }]);
+        } else {
+          expect(warns, name).toEqual([]);
+        }
+        expect(r.h.events('arrival_read_failed'), name).toHaveLength(answer(0, 0) === 'throw' ? 1 : 0);
+        await r.h.tick(EVAL + 300);
+        // The line of the tick rule is written for every miss that was a miss of the tape, not for a tape that threw.
+        expect(r.h.events('arrival_from_tick'), name).toEqual(
+          why === null ? [] : [{ event: 'arrival_from_tick', orderId: r.entry.orderId, symbol: 'BTCUSDT', liveAt: EVAL + 100, why, outcome: 'arrived' }]
+        );
       }
-      expect((await (async () => { const r = await scripted(); r.script.push(() => 'throw'); await r.h.tick(EVAL + 200); return r.h.events('arrival_read_failed'); })())).toHaveLength(1);
 
-      // A tick before the order reaches the venue (100 ms after its send at EVAL): released, the tape is not asked.
+      // A tick before the order reaches the venue (100 ms after its send at EVAL): the tape is not asked.
       const early = await scripted();
       early.script.push(miss('behind'));
       await early.h.tick(EVAL + 50);
-      expect(early.holds).toEqual([[early.entry.orderId, false]]);
       expect(early.script).toHaveLength(1);
-
-      // Held, then released by the next answer.
-      const flip = await scripted();
-      flip.script.push(miss('behind'), miss('history_lost'));
-      await flip.h.tick(EVAL + 200);
-      await flip.h.tick(EVAL + 300);
-      expect(flip.holds).toEqual([[flip.entry.orderId, true], [flip.entry.orderId, false]]);
-      expect(flip.h.events('arrival_not_from_receipt')).toEqual([{ event: 'arrival_not_from_receipt', orderId: flip.entry.orderId, symbol: 'BTCUSDT', liveAt: EVAL + 100, why: 'history_lost' }]);
+      expect(early.h.events('arrival_from_tick')).toEqual([]);
     });
 
-    it('45. an order the tick rule decided after a miss is named once, with the last miss and what became of it: arrived, or gone when it ended', async () => {
+    it('45. an order named by arrival_from_tick carries the LAST miss and what became of it: arrived, or ended when it ended without a receipt judging it', async () => {
+      // The tick rule cannot judge (no quote), so the order stays pending through two misses. The last one is named.
       const { h, script, entry } = await scripted();
       script.push(miss('behind'), miss('none_yet'));
-      await h.tick(EVAL + 200); // behind: held
-      await h.tick(EVAL + 300); // none_yet: released, the tick rule then arrives it
+      h.failQuotes(() => true);
+      await h.tick(EVAL + 200);
+      await h.tick(EVAL + 300);
+      expect(h.setup.deps.broker.resting()).toMatchObject([{ orderId: entry.orderId, arrived: false }]);
+      expect(h.events('arrival_from_tick')).toEqual([]);
+      h.failQuotes(() => false);
+      await h.tick(EVAL + 400); // the tick rule arrives it
       expect(h.setup.deps.broker.resting()).toMatchObject([{ orderId: entry.orderId, arrived: true }]);
       expect(h.events('arrival_from_tick')).toEqual([]);
-      await h.tick(EVAL + 400);
       await h.tick(EVAL + 500);
+      await h.tick(EVAL + 600);
       expect(h.events('arrival_from_tick')).toEqual([{ event: 'arrival_from_tick', orderId: entry.orderId, symbol: 'BTCUSDT', liveAt: EVAL + 100, why: 'none_yet', outcome: 'arrived' }]);
 
-      // An order that ends (a kill) after a miss, before the tick rule decided: gone.
+      // An order that ends (a kill) after a miss, before the tick rule decided: ended.
       const killed = await scripted();
       killed.script.push(miss('behind'), miss('behind'), miss('behind'), miss('behind'));
+      killed.h.failQuotes(() => true);
       await killed.h.tick(EVAL + 200);
       killed.h.setup.store.state.killed = true;
       await killed.h.tick(EVAL + 300);
@@ -1308,14 +1350,15 @@ describe('engine version 7: review fixes', () => {
       await killed.h.tick(EVAL + 500);
       expect(killed.entry.status).toBe('cancelled');
       expect(killed.h.events('arrival_from_tick')).toEqual([
-        { event: 'arrival_from_tick', orderId: killed.entry.orderId, symbol: 'BTCUSDT', liveAt: EVAL + 100, why: 'behind', outcome: 'gone' },
+        { event: 'arrival_from_tick', orderId: killed.entry.orderId, symbol: 'BTCUSDT', liveAt: EVAL + 100, why: 'behind', outcome: 'ended' },
       ]);
     });
 
     it('46. an order that arrive judged after a miss is not named, one that arrive left alone and that then ended is', async () => {
-      // Held by a late feed, then the receipt of its arrival is handled: judged by arrive, never named.
+      // A late feed (behind), then the receipt of its arrival is handled: judged by arrive, never named. The tick rule has no quote meanwhile.
       const c = await scripted();
       c.script.push(miss('behind'), (liveAt) => ({ ok: true, quote: { bid: 100.0, ask: 100.2, t: liveAt + 50, handledLateMs: 0 } }));
+      c.h.failQuotes(() => true);
       await c.h.tick(EVAL + 200);
       expect(c.h.setup.deps.broker.resting()[0].arrived).toBe(false);
       await c.h.tick(EVAL + 300);
@@ -1327,9 +1370,10 @@ describe('engine version 7: review fixes', () => {
       await c.h.tick(EVAL + 500);
       expect(c.h.events('arrival_from_tick')).toEqual([]);
 
-      // A receipt of the future (later than now): arrive changes nothing, the line says no_change and the order stays held for the next receipt.
+      // A receipt of the future (later than now): arrive changes nothing, the line says no_change and the order waits for the next receipt.
       const d = await scripted();
       d.script.push(miss('behind'), (liveAt) => ({ ok: true, quote: { bid: 100.0, ask: 100.2, t: liveAt + 10_000, handledLateMs: 0 } }), (liveAt) => ({ ok: true, quote: { bid: 100.0, ask: 100.2, t: liveAt + 250, handledLateMs: 0 } }));
+      d.h.failQuotes(() => true);
       await d.h.tick(EVAL + 200);
       await d.h.tick(EVAL + 300);
       expect(d.h.events('order_arrival')).toMatchObject([{ outcome: 'no_change' }]);
@@ -1339,9 +1383,10 @@ describe('engine version 7: review fixes', () => {
       await d.h.tick(EVAL + 500);
       expect(d.h.events('arrival_from_tick')).toEqual([]);
 
-      // A receipt after the order's cancel took effect: arrive leaves it, the tick ends it, and the next pass names it with the last miss.
+      // A receipt after the order's cancel took effect: arrive leaves it, the cancel ends it, and the next pass names it with the last miss.
       const e = await scripted();
       e.script.push(miss('behind'), miss('behind'), (liveAt) => ({ ok: true, quote: { bid: 100.0, ask: 100.2, t: liveAt + 350, handledLateMs: 0 } }));
+      e.h.failQuotes(() => true);
       await e.h.tick(EVAL + 200);
       e.h.setup.store.state.killed = true;
       await e.h.tick(EVAL + 300); // the kill asks the cancel, it lands at 400
@@ -1350,7 +1395,7 @@ describe('engine version 7: review fixes', () => {
       expect(e.entry.status).toBe('cancelled');
       await e.h.tick(EVAL + 600);
       expect(e.h.events('arrival_from_tick')).toEqual([
-        { event: 'arrival_from_tick', orderId: e.entry.orderId, symbol: 'BTCUSDT', liveAt: EVAL + 100, why: 'behind', outcome: 'gone' },
+        { event: 'arrival_from_tick', orderId: e.entry.orderId, symbol: 'BTCUSDT', liveAt: EVAL + 100, why: 'behind', outcome: 'ended' },
       ]);
     });
   });
