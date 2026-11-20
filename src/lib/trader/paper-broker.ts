@@ -300,6 +300,8 @@ export class PaperBroker {
    * from the first onQuote or onTime at or after that time. True when the order was resting and its
    * cancel is now pending (a second ask keeps the first time). False for an order that is not
    * resting (filled, expired, rejected, cancelled or never placed) or a time that is not finite.
+   * A cancel asked with a time before the order was placed counts from the placement: an order
+   * stamped at its send can be cancelled by a caller that still holds the tick's earlier clock.
    */
   cancel(orderId: string, t: number): boolean {
     if (!Number.isFinite(t)) {
@@ -310,9 +312,96 @@ export class PaperBroker {
       return false;
     }
     if (order.cancelAt === null) {
-      order.cancelAt = t + this.config.ackLatencyMs;
+      order.cancelAt = Math.max(t, order.createdAt) + this.config.ackLatencyMs;
     }
     return true;
+  }
+
+  /**
+   * Replaces the stored quote of a symbol with a newer one, so an order about to be placed at sentAt
+   * is priced on the market as it is then and not as it was when the tick started. It judges nothing:
+   * no arrival, no fill, no expiry and no cancel comes from it, so a quote read in the middle of a
+   * tick can never act on a resting order (onQuote, once per tick, stays the only judge of fills).
+   * True when the quote was stored. False for a quote that is not valid, is later than sentAt, or is
+   * not newer than the stored one.
+   */
+  reprice(quote: BrokerQuote, sentAt: number): boolean {
+    if (
+      !Number.isFinite(sentAt) ||
+      !quote ||
+      typeof quote.symbol !== 'string' ||
+      quote.symbol.length === 0 ||
+      !Number.isFinite(quote.bid) ||
+      !Number.isFinite(quote.ask) ||
+      !Number.isFinite(quote.t) ||
+      quote.bid <= 0 ||
+      quote.ask <= quote.bid ||
+      quote.t > sentAt
+    ) {
+      return false;
+    }
+    const stored = this.quotes.get(quote.symbol);
+    if (stored && quote.t <= stored.t) {
+      return false;
+    }
+    this.quotes.set(quote.symbol, { symbol: quote.symbol, bid: quote.bid, ask: quote.ask, t: quote.t });
+    return true;
+  }
+
+  /** The resting orders that have not arrived yet, in placement order, each with the time it reaches the venue. */
+  pendingArrivals(): Array<{ orderId: string; symbol: string; liveAt: number }> {
+    return this.restingOrders
+      .filter((o) => !o.arrived)
+      .map((o) => ({ orderId: o.orderId, symbol: o.symbol, liveAt: o.createdAt + this.config.ackLatencyMs }));
+  }
+
+  /**
+   * Judges the ARRIVAL of one resting order on a quote the feed really received at or after the
+   * order's arrival time, and nothing else: it can mark the order arrived or reject it, it never
+   * fills, never expires or cancels an order, and never replaces the stored quote. `quote.t` is the
+   * receipt time, `now` the engine's clock.
+   *
+   * No event and no change when the order is not resting, has arrived already, the quote is not
+   * valid, is earlier than the arrival time or later than now, or the order had already ended by its
+   * expiry or pending cancel at that time (onQuote and onTime end it). Otherwise, as onQuote judges:
+   * a marketable quote rejects it as would_cross, a quote more than maxArrivalGapMs after the arrival
+   * time as arrival_gap, and any other quote marks it arrived, so that only a LATER quote can fill it.
+   */
+  arrive(orderId: string, quote: { bid: number; ask: number; t: number }, now: number): BrokerEvent[] {
+    if (
+      !Number.isFinite(now) ||
+      !quote ||
+      !Number.isFinite(quote.bid) ||
+      !Number.isFinite(quote.ask) ||
+      !Number.isFinite(quote.t) ||
+      quote.bid <= 0 ||
+      quote.ask <= quote.bid ||
+      quote.t > now
+    ) {
+      return [];
+    }
+    const o = this.restingOrders.find((x) => x.orderId === orderId);
+    if (!o || o.arrived) {
+      return [];
+    }
+    const liveAt = o.createdAt + this.config.ackLatencyMs;
+    if (quote.t < liveAt) {
+      return [];
+    }
+    if (this.endAt(o, quote.t) !== null) {
+      return [];
+    }
+    const eps = o.tickSize * 1e-6;
+    const limitPrice = o.limitPrice!;
+    const marketable =
+      (o.side === 'buy' && limitPrice >= quote.ask - eps) || (o.side === 'sell' && limitPrice <= quote.bid + eps);
+    if (marketable || quote.t - liveAt > this.config.maxArrivalGapMs) {
+      this.restingOrders = this.restingOrders.filter((x) => x !== o);
+      return [{ kind: 'rejected', orderId: o.orderId, t: quote.t, reason: marketable ? 'would_cross' : 'arrival_gap' }];
+    }
+    o.arrived = true;
+    o.arrivedQuoteT = quote.t;
+    return [];
   }
 
   /** The end of a resting order at time t by its expiry or its pending cancel, whichever came first, or null. */
