@@ -2,17 +2,24 @@ import { test, expect } from '@playwright/test';
 
 test.describe('Navigation feedback', () => {
   test('top bar link shows a pending indicator while the next page loads', async ({ page }) => {
-    await page.goto('/dashboard');
-    const nav = page.getByRole('navigation', { name: 'Desktop primary' });
-    await expect(nav.getByRole('link', { name: 'Journal' })).toBeVisible({ timeout: 15000 });
-
-    // Hold the Journal RSC payload so the navigation stays pending long enough to observe.
+    // Production prefetches links in view, and a completed prefetch skips the link's pending state
+    // (Next.js useLinkStatus). Block every prefetch of /journal and hold the real navigation's RSC
+    // payload for 1.5 s, so the pending indicator is observable. Installed before the first load.
     await page.route('**/journal**', async (route) => {
-      if (route.request().headers()['rsc']) {
+      const headers = route.request().headers();
+      if (headers['next-router-prefetch']) {
+        await route.abort();
+        return;
+      }
+      if (headers['rsc']) {
         await new Promise((resolve) => setTimeout(resolve, 1500));
       }
       await route.continue();
     });
+
+    await page.goto('/dashboard');
+    const nav = page.getByRole('navigation', { name: 'Desktop primary' });
+    await expect(nav.getByRole('link', { name: 'Journal' })).toBeVisible({ timeout: 15000 });
 
     const link = nav.getByRole('link', { name: 'Journal' });
     const indicator = link.getByTestId('nav-pending-indicator');
