@@ -855,7 +855,7 @@ describe('SignalNotifier', () => {
     const sig6 = h.store.signals.get('pos-6min');
     expect(sig6?.postable).toBe('late');
     const post6 = h.store.posts.get('pos-6min:signal');
-    expect(post6?.text.startsWith('LATE: entry was 6 min ago')).toBe(true);
+    expect(post6?.text.startsWith('⏳ LATE: entry was 6 min ago')).toBe(true);
 
     const fakeSender = h.deps.sender as FakeSender;
     expect(fakeSender.sendCalls.length).toBe(1);
@@ -2492,7 +2492,7 @@ describe('SignalNotifier', () => {
       demo: { entryAvg: null, exitAvg: null },
       finished: false,
     });
-    expect(h.store.posts.get('pos-base:signal')!.text.startsWith('LATE: entry was 6 min ago\n')).toBe(true);
+    expect(h.store.posts.get('pos-base:signal')!.text.startsWith('⏳ LATE: entry was 6 min ago\n')).toBe(true);
 
     // Without the entry order and the score: the 4h bar that closed last before the entry.
     const bare = createTestHarness();
@@ -3075,7 +3075,7 @@ describe('SignalNotifier', () => {
       formatSignalMessage({ signal: row, rule: P1A, lateMinutes: 0, maxChars: SIGNAL_CONFIG_DEFAULTS.maxMessageChars })
     );
     const lines = post.text.split('\n');
-    expect(lines.slice(0, 5)).toEqual(['SIGNAL', '', 'RULE: P1-A', `DESCRIPTION: ${P1A.description}`, 'PAIR: XRP/USDT']);
+    expect(lines.slice(0, 5)).toEqual(['🔔 SIGNAL', '', 'RULE: P1-A', `DESCRIPTION: ${P1A.description}`, 'PAIR: XRP/USDT']);
     expect(post.text).not.toContain('Status:');
     expect(post.text).not.toContain('CONTROL');
 
@@ -3101,7 +3101,7 @@ describe('SignalNotifier', () => {
     expect([trend.book, trend.side, trend.engineReason]).toEqual(['p1a', 'short', P1A_REASON]);
     expect(h.store.posts.get('pos-base:signal')!.text.split('\n')[2]).toBe('RULE: CONTROL');
     expect(h.store.posts.get('pos-p1a:signal')!.text.split('\n')[2]).toBe('RULE: P1-A');
-    expect(h.store.posts.get('pos-p1a:signal')!.text).toContain('DIRECTION: Short');
+    expect(h.store.posts.get('pos-p1a:signal')!.text).toContain('DIRECTION: 🔴 Short');
     expect(h.reasonCalls.map((c) => c.focus).sort()).toEqual(['composite', 'trend']);
 
     const demoPost = h.store.posts.get('pos-base:demo_entry')!;
@@ -3446,7 +3446,7 @@ describe('SignalNotifier', () => {
     control.store.scores.set(`XRPUSDT:${SIGNAL_BAR_INTERVAL}:${control.baseOrder.signalBarT}:8`, control.baseScore);
     await control.notifier.tick(T + 10_000);
     expect(control.store.signals.get('pos-base')!.managed).toBeNull();
-    expect(control.store.posts.get('pos-base:signal')!.text.split('\n').some((l) => l.startsWith('Stop:'))).toBe(false);
+    expect(control.store.posts.get('pos-base:signal')!.text.split('\n').some((l) => l.startsWith('🛑 Stop:'))).toBe(false);
     expect(control.store.posts.get('pos-base:signal')!.text).toContain('(time stop)');
   });
 
@@ -3497,9 +3497,10 @@ describe('SignalNotifier', () => {
       expect(row.finished).toBe(true);
       expect(row.closed).toMatchObject({ exitPrice: 0.9788, exitReason: 'information exit', exitKind: c.kind });
       const close = h.store.posts.get('pos-t80d:close')!;
-      expect(close.text.split('\n')[2]).toBe(
-        `CLOSED at 0.9788 on 2026-11-17 09:34 UTC (information exit)${c.suffix === '' ? '' : ` ${c.suffix}`}`
-      );
+      expect(close.text.split('\n').slice(2, 4)).toEqual([
+        `✅ CLOSED at 0.9788 on 2026-11-17 09:34 UTC${c.suffix === '' ? '' : ` ${c.suffix}`}`,
+        'Exit reason: information exit',
+      ]);
       expect(close.text).toContain('Record: 1 closed, mean ');
       expect(close.text).not.toContain('First touch');
       // The demo venue is not asked about a book it does not follow.
@@ -3553,9 +3554,10 @@ describe('SignalNotifier', () => {
     await control.notifier.tick(exitT + 20_000);
     const controlRow = control.store.signals.get('pos-base')!;
     expect(controlRow.closed?.exitKind).toBeNull();
-    expect(control.store.posts.get('pos-base:close')!.text.split('\n')[2]).toBe(
-      'CLOSED at 0.9788 on 2026-11-17 09:34 UTC (time_stop)'
-    );
+    expect(control.store.posts.get('pos-base:close')!.text.split('\n').slice(2, 4)).toEqual([
+      '✅ CLOSED at 0.9788 on 2026-11-17 09:34 UTC',
+      'Exit reason: time_stop',
+    ]);
   });
 
   it('73. A managed signal makes no touch post for SL1 or SL2 (the touch is still stored), a TP1 touch posts as before, and a bar that touches a target and a stop posts the target without an ambiguity line. A control signal still posts the stop.', async () => {
@@ -3711,7 +3713,7 @@ describe('SignalNotifier', () => {
     expect(dynText).not.toContain('Status:');
     expect(p1aText).toContain('SL2: ');
     expect(p1aText).toContain('(time stop)');
-    expect(p1aText.split('\n').some((l) => l.startsWith('Stop:'))).toBe(false);
+    expect(p1aText.split('\n').some((l) => l.startsWith('🛑 Stop:'))).toBe(false);
     expect(dynText).toContain('Stop: 0.9518 (-2.00%)');
     expect(dynText).not.toContain('SL2: ');
 
@@ -3768,8 +3770,8 @@ describe('SignalNotifier', () => {
     expect(post.text).toContain('Entry Price: 0.9712 (limit fill)');
     expect(post.text).toContain('Stop: 0.9518 (-2.00%)');
     expect(post.text).not.toContain('SL1');
-    expect(lines.find((l) => l.startsWith('Exit'))).toMatch(
-      /^Exit: at a 4h close when the price composite falls below its 70th percentile or to 0, by \d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC at the latest$/
+    expect(lines.find((l) => l.startsWith('⏰ Exit'))).toMatch(
+      /^⏰ Exit: at a 4h close when the price composite falls below its 70th percentile or to 0, by \d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC at the latest$/
     );
     // Not mirrored: no demo reply is asked for.
     expect(h.store.posts.has('pos-pc90d:demo_entry')).toBe(false);
@@ -3786,7 +3788,7 @@ describe('SignalNotifier', () => {
     const tags = (all.deps.sender as FakeSender).sendCalls.map((c) => c.text.split('\n').find((l) => l.startsWith('RULE: ')));
     expect(tags.sort()).toEqual(['RULE: P1-A', 'RULE: PC90-DYN', 'RULE: T80-DYN']);
     expect(all.reasonCalls.map((c) => c.focus).sort()).toEqual(['price4', 'trend', 'trend']);
-    const exits = ['pos-t80d', 'pos-pc90d'].map((id) => all.store.posts.get(`${id}:signal`)!.text.split('\n').find((l) => l.startsWith('Exit'))!);
+    const exits = ['pos-t80d', 'pos-pc90d'].map((id) => all.store.posts.get(`${id}:signal`)!.text.split('\n').find((l) => l.startsWith('⏰ Exit'))!);
     expect(exits[0]).toContain('the trend reading falls below its 60th percentile');
     expect(exits[1]).toContain('the price composite falls below its 70th percentile');
   });
@@ -3829,7 +3831,7 @@ describe('SignalNotifier', () => {
     expect(lines[3]).toBe(`DESCRIPTION: ${MT90D.description}`);
     expect(lines[3]).toContain('with momentum above (Long) or below (Short) its 180-day median');
     expect(post.text).toContain(`- ${MT_REASON}`);
-    expect(lines.find((l) => l.startsWith('Exit'))).toMatch(/^Exit: at a 4h close when the trend reading falls below its 70th percentile or to 0, by /);
+    expect(lines.find((l) => l.startsWith('⏰ Exit'))).toMatch(/^⏰ Exit: at a 4h close when the trend reading falls below its 70th percentile or to 0, by /);
     expect(h.store.posts.has('pos-mt90d:demo_entry')).toBe(false);
   });
 
@@ -3871,8 +3873,8 @@ describe('SignalNotifier', () => {
     expect(lines[3]).toBe(`DESCRIPTION: ${STFD.description}`);
     expect(lines[3]).toContain('SuperTrend (10, 3) of the closed 4h bar turns up');
     expect(post.text).toContain(`- ${STF_REASON}`);
-    const exitLine = lines.find((l) => l.startsWith('Exit'))!;
-    expect(exitLine).toMatch(position.side === 'long' ? /^Exit: at a 4h close when SuperTrend turns down, by / : /^Exit: at a 4h close when SuperTrend turns up, by /);
+    const exitLine = lines.find((l) => l.startsWith('⏰ Exit'))!;
+    expect(exitLine).toMatch(position.side === 'long' ? /^⏰ Exit: at a 4h close when SuperTrend turns down, by / : /^⏰ Exit: at a 4h close when SuperTrend turns up, by /);
     expect(post.text).not.toContain('percentile');
     expect(post.text).not.toMatch(/SL1|SL2/);
     expect(h.store.posts.has('pos-stfd:demo_entry')).toBe(false);

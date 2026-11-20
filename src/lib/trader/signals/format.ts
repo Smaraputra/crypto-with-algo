@@ -11,6 +11,8 @@ import { SIGNAL_RULES, isDirectionExit } from './types';
 import { formatSignalPrice } from './levels';
 import { pairLabel } from './plan';
 import type { SignalRecord } from './record';
+import { PROTECTIVE_STOP_REASON, TIME_STOP_REASON } from '@/lib/trader/rules';
+import { DIRECTION_EXIT_PREFIX } from '@/lib/trader/rules-flip';
 
 function pad2(n: number): string {
   return String(n).padStart(2, '0');
@@ -50,13 +52,39 @@ function formatSignedUsdt(amount: number): string {
   return `${signed(amount, 2)} USDT`;
 }
 
-/** What follows the entry price of a managed signal: how the entry filled. */
-function entryKindSuffix(managed: TraderSignalRecord['managed'] | undefined): string {
+/** The real distance from the entry price to a level's own price, in percent with two decimals, unsigned. */
+function distancePct(levelPrice: number, entryPrice: number): string {
+  return (Math.abs(levelPrice / entryPrice - 1) * 100).toFixed(2);
+}
+
+/** Percent text of a level: the real distance from the entry, with the sign of its kind. */
+function levelPct(sign: '+' | '-', levelPrice: number, entryPrice: number): string {
+  return `${sign}${distancePct(levelPrice, entryPrice)}%`;
+}
+
+/**
+ * What follows the entry price of a managed signal: how the entry filled. For a market fallback the
+ * words after the first '; ' of the first stored reason line say why the limit order did not fill.
+ */
+function entryKindSuffix(
+  managed: TraderSignalRecord['managed'] | undefined,
+  firstReason: string | undefined
+): string {
   switch (managed?.entryKind) {
     case 'limit':
       return ' (limit fill)';
-    case 'fallback':
+    case 'fallback': {
+      const semi = firstReason === undefined ? -1 : firstReason.indexOf('; ');
+      const words = semi === -1 || firstReason === undefined ? '' : firstReason.slice(semi + 2);
+      if (words.startsWith('market after the limit was rejected')) {
+        return ' (market, limit rejected)';
+      }
+      const rested = /^market after the limit rested (\d+) min unfilled/.exec(words);
+      if (rested) {
+        return ` (market, limit unfilled after ${rested[1]} min)`;
+      }
       return ' (market, limit did not fill)';
+    }
     case 'reentry':
       return ' (market re-entry)';
     default:
@@ -70,10 +98,9 @@ function realStopLine(
 ): string {
   const stop = signal.managed?.stopPrice ?? null;
   if (stop === null) {
-    return 'Stop: not set';
+    return '🛑 Stop: not set';
   }
-  const pct = (Math.abs(stop / signal.entryPrice - 1) * 100).toFixed(2);
-  return `Stop: ${formatSignalPrice(signal.symbol, stop)} (-${pct}%)`;
+  return `🛑 Stop: ${formatSignalPrice(signal.symbol, stop)} (${levelPct('-', stop, signal.entryPrice)})`;
 }
 
 /** The line that names the rule: in every signal, and first in every reply. */
@@ -99,14 +126,14 @@ function exitLine(
 ): string {
   if (!rule.managed) {
     if (timeStopAt !== null) {
-      return `Exit: ${formatUtc(timeStopAt)} (time stop)`;
+      return `⏰ Exit: ${formatUtc(timeStopAt)} (time stop)`;
     }
-    return 'Exit: time stop not set';
+    return '⏰ Exit: time stop not set';
   }
   const exit = rule.exit;
   if (exit === null) {
     // A managed rule without an information exit leaves at its time limit (or its stop).
-    return timeStopAt !== null ? `Exit: by ${formatUtc(timeStopAt)} at the latest` : 'Exit: time limit not set';
+    return timeStopAt !== null ? `⏰ Exit: by ${formatUtc(timeStopAt)} at the latest` : '⏰ Exit: time limit not set';
   }
   const trigger = isDirectionExit(exit)
     ? `at a 4h close when ${exit.direction} turns ${side === 'long' ? 'down' : 'up'}`
@@ -117,7 +144,7 @@ function exitLine(
     timeStopAt !== null
       ? `, by ${formatUtc(timeStopAt)} at the latest`
       : ', time limit not set';
-  return `Exit: ${trigger}${limit}`;
+  return `⏰ Exit: ${trigger}${limit}`;
 }
 
 export function formatSignalMessage(input: {
@@ -138,36 +165,37 @@ export function formatSignalMessage(input: {
   function buildWithReasons(lines: string[]): string {
     const parts: string[] = [];
     if (signal.postable === 'late') {
-      parts.push(`LATE: entry was ${lateMinutes} min ago`);
+      parts.push(`⏳ LATE: entry was ${lateMinutes} min ago`);
       parts.push('');
     }
-    parts.push('SIGNAL');
+    parts.push('🔔 SIGNAL');
     parts.push('');
     parts.push(ruleLine(rule));
     parts.push(`DESCRIPTION: ${rule.description}`);
     parts.push(`PAIR: ${pairLabel(signal.symbol)}`);
-    parts.push(`DIRECTION: ${direction}`);
+    parts.push(`DIRECTION: ${signal.side === 'long' ? '🟢' : '🔴'} ${direction}`);
     parts.push(
-      `Entry Price: ${formatSignalPrice(signal.symbol, signal.entryPrice)}${managed ? entryKindSuffix(signal.managed) : ''}`
+      `Entry Price: ${formatSignalPrice(signal.symbol, signal.entryPrice)}${managed ? entryKindSuffix(signal.managed, signal.reasons?.lines?.[0]) : ''}`
     );
     if (managed) {
       parts.push(realStopLine(signal));
     }
 
     if (signal.levels !== null) {
+      const entry = signal.entryPrice;
       parts.push(
-        `TP1: ${formatSignalPrice(signal.symbol, signal.levels.tp1)} (+${(signal.levels.tp1Pct * 100).toFixed(2)}%)`
+        `🎯 TP1: ${formatSignalPrice(signal.symbol, signal.levels.tp1)} (${levelPct('+', signal.levels.tp1, entry)})`
       );
       parts.push(
-        `TP2: ${formatSignalPrice(signal.symbol, signal.levels.tp2)} (+${(signal.levels.tp2Pct * 100).toFixed(2)}%)`
+        `🎯 TP2: ${formatSignalPrice(signal.symbol, signal.levels.tp2)} (${levelPct('+', signal.levels.tp2, entry)})`
       );
       if (!managed) {
         parts.push(
-          `SL1: ${formatSignalPrice(signal.symbol, signal.levels.sl1)} (-${(signal.levels.sl1Pct * 100).toFixed(2)}%)`
+          `🛑 SL1: ${formatSignalPrice(signal.symbol, signal.levels.sl1)} (${levelPct('-', signal.levels.sl1, entry)})`
         );
         const floorSuffix = signal.levels.flooredOrCapped ? ' (floor)' : '';
         parts.push(
-          `SL2: ${formatSignalPrice(signal.symbol, signal.levels.sl2)} (-${(signal.levels.sl2Pct * 100).toFixed(2)}%)${floorSuffix}`
+          `🛑 SL2: ${formatSignalPrice(signal.symbol, signal.levels.sl2)} (${levelPct('-', signal.levels.sl2, entry)})${floorSuffix}`
         );
       }
     } else {
@@ -252,23 +280,24 @@ export function formatTouchMessage(input: {
     if (signal.levels !== null) {
       let price = 0;
       let pct = '';
+      const entry = signal.entryPrice;
       if (key === 'tp1') {
         price = signal.levels.tp1;
-        pct = `+${(signal.levels.tp1Pct * 100).toFixed(2)}%`;
+        pct = levelPct('+', price, entry);
       } else if (key === 'tp2') {
         price = signal.levels.tp2;
-        pct = `+${(signal.levels.tp2Pct * 100).toFixed(2)}%`;
+        pct = levelPct('+', price, entry);
       } else if (key === 'sl1') {
         price = signal.levels.sl1;
-        pct = `-${(signal.levels.sl1Pct * 100).toFixed(2)}%`;
+        pct = levelPct('-', price, entry);
       } else if (key === 'sl2') {
         price = signal.levels.sl2;
-        pct = `-${(signal.levels.sl2Pct * 100).toFixed(2)}%`;
+        pct = levelPct('-', price, entry);
       }
       // Each level carries its own time: one message can report levels touched in different minutes.
       const ownTime = touches[`${key}T`];
       lines.push(
-        `${upper} touched: ${formatSignalPrice(signal.symbol, price)} (${pct}) at ${formatUtc(ownTime ?? at)}`
+        `${key.startsWith('tp') ? '🎯' : '🛑'} ${upper} touched: ${formatSignalPrice(signal.symbol, price)} (${pct}) at ${formatUtc(ownTime ?? at)}`
       );
     }
   }
@@ -278,8 +307,8 @@ export function formatTouchMessage(input: {
     lines.push('TP and SL touched in the same minute, order unknown.');
   }
 
-  if (!rule.managed && signal.timeStopAt !== null) {
-    lines.push(`Still open, exits ${formatUtc(signal.timeStopAt)}`);
+  if (signal.timeStopAt !== null) {
+    lines.push(rule.managed ? `Still open, time limit ${formatUtc(signal.timeStopAt)}` : `Still open, exits ${formatUtc(signal.timeStopAt)}`);
   } else {
     lines.push('Still open');
   }
@@ -299,15 +328,15 @@ export function formatDemoEntryMessage(input: {
 
   let fillLine: string;
   if (gapBps === null) {
-    fillLine = `Demo fill: ${price}`;
+    fillLine = `🧪 Demo fill: ${price}`;
   } else {
     const rounded = Number(gapBps.toFixed(1));
     if (rounded === 0) {
-      fillLine = `Demo fill: ${price}, same as paper`;
+      fillLine = `🧪 Demo fill: ${price}, same as paper`;
     } else if (rounded < 0) {
-      fillLine = `Demo fill: ${price}, ${Math.abs(gapBps).toFixed(1)} bps better than paper`;
+      fillLine = `🧪 Demo fill: ${price}, ${Math.abs(gapBps).toFixed(1)} bps better than paper`;
     } else {
-      fillLine = `Demo fill: ${price}, ${gapBps.toFixed(1)} bps worse than paper`;
+      fillLine = `🧪 Demo fill: ${price}, ${gapBps.toFixed(1)} bps worse than paper`;
     }
   }
 
@@ -318,9 +347,42 @@ export function formatDemoEntryMessage(input: {
   ].join('\n');
 }
 
+const FELL_BACK_PATTERN = /^reading fell back: (-?\d+(?:\.\d+)?) ([<>]) (-?\d+(?:st|nd|rd|th)) pct (-?\d+(?:\.\d+)?)$/;
+const CROSSED_ZERO_PATTERN = /^reading crossed zero: (-?\d+(?:\.\d+)?)$/;
+const DIRECTION_TURNED_PATTERN = new RegExp(`^${DIRECTION_EXIT_PREFIX}: (\\S+) (up|down)$`);
+
+/** The stored exit reason of a closed signal in plain words. A reason this code does not know is printed unchanged. */
+function exitReasonWords(raw: string | null | undefined, rule: Pick<SignalRule, 'managed' | 'exit'>): string {
+  if (raw === null || raw === undefined || raw === '') {
+    return 'not recorded';
+  }
+  if (raw === TIME_STOP_REASON) {
+    return rule.managed ? 'time limit reached' : 'time stop reached';
+  }
+  if (raw === PROTECTIVE_STOP_REASON) {
+    return 'stop hit';
+  }
+  const name = rule.exit !== null && !isDirectionExit(rule.exit) ? rule.exit.reading : 'reading';
+  const fell = FELL_BACK_PATTERN.exec(raw);
+  if (fell) {
+    return fell[2] === '>'
+      ? `${name} ${fell[1]} rose above its ${fell[3]} percentile ${fell[4]}`
+      : `${name} ${fell[1]} fell below its ${fell[3]} percentile ${fell[4]}`;
+  }
+  const crossed = CROSSED_ZERO_PATTERN.exec(raw);
+  if (crossed) {
+    return `${name} crossed 0 (${crossed[1]})`;
+  }
+  const turned = DIRECTION_TURNED_PATTERN.exec(raw);
+  if (turned) {
+    return `${turned[1]} turned ${turned[2]}`;
+  }
+  return raw;
+}
+
 export function formatCloseMessage(input: {
   signal: Pick<TraderSignalRecord, 'symbol' | 'side' | 'entryPrice' | 'levels' | 'touches' | 'closed' | 'demo'>;
-  rule: Pick<SignalRule, 'tag' | 'managed'>;
+  rule: Pick<SignalRule, 'tag' | 'managed' | 'exit'>;
   /** The running record of the closed signals of this rule only. */
   record: SignalRecord;
 }): string {
@@ -332,17 +394,19 @@ export function formatCloseMessage(input: {
 
   const exitPrice = signal.closed?.exitPrice ?? 0;
   const exitT = signal.closed?.exitT ?? 0;
-  const exitReason = signal.closed?.exitReason || 'no reason recorded';
   const exitKind = rule.managed ? signal.closed?.exitKind ?? null : null;
   const exitKindSuffix = exitKind === 'limit' ? ' (limit fill)' : exitKind === 'market' ? ' (market)' : '';
-  lines.push(`CLOSED at ${formatSignalPrice(signal.symbol, exitPrice)} on ${formatUtc(exitT)} (${exitReason})${exitKindSuffix}`);
-
   const grossPct = signal.closed?.grossPct ?? 0;
   const realisedPnl = signal.closed?.realisedPnl ?? 0;
+  const roundedPnl = Number(realisedPnl.toFixed(2));
+  const icon = roundedPnl > 0 ? '✅' : roundedPnl < 0 ? '❌' : '➖';
+  lines.push(`${icon} CLOSED at ${formatSignalPrice(signal.symbol, exitPrice)} on ${formatUtc(exitT)}${exitKindSuffix}`);
+  lines.push(`Exit reason: ${exitReasonWords(signal.closed?.exitReason, rule)}`);
+
   lines.push(`Result: ${formatPct(grossPct)} before costs, ${formatSignedUsdt(realisedPnl)} net of fees and funding`);
 
   if (signal.demo.exitAvg !== null && Number.isFinite(signal.demo.exitAvg) && signal.demo.exitAvg > 0) {
-    lines.push(`Demo exit: ${formatSignalPrice(signal.symbol, signal.demo.exitAvg)}`);
+    lines.push(`🧪 Demo exit: ${formatSignalPrice(signal.symbol, signal.demo.exitAvg)}`);
   }
 
   const touchedList: Array<{ key: SignalLevelKey; time: number; label: string }> = [];
@@ -376,10 +440,10 @@ export function formatCloseMessage(input: {
 
   const meanText = record.meanGrossPct !== null ? formatPct(record.meanGrossPct) : 'n/a';
   if (rule.managed) {
-    lines.push(`Record: ${record.closed} closed, mean ${meanText} before costs.`);
+    lines.push(`📊 Record: ${record.closed} closed, mean ${meanText} before costs.`);
   } else {
     lines.push(
-      `Record: ${record.closed} closed, mean ${meanText} before costs. First touch TP1 ${record.firstTarget}, SL1 ${record.firstStop}, neither ${record.firstNeither}.`
+      `📊 Record: ${record.closed} closed, mean ${meanText} before costs. First touch TP1 ${record.firstTarget}, SL1 ${record.firstStop}, neither ${record.firstNeither}.`
     );
   }
 
