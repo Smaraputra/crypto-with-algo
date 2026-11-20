@@ -1,17 +1,59 @@
 name: Research (Python)
 
+# Pull requests that touch the research package, plus a manual run (Actions tab, Run workflow).
+# The 34 test files listed in scripts/research/py/tests/frozen_heavy.txt test the closed Round 4 and Lighter
+# tracks and take about 98% of the suite's time. A PR runs them only when it touches what they depend on;
+# otherwise it runs every other test (a few minutes). A manual run is the full suite by default.
 on:
-  push:
-    branches: [main]
-    paths: ['scripts/research/py/**', '.github/workflows/research-py.yml']
   pull_request:
     branches: [main]
     paths: ['scripts/research/py/**', '.github/workflows/research-py.yml']
+  workflow_dispatch:
+    inputs:
+      full:
+        description: Run every test, including the frozen Round 4 and Lighter files
+        type: boolean
+        default: true
+
+# A newer push to the same PR cancels the run still going for the older commit.
+concurrency:
+  group: research-py-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
 
 jobs:
   lint-and-test:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+        with:
+          # A PR checkout is the merge commit, so HEAD^1 is main and HEAD^1..HEAD is what the PR changes.
+          fetch-depth: 2
+      - name: Choose the test set
+        id: scope
+        env:
+          EVENT: ${{ github.event_name }}
+          FULL_INPUT: ${{ inputs.full }}
+        run: |
+          if [ "$EVENT" = workflow_dispatch ]; then
+            full="$FULL_INPUT"
+          else
+            py=scripts/research/py
+            changed=$(git diff --name-only HEAD^1 HEAD)
+            echo "changed files:"; echo "$changed"
+            # The frozen tests depend on their packages, on the image (Dockerfile, locks, pyproject), on this
+            # workflow, and on every test file, helper, fixture and record that is not horizon's (heavy test files
+            # import helpers from other test modules, so any non-horizon file under tests/ counts).
+            inputs=$(echo "$changed" | grep -E "^$py/(r4|lighter|scalp)/|^$py/(lock\.py|pyproject\.toml|Dockerfile|\.dockerignore|constraints\.txt|requirements[^/]*)$|^\.github/workflows/research-py\.yml$" || true)
+            data=$(echo "$changed" | grep -E "^$py/(records|tests)/" | grep -vE "^$py/(records/horizon|tests/fixtures/horizon|tests/test_horizon)" || true)
+            if [ -n "$inputs$data" ]; then full=true; else full=false; fi
+            echo "inputs of the frozen tests changed:"; echo "$inputs$data"
+          fi
+          echo "full=$full" >> "$GITHUB_OUTPUT"
+          echo "full suite: $full"
       - run: docker build --target test -t round4-py-test scripts/research/py
-      - run: docker run --rm --network none round4-py-test
+      - name: Ruff and pytest
+        env:
+          FULL: ${{ steps.scope.outputs.full }}
+        run: |
+          if [ "$FULL" = true ]; then addopts=""; else addopts='-m "not frozen_heavy"'; fi
+          docker run --rm --network none -e PYTEST_ADDOPTS="$addopts" round4-py-test

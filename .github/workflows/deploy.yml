@@ -5,6 +5,12 @@ on:
     branches: [main]
   workflow_dispatch:
 
+# Two merges in quick succession must not build on the server at the same time. The second deploy waits;
+# a running deploy is never cancelled (it may be halfway through recreating containers).
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
 jobs:
   deploy:
     runs-on: ubuntu-latest

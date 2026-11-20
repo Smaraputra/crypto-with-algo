@@ -1,10 +1,17 @@
 name: CI
 
+# Pull requests only. A PR run tests the merge of the branch into main, so main is not tested again
+# after the merge. A draft PR gets lint and typecheck only; the unit tests and the E2E job run once
+# the PR is marked ready for review, and on every push after that.
 on:
-  push:
-    branches: [main]
   pull_request:
     branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+
+# A newer push to the same PR cancels the run still going for the older commit.
+concurrency:
+  group: ci-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
 
 jobs:
   lint-and-typecheck:
@@ -22,6 +29,7 @@ jobs:
           NODE_OPTIONS: --max-old-space-size=4096
 
   unit-tests:
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -32,26 +40,11 @@ jobs:
       - run: npm ci --legacy-peer-deps
       - run: npm test
 
-  build:
-    runs-on: ubuntu-latest
-    needs: [lint-and-typecheck, unit-tests]
-    steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 20
-          cache: npm
-      - run: npm ci --legacy-peer-deps
-      # The type check of the production build ran out of heap here too on 2026-11-17 (Node's
-      # default limit), as it did in the e2e job earlier that day.
-      - run: npm run build
-        env:
-          NODE_OPTIONS: --max-old-space-size=4096
-
   e2e:
+    if: ${{ !github.event.pull_request.draft }}
     # ubuntu-latest moved to 26.04, where Playwright 1.58.2 cannot install Chromium; pinned until Playwright supports it.
     runs-on: ubuntu-24.04
-    needs: [build]
+    needs: [lint-and-typecheck, unit-tests]
     services:
       mongo:
         image: mongo:7
@@ -63,6 +56,9 @@ jobs:
       NEXTAUTH_URL: http://localhost:3000
       BINANCE_API_URL: https://api.binance.com/api/v3
       CRON_SECRET: ci-cron-secret
+      # Cloudflare's always-pass Turnstile test key. NEXT_PUBLIC_ values are built into the client bundle, so the
+      # production build below needs it, not only the server.
+      NEXT_PUBLIC_TURNSTILE_SITE_KEY: 1x00000000000000000000AA
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -76,6 +72,12 @@ jobs:
       - run: npm run build
         env:
           NODE_OPTIONS: --max-old-space-size=4096
+      # The one production build of the run. E2E serves it the way the production image does (Dockerfile:
+      # standalone server.js beside public/ and .next/static/), so the tests exercise the built app, not next dev.
+      - name: Assemble the standalone server
+        run: |
+          cp -r public .next/standalone/
+          cp -r .next/static .next/standalone/.next/
       - run: npm run test:e2e
       - uses: actions/upload-artifact@v4
         if: failure()
