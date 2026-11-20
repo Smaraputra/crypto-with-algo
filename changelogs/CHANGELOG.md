@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed: the typecheck step of CI ran out of memory on some pushes to main
+- **What happened:** the `lint-and-typecheck` job failed on three pushes to `main` (2026-11-19 03:07 and 13:55 UTC, 2026-11-20 13:02 UTC) with `JavaScript heap out of memory` in `tsc --noEmit`, while the same commits had passed on their pull requests. The build and E2E jobs were then skipped. The Deploy workflow is separate and was not affected.
+- **Fix (`.github/workflows/ci.yml`):** the typecheck step gets `NODE_OPTIONS: --max-old-space-size=4096`, as the build and E2E steps already have.
+
 ### Changed: engine version 7, orders timed at the send and limit arrivals judged on the feed
 - **Why:** on 2026-11-19 at 16:01 UTC the paper engine rejected two limit entries of the book `pc90d` as `arrival_gap` and replaced them with market orders. The cause was the engine and not the market: every order carried the time its tick STARTED, a limit order's arrival was judged on the next tick's quote, and the tick that decides a closed 4h bar runs 2.1 to 3.0 seconds with eleven books (3,006 ms against the bound of 3,000). The venue and two reference simulators time an order from its send (Binance: `timestamp` is "when the request was created and sent"; hftbacktest and NautilusTrader: arrival is the send plus the entry latency, judged on market data at that time). Owner decision of 2026-11-20: "B, as engine version 7 (Recommended)".
 - **What it validates:** nothing. It is a change of the fill model, with no change of a rule, a size or a cap. No historical return was read, so the ledger stays at 4,514.
