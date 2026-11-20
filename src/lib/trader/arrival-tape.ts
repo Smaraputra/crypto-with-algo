@@ -11,7 +11,7 @@ export interface Receipt {
 /**
  * The quote an order met at its arrival. t is the time the quote was true on the local clock: the
  * venue's event time moved by the feed's usual lag, never the time the frame happened to be handled
- * (a busy process handles frames seconds late). handledLateMs says how late this one was handled.
+ * (a frame can reach the process seconds after the venue made it). handledLateMs says how late this one came.
  */
 export interface ArrivalQuote {
   bid: number;
@@ -45,9 +45,11 @@ export type ArrivalAnswer = { ok: true; quote: ArrivalQuote } | { ok: false; why
 /**
  * The feed's receipts of the last seconds, per symbol.
  *
- * A frame is handled some time after the venue made it: about 120 ms when the process is idle,
- * seconds when it is busy (measured on the production feed: a median of 125 ms, and up to 18 s
- * while the server was loaded). So a receipt is placed in time by the VENUE's event time, moved by
+ * A frame is handled some time after the venue made it: usually about 120 ms, at times seconds
+ * (measured on the tape recorder's Binance feed: a median of 125 ms, and up to 18 s on 2026-11-20
+ * between 02:00 and 04:00 UTC, when 18% and 9% of an hour's frames came more than 1 s late while
+ * the Lighter feed of the same process was on time, so the delay was before the process and not
+ * its load). So a receipt is placed in time by the VENUE's event time, moved by
  * the smallest lag (recv - exch) this tape has ever seen, which is the clock offset plus the fastest
  * the feed gets. That smallest lag is kept for the life of the tape: a window of only late frames
  * must not pass for the usual lag.

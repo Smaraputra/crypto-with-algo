@@ -1089,5 +1089,15 @@ describe('execution-limit', () => {
       expect(plain.orders).toMatchObject([{ createdAt: NOW, closedAt: NOW }]);
       expect(plain.positions).toMatchObject([{ entryT: NOW }]);
     });
+
+    it('20. a market entry the broker refuses at its send is written as rejected at the send time, with the audit row at the tick time', async () => {
+      // The stored quote is 5.5 s older than the send: no fresh quote at the send.
+      const { deps, orders, audits, fills } = setup(SENT - 5_500);
+      const { result } = await executeEntry({ ...entryArgs, intent: { ...baseEnterIntent, orderType: 'market' }, sentAt: SENT }, deps);
+      expect(result).toEqual({ status: 'rejected', reason: 'no_fresh_quote' });
+      expect(orders).toMatchObject([{ type: 'market', status: 'rejected', createdAt: SENT, closedAt: SENT, closeReason: 'no_fresh_quote' }]);
+      expect(fills).toEqual([]);
+      expect(audits.map((a) => [a.kind, a.t])).toEqual([['order_rejected', NOW]]);
+    });
   });
 });

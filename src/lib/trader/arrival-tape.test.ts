@@ -294,4 +294,28 @@ describe('ReceiptTape', () => {
     const laterAns = tape.arrivalQuote('BTCUSDT', 1050, 5000);
     expect(laterAns).toEqual(firstAns);
   });
+
+  it('17. a symbol whose receipts were all dropped by another coin refuses a receipt at or before the newest one it lost, and takes a later one', () => {
+    const tape = new ReceiptTape({ keepMs: 1000 });
+    expect(tape.record('BTCUSDT', r(1000))).toBe(true);
+    // ETH moves the window on: every BTC receipt is older than the cutoff of 1400 and is dropped.
+    expect(tape.record('ETHUSDT', r(2400))).toBe(true);
+    expect(tape.size('BTCUSDT')).toBe(0);
+    // The BTC list is empty but its lost mark stands at 1000: nothing at or before it comes back.
+    expect(tape.record('BTCUSDT', r(1000))).toBe(false);
+    expect(tape.record('BTCUSDT', r(999))).toBe(false);
+    expect(tape.size('BTCUSDT')).toBe(0);
+    expect(tape.record('BTCUSDT', r(2401))).toBe(true);
+    expect(tape.size('BTCUSDT')).toBe(1);
+  });
+
+  it('18. upTo equal to the arrival time answers with the receipt handled at exactly that moment', () => {
+    const tape = new ReceiptTape();
+    tape.record('BTCUSDT', r(1000, 100, 100.1, 20)); // venue time 980, usual lag 20: placed at 1000
+    expect(tape.arrivalQuote('BTCUSDT', 1000, 1000)).toEqual({
+      ok: true,
+      quote: { bid: 100, ask: 100.1, t: 1000, handledLateMs: 0 },
+    });
+    expect(tape.arrivalQuote('BTCUSDT', 1000, 999)).toEqual({ ok: false, why: 'none_yet' });
+  });
 });

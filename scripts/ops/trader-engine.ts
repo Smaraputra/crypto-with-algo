@@ -787,6 +787,9 @@ export async function main(): Promise<number> {
         };
 
         const engine = new TraderEngine(config, deps);
+        // Read from the deps the engine was given, so the start log shows whether this process times its
+        // orders at the send (engine version 7) or would fall back to the tick's clock.
+        log('send-timing', { sendClock: deps.clock !== undefined, receiptTape: deps.arrivals !== undefined });
         engineRef = engine;
 
         const started = await startWithLease(engine, {

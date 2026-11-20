@@ -290,17 +290,28 @@ export class TraderEngine {
     );
   }
 
-  /** The send clock at this moment, never earlier than the tick's own clock. Without a clock: the tick's. */
+  /** The last send time handed out and the tick it belongs to (sendClock). */
+  private lastSend: { tick: number; t: number } | null = null;
+
+  /**
+   * The send clock at this moment, never earlier than the tick's own clock and never earlier than a
+   * send time already handed out in this tick: a clock that steps back between two sends would
+   * otherwise stamp the second order before the quote the first one stored, and the broker would
+   * refuse it. The memory ends with the tick, so one wrong reading of the clock cannot hold later
+   * ticks in the future. Without a clock: the tick's.
+   */
   private sendClock(now: number): number {
     const clock = this.deps.clock;
     if (clock === undefined) return now;
     let t = now;
+    if (this.lastSend !== null && this.lastSend.tick === now && this.lastSend.t > t) t = this.lastSend.t;
     try {
       const c = clock();
       if (Number.isFinite(c) && c > t) t = c;
     } catch {
       // A clock that throws is no clock: the tick's time stands.
     }
+    this.lastSend = { tick: now, t };
     return t;
   }
 

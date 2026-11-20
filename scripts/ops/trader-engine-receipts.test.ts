@@ -11,7 +11,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import { FakeTapeSockets } from '@/test/fake-tape-socket';
 import { BinanceFeed } from '@/lib/tape-recorder/binance-ws';
-import type { TapeMarket } from '@/lib/tape-recorder/types';
+import type { QuoteState, TapeMarket } from '@/lib/tape-recorder/types';
 import { ReceiptTape } from '@/lib/trader/arrival-tape';
 import { observingSocketFactory, receiptRecorder, SLOW_TICK_MS, toMarkQuote } from './trader-engine';
 
@@ -202,5 +202,49 @@ describe('receiptRecorder behind observingSocketFactory', () => {
     expect(toMarkQuote(state, tickStart + 2_500, alive[alive.length - 1], 2_000)?.t).toBe(tickStart + 2_500);
     // With the alive time of the tick's start, as before version 7: the stream looks dead, the quote keeps its old receipt.
     expect(toMarkQuote(state, tickStart + 2_500, aliveAtTickStart, 2_000)?.t).toBe(tickStart);
+  });
+});
+
+describe('receiptRecorder on a feed that is read by coin', () => {
+  const good = (bid: number, recv: number): QuoteState =>
+    ({ ok: true, bid, ask: bid + 0.1, exch: recv - 20, recv }) as unknown as QuoteState;
+
+  function fake(states: Record<string, QuoteState | null>) {
+    const counters = { frames: 0 };
+    const tape = new ReceiptTape();
+    const recorder = receiptRecorder({
+      feed: () => ({ counters, quote: (coin) => states[coin] ?? null }),
+      symbols: SYMBOLS,
+      tape,
+      now: () => 1,
+      onAlive: () => undefined,
+    });
+    return { counters, tape, recorder };
+  }
+
+  it('8. a book that is not synced is not recorded, and a coin without a usable book does not stop the coins after it', () => {
+    const { counters, tape, recorder } = fake({
+      // The feed keeps the last known times on a book that is not synced, but its prices are null.
+      BTC: { ok: false, bid: null, ask: null, exch: 980, recv: 1000 } as unknown as QuoteState,
+      ETH: good(2000, 1100),
+    });
+    counters.frames = 1;
+    recorder();
+    expect(tape.size('BTCUSDT')).toBe(0);
+    expect(tape.size('ETHUSDT')).toBe(1);
+
+    // A coin the feed has no state for at all, before a coin that has one.
+    const gap = fake({ BTC: null, ETH: good(2000, 1100) });
+    gap.counters.frames = 1;
+    gap.recorder();
+    expect(gap.tape.size('BTCUSDT')).toBe(0);
+    expect(gap.tape.size('ETHUSDT')).toBe(1);
+
+    // A synced flag that is false with prices still present (a book that went stale) is not recorded either.
+    const stale = fake({ BTC: { ...good(100, 1000), ok: false } as QuoteState, ETH: good(2000, 1100) });
+    stale.counters.frames = 1;
+    stale.recorder();
+    expect(stale.tape.size('BTCUSDT')).toBe(0);
+    expect(stale.tape.size('ETHUSDT')).toBe(1);
   });
 });

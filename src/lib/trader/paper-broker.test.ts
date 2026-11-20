@@ -1515,5 +1515,49 @@ describe('PaperBroker', () => {
       expect(broker.onTime(2799)).toEqual([]);
       expect(broker.onTime(2800)).toEqual([{ kind: 'cancelled', orderId: 'plain', t: 2800 }]);
     });
+
+    it('reprice and arrive take no quote object that is null and no symbol that is not text: they answer false or nothing and change nothing', () => {
+      const broker = new PaperBroker(defaultConfig);
+      onQuote(broker, q(100.0, 100.1, 1000));
+      broker.place(makeOrder({ orderId: 'buy', limitPrice: 100.0 }), 1000);
+      const before = broker.resting();
+      expect(broker.reprice(null as unknown as BrokerQuote, 2000)).toBe(false);
+      expect(broker.reprice({ symbol: 7, bid: 99.0, ask: 99.1, t: 1500 } as unknown as BrokerQuote, 2000)).toBe(false);
+      expect(broker.arrive('buy', null as unknown as { bid: number; ask: number; t: number }, 1200)).toEqual([]);
+      expect(broker.lastQuote(defaultSymbol)).toEqual(q(100.0, 100.1, 1000));
+      expect(broker.resting()).toEqual(before);
+    });
+
+    it('reprice stores the quote with its own time, not the send time', () => {
+      const broker = new PaperBroker(defaultConfig);
+      onQuote(broker, q(100.0, 100.1, 1000));
+      expect(broker.reprice(q(99.0, 99.1, 1500), 2000)).toBe(true);
+      expect(broker.lastQuote(defaultSymbol)).toEqual(q(99.0, 99.1, 1500));
+      // A quote between the stored time and the send is still newer than what was stored.
+      expect(broker.reprice(q(98.0, 98.1, 1600), 2000)).toBe(true);
+      expect(broker.lastQuote(defaultSymbol)).toEqual(q(98.0, 98.1, 1600));
+    });
+
+    it('arrive refuses a receipt with an ask that is not a number, and one stamped exactly now is judged', () => {
+      const broker = new PaperBroker(defaultConfig);
+      onQuote(broker, q(100.0, 100.1, 1000));
+      broker.place(makeOrder({ orderId: 'buy', limitPrice: 100.0 }), 1000);
+      expect(broker.arrive('buy', { bid: 100.0, ask: Number.NaN, t: 1150 }, 1200)).toEqual([]);
+      expect(broker.arrive('buy', { bid: 100.0, ask: Number.POSITIVE_INFINITY, t: 1150 }, 1200)).toEqual([]);
+      expect(broker.resting()[0].arrived).toBe(false);
+      // t equal to now is not in the future.
+      expect(broker.arrive('buy', { bid: 100.0, ask: 100.1, t: 1200 }, 1200)).toEqual([]);
+      expect(broker.resting()[0].arrived).toBe(true);
+    });
+
+    it('arrive counts a limit within a millionth of a tick of the ask as marketable, as onQuote does: float noise does not let a crossing order arrive', () => {
+      const broker = new PaperBroker(defaultConfig);
+      onQuote(broker, q(0.1, 0.5, 1000));
+      // 0.1 + 0.2 is 0.30000000000000004: a buy limit of 0.3 is the ask to the float.
+      broker.place(makeOrder({ orderId: 'noise', limitPrice: 0.3, tickSize: 0.1 }), 1000);
+      expect(broker.arrive('noise', { bid: 0.2, ask: 0.1 + 0.2, t: 1150 }, 1200)).toEqual([
+        { kind: 'rejected', orderId: 'noise', t: 1150, reason: 'would_cross' },
+      ]);
+    });
   });
 });
