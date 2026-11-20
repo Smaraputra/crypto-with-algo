@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
+  ARRIVAL_MISSES,
+  LAG_BUCKET_MS,
+  LAG_BUCKETS_KEPT,
   RECEIPT_TAPE_DEFAULTS,
   ReceiptTape,
   type Receipt,
@@ -218,11 +221,11 @@ describe('ReceiptTape', () => {
     // Handled at 2501, made at 1100 (1120 on the local clock): the first frame after the arrival.
     tape.record('BTCUSDT', { bid: 100, ask: 100.1, recv: 2501, exch: 1100 });
     expect(tape.arrivalQuote('BTCUSDT', 1000, 9000)).toEqual({ ok: true, quote: { bid: 100, ask: 100.1, t: 1120, handledLateMs: 1381 } });
-    // With only the old frame handled so far there is no arrival quote yet.
-    expect(tape.arrivalQuote('BTCUSDT', 1000, 2500)).toEqual({ ok: false, why: 'none_yet' });
+    // With only the old frame handled so far there is no arrival quote yet, and the feed is seen to be behind (handled 1,600 ms after the venue made it).
+    expect(tape.arrivalQuote('BTCUSDT', 1000, 2500)).toEqual({ ok: false, why: 'behind' });
   });
 
-  it('13. the usual lag is the smallest ever recorded, kept when the receipts that showed it are dropped: a window of only late frames does not pass for the usual lag', () => {
+  it('13. the usual lag of one minute is its smallest lag, kept when the receipts that showed it are dropped: a window of only late frames does not pass for the usual lag', () => {
     const tape = new ReceiptTape({ keepMs: 1000 });
     expect(tape.usualLagMs()).toBeNull();
     tape.record('ETHUSDT', r(1000, 2000, 2001, 20));
@@ -259,7 +262,7 @@ describe('ReceiptTape', () => {
     expect(() => new ReceiptTape({ maxPerSymbol: 1.5 })).toThrow(RangeError);
     expect(() => new ReceiptTape()).not.toThrow();
     expect(() => new ReceiptTape({ keepMs: 5 })).not.toThrow();
-    expect(RECEIPT_TAPE_DEFAULTS).toEqual({ keepMs: 30_000, maxPerSymbol: 2_000 });
+    expect(RECEIPT_TAPE_DEFAULTS).toEqual({ keepMs: 30_000, maxPerSymbol: 2_000, behindMs: 500 });
     // An undefined field is the default, not "no limit": the 30 seconds still hold.
     const tape = new ReceiptTape({ keepMs: undefined, maxPerSymbol: undefined });
     tape.record('BTCUSDT', r(1000));
@@ -317,5 +320,241 @@ describe('ReceiptTape', () => {
       quote: { bid: 100, ask: 100.1, t: 1000, handledLateMs: 0 },
     });
     expect(tape.arrivalQuote('BTCUSDT', 1000, 999)).toEqual({ ok: false, why: 'none_yet' });
+  });
+
+  it('19. a receipt with the same receipt time as the newest one is accepted when both carry a venue time and the new one is later, and refused with an equal or earlier venue time, a missing one on either side, or an earlier receipt time', () => {
+    const tape = new ReceiptTape();
+    const s = 'BTCUSDT';
+    expect(tape.record(s, { bid: 100, ask: 100.1, recv: 1000, exch: 900 })).toBe(true);
+    // Same millisecond, later venue time: the next frame of a backlog.
+    expect(tape.record(s, { bid: 101, ask: 101.1, recv: 1000, exch: 910 })).toBe(true);
+    expect(tape.size(s)).toBe(2);
+    // Same millisecond, same or earlier venue time.
+    expect(tape.record(s, { bid: 102, ask: 102.1, recv: 1000, exch: 910 })).toBe(false);
+    expect(tape.record(s, { bid: 102, ask: 102.1, recv: 1000, exch: 905 })).toBe(false);
+    // A venue time missing on the new receipt, or on the newest one (also against a venue time below 0).
+    expect(tape.record(s, { bid: 102, ask: 102.1, recv: 1000, exch: null })).toBe(false);
+    expect(tape.record('SOLUSDT', { bid: 20, ask: 20.1, recv: 1000, exch: -10 })).toBe(true);
+    expect(tape.record('SOLUSDT', { bid: 21, ask: 21.1, recv: 1000, exch: null })).toBe(false);
+    expect(tape.record('ETHUSDT', { bid: 50, ask: 50.1, recv: 1000, exch: null })).toBe(true);
+    expect(tape.record('ETHUSDT', { bid: 51, ask: 51.1, recv: 1000, exch: 990 })).toBe(false);
+    // An earlier receipt time is refused whatever its venue time.
+    expect(tape.record(s, { bid: 102, ask: 102.1, recv: 999, exch: 990 })).toBe(false);
+    expect(tape.size(s)).toBe(2);
+    // The two accepted frames are two arrivals. The usual lag is 90 (the second frame), so they are placed at 990 and 1000.
+    expect(tape.arrivalQuote(s, 995, 5000)).toEqual({ ok: true, quote: { bid: 101, ask: 101.1, t: 1000, handledLateMs: 0 } });
+    expect(tape.arrivalQuote(s, 990, 5000)).toEqual({ ok: true, quote: { bid: 100, ask: 100.1, t: 990, handledLateMs: 10 } });
+    // A refused receipt moved nothing: the next receipt time is still accepted.
+    expect(tape.record(s, { bid: 103, ask: 103.1, recv: 1001, exch: 920 })).toBe(true);
+  });
+
+  it('20. a receipt equal in receipt time to a lost mark is still refused, also with a later venue time', () => {
+    const tape = new ReceiptTape({ keepMs: 1000 });
+    tape.record('BTCUSDT', { bid: 100, ask: 100.1, recv: 1000, exch: 900 });
+    tape.record('ETHUSDT', r(2400));
+    expect(tape.size('BTCUSDT')).toBe(0);
+    expect(tape.record('BTCUSDT', { bid: 100, ask: 100.1, recv: 1000, exch: 950 })).toBe(false);
+  });
+
+  it('21. ARRIVAL_MISSES names behind, and the constructor refuses a behindMs that is not a finite number above 0', () => {
+    expect(ARRIVAL_MISSES).toEqual(['none_yet', 'history_lost', 'no_exchange_time', 'behind']);
+    expect(() => new ReceiptTape({ behindMs: 0 })).toThrow(/behindMs/);
+    expect(() => new ReceiptTape({ behindMs: -1 })).toThrow(RangeError);
+    expect(() => new ReceiptTape({ behindMs: NaN })).toThrow(RangeError);
+    expect(() => new ReceiptTape({ behindMs: Infinity })).toThrow(RangeError);
+    expect(() => new ReceiptTape({ behindMs: '5' as unknown as number })).toThrow(RangeError);
+    expect(() => new ReceiptTape({ behindMs: 1 })).not.toThrow();
+    // An undefined field is the default.
+    const tape = new ReceiptTape({ behindMs: undefined });
+    tape.record('BTCUSDT', r(1000, 100, 100.1, 20));
+    tape.record('BTCUSDT', { bid: 100, ask: 100.1, recv: 2500, exch: 1980 }); // lateness 500 at usual lag 20
+    expect(tape.arrivalQuote('BTCUSDT', 2200, 2600)).toEqual({ ok: false, why: 'behind' });
+  });
+
+  describe('behind', () => {
+    /** The usual lag is 20 (ETH). BTC: one receipt handled at 1500, `late` ms after the venue made it beyond the usual lag. */
+    function lateTape(late: number, config?: { behindMs: number }) {
+      const tape = new ReceiptTape(config);
+      tape.record('ETHUSDT', r(900, 2000, 2001, 20));
+      tape.record('BTCUSDT', { bid: 100, ask: 100.1, recv: 1500, exch: 1500 - 20 - late });
+      return tape;
+    }
+
+    it('22. no receipt can answer and the newest handled one was handled behindMs or more after the venue made it: behind. One millisecond less: none_yet', () => {
+      // The receipt was made at 1480 - late, local 1500 - late, before the order arrived at 1100.
+      expect(lateTape(499).arrivalQuote('BTCUSDT', 1100, 1600)).toEqual({ ok: false, why: 'none_yet' });
+      expect(lateTape(500).arrivalQuote('BTCUSDT', 1100, 1600)).toEqual({ ok: false, why: 'behind' });
+      expect(lateTape(501).arrivalQuote('BTCUSDT', 1100, 1600)).toEqual({ ok: false, why: 'behind' });
+      // A configured threshold moves the line.
+      expect(lateTape(299, { behindMs: 300 }).arrivalQuote('BTCUSDT', 1300, 1600)).toEqual({ ok: false, why: 'none_yet' });
+      expect(lateTape(300, { behindMs: 300 }).arrivalQuote('BTCUSDT', 1300, 1600)).toEqual({ ok: false, why: 'behind' });
+    });
+
+    it('23. a receipt that does answer wins over behind: the arrival quote is returned', () => {
+      const tape = lateTape(800);
+      // Handled at 1550, made at 1530 (usual lag 20): placed at 1550, after the arrival at 1100.
+      tape.record('BTCUSDT', { bid: 101, ask: 101.1, recv: 1550, exch: 1530 });
+      expect(tape.arrivalQuote('BTCUSDT', 1100, 1600)).toEqual({ ok: true, quote: { bid: 101, ask: 101.1, t: 1550, handledLateMs: 0 } });
+    });
+
+    it('24. a newer receipt handled on time ends the lateness: the newest handled receipt decides, not an older late one', () => {
+      const tape = lateTape(800);
+      // The frame made at 1530 comes on time but is before an order that arrived at 1560, so no receipt qualifies yet.
+      tape.record('BTCUSDT', { bid: 101, ask: 101.1, recv: 1550, exch: 1530 });
+      expect(tape.arrivalQuote('BTCUSDT', 1560, 1600)).toEqual({ ok: false, why: 'none_yet' });
+    });
+
+    it('25. only receipts handled by upTo count, and receipts without a venue time are skipped', () => {
+      const tape = lateTape(800);
+      // Not handled yet at upTo 1499: nothing to be late about.
+      expect(tape.arrivalQuote('BTCUSDT', 1100, 1499)).toEqual({ ok: false, why: 'none_yet' });
+      expect(tape.arrivalQuote('BTCUSDT', 1100, 1500)).toEqual({ ok: false, why: 'behind' });
+      // A newest receipt with no venue time says nothing: the late one before it still does.
+      tape.record('BTCUSDT', { bid: 101, ask: 101.1, recv: 1520, exch: null });
+      expect(tape.arrivalQuote('BTCUSDT', 1100, 1600)).toEqual({ ok: false, why: 'behind' });
+    });
+
+    it('26. an empty list, an unknown symbol, a list with no receipt with a venue time, and the early returns are unchanged', () => {
+      const tape = lateTape(800);
+      expect(tape.arrivalQuote('SOLUSDT', 1100, 1600)).toEqual({ ok: false, why: 'none_yet' });
+      tape.record('SOLUSDT', { bid: 20, ask: 20.1, recv: 1500, exch: null });
+      expect(tape.arrivalQuote('SOLUSDT', 1100, 1600)).toEqual({ ok: false, why: 'none_yet' });
+      // Upto before liveAt, not finite: none_yet as before, never behind.
+      expect(tape.arrivalQuote('BTCUSDT', 1100, 1000)).toEqual({ ok: false, why: 'none_yet' });
+      expect(tape.arrivalQuote('BTCUSDT', NaN, 1600)).toEqual({ ok: false, why: 'none_yet' });
+      // No venue time anywhere: no_exchange_time.
+      const none = new ReceiptTape();
+      none.record('BTCUSDT', { bid: 100, ask: 100.1, recv: 1500, exch: null });
+      expect(none.arrivalQuote('BTCUSDT', 1100, 1600)).toEqual({ ok: false, why: 'no_exchange_time' });
+      // History lost comes first.
+      const lost = new ReceiptTape({ keepMs: 1000 });
+      lost.record('ETHUSDT', r(900, 2000, 2001, 20));
+      lost.record('BTCUSDT', { bid: 100, ask: 100.1, recv: 1000, exch: 100 });
+      lost.record('ETHUSDT', r(2400, 2000, 2001, 20));
+      expect(lost.arrivalQuote('BTCUSDT', 1000, 2500)).toEqual({ ok: false, why: 'history_lost' });
+    });
+
+    it('27. lateness is measured beyond the usual lag: a feed that is always 300 ms behind the venue clock is not behind', () => {
+      const tape = new ReceiptTape();
+      for (let rcv = 1000; rcv <= 1500; rcv += 100) tape.record('BTCUSDT', { bid: 100, ask: 100.1, recv: rcv, exch: rcv - 300 });
+      // Usual lag 300, newest frame made at 1200 (placed at 1500), an order that arrived at 1501 has no frame yet.
+      expect(tape.usualLagMs()).toBe(300);
+      expect(tape.arrivalQuote('BTCUSDT', 1501, 1600)).toEqual({ ok: false, why: 'none_yet' });
+    });
+  });
+
+  describe('the usual lag', () => {
+    const MIN = LAG_BUCKET_MS;
+    /** A receipt of the given minute (receipt time) with the given lag (recv - exch). */
+    const at = (tape: ReceiptTape, symbol: string, minute: number, lag: number, offset = 1_000) =>
+      tape.record(symbol, { bid: 100, ask: 100.1, recv: minute * MIN + offset, exch: minute * MIN + offset - lag });
+
+    it('28. null with no receipt that has a venue time, the smallest lag of a single minute, however many receipts', () => {
+      expect(LAG_BUCKET_MS).toBe(60_000);
+      expect(LAG_BUCKETS_KEPT).toBe(15);
+      const tape = new ReceiptTape();
+      expect(tape.usualLagMs()).toBeNull();
+      tape.record('BTCUSDT', { bid: 100, ask: 100.1, recv: 1_000, exch: null });
+      expect(tape.usualLagMs()).toBeNull();
+      at(tape, 'BTCUSDT', 3, 50, 1_000);
+      expect(tape.usualLagMs()).toBe(50);
+      at(tape, 'BTCUSDT', 3, 30, 2_000);
+      expect(tape.usualLagMs()).toBe(30);
+      // A larger lag later in the minute does not raise the minimum.
+      at(tape, 'BTCUSDT', 3, 40, 3_000);
+      expect(tape.usualLagMs()).toBe(30);
+      // The last millisecond of the minute is still the minute, the next one is a new minute.
+      tape.record('BTCUSDT', { bid: 100, ask: 100.1, recv: 3 * MIN + MIN - 1, exch: 3 * MIN + MIN - 1 - 10 });
+      expect(tape.usualLagMs()).toBe(10);
+    });
+
+    it('28b. a receipt exactly on a minute boundary belongs to the minute it starts, the one before it to the minute before', () => {
+      const tape = new ReceiptTape();
+      tape.record('BTCUSDT', { bid: 100, ask: 100.1, recv: MIN - 1, exch: MIN - 1 - 50 });
+      tape.record('BTCUSDT', { bid: 100, ask: 100.1, recv: MIN, exch: MIN - 10 });
+      // Two minutes with the minima 50 and 10: the second smallest is 50 (in one minute it would be 10).
+      expect(tape.usualLagMs()).toBe(50);
+    });
+
+    it('29. with two minutes the second smallest of the minima, which is the larger of the two, and with three the middle one', () => {
+      const two = new ReceiptTape();
+      at(two, 'BTCUSDT', 1, 20);
+      at(two, 'BTCUSDT', 2, 90);
+      expect(two.usualLagMs()).toBe(90);
+
+      const three = new ReceiptTape();
+      at(three, 'BTCUSDT', 1, 90);
+      at(three, 'BTCUSDT', 2, 20);
+      at(three, 'BTCUSDT', 3, 60);
+      expect(three.usualLagMs()).toBe(60);
+      // Another symbol in an existing minute lowers that minute's minimum for everyone.
+      at(three, 'ETHUSDT', 1, 5);
+      expect(three.usualLagMs()).toBe(20);
+    });
+
+    it('30. one receipt with a venue time far ahead, in a minute of its own, does not move the usual lag (the reviewer probe P6)', () => {
+      const tape = new ReceiptTape();
+      for (let rcv = 1_000_000; rcv < 1_010_000; rcv += 100) tape.record('BTCUSDT', { bid: 100, ask: 100.1, recv: rcv + 120, exch: rcv });
+      expect(tape.usualLagMs()).toBe(120);
+      // Minute 17 of receipt time starts at 1,020,000. One frame of ETH with a venue time 5 s ahead.
+      tape.record('ETHUSDT', { bid: 50, ask: 50.1, recv: 1_030_150, exch: 1_035_150 });
+      for (let rcv = 1_030_000; rcv < 1_040_000; rcv += 100) tape.record('BTCUSDT', { bid: 100, ask: 100.1, recv: rcv + 120, exch: rcv });
+      // The second smallest of [120, -5000] is 120.
+      expect(tape.usualLagMs()).toBe(120);
+      // An order that reached the venue at 1_032_000 meets the frame the venue made at 1_031_900 (placed at 1_032_020 with the usual lag 120).
+      const answer = tape.arrivalQuote('BTCUSDT', 1_032_000, 1_040_200);
+      expect(answer).toEqual({ ok: true, quote: { bid: 100, ask: 100.1, t: 1_032_020, handledLateMs: 0 } });
+    });
+
+    it('30b. a receipt faster than the usual lag is placed at its own receipt time, never after it', () => {
+      const tape = new ReceiptTape({ keepMs: 120_000 });
+      // Minute 1: the fastest frame has a lag of 100. Minute 2: 110. The usual lag is the second smallest, 110.
+      tape.record('BTCUSDT', { bid: 100, ask: 100.1, recv: 60_000 + 1_100, exch: 60_000 + 1_000 });
+      tape.record('BTCUSDT', { bid: 101, ask: 101.1, recv: 120_000 + 1_110, exch: 120_000 + 1_000 });
+      expect(tape.usualLagMs()).toBe(110);
+      // The first frame's venue time moved by 110 would be 61,110, ten ms after it was received.
+      const fast = tape.arrivalQuote('BTCUSDT', 61_050, 200_000);
+      expect(fast).toEqual({ ok: true, quote: { bid: 100, ask: 100.1, t: 61_100, handledLateMs: 0 } });
+      // An order live just after that receipt does not meet it: the next frame is its arrival quote.
+      const after = tape.arrivalQuote('BTCUSDT', 61_101, 200_000);
+      expect(after).toEqual({ ok: true, quote: { bid: 101, ask: 101.1, t: 121_110, handledLateMs: 0 } });
+    });
+
+    it('31. a minute in which every frame came late does not raise the usual lag', () => {
+      const tape = new ReceiptTape();
+      at(tape, 'BTCUSDT', 1, 120);
+      at(tape, 'BTCUSDT', 2, 3_000);
+      expect(tape.usualLagMs()).toBe(3_000); // two minutes: the larger one, the cost of being robust to the low side
+      at(tape, 'BTCUSDT', 3, 110);
+      expect(tape.usualLagMs()).toBe(120);
+      at(tape, 'BTCUSDT', 4, 3_500);
+      expect(tape.usualLagMs()).toBe(120);
+    });
+
+    it('32. only the newest 15 minutes count: a minute 14 minutes older than the newest stays, one 15 minutes older goes', () => {
+      const tape = new ReceiptTape();
+      at(tape, 'BTCUSDT', 0, 5);
+      at(tape, 'BTCUSDT', 1, 6);
+      at(tape, 'BTCUSDT', 2, 100);
+      expect(tape.usualLagMs()).toBe(6);
+      // Minute 14: minutes 0 and 1 are 14 and 13 minutes older, both kept.
+      at(tape, 'BTCUSDT', 14, 100);
+      expect(tape.usualLagMs()).toBe(6);
+      // Minute 15: minute 0 is 15 minutes older and is dropped, the second smallest of [6, 100, 100, 100] is 100.
+      at(tape, 'BTCUSDT', 15, 100);
+      expect(tape.usualLagMs()).toBe(100);
+      // The dropped minute does not come back with a larger lag, and the newest minute is never dropped.
+      at(tape, 'BTCUSDT', 40, 70);
+      expect(tape.usualLagMs()).toBe(70);
+    });
+
+    it('33. a receipt whose minute is already older than the window leaves no trace in the usual lag', () => {
+      const tape = new ReceiptTape();
+      at(tape, 'BTCUSDT', 20, 100);
+      at(tape, 'BTCUSDT', 21, 100);
+      // ETH is recorded with a receipt time 20 minutes older than the newest: its minute is outside the window, so it is dropped on arrival.
+      at(tape, 'ETHUSDT', 1, 1);
+      expect(tape.usualLagMs()).toBe(100);
+    });
   });
 });

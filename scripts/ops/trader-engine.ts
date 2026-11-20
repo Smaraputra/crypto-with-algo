@@ -60,8 +60,10 @@ export interface TraderEnv {
 }
 
 /**
- * The slowest tick a limit order survives: its arrival is judged on the next tick's quote, which must
- * come within the broker's arrival gap after the order's latency, with a second to spare for a slow tick.
+ * The slowest tick a limit order survives when the tick rule judges its arrival (the fallback, for a
+ * coin whose receipts cannot, and the rule of the engine before version 7): the next tick's quote must
+ * come within the broker's arrival gap after the order's latency, with a second to spare for a slow
+ * tick. An order judged on a receipt (engine version 7) does not depend on the tick's cadence.
  */
 export function maxTraderTickMs(): number {
   return TRADER_BROKER_CONFIG.maxArrivalGapMs - TRADER_BROKER_CONFIG.ackLatencyMs - 1000;
@@ -452,7 +454,6 @@ export async function startWithLease(
 }
 
 const FUNDING_FETCH_TIMEOUT_MS = 15_000;
-/** A book with no change for this long is not stamped as current, whatever the other symbols do. */
 /** A tick that runs longer than this is logged as slow-tick: orders placed in it go out that much after it started. */
 export const SLOW_TICK_MS = 2_000;
 
@@ -493,6 +494,7 @@ export function receiptRecorder(args: {
 }): () => void {
   let lastFrames: number | null = null;
   const lastRecv = new Map<string, number>();
+  const lastExch = new Map<string, number | null>();
   return () => {
     const feed = args.feed();
     if (feed === null) return;
@@ -502,13 +504,17 @@ export function receiptRecorder(args: {
     for (const symbol of args.symbols) {
       const state = feed.quote(symbol.replace(/USDT$/, ''));
       if (state === null || !state.ok || state.recv === null || state.bid === null || state.ask === null) continue;
-      if (lastRecv.get(symbol) === state.recv) continue;
+      // Several frames of one coin can be handled in one millisecond (a backlog delivered at once):
+      // each has its own venue time, so a changed venue time is a new frame too.
+      if (lastRecv.get(symbol) === state.recv && lastExch.get(symbol) === state.exch) continue;
       lastRecv.set(symbol, state.recv);
+      lastExch.set(symbol, state.exch);
       args.tape.record(symbol, { bid: state.bid, ask: state.ask, recv: state.recv, exch: state.exch });
     }
   };
 }
 
+/** A book with no change for this long is not stamped as current, whatever the other symbols do. */
 export const QUIET_BOOK_MS = 10_000;
 const STATUS_EVERY_MS = 300_000;
 
@@ -852,7 +858,7 @@ export async function main(): Promise<number> {
             // One line when the engine did something, and a status line every five minutes.
             if (acted || now - lastStatusAt >= STATUS_EVERY_MS) {
               lastStatusAt = now;
-              log(acted ? 'tick' : 'status', { ...report, frames: feed.counters.frames, tookMs });
+              log(acted ? 'tick' : 'status', { ...report, frames: feed.counters.frames, tookMs, usualLagMs: receiptTape.usualLagMs() });
             }
             // Orders placed in a long tick go out that much after it started: say so every time.
             if (tookMs > SLOW_TICK_MS) {

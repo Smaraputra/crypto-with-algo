@@ -94,7 +94,8 @@ describe('receiptRecorder behind observingSocketFactory', () => {
     }
     // One receipt per depth frame, for the coin of that frame, at the time the frame was handled.
     expect(recorded).toEqual(depthLines.map((l) => ({ symbol: symbolOf(l.raw), recv: l.recv })));
-    expect(tape.size('BTCUSDT')).toBe(new Set(btcLines.map((l) => l.recv)).size);
+    // One receipt per frame the feed applied: a frame that changes neither the receipt time nor the venue time is not a new one.
+    expect(tape.size('BTCUSDT')).toBe(new Set(btcLines.map((l) => `${l.recv}:${JSON.parse(l.raw).data.E}`)).size);
     // The tape answers with the feed's book of that frame, placed at the venue's own time for it.
     const usual = tape.usualLagMs()!;
     expect(usual).toBeGreaterThan(0);
@@ -246,5 +247,64 @@ describe('receiptRecorder on a feed that is read by coin', () => {
     stale.recorder();
     expect(stale.tape.size('BTCUSDT')).toBe(0);
     expect(stale.tape.size('ETHUSDT')).toBe(1);
+  });
+
+  it('9. a book that changed its venue time within the same receipt millisecond is a new frame, one that changed neither is not', () => {
+    const states: Record<string, QuoteState | null> = { BTC: good(100, 1000), ETH: null };
+    const { counters, tape, recorder } = fake(states);
+    counters.frames = 1;
+    recorder();
+    expect(tape.size('BTCUSDT')).toBe(1);
+    // A second frame in the same millisecond with a later venue time.
+    states.BTC = { ...good(99, 1000), exch: 990 } as QuoteState;
+    counters.frames = 2;
+    recorder();
+    expect(tape.size('BTCUSDT')).toBe(2);
+    // A frame the feed counted that left the coin's book as it was (a frame of another coin).
+    counters.frames = 3;
+    recorder();
+    expect(tape.size('BTCUSDT')).toBe(2);
+    // A later receipt time with the same venue time is a new receipt, too.
+    states.BTC = { ...good(98, 1050), exch: 990 } as QuoteState;
+    counters.frames = 4;
+    recorder();
+    expect(tape.size('BTCUSDT')).toBe(3);
+  });
+});
+
+describe('a backlog of frames handled in one millisecond (the reviewer probe P9)', () => {
+  const frame = (E: number, bid: number) =>
+    JSON.stringify({ stream: 'btcusdt@depth5@100ms', data: { e: 'depthUpdate', E, T: E - 2, s: 'BTCUSDT', b: [[String(bid), '1']], a: [[String(bid + 0.1), '1']] } });
+
+  it('10. 100 frames of one coin handled together give 100 receipts, and an order live in the middle of them meets the frame of that moment', () => {
+    vi.setSystemTime(1_000_000);
+    const { feed, sockets, tape, recorded } = build();
+    sockets.last().open();
+    // On time: a frame every 100 ms, handled 120 ms after the venue made it.
+    for (let E = 900_000; E < 990_000; E += 100) {
+      vi.setSystemTime(E + 120);
+      sockets.last().message(frame(E, 100));
+    }
+    // A stall: the frames the venue made from 990,000 to 999,900 are handled together at 1,002,000, the bid falling 1 cent a frame.
+    vi.setSystemTime(1_002_000);
+    for (let E = 990_000, i = 0; E < 1_000_000; E += 100, i++) sockets.last().message(frame(E, 100 - i * 0.01));
+    expect(recorded.filter((r) => r.recv === 1_002_000)).toHaveLength(100);
+    expect(tape.usualLagMs()).toBe(120);
+    // An order that reached the venue at 995,120 (local clock) meets the frame the venue made at 995,000: the 51st of the backlog.
+    const answer = tape.arrivalQuote('BTCUSDT', 995_120, 1_002_500);
+    expect(answer.ok).toBe(true);
+    if (answer.ok) {
+      expect(answer.quote.bid).toBeCloseTo(99.5, 10);
+      expect(answer.quote.ask).toBeCloseTo(99.6, 10);
+      expect(answer.quote.t).toBe(995_120);
+      expect(answer.quote.handledLateMs).toBe(1_002_000 - 995_000 - 120);
+    }
+    // The feed's own book is the last frame of the backlog, as it was before the fix: the tape is what holds the moment.
+    expect(feed.quote('BTC')?.bid).toBeCloseTo(99.01, 10);
+    // The second frame of the backlog and the last one are both on the tape.
+    const first = tape.arrivalQuote('BTCUSDT', 990_121, 1_002_500);
+    const last = tape.arrivalQuote('BTCUSDT', 999_900 + 120, 1_002_500);
+    expect(first.ok && first.quote.bid).toBeCloseTo(99.99, 10);
+    expect(last.ok && last.quote.bid).toBeCloseTo(99.01, 10);
   });
 });
