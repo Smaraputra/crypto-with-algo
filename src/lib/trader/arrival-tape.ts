@@ -8,48 +8,61 @@ export interface Receipt {
   exch: number | null;
 }
 
-/** The quote an order met at its arrival. t is the receipt's recv. */
+/**
+ * The quote an order met at its arrival. t is the time the quote was true on the local clock: the
+ * venue's event time moved by the feed's usual lag, never the time the frame happened to be handled
+ * (a busy process handles frames seconds late). handledLateMs says how late this one was handled.
+ */
 export interface ArrivalQuote {
   bid: number;
   ask: number;
   t: number;
+  handledLateMs: number;
 }
 
 export interface ReceiptTapeConfig {
   /** Receipts older than this many ms before the newest receipt of any symbol are dropped. */
   keepMs: number;
-  /** A receipt whose lag (recv - exch) exceeds the smallest lag on the tape by more than this is not trusted. */
-  maxLagAboveMinMs: number;
   /** At most this many receipts are kept per symbol (the oldest are dropped first). */
   maxPerSymbol: number;
 }
 
 export const RECEIPT_TAPE_DEFAULTS: ReceiptTapeConfig = Object.freeze({
   keepMs: 30_000,
-  maxLagAboveMinMs: 100,
   maxPerSymbol: 2_000,
 });
 
-/** Why arrivalQuote gave no quote. */
-export const ARRIVAL_MISSES = ['none_yet', 'history_lost', 'lag'] as const;
+/**
+ * Why arrivalQuote gave no quote: no frame of the coin from the arrival time on has been handled
+ * yet, the receipts that could have held it were dropped, or no receipt has ever carried a venue
+ * time, so none can be placed in time.
+ */
+export const ARRIVAL_MISSES = ['none_yet', 'history_lost', 'no_exchange_time'] as const;
 export type ArrivalMiss = (typeof ARRIVAL_MISSES)[number];
 
 export type ArrivalAnswer = { ok: true; quote: ArrivalQuote } | { ok: false; why: ArrivalMiss };
 
+/**
+ * The feed's receipts of the last seconds, per symbol.
+ *
+ * A frame is handled some time after the venue made it: about 120 ms when the process is idle,
+ * seconds when it is busy (measured on the production feed: a median of 125 ms, and up to 18 s
+ * while the server was loaded). So a receipt is placed in time by the VENUE's event time, moved by
+ * the smallest lag (recv - exch) this tape has ever seen, which is the clock offset plus the fastest
+ * the feed gets. That smallest lag is kept for the life of the tape: a window of only late frames
+ * must not pass for the usual lag.
+ */
 export class ReceiptTape {
   private readonly config: ReceiptTapeConfig;
   private readonly tape = new Map<string, Receipt[]>();
   private readonly lostBefore = new Map<string, number>();
+  /** The smallest recv - exch of any receipt recorded, or null before the first one with a venue time. */
+  private baseLag: number | null = null;
 
   constructor(config?: Partial<ReceiptTapeConfig>) {
     if (config?.keepMs !== undefined) {
       if (typeof config.keepMs !== 'number' || !Number.isFinite(config.keepMs) || config.keepMs <= 0) {
         throw new RangeError('keepMs must be a finite number > 0');
-      }
-    }
-    if (config?.maxLagAboveMinMs !== undefined) {
-      if (typeof config.maxLagAboveMinMs !== 'number' || !Number.isFinite(config.maxLagAboveMinMs) || config.maxLagAboveMinMs <= 0) {
-        throw new RangeError('maxLagAboveMinMs must be a finite number > 0');
       }
     }
     if (config?.maxPerSymbol !== undefined) {
@@ -59,9 +72,14 @@ export class ReceiptTape {
     }
 
     this.config = {
-      ...RECEIPT_TAPE_DEFAULTS,
-      ...config,
+      keepMs: config?.keepMs ?? RECEIPT_TAPE_DEFAULTS.keepMs,
+      maxPerSymbol: config?.maxPerSymbol ?? RECEIPT_TAPE_DEFAULTS.maxPerSymbol,
     };
+  }
+
+  /** The smallest lag (recv - exch) of any receipt recorded so far, or null. */
+  usualLagMs(): number | null {
+    return this.baseLag;
   }
 
   /** Adds one receipt. Returns false, and keeps nothing, when the receipt is refused. */
@@ -112,6 +130,12 @@ export class ReceiptTape {
       recv: receipt.recv,
       exch: receipt.exch,
     });
+    if (receipt.exch !== null) {
+      const lag = receipt.recv - receipt.exch;
+      if (this.baseLag === null || lag < this.baseLag) {
+        this.baseLag = lag;
+      }
+    }
 
     let newest = -Infinity;
     for (const receipts of this.tape.values()) {
@@ -149,7 +173,12 @@ export class ReceiptTape {
     return true;
   }
 
-  /** The first receipt of the symbol with liveAt <= recv <= upTo, or why there is none. */
+  /**
+   * The quote an order of this symbol met when it reached the venue at liveAt (a time of the local
+   * clock): the first receipt whose venue time, moved by the usual lag, is at or after liveAt. It
+   * must have been handled by upTo. A frame handled after liveAt that the venue made BEFORE it is
+   * the book from before the arrival and is passed over, however late it was handled.
+   */
   arrivalQuote(symbol: string, liveAt: number, upTo: number): ArrivalAnswer {
     if (
       typeof liveAt !== 'number' ||
@@ -161,9 +190,15 @@ export class ReceiptTape {
       return { ok: false, why: 'none_yet' };
     }
 
+    // A dropped receipt was handled at or before the mark, so the venue made it before that too.
     const lost = this.lostBefore.get(symbol) ?? -Infinity;
     if (liveAt <= lost) {
       return { ok: false, why: 'history_lost' };
+    }
+
+    const base = this.baseLag;
+    if (base === null) {
+      return { ok: false, why: 'no_exchange_time' };
     }
 
     const list = this.tape.get(symbol);
@@ -171,30 +206,9 @@ export class ReceiptTape {
       return { ok: false, why: 'none_yet' };
     }
 
-    const target = list.find((r) => r.recv >= liveAt);
-    if (!target || target.recv > upTo) {
+    const target = list.find((r) => r.exch !== null && r.exch + base >= liveAt);
+    if (!target || target.exch === null || target.recv > upTo) {
       return { ok: false, why: 'none_yet' };
-    }
-
-    if (target.exch === null || typeof target.exch !== 'number' || !Number.isFinite(target.exch)) {
-      return { ok: false, why: 'lag' };
-    }
-
-    let minLag = Infinity;
-    for (const receipts of this.tape.values()) {
-      for (const r of receipts) {
-        if (r.exch !== null && typeof r.exch === 'number' && Number.isFinite(r.exch)) {
-          const lag = r.recv - r.exch;
-          if (lag < minLag) {
-            minLag = lag;
-          }
-        }
-      }
-    }
-
-    const targetLag = target.recv - target.exch;
-    if (targetLag > minLag + this.config.maxLagAboveMinMs) {
-      return { ok: false, why: 'lag' };
     }
 
     return {
@@ -202,7 +216,8 @@ export class ReceiptTape {
       quote: {
         bid: target.bid,
         ask: target.ask,
-        t: target.recv,
+        t: target.exch + base,
+        handledLateMs: target.recv - target.exch - base,
       },
     };
   }
