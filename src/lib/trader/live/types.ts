@@ -19,7 +19,13 @@ export const LIVE_VENUES = ['demo', 'live'] as const;
 export type LiveVenue = (typeof LIVE_VENUES)[number];
 
 /** The paper books the follower repeats. Each has a protective stop, which the leverage rule needs. */
-export const LIVE_BOOKS: readonly TraderBook[] = ['t80d', 'pc90d', 'mt90d', 'stfd'];
+/**
+ * Engine version 8 (owner 2026-11-21: "A third book with BOTH changes", "From the first paper bar"):
+ * t80x, t80d with a trailing stop and one entry per signal episode, is followed in place of t80d. The
+ * follower's venue stop stays at the entry stop as a backstop: when the paper book's trailed stop
+ * fires, the follower leaves at market on its next pass, because the paper position has closed.
+ */
+export const LIVE_BOOKS: readonly TraderBook[] = ['t80x', 'pc90d', 'mt90d', 'stfd'];
 
 /** Coins held on the venue at once. An entry on one more coin is skipped. */
 export const LIVE_MAX_COINS = 5;

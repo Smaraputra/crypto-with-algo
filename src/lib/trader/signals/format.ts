@@ -11,7 +11,7 @@ import { SIGNAL_RULES, isDirectionExit } from './types';
 import { formatSignalPrice } from './levels';
 import { pairLabel } from './plan';
 import type { SignalRecord } from './record';
-import { PROTECTIVE_STOP_REASON, TIME_STOP_REASON } from '@/lib/trader/rules';
+import { PROTECTIVE_STOP_REASON, TIME_STOP_REASON, TRAILING_STOP_REASON } from '@/lib/trader/rules';
 import { DIRECTION_EXIT_PREFIX } from '@/lib/trader/rules-flip';
 
 function pad2(n: number): string {
@@ -362,6 +362,9 @@ function exitReasonWords(raw: string | null | undefined, rule: Pick<SignalRule, 
   if (raw === PROTECTIVE_STOP_REASON) {
     return 'stop hit';
   }
+  if (raw === TRAILING_STOP_REASON) {
+    return 'trailing stop hit';
+  }
   const name = rule.exit !== null && !isDirectionExit(rule.exit) ? rule.exit.reading : 'reading';
   const fell = FELL_BACK_PATTERN.exec(raw);
   if (fell) {
@@ -500,6 +503,19 @@ export function formatLegendMessage(rules: readonly SignalRule[] = SIGNAL_RULES)
     }
     lines.push(
       `${listOf(dynamic.map((r) => r.tag))} in detail: a post-only limit entry at the bar's close or the touch, whichever is the better price, then market when the limit is rejected or has not filled in 15 minutes. The real stop is 2u from the fill (at least 0.5%, at most 25%) and closes at market.${exits}`
+    );
+    // Engine version 8: the stop that trails, and the first signal of an episode.
+    const trailing = dynamic.filter((r) => /real stop that trails/.test(r.description));
+    if (trailing.length > 0) {
+      lines.push(
+        `${listOf(trailing.map((r) => r.tag))} ${trailing.length === 1 ? 'trails its' : 'trail their'} stop: from 2u in favour it follows the best price 2u behind, only ever tightened.`
+      );
+    }
+  }
+  const firstOnly = rules.filter((r) => /Only the first signal of an episode is taken\./.test(r.description));
+  if (firstOnly.length > 0) {
+    lines.push(
+      `${listOf(firstOnly.map((r) => r.tag))} ${firstOnly.length === 1 ? 'takes' : 'take'} a signal only after the reading was back inside its 60th or 40th percentile (or across 0).`
     );
   }
   lines.push(
