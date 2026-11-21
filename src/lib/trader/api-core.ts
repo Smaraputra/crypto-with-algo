@@ -10,6 +10,7 @@ import {
   type PositionStatus,
   type TraderBook,
 } from './types';
+import { LIVE_VENUES, type LiveVenue } from './live/types';
 
 export const READ_COMMANDS = [
   'status',
@@ -27,6 +28,7 @@ export const READ_COMMANDS = [
   'demo',
   'signals',
   'pairs',
+  'live',
 ] as const;
 
 /**
@@ -35,8 +37,19 @@ export const READ_COMMANDS = [
  * needs a shell on the server (the CLI), so a holder of the API secret can stop the engine, the follower or the
  * notifier but cannot start them again. Over HTTP the names answer 404 like any unknown command.
  * demo-flatten is allowed over HTTP because it also halts the follower, and only the CLI clears a halt.
+ * live-unhalt is absent for the same reason, and live-flatten is allowed because it halts the venue first.
  */
-export const CONTROL_COMMAND_NAMES = ['pause', 'resume', 'kill', 'flatten', 'demo-halt', 'demo-flatten', 'signals-mute'] as const;
+export const CONTROL_COMMAND_NAMES = [
+  'pause',
+  'resume',
+  'kill',
+  'flatten',
+  'demo-halt',
+  'demo-flatten',
+  'signals-mute',
+  'live-halt',
+  'live-flatten',
+] as const;
 
 export type TraderHttpMethod = 'GET' | 'POST';
 
@@ -86,6 +99,9 @@ const ALLOWED_PARAMS: Record<string, ReadonlySet<string>> = {
   demo: new Set(['from', 'to', 'limit']),
   'demo-halt': new Set([]),
   'demo-flatten': new Set([]),
+  live: new Set(['venue', 'limit']),
+  'live-halt': new Set(['venue']),
+  'live-flatten': new Set(['venue']),
   signals: new Set(['limit']),
   'signals-mute': new Set([]),
   pairs: new Set(['signal', 'from', 'to']),
@@ -97,6 +113,7 @@ const REQUIRED_PARAMS: Record<string, readonly string[]> = {
   performance: ['book', 'from'],
   evaluate: ['symbol'],
   pairs: ['signal'],
+  'live-flatten': ['venue'],
 };
 
 const bookSchema = z
@@ -139,6 +156,12 @@ const limitSchema = z
     },
     { message: 'must be a whole number from 1 to 1000' }
   );
+
+const venueSchema = z
+  .string()
+  .refine((val) => (LIVE_VENUES as readonly string[]).includes(val), {
+    message: `must be one of ${LIVE_VENUES.join(', ')}`,
+  });
 
 const EVALUATE_SYMBOL_MESSAGE = `must be one of ${SIGNAL_SYMBOLS.join(', ')}`;
 
@@ -212,6 +235,17 @@ export function parseApiCommand(
   let parsedFromMs: number | undefined;
   let parsedToMs: number | undefined;
   let parsedSignal: PairSignal | undefined;
+  let parsedVenue: LiveVenue | undefined;
+
+  if (query.has('venue') && !repeatedKeys.has('venue')) {
+    const raw = query.get('venue')!;
+    const res = venueSchema.safeParse(raw);
+    if (!res.success) {
+      issues.push({ param: 'venue', message: res.error.issues[0]?.message ?? 'invalid' });
+    } else {
+      parsedVenue = raw as LiveVenue;
+    }
+  }
 
   if (query.has('signal') && !repeatedKeys.has('signal')) {
     const raw = query.get('signal')!;
@@ -400,6 +434,22 @@ export function parseApiCommand(
         ...(parsedFromMs !== undefined && { fromMs: parsedFromMs }),
         ...(parsedToMs !== undefined && { toMs: parsedToMs }),
         ...(parsedLimit !== undefined && { limit: parsedLimit }),
+      };
+    case 'live':
+      return {
+        name: 'live',
+        ...(parsedVenue && { venue: parsedVenue }),
+        ...(parsedLimit !== undefined && { limit: parsedLimit }),
+      };
+    case 'live-halt':
+      return {
+        name: 'live-halt',
+        ...(parsedVenue && { venue: parsedVenue }),
+      };
+    case 'live-flatten':
+      return {
+        name: 'live-flatten',
+        venue: parsedVenue!,
       };
     case 'signals':
       return {

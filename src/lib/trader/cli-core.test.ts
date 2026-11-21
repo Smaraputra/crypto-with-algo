@@ -334,6 +334,48 @@ describe('parseTraderArgs', () => {
       expect(() => parseTraderArgs(['signals-unmute', '--limit', '5'], fixedNow)).toThrow(RangeError);
       expect(() => parseTraderArgs(['signals-unmute', 'positional'], fixedNow)).toThrow(RangeError);
     });
+
+    it('3. the four live commands parse, with their venue rule', () => {
+      expect(parseTraderArgs(['live'], fixedNow)).toEqual<ParsedCli>({
+        command: { name: 'live' },
+        caller: DEFAULT_CLI_CALLER,
+      });
+      expect(parseTraderArgs(['live', '--venue', 'demo', '--limit', '5'], fixedNow)).toEqual<ParsedCli>({
+        command: { name: 'live', venue: 'demo', limit: 5 },
+        caller: DEFAULT_CLI_CALLER,
+      });
+      expect(parseTraderArgs(['live-halt'], fixedNow)).toEqual<ParsedCli>({
+        command: { name: 'live-halt' },
+        caller: DEFAULT_CLI_CALLER,
+      });
+      expect(parseTraderArgs(['live-halt', '--venue', 'live'], fixedNow)).toEqual<ParsedCli>({
+        command: { name: 'live-halt', venue: 'live' },
+        caller: DEFAULT_CLI_CALLER,
+      });
+      expect(parseTraderArgs(['live-flatten', '--venue', 'demo'], fixedNow)).toEqual<ParsedCli>({
+        command: { name: 'live-flatten', venue: 'demo' },
+        caller: DEFAULT_CLI_CALLER,
+      });
+      expect(parseTraderArgs(['live-unhalt', '--venue', 'live'], fixedNow)).toEqual<ParsedCli>({
+        command: { name: 'live-unhalt', venue: 'live' },
+        caller: DEFAULT_CLI_CALLER,
+      });
+
+      // live-flatten and live-unhalt without --venue throw RangeError
+      expect(() => parseTraderArgs(['live-flatten'], fixedNow)).toThrow(RangeError);
+      expect(() => parseTraderArgs(['live-unhalt'], fixedNow)).toThrow(RangeError);
+
+      // --venue paper on any of the four throws RangeError
+      expect(() => parseTraderArgs(['live', '--venue', 'paper'], fixedNow)).toThrow(RangeError);
+      expect(() => parseTraderArgs(['live-halt', '--venue', 'paper'], fixedNow)).toThrow(RangeError);
+      expect(() => parseTraderArgs(['live-flatten', '--venue', 'paper'], fixedNow)).toThrow(RangeError);
+      expect(() => parseTraderArgs(['live-unhalt', '--venue', 'paper'], fixedNow)).toThrow(RangeError);
+
+      // --caller live throws RangeError
+      expect(() => parseTraderArgs(['status', '--caller', 'live'], fixedNow)).toThrow(RangeError);
+      expect(() => parseTraderArgs(['live', '--caller', 'live'], fixedNow)).toThrow(RangeError);
+      expect(() => parseTraderArgs(['live-halt', '--caller', 'LIVE'], fixedNow)).toThrow(RangeError);
+    });
   });
 
   describe('date forms and caller', () => {
@@ -528,7 +570,7 @@ describe('parseTraderArgs', () => {
   describe('TRADER_USAGE', () => {
     it('lists every command with its flags, one line each', () => {
       const lines = TRADER_USAGE.trim().split('\n');
-      expect(lines).toHaveLength(25);
+      expect(lines).toHaveLength(29);
       for (const line of lines) {
         expect(line.startsWith('trader.ts ')).toBe(true);
       }

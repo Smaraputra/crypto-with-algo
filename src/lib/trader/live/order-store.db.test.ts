@@ -12,6 +12,7 @@ import {
   listOpenLiveOrders,
   recordLiveOrderResult,
   takeLiveOrder,
+  releaseLiveSend,
   assertLiveOrderIndexes,
   type LiveOrderResultPatch,
 } from './order-store';
@@ -674,5 +675,59 @@ describe('trader live order store db integration', () => {
     // At 7_000 the first claim (1_000) would be stale. The renewed one (5_500) is not: B cannot take the row.
     expect(await takeLiveOrder({ ...base, owner: 'follower-b', now: 7_000, claimStaleMs: 5_000 })).toBeNull();
     expect(await recordLiveOrderResult({ ...base, owner: 'follower-a', now: 7_100, patch: { status: 'filled', executedQty: 2.8, avgPrice: 97.9, triggeredOrderId: 3547379184 } })).toBe(true);
+  });
+
+  // ---- After the Opus review of the follower, 2026-11-21. ----
+
+  it('18. a send that never left the process is given back by its owner: the row is unsent again and can be claimed once more', async () => {
+    const row = order();
+    expect(await insertLiveOrder(row)).toBe(true);
+    const base = { venue: row.venue, clientId: row.clientId };
+    expect(await claimLiveSend({ ...base, owner: 'follower-1', now: 1_000, claimStaleMs: 5_000 })).not.toBeNull();
+
+    // Not by another instance.
+    expect(await releaseLiveSend({ ...base, owner: 'follower-2', now: 1_100, venueCode: null })).toBe(false);
+    expect(await getLiveOrder(row.venue, row.clientId)).toMatchObject({ sentAt: 1_000, attempts: 1 });
+
+    expect(await releaseLiveSend({ ...base, owner: 'follower-1', now: 1_200, venueCode: -1021 })).toBe(true);
+    expect(await getLiveOrder(row.venue, row.clientId)).toMatchObject({
+      status: 'pending',
+      sentAt: null,
+      attempts: 0,
+      reason: 'not_sent',
+      venueCode: -1021,
+      claimedBy: 'follower-1',
+      claimedAt: 1_200,
+    });
+    // Twice is once.
+    expect(await releaseLiveSend({ ...base, owner: 'follower-1', now: 1_300, venueCode: null })).toBe(false);
+
+    const again = await claimLiveSend({ ...base, owner: 'follower-1', now: 2_000, claimStaleMs: 5_000 });
+    expect(again).toMatchObject({ sentAt: 2_000, attempts: 1 });
+  });
+
+  it('19. a row that may be on the venue is never given back', async () => {
+    // A row with a venue order id.
+    const known = order();
+    expect(await insertLiveOrder(known)).toBe(true);
+    const a = { venue: known.venue, clientId: known.clientId, owner: 'follower-1' };
+    await claimLiveSend({ ...a, now: 1_000, claimStaleMs: 5_000 });
+    await TraderLiveOrder.updateOne({ clientId: known.clientId }, { $set: { venueOrderId: 3547374562 } });
+    expect(await releaseLiveSend({ ...a, now: 1_100, venueCode: null })).toBe(false);
+
+    // A row whose outcome is unknown, and a final one.
+    for (const patch of [{ status: 'unknown' }, { status: 'rejected', reason: 'venue_refused' }] as LiveOrderResultPatch[]) {
+      const row = order();
+      expect(await insertLiveOrder(row)).toBe(true);
+      const b = { venue: row.venue, clientId: row.clientId, owner: 'follower-1' };
+      await claimLiveSend({ ...b, now: 1_000, claimStaleMs: 5_000 });
+      expect(await recordLiveOrderResult({ ...b, now: 1_050, patch })).toBe(true);
+      expect(await releaseLiveSend({ ...b, now: 1_100, venueCode: null })).toBe(false);
+      expect((await getLiveOrder(row.venue, row.clientId))?.sentAt).toBe(1_000);
+    }
+    // A row that was never claimed.
+    const fresh = order();
+    expect(await insertLiveOrder(fresh)).toBe(true);
+    expect(await releaseLiveSend({ venue: fresh.venue, clientId: fresh.clientId, owner: 'follower-1', now: 1_100, venueCode: null })).toBe(false);
   });
 });
