@@ -15,3 +15,7 @@ export * from './ClosedPositionsTable';
 export * from './PositionsFilters';
 export * from './TraderPositionsScreen';
 export * from './TraderBookScreen';
+export * from './TraderDemoScreen';
+export * from './TraderSignalsScreen';
+export * from './TraderEngineScreen';
+export * from './TraderLiveScreen';
