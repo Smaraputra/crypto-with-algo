@@ -2,7 +2,14 @@ import { describe, expect, it } from 'vitest';
 import { viewParams } from '../../../scripts/research/pilot-p1';
 import { CONTROL_RULE, type RuleOpenPosition } from './rules';
 import {
+  MT90D_RULE,
   P1A_RULE,
+  PC90D_RULE,
+  T80D_RULE,
+  T80E_RULE,
+  T80T_RULE,
+  T80X_RULE,
+  T80_RULE,
   tailEntries,
   tailReasonText,
   type TailRuleConfig,
@@ -790,6 +797,398 @@ describe('trader rules: tail rule', () => {
       readingsUsed: 539,
       fromBarT: barT - 1080 * BAR,
       toBarT: barT - BAR,
+    });
+  });
+
+  describe('task 78: episode and trail books (t80t, t80e, t80x)', () => {
+    function makeBaseHistory1079(): Array<{ barT: number; value: number }> {
+      return Array.from({ length: 1079 }, (_, i) => ({
+        barT: barT - (1080 - i) * BAR,
+        value: -540 + i,
+      }));
+    }
+
+    it('1. the three new rules are T80D with one or two parts added, and nothing else differs', () => {
+      expect(T80D_RULE.managed?.trail).toBeUndefined();
+      expect(T80D_RULE.episode).toBeUndefined();
+
+      expect(T80T_RULE).toEqual({
+        ...T80D_RULE,
+        ruleId: 't80t-trend-tail-trail-perp-4h',
+        book: 't80t',
+        managed: {
+          ...T80D_RULE.managed!,
+          trail: { activateUnits: 2, distanceUnits: 2 },
+        },
+      });
+
+      expect(T80E_RULE).toEqual({
+        ...T80D_RULE,
+        ruleId: 't80e-trend-tail-episode-perp-4h',
+        book: 't80e',
+        episode: { rearmShift: 0.2 },
+      });
+
+      expect(T80X_RULE).toEqual({
+        ...T80D_RULE,
+        ruleId: 't80x-trend-tail-trail-episode-perp-4h',
+        book: 't80x',
+        managed: {
+          ...T80D_RULE.managed!,
+          trail: { activateUnits: 2, distanceUnits: 2 },
+        },
+        episode: { rearmShift: 0.2 },
+      });
+    });
+
+    it('2. an episode rule enters the first signal of an episode and skips the bars that follow it', () => {
+      // Short side (mirror of test 6)
+      const historyRearmed = [
+        ...makeBaseHistory1079(),
+        { barT: barT - BAR, value: -50 },
+      ];
+      const readings1: TailRuleReading[] = [
+        {
+          symbol: 'BTCUSDT',
+          barT,
+          reading: -400,
+          history: historyRearmed,
+        },
+      ];
+      const decision1 = tailEntries({
+        config: T80E_RULE,
+        barT,
+        now: barClose + 60_000,
+        readings: readings1,
+        open: [],
+        pendingEntrySymbols: [],
+      });
+
+      expect(decision1.intents).toHaveLength(1);
+      expect(decision1.intents[0].side).toBe('short');
+      expect(decision1.intents[0].reason.endsWith(', first signal of its episode')).toBe(true);
+      expect(decision1.skips).toHaveLength(0);
+      expect(decision1.detail).toHaveLength(1);
+      expect(decision1.detail[0].fresh).toEqual({
+        fresh: true,
+        why: 'rearmed',
+        decidedAtBarT: barT - BAR,
+      });
+
+      const historySignalBefore = [
+        ...makeBaseHistory1079(),
+        { barT: barT - BAR, value: -400 },
+      ];
+      const readings2: TailRuleReading[] = [
+        {
+          symbol: 'BTCUSDT',
+          barT,
+          reading: -400,
+          history: historySignalBefore,
+        },
+      ];
+      const decision2 = tailEntries({
+        config: T80E_RULE,
+        barT,
+        now: barClose + 60_000,
+        readings: readings2,
+        open: [],
+        pendingEntrySymbols: [],
+      });
+
+      expect(decision2.intents).toHaveLength(0);
+      expect(decision2.skips).toEqual([
+        { symbol: 'BTCUSDT', reason: 'not_fresh', score: -400 },
+      ]);
+      expect(decision2.detail).toHaveLength(1);
+      expect(decision2.detail[0].fresh).toEqual({
+        fresh: false,
+        why: 'still_on',
+        decidedAtBarT: barT - BAR,
+      });
+    });
+
+    it('3. the same readings give T80D an entry on BOTH bars', () => {
+      const historySignalBefore = [
+        ...makeBaseHistory1079(),
+        { barT: barT - BAR, value: -400 },
+      ];
+      const readings: TailRuleReading[] = [
+        {
+          symbol: 'BTCUSDT',
+          barT,
+          reading: -400,
+          history: historySignalBefore,
+        },
+      ];
+      const decision = tailEntries({
+        config: T80D_RULE,
+        barT,
+        now: barClose + 60_000,
+        readings,
+        open: [],
+        pendingEntrySymbols: [],
+      });
+
+      expect(decision.intents).toHaveLength(1);
+      expect(decision.intents[0].side).toBe('short');
+      expect(decision.intents[0].reason).not.toContain('episode');
+      expect(decision.skips).toHaveLength(0);
+      expect(decision.detail).toHaveLength(1);
+      expect('fresh' in decision.detail[0]).toBe(false);
+    });
+
+    it('4. a signal after bars that only drifted between the two lines is not fresh, and one after a bar back inside the re-arm line is', () => {
+      const base1076 = Array.from({ length: 1076 }, (_, i) => ({
+        barT: barT - (1080 - i) * BAR,
+        value: -540 + i,
+      }));
+
+      const historyDrifted = [
+        ...base1076,
+        { barT: barT - 4 * BAR, value: -400 },
+        { barT: barT - 3 * BAR, value: -200 },
+        { barT: barT - 2 * BAR, value: -200 },
+        { barT: barT - BAR, value: -200 },
+      ];
+
+      const decisionDrifted = tailEntries({
+        config: T80E_RULE,
+        barT,
+        now: barClose + 60_000,
+        readings: [{ symbol: 'BTCUSDT', barT, reading: -400, history: historyDrifted }],
+        open: [],
+        pendingEntrySymbols: [],
+      });
+
+      expect(decisionDrifted.intents).toHaveLength(0);
+      expect(decisionDrifted.skips).toEqual([
+        { symbol: 'BTCUSDT', reason: 'not_fresh', score: -400 },
+      ]);
+      expect(decisionDrifted.detail[0].fresh).toEqual({
+        fresh: false,
+        why: 'still_on',
+        decidedAtBarT: barT - 4 * BAR,
+      });
+
+      const historyRearmedBetween = [
+        ...base1076,
+        { barT: barT - 4 * BAR, value: -400 },
+        { barT: barT - 3 * BAR, value: -200 },
+        { barT: barT - 2 * BAR, value: -50 },
+        { barT: barT - BAR, value: -200 },
+      ];
+
+      const decisionRearmed = tailEntries({
+        config: T80E_RULE,
+        barT,
+        now: barClose + 60_000,
+        readings: [{ symbol: 'BTCUSDT', barT, reading: -400, history: historyRearmedBetween }],
+        open: [],
+        pendingEntrySymbols: [],
+      });
+
+      expect(decisionRearmed.intents).toHaveLength(1);
+      expect(decisionRearmed.skips).toHaveLength(0);
+      expect(decisionRearmed.detail[0].fresh).toEqual({
+        fresh: true,
+        why: 'rearmed',
+        decidedAtBarT: barT - 2 * BAR,
+      });
+    });
+
+    it('5. not_fresh is judged after the other skips, and only for a coin that signals', () => {
+      const historySignalBefore = [
+        ...makeBaseHistory1079(),
+        { barT: barT - BAR, value: -400 },
+      ];
+
+      const readings: TailRuleReading[] = [
+        { symbol: 'COIN_OPEN', barT, reading: -400, history: historySignalBefore },
+        { symbol: 'COIN_INSIDE', barT, reading: -200, history: historySignalBefore },
+      ];
+
+      const openPositions: RuleOpenPosition[] = [
+        {
+          positionId: 'pos-1',
+          symbol: 'COIN_OPEN',
+          side: 'short',
+          timeStopAt: barClose + 4 * BAR,
+          exitPending: false,
+        },
+      ];
+
+      const decision = tailEntries({
+        config: T80E_RULE,
+        barT,
+        now: barClose + 60_000,
+        readings,
+        open: openPositions,
+        pendingEntrySymbols: [],
+      });
+
+      expect(decision.intents).toHaveLength(0);
+      expect(decision.skips).toEqual([
+        { symbol: 'COIN_OPEN', reason: 'position_open', score: -400 },
+        { symbol: 'COIN_INSIDE', reason: 'inside_cutoffs', score: -200 },
+      ]);
+      expect('fresh' in decision.detail[0]).toBe(false);
+      expect('fresh' in decision.detail[1]).toBe(false);
+    });
+
+    it('6. a long episode is the mirror', () => {
+      const historyRearmed = [
+        ...makeBaseHistory1079(),
+        { barT: barT - BAR, value: 50 },
+      ];
+      const readings1: TailRuleReading[] = [
+        {
+          symbol: 'BTCUSDT',
+          barT,
+          reading: 400,
+          history: historyRearmed,
+        },
+      ];
+      const decision1 = tailEntries({
+        config: T80E_RULE,
+        barT,
+        now: barClose + 60_000,
+        readings: readings1,
+        open: [],
+        pendingEntrySymbols: [],
+      });
+
+      expect(decision1.intents).toHaveLength(1);
+      expect(decision1.intents[0].side).toBe('long');
+      expect(decision1.intents[0].reason.endsWith(', first signal of its episode')).toBe(true);
+      expect(decision1.skips).toHaveLength(0);
+      expect(decision1.detail[0].fresh).toEqual({
+        fresh: true,
+        why: 'rearmed',
+        decidedAtBarT: barT - BAR,
+      });
+
+      const historySignalBefore = [
+        ...makeBaseHistory1079(),
+        { barT: barT - BAR, value: 400 },
+      ];
+      const readings2: TailRuleReading[] = [
+        {
+          symbol: 'BTCUSDT',
+          barT,
+          reading: 400,
+          history: historySignalBefore,
+        },
+      ];
+      const decision2 = tailEntries({
+        config: T80E_RULE,
+        barT,
+        now: barClose + 60_000,
+        readings: readings2,
+        open: [],
+        pendingEntrySymbols: [],
+      });
+
+      expect(decision2.intents).toHaveLength(0);
+      expect(decision2.skips).toEqual([
+        { symbol: 'BTCUSDT', reason: 'not_fresh', score: 400 },
+      ]);
+      expect(decision2.detail[0].fresh).toEqual({
+        fresh: false,
+        why: 'still_on',
+        decidedAtBarT: barT - BAR,
+      });
+    });
+
+    it('7. a bad rearmShift is refused', () => {
+      const base = { ...T80E_RULE };
+      const readings: TailRuleReading[] = [];
+
+      expect(() =>
+        tailEntries({
+          config: { ...base, episode: { rearmShift: 0 } },
+          barT,
+          now: barClose + 60_000,
+          readings,
+          open: [],
+          pendingEntrySymbols: [],
+        })
+      ).toThrow(RangeError);
+
+      expect(() =>
+        tailEntries({
+          config: { ...base, episode: { rearmShift: -0.1 } },
+          barT,
+          now: barClose + 60_000,
+          readings,
+          open: [],
+          pendingEntrySymbols: [],
+        })
+      ).toThrow(RangeError);
+
+      expect(() =>
+        tailEntries({
+          config: { ...base, episode: { rearmShift: Number.NaN } },
+          barT,
+          now: barClose + 60_000,
+          readings,
+          open: [],
+          pendingEntrySymbols: [],
+        })
+      ).toThrow(RangeError);
+
+      expect(() =>
+        tailEntries({
+          config: { ...base, episode: { rearmShift: 0.3 } },
+          barT,
+          now: barClose + 60_000,
+          readings,
+          open: [],
+          pendingEntrySymbols: [],
+        })
+      ).toThrow(RangeError);
+
+      expect(() =>
+        tailEntries({
+          config: { ...base, episode: { rearmShift: 0.2 } },
+          barT,
+          now: barClose + 60_000,
+          readings,
+          open: [],
+          pendingEntrySymbols: [],
+        })
+      ).not.toThrow();
+    });
+
+    it('8. rules without episode are untouched', () => {
+      const history = [
+        ...makeBaseHistory1079(),
+        { barT: barT - BAR, value: 400 },
+      ];
+      const sharedReadings: TailRuleReading[] = [
+        { symbol: 'BTCUSDT', barT, reading: 400, history },
+        { symbol: 'ETHUSDT', barT, reading: -400, history },
+        { symbol: 'SOLUSDT', barT, reading: 0, history },
+      ];
+
+      const rules = [T80_RULE, T80D_RULE, P1A_RULE, PC90D_RULE, MT90D_RULE];
+      for (const rule of rules) {
+        const decision = tailEntries({
+          config: rule,
+          barT,
+          now: barClose + 60_000,
+          readings: sharedReadings,
+          open: [],
+          pendingEntrySymbols: [],
+        });
+
+        for (const d of decision.detail) {
+          expect('fresh' in d).toBe(false);
+        }
+        for (const s of decision.skips) {
+          expect(s.reason).not.toBe('not_fresh');
+        }
+      }
     });
   });
 });

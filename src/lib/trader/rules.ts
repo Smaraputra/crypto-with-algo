@@ -71,6 +71,8 @@ export const ENTRY_SKIP_REASONS = [
   'no_direction',
   'no_flip',
   'trend_disagrees',
+  // Engine version 8: an episode tail rule enters only the first signal of an episode.
+  'not_fresh',
 ] as const;
 export type EntrySkipReason = (typeof ENTRY_SKIP_REASONS)[number];
 
