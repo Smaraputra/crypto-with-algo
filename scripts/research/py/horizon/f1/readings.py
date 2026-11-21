@@ -90,6 +90,14 @@ R3.5 "gap = g(t) minus the mean of g(u) over the whole seconds u in [t - 300 s, 
      The clip is applied to the difference.
 R3.6 The spread feature is clipped to [0, SPREAD_CLIP]. The cost c_t of rule 6 is the same number unclipped, from the
      Lighter row at t.
+R3.7 The 14 Lighter features of a second are defined only when its Lighter row at tick t is present: the print
+     features need the decision instant, which is that row's st, and the other Lighter features use that row as the
+     state at t (R3.2). The 11 Binance features need the Binance state at t. The gap feature reads both venues by
+     their states with carry at every second, t included (R3.5). This matters only where a second is not usable,
+     that is under the Binance-only null of rule 5, whose three conditions are read with these definitions.
+R3.8 Window sums over ticks are taken by numpy over the window's own values, and sums over prints from running sums
+     in float64. A print feature is exactly 0 when the count of its prints is zero, never by a comparison of float
+     sums.
 
 RULE 4, TARGET AND FIT
 
