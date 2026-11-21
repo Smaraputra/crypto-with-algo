@@ -3,8 +3,11 @@
 import React, { useState } from 'react';
 import Link from 'next/link';
 import { usePathname } from 'next/navigation';
+import { useSession } from 'next-auth/react';
 import {
   PHONE_NAV_ITEMS,
+  ADMIN_PHONE_NAV_ITEMS,
+  JOURNAL_NAV_ITEM,
   MORE_SHEET_ITEMS,
   ADMIN_NAV_ITEMS,
   isNavActive,
@@ -14,12 +17,17 @@ import { cn } from '@/lib/utils';
 
 export function BottomNav() {
   const pathname = usePathname();
+  const { data: session } = useSession();
+  const isAdmin = session?.user?.isAdmin === true;
   const [moreOpen, setMoreOpen] = useState(false);
 
-  const hasPhoneMatch = PHONE_NAV_ITEMS.some((item) => isNavActive(pathname, item));
+  const items = isAdmin ? ADMIN_PHONE_NAV_ITEMS : PHONE_NAV_ITEMS;
+
+  const hasPhoneMatch = items.some((item) => isNavActive(pathname, item));
   const hasMoreMatch =
     !hasPhoneMatch &&
     (MORE_SHEET_ITEMS.some((item) => isNavActive(pathname, item)) ||
+      (isAdmin && isNavActive(pathname, JOURNAL_NAV_ITEM)) ||
       ADMIN_NAV_ITEMS.some((item) => isNavActive(pathname, item)));
   const isMoreActive = moreOpen || hasMoreMatch;
 
@@ -29,7 +37,7 @@ export function BottomNav() {
         aria-label="Main"
         className="fixed inset-x-0 bottom-0 z-40 grid h-[calc(72px+env(safe-area-inset-bottom,0px))] grid-cols-5 border-t border-line bg-background pb-[env(safe-area-inset-bottom,0px)] lg:hidden"
       >
-        {PHONE_NAV_ITEMS.map((item) => {
+        {items.map((item) => {
           const active = isNavActive(pathname, item);
           return (
             <Link

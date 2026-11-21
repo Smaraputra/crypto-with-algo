@@ -34,6 +34,7 @@ describe('AccountMenu', () => {
     fireEvent.pointerDown(trigger, { button: 0 });
     fireEvent.click(trigger);
 
+    expect(screen.queryByRole('menuitem', { name: 'Trader' })).not.toBeInTheDocument();
     expect(screen.queryByRole('menuitem', { name: 'Admin calibration' })).not.toBeInTheDocument();
     expect(screen.queryByRole('menuitem', { name: 'Admin paper desk' })).not.toBeInTheDocument();
   });
@@ -47,9 +48,12 @@ describe('AccountMenu', () => {
     fireEvent.pointerDown(trigger, { button: 0 });
     fireEvent.click(trigger);
 
+    const trader = screen.getByRole('menuitem', { name: 'Trader' });
     const adminCalib = screen.getByRole('menuitem', { name: 'Admin calibration' });
     const adminDesk = screen.getByRole('menuitem', { name: 'Admin paper desk' });
 
+    expect(trader).toBeInTheDocument();
+    expect(trader).toHaveAttribute('href', '/trader');
     expect(adminCalib).toBeInTheDocument();
     expect(adminCalib).toHaveAttribute('href', '/admin/calibration');
     expect(adminDesk).toBeInTheDocument();

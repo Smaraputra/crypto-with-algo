@@ -29,6 +29,22 @@ export const PHONE_NAV_ITEMS: NavItem[] = [
   { label: 'Journal', href: '/journal', matchPaths: ['/journal', '/research', '/notes'] },
 ];
 
+export const TRADER_NAV_ITEM: NavItem = {
+  label: 'Trader',
+  href: '/trader',
+  matchPaths: ['/trader'],
+};
+
+export const JOURNAL_NAV_ITEM: NavItem =
+  PHONE_NAV_ITEMS.find((i) => i.label === 'Journal')!;
+
+export const ADMIN_PHONE_NAV_ITEMS: NavItem[] = [
+  PHONE_NAV_ITEMS.find((i) => i.label === 'Market')!,
+  PHONE_NAV_ITEMS.find((i) => i.label === 'Lab')!,
+  TRADER_NAV_ITEM,
+  PHONE_NAV_ITEMS.find((i) => i.label === 'Portfolio')!,
+];
+
 export const MORE_SHEET_ITEMS: NavItem[] = [
   { label: 'Alerts', href: '/alerts' },
   { label: 'Cost Check', href: '/cost-check' },
@@ -38,6 +54,7 @@ export const MORE_SHEET_ITEMS: NavItem[] = [
 ];
 
 export const ADMIN_NAV_ITEMS: NavItem[] = [
+  TRADER_NAV_ITEM,
   { label: 'Admin calibration', href: '/admin/calibration' },
   { label: 'Admin paper desk', href: '/admin/paper-desk' },
 ];

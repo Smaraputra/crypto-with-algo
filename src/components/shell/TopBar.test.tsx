@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { TopBar } from './TopBar';
 
 const mockUsePathname = vi.fn();
+const mockUseSession = vi.fn();
 
 vi.mock('next/navigation', () => ({
   usePathname: () => mockUsePathname(),
@@ -10,7 +11,7 @@ vi.mock('next/navigation', () => ({
 }));
 
 vi.mock('next-auth/react', () => ({
-  useSession: () => ({ data: { user: { email: 'user@example.com', isAdmin: false } } }),
+  useSession: () => mockUseSession(),
   signOut: vi.fn(),
 }));
 
@@ -36,6 +37,9 @@ describe('TopBar', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mockUsePathname.mockReturnValue('/dashboard');
+    mockUseSession.mockReturnValue({
+      data: { user: { email: 'user@example.com', isAdmin: false } },
+    });
   });
 
   it('renders the six links with the right hrefs plus Tools, Search and Account buttons', () => {
@@ -67,6 +71,22 @@ describe('TopBar', () => {
     expect(screen.getByRole('button', { name: /tools/i })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /search coins/i })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /account/i })).toBeInTheDocument();
+  });
+
+  it('with isAdmin: false there is no link named Trader; with isAdmin: true a link Trader has href="/trader"', () => {
+    mockUseSession.mockReturnValue({
+      data: { user: { email: 'user@example.com', isAdmin: false } },
+    });
+    const { rerender } = render(<TopBar />);
+    expect(screen.queryByRole('link', { name: 'Trader' })).not.toBeInTheDocument();
+
+    mockUseSession.mockReturnValue({
+      data: { user: { email: 'admin@example.com', isAdmin: true } },
+    });
+    rerender(<TopBar />);
+    const traderLink = screen.getByRole('link', { name: 'Trader' });
+    expect(traderLink).toBeInTheDocument();
+    expect(traderLink).toHaveAttribute('href', '/trader');
   });
 
   it('sets aria-current on the active link according to usePathname', () => {
