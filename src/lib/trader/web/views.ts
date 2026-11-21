@@ -47,7 +47,7 @@ import {
   type WithheldReason,
 } from './visibility';
 
-export const TRADER_VIEWS = ['overview', 'positions', 'book', 'demo', 'signals', 'engine', 'live', 'explain'] as const;
+export const TRADER_VIEWS = ['overview', 'positions', 'book', 'demo', 'signals', 'engine', 'live', 'explain', 'trail'] as const;
 export type TraderView = (typeof TRADER_VIEWS)[number];
 
 export function isTraderView(name: string): name is TraderView {
@@ -321,7 +321,8 @@ export interface BookRow {
   long: number;
   short: number;
   result: BookResult;
-  beatBtc: { above: number; counted: number } | null;
+  /** `above` is null while the book's results are withheld: how many trades beat BTC is a result too. */
+  beatBtc: { above: number | null; counted: number } | null;
   pairs: { signal: PairSignal; closed: number; min: number } | null;
 }
 
@@ -452,7 +453,10 @@ export async function buildOverview(deps: ViewDeps, params: URLSearchParams): Pr
       long: all.filter((p) => p.side === 'long').length,
       short: all.filter((p) => p.side === 'short').length,
       result: resultOf(book, access, bookClosed),
-      beatBtc: book === 'p1a' || book === 'manual' || !btcBook ? null : { above: btcBook.above, counted: btcBook.counted },
+      beatBtc:
+        book === 'p1a' || book === 'manual' || !btcBook
+          ? null
+          : { above: access === 'full' ? btcBook.above : null, counted: btcBook.counted },
       pairs: signal ? { signal, closed: pair?.closedPairs ?? 0, min: PAIR_MIN_N } : null,
     };
   });
@@ -533,6 +537,66 @@ export async function buildExplain(deps: ViewDeps, params: URLSearchParams) {
   const ctx = await accessContext(deps, sel);
   const result = await read<ExplainResult | null>(deps, { name: 'explain', orderId });
   return { nowMs, explain: result ? projectExplain(result, ctx.detailAccess) : null };
+}
+
+// ----- Trail of one position -----
+
+export interface TrailOrder {
+  order: ReturnType<typeof projectOrder>;
+  fills: ReturnType<typeof projectExplain>['fills'];
+  audit: TraderAuditRecord[];
+}
+
+export interface TrailData {
+  nowMs: number;
+  book: TraderBook;
+  ruleTag: string;
+  /** The position as the positions page shows it: judged on its own engine version. Null when not found. */
+  position: ReturnType<typeof projectPosition> | null;
+  access: BookAccess;
+  withheld: WithheldReason | null;
+  /** Every order of the position, oldest first, each with its fills and audit rows (a twin's detail stays entry-only). */
+  orders: TrailOrder[];
+  truncated: boolean;
+}
+
+/** The trail of one position: the position and the trail of each of its orders, read only. */
+export async function buildTrail(deps: ViewDeps, params: URLSearchParams): Promise<TrailData> {
+  const book = parseBook(params.get('book'));
+  if (!book) throw new ViewParamError('book is required');
+  const positionId = params.get('positionId');
+  if (!positionId) throw new ViewParamError('positionId is required');
+  if (!/^[A-Za-z0-9-]{1,64}$/.test(positionId)) throw new ViewParamError('positionId is malformed');
+  const nowMs = deps.now();
+  const sel = await selectVersion(deps, ENGINE_VERSION, nowMs);
+  const ctx = await accessContext(deps, sel);
+
+  const openRead = await readPositions(deps, { book, status: 'open' });
+  const closedRead = await readPositions(deps, { book, status: 'closed' });
+  const found = [...openRead.rows, ...closedRead.rows].find((p) => p.positionId === positionId) ?? null;
+  const access: BookAccess = found ? ctx.rowAccess(book, found.engineVersion) : 'entry-only';
+
+  const bookOrders = await read<TraderOrderRecord[]>(deps, { name: 'orders', book, limit: ROW_CAP });
+  const orders = bookOrders.filter((o) => o.positionId === positionId).sort((a, b) => a.createdAt - b.createdAt);
+  const trail: TrailOrder[] = [];
+  for (const o of orders) {
+    const result = await read<ExplainResult | null>(deps, { name: 'explain', orderId: o.orderId });
+    if (!result) continue;
+    const projected = projectExplain(result, ctx.detailAccess);
+    trail.push({ order: projected.order, fills: projected.fills, audit: projected.audit });
+  }
+
+  return {
+    nowMs,
+    book,
+    ruleTag: RULE_TAGS[book],
+    position: found ? projectPosition(found, access) : null,
+    access,
+    withheld: access === 'entry-only' ? withheldReason(book) : null,
+    orders: trail,
+    // The orders read holds the book's newest orders only: an old position's orders may be beyond it.
+    truncated: openRead.truncated || closedRead.truncated || bookOrders.length >= ROW_CAP,
+  };
 }
 
 // ----- Book -----
@@ -769,5 +833,7 @@ export async function buildView(view: TraderView, params: URLSearchParams, deps:
       return buildLive(deps);
     case 'explain':
       return buildExplain(deps, params);
+    case 'trail':
+      return buildTrail(deps, params);
   }
 }

@@ -19,3 +19,5 @@ export * from './TraderDemoScreen';
 export * from './TraderSignalsScreen';
 export * from './TraderEngineScreen';
 export * from './TraderLiveScreen';
+export * from './TrailLink';
+export * from './TraderTrailScreen';

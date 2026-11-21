@@ -87,6 +87,18 @@ const mockBooks: BookRow[] = [
 ];
 
 describe('BooksTable', () => {
+  it('a withheld static twin shows its beat-BTC count as withheld, never a number of trades that beat BTC', () => {
+    const twin: BookRow = {
+      book: 'pc90', ruleTag: 'PC90', access: 'entry-only', entries: 5, open: 0, closed: 5, long: 0, short: 5,
+      result: { basis: 'withheld', value: null, n: 5, withheld: 'pairs' },
+      beatBtc: { above: null, counted: 5 },
+      pairs: { signal: 'pc90', closed: 4, min: 100 },
+    };
+    const { container } = render(<BooksTable books={[twin]} />);
+    expect(container.textContent).not.toMatch(/of 5/);
+    expect(screen.getAllByText('withheld, 4 of 100 pairs').length).toBeGreaterThan(1);
+  });
+
   it('renders net-usdt with +7.82 USDT and "net, 5 closed"', () => {
     render(<BooksTable books={mockBooks} />);
     const withinTable = within(screen.getByRole('table'));

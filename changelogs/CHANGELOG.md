@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added: an order trail per position on `/trader`, and the twins' beat-BTC count withheld
+- **Why:** owner 2026-11-22, "do it" and "do the recommended".
+- **Order trail:** every coin in the position lists links to `/trader/positions/[positionId]?book=`. The page shows the position, judged on its own engine version, and each of its orders with fills and events. Order detail of a static twin stays entry-only, because an exit carries the closing engine's version. New read-only view `trail`.
+- **Beat BTC:** while a static twin's results are withheld, how many of its trades beat BTC is withheld too. The overview and the book page show the withheld text, and the count of trades stays.
+- **Opus review:** no leak or auth hole. Fixed: a test for the trail's detail rule across versions (a mutant swapping it now fails), the trail's read-limit note checking the filtered list, and a database test that the book page never sends the count.
+
 ### Added: engine version 8 of the paper trader, three T80 books that change t80d's exits, its entries, or both (a forward record that validates nothing)
 - **Why:** T80-DYN (`t80d`) lost on 2026-11-21: 9 closed trades, a mean of -1.62% at 1x before costs, 8 stopped. Its 13 trades showed two faults. Profit was given back (BTC reached 4 units in favour and was stopped at -1.95%, ETH reached 2 units and was stopped at -2.64%), because the information exit reads a slow 4h reading at 4h closes only. And coins were entered again right after a stop-out, because `tailSignal` is a level check, not a fresh crossing. Opinions from Codex and agy on a neutral brief (`.superpowers/sdd/pilot-p1/briefs/76-t80d-exit-opinion.md`) agreed: do not trade the fixed targets, trail the stop from 2 units in favour, take only the first signal of an episode. Plan and the owner's decisions: `~/.claude/plans/2026-11-21-engine-v8-t80-twins.md`. Ledger unchanged, no history was read.
 - **`t80t` (T80-TRAIL):** `t80d` with a trailing stop. Once the best exit-side price (the ask of a short, the bid of a long) is 2 units in favour, the stop follows it 2 units behind, on the tick, and is only ever tightened. It is stored on the position (`exitPlan.stopPrice` and `exitPlan.trail: { unit, best }`), fired at market like the entry stop, with the exit reason `trailing stop`, and the moment it first moves is one audit row `stop_trail_started`. Pure function `src/lib/trader/trail.ts`.

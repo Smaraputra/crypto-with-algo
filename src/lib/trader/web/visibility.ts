@@ -259,10 +259,13 @@ export function projectExplain(result: ExplainResult, accessOf: (book: TraderBoo
   };
 }
 
-/** The beat-BTC counts of a book. An entry-only book keeps counts only: its per-trade rows and means are its returns. */
+/**
+ * The beat-BTC record of a book. An entry-only book keeps its counts of trades only: the per-trade rows, the
+ * means and how many trades beat BTC are results, withheld like the others (owner 2026-11-22).
+ */
 export function projectBtcBook<
   T extends { book: TraderBook; closed: number; counted: number; above: number; long: number; short: number },
->(row: T, access: BookAccess): T | Pick<T, 'book' | 'closed' | 'counted' | 'above' | 'long' | 'short'> {
+>(row: T, access: BookAccess): T | Pick<T, 'book' | 'closed' | 'counted' | 'long' | 'short'> {
   if (access === 'full') return row;
-  return { book: row.book, closed: row.closed, counted: row.counted, above: row.above, long: row.long, short: row.short };
+  return { book: row.book, closed: row.closed, counted: row.counted, long: row.long, short: row.short };
 }

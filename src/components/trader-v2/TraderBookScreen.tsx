@@ -18,6 +18,7 @@ import {
   formatUtcDateTime,
 } from './format';
 import { bookTag, coinOf } from './labels';
+import { Withheld } from './Withheld';
 import { PairRail } from './PairRail';
 import { TraderNav } from './TraderNav';
 import { UpdatedAt } from './UpdatedAt';
@@ -227,9 +228,16 @@ export function TraderBookScreen({ initialData }: TraderBookScreenProps) {
             <span className="text-muted-foreground text-[14px]">n/a</span>
           ) : (
             <div className="space-y-3">
-              <div className="text-[16px] font-semibold tabular-nums text-foreground">
-                {data.btc.above} of {data.btc.counted} beat BTC
-              </div>
+              {'above' in data.btc ? (
+                <div className="text-[16px] font-semibold tabular-nums text-foreground">
+                  {data.btc.above} of {data.btc.counted} beat BTC
+                </div>
+              ) : (
+                <div className="text-[14px]">
+                  {data.btc.counted} closed trades counted.{' '}
+                  <Withheld reason={data.withheld} pairs={data.pair ? { closed: data.pair.closedPairs, min: data.pair.min } : null} />
+                </div>
+              )}
               {btcFull && typeof btcFull.meanAdjustedPct === 'number' ? (
                 <dl className="grid grid-cols-2 gap-4 text-[14px]">
                   <div>

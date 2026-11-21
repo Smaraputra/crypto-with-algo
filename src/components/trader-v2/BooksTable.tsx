@@ -121,7 +121,9 @@ export function BooksTable({ books, className }: BooksTableProps) {
           <tbody className="divide-y divide-line text-[14px]">
             {books.map((row) => {
               let beatBtcNode: React.ReactNode = <span className="text-muted-foreground">n/a</span>;
-              if (row.beatBtc !== null && row.beatBtc.counted > 0) {
+              if (row.beatBtc !== null && row.beatBtc.above === null) {
+                beatBtcNode = <Withheld reason={row.result.withheld ?? 'pairs'} pairs={row.pairs} />;
+              } else if (row.beatBtc !== null && row.beatBtc.counted > 0) {
                 beatBtcNode = (
                   <div className="flex flex-col items-end">
                     <span className="font-sans tabular-nums text-foreground font-medium">
@@ -189,7 +191,9 @@ export function BooksTable({ books, className }: BooksTableProps) {
       <div className="md:hidden space-y-3">
         {books.map((row) => {
           let beatBtcNode: React.ReactNode = <span className="text-muted-foreground">n/a</span>;
-          if (row.beatBtc !== null && row.beatBtc.counted > 0) {
+          if (row.beatBtc !== null && row.beatBtc.above === null) {
+            beatBtcNode = <Withheld reason={row.result.withheld ?? 'pairs'} pairs={row.pairs} />;
+          } else if (row.beatBtc !== null && row.beatBtc.counted > 0) {
             beatBtcNode = (
               <div>
                 <span className="font-sans tabular-nums text-foreground font-medium">

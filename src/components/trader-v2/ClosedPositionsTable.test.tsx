@@ -98,4 +98,17 @@ describe('ClosedPositionsTable', () => {
     // Must contain NO "USDT" text
     expect(container.textContent).not.toContain('USDT');
   });
+
+  it('each coin links to the order trail of its position', () => {
+    const one = [
+      {
+        access: 'full',
+        position: { positionId: 'pos-9', book: 'control', engineVersion: 8, symbol: 'ETHUSDT', side: 'short', entryPrice: 1650, entryT: 1, status: 'closed', exitT: 2, exitReason: null, exitPrice: 1600, realisedPnl: 3 },
+      },
+    ] as unknown as PositionsData['closed'];
+    render(<ClosedPositionsTable rows={one} caption="Closed" />);
+    const links = screen.getAllByRole('link', { name: 'Order trail of the CONTROL ETH position' });
+    expect(links.length).toBeGreaterThan(0);
+    for (const link of links) expect(link.getAttribute('href')).toBe('/trader/positions/pos-9?book=control');
+  });
 });
