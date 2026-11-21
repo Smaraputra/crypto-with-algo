@@ -202,6 +202,31 @@ def test_a_second_start_resumes_without_reading_the_days_again(world, monkeypatc
     assert "kept" in stages and "assemble" in stages
 
 
+def test_each_btc_range_subset_gets_its_own_days(world, monkeypatch):
+    # the thin tape has no model day, so both masks are empty and equal: tell them apart by identity
+    above, below = np.zeros(0, dtype=bool), np.zeros(0, dtype=bool)
+    real_select, real_summary = runner.report.select_days, runner.report.summary
+
+    def select(table, mask):
+        if mask is above:
+            return "above"
+        if mask is below:
+            return "below"
+        return real_select(table, mask)
+
+    def summary(table):
+        return {"days_of": table} if isinstance(table, str) else real_summary(table)
+
+    monkeypatch.setattr(runner, "btc_range_subsets", lambda notes, md: (above, below, 7.0))
+    monkeypatch.setattr(runner.report, "select_days", select)
+    monkeypatch.setattr(runner.report, "summary", summary)
+    res, _ = runner.execute(world["tape"], world["expect"], [], world["work"], draws=1, span=SPAN, judged=JUDGED)
+    for tid in lock.TRIAL_IDS:
+        assert res["subsets"][tid]["btc_range_above"] == {"days_of": "above"}
+        assert res["subsets"][tid]["btc_range_below"] == {"days_of": "below"}
+    assert res["btc_range_median"] == 7.0
+
+
 def test_the_row_count_check_stops_the_run_before_the_marker(world, tmp_path):
     tape = tmp_path / "tape"  # one day only, so that the ingest is short
     expect = build_tape(tape, SPAN[:1])
