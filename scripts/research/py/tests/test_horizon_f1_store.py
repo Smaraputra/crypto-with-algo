@@ -286,6 +286,13 @@ def test_trade_grids_reads_each_lighter_day_once(world):
     assert all(n == 3 * WINDOW for n in log.files.values())
     last = list(store.trade_grids(world["tape"], world["expect"], data.ReadLog(), days=[lock.HARD_LAST_DATE]))
     assert len(last) == 1 and len(last[0][1]["BTC"]) == N and not last[0][1]["BTC"].claimed.any()
+    # the day before HARD_LAST_DATE still gets the last day's rows joined; only the last day stands alone
+    before_last = lock.HARD_LAST_DATE - dt.timedelta(days=1)
+    tail_days = list(
+        store.trade_grids(world["tape"], world["expect"], data.ReadLog(), days=[before_last, lock.HARD_LAST_DATE])
+    )
+    assert [d for d, _ in tail_days] == [before_last, lock.HARD_LAST_DATE]
+    assert [len(g["SOL"]) for _, g in tail_days] == [2 * N, N]
     for bad in (
         [D0, D2],
         [D0 - dt.timedelta(days=1)],
