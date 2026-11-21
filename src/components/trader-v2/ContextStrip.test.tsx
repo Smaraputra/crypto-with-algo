@@ -87,4 +87,11 @@ describe('ContextStrip', () => {
       )
     ).toBeInTheDocument();
   });
+
+  it('names the version the closed count covers', () => {
+    const { rerender } = render(<ContextStrip market={MOCK_MARKET} directions={ALL_SHORT_DIRECTIONS} version={7} />);
+    expect(screen.getByText('Closed in v7')).toBeInTheDocument();
+    rerender(<ContextStrip market={MOCK_MARKET} directions={ALL_SHORT_DIRECTIONS} version="all" />);
+    expect(screen.getByText('Closed in all versions')).toBeInTheDocument();
+  });
 });

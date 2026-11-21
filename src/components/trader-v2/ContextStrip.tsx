@@ -7,10 +7,12 @@ import { directionClass, formatPct } from './format';
 export interface ContextStripProps {
   market: MarketContext | null;
   directions: OverviewData['directions'];
+  /** The engine version the closed count covers: a number, or 'all'. */
+  version?: number | 'all';
   className?: string;
 }
 
-export function ContextStrip({ market, directions, className }: ContextStripProps) {
+export function ContextStrip({ market, directions, version, className }: ContextStripProps) {
   const btc24hText = market !== null ? formatPct(market.btc24hPct, { signed: true }) : 'n/a';
   const btc7dText = market !== null ? formatPct(market.btc7dPct, { signed: true }) : 'n/a';
   const btc24hColor = directionClass(market !== null ? market.btc24hPct : null);
@@ -55,7 +57,7 @@ export function ContextStrip({ market, directions, className }: ContextStripProp
         </div>
 
         <div className="flex flex-col gap-1">
-          <span className="text-[13px] text-muted-foreground">Closed in this version</span>
+          <span className="text-[13px] text-muted-foreground">{version === 'all' ? 'Closed in all versions' : version === undefined ? 'Closed in this version' : `Closed in v${version}`}</span>
           <span className="text-[20px] font-semibold tabular-nums text-foreground">
             {directions.closed.long} long, {directions.closed.short} short
           </span>

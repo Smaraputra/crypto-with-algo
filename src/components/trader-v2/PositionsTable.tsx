@@ -3,6 +3,11 @@ import { StateNotice } from '@/components/kit';
 import { cn } from '@/lib/utils';
 import type { OpenPositionRow } from '@/lib/trader/web/views';
 import { directionClass, formatDuration, formatPct, formatPrice, formatUsdt } from './format';
+
+/** Time to the time stop. A time stop already reached reads "due" (the engine closes it at its next tick), never a negative or "under 1m". */
+export function timeLeft(timeStopAt: number, nowMs: number): string {
+  return timeStopAt <= nowMs ? 'due' : formatDuration(timeStopAt - nowMs);
+}
 import { bookTag, coinOf } from './labels';
 import { Withheld } from './Withheld';
 
@@ -147,7 +152,7 @@ export function PositionsTable({ rows, nowMs, caption, className }: PositionsTab
                   </td>
                   <td className="py-3.5 px-4 text-right font-sans tabular-nums text-foreground">
                     {hasTimeStop ? (
-                      formatDuration(timeStopAt - nowMs)
+                      timeLeft(timeStopAt, nowMs)
                     ) : (
                       <span className="text-muted-foreground">n/a</span>
                     )}
@@ -226,7 +231,7 @@ export function PositionsTable({ rows, nowMs, caption, className }: PositionsTab
                   <dt className="text-muted-foreground text-[12px]">Time left</dt>
                   <dd className="font-sans tabular-nums text-foreground">
                     {hasTimeStop ? (
-                      formatDuration(timeStopAt - nowMs)
+                      timeLeft(timeStopAt, nowMs)
                     ) : (
                       <span className="text-muted-foreground">n/a</span>
                     )}

@@ -160,3 +160,12 @@ describe('PositionsTable', () => {
     expect(cards).toHaveLength(3);
   });
 });
+
+describe('timeLeft', () => {
+  it('reads the time to the time stop, and "due" once it is reached or passed', async () => {
+    const { timeLeft } = await import('./PositionsTable');
+    expect(timeLeft(1_000 + 10_680_000, 1_000)).toBe('2h 58m');
+    expect(timeLeft(5_000, 5_000)).toBe('due');
+    expect(timeLeft(5_000, 9_000)).toBe('due');
+  });
+});

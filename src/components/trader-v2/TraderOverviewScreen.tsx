@@ -79,7 +79,7 @@ export function TraderOverviewScreen({ initialData }: TraderOverviewScreenProps)
           nowMs={data.nowMs}
         />
       </Panel>
-      <ContextStrip market={data.market} directions={data.directions} />
+      <ContextStrip market={data.market} directions={data.directions} version={data.selection.version} />
       <VersionSelect selection={data.selection} onChange={setVersion} />
       <Panel title="Open positions" level={2}>
         <PositionsTable
