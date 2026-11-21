@@ -49,6 +49,16 @@ R1.10 "every file it reads matches the tape manifest and the hash log" and "no f
 R1.11 "written or printed any statistic of the read span": a statistic is any number derived from rows of the read
      span, counts included. Until every guard has passed and the result file is written, the run prints file names,
      stage names and elapsed time only.
+R1.12 The row counts of the manifest are compared after the ingest and before any fit: the ingest turns each day into
+     features in the run's work folder, and no number of it reaches the output before the comparison has passed. A
+     difference stops the run there.
+R1.13 [COST] A run takes days and can be interrupted (the recording server restarts itself for upgrades). It keeps
+     what it has finished in its work folder: the features of the days once the row counts have passed (a marker
+     file), and the numbers of every finished null draw (R5.7). A new start of the same command on the same work
+     folder checks both anchors, the code digest, the manifest and the hash log again, continues from there and
+     computes nothing a second time. Every start is written to an attempts log before the pipeline is entered, and
+     the result lists the starts and says "resumed" when there was more than one. No number depends on where a run
+     was interrupted, so a resumed run is the same run.
 
 RULE 2, DECISION TIMES
 
@@ -267,7 +277,11 @@ R9.4 THE PLANTED LINK. The planted feature is the Lighter imbalance l_imb. The g
 R9.5 THE CANARY. A second factor c(t), independent of z, adds a jump of the same size at tick t + FILL_DELAY_MS + 200
      and is written only where a correct pipeline may not look at second t: in the sizes of the Lighter and Binance
      rows at tick t + 100, and in a print with exchange time before t and recv after the decision instant. A
-     pipeline that reads a row after t or a print received after the decision instant gains R2 above the oracle.
+     pipeline that takes a row after t as the book at t, or counts a print received after the decision instant,
+     gains R2 above the oracle. WHAT IT DOES NOT CATCH: a size written into one row cancels out of the order-flow
+     term (it enters once as the next row and once as the previous row), so a window that reaches one tick past t
+     gains nothing from the canary's rows. A mid read after t + FILL_DELAY_MS is caught by the planted jump itself,
+     which then shows in a return feature and lifts R2 far above the oracle.
 R9.6 [COST] "the whole pipeline must recover the planted fit against its own shift null and must find no fit when the
      planted link is removed": two complete runs of the run command's pipeline (six horizons, both nulls, the trade
      rule and the report), one with the link and one with beta zero (the canary stays). THE ORACLE of a horizon is
@@ -277,6 +291,10 @@ R9.6 [COST] "the whole pipeline must recover the planted fit against its own shi
      return at the mid of trial F-10 is above zero. Without the link, the fit gate does not hold at 10 seconds and
      the R2 is at most DRY_R2_ABOVE at each of the six horizons. Gates that hold without the link at another horizon
      are reported (one in twenty is expected by chance at each).
+R9.7 A dry run with fewer null draws than FIT_NULL_DRAWS is a smoke run of the wiring: its result says "registered":
+     false, and it is not the dry run of rule 9. The command run has no such option. After the oracle of a run is
+     computed the dry run deletes that run's synthetic tape and feature store (several GB), and keeps its notes,
+     null draws and oracle files.
 """
 
 from __future__ import annotations
