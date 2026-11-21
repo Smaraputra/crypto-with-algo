@@ -8,6 +8,7 @@ import { JobHeartbeat, type IJobHeartbeat } from '@/lib/models/job-heartbeat';
 import { getEngineState } from '@/lib/trader/store';
 import { getDemoState } from '@/lib/trader/demo/store';
 import { getSignalState } from '@/lib/trader/signals/store';
+import { getLiveState } from '@/lib/trader/live/state-store';
 
 export const dynamic = 'force-dynamic';
 
@@ -88,7 +89,8 @@ export async function GET(req: NextRequest) {
  * leave behind. See `DERIVED_JOBS` for why each one is here. For trader-engine,
  * liveness is read from traderstate.heartbeatAt; any unhandled derived job
  * reads as never_ran. For trader-signals, liveness is read from
- * tradersignalstate.heartbeatAt.
+ * tradersignalstate.heartbeatAt. For trader-live, liveness is read from the
+ * newest heartbeatAt of the two venue rows.
  */
 async function derivedState(job: string): Promise<JobState | null> {
   if (job === 'trader-engine') {
@@ -165,6 +167,51 @@ async function derivedState(job: string): Promise<JobState | null> {
     } catch (error) {
       console.error(
         'cron health: trader signals state unreadable:',
+        error instanceof Error ? error.message : 'Unknown error'
+      );
+      return null;
+    }
+  }
+
+  if (job === 'trader-live') {
+    try {
+      const [demo, live] = await Promise.all([
+        getLiveState('demo'),
+        getLiveState('live'),
+      ]);
+      const demoHeartbeat = demo?.heartbeatAt ?? null;
+      const liveHeartbeat = live?.heartbeatAt ?? null;
+      const newestHeartbeat =
+        demoHeartbeat == null && liveHeartbeat == null
+          ? null
+          : Math.max(demoHeartbeat ?? -Infinity, liveHeartbeat ?? -Infinity);
+
+      if (newestHeartbeat == null || !Number.isFinite(newestHeartbeat)) {
+        return null;
+      }
+
+      // A halted follower with a fresh heartbeat reads healthy: the halt is reported by the live command, not by the health route.
+      return {
+        lastRunAt: new Date(newestHeartbeat),
+        lastSuccessAt: new Date(newestHeartbeat),
+        lastStatus: 'success',
+        consecutiveFailures: 0,
+        lastResult: {
+          demo: {
+            instanceId: demo.instanceId,
+            enabled: demo.enabled,
+            halted: demo.halted,
+          },
+          live: {
+            instanceId: live.instanceId,
+            enabled: live.enabled,
+            halted: live.halted,
+          },
+        },
+      };
+    } catch (error) {
+      console.error(
+        'cron health: trader live state unreadable:',
         error instanceof Error ? error.message : 'Unknown error'
       );
       return null;
