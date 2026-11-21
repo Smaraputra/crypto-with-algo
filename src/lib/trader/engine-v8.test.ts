@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import { SCORER_CONFIG_VERSION } from '@/lib/signals/config-version';
 import { makeTestSetup } from '@/test/trader-engine-fakes';
 import { TraderEngine, trailIsActive, type EngineBookConfig } from './engine';
@@ -8,6 +8,10 @@ import { T80D_RULE, T80E_RULE, T80T_RULE, T80X_RULE } from './rules-tail';
 import type { StopUnit } from './stop-unit';
 import type { StopUnitsResult } from './stop-units';
 import type { TrailPlan } from './trail';
+
+/** A loosely typed argument of a wrapped fake store method, read by field name in these tests. */
+// The wrapped fake methods are called with the engine's own typed values and only read here.
+type Loose = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
 
 const BAR = 14_400_000;
 const T = Date.UTC(2026, 10, 16, 0); // close of the first signal bar
@@ -56,7 +60,7 @@ function makeV8Setup(books: EngineBookConfig[] = []) {
     ]);
 
   const originalUpdate = setup.store.updateOpenPosition.bind(setup.store);
-  setup.store.updateOpenPosition = async (positionId: string, patch: any) => {
+  setup.store.updateOpenPosition = async (positionId: string, patch: Loose) => {
     const ok = await originalUpdate(positionId, patch);
     if (!ok) return false;
     const pos = setup.store.positions.find((p) => p.positionId === positionId && p.status === 'open');
@@ -145,7 +149,7 @@ describe('engine version 8 tests', () => {
 
     let planUpdateCalls = 0;
     const origUpdate = setup.store.updateOpenPosition.bind(setup.store);
-    setup.store.updateOpenPosition = async (id: string, patch: any) => {
+    setup.store.updateOpenPosition = async (id: string, patch: Loose) => {
       if (patch.exitPlan !== undefined) {
         planUpdateCalls++;
       }
@@ -347,7 +351,7 @@ describe('engine version 8 tests', () => {
 
     let planWrites = 0;
     const origUpdate = setup.store.updateOpenPosition.bind(setup.store);
-    setup.store.updateOpenPosition = async (id: string, patch: any) => {
+    setup.store.updateOpenPosition = async (id: string, patch: Loose) => {
       if (patch.exitPlan !== undefined) planWrites++;
       return origUpdate(id, patch);
     };
@@ -381,7 +385,7 @@ describe('engine version 8 tests', () => {
     // Fail updateOpenPosition once when moving stop to 100 on ask 98
     let threw = false;
     const origUpdate = setup.store.updateOpenPosition.bind(setup.store);
-    setup.store.updateOpenPosition = async (id: string, patch: any) => {
+    setup.store.updateOpenPosition = async (id: string, patch: Loose) => {
       if (patch.exitPlan !== undefined && patch.exitPlan.stopPrice === 100 && !threw) {
         threw = true;
         throw new Error('simulated store failure');
@@ -450,10 +454,10 @@ describe('engine version 8 tests', () => {
     const t80eEvaluates = setup.store.audit.filter((a) => a.book === 't80e' && a.kind === 'evaluate');
     expect(t80eEvaluates).toHaveLength(2);
     const bar2Eval = t80eEvaluates[1];
-    expect((bar2Eval.detail as any).skips).toContainEqual(
+    expect((bar2Eval.detail as Loose).skips).toContainEqual(
       expect.objectContaining({ symbol: SYMBOL, reason: 'not_fresh' })
     );
-    const coinDetail = (bar2Eval.detail as any).tail.coins.find((c: any) => c.symbol === SYMBOL);
+    const coinDetail = (bar2Eval.detail as Loose).tail.coins.find((c: Loose) => c.symbol === SYMBOL);
     expect(coinDetail.fresh).toEqual({ fresh: false, why: 'still_on', decidedAtBarT: T });
   });
 
@@ -544,7 +548,7 @@ describe('engine version 8 tests', () => {
     const orders = setup.store.orders.filter((o) => o.book === 't80x' && o.role === 'entry');
     expect(orders).toHaveLength(1);
     const evalAudits = setup.store.audit.filter((a) => a.book === 't80x' && a.kind === 'evaluate');
-    expect((evalAudits[1].detail as any).skips).toContainEqual(
+    expect((evalAudits[1].detail as Loose).skips).toContainEqual(
       expect.objectContaining({ symbol: SYMBOL, reason: 'not_fresh' })
     );
   });
@@ -660,9 +664,9 @@ describe('engine version 8 tests', () => {
     const engine = new TraderEngine(setup.config, setup.deps);
     await engine.start(T);
 
-    const exitPlanUpdateCalls: any[] = [];
+    const exitPlanUpdateCalls: Loose[] = [];
     const origUpdate = setup.store.updateOpenPosition.bind(setup.store);
-    setup.store.updateOpenPosition = async (id: string, patch: any) => {
+    setup.store.updateOpenPosition = async (id: string, patch: Loose) => {
       if (patch.exitPlan !== undefined) {
         exitPlanUpdateCalls.push(patch.exitPlan);
       }
@@ -697,8 +701,8 @@ describe('engine version 8 tests', () => {
 
     const skips = setup.store.audit
       .filter((a) => a.kind === 'evaluate')
-      .flatMap((a) => (a.detail as any).skips ?? []);
-    expect(skips.some((s: any) => s.reason === 'not_fresh')).toBe(false);
+      .flatMap((a) => (a.detail as Loose).skips ?? []);
+    expect(skips.some((s: Loose) => s.reason === 'not_fresh')).toBe(false);
   });
 
   it('16. trailIsActive: the exported test of a stored trail', () => {
@@ -749,7 +753,7 @@ describe('engine version 8 tests', () => {
         {
           side: 'short',
           entryPrice: 100,
-          exitPlan: { timeStopAt: 0, stopPrice: 102, trail: null as any },
+          exitPlan: { timeStopAt: 0, stopPrice: 102, trail: null },
         },
         plan
       )
@@ -796,7 +800,7 @@ describe('engine version 8 tests', () => {
     const engine = new TraderEngine(setup.config, setup.deps);
     await engine.start(T);
     const position = await openShort(setup, engine);
-    setup.store.updateOpenPosition = async (_id: string, patch: any) => (patch.exitPlan !== undefined ? false : true);
+    setup.store.updateOpenPosition = async (_id: string, patch: Loose) => (patch.exitPlan !== undefined ? false : true);
     await tickAt(setup, engine, T + 79_000, 97.9, 98.0);
     expect(position.exitPlan.stopPrice).toBe(102);
     expect(setup.store.audit.filter((a) => a.kind === 'stop_trail_started')).toHaveLength(0);
@@ -833,7 +837,7 @@ describe('engine version 8 tests', () => {
     ]);
     const reads: Array<{ fromBarT: number; toBarT: number }> = [];
     const orig = setup.store.listReadingWindow.bind(setup.store);
-    setup.store.listReadingWindow = async (q: any) => {
+    setup.store.listReadingWindow = async (q: Parameters<typeof orig>[0]) => {
       reads.push({ fromBarT: q.fromBarT, toBarT: q.toBarT });
       return orig(q);
     };
@@ -858,7 +862,7 @@ describe('engine version 8 tests', () => {
     await engine.start(T);
     const position = await openShort(setup, engine);
     const origAudit = setup.store.appendAudit.bind(setup.store);
-    setup.store.appendAudit = async (row: any) => {
+    setup.store.appendAudit = async (row: Parameters<typeof origAudit>[0]) => {
       if (row.kind === 'stop_trail_started') throw new Error('audit down');
       return origAudit(row);
     };

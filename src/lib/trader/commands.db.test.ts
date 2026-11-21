@@ -832,6 +832,9 @@ describe('runTraderCommand and defaultTraderDeps', () => {
       ['PC90-DYN', 'pc90d', 'pc90d-price4-tail-managed-perp-4h', 0, null, false],
       ['MT90-DYN', 'mt90d', 'mt90d-trend-momentum-gate-managed-perp-4h', 0, null, false],
       ['STF-DYN', 'stfd', 'stfd-supertrend-flip-managed-perp-4h', 0, null, false],
+      ['T80-TRAIL', 't80t', 't80t-trend-tail-trail-perp-4h', 0, null, false],
+      ['T80-EP', 't80e', 't80e-trend-tail-episode-perp-4h', 0, null, false],
+      ['T80-X', 't80x', 't80x-trend-tail-trail-episode-perp-4h', 0, null, false],
     ]);
     expect('record' in res).toBe(false);
     expect('recordTruncated' in res).toBe(false);
@@ -1004,7 +1007,7 @@ describe('runTraderCommand and defaultTraderDeps', () => {
     )) as SignalsResult;
 
     const recordOf = (res: SignalsResult, rule: string) => res.records.find((r) => r.rule === rule)!.record;
-    expect(fullRes.records.map((r) => r.rule)).toEqual(['CONTROL', 'P1-A', 'T80-DYN', 'PC90-DYN', 'MT90-DYN', 'STF-DYN']);
+    expect(fullRes.records.map((r) => r.rule)).toEqual(['CONTROL', 'P1-A', 'T80-DYN', 'PC90-DYN', 'MT90-DYN', 'STF-DYN', 'T80-TRAIL', 'T80-EP', 'T80-X']);
     expect(recordOf(fullRes, 'PC90-DYN').closed).toBe(0);
     expect(recordOf(fullRes, 'MT90-DYN').closed).toBe(0);
     expect(recordOf(fullRes, 'STF-DYN').closed).toBe(0);
@@ -1066,7 +1069,7 @@ describe('runTraderCommand and defaultTraderDeps', () => {
     )) as SignalsResult;
     expect(recordOf(twoRules, 'CONTROL')).toMatchObject({ closed: 1, firstTarget: 1, meanGrossPct: 0.02 });
     expect(recordOf(twoRules, 'P1-A')).toMatchObject({ closed: 1, firstTarget: 0, firstNeither: 1, meanGrossPct: -0.03 });
-    expect((twoRules as unknown as { records: Array<{ truncated: boolean }> }).records.map((r) => r.truncated)).toEqual([false, false, false, false, false, false]);
+    expect((twoRules as unknown as { records: Array<{ truncated: boolean }> }).records.map((r) => r.truncated)).toEqual([false, false, false, false, false, false, false, false, false]);
     expect((twoRules as unknown as { note: string }).note).toContain('score is the v8 composite of its bar for every rule');
 
     // A record that reached the read cap says so, for its own rule only.
@@ -1089,6 +1092,9 @@ describe('runTraderCommand and defaultTraderDeps', () => {
       ['PC90-DYN', 0, false],
       ['MT90-DYN', 0, false],
       ['STF-DYN', 0, false],
+      ['T80-TRAIL', 0, false],
+      ['T80-EP', 0, false],
+      ['T80-X', 0, false],
     ]);
   });
 
