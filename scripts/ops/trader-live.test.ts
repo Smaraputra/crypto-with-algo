@@ -1229,4 +1229,140 @@ describe('scripts/ops/trader-live.test.ts', () => {
     const keys = Object.keys(parsed).sort();
     expect(keys).toEqual(['balanceCap', 'enabled', 'maxWalletUsdt', 'tickMs', 'venue']);
   });
+
+  // ---- Added by the reviewer. ----
+
+  it('23. reviewer: a state row that cannot be read is not a free lease: that beat runs no pass, and the next one does', async () => {
+    let fail = false;
+    const h = buildHarness(
+      { tickMs: 2000 },
+      {
+        getState: vi.fn().mockImplementation(async (venue: LiveVenue) => {
+          if (fail) throw new Error('database gone');
+          return defaultLiveState(venue);
+        }),
+      }
+    );
+    const p = runLiveService(h.env, h.deps);
+    await vi.advanceTimersByTimeAsync(0);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(h.passCalls).toBe(1);
+
+    fail = true;
+    await vi.advanceTimersByTimeAsync(2000);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(h.passCalls).toBe(1);
+    expect(h.logs.filter((l) => l.event === 'state-unreadable')).toHaveLength(1);
+    expect(h.logs.some((l) => l.event === 'lease-lost')).toBe(false);
+
+    fail = false;
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(h.passCalls).toBe(2);
+
+    h.stop();
+    expect(await p).toBe(0);
+  });
+
+  it('24. reviewer: the lease is asked again after the preflight, so an instance that started meanwhile is not run over', async () => {
+    let other: { instanceId: string; heartbeatAt: number } | null = null;
+    let active = 1;
+    const h = buildHarness(
+      { tickMs: 2000 },
+      {
+        getState: vi.fn().mockImplementation(async (venue: LiveVenue) => ({
+          ...defaultLiveState(venue),
+          ...(other ?? {}),
+        })),
+        // The preflight fails once (the other venue still has a trade), then passes.
+        countActiveTrades: vi.fn().mockImplementation(async () => active),
+      }
+    );
+    const p = runLiveService(h.env, h.deps);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.logs.filter((l) => l.event === 'preflight-failed')).toHaveLength(1);
+    expect(h.logs.some((l) => l.event === 'lease-held')).toBe(false);
+
+    // While this instance waits for its preflight, another one takes the lease.
+    other = { instanceId: 'other-instance', heartbeatAt: Date.now() + 29_000 };
+    active = 0;
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(h.logs.some((l) => l.event === 'lease-held' && l.by === 'other-instance')).toBe(true);
+    expect(h.heartbeatCalls).toHaveLength(0);
+    expect(h.passCalls).toBe(0);
+    expect(h.logs.some((l) => l.event === 'send-timing')).toBe(false);
+
+    // Its heartbeat goes stale: this instance starts.
+    await vi.advanceTimersByTimeAsync(40_000);
+    expect(h.heartbeatCalls.length).toBeGreaterThanOrEqual(1);
+    expect(h.heartbeatCalls[0].instanceId).toBe('instance-test-1');
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(h.passCalls).toBeGreaterThanOrEqual(1);
+
+    h.stop();
+    expect(await p).toBe(0);
+  });
+
+  it('25. reviewer: a clock that runs behind by more than a second fails the preflight like one that runs ahead', async () => {
+    const base = {
+      venue: 'demo' as const,
+      enabled: false,
+      maxWalletUsdt: 150,
+      symbols: [] as string[],
+      reads: {
+        account: async () => ({ canTrade: true, feeTier: 0, feeBurn: false, multiAssetsMargin: false, totalWalletBalance: 100, totalMarginBalance: 100, availableBalance: 100 }),
+        isOneWayMode: async () => true,
+        symbolConfig: async () => null,
+        openPositions: async () => [],
+      },
+      writes: { setIsolatedMargin: async () => 'unchanged' as const },
+      otherVenueActive: async () => 0,
+      log: () => {},
+      shouldStop: () => false,
+    };
+    expect(await runLivePreflight({ ...base, syncClock: async () => -1001 })).toMatchObject({ ok: false, reason: 'clock' });
+    expect(await runLivePreflight({ ...base, syncClock: async () => -1000 })).toEqual({ ok: true });
+    expect(await runLivePreflight({ ...base, syncClock: async () => 1000 })).toEqual({ ok: true });
+  });
+
+  it('26. reviewer: the lease is held for less than LEASE_FRESH_MS, the service does not wait for its own lease, and the preflight asks about the OTHER venue', async () => {
+    // A heartbeat exactly LEASE_FRESH_MS old is stale.
+    const stale = buildHarness(
+      { venue: 'live', tickMs: 2000 },
+      {
+        getState: vi.fn().mockImplementation(async (venue: LiveVenue) => ({
+          ...defaultLiveState(venue),
+          instanceId: 'other-instance',
+          heartbeatAt: Date.now() - 30_000,
+        })),
+      }
+    );
+    const p1 = runLiveService(stale.env, stale.deps);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(stale.logs.some((l) => l.event === 'lease-held' || l.event === 'lease-lost')).toBe(false);
+    expect(stale.heartbeatCalls.length).toBe(1);
+    expect(stale.deps.countActiveTrades).toHaveBeenCalledWith('demo');
+    expect(stale.deps.countActiveTrades).not.toHaveBeenCalledWith('live');
+    stale.stop();
+    await p1;
+
+    // Its own fresh lease does not hold it.
+    const own = buildHarness(
+      { venue: 'demo', tickMs: 2000 },
+      {
+        getState: vi.fn().mockImplementation(async (venue: LiveVenue) => ({
+          ...defaultLiveState(venue),
+          instanceId: 'instance-test-1',
+          heartbeatAt: Date.now(),
+        })),
+      }
+    );
+    const p2 = runLiveService(own.env, own.deps);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(own.logs.some((l) => l.event === 'lease-held')).toBe(false);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(own.passCalls).toBe(1);
+    expect(own.deps.countActiveTrades).toHaveBeenCalledWith('live');
+    own.stop();
+    await p2;
+  });
 });

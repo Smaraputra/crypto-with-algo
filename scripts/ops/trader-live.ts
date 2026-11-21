@@ -38,7 +38,6 @@ import {
 } from '@/lib/trader/live/adapters';
 import type { MarketPort } from '@/lib/trader/live/ports';
 import {
-  defaultLiveState,
   LIVE_CALLER,
   LIVE_CONFIG_DEFAULTS,
   type LiveConfig,
@@ -602,21 +601,28 @@ export async function runLiveService(env: LiveEnv, deps: LiveServiceDeps): Promi
     },
   };
 
-  // Step 6: Lease check
-  while (!stop.requested) {
-    const state = await deps.getState(env.venue);
-    if (
-      state.instanceId !== null &&
-      state.instanceId !== instanceId &&
-      state.heartbeatAt !== null &&
-      deps.now() - state.heartbeatAt < LEASE_FRESH_MS
-    ) {
-      deps.log('lease-held', { by: state.instanceId });
-      await sleepInterruptible(10_000);
-    } else {
-      break;
+  // Step 6: Lease check. One follower runs at a time: while another instance's heartbeat is fresh
+  // this one waits. It is asked twice, before the preflight and again right before the first
+  // heartbeat, because a preflight that fails can take minutes.
+  const venueName: LiveVenue = env.venue;
+  /** True while ANOTHER instance's heartbeat is younger than LEASE_FRESH_MS. One rule for the start and for every beat. */
+  const heldByOther = (state: LiveState): boolean =>
+    state.instanceId !== null &&
+    state.instanceId !== instanceId &&
+    state.heartbeatAt !== null &&
+    deps.now() - state.heartbeatAt < LEASE_FRESH_MS;
+  const waitForLease = async (): Promise<void> => {
+    while (!stop.requested) {
+      const state = await deps.getState(venueName);
+      if (heldByOther(state)) {
+        deps.log('lease-held', { by: state.instanceId });
+        await sleepInterruptible(10_000);
+      } else {
+        break;
+      }
     }
-  }
+  };
+  await waitForLease();
 
   if (stop.requested) {
     if (marketRefreshTimer) clearInterval(marketRefreshTimer);
@@ -653,6 +659,13 @@ export async function runLiveService(env: LiveEnv, deps: LiveServiceDeps): Promi
     await sleepInterruptible(30_000);
   }
 
+  if (stop.requested) {
+    if (marketRefreshTimer) clearInterval(marketRefreshTimer);
+    await deps.disconnect().catch(() => {});
+    return 0;
+  }
+
+  await waitForLease();
   if (stop.requested) {
     if (marketRefreshTimer) clearInterval(marketRefreshTimer);
     await deps.disconnect().catch(() => {});
@@ -740,16 +753,21 @@ export async function runLiveService(env: LiveEnv, deps: LiveServiceDeps): Promi
       let state: LiveState;
       try {
         state = await deps.getState(env.venue!);
-      } catch {
-        state = defaultLiveState(env.venue!);
+      } catch (err) {
+        // Without the state row the lease is unknown, and an unknown lease is not a free one:
+        // no pass runs on this beat.
+        const msg = (err instanceof Error ? err.message : String(err)).slice(0, 300);
+        const at = deps.now();
+        const lastErrAt = lastErrorLogByMsg.get(`state:${msg}`) ?? 0;
+        if (at - lastErrAt >= 60_000) {
+          if (lastErrorLogByMsg.size >= 100) lastErrorLogByMsg.clear();
+          lastErrorLogByMsg.set(`state:${msg}`, at);
+          deps.log('state-unreadable', { error: msg });
+        }
+        return;
       }
 
-      if (
-        state.instanceId !== null &&
-        state.instanceId !== instanceId &&
-        state.heartbeatAt !== null &&
-        deps.now() - state.heartbeatAt < LEASE_FRESH_MS
-      ) {
+      if (heldByOther(state)) {
         leaseLost = true;
         deps.log('lease-lost', { by: state.instanceId });
         clearInterval(loopTimer);
