@@ -132,7 +132,7 @@ function createHarness(): Harness {
   const paperLong = (id: string, over: Partial<TraderPositionRecord> = {}): TraderPositionRecord => {
     const pos: TraderPositionRecord = {
       positionId: id,
-      book: 't80d',
+      book: 't80x',
       engineVersion: 1,
       ruleId: 'r1',
       symbol: 'BNBUSDT',
@@ -163,7 +163,7 @@ function createHarness(): Harness {
     const trade: LiveTradeRecord = {
       venue: 'demo',
       tradeId: '0f8fad5b-d9cb-469f-a165-70867728950e',
-      book: 't80d',
+      book: 't80x',
       ruleId: 'r1',
       engineVersion: 1,
       symbol: 'BNBUSDT',
@@ -474,7 +474,7 @@ describe('followerTick', () => {
   it('8. the second book on a held coin is skipped as coin_held, and a sixth coin as over_coin_limit', async () => {
     // Part 1: two paper longs on BNBUSDT
     const h1 = createHarness();
-    h1.paperLong('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', { book: 't80d', entryT: h1.clock.now });
+    h1.paperLong('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', { book: 't80x', entryT: h1.clock.now });
     h1.paperLong('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaab', { book: 'pc90d', entryT: h1.clock.now + 1 });
 
     await h1.tick();

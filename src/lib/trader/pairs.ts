@@ -7,6 +7,11 @@ export const PAIR_SIGNALS = {
   pc90: { staticBook: 'pc90', dynamicBook: 'pc90d' },
   mt90: { staticBook: 'mt90', dynamicBook: 'mt90d' },
   stf: { staticBook: 'stf', dynamicBook: 'stfd' },
+  // Engine version 8: each new T80 book is paired with t80d (the "static" side of these three is the
+  // dynamic book t80d, the other side the book that changes one thing or two).
+  t80t: { staticBook: 't80d', dynamicBook: 't80t' },
+  t80e: { staticBook: 't80d', dynamicBook: 't80e' },
+  t80x: { staticBook: 't80d', dynamicBook: 't80x' },
 } as const satisfies Record<string, { staticBook: TraderBook; dynamicBook: TraderBook }>;
 export type PairSignal = keyof typeof PAIR_SIGNALS;
 
@@ -19,7 +24,7 @@ export const PAIR_MIN_N = 100;
 export type EntryKind = 'maker' | 'fallback' | 'market';
 /** An exit's kind: as an entry's, or forced (a market close after its limit was cancelled for a stop or a new signal). */
 export type ExitKind = EntryKind | 'forced';
-export type ExitCategory = 'time_stop' | 'stop' | 'information' | 'liquidation' | 'flatten' | 'other';
+export type ExitCategory = 'time_stop' | 'stop' | 'trail' | 'information' | 'liquidation' | 'flatten' | 'other';
 
 export interface PairMeans {
   /** The pairs the means are taken over: the closed pairs whose two positions have the same side. */
@@ -73,6 +78,9 @@ export function exitCategory(exitReason: string | null): ExitCategory {
   }
   if (exitReason === 'protective stop') {
     return 'stop';
+  }
+  if (exitReason === 'trailing stop') {
+    return 'trail';
   }
   if (
     exitReason.startsWith('reading fell back') ||
@@ -245,6 +253,7 @@ export function pairReport(input: {
     static: {
       time_stop: 0,
       stop: 0,
+      trail: 0,
       information: 0,
       liquidation: 0,
       flatten: 0,
@@ -253,6 +262,7 @@ export function pairReport(input: {
     dynamic: {
       time_stop: 0,
       stop: 0,
+      trail: 0,
       information: 0,
       liquidation: 0,
       flatten: 0,

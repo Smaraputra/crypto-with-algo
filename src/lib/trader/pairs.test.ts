@@ -79,6 +79,7 @@ describe('engine version 3 task 53 pairs report', () => {
     // exitCategory cases
     expect(exitCategory('time stop reached')).toBe('time_stop');
     expect(exitCategory('protective stop')).toBe('stop');
+    expect(exitCategory('trailing stop')).toBe('trail');
     expect(exitCategory('reading fell back')).toBe('information');
     expect(exitCategory('reading fell back to baseline')).toBe('information');
     expect(exitCategory('reading crossed zero')).toBe('information');
@@ -100,6 +101,9 @@ describe('engine version 3 task 53 pairs report', () => {
       pc90: { staticBook: 'pc90', dynamicBook: 'pc90d' },
       mt90: { staticBook: 'mt90', dynamicBook: 'mt90d' },
       stf: { staticBook: 'stf', dynamicBook: 'stfd' },
+      t80t: { staticBook: 't80d', dynamicBook: 't80t' },
+      t80e: { staticBook: 't80d', dynamicBook: 't80e' },
+      t80x: { staticBook: 't80d', dynamicBook: 't80x' },
     });
     expect(exitCategory('liquidated')).toBe('liquidation');
     expect(exitCategory('operator flatten')).toBe('flatten');
@@ -390,6 +394,7 @@ describe('engine version 3 task 53 pairs report', () => {
     expect(report.exits.dynamic).toEqual({
       time_stop: 1,
       stop: 1,
+      trail: 0,
       information: 1,
       liquidation: 1,
       flatten: 1,

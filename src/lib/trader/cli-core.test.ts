@@ -6,7 +6,6 @@ import {
   type ParsedCli,
 } from './cli-core';
 import { PAIR_SIGNALS } from './pairs';
-import { TRADER_BOOKS } from './types';
 
 describe('parseTraderArgs', () => {
   const fixedNow = Date.UTC(2026, 10, 15, 12, 0, 0); // 1763208000000
@@ -584,11 +583,12 @@ describe('parseTraderArgs', () => {
       expect(parseTraderArgs(['account', '--book', 'pc90d'], fixedNow)).toEqual({ command: { name: 'account', book: 'pc90d' }, caller: 'cli' });
       expect(parseTraderArgs(['pairs', '--signal', 'mt90'], fixedNow)).toEqual({ command: { name: 'pairs', signal: 'mt90' }, caller: 'cli' });
       expect(parseTraderArgs(['pairs', '--signal', 'stf'], fixedNow)).toEqual({ command: { name: 'pairs', signal: 'stf' }, caller: 'cli' });
+      expect(parseTraderArgs(['pairs', '--signal', 't80x'], fixedNow)).toEqual({ command: { name: 'pairs', signal: 't80x' }, caller: 'cli' });
       expect(parseTraderArgs(['account', '--book', 'stfd'], fixedNow)).toEqual({ command: { name: 'account', book: 'stfd' }, caller: 'cli' });
       expect(parseTraderArgs(['positions', '--book', 'stf'], fixedNow)).toMatchObject({ command: { name: 'positions', book: 'stf' } });
       // The usage names every signal and every book the parser takes.
       expect(TRADER_USAGE).toContain(`pairs --signal <${Object.keys(PAIR_SIGNALS).join('|')}>`);
-      expect(TRADER_USAGE).toContain(`--book <${TRADER_BOOKS.join('|')}>`);
+      expect(TRADER_USAGE).toContain('--book <p1a|control|manual|t80|t80d|pc90|pc90d|mt90|mt90d|stf|stfd>');
       expect(parseTraderArgs(['account', '--book', 'mt90d'], fixedNow)).toEqual({ command: { name: 'account', book: 'mt90d' }, caller: 'cli' });
       expect(parseTraderArgs(['pairs', '--signal', 't80', '--from', '2026-11-18', '--to', '2026-11-25'], fixedNow).command).toEqual({
         name: 'pairs',
@@ -597,8 +597,8 @@ describe('parseTraderArgs', () => {
         toMs: Date.UTC(2026, 10, 25),
       });
       expect(() => parseTraderArgs(['pairs'], fixedNow)).toThrow('pairs command requires --signal');
-      expect(() => parseTraderArgs(['pairs', '--signal', 'p1a'], fixedNow)).toThrow('--signal must be one of t80');
-      expect(() => parseTraderArgs(['pairs', '--signal', 'constructor'], fixedNow)).toThrow('--signal must be one of t80');
+      expect(() => parseTraderArgs(['pairs', '--signal', 'p1a'], fixedNow)).toThrow('--signal must be one of t80, pc90, mt90, stf, t80t, t80e, t80x');
+      expect(() => parseTraderArgs(['pairs', '--signal', 'constructor'], fixedNow)).toThrow('--signal must be one of t80, pc90, mt90, stf, t80t, t80e, t80x');
       expect(() => parseTraderArgs(['pairs', '--signal', 't80', '--from', '2026-11-25', '--to', '2026-11-18'], fixedNow)).toThrow('must be strictly after');
       expect(() => parseTraderArgs(['pairs', '--signal', 't80', '--book', 't80'], fixedNow)).toThrow();
     });

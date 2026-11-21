@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest';
-import { CONTROL_RULE, PROTECTIVE_STOP_REASON, REENTRY_REASON_SUFFIX, TIME_STOP_REASON } from '@/lib/trader/rules';
+import { CONTROL_RULE, PROTECTIVE_STOP_REASON, REENTRY_REASON_SUFFIX, TIME_STOP_REASON, TRAILING_STOP_REASON } from '@/lib/trader/rules';
 import { fallbackWhy } from '@/lib/trader/engine-orders';
 import { MT90_RULE, MT90D_RULE, P1A_RULE, PC90_RULE, PC90D_RULE, T80_RULE, T80D_RULE } from '@/lib/trader/rules-tail';
 import { FLIP_DIRECTION, STF_RULE, STFD_RULE, directionExits, flipReasonText } from '@/lib/trader/rules-flip';
@@ -624,19 +624,24 @@ describe('format', () => {
 
   it('27. formatLegendMessage equals the text above exactly. formatTestMessage starts with TEST, not a signal.', () => {
     const expectedLegend = [
-      'LEGEND',
-      '',
-      'Each SIGNAL is an entry by one of six paper rules on a Binance USDT-M perpetual, named in its RULE line.',
-      'CONTROL: v8 score of the closed 4h bar above +28 (Long) or below -28 (Short). Market entry, exit after 16h. TP and SL are not traded.',
+      "LEGEND",
+      "",
+      "Each SIGNAL is an entry by one of nine paper rules on a Binance USDT-M perpetual, named in its RULE line.",
+      "CONTROL: v8 score of the closed 4h bar above +28 (Long) or below -28 (Short). Market entry, exit after 16h. TP and SL are not traded.",
       "P1-A: v8 trend reading of the closed 4h bar in the coin's top 10% of the last 180 days and above 0 (Long), or bottom 10% and below 0 (Short). Market entry, exit after 16h. TP and SL are not traded.",
       "T80-DYN: v8 trend reading of the closed 4h bar in the coin's top 20% of the last 180 days and above 0 (Long), or bottom 20% and below 0 (Short). Limit entry, real stop, exits when the trend fades or after 24h. TP is not traded.",
       "PC90-DYN: v8 price composite (trend, momentum, volume, volatility) of the closed 4h bar in the coin's top 10% of the last 180 days and above 0 (Long), or bottom 10% and below 0 (Short). Limit entry, real stop, exits when the composite fades or after 24h. TP is not traded.",
       "MT90-DYN: v8 trend reading of the closed 4h bar in the coin's top 10% of the last 180 days and above 0 (Long), or bottom 10% and below 0 (Short), with momentum above (Long) or below (Short) its 180-day median. Limit entry, real stop, exits when the trend fades or after 24h. TP is not traded.",
-      'STF-DYN: SuperTrend (10, 3) of the closed 4h bar turns up with the v8 trend reading above 0 (Long), or turns down with it below 0 (Short). Limit entry, real stop, exits when SuperTrend turns back or after 24h. TP is not traded.',
-      "T80-DYN, PC90-DYN, MT90-DYN and STF-DYN in detail: a post-only limit entry at the bar's close or the touch, whichever is the better price, then market when the limit is rejected or has not filled in 15 minutes. The real stop is 2u from the fill (at least 0.5%, at most 25%) and closes at market. T80-DYN, PC90-DYN and MT90-DYN each exit at a 4h close where the reading it ranks is back inside its exit percentile (T80-DYN the 60th for a Long and the 40th for a Short, PC90-DYN the 70th and the 30th, MT90-DYN the 70th and the 30th) or has crossed 0, within 24 hours, by a limit at the touch that goes to market after 15 minutes. STF-DYN exits at a 4h close where SuperTrend has turned against the position, with the same time limit and the same limit order.",
+      "STF-DYN: SuperTrend (10, 3) of the closed 4h bar turns up with the v8 trend reading above 0 (Long), or turns down with it below 0 (Short). Limit entry, real stop, exits when SuperTrend turns back or after 24h. TP is not traded.",
+      "T80-TRAIL: v8 trend reading of the closed 4h bar in the coin's top 20% of the last 180 days and above 0 (Long), or bottom 20% and below 0 (Short). Limit entry, real stop that trails 2u behind the best price from 2u in favour, exits when the trend fades or after 24h. TP is not traded.",
+      "T80-EP: v8 trend reading of the closed 4h bar in the coin's top 20% of the last 180 days and above 0 (Long), or bottom 20% and below 0 (Short). Only the first signal of an episode is taken. Limit entry, real stop, exits when the trend fades or after 24h. TP is not traded.",
+      "T80-X: v8 trend reading of the closed 4h bar in the coin's top 20% of the last 180 days and above 0 (Long), or bottom 20% and below 0 (Short). Only the first signal of an episode is taken. Limit entry, real stop that trails 2u behind the best price from 2u in favour, exits when the trend fades or after 24h. TP is not traded.",
+      "T80-DYN, PC90-DYN, MT90-DYN, STF-DYN, T80-TRAIL, T80-EP and T80-X in detail: a post-only limit entry at the bar's close or the touch, whichever is the better price, then market when the limit is rejected or has not filled in 15 minutes. The real stop is 2u from the fill (at least 0.5%, at most 25%) and closes at market. T80-DYN, PC90-DYN, MT90-DYN, T80-TRAIL, T80-EP and T80-X each exit at a 4h close where the reading it ranks is back inside its exit percentile (T80-DYN the 60th for a Long and the 40th for a Short, PC90-DYN the 70th and the 30th, MT90-DYN the 70th and the 30th, T80-TRAIL the 60th and the 40th, T80-EP the 60th and the 40th, T80-X the 60th and the 40th) or has crossed 0, within 24 hours, by a limit at the touch that goes to market after 15 minutes. STF-DYN exits at a 4h close where SuperTrend has turned against the position, with the same time limit and the same limit order.",
+      "T80-TRAIL and T80-X trail their stop: from 2u in favour it follows the best price 2u behind, only ever tightened.",
+      "T80-EP and T80-X take a signal only after the reading was back inside its 60th or 40th percentile (or across 0).",
       "Levels: u is the coin's median 4h true range over the last 1000 bars. TP1 2u, TP2 4u, SL1 1u, SL2 2u. The stop of a dynamic rule is its SL2.",
-      'Each rule holds at most one position per coin. Different rules can hold the same coin, also in opposite directions.',
-      'Entry Price is the paper fill. Only CONTROL is repeated on the demo venue.',
+      "Each rule holds at most one position per coin. Different rules can hold the same coin, also in opposite directions.",
+      "Entry Price is the paper fill. Only CONTROL is repeated on the demo venue.",
       "Replies under a signal report the levels touched and the close, with the rule's running record.",
     ].join('\n');
 
@@ -654,7 +659,8 @@ describe('format', () => {
   });
 
   it('29. The six rules: books and rule ids are the engine`s, only the control is mirrored on the demo venue, t80d, pc90d, mt90d and stfd are managed and carry their exit words, each has its own description.', () => {
-    expect(SIGNAL_RULES).toEqual([
+    // The six rules of engine versions 1 to 7, unchanged.
+    expect(SIGNAL_RULES.slice(0, 6)).toEqual([
       {
         book: 'control',
         ruleId: 'control-v8-perp-4h',
@@ -721,10 +727,10 @@ describe('format', () => {
     expect(signalRuleOf({ book: 'stf', ruleId: 'stf-supertrend-flip-perp-4h' }).tag).toBe('stf-supertrend-flip-perp-4h');
     expect([PC90D.book, PC90D.ruleId]).toEqual([PC90D_RULE.book, PC90D_RULE.ruleId]);
     expect([MT90D.book, MT90D.ruleId]).toEqual([MT90D_RULE.book, MT90D_RULE.ruleId]);
-    expect(new Set(SIGNAL_RULES.map((r) => r.tag)).size).toBe(6);
-    expect(new Set(SIGNAL_RULES.map((r) => r.description)).size).toBe(6);
+    expect(new Set(SIGNAL_RULES.map((r) => r.tag)).size).toBe(9);
+    expect(new Set(SIGNAL_RULES.map((r) => r.description)).size).toBe(9);
     expect([T80D.book, T80D.ruleId]).toEqual([T80D_RULE.book, T80D_RULE.ruleId]);
-    expect(SIGNAL_RULES.filter((r) => r.managed).map((r) => r.book)).toEqual(['t80d', 'pc90d', 'mt90d', 'stfd']);
+    expect(SIGNAL_RULES.filter((r) => r.managed).map((r) => r.book)).toEqual(['t80d', 'pc90d', 'mt90d', 'stfd', 't80t', 't80e', 't80x']);
     expect([CONTROL.book, CONTROL.ruleId]).toEqual([CONTROL_RULE.book, CONTROL_RULE.ruleId]);
     expect([P1A.book, P1A.ruleId]).toEqual([P1A_RULE.book, P1A_RULE.ruleId]);
     expect(SIGNAL_RULES.filter((r) => r.mirrored).map((r) => r.book)).toEqual([DEMO_BOOK]);
@@ -750,6 +756,40 @@ describe('format', () => {
       managed: false,
       exit: null,
     });
+
+    // Engine version 8: the three T80 books post with their own tags, managed, not mirrored.
+    expect(SIGNAL_RULES.slice(6)).toEqual([
+      {
+        book: 't80t',
+        ruleId: 't80t-trend-tail-trail-perp-4h',
+        tag: 'T80-TRAIL',
+        description: "v8 trend reading of the closed 4h bar in the coin's top 20% of the last 180 days and above 0 (Long), or bottom 20% and below 0 (Short). Limit entry, real stop that trails 2u behind the best price from 2u in favour, exits when the trend fades or after 24h. TP is not traded.",
+        reasonFocus: 'trend',
+        mirrored: false,
+        managed: true,
+        exit: { reading: 'trend reading', upperPct: 60, lowerPct: 40 },
+      },
+      {
+        book: 't80e',
+        ruleId: 't80e-trend-tail-episode-perp-4h',
+        tag: 'T80-EP',
+        description: "v8 trend reading of the closed 4h bar in the coin's top 20% of the last 180 days and above 0 (Long), or bottom 20% and below 0 (Short). Only the first signal of an episode is taken. Limit entry, real stop, exits when the trend fades or after 24h. TP is not traded.",
+        reasonFocus: 'trend',
+        mirrored: false,
+        managed: true,
+        exit: { reading: 'trend reading', upperPct: 60, lowerPct: 40 },
+      },
+      {
+        book: 't80x',
+        ruleId: 't80x-trend-tail-trail-episode-perp-4h',
+        tag: 'T80-X',
+        description: "v8 trend reading of the closed 4h bar in the coin's top 20% of the last 180 days and above 0 (Long), or bottom 20% and below 0 (Short). Only the first signal of an episode is taken. Limit entry, real stop that trails 2u behind the best price from 2u in favour, exits when the trend fades or after 24h. TP is not traded.",
+        reasonFocus: 'trend',
+        mirrored: false,
+        managed: true,
+        exit: { reading: 'trend reading', upperPct: 60, lowerPct: 40 },
+      },
+    ]);
   });
 
   it('30. A signal of P1-A, character for character: its RULE line and DESCRIPTION line, and the replies carry its tag.', () => {
@@ -1954,10 +1994,11 @@ describe('format', () => {
     // Rules that leave on their reading only keep the earlier wording.
     const readingOnly = recordOutput(formatLegendMessage([T80D, PC90D, MT90D]));
     expect(readingOnly).toContain('closes at market. Each exits at a 4h close where the reading it ranks is back inside its exit percentile (');
-    // The legend of the six rules.
+    // The legend of the nine rules (engine version 8: three more rule lines, one line for the trail, one
+    // for the episode). It must stay below Telegram's limit: 3,909 characters at engine version 8.
     const all = formatLegendMessage();
     expect(all.length).toBeLessThan(4096);
-    expect(all.split('\n')).toHaveLength(14);
+    expect(all.split('\n')).toHaveLength(19);
   });
 
   // Shared fixtures of tests 55 to 60.
@@ -2168,6 +2209,8 @@ describe('format', () => {
     expect(reasonLine(TIME_STOP_REASON, T80D)).toBe('Exit reason: time limit reached');
     expect(reasonLine(TIME_STOP_REASON, CONTROL)).toBe('Exit reason: time stop reached');
     expect(reasonLine(PROTECTIVE_STOP_REASON, T80D)).toBe('Exit reason: stop hit');
+    // Engine version 8: a stop the trail had moved.
+    expect(reasonLine(TRAILING_STOP_REASON, T80D)).toBe('Exit reason: trailing stop hit');
     expect(reasonLine(null, T80D)).toBe('Exit reason: not recorded');
     expect(reasonLine('', T80D)).toBe('Exit reason: not recorded');
     expect(reasonLine('operator flatten', T80D)).toBe('Exit reason: operator flatten');

@@ -71,6 +71,8 @@ export const ENTRY_SKIP_REASONS = [
   'no_direction',
   'no_flip',
   'trend_disagrees',
+  // Engine version 8: an episode tail rule enters only the first signal of an episode.
+  'not_fresh',
 ] as const;
 export type EntrySkipReason = (typeof ENTRY_SKIP_REASONS)[number];
 
@@ -207,6 +209,8 @@ export const TIME_STOP_REASON = 'time stop reached';
 
 /** The reason of an exit by the protective stop. */
 export const PROTECTIVE_STOP_REASON = 'protective stop';
+/** Engine version 8: the exit reason of a stop that the trail had moved from where the fill put it. */
+export const TRAILING_STOP_REASON = 'trailing stop';
 
 /** The ending of the reason of a managed book's market entry made after its earlier position closed (a re-entry). The notifier reads it. */
 export const REENTRY_REASON_SUFFIX = '; market after the earlier position closed';

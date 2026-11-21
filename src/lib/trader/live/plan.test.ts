@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { describe, expect, it } from 'vitest';
+import { LIVE_BOOKS } from './types';
 import type { ParsedVenueFilter } from '@/lib/venue-filters';
 import type { TraderPositionRecord } from '../types';
 import type { LiveConfig } from './types';
@@ -27,7 +28,7 @@ import {
 
 const basePosition: TraderPositionRecord = {
   positionId: '0f8fad5b-d9cb-469f-a165-70867728950e',
-  book: 't80d',
+  book: 't80x',
   engineVersion: 1,
   ruleId: 'test-rule',
   symbol: 'BNBUSDT',
@@ -1443,5 +1444,17 @@ describe('plan live module', () => {
         plan: null,
       });
     }
+  });
+
+  it('27. engine version 8: the follower follows t80x in place of t80d, and an entry of t80d is not followed', () => {
+    expect(LIVE_BOOKS).toEqual(['t80x', 'pc90d', 'mt90d', 'stfd']);
+  });
+
+  it('28. engine version 8 review: a paper position whose stop was already trailed is sized on, and stopped at, its ENTRY stop', () => {
+    const position = { ...basePosition, side: 'short' as const, entryPrice: 100, exitPlan: { timeStopAt: null, stopPrice: 100, trail: { unit: 1, best: 98 } } };
+    const withTrail = planLiveEntry({ ...baseInput(), position } as never);
+    const entryStop = planLiveEntry({ ...baseInput(), position: { ...position, exitPlan: { timeStopAt: null, stopPrice: 102 } } } as never);
+    expect(withTrail).toEqual(entryStop);
+    expect(withTrail.action === 'enter' && withTrail.plan.stopPrice).toBe(102);
   });
 });
