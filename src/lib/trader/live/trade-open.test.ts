@@ -1316,4 +1316,52 @@ describe('trade-open', () => {
     e.clock.set(1_001_000);
     expect((await settleEntry(e.deps, unsentTrade, e.venue.snapshot())).phase).not.toBe('open');
   });
+
+  it('43. review 2: an entry is given up at the last moment when the follower may not enter NOW, however fresh it is', async () => {
+    const h = createHarness();
+    const trade = h.plannedTrade({ phase: 'entering' });
+    entryRow(h, trade, {});
+    let asked = 0;
+    h.deps.entryAllowed = async () => {
+      asked += 1;
+      return false;
+    };
+    h.clock.set(1_001_000);
+    const res = await settleEntry(h.deps, trade);
+    expect(asked).toBe(1);
+    expect(h.venue.callCount('marketOrder')).toBe(0);
+    expect(res).toMatchObject({ phase: 'ended', endReason: 'entry_not_placed' });
+    expect(await h.store.getLiveOrder('demo', liveEntryClientId(trade.tradeId))).toMatchObject({ status: 'rejected', reason: 'abandoned', sentAt: null });
+
+    // Allowed: it is sent. The gate is asked once per send.
+    const ok = createHarness();
+    const okTrade = ok.plannedTrade({ phase: 'entering' });
+    entryRow(ok, okTrade, {});
+    let okAsked = 0;
+    ok.deps.entryAllowed = async () => {
+      okAsked += 1;
+      return true;
+    };
+    ok.clock.set(1_001_000);
+    expect((await settleEntry(ok.deps, okTrade)).phase).toBe('open');
+    expect(okAsked).toBe(1);
+
+    // enterTrade asks it too, after the leverage calls and right before the entry leaves.
+    const late = createHarness();
+    const planned = late.plannedTrade();
+    const order: string[] = [];
+    const realLeverage = late.venue.setLeverage.bind(late.venue);
+    late.venue.setLeverage = async (symbol, leverage) => {
+      order.push('setLeverage');
+      return realLeverage(symbol, leverage);
+    };
+    late.deps.entryAllowed = async () => {
+      order.push('entryAllowed');
+      return false;
+    };
+    const ended = await enterTrade(late.deps, planned, late.venue.snapshot());
+    expect(order).toEqual(['setLeverage', 'entryAllowed']);
+    expect(ended).toMatchObject({ phase: 'ended', endReason: 'entry_not_placed' });
+    expect(late.venue.callCount('marketOrder')).toBe(0);
+  });
 });

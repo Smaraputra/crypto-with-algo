@@ -82,6 +82,12 @@ export interface TradeDeps {
   log: (event: string, data?: Record<string, unknown>) => void;
   /** The venue's quantity step of a coin, or undefined when unknown. */
   stepOf: (symbol: string) => number | undefined;
+  /**
+   * Asked right before an ENTRY order is sent: false when the follower is halted, in a dry run or
+   * flattening NOW (not as it was when the pass began). An entry that is not allowed is given up.
+   * Absent: every entry is allowed (the steps on their own, in tests).
+   */
+  entryAllowed?: () => Promise<boolean>;
 }
 
 /** The dependencies of the order functions, taken from the trade dependencies. */

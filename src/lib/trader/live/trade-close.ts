@@ -276,6 +276,23 @@ export async function closeTrade(
       return trade;
     }
 
+    // A stop of THIS trade that the venue still lists although its row ended before this snapshot
+    // (for example one taken for gone while the venue lagged) is cancelled by its id. Without this
+    // it would keep the coin taken for ever.
+    const stopIds = new Set(stops.map((st) => st.clientId));
+    for (const algo of snapshot.algoOrders) {
+      if (algo.symbol !== trade.symbol || !stopIds.has(algo.clientAlgoId)) continue;
+      const rowOf = refreshedRows.find((r) => r.clientId === algo.clientAlgoId);
+      if (rowOf && isFinalOrder(rowOf) && rowOf.updatedAt < snapshot.t) {
+        try {
+          await deps.venue.cancelAlgoOrder({ symbol: trade.symbol, algoId: algo.algoId });
+          deps.log('live_stray_stop_cancelled', { tradeId: trade.tradeId, symbol: trade.symbol, clientId: algo.clientAlgoId });
+        } catch (err) {
+          deps.log('live_stray_stop_cancel_failed', { tradeId: trade.tradeId, symbol: trade.symbol, code: deps.venue.codeOf(err) });
+        }
+      }
+    }
+
     if (coinHasOrders(snapshot, trade.symbol)) {
       return trade;
     }

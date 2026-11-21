@@ -978,32 +978,100 @@ describe('orders', () => {
     expect(resolvedAt.reason).toBe('not_placed');
   });
 
-  it('17. a working stop that the venue no longer lists is never taken for not placed', async () => {
-    const ctx = makeContext();
-    const row = orderRow({
-      kind: 'stop',
-      triggerPrice: 98,
-      status: 'working',
-      venueOrderId: 1000000296245676,
-      sentAt: 1_000_000,
-    });
-    ctx.store.rows.set(ctx.store.key(row.venue, row.clientId), { ...row });
+  it('17. a working stop the venue does not show is never taken for not placed, and for gone only on the venue\'s own word', async () => {
+    const make = () => {
+      const ctx = makeContext();
+      const row = orderRow({ kind: 'stop', triggerPrice: 98, status: 'working', venueOrderId: 1000000296245676, sentAt: 1_000_000 });
+      ctx.store.rows.set(ctx.store.key(row.venue, row.clientId), { ...row });
+      return { ctx, row };
+    };
 
-    // Before the backoff a missing read changes nothing.
-    ctx.now = 1_029_999;
+    // A stop that has rested for hours and is missing from ONE read: nothing but a mark. No cancel.
+    const { ctx, row } = make();
+    ctx.now = 15_000_000;
     ctx.venue.algoOrderByClientIdQueue.push(null);
-    const early = await resolveStopOrder(ctx.deps, row);
-    expect(early.status).toBe('working');
+    const first = await resolveStopOrder(ctx.deps, row);
+    expect(first).toMatchObject({ status: 'working', reason: 'missing_since:15000000', venueOrderId: 1000000296245676 });
+    expect(ctx.venue.calls.cancelAlgoOrder).toHaveLength(0);
     expect(ctx.logs.some((l) => l.event === 'live_stop_missing_at_venue')).toBe(true);
 
-    // After it, a stop the venue held once and knows no more is GONE: the row ends (never as "not
-    // placed"), so the trade places the next stop or frees its coin and does not wait for ever.
-    ctx.now = 1_030_000;
+    // Still missing 29_999 ms later: still nothing.
+    ctx.now = 15_029_999;
     ctx.venue.algoOrderByClientIdQueue.push(null);
-    const res = await resolveStopOrder(ctx.deps, early);
-    expect(res).toMatchObject({ status: 'cancelled', reason: 'gone', venueOrderId: 1000000296245676 });
-    expect(res.reason).not.toBe('not_placed');
-    expect(ctx.logs.some((l) => l.event === 'live_stop_gone')).toBe(true);
+    const second = await resolveStopOrder(ctx.deps, first);
+    expect(second.status).toBe('working');
+    expect(ctx.venue.calls.cancelAlgoOrder).toHaveLength(0);
+
+    // Missing for the whole backoff: the venue is asked to cancel it by its id. "No such order" means gone.
+    ctx.now = 15_030_000;
+    ctx.venue.algoOrderByClientIdQueue.push(null);
+    ctx.venue.cancelAlgoOrderQueue.push(new FakeVenueError('Unknown order sent.', 'refused', -2011));
+    const third = await resolveStopOrder(ctx.deps, second);
+    expect(ctx.venue.calls.cancelAlgoOrder).toEqual([{ symbol: row.symbol, algoId: 1000000296245676 }]);
+    expect(third).toMatchObject({ status: 'cancelled', reason: 'gone' });
+    expect(third.reason).not.toBe('not_placed');
+
+    // The cancel is CONFIRMED: the stop did rest (the reads lagged). It is cancelled now, not "gone",
+    // so no second stop is ever placed beside a resting one.
+    const b = make();
+    b.ctx.now = 15_000_000;
+    b.ctx.venue.algoOrderByClientIdQueue.push(null);
+    const marked = await resolveStopOrder(b.ctx.deps, b.row);
+    b.ctx.now = 15_030_000;
+    b.ctx.venue.algoOrderByClientIdQueue.push(null);
+    b.ctx.venue.cancelAlgoOrderQueue.push(undefined as never);
+    const cancelled = await resolveStopOrder(b.ctx.deps, marked);
+    expect(cancelled).toMatchObject({ status: 'cancelled', reason: 'cancelled_unlisted', venueStatus: 'CANCELED' });
+
+    // The cancel has no clear answer: the row stays as it is.
+    const c = make();
+    c.ctx.now = 15_000_000;
+    c.ctx.venue.algoOrderByClientIdQueue.push(null);
+    const cMarked = await resolveStopOrder(c.ctx.deps, c.row);
+    c.ctx.now = 15_030_000;
+    c.ctx.venue.algoOrderByClientIdQueue.push(null);
+    c.ctx.venue.cancelAlgoOrderQueue.push(new FakeVenueError('timeout', 'unknown', null));
+    expect((await resolveStopOrder(c.ctx.deps, cMarked)).status).toBe('working');
+
+    // A stop that is listed again loses its mark.
+    const d = make();
+    d.ctx.now = 15_000_000;
+    d.ctx.venue.algoOrderByClientIdQueue.push(null);
+    const dMarked = await resolveStopOrder(d.ctx.deps, d.row);
+    d.ctx.now = 15_040_000;
+    d.ctx.venue.algoOrderByClientIdQueue.push({
+      algoId: 1000000296245676,
+      clientAlgoId: d.row.clientId,
+      symbol: d.row.symbol,
+      side: 'SELL',
+      type: 'STOP_MARKET',
+      algoStatus: 'NEW',
+      triggerPrice: 98,
+      quantity: d.row.qty,
+      reduceOnly: true,
+      closePosition: false,
+      workingType: 'CONTRACT_PRICE',
+      actualOrderId: null,
+    });
+    const back = await resolveStopOrder(d.ctx.deps, dMarked);
+    expect(back).toMatchObject({ status: 'working', reason: null });
+    expect(d.ctx.venue.calls.cancelAlgoOrder).toHaveLength(0);
+  });
+
+  it('17b. a stop whose claim grew old before the send is not sent on', async () => {
+    const ctx = makeContext();
+    const row = orderRow({ kind: 'stop', triggerPrice: 98 });
+    ctx.store.rows.set(ctx.store.key(row.venue, row.clientId), { ...row });
+    // The process stalls between the claim and the send.
+    const realClaim = ctx.store.claimLiveSend.bind(ctx.store);
+    ctx.store.claimLiveSend = async (q) => {
+      const claimed = await realClaim(q);
+      ctx.now = 1_005_001;
+      return claimed;
+    };
+    const res = await sendStopOrder(ctx.deps, row);
+    expect(ctx.venue.calls.stopMarketOrder).toHaveLength(0);
+    expect(res).toMatchObject({ status: 'pending', sentAt: null, attempts: 0 });
   });
 
   it('18. a triggered stop is filled from the fills of the order it created', async () => {

@@ -95,8 +95,22 @@ async function protectNow(deps: FollowerDeps, memory: FollowerMemory, trade: Liv
   }
 }
 
-export async function followerTick(deps: FollowerDeps, memory: FollowerMemory): Promise<TickReport> {
-  const venue = deps.venue.venue;
+export async function followerTick(given: FollowerDeps, memory: FollowerMemory): Promise<TickReport> {
+  const venue = given.venue.venue;
+  // Every step of this pass asks this right before an ENTRY order leaves: the state as it is THEN,
+  // not as it was when the pass began. A state that cannot be read allows nothing.
+  const deps: FollowerDeps = {
+    ...given,
+    entryAllowed: async () => {
+      if (given.enabled !== true) return false;
+      try {
+        const now = await given.store.getLiveState(venue);
+        return now.halted === false && !isLiveFlattenPending(now);
+      } catch {
+        return false;
+      }
+    },
+  };
 
   // 1. Read
   const state = await deps.store.getLiveState(venue);
@@ -436,6 +450,15 @@ export async function followerTick(deps: FollowerDeps, memory: FollowerMemory): 
   const pending = await deps.store.listLiveTradesWithoutResult(venue);
   for (const row of pending) {
     try {
+      if (row.flatAt !== null && deps.now() - row.flatAt > deps.config.resultGiveUpMs) {
+        // Given up: the loss or gain of this trade is not known and the recovery rule will not see it.
+        if (!memory.resultGivenUp.has(row.tradeId)) {
+          memory.resultGivenUp.add(row.tradeId);
+          deps.log('live_result_given_up', { tradeId: row.tradeId, symbol: row.symbol, flatAt: row.flatAt });
+          await deps.audit('live_result_given_up', row.symbol, { tradeId: row.tradeId, flatAt: row.flatAt });
+        }
+        continue;
+      }
       const after = await readTradeResult(deps, row);
       if (after.result !== null) {
         results += 1;

@@ -139,7 +139,12 @@ export async function settleEntry(
   // 2. Pending and unsent entry row
   let row = entry;
   if (row.status === 'pending' && row.sentAt === null) {
-    if (deps.now() - trade.paper.entryT > deps.config.maxEntryLagMs) {
+    // An entry adds exposure. It leaves only while it is fresh AND the follower may enter NOW: a
+    // halt or a flatten that came after this pass began, even from another step of this pass,
+    // stops it here, at the last moment before the send.
+    const fresh = !(deps.now() - trade.paper.entryT > deps.config.maxEntryLagMs);
+    const allowed = fresh && (deps.entryAllowed === undefined || (await deps.entryAllowed()) === true);
+    if (!allowed) {
       row = await abandonOrder(orderDepsOf(deps), row, 'abandoned');
     } else {
       row = await sendMarketOrder(orderDepsOf(deps), row);

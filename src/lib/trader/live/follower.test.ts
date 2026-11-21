@@ -1398,4 +1398,71 @@ describe('followerTick', () => {
     expect(h.store.trade('demo', ID(1)).phase).toBe('entering');
     expect(h.store.trades.has(`demo|${ID(2)}`)).toBe(false);
   });
+
+  it('49. review 2: an entry given back as unsent is NOT sent again after a halt set by another trade in the same pass', async () => {
+    const h = createHarness();
+    await protectedLong(h, ID(1));
+    // A second trade is entering: its entry row was given back as unsent in the pass before.
+    h.clock.advance(1000);
+    const eth = h.plannedTrade({
+      tradeId: ID(2),
+      symbol: 'ETHUSDT',
+      phase: 'entering',
+      paper: { entryPrice: 3000, entryT: h.clock.now, qty: 1, stopPrice: 2940, signalBarT: null, reason: null },
+      createdAt: h.clock.now,
+      updatedAt: h.clock.now,
+    });
+    h.paperLong(ID(2), { symbol: 'ETHUSDT', entryPrice: 3000, exitPlan: { timeStopAt: null, stopPrice: 2940 }, entryT: h.clock.now });
+    const entry = newOrderRow({ trade: eth, kind: 'entry', clientId: `le-${ID(2).replace(/-/g, '')}`, side: 'buy', qty: 0.09, triggerPrice: null, now: h.clock.now });
+    h.store.putOrder({ ...entry, reason: 'not_sent', claimedBy: 'instance-a1', claimedAt: h.clock.now });
+    // The first trade is liquidated: its step halts the follower in this very pass, before the second trade's step.
+    h.venue.liquidate('BNBUSDT', 96.9);
+    await h.tick(1000);
+    expect(h.store.halted).toBe('liquidated');
+    expect(h.venue.positionOf('ETHUSDT')).toBe(0);
+    expect(entryOrders(h)).toHaveLength(1);
+    expect(h.store.trade('demo', ID(2))).toMatchObject({ phase: 'ended', endReason: 'entry_not_placed' });
+  });
+
+  it('50. review 2: a halt that arrives while the leverage of a new entry is being set stops that entry', async () => {
+    const h = createHarness();
+    h.paperLong(ID(1), { entryT: h.clock.now });
+    const realLeverage = h.venue.setLeverage.bind(h.venue);
+    h.venue.setLeverage = async (symbol, leverage) => {
+      const answer = await realLeverage(symbol, leverage);
+      // The operator halts while this call is in flight.
+      await h.store.haltLive({ venue: 'demo', reason: 'operator', now: h.clock.now });
+      return answer;
+    };
+    await h.tick();
+    expect(h.venue.callCount('marketOrder')).toBe(0);
+    expect(h.store.trade('demo', ID(1))).toMatchObject({ phase: 'ended', endReason: 'entry_not_placed' });
+  });
+
+  it('50b. review 2: a flatten that is requested while the leverage of a new entry is being set stops that entry, also before the halt lands', async () => {
+    const h = createHarness();
+    h.paperLong(ID(1), { entryT: h.clock.now });
+    const realLeverage = h.venue.setLeverage.bind(h.venue);
+    h.venue.setLeverage = async (symbol, leverage) => {
+      const answer = await realLeverage(symbol, leverage);
+      h.store.state.flattenRequestedAt = h.clock.now;
+      h.store.state.flattenRequestedBy = 'owner';
+      return answer;
+    };
+    await h.tick();
+    expect(h.store.state.halted).toBe(false);
+    expect(h.venue.callCount('marketOrder')).toBe(0);
+    expect(h.store.trade('demo', ID(1))).toMatchObject({ phase: 'ended', endReason: 'entry_not_placed' });
+  });
+
+  it('51. review 2: a result that is given up is logged and audited once, and the result is not asked for again', async () => {
+    const h = createHarness();
+    h.plannedTrade({ tradeId: ID(1), phase: 'closed', active: false, closeSeq: 1, flatAt: h.clock.now - 600_001, entry: { qty: 2.8, avgPrice: 100, t: h.clock.now - 700_000 }, result: null });
+    h.store.closeSeqCounter = 1;
+    await h.tick(1000);
+    await h.tick(1000);
+    expect(h.logs.filter((l) => l.event === 'live_result_given_up')).toHaveLength(1);
+    expect(h.audits.filter((a) => a.kind === 'live_result_given_up')).toEqual([{ kind: 'live_result_given_up', symbol: 'BNBUSDT', detail: expect.objectContaining({ tradeId: ID(1) }) }]);
+    expect(h.venue.callCount('userTrades')).toBe(0);
+  });
 });

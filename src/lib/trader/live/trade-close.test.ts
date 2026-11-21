@@ -1388,4 +1388,47 @@ describe('trade-close', () => {
     }
     expect(g.store.calls.nextLiveCloseSeq ?? 0).toBe(0);
   });
+
+  it('48. review 2: on a flat coin a stop the venue answers nothing for is waited for: no halt, no cancel, only a mark on its row', async () => {
+    const h = await held();
+    h.venue.setQuote('BNBUSDT', 97.9, 97.91);
+    // The stop fired, and the venue's query does not show it (yet).
+    h.venue.algoOrderByClientId = async () => null;
+    for (let i = 0; i < 3; i++) {
+      expect(await watchTrade(h.deps, h.trade, h.tick(1000), false)).toBe(h.trade);
+    }
+    expect(h.store.halted).toBeNull();
+    expect(h.venue.callCount('forceOrders')).toBe(0);
+    expect(h.venue.callCount('cancelAlgoOrder')).toBe(0);
+    const row = (await h.store.getLiveOrder('demo', STOP_CLIENT_ALGO_ID))!;
+    expect(row.status).toBe('working');
+    expect(row.reason).toMatch(/^missing_since:\d+$/);
+  });
+
+  it('49. review 2: a stop of the trade that the venue still lists although its row ended is cancelled by its id, so the coin is freed', async () => {
+    const h = await held();
+    await flattenElsewhere(h);
+    const trade = closing(h);
+    // The row was ended (taken for gone) while the stop still rests on the venue.
+    const stop = (await h.store.getLiveOrder('demo', STOP_CLIENT_ALGO_ID))!;
+    h.store.putOrder({ ...stop, status: 'cancelled', reason: 'gone' });
+    expect(h.venue.snapshot().algoOrders).toHaveLength(1);
+
+    const first = await closeTrade(h.deps, trade, h.tick(1000));
+    expect(first.phase).toBe('closing');
+    expect(h.venue.calls.filter(([name]) => name === 'cancelAlgoOrder')).toEqual([['cancelAlgoOrder', { symbol: 'BNBUSDT', algoId: stop.venueOrderId }]]);
+    expect(h.venue.snapshot().algoOrders).toEqual([]);
+    const second = await closeTrade(h.deps, first, h.tick(1000));
+    expect(second.phase).toBe('closed');
+
+    // A stop of another trade, or a stray order that is not this trade's, is not touched by it.
+    const o = await held();
+    await dropStop(o);
+    await flattenElsewhere(o);
+    const other = closing(o);
+    o.venue.seedAlgo({ symbol: 'BNBUSDT', clientAlgoId: 'not-ours' });
+    const cancels = o.venue.callCount('cancelAlgoOrder');
+    expect((await closeTrade(o.deps, other, o.tick(1000))).phase).toBe('closing');
+    expect(o.venue.callCount('cancelAlgoOrder')).toBe(cancels);
+  });
 });

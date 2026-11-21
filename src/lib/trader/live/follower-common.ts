@@ -35,6 +35,8 @@ export interface FollowerMemory {
   /** When the reconcile outcome was last stored, and what was stored (the finding keys, joined). */
   reconcileAt: number | null;
   reconcileKey: string | null;
+  /** Finished trades whose result was given up, each logged and audited once. */
+  resultGivenUp: Set<string>;
   /** When the account was first read clean during the pending flatten, by its request time. */
   flattenCleanAt: { requestedAt: number; t: number } | null;
 }
@@ -46,6 +48,7 @@ export function newFollowerMemory(): FollowerMemory {
     nakedKey: null,
     reconcileAt: null,
     reconcileKey: null,
+    resultGivenUp: new Set(),
     flattenCleanAt: null,
   };
 }

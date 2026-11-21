@@ -124,7 +124,21 @@ async function settleMarketOrder(
   }
 }
 
-async function readStopState(deps: OrderDeps, row: LiveOrderRecord): Promise<void> {
+/** The mark a working stop carries while the venue does not show it: 'missing_since:<epoch ms>'. */
+export const STOP_MISSING_PREFIX = 'missing_since:';
+
+/** When a working stop was first found missing at the venue, or null when it carries no such mark. */
+export function stopMissingSince(row: Pick<LiveOrderRecord, 'reason'>): number | null {
+  if (typeof row.reason !== 'string' || !row.reason.startsWith(STOP_MISSING_PREFIX)) return null;
+  const t = Number(row.reason.slice(STOP_MISSING_PREFIX.length));
+  return Number.isFinite(t) ? t : null;
+}
+
+/**
+ * Reads what became of a stop. `goneConfirmed` is true when the venue has just answered a cancel
+ * of this stop with "no such order" (-2011).
+ */
+async function readStopState(deps: OrderDeps, row: LiveOrderRecord, goneConfirmed = false): Promise<void> {
   let found: PortAlgoOrder | null = null;
   try {
     found = await deps.venue.algoOrderByClientId(row.clientId);
@@ -135,38 +149,68 @@ async function readStopState(deps: OrderDeps, row: LiveOrderRecord): Promise<voi
 
   if (found === null) {
     const isBelieved = row.sentAt !== null && deps.now() - row.sentAt >= deps.config.retryBackoffMs;
-    if (isBelieved && row.venueOrderId === null) {
-      await deps.store.recordLiveOrderResult({
-        venue: row.venue,
-        clientId: row.clientId,
-        owner: deps.owner,
-        now: deps.now(),
-        patch: {
-          status: 'rejected',
-          reason: 'not_placed',
-        },
-      });
-    } else if (isBelieved) {
-      // The venue held this stop once and knows it no more. It is gone: the row ends, so that the
-      // trade can place the next stop (or free its coin) and does not wait for ever.
-      await deps.store.recordLiveOrderResult({
-        venue: row.venue,
-        clientId: row.clientId,
-        owner: deps.owner,
-        now: deps.now(),
-        patch: {
-          status: 'cancelled',
-          reason: 'gone',
-        },
-      });
-      deps.log('live_stop_gone', { clientId: row.clientId, venueOrderId: row.venueOrderId });
-    } else {
-      deps.log('live_stop_missing_at_venue', { clientId: row.clientId, venueOrderId: row.venueOrderId });
+    const own = { venue: row.venue, clientId: row.clientId, owner: deps.owner };
+    if (row.venueOrderId === null) {
+      // Never confirmed by the venue: after the backoff it was never placed.
+      if (isBelieved) {
+        await deps.store.recordLiveOrderResult({ ...own, now: deps.now(), patch: { status: 'rejected', reason: 'not_placed' } });
+      } else {
+        deps.log('live_stop_missing_at_venue', { clientId: row.clientId, venueOrderId: row.venueOrderId });
+      }
+      return;
     }
+
+    // The venue held this stop once and does not show it now.
+    if (goneConfirmed) {
+      // It has just refused a cancel of it as "no such order": gone.
+      await deps.store.recordLiveOrderResult({ ...own, now: deps.now(), patch: { status: 'cancelled', reason: 'gone' } });
+      deps.log('live_stop_gone', { clientId: row.clientId, venueOrderId: row.venueOrderId, how: 'cancel_refused' });
+      return;
+    }
+    // ONE empty read proves nothing (a list and a query can both lag). The first one only marks
+    // the row. A second one, `retryBackoffMs` later, lets the follower ask the venue to cancel the
+    // stop by its id: a confirmed cancel means it rested and is cancelled now, and "no such order"
+    // means it is gone. Either way the row ends on the venue's own word, never on a guess, and no
+    // second stop is placed beside one that still rests.
+    const since = stopMissingSince(row);
+    if (since === null) {
+      await deps.store.recordLiveOrderResult({ ...own, now: deps.now(), patch: { reason: `${STOP_MISSING_PREFIX}${deps.now()}` } });
+      deps.log('live_stop_missing_at_venue', { clientId: row.clientId, venueOrderId: row.venueOrderId });
+      return;
+    }
+    if (deps.now() - since < deps.config.retryBackoffMs) {
+      return;
+    }
+    try {
+      await deps.venue.cancelAlgoOrder({ symbol: row.symbol, algoId: row.venueOrderId });
+    } catch (err) {
+      if (deps.venue.codeOf(err) === ORDER_GONE_CODE && deps.venue.outcomeOf(err) === 'refused') {
+        await deps.store.recordLiveOrderResult({ ...own, now: deps.now(), patch: { status: 'cancelled', reason: 'gone' } });
+        deps.log('live_stop_gone', { clientId: row.clientId, venueOrderId: row.venueOrderId, how: 'missing_then_cancel_refused' });
+      } else {
+        deps.log('live_stop_cancel_failed', { outcome: deps.venue.outcomeOf(err), code: deps.venue.codeOf(err) });
+      }
+      return;
+    }
+    await deps.store.recordLiveOrderResult({
+      ...own,
+      now: deps.now(),
+      patch: { status: 'cancelled', reason: 'cancelled_unlisted', venueStatus: 'CANCELED' },
+    });
+    deps.log('live_stop_cancelled_unlisted', { clientId: row.clientId, venueOrderId: row.venueOrderId });
     return;
   }
 
   if (found.algoStatus === 'NEW') {
+    if (row.status === 'working' && stopMissingSince(row) !== null) {
+      await deps.store.recordLiveOrderResult({
+        venue: row.venue,
+        clientId: row.clientId,
+        owner: deps.owner,
+        now: deps.now(),
+        patch: { reason: null, venueStatus: 'NEW' },
+      });
+    }
     if (row.status !== 'working') {
       await deps.store.recordLiveOrderResult({
         venue: row.venue,
@@ -593,7 +637,7 @@ export async function cancelStopOrder(deps: OrderDeps, row: LiveOrderRecord): Pr
     const outcome = deps.venue.outcomeOf(cancelError);
     if (code === ORDER_GONE_CODE && outcome === 'refused') {
       // Gone already: cancelled before, or triggered. The state says which.
-      await readStopState(deps, row);
+      await readStopState(deps, row, true);
     } else {
       deps.log('live_stop_cancel_failed', { outcome, code });
     }
