@@ -205,6 +205,12 @@ R7.2 A mean over no trade, and a bound that is not a number, fail their clause. 
 R7.3 The bootstrap draw of rule 7 for a trial with fewer than two days, rng.integers(0, 1, ...), takes no random
      bits from numpy's generator (the range holds one value), so the stream of the next trial does not depend on
      whether that draw was made. The code makes it all the same, as the text says.
+R7.4 "when its mean net return over all trades is at or below zero it counts as a fail for closing the route". An
+     INCONCLUSIVE trial without a trade has no mean: it is read as at or below zero and counts as a fail for closing
+     the route (a rule that never fires has no use, as the text says of clause (c)). The route is closed when each
+     of the three trials is a FAIL or counts as one.
+R7.5 [RESULT] The bars of clauses (a) and (e) are compared with the mean as numpy.mean gives it in float64, with no
+     tolerance. A mean that equals the bar on paper can fall one unit in the last place below it and fail.
 
 RULE 8, REPORTED AND NOT JUDGED (definitions the text does not give, none of them touches a verdict)
 

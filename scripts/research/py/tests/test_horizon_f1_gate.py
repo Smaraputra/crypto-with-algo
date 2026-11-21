@@ -338,6 +338,27 @@ def test_the_model_of_a_day_sees_only_earlier_days(kept):
     assert np.array_equal(later.days[1].models["full"].coef, base.days[1].models["full"].coef)
 
 
+def test_a_judged_day_that_is_itself_a_kept_day_does_not_train_its_own_model(kept):
+    """Day 8 of the span is a kept training day AND a judged day: its model is fitted on days 1, 3 and 5 only."""
+    d = day_at(8)
+    assert kept[d] and d in gate.judged_days()
+    p = Synth()
+    got = gate.run_fit(p, 10, kept=kept, days=[d])
+    assert_run(got, ref_run(Synth(), 10, "usable", None, kept, [d]))
+    assert got.days[0].train_days == (day_at(1), day_at(3), day_at(5))
+    # the judged day's block is read once, for its forecasts, and never as a training day
+    assert sorted({day for day, _ in p.calls}) == [day_at(1), day_at(3), day_at(5), d]
+    changed = gate.run_fit(Synth(scramble_from=d), 10, kept=kept, days=[d])
+    assert np.array_equal(changed.days[0].models["full"].coef, got.days[0].models["full"].coef)
+    assert changed.days[0].models["full"].valid_sse == got.days[0].models["full"].valid_sse
+    assert changed.days[0].sst != got.days[0].sst
+    # and under a null as well
+    full = gate.null_run(Synth(), 10, "full_null", 5, kept=kept, days=[d])
+    full_changed = gate.null_run(Synth(scramble_from=d), 10, "full_null", 5, kept=kept, days=[d])
+    assert_run(full, ref_run(Synth(), 10, "full_null", gate.null_offsets(5), kept, [d]))
+    assert full.sst != full_changed.sst
+
+
 def test_the_provider_is_asked_only_for_what_a_day_needs(kept):
     p = Synth()
     got = gate.run_fit(p, 10, kept=kept, days=DAYS)
