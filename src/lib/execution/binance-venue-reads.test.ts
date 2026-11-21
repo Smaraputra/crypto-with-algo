@@ -1467,4 +1467,157 @@ describe('binance-venue-reads', () => {
       expect(() => parseVenueAlgoOrder({ ...algo, origQty: bad })).toThrow(VenueError);
     }
   });
+
+  it('27. probe of 2026-11-21: the rows the demo venue really gave are read', async () => {
+    const stub = createStubRequester('demo');
+    const reads = new VenueReads(stub);
+    const resting = {
+      algoId: 1000000296245676,
+      clientAlgoId: 'lp-stop-1795245373350',
+      algoType: 'CONDITIONAL',
+      orderType: 'STOP_MARKET',
+      symbol: 'XRPUSDT',
+      side: 'SELL',
+      positionSide: 'BOTH',
+      timeInForce: 'GTC',
+      quantity: '8.9',
+      algoStatus: 'NEW',
+      actualOrderId: '',
+      actualQty: '0.0',
+      triggerPrice: '0.8695',
+      price: '0.0',
+      icebergQuantity: null,
+      workingType: 'CONTRACT_PRICE',
+      closePosition: false,
+      priceProtect: false,
+      reduceOnly: true,
+      triggerTime: 0,
+    };
+    stub.enqueue([resting]);
+    expect(await reads.openAlgoOrders('XRPUSDT')).toEqual([
+      {
+        algoId: 1000000296245676,
+        clientAlgoId: 'lp-stop-1795245373350',
+        symbol: 'XRPUSDT',
+        side: 'SELL',
+        type: 'STOP_MARKET',
+        algoStatus: 'NEW',
+        triggerPrice: 0.8695,
+        quantity: 8.9,
+        reduceOnly: true,
+        closePosition: false,
+        workingType: 'CONTRACT_PRICE',
+        actualOrderId: null,
+      },
+    ]);
+    stub.enqueue({ ...resting, algoStatus: 'CANCELED' });
+    expect(await reads.algoOrderByClientId('lp-stop-1795245373350')).toMatchObject({ algoStatus: 'CANCELED', actualOrderId: null });
+
+    // An unknown order and an unknown conditional order both answer 400 with -2013.
+    stub.enqueueError(venueErr(-2013, 400, 'Order does not exist.'));
+    expect(await reads.algoOrderByClientId('lp-none-1')).toBeNull();
+    stub.enqueueError(venueErr(-2013, 400, 'Order does not exist.'));
+    expect(await reads.orderByClientId('XRPUSDT', 'lp-none-1')).toBeNull();
+
+    // A held position, and a symbol configuration as a new demo account starts (cross margin at 20x).
+    stub.enqueue([
+      {
+        symbol: 'XRPUSDT',
+        positionSide: 'BOTH',
+        positionAmt: '8.9',
+        entryPrice: '0.8974',
+        markPrice: '0.89607217',
+        unRealizedProfit: '-0.01181768',
+        liquidationPrice: '0.7205539',
+        isolatedMargin: '1.59417726',
+        notional: '7.97504231',
+        isolatedWallet: '1.60599494',
+      },
+    ]);
+    expect(await reads.openPositions()).toEqual([
+      {
+        symbol: 'XRPUSDT',
+        positionSide: 'BOTH',
+        positionAmt: 8.9,
+        entryPrice: 0.8974,
+        markPrice: 0.89607217,
+        liquidationPrice: 0.7205539,
+        isolatedMargin: 1.59417726,
+        isolatedWallet: 1.60599494,
+        unrealizedProfit: -0.01181768,
+        notional: 7.97504231,
+      },
+    ]);
+    stub.enqueue([{ symbol: 'XRPUSDT', marginType: 'CROSSED', isAutoAddMargin: false, leverage: 20, maxNotionalValue: '500000' }]);
+    expect(await reads.symbolConfig('XRPUSDT')).toEqual({ symbol: 'XRPUSDT', marginType: 'CROSSED', leverage: 20, maxNotionalValue: 500000 });
+  });
+
+  it('28. probe of 2026-11-21: a stop that triggered reads FINISHED and names the order it created', async () => {
+    const stub = createStubRequester('demo');
+    const reads = new VenueReads(stub);
+    stub.enqueue({
+      algoId: 1000000296251561,
+      clientAlgoId: 'lp-near-1795245749537',
+      algoType: 'CONDITIONAL',
+      orderType: 'STOP_MARKET',
+      symbol: 'XRPUSDT',
+      side: 'SELL',
+      positionSide: 'BOTH',
+      quantity: '8.9',
+      algoStatus: 'FINISHED',
+      actualOrderId: '3547379184',
+      actualPrice: '0.89860',
+      actualQty: '8.9',
+      actualType: 'MARKET',
+      triggerPrice: '0.8986',
+      workingType: 'CONTRACT_PRICE',
+      closePosition: false,
+      priceProtect: false,
+      reduceOnly: true,
+      triggerTime: 1795245996516,
+    });
+    expect(await reads.algoOrderByClientId('lp-near-1795245749537')).toEqual({
+      algoId: 1000000296251561,
+      clientAlgoId: 'lp-near-1795245749537',
+      symbol: 'XRPUSDT',
+      side: 'SELL',
+      type: 'STOP_MARKET',
+      algoStatus: 'FINISHED',
+      triggerPrice: 0.8986,
+      quantity: 8.9,
+      reduceOnly: true,
+      closePosition: false,
+      workingType: 'CONTRACT_PRICE',
+      actualOrderId: 3547379184,
+    });
+    // The fill of the order the stop created.
+    stub.enqueue([
+      {
+        symbol: 'XRPUSDT',
+        id: 189231631,
+        orderId: 3547379184,
+        side: 'SELL',
+        price: '0.8986',
+        qty: '8.9',
+        realizedPnl: '0.00178000',
+        commission: '0.00319901',
+        commissionAsset: 'USDT',
+        time: 1795245996531,
+      },
+    ]);
+    expect(await reads.userTrades({ symbol: 'XRPUSDT', orderId: 3547379184 })).toEqual([
+      {
+        id: 189231631,
+        orderId: 3547379184,
+        symbol: 'XRPUSDT',
+        side: 'SELL',
+        price: 0.8986,
+        qty: 8.9,
+        realizedPnl: 0.00178,
+        commission: 0.00319901,
+        commissionAsset: 'USDT',
+        time: 1795245996531,
+      },
+    ]);
+  });
 });

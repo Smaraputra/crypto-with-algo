@@ -768,4 +768,83 @@ describe('binance-venue-writes', () => {
     stub.enqueue({ code: -4028, msg: 'Leverage 30 is not valid' });
     await expect(writes.setLeverage('BTCUSDT', 30)).rejects.toMatchObject(unknownOutcome);
   });
+
+  it('18. probe of 2026-11-21: the answers the demo venue really gave are accepted, and its 16 digit algo id is passed on', async () => {
+    const stub = createStubRequester('demo');
+    const writes = new VenueWrites(stub);
+
+    // POST /fapi/v1/marginType
+    stub.enqueue({ code: 200, msg: 'success' });
+    expect(await writes.setIsolatedMargin('XRPUSDT')).toBe('set');
+    // POST /fapi/v1/leverage
+    stub.enqueue({ symbol: 'XRPUSDT', leverage: 5, maxNotionalValue: '8000000' });
+    expect(await writes.setLeverage('XRPUSDT', 5)).toEqual({ leverage: 5, maxNotionalValue: 8000000 });
+    // POST /fapi/v1/order, a market entry (the answer has no average price)
+    stub.enqueue({
+      orderId: 3547374562,
+      symbol: 'XRPUSDT',
+      status: 'FILLED',
+      clientOrderId: 'lp-entry-1795245373350',
+      price: '0.0000',
+      origQty: '8.9',
+      executedQty: '8.9',
+      cumQty: '8.9',
+      timeInForce: 'GTC',
+      type: 'MARKET',
+      reduceOnly: false,
+      closePosition: false,
+      side: 'BUY',
+      positionSide: 'BOTH',
+      origType: 'MARKET',
+      updateTime: 1795245379399,
+    });
+    expect(
+      await writes.marketOrder({ symbol: 'XRPUSDT', side: 'BUY', quantity: 8.9, reduceOnly: false, clientOrderId: 'lp-entry-1795245373350' })
+    ).toMatchObject({ orderId: 3547374562, status: 'FILLED', executedQty: 8.9, avgPrice: 0 });
+    // POST /fapi/v1/algoOrder
+    stub.enqueue({
+      algoId: 1000000296245676,
+      clientAlgoId: 'lp-stop-1795245373350',
+      algoType: 'CONDITIONAL',
+      orderType: 'STOP_MARKET',
+      symbol: 'XRPUSDT',
+      side: 'SELL',
+      positionSide: 'BOTH',
+      quantity: '8.9',
+      algoStatus: 'NEW',
+      triggerPrice: '0.8695',
+      workingType: 'CONTRACT_PRICE',
+      closePosition: false,
+      priceProtect: false,
+      reduceOnly: true,
+    });
+    expect(
+      await writes.stopMarketOrder({ symbol: 'XRPUSDT', side: 'SELL', triggerPrice: 0.8695, quantity: 8.9, clientAlgoId: 'lp-stop-1795245373350' })
+    ).toEqual({ algoId: 1000000296245676, clientAlgoId: 'lp-stop-1795245373350' });
+    // DELETE /fapi/v1/algoOrder: the code is a string, the id has 16 digits
+    stub.enqueue({ algoId: 1000000296245676, clientAlgoId: 'lp-stop-1795245373350', code: '200', msg: 'success' });
+    await expect(writes.cancelAlgoOrder({ symbol: 'XRPUSDT', algoId: 1000000296245676 })).resolves.toBeUndefined();
+    expect(stub.calls[4].params).toEqual({ symbol: 'XRPUSDT', algoId: 1000000296245676 });
+    // DELETE /fapi/v1/allOpenOrders
+    stub.enqueue({ code: 200, msg: 'The operation of cancel all open order is done.' });
+    await expect(writes.cancelAllOpenOrders('XRPUSDT')).resolves.toBeUndefined();
+
+    // A reduce-only exit asked for twice the position: the venue cuts it to the position and fills
+    // it. The echo is not the order that was sent, so the outcome is unknown and the follower asks.
+    stub.enqueue({
+      orderId: 3547374672,
+      symbol: 'XRPUSDT',
+      status: 'FILLED',
+      clientOrderId: 'lp-exit2x-1795245373350',
+      origQty: '8.9',
+      executedQty: '8.9',
+      type: 'MARKET',
+      reduceOnly: true,
+      side: 'SELL',
+      updateTime: 1795245384239,
+    });
+    await expect(
+      writes.marketOrder({ symbol: 'XRPUSDT', side: 'SELL', quantity: 17.8, reduceOnly: true, clientOrderId: 'lp-exit2x-1795245373350' })
+    ).rejects.toMatchObject({ name: 'VenueError', status: 200, code: null });
+  });
 });
