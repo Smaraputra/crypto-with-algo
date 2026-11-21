@@ -1635,4 +1635,41 @@ describe('orders', () => {
     expect(res.reason).toBe('not_sent');
     expect(fresh.venue.calls.stopMarketOrder).toHaveLength(1);
   });
+
+  it('33. the values written are ones the store accepts: an order without an update time is recorded with a null time', async () => {
+    // The real store refuses a venueT that is not above 0. A fill must never fail to be recorded for that.
+    const ctx = makeContext();
+    const row = orderRow();
+    ctx.store.rows.set(ctx.store.key(row.venue, row.clientId), { ...row });
+    const realRecord = ctx.store.recordLiveOrderResult.bind(ctx.store);
+    const patches: PortOrderPatch[] = [];
+    ctx.store.recordLiveOrderResult = async (q) => {
+      patches.push(q.patch);
+      for (const name of ['avgPrice', 'venueBid', 'venueAsk', 'venueT'] as const) {
+        const value = q.patch[name];
+        if (value !== undefined && value !== null && !(value > 0)) {
+          throw new RangeError(`${name} must be above 0 or null`);
+        }
+      }
+      return realRecord(q);
+    };
+    ctx.venue.bookTickerQueue.push({ bid: 99.99, ask: 100, time: 0 });
+    ctx.venue.marketOrderQueue.push({
+      orderId: 5,
+      clientOrderId: row.clientId,
+      symbol: 'BNBUSDT',
+      status: 'FILLED',
+      side: 'BUY',
+      origQty: 2.8,
+      executedQty: 2.8,
+      avgPrice: 100.02,
+      reduceOnly: false,
+      updateTime: 0,
+    });
+    const res = await sendMarketOrder(ctx.deps, row);
+    expect(res.status).toBe('filled');
+    expect(res.venueT).toBeNull();
+    expect(patches).toHaveLength(1);
+    expect(patches[0].venueT).toBeNull();
+  });
 });

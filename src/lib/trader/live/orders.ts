@@ -70,7 +70,8 @@ async function settleMarketOrder(
           avgPrice,
           venueOrderId: order.orderId,
           venueStatus: order.status,
-          venueT: order.updateTime,
+          // The store takes a time above 0 or null. An order without an update time has none.
+          venueT: order.updateTime > 0 ? order.updateTime : null,
         },
       });
     } else {
