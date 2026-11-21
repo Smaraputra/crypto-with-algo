@@ -17,7 +17,7 @@ export interface TrailPageProps {
 
 export default async function TrailPage(props: TrailPageProps) {
   const admin = await requireAdmin();
-  if (!admin.ok) redirect('/dashboard');
+  if (!admin.ok) redirect('/market');
 
   const { positionId } = await props.params;
   const sp = await props.searchParams;
