@@ -19,6 +19,11 @@ import {
   formatVenueNumber,
   VenueTransport,
   type Venue,
+  MAX_BAN_MS,
+  CLOCK_MAX_ROUND_TRIP_MS,
+  OUTCOME_UNKNOWN_CODES,
+  RESERVED_PARAMS,
+  venueOutcome,
 } from './binance-venue-core';
 
 interface RecordedCall {
@@ -979,8 +984,8 @@ describe('binance venue core transport', () => {
     expect(tZero.pause()).toEqual({ reason: 'rate_limit', until: now() + 60_000 });
   });
 
-  it('21. 418 pauses as banned for Retry-After or 600 s, capped at MAX_PAUSE_MS, and a later 429 never replaces or shortens it', async () => {
-    // (a) 418 with retry-after: 99999 -> reason 'banned', until = now + MAX_PAUSE_MS (3_600_000)
+  it('21. 418 pauses as banned for Retry-After or 600 s, and a later 429 never replaces or shortens it', async () => {
+    // (a) 418 with retry-after: 99999 -> reason 'banned', until = now + 99_999_000 (a ban is not cut to one hour)
     // 418 without header -> now + 600_000
     const stub = createFetchStub();
     const now = createNowStub(1_000_000);
@@ -995,7 +1000,7 @@ describe('binance venue core transport', () => {
 
     stub.queue.push({ status: 418, body: 'banned', headers: { 'retry-after': '99999' } });
     await expect(transportA.request('GET', '/fapi/v1/ping', undefined, { signed: false })).rejects.toThrow(VenueError);
-    expect(transportA.pause()).toEqual({ reason: 'banned', until: now() + MAX_PAUSE_MS });
+    expect(transportA.pause()).toEqual({ reason: 'banned', until: now() + 99_999_000 });
 
     const transportNoHeader = new VenueTransport({
       venue: 'demo',
@@ -1482,5 +1487,395 @@ describe('binance venue core transport', () => {
       }
     );
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  // ---- Review of 2026-11-21 (Opus). Each test below pins one finding. ----
+
+  function build(over: Partial<ConstructorParameters<typeof VenueTransport>[0]> = {}) {
+    const stub = createFetchStub();
+    const now = createNowStub(1_000_000);
+    const transport = new VenueTransport({
+      venue: 'demo',
+      apiKey: DEFAULT_API_KEY,
+      apiSecret: DEFAULT_API_SECRET,
+      fetchImpl: stub.fetchImpl,
+      now,
+      ...over,
+    });
+    return { stub, now, transport };
+  }
+
+  it('29. review: every POST and DELETE is a write whatever the caller says, and a write is always signed', async () => {
+    const readOnly = build();
+    // No options at all, write: false and write: undefined: none of them turns a POST into a read.
+    for (const options of [undefined, {}, { write: false }, { write: undefined }, { signed: true }]) {
+      await expect(
+        readOnly.transport.request('POST', '/fapi/v1/order', { symbol: 'BTCUSDT' }, options)
+      ).rejects.toBeInstanceOf(VenueWritesDisabledError);
+      await expect(
+        readOnly.transport.request('DELETE', '/fapi/v1/algoOrder', { algoId: 1 }, options)
+      ).rejects.toBeInstanceOf(VenueWritesDisabledError);
+    }
+    // A GET marked as a write is refused too.
+    await expect(
+      readOnly.transport.request('GET', '/fapi/v1/order', { symbol: 'BTCUSDT' }, { write: true })
+    ).rejects.toBeInstanceOf(VenueWritesDisabledError);
+    // Nothing was fetched, not even the clock.
+    expect(readOnly.stub.calls).toHaveLength(0);
+
+    // With writes on, a POST without the flag still passes the write-only clock check.
+    const writer = build({ writesEnabled: true });
+    writer.stub.queue.push({ status: 200, body: { serverTime: 1_001_500 } });
+    await expect(writer.transport.request('POST', '/fapi/v1/order', { symbol: 'BTCUSDT' })).rejects.toMatchObject({
+      name: 'VenuePausedError',
+      reason: 'clock',
+    });
+    expect(writer.stub.calls.map((c) => c.url)).toEqual(['https://demo-fapi.binance.com/fapi/v1/time']);
+
+    // A write that asks to go unsigned is refused before anything is sent.
+    const unsigned = build({ writesEnabled: true });
+    await expect(
+      unsigned.transport.request('POST', '/fapi/v1/order', { symbol: 'BTCUSDT' }, { signed: false })
+    ).rejects.toBeInstanceOf(RangeError);
+    await expect(
+      unsigned.transport.request('DELETE', '/fapi/v1/allOpenOrders', { symbol: 'BTCUSDT' }, { signed: false, write: true })
+    ).rejects.toBeInstanceOf(RangeError);
+    expect(unsigned.stub.calls).toHaveLength(0);
+
+    // writesEnabled is on only for the boolean true.
+    expect(build({ writesEnabled: 'true' as never }).transport.writesEnabled).toBe(false);
+    expect(build({ writesEnabled: 1 as never }).transport.writesEnabled).toBe(false);
+  });
+
+  it('30. review: a 429 or 418 answered to the automatic clock measurement stops the read that asked for it', async () => {
+    for (const status of [418, 429]) {
+      const { stub, now, transport } = build();
+      stub.queue.push({ status: 200, body: { serverTime: 1_000_000 } });
+      stub.queue.push({ status: 200, body: [] });
+      await transport.request('GET', '/fapi/v3/positionRisk');
+      expect(stub.calls).toHaveLength(2);
+
+      // The offset is old now, so the next signed read measures again, and that is answered with a ban.
+      now.advance(CLOCK_MAX_AGE_MS + 1);
+      stub.queue.push({ status, body: { code: -1003, msg: 'Too many requests' } });
+      await expect(transport.request('GET', '/fapi/v3/positionRisk')).rejects.toMatchObject({
+        name: 'VenuePausedError',
+        reason: status === 418 ? 'banned' : 'rate_limit',
+      });
+      // One more call only: the time endpoint. The read itself was never sent.
+      expect(stub.calls).toHaveLength(3);
+      expect(stub.calls[2].url).toBe('https://demo-fapi.binance.com/fapi/v1/time');
+      expect(transport.pause()).not.toBeNull();
+      // And nothing else goes out during the pause.
+      await expect(transport.request('GET', '/fapi/v3/positionRisk')).rejects.toBeInstanceOf(VenuePausedError);
+      expect(stub.calls).toHaveLength(3);
+    }
+  });
+
+  it('31. review: a ban lasts as long as the venue says, up to three days, by the header or by the message', async () => {
+    // Three days by the header: not cut to an hour.
+    const a = build();
+    a.stub.queue.push({ status: 418, body: { code: -1003, msg: 'banned' }, headers: { 'retry-after': '259200' } });
+    await expect(a.transport.request('GET', '/fapi/v1/ping', undefined, { signed: false })).rejects.toThrow(VenueError);
+    expect(a.transport.pause()).toEqual({ reason: 'banned', until: 1_000_000 + 259_200_000 });
+    expect(MAX_BAN_MS).toBe(259_200_000);
+
+    // Longer than three days is cut to three days.
+    const b = build();
+    b.stub.queue.push({ status: 418, body: { code: -1003, msg: 'banned' }, headers: { 'retry-after': '400000' } });
+    await expect(b.transport.request('GET', '/fapi/v1/ping', undefined, { signed: false })).rejects.toThrow(VenueError);
+    expect(b.transport.pause()).toEqual({ reason: 'banned', until: 1_000_000 + MAX_BAN_MS });
+
+    // No header: the end of the ban is read from the venue's message.
+    const c = build({ now: createNowStub(1_699_999_000_000) });
+    c.stub.queue.push({
+      status: 418,
+      body: { code: -1003, msg: 'Way too many requests; IP(1.2.3.4) banned until 1700000000000. Please use the websocket.' },
+    });
+    await expect(c.transport.request('GET', '/fapi/v1/ping', undefined, { signed: false })).rejects.toThrow(VenueError);
+    expect(c.transport.pause()).toEqual({ reason: 'banned', until: 1_700_000_000_000 });
+
+    // Header and message disagree: the later end wins.
+    const d = build({ now: createNowStub(1_699_999_000_000) });
+    d.stub.queue.push({
+      status: 418,
+      body: { code: -1003, msg: 'banned until 1700000000000' },
+      headers: { 'retry-after': '5' },
+    });
+    await expect(d.transport.request('GET', '/fapi/v1/ping', undefined, { signed: false })).rejects.toThrow(VenueError);
+    expect(d.transport.pause()).toEqual({ reason: 'banned', until: 1_700_000_000_000 });
+
+    // The header is the later end this time: it wins over an earlier "banned until".
+    const d2 = build({ now: createNowStub(1_699_999_990_000) });
+    d2.stub.queue.push({
+      status: 418,
+      body: { code: -1003, msg: 'banned until 1700000000000' },
+      headers: { 'retry-after': '600' },
+    });
+    await expect(d2.transport.request('GET', '/fapi/v1/ping', undefined, { signed: false })).rejects.toThrow(VenueError);
+    expect(d2.transport.pause()).toEqual({ reason: 'banned', until: 1_699_999_990_000 + 600_000 });
+
+    // A 3xx answer (a runtime that hands a redirect back instead of failing) is an error, never a success.
+    const r = build();
+    r.stub.queue.push({ status: 302, body: { ok: true } });
+    await expect(r.transport.request('GET', '/fapi/v1/ping', undefined, { signed: false })).rejects.toMatchObject({
+      name: 'VenueError',
+      status: 302,
+      code: null,
+    });
+    r.stub.queue.push({ status: 199, body: {} });
+    await expect(r.transport.request('GET', '/fapi/v1/ping', undefined, { signed: false })).rejects.toMatchObject({
+      status: 199,
+    });
+
+    // A "banned until" time in the past does not shorten the default.
+    const e = build({ now: createNowStub(1_700_000_500_000) });
+    e.stub.queue.push({ status: 418, body: { code: -1003, msg: 'banned until 1700000000000' } });
+    await expect(e.transport.request('GET', '/fapi/v1/ping', undefined, { signed: false })).rejects.toThrow(VenueError);
+    expect(e.transport.pause()).toEqual({ reason: 'banned', until: 1_700_000_500_000 + BAN_DEFAULT_PAUSE_MS });
+
+    // A 429 is still cut to one hour.
+    const f = build();
+    f.stub.queue.push({ status: 429, body: { code: -1003, msg: 'slow down' }, headers: { 'retry-after': '99999' } });
+    await expect(f.transport.request('GET', '/fapi/v1/ping', undefined, { signed: false })).rejects.toThrow(VenueError);
+    expect(f.transport.pause()).toEqual({ reason: 'rate_limit', until: 1_000_000 + MAX_PAUSE_MS });
+
+    // pause() hands out a copy: changing it changes nothing.
+    const copy = f.transport.pause()!;
+    copy.until = 0;
+    expect(f.transport.pause()).toEqual({ reason: 'rate_limit', until: 1_000_000 + MAX_PAUSE_MS });
+  });
+
+  it('32. review: venueOutcome tells not sent, refused and unknown apart, and the venue message is kept', async () => {
+    expect(venueOutcome(new VenueWritesDisabledError('x'))).toBe('not_sent');
+    expect(venueOutcome(new VenuePausedError('x', 'clock', 1))).toBe('not_sent');
+    expect(venueOutcome(new RangeError('x'))).toBe('not_sent');
+
+    expect(venueOutcome(new VenueError('x', 400, -2019))).toBe('refused');
+    expect(venueOutcome(new VenueError('x', 400, -2021))).toBe('refused');
+    expect(venueOutcome(new VenueError('x', 400, -1021))).toBe('refused');
+    expect(venueOutcome(new VenueError('x', 429, -1003))).toBe('refused');
+    expect(venueOutcome(new VenueError('x', 418, -1003))).toBe('refused');
+
+    // The venue's own "I do not know" codes, a venue timeout, every 5xx, a 3xx and an unreadable 2xx.
+    expect(OUTCOME_UNKNOWN_CODES).toEqual([-1000, -1001, -1006, -1007, -1008, -4116]);
+    for (const code of OUTCOME_UNKNOWN_CODES) {
+      expect(venueOutcome(new VenueError('x', 400, code))).toBe('unknown');
+    }
+    expect(venueOutcome(new VenueError('x', 408, -1007))).toBe('unknown');
+    expect(venueOutcome(new VenueError('x', 408, -2019))).toBe('unknown');
+    expect(venueOutcome(new VenueError('x', 500, -2019))).toBe('unknown');
+    expect(venueOutcome(new VenueError('x', 503, null))).toBe('unknown');
+    expect(venueOutcome(new VenueError('x', 302, null))).toBe('unknown');
+    expect(venueOutcome(new VenueError('x', 200, null))).toBe('unknown');
+    // A 4xx without a whole-number code is not the venue's refusal.
+    expect(venueOutcome(new VenueError('x', 400, null))).toBe('unknown');
+    expect(venueOutcome(new VenueError('x', 403, null))).toBe('unknown');
+    expect(venueOutcome(new VenueError('x', 400, 1.5 as never))).toBe('unknown');
+    expect(venueOutcome(new VenueNetworkError('x', true))).toBe('unknown');
+    expect(venueOutcome(new VenueNetworkError('x', false))).toBe('unknown');
+    expect(venueOutcome(new Error('x'))).toBe('unknown');
+    expect(venueOutcome('x')).toBe('unknown');
+    expect(venueOutcome(null)).toBe('unknown');
+    expect(Object.isFrozen(OUTCOME_UNKNOWN_CODES)).toBe(true);
+
+    // The message of the venue travels on the error, redacted, so the three 503 kinds can be told apart.
+    const { stub, transport } = build();
+    stub.queue.push({ status: 503, body: { code: -1000, msg: 'Unknown error, please check your request or try again later.' } });
+    await expect(transport.request('GET', '/fapi/v1/ping', undefined, { signed: false })).rejects.toMatchObject({
+      status: 503,
+      code: -1000,
+      venueMsg: 'Unknown error, please check your request or try again later.',
+    });
+    stub.queue.push({ status: 503, body: 'Service Unavailable.' });
+    await expect(transport.request('GET', '/fapi/v1/ping', undefined, { signed: false })).rejects.toMatchObject({
+      status: 503,
+      code: null,
+      venueMsg: null,
+    });
+    stub.queue.push({ status: 400, body: { code: -2019, msg: `margin ${DEFAULT_API_SECRET} short` } });
+    await expect(transport.request('GET', '/fapi/v1/ping', undefined, { signed: false })).rejects.toMatchObject({
+      venueMsg: 'margin [redacted] short',
+    });
+  });
+
+  it('33. review: the venue code is a whole number or a string of digits, never an array, a boolean or another notation', async () => {
+    const cases: Array<[unknown, number | null]> = [
+      [-2013, -2013],
+      ['-2013', -2013],
+      ['200', 200],
+      [[-2013], null],
+      [['-2013'], null],
+      [true, null],
+      [-2013.5, null],
+      ['0x10', null],
+      ['1e3', null],
+      [' -2013', null],
+      ['', null],
+      [null, null],
+      [{ valueOf: () => -2013 }, null],
+    ];
+    for (const [raw, expected] of cases) {
+      const { stub, transport } = build();
+      stub.queue.push({ status: 400, body: { code: raw, msg: 'm' } });
+      await expect(transport.request('GET', '/fapi/v1/ping', undefined, { signed: false })).rejects.toMatchObject({
+        status: 400,
+        code: expected,
+      });
+    }
+    // An array body with a code property-like entry is no code either.
+    const { stub, transport } = build();
+    stub.queue.push({ status: 400, body: [{ code: -2013 }] });
+    await expect(transport.request('GET', '/fapi/v1/ping', undefined, { signed: false })).rejects.toMatchObject({
+      code: null,
+    });
+  });
+
+  it('34. review: a secret that straddles the 200 character cut of a text body is redacted whole', async () => {
+    const longKey = 'K'.repeat(8) + 'abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ01';
+    const { stub, transport } = build({ apiKey: longKey });
+    stub.queue.push({ status: 400, body: 'X'.repeat(180) + longKey + ' tail' });
+    let message = '';
+    try {
+      await transport.request('GET', '/fapi/v1/ping', undefined, { signed: false });
+    } catch (err) {
+      message = (err as Error).message;
+    }
+    expect(message).toContain('[redacted]');
+    // No run of the key survives, not even the 20 characters that fell before the cut.
+    for (let i = 0; i + 8 <= longKey.length; i++) {
+      expect(message).not.toContain(longKey.slice(i, i + 8));
+    }
+    // A long venue message is bounded.
+    stub.queue.push({ status: 400, body: { code: -1100, msg: 'M'.repeat(5000) } });
+    await expect(transport.request('GET', '/fapi/v1/ping', undefined, { signed: false })).rejects.toSatisfy(
+      (err: unknown) => (err as VenueError).message.length < 400 && (err as VenueError).venueMsg!.length === 300
+    );
+  });
+
+  it('35. review: the transport sets timestamp, recvWindow and signature itself, and calls only plain /fapi/v<n>/ paths', async () => {
+    const { stub, transport } = build();
+    expect(RESERVED_PARAMS).toEqual(['timestamp', 'recvWindow', 'signature']);
+    for (const key of ['timestamp', 'recvWindow', 'signature']) {
+      await expect(transport.request('GET', '/fapi/v1/order', { symbol: 'BTCUSDT', [key]: 60000 })).rejects.toBeInstanceOf(
+        RangeError
+      );
+    }
+    for (const path of [
+      '/fapi/%2e%2e/sapi/v1/x',
+      '/fapi/v1/%6frder',
+      '/fapi/v1/order/',
+      '/fapi/v1//order',
+      '/fapi/v1/',
+      '/fapi/v1',
+      '/fapi/vx/order',
+      '/fapi/v1/order;x',
+      '/fapi/v1/order@evil.example',
+      '/fapi/v1/order\\x',
+      '/sapi/v1/order',
+    ]) {
+      await expect(transport.request('GET', path, undefined, { signed: false })).rejects.toBeInstanceOf(RangeError);
+    }
+    await expect(transport.request('PUT' as never, '/fapi/v1/order')).rejects.toBeInstanceOf(RangeError);
+    await expect(transport.request('get' as never, '/fapi/v1/order')).rejects.toBeInstanceOf(RangeError);
+    expect(stub.calls).toHaveLength(0);
+
+    // The paths the client really uses pass.
+    for (const path of ['/fapi/v1/ticker/bookTicker', '/fapi/v1/positionSide/dual', '/fapi/v3/positionRisk', '/fapi/v1/algoOrder']) {
+      stub.queue.push({ status: 200, body: {} });
+      await transport.request('GET', path, undefined, { signed: false });
+    }
+    expect(stub.calls).toHaveLength(4);
+  });
+
+  it('36. review: the venue, the host and the keys of a built transport cannot be changed or read from outside', async () => {
+    const { stub, transport } = build();
+    expect(Object.isFrozen(transport)).toBe(true);
+    expect(() => {
+      (transport as unknown as { venue: string }).venue = 'live';
+    }).toThrow(TypeError);
+    expect(() => {
+      (transport as unknown as { writesEnabled: boolean }).writesEnabled = true;
+    }).toThrow(TypeError);
+    expect(transport.venue).toBe('demo');
+    expect(transport.writesEnabled).toBe(false);
+
+    stub.queue.push({ status: 200, body: {} });
+    await transport.request('GET', '/fapi/v1/ping', undefined, { signed: false });
+    expect(stub.calls[0].url).toBe('https://demo-fapi.binance.com/fapi/v1/ping');
+
+    // The keys are in no property a caller, a logger or a serialiser can reach.
+    const bag = transport as unknown as Record<string, unknown>;
+    expect(bag.apiKey).toBeUndefined();
+    expect(bag.apiSecret).toBeUndefined();
+    const dumped = JSON.stringify(transport) + Object.keys(transport).join(',') + String(Object.values(transport));
+    expect(dumped).not.toContain(DEFAULT_API_KEY);
+    expect(dumped).not.toContain(DEFAULT_API_SECRET);
+  });
+
+  it('37. review: a number that does not survive 15 significant digits is refused, a whole number is written digit for digit', () => {
+    for (const value of [123456789012345.6, 0.12345678901234568, 999999999999999.9, 1234567890.5, 5e-324, 1e-101, 0.1234567890123456]) {
+      expect(() => formatVenueNumber(value)).toThrow(RangeError);
+    }
+    // Float noise of a few units in the last place is still cleaned.
+    expect(formatVenueNumber(0.1 + 0.2)).toBe('0.3');
+    expect(formatVenueNumber(0.1 * 3)).toBe('0.3');
+    expect(formatVenueNumber(1.1 * 3)).toBe('3.3');
+    // Whole numbers: a time in ms, an order id, a leverage.
+    expect(formatVenueNumber(1_700_000_000_000)).toBe('1700000000000');
+    // At or above 1e15 even a whole number is refused: no venue number is that large.
+    expect(() => formatVenueNumber(8389765543210987)).toThrow(RangeError);
+    expect(formatVenueNumber(999_999_999_999_999)).toBe('999999999999999');
+    expect(formatVenueNumber(30)).toBe('30');
+    expect(formatVenueNumber(-7)).toBe('-7');
+    // A fraction just below the bound keeps its decimals.
+    expect(formatVenueNumber(999999999.5)).toBe('999999999.5');
+    expect(formatVenueNumber(123456.123456)).toBe('123456.123456');
+  });
+
+  it('38. review: a clock measurement with a long round trip is not stored, and a local clock that stepped back is measured again', async () => {
+    // Round trip of 2001 ms: too coarse, nothing stored, so a write is not sent.
+    const slow = createFetchStub();
+    let t = 1_000_000;
+    let step = 0;
+    const slowTransport = new VenueTransport({
+      venue: 'demo',
+      apiKey: DEFAULT_API_KEY,
+      apiSecret: DEFAULT_API_SECRET,
+      fetchImpl: slow.fetchImpl,
+      writesEnabled: true,
+      // Each reading of the clock moves it on, so the two readings around the fetch are apart.
+      now: () => {
+        const value = t;
+        t += step;
+        return value;
+      },
+    });
+    step = CLOCK_MAX_ROUND_TRIP_MS + 1;
+    slow.queue.push({ status: 200, body: { serverTime: 1_000_000 } });
+    await expect(slowTransport.syncClock()).rejects.toMatchObject({ name: 'VenueError', status: 200, code: null });
+    expect(slowTransport.clockOffsetMs()).toBeNull();
+
+    step = 0;
+    slow.queue.push({ status: 200, body: { serverTime: t } });
+    expect(await slowTransport.syncClock()).toBe(0);
+    expect(slowTransport.clockOffsetMs()).toBe(0);
+
+    // The local clock steps back by an hour: the stored measurement is not trusted, the next signed request measures again.
+    const { stub, now, transport } = build();
+    stub.queue.push({ status: 200, body: { serverTime: 1_000_000 } });
+    stub.queue.push({ status: 200, body: [] });
+    await transport.request('GET', '/fapi/v3/positionRisk');
+    now.set(1_000_000 - 3_600_000);
+    stub.queue.push({ status: 200, body: { serverTime: 1_000_000 } });
+    stub.queue.push({ status: 200, body: [] });
+    await transport.request('GET', '/fapi/v3/positionRisk');
+    expect(stub.calls.map((c) => c.url.split('?')[0])).toEqual([
+      'https://demo-fapi.binance.com/fapi/v1/time',
+      'https://demo-fapi.binance.com/fapi/v3/positionRisk',
+      'https://demo-fapi.binance.com/fapi/v1/time',
+      'https://demo-fapi.binance.com/fapi/v3/positionRisk',
+    ]);
+    expect(transport.clockOffsetMs()).toBe(3_600_000);
   });
 });

@@ -1,6 +1,7 @@
 import { VenueError, type Venue } from './binance-venue-core';
 import {
   VENUE_CLIENT_ID_PATTERN,
+  parseNotionalCap,
   parseVenueOrder,
   type VenueOrder,
   type VenueRequester,
@@ -15,6 +16,19 @@ export type VenueOrderSide = 'BUY' | 'SELL';
 
 function unreadable(what: string): never {
   throw new VenueError(what, 200, null);
+}
+
+/**
+ * True for the venue's own word of success on a call that returns no record: an object whose `code`
+ * is 200. A 2xx answer that is anything else (an error object, an empty object, a page of HTML)
+ * confirms nothing, and the caller must treat the outcome as unknown.
+ */
+function isSuccessBody(body: unknown): body is Record<string, unknown> {
+  if (typeof body !== 'object' || body === null || Array.isArray(body)) {
+    return false;
+  }
+  const code = (body as { code?: unknown }).code;
+  return code === 200 || code === '200';
 }
 
 export class VenueWrites {
@@ -68,15 +82,7 @@ export class VenueWrites {
       unreadable('setLeverage leverage does not match requested leverage');
     }
 
-    let maxNotionalValue: number | null = null;
-    if (
-      raw.maxNotionalValue !== undefined &&
-      raw.maxNotionalValue !== null &&
-      raw.maxNotionalValue !== ''
-    ) {
-      const n = Number(raw.maxNotionalValue);
-      maxNotionalValue = Number.isFinite(n) ? n : null;
-    }
+    const maxNotionalValue = parseNotionalCap(raw.maxNotionalValue);
 
     return { leverage: returnedLeverage, maxNotionalValue };
   }
@@ -87,20 +93,24 @@ export class VenueWrites {
       throw new RangeError(`Invalid symbol: ${symbol}`);
     }
 
+    let body: unknown;
     try {
-      await this.requester.request(
+      body = await this.requester.request<unknown>(
         'POST',
         '/fapi/v1/marginType',
         { symbol, marginType: 'ISOLATED' },
         { write: true }
       );
-      return 'set';
     } catch (err) {
       if (err instanceof VenueError && err.status === 400 && err.code === -4046) {
         return 'unchanged';
       }
       throw err;
     }
+    if (!isSuccessBody(body)) {
+      unreadable('setIsolatedMargin answer does not confirm the change');
+    }
+    return 'set';
   }
 
   /** A market order. reduceOnly is always stated: false for an entry, true for an exit. */
@@ -155,6 +165,15 @@ export class VenueWrites {
     const order = parseVenueOrder(body);
     if (order.clientOrderId !== args.clientOrderId || order.symbol !== args.symbol) {
       unreadable('marketOrder clientOrderId or symbol does not match requested');
+    }
+    // The venue echoes the order it took. An echo of another order confirms nothing about this one.
+    if (
+      order.side !== args.side ||
+      order.type !== 'MARKET' ||
+      order.reduceOnly !== args.reduceOnly ||
+      !(Math.abs(order.origQty - args.quantity) <= 1e-9 * Math.max(1, args.quantity))
+    ) {
+      unreadable('marketOrder answer is not the order that was sent');
     }
     return order;
   }
@@ -228,18 +247,24 @@ export class VenueWrites {
     if (!Number.isSafeInteger(algoId) || algoId <= 0) {
       unreadable('algoId must be a safe integer above 0');
     }
-    if (
-      typeof raw.clientAlgoId === 'string' &&
-      raw.clientAlgoId.length > 0 &&
-      raw.clientAlgoId !== args.clientAlgoId
-    ) {
-      unreadable('clientAlgoId does not match requested');
+    // The answer must name this stop. A client id taken from the request would confirm nothing.
+    if (raw.clientAlgoId !== args.clientAlgoId) {
+      unreadable('stopMarketOrder answer does not carry the client algo id sent');
+    }
+    if (raw.symbol !== undefined && raw.symbol !== args.symbol) {
+      unreadable('stopMarketOrder answer is of another symbol');
+    }
+    if (raw.side !== undefined && raw.side !== args.side) {
+      unreadable('stopMarketOrder answer is of another side');
     }
 
     return { algoId, clientAlgoId: args.clientAlgoId };
   }
 
-  /** Cancels one conditional order. Resolves when the venue accepted the cancel. Every error propagates. */
+  /**
+   * Cancels one conditional order. Resolves only when the venue's answer confirms the cancel (code
+   * 200, and the same algo id when it names one). Every error propagates.
+   */
   async cancelAlgoOrder(args: { symbol: string; algoId: number }): Promise<void> {
     if (!args || typeof args !== 'object') {
       throw new RangeError('cancelAlgoOrder args must be an object');
@@ -255,12 +280,18 @@ export class VenueWrites {
       throw new RangeError(`Invalid algoId: ${args.algoId}`);
     }
 
-    await this.requester.request(
+    const body = await this.requester.request<unknown>(
       'DELETE',
       '/fapi/v1/algoOrder',
       { symbol: args.symbol, algoId: args.algoId },
       { write: true }
     );
+    if (!isSuccessBody(body)) {
+      unreadable('cancelAlgoOrder answer does not confirm the cancel');
+    }
+    if (body.algoId !== undefined && Number(body.algoId) !== args.algoId) {
+      unreadable('cancelAlgoOrder answer names another algo order');
+    }
   }
 
   /** Cancels every regular open order of a symbol. Every error propagates. */
@@ -269,11 +300,14 @@ export class VenueWrites {
       throw new RangeError(`Invalid symbol: ${symbol}`);
     }
 
-    await this.requester.request(
+    const body = await this.requester.request<unknown>(
       'DELETE',
       '/fapi/v1/allOpenOrders',
       { symbol },
       { write: true }
     );
+    if (!isSuccessBody(body)) {
+      unreadable('cancelAllOpenOrders answer does not confirm the cancel');
+    }
   }
 }

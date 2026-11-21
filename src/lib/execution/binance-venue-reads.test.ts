@@ -9,6 +9,10 @@ import {
   ALGO_NOT_FOUND_CODES,
   parseVenueOrder,
   parseVenueAlgoOrder,
+  parseNotionalCap,
+  USER_TRADES_LIMIT,
+  INCOME_LIMIT,
+  FORCE_ORDERS_LIMIT,
 } from './binance-venue-reads';
 
 interface RecordedCall {
@@ -120,6 +124,8 @@ describe('binance-venue-reads', () => {
       status: 'FILLED',
       side: 'BUY',
       type: 'LIMIT',
+      origQty: '1',
+      executedQty: '1',
     });
     await reads.orderByClientId('BTCUSDT', 'cid-1');
 
@@ -1305,5 +1311,160 @@ describe('binance-venue-reads', () => {
     await expect(reads.openPositions()).rejects.toMatchObject({ status: 200, code: null });
     expect(() => parseVenueAlgoOrder({ algoId: 5, symbol: '' })).toThrow(VenueError);
     expect(() => parseVenueAlgoOrder({ algoId: 5 })).toThrow(VenueError);
+  });
+
+  // ---- Review of 2026-11-21 (Opus). ----
+
+  const goodOrder = {
+    orderId: 3,
+    clientOrderId: 'abc',
+    symbol: 'BTCUSDT',
+    status: 'NEW',
+    side: 'BUY',
+    type: 'MARKET',
+    origQty: '0.5',
+    executedQty: '0',
+  };
+  const unreadable = { name: 'VenueError', status: 200, code: null };
+
+  it('22. review: an order without its side, type or a quantity is unreadable, never "nothing filled"', async () => {
+    expect(parseVenueOrder(goodOrder)).toMatchObject({ side: 'BUY', type: 'MARKET', origQty: 0.5, executedQty: 0, avgPrice: 0 });
+    for (const missing of ['side', 'type', 'origQty', 'executedQty']) {
+      const row: Record<string, unknown> = { ...goodOrder };
+      delete row[missing];
+      expect(() => parseVenueOrder(row)).toThrow(VenueError);
+      expect(() => parseVenueOrder({ ...goodOrder, [missing]: null })).toThrow(VenueError);
+      expect(() => parseVenueOrder({ ...goodOrder, [missing]: '' })).toThrow(VenueError);
+    }
+    // Through the method too: the probe case of the review.
+    const stub = createStubRequester('demo');
+    const reads = new VenueReads(stub);
+    stub.enqueue({ orderId: 3, status: 'NEW', clientOrderId: 'abc', symbol: 'BTCUSDT' });
+    await expect(reads.orderByClientId('BTCUSDT', 'abc')).rejects.toMatchObject(unreadable);
+    // The average price and the update time may be absent (the answer of a market order has no price).
+    expect(parseVenueOrder({ ...goodOrder, avgPrice: null, updateTime: undefined })).toMatchObject({ avgPrice: 0, updateTime: 0 });
+    expect(() => parseVenueOrder({ ...goodOrder, avgPrice: 'abc' })).toThrow(VenueError);
+  });
+
+  it('23. review: only a number or a plain decimal string is a number', async () => {
+    const stub = createStubRequester('demo');
+    const reads = new VenueReads(stub);
+    const position = { symbol: 'BTCUSDT', positionAmt: '0.5', entryPrice: '97000.1' };
+
+    // Values Number() would accept and a venue never writes.
+    for (const bad of [true, false, [5], ['5'], '0x10', '1e3', ' 5', '5 ', '+5', '.5', '5.', '1,5', 'NaN', 'Infinity', {}, NaN, Infinity]) {
+      stub.enqueue([{ ...position, positionAmt: bad }]);
+      await expect(reads.openPositions()).rejects.toMatchObject(unreadable);
+      stub.enqueue([{ ...position, entryPrice: bad }]);
+      await expect(reads.openPositions()).rejects.toMatchObject(unreadable);
+      // Optional fields too: present and unreadable is not 0.
+      for (const field of ['liquidationPrice', 'markPrice', 'isolatedMargin', 'isolatedWallet', 'notional', 'unRealizedProfit']) {
+        stub.enqueue([{ ...position, [field]: bad }]);
+        await expect(reads.openPositions()).rejects.toMatchObject(unreadable);
+      }
+    }
+    // What a venue does write.
+    stub.enqueue([{ ...position, positionAmt: '-0.500', liquidationPrice: '91200.50', markPrice: 97010, notional: '' }]);
+    expect(await reads.openPositions()).toEqual([
+      {
+        symbol: 'BTCUSDT',
+        positionSide: 'BOTH',
+        positionAmt: -0.5,
+        entryPrice: 97000.1,
+        markPrice: 97010,
+        liquidationPrice: 91200.5,
+        isolatedMargin: 0,
+        isolatedWallet: 0,
+        unrealizedProfit: 0,
+        notional: 0,
+      },
+    ]);
+
+    // The same rule for the account, a bracket and a quote.
+    stub.enqueue({ canTrade: true, feeTier: 0, totalWalletBalance: '100', totalMarginBalance: '100', availableBalance: '0x64' });
+    await expect(reads.account()).rejects.toMatchObject(unreadable);
+    stub.enqueue([{ symbol: 'BTCUSDT', brackets: [{ bracket: 1, initialLeverage: [125], notionalFloor: 0, notionalCap: 50000, maintMarginRatio: 0.004 }] }]);
+    await expect(reads.leverageBrackets('BTCUSDT')).rejects.toMatchObject(unreadable);
+    stub.enqueue({ bidPrice: true, askPrice: '101' });
+    await expect(reads.bookTicker('BTCUSDT')).rejects.toMatchObject(unreadable);
+    stub.enqueue({ bidPrice: '100', askPrice: '101', time: 'soon' });
+    await expect(reads.bookTicker('BTCUSDT')).rejects.toMatchObject(unreadable);
+  });
+
+  it('24. review: a notional cap that cannot be read is not "no cap"', async () => {
+    expect(parseNotionalCap('250000')).toBe(250000);
+    expect(parseNotionalCap(250000)).toBe(250000);
+    expect(parseNotionalCap(undefined)).toBeNull();
+    expect(parseNotionalCap(null)).toBeNull();
+    expect(parseNotionalCap('')).toBeNull();
+    expect(parseNotionalCap('INF')).toBeNull();
+    expect(parseNotionalCap('inf')).toBeNull();
+    for (const bad of ['abc', '1e6', true, [250000], {}, NaN]) {
+      expect(() => parseNotionalCap(bad)).toThrow(VenueError);
+    }
+    const stub = createStubRequester('demo');
+    const reads = new VenueReads(stub);
+    stub.enqueue([{ symbol: 'BTCUSDT', marginType: 'ISOLATED', leverage: 30, maxNotionalValue: 'lots' }]);
+    await expect(reads.symbolConfig('BTCUSDT')).rejects.toMatchObject(unreadable);
+    stub.enqueue([{ symbol: 'BTCUSDT', marginType: 'ISOLATED', leverage: 30, maxNotionalValue: 'INF' }]);
+    expect(await reads.symbolConfig('BTCUSDT')).toEqual({
+      symbol: 'BTCUSDT',
+      marginType: 'ISOLATED',
+      leverage: 30,
+      maxNotionalValue: null,
+    });
+  });
+
+  it('25. review: a full page of fills, funding or forced orders may be cut off and is refused, and so is a row of another symbol', async () => {
+    const stub = createStubRequester('demo');
+    const reads = new VenueReads(stub);
+    expect([USER_TRADES_LIMIT, INCOME_LIMIT, FORCE_ORDERS_LIMIT]).toEqual([1000, 1000, 100]);
+
+    const fill = { id: 1, orderId: 2, symbol: 'BTCUSDT', side: 'BUY', price: '1', qty: '1', realizedPnl: '0', commission: '0', commissionAsset: 'USDT', time: 1 };
+    stub.enqueue(Array.from({ length: 1000 }, () => fill));
+    await expect(reads.userTrades({ symbol: 'BTCUSDT' })).rejects.toMatchObject(unreadable);
+    stub.enqueue(Array.from({ length: 999 }, () => fill));
+    expect(await reads.userTrades({ symbol: 'BTCUSDT' })).toHaveLength(999);
+    stub.enqueue([fill, { ...fill, symbol: 'ETHUSDT' }]);
+    await expect(reads.userTrades({ symbol: 'BTCUSDT' })).rejects.toMatchObject(unreadable);
+
+    const pay = { symbol: 'BTCUSDT', incomeType: 'FUNDING_FEE', income: '-0.01', asset: 'USDT', time: 1, tranId: 9 };
+    stub.enqueue(Array.from({ length: 1000 }, () => pay));
+    await expect(reads.fundingIncome({ symbol: 'BTCUSDT', startTime: 1, endTime: 2 })).rejects.toMatchObject(unreadable);
+    stub.enqueue([pay, { ...pay, symbol: 'ETHUSDT' }]);
+    await expect(reads.fundingIncome({ symbol: 'BTCUSDT', startTime: 1, endTime: 2 })).rejects.toMatchObject(unreadable);
+    stub.enqueue([pay]);
+    expect(await reads.fundingIncome({ symbol: 'BTCUSDT', startTime: 1, endTime: 2 })).toHaveLength(1);
+
+    const forced = { orderId: 5, symbol: 'BTCUSDT', status: 'FILLED', side: 'SELL', executedQty: '0.5', avgPrice: '90000', time: 1, autoCloseType: 'LIQUIDATION' };
+    stub.enqueue(Array.from({ length: 100 }, () => forced));
+    await expect(reads.forceOrders({ symbol: 'BTCUSDT', startTime: 1 })).rejects.toMatchObject(unreadable);
+    stub.enqueue([{ ...forced, symbol: 'ETHUSDT' }]);
+    await expect(reads.forceOrders({ symbol: 'BTCUSDT', startTime: 1 })).rejects.toMatchObject(unreadable);
+    stub.enqueue([{ ...forced, avgPrice: 'x' }]);
+    await expect(reads.forceOrders({ symbol: 'BTCUSDT', startTime: 1 })).rejects.toMatchObject(unreadable);
+    stub.enqueue([forced]);
+    expect(await reads.forceOrders({ symbol: 'BTCUSDT', startTime: 1 })).toHaveLength(1);
+
+    // The limits asked of the venue are the constants.
+    const limits = stub.calls.map((c) => c.params?.limit);
+    expect(limits.slice(0, 3)).toEqual([1000, 1000, 1000]);
+    expect(limits).toContain(100);
+  });
+
+  it('26. review: the not-found code lists are frozen, and an algo order with an unreadable trigger or quantity is unreadable', () => {
+    expect(Object.isFrozen(ORDER_NOT_FOUND_CODES)).toBe(true);
+    expect(Object.isFrozen(ALGO_NOT_FOUND_CODES)).toBe(true);
+    expect(() => (ORDER_NOT_FOUND_CODES as number[]).push(-1021)).toThrow(TypeError);
+    expect(() => (ALGO_NOT_FOUND_CODES as number[]).push(-1021)).toThrow(TypeError);
+
+    const algo = { algoId: 7, symbol: 'BTCUSDT', clientAlgoId: 'ls0-x', side: 'SELL', type: 'STOP_MARKET' };
+    expect(parseVenueAlgoOrder({ ...algo, triggerPrice: '98.5', quantity: '2.8' })).toMatchObject({ triggerPrice: 98.5, quantity: 2.8 });
+    expect(parseVenueAlgoOrder(algo)).toMatchObject({ triggerPrice: 0, quantity: 0 });
+    for (const bad of [true, [98], '0x62', '9.8e1', 'abc']) {
+      expect(() => parseVenueAlgoOrder({ ...algo, triggerPrice: bad })).toThrow(VenueError);
+      expect(() => parseVenueAlgoOrder({ ...algo, quantity: bad })).toThrow(VenueError);
+      expect(() => parseVenueAlgoOrder({ ...algo, origQty: bad })).toThrow(VenueError);
+    }
   });
 });

@@ -65,7 +65,7 @@ describe('binance-venue-writes', () => {
     expect(stub.calls.length).toBe(1);
     expect(stub.calls[0].options?.write).toBe(true);
 
-    stub.enqueue({});
+    stub.enqueue({ code: 200, msg: 'success' });
     await writes.setIsolatedMargin('BTCUSDT');
     expect(stub.calls.length).toBe(2);
     expect(stub.calls[1].options?.write).toBe(true);
@@ -75,7 +75,11 @@ describe('binance-venue-writes', () => {
       clientOrderId: 'c1',
       symbol: 'BTCUSDT',
       status: 'FILLED',
+      side: 'BUY',
+      type: 'MARKET',
+      origQty: '1',
       executedQty: '1',
+      reduceOnly: false,
     });
     await writes.marketOrder({
       symbol: 'BTCUSDT',
@@ -98,12 +102,12 @@ describe('binance-venue-writes', () => {
     expect(stub.calls.length).toBe(4);
     expect(stub.calls[3].options?.write).toBe(true);
 
-    stub.enqueue({});
+    stub.enqueue({ algoId: 201, code: '200', msg: 'success' });
     await writes.cancelAlgoOrder({ symbol: 'BTCUSDT', algoId: 201 });
     expect(stub.calls.length).toBe(5);
     expect(stub.calls[4].options?.write).toBe(true);
 
-    stub.enqueue({});
+    stub.enqueue({ code: 200, msg: 'success' });
     await writes.cancelAllOpenOrders('BTCUSDT');
     expect(stub.calls.length).toBe(6);
     expect(stub.calls[5].options?.write).toBe(true);
@@ -182,7 +186,7 @@ describe('binance-venue-writes', () => {
     const stub = createStubRequester('live');
     const writes = new VenueWrites(stub);
 
-    stub.enqueue({});
+    stub.enqueue({ code: 200, msg: 'success' });
     const resSet = await writes.setIsolatedMargin('BTCUSDT');
     expect(resSet).toBe('set');
     expect(stub.calls[0].method).toBe('POST');
@@ -219,7 +223,11 @@ describe('binance-venue-writes', () => {
       clientOrderId: 'entry-1',
       symbol: 'BTCUSDT',
       status: 'FILLED',
+      side: 'BUY',
+      type: 'MARKET',
+      origQty: '0.5',
       executedQty: '0.5',
+      reduceOnly: false,
     });
     const entryOrder = await writes.marketOrder({
       symbol: 'BTCUSDT',
@@ -253,7 +261,11 @@ describe('binance-venue-writes', () => {
       clientOrderId: 'exit-1',
       symbol: 'BTCUSDT',
       status: 'FILLED',
+      side: 'SELL',
+      type: 'MARKET',
+      origQty: '0.5',
       executedQty: '0.5',
+      reduceOnly: true,
     });
     const exitOrder = await writes.marketOrder({
       symbol: 'BTCUSDT',
@@ -448,7 +460,7 @@ describe('binance-venue-writes', () => {
       clientAlgoId: 'ls1-abc',
     });
 
-    stub.enqueue({ algoId: '4711' });
+    stub.enqueue({ algoId: '4711', clientAlgoId: 'ls1-abc', symbol: 'BTCUSDT', side: 'SELL' });
     const res2 = await writes.stopMarketOrder({
       symbol: 'BTCUSDT',
       side: 'SELL',
@@ -459,7 +471,7 @@ describe('binance-venue-writes', () => {
     expect(res2).toEqual({ algoId: 4711, clientAlgoId: 'ls1-abc' });
 
     // The stop of a short is a BUY, and its numbers are passed on unchanged.
-    stub.enqueue({ algoId: 4712 });
+    stub.enqueue({ algoId: 4712, clientAlgoId: 'ls0-def' });
     await writes.stopMarketOrder({
       symbol: 'ETHUSDT',
       side: 'BUY',
@@ -587,7 +599,7 @@ describe('binance-venue-writes', () => {
     expect(stub.calls[0].path).toBe('/fapi/v1/algoOrder');
     expect(stub.calls[0].params).toEqual({ symbol: 'BTCUSDT', algoId: 4711 });
 
-    stub.enqueue({});
+    stub.enqueue({ algoId: 4711, clientAlgoId: 'ls1-abc', code: 200, msg: 'success' });
     const res2 = await writes.cancelAlgoOrder({ symbol: 'BTCUSDT', algoId: 4711 });
     expect(res2).toBeUndefined();
 
@@ -606,7 +618,7 @@ describe('binance-venue-writes', () => {
     const stub = createStubRequester('live');
     const writes = new VenueWrites(stub);
 
-    stub.enqueue({});
+    stub.enqueue({ code: 200, msg: 'The operation of cancel all open order is done.' });
     await writes.cancelAllOpenOrders('BTCUSDT');
     expect(stub.calls[0].method).toBe('DELETE');
     expect(stub.calls[0].path).toBe('/fapi/v1/allOpenOrders');
@@ -639,5 +651,121 @@ describe('binance-venue-writes', () => {
     const stub = createStubRequester('live');
     const writes = new VenueWrites(stub);
     expect(writes.venue).toBe('live');
+  });
+
+  // ---- Review of 2026-11-21 (Opus). ----
+
+  const unknownOutcome = { name: 'VenueError', status: 200, code: null };
+
+  it('15. review: a 2xx answer that does not confirm a margin change or a cancel is an unknown outcome, never a success', async () => {
+    const stub = createStubRequester('live');
+    const writes = new VenueWrites(stub);
+    const notConfirming = [
+      {},
+      { code: -1000, msg: 'An unknown error occured while processing the request.' },
+      { code: -2011, msg: 'Unknown order sent.' },
+      { code: '-4046', msg: 'No need to change margin type.' },
+      { code: 201, msg: 'success' },
+      { code: true, msg: 'success' },
+      { code: [200] },
+      { msg: 'success' },
+      '<html>502 Bad Gateway</html>',
+      '',
+      null,
+      [],
+      [{ code: 200 }],
+    ];
+    for (const body of notConfirming) {
+      stub.enqueue(body);
+      await expect(writes.setIsolatedMargin('BTCUSDT')).rejects.toMatchObject(unknownOutcome);
+      stub.enqueue(body);
+      await expect(writes.cancelAlgoOrder({ symbol: 'BTCUSDT', algoId: 4711 })).rejects.toMatchObject(unknownOutcome);
+      stub.enqueue(body);
+      await expect(writes.cancelAllOpenOrders('BTCUSDT')).rejects.toMatchObject(unknownOutcome);
+    }
+    // The venue's word of success, as a number and as a string.
+    for (const code of [200, '200']) {
+      stub.enqueue({ code, msg: 'success' });
+      expect(await writes.setIsolatedMargin('BTCUSDT')).toBe('set');
+      stub.enqueue({ code, msg: 'success' });
+      await expect(writes.cancelAlgoOrder({ symbol: 'BTCUSDT', algoId: 4711 })).resolves.toBeUndefined();
+      stub.enqueue({ code, msg: 'done' });
+      await expect(writes.cancelAllOpenOrders('BTCUSDT')).resolves.toBeUndefined();
+    }
+    // A cancel that names another algo order confirms nothing about this one.
+    stub.enqueue({ algoId: 4712, code: 200, msg: 'success' });
+    await expect(writes.cancelAlgoOrder({ symbol: 'BTCUSDT', algoId: 4711 })).rejects.toMatchObject(unknownOutcome);
+    stub.enqueue({ algoId: '4711', code: 200, msg: 'success' });
+    await expect(writes.cancelAlgoOrder({ symbol: 'BTCUSDT', algoId: 4711 })).resolves.toBeUndefined();
+  });
+
+  it('16. review: a market order answer must echo the order that was sent', async () => {
+    const stub = createStubRequester('live');
+    const writes = new VenueWrites(stub);
+    const sent = { symbol: 'BTCUSDT', side: 'BUY' as const, quantity: 1, reduceOnly: false, clientOrderId: 'c1' };
+    const echo = {
+      orderId: 9,
+      clientOrderId: 'c1',
+      symbol: 'BTCUSDT',
+      status: 'FILLED',
+      side: 'BUY',
+      type: 'MARKET',
+      origQty: '1',
+      executedQty: '1',
+      reduceOnly: false,
+    };
+    stub.enqueue(echo);
+    expect(await writes.marketOrder(sent)).toMatchObject({ orderId: 9, executedQty: 1 });
+
+    for (const patch of [
+      { side: 'SELL' },
+      { origQty: '5' },
+      { origQty: '1.000001' },
+      { type: 'LIMIT' },
+      { reduceOnly: true },
+      { side: undefined },
+      { type: undefined },
+      { origQty: undefined },
+      { executedQty: undefined },
+    ]) {
+      stub.enqueue({ ...echo, ...patch });
+      await expect(writes.marketOrder(sent)).rejects.toMatchObject(unknownOutcome);
+    }
+    // An exit: the echo must be reduce-only.
+    stub.enqueue({ ...echo, side: 'SELL', reduceOnly: false });
+    await expect(writes.marketOrder({ ...sent, side: 'SELL', reduceOnly: true })).rejects.toMatchObject(unknownOutcome);
+    stub.enqueue({ ...echo, side: 'SELL', reduceOnly: 'true' });
+    expect(await writes.marketOrder({ ...sent, side: 'SELL', reduceOnly: true })).toMatchObject({ reduceOnly: true });
+    // A 2xx error object is not an order.
+    stub.enqueue({ code: -2019, msg: 'Margin is insufficient.' });
+    await expect(writes.marketOrder(sent)).rejects.toMatchObject(unknownOutcome);
+  });
+
+  it('17. review: a stop answer must name the stop that was sent, and a leverage answer with an unreadable cap is unknown', async () => {
+    const stub = createStubRequester('live');
+    const writes = new VenueWrites(stub);
+    const sent = { symbol: 'BTCUSDT', side: 'SELL' as const, triggerPrice: 48000, quantity: 0.1, clientAlgoId: 'ls0-abc' };
+
+    for (const body of [
+      { algoId: 77 },
+      { algoId: 77, clientAlgoId: '' },
+      { algoId: 77, clientAlgoId: null },
+      { algoId: 77, clientAlgoId: 'ls1-abc' },
+      { algoId: 77, clientAlgoId: 'ls0-abc', symbol: 'ETHUSDT' },
+      { algoId: 77, clientAlgoId: 'ls0-abc', side: 'BUY' },
+      { code: -2021, msg: 'Order would immediately trigger.' },
+    ]) {
+      stub.enqueue(body);
+      await expect(writes.stopMarketOrder(sent)).rejects.toMatchObject(unknownOutcome);
+    }
+    stub.enqueue({ algoId: 77, clientAlgoId: 'ls0-abc', symbol: 'BTCUSDT', side: 'SELL' });
+    expect(await writes.stopMarketOrder(sent)).toEqual({ algoId: 77, clientAlgoId: 'ls0-abc' });
+
+    stub.enqueue({ leverage: 30, symbol: 'BTCUSDT', maxNotionalValue: 'lots' });
+    await expect(writes.setLeverage('BTCUSDT', 30)).rejects.toMatchObject(unknownOutcome);
+    stub.enqueue({ leverage: 30, symbol: 'BTCUSDT', maxNotionalValue: [300000] });
+    await expect(writes.setLeverage('BTCUSDT', 30)).rejects.toMatchObject(unknownOutcome);
+    stub.enqueue({ code: -4028, msg: 'Leverage 30 is not valid' });
+    await expect(writes.setLeverage('BTCUSDT', 30)).rejects.toMatchObject(unknownOutcome);
   });
 });

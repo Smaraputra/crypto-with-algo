@@ -15,11 +15,16 @@ export interface VenueRequester {
 /** The pattern the venue accepts for a client order id and a client algo id. */
 export const VENUE_CLIENT_ID_PATTERN = /^[.A-Z:/a-z0-9_-]{1,36}$/;
 
-/** Venue codes that mean "no such order" on GET /fapi/v1/order. Only these give null. */
-export const ORDER_NOT_FOUND_CODES: readonly number[] = [-2013];
+/** Venue codes that mean "no such order" on GET /fapi/v1/order. Only these give null. Frozen. */
+export const ORDER_NOT_FOUND_CODES: readonly number[] = Object.freeze([-2013]);
 
-/** Venue codes that mean "no such algo order" on GET /fapi/v1/algoOrder. Only these give null. Set from a probe of the venue. */
-export const ALGO_NOT_FOUND_CODES: readonly number[] = [-2013];
+/** Venue codes that mean "no such algo order" on GET /fapi/v1/algoOrder. Only these give null. Set from a probe of the venue. Frozen. */
+export const ALGO_NOT_FOUND_CODES: readonly number[] = Object.freeze([-2013]);
+
+/** Row limits asked of the venue. A list that comes back this long may be cut off and is refused. */
+export const USER_TRADES_LIMIT = 1000;
+export const INCOME_LIMIT = 1000;
+export const FORCE_ORDERS_LIMIT = 100;
 
 export interface VenueAccount {
   canTrade: boolean;
@@ -145,38 +150,65 @@ function isPlainObject(val: unknown): val is Record<string, unknown> {
   return typeof val === 'object' && val !== null && !Array.isArray(val);
 }
 
+/** A plain decimal as the venue writes numbers: digits, an optional fraction, an optional minus. */
+const DECIMAL_PATTERN = /^-?\d+(\.\d+)?$/;
+
+/**
+ * A number of the venue: a finite number, or a string that is a plain decimal. Anything else is
+ * unreadable: a boolean, an array, an empty or blank string, hex, an exponent, a word. `Number()`
+ * would turn several of those into a number a caller would act on.
+ */
 function parseRequiredNumber(val: unknown, what: string): number {
-  if (val === null || val === undefined || val === '') {
-    unreadable(`${what} is missing or empty`);
+  if (typeof val === 'number') {
+    if (!Number.isFinite(val)) {
+      unreadable(`${what} is not a finite number`);
+    }
+    return val;
   }
-  if (typeof val === 'string' && val.trim() === '') {
-    unreadable(`${what} is empty string`);
+  if (typeof val === 'string' && DECIMAL_PATTERN.test(val)) {
+    const n = Number(val);
+    if (Number.isFinite(n)) {
+      return n;
+    }
   }
-  if (typeof val !== 'number' && typeof val !== 'string') {
-    unreadable(`${what} must be a number or string`);
-  }
-  const n = Number(val);
-  if (!Number.isFinite(n)) {
-    unreadable(`${what} is not a finite number`);
-  }
-  return n;
+  return unreadable(`${what} is missing or is not a number`);
 }
 
+/** As parseRequiredNumber, with a fallback when the field is absent, null or an empty string. */
+function parseOptionalNumber(val: unknown, what: string, fallback: number): number {
+  if (val === undefined || val === null || val === '') {
+    return fallback;
+  }
+  return parseRequiredNumber(val, what);
+}
+
+/** A field of an order that may be absent (0 then) and is unreadable when present and not a number. */
 function parseOrderOptionalNumber(val: unknown, what: string): number {
   if (val === undefined || val === null) {
     return 0;
   }
-  if (val === '' || (typeof val === 'string' && val.trim() === '')) {
-    unreadable(`${what} is empty`);
+  return parseRequiredNumber(val, what);
+}
+
+/**
+ * The venue's notional cap of a leverage: a number, or null when it sent none or the word INF (no
+ * cap). Anything else is unreadable, because a cap that cannot be read is not "no cap".
+ */
+export function parseNotionalCap(val: unknown): number | null {
+  if (val === undefined || val === null || val === '') {
+    return null;
   }
-  if (typeof val !== 'number' && typeof val !== 'string') {
-    unreadable(`${what} must be a number or string`);
+  if (typeof val === 'string' && val.toUpperCase() === 'INF') {
+    return null;
   }
-  const n = Number(val);
-  if (!Number.isFinite(n)) {
-    unreadable(`${what} is not a finite number`);
+  return parseRequiredNumber(val, 'maxNotionalValue');
+}
+
+function parseRequiredString(val: unknown, what: string): string {
+  if (typeof val !== 'string' || val.length === 0) {
+    unreadable(`${what} must be a non-empty string`);
   }
-  return n;
+  return val;
 }
 
 /** The order rule below, exported for the write calls. Throws the unreadable VenueError. */
@@ -200,11 +232,13 @@ export function parseVenueOrder(raw: unknown): VenueOrder {
 
   const clientOrderId = String(raw.clientOrderId ?? '');
   const symbol = String(raw.symbol ?? '');
-  const side = String(raw.side ?? '');
-  const type = String(raw.type ?? '');
+  // The side, the type and both quantities are required: a missing executed quantity must never
+  // read as "nothing filled".
+  const side = parseRequiredString(raw.side, 'side');
+  const type = parseRequiredString(raw.type, 'type');
 
-  const origQty = parseOrderOptionalNumber(raw.origQty, 'origQty');
-  const executedQty = parseOrderOptionalNumber(raw.executedQty, 'executedQty');
+  const origQty = parseRequiredNumber(raw.origQty, 'origQty');
+  const executedQty = parseRequiredNumber(raw.executedQty, 'executedQty');
   const avgPrice = parseOrderOptionalNumber(raw.avgPrice, 'avgPrice');
   const updateTime = parseOrderOptionalNumber(raw.updateTime, 'updateTime');
   const reduceOnly = raw.reduceOnly === true || raw.reduceOnly === 'true';
@@ -249,38 +283,11 @@ export function parseVenueAlgoOrder(raw: unknown): VenueAlgoOrder {
   const type = String(raw.type ?? raw.orderType ?? '');
   const algoStatus = String(raw.algoStatus ?? '');
 
-  let triggerPrice = 0;
-  if (raw.triggerPrice !== undefined && raw.triggerPrice !== null && raw.triggerPrice !== '') {
-    if (typeof raw.triggerPrice !== 'number' && typeof raw.triggerPrice !== 'string') {
-      unreadable('triggerPrice must be a number or string');
-    }
-    const tp = Number(raw.triggerPrice);
-    if (!Number.isFinite(tp)) {
-      unreadable('triggerPrice is not finite');
-    }
-    triggerPrice = tp;
-  }
-
-  let quantity = 0;
-  if (raw.quantity !== undefined && raw.quantity !== null && raw.quantity !== '') {
-    if (typeof raw.quantity !== 'number' && typeof raw.quantity !== 'string') {
-      unreadable('quantity must be a number or string');
-    }
-    const q = Number(raw.quantity);
-    if (!Number.isFinite(q)) {
-      unreadable('quantity is not finite');
-    }
-    quantity = q;
-  } else if (raw.origQty !== undefined && raw.origQty !== null && raw.origQty !== '') {
-    if (typeof raw.origQty !== 'number' && typeof raw.origQty !== 'string') {
-      unreadable('origQty must be a number or string');
-    }
-    const q = Number(raw.origQty);
-    if (!Number.isFinite(q)) {
-      unreadable('origQty is not finite');
-    }
-    quantity = q;
-  }
+  const triggerPrice = parseOptionalNumber(raw.triggerPrice, 'triggerPrice', 0);
+  const quantity =
+    raw.quantity !== undefined && raw.quantity !== null && raw.quantity !== ''
+      ? parseRequiredNumber(raw.quantity, 'quantity')
+      : parseOptionalNumber(raw.origQty, 'origQty', 0);
 
   const reduceOnly = raw.reduceOnly === true || raw.reduceOnly === 'true';
   const closePosition = raw.closePosition === true || raw.closePosition === 'true';
@@ -354,26 +361,12 @@ export class VenueReads {
     if (!isPlainObject(body)) {
       unreadable('bookTicker body is not an object');
     }
-    if (
-      body.bidPrice === null ||
-      body.bidPrice === undefined ||
-      body.bidPrice === '' ||
-      body.askPrice === null ||
-      body.askPrice === undefined ||
-      body.askPrice === ''
-    ) {
-      unreadable('bookTicker bidPrice or askPrice is missing or empty');
+    const bid = parseRequiredNumber(body.bidPrice, 'bidPrice');
+    const ask = parseRequiredNumber(body.askPrice, 'askPrice');
+    if (!(bid > 0) || !(ask > 0) || ask < bid) {
+      unreadable('bookTicker bid and ask must be above 0, with ask >= bid');
     }
-    const bid = Number(body.bidPrice);
-    const ask = Number(body.askPrice);
-    if (!Number.isFinite(bid) || !Number.isFinite(ask) || bid <= 0 || ask <= 0 || ask < bid) {
-      unreadable('bookTicker bid and ask must be finite, above 0, with ask >= bid');
-    }
-    let time = 0;
-    if (body.time !== undefined && body.time !== null && body.time !== '') {
-      const t = Number(body.time);
-      time = Number.isFinite(t) ? t : 0;
-    }
+    const time = parseOptionalNumber(body.time, 'time', 0);
     return { bid, ask, time };
   }
 
@@ -440,33 +433,16 @@ export class VenueReads {
         continue;
       }
       const entryPrice = parseRequiredNumber(raw.entryPrice, 'entryPrice');
-      const parseNonRequired = (val: unknown): number => {
-        if (val === undefined || val === null || val === '') return 0;
-        const n = Number(val);
-        return Number.isFinite(n) ? n : 0;
-      };
-      const markPrice = parseNonRequired(raw.markPrice);
-      const liquidationPrice = parseNonRequired(raw.liquidationPrice);
-      const isolatedMargin = parseNonRequired(raw.isolatedMargin);
-      const isolatedWallet = parseNonRequired(raw.isolatedWallet);
-      const notional = parseNonRequired(raw.notional);
-
-      let unrealizedProfit = 0;
-      if (
-        raw.unRealizedProfit !== undefined &&
-        raw.unRealizedProfit !== null &&
-        raw.unRealizedProfit !== ''
-      ) {
-        const n = Number(raw.unRealizedProfit);
-        if (Number.isFinite(n)) unrealizedProfit = n;
-      } else if (
-        raw.unrealizedProfit !== undefined &&
-        raw.unrealizedProfit !== null &&
-        raw.unrealizedProfit !== ''
-      ) {
-        const n = Number(raw.unrealizedProfit);
-        if (Number.isFinite(n)) unrealizedProfit = n;
-      }
+      // Absent fields are 0. A field that is present and is not a number makes the answer unreadable.
+      const markPrice = parseOptionalNumber(raw.markPrice, 'markPrice', 0);
+      const liquidationPrice = parseOptionalNumber(raw.liquidationPrice, 'liquidationPrice', 0);
+      const isolatedMargin = parseOptionalNumber(raw.isolatedMargin, 'isolatedMargin', 0);
+      const isolatedWallet = parseOptionalNumber(raw.isolatedWallet, 'isolatedWallet', 0);
+      const notional = parseOptionalNumber(raw.notional, 'notional', 0);
+      const unrealizedProfit =
+        raw.unRealizedProfit !== undefined && raw.unRealizedProfit !== null && raw.unRealizedProfit !== ''
+          ? parseRequiredNumber(raw.unRealizedProfit, 'unRealizedProfit')
+          : parseOptionalNumber(raw.unrealizedProfit, 'unrealizedProfit', 0);
 
       const positionSide = String(raw.positionSide ?? 'BOTH');
 
@@ -508,15 +484,7 @@ export class VenueReads {
     }
     const marginType = String(row.marginType).toUpperCase();
     const leverage = parseRequiredNumber(row.leverage, 'leverage');
-    let maxNotionalValue: number | null = null;
-    if (
-      row.maxNotionalValue !== undefined &&
-      row.maxNotionalValue !== null &&
-      row.maxNotionalValue !== ''
-    ) {
-      const m = Number(row.maxNotionalValue);
-      maxNotionalValue = Number.isFinite(m) ? m : null;
-    }
+    const maxNotionalValue = parseNotionalCap(row.maxNotionalValue);
     return {
       symbol,
       marginType,
@@ -550,11 +518,7 @@ export class VenueReads {
       const notionalFloor = parseRequiredNumber(b.notionalFloor, 'notionalFloor');
       const notionalCap = parseRequiredNumber(b.notionalCap, 'notionalCap');
       const maintMarginRatio = parseRequiredNumber(b.maintMarginRatio, 'maintMarginRatio');
-      let cum = 0;
-      if (b.cum !== undefined && b.cum !== null && b.cum !== '') {
-        const c = Number(b.cum);
-        cum = Number.isFinite(c) ? c : 0;
-      }
+      const cum = parseOptionalNumber(b.cum, 'cum', 0);
       brackets.push({
         bracket,
         initialLeverage,
@@ -568,6 +532,12 @@ export class VenueReads {
     return brackets;
   }
 
+  /**
+   * The order with this client id, or null when the venue does not know it. A null authorises a
+   * caller to send the order again, so it is given for exactly one answer: HTTP 400 with a code of
+   * ORDER_NOT_FOUND_CODES. The venue also answers that for an order still on its way in, so a
+   * caller must wait out its backoff after a send before it believes a null.
+   */
   async orderByClientId(symbol: string, clientOrderId: string): Promise<VenueOrder | null> {
     if (!VENUE_CLIENT_ID_PATTERN.test(clientOrderId)) {
       throw new RangeError(`Invalid clientOrderId: ${clientOrderId}`);
@@ -665,7 +635,7 @@ export class VenueReads {
   }): Promise<VenueTrade[]> {
     const params: Record<string, VenueParam> = {
       symbol: q.symbol,
-      limit: 1000,
+      limit: USER_TRADES_LIMIT,
     };
     if (q.startTime !== undefined) params.startTime = q.startTime;
     if (q.endTime !== undefined) params.endTime = q.endTime;
@@ -679,9 +649,15 @@ export class VenueReads {
     if (!Array.isArray(body)) {
       unreadable('userTrades body must be an array');
     }
+    if (body.length >= USER_TRADES_LIMIT) {
+      unreadable('userTrades returned a full page: fills may be missing');
+    }
     return body.map((row) => {
       if (!isPlainObject(row)) {
         unreadable('userTrades row is not an object');
+      }
+      if (row.symbol !== q.symbol) {
+        unreadable('userTrades row is of another symbol');
       }
       return {
         id: parseRequiredNumber(row.id, 'id'),
@@ -708,7 +684,7 @@ export class VenueReads {
       incomeType: 'FUNDING_FEE',
       startTime: q.startTime,
       endTime: q.endTime,
-      limit: 1000,
+      limit: INCOME_LIMIT,
     };
     const body = await this.requester.request<unknown>(
       'GET',
@@ -718,9 +694,15 @@ export class VenueReads {
     if (!Array.isArray(body)) {
       unreadable('fundingIncome body must be an array');
     }
+    if (body.length >= INCOME_LIMIT) {
+      unreadable('fundingIncome returned a full page: payments may be missing');
+    }
     return body.map((row) => {
       if (!isPlainObject(row)) {
         unreadable('fundingIncome row is not an object');
+      }
+      if (row.symbol !== q.symbol) {
+        unreadable('fundingIncome row is of another symbol');
       }
       if (
         row.incomeType !== undefined &&
@@ -746,7 +728,7 @@ export class VenueReads {
     const params: Record<string, VenueParam> = {
       symbol: q.symbol,
       startTime: q.startTime,
-      limit: 100,
+      limit: FORCE_ORDERS_LIMIT,
     };
     const body = await this.requester.request<unknown>(
       'GET',
@@ -756,21 +738,20 @@ export class VenueReads {
     if (!Array.isArray(body)) {
       unreadable('forceOrders body must be an array');
     }
+    if (body.length >= FORCE_ORDERS_LIMIT) {
+      unreadable('forceOrders returned a full page: orders may be missing');
+    }
     return body.map((row) => {
       if (!isPlainObject(row)) {
         unreadable('forceOrders row is not an object');
       }
+      if (row.symbol !== q.symbol) {
+        unreadable('forceOrders row is of another symbol');
+      }
       const orderId = parseRequiredNumber(row.orderId, 'orderId');
       const executedQty = parseRequiredNumber(row.executedQty, 'executedQty');
       const time = parseRequiredNumber(row.time, 'time');
-      let avgPrice = 0;
-      if (row.avgPrice !== undefined && row.avgPrice !== null && row.avgPrice !== '') {
-        const p = Number(row.avgPrice);
-        if (!Number.isFinite(p)) {
-          unreadable('forceOrders avgPrice is not finite');
-        }
-        avgPrice = p;
-      }
+      const avgPrice = parseOptionalNumber(row.avgPrice, 'avgPrice', 0);
       return {
         orderId,
         symbol: String(row.symbol ?? ''),
