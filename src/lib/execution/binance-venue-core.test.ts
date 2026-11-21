@@ -542,7 +542,7 @@ describe('binance venue core transport', () => {
     expect(() => formatVenueNumber(NaN)).toThrow(RangeError);
     expect(() => formatVenueNumber(Infinity)).toThrow(RangeError);
     expect(() => formatVenueNumber(-Infinity)).toThrow(RangeError);
-    expect(() => formatVenueNumber(1e15)).toThrow(RangeError);
+    expect(formatVenueNumber(1e15)).toBe('1000000000000000');
 
     const stub = createFetchStub();
     stub.queue.push({ status: 200, body: {} });
@@ -1823,8 +1823,16 @@ describe('binance venue core transport', () => {
     expect(formatVenueNumber(1.1 * 3)).toBe('3.3');
     // Whole numbers: a time in ms, an order id, a leverage.
     expect(formatVenueNumber(1_700_000_000_000)).toBe('1700000000000');
-    // At or above 1e15 even a whole number is refused: no venue number is that large.
-    expect(() => formatVenueNumber(8389765543210987)).toThrow(RangeError);
+    // A whole number of 16 digits is written digit for digit: the venue's ids of conditional
+    // orders are that long (this one was given by the demo venue on 2026-11-21).
+    expect(formatVenueNumber(1000000296245676)).toBe('1000000296245676');
+    expect(formatVenueNumber(8389765543210987)).toBe('8389765543210987');
+    expect(formatVenueNumber(Number.MAX_SAFE_INTEGER)).toBe('9007199254740991');
+    expect(formatVenueNumber(-Number.MAX_SAFE_INTEGER)).toBe('-9007199254740991');
+    // Beyond the safe range a whole number has lost digits already and is refused.
+    for (const value of [Number.MAX_SAFE_INTEGER + 1, 2 ** 53 + 2, 1e16, 1e21, -1e17]) {
+      expect(() => formatVenueNumber(value)).toThrow(RangeError);
+    }
     expect(formatVenueNumber(999_999_999_999_999)).toBe('999999999999999');
     expect(formatVenueNumber(30)).toBe('30');
     expect(formatVenueNumber(-7)).toBe('-7');
@@ -1877,5 +1885,16 @@ describe('binance venue core transport', () => {
       'https://demo-fapi.binance.com/fapi/v3/positionRisk',
     ]);
     expect(transport.clockOffsetMs()).toBe(3_600_000);
+  });
+
+  it('39. probe of 2026-11-21: a conditional order id of 16 digits reaches the venue digit for digit', async () => {
+    // The demo venue numbers its conditional orders around 1.0e15. A cancel must carry that id unchanged.
+    const { stub, transport } = build({ writesEnabled: true });
+    stub.queue.push({ status: 200, body: { serverTime: 1_000_000 } });
+    stub.queue.push({ status: 200, body: { algoId: 1000000296245676, code: '200', msg: 'success' } });
+    await transport.request('DELETE', '/fapi/v1/algoOrder', { symbol: 'XRPUSDT', algoId: 1000000296245676 }, { write: true });
+    const url = stub.calls[1].url;
+    expect(url.startsWith('https://demo-fapi.binance.com/fapi/v1/algoOrder?symbol=XRPUSDT&algoId=1000000296245676&timestamp=')).toBe(true);
+    expect(stub.calls[1].method).toBe('DELETE');
   });
 });
