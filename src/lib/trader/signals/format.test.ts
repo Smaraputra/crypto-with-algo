@@ -1,10 +1,11 @@
 import { describe, it, expect } from 'vitest';
-import { CONTROL_RULE, REENTRY_REASON_SUFFIX } from '@/lib/trader/rules';
+import { CONTROL_RULE, PROTECTIVE_STOP_REASON, REENTRY_REASON_SUFFIX, TIME_STOP_REASON } from '@/lib/trader/rules';
+import { fallbackWhy } from '@/lib/trader/engine-orders';
 import { MT90_RULE, MT90D_RULE, P1A_RULE, PC90_RULE, PC90D_RULE, T80_RULE, T80D_RULE } from '@/lib/trader/rules-tail';
 import { FLIP_DIRECTION, STF_RULE, STFD_RULE, directionExits, flipReasonText } from '@/lib/trader/rules-flip';
 import { computeSuperTrend } from '@/lib/indicators/supertrend';
 import { computeStopUnit } from '@/lib/trader/stop-unit';
-import { percentileLabel } from '@/lib/trader/rules-managed';
+import { infoExits, percentileLabel, type InfoExitParams } from '@/lib/trader/rules-managed';
 import type { OHLCV } from '@/types/market';
 import { DEMO_BOOK } from '@/lib/trader/demo/types';
 import type { SignalLevelKey, SignalLevels, SignalReasons, TraderSignalRecord } from './types';
@@ -89,17 +90,17 @@ describe('format', () => {
     };
 
     const expected =
-      'SIGNAL\n\n' +
+      '🔔 SIGNAL\n\n' +
       'RULE: CONTROL\n' +
       'DESCRIPTION: v8 score of the closed 4h bar above +28 (Long) or below -28 (Short). Market entry, exit after 16h. TP and SL are not traded.\n' +
       'PAIR: XRP/USDT\n' +
-      'DIRECTION: Long\n' +
+      'DIRECTION: 🟢 Long\n' +
       'Entry Price: 0.9712\n' +
-      'TP1: 0.9906 (+2.00%)\n' +
-      'TP2: 1.0100 (+4.00%)\n' +
-      'SL1: 0.9615 (-1.00%)\n' +
-      'SL2: 0.9518 (-2.00%)\n' +
-      'Exit: 2026-11-18 08:00 UTC (time stop)\n\n' +
+      '🎯 TP1: 0.9906 (+2.00%)\n' +
+      '🎯 TP2: 1.0100 (+4.00%)\n' +
+      '🛑 SL1: 0.9615 (-1.00%)\n' +
+      '🛑 SL2: 0.9518 (-2.00%)\n' +
+      '⏰ Exit: 2026-11-18 08:00 UTC (time stop)\n\n' +
       'Reason\n' +
       '- v8 composite on perp 4h bars 31.20 above +28\n' +
       '- Trend +44.0: Price above SMA50 & SMA200, golden cross';
@@ -133,12 +134,12 @@ describe('format', () => {
     };
 
     const text = recordOutput(formatSignalMessage({ signal, rule: CONTROL, lateMinutes: 0, maxChars: 4096 }));
-    expect(text).toContain('DIRECTION: Short');
-    expect(text).toContain('TP1: 0.9518 (+2.00%)');
-    expect(text).toContain('TP2: 0.9324 (+4.00%)');
-    expect(text).toContain('SL1: 0.9809 (-1.00%)');
-    expect(text).toContain('SL2: 0.9906 (-2.00%)');
-    expect(text).toContain('Exit: 2026-11-18 08:00 UTC (time stop)');
+    expect(text).toContain('DIRECTION: 🔴 Short');
+    expect(text).toContain('🎯 TP1: 0.9518 (+2.00%)');
+    expect(text).toContain('🎯 TP2: 0.9324 (+4.00%)');
+    expect(text).toContain('🛑 SL1: 0.9809 (-1.00%)');
+    expect(text).toContain('🛑 SL2: 0.9906 (-2.00%)');
+    expect(text).toContain('⏰ Exit: 2026-11-18 08:00 UTC (time stop)');
   });
 
   it("21. Late, without levels, floored, without reasons, without a time stop: each variant's exact differing lines.", () => {
@@ -166,7 +167,7 @@ describe('format', () => {
         maxChars: 4096,
       })
     );
-    expect(lateText.startsWith('LATE: entry was 12 min ago\n\nSIGNAL')).toBe(true);
+    expect(lateText.startsWith('⏳ LATE: entry was 12 min ago\n\n🔔 SIGNAL')).toBe(true);
 
     // Without levels
     const noLevelsText = recordOutput(
@@ -192,7 +193,7 @@ describe('format', () => {
         maxChars: 4096,
       })
     );
-    expect(flooredText).toContain('SL2: 0.9518 (-2.00%) (floor)');
+    expect(flooredText).toContain('🛑 SL2: 0.9518 (-2.00%) (floor)');
 
     // Without reasons
     const noReasonsText = recordOutput(
@@ -214,7 +215,7 @@ describe('format', () => {
         maxChars: 4096,
       })
     );
-    expect(noTimeStopText).toContain('Exit: time stop not set');
+    expect(noTimeStopText).toContain('⏰ Exit: time stop not set');
   });
 
   it('22. maxChars too small: reason lines are dropped from the end, the first reason stays, and the result is never longer than maxChars.', () => {
@@ -314,7 +315,7 @@ describe('format', () => {
     const expectedTargetAlone =
       'RULE: CONTROL\n' +
       'XRP/USDT Long, entry 0.9712\n' +
-      'TP1 touched: 0.9906 (+2.00%) at 2026-11-17 19:14 UTC\n' +
+      '🎯 TP1 touched: 0.9906 (+2.00%) at 2026-11-17 19:14 UTC\n' +
       'Still open, exits 2026-11-18 16:00 UTC';
     expect(targetAlone).toBe(expectedTargetAlone);
 
@@ -331,7 +332,7 @@ describe('format', () => {
     const expectedStopAlone =
       'RULE: CONTROL\n' +
       'XRP/USDT Long, entry 0.9712\n' +
-      'SL1 touched: 0.9615 (-1.00%) at 2026-11-17 19:14 UTC\n' +
+      '🛑 SL1 touched: 0.9615 (-1.00%) at 2026-11-17 19:14 UTC\n' +
       'Still open, exits 2026-11-18 16:00 UTC';
     expect(stopAlone).toBe(expectedStopAlone);
 
@@ -348,8 +349,8 @@ describe('format', () => {
     const expectedBoth =
       'RULE: CONTROL\n' +
       'XRP/USDT Long, entry 0.9712\n' +
-      'SL1 touched: 0.9615 (-1.00%) at 2026-11-17 19:14 UTC\n' +
-      'TP1 touched: 0.9906 (+2.00%) at 2026-11-17 19:14 UTC\n' +
+      '🛑 SL1 touched: 0.9615 (-1.00%) at 2026-11-17 19:14 UTC\n' +
+      '🎯 TP1 touched: 0.9906 (+2.00%) at 2026-11-17 19:14 UTC\n' +
       'TP and SL touched in the same minute, order unknown.\n' +
       'Still open, exits 2026-11-18 16:00 UTC';
     expect(bothAmbiguous).toBe(expectedBoth);
@@ -373,8 +374,8 @@ describe('format', () => {
     expect(twoTimes).toBe(
       'RULE: CONTROL\n' +
         'XRP/USDT Long, entry 0.9712\n' +
-        'TP1 touched: 0.9906 (+2.00%) at 2026-11-17 19:14 UTC\n' +
-        'TP2 touched: 1.0100 (+4.00%) at 2026-11-17 20:03 UTC\n' +
+        '🎯 TP1 touched: 0.9906 (+2.00%) at 2026-11-17 19:14 UTC\n' +
+        '🎯 TP2 touched: 1.0100 (+4.00%) at 2026-11-17 20:03 UTC\n' +
         'Still open, exits 2026-11-18 16:00 UTC'
     );
 
@@ -388,7 +389,7 @@ describe('format', () => {
         at: Date.UTC(2026, 10, 17, 21, 30),
       })
     );
-    expect(fallback).toContain('TP1 touched: 0.9906 (+2.00%) at 2026-11-17 21:30 UTC');
+    expect(fallback).toContain('🎯 TP1 touched: 0.9906 (+2.00%) at 2026-11-17 21:30 UTC');
   });
 
   it('24b. formatTouchMessage for a short: the heading reads Short and a stop sits above the entry.', () => {
@@ -417,8 +418,8 @@ describe('format', () => {
     expect(text).toBe(
       'RULE: CONTROL\n' +
         'XRP/USDT Short, entry 0.9712\n' +
-        'SL1 touched: 0.9809 (-1.00%) at 2026-11-17 19:14 UTC\n' +
-        'SL2 touched: 0.9906 (-2.00%) at 2026-11-17 19:14 UTC\n' +
+        '🛑 SL1 touched: 0.9809 (-1.00%) at 2026-11-17 19:14 UTC\n' +
+        '🛑 SL2 touched: 0.9906 (-2.00%) at 2026-11-17 19:14 UTC\n' +
         'Still open'
     );
   });
@@ -441,7 +442,7 @@ describe('format', () => {
     expect(withGap).toBe(
       'RULE: CONTROL\n' +
       'XRP/USDT Long, entry 0.9712\n' +
-      'Demo fill: 0.9715, 3.1 bps worse than paper'
+      '🧪 Demo fill: 0.9715, 3.1 bps worse than paper'
     );
 
     const withNullGap = recordOutput(
@@ -455,7 +456,7 @@ describe('format', () => {
     expect(withNullGap).toBe(
       'RULE: CONTROL\n' +
       'XRP/USDT Long, entry 0.9712\n' +
-      'Demo fill: 0.9715'
+      '🧪 Demo fill: 0.9715'
     );
   });
 
@@ -501,11 +502,12 @@ describe('format', () => {
     const expectedFull =
       'RULE: CONTROL\n' +
       'XRP/USDT Long, entry 0.9712\n' +
-      'CLOSED at 0.9788 on 2026-11-18 08:00 UTC (time stop reached)\n' +
+      '✅ CLOSED at 0.9788 on 2026-11-18 08:00 UTC\n' +
+      'Exit reason: time stop reached\n' +
       'Result: +0.78% before costs, +0.05 USDT net of fees and funding\n' +
-      'Demo exit: 0.9786\n' +
+      '🧪 Demo exit: 0.9786\n' +
       'Levels touched: TP1 19:14, SL1 23:02\n' +
-      'Record: 3 closed, mean +0.21% before costs. First touch TP1 2, SL1 1, neither 0.';
+      '📊 Record: 3 closed, mean +0.21% before costs. First touch TP1 2, SL1 1, neither 0.';
 
     const actualFull = recordOutput(formatCloseMessage({ signal, rule: CONTROL, record }));
     expect(actualFull).toBe(expectedFull);
@@ -588,10 +590,11 @@ describe('format', () => {
     expect(loss.split('\n')).toEqual([
       'RULE: CONTROL',
       'XRP/USDT Short, entry 0.9712',
-      'CLOSED at 0.9788 on 2026-11-18 08:00 UTC (no reason recorded)',
+      '❌ CLOSED at 0.9788 on 2026-11-18 08:00 UTC',
+      'Exit reason: not recorded',
       'Result: -0.78% before costs, -1.23 USDT net of fees and funding',
       'Levels touched: none',
-      'Record: 0 closed, mean n/a before costs. First touch TP1 0, SL1 0, neither 0.',
+      '📊 Record: 0 closed, mean n/a before costs. First touch TP1 0, SL1 0, neither 0.',
     ]);
 
     const flat = recordOutput(
@@ -605,17 +608,17 @@ describe('format', () => {
       })
     );
     expect(flat).toContain('Result: 0.00% before costs, 0.00 USDT net of fees and funding');
-    expect(flat).toContain('Record: 0 closed, mean 0.00% before costs. First touch TP1 0, SL1 0, neither 0.');
+    expect(flat).toContain('📊 Record: 0 closed, mean 0.00% before costs. First touch TP1 0, SL1 0, neither 0.');
 
     const entry = { symbol: 'XRPUSDT', side: 'short' as const, entryPrice: 0.9712 };
     expect(recordOutput(formatDemoEntryMessage({ signal: entry, rule: CONTROL, demoAvg: 0.9709, gapBps: -3.1 }))).toBe(
-      'RULE: CONTROL\nXRP/USDT Short, entry 0.9712\nDemo fill: 0.9709, 3.1 bps better than paper'
+      'RULE: CONTROL\nXRP/USDT Short, entry 0.9712\n🧪 Demo fill: 0.9709, 3.1 bps better than paper'
     );
     expect(recordOutput(formatDemoEntryMessage({ signal: entry, rule: CONTROL, demoAvg: 0.9712, gapBps: -0.04 }))).toContain(
-      'Demo fill: 0.9712, same as paper'
+      '🧪 Demo fill: 0.9712, same as paper'
     );
     expect(recordOutput(formatDemoEntryMessage({ signal: entry, rule: CONTROL, demoAvg: 0.9712, gapBps: 0 }))).toContain(
-      'Demo fill: 0.9712, same as paper'
+      '🧪 Demo fill: 0.9712, same as paper'
     );
   });
 
@@ -645,7 +648,7 @@ describe('format', () => {
     expect(testMsg.split('\n')[0]).toMatch(/^TEST, not a signal \(\d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC\)$/);
     expect(testMsg).toContain('TEST, not a signal (2026-11-17 16:00 UTC)');
     // The sample is a signal of the control rule, and says so.
-    expect(testMsg.split('\n').slice(2, 5)).toEqual(['SIGNAL', '', 'RULE: CONTROL']);
+    expect(testMsg.split('\n').slice(2, 5)).toEqual(['🔔 SIGNAL', '', 'RULE: CONTROL']);
     expect(testMsg).not.toContain('P1-A');
     expect(testMsg).not.toContain('T80-DYN');
   });
@@ -781,17 +784,17 @@ describe('format', () => {
     };
 
     expect(recordOutput(formatSignalMessage({ signal, rule: P1A, lateMinutes: 0, maxChars: 4096 }))).toBe(
-      'SIGNAL\n\n' +
+      '🔔 SIGNAL\n\n' +
         'RULE: P1-A\n' +
         `DESCRIPTION: ${P1A.description}\n` +
         'PAIR: XRP/USDT\n' +
-        'DIRECTION: Long\n' +
+        'DIRECTION: 🟢 Long\n' +
         'Entry Price: 0.9712\n' +
-        'TP1: 0.9906 (+2.00%)\n' +
-        'TP2: 1.0100 (+4.00%)\n' +
-        'SL1: 0.9615 (-1.00%)\n' +
-        'SL2: 0.9518 (-2.00%)\n' +
-        'Exit: 2026-11-18 08:00 UTC (time stop)\n\n' +
+        '🎯 TP1: 0.9906 (+2.00%)\n' +
+        '🎯 TP2: 1.0100 (+4.00%)\n' +
+        '🛑 SL1: 0.9615 (-1.00%)\n' +
+        '🛑 SL2: 0.9518 (-2.00%)\n' +
+        '⏰ Exit: 2026-11-18 08:00 UTC (time stop)\n\n' +
         'Reason\n' +
         '- v8 trend on perp 4h bars 71.20 above its 180-day 90th percentile 63.41\n' +
         '- Price above SMA50 & SMA200, golden cross'
@@ -799,7 +802,7 @@ describe('format', () => {
 
     // A late one keeps its first line, and a cut message keeps the rule's tag and description.
     const late = recordOutput(formatSignalMessage({ signal: { ...signal, postable: 'late' }, rule: P1A, lateMinutes: 7, maxChars: 4096 }));
-    expect(late.split('\n').slice(0, 5)).toEqual(['LATE: entry was 7 min ago', '', 'SIGNAL', '', 'RULE: P1-A']);
+    expect(late.split('\n').slice(0, 5)).toEqual(['⏳ LATE: entry was 7 min ago', '', '🔔 SIGNAL', '', 'RULE: P1-A']);
     const cut = recordOutput(formatSignalMessage({ signal, rule: P1A, lateMinutes: 0, maxChars: 450 }));
     expect(cut.length).toBeLessThanOrEqual(450);
     expect(cut).toContain('RULE: P1-A');
@@ -819,7 +822,7 @@ describe('format', () => {
     ).toEqual([
       'RULE: P1-A',
       'XRP/USDT Long, entry 0.9712',
-      'TP1 touched: 0.9906 (+2.00%) at 2026-11-17 19:14 UTC',
+      '🎯 TP1 touched: 0.9906 (+2.00%) at 2026-11-17 19:14 UTC',
       'Still open, exits 2026-11-18 08:00 UTC',
     ]);
     expect(recordOutput(formatDemoEntryMessage({ signal, rule: P1A, demoAvg: 0.9715, gapBps: 3.1 })).split('\n')[0]).toBe('RULE: P1-A');
@@ -835,10 +838,11 @@ describe('format', () => {
     expect(recordOutput(formatCloseMessage({ signal, rule: P1A, record })).split('\n')).toEqual([
       'RULE: P1-A',
       'XRP/USDT Long, entry 0.9712',
-      'CLOSED at 0.9788 on 2026-11-18 08:00 UTC (time stop reached)',
+      '✅ CLOSED at 0.9788 on 2026-11-18 08:00 UTC',
+      'Exit reason: time stop reached',
       'Result: +0.78% before costs, +0.05 USDT net of fees and funding',
       'Levels touched: none',
-      'Record: 4 closed, mean -0.12% before costs. First touch TP1 1, SL1 2, neither 1.',
+      '📊 Record: 4 closed, mean -0.12% before costs. First touch TP1 1, SL1 2, neither 1.',
     ]);
   });
 
@@ -875,16 +879,16 @@ describe('format', () => {
   it('31. A managed long with a limit fill, character for character: the entry suffix, the real stop, TP levels without overlay, no SL lines, the exit rule and DESCRIPTION line.', () => {
     const text = recordOutput(formatSignalMessage({ signal: managedSignal(), rule: T80D, lateMinutes: 0, maxChars: 4096 }));
     expect(text).toBe(
-      'SIGNAL\n\n' +
+      '🔔 SIGNAL\n\n' +
         'RULE: T80-DYN\n' +
         `DESCRIPTION: ${T80D.description}\n` +
         'PAIR: XRP/USDT\n' +
-        'DIRECTION: Long\n' +
+        'DIRECTION: 🟢 Long\n' +
         'Entry Price: 0.9712 (limit fill)\n' +
-        'Stop: 0.9518 (-2.00%)\n' +
-        'TP1: 0.9906 (+2.00%)\n' +
-        'TP2: 1.0100 (+4.00%)\n' +
-        'Exit: at a 4h close when the trend reading falls below its 60th percentile or to 0, by 2026-11-18 16:00 UTC at the latest\n\n' +
+        '🛑 Stop: 0.9518 (-2.00%)\n' +
+        '🎯 TP1: 0.9906 (+2.00%)\n' +
+        '🎯 TP2: 1.0100 (+4.00%)\n' +
+        '⏰ Exit: at a 4h close when the trend reading falls below its 60th percentile or to 0, by 2026-11-18 16:00 UTC at the latest\n\n' +
         'Reason\n' +
         '- v8 trend on perp 4h bars 71.20 above its 180-day 80th percentile 58.10\n' +
         '- Price above SMA50 & SMA200, golden cross'
@@ -910,14 +914,14 @@ describe('format', () => {
       'RULE: T80-DYN',
       `DESCRIPTION: ${T80D.description}`,
       'PAIR: XRP/USDT',
-      'DIRECTION: Short',
+      'DIRECTION: 🔴 Short',
       'Entry Price: 0.9712 (market, limit did not fill)',
-      'Stop: 0.9906 (-2.00%)',
-      'TP1: 0.9518 (+2.00%)',
-      'TP2: 0.9324 (+4.00%)',
+      '🛑 Stop: 0.9906 (-2.00%)',
+      '🎯 TP1: 0.9518 (+2.00%)',
+      '🎯 TP2: 0.9324 (+4.00%)',
     ]);
     expect(fallback).toContain(
-      'Exit: at a 4h close when the trend reading rises above its 40th percentile or to 0, by 2026-11-18 16:00 UTC at the latest\n\nReason\n'
+      '⏰ Exit: at a 4h close when the trend reading rises above its 40th percentile or to 0, by 2026-11-18 16:00 UTC at the latest\n\nReason\n'
     );
 
     const entryLine = (text: string) => text.split('\n').find((l) => l.startsWith('Entry Price'));
@@ -948,7 +952,7 @@ describe('format', () => {
         maxChars: 4096,
       })
     );
-    expect(noStop.split('\n').slice(6, 8)).toEqual(['Entry Price: 0.9712 (limit fill)', 'Stop: not set']);
+    expect(noStop.split('\n').slice(6, 8)).toEqual(['Entry Price: 0.9712 (limit fill)', '🛑 Stop: not set']);
 
     // Without levels the real stop is still printed, the overlay lines are replaced by the usual notice.
     const noLevels = recordOutput(
@@ -956,7 +960,7 @@ describe('format', () => {
     );
     expect(noLevels.split('\n').slice(6, 9)).toEqual([
       'Entry Price: 0.9712 (limit fill)',
-      'Stop: 0.9518 (-2.00%)',
+      '🛑 Stop: 0.9518 (-2.00%)',
       'Levels: unavailable (the bars could not be read)',
     ]);
 
@@ -964,14 +968,14 @@ describe('format', () => {
       formatSignalMessage({ signal: managedSignal({ timeStopAt: null }), rule: T80D, lateMinutes: 0, maxChars: 4096 })
     );
     expect(noTimeStop).toContain(
-      'Exit: at a 4h close when the trend reading falls below its 60th percentile or to 0, time limit not set\n\nReason\n'
+      '⏰ Exit: at a 4h close when the trend reading falls below its 60th percentile or to 0, time limit not set\n\nReason\n'
     );
 
     // A cut message keeps the real stop, the exit rule and DESCRIPTION.
     const full = formatSignalMessage({ signal: managedSignal(), rule: T80D, lateMinutes: 0, maxChars: 4096 });
     const cut = recordOutput(formatSignalMessage({ signal: managedSignal(), rule: T80D, lateMinutes: 0, maxChars: full.length - 30 }));
     expect(cut.length).toBeLessThanOrEqual(full.length - 30);
-    expect(cut).toContain('Stop: 0.9518 (-2.00%)');
+    expect(cut).toContain('🛑 Stop: 0.9518 (-2.00%)');
     expect(cut).toContain(`DESCRIPTION: ${T80D.description}`);
   });
 
@@ -982,8 +986,8 @@ describe('format', () => {
       const a = formatSignalMessage({ signal: base, rule, lateMinutes: 0, maxChars: 4096 });
       const b = recordOutput(formatSignalMessage({ signal: withManaged, rule, lateMinutes: 0, maxChars: 4096 }));
       expect(b).toBe(a);
-      expect(a).toContain('Exit: 2026-11-18 16:00 UTC (time stop)');
-      expect(a).toContain('SL1: 0.9615 (-1.00%)\nSL2: 0.9518 (-2.00%)');
+      expect(a).toContain('⏰ Exit: 2026-11-18 16:00 UTC (time stop)');
+      expect(a).toContain('🛑 SL1: 0.9615 (-1.00%)\n🛑 SL2: 0.9518 (-2.00%)');
       expect(a).not.toContain('Stop:');
       expect(a).not.toContain('(overlay)');
     }
@@ -1027,16 +1031,17 @@ describe('format', () => {
     expect(recordOutput(formatCloseMessage({ signal: closeSignal('limit'), rule: T80D, record })).split('\n')).toEqual([
       'RULE: T80-DYN',
       'XRP/USDT Long, entry 0.9712',
-      'CLOSED at 0.9788 on 2026-11-18 08:00 UTC (information exit) (limit fill)',
+      '✅ CLOSED at 0.9788 on 2026-11-18 08:00 UTC (limit fill)',
+      'Exit reason: information exit',
       'Result: +0.78% before costs, +0.05 USDT net of fees and funding',
       'Levels touched: TP1 19:14',
-      'Record: 3 closed, mean +0.21% before costs.',
+      '📊 Record: 3 closed, mean +0.21% before costs.',
     ]);
     expect(recordOutput(formatCloseMessage({ signal: closeSignal('market'), rule: T80D, record })).split('\n')[2]).toBe(
-      'CLOSED at 0.9788 on 2026-11-18 08:00 UTC (information exit) (market)'
+      '✅ CLOSED at 0.9788 on 2026-11-18 08:00 UTC (market)'
     );
     expect(recordOutput(formatCloseMessage({ signal: closeSignal(null), rule: T80D, record })).split('\n')[2]).toBe(
-      'CLOSED at 0.9788 on 2026-11-18 08:00 UTC (information exit)'
+      '✅ CLOSED at 0.9788 on 2026-11-18 08:00 UTC'
     );
     // An STF-DYN close carries the engine's direction reason, and reads like every managed close.
     const turnedClose = closeSignal('limit');
@@ -1047,10 +1052,11 @@ describe('format', () => {
     ).toEqual([
       'RULE: STF-DYN',
       'XRP/USDT Long, entry 0.9712',
-      'CLOSED at 0.9788 on 2026-11-18 08:00 UTC (direction turned: SuperTrend down) (limit fill)',
+      '✅ CLOSED at 0.9788 on 2026-11-18 08:00 UTC (limit fill)',
+      'Exit reason: SuperTrend turned down',
       'Result: +0.78% before costs, +0.05 USDT net of fees and funding',
       'Levels touched: TP1 19:14',
-      'Record: 3 closed, mean +0.21% before costs.',
+      '📊 Record: 3 closed, mean +0.21% before costs.',
     ]);
 
     // No target touched: none, even when a stop level was touched. A missing mean reads n/a.
@@ -1072,20 +1078,21 @@ describe('format', () => {
       ...closeSignal('limit'),
       touches: { tp1T: sameMinute, tp2T: null, sl1T: sameMinute, sl2T: null, ambiguous: ['tp1', 'sl1'] as SignalLevelKey[] },
     };
-    expect(recordOutput(formatCloseMessage({ signal: ambiguousSignal, rule: T80D, record })).split('\n')[4]).toBe(
+    expect(recordOutput(formatCloseMessage({ signal: ambiguousSignal, rule: T80D, record })).split('\n')[5]).toBe(
       'Levels touched: TP1 19:14'
     );
-    expect(recordOutput(formatCloseMessage({ signal: ambiguousSignal, rule: P1A, record })).split('\n')[4]).toBe(
+    expect(recordOutput(formatCloseMessage({ signal: ambiguousSignal, rule: P1A, record })).split('\n')[5]).toBe(
       'Levels touched: SL1 19:14 (order unknown), TP1 19:14 (order unknown)'
     );
-    expect(noTarget).toContain('Record: 0 closed, mean n/a before costs.');
+    expect(noTarget).toContain('📊 Record: 0 closed, mean n/a before costs.');
 
     // A rule that is not managed prints no exit kind and lists every touched level, as before.
     const p1a = recordOutput(formatCloseMessage({ signal: closeSignal('limit'), rule: P1A, record })).split('\n');
-    expect(p1a[2]).toBe('CLOSED at 0.9788 on 2026-11-18 08:00 UTC (information exit)');
-    expect(p1a[4]).toBe('Levels touched: TP1 19:14, SL1 23:02, SL2 23:05');
-    expect(p1a[5]).toBe(
-      'Record: 3 closed, mean +0.21% before costs. First touch TP1 2, SL1 1, neither 0.'
+    expect(p1a[2]).toBe('✅ CLOSED at 0.9788 on 2026-11-18 08:00 UTC');
+    expect(p1a[3]).toBe('Exit reason: information exit');
+    expect(p1a[5]).toBe('Levels touched: TP1 19:14, SL1 23:02, SL2 23:05');
+    expect(p1a[6]).toBe(
+      '📊 Record: 3 closed, mean +0.21% before costs. First touch TP1 2, SL1 1, neither 0.'
     );
   });
 
@@ -1158,18 +1165,18 @@ describe('format', () => {
     };
 
     const expected = [
-      'SIGNAL',
+      '🔔 SIGNAL',
       '',
       'RULE: CONTROL',
       'DESCRIPTION: v8 score of the closed 4h bar above +28 (Long) or below -28 (Short). Market entry, exit after 16h. TP and SL are not traded.',
       'PAIR: BNB/USDT',
-      'DIRECTION: Short',
+      'DIRECTION: 🔴 Short',
       'Entry Price: 597.60',
-      'TP1: 585.52 (+2.02%)',
-      'TP2: 573.43 (+4.04%)',
-      'SL1: 603.64 (-1.01%)',
-      'SL2: 609.68 (-2.02%)',
-      'Exit: 2026-11-18 16:00 UTC (time stop)',
+      '🎯 TP1: 585.52 (+2.02%)',
+      '🎯 TP2: 573.43 (+4.04%)',
+      '🛑 SL1: 603.64 (-1.01%)',
+      '🛑 SL2: 609.68 (-2.02%)',
+      '⏰ Exit: 2026-11-18 16:00 UTC (time stop)',
       '',
       'Reason',
       '- v8 composite on perp 4h bars -28.49 below -28',
@@ -1223,17 +1230,17 @@ describe('format', () => {
     };
 
     const expected = [
-      'SIGNAL',
+      '🔔 SIGNAL',
       '',
       'RULE: T80-DYN',
       "DESCRIPTION: v8 trend reading of the closed 4h bar in the coin's top 20% of the last 180 days and above 0 (Long), or bottom 20% and below 0 (Short). Limit entry, real stop, exits when the trend fades or after 24h. TP is not traded.",
       'PAIR: BNB/USDT',
-      'DIRECTION: Short',
-      'Entry Price: 579.74 (market, limit did not fill)',
-      'Stop: 591.44 (-2.02%)',
-      'TP1: 568.05 (+2.02%)',
-      'TP2: 556.35 (+4.04%)',
-      'Exit: at a 4h close when the trend reading rises above its 40th percentile or to 0, by 2026-11-19 16:00 UTC at the latest',
+      'DIRECTION: 🔴 Short',
+      'Entry Price: 579.74 (market, limit unfilled after 15 min)',
+      '🛑 Stop: 591.44 (-2.02%)',
+      '🎯 TP1: 568.05 (+2.02%)',
+      '🎯 TP2: 556.35 (+4.03%)',
+      '⏰ Exit: at a 4h close when the trend reading rises above its 40th percentile or to 0, by 2026-11-19 16:00 UTC at the latest',
       '',
       'Reason',
       '- v8 trend on perp 4h bars -61.15 below its 180-day 20th percentile -60.01',
@@ -1262,11 +1269,11 @@ describe('format', () => {
       managed: { stopPrice: 588.0, entryKind: 'limit' },
     };
     const textLong = recordOutput(formatSignalMessage({ signal: longSignal, rule: T80D, lateMinutes: 0, maxChars: 4096 }));
-    expect(textLong).toContain('Stop: 588.00 (-2.00%)');
+    expect(textLong).toContain('🛑 Stop: 588.00 (-2.00%)');
 
     const nullStopSignal = { ...longSignal, managed: { stopPrice: null, entryKind: 'limit' as const } };
     const textNull = recordOutput(formatSignalMessage({ signal: nullStopSignal, rule: T80D, lateMinutes: 0, maxChars: 4096 }));
-    expect(textNull).toContain('Stop: not set');
+    expect(textNull).toContain('🛑 Stop: not set');
   });
 
   it('40. A managed reason line 1 ending in REENTRY_REASON_SUFFIX is cut before it; a first line without semicolon-space is unchanged; a CONTROL line keeps its semicolon-space.', () => {
@@ -1327,16 +1334,16 @@ describe('format', () => {
     const demoAvg = 597.75;
 
     const gNull = recordOutput(formatDemoEntryMessage({ signal, rule: CONTROL, demoAvg, gapBps: null }));
-    expect(gNull.split('\n')[2]).toBe('Demo fill: 597.75');
+    expect(gNull.split('\n')[2]).toBe('🧪 Demo fill: 597.75');
 
     const gZero = recordOutput(formatDemoEntryMessage({ signal, rule: CONTROL, demoAvg, gapBps: 0.04 }));
-    expect(gZero.split('\n')[2]).toBe('Demo fill: 597.75, same as paper');
+    expect(gZero.split('\n')[2]).toBe('🧪 Demo fill: 597.75, same as paper');
 
     const gBetter = recordOutput(formatDemoEntryMessage({ signal, rule: CONTROL, demoAvg, gapBps: -2.5 }));
-    expect(gBetter.split('\n')[2]).toBe('Demo fill: 597.75, 2.5 bps better than paper');
+    expect(gBetter.split('\n')[2]).toBe('🧪 Demo fill: 597.75, 2.5 bps better than paper');
 
     const gWorse = recordOutput(formatDemoEntryMessage({ signal, rule: CONTROL, demoAvg, gapBps: 3.1 }));
-    expect(gWorse.split('\n')[2]).toBe('Demo fill: 597.75, 3.1 bps worse than paper');
+    expect(gWorse.split('\n')[2]).toBe('🧪 Demo fill: 597.75, 3.1 bps worse than paper');
   });
 
   it('42. Touch message endings for CONTROL, T80-DYN, and ambiguity line.', () => {
@@ -1367,7 +1374,7 @@ describe('format', () => {
         at: Date.UTC(2026, 10, 18, 14, 0),
       })
     );
-    expect(dynTouch.endsWith('Still open')).toBe(true);
+    expect(dynTouch.endsWith('\nStill open, time limit 2026-11-18 16:00 UTC')).toBe(true);
 
     const ambTouch = recordOutput(
       formatTouchMessage({
@@ -1429,11 +1436,12 @@ describe('format', () => {
     const expected = [
       'RULE: CONTROL',
       'BNB/USDT Short, entry 597.60',
-      'CLOSED at 582.67 on 2026-11-18 16:00 UTC (time stop reached)',
+      '✅ CLOSED at 582.67 on 2026-11-18 16:00 UTC',
+      'Exit reason: time stop reached',
       'Result: +2.50% before costs, +2.30 USDT net of fees and funding',
-      'Demo exit: 582.78',
+      '🧪 Demo exit: 582.78',
       'Levels touched: TP1 14:39',
-      'Record: 3 closed, mean +1.25% before costs. First touch TP1 2, SL1 0, neither 1.',
+      '📊 Record: 3 closed, mean +1.25% before costs. First touch TP1 2, SL1 0, neither 1.',
     ].join('\n');
 
     const actual = recordOutput(formatCloseMessage({ signal, rule: CONTROL, record }));
@@ -1590,17 +1598,17 @@ describe('format', () => {
     );
     expect(text).toBe(
       [
-        'SIGNAL',
+        '🔔 SIGNAL',
         '',
         'RULE: PC90-DYN',
         "DESCRIPTION: v8 price composite (trend, momentum, volume, volatility) of the closed 4h bar in the coin's top 10% of the last 180 days and above 0 (Long), or bottom 10% and below 0 (Short). Limit entry, real stop, exits when the composite fades or after 24h. TP is not traded.",
         'PAIR: BNB/USDT',
-        'DIRECTION: Short',
-        'Entry Price: 579.74 (market, limit did not fill)',
-        'Stop: 591.44 (-2.02%)',
-        'TP1: 568.05 (+2.02%)',
-        'TP2: 556.35 (+4.04%)',
-        'Exit: at a 4h close when the price composite rises above its 30th percentile or to 0, by 2026-11-19 16:00 UTC at the latest',
+        'DIRECTION: 🔴 Short',
+        'Entry Price: 579.74 (market, limit unfilled after 15 min)',
+        '🛑 Stop: 591.44 (-2.02%)',
+        '🎯 TP1: 568.05 (+2.02%)',
+        '🎯 TP2: 556.35 (+4.03%)',
+        '⏰ Exit: at a 4h close when the price composite rises above its 30th percentile or to 0, by 2026-11-19 16:00 UTC at the latest',
         '',
         'Reason',
         '- v8 price composite on perp 4h bars -37.34 below its 180-day 10th percentile -30.10',
@@ -1610,30 +1618,30 @@ describe('format', () => {
         '- Volatility -20.0 (weight 1/7)',
       ].join('\n')
     );
-    const exitOf = (t: string) => t.split('\n').find((l) => l.startsWith('Exit'));
+    const exitOf = (t: string) => t.split('\n').find((l) => l.startsWith('⏰ Exit'));
     const long = recordOutput(
       formatSignalMessage({ signal: signal('long', Date.UTC(2026, 10, 19, 16)), rule: PC90D, lateMinutes: 0, maxChars: 4096 })
     );
     expect(exitOf(long)).toBe(
-      'Exit: at a 4h close when the price composite falls below its 70th percentile or to 0, by 2026-11-19 16:00 UTC at the latest'
+      '⏰ Exit: at a 4h close when the price composite falls below its 70th percentile or to 0, by 2026-11-19 16:00 UTC at the latest'
     );
     const noLimit = recordOutput(formatSignalMessage({ signal: signal('short', null), rule: PC90D, lateMinutes: 0, maxChars: 4096 }));
-    expect(exitOf(noLimit)).toBe('Exit: at a 4h close when the price composite rises above its 30th percentile or to 0, time limit not set');
+    expect(exitOf(noLimit)).toBe('⏰ Exit: at a 4h close when the price composite rises above its 30th percentile or to 0, time limit not set');
 
     // The same signal under T80-DYN reads the trend at the 40th: the exit line is the rule's, not a constant.
     const asT80 = recordOutput(
       formatSignalMessage({ signal: signal('short', Date.UTC(2026, 10, 19, 16)), rule: T80D, lateMinutes: 0, maxChars: 4096 })
     );
     expect(exitOf(asT80)).toBe(
-      'Exit: at a 4h close when the trend reading rises above its 40th percentile or to 0, by 2026-11-19 16:00 UTC at the latest'
+      '⏰ Exit: at a 4h close when the trend reading rises above its 40th percentile or to 0, by 2026-11-19 16:00 UTC at the latest'
     );
     // A managed rule without an information exit leaves at its time limit.
     const noExit: SignalRule = { ...PC90D, exit: null };
     expect(exitOf(recordOutput(formatSignalMessage({ signal: signal('short', Date.UTC(2026, 10, 19, 16)), rule: noExit, lateMinutes: 0, maxChars: 4096 })))).toBe(
-      'Exit: by 2026-11-19 16:00 UTC at the latest'
+      '⏰ Exit: by 2026-11-19 16:00 UTC at the latest'
     );
     expect(exitOf(recordOutput(formatSignalMessage({ signal: signal('short', null), rule: noExit, lateMinutes: 0, maxChars: 4096 })))).toBe(
-      'Exit: time limit not set'
+      '⏰ Exit: time limit not set'
     );
     // Ordinals of other percentiles.
     const odd: SignalRule = { ...PC90D, exit: { reading: 'price composite', upperPct: 71, lowerPct: 22 } };
@@ -1742,17 +1750,17 @@ describe('format', () => {
     );
     expect(text).toBe(
       [
-        'SIGNAL',
+        '🔔 SIGNAL',
         '',
         'RULE: MT90-DYN',
         "DESCRIPTION: v8 trend reading of the closed 4h bar in the coin's top 10% of the last 180 days and above 0 (Long), or bottom 10% and below 0 (Short), with momentum above (Long) or below (Short) its 180-day median. Limit entry, real stop, exits when the trend fades or after 24h. TP is not traded.",
         'PAIR: SOL/USDT',
-        'DIRECTION: Long',
-        'Entry Price: 100.00 (market, limit did not fill)',
-        'Stop: 98.00 (-2.00%)',
-        'TP1: 102.00 (+2.00%)',
-        'TP2: 104.00 (+4.00%)',
-        'Exit: at a 4h close when the trend reading falls below its 70th percentile or to 0, by 2026-11-20 04:00 UTC at the latest',
+        'DIRECTION: 🟢 Long',
+        'Entry Price: 100.00 (market, limit unfilled after 15 min)',
+        '🛑 Stop: 98.00 (-2.00%)',
+        '🎯 TP1: 102.00 (+2.00%)',
+        '🎯 TP2: 104.00 (+4.00%)',
+        '⏰ Exit: at a 4h close when the trend reading falls below its 70th percentile or to 0, by 2026-11-20 04:00 UTC at the latest',
         '',
         'Reason',
         '- v8 trend on perp 4h bars 61.15 above its 180-day 90th percentile 58.10, v8 momentum 12.30 above its 180-day median 4.10',
@@ -1811,17 +1819,17 @@ describe('format', () => {
     );
     expect(long).toBe(
       [
-        'SIGNAL',
+        '🔔 SIGNAL',
         '',
         'RULE: STF-DYN',
         'DESCRIPTION: SuperTrend (10, 3) of the closed 4h bar turns up with the v8 trend reading above 0 (Long), or turns down with it below 0 (Short). Limit entry, real stop, exits when SuperTrend turns back or after 24h. TP is not traded.',
         'PAIR: SOL/USDT',
-        'DIRECTION: Long',
+        'DIRECTION: 🟢 Long',
         'Entry Price: 100.00 (limit fill)',
-        'Stop: 98.00 (-2.00%)',
-        'TP1: 102.00 (+2.00%)',
-        'TP2: 104.00 (+4.00%)',
-        'Exit: at a 4h close when SuperTrend turns down, by 2026-11-20 16:00 UTC at the latest',
+        '🛑 Stop: 98.00 (-2.00%)',
+        '🎯 TP1: 102.00 (+2.00%)',
+        '🎯 TP2: 104.00 (+4.00%)',
+        '⏰ Exit: at a 4h close when SuperTrend turns down, by 2026-11-20 16:00 UTC at the latest',
         '',
         'Reason',
         '- SuperTrend turned up on perp 4h bars, v8 trend 12.30 above 0',
@@ -1853,12 +1861,12 @@ describe('format', () => {
       })
     );
     expect(short.split('\n').slice(5, 11)).toEqual([
-      'DIRECTION: Short',
+      'DIRECTION: 🔴 Short',
       'Entry Price: 100.00 (market re-entry)',
-      'Stop: 102.00 (-2.00%)',
-      'TP1: 98.00 (+2.00%)',
-      'TP2: 96.00 (+4.00%)',
-      'Exit: at a 4h close when SuperTrend turns up, time limit not set',
+      '🛑 Stop: 102.00 (-2.00%)',
+      '🎯 TP1: 98.00 (+2.00%)',
+      '🎯 TP2: 96.00 (+4.00%)',
+      '⏰ Exit: at a 4h close when SuperTrend turns up, time limit not set',
     ]);
     expect(short).toContain('- SuperTrend turned down on perp 4h bars, v8 trend -7.50 below 0');
     for (const text of [long, short]) {
@@ -1952,16 +1960,386 @@ describe('format', () => {
     expect(all.split('\n')).toHaveLength(14);
   });
 
-  it('28. No function\'s output contains an em dash, an en dash or an emoji (assert over every output of this test file), and none is longer than 4096 characters.', () => {
+  // Shared fixtures of tests 55 to 60.
+  const adaLevels: SignalLevels = {
+    unitPct: 0.02102944237149064,
+    sl1Pct: 0.02102944237149064,
+    sl2Pct: 0.04205888474298128,
+    tp1Pct: 0.04205888474298128,
+    tp2Pct: 0.08411776948596256,
+    flooredOrCapped: false,
+    bars: 1001,
+    tick: 0.0001,
+    tp1: 0.1458,
+    tp2: 0.1394,
+    sl1: 0.1554,
+    sl2: 0.1586,
+  };
+  const adaSignal = (
+    over: Partial<Pick<TraderSignalRecord, 'managed' | 'levels' | 'reasons' | 'timeStopAt'>> = {}
+  ): Pick<
+    TraderSignalRecord,
+    'symbol' | 'side' | 'entryPrice' | 'entryT' | 'timeStopAt' | 'levels' | 'reasons' | 'postable' | 'managed'
+  > => ({
+    symbol: 'ADAUSDT',
+    side: 'short',
+    entryPrice: 0.15216956,
+    entryT: Date.UTC(2026, 10, 20, 0, 0),
+    timeStopAt: Date.UTC(2026, 10, 21, 0, 0),
+    levels: adaLevels,
+    reasons: {
+      lines: ['v8 price composite on perp 4h bars -41.64 below its 180-day 10th percentile -36.67'],
+      source: 'recomputed',
+      parityOk: true,
+      dScore: 0,
+    },
+    postable: 'normal',
+    managed: { stopPrice: 0.1586, entryKind: 'fallback' },
+    ...over,
+  });
+  const adaReasonHead = 'v8 price composite on perp 4h bars -41.64 below its 180-day 10th percentile -36.67';
+  const entryLineOf = (text: string): string | undefined => text.split('\n').find((l) => l.startsWith('Entry Price'));
+  const emptyTouches = { tp1T: null, tp2T: null, sl1T: null, sl2T: null, ambiguous: [] as SignalLevelKey[] };
+
+  it('55. Entry suffix of a fallback comes from the words after the first "; " of the first reason line, built with the engine`s own fallbackWhy.', () => {
+    const withLine = (line: string | null, managed: TraderSignalRecord['managed'] = { stopPrice: 0.1586, entryKind: 'fallback' }) =>
+      recordOutput(
+        formatSignalMessage({
+          signal: adaSignal({
+            managed,
+            reasons: line === null ? null : { lines: [line], source: 'recomputed', parityOk: true, dScore: 0 },
+          }),
+          rule: PC90D,
+          lateMinutes: 0,
+          maxChars: 4096,
+        })
+      );
+
+    expect(entryLineOf(withLine(`${adaReasonHead}; ${fallbackWhy({ kind: 'rejected', reason: 'arrival_gap' }, 900_000)}`))).toBe(
+      'Entry Price: 0.1522 (market, limit rejected)'
+    );
+    expect(entryLineOf(withLine(`${adaReasonHead}; ${fallbackWhy({ kind: 'rejected', reason: 'would_cross' }, 900_000)}`))).toBe(
+      'Entry Price: 0.1522 (market, limit rejected)'
+    );
+    expect(entryLineOf(withLine(`${adaReasonHead}; ${fallbackWhy({ kind: 'expired' }, 900_000)}`))).toBe(
+      'Entry Price: 0.1522 (market, limit unfilled after 15 min)'
+    );
+    expect(entryLineOf(withLine(`${adaReasonHead}; ${fallbackWhy({ kind: 'expired' }, 1_800_000)}`))).toBe(
+      'Entry Price: 0.1522 (market, limit unfilled after 30 min)'
+    );
+    // No reasons, no '; ', or other words after it: today's text.
+    expect(entryLineOf(withLine(null))).toBe('Entry Price: 0.1522 (market, limit did not fill)');
+    expect(entryLineOf(withLine(adaReasonHead))).toBe('Entry Price: 0.1522 (market, limit did not fill)');
+    expect(entryLineOf(withLine(`${adaReasonHead}; something else happened`))).toBe(
+      'Entry Price: 0.1522 (market, limit did not fill)'
+    );
+    // The words start after the FIRST '; ' of the line.
+    expect(entryLineOf(withLine(`${adaReasonHead}; ${fallbackWhy({ kind: 'expired' }, 900_000)}; and more`))).toBe(
+      'Entry Price: 0.1522 (market, limit unfilled after 15 min)'
+    );
+    // The other entry kinds do not read the reason line.
+    const rejectedLine = `${adaReasonHead}; ${fallbackWhy({ kind: 'rejected', reason: 'arrival_gap' }, 900_000)}`;
+    expect(entryLineOf(withLine(rejectedLine, { stopPrice: 0.1586, entryKind: 'limit' }))).toBe('Entry Price: 0.1522 (limit fill)');
+    expect(entryLineOf(withLine(rejectedLine, { stopPrice: 0.1586, entryKind: 'reentry' }))).toBe(
+      'Entry Price: 0.1522 (market re-entry)'
+    );
+    // A CONTROL signal (not managed) gets no suffix whatever its reason line holds.
+    const control = recordOutput(
+      formatSignalMessage({
+        signal: adaSignal({
+          managed: { stopPrice: 0.1586, entryKind: 'fallback' },
+          reasons: { lines: [rejectedLine], source: 'recomputed', parityOk: true, dScore: 0 },
+        }),
+        rule: CONTROL,
+        lateMinutes: 0,
+        maxChars: 4096,
+      })
+    );
+    expect(entryLineOf(control)).toBe('Entry Price: 0.1522');
+    expect(control).toContain(`- ${rejectedLine}`);
+  });
+
+  it('56. Every level percentage is the real distance from the entry price to the level price, in the signal and in the touch, and the stored fractions are not read.', () => {
+    const dyn = recordOutput(formatSignalMessage({ signal: adaSignal(), rule: PC90D, lateMinutes: 0, maxChars: 4096 })).split('\n');
+    expect(dyn).toContain('🛑 Stop: 0.1586 (-4.23%)');
+    expect(dyn).toContain('🎯 TP1: 0.1458 (+4.19%)');
+    expect(dyn).toContain('🎯 TP2: 0.1394 (+8.39%)');
+
+    const at = Date.UTC(2026, 10, 20, 2, 30);
+    const touch = recordOutput(
+      formatTouchMessage({
+        signal: { symbol: 'ADAUSDT', side: 'short', entryPrice: 0.15216956, levels: adaLevels, timeStopAt: Date.UTC(2026, 10, 21, 0, 0) },
+        rule: PC90D,
+        newlyTouched: ['tp1'],
+        touches: { ...emptyTouches, tp1T: at },
+        at,
+      })
+    ).split('\n');
+    expect(touch).toContain('🎯 TP1 touched: 0.1458 (+4.19%) at 2026-11-20 02:30 UTC');
+
+    const ethLevels: SignalLevels = {
+      unitPct: 0.013,
+      sl1Pct: 0.013,
+      sl2Pct: 0.026,
+      tp1Pct: 0.026,
+      tp2Pct: 0.052,
+      flooredOrCapped: false,
+      bars: 1001,
+      tick: 0.01,
+      tp1: 1731.55,
+      tp2: 1685.32,
+      sl1: 1800.89,
+      sl2: 1824,
+    };
+    const ethSignal = {
+      symbol: 'ETHUSDT',
+      side: 'short' as const,
+      entryPrice: 1777.774374,
+      entryT: Date.UTC(2026, 10, 20, 0, 0),
+      timeStopAt: Date.UTC(2026, 10, 20, 16, 0),
+      levels: ethLevels,
+      reasons: managedReasons,
+      postable: 'normal' as const,
+      managed: null,
+    };
+    const ctrl = recordOutput(formatSignalMessage({ signal: ethSignal, rule: CONTROL, lateMinutes: 0, maxChars: 4096 })).split('\n');
+    expect(ctrl).toContain('🎯 TP1: 1731.55 (+2.60%)');
+    expect(ctrl).toContain('🎯 TP2: 1685.32 (+5.20%)');
+    expect(ctrl).toContain('🛑 SL1: 1800.89 (-1.30%)');
+    expect(ctrl).toContain('🛑 SL2: 1824.00 (-2.60%)');
+
+    // A stored fraction that is deliberately wrong changes nothing: it is not read.
+    const wrong = recordOutput(
+      formatSignalMessage({
+        signal: { ...ethSignal, levels: { ...ethLevels, tp1Pct: 0.5, tp2Pct: 0.5, sl1Pct: 0.5, sl2Pct: 0.5 } },
+        rule: CONTROL,
+        lateMinutes: 0,
+        maxChars: 4096,
+      })
+    );
+    expect(wrong).toBe(ctrl.join('\n'));
+    const wrongTouch = recordOutput(
+      formatTouchMessage({
+        signal: { symbol: 'ETHUSDT', side: 'short', entryPrice: 1777.774374, levels: { ...ethLevels, sl2Pct: 0.5 }, timeStopAt: null },
+        rule: CONTROL,
+        newlyTouched: ['sl2'],
+        touches: { ...emptyTouches, sl2T: at },
+        at,
+      })
+    ).split('\n');
+    expect(wrongTouch).toContain('🛑 SL2 touched: 1824.00 (-2.60%) at 2026-11-20 02:30 UTC');
+  });
+
+  it('57. Exit reason words: each stored reason is read in plain words, built from the engine`s own reasons where it can, and an unknown reason is printed unchanged.', () => {
+    const closed = (exitReason: string | null) => ({
+      exitT: Date.UTC(2026, 10, 20, 4, 5, 41),
+      exitPrice: 0.1489,
+      exitReason,
+      realisedPnl: 2.0752965,
+      grossPct: 0.0214863,
+      exitKind: 'limit' as const,
+    });
+    const record: SignalRecord = { closed: 2, firstTarget: 0, firstStop: 0, firstNeither: 2, touched: { tp1: 0, tp2: 0, sl1: 0, sl2: 0 }, meanGrossPct: 0.0104 };
+    const reasonLine = (reason: string | null, rule: SignalRule): string =>
+      recordOutput(
+        formatCloseMessage({
+          signal: {
+            symbol: 'ADAUSDT',
+            side: 'short',
+            entryPrice: 0.15216956,
+            levels: adaLevels,
+            touches: emptyTouches,
+            closed: closed(reason),
+            demo: { entryAvg: null, exitAvg: null },
+          },
+          rule,
+          record,
+        })
+      ).split('\n')[3];
+
+    expect(reasonLine('reading fell back: -21.09 > 30th pct -28.25', PC90D)).toBe(
+      'Exit reason: price composite -21.09 rose above its 30th percentile -28.25'
+    );
+    expect(reasonLine('reading fell back: 55.10 < 60th pct 58.20', T80D)).toBe(
+      'Exit reason: trend reading 55.10 fell below its 60th percentile 58.20'
+    );
+    expect(reasonLine('reading crossed zero: 1.25', PC90D)).toBe('Exit reason: price composite crossed 0 (1.25)');
+    expect(reasonLine('direction turned: SuperTrend up', STFD)).toBe('Exit reason: SuperTrend turned up');
+    expect(reasonLine(TIME_STOP_REASON, T80D)).toBe('Exit reason: time limit reached');
+    expect(reasonLine(TIME_STOP_REASON, CONTROL)).toBe('Exit reason: time stop reached');
+    expect(reasonLine(PROTECTIVE_STOP_REASON, T80D)).toBe('Exit reason: stop hit');
+    expect(reasonLine(null, T80D)).toBe('Exit reason: not recorded');
+    expect(reasonLine('', T80D)).toBe('Exit reason: not recorded');
+    expect(reasonLine('operator flatten', T80D)).toBe('Exit reason: operator flatten');
+    expect(reasonLine('reading fell back: abc > 30th pct -28.25', PC90D)).toBe('Exit reason: reading fell back: abc > 30th pct -28.25');
+    // Only a whole reason is put into words: anything before or after it leaves the text as stored.
+    for (const odd of [
+      'reading fell back: -21.09 > 30th pct -28.25 and more',
+      'old reading fell back: -21.09 > 30th pct -28.25',
+      'reading crossed zero: 1.25 and more',
+      'old reading crossed zero: 1.25',
+      'direction turned: SuperTrend up again',
+      'old direction turned: SuperTrend up',
+    ]) {
+      expect(reasonLine(odd, PC90D)).toBe(`Exit reason: ${odd}`);
+    }
+    // A rule without exit words names the reading generically.
+    expect(reasonLine('reading crossed zero: 1.25', CONTROL)).toBe('Exit reason: reading crossed 0 (1.25)');
+
+    // The engine's own reasons, so the engine and the words cannot drift apart.
+    const barMs = 14_400_000;
+    const barT = barMs * 1000;
+    const params: InfoExitParams = { lookbackBars: 20, minReadings: 10, upperQ: 0.8, lowerQ: 0.2, exitShift: 0.2 };
+    const history = Array.from({ length: 20 }, (_, i) => ({ barT: barT - (20 - i) * barMs, value: i - 10 }));
+    const engineReason = (side: 'long' | 'short', reading: number): string => {
+      const res = infoExits({
+        params,
+        barT,
+        barMs,
+        readings: [{ symbol: 'BTCUSDT', reading, history, windowReadFailed: false }],
+        open: [{ positionId: 'p', symbol: 'BTCUSDT', side, exitPending: false }],
+      });
+      expect(res.exits).toHaveLength(1);
+      return res.exits[0].reason;
+    };
+    const wordsPattern = /^Exit reason: .+ (rose above|fell below) its \d+(st|nd|rd|th) percentile -?\d+\.\d\d$/;
+    const shortReason = engineReason('short', -1);
+    const longReason = engineReason('long', 1.3);
+    expect(shortReason.startsWith('reading fell back: ')).toBe(true);
+    expect(longReason.startsWith('reading fell back: ')).toBe(true);
+    const shortLine = reasonLine(shortReason, PC90D);
+    const longLine = reasonLine(longReason, T80D);
+    expect(shortLine).not.toBe(`Exit reason: ${shortReason}`);
+    expect(longLine).not.toBe(`Exit reason: ${longReason}`);
+    expect(shortLine).toMatch(wordsPattern);
+    expect(longLine).toMatch(wordsPattern);
+    expect(shortLine).toContain('rose above');
+    expect(longLine).toContain('fell below');
+
+    const turned = directionExits({
+      readings: [{ symbol: 'BTCUSDT', direction: -1 }],
+      open: [{ positionId: 'p', symbol: 'BTCUSDT', side: 'long', exitPending: false }],
+    });
+    expect(turned.exits).toHaveLength(1);
+    const turnedLine = reasonLine(turned.exits[0].reason, STFD);
+    expect(turnedLine).not.toBe(`Exit reason: ${turned.exits[0].reason}`);
+    expect(turnedLine).toMatch(/^Exit reason: \S+ turned (up|down)$/);
+  });
+
+  it('58. The close icon follows the net result rounded to cents, and the kind suffix stays on line 3 of a managed close.', () => {
+    const record: SignalRecord = { closed: 2, firstTarget: 0, firstStop: 0, firstNeither: 2, touched: { tp1: 0, tp2: 0, sl1: 0, sl2: 0 }, meanGrossPct: 0.0104 };
+    const closeLines = (
+      realisedPnl: number | undefined,
+      rule: SignalRule,
+      exitKind: 'limit' | 'market' | null
+    ): string[] =>
+      recordOutput(
+        formatCloseMessage({
+          signal: {
+            symbol: 'ADAUSDT',
+            side: 'short',
+            entryPrice: 0.15216956,
+            levels: adaLevels,
+            touches: emptyTouches,
+            closed: {
+              exitT: Date.UTC(2026, 10, 20, 4, 5, 41),
+              exitPrice: 0.1489,
+              exitReason: TIME_STOP_REASON,
+              realisedPnl: realisedPnl as number,
+              grossPct: 0.0214863,
+              exitKind,
+            },
+            demo: { entryAvg: null, exitAvg: null },
+          },
+          rule,
+          record,
+        })
+      ).split('\n');
+
+    expect(closeLines(2.0752965, T80D, 'limit')[2].startsWith('✅ CLOSED at')).toBe(true);
+    expect(closeLines(-0.14633774, T80D, 'limit')[2].startsWith('❌ CLOSED at')).toBe(true);
+    expect(closeLines(0.004, T80D, 'limit')[2].startsWith('➖ CLOSED at')).toBe(true);
+    expect(closeLines(-0.004, T80D, 'limit')[2].startsWith('➖ CLOSED at')).toBe(true);
+    expect(closeLines(0, T80D, 'limit')[2].startsWith('➖ CLOSED at')).toBe(true);
+    expect(closeLines(undefined, T80D, 'limit')[2].startsWith('➖ CLOSED at')).toBe(true);
+
+    expect(closeLines(2.0752965, PC90D, 'limit')[2]).toBe('✅ CLOSED at 0.1489 on 2026-11-20 04:05 UTC (limit fill)');
+    expect(closeLines(2.0752965, PC90D, 'market')[2]).toBe('✅ CLOSED at 0.1489 on 2026-11-20 04:05 UTC (market)');
+    expect(closeLines(2.0752965, PC90D, null)[2]).toBe('✅ CLOSED at 0.1489 on 2026-11-20 04:05 UTC');
+    expect(closeLines(2.0752965, CONTROL, 'limit')[2]).toBe('✅ CLOSED at 0.1489 on 2026-11-20 04:05 UTC');
+  });
+
+  it('59. Touch message ending: a managed rule names its time limit, a CONTROL rule its exit, and a missing time stop reads Still open.', () => {
+    const at = Date.UTC(2026, 10, 20, 2, 30);
+    const touchLast = (rule: SignalRule, timeStopAt: number | null): string => {
+      const lines = recordOutput(
+        formatTouchMessage({
+          signal: { symbol: 'ADAUSDT', side: 'short', entryPrice: 0.15216956, levels: adaLevels, timeStopAt },
+          rule,
+          newlyTouched: ['tp1'],
+          touches: { ...emptyTouches, tp1T: at },
+          at,
+        })
+      ).split('\n');
+      return lines[lines.length - 1];
+    };
+    const limitAt = Date.UTC(2026, 10, 20, 16, 0);
+    expect(touchLast(PC90D, limitAt)).toBe('Still open, time limit 2026-11-20 16:00 UTC');
+    expect(touchLast(PC90D, null)).toBe('Still open');
+    expect(touchLast(CONTROL, limitAt)).toBe('Still open, exits 2026-11-20 16:00 UTC');
+    expect(touchLast(CONTROL, null)).toBe('Still open');
+  });
+
+  it('60. A full PC90-DYN close, character for character.', () => {
+    const record: SignalRecord = { closed: 2, firstTarget: 0, firstStop: 0, firstNeither: 2, touched: { tp1: 0, tp2: 0, sl1: 0, sl2: 0 }, meanGrossPct: 0.0104 };
+    const text = recordOutput(
+      formatCloseMessage({
+        signal: {
+          symbol: 'ADAUSDT',
+          side: 'short',
+          entryPrice: 0.15216956,
+          levels: adaLevels,
+          touches: emptyTouches,
+          closed: {
+            exitT: Date.UTC(2026, 10, 20, 4, 5, 41),
+            exitPrice: 0.1489,
+            exitReason: 'reading fell back: -21.09 > 30th pct -28.25',
+            realisedPnl: 2.0752965352056227,
+            grossPct: 0.021486294630805296,
+            exitKind: 'limit',
+          },
+          demo: { entryAvg: null, exitAvg: null },
+        },
+        rule: PC90D,
+        record,
+      })
+    );
+    expect(text).toBe(
+      'RULE: PC90-DYN\n' +
+        'ADA/USDT Short, entry 0.1522\n' +
+        '✅ CLOSED at 0.1489 on 2026-11-20 04:05 UTC (limit fill)\n' +
+        'Exit reason: price composite -21.09 rose above its 30th percentile -28.25\n' +
+        'Result: +2.15% before costs, +2.08 USDT net of fees and funding\n' +
+        'Levels touched: none\n' +
+        '📊 Record: 2 closed, mean +1.04% before costs.'
+    );
+  });
+
+  it('28. Every output holds only the twelve allowed emoji (no variation selector), no em dash or en dash, is at most 4096 characters long, and the legend holds no emoji at all.', () => {
     expect(outputsToAudit.length).toBeGreaterThan(10);
-    const dashRegex = /[—–]/;
-    // Regex matching emoji characters
-    const emojiRegex = /[\u{1F300}-\u{1F9FF}\u{2600}-\u{26FF}\u{2700}-\u{27BF}]/u;
+    const dashRegex = /[\u2014\u2013]/;
+    const allowed = new Set(['🔔', '⏳', '🟢', '🔴', '🛑', '🎯', '⏰', '🧪', '✅', '❌', '➖', '📊']);
+    const variationSelector = '\uFE0F';
 
     for (const output of outputsToAudit) {
       expect(output).not.toMatch(dashRegex);
-      expect(output).not.toMatch(emojiRegex);
+      expect(output).not.toContain(variationSelector);
+      for (const found of output.match(/\p{Extended_Pictographic}/gu) ?? []) {
+        expect(allowed.has(found)).toBe(true);
+      }
       expect(output.length).toBeLessThanOrEqual(4096);
     }
+    expect(formatLegendMessage()).not.toMatch(/\p{Extended_Pictographic}/u);
+    expect(formatLegendMessage()).not.toContain(variationSelector);
   });
 });

@@ -1,0 +1,37 @@
+# Test files of the closed Round 4 (r4) and Lighter tracks that CI skips unless a PR touches their inputs
+# (see .github/workflows/research-py.yml). Measured on the GitHub runner on 2026-11-20 (PR #203): these 34 files
+# take 5,154 of the suite's 5,259 seconds. One file name per line. A plain `pytest` still runs them.
+test_amendment_3_fixes_30b.py
+test_amendment_4_30c.py
+test_calibration.py
+test_calibration_28d2.py
+test_calibration_power.py
+test_cli_bar.py
+test_core_fixes.py
+test_engine_null.py
+test_exit_block_28c.py
+test_exit_block_28e.py
+test_exit_models.py
+test_family_a_32b.py
+test_family_b_36a.py
+test_family_b_36b.py
+test_family_c_33a.py
+test_family_c_33c.py
+test_family_d_34a.py
+test_family_d_34b.py
+test_features_b.py
+test_holdout_c.py
+test_lazy_tranches_28j.py
+test_lighter_run.py
+test_lighter_signals.py
+test_native_decision_sources_30a.py
+test_natives.py
+test_noise_binding_28n.py
+test_pipeline.py
+test_power_grid_28m.py
+test_registered_noise_set_28k.py
+test_stats_v2.py
+test_synth_v_28i.py
+test_tripwire.py
+test_tripwire_exit_labels.py
+test_v_excludes_floor_failures_28l.py
