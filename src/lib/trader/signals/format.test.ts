@@ -610,6 +610,24 @@ describe('format', () => {
     expect(flat).toContain('Result: 0.00% before costs, 0.00 USDT net of fees and funding');
     expect(flat).toContain('📊 Record: 0 closed, mean 0.00% before costs. First touch TP1 0, SL1 0, neither 0.');
 
+    // An unmeasured close: its result reads n/a with the neutral icon, never a fabricated 0.00.
+    const unknown = recordOutput(
+      formatCloseMessage({
+        signal: { ...base, closed: { ...base.closed!, realisedPnl: null, grossPct: null } },
+        rule: CONTROL,
+        record: emptyRecord,
+      })
+    );
+    expect(unknown.split('\n')).toEqual([
+      'RULE: CONTROL',
+      'XRP/USDT Short, entry 0.9712',
+      '➖ CLOSED at 0.9788 on 2026-11-18 08:00 UTC',
+      'Exit reason: not recorded',
+      'Result: n/a before costs, n/a net of fees and funding',
+      'Levels touched: none',
+      '📊 Record: 0 closed, mean n/a before costs. First touch TP1 0, SL1 0, neither 0.',
+    ]);
+
     const entry = { symbol: 'XRPUSDT', side: 'short' as const, entryPrice: 0.9712 };
     expect(recordOutput(formatDemoEntryMessage({ signal: entry, rule: CONTROL, demoAvg: 0.9709, gapBps: -3.1 }))).toBe(
       'RULE: CONTROL\nXRP/USDT Short, entry 0.9712\n🧪 Demo fill: 0.9709, 3.1 bps better than paper'

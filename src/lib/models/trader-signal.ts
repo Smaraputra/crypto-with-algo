@@ -56,8 +56,9 @@ const signalCloseSchema = new Schema<SignalClose>(
     exitT: { type: Number, required: true },
     exitPrice: { type: Number, required: true },
     exitReason: { type: String, default: null },
-    realisedPnl: { type: Number, required: true },
-    grossPct: { type: Number, required: true },
+    // Null when the close could not be measured (an unknown value is never stored as 0).
+    realisedPnl: { type: Number, default: null },
+    grossPct: { type: Number, default: null },
     exitKind: { type: String, enum: ['limit', 'market'], default: null },
   },
   { _id: false }
