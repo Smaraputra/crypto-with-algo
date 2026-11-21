@@ -369,10 +369,10 @@ export interface SignalClose {
   exitT: number;
   exitPrice: number;
   exitReason: string | null;
-  /** The paper position's realised result in USDT, net of fees and funding. */
-  realisedPnl: number;
-  /** Price move in the signal's direction as a fraction of the entry, before costs. */
-  grossPct: number;
+  /** The paper position's realised result in USDT, net of fees and funding. Null when the position holds none: never a fabricated 0. */
+  realisedPnl: number | null;
+  /** Price move in the signal's direction as a fraction of the entry, before costs. Null when it cannot be computed: never a fabricated 0. */
+  grossPct: number | null;
   /** How the exit order filled: 'limit' at the touch, 'market' for any other order, null when no exit order was found or the row is older than this field. */
   exitKind: 'limit' | 'market' | null;
 }

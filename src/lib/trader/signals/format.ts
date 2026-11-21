@@ -399,14 +399,17 @@ export function formatCloseMessage(input: {
   const exitT = signal.closed?.exitT ?? 0;
   const exitKind = rule.managed ? signal.closed?.exitKind ?? null : null;
   const exitKindSuffix = exitKind === 'limit' ? ' (limit fill)' : exitKind === 'market' ? ' (market)' : '';
-  const grossPct = signal.closed?.grossPct ?? 0;
-  const realisedPnl = signal.closed?.realisedPnl ?? 0;
-  const roundedPnl = Number(realisedPnl.toFixed(2));
-  const icon = roundedPnl > 0 ? '✅' : roundedPnl < 0 ? '❌' : '➖';
+  const grossPct = signal.closed?.grossPct ?? null;
+  const realisedPnl = signal.closed?.realisedPnl ?? null;
+  // An unmeasured result reads "n/a" and takes the neutral icon: it is never shown as a flat 0.
+  const roundedPnl = realisedPnl === null ? null : Number(realisedPnl.toFixed(2));
+  const icon = roundedPnl === null ? '➖' : roundedPnl > 0 ? '✅' : roundedPnl < 0 ? '❌' : '➖';
   lines.push(`${icon} CLOSED at ${formatSignalPrice(signal.symbol, exitPrice)} on ${formatUtc(exitT)}${exitKindSuffix}`);
   lines.push(`Exit reason: ${exitReasonWords(signal.closed?.exitReason, rule)}`);
 
-  lines.push(`Result: ${formatPct(grossPct)} before costs, ${formatSignedUsdt(realisedPnl)} net of fees and funding`);
+  lines.push(
+    `Result: ${grossPct === null ? 'n/a' : formatPct(grossPct)} before costs, ${realisedPnl === null ? 'n/a' : formatSignedUsdt(realisedPnl)} net of fees and funding`
+  );
 
   if (signal.demo.exitAvg !== null && Number.isFinite(signal.demo.exitAvg) && signal.demo.exitAvg > 0) {
     lines.push(`🧪 Demo exit: ${formatSignalPrice(signal.symbol, signal.demo.exitAvg)}`);

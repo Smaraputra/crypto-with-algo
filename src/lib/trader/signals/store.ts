@@ -155,8 +155,9 @@ function assertClose(closed: unknown): SignalClose {
   if (c.exitReason !== null && typeof c.exitReason !== 'string') {
     throw new RangeError('closed.exitReason must be a string or null');
   }
-  assertFiniteNumber('closed.realisedPnl', c.realisedPnl);
-  assertFinitePercentage('closed.grossPct', c.grossPct);
+  // Null means not measured; any other value must be a finite number.
+  if (c.realisedPnl !== null) assertFiniteNumber('closed.realisedPnl', c.realisedPnl);
+  if (c.grossPct !== null) assertFinitePercentage('closed.grossPct', c.grossPct);
   if (c.exitKind !== undefined && c.exitKind !== null && c.exitKind !== 'limit' && c.exitKind !== 'market') {
     throw new RangeError("closed.exitKind must be 'limit', 'market' or null");
   }

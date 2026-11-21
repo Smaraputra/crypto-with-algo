@@ -599,9 +599,10 @@ export class SignalNotifier {
           exitT: exit.exitT,
           exitPrice: exit.exitPrice,
           exitReason: position?.exitReason ?? null,
+          // An unknown result is stored as null, never as 0: a 0 would read as a flat trade and enter the record's mean.
           realisedPnl:
-            typeof position?.realisedPnl === 'number' && Number.isFinite(position.realisedPnl) ? position.realisedPnl : 0,
-          grossPct: grossMovePct(signal.side, signal.entryPrice, exit.exitPrice) ?? 0,
+            typeof position?.realisedPnl === 'number' && Number.isFinite(position.realisedPnl) ? position.realisedPnl : null,
+          grossPct: grossMovePct(signal.side, signal.entryPrice, exit.exitPrice),
           exitKind: exitKindOf(exitOrder),
         };
         const written = await this.#deps.store.closeSignal({ positionId: id, closed: closedRec, now });

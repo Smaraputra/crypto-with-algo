@@ -120,6 +120,19 @@ describe('record', () => {
     expect(summary.meanGrossPct).toBeCloseTo(0.01, 8);
   });
 
+  it('29a2. A close whose move was not measured (grossPct null) counts in closed but not in the mean, and no measured close gives a null mean', () => {
+    const close = (grossPct: number | null): Pick<TraderSignalRecord, 'touches' | 'closed' | 'levels'> => ({
+      levels: null,
+      touches: { tp1T: null, tp2T: null, sl1T: null, sl2T: null, ambiguous: [] },
+      closed: { exitT: 3000, exitPrice: 100, exitReason: null, realisedPnl: null, grossPct, exitKind: null },
+    });
+    const mixed = summariseSignals([close(null), close(-0.02), close(0.03)]);
+    expect(mixed.closed).toBe(3);
+    // mean of the two measured closes, -0.02 and 0.03
+    expect(mixed.meanGrossPct).toBeCloseTo(0.005, 8);
+    expect(summariseSignals([close(null)]).meanGrossPct).toBeNull();
+  });
+
   it('29b. Each level has its own count, a closed signal with levels and no touch is a neither, and a signal without levels adds no touch whatever its row holds.', () => {
     const levels = {
       unitPct: 0.01,
