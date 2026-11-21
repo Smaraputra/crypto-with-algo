@@ -510,3 +510,86 @@ def test_imports_stay_inside_the_package():
             else:
                 seen.add(node.module)
     assert seen <= {"__future__", "dataclasses", "datetime", "numpy", "numpy.lib.stride_tricks"}, seen
+
+
+def _quiet_day(seed: int):
+    """A later day with no holes, so that single planted rows and prints decide the outcome."""
+    rng = np.random.default_rng(seed)
+    d0 = data.day_start_ms(LATER_DAY)
+    lit = synth_grid(rng, d0, N, 100.0, holes=False)
+    bnc = synth_grid(rng, d0, N, 100.03, holes=False)
+    prev_l = synth_grid(rng, d0 - lock.DAY_MS, N, 100.0, holes=False)
+    prev_b = synth_grid(rng, d0 - lock.DAY_MS, N, 100.03, holes=False)
+    return d0, lit, bnc, prev_l, prev_b
+
+
+def _prints(rows: list[tuple[int, int, bool]]) -> data.PrintRows:
+    n = len(rows)
+    return data.PrintRows(
+        t=np.array([r[0] for r in rows], dtype=np.int64),
+        recv=np.array([r[1] for r in rows], dtype=np.int64),
+        usd=np.full(n, 100.0),
+        buy=np.array([r[2] for r in rows], dtype=bool),
+        liq=np.zeros(n, dtype=bool),
+        trade=np.ones(n, dtype=bool),
+        fee_class=np.zeros(n, dtype=np.int8),
+    )
+
+
+def test_the_front_of_the_grid_reaches_the_gap_window_and_its_carry():
+    assert features.PRE_TICKS >= 10 * lock.GAP_WINDOW_S + grid.CARRY_TICKS
+    assert features.PRE_TICKS >= max(lock.OFI_WINDOWS_MS) // lock.TICK_MS + grid.CARRY_TICKS
+
+
+def test_the_spread_feature_is_clipped_and_the_cost_is_not():
+    d0, lit, bnc, prev_l, prev_b = _quiet_day(31)
+    k = 1_000
+    i = 10 * k
+    for g in (lit, bnc):
+        g.present[i] = True
+        g.claimed[i] = True
+        g.st[i] = d0 + 100 * i + 7
+        g.bid[i], g.ask[i], g.bid_sz[i], g.ask_sz[i] = 100.0, 101.0, 1.0, 1.0  # about 99.5 bps wide
+    none = _prints([])
+    inp = features.make_inputs(LATER_DAY, lit, bnc, none, np.zeros(lock.DAY_S, dtype=bool), prev_l, prev_b, none)
+    out = features.compute_day(inp)
+    wide = 10_000.0 * 1.0 / 100.5
+    assert out.x[k, NAMES.index("l_spread")] == lock.SPREAD_CLIP
+    assert out.x[k, NAMES.index("b_spread")] == lock.SPREAD_CLIP
+    assert out.spread[k] == pytest.approx(wide, rel=1e-12) and out.spread[k] > lock.SPREAD_CLIP
+    assert_second(out, inp, k)
+
+
+def test_a_print_received_exactly_at_the_decision_instant_counts():
+    d0, lit, bnc, prev_l, prev_b = _quiet_day(32)
+    col = NAMES.index("l_flow_1000")
+    ka, kb, kc = 2_000, 3_000, 4_000
+    for k in (ka, kb, kc):
+        lit.present[10 * k] = True
+        lit.claimed[10 * k] = True
+        lit.st[10 * k] = d0 + 1_000 * k + 20
+        lit.bid[10 * k], lit.ask[10 * k], lit.bid_sz[10 * k], lit.ask_sz[10 * k] = 100.0, 100.02, 1.0, 1.0
+    st = {k: d0 + 1_000 * k + 20 for k in (ka, kb, kc)}
+    prints = _prints(
+        [
+            # second ka: a buy received exactly at the decision instant counts, a sell one millisecond later does not
+            (d0 + 1_000 * ka - 500, st[ka], True),
+            (d0 + 1_000 * ka - 400, st[ka] + 1, False),
+            # second kb: the same buy alone (no late print beside it)
+            (d0 + 1_000 * kb - 500, st[kb], True),
+            # second kc: only a late sell, so nothing counts and the flow is exactly zero
+            (d0 + 1_000 * kc - 300, st[kc] + 1, False),
+        ]
+    )
+    none = _prints([])
+    inp = features.make_inputs(LATER_DAY, lit, bnc, prints, np.zeros(lock.DAY_S, dtype=bool), prev_l, prev_b, none)
+    out = features.compute_day(inp)
+    assert out.x[ka, col] == 1.0 and out.x[kb, col] == 1.0 and out.x[kc, col] == 0.0
+    # one second later the late prints have arrived and are still inside the 5 s and 30 s windows
+    col5 = NAMES.index("l_flow_5000")
+    if inp.lighter.present[features.PRE_TICKS + 10 * (ka + 1)]:
+        assert out.x[ka + 1, col5] == 0.0  # one buy and one sell of 100 USD
+    if inp.lighter.present[features.PRE_TICKS + 10 * (kc + 1)]:
+        assert out.x[kc + 1, col5] == -1.0
+    for k in (ka, ka + 1, kb, kb + 1, kc, kc + 1):
+        assert_second(out, inp, k)
