@@ -1,6 +1,7 @@
 // @vitest-environment node
 import { describe, expect, it } from 'vitest';
 import {
+  LIVE_BALANCE_CAP_CEILING,
   assertLiveSizingConfig,
   FinishedTrade,
   leverageFor,
@@ -12,6 +13,15 @@ import {
   SizeInput,
   stopDistance,
 } from './sizing';
+
+/** recoveryFor on a complete history: the counter is the largest closeSeq and no loss is claimed yet. */
+function rf(list: readonly FinishedTrade[]) {
+  const seqs = list.map((t) => t.closeSeq);
+  return recoveryFor(list, {
+    closeSeqCounter: seqs.length > 0 ? Math.max(...seqs) : 0,
+    recoveredTradeIds: [],
+  });
+}
 
 describe('task 62: live sizing and recovery', () => {
   it('1. the defaults are the owner\'s numbers and pass the config check', () => {
@@ -516,6 +526,8 @@ describe('task 62: live sizing and recovery', () => {
     for (const loss of losses) {
       for (const stop of stops) {
         const res = sizeTrade({ ...base, recoveryLoss: loss, stop });
+        // Every one of the twenty cases is sized: the bounds below are really checked.
+        expect(res.ok).toBe(true);
         if (res.ok) {
           expect(res.plan.margin).toBeLessThanOrEqual(0.2 * res.plan.sizingBalance + 1e-9);
           expect(res.plan.leverage).toBeLessThanOrEqual(30);
@@ -528,25 +540,25 @@ describe('task 62: live sizing and recovery', () => {
   });
 
   it('16. recoveryFor: the sequences', () => {
-    expect(recoveryFor([])).toBeNull();
+    expect(rf([])).toBeNull();
 
-    expect(recoveryFor([{ tradeId: 't1', closeSeq: 1, result: 1, wasRecovery: false }])).toBeNull();
+    expect(rf([{ tradeId: 't1', closeSeq: 1, result: 1, wasRecovery: false }])).toBeNull();
 
     expect(
-      recoveryFor([{ tradeId: 't1', closeSeq: 1, result: -2, wasRecovery: false }])
+      rf([{ tradeId: 't1', closeSeq: 1, result: -2, wasRecovery: false }])
     ).toEqual({ fromTradeId: 't1', loss: 2 });
 
-    expect(recoveryFor([{ tradeId: 't1', closeSeq: 1, result: 0, wasRecovery: false }])).toBeNull();
+    expect(rf([{ tradeId: 't1', closeSeq: 1, result: 0, wasRecovery: false }])).toBeNull();
 
     expect(
-      recoveryFor([
+      rf([
         { tradeId: 't1', closeSeq: 1, result: -2, wasRecovery: false },
         { tradeId: 't2', closeSeq: 2, result: -3, wasRecovery: true },
       ])
     ).toBeNull();
 
     expect(
-      recoveryFor([
+      rf([
         { tradeId: 't1', closeSeq: 1, result: -2, wasRecovery: false },
         { tradeId: 't2', closeSeq: 2, result: -3, wasRecovery: true },
         { tradeId: 't3', closeSeq: 3, result: -1, wasRecovery: false },
@@ -554,7 +566,7 @@ describe('task 62: live sizing and recovery', () => {
     ).toBeNull();
 
     expect(
-      recoveryFor([
+      rf([
         { tradeId: 't1', closeSeq: 1, result: -2, wasRecovery: false },
         { tradeId: 't2', closeSeq: 2, result: -3, wasRecovery: true },
         { tradeId: 't3', closeSeq: 3, result: 1, wasRecovery: false },
@@ -563,14 +575,14 @@ describe('task 62: live sizing and recovery', () => {
     ).toEqual({ fromTradeId: 't4', loss: 4 });
 
     expect(
-      recoveryFor([
+      rf([
         { tradeId: 't1', closeSeq: 1, result: -2, wasRecovery: false },
         { tradeId: 't2', closeSeq: 2, result: 5, wasRecovery: true },
       ])
     ).toBeNull();
 
     expect(
-      recoveryFor([
+      rf([
         { tradeId: 't1', closeSeq: 1, result: -2, wasRecovery: false },
         { tradeId: 't2', closeSeq: 2, result: 5, wasRecovery: true },
         { tradeId: 't3', closeSeq: 3, result: -1, wasRecovery: false },
@@ -578,21 +590,21 @@ describe('task 62: live sizing and recovery', () => {
     ).toEqual({ fromTradeId: 't3', loss: 1 });
 
     expect(
-      recoveryFor([
+      rf([
         { tradeId: 't1', closeSeq: 1, result: 1, wasRecovery: false },
         { tradeId: 't2', closeSeq: 2, result: -2, wasRecovery: false },
       ])
     ).toEqual({ fromTradeId: 't2', loss: 2 });
 
     expect(
-      recoveryFor([
+      rf([
         { tradeId: 't1', closeSeq: 1, result: 0, wasRecovery: false },
         { tradeId: 't2', closeSeq: 2, result: -2, wasRecovery: false },
       ])
     ).toEqual({ fromTradeId: 't2', loss: 2 });
 
     expect(
-      recoveryFor([
+      rf([
         { tradeId: 't1', closeSeq: 1, result: -1, wasRecovery: false },
         { tradeId: 't2', closeSeq: 2, result: -2, wasRecovery: false },
       ])
@@ -609,29 +621,29 @@ describe('task 62: live sizing and recovery', () => {
     const shuffled: FinishedTrade[] = [list[2], list[0], list[3], list[1]];
 
     const expected = { fromTradeId: 't4', loss: 4 };
-    expect(recoveryFor(list)).toEqual(expected);
-    expect(recoveryFor(shuffled)).toEqual(expected);
+    expect(rf(list)).toEqual(expected);
+    expect(rf(shuffled)).toEqual(expected);
 
     const frozen = Object.freeze([
       Object.freeze({ tradeId: 't1', closeSeq: 1, result: -2, wasRecovery: false }),
     ]);
-    expect(() => recoveryFor(frozen)).not.toThrow();
-    expect(recoveryFor(frozen)).toEqual({ fromTradeId: 't1', loss: 2 });
+    expect(() => rf(frozen)).not.toThrow();
+    expect(rf(frozen)).toEqual({ fromTradeId: 't1', loss: 2 });
 
     expect(
-      recoveryFor([
+      rf([
         { tradeId: 't1', closeSeq: NaN, result: -2, wasRecovery: false },
       ])
     ).toBeNull();
 
     expect(
-      recoveryFor([
+      rf([
         { tradeId: 't1', closeSeq: 1, result: NaN, wasRecovery: false },
       ])
     ).toBeNull();
 
     expect(
-      recoveryFor([
+      rf([
         { tradeId: 't1', closeSeq: 1, result: -2, wasRecovery: false },
         { tradeId: 't2', closeSeq: 1, result: -3, wasRecovery: false },
       ])
@@ -639,10 +651,10 @@ describe('task 62: live sizing and recovery', () => {
 
     // A row that does not say whether it was a recovery trade never adds size.
     expect(
-      recoveryFor([{ tradeId: 't1', closeSeq: 1, result: -2, wasRecovery: undefined as never }])
+      rf([{ tradeId: 't1', closeSeq: 1, result: -2, wasRecovery: undefined as never }])
     ).toBeNull();
     expect(
-      recoveryFor([{ tradeId: 't1', closeSeq: 1, result: -2, wasRecovery: 'false' as never }])
+      rf([{ tradeId: 't1', closeSeq: 1, result: -2, wasRecovery: 'false' as never }])
     ).toBeNull();
   });
 
@@ -689,8 +701,8 @@ describe('task 62: live sizing and recovery', () => {
     // reading of the tie would allow a recovery.
     const win: FinishedTrade = { tradeId: 'w', closeSeq: 5, result: 1, wasRecovery: false };
     const loss: FinishedTrade = { tradeId: 'l', closeSeq: 5, result: -2, wasRecovery: false };
-    expect(recoveryFor([win, loss])).toBeNull();
-    expect(recoveryFor([loss, win])).toBeNull();
+    expect(rf([win, loss])).toBeNull();
+    expect(rf([loss, win])).toBeNull();
 
     // A bad config throws before sizeTrade answers anything, also for an input it would refuse.
     const badConfig: LiveSizingConfig = { ...LIVE_SIZING_DEFAULTS, maxMarginFraction: 0.5 };
@@ -710,5 +722,171 @@ describe('task 62: live sizing and recovery', () => {
     };
     expect(() => sizeTrade(through, badConfig)).toThrow(RangeError);
     expect(() => sizeTrade({ ...through, touch: NaN }, badConfig)).toThrow(RangeError);
+  });
+
+  it('19. review 2026-11-21: the balance cap cannot be raised above the owner budget of 100', () => {
+    expect(LIVE_BALANCE_CAP_CEILING).toBe(100);
+    for (const balanceCap of [100.01, 150, 100_000, Infinity]) {
+      expect(() => assertLiveSizingConfig({ ...LIVE_SIZING_DEFAULTS, balanceCap })).toThrow(RangeError);
+    }
+    expect(() => assertLiveSizingConfig({ ...LIVE_SIZING_DEFAULTS, balanceCap: 100 })).not.toThrow();
+    expect(() => assertLiveSizingConfig({ ...LIVE_SIZING_DEFAULTS, balanceCap: 40 })).not.toThrow();
+
+    const input: SizeInput = {
+      side: 'long',
+      touch: 100,
+      stop: 98,
+      availableBalance: 5000,
+      marginInUse: 0,
+      mmr: 0.005,
+      bracketMaxLeverage: 75,
+      bracketNotionalCap: 50000,
+      stepSize: 0.01,
+      minQty: 0.01,
+      minNotional: 5,
+      recoveryLoss: null,
+    };
+    // A config that asks for 100,000 never sizes a trade. The default sizes on 100 of the 5,000.
+    expect(() => sizeTrade(input, { ...LIVE_SIZING_DEFAULTS, balanceCap: 100_000 })).toThrow(RangeError);
+    const sized = sizeTrade(input);
+    expect(sized.ok).toBe(true);
+    if (sized.ok) {
+      expect(sized.plan.sizingBalance).toBe(100);
+      expect(sized.plan.margin).toBeCloseTo(10, 9);
+    }
+    // A lower cap is applied.
+    const lower = sizeTrade(input, { ...LIVE_SIZING_DEFAULTS, balanceCap: 40 });
+    expect(lower.ok).toBe(true);
+    if (lower.ok) {
+      expect(lower.plan.sizingBalance).toBe(40);
+      expect(lower.plan.margin).toBeCloseTo(4, 9);
+    }
+  });
+
+  it('20. review 2026-11-21: recovery needs a complete history and an unclaimed loss', () => {
+    const win: FinishedTrade = { tradeId: 'x', closeSeq: 1, result: 3, wasRecovery: false };
+    const lossY: FinishedTrade = { tradeId: 'y', closeSeq: 2, result: -4, wasRecovery: false };
+    const lossZ: FinishedTrade = { tradeId: 'z', closeSeq: 3, result: -5, wasRecovery: false };
+    const none: readonly string[] = [];
+
+    // Complete history X win, Y loss: recover Y.
+    expect(recoveryFor([win, lossY], { closeSeqCounter: 2, recoveredTradeIds: none })).toEqual({
+      fromTradeId: 'y',
+      loss: 4,
+    });
+    // Y lost but its result could not be read, then Z lost. With Y missing, Z would look like the
+    // first loss after a win: a second recovery in one losing streak. The gap gives null.
+    expect(recoveryFor([win, lossZ], { closeSeqCounter: 3, recoveredTradeIds: none })).toBeNull();
+    // The newest finished trade (seq 3) has no result yet: nothing is known about how the streak stands.
+    expect(recoveryFor([win, lossY], { closeSeqCounter: 3, recoveredTradeIds: none })).toBeNull();
+    // The very first trade of the venue lost: there is no trade before it to wait for.
+    expect(
+      recoveryFor([{ tradeId: 'a', closeSeq: 1, result: -2, wasRecovery: false }], {
+        closeSeqCounter: 1,
+        recoveredTradeIds: none,
+      })
+    ).toEqual({ fromTradeId: 'a', loss: 2 });
+    // The only row is seq 2 and seq 1 is missing: null.
+    expect(recoveryFor([lossY], { closeSeqCounter: 2, recoveredTradeIds: none })).toBeNull();
+    // A loss that an open recovery trade has claimed is not offered twice.
+    expect(recoveryFor([win, lossY], { closeSeqCounter: 2, recoveredTradeIds: ['y'] })).toBeNull();
+    expect(recoveryFor([win, lossY], { closeSeqCounter: 2, recoveredTradeIds: ['x', 'other'] })).toEqual({
+      fromTradeId: 'y',
+      loss: 4,
+    });
+    // A state that cannot be read never adds size.
+    for (const closeSeqCounter of [0, -1, 2.5, NaN, Infinity]) {
+      expect(recoveryFor([win, lossY], { closeSeqCounter, recoveredTradeIds: none })).toBeNull();
+    }
+    expect(recoveryFor([win, lossY], { closeSeqCounter: 2, recoveredTradeIds: null as never })).toBeNull();
+    expect(recoveryFor([win, lossY], null as never)).toBeNull();
+    expect(recoveryFor([win, lossY], undefined as never)).toBeNull();
+
+    // Rows that run ahead of the counter are a state that cannot be trusted: null, not a recovery.
+    expect(
+      recoveryFor([win, { tradeId: 'q', closeSeq: 3, result: -5, wasRecovery: false }], {
+        closeSeqCounter: 2,
+        recoveredTradeIds: none,
+      })
+    ).toBeNull();
+    expect(
+      recoveryFor([{ tradeId: 'q', closeSeq: 5, result: -5, wasRecovery: false }], {
+        closeSeqCounter: 1,
+        recoveredTradeIds: none,
+      })
+    ).toBeNull();
+    // A counter of 0 means no trade has finished: a row numbered 0 does not change that.
+    expect(
+      recoveryFor([{ tradeId: 'q', closeSeq: 0, result: -5, wasRecovery: false }], {
+        closeSeqCounter: 0,
+        recoveredTradeIds: none,
+      })
+    ).toBeNull();
+  });
+
+  it('21. review 2026-11-21: over 4,000 seeded inputs the liquidation price of either side stays beyond stop plus buffer, and no size exceeds the owner limits', () => {
+    // A small linear congruential generator: the same inputs on every run.
+    let seed = 20261121;
+    const rand = (): number => {
+      seed = (seed * 1103515245 + 12345) % 2147483648;
+      return seed / 2147483648;
+    };
+    const between = (lo: number, hi: number): number => lo + rand() * (hi - lo);
+
+    let sizedCount = 0;
+    let leverageCount = 0;
+    for (let i = 0; i < 4000; i++) {
+      const stopDist = between(0.0005, 0.4);
+      const mmr = between(0.004, 0.025);
+      const bracketMaxLeverage = between(1, 125);
+      const lev = leverageFor({ stopDistance: stopDist, mmr, bracketMaxLeverage });
+      if (lev.ok) {
+        leverageCount += 1;
+        const L = lev.leverage;
+        expect(Number.isInteger(L)).toBe(true);
+        expect(L).toBeGreaterThanOrEqual(1);
+        expect(L).toBeLessThanOrEqual(30);
+        expect(L).toBeLessThanOrEqual(Math.floor(bracketMaxLeverage));
+        expect(lev.buffer).toBeGreaterThanOrEqual(0.01);
+        // Binance isolated one-way: long liq = entry * (1 - 1/L) / (1 - mmr), short liq = entry * (1 + 1/L) / (1 + mmr).
+        const longDistance = 1 - (1 - 1 / L) / (1 - mmr);
+        const shortDistance = (1 + 1 / L) / (1 + mmr) - 1;
+        expect(longDistance).toBeGreaterThanOrEqual(lev.required - 1e-12);
+        expect(shortDistance).toBeGreaterThanOrEqual(lev.required - 1e-12);
+      }
+
+      const side = rand() < 0.5 ? 'long' : 'short';
+      const touch = between(0.05, 100_000);
+      const stop = side === 'long' ? touch * (1 - stopDist) : touch * (1 + stopDist);
+      const res = sizeTrade({
+        side,
+        touch,
+        stop,
+        availableBalance: between(0, 6000),
+        marginInUse: between(0, 120),
+        mmr,
+        bracketMaxLeverage,
+        bracketNotionalCap: 50_000,
+        stepSize: touch > 1000 ? 0.001 : 0.1,
+        minQty: 0,
+        minNotional: 5,
+        recoveryLoss: rand() < 0.5 ? null : between(0.01, 500),
+      });
+      if (res.ok) {
+        sizedCount += 1;
+        const plan = res.plan;
+        expect(plan.sizingBalance).toBeGreaterThan(0);
+        expect(plan.sizingBalance).toBeLessThanOrEqual(100);
+        expect(plan.leverage).toBeLessThanOrEqual(30);
+        expect(plan.margin).toBeLessThanOrEqual(0.2 * plan.sizingBalance + 1e-9);
+        expect(plan.margin).toBeGreaterThanOrEqual(0.1 * plan.sizingBalance - 1e-9);
+        expect(plan.notional).toBeLessThanOrEqual(0.2 * 100 * 30 + 1e-6);
+        expect(plan.qtyNotional).toBeLessThanOrEqual(plan.notional + 1e-6);
+        expect(plan.qty).toBeGreaterThan(0);
+      }
+    }
+    // The loop is not vacuous.
+    expect(leverageCount).toBeGreaterThan(3000);
+    expect(sizedCount).toBeGreaterThan(500);
   });
 });

@@ -17,6 +17,9 @@ export interface LiveSizingConfig {
   balanceCap: number;
 }
 
+/** The owner's budget of 2026-11-21. A config can lower the balance cap, never raise it above this. */
+export const LIVE_BALANCE_CAP_CEILING = 100;
+
 export const LIVE_SIZING_DEFAULTS: LiveSizingConfig = {
   maxLeverage: 30,
   baseMarginFraction: 0.1,
@@ -61,8 +64,12 @@ export function assertLiveSizingConfig(config: LiveSizingConfig): void {
   if (!Number.isFinite(config.bufferOfStop) || config.bufferOfStop < 0.25) {
     throw new RangeError('bufferOfStop must be a finite number of at least 0.25');
   }
-  if (!Number.isFinite(config.balanceCap) || config.balanceCap <= 0) {
-    throw new RangeError('balanceCap must be a finite number above 0');
+  if (
+    !Number.isFinite(config.balanceCap) ||
+    config.balanceCap <= 0 ||
+    config.balanceCap > LIVE_BALANCE_CAP_CEILING
+  ) {
+    throw new RangeError(`balanceCap must be a finite number above 0 and at most ${LIVE_BALANCE_CAP_CEILING}`);
   }
 }
 
@@ -284,14 +291,37 @@ export interface FinishedTrade {
   wasRecovery: boolean;
 }
 
+/** What the follower knows beside the finished trades. */
+export interface RecoveryState {
+  /** The last closeSeq handed out on this venue. 0 when no trade has finished yet. */
+  closeSeqCounter: number;
+  /** Trade ids whose loss a trade has already claimed (the `recovery.fromTradeId` of every trade row). */
+  recoveredTradeIds: readonly string[];
+}
+
 /**
  * The loss the NEXT trade may win back, or null. It applies only when the trade that finished last
  * lost, was not itself a recovery trade, and the trade that finished before it did not lose.
+ *
+ * It answers null whenever the history is not complete: the newest finished trade must be in the
+ * list (its closeSeq equals the counter) and so must the one before it. A trade whose result could
+ * not be read is missing from the list, and a missing result is never taken for "did not lose".
+ * It also answers null for a loss some trade has claimed already.
  */
 export function recoveryFor(
-  finished: readonly FinishedTrade[]
+  finished: readonly FinishedTrade[],
+  state: RecoveryState
 ): { fromTradeId: string; loss: number } | null {
   if (finished.length === 0) {
+    return null;
+  }
+  if (
+    state === null ||
+    typeof state !== 'object' ||
+    !Number.isSafeInteger(state.closeSeqCounter) ||
+    state.closeSeqCounter < 1 ||
+    !Array.isArray(state.recoveredTradeIds)
+  ) {
     return null;
   }
 
@@ -309,12 +339,26 @@ export function recoveryFor(
   }
 
   const last = sorted[sorted.length - 1];
+  // The newest finished trade has no readable result yet: its outcome is unknown.
+  if (last.closeSeq !== state.closeSeqCounter) {
+    return null;
+  }
   if (!(last.result < 0) || last.wasRecovery !== false) {
     return null;
   }
 
-  const prev = sorted.length >= 2 ? sorted[sorted.length - 2] : null;
-  if (prev !== null && prev.result < 0) {
+  if (state.closeSeqCounter >= 2) {
+    const prev = sorted.length >= 2 ? sorted[sorted.length - 2] : null;
+    // The trade that finished just before is missing from the list: its outcome is unknown.
+    if (prev === null || prev.closeSeq !== state.closeSeqCounter - 1) {
+      return null;
+    }
+    if (prev.result < 0) {
+      return null;
+    }
+  }
+
+  if (state.recoveredTradeIds.includes(last.tradeId)) {
     return null;
   }
 

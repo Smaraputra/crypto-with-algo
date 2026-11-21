@@ -24,6 +24,12 @@ export const LIVE_BOOKS: readonly TraderBook[] = ['t80d', 'pc90d', 'mt90d', 'stf
 /** Coins held on the venue at once. An entry on one more coin is skipped. */
 export const LIVE_MAX_COINS = 5;
 
+/** A paper entry older than this is never followed. A config can lower it, never raise it. */
+export const LIVE_MAX_ENTRY_LAG_MS = 30_000;
+
+/** Entry orders in one UTC day. A guard against a runaway loop, not a loss limit. A config can lower it, never raise it. */
+export const LIVE_MAX_ENTRIES_PER_DAY = 40;
+
 /** Caller label of the follower on audit rows. Reserved: no interface caller may use it. */
 export const LIVE_CALLER = 'live';
 
@@ -390,9 +396,9 @@ export interface LiveConfig {
 }
 
 export const LIVE_CONFIG_DEFAULTS: Omit<LiveConfig, 'allowedSymbols'> = {
-  maxEntryLagMs: 30_000,
+  maxEntryLagMs: LIVE_MAX_ENTRY_LAG_MS,
   maxCoins: LIVE_MAX_COINS,
-  maxEntriesPerDay: 40,
+  maxEntriesPerDay: LIVE_MAX_ENTRIES_PER_DAY,
   maxAttempts: 3,
   unresolvedHaltMs: 120_000,
   maxNakedMs: 15_000,

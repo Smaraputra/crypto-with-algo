@@ -11,6 +11,7 @@ import type {
   ResultFill,
 } from './plan';
 import {
+  assertLiveLimits,
   entrySideOf,
   exitSideOf,
   isLiveTradeId,
@@ -559,6 +560,7 @@ describe('plan live module', () => {
         symbol: 'BNBUSDT',
         side: 'long',
         phase: 'protected',
+        plannedQty: 2.8,
         entryQty: 2.8,
         stopClientAlgoId: 'ls0-0f8fad5bd9cb469fa16570867728950e',
         stopTrigger: 98,
@@ -573,7 +575,10 @@ describe('plan live module', () => {
         side: 'SELL',
         type: 'STOP_MARKET',
         triggerPrice: 98,
+        quantity: 2.8,
         reduceOnly: true,
+        closePosition: false,
+        workingType: 'CONTRACT_PRICE',
       },
     ];
 
@@ -600,7 +605,10 @@ describe('plan live module', () => {
           side: 'SELL',
           type: 'STOP_MARKET',
           triggerPrice: 98,
+          quantity: 2.8,
           reduceOnly: true,
+          closePosition: false,
+          workingType: 'CONTRACT_PRICE',
         },
       ],
       stepOf: () => 0.01,
@@ -623,6 +631,7 @@ describe('plan live module', () => {
       symbol: 'BNBUSDT',
       side: 'long',
       phase: 'protected',
+      plannedQty: 2.8,
       entryQty: 2.8,
       stopClientAlgoId: 'ls0-stop',
       stopTrigger: 98,
@@ -634,7 +643,10 @@ describe('plan live module', () => {
         side: 'SELL',
         type: 'STOP_MARKET',
         triggerPrice: 98,
+        quantity: 2.8,
         reduceOnly: true,
+        closePosition: false,
+        workingType: 'CONTRACT_PRICE',
       },
     ];
 
@@ -684,7 +696,8 @@ describe('plan live module', () => {
       expect(f).toEqual([]);
     }
 
-    // Position 2.81 against entry 2.8 with step 0.01 -> qty_above_entry
+    // Position 2.81 against entry 2.8 with step 0.01 -> qty_above_entry, and the stop of 2.8 no
+    // longer covers the whole position -> stop_mismatch
     f = reconcileLive({
       trades: [baseTrade],
       positions: [{ symbol: 'BNBUSDT', positionAmt: 2.81 }],
@@ -693,7 +706,7 @@ describe('plan live module', () => {
       stepOf: () => 0.01,
       tickOf: () => 0.01,
     });
-    expect(f.map((x) => x.kind)).toEqual(['qty_above_entry']);
+    expect(f.map((x) => x.kind)).toEqual(['qty_above_entry', 'stop_mismatch']);
 
     // Position 2.804 against 2.8 with step 0.01 -> no finding
     f = reconcileLive({
@@ -734,6 +747,7 @@ describe('plan live module', () => {
       symbol: 'BNBUSDT',
       side: 'long',
       phase: 'protected',
+      plannedQty: 2.8,
       entryQty: 2.8,
       stopClientAlgoId: 'ls0-stop',
       stopTrigger: 98,
@@ -773,7 +787,10 @@ describe('plan live module', () => {
           side: 'BUY',
           type: 'STOP_MARKET',
           triggerPrice: 98,
+          quantity: 2.8,
           reduceOnly: true,
+          closePosition: false,
+          workingType: 'CONTRACT_PRICE',
         },
       ],
       stepOf: () => 0.01,
@@ -793,7 +810,10 @@ describe('plan live module', () => {
           side: 'SELL',
           type: 'TAKE_PROFIT_MARKET',
           triggerPrice: 98,
+          quantity: 2.8,
           reduceOnly: true,
+          closePosition: false,
+          workingType: 'CONTRACT_PRICE',
         },
       ],
       stepOf: () => 0.01,
@@ -813,7 +833,10 @@ describe('plan live module', () => {
           side: 'SELL',
           type: 'STOP_MARKET',
           triggerPrice: 98,
+          quantity: 2.8,
           reduceOnly: false,
+          closePosition: false,
+          workingType: 'CONTRACT_PRICE',
         },
       ],
       stepOf: () => 0.01,
@@ -833,7 +856,10 @@ describe('plan live module', () => {
           side: 'SELL',
           type: 'STOP_MARKET',
           triggerPrice: 98.02,
+          quantity: 2.8,
           reduceOnly: true,
+          closePosition: false,
+          workingType: 'CONTRACT_PRICE',
         },
       ],
       stepOf: () => 0.01,
@@ -853,7 +879,10 @@ describe('plan live module', () => {
           side: 'SELL',
           type: 'STOP_MARKET',
           triggerPrice: 98.004,
+          quantity: 2.8,
           reduceOnly: true,
+          closePosition: false,
+          workingType: 'CONTRACT_PRICE',
         },
       ],
       stepOf: () => 0.01,
@@ -873,7 +902,10 @@ describe('plan live module', () => {
           side: 'SELL',
           type: 'STOP_MARKET',
           triggerPrice: 98,
+          quantity: 2.8,
           reduceOnly: true,
+          closePosition: false,
+          workingType: 'CONTRACT_PRICE',
         },
         {
           symbol: 'BNBUSDT',
@@ -881,7 +913,10 @@ describe('plan live module', () => {
           side: 'SELL',
           type: 'STOP_MARKET',
           triggerPrice: 98,
+          quantity: 2.8,
           reduceOnly: true,
+          closePosition: false,
+          workingType: 'CONTRACT_PRICE',
         },
       ],
       stepOf: () => 0.01,
@@ -902,7 +937,10 @@ describe('plan live module', () => {
           side: 'SELL',
           type: 'STOP_MARKET',
           triggerPrice: 98,
+          quantity: 2.8,
           reduceOnly: true,
+          closePosition: false,
+          workingType: 'CONTRACT_PRICE',
         },
         {
           symbol: 'BNBUSDT',
@@ -910,7 +948,10 @@ describe('plan live module', () => {
           side: 'SELL',
           type: 'STOP_MARKET',
           triggerPrice: 98,
+          quantity: 2.8,
           reduceOnly: true,
+          closePosition: false,
+          workingType: 'CONTRACT_PRICE',
         },
       ],
       stepOf: () => 0.01,
@@ -925,6 +966,7 @@ describe('plan live module', () => {
       symbol: 'BNBUSDT',
       side: 'long',
       phase: 'open',
+      plannedQty: 2.8,
       entryQty: 2.8,
       stopClientAlgoId: null,
       stopTrigger: null,
@@ -1008,16 +1050,19 @@ describe('plan live module', () => {
       fundingMissing: false,
       readAt: 1234567,
     });
-    expect(emptyRes).toEqual({
-      pnl: 0,
-      commission: 0,
-      funding: 0,
-      net: 0,
-      fills: 0,
-      unmatchedFills: 0,
-      fundingMissing: false,
-      readAt: 1234567,
-    });
+    // A trade that held a position has fills: an empty read is an unread result, never a zero
+    // (a zero would count as "did not lose" and re-arm the recovery step).
+    expect(emptyRes).toBeNull();
+    // Fills on the coin of which none belongs to a known order of the trade are unread too.
+    expect(
+      liveTradeResult({
+        fills: [{ orderId: 9, realizedPnl: -3, commission: 0.01, commissionAsset: 'USDT' }],
+        knownOrderIds: [1, 2],
+        funding: [],
+        fundingMissing: false,
+        readAt: 1234567,
+      })
+    ).toBeNull();
 
     const unmatchedRes = liveTradeResult({
       fills: [
@@ -1152,6 +1197,7 @@ describe('plan live module', () => {
       symbol: 'BNBUSDT',
       side: 'short',
       phase: 'open',
+      plannedQty: 2.8,
       entryQty: 2.8,
       stopClientAlgoId: null,
       stopTrigger: null,
@@ -1182,6 +1228,7 @@ describe('plan live module', () => {
       symbol: 'BNBUSDT',
       side: 'long',
       phase: 'protected',
+      plannedQty: 2.8,
       entryQty: 2.8,
       stopClientAlgoId: 'ls0-0f8fad5bd9cb469fa16570867728950e',
       stopTrigger: 98,
@@ -1195,5 +1242,190 @@ describe('plan live module', () => {
         ...noSteps,
       }).map((f) => f.kind)
     ).toEqual(['missing_position']);
+  });
+
+  it('23. review 2026-11-21: only strict booleans let an entry through', () => {
+    // A flag read from the environment or a database row may be a string or missing.
+    for (const enabled of ['false', 'true', 1, undefined, null]) {
+      const res = planLiveEntry({ ...baseInput(), enabled: enabled as never });
+      expect(res.action).toBe('skip');
+      if (res.action === 'skip') {
+        expect(res.reason).toBe('disabled');
+        expect(res.plan).not.toBeNull();
+      }
+    }
+    for (const halted of [undefined, null, 'false', 0, 1, 'true']) {
+      const res = planLiveEntry({ ...baseInput(), halted: halted as never });
+      expect(res).toEqual({ action: 'skip', reason: 'halted', plan: null });
+    }
+    for (const venueFlat of ['false', 'true', 1, undefined, null]) {
+      const res = planLiveEntry({ ...baseInput(), venueFlat: venueFlat as never });
+      expect(res).toEqual({ action: 'skip', reason: 'venue_not_flat', plan: null });
+    }
+    // The three real booleans together still enter.
+    expect(planLiveEntry(baseInput()).action).toBe('enter');
+  });
+
+  it('24. review 2026-11-21: a config can tighten the owner limits, never loosen them', () => {
+    const withConfig = (patch: Partial<LiveConfig>) => () =>
+      planLiveEntry({ ...baseInput(), config: { ...baseConfig, ...patch } });
+
+    for (const maxCoins of [6, 50, 0, 2.5, NaN, Infinity]) {
+      expect(withConfig({ maxCoins })).toThrow(RangeError);
+    }
+    for (const maxEntryLagMs of [30_001, 3_600_000, Infinity, 0, -1, NaN]) {
+      expect(withConfig({ maxEntryLagMs })).toThrow(RangeError);
+    }
+    for (const maxEntriesPerDay of [41, 1000, -1, 1.5, NaN, Infinity]) {
+      expect(withConfig({ maxEntriesPerDay })).toThrow(RangeError);
+    }
+    // Tighter values are accepted and applied.
+    expect(withConfig({ maxCoins: 1, maxEntryLagMs: 10_000, maxEntriesPerDay: 5 })().action).toBe('enter');
+    expect(
+      planLiveEntry({ ...baseInput(), heldSymbols: ['BTCUSDT'], config: { ...baseConfig, maxCoins: 1 } })
+    ).toEqual({ action: 'skip', reason: 'over_coin_limit', plan: null });
+    // An entry of the limit of 30 s exactly is followed, and the limit cannot be stretched to follow an older one.
+    expect(() => assertLiveLimits({ maxCoins: 5, maxEntryLagMs: 30_000, maxEntriesPerDay: 40 })).not.toThrow();
+    expect(() => assertLiveLimits({ maxCoins: 5, maxEntryLagMs: 30_000.5, maxEntriesPerDay: 40 })).toThrow(RangeError);
+  });
+
+  it('25. review 2026-11-21: reconcile sees a position before the entry, more than the planned quantity, two rows of one coin, and a stop that cannot close the position', () => {
+    const steps = { stepOf: () => 0.01, tickOf: () => 0.01 };
+    const stopId = 'ls0-0f8fad5bd9cb469fa16570867728950e';
+    const trade = (patch: Partial<ReconcileTrade>): ReconcileTrade => ({
+      symbol: 'BNBUSDT',
+      side: 'long',
+      phase: 'protected',
+      plannedQty: 2.8,
+      entryQty: 2.8,
+      stopClientAlgoId: stopId,
+      stopTrigger: 98,
+      ...patch,
+    });
+    const stop = (patch: Record<string, unknown> = {}) => ({
+      symbol: 'BNBUSDT',
+      clientAlgoId: stopId,
+      side: 'SELL',
+      type: 'STOP_MARKET',
+      triggerPrice: 98,
+      quantity: 2.8,
+      reduceOnly: true,
+      closePosition: false,
+      workingType: 'CONTRACT_PRICE',
+      ...patch,
+    });
+    const kinds = (input: Partial<ReconcileInput>) =>
+      reconcileLive({ trades: [], positions: [], openOrders: [], algoOrders: [], ...steps, ...input }).map((f) => f.kind);
+
+    // planned: nothing was sent, so any position is not the trade's own.
+    expect(
+      kinds({
+        trades: [trade({ phase: 'planned', entryQty: null, stopClientAlgoId: null, stopTrigger: null })],
+        positions: [{ symbol: 'BNBUSDT', positionAmt: 50 }],
+      })
+    ).toEqual(['unknown_position']);
+    expect(
+      kinds({ trades: [trade({ phase: 'planned', entryQty: null, stopClientAlgoId: null, stopTrigger: null })] })
+    ).toEqual([]);
+
+    // entering: up to the planned quantity is the entry filling. Twice the plan is a double send.
+    const entering = trade({ phase: 'entering', entryQty: null, stopClientAlgoId: null, stopTrigger: null });
+    expect(kinds({ trades: [entering], positions: [{ symbol: 'BNBUSDT', positionAmt: 2.8 }] })).toEqual([]);
+    expect(kinds({ trades: [entering], positions: [{ symbol: 'BNBUSDT', positionAmt: 1.4 }] })).toEqual([]);
+    expect(kinds({ trades: [entering], positions: [{ symbol: 'BNBUSDT', positionAmt: 5.6 }] })).toEqual(['qty_above_entry']);
+    expect(
+      kinds({ trades: [{ ...entering, plannedQty: null }], positions: [{ symbol: 'BNBUSDT', positionAmt: 2.8 }] })
+    ).toEqual(['qty_above_entry']);
+
+    // Two rows of one coin (hedge mode) that sum to zero hide nothing: with and without a trade.
+    const twoRows = [
+      { symbol: 'BNBUSDT', positionAmt: 1 },
+      { symbol: 'BNBUSDT', positionAmt: -1 },
+    ];
+    expect(kinds({ positions: twoRows })).toEqual(['unknown_position']);
+    expect(kinds({ trades: [trade({})], positions: twoRows, algoOrders: [stop()] })).toEqual(['unknown_position']);
+
+    // The stop must cover the whole position.
+    const held = [{ symbol: 'BNBUSDT', positionAmt: 2.8 }];
+    expect(kinds({ trades: [trade({})], positions: held, algoOrders: [stop()] })).toEqual([]);
+    expect(kinds({ trades: [trade({})], positions: held, algoOrders: [stop({ quantity: 0.1 })] })).toEqual(['stop_mismatch']);
+    expect(kinds({ trades: [trade({})], positions: held, algoOrders: [stop({ quantity: NaN })] })).toEqual(['stop_mismatch']);
+    // A stop larger than what is left after a partial exit still covers it.
+    expect(
+      kinds({ trades: [trade({})], positions: [{ symbol: 'BNBUSDT', positionAmt: 1.4 }], algoOrders: [stop()] })
+    ).toEqual([]);
+    // The venue's close-position kind covers any quantity and counts as closing only.
+    expect(
+      kinds({
+        trades: [trade({})],
+        positions: held,
+        algoOrders: [stop({ quantity: 0, reduceOnly: false, closePosition: true })],
+      })
+    ).toEqual([]);
+    // Neither reduce-only nor close-position: it could open a position.
+    expect(
+      kinds({ trades: [trade({})], positions: held, algoOrders: [stop({ reduceOnly: false })] })
+    ).toEqual(['stop_mismatch']);
+    expect(
+      kinds({ trades: [trade({})], positions: held, algoOrders: [stop({ reduceOnly: undefined })] })
+    ).toEqual(['stop_mismatch']);
+    // A stop on the mark price is not the stop the follower placed. A venue that reports no kind is accepted.
+    expect(
+      kinds({ trades: [trade({})], positions: held, algoOrders: [stop({ workingType: 'MARK_PRICE' })] })
+    ).toEqual(['stop_mismatch']);
+    expect(kinds({ trades: [trade({})], positions: held, algoOrders: [stop({ workingType: '' })] })).toEqual([]);
+    // A row without a side is a finding, not a crash. So is a stored trigger that is missing.
+    expect(
+      kinds({ trades: [trade({})], positions: held, algoOrders: [stop({ side: undefined })] })
+    ).toEqual(['stop_mismatch']);
+    expect(
+      kinds({ trades: [trade({ stopTrigger: null })], positions: held, algoOrders: [stop()] })
+    ).toEqual(['stop_mismatch']);
+    expect(
+      kinds({ trades: [trade({})], positions: held, algoOrders: [stop({ triggerPrice: NaN })] })
+    ).toEqual(['stop_mismatch']);
+
+    // A held coin without its stop is a finding while closing too (an exit that failed), not while open.
+    expect(kinds({ trades: [trade({ phase: 'closing' })], positions: held })).toEqual(['stop_missing']);
+    expect(kinds({ trades: [trade({ phase: 'protected' })], positions: held })).toEqual(['stop_missing']);
+    expect(kinds({ trades: [trade({ phase: 'open' })], positions: held })).toEqual([]);
+    expect(kinds({ trades: [trade({ phase: 'closing' })] })).toEqual([]);
+
+    // An entry quantity that is not a number is a finding, never a skipped check.
+    expect(
+      kinds({
+        trades: [trade({ phase: 'open', entryQty: '2.8' as never })],
+        positions: [{ symbol: 'BNBUSDT', positionAmt: 50 }],
+      })
+    ).toEqual(['unknown_position']);
+  });
+
+  it('26. review 2026-11-21: flatten ids never collide with trade ids, and a bracket number that is not finite is no bracket', () => {
+    const a = '0f8fad5b-d9cb-469f-a165-70867728950e';
+    const b = '1f8fad5b-d9cb-469f-a165-70867728950e';
+    const ids = new Set<string>();
+    for (const id of [a, b]) {
+      ids.add(liveEntryClientId(id));
+      for (let seq = 0; seq <= 9; seq++) {
+        ids.add(liveExitClientId(id, seq));
+        ids.add(liveStopClientId(id, seq));
+      }
+      for (let index = 0; index <= 99; index++) {
+        ids.add(liveFlattenClientId(id, index));
+      }
+    }
+    // 2 * (1 entry + 10 exits + 10 stops + 100 flatten ids), all different.
+    expect(ids.size).toBe(242);
+    for (const id of ids) {
+      expect(id).toMatch(/^[.A-Z:/a-z0-9_-]{1,36}$/);
+    }
+
+    for (const patch of [{ initialLeverage: NaN }, { notionalCap: Infinity }, { maintMarginRatio: NaN }]) {
+      expect(planLiveEntry({ ...baseInput(), bracket: { ...baseBracket, ...patch } })).toEqual({
+        action: 'skip',
+        reason: 'no_bracket',
+        plan: null,
+      });
+    }
   });
 });

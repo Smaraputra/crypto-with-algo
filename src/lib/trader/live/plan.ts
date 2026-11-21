@@ -11,7 +11,7 @@ import type {
   LiveTradePlan,
   LiveTradeResult,
 } from './types';
-import { LIVE_BOOKS } from './types';
+import { LIVE_BOOKS, LIVE_MAX_COINS, LIVE_MAX_ENTRIES_PER_DAY, LIVE_MAX_ENTRY_LAG_MS } from './types';
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const CLIENT_ID_REGEX = /^[.A-Z:/a-z0-9_-]{1,36}$/;
@@ -128,7 +128,34 @@ export type LiveEntryPlan =
   /** `plan` is set only for the reason 'disabled': what would have been sent. */
   | { action: 'skip'; reason: LiveEndReason; plan: LiveTradePlan | null };
 
+/**
+ * Throws RangeError when a limit of the config is looser than the owner's: more coins than
+ * LIVE_MAX_COINS, an entry lag above LIVE_MAX_ENTRY_LAG_MS, more entries a day than
+ * LIVE_MAX_ENTRIES_PER_DAY. A config can tighten these limits, never loosen them.
+ */
+export function assertLiveLimits(config: Pick<LiveConfig, 'maxCoins' | 'maxEntryLagMs' | 'maxEntriesPerDay'>): void {
+  if (!Number.isInteger(config.maxCoins) || config.maxCoins < 1 || config.maxCoins > LIVE_MAX_COINS) {
+    throw new RangeError(`maxCoins must be an integer from 1 to ${LIVE_MAX_COINS}`);
+  }
+  if (
+    !Number.isFinite(config.maxEntryLagMs) ||
+    config.maxEntryLagMs <= 0 ||
+    config.maxEntryLagMs > LIVE_MAX_ENTRY_LAG_MS
+  ) {
+    throw new RangeError(`maxEntryLagMs must be above 0 and at most ${LIVE_MAX_ENTRY_LAG_MS}`);
+  }
+  if (
+    !Number.isInteger(config.maxEntriesPerDay) ||
+    config.maxEntriesPerDay < 0 ||
+    config.maxEntriesPerDay > LIVE_MAX_ENTRIES_PER_DAY
+  ) {
+    throw new RangeError(`maxEntriesPerDay must be an integer from 0 to ${LIVE_MAX_ENTRIES_PER_DAY}`);
+  }
+}
+
 export function planLiveEntry(input: LiveEntryInput): LiveEntryPlan {
+  assertLiveLimits(input.config);
+
   // 1. Not followed check
   if (
     !LIVE_BOOKS.includes(input.position.book) ||
@@ -179,8 +206,8 @@ export function planLiveEntry(input: LiveEntryInput): LiveEntryPlan {
     return { action: 'skip', reason: 'over_daily_cap', plan: null };
   }
 
-  // 8. Halted
-  if (input.halted) {
+  // 8. Halted. Only the boolean false lets an entry through.
+  if (input.halted !== false) {
     return { action: 'skip', reason: 'halted', plan: null };
   }
 
@@ -224,8 +251,8 @@ export function planLiveEntry(input: LiveEntryInput): LiveEntryPlan {
     return { action: 'skip', reason: 'no_quote', plan: null };
   }
 
-  // 12. Venue flat
-  if (!input.venueFlat) {
+  // 12. Venue flat. Only the boolean true lets an entry through.
+  if (input.venueFlat !== true) {
     return { action: 'skip', reason: 'venue_not_flat', plan: null };
   }
 
@@ -276,8 +303,8 @@ export function planLiveEntry(input: LiveEntryInput): LiveEntryPlan {
     qty: sizeAnswer.plan.qty,
   };
 
-  // 16. Enabled check
-  if (!input.enabled) {
+  // 16. Enabled check. Only the boolean true sends: a string from the environment never does.
+  if (input.enabled !== true) {
     return { action: 'skip', reason: 'disabled', plan };
   }
 
@@ -323,11 +350,18 @@ export function liquidationRoom(input: {
   return 'inside';
 }
 
-/** One active trade as the reconcile needs it. */
+/**
+ * One active trade as the reconcile needs it.
+ *
+ * The follower must bring every trade's phase up to date BEFORE it reconciles: a trade whose stop
+ * fired is `closing` by then. A flat coin in phase `open` or `protected` is a finding.
+ */
 export interface ReconcileTrade {
   symbol: string;
   side: PositionSide;
   phase: LivePhase;
+  /** The quantity the entry order asks for. Null only before the trade is sized. */
+  plannedQty: number | null;
   /** What the entry filled. Null before the fill is known. */
   entryQty: number | null;
   /** The client algo id of the stop the trade expects on the venue, or null when it has none yet. */
@@ -349,7 +383,11 @@ export interface ReconcileInput {
     side: string;
     type: string;
     triggerPrice: number;
+    quantity: number;
     reduceOnly: boolean;
+    closePosition: boolean;
+    /** The venue's word for the trigger price kind. Empty when the venue sent none. */
+    workingType: string;
   }>;
   /** The venue's quantity step of a symbol, or undefined when unknown. */
   stepOf: (symbol: string) => number | undefined;
@@ -369,13 +407,26 @@ export function reconcileLive(input: ReconcileInput): LiveFinding[] {
 
   for (const symbol of symbols) {
     let pos = 0;
+    let positionRows = 0;
     for (const p of input.positions) {
       if (p.symbol === symbol) {
         pos += p.positionAmt;
+        positionRows += 1;
       }
     }
 
     const coinTrades = input.trades.filter((t) => t.symbol === symbol);
+
+    // One-way mode gives one row per coin. Two rows (a long and a short of hedge mode) could sum
+    // to zero and hide both, so more than one row is a finding by itself.
+    if (positionRows > 1) {
+      findings.push({
+        kind: 'unknown_position',
+        symbol,
+        detail: `${positionRows} position rows on ${symbol}`,
+      });
+      continue;
+    }
 
     if (coinTrades.length > 1) {
       findings.push({
@@ -449,6 +500,37 @@ export function reconcileLive(input: ReconcileInput): LiveFinding[] {
         symbol,
         detail: `position ${pos} is against trade side ${trade.side} on ${symbol}`,
       });
+    } else if (trade.phase === 'planned' && Math.abs(pos) > tolerance) {
+      // Nothing was sent for this trade yet, so the position is not its own.
+      findings.push({
+        kind: 'unknown_position',
+        symbol,
+        detail: `position ${pos} on ${symbol} before the entry was sent`,
+      });
+    } else if (
+      trade.entryQty !== null &&
+      !(typeof trade.entryQty === 'number' && Number.isFinite(trade.entryQty))
+    ) {
+      findings.push({
+        kind: 'unknown_position',
+        symbol,
+        detail: `entry quantity of the trade on ${symbol} is not a number`,
+      });
+    } else if (
+      trade.phase === 'entering' &&
+      trade.entryQty === null &&
+      !(
+        typeof trade.plannedQty === 'number' &&
+        Number.isFinite(trade.plannedQty) &&
+        Math.abs(pos) <= trade.plannedQty + tolerance
+      )
+    ) {
+      // The entry is on its way: the coin may hold up to the planned quantity and no more.
+      findings.push({
+        kind: 'qty_above_entry',
+        symbol,
+        detail: `position magnitude ${Math.abs(pos)} exceeds planned quantity ${trade.plannedQty} on ${symbol}`,
+      });
     } else if (
       (trade.phase === 'open' || trade.phase === 'protected') &&
       Math.abs(pos) <= tolerance
@@ -509,27 +591,46 @@ export function reconcileLive(input: ReconcileInput): LiveFinding[] {
           ? Math.abs(firstOwn.triggerPrice - trade.stopTrigger)
           : Infinity;
 
+      // The stop must be able to close the whole position and nothing else: reduce-only (or the
+      // venue's close-position kind), and for at least the quantity held.
+      const closesOnly = firstOwn.reduceOnly === true || firstOwn.closePosition === true;
+      // An unreadable position is its own finding above: the stop is not judged against it.
+      const coversPosition =
+        firstOwn.closePosition === true ||
+        !Number.isFinite(pos) ||
+        (Number.isFinite(firstOwn.quantity) && firstOwn.quantity >= Math.abs(pos) - tolerance);
+      const workingType = String(firstOwn.workingType ?? '');
+
       if (
         firstOwn.type !== 'STOP_MARKET' ||
-        firstOwn.side.toLowerCase() !== exitSideOf(trade.side) ||
-        firstOwn.reduceOnly !== true ||
+        String(firstOwn.side ?? '').toLowerCase() !== exitSideOf(trade.side) ||
+        !closesOnly ||
+        !coversPosition ||
+        (workingType !== '' && workingType !== 'CONTRACT_PRICE') ||
         trade.stopTrigger === null ||
         !Number.isFinite(trade.stopTrigger) ||
-        triggerDiff > tickTolerance
+        !(triggerDiff <= tickTolerance)
       ) {
         findings.push({
           kind: 'stop_mismatch',
           symbol,
-          detail: `stop mismatch on algo order ${firstOwn.clientAlgoId} (type ${firstOwn.type}, side ${firstOwn.side}, reduceOnly ${firstOwn.reduceOnly}, trigger ${firstOwn.triggerPrice} vs expected ${trade.stopTrigger})`,
+          detail: `stop mismatch on algo order ${firstOwn.clientAlgoId} (type ${firstOwn.type}, side ${firstOwn.side}, reduceOnly ${firstOwn.reduceOnly}, closePosition ${firstOwn.closePosition}, quantity ${firstOwn.quantity} for position ${pos}, workingType ${workingType}, trigger ${firstOwn.triggerPrice} vs expected ${trade.stopTrigger})`,
         });
       }
     }
 
-    if (trade.phase === 'protected' && own.length === 0 && Math.abs(pos) > tolerance) {
+    // A held coin without its stop. Phase open is left out: the stop is being placed, and the
+    // follower's own timer closes a position that stays without one.
+    if (
+      (trade.phase === 'protected' || trade.phase === 'closing') &&
+      own.length === 0 &&
+      Number.isFinite(pos) &&
+      Math.abs(pos) > tolerance
+    ) {
       findings.push({
         kind: 'stop_missing',
         symbol,
-        detail: `stop missing on protected trade with position ${pos} on ${symbol}`,
+        detail: `stop missing on ${trade.phase} trade with position ${pos} on ${symbol}`,
       });
     }
   }
@@ -546,8 +647,9 @@ export interface ResultFill {
 }
 
 /**
- * The money result of a finished trade, or null when it cannot be stated in USDT (a commission in
- * another asset, or a number that is not finite).
+ * The money result of a finished trade, or null when it cannot be stated: a commission in another
+ * asset, a number that is not finite, no fill at all, or no fill of an order the trade knows as its
+ * own. A trade that held a position has fills, so an empty read is an unread result, never a zero.
  */
 export function liveTradeResult(input: {
   fills: readonly ResultFill[];
@@ -559,6 +661,14 @@ export function liveTradeResult(input: {
   fundingMissing: boolean;
   readAt: number;
 }): LiveTradeResult | null {
+  if (input.fills.length === 0) {
+    return null;
+  }
+  const ownIds = new Set(input.knownOrderIds);
+  if (!input.fills.some((fill) => ownIds.has(fill.orderId))) {
+    return null;
+  }
+
   for (const fill of input.fills) {
     if (!Number.isFinite(fill.realizedPnl) || !Number.isFinite(fill.commission)) {
       return null;
