@@ -156,7 +156,9 @@ export async function followerTick(deps: FollowerDeps, memory: FollowerMemory): 
         memory.touched.set(trade.symbol, deps.now());
       }
 
-      if (!blocked && stepped.phase === 'open') {
+      // A trade that came to open in this pass (its entry filled, or its stop was lost) gets its
+      // stop in this pass, whatever blocks new entries: a stop never adds exposure.
+      if (stepped.phase === 'open' && phaseBefore !== 'open') {
         needStop.push(stepped);
       }
     } catch (err) {
@@ -169,6 +171,7 @@ export async function followerTick(deps: FollowerDeps, memory: FollowerMemory): 
   let skipped = 0;
 
   if (state.halted === false && !flattenPending) {
+   try {
     const positions = await deps.paper.listPositionsEnteredSince(
       LIVE_BOOKS,
       deps.now() - deps.live.lookbackMs
@@ -235,6 +238,12 @@ export async function followerTick(deps: FollowerDeps, memory: FollowerMemory): 
           try {
             const holder = activeNow.find((t) => t.symbol === candidate.symbol);
             if (holder && holder.phase === 'closing') {
+              continue;
+            }
+            // The paper engine closes one position and opens the next on the same coin within
+            // milliseconds. When the holder's paper position has closed since step 4 read it, the
+            // holder starts to close in the next pass: the candidate waits, it is not skipped.
+            if (holder && (holder.phase === 'open' || holder.phase === 'protected') && (await isPaperClosed(deps, holder))) {
               continue;
             }
 
@@ -390,6 +399,11 @@ export async function followerTick(deps: FollowerDeps, memory: FollowerMemory): 
         }
       }
     }
+   } catch (err) {
+    // The paper trader or the store could not be read. No row was written for the candidates, so
+    // the next pass looks at them again, and the stops below still go out.
+    deps.log('live_entries_unreadable', { error: err instanceof Error ? err.message : String(err) });
+   }
   }
 
   // 6. The stop in the same pass

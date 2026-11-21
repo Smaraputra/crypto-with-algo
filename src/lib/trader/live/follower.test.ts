@@ -463,11 +463,12 @@ describe('followerTick', () => {
     h2.store.putOrder(row2);
     h2.store.state.halted = true;
 
+    // The entry is settled AND the position gets its stop in the same pass: a halt blocks new
+    // exposure, never a stop.
     await h2.tick();
-    expect(h2.store.trade('demo', id2).phase).toBe('open');
-
-    await h2.tick(1000);
     expect(h2.store.trade('demo', id2).phase).toBe('protected');
+    expect(h2.venue.callCount('stopMarketOrder')).toBe(1);
+    expect(h2.venue.calls.filter(([name, arg]) => name === 'marketOrder' && (arg as { reduceOnly: boolean }).reduceOnly === false).length).toBeLessThanOrEqual(1);
   });
 
   it('8. the second book on a held coin is skipped as coin_held, and a sixth coin as over_coin_limit', async () => {
@@ -925,5 +926,386 @@ describe('followerTick', () => {
     const trade = h.store.trade('demo', id);
     expect(trade.phase).toBe('ended');
     expect(trade.endReason).toBe('over_daily_cap');
+  });
+
+  // ---- Added by the reviewer: rules the tests above did not pin. ----
+
+  const ID = (n: number) => `25252525-2525-4525-8525-2525252525${String(n).padStart(2, '0')}`;
+  const res = (net: number, at: number): LiveTradeResult => ({
+    pnl: net + 0.001,
+    commission: 0.001,
+    funding: 0,
+    net,
+    fills: 2,
+    unmatchedFills: 0,
+    fundingMissing: false,
+    readAt: at,
+  });
+  /** A finished trade row of an earlier time, put in the store as it is. */
+  function finished(h: Harness, n: number, closeSeq: number, net: number | null, over: Partial<LiveTradeRecord> = {}): string {
+    const tradeId = ID(n);
+    h.plannedTrade({
+      tradeId,
+      symbol: 'ETHUSDT',
+      phase: 'closed',
+      active: false,
+      closeSeq,
+      flatAt: 900_000,
+      result: net === null ? null : res(net, 900_000),
+      recovery: null,
+      createdAt: 800_000 + closeSeq,
+      updatedAt: 900_000,
+      ...over,
+    });
+    return tradeId;
+  }
+  const entryOrders = (h: Harness) =>
+    h.venue.calls.filter(([name, arg]) => name === 'marketOrder' && (arg as { reduceOnly: boolean }).reduceOnly === false);
+  /** A protected long on BNBUSDT, built by one pass from a paper entry. */
+  async function protectedLong(h: Harness, id: string): Promise<void> {
+    h.paperLong(id, { entryT: h.clock.now });
+    await h.tick();
+    expect(h.store.trade('demo', id).phase).toBe('protected');
+  }
+
+  it('25. only the boolean false of the halt and the boolean true of the switch let an entry through', async () => {
+    for (const set of [
+      (h: Harness) => {
+        (h.store.state as { halted: unknown }).halted = undefined;
+      },
+      (h: Harness) => {
+        (h.store.state as { halted: unknown }).halted = 'false';
+      },
+      (h: Harness) => {
+        (h.deps as { enabled: unknown }).enabled = 'true';
+      },
+      (h: Harness) => {
+        (h.deps as { enabled: unknown }).enabled = 1;
+      },
+    ]) {
+      const h = createHarness();
+      const row = h.plannedTrade();
+      set(h);
+      await h.tick();
+      expect(h.store.trade('demo', row.tradeId)).toMatchObject({ phase: 'ended', endReason: 'halted' });
+      expect(h.venue.callCount('marketOrder')).toBe(0);
+      expect(h.venue.callCount('setLeverage')).toBe(0);
+    }
+  });
+
+  it('26. while halted a fresh paper entry gets no row and costs no read of the balance or of a quote', async () => {
+    const h = createHarness();
+    h.store.state.halted = true;
+    h.paperLong(ID(1), { entryT: h.clock.now });
+    await h.tick();
+    expect(h.store.trades.size).toBe(0);
+    expect(h.venue.callCount('readBalance')).toBe(0);
+    expect(h.venue.callCount('bookTicker')).toBe(0);
+    expect(h.paper.calls.listPositionsEnteredSince ?? 0).toBe(0);
+  });
+
+  it('27. a paper position that has its row is not looked at again: a quiet pass reads no balance and no quote', async () => {
+    const h = createHarness();
+    await protectedLong(h, ID(1));
+    const balanceReads = h.venue.callCount('readBalance');
+    const quoteReads = h.venue.callCount('bookTicker');
+    const inserts = h.store.calls.insertLiveTrade;
+    await h.tick(1000);
+    await h.tick(1000);
+    expect(h.venue.callCount('readBalance')).toBe(balanceReads);
+    expect(h.venue.callCount('bookTicker')).toBe(quoteReads);
+    expect(h.store.calls.insertLiveTrade).toBe(inserts);
+    expect(entryOrders(h)).toHaveLength(1);
+  });
+
+  it('28. a trade that was open without a stop gets it in the pass, and that coin is neither a finding nor naked in that pass', async () => {
+    const h = createHarness();
+    const row = h.plannedTrade({ phase: 'open', entry: { qty: 2.8, avgPrice: 100, t: h.clock.now } });
+    h.venue.seedPosition('BNBUSDT', 2.8, 100, 28);
+    const report = await h.tick(1000);
+    expect(h.store.trade('demo', row.tradeId).phase).toBe('protected');
+    expect(report.findings).toEqual([]);
+    expect(report.naked).toEqual([]);
+    expect(h.memory.touched.get('BNBUSDT')).toBeGreaterThan(0);
+    // The next pass sees the stop on the venue: still nothing to report.
+    const next = await h.tick(1000);
+    expect(next.findings).toEqual([]);
+    expect(next.naked).toEqual([]);
+    expect(h.store.calls.setLiveNaked ?? 0).toBeLessThanOrEqual(1);
+  });
+
+  it('29. recovery: a finished trade without a result does not break the entry, and it is not taken for a win', async () => {
+    const h = createHarness();
+    finished(h, 1, 1, 1);
+    finished(h, 2, 2, -5);
+    finished(h, 3, 3, null);
+    h.store.closeSeqCounter = 3;
+    h.paperLong(ID(10), { entryT: h.clock.now });
+    await h.tick();
+    const row = h.store.trade('demo', ID(10));
+    expect(row.phase).toBe('protected');
+    expect(row.recovery).toBeNull();
+    expect(row.plan!.margin).toBe(10);
+    expect(h.logs.some((l) => l.event === 'live_entries_unreadable')).toBe(false);
+  });
+
+  it('30. recovery: the loss of a trade that was itself a recovery trade is not won back', async () => {
+    const h = createHarness();
+    const first = finished(h, 1, 1, 1);
+    finished(h, 2, 2, -5, { recovery: { fromTradeId: first, loss: 3 } });
+    h.store.closeSeqCounter = 2;
+    h.paperLong(ID(10), { entryT: h.clock.now });
+    await h.tick();
+    const row = h.store.trade('demo', ID(10));
+    expect(row.recovery).toBeNull();
+    expect(row.plan!.margin).toBe(10);
+  });
+
+  it('31. recovery: a trade that finishes in this very pass, with no result yet, stands between the old loss and a new entry', async () => {
+    const h = createHarness();
+    finished(h, 1, 1, 1);
+    finished(h, 2, 2, -5);
+    h.store.closeSeqCounter = 2;
+    // A trade that is closing on a coin the venue already reads flat and clean: it closes in step 4.
+    const closing = h.plannedTrade({
+      tradeId: ID(3),
+      symbol: 'ETHUSDT',
+      phase: 'closing',
+      closeCause: 'paper_exit',
+      entry: { qty: 0.05, avgPrice: 3000, t: 900_000 },
+      createdAt: 900_000,
+      updatedAt: 900_000,
+    });
+    h.paperLong(ID(10), { entryT: h.clock.now });
+    await h.tick();
+    expect(h.store.trade('demo', closing.tradeId)).toMatchObject({ phase: 'closed', closeSeq: 3 });
+    const row = h.store.trade('demo', ID(10));
+    expect(row.phase).toBe('protected');
+    expect(row.recovery).toBeNull();
+    expect(row.plan!.margin).toBe(10);
+  });
+
+  it('32. when the store says the loss or the coin is taken after all, the entry is planned at base size or skipped as coin_held', async () => {
+    // The loss was claimed by another row between the read and the insert.
+    const a = createHarness();
+    finished(a, 1, 1, 1);
+    finished(a, 2, 2, -5);
+    a.store.closeSeqCounter = 2;
+    a.paperLong(ID(10), { entryT: a.clock.now });
+    const insertA = a.store.insertLiveTrade.bind(a.store);
+    let firstA = true;
+    a.store.insertLiveTrade = async (rec) => {
+      if (firstA) {
+        firstA = false;
+        expect(rec.recovery).not.toBeNull();
+        return 'recovery_taken';
+      }
+      return insertA(rec);
+    };
+    await a.tick();
+    const rowA = a.store.trade('demo', ID(10));
+    expect(rowA.recovery).toBeNull();
+    expect(rowA.plan!.margin).toBe(10);
+    expect(rowA.plan!.recoveryNotional).toBe(0);
+    expect(rowA.phase).toBe('protected');
+
+    // The coin was taken by another row between the read and the insert.
+    const b = createHarness();
+    b.paperLong(ID(11), { entryT: b.clock.now });
+    const insertB = b.store.insertLiveTrade.bind(b.store);
+    let firstB = true;
+    b.store.insertLiveTrade = async (rec) => {
+      if (firstB) {
+        firstB = false;
+        return 'coin_taken';
+      }
+      return insertB(rec);
+    };
+    const report = await b.tick();
+    expect(b.store.trade('demo', ID(11))).toMatchObject({ phase: 'ended', endReason: 'coin_held', active: false, plan: null, recovery: null });
+    expect(b.venue.callCount('marketOrder')).toBe(0);
+    expect(report).toMatchObject({ planned: 0, skipped: 1 });
+  });
+
+  it('33. a re-entry seen before its predecessor reads closed waits, it is not skipped as coin_held', async () => {
+    const h = createHarness();
+    await protectedLong(h, ID(1));
+    // The paper engine closes the old position and opens the next one between the two reads of a pass.
+    h.paper.close(ID(1), h.clock.now + 500, 101);
+    h.clock.advance(1000);
+    h.paperLong(ID(2), { entryT: h.clock.now });
+    const realGet = h.paper.getPosition.bind(h.paper);
+    let first = true;
+    h.paper.getPosition = async (id) => {
+      const row = await realGet(id);
+      if (first && id === ID(1) && row) {
+        first = false;
+        return { ...row, status: 'open', exitT: null, exitPrice: null, exitReason: null };
+      }
+      return row;
+    };
+    await h.tick();
+    expect(h.store.trade('demo', ID(1)).phase).toBe('protected');
+    expect(h.store.trades.has(`demo|${ID(2)}`)).toBe(false);
+    // The following passes close the old trade and then enter the new one.
+    for (let i = 0; i < 6 && !h.store.trades.has(`demo|${ID(2)}`); i++) {
+      await h.tick(1000);
+    }
+    expect(h.store.trade('demo', ID(1)).phase).toBe('closed');
+    expect(h.store.trade('demo', ID(2)).phase).toBe('protected');
+    expect(entryOrders(h)).toHaveLength(2);
+  });
+
+  it('34. a quote that cannot be read is no fault of the candidate: no row, no step failure logged', async () => {
+    const h = createHarness();
+    h.paperLong(ID(1), { entryT: h.clock.now });
+    h.venue.failNext('bookTicker', new FakeVenueError('x', 'unknown'));
+    await h.tick();
+    expect(h.store.trades.size).toBe(0);
+    expect(h.logs.some((l) => l.event === 'live_step_failed')).toBe(false);
+  });
+
+  it('35. a halt set by a step of this pass stops the entries of the same pass', async () => {
+    const h = createHarness();
+    await protectedLong(h, ID(1));
+    h.venue.liquidate('BNBUSDT', 96.9);
+    h.clock.advance(1000);
+    h.paperLong(ID(2), { symbol: 'ETHUSDT', entryPrice: 3000, exitPlan: { timeStopAt: null, stopPrice: 2940 }, entryT: h.clock.now });
+    await h.tick();
+    expect(h.store.halted).toBe('liquidated');
+    expect(h.store.trade('demo', ID(2))).toMatchObject({ phase: 'ended', endReason: 'halted' });
+    expect(entryOrders(h)).toHaveLength(1);
+    expect(h.venue.positionOf('ETHUSDT')).toBe(0);
+  });
+
+  it('36. the daily cap counts the entries of this pass too', async () => {
+    const h = createHarness();
+    h.deps.live = { ...h.deps.live, maxEntriesPerDay: 1 };
+    h.paperLong(ID(1), { entryT: h.clock.now });
+    h.paperLong(ID(2), { symbol: 'ETHUSDT', entryPrice: 3000, exitPlan: { timeStopAt: null, stopPrice: 2940 }, entryT: h.clock.now + 1 });
+    await h.tick(2);
+    expect(h.store.trade('demo', ID(1)).phase).toBe('protected');
+    expect(h.store.trade('demo', ID(2))).toMatchObject({ phase: 'ended', endReason: 'over_daily_cap' });
+    expect(entryOrders(h)).toHaveLength(1);
+  });
+
+  it('37. a closed trade whose result is not due yet is not counted and is no failure', async () => {
+    const h = createHarness();
+    h.plannedTrade({ tradeId: ID(1), phase: 'closed', active: false, closeSeq: 1, flatAt: h.clock.now, entry: { qty: 2.8, avgPrice: 100, t: h.clock.now - 5000 }, result: null });
+    h.store.closeSeqCounter = 1;
+    const report = await h.tick(1000);
+    expect(report.results).toBe(0);
+    expect(h.audits.filter((a) => a.kind === 'live_result')).toHaveLength(0);
+    expect(h.logs.some((l) => l.event === 'live_step_failed')).toBe(false);
+  });
+
+  it('38. a follower that is halted already is not halted again by the reconcile, pass after pass', async () => {
+    const h = createHarness();
+    h.store.state.halted = true;
+    h.store.state.haltReason = 'operator';
+    h.venue.seedPosition('ETHUSDT', 0.05, 3000);
+    await h.tick();
+    await h.tick(6000);
+    await h.tick(6000);
+    expect(h.store.calls.haltLive ?? 0).toBe(0);
+    expect(h.audits.filter((a) => a.kind === 'live_halt')).toHaveLength(0);
+  });
+
+  it('39. two findings that are both old enough halt once, for the first of them', async () => {
+    const h = createHarness();
+    h.venue.setQuote('ADAUSDT', 0.4999, 0.5);
+    h.venue.seedPosition('ETHUSDT', 0.05, 3000);
+    h.venue.seedPosition('ADAUSDT', 10, 0.5);
+    await h.tick();
+    const report = await h.tick(5000);
+    expect(report.findings.length).toBe(2);
+    expect(h.store.calls.haltLive).toBe(1);
+    expect(h.audits.filter((a) => a.kind === 'live_halt')).toHaveLength(1);
+    expect(h.store.halted).toBe('position_mismatch');
+  });
+
+  it('40. each kind of finding halts with its own reason', async () => {
+    const run = async (prepare: (h: Harness) => Promise<void> | void): Promise<Harness> => {
+      const h = createHarness();
+      await protectedLong(h, ID(1));
+      await prepare(h);
+      await h.tick(1000);
+      expect(h.store.halted).toBeNull();
+      await h.tick(5000);
+      return h;
+    };
+    // The position reads short for a long trade.
+    const wrongSide = await run((h) => h.venue.seedPosition('BNBUSDT', -2.8, 100, 28));
+    expect(wrongSide.store.halted).toBe('position_mismatch');
+    expect(wrongSide.audits.find((a) => a.kind === 'live_halt')?.detail).toMatchObject({ kind: 'wrong_side', set: true });
+    // The position is larger than the entry.
+    const tooLarge = await run((h) => h.venue.seedPosition('BNBUSDT', 5.6, 100, 28));
+    expect(tooLarge.store.halted).toBe('position_mismatch');
+    expect(tooLarge.audits.find((a) => a.kind === 'live_halt')?.detail).toMatchObject({ kind: 'qty_above_entry' });
+    // A stop on a coin without a trade.
+    const strayStop = await run((h) => h.venue.seedAlgo({ symbol: 'ETHUSDT', clientAlgoId: 'x' }));
+    expect(strayStop.store.halted).toBe('open_order_on_venue');
+    expect(strayStop.audits.find((a) => a.kind === 'live_halt')?.detail).toMatchObject({ kind: 'unexpected_algo' });
+    // The stop on the venue is not at the price the trade row holds.
+    const moved = await run((h) => {
+      const row = h.store.trade('demo', ID(1));
+      h.store.putTrade({ ...row, stop: { ...row.stop!, triggerPrice: 97 } });
+    });
+    expect(moved.store.halted).toBe('open_order_on_venue');
+    expect(moved.audits.find((a) => a.kind === 'live_halt')?.detail).toMatchObject({ kind: 'stop_mismatch' });
+  });
+
+  it('41. a held trade whose step keeps failing while its position is gone halts as position_mismatch through the reconcile', async () => {
+    const h = createHarness();
+    await protectedLong(h, ID(1));
+    await h.venue.marketOrder({ symbol: 'BNBUSDT', side: 'SELL', quantity: 10, reduceOnly: true, clientOrderId: 'someone-else' });
+    const realGet = h.store.getLiveOrder.bind(h.store);
+    h.store.getLiveOrder = async (venue, clientId) => {
+      if (clientId.startsWith('ls')) throw new Error('store down for this row');
+      return realGet(venue, clientId);
+    };
+    await h.tick(1000);
+    expect(h.logs.some((l) => l.event === 'live_step_failed')).toBe(true);
+    expect(h.store.halted).toBeNull();
+    await h.tick(5000);
+    expect(h.store.halted).toBe('position_mismatch');
+    expect(h.audits.find((a) => a.kind === 'live_halt')?.detail).toMatchObject({ kind: 'missing_position' });
+  });
+
+  it('42. naked: a coin with its reduce-only stop is not listed, and an order that is not such a stop does not count as one', async () => {
+    const h = createHarness();
+    await protectedLong(h, ID(1));
+    const quiet = await h.tick(1000);
+    expect(quiet.naked).toEqual([]);
+    expect(h.store.state.nakedSymbols).toEqual([]);
+
+    const o = createHarness();
+    o.venue.seedPosition('ETHUSDT', 0.05, 3000);
+    o.venue.seedAlgo({ symbol: 'ETHUSDT', clientAlgoId: 'tp', type: 'TAKE_PROFIT_MARKET' });
+    expect((await o.tick()).naked).toEqual(['ETHUSDT']);
+    const p = createHarness();
+    p.venue.seedPosition('ETHUSDT', 0.05, 3000);
+    p.venue.seedAlgo({ symbol: 'ETHUSDT', clientAlgoId: 'open', reduceOnly: false });
+    expect((await p.tick()).naked).toEqual(['ETHUSDT']);
+    const q = createHarness();
+    q.venue.seedPosition('ETHUSDT', 0.05, 3000);
+    q.venue.seedAlgo({ symbol: 'ETHUSDT', clientAlgoId: 'stop' });
+    expect((await q.tick()).naked).toEqual([]);
+  });
+
+  it('43. when the paper trader cannot be read for new entries, the stop of a trade that just opened still goes out', async () => {
+    const h = createHarness();
+    const id = ID(1);
+    const row = h.plannedTrade({ tradeId: id, phase: 'entering', paper: { entryPrice: 100, entryT: h.clock.now, qty: 1, stopPrice: 98, signalBarT: null, reason: null } });
+    h.paperLong(id, { entryT: h.clock.now });
+    const entry = newOrderRow({ trade: row, kind: 'entry', clientId: `le-${id.replace(/-/g, '')}`, side: 'buy', qty: row.plan!.qty, triggerPrice: null, now: h.clock.now });
+    h.store.putOrder(entry);
+    h.paper.listPositionsEnteredSince = async () => {
+      throw new Error('paper store down');
+    };
+    await h.tick();
+    expect(h.store.trade('demo', id).phase).toBe('protected');
+    expect(h.venue.callCount('stopMarketOrder')).toBe(1);
+    expect(h.logs.some((l) => l.event === 'live_entries_unreadable')).toBe(true);
   });
 });
