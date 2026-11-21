@@ -57,7 +57,11 @@ traderLiveTradeSchema.index(
   { venue: 1, 'recovery.fromTradeId': 1 },
   { unique: true, partialFilterExpression: { 'recovery.fromTradeId': { $type: 'string' } } }
 );
-traderLiveTradeSchema.index({ venue: 1, closeSeq: -1 });
+// One number per finished trade of a venue: the recovery rule orders trades by it.
+traderLiveTradeSchema.index(
+  { venue: 1, closeSeq: 1 },
+  { unique: true, partialFilterExpression: { closeSeq: { $type: 'number' } } }
+);
 traderLiveTradeSchema.index({ venue: 1, createdAt: -1 });
 
 export const TraderLiveTrade =

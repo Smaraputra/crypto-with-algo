@@ -12,6 +12,7 @@ import {
   listOpenLiveOrders,
   recordLiveOrderResult,
   takeLiveOrder,
+  assertLiveOrderIndexes,
   type LiveOrderResultPatch,
 } from './order-store';
 import type { LiveOrderRecord } from './types';
@@ -619,5 +620,59 @@ describe('trader live order store db integration', () => {
     const onlyDemo = order({ venue: 'demo' });
     expect(await insertLiveOrder(onlyDemo)).toBe(true);
     expect(await getLiveOrder('live', onlyDemo.clientId)).toBeNull();
+  });
+
+  // ---- Review of 2026-11-21 (Opus). ----
+
+  it('15. review: the index check, and what happens without the index (two rows, two claims of one client id)', async () => {
+    await expect(assertLiveOrderIndexes()).resolves.toBeUndefined();
+    await TraderLiveOrder.collection.dropIndex('venue_1_clientId_1');
+    await expect(assertLiveOrderIndexes()).rejects.toThrow(/has no unique index/);
+    // Without it the outbox no longer prevents a double send: this is what the check is for.
+    const row = order();
+    expect(await insertLiveOrder(row)).toBe(true);
+    expect(await insertLiveOrder({ ...row })).toBe(true);
+    const first = await claimLiveSend({ venue: row.venue, clientId: row.clientId, owner: 'follower-1', now: 1_000, claimStaleMs: 5_000 });
+    const second = await claimLiveSend({ venue: row.venue, clientId: row.clientId, owner: 'follower-1', now: 1_000, claimStaleMs: 5_000 });
+    expect(first).not.toBeNull();
+    expect(second).not.toBeNull();
+    await TraderLiveOrder.deleteMany({});
+    await ensureLiveOrderIndexes();
+    await expect(assertLiveOrderIndexes()).resolves.toBeUndefined();
+  });
+
+  it('16. review: a row that was never sent can be given up, and can be given no other outcome', async () => {
+    const row = order();
+    expect(await insertLiveOrder(row)).toBe(true);
+    const base = { venue: row.venue, clientId: row.clientId, owner: 'follower-1' };
+    expect(await takeLiveOrder({ ...base, now: 1_000, claimStaleMs: 5_000 })).not.toBeNull();
+    for (const patch of [
+      { status: 'filled', executedQty: 1, avgPrice: 100 },
+      { status: 'partial', executedQty: 1, avgPrice: 100 },
+      { status: 'working', venueOrderId: 5 },
+      { status: 'unknown' },
+      { status: 'cancelled' },
+      { venueOrderId: 5 },
+    ] as LiveOrderResultPatch[]) {
+      expect(await recordLiveOrderResult({ ...base, now: 1_100, patch })).toBe(false);
+    }
+    const untouched = await getLiveOrder(row.venue, row.clientId);
+    expect(untouched).toMatchObject({ status: 'pending', sentAt: null, attempts: 0, venueOrderId: null });
+    // Given up: the one outcome an unsent row can have.
+    expect(await recordLiveOrderResult({ ...base, now: 1_200, patch: { status: 'rejected', reason: 'abandoned' } })).toBe(true);
+    expect(await getLiveOrder(row.venue, row.clientId)).toMatchObject({ status: 'rejected', reason: 'abandoned', sentAt: null });
+  });
+
+  it('17. review: every write of the owner renews its claim, so a stop that rests for hours stays its own', async () => {
+    const tradeId = crypto.randomUUID();
+    const stop = order({ kind: 'stop', side: 'sell', reduceOnly: true, triggerPrice: 98, tradeId, clientId: `ls0-${tradeId.replace(/-/g, '')}` });
+    expect(await insertLiveOrder(stop)).toBe(true);
+    const base = { venue: stop.venue, clientId: stop.clientId };
+    expect(await claimLiveSend({ ...base, owner: 'follower-a', now: 1_000, claimStaleMs: 5_000 })).not.toBeNull();
+    expect(await recordLiveOrderResult({ ...base, owner: 'follower-a', now: 5_500, patch: { status: 'working', venueOrderId: 1000000296245676 } })).toBe(true);
+    expect((await getLiveOrder(stop.venue, stop.clientId))?.claimedAt).toBe(5_500);
+    // At 7_000 the first claim (1_000) would be stale. The renewed one (5_500) is not: B cannot take the row.
+    expect(await takeLiveOrder({ ...base, owner: 'follower-b', now: 7_000, claimStaleMs: 5_000 })).toBeNull();
+    expect(await recordLiveOrderResult({ ...base, owner: 'follower-a', now: 7_100, patch: { status: 'filled', executedQty: 2.8, avgPrice: 97.9, triggeredOrderId: 3547379184 } })).toBe(true);
   });
 });

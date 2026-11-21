@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import mongoose from 'mongoose';
 import { MongoMemoryServer } from 'mongodb-memory-server';
 import { TraderLiveStateModel } from '@/lib/models/trader-live-state';
@@ -14,6 +14,7 @@ import {
   requestLiveFlatten,
   setLiveNaked,
   unhaltLive,
+  assertLiveStateIndexes,
 } from './state-store';
 import {
   defaultLiveState,
@@ -344,5 +345,40 @@ describe('trader live state store db integration', () => {
       expect(await markLiveFlattenHandled({ venue: 'demo', requestedAt: 300, result, now: 400 })).toBe(true);
       expect((await getLiveState('demo')).flattenResult).toBe(result);
     }
+  });
+
+  it('24. review: the index check of the state row', async () => {
+    await expect(assertLiveStateIndexes()).resolves.toBeUndefined();
+    await liveHeartbeat({ venue: 'demo', instanceId: 'instance-a1', now: 100, enabled: true, clockOffsetMs: 0 });
+    await TraderLiveStateModel.collection.dropIndex('key_1');
+    await expect(assertLiveStateIndexes()).rejects.toThrow(/has no unique index/);
+    await ensureLiveStateIndexes();
+    await expect(assertLiveStateIndexes()).resolves.toBeUndefined();
+  });
+
+  it('25. review: an unhalt clears the halt it read and no other', async () => {
+    expect(await haltLive({ venue: 'demo', reason: 'operator', now: 100 })).toBe(true);
+    // Between the read and the write of the unhalt a new, more serious halt is set (as the follower
+    // would after the operator halt was cleared by another call).
+    const original = TraderLiveStateModel.updateMany.bind(TraderLiveStateModel) as (...a: unknown[]) => unknown;
+    const spy = vi.spyOn(TraderLiveStateModel, 'updateMany').mockImplementationOnce((async (...args: unknown[]) => {
+      await TraderLiveStateModel.collection.updateOne(
+        { key: 'live:demo' },
+        { $set: { halted: true, haltReason: 'liquidated', haltedAt: 150 } }
+      );
+      return original(...args);
+    }) as never);
+    try {
+      const raced = await unhaltLive({ venue: 'demo', caller: 'owner', now: 200 });
+      expect(spy).toHaveBeenCalledTimes(1);
+      // The halt the caller never saw stands, and the caller is not recorded as having cleared it.
+      expect(raced).toMatchObject({ halted: true, haltReason: 'liquidated', haltedAt: 150 });
+      expect(raced.changedBy).not.toBe('owner');
+    } finally {
+      spy.mockRestore();
+    }
+    // A second unhalt reads the new halt and clears that one.
+    const after = await unhaltLive({ venue: 'demo', caller: 'owner', now: 300 });
+    expect(after).toMatchObject({ halted: false, haltReason: null, haltedAt: null, changedBy: 'owner', changedAt: 300 });
   });
 });

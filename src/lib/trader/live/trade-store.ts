@@ -1,5 +1,6 @@
 import { TraderLiveTrade } from '@/lib/models/trader-live-trade';
 import { assertSymbol } from '@/lib/trader/store';
+import { assertUniqueIndexes, type RequiredIndex } from './index-check';
 import {
   LIVE_ACTIVE_PHASES,
   LIVE_CLOSE_CAUSES,
@@ -136,6 +137,38 @@ export async function ensureLiveTradeIndexes(): Promise<void> {
   await TraderLiveTrade.createIndexes();
 }
 
+/** The unique indexes the rules of this store rest on. */
+export const LIVE_TRADE_REQUIRED_INDEXES: readonly RequiredIndex[] = [
+  { key: { venue: 1, tradeId: 1 } },
+  { key: { venue: 1, symbol: 1 }, partial: { active: true } },
+  { key: { venue: 1, 'recovery.fromTradeId': 1 }, partial: { 'recovery.fromTradeId': { $type: 'string' } } },
+  { key: { venue: 1, closeSeq: 1 }, partial: { closeSeq: { $type: 'number' } } },
+];
+
+/**
+ * Throws unless the collection really has every unique index of LIVE_TRADE_REQUIRED_INDEXES.
+ * The follower calls it after ensureLiveTradeIndexes and does not run without it: without those
+ * indexes two active trades on one coin can both be inserted.
+ */
+export async function assertLiveTradeIndexes(): Promise<void> {
+  await assertUniqueIndexes(TraderLiveTrade, LIVE_TRADE_REQUIRED_INDEXES);
+}
+
+/**
+ * The moves a trade may make. A finished trade (closed or ended) never moves again. A trade ends
+ * as "never opened" only before it held anything. `protected` goes back to `open` when its stop
+ * was lost, so that the next stop is placed.
+ */
+export const LIVE_PHASE_MOVES: Readonly<Record<LivePhase, readonly LivePhase[]>> = {
+  planned: ['entering', 'ended'],
+  entering: ['open', 'ended'],
+  open: ['protected', 'closing'],
+  protected: ['open', 'closing'],
+  closing: ['closed'],
+  closed: [],
+  ended: [],
+};
+
 /** Why an insert did not happen. */
 export type LiveTradeInsert = 'inserted' | 'exists' | 'coin_taken' | 'recovery_taken';
 
@@ -146,6 +179,11 @@ export async function insertLiveTrade(rec: LiveTradeRecord): Promise<LiveTradeIn
 
   if (!rec?.phase || !(LIVE_PHASES as readonly string[]).includes(rec.phase)) {
     throw new RangeError(`phase must be one of ${LIVE_PHASES.join(', ')}`);
+  }
+
+  // A row is born planned (it claims its coin) or ended (a skipped entry, kept for the record).
+  if (rec.phase !== 'planned' && rec.phase !== 'ended') {
+    throw new RangeError('a trade row is inserted as planned or ended');
   }
 
   if (rec.active !== LIVE_ACTIVE_PHASES.includes(rec.phase)) {
@@ -178,6 +216,10 @@ export async function insertLiveTrade(rec: LiveTradeRecord): Promise<LiveTradeIn
     if (typeof rec.recovery !== 'object' || Array.isArray(rec.recovery)) {
       throw new RangeError('recovery must be an object or null');
     }
+    // A row that never trades must not use up the loss it would have won back.
+    if (rec.phase === 'ended') {
+      throw new RangeError('an ended row carries no recovery');
+    }
     assertTradeId('recovery.fromTradeId', rec.recovery.fromTradeId);
     if (typeof rec.recovery.loss !== 'number' || !Number.isFinite(rec.recovery.loss) || rec.recovery.loss <= 0) {
       throw new RangeError('recovery.loss must be a finite number above 0');
@@ -192,6 +234,9 @@ export async function insertLiveTrade(rec: LiveTradeRecord): Promise<LiveTradeIn
     return 'inserted';
   } catch (err) {
     if (isDuplicateKeyError(err)) {
+      // MongoDB names the FIRST index an insert breaks, so one reason is reported even when the row
+      // collides on its coin and on its recovery loss together. Every reason means "not inserted",
+      // and the second collision shows when the caller tries again.
       const keyPattern = (err as { keyPattern?: Record<string, unknown> }).keyPattern;
       if (keyPattern) {
         if ('tradeId' in keyPattern) {
@@ -370,6 +415,10 @@ export async function transitionLiveTrade(q: {
     if (!(LIVE_PHASES as readonly string[]).includes(f)) {
       throw new RangeError(`from contains an invalid phase: ${String(f)}`);
     }
+    // A finished trade never changes again through a transition (its result is written apart).
+    if (f === 'closed' || f === 'ended') {
+      throw new RangeError(`a ${f} trade does not change`);
+    }
   }
 
   if (!q?.patch || typeof q.patch !== 'object' || Array.isArray(q.patch)) {
@@ -391,6 +440,15 @@ export async function transitionLiveTrade(q: {
     if (!(LIVE_PHASES as readonly string[]).includes(p.phase)) {
       throw new RangeError(`phase must be one of ${LIVE_PHASES.join(', ')}`);
     }
+    for (const f of q.from) {
+      if (f !== p.phase && !LIVE_PHASE_MOVES[f as LivePhase].includes(p.phase)) {
+        throw new RangeError(`a trade does not move from ${f} to ${p.phase}`);
+      }
+    }
+  }
+  // The number and the flat time of a finished trade are written in the move into closed and at no other time.
+  if (p.phase !== 'closed' && (p.flatAt !== undefined || p.closeSeq !== undefined)) {
+    throw new RangeError('flatAt and closeSeq are written only in the move into closed');
   }
 
   if (p.phase === 'ended') {
@@ -454,8 +512,12 @@ export async function transitionLiveTrade(q: {
     if (typeof p.entry !== 'object' || Array.isArray(p.entry)) {
       throw new RangeError('entry must be an object or null');
     }
-    assertFiniteNumber('entry.qty', p.entry.qty);
-    assertFiniteNumber('entry.avgPrice', p.entry.avgPrice);
+    if (!(assertFiniteNumber('entry.qty', p.entry.qty) > 0)) {
+      throw new RangeError('entry.qty must be above 0');
+    }
+    if (!(assertFiniteNumber('entry.avgPrice', p.entry.avgPrice) > 0)) {
+      throw new RangeError('entry.avgPrice must be above 0');
+    }
     assertFiniteNumber('entry.t', p.entry.t);
   }
 
@@ -467,7 +529,9 @@ export async function transitionLiveTrade(q: {
       throw new RangeError('stop.clientAlgoId must be a non-empty string');
     }
     if (p.stop.algoId !== null && p.stop.algoId !== undefined) {
-      assertFiniteNumber('stop.algoId', p.stop.algoId);
+      if (!Number.isSafeInteger(p.stop.algoId) || p.stop.algoId <= 0) {
+        throw new RangeError('stop.algoId must be a whole number above 0 or null');
+      }
     }
     assertFiniteNumber('stop.triggerPrice', p.stop.triggerPrice);
     assertFiniteNumber('stop.qty', p.stop.qty);
@@ -487,15 +551,20 @@ export async function transitionLiveTrade(q: {
     updateSet.active = LIVE_ACTIVE_PHASES.includes(p.phase);
   }
 
-  const doc = await TraderLiveTrade.findOneAndUpdate(
-    {
-      venue: q.venue,
-      tradeId: q.tradeId,
-      phase: { $in: q.from },
-    },
-    { $set: updateSet },
-    { returnDocument: 'after' }
-  ).lean();
+  const filter: Record<string, unknown> = {
+    venue: q.venue,
+    tradeId: q.tradeId,
+    phase: { $in: q.from },
+  };
+  if (p.phase === 'ended') {
+    // "Never opened" is true only for a trade without a fill: a trade that holds a position can
+    // never be ended, which would free its coin for a second trade.
+    filter.entry = null;
+    // A trade that never traded gives the loss it meant to win back free again.
+    updateSet.recovery = null;
+  }
+
+  const doc = await TraderLiveTrade.findOneAndUpdate(filter, { $set: updateSet }, { returnDocument: 'after' }).lean();
 
   return doc ? mapLiveTrade(doc as unknown as LiveTradeRecord) : null;
 }
@@ -531,6 +600,21 @@ export async function writeLiveTradeResult(q: {
   if (typeof r.fundingMissing !== 'boolean') {
     throw new RangeError('result.fundingMissing must be a boolean');
   }
+  // The net must be what its parts add up to: a result is never stored with a net of its own.
+  if (!(Math.abs(r.net - (r.pnl - r.commission + r.funding)) <= 1e-9)) {
+    throw new RangeError('result.net must equal pnl - commission + funding');
+  }
+  // Only the fields of a result are stored, whatever else the object carries.
+  const stored: LiveTradeResult = {
+    pnl: r.pnl,
+    commission: r.commission,
+    funding: r.funding,
+    net: r.net,
+    fills: r.fills,
+    unmatchedFills: r.unmatchedFills,
+    fundingMissing: r.fundingMissing,
+    readAt: r.readAt,
+  };
 
   const res = await TraderLiveTrade.updateOne(
     {
@@ -541,7 +625,7 @@ export async function writeLiveTradeResult(q: {
     },
     {
       $set: {
-        result: r,
+        result: stored,
         updatedAt: q.now,
       },
     }

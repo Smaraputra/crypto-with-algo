@@ -1,4 +1,5 @@
 import { TraderLiveStateModel } from '@/lib/models/trader-live-state';
+import { assertUniqueIndexes, type RequiredIndex } from './index-check';
 import { assertSymbol } from '@/lib/trader/store';
 import {
   LIVE_FINDING_KINDS,
@@ -91,6 +92,14 @@ function mapLiveState(doc: Partial<LiveState>, venue: LiveVenue): LiveState {
     flattenHandledAt: doc.flattenHandledAt ?? null,
     flattenResult: doc.flattenResult ?? null,
   };
+}
+
+/** The unique index that keeps one state row per venue. */
+export const LIVE_STATE_REQUIRED_INDEXES: readonly RequiredIndex[] = [{ key: { key: 1 } }];
+
+/** Throws unless the collection really has the unique index on key. Without it two state rows can exist, and the counter of finished trades can hand out a number twice. */
+export async function assertLiveStateIndexes(): Promise<void> {
+  await assertUniqueIndexes(TraderLiveStateModel, LIVE_STATE_REQUIRED_INDEXES);
 }
 
 export async function ensureLiveStateIndexes(): Promise<void> {
@@ -211,8 +220,9 @@ export async function unhaltLive(q: {
   if (!before.halted) return before;
 
   const key = liveStateKey(q.venue);
+  // Only the halt that was read is cleared: one set a moment later, for another reason, stays.
   await TraderLiveStateModel.updateMany(
-    { key },
+    { key, halted: true, haltedAt: before.haltedAt, haltReason: before.haltReason },
     {
       $set: {
         halted: false,

@@ -1,5 +1,6 @@
 import { TraderLiveOrder } from '@/lib/models/trader-live-order';
 import { assertSymbol } from '@/lib/trader/store';
+import { assertUniqueIndexes, type RequiredIndex } from './index-check';
 import {
   LIVE_ORDER_STATUSES,
   LIVE_VENUES,
@@ -95,6 +96,17 @@ function mapLiveOrder(doc: LiveOrderRecord): LiveOrderRecord {
 
 export async function ensureLiveOrderIndexes(): Promise<void> {
   await TraderLiveOrder.createIndexes();
+}
+
+/** The unique index the at-most-once rule rests on: one row per venue and client id. */
+export const LIVE_ORDER_REQUIRED_INDEXES: readonly RequiredIndex[] = [{ key: { venue: 1, clientId: 1 } }];
+
+/**
+ * Throws unless the collection really has the unique index on venue and client id. Without it two
+ * rows can exist for one client id, and each can be claimed: two sends of one order.
+ */
+export async function assertLiveOrderIndexes(): Promise<void> {
+  await assertUniqueIndexes(TraderLiveOrder, LIVE_ORDER_REQUIRED_INDEXES);
 }
 
 /** Inserts a row. False when a row with that venue and client id exists already. */
@@ -402,20 +414,26 @@ export async function recordLiveOrderResult(q: {
     }
   }
 
-  const res = await TraderLiveOrder.updateOne(
-    {
-      venue: q.venue,
-      clientId: q.clientId,
-      status: { $in: LIVE_ORDER_OPEN_STATUSES },
-      claimedBy: q.owner,
+  const filter: Record<string, unknown> = {
+    venue: q.venue,
+    clientId: q.clientId,
+    status: { $in: LIVE_ORDER_OPEN_STATUSES },
+    claimedBy: q.owner,
+  };
+  // A row that was never sent holds nothing on the venue. The only outcome it can be given is
+  // "rejected" (it was given up). Anything else, a fill above all, needs a send.
+  if (p.status !== 'rejected') {
+    filter.sentAt = { $ne: null };
+  }
+
+  const res = await TraderLiveOrder.updateOne(filter, {
+    $set: {
+      ...p,
+      // Every write of the owner renews its claim, so a stop that rests for hours stays its own.
+      claimedAt: q.now,
+      updatedAt: q.now,
     },
-    {
-      $set: {
-        ...p,
-        updatedAt: q.now,
-      },
-    }
-  );
+  });
 
   return res.matchedCount === 1;
 }
