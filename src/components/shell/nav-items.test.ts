@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   isNavActive,
   PRIMARY_NAV_ITEMS,
+  PHONE_NAV_ITEMS,
   MORE_SHEET_ITEMS,
   TRADER_NAV_ITEM,
   ADMIN_NAV_ITEMS,
@@ -16,38 +17,28 @@ function navItem(label: string) {
 
 describe('nav-items and isNavActive', () => {
   const marketItem = navItem('Market');
-  const signalsItem = navItem('Signals');
-  const labItem = navItem('Lab');
+  const researchItem = navItem('Research');
   const portfolioItem = navItem('Portfolio');
   const journalItem = navItem('Journal');
   const alertsItem = navItem('Alerts');
   const toolsItem = { label: 'Tools', href: '/cost-check' };
 
-  it('Market is active on /dashboard and /focus', () => {
-    expect(isNavActive('/dashboard', marketItem)).toBe(true);
-    expect(isNavActive('/focus', marketItem)).toBe(true);
-    expect(isNavActive('/focus?symbol=BTCUSDT', marketItem)).toBe(true);
-    expect(isNavActive('/signals', marketItem)).toBe(false);
-
-    expect(isNavActive('/lab', marketItem)).toBe(false);
+  it('Market is active on /market and /market/ETHUSDT, and not on /research', () => {
+    expect(isNavActive('/market', marketItem)).toBe(true);
+    expect(isNavActive('/market/ETHUSDT', marketItem)).toBe(true);
+    expect(isNavActive('/research', marketItem)).toBe(false);
     expect(isNavActive('/portfolio', marketItem)).toBe(false);
   });
 
-  it('Signals is active on /signals', () => {
-    expect(isNavActive('/signals', signalsItem)).toBe(true);
-    expect(isNavActive('/signals/score', signalsItem)).toBe(true);
-    expect(isNavActive('/signals?status=rejected', signalsItem)).toBe(true);
+  it('Research is active on /research, /research/score, /research/record, /research/rv-v1-revalidation and /research?status=rejected, and not on /market', () => {
+    expect(isNavActive('/research', researchItem)).toBe(true);
+    expect(isNavActive('/research/score', researchItem)).toBe(true);
+    expect(isNavActive('/research/record', researchItem)).toBe(true);
+    expect(isNavActive('/research/rv-v1-revalidation', researchItem)).toBe(true);
+    expect(isNavActive('/research?status=rejected', researchItem)).toBe(true);
 
-    expect(isNavActive('/dashboard', signalsItem)).toBe(false);
-    expect(isNavActive('/lab', signalsItem)).toBe(false);
-  });
-
-  it('Lab is active on /lab', () => {
-    expect(isNavActive('/lab', labItem)).toBe(true);
-    expect(isNavActive('/lab/candidate-1', labItem)).toBe(true);
-
-    expect(isNavActive('/dashboard', labItem)).toBe(false);
-    expect(isNavActive('/portfolio', labItem)).toBe(false);
+    expect(isNavActive('/market', researchItem)).toBe(false);
+    expect(isNavActive('/portfolio', researchItem)).toBe(false);
   });
 
   it('Portfolio is active on /portfolio and /analytics', () => {
@@ -55,22 +46,22 @@ describe('nav-items and isNavActive', () => {
     expect(isNavActive('/analytics', portfolioItem)).toBe(true);
 
     expect(isNavActive('/journal', portfolioItem)).toBe(false);
-    expect(isNavActive('/lab', portfolioItem)).toBe(false);
+    expect(isNavActive('/research', portfolioItem)).toBe(false);
   });
 
-  it('Journal is active on /journal, /research and /notes', () => {
+  it('Journal is active on /journal and /journal/notes, and not on /research', () => {
     expect(isNavActive('/journal', journalItem)).toBe(true);
-    expect(isNavActive('/research', journalItem)).toBe(true);
-    expect(isNavActive('/notes', journalItem)).toBe(true);
+    expect(isNavActive('/journal/notes', journalItem)).toBe(true);
 
-    expect(isNavActive('/dashboard', journalItem)).toBe(false);
+    expect(isNavActive('/market', journalItem)).toBe(false);
+    expect(isNavActive('/research', journalItem)).toBe(false);
     expect(isNavActive('/alerts', journalItem)).toBe(false);
   });
 
   it('Alerts is active on /alerts', () => {
     expect(isNavActive('/alerts', alertsItem)).toBe(true);
 
-    expect(isNavActive('/dashboard', alertsItem)).toBe(false);
+    expect(isNavActive('/market', alertsItem)).toBe(false);
     expect(isNavActive('/cost-check', alertsItem)).toBe(false);
   });
 
@@ -80,27 +71,40 @@ describe('nav-items and isNavActive', () => {
     expect(isNavActive('/cost-check', 'Tools')).toBe(true);
     expect(isNavActive('/backtest', 'Tools')).toBe(true);
 
-    expect(isNavActive('/dashboard', toolsItem)).toBe(false);
+    expect(isNavActive('/market', toolsItem)).toBe(false);
     expect(isNavActive('/portfolio', toolsItem)).toBe(false);
   });
 
-  it('More sheet contains Notes pointing to /notes and no Analytics', () => {
-    const notes = MORE_SHEET_ITEMS.find((i) => i.label === 'Notes')!;
-    expect(notes.href).toBe('/notes');
+  it('The phone bar for a non-admin is Market, Research, Portfolio, Journal', () => {
+    expect(PHONE_NAV_ITEMS.map((i) => i.label)).toEqual([
+      'Market',
+      'Research',
+      'Portfolio',
+      'Journal',
+    ]);
+  });
 
+  it('The More sheet holds Alerts, Cost Check and Backtest, with no Notes and no Signals', () => {
+    expect(MORE_SHEET_ITEMS.map((i) => i.label)).toEqual([
+      'Alerts',
+      'Cost Check',
+      'Backtest',
+    ]);
+    expect(MORE_SHEET_ITEMS.find((i) => i.label === 'Notes')).toBeUndefined();
+    expect(MORE_SHEET_ITEMS.find((i) => i.label === 'Signals')).toBeUndefined();
     expect(MORE_SHEET_ITEMS.find((i) => i.label === 'Analytics')).toBeUndefined();
   });
 
   it('Trader is active on /trader and subpaths', () => {
     expect(isNavActive('/trader', TRADER_NAV_ITEM)).toBe(true);
     expect(isNavActive('/trader/books/t80d', TRADER_NAV_ITEM)).toBe(true);
-    expect(isNavActive('/dashboard', TRADER_NAV_ITEM)).toBe(false);
+    expect(isNavActive('/market', TRADER_NAV_ITEM)).toBe(false);
   });
 
-  it('ADMIN_PHONE_NAV_ITEMS has Market, Lab, Trader, Portfolio', () => {
+  it('ADMIN_PHONE_NAV_ITEMS has Market, Research, Trader, Portfolio', () => {
     expect(ADMIN_PHONE_NAV_ITEMS.map((i) => i.label)).toEqual([
       'Market',
-      'Lab',
+      'Research',
       'Trader',
       'Portfolio',
     ]);

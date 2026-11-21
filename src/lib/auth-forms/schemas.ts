@@ -42,15 +42,29 @@ export const resetSchema = z
     path: ['confirm'],
   });
 
+const CALLBACK_FALLBACK = '/market';
+/** A placeholder origin to resolve against: the callback must resolve to the same origin, whatever the real host. */
+const PROBE_ORIGIN = 'https://callback.invalid';
+
+/**
+ * A post-login destination that stays on this site, or the fallback. A browser strips tabs, line breaks and other
+ * control characters before it resolves a URL, so `/\t/evil.com` would become `//evil.com`, an external address:
+ * any control character or space is refused, and the result must resolve to the same origin.
+ */
 export function safeCallbackUrl(raw: string | null | undefined): string {
   if (
-    typeof raw === 'string' &&
-    raw.startsWith('/') &&
-    !raw.startsWith('//') &&
-    !raw.startsWith('/\\') &&
-    !raw.includes('\\')
+    typeof raw !== 'string' ||
+    !raw.startsWith('/') ||
+    raw.startsWith('//') ||
+    raw.includes('\\') ||
+    /[\u0000-\u0020\u007f]/.test(raw)
   ) {
-    return raw;
+    return CALLBACK_FALLBACK;
   }
-  return '/dashboard';
+  try {
+    if (new URL(raw, PROBE_ORIGIN).origin !== PROBE_ORIGIN) return CALLBACK_FALLBACK;
+  } catch {
+    return CALLBACK_FALLBACK;
+  }
+  return raw;
 }

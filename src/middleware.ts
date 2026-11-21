@@ -14,10 +14,10 @@ function getSessionToken(req: NextRequest): string | undefined {
 export function middleware(req: NextRequest) {
   const { pathname } = req.nextUrl;
 
-  // Redirect authenticated users away from login/register to dashboard
+  // Redirect authenticated users away from login/register to market
   if (authPages.includes(pathname)) {
     const token = getSessionToken(req);
-    if (token) return NextResponse.redirect(new URL('/dashboard', req.url));
+    if (token) return NextResponse.redirect(new URL('/market', req.url));
     return NextResponse.next();
   }
 

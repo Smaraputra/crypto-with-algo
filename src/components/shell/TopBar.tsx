@@ -19,7 +19,7 @@ export function TopBar() {
       <div className="mx-auto flex h-16 w-full max-w-[1240px] items-center justify-between px-4 sm:px-6">
         {/* Left */}
         <div className="flex min-w-0 items-center gap-4 xl:gap-6">
-          <BrandMark size="md" href="/dashboard" className="text-[22px]" />
+          <BrandMark size="md" href="/market" className="text-[22px]" />
           <nav className="flex items-center gap-1 whitespace-nowrap" aria-label="Desktop primary">
             {PRIMARY_NAV_ITEMS.map((item) => (
               <NavLink key={item.href} item={item} />

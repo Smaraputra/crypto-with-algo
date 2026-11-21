@@ -3,7 +3,7 @@ import { mockSymbols } from './helpers/live-data';
 
 test.describe('Alerts page (authenticated)', () => {
   test('navigates to alerts page via top bar', async ({ page }) => {
-    await page.goto('/dashboard');
+    await page.goto('/market');
     await expect(page.getByRole('heading', { name: 'Market' })).toBeVisible({ timeout: 15000 });
 
     const topBar = page.getByRole('navigation', { name: 'Desktop primary' });
@@ -118,7 +118,7 @@ test.describe('Alerts page (authenticated)', () => {
   });
 
   test('notification bell is visible in header', async ({ page }) => {
-    await page.goto('/dashboard');
+    await page.goto('/market');
 
     await expect(page.getByRole('button', { name: 'Alerts', exact: true })).toBeVisible({
       timeout: 10000,
@@ -126,7 +126,7 @@ test.describe('Alerts page (authenticated)', () => {
   });
 
   test('notification bell opens popover', async ({ page }) => {
-    await page.goto('/dashboard');
+    await page.goto('/market');
 
     await page.getByRole('button', { name: 'Alerts', exact: true }).click();
 

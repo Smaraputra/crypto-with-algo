@@ -16,14 +16,14 @@ test.describe('Trader area', () => {
   test.use({ storageState: 'e2e/.auth/user.json' });
 
   for (const path of PAGES) {
-    test(`${path} redirects a non-admin to the dashboard, or renders for the admin`, async ({ page }) => {
+    test(`${path} redirects a non-admin to market, or renders for the admin`, async ({ page }) => {
       await page.goto(path, { waitUntil: 'domcontentloaded' });
-      await page.waitForURL(/\/(trader|dashboard)/, { timeout: 30000 });
+      await page.waitForURL(/\/(trader|market)/, { timeout: 30000 });
 
       if (page.url().includes('/trader')) {
         await expect(page.getByRole('navigation', { name: 'Trader pages' })).toBeVisible();
       } else {
-        expect(page.url()).toContain('/dashboard');
+        expect(page.url()).toContain('/market');
         await expect(page.getByRole('navigation', { name: 'Trader pages' })).toHaveCount(0);
       }
     });

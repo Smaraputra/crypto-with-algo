@@ -374,7 +374,7 @@ describe('AlertList', () => {
 
       const btcLinks = screen.getAllByRole('link', { name: 'BTC' });
       expect(btcLinks.length).toBeGreaterThan(0);
-      expect(btcLinks[0]).toHaveAttribute('href', '/focus?symbol=BTCUSDT');
+      expect(btcLinks[0]).toHaveAttribute('href', '/market/BTCUSDT');
 
       expect(
         screen.getAllByText('BTC at or above $85,000').length

@@ -28,10 +28,10 @@ describe('MarketingNav', () => {
     expect(screen.getAllByRole('link', { name: 'Blog' })[0]).toHaveAttribute('href', '/blog');
     expect(screen.getAllByRole('link', { name: 'Log in' })[0]).toHaveAttribute('href', '/login');
     expect(screen.getAllByRole('link', { name: 'Create a free account' })[0]).toHaveAttribute('href', '/register');
-    expect(screen.queryByRole('link', { name: 'Open dashboard' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: 'Open the app' })).not.toBeInTheDocument();
   });
 
-  it('shows Open dashboard and hides Log in and Create account when authenticated', () => {
+  it('shows Open the app and hides Log in and Create account when authenticated', () => {
     vi.mocked(useSession).mockReturnValue({
       data: { user: { id: 'u1', name: 'Alice', tosAccepted: true, isAdmin: false }, expires: '1' },
       status: 'authenticated',
@@ -40,9 +40,9 @@ describe('MarketingNav', () => {
 
     render(<MarketingNav />);
 
-    const dashboardLink = screen.getByRole('link', { name: 'Open dashboard' });
+    const dashboardLink = screen.getByRole('link', { name: 'Open the app' });
     expect(dashboardLink).toBeInTheDocument();
-    expect(dashboardLink).toHaveAttribute('href', '/dashboard');
+    expect(dashboardLink).toHaveAttribute('href', '/market');
     expect(screen.queryByRole('link', { name: 'Log in' })).not.toBeInTheDocument();
     expect(screen.queryByRole('link', { name: 'Create a free account' })).not.toBeInTheDocument();
   });
@@ -62,7 +62,7 @@ describe('MarketingNav', () => {
     expect(group).toHaveClass('invisible');
     expect(group).toHaveAttribute('aria-hidden', 'true');
     expect(screen.queryByRole('link', { name: 'Log in' })).not.toBeInTheDocument();
-    expect(screen.queryByRole('link', { name: 'Open dashboard' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: 'Open the app' })).not.toBeInTheDocument();
   });
 
   it('opens and closes phone menu when unauthenticated', () => {
@@ -92,7 +92,7 @@ describe('MarketingNav', () => {
     expect(toggleButton).toHaveFocus();
   });
 
-  it('phone menu shows Open dashboard as the last item when authenticated', () => {
+  it('phone menu shows Open the app as the last item when authenticated', () => {
     vi.mocked(useSession).mockReturnValue({
       data: { user: { id: 'u1', name: 'Alice', tosAccepted: true, isAdmin: false }, expires: '1' },
       status: 'authenticated',
@@ -110,8 +110,8 @@ describe('MarketingNav', () => {
     expect(menuItems[1]).toHaveTextContent('How it works');
     expect(menuItems[2]).toHaveTextContent('Docs');
     expect(menuItems[3]).toHaveTextContent('Blog');
-    expect(menuItems[4]).toHaveTextContent('Open dashboard');
-    expect(menuItems[4]).toHaveAttribute('href', '/dashboard');
+    expect(menuItems[4]).toHaveTextContent('Open the app');
+    expect(menuItems[4]).toHaveAttribute('href', '/market');
     expect(screen.queryByRole('menuitem', { name: 'Log in' })).not.toBeInTheDocument();
     expect(screen.queryByRole('menuitem', { name: 'Create a free account' })).not.toBeInTheDocument();
   });

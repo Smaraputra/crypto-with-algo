@@ -5,6 +5,6 @@ export const metadata: Metadata = {
   title: 'Market | CryptoWithAlgo',
 };
 
-export default function DashboardPage() {
+export default function MarketPage() {
   return <MarketHome />;
 }

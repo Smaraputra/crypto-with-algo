@@ -10,7 +10,7 @@ export interface SessionCtaProps {
 }
 
 /**
- * The primary call to action on the public site: "Open dashboard" for a
+ * The primary call to action on the public site: "Open the app" for a
  * signed-in visitor, "Create a free account" otherwise. While the session is
  * still loading it keeps its space but stays invisible, so a signed-in visitor
  * never sees the sign-up button flash first.
@@ -22,12 +22,12 @@ export function SessionCta({ className }: SessionCtaProps) {
 
   return (
     <Link
-      href={signedIn ? '/dashboard' : '/register'}
+      href={signedIn ? '/market' : '/register'}
       aria-hidden={loading || undefined}
       tabIndex={loading ? -1 : undefined}
       className={cn(className, loading && 'invisible')}
     >
-      {signedIn ? 'Open dashboard' : 'Create a free account'}
+      {signedIn ? 'Open the app' : 'Create a free account'}
     </Link>
   );
 }

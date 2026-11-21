@@ -10,7 +10,7 @@ export const metadata: Metadata = {
 export default async function CalibrationPage() {
   const admin = await requireAdmin();
   if (!admin.ok) {
-    redirect('/dashboard');
+    redirect('/market');
   }
 
   return <CalibrationScreen />;

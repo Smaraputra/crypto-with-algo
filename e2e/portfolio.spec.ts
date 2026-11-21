@@ -3,7 +3,7 @@ import { mockSymbols } from './helpers/live-data';
 
 test.describe('Portfolio (authenticated)', () => {
   test('top bar portfolio link navigates to /portfolio and shows heading and View control', async ({ page }) => {
-    await page.goto('/dashboard');
+    await page.goto('/market');
     await expect(page.getByRole('heading', { name: 'Market', exact: true })).toBeVisible({ timeout: 15000 });
 
     const topBar = page.getByRole('navigation', { name: 'Desktop primary', exact: true });

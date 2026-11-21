@@ -14,11 +14,11 @@ describe('BrandMark', () => {
   });
 
   it('renders a link with aria-label="CryptoWithAlgo home" and min-h-[44px] when href is provided', () => {
-    render(<BrandMark href="/dashboard" />);
+    render(<BrandMark href="/market" />);
 
     const link = screen.getByRole('link', { name: 'CryptoWithAlgo home' });
     expect(link).toBeInTheDocument();
-    expect(link).toHaveAttribute('href', '/dashboard');
+    expect(link).toHaveAttribute('href', '/market');
     expect(link).toHaveClass('min-h-[44px]');
   });
 

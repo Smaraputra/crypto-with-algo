@@ -19,7 +19,7 @@ test.describe('Live data and chart controls (authenticated)', () => {
       klineFrame('BTCUSDT', '1h', 50000),
     ]);
 
-    await page.goto('/dashboard');
+    await page.goto('/market');
     await expect(page.getByRole('heading', { name: 'Market' })).toBeVisible({ timeout: 15000 });
 
     // StreamHealth renders null when status is 'live'
@@ -60,7 +60,7 @@ test.describe('Live data and chart controls (authenticated)', () => {
     await mockHistory(page);
     const streamUrls = await mockStream(page);
 
-    await page.goto('/dashboard');
+    await page.goto('/market');
     await expect(page.getByRole('heading', { name: 'Market' })).toBeVisible({ timeout: 15000 });
 
     const radio4h = page.getByRole('radio', { name: '4H' });
@@ -77,7 +77,7 @@ test.describe('Live data and chart controls (authenticated)', () => {
     await mockSymbols(page);
     const streamUrls = await mockStream(page);
 
-    await page.goto('/dashboard');
+    await page.goto('/market');
     await expect(page.getByRole('heading', { name: 'Market' })).toBeVisible({ timeout: 15000 });
 
     const ethTab = page.getByRole('tablist', { name: 'Watchlist' }).getByRole('tab', { name: /ETH/ });
@@ -96,7 +96,7 @@ test.describe('Live data and chart controls (authenticated)', () => {
     await mockHistory(page, { fail: true });
     await mockStream(page);
 
-    await page.goto('/dashboard');
+    await page.goto('/market');
     await expect(page.getByRole('heading', { name: 'Market' })).toBeVisible({ timeout: 15000 });
 
     await expect(page.getByText('The chart did not load.')).toBeVisible({ timeout: 15000 });

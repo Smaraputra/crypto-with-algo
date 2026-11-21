@@ -104,7 +104,7 @@ describe('HoldingsTable', () => {
     expect(screen.getByRole('button', { name: 'Add a holding' })).toBeInTheDocument();
   });
 
-  it('renders table with caption, rows, and links to /focus?symbol=', () => {
+  it('renders table with caption, rows, and links to /market/<SYMBOL>', () => {
     render(<HoldingsTable portfolioId="port-1" holdings={mockHoldings} />);
 
     // Table caption
@@ -112,16 +112,16 @@ describe('HoldingsTable', () => {
     expect(caption).toBeInTheDocument();
     expect(caption.tagName.toLowerCase()).toBe('caption');
 
-    // /focus links
+    // /market links
     const btcLinks = screen.getAllByRole('link', { name: 'BTC' });
     expect(btcLinks.length).toBeGreaterThanOrEqual(1);
-    expect(btcLinks[0]).toHaveAttribute('href', '/focus?symbol=BTCUSDT');
+    expect(btcLinks[0]).toHaveAttribute('href', '/market/BTCUSDT');
     expect(btcLinks[0]).toHaveClass('hover:underline');
     expect(btcLinks[0]).toHaveClass('focus-visible:outline-ring');
 
     const ethLinks = screen.getAllByRole('link', { name: 'ETH' });
     expect(ethLinks.length).toBeGreaterThanOrEqual(1);
-    expect(ethLinks[0]).toHaveAttribute('href', '/focus?symbol=ETHUSDT');
+    expect(ethLinks[0]).toHaveAttribute('href', '/market/ETHUSDT');
     expect(ethLinks[0]).toHaveClass('hover:underline');
     expect(ethLinks[0]).toHaveClass('focus-visible:outline-ring');
   });

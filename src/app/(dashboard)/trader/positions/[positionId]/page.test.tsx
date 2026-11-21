@@ -24,7 +24,7 @@ describe('/trader/positions/[positionId] page', () => {
   it('redirects a non-admin and reads nothing', async () => {
     process.env.ADMIN_EMAIL = 'admin@example.com';
     mockAuth.mockResolvedValue({ user: { email: 'someone@example.com' } });
-    await expect(call('pos-1', 'control')).rejects.toThrow('NEXT_REDIRECT:/dashboard');
+    await expect(call('pos-1', 'control')).rejects.toThrow('NEXT_REDIRECT:/market');
     expect(mockBuildView).not.toHaveBeenCalled();
   });
 

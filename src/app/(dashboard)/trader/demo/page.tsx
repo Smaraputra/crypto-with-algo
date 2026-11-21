@@ -10,7 +10,7 @@ export const metadata: Metadata = { title: 'Demo follower | Trader | CryptoWithA
 
 export default async function DemoPage() {
   const admin = await requireAdmin();
-  if (!admin.ok) redirect('/dashboard');
+  if (!admin.ok) redirect('/market');
 
   await connectDB();
 

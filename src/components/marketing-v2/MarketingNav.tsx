@@ -79,10 +79,10 @@ export function MarketingNav() {
           <ThemeToggle />
           {status === 'authenticated' ? (
             <Link
-              href="/dashboard"
+              href="/market"
               className="inline-flex items-center min-h-[44px] rounded-full bg-brand px-4 py-2 text-[14px] font-semibold text-brand-foreground transition-opacity hover:opacity-90"
             >
-              Open dashboard
+              Open the app
             </Link>
           ) : (
             // While the session loads the signed-out actions hold their space unseen,
@@ -166,11 +166,11 @@ export function MarketingNav() {
             {status === 'authenticated' ? (
               <Link
                 role="menuitem"
-                href="/dashboard"
+                href="/market"
                 onClick={closeMenu}
                 className="inline-flex items-center justify-center min-h-[44px] rounded-full bg-brand px-4 py-2.5 text-[15px] font-semibold text-brand-foreground transition-opacity hover:opacity-90"
               >
-                Open dashboard
+                Open the app
               </Link>
             ) : (
               <>

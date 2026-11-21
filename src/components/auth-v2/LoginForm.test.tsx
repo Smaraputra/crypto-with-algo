@@ -115,7 +115,7 @@ describe('LoginForm', () => {
     expect(mockSignIn).toHaveBeenCalledWith('github', { callbackUrl: '/alerts' });
   });
 
-  it('sanitizes unsafe callback URLs like https://evil.example to /dashboard', async () => {
+  it('falls back to safeCallbackUrl when callbackUrl is evil or absent', async () => {
     const user = userEvent.setup();
     mockSearchParams = new URLSearchParams('callbackUrl=https://evil.example');
     mockLoginWithCredentials.mockResolvedValueOnce({ ok: true });
@@ -127,10 +127,10 @@ describe('LoginForm', () => {
     await user.click(screen.getByRole('button', { name: /sign in/i }));
 
     await waitFor(() => {
-      expect(mockPush).toHaveBeenCalledWith('/dashboard');
+      expect(mockPush).toHaveBeenCalledWith('/market');
     });
 
     await user.click(screen.getByRole('button', { name: 'Google' }));
-    expect(mockSignIn).toHaveBeenCalledWith('google', { callbackUrl: '/dashboard' });
+    expect(mockSignIn).toHaveBeenCalledWith('google', { callbackUrl: '/market' });
   });
 });

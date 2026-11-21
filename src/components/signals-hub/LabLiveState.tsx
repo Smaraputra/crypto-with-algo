@@ -87,7 +87,7 @@ export const LabLiveState: React.FC<LabLiveStateProps> = ({
       <div className="flex items-center justify-between gap-3">
         <h4 className="text-[14px] font-semibold text-foreground">Live state</h4>
         <Link
-          href="/lab"
+          href="/research/record"
           className="inline-flex items-center min-h-[44px] text-[13px] font-semibold text-foreground hover:underline focus-visible:outline-3 focus-visible:outline-ring focus-visible:outline-offset-[2px] focus-visible:outline"
         >
           Open the lab record

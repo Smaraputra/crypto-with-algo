@@ -4,19 +4,19 @@ test.describe('AppShell desktop (authenticated)', () => {
   test('primary links are visible with aria-current on Market, and Tools menu opens with Enter and closes with Escape', async ({
     page,
   }) => {
-    await page.goto('/dashboard');
+    await page.goto('/market');
     await expect(page.getByRole('heading', { name: 'Market' })).toBeVisible({ timeout: 15000 });
 
     const nav = page.getByRole('navigation', { name: 'Desktop primary' });
     await expect(nav).toBeVisible();
 
     // The five primary links are visible
-    const links = ['Market', 'Lab', 'Portfolio', 'Journal', 'Alerts'];
+    const links = ['Market', 'Research', 'Portfolio', 'Journal', 'Alerts'];
     for (const name of links) {
       await expect(nav.getByRole('link', { name })).toBeVisible();
     }
 
-    // aria-current="page" is on Market at /dashboard
+    // aria-current="page" is on Market at /market
     await expect(nav.getByRole('link', { name: 'Market' })).toHaveAttribute('aria-current', 'page');
 
     // Tools menu opens with Enter and closes with Escape
@@ -30,7 +30,7 @@ test.describe('AppShell desktop (authenticated)', () => {
   });
 
   test('Control+K opens the coin palette and Escape closes it', async ({ page }) => {
-    await page.goto('/dashboard');
+    await page.goto('/market');
     await expect(page.getByRole('heading', { name: 'Market' })).toBeVisible({ timeout: 15000 });
 
     await page.keyboard.press('Control+k');
@@ -48,17 +48,17 @@ test.describe('AppShell phone (authenticated)', () => {
   test('bottom navigation shows 5 items, More sheet lists Alerts and Log out, and top bar links are hidden', async ({
     page,
   }) => {
-    await page.goto('/dashboard');
+    await page.goto('/market');
     await expect(page.getByRole('heading', { name: 'Market' })).toBeVisible({ timeout: 15000 });
 
     // Top bar links are hidden
     await expect(page.getByRole('navigation', { name: 'Desktop primary' })).not.toBeVisible();
 
-    // Bottom navigation (nav named "Main") shows Market, Lab, Portfolio, Journal and More
+    // Bottom navigation (nav named "Main") shows Market, Research, Portfolio, Journal and More
     const bottomNav = page.getByRole('navigation', { name: 'Main' });
     await expect(bottomNav).toBeVisible();
     await expect(bottomNav.getByRole('link', { name: 'Market' })).toBeVisible();
-    await expect(bottomNav.getByRole('link', { name: 'Lab' })).toBeVisible();
+    await expect(bottomNav.getByRole('link', { name: 'Research' })).toBeVisible();
     await expect(bottomNav.getByRole('link', { name: 'Portfolio' })).toBeVisible();
     await expect(bottomNav.getByRole('link', { name: 'Journal' })).toBeVisible();
     await expect(bottomNav.getByRole('button', { name: 'More' })).toBeVisible();
@@ -77,7 +77,7 @@ test.describe('AppShell phone (authenticated)', () => {
   });
 
   test('Control+K opens the coin palette and Escape closes it', async ({ page }) => {
-    await page.goto('/dashboard');
+    await page.goto('/market');
     await expect(page.getByRole('heading', { name: 'Market' })).toBeVisible({ timeout: 15000 });
 
     await page.keyboard.press('Control+k');
