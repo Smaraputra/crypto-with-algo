@@ -8,8 +8,9 @@ import { directionClass, formatDuration, formatPct, formatPrice, formatUsdt } fr
 export function timeLeft(timeStopAt: number, nowMs: number): string {
   return timeStopAt <= nowMs ? 'due' : formatDuration(timeStopAt - nowMs);
 }
-import { bookTag, coinOf } from './labels';
+import { bookTag } from './labels';
 import { Withheld } from './Withheld';
+import { TrailLink } from './TrailLink';
 
 export interface PositionsTableProps {
   rows: OpenPositionRow[];
@@ -115,7 +116,7 @@ export function PositionsTable({ rows, nowMs, caption, className }: PositionsTab
                     {bookTag(pos.book)}
                   </td>
                   <td className="py-3.5 px-4 text-foreground font-medium">
-                    {coinOf(pos.symbol)}
+                    <TrailLink book={pos.book} positionId={pos.positionId} symbol={pos.symbol} />
                   </td>
                   <td className="py-3.5 px-4 text-foreground">
                     {sideLabel}
@@ -190,7 +191,7 @@ export function PositionsTable({ rows, nowMs, caption, className }: PositionsTab
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-2">
                   <span className="text-[16px] font-semibold text-foreground">
-                    {coinOf(pos.symbol)}
+                    <TrailLink book={pos.book} positionId={pos.positionId} symbol={pos.symbol} />
                   </span>
                   <span className="text-ink-2 text-[13px] font-medium">
                     {bookTag(pos.book)}

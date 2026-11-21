@@ -15,7 +15,7 @@ import { scorePerpBars } from '@/lib/trader/perp-score';
 import { TRADER_BOOKS, type TraderBook } from '@/lib/trader/types';
 import { ENGINE_VERSION } from '@/lib/trader/version';
 import type { BtcMinuteCache } from './btc-adjusted';
-import { TRADER_VIEWS, buildView, liveRowKind, type OverviewData, type PositionsData, type ViewDeps } from './views';
+import { TRADER_VIEWS, buildView, liveRowKind, type OverviewData, type PositionsData, type TrailData, type ViewDeps } from './views';
 
 let mongoServer: MongoMemoryServer;
 
@@ -168,6 +168,7 @@ const paramsFor: Record<string, string[]> = {
   engine: ['', 'kind=position_closed'],
   live: [''],
   explain: TRADER_BOOKS.map((b) => `orderId=ord-${b}-exit`),
+  trail: TRADER_BOOKS.map((b) => `book=${b}&positionId=pos-${b}-closed`),
 };
 
 describe('trader web views', () => {
@@ -335,6 +336,30 @@ describe('trader web views', () => {
     expect(trail).not.toContain('"exitPrice"');
     expect(trail).not.toContain('"realisedPnl"');
 
+    // The trail of an opened v-current twin position shows the position in full, but its orders, fills and audit
+    // rows stay entry-only (an exit order carries the closing engine's version).
+    await TraderOrder.collection.insertOne({
+      orderId: 'ord-x-exit', book: 't80', engineVersion: CUR, ruleId: 'rule-t80', symbol: 'LINKUSDT', side: 'buy', type: 'limit', role: 'exit',
+      limitPrice: 44.444, qty: 1, status: 'filled', positionId: `pair-${CUR}-t80-0`, signalBarT: null, replacesOrderId: null, reason: 'time stop',
+      createdAt: V7_START + 260 * M, expiresAt: null, closedAt: V7_START + 261 * M, closeReason: null,
+    });
+    await TraderFill.collection.insertOne({
+      fillId: 'fill-x', orderId: 'ord-x-exit', book: 't80', engineVersion: CUR, symbol: 'LINKUSDT', side: 'buy', price: 33.333, qty: 1, fee: 22.222,
+      liquidity: 'taker', t: V7_START + 261 * M, bid: 33.3, ask: 33.4,
+    });
+    const tr = (await buildView('trail', new URLSearchParams(`book=t80&positionId=pair-${CUR}-t80-0`), deps)) as TrailData;
+    expect(tr.access).toBe('full');
+    expect(tr.position).toMatchObject({ exitPrice: 9.5 });
+    const trText = JSON.stringify(tr.orders);
+    expect(trText).not.toMatch(/44\.444|33\.333|22\.222/);
+    expect(trText).not.toContain('"limitPrice"');
+    expect(trText).not.toContain('"fee"');
+
+    // The book page of a twin never sends how many trades beat BTC while it is withheld (version=all).
+    const bookAll = (await buildView('book', new URLSearchParams('book=t80&version=all'), deps)) as { btc: Record<string, unknown> | null };
+    expect(bookAll.btc).not.toBeNull();
+    expect('above' in (bookAll.btc ?? {})).toBe(false);
+
     const book7 = (await buildView('book', new URLSearchParams('book=t80'), deps)) as { performance: { closedTrades: number; netPnl: number | null } | null; exitReasons: Record<string, number> };
     // v7 figures cover v7 rows only (100 pairs plus the seeded v7 position), never the v6 rows closed later.
     expect(book7.performance!.closedTrades).toBe(101);
@@ -352,6 +377,25 @@ describe('trader web views', () => {
     expect(o.truncated).toBe(true);
     expect(o.truncatedBooks).toEqual(['t80d']);
     expect(o.books.find((b) => b.book === 'control')!.result).toEqual({ basis: 'net-usdt', value: 3, n: 1, withheld: null });
+  });
+
+  it('13. trail: a full book shows its position and order prices, an unknown position reads null, and malformed input is refused', async () => {
+    const control = (await buildView('trail', new URLSearchParams('book=control&positionId=pos-control-closed'), deps)) as TrailData;
+    expect(control.access).toBe('full');
+    expect(control.position).toMatchObject({ positionId: 'pos-control-closed', exitPrice: 1600, realisedPnl: 3 });
+    expect(control.orders.map((o) => o.order.orderId)).toEqual(['ord-control-exit']);
+    expect(control.orders[0].fills[0]).toMatchObject({ price: 1600 });
+
+    const p1a = (await buildView('trail', new URLSearchParams('book=p1a&positionId=pos-p1a-closed'), deps)) as TrailData;
+    expect(p1a.access).toBe('entry-only');
+    expect(p1a.withheld).toBe('p1a-rule');
+    expect('exitPrice' in (p1a.position ?? {})).toBe(false);
+
+    const missing = (await buildView('trail', new URLSearchParams('book=control&positionId=nope'), deps)) as TrailData;
+    expect(missing.position).toBeNull();
+    expect(missing.orders).toEqual([]);
+    await expect(buildView('trail', new URLSearchParams('book=control&positionId=bad id!'), deps)).rejects.toThrow('positionId is malformed');
+    await expect(buildView('trail', new URLSearchParams('positionId=x'), deps)).rejects.toThrow('book is required');
   });
 
   it('7. live rows: a disabled end is "would have sent", any other end is "skipped", anything else is a trade', () => {

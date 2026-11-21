@@ -10,7 +10,7 @@ import { test, expect } from '@playwright/test';
  */
 const ADMIN_ONLY = 'requires ADMIN_EMAIL to match the E2E test user';
 
-const PAGES = ['/trader', '/trader/positions', '/trader/books/control', '/trader/demo', '/trader/signals', '/trader/engine', '/trader/live'];
+const PAGES = ['/trader', '/trader/positions', '/trader/books/control', '/trader/demo', '/trader/signals', '/trader/engine', '/trader/live', '/trader/positions/none?book=control'];
 
 test.describe('Trader area', () => {
   test.use({ storageState: 'e2e/.auth/user.json' });
