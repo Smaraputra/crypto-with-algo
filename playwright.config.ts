@@ -9,6 +9,12 @@ loadEnvConfig(process.cwd());
 // E2E tests use dedicated TEST_PORT (defaults to 3300) to avoid conflicts with dev server
 const TEST_PORT = process.env.TEST_PORT || '3300';
 
+// Env shared by both servers: always-pass Turnstile keys, no Redis rate limiter, no SMTP (see webServer below).
+const SERVER_ENV = `PORT=${TEST_PORT} ALLOW_REGISTRATION=true REDIS_URL= SMTP_HOST= NEXT_PUBLIC_TURNSTILE_SITE_KEY=1x00000000000000000000AA TURNSTILE_SECRET_KEY=1x0000000000000000000000000000000AA`;
+// CI tests the production build (ci.yml assembles .next/standalone the way the Dockerfile does).
+// Locally the dev server keeps the edit-and-rerun loop fast.
+const SERVER_START = process.env.CI ? 'HOSTNAME=127.0.0.1 node .next/standalone/server.js' : 'npm run dev';
+
 export default defineConfig({
   testDir: './e2e',
   fullyParallel: true,
@@ -16,7 +22,7 @@ export default defineConfig({
   retries: process.env.CI ? 2 : 0,
   workers: process.env.CI ? 1 : 3,
   timeout: 60000,
-  reporter: process.env.CI ? 'github' : 'html',
+  reporter: process.env.CI ? [['github'], ['html', { open: 'never' }]] : 'html',
   use: {
     baseURL: `http://localhost:${TEST_PORT}`,
     trace: 'on-first-retry',
@@ -95,7 +101,7 @@ export default defineConfig({
     // the auth routes catch the send failure and carry on. With .env.local's SMTP set,
     // every registration made a real SMTP round trip (about 11 s against a sandbox at
     // its recipient limit), enough to time out the auth setup and email-auth specs.
-    command: `PORT=${TEST_PORT} ALLOW_REGISTRATION=true REDIS_URL= SMTP_HOST= NEXT_PUBLIC_TURNSTILE_SITE_KEY=1x00000000000000000000AA TURNSTILE_SECRET_KEY=1x0000000000000000000000000000000AA npm run dev`,
+    command: `${SERVER_ENV} ${SERVER_START}`,
     url: `http://localhost:${TEST_PORT}`,
     reuseExistingServer: !process.env.CI,
   },
