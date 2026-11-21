@@ -18,12 +18,18 @@
  *  - the answer of a market order has no average price. The order query has.
  *  - an unknown order and an unknown algo order both answer "not found" (the read gives null).
  */
+import type { ParsedVenueFilter } from '@/lib/venue-filters';
+import type { TraderBook, TraderPositionRecord } from '../types';
+import type { LiveBracket } from './plan';
 import type {
   LiveCloseCause,
   LiveEndReason,
+  LiveFinding,
+  LiveFlattenResult,
   LiveHaltReason,
   LiveOrderRecord,
   LivePhase,
+  LiveState,
   LiveTradeRecord,
   LiveTradeResult,
   LiveTradeStop,
@@ -202,4 +208,59 @@ export interface TradeStorePort extends OrderStorePort {
   nextLiveCloseSeq(q: { venue: LiveVenue; now: number }): Promise<number>;
   /** Halts the follower. True when this call set the halt. */
   haltLive(q: { venue: LiveVenue; reason: LiveHaltReason; now: number }): Promise<boolean>;
+}
+
+/** The venue calls a whole pass of the follower needs beside those of one trade. */
+export interface FollowerVenuePort extends TradeVenuePort {
+  /**
+   * Positions, regular open orders and open algo orders of the account, read together. `t` is the
+   * time the reads began. It throws when any of the three reads fails: a pass never works on half
+   * a picture.
+   */
+  readSnapshot(): Promise<VenueSnapshot>;
+  /** USDT the account can still put up as margin, and the margin its positions and orders hold. */
+  readBalance(): Promise<{ availableBalance: number; marginInUse: number }>;
+  /** Cancels every regular open order of a coin (never a stop: a stop is an algo order). */
+  cancelOpenOrders(symbol: string): Promise<void>;
+}
+
+/** The store calls a whole pass of the follower needs beside those of one trade. */
+export interface FollowerStorePort extends TradeStorePort {
+  getLiveState(venue: LiveVenue): Promise<LiveState>;
+  /** Rows that hold their coin (planned, entering, open, protected, closing). */
+  listActiveLiveTrades(venue: LiveVenue): Promise<LiveTradeRecord[]>;
+  /**
+   * Inserts a trade row. 'coin_taken': another active row holds the coin. 'recovery_taken':
+   * another row already claims that loss. 'exists': the trade id is known. One reason is reported.
+   */
+  insertLiveTrade(rec: LiveTradeRecord): Promise<'inserted' | 'exists' | 'coin_taken' | 'recovery_taken'>;
+  /** Those of the given trade ids that have a row. */
+  existingLiveTradeIds(venue: LiveVenue, tradeIds: readonly string[]): Promise<string[]>;
+  /** Rows with a closeSeq, the latest first, at most `limit`. */
+  listFinishedLiveTrades(venue: LiveVenue, limit: number): Promise<LiveTradeRecord[]>;
+  /** Closed rows whose result is null, oldest flat time first. */
+  listLiveTradesWithoutResult(venue: LiveVenue): Promise<LiveTradeRecord[]>;
+  /** Every loss (a trade id) some row claims. */
+  listRecoveredTradeIds(venue: LiveVenue): Promise<string[]>;
+  /** Entry rows sent with fromMs <= sentAt < toMs. */
+  countLiveEntriesSent(q: { venue: LiveVenue; fromMs: number; toMs: number }): Promise<number>;
+  recordLiveReconcile(q: { venue: LiveVenue; now: number; ok: boolean; findings: readonly LiveFinding[] }): Promise<void>;
+  setLiveNaked(q: { venue: LiveVenue; symbols: readonly string[]; now: number }): Promise<void>;
+  /** Marks the flatten request made at `requestedAt` as handled. False when it is no longer the pending one. */
+  markLiveFlattenHandled(q: { venue: LiveVenue; requestedAt: number; result: LiveFlattenResult; now: number }): Promise<boolean>;
+}
+
+/** What the follower reads of the paper trader. It never writes there. */
+export interface PaperPort {
+  /** Paper positions of the given books whose entry time is at or after `sinceMs`, open or closed. */
+  listPositionsEnteredSince(books: readonly TraderBook[], sinceMs: number): Promise<TraderPositionRecord[]>;
+  getPosition(positionId: string): Promise<TraderPositionRecord | null>;
+  /** The signal bar and the reason of the paper entry order, for the record. Nulls when not found. */
+  entryDetail(position: TraderPositionRecord): Promise<{ signalBarT: number | null; reason: string | null }>;
+}
+
+/** What the service knows of each coin: the venue's filter and the account's first bracket. */
+export interface MarketPort {
+  filterOf(symbol: string): ParsedVenueFilter | undefined;
+  bracketOf(symbol: string): LiveBracket | undefined;
 }

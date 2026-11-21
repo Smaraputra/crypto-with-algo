@@ -14,7 +14,11 @@
  *  - algo order ids have 16 digits
  *  - leverage cannot be lowered on a held coin (-4161)
  */
+import type { TraderBook, TraderPositionRecord } from '../types';
 import type {
+  FollowerStorePort,
+  FollowerVenuePort,
+  PaperPort,
   PortAlgoOrder,
   PortOrder,
   PortOrderPatch,
@@ -22,12 +26,14 @@ import type {
   PortPosition,
   PortTrade,
   PortTradePatch,
-  TradeStorePort,
-  TradeVenuePort,
   VenueSnapshot,
 } from './ports';
 import {
   LIVE_ACTIVE_PHASES,
+  defaultLiveState,
+  type LiveFinding,
+  type LiveFlattenResult,
+  type LiveState,
   type LiveHaltReason,
   type LiveOrderRecord,
   type LivePhase,
@@ -65,7 +71,7 @@ export const FAKE_PHASE_MOVES: Readonly<Record<LivePhase, readonly LivePhase[]>>
   ended: [],
 };
 
-export class FakeTradeStore implements TradeStorePort {
+export class FakeTradeStore implements FollowerStorePort {
   readonly orders = new Map<string, LiveOrderRecord>();
   readonly trades = new Map<string, LiveTradeRecord>();
   readonly halts: Array<{ venue: LiveVenue; reason: LiveHaltReason; now: number }> = [];
@@ -238,7 +244,134 @@ export class FakeTradeStore implements TradeStorePort {
     this.count('haltLive');
     const first = this.halts.length === 0;
     this.halts.push({ venue: q.venue, reason: q.reason, now: q.now });
+    if (first) {
+      Object.assign(this.state, { halted: true, haltReason: q.reason, haltedAt: q.now });
+    }
     return first;
+  }
+
+  // ---- What a whole pass needs ----
+
+  /** The state row. A test may change it directly (a flatten request, a halt). */
+  state: LiveState = defaultLiveState('demo');
+  /** Every reconcile outcome that was stored, in order. */
+  readonly reconciles: Array<{ now: number; ok: boolean; findings: LiveFinding[] }> = [];
+
+  async getLiveState(): Promise<LiveState> {
+    this.count('getLiveState');
+    return { ...this.state, closeSeqCounter: this.closeSeqCounter, lastFindings: [...this.state.lastFindings], nakedSymbols: [...this.state.nakedSymbols] };
+  }
+
+  async listActiveLiveTrades(venue: LiveVenue): Promise<LiveTradeRecord[]> {
+    this.count('listActiveLiveTrades');
+    return [...this.trades.values()]
+      .filter((t) => t.venue === venue && t.active)
+      .sort((a, b) => a.createdAt - b.createdAt)
+      .map((t) => ({ ...t }));
+  }
+
+  async insertLiveTrade(rec: LiveTradeRecord): Promise<'inserted' | 'exists' | 'coin_taken' | 'recovery_taken'> {
+    this.count('insertLiveTrade');
+    if (rec.phase !== 'planned' && rec.phase !== 'ended') throw new RangeError('a trade row is inserted as planned or ended');
+    if (rec.active !== (rec.phase === 'planned')) throw new RangeError('active must agree with the phase');
+    if (rec.phase === 'ended' && rec.recovery !== null) throw new RangeError('an ended row carries no recovery');
+    if (rec.phase === 'ended' && rec.endReason === null) throw new RangeError('an ended row needs an endReason');
+    const rows = [...this.trades.values()].filter((t) => t.venue === rec.venue);
+    if (rows.some((t) => t.tradeId === rec.tradeId)) return 'exists';
+    if (rec.active && rows.some((t) => t.active && t.symbol === rec.symbol)) return 'coin_taken';
+    if (rec.recovery !== null && rows.some((t) => t.recovery !== null && t.recovery.fromTradeId === rec.recovery!.fromTradeId)) {
+      return 'recovery_taken';
+    }
+    this.trades.set(this.key(rec.venue, rec.tradeId), { ...rec });
+    return 'inserted';
+  }
+
+  async existingLiveTradeIds(venue: LiveVenue, tradeIds: readonly string[]): Promise<string[]> {
+    this.count('existingLiveTradeIds');
+    return tradeIds.filter((id) => this.trades.has(this.key(venue, id)));
+  }
+
+  async listFinishedLiveTrades(venue: LiveVenue, limit: number): Promise<LiveTradeRecord[]> {
+    this.count('listFinishedLiveTrades');
+    return [...this.trades.values()]
+      .filter((t) => t.venue === venue && t.closeSeq !== null)
+      .sort((a, b) => (b.closeSeq as number) - (a.closeSeq as number))
+      .slice(0, limit)
+      .map((t) => ({ ...t }));
+  }
+
+  async listLiveTradesWithoutResult(venue: LiveVenue): Promise<LiveTradeRecord[]> {
+    this.count('listLiveTradesWithoutResult');
+    return [...this.trades.values()]
+      .filter((t) => t.venue === venue && t.phase === 'closed' && t.result === null)
+      .sort((a, b) => (a.flatAt ?? 0) - (b.flatAt ?? 0))
+      .map((t) => ({ ...t }));
+  }
+
+  async listRecoveredTradeIds(venue: LiveVenue): Promise<string[]> {
+    this.count('listRecoveredTradeIds');
+    return [...this.trades.values()].filter((t) => t.venue === venue && t.recovery !== null).map((t) => t.recovery!.fromTradeId);
+  }
+
+  async countLiveEntriesSent(q: { venue: LiveVenue; fromMs: number; toMs: number }): Promise<number> {
+    this.count('countLiveEntriesSent');
+    return [...this.orders.values()].filter(
+      (o) => o.venue === q.venue && o.kind === 'entry' && o.sentAt !== null && o.sentAt >= q.fromMs && o.sentAt < q.toMs
+    ).length;
+  }
+
+  async recordLiveReconcile(q: { venue: LiveVenue; now: number; ok: boolean; findings: readonly LiveFinding[] }): Promise<void> {
+    this.count('recordLiveReconcile');
+    this.reconciles.push({ now: q.now, ok: q.ok, findings: q.findings.map((f) => ({ ...f })) });
+    Object.assign(this.state, { lastReconcileAt: q.now, lastReconcileOk: q.ok, lastFindings: q.findings.map((f) => ({ ...f })) });
+  }
+
+  async setLiveNaked(q: { venue: LiveVenue; symbols: readonly string[]; now: number }): Promise<void> {
+    this.count('setLiveNaked');
+    this.state.nakedSymbols = [...new Set(q.symbols)].sort();
+  }
+
+  async markLiveFlattenHandled(q: { venue: LiveVenue; requestedAt: number; result: LiveFlattenResult; now: number }): Promise<boolean> {
+    this.count('markLiveFlattenHandled');
+    if (this.state.flattenRequestedAt !== q.requestedAt || this.state.flattenHandledAt !== null) return false;
+    Object.assign(this.state, { flattenHandledAt: q.now, flattenResult: q.result });
+    return true;
+  }
+}
+
+/** The paper trader's positions, as a test sets them. */
+export class FakePaper implements PaperPort {
+  readonly positions = new Map<string, TraderPositionRecord>();
+  readonly details = new Map<string, { signalBarT: number | null; reason: string | null }>();
+  readonly calls: Record<string, number> = {};
+  private count(name: string): void {
+    this.calls[name] = (this.calls[name] ?? 0) + 1;
+  }
+  put(position: TraderPositionRecord, detail?: { signalBarT: number | null; reason: string | null }): void {
+    this.positions.set(position.positionId, { ...position });
+    if (detail) this.details.set(position.positionId, detail);
+  }
+  /** Closes a paper position (any exit path of the paper trader). */
+  close(positionId: string, exitT: number, exitPrice: number, exitReason = 'time stop'): void {
+    const row = this.positions.get(positionId);
+    if (!row) throw new Error(`no paper position ${positionId}`);
+    Object.assign(row, { status: 'closed', exitT, exitPrice, exitReason });
+  }
+  async listPositionsEnteredSince(books: readonly TraderBook[], sinceMs: number): Promise<TraderPositionRecord[]> {
+    this.count('listPositionsEnteredSince');
+    return [...this.positions.values()]
+      .filter((p) => books.includes(p.book) && p.entryT >= sinceMs)
+      .sort((a, b) => a.entryT - b.entryT)
+      .map((p) => ({ ...p }));
+  }
+  async getPosition(positionId: string): Promise<TraderPositionRecord | null> {
+    this.count('getPosition');
+    const row = this.positions.get(positionId);
+    return row ? { ...row } : null;
+  }
+  async entryDetail(position: TraderPositionRecord): Promise<{ signalBarT: number | null; reason: string | null }> {
+    this.count('entryDetail');
+    return this.details.get(position.positionId) ?? { signalBarT: null, reason: null };
   }
 }
 
@@ -248,7 +381,7 @@ interface SimOrder extends PortOrder {
 }
 
 /** One simulated venue account. Prices move only when a test calls `setQuote`. */
-export class FakeTradeVenue implements TradeVenuePort {
+export class FakeTradeVenue implements FollowerVenuePort {
   readonly venue: LiveVenue;
   /** Taker commission as a fraction of the notional. */
   feeRate = 0.0004;
@@ -424,6 +557,32 @@ export class FakeTradeVenue implements TradeVenuePort {
   }
 
   // ---- The venue port ----
+
+  /** USDT the account can still put up as margin. A test sets it. */
+  availableBalance = 100;
+  /** Regular open orders a test put on the account (the follower itself places none that rest). */
+  readonly openOrders: Array<{ symbol: string; clientOrderId: string }> = [];
+
+  async readSnapshot(): Promise<VenueSnapshot> {
+    this.enter('readSnapshot', null);
+    return { ...this.snapshot(), openOrders: this.openOrders.map((o) => ({ ...o })) };
+  }
+
+  async readBalance(): Promise<{ availableBalance: number; marginInUse: number }> {
+    this.enter('readBalance', null);
+    let marginInUse = 0;
+    for (const pos of this.positions.values()) {
+      marginInUse += (Math.abs(pos.qty) * pos.entryPrice) / pos.leverage;
+    }
+    return { availableBalance: this.availableBalance, marginInUse };
+  }
+
+  async cancelOpenOrders(symbol: string): Promise<void> {
+    this.enter('cancelOpenOrders', symbol);
+    for (let i = this.openOrders.length - 1; i >= 0; i--) {
+      if (this.openOrders[i].symbol === symbol) this.openOrders.splice(i, 1);
+    }
+  }
 
   outcomeOf(err: unknown): PortOutcome {
     return err instanceof FakeVenueError ? err.outcome : 'unknown';
