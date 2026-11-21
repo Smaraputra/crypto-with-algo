@@ -7,6 +7,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed: the site's addresses say what each page is (route map)
+- **Why:** the owner asked on 2026-11-21 to "properly setup the website internal url system and route". The map is section B of `~/.claude/plans/2026-11-21-trader-control-center-design.md` (approved), and the plan is `~/.claude/plans/2026-11-22-route-map-plan.md`.
+- **New addresses:**
+
+  | Old | New |
+  |:--|:--|
+  | `/dashboard` | `/market` |
+  | `/focus?symbol=X` | `/market/X` (an invalid symbol is not found) |
+  | `/signals` | `/research` |
+  | `/signals/[id]` | `/research/[id]` |
+  | `/signals/score` | `/research/score` |
+  | `/lab` | `/research/record` |
+  | `/notes` | `/journal/notes` |
+
+- **Old addresses:** each one, and `/signal`, keeps working through an HTTP redirect in `next.config.ts`, with its query string kept (`/focus?symbol=X` lands on `/market/X?symbol=X`, and the page ignores the extra query). The old `/research` to `/notes` redirect is gone, because `/research` is now a page.
+- **Navigation:**
+  - Desktop: Market, Research, Portfolio, Journal, Alerts, Tools, and Trader for the admin.
+  - Phone bar: Market, Research, Portfolio, Journal, More (for the admin: Market, Research, Trader, Portfolio, More, with Journal in More).
+  - More sheet: Alerts, Cost Check, Backtest.
+- **Login and defaults:** login, the consent step, errors, the brand mark and the admin and trader pages now land on `/market`. An old link with `callbackUrl=/dashboard` still works, through the redirect.
+- **Tests:**
+  - New: a redirect test over the whole list (including the `/focus` symbol pattern), a test of the coin page by path, and a catalog test (no entry id `score` or `record`).
+  - `route-loading.test.ts` checks the nested paths.
+  - Every unit test and E2E spec follows the new addresses, and the specs that were about an old address now check its redirect.
+- **Known, not changed:** the research hub's filter rows and the date lines of its cards overflow a 375 px screen. This was already the case on `/signals`.
+
 ### Added: an order trail per position on `/trader`, and the twins' beat-BTC count withheld
 - **Why:** owner 2026-11-22, "do it" and "do the recommended".
 - **Order trail:** every coin in the position lists links to `/trader/positions/[positionId]?book=`. The page shows the position, judged on its own engine version, and each of its orders with fills and events. Order detail of a static twin stays entry-only, because an exit carries the closing engine's version. New read-only view `trail`.
