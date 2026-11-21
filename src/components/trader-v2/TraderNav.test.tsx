@@ -54,4 +54,13 @@ describe('TraderNav', () => {
     expect(screen.getByRole('link', { name: 'Positions' })).toHaveAttribute('aria-current', 'page');
     expect(screen.getByRole('link', { name: 'Overview' })).not.toHaveAttribute('aria-current');
   });
+
+  it('does not set aria-current="page" on any link when current is omitted', () => {
+    render(<TraderNav />);
+
+    const links = screen.getAllByRole('link');
+    for (const link of links) {
+      expect(link).not.toHaveAttribute('aria-current');
+    }
+  });
 });

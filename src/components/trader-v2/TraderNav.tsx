@@ -5,7 +5,7 @@ import { cn } from '@/lib/utils';
 export type TraderNavTab = 'overview' | 'positions' | 'demo' | 'signals' | 'engine' | 'live';
 
 export interface TraderNavProps {
-  current: TraderNavTab;
+  current?: TraderNavTab;
   className?: string;
 }
 

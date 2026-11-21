@@ -1,10 +1,82 @@
 import React from 'react';
 import Link from 'next/link';
 import { cn } from '@/lib/utils';
-import type { BookRow } from '@/lib/trader/web/views';
+import type { BookResult, BookRow } from '@/lib/trader/web/views';
 import { directionClass, formatPct, formatUsdt } from './format';
 import { PairRail } from './PairRail';
 import { Withheld } from './Withheld';
+
+export interface ResultFigureProps {
+  result: BookResult;
+  pairs?: { closed: number; min: number } | null;
+  align?: 'left' | 'right';
+  inline?: boolean;
+  className?: string;
+}
+
+export function ResultFigure({
+  result,
+  pairs,
+  align = 'right',
+  inline = false,
+  className,
+}: ResultFigureProps) {
+  if (result.basis === 'net-usdt') {
+    if (inline) {
+      return (
+        <div className={className}>
+          <span className={cn('font-sans tabular-nums font-medium', directionClass(result.value))}>
+            {formatUsdt(result.value, { signed: true })}
+          </span>{' '}
+          <span className="text-muted-foreground text-[12px]">
+            (net, {result.n} closed)
+          </span>
+        </div>
+      );
+    }
+    return (
+      <div className={cn('flex flex-col', align === 'right' ? 'items-end' : 'items-start', className)}>
+        <span className={cn('font-sans tabular-nums font-medium', directionClass(result.value))}>
+          {formatUsdt(result.value, { signed: true })}
+        </span>
+        <span className="text-muted-foreground text-[12px]">
+          net, {result.n} closed
+        </span>
+      </div>
+    );
+  }
+
+  if (result.basis === 'gross-pct') {
+    if (inline) {
+      return (
+        <div className={className}>
+          <span className={cn('font-sans tabular-nums font-medium', directionClass(result.value))}>
+            {formatPct(result.value, { signed: true })}
+          </span>{' '}
+          <span className="text-muted-foreground text-[12px]">
+            (gross a trade, {result.n} closed)
+          </span>
+        </div>
+      );
+    }
+    return (
+      <div className={cn('flex flex-col', align === 'right' ? 'items-end' : 'items-start', className)}>
+        <span className={cn('font-sans tabular-nums font-medium', directionClass(result.value))}>
+          {formatPct(result.value, { signed: true })}
+        </span>
+        <span className="text-muted-foreground text-[12px]">
+          gross a trade, {result.n} closed
+        </span>
+      </div>
+    );
+  }
+
+  if (result.basis === 'withheld') {
+    return <Withheld reason={result.withheld} pairs={pairs} className={className} />;
+  }
+
+  return <span className={cn('text-muted-foreground', className)}>n/a</span>;
+}
 
 export interface BooksTableProps {
   books: BookRow[];
@@ -48,35 +120,6 @@ export function BooksTable({ books, className }: BooksTableProps) {
           </thead>
           <tbody className="divide-y divide-line text-[14px]">
             {books.map((row) => {
-              const res = row.result;
-              let resultNode: React.ReactNode = <span className="text-muted-foreground">n/a</span>;
-
-              if (res.basis === 'net-usdt') {
-                resultNode = (
-                  <div className="flex flex-col items-end">
-                    <span className={cn('font-sans tabular-nums font-medium', directionClass(res.value))}>
-                      {formatUsdt(res.value, { signed: true })}
-                    </span>
-                    <span className="text-muted-foreground text-[12px]">
-                      net, {res.n} closed
-                    </span>
-                  </div>
-                );
-              } else if (res.basis === 'gross-pct') {
-                resultNode = (
-                  <div className="flex flex-col items-end">
-                    <span className={cn('font-sans tabular-nums font-medium', directionClass(res.value))}>
-                      {formatPct(res.value, { signed: true })}
-                    </span>
-                    <span className="text-muted-foreground text-[12px]">
-                      gross a trade, {res.n} closed
-                    </span>
-                  </div>
-                );
-              } else if (res.basis === 'withheld') {
-                resultNode = <Withheld reason={res.withheld} pairs={row.pairs} />;
-              }
-
               let beatBtcNode: React.ReactNode = <span className="text-muted-foreground">n/a</span>;
               if (row.beatBtc !== null && row.beatBtc.counted > 0) {
                 beatBtcNode = (
@@ -127,7 +170,7 @@ export function BooksTable({ books, className }: BooksTableProps) {
                     {row.long} / {row.short}
                   </td>
                   <td className="py-3.5 px-4 text-right font-sans tabular-nums">
-                    {resultNode}
+                    <ResultFigure result={row.result} pairs={row.pairs} align="right" />
                   </td>
                   <td className="py-3.5 px-4 text-right font-sans tabular-nums">
                     {beatBtcNode}
@@ -145,35 +188,6 @@ export function BooksTable({ books, className }: BooksTableProps) {
       {/* Phone stacked cards */}
       <div className="md:hidden space-y-3">
         {books.map((row) => {
-          const res = row.result;
-          let resultNode: React.ReactNode = <span className="text-muted-foreground">n/a</span>;
-
-          if (res.basis === 'net-usdt') {
-            resultNode = (
-              <div>
-                <span className={cn('font-sans tabular-nums font-medium', directionClass(res.value))}>
-                  {formatUsdt(res.value, { signed: true })}
-                </span>{' '}
-                <span className="text-muted-foreground text-[12px]">
-                  (net, {res.n} closed)
-                </span>
-              </div>
-            );
-          } else if (res.basis === 'gross-pct') {
-            resultNode = (
-              <div>
-                <span className={cn('font-sans tabular-nums font-medium', directionClass(res.value))}>
-                  {formatPct(res.value, { signed: true })}
-                </span>{' '}
-                <span className="text-muted-foreground text-[12px]">
-                  (gross a trade, {res.n} closed)
-                </span>
-              </div>
-            );
-          } else if (res.basis === 'withheld') {
-            resultNode = <Withheld reason={res.withheld} pairs={row.pairs} />;
-          }
-
           let beatBtcNode: React.ReactNode = <span className="text-muted-foreground">n/a</span>;
           if (row.beatBtc !== null && row.beatBtc.counted > 0) {
             beatBtcNode = (
@@ -233,7 +247,7 @@ export function BooksTable({ books, className }: BooksTableProps) {
                 <div className="col-span-2">
                   <dt className="text-muted-foreground text-[12px]">Result</dt>
                   <dd className="font-sans tabular-nums">
-                    {resultNode}
+                    <ResultFigure result={row.result} pairs={row.pairs} inline />
                   </dd>
                 </div>
                 <div>

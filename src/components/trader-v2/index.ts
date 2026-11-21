@@ -11,3 +11,7 @@ export * from './BooksTable';
 export * from './RecentEvents';
 export * from './TraderNav';
 export * from './TraderOverviewScreen';
+export * from './ClosedPositionsTable';
+export * from './PositionsFilters';
+export * from './TraderPositionsScreen';
+export * from './TraderBookScreen';
