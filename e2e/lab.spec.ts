@@ -2,7 +2,7 @@ import { test, expect } from '@playwright/test';
 
 test.describe('Lab record page (authenticated)', () => {
   test('renders the lab record heading, summary or notice, and price score record', async ({ page }) => {
-    await page.goto('/lab');
+    await page.goto('/research/record');
 
     // Page heading
     await expect(page.getByRole('heading', { name: 'The lab record' })).toBeVisible({ timeout: 15000 });
@@ -25,7 +25,7 @@ test.describe('Lab record page (authenticated)', () => {
   test('renders price score track record with Coin select and Timeframe control in loaded, loading, unavailable or error state', async ({
     page,
   }) => {
-    await page.goto('/lab');
+    await page.goto('/research/record');
 
     await expect(
       page.getByRole('heading', { name: 'Price score track record' })

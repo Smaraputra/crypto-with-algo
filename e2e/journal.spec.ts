@@ -18,7 +18,7 @@ test.describe('Journal page (authenticated)', () => {
 
     const notesLink = page.getByRole('link', { name: 'Notes', exact: true });
     await expect(notesLink).toBeVisible();
-    await expect(notesLink).toHaveAttribute('href', '/notes');
+    await expect(notesLink).toHaveAttribute('href', '/journal/notes');
 
     const topBar = page.getByRole('navigation', { name: 'Desktop primary' });
     await expect(topBar.getByRole('link', { name: 'Journal', exact: true })).toBeVisible();

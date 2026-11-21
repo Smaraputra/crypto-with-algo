@@ -76,7 +76,7 @@ test.describe('Cost Check (authenticated)', () => {
 
   test('is reachable from the Tools menu', async ({ page }) => {
     await stubApi(page);
-    await page.goto('/dashboard');
+    await page.goto('/market');
     await expect(page.getByRole('heading', { name: 'Market' })).toBeVisible({ timeout: 15000 });
     await page.getByRole('navigation', { name: 'Desktop primary' }).getByRole('button', { name: 'Tools' }).click();
     await page.getByRole('menuitem', { name: 'Cost Check' }).click();

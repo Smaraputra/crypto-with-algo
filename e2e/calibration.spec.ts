@@ -22,16 +22,16 @@ test.describe('Signal Calibration', () => {
 
   test.beforeEach(async ({ page }) => {
     await page.goto('/admin/calibration', { waitUntil: 'domcontentloaded' });
-    await page.waitForURL(/\/(admin\/calibration|dashboard)/, { timeout: 30000 });
+    await page.waitForURL(/\/(admin\/calibration|market)/, { timeout: 30000 });
   });
 
   test('redirects a non-admin away, or renders the page for an admin', async ({ page }) => {
-    await page.waitForURL(/\/(dashboard|admin\/calibration)/);
+    await page.waitForURL(/\/(market|admin\/calibration)/);
 
     if (page.url().includes('/admin/calibration')) {
       await expect(page.getByRole('heading', { name: 'Calibration', exact: true })).toBeVisible();
     } else {
-      expect(page.url()).toContain('/dashboard');
+      expect(page.url()).toContain('/market');
       await expect(page.getByRole('heading', { name: 'Calibration', exact: true })).toHaveCount(0);
     }
   });
@@ -85,4 +85,3 @@ test.describe('Admin Optimization redirect', () => {
     expect(response.headers()['location']).toBe('/admin/calibration');
   });
 });
-

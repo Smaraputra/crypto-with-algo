@@ -1,18 +1,19 @@
 import { test, expect } from '@playwright/test';
 
-test.describe('Price score page (/signals/score)', () => {
+test.describe('Price score page (/research/score)', () => {
   test('navigates to price score page via Market score detail link', async ({ page }) => {
-    await page.goto('/dashboard');
+    await page.goto('/market');
     await expect(page.getByRole('heading', { name: 'Market' })).toBeVisible({ timeout: 15000 });
 
     await page.getByRole('link', { name: 'Score detail' }).click();
 
-    await expect(page).toHaveURL('/signals/score', { timeout: 10000 });
+    await expect(page).toHaveURL('/research/score', { timeout: 10000 });
     await expect(page.getByRole('heading', { name: 'Price score', exact: true })).toBeVisible();
   });
 
-  test('renders heading and "No edge (measured)" chip', async ({ page }) => {
+  test('visiting /signals/score ends on /research/score', async ({ page }) => {
     await page.goto('/signals/score');
+    await expect(page).toHaveURL('/research/score', { timeout: 10000 });
 
     await expect(
       page.getByRole('heading', { name: 'Price score', exact: true })
@@ -21,7 +22,7 @@ test.describe('Price score page (/signals/score)', () => {
   });
 
   test('Style control changes the Interval options', async ({ page }) => {
-    await page.goto('/signals/score');
+    await page.goto('/research/score');
     await expect(
       page.getByRole('heading', { name: 'Price score', exact: true })
     ).toBeVisible({ timeout: 15000 });
@@ -52,7 +53,7 @@ test.describe('Price score page (/signals/score)', () => {
   });
 
   test('has no text matching removed trade ticket or planning terms', async ({ page }) => {
-    await page.goto('/signals/score');
+    await page.goto('/research/score');
     await expect(
       page.getByRole('heading', { name: 'Price score', exact: true })
     ).toBeVisible({ timeout: 15000 });
@@ -62,7 +63,7 @@ test.describe('Price score page (/signals/score)', () => {
   });
 
   test('offers coin selector and renders score context sections', async ({ page }) => {
-    await page.goto('/signals/score');
+    await page.goto('/research/score');
     await expect(
       page.getByRole('heading', { name: 'Price score', exact: true })
     ).toBeVisible({ timeout: 15000 });
@@ -83,13 +84,13 @@ test.describe('Price score page (/signals/score)', () => {
       name: 'See the full measured record on the lab page',
     });
     await expect(labLink).toBeVisible();
-    await expect(labLink).toHaveAttribute('href', '/lab');
+    await expect(labLink).toHaveAttribute('href', '/research/record');
   });
 });
 
-test.describe('Signals and research hub (/signals)', () => {
+test.describe('Signals and research hub (/research)', () => {
   test('shows the heading "Signals and research" and "No rule is validated."', async ({ page }) => {
-    await page.goto('/signals');
+    await page.goto('/research');
     await expect(
       page.getByRole('heading', { name: 'Signals and research', exact: true })
     ).toBeVisible({ timeout: 15000 });
@@ -99,7 +100,7 @@ test.describe('Signals and research hub (/signals)', () => {
   test('Status filter "Rejected" shows rv-v1 re-validation entry, expanding shows Steps and References', async ({
     page,
   }) => {
-    await page.goto('/signals');
+    await page.goto('/research');
     await expect(
       page.getByRole('heading', { name: 'Signals and research', exact: true })
     ).toBeVisible({ timeout: 15000 });
@@ -118,10 +119,10 @@ test.describe('Signals and research hub (/signals)', () => {
     await expect(rvCard.getByRole('heading', { name: 'References' })).toBeVisible();
   });
 
-  test('expanded lab-v1 entry shows "Live state" and coin link leads to /focus?symbol=', async ({
+  test('expanded lab-v1 entry shows "Live state" and coin link leads to /market/BTCUSDT', async ({
     page,
   }) => {
-    await page.goto('/signals');
+    await page.goto('/research');
     await expect(
       page.getByRole('heading', { name: 'Signals and research', exact: true })
     ).toBeVisible({ timeout: 15000 });
@@ -141,16 +142,16 @@ test.describe('Signals and research hub (/signals)', () => {
       labCard.locator('[data-testid="lab-hypothesis-row"], [role="alert"]').first()
     ).toBeVisible();
 
-    // Coin link leads to /focus?symbol=
+    // Coin link leads to /market/...
     const coinLink = labCard.getByRole('link', { name: 'BTC' }).first();
     await expect(coinLink).toBeVisible();
-    await expect(coinLink).toHaveAttribute('href', /\/focus\?symbol=/);
+    await expect(coinLink).toHaveAttribute('href', /\/market\//);
   });
 
-  test('open /signals, expand the rv-v1 re-validation entry, follow "Open the full page", and expect heading, "Test runs" and "Method"', async ({
+  test('open /research, expand the rv-v1 re-validation entry, follow "Open the full page", and expect heading, "Test runs" and "Method"', async ({
     page,
   }) => {
-    await page.goto('/signals');
+    await page.goto('/research');
     await expect(
       page.getByRole('heading', { name: 'Signals and research', exact: true })
     ).toBeVisible({ timeout: 15000 });
@@ -172,7 +173,7 @@ test.describe('Signals and research hub (/signals)', () => {
     await expect(openFullPageLink).toBeVisible();
     await openFullPageLink.click();
 
-    await expect(page).toHaveURL('/signals/rv-v1-revalidation', { timeout: 10000 });
+    await expect(page).toHaveURL('/research/rv-v1-revalidation', { timeout: 10000 });
     await expect(
       page.getByRole('heading', { name: 'Relative value rv-v1 re-validation', exact: true })
     ).toBeVisible({ timeout: 10000 });
@@ -180,11 +181,10 @@ test.describe('Signals and research hub (/signals)', () => {
     await expect(page.getByRole('heading', { name: 'Method' })).toBeVisible();
   });
 
-  test('/signals/does-not-exist shows the 404 page', async ({ page }) => {
-    await page.goto('/signals/does-not-exist');
+  test('/research/does-not-exist shows the 404 page', async ({ page }) => {
+    await page.goto('/research/does-not-exist');
     await expect(
       page.getByRole('heading', { name: 'Page not found' })
     ).toBeVisible({ timeout: 15000 });
   });
 });
-

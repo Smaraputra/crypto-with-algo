@@ -38,10 +38,10 @@ setup('register and authenticate test user', async ({ page, baseURL }) => {
   await page.getByLabel('Password').fill(TEST_USER.password);
   await page.getByRole('button', { name: 'Sign In' }).click();
 
-  // Wait for redirect to dashboard (longer timeout for cold start)
-  await expect(page).toHaveURL('/dashboard', { timeout: 30000 });
+  // Wait for redirect to market (longer timeout for cold start)
+  await expect(page).toHaveURL('/market', { timeout: 30000 });
 
-  // Verify we landed on the authenticated dashboard
+  // Verify we landed on the authenticated market page
   await expect(page.getByRole('heading', { name: 'Market' })).toBeVisible();
 
   // Save signed-in state for reuse by other test projects

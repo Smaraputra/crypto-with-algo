@@ -17,7 +17,7 @@ test.describe('Navigation feedback', () => {
       await route.continue();
     });
 
-    await page.goto('/dashboard');
+    await page.goto('/market');
     const nav = page.getByRole('navigation', { name: 'Desktop primary' });
     await expect(nav.getByRole('link', { name: 'Journal' })).toBeVisible({ timeout: 15000 });
 
