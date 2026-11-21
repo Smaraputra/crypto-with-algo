@@ -26,6 +26,14 @@ export function signalFreshness(args: {
   /** The re-arm cutoffs of bar barT (the 60th and 40th percentile for T80). */
   rearmUpper: number;
   rearmLower: number;
+  /**
+   * The cutoffs each earlier bar had on ITS OWN bar (its own window of readings), or null when that
+   * bar had too few readings to rank (it is then skipped). Absent: every earlier bar is judged on the
+   * cutoffs of bar barT. The cutoffs move a little with every bar, so a bar that was a signal on its
+   * own bar can read as "between the lines" one bar later: judging it on its own cutoffs is what the
+   * engine decided at the time (Opus review of engine version 8, 2026-11-21).
+   */
+  cutoffsAt?: (earlierBarT: number) => { upper: number; lower: number; rearmUpper: number; rearmLower: number } | null;
 }): Freshness {
   const { side, barT, barMs, maxBars, history, upper, lower, rearmUpper, rearmLower } = args;
 
@@ -70,21 +78,35 @@ export function signalFreshness(args: {
     if (value === undefined) {
       continue;
     }
+    let up = upper;
+    let lo = lower;
+    let rUp = rearmUpper;
+    let rLo = rearmLower;
+    if (args.cutoffsAt !== undefined) {
+      const own = args.cutoffsAt(targetT);
+      if (own === null) {
+        continue;
+      }
+      up = own.upper;
+      lo = own.lower;
+      rUp = own.rearmUpper;
+      rLo = own.rearmLower;
+    }
 
     if (side === 'long') {
       // Signal test comes first: a bar that is a signal bar is never read as a re-arm bar
-      if (value > upper && value > 0) {
+      if (value > up && value > 0) {
         return { fresh: false, why: 'still_on', decidedAtBarT: targetT };
       }
-      if (value <= rearmUpper || value <= 0) {
+      if (value <= rUp || value <= 0) {
         return { fresh: true, why: 'rearmed', decidedAtBarT: targetT };
       }
     } else {
       // Short side
-      if (value < lower && value < 0) {
+      if (value < lo && value < 0) {
         return { fresh: false, why: 'still_on', decidedAtBarT: targetT };
       }
-      if (value >= rearmLower || value >= 0) {
+      if (value >= rLo || value >= 0) {
         return { fresh: true, why: 'rearmed', decidedAtBarT: targetT };
       }
     }

@@ -583,7 +583,7 @@ describe('engine version 8 tests', () => {
         )
     ).toThrow(RangeError);
 
-    // episode: { rearmShift: 0.3 } on quantiles 0.8 and 0.2 throws
+    // episode: { rearmShift: 0.3, maxBars: 180 } on quantiles 0.8 and 0.2 throws
     expect(
       () =>
         new TraderEngine(
@@ -593,7 +593,7 @@ describe('engine version 8 tests', () => {
               {
                 ...base,
                 book: 't80e',
-                rule: { ...T80E_RULE, episode: { rearmShift: 0.3 } },
+                rule: { ...T80E_RULE, episode: { rearmShift: 0.3, maxBars: 180 } },
               },
             ],
           },
@@ -801,5 +801,70 @@ describe('engine version 8 tests', () => {
     expect(position.exitPlan.stopPrice).toBe(102);
     expect(setup.store.audit.filter((a) => a.kind === 'stop_trail_started')).toHaveLength(0);
     expect(position.status).toBe('open');
+  });
+
+  // ---- After the Opus review of engine version 8. ----
+
+  it('19. review: a trailed stop that fires while the time-limit exit rests as a limit closes with the reason trailing stop', async () => {
+    const setup = makeV8Setup([{ ...makeTestSetup().config.books[0], book: 't80t', rule: T80T_RULE }]);
+    const engine = new TraderEngine(setup.config, setup.deps);
+    await engine.start(T);
+    const position = await openShort(setup, engine);
+    await tickAt(setup, engine, T + 79_000, 95.9, 96.0);
+    expect(position.exitPlan.stopPrice).toBe(98);
+    // The time limit: a limit exit rests at the touch.
+    await tickAt(setup, engine, T + 6 * BAR, 96.9, 97.0);
+    await tickAt(setup, engine, T + 6 * BAR + 1000, 96.9, 97.0);
+    expect(setup.broker.resting().length).toBe(1);
+    expect(position.status).toBe('open');
+    // The bounce reaches the trailed stop while the limit rests: the limit is cancelled, the market close follows.
+    for (let i = 2; i < 8 && position.status === 'open'; i++) {
+      await tickAt(setup, engine, T + 6 * BAR + i * 1000, 98.0, 98.1);
+    }
+    expect(position.status).toBe('closed');
+    expect(position.exitReason).toBe('trailing stop');
+  });
+
+  it('20. review: an episode book reads its history maxBars bars further back, and the other books read their window as before', async () => {
+    const base = makeTestSetup().config.books[0];
+    const setup = makeV8Setup([
+      { ...base, book: 't80d', rule: T80D_RULE },
+      { ...base, book: 't80e', rule: T80E_RULE },
+    ]);
+    const reads: Array<{ fromBarT: number; toBarT: number }> = [];
+    const orig = setup.store.listReadingWindow.bind(setup.store);
+    setup.store.listReadingWindow = async (q: any) => {
+      reads.push({ fromBarT: q.fromBarT, toBarT: q.toBarT });
+      return orig(q);
+    };
+    const engine = new TraderEngine(setup.config, setup.deps);
+    await engine.start(T);
+    setup.setScoreOutcomes([scored(T, SYMBOL, -8, 100.0)]);
+    await tickAt(setup, engine, T + BAR + 75_000, 99.8, 100.0);
+    await tickAt(setup, engine, T + BAR + 76_000, 99.8, 100.0);
+    await tickAt(setup, engine, T + BAR + 77_000, 99.8, 100.0);
+    const window = T - T80D_RULE.lookbackBars * BAR;
+    const longer = window - T80E_RULE.episode!.maxBars * BAR;
+    expect(reads.map((r) => r.fromBarT)).toContain(window);
+    expect(reads.map((r) => r.fromBarT)).toContain(longer);
+    expect(new Set(reads.map((r) => r.toBarT))).toEqual(new Set([T - BAR]));
+    // The t80d decision is the same as without the episode book beside it.
+    expect(setup.store.orders.filter((o) => o.book === 't80d' && o.role === 'entry')).toHaveLength(1);
+  });
+
+  it('21. review: a failed audit write keeps the moved stop and logs its own line', async () => {
+    const setup = makeV8Setup([{ ...makeTestSetup().config.books[0], book: 't80t', rule: T80T_RULE }]);
+    const engine = new TraderEngine(setup.config, setup.deps);
+    await engine.start(T);
+    const position = await openShort(setup, engine);
+    const origAudit = setup.store.appendAudit.bind(setup.store);
+    setup.store.appendAudit = async (row: any) => {
+      if (row.kind === 'stop_trail_started') throw new Error('audit down');
+      return origAudit(row);
+    };
+    await tickAt(setup, engine, T + 79_000, 97.9, 98.0);
+    expect(position.exitPlan.stopPrice).toBe(100);
+    expect(setup.logs.some((l) => l.data?.event === 'trail_audit_error')).toBe(true);
+    expect(setup.logs.some((l) => l.data?.event === 'trail_store_error')).toBe(false);
   });
 });

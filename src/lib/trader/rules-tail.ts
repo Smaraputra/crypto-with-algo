@@ -82,7 +82,14 @@ export interface TailRuleConfig {
    */
   gate?: { reading: TailReadingKind };
   /** Engine version 8: a signal is entered only when it is the first of its episode. The re-arm lines are the entry quantiles moved this far toward the centre. Absent: every signal bar can enter, as before. */
-  episode?: { rearmShift: number };
+  episode?: {
+    rearmShift: number;
+    /**
+     * How many bars back the episode is looked for. The engine reads this many bars of readings more
+     * than the rule's window, so that every earlier bar is judged on its own cutoffs.
+     */
+    maxBars: number;
+  };
 }
 
 export type BookRuleConfig = ControlRuleConfig | TailRuleConfig | FlipRuleConfig;
@@ -138,6 +145,12 @@ export const T80D_RULE: TailRuleConfig = {
  * Engine version 8, unvalidated, run by the owner's override of 2026-11-21 as a forward record paired with t80d:
  * the t80d signal and managed plan with a trailing stop of 2 median true ranges.
  */
+/**
+ * How many 4h bars back an episode book looks for the bar that ended the last episode: 180 bars, 30
+ * days. A signal with no such bar in 30 days is not fresh.
+ */
+export const EPISODE_MAX_BARS = 180;
+
 export const T80T_RULE: TailRuleConfig = {
   ...T80D_RULE,
   ruleId: 't80t-trend-tail-trail-perp-4h',
@@ -153,7 +166,7 @@ export const T80E_RULE: TailRuleConfig = {
   ...T80D_RULE,
   ruleId: 't80e-trend-tail-episode-perp-4h',
   book: 't80e',
-  episode: { rearmShift: 0.2 },
+  episode: { rearmShift: 0.2, maxBars: EPISODE_MAX_BARS },
 };
 
 /**
@@ -165,7 +178,7 @@ export const T80X_RULE: TailRuleConfig = {
   ruleId: 't80x-trend-tail-trail-episode-perp-4h',
   book: 't80x',
   managed: { ...T80D_RULE.managed!, trail: { activateUnits: 2, distanceUnits: 2 } },
-  episode: { rearmShift: 0.2 },
+  episode: { rearmShift: 0.2, maxBars: EPISODE_MAX_BARS },
 };
 
 /**
@@ -401,6 +414,8 @@ export function tailEntries(args: {
   }
   if (config.episode !== undefined) {
     if (
+      !Number.isInteger(config.episode.maxBars) ||
+      config.episode.maxBars < 1 ||
       !Number.isFinite(config.episode.rearmShift) ||
       config.episode.rearmShift <= 0 ||
       !(config.upperQ - config.episode.rearmShift > config.lowerQ + config.episode.rearmShift)
@@ -580,12 +595,21 @@ export function tailEntries(args: {
           side,
           barT: args.barT,
           barMs,
-          maxBars: config.lookbackBars,
+          maxBars: config.episode.maxBars,
           history: row.history,
           upper: c.upper,
           lower: c.lower,
           rearmUpper: rearmCutoffs.upper,
           rearmLower: rearmCutoffs.lower,
+          // Each earlier bar on its own window, as the engine judged it on that bar. The engine reads
+          // maxBars bars of readings more than the window, so these windows are complete.
+          cutoffsAt: (earlierBarT) => {
+            const ep = config.episode!;
+            const own = tailCutoffs(row.history, { barT: earlierBarT, barMs, lookbackBars: config.lookbackBars, minReadings: config.minReadings, upperQ: config.upperQ, lowerQ: config.lowerQ });
+            const ownRearm = tailCutoffs(row.history, { barT: earlierBarT, barMs, lookbackBars: config.lookbackBars, minReadings: config.minReadings, upperQ: config.upperQ - ep.rearmShift, lowerQ: config.lowerQ + ep.rearmShift });
+            if (own.upper === null || own.lower === null || ownRearm.upper === null || ownRearm.lower === null) return null;
+            return { upper: own.upper, lower: own.lower, rearmUpper: ownRearm.upper, rearmLower: ownRearm.lower };
+          },
         });
       }
 

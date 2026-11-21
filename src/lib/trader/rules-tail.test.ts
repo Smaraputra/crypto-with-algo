@@ -826,7 +826,7 @@ describe('trader rules: tail rule', () => {
         ...T80D_RULE,
         ruleId: 't80e-trend-tail-episode-perp-4h',
         book: 't80e',
-        episode: { rearmShift: 0.2 },
+        episode: { rearmShift: 0.2, maxBars: 180 },
       });
 
       expect(T80X_RULE).toEqual({
@@ -837,7 +837,7 @@ describe('trader rules: tail rule', () => {
           ...T80D_RULE.managed!,
           trail: { activateUnits: 2, distanceUnits: 2 },
         },
-        episode: { rearmShift: 0.2 },
+        episode: { rearmShift: 0.2, maxBars: 180 },
       });
     });
 
@@ -1136,7 +1136,7 @@ describe('trader rules: tail rule', () => {
 
       expect(() =>
         tailEntries({
-          config: { ...base, episode: { rearmShift: 0 } },
+          config: { ...base, episode: { rearmShift: 0, maxBars: 180 } },
           barT,
           now: barClose + 60_000,
           readings,
@@ -1147,7 +1147,7 @@ describe('trader rules: tail rule', () => {
 
       expect(() =>
         tailEntries({
-          config: { ...base, episode: { rearmShift: -0.1 } },
+          config: { ...base, episode: { rearmShift: -0.1, maxBars: 180 } },
           barT,
           now: barClose + 60_000,
           readings,
@@ -1158,7 +1158,7 @@ describe('trader rules: tail rule', () => {
 
       expect(() =>
         tailEntries({
-          config: { ...base, episode: { rearmShift: Number.NaN } },
+          config: { ...base, episode: { rearmShift: Number.NaN, maxBars: 180 } },
           barT,
           now: barClose + 60_000,
           readings,
@@ -1169,7 +1169,7 @@ describe('trader rules: tail rule', () => {
 
       expect(() =>
         tailEntries({
-          config: { ...base, episode: { rearmShift: 0.3 } },
+          config: { ...base, episode: { rearmShift: 0.3, maxBars: 180 } },
           barT,
           now: barClose + 60_000,
           readings,
@@ -1180,7 +1180,7 @@ describe('trader rules: tail rule', () => {
 
       expect(() =>
         tailEntries({
-          config: { ...base, episode: { rearmShift: 0.2 } },
+          config: { ...base, episode: { rearmShift: 0.2, maxBars: 180 } },
           barT,
           now: barClose + 60_000,
           readings,

@@ -495,4 +495,25 @@ describe('episode', () => {
     // Short: -30 is not below the line -30.
     expect(signalFreshness({ ...base, side: 'short', history: [{ barT: k1, value: -30 }, { barT: k2, value: -5 }] })).toEqual({ fresh: true, why: 'rearmed', decidedAtBarT: k2 });
   });
+
+  it('14. review: an earlier bar is judged on its OWN cutoffs when they are given, so a drifted line never re-opens an episode', () => {
+    const k1 = currentBarT - barMs;
+    const k2 = currentBarT - 2 * barMs;
+    const base = { side: 'long' as const, barT: currentBarT, barMs, maxBars: 5, upper: 29.85, lower: -30, rearmUpper: 10, rearmLower: -10 };
+    const history = [
+      { barT: k1, value: 29.84 }, // a signal on its own bar (its line was 29.83), "between" on today's line 29.85
+      { barT: k2, value: 5 }, // a re-arm bar behind it
+    ];
+    // On today's cutoffs alone the drifted bar is skipped and the episode looks new: the fault.
+    expect(signalFreshness({ ...base, history })).toEqual({ fresh: true, why: 'rearmed', decidedAtBarT: k2 });
+    // On its own cutoffs it is the signal that opened this episode.
+    const own = (t: number) => (t === k1 ? { upper: 29.83, lower: -30, rearmUpper: 10, rearmLower: -10 } : { upper: 29.85, lower: -30, rearmUpper: 10, rearmLower: -10 });
+    expect(signalFreshness({ ...base, history, cutoffsAt: own })).toEqual({ fresh: false, why: 'still_on', decidedAtBarT: k1 });
+    // A bar whose own cutoffs cannot be ranked (too few readings) is skipped.
+    expect(signalFreshness({ ...base, history, cutoffsAt: (t) => (t === k1 ? null : own(t)) })).toEqual({ fresh: true, why: 'rearmed', decidedAtBarT: k2 });
+    // The re-arm line is its own too.
+    const short = { ...base, side: 'short' as const, upper: 30, lower: -30 };
+    const rearmOwn = (t: number) => ({ upper: 30, lower: -30, rearmUpper: 10, rearmLower: t === k1 ? -12 : -8 });
+    expect(signalFreshness({ ...short, history: [{ barT: k1, value: -11 }, { barT: k2, value: -40 }], cutoffsAt: rearmOwn })).toEqual({ fresh: true, why: 'rearmed', decidedAtBarT: k1 });
+  });
 });

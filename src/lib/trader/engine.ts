@@ -702,6 +702,10 @@ export class TraderEngine {
             if (!(typeof shift === 'number' && Number.isFinite(shift) && shift > 0 && r.lowerQ + shift < r.upperQ - shift)) {
               throw new RangeError(`book ${b.book} episode rearmShift must be > 0 and keep the re-arm lines apart`);
             }
+            const maxBars = r.episode?.maxBars;
+            if (!(Number.isInteger(maxBars) && (maxBars as number) >= 1 && (maxBars as number) <= r.lookbackBars)) {
+              throw new RangeError(`book ${b.book} episode maxBars must be a whole number from 1 to lookbackBars`);
+            }
           }
         }
       }
@@ -1597,8 +1601,11 @@ export class TraderEngine {
                 let reading = currentOf(o.symbol);
                 let history: Array<{ barT: number; value: number }> = [];
                 const fromBarT = barT - rule.lookbackBars * barMs;
+                // Engine version 8: an episode rule judges each earlier bar on its own window, so it
+                // reads episode.maxBars bars more. Every other use filters the rows by its own window.
+                const historyFromBarT = rule.episode !== undefined ? fromBarT - rule.episode.maxBars * barMs : fromBarT;
                 if (historyTrusted && reading !== null) {
-                  const read = await readWindow(o.symbol, rule.reading, fromBarT, {});
+                  const read = await readWindow(o.symbol, rule.reading, historyFromBarT, {});
                   if (read.ok) {
                     history = read.rows;
                   } else {
@@ -2322,7 +2329,7 @@ export class TraderEngine {
         caps: bookConfig.caps,
         filter: this.deps.filters().get(position.symbol),
         ruleId: x.ruleId,
-        reason: isStop ? PROTECTIVE_STOP_REASON : x.reason,
+        reason: isStop ? this.stopReasonOf(bookConfig, position) : x.reason,
         now,
         sentAt: this.sendAt(position.symbol, now),
         caller: 'engine',
@@ -2576,6 +2583,13 @@ export class TraderEngine {
     return filled;
   }
 
+  /** The exit reason of a stop that fired: 'trailing stop' once the book's trail had moved it, else 'protective stop'. */
+  private stopReasonOf(bookConfig: EngineBookConfig, position: TraderPositionRecord | undefined): string {
+    const rule = bookConfig.rule;
+    const trail = rule !== null && (rule.kind === 'tail' || rule.kind === 'flip') ? rule.managed?.trail : undefined;
+    return trail !== undefined && trailIsActive(position, trail) ? TRAILING_STOP_REASON : PROTECTIVE_STOP_REASON;
+  }
+
   /**
    * Engine version 8, a trailing book: moves the stop of each open position that a fresh quote lets
    * move, stores it on the position, and returns the positions as they stand afterwards. A stop is
@@ -2646,8 +2660,10 @@ export class TraderEngine {
         const wasActive = trailIsActive(position, plan);
         out[idx] = { ...position, exitPlan };
         if (stopMoved && !wasActive) {
-          // Once per position: the moment its trail took over from the entry stop.
-          await this.deps.store.appendAudit({
+          // Once per position: the moment its trail took over from the entry stop. A failed audit
+          // write is its own log line: the stop has moved.
+          try {
+            await this.deps.store.appendAudit({
             t: now,
             kind: 'stop_trail_started',
             caller: 'engine',
@@ -2655,7 +2671,10 @@ export class TraderEngine {
             book,
             symbol: position.symbol,
             detail: { positionId: position.positionId, entryStop: w.stopPrice, stopPrice: exitPlan.stopPrice, best: exitPlan.trail!.best, unit: w.trail.unit },
-          });
+            });
+          } catch (err) {
+            this.log('error', { event: 'trail_audit_error', book, positionId: position.positionId, error: String(err) });
+          }
         }
       } catch (err) {
         const lastLog = this.lastExitSkipLog.get(`trail:${position.positionId}`) ?? -Infinity;
@@ -2743,10 +2762,7 @@ export class TraderEngine {
               caps: bookConfig.caps,
               filter: this.deps.filters().get(position.symbol),
               ruleId: rule.ruleId,
-              reason:
-                managed.trail !== undefined && trailIsActive(watched.find((w) => w.positionId === hit.positionId), managed.trail)
-                  ? TRAILING_STOP_REASON
-                  : PROTECTIVE_STOP_REASON,
+              reason: this.stopReasonOf(bookConfig, watched.find((w) => w.positionId === hit.positionId)),
               now,
               sentAt: this.sendAt(position.symbol, now),
               caller: 'engine',

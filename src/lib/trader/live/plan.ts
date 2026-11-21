@@ -171,7 +171,16 @@ export function planLiveEntry(input: LiveEntryInput): LiveEntryPlan {
   }
 
   // 3. Protective stop presence
-  const stopPriceRaw = input.position.exitPlan.stopPrice;
+  // Engine version 8: a trailing paper book may already have moved its stop when the follower reads
+  // it. The follower sizes on, and places its venue stop at, the ENTRY stop, two trail units from the
+  // paper entry (Opus review of engine version 8).
+  const trail = input.position.exitPlan.trail;
+  const stopPriceRaw =
+    trail !== undefined && trail !== null && Number.isFinite(trail.unit) && trail.unit > 0
+      ? input.position.side === 'long'
+        ? input.position.entryPrice - 2 * trail.unit
+        : input.position.entryPrice + 2 * trail.unit
+      : input.position.exitPlan.stopPrice;
   if (typeof stopPriceRaw !== 'number' || !Number.isFinite(stopPriceRaw) || !(stopPriceRaw > 0)) {
     return { action: 'skip', reason: 'no_stop', plan: null };
   }
