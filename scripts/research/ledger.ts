@@ -174,6 +174,13 @@ export const LEDGER: readonly LedgerEntry[] = [
     source:
       'scripts/research/pilot-p1.ts PILOT_P1_LOCK (signed by the owner 2026-11-15): policy P1-A (4h trend-category tail rule, per-coin trailing cutoffs) and its control (v8 composite calls beyond 28), one run on datasets e84cd66dbe01 and 11c87b9c8a97 for 2022-01-01 to 2026-06-30. The six views per policy (stressed costs, long, short, BTC-hedged) and the power statement are views of the two trials and add none. It picks the paper engine first rule and proves no edge.',
   },
+  {
+    id: 'horizon-f1',
+    date: '2026-11-21',
+    trials: 3,
+    source:
+      'scripts/research/py/horizon/f1/lock.py (LEDGER_ID horizon-f1, TRIAL_IDS F-5, F-10 and F-30, first signature by the owner 2026-11-21 on spec digest e39bc32f51b4...9be8): a prospective forecast of the Lighter mid price over the next 5, 10 and 30 seconds from the Lighter and Binance order books of the quote tape, traded on BTC, ETH and SOL by a taker order that fills after the venue delay (FILL_DELAY_MS 600). Read span 2026-11-22 to 2026-12-26, judged on 2026-11-29 to 2026-12-26, one read, three trials at level 0.05 / 3. Charged at registration, before any row of the read span exists. Registration anchor: scripts/research/py/records/horizon_f1_registration.json.',
+  },
 ];
 
 /** Sum of trials over the ledger, or over the entries up to and including `throughId`. */

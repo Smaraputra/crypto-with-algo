@@ -1,0 +1,32 @@
+{
+ "dates": {
+  "hard_last_date": "2026-12-26",
+  "judge_first_date": "2026-11-29",
+  "judge_last_date": "2026-12-26",
+  "read_first_date": "2026-11-22"
+ },
+ "ledger_id": "horizon-f1",
+ "ledger_total_after": 4517,
+ "markets_file": "~/lighter-track/tools/tape-markets.json on the recording server (held by no commit)",
+ "markets_sha256": "7f7fec3a2674f4f4fb245fcc99c2cc078f0c836d6b89317da5b696350dbe5b14",
+ "measurement_record": "scripts/research/py/records/horizon_f1_stream_measure.json",
+ "measurement_record_sha256": "1993017c0c8f7af1a0b0901439f9dd241c632effee9876bb1897a7ee2ad2165d",
+ "measurement_script": "scripts/research/py/horizon/f1_stream_measure.py",
+ "measurement_script_commit": "c4d8c0eff34a6da1c0a7b049059dcad65c30075c",
+ "owner_signature": {
+  "date": "2026-11-21",
+  "fill_delay_ms": 600,
+  "how": "wrote 'sign off' in the Claude Code chat (2026-11-21) after the summary of the lock with its spec digest, then answered 'I sign, 600 ms (Recommended)' to the signature question that named the digest and FILL_DELAY_MS 600",
+  "kept_training_days": "5 of the 6 measured days (2026-11-19 is not kept)",
+  "prediction": "see PREDICTION in lock.py (a constant of the signed text), registered before any row of the read span exists",
+  "spec_digest": "e39bc32f51b4803313c06b529fd6ec254407d82bf335aba740d7b3b63b439be8"
+ },
+ "recorder_code_last_changed_commit": "2dbdea532ef1a80baf4cea48857ec51e5e23aadc",
+ "recorder_commit": "5b38495705910c1023c9f61cbe830d85d99cbc70",
+ "recorder_commit_note": "the commit of main deployed on the recording server when this anchor was written (read there on 2026-11-21 04:44 UTC); no commit in 2dbdea53..5b384957 touches src/lib/tape-recorder, scripts/ops/tape-recorder.ts or src/lib/market-recorder",
+ "registered_utc": "2026-11-21T04:48:04Z",
+ "spec_commit": "3d268f3984d9821a3a3b40212a113fb141e5b63a",
+ "spec_digest": "e39bc32f51b4803313c06b529fd6ec254407d82bf335aba740d7b3b63b439be8",
+ "tape_fast_coins": "BTC,ETH,SOL",
+ "trials": 3
+}
