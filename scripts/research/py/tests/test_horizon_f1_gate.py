@@ -179,6 +179,17 @@ def test_kept_day_threshold_is_exactly_eighty_percent():
 
     assert all(gate.kept_training_days(provider_with(69_120)).values())
     assert not any(gate.kept_training_days(provider_with(69_119)).values())
+    # asked for some days only: the others are not kept, and the provider is never asked about them
+    some = data.span_dates()[:2]
+    asked: list = []
+
+    def counting(day, coin):
+        asked.append(day)
+        return provider_with(69_120)(day, coin)
+
+    part = gate.kept_training_days(counting, some)
+    assert set(part) == set(data.span_dates()) and [d for d in part if part[d]] == list(some)
+    assert set(asked) == set(some)
 
 
 def test_training_days_and_judged_days():

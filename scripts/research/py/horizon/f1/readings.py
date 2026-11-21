@@ -14,10 +14,14 @@ R1.1 "hourly gzip JSON Lines files ... in parts (-HH, -HH.part2, ...)". A file b
      without a part suffix is part 1. Files are read in the order (day folder, hour, part number, name), lines in
      file order. Any other name (.tmp, .crashed-*, .failed-*, another stream) is never opened.
 R1.2 "nothing dated before READ_FIRST_DATE or after HARD_LAST_DATE is ever read". Only the day folders
-     READ_FIRST_DATE to HARD_LAST_DATE are opened. A row is placed by its own t. The recorder files a row by its own
-     t (src/lib/tape-recorder/file-sink.ts), so a row whose t lies outside the UTC day of its folder is not expected:
-     such a row is dropped and counted, and the count is in the result (a dropped row is a missing row, which never
-     helps a trade). A print is treated in the same way by its exchange time t.
+     READ_FIRST_DATE to HARD_LAST_DATE are opened. A row is placed by its own t. The recorder files a quote row by
+     its own t (src/lib/tape-recorder/file-sink.ts), so a quote row whose t lies outside the UTC day of its folder is
+     not expected: such a row is dropped and counted, and the count is in the result (a dropped row is a missing row,
+     which never helps a trade). The recorder files a PRINT by its receipt recv (recorder.ts), so a print received
+     after midnight with an exchange time in the last seconds of the day before lies in the next day's folder. A
+     folder therefore keeps the prints whose t lies in [its day start - 30 s, its day end), 30 s being the longest
+     look-back of a print feature, and the folder of READ_FIRST_DATE keeps [its day start, its day end) only.
+     Folders do not overlap in recv, so no print is counted twice. Any other print is dropped and counted.
 R1.3 A blank line is skipped. A line that parses to something other than a JSON object is skipped and counted. A line
      that does not parse ends its file (R1.7). A row whose coin is not one of COINS claims nothing. A quote row claims
      a tick when its t and its st are integers (not booleans) and t is divisible by TICK_MS, as in the measurement of
@@ -44,21 +48,32 @@ R1.10 "every file it reads matches the tape manifest and the hash log" and "no f
      starts with one of the three stream names followed by "-", published or not (.tmp, .crashed-*, .failed-*), with
      a flag saying whether R1.1 reads it. The run stops before any statistic when: a name of that kind is in a folder
      and not in the manifest, a manifest file that R1.1 reads is missing, or its bytes, sha256 or row count differ,
-     a file that R1.1 reads has no line in the hash log, its bytes or sha256 differ from its hash-log line, or the
-     hash log holds two lines for one name that disagree.
+     a file that R1.1 reads has no line in the hash log, its bytes or sha256 differ from its hash-log line, the
+     hash log holds two lines for one name that disagree, or the hash log names a file of a read-span day that has
+     no manifest line (a file that was published and logged and has gone since: the hash job logs exactly the
+     published names R1.1 reads). The span readers hash a file's bytes and parse those same bytes.
 R1.11 "written or printed any statistic of the read span": a statistic is any number derived from rows of the read
      span, counts included. Until every guard has passed and the result file is written, the run prints file names,
-     stage names and elapsed time only.
+     stage names and elapsed time only. A failed run prints the kind of its error and where it arose, never its
+     message, and a guard message names a file and never a count.
 R1.12 The row counts of the manifest are compared after the ingest and before any fit: the ingest turns each day into
      features in the run's work folder, and no number of it reaches the output before the comparison has passed. A
      difference stops the run there.
-R1.13 [COST] A run takes days and can be interrupted (the recording server restarts itself for upgrades). It keeps
-     what it has finished in its work folder: the features of the days once the row counts have passed (a marker
-     file), and the numbers of every finished null draw (R5.7). A new start of the same command on the same work
-     folder checks both anchors, the code digest, the manifest and the hash log again, continues from there and
-     computes nothing a second time. Every start is written to an attempts log before the pipeline is entered, and
-     the result lists the starts and says "resumed" when there was more than one. No number depends on where a run
-     was interrupted, so a resumed run is the same run.
+R1.13 [COST] [RESULT] A run takes days and can be interrupted (the recording server restarts itself for upgrades).
+     It keeps what it has finished in its work folder: the features of the days once the row counts have passed (a
+     marker file), and the numbers of every finished null draw (R5.7). A new start of the same command on the same
+     work folder checks both anchors, the code digest, the manifest and the hash log again, continues from there and
+     computes nothing a second time. A work folder belongs to one code and one tape: its first start writes an
+     identity (lock_digest, spec_digest, the sha256 of every file read, of the gap lines and of the manifest, the
+     draws and the days), and a start whose identity differs in anything is refused, so an amended code never
+     continues an older code's work. An ingest that stopped before its marker starts again from the first day on a
+     cleared folder. Every start, with its time, git head and code digest, is written to an attempts log before the
+     pipeline is entered, and the result lists the starts and says "resumed" when there was more than one. No number
+     depends on where a run was interrupted, so a resumed run is the same run. THE WORK FOLDER holds numbers of the
+     read span before the result exists (features, the day notes with their descriptive sums, the fee-class moves,
+     the null draws). They are working files of the run, not "written" in the sense of rule 10, and nobody opens
+     them before the result file exists. A run that stops after its ingest is an attempt of the first real run: it
+     is continued, or after an amendment the owner signs run again in a new work folder, the old one being kept.
 
 RULE 2, DECISION TIMES
 
@@ -132,9 +147,9 @@ R4.6 [RESULT] "a coin left out of the final fit has no forecast and no trade on 
      have. This is not expected to occur (a day with a model has three kept training days of at least 69,120 usable
      seconds a coin). The report counts such seconds, and any above zero is named beside the verdict.
 R4.7 The descriptive horizons (1, 2, 60) are fitted by the same procedure. They have no trade.
-R4.8 Sums run over rows in the order (day, coin, second) with a single-threaded BLAS (the run sets
-     OPENBLAS_NUM_THREADS, OMP_NUM_THREADS and MKL_NUM_THREADS to 1 before numpy is imported), so a rerun gives the
-     same bits on the same image.
+R4.8 Sums run in a fixed order (coin, then day, then second) with a single-threaded BLAS: run.py sets
+     OPENBLAS_NUM_THREADS, OMP_NUM_THREADS and MKL_NUM_THREADS to 1 above its imports, and the command run refuses
+     to start when numpy was loaded earlier without them. So a rerun gives the same bits on the same image.
 R4.9 [RESULT] THE FORECAST TRANSFORM. A row's features are centred and divided with a fit's means and deviations,
      then each scaled feature is clipped to [-SCALED_CLIP, SCALED_CLIP], then the features zeroed in that fit are set
      to 0. "clipped to [-5, 5]" in the forecast sentence speaks of x: the forecast f_h itself is never clipped. The
@@ -203,6 +218,10 @@ R6.10 A trade belongs to the UTC day of its decision second t. An exit whose fil
 R6.11 "For a run with another fill delay D": T_e = t + D, T_x = E + 1,000 h + D, the earliest match is
       s + D - (FILL_DELAY_MS - VENUE_HOLD_MS - LATENCY_P90_MS). FILL_SEARCH_MS, ENTRY_GAP_S and HOUR_BLOCK_S are
       unchanged, and so are the forecasts and c_t.
+R6.12 A sell price that R6.5 or R6.6 would put at zero or below (an unclipped spread of 10,000 bps or more, or an
+      rt100 of 20,000 bps or more: a book with nothing near its mid) is no price, and its logarithm would stop the
+      run. Such a sell is priced at SELL_PRICE_FLOOR x the row's mid, a loss of about 92,000 bps on the trade: the
+      reading worse for the trade that still gives a number.
 
 RULE 7, CLAUSES
 
@@ -225,7 +244,8 @@ R7.5 [RESULT] The bars of clauses (a) and (e) are compared with the mean as nump
 RULE 8, REPORTED AND NOT JUDGED (definitions the text does not give, none of them touches a verdict)
 
 R8.1 "the result" of a descriptive run is its counts (signals, entry orders, lost, MOVED, FALLBACK, CROSSED, trades),
-     the mean net return per trade and the mean of V. No bound is computed for it.
+     the mean net return per trade and the mean of V. No bound is computed for it. The mean of V of a subset of days
+     is taken over that subset's days only. "by day" is a summary of the trades decided on each day.
 R8.2 "fills at 300, 400, 500, 700, 1,000 and 1,500 ms" are runs of R6.11. A run with D below VENUE_HOLD_MS +
      LATENCY_P90_MS is labelled "earlier than the venue allows". "the signal threshold at 0.5, 1.5 and 2 times the
      spread" replaces c_t by m x c_t in R6.1.
@@ -246,10 +266,13 @@ R8.8 "a run the account could follow": the judged run already bets 10 USD, so th
      largest number of orders (entries and exits, by sending time) in any calendar minute against 60.
 R8.9 COST BY CLOCK is taken over the whole seconds of the 28 judged days whose Lighter row is present: the unclipped
      spread, and |10,000 x ln(mid(t + 400 ms) / mid(t))| when the row at t + 400 ms is present too.
-R8.10 THE DELAY BY FEE CLASS, over the prints of type "trade" with exchange time in the 28 judged days: u is the
+R8.10 THE DELAY BY FEE CLASS, over the prints of type "trade" of the 28 judged days' folders (R1.2): u is the
       largest tick at or below the print's recv, the move is 10,000 x ln(mid of the Lighter state at u / mid of the
       state at u - FILL_DELAY_MS), signed plus for a taker buy. Classes: no tfee (key missing or null), tfee equal
       to zero, tfee above zero. Mean, median and count by coin and class.
+R8.11 "the forecast's standard deviation in bps against the spread": per horizon and coin, over the seconds with a
+      forecast of the judged days with a model, the standard deviation of the full model's forecast in bps (around
+      its own mean, n in the divisor), the mean spread c_t of rule 6 at the same seconds, and their ratio.
 
 RULE 9, THE SYNTHETIC DRY RUN
 
@@ -269,19 +292,29 @@ R9.3 "It must refuse to read a real tape folder": the dry run takes no tape argu
      path that cannot reach the tape. No marker file is trusted.
 R9.4 THE PLANTED LINK. The planted feature is the Lighter imbalance l_imb. The generator draws z(t) for every whole
      second and coin, independent of everything else, and sets the sizes of the Lighter row at tick t so that its
-     imb is z(t). The Lighter mid then takes one jump of beta_coin x z(t) bps at tick t + FILL_DELAY_MS + 100, the
-     first tick of every target window that starts at t. Jumps of earlier seconds lie at or before t - 300 ms, and
-     jumps of later seconds are independent of everything known at t, so the generator's exact conditional mean of
-     y_h(t) is beta_coin x z(t) at every horizon. beta_coin is set so that beta^2 var(z) is 1% of the variance of
-     y_10. "true R2" is therefore defined on the pipeline's own feature value and on the target of rule 4.
-R9.5 THE CANARY. A second factor c(t), independent of z, adds a jump of the same size at tick t + FILL_DELAY_MS + 200
-     and is written only where a correct pipeline may not look at second t: in the sizes of the Lighter and Binance
-     rows at tick t + 100, and in a print with exchange time before t and recv after the decision instant. A
-     pipeline that takes a row after t as the book at t, or counts a print received after the decision instant,
-     gains R2 above the oracle. WHAT IT DOES NOT CATCH: a size written into one row cancels out of the order-flow
-     term (it enters once as the next row and once as the previous row), so a window that reaches one tick past t
-     gains nothing from the canary's rows. A mid read after t + FILL_DELAY_MS is caught by the planted jump itself,
-     which then shows in a return feature and lifts R2 far above the oracle.
+     imb is z(t). The Lighter mid then takes one jump of beta x z(t) bps at tick t + FILL_DELAY_MS + 100, the
+     first tick of every target window that starts at t. The jumps of earlier seconds lie before t, and the jumps of
+     later seconds are independent of everything known at t, so the generator's exact conditional mean of y_h(t)
+     given what a correct pipeline sees at t is beta x z(t) at every horizon. beta (synth.beta_bps) is set so that
+     beta^2 var(z) is 1% of the variance of y_10 with every jump of R9.5 counted. "true R2" is therefore defined on
+     the pipeline's own feature value and on the target of rule 4.
+R9.5 THE TRAPS, three factors a correct pipeline cannot use, each in both tapes, independent of z and of each other
+     except the anchor. Each is built so that a known kind of error lifts the R2 at 10 s above the oracle.
+     THE CANARY c(t) adds a jump of 1.5 x beta x c(t) at tick t + FILL_DELAY_MS + 200 and is written only where a
+     correct pipeline may not look at second t: in the sizes of the Lighter and Binance rows at tick t + 100, and in
+     a print with exchange time before t and recv after the decision instant. A pipeline that takes the row after t
+     as the book at t, or counts a print received after the decision instant, gains R2 above the oracle; a swap of
+     the planted row for the canary's gives about 2.25 times the oracle, the jump being 1.5 times as large.
+     THE LOOK FACTOR q(t) adds a jump of beta x q(t) / 2 at tick t + 100 and another at tick t + FILL_DELAY_MS + 100. A
+     correct pipeline sees neither before its decision, and both lie before the target windows of later seconds. A
+     feature that reads a mid from after t (at t + 100 to t + FILL_DELAY_MS) sees the first and predicts the second
+     (a quarter of the oracle's R2 on top of it, about 25 times the band DRY_R2_ABOVE).
+     THE ANCHOR adds a jump of beta x z(t) / 2 at tick t + 300, before the fill tick. A target measured from the
+     state at t in place of t + FILL_DELAY_MS holds it, so z(t) predicts that target about twice as well.
+     WHAT IT DOES NOT CATCH: a size written into one row cancels out of the order-flow term (it enters once as the
+     next row and once as the previous row), so an order-flow window that ends at t + 200 or later gains nothing from
+     the canary's rows; one that ends at t + 100 gains half the canary. A mid read after t + FILL_DELAY_MS is caught
+     by the planted jump itself, which then shows in a return feature and lifts R2 far above the oracle.
 R9.6 [COST] "the whole pipeline must recover the planted fit against its own shift null and must find no fit when the
      planted link is removed": two complete runs of the run command's pipeline (six horizons, both nulls, the trade
      rule and the report), one with the link and one with beta zero (the canary stays). THE ORACLE of a horizon is
@@ -290,11 +323,15 @@ R9.6 [COST] "the whole pipeline must recover the planted fit against its own shi
      max(DRY_R2_SLACK_ABS, DRY_R2_SLACK_REL x oracle) and at most the oracle plus DRY_R2_ABOVE, and the mean gross
      return at the mid of trial F-10 is above zero. Without the link, the fit gate does not hold at 10 seconds and
      the R2 is at most DRY_R2_ABOVE at each of the six horizons. Gates that hold without the link at another horizon
-     are reported (one in twenty is expected by chance at each).
+     are reported (one in twenty is expected by chance at each). Decided before any dry run: when the ONLY failing
+     check is the gate without the link at 10 seconds, and every R2 without the link is at most DRY_R2_ABOVE, that
+     is the one-in-twenty chance of a correct pipeline. The dry run is then repeated once, with the generator seed
+     SEED + 1 (synth.SEEDS), both results are reported, and the repeat decides. Any other failure is a defect to be
+     found and fixed in the code, followed by a new dry run of the new code.
 R9.7 A dry run with fewer null draws than FIT_NULL_DRAWS is a smoke run of the wiring: its result says "registered":
      false, and it is not the dry run of rule 9. The command run has no such option. After the oracle of a run is
-     computed the dry run deletes that run's synthetic tape and feature store (several GB), and keeps its notes,
-     null draws and oracle files.
+     computed, or when the run fails, the dry run deletes that run's synthetic tape and feature store (several GB),
+     and keeps its notes, null draws and oracle files.
 """
 
 from __future__ import annotations
@@ -318,6 +355,7 @@ __all__ = [
     "PLANTED_FEATURE",
     "PLANTED_HORIZON_S",
     "PLANTED_R2",
+    "SELL_PRICE_FLOOR",
     "SPAN_DAYS",
     "THRESHOLD_MULTIPLES",
 ]
@@ -351,6 +389,8 @@ EARLIEST_MATCH_MS = lock.VENUE_HOLD_MS + lock.LATENCY_P90_MS
 
 # R8.2
 DESCRIPTIVE_FILL_DELAYS_MS = (300, 400, 500, 700, 1_000, 1_500)
+# R6.12: the lowest price a sell can get, as a share of its row's mid.
+SELL_PRICE_FLOOR = 1e-4
 THRESHOLD_MULTIPLES = (0.5, 1.5, 2.0)
 
 # R8.5: traded coin -> the coin whose forecast it trades.

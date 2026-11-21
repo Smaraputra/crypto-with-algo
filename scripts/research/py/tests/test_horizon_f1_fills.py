@@ -202,6 +202,28 @@ def test_row_price_and_the_size_rule():
     assert fills.move_by_spread(g, 0, 50.0, False) == pytest.approx(50.0 * (1.0 - spread / 10_000.0), rel=1e-15)
 
 
+def test_a_sell_into_an_empty_book_gets_the_floor_and_not_a_crash():
+    # R6.12: a price at or below zero is no price; the floor is a near-total loss
+    assert readings.SELL_PRICE_FLOOR == 1e-4
+    g = flat_grid(3, bid=100.0, ask=100.02, size=5.0)
+    mid = 100.01
+    g.bid_sz[0] = 0.0999  # the bid side is too small for the bet: rt100 decides
+    for rt in (20_000.0, 30_000.0):
+        g.rt100[0] = rt
+        assert fills.row_price(g, 0, False) == (pytest.approx(1e-4 * mid, rel=1e-15), True)
+    g.rt100[0] = 19_999.0  # a price above zero stays as the formula gives it, even below the floor
+    assert fills.row_price(g, 0, False)[0] == pytest.approx(mid * 0.5e-4, rel=1e-9)
+    g.rt100[0] = 10_000.0
+    assert fills.row_price(g, 0, False)[0] == pytest.approx(mid * 0.5, rel=1e-15)
+    # a spread of 100% or more moves a sell to zero: floored too (bid 1, ask 3: spread 10,000 bps)
+    g.bid[1], g.ask[1] = 1.0, 3.0
+    assert fills.spread_bps(g, 1) == pytest.approx(10_000.0)
+    assert fills.move_by_spread(g, 1, 1.0, False) == pytest.approx(1e-4 * 2.0, rel=1e-15)
+    g.bid[2], g.ask[2] = 1.0, 2.9  # spread just under 10,000 bps: the moved price stays positive and is kept
+    assert fills.move_by_spread(g, 2, 1.0, False) == pytest.approx(1.0 - fills.spread_bps(g, 2) / 10_000.0, rel=1e-12)
+    assert fills.move_by_spread(g, 1, 3.0, True) == pytest.approx(6.0, rel=1e-15)  # a buy has no floor
+
+
 # ---------------------------------------------------------------- the four cases by hand
 
 

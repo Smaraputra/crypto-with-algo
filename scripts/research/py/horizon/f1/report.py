@@ -292,13 +292,23 @@ def max_orders_per_minute(table: Table) -> int:
     return int(np.max(minute_counts))
 
 
-def summary(table: Table) -> dict[str, object]:
+def summary(table: Table, keep: np.ndarray | None = None) -> dict[str, object]:
     """{"counts": counts(table), "net": returns(net of trades), "gross": returns(gross of trades),
     "spread_paid_mean": mean of (gross - net) over trades (NaN without a trade), "v": day_values as a list,
-    "v_mean": mean of day_values (NaN when n_days == 0), "trades_by_day": list of ints,
-    "by_coin": {coin: returns(net of its trades)}, "by_side": {"long": ..., "short": ...},
-    "by_hour": list of 24 returns dicts by k // 3600, "max_orders_per_minute": max_orders_per_minute(table)}.
+    "v_mean": mean of day_values (NaN without a day), "days": the number of days in that mean,
+    "trades_by_day": list of ints, "by_coin": {coin: returns(net of its trades)},
+    "by_side": {"long": ..., "short": ...}, "by_hour": list of 24 returns dicts by k // 3600,
+    "by_day": list of n_days returns dicts (net of the trades decided that day),
+    "max_orders_per_minute": max_orders_per_minute(table)}.
+    `keep` (bool array of n_days) is given for a table that select_days restricted with it: v_mean is then the mean
+    of V over the kept days only (R8.1: a day outside the subset is not a day with V = 0) and "days" their number.
     """
+    if keep is not None:
+        keep_arr = np.asarray(keep, dtype=bool)
+        if len(keep_arr) != table.n_days:
+            raise ValueError(f"len(keep) ({len(keep_arr)}) does not match table.n_days ({table.n_days})")
+    else:
+        keep_arr = np.ones(table.n_days, dtype=bool)
     cnts = counts(table)
     trade_mask = ~table.lost
     trade_net = table.net[trade_mask]
@@ -313,12 +323,14 @@ def summary(table: Table) -> dict[str, object]:
     v_arr = day_values(table)
     v_list = [float(x) for x in v_arr]
 
+    n_kept = int(np.count_nonzero(keep_arr))
+    v_mean = float(np.mean(v_arr[keep_arr])) if n_kept > 0 else float("nan")
+    trade_days = table.day[trade_mask]
+    by_day: list[dict[str, int | float]] = [returns(trade_net[trade_days == i]) for i in range(table.n_days)]
+
     if table.n_days == 0:
-        v_mean = float("nan")
         trades_by_day: list[int] = []
     else:
-        v_mean = float(np.mean(v_arr))
-        trade_days = table.day[trade_mask]
         if len(trade_days) == 0:
             trades_by_day = [0] * table.n_days
         else:
@@ -351,10 +363,12 @@ def summary(table: Table) -> dict[str, object]:
         "spread_paid_mean": spread_paid_mean,
         "v": v_list,
         "v_mean": v_mean,
+        "days": n_kept,
         "trades_by_day": trades_by_day,
         "by_coin": by_coin,
         "by_side": by_side,
         "by_hour": by_hour,
+        "by_day": by_day,
         "max_orders_per_minute": max_orders_per_minute(table),
     }
 

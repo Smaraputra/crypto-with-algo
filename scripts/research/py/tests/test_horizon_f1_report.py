@@ -192,6 +192,22 @@ def test_summary() -> None:
     assert empty_s["v"] == [0.0] * 4
 
 
+def test_a_subset_summary_averages_over_its_own_days() -> None:
+    t = report.build_table(BOOK, D)
+    keep = np.array([True, False, True, False])
+    s = report.summary(report.select_days(t, keep), keep)
+    assert s["v"] == [1.0, 0.0, 2.25, 0.0] and s["days"] == 2
+    assert s["v_mean"] == pytest.approx((1.0 + 2.25) / 2)  # not over all four days
+    full = report.summary(t)
+    assert full["days"] == 4 and full["v_mean"] == pytest.approx(0.8125)
+    assert [d["n"] for d in full["by_day"]] == [2, 0, 2, 0]
+    assert full["by_day"][2]["mean"] == pytest.approx(2.25 / 2)
+    none = np.zeros(4, dtype=bool)
+    assert math.isnan(report.summary(report.select_days(t, none), none)["v_mean"])
+    with pytest.raises(ValueError):
+        report.summary(t, np.ones(3, dtype=bool))
+
+
 def test_max_orders_per_minute() -> None:
     test_orders = orders(
         [

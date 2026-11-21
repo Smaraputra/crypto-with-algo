@@ -44,11 +44,12 @@ class CoinDay:
 Provider = Callable[[dt.date, str], CoinDay]  # (day, coin) -> its block; called again whenever a block is needed
 
 
-def kept_training_days(provider: Provider) -> dict[dt.date, bool]:
+def kept_training_days(provider: Provider, days: Sequence[dt.date] | None = None) -> dict[dt.date, bool]:
     """R2.6 for every day of data.span_dates(): True when for EACH coin of lock.COINS
-    5 * int(usable.sum()) >= 4 * lock.DAY_S. Always from the real usable flags (the nulls do not change it)."""
-    kept: dict[dt.date, bool] = {}
-    for day in data.span_dates():
+    5 * int(usable.sum()) >= 4 * lock.DAY_S. Always from the real usable flags (the nulls do not change it).
+    `days` (default: the whole span) are the days the provider is asked for: a span day outside them is not kept."""
+    kept: dict[dt.date, bool] = {d: False for d in data.span_dates()}
+    for day in data.span_dates() if days is None else days:
         all_ok = True
         for coin in lock.COINS:
             block = provider(day, coin)

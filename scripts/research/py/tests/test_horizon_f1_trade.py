@@ -464,3 +464,41 @@ def test_imports_stay_inside_the_package():
             else:
                 seen.add(node.module)
     assert seen <= {"__future__", "dataclasses", "datetime", "math", "numpy"}, seen
+
+
+def test_the_decision_row_and_the_entry_row_are_the_earlier_rows():
+    # entry: no row from t + 100 ms to the fill tick, so the order is MOVED and the worse of the decision row and the
+    # later row fills it; the decision row's ask is the higher one
+    k = 100
+    g, inputs = flat_case({k: 3.0})
+    g.present[10 * k + 1 : 10 * k + 7] = False
+    g.ask[10 * k] = 100.05
+    out, _, _ = run_both(g, DAY, inputs, 5)
+    assert fills.KINDS[int(out.entry_kind[0])] == "moved" and out.entry_price[0] == 100.05
+    # exit of a long: no row from just after E to the exit's fill tick; the entry row E's bid is the lower one
+    g, inputs = flat_case({k: 3.0})
+    e = 10 * k + 6
+    g.present[e + 1 : e + 57] = False
+    g.bid[e] = 99.95
+    out, _, _ = run_both(g, DAY, inputs, 5)
+    assert int(out.entry_idx[0]) == e and fills.KINDS[int(out.exit_kind[0])] == "moved"
+    assert out.exit_price[0] == 99.95
+
+
+def test_a_fallback_never_reaches_into_the_next_day():
+    # entry: every row from the fill tick to midnight is missing; the next day's rows do not rescue it
+    k = lock.DAY_S - 122
+    g, inputs = flat_case({k: 3.0}, n=2 * N)
+    g.present[10 * k + 6 : N] = False
+    out, _, _ = run_both(g, DAY, inputs, 5)
+    assert fills.KINDS[int(out.entry_kind[0])] == "lost"
+    # exit: its fill tick lies before midnight and every row from there to midnight is missing: it is filled from
+    # the earlier row alone, not from the next day's rows
+    k = lock.DAY_S - 200
+    g, inputs = flat_case({k: 3.0}, n=2 * N)
+    e = 10 * k + 6
+    assert e + 56 < N
+    g.present[e + 1 : N] = False
+    out, _, _ = run_both(g, DAY, inputs, 5)
+    assert int(out.entry_idx[0]) == e and fills.KINDS[int(out.exit_kind[0])] == "alone"
+    assert int(out.exit_idx[0]) < N

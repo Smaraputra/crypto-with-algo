@@ -7,6 +7,7 @@ from __future__ import annotations
 import datetime as dt
 import gzip
 import hashlib
+import io
 import json
 import math
 import re
@@ -23,6 +24,7 @@ from horizon.f1 import lock
 __all__ = [
     "FILE_RE",
     "GuardError",
+    "PRINT_CARRY_MS",
     "MISSING_TIME",
     "PatternRows",
     "PrintRows",
@@ -54,6 +56,7 @@ class GuardError(RuntimeError):
 
 QUOTE_STREAMS = ("lighter-100ms", "binance-100ms")
 TRADE_STREAM = "lighter-trades"
+PRINT_CARRY_MS = max(*lock.FLOW_WINDOWS_MS, lock.LIQ_WINDOW_MS)  # the longest look-back of a print feature
 MISSING_TIME = -1
 FILE_RE = re.compile(r"^(?P<stream>[a-z0-9-]+)-(?P<hour>\d\d)(?:\.part(?P<part>\d+))?\.jsonl\.gz$")
 
@@ -174,17 +177,26 @@ def is_present(row: dict) -> bool:
     return st - recv <= lock.STALE_ROW_MS
 
 
-def iter_lines(file: StreamFile, log: ReadLog) -> Iterator[dict]:
+def iter_lines(file: StreamFile, log: ReadLog, sha256: str | None = None) -> Iterator[dict]:
     """R1.3 and R1.7. Opens file.path with gzip.open(path, "rb") and yields each line that parses to a dict.
+    With `sha256` (the span readers) the file's bytes are read ONCE, their sha256 is compared with it (GuardError,
+    nothing parsed and nothing counted) and the lines are parsed from those same bytes, so a file replaced between
+    the check and the parse cannot be read.
     A line that is empty after strip() is skipped and not counted. Every other line that parses adds 1 to this
     file's entry in log.files. A parsed line that is not a dict adds 1 to log.counts["non_object_lines"] and is not
     yielded. A line that does not parse (ValueError from json.loads), or a read error (EOFError, OSError,
     zlib.error) at any point, ends the file: file.rel is appended to log.truncated and the generator returns
     normally. log.files[file.rel] is set (to 0 at least) even when the file yields nothing."""
     rel = file.rel
+    source: Path | io.BytesIO = file.path
+    if sha256 is not None:
+        blob = Path(file.path).read_bytes()
+        if hashlib.sha256(blob).hexdigest() != sha256:
+            raise GuardError(f"sha256 mismatch for {rel}")
+        source = io.BytesIO(blob)
     log.files.setdefault(rel, 0)
     try:
-        with gzip.open(file.path, "rb") as fh:
+        with gzip.open(source, "rb") as fh:
             while True:
                 try:
                     line = fh.readline()
@@ -231,6 +243,7 @@ def _parse_quote_files(
     files: list[StreamFile],
     day: dt.date,
     log: ReadLog,
+    expect: Mapping[str, str] | None = None,
 ) -> dict[str, QuoteRows]:
     d0 = day_start_ms(day)
     d1 = d0 + lock.DAY_MS
@@ -248,7 +261,7 @@ def _parse_quote_files(
         per_coin_ask_sz: dict[str, list[float]] = {c: [] for c in lock.COINS}
         per_coin_rt100: dict[str, list[float]] = {c: [] for c in lock.COINS}
 
-        for row in iter_lines(sf, log):
+        for row in iter_lines(sf, log, None if expect is None else expect[sf.rel]):
             coin = row.get("coin")
             if coin not in lock.COINS:
                 continue
@@ -378,7 +391,7 @@ def read_quote_day(
         if actual_sha != expect[f.rel]:
             raise GuardError(f"sha256 mismatch for {f.rel}")
 
-    return _parse_quote_files(files, day, log)
+    return _parse_quote_files(files, day, log, expect)
 
 
 @dataclass
@@ -443,9 +456,13 @@ def _parse_print_files(
     files: list[StreamFile],
     day: dt.date,
     log: ReadLog,
+    expect: Mapping[str, str] | None = None,
 ) -> dict[str, PrintRows]:
     d0 = day_start_ms(day)
     d1 = d0 + lock.DAY_MS
+    # R1.2: the recorder files a print by its receipt, so the first prints of a folder can belong to the last
+    # seconds of the day before. Nothing dated before READ_FIRST_DATE is kept.
+    lo = d0 if day <= lock.READ_FIRST_DATE else d0 - PRINT_CARRY_MS
     chunks: dict[str, list[PrintRows]] = {c: [] for c in lock.COINS}
 
     for sf in files:
@@ -457,7 +474,7 @@ def _parse_print_files(
         per_coin_trade: dict[str, list[bool]] = {c: [] for c in lock.COINS}
         per_coin_fee: dict[str, list[int]] = {c: [] for c in lock.COINS}
 
-        for row in iter_lines(sf, log):
+        for row in iter_lines(sf, log, None if expect is None else expect[sf.rel]):
             coin = row.get("coin")
             if coin not in lock.COINS:
                 continue
@@ -468,7 +485,7 @@ def _parse_print_files(
             if not (_int_not_bool(t) and _int_not_bool(recv) and _pos(usd) and (buy is True or buy is False)):
                 log.counts["prints_ignored"] += 1
                 continue
-            if not (d0 <= t < d1):
+            if not (lo <= t < d1):
                 log.counts["prints_outside_day"] += 1
                 continue
 
@@ -532,8 +549,10 @@ def read_print_day(
     """THE SPAN READER for lighter-trades, with the same guards as read_quote_day (day in span, expect, sha256).
     A row of one of COINS counts only when t and recv are ints (not bools), usd is an int or float (not bool) that
     is finite and > 0, and buy is exactly True or False; any other row of a COIN adds 1 to
-    log.counts["prints_ignored"]. A counted print with t outside the folder's day adds 1 to
-    log.counts["prints_outside_day"] and is dropped. Prints are never deduplicated (R1.5)."""
+    log.counts["prints_ignored"]. R1.2: a folder holds the prints RECEIVED on its day, so a counted print is kept
+    when its t lies in [day start - PRINT_CARRY_MS, day end) (in [day start, day end) for lock.READ_FIRST_DATE:
+    nothing dated before it is kept). Any other counted print adds 1 to log.counts["prints_outside_day"] and is
+    dropped. Prints are never deduplicated (R1.5)."""
     if not (lock.READ_FIRST_DATE <= day <= lock.HARD_LAST_DATE):
         raise GuardError(f"day {day} is outside span {lock.READ_FIRST_DATE}..{lock.HARD_LAST_DATE}")
 
@@ -545,7 +564,7 @@ def read_print_day(
         if actual_sha != expect[f.rel]:
             raise GuardError(f"sha256 mismatch for {f.rel}")
 
-    return _parse_print_files(files, day, log)
+    return _parse_print_files(files, day, log, expect)
 
 
 def read_pattern_prints(tape: Path, day: dt.date, log: ReadLog) -> dict[str, PrintRows]:

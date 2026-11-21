@@ -80,6 +80,12 @@ def stub_execute(tape, expect, gap_lines, work, *, manifest=None, progress=None,
     }, {}
 
 
+@pytest.fixture(autouse=True)
+def _threads_pinned(monkeypatch: pytest.MonkeyPatch) -> None:
+    # pytest loads numpy long before run.py; the guard itself is tested on its own below
+    monkeypatch.setattr(run, "THREADS_PINNED", True)
+
+
 def GIT_OK() -> dict:  # noqa: N802
     return {"attested": False, "clean": True, "head": "abc123"}
 
@@ -95,8 +101,12 @@ def test_git_state_with_a_repository(tmp_path: Path) -> None:
     here.mkdir()
 
     git = Git()
-    assert run.git_state(git, {}, here) == {"attested": False, "clean": True, "head": "abc123"}
-    assert any("scripts/research/py/horizon/f1" in cmd for cmd in git.calls)
+    assert run.git_state(git, {}, here) == {"attested": False, "clean": True, "head": "abc123", "how": "git"}
+    # both questions are asked of the package folder itself, the status about that folder only
+    assert git.calls == [
+        ["git", "-C", str(here), "rev-parse", "HEAD"],
+        ["git", "-C", str(here), "status", "--porcelain", "--", "."],
+    ]
 
     with pytest.raises(data.GuardError):
         run.git_state(Git(status=" M scripts/research/py/horizon/f1/fit.py\n"), {}, here)
@@ -116,7 +126,7 @@ def test_git_state_attested_by_environment(tmp_path: Path) -> None:
         Git(),
         {"HORIZON_GIT_HEAD": "deadbeef", "HORIZON_TREE_CLEAN": "1"},
         here,
-    ) == {"attested": True, "clean": True, "head": "deadbeef"}
+    ) == {"attested": True, "clean": True, "head": "deadbeef", "how": "attested by environment"}
 
     with pytest.raises(data.GuardError):
         run.git_state(Git(), {"HORIZON_TREE_CLEAN": "1"}, here)
@@ -156,6 +166,25 @@ def test_signed_code_digest() -> None:
     }
     assert run.signed_code_digest(empty_amendments) == "1" * 64
 
+    # an entry without the owner's date and how signs nothing, wherever it stands
+    owner = {"lock_digest": "1" * 64, "date": "2026-12-20", "how": "test"}
+    good = {"lock_digest": "b" * 64, "date": "2026-12-22", "how": "h", "reason": "r"}
+    refused = [
+        {"amendments": [good]},  # no owner_signature at all
+        {"owner_signature": {**owner, "how": ""}},
+        {"owner_signature": {**owner, "date": None}},
+        {"owner_signature": {**owner, "lock_digest": "B" * 64}},  # not lowercase hex
+        {"owner_signature": {**owner, "lock_digest": "1" * 63}},
+        {"owner_signature": owner, "amendments": [{**good, "reason": " "}]},
+        {"owner_signature": owner, "amendments": [{"lock_digest": "c" * 64}, good]},  # an unsigned earlier entry
+        {"owner_signature": owner, "amendments": [good, {k: v for k, v in good.items() if k != "how"}]},
+        {"owner_signature": owner, "amendments": {"0": good}},
+        {"owner_signature": owner, "amendments": [good, "b" * 64]},
+    ]
+    for sig in refused:
+        with pytest.raises(data.GuardError):
+            run.signed_code_digest(sig)
+
 
 def test_run_writes_the_result_once(tmp_path: Path) -> None:
     f = files(tmp_path)
@@ -167,7 +196,9 @@ def test_run_writes_the_result_once(tmp_path: Path) -> None:
     assert res["prediction"] == lock.PREDICTION
     assert res["git"]["head"] == "abc123"
     assert res["report"] == {"stub": True, "expect": 0, "gap_lines": 0, "manifest_files": 0}
-    assert res["attempts"] == [{"started_utc": "2026-12-29T00:00:00Z", "git_head": "abc123"}]
+    assert res["attempts"] == [
+        {"started_utc": "2026-12-29T00:00:00Z", "git_head": "abc123", "lock_digest": lock.lock_digest()}
+    ]
     assert res["resumed"] is False
     assert set(res["anchors"]) == {
         "registration_sha256",
@@ -376,6 +407,42 @@ def test_run_accepts_a_signed_amendment(tmp_path: Path) -> None:
     assert res["lock_digest"] == lock.lock_digest()
 
 
+def test_the_run_needs_pinned_threads_and_its_date(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import os
+
+    assert all(os.environ[v] == "1" for v in run.BLAS_THREAD_VARS)  # set by the import of run.py
+    f = files(tmp_path)
+    monkeypatch.setattr(run, "THREADS_PINNED", False)
+    with pytest.raises(data.GuardError, match="R4.8"):
+        run.cmd_run(**f, execute=stub_execute, git=GIT_OK, now=NOW)
+    assert not f["work"].exists()
+    with pytest.raises(data.GuardError, match="R4.8"):
+        run.cmd_run(**f, execute=stub_execute, git=GIT_OK, now=NOW, threads_pinned=False)
+    monkeypatch.setattr(run, "THREADS_PINNED", True)
+    for early in ("2026-12-27T23:59:59+00:00", "2026-11-30T00:00:00+00:00"):
+        with pytest.raises(data.GuardError, match="before"):
+            run.cmd_run(**f, execute=stub_execute, git=GIT_OK, now=lambda early=early: early)
+        assert not f["work"].exists()
+    res = run.cmd_run(**f, execute=stub_execute, git=GIT_OK, now=lambda: "2026-12-28T00:00:00+00:00")
+    assert res["attempts"][0]["lock_digest"] == lock.lock_digest()
+
+
+def test_a_failed_run_prints_no_message(tmp_path: Path, capsys: pytest.CaptureFixture, monkeypatch) -> None:
+    # R1.11: an error text can carry a number of the read span, so main prints its kind and place only
+    def boom(**kw):
+        raise ValueError("row count 12345 of 2026-12-01")
+
+    monkeypatch.setattr(run, "cmd_run", boom)
+    argv = ["run"] + [
+        x
+        for k in ("tape", "manifest", "hash-log", "gaps", "registration", "signature", "data-anchor", "work", "out")
+        for x in (f"--{k}", str(tmp_path / k))
+    ]
+    assert run.main(argv) == 3
+    err = capsys.readouterr().err
+    assert "ValueError" in err and "boom" in err and "12345" not in err
+
+
 def test_a_signature_and_a_data_anchor_that_agree_on_another_code_are_refused(tmp_path: Path) -> None:
     # both name the same digest, but it is not the digest of the code that is about to run
     stale = "0" * 64
@@ -498,3 +565,31 @@ def test_main_maps_a_guard_failure_to_exit_2(tmp_path: Path, capsys: pytest.Capt
     assert code == 2
     captured = capsys.readouterr()
     assert "guard failure" in captured.err
+
+
+def test_cmd_dry_run_exits_one_on_a_failed_dry_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    for passed, code in ((True, 0), (False, 1)):
+        fake = {
+            "verdict": {"pass": passed, "checks": {}},
+            "registered": True,
+            "seed": 1,
+            "seconds": 1.0,
+            "peak_rss_mb": 1.0,
+        }
+        monkeypatch.setattr(run.dry, "dry_run", lambda *a, fake=fake, **k: fake)
+        out = tmp_path / f"o{code}"
+        summary, got = run.cmd_dry_run(tmp_path, out)
+        assert got == code and summary["pass"] is passed
+        assert json.loads((out / "dry_run.json").read_text()) == fake
+
+
+def test_a_registration_signature_must_carry_the_spec_digest() -> None:
+    good = {
+        "ledger_id": lock.LEDGER_ID,
+        "spec_digest": lock.spec_digest(),
+        "owner_signature": {"spec_digest": lock.spec_digest(), "date": "2026-11-21"},
+    }
+    run.check_registration(good)
+    for owner in ({"date": "2026-11-21"}, {"spec_digest": None}, {"spec_digest": "0" * 64}):
+        with pytest.raises(data.GuardError):
+            run.check_registration({**good, "owner_signature": owner})

@@ -9,14 +9,24 @@ import os
 import subprocess
 import sys
 import time
+import traceback
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 
-from horizon.f1 import data, dry, lock, pattern, readings, runner, tapecheck
+# R4.8: one BLAS thread, so that a rerun and a resumed run give the same bits. The variables count only when they
+# are set before numpy is first loaded, which is why this block stands above the imports of the package.
+BLAS_THREAD_VARS = ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS")
+THREADS_PINNED = "numpy" not in sys.modules or all(os.environ.get(v) == "1" for v in BLAS_THREAD_VARS)
+for _var in BLAS_THREAD_VARS:
+    os.environ[_var] = "1"
+
+from horizon.f1 import data, dry, lock, pattern, readings, runner, tapecheck  # noqa: E402
 
 __all__ = [
+    "BLAS_THREAD_VARS",
     "PACKAGE_PATH",
+    "THREADS_PINNED",
     "build_parser",
     "check_data_anchor",
     "check_registration",
@@ -69,10 +79,11 @@ def git_state(
     env: Mapping[str, str] | None = None,
     here: Path | None = None,
 ) -> dict:
-    """As horizon/l1/run.py `git_state`, for PACKAGE_PATH: with a .git above `here` (default this file's folder):
-    `git rev-parse HEAD` must succeed and `git status --porcelain -- scripts/research/py/horizon/f1` must be empty,
-    result {"attested": False, "clean": True, "head": <sha>}; without a .git: env HORIZON_GIT_HEAD must be non-empty
-    and HORIZON_TREE_CLEAN == "1", result {"attested": True, "clean": True, "head": <value>}. data.GuardError
+    """As horizon/l1/run.py `git_state`: with a .git above `here` (default this file's folder): `git -C here
+    rev-parse HEAD` must succeed and `git -C here status --porcelain -- .` must be empty (the package folder itself,
+    wherever the repository holds it), result {"attested": False, "clean": True, "head": <sha>, "how": "git"};
+    without a .git: env HORIZON_GIT_HEAD must be non-empty and HORIZON_TREE_CLEAN == "1", result {"attested": True,
+    "clean": True, "head": <value>, "how": "attested by environment"} (the lock's words). data.GuardError
     otherwise. `runner_fn(cmd: list[str])` returns an object with returncode and stdout (default subprocess.run with
     capture_output, text)."""
     if env is None:
@@ -92,7 +103,7 @@ def git_state(
                 raise data.GuardError(f"git rev-parse HEAD failed with exit code {rc_head}")
             git_head = out_head.strip()
 
-            res_status = runner_fn(["git", "-C", str(repo_root), "status", "--porcelain", "--", PACKAGE_PATH])
+            res_status = runner_fn(["git", "-C", str(here), "status", "--porcelain", "--", "."])
             rc_status = getattr(res_status, "returncode", -1)
             out_status = getattr(res_status, "stdout", "")
             if rc_status != 0:
@@ -104,6 +115,7 @@ def git_state(
                 "attested": False,
                 "clean": True,
                 "head": git_head,
+                "how": "git",
             }
         except data.GuardError:
             raise
@@ -122,6 +134,7 @@ def git_state(
         "attested": True,
         "clean": True,
         "head": head.strip(),
+        "how": "attested by environment",
     }
 
 
@@ -142,30 +155,34 @@ def load_json_object(path: Path, what: str) -> dict:
     return obj
 
 
+def _signed_entry(entry: object, what: str, keys: tuple[str, ...]) -> str:
+    if not isinstance(entry, dict):
+        raise data.GuardError(f"{what} missing or not an object")
+    for key in keys:
+        value = entry.get(key)
+        if not isinstance(value, str) or not value.strip():
+            raise data.GuardError(f"{what} has no {key}")
+    digest = entry["lock_digest"]
+    if len(digest) != 64 or any(c not in "0123456789abcdef" for c in digest):
+        raise data.GuardError(f"{what} lock_digest is not a sha256")
+    return digest
+
+
 def signed_code_digest(signature: dict) -> str:
-    """The code digest the owner has signed: signature["owner_signature"]["lock_digest"], or, when
-    signature.get("amendments") is a non-empty list, the "lock_digest" of its LAST entry (each amendment is
-    {"lock_digest", "date", "how", "reason"}). data.GuardError when the needed keys are missing or not strings."""
+    """The code digest the owner has signed. signature["owner_signature"] is ALWAYS required: an object with
+    "lock_digest" (64 lowercase hex), "date" and "how" (non-empty strings). signature.get("amendments"), when
+    present, is a list whose EVERY entry is an object with "lock_digest", "date", "how" and "reason" of the same
+    kind (an entry without the owner's date and how signs nothing). The digest is that of the LAST amendment, or
+    the owner_signature's when there is none. data.GuardError otherwise."""
     if not isinstance(signature, dict):
         raise data.GuardError("signature must be a dict")
+    digest = _signed_entry(signature.get("owner_signature"), "owner_signature", ("lock_digest", "date", "how"))
     amendments = signature.get("amendments")
     if amendments is not None:
         if not isinstance(amendments, list):
             raise data.GuardError("amendments must be a list")
-        if len(amendments) > 0:
-            last = amendments[-1]
-            if not isinstance(last, dict):
-                raise data.GuardError("amendment must be a dict")
-            digest = last.get("lock_digest")
-            if not isinstance(digest, str) or not digest:
-                raise data.GuardError("amendment lock_digest missing or not a string")
-            return digest
-    owner_sig = signature.get("owner_signature")
-    if not isinstance(owner_sig, dict):
-        raise data.GuardError("owner_signature missing or not a dict")
-    digest = owner_sig.get("lock_digest")
-    if not isinstance(digest, str) or not digest:
-        raise data.GuardError("owner_signature lock_digest missing or not a string")
+        for number, entry in enumerate(amendments, 1):
+            digest = _signed_entry(entry, f"amendment {number}", ("lock_digest", "date", "how", "reason"))
     return digest
 
 
@@ -338,6 +355,7 @@ def cmd_dry_run(
     pattern_dir: Path,
     out_dir: Path,
     draws: int = lock.FIT_NULL_DRAWS,
+    seed: int | None = None,
 ) -> tuple[dict, int]:
     """res = dry.dry_run(pattern_dir, out_dir, draws=draws, progress=_progress); the result is written to out_dir /
     "dry_run.json" (json.dumps(res, sort_keys=True, indent=1) + "\n", mode "x"); returns ({"pass":
@@ -346,7 +364,9 @@ def cmd_dry_run(
     pattern_dir = Path(pattern_dir)
     out_dir = Path(out_dir)
     _reset_start_time()
-    res = dry.dry_run(pattern_dir, out_dir, draws=draws, progress=_progress)
+    res = dry.dry_run(
+        pattern_dir, out_dir, draws=draws, seed=dry.synth.SEED if seed is None else seed, progress=_progress
+    )
 
     out_file = out_dir / "dry_run.json"
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -357,6 +377,7 @@ def cmd_dry_run(
     summary = {
         "pass": is_pass,
         "registered": res["registered"],
+        "seed": res["seed"],
         "checks": res["verdict"]["checks"],
         "seconds": res["seconds"],
         "peak_rss_mb": res["peak_rss_mb"],
@@ -379,11 +400,24 @@ def cmd_run(
     execute: Callable[..., Any] | None = None,
     git: Callable[..., Any] | None = None,
     now: Callable[[], str] | None = None,
+    threads_pinned: bool | None = None,
 ) -> dict:
-    """The registered horizon-f1 run with all guards."""
+    """The registered horizon-f1 run with all guards. Refused, before the work folder is touched: an existing
+    output, BLAS threads not pinned (THREADS_PINNED), a start before tapecheck.MANIFEST_NOT_BEFORE (the date of
+    now()), a dirty tree, and every anchor, signature, manifest and hash-log check. Each start is one line of
+    work/attempts.jsonl with its time, git head and code digest, written before the pipeline is entered."""
     out_path = Path(out)
     if out_path.exists():
         raise data.GuardError("output file already exists")
+    if threads_pinned is None:
+        threads_pinned = THREADS_PINNED
+    if not threads_pinned:
+        raise data.GuardError("numpy was loaded before the BLAS thread variables were 1 (R4.8)")
+    if now is None:
+        now = _iso_now
+    started = now()
+    if dt.date.fromisoformat(started[:10]) < tapecheck.MANIFEST_NOT_BEFORE:
+        raise data.GuardError(f"the run is not allowed before {tapecheck.MANIFEST_NOT_BEFORE.isoformat()}")
 
     _reset_start_time()
 
@@ -405,15 +439,13 @@ def cmd_run(
 
     gap_lines = data.read_gap_lines(Path(gaps), data.ReadLog())
 
-    if now is None:
-        now = _iso_now
     if execute is None:
         execute = runner.execute
 
     work_path = Path(work)
     work_path.mkdir(parents=True, exist_ok=True)
-    attempts_path = work_path / "attempts.jsonl"
-    attempt_entry = {"started_utc": now(), "git_head": state["head"]}
+    attempts_path = work_path / runner.ATTEMPTS_FILE
+    attempt_entry = {"started_utc": started, "git_head": state["head"], "lock_digest": code}
     with open(attempts_path, "a", encoding="utf-8") as f:
         f.write(json.dumps(attempt_entry) + "\n")
 
@@ -469,6 +501,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_dry.add_argument("--pattern", required=True, type=Path)
     p_dry.add_argument("--out", required=True, type=Path)
     p_dry.add_argument("--draws", required=False, type=int, default=lock.FIT_NULL_DRAWS)
+    p_dry.add_argument("--seed", required=False, type=int, default=None)  # R9.6: the one repeat only
 
     p_tm = subparsers.add_parser("tape-manifest")
     p_tm.add_argument("--tape", required=True, type=Path)
@@ -517,7 +550,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
 
         if args.cmd == "dry-run":
-            res, code = cmd_dry_run(pattern_dir=args.pattern, out_dir=args.out, draws=args.draws)
+            res, code = cmd_dry_run(pattern_dir=args.pattern, out_dir=args.out, draws=args.draws, seed=args.seed)
             print(json.dumps(res, sort_keys=True, indent=1))
             return code
 
@@ -558,7 +591,12 @@ def main(argv: list[str] | None = None) -> int:
         sys.stderr.write(f"guard failure: {exc}\n")
         return 2
     except Exception as exc:
-        sys.stderr.write(f"error: {exc}\n")
+        if args.cmd == "run":
+            # R1.11: a message can carry a number of the read span, so only the kind and the place are printed
+            where = [f"{Path(f.filename).name}:{f.lineno} {f.name}" for f in traceback.extract_tb(exc.__traceback__)]
+            sys.stderr.write(f"error: {type(exc).__name__} at {' < '.join(reversed(where))}\n")
+        else:
+            sys.stderr.write(f"error: {exc}\n")
         return 3
 
 

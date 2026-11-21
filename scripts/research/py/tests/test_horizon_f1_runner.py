@@ -15,6 +15,7 @@ import pytest
 
 from horizon.f1 import (
     data,
+    describe,
     dry,
     features,
     gate,
@@ -167,6 +168,8 @@ def test_execute_runs_every_stage_and_reports_no_model(world):
     assert set(res["notes"][FIRST.isoformat()]) == set(lock.COINS)
     assert res["read"]["files"] == 3 * len(SPAN) and res["read"]["truncated"] == []
     assert set(res["clock"]) == set(lock.COINS) and math.isnan(res["btc_range_median"])  # no model day, no median
+    assert set(res["move10"]) == set(res["fee_delay"]) == set(lock.COINS)
+    assert all(v["n"] == 0 for v in res["forecast_scale"]["10"].values())
     assert sorted(world["fits"]) == sorted(readings.NULL_HORIZONS_S)
     g = res["gates"]["10"]
     assert g["rows"] == 0 and math.isnan(g["r2"]) and g["gate"] is False
@@ -214,17 +217,122 @@ def test_each_btc_range_subset_gets_its_own_days(world, monkeypatch):
             return "below"
         return real_select(table, mask)
 
-    def summary(table):
-        return {"days_of": table} if isinstance(table, str) else real_summary(table)
+    def summary(table, keep=None):
+        return {"days_of": table, "keep": keep is above} if isinstance(table, str) else real_summary(table, keep)
 
     monkeypatch.setattr(runner, "btc_range_subsets", lambda notes, md: (above, below, 7.0))
     monkeypatch.setattr(runner.report, "select_days", select)
     monkeypatch.setattr(runner.report, "summary", summary)
     res, _ = runner.execute(world["tape"], world["expect"], [], world["work"], draws=1, span=SPAN, judged=JUDGED)
     for tid in lock.TRIAL_IDS:
-        assert res["subsets"][tid]["btc_range_above"] == {"days_of": "above"}
-        assert res["subsets"][tid]["btc_range_below"] == {"days_of": "below"}
+        assert res["subsets"][tid]["btc_range_above"] == {"days_of": "above", "keep": True}
+        assert res["subsets"][tid]["btc_range_below"] == {"days_of": "below", "keep": False}
     assert res["btc_range_median"] == 7.0
+
+
+class _Stop(Exception):
+    pass
+
+
+def test_the_run_hands_on_the_real_fits_and_the_usable_counts(world, monkeypatch):
+    seen: dict = {}
+    real_sim = pipeline.simulate_all
+
+    def sim(real, decisions, grids, specs=None):
+        seen["real"] = real
+        return real_sim(real, decisions, grids, specs)
+
+    def stop(fits, sims, kept, usable_counts, days=None):
+        seen["fits"], seen["usable"] = fits, usable_counts
+        raise _Stop
+
+    monkeypatch.setattr(runner.pipeline, "simulate_all", sim)
+    monkeypatch.setattr(runner.pipeline, "model_days", lambda kept, days=None: list(JUDGED))
+    monkeypatch.setattr(runner.pipeline, "assemble", stop)
+    with pytest.raises(_Stop):
+        runner.execute(world["tape"], world["expect"], [], world["work"], draws=1, span=SPAN, judged=JUDGED)
+    for h in lock.HORIZONS_S:
+        assert seen["real"][h] is seen["fits"][h].real
+    notes = world["res"]["notes"]
+    assert seen["usable"] == {(d, c): int(notes[d.isoformat()][c]["usable"]) for d in JUDGED for c in lock.COINS}
+
+
+def test_a_work_folder_serves_one_run(world, tmp_path):
+    # R1.13: another number of draws (or code, or tape) never continues this folder's work
+    before = sorted(p.relative_to(world["work"]) for p in world["work"].rglob("*"))
+    with pytest.raises(data.GuardError, match="draws"):
+        runner.execute(world["tape"], world["expect"], [], world["work"], draws=2, span=SPAN, judged=JUDGED)
+    other = dict(world["expect"])
+    other[next(iter(other))] = "0" * 64
+    with pytest.raises(data.GuardError, match="files_sha256"):
+        runner.execute(world["tape"], other, [], world["work"], draws=1, span=SPAN, judged=JUDGED)
+    assert sorted(p.relative_to(world["work"]) for p in world["work"].rglob("*")) == before
+    ident = json.loads((world["work"] / runner.IDENTITY_FILE).read_text())
+    assert ident["lock_digest"] == lock.lock_digest() and ident["draws"] == 1
+
+    w = tmp_path / "w"
+    wanted = {"lock_digest": "a", "draws": 1}
+    w.mkdir()
+    (w / runner.ATTEMPTS_FILE).write_text("{}\n")
+    runner.bind_work(w, wanted)  # an attempts log alone is allowed
+    runner.bind_work(w, dict(wanted))
+    with pytest.raises(data.GuardError, match="lock_digest"):
+        runner.bind_work(w, {**wanted, "lock_digest": "b"})
+    with pytest.raises(data.GuardError, match="extra"):
+        runner.bind_work(w, {**wanted, "extra": 1})
+    (w / runner.IDENTITY_FILE).write_text("not json")
+    with pytest.raises(data.GuardError):
+        runner.bind_work(w, wanted)
+    stray = tmp_path / "stray"
+    stray.mkdir()
+    (stray / "features").mkdir()
+    with pytest.raises(data.GuardError):
+        runner.bind_work(stray, wanted)
+
+
+def test_an_ingest_that_stopped_starts_again_on_a_clean_folder(tmp_path, monkeypatch):
+    tape = tmp_path / "tape"
+    expect = build_tape(tape, SPAN[:2])
+    work = tmp_path / "work"
+    real_ingest = store.ingest
+
+    def half(tape_, expect_, gaps_, work_, log_, on_day=None, days=None):
+        real_ingest(tape_, expect_, gaps_, work_, log_, on_day=on_day, days=list(days)[:1])
+        raise _Stop  # the server restarted in the middle of the second day
+
+    monkeypatch.setattr(store, "ingest", half)
+    with pytest.raises(_Stop):
+        runner.execute(tape, expect, [], work, draws=0, span=SPAN[:2], judged=JUDGED)
+    assert (work / "features").is_dir() and not (work / "ingest.done").exists()
+    monkeypatch.setattr(store, "ingest", real_ingest)
+    res, _ = runner.execute(tape, expect, [], work, draws=0, span=SPAN[:2], judged=JUDGED)
+    assert (work / "ingest.done").is_file() and sorted(res["notes"]) == [d.isoformat() for d in SPAN[:2]]
+    assert len(list((work / "features").iterdir())) == 2 * len(lock.COINS)
+
+
+def test_move10_and_fee_totals(tmp_path):
+    d1, d2 = SPAN[0], SPAN[1]
+    notes = {
+        d1.isoformat(): {
+            c: {"move10": {"usable": {"sum": 6.0, "n": 3}, "other": {"sum": 0.0, "n": 0}}} for c in lock.COINS
+        },
+        d2.isoformat(): {
+            c: {"move10": {"usable": {"sum": 2.0, "n": 1}, "other": {"sum": 5.0, "n": 2}}} for c in lock.COINS
+        },
+    }
+    out = runner.move10_totals(notes, [d1, d2, SPAN[2]])
+    assert out["BTC"]["usable"] == {"mean": 2.0, "n": 4} and out["SOL"]["other"] == {"mean": 2.5, "n": 2}
+    assert math.isnan(runner.move10_totals(notes, [d1])["ETH"]["other"]["mean"])
+    fee = tmp_path / "fee"
+    fee.mkdir()
+    for d, c0 in ((d1, [1.0, 3.0]), (d2, [5.0])):
+        for coin in lock.COINS:
+            np.savez(fee / f"{d.isoformat()}_{coin}.npz", c0=np.array(c0), c1=np.zeros(0), c2=np.array([-1.0]))
+    got = runner.fee_totals(fee, [d1, d2])
+    assert got["ETH"]["no_tfee"] == {"mean": 3.0, "median": 3.0, "n": 3}
+    assert got["ETH"]["tfee_positive"] == {"mean": -1.0, "median": -1.0, "n": 2}
+    assert got["ETH"]["tfee_zero"]["n"] == 0 and math.isnan(got["ETH"]["tfee_zero"]["median"])
+    assert runner.FEE_CLASS_NAMES == ("no_tfee", "tfee_zero", "tfee_positive") and describe.FEE_CLASSES == (0, 1, 2)
 
 
 def test_the_row_count_check_stops_the_run_before_the_marker(world, tmp_path):
@@ -343,7 +451,9 @@ def test_oracle_r2_is_the_r2_of_the_generators_mean(tmp_path):
         s = float(1.0 + ci) * 3.0
         forecasts[coin] = {"seconds": sec, "full": np.zeros(len(sec)), "baseline": np.zeros(len(sec))}
         s_coin[coin] = s
-        arrays[f"{coin}_z"], arrays[f"{coin}_c"], arrays[f"{coin}_beta"] = z, z, beta * (1.0 + ci)
+        arrays[f"{coin}_z"], arrays[f"{coin}_beta"] = z, beta * (1.0 + ci)
+        arrays[f"{coin}_c"] = rng.uniform(-0.9, 0.9, S)  # the oracle reads z, never a trap
+        arrays[f"{coin}_q"] = rng.uniform(-0.9, 0.9, S)
         ok = np.isfinite(y[sec, col])
         ystar = y[sec, col][ok] / s
         parts.append((ystar, beta * (1.0 + ci) * z[sec][ok] / s))
@@ -449,3 +559,56 @@ def test_imports_and_silence():
             elif isinstance(node, ast.ImportFrom):
                 assert node.level == 0 and not (node.module or "").startswith("horizon")
         assert "print(" not in text
+
+
+def test_dry_run_judges_against_the_oracle_and_marks_a_smoke_run(tmp_path, monkeypatch):
+    pat = tmp_path / "pattern"
+    pat.mkdir()
+    for name in dry.PATTERN_FILES:
+        (pat / name).write_bytes(name.encode())
+    written: list = []
+
+    def fake_tape(pattern_dir, root, planted, span=None, seed=synth.SEED):
+        (root / "tape").mkdir(parents=True)
+        written.append((planted, seed))
+        return {}, []
+
+    def fake_execute(tape, expect, gaps, work, *, draws, progress=None):
+        (work / "features").mkdir(parents=True)
+        planted = written[-1][0]
+        return (_result(r2_10=0.0098) if planted else _result(r2_10=0.0, gate_10=False)), {
+            h: type("F", (), {"real": h})() for h in readings.NULL_HORIZONS_S
+        }
+
+    monkeypatch.setattr(dry, "write_tape", fake_tape)
+    monkeypatch.setattr(dry.runner, "execute", fake_execute)
+    monkeypatch.setattr(dry, "oracle_r2", lambda real, work, odir: 0.01 if real == 10 else 0.0)
+    res = dry.dry_run(pat, tmp_path / "a", draws=1)
+    assert res["registered"] is False and res["draws"] == 1 and res["seed"] == synth.SEED
+    assert res["oracle"]["10"] == 0.01 and res["verdict"]["pass"] is True
+    assert written == [(True, synth.SEED), (False, synth.SEED)]
+    for name in ("planted", "unplanted"):  # tape and features are gone after each run
+        assert not (tmp_path / "a" / name / "tape").exists()
+        assert not (tmp_path / "a" / f"work_{name}" / "features").exists()
+    assert dry.dry_run(pat, tmp_path / "b", draws=lock.FIT_NULL_DRAWS)["registered"] is True
+    # an oracle far above the pipeline's R2 fails the dry run: the oracle, not the pipeline's own R2, is the bar
+    monkeypatch.setattr(dry, "oracle_r2", lambda real, work, odir: 0.03)
+    assert dry.dry_run(pat, tmp_path / "c", draws=1)["verdict"]["checks"]["r2_not_below_oracle"] is False
+    written.clear()
+    assert dry.dry_run(pat, tmp_path / "d", draws=1, seed=synth.SEED + 1)["seed"] == synth.SEED + 1
+    assert {w[1] for w in written} == {synth.SEED + 1}
+    for bad in ({"draws": lock.FIT_NULL_DRAWS + 1}, {"draws": True}, {"seed": synth.SEED + 2}):
+        with pytest.raises(data.GuardError):
+            dry.dry_run(pat, tmp_path / "e", **{"draws": 1, **bad})
+        assert not (tmp_path / "e").exists()  # refused before anything is written
+
+    # a run that fails still frees its tape and features
+    def broken(tape, expect, gaps, work, *, draws, progress=None):
+        (work / "features").mkdir(parents=True)
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(dry.runner, "execute", broken)
+    with pytest.raises(RuntimeError):
+        dry.dry_run(pat, tmp_path / "f", draws=1)
+    assert not (tmp_path / "f" / "planted" / "tape").exists()
+    assert not (tmp_path / "f" / "work_planted" / "features").exists()

@@ -607,6 +607,54 @@ def test_print_reader_checks_expect_before_parsing(tmp_path: Path) -> None:
     assert len(data.read_print_day(tmp_path, D0, data.ReadLog(), good)["BTC"].t) == 1
 
 
+def test_a_folder_keeps_the_late_prints_of_the_day_before(tmp_path: Path) -> None:
+    # R1.2: the recorder files a print by its receipt, so the last prints of a day lie in the next day's folder
+    carry = data.PRINT_CARRY_MS
+    assert carry == 30_000
+    for day, kept_before in ((D0, False), (D0 + dt.timedelta(days=1), True)):
+        d0 = data.day_start_ms(day)
+        d1 = d0 + lock.DAY_MS
+        path = tmp_path / day.isoformat() / "lighter-trades-00.jsonl.gz"
+        times = [d0 - carry - 1, d0 - carry, d0 - 1, d0, d1 - 1, d1]
+        write_gz(path, [_print(t) for t in times])
+        log = data.ReadLog()
+        res = data.read_print_day(tmp_path, day, log, expect_of(tmp_path, day, "lighter-trades"))
+        want = [d0 - carry, d0 - 1, d0, d1 - 1] if kept_before else [d0, d1 - 1]
+        assert res["BTC"].t.tolist() == want
+        assert log.counts["prints_outside_day"] == len(times) - len(want)
+    # the reader of the days before the span keeps the day's own prints only
+    pre0 = data.day_start_ms(PRE)
+    write_gz(tmp_path / PRE.isoformat() / "lighter-trades-00.jsonl.gz", [_print(pre0 - 1), _print(pre0)])
+    assert data.read_pattern_prints(tmp_path, PRE, data.ReadLog())["BTC"].t.tolist() == [pre0]
+
+
+def test_the_bytes_parsed_are_the_bytes_hashed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    day0 = data.day_start_ms(D0)
+    path = tmp_path / D0.isoformat() / "lighter-trades-00.jsonl.gz"
+    write_gz(path, [_print(day0 + 5)])
+    expect = expect_of(tmp_path, D0, "lighter-trades")
+    sf = data.stream_files(tmp_path, D0, "lighter-trades")[0]
+    log = data.ReadLog()
+    with pytest.raises(data.GuardError):
+        list(data.iter_lines(sf, log, "0" * 64))
+    assert log.files == {} and log.truncated == []
+    assert len(list(data.iter_lines(sf, log, expect[sf.rel]))) == 1
+    # a file replaced after the check of the whole day and before its own parse is refused
+    real_sha = data.sha256_file
+    swapped = tmp_path / "swap.jsonl.gz"
+    write_gz(swapped, [_print(day0 + 6)])
+
+    def check_then_swap(p: Path) -> str:
+        out = real_sha(p)
+        if Path(p) == path:
+            path.write_bytes(swapped.read_bytes())
+        return out
+
+    monkeypatch.setattr(data, "sha256_file", check_then_swap)
+    with pytest.raises(data.GuardError):
+        data.read_print_day(tmp_path, D0, data.ReadLog(), expect)
+
+
 def test_print_types_and_fee_classes(tmp_path: Path) -> None:
     day0 = data.day_start_ms(D0)
     path = tmp_path / D0.isoformat() / "lighter-trades-00.jsonl.gz"
@@ -640,6 +688,7 @@ def test_imports_stay_inside_the_package() -> None:
         "json",
         "math",
         "numpy",
+        "io",
         "pathlib",
         "re",
         "zlib",

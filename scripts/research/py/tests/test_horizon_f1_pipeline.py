@@ -305,13 +305,128 @@ def test_assemble_judges_the_three_trials(kept, fits, sims):
     assert set(res["subsets"]) == set(lock.TRIAL_IDS)
     t10 = report.build_table(out["F-10"], md)
     keep1 = report.without_busiest_days(t10, 3)
-    assert same(res["subsets"]["F-10"]["without_busiest_3"], report.summary(report.select_days(t10, keep1)))
+    assert same(res["subsets"]["F-10"]["without_busiest_3"], report.summary(report.select_days(t10, keep1), keep1))
     assert res["subsets"]["F-10"]["without_busiest_3"]["counts"]["trades"] == 0  # two model days, three dropped
     keep = np.array([kept[d] for d in md])
-    assert same(res["subsets"]["F-10"]["kept_coverage"], report.summary(report.select_days(t10, keep)))
+    assert same(res["subsets"]["F-10"]["kept_coverage"], report.summary(report.select_days(t10, keep), keep))
+    assert res["subsets"]["F-10"]["kept_coverage"]["days"] == 0
+    for tid in lock.TRIAL_IDS:  # R4.6 beside the verdict
+        assert res["trials"][tid]["rows_without_forecast"] == res["gates"][tid[2:]]["rows_without_forecast"]
+    for spec in pipeline.sim_specs():  # R8.2
+        early = spec.delay_ms < readings.EARLIEST_MATCH_MS
+        assert (res["simulations"][spec.name].get("label") == pipeline.EARLY_LABEL) == early
+        assert early == spec.name.endswith(("/delay-300", "/delay-400"))  # 300 and 400 are below 429 ms
     assert not keep.any()  # neither model day is itself a kept training day in this synthetic span
     with pytest.raises(KeyError):
         pipeline.assemble(fits, out, kept, {}, days=DAYS)
+
+
+def _hand_fit(h: int, r2_full: float, r2_base: float, days: list | None = None) -> gate.HorizonFit:
+    return gate.HorizonFit(
+        horizon_s=h,
+        mode="usable",
+        r2_full=r2_full,
+        r2_base=r2_base,
+        increment=r2_full - r2_base,
+        sse_full=0.0,
+        sse_base=0.0,
+        sst=0.0,
+        rows=100,
+        rows_without_forecast=h,
+        days=[] if days is None else days,
+    )
+
+
+def test_the_gate_and_clause_d_read_the_full_model():
+    # the full model holds its gate (p 1/20), the baseline does not (R2 below zero, p 1): every swap shows
+    draws = 19
+    null = np.column_stack([np.zeros(draws), np.full(draws, 0.5), np.full(draws, 0.9)])
+    fits = {
+        h: pipeline.HorizonFits(
+            real=_hand_fit(h, 0.02, -0.01),
+            full_null=null,
+            binance_null=np.zeros(draws),
+            binance_real=_hand_fit(h, 0.0, 0.0),
+        )
+        for h in readings.NULL_HORIZONS_S
+    }
+    g = pipeline.gate_table(fits)
+    for h in readings.NULL_HORIZONS_S:
+        row = g[str(h)]
+        assert row["p_fit"] == pytest.approx(1 / 20) and row["p_baseline"] == 1.0 and row["p_increment"] == 1.0
+        assert row["gate"] is True and row["r2"] == 0.02 and row["r2_baseline"] == -0.01
+    kept = {d: False for d in data.span_dates()}  # no model day: the trials are INCONCLUSIVE, clause d still read
+    sims = {spec.name: {} for spec in pipeline.sim_specs()}
+    res = pipeline.assemble(fits, sims, kept, {})
+    for tid in lock.TRIAL_IDS:
+        assert res["trials"][tid]["clauses"]["d"] is True
+        assert res["trials"][tid]["rows_without_forecast"] == int(tid[2:])
+    # a full model that misses its own null fails d although the baseline's numbers would pass
+    fits[10] = pipeline.HorizonFits(
+        real=_hand_fit(10, -0.01, 0.02),
+        full_null=null[:, ::-1].copy(),
+        binance_null=np.zeros(draws),
+        binance_real=_hand_fit(10, 0.0, 0.0),
+    )
+    res = pipeline.assemble(fits, sims, kept, {})
+    assert res["trials"]["F-10"]["clauses"]["d"] is False and res["gates"]["10"]["gate"] is False
+
+
+def test_one_coin_state_lives_across_consecutive_days(monkeypatch):
+    first = lock.JUDGE_FIRST_DATE
+    days = [first, first + dt.timedelta(days=1)]
+    sec = np.arange(10, dtype=np.int64)
+
+    def day_result(d: dt.date) -> gate.DayResult:
+        fc = {c: {"seconds": sec, "full": np.ones(10), "baseline": np.ones(10)} for c in lock.COINS}
+        return gate.DayResult(d, (), {}, fc, {c: 1.0 for c in lock.COINS}, 0.0, 0.0, 0.0, 0, 0)
+
+    real = {h: _hand_fit(h, 0.0, 0.0, [day_result(d) for d in days]) for h in lock.HORIZONS_S}
+    ids: list[int] = []
+
+    def fake(g, d, f, spread, st, usable, settings, state):
+        assert isinstance(state, trade.CoinState)
+        ids.append(id(state))
+        return "orders"
+
+    monkeypatch.setattr(pipeline.trade, "simulate_day", fake)
+    flat = np.zeros(lock.DAY_S)
+    out = pipeline.simulate_all(
+        real,
+        lambda d, c: (flat, flat, flat.astype(bool)),
+        ((d, {c: None for c in lock.COINS}) for d in days),
+        specs=[pipeline.SimSpec("F-10", 10, lock.FILL_DELAY_MS, 1.0, "full")],
+    )
+    assert out["F-10"][(days[1], "BTC")] == "orders"
+    assert len(ids) == 2 * len(lock.COINS)  # day by day, the coins in order
+    per_coin = [ids[i :: len(lock.COINS)] for i in range(len(lock.COINS))]
+    assert all(a == b for a, b in per_coin)  # the same state object on both days for each coin
+    assert len({a for a, _ in per_coin}) == len(lock.COINS)  # and one per coin
+
+
+def test_forecast_scale():
+    first = lock.JUDGE_FIRST_DATE
+    sec = np.array([3, 7, 11], dtype=np.int64)
+    fc = {"BTC": {"seconds": sec, "full": np.array([1.0, -1.0, 3.0]), "baseline": np.zeros(3)}}
+    dr = gate.DayResult(first, (), {}, fc, {"BTC": 2.0}, 0.0, 0.0, 0.0, 0, 0)
+    calls: list[tuple] = []
+    spread = np.zeros(lock.DAY_S)
+    spread[sec] = [1.0, 2.0, 6.0]
+
+    def decisions(d, c):
+        calls.append((d, c))
+        return np.zeros(lock.DAY_S), spread, np.ones(lock.DAY_S, dtype=bool)
+
+    out = pipeline.forecast_scale({5: _hand_fit(5, 0.0, 0.0, [dr]), 10: _hand_fit(10, 0.0, 0.0, [dr])}, decisions)
+    f = np.array([2.0, -2.0, 6.0])  # forecasts in bps: f* times s_coin
+    want_std = float(np.sqrt(np.mean(f**2) - np.mean(f) ** 2))
+    for h in ("5", "10"):
+        b = out[h]["BTC"]
+        assert b["n"] == 3 and b["forecast_std_bps"] == pytest.approx(want_std)
+        assert b["spread_mean_bps"] == pytest.approx(3.0) and b["ratio"] == pytest.approx(want_std / 3.0)
+        assert out[h]["ETH"]["n"] == 0 and math.isnan(out[h]["ETH"]["ratio"])
+    assert calls == [(first, "BTC")]  # once per day and coin, whatever the number of horizons
+    json.dumps(out)
 
 
 def test_model_days(kept):

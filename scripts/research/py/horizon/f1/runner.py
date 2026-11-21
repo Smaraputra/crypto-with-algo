@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import json
+import shutil
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 
@@ -12,11 +14,116 @@ import numpy as np
 from horizon.f1 import data, describe, gate, lock, pipeline, report, store, tapecheck
 
 __all__ = [
+    "ATTEMPTS_FILE",
+    "IDENTITY_FILE",
+    "bind_work",
     "btc_range_subsets",
     "checkpoint_io",
     "clock_totals",
     "execute",
+    "fee_totals",
+    "move10_totals",
+    "work_identity",
 ]
+
+IDENTITY_FILE = "identity.json"
+ATTEMPTS_FILE = "attempts.jsonl"  # written by run.cmd_run before the pipeline is entered
+FEE_CLASS_NAMES = ("no_tfee", "tfee_zero", "tfee_positive")  # describe.FEE_CLASSES in order
+
+
+def _sha_json(obj: object) -> str:
+    return hashlib.sha256(json.dumps(obj, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+
+def work_identity(
+    expect: Mapping[str, str],
+    gap_lines: list[dict],
+    manifest: dict | None,
+    draws: int,
+    span: Sequence[dt.date],
+    judged: Sequence[dt.date],
+) -> dict:
+    """R1.13: what a work folder belongs to. The code (lock.lock_digest() and lock.spec_digest()), the data (the
+    sha256 of every file the run reads, the gap lines, the manifest) and the settings. JSON values only."""
+    return {
+        "lock_digest": lock.lock_digest(),
+        "spec_digest": lock.spec_digest(),
+        "files_sha256": _sha_json(sorted([name, sha] for name, sha in expect.items())),
+        "gaps_sha256": _sha_json(gap_lines),
+        "manifest_sha256": None if manifest is None else _sha_json(manifest),
+        "draws": int(draws),
+        "span": [d.isoformat() for d in span],
+        "judged": [d.isoformat() for d in judged],
+    }
+
+
+def bind_work(work: Path, identity: Mapping[str, object]) -> None:
+    """R1.13: a work folder serves one code digest on one tape. The first start writes work/IDENTITY_FILE (the
+    folder may hold nothing but ATTEMPTS_FILE then, otherwise GuardError). Every later start compares: a stored
+    identity that differs in any key, or cannot be read, is a GuardError that names the keys and no value."""
+    work_path = Path(work)
+    work_path.mkdir(parents=True, exist_ok=True)
+    path = work_path / IDENTITY_FILE
+    wanted = json.loads(json.dumps(dict(identity)))
+    if path.exists():
+        try:
+            stored = json.loads(path.read_text(encoding="utf-8"))
+        except ValueError:
+            raise data.GuardError("the identity of the work folder cannot be read") from None
+        if not isinstance(stored, dict):
+            raise data.GuardError("the identity of the work folder cannot be read")
+        keys = set(stored) | set(wanted)
+        differing = sorted(k for k in keys if k not in stored or k not in wanted or stored[k] != wanted[k])
+        if differing:
+            raise data.GuardError(f"the work folder belongs to another run, differing: {', '.join(differing)}")
+        return
+    if any(entry.name != ATTEMPTS_FILE for entry in work_path.iterdir()):
+        raise data.GuardError("the work folder holds files and no identity")
+    tmp_path = work_path / f".tmp_{IDENTITY_FILE}"
+    tmp_path.write_text(json.dumps(wanted, sort_keys=True), encoding="utf-8")
+    tmp_path.replace(path)
+
+
+def move10_totals(notes: Mapping[str, Mapping[str, dict]], days: Sequence[dt.date]) -> dict:
+    """R8.7 over the given days (the judged days): {coin: {"usable": {"mean", "n"}, "other": {"mean", "n"}}} from
+    the sums and counts of the day notes ("move10"), NaN mean when n is 0. A day missing from notes adds nothing."""
+    result: dict[str, dict[str, dict[str, float | int]]] = {}
+    for coin in lock.COINS:
+        coin_result: dict[str, dict[str, float | int]] = {}
+        for group in ("usable", "other"):
+            total, n = 0.0, 0
+            for d in days:
+                part = notes.get(d.isoformat(), {}).get(coin, {}).get("move10", {}).get(group)
+                if part is not None:
+                    total += float(part["sum"])
+                    n += int(part["n"])
+            coin_result[group] = {"mean": float(total / n) if n > 0 else float("nan"), "n": n}
+        result[coin] = coin_result
+    return result
+
+
+def fee_totals(fee_dir: Path, days: Sequence[dt.date]) -> dict:
+    """R8.10 over the given days (the judged days), from the moves the ingest stored per day and coin
+    (fee_dir/<day>_<coin>.npz, arrays c0, c1, c2 = describe.FEE_CLASSES): {coin: {name: {"mean", "median", "n"}}}
+    for name in FEE_CLASS_NAMES, the days joined in date order, NaN mean and median when n is 0."""
+    result: dict[str, dict[str, dict[str, float | int]]] = {}
+    for coin in lock.COINS:
+        parts: list[list[np.ndarray]] = [[] for _ in FEE_CLASS_NAMES]
+        for d in days:
+            with np.load(Path(fee_dir) / f"{d.isoformat()}_{coin}.npz") as f:
+                for i in range(len(FEE_CLASS_NAMES)):
+                    parts[i].append(np.asarray(f[f"c{i}"], dtype=np.float64))
+        coin_result: dict[str, dict[str, float | int]] = {}
+        for i, name in enumerate(FEE_CLASS_NAMES):
+            moves = np.concatenate(parts[i]) if parts[i] else np.empty(0, dtype=np.float64)
+            n = len(moves)
+            coin_result[name] = {
+                "mean": float(np.mean(moves)) if n > 0 else float("nan"),
+                "median": float(np.median(moves)) if n > 0 else float("nan"),
+                "n": n,
+            }
+        result[coin] = coin_result
+    return result
 
 
 def checkpoint_io(
@@ -161,7 +268,15 @@ def execute(
     marker = work_path / "ingest.done"
     notes_path = work_path / "notes.json"
 
+    bind_work(work_path, work_identity(expect, gap_lines, manifest, draws, span_dates, judged_dates))
+
     if not marker.exists():
+        # R1.13: an ingest that did not reach its marker is done again from the first day, on a clean folder
+        for name in ("features", "fee", "null"):
+            if (work_path / name).exists():
+                shutil.rmtree(work_path / name)
+        notes_path.unlink(missing_ok=True)
+
         if progress is not None:
             progress("ingest")
         log = data.ReadLog()
@@ -220,14 +335,7 @@ def execute(
         progress("kept")
 
     provider = store.make_provider(work_path)
-    kept: dict[dt.date, bool] = {d: False for d in data.span_dates()}
-    for day in span_dates:
-        all_ok = True
-        for coin in lock.COINS:
-            block = provider(day, coin)
-            if 5 * int(block.usable.sum()) < 4 * lock.DAY_S:
-                all_ok = False
-        kept[day] = all_ok
+    kept = gate.kept_training_days(provider, span_dates)
 
     if progress is not None:
         progress("fits")
@@ -245,10 +353,13 @@ def execute(
     if progress is not None:
         progress("trades")
 
+    def decisions(d: dt.date, c: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        return store.load_decisions(work_path, d, c)
+
     real = {h: fits[h].real for h in lock.HORIZONS_S}
     sims = pipeline.simulate_all(
         real,
-        lambda d, c: store.load_decisions(work_path, d, c),
+        decisions,
         store.trade_grids(tape_path, expect, data.ReadLog(), days=list(judged_dates)),
     )
 
@@ -263,12 +374,15 @@ def execute(
     res["read"] = read
     res["draws"] = int(draws)
     res["clock"] = clock_totals(notes, list(judged_dates))
+    res["move10"] = move10_totals(notes, list(judged_dates))
+    res["fee_delay"] = fee_totals(work_path / "fee", [d for d in judged_dates if d in span_dates])
+    res["forecast_scale"] = pipeline.forecast_scale({h: hf.real for h, hf in fits.items()}, decisions)
 
     above, below, med = btc_range_subsets(notes, md)
     for tid in lock.TRIAL_IDS:
         table = report.build_table(sims[tid], md)
-        res["subsets"][tid]["btc_range_above"] = report.summary(report.select_days(table, above))
-        res["subsets"][tid]["btc_range_below"] = report.summary(report.select_days(table, below))
+        res["subsets"][tid]["btc_range_above"] = report.summary(report.select_days(table, above), above)
+        res["subsets"][tid]["btc_range_below"] = report.summary(report.select_days(table, below), below)
 
     res["btc_range_median"] = float(med)
 

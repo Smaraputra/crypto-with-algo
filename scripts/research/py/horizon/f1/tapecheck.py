@@ -169,6 +169,8 @@ def check_tape(tape: Path, manifest: dict, hash_log: Mapping[str, list[tuple[int
       since the manifest was written);
     - a manifest entry with read True has no hash-log line, or any of its hash-log lines differs from the
       manifest in bytes or sha256 (so two disagreeing lines for one name always refuse).
+    - the hash log holds a name of a span day that is not in the manifest (a file that was published and logged
+      has gone from its folder, so the tape is no longer the one the log recorded).
     A manifest entry with read False that has since disappeared from disk is not an error."""
     if manifest.get("version") != MANIFEST_VERSION:
         raise data.GuardError(f"manifest version invalid: {manifest.get('version')}")
@@ -235,6 +237,15 @@ def check_tape(tape: Path, manifest: dict, hash_log: Mapping[str, list[tuple[int
                 if log_bytes != entry.get("bytes") or log_sha != entry.get("sha256"):
                     raise data.GuardError(f"hash-log line differs from manifest for file: {ename}")
 
+    # A file the hash log recorded on a span day and that has no manifest line has gone from its folder since.
+    for lname in hash_log:
+        try:
+            logged_day = dt.date.fromisoformat(lname.split("/", 1)[0])
+        except ValueError:
+            continue
+        if logged_day in span_date_set and lname not in manifest_by_name:
+            raise data.GuardError(f"file of the hash log has no manifest line: {lname}")
+
     expect: dict[str, str] = {entry["name"]: entry["sha256"] for entry in files_list if entry.get("read") is True}
     return expect
 
@@ -254,10 +265,10 @@ def check_rows(manifest: dict, files: Mapping[str, int], truncated: Sequence[str
             if name not in files:
                 raise data.GuardError(f"missing from files: {name}")
             if files[name] != entry.get("rows"):
-                raise data.GuardError(f"row count mismatch for {name}: {files[name]} != {entry.get('rows')}")
+                raise data.GuardError(f"row count mismatch for {name}")  # R1.11: the name, never the counts
             is_trunc = name in truncated_set
             if is_trunc != bool(entry.get("truncated")):
-                raise data.GuardError(f"truncated mismatch for {name}: {is_trunc} != {entry.get('truncated')}")
+                raise data.GuardError(f"truncated mismatch for {name}")
             if entry.get("truncated"):
                 manifest_truncated_read.add(name)
 

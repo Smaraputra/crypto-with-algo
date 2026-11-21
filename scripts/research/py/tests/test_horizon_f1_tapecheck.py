@@ -331,6 +331,30 @@ def test_more_refusals_that_no_other_check_catches(tmp_path: Path) -> None:
         tapecheck.parse_hash_log(bad)
 
 
+def test_a_logged_file_that_has_gone_from_the_tape_is_refused(tmp_path: Path) -> None:
+    # the hash log saw a published file of a span day, the folder no longer holds it when the manifest is written
+    tape, m, log, _ = _make_fresh(tmp_path, "gone")
+    gone = f"{D1.isoformat()}/lighter-trades-19.jsonl.gz"
+    assert gone not in {e["name"] for e in m["files"]}
+    with pytest.raises(data.GuardError, match="hash log"):
+        tapecheck.check_tape(tape, m, {**log, gone: [(10, "a" * 64)]})
+    # a logged file of a day outside the span, and a name that is no day folder, say nothing about this tape
+    before = f"{(D0 - dt.timedelta(days=1)).isoformat()}/lighter-trades-19.jsonl.gz"
+    tapecheck.check_tape(tape, m, {**log, before: [(10, "a" * 64)], "notes/readme": [(1, "b" * 64)]})
+    # a whole day folder removed after the log was written
+    tape, m, log, _ = _make_fresh(tmp_path, "folder")
+    victim = next(e["name"] for e in m["files"] if e["read"])
+    (tape / victim).unlink()
+    with pytest.raises(data.GuardError, match="hash log"):
+        tapecheck.check_tape(tape, tapecheck.build_manifest(tape, OK_DAY), log)
+
+
+def test_the_last_date_of_the_manifest_is_checked(tmp_path: Path) -> None:
+    tape, m, log, _ = _make_fresh(tmp_path, "last")
+    with pytest.raises(data.GuardError, match="last"):
+        tapecheck.check_tape(tape, {**m, "last": (lock.HARD_LAST_DATE - dt.timedelta(days=1)).isoformat()}, log)
+
+
 def test_check_rows(tmp_path: Path) -> None:
     tape = small_tape(tmp_path)
     m = tapecheck.build_manifest(tape, OK_DAY)

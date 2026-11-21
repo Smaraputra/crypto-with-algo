@@ -7,7 +7,6 @@ from __future__ import annotations
 import ast
 import datetime as dt
 import json
-import math
 from pathlib import Path
 
 import numpy as np
@@ -74,11 +73,19 @@ def r2_of(a: np.ndarray, b: np.ndarray) -> float:
 
 def test_constants_and_beta():
     assert synth.JUMP_TICK == 7 and synth.CANARY_TICK == 8 and synth.CANARY_ROW_TICK == 1
+    assert (synth.LOOK_TICK, synth.ANCHOR_TICK) == (1, 3)
+    assert (synth.CANARY_SCALE, synth.LOOK_SCALE, synth.ANCHOR_SCALE) == (1.5, 0.5, 0.5)
+    assert synth.SEEDS == (synth.SEED, synth.SEED + 1)
+    assert readings.PLANTED_R2 == 0.01  # the value synth.beta_bps uses
     v = synth.Z_MAX**2 / 3.0
     beta = synth.beta_bps()
-    assert beta == pytest.approx(synth.SIGMA_TICK_BPS / math.sqrt(0.8 * v), rel=1e-12)
-    var_y10 = 100 * synth.SIGMA_TICK_BPS**2 + 20 * beta**2 * v
+    # the 10-second window by hand: z 1 + 9 x 1.5^2 + 0.25, q 0.25 + 9 x 1 + 0.25, canary 10 x 2.25
+    m = 1 + 9 * 2.25 + 0.25 + 0.25 + 9 * 1.0 + 0.25 + 10 * 2.25
+    assert m == 53.5
+    var_y10 = 100 * synth.SIGMA_TICK_BPS**2 + beta**2 * v * m
     assert beta**2 * v / var_y10 == pytest.approx(readings.PLANTED_R2, rel=1e-12)
+    # the look and anchor ticks lie after t and before the fill tick, outside every correct target window
+    assert 0 < synth.LOOK_TICK < synth.ANCHOR_TICK <= lock.FILL_DELAY_MS // 100
     # the jump of second k lies inside every target window that starts at t + FILL_DELAY_MS, and after tick t
     assert lock.FILL_DELAY_MS // 100 < synth.JUMP_TICK < synth.CANARY_TICK <= lock.FILL_DELAY_MS // 100 + 10
     assert readings.PLANTED_FEATURE == "l_imb"
@@ -91,6 +98,8 @@ def test_the_same_inputs_give_the_same_day(pattern, planted):
     other_coin = synth.build_coin_day(DAY, "SOL", pattern, True)
     other_day = synth.build_coin_day(DAY + dt.timedelta(days=1), "ETH", pattern, True)
     assert not np.array_equal(other_coin.z, planted.z) and not np.array_equal(other_day.z, planted.z)
+    repeat = synth.build_coin_day(DAY, "ETH", pattern, True, seed=synth.SEED + 1)  # R9.6's one repeat
+    assert not np.array_equal(repeat.z, planted.z) and np.array_equal(repeat.lighter.present, planted.lighter.present)
     for bad in (lock.READ_FIRST_DATE - dt.timedelta(days=1), lock.HARD_LAST_DATE + dt.timedelta(days=1)):
         with pytest.raises(ValueError):
             synth.build_coin_day(bad, "ETH", pattern, True)
@@ -104,7 +113,8 @@ def test_jumps_sit_where_the_reading_puts_them():
     on = synth.build_coin_day(DAY, "BTC", full, True, start_log_mid=12.5)
     off = synth.build_coin_day(DAY, "BTC", full, False, start_log_mid=12.5)
     assert on.beta == synth.beta_bps() and off.beta == 0.0
-    assert np.array_equal(on.z, off.z) and np.array_equal(on.c, off.c)  # the same random numbers in both tapes
+    # the same random numbers in both tapes
+    assert np.array_equal(on.z, off.z) and np.array_equal(on.c, off.c) and np.array_equal(on.q, off.q)
     x_on, x_off = log_mid(on.lighter, "BTC"), log_mid(off.lighter, "BTC")
     extra = np.diff(np.concatenate([[12.5], x_on])) - np.diff(np.concatenate([[12.5], x_off]))
     want = np.zeros(N)
@@ -115,18 +125,26 @@ def test_jumps_sit_where_the_reading_puts_them():
         0.0, synth.SIGMA_TICK_BPS, N
     )
     rest = np.diff(np.concatenate([[12.5], x_off])) - eps
-    canary = np.zeros(N)
-    canary[10 * np.arange(S) + synth.CANARY_TICK] = synth.beta_bps() * off.c
-    assert np.allclose(rest, canary, atol=1e-7)
+    traps = np.zeros(N)
+    b = synth.beta_bps()
+    traps[10 * np.arange(S) + synth.CANARY_TICK] += 1.5 * b * off.c
+    traps[10 * np.arange(S) + synth.LOOK_TICK] += 0.5 * b * off.q
+    traps[10 * np.arange(S) + synth.JUMP_TICK] += 0.5 * b * off.q
+    traps[10 * np.arange(S) + synth.ANCHOR_TICK] += 0.5 * b * off.z
+    assert np.allclose(rest, traps, atol=1e-7)  # the traps stay in the unplanted tape
     assert on.end_log_mid == pytest.approx(float(x_on[-1]), abs=1e-7)
     # both venues share the latent mid: the Binance mid differs only by its small noise
     assert np.abs(log_mid(on.binance, "BTC") - x_on).max() < 10 * synth.BINANCE_NOISE_BPS
-    # true R2 at 10 seconds is 1%, for the planted factor and (hidden) for the canary; none without the link
+    # true R2 at 10 seconds is 1% for the planted factor, 2.25% (hidden) for the canary, 0.25% for the look factor
     k = np.arange(S - 11)
     y10_on = x_on[10 * k + 106] - x_on[10 * k + 6]
     y10_off = x_off[10 * k + 106] - x_off[10 * k + 6]
-    assert 0.007 < r2_of(on.z[k], y10_on) < 0.013 and 0.007 < r2_of(on.c[k], y10_on) < 0.013
+    assert 0.008 < r2_of(on.z[k], y10_on) < 0.012 and 0.019 < r2_of(on.c[k], y10_on) < 0.026
+    assert 0.0015 < r2_of(on.q[k], y10_on) < 0.0035
     assert r2_of(off.z[k], y10_off) < 0.0005
+    # a target measured from t in place of the fill tick holds the anchor too: z explains about twice as much
+    y10_anchored = x_on[10 * k + 100] - x_on[10 * k]
+    assert r2_of(on.z[k], y10_anchored) > 0.017
     slope = float(np.cov(on.z[k], y10_on)[0, 1] / np.var(on.z[k]))
     assert slope == pytest.approx(synth.beta_bps(), rel=0.15)
 
@@ -183,12 +201,20 @@ def test_a_correct_pipeline_sees_the_planted_feature_and_not_the_canary(pattern,
     both = u & np.isfinite(out.y[:, col10])
     y = out.y[both, col10]
     assert 0.006 < r2_of(planted.z[both], y) < 0.014  # the oracle's fit on the pipeline's own rows
-    assert 0.006 < r2_of(planted.c[both], y) < 0.014  # the canary moves the target as much
+    assert 0.018 < r2_of(planted.c[both], y) < 0.027  # the canary moves the target 2.25 times as much
+    assert 0.001 < r2_of(planted.q[both], y) < 0.004  # the look factor a quarter as much
     for j, name in enumerate(NAMES):
         col = out.x[both, j]
         if np.ptp(col) == 0.0:
             continue
-        assert abs(np.corrcoef(planted.c[both], col)[0, 1]) < 0.02, name  # and no feature of second t shows it
+        for trap in (planted.c, planted.q):  # and no feature of second t shows a trap
+            assert abs(np.corrcoef(trap[both], col)[0, 1]) < 0.02, name
+    # a return read one tick after t sees the look factor's first jump
+    lit = planted.lighter
+    mid = np.log((lit.bid + lit.ask) / 2.0) * 10_000.0
+    ks = np.flatnonzero(both & lit.present[10 * np.arange(S)] & lit.present[10 * np.arange(S) + 1])
+    peek = mid[10 * ks + 1] - mid[10 * ks]
+    assert np.corrcoef(planted.q[ks], peek)[0, 1] > 0.4
     # one second later it is in the data: the canary's print has arrived
     nxt = np.flatnonzero(both[:-1] & u[1:])
     flow = out.x[nxt + 1, NAMES.index("l_flow_5000")]
@@ -253,6 +279,7 @@ def test_gaps_and_oracle_files(tmp_path, pattern, planted):
     synth.write_oracle(opath, {"ETH": planted})
     with np.load(opath) as f:
         assert np.array_equal(f["ETH_z"], planted.z) and np.array_equal(f["ETH_c"], planted.c)
+        assert np.array_equal(f["ETH_q"], planted.q)
         assert float(f["ETH_beta"]) == planted.beta
     with pytest.raises(ValueError):
         synth.write_oracle(opath, {"ETH": planted})

@@ -30,6 +30,7 @@ def write_tape(
     root: Path,
     planted: bool,
     span: Sequence[dt.date] | None = None,
+    seed: int = synth.SEED,
 ) -> tuple[dict[str, str], list[dict]]:
     """R9.2, R9.3. `root` must NOT exist (data.GuardError) and is created. The tape goes to root / "tape", the
     oracle files to root / "oracle" / f"{day.isoformat()}.npz", the gap lines to root / "gaps.jsonl". For the i-th
@@ -69,6 +70,7 @@ def write_tape(
                 pat,
                 planted,
                 start_log_mid=last_end_log_mid[coin],
+                seed=seed,
             )
             last_end_log_mid[coin] = scd.end_log_mid
             coins[coin] = scd
@@ -211,6 +213,7 @@ def dry_run(
     out_dir: Path,
     *,
     draws: int = lock.FIT_NULL_DRAWS,
+    seed: int = synth.SEED,
     progress: Callable[[str], None] | None = None,
 ) -> dict:
     """The command dry-run. out_dir must NOT exist (data.GuardError) and is created. For planted in (True, False),
@@ -228,8 +231,15 @@ def dry_run(
     pattern_path = Path(pattern_dir)
     out_path = Path(out_dir)
 
+    # refused before anything is written (a tape takes hours and several GB)
+    if isinstance(draws, bool) or not isinstance(draws, int) or not (0 <= draws <= lock.FIT_NULL_DRAWS):
+        raise data.GuardError(f"draws must be between 0 and {lock.FIT_NULL_DRAWS}")
+    if seed not in synth.SEEDS:
+        raise data.GuardError(f"seed must be one of {synth.SEEDS} (R9.6)")
     if out_path.exists():
         raise data.GuardError(f"out_dir already exists: {out_path}")
+    # the sha256 of the pattern files is taken before they are read, and checked again at the end
+    pattern_sha256 = {name: data.sha256_file(pattern_path / name) for name in PATTERN_FILES}
     out_path.mkdir(parents=True, exist_ok=False)
 
     t0 = time.time()
@@ -246,33 +256,34 @@ def dry_run(
         if progress is not None:
             progress(f"{name}:tape")
 
-        expect, gaps = write_tape(pattern_path, root, planted)
-
         def make_stage_progress(run_name: str) -> Callable[[str], None]:
             return lambda stage: progress(f"{run_name}:{stage}")
 
         stage_progress = make_stage_progress(name) if progress is not None else None
 
-        res, fits = runner.execute(
-            root / "tape",
-            expect,
-            gaps,
-            work,
-            draws=draws,
-            progress=stage_progress,
-        )
+        try:
+            expect, gaps = write_tape(pattern_path, root, planted, seed=seed)
+            res, fits = runner.execute(
+                root / "tape",
+                expect,
+                gaps,
+                work,
+                draws=draws,
+                progress=stage_progress,
+            )
 
-        if planted:
-            planted_res = res
-            oracle = {str(h): oracle_r2(fits[h].real, work, root / "oracle") for h in readings.NULL_HORIZONS_S}
-        else:
-            unplanted_res = res
-
-        # the synthetic tape (about 4.5 GB) and the feature store (about 2.2 GB) of a run are not needed after its
-        # oracle is computed: free them before the next tape is written. Notes, null draws and the oracle stay.
-        for spent in (root / "tape", work / "features"):
-            if spent.exists():
-                shutil.rmtree(spent)
+            if planted:
+                planted_res = res
+                oracle = {str(h): oracle_r2(fits[h].real, work, root / "oracle") for h in readings.NULL_HORIZONS_S}
+            else:
+                unplanted_res = res
+        finally:
+            # the synthetic tape (about 4.5 GB) and the feature store (about 2.2 GB) of a run are not needed after
+            # its oracle is computed, and not at all after a failure: freed before the next tape is written or the
+            # error goes on. Notes, null draws and the oracle stay.
+            for spent in (root / "tape", work / "features"):
+                if spent.exists():
+                    shutil.rmtree(spent)
 
     assert planted_res is not None
     assert unplanted_res is not None
@@ -283,10 +294,12 @@ def dry_run(
     seconds = float(time.time() - t0)
     peak_rss_mb = float(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024)
 
-    pattern_sha256 = {name: data.sha256_file(pattern_path / name) for name in PATTERN_FILES}
+    if {name: data.sha256_file(pattern_path / name) for name in PATTERN_FILES} != pattern_sha256:
+        raise data.GuardError("a pattern file changed during the dry run")
 
     return {
         "draws": int(draws),
+        "seed": int(seed),
         "registered": bool(draws == lock.FIT_NULL_DRAWS),
         "pattern_sha256": pattern_sha256,
         "oracle": oracle,

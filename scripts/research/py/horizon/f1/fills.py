@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from horizon.f1 import data, grid, lock
+from horizon.f1 import data, grid, lock, readings
 
 __all__ = [
     "Fill",
@@ -71,7 +71,7 @@ def row_price(g: grid.VenueGrid, j: int, buy: bool) -> tuple[float, bool]:
             if buy:
                 price = mid * (1.0 + rt100 / 20_000.0)
             else:
-                price = mid * (1.0 - rt100 / 20_000.0)
+                price = _no_price_floor(mid * (1.0 - rt100 / 20_000.0), mid)
         else:
             price = move_by_spread(g, j, touched, buy)
         return float(price), True
@@ -79,14 +79,21 @@ def row_price(g: grid.VenueGrid, j: int, buy: bool) -> tuple[float, bool]:
     return touched, False
 
 
+def _no_price_floor(price: float, mid: float) -> float:
+    """R6.12: a sell price at zero or below becomes readings.SELL_PRICE_FLOOR x mid. A positive price is kept."""
+    return float(price) if price > 0.0 else float(readings.SELL_PRICE_FLOOR * mid)
+
+
 def move_by_spread(g: grid.VenueGrid, j: int, price: float, buy: bool) -> float:
     """R6.5: price * (1 + spread_bps(g, j) / 10,000) for a buy,
-    price * (1 - spread_bps(g, j) / 10,000) for a sell.
+    price * (1 - spread_bps(g, j) / 10,000) for a sell, never below readings.SELL_PRICE_FLOOR x the row's mid
+    (R6.12).
     """
     spread = spread_bps(g, j)
     if buy:
         return float(price * (1.0 + spread / 10_000.0))
-    return float(price * (1.0 - spread / 10_000.0))
+    mid = (float(g.bid[j]) + float(g.ask[j])) / 2.0
+    return _no_price_floor(price * (1.0 - spread / 10_000.0), mid)
 
 
 def _find_first_can_fill(g: grid.VenueGrid, a: int, b: int, need_exch_ms: int) -> int | None:

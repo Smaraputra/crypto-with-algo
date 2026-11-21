@@ -18,16 +18,22 @@ __all__ = [
     "BASE_PRICE",
     "BINANCE_HALF_SPREAD_BPS",
     "BINANCE_NOISE_BPS",
+    "ANCHOR_SCALE",
+    "ANCHOR_TICK",
     "BOOK_USD",
     "CANARY_ROW_TICK",
+    "CANARY_SCALE",
     "CANARY_TICK",
     "JUMP_TICK",
+    "LOOK_SCALE",
+    "LOOK_TICK",
     "LIGHTER_HALF_SPREAD_BPS",
     "NO_TIME",
     "PatternDay",
     "PrintPattern",
     "QuotePattern",
     "SEED",
+    "SEEDS",
     "SIGMA_TICK_BPS",
     "SynthCoinDay",
     "Z_MAX",
@@ -40,11 +46,22 @@ __all__ = [
 ]
 
 SEED = 20_261_122
+SEEDS = (SEED, SEED + 1)  # R9.6: the registered dry run and its one repeat
 SIGMA_TICK_BPS = 0.3
 Z_MAX = 0.9
 JUMP_TICK = lock.FILL_DELAY_MS // lock.TICK_MS + 1
 CANARY_TICK = JUMP_TICK + 1
 CANARY_ROW_TICK = 1
+# R9.5, the traps. Sizes are multiples of beta_bps(). The canary is larger than the planted jump, so a pipeline that
+# swaps one for the other shows an R2 above the oracle. LOOK: a factor q(t) moves the mid at tick t + 100 (where no
+# correct feature of second t can see it) and again inside the target window, so a feature that reads a mid after t
+# gains. ANCHOR: z(t) also moves the mid at tick t + 300, before the fill tick, so a target measured from t in
+# place of t + FILL_DELAY_MS gains.
+CANARY_SCALE = 1.5
+LOOK_TICK = 1
+LOOK_SCALE = 0.5
+ANCHOR_TICK = 3
+ANCHOR_SCALE = 0.5
 BASE_PRICE = {"BTC": 60_000.0, "ETH": 1_800.0, "SOL": 75.0}
 BOOK_USD = 1_000.0
 LIGHTER_HALF_SPREAD_BPS = 0.05
@@ -54,12 +71,19 @@ NO_TIME = int(np.iinfo(np.int32).min)
 
 
 def beta_bps() -> float:
-    """R9.4: the size of the planted jump per unit of z. With v = Z_MAX ** 2 / 3 (the variance of z), the 10-second
-    target holds 100 ticks of noise, 10 planted jumps and 10 canary jumps of the same size, so
-    var(y_10) = 100 * SIGMA_TICK_BPS ** 2 + 20 * beta ** 2 * v, and beta ** 2 * v = 0.01 * var(y_10) gives
-    beta = SIGMA_TICK_BPS / math.sqrt(0.8 * v)."""
+    """R9.4: the size of the planted jump per unit of z, for the planted tape. v = Z_MAX ** 2 / 3 is the variance of
+    z, c and q, and a, L, C are ANCHOR_SCALE, LOOK_SCALE, CANARY_SCALE. The 10-second target of second k holds the
+    increments of ticks 10k + 7 to 10k + 106: 100 ticks of noise; of z, the planted jump of second k (1), both jumps
+    of seconds k + 1 to k + 9 ((1 + a) ** 2 each, the same z twice) and the anchor of second k + 10 (a ** 2); of q,
+    the second jump of second k (L ** 2), both of seconds k + 1 to k + 9 ((2L) ** 2 each) and the first of second
+    k + 10 (L ** 2); the canary of seconds k to k + 9 (C ** 2 each). So var(y_10) = 100 * SIGMA_TICK_BPS ** 2 +
+    beta ** 2 * v * m with m = 1 + 9 (1 + a) ** 2 + a ** 2 + 38 L ** 2 + 10 C ** 2, and beta ** 2 * v =
+    PLANTED_R2 * var(y_10) gives beta = SIGMA_TICK_BPS / math.sqrt(v * (1 - PLANTED_R2 * m) / (100 * PLANTED_R2))."""
     v = Z_MAX**2 / 3.0
-    return float(SIGMA_TICK_BPS / math.sqrt(0.8 * v))
+    a, look, can = ANCHOR_SCALE, LOOK_SCALE, CANARY_SCALE
+    m = 1.0 + 9.0 * (1.0 + a) ** 2 + a**2 + 38.0 * look**2 + 10.0 * can**2
+    r2 = 0.01  # readings.PLANTED_R2 (readings imports nothing from here; a test holds the two equal)
+    return float(SIGMA_TICK_BPS / math.sqrt(v * (1.0 - r2 * m) / (100.0 * r2)))
 
 
 @dataclass
@@ -104,6 +128,7 @@ class SynthCoinDay:
     print_tfee: np.ndarray
     z: np.ndarray
     c: np.ndarray
+    q: np.ndarray
     beta: float
     end_log_mid: float
 
@@ -114,6 +139,7 @@ def build_coin_day(
     pattern: PatternDay,
     planted: bool,
     start_log_mid: float = 0.0,
+    seed: int = SEED,
 ) -> SynthCoinDay:
     """Builds one synthetic coin-day in memory."""
     if not (lock.READ_FIRST_DATE <= day <= lock.HARD_LAST_DATE):
@@ -128,20 +154,25 @@ def build_coin_day(
     d0 = data.day_start_ms(day)
 
     # 1. Random numbers
-    rng = np.random.default_rng([SEED, i, ci, 0])
+    rng = np.random.default_rng([seed, i, ci, 0])
     eps = rng.normal(0.0, SIGMA_TICK_BPS, N)
     z = rng.uniform(-Z_MAX, Z_MAX, S)
     c = rng.uniform(-Z_MAX, Z_MAX, S)
     imb_l = rng.uniform(-Z_MAX, Z_MAX, N)
     imb_b = rng.uniform(-Z_MAX, Z_MAX, N)
     noise_b = rng.normal(0.0, BINANCE_NOISE_BPS, N)
+    q = rng.uniform(-Z_MAX, Z_MAX, S)
 
-    # 2. Latent log mid in bps
+    # 2. Latent log mid in bps. Only the planted jump depends on `planted`: the traps are in both tapes.
     beta = beta_bps() if planted else 0.0
+    unit = beta_bps()
     k_sec = np.arange(S)
     inc = eps.copy()
     inc[10 * k_sec + JUMP_TICK] += beta * z
-    inc[10 * k_sec + CANARY_TICK] += beta_bps() * c
+    inc[10 * k_sec + CANARY_TICK] += CANARY_SCALE * unit * c
+    inc[10 * k_sec + LOOK_TICK] += LOOK_SCALE * unit * q
+    inc[10 * k_sec + JUMP_TICK] += LOOK_SCALE * unit * q
+    inc[10 * k_sec + ANCHOR_TICK] += ANCHOR_SCALE * unit * z
     x = start_log_mid + np.cumsum(inc)
     end_log_mid = float(x[-1])
 
@@ -226,7 +257,7 @@ def build_coin_day(
     # 7. Pattern prints of the coin
     pat_p = pattern.prints[coin]
     n_pat = len(pat_p.t_rel)
-    rng_p = np.random.default_rng([SEED, i, ci, 1])
+    rng_p = np.random.default_rng([seed, i, ci, 1])
     pat_usd = np.round(np.exp(rng_p.normal(5.0, 1.5, n_pat)), 2) + 1.0
     pat_buy = rng_p.random(n_pat) < 0.5
     pat_t = d0 + pat_p.t_rel
@@ -286,6 +317,7 @@ def build_coin_day(
         print_tfee=print_tfee,
         z=z,
         c=c,
+        q=q,
         beta=beta,
         end_log_mid=end_log_mid,
     )
@@ -459,8 +491,8 @@ def write_gaps(path: Path, lines: list[dict]) -> None:
 
 
 def write_oracle(path: Path, coins: Mapping[str, SynthCoinDay]) -> None:
-    """np.savez at `path` (must not exist) with, for each coin, the arrays f"{coin}_z", f"{coin}_c" and the scalar
-    f"{coin}_beta": what the dry run needs to compute the oracle of R9.6."""
+    """np.savez at `path` (must not exist) with, for each coin, the arrays f"{coin}_z", f"{coin}_c", f"{coin}_q" and
+    the scalar f"{coin}_beta": what the dry run needs to compute the oracle of R9.6."""
     p = Path(path)
     target = p if p.name.endswith(".npz") else p.with_name(f"{p.name}.npz")
     if p.exists() or target.exists():
@@ -470,5 +502,6 @@ def write_oracle(path: Path, coins: Mapping[str, SynthCoinDay]) -> None:
     for coin, scd in coins.items():
         arrays[f"{coin}_z"] = scd.z
         arrays[f"{coin}_c"] = scd.c
+        arrays[f"{coin}_q"] = scd.q
         arrays[f"{coin}_beta"] = np.float64(scd.beta)
     np.savez(target, **arrays)

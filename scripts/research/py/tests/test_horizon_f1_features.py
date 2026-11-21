@@ -593,3 +593,48 @@ def test_a_print_received_exactly_at_the_decision_instant_counts():
         assert out.x[kc + 1, col5] == -1.0
     for k in (ka, ka + 1, kb, kb + 1, kc, kc + 1):
         assert_second(out, inp, k)
+
+
+def test_the_edges_of_the_print_windows():
+    """Four edges by hand: a liquidation stamped exactly at t, a print received seconds late, a print received a
+    few milliseconds after a whole second, and a print of the day before more than 15 s before midnight."""
+    d0, lit, bnc, prev_l, prev_b = _quiet_day(33)
+    k_liq, k_late, k_ms = 5_000, 6_000, 7_000
+    seconds = [*range(0, 12), *range(k_liq, k_liq + 2), *range(k_late, k_late + 12), *range(k_ms, k_ms + 2)]
+    for k in seconds:
+        i = 10 * k
+        lit.present[i] = lit.claimed[i] = True
+        lit.st[i] = d0 + 1_000 * k + 20
+        lit.bid[i], lit.ask[i], lit.bid_sz[i], lit.ask_sz[i] = 100.0, 100.02, 1.0, 1.0
+    lit.st[10 * k_ms] = d0 + 1_000 * k_ms + 1  # this row was sampled 1 ms after its tick
+    rows = [
+        # a liquidation stamped exactly at the whole second k_liq is not in [t - 30 s, t) of that second
+        (d0 + 1_000 * k_liq, d0 + 1_000 * k_liq + 5, True, True),
+        # a buy received 8 s after its exchange time counts only from the first second whose row was sampled later
+        (d0 + 1_000 * k_late + 100, d0 + 1_000 * k_late + 8_100, True, False),
+        # a buy received 3 ms after the whole second, after that second's row was sampled
+        (d0 + 1_000 * k_ms - 200, d0 + 1_000 * k_ms + 3, True, False),
+    ]
+    prints = data.PrintRows(
+        t=np.array([r[0] for r in rows], dtype=np.int64),
+        recv=np.array([r[1] for r in rows], dtype=np.int64),
+        usd=np.full(len(rows), 100.0),
+        buy=np.array([r[2] for r in rows]),
+        liq=np.array([r[3] for r in rows]),
+        trade=np.array([not r[3] for r in rows]),
+        fee_class=np.zeros(len(rows), dtype=np.int8),
+    )
+    before = _prints([(d0 - 20_000, d0 - 19_900, False)])  # a sell 20 s before midnight
+    inp = features.make_inputs(LATER_DAY, lit, bnc, prints, np.zeros(lock.DAY_S, dtype=bool), prev_l, prev_b, before)
+    out = features.compute_day(inp)
+    liq, f1, f5, f30 = (NAMES.index(n) for n in ("l_liq", "l_flow_1000", "l_flow_5000", "l_flow_30000"))
+    assert out.x[k_liq, liq] == 0.0 and out.x[k_liq + 1, liq] == 1.0
+    for k in range(k_late + 1, k_late + 9):  # received at k_late + 8.1 s: no row up to k_late + 8 sees it
+        assert out.x[k, f30] == 0.0, k
+    assert out.x[k_late + 9, f30] == 1.0 and out.x[k_late + 11, f30] == 1.0
+    assert out.x[k_ms, f1] == 0.0 and out.x[k_ms, f5] == 0.0 and out.x[k_ms + 1, f5] == 1.0
+    for k in range(0, 11):  # the sell of the day before is in the 30 s window up to second 10
+        assert out.x[k, f30] == -1.0, k
+    assert out.x[11, f30] == 0.0
+    for k in seconds:
+        assert_second(out, inp, k)

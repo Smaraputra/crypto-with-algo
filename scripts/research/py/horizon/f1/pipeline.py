@@ -18,6 +18,7 @@ __all__ = [
     "assemble",
     "fit_all",
     "forecast_bps",
+    "forecast_scale",
     "gate_table",
     "model_days",
     "sim_specs",
@@ -25,6 +26,7 @@ __all__ = [
 ]
 
 MODELS = ("full", "baseline", "placebo")
+EARLY_LABEL = "earlier than the venue allows"  # R8.2: a fill delay below VENUE_HOLD_MS + LATENCY_P90_MS
 
 
 @dataclass(frozen=True)
@@ -261,6 +263,50 @@ def simulate_all(
     return results
 
 
+def forecast_scale(real: Mapping[int, gate.HorizonFit], decisions: Decisions) -> dict[str, dict]:
+    """R8.11, "the forecast's standard deviation in bps against the spread": for each horizon of `real` and each
+    coin, over the seconds with a forecast of the days with a model: n, "forecast_std_bps" (the standard deviation
+    of the full model's forecast in bps around its own mean, n in the divisor), "spread_mean_bps" (the mean of the
+    spread c_t of rule 6 at the same seconds) and "ratio" (the first over the second). NaN where n is 0, and a NaN
+    ratio when the mean spread is 0. Result {str(h): {coin: {...}}}. decisions is called once per day and coin."""
+    sums = {h: {coin: [0, 0.0, 0.0, 0.0] for coin in lock.COINS} for h in real}
+    by_day: dict[dt.date, list[tuple[int, gate.DayResult]]] = {}
+    for h, hf in real.items():
+        for dr in hf.days:
+            by_day.setdefault(dr.day, []).append((h, dr))
+    for day in sorted(by_day):
+        for coin in lock.COINS:
+            spread: np.ndarray | None = None
+            for h, dr in by_day[day]:
+                if coin not in dr.forecasts or coin not in dr.s_coin:
+                    continue
+                if spread is None:
+                    spread = np.asarray(decisions(day, coin)[1], dtype=np.float64)
+                seconds = dr.forecasts[coin]["seconds"]
+                f = np.asarray(dr.forecasts[coin]["full"], dtype=np.float64) * float(dr.s_coin[coin])
+                acc = sums[h][coin]
+                acc[0] += len(seconds)
+                acc[1] += float(np.sum(f))
+                acc[2] += float(np.sum(f * f))
+                acc[3] += float(np.sum(spread[seconds]))
+
+    result: dict[str, dict] = {}
+    for h in real:
+        per_coin: dict[str, dict[str, float | int]] = {}
+        for coin in lock.COINS:
+            n, f_sum, f_sq, c_sum = sums[h][coin]
+            if n == 0:
+                std, c_mean = float("nan"), float("nan")
+            else:
+                mean = f_sum / n
+                std = float(np.sqrt(max(f_sq / n - mean * mean, 0.0)))
+                c_mean = float(c_sum / n)
+            ratio = std / c_mean if n > 0 and c_mean != 0.0 else float("nan")
+            per_coin[coin] = {"n": int(n), "forecast_std_bps": std, "spread_mean_bps": c_mean, "ratio": float(ratio)}
+        result[str(h)] = per_coin
+    return result
+
+
 def model_days(kept: Mapping[dt.date, bool], days: Sequence[dt.date] | None = None) -> list[dt.date]:
     """The judged days (default gate.judged_days()) that have a model: gate.training_days(kept, d) is not None."""
     eval_days = gate.judged_days() if days is None else days
@@ -283,9 +329,10 @@ def assemble(
       "model_days": [ISO], "kept_days": [ISO of the span days with kept True], "usable_seconds": int,
       "gates": gates,
       "trials": {tid: {"verdict", "clauses", "trades", "mean_net_bps", "late_mean_net_bps", "lost_share", "bound",
-                       "counts_as_fail"}},
+                       "counts_as_fail", "rows_without_forecast" (R4.6, of the trial's horizon)}},
       "route_closed": verdict.route_closed(verdicts),
-      "simulations": {spec name: report.summary(report.build_table(sims[name], md))} for every name in sims,
+      "simulations": {spec name: report.summary(report.build_table(sims[name], md))} for every name in sims, with
+                     "label": EARLY_LABEL added for a spec whose delay is below readings.EARLIEST_MATCH_MS (R8.2),
       "subsets": {tid: {"kept_coverage": summary of the judged table restricted (report.select_days) to the model
                         days that are kept training days, "without_busiest_3": summary restricted with
                         report.without_busiest_days(table, 3)}},
@@ -324,9 +371,14 @@ def assemble(
             "lost_share": float(tv.lost_share),
             "bound": tv.bound,
             "counts_as_fail": bool(tv.counts_as_fail),
+            # R4.6: counting seconds whose coin was left out of the final fit, named beside the verdict
+            "rows_without_forecast": int(gates[tv.trial_id.removeprefix("F-")]["rows_without_forecast"]),
         }
 
     simulations: dict[str, dict] = {name: report.summary(report.build_table(sims[name], md)) for name in sims}
+    for spec in sim_specs():
+        if spec.name in simulations and spec.delay_ms < readings.EARLIEST_MATCH_MS:
+            simulations[spec.name]["label"] = EARLY_LABEL  # R8.2
 
     subsets: dict[str, dict] = {}
     kept_mask = np.array([kept.get(d, False) for d in md], dtype=bool) if len(md) > 0 else np.zeros(0, dtype=bool)
@@ -337,8 +389,8 @@ def assemble(
         drop_mask = report.without_busiest_days(table, 3)
         drop_table = report.select_days(table, drop_mask)
         subsets[tid] = {
-            "kept_coverage": report.summary(kept_table),
-            "without_busiest_3": report.summary(drop_table),
+            "kept_coverage": report.summary(kept_table, kept_mask),
+            "without_busiest_3": report.summary(drop_table, drop_mask),
         }
 
     span_days = [lock.READ_FIRST_DATE + dt.timedelta(days=i) for i in range(readings.SPAN_DAYS)]
