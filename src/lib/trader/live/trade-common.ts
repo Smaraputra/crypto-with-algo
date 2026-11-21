@@ -30,6 +30,11 @@ export interface TradeConfig extends OrderConfig {
   resultDelayMs: number;
   /** How long a finished trade waits for its funding payments before the result is written without them. */
   fundingWaitMs: number;
+  /**
+   * A trade that was held across the start of an hour (funding settles on the hour) is not given
+   * its result before this long after that hour: the payment may not be in the income list yet.
+   */
+  fundingSettleMs: number;
   /** After this long without a readable result the follower stops trying. */
   resultGiveUpMs: number;
   /** Exit orders one trade may send before the follower halts. */
@@ -44,12 +49,21 @@ export const TRADE_CONFIG_DEFAULTS: TradeConfig = {
   unresolvedHaltMs: 120_000,
   resultDelayMs: 5_000,
   fundingWaitMs: 300_000,
+  fundingSettleMs: 90_000,
   resultGiveUpMs: 600_000,
   maxExitOrders: 3,
 };
 
 /** The largest sequence number of a stop or an exit client id (one digit). */
 export const MAX_ORDER_SEQ = 9;
+
+/**
+ * The sequence number in a stop or an exit client id ('ls3-...' and 'lx3-...' give 3), read from
+ * the id itself and never from the place of a row in a list. NaN for any other id.
+ */
+export function orderSeqOf(clientId: string): number {
+  return typeof clientId === 'string' && /^l[sx][0-9]-/.test(clientId) ? Number(clientId.charAt(2)) : Number.NaN;
+}
 
 export interface TradeDeps {
   venue: TradeVenuePort;

@@ -301,6 +301,12 @@ export async function readTradeResult(
   if (elapsed > deps.config.resultGiveUpMs) {
     return trade;
   }
+  // Funding settles on the hour. A trade held across the start of the hour it went flat in may
+  // have a payment that is not in the income list yet: its result waits, with no call.
+  const flatHour = Math.floor(trade.flatAt / 3_600_000) * 3_600_000;
+  if (flatHour > trade.entry.t && deps.now() < flatHour + deps.config.fundingSettleMs) {
+    return trade;
+  }
 
   let fills: Array<{
     orderId: number;

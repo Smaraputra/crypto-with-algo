@@ -22,6 +22,7 @@ import {
   settleEntry,
 } from './trade-open';
 import type {
+  LiveOrderRecord,
   LiveTradeRecord,
 } from './types';
 
@@ -942,5 +943,293 @@ describe('trade-open', () => {
     expect(res.closeCause).toBe('stop_refused');
     expect(h.store.halted).toBe('stop_refused');
     expect(h.venue.callCount('stopMarketOrder')).toBe(0);
+  });
+
+  // ---- Added by the reviewer: rules the tests above did not pin. ----
+
+  const TID = '0f8fad5b-d9cb-469f-a165-70867728950e';
+  const HEX = '0f8fad5bd9cb469fa16570867728950e';
+
+  /** An entry row in a given state, put in the store as it is. */
+  function entryRow(h: Harness, trade: LiveTradeRecord, over: Partial<LiveOrderRecord>): LiveOrderRecord {
+    const row: LiveOrderRecord = {
+      ...newOrderRow({
+        trade,
+        kind: 'entry',
+        clientId: liveEntryClientId(trade.tradeId),
+        side: entrySideOf(trade.side),
+        qty: trade.plan!.qty,
+        triggerPrice: null,
+        now: 1_000_000,
+      }),
+      ...over,
+    };
+    h.store.putOrder(row);
+    return row;
+  }
+
+  /** A stop row in a given state, put in the store as it is. */
+  function stopRow(h: Harness, trade: LiveTradeRecord, seq: number, over: Partial<LiveOrderRecord>): LiveOrderRecord {
+    const row: LiveOrderRecord = {
+      ...newOrderRow({
+        trade,
+        kind: 'stop',
+        clientId: liveStopClientId(trade.tradeId, seq),
+        side: exitSideOf(trade.side),
+        qty: 2.8,
+        triggerPrice: trade.plan!.stopPrice,
+        now: 1_000_000 + seq * 100,
+      }),
+      ...over,
+    };
+    h.store.putOrder(row);
+    return row;
+  }
+
+  /** An open long trade that holds 2.8 on the venue, entered at 1_000_000. */
+  function openLong(h: Harness, over: Partial<LiveTradeRecord> = {}): LiveTradeRecord {
+    const trade = h.plannedTrade({ phase: 'open', entry: { qty: 2.8, avgPrice: 100, t: 1_000_000 }, ...over });
+    h.venue.seedPosition('BNBUSDT', 2.8, 100, 28);
+    return trade;
+  }
+
+  it('26. enterTrade: a row without a plan is ended as bad_input and nothing is asked of the venue', async () => {
+    const h = createHarness();
+    const trade = h.plannedTrade({ plan: null });
+    const res = await enterTrade(h.deps, trade, h.venue.snapshot());
+    expect(res).toMatchObject({ phase: 'ended', endReason: 'bad_input', active: false });
+    expect(h.venue.calls).toEqual([]);
+    expect(h.store.orders.size).toBe(0);
+  });
+
+  it('27. enterTrade: an entry exactly maxEntryLagMs old is still followed, one millisecond older is not', async () => {
+    const h = createHarness();
+    const trade = h.plannedTrade();
+    h.clock.set(1_030_000);
+    const res = await enterTrade(h.deps, trade, h.venue.snapshot());
+    expect(res.phase).toBe('open');
+    expect(h.venue.callCount('marketOrder')).toBe(1);
+
+    const late = createHarness();
+    const lateTrade = late.plannedTrade();
+    late.clock.set(1_030_001);
+    expect((await enterTrade(late.deps, lateTrade, late.venue.snapshot())).endReason).toBe('stale');
+  });
+
+  it('28. enterTrade: the entry is sent once, for the planned quantity and never the paper quantity, after the trade is entering', async () => {
+    const h = createHarness();
+    const trade = h.plannedTrade();
+    const phasesAtSend: string[] = [];
+    const original = h.venue.marketOrder.bind(h.venue);
+    h.venue.marketOrder = async (args) => {
+      phasesAtSend.push(h.store.trade('demo', TID).phase);
+      return original(args);
+    };
+    await enterTrade(h.deps, trade, h.venue.snapshot());
+    expect(phasesAtSend).toEqual(['entering']);
+    const sent = h.venue.calls.filter((c) => c[0] === 'marketOrder');
+    expect(sent).toHaveLength(1);
+    expect((sent[0][1] as { quantity: number }).quantity).toBe(2.8);
+    expect(h.store.trade('demo', TID).leverageConfirmed).toBe(28);
+    expect(h.store.trade('demo', TID).leverageConfirmedAt).toBe(1_000_000);
+  });
+
+  it('29. settleEntry: an entering trade without an entry row is ended as entry_not_placed', async () => {
+    const h = createHarness();
+    const trade = h.plannedTrade({ phase: 'entering' });
+    const res = await settleEntry(h.deps, trade);
+    expect(res).toMatchObject({ phase: 'ended', endReason: 'entry_not_placed', active: false });
+    expect(h.venue.calls).toEqual([]);
+  });
+
+  it('30. settleEntry: a partial entry opens the trade with what filled, at the time the venue gave', async () => {
+    const h = createHarness();
+    const trade = h.plannedTrade({ phase: 'entering' });
+    entryRow(h, trade, { status: 'partial', sentAt: 1_000_400, attempts: 1, claimedBy: 'instance-a1', claimedAt: 1_000_400, executedQty: 1.4, avgPrice: 100.02, venueOrderId: 3547374562, venueT: 1_000_500 });
+    h.clock.set(1_010_000);
+    const res = await settleEntry(h.deps, trade);
+    expect(res.phase).toBe('open');
+    expect(res.entry).toEqual({ qty: 1.4, avgPrice: 100.02, t: 1_000_500 });
+    expect(h.venue.calls).toEqual([]);
+    expect(h.logs.some((l) => l.event === 'live_entry_filled')).toBe(true);
+
+    // Without a venue time the time of the send stands in, never the time of this pass.
+    const h2 = createHarness();
+    const trade2 = h2.plannedTrade({ phase: 'entering' });
+    entryRow(h2, trade2, { status: 'filled', sentAt: 1_000_400, attempts: 1, claimedBy: 'instance-a1', claimedAt: 1_000_400, executedQty: 2.8, avgPrice: 100, venueOrderId: 3547374562, venueT: null });
+    h2.clock.set(1_010_000);
+    expect((await settleEntry(h2.deps, trade2)).entry).toEqual({ qty: 2.8, avgPrice: 100, t: 1_000_400 });
+  });
+
+  it('31. settleEntry: an entry the venue ended without a fill ends the trade as entry_no_fill', async () => {
+    const h = createHarness();
+    const trade = h.plannedTrade({ phase: 'entering' });
+    entryRow(h, trade, { status: 'cancelled', reason: 'no_fill', sentAt: 1_000_400, attempts: 1, claimedBy: 'instance-a1', claimedAt: 1_000_400, venueOrderId: 3547374562 });
+    const res = await settleEntry(h.deps, trade);
+    expect(res).toMatchObject({ phase: 'ended', endReason: 'entry_no_fill', active: false });
+    expect(h.store.halted).toBeNull();
+  });
+
+  it('32. settleEntry: a fill recorded without its numbers never opens the trade, and halts when it lasts', async () => {
+    const h = createHarness();
+    const trade = h.plannedTrade({ phase: 'entering' });
+    entryRow(h, trade, { status: 'filled', sentAt: 1_000_000, attempts: 1, claimedBy: 'instance-a1', claimedAt: 1_000_000, executedQty: null, avgPrice: null });
+    h.clock.set(1_119_999);
+    expect((await settleEntry(h.deps, trade)).phase).toBe('entering');
+    expect(h.store.halted).toBeNull();
+    h.clock.set(1_120_000);
+    expect((await settleEntry(h.deps, trade)).phase).toBe('entering');
+    expect(h.store.halted).toBe('unresolved_order');
+  });
+
+  it('33. protectTrade: a row that is open without an entry or a plan is logged and left alone', async () => {
+    for (const over of [{ entry: null }, { plan: null }] as Partial<LiveTradeRecord>[]) {
+      const h = createHarness();
+      const trade = openLong(h, over);
+      h.clock.set(1_001_000);
+      const res = await protectTrade(h.deps, trade, h.venue.snapshot(), false);
+      expect(res).toBe(trade);
+      expect(h.venue.calls).toEqual([]);
+      expect(h.logs.map((l) => l.event)).toEqual(['live_trade_unreadable']);
+    }
+  });
+
+  it('34. protectTrade: after a partial entry the stop covers what the venue holds, and the trade records that quantity', async () => {
+    const h = createHarness();
+    const trade = h.plannedTrade({ phase: 'open', entry: { qty: 1.4, avgPrice: 100, t: 1_000_000 } });
+    h.venue.seedPosition('BNBUSDT', 1.4, 100, 28);
+    h.clock.set(1_001_000);
+    const res = await protectTrade(h.deps, trade, h.venue.snapshot(), false);
+    expect(res.phase).toBe('protected');
+    expect(res.stop).toMatchObject({ qty: 1.4, seq: 0, triggerPrice: 98 });
+    const sent = h.venue.calls.filter((c) => c[0] === 'stopMarketOrder');
+    expect(sent).toHaveLength(1);
+    expect(sent[0][1]).toMatchObject({ quantity: 1.4, side: 'SELL' });
+  });
+
+  it('35. protectTrade: a short gets a BUY stop for the size of its position, and a short that reads long is left alone', async () => {
+    const h = createHarness();
+    const base = h.plannedTrade();
+    const trade = h.plannedTrade({
+      side: 'short',
+      phase: 'open',
+      entry: { qty: 2.8, avgPrice: 99.99, t: 1_000_000 },
+      paper: { ...base.paper, stopPrice: 102 },
+      plan: { ...base.plan!, stopPrice: 102 },
+    });
+    h.venue.seedPosition('BNBUSDT', -2.8, 99.99, 28);
+    h.clock.set(1_001_000);
+    const res = await protectTrade(h.deps, trade, h.venue.snapshot(), false);
+    expect(res.phase).toBe('protected');
+    const sent = h.venue.calls.filter((c) => c[0] === 'stopMarketOrder');
+    expect(sent).toHaveLength(1);
+    expect(sent[0][1]).toEqual({ symbol: 'BNBUSDT', side: 'BUY', triggerPrice: 102, quantity: 2.8, clientAlgoId: `ls0-${HEX}` });
+
+    const w = createHarness();
+    const wBase = w.plannedTrade();
+    const wTrade = w.plannedTrade({
+      side: 'short',
+      phase: 'open',
+      entry: { qty: 2.8, avgPrice: 99.99, t: 1_000_000 },
+      paper: { ...wBase.paper, stopPrice: 102 },
+      plan: { ...wBase.plan!, stopPrice: 102 },
+    });
+    w.venue.seedPosition('BNBUSDT', 2.8, 100, 28);
+    w.clock.set(1_001_000);
+    const wRes = await protectTrade(w.deps, wTrade, w.venue.snapshot(), false);
+    expect(wRes).toBe(wTrade);
+    expect(w.venue.callCount('stopMarketOrder')).toBe(0);
+    expect(w.logs.some((l) => l.event === 'live_position_wrong_side')).toBe(true);
+  });
+
+  it('36. protectTrade: the stop sits at the PLAN stop price (on the tick), not at the raw paper stop', async () => {
+    const h = createHarness();
+    const base = h.plannedTrade();
+    const trade = openLong(h, { paper: { ...base.paper, stopPrice: 98.013 }, plan: { ...base.plan!, stopPrice: 98.01 } });
+    h.clock.set(1_001_000);
+    const res = await protectTrade(h.deps, trade, h.venue.snapshot(), false);
+    expect(res.stop?.triggerPrice).toBe(98.01);
+    const sent = h.venue.calls.filter((c) => c[0] === 'stopMarketOrder');
+    expect((sent[0][1] as { triggerPrice: number }).triggerPrice).toBe(98.01);
+  });
+
+  it('37. protectTrade: a stop row already refused in an earlier pass is acted on without another stop', async () => {
+    // Through the price: close, no halt.
+    const a = createHarness();
+    const tradeA = openLong(a);
+    stopRow(a, tradeA, 0, { status: 'rejected', reason: 'venue_refused', venueCode: -2021, sentAt: 1_000_100, attempts: 1 });
+    a.clock.set(1_001_000);
+    const resA = await protectTrade(a.deps, tradeA, a.venue.snapshot(), false);
+    expect(resA).toMatchObject({ phase: 'closing', closeCause: 'stop_through' });
+    expect(a.store.halted).toBeNull();
+    expect(a.venue.callCount('stopMarketOrder')).toBe(0);
+
+    // Refused for another reason: close and halt.
+    const b = createHarness();
+    const tradeB = openLong(b);
+    stopRow(b, tradeB, 0, { status: 'rejected', reason: 'venue_refused', venueCode: -1111, sentAt: 1_000_100, attempts: 1 });
+    b.clock.set(1_001_000);
+    const resB = await protectTrade(b.deps, tradeB, b.venue.snapshot(), false);
+    expect(resB).toMatchObject({ phase: 'closing', closeCause: 'stop_refused' });
+    expect(b.store.halted).toBe('stop_refused');
+    expect(b.venue.callCount('stopMarketOrder')).toBe(0);
+  });
+
+  it('38. protectTrade: the tenth stop (seq 9) is still tried after nine that never reached the venue, and its seq is read from its id', async () => {
+    const h = createHarness();
+    const trade = openLong(h);
+    for (let seq = 0; seq < 9; seq++) {
+      stopRow(h, trade, seq, { status: 'rejected', reason: 'not_placed', sentAt: 1_000_100, attempts: 1 });
+    }
+    h.clock.set(1_005_000);
+    const res = await protectTrade(h.deps, trade, h.venue.snapshot(), false);
+    expect(res.phase).toBe('protected');
+    expect(res.stop).toMatchObject({ clientAlgoId: `ls9-${HEX}`, seq: 9 });
+    expect(h.venue.callCount('stopMarketOrder')).toBe(1);
+    expect(h.store.halted).toBeNull();
+  });
+
+  it('39. protectTrade: after a crash, an unsent stop row is sent and a working one is taken as it is', async () => {
+    // Inserted, never sent.
+    const a = createHarness();
+    const tradeA = openLong(a);
+    stopRow(a, tradeA, 0, {});
+    a.clock.set(1_001_000);
+    const resA = await protectTrade(a.deps, tradeA, a.venue.snapshot(), false);
+    expect(resA.phase).toBe('protected');
+    expect(a.venue.callCount('stopMarketOrder')).toBe(1);
+    expect(a.store.orders.size).toBe(1);
+
+    // Sent and confirmed, the phase change was lost. A later row (seq 1) is the one that counts.
+    const b = createHarness();
+    const tradeB = openLong(b);
+    stopRow(b, tradeB, 0, { status: 'rejected', reason: 'not_placed', sentAt: 1_000_100, attempts: 1 });
+    b.venue.seedAlgo({ symbol: 'BNBUSDT', clientAlgoId: `ls1-${HEX}`, algoId: 1000000296245999, triggerPrice: 98, quantity: 2.8 });
+    stopRow(b, tradeB, 1, { status: 'working', sentAt: 1_000_200, attempts: 1, claimedBy: 'instance-a1', claimedAt: 1_000_200, venueOrderId: 1000000296245999 });
+    b.clock.set(1_001_000);
+    const resB = await protectTrade(b.deps, tradeB, b.venue.snapshot(), false);
+    expect(resB.phase).toBe('protected');
+    expect(resB.stop).toMatchObject({ clientAlgoId: `ls1-${HEX}`, algoId: 1000000296245999, seq: 1, qty: 2.8 });
+    expect(b.venue.calls).toEqual([]);
+  });
+
+  it('40. protectTrade: a stop row that cannot be read back still runs into the naked limit', async () => {
+    const run = async (at: number) => {
+      const h = createHarness();
+      const trade = openLong(h);
+      const original = h.store.getLiveOrder.bind(h.store);
+      h.store.getLiveOrder = async (venue, clientId) => (clientId.startsWith('ls') ? null : original(venue, clientId));
+      h.clock.set(at);
+      const res = await protectTrade(h.deps, trade, h.venue.snapshot(), false);
+      return { h, res };
+    };
+    const early = await run(1_014_999);
+    expect(early.res.phase).toBe('open');
+    expect(early.h.store.halted).toBeNull();
+
+    const late = await run(1_015_000);
+    expect(late.res).toMatchObject({ phase: 'closing', closeCause: 'no_stop_timeout' });
+    expect(late.h.store.halted).toBe('stop_refused');
+    expect(late.h.venue.callCount('stopMarketOrder')).toBe(0);
   });
 });

@@ -2,7 +2,7 @@
 import { describe, expect, it } from 'vitest';
 import type { VenueSnapshot } from './ports';
 import { FakeTradeStore, FakeTradeVenue, FakeVenueError } from './test-support';
-import { TRADE_CONFIG_DEFAULTS, ordersOfKind, type TradeDeps } from './trade-common';
+import { TRADE_CONFIG_DEFAULTS, newOrderRow, ordersOfKind, type TradeDeps } from './trade-common';
 import type { LiveOrderRecord, LiveTradeRecord } from './types';
 import { closeTrade, readTradeResult, watchTrade } from './trade-close';
 
@@ -890,5 +890,348 @@ describe('trade-close', () => {
     expect(resReadClosedWithResult).toBe(closedWithResult);
     expect(venue.calls.length).toBe(venueCallsBefore);
     expect(Object.values(store.calls).reduce((a, b) => a + b, 0)).toBe(storeCallsBefore);
+  });
+
+  // ---- Added by the reviewer: rules the tests above did not pin. ----
+
+  const HEX = '0f8fad5bd9cb469fa16570867728950e';
+  type Held = Awaited<ReturnType<typeof held>>;
+  const storeCalls = (store: FakeTradeStore): number => Object.values(store.calls).reduce((a, b) => a + b, 0);
+
+  /** The same starting state as `held`, for either side and from any start time, on a fresh venue. */
+  async function scene(opts: { side?: 'long' | 'short'; start?: number } = {}) {
+    const side = opts.side ?? 'long';
+    const start = opts.start ?? 1_000_000;
+    const template = await held();
+    const entryTemplate = (await template.store.getLiveOrder('demo', ENTRY_CLIENT_ORDER_ID))!;
+    const stopTemplate = (await template.store.getLiveOrder('demo', STOP_CLIENT_ALGO_ID))!;
+
+    const store = new FakeTradeStore();
+    const venue = new FakeTradeVenue('demo');
+    let clock = start;
+    venue.time = clock;
+    venue.setQuote('BNBUSDT', 99.99, 100);
+    const logs: Array<{ event: string; data?: Record<string, unknown> }> = [];
+    const deps: TradeDeps = {
+      venue,
+      store,
+      owner: 'instance-a1',
+      now: () => clock,
+      config: { ...TRADE_CONFIG_DEFAULTS },
+      log: (event, data) => logs.push({ event, data }),
+      stepOf: () => 0.01,
+    };
+    const long = side === 'long';
+    const stopPrice = long ? 98 : 102;
+    const entryPrice = long ? 100 : 99.99;
+    const entryOrder = await venue.marketOrder({ symbol: 'BNBUSDT', side: long ? 'BUY' : 'SELL', quantity: 2.8, reduceOnly: false, clientOrderId: ENTRY_CLIENT_ORDER_ID });
+    const stopOrder = await venue.stopMarketOrder({ symbol: 'BNBUSDT', side: long ? 'SELL' : 'BUY', triggerPrice: stopPrice, quantity: 2.8, clientAlgoId: STOP_CLIENT_ALGO_ID });
+    store.putOrder({ ...entryTemplate, side: long ? 'buy' : 'sell', venueOrderId: entryOrder.orderId, avgPrice: entryPrice, claimedAt: start, sentAt: start, venueT: start, createdAt: start, updatedAt: start });
+    store.putOrder({ ...stopTemplate, side: long ? 'sell' : 'buy', triggerPrice: stopPrice, venueOrderId: stopOrder.algoId, claimedAt: start, sentAt: start, createdAt: start, updatedAt: start });
+    const trade: LiveTradeRecord = {
+      ...template.trade,
+      side,
+      paper: { ...template.trade.paper, entryT: start, entryPrice, stopPrice },
+      plan: { ...template.trade.plan!, stopPrice },
+      entry: { qty: 2.8, avgPrice: entryPrice, t: start },
+      stop: { ...template.trade.stop!, algoId: stopOrder.algoId, triggerPrice: stopPrice, confirmedAt: start },
+      leverageConfirmedAt: start,
+      createdAt: start,
+      updatedAt: start,
+    };
+    store.putTrade(trade);
+    return {
+      store,
+      venue,
+      deps,
+      trade,
+      logs,
+      entryOrderId: entryOrder.orderId,
+      tick: (ms: number): VenueSnapshot => {
+        clock += ms;
+        venue.time = clock;
+        return venue.snapshot();
+      },
+      setClock: (c: number) => {
+        clock = c;
+        venue.time = c;
+      },
+    };
+  }
+
+  /** Puts the trade of a scene in phase closing (as a paper exit began it at the start time). */
+  function closing(h: Pick<Held, 'store' | 'trade'>): LiveTradeRecord {
+    const t: LiveTradeRecord = { ...h.trade, phase: 'closing', closeCause: 'paper_exit', closeStartedAt: h.trade.updatedAt };
+    h.store.putTrade(t);
+    return t;
+  }
+
+  /** The stop is gone from the venue and its row is final. */
+  async function dropStop(h: Pick<Held, 'store' | 'venue' | 'trade'>): Promise<void> {
+    await h.venue.cancelAlgoOrder({ symbol: 'BNBUSDT', algoId: h.trade.stop!.algoId! });
+    const row = (await h.store.getLiveOrder('demo', STOP_CLIENT_ALGO_ID))!;
+    h.store.putOrder({ ...row, status: 'cancelled', venueStatus: 'CANCELED' });
+  }
+
+  /** The position is closed by an order that is not the follower's. */
+  async function flattenElsewhere(h: Pick<Held, 'venue'>): Promise<void> {
+    await h.venue.marketOrder({ symbol: 'BNBUSDT', side: 'SELL', quantity: 2.8, reduceOnly: true, clientOrderId: 'someone-else' });
+  }
+
+  /** An exit row in a given state, put in the store as it is. */
+  function exitRow(h: Pick<Held, 'store' | 'trade'>, seq: number, over: Partial<LiveOrderRecord>): LiveOrderRecord {
+    const row: LiveOrderRecord = {
+      ...newOrderRow({ trade: h.trade, kind: 'exit', clientId: `lx${seq}-${HEX}`, side: 'sell', qty: 2.8, triggerPrice: null, now: h.trade.updatedAt }),
+      ...over,
+    };
+    h.store.putOrder(row);
+    return row;
+  }
+
+  const SENT = { sentAt: 1_000_000, attempts: 1, claimedBy: 'instance-a1', claimedAt: 1_000_000 };
+
+  it('25. watchTrade: a snapshot taken at the very time the row changed does not start a close, even when the paper position closed', async () => {
+    const h = await held();
+    const snap = h.venue.snapshot();
+    expect(snap.t).toBe(h.trade.updatedAt);
+    const before = storeCalls(h.store);
+    const res = await watchTrade(h.deps, h.trade, snap, true);
+    expect(res).toBe(h.trade);
+    expect(storeCalls(h.store)).toBe(before);
+    expect(h.store.trade('demo', TRADE_ID).phase).toBe('protected');
+  });
+
+  it('26. watchTrade: a position that cannot be read starts nothing, even when the paper position closed', async () => {
+    const h = await held();
+    const snap = h.tick(1000);
+    const twoRows: VenueSnapshot = { ...snap, positions: [snap.positions[0], { ...snap.positions[0] }] };
+    const res = await watchTrade(h.deps, h.trade, twoRows, true);
+    expect(res).toBe(h.trade);
+    expect(h.store.trade('demo', TRADE_ID).phase).toBe('protected');
+  });
+
+  it('27. watchTrade: another order on the coin is not this trade\'s stop: the trade goes back to open', async () => {
+    const h = await held();
+    await h.venue.cancelAlgoOrder({ symbol: 'BNBUSDT', algoId: h.trade.stop!.algoId! });
+    h.venue.seedAlgo({ symbol: 'BNBUSDT', clientAlgoId: 'not-ours', triggerPrice: 98, quantity: 2.8 });
+    const snap = h.tick(1000);
+    expect(snap.algoOrders).toHaveLength(1);
+    const res = await watchTrade(h.deps, h.trade, snap, false);
+    expect(res).toMatchObject({ phase: 'open', stop: null });
+    expect(h.logs.some((l) => l.event === 'live_stop_lost')).toBe(true);
+  });
+
+  it('28. watchTrade: a stop that is on the venue no more and has no row sends the trade back to open', async () => {
+    const h = await held();
+    await h.venue.cancelAlgoOrder({ symbol: 'BNBUSDT', algoId: h.trade.stop!.algoId! });
+    h.store.orders.delete(`demo|${STOP_CLIENT_ALGO_ID}`);
+    const res = await watchTrade(h.deps, h.trade, h.tick(1000), false);
+    expect(res).toMatchObject({ phase: 'open', stop: null });
+    expect(h.logs.find((l) => l.event === 'live_stop_lost')?.data).toMatchObject({ status: null });
+    expect(h.store.halted).toBeNull();
+  });
+
+  it('29. watchTrade: a stop missing from the list that the venue still reports as resting keeps the trade protected', async () => {
+    const h = await held();
+    const snap: VenueSnapshot = { ...h.tick(1000), algoOrders: [] };
+    const res = await watchTrade(h.deps, h.trade, snap, false);
+    expect(res.phase).toBe('protected');
+    expect(h.store.trade('demo', TRADE_ID)).toMatchObject({ phase: 'protected' });
+    expect(h.store.trade('demo', TRADE_ID).stop).not.toBeNull();
+    expect(h.logs.some((l) => l.event === 'live_stop_lost')).toBe(false);
+    expect(h.venue.callCount('algoOrderByClientId')).toBe(1);
+  });
+
+  it('30. closeTrade: a position that cannot be read makes no call of any kind', async () => {
+    const h = await held();
+    const trade = closing(h);
+    const snap = h.tick(1000);
+    const twoRows: VenueSnapshot = { ...snap, positions: [snap.positions[0], { ...snap.positions[0] }] };
+    const venueBefore = h.venue.calls.length;
+    const before = storeCalls(h.store);
+    expect(await closeTrade(h.deps, trade, twoRows)).toBe(trade);
+    expect(h.venue.calls.length).toBe(venueBefore);
+    expect(storeCalls(h.store)).toBe(before);
+  });
+
+  it('31. closeTrade: a short is closed with a reduce-only BUY for the size of its position, and never against a position that reads long', async () => {
+    const h = await scene({ side: 'short' });
+    expect(h.venue.positionOf('BNBUSDT')).toBe(-2.8);
+    const trade = closing(h);
+    await closeTrade(h.deps, trade, h.tick(1000));
+    const sent = h.venue.calls.filter((c) => c[0] === 'marketOrder');
+    expect(sent).toHaveLength(2);
+    expect(sent[1][1]).toEqual({ symbol: 'BNBUSDT', side: 'BUY', quantity: 2.8, reduceOnly: true, clientOrderId: `lx0-${HEX}` });
+    expect(h.venue.positionOf('BNBUSDT')).toBe(0);
+
+    const w = await scene({ side: 'short' });
+    const wTrade = closing(w);
+    const snap = w.tick(1000);
+    const reversed: VenueSnapshot = { ...snap, positions: [{ ...snap.positions[0], positionAmt: 2.8 }] };
+    expect(await closeTrade(w.deps, wTrade, reversed)).toBe(wTrade);
+    expect(w.venue.callCount('marketOrder')).toBe(1);
+    expect(w.logs.some((l) => l.event === 'live_position_wrong_side')).toBe(true);
+  });
+
+  it('32. closeTrade: after a crash before the send, the exit row that exists is sent, and no second row is made', async () => {
+    const h = await held();
+    const trade = closing(h);
+    exitRow(h, 0, {});
+    await closeTrade(h.deps, trade, h.tick(1000));
+    const sent = h.venue.calls.filter((c) => c[0] === 'marketOrder');
+    expect(sent).toHaveLength(2);
+    expect(sent[1][1]).toMatchObject({ clientOrderId: `lx0-${HEX}`, reduceOnly: true, side: 'SELL', quantity: 2.8 });
+    expect(ordersOfKind(await h.store.listLiveOrdersOfTrade('demo', TRADE_ID), 'exit')).toHaveLength(1);
+    expect(h.venue.positionOf('BNBUSDT')).toBe(0);
+  });
+
+  it('33. closeTrade: three exits of which the last filled only part halt as exit_partial, and no fourth is sent', async () => {
+    const h = await held();
+    const trade = closing(h);
+    exitRow(h, 0, { ...SENT, status: 'rejected', reason: 'not_placed', updatedAt: 1_000_500 });
+    exitRow(h, 1, { ...SENT, status: 'rejected', reason: 'not_placed', updatedAt: 1_000_500, createdAt: 1_000_100 });
+    exitRow(h, 2, { ...SENT, status: 'partial', executedQty: 1.4, avgPrice: 99.99, updatedAt: 1_000_500, createdAt: 1_000_200 });
+    const res = await closeTrade(h.deps, trade, h.tick(1000));
+    expect(res.phase).toBe('closing');
+    expect(h.store.halted).toBe('exit_partial');
+    expect(h.venue.callCount('marketOrder')).toBe(1);
+    expect(ordersOfKind(await h.store.listLiveOrdersOfTrade('demo', TRADE_ID), 'exit')).toHaveLength(3);
+  });
+
+  it('34. closeTrade: on a flat coin an exit that was never sent is given up, and the trade closes on the NEXT snapshot, not on the one its rows changed in', async () => {
+    const h = await held();
+    await dropStop(h);
+    await flattenElsewhere(h);
+    const trade = closing(h);
+    exitRow(h, 0, {});
+    const sentBefore = h.venue.callCount('marketOrder');
+
+    const first = await closeTrade(h.deps, trade, h.tick(1000));
+    expect(first.phase).toBe('closing');
+    expect(await h.store.getLiveOrder('demo', `lx0-${HEX}`)).toMatchObject({ status: 'rejected', reason: 'abandoned', sentAt: null });
+    expect(h.store.calls.nextLiveCloseSeq ?? 0).toBe(0);
+
+    const second = await closeTrade(h.deps, first, h.tick(1000));
+    expect(second).toMatchObject({ phase: 'closed', active: false, closeSeq: 1 });
+    expect(h.venue.callCount('marketOrder')).toBe(sentBefore);
+  });
+
+  it('35. closeTrade: on a flat coin an exit of unknown outcome is asked about, and the trade closes with its fill recorded', async () => {
+    const h = await held();
+    await dropStop(h);
+    const trade = closing(h);
+    // The exit reached the venue and filled. The follower never got the answer.
+    await h.venue.marketOrder({ symbol: 'BNBUSDT', side: 'SELL', quantity: 2.8, reduceOnly: true, clientOrderId: `lx0-${HEX}` });
+    exitRow(h, 0, { ...SENT, status: 'unknown' });
+    const sentBefore = h.venue.callCount('marketOrder');
+
+    const first = await closeTrade(h.deps, trade, h.tick(1000));
+    expect(first.phase).toBe('closing');
+    expect(await h.store.getLiveOrder('demo', `lx0-${HEX}`)).toMatchObject({ status: 'filled', executedQty: 2.8, avgPrice: 99.99 });
+    const second = await closeTrade(h.deps, first, h.tick(1000));
+    expect(second.phase).toBe('closed');
+    expect(h.venue.callCount('marketOrder')).toBe(sentBefore);
+  });
+
+  it('36. closeTrade: on a flat coin a stop of unknown outcome that rests on the venue is found, cancelled, and only then is the trade closed', async () => {
+    const h = await held();
+    await flattenElsewhere(h);
+    const trade = closing(h);
+    const stop = (await h.store.getLiveOrder('demo', STOP_CLIENT_ALGO_ID))!;
+    h.store.putOrder({ ...stop, status: 'unknown', venueOrderId: null });
+
+    let now = trade;
+    const phases: string[] = [];
+    for (let i = 0; i < 4 && now.phase !== 'closed'; i++) {
+      now = await closeTrade(h.deps, now, h.tick(1000));
+      phases.push(now.phase);
+    }
+    expect(now.phase).toBe('closed');
+    expect(phases.length).toBeGreaterThanOrEqual(3);
+    expect(h.venue.callCount('cancelAlgoOrder')).toBe(1);
+    expect(await h.store.getLiveOrder('demo', STOP_CLIENT_ALGO_ID)).toMatchObject({ status: 'cancelled' });
+    expect(h.venue.snapshot().algoOrders).toEqual([]);
+  });
+
+  it('37. closeTrade: a trade is not closed while one of its orders has no outcome, although the coin reads flat and clean', async () => {
+    const h = await held();
+    await dropStop(h);
+    await flattenElsewhere(h);
+    const trade = closing(h);
+    // An exit that another instance still holds: this one cannot take it, so its outcome stays open.
+    exitRow(h, 0, { sentAt: 1_000_000, attempts: 1, claimedBy: 'instance-zz', claimedAt: 1_000_000, status: 'unknown' });
+    let now = trade;
+    for (let i = 0; i < 3; i++) {
+      now = await closeTrade(h.deps, now, h.tick(1000));
+      expect(now.phase).toBe('closing');
+    }
+    expect(h.store.calls.nextLiveCloseSeq ?? 0).toBe(0);
+    expect(await h.store.getLiveOrder('demo', `lx0-${HEX}`)).toMatchObject({ status: 'unknown', updatedAt: 1_000_000 });
+  });
+
+  /** A closed long trade: entered at `entryT`, its exit filled at `exitT`, read flat at `flatAt`. */
+  async function closedScene(entryT: number, exitT: number, flatAt: number) {
+    const h = await scene({ start: entryT });
+    await dropStop(h);
+    h.setClock(exitT);
+    const exit = await h.venue.marketOrder({ symbol: 'BNBUSDT', side: 'SELL', quantity: 2.8, reduceOnly: true, clientOrderId: `lx0-${HEX}` });
+    exitRow(h, 0, { sentAt: exitT, attempts: 1, claimedBy: 'instance-a1', claimedAt: exitT, status: 'filled', executedQty: 2.8, avgPrice: 99.99, venueOrderId: exit.orderId, updatedAt: exitT });
+    const trade: LiveTradeRecord = { ...h.trade, phase: 'closed', active: false, stop: null, closeCause: 'paper_exit', closeStartedAt: exitT, flatAt, closeSeq: 1, updatedAt: flatAt };
+    h.store.putTrade(trade);
+    return { ...h, trade };
+  }
+
+  it('38. readTradeResult: a closed row without an entry is left alone, with no call', async () => {
+    const h = await closedScene(1_000_000, 1_001_000, 1_002_000);
+    const broken: LiveTradeRecord = { ...h.trade, entry: null };
+    h.setClock(1_007_000);
+    const before = h.venue.calls.length;
+    expect(await readTradeResult(h.deps, broken)).toBe(broken);
+    expect(h.venue.calls.length).toBe(before);
+  });
+
+  it('39. readTradeResult: the result is still read exactly resultGiveUpMs after the flat read, and its window takes in a fill made just before that read', async () => {
+    const h = await closedScene(1_000_000, 1_001_500, 1_002_000);
+    h.setClock(1_002_000 + 600_000);
+    const res = await readTradeResult(h.deps, h.trade);
+    expect(res.result).not.toBeNull();
+    // Both fills: the entry, and the exit made 500 ms before the flat read.
+    expect(res.result).toMatchObject({ fills: 2, unmatchedFills: 0 });
+    expect(res.result!.pnl).toBeCloseTo((99.99 - 100) * 2.8, 8);
+  });
+
+  it('40. readTradeResult: when another pass wrote the result first, the row given is returned without one', async () => {
+    const h = await closedScene(1_000_000, 1_001_000, 1_002_000);
+    h.store.writeLiveTradeResult = async () => false;
+    h.setClock(1_007_000);
+    const res = await readTradeResult(h.deps, h.trade);
+    expect(res.result).toBeNull();
+  });
+
+  it('41. readTradeResult: a trade held across the start of an hour waits fundingSettleMs after that hour, and one that was not waits for nothing', async () => {
+    const HOUR = 3_600_000;
+    // Entered a second before the hour, flat ten seconds after it.
+    const a = await closedScene(HOUR - 1_000, HOUR + 9_500, HOUR + 10_000);
+    a.venue.addFunding('BNBUSDT', -0.03, HOUR + 20);
+    for (const at of [HOUR + 16_000, HOUR + 89_999]) {
+      a.setClock(at);
+      const before = a.venue.calls.length;
+      expect(await readTradeResult(a.deps, a.trade)).toBe(a.trade);
+      expect(a.venue.calls.length).toBe(before);
+    }
+    a.setClock(HOUR + 90_000);
+    const read = await readTradeResult(a.deps, a.trade);
+    expect(read.result).toMatchObject({ fills: 2, fundingMissing: false });
+    expect(read.result!.funding).toBeCloseTo(-0.03, 8);
+
+    // Entered after the hour began: nothing settled while it was held.
+    const b = await closedScene(HOUR + 1_000, HOUR + 9_500, HOUR + 10_000);
+    b.setClock(HOUR + 16_000);
+    expect((await readTradeResult(b.deps, b.trade)).result).not.toBeNull();
+
+    // Entered at the very start of the hour: the settlement of that instant is not waited for.
+    const c = await closedScene(HOUR, HOUR + 9_500, HOUR + 10_000);
+    c.setClock(HOUR + 16_000);
+    expect((await readTradeResult(c.deps, c.trade)).result).not.toBeNull();
   });
 });

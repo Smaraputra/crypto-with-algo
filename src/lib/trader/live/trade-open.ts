@@ -24,6 +24,7 @@ import {
   isFlat,
   newOrderRow,
   orderDepsOf,
+  orderSeqOf,
   ordersOfKind,
   positionLiqPrice,
   positionQty,
@@ -31,6 +32,7 @@ import {
 } from './trade-common';
 import type {
   LiveEndReason,
+  LiveOrderRecord,
   LiveTradeRecord,
 } from './types';
 
@@ -112,13 +114,7 @@ export async function enterTrade(
     return trade;
   }
 
-  // 8. Send market order
-  const storedRow = await deps.store.getLiveOrder(trade.venue, clientId);
-  if (storedRow) {
-    await sendMarketOrder(orderDepsOf(deps), storedRow);
-  }
-
-  // 9. Settle entry
+  // 8 and 9. The row is unsent: settleEntry sends it (or gives it up when it grew stale) and reads the fill.
   return settleEntry(deps, moved);
 }
 
@@ -153,33 +149,30 @@ export async function settleEntry(
   }
 
   // 4. Row is filled or partial
-  if (row.status === 'filled' || row.status === 'partial') {
-    if (row.executedQty !== null && row.avgPrice !== null) {
-      const t = row.venueT ?? row.sentAt ?? deps.now();
-      const moved = await deps.store.transitionLiveTrade({
-        venue: trade.venue,
-        tradeId: trade.tradeId,
-        from: ['entering'],
-        patch: {
-          phase: 'open',
-          entry: {
-            qty: row.executedQty,
-            avgPrice: row.avgPrice,
-            t,
-          },
+  if ((row.status === 'filled' || row.status === 'partial') && row.executedQty !== null && row.avgPrice !== null) {
+    const t = row.venueT ?? row.sentAt ?? deps.now();
+    const moved = await deps.store.transitionLiveTrade({
+      venue: trade.venue,
+      tradeId: trade.tradeId,
+      from: ['entering'],
+      patch: {
+        phase: 'open',
+        entry: {
+          qty: row.executedQty,
+          avgPrice: row.avgPrice,
+          t,
         },
-        now: deps.now(),
-      });
-      deps.log('live_entry_filled', {
-        tradeId: trade.tradeId,
-        symbol: trade.symbol,
-        qty: row.executedQty,
-        avgPrice: row.avgPrice,
-        t,
-      });
-      return moved ?? trade;
-    }
-    return trade;
+      },
+      now: deps.now(),
+    });
+    deps.log('live_entry_filled', {
+      tradeId: trade.tradeId,
+      symbol: trade.symbol,
+      qty: row.executedQty,
+      avgPrice: row.avgPrice,
+      t,
+    });
+    return moved ?? trade;
   }
 
   // 5. Row is rejected or cancelled
@@ -195,7 +188,8 @@ export async function settleEntry(
     return endUnopened(deps, trade, ['entering'], reason);
   }
 
-  // 6. Row still not final
+  // 6. Row still not final, or a fill recorded without its numbers (the order logic records none
+  // such): the trade stays entering, and the follower halts when that lasts.
   if (row.sentAt !== null && deps.now() - row.sentAt >= deps.config.unresolvedHaltMs) {
     await haltFor(deps, trade, 'unresolved_order');
   }
@@ -268,86 +262,60 @@ export async function protectTrade(
   const stops = ordersOfKind(rows, 'stop');
   const last = stops.length > 0 ? stops[stops.length - 1] : undefined;
 
-  // 8. Work on stop row
-  let row;
-  let seq: number;
+  // 8. The stop row to work on. `row` stays null when no row could be read back.
+  const plan = trade.plan;
+  const placeStop = async (n: number): Promise<LiveOrderRecord | null> => {
+    const clientId = liveStopClientId(trade.tradeId, n);
+    await deps.store.insertLiveOrder(
+      newOrderRow({
+        trade,
+        kind: 'stop',
+        clientId,
+        side: exitSideOf(trade.side),
+        // The stop covers what the venue holds, which after a partial entry is less than the plan.
+        qty: Math.abs(qty),
+        triggerPrice: plan.stopPrice,
+        now: deps.now(),
+      })
+    );
+    const thatRow = await deps.store.getLiveOrder(trade.venue, clientId);
+    return thatRow === null ? null : sendStopOrder(orderDepsOf(deps), thatRow);
+  };
 
-  const place = async (n: number) => {
+  let row: LiveOrderRecord | null;
+  if (last !== undefined && last.status === 'rejected' && last.venueCode === STOP_THROUGH_CODE) {
+    return beginClose(deps, trade, 'stop_through');
+  } else if (last !== undefined && last.status === 'rejected' && last.reason === 'venue_refused') {
+    return beginClose(deps, trade, 'stop_refused', 'stop_refused');
+  } else if (last === undefined || isFinalOrder(last)) {
+    // No stop yet, or the last one is over (never placed, cancelled, or it triggered): the next seq.
+    const n = stops.length;
     if (n > MAX_ORDER_SEQ) {
       return beginClose(deps, trade, 'stop_refused', 'stop_refused');
     }
-    const clientId = liveStopClientId(trade.tradeId, n);
-    const stopRow = newOrderRow({
-      trade,
-      kind: 'stop',
-      clientId,
-      side: exitSideOf(trade.side),
-      qty: Math.abs(qty),
-      triggerPrice: trade.plan!.stopPrice,
-      now: deps.now(),
-    });
-    await deps.store.insertLiveOrder(stopRow);
-    const thatRow = await deps.store.getLiveOrder(trade.venue, clientId);
-    if (!thatRow) {
-      return trade;
-    }
-    const sent = await sendStopOrder(orderDepsOf(deps), thatRow);
-    return { row: sent, seq: n };
-  };
-
-  if (!last) {
-    const placed = await place(0);
-    if ('phase' in placed) {
-      return placed;
-    }
-    row = placed.row;
-    seq = placed.seq;
-  } else if (last.status === 'rejected' && last.venueCode === STOP_THROUGH_CODE) {
-    return beginClose(deps, trade, 'stop_through');
-  } else if (last.status === 'rejected' && last.reason === 'venue_refused') {
-    return beginClose(deps, trade, 'stop_refused', 'stop_refused');
-  } else if (
-    last.status === 'rejected' ||
-    last.status === 'cancelled' ||
-    last.status === 'filled' ||
-    last.status === 'partial'
-  ) {
-    const placed = await place(stops.length);
-    if ('phase' in placed) {
-      return placed;
-    }
-    row = placed.row;
-    seq = placed.seq;
+    row = await placeStop(n);
   } else if (last.status === 'pending' && last.sentAt === null) {
     row = await sendStopOrder(orderDepsOf(deps), last);
-    seq = stops.findIndex((s) => s.clientId === last.clientId);
-    if (seq < 0) {
-      seq = stops.length - 1;
-    }
+  } else if (last.status === 'working') {
+    row = last;
   } else {
-    if (last.status === 'working') {
-      row = last;
-    } else {
-      row = await resolveStopOrder(orderDepsOf(deps), last);
-    }
-    seq = stops.findIndex((s) => s.clientId === last.clientId);
-    if (seq < 0) {
-      seq = stops.length - 1;
-    }
+    row = await resolveStopOrder(orderDepsOf(deps), last);
   }
 
   // 9. Judge row
-  if (row.status === 'working') {
+  if (row !== null && row.status === 'working') {
     const liq = positionLiqPrice(snapshot, trade.symbol);
     const room = liquidationRoom({
       side: trade.side,
-      stopPrice: trade.plan.stopPrice,
+      stopPrice: plan.stopPrice,
       liqPrice: liq,
-      buffer: trade.plan.buffer,
+      buffer: plan.buffer,
     });
     if (room === 'inside') {
       return beginClose(deps, trade, 'liq_inside_stop', 'liq_inside_stop');
     }
+    // The seq is read from the client id, never from the row's place in the list.
+    const seq = orderSeqOf(row.clientId);
     const moved = await deps.store.transitionLiveTrade({
       venue: trade.venue,
       tradeId: trade.tradeId,
@@ -357,7 +325,7 @@ export async function protectTrade(
         stop: {
           clientAlgoId: row.clientId,
           algoId: row.venueOrderId,
-          triggerPrice: trade.plan.stopPrice,
+          triggerPrice: plan.stopPrice,
           qty: row.qty,
           seq,
           confirmedAt: deps.now(),
@@ -376,11 +344,11 @@ export async function protectTrade(
     return moved ?? trade;
   }
 
-  if (row.status === 'rejected' && row.venueCode === STOP_THROUGH_CODE) {
+  if (row !== null && row.status === 'rejected' && row.venueCode === STOP_THROUGH_CODE) {
     return beginClose(deps, trade, 'stop_through');
   }
 
-  if (row.status === 'rejected' && row.reason === 'venue_refused') {
+  if (row !== null && row.status === 'rejected' && row.reason === 'venue_refused') {
     return beginClose(deps, trade, 'stop_refused', 'stop_refused');
   }
 

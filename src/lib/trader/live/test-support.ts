@@ -51,6 +51,20 @@ export class FakeVenueError extends Error {
 const OPEN_STATUSES = ['pending', 'unknown', 'working'];
 
 /** The follower's rows, kept in memory, with the rules of the real stores. */
+/**
+ * The moves a trade may make, as the real store holds them (`LIVE_PHASE_MOVES` of `trade-store.ts`).
+ * Kept as a copy so that this file needs no database model.
+ */
+export const FAKE_PHASE_MOVES: Readonly<Record<LivePhase, readonly LivePhase[]>> = {
+  planned: ['entering', 'ended'],
+  entering: ['open', 'ended'],
+  open: ['protected', 'closing'],
+  protected: ['open', 'closing'],
+  closing: ['closed'],
+  closed: [],
+  ended: [],
+};
+
 export class FakeTradeStore implements TradeStorePort {
   readonly orders = new Map<string, LiveOrderRecord>();
   readonly trades = new Map<string, LiveTradeRecord>();
@@ -144,10 +158,12 @@ export class FakeTradeStore implements TradeStorePort {
   async recordLiveOrderResult(q: { venue: LiveVenue; clientId: string; owner: string; now: number; patch: PortOrderPatch }): Promise<boolean> {
     this.count('recordLiveOrderResult');
     const row = this.orders.get(this.key(q.venue, q.clientId));
-    if (!row || !OPEN_STATUSES.includes(row.status) || row.claimedBy !== q.owner) return false;
     const p = q.patch;
     if (Object.keys(p).length === 0) throw new RangeError('patch must not be empty');
     if (p.status === 'pending') throw new RangeError('a row never goes back to pending');
+    if (!row || !OPEN_STATUSES.includes(row.status) || row.claimedBy !== q.owner) return false;
+    // A row that was never sent can be given up and can be given no other outcome.
+    if (p.status !== 'rejected' && row.sentAt === null) return false;
     if ((p.status === 'filled' || p.status === 'partial') && !(typeof p.executedQty === 'number' && p.executedQty > 0 && typeof p.avgPrice === 'number' && p.avgPrice > 0)) {
       throw new RangeError('a filled result needs a quantity and a price above 0');
     }
@@ -155,7 +171,7 @@ export class FakeTradeStore implements TradeStorePort {
       const value = p[name];
       if (value !== undefined && value !== null && !(value > 0)) throw new RangeError(`${name} must be above 0 or null`);
     }
-    Object.assign(row, p, { updatedAt: q.now });
+    Object.assign(row, p, { claimedAt: q.now, updatedAt: q.now });
     return true;
   }
 
@@ -169,9 +185,32 @@ export class FakeTradeStore implements TradeStorePort {
       throw new RangeError('phase closed requires a closeSeq and a flatAt');
     }
     if (p.closeSeq !== undefined && p.closeSeq !== null && p.phase !== 'closed') throw new RangeError('closeSeq only with phase closed');
+    if (q.from.length === 0) throw new RangeError('from must not be empty');
+    for (const f of q.from) {
+      if (f === 'closed' || f === 'ended') throw new RangeError(`a ${f} trade does not change`);
+      if (p.phase !== undefined && f !== p.phase && !FAKE_PHASE_MOVES[f].includes(p.phase)) {
+        throw new RangeError(`a trade does not move from ${f} to ${p.phase}`);
+      }
+    }
+    if (p.phase !== 'closed' && (p.flatAt !== undefined || p.closeSeq !== undefined)) {
+      throw new RangeError('flatAt and closeSeq are written only in the move into closed');
+    }
+    if (p.entry !== undefined && p.entry !== null && !(p.entry.qty > 0 && p.entry.avgPrice > 0)) {
+      throw new RangeError('entry.qty and entry.avgPrice must be above 0');
+    }
+    if (p.stop !== undefined && p.stop !== null && p.stop.algoId !== null && !(Number.isSafeInteger(p.stop.algoId) && p.stop.algoId > 0)) {
+      throw new RangeError('stop.algoId must be a whole number above 0 or null');
+    }
     const row = this.trades.get(this.key(q.venue, q.tradeId));
     if (!row || !q.from.includes(row.phase)) return null;
+    // A trade that holds a position can never be ended.
+    if (p.phase === 'ended' && row.entry !== null) return null;
+    if (p.phase === 'closed' && [...this.trades.values()].some((t) => t.venue === q.venue && t.closeSeq === p.closeSeq)) {
+      throw new Error('E11000 duplicate key: closeSeq');
+    }
     Object.assign(row, p, { updatedAt: q.now });
+    // A trade that never traded gives the loss it meant to win back free again.
+    if (p.phase === 'ended') row.recovery = null;
     if (p.phase !== undefined) row.active = LIVE_ACTIVE_PHASES.includes(p.phase);
     return { ...row };
   }
@@ -179,6 +218,10 @@ export class FakeTradeStore implements TradeStorePort {
   async writeLiveTradeResult(q: { venue: LiveVenue; tradeId: string; result: LiveTradeResult; now: number }): Promise<boolean> {
     this.count('writeLiveTradeResult');
     const row = this.trades.get(this.key(q.venue, q.tradeId));
+    const r = q.result;
+    if (!(Math.abs(r.net - (r.pnl - r.commission + r.funding)) <= 1e-9)) {
+      throw new RangeError('result.net must equal pnl - commission + funding');
+    }
     if (!row || row.phase !== 'closed' || row.result !== null) return false;
     row.result = { ...q.result };
     row.updatedAt = q.now;

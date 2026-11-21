@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { describe, expect, it } from 'vitest';
 import type { VenueSnapshot } from './ports';
-import { FakeTradeStore, FakeTradeVenue, FakeVenueError } from './test-support';
+import { FAKE_PHASE_MOVES, FakeTradeStore, FakeTradeVenue, FakeVenueError } from './test-support';
 import {
   TRADE_CONFIG_DEFAULTS,
   beginClose,
@@ -12,13 +12,14 @@ import {
   isHeld,
   newOrderRow,
   orderDepsOf,
+  orderSeqOf,
   ordersOfKind,
   positionLiqPrice,
   positionQty,
   qtyTolerance,
   type TradeDeps,
 } from './trade-common';
-import type { LiveTradeRecord } from './types';
+import type { LivePhase, LiveTradeRecord } from './types';
 
 const TRADE_ID = '0f8fad5b-d9cb-469f-a165-70867728950e';
 
@@ -269,5 +270,51 @@ describe('the simulated venue behaves as the probe of 2026-11-21 showed', () => 
     venue.addFunding('BNBUSDT', -0.02, 1_000_500);
     expect(await venue.fundingIncome({ symbol: 'BNBUSDT', startTime: 1_000_000, endTime: 1_000_900 })).toEqual([{ income: -0.02, time: 1_000_500 }]);
     expect(await venue.fundingIncome({ symbol: 'BNBUSDT', startTime: 1_000_600, endTime: 1_000_900 })).toEqual([]);
+  });
+
+  it('13. orderSeqOf reads the seq of a stop or an exit id from the id itself, and answers NaN for any other id', () => {
+    expect(orderSeqOf('ls0-0f8fad5bd9cb469fa16570867728950e')).toBe(0);
+    expect(orderSeqOf('ls9-0f8fad5bd9cb469fa16570867728950e')).toBe(9);
+    expect(orderSeqOf('lx3-0f8fad5bd9cb469fa16570867728950e')).toBe(3);
+    for (const other of ['le-0f8fad5bd9cb469fa16570867728950e', 'lf070f8fad5bd9cb469fa16570867728950e', 'ls-0f8f', 'xs3-0f8f', 'ls31-0f8f', '']) {
+      expect(orderSeqOf(other), other).toBeNaN();
+    }
+    expect(orderSeqOf(undefined as unknown as string)).toBeNaN();
+  });
+
+  it('14. the in-memory store holds the rules of the real one: the table of moves, terminal phases, no end with an entry, a sent row for a fill', async () => {
+    const all: LivePhase[] = ['planned', 'entering', 'open', 'protected', 'closing', 'closed', 'ended'];
+    const patchFor = (to: LivePhase) =>
+      to === 'ended' ? { phase: to, endReason: 'stale' as const } : to === 'closed' ? { phase: to, closeSeq: 1, flatAt: 5 } : { phase: to };
+    const store = new FakeTradeStore();
+    for (const from of all) {
+      for (const to of all) {
+        if (from === to) continue;
+        const call = store.transitionLiveTrade({ venue: 'demo', tradeId: TRADE_ID, from: [from], patch: patchFor(to), now: 9 });
+        if (FAKE_PHASE_MOVES[from].includes(to)) {
+          await expect(call, `${from} to ${to}`).resolves.toBeNull();
+        } else {
+          await expect(call, `${from} to ${to}`).rejects.toThrow(RangeError);
+        }
+      }
+    }
+    await expect(store.transitionLiveTrade({ venue: 'demo', tradeId: TRADE_ID, from: ['open'], patch: { flatAt: 5 }, now: 9 })).rejects.toThrow(RangeError);
+
+    // A trade with an entry is never ended, and one that ends gives its recovery claim back.
+    store.putTrade(tradeRow({ phase: 'entering', entry: { qty: 2.8, avgPrice: 100, t: 5 } }));
+    expect(await store.transitionLiveTrade({ venue: 'demo', tradeId: TRADE_ID, from: ['entering'], patch: { phase: 'ended', endReason: 'stale' }, now: 9 })).toBeNull();
+    expect(store.trade('demo', TRADE_ID).phase).toBe('entering');
+    store.putTrade(tradeRow({ phase: 'planned', entry: null, recovery: { fromTradeId: 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', loss: 5 } }));
+    const ended = await store.transitionLiveTrade({ venue: 'demo', tradeId: TRADE_ID, from: ['planned'], patch: { phase: 'ended', endReason: 'stale' }, now: 9 });
+    expect(ended).toMatchObject({ phase: 'ended', active: false, recovery: null });
+
+    // An order row that was never sent can be given up and can be given no other outcome, and a write renews the claim.
+    const row = newOrderRow({ trade: tradeRow(), kind: 'entry', clientId: 'le-0f8fad5bd9cb469fa16570867728950e', side: 'buy', qty: 2.8, triggerPrice: null, now: 1 });
+    await store.insertLiveOrder(row);
+    const base = { venue: 'demo' as const, clientId: row.clientId, owner: 'instance-a1' };
+    expect(await store.takeLiveOrder({ ...base, now: 10, claimStaleMs: 5 })).not.toBeNull();
+    expect(await store.recordLiveOrderResult({ ...base, now: 11, patch: { status: 'filled', executedQty: 2.8, avgPrice: 100 } })).toBe(false);
+    expect(await store.recordLiveOrderResult({ ...base, now: 12, patch: { status: 'rejected', reason: 'abandoned' } })).toBe(true);
+    expect(await store.getLiveOrder('demo', row.clientId)).toMatchObject({ status: 'rejected', claimedAt: 12, sentAt: null });
   });
 });
