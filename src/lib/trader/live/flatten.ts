@@ -41,6 +41,7 @@ export async function flattenStep(
   snapshot: VenueSnapshot,
   active: readonly LiveTradeRecord[]
 ): Promise<FlattenProgress> {
+  const venue = deps.venue.venue;
   const R = state.flattenRequestedAt;
   if (typeof R !== 'number' || !Number.isFinite(R)) {
     return 'working';
@@ -49,7 +50,7 @@ export async function flattenStep(
   // 1. Dry run
   if (deps.enabled !== true) {
     await deps.store.markLiveFlattenHandled({
-      venue: state.venue,
+      venue,
       requestedAt: R,
       result: 'disabled',
       now: deps.now(),
@@ -69,7 +70,7 @@ export async function flattenStep(
   // 3. Orphans
   const own = new Set(active.map((t) => t.symbol));
   const requestId = flattenRequestId(R);
-  const rows = await deps.store.listLiveOrdersOfTrade(state.venue, requestId);
+  const rows = await deps.store.listLiveOrdersOfTrade(venue, requestId);
 
   const orderDeps = orderDepsOf(deps);
   const currentRows: LiveOrderRecord[] = [];
@@ -146,7 +147,7 @@ export async function flattenStep(
     const qty = Math.abs(positionAmt);
     const clientId = liveFlattenClientId(requestId, currentRows.length);
     const rowToInsert = newOrderRow({
-      trade: { venue: state.venue, tradeId: requestId, symbol },
+      trade: { venue, tradeId: requestId, symbol },
       kind: 'flatten',
       clientId,
       side,
@@ -155,7 +156,7 @@ export async function flattenStep(
       now: deps.now(),
     });
     await deps.store.insertLiveOrder(rowToInsert);
-    const thatRow = await deps.store.getLiveOrder(state.venue, clientId);
+    const thatRow = await deps.store.getLiveOrder(venue, clientId);
     const sentRow = await sendMarketOrder(orderDeps, thatRow ?? rowToInsert);
     currentRows.push(sentRow);
   }
@@ -174,7 +175,7 @@ export async function flattenStep(
     }
     if (snapshot.t - memory.flattenCleanAt.t >= deps.live.settleMs) {
       await deps.store.markLiveFlattenHandled({
-        venue: state.venue,
+        venue,
         requestedAt: R,
         result: 'done',
         now: deps.now(),
@@ -189,7 +190,7 @@ export async function flattenStep(
   memory.flattenCleanAt = null;
   if (deps.now() - R >= FLATTEN_GIVE_UP_MS) {
     await deps.store.markLiveFlattenHandled({
-      venue: state.venue,
+      venue,
       requestedAt: R,
       result: 'gave_up',
       now: deps.now(),

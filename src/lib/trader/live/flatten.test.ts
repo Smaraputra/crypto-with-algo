@@ -2,9 +2,9 @@
 import { describe, expect, it } from 'vitest';
 import { newFollowerMemory, type FollowerDeps, type FollowerMemory } from './follower-common';
 import { FakePaper, FakeTradeStore, FakeTradeVenue, FakeVenueError } from './test-support';
-import { TRADE_CONFIG_DEFAULTS } from './trade-common';
-import { LIVE_CONFIG_DEFAULTS, type LiveTradeRecord } from './types';
-import { isLiveTradeId } from './plan';
+import { TRADE_CONFIG_DEFAULTS, newOrderRow } from './trade-common';
+import { LIVE_CONFIG_DEFAULTS, type LiveOrderRecord, type LiveTradeRecord } from './types';
+import { isLiveTradeId, liveFlattenClientId } from './plan';
 import {
   FLATTEN_GIVE_UP_MS,
   FLATTEN_MAX_ORDERS,
@@ -470,5 +470,155 @@ describe('live flatten', () => {
     expect(res).toBe('working');
     expect(h.store.calls.markLiveFlattenHandled).toBeUndefined();
     expect(h.venue.calls.length).toBe(venueCallsBefore);
+  });
+
+  // ---- Added by the reviewer: rules the tests above did not pin. ----
+
+  const REQUEST = flattenRequestId(1_000_000);
+
+  /** A flatten row of the pending request, put in the store as it is. */
+  function flattenRow(h: ReturnType<typeof setupHarness>, index: number, symbol: string, over: Partial<LiveOrderRecord>): LiveOrderRecord {
+    const row: LiveOrderRecord = {
+      ...newOrderRow({
+        trade: { venue: 'demo', tradeId: REQUEST, symbol },
+        kind: 'flatten',
+        clientId: liveFlattenClientId(REQUEST, index),
+        side: 'sell',
+        qty: 2.8,
+        triggerPrice: null,
+        now: 1_000_000,
+      }),
+      ...over,
+    };
+    h.store.putOrder(row);
+    return row;
+  }
+
+  const marketOrders = (h: ReturnType<typeof setupHarness>) => h.venue.calls.filter(([name]) => name === 'marketOrder');
+
+  it('17. flattenRequestId writes the largest time it can, and the id of another time differs', () => {
+    expect(flattenRequestId(2 ** 48 - 1)).toBe('00000000-0000-4000-8000-ffffffffffff');
+    expect(flattenRequestId(0)).toBe('00000000-0000-4000-8000-000000000000');
+    expect(flattenRequestId(1_000_001)).not.toBe(REQUEST);
+  });
+
+  it('18. a flatten row that was never sent (a crash before the send) is sent, once, under its own id', async () => {
+    const h = setupHarness();
+    h.venue.seedPosition('BNBUSDT', 2.8, 100);
+    flattenRow(h, 0, 'BNBUSDT', {});
+    h.moveClock(1000);
+    await flattenStep(h.deps, h.memory, h.store.state, await h.venue.readSnapshot(), []);
+    expect(marketOrders(h)).toHaveLength(1);
+    expect(marketOrders(h)[0][1]).toEqual({ symbol: 'BNBUSDT', side: 'SELL', quantity: 2.8, reduceOnly: true, clientOrderId: liveFlattenClientId(REQUEST, 0) });
+    expect(h.venue.positionOf('BNBUSDT')).toBe(0);
+    expect((await h.store.listLiveOrdersOfTrade('demo', REQUEST)).length).toBe(1);
+  });
+
+  it('19. an open order on a coin an active trade holds is left alone', async () => {
+    const h = setupHarness();
+    const trade = makeTrade({ phase: 'closing', closeCause: 'paper_exit' });
+    h.store.putTrade(trade);
+    h.venue.openOrders.push({ symbol: 'BNBUSDT', clientOrderId: 'own-coin' }, { symbol: 'ETHUSDT', clientOrderId: 'orphan' });
+    await flattenStep(h.deps, h.memory, h.store.state, await h.venue.readSnapshot(), [trade]);
+    const cancels = h.venue.calls.filter(([name]) => name === 'cancelOpenOrders');
+    expect(cancels).toEqual([['cancelOpenOrders', 'ETHUSDT']]);
+    expect(h.venue.openOrders).toEqual([{ symbol: 'BNBUSDT', clientOrderId: 'own-coin' }]);
+  });
+
+  it('20. a coin whose flatten order has no outcome yet gets no second order, however new the snapshot', async () => {
+    const h = setupHarness();
+    h.venue.seedPosition('BNBUSDT', 2.8, 100);
+    // Another instance holds the row, so this one cannot learn its outcome.
+    flattenRow(h, 0, 'BNBUSDT', { status: 'unknown', sentAt: 1_000_000, attempts: 1, claimedBy: 'instance-zz', claimedAt: 1_000_000 });
+    for (let i = 0; i < 3; i++) {
+      h.moveClock(1000);
+      expect(await flattenStep(h.deps, h.memory, h.store.state, await h.venue.readSnapshot(), [])).toBe('working');
+    }
+    expect(marketOrders(h)).toHaveLength(0);
+    expect((await h.store.listLiveOrdersOfTrade('demo', REQUEST)).length).toBe(1);
+  });
+
+  it('21. two orphan coins in one pass get two orders with two ids, and both are closed', async () => {
+    const h = setupHarness();
+    h.venue.seedPosition('BNBUSDT', 2.8, 100);
+    h.venue.seedPosition('ETHUSDT', -0.05, 3000);
+    await flattenStep(h.deps, h.memory, h.store.state, await h.venue.readSnapshot(), []);
+    const ids = marketOrders(h).map(([, arg]) => (arg as { clientOrderId: string; symbol: string }));
+    expect(ids.map((a) => [a.symbol, a.clientOrderId])).toEqual([
+      ['BNBUSDT', liveFlattenClientId(REQUEST, 0)],
+      ['ETHUSDT', liveFlattenClientId(REQUEST, 1)],
+    ]);
+    expect(h.venue.positionOf('BNBUSDT')).toBe(0);
+    expect(h.venue.positionOf('ETHUSDT')).toBe(0);
+  });
+
+  it('22. a request sends thirty orders at most: the thirtieth goes out, a thirty-first does not', async () => {
+    const fill = (h: ReturnType<typeof setupHarness>, n: number) => {
+      for (let i = 0; i < n; i++) {
+        flattenRow(h, i, `COIN${Math.floor(i / 3)}USDT`, { status: 'rejected', reason: 'not_placed', sentAt: 1_000_000, attempts: 1, claimedBy: 'instance-a1', claimedAt: 1_000_000 });
+      }
+    };
+    expect(FLATTEN_MAX_ORDERS).toBe(30);
+    expect(FLATTEN_MAX_PER_COIN).toBe(3);
+
+    const a = setupHarness();
+    fill(a, 29);
+    a.venue.seedPosition('ETHUSDT', -0.05, 3000);
+    a.moveClock(1000);
+    await flattenStep(a.deps, a.memory, a.store.state, await a.venue.readSnapshot(), []);
+    expect(marketOrders(a)).toHaveLength(1);
+    expect((marketOrders(a)[0][1] as { clientOrderId: string }).clientOrderId).toBe(liveFlattenClientId(REQUEST, 29));
+
+    const b = setupHarness();
+    fill(b, 30);
+    b.venue.seedPosition('ETHUSDT', -0.05, 3000);
+    b.moveClock(1000);
+    await flattenStep(b.deps, b.memory, b.store.state, await b.venue.readSnapshot(), []);
+    expect(marketOrders(b)).toHaveLength(0);
+    expect((await b.store.listLiveOrdersOfTrade('demo', REQUEST)).length).toBe(30);
+  });
+
+  it('23. the flatten is not done while a stop, an open order or an order row of the request is left, although no position is', async () => {
+    const run = async (prepare: (h: ReturnType<typeof setupHarness>) => void, each: (h: ReturnType<typeof setupHarness>) => void) => {
+      const h = setupHarness();
+      prepare(h);
+      const seen: string[] = [];
+      for (let i = 0; i < 4; i++) {
+        h.moveClock(3000);
+        each(h);
+        seen.push(await flattenStep(h.deps, h.memory, h.store.state, await h.venue.readSnapshot(), []));
+      }
+      return { h, seen };
+    };
+    // A stop that cannot be cancelled.
+    const stop = await run(
+      (h) => h.venue.seedAlgo({ symbol: 'ETHUSDT', clientAlgoId: 'x' }),
+      (h) => h.venue.failNext('cancelAlgoOrder', new FakeVenueError('x', 'unknown'))
+    );
+    expect(stop.seen).toEqual(['working', 'working', 'working', 'working']);
+    expect(stop.h.store.state.flattenResult).toBeNull();
+    // An open order that cannot be cancelled.
+    const order = await run(
+      (h) => h.venue.openOrders.push({ symbol: 'ETHUSDT', clientOrderId: 'y' }),
+      (h) => h.venue.failNext('cancelOpenOrders', new FakeVenueError('x', 'unknown'))
+    );
+    expect(order.seen).toEqual(['working', 'working', 'working', 'working']);
+    // An order row of the request whose outcome is not known.
+    const row = await run(
+      (h) => flattenRow(h, 0, 'BNBUSDT', { status: 'unknown', sentAt: 1_000_000, attempts: 1, claimedBy: 'instance-zz', claimedAt: 1_000_000 }),
+      () => {}
+    );
+    expect(row.seen).toEqual(['working', 'working', 'working', 'working']);
+    expect(row.h.memory.flattenCleanAt).toBeNull();
+  });
+
+  it('24. a clean read remembered for an earlier request does not finish this one', async () => {
+    const h = setupHarness();
+    h.memory.flattenCleanAt = { requestedAt: 5, t: 0 };
+    h.moveClock(1000);
+    const snapshot = await h.venue.readSnapshot();
+    expect(await flattenStep(h.deps, h.memory, h.store.state, snapshot, [])).toBe('working');
+    expect(h.memory.flattenCleanAt).toEqual({ requestedAt: 1_000_000, t: snapshot.t });
+    expect(h.store.state.flattenResult).toBeNull();
   });
 });
