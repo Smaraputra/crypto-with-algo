@@ -8,6 +8,7 @@ import {
   accessFor,
   isStaticTwin,
   projectAudit,
+  projectBtcBook,
   projectExplain,
   projectFill,
   projectFunding,
@@ -284,6 +285,14 @@ describe('projections of an entry-only book leak no withheld value', () => {
     expect(leaks(projectPairReport(report, 'entry-only'))).toEqual([]);
     expect(projectPairReport(report, 'entry-only').meansWithheld).toBe(`fewer than ${PAIR_MIN_N} closed pairs`);
     expect(projectPairReport(report, 'full')).toBe(report);
+  });
+});
+
+describe('projectBtcBook', () => {
+  it('an entry-only book keeps its counts of trades but never how many beat BTC, its means or its rows', () => {
+    const row = { book: 't80' as const, closed: 5, counted: 5, above: 3, long: 0, short: 5, meanTradePct: 1.2, meanAdjustedPct: 0.4, meanWithheld: null, rows: [{ adjustedPct: 0.4 }] };
+    expect(projectBtcBook(row, 'entry-only')).toEqual({ book: 't80', closed: 5, counted: 5, long: 0, short: 5 });
+    expect(projectBtcBook(row, 'full')).toBe(row);
   });
 });
 

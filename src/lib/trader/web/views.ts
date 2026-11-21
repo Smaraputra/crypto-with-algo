@@ -321,7 +321,8 @@ export interface BookRow {
   long: number;
   short: number;
   result: BookResult;
-  beatBtc: { above: number; counted: number } | null;
+  /** `above` is null while the book's results are withheld: how many trades beat BTC is a result too. */
+  beatBtc: { above: number | null; counted: number } | null;
   pairs: { signal: PairSignal; closed: number; min: number } | null;
 }
 
@@ -452,7 +453,10 @@ export async function buildOverview(deps: ViewDeps, params: URLSearchParams): Pr
       long: all.filter((p) => p.side === 'long').length,
       short: all.filter((p) => p.side === 'short').length,
       result: resultOf(book, access, bookClosed),
-      beatBtc: book === 'p1a' || book === 'manual' || !btcBook ? null : { above: btcBook.above, counted: btcBook.counted },
+      beatBtc:
+        book === 'p1a' || book === 'manual' || !btcBook
+          ? null
+          : { above: access === 'full' ? btcBook.above : null, counted: btcBook.counted },
       pairs: signal ? { signal, closed: pair?.closedPairs ?? 0, min: PAIR_MIN_N } : null,
     };
   });

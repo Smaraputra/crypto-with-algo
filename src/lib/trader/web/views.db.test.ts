@@ -207,7 +207,7 @@ describe('trader web views', () => {
     expect(row('t80').result).toEqual({ basis: 'withheld', value: null, n: 1, withheld: 'pairs' });
     expect(row('p1a').beatBtc).toBeNull();
     expect(row('manual').beatBtc).toBeNull();
-    expect(row('t80').beatBtc).toEqual({ above: 0, counted: 1 });
+    expect(row('t80').beatBtc).toEqual({ above: null, counted: 1 });
     expect(row('t80').pairs).toEqual({ signal: 't80', closed: 0, min: 100 });
     expect(row('control').pairs).toBeNull();
     expect(o.directions).toEqual({ open: { long: 0, short: TRADER_BOOKS.length }, closed: { long: 0, short: TRADER_BOOKS.length } });
