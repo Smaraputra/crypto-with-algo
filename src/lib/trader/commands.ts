@@ -10,6 +10,19 @@ import {
   unhaltDemo,
 } from '@/lib/trader/demo/store';
 import { summariseDemo } from '@/lib/trader/demo/plan';
+import {
+  getLiveState,
+  haltLive,
+  requestLiveFlatten,
+  unhaltLive,
+} from '@/lib/trader/live/state-store';
+import {
+  listActiveLiveTrades,
+  listFinishedLiveTrades,
+} from '@/lib/trader/live/trade-store';
+import { listOpenLiveOrders } from '@/lib/trader/live/order-store';
+import { LIVE_VENUES } from '@/lib/trader/live/types';
+import { summariseLive } from '@/lib/trader/live/summary';
 import { viewBook, type MarkQuote } from '@/lib/trader/engine-account';
 import { scorePerpBars } from '@/lib/trader/perp-score';
 import { explainOrder, getPerformance, getStatus } from '@/lib/trader/queries';
@@ -77,12 +90,15 @@ const CONTROL_COMMANDS = new Set([
   'demo-halt',
   'demo-flatten',
   'demo-unhalt',
+  'live-halt',
+  'live-flatten',
+  'live-unhalt',
   'signals-mute',
   'signals-unmute',
 ]);
 
 /** Commands only the CLI may run. The HTTP parser never produces them; this is the second wall. */
-const CLI_ONLY_COMMANDS: ReadonlySet<string> = new Set(['unkill', 'demo-unhalt', 'signals-unmute']);
+const CLI_ONLY_COMMANDS: ReadonlySet<string> = new Set(['unkill', 'demo-unhalt', 'live-unhalt', 'signals-unmute']);
 
 /** Thrown before any read or write when an HTTP caller reaches a command that is CLI only. */
 export class CliOnlyCommandError extends Error {
@@ -622,6 +638,54 @@ export async function runTraderCommand(
     }
     case 'demo-unhalt': {
       result = await unhaltDemo({ caller: parsed.caller, now });
+      break;
+    }
+    // The three live controls send NO index command, on purpose, like the demo controls.
+    case 'live': {
+      const venuesToQuery = command.venue ? [command.venue] : LIVE_VENUES;
+      const venues = await Promise.all(
+        venuesToQuery.map(async (venue) => {
+          const [state, active, finished, openOrders] = await Promise.all([
+            getLiveState(venue),
+            listActiveLiveTrades(venue),
+            listFinishedLiveTrades(venue, 200),
+            listOpenLiveOrders(venue),
+          ]);
+          return {
+            venue,
+            state,
+            active,
+            summary: summariseLive(finished),
+            finished: finished.slice(0, command.limit ?? 20),
+            openOrders,
+          };
+        })
+      );
+      result = {
+        venues,
+        note: 'the venue demo is the DEMO venue, whose order book is not the live one. Nothing here validates a rule.',
+      };
+      break;
+    }
+    case 'live-halt': {
+      const venuesToHalt = command.venue ? [command.venue] : LIVE_VENUES;
+      const venues = [];
+      for (const venue of venuesToHalt) {
+        const changed = await haltLive({ venue, reason: 'operator', now });
+        const state = await getLiveState(venue);
+        venues.push({ venue, changed, state });
+      }
+      result = { venues };
+      break;
+    }
+    case 'live-flatten': {
+      const haltChanged = await haltLive({ venue: command.venue, reason: 'flatten', now });
+      const state = await requestLiveFlatten({ venue: command.venue, caller: parsed.caller, now });
+      result = { venue: command.venue, haltChanged, state };
+      break;
+    }
+    case 'live-unhalt': {
+      result = await unhaltLive({ venue: command.venue, caller: parsed.caller, now });
       break;
     }
     case 'signals': {

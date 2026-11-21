@@ -143,6 +143,13 @@ export const DERIVED_JOBS: readonly DerivedJobSpec[] = [
     derivedFrom:
       'tradersignalstate.heartbeatAt, written by the signal notifier (the trader-signals service in docker-compose.server.yml, scripts/ops/trader-signals.ts). Without Telegram credentials the service runs as a dry run and still writes its heartbeat. While Telegram refuses its token, or the credentials have an unexpected form, it writes none, so this line goes overdue.',
   },
+  {
+    job: 'trader-live',
+    schedule: 'continuous, heartbeat every 30 seconds',
+    expectedEverySeconds: MINUTE,
+    derivedFrom:
+      'the newest traderlivestate.heartbeatAt of the two venue rows, written by the leveraged follower (the trader-live service in docker-compose.server.yml, scripts/ops/trader-live.ts). Without TRADER_LIVE_VENUE the service idles and writes none, so this line reads never_ran. While its preflight fails it writes none, so this line goes overdue.',
+  },
 ] as const;
 
 /**

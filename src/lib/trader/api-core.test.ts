@@ -28,6 +28,7 @@ describe('api-core', () => {
       demo: '',
       signals: '',
       pairs: 'signal=t80',
+      live: '',
     };
 
     for (const name of READ_COMMANDS) {
@@ -36,10 +37,18 @@ describe('api-core', () => {
       expect(cmd.name).toBe(name);
     }
 
+    const minControlQueries: Partial<Record<(typeof CONTROL_COMMAND_NAMES)[number], string>> = {
+      'live-flatten': 'venue=demo',
+    };
+
     for (const name of CONTROL_COMMAND_NAMES) {
-      const q = new URLSearchParams('');
+      const q = new URLSearchParams(minControlQueries[name] ?? '');
       const cmd = parseApiCommand(name, 'POST', q, fixedNow);
-      expect(cmd).toEqual({ name });
+      if (name === 'live-flatten') {
+        expect(cmd).toEqual({ name: 'live-flatten', venue: 'demo' });
+      } else {
+        expect(cmd).toEqual({ name });
+      }
     }
   });
 
@@ -52,13 +61,18 @@ describe('api-core', () => {
       'demo-halt',
       'demo-flatten',
       'signals-mute',
+      'live-halt',
+      'live-flatten',
     ]);
-    expect([...CONTROL_COMMAND_NAMES][CONTROL_COMMAND_NAMES.length - 1]).toBe('signals-mute');
+    expect([...CONTROL_COMMAND_NAMES][CONTROL_COMMAND_NAMES.length - 1]).toBe('live-flatten');
     expect((CONTROL_COMMAND_NAMES as readonly string[]).includes('signals-unmute')).toBe(false);
+    expect((CONTROL_COMMAND_NAMES as readonly string[]).includes('live-unhalt')).toBe(false);
     expect((READ_COMMANDS as readonly string[]).includes('signals')).toBe(true);
     expect((READ_COMMANDS as readonly string[]).includes('signals-unmute')).toBe(false);
     expect((READ_COMMANDS as readonly string[]).includes('demo')).toBe(true);
+    expect((READ_COMMANDS as readonly string[]).includes('live')).toBe(true);
     expect((READ_COMMANDS as readonly string[]).includes('unkill')).toBe(false);
+    expect((READ_COMMANDS as readonly string[]).includes('live-unhalt')).toBe(false);
     for (const method of ['POST', 'GET'] as const) {
       for (const query of ['', 'caller=owner']) {
         try {
@@ -99,6 +113,85 @@ describe('api-core', () => {
       const apiErr = err as ApiCommandError;
       expect(apiErr.status).toBe(400);
       expect(apiErr.issues).toEqual([{ param: '(unknown)', message: 'unknown parameter' }]);
+    }
+  });
+
+  it('4. GET live, POST live-halt and POST live-flatten parse, and live-unhalt does not exist over HTTP', () => {
+    // The three parse to the command objects (with and without venue where it is optional)
+    expect(parseApiCommand('live', 'GET', new URLSearchParams(''), fixedNow)).toEqual({
+      name: 'live',
+    });
+    expect(parseApiCommand('live', 'GET', new URLSearchParams('venue=demo&limit=5'), fixedNow)).toEqual({
+      name: 'live',
+      venue: 'demo',
+      limit: 5,
+    });
+    expect(parseApiCommand('live-halt', 'POST', new URLSearchParams(''), fixedNow)).toEqual({
+      name: 'live-halt',
+    });
+    expect(parseApiCommand('live-halt', 'POST', new URLSearchParams('venue=live'), fixedNow)).toEqual({
+      name: 'live-halt',
+      venue: 'live',
+    });
+    expect(parseApiCommand('live-flatten', 'POST', new URLSearchParams('venue=demo'), fixedNow)).toEqual({
+      name: 'live-flatten',
+      venue: 'demo',
+    });
+
+    // POST live-flatten without venue is 400
+    try {
+      parseApiCommand('live-flatten', 'POST', new URLSearchParams(''), fixedNow);
+      expect.unreachable('Expected POST live-flatten without venue to throw 400');
+    } catch (err) {
+      expect(err).toBeInstanceOf(ApiCommandError);
+      const apiErr = err as ApiCommandError;
+      expect(apiErr.status).toBe(400);
+      expect(apiErr.issues).toContainEqual({ param: 'venue', message: 'required' });
+    }
+
+    // POST live-flatten with venue=paper is 400
+    try {
+      parseApiCommand('live-flatten', 'POST', new URLSearchParams('venue=paper'), fixedNow);
+      expect.unreachable('Expected POST live-flatten with venue=paper to throw 400');
+    } catch (err) {
+      expect(err).toBeInstanceOf(ApiCommandError);
+      const apiErr = err as ApiCommandError;
+      expect(apiErr.status).toBe(400);
+      expect(apiErr.issues).toContainEqual({ param: 'venue', message: 'must be one of demo, live' });
+    }
+
+    // POST live-unhalt and GET live-unhalt are 404
+    for (const method of ['POST', 'GET'] as const) {
+      try {
+        parseApiCommand('live-unhalt', method, new URLSearchParams('venue=demo'), fixedNow);
+        expect.unreachable(`Expected ${method} live-unhalt to throw 404`);
+      } catch (err) {
+        expect(err).toBeInstanceOf(ApiCommandError);
+        const apiErr = err as ApiCommandError;
+        expect(apiErr.status).toBe(404);
+        expect(apiErr.message).toBe('Unknown command');
+      }
+    }
+
+    // GET live-halt and POST live are refused the way a demo control sent with the wrong method is
+    try {
+      parseApiCommand('live-halt', 'GET', new URLSearchParams(''), fixedNow);
+      expect.unreachable('Expected GET live-halt to throw 405');
+    } catch (err) {
+      expect(err).toBeInstanceOf(ApiCommandError);
+      const apiErr = err as ApiCommandError;
+      expect(apiErr.status).toBe(405);
+      expect(apiErr.allow).toBe('POST');
+    }
+
+    try {
+      parseApiCommand('live', 'POST', new URLSearchParams(''), fixedNow);
+      expect.unreachable('Expected POST live to throw 405');
+    } catch (err) {
+      expect(err).toBeInstanceOf(ApiCommandError);
+      const apiErr = err as ApiCommandError;
+      expect(apiErr.status).toBe(405);
+      expect(apiErr.allow).toBe('GET');
     }
   });
 
@@ -297,7 +390,7 @@ describe('api-core', () => {
   });
 
   it('4. signals-unmute, demo-unhalt and unkill are a 404 Unknown command over POST and GET', () => {
-    for (const cmd of ['signals-unmute', 'demo-unhalt', 'unkill'] as const) {
+    for (const cmd of ['signals-unmute', 'demo-unhalt', 'unkill', 'live-unhalt'] as const) {
       for (const method of ['POST', 'GET'] as const) {
         for (const query of ['', 'caller=owner']) {
           try {
