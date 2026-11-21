@@ -31,6 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - New: a redirect test over the whole list (including the `/focus` symbol pattern), a test of the coin page by path, and a catalog test (no entry id `score` or `record`).
   - `route-loading.test.ts` checks the nested paths.
   - Every unit test and E2E spec follows the new addresses, and the specs that were about an old address now check its redirect.
+- **Security fix found by the Opus review (already on main before this change):** `safeCallbackUrl` accepted `/login?callbackUrl=/%09/evil.com`. The browser strips the tab and resolves it to `https://evil.com/`, an open redirect after login. It now refuses any control character or space, and requires the destination to resolve to the same origin (tests with tab, line feed, carriage return, space, NUL and DEL).
 - **Known, not changed:** the research hub's filter rows and the date lines of its cards overflow a 375 px screen. This was already the case on `/signals`.
 
 ### Added: an order trail per position on `/trader`, and the twins' beat-BTC count withheld
