@@ -32,7 +32,7 @@ describe('makeAccess: the owner counts 100 closed pairs within ONE engine versio
     const access = makeAccess({ t80: 1000, pc90: 1000, mt90: 1000, stf: 1000 }, 7, 'all');
     expect(access.rowAccess('p1a', 7)).toBe('entry-only');
     expect(access.bookAccess('p1a')).toBe('entry-only');
-    for (const book of ['control', 'manual', 't80d', 'pc90d', 'mt90d', 'stfd'] as const) {
+    for (const book of ['control', 'manual', 't80d', 'pc90d', 'mt90d', 'stfd', 't80t', 't80e', 't80x'] as const) {
       expect(access.rowAccess(book, 3)).toBe('full');
       expect(access.bookAccess(book)).toBe('full');
     }
@@ -46,7 +46,10 @@ describe('closedPairsOf', () => {
       pc90: { closedPairs: 0, pairs: 120 },
       mt90: null,
       stf: { closedPairs: 1, pairs: 2 },
+      t80t: null,
+      t80e: { closedPairs: 4, pairs: 9 },
+      t80x: null,
     };
-    expect(closedPairsOf(reports)).toEqual({ t80: 3, pc90: 0, stf: 1 });
+    expect(closedPairsOf(reports)).toEqual({ t80: 3, pc90: 0, stf: 1, t80e: 4 });
   });
 });

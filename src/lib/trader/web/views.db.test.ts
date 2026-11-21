@@ -33,6 +33,9 @@ afterAll(async () => {
 const M = 60_000;
 const NOW = 1795265000000;
 const V7_START = 1795240000000;
+/** The engine version the views judge by default, and the one before it. */
+const CUR = ENGINE_VERSION;
+const PREV = ENGINE_VERSION - 1;
 const ENTRY_ONLY: TraderBook[] = ['p1a', 't80', 'pc90', 'mt90', 'stf'];
 
 /**
@@ -70,8 +73,8 @@ async function seed() {
   const fills: Record<string, unknown>[] = [];
   const funding: Record<string, unknown>[] = [];
   const audit: Record<string, unknown>[] = [
-    { t: V7_START - 10_000_000, kind: 'engine_start', caller: 'engine', engineVersion: 6, book: null, symbol: null, detail: { appendReadings: true } },
-    { t: V7_START, kind: 'engine_start', caller: 'engine', engineVersion: 7, book: null, symbol: null, detail: { appendReadings: true } },
+    { t: V7_START - 10_000_000, kind: 'engine_start', caller: 'engine', engineVersion: PREV, book: null, symbol: null, detail: { appendReadings: true } },
+    { t: V7_START, kind: 'engine_start', caller: 'engine', engineVersion: CUR, book: null, symbol: null, detail: { appendReadings: true } },
   ];
   const signals: Record<string, unknown>[] = [];
 
@@ -80,25 +83,25 @@ async function seed() {
     const entryT = V7_START + (i + 1) * 10 * M;
     const closedId = `pos-${book}-closed`;
     positions.push({
-      positionId: closedId, book, engineVersion: 7, ruleId: `rule-${book}`, symbol: 'ETHUSDT', side: 'short', qty: hide ? SENT.qty : 0.06,
+      positionId: closedId, book, engineVersion: CUR, ruleId: `rule-${book}`, symbol: 'ETHUSDT', side: 'short', qty: hide ? SENT.qty : 0.06,
       entryPrice: 1650, entryT, leverage: 1, liquidationPrice: hide ? SENT.liquidationPrice : 3300,
       exitPlan: { timeStopAt: entryT + 16 * 60 * M, stopPrice: hide ? SENT.stopPrice : null },
       status: 'closed', exitPrice: hide ? SENT.exitPrice : 1600, exitT: entryT + 5 * M, exitReason: 'time stop',
       fees: hide ? SENT.fees : 0.1, funding: hide ? SENT.funding : 0.01, realisedPnl: hide ? SENT.realisedPnl : 3,
     });
     positions.push({
-      positionId: `pos-${book}-open`, book, engineVersion: 7, ruleId: `rule-${book}`, symbol: 'XRPUSDT', side: 'short', qty: hide ? SENT.qty : 100,
+      positionId: `pos-${book}-open`, book, engineVersion: CUR, ruleId: `rule-${book}`, symbol: 'XRPUSDT', side: 'short', qty: hide ? SENT.qty : 100,
       entryPrice: 0.89, entryT: entryT + M, leverage: 1, liquidationPrice: hide ? SENT.liquidationPrice : 1.78,
       exitPlan: { timeStopAt: entryT + 17 * 60 * M, stopPrice: hide ? SENT.stopPrice : null },
       status: 'open', exitPrice: null, exitT: null, exitReason: null, fees: hide ? SENT.fees : 0.05, funding: 0, realisedPnl: null,
     });
     orders.push({
-      orderId: `ord-${book}-exit`, book, engineVersion: 7, ruleId: `rule-${book}`, symbol: 'ETHUSDT', side: 'buy', type: 'limit', role: 'exit',
+      orderId: `ord-${book}-exit`, book, engineVersion: CUR, ruleId: `rule-${book}`, symbol: 'ETHUSDT', side: 'buy', type: 'limit', role: 'exit',
       limitPrice: hide ? SENT.limitPrice : 1600, qty: hide ? SENT.qty : 0.06, status: 'filled', positionId: closedId, signalBarT: entryT - 60 * M,
       replacesOrderId: null, reason: 'time stop', createdAt: entryT + 4 * M, expiresAt: null, closedAt: entryT + 5 * M, closeReason: null,
     });
     fills.push({
-      fillId: `fill-${book}-exit`, orderId: `ord-${book}-exit`, book, engineVersion: 7, symbol: 'ETHUSDT', side: 'buy',
+      fillId: `fill-${book}-exit`, orderId: `ord-${book}-exit`, book, engineVersion: CUR, symbol: 'ETHUSDT', side: 'buy',
       price: hide ? SENT.fillPrice : 1600, qty: hide ? SENT.qty : 0.06, fee: hide ? SENT.fillFee : 0.05, liquidity: 'taker', t: entryT + 5 * M,
       bid: hide ? SENT.bid : 1599.9, ask: hide ? SENT.ask : 1600.1,
     });
@@ -107,12 +110,12 @@ async function seed() {
       markSource: 'venue', side: 'short', qty: hide ? SENT.qty : 0.06, amount: hide ? SENT.amount : 0.002, recordedAt: entryT + 2 * M + 5000,
     });
     audit.push({
-      t: entryT + 5 * M, kind: 'position_closed', caller: 'engine', engineVersion: 7, book, symbol: 'ETHUSDT',
+      t: entryT + 5 * M, kind: 'position_closed', caller: 'engine', engineVersion: CUR, book, symbol: 'ETHUSDT',
       detail: { positionId: closedId, orderId: `ord-${book}-exit`, reason: 'time stop', price: hide ? SENT.auditPrice : 1600, realisedPnl: hide ? SENT.auditPnl : 3, notional: hide ? SENT.auditNotional : 96 },
     });
     if (book === 'p1a' || book === 'control' || book === 't80d') {
       signals.push({
-        positionId: closedId, book, ruleId: `rule-${book}`, engineVersion: 7, symbol: 'ETHUSDT', side: 'short', signalBarT: entryT - 60 * M,
+        positionId: closedId, book, ruleId: `rule-${book}`, engineVersion: CUR, symbol: 'ETHUSDT', side: 'short', signalBarT: entryT - 60 * M,
         entryT, entryPrice: 1650, score: -20, engineReason: 'reading below its cutoff', timeStopAt: entryT + 16 * 60 * M, levels: null,
         managed: null, reasons: null, firstSeenAt: entryT + 1000, postable: true, trackedUntil: entryT + 16 * 60 * M,
         touches: { tp1T: hide ? SENT.touchT : null, tp2T: null, sl1T: null, sl2T: null, ambiguous: false },
@@ -157,7 +160,7 @@ function leaks(value: unknown): number[] {
 }
 
 const paramsFor: Record<string, string[]> = {
-  overview: ['', 'version=all', 'version=6'],
+  overview: ['', 'version=all', `version=${PREV}`],
   positions: ['', 'status=closed', 'status=open', 'version=all'],
   book: TRADER_BOOKS.flatMap((b) => [`book=${b}`, `book=${b}&version=all`]),
   demo: [''],
@@ -207,7 +210,7 @@ describe('trader web views', () => {
     expect(row('t80').beatBtc).toEqual({ above: 0, counted: 1 });
     expect(row('t80').pairs).toEqual({ signal: 't80', closed: 0, min: 100 });
     expect(row('control').pairs).toBeNull();
-    expect(o.directions).toEqual({ open: { long: 0, short: 11 }, closed: { long: 0, short: 11 } });
+    expect(o.directions).toEqual({ open: { long: 0, short: TRADER_BOOKS.length }, closed: { long: 0, short: TRADER_BOOKS.length } });
     expect(o.market).toEqual({ btc24hPct: -1.2, btc7dPct: -13.1, asOfMs: NOW });
   });
 
@@ -221,7 +224,7 @@ describe('trader web views', () => {
   });
 
   it('5. a version without an engine_start has no window, and every static twin stays withheld', async () => {
-    const o = (await buildView('overview', new URLSearchParams('version=3'), deps)) as OverviewData;
+    const o = (await buildView('overview', new URLSearchParams('version=2'), deps)) as OverviewData;
     expect(o.selection.window).toBeNull();
     expect(o.books.find((b) => b.book === 'pc90')!.access).toBe('entry-only');
   });
@@ -248,11 +251,11 @@ describe('trader web views', () => {
   it('9. results: a long loser counts with its own sign, rows of another version are left out of v7, manual reports net USDT, a missing P&L is not a zero', async () => {
     const base = { ruleId: 'r', leverage: 1, liquidationPrice: null, exitPlan: { timeStopAt: null, stopPrice: null }, status: 'closed', fees: 0.1, funding: 0, exitReason: 'time stop' };
     await TraderPosition.collection.insertMany([
-      { ...base, positionId: 'c-long-loser', book: 'control', engineVersion: 7, symbol: 'SOLUSDT', side: 'long', qty: 1, entryPrice: 100, entryT: V7_START + 200 * M, exitPrice: 90, exitT: V7_START + 205 * M, realisedPnl: -10.2 },
-      { ...base, positionId: 'c-no-pnl', book: 'control', engineVersion: 7, symbol: 'DOTUSDT', side: 'short', qty: 1, entryPrice: 5, entryT: V7_START + 210 * M, exitPrice: 4, exitT: V7_START + 215 * M, realisedPnl: null },
-      { ...base, positionId: 'c-v6', book: 'control', engineVersion: 6, symbol: 'BNBUSDT', side: 'short', qty: 1, entryPrice: 600, entryT: V7_START - 500 * M, exitPrice: 550, exitT: V7_START - 400 * M, realisedPnl: 50 },
-      { ...base, positionId: 'd-long-loser', book: 't80d', engineVersion: 7, symbol: 'SOLUSDT', side: 'long', qty: 1, entryPrice: 100, entryT: V7_START + 220 * M, exitPrice: 90, exitT: V7_START + 225 * M, realisedPnl: -10.2 },
-      { ...base, positionId: 'm-1', book: 'manual', engineVersion: 7, symbol: 'ADAUSDT', side: 'short', qty: 1, entryPrice: 1, entryT: V7_START + 230 * M, exitPrice: 0.9, exitT: V7_START + 235 * M, realisedPnl: 2 },
+      { ...base, positionId: 'c-long-loser', book: 'control', engineVersion: CUR, symbol: 'SOLUSDT', side: 'long', qty: 1, entryPrice: 100, entryT: V7_START + 200 * M, exitPrice: 90, exitT: V7_START + 205 * M, realisedPnl: -10.2 },
+      { ...base, positionId: 'c-no-pnl', book: 'control', engineVersion: CUR, symbol: 'DOTUSDT', side: 'short', qty: 1, entryPrice: 5, entryT: V7_START + 210 * M, exitPrice: 4, exitT: V7_START + 215 * M, realisedPnl: null },
+      { ...base, positionId: 'c-v6', book: 'control', engineVersion: PREV, symbol: 'BNBUSDT', side: 'short', qty: 1, entryPrice: 600, entryT: V7_START - 500 * M, exitPrice: 550, exitT: V7_START - 400 * M, realisedPnl: 50 },
+      { ...base, positionId: 'd-long-loser', book: 't80d', engineVersion: CUR, symbol: 'SOLUSDT', side: 'long', qty: 1, entryPrice: 100, entryT: V7_START + 220 * M, exitPrice: 90, exitT: V7_START + 225 * M, realisedPnl: -10.2 },
+      { ...base, positionId: 'm-1', book: 'manual', engineVersion: CUR, symbol: 'ADAUSDT', side: 'short', qty: 1, entryPrice: 1, entryT: V7_START + 230 * M, exitPrice: 0.9, exitT: V7_START + 235 * M, realisedPnl: 2 },
     ]);
 
     const v7 = (await buildView('overview', new URLSearchParams(), deps)) as OverviewData;
@@ -263,7 +266,7 @@ describe('trader web views', () => {
     expect(row(v7, 'manual').result).toMatchObject({ basis: 'net-usdt', value: 3 + 2, n: 2 });
     // t80d: mean of +3.0303% (short 1650 to 1600) and -10% (long 100 to 90)
     expect(row(v7, 't80d').result.value).toBeCloseTo(((1 - 1600 / 1650) * 100 + -10) / 2, 6);
-    expect(v7.directions.closed).toEqual({ long: 2, short: 13 });
+    expect(v7.directions.closed).toEqual({ long: 2, short: TRADER_BOOKS.length + 2 });
 
     const all = (await buildView('overview', new URLSearchParams('version=all'), deps)) as OverviewData;
     expect(row(all, 'control').result).toEqual({ basis: 'net-usdt', value: 3 - 10.2 + 50, n: 3, withheld: null });
@@ -298,12 +301,12 @@ describe('trader web views', () => {
   }
 
   it('11. a static twin opens at 100 closed pairs in ITS OWN version only: v6 rows, "all" summaries and audit or order detail stay withheld', async () => {
-    await seedPairs(100, 7, V7_START + 250 * M, 9.5);
-    await seedPairs(3, 6, V7_START - 9_000_000, 77.777);
+    await seedPairs(100, CUR, V7_START + 250 * M, 9.5);
+    await seedPairs(3, PREV, V7_START - 9_000_000, 77.777);
     // An exit of a v6 t80 position made by the v7 engine: its audit row says v7, its position says v6.
     await TraderAudit.collection.insertOne({
-      t: V7_START + 1000, kind: 'position_closed', caller: 'engine', engineVersion: 7, book: 't80', symbol: 'LINKUSDT',
-      detail: { positionId: 'pair-6-t80-0', price: 66.666, realisedPnl: 55.555 },
+      t: V7_START + 1000, kind: 'position_closed', caller: 'engine', engineVersion: CUR, book: 't80', symbol: 'LINKUSDT',
+      detail: { positionId: `pair-${PREV}-t80-0`, price: 66.666, realisedPnl: 55.555 },
     });
 
     const v7 = (await buildView('overview', new URLSearchParams(), deps)) as OverviewData;
@@ -314,21 +317,21 @@ describe('trader web views', () => {
 
     const closed = (await buildView('positions', new URLSearchParams('status=closed&book=t80&version=all'), deps)) as PositionsData;
     const byId = new Map(closed.closed.map((r) => [r.position.positionId, r]));
-    expect(byId.get('pair-7-t80-0')!.access).toBe('full');
-    expect('exitPrice' in byId.get('pair-7-t80-0')!.position).toBe(true);
-    expect(byId.get('pair-6-t80-0')!.access).toBe('entry-only');
-    expect('exitPrice' in byId.get('pair-6-t80-0')!.position).toBe(false);
+    expect(byId.get(`pair-${CUR}-t80-0`)!.access).toBe('full');
+    expect('exitPrice' in byId.get(`pair-${CUR}-t80-0`)!.position).toBe(true);
+    expect(byId.get(`pair-${PREV}-t80-0`)!.access).toBe('entry-only');
+    expect('exitPrice' in byId.get(`pair-${PREV}-t80-0`)!.position).toBe(false);
 
     const all = (await buildView('overview', new URLSearchParams('version=all'), deps)) as OverviewData;
     expect(all.books.find((b) => b.book === 't80')!.result).toMatchObject({ basis: 'withheld', withheld: 'pairs' });
-    const v6 = (await buildView('overview', new URLSearchParams('version=6'), deps)) as OverviewData;
+    const v6 = (await buildView('overview', new URLSearchParams(`version=${PREV}`), deps)) as OverviewData;
     expect(v6.books.find((b) => b.book === 't80')!.result).toMatchObject({ basis: 'withheld' });
 
     for (const view of ['overview', 'engine'] as const) {
       const out = JSON.stringify(await buildView(view, new URLSearchParams(view === 'engine' ? 'kind=position_closed' : ''), deps));
       expect({ view, leak: ['66.666', '55.555', '77.777'].filter((x) => out.includes(x)) }).toEqual({ view, leak: [] });
     }
-    const trail = JSON.stringify(await buildView('explain', new URLSearchParams('orderId=ord-pair-7-t80-0'), deps));
+    const trail = JSON.stringify(await buildView('explain', new URLSearchParams(`orderId=ord-pair-${CUR}-t80-0`), deps));
     expect(trail).not.toContain('"exitPrice"');
     expect(trail).not.toContain('"realisedPnl"');
 
@@ -340,7 +343,7 @@ describe('trader web views', () => {
 
   it('12. the read limit applies per book: a book with 1,000 closed rows is named, and the other books keep all their rows', async () => {
     const rows = Array.from({ length: 1000 }, (_, i) => ({
-      positionId: `bulk-${i}`, book: 't80d', engineVersion: 7, ruleId: 'r', symbol: 'ADAUSDT', side: 'short', qty: 1, entryPrice: 1, entryT: V7_START + i * 1000,
+      positionId: `bulk-${i}`, book: 't80d', engineVersion: CUR, ruleId: 'r', symbol: 'ADAUSDT', side: 'short', qty: 1, entryPrice: 1, entryT: V7_START + i * 1000,
       leverage: 1, liquidationPrice: 2, exitPlan: { timeStopAt: null, stopPrice: null }, status: 'closed', exitPrice: 0.99, exitT: V7_START + i * 1000 + 500,
       exitReason: 'protective stop', fees: 0, funding: 0, realisedPnl: 0.01,
     }));

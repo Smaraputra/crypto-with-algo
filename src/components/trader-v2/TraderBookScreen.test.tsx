@@ -211,7 +211,7 @@ describe('TraderBookScreen', () => {
             information: 0,
             liquidation: 0,
             flatten: 0,
-            other: 0,
+            other: 0, trail: 0,
           },
           dynamic: {
             time_stop: 1,
@@ -219,7 +219,7 @@ describe('TraderBookScreen', () => {
             information: 0,
             liquidation: 0,
             flatten: 0,
-            other: 0,
+            other: 0, trail: 0,
           },
         },
         dynamicExitKinds: { maker: 2, fallback: 1, forced: 0, market: 0 },

@@ -59,7 +59,7 @@ function harness() {
   const paperLong = (positionId: string): void => {
     const position: TraderPositionRecord = {
       positionId,
-      book: 't80d',
+      book: 't80x',
       engineVersion: 7,
       ruleId: 't80d-rule',
       symbol: 'BNBUSDT',

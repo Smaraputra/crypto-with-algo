@@ -56,9 +56,9 @@ export function delayedLine(minutes: number): string {
 
 const INSTANCE_ID_PATTERN = /^[A-Za-z0-9-]{8,64}$/;
 /** The legend of the six rules (PC90-DYN since engine version 4, MT90-DYN since version 5, STF-DYN since version 6), built from the rules. A channel that got an older legend gets this one too. */
-export const LEGEND_KEY = 'legend:v7';
+export const LEGEND_KEY = 'legend:v8';
 /** Keys of the legends before it. */
-export const OLDER_LEGEND_KEYS: readonly string[] = ['legend:v1', 'legend:v2', 'legend:v3', 'legend:v4', 'legend:v5', 'legend:v6'];
+export const OLDER_LEGEND_KEYS: readonly string[] = ['legend:v1', 'legend:v2', 'legend:v3', 'legend:v4', 'legend:v5', 'legend:v6', 'legend:v7'];
 export { REENTRY_REASON_SUFFIX };
 
 /** The engine closes a position a moment before it writes the exit order. A managed close waits this long after the exit for that row. */

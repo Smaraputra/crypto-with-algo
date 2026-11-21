@@ -1,6 +1,16 @@
 import { DEMO_BOOK } from '@/lib/trader/demo/types';
 import { CONTROL_RULE, type ControlRuleConfig } from '@/lib/trader/rules';
-import { MT90D_RULE, P1A_RULE, PC90D_RULE, T80D_RULE, type TailReadingKind, type TailRuleConfig } from '@/lib/trader/rules-tail';
+import {
+  MT90D_RULE,
+  P1A_RULE,
+  PC90D_RULE,
+  T80D_RULE,
+  type TailReadingKind,
+  type TailRuleConfig,
+  T80E_RULE,
+  T80T_RULE,
+  T80X_RULE,
+} from '@/lib/trader/rules-tail';
 import { FLIP_DIRECTION, STFD_RULE, type FlipRuleConfig } from '@/lib/trader/rules-flip';
 import type { TraderBook } from '@/lib/trader/types';
 import { intervalToMs } from '@/lib/intervals';
@@ -66,12 +76,17 @@ export function describeTailRule(rule: TailRuleConfig): string {
       ? `, with ${TAIL_READING_WORDS[rule.gate.reading].gate} above (Long) or below (Short) its ${days}-day median`
       : '';
   const signal = `${words.described} of the closed ${rule.interval} bar in the coin's top ${top}% of the last ${days} days and above 0 (Long), or bottom ${bottom}% and below 0 (Short)${gate}.`;
+  // Engine version 8: one entry per signal episode.
+  const episode = rule.episode !== undefined ? ' Only the first signal of an episode is taken.' : '';
   if (rule.managed) {
     const limit = (rule.managed.maxHoldBars ?? rule.holdBars) * barHours(rule.interval);
-    return `${signal} Limit entry, real stop, exits when ${words.fades} or after ${limit}h. TP is not traded.`;
+    // Engine version 8: a stop that trails the best price.
+    const t = rule.managed.trail;
+    const stop = t !== undefined ? `real stop that trails ${t.distanceUnits}u behind the best price from ${t.activateUnits}u in favour` : 'real stop';
+    return `${signal}${episode} Limit entry, ${stop}, exits when ${words.fades} or after ${limit}h. TP is not traded.`;
   }
   const hold = rule.holdBars * barHours(rule.interval);
-  return `${signal} Market entry, exit after ${hold}h. TP and SL are not traded.`;
+  return `${signal}${episode} Market entry, exit after ${hold}h. TP and SL are not traded.`;
 }
 
 /** 'SuperTrend (10, 3) of the closed 4h bar turns up with the v8 trend reading above 0 (Long), or turns down with it below 0 (Short). ...' */
@@ -210,6 +225,38 @@ export const SIGNAL_RULES: readonly SignalRule[] = [
     mirrored: STFD_RULE.book === DEMO_BOOK,
     managed: true,
     exit: directionExitOf(STFD_RULE),
+  },
+  // Engine version 8 (owner 2026-11-21: "Post both, tagged", and the combined book): the three T80
+  // books that change t80d's exits, its entries, or both.
+  {
+    book: T80T_RULE.book,
+    ruleId: T80T_RULE.ruleId,
+    tag: 'T80-TRAIL',
+    description: describeTailRule(T80T_RULE),
+    reasonFocus: 'trend',
+    mirrored: T80T_RULE.book === DEMO_BOOK,
+    managed: true,
+    exit: managedExitOf(T80T_RULE),
+  },
+  {
+    book: T80E_RULE.book,
+    ruleId: T80E_RULE.ruleId,
+    tag: 'T80-EP',
+    description: describeTailRule(T80E_RULE),
+    reasonFocus: 'trend',
+    mirrored: T80E_RULE.book === DEMO_BOOK,
+    managed: true,
+    exit: managedExitOf(T80E_RULE),
+  },
+  {
+    book: T80X_RULE.book,
+    ruleId: T80X_RULE.ruleId,
+    tag: 'T80-X',
+    description: describeTailRule(T80X_RULE),
+    reasonFocus: 'trend',
+    mirrored: T80X_RULE.book === DEMO_BOOK,
+    managed: true,
+    exit: managedExitOf(T80X_RULE),
   },
 ];
 

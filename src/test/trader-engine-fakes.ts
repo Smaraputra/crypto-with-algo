@@ -21,6 +21,7 @@ import {
   type TraderReadingRecord,
   type TraderScoreRecord,
   type TraderStatePatch,
+  TraderExitPlan,
 } from '@/lib/trader/types';
 import type { EngineConfig, EngineDeps, EngineStore } from '@/lib/trader/engine';
 import type { FundingRow } from '@/lib/trader/funding';
@@ -490,7 +491,7 @@ export class FakeEngineStore implements EngineStore {
     return true;
   }
 
-  async updateOpenPosition(positionId: string, patch: { funding?: number }): Promise<boolean> {
+  async updateOpenPosition(positionId: string, patch: { funding?: number; exitPlan?: TraderExitPlan }): Promise<boolean> {
     this.checkFailure('updateOpenPosition', { positionId, patch });
     const pos = this.positions.find((p) => p.positionId === positionId && p.status === 'open');
     if (!pos) {
@@ -498,6 +499,10 @@ export class FakeEngineStore implements EngineStore {
     }
     if (patch.funding !== undefined) {
       pos.funding = patch.funding;
+    }
+    // Engine version 8: a trailing book stores its moved stop and its trail, as the real store does.
+    if (patch.exitPlan !== undefined) {
+      pos.exitPlan = { ...patch.exitPlan };
     }
     return true;
   }

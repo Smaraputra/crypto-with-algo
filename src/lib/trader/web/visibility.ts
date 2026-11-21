@@ -21,17 +21,33 @@ import type {
 
 export type BookAccess = 'full' | 'entry-only';
 
-/** The static twin of each pair signal: its results stay withheld until the pair reaches PAIR_MIN_N closed pairs. */
-export const STATIC_TWIN_SIGNAL: Readonly<Partial<Record<TraderBook, PairSignal>>> = Object.fromEntries(
-  (Object.entries(PAIR_SIGNALS) as [PairSignal, (typeof PAIR_SIGNALS)[PairSignal]][]).map(([signal, pair]) => [pair.staticBook, signal])
-);
+/**
+ * The books whose own record the owner already sees in full: the control's account, the operator book, and
+ * every book that posts on Telegram (the dynamic books, and since engine version 8 the T80 variants t80t, t80e
+ * and t80x). Every other book, including one added later, is entry-only by default: access fails closed.
+ */
+export const FULL_ACCESS_BOOKS: ReadonlySet<TraderBook> = new Set<TraderBook>([
+  'control',
+  'manual',
+  't80d',
+  'pc90d',
+  'mt90d',
+  'stfd',
+  't80t',
+  't80e',
+  't80x',
+]);
 
 /**
- * The books whose own record the owner already sees in full (the control's account, the operator book, and
- * the dynamic books posted on Telegram). Every other book, including one added later, is entry-only by
- * default: access fails closed.
+ * The static twin of each pair signal whose static side is NOT a full-access book: its results stay withheld
+ * until the pair reaches PAIR_MIN_N closed pairs. Since engine version 8 three pairs use t80d (a full book) as
+ * their static side, and those never make t80d a withheld twin.
  */
-export const FULL_ACCESS_BOOKS: ReadonlySet<TraderBook> = new Set<TraderBook>(['control', 'manual', 't80d', 'pc90d', 'mt90d', 'stfd']);
+export const STATIC_TWIN_SIGNAL: Readonly<Partial<Record<TraderBook, PairSignal>>> = Object.fromEntries(
+  (Object.entries(PAIR_SIGNALS) as [PairSignal, (typeof PAIR_SIGNALS)[PairSignal]][])
+    .filter(([, pair]) => !FULL_ACCESS_BOOKS.has(pair.staticBook))
+    .map(([signal, pair]) => [pair.staticBook, signal])
+);
 
 /** Why a figure is not shown, for the muted text on the page. */
 export type WithheldReason = 'p1a-rule' | 'pairs';

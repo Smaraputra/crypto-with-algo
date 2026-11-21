@@ -26,6 +26,9 @@ const BOOKS = [
   'mt90d',
   'stf',
   'stfd',
+  't80t',
+  't80e',
+  't80x',
 ] as const;
 
 const STATUS_OPTIONS: SegmentedControlOption[] = [

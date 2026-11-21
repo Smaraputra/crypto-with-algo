@@ -140,13 +140,20 @@ function assertAuditKind(value: unknown): string {
   return value;
 }
 
-/** Throws unless plan is a plain object with exactly timeStopAt (null or finite) and stopPrice (null or finite and above 0). */
+/** Throws unless plan is a plain object with timeStopAt (null or finite), stopPrice (null or finite and above 0), and optional trail. */
 function assertExitPlan(plan: unknown): TraderExitPlan {
   if (plan === null || typeof plan !== 'object' || Array.isArray(plan)) {
     throw new TypeError(`exitPlan must be an object, got ${plan === null ? 'null' : typeof plan}`);
   }
   const keys = Object.keys(plan);
-  if (keys.length !== 2 || !keys.includes('timeStopAt') || !keys.includes('stopPrice')) {
+  const hasTrail = 'trail' in (plan as object);
+  const expectedLength = hasTrail ? 3 : 2;
+  if (
+    keys.length !== expectedLength ||
+    !keys.includes('timeStopAt') ||
+    !keys.includes('stopPrice') ||
+    (hasTrail && !keys.includes('trail'))
+  ) {
     throw new TypeError('exitPlan must have exactly the fields timeStopAt and stopPrice');
   }
   const { timeStopAt, stopPrice } = plan as { timeStopAt: unknown; stopPrice: unknown };
@@ -155,6 +162,29 @@ function assertExitPlan(plan: unknown): TraderExitPlan {
   }
   if (stopPrice !== null && (typeof stopPrice !== 'number' || !Number.isFinite(stopPrice) || stopPrice <= 0)) {
     throw new RangeError('exitPlan.stopPrice must be null or a finite number above 0');
+  }
+  const trail = (plan as { trail?: unknown }).trail;
+  if (trail !== undefined && trail !== null) {
+    if (
+      typeof trail !== 'object' ||
+      Array.isArray(trail) ||
+      Object.keys(trail).length !== 2 ||
+      !('unit' in trail) ||
+      !('best' in trail)
+    ) {
+      throw new RangeError('trail.unit and trail.best must be finite numbers above 0');
+    }
+    const { unit, best } = trail as { unit: unknown; best: unknown };
+    if (
+      typeof unit !== 'number' ||
+      !Number.isFinite(unit) ||
+      unit <= 0 ||
+      typeof best !== 'number' ||
+      !Number.isFinite(best) ||
+      best <= 0
+    ) {
+      throw new RangeError('trail.unit and trail.best must be finite numbers above 0');
+    }
   }
   return plan as TraderExitPlan;
 }
@@ -245,6 +275,20 @@ function mapFill(doc: TraderFillRecord): TraderFillRecord {
 }
 
 function mapPosition(doc: TraderPositionRecord): TraderPositionRecord {
+  const exitPlan: TraderExitPlan = {
+    timeStopAt: doc.exitPlan?.timeStopAt ?? null,
+    stopPrice: doc.exitPlan?.stopPrice ?? null,
+  };
+  if (
+    doc.exitPlan?.trail !== undefined &&
+    doc.exitPlan?.trail !== null &&
+    typeof doc.exitPlan.trail === 'object'
+  ) {
+    exitPlan.trail = {
+      unit: doc.exitPlan.trail.unit,
+      best: doc.exitPlan.trail.best,
+    };
+  }
   return {
     positionId: doc.positionId,
     book: doc.book,
@@ -257,10 +301,7 @@ function mapPosition(doc: TraderPositionRecord): TraderPositionRecord {
     entryT: doc.entryT,
     leverage: doc.leverage,
     liquidationPrice: doc.liquidationPrice ?? null,
-    exitPlan: {
-      timeStopAt: doc.exitPlan?.timeStopAt ?? null,
-      stopPrice: doc.exitPlan?.stopPrice ?? null,
-    },
+    exitPlan,
     status: doc.status,
     exitPrice: doc.exitPrice ?? null,
     exitT: doc.exitT ?? null,

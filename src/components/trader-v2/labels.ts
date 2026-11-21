@@ -10,6 +10,9 @@ const BOOK_TAGS: Record<string, string> = {
   mt90d: 'MT90-DYN',
   stf: 'STF',
   stfd: 'STF-DYN',
+  t80t: 'T80-TRAIL',
+  t80e: 'T80-EP',
+  t80x: 'T80-X',
 };
 
 export function bookTag(book: string): string {

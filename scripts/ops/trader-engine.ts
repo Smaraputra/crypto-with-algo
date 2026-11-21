@@ -48,7 +48,18 @@ import {
 import { readSpotScores, scorePerpBars } from '@/lib/trader/perp-score';
 import * as store from '@/lib/trader/store';
 import { ensureReadingIndexes, getReading, insertReading, listReadingWindow } from '@/lib/trader/readings-store';
-import { MT90_RULE, MT90D_RULE, P1A_RULE, PC90_RULE, PC90D_RULE, T80_RULE, T80D_RULE } from '@/lib/trader/rules-tail';
+import {
+  MT90_RULE,
+  MT90D_RULE,
+  P1A_RULE,
+  PC90_RULE,
+  PC90D_RULE,
+  T80_RULE,
+  T80D_RULE,
+  T80E_RULE,
+  T80T_RULE,
+  T80X_RULE,
+} from '@/lib/trader/rules-tail';
 import { STF_RULE, STFD_RULE } from '@/lib/trader/rules-flip';
 import { perpStopUnits } from '@/lib/trader/stop-units';
 import { ensureTraderIndexes } from '@/lib/trader/store';
@@ -318,6 +329,59 @@ export function traderEngineConfig(): EngineConfig {
           dailyLossStop: 0.05,
         },
         rule: STFD_RULE,
+      },
+      {
+        // Engine version 8 (owner override of 2026-11-21, a forward record that validates nothing):
+        // t80d with a trailing stop. Paired with t80d, which is unchanged.
+        book: 't80t',
+        startBalance: 1000,
+        margin: {
+          leverage: 1,
+          maintenanceMarginRate: 0.01,
+          liquidationFeeRate: 0.0125,
+        },
+        caps: {
+          maxGrossExposure: 1,
+          maxOrderNotional: 250,
+          maxOpenPositions: 10,
+          dailyLossStop: 0.05,
+        },
+        rule: T80T_RULE,
+      },
+      {
+        // Engine version 8: t80d with one entry per signal episode. Paired with t80d.
+        book: 't80e',
+        startBalance: 1000,
+        margin: {
+          leverage: 1,
+          maintenanceMarginRate: 0.01,
+          liquidationFeeRate: 0.0125,
+        },
+        caps: {
+          maxGrossExposure: 1,
+          maxOrderNotional: 250,
+          maxOpenPositions: 10,
+          dailyLossStop: 0.05,
+        },
+        rule: T80E_RULE,
+      },
+      {
+        // Engine version 8: t80d with both the trailing stop and one entry per episode. The book the
+        // leveraged follower follows in place of t80d.
+        book: 't80x',
+        startBalance: 1000,
+        margin: {
+          leverage: 1,
+          maintenanceMarginRate: 0.01,
+          liquidationFeeRate: 0.0125,
+        },
+        caps: {
+          maxGrossExposure: 1,
+          maxOrderNotional: 250,
+          maxOpenPositions: 10,
+          dailyLossStop: 0.05,
+        },
+        rule: T80X_RULE,
       },
       {
         book: 'manual',

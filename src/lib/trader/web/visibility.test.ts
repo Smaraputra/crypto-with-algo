@@ -4,7 +4,9 @@ import { TRADER_BOOKS, type TraderAuditRecord, type TraderBook, type TraderFillR
 import type { TraderSignalRecord } from '@/lib/trader/signals/types';
 import {
   FULL_ACCESS_BOOKS,
+  STATIC_TWIN_SIGNAL,
   accessFor,
+  isStaticTwin,
   projectAudit,
   projectExplain,
   projectFill,
@@ -201,13 +203,18 @@ describe('accessFor and withheldReason', () => {
     expect(accessFor('t80', { pc90: 500 })).toBe('entry-only');
   });
 
-  it.each(['control', 'manual', 't80d', 'pc90d', 'mt90d', 'stfd'] as const)('4. %s is full and has no withheld reason', (book) => {
+  it.each(['control', 'manual', 't80d', 'pc90d', 'mt90d', 'stfd', 't80t', 't80e', 't80x'] as const)('4. %s is full and has no withheld reason', (book) => {
     expect(accessFor(book, {})).toBe('full');
     expect(withheldReason(book)).toBeNull();
   });
 
+  it('5b. engine version 8 pairs t80t, t80e and t80x against t80d: t80d is never a withheld twin, and the static twins are exactly the four original ones', () => {
+    expect(isStaticTwin('t80d')).toBe(false);
+    expect(Object.keys(STATIC_TWIN_SIGNAL).sort()).toEqual(['mt90', 'pc90', 'stf', 't80']);
+  });
+
   it('5. access fails closed: the full books are exactly the six named ones, and a book the module does not know is entry-only', () => {
-    expect([...FULL_ACCESS_BOOKS].sort()).toEqual(['control', 'manual', 'mt90d', 'pc90d', 'stfd', 't80d']);
+    expect([...FULL_ACCESS_BOOKS].sort()).toEqual(['control', 'manual', 'mt90d', 'pc90d', 'stfd', 't80d', 't80e', 't80t', 't80x']);
     expect(TRADER_BOOKS.filter((b) => accessFor(b, {}) === 'full').sort()).toEqual([...FULL_ACCESS_BOOKS].sort());
     expect(accessFor('xyz90' as TraderBook, { t80: 1000, pc90: 1000, mt90: 1000, stf: 1000 })).toBe('entry-only');
     expect(withheldReason('xyz90' as TraderBook)).toBe('pairs');
@@ -281,7 +288,7 @@ describe('projections of an entry-only book leak no withheld value', () => {
 });
 
 describe('projections of a full book change nothing', () => {
-  it.each(['control', 'manual', 't80d', 'pc90d', 'mt90d', 'stfd'] as const)('13. %s rows pass unchanged', (book) => {
+  it.each(['control', 'manual', 't80d', 'pc90d', 'mt90d', 'stfd', 't80t', 't80e', 't80x'] as const)('13. %s rows pass unchanged', (book) => {
     expect(projectPosition(position(book), 'full')).toEqual(position(book));
     expect(projectOrder(order(book), 'full')).toEqual(order(book));
     expect(projectFill(fill(book), 'full')).toEqual(fill(book));

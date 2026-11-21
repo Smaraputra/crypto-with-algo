@@ -21,6 +21,7 @@ import { settleBrokerEvents, type FollowUp, type PendingEntry, type PendingExit 
 import type { EnterIntent } from './intents';
 import { placeLimitEntry, placeLimitExit } from './execution-limit';
 import { infoExits, stopExits, type InfoDetail } from './rules-managed';
+import { assertTrailPlan, initialTrail, trailStops, type TrailPlan, type TrailWatch } from './trail';
 import type { StopUnitsResult } from './stop-units';
 import { accrueFunding, type FundingRow, type FundingStore } from './funding';
 import { liquidationPrice, validateMarginConfig, type MarginConfig } from './margin';
@@ -29,6 +30,7 @@ import type { PerpScoreOutcome } from './perp-score';
 import { buildOperatorFlatten, dailyLossStopHit, type RiskCaps, type RiskOrder, type RiskState } from './risk';
 import {
   PROTECTIVE_STOP_REASON,
+  TRAILING_STOP_REASON,
   REENTRY_REASON_SUFFIX,
   TIME_STOP_REASON,
   controlEntries,
@@ -59,6 +61,7 @@ import type {
   TraderAccountRecord,
   TraderBook,
   TraderEngineState,
+  TraderExitPlan,
   TraderOrderRecord,
   TraderPositionRecord,
   TraderReadingRecord,
@@ -108,6 +111,8 @@ export interface EngineConfig {
 }
 
 export interface EngineStore extends ExecStore, FundingStore {
+  /** Engine version 8: a trailing book stores its moved stop and its trail on the open position. */
+  updateOpenPosition(positionId: string, patch: { funding?: number; exitPlan?: TraderExitPlan }): Promise<boolean>;
   getEngineState(): Promise<TraderEngineState>;
   patchEngineState(patch: TraderStatePatch): Promise<TraderEngineState>;
   acquireEngineLease(args: { owner: string; now: number; staleMs: number }): Promise<boolean>;
@@ -678,6 +683,28 @@ export class TraderEngine {
             }
             if (m.maxHoldBars !== undefined && !(Number.isInteger(m.maxHoldBars) && m.maxHoldBars >= 1)) {
               throw new RangeError(`book ${b.book} managed maxHoldBars must be a whole number >= 1`);
+            }
+            // Engine version 8: a trail moves the protective stop, so it needs one.
+            if (m.trail !== undefined) {
+              if (m.stopUnits === undefined) {
+                throw new RangeError(`book ${b.book} managed trail needs a protective stop`);
+              }
+              try {
+                assertTrailPlan(m.trail);
+              } catch {
+                throw new RangeError(`book ${b.book} managed trail must have activateUnits and distanceUnits above 0`);
+              }
+            }
+          }
+          // Engine version 8: one entry per signal episode, a tail rule only.
+          if (r.kind === 'tail' && r.episode !== undefined) {
+            const shift = r.episode?.rearmShift;
+            if (!(typeof shift === 'number' && Number.isFinite(shift) && shift > 0 && r.lowerQ + shift < r.upperQ - shift)) {
+              throw new RangeError(`book ${b.book} episode rearmShift must be > 0 and keep the re-arm lines apart`);
+            }
+            const maxBars = r.episode?.maxBars;
+            if (!(Number.isInteger(maxBars) && (maxBars as number) >= 1 && (maxBars as number) <= r.lookbackBars)) {
+              throw new RangeError(`book ${b.book} episode maxBars must be a whole number from 1 to lookbackBars`);
             }
           }
         }
@@ -1574,8 +1601,11 @@ export class TraderEngine {
                 let reading = currentOf(o.symbol);
                 let history: Array<{ barT: number; value: number }> = [];
                 const fromBarT = barT - rule.lookbackBars * barMs;
+                // Engine version 8: an episode rule judges each earlier bar on its own window, so it
+                // reads episode.maxBars bars more. Every other use filters the rows by its own window.
+                const historyFromBarT = rule.episode !== undefined ? fromBarT - rule.episode.maxBars * barMs : fromBarT;
                 if (historyTrusted && reading !== null) {
-                  const read = await readWindow(o.symbol, rule.reading, fromBarT, {});
+                  const read = await readWindow(o.symbol, rule.reading, historyFromBarT, {});
                   if (read.ok) {
                     history = read.rows;
                   } else {
@@ -2299,7 +2329,7 @@ export class TraderEngine {
         caps: bookConfig.caps,
         filter: this.deps.filters().get(position.symbol),
         ruleId: x.ruleId,
-        reason: isStop ? PROTECTIVE_STOP_REASON : x.reason,
+        reason: isStop ? this.stopReasonOf(bookConfig, position) : x.reason,
         now,
         sentAt: this.sendAt(position.symbol, now),
         caller: 'engine',
@@ -2553,6 +2583,110 @@ export class TraderEngine {
     return filled;
   }
 
+  /** The exit reason of a stop that fired: 'trailing stop' once the book's trail had moved it, else 'protective stop'. */
+  private stopReasonOf(bookConfig: EngineBookConfig, position: TraderPositionRecord | undefined): string {
+    const rule = bookConfig.rule;
+    const trail = rule !== null && (rule.kind === 'tail' || rule.kind === 'flip') ? rule.managed?.trail : undefined;
+    return trail !== undefined && trailIsActive(position, trail) ? TRAILING_STOP_REASON : PROTECTIVE_STOP_REASON;
+  }
+
+  /**
+   * Engine version 8, a trailing book: moves the stop of each open position that a fresh quote lets
+   * move, stores it on the position, and returns the positions as they stand afterwards. A stop is
+   * only ever tightened (trailStops). The trail state of a position is created here on the first
+   * pass after its fill, from its entry price and its entry stop. Nothing is written for a position
+   * whose stop did not move, and a failed write leaves the stored stop in force.
+   */
+  private async trailBook(args: {
+    book: TraderBook;
+    positions: TraderPositionRecord[];
+    plan: TrailPlan;
+    stopUnits: number;
+    now: number;
+  }): Promise<TraderPositionRecord[]> {
+    const { book, plan, stopUnits, now } = args;
+    const out = [...args.positions];
+    const watches: TrailWatch[] = [];
+    const unstored = new Set<string>();
+    for (const p of args.positions) {
+      const stop = p.exitPlan.stopPrice;
+      if (stop === null || !Number.isFinite(stop)) continue;
+      let trail = p.exitPlan.trail ?? null;
+      if (trail === null) {
+        try {
+          trail = initialTrail({ fillPrice: p.entryPrice, stopPrice: stop, stopUnits });
+        } catch {
+          continue;
+        }
+        unstored.add(p.positionId);
+      }
+      const x = this.pendingExitOf(p.positionId);
+      watches.push({
+        positionId: p.positionId,
+        symbol: p.symbol,
+        side: p.side,
+        entryPrice: p.entryPrice,
+        stopPrice: stop,
+        trail,
+        exitPending:
+          (x !== null && x.cancelCause !== null) ||
+          this.followUps.some((f) => f.kind !== 'entry_fallback' && f.pending.positionId === p.positionId),
+      });
+    }
+    const moves = new Map(
+      trailStops({
+        open: watches,
+        plan,
+        quote: (symbol) => this.quoteOf(symbol),
+        tickOf: (symbol) => this.deps.filters().get(symbol)?.tickSize,
+        now,
+        maxMarkAgeMs: this.config.maxMarkAgeMs,
+      }).map((m) => [m.positionId, m] as const)
+    );
+    for (const w of watches) {
+      const move = moves.get(w.positionId);
+      const stopMoved = move !== undefined && move.stopMoved;
+      if (!stopMoved && !unstored.has(w.positionId)) continue;
+      const idx = out.findIndex((p) => p.positionId === w.positionId);
+      const position = out[idx];
+      const exitPlan: TraderExitPlan = {
+        ...position.exitPlan,
+        stopPrice: move !== undefined ? move.stopPrice : w.stopPrice,
+        trail: { unit: w.trail.unit, best: move !== undefined ? move.best : w.trail.best },
+      };
+      try {
+        const stored = await this.deps.store.updateOpenPosition(position.positionId, { exitPlan });
+        if (!stored) continue;
+        const wasActive = trailIsActive(position, plan);
+        out[idx] = { ...position, exitPlan };
+        if (stopMoved && !wasActive) {
+          // Once per position: the moment its trail took over from the entry stop. A failed audit
+          // write is its own log line: the stop has moved.
+          try {
+            await this.deps.store.appendAudit({
+            t: now,
+            kind: 'stop_trail_started',
+            caller: 'engine',
+            engineVersion: this.config.engineVersion,
+            book,
+            symbol: position.symbol,
+            detail: { positionId: position.positionId, entryStop: w.stopPrice, stopPrice: exitPlan.stopPrice, best: exitPlan.trail!.best, unit: w.trail.unit },
+            });
+          } catch (err) {
+            this.log('error', { event: 'trail_audit_error', book, positionId: position.positionId, error: String(err) });
+          }
+        }
+      } catch (err) {
+        const lastLog = this.lastExitSkipLog.get(`trail:${position.positionId}`) ?? -Infinity;
+        if (now - lastLog >= 60_000) {
+          this.log('error', { event: 'trail_store_error', book, positionId: position.positionId, error: String(err) });
+          this.lastExitSkipLog.set(`trail:${position.positionId}`, now);
+        }
+      }
+    }
+    return out;
+  }
+
   /** Step 6 for one rule book: the rule's exits of the positions still open after steps 4 and 5. Returns the number closed. */
   private async exitBook(args: {
     bookConfig: EngineBookConfig;
@@ -2575,8 +2709,14 @@ export class TraderEngine {
     // one position. A position whose close is already on its way is left alone.
     const stopped = new Set<string>();
     if (managed?.stopUnits !== undefined && (rule.kind === 'tail' || rule.kind === 'flip')) {
+      // Engine version 8: a trailing book moves its stops first, so the stop check below judges
+      // each stop where it stands now.
+      const watched =
+        managed.trail !== undefined
+          ? await this.trailBook({ book, positions: stillOpen, plan: managed.trail, stopUnits: managed.stopUnits, now })
+          : stillOpen;
       const hits = stopExits({
-        open: stillOpen.map((p) => {
+        open: watched.map((p) => {
           const x = this.pendingExitOf(p.positionId);
           return {
             positionId: p.positionId,
@@ -2622,7 +2762,7 @@ export class TraderEngine {
               caps: bookConfig.caps,
               filter: this.deps.filters().get(position.symbol),
               ruleId: rule.ruleId,
-              reason: PROTECTIVE_STOP_REASON,
+              reason: this.stopReasonOf(bookConfig, watched.find((w) => w.positionId === hit.positionId)),
               now,
               sentAt: this.sendAt(position.symbol, now),
               caller: 'engine',
@@ -2887,4 +3027,15 @@ export class TraderEngine {
     }
     await Promise.all(promises);
   }
+}
+
+/** True once a position's stored best price is at least the plan's activation distance in its favour. */
+export function trailIsActive(
+  position: Pick<TraderPositionRecord, 'side' | 'entryPrice' | 'exitPlan'> | undefined,
+  plan: TrailPlan
+): boolean {
+  const trail = position?.exitPlan.trail;
+  if (position === undefined || trail === undefined || trail === null) return false;
+  const favour = position.side === 'long' ? trail.best - position.entryPrice : position.entryPrice - trail.best;
+  return favour >= plan.activateUnits * trail.unit - 1e-9 * trail.unit;
 }

@@ -30,6 +30,9 @@ const BOOK_ORDER = [
   'mt90d',
   'stf',
   'stfd',
+  't80t',
+  't80e',
+  't80x',
 ] as const;
 
 function compareRows(a: OpenPositionRow, b: OpenPositionRow): number {

@@ -355,6 +355,9 @@ const RULE_TAGS: Record<TraderBook, string> = {
   mt90d: 'MT90-DYN',
   stf: 'STF',
   stfd: 'STF-DYN',
+  t80t: 'T80-TRAIL',
+  t80e: 'T80-EP',
+  t80x: 'T80-X',
 };
 
 /** Control and manual report net USDT, the dynamic books the mean gross per trade (as posted on Telegram), the rest are withheld. */

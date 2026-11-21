@@ -3228,8 +3228,8 @@ describe('SignalNotifier', () => {
   });
 
   it('69. The legend of the six rules: a channel that already has an older legend gets the new one, pinned, and a channel whose legend is not known to be older gets none.', async () => {
-    expect(LEGEND_KEY).toBe('legend:v7');
-    expect(OLDER_LEGEND_KEYS).toEqual(['legend:v1', 'legend:v2', 'legend:v3', 'legend:v4', 'legend:v5', 'legend:v6']);
+    expect(LEGEND_KEY).toBe('legend:v8');
+    expect(OLDER_LEGEND_KEYS).toEqual(['legend:v1', 'legend:v2', 'legend:v3', 'legend:v4', 'legend:v5', 'legend:v6', 'legend:v7']);
 
     // An older legend was sent and its id is stored.
     const h = createTestHarness();
@@ -3624,15 +3624,15 @@ describe('SignalNotifier', () => {
     expect(controlPost.text).toContain('TP and SL touched in the same minute, order unknown.');
   });
 
-  it('74. A channel that has legend:v6 gets legend:v7 once, pinned. A legend:v6 still waiting in the outbox is skipped, never sent.', async () => {
-    expect(LEGEND_KEY).toBe('legend:v7');
+  it('74. A channel that has legend:v7 gets legend:v8 once, pinned. A legend:v7 still waiting in the outbox is skipped, never sent.', async () => {
+    expect(LEGEND_KEY).toBe('legend:v8');
     const h = createTestHarness();
     h.store.state.sinceT = T;
     h.store.state.legendMessageId = 66;
-    h.store.posts.set('legend:v6', postRow({ postKey: 'legend:v6', positionId: null, kind: 'legend', status: 'sent', messageId: 66, sentAt: T }));
+    h.store.posts.set('legend:v7', postRow({ postKey: 'legend:v7', positionId: null, kind: 'legend', status: 'sent', messageId: 66, sentAt: T }));
     const sender = h.deps.sender as FakeSender;
     await h.notifier.tick(T + 10_000);
-    const legend = h.store.posts.get('legend:v7')!;
+    const legend = h.store.posts.get('legend:v8')!;
     expect(legend.status).toBe('sent');
     expect(legend.text).toContain('T80-DYN:');
     expect(legend.text).toContain('PC90-DYN:');
@@ -3646,19 +3646,19 @@ describe('SignalNotifier', () => {
     await h.notifier.tick(T + 20_000);
     await h.notifier.tick(T + 30_000);
     expect(sender.sendCalls.length).toBe(1);
-    expect(h.store.posts.get('legend:v6')!.status).toBe('sent');
+    expect(h.store.posts.get('legend:v7')!.status).toBe('sent');
 
     const waiting = createTestHarness();
     waiting.store.state.sinceT = T;
     waiting.store.state.legendMessageId = null;
     waiting.store.posts.set(
-      'legend:v6',
-      postRow({ postKey: 'legend:v6', positionId: null, kind: 'legend', text: 'the v6 legend', status: 'pending' })
+      'legend:v7',
+      postRow({ postKey: 'legend:v7', positionId: null, kind: 'legend', text: 'the v7 legend', status: 'pending' })
     );
     await waiting.notifier.tick(T + 10_000);
     await waiting.notifier.tick(T + 20_000);
-    expect(waiting.store.posts.get('legend:v6')!.status).toBe('skipped_old');
-    expect((waiting.deps.sender as FakeSender).sendCalls.map((c) => c.text)).toEqual([waiting.store.posts.get('legend:v7')!.text]);
+    expect(waiting.store.posts.get('legend:v7')!.status).toBe('skipped_old');
+    expect((waiting.deps.sender as FakeSender).sendCalls.map((c) => c.text)).toEqual([waiting.store.posts.get('legend:v8')!.text]);
   });
 
   it('75. A t80d position that was entered before the notifier first ran, or that is older than the look-back, gets no row and no post. One first seen more than an hour after its entry is tracked but not posted.', async () => {

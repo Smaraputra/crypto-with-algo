@@ -3,7 +3,7 @@
  * new version with a line in ENGINE_CHANGES. A change of SCORER_CONFIG_VERSION changes what every
  * rule reads, so it is such a change too (score rows carry no scorer version of their own).
  */
-export const ENGINE_VERSION = 7;
+export const ENGINE_VERSION = 8;
 
 export interface EngineChange {
   version: number;
@@ -54,5 +54,11 @@ export const ENGINE_CHANGES: readonly EngineChange[] = [
     date: '2026-11-20',
     summary:
       'A change of the fill path, no rule, size or cap changes. Until version 6 every order carried the time its tick STARTED, and a limit order was judged to have arrived on the next tick\'s quote: the tick that decides a closed bar runs 2 to 3 seconds, so on 2026-11-19 two limit entries were rejected as arrival_gap by the engine\'s own delay (3,006 ms against a bound of 3,000). From version 7 an order is stamped and priced at the moment it is SENT (every order of every book except a liquidation, which fills at the model price): the symbol\'s quote is read again at the send and stored at the broker without judging any resting order. A limit order\'s arrival is judged on the first quote the VENUE sent for its coin at or after its arrival time, read from an in-memory tape of the feed\'s receipts of the last 30 seconds. A receipt is placed in time by the venue\'s own event time moved by the feed\'s usual lag (taken from the smallest lags of the last 15 minutes, minute by minute, and never later than the frame was received), not by the moment the frame was handled, because a frame can reach the process seconds after the venue made it (measured on the tape recorder\'s Binance feed: a median of 125 ms, up to 18 s on 2026-11-20 between 02:00 and 04:00 UTC, while the Lighter feed of the same process was on time): marketable on that quote is would_cross, more than 3 seconds after the arrival time is arrival_gap, otherwise it has arrived. That judgement never fills. A fill still needs a later quote of a tick, one price tick through the limit, so fills are sampled as before, but an order can now fill one tick earlier than under version 6 because its arrival is known sooner: rows of the dynamic books are not comparable across the two versions. A receipt can judge an order only once its frame has been handled. When no such receipt has been handled by the next tick (a quiet book, a feed that runs late, a stretch of history the tape has lost, no venue time at all), the version 6 rule decides on the tick\'s own quote, and the log names the order and the reason once (arrival_from_tick). In a spell of late frames that quote can be a book the venue made before the order arrived, exactly the weakness of version 6: such an order is marked why: behind in the log so it can be counted or set aside. The send time never runs backwards inside a tick, and a clock reading more than 15 seconds ahead of the tick is ignored. Cancels and the deadlines of fallbacks and re-entries count at the send as well. Audit rows keep the tick time.',
+  },
+  {
+    version: 8,
+    date: '2026-11-21',
+    summary:
+      'Three more paper books on the signal T80, by the owner override of 2026-11-21 as a forward record that validates nothing, each paired with t80d, which is unchanged. t80t: t80d with a trailing stop (from 2 units in favour the stop follows the best exit-side price 2 units behind, on the tick, only ever tightened, fired at market like the entry stop, exit reason "trailing stop"). t80e: t80d with one entry per signal episode (a signal is entered only when, going back through the stored readings, the first decisive bar is one inside the 60th or 40th percentile line or across 0, and not another signal bar: skip reason not_fresh). t80x: both, the book the leveraged follower follows in place of t80d. No change of any other book, size, cap or of the fill model.',
   },
 ];

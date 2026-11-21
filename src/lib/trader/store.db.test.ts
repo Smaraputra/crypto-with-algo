@@ -1819,4 +1819,106 @@ describe('trader store db integration', () => {
       expect(await getEngineState()).toEqual(before);
     });
   });
+
+  describe('task 78: trail in position exit plan', () => {
+    const basePosition: TraderPositionRecord = {
+      positionId: 'pos-trail-test',
+      book: 't80t',
+      engineVersion: 8,
+      ruleId: 't80t-trend-tail-trail-perp-4h',
+      symbol: 'BTCUSDT',
+      side: 'long',
+      qty: 1,
+      entryPrice: 50000,
+      entryT: 1000,
+      leverage: 1,
+      liquidationPrice: null,
+      exitPlan: { timeStopAt: 5000, stopPrice: 48000 },
+      status: 'open',
+      exitPrice: null,
+      exitT: null,
+      exitReason: null,
+      fees: 0.5,
+      funding: 0,
+      realisedPnl: null,
+    };
+
+    it("9. a position's exit plan carries a trail through insert, read and update, and a position without one reads as before", async () => {
+      // Insert a position with exitPlan: { timeStopAt, stopPrice, trail: { unit: 1.5, best: 100 } }
+      const posWithTrail: TraderPositionRecord = {
+        ...basePosition,
+        positionId: 'pos-trail-1',
+        exitPlan: { timeStopAt: 5000, stopPrice: 48000, trail: { unit: 1.5, best: 100 } },
+      };
+      await insertPosition(posWithTrail);
+
+      // getPosition gives exactly that exit plan
+      const fetched1 = await getPosition('pos-trail-1');
+      expect(fetched1?.exitPlan).toEqual({ timeStopAt: 5000, stopPrice: 48000, trail: { unit: 1.5, best: 100 } });
+
+      // updateOpenPosition with trail: { unit: 1.5, best: 97 } and a new stopPrice
+      const updated = await updateOpenPosition('pos-trail-1', {
+        exitPlan: { timeStopAt: 5000, stopPrice: 48500, trail: { unit: 1.5, best: 97 } },
+      });
+      expect(updated).toBe(true);
+
+      // Read back exactly
+      const fetchedUpdated = await getPosition('pos-trail-1');
+      expect(fetchedUpdated?.exitPlan).toEqual({ timeStopAt: 5000, stopPrice: 48500, trail: { unit: 1.5, best: 97 } });
+
+      // A position inserted with exitPlan: { timeStopAt, stopPrice } reads back with exactly those two keys (Object.keys has length 2)
+      const posWithoutTrail: TraderPositionRecord = {
+        ...basePosition,
+        positionId: 'pos-no-trail',
+        symbol: 'ETHUSDT',
+        exitPlan: { timeStopAt: 5000, stopPrice: 48000 },
+      };
+      await insertPosition(posWithoutTrail);
+
+      const fetchedNoTrail = await getPosition('pos-no-trail');
+      expect(fetchedNoTrail?.exitPlan).toEqual({ timeStopAt: 5000, stopPrice: 48000 });
+      expect(Object.keys(fetchedNoTrail!.exitPlan)).toEqual(['timeStopAt', 'stopPrice']);
+      expect(Object.keys(fetchedNoTrail!.exitPlan)).toHaveLength(2);
+    });
+
+    it('10. a bad trail is refused before anything is written', async () => {
+      const pos: TraderPositionRecord = {
+        ...basePosition,
+        positionId: 'pos-trail-bad',
+        exitPlan: { timeStopAt: 5000, stopPrice: 48000, trail: { unit: 1.5, best: 100 } },
+      };
+      await insertPosition(pos);
+
+      const countBefore = await mongoose.connection.db!.collection('traderpositions').countDocuments({});
+
+      const badTrails = [
+        { unit: 0, best: 100 },
+        { unit: 1.5, best: -1 },
+        { unit: Number.NaN, best: 100 },
+        { unit: 1.5, best: 100, extra: 1 },
+        'bad-trail-string',
+      ];
+
+      for (let i = 0; i < badTrails.length; i++) {
+        const bad = badTrails[i];
+        // insertPosition rejects with RangeError
+        const badInsertPos: TraderPositionRecord = {
+          ...basePosition,
+          positionId: `pos-bad-insert-${i}`,
+          exitPlan: { timeStopAt: 5000, stopPrice: 48000, trail: bad as never },
+        };
+        await expect(insertPosition(badInsertPos)).rejects.toThrow(RangeError);
+
+        // updateOpenPosition rejects with RangeError
+        await expect(
+          updateOpenPosition('pos-trail-bad', {
+            exitPlan: { timeStopAt: 5000, stopPrice: 48000, trail: bad as never },
+          })
+        ).rejects.toThrow(RangeError);
+      }
+
+      // The collection is unchanged
+      expect(await mongoose.connection.db!.collection('traderpositions').countDocuments({})).toBe(countBefore);
+    });
+  });
 });
