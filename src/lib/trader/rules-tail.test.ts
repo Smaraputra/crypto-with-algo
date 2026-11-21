@@ -997,6 +997,36 @@ describe('trader rules: tail rule', () => {
       });
     });
 
+    it('4b. reviewer: the long side has its own re-arm line: drifting between the two lines does not re-arm a long', () => {
+      const base1076 = Array.from({ length: 1076 }, (_, i) => ({ barT: barT - (1080 - i) * BAR, value: -540 + i }));
+      const run = (tail: number[]) =>
+        tailEntries({
+          config: T80E_RULE,
+          barT,
+          now: barClose + 60_000,
+          readings: [
+            {
+              symbol: 'BTCUSDT',
+              barT,
+              reading: 400,
+              history: [...base1076, ...tail.map((value, i) => ({ barT: barT - (4 - i) * BAR, value }))],
+            },
+          ],
+          open: [],
+          pendingEntrySymbols: [],
+        });
+      // A long signal, three bars between the 60th and the 80th percentile line, then a signal again.
+      const drifted = run([400, 200, 200, 200]);
+      expect(drifted.intents).toHaveLength(0);
+      expect(drifted.skips).toEqual([{ symbol: 'BTCUSDT', reason: 'not_fresh', score: 400 }]);
+      expect(drifted.detail[0].fresh).toEqual({ fresh: false, why: 'still_on', decidedAtBarT: barT - 4 * BAR });
+      // One of the three back inside the 60th percentile line: fresh.
+      const rearmed = run([400, 200, 50, 200]);
+      expect(rearmed.intents).toHaveLength(1);
+      expect(rearmed.intents[0].side).toBe('long');
+      expect(rearmed.detail[0].fresh).toEqual({ fresh: true, why: 'rearmed', decidedAtBarT: barT - 2 * BAR });
+    });
+
     it('5. not_fresh is judged after the other skips, and only for a coin that signals', () => {
       const historySignalBefore = [
         ...makeBaseHistory1079(),
