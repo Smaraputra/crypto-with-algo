@@ -12,6 +12,12 @@ export interface OrderConfig {
   claimStaleMs: number;
   /** The venue does not know this order is believed only this long after the send. */
   retryBackoffMs: number;
+  /**
+   * A claimed row is sent only while its claim is younger than this. A sender that stalled longer
+   * does not send: by then another instance may have taken the row and judged it "never placed",
+   * and that judgement waits `retryBackoffMs`, far longer than this plus one request.
+   */
+  maxSendDelayMs: number;
 }
 
 export interface OrderDeps {
@@ -128,11 +134,8 @@ async function readStopState(deps: OrderDeps, row: LiveOrderRecord): Promise<voi
   }
 
   if (found === null) {
-    const isBelieved =
-      row.venueOrderId === null &&
-      row.sentAt !== null &&
-      deps.now() - row.sentAt >= deps.config.retryBackoffMs;
-    if (isBelieved) {
+    const isBelieved = row.sentAt !== null && deps.now() - row.sentAt >= deps.config.retryBackoffMs;
+    if (isBelieved && row.venueOrderId === null) {
       await deps.store.recordLiveOrderResult({
         venue: row.venue,
         clientId: row.clientId,
@@ -143,6 +146,20 @@ async function readStopState(deps: OrderDeps, row: LiveOrderRecord): Promise<voi
           reason: 'not_placed',
         },
       });
+    } else if (isBelieved) {
+      // The venue held this stop once and knows it no more. It is gone: the row ends, so that the
+      // trade can place the next stop (or free its coin) and does not wait for ever.
+      await deps.store.recordLiveOrderResult({
+        venue: row.venue,
+        clientId: row.clientId,
+        owner: deps.owner,
+        now: deps.now(),
+        patch: {
+          status: 'cancelled',
+          reason: 'gone',
+        },
+      });
+      deps.log('live_stop_gone', { clientId: row.clientId, venueOrderId: row.venueOrderId });
     } else {
       deps.log('live_stop_missing_at_venue', { clientId: row.clientId, venueOrderId: row.venueOrderId });
     }
@@ -255,6 +272,26 @@ async function readStopState(deps: OrderDeps, row: LiveOrderRecord): Promise<voi
   deps.log('live_stop_state_unread', { algoStatus: found.algoStatus });
 }
 
+/**
+ * Gives a claimed row back as unsent: the request never left this process. The same client id is
+ * sent by a later pass, so a pause of the venue client uses up none of a trade's orders.
+ */
+async function releaseUnsent(deps: OrderDeps, row: LiveOrderRecord, why: string, code: number | null): Promise<void> {
+  const released = await deps.store.releaseLiveSend({
+    venue: row.venue,
+    clientId: row.clientId,
+    owner: deps.owner,
+    now: deps.now(),
+    venueCode: code,
+  });
+  deps.log('live_order_not_sent', { clientId: row.clientId, kind: row.kind, symbol: row.symbol, why, code, released });
+}
+
+/** True when a claim is too old to send on (see `maxSendDelayMs`). */
+function claimTooOld(deps: OrderDeps, claimed: LiveOrderRecord): boolean {
+  return claimed.sentAt === null || !(deps.now() - claimed.sentAt <= deps.config.maxSendDelayMs);
+}
+
 /** Sends a market row (kind entry, exit or flatten) that was never sent. Returns the row as it stands afterwards. */
 export async function sendMarketOrder(deps: OrderDeps, row: LiveOrderRecord): Promise<LiveOrderRecord> {
   if (row.kind !== 'entry' && row.kind !== 'exit' && row.kind !== 'flatten') {
@@ -286,6 +323,12 @@ export async function sendMarketOrder(deps: OrderDeps, row: LiveOrderRecord): Pr
     deps.log('live_order_no_quote', { symbol: row.symbol, error: String(err) });
   }
 
+  // The quote read may have stalled. An old claim is never sent on.
+  if (claimTooOld(deps, claimed)) {
+    await releaseUnsent(deps, row, 'claim_too_old', null);
+    return currentOrder(deps, row);
+  }
+
   let order: PortOrder;
   try {
     order = await deps.venue.marketOrder({
@@ -299,19 +342,7 @@ export async function sendMarketOrder(deps: OrderDeps, row: LiveOrderRecord): Pr
     const outcome = deps.venue.outcomeOf(err);
     const code = deps.venue.codeOf(err);
     if (outcome === 'not_sent') {
-      await deps.store.recordLiveOrderResult({
-        venue: row.venue,
-        clientId: row.clientId,
-        owner: deps.owner,
-        now: deps.now(),
-        patch: {
-          status: 'rejected',
-          reason: 'not_sent',
-          venueCode: code,
-          venueBid,
-          venueAsk,
-        },
-      });
+      await releaseUnsent(deps, row, 'client_refused', code);
     } else if (outcome === 'refused') {
       await deps.store.recordLiveOrderResult({
         venue: row.venue,
@@ -425,6 +456,11 @@ export async function sendStopOrder(deps: OrderDeps, row: LiveOrderRecord): Prom
     return currentOrder(deps, row);
   }
 
+  if (claimTooOld(deps, claimed)) {
+    await releaseUnsent(deps, row, 'claim_too_old', null);
+    return currentOrder(deps, row);
+  }
+
   let answer: { algoId: number; clientAlgoId: string };
   try {
     answer = await deps.venue.stopMarketOrder({
@@ -438,17 +474,7 @@ export async function sendStopOrder(deps: OrderDeps, row: LiveOrderRecord): Prom
     const outcome = deps.venue.outcomeOf(err);
     const code = deps.venue.codeOf(err);
     if (outcome === 'not_sent') {
-      await deps.store.recordLiveOrderResult({
-        venue: row.venue,
-        clientId: row.clientId,
-        owner: deps.owner,
-        now: deps.now(),
-        patch: {
-          status: 'rejected',
-          reason: 'not_sent',
-          venueCode: code,
-        },
-      });
+      await releaseUnsent(deps, row, 'client_refused', code);
     } else if (outcome === 'refused') {
       await deps.store.recordLiveOrderResult({
         venue: row.venue,

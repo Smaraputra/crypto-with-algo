@@ -181,7 +181,7 @@ describe('trade common helpers', () => {
     expect(o.venue).toBe(h.venue);
     expect(o.store).toBe(h.store);
     expect(o.owner).toBe('instance-a1');
-    expect(o.config).toEqual({ claimStaleMs: 60_000, retryBackoffMs: 30_000 });
+    expect(o.config).toEqual({ claimStaleMs: 60_000, retryBackoffMs: 30_000, maxSendDelayMs: 5_000 });
     expect(o.now()).toBe(1_000_000);
   });
 });

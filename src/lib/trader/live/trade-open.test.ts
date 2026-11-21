@@ -424,8 +424,28 @@ describe('trade-open', () => {
 
       const result = await enterTrade(h.deps, trade, snapshot);
 
-      expect(result.phase).toBe('ended');
-      expect(result.endReason).toBe('entry_not_placed');
+      // The venue client refused to send: nothing is used up. The trade stays entering and the
+      // same row is sent by the next pass while the entry is fresh.
+      expect(result.phase).toBe('entering');
+      const row = await h.store.getLiveOrder('demo', liveEntryClientId(trade.tradeId));
+      expect(row).toMatchObject({ status: 'pending', sentAt: null, attempts: 0 });
+      h.clock.set(1_002_000);
+      const next = await settleEntry(h.deps, result);
+      expect(next.phase).toBe('open');
+      expect(h.venue.callCount('marketOrder')).toBe(2);
+    }
+
+    // Not sent for longer than the entry lag: given up, ended as entry_not_placed.
+    {
+      const h = createHarness();
+      const trade = h.plannedTrade();
+      h.venue.failNext('marketOrder', new FakeVenueError('paused', 'not_sent'));
+      const result = await enterTrade(h.deps, trade, h.venue.snapshot());
+      expect(result.phase).toBe('entering');
+      h.clock.set(1_030_001);
+      const late = await settleEntry(h.deps, result);
+      expect(late).toMatchObject({ phase: 'ended', endReason: 'entry_not_placed' });
+      expect(h.venue.callCount('marketOrder')).toBe(1);
     }
   });
 
@@ -707,14 +727,16 @@ describe('trade-open', () => {
       expect(res1.phase).toBe('open');
       const stops = await h.store.listLiveOrdersOfTrade(trade.venue, trade.tradeId);
       expect(stops.length).toBe(1);
-      expect(stops[0].status).toBe('rejected');
+      // The venue client refused to send: the row is unsent again, it used up no seq.
+      expect(stops[0]).toMatchObject({ status: 'pending', sentAt: null, attempts: 0 });
 
       h.clock.set(1_002_000);
       const snap2 = h.venue.snapshot();
       const res2 = await protectTrade(h.deps, res1, snap2, false);
       expect(res2.phase).toBe('protected');
-      expect(res2.stop?.seq).toBe(1);
-      expect(res2.stop?.clientAlgoId).toBe('ls1-0f8fad5bd9cb469fa16570867728950e');
+      expect(res2.stop?.seq).toBe(0);
+      expect(res2.stop?.clientAlgoId).toBe('ls0-0f8fad5bd9cb469fa16570867728950e');
+      expect((await h.store.listLiveOrdersOfTrade(trade.venue, trade.tradeId)).length).toBe(1);
     }
 
     // Scenario 2: every send throws not_sent, naked limit reached
@@ -814,7 +836,7 @@ describe('trade-open', () => {
       });
       h.venue.seedPosition('BNBUSDT', 2.8, 100, 28);
       h.venue.liquidate('BNBUSDT', 96.9);
-      h.clock.set(1_001_000);
+      h.clock.set(1_003_000);
       const snap = h.venue.snapshot();
 
       const res = await protectTrade(h.deps, trade, snap, false);
@@ -839,7 +861,7 @@ describe('trade-open', () => {
         reduceOnly: true,
         clientOrderId: 'direct-close',
       });
-      h.clock.set(1_001_000);
+      h.clock.set(1_003_000);
       const snap = h.venue.snapshot();
 
       const res = await protectTrade(h.deps, trade, snap, false);
@@ -857,7 +879,7 @@ describe('trade-open', () => {
         entry: { qty: 2.8, avgPrice: 100, t: 1_000_000 },
       });
       h.venue.failNext('forceOrders', new FakeVenueError('timeout', 'unknown'));
-      h.clock.set(1_001_000);
+      h.clock.set(1_003_000);
       const snap = h.venue.snapshot();
 
       const res = await protectTrade(h.deps, trade, snap, false);
@@ -1231,5 +1253,67 @@ describe('trade-open', () => {
     expect(late.res).toMatchObject({ phase: 'closing', closeCause: 'no_stop_timeout' });
     expect(late.h.store.halted).toBe('stop_refused');
     expect(late.h.venue.callCount('stopMarketOrder')).toBe(0);
+  });
+
+  // ---- After the Opus review of 2026-11-21. ----
+
+  it('41. review: a flat read younger than flatSettleMs after the trade opened says nothing: no halt, no forced-order read', async () => {
+    const h = createHarness();
+    const trade = h.plannedTrade({ phase: 'open', updatedAt: 1_000_000, entry: { qty: 2.8, avgPrice: 100, t: 1_000_000 } });
+    // The venue's position read lags the fill: it still shows nothing.
+    h.clock.set(1_002_999);
+    const res = await protectTrade(h.deps, trade, h.venue.snapshot(), false);
+    expect(res).toBe(trade);
+    expect(h.store.halted).toBeNull();
+    expect(h.venue.callCount('forceOrders')).toBe(0);
+    // From flatSettleMs on, a flat coin is taken at its word.
+    h.clock.set(1_003_000);
+    const late = await protectTrade(h.deps, trade, h.venue.snapshot(), false);
+    expect(late).toMatchObject({ phase: 'closing', closeCause: 'flatten' });
+    expect(h.store.halted).toBe('position_mismatch');
+  });
+
+  it('42. review: settleEntry opens the trade on the position the venue shows only for a sent entry, on a snapshot newer than the send, and on the right side', async () => {
+    const build = () => {
+      const h = createHarness();
+      const trade = h.plannedTrade({ phase: 'entering' });
+      // Sent, no outcome, and held by another instance so that it cannot be asked about.
+      entryRow(h, trade, { status: 'unknown', sentAt: 1_000_500, attempts: 1, claimedBy: 'instance-zz', claimedAt: 1_000_500 });
+      return { h, trade };
+    };
+    // The position is there, on a snapshot taken after the send: open, with the venue's numbers.
+    const a = build();
+    a.h.venue.seedPosition('BNBUSDT', 2.8, 100.02, 28);
+    a.h.clock.set(1_001_000);
+    const opened = await settleEntry(a.h.deps, a.trade, a.h.venue.snapshot());
+    expect(opened.phase).toBe('open');
+    expect(opened.entry).toEqual({ qty: 2.8, avgPrice: 100.02, t: 1_000_500 });
+    expect(a.h.venue.callCount('marketOrder')).toBe(0);
+
+    // A snapshot that is not newer than the send says nothing.
+    const b = build();
+    b.h.venue.seedPosition('BNBUSDT', 2.8, 100.02, 28);
+    b.h.clock.set(1_000_500);
+    expect((await settleEntry(b.h.deps, b.trade, b.h.venue.snapshot())).phase).toBe('entering');
+
+    // A position on the other side is not this trade's.
+    const c = build();
+    c.h.venue.seedPosition('BNBUSDT', -2.8, 100.02, 28);
+    c.h.clock.set(1_001_000);
+    expect((await settleEntry(c.h.deps, c.trade, c.h.venue.snapshot())).phase).toBe('entering');
+
+    // No snapshot given, or no position: as before.
+    const d = build();
+    d.h.clock.set(1_001_000);
+    expect((await settleEntry(d.h.deps, d.trade)).phase).toBe('entering');
+    expect((await settleEntry(d.h.deps, d.trade, d.h.venue.snapshot())).phase).toBe('entering');
+
+    // An entry that was never sent is not opened from a position.
+    const e = createHarness();
+    const unsentTrade = e.plannedTrade({ phase: 'entering' });
+    entryRow(e, unsentTrade, { claimedBy: 'instance-zz', claimedAt: 1_000_500 });
+    e.venue.seedPosition('BNBUSDT', 2.8, 100.02, 28);
+    e.clock.set(1_001_000);
+    expect((await settleEntry(e.deps, unsentTrade, e.venue.snapshot())).phase).not.toBe('open');
   });
 });

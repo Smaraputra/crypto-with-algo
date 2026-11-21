@@ -317,36 +317,58 @@ describe('live flatten', () => {
 
   it('10. a flatten order is not repeated on a snapshot older than its outcome, and a coin gets three orders at most', async () => {
     const h = setupHarness();
-    h.venue.seedPosition('ETHUSDT', 0.05, 3000);
-    for (let i = 0; i < 10; i++) {
-      h.venue.failNext('marketOrder', new FakeVenueError('paused', 'not_sent'));
+    h.venue.seedPosition('ETHUSDT', -0.05, 3000);
+    // The VENUE refuses every order (a refusal that reached it is final and counts).
+    h.venue.marketOrder = async (args) => {
+      h.venue.calls.push(['marketOrder', args]);
+      throw new FakeVenueError('refused', 'refused', -4164);
+    };
+    const orders = () => h.venue.calls.filter(([name]) => name === 'marketOrder').length;
+    const requestId = flattenRequestId(1_000_000);
+
+    const snapshot = await h.venue.readSnapshot();
+    await flattenStep(h.deps, h.memory, h.store.state, snapshot, []);
+    await flattenStep(h.deps, h.memory, h.store.state, snapshot, []);
+    expect((await h.store.listLiveOrdersOfTrade('demo', requestId)).length).toBe(1);
+    expect(orders()).toBe(1);
+
+    for (let i = 0; i < 5; i++) {
+      h.moveClock(1000);
+      await flattenStep(h.deps, h.memory, h.store.state, await h.venue.readSnapshot(), []);
     }
-
-    const snap = await h.venue.readSnapshot();
-    await flattenStep(h.deps, h.memory, h.store.state, snap, []);
-    let rows = await h.store.listLiveOrdersOfTrade('demo', flattenRequestId(1_000_000));
-    expect(rows).toHaveLength(1);
-
-    await flattenStep(h.deps, h.memory, h.store.state, snap, []);
-    rows = await h.store.listLiveOrdersOfTrade('demo', flattenRequestId(1_000_000));
-    expect(rows).toHaveLength(1);
-
-    h.moveClock(1000);
-    const snap2 = await h.venue.readSnapshot();
-    await flattenStep(h.deps, h.memory, h.store.state, snap2, []);
-
-    h.moveClock(1000);
-    const snap3 = await h.venue.readSnapshot();
-    await flattenStep(h.deps, h.memory, h.store.state, snap3, []);
-
-    h.moveClock(1000);
-    const snap4 = await h.venue.readSnapshot();
-    await flattenStep(h.deps, h.memory, h.store.state, snap4, []);
-
-    rows = await h.store.listLiveOrdersOfTrade('demo', flattenRequestId(1_000_000));
-    expect(rows).toHaveLength(3);
+    const rows = await h.store.listLiveOrdersOfTrade('demo', requestId);
     expect(rows.map((r) => r.clientId.slice(0, 4))).toEqual(['lf00', 'lf01', 'lf02']);
-    expect(h.venue.callCount('marketOrder')).toBe(3);
+    expect(orders()).toBe(3);
+  });
+
+  it('10b. a flatten order the venue client refuses to send uses up nothing: the same row is sent again on every pass', async () => {
+    const h = setupHarness();
+    h.venue.seedPosition('ETHUSDT', -0.05, 3000);
+    const realOrder = h.venue.marketOrder.bind(h.venue);
+    let refuse = true;
+    h.venue.marketOrder = async (args) => {
+      if (refuse) {
+        h.venue.calls.push(['marketOrder', args]);
+        throw new FakeVenueError('paused', 'not_sent');
+      }
+      return realOrder(args);
+    };
+    const requestId = flattenRequestId(1_000_000);
+    for (let i = 0; i < 6; i++) {
+      h.moveClock(1000);
+      await flattenStep(h.deps, h.memory, h.store.state, await h.venue.readSnapshot(), []);
+    }
+    let rows = await h.store.listLiveOrdersOfTrade('demo', requestId);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ status: 'pending', sentAt: null, attempts: 0 });
+    expect(h.venue.calls.filter(([name]) => name === 'marketOrder').length).toBe(6);
+
+    refuse = false;
+    h.moveClock(1000);
+    await flattenStep(h.deps, h.memory, h.store.state, await h.venue.readSnapshot(), []);
+    rows = await h.store.listLiveOrdersOfTrade('demo', requestId);
+    expect(rows).toHaveLength(1);
+    expect(h.venue.positionOf('ETHUSDT')).toBe(0);
   });
 
   it('11. a coin with two position rows is skipped and logged', async () => {

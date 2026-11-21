@@ -16,7 +16,9 @@ import {
   orderDepsOf,
   ordersOfKind,
   positionQty,
+  qtyTolerance,
   haltFor,
+  MAX_ORDER_SEQ,
   type TradeDeps,
 } from './trade-common';
 import { exitSideOf, liveExitClientId, liveTradeResult } from './plan';
@@ -82,6 +84,12 @@ export async function watchTrade(
       ? stopRow
       : await resolveStopOrder(orderDepsOf(deps), stopRow);
 
+    // The stop fired: the snapshot's position was read a moment before the trigger and its order
+    // list a moment after. That is a stop-out, never a lost stop.
+    if (resolved.status === 'filled' || resolved.status === 'partial') {
+      return beginClose(deps, trade, 'stop_fired');
+    }
+
     if (isFinalOrder(resolved)) {
       const moved = await deps.store.transitionLiveTrade({
         venue: trade.venue,
@@ -113,8 +121,19 @@ export async function watchTrade(
       return beginClose(deps, trade, 'stop_fired');
     }
 
-    if (resolved !== null && !isFinalOrder(resolved) && resolved.venueStatus === 'FINISHED') {
-      return trade;
+    if (resolved !== null && !isFinalOrder(resolved)) {
+      // The row has no outcome yet. The position is called "gone without the stop" only when the
+      // venue itself, asked now, says the stop still RESTS. A stop that triggered and whose fill is
+      // not readable yet, a stop the venue does not show, and a read that fails are all waited for.
+      let algo: Awaited<ReturnType<typeof deps.venue.algoOrderByClientId>>;
+      try {
+        algo = await deps.venue.algoOrderByClientId(trade.stop.clientAlgoId);
+      } catch {
+        return trade;
+      }
+      if (algo === null || algo.algoStatus !== 'NEW') {
+        return trade;
+      }
     }
 
     let forced: Array<{ orderId: number; time: number; autoCloseType: string; executedQty: number }>;
@@ -174,7 +193,12 @@ export async function closeTrade(
     const last = exits.length > 0 ? exits[exits.length - 1] : undefined;
     if (last && !isFinalOrder(last)) {
       if (last.status === 'pending' && last.sentAt === null) {
+        // Never sent (also: given back because the venue client refused to send). It is sent again
+        // on every pass, for as long as the coin is held. That it lasts is worth a halt.
         await sendMarketOrder(orderDepsOf(deps), last);
+        if (trade.closeStartedAt !== null && deps.now() - trade.closeStartedAt >= deps.config.unresolvedHaltMs) {
+          await haltFor(deps, trade, 'exit_failed');
+        }
         return trade;
       }
       const row = await resolveMarketOrder(orderDepsOf(deps), last);
@@ -193,8 +217,15 @@ export async function closeTrade(
     }
 
     if (exits.length >= deps.config.maxExitOrders) {
+      // A halt is not a final state for a held position: the exits go on, spaced out, for as long
+      // as the trade has client ids left.
       await haltFor(deps, trade, last?.status === 'partial' ? 'exit_partial' : 'exit_failed');
-      return trade;
+      if (exits.length > MAX_ORDER_SEQ) {
+        return trade;
+      }
+      if (last && deps.now() - last.updatedAt < deps.config.retryBackoffMs) {
+        return trade;
+      }
     }
 
     const clientId = liveExitClientId(trade.tradeId, exits.length);
@@ -228,21 +259,20 @@ export async function closeTrade(
       }
     }
 
-    for (const exit of exits) {
-      if (!isFinalOrder(exit)) {
-        if (exit.status === 'pending' && exit.sentAt === null) {
-          await abandonOrder(orderDepsOf(deps), exit, 'abandoned');
+    // The exits, and the entry too: a trade can open on the position the venue shows while its
+    // entry order has no readable outcome yet, and the result needs that order's id.
+    for (const order of [...ordersOfKind(rows, 'entry'), ...exits]) {
+      if (!isFinalOrder(order)) {
+        if (order.status === 'pending' && order.sentAt === null) {
+          await abandonOrder(orderDepsOf(deps), order, 'abandoned');
         } else {
-          await resolveMarketOrder(orderDepsOf(deps), exit);
+          await resolveMarketOrder(orderDepsOf(deps), order);
         }
       }
     }
 
     const refreshedRows = await deps.store.listLiveOrdersOfTrade(trade.venue, trade.tradeId);
-    const refreshedStopsAndExits = refreshedRows.filter(
-      (r) => r.kind === 'stop' || r.kind === 'exit'
-    );
-    if (refreshedStopsAndExits.some((r) => !isFinalOrder(r))) {
+    if (refreshedRows.some((r) => !isFinalOrder(r))) {
       return trade;
     }
 
@@ -310,6 +340,8 @@ export async function readTradeResult(
 
   let fills: Array<{
     orderId: number;
+    side: string;
+    qty: number;
     realizedPnl: number;
     commission: number;
     commissionAsset: string;
@@ -336,6 +368,35 @@ export async function readTradeResult(
         knownOrderIds.push(r.triggeredOrderId);
       }
     }
+  }
+
+  // A liquidation's fills belong to this trade although no row of it knows their order. Every
+  // other fill on the coin in the window is another trade's (a re-entry made moments after this
+  // trade went flat) and is counted, never summed.
+  try {
+    const forced = await deps.venue.forceOrders({ symbol: trade.symbol, startTime: trade.entry.t - 2000 });
+    for (const f of forced) {
+      if (f.time <= trade.flatAt + 2000) {
+        knownOrderIds.push(f.orderId);
+      }
+    }
+  } catch {
+    return trade;
+  }
+
+  // The trade's own fills must net to no position. When they do not, an order of the trade is not
+  // known by its id yet (or a fill is not listed yet): a result summed now would miss a leg and
+  // could turn a loss into a win. It is read again later.
+  const ownIds = new Set(knownOrderIds);
+  let netQty = 0;
+  for (const f of fills) {
+    if (ownIds.has(f.orderId)) {
+      netQty += String(f.side).toUpperCase() === 'BUY' ? f.qty : -f.qty;
+    }
+  }
+  if (!(Math.abs(netQty) <= qtyTolerance(deps, trade.symbol))) {
+    deps.log('live_result_unbalanced', { tradeId: trade.tradeId, symbol: trade.symbol, netQty });
+    return trade;
   }
 
   let payments: Array<{ income: number; time: number }> = [];

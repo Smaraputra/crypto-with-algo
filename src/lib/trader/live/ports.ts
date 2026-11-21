@@ -147,6 +147,13 @@ export interface OrderStorePort {
   getLiveOrder(venue: LiveVenue, clientId: string): Promise<LiveOrderRecord | null>;
   /** The right to SEND a row, once. Null when the row was sent already or another pass holds it. */
   claimLiveSend(q: { venue: LiveVenue; clientId: string; owner: string; now: number; claimStaleMs: number }): Promise<LiveOrderRecord | null>;
+  /**
+   * Gives back the right to send, for a send that NEVER LEFT THIS PROCESS (the venue client refused
+   * it before any request was made). Only the owner, only a pending row it claimed and that holds
+   * no venue order id: the row is unsent again and the same client id can be sent later. False when
+   * no row matched.
+   */
+  releaseLiveSend(q: { venue: LiveVenue; clientId: string; owner: string; now: number; venueCode: number | null }): Promise<boolean>;
   /** The right to RESOLVE an open row. It never changes `sentAt` or `attempts`. */
   takeLiveOrder(q: { venue: LiveVenue; clientId: string; owner: string; now: number; claimStaleMs: number }): Promise<LiveOrderRecord | null>;
   /** Writes an outcome on an open row this owner holds. False when no row matched. */

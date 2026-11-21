@@ -669,7 +669,10 @@ export function liveTradeResult(input: {
     return null;
   }
 
-  for (const fill of input.fills) {
+  // Only the trade's own fills are judged and summed. A fill of an order the trade does not know
+  // is another trade's on the same coin (a re-entry right after this one went flat): it is counted.
+  const own = input.fills.filter((fill) => ownIds.has(fill.orderId));
+  for (const fill of own) {
     if (!Number.isFinite(fill.realizedPnl) || !Number.isFinite(fill.commission)) {
       return null;
     }
@@ -688,7 +691,7 @@ export function liveTradeResult(input: {
 
   let pnl = 0;
   let commission = 0;
-  for (const fill of input.fills) {
+  for (const fill of own) {
     pnl += fill.realizedPnl;
     commission += fill.commission;
   }
@@ -701,20 +704,14 @@ export function liveTradeResult(input: {
   }
 
   const net = pnl - commission + funding;
-  const knownSet = new Set(input.knownOrderIds);
-  let unmatchedFills = 0;
-  for (const fill of input.fills) {
-    if (!knownSet.has(fill.orderId)) {
-      unmatchedFills++;
-    }
-  }
+  const unmatchedFills = input.fills.length - own.length;
 
   return {
     pnl,
     commission,
     funding,
     net,
-    fills: input.fills.length,
+    fills: own.length,
     unmatchedFills,
     fundingMissing: input.fundingMissing,
     readAt: input.readAt,

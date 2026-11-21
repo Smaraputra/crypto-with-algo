@@ -251,6 +251,55 @@ export async function claimLiveSend(q: {
 }
 
 /**
+ * Gives back the right to send, in ONE atomic update, for a send that never left this process: the
+ * venue client refused it before any request was made (a pause, a clock it does not trust, writes
+ * switched off). It succeeds only for the OWNER of the claim, on a row that is still pending, was
+ * claimed once and holds no venue order id. It sets `sentAt = null`, `attempts = 0`,
+ * `reason = 'not_sent'` and the code, and keeps the claim. The same client id can then be sent
+ * later, so a refusal inside the process never uses up one of a trade's orders.
+ *
+ * It must NEVER be called for a request that may have reached the venue.
+ */
+export async function releaseLiveSend(q: {
+  venue: LiveVenue;
+  clientId: string;
+  owner: string;
+  now: number;
+  venueCode: number | null;
+}): Promise<boolean> {
+  assertVenue(q?.venue);
+  assertClientId(q?.clientId);
+  assertOwner(q?.owner);
+  assertFiniteNumber('now', q?.now);
+  if (q.venueCode !== null && !(typeof q.venueCode === 'number' && Number.isFinite(q.venueCode))) {
+    throw new RangeError('venueCode must be a finite number or null');
+  }
+
+  const res = await TraderLiveOrder.updateOne(
+    {
+      venue: q.venue,
+      clientId: q.clientId,
+      status: 'pending',
+      claimedBy: q.owner,
+      attempts: 1,
+      sentAt: { $ne: null },
+      venueOrderId: null,
+    },
+    {
+      $set: {
+        sentAt: null,
+        attempts: 0,
+        reason: 'not_sent',
+        venueCode: q.venueCode,
+        claimedAt: q.now,
+        updatedAt: q.now,
+      },
+    }
+  );
+  return res.matchedCount === 1;
+}
+
+/**
  * Takes over an open row to RESOLVE it (after a restart the rows of the old instance have no owner
  * that still runs). ONE atomic update that succeeds only when the status is pending, unknown or
  * working and the claim is free, this owner's, or stale. It sets `claimedBy`, `claimedAt` and

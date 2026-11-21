@@ -74,6 +74,27 @@ async function isPaperClosed(deps: FollowerDeps, trade: LiveTradeRecord): Promis
   }
 }
 
+/**
+ * Places the stop of a trade that just came to open, on a venue snapshot read NOW. It runs right
+ * after the fill and before anything else of the pass: a position waits for its stop no longer
+ * than these few calls, however many other entries the pass still has to make.
+ */
+async function protectNow(deps: FollowerDeps, memory: FollowerMemory, trade: LiveTradeRecord): Promise<void> {
+  let fresh: VenueSnapshot;
+  try {
+    fresh = await deps.venue.readSnapshot();
+  } catch (err) {
+    deps.log('live_snapshot_failed', { error: err instanceof Error ? err.message : String(err) });
+    return;
+  }
+  try {
+    await protectTrade(deps, trade, fresh, false);
+    memory.touched.set(trade.symbol, deps.now());
+  } catch (err) {
+    logStepFailed(deps, trade.tradeId, err);
+  }
+}
+
 export async function followerTick(deps: FollowerDeps, memory: FollowerMemory): Promise<TickReport> {
   const venue = deps.venue.venue;
 
@@ -119,7 +140,6 @@ export async function followerTick(deps: FollowerDeps, memory: FollowerMemory): 
 
   // 4. Step every active trade
   const sortedActive = [...active].sort((a, b) => a.createdAt - b.createdAt);
-  const needStop: LiveTradeRecord[] = [];
 
   for (const trade of sortedActive) {
     const phaseBefore = trade.phase;
@@ -141,7 +161,7 @@ export async function followerTick(deps: FollowerDeps, memory: FollowerMemory): 
             await abandonOrder(orderDepsOf(deps), entryRow, 'abandoned');
           }
         }
-        stepped = await settleEntry(deps, trade);
+        stepped = await settleEntry(deps, trade, snapshot);
       } else if (trade.phase === 'open') {
         const closed = await isPaperClosed(deps, trade);
         stepped = await protectTrade(deps, trade, snapshot, closed);
@@ -159,7 +179,7 @@ export async function followerTick(deps: FollowerDeps, memory: FollowerMemory): 
       // A trade that came to open in this pass (its entry filled, or its stop was lost) gets its
       // stop in this pass, whatever blocks new entries: a stop never adds exposure.
       if (stepped.phase === 'open' && phaseBefore !== 'open') {
-        needStop.push(stepped);
+        await protectNow(deps, memory, stepped);
       }
     } catch (err) {
       logStepFailed(deps, trade.tradeId, err);
@@ -236,6 +256,11 @@ export async function followerTick(deps: FollowerDeps, memory: FollowerMemory): 
 
         for (const candidate of candidates) {
           try {
+            // A step or an earlier entry of this pass may have halted the follower.
+            const haltedNow = (await deps.store.getLiveState(venue)).halted;
+            if (haltedNow !== false) {
+              break;
+            }
             const holder = activeNow.find((t) => t.symbol === candidate.symbol);
             if (holder && holder.phase === 'closing') {
               continue;
@@ -243,7 +268,7 @@ export async function followerTick(deps: FollowerDeps, memory: FollowerMemory): 
             // The paper engine closes one position and opens the next on the same coin within
             // milliseconds. When the holder's paper position has closed since step 4 read it, the
             // holder starts to close in the next pass: the candidate waits, it is not skipped.
-            if (holder && (holder.phase === 'open' || holder.phase === 'protected') && (await isPaperClosed(deps, holder))) {
+            if (holder && (await isPaperClosed(deps, holder))) {
               continue;
             }
 
@@ -261,7 +286,7 @@ export async function followerTick(deps: FollowerDeps, memory: FollowerMemory): 
               position: candidate,
               now: deps.now(),
               enabled: deps.enabled,
-              halted: stateNow.halted,
+              halted: haltedNow,
               config: deps.live,
               heldSymbols: held,
               entriesToday,
@@ -381,7 +406,7 @@ export async function followerTick(deps: FollowerDeps, memory: FollowerMemory): 
                 memory.touched.set(row.symbol, deps.now());
                 const entered = await enterTrade(deps, row, snapshot);
                 if (entered.phase === 'open') {
-                  needStop.push(entered);
+                  await protectNow(deps, memory, entered);
                 }
                 await deps.audit('live_entry', row.symbol, {
                   tradeId: row.tradeId,
@@ -404,29 +429,6 @@ export async function followerTick(deps: FollowerDeps, memory: FollowerMemory): 
     // the next pass looks at them again, and the stops below still go out.
     deps.log('live_entries_unreadable', { error: err instanceof Error ? err.message : String(err) });
    }
-  }
-
-  // 6. The stop in the same pass
-  if (needStop.length > 0) {
-    let fresh: VenueSnapshot | null = null;
-    try {
-      fresh = await deps.venue.readSnapshot();
-    } catch (err) {
-      deps.log('live_snapshot_failed', {
-        error: err instanceof Error ? err.message : String(err),
-      });
-    }
-
-    if (fresh !== null) {
-      for (const trade of needStop) {
-        try {
-          await protectTrade(deps, trade, fresh, false);
-          memory.touched.set(trade.symbol, deps.now());
-        } catch (err) {
-          logStepFailed(deps, trade.tradeId, err);
-        }
-      }
-    }
   }
 
   // 7. Results
@@ -484,9 +486,6 @@ export async function followerTick(deps: FollowerDeps, memory: FollowerMemory): 
 
   if (state.halted === false) {
     for (const f of counted) {
-      if (f.kind === 'stop_missing') {
-        continue;
-      }
       const firstSeen = memory.findings.get(`${f.kind}|${f.symbol}`);
       if (firstSeen !== undefined && deps.now() - firstSeen >= deps.live.settleMs) {
         let reason: LiveHaltReason | null = null;
@@ -503,6 +502,10 @@ export async function followerTick(deps: FollowerDeps, memory: FollowerMemory): 
           f.kind === 'stop_mismatch'
         ) {
           reason = 'open_order_on_venue';
+        } else if (f.kind === 'stop_missing') {
+          // A held coin whose stop the venue does not show, on two reads settleMs apart, with no
+          // step of this pass having touched it. The steps keep trying to place it. Entries stop.
+          reason = 'stop_refused';
         }
 
         if (reason !== null) {

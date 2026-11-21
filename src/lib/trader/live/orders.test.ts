@@ -82,6 +82,15 @@ class FakeStore implements OrderStorePort {
     return { ...row };
   }
 
+  async releaseLiveSend(q: { venue: LiveVenue; clientId: string; owner: string; now: number; venueCode: number | null }): Promise<boolean> {
+    const row = this.rows.get(this.key(q.venue, q.clientId));
+    if (!row || row.status !== 'pending' || row.claimedBy !== q.owner || row.attempts !== 1 || row.sentAt === null || row.venueOrderId !== null) {
+      return false;
+    }
+    Object.assign(row, { sentAt: null, attempts: 0, reason: 'not_sent', venueCode: q.venueCode, claimedAt: q.now, updatedAt: q.now });
+    return true;
+  }
+
   async takeLiveOrder(q: {
     venue: LiveVenue;
     clientId: string;
@@ -310,6 +319,7 @@ function makeContext(initialNow = 1_000_000): TestContext {
   const config: OrderConfig = {
     claimStaleMs: 60_000,
     retryBackoffMs: 30_000,
+    maxSendDelayMs: 5_000,
   };
 
   const deps: OrderDeps = {
@@ -510,7 +520,7 @@ describe('orders', () => {
     expect(ctx.venue.calls.orderByClientId).toHaveLength(0);
   });
 
-  it('7. not sent ends the row as rejected not_sent', async () => {
+  it('7. an order the venue client refused to send is given back as unsent, and the SAME row is sent by a later pass', async () => {
     const ctx = makeContext();
     const row = orderRow();
     ctx.store.rows.set(ctx.store.key(row.venue, row.clientId), { ...row });
@@ -519,8 +529,69 @@ describe('orders', () => {
     ctx.venue.marketOrderQueue.push(new FakeVenueError('cannot send', 'not_sent', null));
 
     const res = await sendMarketOrder(ctx.deps, row);
-    expect(res.status).toBe('rejected');
-    expect(res.reason).toBe('not_sent');
+    // Not final, not sent: it used up nothing.
+    expect(res).toMatchObject({ status: 'pending', sentAt: null, attempts: 0, reason: 'not_sent', venueOrderId: null });
+    expect(ctx.venue.calls.marketOrder).toHaveLength(1);
+    expect(ctx.logs.some((l) => l.event === 'live_order_not_sent' && l.data?.released === true)).toBe(true);
+
+    // The next pass sends the same client id, and this time it is claimed and sent.
+    ctx.now = 1_002_000;
+    ctx.venue.bookTickerQueue.push({ bid: 99.99, ask: 100, time: 1_002_000 });
+    ctx.venue.marketOrderQueue.push(new FakeVenueError('timeout', 'unknown', null));
+    const again = await sendMarketOrder(ctx.deps, res);
+    expect(ctx.venue.calls.marketOrder).toHaveLength(2);
+    expect(again).toMatchObject({ status: 'unknown', sentAt: 1_002_000, attempts: 1 });
+    // A send of unknown outcome is NOT given back: it may be on the venue.
+    const third = await sendMarketOrder(ctx.deps, again);
+    expect(ctx.venue.calls.marketOrder).toHaveLength(2);
+    expect(third.sentAt).toBe(1_002_000);
+  });
+
+  it('7b. a claim that grew old before the send (a stalled quote read) is not sent on', async () => {
+    const ctx = makeContext();
+    const row = orderRow();
+    ctx.store.rows.set(ctx.store.key(row.venue, row.clientId), { ...row });
+    // The quote read takes 5_001 ms.
+    const realTicker = ctx.venue.bookTicker.bind(ctx.venue);
+    ctx.venue.bookTickerQueue.push({ bid: 99.99, ask: 100, time: 1_000_000 });
+    ctx.venue.bookTicker = async (symbol: string) => {
+      const answer = await realTicker(symbol);
+      ctx.now = 1_005_001;
+      return answer;
+    };
+    const res = await sendMarketOrder(ctx.deps, row);
+    expect(ctx.venue.calls.marketOrder).toHaveLength(0);
+    expect(res).toMatchObject({ status: 'pending', sentAt: null, attempts: 0 });
+
+    // Exactly at the bound it is still sent.
+    const ok = makeContext();
+    ok.store.rows.set(ok.store.key(row.venue, row.clientId), { ...row });
+    const okTicker = ok.venue.bookTicker.bind(ok.venue);
+    ok.venue.bookTickerQueue.push({ bid: 99.99, ask: 100, time: 1_000_000 });
+    ok.venue.bookTicker = async (symbol: string) => {
+      const answer = await okTicker(symbol);
+      ok.now = 1_005_000;
+      return answer;
+    };
+    ok.venue.marketOrderQueue.push(new FakeVenueError('timeout', 'unknown', null));
+    await sendMarketOrder(ok.deps, row);
+    expect(ok.venue.calls.marketOrder).toHaveLength(1);
+
+    // A sender whose row another instance took in the meantime cannot give it back, and sends nothing.
+    const stolen = makeContext();
+    stolen.store.rows.set(stolen.store.key(row.venue, row.clientId), { ...row });
+    const stolenTicker = stolen.venue.bookTicker.bind(stolen.venue);
+    stolen.venue.bookTickerQueue.push({ bid: 99.99, ask: 100, time: 1_000_000 });
+    stolen.venue.bookTicker = async (symbol: string) => {
+      const answer = await stolenTicker(symbol);
+      stolen.now = 1_070_000;
+      const held = stolen.store.rows.get(stolen.store.key(row.venue, row.clientId))!;
+      Object.assign(held, { claimedBy: 'instance-b2', status: 'rejected', reason: 'not_placed' });
+      return answer;
+    };
+    const late = await sendMarketOrder(stolen.deps, row);
+    expect(stolen.venue.calls.marketOrder).toHaveLength(0);
+    expect(late).toMatchObject({ status: 'rejected', reason: 'not_placed', claimedBy: 'instance-b2' });
   });
 
   it('8. an unknown outcome is never sent again: the row is unknown and the venue is asked', async () => {
@@ -918,12 +989,21 @@ describe('orders', () => {
     });
     ctx.store.rows.set(ctx.store.key(row.venue, row.clientId), { ...row });
 
-    ctx.now = 9_000_000;
+    // Before the backoff a missing read changes nothing.
+    ctx.now = 1_029_999;
     ctx.venue.algoOrderByClientIdQueue.push(null);
-
-    const res = await resolveStopOrder(ctx.deps, row);
-    expect(res.status).toBe('working');
+    const early = await resolveStopOrder(ctx.deps, row);
+    expect(early.status).toBe('working');
     expect(ctx.logs.some((l) => l.event === 'live_stop_missing_at_venue')).toBe(true);
+
+    // After it, a stop the venue held once and knows no more is GONE: the row ends (never as "not
+    // placed"), so the trade places the next stop or frees its coin and does not wait for ever.
+    ctx.now = 1_030_000;
+    ctx.venue.algoOrderByClientIdQueue.push(null);
+    const res = await resolveStopOrder(ctx.deps, early);
+    expect(res).toMatchObject({ status: 'cancelled', reason: 'gone', venueOrderId: 1000000296245676 });
+    expect(res.reason).not.toBe('not_placed');
+    expect(ctx.logs.some((l) => l.event === 'live_stop_gone')).toBe(true);
   });
 
   it('18. a triggered stop is filled from the fills of the order it created', async () => {
@@ -1627,14 +1707,18 @@ describe('orders', () => {
     expect(ctx.venue.calls.algoOrderByClientId).toHaveLength(0);
     expect(ctx.logs).toHaveLength(0);
 
-    // A stop that never left (a pause, an unusable clock) ends rejected not_sent, not unknown.
+    // A stop that never left (a pause, an unusable clock) is given back as unsent, not unknown and
+    // not final, and the same row is sent by the next pass.
     const fresh = makeContext();
     fresh.store.rows.set(fresh.store.key(pendingStop.venue, pendingStop.clientId), { ...pendingStop });
     fresh.venue.stopMarketOrderQueue.push(new FakeVenueError('paused', 'not_sent', null));
     const res = await sendStopOrder(fresh.deps, pendingStop);
-    expect(res.status).toBe('rejected');
-    expect(res.reason).toBe('not_sent');
+    expect(res).toMatchObject({ status: 'pending', sentAt: null, attempts: 0, reason: 'not_sent' });
     expect(fresh.venue.calls.stopMarketOrder).toHaveLength(1);
+    fresh.venue.stopMarketOrderQueue.push({ algoId: 1000000296245999, clientAlgoId: pendingStop.clientId });
+    const sent = await sendStopOrder(fresh.deps, res);
+    expect(sent).toMatchObject({ status: 'working', venueOrderId: 1000000296245999, attempts: 1 });
+    expect(fresh.venue.calls.stopMarketOrder).toHaveLength(2);
   });
 
   it('33. the values written are ones the store accepts: an order without an update time is recorded with a null time', async () => {

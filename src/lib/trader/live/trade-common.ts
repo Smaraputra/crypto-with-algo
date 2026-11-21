@@ -22,6 +22,11 @@ import type {
 export interface TradeConfig extends OrderConfig {
   /** A paper entry older than this is not followed. */
   maxEntryLagMs: number;
+  /**
+   * A trade that just opened is not called "position gone" on a flat read younger than this: the
+   * venue's position read can lag the fill for a moment.
+   */
+  flatSettleMs: number;
   /** A held coin without a working stop for this long is closed. */
   maxNakedMs: number;
   /** An order whose outcome stays unknown this long halts the follower. */
@@ -44,6 +49,8 @@ export interface TradeConfig extends OrderConfig {
 export const TRADE_CONFIG_DEFAULTS: TradeConfig = {
   claimStaleMs: 60_000,
   retryBackoffMs: 30_000,
+  maxSendDelayMs: 5_000,
+  flatSettleMs: 3_000,
   maxEntryLagMs: 30_000,
   maxNakedMs: 15_000,
   unresolvedHaltMs: 120_000,
@@ -84,7 +91,11 @@ export function orderDepsOf(deps: TradeDeps): OrderDeps {
     store: deps.store,
     owner: deps.owner,
     now: deps.now,
-    config: { claimStaleMs: deps.config.claimStaleMs, retryBackoffMs: deps.config.retryBackoffMs },
+    config: {
+      claimStaleMs: deps.config.claimStaleMs,
+      retryBackoffMs: deps.config.retryBackoffMs,
+      maxSendDelayMs: deps.config.maxSendDelayMs,
+    },
     log: deps.log,
   };
 }

@@ -121,7 +121,8 @@ export async function enterTrade(
 /** Phase entering: what did the entry fill. */
 export async function settleEntry(
   deps: TradeDeps,
-  trade: LiveTradeRecord
+  trade: LiveTradeRecord,
+  snapshot?: VenueSnapshot
 ): Promise<LiveTradeRecord> {
   if (trade.phase !== 'entering') {
     return trade;
@@ -173,6 +174,27 @@ export async function settleEntry(
       t,
     });
     return moved ?? trade;
+  }
+
+  // 4b. The entry was sent and has no readable outcome, but the venue SHOWS the position (on a
+  // snapshot taken after the send, on a coin that was clean before it). The trade opens on what the
+  // venue holds, so that its stop is placed now and not after the order query works again. The
+  // entry row keeps being asked about when the trade closes.
+  if (!isFinalOrder(row) && row.sentAt !== null && snapshot !== undefined && snapshot.t > row.sentAt) {
+    const qty = positionQty(snapshot, trade.symbol);
+    const shown = snapshot.positions.find((p) => p.symbol === trade.symbol);
+    const rightSide = trade.side === 'long' ? qty > 0 : qty < 0;
+    if (Number.isFinite(qty) && rightSide && shown !== undefined && Number.isFinite(shown.entryPrice) && shown.entryPrice > 0) {
+      const moved = await deps.store.transitionLiveTrade({
+        venue: trade.venue,
+        tradeId: trade.tradeId,
+        from: ['entering'],
+        patch: { phase: 'open', entry: { qty: Math.abs(qty), avgPrice: shown.entryPrice, t: row.sentAt } },
+        now: deps.now(),
+      });
+      deps.log('live_entry_from_position', { tradeId: trade.tradeId, symbol: trade.symbol, qty: Math.abs(qty), avgPrice: shown.entryPrice });
+      return moved ?? trade;
+    }
   }
 
   // 5. Row is rejected or cancelled
@@ -231,6 +253,10 @@ export async function protectTrade(
 
   // 5. Coin is flat
   if (isFlat(deps, snapshot, trade.symbol)) {
+    // Right after the fill the venue's position read can lag: a flat read that young says nothing.
+    if (snapshot.t - trade.updatedAt < deps.config.flatSettleMs) {
+      return trade;
+    }
     let forced;
     try {
       forced = await deps.venue.forceOrders({

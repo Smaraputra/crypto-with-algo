@@ -17,6 +17,7 @@ import {
   insertLiveOrder,
   listLiveOrdersOfTrade,
   recordLiveOrderResult,
+  releaseLiveSend,
   takeLiveOrder,
 } from './order-store';
 import type { LiveBracket } from './plan';
@@ -321,6 +322,7 @@ export function storePort(): FollowerStorePort {
   return Object.freeze({
     getLiveOrder,
     claimLiveSend,
+    releaseLiveSend,
     takeLiveOrder,
     recordLiveOrderResult,
     insertLiveOrder,

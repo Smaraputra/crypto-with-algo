@@ -474,38 +474,74 @@ describe('trade-close', () => {
     expect(venue.snapshot().algoOrders.some((a) => a.clientAlgoId === trade.stop!.clientAlgoId)).toBe(true);
   });
 
-  it('14. closeTrade: an exit the venue never got is replaced by the next seq, and after three exits the follower halts as exit_failed', async () => {
+  it('14. closeTrade: an exit the venue client refuses to send uses up nothing: the same row is sent pass after pass, it halts when that lasts, and it closes the position once the client sends again', async () => {
     const { venue, store, deps, trade, tick } = await held();
     const snap0 = tick(1000);
     const closingTrade = await watchTrade(deps, trade, snap0, true);
 
+    const realOrder = venue.marketOrder.bind(venue);
+    let refuse = true;
     venue.marketOrder = async (args) => {
-      venue.calls.push(['marketOrder', args]);
-      throw new FakeVenueError('connection refused', 'not_sent');
+      if (refuse) {
+        venue.calls.push(['marketOrder', args]);
+        throw new FakeVenueError('paused', 'not_sent');
+      }
+      return realOrder(args);
     };
 
-    const snap1 = tick(1000);
-    await closeTrade(deps, closingTrade, snap1);
-    const snap2 = tick(1000);
-    await closeTrade(deps, closingTrade, snap2);
-    const snap3 = tick(1000);
-    await closeTrade(deps, closingTrade, snap3);
-
-    const orderRows = await store.listLiveOrdersOfTrade(trade.venue, trade.tradeId);
-    const exits = ordersOfKind(orderRows, 'exit');
-    expect(exits.length).toBe(3);
-    expect(exits[0].clientId).toBe('lx0-0f8fad5bd9cb469fa16570867728950e');
-    expect(exits[1].clientId).toBe('lx1-0f8fad5bd9cb469fa16570867728950e');
-    expect(exits[2].clientId).toBe('lx2-0f8fad5bd9cb469fa16570867728950e');
-    expect(exits.every((e) => e.status === 'rejected')).toBe(true);
-
-    const marketOrderCountBefore = venue.callCount('marketOrder');
-    const snap4 = tick(1000);
-    const afterTick4 = await closeTrade(deps, closingTrade, snap4);
-    expect(venue.callCount('marketOrder')).toBe(marketOrderCountBefore);
-    expect(store.halted).toBe('exit_failed');
+    // Ten passes, 1 s apart: ONE exit row, sent ten times, never final, no halt yet.
+    for (let i = 0; i < 10; i++) {
+      await closeTrade(deps, closingTrade, tick(1000));
+    }
+    let exits = ordersOfKind(await store.listLiveOrdersOfTrade(trade.venue, trade.tradeId), 'exit');
+    expect(exits).toHaveLength(1);
+    expect(exits[0]).toMatchObject({ clientId: 'lx0-0f8fad5bd9cb469fa16570867728950e', status: 'pending', sentAt: null, attempts: 0, reason: 'not_sent' });
+    expect(venue.callCount('marketOrder')).toBe(1 + 10);
+    expect(store.halted).toBeNull();
     expect(venue.snapshot().algoOrders.some((a) => a.clientAlgoId === trade.stop!.clientAlgoId)).toBe(true);
-    expect(afterTick4.phase).toBe('closing');
+
+    // 120 s after the close began it is worth a halt. The exit is still tried.
+    const before = venue.callCount('marketOrder');
+    await closeTrade(deps, closingTrade, tick(120_000));
+    expect(store.halted).toBe('exit_failed');
+    expect(venue.callCount('marketOrder')).toBe(before + 1);
+
+    // The client sends again: the same row goes out and the position is closed.
+    refuse = false;
+    await closeTrade(deps, closingTrade, tick(1000));
+    exits = ordersOfKind(await store.listLiveOrdersOfTrade(trade.venue, trade.tradeId), 'exit');
+    expect(exits).toHaveLength(1);
+    expect(exits[0].attempts).toBe(1);
+    expect(venue.positionOf('BNBUSDT')).toBe(0);
+  });
+
+  it('14b. closeTrade: exits the VENUE refused are counted: after three the follower halts, and it still tries again, spaced out, while the coin is held', async () => {
+    const { venue, store, deps, trade, tick } = await held();
+    const closingTrade = await watchTrade(deps, trade, tick(1000), true);
+    venue.marketOrder = async (args) => {
+      venue.calls.push(['marketOrder', args]);
+      throw new FakeVenueError('refused', 'refused', -4164);
+    };
+    for (let i = 0; i < 3; i++) {
+      await closeTrade(deps, closingTrade, tick(1000));
+    }
+    let exits = ordersOfKind(await store.listLiveOrdersOfTrade(trade.venue, trade.tradeId), 'exit');
+    expect(exits.map((e) => e.clientId)).toEqual(['lx0-0f8fad5bd9cb469fa16570867728950e', 'lx1-0f8fad5bd9cb469fa16570867728950e', 'lx2-0f8fad5bd9cb469fa16570867728950e']);
+    expect(exits.every((e) => e.status === 'rejected' && e.reason === 'venue_refused')).toBe(true);
+    expect(store.halted).toBeNull();
+
+    // The fourth pass halts and sends nothing: the last refusal is younger than the backoff.
+    const sent = venue.callCount('marketOrder');
+    await closeTrade(deps, closingTrade, tick(1000));
+    expect(store.halted).toBe('exit_failed');
+    expect(venue.callCount('marketOrder')).toBe(sent);
+    // After the backoff the next exit goes out although the follower is halted.
+    await closeTrade(deps, closingTrade, tick(30_000));
+    expect(venue.callCount('marketOrder')).toBe(sent + 1);
+    exits = ordersOfKind(await store.listLiveOrdersOfTrade(trade.venue, trade.tradeId), 'exit');
+    expect(exits).toHaveLength(4);
+    expect(exits[3].clientId).toBe('lx3-0f8fad5bd9cb469fa16570867728950e');
+    expect(venue.snapshot().algoOrders.some((a) => a.clientAlgoId === trade.stop!.clientAlgoId)).toBe(true);
   });
 
   it('15. closeTrade: a partial exit sends the rest, for the quantity the venue still shows', async () => {
@@ -844,9 +880,12 @@ describe('trade-close', () => {
     const stopRow = await store.getLiveOrder(trade.venue, trade.stop!.clientAlgoId);
     store.putOrder({ ...stopRow!, triggeredOrderId: null });
     store.putTrade({ ...closedTrade, result: null });
+    // The order the stop created is not known by its id: the trade's own fills (its entry alone)
+    // do not net to zero, so NO result is written. A result without its closing leg would read a
+    // stop-out as "did not lose".
     const resOneUnmatched = await readTradeResult(deps, { ...closedTrade, result: null });
-    expect(resOneUnmatched.result?.unmatchedFills).toBe(1);
-    expect(resOneUnmatched.result?.pnl).toBeCloseTo(resAllMatched.result!.pnl, 5);
+    expect(resOneUnmatched.result).toBeNull();
+    expect(store.trade(trade.venue, trade.tradeId).result).toBeNull();
   });
 
   it('24. each function makes no call for a trade in another phase', async () => {
@@ -1233,5 +1272,120 @@ describe('trade-close', () => {
     const c = await closedScene(HOUR, HOUR + 9_500, HOUR + 10_000);
     c.setClock(HOUR + 16_000);
     expect((await readTradeResult(c.deps, c.trade)).result).not.toBeNull();
+  });
+
+  // ---- After the Opus review of 2026-11-21. ----
+
+  it('42. review: a stop that fired between the two reads of a snapshot is a stop-out, not a lost stop and not a mismatch', async () => {
+    const h = await held();
+    h.venue.setQuote('BNBUSDT', 97.9, 97.91);
+    const snap = h.tick(1000);
+    // The position was read a moment BEFORE the trigger, the order list a moment after.
+    const mixed: VenueSnapshot = { ...snap, positions: [{ symbol: 'BNBUSDT', positionAmt: 2.8, entryPrice: 100, liquidationPrice: 0 }], algoOrders: [] };
+    const res = await watchTrade(h.deps, h.trade, mixed, false);
+    expect(res).toMatchObject({ phase: 'closing', closeCause: 'stop_fired' });
+    expect(h.store.halted).toBeNull();
+    expect(await h.store.getLiveOrder('demo', STOP_CLIENT_ALGO_ID)).toMatchObject({ status: 'filled', executedQty: 2.8 });
+    expect(h.venue.callCount('forceOrders')).toBe(0);
+  });
+
+  it('43. review: a flat coin whose stop cannot be asked about is waited for: no halt, no forced-order read, and the stop-out is seen once the query works', async () => {
+    const h = await held();
+    h.venue.setQuote('BNBUSDT', 97.9, 97.91);
+    const realQuery = h.venue.algoOrderByClientId.bind(h.venue);
+    let broken = true;
+    h.venue.algoOrderByClientId = async (id) => {
+      if (broken) throw new FakeVenueError('timeout', 'unknown');
+      return realQuery(id);
+    };
+    for (let i = 0; i < 3; i++) {
+      const res = await watchTrade(h.deps, h.trade, h.tick(1000), false);
+      expect(res).toBe(h.trade);
+    }
+    expect(h.store.halted).toBeNull();
+    expect(h.venue.callCount('forceOrders')).toBe(0);
+    expect(h.store.trade('demo', TRADE_ID).phase).toBe('protected');
+
+    broken = false;
+    const res = await watchTrade(h.deps, h.trade, h.tick(1000), false);
+    expect(res).toMatchObject({ phase: 'closing', closeCause: 'stop_fired' });
+    expect(h.store.halted).toBeNull();
+  });
+
+  it('44. review: the fill of a re-entry on the same coin, made moments after this trade went flat, is counted and never summed into its result', async () => {
+    const h = await closedScene(1_000_000, 1_001_500, 1_002_000);
+    // The next trade on the coin enters 400 ms after the flat read.
+    h.setClock(1_002_400);
+    await h.venue.marketOrder({ symbol: 'BNBUSDT', side: 'BUY', quantity: 2.8, reduceOnly: false, clientOrderId: 'le-1f8fad5bd9cb469fa16570867728950e' });
+    h.setClock(1_007_000);
+    const res = await readTradeResult(h.deps, h.trade);
+    expect(res.result).toMatchObject({ fills: 2, unmatchedFills: 1, fundingMissing: false });
+    expect(res.result!.commission).toBeCloseTo((100 * 2.8 + 99.99 * 2.8) * 0.0004, 8);
+    expect(res.result!.pnl).toBeCloseTo((99.99 - 100) * 2.8, 8);
+  });
+
+  it('45. review: a liquidation is the trade\'s own loss: its fills are summed although no order row knows them, and without the forced-order read no result is written', async () => {
+    const build = async () => {
+      const h = await scene({ start: 1_000_000 });
+      await dropStop(h);
+      h.setClock(1_001_000);
+      h.venue.liquidate('BNBUSDT', 96.9);
+      const trade: LiveTradeRecord = { ...h.trade, phase: 'closed', active: false, stop: null, closeCause: 'liquidated', closeStartedAt: 1_001_000, flatAt: 1_002_000, closeSeq: 1, updatedAt: 1_002_000 };
+      h.store.putTrade(trade);
+      h.setClock(1_007_000);
+      return { ...h, trade };
+    };
+    const a = await build();
+    const res = await readTradeResult(a.deps, a.trade);
+    expect(res.result).toMatchObject({ fills: 2, unmatchedFills: 0 });
+    expect(res.result!.pnl).toBeCloseTo((96.9 - 100) * 2.8, 8);
+    expect(res.result!.net).toBeLessThan(0);
+
+    const b = await build();
+    b.venue.failNext('forceOrders', new FakeVenueError('timeout', 'unknown'));
+    const none = await readTradeResult(b.deps, b.trade);
+    expect(none.result).toBeNull();
+    expect(b.store.trade('demo', TRADE_ID).result).toBeNull();
+  });
+
+  it('46. review: a result whose own fills do not net to zero is not written (an order of the trade is not known by its id yet)', async () => {
+    const h = await closedScene(1_000_000, 1_001_500, 1_002_000);
+    // The exit row lost its venue order id.
+    const exit = (await h.store.getLiveOrder('demo', `lx0-${HEX}`))!;
+    h.store.putOrder({ ...exit, venueOrderId: null });
+    h.setClock(1_007_000);
+    const res = await readTradeResult(h.deps, h.trade);
+    expect(res.result).toBeNull();
+    expect(h.logs.some((l) => l.event === 'live_result_unbalanced')).toBe(true);
+    expect(h.store.calls.writeLiveTradeResult ?? 0).toBe(0);
+  });
+
+  it('47. review: a trade that opened on the position the venue showed has its entry order asked about before the coin is freed', async () => {
+    const h = await held();
+    await dropStop(h);
+    await flattenElsewhere(h);
+    const trade = closing(h);
+    // The entry row still has no outcome (the trade opened from the position).
+    const entry = (await h.store.getLiveOrder('demo', ENTRY_CLIENT_ORDER_ID))!;
+    h.store.putOrder({ ...entry, status: 'unknown', venueOrderId: null, executedQty: null, avgPrice: null });
+    const first = await closeTrade(h.deps, trade, h.tick(1000));
+    expect(first.phase).toBe('closing');
+    expect(await h.store.getLiveOrder('demo', ENTRY_CLIENT_ORDER_ID)).toMatchObject({ status: 'filled', executedQty: 2.8, avgPrice: 100 });
+    const second = await closeTrade(h.deps, first, h.tick(1000));
+    expect(second.phase).toBe('closed');
+
+    // While the entry order cannot be asked about (another instance holds its row), the coin is not freed.
+    const g = await held();
+    await dropStop(g);
+    await flattenElsewhere(g);
+    const stuck = closing(g);
+    const gEntry = (await g.store.getLiveOrder('demo', ENTRY_CLIENT_ORDER_ID))!;
+    g.store.putOrder({ ...gEntry, status: 'unknown', venueOrderId: null, executedQty: null, avgPrice: null, claimedBy: 'instance-zz', claimedAt: 1_000_000 });
+    let now = stuck;
+    for (let i = 0; i < 3; i++) {
+      now = await closeTrade(g.deps, now, g.tick(1000));
+      expect(now.phase).toBe('closing');
+    }
+    expect(g.store.calls.nextLiveCloseSeq ?? 0).toBe(0);
   });
 });

@@ -520,9 +520,12 @@ export async function runLiveService(env: LiveEnv, deps: LiveServiceDeps): Promi
 
   let client: LiveClient | null;
   try {
+    // The venue client gets the RAW clock: it signs requests with it and must see a step of the
+    // system clock to measure its offset to the venue anew. The rising clock is for the pass and
+    // the venue adapter, which only compare times with each other.
     client = deps.makeClient(env.venue, {
       writesEnabled: wiring.transportOptions.writesEnabled,
-      now: clock,
+      now: deps.now,
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -692,7 +695,32 @@ export async function runLiveService(env: LiveEnv, deps: LiveServiceDeps): Promi
   } catch {
     deps.log('heartbeat-failed');
   }
-  let lastHeartbeatAt = deps.now();
+
+  // The heartbeat has a timer of its own: a pass can take longer than the lease stays fresh (every
+  // venue call has its own timeout), and the lease must not look free while this instance works.
+  // It is not written once another instance holds the lease.
+  let heartbeatBusy = false;
+  const heartbeatTimer = setInterval(async () => {
+    if (stop.requested || heartbeatBusy) return;
+    heartbeatBusy = true;
+    try {
+      const state = await deps.getState(venueName);
+      if (!heldByOther(state)) {
+        await deps.heartbeat({
+          venue: venueName,
+          instanceId,
+          now: deps.now(),
+          enabled: wiring.enabled,
+          clockOffsetMs: client!.clockOffsetMs(),
+        });
+      }
+    } catch {
+      deps.log('heartbeat-failed');
+    } finally {
+      heartbeatBusy = false;
+    }
+  }, wiring.live.heartbeatEveryMs);
+  heartbeatTimer.unref?.();
 
   const pass = deps.makePass({
     venue: env.venue,
@@ -733,6 +761,7 @@ export async function runLiveService(env: LiveEnv, deps: LiveServiceDeps): Promi
           watchdogTriggered = true;
           deps.log('tick-stuck', { ms: age });
           clearInterval(loopTimer);
+          clearInterval(heartbeatTimer);
           if (marketRefreshTimer) clearInterval(marketRefreshTimer);
           try {
             await withTimeout(deps.disconnect(), 5_000, 'disconnect');
@@ -771,6 +800,7 @@ export async function runLiveService(env: LiveEnv, deps: LiveServiceDeps): Promi
         leaseLost = true;
         deps.log('lease-lost', { by: state.instanceId });
         clearInterval(loopTimer);
+        clearInterval(heartbeatTimer);
         if (marketRefreshTimer) clearInterval(marketRefreshTimer);
         await deps.disconnect().catch(() => {});
         triggerLeaseLost!(1);
@@ -806,22 +836,7 @@ export async function runLiveService(env: LiveEnv, deps: LiveServiceDeps): Promi
         }
       }
 
-      // Heartbeat
       const now = deps.now();
-      if (now - lastHeartbeatAt >= wiring.live.heartbeatEveryMs) {
-        lastHeartbeatAt = now;
-        try {
-          await deps.heartbeat({
-            venue: env.venue!,
-            instanceId,
-            now,
-            enabled: wiring.enabled,
-            clockOffsetMs: client!.clockOffsetMs(),
-          });
-        } catch {
-          deps.log('heartbeat-failed');
-        }
-      }
 
       // Status line every 5 minutes
       if (report && now - lastStatusAt >= 5 * 60 * 1000) {
@@ -857,6 +872,7 @@ export async function runLiveService(env: LiveEnv, deps: LiveServiceDeps): Promi
   const normalStopPromise = (async () => {
     await stopRequested;
     clearInterval(loopTimer);
+    clearInterval(heartbeatTimer);
     if (marketRefreshTimer) clearInterval(marketRefreshTimer);
     if (inFlightPromise) {
       try {

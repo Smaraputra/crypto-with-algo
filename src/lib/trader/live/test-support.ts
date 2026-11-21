@@ -152,6 +152,16 @@ export class FakeTradeStore implements FollowerStorePort {
     return { ...row };
   }
 
+  async releaseLiveSend(q: { venue: LiveVenue; clientId: string; owner: string; now: number; venueCode: number | null }): Promise<boolean> {
+    this.count('releaseLiveSend');
+    const row = this.orders.get(this.key(q.venue, q.clientId));
+    if (!row || row.status !== 'pending' || row.claimedBy !== q.owner || row.attempts !== 1 || row.sentAt === null || row.venueOrderId !== null) {
+      return false;
+    }
+    Object.assign(row, { sentAt: null, attempts: 0, reason: 'not_sent', venueCode: q.venueCode, claimedAt: q.now, updatedAt: q.now });
+    return true;
+  }
+
   async takeLiveOrder(q: { venue: LiveVenue; clientId: string; owner: string; now: number; claimStaleMs: number }): Promise<LiveOrderRecord | null> {
     this.count('takeLiveOrder');
     const row = this.orders.get(this.key(q.venue, q.clientId));

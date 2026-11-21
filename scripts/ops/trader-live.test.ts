@@ -862,8 +862,13 @@ describe('scripts/ops/trader-live.test.ts', () => {
 
     expect(h.makeClientCalls.length).toBe(1);
     expect(h.makePassCalls.length).toBe(1);
-    // Client and pass share the exact same risingClock function instance
-    expect(h.makeClientCalls[0].now).toBe(h.makePassCalls[0].now);
+    // The venue client gets the RAW clock (it must see a step of the system clock to measure its
+    // offset anew). The pass gets the rising clock, which the venue adapter shares with it.
+    expect(h.makeClientCalls[0].now).toBe(h.deps.now);
+    expect(h.makePassCalls[0].now).not.toBe(h.deps.now);
+    const a = h.makePassCalls[0].now();
+    const b = h.makePassCalls[0].now();
+    expect(b).toBeGreaterThan(a);
 
     // 3 beats run 3 passes
     await vi.advanceTimersByTimeAsync(2000);
@@ -1364,5 +1369,53 @@ describe('scripts/ops/trader-live.test.ts', () => {
     expect(own.deps.countActiveTrades).toHaveBeenCalledWith('live');
     own.stop();
     await p2;
+  });
+
+  it('27. reviewer: the heartbeat has its own timer, so a pass that takes longer than the lease stays fresh does not let the lease go stale', async () => {
+    const h = buildHarness({ tickMs: 2000 });
+    // A pass that takes 45 s.
+    h.setPassImpl(
+      () =>
+        new Promise<TickReport>((resolve) => {
+          setTimeout(() => resolve({ ok: true, active: 0, planned: 0, skipped: 0, results: 0, findings: [], naked: [], flatten: null }), 45_000);
+        })
+    );
+    const p = runLiveService(h.env, h.deps);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.heartbeatCalls).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(h.passCalls).toBe(1);
+    await vi.advanceTimersByTimeAsync(40_000);
+    // Still inside the one long pass, and four more heartbeats were written, 10 s apart.
+    expect(h.passCalls).toBe(1);
+    expect(h.heartbeatCalls.length).toBe(5);
+    const times = h.heartbeatCalls.map((c) => c.now);
+    for (let i = 1; i < times.length; i++) {
+      expect(times[i] - times[i - 1]).toBeLessThanOrEqual(10_000);
+    }
+    h.stop();
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(await p).toBe(0);
+    const after = h.heartbeatCalls.length;
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(h.heartbeatCalls.length).toBe(after);
+  });
+
+  it('28. reviewer: the heartbeat timer writes nothing once another instance holds the lease', async () => {
+    let other: { instanceId: string; heartbeatAt: number } | null = null;
+    const h = buildHarness(
+      { tickMs: 10_000 },
+      {
+        getState: vi.fn().mockImplementation(async (venue: LiveVenue) => ({ ...defaultLiveState(venue), ...(other ?? {}) })),
+      }
+    );
+    const p = runLiveService(h.env, h.deps);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.heartbeatCalls).toHaveLength(1);
+    other = { instanceId: 'other-instance', heartbeatAt: Date.now() + 9_000 };
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(h.heartbeatCalls).toHaveLength(1);
+    expect(await p).toBe(1);
+    expect(h.logs.some((l) => l.event === 'lease-lost')).toBe(true);
   });
 });

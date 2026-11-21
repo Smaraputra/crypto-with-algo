@@ -1173,7 +1173,8 @@ describe('followerTick', () => {
     h.paperLong(ID(2), { symbol: 'ETHUSDT', entryPrice: 3000, exitPlan: { timeStopAt: null, stopPrice: 2940 }, entryT: h.clock.now });
     await h.tick();
     expect(h.store.halted).toBe('liquidated');
-    expect(h.store.trade('demo', ID(2))).toMatchObject({ phase: 'ended', endReason: 'halted' });
+    // No row: as in a pass that begins halted, the candidate is not looked at.
+    expect(h.store.trades.has(`demo|${ID(2)}`)).toBe(false);
     expect(entryOrders(h)).toHaveLength(1);
     expect(h.venue.positionOf('ETHUSDT')).toBe(0);
   });
@@ -1307,5 +1308,94 @@ describe('followerTick', () => {
     expect(h.store.trade('demo', id).phase).toBe('protected');
     expect(h.venue.callCount('stopMarketOrder')).toBe(1);
     expect(h.logs.some((l) => l.event === 'live_entries_unreadable')).toBe(true);
+  });
+
+  // ---- After the Opus review of 2026-11-21. ----
+
+  it('44. review: each entry gets its stop before the next entry of the pass is made', async () => {
+    const h = createHarness();
+    h.paperLong(ID(1), { entryT: h.clock.now });
+    h.paperLong(ID(2), { symbol: 'ETHUSDT', entryPrice: 3000, exitPlan: { timeStopAt: null, stopPrice: 2940 }, entryT: h.clock.now + 1 });
+    await h.tick(2);
+    const order = h.venue.calls
+      .filter(([name]) => name === 'marketOrder' || name === 'stopMarketOrder')
+      .map(([name, arg]) => `${name}:${(arg as { symbol: string }).symbol}`);
+    expect(order).toEqual(['marketOrder:BNBUSDT', 'stopMarketOrder:BNBUSDT', 'marketOrder:ETHUSDT', 'stopMarketOrder:ETHUSDT']);
+    expect(h.store.trade('demo', ID(1)).phase).toBe('protected');
+    expect(h.store.trade('demo', ID(2)).phase).toBe('protected');
+  });
+
+  it('45. review: a halt set by one entry of a pass stops the next entry of the same pass', async () => {
+    const h = createHarness();
+    h.paperLong(ID(1), { entryT: h.clock.now });
+    h.paperLong(ID(2), { symbol: 'ETHUSDT', entryPrice: 3000, exitPlan: { timeStopAt: null, stopPrice: 2940 }, entryT: h.clock.now + 1 });
+    // The first coin stays on cross margin: the entry is refused and the follower halts.
+    const realConfig = h.venue.symbolConfig.bind(h.venue);
+    h.venue.symbolConfig = async (symbol) => (symbol === 'BNBUSDT' ? { symbol, marginType: 'CROSSED', leverage: 28, maxNotionalValue: null } : realConfig(symbol));
+    await h.tick(2);
+    expect(h.store.halted).toBe('margin_mode');
+    expect(h.store.trade('demo', ID(1))).toMatchObject({ phase: 'ended', endReason: 'leverage_refused' });
+    expect(h.store.trades.has(`demo|${ID(2)}`)).toBe(false);
+    expect(h.venue.callCount('marketOrder')).toBe(0);
+    expect(h.venue.positionOf('ETHUSDT')).toBe(0);
+  });
+
+  it('46. review: a held coin whose stop the venue does not show halts after settleMs, when the step cannot settle it', async () => {
+    const h = createHarness();
+    await protectedLong(h, ID(1));
+    // The stop is gone from the venue, and the query that would tell the follower so keeps failing.
+    const stop = h.store.trade('demo', ID(1)).stop!;
+    await h.venue.cancelAlgoOrder({ symbol: 'BNBUSDT', algoId: stop.algoId! });
+    h.venue.algoOrderByClientId = async () => {
+      throw new FakeVenueError('timeout', 'unknown');
+    };
+    const first = await h.tick(1000);
+    expect(first.findings.map((f) => f.kind)).toEqual(['stop_missing']);
+    expect(first.naked).toEqual(['BNBUSDT']);
+    expect(h.store.halted).toBeNull();
+    expect(h.store.trade('demo', ID(1)).phase).toBe('protected');
+    await h.tick(4_000);
+    expect(h.store.halted).toBeNull();
+    await h.tick(1_000);
+    expect(h.store.halted).toBe('stop_refused');
+    expect(h.audits.find((a) => a.kind === 'live_halt')?.detail).toMatchObject({ kind: 'stop_missing', reason: 'stop_refused' });
+  });
+
+  it('47. review: an entry whose order cannot be asked about still gets its stop, from the position the venue shows', async () => {
+    const h = createHarness();
+    h.paperLong(ID(1), { entryT: h.clock.now });
+    // The entry reaches the venue and fills. Its answer is lost, and the order query keeps failing.
+    const realOrder = h.venue.marketOrder.bind(h.venue);
+    h.venue.marketOrder = async (args) => {
+      await realOrder(args);
+      throw new FakeVenueError('timeout', 'unknown');
+    };
+    h.venue.orderByClientId = async () => {
+      throw new FakeVenueError('timeout', 'unknown');
+    };
+    await h.tick();
+    expect(h.store.trade('demo', ID(1)).phase).toBe('entering');
+    await h.tick(1000);
+    const row = h.store.trade('demo', ID(1));
+    expect(row.phase).toBe('protected');
+    expect(row.entry).toMatchObject({ qty: 2.8, avgPrice: 100 });
+    expect(h.venue.callCount('stopMarketOrder')).toBe(1);
+    expect(entryOrders(h)).toHaveLength(1);
+    expect(h.logs.some((l) => l.event === 'live_entry_from_position')).toBe(true);
+  });
+
+  it('48. review: a re-entry waits also while its predecessor is still entering and its paper position has closed', async () => {
+    const h = createHarness();
+    const holder = h.plannedTrade({ tradeId: ID(1), phase: 'entering', paper: { entryPrice: 100, entryT: h.clock.now, qty: 1, stopPrice: 98, signalBarT: null, reason: null } });
+    h.paperLong(ID(1), { entryT: h.clock.now });
+    // Its entry row was sent and has no outcome yet (another instance holds the row).
+    const entry = newOrderRow({ trade: holder, kind: 'entry', clientId: `le-${ID(1).replace(/-/g, '')}`, side: 'buy', qty: holder.plan!.qty, triggerPrice: null, now: h.clock.now });
+    h.store.putOrder({ ...entry, status: 'unknown', sentAt: h.clock.now, attempts: 1, claimedBy: 'instance-zz', claimedAt: h.clock.now });
+    h.paper.close(ID(1), h.clock.now + 100, 100);
+    h.clock.advance(500);
+    h.paperLong(ID(2), { entryT: h.clock.now });
+    await h.tick();
+    expect(h.store.trade('demo', ID(1)).phase).toBe('entering');
+    expect(h.store.trades.has(`demo|${ID(2)}`)).toBe(false);
   });
 });
