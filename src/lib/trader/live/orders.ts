@@ -1,0 +1,576 @@
+import type { LiveOrderRecord, LiveOrderStatus } from './types';
+import type { OrderStorePort, OrderVenuePort, PortAlgoOrder, PortOrder, PortOrderPatch, PortTrade } from './ports';
+import { classifyVenueOrder } from '../demo/plan';
+
+/** The venue code for a stop whose trigger price is already passed. */
+export const STOP_THROUGH_CODE = -2021;
+/** The venue code for a cancel of an order that is gone. */
+export const ORDER_GONE_CODE = -2011;
+
+export interface OrderConfig {
+  /** A claim older than this may be taken by another pass. */
+  claimStaleMs: number;
+  /** The venue does not know this order is believed only this long after the send. */
+  retryBackoffMs: number;
+}
+
+export interface OrderDeps {
+  venue: OrderVenuePort;
+  store: OrderStorePort;
+  /** The instance id of this follower. */
+  owner: string;
+  now: () => number;
+  config: OrderConfig;
+  log: (event: string, data?: Record<string, unknown>) => void;
+}
+
+function isFinal(status: LiveOrderStatus): boolean {
+  return status === 'filled' || status === 'partial' || status === 'rejected' || status === 'cancelled';
+}
+
+async function currentOrder(deps: OrderDeps, row: LiveOrderRecord): Promise<LiveOrderRecord> {
+  const found = await deps.store.getLiveOrder(row.venue, row.clientId);
+  return found ?? row;
+}
+
+async function settleMarketOrder(
+  deps: OrderDeps,
+  row: LiveOrderRecord,
+  order: PortOrder,
+  extraPatch: PortOrderPatch,
+  allowPriceQuery: boolean
+): Promise<void> {
+  const c = classifyVenueOrder({ status: order.status, executedQty: order.executedQty });
+
+  if (c.status === 'filled' || c.status === 'partial') {
+    let avgPrice: number | null = null;
+    if (order.avgPrice > 0) {
+      avgPrice = order.avgPrice;
+    } else if (allowPriceQuery) {
+      try {
+        const queryOrder = await deps.venue.orderByClientId(row.symbol, row.clientId);
+        if (queryOrder && queryOrder.orderId === order.orderId && queryOrder.avgPrice > 0) {
+          avgPrice = queryOrder.avgPrice;
+        }
+      } catch {
+        // Query threw, so price remains null
+      }
+    }
+
+    if (avgPrice !== null && avgPrice > 0) {
+      await deps.store.recordLiveOrderResult({
+        venue: row.venue,
+        clientId: row.clientId,
+        owner: deps.owner,
+        now: deps.now(),
+        patch: {
+          ...extraPatch,
+          status: c.status,
+          executedQty: order.executedQty,
+          avgPrice,
+          venueOrderId: order.orderId,
+          venueStatus: order.status,
+          venueT: order.updateTime,
+        },
+      });
+    } else {
+      await deps.store.recordLiveOrderResult({
+        venue: row.venue,
+        clientId: row.clientId,
+        owner: deps.owner,
+        now: deps.now(),
+        patch: {
+          ...extraPatch,
+          status: 'unknown',
+          venueOrderId: order.orderId,
+          venueStatus: order.status,
+        },
+      });
+    }
+  } else if (c.status === 'rejected') {
+    await deps.store.recordLiveOrderResult({
+      venue: row.venue,
+      clientId: row.clientId,
+      owner: deps.owner,
+      now: deps.now(),
+      patch: {
+        ...extraPatch,
+        status: 'rejected',
+        reason: 'no_fill',
+        venueOrderId: order.orderId,
+        venueStatus: order.status,
+      },
+    });
+  } else {
+    await deps.store.recordLiveOrderResult({
+      venue: row.venue,
+      clientId: row.clientId,
+      owner: deps.owner,
+      now: deps.now(),
+      patch: {
+        ...extraPatch,
+        status: 'unknown',
+        venueOrderId: order.orderId,
+        venueStatus: order.status,
+      },
+    });
+  }
+}
+
+async function readStopState(deps: OrderDeps, row: LiveOrderRecord): Promise<void> {
+  let found: PortAlgoOrder | null = null;
+  try {
+    found = await deps.venue.algoOrderByClientId(row.clientId);
+  } catch (err) {
+    deps.log('live_stop_query_failed', { clientId: row.clientId, error: String(err) });
+    return;
+  }
+
+  if (found === null) {
+    const isBelieved =
+      row.venueOrderId === null &&
+      row.sentAt !== null &&
+      deps.now() - row.sentAt >= deps.config.retryBackoffMs;
+    if (isBelieved) {
+      await deps.store.recordLiveOrderResult({
+        venue: row.venue,
+        clientId: row.clientId,
+        owner: deps.owner,
+        now: deps.now(),
+        patch: {
+          status: 'rejected',
+          reason: 'not_placed',
+        },
+      });
+    } else {
+      deps.log('live_stop_missing_at_venue', { clientId: row.clientId, venueOrderId: row.venueOrderId });
+    }
+    return;
+  }
+
+  if (found.algoStatus === 'NEW') {
+    if (row.status !== 'working') {
+      await deps.store.recordLiveOrderResult({
+        venue: row.venue,
+        clientId: row.clientId,
+        owner: deps.owner,
+        now: deps.now(),
+        patch: {
+          status: 'working',
+          venueOrderId: found.algoId,
+          venueStatus: 'NEW',
+        },
+      });
+    }
+    return;
+  }
+
+  if (found.algoStatus === 'FINISHED') {
+    // It triggered. Its fill is read from the fills of the order it created.
+    let fills: PortTrade[] = [];
+    let fillsRead = false;
+    if (found.actualOrderId !== null) {
+      try {
+        fills = await deps.venue.userTrades({ symbol: row.symbol, orderId: found.actualOrderId });
+        fillsRead = Array.isArray(fills);
+      } catch {
+        fillsRead = false;
+      }
+    }
+    const sumQty = fillsRead ? fills.reduce((acc, f) => acc + f.qty, 0) : 0;
+    if (fillsRead && sumQty > 0) {
+      const sumNotional = fills.reduce((acc, f) => acc + f.price * f.qty, 0);
+      await deps.store.recordLiveOrderResult({
+        venue: row.venue,
+        clientId: row.clientId,
+        owner: deps.owner,
+        now: deps.now(),
+        patch: {
+          status: 'filled',
+          executedQty: sumQty,
+          avgPrice: sumNotional / sumQty,
+          venueOrderId: found.algoId,
+          triggeredOrderId: found.actualOrderId,
+          venueStatus: 'FINISHED',
+          venueT: Math.max(...fills.map((f) => f.time)),
+        },
+      });
+      return;
+    }
+
+    // Triggered and no fill is readable. The first time, the row only notes when that was seen
+    // (in venueT, with the status unchanged). A stop can trigger without filling anything, for
+    // example on a coin that is flat already, and such a row must not stay open for ever: once the
+    // backoff has passed since it was first seen finished, and a read of its fills succeeded and
+    // was empty, it ends as cancelled with the reason triggered_no_fill.
+    if (row.venueStatus !== 'FINISHED' || row.venueT === null) {
+      await deps.store.recordLiveOrderResult({
+        venue: row.venue,
+        clientId: row.clientId,
+        owner: deps.owner,
+        now: deps.now(),
+        patch: {
+          venueOrderId: found.algoId,
+          triggeredOrderId: found.actualOrderId,
+          venueStatus: 'FINISHED',
+          venueT: deps.now(),
+        },
+      });
+      return;
+    }
+    if (fillsRead && deps.now() - row.venueT >= deps.config.retryBackoffMs) {
+      await deps.store.recordLiveOrderResult({
+        venue: row.venue,
+        clientId: row.clientId,
+        owner: deps.owner,
+        now: deps.now(),
+        patch: {
+          status: 'cancelled',
+          reason: 'triggered_no_fill',
+          venueOrderId: found.algoId,
+          triggeredOrderId: found.actualOrderId,
+          venueStatus: 'FINISHED',
+        },
+      });
+    }
+    return;
+  }
+
+  if (found.algoStatus === 'CANCELED' || found.algoStatus === 'EXPIRED' || found.algoStatus === 'REJECTED') {
+    await deps.store.recordLiveOrderResult({
+      venue: row.venue,
+      clientId: row.clientId,
+      owner: deps.owner,
+      now: deps.now(),
+      patch: {
+        status: 'cancelled',
+        venueOrderId: found.algoId,
+        venueStatus: found.algoStatus,
+      },
+    });
+    return;
+  }
+
+  deps.log('live_stop_state_unread', { algoStatus: found.algoStatus });
+}
+
+/** Sends a market row (kind entry, exit or flatten) that was never sent. Returns the row as it stands afterwards. */
+export async function sendMarketOrder(deps: OrderDeps, row: LiveOrderRecord): Promise<LiveOrderRecord> {
+  if (row.kind !== 'entry' && row.kind !== 'exit' && row.kind !== 'flatten') {
+    throw new RangeError(`sendMarketOrder does not support order kind "${row.kind}"`);
+  }
+
+  if (row.status !== 'pending' || row.sentAt !== null) {
+    return row;
+  }
+
+  const claimed = await deps.store.claimLiveSend({
+    venue: row.venue,
+    clientId: row.clientId,
+    owner: deps.owner,
+    now: deps.now(),
+    claimStaleMs: deps.config.claimStaleMs,
+  });
+  if (!claimed) {
+    return currentOrder(deps, row);
+  }
+
+  let venueBid: number | null = null;
+  let venueAsk: number | null = null;
+  try {
+    const ticker = await deps.venue.bookTicker(row.symbol);
+    venueBid = ticker.bid;
+    venueAsk = ticker.ask;
+  } catch (err) {
+    deps.log('live_order_no_quote', { symbol: row.symbol, error: String(err) });
+  }
+
+  let order: PortOrder;
+  try {
+    order = await deps.venue.marketOrder({
+      symbol: row.symbol,
+      side: row.side === 'buy' ? 'BUY' : 'SELL',
+      quantity: row.qty,
+      reduceOnly: row.reduceOnly,
+      clientOrderId: row.clientId,
+    });
+  } catch (err) {
+    const outcome = deps.venue.outcomeOf(err);
+    const code = deps.venue.codeOf(err);
+    if (outcome === 'not_sent') {
+      await deps.store.recordLiveOrderResult({
+        venue: row.venue,
+        clientId: row.clientId,
+        owner: deps.owner,
+        now: deps.now(),
+        patch: {
+          status: 'rejected',
+          reason: 'not_sent',
+          venueCode: code,
+          venueBid,
+          venueAsk,
+        },
+      });
+    } else if (outcome === 'refused') {
+      await deps.store.recordLiveOrderResult({
+        venue: row.venue,
+        clientId: row.clientId,
+        owner: deps.owner,
+        now: deps.now(),
+        patch: {
+          status: 'rejected',
+          reason: 'venue_refused',
+          venueCode: code,
+          venueBid,
+          venueAsk,
+        },
+      });
+    } else {
+      await deps.store.recordLiveOrderResult({
+        venue: row.venue,
+        clientId: row.clientId,
+        owner: deps.owner,
+        now: deps.now(),
+        patch: {
+          status: 'unknown',
+          venueCode: code,
+          venueBid,
+          venueAsk,
+        },
+      });
+    }
+    return currentOrder(deps, row);
+  }
+
+  await settleMarketOrder(deps, row, order, { venueBid, venueAsk }, true);
+  return currentOrder(deps, row);
+}
+
+/** Learns what became of a market row that was sent and is not final. Returns the row as it stands afterwards. */
+export async function resolveMarketOrder(deps: OrderDeps, row: LiveOrderRecord): Promise<LiveOrderRecord> {
+  if (row.kind !== 'entry' && row.kind !== 'exit' && row.kind !== 'flatten') {
+    throw new RangeError(`resolveMarketOrder does not support order kind "${row.kind}"`);
+  }
+
+  if (isFinal(row.status) || row.sentAt === null) {
+    return row;
+  }
+
+  const taken = await deps.store.takeLiveOrder({
+    venue: row.venue,
+    clientId: row.clientId,
+    owner: deps.owner,
+    now: deps.now(),
+    claimStaleMs: deps.config.claimStaleMs,
+  });
+  if (!taken) {
+    return currentOrder(deps, row);
+  }
+
+  let found: PortOrder | null = null;
+  try {
+    found = await deps.venue.orderByClientId(row.symbol, row.clientId);
+  } catch (err) {
+    deps.log('live_order_query_failed', { symbol: row.symbol, clientId: row.clientId, error: String(err) });
+    return currentOrder(deps, row);
+  }
+
+  if (found === null) {
+    const isBelieved =
+      row.venueOrderId === null &&
+      deps.now() - row.sentAt >= deps.config.retryBackoffMs;
+    if (isBelieved) {
+      await deps.store.recordLiveOrderResult({
+        venue: row.venue,
+        clientId: row.clientId,
+        owner: deps.owner,
+        now: deps.now(),
+        patch: {
+          status: 'rejected',
+          reason: 'not_placed',
+        },
+      });
+    }
+    return currentOrder(deps, row);
+  }
+
+  await settleMarketOrder(deps, row, found, {}, false);
+  return currentOrder(deps, row);
+}
+
+/** Sends a stop row that was never sent. */
+export async function sendStopOrder(deps: OrderDeps, row: LiveOrderRecord): Promise<LiveOrderRecord> {
+  if (
+    row.kind !== 'stop' ||
+    row.triggerPrice === null ||
+    !Number.isFinite(row.triggerPrice) ||
+    row.triggerPrice <= 0
+  ) {
+    throw new RangeError('sendStopOrder needs a stop order with a positive finite trigger price');
+  }
+
+  if (row.status !== 'pending' || row.sentAt !== null) {
+    return row;
+  }
+
+  const claimed = await deps.store.claimLiveSend({
+    venue: row.venue,
+    clientId: row.clientId,
+    owner: deps.owner,
+    now: deps.now(),
+    claimStaleMs: deps.config.claimStaleMs,
+  });
+  if (!claimed) {
+    return currentOrder(deps, row);
+  }
+
+  let answer: { algoId: number; clientAlgoId: string };
+  try {
+    answer = await deps.venue.stopMarketOrder({
+      symbol: row.symbol,
+      side: row.side === 'buy' ? 'BUY' : 'SELL',
+      triggerPrice: row.triggerPrice,
+      quantity: row.qty,
+      clientAlgoId: row.clientId,
+    });
+  } catch (err) {
+    const outcome = deps.venue.outcomeOf(err);
+    const code = deps.venue.codeOf(err);
+    if (outcome === 'not_sent') {
+      await deps.store.recordLiveOrderResult({
+        venue: row.venue,
+        clientId: row.clientId,
+        owner: deps.owner,
+        now: deps.now(),
+        patch: {
+          status: 'rejected',
+          reason: 'not_sent',
+          venueCode: code,
+        },
+      });
+    } else if (outcome === 'refused') {
+      await deps.store.recordLiveOrderResult({
+        venue: row.venue,
+        clientId: row.clientId,
+        owner: deps.owner,
+        now: deps.now(),
+        patch: {
+          status: 'rejected',
+          reason: 'venue_refused',
+          venueCode: code,
+        },
+      });
+    } else {
+      await deps.store.recordLiveOrderResult({
+        venue: row.venue,
+        clientId: row.clientId,
+        owner: deps.owner,
+        now: deps.now(),
+        patch: {
+          status: 'unknown',
+          venueCode: code,
+        },
+      });
+    }
+    return currentOrder(deps, row);
+  }
+
+  await deps.store.recordLiveOrderResult({
+    venue: row.venue,
+    clientId: row.clientId,
+    owner: deps.owner,
+    now: deps.now(),
+    patch: {
+      status: 'working',
+      venueOrderId: answer.algoId,
+      venueStatus: 'NEW',
+    },
+  });
+
+  return currentOrder(deps, row);
+}
+
+/** Learns what became of a stop row that was sent and is not final (unknown, or working). */
+export async function resolveStopOrder(deps: OrderDeps, row: LiveOrderRecord): Promise<LiveOrderRecord> {
+  if (row.kind !== 'stop') {
+    throw new RangeError(`resolveStopOrder does not support order kind "${row.kind}"`);
+  }
+
+  if (isFinal(row.status) || row.sentAt === null) {
+    return row;
+  }
+
+  const taken = await deps.store.takeLiveOrder({
+    venue: row.venue,
+    clientId: row.clientId,
+    owner: deps.owner,
+    now: deps.now(),
+    claimStaleMs: deps.config.claimStaleMs,
+  });
+  if (!taken) {
+    return currentOrder(deps, row);
+  }
+
+  await readStopState(deps, row);
+  return currentOrder(deps, row);
+}
+
+/** Cancels a working stop. */
+export async function cancelStopOrder(deps: OrderDeps, row: LiveOrderRecord): Promise<LiveOrderRecord> {
+  if (row.kind !== 'stop') {
+    throw new RangeError(`cancelStopOrder does not support order kind "${row.kind}"`);
+  }
+
+  if (row.status !== 'working' || row.venueOrderId === null) {
+    return row;
+  }
+
+  const taken = await deps.store.takeLiveOrder({
+    venue: row.venue,
+    clientId: row.clientId,
+    owner: deps.owner,
+    now: deps.now(),
+    claimStaleMs: deps.config.claimStaleMs,
+  });
+  if (!taken) {
+    return currentOrder(deps, row);
+  }
+
+  let cancelError: unknown = null;
+  let cancelled = false;
+  try {
+    await deps.venue.cancelAlgoOrder({
+      symbol: row.symbol,
+      algoId: row.venueOrderId,
+    });
+    cancelled = true;
+  } catch (err) {
+    cancelError = err;
+  }
+
+  if (cancelled) {
+    // The confirmation is the truth: right after a cancel the venue can still report NEW for a moment.
+    // A failure to write this is an error of the store, never read as a failed cancel.
+    await deps.store.recordLiveOrderResult({
+      venue: row.venue,
+      clientId: row.clientId,
+      owner: deps.owner,
+      now: deps.now(),
+      patch: {
+        status: 'cancelled',
+        venueStatus: 'CANCELED',
+      },
+    });
+  } else {
+    const code = deps.venue.codeOf(cancelError);
+    const outcome = deps.venue.outcomeOf(cancelError);
+    if (code === ORDER_GONE_CODE && outcome === 'refused') {
+      // Gone already: cancelled before, or triggered. The state says which.
+      await readStopState(deps, row);
+    } else {
+      deps.log('live_stop_cancel_failed', { outcome, code });
+    }
+  }
+
+  return currentOrder(deps, row);
+}
