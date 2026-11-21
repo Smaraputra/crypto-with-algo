@@ -1,6 +1,7 @@
 """HORIZON F1 LOCK (ledger id horizon-f1): a forecast of the Lighter mid price over the next 5, 10 and 30 seconds from
 the two order books of the quote tape, traded by a taker order that fills after the venue's delay. Drafted 2026-11-15
-by the lead, revised after a gate review. This module IS the specification. The study is PROSPECTIVE: the owner signs
+by the lead, revised after a gate review, the stream measurement of rule 1 written in on 2026-11-21 after another.
+This module IS the specification. The study is PROSPECTIVE: the owner signs
 this text before the first day it reads, so no price of the read span exists when the rules are fixed.
 
 THE QUESTION. Lighter's standard account pays no fee and its taker orders and cancels are held for 300 ms. Every
@@ -39,7 +40,8 @@ bytes of every horizon/f1/*.py file (sorted by name, this file included). (1) Th
 READ_FIRST_DATE, and only after at least PRE_SPAN_DAYS = 5 full UTC days of the 100 ms streams exist and their
 return-free numbers (rule 1) are written into this text. The REGISTRATION ANCHOR
 scripts/research/py/records/horizon_f1_registration.json is committed then, with the ledger entry: the spec digest, the
-dates of rule 1, the recorder commit of rule 1 and the owner's signature. The owner does not sign unless at least 4
+dates of rule 1, the recorder commit of rule 1, the commit of the measurement script and the sha256 of its record,
+the sha256 of the tape markets file and the owner's signature. The owner does not sign unless at least 4
 of the PRE_SPAN_DAYS measured days are kept training days in the sense of rule 2; otherwise the dates move as rule 1
 says. (2) The code beside this file may be written and corrected after that signature, without changing this file.
 Every place where the code decides something this text leaves open is listed in horizon/f1/readings.py, which
@@ -87,21 +89,68 @@ SYNTHETIC marker alone never disables a guard.
    appends the name, bytes and sha256 of every published file of the previous UTC day in the three streams to a log,
    which guards against accidental change and not against a person with access to that server. THE FREEZE: from
    READ_FIRST_DATE to JUDGE_LAST_DATE the recorder code (src/lib/tape-recorder and scripts/ops/tape-recorder.ts) and
-   TAPE_FAST_COINS stay as at the commit named in the registration anchor; a change inside that span needs an
+   TAPE_FAST_COINS stay as at the commit named in the registration anchor (the recorder code has not changed since
+   commit 2dbdea53 of 2026-11-14), and the tape markets file, a file on the recording server that no commit holds, keeps
+   the sha256 named there; a change inside that span needs an
    amendment the owner signs in the data anchor and is reported with its time. That commit is a commit of the main
    branch that contains the 100 ms streams, and a full day of the streams is a UTC day on which it ran them from 00:00
    to 24:00, restarts allowed. Before the run no file of the read span
    is opened except by the hash job and tape-manifest, and no study computes a forecast or a return of BTC, ETH or SOL
-   on the read span from any stream of the tape. RETURN-FREE NUMBERS (timing fields and row counts only, no price),
-   measured by the lead on days before READ_FIRST_DATE: on the 1 s rows of 2026-11-13 for the three coins the receipt
-   delay recv - exch had a median of 116 ms and a 90th percentile of 180 ms on Lighter (114 and 188 ms on Binance) and
-   a 99th percentile of 1,617 ms on Lighter, the server clock being NTP-synchronised, 3.5% of rows were not ok (almost
-   all sampled more than 50 ms late), and st - recv was above 2,000 ms on 0.004% of Lighter rows and 0.008% of Binance
-   rows. Before the signature the same numbers (the percentiles taken over distinct frames, that is distinct pairs of
-   exch and recv), the share of usable decision seconds (rule 2) and, per coin, the share of fill ticks t +
-   FILL_DELAY_MS whose row cannot fill an order sent at t (rule 6) are measured on at least PRE_SPAN_DAYS full days
-   of the 100 ms streams and replace this sentence, and LATENCY_P90_MS and FILL_DELAY_MS are set from them by the
-   formula of rule 6. No funding data is read (rule 6 keeps every
+   on the read span from any stream of the tape.
+   RETURN-FREE NUMBERS (timing fields and row counts only, no price), measured by the lead with
+   horizon/f1_stream_measure.py (beside this package, outside lock_digest(); its commit and the sha256 of its record
+   scripts/research/py/records/horizon_f1_stream_measure.json are in the registration anchor) on the six full days
+   2026-11-15 to 2026-11-20, every full day of the 100 ms streams before the signature. Until 2026-11-18 16:24 UTC the
+   recorder followed 28 markets, since then the 24 of the frozen markets file. The gaps file was read at
+   2026-11-21T00:20:03+00:00, and a gap still open then has no line yet. THE RECEIPT DELAY recv - exch is taken over the
+   frames that were current at a 100 ms tick, each distinct pair of exch and recv counted once, the three coins and the
+   six days pooled, by numpy.percentile with linear interpolation: a median of 117 ms, a 90th percentile of 129 ms and a
+   99th percentile of 261 ms on Lighter (116, 141 and 427 ms on Binance), the Lighter 90th percentile of a single day
+   lying between 118 and 140 ms. This understates the delay of all frames: in a recorded fixture Lighter sends a frame
+   about every 50 ms, so about half of its frames are never current at a tick, and of frames that arrive together after
+   a stall only the last is seen. LATENCY_P90_MS is that pooled Lighter 90th percentile raised to a whole millisecond.
+   exch is the time stamp the venue puts on a frame (in a recorded Lighter fixture 2 to 25 ms after the book's own last
+   update). THE AGE OF A ROW, st - exch over present rows, which is what the fill test of rule 6 leans on: a median of
+   142 ms, a 90th percentile of 189 ms and a 99th of 408 ms on Lighter (179, 230 and 695 ms on Binance). The server
+   clock is synchronised by NTP (offset 0.3 ms when read on 2026-11-20, and the daily hash job records the offset during
+   the read span). NOT-OK ROWS were between 0.08% and 1.41% of a coin's Lighter ticks by day, and 64% to 98% of them
+   were sampled more than 50 ms late (the lead's reading, which the record does not contain, is that late sampling
+   follows the load of the recording server). st - recv was above 2,000 ms on at most 0.052% of a coin's ok Lighter rows
+   by day and 0.016% of its ok Binance rows. USABLE DECISION SECONDS (rule 2, the lowest of the three coins) were 92.2%,
+   94.2%, 96.2%, 98.6%, 62.7% and 96.9% on the six days in date order. 2026-11-19 is not a kept training day (item iii
+   below), the other five are. The signature needs 4 kept days of PRE_SPAN_DAYS measured days: every run of five
+   consecutive days among the six holds 4, and the six hold 5. FILL TICKS (rule 6): with LATENCY_P90_MS = 129 and
+   FILL_DELAY_MS = 600 the row at the fill tick cannot fill an order sent at the decision instant st(t) on 14.9% of the
+   usable decision seconds of BTC, 14.8% of ETH and 19.7% of SOL (between 6.6% and 24.8% for a coin on a day), against
+   4.1%, 4.0% and 6.6% with the draft's 180 and 700 ms. The room between the earliest match and the fill tick is
+   FILL_DELAY_MS - VENUE_HOLD_MS - LATENCY_P90_MS = 171 ms, less the time by which st(t) follows t (at most 50 ms on a
+   usable second), and a present row shows a frame that is its receipt delay plus the time since it arrived old. On 97%
+   to 98% of these seconds the row is present and its frame is too old, on the rest no row is present (the lead's
+   reading, which the record does not split by cause, is that most of them are the venue's own cadence and not a lagging
+   feed). On all but 0.013% of a coin's usable seconds (0.018% at most for a coin on a day) a row that can fill follows
+   within FILL_SEARCH_MS: such a fill is MOVED under rule 6 to the worse price of two rows, a cost charged on about one
+   fill in 6, never a gain. WHAT WAS SEEN ON THOSE DAYS, each handled by rule 2 or disclosed here, none changing a rule:
+   (i) the server restarts itself at 03:00 UTC on a day when an automatic upgrade asks for it (2026-11-14 and
+   2026-11-15, 62 to 70 seconds, not daily); (ii) 26 starts of the recorder process: the deploys of the application,
+   each of which rebuilds and recreates its container (so its base image, Node version and dependencies are not frozen),
+   the change of the markets file on 2026-11-18 at 16:23:57 UTC and the restarts around the disk floor of 2026-11-19,
+   each gap apart from the restart of (i) shorter than 23 seconds on 2026-11-15 and at most 15 seconds on the other five
+   days, and deploys continue inside the read span; (iii) the recorder refuses every row while the server's free disk is
+   below 10 GB: 7 to 8 minutes at about 02:02 UTC on 2026-11-16, 17 and 18 and six stretches between 02:01 and 10:36 UTC
+   on 2026-11-19, 8.5 hours in all (the lead's reading: the server's nightly backup and, on the 19th, a deploy's build
+   on a full disk; the backup was changed on the server on 2026-11-19 and 2026-11-20 shows no floor); (iv) rows sampled
+   late, as above; (v) connections: Lighter's dropped and came back 2 to 9 times a day (at most 29 seconds, the three
+   coins' books synced again within 39 seconds of their last frame), Binance's 5 times on 2026-11-20 (at most 1.8
+   seconds), and a Lighter connection went stale for 36 seconds on 2026-11-18, during which rows stayed ok with a frozen
+   book until STALE_ROW_MS made them missing; the gap lines of Lighter markets other than the three coins (books out of
+   sync for at least 10.0 hours, markets reported stuck on 2026-11-20) touch no row of the three coins; (vi) OLD FRAMES
+   IN PRESENT ROWS: on 2026-11-20 from 02:00 to 04:00 UTC 18% and 9% of
+   an hour's Binance frames had a receipt delay above 1 s (a 90th percentile of 3.8 s in the first hour, against 120 to
+   148 ms in the same hour of the five days before), while at most 0.03% of Lighter's frames in the same process were
+   that late. The cause is not known. A row is PRESENT whatever the age of its frame, on either venue, so a state can be
+   a book that is seconds old. That is information from before t: it weakens features and cannot look ahead. For fills
+   the exch test of rule 6 guards against it, for features nothing does, and rule 8 reports it.
+   No funding data is read (rule 6 keeps every
    position inside one clock hour, and Lighter settles funding on the hour: all 15,664 stamps of each of three funding
    files checked on 2026-11-15 are whole hours).
 
@@ -190,11 +239,12 @@ SYNTHETIC marker alone never disables a guard.
    60 requests a minute), and t is at most 3,600 - HOUR_BLOCK_S = 3,480 seconds into its clock hour. WHEN A ROW CAN
    FILL AN ORDER: an order sent at instant s can match no earlier than venue time s + VENUE_HOLD_MS + LATENCY_P90_MS
    (the venue holds a taker order 300 ms, and LATENCY_P90_MS stands in for the order's path to the venue, which is not
-   measured and is assumed no slower than the feed's 90th percentile; the fill probe G3 of the tier 2 plan measures
-   it). A Lighter row can fill the order only when it is present and its exch is at least that time, so a row that
-   shows an old book because the feed lags cannot fill. FILL_DELAY_MS = VENUE_HOLD_MS + 2 x LATENCY_P90_MS, raised to
-   a multiple of 100 ms and at least 500: 700 ms from the measurement of 2026-11-13, to be confirmed on the 100 ms
-   streams before the signature. THE ENTRY is sent at the decision instant st(t) and its fill tick is T_e = t +
+   measured and is assumed no slower than that number, the 90th percentile of rule 1 over the frames current at a tick,
+   which understates the delay of all frames; the fill probe G3 of the tier 2 plan measures it). A Lighter row can fill
+   the order only when it is present and its exch is at least that time, so a row whose frame the venue made before that
+   time cannot fill, whether the feed lagged or no newer frame existed yet.
+   FILL_DELAY_MS = VENUE_HOLD_MS + 2 x LATENCY_P90_MS, raised to a multiple of 100 ms and at least 500: 600 ms from the
+   measurement of rule 1. THE ENTRY is sent at the decision instant st(t) and its fill tick is T_e = t +
    FILL_DELAY_MS. THE EXIT is sent at E + 1,000 h, E being the tick of the row that can fill the entry and was used
    (T_e under (i) below, the later candidate under (ii) or (iii)), and its fill tick is T_x = E + 1,000 h +
    FILL_DELAY_MS. exch is the venue's clock and the sending instants are the server's clock; the server is
@@ -260,7 +310,8 @@ SYNTHETIC marker alone never disables a guard.
    and below its median, the same trade rule on the baseline model, the cross-coin placebo (ETH traded on the forecast
    made for BTC, SOL on ETH's and BTC on SOL's, each rescaled by the traded coin's s_coin), the realised 10-second
    volatility of the Lighter mid at usable against
-   non-usable seconds, the share of usable seconds by coin and day with the reasons for the rest, and a run the
+   non-usable seconds, the share of usable seconds by coin and day with the reasons for the rest, the share of usable
+   seconds whose Binance row has st - exch above 1,000 ms by day and hour, and a run the
    account could follow (10 USD a bet, the realised count of orders a minute against the limit). COST BY CLOCK: for
    each coin the mean Lighter spread and the mean absolute 400 ms move of the Lighter mid in seconds 0 to 10 after
    every five-minute mark against seconds 20 to 50 of the same minute, and the same for 21:00 to 22:00 UTC and for
@@ -281,7 +332,7 @@ SYNTHETIC marker alone never disables a guard.
 10. WHAT IS NOT DONE. No parameter (features, clips, windows, penalties, threshold, delays, gaps) is tuned. No other
     horizon, coin or model is judged. No maker order, no other venue as a trading venue, no deeper book. No fit, no
     forecast and no return is computed on any real tape row before the registered run. The ledger gets 3 trials for
-    this id (the total becomes 4,501 when it is the next entry after horizon-l1c).
+    this id (the total becomes 4,517 when it is the next entry after the pilot P1 lock, 4,514).
 
 11. AFTER THIS READ. The judged span is read once and is then spent for this idea. A pass does not make the rule
     validated: it supports a decision under the tier 2 plan, the fill probe and a forward paper record. A fail or an
@@ -369,8 +420,8 @@ MIN_COIN_ROWS = 10_000
 PENALTY_GRID = (0.0001, 0.001, 0.01, 0.1, 1.0)
 
 VENUE_HOLD_MS = 300
-LATENCY_P90_MS = 180  # recv - exch on Lighter rows, 2026-11-13, to be confirmed on the 100 ms streams
-FILL_DELAY_MS = 700  # VENUE_HOLD_MS + 2 x LATENCY_P90_MS, raised to a multiple of 100 ms, at least 500
+LATENCY_P90_MS = 129  # recv - exch over the frames current at a tick, Lighter, six days to 2026-11-20 (rule 1)
+FILL_DELAY_MS = 600  # VENUE_HOLD_MS + 2 x LATENCY_P90_MS, raised to a multiple of 100 ms, at least 500
 LATE_FILL_MS = FILL_DELAY_MS + 500
 FILL_SEARCH_MS = 2_000
 
