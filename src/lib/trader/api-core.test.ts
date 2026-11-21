@@ -718,6 +718,9 @@ describe('api-core', () => {
     expect(parseApiCommand('pairs', 'GET', new URLSearchParams('signal=pc90'), fixedNow)).toEqual({ name: 'pairs', signal: 'pc90' });
     expect(parseApiCommand('pairs', 'GET', new URLSearchParams('signal=mt90'), fixedNow)).toEqual({ name: 'pairs', signal: 'mt90' });
     expect(parseApiCommand('pairs', 'GET', new URLSearchParams('signal=stf'), fixedNow)).toEqual({ name: 'pairs', signal: 'stf' });
+    expect(parseApiCommand('pairs', 'GET', new URLSearchParams('signal=t80t'), fixedNow)).toEqual({ name: 'pairs', signal: 't80t' });
+    expect(parseApiCommand('pairs', 'GET', new URLSearchParams('signal=t80e'), fixedNow)).toEqual({ name: 'pairs', signal: 't80e' });
+    expect(parseApiCommand('pairs', 'GET', new URLSearchParams('signal=t80x'), fixedNow)).toEqual({ name: 'pairs', signal: 't80x' });
     expect(parseApiCommand('pairs', 'GET', new URLSearchParams('signal=t80&from=2026-11-18&to=2026-11-25'), fixedNow)).toEqual({
       name: 'pairs',
       signal: 't80',
@@ -733,8 +736,8 @@ describe('api-core', () => {
       }
     };
     expect(refused('')).toEqual([{ param: 'signal', message: 'required' }]);
-    expect(refused('signal=p1a')).toEqual([{ param: 'signal', message: 'must be one of t80, pc90, mt90, stf' }]);
-    expect(refused('signal=toString')).toEqual([{ param: 'signal', message: 'must be one of t80, pc90, mt90, stf' }]);
+    expect(refused('signal=p1a')).toEqual([{ param: 'signal', message: 'must be one of t80, pc90, mt90, stf, t80t, t80e, t80x' }]);
+    expect(refused('signal=toString')).toEqual([{ param: 'signal', message: 'must be one of t80, pc90, mt90, stf, t80t, t80e, t80x' }]);
     expect(() => parseApiCommand('pairs', 'POST', new URLSearchParams('signal=t80'), fixedNow)).toThrow('Method not allowed');
   });
 });

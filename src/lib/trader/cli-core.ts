@@ -67,7 +67,7 @@ export const TRADER_USAGE = [
   'trader.ts live-flatten --venue demo|live [--caller <caller>]',
   'trader.ts live-unhalt --venue demo|live [--caller <caller>]',
   'trader.ts signals [--limit <1..1000>] [--caller <caller>]',
-  'trader.ts pairs --signal <t80|pc90|mt90|stf> [--from <time>] [--to <time>] [--caller <caller>]',
+  'trader.ts pairs --signal <t80|pc90|mt90|stf|t80t|t80e|t80x> [--from <time>] [--to <time>] [--caller <caller>]',
   'trader.ts signals-mute [--caller <caller>]',
   'trader.ts signals-unmute [--caller <caller>]',
 ].join('\n');
