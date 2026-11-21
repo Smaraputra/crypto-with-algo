@@ -11,7 +11,7 @@ import {
   SheetTitle,
 } from '@/components/ui/sheet';
 import { ThemeToggle } from '@/components/theme/ThemeToggle';
-import { MORE_SHEET_ITEMS, ADMIN_NAV_ITEMS } from './nav-items';
+import { MORE_SHEET_ITEMS, ADMIN_NAV_ITEMS, JOURNAL_NAV_ITEM } from './nav-items';
 import { cn } from '@/lib/utils';
 
 export interface MoreSheetProps {
@@ -32,6 +32,8 @@ export function MoreSheet({ open, onOpenChange }: MoreSheetProps) {
     signOut({ callbackUrl: '/login' });
   };
 
+  const mainItems = isAdmin ? [JOURNAL_NAV_ITEM, ...MORE_SHEET_ITEMS] : MORE_SHEET_ITEMS;
+
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
       <SheetContent
@@ -44,7 +46,7 @@ export function MoreSheet({ open, onOpenChange }: MoreSheetProps) {
         </SheetHeader>
 
         <nav className="flex flex-col gap-1" aria-label="More">
-          {MORE_SHEET_ITEMS.map((item) => (
+          {mainItems.map((item) => (
             <Link
               key={item.href + item.label}
               href={item.href}

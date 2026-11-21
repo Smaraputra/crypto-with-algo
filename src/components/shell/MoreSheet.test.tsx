@@ -75,6 +75,29 @@ describe('MoreSheet', () => {
     );
   });
 
+  it('admin sees links Journal (/journal) and Trader (/trader); non-admin sees neither', () => {
+    mockUseSession.mockReturnValue({
+      data: { user: { email: 'user@example.com', isAdmin: false } },
+    });
+    const { rerender } = render(<MoreSheet open={true} onOpenChange={vi.fn()} />);
+
+    expect(screen.queryByRole('link', { name: 'Journal' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: 'Trader' })).not.toBeInTheDocument();
+
+    mockUseSession.mockReturnValue({
+      data: { user: { email: 'admin@example.com', isAdmin: true } },
+    });
+    rerender(<MoreSheet open={true} onOpenChange={vi.fn()} />);
+
+    const journalLink = screen.getByRole('link', { name: 'Journal' });
+    expect(journalLink).toBeInTheDocument();
+    expect(journalLink).toHaveAttribute('href', '/journal');
+
+    const traderLink = screen.getByRole('link', { name: 'Trader' });
+    expect(traderLink).toBeInTheDocument();
+    expect(traderLink).toHaveAttribute('href', '/trader');
+  });
+
   it('Log out calls signOut with { callbackUrl: "/login" } and closes sheet', () => {
     mockUseSession.mockReturnValue({
       data: { user: { email: 'user@example.com', isAdmin: false } },

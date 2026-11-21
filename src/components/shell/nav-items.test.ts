@@ -3,6 +3,9 @@ import {
   isNavActive,
   PRIMARY_NAV_ITEMS,
   MORE_SHEET_ITEMS,
+  TRADER_NAV_ITEM,
+  ADMIN_NAV_ITEMS,
+  ADMIN_PHONE_NAV_ITEMS,
 } from './nav-items';
 
 function navItem(label: string) {
@@ -86,5 +89,24 @@ describe('nav-items and isNavActive', () => {
     expect(notes.href).toBe('/notes');
 
     expect(MORE_SHEET_ITEMS.find((i) => i.label === 'Analytics')).toBeUndefined();
+  });
+
+  it('Trader is active on /trader and subpaths', () => {
+    expect(isNavActive('/trader', TRADER_NAV_ITEM)).toBe(true);
+    expect(isNavActive('/trader/books/t80d', TRADER_NAV_ITEM)).toBe(true);
+    expect(isNavActive('/dashboard', TRADER_NAV_ITEM)).toBe(false);
+  });
+
+  it('ADMIN_PHONE_NAV_ITEMS has Market, Lab, Trader, Portfolio', () => {
+    expect(ADMIN_PHONE_NAV_ITEMS.map((i) => i.label)).toEqual([
+      'Market',
+      'Lab',
+      'Trader',
+      'Portfolio',
+    ]);
+  });
+
+  it('ADMIN_NAV_ITEMS has TRADER_NAV_ITEM as first item', () => {
+    expect(ADMIN_NAV_ITEMS[0]).toBe(TRADER_NAV_ITEM);
   });
 });
