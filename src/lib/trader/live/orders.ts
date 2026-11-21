@@ -575,3 +575,35 @@ export async function cancelStopOrder(deps: OrderDeps, row: LiveOrderRecord): Pr
 
   return currentOrder(deps, row);
 }
+
+/**
+ * Gives up a row that was never sent, so that it is never sent later: for example an entry whose
+ * paper fill has grown too old while the follower was down. Only a pending row whose `sentAt` is
+ * null can be given up. It ends as rejected with the reason given. A row that was sent is never
+ * given up: what became of it is the venue's to say.
+ */
+export async function abandonOrder(deps: OrderDeps, row: LiveOrderRecord, reason: string): Promise<LiveOrderRecord> {
+  if (row.status !== 'pending' || row.sentAt !== null) {
+    return row;
+  }
+  const taken = await deps.store.takeLiveOrder({
+    venue: row.venue,
+    clientId: row.clientId,
+    owner: deps.owner,
+    now: deps.now(),
+    claimStaleMs: deps.config.claimStaleMs,
+  });
+  // Another pass may have sent it between the read and the take: then it is not ours to give up.
+  if (!taken || taken.status !== 'pending' || taken.sentAt !== null) {
+    return currentOrder(deps, row);
+  }
+  await deps.store.recordLiveOrderResult({
+    venue: row.venue,
+    clientId: row.clientId,
+    owner: deps.owner,
+    now: deps.now(),
+    patch: { status: 'rejected', reason },
+  });
+  return currentOrder(deps, row);
+}
+

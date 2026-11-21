@@ -18,7 +18,17 @@
  *  - the answer of a market order has no average price. The order query has.
  *  - an unknown order and an unknown algo order both answer "not found" (the read gives null).
  */
-import type { LiveOrderRecord, LiveVenue } from './types';
+import type {
+  LiveCloseCause,
+  LiveEndReason,
+  LiveHaltReason,
+  LiveOrderRecord,
+  LivePhase,
+  LiveTradeRecord,
+  LiveTradeResult,
+  LiveTradeStop,
+  LiveVenue,
+} from './types';
 
 /** A regular order as the venue reports it. */
 export interface PortOrder {
@@ -88,8 +98,8 @@ export interface OrderVenuePort {
   orderByClientId(symbol: string, clientOrderId: string): Promise<PortOrder | null>;
   /** The algo order with this client id, or null when the venue does not know it. */
   algoOrderByClientId(clientAlgoId: string): Promise<PortAlgoOrder | null>;
-  /** The fills of one order. */
-  userTrades(q: { symbol: string; orderId: number }): Promise<PortTrade[]>;
+  /** The fills of one order (`orderId`), or every fill of the coin in a time range. */
+  userTrades(q: { symbol: string; orderId?: number; startTime?: number; endTime?: number }): Promise<PortTrade[]>;
   marketOrder(args: {
     symbol: string;
     side: 'BUY' | 'SELL';
@@ -135,4 +145,61 @@ export interface OrderStorePort {
   takeLiveOrder(q: { venue: LiveVenue; clientId: string; owner: string; now: number; claimStaleMs: number }): Promise<LiveOrderRecord | null>;
   /** Writes an outcome on an open row this owner holds. False when no row matched. */
   recordLiveOrderResult(q: { venue: LiveVenue; clientId: string; owner: string; now: number; patch: PortOrderPatch }): Promise<boolean>;
+}
+
+/** What the venue holds, read once at the start of a tick and handed to every step of that tick. */
+export interface VenueSnapshot {
+  /** When the reads were made. */
+  t: number;
+  /** Positions that are not flat. */
+  positions: readonly PortPosition[];
+  /** Regular orders resting on the venue. */
+  openOrders: ReadonlyArray<{ symbol: string; clientOrderId: string }>;
+  /** Conditional orders resting on the venue. */
+  algoOrders: readonly PortAlgoOrder[];
+}
+
+/** The venue calls the steps of one trade need beside the order calls. */
+export interface TradeVenuePort extends OrderVenuePort {
+  /** Puts a coin on isolated margin. 'unchanged' when it already was. */
+  setIsolatedMargin(symbol: string): Promise<'set' | 'unchanged'>;
+  /** Sets the leverage of a coin and resolves with what the venue says it set. */
+  setLeverage(symbol: string, leverage: number): Promise<{ leverage: number; maxNotionalValue: number | null }>;
+  /** The margin type and leverage the venue holds for a coin, or null when it reports none. */
+  symbolConfig(symbol: string): Promise<{ symbol: string; marginType: string; leverage: number; maxNotionalValue: number | null } | null>;
+  /** Forced orders (liquidations) of a coin since a time. */
+  forceOrders(q: { symbol: string; startTime: number }): Promise<Array<{ orderId: number; time: number; autoCloseType: string; executedQty: number }>>;
+  /** Funding payments of a coin in a time range, signed: above 0 was received. */
+  fundingIncome(q: { symbol: string; startTime: number; endTime: number }): Promise<Array<{ income: number; time: number }>>;
+}
+
+/** The fields a transition may set on a trade row. */
+export interface PortTradePatch {
+  phase?: LivePhase;
+  endReason?: LiveEndReason | null;
+  leverageConfirmed?: number | null;
+  leverageConfirmedAt?: number | null;
+  entry?: { qty: number; avgPrice: number; t: number } | null;
+  stop?: LiveTradeStop | null;
+  venueLiqPrice?: number | null;
+  closeCause?: LiveCloseCause | null;
+  closeStartedAt?: number | null;
+  flatAt?: number | null;
+  closeSeq?: number | null;
+}
+
+/** The store calls the steps of one trade need beside the order rows. */
+export interface TradeStorePort extends OrderStorePort {
+  /** Inserts an order row. False when a row with that client id exists already. */
+  insertLiveOrder(rec: LiveOrderRecord): Promise<boolean>;
+  /** The order rows of a trade, oldest first. */
+  listLiveOrdersOfTrade(venue: LiveVenue, tradeId: string): Promise<LiveOrderRecord[]>;
+  /** Changes a trade only while its phase is one of `from`. Null when no row matched. */
+  transitionLiveTrade(q: { venue: LiveVenue; tradeId: string; from: readonly LivePhase[]; patch: PortTradePatch; now: number }): Promise<LiveTradeRecord | null>;
+  /** Writes the result once, on a closed row without one. */
+  writeLiveTradeResult(q: { venue: LiveVenue; tradeId: string; result: LiveTradeResult; now: number }): Promise<boolean>;
+  /** The next number of a finished trade: 1, 2, 3 and so on. */
+  nextLiveCloseSeq(q: { venue: LiveVenue; now: number }): Promise<number>;
+  /** Halts the follower. True when this call set the halt. */
+  haltLive(q: { venue: LiveVenue; reason: LiveHaltReason; now: number }): Promise<boolean>;
 }

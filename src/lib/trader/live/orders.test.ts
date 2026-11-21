@@ -11,6 +11,7 @@ import type {
   PortTrade,
 } from './ports';
 import {
+  abandonOrder,
   ORDER_GONE_CODE,
   STOP_THROUGH_CODE,
   type OrderConfig,
@@ -1671,5 +1672,47 @@ describe('orders', () => {
     expect(res.venueT).toBeNull();
     expect(patches).toHaveLength(1);
     expect(patches[0].venueT).toBeNull();
+  });
+
+  it('34. abandonOrder ends a row that was never sent, and never a row that was', async () => {
+    const ctx = makeContext();
+    const never = orderRow();
+    ctx.store.rows.set(ctx.store.key(never.venue, never.clientId), { ...never });
+    const res = await abandonOrder(ctx.deps, never, 'abandoned');
+    expect(res.status).toBe('rejected');
+    expect(res.reason).toBe('abandoned');
+    expect(res.sentAt).toBeNull();
+    expect(res.attempts).toBe(0);
+    // It can no longer be sent: the claim needs a pending row.
+    expect(await sendMarketOrder(ctx.deps, res)).toBe(res);
+    expect(ctx.venue.calls.marketOrder).toHaveLength(0);
+
+    // A row that was sent (pending with a sentAt, unknown, working, final) is returned as it is, with no store call.
+    const other = makeContext();
+    for (const row of [
+      orderRow({ status: 'pending', sentAt: 1_000_000, attempts: 1 }),
+      orderRow({ status: 'unknown', sentAt: 1_000_000, attempts: 1 }),
+      orderRow({ status: 'filled', sentAt: 1_000_000, attempts: 1 }),
+    ]) {
+      other.store.rows.set(other.store.key(row.venue, row.clientId), { ...row });
+      expect(await abandonOrder(other.deps, row, 'abandoned')).toBe(row);
+    }
+    expect(other.store.calls.takeLiveOrder).toBe(0);
+    expect(other.store.calls.recordLiveOrderResult).toBe(0);
+
+    // The row was sent by another pass between the read and the take: it is left alone.
+    const raced = makeContext();
+    const stale = orderRow();
+    raced.store.rows.set(raced.store.key(stale.venue, stale.clientId), { ...stale, sentAt: 1_000_000, attempts: 1, claimedBy: 'instance-a1', claimedAt: 1_000_000 });
+    const left = await abandonOrder(raced.deps, stale, 'abandoned');
+    expect(left.status).toBe('pending');
+    expect(left.sentAt).toBe(1_000_000);
+    expect(raced.store.calls.recordLiveOrderResult).toBe(0);
+
+    // A row another pass holds is left alone too.
+    const held = makeContext();
+    held.store.rows.set(held.store.key(stale.venue, stale.clientId), { ...stale, claimedBy: 'instance-b2', claimedAt: 1_000_000 });
+    expect((await abandonOrder(held.deps, stale, 'abandoned')).status).toBe('pending');
+    expect(held.store.calls.recordLiveOrderResult).toBe(0);
   });
 });
