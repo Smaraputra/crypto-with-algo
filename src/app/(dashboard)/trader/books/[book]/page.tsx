@@ -27,7 +27,7 @@ function firstParam(val: string | string[] | undefined): string {
 
 export default async function BookPage(props: BookPageProps) {
   const admin = await requireAdmin();
-  if (!admin.ok) redirect('/dashboard');
+  if (!admin.ok) redirect('/market');
 
   const { book } = await props.params;
   if (!(TRADER_BOOKS as readonly string[]).includes(book)) {

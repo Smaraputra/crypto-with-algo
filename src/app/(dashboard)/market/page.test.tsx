@@ -5,11 +5,11 @@ vi.mock('@/components/market-home', () => ({
   MarketHome: () => <div data-testid="market-home">MarketHome</div>,
 }));
 
-import DashboardPage, { metadata } from './page';
+import MarketPage, { metadata } from './page';
 
-describe('DashboardPage', () => {
+describe('MarketPage', () => {
   it('renders the Market screen', () => {
-    render(<DashboardPage />);
+    render(<MarketPage />);
     expect(screen.getByTestId('market-home')).toBeInTheDocument();
   });
 

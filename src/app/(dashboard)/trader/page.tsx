@@ -10,7 +10,7 @@ export const metadata: Metadata = { title: 'Trader | CryptoWithAlgo' };
 
 export default async function TraderPage() {
   const admin = await requireAdmin();
-  if (!admin.ok) redirect('/dashboard');
+  if (!admin.ok) redirect('/market');
   await connectDB();
   const data = (await buildView('overview', new URLSearchParams())) as OverviewData;
   return <TraderOverviewScreen initialData={data} />;

@@ -1,7 +1,15 @@
 import React from 'react';
 import { describe, it, expect, vi } from 'vitest';
 import { render, screen } from '@testing-library/react';
-import FocusPage, { metadata } from './page';
+import CoinPage, { metadata } from './page';
+
+const NOT_FOUND_MARKER = 'NEXT_NOT_FOUND_SIGNAL';
+
+vi.mock('next/navigation', () => ({
+  notFound: () => {
+    throw new Error(NOT_FOUND_MARKER);
+  },
+}));
 
 vi.mock('@/components/coin', () => ({
   CoinStudy: ({ symbol }: { symbol?: string }) => (
@@ -11,59 +19,30 @@ vi.mock('@/components/coin', () => ({
   ),
 }));
 
-describe('FocusPage', () => {
+describe('CoinPage', () => {
   it('has the approved metadata title', () => {
     expect(metadata.title).toBe('Coin study | CryptoWithAlgo');
   });
 
-  it('passes through a valid symbol when searchParams is a promise', async () => {
-    const pageJsx = await FocusPage({
-      searchParams: Promise.resolve({ symbol: 'BTCUSDT' }),
+  it('renders CoinStudy with ETHUSDT', async () => {
+    const pageJsx = await CoinPage({
+      params: Promise.resolve({ symbol: 'ETHUSDT' }),
     });
 
     render(pageJsx);
     const element = screen.getByTestId('coin-study');
-    expect(element).toHaveAttribute('data-symbol', 'BTCUSDT');
-    expect(element).toHaveTextContent('BTCUSDT');
+    expect(element).toHaveAttribute('data-symbol', 'ETHUSDT');
+    expect(element).toHaveTextContent('ETHUSDT');
   });
 
-  it('passes through a valid symbol when searchParams is a plain object', async () => {
-    const pageJsx = await FocusPage({
-      searchParams: { symbol: 'SOLUSDT' },
-    });
-
-    render(pageJsx);
-    const element = screen.getByTestId('coin-study');
-    expect(element).toHaveAttribute('data-symbol', 'SOLUSDT');
-  });
-
-  it('passes undefined when symbol fails validation regex', async () => {
-    const invalidSymbols = [
-      'invalid',
-      'btc',
-      'BTC_USDT',
-      'BTC',
-      'BTCUSD',
-      '123456789012345678901USDT', // too long (>20)
-      'B!USDT',
-    ];
-
-    for (const invalid of invalidSymbols) {
-      const pageJsx = await FocusPage({
-        searchParams: Promise.resolve({ symbol: invalid }),
-      });
-
-      const { unmount } = render(pageJsx);
-      const element = screen.getByTestId('coin-study');
-      expect(element).toHaveAttribute('data-symbol', 'none');
-      unmount();
+  it.each(['ethusdt', 'ETH', 'BTC-USDT'])(
+    'calls notFound for invalid symbol %s',
+    async (symbol) => {
+      await expect(
+        CoinPage({
+          params: Promise.resolve({ symbol }),
+        })
+      ).rejects.toThrow(NOT_FOUND_MARKER);
     }
-  });
-
-  it('passes undefined when symbol is missing', async () => {
-    const pageJsx = await FocusPage({});
-    render(pageJsx);
-    const element = screen.getByTestId('coin-study');
-    expect(element).toHaveAttribute('data-symbol', 'none');
-  });
+  );
 });

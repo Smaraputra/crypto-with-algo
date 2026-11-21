@@ -35,16 +35,16 @@ describe('middleware', () => {
     expect(res.headers.get('location')).toBeNull();
   });
 
-  it('redirects authenticated users from /login to /dashboard', () => {
+  it('redirects authenticated users from /login to /market', () => {
     const res = middleware(
       makeRequest('/login', { 'authjs.session-token': 'some-token' })
     );
     expect(res.status).toBe(307);
     const location = new URL(res.headers.get('location')!);
-    expect(location.pathname).toBe('/dashboard');
+    expect(location.pathname).toBe('/market');
   });
 
-  it('redirects authenticated users from /register to /dashboard', () => {
+  it('redirects authenticated users from /register to /market', () => {
     const res = middleware(
       makeRequest('/register', {
         '__Secure-authjs.session-token': 'some-token',
@@ -52,11 +52,11 @@ describe('middleware', () => {
     );
     expect(res.status).toBe(307);
     const location = new URL(res.headers.get('location')!);
-    expect(location.pathname).toBe('/dashboard');
+    expect(location.pathname).toBe('/market');
   });
 
   it('redirects unauthenticated requests to /login', () => {
-    const res = middleware(makeRequest('/dashboard'));
+    const res = middleware(makeRequest('/market'));
     expect(res.status).toBe(307);
     const location = new URL(res.headers.get('location')!);
     expect(location.pathname).toBe('/login');
@@ -72,7 +72,7 @@ describe('middleware', () => {
 
   it('allows requests with authjs.session-token cookie', () => {
     const res = middleware(
-      makeRequest('/dashboard', { 'authjs.session-token': 'some-token' })
+      makeRequest('/market', { 'authjs.session-token': 'some-token' })
     );
     expect(res.status).toBe(200);
     expect(res.headers.get('location')).toBeNull();
@@ -80,7 +80,7 @@ describe('middleware', () => {
 
   it('allows requests with __Secure-authjs.session-token cookie', () => {
     const res = middleware(
-      makeRequest('/dashboard', {
+      makeRequest('/market', {
         '__Secure-authjs.session-token': 'some-token',
       })
     );

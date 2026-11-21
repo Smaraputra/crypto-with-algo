@@ -49,7 +49,7 @@ export const RouteError: React.FC<RouteErrorProps> = ({
             asChild
             className="min-h-[44px] rounded-[12px] font-semibold px-5 shadow-none"
           >
-            <Link href="/dashboard">Go to Market</Link>
+            <Link href="/market">Go to Market</Link>
           </Button>
         </div>
       }

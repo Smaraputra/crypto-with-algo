@@ -40,13 +40,13 @@ describe('/trader/signals page', () => {
     delete process.env.ADMIN_EMAIL;
   });
 
-  it('redirects non-admin to /dashboard and does not call buildView', async () => {
+  it('redirects non-admin to /market and does not call buildView', async () => {
     process.env.ADMIN_EMAIL = 'admin@example.com';
     mockAuth.mockResolvedValue({ user: { email: 'someone@example.com' } });
 
-    await expect(SignalsPage()).rejects.toThrow('NEXT_REDIRECT:/dashboard');
+    await expect(SignalsPage()).rejects.toThrow('NEXT_REDIRECT:/market');
 
-    expect(mockRedirect).toHaveBeenCalledWith('/dashboard');
+    expect(mockRedirect).toHaveBeenCalledWith('/market');
     expect(mockBuildView).not.toHaveBeenCalled();
   });
 
@@ -55,9 +55,9 @@ describe('/trader/signals page', () => {
     vi.spyOn(console, 'error').mockImplementation(() => {});
     mockAuth.mockResolvedValue({ user: { email: 'admin@example.com' } });
 
-    await expect(SignalsPage()).rejects.toThrow('NEXT_REDIRECT:/dashboard');
+    await expect(SignalsPage()).rejects.toThrow('NEXT_REDIRECT:/market');
 
-    expect(mockRedirect).toHaveBeenCalledWith('/dashboard');
+    expect(mockRedirect).toHaveBeenCalledWith('/market');
     expect(mockBuildView).not.toHaveBeenCalled();
   });
 

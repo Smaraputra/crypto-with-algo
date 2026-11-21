@@ -70,4 +70,10 @@ describe('ResearchDetailPage', () => {
     expect(params).toHaveLength(RESEARCH_CATALOG.length);
     expect(params).toEqual(RESEARCH_CATALOG.map((entry) => ({ id: entry.id })));
   });
+
+  it('does not define score or record catalog entries to avoid static collision', () => {
+    const ids = RESEARCH_CATALOG.map((entry) => entry.id);
+    expect(ids).not.toContain('score');
+    expect(ids).not.toContain('record');
+  });
 });

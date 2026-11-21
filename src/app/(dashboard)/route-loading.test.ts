@@ -3,22 +3,22 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 const NON_ADMIN_ROUTES = [
-  'dashboard',
-  'focus',
+  'market',
+  'market/[symbol]',
   'portfolio',
   'alerts',
   'journal',
-  'signals',
+  'journal/notes',
+  'research',
+  'research/record',
   'backtest',
   'cost-check',
-  'lab',
-  'notes',
 ] as const;
 
 describe('route loading guards', () => {
   it('every non-admin dashboard route has a loading fallback', () => {
     for (const route of NON_ADMIN_ROUTES) {
-      expect(existsSync(join(__dirname, route, 'loading.tsx'))).toBe(true);
+      expect(existsSync(join(__dirname, ...route.split('/'), 'loading.tsx'))).toBe(true);
     }
   });
 

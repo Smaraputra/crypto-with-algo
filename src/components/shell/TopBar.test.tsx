@@ -47,7 +47,7 @@ describe('TopBar', () => {
 
     expect(screen.getByRole('link', { name: /CryptoWithAlgo/ })).toHaveAttribute(
       'href',
-      '/dashboard'
+      '/market'
     );
 
     const market = screen.getByRole('link', { name: 'Market' });

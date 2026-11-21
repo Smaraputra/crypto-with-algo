@@ -19,7 +19,7 @@ function firstParam(val: string | string[] | undefined): string {
 
 export default async function EnginePage(props: EnginePageProps) {
   const admin = await requireAdmin();
-  if (!admin.ok) redirect('/dashboard');
+  if (!admin.ok) redirect('/market');
 
   const sp = await props.searchParams;
   const kind = firstParam(sp.kind);

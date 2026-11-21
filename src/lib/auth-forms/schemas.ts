@@ -52,5 +52,5 @@ export function safeCallbackUrl(raw: string | null | undefined): string {
   ) {
     return raw;
   }
-  return '/dashboard';
+  return '/market';
 }

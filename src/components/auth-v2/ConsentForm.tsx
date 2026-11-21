@@ -34,7 +34,7 @@ export function ConsentForm({ title = 'Accept the terms to continue' }: ConsentF
       }
 
       await update?.({ tosAccepted: true });
-      router.push('/dashboard');
+      router.push('/market');
     } catch {
       setError('Network error. Please try again.');
     } finally {

@@ -7,8 +7,8 @@ vi.mock('@/components/signals-hub', () => ({
 }));
 
 describe('SignalsPage', () => {
-  it('defines metadata with the title "Signals and research | CryptoWithAlgo"', () => {
-    expect(metadata.title).toBe('Signals and research | CryptoWithAlgo');
+  it('defines metadata with the title "Research | CryptoWithAlgo"', () => {
+    expect(metadata.title).toBe('Research | CryptoWithAlgo');
   });
 
   it('renders the ResearchHub component', () => {

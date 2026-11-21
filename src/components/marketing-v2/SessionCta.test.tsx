@@ -20,10 +20,10 @@ describe('SessionCta', () => {
     vi.clearAllMocks();
   });
 
-  it('sends a signed-in visitor to the dashboard', () => {
+  it('sends a signed-in visitor to the app', () => {
     mockStatus('authenticated');
     render(<SessionCta />);
-    expect(screen.getByRole('link', { name: 'Open dashboard' })).toHaveAttribute('href', '/dashboard');
+    expect(screen.getByRole('link', { name: 'Open the app' })).toHaveAttribute('href', '/market');
     expect(screen.queryByText('Create a free account')).not.toBeInTheDocument();
   });
 

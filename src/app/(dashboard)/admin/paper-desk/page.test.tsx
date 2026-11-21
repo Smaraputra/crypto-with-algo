@@ -27,7 +27,7 @@ describe('/admin/paper-desk page', () => {
 
     await PaperDeskPage();
 
-    expect(mockRedirect).toHaveBeenCalledWith('/dashboard');
+    expect(mockRedirect).toHaveBeenCalledWith('/market');
   });
 
   it('redirects when ADMIN_EMAIL is unconfigured', async () => {
@@ -37,7 +37,7 @@ describe('/admin/paper-desk page', () => {
 
     await PaperDeskPage();
 
-    expect(mockRedirect).toHaveBeenCalledWith('/dashboard');
+    expect(mockRedirect).toHaveBeenCalledWith('/market');
   });
 
   it('renders for an admin', async () => {

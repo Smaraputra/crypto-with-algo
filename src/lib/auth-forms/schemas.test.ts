@@ -12,15 +12,15 @@ describe('safeCallbackUrl', () => {
     expect(safeCallbackUrl('/dashboard')).toBe('/dashboard');
   });
 
-  it('rejects off-site and malformed urls returning /dashboard', () => {
-    expect(safeCallbackUrl('https://evil.example')).toBe('/dashboard');
-    expect(safeCallbackUrl('//evil.example')).toBe('/dashboard');
-    expect(safeCallbackUrl('/\\evil.example')).toBe('/dashboard');
-    expect(safeCallbackUrl('javascript:alert(1)')).toBe('/dashboard');
-    expect(safeCallbackUrl(null)).toBe('/dashboard');
-    expect(safeCallbackUrl('')).toBe('/dashboard');
-    expect(safeCallbackUrl(undefined)).toBe('/dashboard');
-    expect(safeCallbackUrl('/path\\with\\backslash')).toBe('/dashboard');
+  it('rejects off-site and malformed urls returning /market', () => {
+    expect(safeCallbackUrl('https://evil.example')).toBe('/market');
+    expect(safeCallbackUrl('//evil.example')).toBe('/market');
+    expect(safeCallbackUrl('/\\evil.example')).toBe('/market');
+    expect(safeCallbackUrl('javascript:alert(1)')).toBe('/market');
+    expect(safeCallbackUrl(null)).toBe('/market');
+    expect(safeCallbackUrl('')).toBe('/market');
+    expect(safeCallbackUrl(undefined)).toBe('/market');
+    expect(safeCallbackUrl('/path\\with\\backslash')).toBe('/market');
   });
 });
 
