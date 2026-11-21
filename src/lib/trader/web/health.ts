@@ -79,17 +79,20 @@ function signalsItem(s: HealthInput['signals'], nowMs: number): HealthItem {
 function liveItem(venues: LiveVenueHealth[], nowMs: number): HealthItem {
   const started = venues.filter((v) => v.heartbeatAt !== null || v.enabled !== null);
   if (started.length === 0) return { service: 'live', level: 'off', label: 'not running', cause: null };
+  // One follower process runs one venue. A halt or a coin without a stop matters on any venue (a stopped
+  // venue can still hold a position); staleness and reconcile are judged on the venue that runs, the one with
+  // the newest heartbeat, so a venue left behind after a switch does not read as down for good.
   for (const v of started) {
-    let cause: string | null = null;
-    if (v.halted) cause = `halted: ${v.haltReason ?? 'no reason recorded'}`;
-    else if (v.nakedSymbols.length > 0) cause = `coins without a stop: ${v.nakedSymbols.join(', ')}`;
-    else if (v.lastReconcileOk === false) cause = 'last reconcile failed';
-    else cause = staleCause(v.heartbeatAt, nowMs, SERVICE_STALE_MS);
-    if (cause) return { service: 'live', level: 'down', label: 'live', cause: `${v.venue}: ${cause}` };
+    if (v.nakedSymbols.length > 0) return { service: 'live', level: 'down', label: 'live', cause: `${v.venue}: coins without a stop: ${v.nakedSymbols.join(', ')}` };
   }
-  const sending = started.find((v) => v.enabled === true);
-  if (sending) return { service: 'live', level: 'ok', label: `sending on ${sending.venue}`, cause: null };
-  return { service: 'live', level: 'warn', label: `dry run on ${started[0].venue}`, cause: null };
+  for (const v of started) {
+    if (v.halted) return { service: 'live', level: 'down', label: 'live', cause: `${v.venue}: halted: ${v.haltReason ?? 'no reason recorded'}` };
+  }
+  const running = [...started].sort((a, b) => (b.heartbeatAt ?? -Infinity) - (a.heartbeatAt ?? -Infinity))[0];
+  const cause = running.lastReconcileOk === false ? 'last reconcile failed' : staleCause(running.heartbeatAt, nowMs, SERVICE_STALE_MS);
+  if (cause) return { service: 'live', level: 'down', label: 'live', cause: `${running.venue}: ${cause}` };
+  if (running.enabled === true) return { service: 'live', level: 'ok', label: `sending on ${running.venue}`, cause: null };
+  return { service: 'live', level: 'warn', label: `dry run on ${running.venue}`, cause: null };
 }
 
 export function buildHealth(input: HealthInput, nowMs: number): HealthItem[] {

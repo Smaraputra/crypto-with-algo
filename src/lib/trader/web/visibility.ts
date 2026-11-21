@@ -162,9 +162,9 @@ export const ENTRY_ONLY_AUDIT_KEYS = ['orderId', 'positionId', 'symbol', 'role',
  */
 export function projectAudit(
   row: TraderAuditRecord,
-  accessOf: (book: TraderBook) => BookAccess
+  accessOf: (book: TraderBook, engineVersion: number) => BookAccess
 ): TraderAuditRecord {
-  if (row.book === null || accessOf(row.book) === 'full') return row;
+  if (row.book === null || accessOf(row.book, row.engineVersion) === 'full') return row;
   const detail: Record<string, unknown> = {};
   for (const key of ENTRY_ONLY_AUDIT_KEYS) {
     if (key in row.detail) detail[key] = row.detail[key];
@@ -231,9 +231,9 @@ export interface ExplainResult {
   [extra: string]: unknown;
 }
 
-/** The trail of one order, every part projected by the access of the order's book. */
-export function projectExplain(result: ExplainResult, accessOf: (book: TraderBook) => BookAccess) {
-  const access = accessOf(result.order.book);
+/** The trail of one order, every part projected by the access of the order's book in the order's engine version. */
+export function projectExplain(result: ExplainResult, accessOf: (book: TraderBook, engineVersion: number) => BookAccess) {
+  const access = accessOf(result.order.book, result.order.engineVersion);
   return {
     ...result,
     order: projectOrder(result.order, access),

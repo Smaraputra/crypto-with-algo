@@ -36,7 +36,7 @@ const mockData: OverviewData = {
   selection: {
     version: 1,
     window: { fromMs: 1690000000000, toMs: 1700000000000 },
-    accessWindow: { fromMs: 1690000000000, toMs: 1700000000000 },
+    accessSegments: [{ fromMs: 1690000000000, toMs: 1700000000000 }],
     versions: [1],
   },
   openPositions: [],
@@ -44,6 +44,7 @@ const mockData: OverviewData = {
   btc: { minutesAsked: 40, minutesFound: 40 },
   events: [],
   truncated: false,
+  truncatedBooks: [],
 };
 
 describe('TraderOverviewScreen', () => {
@@ -138,6 +139,7 @@ describe('TraderOverviewScreen', () => {
     const truncatedAndBtcData: OverviewData = {
       ...mockData,
       truncated: true,
+      truncatedBooks: ['t80d'],
       btc: { minutesAsked: 40, minutesFound: 28 },
     };
 
@@ -154,7 +156,7 @@ describe('TraderOverviewScreen', () => {
     render(<TraderOverviewScreen initialData={truncatedAndBtcData} />);
 
     expect(
-      screen.getByText('Some lists reached the 1,000 row read limit, so counts may be low.')
+      screen.getByText('Figures for T80-DYN cover only the newest 1,000 positions of each book, so their counts and results are not complete.')
     ).toBeInTheDocument();
     expect(
       screen.getByText(

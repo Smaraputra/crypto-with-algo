@@ -63,6 +63,11 @@ export function StatusLine({
       deploy.opensAtMs !== null
         ? `Deploy window: closed until ${formatUtcTime(deploy.opensAtMs)}`
         : 'Deploy window: closed';
+  } else if (deploy.state === 'closing') {
+    deployText =
+      deploy.opensAtMs !== null
+        ? `Deploy window: closing, next opens ${formatUtcTime(deploy.opensAtMs)}`
+        : 'Deploy window: closing';
   } else if (deploy.state === 'blocked') {
     deployText = `Deploy window: blocked, ${restingOrders} resting ${restingOrders === 1 ? 'order' : 'orders'}`;
   }

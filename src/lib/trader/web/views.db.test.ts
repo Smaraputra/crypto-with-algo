@@ -15,7 +15,7 @@ import { scorePerpBars } from '@/lib/trader/perp-score';
 import { TRADER_BOOKS, type TraderBook } from '@/lib/trader/types';
 import { ENGINE_VERSION } from '@/lib/trader/version';
 import type { BtcMinuteCache } from './btc-adjusted';
-import { TRADER_VIEWS, buildView, liveRowKind, type OverviewData, type ViewDeps } from './views';
+import { TRADER_VIEWS, buildView, liveRowKind, type OverviewData, type PositionsData, type ViewDeps } from './views';
 
 let mongoServer: MongoMemoryServer;
 
@@ -24,10 +24,11 @@ beforeAll(async () => {
   await mongoose.connect(mongoServer.getUri());
 }, 30_000);
 
+// Under a full parallel run the in-memory server can take longer than the 10 s default to stop.
 afterAll(async () => {
   await mongoose.disconnect();
   await mongoServer.stop();
-});
+}, 30_000);
 
 const M = 60_000;
 const NOW = 1795265000000;
@@ -173,7 +174,7 @@ describe('trader web views', () => {
     await ensureSignalIndexes();
     await ensureDemoIndexes();
     await seed();
-  });
+  }, 30_000);
 
   it('1. LEAK WALK: no view, with any parameter set, carries a withheld value of p1a or a static twin', async () => {
     for (const view of TRADER_VIEWS) {
@@ -241,7 +242,113 @@ describe('trader web views', () => {
   it('8. "all versions" judges access on the current engine version window alone', async () => {
     const o = (await buildView('overview', new URLSearchParams('version=all'), deps)) as OverviewData;
     expect(o.selection.window).toEqual({ fromMs: 0, toMs: NOW });
-    expect(o.selection.accessWindow).toEqual({ fromMs: V7_START, toMs: NOW });
+    expect(o.selection.accessSegments).toEqual([{ fromMs: V7_START, toMs: NOW }]);
+  });
+
+  it('9. results: a long loser counts with its own sign, rows of another version are left out of v7, manual reports net USDT, a missing P&L is not a zero', async () => {
+    const base = { ruleId: 'r', leverage: 1, liquidationPrice: null, exitPlan: { timeStopAt: null, stopPrice: null }, status: 'closed', fees: 0.1, funding: 0, exitReason: 'time stop' };
+    await TraderPosition.collection.insertMany([
+      { ...base, positionId: 'c-long-loser', book: 'control', engineVersion: 7, symbol: 'SOLUSDT', side: 'long', qty: 1, entryPrice: 100, entryT: V7_START + 200 * M, exitPrice: 90, exitT: V7_START + 205 * M, realisedPnl: -10.2 },
+      { ...base, positionId: 'c-no-pnl', book: 'control', engineVersion: 7, symbol: 'DOTUSDT', side: 'short', qty: 1, entryPrice: 5, entryT: V7_START + 210 * M, exitPrice: 4, exitT: V7_START + 215 * M, realisedPnl: null },
+      { ...base, positionId: 'c-v6', book: 'control', engineVersion: 6, symbol: 'BNBUSDT', side: 'short', qty: 1, entryPrice: 600, entryT: V7_START - 500 * M, exitPrice: 550, exitT: V7_START - 400 * M, realisedPnl: 50 },
+      { ...base, positionId: 'd-long-loser', book: 't80d', engineVersion: 7, symbol: 'SOLUSDT', side: 'long', qty: 1, entryPrice: 100, entryT: V7_START + 220 * M, exitPrice: 90, exitT: V7_START + 225 * M, realisedPnl: -10.2 },
+      { ...base, positionId: 'm-1', book: 'manual', engineVersion: 7, symbol: 'ADAUSDT', side: 'short', qty: 1, entryPrice: 1, entryT: V7_START + 230 * M, exitPrice: 0.9, exitT: V7_START + 235 * M, realisedPnl: 2 },
+    ]);
+
+    const v7 = (await buildView('overview', new URLSearchParams(), deps)) as OverviewData;
+    const row = (o: OverviewData, b: TraderBook) => o.books.find((x) => x.book === b)!;
+    // control v7: 3 (seed short) - 10.2 (long loser); the null P&L row is out of both value and n; the v6 row is out of v7.
+    expect(row(v7, 'control').result).toEqual({ basis: 'net-usdt', value: 3 - 10.2, n: 2, withheld: null });
+    expect(row(v7, 'control').closed).toBe(3);
+    expect(row(v7, 'manual').result).toMatchObject({ basis: 'net-usdt', value: 3 + 2, n: 2 });
+    // t80d: mean of +3.0303% (short 1650 to 1600) and -10% (long 100 to 90)
+    expect(row(v7, 't80d').result.value).toBeCloseTo(((1 - 1600 / 1650) * 100 + -10) / 2, 6);
+    expect(v7.directions.closed).toEqual({ long: 2, short: 13 });
+
+    const all = (await buildView('overview', new URLSearchParams('version=all'), deps)) as OverviewData;
+    expect(row(all, 'control').result).toEqual({ basis: 'net-usdt', value: 3 - 10.2 + 50, n: 3, withheld: null });
+  });
+
+  it('10. a malformed order id is a parameter error (400), not a server error', async () => {
+    await expect(buildView('explain', new URLSearchParams('orderId=bad id!'), deps)).rejects.toThrow('orderId is malformed');
+  });
+
+  /** Seeds `n` closed t80 and t80d pairs in one version: matching filled entries (same bar and coin) and closed positions. */
+  async function seedPairs(n: number, version: number, from: number, exitPrice: number) {
+    const orders: Record<string, unknown>[] = [];
+    const positions: Record<string, unknown>[] = [];
+    for (let i = 0; i < n; i++) {
+      const t = from + i * M;
+      for (const book of ['t80', 't80d'] as const) {
+        const id = `pair-${version}-${book}-${i}`;
+        orders.push({
+          orderId: `ord-${id}`, book, engineVersion: version, ruleId: `rule-${book}`, symbol: 'LINKUSDT', side: 'sell', type: 'market', role: 'entry',
+          limitPrice: null, qty: 1, status: 'filled', positionId: id, signalBarT: t - 60 * M, replacesOrderId: null, reason: 'reading below its cutoff',
+          createdAt: t, expiresAt: null, closedAt: t + 1000, closeReason: null,
+        });
+        positions.push({
+          positionId: id, book, engineVersion: version, ruleId: `rule-${book}`, symbol: 'LINKUSDT', side: 'short', qty: 1, entryPrice: 10, entryT: t,
+          leverage: 1, liquidationPrice: 20, exitPlan: { timeStopAt: t + 16 * 60 * M, stopPrice: null }, status: 'closed', exitPrice, exitT: t + 30 * M,
+          exitReason: 'time stop reached', fees: 0.01, funding: 0, realisedPnl: (10 - exitPrice) * 1,
+        });
+      }
+    }
+    await TraderOrder.collection.insertMany(orders);
+    await TraderPosition.collection.insertMany(positions);
+  }
+
+  it('11. a static twin opens at 100 closed pairs in ITS OWN version only: v6 rows, "all" summaries and audit or order detail stay withheld', async () => {
+    await seedPairs(100, 7, V7_START + 250 * M, 9.5);
+    await seedPairs(3, 6, V7_START - 9_000_000, 77.777);
+    // An exit of a v6 t80 position made by the v7 engine: its audit row says v7, its position says v6.
+    await TraderAudit.collection.insertOne({
+      t: V7_START + 1000, kind: 'position_closed', caller: 'engine', engineVersion: 7, book: 't80', symbol: 'LINKUSDT',
+      detail: { positionId: 'pair-6-t80-0', price: 66.666, realisedPnl: 55.555 },
+    });
+
+    const v7 = (await buildView('overview', new URLSearchParams(), deps)) as OverviewData;
+    const t80 = v7.books.find((b) => b.book === 't80')!;
+    expect(t80.pairs).toEqual({ signal: 't80', closed: 100, min: 100 });
+    expect(t80.access).toBe('full');
+    expect(t80.result.basis).toBe('gross-pct');
+
+    const closed = (await buildView('positions', new URLSearchParams('status=closed&book=t80&version=all'), deps)) as PositionsData;
+    const byId = new Map(closed.closed.map((r) => [r.position.positionId, r]));
+    expect(byId.get('pair-7-t80-0')!.access).toBe('full');
+    expect('exitPrice' in byId.get('pair-7-t80-0')!.position).toBe(true);
+    expect(byId.get('pair-6-t80-0')!.access).toBe('entry-only');
+    expect('exitPrice' in byId.get('pair-6-t80-0')!.position).toBe(false);
+
+    const all = (await buildView('overview', new URLSearchParams('version=all'), deps)) as OverviewData;
+    expect(all.books.find((b) => b.book === 't80')!.result).toMatchObject({ basis: 'withheld', withheld: 'pairs' });
+    const v6 = (await buildView('overview', new URLSearchParams('version=6'), deps)) as OverviewData;
+    expect(v6.books.find((b) => b.book === 't80')!.result).toMatchObject({ basis: 'withheld' });
+
+    for (const view of ['overview', 'engine'] as const) {
+      const out = JSON.stringify(await buildView(view, new URLSearchParams(view === 'engine' ? 'kind=position_closed' : ''), deps));
+      expect({ view, leak: ['66.666', '55.555', '77.777'].filter((x) => out.includes(x)) }).toEqual({ view, leak: [] });
+    }
+    const trail = JSON.stringify(await buildView('explain', new URLSearchParams('orderId=ord-pair-7-t80-0'), deps));
+    expect(trail).not.toContain('"exitPrice"');
+    expect(trail).not.toContain('"realisedPnl"');
+
+    const book7 = (await buildView('book', new URLSearchParams('book=t80'), deps)) as { performance: { closedTrades: number; netPnl: number | null } | null; exitReasons: Record<string, number> };
+    // v7 figures cover v7 rows only (100 pairs plus the seeded v7 position), never the v6 rows closed later.
+    expect(book7.performance!.closedTrades).toBe(101);
+    expect(book7.exitReasons.time_stop).toBe(100);
+  });
+
+  it('12. the read limit applies per book: a book with 1,000 closed rows is named, and the other books keep all their rows', async () => {
+    const rows = Array.from({ length: 1000 }, (_, i) => ({
+      positionId: `bulk-${i}`, book: 't80d', engineVersion: 7, ruleId: 'r', symbol: 'ADAUSDT', side: 'short', qty: 1, entryPrice: 1, entryT: V7_START + i * 1000,
+      leverage: 1, liquidationPrice: 2, exitPlan: { timeStopAt: null, stopPrice: null }, status: 'closed', exitPrice: 0.99, exitT: V7_START + i * 1000 + 500,
+      exitReason: 'protective stop', fees: 0, funding: 0, realisedPnl: 0.01,
+    }));
+    await TraderPosition.collection.insertMany(rows);
+    const o = (await buildView('overview', new URLSearchParams(), deps)) as OverviewData;
+    expect(o.truncated).toBe(true);
+    expect(o.truncatedBooks).toEqual(['t80d']);
+    expect(o.books.find((b) => b.book === 'control')!.result).toEqual({ basis: 'net-usdt', value: 3, n: 1, withheld: null });
   });
 
   it('7. live rows: a disabled end is "would have sent", any other end is "skipped", anything else is a trade', () => {

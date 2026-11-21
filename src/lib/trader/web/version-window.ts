@@ -10,16 +10,32 @@ export interface VersionWindow {
 }
 
 /**
- * The time span of one engine version: from its first start to the first start of a HIGHER version after
- * it, or to `nowMs`. A rollback start of an older version does not end a newer window (rows of the two
- * series are told apart by their own engineVersion field). 'all' spans every version. Null when the
- * version never started, so the page can say "window unknown" instead of guessing.
+ * The time spans in which one engine version ran: each start of the version that follows a start of another
+ * version (or is the first start) opens a segment, which ends at the next start of any OTHER version, or at
+ * `nowMs`. A restart of the same version continues its segment. After a rollback and a return the version has
+ * two segments and the rollback's span belongs to neither, so pairs counted by time are never mixed across
+ * versions. 'all' is one span from 0 to now. An empty list when the version never started.
  */
+export function versionSegments(starts: readonly EngineStart[], version: number | 'all', nowMs: number): VersionWindow[] {
+  if (version === 'all') return [{ fromMs: 0, toMs: nowMs }];
+  const sorted = [...starts].sort((a, b) => a.t - b.t);
+  const segments: VersionWindow[] = [];
+  let openFrom: number | null = null;
+  for (const s of sorted) {
+    if (s.engineVersion === version) {
+      if (openFrom === null) openFrom = s.t;
+    } else if (openFrom !== null) {
+      segments.push({ fromMs: openFrom, toMs: s.t });
+      openFrom = null;
+    }
+  }
+  if (openFrom !== null) segments.push({ fromMs: openFrom, toMs: nowMs });
+  return segments;
+}
+
+/** The overall span of a version (its first start to the end of its last segment), or null when it never started. */
 export function versionWindow(starts: readonly EngineStart[], version: number | 'all', nowMs: number): VersionWindow | null {
-  if (version === 'all') return { fromMs: 0, toMs: nowMs };
-  const own = starts.filter((s) => s.engineVersion === version);
-  if (own.length === 0) return null;
-  const fromMs = Math.min(...own.map((s) => s.t));
-  const later = starts.filter((s) => s.engineVersion > version && s.t > fromMs).map((s) => s.t);
-  return { fromMs, toMs: later.length > 0 ? Math.min(...later) : nowMs };
+  const segments = versionSegments(starts, version, nowMs);
+  if (segments.length === 0) return null;
+  return { fromMs: segments[0].fromMs, toMs: segments[segments.length - 1].toMs };
 }

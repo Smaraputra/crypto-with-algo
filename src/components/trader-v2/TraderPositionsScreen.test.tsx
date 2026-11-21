@@ -21,7 +21,7 @@ const mockData: PositionsData = {
   selection: {
     version: 1,
     window: { fromMs: 1690000000000, toMs: 1700000000000 },
-    accessWindow: { fromMs: 1690000000000, toMs: 1700000000000 },
+    accessSegments: [{ fromMs: 1690000000000, toMs: 1700000000000 }],
     versions: [1],
   },
   open: [],

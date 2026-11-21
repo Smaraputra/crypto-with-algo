@@ -67,7 +67,8 @@ export type TraderCallVia = 'cli' | 'api' | 'web';
 /**
  * The commands the web pages may run (owner 2026-11-21: "no trade actions should happen in the website").
  * Pinned on its own, not derived from READ_COMMANDS: evaluate scores bars and calls outside services, and
- * account asks the venue for a quote per open coin and returns a book's equity (Opus review 2026-11-21).
+ * account asks the venue for a quote per open coin and returns a book's equity, and performance selects positions
+ * by exit time across engine versions and returns a book's net P&L (Opus reviews 2026-11-21).
  */
 export const WEB_READ_COMMANDS = [
   'status',
@@ -77,7 +78,6 @@ export const WEB_READ_COMMANDS = [
   'funding',
   'scores',
   'explain',
-  'performance',
   'audit',
   'changes',
   'demo',

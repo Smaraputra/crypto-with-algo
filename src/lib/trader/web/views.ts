@@ -5,7 +5,7 @@
  */
 import { runTraderCommand, defaultTraderDeps, type TraderCliDeps } from '@/lib/trader/commands';
 import type { TraderCommand } from '@/lib/trader/cli-core';
-import { PAIR_MIN_N, PAIR_SIGNALS, type PairReport, type PairSignal } from '@/lib/trader/pairs';
+import { PAIR_MIN_N, PAIR_SIGNALS, exitCategory as pairExitCategory, type PairReport, type PairSignal } from '@/lib/trader/pairs';
 import { BOOK_RULES, type BookRuleConfig } from '@/lib/trader/rules-tail';
 import { describeControlRule, describeFlipRule, describeTailRule } from '@/lib/trader/signals/types';
 import type { SignalRecord } from '@/lib/trader/signals/record';
@@ -13,7 +13,6 @@ import type { TraderSignalRecord, TraderSignalState } from '@/lib/trader/signals
 import type { TraderDemoOrderRecord, TraderDemoState } from '@/lib/trader/demo/types';
 import type { DemoSummary } from '@/lib/trader/demo/plan';
 import type { LiveSummary } from '@/lib/trader/live/summary';
-import type { BookPerformance } from '@/lib/trader/queries';
 import type { LiveState, LiveTradeRecord, LiveOrderRecord } from '@/lib/trader/live/types';
 import { ENGINE_VERSION, ENGINE_CHANGES } from '@/lib/trader/version';
 import {
@@ -29,9 +28,11 @@ import { deployWindow, type DeployWindow } from './deploy-window';
 import { buildHealth, type HealthItem } from './health';
 import { getMarketContext, type MarketContext } from './market-context';
 import { getMarks } from './marks';
-import { versionWindow, type VersionWindow } from './version-window';
+import { versionSegments, versionWindow, type VersionWindow } from './version-window';
 import {
+  FULL_ACCESS_BOOKS,
   accessFor,
+  isStaticTwin,
   projectAudit,
   projectBtcBook,
   projectExplain,
@@ -79,16 +80,47 @@ const NOISE_AUDIT_KINDS: ReadonlySet<string> = new Set(['evaluate', 'api_call', 
 
 /** The one way a view reads the trader. `via` is fixed to 'web' here and nowhere else. */
 async function read<T>(deps: ViewDeps, command: TraderCommand): Promise<T> {
-  if (command.name === 'performance') {
-    throw new Error('performance is read through readPerformance, which checks the book access first');
-  }
   return (await runTraderCommand({ command, caller: 'web' }, deps.trader, 'web')) as T;
 }
 
-/** A book's performance (net P&L, fees, funding): only for a full-access book, never for an entry-only one. */
-async function readPerformance(deps: ViewDeps, ctx: AccessContext, book: TraderBook, window: VersionWindow | null): Promise<BookPerformance | null> {
-  if (ctx.accessOf(book) !== 'full' || window === null) return null;
-  return (await runTraderCommand({ command: { name: 'performance', book, fromMs: window.fromMs, toMs: window.toMs }, caller: 'web' }, deps.trader, 'web')) as BookPerformance;
+/**
+ * A book's figures over its own rows of the selected version (positions filtered by their engineVersion, entry
+ * orders likewise). Not the engine's `performance` read: that one selects positions by exit time, so a position
+ * opened under one version and closed under the next would be counted in the wrong version.
+ */
+export interface BookFigures {
+  closedTrades: number;
+  /** Closed positions with a recorded P&L, and how many of those are above 0. */
+  withPnl: number;
+  wins: number;
+  hitRate: number | null;
+  netPnl: number | null;
+  fees: number | null;
+  funding: number | null;
+  avgHoldMs: number | null;
+  entryOrders: { filled: number; expired: number; cancelled: number; rejected: number; resting: number };
+}
+
+export function bookFigures(closed: readonly TraderPositionRecord[], orders: readonly TraderOrderRecord[]): BookFigures {
+  const withPnl = closed.filter((p) => typeof p.realisedPnl === 'number');
+  const sum = (xs: number[]) => (xs.length === 0 ? null : xs.reduce((a, b) => a + b, 0));
+  const holds = closed.filter((p) => typeof p.exitT === 'number').map((p) => (p.exitT as number) - p.entryT);
+  const entryOrders = { filled: 0, expired: 0, cancelled: 0, rejected: 0, resting: 0 };
+  for (const o of orders) {
+    if (o.role === 'entry' && o.status in entryOrders) entryOrders[o.status as keyof typeof entryOrders] += 1;
+  }
+  const wins = withPnl.filter((p) => (p.realisedPnl as number) > 0).length;
+  return {
+    closedTrades: closed.length,
+    withPnl: withPnl.length,
+    wins,
+    hitRate: withPnl.length === 0 ? null : wins / withPnl.length,
+    netPnl: sum(withPnl.map((p) => p.realisedPnl as number)),
+    fees: sum(closed.filter((p) => typeof p.fees === 'number').map((p) => p.fees)),
+    funding: sum(closed.filter((p) => typeof p.funding === 'number').map((p) => p.funding)),
+    avgHoldMs: holds.length === 0 ? null : holds.reduce((a, b) => a + b, 0) / holds.length,
+    entryOrders,
+  };
 }
 
 // ----- Version and access -----
@@ -97,10 +129,10 @@ export interface VersionSelection {
   version: number | 'all';
   window: VersionWindow | null;
   /**
-   * The window the book access is judged on. Versions are not one series, so 'all' is judged on the current
-   * engine version alone: pairs summed across versions never unlock a static twin.
+   * The spans the book access is judged on: every segment in which the judged version ran (the selected one, or
+   * the current one for 'all'). Versions are not one series, so pairs of another version never count.
    */
-  accessWindow: VersionWindow | null;
+  accessSegments: VersionWindow[];
   /** Every version that has started, newest first, for the selector. */
   versions: number[];
 }
@@ -120,7 +152,7 @@ async function selectVersion(deps: ViewDeps, version: number | 'all', nowMs: num
   return {
     version,
     window: versionWindow(points, version, nowMs),
-    accessWindow: versionWindow(points, version === 'all' ? ENGINE_VERSION : version, nowMs),
+    accessSegments: versionSegments(points, version === 'all' ? ENGINE_VERSION : version, nowMs),
     versions,
   };
 }
@@ -130,24 +162,77 @@ type PairRead = { signal: PairSignal } & PairReport;
 interface AccessContext {
   pairs: Record<PairSignal, PairRead | null>;
   closedPairs: Partial<Record<PairSignal, number>>;
-  accessOf: (book: TraderBook) => BookAccess;
+  /** The one engine version whose pair counts are known: the selected version, or the current one for 'all'. */
+  accessVersion: number;
+  /**
+   * The access of one ROW. The owner's rule counts 100 closed pairs within ONE engine version, so a static
+   * twin's row is judged on the pair count of its own version, and only that version's count is read here:
+   * a row of any other version stays entry-only (fail closed).
+   */
+  rowAccess: (book: TraderBook, engineVersion: number) => BookAccess;
+  /**
+   * The access of a book's SUMMARY over the selected rows (result, beat-BTC means, performance). Under 'all'
+   * the rows mix versions, so a static twin's summary stays entry-only whatever any one version's count.
+   */
+  bookAccess: (book: TraderBook) => BookAccess;
+  /**
+   * The access of an audit row or an order trail. A static twin's detail stays entry-only even once it is open:
+   * an exit order, fill or audit row carries the version of the engine that CLOSED the position, which can be a
+   * newer one than the version the position was opened (and is judged) in.
+   */
+  detailAccess: (book: TraderBook, engineVersion: number) => BookAccess;
 }
 
-/** The pair reports of the access window. An unknown window reads no pair, so every static twin stays entry-only. */
-async function accessContext(deps: ViewDeps, sel: VersionSelection): Promise<AccessContext> {
-  const signals = Object.keys(PAIR_SIGNALS) as PairSignal[];
-  const pairs = {} as Record<PairSignal, PairRead | null>;
-  const closedPairs: Partial<Record<PairSignal, number>> = {};
-  for (const signal of signals) {
-    if (!sel.accessWindow) {
-      pairs[signal] = null;
-      continue;
-    }
-    const report = await read<PairRead>(deps, { name: 'pairs', signal, fromMs: sel.accessWindow.fromMs, toMs: sel.accessWindow.toMs });
-    pairs[signal] = report;
-    closedPairs[signal] = report.closedPairs;
+/** The access functions for one set of pair counts. Pure, exported for its tests. */
+export function makeAccess(
+  closedPairs: Partial<Record<PairSignal, number>>,
+  accessVersion: number,
+  selected: number | 'all'
+): Pick<AccessContext, 'rowAccess' | 'bookAccess' | 'detailAccess'> {
+  const rowAccess = (book: TraderBook, engineVersion: number): BookAccess => {
+    if (FULL_ACCESS_BOOKS.has(book)) return 'full';
+    if (engineVersion !== accessVersion) return 'entry-only';
+    return accessFor(book, closedPairs);
+  };
+  const bookAccess = (book: TraderBook): BookAccess => {
+    if (FULL_ACCESS_BOOKS.has(book)) return 'full';
+    if (selected === 'all') return 'entry-only';
+    return accessFor(book, closedPairs);
+  };
+  const detailAccess = (book: TraderBook, engineVersion: number): BookAccess =>
+    isStaticTwin(book) ? 'entry-only' : rowAccess(book, engineVersion);
+  return { rowAccess, bookAccess, detailAccess };
+}
+
+/** The closed pairs of each signal from its pair report (closed pairs, never entered ones). Pure, exported for its tests. */
+export function closedPairsOf(pairs: Record<PairSignal, Pick<PairReport, 'closedPairs'> | null>): Partial<Record<PairSignal, number>> {
+  const out: Partial<Record<PairSignal, number>> = {};
+  for (const [signal, report] of Object.entries(pairs) as [PairSignal, Pick<PairReport, 'closedPairs'> | null][]) {
+    if (report) out[signal] = report.closedPairs;
   }
-  return { pairs, closedPairs, accessOf: (book) => accessFor(book, closedPairs) };
+  return out;
+}
+
+/**
+ * The pair reports of the judged version, read per segment (pairs are keyed by entry time, so segments never
+ * share a pair) and summed into the closed-pair count. The report shown is the newest segment's, with the
+ * summed closed count. No segment means no pair, so every static twin stays entry-only.
+ */
+async function accessContext(deps: ViewDeps, sel: VersionSelection): Promise<AccessContext> {
+  const pairs = {} as Record<PairSignal, PairRead | null>;
+  for (const signal of Object.keys(PAIR_SIGNALS) as PairSignal[]) {
+    let newest: PairRead | null = null;
+    let closedSum = 0;
+    for (const seg of sel.accessSegments) {
+      const report = await read<PairRead>(deps, { name: 'pairs', signal, fromMs: seg.fromMs, toMs: seg.toMs });
+      closedSum += report.closedPairs;
+      newest = report;
+    }
+    pairs[signal] = newest ? { ...newest, closedPairs: closedSum } : null;
+  }
+  const closedPairs = closedPairsOf(pairs);
+  const accessVersion = sel.version === 'all' ? ENGINE_VERSION : sel.version;
+  return { pairs, closedPairs, accessVersion, ...makeAccess(closedPairs, accessVersion, sel.version) };
 }
 
 function inVersion(row: { engineVersion: number }, version: number | 'all'): boolean {
@@ -156,7 +241,22 @@ function inVersion(row: { engineVersion: number }, version: number | 'all'): boo
 
 async function readPositions(deps: ViewDeps, q: { book?: TraderBook; status?: 'open' | 'closed' }) {
   const rows = await read<TraderPositionRecord[]>(deps, { name: 'positions', ...q, limit: ROW_CAP });
-  return { rows, truncated: rows.length >= ROW_CAP };
+  return { rows, truncated: rows.length >= ROW_CAP, truncatedBooks: rows.length >= ROW_CAP && q.book ? [q.book] : [] };
+}
+
+/**
+ * Positions of every book, read ONE BOOK AT A TIME so the read limit applies per book: a busy book cannot push
+ * another book's rows out of the read. `truncatedBooks` names every book that reached the limit.
+ */
+async function readPositionsAllBooks(deps: ViewDeps, status: 'open' | 'closed') {
+  const rows: TraderPositionRecord[] = [];
+  const truncatedBooks: TraderBook[] = [];
+  for (const book of TRADER_BOOKS) {
+    const read1 = await readPositions(deps, { book, status });
+    rows.push(...read1.rows);
+    if (read1.truncated) truncatedBooks.push(book);
+  }
+  return { rows, truncated: truncatedBooks.length > 0, truncatedBooks };
 }
 
 // ----- Shared pieces -----
@@ -174,11 +274,11 @@ function sideSign(side: string): number {
   return side === 'long' ? 1 : -1;
 }
 
-async function openPositionRows(deps: ViewDeps, open: TraderPositionRecord[], accessOf: (b: TraderBook) => BookAccess): Promise<OpenPositionRow[]> {
-  const fullSymbols = open.filter((p) => accessOf(p.book) === 'full').map((p) => p.symbol);
+async function openPositionRows(deps: ViewDeps, open: TraderPositionRecord[], accessOf: (b: TraderBook, v: number) => BookAccess): Promise<OpenPositionRow[]> {
+  const fullSymbols = open.filter((p) => accessOf(p.book, p.engineVersion) === 'full').map((p) => p.symbol);
   const marks = fullSymbols.length > 0 ? await deps.marks(fullSymbols) : {};
   return open.map((p) => {
-    const access = accessOf(p.book);
+    const access = accessOf(p.book, p.engineVersion);
     if (access === 'entry-only') {
       return { position: projectPosition(p, access), access, mark: null, unrealisedUsdt: null, unrealisedPct: null };
     }
@@ -194,7 +294,7 @@ async function openPositionRows(deps: ViewDeps, open: TraderPositionRecord[], ac
   });
 }
 
-function recentEvents(rows: TraderAuditRecord[], accessOf: (b: TraderBook) => BookAccess, limit: number): TraderAuditRecord[] {
+function recentEvents(rows: TraderAuditRecord[], accessOf: (b: TraderBook, v: number) => BookAccess, limit: number): TraderAuditRecord[] {
   return rows.filter((r) => !NOISE_AUDIT_KINDS.has(r.kind)).slice(0, limit).map((r) => projectAudit(r, accessOf));
 }
 
@@ -239,6 +339,8 @@ export interface OverviewData {
   btc: { minutesAsked: number; minutesFound: number };
   events: TraderAuditRecord[];
   truncated: boolean;
+  /** Books whose positions reached the per-book read limit: their figures cover only their newest rows. */
+  truncatedBooks: TraderBook[];
 }
 
 const RULE_TAGS: Record<TraderBook, string> = {
@@ -269,8 +371,11 @@ function resultOf(book: TraderBook, access: BookAccess, closed: TraderPositionRe
   if (access === 'entry-only') return { basis: 'withheld', value: null, n: closed.length, withheld: withheldReason(book) };
   if (closed.length === 0) return { basis: 'none', value: null, n: 0, withheld: null };
   if (NET_USDT_BOOKS.has(book)) {
-    const net = closed.reduce((s, p) => s + (p.realisedPnl ?? 0), 0);
-    return { basis: 'net-usdt', value: net, n: closed.length, withheld: null };
+    // A closed position without a recorded P&L is left out (and out of n), never counted as a zero.
+    const recorded = closed.filter((p) => typeof p.realisedPnl === 'number');
+    if (recorded.length === 0) return { basis: 'none', value: null, n: 0, withheld: null };
+    const net = recorded.reduce((sum, p) => sum + (p.realisedPnl as number), 0);
+    return { basis: 'net-usdt', value: net, n: recorded.length, withheld: null };
   }
   const gross = closed
     .filter((p) => typeof p.exitPrice === 'number' && p.entryPrice > 0)
@@ -317,8 +422,8 @@ export async function buildOverview(deps: ViewDeps, params: URLSearchParams): Pr
   );
   const restingOrders = status.books.reduce((s, b) => s + b.restingOrders, 0);
 
-  const openRead = await readPositions(deps, { status: 'open' });
-  const closedRead = await readPositions(deps, { status: 'closed' });
+  const openRead = await readPositionsAllBooks(deps, 'open');
+  const closedRead = await readPositionsAllBooks(deps, 'closed');
   const open = openRead.rows;
   const closedAll = closedRead.rows.filter((p) => inVersion(p, sel.version));
   const openInVersion = open.filter((p) => inVersion(p, sel.version));
@@ -327,7 +432,7 @@ export async function buildOverview(deps: ViewDeps, params: URLSearchParams): Pr
   const btcByBook = new Map(btc.books.map((b) => [b.book, b]));
 
   const books: BookRow[] = TRADER_BOOKS.map((book) => {
-    const access = ctx.accessOf(book);
+    const access = ctx.bookAccess(book);
     const bookOpen = openInVersion.filter((p) => p.book === book);
     const bookClosed = closedAll.filter((p) => p.book === book);
     const all = [...bookOpen, ...bookClosed];
@@ -349,7 +454,7 @@ export async function buildOverview(deps: ViewDeps, params: URLSearchParams): Pr
     };
   });
 
-  const audit = await read<TraderAuditRecord[]>(deps, { name: 'audit', limit: 200 });
+  const audit = await read<TraderAuditRecord[]>(deps, { name: 'audit', limit: ROW_CAP });
 
   return {
     nowMs,
@@ -363,11 +468,12 @@ export async function buildOverview(deps: ViewDeps, params: URLSearchParams): Pr
       closed: { long: closedAll.filter((p) => p.side === 'long').length, short: closedAll.filter((p) => p.side === 'short').length },
     },
     selection: sel,
-    openPositions: await openPositionRows(deps, open, ctx.accessOf),
+    openPositions: await openPositionRows(deps, open, ctx.rowAccess),
     books,
     btc: { minutesAsked: btc.minutesAsked, minutesFound: btc.minutesFound },
-    events: recentEvents(audit, ctx.accessOf, 20),
+    events: recentEvents(audit, ctx.detailAccess, 20),
     truncated: openRead.truncated || closedRead.truncated,
+    truncatedBooks: [...new Set([...openRead.truncatedBooks, ...closedRead.truncatedBooks])],
   };
 }
 
@@ -397,14 +503,16 @@ export async function buildPositions(deps: ViewDeps, params: URLSearchParams): P
   if (status !== null && status !== '' && status !== 'open' && status !== 'closed') throw new ViewParamError('status must be open or closed');
 
   const keep = (p: TraderPositionRecord) => inVersion(p, sel.version) && (symbol === null || p.symbol === symbol);
-  const openRead = status === 'closed' ? { rows: [], truncated: false } : await readPositions(deps, { book, status: 'open' });
-  const closedRead = status === 'open' ? { rows: [], truncated: false } : await readPositions(deps, { book, status: 'closed' });
+  const none = { rows: [] as TraderPositionRecord[], truncated: false, truncatedBooks: [] as TraderBook[] };
+  const readSide = (side: 'open' | 'closed') => (book ? readPositions(deps, { book, status: side }) : readPositionsAllBooks(deps, side));
+  const openRead = status === 'closed' ? none : await readSide('open');
+  const closedRead = status === 'open' ? none : await readSide('closed');
   return {
     nowMs,
     selection: sel,
-    open: await openPositionRows(deps, openRead.rows.filter(keep), ctx.accessOf),
+    open: await openPositionRows(deps, openRead.rows.filter(keep), ctx.rowAccess),
     closed: closedRead.rows.filter(keep).map((p) => {
-      const access = ctx.accessOf(p.book);
+      const access = ctx.rowAccess(p.book, p.engineVersion);
       return { position: projectPosition(p, access), access };
     }),
     truncated: openRead.truncated || closedRead.truncated,
@@ -416,11 +524,12 @@ export async function buildPositions(deps: ViewDeps, params: URLSearchParams): P
 export async function buildExplain(deps: ViewDeps, params: URLSearchParams) {
   const orderId = params.get('orderId');
   if (!orderId) throw new ViewParamError('orderId is required');
+  if (!/^[A-Za-z0-9-]{1,64}$/.test(orderId)) throw new ViewParamError('orderId is malformed');
   const nowMs = deps.now();
   const sel = await selectVersion(deps, ENGINE_VERSION, nowMs);
   const ctx = await accessContext(deps, sel);
   const result = await read<ExplainResult | null>(deps, { name: 'explain', orderId });
-  return { nowMs, explain: result ? projectExplain(result, ctx.accessOf) : null };
+  return { nowMs, explain: result ? projectExplain(result, ctx.detailAccess) : null };
 }
 
 // ----- Book -----
@@ -440,7 +549,7 @@ export interface BookData {
   result: BookResult;
   btc: ReturnType<typeof projectBtcBook> | null;
   pair: (PairRead & { min: number }) | null;
-  performance: BookPerformance | null;
+  performance: BookFigures | null;
   positions: { position: ReturnType<typeof projectPosition>; access: BookAccess }[];
   truncated: boolean;
 }
@@ -452,14 +561,9 @@ function describeRule(rule: BookRuleConfig | undefined): string {
   return describeFlipRule(rule);
 }
 
+/** The exit category of a position: the pair report's own rule, so both read the same reason the same way. */
 function exitCategory(reason: string | null): string {
-  if (!reason) return 'not recorded';
-  const r = reason.toLowerCase();
-  if (r.includes('time')) return 'time';
-  if (r.includes('stop')) return 'stop';
-  if (r.includes('liquidat')) return 'liquidation';
-  if (r.includes('flatten')) return 'flatten';
-  return 'information';
+  return pairExitCategory(reason);
 }
 
 export async function buildBook(deps: ViewDeps, params: URLSearchParams): Promise<BookData> {
@@ -468,7 +572,7 @@ export async function buildBook(deps: ViewDeps, params: URLSearchParams): Promis
   const nowMs = deps.now();
   const sel = await selectVersion(deps, parseVersion(params.get('version')), nowMs);
   const ctx = await accessContext(deps, sel);
-  const access = ctx.accessOf(book);
+  const access = ctx.bookAccess(book);
   const rule = BOOK_RULES.find((r) => r.book === book);
 
   const openRead = await readPositions(deps, { book, status: 'open' });
@@ -479,7 +583,7 @@ export async function buildBook(deps: ViewDeps, params: URLSearchParams): Promis
 
   const orders = (await read<TraderOrderRecord[]>(deps, { name: 'orders', book, limit: ROW_CAP })).filter((o) => inVersion(o, sel.version));
   const orderCounts: Record<string, number> = {};
-  for (const o of orders.map((row) => projectOrder(row, access))) {
+  for (const o of orders.map((row) => projectOrder(row, ctx.rowAccess(row.book, row.engineVersion)))) {
     const key = `${o.role} ${o.type} ${o.status}`;
     orderCounts[key] = (orderCounts[key] ?? 0) + 1;
   }
@@ -491,7 +595,7 @@ export async function buildBook(deps: ViewDeps, params: URLSearchParams): Promis
 
   const signal = staticSignalOf(book);
   const pairRead = signal ? ctx.pairs[signal] : null;
-  const staticAccess = signal ? ctx.accessOf(PAIR_SIGNALS[signal].staticBook) : 'full';
+  const staticAccess = signal ? ctx.bookAccess(PAIR_SIGNALS[signal].staticBook) : 'full';
   const pair = pairRead ? { ...projectPairReport(pairRead, staticAccess), min: PAIR_MIN_N } : null;
 
   let btcBook: ReturnType<typeof projectBtcBook> | null = null;
@@ -501,7 +605,7 @@ export async function buildBook(deps: ViewDeps, params: URLSearchParams): Promis
     btcBook = found ? projectBtcBook(found, access) : null;
   }
 
-  const performance = await readPerformance(deps, ctx, book, sel.window);
+  const performance = access === 'full' ? bookFigures(closed, orders) : null;
 
   return {
     nowMs,
@@ -525,7 +629,10 @@ export async function buildBook(deps: ViewDeps, params: URLSearchParams): Promis
     btc: btcBook,
     pair,
     performance,
-    positions: all.slice(0, 200).map((p) => ({ position: projectPosition(p, access), access })),
+    positions: all.slice(0, 200).map((p) => {
+      const rowAccess = ctx.rowAccess(p.book, p.engineVersion);
+      return { position: projectPosition(p, rowAccess), access: rowAccess };
+    }),
     truncated: openRead.truncated || closedRead.truncated,
   };
 }
@@ -570,12 +677,13 @@ export async function buildSignals(deps: ViewDeps) {
     posts: raw.posts,
     note: raw.note,
     records: raw.records.map((r) => {
-      const access = ctx.accessOf(r.book);
+      // A record spans every version (the notifier's newest closed signals), so only a full-access book shows it.
+      const access: BookAccess = FULL_ACCESS_BOOKS.has(r.book) ? 'full' : 'entry-only';
       return { ...r, access, withheld: access === 'entry-only' ? withheldReason(r.book) : null, record: projectSignalRecord(r.record, access) };
     }),
     signals: raw.signals.map((s) => {
       // A signal row names its book as a plain string; a name the engine does not know is treated as withheld.
-      const access: BookAccess = (TRADER_BOOKS as readonly string[]).includes(s.book) ? ctx.accessOf(s.book as TraderBook) : 'entry-only';
+      const access: BookAccess = (TRADER_BOOKS as readonly string[]).includes(s.book) ? ctx.rowAccess(s.book as TraderBook, s.engineVersion) : 'entry-only';
       return { signal: projectSignal(s, access), access };
     }),
   };
@@ -594,7 +702,7 @@ export async function buildEngine(deps: ViewDeps, params: URLSearchParams) {
     engineVersion: ENGINE_VERSION,
     changes: ENGINE_CHANGES,
     starts: starts.map((s) => ({ t: s.t, engineVersion: s.engineVersion, appendReadings: s.detail.appendReadings ?? null })),
-    audit: audit.map((r) => projectAudit(r, ctx.accessOf)),
+    audit: audit.map((r) => projectAudit(r, ctx.detailAccess)),
   };
 }
 

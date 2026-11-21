@@ -99,6 +99,19 @@ describe('/trader/positions page', () => {
     expect(result).toBeTruthy();
   });
 
+  it('without a version in the URL it hands the screen the version the server used, so the server data is reused', async () => {
+    process.env.ADMIN_EMAIL = 'admin@example.com';
+    mockAuth.mockResolvedValue({ user: { email: 'admin@example.com' } });
+    mockBuildView.mockResolvedValue({ selection: { version: 7 }, open: [], closed: [] });
+
+    const result = (await PositionsPage({ searchParams: Promise.resolve({}) })) as React.ReactElement<{
+      initialFilters: { book: string; status: string; symbol: string; version: string };
+    }>;
+
+    expect((mockBuildView.mock.calls[0][1] as URLSearchParams).get('version')).toBeNull();
+    expect(result.props.initialFilters).toEqual({ book: '', status: '', symbol: '', version: '7' });
+  });
+
   it('calls notFound when buildView throws ViewParamError', async () => {
     process.env.ADMIN_EMAIL = 'admin@example.com';
     mockAuth.mockResolvedValue({ user: { email: 'admin@example.com' } });

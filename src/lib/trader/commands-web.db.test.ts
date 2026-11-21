@@ -22,10 +22,11 @@ beforeAll(async () => {
   await mongoose.connect(mongoServer.getUri());
 }, 30_000);
 
+// Under a full parallel run the in-memory server can take longer than the 10 s default to stop.
 afterAll(async () => {
   await mongoose.disconnect();
   await mongoServer.stop();
-});
+}, 30_000);
 
 beforeEach(async () => {
   await mongoose.connection.db?.dropDatabase();
@@ -76,12 +77,13 @@ const REFUSED: TraderCommand[] = [
   { name: 'evaluate', symbol: 'BTCUSDT' },
   { name: 'account', book: 'p1a' },
   { name: 'account', book: 'control' },
+  { name: 'performance', book: 'p1a', fromMs: 0, toMs: fixedNow },
 ];
 
 describe('runTraderCommand via web', () => {
-  it('1. WEB_READ_COMMANDS is exactly the pinned read list (no evaluate, no account), and holds no control name', () => {
+  it('1. WEB_READ_COMMANDS is exactly the pinned read list (no evaluate, no account, no performance), and holds no control name', () => {
     expect([...WEB_READ_COMMANDS].sort()).toEqual(
-      ['audit', 'changes', 'demo', 'explain', 'fills', 'funding', 'live', 'orders', 'pairs', 'performance', 'positions', 'scores', 'signals', 'status'].sort()
+      ['audit', 'changes', 'demo', 'explain', 'fills', 'funding', 'live', 'orders', 'pairs', 'positions', 'scores', 'signals', 'status'].sort()
     );
     for (const command of REFUSED) {
       expect((WEB_READ_COMMANDS as readonly string[]).includes(command.name)).toBe(false);
@@ -124,7 +126,6 @@ describe('runTraderCommand via web', () => {
       { name: 'signals' },
       { name: 'pairs', signal: 't80' },
       { name: 'live' },
-      { name: 'performance', book: 'control', fromMs: 0, toMs: fixedNow },
       { name: 'explain', orderId: 'no-such-order' },
     ];
     for (const command of reads) {

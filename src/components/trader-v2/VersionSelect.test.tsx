@@ -8,7 +8,7 @@ const BASE_SELECTION: VersionSelection = {
   version: 7,
   versions: [7, 6],
   window: { fromMs: 1000, toMs: 2000 },
-  accessWindow: { fromMs: 1000, toMs: 2000 },
+  accessSegments: [{ fromMs: 1000, toMs: 2000 }],
 };
 
 describe('VersionSelect', () => {

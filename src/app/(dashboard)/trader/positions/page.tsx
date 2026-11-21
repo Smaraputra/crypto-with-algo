@@ -47,5 +47,7 @@ export default async function PositionsPage(props: PositionsPageProps) {
     throw err;
   }
 
-  return <TraderPositionsScreen initialData={data} initialFilters={initialFilters} />;
+  // The screen compares its version with this one to reuse the server data, so give it the effective version.
+  const effectiveFilters = { ...initialFilters, version: initialFilters.version || String(data.selection.version) };
+  return <TraderPositionsScreen initialData={data} initialFilters={effectiveFilters} />;
 }

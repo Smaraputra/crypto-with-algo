@@ -137,4 +137,16 @@ describe('StatusLine', () => {
 
     expect(screen.getByText('Last bar n/a')).toBeInTheDocument();
   });
+
+  it('renders the closing state with the time the next window opens', () => {
+    const deployClosing: DeployWindow = {
+      state: 'closing',
+      nextCloseMs: 1795276800000, // 16:00 UTC
+      opensAtMs: 1795278000000, // 16:20 UTC
+    };
+    render(
+      <StatusLine health={BASE_HEALTH_OK} deploy={deployClosing} restingOrders={0} lastEvaluatedBarT={1795248000000} nowMs={1795276200000} />
+    );
+    expect(screen.getByText('Deploy window: closing, next opens 16:20 UTC')).toBeInTheDocument();
+  });
 });

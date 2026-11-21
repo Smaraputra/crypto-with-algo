@@ -96,4 +96,23 @@ describe('buildHealth', () => {
     const never = { venue: 'demo' as const, halted: false, haltReason: null, enabled: null, heartbeatAt: null, lastReconcileOk: null, nakedSymbols: [] };
     expect(by(buildHealth(input({ live: [never] }), NOW), 'live')).toEqual({ service: 'live', level: 'off', label: 'not running', cause: null });
   });
+
+  it('12. after a switch to the live venue, a demo venue left behind with an old heartbeat does not read as down', () => {
+    const oldDemo = { venue: 'demo' as const, halted: false, haltReason: null, enabled: false, heartbeatAt: NOW - 3 * 24 * 3_600_000, lastReconcileOk: true, nakedSymbols: [] };
+    const live = { venue: 'live' as const, halted: false, haltReason: null, enabled: true, heartbeatAt: NOW - 5_000, lastReconcileOk: true, nakedSymbols: [] };
+    expect(by(buildHealth(input({ live: [oldDemo, live] }), NOW), 'live')).toMatchObject({ level: 'ok', label: 'sending on live' });
+  });
+
+  it('13. a coin without a stop or a halt on a venue that no longer runs still reads as down', () => {
+    const oldDemo = { venue: 'demo' as const, halted: false, haltReason: null, enabled: false, heartbeatAt: NOW - 3 * 24 * 3_600_000, lastReconcileOk: true, nakedSymbols: ['ETHUSDT'] };
+    const live = { venue: 'live' as const, halted: false, haltReason: null, enabled: true, heartbeatAt: NOW - 5_000, lastReconcileOk: true, nakedSymbols: [] };
+    expect(by(buildHealth(input({ live: [oldDemo, live] }), NOW), 'live')).toMatchObject({ level: 'down', cause: 'demo: coins without a stop: ETHUSDT' });
+    expect(by(buildHealth(input({ live: [{ ...oldDemo, nakedSymbols: [], halted: true, haltReason: 'liquidated' }, live] }), NOW), 'live')).toMatchObject({ level: 'down', cause: 'demo: halted: liquidated' });
+  });
+
+  it('14. the running venue going stale reads as down with its own name', () => {
+    const oldDemo = { venue: 'demo' as const, halted: false, haltReason: null, enabled: false, heartbeatAt: NOW - 3 * 24 * 3_600_000, lastReconcileOk: true, nakedSymbols: [] };
+    const live = { venue: 'live' as const, halted: false, haltReason: null, enabled: true, heartbeatAt: NOW - SERVICE_STALE_MS - 1, lastReconcileOk: true, nakedSymbols: [] };
+    expect(by(buildHealth(input({ live: [oldDemo, live] }), NOW), 'live')).toMatchObject({ level: 'down', cause: 'live: heartbeat 4m 0s old' });
+  });
 });

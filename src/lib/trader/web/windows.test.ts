@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import { DEPLOY_QUIET_MS, deployWindow } from './deploy-window';
-import { versionWindow } from './version-window';
+import { DEPLOY_LEAD_MS, DEPLOY_QUIET_MS, deployWindow } from './deploy-window';
+import { versionSegments, versionWindow } from './version-window';
 
 const H4 = 4 * 3_600_000;
 const DAY = 24 * 3_600_000;
@@ -37,9 +37,18 @@ describe('versionWindow', () => {
     expect(versionWindow([], 'all', 9999)).toEqual({ fromMs: 0, toMs: 9999 });
   });
 
-  it('6. a rollback start of an older version after a newer one does not end the newer window early', () => {
+  it('6. a rollback ends the segment of the newer version: its pairs, counted by time, are not mixed in', () => {
     const rolled = [...starts, { t: 4000, engineVersion: 6 }];
-    expect(versionWindow(rolled, 7, 9999)).toEqual({ fromMs: 3000, toMs: 9999 });
+    expect(versionSegments(rolled, 7, 9999)).toEqual([{ fromMs: 3000, toMs: 4000 }]);
+    expect(versionSegments(rolled, 6, 9999)).toEqual([{ fromMs: 2000, toMs: 3000 }, { fromMs: 4000, toMs: 9999 }]);
+  });
+
+  it('7. a rollback and a return give the version two segments, and the rollback span belongs to the older version only', () => {
+    const back = [...starts, { t: 4000, engineVersion: 6 }, { t: 5000, engineVersion: 7 }, { t: 5500, engineVersion: 7 }];
+    expect(versionSegments(back, 7, 9999)).toEqual([{ fromMs: 3000, toMs: 4000 }, { fromMs: 5000, toMs: 9999 }]);
+    expect(versionWindow(back, 7, 9999)).toEqual({ fromMs: 3000, toMs: 9999 });
+    expect(versionSegments(back, 6, 9999)).toEqual([{ fromMs: 2000, toMs: 3000 }, { fromMs: 4000, toMs: 5000 }]);
+    expect(versionSegments(back, 4, 9999)).toEqual([]);
   });
 });
 
@@ -57,8 +66,11 @@ describe('deployWindow', () => {
     expect(deployWindow(T0 + DEPLOY_QUIET_MS, 0)).toEqual({ state: 'open', nextCloseMs: T0 + H4, opensAtMs: null });
   });
 
-  it('4. one millisecond before the next close it is open and the next close is that close', () => {
-    expect(deployWindow(T0 + H4 - 1, 0)).toEqual({ state: 'open', nextCloseMs: T0 + H4, opensAtMs: null });
+  it('4. within 15 minutes of the next close it reads closing, opening 20 minutes after that close; just before that it is open', () => {
+    expect(DEPLOY_LEAD_MS).toBe(15 * 60_000);
+    expect(deployWindow(T0 + H4 - 1, 0)).toEqual({ state: 'closing', nextCloseMs: T0 + H4, opensAtMs: T0 + H4 + DEPLOY_QUIET_MS });
+    expect(deployWindow(T0 + H4 - DEPLOY_LEAD_MS, 0).state).toBe('closing');
+    expect(deployWindow(T0 + H4 - DEPLOY_LEAD_MS - 1, 0)).toEqual({ state: 'open', nextCloseMs: T0 + H4, opensAtMs: null });
   });
 
   it('5. resting orders block the window even when the quiet period is over', () => {
@@ -72,5 +84,6 @@ describe('deployWindow', () => {
   it('7. the 04:00 and 00:00 closes of the next day line up on the 4h grid', () => {
     expect(deployWindow(T0 + H4 + 5 * 60_000, 0).nextCloseMs).toBe(T0 + 2 * H4);
     expect(deployWindow(T0 + DAY - 1, 0).nextCloseMs).toBe(T0 + DAY);
+    expect(deployWindow(T0 + DAY - 1, 0).state).toBe('closing');
   });
 });

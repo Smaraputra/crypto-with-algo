@@ -20,7 +20,7 @@ const baseMockBook: BookData = {
   selection: {
     version: 1,
     window: { fromMs: 1690000000000, toMs: 1700000000000 },
-    accessWindow: { fromMs: 1690000000000, toMs: 1700000000000 },
+    accessSegments: [{ fromMs: 1690000000000, toMs: 1700000000000 }],
     versions: [1],
   },
   counts: {
@@ -54,10 +54,8 @@ const baseMockBook: BookData = {
   },
   pair: null,
   performance: {
-    book: 'control',
-    fromMs: 1690000000000,
-    toMs: 1700000000000,
     closedTrades: 8,
+    withPnl: 8,
     wins: 5,
     hitRate: 0.625,
     netPnl: 125.5,
@@ -71,11 +69,6 @@ const baseMockBook: BookData = {
       rejected: 0,
       resting: 0,
     },
-    fills: {
-      maker: 9,
-      taker: 8,
-    },
-    truncated: false,
   },
   positions: [],
   truncated: false,

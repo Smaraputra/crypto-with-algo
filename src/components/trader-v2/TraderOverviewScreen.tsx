@@ -6,6 +6,7 @@ import { Button } from '@/components/ui/button';
 import { useTraderView } from '@/hooks/useTraderView';
 import type { OverviewData } from '@/lib/trader/web/views';
 import { BooksTable } from './BooksTable';
+import { bookTag } from './labels';
 import { ContextStrip } from './ContextStrip';
 import { PositionsTable } from './PositionsTable';
 import { RecentEvents } from './RecentEvents';
@@ -100,8 +101,8 @@ export function TraderOverviewScreen({ initialData }: TraderOverviewScreenProps)
         isError={query.isError}
       />
       {data.truncated && (
-        <p className="text-[13px] text-muted-foreground">
-          Some lists reached the 1,000 row read limit, so counts may be low.
+        <p className="text-[13px] text-down">
+          Figures for {data.truncatedBooks.map(bookTag).join(', ')} cover only the newest 1,000 positions of each book, so their counts and results are not complete.
         </p>
       )}
       {data.btc.minutesFound < data.btc.minutesAsked && (
