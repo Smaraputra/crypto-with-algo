@@ -147,7 +147,8 @@ R4.6 [RESULT] "a coin left out of the final fit has no forecast and no trade on 
      have. This is not expected to occur (a day with a model has three kept training days of at least 69,120 usable
      seconds a coin). The report counts such seconds, and any above zero is named beside the verdict.
 R4.7 The descriptive horizons (1, 2, 60) are fitted by the same procedure. They have no trade.
-R4.8 Sums run in a fixed order (coin, then day, then second) with a single-threaded BLAS: run.py sets
+R4.8 Sums run in a fixed order (the fit pools rows coin, then day, then second; the R2 sums run day, then coin,
+     then second) with a single-threaded BLAS: run.py sets
      OPENBLAS_NUM_THREADS, OMP_NUM_THREADS and MKL_NUM_THREADS to 1 above its imports, and the command run refuses
      to start when numpy was loaded earlier without them. So a rerun gives the same bits on the same image.
 R4.9 [RESULT] THE FORECAST TRANSFORM. A row's features are centred and divided with a fit's means and deviations,
@@ -220,8 +221,9 @@ R6.11 "For a run with another fill delay D": T_e = t + D, T_x = E + 1,000 h + D,
       unchanged, and so are the forecasts and c_t.
 R6.12 A sell price that R6.5 or R6.6 would put at zero or below (an unclipped spread of 10,000 bps or more, or an
       rt100 of 20,000 bps or more: a book with nothing near its mid) is no price, and its logarithm would stop the
-      run. Such a sell is priced at SELL_PRICE_FLOOR x the row's mid, a loss of about 92,000 bps on the trade: the
-      reading worse for the trade that still gives a number.
+      run. Such a sell is priced at SELL_PRICE_FLOOR x the row's mid, a loss of about 92,000 bps on the trade. A
+      positive price is kept as the formula gives it, even below the floor. Either way the trade is a near-total
+      loss, so the choice cannot help a trial.
 
 RULE 7, CLAUSES
 
@@ -292,10 +294,11 @@ R9.3 "It must refuse to read a real tape folder": the dry run takes no tape argu
      path that cannot reach the tape. No marker file is trusted.
 R9.4 THE PLANTED LINK. The planted feature is the Lighter imbalance l_imb. The generator draws z(t) for every whole
      second and coin, independent of everything else, and sets the sizes of the Lighter row at tick t so that its
-     imb is z(t). The Lighter mid then takes one jump of beta x z(t) bps at tick t + FILL_DELAY_MS + 100, the
+     imb is z(t). The Lighter mid then takes the planted jump of beta x z(t) bps at tick t + FILL_DELAY_MS + 100, the
      first tick of every target window that starts at t. The jumps of earlier seconds lie before t, and the jumps of
      later seconds are independent of everything known at t, so the generator's exact conditional mean of y_h(t)
-     given what a correct pipeline sees at t is beta x z(t) at every horizon. beta (synth.beta_bps) is set so that
+     given what a correct pipeline sees at t is beta x z(t) at every horizon (z(t) also drives the anchor jump of
+     R9.5, which lies before every correct target window of second t). beta (synth.beta_bps) is set so that
      beta^2 var(z) is 1% of the variance of y_10 with every jump of R9.5 counted. "true R2" is therefore defined on
      the pipeline's own feature value and on the target of rule 4.
 R9.5 THE TRAPS, three factors a correct pipeline cannot use, each in both tapes, independent of z and of each other
@@ -305,10 +308,12 @@ R9.5 THE TRAPS, three factors a correct pipeline cannot use, each in both tapes,
      a print with exchange time before t and recv after the decision instant. A pipeline that takes the row after t
      as the book at t, or counts a print received after the decision instant, gains R2 above the oracle; a swap of
      the planted row for the canary's gives about 2.25 times the oracle, the jump being 1.5 times as large.
-     THE LOOK FACTOR q(t) adds a jump of beta x q(t) / 2 at tick t + 100 and another at tick t + FILL_DELAY_MS + 100. A
+     THE LOOK FACTOR q(t) adds a jump of beta x q(t) at tick t + 100 and another at tick t + FILL_DELAY_MS + 100. A
      correct pipeline sees neither before its decision, and both lie before the target windows of later seconds. A
-     feature that reads a mid from after t (at t + 100 to t + FILL_DELAY_MS) sees the first and predicts the second
-     (a quarter of the oracle's R2 on top of it, about 25 times the band DRY_R2_ABOVE).
+     feature that reads a mid from after t (at t + 100 to t + FILL_DELAY_MS) sees the first and predicts the second:
+     without the link a 100 ms return read one tick late reaches about 1% R2 (20 times DRY_R2_ABOVE), a 500 ms
+     return read 200 ms late about 0.3% and a 1 s return read 600 ms late about 0.2% (diluted by the other ticks
+     of their windows), each above the band.
      THE ANCHOR adds a jump of beta x z(t) / 2 at tick t + 300, before the fill tick. A target measured from the
      state at t in place of t + FILL_DELAY_MS holds it, so z(t) predicts that target about twice as well.
      WHAT IT DOES NOT CATCH: a size written into one row cancels out of the order-flow term (it enters once as the
@@ -317,8 +322,8 @@ R9.5 THE TRAPS, three factors a correct pipeline cannot use, each in both tapes,
      by the planted jump itself, which then shows in a return feature and lifts R2 far above the oracle.
 R9.6 [COST] "the whole pipeline must recover the planted fit against its own shift null and must find no fit when the
      planted link is removed": two complete runs of the run command's pipeline (six horizons, both nulls, the trade
-     rule and the report), one with the link and one with beta zero (the canary stays). THE ORACLE of a horizon is
-     the R2 of rule 5 with the forecast beta_coin x z(t) on the same seconds with the same s_coin. PASS needs all
+     rule and the report), one with the link and one with beta zero (the three traps of R9.5 stay). THE ORACLE of a
+     horizon is the R2 of rule 5 with the forecast beta x z(t) on the same seconds with the same s_coin. PASS needs all
      of: with the link, the fit gate holds at 10 seconds, the R2 at 10 seconds is at least the oracle minus
      max(DRY_R2_SLACK_ABS, DRY_R2_SLACK_REL x oracle) and at most the oracle plus DRY_R2_ABOVE, and the mean gross
      return at the mid of trial F-10 is above zero. Without the link, the fit gate does not hold at 10 seconds and
@@ -330,7 +335,8 @@ R9.6 [COST] "the whole pipeline must recover the planted fit against its own shi
      found and fixed in the code, followed by a new dry run of the new code.
 R9.7 A dry run with fewer null draws than FIT_NULL_DRAWS is a smoke run of the wiring: its result says "registered":
      false, and it is not the dry run of rule 9. The command run has no such option. After the oracle of a run is
-     computed, or when the run fails, the dry run deletes that run's synthetic tape and feature store (several GB),
+     computed, or when the run stops on an error, the dry run deletes that run's synthetic tape and feature store
+     (several GB; a container that is killed cannot, and the wrapper removes them when it next reports),
      and keeps its notes, null draws and oracle files.
 """
 

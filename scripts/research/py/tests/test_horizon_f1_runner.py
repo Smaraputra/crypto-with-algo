@@ -169,6 +169,11 @@ def test_execute_runs_every_stage_and_reports_no_model(world):
     assert res["read"]["files"] == 3 * len(SPAN) and res["read"]["truncated"] == []
     assert set(res["clock"]) == set(lock.COINS) and math.isnan(res["btc_range_median"])  # no model day, no median
     assert set(res["move10"]) == set(res["fee_delay"]) == set(lock.COINS)
+    # R8.7 and R8.10 are taken over the judged days, not the whole span
+    assert json.dumps(res["move10"]) == json.dumps(runner.move10_totals(res["notes"], JUDGED))
+    assert json.dumps(res["move10"]) != json.dumps(runner.move10_totals(res["notes"], SPAN))
+    assert json.dumps(res["fee_delay"]) == json.dumps(runner.fee_totals(world["work"] / "fee", JUDGED))
+    assert json.dumps(res["fee_delay"]) != json.dumps(runner.fee_totals(world["work"] / "fee", SPAN))
     assert all(v["n"] == 0 for v in res["forecast_scale"]["10"].values())
     assert sorted(world["fits"]) == sorted(readings.NULL_HORIZONS_S)
     g = res["gates"]["10"]
@@ -266,6 +271,14 @@ def test_a_work_folder_serves_one_run(world, tmp_path):
     other[next(iter(other))] = "0" * 64
     with pytest.raises(data.GuardError, match="files_sha256"):
         runner.execute(world["tape"], other, [], world["work"], draws=1, span=SPAN, judged=JUDGED)
+    with pytest.raises(data.GuardError, match="gaps_sha256"):
+        runner.execute(
+            world["tape"], world["expect"], [{"from": 1, "to": 2}], world["work"], draws=1, span=SPAN, judged=JUDGED
+        )
+    with pytest.raises(data.GuardError, match="manifest_sha256"):
+        runner.execute(
+            world["tape"], world["expect"], [], world["work"], draws=1, span=SPAN, judged=JUDGED, manifest={"files": []}
+        )
     assert sorted(p.relative_to(world["work"]) for p in world["work"].rglob("*")) == before
     ident = json.loads((world["work"] / runner.IDENTITY_FILE).read_text())
     assert ident["lock_digest"] == lock.lock_digest() and ident["draws"] == 1
@@ -274,7 +287,8 @@ def test_a_work_folder_serves_one_run(world, tmp_path):
     wanted = {"lock_digest": "a", "draws": 1}
     w.mkdir()
     (w / runner.ATTEMPTS_FILE).write_text("{}\n")
-    runner.bind_work(w, wanted)  # an attempts log alone is allowed
+    (w / f".tmp_{runner.IDENTITY_FILE}").write_text("half")  # left by a crash before its rename
+    runner.bind_work(w, wanted)  # an attempts log alone is allowed, and the crash's temporary file
     runner.bind_work(w, dict(wanted))
     with pytest.raises(data.GuardError, match="lock_digest"):
         runner.bind_work(w, {**wanted, "lock_digest": "b"})
@@ -415,6 +429,12 @@ def test_write_tape_lays_the_pattern_days_end_to_end(pattern_dir, tmp_path):
                 assert np.array_equal(got.bid, want.lighter.bid, equal_nan=True)
     with pytest.raises(data.GuardError):
         dry.write_tape(pattern_dir, root, True, span=days)  # the folder exists
+    rep_root = tmp_path / "repeat"
+    dry.write_tape(pattern_dir, rep_root, True, span=days[:1], seed=synth.SEED + 1)
+    with np.load(rep_root / "oracle" / f"{FIRST.isoformat()}.npz") as f:
+        pat0 = pattern.load_day(pattern_dir / dry.PATTERN_FILES[0])
+        want = synth.build_coin_day(FIRST, "SOL", pat0, True, seed=synth.SEED + 1)
+        assert np.array_equal(f["SOL_z"], want.z)
     off_root = tmp_path / "unplanted"
     dry.write_tape(pattern_dir, off_root, False, span=days[:1])
     with np.load(off_root / "oracle" / f"{FIRST.isoformat()}.npz") as f:
@@ -601,6 +621,16 @@ def test_dry_run_judges_against_the_oracle_and_marks_a_smoke_run(tmp_path, monke
         with pytest.raises(data.GuardError):
             dry.dry_run(pat, tmp_path / "e", **{"draws": 1, **bad})
         assert not (tmp_path / "e").exists()  # refused before anything is written
+
+    # a pattern file that changes while the dry run reads it is refused at the end
+    def changing(tape, expect, gaps, work, *, draws, progress=None):
+        (pat / dry.PATTERN_FILES[3]).write_bytes(b"changed")
+        return fake_execute(tape, expect, gaps, work, draws=draws, progress=progress)
+
+    monkeypatch.setattr(dry.runner, "execute", changing)
+    with pytest.raises(data.GuardError, match="pattern"):
+        dry.dry_run(pat, tmp_path / "g", draws=1)
+    (pat / dry.PATTERN_FILES[3]).write_bytes(dry.PATTERN_FILES[3].encode())
 
     # a run that fails still frees its tape and features
     def broken(tape, expect, gaps, work, *, draws, progress=None):

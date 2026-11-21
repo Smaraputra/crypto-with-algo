@@ -74,14 +74,14 @@ def r2_of(a: np.ndarray, b: np.ndarray) -> float:
 def test_constants_and_beta():
     assert synth.JUMP_TICK == 7 and synth.CANARY_TICK == 8 and synth.CANARY_ROW_TICK == 1
     assert (synth.LOOK_TICK, synth.ANCHOR_TICK) == (1, 3)
-    assert (synth.CANARY_SCALE, synth.LOOK_SCALE, synth.ANCHOR_SCALE) == (1.5, 0.5, 0.5)
+    assert (synth.CANARY_SCALE, synth.LOOK_SCALE, synth.ANCHOR_SCALE) == (1.5, 1.0, 0.5)
     assert synth.SEEDS == (synth.SEED, synth.SEED + 1)
     assert readings.PLANTED_R2 == 0.01  # the value synth.beta_bps uses
     v = synth.Z_MAX**2 / 3.0
     beta = synth.beta_bps()
-    # the 10-second window by hand: z 1 + 9 x 1.5^2 + 0.25, q 0.25 + 9 x 1 + 0.25, canary 10 x 2.25
-    m = 1 + 9 * 2.25 + 0.25 + 0.25 + 9 * 1.0 + 0.25 + 10 * 2.25
-    assert m == 53.5
+    # the 10-second window by hand: z 1 + 9 x 1.5^2 + 0.25, q 1 + 9 x 2^2 + 1, canary 10 x 2.25
+    m = 1 + 9 * 2.25 + 0.25 + 1 + 9 * 4.0 + 1 + 10 * 2.25
+    assert m == 82.0
     var_y10 = 100 * synth.SIGMA_TICK_BPS**2 + beta**2 * v * m
     assert beta**2 * v / var_y10 == pytest.approx(readings.PLANTED_R2, rel=1e-12)
     # the look and anchor ticks lie after t and before the fill tick, outside every correct target window
@@ -128,20 +128,26 @@ def test_jumps_sit_where_the_reading_puts_them():
     traps = np.zeros(N)
     b = synth.beta_bps()
     traps[10 * np.arange(S) + synth.CANARY_TICK] += 1.5 * b * off.c
-    traps[10 * np.arange(S) + synth.LOOK_TICK] += 0.5 * b * off.q
-    traps[10 * np.arange(S) + synth.JUMP_TICK] += 0.5 * b * off.q
+    traps[10 * np.arange(S) + synth.LOOK_TICK] += b * off.q
+    traps[10 * np.arange(S) + synth.JUMP_TICK] += b * off.q
     traps[10 * np.arange(S) + synth.ANCHOR_TICK] += 0.5 * b * off.z
     assert np.allclose(rest, traps, atol=1e-7)  # the traps stay in the unplanted tape
     assert on.end_log_mid == pytest.approx(float(x_on[-1]), abs=1e-7)
     # both venues share the latent mid: the Binance mid differs only by its small noise
     assert np.abs(log_mid(on.binance, "BTC") - x_on).max() < 10 * synth.BINANCE_NOISE_BPS
-    # true R2 at 10 seconds is 1% for the planted factor, 2.25% (hidden) for the canary, 0.25% for the look factor
+    # true R2 at 10 seconds is 1% for the planted factor, 2.25% (hidden) for the canary, 1% for the look factor
     k = np.arange(S - 11)
     y10_on = x_on[10 * k + 106] - x_on[10 * k + 6]
     y10_off = x_off[10 * k + 106] - x_off[10 * k + 6]
     assert 0.008 < r2_of(on.z[k], y10_on) < 0.012 and 0.019 < r2_of(on.c[k], y10_on) < 0.026
-    assert 0.0015 < r2_of(on.q[k], y10_on) < 0.0035
+    assert 0.008 < r2_of(on.q[k], y10_on) < 0.012
     assert r2_of(off.z[k], y10_off) < 0.0005
+    # without the link, returns read after t still find the look factor: 100 ms one tick late, 500 ms 200 ms late,
+    # 1 s 600 ms late, each well above the dry run's band DRY_R2_ABOVE
+    kk = k[1:]
+    for late, width, floor in ((1, 1, 0.007), (2, 5, 0.002), (6, 10, 0.0013)):
+        ret = x_off[10 * kk + late] - x_off[10 * kk + late - width]
+        assert r2_of(ret, y10_off[1:]) > floor, (late, width)
     # a target measured from t in place of the fill tick holds the anchor too: z explains about twice as much
     y10_anchored = x_on[10 * k + 100] - x_on[10 * k]
     assert r2_of(on.z[k], y10_anchored) > 0.017
@@ -202,7 +208,7 @@ def test_a_correct_pipeline_sees_the_planted_feature_and_not_the_canary(pattern,
     y = out.y[both, col10]
     assert 0.006 < r2_of(planted.z[both], y) < 0.014  # the oracle's fit on the pipeline's own rows
     assert 0.018 < r2_of(planted.c[both], y) < 0.027  # the canary moves the target 2.25 times as much
-    assert 0.001 < r2_of(planted.q[both], y) < 0.004  # the look factor a quarter as much
+    assert 0.006 < r2_of(planted.q[both], y) < 0.014  # the look factor as much as z
     for j, name in enumerate(NAMES):
         col = out.x[both, j]
         if np.ptp(col) == 0.0:
@@ -214,7 +220,7 @@ def test_a_correct_pipeline_sees_the_planted_feature_and_not_the_canary(pattern,
     mid = np.log((lit.bid + lit.ask) / 2.0) * 10_000.0
     ks = np.flatnonzero(both & lit.present[10 * np.arange(S)] & lit.present[10 * np.arange(S) + 1])
     peek = mid[10 * ks + 1] - mid[10 * ks]
-    assert np.corrcoef(planted.q[ks], peek)[0, 1] > 0.4
+    assert np.corrcoef(planted.q[ks], peek)[0, 1] > 0.8
     # one second later it is in the data: the canary's print has arrived
     nxt = np.flatnonzero(both[:-1] & u[1:])
     flow = out.x[nxt + 1, NAMES.index("l_flow_5000")]

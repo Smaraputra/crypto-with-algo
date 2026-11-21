@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from horizon.f1 import data, lock, run, tapecheck
+from horizon.f1 import data, lock, run, runner, tapecheck
 
 
 class Git:
@@ -593,3 +593,37 @@ def test_a_registration_signature_must_carry_the_spec_digest() -> None:
     for owner in ({"date": "2026-11-21"}, {"spec_digest": None}, {"spec_digest": "0" * 64}):
         with pytest.raises(data.GuardError):
             run.check_registration({**good, "owner_signature": owner})
+
+
+def _fresh_python(code: str, env: dict[str, str]) -> str:
+    import os
+    import subprocess
+    import sys
+
+    root = Path(run.__file__).resolve().parents[2]
+    clean = {k: v for k, v in os.environ.items() if k not in run.BLAS_THREAD_VARS}
+    out = subprocess.run(
+        [sys.executable, "-c", code], cwd=root, env={**clean, **env}, capture_output=True, text=True, check=True
+    )
+    return out.stdout.strip()
+
+
+def test_the_thread_pin_is_decided_when_run_is_imported() -> None:
+    show = "import os; import horizon.f1.run as r; print(r.THREADS_PINNED, os.environ['OPENBLAS_NUM_THREADS'])"
+    # run.py imported first: the variables are set before numpy loads, whatever was inherited
+    assert _fresh_python(show, {}) == "True 1"
+    assert _fresh_python(show, {"OPENBLAS_NUM_THREADS": "4"}) == "True 1"
+    # numpy loaded first without the variables: not pinned
+    assert _fresh_python("import numpy; " + show, {}) == "False 1"
+    # numpy loaded first with all three at 1 (the wrapper sets them): pinned
+    ones = {v: "1" for v in run.BLAS_THREAD_VARS}
+    assert _fresh_python("import numpy; " + show, ones) == "True 1"
+
+
+def test_a_refused_start_writes_nothing_into_another_runs_attempts(tmp_path: Path) -> None:
+    f = files(tmp_path)
+    f["work"].mkdir()
+    (f["work"] / runner.IDENTITY_FILE).write_text(json.dumps({"lock_digest": "another"}))
+    with pytest.raises(data.GuardError):
+        run.cmd_run(**f, execute=stub_execute, git=GIT_OK, now=NOW)
+    assert not (f["work"] / runner.ATTEMPTS_FILE).exists()

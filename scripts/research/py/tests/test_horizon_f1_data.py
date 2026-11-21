@@ -653,6 +653,22 @@ def test_the_bytes_parsed_are_the_bytes_hashed(tmp_path: Path, monkeypatch: pyte
     monkeypatch.setattr(data, "sha256_file", check_then_swap)
     with pytest.raises(data.GuardError):
         data.read_print_day(tmp_path, D0, data.ReadLog(), expect)
+    monkeypatch.undo()
+    # a file replaced right after its bytes were read and hashed: the parse reads those bytes, not the new file
+    write_gz(path, [_print(day0 + 5)])
+    expect = expect_of(tmp_path, D0, "lighter-trades")
+    real_read = Path.read_bytes
+
+    def read_then_swap(self: Path) -> bytes:
+        out = real_read(self)
+        if self == path:
+            path.write_bytes(real_read(swapped))
+        return out
+
+    monkeypatch.setattr(Path, "read_bytes", read_then_swap)
+    sf = data.stream_files(tmp_path, D0, "lighter-trades")[0]
+    rows = list(data.iter_lines(sf, data.ReadLog(), expect[sf.rel]))
+    assert [r["t"] for r in rows] == [day0 + 5]
 
 
 def test_print_types_and_fee_classes(tmp_path: Path) -> None:

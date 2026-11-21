@@ -59,7 +59,8 @@ def work_identity(
 
 def bind_work(work: Path, identity: Mapping[str, object]) -> None:
     """R1.13: a work folder serves one code digest on one tape. The first start writes work/IDENTITY_FILE (the
-    folder may hold nothing but ATTEMPTS_FILE then, otherwise GuardError). Every later start compares: a stored
+    folder may hold nothing but ATTEMPTS_FILE and the temporary identity file a crash can leave, otherwise
+    GuardError). Every later start compares: a stored
     identity that differs in any key, or cannot be read, is a GuardError that names the keys and no value."""
     work_path = Path(work)
     work_path.mkdir(parents=True, exist_ok=True)
@@ -77,9 +78,9 @@ def bind_work(work: Path, identity: Mapping[str, object]) -> None:
         if differing:
             raise data.GuardError(f"the work folder belongs to another run, differing: {', '.join(differing)}")
         return
-    if any(entry.name != ATTEMPTS_FILE for entry in work_path.iterdir()):
-        raise data.GuardError("the work folder holds files and no identity")
     tmp_path = work_path / f".tmp_{IDENTITY_FILE}"
+    if any(entry.name not in (ATTEMPTS_FILE, tmp_path.name) for entry in work_path.iterdir()):
+        raise data.GuardError("the work folder holds files and no identity")
     tmp_path.write_text(json.dumps(wanted, sort_keys=True), encoding="utf-8")
     tmp_path.replace(path)
 

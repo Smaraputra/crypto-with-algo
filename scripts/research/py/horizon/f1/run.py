@@ -21,7 +21,7 @@ THREADS_PINNED = "numpy" not in sys.modules or all(os.environ.get(v) == "1" for 
 for _var in BLAS_THREAD_VARS:
     os.environ[_var] = "1"
 
-from horizon.f1 import data, dry, lock, pattern, readings, runner, tapecheck  # noqa: E402
+from horizon.f1 import data, dry, gate, lock, pattern, readings, runner, tapecheck  # noqa: E402
 
 __all__ = [
     "BLAS_THREAD_VARS",
@@ -443,7 +443,11 @@ def cmd_run(
         execute = runner.execute
 
     work_path = Path(work)
-    work_path.mkdir(parents=True, exist_ok=True)
+    # the work folder must belong to this run before this start is written into its attempts log (R1.13)
+    runner.bind_work(
+        work_path,
+        runner.work_identity(expect, gap_lines, m, lock.FIT_NULL_DRAWS, data.span_dates(), gate.judged_days()),
+    )
     attempts_path = work_path / runner.ATTEMPTS_FILE
     attempt_entry = {"started_utc": started, "git_head": state["head"], "lock_digest": code}
     with open(attempts_path, "a", encoding="utf-8") as f:
