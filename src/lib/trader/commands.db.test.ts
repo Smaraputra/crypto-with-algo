@@ -95,12 +95,12 @@ describe('runTraderCommand and defaultTraderDeps', () => {
     expect(state.changedBy).toBe('remote-admin');
   });
 
-  it('4. A via of "web" (cast) rejects with a RangeError, and no audit row and no state row exist afterwards', async () => {
+  it('4. An unknown via (cast) rejects with a RangeError, and no audit row and no state row exist afterwards', async () => {
     await expect(
       runTraderCommand(
         { command: { name: 'pause' }, caller: 'intruder' },
         deps,
-        'web' as unknown as TraderCallVia
+        'browser' as unknown as TraderCallVia
       )
     ).rejects.toThrow(RangeError);
 

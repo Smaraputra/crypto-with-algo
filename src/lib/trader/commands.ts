@@ -61,7 +61,32 @@ import {
 } from '@/lib/trader/store';
 import { ENGINE_CHANGES, ENGINE_VERSION } from '@/lib/trader/version';
 
-export type TraderCallVia = 'cli' | 'api';
+/** 'web' is the admin pages' read path: read commands only, never a control, and no audit row. */
+export type TraderCallVia = 'cli' | 'api' | 'web';
+
+/**
+ * The commands the web pages may run (owner 2026-11-21: "no trade actions should happen in the website").
+ * Pinned on its own, not derived from READ_COMMANDS: evaluate scores bars and calls outside services, and
+ * account asks the venue for a quote per open coin and returns a book's equity (Opus review 2026-11-21).
+ */
+export const WEB_READ_COMMANDS = [
+  'status',
+  'positions',
+  'orders',
+  'fills',
+  'funding',
+  'scores',
+  'explain',
+  'performance',
+  'audit',
+  'changes',
+  'demo',
+  'signals',
+  'pairs',
+  'live',
+] as const;
+
+const WEB_READ_SET: ReadonlySet<string> = new Set(WEB_READ_COMMANDS);
 
 export interface TraderCliDeps {
   now: () => number;
@@ -108,6 +133,14 @@ export class CliOnlyCommandError extends Error {
   }
 }
 
+/** Thrown before any read or write when the web path reaches a command outside WEB_READ_COMMANDS. */
+export class WebReadOnlyError extends Error {
+  constructor(name: string) {
+    super(`The web pages may only read: ${name} is refused`);
+    this.name = 'WebReadOnlyError';
+  }
+}
+
 /** Runs one parsed command against the connected database and returns the object to send back. */
 export async function runTraderCommand(
   parsed: ParsedCli,
@@ -115,8 +148,11 @@ export async function runTraderCommand(
   /** Required on purpose: 'cli' is the privileged side (it may undo a kill), so it is never a default. */
   via: TraderCallVia
 ): Promise<unknown> {
-  if (via !== 'cli' && via !== 'api') {
+  if (via !== 'cli' && via !== 'api' && via !== 'web') {
     throw new RangeError(`Unsupported via: ${via}`);
+  }
+  if (via === 'web' && !WEB_READ_SET.has(parsed.command.name)) {
+    throw new WebReadOnlyError(parsed.command.name);
   }
   if (via !== 'cli' && CLI_ONLY_COMMANDS.has(parsed.command.name)) {
     throw new CliOnlyCommandError();
@@ -731,6 +767,11 @@ export async function runTraderCommand(
       result = await setSignalMuted({ muted: false, caller: parsed.caller, now });
       break;
     }
+  }
+
+  // A web read changes nothing and the pages poll it every 30 s, so it leaves no audit row.
+  if (via === 'web') {
+    return result;
   }
 
   const commandBook = 'book' in command && command.book ? command.book : null;
