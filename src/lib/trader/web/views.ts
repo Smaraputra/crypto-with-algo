@@ -10,7 +10,10 @@ import { BOOK_RULES, type BookRuleConfig } from '@/lib/trader/rules-tail';
 import { describeControlRule, describeFlipRule, describeTailRule } from '@/lib/trader/signals/types';
 import type { SignalRecord } from '@/lib/trader/signals/record';
 import type { TraderSignalRecord, TraderSignalState } from '@/lib/trader/signals/types';
-import type { TraderDemoState } from '@/lib/trader/demo/types';
+import type { TraderDemoOrderRecord, TraderDemoState } from '@/lib/trader/demo/types';
+import type { DemoSummary } from '@/lib/trader/demo/plan';
+import type { LiveSummary } from '@/lib/trader/live/summary';
+import type { BookPerformance } from '@/lib/trader/queries';
 import type { LiveState, LiveTradeRecord, LiveOrderRecord } from '@/lib/trader/live/types';
 import { ENGINE_VERSION, ENGINE_CHANGES } from '@/lib/trader/version';
 import {
@@ -83,9 +86,9 @@ async function read<T>(deps: ViewDeps, command: TraderCommand): Promise<T> {
 }
 
 /** A book's performance (net P&L, fees, funding): only for a full-access book, never for an entry-only one. */
-async function readPerformance(deps: ViewDeps, ctx: AccessContext, book: TraderBook, window: VersionWindow | null): Promise<unknown | null> {
+async function readPerformance(deps: ViewDeps, ctx: AccessContext, book: TraderBook, window: VersionWindow | null): Promise<BookPerformance | null> {
   if (ctx.accessOf(book) !== 'full' || window === null) return null;
-  return runTraderCommand({ command: { name: 'performance', book, fromMs: window.fromMs, toMs: window.toMs }, caller: 'web' }, deps.trader, 'web');
+  return (await runTraderCommand({ command: { name: 'performance', book, fromMs: window.fromMs, toMs: window.toMs }, caller: 'web' }, deps.trader, 'web')) as BookPerformance;
 }
 
 // ----- Version and access -----
@@ -437,7 +440,7 @@ export interface BookData {
   result: BookResult;
   btc: ReturnType<typeof projectBtcBook> | null;
   pair: (PairRead & { min: number }) | null;
-  performance: unknown | null;
+  performance: BookPerformance | null;
   positions: { position: ReturnType<typeof projectPosition>; access: BookAccess }[];
   truncated: boolean;
 }
@@ -529,9 +532,25 @@ export async function buildBook(deps: ViewDeps, params: URLSearchParams): Promis
 
 // ----- Demo, signals, engine, live -----
 
-export async function buildDemo(deps: ViewDeps) {
+export interface DemoRead {
+  state: TraderDemoState;
+  positions: { symbol: string; qty: number }[];
+  fromMs: number;
+  toMs: number;
+  summary: DemoSummary;
+  truncated: boolean;
+  rows: TraderDemoOrderRecord[];
+  note: string;
+}
+
+export interface DemoData {
+  nowMs: number;
+  demo: DemoRead;
+}
+
+export async function buildDemo(deps: ViewDeps): Promise<DemoData> {
   // The demo follower repeats the control book only, which is a full-access book.
-  return { nowMs: deps.now(), demo: await read<unknown>(deps, { name: 'demo', limit: 50 }) };
+  return { nowMs: deps.now(), demo: await read<DemoRead>(deps, { name: 'demo', limit: 50 }) };
 }
 
 export async function buildSignals(deps: ViewDeps) {
@@ -588,7 +607,7 @@ export function liveRowKind(trade: Pick<LiveTradeRecord, 'phase' | 'endReason'>)
 
 export async function buildLive(deps: ViewDeps) {
   const raw = await read<{
-    venues: { venue: 'demo' | 'live'; state: LiveState; active: LiveTradeRecord[]; summary: unknown; finished: LiveTradeRecord[]; openOrders: LiveOrderRecord[] }[];
+    venues: { venue: 'demo' | 'live'; state: LiveState; active: LiveTradeRecord[]; summary: LiveSummary; finished: LiveTradeRecord[]; openOrders: LiveOrderRecord[] }[];
     note: string;
   }>(deps, { name: 'live', limit: 50 });
   // The live follower trades only the dynamic books, which are full-access books.
@@ -615,6 +634,11 @@ export async function buildLive(deps: ViewDeps) {
     }),
   };
 }
+
+export type ExplainData = Awaited<ReturnType<typeof buildExplain>>;
+export type SignalsData = Awaited<ReturnType<typeof buildSignals>>;
+export type EngineData = Awaited<ReturnType<typeof buildEngine>>;
+export type LiveData = Awaited<ReturnType<typeof buildLive>>;
 
 export async function buildView(view: TraderView, params: URLSearchParams, deps: ViewDeps = defaultViewDeps()): Promise<unknown> {
   switch (view) {
