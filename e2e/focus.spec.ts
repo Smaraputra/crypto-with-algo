@@ -151,7 +151,8 @@ test.describe('Focus page (authenticated)', () => {
   }) => {
     await mockStream(page);
     await page.goto('/focus?symbol=BTCUSDT');
-    await expect(page).toHaveURL('/market/BTCUSDT', { timeout: 10000 });
+    // The redirect keeps the original query (?symbol=), which the coin page ignores.
+    await expect(page).toHaveURL(/\/market\/BTCUSDT(\?|$)/, { timeout: 10000 });
     await expect(page.getByRole('heading', { name: 'BTC study' })).toBeVisible({ timeout: 15000 });
 
     const switchBtn = page.getByRole('switch', { name: 'Show calls' });
