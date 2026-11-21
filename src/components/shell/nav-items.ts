@@ -7,11 +7,10 @@ export interface NavItem {
 }
 
 export const PRIMARY_NAV_ITEMS: NavItem[] = [
-  { label: 'Market', href: '/dashboard', matchPaths: ['/dashboard', '/focus'] },
-  { label: 'Signals', href: '/signals', matchPaths: ['/signals'] },
-  { label: 'Lab', href: '/lab', matchPaths: ['/lab'] },
+  { label: 'Market', href: '/market', matchPaths: ['/market'] },
+  { label: 'Research', href: '/research', matchPaths: ['/research'] },
   { label: 'Portfolio', href: '/portfolio', matchPaths: ['/portfolio', '/analytics'] },
-  { label: 'Journal', href: '/journal', matchPaths: ['/journal', '/research', '/notes'] },
+  { label: 'Journal', href: '/journal', matchPaths: ['/journal'] },
   { label: 'Alerts', href: '/alerts', matchPaths: ['/alerts'] },
 ];
 
@@ -23,10 +22,10 @@ export const TOOLS_NAV_ITEMS: NavItem[] = [
 export const TOOLS_MATCH_PATHS = ['/cost-check', '/backtest'];
 
 export const PHONE_NAV_ITEMS: NavItem[] = [
-  { label: 'Market', href: '/dashboard', matchPaths: ['/dashboard', '/focus'] },
-  { label: 'Lab', href: '/lab', matchPaths: ['/lab'] },
-  { label: 'Portfolio', href: '/portfolio', matchPaths: ['/portfolio', '/analytics'] },
-  { label: 'Journal', href: '/journal', matchPaths: ['/journal', '/research', '/notes'] },
+  PRIMARY_NAV_ITEMS.find((i) => i.label === 'Market')!,
+  PRIMARY_NAV_ITEMS.find((i) => i.label === 'Research')!,
+  PRIMARY_NAV_ITEMS.find((i) => i.label === 'Portfolio')!,
+  PRIMARY_NAV_ITEMS.find((i) => i.label === 'Journal')!,
 ];
 
 export const TRADER_NAV_ITEM: NavItem = {
@@ -36,21 +35,19 @@ export const TRADER_NAV_ITEM: NavItem = {
 };
 
 export const JOURNAL_NAV_ITEM: NavItem =
-  PHONE_NAV_ITEMS.find((i) => i.label === 'Journal')!;
+  PRIMARY_NAV_ITEMS.find((i) => i.label === 'Journal')!;
 
 export const ADMIN_PHONE_NAV_ITEMS: NavItem[] = [
-  PHONE_NAV_ITEMS.find((i) => i.label === 'Market')!,
-  PHONE_NAV_ITEMS.find((i) => i.label === 'Lab')!,
+  PRIMARY_NAV_ITEMS.find((i) => i.label === 'Market')!,
+  PRIMARY_NAV_ITEMS.find((i) => i.label === 'Research')!,
   TRADER_NAV_ITEM,
-  PHONE_NAV_ITEMS.find((i) => i.label === 'Portfolio')!,
+  PRIMARY_NAV_ITEMS.find((i) => i.label === 'Portfolio')!,
 ];
 
 export const MORE_SHEET_ITEMS: NavItem[] = [
   { label: 'Alerts', href: '/alerts' },
   { label: 'Cost Check', href: '/cost-check' },
   { label: 'Backtest', href: '/backtest' },
-  { label: 'Notes', href: '/notes' },
-  { label: 'Signals', href: '/signals' },
 ];
 
 export const ADMIN_NAV_ITEMS: NavItem[] = [

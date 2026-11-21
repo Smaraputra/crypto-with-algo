@@ -19,7 +19,7 @@ describe('MoreSheet', () => {
     vi.clearAllMocks();
   });
 
-  it('renders More title and its main navigation items including Notes linking to /notes', () => {
+  it('renders More title and its main navigation items (Alerts, Cost Check, Backtest) with no Notes and no Signals', () => {
     mockUseSession.mockReturnValue({
       data: { user: { email: 'user@example.com', isAdmin: false } },
     });
@@ -37,12 +37,8 @@ describe('MoreSheet', () => {
     const backtest = screen.getByRole('link', { name: 'Backtest' });
     expect(backtest).toHaveAttribute('href', '/backtest');
 
-    const notes = screen.getByRole('link', { name: 'Notes' });
-    expect(notes).toHaveAttribute('href', '/notes');
-
-    const signals = screen.getByRole('link', { name: 'Signals' });
-    expect(signals).toHaveAttribute('href', '/signals');
-
+    expect(screen.queryByRole('link', { name: 'Notes' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: 'Signals' })).not.toBeInTheDocument();
     expect(screen.queryByRole('link', { name: 'Analytics' })).not.toBeInTheDocument();
 
     expect(screen.getByRole('link', { name: 'Privacy' })).toHaveAttribute('href', '/privacy');

@@ -112,7 +112,7 @@ export const ScorePage: React.FC<ScorePageProps> = ({ className }) => {
 
         <div className="pt-2">
           <Link
-            href="/lab"
+            href="/research/record"
             className="text-[14px] font-semibold text-foreground hover:underline inline-flex items-center min-h-[44px] py-2 focus-visible:outline-3 focus-visible:outline-ring focus-visible:outline-offset-[2px]"
           >
             See the full measured record on the lab page

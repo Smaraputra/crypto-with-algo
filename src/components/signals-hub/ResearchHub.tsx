@@ -85,7 +85,7 @@ export const ResearchHub: React.FC<ResearchHubProps> = ({ className }) => {
       params.set('family', nextFamily);
     }
     const qs = params.toString();
-    router.replace(qs ? `/signals?${qs}` : '/signals', { scroll: false });
+    router.replace(qs ? `/research?${qs}` : '/research', { scroll: false });
   };
 
   const handleStatusChange = (newStatus: string) => {

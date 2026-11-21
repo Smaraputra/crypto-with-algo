@@ -36,13 +36,13 @@ vi.mock('@/components/theme/ThemeToggle', () => ({
 describe('TopBar', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    mockUsePathname.mockReturnValue('/dashboard');
+    mockUsePathname.mockReturnValue('/market');
     mockUseSession.mockReturnValue({
       data: { user: { email: 'user@example.com', isAdmin: false } },
     });
   });
 
-  it('renders the six links with the right hrefs plus Tools, Search and Account buttons', () => {
+  it('renders the five links with the right hrefs plus Tools, Search and Account buttons', () => {
     render(<TopBar />);
 
     expect(screen.getByRole('link', { name: /CryptoWithAlgo/ })).toHaveAttribute(
@@ -51,13 +51,10 @@ describe('TopBar', () => {
     );
 
     const market = screen.getByRole('link', { name: 'Market' });
-    expect(market).toHaveAttribute('href', '/dashboard');
+    expect(market).toHaveAttribute('href', '/market');
 
-    const signals = screen.getByRole('link', { name: 'Signals' });
-    expect(signals).toHaveAttribute('href', '/signals');
-
-    const lab = screen.getByRole('link', { name: 'Lab' });
-    expect(lab).toHaveAttribute('href', '/lab');
+    const research = screen.getByRole('link', { name: 'Research' });
+    expect(research).toHaveAttribute('href', '/research');
 
     const portfolio = screen.getByRole('link', { name: 'Portfolio' });
     expect(portfolio).toHaveAttribute('href', '/portfolio');
@@ -67,6 +64,9 @@ describe('TopBar', () => {
 
     const alerts = screen.getByRole('link', { name: 'Alerts' });
     expect(alerts).toHaveAttribute('href', '/alerts');
+
+    expect(screen.queryByRole('link', { name: 'Signals' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: 'Lab' })).not.toBeInTheDocument();
 
     expect(screen.getByRole('button', { name: /tools/i })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /search coins/i })).toBeInTheDocument();
@@ -90,20 +90,14 @@ describe('TopBar', () => {
   });
 
   it('sets aria-current on the active link according to usePathname', () => {
-    mockUsePathname.mockReturnValue('/dashboard');
+    mockUsePathname.mockReturnValue('/market');
     const { rerender } = render(<TopBar />);
     expect(screen.getByRole('link', { name: 'Market' })).toHaveAttribute('aria-current', 'page');
-    expect(screen.getByRole('link', { name: 'Signals' })).not.toHaveAttribute('aria-current');
-    expect(screen.getByRole('link', { name: 'Lab' })).not.toHaveAttribute('aria-current');
+    expect(screen.getByRole('link', { name: 'Research' })).not.toHaveAttribute('aria-current');
 
-    mockUsePathname.mockReturnValue('/signals');
+    mockUsePathname.mockReturnValue('/research');
     rerender(<TopBar />);
-    expect(screen.getByRole('link', { name: 'Signals' })).toHaveAttribute('aria-current', 'page');
-    expect(screen.getByRole('link', { name: 'Market' })).not.toHaveAttribute('aria-current');
-
-    mockUsePathname.mockReturnValue('/lab');
-    rerender(<TopBar />);
-    expect(screen.getByRole('link', { name: 'Lab' })).toHaveAttribute('aria-current', 'page');
+    expect(screen.getByRole('link', { name: 'Research' })).toHaveAttribute('aria-current', 'page');
     expect(screen.getByRole('link', { name: 'Market' })).not.toHaveAttribute('aria-current');
 
     mockUsePathname.mockReturnValue('/portfolio');

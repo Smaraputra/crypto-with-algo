@@ -67,7 +67,7 @@ export function CoinSearch({ variant = 'desktop', className }: CoinSearchProps) 
     setSelectedSymbol(symbol);
     setOpen(false);
     setSearch('');
-    router.push(`/focus?symbol=${encodeURIComponent(symbol)}`);
+    router.push(`/market/${encodeURIComponent(symbol)}`);
   };
 
   const normalized = search.trim().toLowerCase();

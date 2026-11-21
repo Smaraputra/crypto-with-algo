@@ -99,7 +99,7 @@ describe('CoinSearch', () => {
     expect(mockSetSelectedSymbol).toHaveBeenCalledTimes(1);
     expect(mockSetSelectedSymbol).toHaveBeenCalledWith('BTCUSDT');
     expect(mockPush).toHaveBeenCalledTimes(1);
-    expect(mockPush).toHaveBeenCalledWith('/focus?symbol=BTCUSDT');
+    expect(mockPush).toHaveBeenCalledWith('/market/BTCUSDT');
   });
 
   it('renders desktop and icon variants together and opens exactly one dialog on Ctrl+K, then clicking a coin row calls setSelectedSymbol once and router.push once', () => {
@@ -121,7 +121,7 @@ describe('CoinSearch', () => {
     expect(mockSetSelectedSymbol).toHaveBeenCalledTimes(1);
     expect(mockSetSelectedSymbol).toHaveBeenCalledWith('BTCUSDT');
     expect(mockPush).toHaveBeenCalledTimes(1);
-    expect(mockPush).toHaveBeenCalledWith('/focus?symbol=BTCUSDT');
+    expect(mockPush).toHaveBeenCalledWith('/market/BTCUSDT');
   });
 
   it('the watchlist toggle calls addSymbol or removeSymbol', () => {

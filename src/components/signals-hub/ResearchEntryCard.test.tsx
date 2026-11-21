@@ -98,9 +98,9 @@ describe('ResearchEntryCard', () => {
     expect(screen.getByText('PR #123')).toBeInTheDocument();
     expect(screen.getByText('2026-09-15')).toBeInTheDocument();
 
-    // Coins link to /focus?symbol=BTCUSDT
+    // Coins link to /market/BTCUSDT
     const coinLink = screen.getByRole('link', { name: 'BTC' });
-    expect(coinLink).toHaveAttribute('href', '/focus?symbol=BTCUSDT');
+    expect(coinLink).toHaveAttribute('href', '/market/BTCUSDT');
 
     // LabLiveState rendered
     expect(screen.getByTestId('mock-lab-live-state')).toBeInTheDocument();
@@ -129,7 +129,7 @@ describe('ResearchEntryCard', () => {
     }
   });
 
-  it('expanded card has "Open the full page" link pointing to /signals/{id}', async () => {
+  it('expanded card has "Open the full page" link pointing to /research/{id}', async () => {
     const user = userEvent.setup();
     render(<ResearchEntryCard entry={mockEntry} />);
 
@@ -138,7 +138,6 @@ describe('ResearchEntryCard', () => {
 
     const fullPageLink = screen.getByRole('link', { name: 'Open the full page' });
     expect(fullPageLink).toBeInTheDocument();
-    expect(fullPageLink).toHaveAttribute('href', `/signals/${mockEntry.id}`);
+    expect(fullPageLink).toHaveAttribute('href', `/research/${mockEntry.id}`);
   });
 });
-

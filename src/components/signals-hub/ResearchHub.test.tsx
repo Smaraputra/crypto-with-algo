@@ -70,7 +70,7 @@ describe('ResearchHub', () => {
     const rejectedOption = screen.getByRole('radio', { name: 'Rejected' });
     await user.click(rejectedOption);
 
-    expect(mockReplace).toHaveBeenCalledWith('/signals?status=rejected', {
+    expect(mockReplace).toHaveBeenCalledWith('/research?status=rejected', {
       scroll: false,
     });
 
@@ -102,7 +102,7 @@ describe('ResearchHub', () => {
     expect(clearButton).toBeInTheDocument();
 
     await user.click(clearButton);
-    expect(mockReplace).toHaveBeenCalledWith('/signals', { scroll: false });
+    expect(mockReplace).toHaveBeenCalledWith('/research', { scroll: false });
 
     mockSearchParams = new URLSearchParams();
     rerender(<ResearchHub />);

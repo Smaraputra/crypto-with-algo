@@ -26,7 +26,7 @@ describe('ScorePage', () => {
     useUIStore.setState({ selectedSymbol: 'BTCUSDT' });
   });
 
-  it('renders the PageHeader with dynamic base asset and /lab link', () => {
+  it('renders the PageHeader with dynamic base asset and /research/record link', () => {
     render(<ScorePage />);
 
     expect(
@@ -42,7 +42,7 @@ describe('ScorePage', () => {
       name: 'See the full measured record on the lab page',
     });
     expect(labLink).toBeInTheDocument();
-    expect(labLink).toHaveAttribute('href', '/lab');
+    expect(labLink).toHaveAttribute('href', '/research/record');
   });
 
   it('coin select writes to the UI store and updates the base asset', () => {

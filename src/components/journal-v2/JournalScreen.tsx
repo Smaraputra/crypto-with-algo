@@ -66,7 +66,7 @@ export const JournalScreen: React.FC<JournalScreenProps> = ({ className }) => {
             className="border-0 p-0 bg-transparent rounded-none"
           />
           <Link
-            href="/notes"
+            href="/journal/notes"
             className="min-w-[48px] min-h-[44px] px-3 inline-flex items-center justify-center rounded-[9px] font-semibold text-[14px] cursor-pointer select-none text-ink-2 hover:bg-muted hover:text-foreground transition-colors duration-120 active:scale-[0.96] motion-reduce:transition-none motion-reduce:active:scale-100 focus-visible:outline-3 focus-visible:outline-ring focus-visible:outline-offset-[3px] focus-visible:outline"
           >
             Notes

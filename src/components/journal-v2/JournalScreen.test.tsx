@@ -66,14 +66,14 @@ describe('JournalScreen', () => {
     expect(statsRadio).toBeChecked();
   });
 
-  it('the Notes link points to /notes', () => {
+  it('the Notes link points to /journal/notes', () => {
     vi.mocked(useSearchParams).mockReturnValue(mockParams());
 
     render(<JournalScreen />);
 
     const notesLink = screen.getByRole('link', { name: 'Notes' });
     expect(notesLink).toBeInTheDocument();
-    expect(notesLink).toHaveAttribute('href', '/notes');
+    expect(notesLink).toHaveAttribute('href', '/journal/notes');
   });
 
   it('switching view updates the URL query parameter', () => {

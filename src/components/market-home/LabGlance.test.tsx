@@ -15,7 +15,7 @@ describe('LabGlance', () => {
     vi.clearAllMocks();
   });
 
-  it('renders counts, validated chip, and link to /lab', () => {
+  it('renders counts, validated chip, and link to /research/record', () => {
     vi.mocked(useLabSummary).mockReturnValue({
       counts: {
         underTest: 6,
@@ -38,7 +38,7 @@ describe('LabGlance', () => {
     expect(screen.getByText('Validated')).toBeInTheDocument();
 
     const link = screen.getByRole('link', { name: 'Open the lab record' });
-    expect(link).toHaveAttribute('href', '/lab');
+    expect(link).toHaveAttribute('href', '/research/record');
   });
 
   it('chooses "under-test" chip when underTest > 0 and validated is 0', () => {

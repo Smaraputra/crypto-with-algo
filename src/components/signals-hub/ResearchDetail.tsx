@@ -61,7 +61,7 @@ export const ResearchDetail: React.FC<ResearchDetailProps> = ({
       {/* 1. Back link */}
       <div>
         <Link
-          href="/signals"
+          href="/research"
           className="inline-flex items-center gap-1.5 min-h-[44px] text-[14px] font-semibold text-muted-foreground hover:text-foreground focus-visible:outline-3 focus-visible:outline-ring focus-visible:outline-offset-[2px] focus-visible:outline transition-colors duration-120"
         >
           <svg
@@ -274,7 +274,7 @@ export const ResearchDetail: React.FC<ResearchDetailProps> = ({
             {entry.symbols.map((sym) => (
               <Link
                 key={sym}
-                href={`/focus?symbol=${encodeURIComponent(sym)}`}
+                href={`/market/${encodeURIComponent(sym)}`}
                 className="inline-flex items-center min-h-[44px] px-3.5 py-1 text-[13px] font-semibold text-foreground rounded-[8px] bg-muted/60 hover:bg-muted hover:border-foreground border border-edge transition-colors duration-120 focus-visible:outline-3 focus-visible:outline-ring focus-visible:outline-offset-[2px] focus-visible:outline"
               >
                 {getBaseAsset(sym)}
