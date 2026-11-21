@@ -8,7 +8,7 @@ import { TraderLiveStateModel } from '@/lib/models/trader-live-state';
 import { TraderLiveTrade } from '@/lib/models/trader-live-trade';
 import { TraderOrder } from '@/lib/models/trader-order';
 import { TraderPosition } from '@/lib/models/trader-position';
-import { ensureTraderIndexes, insertOrder, insertPosition } from '@/lib/trader/store';
+import { ensureTraderIndexes, insertOrder, insertPosition, MAX_LIST_LIMIT } from '@/lib/trader/store';
 import type { TraderPositionRecord } from '@/lib/trader/types';
 import { paperPort, storePort } from './adapters';
 import { ensureLiveOrderIndexes } from './order-store';
@@ -478,6 +478,51 @@ describe('adapters db integration tests', () => {
       closeReason: 'filled',
     });
 
+    // Two rows that must NOT be taken for it: the exit order of the same position (newer, so it is
+    // listed first), and the entry order of another position on the same coin.
+    await insertOrder({
+      orderId: 'ord-exit-same-pos',
+      book: posWithOrder.book,
+      engineVersion: 1,
+      ruleId: 'r-t80d',
+      symbol: posWithOrder.symbol,
+      side: 'sell',
+      type: 'market',
+      role: 'exit',
+      limitPrice: null,
+      qty: 1,
+      status: 'filled',
+      positionId: posWithOrder.positionId,
+      signalBarT: 999_999,
+      replacesOrderId: null,
+      reason: 'the exit, not the entry',
+      createdAt: 1_000_900,
+      expiresAt: null,
+      closedAt: 1_000_900,
+      closeReason: 'filled',
+    });
+    await insertOrder({
+      orderId: 'ord-entry-other-pos',
+      book: posWithOrder.book,
+      engineVersion: 1,
+      ruleId: 'r-t80d',
+      symbol: posWithOrder.symbol,
+      side: 'buy',
+      type: 'market',
+      role: 'entry',
+      limitPrice: null,
+      qty: 1,
+      status: 'filled',
+      positionId: 'another-position',
+      signalBarT: 111_111,
+      replacesOrderId: null,
+      reason: 'the entry of another position',
+      createdAt: 1_000_950,
+      expiresAt: null,
+      closedAt: 1_000_950,
+      closeReason: 'filled',
+    });
+
     const detailWith = await paper.entryDetail(posWithOrder);
     expect(detailWith).toEqual({
       signalBarT: 995_000,
@@ -489,5 +534,37 @@ describe('adapters db integration tests', () => {
       signalBarT: null,
       reason: null,
     });
+  });
+
+  it('14. reviewer: a book with as many positions as one read holds is refused, never cut short', async () => {
+    const paper = paperPort();
+    const rows = Array.from({ length: MAX_LIST_LIMIT }, (_, i) => ({
+      positionId: `bulk-${String(i).padStart(5, '0')}`,
+      book: 't80d',
+      engineVersion: 1,
+      ruleId: 'r-t80d',
+      symbol: 'BTCUSDT',
+      side: 'long',
+      qty: 1,
+      entryPrice: 100,
+      entryT: 2_000_000 + i,
+      leverage: 1,
+      liquidationPrice: null,
+      exitPlan: { timeStopAt: null, stopPrice: 90 },
+      status: 'closed',
+      exitPrice: 101,
+      exitT: 2_500_000 + i,
+      exitReason: 'time stop',
+      fees: 0,
+      funding: 0,
+      realisedPnl: 1,
+    }));
+    await TraderPosition.collection.insertMany(rows);
+    await expect(paper.listPositionsEnteredSince(['t80d'], 2_000_000)).rejects.toThrow(RangeError);
+    // One row fewer is a whole list.
+    await TraderPosition.collection.deleteOne({ positionId: 'bulk-00000' });
+    const list = await paper.listPositionsEnteredSince(['t80d'], 2_000_000);
+    expect(list).toHaveLength(MAX_LIST_LIMIT - 1);
+    expect(list[0].entryT).toBeLessThan(list[list.length - 1].entryT);
   });
 });

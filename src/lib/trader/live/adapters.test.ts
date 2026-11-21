@@ -696,4 +696,13 @@ describe('adapters unit tests', () => {
     expect(Object.isFrozen(vp)).toBe(true);
     expect(Object.isFrozen(sp)).toBe(true);
   });
+
+  it('10. reviewer: setLeverage answers what the VENUE says it set, not what was asked', async () => {
+    const reads = {} as never;
+    const writes = {
+      setLeverage: vi.fn().mockResolvedValue({ symbol: 'BNBUSDT', leverage: 20, maxNotionalValue: 250000 }),
+    } as never;
+    const port = venuePort({ venue: 'demo', reads, writes, now: () => 1 });
+    expect(await port.setLeverage('BNBUSDT', 28)).toEqual({ leverage: 20, maxNotionalValue: 250000 });
+  });
 });
