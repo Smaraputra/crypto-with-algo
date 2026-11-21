@@ -1551,4 +1551,73 @@ describe('binance-venue-reads', () => {
     stub.enqueue([{ symbol: 'XRPUSDT', marginType: 'CROSSED', isAutoAddMargin: false, leverage: 20, maxNotionalValue: '500000' }]);
     expect(await reads.symbolConfig('XRPUSDT')).toEqual({ symbol: 'XRPUSDT', marginType: 'CROSSED', leverage: 20, maxNotionalValue: 500000 });
   });
+
+  it('28. probe of 2026-11-21: a stop that triggered reads FINISHED and names the order it created', async () => {
+    const stub = createStubRequester('demo');
+    const reads = new VenueReads(stub);
+    stub.enqueue({
+      algoId: 1000000296251561,
+      clientAlgoId: 'lp-near-1795245749537',
+      algoType: 'CONDITIONAL',
+      orderType: 'STOP_MARKET',
+      symbol: 'XRPUSDT',
+      side: 'SELL',
+      positionSide: 'BOTH',
+      quantity: '8.9',
+      algoStatus: 'FINISHED',
+      actualOrderId: '3547379184',
+      actualPrice: '0.89860',
+      actualQty: '8.9',
+      actualType: 'MARKET',
+      triggerPrice: '0.8986',
+      workingType: 'CONTRACT_PRICE',
+      closePosition: false,
+      priceProtect: false,
+      reduceOnly: true,
+      triggerTime: 1795245996516,
+    });
+    expect(await reads.algoOrderByClientId('lp-near-1795245749537')).toEqual({
+      algoId: 1000000296251561,
+      clientAlgoId: 'lp-near-1795245749537',
+      symbol: 'XRPUSDT',
+      side: 'SELL',
+      type: 'STOP_MARKET',
+      algoStatus: 'FINISHED',
+      triggerPrice: 0.8986,
+      quantity: 8.9,
+      reduceOnly: true,
+      closePosition: false,
+      workingType: 'CONTRACT_PRICE',
+      actualOrderId: 3547379184,
+    });
+    // The fill of the order the stop created.
+    stub.enqueue([
+      {
+        symbol: 'XRPUSDT',
+        id: 189231631,
+        orderId: 3547379184,
+        side: 'SELL',
+        price: '0.8986',
+        qty: '8.9',
+        realizedPnl: '0.00178000',
+        commission: '0.00319901',
+        commissionAsset: 'USDT',
+        time: 1795245996531,
+      },
+    ]);
+    expect(await reads.userTrades({ symbol: 'XRPUSDT', orderId: 3547379184 })).toEqual([
+      {
+        id: 189231631,
+        orderId: 3547379184,
+        symbol: 'XRPUSDT',
+        side: 'SELL',
+        price: 0.8986,
+        qty: 8.9,
+        realizedPnl: 0.00178,
+        commission: 0.00319901,
+        commissionAsset: 'USDT',
+        time: 1795245996531,
+      },
+    ]);
+  });
 });
