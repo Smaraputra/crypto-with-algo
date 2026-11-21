@@ -14,9 +14,10 @@ R1.1 "hourly gzip JSON Lines files ... in parts (-HH, -HH.part2, ...)". A file b
      without a part suffix is part 1. Files are read in the order (day folder, hour, part number, name), lines in
      file order. Any other name (.tmp, .crashed-*, .failed-*, another stream) is never opened.
 R1.2 "nothing dated before READ_FIRST_DATE or after HARD_LAST_DATE is ever read". Only the day folders
-     READ_FIRST_DATE to HARD_LAST_DATE are opened. A row is placed by its own t, whatever file of those folders holds
-     it, and a row whose t lies outside [READ_START_MS, HARD_END_MS) is dropped and counted. A print is placed by its
-     exchange time t in the same way.
+     READ_FIRST_DATE to HARD_LAST_DATE are opened. A row is placed by its own t. The recorder files a row by its own
+     t (src/lib/tape-recorder/file-sink.ts), so a row whose t lies outside the UTC day of its folder is not expected:
+     such a row is dropped and counted, and the count is in the result (a dropped row is a missing row, which never
+     helps a trade). A print is treated in the same way by its exchange time t.
 R1.3 A blank line is skipped. A line that parses to something other than a JSON object is skipped and counted. A line
      that does not parse ends its file (R1.7). A row whose coin is not one of COINS claims nothing. A quote row claims
      a tick when its t and its st are integers (not booleans) and t is divisible by TICK_MS, as in the measurement of
@@ -193,6 +194,9 @@ R7.1 n of clause (b) is the number of judged days with a model. The bootstrap bo
      draws never depend on an outcome. No descriptive number draws from it.
 R7.2 A mean over no trade, and a bound that is not a number, fail their clause. Clause (y) with no entry order holds
      (no order was lost), and the trial then fails clause (c).
+R7.3 The bootstrap draw of rule 7 for a trial with fewer than two days, rng.integers(0, 1, ...), takes no random
+     bits from numpy's generator (the range holds one value), so the stream of the next trial does not depend on
+     whether that draw was made. The code makes it all the same, as the text says.
 
 RULE 8, REPORTED AND NOT JUDGED (definitions the text does not give, none of them touches a verdict)
 
