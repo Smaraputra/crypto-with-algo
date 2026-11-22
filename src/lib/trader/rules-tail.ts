@@ -8,6 +8,12 @@ import type { TrailPlan } from './trail';
 import { signalFreshness } from './episode';
 import type { TraderBook } from './types';
 
+/** Engine version 9: a full take-profit at the stop's distance on the other side of the fill, closed at market when touched. */
+export interface TargetPlan {
+  /** The target sits this many units from the fill, the same units as the stop. Only 2 exists (the stop distance). */
+  units: 2;
+}
+
 /**
  * How a managed book executes its rule: a post-only limit entry at the signal bar's close and a
  * post-only limit exit at the touch, each resting restMs before a market order replaces it. The
@@ -36,6 +42,8 @@ export interface ManagedPlan {
   exit?: 'reading' | 'direction';
   /** Engine version 8: the stop trails the best price. Absent: the stop stays where the fill put it. */
   trail?: TrailPlan;
+  /** Engine version 9: a take-profit at the stop's distance. Absent: no target. Needs stopUnits, refused together with trail. */
+  target?: TargetPlan;
 }
 
 /** The longest rest of a managed limit order. */

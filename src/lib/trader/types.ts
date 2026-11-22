@@ -71,6 +71,8 @@ export interface TraderExitPlan {
   stopPrice: number | null;
   /** The trail of a position whose book trails its stop: one unit as a price distance, and the best exit-side touch since the fill. Absent or null: no trail. */
   trail?: { unit: number; best: number } | null;
+  /** Engine version 9: the take-profit price of a position whose book has a target. Absent or null: no target. */
+  targetPrice?: number | null;
 }
 
 export interface TraderPositionRecord {

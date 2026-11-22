@@ -140,19 +140,21 @@ function assertAuditKind(value: unknown): string {
   return value;
 }
 
-/** Throws unless plan is a plain object with timeStopAt (null or finite), stopPrice (null or finite and above 0), and optional trail. */
+/** Throws unless plan is a plain object with timeStopAt (null or finite), stopPrice (null or finite and above 0), and optional trail and targetPrice (null or finite and above 0). */
 function assertExitPlan(plan: unknown): TraderExitPlan {
   if (plan === null || typeof plan !== 'object' || Array.isArray(plan)) {
     throw new TypeError(`exitPlan must be an object, got ${plan === null ? 'null' : typeof plan}`);
   }
   const keys = Object.keys(plan);
   const hasTrail = 'trail' in (plan as object);
-  const expectedLength = hasTrail ? 3 : 2;
+  const hasTarget = 'targetPrice' in (plan as object);
+  const expectedLength = 2 + (hasTrail ? 1 : 0) + (hasTarget ? 1 : 0);
   if (
     keys.length !== expectedLength ||
     !keys.includes('timeStopAt') ||
     !keys.includes('stopPrice') ||
-    (hasTrail && !keys.includes('trail'))
+    (hasTrail && !keys.includes('trail')) ||
+    (hasTarget && !keys.includes('targetPrice'))
   ) {
     throw new TypeError('exitPlan must have exactly the fields timeStopAt and stopPrice');
   }
@@ -162,6 +164,10 @@ function assertExitPlan(plan: unknown): TraderExitPlan {
   }
   if (stopPrice !== null && (typeof stopPrice !== 'number' || !Number.isFinite(stopPrice) || stopPrice <= 0)) {
     throw new RangeError('exitPlan.stopPrice must be null or a finite number above 0');
+  }
+  const targetPrice = (plan as { targetPrice?: unknown }).targetPrice;
+  if (targetPrice !== undefined && targetPrice !== null && (typeof targetPrice !== 'number' || !Number.isFinite(targetPrice) || targetPrice <= 0)) {
+    throw new RangeError('exitPlan.targetPrice must be null or a finite number above 0');
   }
   const trail = (plan as { trail?: unknown }).trail;
   if (trail !== undefined && trail !== null) {
@@ -288,6 +294,9 @@ function mapPosition(doc: TraderPositionRecord): TraderPositionRecord {
       unit: doc.exitPlan.trail.unit,
       best: doc.exitPlan.trail.best,
     };
+  }
+  if (typeof doc.exitPlan?.targetPrice === 'number') {
+    exitPlan.targetPrice = doc.exitPlan.targetPrice;
   }
   return {
     positionId: doc.positionId,
