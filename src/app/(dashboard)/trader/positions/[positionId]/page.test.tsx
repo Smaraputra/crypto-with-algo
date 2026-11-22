@@ -11,6 +11,7 @@ vi.mock('@/lib/mongodb', () => ({ connectDB: mockConnectDB }));
 const mockBuildView = vi.hoisted(() => vi.fn());
 vi.mock('@/lib/trader/web/views', async (importOriginal) => ({ ...(await importOriginal<typeof import('@/lib/trader/web/views')>()), buildView: mockBuildView }));
 vi.mock('@/components/trader-v2', () => ({ TraderTrailScreen: () => <div data-testid="trail" /> }));
+// The follower panel itself is covered by TraderTrailScreen.test.tsx; here the page only has to hand the screen what the view built.
 
 import TrailPage from './page';
 
@@ -46,5 +47,18 @@ describe('/trader/positions/[positionId] page', () => {
     expect(view).toBe('trail');
     expect((params as URLSearchParams).get('positionId')).toBe('pos-1');
     expect((params as URLSearchParams).get('book')).toBe('control');
+  });
+
+  it('hands the screen the follower rows of the trail view unchanged, and an empty list when not followed', async () => {
+    process.env.ADMIN_EMAIL = 'admin@example.com';
+    mockAuth.mockResolvedValue({ user: { email: 'admin@example.com' } });
+    const followed = { position: null, orders: [], follower: [{ venue: 'demo', trade: { tradeId: 'pos-1' }, figures: { leverage: 23 } }] };
+    mockBuildView.mockResolvedValueOnce(followed);
+    const out = (await call('pos-1', 't80x')) as React.ReactElement<{ initialData: typeof followed }>;
+    expect(out.props.initialData.follower).toEqual(followed.follower);
+
+    mockBuildView.mockResolvedValueOnce({ position: null, orders: [], follower: [] });
+    const none = (await call('pos-2', 'control')) as React.ReactElement<{ initialData: { follower: unknown[] } }>;
+    expect(none.props.initialData.follower).toEqual([]);
   });
 });

@@ -286,6 +286,15 @@ describe('projections of an entry-only book leak no withheld value', () => {
     expect(projectPairReport(report, 'entry-only').meansWithheld).toBe(`fewer than ${PAIR_MIN_N} closed pairs`);
     expect(projectPairReport(report, 'full')).toBe(report);
   });
+
+  it('12b. the follower block (the owner\'s own follower money) passes through unchanged, entry-only or full', () => {
+    const follower = { venue: 'demo', book: 't80x', trades: 3, withResult: 2, wins: 1, losses: 1, net: -6, meanNetPctOfMargin: -3 };
+    const report = { means: { n: 120, diff: S.diff }, meansWithheld: null, closedPairs: 120, follower, followerReason: null } as unknown as PairReport;
+    const hidden = projectPairReport(report, 'entry-only') as unknown as { follower: unknown; followerReason: unknown; means: unknown };
+    expect(hidden.follower).toEqual(follower);
+    expect(hidden.followerReason).toBeNull();
+    expect(hidden.means).toBeNull();
+  });
 });
 
 describe('projectBtcBook', () => {

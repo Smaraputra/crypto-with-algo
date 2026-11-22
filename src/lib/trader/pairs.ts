@@ -1,4 +1,6 @@
 import { DIRECTION_EXIT_PREFIX } from './rules-flip';
+import { LIVE_BOOKS, type LiveTradeRecord, type LiveVenue } from './live/types';
+import { summariseLive } from './live/summary';
 import type { TraderAuditRecord, TraderBook, TraderOrderRecord, TraderPositionRecord } from './types';
 
 /** The paired signals: each has a static twin and a dynamic twin book (T80 since engine version 3, PC90 since version 4, MT90 since version 5, STF since version 6). */
@@ -483,5 +485,57 @@ export function pairReport(input: {
     dynamicExitKinds,
     means,
     meansWithheld,
+  };
+}
+
+/** The leveraged follower's own result on a pair's dynamic book, from its finished trades on one venue. */
+export interface PairFollower {
+  venue: LiveVenue;
+  book: TraderBook;
+  /** Finished trades of the book in the read. */
+  trades: number;
+  withResult: number;
+  wins: number;
+  losses: number;
+  /** Summed net in USDT over the trades with a result, null when none has one. */
+  net: number | null;
+  /** Mean of the net as a % of margin over the trades that have it, null when none. */
+  meanNetPctOfMargin: number | null;
+}
+
+/**
+ * The follower block of a pair report: the dynamic book's finished follower trades (newest first, as read from
+ * the store, optionally inside a span of creation times). Null with a reason when the follower does not follow
+ * that book. Descriptive money of the owner's own follower, never a return of a paper rule.
+ */
+export function pairFollower(input: {
+  venue: LiveVenue;
+  dynamicBook: TraderBook;
+  finished: readonly LiveTradeRecord[];
+  fromMs?: number;
+  toMs?: number;
+}): { follower: PairFollower | null; followerReason: string | null } {
+  if (!LIVE_BOOKS.includes(input.dynamicBook)) {
+    return { follower: null, followerReason: `the follower does not follow ${input.dynamicBook}` };
+  }
+  const rows = input.finished.filter(
+    (t) =>
+      t.book === input.dynamicBook &&
+      (input.fromMs === undefined || t.createdAt >= input.fromMs) &&
+      (input.toMs === undefined || t.createdAt < input.toMs)
+  );
+  const b = summariseLive(rows).byBook[input.dynamicBook];
+  return {
+    follower: {
+      venue: input.venue,
+      book: input.dynamicBook,
+      trades: b?.closed ?? 0,
+      withResult: b?.withResult ?? 0,
+      wins: b?.wins ?? 0,
+      losses: b?.losses ?? 0,
+      net: b && b.withResult > 0 ? b.net : null,
+      meanNetPctOfMargin: b?.meanNetPctOfMargin ?? null,
+    },
+    followerReason: null,
   };
 }

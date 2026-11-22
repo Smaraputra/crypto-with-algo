@@ -1,7 +1,8 @@
 // @vitest-environment node
 
 import { describe, expect, it } from 'vitest';
-import { exitCategory, orderKind, PAIR_MIN_N, PAIR_SIGNALS, pairReport } from './pairs';
+import { exitCategory, orderKind, PAIR_MIN_N, PAIR_SIGNALS, pairFollower, pairReport } from './pairs';
+import type { LiveTradeRecord } from './live/types';
 import { DIRECTION_EXIT_PREFIX, directionExits } from './rules-flip';
 import type { TraderAuditRecord, TraderOrderRecord, TraderPositionRecord } from './types';
 
@@ -911,5 +912,40 @@ describe('engine version 3 task 53 pairs report', () => {
       expect(report.dynamicEntryKinds).toEqual({ maker: 1, fallback: 0, market: 0 });
       expect(report.pairs).toBe(1);
     }
+  });
+});
+
+describe('pairFollower', () => {
+  const trade = (book: LiveTradeRecord['book'], net: number | null, createdAt: number, closeSeq: number | null = 1): LiveTradeRecord =>
+    ({
+      venue: 'demo',
+      tradeId: `t-${book}-${createdAt}`,
+      book,
+      closeSeq,
+      createdAt,
+      plan: { margin: 100 },
+      result: net === null ? null : { pnl: net, commission: 0, funding: 0, net, fills: 2, unmatchedFills: 0, fundingMissing: false, readAt: 1 },
+    }) as unknown as LiveTradeRecord;
+
+  it('sums only the dynamic book and averages net as a percentage of margin', () => {
+    const out = pairFollower({
+      venue: 'demo',
+      dynamicBook: 't80x',
+      finished: [trade('t80x', -10, 1), trade('t80x', 30, 2), trade('stfd', 99, 3), trade('t80x', null, 4)],
+    });
+    expect(out.followerReason).toBeNull();
+    expect(out.follower).toEqual({ venue: 'demo', book: 't80x', trades: 3, withResult: 2, wins: 1, losses: 1, net: 20, meanNetPctOfMargin: 10 });
+  });
+
+  it('a book the follower does not follow gets null and a reason, and a book with no trade gets a null net, not a zero', () => {
+    expect(pairFollower({ venue: 'live', dynamicBook: 't80d', finished: [] })).toEqual({ follower: null, followerReason: 'the follower does not follow t80d' });
+    expect(pairFollower({ venue: 'live', dynamicBook: 'pc90d', finished: [] }).follower).toEqual({
+      venue: 'live', book: 'pc90d', trades: 0, withResult: 0, wins: 0, losses: 0, net: null, meanNetPctOfMargin: null,
+    });
+  });
+
+  it('a span keeps only the trades created inside it', () => {
+    const rows = [trade('stfd', 1, 100), trade('stfd', 2, 200), trade('stfd', 4, 300)];
+    expect(pairFollower({ venue: 'demo', dynamicBook: 'stfd', finished: rows, fromMs: 150, toMs: 300 }).follower).toMatchObject({ trades: 1, net: 2 });
   });
 });

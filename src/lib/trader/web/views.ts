@@ -13,7 +13,8 @@ import type { TraderSignalRecord, TraderSignalState } from '@/lib/trader/signals
 import type { TraderDemoOrderRecord, TraderDemoState } from '@/lib/trader/demo/types';
 import type { DemoSummary } from '@/lib/trader/demo/plan';
 import type { LiveSummary } from '@/lib/trader/live/summary';
-import type { LiveState, LiveTradeRecord, LiveOrderRecord } from '@/lib/trader/live/types';
+import type { LiveTradeFigures } from '@/lib/trader/live/figures';
+import type { LiveState, LiveTradeRecord, LiveOrderRecord, LiveVenue } from '@/lib/trader/live/types';
 import { ENGINE_VERSION, ENGINE_CHANGES } from '@/lib/trader/version';
 import {
   TRADER_BOOKS,
@@ -558,6 +559,8 @@ export interface TrailData {
   /** Every order of the position, oldest first, each with its fills and audit rows (a twin's detail stays entry-only). */
   orders: TrailOrder[];
   truncated: boolean;
+  /** The leveraged follower's trade of this position, one entry per venue that has one. Empty: not followed. */
+  follower: { venue: LiveVenue; trade: LiveTradeRecord; figures: LiveTradeFigures }[];
 }
 
 /** The trail of one position: the position and the trail of each of its orders, read only. */
@@ -596,7 +599,21 @@ export async function buildTrail(deps: ViewDeps, params: URLSearchParams): Promi
     orders: trail,
     // The orders read holds the book's newest orders only: an old position's orders may be beyond it.
     truncated: openRead.truncated || closedRead.truncated || bookOrders.length >= ROW_CAP,
+    follower: await readFollowerOf(deps, book, positionId),
   };
+}
+
+/** The follower's trade of a paper position on each venue (the trade id is the position id), by a read command. */
+async function readFollowerOf(deps: ViewDeps, book: TraderBook, positionId: string): Promise<TrailData['follower']> {
+  const raw = await read<{
+    venues: { venue: LiveVenue; trade: LiveTradeRecord | null; figures: LiveTradeFigures | null }[];
+  }>(deps, { name: 'live', tradeId: positionId });
+  const out: TrailData['follower'] = [];
+  for (const v of raw.venues) {
+    // The trade is that of this position's own book: another book's row is never shown under this one.
+    if (v.trade && v.figures && v.trade.book === book) out.push({ venue: v.venue, trade: v.trade, figures: v.figures });
+  }
+  return out;
 }
 
 // ----- Book -----
@@ -782,7 +799,17 @@ export function liveRowKind(trade: Pick<LiveTradeRecord, 'phase' | 'endReason'>)
 
 export async function buildLive(deps: ViewDeps) {
   const raw = await read<{
-    venues: { venue: 'demo' | 'live'; state: LiveState; active: LiveTradeRecord[]; summary: LiveSummary; finished: LiveTradeRecord[]; openOrders: LiveOrderRecord[] }[];
+    venues: {
+      venue: 'demo' | 'live';
+      state: LiveState;
+      active: LiveTradeRecord[];
+      summary: LiveSummary;
+      finished: LiveTradeRecord[];
+      openOrders: LiveOrderRecord[];
+      activeFigures?: Record<string, LiveTradeFigures>;
+      finishedFigures?: Record<string, LiveTradeFigures>;
+      summaryWindow?: { finishedRead: number; cap: number };
+    }[];
     note: string;
   }>(deps, { name: 'live', limit: 50 });
   // The live follower trades only the dynamic books, which are full-access books.
@@ -790,14 +817,20 @@ export async function buildLive(deps: ViewDeps) {
     nowMs: deps.now(),
     note: raw.note,
     venues: raw.venues.map((v) => {
-      const tag = (t: LiveTradeRecord) => ({ trade: t, kind: liveRowKind(t) });
-      const finished = v.finished.map(tag);
+      // A row without figures (an older reader of the command) carries null, never a figure made up here.
+      const tag = (figures: Record<string, LiveTradeFigures> | undefined) => (t: LiveTradeRecord) => ({
+        trade: t,
+        kind: liveRowKind(t),
+        figures: figures?.[t.tradeId] ?? null,
+      });
+      const finished = v.finished.map(tag(v.finishedFigures));
       return {
         venue: v.venue,
         state: v.state,
         summary: v.summary,
+        summaryWindow: v.summaryWindow ?? null,
         openOrders: v.openOrders,
-        active: v.active.map(tag),
+        active: v.active.map(tag(v.activeFigures)),
         finished,
         counts: {
           trades: finished.filter((f) => f.kind === 'trade').length + v.active.length,
