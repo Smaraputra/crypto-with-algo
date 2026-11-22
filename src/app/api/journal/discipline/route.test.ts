@@ -27,10 +27,12 @@ function mockEntries(entries: unknown[]) {
   });
 }
 
+process.env.ADMIN_EMAIL = 'admin@example.com';
+
 describe('GET /api/journal/discipline', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    mockAuth.mockResolvedValue({ user: { id: 'user1' } });
+    mockAuth.mockResolvedValue({ user: { id: 'user1', email: 'admin@example.com' } });
   });
 
   it('returns 401 when unauthenticated', async () => {

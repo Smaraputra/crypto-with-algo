@@ -101,7 +101,8 @@ export function useLatestSignals(symbol: string | null) {
 export function useLatestSignalForStyle(
   symbol: string | null,
   tradingStyle: TradingStyle | null,
-  interval?: string | null
+  interval?: string | null,
+  enabled = true
 ) {
   return useQuery<LatestSignalResponse>({
     queryKey: ['globalSignals', 'latest', symbol, tradingStyle, interval],
@@ -112,7 +113,7 @@ export function useLatestSignalForStyle(
       if (interval) params.set('interval', interval);
       return fetchJson(`/api/signals/latest?${params}`);
     },
-    enabled: !!symbol && !!tradingStyle,
+    enabled: !!symbol && !!tradingStyle && enabled,
     staleTime: tradingStyle ? GLOBAL_STALE_TIMES[tradingStyle] : SIGNAL_STALE_TIME,
   });
 }

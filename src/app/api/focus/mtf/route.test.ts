@@ -41,7 +41,7 @@ function makeRequest(params: Record<string, string>): NextRequest {
   return new NextRequest(url);
 }
 
-const mockSession = { user: { id: 'user-1' } };
+const mockSession = { user: { id: 'user-1', email: 'admin@example.com' } };
 
 function generateCandles(interval: MtfInterval, nowMs: number): OHLCV[] {
   if (interval === '1d') {
@@ -89,6 +89,8 @@ beforeEach(() => {
       generateCandles(interval as MtfInterval, Date.now())
   );
 });
+
+process.env.ADMIN_EMAIL = 'admin@example.com';
 
 describe('GET /api/focus/mtf', () => {
   it('returns 401 when unauthenticated', async () => {

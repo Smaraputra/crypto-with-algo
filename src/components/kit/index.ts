@@ -1,3 +1,6 @@
+export { AdminOnly } from './AdminOnly';
+export type { AdminOnlyProps } from './AdminOnly';
+
 export { EvidenceChip } from './EvidenceChip';
 export type { EvidenceChipProps, EvidenceKind } from './EvidenceChip';
 

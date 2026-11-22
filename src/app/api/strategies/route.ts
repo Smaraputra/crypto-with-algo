@@ -1,10 +1,14 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { auth } from '@/lib/auth';
+import { adminApiGuard } from '@/lib/access/api-guard';
 import { connectDB } from '@/lib/mongodb';
 import { Strategy, MAX_STRATEGIES_PER_USER } from '@/lib/models/strategy';
 import { createStrategySchema } from '@/types/strategy';
 
 export async function GET() {
+  const denied = await adminApiGuard();
+  if (denied) return denied;
+
   const session = await auth();
   if (!session?.user?.id) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
@@ -16,6 +20,9 @@ export async function GET() {
 }
 
 export async function POST(req: NextRequest) {
+  const denied = await adminApiGuard();
+  if (denied) return denied;
+
   const session = await auth();
   if (!session?.user?.id) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });

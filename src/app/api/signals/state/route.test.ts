@@ -40,10 +40,12 @@ function makeRequest(params: Record<string, string> = {}): NextRequest {
   return new NextRequest(url);
 }
 
+process.env.ADMIN_EMAIL = 'admin@example.com';
+
 describe('GET /api/signals/state', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    mocks.auth.mockResolvedValue({ user: { id: 'user-1' } });
+    mocks.auth.mockResolvedValue({ user: { id: 'user-1', email: 'admin@example.com' } });
     mocks.connectDB.mockResolvedValue(undefined);
     mocks.loadRatioPoints.mockResolvedValue([]);
     mocks.rateLimitUser.mockResolvedValue(null);

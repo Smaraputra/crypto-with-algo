@@ -11,6 +11,7 @@ import {
   MORE_SHEET_ITEMS,
   ADMIN_NAV_ITEMS,
   isNavActive,
+  visibleNavItems,
 } from './nav-items';
 import { MoreSheet } from './MoreSheet';
 import { cn } from '@/lib/utils';
@@ -21,12 +22,13 @@ export function BottomNav() {
   const isAdmin = session?.user?.isAdmin === true;
   const [moreOpen, setMoreOpen] = useState(false);
 
-  const items = isAdmin ? ADMIN_PHONE_NAV_ITEMS : PHONE_NAV_ITEMS;
+  const items = isAdmin ? ADMIN_PHONE_NAV_ITEMS : visibleNavItems(PHONE_NAV_ITEMS, false);
+  const moreItems = visibleNavItems(MORE_SHEET_ITEMS, isAdmin);
 
   const hasPhoneMatch = items.some((item) => isNavActive(pathname, item));
   const hasMoreMatch =
     !hasPhoneMatch &&
-    (MORE_SHEET_ITEMS.some((item) => isNavActive(pathname, item)) ||
+    (moreItems.some((item) => isNavActive(pathname, item)) ||
       (isAdmin && isNavActive(pathname, JOURNAL_NAV_ITEM)) ||
       ADMIN_NAV_ITEMS.some((item) => isNavActive(pathname, item)));
   const isMoreActive = moreOpen || hasMoreMatch;
@@ -35,7 +37,8 @@ export function BottomNav() {
     <>
       <nav
         aria-label="Main"
-        className="fixed inset-x-0 bottom-0 z-40 grid h-[calc(72px+env(safe-area-inset-bottom,0px))] grid-cols-5 border-t border-line bg-background pb-[env(safe-area-inset-bottom,0px)] lg:hidden"
+        className="fixed inset-x-0 bottom-0 z-40 grid h-[calc(72px+env(safe-area-inset-bottom,0px))] border-t border-line bg-background pb-[env(safe-area-inset-bottom,0px)] lg:hidden"
+        style={{ gridTemplateColumns: `repeat(${items.length + 1}, minmax(0, 1fr))` }}
       >
         {items.map((item) => {
           const active = isNavActive(pathname, item);

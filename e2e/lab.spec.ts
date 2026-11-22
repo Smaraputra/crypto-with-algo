@@ -1,7 +1,35 @@
 import { test, expect } from '@playwright/test';
+import { ADMIN_ONLY, isAdminUser } from './helpers/admin';
 
+/**
+ * The lab record page (/research/record) is admin-only. The first test runs
+ * unconditionally and asserts whichever branch is taken, as in
+ * calibration.spec.ts; the rest run only when the E2E user is the admin.
+ */
 test.describe('Lab record page (authenticated)', () => {
-  test('renders the lab record heading, summary or notice, and price score record', async ({ page }) => {
+  test.use({ storageState: 'e2e/.auth/user.json' });
+
+  test('redirects a non-admin to /market, or renders for the admin', async ({ page }) => {
+    await page.goto('/research/record', { waitUntil: 'domcontentloaded' });
+    await page.waitForURL(/\/(research|market)/, { timeout: 30000 });
+
+    if (page.url().includes('/research')) {
+      await expect(page.getByRole('heading', { name: 'The lab record' })).toBeVisible({
+        timeout: 15000,
+      });
+    } else {
+      expect(page.url()).toContain('/market');
+      await expect(
+        page.getByRole('heading', { name: 'The lab record' })
+      ).toHaveCount(0);
+    }
+  });
+
+  test('renders the lab record heading, summary or notice, and price score record', async ({
+    page,
+    request,
+  }) => {
+    test.skip(!(await isAdminUser(request)), ADMIN_ONLY);
     await page.goto('/research/record');
 
     // Page heading
@@ -24,7 +52,9 @@ test.describe('Lab record page (authenticated)', () => {
 
   test('renders price score track record with Coin select and Timeframe control in loaded, loading, unavailable or error state', async ({
     page,
+    request,
   }) => {
+    test.skip(!(await isAdminUser(request)), ADMIN_ONLY);
     await page.goto('/research/record');
 
     await expect(

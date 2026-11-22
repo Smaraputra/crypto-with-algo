@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 
-import { auth } from '@/lib/auth';
+import { adminApiGuard } from '@/lib/access/api-guard';
 import { verifyCronSecret } from '@/lib/cron-auth';
 import { backfillCandles, getCandleRange } from '@/lib/candle-ingestion';
 import { VALID_INTERVALS } from '@/lib/models/candle';
@@ -13,13 +13,11 @@ const bodySchema = z.object({
 });
 
 export async function POST(req: NextRequest) {
-  // Allow either user session or cron secret for automated backfills
+  // Allow the admin or the cron secret (automated backfills) through
   const isCron = verifyCronSecret(req);
   if (!isCron) {
-    const session = await auth();
-    if (!session?.user?.id) {
-      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-    }
+    const denied = await adminApiGuard();
+    if (denied) return denied;
   }
 
   let body: unknown;

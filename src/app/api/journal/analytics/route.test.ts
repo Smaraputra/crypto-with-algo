@@ -27,7 +27,7 @@ import { auth } from '@/lib/auth';
 import { JournalEntry } from '@/lib/models/journal-entry';
 import { EFFECTIVE_ENTERED_AT } from '@/lib/journal/times';
 
-const mockSession = { user: { id: 'user-1' } };
+const mockSession = { user: { id: 'user-1', email: 'admin@example.com' } };
 
 function mockFind(entries: unknown[] = []) {
   vi.mocked(JournalEntry.find).mockReturnValue({
@@ -37,6 +37,8 @@ function mockFind(entries: unknown[] = []) {
     }),
   } as never);
 }
+
+process.env.ADMIN_EMAIL = 'admin@example.com';
 
 beforeEach(() => {
   vi.clearAllMocks();

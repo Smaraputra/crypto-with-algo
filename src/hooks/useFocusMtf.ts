@@ -19,14 +19,14 @@ export interface FocusMtfResponse {
   priorDay: PriorDayLevels | null;
 }
 
-export function useFocusMtf(symbol: string) {
+export function useFocusMtf(symbol: string, enabled = true) {
   return useQuery<FocusMtfResponse>({
     queryKey: ['focus', 'mtf', symbol],
     queryFn: () =>
       fetchJson<FocusMtfResponse>(
         '/api/focus/mtf?symbol=' + encodeURIComponent(symbol)
       ),
-    enabled: Boolean(symbol),
+    enabled: Boolean(symbol) && enabled,
     staleTime: 30_000,
     refetchInterval: 60_000,
   });

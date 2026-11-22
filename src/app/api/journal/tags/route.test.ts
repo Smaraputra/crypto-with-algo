@@ -19,7 +19,9 @@ import { GET } from './route';
 import { auth } from '@/lib/auth';
 import { JournalEntry } from '@/lib/models/journal-entry';
 
-const mockSession = { user: { id: 'user-1' } };
+const mockSession = { user: { id: 'user-1', email: 'admin@example.com' } };
+
+process.env.ADMIN_EMAIL = 'admin@example.com';
 
 beforeEach(() => {
   vi.clearAllMocks();

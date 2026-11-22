@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 
 import { auth } from '@/lib/auth';
+import { adminApiGuard } from '@/lib/access/api-guard';
 import { dropOpenBars, getCandles } from '@/lib/candle-ingestion';
 import { fetchFearAndGreedUncached } from '@/lib/external/fear-greed';
 import { getStyleConfig, scoredIntervals, TRADING_STYLES } from '@/lib/indicators/style-configs';
@@ -68,6 +69,9 @@ const querySchema = z
   });
 
 export async function GET(req: NextRequest) {
+  const denied = await adminApiGuard();
+  if (denied) return denied;
+
   const session = await auth();
   if (!session?.user?.id) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });

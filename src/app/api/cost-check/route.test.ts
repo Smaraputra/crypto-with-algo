@@ -134,7 +134,7 @@ beforeEach(() => {
   vi.setSystemTime(NOW);
   store.clear();
   cacheKeys.length = 0;
-  mockAuth.mockReset().mockResolvedValue({ user: { id: 'u1' } });
+  mockAuth.mockReset().mockResolvedValue({ user: { id: 'u1', email: 'admin@example.com' } });
   mockRateLimitUser.mockReset().mockResolvedValue(null);
   stubVenue({ klineCount: 200 });
 });
@@ -143,6 +143,8 @@ afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
 });
+
+process.env.ADMIN_EMAIL = 'admin@example.com';
 
 describe('GET /api/cost-check', () => {
   it('401s without a session', async () => {

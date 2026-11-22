@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { auth } from '@/lib/auth';
+import { adminApiGuard } from '@/lib/access/api-guard';
 import { connectDB } from '@/lib/mongodb';
 import { SignalTemplate, type TradingStyle } from '@/lib/models/signal-template';
 import { z } from 'zod';
@@ -16,12 +16,10 @@ export async function GET(
   _request: Request,
   context: { params: Promise<{ style: string }> }
 ) {
-  try {
-    const session = await auth();
-    if (!session?.user?.email) {
-      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-    }
+  const denied = await adminApiGuard();
+  if (denied) return denied;
 
+  try {
     const params = await context.params;
     const parsed = paramsSchema.safeParse(params);
     if (!parsed.success) {

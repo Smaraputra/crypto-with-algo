@@ -2,6 +2,7 @@
 
 import React, { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
+import { useSession } from 'next-auth/react';
 import { PageHeader } from '@/components/kit/PageHeader';
 import { useUIStore } from '@/stores/uiStore';
 import { getBaseAsset } from '@/components/market-home/formatters';
@@ -24,6 +25,7 @@ export const CoinStudy: React.FC<CoinStudyProps> = ({ symbol: propSymbol, classN
 
   const coin = propSymbol || storeSymbol || 'BTCUSDT';
   const [holdMinutes, setHoldMinutes] = useState<number>(60);
+  const isAdmin = useSession().data?.user?.isAdmin === true;
 
   const initializedRef = useRef<string | null>(null);
   useEffect(() => {
@@ -47,6 +49,7 @@ export const CoinStudy: React.FC<CoinStudyProps> = ({ symbol: propSymbol, classN
         title={`${baseAsset} study`}
         description="USDT-M perpetual"
         actions={
+          isAdmin ? (
           <div className="flex items-center gap-2.5 flex-wrap">
             <Link
               href="/research/score"
@@ -62,22 +65,30 @@ export const CoinStudy: React.FC<CoinStudyProps> = ({ symbol: propSymbol, classN
               Open Cost Check
             </Link>
           </div>
+          ) : undefined
         }
       />
 
       <StreamHealth market="perp" />
 
-      <div className="grid grid-cols-1 lg:grid-cols-[1fr_380px] xl:grid-cols-[1fr_420px] gap-6 items-start">
+      <div
+        className={cn(
+          'grid grid-cols-1 gap-6 items-start',
+          isAdmin && 'lg:grid-cols-[1fr_380px] xl:grid-cols-[1fr_420px]'
+        )}
+      >
         <div className="space-y-4 min-w-0">
           <CoinChart symbol={coin} />
           <CoinHeadlines symbol={coin} className="hidden lg:block" />
         </div>
 
-        <div className="space-y-4 min-w-0">
-          <TimeframesPanel symbol={coin} />
-          <CoinEvidencePanel symbol={coin} />
-          <CostPanel symbol={coin} onHoldChange={setHoldMinutes} />
-        </div>
+        {isAdmin && (
+          <div className="space-y-4 min-w-0">
+            <TimeframesPanel symbol={coin} />
+            <CoinEvidencePanel symbol={coin} />
+            <CostPanel symbol={coin} onHoldChange={setHoldMinutes} />
+          </div>
+        )}
       </div>
 
       <CoinHeadlines symbol={coin} className="lg:hidden" />

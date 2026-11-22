@@ -16,6 +16,8 @@ vi.mock('@/lib/models/signal-template', () => ({
   },
 }));
 
+process.env.ADMIN_EMAIL = 'test@example.com';
+
 describe('GET /api/signal-templates/:style', () => {
   beforeEach(() => {
     vi.clearAllMocks();

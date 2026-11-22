@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useMemo, useState } from 'react';
+import { useSession } from 'next-auth/react';
 import {
   useTradingChartEngine,
   DRAWING_TOOLS,
@@ -105,8 +106,9 @@ export const CoinChart: React.FC<CoinChartProps> = ({ symbol, className }) => {
   const [showMacd, setShowMacd] = useState<boolean>(false);
   const [showDrawTools, setShowDrawTools] = useState<boolean>(false);
 
-  const { data: mtfData } = useFocusMtf(symbol);
-  const { data: labV4Data } = useSignalLabV4(symbol);
+  const isAdmin = useSession().data?.user?.isAdmin === true;
+  const { data: mtfData } = useFocusMtf(symbol, isAdmin);
+  const { data: labV4Data } = useSignalLabV4(symbol, isAdmin);
 
   const labMarks = useMemo(() => {
     if (!labV4Data?.hypotheses) return [];
@@ -201,7 +203,7 @@ export const CoinChart: React.FC<CoinChartProps> = ({ symbol, className }) => {
     [intervalMs, showInternal, showSma, showMacd, mtfData?.priorDay, labMarks]
   );
 
-  const calls = useChartCalls(symbol, interval);
+  const calls = useChartCalls(symbol, interval, isAdmin);
 
   const {
     containerRef,

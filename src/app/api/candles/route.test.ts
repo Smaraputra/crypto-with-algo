@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { NextRequest } from 'next/server';
 
 vi.mock('@/lib/auth', () => ({
@@ -15,7 +15,8 @@ import { GET } from './route';
 import { auth } from '@/lib/auth';
 import { getCandles, backfillCandles } from '@/lib/candle-ingestion';
 
-const mockSession = { user: { id: 'user-1' } };
+const mockSession = { user: { id: 'user-1', email: 'someone@example.com' } };
+const adminSession = { user: { id: 'admin-1', email: 'admin@example.com' } };
 
 function makeGetRequest(params?: string): NextRequest {
   const url = params
@@ -26,6 +27,11 @@ function makeGetRequest(params?: string): NextRequest {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  process.env.ADMIN_EMAIL = 'admin@example.com';
+});
+
+afterEach(() => {
+  delete process.env.ADMIN_EMAIL;
 });
 
 describe('GET /api/candles', () => {
@@ -94,8 +100,8 @@ describe('GET /api/candles', () => {
     expect(getCandles).toHaveBeenCalledWith('BTCUSDT', '1h', 1000, 2000, 100);
   });
 
-  it('triggers backfill when insufficient data and startTime provided', async () => {
-    vi.mocked(auth).mockResolvedValue(mockSession as never);
+  it('triggers backfill for the admin when insufficient data and startTime provided', async () => {
+    vi.mocked(auth).mockResolvedValue(adminSession as never);
     // First call returns insufficient data (< 10 candles)
     vi.mocked(getCandles)
       .mockResolvedValueOnce([{ timestamp: 1000, open: 1, high: 1, low: 1, close: 1, volume: 1 }] as never)
@@ -132,8 +138,33 @@ describe('GET /api/candles', () => {
     expect(getCandles).toHaveBeenCalledTimes(1);
   });
 
-  it('caps backfill months at 60', async () => {
+  it('never triggers the backfill for a signed-in non-admin, and serves what is stored', async () => {
     vi.mocked(auth).mockResolvedValue(mockSession as never);
+    const stored = [{ timestamp: 1000, open: 1, high: 1, low: 1, close: 1, volume: 1 }];
+    vi.mocked(getCandles).mockResolvedValue(stored as never);
+
+    const threeMonthsAgo = Date.now() - 3 * 30 * 24 * 60 * 60 * 1000;
+    const res = await GET(makeGetRequest(`symbol=BTCUSDT&interval=1h&startTime=${threeMonthsAgo}`));
+
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ candles: stored, count: 1 });
+    expect(backfillCandles).not.toHaveBeenCalled();
+    expect(getCandles).toHaveBeenCalledTimes(1);
+  });
+
+  it('never triggers the backfill when ADMIN_EMAIL is unset', async () => {
+    delete process.env.ADMIN_EMAIL;
+    vi.mocked(auth).mockResolvedValue(adminSession as never);
+    vi.mocked(getCandles).mockResolvedValue([] as never);
+
+    const threeMonthsAgo = Date.now() - 3 * 30 * 24 * 60 * 60 * 1000;
+    await GET(makeGetRequest(`symbol=BTCUSDT&interval=1h&startTime=${threeMonthsAgo}`));
+
+    expect(backfillCandles).not.toHaveBeenCalled();
+  });
+
+  it('caps backfill months at 60', async () => {
+    vi.mocked(auth).mockResolvedValue(adminSession as never);
     vi.mocked(getCandles)
       .mockResolvedValueOnce([] as never)
       .mockResolvedValueOnce([] as never);

@@ -1,4 +1,5 @@
 import { test, expect, type Page } from '@playwright/test';
+import { ADMIN_ONLY, isAdminUser } from './helpers/admin';
 
 async function stubCandles(page: Page) {
   await page.route('**/api/candles**', (route) => {
@@ -27,14 +28,28 @@ async function stubCandles(page: Page) {
 }
 
 test.describe('Backtest page (authenticated)', () => {
-  test('renders honest header with evidence chip and description', async ({ page }) => {
+  test('lands on /market for a non-admin, or renders for the admin', async ({ page }) => {
+    await page.goto('/backtest', { waitUntil: 'domcontentloaded' });
+    await page.waitForURL(/\/(backtest|market)/, { timeout: 30000 });
+
+    if (page.url().includes('/backtest')) {
+      await expect(page.getByRole('heading', { name: 'Backtest', exact: true })).toBeVisible();
+    } else {
+      expect(page.url()).toContain('/market');
+      await expect(page.getByRole('heading', { name: 'Backtest', exact: true })).toHaveCount(0);
+    }
+  });
+
+  test('renders honest header with evidence chip and description', async ({ page, request }) => {
+    test.skip(!(await isAdminUser(request)), ADMIN_ONLY);
     await page.goto('/backtest');
     await expect(page.getByRole('heading', { name: 'Backtest', exact: true })).toBeVisible({ timeout: 10000 });
     await expect(page.getByText('No edge (measured)')).toBeVisible();
     await expect(page.getByText(/lost after costs/)).toBeVisible();
   });
 
-  test('renders controls and selectors', async ({ page }) => {
+  test('renders controls and selectors', async ({ page, request }) => {
+    test.skip(!(await isAdminUser(request)), ADMIN_ONLY);
     await page.goto('/backtest');
     await expect(page.getByLabel('Strategy', { exact: true })).toBeVisible({ timeout: 10000 });
     await expect(page.getByLabel('Coin', { exact: true })).toBeVisible();
@@ -46,7 +61,8 @@ test.describe('Backtest page (authenticated)', () => {
     await expect(page.getByRole('heading', { name: 'Saved backtests' })).toBeVisible();
   });
 
-  test('handles no stored history and offers candle download', async ({ page }) => {
+  test('handles no stored history and offers candle download', async ({ page, request }) => {
+    test.skip(!(await isAdminUser(request)), ADMIN_ONLY);
     await stubCandles(page);
     await page.goto('/backtest');
     await expect(page.getByRole('button', { name: 'Run backtest' })).toBeVisible({ timeout: 10000 });
@@ -62,7 +78,8 @@ test.describe('Backtest page (authenticated)', () => {
     await expect(page.getByText('Loaded 120 new bars (120 stored)')).toBeVisible({ timeout: 10000 });
   });
 
-  test('creates a strategy with default weights and deletes it', async ({ page }) => {
+  test('creates a strategy with default weights and deletes it', async ({ page, request }) => {
+    test.skip(!(await isAdminUser(request)), ADMIN_ONLY);
     const strategyName = `E2E strategy ${Date.now()}`;
     await page.goto('/backtest');
     await expect(page.getByRole('heading', { name: 'Backtest', exact: true })).toBeVisible({ timeout: 10000 });

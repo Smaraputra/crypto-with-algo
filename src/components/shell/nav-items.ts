@@ -1,16 +1,45 @@
+import { isAdminOnlyPage } from '@/lib/access/policy';
+
 export interface NavItem {
   label: string;
   href: string;
   matchPaths?: string[];
   interim?: boolean;
   removalReason?: string;
+  /** What a non-admin sees in this item's place, when the item itself is admin-only. */
+  openFallback?: NavItem;
+}
+
+/**
+ * What a signed-in user may see in the menus: everything for the admin, and
+ * for anyone else only items the page policy leaves open. Filtering here, off
+ * the same isAdminOnlyPage the layouts enforce, keeps the nav and the gates
+ * from drifting. An admin-only item that names an openFallback is swapped for
+ * it rather than dropped, so the non-admin menu keeps its shape (the Journal
+ * item becomes Notes, which is open).
+ */
+export function visibleNavItems(items: NavItem[], isAdmin: boolean): NavItem[] {
+  if (isAdmin) return items;
+  return items.flatMap((item) => {
+    if (!isAdminOnlyPage(item.href)) {
+      return [item];
+    }
+    return item.openFallback && !isAdminOnlyPage(item.openFallback.href)
+      ? [item.openFallback]
+      : [];
+  });
 }
 
 export const PRIMARY_NAV_ITEMS: NavItem[] = [
   { label: 'Market', href: '/market', matchPaths: ['/market'] },
   { label: 'Research', href: '/research', matchPaths: ['/research'] },
   { label: 'Portfolio', href: '/portfolio', matchPaths: ['/portfolio', '/analytics'] },
-  { label: 'Journal', href: '/journal', matchPaths: ['/journal'] },
+  {
+    label: 'Journal',
+    href: '/journal',
+    matchPaths: ['/journal'],
+    openFallback: { label: 'Notes', href: '/journal/notes', matchPaths: ['/journal/notes'] },
+  },
   { label: 'Alerts', href: '/alerts', matchPaths: ['/alerts'] },
 ];
 

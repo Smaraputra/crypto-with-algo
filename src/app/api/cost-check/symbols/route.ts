@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 
 import { auth } from '@/lib/auth';
+import { adminApiGuard } from '@/lib/access/api-guard';
 import { costCheckSymbols } from '@/lib/costs/market-facts';
 import { EXCHANGE_INFO_TTL, getExchangeSymbols, venueErrorResponse } from '@/lib/cost-check-server';
 import { cachedFetch } from '@/lib/redis';
@@ -14,6 +15,9 @@ import type { CostCheckSymbolsResponse } from '@/types/cost-check';
  * picker. Cached for an hour.
  */
 export async function GET() {
+  const denied = await adminApiGuard();
+  if (denied) return denied;
+
   const session = await auth();
   if (!session?.user?.id) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });

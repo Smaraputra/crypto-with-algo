@@ -1,9 +1,12 @@
 import { NextResponse } from 'next/server';
+import { adminApiGuard } from '@/lib/access/api-guard';
 import { auth } from '@/lib/auth';
 import { connectDB } from '@/lib/mongodb';
 import { JournalEntry } from '@/lib/models/journal-entry';
 
 export async function GET() {
+  const denied = await adminApiGuard();
+  if (denied) return denied;
   const session = await auth();
   if (!session?.user?.id) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });

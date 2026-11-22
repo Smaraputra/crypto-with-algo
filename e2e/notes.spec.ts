@@ -9,9 +9,12 @@ test.describe('Notes page (authenticated)', () => {
     });
   });
 
-  test('visiting /signal ends on /research', async ({ page }) => {
-    await page.goto('/signal');
-    await expect(page).toHaveURL(/\/research/, { timeout: 15000 });
+  test('visiting /signal ends on /research for the admin, or /market for a non-admin', async ({
+    page,
+  }) => {
+    await page.goto('/signal', { waitUntil: 'domcontentloaded' });
+    await page.waitForURL(/\/(research|market)/, { timeout: 30000 });
+    expect(page.url()).toMatch(/\/(research|market)/);
   });
 
   test('creates a note with unique title, opens it in detail, edits it, and deletes it with confirmation', async ({

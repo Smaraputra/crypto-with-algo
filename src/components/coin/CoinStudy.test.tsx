@@ -37,9 +37,17 @@ vi.mock('@/components/market-home/StreamHealth', () => ({
   StreamHealth: () => null,
 }));
 
+const mockUseSession = vi.fn();
+vi.mock('next-auth/react', () => ({
+  useSession: () => mockUseSession(),
+}));
+
 describe('CoinStudy', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mockUseSession.mockReturnValue({
+      data: { user: { email: 'admin@example.com', isAdmin: true } },
+    });
     useUIStore.setState({ selectedSymbol: 'ETHUSDT' });
   });
 
@@ -103,6 +111,21 @@ describe('CoinStudy', () => {
       'href',
       '/cost-check?symbol=AVAXUSDT&holdMinutes=60'
     );
+  });
+
+  it('hides the action links and the model panels for a non-admin', () => {
+    mockUseSession.mockReturnValue({
+      data: { user: { email: 'user@example.com', isAdmin: false } },
+    });
+    render(<CoinStudy symbol="BTCUSDT" />);
+
+    expect(screen.getByText('BTC study')).toBeInTheDocument();
+    expect(screen.getByTestId('mock-coin-chart')).toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: 'Score detail' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: 'Open Cost Check' })).not.toBeInTheDocument();
+    expect(screen.queryByTestId('mock-timeframes-panel')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('mock-evidence-panel')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('mock-cost-panel')).not.toBeInTheDocument();
   });
 
   it('renders CoinHeadlines under the chart for desktop and at the foot for phone', () => {

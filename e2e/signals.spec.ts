@@ -1,27 +1,62 @@
 import { test, expect } from '@playwright/test';
+import { ADMIN_ONLY, isAdminUser } from './helpers/admin';
 
+/**
+ * /research and its children are admin-only. Each test that asserts admin
+ * content skips for the CI user, which is never the admin; the unconditional
+ * tests assert the redirect so a gate regression cannot pass unnoticed.
+ */
 test.describe('Price score page (/research/score)', () => {
-  test('navigates to price score page via Market score detail link', async ({ page }) => {
+  test.use({ storageState: 'e2e/.auth/user.json' });
+
+  test('a non-admin has no Research link in the desktop nav', async ({ page, request }) => {
+    if (await isAdminUser(request)) {
+      test.skip(true, 'this assertion is the non-admin branch');
+    }
     await page.goto('/market');
     await expect(page.getByRole('heading', { name: 'Market' })).toBeVisible({ timeout: 15000 });
 
-    await page.getByRole('link', { name: 'Score detail' }).click();
-
-    await expect(page).toHaveURL('/research/score', { timeout: 10000 });
-    await expect(page.getByRole('heading', { name: 'Price score', exact: true })).toBeVisible();
+    const nav = page.getByRole('navigation', { name: 'Desktop primary' });
+    await expect(nav.getByRole('link', { name: 'Research' })).toHaveCount(0);
+    await expect(nav.getByRole('button', { name: 'Tools' })).toHaveCount(0);
   });
 
-  test('visiting /signals/score ends on /research/score', async ({ page }) => {
-    await page.goto('/signals/score');
-    await expect(page).toHaveURL('/research/score', { timeout: 10000 });
+  test('visiting /research/score lands on /market for a non-admin, or renders for the admin', async ({
+    page,
+  }) => {
+    await page.goto('/research/score', { waitUntil: 'domcontentloaded' });
+    await page.waitForURL(/\/(research|market)/, { timeout: 30000 });
 
-    await expect(
-      page.getByRole('heading', { name: 'Price score', exact: true })
-    ).toBeVisible({ timeout: 15000 });
-    await expect(page.getByText('No edge (measured)').first()).toBeVisible();
+    if (page.url().includes('/research')) {
+      await expect(
+        page.getByRole('heading', { name: 'Price score', exact: true })
+      ).toBeVisible({ timeout: 15000 });
+    } else {
+      expect(page.url()).toContain('/market');
+      await expect(
+        page.getByRole('heading', { name: 'Price score', exact: true })
+      ).toHaveCount(0);
+    }
   });
 
-  test('Style control changes the Interval options', async ({ page }) => {
+  test('visiting /signals/score ends on /market for a non-admin, or /research/score for the admin', async ({
+    page,
+  }) => {
+    await page.goto('/signals/score', { waitUntil: 'domcontentloaded' });
+    await page.waitForURL(/\/(research|market)/, { timeout: 30000 });
+
+    if (page.url().includes('/research')) {
+      await expect(
+        page.getByRole('heading', { name: 'Price score', exact: true })
+      ).toBeVisible({ timeout: 15000 });
+      await expect(page.getByText('No edge (measured)').first()).toBeVisible();
+    } else {
+      expect(page.url()).toContain('/market');
+    }
+  });
+
+  test('Style control changes the Interval options', async ({ page, request }) => {
+    test.skip(!(await isAdminUser(request)), ADMIN_ONLY);
     await page.goto('/research/score');
     await expect(
       page.getByRole('heading', { name: 'Price score', exact: true })
@@ -52,7 +87,8 @@ test.describe('Price score page (/research/score)', () => {
     await expect(intervalGroup.getByRole('radio', { name: '1d', exact: true })).toBeVisible();
   });
 
-  test('has no text matching removed trade ticket or planning terms', async ({ page }) => {
+  test('has no text matching removed trade ticket or planning terms', async ({ page, request }) => {
+    test.skip(!(await isAdminUser(request)), ADMIN_ONLY);
     await page.goto('/research/score');
     await expect(
       page.getByRole('heading', { name: 'Price score', exact: true })
@@ -62,7 +98,8 @@ test.describe('Price score page (/research/score)', () => {
     await expect(page.locator('body')).not.toHaveText(forbidden);
   });
 
-  test('offers coin selector and renders score context sections', async ({ page }) => {
+  test('offers coin selector and renders score context sections', async ({ page, request }) => {
+    test.skip(!(await isAdminUser(request)), ADMIN_ONLY);
     await page.goto('/research/score');
     await expect(
       page.getByRole('heading', { name: 'Price score', exact: true })
@@ -89,7 +126,28 @@ test.describe('Price score page (/research/score)', () => {
 });
 
 test.describe('Signals and research hub (/research)', () => {
-  test('shows the heading "Signals and research" and "No rule is validated."', async ({ page }) => {
+  test.use({ storageState: 'e2e/.auth/user.json' });
+
+  test('visiting /research lands on /market for a non-admin, or renders for the admin', async ({
+    page,
+  }) => {
+    await page.goto('/research', { waitUntil: 'domcontentloaded' });
+    await page.waitForURL(/\/(research|market)/, { timeout: 30000 });
+
+    if (page.url().includes('/research')) {
+      await expect(
+        page.getByRole('heading', { name: 'Signals and research', exact: true })
+      ).toBeVisible({ timeout: 15000 });
+    } else {
+      expect(page.url()).toContain('/market');
+      await expect(
+        page.getByRole('heading', { name: 'Signals and research', exact: true })
+      ).toHaveCount(0);
+    }
+  });
+
+  test('shows the heading "Signals and research" and "No rule is validated."', async ({ page, request }) => {
+    test.skip(!(await isAdminUser(request)), ADMIN_ONLY);
     await page.goto('/research');
     await expect(
       page.getByRole('heading', { name: 'Signals and research', exact: true })
@@ -99,7 +157,9 @@ test.describe('Signals and research hub (/research)', () => {
 
   test('Status filter "Rejected" shows rv-v1 re-validation entry, expanding shows Steps and References', async ({
     page,
+    request,
   }) => {
+    test.skip(!(await isAdminUser(request)), ADMIN_ONLY);
     await page.goto('/research');
     await expect(
       page.getByRole('heading', { name: 'Signals and research', exact: true })
@@ -121,7 +181,9 @@ test.describe('Signals and research hub (/research)', () => {
 
   test('expanded lab-v1 entry shows "Live state" and coin link leads to /market/BTCUSDT', async ({
     page,
+    request,
   }) => {
+    test.skip(!(await isAdminUser(request)), ADMIN_ONLY);
     await page.goto('/research');
     await expect(
       page.getByRole('heading', { name: 'Signals and research', exact: true })
@@ -150,7 +212,9 @@ test.describe('Signals and research hub (/research)', () => {
 
   test('open /research, expand the rv-v1 re-validation entry, follow "Open the full page", and expect heading, "Test runs" and "Method"', async ({
     page,
+    request,
   }) => {
+    test.skip(!(await isAdminUser(request)), ADMIN_ONLY);
     await page.goto('/research');
     await expect(
       page.getByRole('heading', { name: 'Signals and research', exact: true })
@@ -181,10 +245,18 @@ test.describe('Signals and research hub (/research)', () => {
     await expect(page.getByRole('heading', { name: 'Method' })).toBeVisible();
   });
 
-  test('/research/does-not-exist shows the 404 page', async ({ page }) => {
-    await page.goto('/research/does-not-exist');
-    await expect(
-      page.getByRole('heading', { name: 'Page not found' })
-    ).toBeVisible({ timeout: 15000 });
+  test('/research/does-not-exist shows the 404 page for the admin, or lands on /market for a non-admin', async ({
+    page,
+  }) => {
+    await page.goto('/research/does-not-exist', { waitUntil: 'domcontentloaded' });
+    await page.waitForURL(/\/(research|market)/, { timeout: 30000 });
+
+    if (page.url().includes('/research')) {
+      await expect(
+        page.getByRole('heading', { name: 'Page not found' })
+      ).toBeVisible({ timeout: 15000 });
+    } else {
+      expect(page.url()).toContain('/market');
+    }
   });
 });

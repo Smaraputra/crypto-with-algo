@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { adminApiGuard } from '@/lib/access/api-guard';
 import { auth } from '@/lib/auth';
 import { connectDB } from '@/lib/mongodb';
 import { JournalEntry } from '@/lib/models/journal-entry';
@@ -8,6 +9,8 @@ import { EFFECTIVE_ENTERED_AT } from '@/lib/journal/times';
 const LOOKBACK_MS = 15 * 24 * 60 * 60 * 1000; // engine reads today + 14 prior days
 
 export async function GET(req: NextRequest) {
+  const denied = await adminApiGuard();
+  if (denied) return denied;
   const session = await auth();
   if (!session?.user?.id) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
