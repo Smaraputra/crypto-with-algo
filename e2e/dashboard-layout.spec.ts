@@ -16,7 +16,12 @@ test.describe('Dashboard layout (authenticated)', () => {
     const nav = page.getByRole('navigation', { name: 'Desktop primary' });
     await expect(nav.getByRole('link', { name: 'Market' })).toBeVisible();
     await expect(nav.getByRole('link', { name: 'Portfolio' })).toBeVisible();
-    await expect(nav.getByRole('link', { name: 'Journal' })).toBeVisible();
+    if (isAdmin) {
+      await expect(nav.getByRole('link', { name: 'Journal' })).toBeVisible();
+    } else {
+      await expect(nav.getByRole('link', { name: 'Notes' })).toBeVisible();
+      await expect(nav.getByRole('link', { name: 'Journal' })).toHaveCount(0);
+    }
     await expect(nav.getByRole('link', { name: 'Alerts' })).toBeVisible();
     if (isAdmin) {
       await expect(nav.getByRole('link', { name: 'Research' })).toBeVisible();

@@ -28,7 +28,7 @@ import { auth } from '@/lib/auth';
 import { JournalEntry } from '@/lib/models/journal-entry';
 import { mockCreateJournalInput } from '@/__fixtures__/journal';
 
-const mockSession = { user: { id: 'user-1' } };
+const mockSession = { user: { id: 'user-1', email: 'admin@example.com' } };
 
 function mockAggregate(entries: unknown[] = [], total = entries.length) {
   vi.mocked(JournalEntry.aggregate).mockResolvedValue([
@@ -53,6 +53,8 @@ function makePostRequest(body: unknown): NextRequest {
     headers: { 'Content-Type': 'application/json' },
   });
 }
+
+process.env.ADMIN_EMAIL = 'admin@example.com';
 
 beforeEach(() => {
   vi.clearAllMocks();

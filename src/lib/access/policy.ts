@@ -8,7 +8,9 @@
  * equals it or starts with it followed by '/'. That is what keeps
  * '/research-notes' open while '/research' is admin-only, and keeps
  * '/api/candles' and '/api/candles/range' open while '/api/candles/backfill'
- * is not.
+ * is not. OPEN_PAGE_EXCEPTIONS wins over the page prefixes on the same
+ * boundary rule: '/journal/notes' (and its children) stays open to any
+ * signed-in user while the rest of '/journal' is admin-only.
  */
 
 export const ADMIN_PAGE_PREFIXES = [
@@ -17,7 +19,10 @@ export const ADMIN_PAGE_PREFIXES = [
   '/cost-check',
   '/trader',
   '/admin',
+  '/journal',
 ] as const;
+
+export const OPEN_PAGE_EXCEPTIONS = ['/journal/notes'] as const;
 
 export const ADMIN_API_PREFIXES = [
   '/api/signals',
@@ -31,6 +36,7 @@ export const ADMIN_API_PREFIXES = [
   '/api/strategies',
   '/api/candles/backfill',
   '/api/cost-check',
+  '/api/journal',
 ] as const;
 
 function normalizePathname(pathname: string): string {
@@ -47,6 +53,9 @@ function matchesPrefix(pathname: string, prefixes: readonly string[]): boolean {
 }
 
 export function isAdminOnlyPage(pathname: string): boolean {
+  if (matchesPrefix(pathname, OPEN_PAGE_EXCEPTIONS)) {
+    return false;
+  }
   return matchesPrefix(pathname, ADMIN_PAGE_PREFIXES);
 }
 

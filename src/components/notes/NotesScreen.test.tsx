@@ -20,6 +20,11 @@ vi.mock('@/hooks/useResearchNotes', () => ({
   }),
 }));
 
+const mockUseSession = vi.hoisted(() => vi.fn());
+vi.mock('next-auth/react', () => ({
+  useSession: () => mockUseSession(),
+}));
+
 vi.mock('sonner', () => ({
   toast: {
     success: vi.fn(),
@@ -57,6 +62,7 @@ const mockNotes: ResearchNote[] = [
 describe('NotesScreen', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mockUseSession.mockReturnValue({ data: { user: { isAdmin: true } } });
     vi.mocked(noteHooks.useResearchNotes).mockReturnValue({
       data: {
         notes: mockNotes,

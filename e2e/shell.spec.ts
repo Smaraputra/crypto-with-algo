@@ -13,8 +13,8 @@ test.describe('AppShell desktop (authenticated)', () => {
     const nav = page.getByRole('navigation', { name: 'Desktop primary' });
     await expect(nav).toBeVisible();
 
-    // The open primary links are visible
-    const links = ['Market', 'Portfolio', 'Journal', 'Alerts'];
+    // The open primary links are visible; the admin set swaps Notes for Journal
+    const links = ['Market', 'Portfolio', isAdmin ? 'Journal' : 'Notes', 'Alerts'];
     for (const name of links) {
       await expect(nav.getByRole('link', { name })).toBeVisible();
     }
@@ -71,13 +71,15 @@ test.describe('AppShell phone (authenticated)', () => {
     await expect(bottomNav).toBeVisible();
     await expect(bottomNav.getByRole('link', { name: 'Market' })).toBeVisible();
     await expect(bottomNav.getByRole('link', { name: 'Portfolio' })).toBeVisible();
-    await expect(bottomNav.getByRole('link', { name: 'Journal' })).toBeVisible();
     await expect(bottomNav.getByRole('button', { name: 'More' })).toBeVisible();
     if (isAdmin) {
       await expect(bottomNav.getByRole('link', { name: 'Research' })).toBeVisible();
       await expect(bottomNav.getByRole('link', { name: 'Trader' })).toBeVisible();
       await expect(bottomNav.getByRole('link', { name: 'Journal' })).toHaveCount(0);
+      await expect(bottomNav.getByRole('link', { name: 'Notes' })).toHaveCount(0);
     } else {
+      await expect(bottomNav.getByRole('link', { name: 'Notes' })).toBeVisible();
+      await expect(bottomNav.getByRole('link', { name: 'Journal' })).toHaveCount(0);
       await expect(bottomNav.getByRole('link', { name: 'Research' })).toHaveCount(0);
       await expect(bottomNav.getByRole('link', { name: 'Trader' })).toHaveCount(0);
     }

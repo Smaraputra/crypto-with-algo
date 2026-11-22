@@ -15,6 +15,7 @@ describe('access policy', () => {
       '/cost-check',
       '/trader',
       '/admin',
+      '/journal',
     ]);
   });
 
@@ -31,6 +32,7 @@ describe('access policy', () => {
       '/api/strategies',
       '/api/candles/backfill',
       '/api/cost-check',
+      '/api/journal',
     ]);
   });
 
@@ -45,6 +47,8 @@ describe('access policy', () => {
       '/trader',
       '/trader/positions',
       '/admin/calibration',
+      '/journal',
+      '/journal/x',
     ])('marks %s admin-only', (pathname) => {
       expect(isAdminOnlyPage(pathname)).toBe(true);
     });
@@ -54,8 +58,10 @@ describe('access policy', () => {
       '/market',
       '/market/BTCUSDT',
       '/portfolio',
-      '/journal',
       '/alerts',
+      '/journal/notes',
+      '/journal/notes/abc',
+      '/journalx',
       '/research-notes',
       '/backdrop',
       '/cost-checklist',
@@ -65,11 +71,20 @@ describe('access policy', () => {
 
     it('treats a trailing slash as the same path', () => {
       expect(isAdminOnlyPage('/research/')).toBe(true);
+      expect(isAdminOnlyPage('/journal/')).toBe(true);
       expect(isAdminOnlyPage('/market/')).toBe(false);
+    });
+
+    it('keeps only notes open inside the journal', () => {
+      expect(isAdminOnlyPage('/journal/notes')).toBe(false);
+      expect(isAdminOnlyPage('/journal/notes?x=1')).toBe(false);
+      expect(isAdminOnlyPage('/journal/notesx')).toBe(true);
+      expect(isAdminOnlyPage('/journal')).toBe(true);
     });
 
     it('ignores query strings and hashes', () => {
       expect(isAdminOnlyPage('/research/score?symbol=BTCUSDT')).toBe(true);
+      expect(isAdminOnlyPage('/journal?view=stats')).toBe(true);
       expect(isAdminOnlyPage('/backtest#run')).toBe(true);
       expect(isAdminOnlyPage('/market?symbol=BTCUSDT')).toBe(false);
     });
@@ -96,6 +111,13 @@ describe('access policy', () => {
       '/api/cost-check',
       '/api/cost-check/regime',
       '/api/cost-check/symbols',
+      '/api/journal',
+      '/api/journal/tags',
+      '/api/journal/analytics',
+      '/api/journal/discipline',
+      '/api/journal/abc',
+      '/api/journal/abc/screenshots',
+      '/api/journal/screenshots/def',
     ])('marks %s admin-only', (pathname) => {
       expect(isAdminOnlyApi(pathname)).toBe(true);
     });
@@ -104,6 +126,7 @@ describe('access policy', () => {
       '/api/candles',
       '/api/candles/range',
       '/api/research-notes',
+      '/api/journalx',
       '/api/research-notes/abc123',
       '/api/prices',
       '/api/prices/history',
@@ -111,7 +134,6 @@ describe('access policy', () => {
       '/api/symbols',
       '/api/stream',
       '/api/stream/perp',
-      '/api/journal',
       '/api/analytics/metrics',
       '/api/news',
       '/api/sentiment',

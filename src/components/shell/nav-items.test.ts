@@ -77,7 +77,7 @@ describe('nav-items and isNavActive', () => {
     expect(isNavActive('/portfolio', toolsItem)).toBe(false);
   });
 
-  it('The phone bar for a non-admin is Market, Research, Portfolio, Journal', () => {
+  it('the raw phone bar list is Market, Research, Portfolio, Journal', () => {
     expect(PHONE_NAV_ITEMS.map((i) => i.label)).toEqual([
       'Market',
       'Research',
@@ -128,7 +128,7 @@ describe('visibleNavItems', () => {
     expect(visibleNavItems(PRIMARY_NAV_ITEMS, false).map((i) => i.label)).toEqual([
       'Market',
       'Portfolio',
-      'Journal',
+      'Notes',
       'Alerts',
     ]);
     expect(visibleNavItems(TOOLS_NAV_ITEMS, false)).toEqual([]);
@@ -138,8 +138,22 @@ describe('visibleNavItems', () => {
     expect(visibleNavItems(PHONE_NAV_ITEMS, false).map((i) => i.label)).toEqual([
       'Market',
       'Portfolio',
-      'Journal',
+      'Notes',
     ]);
+  });
+
+  it('swaps the admin-only Journal for the open Notes item in the same slot', () => {
+    const visible = visibleNavItems(PRIMARY_NAV_ITEMS, false);
+    const notes = visible.find((i) => i.label === 'Notes');
+    expect(notes).toBeDefined();
+    expect(notes!.href).toBe('/journal/notes');
+    expect(notes!.matchPaths).toEqual(['/journal/notes']);
+    expect(visible.find((i) => i.label === 'Journal')).toBeUndefined();
+    // the Notes item sits where the Journal item sat: after Portfolio, before Alerts
+    expect(visible[visible.indexOf(notes!) - 1].label).toBe('Portfolio');
+    expect(visible[visible.indexOf(notes!) + 1].label).toBe('Alerts');
+    expect(isNavActive('/journal/notes', notes!)).toBe(true);
+    expect(isNavActive('/journal', notes!)).toBe(false);
   });
 
   it('keeps a page whose name shares a prefix with an admin page open', () => {

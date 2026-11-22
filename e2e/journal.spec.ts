@@ -3,31 +3,30 @@ import { ADMIN_ONLY, isAdminUser } from './helpers/admin';
 import { mockSymbols } from './helpers/live-data';
 
 test.describe('Journal page (authenticated)', () => {
-  test('journal page renders heading, View control with Trades and Stats, and Notes link', async ({
-    page,
-  }) => {
-    await page.goto('/journal');
+  test('lands on /market for a non-admin, or renders for the admin', async ({ page }) => {
+    await page.goto('/journal', { waitUntil: 'domcontentloaded' });
+    await page.waitForURL(/\/(journal|market)/, { timeout: 30000 });
 
-    await expect(page.getByRole('heading', { name: 'Journal', exact: true })).toBeVisible({
-      timeout: 15000,
-    });
+    if (page.url().includes('/journal')) {
+      await expect(page.getByRole('heading', { name: 'Journal', exact: true })).toBeVisible();
 
-    const viewGroup = page.getByRole('group', { name: 'View', exact: true });
-    await expect(viewGroup).toBeVisible();
-    await expect(viewGroup.getByRole('radio', { name: 'Trades', exact: true })).toBeVisible();
-    await expect(viewGroup.getByRole('radio', { name: 'Stats', exact: true })).toBeVisible();
+      const viewGroup = page.getByRole('group', { name: 'View', exact: true });
+      await expect(viewGroup).toBeVisible();
+      await expect(viewGroup.getByRole('radio', { name: 'Trades', exact: true })).toBeVisible();
+      await expect(viewGroup.getByRole('radio', { name: 'Stats', exact: true })).toBeVisible();
 
-    const notesLink = page.getByRole('link', { name: 'Notes', exact: true });
-    await expect(notesLink).toBeVisible();
-    await expect(notesLink).toHaveAttribute('href', '/journal/notes');
+      const notesLink = page.getByRole('link', { name: 'Notes', exact: true });
+      await expect(notesLink).toBeVisible();
+      await expect(notesLink).toHaveAttribute('href', '/journal/notes');
 
-    const topBar = page.getByRole('navigation', { name: 'Desktop primary' });
-    await expect(topBar.getByRole('link', { name: 'Journal', exact: true })).toBeVisible();
+      const topBar = page.getByRole('navigation', { name: 'Desktop primary' });
+      await expect(topBar.getByRole('link', { name: 'Journal', exact: true })).toBeVisible();
+    } else {
+      expect(page.url()).toContain('/market');
+      await expect(page.getByRole('heading', { name: 'Journal', exact: true })).toHaveCount(0);
+    }
   });
 
-  // The trade entry needs the latest price score, which comes from an
-  // admin-only API, so saving stays disabled for a non-admin. Kept admin-only
-  // until the policy says how journal entry should work for everyone.
   test('logs a trade, reviews it into closed trades, and deletes it with confirmation', async ({
     page,
     request,
@@ -322,7 +321,9 @@ test.describe('Journal page (authenticated)', () => {
 
   test('?view=stats shows the Stats sections and the Kelly panel', async ({
     page,
+    request,
   }) => {
+    test.skip(!(await isAdminUser(request)), ADMIN_ONLY);
     await page.goto('/journal?view=stats');
 
     await expect(page.getByRole('heading', { name: 'Journal', exact: true })).toBeVisible({
