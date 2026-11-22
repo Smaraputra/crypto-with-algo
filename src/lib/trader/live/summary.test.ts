@@ -219,7 +219,8 @@ describe('summariseLive', () => {
       wins: 0,
       losses: 0,
       flat: 0,
-      net: 0,
+      // No result yet: never a fabricated 0.
+      net: null,
       meanNetPctOfMargin: null,
     });
   });

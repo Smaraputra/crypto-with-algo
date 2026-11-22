@@ -5,6 +5,7 @@ import Link from 'next/link';
 import { PageHeader, Panel, StateNotice } from '@/components/kit';
 import { Button } from '@/components/ui/button';
 import { useTraderView } from '@/hooks/useTraderView';
+import { LIVE_CLOSE_CAUSE_WORDS } from '@/lib/trader/live/figures';
 import type { TrailData } from '@/lib/trader/web/views';
 import { cn } from '@/lib/utils';
 import { directionClass, formatPct, formatPrice, formatUsdt, formatUtcDateTime } from './format';
@@ -134,7 +135,7 @@ export function TraderTrailScreen({ initialData, positionId }: TraderTrailScreen
                           )}
                         </Field>
                         <Field label="Close cause">
-                          {trade.closeCause ?? NA}
+                          {trade.closeCause ? (LIVE_CLOSE_CAUSE_WORDS[trade.closeCause] ?? trade.closeCause) : NA}
                           {figures.venueStopFirst && (
                             <span className="ml-1 text-[12px] font-normal text-muted-foreground">venue stop first</span>
                           )}

@@ -417,7 +417,7 @@ describe('TraderLiveScreen', () => {
             ...demo.summary,
             byBook: {
               t80x: { closed: 3, withResult: 2, wins: 1, losses: 1, flat: 0, net: -4.5, meanNetPctOfMargin: -12.34 },
-              stfd: { closed: 1, withResult: 0, wins: 0, losses: 0, flat: 0, net: 0, meanNetPctOfMargin: null },
+              stfd: { closed: 1, withResult: 0, wins: 0, losses: 0, flat: 0, net: null, meanNetPctOfMargin: null },
             },
           },
         },
@@ -470,6 +470,17 @@ describe('TraderLiveScreen', () => {
       expect(screen.getAllByText('-42.50%').length).toBeGreaterThan(0);
       expect(screen.getAllByText('before costs').length).toBeGreaterThan(0);
       expect(screen.queryByText(/at entry/)).toBeNull();
+    });
+
+    it('an active trade with no margin and no stop percentage shows n/a in muted text, not in normal text', () => {
+      const bare: LiveData['venues'][number]['active'][number] = { ...planned, trade: { ...planned.trade, tradeId: 'act-bare' }, figures: baseFigures };
+      renderData({ ...data, venues: [{ ...data.venues[0], active: [bare] }, data.venues[1]] });
+      // The margin and the stop percentage cells of the table and of the phone cards: four muted spans.
+      const cells = screen.getAllByText('n/a').filter((el) => el.tagName === 'SPAN');
+      expect(cells.length).toBeGreaterThanOrEqual(4);
+      for (const el of cells) {
+        expect(el).toHaveClass('text-muted-foreground');
+      }
     });
 
     it('renders the per-book table and the summary window line', () => {

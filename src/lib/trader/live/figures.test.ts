@@ -228,10 +228,18 @@ describe('liveTradeFigures', () => {
       }),
       createMockOrder({
         clientId: 'ord-exit-2',
-        kind: 'flatten',
+        kind: 'exit',
         status: 'filled',
         executedQty: 0.022,
         avgPrice: 1741,
+      }),
+      // A flatten row belongs to a flatten request, not to a trade: it never counts.
+      createMockOrder({
+        clientId: 'ord-flatten',
+        kind: 'flatten',
+        status: 'filled',
+        executedQty: 5,
+        avgPrice: 2000,
       }),
     ];
 

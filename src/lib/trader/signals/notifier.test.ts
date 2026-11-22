@@ -4159,6 +4159,51 @@ describe('SignalNotifier', () => {
     );
   });
 
+  it('88. A trade still in phase open (an entry and a confirmed leverage, no stop and no liquidation price yet) posts no entry reply. The same trade in phase protected posts once, with the liquidation price.', async () => {
+    const h = createTestHarness();
+    seedFollowed(h);
+    h.store.liveTrades.set(
+      `demo:${F_ID}`,
+      liveTrade({ phase: 'open', stop: null, venueLiqPrice: null })
+    );
+    await h.notifier.tick(T + 10_000);
+    await h.notifier.tick(T + 20_000);
+    expect([...h.store.posts.keys()].filter((k) => k.includes('follower'))).toEqual([]);
+
+    h.store.liveTrades.set(`demo:${F_ID}`, liveTrade());
+    await h.notifier.tick(T + 30_000);
+    await h.notifier.tick(T + 40_000);
+    expect(insertsOf(h, `${F_ID}:follower_entry:demo`)).toBe(1);
+    expect(h.store.posts.get(`${F_ID}:follower_entry:demo`)!.text).toContain('Liquidation 1748.15');
+  });
+
+  it('89. Once the signal close post exists, no 1m bar is read during the follower close hold and a late touching bar posts no touch reply.', async () => {
+    const h = createTestHarness();
+    seedFollowed(h);
+    h.store.liveTrades.set(`demo:${F_ID}`, liveTrade());
+    await h.notifier.tick(T + 10_000);
+
+    const exitT = T + 7_200_000;
+    h.store.paperPositions = h.store.paperPositions.map((p) => ({ ...p, status: 'closed', exitT, exitPrice: 1690, exitReason: 'time stop', realisedPnl: -0.5 }));
+    h.store.paperOrders.push({ ...h.baseOrder, orderId: 'ord-exit-follow', book: 'pc90d', ruleId: 'pc90d-price4-tail-managed-perp-4h', symbol: 'ETHUSDT', side: 'buy', type: 'market', role: 'exit', positionId: F_ID, reason: 'time stop', createdAt: exitT, closedAt: exitT });
+    await h.notifier.tick(exitT + 10_000);
+    expect(h.store.posts.has(`${F_ID}:close`)).toBe(true);
+    expect(h.store.signals.get(F_ID)!.finished).toBe(false);
+
+    let fetch1mCount = 0;
+    const origFetch = h.deps.fetchBars;
+    h.deps.fetchBars = async (sym, interval, lim, start, end) => {
+      if (interval === '1m') fetch1mCount++;
+      return origFetch(sym, interval, lim, start, end);
+    };
+    // A late bar from before the exit, deep enough to touch the first target of the short.
+    h.oneMinuteBars.push({ timestamp: T + 60_000, open: 1683, high: 1684, low: 1500, close: 1600, volume: 1000 });
+    await h.notifier.tick(exitT + 20_000);
+    await h.notifier.tick(exitT + 200_000);
+    expect(fetch1mCount).toBe(0);
+    expect([...h.store.posts.keys()].filter((k) => k.includes(':touch:'))).toEqual([]);
+  });
+
   it('87. The follower config values are checked: each must be a finite number above 0.', () => {
     for (const key of ['followerEntryWaitMs', 'followerResultWaitMs', 'followerCloseHoldMs'] as const) {
       expect(() => createTestHarness({ config: { [key]: 0 } })).toThrow(RangeError);

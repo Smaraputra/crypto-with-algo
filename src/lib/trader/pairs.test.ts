@@ -927,25 +927,42 @@ describe('pairFollower', () => {
       result: net === null ? null : { pnl: net, commission: 0, funding: 0, net, fills: 2, unmatchedFills: 0, fundingMissing: false, readAt: 1 },
     }) as unknown as LiveTradeRecord;
 
-  it('sums only the dynamic book and averages net as a percentage of margin', () => {
+  it('sums only the dynamic book and averages net as a percentage of margin, and says what the read covered', () => {
     const out = pairFollower({
       venue: 'demo',
       dynamicBook: 't80x',
+      cap: 200,
       finished: [trade('t80x', -10, 1), trade('t80x', 30, 2), trade('stfd', 99, 3), trade('t80x', null, 4)],
     });
     expect(out.followerReason).toBeNull();
-    expect(out.follower).toEqual({ venue: 'demo', book: 't80x', trades: 3, withResult: 2, wins: 1, losses: 1, net: 20, meanNetPctOfMargin: 10 });
+    expect(out.follower).toMatchObject({ venue: 'demo', book: 't80x', trades: 3, withResult: 2, wins: 1, losses: 1, net: 20, meanNetPctOfMargin: 10 });
+    expect(out.follower?.window).toEqual({
+      finishedRead: 4,
+      cap: 200,
+      note: 'covers at most the newest 200 finished trades of the venue (all books together), so older trades are not counted',
+    });
   });
 
-  it('a book the follower does not follow gets null and a reason, and a book with no trade gets a null net, not a zero', () => {
-    expect(pairFollower({ venue: 'live', dynamicBook: 't80d', finished: [] })).toEqual({ follower: null, followerReason: 'the follower does not follow t80d' });
-    expect(pairFollower({ venue: 'live', dynamicBook: 'pc90d', finished: [] }).follower).toEqual({
-      venue: 'live', book: 'pc90d', trades: 0, withResult: 0, wins: 0, losses: 0, net: null, meanNetPctOfMargin: null,
+  it('a book with no follower trade gets null and a reason, a read cut at its cap says so, and a book that has rows is shown even when the follower no longer follows it', () => {
+    expect(pairFollower({ venue: 'live', dynamicBook: 't80d', cap: 200, finished: [] })).toEqual({
+      follower: null,
+      followerReason: 'no follower trades of t80d on live',
     });
+    expect(pairFollower({ venue: 'live', dynamicBook: 'pc90d', cap: 200, finished: [] }).follower).toBeNull();
+    const full = Array.from({ length: 3 }, (_, i) => trade('stfd', 1, i + 1));
+    expect(pairFollower({ venue: 'demo', dynamicBook: 'pc90d', cap: 3, finished: full }).followerReason).toBe(
+      'no follower trades of pc90d on demo among the newest 3 finished trades'
+    );
+    // t80d is not in LIVE_BOOKS today, but its finished rows are still on the venue.
+    const old = pairFollower({ venue: 'demo', dynamicBook: 't80d', cap: 200, finished: [trade('t80d', 5, 1), trade('t80d', null, 2)] });
+    expect(old.followerReason).toBeNull();
+    expect(old.follower).toMatchObject({ book: 't80d', trades: 2, withResult: 1, net: 5 });
+    // The same book with its rows outside the span has none to show.
+    expect(pairFollower({ venue: 'demo', dynamicBook: 't80d', cap: 200, finished: [trade('t80d', 5, 1)], fromMs: 10 }).follower).toBeNull();
   });
 
   it('a span keeps only the trades created inside it', () => {
     const rows = [trade('stfd', 1, 100), trade('stfd', 2, 200), trade('stfd', 4, 300)];
-    expect(pairFollower({ venue: 'demo', dynamicBook: 'stfd', finished: rows, fromMs: 150, toMs: 300 }).follower).toMatchObject({ trades: 1, net: 2 });
+    expect(pairFollower({ venue: 'demo', dynamicBook: 'stfd', finished: rows, cap: 200, fromMs: 150, toMs: 300 }).follower).toMatchObject({ trades: 1, net: 2 });
   });
 });

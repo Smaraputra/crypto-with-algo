@@ -664,9 +664,9 @@ describe('format', () => {
       "T80-EP and T80-X take a signal only after the reading was back inside its 60th or 40th percentile (or across 0).",
       "Levels: u is the coin's median 4h true range over the last 1000 bars. TP1 2u, TP2 4u, SL1 1u, SL2 2u. The stop of a dynamic rule is its SL2.",
       "Each rule holds at most one position per coin. Different rules can hold the same coin, also in opposite directions.",
-      "Entry Price is the paper fill. Only CONTROL is repeated on the demo venue.",
+      "Entry Price is the paper fill. Only CONTROL is repeated on the first demo account.",
       "Replies under a signal report the levels touched and the close, with the rule's running record.",
-      "Lines marked with a lightning bolt are the leveraged follower's real figures: leverage, margin, liquidation and its result as a % of margin.",
+      "Lines marked with a lightning bolt come from the follower's own demo account (PC90-DYN, MT90-DYN, STF-DYN, T80-X): leverage, margin, liquidation and result as a % of margin.",
     ].join('\n');
 
     const legend = recordOutput(formatLegendMessage());
@@ -1744,9 +1744,8 @@ describe('format', () => {
       "T80-DYN in detail: a post-only limit entry at the bar's close or the touch, whichever is the better price, then market when the limit is rejected or has not filled in 15 minutes. The real stop is 2u from the fill (at least 0.5%, at most 25%) and closes at market. It exits at a 4h close where the reading it ranks is back inside its exit percentile (T80-DYN the 60th for a Long and the 40th for a Short) or has crossed 0, within 24 hours, by a limit at the touch that goes to market after 15 minutes.",
       "Levels: u is the coin's median 4h true range over the last 1000 bars. TP1 2u, TP2 4u, SL1 1u, SL2 2u. The stop of a dynamic rule is its SL2.",
       'Each rule holds at most one position per coin. Different rules can hold the same coin, also in opposite directions.',
-      'Entry Price is the paper fill. Only CONTROL is repeated on the demo venue.',
+      'Entry Price is the paper fill. Only CONTROL is repeated on the first demo account.',
       "Replies under a signal report the levels touched and the close, with the rule's running record.",
-      "Lines marked with a lightning bolt are the leveraged follower's real figures: leverage, margin, liquidation and its result as a % of margin.",
     ]);
 
     // No managed rule: no paragraph, and the levels line does not speak of a dynamic stop.
@@ -1764,7 +1763,7 @@ describe('format', () => {
     expect(three).not.toContain('demo venue');
     // Two mirrored rules are named with "are".
     const twoMirrored = recordOutput(formatLegendMessage([CONTROL, { ...P1A, mirrored: true }]));
-    expect(twoMirrored).toContain('Entry Price is the paper fill. Only CONTROL and P1-A are repeated on the demo venue.');
+    expect(twoMirrored).toContain('Entry Price is the paper fill. Only CONTROL and P1-A are repeated on the first demo account.');
 
     // The default is every rule that posts.
     expect(formatLegendMessage()).toBe(formatLegendMessage(SIGNAL_RULES));
@@ -2625,7 +2624,12 @@ describe('format', () => {
   it('64. The legend holds no emoji and names the follower lines in words.', () => {
     const legend = formatLegendMessage();
     expect(legend).not.toMatch(/\p{Extended_Pictographic}/u);
-    expect(legend).toContain("Lines marked with a lightning bolt are the leveraged follower's real figures: leverage, margin, liquidation and its result as a % of margin.");
+    expect(legend).toContain(
+      "Lines marked with a lightning bolt come from the follower's own demo account (PC90-DYN, MT90-DYN, STF-DYN, T80-X): leverage, margin, liquidation and result as a % of margin."
+    );
+    expect(legend).not.toContain('repeated on the demo venue');
+    // A legend of rules the follower does not follow has no such sentence.
+    expect(formatLegendMessage([CONTROL, P1A, T80D])).not.toContain('lightning bolt');
   });
 
   it('28. Every output holds only the thirteen allowed emoji (the twelve of before and the follower bolt) (no variation selector), no em dash or en dash, is at most 4096 characters long, and the legend holds no emoji at all.', () => {

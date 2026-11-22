@@ -101,7 +101,8 @@ describe('TraderTrailScreen', () => {
       expect(panel).toHaveTextContent('-66.90%');
       expect(panel).toHaveTextContent('1,720.50');
       expect(panel).toHaveTextContent('1,698.25');
-      expect(panel).toHaveTextContent('stop_fired');
+      expect(panel).toHaveTextContent('venue stop fired before the paper exit');
+      expect(panel).not.toHaveTextContent('stop_fired');
       expect(panel).toHaveTextContent('venue stop first');
       expect(within(panel).getByText('-7.05 USDT')).toHaveClass('text-down');
       expect(within(panel).getByText('-78.94%')).toHaveClass('text-down');

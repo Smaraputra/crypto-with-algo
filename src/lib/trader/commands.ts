@@ -399,11 +399,13 @@ export async function runTraderCommand(
         exitGraceMs: PAIR_EXIT_GRACE_MS,
       });
       // With a venue the report gains the follower's own result on the dynamic book. Without one it is unchanged.
+      // The store lists the venue's newest finished trades of every book (it has no book filter), so the block says what it covered.
       const followerPart = command.venue
         ? pairFollower({
             venue: command.venue,
             dynamicBook: twins.dynamicBook,
             finished: await listFinishedLiveTrades(command.venue, LIVE_SUMMARY_CAP),
+            cap: LIVE_SUMMARY_CAP,
             fromMs: command.fromMs,
             toMs: command.toMs,
           })
@@ -720,6 +722,7 @@ export async function runTraderCommand(
             listOpenLiveOrders(venue),
           ]);
           const shown = finished.slice(0, command.limit ?? 20);
+          // One indexed order read per shown finished trade: at most `limit` (the web asks for 100) per call.
           const shownOrders = await Promise.all(shown.map((t) => listLiveOrdersOfTrade(venue, t.tradeId)));
           const activeFigures: Record<string, LiveTradeFigures> = {};
           for (const t of active) activeFigures[t.tradeId] = liveTradeFigures(t);

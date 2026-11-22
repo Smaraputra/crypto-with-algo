@@ -1,4 +1,16 @@
-import type { LiveOrderRecord, LiveTradeRecord } from './types';
+import type { LiveCloseCause, LiveOrderRecord, LiveTradeRecord } from './types';
+
+/** How a follower trade closed, in words. One map for the Telegram close reply and the web trail. */
+export const LIVE_CLOSE_CAUSE_WORDS: Record<LiveCloseCause, string> = {
+  paper_exit: 'with the paper exit',
+  stop_fired: 'venue stop fired before the paper exit',
+  stop_through: 'stop already through at placement',
+  stop_refused: 'stop refused',
+  no_stop_timeout: 'no stop in time',
+  liq_inside_stop: 'liquidation inside the stop',
+  liquidated: 'liquidated',
+  flatten: 'flatten',
+};
 
 export interface LiveTradeFigures {
   /** The leverage the venue confirmed, else the planned one; null when neither. */
@@ -14,7 +26,12 @@ export interface LiveTradeFigures {
   /** The loss at the stop as a % of margin, BEFORE costs: -(|stopPrice - entryPrice| / entryPrice) * leverage * 100. Null when any input is null. */
   stopPctOfMargin: number | null;
   liquidationPrice: number | null;    // venueLiqPrice
-  /** Quantity-weighted average of the trade's filled closing orders (kinds stop, exit, flatten with executedQty > 0 and avgPrice > 0). Null when none or no orders given. */
+  /**
+   * Quantity-weighted average of the trade's filled closing orders (kinds stop and exit with executedQty > 0 and avgPrice > 0).
+   * Null when none or no orders given. A liquidation fill is not an order row, so a liquidated trade shows its closing
+   * orders only (often null). A flatten order carries the flatten request's id, never a trade id (the orphan-position
+   * test in flatten.test.ts pins it), so no trade's order list holds one: the follower closes its own trades with exit rows.
+   */
   exitPrice: number | null;
   netUsdt: number | null;             // result.net or null
   /** result.net / margin * 100. Null when either is null or margin <= 0. */
@@ -137,7 +154,7 @@ export function liveTradeFigures(
     let sumQty = 0;
     let sumValue = 0;
     for (const order of orders) {
-      if (order.kind === 'stop' || order.kind === 'exit' || order.kind === 'flatten') {
+      if (order.kind === 'stop' || order.kind === 'exit') {
         if (
           typeof order.executedQty === 'number' &&
           Number.isFinite(order.executedQty) &&

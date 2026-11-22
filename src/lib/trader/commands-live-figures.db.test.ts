@@ -94,7 +94,7 @@ async function closedTrade(book: TraderBook, symbol: string, net: number | null,
 }
 
 type PairsAnswer = Record<string, unknown> & {
-  follower?: { venue: string; book: string; trades: number; withResult: number; wins: number; losses: number; net: number | null; meanNetPctOfMargin: number | null } | null;
+  follower?: { venue: string; book: string; trades: number; withResult: number; wins: number; losses: number; net: number | null; meanNetPctOfMargin: number | null; window: { finishedRead: number; cap: number; note: string } } | null;
   followerReason?: string | null;
 };
 
@@ -146,7 +146,9 @@ describe('live --trade and pairs --venue', () => {
     const { follower, followerReason, ...rest } = withVenue;
     expect(rest).toEqual(plain);
     expect(followerReason).toBeNull();
-    expect(follower).toEqual({ venue: 'demo', book: 't80x', trades: 3, withResult: 2, wins: 1, losses: 1, net: -6, meanNetPctOfMargin: -3 });
+    expect(follower).toMatchObject({ venue: 'demo', book: 't80x', trades: 3, withResult: 2, wins: 1, losses: 1, net: -6, meanNetPctOfMargin: -3 });
+    expect(follower?.window).toMatchObject({ finishedRead: 4, cap: 200 });
+    expect(typeof follower?.window.note).toBe('string');
 
     const stf = (await runTraderCommand({ command: { name: 'pairs', signal: 'stf', venue: 'demo' }, caller: 'cli' }, deps, 'cli')) as PairsAnswer;
     expect(stf.follower).toMatchObject({ book: 'stfd', trades: 1, wins: 1, net: 9 });
@@ -158,9 +160,20 @@ describe('live --trade and pairs --venue', () => {
   it('pairs with a venue for a book the follower does not follow says so, and an unused book has no net', async () => {
     const t80 = (await runTraderCommand({ command: { name: 'pairs', signal: 't80', venue: 'demo' }, caller: 'cli' }, deps, 'cli')) as PairsAnswer;
     expect(t80.follower).toBeNull();
-    expect(t80.followerReason).toBe('the follower does not follow t80d');
+    expect(t80.followerReason).toBe('no follower trades of t80d on demo');
 
     const empty = (await runTraderCommand({ command: { name: 'pairs', signal: 'mt90', venue: 'live' }, caller: 'cli' }, deps, 'cli')) as PairsAnswer;
-    expect(empty.follower).toEqual({ venue: 'live', book: 'mt90d', trades: 0, withResult: 0, wins: 0, losses: 0, net: null, meanNetPctOfMargin: null });
+    expect(empty.follower).toBeNull();
+    expect(empty.followerReason).toBe('no follower trades of mt90d on live');
+  });
+
+  it('pairs with a venue shows the follower rows of a book the follower no longer follows (t80d, before engine version 8), and null with a reason when there are none', async () => {
+    await closedTrade('t80d', 'ETHUSDT', 3, 1000);
+    const shown = (await runTraderCommand({ command: { name: 'pairs', signal: 't80', venue: 'demo' }, caller: 'cli' }, deps, 'cli')) as PairsAnswer;
+    expect(shown.followerReason).toBeNull();
+    expect(shown.follower).toMatchObject({ venue: 'demo', book: 't80d', trades: 1, withResult: 1, net: 3 });
+    const none = (await runTraderCommand({ command: { name: 'pairs', signal: 't80', venue: 'live' }, caller: 'cli' }, deps, 'cli')) as PairsAnswer;
+    expect(none.follower).toBeNull();
+    expect(none.followerReason).toBe('no follower trades of t80d on live');
   });
 });

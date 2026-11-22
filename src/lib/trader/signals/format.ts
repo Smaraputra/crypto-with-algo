@@ -14,6 +14,8 @@ import type { SignalRecord } from './record';
 import { PROTECTIVE_STOP_REASON, TIME_STOP_REASON, TRAILING_STOP_REASON } from '@/lib/trader/rules';
 import { DIRECTION_EXIT_PREFIX } from '@/lib/trader/rules-flip';
 import type { LiveTradeFigures } from '@/lib/trader/live/figures';
+import { LIVE_CLOSE_CAUSE_WORDS } from '@/lib/trader/live/figures';
+import { LIVE_BOOKS } from '@/lib/trader/live/types';
 import type { LiveCloseCause, LiveEndReason, LiveVenue } from '@/lib/trader/live/types';
 
 function pad2(n: number): string {
@@ -404,17 +406,6 @@ const FOLLOWER_END_WORDS: Record<LiveEndReason, string> = {
   entry_no_fill: 'entry not filled',
 };
 
-const FOLLOWER_CLOSE_WORDS: Record<LiveCloseCause, string> = {
-  paper_exit: 'with the paper exit',
-  stop_fired: 'venue stop fired before the paper exit',
-  stop_through: 'stop already through at placement',
-  stop_refused: 'stop refused',
-  no_stop_timeout: 'no stop in time',
-  liq_inside_stop: 'liquidation inside the stop',
-  liquidated: 'liquidated',
-  flatten: 'flatten',
-};
-
 /** The reply that reports the leveraged follower's real leverage, margin, stop and liquidation. Every number comes from the figures. */
 export function formatFollowerEntryMessage(input: {
   signal: Pick<TraderSignalRecord, 'symbol' | 'side'>;
@@ -471,7 +462,7 @@ export function formatFollowerCloseMessage(input: {
 }): string {
   const { signal, rule, venue, trade, figures } = input;
   const direction = signal.side === 'long' ? 'Long' : 'Short';
-  const cause = trade.closeCause === null ? '' : `: ${FOLLOWER_CLOSE_WORDS[trade.closeCause] ?? trade.closeCause.replace(/_/g, ' ')}`;
+  const cause = trade.closeCause === null ? '' : `: ${LIVE_CLOSE_CAUSE_WORDS[trade.closeCause] ?? trade.closeCause.replace(/_/g, ' ')}`;
   let result = 'net n/a';
   if (figures.netUsdt !== null) {
     result = `net ${formatSignedUsdt(figures.netUsdt)} (${
@@ -668,10 +659,16 @@ export function formatLegendMessage(rules: readonly SignalRule[] = SIGNAL_RULES)
   lines.push(
     mirrored.length === 0
       ? 'Entry Price is the paper fill.'
-      : `Entry Price is the paper fill. Only ${listOf(mirrored)} ${mirrored.length === 1 ? 'is' : 'are'} repeated on the demo venue.`
+      : `Entry Price is the paper fill. Only ${listOf(mirrored)} ${mirrored.length === 1 ? 'is' : 'are'} repeated on the first demo account.`
   );
   lines.push("Replies under a signal report the levels touched and the close, with the rule's running record.");
-  lines.push("Lines marked with a lightning bolt are the leveraged follower's real figures: leverage, margin, liquidation and its result as a % of margin.");
+  // The follower's lines exist only for the rules it follows, so a legend without such a rule has no sentence about them.
+  const followed = rules.filter((r) => LIVE_BOOKS.includes(r.book)).map((r) => r.tag);
+  if (followed.length > 0) {
+    lines.push(
+      `Lines marked with a lightning bolt come from the follower's own demo account (${followed.join(', ')}): leverage, margin, liquidation and result as a % of margin.`
+    );
+  }
   return lines.join('\n');
 }
 

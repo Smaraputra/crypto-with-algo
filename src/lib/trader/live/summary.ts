@@ -32,7 +32,8 @@ export interface LiveBookSummary {
   wins: number;
   losses: number;
   flat: number;
-  net: number;
+  /** Net of the trades with a result, in USDT. Null while the book has none (never a fabricated 0). */
+  net: number | null;
   meanNetPctOfMargin: number | null;
 }
 
@@ -50,7 +51,7 @@ export function summariseLive(finished: readonly LiveTradeRecord[]): LiveSummary
   let recoveryNet = 0;
   const byCause: Record<string, number> = {};
   let anyFundingMissing = false;
-  const books: Record<string, LiveBookSummary & { pctSum: number; pctCount: number }> = {};
+  const books: Record<string, Omit<LiveBookSummary, 'net'> & { net: number; pctSum: number; pctCount: number }> = {};
 
   for (const row of finished) {
     if (row.closeSeq === null || row.closeSeq === undefined) {
@@ -122,7 +123,7 @@ export function summariseLive(finished: readonly LiveTradeRecord[]): LiveSummary
       wins: b.wins,
       losses: b.losses,
       flat: b.flat,
-      net: b.net,
+      net: b.withResult > 0 ? b.net : null,
       meanNetPctOfMargin: b.pctCount > 0 ? b.pctSum / b.pctCount : null,
     };
   }

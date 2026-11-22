@@ -245,11 +245,11 @@ export function TraderLiveScreen({ initialData }: TraderLiveScreenProps) {
                                   {formatPrice(trade.entry?.avgPrice ?? null)}
                                 </td>
                                 <td className="py-3.5 px-4 text-right font-sans tabular-nums text-foreground">
-                                  {formatUsdt(figures?.margin ?? null)}
+                                  {figures?.margin != null ? formatUsdt(figures.margin) : NA}
                                   {basisNote && <span className="block text-[12px] text-muted-foreground">{basisNote}</span>}
                                 </td>
                                 <td className="py-3.5 px-4 text-right font-sans tabular-nums text-foreground">
-                                  {formatPct(figures?.stopPctOfMargin ?? null)}
+                                  {figures?.stopPctOfMargin != null ? formatPct(figures.stopPctOfMargin) : NA}
                                 </td>
                               </tr>
                             );
@@ -300,14 +300,14 @@ export function TraderLiveScreen({ initialData }: TraderLiveScreenProps) {
                               <div>
                                 <dt className="text-muted-foreground text-[12px]">Margin</dt>
                                 <dd className="font-sans tabular-nums text-foreground">
-                                  {formatUsdt(figures?.margin ?? null)}
+                                  {figures?.margin != null ? formatUsdt(figures.margin) : NA}
                                   {basisNote && <span className="ml-1 text-[12px] text-muted-foreground">{basisNote}</span>}
                                 </dd>
                               </div>
                               <div>
                                 <dt className="text-muted-foreground text-[12px]">Stop % of margin (before costs)</dt>
                                 <dd className="font-sans tabular-nums text-foreground">
-                                  {formatPct(figures?.stopPctOfMargin ?? null)}
+                                  {figures?.stopPctOfMargin != null ? formatPct(figures.stopPctOfMargin) : NA}
                                 </dd>
                               </div>
                               <div className="col-span-2">
@@ -580,7 +580,7 @@ export function TraderLiveScreen({ initialData }: TraderLiveScreenProps) {
                             <td className="py-3.5 px-4 text-right font-sans tabular-nums">{b.wins}</td>
                             <td className="py-3.5 px-4 text-right font-sans tabular-nums">{b.losses}</td>
                             <td className="py-3.5 px-4 text-right">
-                              <NetFigure value={b.withResult > 0 ? b.net : null} usdt />
+                              <NetFigure value={b.net} usdt />
                             </td>
                             <td className="py-3.5 px-4 text-right">
                               <NetFigure value={b.meanNetPctOfMargin} />

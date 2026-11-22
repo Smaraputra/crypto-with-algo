@@ -558,7 +558,17 @@ export class SignalNotifier {
 
       // Touches. An open signal is read once per trackEveryMs, a closed one until its last bar.
       let frontier = false;
-      if (signal.levels !== null) {
+      // Once this signal's own close post exists nothing is tracked any more: a late bar must not
+      // produce a touch reply after the CLOSED message, and the follower's close hold reads no bars.
+      let closeExists = false;
+      if (signal.closed !== null) {
+        closeExists = this.#closePosted.has(id);
+        if (!closeExists && (await this.#deps.store.getSignalPost(`${id}:close`)) !== null) {
+          closeExists = true;
+          this.#closePosted.add(id);
+        }
+      }
+      if (signal.levels !== null && !closeExists) {
         const lastTrack = this.#lastTrackAt.get(id);
         const due =
           exitBoundary !== null
@@ -576,6 +586,7 @@ export class SignalNotifier {
       // The close waits until every bar up to the exit was judged. When the bars cannot be had,
       // it goes out after skipAfterMs with what was tracked.
       const tracked =
+        closeExists ||
         signal.levels === null ||
         signal.trackedUntil >= exitBoundary ||
         frontier ||
@@ -730,7 +741,12 @@ export class SignalNotifier {
       }
 
       if (!this.#followerPosted.has(entryKey) && now - signal.firstSeenAt <= this.#config.followerEntryWaitMs) {
-        const filled = trade.entry !== null && trade.leverageConfirmed !== null;
+        // The entry reply waits until the stop was placed and the venue's liquidation price read: a
+        // trade still in 'open' has an entry but neither, and the reply is written once.
+        const filled =
+          trade.entry !== null &&
+          trade.leverageConfirmed !== null &&
+          (trade.phase === 'protected' || trade.phase === 'closing' || trade.phase === 'closed');
         const notFollowed =
           trade.phase === 'ended' && trade.endReason !== null && !SILENT_FOLLOWER_END_REASONS.includes(trade.endReason);
         if ((filled || notFollowed) && !(await this.#followerPostExists(entryKey))) {
