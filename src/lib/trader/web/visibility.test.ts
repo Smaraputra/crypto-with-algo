@@ -225,8 +225,8 @@ describe('accessFor and withheldReason', () => {
 describe('projections of an entry-only book leak no withheld value', () => {
   const entryOnly = TRADER_BOOKS.filter((b) => accessOf(b) === 'entry-only');
 
-  it('6. the entry-only books by default are exactly p1a and the four static twins', () => {
-    expect([...entryOnly].sort()).toEqual(['mt90', 'p1a', 'pc90', 'stf', 't80']);
+  it('6. the entry-only books by default are p1a, the four static twins and the two engine version 9 books (access fails closed for a book added later)', () => {
+    expect([...entryOnly].sort()).toEqual(['mt90', 'p1a', 'pc90', 'pc90p', 'stf', 't80', 't80ep']);
   });
 
   it.each(entryOnly.map((b) => [b]))('7. %s: position, order, fill, funding, audit, signal and record carry no sentinel', (book) => {

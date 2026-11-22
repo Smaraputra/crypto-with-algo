@@ -360,6 +360,8 @@ const RULE_TAGS: Record<TraderBook, string> = {
   t80t: 'T80-TRAIL',
   t80e: 'T80-EP',
   t80x: 'T80-X',
+  pc90p: 'PC90-TP',
+  t80ep: 'T80-EP-TP',
 };
 
 /** Control and manual report net USDT, the dynamic books the mean gross per trade (as posted on Telegram), the rest are withheld. */

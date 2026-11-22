@@ -1,6 +1,6 @@
 /** Plain records of the trader engine. Every time is epoch milliseconds, every price is in quote units, every quantity in base units. */
 
-export const TRADER_BOOKS = ['p1a', 'control', 'manual', 't80', 't80d', 'pc90', 'pc90d', 'mt90', 'mt90d', 'stf', 'stfd', 't80t', 't80e', 't80x'] as const;
+export const TRADER_BOOKS = ['p1a', 'control', 'manual', 't80', 't80d', 'pc90', 'pc90d', 'mt90', 'mt90d', 'stf', 'stfd', 't80t', 't80e', 't80x', 'pc90p', 't80ep'] as const;
 export type TraderBook = (typeof TRADER_BOOKS)[number];
 
 export const ORDER_SIDES = ['buy', 'sell'] as const;

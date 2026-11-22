@@ -59,6 +59,8 @@ import {
   T80E_RULE,
   T80T_RULE,
   T80X_RULE,
+  PC90P_RULE,
+  T80EP_RULE,
 } from '@/lib/trader/rules-tail';
 import { STF_RULE, STFD_RULE } from '@/lib/trader/rules-flip';
 import { perpStopUnits } from '@/lib/trader/stop-units';
@@ -382,6 +384,40 @@ export function traderEngineConfig(): EngineConfig {
           dailyLossStop: 0.05,
         },
         rule: T80X_RULE,
+      },
+      {
+        // Engine version 9: pc90d plus a take-profit at the stop's distance.
+        book: 'pc90p',
+        startBalance: 1000,
+        margin: {
+          leverage: 1,
+          maintenanceMarginRate: 0.01,
+          liquidationFeeRate: 0.0125,
+        },
+        caps: {
+          maxGrossExposure: 1,
+          maxOrderNotional: 250,
+          maxOpenPositions: 10,
+          dailyLossStop: 0.05,
+        },
+        rule: PC90P_RULE,
+      },
+      {
+        // Engine version 9: t80e plus a take-profit at the stop's distance, no trail.
+        book: 't80ep',
+        startBalance: 1000,
+        margin: {
+          leverage: 1,
+          maintenanceMarginRate: 0.01,
+          liquidationFeeRate: 0.0125,
+        },
+        caps: {
+          maxGrossExposure: 1,
+          maxOrderNotional: 250,
+          maxOpenPositions: 10,
+          dailyLossStop: 0.05,
+        },
+        rule: T80EP_RULE,
       },
       {
         book: 'manual',
