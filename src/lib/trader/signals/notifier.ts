@@ -5,6 +5,8 @@ import type {
   TraderScoreRecord,
 } from '@/lib/trader/types';
 import type { TraderDemoOrderRecord } from '@/lib/trader/demo/types';
+import { LIVE_BOOKS, LIVE_VENUES, type LiveOrderRecord, type LiveTradeRecord, type LiveVenue } from '@/lib/trader/live/types';
+import { liveTradeFigures } from '@/lib/trader/live/figures';
 import {
   EMPTY_SIGNAL_TOUCHES,
   SIGNAL_MODES,
@@ -29,6 +31,9 @@ import { summariseSignals } from './record';
 import {
   formatCloseMessage,
   formatDemoEntryMessage,
+  formatFollowerCloseMessage,
+  formatFollowerEntryMessage,
+  formatFollowerSkipMessage,
   formatLegendMessage,
   formatSignalMessage,
   formatTouchMessage,
@@ -56,10 +61,13 @@ export function delayedLine(minutes: number): string {
 
 const INSTANCE_ID_PATTERN = /^[A-Za-z0-9-]{8,64}$/;
 /** The legend of the six rules (PC90-DYN since engine version 4, MT90-DYN since version 5, STF-DYN since version 6), built from the rules. A channel that got an older legend gets this one too. */
-export const LEGEND_KEY = 'legend:v8';
+export const LEGEND_KEY = 'legend:v9';
 /** Keys of the legends before it. */
-export const OLDER_LEGEND_KEYS: readonly string[] = ['legend:v1', 'legend:v2', 'legend:v3', 'legend:v4', 'legend:v5', 'legend:v6', 'legend:v7'];
+export const OLDER_LEGEND_KEYS: readonly string[] = ['legend:v1', 'legend:v2', 'legend:v3', 'legend:v4', 'legend:v5', 'legend:v6', 'legend:v7', 'legend:v8'];
 export { REENTRY_REASON_SUFFIX };
+
+/** End reasons of a follower trade that says nothing in the channel: the follower never meant to follow it. */
+const SILENT_FOLLOWER_END_REASONS: readonly string[] = ['stale', 'closed_before_entry', 'disabled'];
 
 /** The engine closes a position a moment before it writes the exit order. A managed close waits this long after the exit for that row. */
 export const EXIT_ORDER_WAIT_MS = 60_000;
@@ -143,6 +151,10 @@ export interface NotifierStore {
   getScore(key: { symbol: string; interval: string; barT: number; engineVersion: number }): Promise<TraderScoreRecord | null>;
   /** The demo follower's row of a paper order, or null. */
   getDemoOrder(paperOrderId: string): Promise<TraderDemoOrderRecord | null>;
+  /** The leveraged follower's trade of a paper position on one venue (its trade id is the paper position id), or null. */
+  getLiveTrade(venue: LiveVenue, tradeId: string): Promise<LiveTradeRecord | null>;
+  /** The follower's order rows of one trade, oldest first. */
+  listLiveOrdersOfTrade(venue: LiveVenue, tradeId: string): Promise<LiveOrderRecord[]>;
   // The signal store, under the same names and signatures as in './store':
   insertSignal: typeof import('./store').insertSignal;
   getSignalsByPositionIds: typeof import('./store').getSignalsByPositionIds;
@@ -221,6 +233,12 @@ export class SignalNotifier {
   /** Signals whose signal post is known to exist. */
   readonly #posted = new Set<string>();
   readonly #skippedPositions = new Set<string>();
+  /** Keys of follower replies that are known to exist. */
+  readonly #followerPosted = new Set<string>();
+  /** Signals whose own close post is known to exist. */
+  readonly #closePosted = new Set<string>();
+  /** Follower trades whose close reply was given up on, logged once. */
+  readonly #followerGaveUp = new Set<string>();
 
   constructor(config: SignalConfig, deps: NotifierDeps) {
     if (typeof deps?.instanceId !== 'string' || !INSTANCE_ID_PATTERN.test(deps.instanceId)) {
@@ -235,6 +253,9 @@ export class SignalNotifier {
       'levelBars',
       'levelsRetryForMs',
       'demoFillWaitMs',
+      'followerEntryWaitMs',
+      'followerResultWaitMs',
+      'followerCloseHoldMs',
       'trackEveryMs',
       'sendGapMs',
       'unknownRetryMs',
@@ -524,6 +545,12 @@ export class SignalNotifier {
         }
       }
 
+      // The leveraged follower's replies. They run while the paper position is still open too: the
+      // follower can close first, when its venue stop fires.
+      if (LIVE_BOOKS.includes(rule.book)) {
+        await this.#followerReplies(now, signal, rule);
+      }
+
       const position = await this.#deps.store.getPaperPosition(id);
       const exit = closedExit(position);
       // The close time of the last 1m bar that ends at or before the exit.
@@ -618,23 +645,149 @@ export class SignalNotifier {
         }
       }
 
-      // The record of this signal's own rule: the closed signals of its book, as the tag is.
-      const record = summariseSignals(await this.#deps.store.listClosedSignals({ book: rule.book }));
-      await this.#deps.store.insertSignalPost(
-        this.#newPost(now, {
-          postKey: `${id}:close`,
-          positionId: id,
-          kind: 'close',
-          text: formatCloseMessage({ signal, rule, record }),
-          replyToKey: signalKey,
-          status: await this.#followUpStatus(id),
-        })
-      );
+      // The close post is written once, and the record is not read again once it exists.
+      const closeKey = `${id}:close`;
+      let closePosted = this.#closePosted.has(id);
+      if (!closePosted && (await this.#deps.store.getSignalPost(closeKey)) !== null) {
+        closePosted = true;
+        this.#closePosted.add(id);
+      }
+      if (!closePosted) {
+        // The record of this signal's own rule: the closed signals of its book, as the tag is.
+        const record = summariseSignals(await this.#deps.store.listClosedSignals({ book: rule.book }));
+        await this.#deps.store.insertSignalPost(
+          this.#newPost(now, {
+            postKey: closeKey,
+            positionId: id,
+            kind: 'close',
+            text: formatCloseMessage({ signal, rule, record }),
+            replyToKey: signalKey,
+            status: await this.#followUpStatus(id),
+          })
+        );
+        this.#closePosted.add(id);
+      }
+
+      // The follower closes a few seconds after the paper exit and reads its result later still. The
+      // signal stays unfinished (so its replies are followed) until the follower's close reply exists,
+      // for followerCloseHoldMs after the exit at most.
+      if (LIVE_BOOKS.includes(rule.book)) {
+        const waitingVenue = await this.#followerCloseWaiting(id);
+        if (waitingVenue !== null) {
+          if (now - exit.exitT <= this.#config.followerCloseHoldMs) {
+            continue;
+          }
+          const giveUpKey = `${id}:${waitingVenue}`;
+          if (!this.#followerGaveUp.has(giveUpKey)) {
+            this.#followerGaveUp.add(giveUpKey);
+            this.#deps.log('follower_close_not_posted', { positionId: id, venue: waitingVenue });
+          }
+        }
+      }
       await this.#deps.store.finishSignal({ positionId: id, now });
       this.#lastTrackAt.delete(id);
       this.#lastLevelsTryAt.delete(id);
       this.#posted.delete(id);
+      this.#closePosted.delete(id);
+      for (const venue of LIVE_VENUES) {
+        this.#followerPosted.delete(`${id}:follower_entry:${venue}`);
+        this.#followerPosted.delete(`${id}:follower_close:${venue}`);
+        this.#followerGaveUp.delete(`${id}:${venue}`);
+      }
     }
+  }
+
+  /** True when the post exists. Remembers a post it found or made. */
+  async #followerPostExists(key: string): Promise<boolean> {
+    if (this.#followerPosted.has(key)) {
+      return true;
+    }
+    if ((await this.#deps.store.getSignalPost(key)) !== null) {
+      this.#followerPosted.add(key);
+      return true;
+    }
+    return false;
+  }
+
+  /**
+   * The follower's two replies of one signal, per venue: what it took (leverage, margin, stop,
+   * liquidation) or why it did not, and how its trade closed. Every number is taken from the
+   * stored trade by liveTradeFigures. Each reply is inserted once, under a key that names the venue.
+   */
+  async #followerReplies(now: number, signal: TraderSignalRecord, rule: SignalRule): Promise<void> {
+    const store = this.#deps.store;
+    const id = signal.positionId;
+    const signalKey = `${id}:signal`;
+    for (const venue of LIVE_VENUES) {
+      const entryKey = `${id}:follower_entry:${venue}`;
+      const closeKey = `${id}:follower_close:${venue}`;
+      if (this.#followerPosted.has(entryKey) && this.#followerPosted.has(closeKey)) {
+        continue;
+      }
+      const trade = await store.getLiveTrade(venue, id);
+      if (trade === null) {
+        continue;
+      }
+
+      if (!this.#followerPosted.has(entryKey) && now - signal.firstSeenAt <= this.#config.followerEntryWaitMs) {
+        const filled = trade.entry !== null && trade.leverageConfirmed !== null;
+        const notFollowed =
+          trade.phase === 'ended' && trade.endReason !== null && !SILENT_FOLLOWER_END_REASONS.includes(trade.endReason);
+        if ((filled || notFollowed) && !(await this.#followerPostExists(entryKey))) {
+          const text = filled
+            ? formatFollowerEntryMessage({ signal, rule, venue, figures: liveTradeFigures(trade) })
+            : formatFollowerSkipMessage({ signal, rule, venue, endReason: trade.endReason as string });
+          await store.insertSignalPost(
+            this.#newPost(now, {
+              postKey: entryKey,
+              positionId: id,
+              kind: 'follower_entry',
+              text,
+              replyToKey: signalKey,
+              status: await this.#followUpStatus(id),
+            })
+          );
+          this.#followerPosted.add(entryKey);
+        }
+      }
+
+      if (
+        !this.#followerPosted.has(closeKey) &&
+        trade.closeSeq !== null &&
+        (trade.result !== null || now - (trade.flatAt ?? trade.updatedAt) > this.#config.followerResultWaitMs) &&
+        !(await this.#followerPostExists(closeKey))
+      ) {
+        const orders = await store.listLiveOrdersOfTrade(venue, id);
+        await store.insertSignalPost(
+          this.#newPost(now, {
+            postKey: closeKey,
+            positionId: id,
+            kind: 'follower_close',
+            text: formatFollowerCloseMessage({
+              signal,
+              rule,
+              venue,
+              trade,
+              figures: liveTradeFigures(trade, orders),
+            }),
+            replyToKey: signalKey,
+            status: await this.#followUpStatus(id),
+          })
+        );
+        this.#followerPosted.add(closeKey);
+      }
+    }
+  }
+
+  /** The venue of a follower trade that held a position and has no close reply yet, or null. */
+  async #followerCloseWaiting(positionId: string): Promise<LiveVenue | null> {
+    for (const venue of LIVE_VENUES) {
+      const trade = await this.#deps.store.getLiveTrade(venue, positionId);
+      if (trade !== null && trade.entry !== null && !(await this.#followerPostExists(`${positionId}:follower_close:${venue}`))) {
+        return venue;
+      }
+    }
+    return null;
   }
 
   /**

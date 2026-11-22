@@ -21,6 +21,8 @@ import { fetchPerpKlinesOhlcv } from '@/lib/binance-futures';
 import { ENGINE_VERSION } from '@/lib/trader/version';
 import * as traderStore from '@/lib/trader/store';
 import * as demoStore from '@/lib/trader/demo/store';
+import { getLiveTrade } from '@/lib/trader/live/trade-store';
+import { listLiveOrdersOfTrade } from '@/lib/trader/live/order-store';
 import * as signalsStore from '@/lib/trader/signals/store';
 import {
   CREDENTIALS_RETRY_MS,
@@ -103,7 +105,7 @@ export function buildReasonsFor(input: Parameters<NotifierDeps['reasons']>[0]): 
   return compositeReasons.buildSignalReasons(args);
 }
 
-/** The paper reads, the demo read and the signal store bound into the notifier store interface. */
+/** The paper reads, the demo read, the follower's two read-only reads and the signal store bound into the notifier store interface. */
 export function buildNotifierStore(): NotifierStore {
   return {
     listPaperPositions: async (q) => {
@@ -137,6 +139,8 @@ export function buildNotifierStore(): NotifierStore {
     },
     getScore: traderStore.getScore,
     getDemoOrder: demoStore.getDemoOrder,
+    getLiveTrade,
+    listLiveOrdersOfTrade,
     insertSignal: signalsStore.insertSignal,
     getSignalsByPositionIds: signalsStore.getSignalsByPositionIds,
     listUnfinishedSignals: signalsStore.listUnfinishedSignals,
