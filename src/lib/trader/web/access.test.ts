@@ -49,6 +49,8 @@ describe('closedPairsOf', () => {
       t80t: null,
       t80e: { closedPairs: 4, pairs: 9 },
       t80x: null,
+      pc90p: null,
+      t80ep: null,
     };
     expect(closedPairsOf(reports)).toEqual({ t80: 3, pc90: 0, stf: 1, t80e: 4 });
   });
