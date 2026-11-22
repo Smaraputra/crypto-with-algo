@@ -1,4 +1,7 @@
+import { TAKE_PROFIT_REASON } from './rules';
 import { DIRECTION_EXIT_PREFIX } from './rules-flip';
+import type { LiveTradeRecord, LiveVenue } from './live/types';
+import { summariseLive } from './live/summary';
 import type { TraderAuditRecord, TraderBook, TraderOrderRecord, TraderPositionRecord } from './types';
 
 /** The paired signals: each has a static twin and a dynamic twin book (T80 since engine version 3, PC90 since version 4, MT90 since version 5, STF since version 6). */
@@ -12,6 +15,10 @@ export const PAIR_SIGNALS = {
   t80t: { staticBook: 't80d', dynamicBook: 't80t' },
   t80e: { staticBook: 't80d', dynamicBook: 't80e' },
   t80x: { staticBook: 't80d', dynamicBook: 't80x' },
+  // Engine version 9: each book with a take-profit is paired with the same book without one (the "static" side
+  // of these two is the book WITHOUT the target).
+  pc90p: { staticBook: 'pc90d', dynamicBook: 'pc90p' },
+  t80ep: { staticBook: 't80e', dynamicBook: 't80ep' },
 } as const satisfies Record<string, { staticBook: TraderBook; dynamicBook: TraderBook }>;
 export type PairSignal = keyof typeof PAIR_SIGNALS;
 
@@ -24,7 +31,7 @@ export const PAIR_MIN_N = 100;
 export type EntryKind = 'maker' | 'fallback' | 'market';
 /** An exit's kind: as an entry's, or forced (a market close after its limit was cancelled for a stop or a new signal). */
 export type ExitKind = EntryKind | 'forced';
-export type ExitCategory = 'time_stop' | 'stop' | 'trail' | 'information' | 'liquidation' | 'flatten' | 'other';
+export type ExitCategory = 'time_stop' | 'stop' | 'trail' | 'information' | 'liquidation' | 'flatten' | 'target' | 'other';
 
 export interface PairMeans {
   /** The pairs the means are taken over: the closed pairs whose two positions have the same side. */
@@ -94,6 +101,9 @@ export function exitCategory(exitReason: string | null): ExitCategory {
   }
   if (exitReason === 'operator flatten') {
     return 'flatten';
+  }
+  if (exitReason === TAKE_PROFIT_REASON) {
+    return 'target';
   }
   return 'other';
 }
@@ -257,6 +267,7 @@ export function pairReport(input: {
       information: 0,
       liquidation: 0,
       flatten: 0,
+      target: 0,
       other: 0,
     },
     dynamic: {
@@ -266,6 +277,7 @@ export function pairReport(input: {
       information: 0,
       liquidation: 0,
       flatten: 0,
+      target: 0,
       other: 0,
     },
   };
@@ -483,5 +495,73 @@ export function pairReport(input: {
     dynamicExitKinds,
     means,
     meansWithheld,
+  };
+}
+
+/** The leveraged follower's own result on a pair's dynamic book, from its finished trades on one venue. */
+export interface PairFollower {
+  venue: LiveVenue;
+  book: TraderBook;
+  /** Finished trades of the book in the read. */
+  trades: number;
+  withResult: number;
+  wins: number;
+  losses: number;
+  /** Summed net in USDT over the trades with a result, null when none has one. */
+  net: number | null;
+  /** Mean of the net as a % of margin over the trades that have it, null when none. */
+  meanNetPctOfMargin: number | null;
+  /**
+   * What the read covered. The store lists finished trades of the venue (all books together, newest first) up
+   * to `cap`, and the book and the span are filtered afterwards, so an older trade can be missing.
+   */
+  window: { finishedRead: number; cap: number; note: string };
+}
+
+/**
+ * The follower block of a pair report: the dynamic book's finished follower trades (newest first, as read from
+ * the store, optionally inside a span of creation times). It is shown whenever the venue holds follower rows of
+ * that book, also for a book the follower no longer follows (t80d was followed before engine version 8). Null
+ * with a reason when there are none. Descriptive money of the owner's own follower, never a return of a paper rule.
+ */
+export function pairFollower(input: {
+  venue: LiveVenue;
+  dynamicBook: TraderBook;
+  finished: readonly LiveTradeRecord[];
+  /** The most finished trades the store was asked for. */
+  cap: number;
+  fromMs?: number;
+  toMs?: number;
+}): { follower: PairFollower | null; followerReason: string | null } {
+  const rows = input.finished.filter(
+    (t) =>
+      t.book === input.dynamicBook &&
+      (input.fromMs === undefined || t.createdAt >= input.fromMs) &&
+      (input.toMs === undefined || t.createdAt < input.toMs)
+  );
+  const finishedRead = input.finished.length;
+  if (rows.length === 0) {
+    // A read that hit its cap may have cut older trades of this book away: say so.
+    const cut = finishedRead >= input.cap ? ` among the newest ${input.cap} finished trades` : '';
+    return { follower: null, followerReason: `no follower trades of ${input.dynamicBook} on ${input.venue}${cut}` };
+  }
+  const b = summariseLive(rows).byBook[input.dynamicBook];
+  return {
+    follower: {
+      venue: input.venue,
+      book: input.dynamicBook,
+      trades: b?.closed ?? 0,
+      withResult: b?.withResult ?? 0,
+      wins: b?.wins ?? 0,
+      losses: b?.losses ?? 0,
+      net: b?.net ?? null,
+      meanNetPctOfMargin: b?.meanNetPctOfMargin ?? null,
+      window: {
+        finishedRead,
+        cap: input.cap,
+        note: `covers at most the newest ${input.cap} finished trades of the venue (all books together), so older trades are not counted`,
+      },
+    },
+    followerReason: null,
   };
 }

@@ -7,6 +7,7 @@ import type {
   TraderScoreRecord,
 } from '@/lib/trader/types';
 import type { TraderDemoOrderRecord } from '@/lib/trader/demo/types';
+import type { LiveOrderRecord, LiveTradeRecord, LiveVenue } from '@/lib/trader/live/types';
 import {
   DEFAULT_SIGNAL_STATE,
   SIGNAL_CONFIG_DEFAULTS,
@@ -58,6 +59,9 @@ class FakeNotifierStore implements NotifierStore {
   paperOrders: TraderOrderRecord[] = [];
   scores = new Map<string, TraderScoreRecord>();
   demoOrders = new Map<string, TraderDemoOrderRecord>();
+  /** The follower's trades, keyed '<venue>:<tradeId>'. */
+  liveTrades = new Map<string, LiveTradeRecord>();
+  liveOrders: LiveOrderRecord[] = [];
   signals = new Map<string, TraderSignalRecord>();
   posts = new Map<string, TraderSignalPostRecord>();
   state: TraderSignalState = { ...DEFAULT_SIGNAL_STATE };
@@ -133,6 +137,19 @@ class FakeNotifierStore implements NotifierStore {
     this.checkThrow('getDemoOrder');
     const d = this.demoOrders.get(paperOrderId);
     return d ? { ...d } : null;
+  }
+
+  async getLiveTrade(venue: LiveVenue, tradeId: string): Promise<LiveTradeRecord | null> {
+    this.calls.push({ method: 'getLiveTrade', args: { venue, tradeId } });
+    this.checkThrow('getLiveTrade');
+    const t = this.liveTrades.get(`${venue}:${tradeId}`);
+    return t ? { ...t } : null;
+  }
+
+  async listLiveOrdersOfTrade(venue: LiveVenue, tradeId: string): Promise<LiveOrderRecord[]> {
+    this.calls.push({ method: 'listLiveOrdersOfTrade', args: { venue, tradeId } });
+    this.checkThrow('listLiveOrdersOfTrade');
+    return this.liveOrders.filter((o) => o.venue === venue && o.tradeId === tradeId).map((o) => ({ ...o }));
   }
 
   async insertSignal(rec: TraderSignalRecord): Promise<boolean> {
@@ -3227,9 +3244,9 @@ describe('SignalNotifier', () => {
     ).toEqual([{ book: 'p1a' }, { book: 'control' }]);
   });
 
-  it('69. The legend of the six rules: a channel that already has an older legend gets the new one, pinned, and a channel whose legend is not known to be older gets none.', async () => {
-    expect(LEGEND_KEY).toBe('legend:v8');
-    expect(OLDER_LEGEND_KEYS).toEqual(['legend:v1', 'legend:v2', 'legend:v3', 'legend:v4', 'legend:v5', 'legend:v6', 'legend:v7']);
+  it('69. The legend of the eleven rules: a channel that already has an older legend gets the new one, pinned, and a channel whose legend is not known to be older gets none.', async () => {
+    expect(LEGEND_KEY).toBe('legend:v10');
+    expect(OLDER_LEGEND_KEYS).toEqual(['legend:v1', 'legend:v2', 'legend:v3', 'legend:v4', 'legend:v5', 'legend:v6', 'legend:v7', 'legend:v8', 'legend:v9']);
 
     // An older legend was sent and its id is stored.
     const h = createTestHarness();
@@ -3624,21 +3641,21 @@ describe('SignalNotifier', () => {
     expect(controlPost.text).toContain('TP and SL touched in the same minute, order unknown.');
   });
 
-  it('74. A channel that has legend:v7 gets legend:v8 once, pinned. A legend:v7 still waiting in the outbox is skipped, never sent.', async () => {
-    expect(LEGEND_KEY).toBe('legend:v8');
+  it('74. A channel that has legend:v9 gets legend:v10 once, pinned. A legend:v9 still waiting in the outbox is skipped, never sent.', async () => {
+    expect(LEGEND_KEY).toBe('legend:v10');
     const h = createTestHarness();
     h.store.state.sinceT = T;
     h.store.state.legendMessageId = 66;
-    h.store.posts.set('legend:v7', postRow({ postKey: 'legend:v7', positionId: null, kind: 'legend', status: 'sent', messageId: 66, sentAt: T }));
+    h.store.posts.set('legend:v9', postRow({ postKey: 'legend:v9', positionId: null, kind: 'legend', status: 'sent', messageId: 66, sentAt: T }));
     const sender = h.deps.sender as FakeSender;
     await h.notifier.tick(T + 10_000);
-    const legend = h.store.posts.get('legend:v8')!;
+    const legend = h.store.posts.get('legend:v10')!;
     expect(legend.status).toBe('sent');
     expect(legend.text).toContain('T80-DYN:');
     expect(legend.text).toContain('PC90-DYN:');
     expect(legend.text).toContain('MT90-DYN:');
     expect(legend.text).toContain('STF-DYN:');
-    expect(legend.text).toContain('STF-DYN exits at a 4h close where SuperTrend has turned against the position');
+    expect(legend.text).toContain('STF-DYN when SuperTrend has turned against the position');
     expect(legend.text).toBe(formatLegendMessage());
     expect(sender.sendCalls.map((c) => c.text)).toEqual([legend.text]);
     expect(sender.pinCalls.map((c) => c.messageId)).toEqual([legend.messageId]);
@@ -3646,19 +3663,86 @@ describe('SignalNotifier', () => {
     await h.notifier.tick(T + 20_000);
     await h.notifier.tick(T + 30_000);
     expect(sender.sendCalls.length).toBe(1);
-    expect(h.store.posts.get('legend:v7')!.status).toBe('sent');
+    expect(h.store.posts.get('legend:v9')!.status).toBe('sent');
 
     const waiting = createTestHarness();
     waiting.store.state.sinceT = T;
     waiting.store.state.legendMessageId = null;
     waiting.store.posts.set(
-      'legend:v7',
-      postRow({ postKey: 'legend:v7', positionId: null, kind: 'legend', text: 'the v7 legend', status: 'pending' })
+      'legend:v9',
+      postRow({ postKey: 'legend:v9', positionId: null, kind: 'legend', text: 'the v9 legend', status: 'pending' })
     );
     await waiting.notifier.tick(T + 10_000);
     await waiting.notifier.tick(T + 20_000);
-    expect(waiting.store.posts.get('legend:v7')!.status).toBe('skipped_old');
-    expect((waiting.deps.sender as FakeSender).sendCalls.map((c) => c.text)).toEqual([waiting.store.posts.get('legend:v8')!.text]);
+    expect(waiting.store.posts.get('legend:v9')!.status).toBe('skipped_old');
+    expect((waiting.deps.sender as FakeSender).sendCalls.map((c) => c.text)).toEqual([waiting.store.posts.get('legend:v10')!.text]);
+  });
+
+  it('76. Engine version 9: a pc90p position with a target price gives a managed row with targetPrice and a signal with the Target line and no TP1 or TP2. A pc90d position gives a row without the targetPrice key. A TP1 touch of a target signal posts nothing and is still stored.', async () => {
+    const PC90P = SIGNAL_RULES.find((r) => r.tag === 'PC90-TP')!;
+    const T80EP_TP = SIGNAL_RULES.find((r) => r.tag === 'T80-EP-TP')!;
+    const seedBook = (
+      h: ReturnType<typeof createTestHarness>,
+      book: 'pc90p' | 'pc90d' | 't80ep',
+      ruleId: string,
+      exitPlan: TraderPositionRecord['exitPlan']
+    ) =>
+      seedT80d(h, {
+        position: { positionId: `pos-${book}`, book, ruleId, exitPlan },
+        order: { orderId: `ord-entry-${book}`, book, ruleId, positionId: `pos-${book}`, reason: 'v8 price composite on perp 4h bars 41.20 above its 180-day 90th percentile 30.10' },
+      });
+
+    // A target book: the row carries the target, the message prints it in place of TP1 and TP2.
+    const h = createTestHarness();
+    seedBook(h, 'pc90p', 'pc90p-price4-tail-managed-target-perp-4h', { timeStopAt: T + 86_400_000, stopPrice: 0.9518, targetPrice: 1.01 });
+    await h.notifier.tick(T + 10_000);
+    const row = h.store.signals.get('pos-pc90p')!;
+    expect(row.managed).toEqual({ stopPrice: 0.9518, targetPrice: 1.01, entryKind: 'limit' });
+    const post = h.store.posts.get('pos-pc90p:signal')!;
+    expect(post.text).toBe(
+      formatSignalMessage({ signal: row, rule: PC90P, lateMinutes: 0, maxChars: SIGNAL_CONFIG_DEFAULTS.maxMessageChars })
+    );
+    expect(post.text).toContain('RULE: PC90-TP');
+    expect(post.text).toContain('🛑 Stop: 0.9518 (-2.00%)');
+    expect(post.text).toContain('🎯 Target: 1.0100 (+4.00%)');
+    expect(post.text).not.toMatch(/TP1|TP2|SL1|SL2/);
+    expect(h.reasonCalls.map((r) => r.focus)).toEqual(['price4']);
+
+    // A TP1 touch (0.9906) of that signal: stored, never posted. Neither is a later TP2 touch.
+    h.oneMinuteBars.push({ timestamp: T + 60_000, open: 0.9712, high: 0.9910, low: 0.9700, close: 0.9800, volume: 1000 });
+    await h.notifier.tick(T + 130_000);
+    expect(h.store.signals.get('pos-pc90p')!.touches.tp1T).toBe(T + 120_000);
+    expect(h.store.signals.get('pos-pc90p')!.trackedUntil).toBe(T + 120_000);
+    h.oneMinuteBars.push({ timestamp: T + 150_000, open: 0.9800, high: 1.02, low: 0.9790, close: 1.01, volume: 1000 });
+    await h.notifier.tick(T + 230_000);
+    expect(h.store.signals.get('pos-pc90p')!.touches.tp2T).toBe(T + 210_000);
+    expect([...h.store.posts.keys()].filter((k) => k.startsWith('pos-pc90p:touch:'))).toEqual([]);
+
+    // The twin without a target keeps its row exactly as before: no targetPrice key at all, TP1 and TP2 in its message.
+    const twin = createTestHarness();
+    seedBook(twin, 'pc90d', 'pc90d-price4-tail-managed-perp-4h', { timeStopAt: T + 86_400_000, stopPrice: 0.9518 });
+    await twin.notifier.tick(T + 10_000);
+    const twinRow = twin.store.signals.get('pos-pc90d')!;
+    expect(twinRow.managed).toEqual({ stopPrice: 0.9518, entryKind: 'limit' });
+    expect('targetPrice' in twinRow.managed!).toBe(false);
+    const twinText = twin.store.posts.get('pos-pc90d:signal')!.text;
+    expect(twinText).toContain('RULE: PC90-DYN');
+    expect(twinText).toContain('🎯 TP1:');
+    expect(twinText).not.toContain('Target');
+    // Its TP1 touch still posts.
+    twin.oneMinuteBars.push({ timestamp: T + 60_000, open: 0.9712, high: 0.9910, low: 0.9700, close: 0.9800, volume: 1000 });
+    await twin.notifier.tick(T + 130_000);
+    expect([...twin.store.posts.keys()].filter((k) => k.startsWith('pos-pc90d:touch:'))).toEqual([`pos-pc90d:touch:${T + 120_000}`]);
+
+    // The T80-EP-TP rule trades the trend: its reasons come from the trend reading.
+    const ep = createTestHarness();
+    seedBook(ep, 't80ep', 't80ep-trend-tail-episode-target-perp-4h', { timeStopAt: T + 86_400_000, stopPrice: 0.9518, targetPrice: 1.01 });
+    await ep.notifier.tick(T + 10_000);
+    expect(ep.store.signals.get('pos-t80ep')!.managed).toEqual({ stopPrice: 0.9518, targetPrice: 1.01, entryKind: 'limit' });
+    expect(ep.store.posts.get('pos-t80ep:signal')!.text).toContain('RULE: T80-EP-TP');
+    expect(ep.store.posts.get('pos-t80ep:signal')!.text).toContain('🎯 Target: 1.0100 (+4.00%)');
+    expect(ep.reasonCalls.map((r) => r.focus)).toEqual(['trend']);
+    expect(T80EP_TP.managed).toBe(true);
   });
 
   it('75. A t80d position that was entered before the notifier first ran, or that is older than the look-back, gets no row and no post. One first seen more than an hour after its entry is tracked but not posted.', async () => {
@@ -3878,6 +3962,319 @@ describe('SignalNotifier', () => {
     expect(post.text).not.toContain('percentile');
     expect(post.text).not.toMatch(/SL1|SL2/);
     expect(h.store.posts.has('pos-stfd:demo_entry')).toBe(false);
+  });
+
+  // Tests 80 to 86: the replies that carry the leveraged follower's real figures.
+  const F_ID = 'pos-follow';
+  const F_STOP = 1728.59;
+  const seedFollowed = (h: ReturnType<typeof createTestHarness>, book: 'pc90d' | 'control' = 'pc90d') => {
+    const ruleId = book === 'pc90d' ? 'pc90d-price4-tail-managed-perp-4h' : 'control';
+    const position: TraderPositionRecord = {
+      ...h.basePosition,
+      positionId: F_ID,
+      book,
+      ruleId,
+      symbol: 'ETHUSDT',
+      side: 'short',
+      entryPrice: 1683.6,
+      exitPlan: { timeStopAt: T + 86_400_000, stopPrice: book === 'pc90d' ? F_STOP : null },
+    };
+    h.store.state.sinceT = T;
+    h.store.state.legendMessageId = 1;
+    h.store.paperPositions.push(position);
+    h.store.paperOrders.push({
+      ...h.baseOrder,
+      orderId: 'ord-entry-follow',
+      book,
+      ruleId,
+      symbol: 'ETHUSDT',
+      side: 'sell',
+      positionId: F_ID,
+      type: book === 'pc90d' ? 'limit' : 'market',
+      limitPrice: book === 'pc90d' ? 1683.6 : null,
+      reason: 'v8 price composite on perp 4h bars -44.10 below its 180-day 10th percentile -37.20',
+    });
+    h.store.scores.set(`ETHUSDT:${SIGNAL_BAR_INTERVAL}:${h.baseOrder.signalBarT}:8`, { ...h.baseScore, symbol: 'ETHUSDT' });
+    return position;
+  };
+  const liveTrade = (over: Partial<LiveTradeRecord> = {}): LiveTradeRecord => ({
+    venue: 'demo',
+    tradeId: F_ID,
+    book: 'pc90d',
+    ruleId: 'pc90d-price4-tail-managed-perp-4h',
+    engineVersion: 8,
+    symbol: 'ETHUSDT',
+    side: 'short',
+    paper: { entryPrice: 1683.6, entryT: T, qty: 0.122, stopPrice: F_STOP, signalBarT: null, reason: null },
+    active: true,
+    phase: 'protected',
+    endReason: null,
+    plan: null,
+    recovery: null,
+    leverageConfirmed: 23,
+    leverageConfirmedAt: T + 2_000,
+    entry: { qty: 0.122, avgPrice: 1683.60557, t: T + 2_000 },
+    stop: { clientAlgoId: 'ls0-x', algoId: 1, triggerPrice: F_STOP, qty: 0.122, seq: 0, confirmedAt: T + 3_000 },
+    venueLiqPrice: 1748.15,
+    closeCause: null,
+    closeStartedAt: null,
+    flatAt: null,
+    closeSeq: null,
+    result: null,
+    createdAt: T,
+    updatedAt: T + 3_000,
+    ...over,
+  });
+  const closedTrade = (over: Partial<LiveTradeRecord> = {}): LiveTradeRecord =>
+    liveTrade({
+      active: false,
+      phase: 'closed',
+      closeCause: 'stop_fired',
+      closeStartedAt: T + 60_000,
+      flatAt: T + 61_000,
+      closeSeq: 3,
+      result: { pnl: -6, commission: 1, funding: -0.05130651, net: -7.05130651, fills: 3, unmatchedFills: 0, fundingMissing: false, readAt: T + 62_000 },
+      updatedAt: T + 62_000,
+      ...over,
+    });
+  const stopOrder = (over: Partial<LiveOrderRecord> = {}): LiveOrderRecord => ({
+    venue: 'demo',
+    clientId: 'ls0-x',
+    tradeId: F_ID,
+    kind: 'stop',
+    symbol: 'ETHUSDT',
+    side: 'buy',
+    qty: 0.122,
+    reduceOnly: true,
+    triggerPrice: F_STOP,
+    status: 'filled',
+    reason: null,
+    venueCode: null,
+    venueOrderId: 1,
+    triggeredOrderId: 2,
+    venueStatus: 'FINISHED',
+    executedQty: 0.122,
+    avgPrice: 1728.6,
+    venueBid: null,
+    venueAsk: null,
+    attempts: 1,
+    claimedBy: null,
+    claimedAt: null,
+    sentAt: T + 60_000,
+    venueT: T + 60_000,
+    createdAt: T + 3_000,
+    updatedAt: T + 61_000,
+    ...over,
+  });
+  const insertsOf = (h: ReturnType<typeof createTestHarness>, key: string) =>
+    h.store.calls.filter((c) => c.method === 'insertSignalPost' && (c.args as TraderSignalPostRecord).postKey === key).length;
+
+  it('80. A followed book posts one follower entry reply, as a reply to the signal, with the follower\'s real figures, and only once over two passes. The live venue has no trade and posts nothing.', async () => {
+    const h = createTestHarness();
+    seedFollowed(h);
+    h.store.liveTrades.set(`demo:${F_ID}`, liveTrade());
+    await h.notifier.tick(T + 10_000);
+    await h.notifier.tick(T + 20_000);
+
+    const post = h.store.posts.get(`${F_ID}:follower_entry:demo`)!;
+    expect(post.kind).toBe('follower_entry');
+    expect(post.replyToKey).toBe(`${F_ID}:signal`);
+    expect(post.positionId).toBe(F_ID);
+    expect(post.text).toBe(
+      'RULE: PC90-DYN\n' +
+        'ETH/USDT Short\n' +
+        '⚡ Demo 23x, margin 8.93 USDT (at entry), notional 205.40 USDT\n' +
+        'Entry 1683.61, stop 1728.59 = -61.5% of margin before costs\n' +
+        'Liquidation 1748.15'
+    );
+    expect(insertsOf(h, `${F_ID}:follower_entry:demo`)).toBe(1);
+    expect(h.store.posts.has(`${F_ID}:follower_entry:live`)).toBe(false);
+    expect([...h.store.posts.keys()].filter((k) => k.includes('follower'))).toEqual([`${F_ID}:follower_entry:demo`]);
+    // The signal's own post goes first, then its reply.
+    const sender = h.deps.sender as FakeSender;
+    await h.notifier.tick(T + 30_000);
+    await h.notifier.tick(T + 40_000);
+    expect(sender.sendCalls.map((c) => c.text.split('\n')[0])).toEqual(['🔔 SIGNAL', 'RULE: PC90-DYN']);
+    expect(sender.sendCalls[1].replyToMessageId).toBe(h.store.posts.get(`${F_ID}:signal`)!.messageId);
+  });
+
+  it('81. A book the follower does not repeat posts no follower reply and the live stores are not even read, whatever rows exist.', async () => {
+    const h = createTestHarness();
+    seedFollowed(h, 'control');
+    h.store.liveTrades.set(`demo:${F_ID}`, liveTrade({ book: 'control' }));
+    await h.notifier.tick(T + 10_000);
+    await h.notifier.tick(T + 20_000);
+    expect(h.store.posts.has(`${F_ID}:signal`)).toBe(true);
+    expect([...h.store.posts.keys()].filter((k) => k.includes('follower'))).toEqual([]);
+    expect(h.store.calls.filter((c) => c.method === 'getLiveTrade' || c.method === 'listLiveOrdersOfTrade')).toEqual([]);
+  });
+
+  it('82. A trade that ended without a position says why in one skip reply (halted), a stale or never entered one says nothing, and a reply is not made after followerEntryWaitMs.', async () => {
+    const halted = createTestHarness();
+    seedFollowed(halted);
+    halted.store.liveTrades.set(`demo:${F_ID}`, liveTrade({ active: false, phase: 'ended', endReason: 'halted', entry: null, stop: null, leverageConfirmed: null, venueLiqPrice: null }));
+    await halted.notifier.tick(T + 10_000);
+    await halted.notifier.tick(T + 20_000);
+    expect(halted.store.posts.get(`${F_ID}:follower_entry:demo`)!.text).toBe(
+      'RULE: PC90-DYN\nETH/USDT Short\n⚡ Demo: not followed (follower halted)'
+    );
+    expect(insertsOf(halted, `${F_ID}:follower_entry:demo`)).toBe(1);
+
+    for (const reason of ['stale', 'closed_before_entry', 'disabled'] as const) {
+      const quiet = createTestHarness();
+      seedFollowed(quiet);
+      quiet.store.liveTrades.set(`demo:${F_ID}`, liveTrade({ active: false, phase: 'ended', endReason: reason, entry: null, stop: null, leverageConfirmed: null, venueLiqPrice: null }));
+      await quiet.notifier.tick(T + 10_000);
+      expect([...quiet.store.posts.keys()].filter((k) => k.includes('follower'))).toEqual([]);
+    }
+
+    // The fill comes after the wait: no entry reply.
+    const late = createTestHarness();
+    seedFollowed(late);
+    await late.notifier.tick(T + 10_000);
+    late.store.liveTrades.set(`demo:${F_ID}`, liveTrade());
+    await late.notifier.tick(T + 10_000 + SIGNAL_CONFIG_DEFAULTS.followerEntryWaitMs + 1);
+    expect(late.store.posts.has(`${F_ID}:follower_entry:demo`)).toBe(false);
+  });
+
+  it('83. The venue stop fires before the paper exit: the follower close reply is posted in that pass, while the paper position is still open, with the exit price of the stop fill, the net result and its % of margin. A second pass adds no second reply.', async () => {
+    const h = createTestHarness();
+    seedFollowed(h);
+    h.store.liveTrades.set(`demo:${F_ID}`, closedTrade());
+    h.store.liveOrders.push(stopOrder());
+    await h.notifier.tick(T + 10_000);
+    await h.notifier.tick(T + 20_000);
+
+    const post = h.store.posts.get(`${F_ID}:follower_close:demo`)!;
+    expect(post.kind).toBe('follower_close');
+    expect(post.replyToKey).toBe(`${F_ID}:signal`);
+    expect(post.text).toBe(
+      'RULE: PC90-DYN\n' +
+        'ETH/USDT Short\n' +
+        '⚡ Demo closed: venue stop fired before the paper exit\n' +
+        'Exit 1728.60, net -7.05 USDT (-79.0% of margin)'
+    );
+    expect(insertsOf(h, `${F_ID}:follower_close:demo`)).toBe(1);
+    // The paper position never closed: the signal is still followed.
+    expect(h.store.signals.get(F_ID)!.finished).toBe(false);
+    expect(h.store.posts.has(`${F_ID}:close`)).toBe(false);
+  });
+
+  it('84. The signal close post is written at the paper exit and once, but the signal stays unfinished while the follower trade has no close reply, and finishes when it has one.', async () => {
+    const h = createTestHarness();
+    seedFollowed(h);
+    h.store.liveTrades.set(`demo:${F_ID}`, liveTrade());
+    await h.notifier.tick(T + 10_000);
+
+    const exitT = T + 7_200_000;
+    h.store.paperPositions = h.store.paperPositions.map((p) => ({ ...p, status: 'closed', exitT, exitPrice: 1690, exitReason: 'time stop', realisedPnl: -0.5 }));
+    h.store.paperOrders.push({ ...h.baseOrder, orderId: 'ord-exit-follow', book: 'pc90d', ruleId: 'pc90d-price4-tail-managed-perp-4h', symbol: 'ETHUSDT', side: 'buy', type: 'market', role: 'exit', positionId: F_ID, reason: 'time stop', createdAt: exitT, closedAt: exitT });
+
+    await h.notifier.tick(exitT + 10_000);
+    await h.notifier.tick(exitT + 20_000);
+    await h.notifier.tick(exitT + 30_000);
+    expect(h.store.posts.has(`${F_ID}:close`)).toBe(true);
+    expect(insertsOf(h, `${F_ID}:close`)).toBe(1);
+    expect(h.store.signals.get(F_ID)!.finished).toBe(false);
+    // The record is read once, not on every held pass.
+    expect(h.store.calls.filter((c) => c.method === 'listClosedSignals').length).toBe(1);
+
+    // The follower closes and reads its result: its reply goes in and the signal finishes in that pass.
+    h.store.liveTrades.set(`demo:${F_ID}`, closedTrade({ closeCause: 'paper_exit' }));
+    h.store.liveOrders.push(stopOrder({ kind: 'exit', clientId: 'lx1-x', avgPrice: 1690 }));
+    await h.notifier.tick(exitT + 40_000);
+    expect(h.store.posts.get(`${F_ID}:follower_close:demo`)!.text.split('\n')[2]).toBe('⚡ Demo closed: with the paper exit');
+    expect(h.store.signals.get(F_ID)!.finished).toBe(true);
+    expect(insertsOf(h, `${F_ID}:close`)).toBe(1);
+  });
+
+  it('85. A follower trade that never closes does not hold the signal for ever: after followerCloseHoldMs it finishes, one follower_close_not_posted line is logged and no follower close reply exists.', async () => {
+    const h = createTestHarness();
+    seedFollowed(h);
+    h.store.liveTrades.set(`demo:${F_ID}`, liveTrade());
+    await h.notifier.tick(T + 10_000);
+    const exitT = T + 7_200_000;
+    h.store.paperPositions = h.store.paperPositions.map((p) => ({ ...p, status: 'closed', exitT, exitPrice: 1690, exitReason: 'time stop', realisedPnl: -0.5 }));
+    h.store.paperOrders.push({ ...h.baseOrder, orderId: 'ord-exit-follow', book: 'pc90d', ruleId: 'pc90d-price4-tail-managed-perp-4h', symbol: 'ETHUSDT', side: 'buy', type: 'market', role: 'exit', positionId: F_ID, reason: 'time stop', createdAt: exitT, closedAt: exitT });
+    const logsBefore = allLogCalls.filter((c) => c.event === 'follower_close_not_posted').length;
+
+    await h.notifier.tick(exitT + SIGNAL_CONFIG_DEFAULTS.followerCloseHoldMs);
+    expect(h.store.signals.get(F_ID)!.finished).toBe(false);
+    await h.notifier.tick(exitT + SIGNAL_CONFIG_DEFAULTS.followerCloseHoldMs + 1_000);
+    expect(h.store.signals.get(F_ID)!.finished).toBe(true);
+    expect(h.store.posts.has(`${F_ID}:follower_close:demo`)).toBe(false);
+    expect(insertsOf(h, `${F_ID}:close`)).toBe(1);
+    const logged = allLogCalls.filter((c) => c.event === 'follower_close_not_posted').slice(logsBefore);
+    expect(logged.map((c) => c.data)).toEqual([{ positionId: F_ID, venue: 'demo' }]);
+  });
+
+  it('86. A closed trade whose result is not read yet waits followerResultWaitMs after its flat time, then posts the close with net n/a (never a 0).', async () => {
+    const h = createTestHarness();
+    seedFollowed(h);
+    const flatAt = T + 61_000;
+    h.store.liveTrades.set(`demo:${F_ID}`, closedTrade({ result: null, flatAt }));
+    h.store.liveOrders.push(stopOrder());
+    await h.notifier.tick(T + 10_000);
+    await h.notifier.tick(flatAt + SIGNAL_CONFIG_DEFAULTS.followerResultWaitMs);
+    expect(h.store.posts.has(`${F_ID}:follower_close:demo`)).toBe(false);
+    await h.notifier.tick(flatAt + SIGNAL_CONFIG_DEFAULTS.followerResultWaitMs + 1);
+    expect(h.store.posts.get(`${F_ID}:follower_close:demo`)!.text).toBe(
+      'RULE: PC90-DYN\n' +
+        'ETH/USDT Short\n' +
+        '⚡ Demo closed: venue stop fired before the paper exit\n' +
+        'Exit 1728.60, net n/a'
+    );
+  });
+
+  it('88. A trade still in phase open (an entry and a confirmed leverage, no stop and no liquidation price yet) posts no entry reply. The same trade in phase protected posts once, with the liquidation price.', async () => {
+    const h = createTestHarness();
+    seedFollowed(h);
+    h.store.liveTrades.set(
+      `demo:${F_ID}`,
+      liveTrade({ phase: 'open', stop: null, venueLiqPrice: null })
+    );
+    await h.notifier.tick(T + 10_000);
+    await h.notifier.tick(T + 20_000);
+    expect([...h.store.posts.keys()].filter((k) => k.includes('follower'))).toEqual([]);
+
+    h.store.liveTrades.set(`demo:${F_ID}`, liveTrade());
+    await h.notifier.tick(T + 30_000);
+    await h.notifier.tick(T + 40_000);
+    expect(insertsOf(h, `${F_ID}:follower_entry:demo`)).toBe(1);
+    expect(h.store.posts.get(`${F_ID}:follower_entry:demo`)!.text).toContain('Liquidation 1748.15');
+  });
+
+  it('89. Once the signal close post exists, no 1m bar is read during the follower close hold and a late touching bar posts no touch reply.', async () => {
+    const h = createTestHarness();
+    seedFollowed(h);
+    h.store.liveTrades.set(`demo:${F_ID}`, liveTrade());
+    await h.notifier.tick(T + 10_000);
+
+    const exitT = T + 7_200_000;
+    h.store.paperPositions = h.store.paperPositions.map((p) => ({ ...p, status: 'closed', exitT, exitPrice: 1690, exitReason: 'time stop', realisedPnl: -0.5 }));
+    h.store.paperOrders.push({ ...h.baseOrder, orderId: 'ord-exit-follow', book: 'pc90d', ruleId: 'pc90d-price4-tail-managed-perp-4h', symbol: 'ETHUSDT', side: 'buy', type: 'market', role: 'exit', positionId: F_ID, reason: 'time stop', createdAt: exitT, closedAt: exitT });
+    await h.notifier.tick(exitT + 10_000);
+    expect(h.store.posts.has(`${F_ID}:close`)).toBe(true);
+    expect(h.store.signals.get(F_ID)!.finished).toBe(false);
+
+    let fetch1mCount = 0;
+    const origFetch = h.deps.fetchBars;
+    h.deps.fetchBars = async (sym, interval, lim, start, end) => {
+      if (interval === '1m') fetch1mCount++;
+      return origFetch(sym, interval, lim, start, end);
+    };
+    // A late bar from before the exit, deep enough to touch the first target of the short.
+    h.oneMinuteBars.push({ timestamp: T + 60_000, open: 1683, high: 1684, low: 1500, close: 1600, volume: 1000 });
+    await h.notifier.tick(exitT + 20_000);
+    await h.notifier.tick(exitT + 200_000);
+    expect(fetch1mCount).toBe(0);
+    expect([...h.store.posts.keys()].filter((k) => k.includes(':touch:'))).toEqual([]);
+  });
+
+  it('87. The follower config values are checked: each must be a finite number above 0.', () => {
+    for (const key of ['followerEntryWaitMs', 'followerResultWaitMs', 'followerCloseHoldMs'] as const) {
+      expect(() => createTestHarness({ config: { [key]: 0 } })).toThrow(RangeError);
+    }
   });
 
   it('27. No log call of the whole test file has a key named token, chatId or text, and no value containing the string bot1234 (assert in an afterEach).', () => {

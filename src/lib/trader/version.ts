@@ -3,7 +3,7 @@
  * new version with a line in ENGINE_CHANGES. A change of SCORER_CONFIG_VERSION changes what every
  * rule reads, so it is such a change too (score rows carry no scorer version of their own).
  */
-export const ENGINE_VERSION = 8;
+export const ENGINE_VERSION = 9;
 
 export interface EngineChange {
   version: number;
@@ -60,5 +60,11 @@ export const ENGINE_CHANGES: readonly EngineChange[] = [
     date: '2026-11-21',
     summary:
       'Three more paper books on the signal T80, by the owner override of 2026-11-21 as a forward record that validates nothing, each paired with t80d, which is unchanged. t80t: t80d with a trailing stop (from 2 units in favour the stop follows the best exit-side price 2 units behind, on the tick, only ever tightened, fired at market like the entry stop, exit reason "trailing stop"). t80e: t80d with one entry per signal episode (a signal is entered only when, going back through the stored readings, the first decisive bar is one inside the 60th or 40th percentile line or across 0, and not another signal bar: skip reason not_fresh). t80x: both, the book the leveraged follower follows in place of t80d. No change of any other book, size, cap or of the fill model.',
+  },
+  {
+    version: 9,
+    date: '2026-11-22',
+    summary:
+      "Two paper books with a take-profit (owner decision of 2026-11-22): pc90p (pc90d plus a target) and t80ep (t80e plus a target). The target is the mirror of the protective stop: the stop's distance from the fill on the profit side (targetPrice in the exit plan, stopPct above the fill for a long, below for a short, on the tick). It fires on a fresh quote when the exit-side touch reaches it (bid for a long, ask for a short) and closes the whole position at market, reason 'take profit'; a resting limit exit is cancelled first (cause 'target'). The stop wins a tie on the same tick; under a kill the target is held. A target and a trailing stop cannot be combined. Every other book is unchanged. Unvalidated: a take-profit changes the shape of the results (more and smaller wins), not their mean, on the evidence of the 2026-10-11 exit study and the 2026-11-22 measurement. Known: a time-stop limit exit rejected as would_cross while the price is at or past the target closes by its market fallback with the time stop's reason, not 'take profit' (one exit either way).",
   },
 ];

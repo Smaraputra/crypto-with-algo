@@ -12,6 +12,7 @@ import { TraderFunding } from '@/lib/models/trader-funding';
 import { TraderAudit } from '@/lib/models/trader-audit';
 import { TraderSignal } from '@/lib/models/trader-signal';
 import { scorePerpBars } from '@/lib/trader/perp-score';
+import { ensureLiveTradeIndexes, insertLiveTrade } from '@/lib/trader/live/trade-store';
 import { TRADER_BOOKS, type TraderBook } from '@/lib/trader/types';
 import { ENGINE_VERSION } from '@/lib/trader/version';
 import type { BtcMinuteCache } from './btc-adjusted';
@@ -377,6 +378,36 @@ describe('trader web views', () => {
     expect(o.truncated).toBe(true);
     expect(o.truncatedBooks).toEqual(['t80d']);
     expect(o.books.find((b) => b.book === 'control')!.result).toEqual({ basis: 'net-usdt', value: 3, n: 1, withheld: null });
+  });
+
+  it('14. trail: the follower panel holds the trade of that position and book on each venue, and is empty when not followed', async () => {
+    const positionId = '0b6f3a54-7a1c-4a52-9a43-0d2b6a3c9e11';
+    await TraderPosition.collection.insertOne({
+      positionId, book: 't80x', engineVersion: CUR, ruleId: 'r', symbol: 'ETHUSDT', side: 'short', qty: 1, entryPrice: 2000, entryT: V7_START + 300 * M,
+      leverage: 1, liquidationPrice: 4000, exitPlan: { timeStopAt: null, stopPrice: null }, status: 'closed', exitPrice: 1990, exitT: V7_START + 305 * M,
+      exitReason: 'time stop', fees: 0.1, funding: 0, realisedPnl: 10,
+    });
+    await ensureLiveTradeIndexes();
+    const row = {
+      venue: 'demo' as const, tradeId: positionId, book: 't80x' as const, ruleId: 'r', engineVersion: CUR, symbol: 'ETHUSDT', side: 'short' as const,
+      paper: { entryPrice: 2000, entryT: V7_START + 300 * M, qty: 1, stopPrice: 2100, signalBarT: null, reason: null },
+      active: true, phase: 'planned' as const, endReason: null,
+      plan: { touch: 2000, stopPrice: 2100, stopDistance: 100, buffer: 1, required: 10, mmr: 0.05, bracketMaxLeverage: 20, bracketNotionalCap: 50000,
+        leverage: 20, availableBalance: 100, marginInUse: 0, sizingBalance: 100, baseMargin: 10, recoveryNotional: 0, margin: 10, capped: false, notional: 200, qty: 0.1 },
+      recovery: null, leverageConfirmed: null, leverageConfirmedAt: null, entry: null, stop: null, venueLiqPrice: null, closeCause: null, closeStartedAt: null,
+      flatAt: null, closeSeq: null, result: null, createdAt: V7_START + 300 * M, updatedAt: V7_START + 300 * M,
+    };
+    expect(await insertLiveTrade(row)).toBe('inserted');
+
+    const followed = (await buildView('trail', new URLSearchParams(`book=t80x&positionId=${positionId}`), deps)) as TrailData;
+    expect(followed.follower).toHaveLength(1);
+    expect(followed.follower[0]).toMatchObject({ venue: 'demo', trade: { tradeId: positionId, book: 't80x' }, figures: { leverage: 20, margin: 10, marginBasis: 'sized' } });
+
+    // Another book's page never shows the row, and a position nobody followed has an empty panel.
+    const otherBook = (await buildView('trail', new URLSearchParams(`book=control&positionId=${positionId}`), deps)) as TrailData;
+    expect(otherBook.follower).toEqual([]);
+    const notFollowed = (await buildView('trail', new URLSearchParams('book=control&positionId=pos-control-closed'), deps)) as TrailData;
+    expect(notFollowed.follower).toEqual([]);
   });
 
   it('13. trail: a full book shows its position and order prices, an unknown position reads null, and malformed input is refused', async () => {

@@ -1,7 +1,8 @@
 // @vitest-environment node
 
 import { describe, expect, it } from 'vitest';
-import { exitCategory, orderKind, PAIR_MIN_N, PAIR_SIGNALS, pairReport } from './pairs';
+import { exitCategory, orderKind, PAIR_MIN_N, PAIR_SIGNALS, pairFollower, pairReport } from './pairs';
+import type { LiveTradeRecord } from './live/types';
 import { DIRECTION_EXIT_PREFIX, directionExits } from './rules-flip';
 import type { TraderAuditRecord, TraderOrderRecord, TraderPositionRecord } from './types';
 
@@ -104,9 +105,12 @@ describe('engine version 3 task 53 pairs report', () => {
       t80t: { staticBook: 't80d', dynamicBook: 't80t' },
       t80e: { staticBook: 't80d', dynamicBook: 't80e' },
       t80x: { staticBook: 't80d', dynamicBook: 't80x' },
+      pc90p: { staticBook: 'pc90d', dynamicBook: 'pc90p' },
+      t80ep: { staticBook: 't80e', dynamicBook: 't80ep' },
     });
     expect(exitCategory('liquidated')).toBe('liquidation');
     expect(exitCategory('operator flatten')).toBe('flatten');
+    expect(exitCategory('take profit')).toBe('target');
     expect(exitCategory(null)).toBe('other');
     expect(exitCategory('manual take profit')).toBe('other');
     expect(exitCategory('')).toBe('other');
@@ -368,6 +372,7 @@ describe('engine version 3 task 53 pairs report', () => {
       makePosition({ positionId: 'pos-d-4', book: 'p1a', status: 'closed', exitReason: 'liquidated' }),
       makePosition({ positionId: 'pos-d-5', book: 'p1a', status: 'closed', exitReason: 'operator flatten' }),
       makePosition({ positionId: 'pos-d-6', book: 'p1a', status: 'closed', exitReason: 'manual override' }),
+      makePosition({ positionId: 'pos-d-7', book: 'p1a', status: 'closed', exitReason: 'take profit' }),
     ];
 
     const report = pairReport({
@@ -398,6 +403,7 @@ describe('engine version 3 task 53 pairs report', () => {
       information: 1,
       liquidation: 1,
       flatten: 1,
+      target: 1,
       other: 1,
     });
   });
@@ -911,5 +917,57 @@ describe('engine version 3 task 53 pairs report', () => {
       expect(report.dynamicEntryKinds).toEqual({ maker: 1, fallback: 0, market: 0 });
       expect(report.pairs).toBe(1);
     }
+  });
+});
+
+describe('pairFollower', () => {
+  const trade = (book: LiveTradeRecord['book'], net: number | null, createdAt: number, closeSeq: number | null = 1): LiveTradeRecord =>
+    ({
+      venue: 'demo',
+      tradeId: `t-${book}-${createdAt}`,
+      book,
+      closeSeq,
+      createdAt,
+      plan: { margin: 100 },
+      result: net === null ? null : { pnl: net, commission: 0, funding: 0, net, fills: 2, unmatchedFills: 0, fundingMissing: false, readAt: 1 },
+    }) as unknown as LiveTradeRecord;
+
+  it('sums only the dynamic book and averages net as a percentage of margin, and says what the read covered', () => {
+    const out = pairFollower({
+      venue: 'demo',
+      dynamicBook: 't80x',
+      cap: 200,
+      finished: [trade('t80x', -10, 1), trade('t80x', 30, 2), trade('stfd', 99, 3), trade('t80x', null, 4)],
+    });
+    expect(out.followerReason).toBeNull();
+    expect(out.follower).toMatchObject({ venue: 'demo', book: 't80x', trades: 3, withResult: 2, wins: 1, losses: 1, net: 20, meanNetPctOfMargin: 10 });
+    expect(out.follower?.window).toEqual({
+      finishedRead: 4,
+      cap: 200,
+      note: 'covers at most the newest 200 finished trades of the venue (all books together), so older trades are not counted',
+    });
+  });
+
+  it('a book with no follower trade gets null and a reason, a read cut at its cap says so, and a book that has rows is shown even when the follower no longer follows it', () => {
+    expect(pairFollower({ venue: 'live', dynamicBook: 't80d', cap: 200, finished: [] })).toEqual({
+      follower: null,
+      followerReason: 'no follower trades of t80d on live',
+    });
+    expect(pairFollower({ venue: 'live', dynamicBook: 'pc90d', cap: 200, finished: [] }).follower).toBeNull();
+    const full = Array.from({ length: 3 }, (_, i) => trade('stfd', 1, i + 1));
+    expect(pairFollower({ venue: 'demo', dynamicBook: 'pc90d', cap: 3, finished: full }).followerReason).toBe(
+      'no follower trades of pc90d on demo among the newest 3 finished trades'
+    );
+    // t80d is not in LIVE_BOOKS today, but its finished rows are still on the venue.
+    const old = pairFollower({ venue: 'demo', dynamicBook: 't80d', cap: 200, finished: [trade('t80d', 5, 1), trade('t80d', null, 2)] });
+    expect(old.followerReason).toBeNull();
+    expect(old.follower).toMatchObject({ book: 't80d', trades: 2, withResult: 1, net: 5 });
+    // The same book with its rows outside the span has none to show.
+    expect(pairFollower({ venue: 'demo', dynamicBook: 't80d', cap: 200, finished: [trade('t80d', 5, 1)], fromMs: 10 }).follower).toBeNull();
+  });
+
+  it('a span keeps only the trades created inside it', () => {
+    const rows = [trade('stfd', 1, 100), trade('stfd', 2, 200), trade('stfd', 4, 300)];
+    expect(pairFollower({ venue: 'demo', dynamicBook: 'stfd', finished: rows, cap: 200, fromMs: 150, toMs: 300 }).follower).toMatchObject({ trades: 1, net: 2 });
   });
 });

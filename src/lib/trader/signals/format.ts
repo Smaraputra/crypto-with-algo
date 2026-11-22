@@ -11,8 +11,12 @@ import { SIGNAL_RULES, isDirectionExit } from './types';
 import { formatSignalPrice } from './levels';
 import { pairLabel } from './plan';
 import type { SignalRecord } from './record';
-import { PROTECTIVE_STOP_REASON, TIME_STOP_REASON, TRAILING_STOP_REASON } from '@/lib/trader/rules';
+import { PROTECTIVE_STOP_REASON, TAKE_PROFIT_REASON, TIME_STOP_REASON, TRAILING_STOP_REASON } from '@/lib/trader/rules';
 import { DIRECTION_EXIT_PREFIX } from '@/lib/trader/rules-flip';
+import type { LiveTradeFigures } from '@/lib/trader/live/figures';
+import { LIVE_CLOSE_CAUSE_WORDS } from '@/lib/trader/live/figures';
+import { LIVE_BOOKS } from '@/lib/trader/live/types';
+import type { LiveCloseCause, LiveEndReason, LiveVenue } from '@/lib/trader/live/types';
 
 function pad2(n: number): string {
   return String(n).padStart(2, '0');
@@ -103,6 +107,12 @@ function realStopLine(
   return `🛑 Stop: ${formatSignalPrice(signal.symbol, stop)} (${levelPct('-', stop, signal.entryPrice)})`;
 }
 
+/** The real take-profit of a signal whose book has one (engine version 9), or null. */
+function targetOf(signal: Partial<Pick<TraderSignalRecord, 'managed'>>): number | null {
+  const target = signal.managed?.targetPrice;
+  return typeof target === 'number' ? target : null;
+}
+
 /** The line that names the rule: in every signal, and first in every reply. */
 function ruleLine(rule: Pick<SignalRule, 'tag'>): string {
   return `RULE: ${rule.tag}`;
@@ -181,7 +191,11 @@ export function formatSignalMessage(input: {
       parts.push(realStopLine(signal));
     }
 
-    if (signal.levels !== null) {
+    const target = targetOf(signal);
+    if (target !== null) {
+      // A real take-profit replaces the overlay TP1 and TP2.
+      parts.push(`🎯 Target: ${formatSignalPrice(signal.symbol, target)} (${levelPct('+', target, signal.entryPrice)})`);
+    } else if (signal.levels !== null) {
       const entry = signal.entryPrice;
       parts.push(
         `🎯 TP1: ${formatSignalPrice(signal.symbol, signal.levels.tp1)} (${levelPct('+', signal.levels.tp1, entry)})`
@@ -347,6 +361,132 @@ export function formatDemoEntryMessage(input: {
   ].join('\n');
 }
 
+/** The icon of every line that carries the leveraged follower's real figures. Never in the legend. */
+const FOLLOWER_ICON = '⚡';
+
+function venueWord(venue: LiveVenue): string {
+  return venue === 'live' ? 'Live' : 'Demo';
+}
+
+/** A figure with two decimals, or n/a. Never a 0 for a missing value. */
+function fixed2(value: number | null): string {
+  return value === null ? 'n/a' : value.toFixed(2);
+}
+
+/** A price of the signal's pair, or n/a. */
+function priceOrNa(symbol: string, price: number | null): string {
+  return price === null ? 'n/a' : formatSignalPrice(symbol, price);
+}
+
+/** A percent of margin with one decimal. A value that rounds to zero carries no sign. */
+function marginPct(value: number | null): string {
+  return value === null ? 'n/a' : `${signed(value, 1)}%`;
+}
+
+/** 23 is '23', 12.5 is '12.5'. */
+function leverageText(leverage: number | null): string {
+  return leverage === null ? 'n/a' : String(Number(leverage.toFixed(2)));
+}
+
+const FOLLOWER_END_WORDS: Record<LiveEndReason, string> = {
+  disabled: 'follower in a dry run',
+  stale: 'the entry was too old',
+  not_followed: 'the rule is not followed',
+  no_stop: 'no stop to size on',
+  closed_before_entry: 'the paper position closed first',
+  coin_held: 'coin already held',
+  over_coin_limit: 'coin limit reached',
+  over_daily_cap: 'daily entry cap reached',
+  venue_not_flat: 'venue not flat on the coin',
+  no_filter: 'no venue filter for the coin',
+  not_trading: 'coin not trading',
+  no_bracket: 'no leverage bracket',
+  no_quote: 'no quote',
+  bad_input: 'bad input',
+  through_stop: 'price already through the stop',
+  stop_too_wide: 'stop too wide',
+  no_balance: 'no balance',
+  over_bracket: 'size above the leverage bracket',
+  below_min_qty: 'below the minimum quantity',
+  below_min_notional: 'below the minimum order',
+  halted: 'follower halted',
+  leverage_refused: 'leverage refused',
+  entry_refused: 'entry refused',
+  entry_not_placed: 'entry not placed',
+  entry_no_fill: 'entry not filled',
+};
+
+/** The reply that reports the leveraged follower's real leverage, margin, stop and liquidation. Every number comes from the figures. */
+export function formatFollowerEntryMessage(input: {
+  signal: Pick<TraderSignalRecord, 'symbol' | 'side'>;
+  rule: Pick<SignalRule, 'tag'>;
+  venue: LiveVenue;
+  figures: LiveTradeFigures;
+}): string {
+  const { signal, rule, venue, figures } = input;
+  const direction = signal.side === 'long' ? 'Long' : 'Short';
+  const margin =
+    figures.margin === null
+      ? 'margin n/a'
+      : `margin ${fixed2(figures.margin)} USDT (${figures.marginBasis === 'entry' ? 'at entry' : 'sized'})`;
+  const stop =
+    figures.stopPrice === null
+      ? 'stop n/a'
+      : `stop ${formatSignalPrice(signal.symbol, figures.stopPrice)}${
+          figures.stopPctOfMargin === null ? '' : ` = ${marginPct(figures.stopPctOfMargin)} of margin before costs`
+        }`;
+  return [
+    ruleLine(rule),
+    `${pairLabel(signal.symbol)} ${direction}`,
+    `${FOLLOWER_ICON} ${venueWord(venue)} ${leverageText(figures.leverage)}x, ${margin}, notional ${fixed2(figures.notional)} USDT`,
+    `Entry ${priceOrNa(signal.symbol, figures.entryPrice)}, ${stop}`,
+    `Liquidation ${priceOrNa(signal.symbol, figures.liquidationPrice)}`,
+  ].join('\n');
+}
+
+/** The reply that says the follower did not take the trade, and why in plain words. */
+export function formatFollowerSkipMessage(input: {
+  signal: Pick<TraderSignalRecord, 'symbol' | 'side'>;
+  rule: Pick<SignalRule, 'tag'>;
+  venue: LiveVenue;
+  endReason: string;
+}): string {
+  const { signal, rule, venue, endReason } = input;
+  const direction = signal.side === 'long' ? 'Long' : 'Short';
+  const words =
+    (FOLLOWER_END_WORDS as Record<string, string | undefined>)[endReason] ?? endReason.replace(/_/g, ' ');
+  return [
+    ruleLine(rule),
+    `${pairLabel(signal.symbol)} ${direction}`,
+    `${FOLLOWER_ICON} ${venueWord(venue)}: not followed (${words})`,
+  ].join('\n');
+}
+
+/** The reply that reports how the follower's trade closed and what it made, as a result and as a % of margin. */
+export function formatFollowerCloseMessage(input: {
+  signal: Pick<TraderSignalRecord, 'symbol' | 'side'>;
+  rule: Pick<SignalRule, 'tag'>;
+  venue: LiveVenue;
+  trade: { closeCause: LiveCloseCause | null };
+  figures: LiveTradeFigures;
+}): string {
+  const { signal, rule, venue, trade, figures } = input;
+  const direction = signal.side === 'long' ? 'Long' : 'Short';
+  const cause = trade.closeCause === null ? '' : `: ${LIVE_CLOSE_CAUSE_WORDS[trade.closeCause] ?? trade.closeCause.replace(/_/g, ' ')}`;
+  let result = 'net n/a';
+  if (figures.netUsdt !== null) {
+    result = `net ${formatSignedUsdt(figures.netUsdt)} (${
+      figures.netPctOfMargin === null ? 'margin n/a' : `${marginPct(figures.netPctOfMargin)} of margin`
+    })${figures.fundingMissing ? ' (funding missing)' : ''}`;
+  }
+  return [
+    ruleLine(rule),
+    `${pairLabel(signal.symbol)} ${direction}`,
+    `${FOLLOWER_ICON} ${venueWord(venue)} closed${cause}`,
+    `Exit ${priceOrNa(signal.symbol, figures.exitPrice)}, ${result}`,
+  ].join('\n');
+}
+
 const FELL_BACK_PATTERN = /^reading fell back: (-?\d+(?:\.\d+)?) ([<>]) (-?\d+(?:st|nd|rd|th)) pct (-?\d+(?:\.\d+)?)$/;
 const CROSSED_ZERO_PATTERN = /^reading crossed zero: (-?\d+(?:\.\d+)?)$/;
 const DIRECTION_TURNED_PATTERN = new RegExp(`^${DIRECTION_EXIT_PREFIX}: (\\S+) (up|down)$`);
@@ -361,6 +501,9 @@ function exitReasonWords(raw: string | null | undefined, rule: Pick<SignalRule, 
   }
   if (raw === PROTECTIVE_STOP_REASON) {
     return 'stop hit';
+  }
+  if (raw === TAKE_PROFIT_REASON) {
+    return 'take-profit hit';
   }
   if (raw === TRAILING_STOP_REASON) {
     return 'trailing stop hit';
@@ -384,7 +527,7 @@ function exitReasonWords(raw: string | null | undefined, rule: Pick<SignalRule, 
 }
 
 export function formatCloseMessage(input: {
-  signal: Pick<TraderSignalRecord, 'symbol' | 'side' | 'entryPrice' | 'levels' | 'touches' | 'closed' | 'demo'>;
+  signal: Pick<TraderSignalRecord, 'symbol' | 'side' | 'entryPrice' | 'levels' | 'touches' | 'closed' | 'demo'> & Partial<Pick<TraderSignalRecord, 'managed'>>;
   rule: Pick<SignalRule, 'tag' | 'managed' | 'exit'>;
   /** The running record of the closed signals of this rule only. */
   record: SignalRecord;
@@ -415,6 +558,8 @@ export function formatCloseMessage(input: {
     lines.push(`🧪 Demo exit: ${formatSignalPrice(signal.symbol, signal.demo.exitAvg)}`);
   }
 
+  // A take-profit book never showed TP1, TP2, SL1 or SL2, so there is no touched-level line for it.
+  const showLevels = targetOf(signal) === null;
   const touchedList: Array<{ key: SignalLevelKey; time: number; label: string }> = [];
   const t = signal.touches;
   if (t.tp1T !== null) touchedList.push({ key: 'tp1', time: t.tp1T, label: 'TP1' });
@@ -425,23 +570,25 @@ export function formatCloseMessage(input: {
     if (t.sl2T !== null) touchedList.push({ key: 'sl2', time: t.sl2T, label: 'SL2' });
   }
 
-  if (touchedList.length === 0) {
-    lines.push('Levels touched: none');
-  } else {
-    const keyOrder: Record<SignalLevelKey, number> = { sl1: 0, sl2: 1, tp1: 2, tp2: 3 };
-    touchedList.sort((a, b) => {
-      if (a.time !== b.time) return a.time - b.time;
-      return keyOrder[a.key] - keyOrder[b.key];
-    });
+  if (showLevels) {
+    if (touchedList.length === 0) {
+      lines.push('Levels touched: none');
+    } else {
+      const keyOrder: Record<SignalLevelKey, number> = { sl1: 0, sl2: 1, tp1: 2, tp2: 3 };
+      touchedList.sort((a, b) => {
+        if (a.time !== b.time) return a.time - b.time;
+        return keyOrder[a.key] - keyOrder[b.key];
+      });
 
-    const formattedTouched = touchedList.map((item) => {
-      // A managed book lists only its targets, so the order against an overlay stop means nothing there.
-      const isAmbiguous = !rule.managed && t.ambiguous.includes(item.key);
-      const unknownSuffix = isAmbiguous ? ' (order unknown)' : '';
-      return `${item.label} ${formatUtcTime(item.time)}${unknownSuffix}`;
-    });
+      const formattedTouched = touchedList.map((item) => {
+        // A managed book lists only its targets, so the order against an overlay stop means nothing there.
+        const isAmbiguous = !rule.managed && t.ambiguous.includes(item.key);
+        const unknownSuffix = isAmbiguous ? ' (order unknown)' : '';
+        return `${item.label} ${formatUtcTime(item.time)}${unknownSuffix}`;
+      });
 
-    lines.push(`Levels touched: ${formattedTouched.join(', ')}`);
+      lines.push(`Levels touched: ${formattedTouched.join(', ')}`);
+    }
   }
 
   const meanText = record.meanGrossPct !== null ? formatPct(record.meanGrossPct) : 'n/a';
@@ -464,7 +611,11 @@ function listOf(items: readonly string[]): string {
   return `${items.slice(0, -1).join(', ')} and ${items[items.length - 1]}`;
 }
 
-const NUMBER_WORDS = ['zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten'];
+/** The words a take-profit rule's description carries (describeTailRule), and the clause that holds them. */
+const TAKE_PROFIT_WORDS = /real take-profit at the stop's distance/;
+const TAKE_PROFIT_CLAUSE = ", real take-profit at the stop's distance";
+
+const NUMBER_WORDS = ['zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten', 'eleven'];
 
 /**
  * The legend, built from the rules that post: one line per rule (its tag and description), one
@@ -473,39 +624,65 @@ const NUMBER_WORDS = ['zero', 'one', 'two', 'three', 'four', 'five', 'six', 'sev
  */
 export function formatLegendMessage(rules: readonly SignalRule[] = SIGNAL_RULES): string {
   const count = NUMBER_WORDS[rules.length] ?? String(rules.length);
+  // A take-profit rule (engine version 9) is its twin plus a real target. When the twin is in the list, the
+  // legend says so in one short line and leaves the rule out of the shared paragraphs below, which hold
+  // for the twin: the legend must stay inside one Telegram message (4,096 characters).
+  const twinOf = (r: SignalRule): SignalRule | null => {
+    if (!TAKE_PROFIT_WORDS.test(r.description)) {
+      return null;
+    }
+    const base = r.description.replace(TAKE_PROFIT_CLAUSE, '').replace(/\.$/, '. TP is not traded.');
+    return rules.find((o) => o !== r && o.description === base) ?? null;
+  };
+  const twins = new Map<SignalRule, SignalRule>();
+  for (const r of rules) {
+    const twin = twinOf(r);
+    if (twin !== null) {
+      twins.set(r, twin);
+    }
+  }
   const lines = [
     'LEGEND',
     '',
     `Each SIGNAL is an entry by one of ${count} paper rules on a Binance USDT-M perpetual, named in its RULE line.`,
-    ...rules.map((r) => `${r.tag}: ${r.description}`),
+    ...rules.filter((r) => !twins.has(r)).map((r) => `${r.tag}: ${r.description}`),
   ];
-  const dynamic = rules.filter((r) => r.managed);
+  const dynamic = rules.filter((r) => r.managed && !twins.has(r));
   if (dynamic.length > 0) {
     const withExit = dynamic.filter((r): r is SignalRule & { exit: SignalExitWords } => r.exit !== null && !isDirectionExit(r.exit));
     const withTurn = dynamic.filter((r): r is SignalRule & { exit: SignalDirectionExitWords } => r.exit !== null && isDirectionExit(r.exit));
-    const percentiles = withExit
-      .map((r, i) =>
+    // Rules that share their exit percentiles are named together.
+    const byPercentiles = new Map<string, { tags: string[]; upperPct: number; lowerPct: number }>();
+    for (const r of withExit) {
+      const key = `${r.exit.upperPct}/${r.exit.lowerPct}`;
+      const group = byPercentiles.get(key) ?? { tags: [], upperPct: r.exit.upperPct, lowerPct: r.exit.lowerPct };
+      group.tags.push(r.tag);
+      byPercentiles.set(key, group);
+    }
+    const percentiles = [...byPercentiles.values()]
+      .map((g, i) =>
         i === 0
-          ? `${r.tag} the ${ordinal(r.exit.upperPct)} for a Long and the ${ordinal(r.exit.lowerPct)} for a Short`
-          : `${r.tag} the ${ordinal(r.exit.upperPct)} and the ${ordinal(r.exit.lowerPct)}`
+          ? `${listOf(g.tags)} the ${ordinal(g.upperPct)} for a Long and the ${ordinal(g.lowerPct)} for a Short`
+          : `${listOf(g.tags)} the ${ordinal(g.upperPct)} and the ${ordinal(g.lowerPct)}`
       )
       .join(', ');
     // 'It exits' or 'Each exits' while every dynamic rule leaves the same way. Beside a rule that
     // leaves another way, the rules of each way are named.
     const all = dynamic.length === 1 ? 'It exits' : 'Each exits';
-    const subjectOf = (group: readonly SignalRule[], others: number): string =>
-      others === 0 ? all : group.length === 1 ? `${group[0].tag} exits` : `${listOf(group.map((r) => r.tag))} each exit`;
-    const order = 'within 24 hours, by a limit at the touch that goes to market after 15 minutes';
+    const order = 'within 24 hours, by a limit at the touch (market after 15 minutes)';
+    const readingWords = `back inside its exit percentile (${percentiles}) or has crossed 0`;
+    const turnNames = listOf([...new Set(withTurn.map((r) => r.exit.direction))]);
     let exits = '';
-    if (withExit.length > 0) {
-      exits += ` ${subjectOf(withExit, withTurn.length)} at a 4h close where the reading it ranks is back inside its exit percentile (${percentiles}) or has crossed 0, ${order}.`;
-    }
-    if (withTurn.length > 0) {
-      const names = listOf([...new Set(withTurn.map((r) => r.exit.direction))]);
-      exits += ` ${subjectOf(withTurn, withExit.length)} at a 4h close where ${names} has turned against the position, ${withExit.length > 0 ? 'with the same time limit and the same limit order' : order}.`;
+    if (withExit.length > 0 && withTurn.length > 0) {
+      // Rules of both ways: the order of leaving is said once, and the percentile groups name their own rules.
+      exits = ` Exit at a 4h close, ${order}: rules that rank a reading leave when it is ${readingWords}, ${listOf(withTurn.map((r) => r.tag))} when ${turnNames} has turned against the position.`;
+    } else if (withExit.length > 0) {
+      exits = ` ${all} at a 4h close where the reading it ranks is ${readingWords}, ${order}.`;
+    } else if (withTurn.length > 0) {
+      exits = ` ${all} at a 4h close where ${turnNames} has turned against the position, ${order}.`;
     }
     lines.push(
-      `${listOf(dynamic.map((r) => r.tag))} in detail: a post-only limit entry at the bar's close or the touch, whichever is the better price, then market when the limit is rejected or has not filled in 15 minutes. The real stop is 2u from the fill (at least 0.5%, at most 25%) and closes at market.${exits}`
+      `${dynamic.length === 1 ? dynamic[0].tag : 'The dynamic rules'} in detail: a post-only limit entry at the bar's close or the touch (the better price), then market if the limit is rejected or unfilled after 15 minutes. The real stop is 2u from the fill (0.5% to 25%) and closes at market.${exits}`
     );
     // Engine version 8: the stop that trails, and the first signal of an episode.
     const trailing = dynamic.filter((r) => /real stop that trails/.test(r.description));
@@ -515,7 +692,19 @@ export function formatLegendMessage(rules: readonly SignalRule[] = SIGNAL_RULES)
       );
     }
   }
-  const firstOnly = rules.filter((r) => /Only the first signal of an episode is taken\./.test(r.description));
+  const takeProfit = rules.filter((r) => TAKE_PROFIT_WORDS.test(r.description));
+  if (takeProfit.length > 0) {
+    const bases = takeProfit.map((r) => twins.get(r)).filter((t): t is SignalRule => t !== undefined);
+    const plural = takeProfit.length > 1;
+    // Twins are named once here, with the rule each one adds a take-profit to.
+    const tags = listOf(takeProfit.map((r) => r.tag));
+    lines.push(
+      bases.length === takeProfit.length
+        ? `${tags} ${plural ? 'are' : 'is'} ${listOf(bases.map((t) => t.tag))} with a take-profit at the stop's distance from the fill, closed at market.`
+        : `${tags} ${plural ? 'close' : 'closes'} the whole position at market when the price reaches the take-profit, at the stop's distance from the fill.`
+    );
+  }
+  const firstOnly = rules.filter((r) => !twins.has(r) && /Only the first signal of an episode is taken\./.test(r.description));
   if (firstOnly.length > 0) {
     lines.push(
       `${listOf(firstOnly.map((r) => r.tag))} ${firstOnly.length === 1 ? 'takes' : 'take'} a signal only after the reading was back inside its 60th or 40th percentile (or across 0).`
@@ -529,9 +718,16 @@ export function formatLegendMessage(rules: readonly SignalRule[] = SIGNAL_RULES)
   lines.push(
     mirrored.length === 0
       ? 'Entry Price is the paper fill.'
-      : `Entry Price is the paper fill. Only ${listOf(mirrored)} ${mirrored.length === 1 ? 'is' : 'are'} repeated on the demo venue.`
+      : `Entry Price is the paper fill. Only ${listOf(mirrored)} ${mirrored.length === 1 ? 'is' : 'are'} repeated on the first demo account.`
   );
-  lines.push("Replies under a signal report the levels touched and the close, with the rule's running record.");
+  lines.push("Replies report the levels touched and the close, with the rule's running record.");
+  // The follower's lines exist only for the rules it follows, so a legend without such a rule has no sentence about them.
+  const followed = rules.filter((r) => LIVE_BOOKS.includes(r.book)).map((r) => r.tag);
+  if (followed.length > 0) {
+    lines.push(
+      `Lines with a lightning bolt come from the follower's own demo account (${followed.join(', ')}): leverage, margin, liquidation and result as a % of margin.`
+    );
+  }
   return lines.join('\n');
 }
 

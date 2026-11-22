@@ -20,7 +20,7 @@ import {
 import { settleBrokerEvents, type FollowUp, type PendingEntry, type PendingExit } from './engine-orders';
 import type { EnterIntent } from './intents';
 import { placeLimitEntry, placeLimitExit } from './execution-limit';
-import { infoExits, stopExits, type InfoDetail } from './rules-managed';
+import { infoExits, stopExits, targetExits, type InfoDetail } from './rules-managed';
 import { assertTrailPlan, initialTrail, trailStops, type TrailPlan, type TrailWatch } from './trail';
 import type { StopUnitsResult } from './stop-units';
 import { accrueFunding, type FundingRow, type FundingStore } from './funding';
@@ -30,6 +30,7 @@ import type { PerpScoreOutcome } from './perp-score';
 import { buildOperatorFlatten, dailyLossStopHit, type RiskCaps, type RiskOrder, type RiskState } from './risk';
 import {
   PROTECTIVE_STOP_REASON,
+  TAKE_PROFIT_REASON,
   TRAILING_STOP_REASON,
   REENTRY_REASON_SUFFIX,
   TIME_STOP_REASON,
@@ -224,6 +225,8 @@ export const SEND_CLOCK_MAX_AHEAD_MS = 15_000;
 export class TraderEngine {
   private readonly config: EngineConfig;
   private readonly deps: EngineDeps;
+  /** Engine version 9: the rule ids of the books whose managed plan has a take-profit. Undefined when none has. */
+  private readonly targetRuleIds: ReadonlySet<string> | undefined;
   private started = false;
   private leaseHeld = false;
   private leaseLost = false;
@@ -695,6 +698,19 @@ export class TraderEngine {
                 throw new RangeError(`book ${b.book} managed trail must have activateUnits and distanceUnits above 0`);
               }
             }
+            // Engine version 9: a target is the stop's mirror, so it needs a stop, sits at its distance
+            // (2 units) and cannot be combined with a trail, which also acts at 2 units.
+            if (m.target !== undefined) {
+              if (m.stopUnits === undefined) {
+                throw new RangeError(`book ${b.book} managed target needs a protective stop`);
+              }
+              if (m.target.units !== 2) {
+                throw new RangeError(`book ${b.book} managed target units must be 2`);
+              }
+              if (m.trail !== undefined) {
+                throw new RangeError(`book ${b.book} managed target and trail cannot be combined: both act at 2 units`);
+              }
+            }
           }
           // Engine version 8: one entry per signal episode, a tail rule only.
           if (r.kind === 'tail' && r.episode !== undefined) {
@@ -717,6 +733,17 @@ export class TraderEngine {
       books: config.books.map((b) => ({ ...b })),
     };
     this.deps = deps;
+    const targetIds = new Set<string>();
+    const seenRuleIds = new Set<string>();
+    for (const b of this.config.books) {
+      const r = b.rule;
+      if (r !== undefined && r !== null) {
+        if (seenRuleIds.has(r.ruleId)) throw new RangeError(`rule id ${r.ruleId} is used by more than one book`);
+        seenRuleIds.add(r.ruleId);
+      }
+      if ((r?.kind === 'tail' || r?.kind === 'flip') && r.managed?.target !== undefined) targetIds.add(r.ruleId);
+    }
+    this.targetRuleIds = targetIds.size > 0 ? targetIds : undefined;
   }
 
   async start(now: number): Promise<void> {
@@ -965,6 +992,7 @@ export class TraderEngine {
       broker: this.deps.broker,
       newId: this.deps.newId,
       engineVersion: this.config.engineVersion,
+      ...(this.targetRuleIds !== undefined ? { targetRuleIds: this.targetRuleIds } : {}),
     };
     // Fills of resting limit orders written in step 2, counted in the report with the market ones.
     let makerEntries = 0;
@@ -1310,6 +1338,23 @@ export class TraderEngine {
           if (now - lastLog >= 60_000) {
             this.log('error', { event: 'stop_held_by_kill', book: bookConfig.book, positionId: hit.positionId, stopPrice: hit.stopPrice, touch: hit.touch });
             this.lastExitSkipLog.set(hit.positionId, now);
+          }
+        }
+        // Engine version 9: a target touched while killed is held too, logged at most once a minute.
+        if (rule.managed?.target !== undefined) {
+          const targetHits = targetExits({
+            open: open.map((p) => ({ positionId: p.positionId, symbol: p.symbol, side: p.side, targetPrice: p.exitPlan.targetPrice, exitPending: false })),
+            quote: (symbol) => this.quoteOf(symbol),
+            now,
+            maxMarkAgeMs: this.config.maxMarkAgeMs,
+          });
+          for (const hit of targetHits) {
+            const key = `target:${hit.positionId}`;
+            const lastLog = this.lastExitSkipLog.get(key) ?? -Infinity;
+            if (now - lastLog >= 60_000) {
+              this.log('error', { event: 'target_held_by_kill', book: bookConfig.book, positionId: hit.positionId, targetPrice: hit.targetPrice, touch: hit.touch });
+              this.lastExitSkipLog.set(key, now);
+            }
           }
         }
       }
@@ -2290,11 +2335,14 @@ export class TraderEngine {
     const x = f.pending;
     if (f.kind === 'exit_after_cancel' && f.cause === 'flatten') return false;
     const isStop = f.kind === 'exit_after_cancel' && f.cause === 'stop';
+    const isTarget = f.kind === 'exit_after_cancel' && f.cause === 'target';
     if (killed) {
       // Every rule exit is blocked while killed. A time stop fires again after the kill, an information
-      // exit is lost, and a stop is held past its level. A close for a new signal waits with its trigger.
+      // exit is lost, and a stop or a target is held past its level. A close for a new signal waits with its trigger.
       if (isStop) {
         this.log('error', { event: 'stop_blocked_by_kill', positionId: x.positionId, book: x.book });
+      } else if (isTarget) {
+        this.log('error', { event: 'target_blocked_by_kill', positionId: x.positionId, book: x.book });
       } else if (x.trigger === 'info') {
         await this.deps.store.appendAudit({
           t: now,
@@ -2329,7 +2377,7 @@ export class TraderEngine {
         caps: bookConfig.caps,
         filter: this.deps.filters().get(position.symbol),
         ruleId: x.ruleId,
-        reason: isStop ? this.stopReasonOf(bookConfig, position) : x.reason,
+        reason: isStop ? this.stopReasonOf(bookConfig, position) : isTarget ? TAKE_PROFIT_REASON : x.reason,
         now,
         sentAt: this.sendAt(position.symbol, now),
         caller: 'engine',
@@ -2780,6 +2828,81 @@ export class TraderEngine {
           }
         } catch (err) {
           this.log('error', { event: 'stop_exit_error', positionId: position.positionId, error: String(err) });
+        }
+      }
+    }
+
+    // Engine version 9: the take-profit comes right after the stop. A position the stop fired on this
+    // tick is not looked at (the stop wins a tie). A resting limit exit is cancelled first and its market
+    // close follows in step 6b, as for a stop: never two exits for one position.
+    if (managed?.target !== undefined) {
+      const targetHits = targetExits({
+        open: stillOpen
+          .filter((p) => !stopped.has(p.positionId))
+          .map((p) => {
+            const x = this.pendingExitOf(p.positionId);
+            return {
+              positionId: p.positionId,
+              symbol: p.symbol,
+              side: p.side,
+              targetPrice: p.exitPlan.targetPrice,
+              exitPending:
+                (x !== null && x.cancelCause !== null) ||
+                this.followUps.some((f) => f.kind !== 'entry_fallback' && f.pending.positionId === p.positionId),
+            };
+          }),
+        quote: (symbol) => this.quoteOf(symbol),
+        now,
+        maxMarkAgeMs: this.config.maxMarkAgeMs,
+      });
+      for (const hit of targetHits) {
+        stopped.add(hit.positionId);
+        const resting = this.pendingExitOf(hit.positionId);
+        if (resting !== null) {
+          this.cancelExit(resting, 'target', now);
+          continue;
+        }
+        const position = stillOpen.find((p) => p.positionId === hit.positionId)!;
+        try {
+          const res = await executeExit(
+            {
+              position,
+              riskOrder: {
+                role: 'exit',
+                symbol: position.symbol,
+                side: position.side === 'long' ? 'sell' : 'buy',
+                qty: position.qty,
+                position: { symbol: position.symbol, status: position.status, side: position.side, qty: position.qty, pendingExitQty: 0 },
+              },
+              riskState: riskStateOf({
+                view: view ?? { ok: false, reason: 'no_mark', missing: [] },
+                account,
+                pendingEntries: this.pendingOf(book),
+                openSymbols: stillOpen.map((p) => p.symbol),
+                paused,
+                killed,
+              }),
+              caps: bookConfig.caps,
+              filter: this.deps.filters().get(position.symbol),
+              ruleId: rule.ruleId,
+              reason: TAKE_PROFIT_REASON,
+              now,
+              sentAt: this.sendAt(position.symbol, now),
+              caller: 'engine',
+            },
+            exec
+          );
+          if (res.status === 'closed') {
+            exits++;
+          } else {
+            const lastLog = this.lastExitSkipLog.get(position.positionId) ?? -Infinity;
+            if (now - lastLog >= 60_000) {
+              this.log('warn', { event: 'target_exit_not_closed', positionId: position.positionId, status: res.status });
+              this.lastExitSkipLog.set(position.positionId, now);
+            }
+          }
+        } catch (err) {
+          this.log('error', { event: 'target_exit_error', positionId: position.positionId, error: String(err) });
         }
       }
     }

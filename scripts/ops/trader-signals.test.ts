@@ -33,6 +33,8 @@ import { ENGINE_VERSION } from '@/lib/trader/version';
 import * as binanceFutures from '@/lib/binance-futures';
 import * as traderStore from '@/lib/trader/store';
 import * as demoStore from '@/lib/trader/demo/store';
+import * as liveTradeStore from '@/lib/trader/live/trade-store';
+import * as liveOrderStore from '@/lib/trader/live/order-store';
 import * as signalsStore from '@/lib/trader/signals/store';
 import * as compositeReasons from '@/lib/trader/signals/reasons';
 import * as trendReasons from '@/lib/trader/signals/reasons-trend';
@@ -862,8 +864,20 @@ describe('scripts/ops/trader-signals.ts', () => {
       expect(store.getPaperPosition).toBe(traderStore.getPosition);
       expect(store.getScore).toBe(traderStore.getScore);
       expect(store.getDemoOrder).toBe(demoStore.getDemoOrder);
+      // The follower's two read-only reads.
+      expect(store.getLiveTrade).toBe(liveTradeStore.getLiveTrade);
+      expect(store.listLiveOrdersOfTrade).toBe(liveOrderStore.listLiveOrdersOfTrade);
       expect(Object.keys(store).sort()).toEqual(
-        [...names, 'listPaperPositions', 'getPaperPosition', 'findPaperOrder', 'getScore', 'getDemoOrder'].sort()
+        [
+          ...names,
+          'listPaperPositions',
+          'getPaperPosition',
+          'findPaperOrder',
+          'getScore',
+          'getDemoOrder',
+          'getLiveTrade',
+          'listLiveOrdersOfTrade',
+        ].sort()
       );
     });
   });
@@ -917,6 +931,8 @@ describe('scripts/ops/trader-signals.ts', () => {
         [{ book: 't80t', fromMs: 5, limit: 1000 }],
         [{ book: 't80e', fromMs: 5, limit: 1000 }],
         [{ book: 't80x', fromMs: 5, limit: 1000 }],
+        [{ book: 'pc90p', fromMs: 5, limit: 1000 }],
+        [{ book: 't80ep', fromMs: 5, limit: 1000 }],
       ]);
       expect(resPositions.map((p) => [p.positionId, p.entryT])).toEqual([
         ['pos-5', 50],

@@ -4,10 +4,12 @@ import {
   MT90D_RULE,
   P1A_RULE,
   PC90D_RULE,
+  PC90P_RULE,
   T80D_RULE,
   type TailReadingKind,
   type TailRuleConfig,
   T80E_RULE,
+  T80EP_RULE,
   T80T_RULE,
   T80X_RULE,
 } from '@/lib/trader/rules-tail';
@@ -83,6 +85,10 @@ export function describeTailRule(rule: TailRuleConfig): string {
     // Engine version 8: a stop that trails the best price.
     const t = rule.managed.trail;
     const stop = t !== undefined ? `real stop that trails ${t.distanceUnits}u behind the best price from ${t.activateUnits}u in favour` : 'real stop';
+    // Engine version 9: a real take-profit at the stop's distance (the overlay TP levels are not traded).
+    if (rule.managed.target !== undefined) {
+      return `${signal}${episode} Limit entry, ${stop}, real take-profit at the stop's distance, exits when ${words.fades} or after ${limit}h.`;
+    }
     return `${signal}${episode} Limit entry, ${stop}, exits when ${words.fades} or after ${limit}h. TP is not traded.`;
   }
   const hold = rule.holdBars * barHours(rule.interval);
@@ -258,6 +264,27 @@ export const SIGNAL_RULES: readonly SignalRule[] = [
     managed: true,
     exit: managedExitOf(T80X_RULE),
   },
+  // Engine version 9 (owner 2026-11-22): the take-profit twins of pc90d and t80e.
+  {
+    book: PC90P_RULE.book,
+    ruleId: PC90P_RULE.ruleId,
+    tag: 'PC90-TP',
+    description: describeTailRule(PC90P_RULE),
+    reasonFocus: 'price4',
+    mirrored: PC90P_RULE.book === DEMO_BOOK,
+    managed: true,
+    exit: managedExitOf(PC90P_RULE),
+  },
+  {
+    book: T80EP_RULE.book,
+    ruleId: T80EP_RULE.ruleId,
+    tag: 'T80-EP-TP',
+    description: describeTailRule(T80EP_RULE),
+    reasonFocus: 'trend',
+    mirrored: T80EP_RULE.book === DEMO_BOOK,
+    managed: true,
+    exit: managedExitOf(T80EP_RULE),
+  },
 ];
 
 /**
@@ -361,6 +388,8 @@ export type SignalEntryKind = 'limit' | 'fallback' | 'reentry' | 'market' | 'unk
 export interface SignalManaged {
   /** The protective stop of the paper position, or null when the position has none. */
   stopPrice: number | null;
+  /** Engine version 9: the take-profit of the paper position, or null/absent when its book has none. */
+  targetPrice?: number | null;
   entryKind: SignalEntryKind;
 }
 
@@ -420,7 +449,7 @@ export interface TraderSignalRecord {
   updatedAt: number;
 }
 
-export const SIGNAL_POST_KINDS = ['signal', 'demo_entry', 'touch', 'close', 'legend', 'test'] as const;
+export const SIGNAL_POST_KINDS = ['signal', 'demo_entry', 'follower_entry', 'follower_close', 'touch', 'close', 'legend', 'test'] as const;
 export type SignalPostKind = (typeof SIGNAL_POST_KINDS)[number];
 
 /**
@@ -436,7 +465,7 @@ export const SIGNAL_POST_FINAL_STATUSES: readonly SignalPostStatus[] = ['sent', 
 
 /** The outbox: one row per message. Unique by postKey, and the row is the claim to send. */
 export interface TraderSignalPostRecord {
-  /** '<positionId>:signal', '<positionId>:demo_entry', '<positionId>:touch:<n>', '<positionId>:close', 'legend:v6', 'test:<ms>'. */
+  /** '<positionId>:signal', '<positionId>:demo_entry', '<positionId>:follower_entry:<venue>', '<positionId>:follower_close:<venue>', '<positionId>:touch:<n>', '<positionId>:close', 'legend:v10', 'test:<ms>'. */
   postKey: string;
   positionId: string | null;
   kind: SignalPostKind;
@@ -512,6 +541,12 @@ export interface SignalConfig {
   levelsRetryForMs: number;
   /** The demo venue's entry fill is looked for this long after the signal. */
   demoFillWaitMs: number;
+  /** The leveraged follower's entry is looked for this long after the signal was first seen. */
+  followerEntryWaitMs: number;
+  /** The follower's result is waited for this long after its flat time before its close reply says "n/a". */
+  followerResultWaitMs: number;
+  /** The signal's own close post waits at most this long after the paper exit for the follower's close reply. */
+  followerCloseHoldMs: number;
   /** How often the 1m bars of an open signal are read. */
   trackEveryMs: number;
   /** Least time between two sends to the channel. */
@@ -533,6 +568,9 @@ export const SIGNAL_CONFIG_DEFAULTS: SignalConfig = {
   levelBars: 1001,
   levelsRetryForMs: 3 * 60_000,
   demoFillWaitMs: 5 * 60_000,
+  followerEntryWaitMs: 600_000,
+  followerResultWaitMs: 720_000,
+  followerCloseHoldMs: 1_800_000,
   trackEveryMs: 60_000,
   sendGapMs: 1_100,
   unknownRetryMs: 30_000,

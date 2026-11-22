@@ -34,6 +34,8 @@ const BOOK_ORDER = [
   't80t',
   't80e',
   't80x',
+  'pc90p',
+  't80ep',
 ] as const;
 
 function compareRows(a: OpenPositionRow, b: OpenPositionRow): number {

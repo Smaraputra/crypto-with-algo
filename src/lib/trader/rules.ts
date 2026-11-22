@@ -211,6 +211,8 @@ export const TIME_STOP_REASON = 'time stop reached';
 export const PROTECTIVE_STOP_REASON = 'protective stop';
 /** Engine version 8: the exit reason of a stop that the trail had moved from where the fill put it. */
 export const TRAILING_STOP_REASON = 'trailing stop';
+/** Engine version 9: the exit reason of a position closed at market because the price reached its take-profit. */
+export const TAKE_PROFIT_REASON = 'take profit';
 
 /** The ending of the reason of a managed book's market entry made after its earlier position closed (a re-entry). The notifier reads it. */
 export const REENTRY_REASON_SUFFIX = '; market after the earlier position closed';

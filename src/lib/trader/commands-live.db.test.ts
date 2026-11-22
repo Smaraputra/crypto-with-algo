@@ -19,10 +19,13 @@ import {
   writeLiveTradeResult,
 } from '@/lib/trader/live/trade-store';
 import {
+  claimLiveSend,
   ensureLiveOrderIndexes,
   insertLiveOrder,
+  recordLiveOrderResult,
 } from '@/lib/trader/live/order-store';
 import { defaultLiveState, type LiveOrderRecord, type LiveTradeRecord, type LiveTradeResult } from '@/lib/trader/live/types';
+import type { LiveTradeFigures } from '@/lib/trader/live/figures';
 import { scorePerpBars } from '@/lib/trader/perp-score';
 import {
   CliOnlyCommandError,
@@ -216,6 +219,22 @@ describe('live commands db integration', () => {
       updatedAt: 1000,
     };
     await insertLiveOrder(pendingOrder);
+    await insertLiveOrder({
+      ...pendingOrder,
+      clientId: 'lx1-ord-exit-1',
+      tradeId: idClosed1,
+      kind: 'exit',
+      side: 'sell',
+      reduceOnly: true,
+    });
+    await claimLiveSend({ venue: 'demo', clientId: 'lx1-ord-exit-1', owner: 'test-owner', now: 1300, claimStaleMs: 5000 });
+    await recordLiveOrderResult({
+      venue: 'demo',
+      clientId: 'lx1-ord-exit-1',
+      owner: 'test-owner',
+      now: 1310,
+      patch: { status: 'filled', venueStatus: 'FILLED', venueOrderId: 777, executedQty: 1, avgPrice: 3100 },
+    });
 
     type LiveAnswer = {
       venues: Array<{
@@ -225,6 +244,9 @@ describe('live commands db integration', () => {
         summary: { closed: number; net: number };
         finished: LiveTradeRecord[];
         openOrders: LiveOrderRecord[];
+        activeFigures: Record<string, LiveTradeFigures>;
+        finishedFigures: Record<string, LiveTradeFigures>;
+        summaryWindow: { finishedRead: number; cap: number };
       }>;
       note: string;
     };
@@ -251,6 +273,18 @@ describe('live commands db integration', () => {
     expect(demoEntry.finished).toHaveLength(2);
     expect(demoEntry.openOrders).toHaveLength(1);
     expect(demoEntry.openOrders[0].clientId).toBe('le-ord-pending-1');
+    expect(Object.keys(demoEntry.activeFigures)).toEqual([idPlanned]);
+    expect(demoEntry.activeFigures[idPlanned].leverage).toBe(10);
+    expect(demoEntry.activeFigures[idPlanned].leverageBasis).toBe('planned');
+    expect(demoEntry.activeFigures[idPlanned].margin).toBe(100);
+    expect(demoEntry.activeFigures[idPlanned].marginBasis).toBe('sized');
+    expect(Object.keys(demoEntry.finishedFigures).sort()).toEqual([idClosed1, idClosed2].sort());
+    expect(demoEntry.finishedFigures[idClosed1].exitPrice).toBe(3100);
+    expect(demoEntry.finishedFigures[idClosed1].netUsdt).toBe(13.5);
+    expect(demoEntry.finishedFigures[idClosed1].venueStopFirst).toBe(true);
+    expect(demoEntry.finishedFigures[idClosed2].exitPrice).toBeNull();
+    expect(demoEntry.finishedFigures[idClosed2].venueStopFirst).toBe(false);
+    expect(demoEntry.summaryWindow).toEqual({ finishedRead: 2, cap: 200 });
 
     const liveEntry = fullRes.venues[1];
     expect(liveEntry.state).toEqual(defaultLiveState('live'));
@@ -258,6 +292,9 @@ describe('live commands db integration', () => {
     expect(liveEntry.summary.closed).toBe(0);
     expect(liveEntry.finished).toEqual([]);
     expect(liveEntry.openOrders).toEqual([]);
+    expect(liveEntry.activeFigures).toEqual({});
+    expect(liveEntry.finishedFigures).toEqual({});
+    expect(liveEntry.summaryWindow).toEqual({ finishedRead: 0, cap: 200 });
 
     const singleRes = (await runTraderCommand(
       { command: { name: 'live', venue: 'demo' }, caller: 'cli-user' },
@@ -275,6 +312,8 @@ describe('live commands db integration', () => {
     expect(cutRes.venues).toHaveLength(1);
     expect(cutRes.venues[0].finished).toHaveLength(1);
     expect(cutRes.venues[0].summary.closed).toBe(2);
+    expect(Object.keys(cutRes.venues[0].finishedFigures)).toHaveLength(1);
+    expect(cutRes.venues[0].summaryWindow).toEqual({ finishedRead: 2, cap: 200 });
   });
 
   it('6. live-halt without a venue halts both venues, with a venue only that one, and a second halt changes nothing', async () => {

@@ -5,9 +5,10 @@ import Link from 'next/link';
 import { PageHeader, Panel, StateNotice } from '@/components/kit';
 import { Button } from '@/components/ui/button';
 import { useTraderView } from '@/hooks/useTraderView';
+import { LIVE_CLOSE_CAUSE_WORDS } from '@/lib/trader/live/figures';
 import type { TrailData } from '@/lib/trader/web/views';
 import { cn } from '@/lib/utils';
-import { directionClass, formatPrice, formatUsdt, formatUtcDateTime } from './format';
+import { directionClass, formatPct, formatPrice, formatUsdt, formatUtcDateTime } from './format';
 import { coinOf } from './labels';
 import { RecentEvents } from './RecentEvents';
 import { TraderNav } from './TraderNav';
@@ -28,6 +29,8 @@ function Field({ label, children }: { label: string; children: React.ReactNode }
   );
 }
 
+const NA = <span className="text-muted-foreground">n/a</span>;
+
 const ROLE_WORDS: Record<string, string> = { entry: 'Entry order', exit: 'Exit order' };
 
 /** The trail of one position: the position, then every order with its fills and events. Read only. */
@@ -35,6 +38,7 @@ export function TraderTrailScreen({ initialData, positionId }: TraderTrailScreen
   const query = useTraderView<TrailData>('trail', { book: initialData.book, positionId }, initialData);
   const data = query.data ?? initialData;
   const p = data.position;
+  const follower = data.follower ?? [];
   const withheld = <Withheld reason={data.withheld} />;
 
   const title = p ? `${data.ruleTag} ${coinOf(p.symbol)} ${p.side === 'long' ? 'long' : 'short'}` : `${data.ruleTag} position`;
@@ -80,6 +84,71 @@ export function TraderTrailScreen({ initialData, positionId }: TraderTrailScreen
               <Field label="Exited">{formatUtcDateTime(p.exitT)}</Field>
               <Field label="Engine version">{`v${p.engineVersion}`}</Field>
             </dl>
+          </Panel>
+
+          <Panel title="Follower" level={2}>
+            {follower.length === 0 ? (
+              <p className="text-[14px] text-muted-foreground">Not followed.</p>
+            ) : (
+              <div className="space-y-6">
+                {follower.map(({ venue, trade, figures }) => {
+                  const net = trade.result?.net ?? null;
+                  return (
+                    <div key={venue} className="space-y-3" data-testid={`follower-${venue}`}>
+                      <h3 className="text-[13px] font-semibold text-ink-2">
+                        {venue === 'demo' ? 'Demo venue' : 'Live venue'}, {trade.phase === 'ended' ? `ended: ${(trade.endReason ?? 'unknown').replace(/_/g, ' ')}` : trade.phase}
+                      </h3>
+                      <dl className="grid grid-cols-2 gap-4 sm:grid-cols-4">
+                        <Field label="Leverage">{figures.leverage !== null ? `${figures.leverage}x` : NA}</Field>
+                        <Field label="Margin">
+                          {figures.margin !== null ? formatUsdt(figures.margin) : NA}
+                          {figures.marginBasis && (
+                            <span className="ml-1 text-[12px] font-normal text-muted-foreground">
+                              {figures.marginBasis === 'entry' ? 'at entry' : 'sized'}
+                            </span>
+                          )}
+                        </Field>
+                        <Field label="Notional">{figures.notional !== null ? formatUsdt(figures.notional) : NA}</Field>
+                        <Field label="Entry">{figures.entryPrice !== null ? formatPrice(figures.entryPrice) : NA}</Field>
+                        <Field label="Stop">{figures.stopPrice !== null ? formatPrice(figures.stopPrice) : NA}</Field>
+                        <Field label="Stop % of margin (before costs)">
+                          {figures.stopPctOfMargin !== null ? formatPct(figures.stopPctOfMargin) : NA}
+                        </Field>
+                        <Field label="Liquidation">
+                          {figures.liquidationPrice !== null ? formatPrice(figures.liquidationPrice) : NA}
+                        </Field>
+                        <Field label="Exit">{figures.exitPrice !== null ? formatPrice(figures.exitPrice) : NA}</Field>
+                        <Field label="Net">
+                          {net !== null ? (
+                            <span className={cn(directionClass(net))}>{formatUsdt(net, { signed: true })}</span>
+                          ) : (
+                            NA
+                          )}
+                        </Field>
+                        <Field label="Net % of margin">
+                          {figures.netPctOfMargin !== null ? (
+                            <span className={cn(directionClass(figures.netPctOfMargin))}>
+                              {formatPct(figures.netPctOfMargin, { signed: true })}
+                            </span>
+                          ) : (
+                            NA
+                          )}
+                        </Field>
+                        <Field label="Close cause">
+                          {trade.closeCause ? (LIVE_CLOSE_CAUSE_WORDS[trade.closeCause] ?? trade.closeCause) : NA}
+                          {figures.venueStopFirst && (
+                            <span className="ml-1 text-[12px] font-normal text-muted-foreground">venue stop first</span>
+                          )}
+                          {figures.fundingMissing && (
+                            <span className="ml-1 text-[12px] font-normal text-muted-foreground">funding missing</span>
+                          )}
+                        </Field>
+                      </dl>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </Panel>
 
           {data.orders.length === 0 ? (

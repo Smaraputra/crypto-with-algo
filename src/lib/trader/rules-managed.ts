@@ -82,6 +82,83 @@ export function stopExits(args: {
   return hits;
 }
 
+export interface TargetWatch {
+  positionId: string;
+  symbol: string;
+  side: PositionSide;
+  /** The stored target, or null/undefined for a position without one. */
+  targetPrice: number | null | undefined;
+  /** True while another exit of the position is on its way. */
+  exitPending: boolean;
+}
+
+export interface TargetHit {
+  positionId: string;
+  symbol: string;
+  side: PositionSide;
+  targetPrice: number;
+  /** The touch that reached the target: the bid for a long, the ask for a short. */
+  touch: number;
+  quoteT: number;
+}
+
+/**
+ * The positions whose take-profit is reached on a fresh quote, in the order given. A long fires when
+ * bid >= targetPrice, a short when ask <= targetPrice (the exit-side touch, so a market close at that
+ * touch is at or beyond the target). Skipped as in stopExits: no target, an exit pending, no quote, a
+ * quote that is not fresh (now - t > maxMarkAgeMs, or t > now), or a touch that is not finite.
+ */
+export function targetExits(args: {
+  open: readonly TargetWatch[];
+  quote: (symbol: string) => MarkQuote | null;
+  now: number;
+  maxMarkAgeMs: number;
+}): TargetHit[] {
+  const hits: TargetHit[] = [];
+
+  for (const pos of args.open) {
+    if (pos.targetPrice === null || pos.targetPrice === undefined || !Number.isFinite(pos.targetPrice)) {
+      continue;
+    }
+    if (pos.exitPending) {
+      continue;
+    }
+    const q = args.quote(pos.symbol);
+    if (!q) {
+      continue;
+    }
+    if (!Number.isFinite(q.t) || q.t > args.now || args.now - q.t > args.maxMarkAgeMs) {
+      continue;
+    }
+
+    if (pos.side === 'long') {
+      if (Number.isFinite(q.bid) && q.bid >= pos.targetPrice) {
+        hits.push({
+          positionId: pos.positionId,
+          symbol: pos.symbol,
+          side: pos.side,
+          targetPrice: pos.targetPrice,
+          touch: q.bid,
+          quoteT: q.t,
+        });
+      }
+    } else if (pos.side === 'short') {
+      if (Number.isFinite(q.ask) && q.ask <= pos.targetPrice) {
+        hits.push({
+          positionId: pos.positionId,
+          symbol: pos.symbol,
+          side: pos.side,
+          targetPrice: pos.targetPrice,
+          touch: q.ask,
+          quoteT: q.t,
+        });
+      }
+    }
+  }
+
+  return hits;
+}
+
 export interface InfoExitParams {
   lookbackBars: number;
   minReadings: number;
