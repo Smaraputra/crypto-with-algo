@@ -81,6 +81,8 @@ describe('runTraderCommand database integration', () => {
       { book: 't80t', openPositions: 0, restingOrders: 0 },
       { book: 't80e', openPositions: 0, restingOrders: 0 },
       { book: 't80x', openPositions: 0, restingOrders: 0 },
+      { book: 'pc90p', openPositions: 0, restingOrders: 0 },
+      { book: 't80ep', openPositions: 0, restingOrders: 0 },
     ]);
     expect(res.engineVersionOfCode).toBe(ENGINE_VERSION);
 

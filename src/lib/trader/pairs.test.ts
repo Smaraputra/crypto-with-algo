@@ -105,9 +105,12 @@ describe('engine version 3 task 53 pairs report', () => {
       t80t: { staticBook: 't80d', dynamicBook: 't80t' },
       t80e: { staticBook: 't80d', dynamicBook: 't80e' },
       t80x: { staticBook: 't80d', dynamicBook: 't80x' },
+      pc90p: { staticBook: 'pc90d', dynamicBook: 'pc90p' },
+      t80ep: { staticBook: 't80e', dynamicBook: 't80ep' },
     });
     expect(exitCategory('liquidated')).toBe('liquidation');
     expect(exitCategory('operator flatten')).toBe('flatten');
+    expect(exitCategory('take profit')).toBe('target');
     expect(exitCategory(null)).toBe('other');
     expect(exitCategory('manual take profit')).toBe('other');
     expect(exitCategory('')).toBe('other');
@@ -369,6 +372,7 @@ describe('engine version 3 task 53 pairs report', () => {
       makePosition({ positionId: 'pos-d-4', book: 'p1a', status: 'closed', exitReason: 'liquidated' }),
       makePosition({ positionId: 'pos-d-5', book: 'p1a', status: 'closed', exitReason: 'operator flatten' }),
       makePosition({ positionId: 'pos-d-6', book: 'p1a', status: 'closed', exitReason: 'manual override' }),
+      makePosition({ positionId: 'pos-d-7', book: 'p1a', status: 'closed', exitReason: 'take profit' }),
     ];
 
     const report = pairReport({
@@ -399,6 +403,7 @@ describe('engine version 3 task 53 pairs report', () => {
       information: 1,
       liquidation: 1,
       flatten: 1,
+      target: 1,
       other: 1,
     });
   });

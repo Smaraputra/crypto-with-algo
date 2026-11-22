@@ -8,6 +8,12 @@ import type { TrailPlan } from './trail';
 import { signalFreshness } from './episode';
 import type { TraderBook } from './types';
 
+/** Engine version 9: a full take-profit at the stop's distance on the other side of the fill, closed at market when touched. */
+export interface TargetPlan {
+  /** The target sits this many units from the fill, the same units as the stop. Only 2 exists (the stop distance). */
+  units: 2;
+}
+
 /**
  * How a managed book executes its rule: a post-only limit entry at the signal bar's close and a
  * post-only limit exit at the touch, each resting restMs before a market order replaces it. The
@@ -36,6 +42,8 @@ export interface ManagedPlan {
   exit?: 'reading' | 'direction';
   /** Engine version 8: the stop trails the best price. Absent: the stop stays where the fill put it. */
   trail?: TrailPlan;
+  /** Engine version 9: a take-profit at the stop's distance. Absent: no target. Needs stopUnits, refused together with trail. */
+  target?: TargetPlan;
 }
 
 /** The longest rest of a managed limit order. */
@@ -182,6 +190,17 @@ export const T80X_RULE: TailRuleConfig = {
 };
 
 /**
+ * Engine version 9, unvalidated, run by the owner's decision of 2026-11-22 as a forward record paired with t80e:
+ * the t80e signal, episode filter and managed plan plus a full take-profit at the stop's distance, closed at market.
+ */
+export const T80EP_RULE: TailRuleConfig = {
+  ...T80E_RULE,
+  ruleId: 't80ep-trend-tail-episode-target-perp-4h',
+  book: 't80ep',
+  managed: { ...T80E_RULE.managed!, target: { units: 2 } },
+};
+
+/**
  * Engine version 4, the static twin of PC90: the price composite `price4` (the four price categories
  * of the v8 score with fixed weights: 3/7 trend, 2/7 momentum, 1/7 volume, 1/7 volatility) of the
  * closed 4h perpetual bar above its own 90th percentile of the 1,080 bars before and above 0 is long,
@@ -214,6 +233,17 @@ export const PC90D_RULE: TailRuleConfig = {
   ruleId: 'pc90d-price4-tail-managed-perp-4h',
   book: 'pc90d',
   managed: { restMs: 900_000, stopUnits: 2, exitShift: 0.2, maxHoldBars: 6 },
+};
+
+/**
+ * Engine version 9, unvalidated, run by the owner's decision of 2026-11-22 as a forward record paired with pc90d:
+ * the pc90d signal and managed plan plus a full take-profit at the stop's distance, closed at market.
+ */
+export const PC90P_RULE: TailRuleConfig = {
+  ...PC90D_RULE,
+  ruleId: 'pc90p-price4-tail-managed-target-perp-4h',
+  book: 'pc90p',
+  managed: { ...PC90D_RULE.managed!, target: { units: 2 } },
 };
 
 /**

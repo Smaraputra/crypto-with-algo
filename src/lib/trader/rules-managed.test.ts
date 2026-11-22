@@ -6,10 +6,12 @@ import {
   infoExits,
   percentileLabel,
   stopExits,
+  targetExits,
   type InfoExitParams,
   type InfoReading,
   type InfoWatch,
   type StopWatch,
+  type TargetWatch,
 } from './rules-managed';
 
 // Type 7 quantile calculation worked out by hand for 20 sorted values: -10 to 9.
@@ -997,5 +999,87 @@ describe('trader rules: managed rules (protective stop and information exit)', (
     expect(() =>
       infoExits({ params: { ...defaultParams, upperQ: 0.75, lowerQ: 0.25, exitShift: 0.24 }, barT, barMs, readings: [], open: [] })
     ).not.toThrow();
+  });
+});
+
+describe('targetExits', () => {
+  const now = 1_000_000;
+  const maxMarkAgeMs = 5_000;
+
+  const longWatch = (over: Partial<TargetWatch> = {}): TargetWatch => ({
+    positionId: 'pos-long',
+    symbol: 'BTCUSDT',
+    side: 'long',
+    targetPrice: 102,
+    exitPending: false,
+    ...over,
+  });
+  const shortWatch = (over: Partial<TargetWatch> = {}): TargetWatch => ({
+    positionId: 'pos-short',
+    symbol: 'ETHUSDT',
+    side: 'short',
+    targetPrice: 98,
+    exitPending: false,
+    ...over,
+  });
+
+  it('1. long target 102: bid 102.0 fires with touch 102.0, bid 102.5 fires, bid 101.9 does not', () => {
+    const at = targetExits({ open: [longWatch()], quote: () => ({ bid: 102.0, ask: 102.1, t: now }), now, maxMarkAgeMs });
+    expect(at).toEqual([
+      { positionId: 'pos-long', symbol: 'BTCUSDT', side: 'long', targetPrice: 102, touch: 102.0, quoteT: now },
+    ]);
+    const above = targetExits({ open: [longWatch()], quote: () => ({ bid: 102.5, ask: 102.6, t: now }), now, maxMarkAgeMs });
+    expect(above).toHaveLength(1);
+    expect(above[0].touch).toBe(102.5);
+    const below = targetExits({ open: [longWatch()], quote: () => ({ bid: 101.9, ask: 102.5, t: now }), now, maxMarkAgeMs });
+    expect(below).toEqual([]);
+  });
+
+  it('2. short target 98: ask 98.0 fires with touch 98.0, ask 97.5 fires, ask 98.1 does not', () => {
+    const at = targetExits({ open: [shortWatch()], quote: () => ({ bid: 97.9, ask: 98.0, t: now }), now, maxMarkAgeMs });
+    expect(at).toEqual([
+      { positionId: 'pos-short', symbol: 'ETHUSDT', side: 'short', targetPrice: 98, touch: 98.0, quoteT: now },
+    ]);
+    const below = targetExits({ open: [shortWatch()], quote: () => ({ bid: 97.4, ask: 97.5, t: now }), now, maxMarkAgeMs });
+    expect(below).toHaveLength(1);
+    expect(below[0].touch).toBe(97.5);
+    const above = targetExits({ open: [shortWatch()], quote: () => ({ bid: 97.0, ask: 98.1, t: now }), now, maxMarkAgeMs });
+    expect(above).toEqual([]);
+  });
+
+  it('3. skips a null target, an undefined target, an exit pending, a missing quote, a quote 5001 ms old and a quote from the future; a quote exactly 5000 ms old still fires', () => {
+    const fresh = () => ({ bid: 110, ask: 90, t: now });
+    expect(targetExits({ open: [longWatch({ targetPrice: null })], quote: fresh, now, maxMarkAgeMs })).toEqual([]);
+    expect(targetExits({ open: [longWatch({ targetPrice: undefined })], quote: fresh, now, maxMarkAgeMs })).toEqual([]);
+    expect(targetExits({ open: [shortWatch({ targetPrice: null })], quote: fresh, now, maxMarkAgeMs })).toEqual([]);
+    expect(targetExits({ open: [longWatch({ exitPending: true })], quote: fresh, now, maxMarkAgeMs })).toEqual([]);
+    expect(targetExits({ open: [shortWatch({ exitPending: true })], quote: fresh, now, maxMarkAgeMs })).toEqual([]);
+    expect(targetExits({ open: [longWatch()], quote: () => null, now, maxMarkAgeMs })).toEqual([]);
+    expect(
+      targetExits({ open: [longWatch()], quote: () => ({ bid: 110, ask: 111, t: now - 5001 }), now, maxMarkAgeMs })
+    ).toEqual([]);
+    expect(
+      targetExits({ open: [longWatch()], quote: () => ({ bid: 110, ask: 111, t: now + 1 }), now, maxMarkAgeMs })
+    ).toEqual([]);
+    expect(
+      targetExits({ open: [longWatch()], quote: () => ({ bid: Number.NaN, ask: 111, t: now }), now, maxMarkAgeMs })
+    ).toEqual([]);
+    expect(
+      targetExits({ open: [longWatch()], quote: () => ({ bid: 110, ask: 111, t: now - 5000 }), now, maxMarkAgeMs })
+    ).toHaveLength(1);
+  });
+
+  it('4. two hits keep the input order and carry touch and quoteT', () => {
+    const hits = targetExits({
+      open: [shortWatch({ positionId: 'a', symbol: 'ETHUSDT' }), longWatch({ positionId: 'b', symbol: 'BTCUSDT' })],
+      quote: (symbol) =>
+        symbol === 'ETHUSDT' ? { bid: 96.9, ask: 97, t: now - 10 } : { bid: 103, ask: 103.1, t: now - 20 },
+      now,
+      maxMarkAgeMs,
+    });
+    expect(hits).toEqual([
+      { positionId: 'a', symbol: 'ETHUSDT', side: 'short', targetPrice: 98, touch: 97, quoteT: now - 10 },
+      { positionId: 'b', symbol: 'BTCUSDT', side: 'long', targetPrice: 102, touch: 103, quoteT: now - 20 },
+    ]);
   });
 });

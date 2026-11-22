@@ -1,3 +1,4 @@
+import { TAKE_PROFIT_REASON } from './rules';
 import { DIRECTION_EXIT_PREFIX } from './rules-flip';
 import type { LiveTradeRecord, LiveVenue } from './live/types';
 import { summariseLive } from './live/summary';
@@ -14,6 +15,10 @@ export const PAIR_SIGNALS = {
   t80t: { staticBook: 't80d', dynamicBook: 't80t' },
   t80e: { staticBook: 't80d', dynamicBook: 't80e' },
   t80x: { staticBook: 't80d', dynamicBook: 't80x' },
+  // Engine version 9: each book with a take-profit is paired with the same book without one (the "static" side
+  // of these two is the book WITHOUT the target).
+  pc90p: { staticBook: 'pc90d', dynamicBook: 'pc90p' },
+  t80ep: { staticBook: 't80e', dynamicBook: 't80ep' },
 } as const satisfies Record<string, { staticBook: TraderBook; dynamicBook: TraderBook }>;
 export type PairSignal = keyof typeof PAIR_SIGNALS;
 
@@ -26,7 +31,7 @@ export const PAIR_MIN_N = 100;
 export type EntryKind = 'maker' | 'fallback' | 'market';
 /** An exit's kind: as an entry's, or forced (a market close after its limit was cancelled for a stop or a new signal). */
 export type ExitKind = EntryKind | 'forced';
-export type ExitCategory = 'time_stop' | 'stop' | 'trail' | 'information' | 'liquidation' | 'flatten' | 'other';
+export type ExitCategory = 'time_stop' | 'stop' | 'trail' | 'information' | 'liquidation' | 'flatten' | 'target' | 'other';
 
 export interface PairMeans {
   /** The pairs the means are taken over: the closed pairs whose two positions have the same side. */
@@ -96,6 +101,9 @@ export function exitCategory(exitReason: string | null): ExitCategory {
   }
   if (exitReason === 'operator flatten') {
     return 'flatten';
+  }
+  if (exitReason === TAKE_PROFIT_REASON) {
+    return 'target';
   }
   return 'other';
 }
@@ -259,6 +267,7 @@ export function pairReport(input: {
       information: 0,
       liquidation: 0,
       flatten: 0,
+      target: 0,
       other: 0,
     },
     dynamic: {
@@ -268,6 +277,7 @@ export function pairReport(input: {
       information: 0,
       liquidation: 0,
       flatten: 0,
+      target: 0,
       other: 0,
     },
   };

@@ -77,11 +77,27 @@ export function stopPriceOf(side: PositionSide, fillPrice: number, stopPct: numb
   return roundPrice(side === 'long' ? fillPrice * (1 - stopPct) : fillPrice * (1 + stopPct), tickSize);
 }
 
+/**
+ * The take-profit of a position, the mirror of stopPriceOf: stopPct above the fill for a long, below it
+ * for a short, rounded to the tick. Null when the position has no stop distance (stopPct null).
+ */
+export function targetPriceOf(side: PositionSide, fillPrice: number, stopPct: number | null, tickSize: number): number | null {
+  if (stopPct === null) {
+    return null;
+  }
+  if (!(stopPct > 0 && stopPct < 1) || !(fillPrice > 0) || !(tickSize > 0)) {
+    throw new RangeError(`target of ${stopPct} on price ${fillPrice} with tick ${tickSize} is not valid`);
+  }
+  return roundPrice(side === 'long' ? fillPrice * (1 + stopPct) : fillPrice * (1 - stopPct), tickSize);
+}
+
 export interface ExecDeps {
   store: ExecStore;
   broker: PaperBroker;
   newId: () => string;
   engineVersion: number;
+  /** Engine version 9: the rule ids whose entries get a take-profit (exitPlan.targetPrice). Absent: none. */
+  targetRuleIds?: ReadonlySet<string>;
 }
 
 export type EntryResult =
@@ -416,6 +432,10 @@ export async function writeEntryFill(
 ): Promise<{ status: 'filled'; positionId: string; notional: number } | { status: 'conflict'; detail: string }> {
   const { book, intent, orderId, fill, margin, placedAt, now, caller, stopPct, tickSize, order } = args;
   const stopPrice = stopPriceOf(intent.side, fill.price, stopPct, tickSize);
+  const targetPrice =
+    deps.targetRuleIds?.has(intent.ruleId) && stopPct !== null
+      ? targetPriceOf(intent.side, fill.price, stopPct, tickSize)
+      : null;
 
   // 7. On the fill, positionId = deps.newId() and write, in THIS order:
   const positionId = deps.newId();
@@ -431,7 +451,10 @@ export async function writeEntryFill(
     entryT: fill.t,
     leverage: margin.leverage,
     liquidationPrice: liquidationPrice(intent.side, fill.price, margin),
-    exitPlan: { timeStopAt: intent.timeStopAt, stopPrice },
+    exitPlan:
+      targetPrice !== null
+        ? { timeStopAt: intent.timeStopAt, stopPrice, targetPrice }
+        : { timeStopAt: intent.timeStopAt, stopPrice },
     status: 'open',
     exitPrice: null,
     exitT: null,
@@ -535,6 +558,7 @@ export async function writeEntryFill(
       ...(order.kind === 'close' ? { liquidity: fill.liquidity } : {}),
       ...(order.kind === 'insert' && order.replacesOrderId !== null ? { replacesOrderId: order.replacesOrderId } : {}),
       ...(stopPrice !== null ? { stopPrice } : {}),
+      ...(targetPrice !== null ? { targetPrice } : {}),
     },
   });
 

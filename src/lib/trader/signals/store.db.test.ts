@@ -278,6 +278,15 @@ describe('trader signals store db integration', () => {
       ['pos-managed-2', 'limit', 'market'],
     ]);
 
+    // Engine version 9: a target price is written and read back, and a row without one reads without the key.
+    await insertSignal(signal({ positionId: 'pos-target-1', book: 'pc90p', managed: { stopPrice: 49000.5, targetPrice: 51000.25, entryKind: 'limit' } }));
+    expect((await getSignal('pos-target-1'))?.managed).toEqual({ stopPrice: 49000.5, targetPrice: 51000.25, entryKind: 'limit' });
+    expect('targetPrice' in ((await getSignal('pos-managed-1'))?.managed ?? {})).toBe(false);
+    await expect(
+      insertSignal(signal({ positionId: 'pos-target-bad', managed: { stopPrice: 1, targetPrice: -1, entryKind: 'limit' } }))
+    ).rejects.toThrow(RangeError);
+    expect(await TraderSignal.countDocuments({ positionId: 'pos-target-bad' })).toBe(0);
+
     // Refused: an unknown entry kind, a stop of 0, an exit kind outside the list.
     await expect(
       insertSignal(signal({ positionId: 'pos-bad-1', managed: { stopPrice: 1, entryKind: 'fast' as unknown as 'limit' } }))

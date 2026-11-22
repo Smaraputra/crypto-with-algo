@@ -13,6 +13,7 @@ const exitPlanSchema = new Schema<TraderExitPlan>(
   {
     timeStopAt: { type: Number, default: null },
     stopPrice: { type: Number, default: null },
+    targetPrice: { type: Number, default: undefined },
     trail: {
       type: new Schema(
         {

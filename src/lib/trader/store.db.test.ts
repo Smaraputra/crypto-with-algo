@@ -1921,4 +1921,61 @@ describe('trader store db integration', () => {
       expect(await mongoose.connection.db!.collection('traderpositions').countDocuments({})).toBe(countBefore);
     });
   });
+
+  describe('engine version 9: take-profit in position exit plan', () => {
+    const basePosition: TraderPositionRecord = {
+      positionId: 'pos-target-test',
+      book: 't80t',
+      engineVersion: 9,
+      ruleId: 't80t-trend-tail-trail-perp-4h',
+      symbol: 'ETHUSDT',
+      side: 'short',
+      qty: 1,
+      entryPrice: 3000,
+      entryT: 1000,
+      leverage: 1,
+      liquidationPrice: null,
+      exitPlan: { timeStopAt: 6000, stopPrice: 3050 },
+      status: 'open',
+      exitPrice: null,
+      exitT: null,
+      exitReason: null,
+      fees: 0.5,
+      funding: 0,
+      realisedPnl: null,
+    };
+
+    it('11. a position keeps its targetPrice through insert and read, and one without a target reads back with no targetPrice key', async () => {
+      await insertPosition({
+        ...basePosition,
+        positionId: 'pos-target-1',
+        exitPlan: { timeStopAt: 6000, stopPrice: 3050, targetPrice: 2950 },
+      });
+      expect((await getPosition('pos-target-1'))?.exitPlan).toEqual({ timeStopAt: 6000, stopPrice: 3050, targetPrice: 2950 });
+
+      await insertPosition({ ...basePosition, positionId: 'pos-target-none', symbol: 'BTCUSDT' });
+      const plain = await getPosition('pos-target-none');
+      expect(plain?.exitPlan).toEqual({ timeStopAt: 6000, stopPrice: 3050 });
+      expect(Object.keys(plain!.exitPlan)).toEqual(['timeStopAt', 'stopPrice']);
+    });
+
+    it('12. a bad targetPrice and an unknown extra key in the exit plan are refused', async () => {
+      await expect(
+        insertPosition({
+          ...basePosition,
+          positionId: 'pos-target-neg',
+          exitPlan: { timeStopAt: 6000, stopPrice: 3050, targetPrice: -1 },
+        })
+      ).rejects.toThrow(RangeError);
+      await expect(
+        insertPosition({
+          ...basePosition,
+          positionId: 'pos-target-extra',
+          exitPlan: { timeStopAt: 6000, stopPrice: 3050, targetPrice: 2950, extra: 1 } as never,
+        })
+      ).rejects.toThrow(TypeError);
+      expect(await getPosition('pos-target-neg')).toBeNull();
+      expect(await getPosition('pos-target-extra')).toBeNull();
+    });
+  });
 });
