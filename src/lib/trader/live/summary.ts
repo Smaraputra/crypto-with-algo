@@ -1,3 +1,4 @@
+import { liveTradeFigures } from './figures';
 import type { LiveTradeRecord } from './types';
 
 export interface LiveSummary {
@@ -21,6 +22,18 @@ export interface LiveSummary {
   byCause: Record<string, number>;
   /** True when a result was written without its funding. */
   anyFundingMissing: boolean;
+  /** Per book, over the same closed rows. meanNetPctOfMargin averages netPctOfMargin over the rows that have it, null when none. */
+  byBook: Record<string, LiveBookSummary>;
+}
+
+export interface LiveBookSummary {
+  closed: number;
+  withResult: number;
+  wins: number;
+  losses: number;
+  flat: number;
+  net: number;
+  meanNetPctOfMargin: number | null;
 }
 
 export function summariseLive(finished: readonly LiveTradeRecord[]): LiveSummary {
@@ -37,6 +50,7 @@ export function summariseLive(finished: readonly LiveTradeRecord[]): LiveSummary
   let recoveryNet = 0;
   const byCause: Record<string, number> = {};
   let anyFundingMissing = false;
+  const books: Record<string, LiveBookSummary & { pctSum: number; pctCount: number }> = {};
 
   for (const row of finished) {
     if (row.closeSeq === null || row.closeSeq === undefined) {
@@ -46,6 +60,19 @@ export function summariseLive(finished: readonly LiveTradeRecord[]): LiveSummary
 
     const cause = row.closeCause ?? 'unknown';
     byCause[cause] = (byCause[cause] ?? 0) + 1;
+
+    const book = (books[row.book] ??= {
+      closed: 0,
+      withResult: 0,
+      wins: 0,
+      losses: 0,
+      flat: 0,
+      net: 0,
+      meanNetPctOfMargin: null,
+      pctSum: 0,
+      pctCount: 0,
+    });
+    book.closed += 1;
 
     const hasRecovery = row.recovery !== null && row.recovery !== undefined;
     if (hasRecovery) {
@@ -58,13 +85,23 @@ export function summariseLive(finished: readonly LiveTradeRecord[]): LiveSummary
       commission += row.result.commission;
       funding += row.result.funding;
       net += row.result.net;
+      book.withResult += 1;
+      book.net += row.result.net;
+      const pct = liveTradeFigures(row).netPctOfMargin;
+      if (pct !== null) {
+        book.pctSum += pct;
+        book.pctCount += 1;
+      }
 
       if (row.result.net > 0) {
         wins += 1;
+        book.wins += 1;
       } else if (row.result.net < 0) {
         losses += 1;
+        book.losses += 1;
       } else {
         flat += 1;
+        book.flat += 1;
       }
 
       if (hasRecovery) {
@@ -75,6 +112,19 @@ export function summariseLive(finished: readonly LiveTradeRecord[]): LiveSummary
         anyFundingMissing = true;
       }
     }
+  }
+
+  const byBook: Record<string, LiveBookSummary> = {};
+  for (const [name, b] of Object.entries(books)) {
+    byBook[name] = {
+      closed: b.closed,
+      withResult: b.withResult,
+      wins: b.wins,
+      losses: b.losses,
+      flat: b.flat,
+      net: b.net,
+      meanNetPctOfMargin: b.pctCount > 0 ? b.pctSum / b.pctCount : null,
+    };
   }
 
   return {
@@ -91,5 +141,6 @@ export function summariseLive(finished: readonly LiveTradeRecord[]): LiveSummary
     recoveryNet,
     byCause,
     anyFundingMissing,
+    byBook,
   };
 }

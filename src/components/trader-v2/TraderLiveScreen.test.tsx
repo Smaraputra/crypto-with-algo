@@ -57,6 +57,7 @@ const mockData: LiveData = {
         recoveryNet: 0,
         byCause: { stop: 1 },
         anyFundingMissing: false,
+        byBook: {},
       },
       openOrders: [],
       active: [
@@ -208,6 +209,7 @@ const mockData: LiveData = {
         recoveryNet: 0,
         byCause: {},
         anyFundingMissing: false,
+        byBook: {},
       },
       openOrders: [],
       active: [],

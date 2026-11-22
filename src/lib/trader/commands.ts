@@ -20,7 +20,8 @@ import {
   listActiveLiveTrades,
   listFinishedLiveTrades,
 } from '@/lib/trader/live/trade-store';
-import { listOpenLiveOrders } from '@/lib/trader/live/order-store';
+import { listLiveOrdersOfTrade, listOpenLiveOrders } from '@/lib/trader/live/order-store';
+import { liveTradeFigures, type LiveTradeFigures } from '@/lib/trader/live/figures';
 import { LIVE_VENUES } from '@/lib/trader/live/types';
 import { summariseLive } from '@/lib/trader/live/summary';
 import { viewBook, type MarkQuote } from '@/lib/trader/engine-account';
@@ -687,13 +688,25 @@ export async function runTraderCommand(
             listFinishedLiveTrades(venue, 200),
             listOpenLiveOrders(venue),
           ]);
+          const shown = finished.slice(0, command.limit ?? 20);
+          const shownOrders = await Promise.all(shown.map((t) => listLiveOrdersOfTrade(venue, t.tradeId)));
+          const activeFigures: Record<string, LiveTradeFigures> = {};
+          for (const t of active) activeFigures[t.tradeId] = liveTradeFigures(t);
+          const finishedFigures: Record<string, LiveTradeFigures> = {};
+          shown.forEach((t, i) => {
+            finishedFigures[t.tradeId] = liveTradeFigures(t, shownOrders[i]);
+          });
           return {
             venue,
             state,
             active,
             summary: summariseLive(finished),
-            finished: finished.slice(0, command.limit ?? 20),
+            finished: shown,
             openOrders,
+            activeFigures,
+            finishedFigures,
+            /** The summary covers at most the last `cap` finished trades. */
+            summaryWindow: { finishedRead: finished.length, cap: 200 },
           };
         })
       );

@@ -179,6 +179,48 @@ describe('summariseLive', () => {
       recoveryNet: 0,
       byCause: {},
       anyFundingMissing: false,
+      byBook: {},
+    });
+  });
+
+  it('3. byBook splits the closed rows per book with the mean net percent of margin', () => {
+    const res = (net: number) => ({
+      pnl: net,
+      commission: 0,
+      funding: 0,
+      net,
+      fills: 2,
+      unmatchedFills: 0,
+      fundingMissing: false,
+      readAt: 2100,
+    });
+    const sized = { leverageConfirmed: 10, entry: { qty: 1, avgPrice: 100, t: 1000 } };
+    const rows: LiveTradeRecord[] = [
+      createMockTrade({ book: 'pc90d', closeSeq: 1, ...sized, result: res(2) }),
+      createMockTrade({ book: 'pc90d', closeSeq: 2, ...sized, result: res(-1) }),
+      createMockTrade({ book: 't80x', closeSeq: 3, result: null }),
+      createMockTrade({ book: 'pc90d', closeSeq: null, ...sized, result: res(50) }),
+    ];
+
+    const { byBook, closed } = summariseLive(rows);
+    expect(closed).toBe(3);
+    expect(Object.keys(byBook).sort()).toEqual(['pc90d', 't80x']);
+    // margin 100 * 1 / 10 = 10 USDT, so +2 is +20% and -1 is -10%.
+    expect(byBook.pc90d.closed).toBe(2);
+    expect(byBook.pc90d.withResult).toBe(2);
+    expect(byBook.pc90d.wins).toBe(1);
+    expect(byBook.pc90d.losses).toBe(1);
+    expect(byBook.pc90d.flat).toBe(0);
+    expect(byBook.pc90d.net).toBeCloseTo(1, 9);
+    expect(byBook.pc90d.meanNetPctOfMargin).toBeCloseTo(5, 9);
+    expect(byBook.t80x).toEqual({
+      closed: 1,
+      withResult: 0,
+      wins: 0,
+      losses: 0,
+      flat: 0,
+      net: 0,
+      meanNetPctOfMargin: null,
     });
   });
 });
