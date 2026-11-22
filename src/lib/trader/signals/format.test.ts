@@ -27,9 +27,14 @@ import {
   formatTouchMessage,
   formatDemoEntryMessage,
   formatCloseMessage,
+  formatFollowerCloseMessage,
+  formatFollowerEntryMessage,
+  formatFollowerSkipMessage,
   formatLegendMessage,
   formatTestMessage,
 } from './format';
+import { liveTradeFigures } from '@/lib/trader/live/figures';
+import { LIVE_END_REASONS, type LiveOrderRecord, type LiveTradeRecord } from '@/lib/trader/live/types';
 
 const sampleLevels: SignalLevels = {
   unitPct: 0.01,
@@ -659,8 +664,9 @@ describe('format', () => {
       "T80-EP and T80-X take a signal only after the reading was back inside its 60th or 40th percentile (or across 0).",
       "Levels: u is the coin's median 4h true range over the last 1000 bars. TP1 2u, TP2 4u, SL1 1u, SL2 2u. The stop of a dynamic rule is its SL2.",
       "Each rule holds at most one position per coin. Different rules can hold the same coin, also in opposite directions.",
-      "Entry Price is the paper fill. Only CONTROL is repeated on the demo venue.",
+      "Entry Price is the paper fill. Only CONTROL is repeated on the first demo account.",
       "Replies under a signal report the levels touched and the close, with the rule's running record.",
+      "Lines marked with a lightning bolt come from the follower's own demo account (PC90-DYN, MT90-DYN, STF-DYN, T80-X): leverage, margin, liquidation and result as a % of margin.",
     ].join('\n');
 
     const legend = recordOutput(formatLegendMessage());
@@ -1738,7 +1744,7 @@ describe('format', () => {
       "T80-DYN in detail: a post-only limit entry at the bar's close or the touch, whichever is the better price, then market when the limit is rejected or has not filled in 15 minutes. The real stop is 2u from the fill (at least 0.5%, at most 25%) and closes at market. It exits at a 4h close where the reading it ranks is back inside its exit percentile (T80-DYN the 60th for a Long and the 40th for a Short) or has crossed 0, within 24 hours, by a limit at the touch that goes to market after 15 minutes.",
       "Levels: u is the coin's median 4h true range over the last 1000 bars. TP1 2u, TP2 4u, SL1 1u, SL2 2u. The stop of a dynamic rule is its SL2.",
       'Each rule holds at most one position per coin. Different rules can hold the same coin, also in opposite directions.',
-      'Entry Price is the paper fill. Only CONTROL is repeated on the demo venue.',
+      'Entry Price is the paper fill. Only CONTROL is repeated on the first demo account.',
       "Replies under a signal report the levels touched and the close, with the rule's running record.",
     ]);
 
@@ -1757,7 +1763,7 @@ describe('format', () => {
     expect(three).not.toContain('demo venue');
     // Two mirrored rules are named with "are".
     const twoMirrored = recordOutput(formatLegendMessage([CONTROL, { ...P1A, mirrored: true }]));
-    expect(twoMirrored).toContain('Entry Price is the paper fill. Only CONTROL and P1-A are repeated on the demo venue.');
+    expect(twoMirrored).toContain('Entry Price is the paper fill. Only CONTROL and P1-A are repeated on the first demo account.');
 
     // The default is every rule that posts.
     expect(formatLegendMessage()).toBe(formatLegendMessage(SIGNAL_RULES));
@@ -2016,7 +2022,7 @@ describe('format', () => {
     // for the episode). It must stay below Telegram's limit: 3,909 characters at engine version 8.
     const all = formatLegendMessage();
     expect(all.length).toBeLessThan(4096);
-    expect(all.split('\n')).toHaveLength(19);
+    expect(all.split('\n')).toHaveLength(20);
   });
 
   // Shared fixtures of tests 55 to 60.
@@ -2386,10 +2392,250 @@ describe('format', () => {
     );
   });
 
-  it('28. Every output holds only the twelve allowed emoji (no variation selector), no em dash or en dash, is at most 4096 characters long, and the legend holds no emoji at all.', () => {
+  // Follower replies: fixtures of tests 61 to 64.
+  const followerTrade = (over: Partial<LiveTradeRecord> = {}): LiveTradeRecord => ({
+    venue: 'demo',
+    tradeId: 'pos-follow',
+    book: 'pc90d',
+    ruleId: 'pc90d-price4-tail-managed-perp-4h',
+    engineVersion: 8,
+    symbol: 'ETHUSDT',
+    side: 'short',
+    paper: { entryPrice: 1683.6, entryT: 1000, qty: 0.122, stopPrice: 1728.59, signalBarT: null, reason: null },
+    active: false,
+    phase: 'closed',
+    endReason: null,
+    plan: null,
+    recovery: null,
+    leverageConfirmed: 23,
+    leverageConfirmedAt: 1000,
+    entry: { qty: 0.122, avgPrice: 1683.60557, t: 1000 },
+    stop: { clientAlgoId: 'ls0-x', algoId: 1, triggerPrice: 1728.59, qty: 0.122, seq: 0, confirmedAt: 1000 },
+    venueLiqPrice: 1748.15,
+    closeCause: 'paper_exit',
+    closeStartedAt: 2000,
+    flatAt: 2100,
+    closeSeq: 1,
+    result: { pnl: 2.4, commission: 0.2, funding: 0.01, net: 2.21, fills: 3, unmatchedFills: 0, fundingMissing: false, readAt: 2200 },
+    createdAt: 1000,
+    updatedAt: 2200,
+    ...over,
+  });
+  const followerExit = (price: number): LiveOrderRecord => ({
+    venue: 'demo',
+    clientId: 'lx1-x',
+    tradeId: 'pos-follow',
+    kind: 'exit',
+    symbol: 'ETHUSDT',
+    side: 'buy',
+    qty: 0.122,
+    reduceOnly: true,
+    triggerPrice: null,
+    status: 'filled',
+    reason: null,
+    venueCode: null,
+    venueOrderId: 9,
+    triggeredOrderId: null,
+    venueStatus: 'FILLED',
+    executedQty: 0.122,
+    avgPrice: price,
+    venueBid: null,
+    venueAsk: null,
+    attempts: 1,
+    claimedBy: null,
+    claimedAt: null,
+    sentAt: 2000,
+    venueT: 2000,
+    createdAt: 2000,
+    updatedAt: 2000,
+  });
+  const followerSignal = { symbol: 'ETHUSDT', side: 'short' as const };
+
+  it('61. The follower entry reply, character for character: an ETH short of PC90-DYN at 23x. A planned (not filled) trade reads its sized margin and n/a for what is not known, never a 0.', () => {
+    const text = recordOutput(
+      formatFollowerEntryMessage({ signal: followerSignal, rule: PC90D, venue: 'demo', figures: liveTradeFigures(followerTrade()) })
+    );
+    expect(text).toBe(
+      'RULE: PC90-DYN\n' +
+        'ETH/USDT Short\n' +
+        '⚡ Demo 23x, margin 8.93 USDT (at entry), notional 205.40 USDT\n' +
+        'Entry 1683.61, stop 1728.59 = -61.5% of margin before costs\n' +
+        'Liquidation 1748.15'
+    );
+
+    const live = recordOutput(
+      formatFollowerEntryMessage({ signal: followerSignal, rule: PC90D, venue: 'live', figures: liveTradeFigures(followerTrade()) })
+    );
+    expect(live.split('\n')[2]).toBe('⚡ Live 23x, margin 8.93 USDT (at entry), notional 205.40 USDT');
+
+    const sized = recordOutput(
+      formatFollowerEntryMessage({
+        signal: followerSignal,
+        rule: PC90D,
+        venue: 'demo',
+        figures: liveTradeFigures(
+          followerTrade({
+            entry: null,
+            stop: null,
+            venueLiqPrice: null,
+            leverageConfirmed: null,
+            plan: {
+              touch: 1683,
+              stopPrice: 1728.59,
+              stopDistance: 45,
+              buffer: 1,
+              required: 10,
+              mmr: 0.05,
+              bracketMaxLeverage: 25,
+              bracketNotionalCap: 50000,
+              leverage: 22.5,
+              availableBalance: 100,
+              marginInUse: 0,
+              sizingBalance: 100,
+              baseMargin: 10,
+              recoveryNotional: 0,
+              margin: 9.1,
+              capped: false,
+              notional: 204.75,
+              qty: 0.121,
+            },
+          })
+        ),
+      })
+    );
+    expect(sized.split('\n').slice(2)).toEqual([
+      '⚡ Demo 22.5x, margin 9.10 USDT (sized), notional 204.75 USDT',
+      'Entry n/a, stop 1728.59',
+      'Liquidation n/a',
+    ]);
+
+    const empty = recordOutput(
+      formatFollowerEntryMessage({
+        signal: followerSignal,
+        rule: PC90D,
+        venue: 'demo',
+        figures: liveTradeFigures(followerTrade({ entry: null, stop: null, venueLiqPrice: null, leverageConfirmed: null, plan: null })),
+      })
+    );
+    expect(empty.split('\n').slice(2)).toEqual(['⚡ Demo n/ax, margin n/a, notional n/a USDT', 'Entry n/a, stop n/a', 'Liquidation n/a']);
+  });
+
+  it('62. The follower skip reply, character for character, and a plain-words line for every end reason (unknown ones print with spaces).', () => {
+    expect(recordOutput(formatFollowerSkipMessage({ signal: followerSignal, rule: PC90D, venue: 'demo', endReason: 'halted' }))).toBe(
+      'RULE: PC90-DYN\nETH/USDT Short\n⚡ Demo: not followed (follower halted)'
+    );
+    expect(recordOutput(formatFollowerSkipMessage({ signal: followerSignal, rule: PC90D, venue: 'live', endReason: 'below_min_notional' }))).toContain(
+      '⚡ Live: not followed (below the minimum order)'
+    );
+    expect(formatFollowerSkipMessage({ signal: followerSignal, rule: PC90D, venue: 'demo', endReason: 'no_balance' })).toContain('(no balance)');
+    expect(formatFollowerSkipMessage({ signal: followerSignal, rule: PC90D, venue: 'demo', endReason: 'over_bracket' })).toContain(
+      '(size above the leverage bracket)'
+    );
+    expect(formatFollowerSkipMessage({ signal: followerSignal, rule: PC90D, venue: 'demo', endReason: 'some_new_reason' })).toContain(
+      '(some new reason)'
+    );
+    for (const reason of LIVE_END_REASONS) {
+      const line = formatFollowerSkipMessage({ signal: followerSignal, rule: PC90D, venue: 'demo', endReason: reason }).split('\n')[2];
+      expect(line).toMatch(/^⚡ Demo: not followed \([a-z0-9 ]+\)$/);
+      expect(line).not.toContain('_');
+    }
+  });
+
+  it('63. The follower close reply, character for character: the venue stop fired first, the paper exit, a missing funding read, a missing result (net n/a, never 0) and a missing exit price.', () => {
+    const stopFirst = followerTrade({
+      closeCause: 'stop_fired',
+      result: { pnl: -6, commission: 1, funding: -0.05130651, net: -7.05130651, fills: 3, unmatchedFills: 0, fundingMissing: false, readAt: 2200 },
+    });
+    const first = recordOutput(
+      formatFollowerCloseMessage({
+        signal: followerSignal,
+        rule: PC90D,
+        venue: 'demo',
+        trade: stopFirst,
+        figures: liveTradeFigures(stopFirst, [{ ...followerExit(1728.6), kind: 'stop' }]),
+      })
+    );
+    expect(first).toBe(
+      'RULE: PC90-DYN\n' +
+        'ETH/USDT Short\n' +
+        '⚡ Demo closed: venue stop fired before the paper exit\n' +
+        'Exit 1728.60, net -7.05 USDT (-79.0% of margin)'
+    );
+
+    const paper = followerTrade();
+    expect(
+      recordOutput(
+        formatFollowerCloseMessage({
+          signal: followerSignal,
+          rule: PC90D,
+          venue: 'live',
+          trade: paper,
+          figures: liveTradeFigures(paper, [followerExit(1670)]),
+        })
+      )
+    ).toBe(
+      'RULE: PC90-DYN\n' +
+        'ETH/USDT Short\n' +
+        '⚡ Live closed: with the paper exit\n' +
+        'Exit 1670.00, net +2.21 USDT (+24.7% of margin)'
+    );
+
+    const noFunding = followerTrade({
+      result: { pnl: 2.4, commission: 0.2, funding: 0, net: 2.2, fills: 3, unmatchedFills: 0, fundingMissing: true, readAt: 2200 },
+    });
+    expect(
+      formatFollowerCloseMessage({ signal: followerSignal, rule: PC90D, venue: 'demo', trade: noFunding, figures: liveTradeFigures(noFunding, [followerExit(1670)]) }).split('\n')[3]
+    ).toBe('Exit 1670.00, net +2.20 USDT (+24.6% of margin) (funding missing)');
+
+    const noResult = followerTrade({ closeCause: 'stop_fired', result: null });
+    const unread = recordOutput(
+      formatFollowerCloseMessage({
+        signal: followerSignal,
+        rule: PC90D,
+        venue: 'demo',
+        trade: noResult,
+        figures: liveTradeFigures(noResult, [{ ...followerExit(1728.6), kind: 'stop' }]),
+      })
+    );
+    expect(unread).toBe(
+      'RULE: PC90-DYN\n' +
+        'ETH/USDT Short\n' +
+        '⚡ Demo closed: venue stop fired before the paper exit\n' +
+        'Exit 1728.60, net n/a'
+    );
+
+    expect(
+      formatFollowerCloseMessage({ signal: followerSignal, rule: PC90D, venue: 'demo', trade: noResult, figures: liveTradeFigures(noResult) }).split('\n')[3]
+    ).toBe('Exit n/a, net n/a');
+
+    const words = (cause: LiveTradeRecord['closeCause']): string => {
+      const trade = followerTrade({ closeCause: cause });
+      return formatFollowerCloseMessage({ signal: followerSignal, rule: PC90D, venue: 'demo', trade, figures: liveTradeFigures(trade) }).split('\n')[2];
+    };
+    expect(words('stop_through')).toBe('⚡ Demo closed: stop already through at placement');
+    expect(words('stop_refused')).toBe('⚡ Demo closed: stop refused');
+    expect(words('no_stop_timeout')).toBe('⚡ Demo closed: no stop in time');
+    expect(words('liq_inside_stop')).toBe('⚡ Demo closed: liquidation inside the stop');
+    expect(words('liquidated')).toBe('⚡ Demo closed: liquidated');
+    expect(words('flatten')).toBe('⚡ Demo closed: flatten');
+    expect(words(null)).toBe('⚡ Demo closed');
+  });
+
+  it('64. The legend holds no emoji and names the follower lines in words.', () => {
+    const legend = formatLegendMessage();
+    expect(legend).not.toMatch(/\p{Extended_Pictographic}/u);
+    expect(legend).toContain(
+      "Lines marked with a lightning bolt come from the follower's own demo account (PC90-DYN, MT90-DYN, STF-DYN, T80-X): leverage, margin, liquidation and result as a % of margin."
+    );
+    expect(legend).not.toContain('repeated on the demo venue');
+    // A legend of rules the follower does not follow has no such sentence.
+    expect(formatLegendMessage([CONTROL, P1A, T80D])).not.toContain('lightning bolt');
+  });
+
+  it('28. Every output holds only the thirteen allowed emoji (the twelve of before and the follower bolt) (no variation selector), no em dash or en dash, is at most 4096 characters long, and the legend holds no emoji at all.', () => {
     expect(outputsToAudit.length).toBeGreaterThan(10);
     const dashRegex = /[\u2014\u2013]/;
-    const allowed = new Set(['🔔', '⏳', '🟢', '🔴', '🛑', '🎯', '⏰', '🧪', '✅', '❌', '➖', '📊']);
+    const allowed = new Set(['🔔', '⏳', '🟢', '🔴', '🛑', '🎯', '⏰', '🧪', '✅', '❌', '➖', '📊', '⚡']);
     const variationSelector = '\uFE0F';
 
     for (const output of outputsToAudit) {

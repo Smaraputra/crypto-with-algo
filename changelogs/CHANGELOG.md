@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added: the leveraged follower's real leverage and margin on every surface
+- **Why:** owner 2026-11-22, "this would be very important, since we will usually trade with 30x leverage", and the margin and leverage "should be shown on the generated signal, calculation, result, web". Plan `~/.claude/plans/do-ask-claude-2-fable-mighty-jellyfish.md` (approved), reviewed by claude-2 Fable, Devin, Codex and agy before the build.
+- **Figures:** `src/lib/trader/live/figures.ts` derives per follower trade the leverage (confirmed, else planned), the initial margin (entry quantity times entry price over the confirmed leverage, else the sized margin, with its basis), the notional, the stop as a % of margin before costs, the venue's liquidation price, the quantity-weighted exit price of the trade's filled closing orders, the net in USDT and as a % of margin, and whether the venue stop fired before the paper exit (close cause `stop_fired`, which is only set after the paper-closed check). A missing input gives null, shown as "n/a", never 0. No follower or engine behaviour changes.
+- **CLI and HTTP:** `live` returns `activeFigures`, `finishedFigures` and `summaryWindow` per venue, `summary.byBook` splits the results per book, and `live --trade <id>` reads one trade on each venue. `pairs --venue demo|live` adds a `follower` block for the pair's followed book.
+- **Web:** `/trader/live` shows leverage, margin with its basis, liquidation, exit price, net and net % of margin per trade, a per-book table and the summary window; the position page has a Follower panel ("Not followed" when no row exists). Read-only, tokens only.
+- **Telegram:** two replies to each signal of a followed book, with the new icon ⚡ (13 allowed emoji, the owner's choice): `follower_entry` (venue, leverage, margin, notional, entry, stop as a % of margin before costs, liquidation) and `follower_close` (cause, exit, net and % of margin, "venue stop fired before the paper exit" when it did), or one "not followed" line for a skip the owner can act on. The signal's close is held at most 30 minutes for the follower's close reply. Legend `legend:v9`.
+- **Example (2026-11-22, pc90d ETH short on the demo venue):** 23x, margin 8.93 USDT at entry; the stop was 61.5% of margin before costs, the trade lost 7.05 USDT, 79.0% of margin, because the demo venue filled past the stop on a demo-only spike while the real market never reached it.
+- **Review:** Opus gate review `.superpowers/sdd/pilot-p1/reviews/2026-11-22-opus-follower-figures.md`.
+
 ### Changed: the site's addresses say what each page is (route map)
 - **Why:** the owner asked on 2026-11-21 to "properly setup the website internal url system and route". The map is section B of `~/.claude/plans/2026-11-21-trader-control-center-design.md` (approved), and the plan is `~/.claude/plans/2026-11-22-route-map-plan.md`.
 - **New addresses:**

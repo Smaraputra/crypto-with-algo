@@ -13,6 +13,10 @@ import { pairLabel } from './plan';
 import type { SignalRecord } from './record';
 import { PROTECTIVE_STOP_REASON, TIME_STOP_REASON, TRAILING_STOP_REASON } from '@/lib/trader/rules';
 import { DIRECTION_EXIT_PREFIX } from '@/lib/trader/rules-flip';
+import type { LiveTradeFigures } from '@/lib/trader/live/figures';
+import { LIVE_CLOSE_CAUSE_WORDS } from '@/lib/trader/live/figures';
+import { LIVE_BOOKS } from '@/lib/trader/live/types';
+import type { LiveCloseCause, LiveEndReason, LiveVenue } from '@/lib/trader/live/types';
 
 function pad2(n: number): string {
   return String(n).padStart(2, '0');
@@ -347,6 +351,132 @@ export function formatDemoEntryMessage(input: {
   ].join('\n');
 }
 
+/** The icon of every line that carries the leveraged follower's real figures. Never in the legend. */
+const FOLLOWER_ICON = '⚡';
+
+function venueWord(venue: LiveVenue): string {
+  return venue === 'live' ? 'Live' : 'Demo';
+}
+
+/** A figure with two decimals, or n/a. Never a 0 for a missing value. */
+function fixed2(value: number | null): string {
+  return value === null ? 'n/a' : value.toFixed(2);
+}
+
+/** A price of the signal's pair, or n/a. */
+function priceOrNa(symbol: string, price: number | null): string {
+  return price === null ? 'n/a' : formatSignalPrice(symbol, price);
+}
+
+/** A percent of margin with one decimal. A value that rounds to zero carries no sign. */
+function marginPct(value: number | null): string {
+  return value === null ? 'n/a' : `${signed(value, 1)}%`;
+}
+
+/** 23 is '23', 12.5 is '12.5'. */
+function leverageText(leverage: number | null): string {
+  return leverage === null ? 'n/a' : String(Number(leverage.toFixed(2)));
+}
+
+const FOLLOWER_END_WORDS: Record<LiveEndReason, string> = {
+  disabled: 'follower in a dry run',
+  stale: 'the entry was too old',
+  not_followed: 'the rule is not followed',
+  no_stop: 'no stop to size on',
+  closed_before_entry: 'the paper position closed first',
+  coin_held: 'coin already held',
+  over_coin_limit: 'coin limit reached',
+  over_daily_cap: 'daily entry cap reached',
+  venue_not_flat: 'venue not flat on the coin',
+  no_filter: 'no venue filter for the coin',
+  not_trading: 'coin not trading',
+  no_bracket: 'no leverage bracket',
+  no_quote: 'no quote',
+  bad_input: 'bad input',
+  through_stop: 'price already through the stop',
+  stop_too_wide: 'stop too wide',
+  no_balance: 'no balance',
+  over_bracket: 'size above the leverage bracket',
+  below_min_qty: 'below the minimum quantity',
+  below_min_notional: 'below the minimum order',
+  halted: 'follower halted',
+  leverage_refused: 'leverage refused',
+  entry_refused: 'entry refused',
+  entry_not_placed: 'entry not placed',
+  entry_no_fill: 'entry not filled',
+};
+
+/** The reply that reports the leveraged follower's real leverage, margin, stop and liquidation. Every number comes from the figures. */
+export function formatFollowerEntryMessage(input: {
+  signal: Pick<TraderSignalRecord, 'symbol' | 'side'>;
+  rule: Pick<SignalRule, 'tag'>;
+  venue: LiveVenue;
+  figures: LiveTradeFigures;
+}): string {
+  const { signal, rule, venue, figures } = input;
+  const direction = signal.side === 'long' ? 'Long' : 'Short';
+  const margin =
+    figures.margin === null
+      ? 'margin n/a'
+      : `margin ${fixed2(figures.margin)} USDT (${figures.marginBasis === 'entry' ? 'at entry' : 'sized'})`;
+  const stop =
+    figures.stopPrice === null
+      ? 'stop n/a'
+      : `stop ${formatSignalPrice(signal.symbol, figures.stopPrice)}${
+          figures.stopPctOfMargin === null ? '' : ` = ${marginPct(figures.stopPctOfMargin)} of margin before costs`
+        }`;
+  return [
+    ruleLine(rule),
+    `${pairLabel(signal.symbol)} ${direction}`,
+    `${FOLLOWER_ICON} ${venueWord(venue)} ${leverageText(figures.leverage)}x, ${margin}, notional ${fixed2(figures.notional)} USDT`,
+    `Entry ${priceOrNa(signal.symbol, figures.entryPrice)}, ${stop}`,
+    `Liquidation ${priceOrNa(signal.symbol, figures.liquidationPrice)}`,
+  ].join('\n');
+}
+
+/** The reply that says the follower did not take the trade, and why in plain words. */
+export function formatFollowerSkipMessage(input: {
+  signal: Pick<TraderSignalRecord, 'symbol' | 'side'>;
+  rule: Pick<SignalRule, 'tag'>;
+  venue: LiveVenue;
+  endReason: string;
+}): string {
+  const { signal, rule, venue, endReason } = input;
+  const direction = signal.side === 'long' ? 'Long' : 'Short';
+  const words =
+    (FOLLOWER_END_WORDS as Record<string, string | undefined>)[endReason] ?? endReason.replace(/_/g, ' ');
+  return [
+    ruleLine(rule),
+    `${pairLabel(signal.symbol)} ${direction}`,
+    `${FOLLOWER_ICON} ${venueWord(venue)}: not followed (${words})`,
+  ].join('\n');
+}
+
+/** The reply that reports how the follower's trade closed and what it made, as a result and as a % of margin. */
+export function formatFollowerCloseMessage(input: {
+  signal: Pick<TraderSignalRecord, 'symbol' | 'side'>;
+  rule: Pick<SignalRule, 'tag'>;
+  venue: LiveVenue;
+  trade: { closeCause: LiveCloseCause | null };
+  figures: LiveTradeFigures;
+}): string {
+  const { signal, rule, venue, trade, figures } = input;
+  const direction = signal.side === 'long' ? 'Long' : 'Short';
+  const cause = trade.closeCause === null ? '' : `: ${LIVE_CLOSE_CAUSE_WORDS[trade.closeCause] ?? trade.closeCause.replace(/_/g, ' ')}`;
+  let result = 'net n/a';
+  if (figures.netUsdt !== null) {
+    result = `net ${formatSignedUsdt(figures.netUsdt)} (${
+      figures.netPctOfMargin === null ? 'margin n/a' : `${marginPct(figures.netPctOfMargin)} of margin`
+    })${figures.fundingMissing ? ' (funding missing)' : ''}`;
+  }
+  return [
+    ruleLine(rule),
+    `${pairLabel(signal.symbol)} ${direction}`,
+    `${FOLLOWER_ICON} ${venueWord(venue)} closed${cause}`,
+    `Exit ${priceOrNa(signal.symbol, figures.exitPrice)}, ${result}`,
+  ].join('\n');
+}
+
 const FELL_BACK_PATTERN = /^reading fell back: (-?\d+(?:\.\d+)?) ([<>]) (-?\d+(?:st|nd|rd|th)) pct (-?\d+(?:\.\d+)?)$/;
 const CROSSED_ZERO_PATTERN = /^reading crossed zero: (-?\d+(?:\.\d+)?)$/;
 const DIRECTION_TURNED_PATTERN = new RegExp(`^${DIRECTION_EXIT_PREFIX}: (\\S+) (up|down)$`);
@@ -529,9 +659,16 @@ export function formatLegendMessage(rules: readonly SignalRule[] = SIGNAL_RULES)
   lines.push(
     mirrored.length === 0
       ? 'Entry Price is the paper fill.'
-      : `Entry Price is the paper fill. Only ${listOf(mirrored)} ${mirrored.length === 1 ? 'is' : 'are'} repeated on the demo venue.`
+      : `Entry Price is the paper fill. Only ${listOf(mirrored)} ${mirrored.length === 1 ? 'is' : 'are'} repeated on the first demo account.`
   );
   lines.push("Replies under a signal report the levels touched and the close, with the rule's running record.");
+  // The follower's lines exist only for the rules it follows, so a legend without such a rule has no sentence about them.
+  const followed = rules.filter((r) => LIVE_BOOKS.includes(r.book)).map((r) => r.tag);
+  if (followed.length > 0) {
+    lines.push(
+      `Lines marked with a lightning bolt come from the follower's own demo account (${followed.join(', ')}): leverage, margin, liquidation and result as a % of margin.`
+    );
+  }
   return lines.join('\n');
 }
 

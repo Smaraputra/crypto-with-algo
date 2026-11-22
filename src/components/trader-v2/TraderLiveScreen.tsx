@@ -4,6 +4,7 @@ import React from 'react';
 import { PageHeader, Panel, StateNotice } from '@/components/kit';
 import { Button } from '@/components/ui/button';
 import { useTraderView } from '@/hooks/useTraderView';
+import type { LiveTradeFigures } from '@/lib/trader/live/figures';
 import type { LiveData } from '@/lib/trader/web/views';
 import { cn } from '@/lib/utils';
 import { directionClass, formatDuration, formatPct, formatPrice, formatUsdt, formatUtcDateTime } from './format';
@@ -32,6 +33,37 @@ function formatLeverage(
   if (!plan) return 'n/a';
   const confStr = confirmed !== null ? `${confirmed}x confirmed` : 'n/a confirmed';
   return `${plan.leverage}x planned, ${confStr}`;
+}
+
+/** A result figure: n/a in muted text when missing, signed and coloured by direction otherwise (USDT or a percentage). */
+function NetFigure({ value, usdt = false }: { value: number | null; usdt?: boolean }) {
+  if (value === null || !Number.isFinite(value)) return NA;
+  return (
+    <span className={cn('font-sans tabular-nums font-medium', directionClass(value))}>
+      {usdt ? formatUsdt(value, { signed: true }) : formatPct(value, { signed: true })}
+    </span>
+  );
+}
+
+/** The muted notes under a finished trade's close cause. */
+function FinishedNotes({ figures, muted }: { figures: LiveTradeFigures | null; muted: boolean }) {
+  if (muted || !figures) return null;
+  return (
+    <>
+      {figures.venueStopFirst && <span className="block text-[12px] text-muted-foreground">venue stop first</span>}
+      {figures.fundingMissing && <span className="block text-[12px] text-muted-foreground">funding missing</span>}
+    </>
+  );
+}
+
+const NA = <span className="text-muted-foreground">n/a</span>;
+
+function marginBasisNote(basis: 'entry' | 'sized' | null | undefined): string | null {
+  return basis === 'entry' ? 'at entry' : basis === 'sized' ? 'sized' : null;
+}
+
+function leverageText(leverage: number | null | undefined): string | null {
+  return typeof leverage === 'number' && Number.isFinite(leverage) ? `${leverage}x` : null;
 }
 
 export function TraderLiveScreen({ initialData }: TraderLiveScreenProps) {
@@ -90,7 +122,7 @@ export function TraderLiveScreen({ initialData }: TraderLiveScreenProps) {
           );
         }
 
-        const { state, counts, active, finished, summary, openOrders } = v;
+        const { state, counts, active, finished, summary, summaryWindow, openOrders } = v;
 
         return (
           <Panel key={v.venue} title={title} level={2}>
@@ -179,14 +211,23 @@ export function TraderLiveScreen({ initialData }: TraderLiveScreenProps) {
                             <th scope="col" className="py-3.5 px-4">Leverage</th>
                             <th scope="col" className="py-3.5 px-4 text-right">Stop / Liq / Buffer</th>
                             <th scope="col" className="py-3.5 px-4 text-right">Entry</th>
-                            <th scope="col" className="py-3.5 px-4 text-right">Margin at entry</th>
+                            <th scope="col" className="py-3.5 px-4 text-right">Margin</th>
+                            <th
+                              scope="col"
+                              className="py-3.5 px-4 text-right"
+                              title="The loss at the stop as a percentage of margin, before costs"
+                            >
+                              Stop % of margin
+                              <span className="block text-[12px] font-normal">before costs</span>
+                            </th>
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-line text-[14px]">
-                          {active.map(({ trade }) => {
+                          {active.map(({ trade, figures }) => {
                             const bufferPct = trade.plan?.buffer !== undefined
                               ? formatPct(trade.plan.buffer * 100)
                               : 'n/a';
+                            const basisNote = marginBasisNote(figures?.marginBasis);
 
                             return (
                               <tr key={trade.tradeId}>
@@ -204,7 +245,11 @@ export function TraderLiveScreen({ initialData }: TraderLiveScreenProps) {
                                   {formatPrice(trade.entry?.avgPrice ?? null)}
                                 </td>
                                 <td className="py-3.5 px-4 text-right font-sans tabular-nums text-foreground">
-                                  {formatUsdt(trade.plan?.margin ?? null)} at entry
+                                  {figures?.margin != null ? formatUsdt(figures.margin) : NA}
+                                  {basisNote && <span className="block text-[12px] text-muted-foreground">{basisNote}</span>}
+                                </td>
+                                <td className="py-3.5 px-4 text-right font-sans tabular-nums text-foreground">
+                                  {figures?.stopPctOfMargin != null ? formatPct(figures.stopPctOfMargin) : NA}
                                 </td>
                               </tr>
                             );
@@ -214,10 +259,11 @@ export function TraderLiveScreen({ initialData }: TraderLiveScreenProps) {
                     </div>
 
                     <div className="md:hidden space-y-3">
-                      {active.map(({ trade }) => {
+                      {active.map(({ trade, figures }) => {
                         const bufferPct = trade.plan?.buffer !== undefined
                           ? formatPct(trade.plan.buffer * 100)
                           : 'n/a';
+                        const basisNote = marginBasisNote(figures?.marginBasis);
 
                         return (
                           <div
@@ -254,7 +300,14 @@ export function TraderLiveScreen({ initialData }: TraderLiveScreenProps) {
                               <div>
                                 <dt className="text-muted-foreground text-[12px]">Margin</dt>
                                 <dd className="font-sans tabular-nums text-foreground">
-                                  {formatUsdt(trade.plan?.margin ?? null)} at entry
+                                  {figures?.margin != null ? formatUsdt(figures.margin) : NA}
+                                  {basisNote && <span className="ml-1 text-[12px] text-muted-foreground">{basisNote}</span>}
+                                </dd>
+                              </div>
+                              <div>
+                                <dt className="text-muted-foreground text-[12px]">Stop % of margin (before costs)</dt>
+                                <dd className="font-sans tabular-nums text-foreground">
+                                  {figures?.stopPctOfMargin != null ? formatPct(figures.stopPctOfMargin) : NA}
                                 </dd>
                               </div>
                               <div className="col-span-2">
@@ -289,11 +342,16 @@ export function TraderLiveScreen({ initialData }: TraderLiveScreenProps) {
                             <th scope="col" className="py-3.5 px-4">Rule</th>
                             <th scope="col" className="py-3.5 px-4">Side</th>
                             <th scope="col" className="py-3.5 px-4">Kind / Status</th>
-                            <th scope="col" className="py-3.5 px-4 text-right">Result</th>
+                            <th scope="col" className="py-3.5 px-4 text-right">Leverage</th>
+                            <th scope="col" className="py-3.5 px-4 text-right">Margin</th>
+                            <th scope="col" className="py-3.5 px-4 text-right">Liq</th>
+                            <th scope="col" className="py-3.5 px-4 text-right">Exit price</th>
+                            <th scope="col" className="py-3.5 px-4 text-right">Net</th>
+                            <th scope="col" className="py-3.5 px-4 text-right">Net % of margin</th>
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-line text-[14px]">
-                          {finished.map(({ trade, kind }) => {
+                          {finished.map(({ trade, kind, figures }) => {
                             const isMutedKind = kind === 'would-have-sent' || kind === 'skipped';
                             let kindLabel = '';
                             if (kind === 'would-have-sent') {
@@ -316,21 +374,34 @@ export function TraderLiveScreen({ initialData }: TraderLiveScreenProps) {
                                 <td className="py-3.5 px-4 font-medium">{coinOf(trade.symbol)}</td>
                                 <td className="py-3.5 px-4 font-medium">{bookTag(trade.book)}</td>
                                 <td className="py-3.5 px-4">{trade.side}</td>
-                                <td className="py-3.5 px-4">{kindLabel}</td>
-                                <td className="py-3.5 px-4 text-right">
-                                  {isMutedKind ? null : trade.result !== null ? (
-                                    <span
-                                      className={cn(
-                                        'font-sans tabular-nums font-medium',
-                                        directionClass(trade.result.net)
-                                      )}
-                                    >
-                                      {formatUsdt(trade.result.net, { signed: true })}
-                                    </span>
-                                  ) : (
-                                    <span className="text-muted-foreground">n/a</span>
-                                  )}
+                                <td className="py-3.5 px-4">
+                                  {kindLabel}
+                                  <FinishedNotes figures={figures} muted={isMutedKind} />
                                 </td>
+                                {isMutedKind ? (
+                                  <td colSpan={6} />
+                                ) : (
+                                  <>
+                                    <td className="py-3.5 px-4 text-right font-sans tabular-nums">
+                                      {leverageText(figures?.leverage) ?? NA}
+                                    </td>
+                                    <td className="py-3.5 px-4 text-right font-sans tabular-nums">
+                                      {figures?.margin != null ? formatUsdt(figures.margin) : NA}
+                                    </td>
+                                    <td className="py-3.5 px-4 text-right font-sans tabular-nums">
+                                      {figures?.liquidationPrice != null ? formatPrice(figures.liquidationPrice) : NA}
+                                    </td>
+                                    <td className="py-3.5 px-4 text-right font-sans tabular-nums">
+                                      {figures?.exitPrice != null ? formatPrice(figures.exitPrice) : NA}
+                                    </td>
+                                    <td className="py-3.5 px-4 text-right">
+                                      <NetFigure value={trade.result?.net ?? null} usdt />
+                                    </td>
+                                    <td className="py-3.5 px-4 text-right">
+                                      <NetFigure value={figures?.netPctOfMargin ?? null} />
+                                    </td>
+                                  </>
+                                )}
                               </tr>
                             );
                           })}
@@ -339,7 +410,7 @@ export function TraderLiveScreen({ initialData }: TraderLiveScreenProps) {
                     </div>
 
                     <div className="md:hidden space-y-3">
-                      {finished.map(({ trade, kind }) => {
+                      {finished.map(({ trade, kind, figures }) => {
                         const isMutedKind = kind === 'would-have-sent' || kind === 'skipped';
                         let kindLabel = '';
                         if (kind === 'would-have-sent') {
@@ -378,26 +449,48 @@ export function TraderLiveScreen({ initialData }: TraderLiveScreenProps) {
                               </div>
                               <div>
                                 <dt className="text-muted-foreground text-[12px]">Status</dt>
-                                <dd>{kindLabel}</dd>
+                                <dd>
+                                  {kindLabel}
+                                  <FinishedNotes figures={figures} muted={isMutedKind} />
+                                </dd>
                               </div>
                               {!isMutedKind && (
-                                <div>
-                                  <dt className="text-muted-foreground text-[12px]">Result</dt>
-                                  <dd>
-                                    {trade.result !== null ? (
-                                      <span
-                                        className={cn(
-                                          'font-sans tabular-nums font-medium',
-                                          directionClass(trade.result.net)
-                                        )}
-                                      >
-                                        {formatUsdt(trade.result.net, { signed: true })}
-                                      </span>
-                                    ) : (
-                                      <span className="text-muted-foreground">n/a</span>
-                                    )}
-                                  </dd>
-                                </div>
+                                <>
+                                  <div>
+                                    <dt className="text-muted-foreground text-[12px]">Leverage</dt>
+                                    <dd className="font-sans tabular-nums">{leverageText(figures?.leverage) ?? NA}</dd>
+                                  </div>
+                                  <div>
+                                    <dt className="text-muted-foreground text-[12px]">Margin</dt>
+                                    <dd className="font-sans tabular-nums">
+                                      {figures?.margin != null ? formatUsdt(figures.margin) : NA}
+                                    </dd>
+                                  </div>
+                                  <div>
+                                    <dt className="text-muted-foreground text-[12px]">Liq</dt>
+                                    <dd className="font-sans tabular-nums">
+                                      {figures?.liquidationPrice != null ? formatPrice(figures.liquidationPrice) : NA}
+                                    </dd>
+                                  </div>
+                                  <div>
+                                    <dt className="text-muted-foreground text-[12px]">Exit price</dt>
+                                    <dd className="font-sans tabular-nums">
+                                      {figures?.exitPrice != null ? formatPrice(figures.exitPrice) : NA}
+                                    </dd>
+                                  </div>
+                                  <div>
+                                    <dt className="text-muted-foreground text-[12px]">Net</dt>
+                                    <dd>
+                                      <NetFigure value={trade.result?.net ?? null} usdt />
+                                    </dd>
+                                  </div>
+                                  <div>
+                                    <dt className="text-muted-foreground text-[12px]">Net % of margin</dt>
+                                    <dd>
+                                      <NetFigure value={figures?.netPctOfMargin ?? null} />
+                                    </dd>
+                                  </div>
+                                </>
                               )}
                             </dl>
                           </div>
@@ -458,6 +551,44 @@ export function TraderLiveScreen({ initialData }: TraderLiveScreenProps) {
                         {formatUsdt(summary.funding, { signed: true })}
                       </span>
                     </div>
+                  </div>
+                )}
+                {summaryWindow && (
+                  <p className="text-[13px] text-muted-foreground">
+                    Summary over the last {summaryWindow.finishedRead} finished trades (at most {summaryWindow.cap}).
+                  </p>
+                )}
+                {Object.keys(summary.byBook ?? {}).length > 0 && (
+                  <div className="overflow-x-auto rounded-[14px] border border-line bg-card">
+                    <table className="w-full text-left border-collapse">
+                      <caption className="sr-only">Summary by book</caption>
+                      <thead>
+                        <tr className="border-b border-line text-[13px] font-semibold text-muted-foreground">
+                          <th scope="col" className="py-3.5 px-4">Book</th>
+                          <th scope="col" className="py-3.5 px-4 text-right">Closed</th>
+                          <th scope="col" className="py-3.5 px-4 text-right">Wins</th>
+                          <th scope="col" className="py-3.5 px-4 text-right">Losses</th>
+                          <th scope="col" className="py-3.5 px-4 text-right">Net</th>
+                          <th scope="col" className="py-3.5 px-4 text-right">Mean net % of margin</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-line text-[14px]">
+                        {Object.entries(summary.byBook).map(([book, b]) => (
+                          <tr key={book} data-testid={`book-row-${book}`}>
+                            <td className="py-3.5 px-4 font-medium text-foreground">{bookTag(book)}</td>
+                            <td className="py-3.5 px-4 text-right font-sans tabular-nums">{b.closed}</td>
+                            <td className="py-3.5 px-4 text-right font-sans tabular-nums">{b.wins}</td>
+                            <td className="py-3.5 px-4 text-right font-sans tabular-nums">{b.losses}</td>
+                            <td className="py-3.5 px-4 text-right">
+                              <NetFigure value={b.net} usdt />
+                            </td>
+                            <td className="py-3.5 px-4 text-right">
+                              <NetFigure value={b.meanNetPctOfMargin} />
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
                   </div>
                 )}
               </div>

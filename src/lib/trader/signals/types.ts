@@ -420,7 +420,7 @@ export interface TraderSignalRecord {
   updatedAt: number;
 }
 
-export const SIGNAL_POST_KINDS = ['signal', 'demo_entry', 'touch', 'close', 'legend', 'test'] as const;
+export const SIGNAL_POST_KINDS = ['signal', 'demo_entry', 'follower_entry', 'follower_close', 'touch', 'close', 'legend', 'test'] as const;
 export type SignalPostKind = (typeof SIGNAL_POST_KINDS)[number];
 
 /**
@@ -436,7 +436,7 @@ export const SIGNAL_POST_FINAL_STATUSES: readonly SignalPostStatus[] = ['sent', 
 
 /** The outbox: one row per message. Unique by postKey, and the row is the claim to send. */
 export interface TraderSignalPostRecord {
-  /** '<positionId>:signal', '<positionId>:demo_entry', '<positionId>:touch:<n>', '<positionId>:close', 'legend:v6', 'test:<ms>'. */
+  /** '<positionId>:signal', '<positionId>:demo_entry', '<positionId>:follower_entry:<venue>', '<positionId>:follower_close:<venue>', '<positionId>:touch:<n>', '<positionId>:close', 'legend:v9', 'test:<ms>'. */
   postKey: string;
   positionId: string | null;
   kind: SignalPostKind;
@@ -512,6 +512,12 @@ export interface SignalConfig {
   levelsRetryForMs: number;
   /** The demo venue's entry fill is looked for this long after the signal. */
   demoFillWaitMs: number;
+  /** The leveraged follower's entry is looked for this long after the signal was first seen. */
+  followerEntryWaitMs: number;
+  /** The follower's result is waited for this long after its flat time before its close reply says "n/a". */
+  followerResultWaitMs: number;
+  /** The signal's own close post waits at most this long after the paper exit for the follower's close reply. */
+  followerCloseHoldMs: number;
   /** How often the 1m bars of an open signal are read. */
   trackEveryMs: number;
   /** Least time between two sends to the channel. */
@@ -533,6 +539,9 @@ export const SIGNAL_CONFIG_DEFAULTS: SignalConfig = {
   levelBars: 1001,
   levelsRetryForMs: 3 * 60_000,
   demoFillWaitMs: 5 * 60_000,
+  followerEntryWaitMs: 600_000,
+  followerResultWaitMs: 720_000,
+  followerCloseHoldMs: 1_800_000,
   trackEveryMs: 60_000,
   sendGapMs: 1_100,
   unknownRetryMs: 30_000,

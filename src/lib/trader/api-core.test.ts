@@ -126,6 +126,18 @@ describe('api-core', () => {
       venue: 'demo',
       limit: 5,
     });
+    expect(parseApiCommand('live', 'GET', new URLSearchParams('venue=demo&trade=abc-123'), fixedNow)).toEqual({
+      name: 'live',
+      venue: 'demo',
+      tradeId: 'abc-123',
+    });
+    expect(() => parseApiCommand('live', 'GET', new URLSearchParams('trade=bad%20id'), fixedNow)).toThrow(ApiCommandError);
+    expect(parseApiCommand('pairs', 'GET', new URLSearchParams('signal=t80x&venue=live'), fixedNow)).toEqual({
+      name: 'pairs',
+      signal: 't80x',
+      venue: 'live',
+    });
+    expect(() => parseApiCommand('pairs', 'GET', new URLSearchParams('signal=t80x&venue=paper'), fixedNow)).toThrow(ApiCommandError);
     expect(parseApiCommand('live-halt', 'POST', new URLSearchParams(''), fixedNow)).toEqual({
       name: 'live-halt',
     });

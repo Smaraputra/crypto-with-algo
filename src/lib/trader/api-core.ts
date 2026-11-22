@@ -99,12 +99,12 @@ const ALLOWED_PARAMS: Record<string, ReadonlySet<string>> = {
   demo: new Set(['from', 'to', 'limit']),
   'demo-halt': new Set([]),
   'demo-flatten': new Set([]),
-  live: new Set(['venue', 'limit']),
+  live: new Set(['venue', 'limit', 'trade']),
   'live-halt': new Set(['venue']),
   'live-flatten': new Set(['venue']),
   signals: new Set(['limit']),
   'signals-mute': new Set([]),
-  pairs: new Set(['signal', 'from', 'to']),
+  pairs: new Set(['signal', 'from', 'to', 'venue']),
 };
 
 const REQUIRED_PARAMS: Record<string, readonly string[]> = {
@@ -156,6 +156,10 @@ const limitSchema = z
     },
     { message: 'must be a whole number from 1 to 1000' }
   );
+
+const tradeIdSchema = z
+  .string()
+  .regex(/^[A-Za-z0-9-]{1,64}$/, { message: 'must match /^[A-Za-z0-9-]{1,64}$/' });
 
 const venueSchema = z
   .string()
@@ -236,6 +240,7 @@ export function parseApiCommand(
   let parsedToMs: number | undefined;
   let parsedSignal: PairSignal | undefined;
   let parsedVenue: LiveVenue | undefined;
+  let parsedTradeId: string | undefined;
 
   if (query.has('venue') && !repeatedKeys.has('venue')) {
     const raw = query.get('venue')!;
@@ -244,6 +249,16 @@ export function parseApiCommand(
       issues.push({ param: 'venue', message: res.error.issues[0]?.message ?? 'invalid' });
     } else {
       parsedVenue = raw as LiveVenue;
+    }
+  }
+
+  if (query.has('trade') && !repeatedKeys.has('trade')) {
+    const raw = query.get('trade')!;
+    const res = tradeIdSchema.safeParse(raw);
+    if (!res.success) {
+      issues.push({ param: 'trade', message: res.error.issues[0]?.message ?? 'invalid' });
+    } else {
+      parsedTradeId = raw;
     }
   }
 
@@ -440,6 +455,7 @@ export function parseApiCommand(
         name: 'live',
         ...(parsedVenue && { venue: parsedVenue }),
         ...(parsedLimit !== undefined && { limit: parsedLimit }),
+        ...(parsedTradeId !== undefined && { tradeId: parsedTradeId }),
       };
     case 'live-halt':
       return {
@@ -462,6 +478,7 @@ export function parseApiCommand(
         signal: parsedSignal!,
         ...(parsedFromMs !== undefined && { fromMs: parsedFromMs }),
         ...(parsedToMs !== undefined && { toMs: parsedToMs }),
+        ...(parsedVenue && { venue: parsedVenue }),
       };
     case 'pause':
     case 'resume':

@@ -17,10 +17,12 @@ import {
   unhaltLive,
 } from '@/lib/trader/live/state-store';
 import {
+  getLiveTrade,
   listActiveLiveTrades,
   listFinishedLiveTrades,
 } from '@/lib/trader/live/trade-store';
-import { listOpenLiveOrders } from '@/lib/trader/live/order-store';
+import { listLiveOrdersOfTrade, listOpenLiveOrders } from '@/lib/trader/live/order-store';
+import { liveTradeFigures, type LiveTradeFigures } from '@/lib/trader/live/figures';
 import { LIVE_VENUES } from '@/lib/trader/live/types';
 import { summariseLive } from '@/lib/trader/live/summary';
 import { viewBook, type MarkQuote } from '@/lib/trader/engine-account';
@@ -43,7 +45,7 @@ import {
 import { summariseSignals } from '@/lib/trader/signals/record';
 import { SIGNAL_RULES } from '@/lib/trader/signals/types';
 import { trendOfComponents } from '@/lib/trader/trend-readings';
-import { PAIR_EXIT_GRACE_MS, PAIR_SIGNALS, pairReport } from '@/lib/trader/pairs';
+import { PAIR_EXIT_GRACE_MS, PAIR_SIGNALS, pairFollower, pairReport } from '@/lib/trader/pairs';
 
 import {
   appendAudit,
@@ -60,6 +62,11 @@ import {
   sumRealised,
 } from '@/lib/trader/store';
 import { ENGINE_CHANGES, ENGINE_VERSION } from '@/lib/trader/version';
+
+/** The follower summary and the pair report's follower block read at most this many finished trades per venue. */
+const LIVE_SUMMARY_CAP = 200;
+/** A trade id is the paper position id, a UUID; the store refuses anything else. */
+const LIVE_TRADE_ID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 /** 'web' is the admin pages' read path: read commands only, never a control, and no audit row. */
 export type TraderCallVia = 'cli' | 'api' | 'web';
@@ -391,11 +398,24 @@ export async function runTraderCommand(
         toMs,
         exitGraceMs: PAIR_EXIT_GRACE_MS,
       });
+      // With a venue the report gains the follower's own result on the dynamic book. Without one it is unchanged.
+      // The store lists the venue's newest finished trades of every book (it has no book filter), so the block says what it covered.
+      const followerPart = command.venue
+        ? pairFollower({
+            venue: command.venue,
+            dynamicBook: twins.dynamicBook,
+            finished: await listFinishedLiveTrades(command.venue, LIVE_SUMMARY_CAP),
+            cap: LIVE_SUMMARY_CAP,
+            fromMs: command.fromMs,
+            toMs: command.toMs,
+          })
+        : {};
       result = {
         signal: command.signal,
         fromMs,
         toMs,
         ...pairReport({ staticBook: twins.staticBook, dynamicBook: twins.dynamicBook, ...rows }),
+        ...followerPart,
       };
       break;
     }
@@ -679,21 +699,48 @@ export async function runTraderCommand(
     // The three live controls send NO index command, on purpose, like the demo controls.
     case 'live': {
       const venuesToQuery = command.venue ? [command.venue] : LIVE_VENUES;
+      if (command.tradeId !== undefined) {
+        // One trade by its id (the paper position id), per venue: its row, its figures with the exit price read from
+        // its orders. A malformed id has no row.
+        const tradeId = command.tradeId;
+        const venues = await Promise.all(
+          venuesToQuery.map(async (venue) => {
+            const trade = LIVE_TRADE_ID_REGEX.test(tradeId) ? await getLiveTrade(venue, tradeId) : null;
+            const orders = trade ? await listLiveOrdersOfTrade(venue, tradeId) : [];
+            return { venue, trade, figures: trade ? liveTradeFigures(trade, orders) : null };
+          })
+        );
+        result = { tradeId, venues };
+        break;
+      }
       const venues = await Promise.all(
         venuesToQuery.map(async (venue) => {
           const [state, active, finished, openOrders] = await Promise.all([
             getLiveState(venue),
             listActiveLiveTrades(venue),
-            listFinishedLiveTrades(venue, 200),
+            listFinishedLiveTrades(venue, LIVE_SUMMARY_CAP),
             listOpenLiveOrders(venue),
           ]);
+          const shown = finished.slice(0, command.limit ?? 20);
+          // One indexed order read per shown finished trade: at most `limit` (the web asks for 100) per call.
+          const shownOrders = await Promise.all(shown.map((t) => listLiveOrdersOfTrade(venue, t.tradeId)));
+          const activeFigures: Record<string, LiveTradeFigures> = {};
+          for (const t of active) activeFigures[t.tradeId] = liveTradeFigures(t);
+          const finishedFigures: Record<string, LiveTradeFigures> = {};
+          shown.forEach((t, i) => {
+            finishedFigures[t.tradeId] = liveTradeFigures(t, shownOrders[i]);
+          });
           return {
             venue,
             state,
             active,
             summary: summariseLive(finished),
-            finished: finished.slice(0, command.limit ?? 20),
+            finished: shown,
             openOrders,
+            activeFigures,
+            finishedFigures,
+            /** The summary covers at most the last `cap` finished trades. */
+            summaryWindow: { finishedRead: finished.length, cap: LIVE_SUMMARY_CAP },
           };
         })
       );
