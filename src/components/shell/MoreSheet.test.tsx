@@ -19,7 +19,7 @@ describe('MoreSheet', () => {
     vi.clearAllMocks();
   });
 
-  it('renders More title and its main navigation items (Alerts, Cost Check, Backtest) with no Notes and no Signals', () => {
+  it('renders More title and the non-admin items (Alerts only) with no Cost Check, Backtest, Notes or Signals', () => {
     mockUseSession.mockReturnValue({
       data: { user: { email: 'user@example.com', isAdmin: false } },
     });
@@ -31,18 +31,31 @@ describe('MoreSheet', () => {
     const alerts = screen.getByRole('link', { name: 'Alerts' });
     expect(alerts).toHaveAttribute('href', '/alerts');
 
-    const costCheck = screen.getByRole('link', { name: 'Cost Check' });
-    expect(costCheck).toHaveAttribute('href', '/cost-check');
-
-    const backtest = screen.getByRole('link', { name: 'Backtest' });
-    expect(backtest).toHaveAttribute('href', '/backtest');
-
+    expect(screen.queryByRole('link', { name: 'Cost Check' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: 'Backtest' })).not.toBeInTheDocument();
     expect(screen.queryByRole('link', { name: 'Notes' })).not.toBeInTheDocument();
     expect(screen.queryByRole('link', { name: 'Signals' })).not.toBeInTheDocument();
     expect(screen.queryByRole('link', { name: 'Analytics' })).not.toBeInTheDocument();
 
     expect(screen.getByRole('link', { name: 'Privacy' })).toHaveAttribute('href', '/privacy');
     expect(screen.getByRole('link', { name: 'Terms' })).toHaveAttribute('href', '/terms');
+  });
+
+  it('shows Cost Check and Backtest to the admin', () => {
+    mockUseSession.mockReturnValue({
+      data: { user: { email: 'admin@example.com', isAdmin: true } },
+    });
+
+    render(<MoreSheet open={true} onOpenChange={vi.fn()} />);
+
+    expect(screen.getByRole('link', { name: 'Cost Check' })).toHaveAttribute(
+      'href',
+      '/cost-check'
+    );
+    expect(screen.getByRole('link', { name: 'Backtest' })).toHaveAttribute(
+      'href',
+      '/backtest'
+    );
   });
 
   it('shows admin links only when isAdmin is true', () => {

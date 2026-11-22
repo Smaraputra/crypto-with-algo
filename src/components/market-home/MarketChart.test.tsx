@@ -15,6 +15,11 @@ vi.mock('@/hooks/useChartCalls', () => ({
   useChartCalls: (...args: unknown[]) => mockUseChartCalls(...args),
 }));
 
+const mockUseSession = vi.fn();
+vi.mock('next-auth/react', () => ({
+  useSession: () => mockUseSession(),
+}));
+
 describe('MarketChart', () => {
   const handleRefreshMock = vi.fn();
   const setSelectedIntervalMock = vi.fn();
@@ -48,6 +53,9 @@ describe('MarketChart', () => {
       setSelectedInterval: setSelectedIntervalMock,
     });
 
+    mockUseSession.mockReturnValue({
+      data: { user: { email: 'admin@example.com', isAdmin: true } },
+    });
     mockUseChartCalls.mockReturnValue(defaultCallsReturn);
 
     vi.mocked(useTradingChartEngine).mockReturnValue({

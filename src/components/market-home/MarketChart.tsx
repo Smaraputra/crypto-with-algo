@@ -1,6 +1,7 @@
 'use client';
 
 import React from 'react';
+import { useSession } from 'next-auth/react';
 import { useUIStore } from '@/stores/uiStore';
 import { useTradingChartEngine, type IndicatorConfig } from '@/components/chart/useTradingChartEngine';
 import { describeCall } from '@/components/chart/signal-calls-indicator';
@@ -38,7 +39,8 @@ export const MarketChart: React.FC<MarketChartProps> = ({ className }) => {
     ? (storedInterval as ValidInterval)
     : '1h';
 
-  const calls = useChartCalls(selectedSymbol, currentInterval);
+  const isAdmin = useSession().data?.user?.isAdmin === true;
+  const calls = useChartCalls(selectedSymbol, currentInterval, isAdmin);
 
   const {
     containerRef,

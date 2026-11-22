@@ -22,7 +22,7 @@ import { GET, PATCH, DELETE } from './route';
 import { auth } from '@/lib/auth';
 import { Strategy } from '@/lib/models/strategy';
 
-const mockSession = { user: { id: 'user-1' } };
+const mockSession = { user: { id: 'user-1', email: 'admin@example.com' } };
 const params = Promise.resolve({ id: 's1' });
 
 function makePatchRequest(body: unknown): NextRequest {
@@ -36,6 +36,8 @@ function makePatchRequest(body: unknown): NextRequest {
 beforeEach(() => {
   vi.clearAllMocks();
 });
+
+process.env.ADMIN_EMAIL = 'admin@example.com';
 
 describe('GET /api/strategies/[id]', () => {
   it('returns 401 when unauthenticated', async () => {

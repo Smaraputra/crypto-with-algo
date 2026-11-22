@@ -87,12 +87,14 @@ function candlesUpTo(interval: string, lastOpen: number) {
     });
 }
 
+process.env.ADMIN_EMAIL = 'admin@example.com';
+
 describe('GET /api/signals/provisional-context', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     vi.useFakeTimers({ now: NOW, toFake: ['Date'] });
     mocks.cacheKeys.length = 0;
-    mocks.auth.mockResolvedValue({ user: { id: 'u1' } });
+    mocks.auth.mockResolvedValue({ user: { id: 'u1', email: 'admin@example.com' } });
     mocks.rateLimitUser.mockResolvedValue(null);
     mocks.getCandles.mockImplementation(candlesUpTo('1h', FORMING - HOUR));
     mocks.fetchFearAndGreedUncached.mockResolvedValue({ fearGreedIndex: 27, label: 'Fear' });

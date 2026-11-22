@@ -25,7 +25,7 @@ import { Strategy } from '@/lib/models/strategy';
 import { mockCreateStrategyInput } from '@/__fixtures__/strategies';
 import { DEFAULT_WEIGHTS } from '@/types/signal';
 
-const mockSession = { user: { id: 'user-1' } };
+const mockSession = { user: { id: 'user-1', email: 'admin@example.com' } };
 
 function makePostRequest(body: unknown): NextRequest {
   return new NextRequest('http://localhost/api/strategies', {
@@ -38,6 +38,8 @@ function makePostRequest(body: unknown): NextRequest {
 beforeEach(() => {
   vi.clearAllMocks();
 });
+
+process.env.ADMIN_EMAIL = 'admin@example.com';
 
 describe('GET /api/strategies', () => {
   it('returns 401 when unauthenticated', async () => {

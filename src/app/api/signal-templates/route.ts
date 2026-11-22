@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { auth } from '@/lib/auth';
+import { adminApiGuard } from '@/lib/access/api-guard';
 import { connectDB } from '@/lib/mongodb';
 import { SignalTemplate } from '@/lib/models/signal-template';
 
@@ -8,12 +8,10 @@ import { SignalTemplate } from '@/lib/models/signal-template';
  * List all active signal templates
  */
 export async function GET() {
-  try {
-    const session = await auth();
-    if (!session?.user?.email) {
-      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-    }
+  const denied = await adminApiGuard();
+  if (denied) return denied;
 
+  try {
     await connectDB();
 
     const templates = await SignalTemplate.find({ active: true })

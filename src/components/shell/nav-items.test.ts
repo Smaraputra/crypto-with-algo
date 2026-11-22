@@ -1,9 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import {
   isNavActive,
+  visibleNavItems,
   PRIMARY_NAV_ITEMS,
   PHONE_NAV_ITEMS,
   MORE_SHEET_ITEMS,
+  TOOLS_NAV_ITEMS,
   TRADER_NAV_ITEM,
   ADMIN_NAV_ITEMS,
   ADMIN_PHONE_NAV_ITEMS,
@@ -112,5 +114,36 @@ describe('nav-items and isNavActive', () => {
 
   it('ADMIN_NAV_ITEMS has TRADER_NAV_ITEM as first item', () => {
     expect(ADMIN_NAV_ITEMS[0]).toBe(TRADER_NAV_ITEM);
+  });
+});
+
+describe('visibleNavItems', () => {
+  it('returns every item for the admin', () => {
+    expect(visibleNavItems(PRIMARY_NAV_ITEMS, true)).toEqual(PRIMARY_NAV_ITEMS);
+    expect(visibleNavItems(TOOLS_NAV_ITEMS, true)).toEqual(TOOLS_NAV_ITEMS);
+    expect(visibleNavItems(MORE_SHEET_ITEMS, true)).toEqual(MORE_SHEET_ITEMS);
+  });
+
+  it('drops admin-only pages for a non-admin', () => {
+    expect(visibleNavItems(PRIMARY_NAV_ITEMS, false).map((i) => i.label)).toEqual([
+      'Market',
+      'Portfolio',
+      'Journal',
+      'Alerts',
+    ]);
+    expect(visibleNavItems(TOOLS_NAV_ITEMS, false)).toEqual([]);
+    expect(visibleNavItems(MORE_SHEET_ITEMS, false).map((i) => i.label)).toEqual([
+      'Alerts',
+    ]);
+    expect(visibleNavItems(PHONE_NAV_ITEMS, false).map((i) => i.label)).toEqual([
+      'Market',
+      'Portfolio',
+      'Journal',
+    ]);
+  });
+
+  it('keeps a page whose name shares a prefix with an admin page open', () => {
+    const notes = [{ label: 'Notes', href: '/research-notes' }];
+    expect(visibleNavItems(notes, false)).toEqual(notes);
   });
 });

@@ -1,9 +1,22 @@
+import { isAdminOnlyPage } from '@/lib/access/policy';
+
 export interface NavItem {
   label: string;
   href: string;
   matchPaths?: string[];
   interim?: boolean;
   removalReason?: string;
+}
+
+/**
+ * What a signed-in user may see in the menus: everything for the admin, and
+ * for anyone else only items the page policy leaves open. Filtering here, off
+ * the same isAdminOnlyPage the layouts enforce, keeps the nav and the gates
+ * from drifting.
+ */
+export function visibleNavItems(items: NavItem[], isAdmin: boolean): NavItem[] {
+  if (isAdmin) return items;
+  return items.filter((item) => !isAdminOnlyPage(item.href));
 }
 
 export const PRIMARY_NAV_ITEMS: NavItem[] = [

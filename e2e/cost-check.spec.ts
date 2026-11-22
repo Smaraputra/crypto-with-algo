@@ -1,4 +1,5 @@
 import { test, expect, type Page } from '@playwright/test';
+import { ADMIN_ONLY, isAdminUser } from './helpers/admin';
 
 /**
  * Cost Check (authenticated). Binance may be unreachable from the test
@@ -74,7 +75,20 @@ test.describe('Cost Check (authenticated)', () => {
     await page.addInitScript(() => window.localStorage.removeItem('cost-check:v1'));
   });
 
-  test('is reachable from the Tools menu', async ({ page }) => {
+  test('lands on /market for a non-admin, or renders for the admin', async ({ page }) => {
+    await page.goto('/cost-check', { waitUntil: 'domcontentloaded' });
+    await page.waitForURL(/\/(cost-check|market)/, { timeout: 30000 });
+
+    if (page.url().includes('/cost-check')) {
+      await expect(page.getByRole('heading', { name: 'Cost Check' })).toBeVisible();
+    } else {
+      expect(page.url()).toContain('/market');
+      await expect(page.getByRole('heading', { name: 'Cost Check' })).toHaveCount(0);
+    }
+  });
+
+  test('is reachable from the Tools menu', async ({ page, request }) => {
+    test.skip(!(await isAdminUser(request)), ADMIN_ONLY);
     await stubApi(page);
     await page.goto('/market');
     await expect(page.getByRole('heading', { name: 'Market' })).toBeVisible({ timeout: 15000 });
@@ -84,7 +98,8 @@ test.describe('Cost Check (authenticated)', () => {
     await expect(page.getByRole('heading', { name: 'Cost Check' })).toBeVisible();
   });
 
-  test('gives the breakeven win rate for the default trade', async ({ page }) => {
+  test('gives the breakeven win rate for the default trade', async ({ page, request }) => {
+    test.skip(!(await isAdminUser(request)), ADMIN_ONLY);
     await stubApi(page);
     await page.goto('/cost-check');
     await expect(page.getByTestId('cost-verdict-label')).toHaveText('Costs dominate', { timeout: 15000 });
@@ -92,7 +107,8 @@ test.describe('Cost Check (authenticated)', () => {
     await expect(page.getByTestId('focal-round-trip-cost')).toHaveText('$1.20');
   });
 
-  test('recomputes when the hold changes', async ({ page }) => {
+  test('recomputes when the hold changes', async ({ page, request }) => {
+    test.skip(!(await isAdminUser(request)), ADMIN_ONLY);
     await stubApi(page);
     await page.goto('/cost-check');
     await expect(page.getByTestId('cost-verdict-label')).toBeVisible({ timeout: 15000 });
@@ -111,14 +127,16 @@ test.describe('Cost Check (authenticated)', () => {
     await requestPromise;
   });
 
-  test('opens on the trade in the URL', async ({ page }) => {
+  test('opens on the trade in the URL', async ({ page, request }) => {
+    test.skip(!(await isAdminUser(request)), ADMIN_ONLY);
     await stubApi(page);
     await page.goto('/cost-check?symbol=ETHUSDT&holdMinutes=420&notional=248');
     await expect(page.getByRole('combobox', { name: 'Coin', exact: true })).toContainText('ETH', { timeout: 15000 });
     await expect(page.getByTestId('notional-display')).toHaveText('Position size: $248');
   });
 
-  test('shows the market volatility regime beside the result', async ({ page }) => {
+  test('shows the market volatility regime beside the result', async ({ page, request }) => {
+    test.skip(!(await isAdminUser(request)), ADMIN_ONLY);
     await stubApi(page);
     await page.goto('/cost-check');
     await expect(page.getByText('High volatility regime')).toBeVisible({ timeout: 15000 });
@@ -126,7 +144,8 @@ test.describe('Cost Check (authenticated)', () => {
     await expect(page.getByText('41.4% of days')).toBeVisible();
   });
 
-  test('still prices the trade when the exchange is unreachable', async ({ page }) => {
+  test('still prices the trade when the exchange is unreachable', async ({ page, request }) => {
+    test.skip(!(await isAdminUser(request)), ADMIN_ONLY);
     await stubApi(page, { error: 'venue_unreachable', message: 'unreachable' }, 503);
     await page.goto('/cost-check');
     await expect(page.getByText('Live market data did not load: the exchange could not be reached.')).toBeVisible({ timeout: 15000 });

@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed: the high-value pages and APIs are admin-only (admin-only tiers)
+- **Why:** research, models and heavy compute cost more than they are worth when open to every signed-in user, so the owner asked to keep them for the admin while registration, marketing pages and plain market data stay open.
+- **Admin-only pages:** `/research` and all children, `/backtest`, `/cost-check`, `/trader` and `/admin` redirect a non-admin to `/market`. The check is the same server truth as before: `requireAdmin()` in `src/lib/admin-auth.ts` (session email equals `ADMIN_EMAIL`), applied through server layouts for research, backtest and cost-check, and per page for trader and admin.
+- **Admin-only APIs:** `/api/signals` and children, `/api/signal-templates`, `/api/historical-snapshots`, `/api/trade-plan`, `/api/focus` and children, `/api/market/levels`, `/api/indicators` and children, `/api/backtests`, `/api/strategies`, `/api/candles/backfill` and `/api/cost-check` and children answer 401 for any non-admin, through a shared `adminApiGuard()` on the same prefixes the policy module `src/lib/access/policy.ts` declares. A static test walks every API route and fails if a covered route misses the guard or an open route gains it.
+- **Navigation:** a signed-in non-admin no longer sees Research, the Tools menu (all its items are admin-only), Cost Check or Backtest; admin navigation is unchanged. The filter reads the same policy module as the guards, so the two cannot drift.
+- **Market and coin pages for a non-admin:** chart and market data stay. Panels fed by admin-only APIs (lab glance, price score, timeframes, best evidence, round-trip cost, past-call marks) are not rendered and their queries are not fired; no placeholder boxes.
+- **Open:** journal, portfolio, alerts, watchlist, news, sentiment and the plain market-data APIs are unchanged for any signed-in user.
+
 ### Changed: the site's addresses say what each page is (route map)
 - **Why:** the owner asked on 2026-11-21 to "properly setup the website internal url system and route". The map is section B of `~/.claude/plans/2026-11-21-trader-control-center-design.md` (approved), and the plan is `~/.claude/plans/2026-11-22-route-map-plan.md`.
 - **New addresses:**

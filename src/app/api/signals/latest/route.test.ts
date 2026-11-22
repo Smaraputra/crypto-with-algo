@@ -29,10 +29,12 @@ function makeRequest(params: Record<string, string> = {}): NextRequest {
   return new NextRequest(url);
 }
 
+process.env.ADMIN_EMAIL = 'admin@example.com';
+
 describe('GET /api/signals/latest', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    mockAuth.mockResolvedValue({ user: { id: 'user1' } });
+    mockAuth.mockResolvedValue({ user: { id: 'user1', email: 'admin@example.com' } });
     mockConnectDB.mockResolvedValue(undefined);
   });
 

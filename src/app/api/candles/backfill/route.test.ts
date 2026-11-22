@@ -15,7 +15,7 @@ import { POST } from './route';
 import { auth } from '@/lib/auth';
 import { backfillCandles, getCandleRange } from '@/lib/candle-ingestion';
 
-const mockSession = { user: { id: 'user-1' } };
+const mockSession = { user: { id: 'user-1', email: 'admin@example.com' } };
 
 function makePostRequest(body: unknown, secret?: string): NextRequest {
   const headers: Record<string, string> = { 'Content-Type': 'application/json' };
@@ -30,6 +30,8 @@ function makePostRequest(body: unknown, secret?: string): NextRequest {
 beforeEach(() => {
   vi.clearAllMocks();
 });
+
+process.env.ADMIN_EMAIL = 'admin@example.com';
 
 describe('POST /api/candles/backfill', () => {
   it('returns 401 when unauthenticated', async () => {

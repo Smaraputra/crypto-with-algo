@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { ADMIN_ONLY, isAdminUser } from './helpers/admin';
 import { mockHistory, mockStream, mockSymbols, mockTrackBars } from './helpers/live-data';
 
 test.describe('Focus page (authenticated)', () => {
@@ -105,7 +106,35 @@ test.describe('Focus page (authenticated)', () => {
     await expect(page.getByRole('toolbar', { name: 'Drawing tools' })).not.toBeVisible();
   });
 
-  test('Timeframes, Best evidence and cost panels render or show their states', async ({ page }) => {
+  test('a non-admin sees the chart but no model panels or admin links', async ({ page, request }) => {
+    if (await isAdminUser(request)) {
+      test.skip(true, 'this assertion is the non-admin branch');
+    }
+    await mockStream(page);
+    await page.goto('/market/BTCUSDT');
+    await expect(page.getByRole('heading', { name: 'BTC study' })).toBeVisible({ timeout: 15000 });
+
+    // Chart container is still there
+    await expect(page.getByTestId('chart-container')).toBeVisible({ timeout: 10000 });
+
+    // Panels fed by admin-only APIs are not rendered
+    await expect(page.getByRole('heading', { name: 'Timeframes' })).toHaveCount(0);
+    await expect(page.getByRole('heading', { name: /Best evidence for BTC/ })).toHaveCount(0);
+    await expect(page.getByRole('heading', { name: 'What a round trip costs' })).toHaveCount(0);
+
+    // Links into admin-only pages are gone
+    await expect(page.getByRole('link', { name: 'Score detail' })).toHaveCount(0);
+    await expect(page.getByRole('link', { name: 'Open Cost Check' })).toHaveCount(0);
+
+    // The calls switch and legend do not render without the track record query
+    await expect(page.getByRole('switch', { name: 'Show calls' })).toHaveCount(0);
+  });
+
+  test('Timeframes, Best evidence and cost panels render or show their states', async ({
+    page,
+    request,
+  }) => {
+    test.skip(!(await isAdminUser(request)), ADMIN_ONLY);
     await mockStream(page);
     await page.goto('/market/BTCUSDT');
     await expect(page.getByRole('heading', { name: 'BTC study' })).toBeVisible({ timeout: 15000 });
@@ -123,7 +152,8 @@ test.describe('Focus page (authenticated)', () => {
     await expect(page.getByTestId('chart-container')).toBeVisible({ timeout: 10000 });
   });
 
-  test('"Open Cost Check" carries symbol and holdMinutes', async ({ page }) => {
+  test('"Open Cost Check" carries symbol and holdMinutes', async ({ page, request }) => {
+    test.skip(!(await isAdminUser(request)), ADMIN_ONLY);
     await mockStream(page);
     await page.goto('/market/BTCUSDT');
     await expect(page.getByRole('heading', { name: 'BTC study' })).toBeVisible({ timeout: 15000 });
@@ -146,8 +176,9 @@ test.describe('Focus page (authenticated)', () => {
     );
   });
 
-  test('visiting /focus?symbol=BTCUSDT ends on /market/BTCUSDT, shows the "Show calls" switch checked and "Won after costs"', async ({
+  test('visiting /focus?symbol=BTCUSDT ends on /market/BTCUSDT; for the admin the "Show calls" switch is checked and "Won after costs" shows', async ({
     page,
+    request,
   }) => {
     await mockStream(page);
     await page.goto('/focus?symbol=BTCUSDT');
@@ -155,9 +186,13 @@ test.describe('Focus page (authenticated)', () => {
     await expect(page).toHaveURL(/\/market\/BTCUSDT(\?|$)/, { timeout: 10000 });
     await expect(page.getByRole('heading', { name: 'BTC study' })).toBeVisible({ timeout: 15000 });
 
-    const switchBtn = page.getByRole('switch', { name: 'Show calls' });
-    await expect(switchBtn).toBeVisible();
-    await expect(switchBtn).toHaveAttribute('aria-checked', 'true');
-    await expect(page.getByText('Won after costs')).toBeVisible();
+    if (await isAdminUser(request)) {
+      const switchBtn = page.getByRole('switch', { name: 'Show calls' });
+      await expect(switchBtn).toBeVisible();
+      await expect(switchBtn).toHaveAttribute('aria-checked', 'true');
+      await expect(page.getByText('Won after costs')).toBeVisible();
+    } else {
+      await expect(page.getByRole('switch', { name: 'Show calls' })).toHaveCount(0);
+    }
   });
 });

@@ -11,7 +11,7 @@ import {
   SheetTitle,
 } from '@/components/ui/sheet';
 import { ThemeToggle } from '@/components/theme/ThemeToggle';
-import { MORE_SHEET_ITEMS, ADMIN_NAV_ITEMS, JOURNAL_NAV_ITEM } from './nav-items';
+import { MORE_SHEET_ITEMS, ADMIN_NAV_ITEMS, JOURNAL_NAV_ITEM, visibleNavItems } from './nav-items';
 import { cn } from '@/lib/utils';
 
 export interface MoreSheetProps {
@@ -32,7 +32,9 @@ export function MoreSheet({ open, onOpenChange }: MoreSheetProps) {
     signOut({ callbackUrl: '/login' });
   };
 
-  const mainItems = isAdmin ? [JOURNAL_NAV_ITEM, ...MORE_SHEET_ITEMS] : MORE_SHEET_ITEMS;
+  const mainItems = isAdmin
+    ? [JOURNAL_NAV_ITEM, ...MORE_SHEET_ITEMS]
+    : visibleNavItems(MORE_SHEET_ITEMS, false);
 
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>

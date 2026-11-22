@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { isAdminUser } from './helpers/admin';
 import { mockSymbols } from './helpers/live-data';
 
 test.describe('Dashboard layout (authenticated)', () => {
@@ -9,15 +10,21 @@ test.describe('Dashboard layout (authenticated)', () => {
     await expect(brandLink).toHaveAttribute('href', '/market');
   });
 
-  test('top bar shows navigation items', async ({ page }) => {
+  test('top bar shows navigation items', async ({ page, request }) => {
+    const isAdmin = await isAdminUser(request);
     await page.goto('/market');
     const nav = page.getByRole('navigation', { name: 'Desktop primary' });
     await expect(nav.getByRole('link', { name: 'Market' })).toBeVisible();
-    await expect(nav.getByRole('link', { name: 'Research' })).toBeVisible();
     await expect(nav.getByRole('link', { name: 'Portfolio' })).toBeVisible();
     await expect(nav.getByRole('link', { name: 'Journal' })).toBeVisible();
     await expect(nav.getByRole('link', { name: 'Alerts' })).toBeVisible();
-    await expect(nav.getByRole('button', { name: 'Tools' })).toBeVisible();
+    if (isAdmin) {
+      await expect(nav.getByRole('link', { name: 'Research' })).toBeVisible();
+      await expect(nav.getByRole('button', { name: 'Tools' })).toBeVisible();
+    } else {
+      await expect(nav.getByRole('link', { name: 'Research' })).toHaveCount(0);
+      await expect(nav.getByRole('button', { name: 'Tools' })).toHaveCount(0);
+    }
   });
 
   test('market page shows Market heading', async ({ page }) => {

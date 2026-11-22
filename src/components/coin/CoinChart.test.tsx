@@ -35,6 +35,11 @@ vi.mock('@/hooks/useSignalLabV4', () => ({
   useSignalLabV4: (...args: unknown[]) => mockUseSignalLabV4(...args),
 }));
 
+const mockUseSession = vi.fn();
+vi.mock('next-auth/react', () => ({
+  useSession: () => mockUseSession(),
+}));
+
 describe('CoinChart', () => {
   const defaultEngineReturn = {
     containerRef: { current: null },
@@ -74,6 +79,9 @@ describe('CoinChart', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    mockUseSession.mockReturnValue({
+      data: { user: { email: 'admin@example.com', isAdmin: true } },
+    });
     mockUseSignalLabV4.mockReturnValue({ data: { hypotheses: [] } });
     mockUseChartCalls.mockReturnValue(defaultCallsReturn);
     mockUseTradingChartEngine.mockReturnValue(defaultEngineReturn);
@@ -96,6 +104,16 @@ describe('CoinChart', () => {
     expect(lastCall.callsOverlay).toBe(mockCallsOverlay);
     expect(lastCall.onLoadedRangeChange).toBe(defaultCallsReturn.onLoadedRangeChange);
     expect(lastCall.onVisibleRangeChange).toBe(defaultCallsReturn.onVisibleRangeChange);
+  });
+
+  it('disables the admin-only queries and calls for a non-admin', () => {
+    mockUseSession.mockReturnValue({
+      data: { user: { email: 'user@example.com', isAdmin: false } },
+    });
+    render(<CoinChart symbol="BTCUSDT" />);
+
+    expect(mockUseSignalLabV4).toHaveBeenCalledWith('BTCUSDT', false);
+    expect(mockUseChartCalls).toHaveBeenCalledWith('BTCUSDT', '1h', false);
   });
 
   it('maps interval control changes to the engine interval', async () => {

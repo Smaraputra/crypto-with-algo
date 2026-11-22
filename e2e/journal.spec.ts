@@ -1,4 +1,5 @@
 import { test, expect } from '@playwright/test';
+import { ADMIN_ONLY, isAdminUser } from './helpers/admin';
 import { mockSymbols } from './helpers/live-data';
 
 test.describe('Journal page (authenticated)', () => {
@@ -24,9 +25,14 @@ test.describe('Journal page (authenticated)', () => {
     await expect(topBar.getByRole('link', { name: 'Journal', exact: true })).toBeVisible();
   });
 
+  // The trade entry needs the latest price score, which comes from an
+  // admin-only API, so saving stays disabled for a non-admin. Kept admin-only
+  // until the policy says how journal entry should work for everyone.
   test('logs a trade, reviews it into closed trades, and deletes it with confirmation', async ({
     page,
+    request,
   }) => {
+    test.skip(!(await isAdminUser(request)), ADMIN_ONLY);
     await mockSymbols(page);
     // A unique entry price keeps this attempt's row apart from any row a failed retry left behind
     const entryPrice = (200 + (Date.now() % 9000) / 100).toFixed(2);
@@ -178,7 +184,9 @@ test.describe('Journal page (authenticated)', () => {
 
   test('attaches a screenshot to a logged trade, views and removes it, then deletes the trade', async ({
     page,
+    request,
   }) => {
+    test.skip(!(await isAdminUser(request)), ADMIN_ONLY);
     await mockSymbols(page);
     const entryPrice = (300 + (Date.now() % 9000) / 100).toFixed(2);
     const tradeRow = page

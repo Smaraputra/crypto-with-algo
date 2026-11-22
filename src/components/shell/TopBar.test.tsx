@@ -42,7 +42,7 @@ describe('TopBar', () => {
     });
   });
 
-  it('renders the five links with the right hrefs plus Tools, Search and Account buttons', () => {
+  it('renders the open links with the right hrefs plus Search and Account buttons for a non-admin', () => {
     render(<TopBar />);
 
     expect(screen.getByRole('link', { name: /CryptoWithAlgo/ })).toHaveAttribute(
@@ -53,9 +53,6 @@ describe('TopBar', () => {
     const market = screen.getByRole('link', { name: 'Market' });
     expect(market).toHaveAttribute('href', '/market');
 
-    const research = screen.getByRole('link', { name: 'Research' });
-    expect(research).toHaveAttribute('href', '/research');
-
     const portfolio = screen.getByRole('link', { name: 'Portfolio' });
     expect(portfolio).toHaveAttribute('href', '/portfolio');
 
@@ -65,12 +62,30 @@ describe('TopBar', () => {
     const alerts = screen.getByRole('link', { name: 'Alerts' });
     expect(alerts).toHaveAttribute('href', '/alerts');
 
+    expect(screen.queryByRole('link', { name: 'Research' })).not.toBeInTheDocument();
     expect(screen.queryByRole('link', { name: 'Signals' })).not.toBeInTheDocument();
     expect(screen.queryByRole('link', { name: 'Lab' })).not.toBeInTheDocument();
 
-    expect(screen.getByRole('button', { name: /tools/i })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /tools/i })).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: /search coins/i })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /account/i })).toBeInTheDocument();
+  });
+
+  it('shows the admin links (Research and the Tools menu) only for the admin', () => {
+    const { rerender } = render(<TopBar />);
+    expect(screen.queryByRole('link', { name: 'Research' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /tools/i })).not.toBeInTheDocument();
+
+    mockUseSession.mockReturnValue({
+      data: { user: { email: 'admin@example.com', isAdmin: true } },
+    });
+    rerender(<TopBar />);
+
+    expect(screen.getByRole('link', { name: 'Research' })).toHaveAttribute(
+      'href',
+      '/research'
+    );
+    expect(screen.getByRole('button', { name: /tools/i })).toBeInTheDocument();
   });
 
   it('with isAdmin: false there is no link named Trader; with isAdmin: true a link Trader has href="/trader"', () => {
@@ -90,6 +105,9 @@ describe('TopBar', () => {
   });
 
   it('sets aria-current on the active link according to usePathname', () => {
+    mockUseSession.mockReturnValue({
+      data: { user: { email: 'admin@example.com', isAdmin: true } },
+    });
     mockUsePathname.mockReturnValue('/market');
     const { rerender } = render(<TopBar />);
     expect(screen.getByRole('link', { name: 'Market' })).toHaveAttribute('aria-current', 'page');

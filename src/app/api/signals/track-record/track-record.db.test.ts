@@ -26,7 +26,9 @@ import type { SignalTier } from '@/types/signal';
 
 const mocks = vi.hoisted(() => ({
   cacheKeys: [] as string[],
-  session: { user: { id: 'user-1' } } as { user: { id: string } } | null,
+  session: { user: { id: 'user-1', email: 'admin@example.com' } } as {
+    user: { id: string; email?: string };
+  } | null,
 }));
 
 vi.mock('@/lib/auth', () => ({ auth: async () => mocks.session }));
@@ -186,7 +188,7 @@ afterAll(async () => {
 
 beforeEach(() => {
   mocks.cacheKeys.length = 0;
-  mocks.session = { user: { id: 'user-1' } };
+  mocks.session = { user: { id: 'user-1', email: 'admin@example.com' } };
 });
 
 async function seed() {
@@ -244,6 +246,8 @@ function request(path: string, params: Record<string, string | number>): NextReq
 
 const CELL = { symbol: 'BTCUSDT', interval: '1h', style: 'day_trading' };
 
+process.env.ADMIN_EMAIL = 'admin@example.com';
+
 describe('track-record routes before the run is loaded', () => {
   it('report no run, and no bars', async () => {
     const summary = (await (await getSummary(request('/api/signals/track-record', CELL))).json()) as TrackRecordResponse;
@@ -263,7 +267,7 @@ describe('track-record routes with a loaded run', () => {
     mocks.session = null;
     expect((await getSummary(request('/api/signals/track-record', CELL))).status).toBe(401);
     expect((await getBars(request('/api/signals/track-record/bars', { ...CELL, from: 0, to: 1 }))).status).toBe(401);
-    mocks.session = { user: { id: 'user-1' } };
+    mocks.session = { user: { id: 'user-1', email: 'admin@example.com' } };
     expect((await getSummary(request('/api/signals/track-record', { ...CELL, symbol: 'PEPEUSDT' }))).status).toBe(400);
     expect(
       (await getBars(request('/api/signals/track-record/bars', { ...CELL, from: DAY0, to: DAY0 + 2_000 * HOUR }))).status

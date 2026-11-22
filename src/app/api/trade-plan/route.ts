@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 
-import { auth } from '@/lib/auth';
+import { adminApiGuard } from '@/lib/access/api-guard';
 import { connectDB } from '@/lib/mongodb';
 import { cachedFetch } from '@/lib/redis';
 import { getCandles } from '@/lib/candle-ingestion';
@@ -65,10 +65,8 @@ async function liveRecordFor(
  * never scores and never writes a GlobalSignal.
  */
 export async function GET(req: NextRequest) {
-  const session = await auth();
-  if (!session?.user?.id) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-  }
+  const denied = await adminApiGuard();
+  if (denied) return denied;
 
   const params = req.nextUrl.searchParams;
   const symbol = params.get('symbol');
