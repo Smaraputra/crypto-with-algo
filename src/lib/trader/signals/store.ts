@@ -178,6 +178,9 @@ function assertManaged(managed: unknown): SignalManaged | null {
   if (m.stopPrice !== null && m.stopPrice !== undefined && (typeof m.stopPrice !== 'number' || !Number.isFinite(m.stopPrice) || m.stopPrice <= 0)) {
     throw new RangeError('managed.stopPrice must be null or a finite number above 0');
   }
+  if (m.targetPrice !== null && m.targetPrice !== undefined && (typeof m.targetPrice !== 'number' || !Number.isFinite(m.targetPrice) || m.targetPrice <= 0)) {
+    throw new RangeError('managed.targetPrice must be absent, null or a finite number above 0');
+  }
   if (typeof m.entryKind !== 'string' || !(ENTRY_KINDS as readonly string[]).includes(m.entryKind)) {
     throw new RangeError(`managed.entryKind must be one of ${ENTRY_KINDS.join(', ')}`);
   }
@@ -222,6 +225,7 @@ function mapSignal(doc: TraderSignalRecord): TraderSignalRecord {
     managed: doc.managed
       ? {
           stopPrice: doc.managed.stopPrice ?? null,
+          ...(typeof doc.managed.targetPrice === 'number' ? { targetPrice: doc.managed.targetPrice } : {}),
           entryKind: doc.managed.entryKind,
         }
       : null,

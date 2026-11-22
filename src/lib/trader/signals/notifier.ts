@@ -61,9 +61,9 @@ export function delayedLine(minutes: number): string {
 
 const INSTANCE_ID_PATTERN = /^[A-Za-z0-9-]{8,64}$/;
 /** The legend of the six rules (PC90-DYN since engine version 4, MT90-DYN since version 5, STF-DYN since version 6), built from the rules. A channel that got an older legend gets this one too. */
-export const LEGEND_KEY = 'legend:v9';
+export const LEGEND_KEY = 'legend:v10';
 /** Keys of the legends before it. */
-export const OLDER_LEGEND_KEYS: readonly string[] = ['legend:v1', 'legend:v2', 'legend:v3', 'legend:v4', 'legend:v5', 'legend:v6', 'legend:v7', 'legend:v8'];
+export const OLDER_LEGEND_KEYS: readonly string[] = ['legend:v1', 'legend:v2', 'legend:v3', 'legend:v4', 'legend:v5', 'legend:v6', 'legend:v7', 'legend:v8', 'legend:v9'];
 export { REENTRY_REASON_SUFFIX };
 
 /** End reasons of a follower trade that says nothing in the channel: the follower never meant to follow it. */
@@ -438,7 +438,12 @@ export class SignalNotifier {
 
       const rule = signalRuleOf(position);
       const managed: SignalManaged | null = rule.managed
-        ? { stopPrice: position.exitPlan?.stopPrice ?? null, entryKind: entryKindOf(order) }
+        ? {
+            stopPrice: position.exitPlan?.stopPrice ?? null,
+            // Engine version 9: only a book with a take-profit carries the key.
+            ...(typeof position.exitPlan?.targetPrice === 'number' ? { targetPrice: position.exitPlan.targetPrice } : {}),
+            entryKind: entryKindOf(order),
+          }
         : null;
 
       const rec: TraderSignalRecord = {
@@ -939,7 +944,13 @@ export class SignalNotifier {
         // A managed book has a real stop in place of SL1 and SL2: touching those makes no post (the
         // touch is still stored). The order inside one bar between a target and an overlay stop means
         // nothing for it either, so its message carries no ambiguity line.
-        const announced = rule.managed ? r.newlyTouched.filter((k) => k.startsWith('tp')) : r.newlyTouched;
+        // A signal with a real take-profit (engine version 9) posts no overlay TP1 or TP2 touch either.
+        const announced =
+          typeof signal.managed?.targetPrice === 'number'
+            ? []
+            : rule.managed
+              ? r.newlyTouched.filter((k) => k.startsWith('tp'))
+              : r.newlyTouched;
         if (announced.length > 0) {
           await this.#deps.store.insertSignalPost(
             this.#newPost(now, {

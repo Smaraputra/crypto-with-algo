@@ -11,7 +11,7 @@ import { SIGNAL_RULES, isDirectionExit } from './types';
 import { formatSignalPrice } from './levels';
 import { pairLabel } from './plan';
 import type { SignalRecord } from './record';
-import { PROTECTIVE_STOP_REASON, TIME_STOP_REASON, TRAILING_STOP_REASON } from '@/lib/trader/rules';
+import { PROTECTIVE_STOP_REASON, TAKE_PROFIT_REASON, TIME_STOP_REASON, TRAILING_STOP_REASON } from '@/lib/trader/rules';
 import { DIRECTION_EXIT_PREFIX } from '@/lib/trader/rules-flip';
 import type { LiveTradeFigures } from '@/lib/trader/live/figures';
 import { LIVE_CLOSE_CAUSE_WORDS } from '@/lib/trader/live/figures';
@@ -107,6 +107,12 @@ function realStopLine(
   return `🛑 Stop: ${formatSignalPrice(signal.symbol, stop)} (${levelPct('-', stop, signal.entryPrice)})`;
 }
 
+/** The real take-profit of a signal whose book has one (engine version 9), or null. */
+function targetOf(signal: Pick<TraderSignalRecord, 'managed'>): number | null {
+  const target = signal.managed?.targetPrice;
+  return typeof target === 'number' ? target : null;
+}
+
 /** The line that names the rule: in every signal, and first in every reply. */
 function ruleLine(rule: Pick<SignalRule, 'tag'>): string {
   return `RULE: ${rule.tag}`;
@@ -185,7 +191,11 @@ export function formatSignalMessage(input: {
       parts.push(realStopLine(signal));
     }
 
-    if (signal.levels !== null) {
+    const target = targetOf(signal);
+    if (target !== null) {
+      // A real take-profit replaces the overlay TP1 and TP2.
+      parts.push(`🎯 Target: ${formatSignalPrice(signal.symbol, target)} (${levelPct('+', target, signal.entryPrice)})`);
+    } else if (signal.levels !== null) {
       const entry = signal.entryPrice;
       parts.push(
         `🎯 TP1: ${formatSignalPrice(signal.symbol, signal.levels.tp1)} (${levelPct('+', signal.levels.tp1, entry)})`
@@ -492,6 +502,9 @@ function exitReasonWords(raw: string | null | undefined, rule: Pick<SignalRule, 
   if (raw === PROTECTIVE_STOP_REASON) {
     return 'stop hit';
   }
+  if (raw === TAKE_PROFIT_REASON) {
+    return 'take-profit hit';
+  }
   if (raw === TRAILING_STOP_REASON) {
     return 'trailing stop hit';
   }
@@ -594,7 +607,11 @@ function listOf(items: readonly string[]): string {
   return `${items.slice(0, -1).join(', ')} and ${items[items.length - 1]}`;
 }
 
-const NUMBER_WORDS = ['zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten'];
+/** The words a take-profit rule's description carries (describeTailRule), and the clause that holds them. */
+const TAKE_PROFIT_WORDS = /real take-profit at the stop's distance/;
+const TAKE_PROFIT_CLAUSE = ", real take-profit at the stop's distance";
+
+const NUMBER_WORDS = ['zero', 'one', 'two', 'three', 'four', 'five', 'six', 'seven', 'eight', 'nine', 'ten', 'eleven'];
 
 /**
  * The legend, built from the rules that post: one line per rule (its tag and description), one
@@ -603,21 +620,46 @@ const NUMBER_WORDS = ['zero', 'one', 'two', 'three', 'four', 'five', 'six', 'sev
  */
 export function formatLegendMessage(rules: readonly SignalRule[] = SIGNAL_RULES): string {
   const count = NUMBER_WORDS[rules.length] ?? String(rules.length);
+  // A take-profit rule (engine version 9) is its twin plus a real target. When the twin is in the list, the
+  // legend says so in one short line and leaves the rule out of the shared paragraphs below, which hold
+  // for the twin: the legend must stay inside one Telegram message (4,096 characters).
+  const twinOf = (r: SignalRule): SignalRule | null => {
+    if (!TAKE_PROFIT_WORDS.test(r.description)) {
+      return null;
+    }
+    const base = r.description.replace(TAKE_PROFIT_CLAUSE, '').replace(/\.$/, '. TP is not traded.');
+    return rules.find((o) => o !== r && o.description === base) ?? null;
+  };
+  const twins = new Map<SignalRule, SignalRule>();
+  for (const r of rules) {
+    const twin = twinOf(r);
+    if (twin !== null) {
+      twins.set(r, twin);
+    }
+  }
   const lines = [
     'LEGEND',
     '',
     `Each SIGNAL is an entry by one of ${count} paper rules on a Binance USDT-M perpetual, named in its RULE line.`,
-    ...rules.map((r) => `${r.tag}: ${r.description}`),
+    ...rules.filter((r) => !twins.has(r)).map((r) => `${r.tag}: ${r.description}`),
   ];
-  const dynamic = rules.filter((r) => r.managed);
+  const dynamic = rules.filter((r) => r.managed && !twins.has(r));
   if (dynamic.length > 0) {
     const withExit = dynamic.filter((r): r is SignalRule & { exit: SignalExitWords } => r.exit !== null && !isDirectionExit(r.exit));
     const withTurn = dynamic.filter((r): r is SignalRule & { exit: SignalDirectionExitWords } => r.exit !== null && isDirectionExit(r.exit));
-    const percentiles = withExit
-      .map((r, i) =>
+    // Rules that share their exit percentiles are named together.
+    const byPercentiles = new Map<string, { tags: string[]; upperPct: number; lowerPct: number }>();
+    for (const r of withExit) {
+      const key = `${r.exit.upperPct}/${r.exit.lowerPct}`;
+      const group = byPercentiles.get(key) ?? { tags: [], upperPct: r.exit.upperPct, lowerPct: r.exit.lowerPct };
+      group.tags.push(r.tag);
+      byPercentiles.set(key, group);
+    }
+    const percentiles = [...byPercentiles.values()]
+      .map((g, i) =>
         i === 0
-          ? `${r.tag} the ${ordinal(r.exit.upperPct)} for a Long and the ${ordinal(r.exit.lowerPct)} for a Short`
-          : `${r.tag} the ${ordinal(r.exit.upperPct)} and the ${ordinal(r.exit.lowerPct)}`
+          ? `${listOf(g.tags)} the ${ordinal(g.upperPct)} for a Long and the ${ordinal(g.lowerPct)} for a Short`
+          : `${listOf(g.tags)} the ${ordinal(g.upperPct)} and the ${ordinal(g.lowerPct)}`
       )
       .join(', ');
     // 'It exits' or 'Each exits' while every dynamic rule leaves the same way. Beside a rule that
@@ -645,7 +687,19 @@ export function formatLegendMessage(rules: readonly SignalRule[] = SIGNAL_RULES)
       );
     }
   }
-  const firstOnly = rules.filter((r) => /Only the first signal of an episode is taken\./.test(r.description));
+  const takeProfit = rules.filter((r) => TAKE_PROFIT_WORDS.test(r.description));
+  if (takeProfit.length > 0) {
+    const bases = takeProfit.map((r) => twins.get(r)).filter((t): t is SignalRule => t !== undefined);
+    const plural = takeProfit.length > 1;
+    // Twins are named once here, with the rule each one adds a take-profit to.
+    const tags = listOf(takeProfit.map((r) => r.tag));
+    lines.push(
+      bases.length === takeProfit.length
+        ? `${tags} ${plural ? 'are' : 'is'} ${listOf(bases.map((t) => t.tag))} with a take-profit at the stop's distance from the fill, closed at market.`
+        : `${tags} ${plural ? 'close' : 'closes'} the whole position at market when the price reaches the take-profit, at the stop's distance from the fill.`
+    );
+  }
+  const firstOnly = rules.filter((r) => !twins.has(r) && /Only the first signal of an episode is taken\./.test(r.description));
   if (firstOnly.length > 0) {
     lines.push(
       `${listOf(firstOnly.map((r) => r.tag))} ${firstOnly.length === 1 ? 'takes' : 'take'} a signal only after the reading was back inside its 60th or 40th percentile (or across 0).`

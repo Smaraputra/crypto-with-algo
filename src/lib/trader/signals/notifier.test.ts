@@ -3244,9 +3244,9 @@ describe('SignalNotifier', () => {
     ).toEqual([{ book: 'p1a' }, { book: 'control' }]);
   });
 
-  it('69. The legend of the six rules: a channel that already has an older legend gets the new one, pinned, and a channel whose legend is not known to be older gets none.', async () => {
-    expect(LEGEND_KEY).toBe('legend:v9');
-    expect(OLDER_LEGEND_KEYS).toEqual(['legend:v1', 'legend:v2', 'legend:v3', 'legend:v4', 'legend:v5', 'legend:v6', 'legend:v7', 'legend:v8']);
+  it('69. The legend of the eleven rules: a channel that already has an older legend gets the new one, pinned, and a channel whose legend is not known to be older gets none.', async () => {
+    expect(LEGEND_KEY).toBe('legend:v10');
+    expect(OLDER_LEGEND_KEYS).toEqual(['legend:v1', 'legend:v2', 'legend:v3', 'legend:v4', 'legend:v5', 'legend:v6', 'legend:v7', 'legend:v8', 'legend:v9']);
 
     // An older legend was sent and its id is stored.
     const h = createTestHarness();
@@ -3641,15 +3641,15 @@ describe('SignalNotifier', () => {
     expect(controlPost.text).toContain('TP and SL touched in the same minute, order unknown.');
   });
 
-  it('74. A channel that has legend:v8 gets legend:v9 once, pinned. A legend:v8 still waiting in the outbox is skipped, never sent.', async () => {
-    expect(LEGEND_KEY).toBe('legend:v9');
+  it('74. A channel that has legend:v9 gets legend:v10 once, pinned. A legend:v9 still waiting in the outbox is skipped, never sent.', async () => {
+    expect(LEGEND_KEY).toBe('legend:v10');
     const h = createTestHarness();
     h.store.state.sinceT = T;
     h.store.state.legendMessageId = 66;
-    h.store.posts.set('legend:v8', postRow({ postKey: 'legend:v8', positionId: null, kind: 'legend', status: 'sent', messageId: 66, sentAt: T }));
+    h.store.posts.set('legend:v9', postRow({ postKey: 'legend:v9', positionId: null, kind: 'legend', status: 'sent', messageId: 66, sentAt: T }));
     const sender = h.deps.sender as FakeSender;
     await h.notifier.tick(T + 10_000);
-    const legend = h.store.posts.get('legend:v9')!;
+    const legend = h.store.posts.get('legend:v10')!;
     expect(legend.status).toBe('sent');
     expect(legend.text).toContain('T80-DYN:');
     expect(legend.text).toContain('PC90-DYN:');
@@ -3663,19 +3663,86 @@ describe('SignalNotifier', () => {
     await h.notifier.tick(T + 20_000);
     await h.notifier.tick(T + 30_000);
     expect(sender.sendCalls.length).toBe(1);
-    expect(h.store.posts.get('legend:v8')!.status).toBe('sent');
+    expect(h.store.posts.get('legend:v9')!.status).toBe('sent');
 
     const waiting = createTestHarness();
     waiting.store.state.sinceT = T;
     waiting.store.state.legendMessageId = null;
     waiting.store.posts.set(
-      'legend:v8',
-      postRow({ postKey: 'legend:v8', positionId: null, kind: 'legend', text: 'the v8 legend', status: 'pending' })
+      'legend:v9',
+      postRow({ postKey: 'legend:v9', positionId: null, kind: 'legend', text: 'the v9 legend', status: 'pending' })
     );
     await waiting.notifier.tick(T + 10_000);
     await waiting.notifier.tick(T + 20_000);
-    expect(waiting.store.posts.get('legend:v8')!.status).toBe('skipped_old');
-    expect((waiting.deps.sender as FakeSender).sendCalls.map((c) => c.text)).toEqual([waiting.store.posts.get('legend:v9')!.text]);
+    expect(waiting.store.posts.get('legend:v9')!.status).toBe('skipped_old');
+    expect((waiting.deps.sender as FakeSender).sendCalls.map((c) => c.text)).toEqual([waiting.store.posts.get('legend:v10')!.text]);
+  });
+
+  it('76. Engine version 9: a pc90p position with a target price gives a managed row with targetPrice and a signal with the Target line and no TP1 or TP2. A pc90d position gives a row without the targetPrice key. A TP1 touch of a target signal posts nothing and is still stored.', async () => {
+    const PC90P = SIGNAL_RULES.find((r) => r.tag === 'PC90-TP')!;
+    const T80EP_TP = SIGNAL_RULES.find((r) => r.tag === 'T80-EP-TP')!;
+    const seedBook = (
+      h: ReturnType<typeof createTestHarness>,
+      book: 'pc90p' | 'pc90d' | 't80ep',
+      ruleId: string,
+      exitPlan: TraderPositionRecord['exitPlan']
+    ) =>
+      seedT80d(h, {
+        position: { positionId: `pos-${book}`, book, ruleId, exitPlan },
+        order: { orderId: `ord-entry-${book}`, book, ruleId, positionId: `pos-${book}`, reason: 'v8 price composite on perp 4h bars 41.20 above its 180-day 90th percentile 30.10' },
+      });
+
+    // A target book: the row carries the target, the message prints it in place of TP1 and TP2.
+    const h = createTestHarness();
+    seedBook(h, 'pc90p', 'pc90p-price4-tail-managed-target-perp-4h', { timeStopAt: T + 86_400_000, stopPrice: 0.9518, targetPrice: 1.01 });
+    await h.notifier.tick(T + 10_000);
+    const row = h.store.signals.get('pos-pc90p')!;
+    expect(row.managed).toEqual({ stopPrice: 0.9518, targetPrice: 1.01, entryKind: 'limit' });
+    const post = h.store.posts.get('pos-pc90p:signal')!;
+    expect(post.text).toBe(
+      formatSignalMessage({ signal: row, rule: PC90P, lateMinutes: 0, maxChars: SIGNAL_CONFIG_DEFAULTS.maxMessageChars })
+    );
+    expect(post.text).toContain('RULE: PC90-TP');
+    expect(post.text).toContain('🛑 Stop: 0.9518 (-2.00%)');
+    expect(post.text).toContain('🎯 Target: 1.0100 (+4.00%)');
+    expect(post.text).not.toMatch(/TP1|TP2|SL1|SL2/);
+    expect(h.reasonCalls.map((r) => r.focus)).toEqual(['price4']);
+
+    // A TP1 touch (0.9906) of that signal: stored, never posted. Neither is a later TP2 touch.
+    h.oneMinuteBars.push({ timestamp: T + 60_000, open: 0.9712, high: 0.9910, low: 0.9700, close: 0.9800, volume: 1000 });
+    await h.notifier.tick(T + 130_000);
+    expect(h.store.signals.get('pos-pc90p')!.touches.tp1T).toBe(T + 120_000);
+    expect(h.store.signals.get('pos-pc90p')!.trackedUntil).toBe(T + 120_000);
+    h.oneMinuteBars.push({ timestamp: T + 150_000, open: 0.9800, high: 1.02, low: 0.9790, close: 1.01, volume: 1000 });
+    await h.notifier.tick(T + 230_000);
+    expect(h.store.signals.get('pos-pc90p')!.touches.tp2T).toBe(T + 210_000);
+    expect([...h.store.posts.keys()].filter((k) => k.startsWith('pos-pc90p:touch:'))).toEqual([]);
+
+    // The twin without a target keeps its row exactly as before: no targetPrice key at all, TP1 and TP2 in its message.
+    const twin = createTestHarness();
+    seedBook(twin, 'pc90d', 'pc90d-price4-tail-managed-perp-4h', { timeStopAt: T + 86_400_000, stopPrice: 0.9518 });
+    await twin.notifier.tick(T + 10_000);
+    const twinRow = twin.store.signals.get('pos-pc90d')!;
+    expect(twinRow.managed).toEqual({ stopPrice: 0.9518, entryKind: 'limit' });
+    expect('targetPrice' in twinRow.managed!).toBe(false);
+    const twinText = twin.store.posts.get('pos-pc90d:signal')!.text;
+    expect(twinText).toContain('RULE: PC90-DYN');
+    expect(twinText).toContain('🎯 TP1:');
+    expect(twinText).not.toContain('Target');
+    // Its TP1 touch still posts.
+    twin.oneMinuteBars.push({ timestamp: T + 60_000, open: 0.9712, high: 0.9910, low: 0.9700, close: 0.9800, volume: 1000 });
+    await twin.notifier.tick(T + 130_000);
+    expect([...twin.store.posts.keys()].filter((k) => k.startsWith('pos-pc90d:touch:'))).toEqual([`pos-pc90d:touch:${T + 120_000}`]);
+
+    // The T80-EP-TP rule trades the trend: its reasons come from the trend reading.
+    const ep = createTestHarness();
+    seedBook(ep, 't80ep', 't80ep-trend-tail-episode-target-perp-4h', { timeStopAt: T + 86_400_000, stopPrice: 0.9518, targetPrice: 1.01 });
+    await ep.notifier.tick(T + 10_000);
+    expect(ep.store.signals.get('pos-t80ep')!.managed).toEqual({ stopPrice: 0.9518, targetPrice: 1.01, entryKind: 'limit' });
+    expect(ep.store.posts.get('pos-t80ep:signal')!.text).toContain('RULE: T80-EP-TP');
+    expect(ep.store.posts.get('pos-t80ep:signal')!.text).toContain('🎯 Target: 1.0100 (+4.00%)');
+    expect(ep.reasonCalls.map((r) => r.focus)).toEqual(['trend']);
+    expect(T80EP_TP.managed).toBe(true);
   });
 
   it('75. A t80d position that was entered before the notifier first ran, or that is older than the look-back, gets no row and no post. One first seen more than an hour after its entry is tracked but not posted.', async () => {
