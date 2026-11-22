@@ -13,11 +13,13 @@ from horizon.f1 import fills, lock, stats, trade, verdict
 
 __all__ = [
     "LOST",
+    "OrderRows",
     "Table",
     "build_table",
     "counts",
     "day_values",
     "max_orders_per_minute",
+    "order_rows",
     "returns",
     "select_days",
     "split_by_median",
@@ -27,6 +29,43 @@ __all__ = [
 ]
 
 LOST: int = fills.KINDS.index("lost")
+
+
+@dataclass
+class OrderRows:
+    """Exactly the rows of a trade.DayOrders that build_table reads, with the same names and dtypes, so a DayOrders
+    can be written to disk and read back without keeping the whole simulation in memory."""
+
+    k: np.ndarray  # int32
+    side: np.ndarray  # int8
+    entry_kind: np.ndarray  # int8
+    exit_kind: np.ndarray  # int8
+    net_bps: np.ndarray  # float64
+    gross_bps: np.ndarray  # float64
+    crossed: np.ndarray  # bool
+    entry_sized: np.ndarray  # bool
+    exit_sized: np.ndarray  # bool
+    entry_send_ms: np.ndarray  # int64
+    exit_send_ms: np.ndarray  # int64
+    signals: int
+
+
+def order_rows(do: trade.DayOrders) -> OrderRows:
+    """The fields build_table uses, copied (no view into the DayOrders, which may then be freed)."""
+    return OrderRows(
+        k=np.array(do.k, dtype=np.int32, copy=True),
+        side=np.array(do.side, dtype=np.int8, copy=True),
+        entry_kind=np.array(do.entry_kind, dtype=np.int8, copy=True),
+        exit_kind=np.array(do.exit_kind, dtype=np.int8, copy=True),
+        net_bps=np.array(do.net_bps, dtype=np.float64, copy=True),
+        gross_bps=np.array(do.gross_bps, dtype=np.float64, copy=True),
+        crossed=np.array(do.crossed, dtype=bool, copy=True),
+        entry_sized=np.array(do.entry_sized, dtype=bool, copy=True),
+        exit_sized=np.array(do.exit_sized, dtype=bool, copy=True),
+        entry_send_ms=np.array(do.entry_send_ms, dtype=np.int64, copy=True),
+        exit_send_ms=np.array(do.exit_send_ms, dtype=np.int64, copy=True),
+        signals=int(do.signals),
+    )
 
 
 @dataclass
@@ -52,10 +91,11 @@ class Table:
 
 
 def build_table(
-    orders: Mapping[tuple[dt.date, str], trade.DayOrders],
+    orders: Mapping[tuple[dt.date, str], trade.DayOrders | OrderRows],
     days: Sequence[dt.date],
 ) -> Table:
-    """`days` = the judged days with a model, in date order. For each day (in that order) and each coin of lock.COINS
+    """`days` = the judged days with a model, in date order. The values of `orders` are trade.DayOrders or
+    OrderRows; only the fields OrderRows keeps are read. For each day (in that order) and each coin of lock.COINS
     (in that order) that has an entry in `orders`, its rows are appended in their own order. A key of `orders`
     whose day is not in `days` is a ValueError. A missing (day, coin) contributes nothing.
     """

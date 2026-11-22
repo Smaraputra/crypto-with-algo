@@ -220,8 +220,9 @@ def dry_run(
     with name = "planted" or "unplanted": root = out_dir / name; expect, gaps = write_tape(pattern_dir, root,
     planted); res, fits = runner.execute(root / "tape", expect, gaps, out_dir / f"work_{name}", draws=draws,
     progress=...); for the planted run: oracle = {str(h): oracle_r2(fits[h].real, work, root / "oracle") for h in
-    readings.NULL_HORIZONS_S}; then shutil.rmtree(root / "tape") (the synthetic tape is large; the work folder and
-    the oracle stay). Returns {"draws": draws, "registered": draws == lock.FIT_NULL_DRAWS, "pattern_sha256": {name:
+    readings.NULL_HORIZONS_S}; then shutil.rmtree of root / "tape", work / "features" and work / "sims" (the
+    tape, the feature store and the simulations are large and fully derived; notes, null draws and the oracle
+    stay). Returns {"draws": draws, "registered": draws == lock.FIT_NULL_DRAWS, "pattern_sha256": {name:
     data.sha256_file(pattern_dir / name) for name in PATTERN_FILES}, "oracle": oracle, "verdict":
     verdict_of(planted_res, oracle[str(readings.PLANTED_HORIZON_S)], unplanted_res), "planted": planted_res,
     "unplanted": unplanted_res, "seconds": wall time of the whole call, "peak_rss_mb":
@@ -278,10 +279,10 @@ def dry_run(
             else:
                 unplanted_res = res
         finally:
-            # the synthetic tape (about 4.5 GB) and the feature store (about 2.2 GB) of a run are not needed after
-            # its oracle is computed, and not at all after a failure: freed before the next tape is written or the
-            # error goes on. Notes, null draws and the oracle stay.
-            for spent in (root / "tape", work / "features"):
+            # the synthetic tape (about 4.5 GB), the feature store (about 2.2 GB) and the simulations of a run are
+            # not needed after its oracle is computed, and not at all after a failure: freed before the next tape
+            # is written or the error goes on. Notes, null draws and the oracle stay.
+            for spent in (root / "tape", work / "features", work / "sims"):
                 if spent.exists():
                     shutil.rmtree(spent)
 

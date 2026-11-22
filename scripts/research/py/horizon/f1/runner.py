@@ -357,11 +357,18 @@ def execute(
     def decisions(d: dt.date, c: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         return store.load_decisions(work_path, d, c)
 
+    # the simulations of a killed trades stage are not continued (a CoinState lives across the days), so a sims
+    # folder left behind is freed and the trades stage starts empty
+    sims_dir = work_path / "sims"
+    if sims_dir.exists():
+        shutil.rmtree(sims_dir)
+
     real = {h: fits[h].real for h in lock.HORIZONS_S}
     sims = pipeline.simulate_all(
         real,
         decisions,
         store.trade_grids(tape_path, expect, data.ReadLog(), days=list(judged_dates)),
+        store_dir=sims_dir,
     )
 
     if progress is not None:

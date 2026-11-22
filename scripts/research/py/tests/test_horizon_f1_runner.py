@@ -243,9 +243,10 @@ def test_the_run_hands_on_the_real_fits_and_the_usable_counts(world, monkeypatch
     seen: dict = {}
     real_sim = pipeline.simulate_all
 
-    def sim(real, decisions, grids, specs=None):
+    def sim(real, decisions, grids, specs=None, store_dir=None):
         seen["real"] = real
-        return real_sim(real, decisions, grids, specs)
+        seen["store_dir"] = store_dir
+        return real_sim(real, decisions, grids, specs, store_dir=store_dir)
 
     def stop(fits, sims, kept, usable_counts, days=None):
         seen["fits"], seen["usable"] = fits, usable_counts
@@ -256,10 +257,22 @@ def test_the_run_hands_on_the_real_fits_and_the_usable_counts(world, monkeypatch
     monkeypatch.setattr(runner.pipeline, "assemble", stop)
     with pytest.raises(_Stop):
         runner.execute(world["tape"], world["expect"], [], world["work"], draws=1, span=SPAN, judged=JUDGED)
+    assert seen["store_dir"] == world["work"] / "sims"
     for h in lock.HORIZONS_S:
         assert seen["real"][h] is seen["fits"][h].real
     notes = world["res"]["notes"]
     assert seen["usable"] == {(d, c): int(notes[d.isoformat()][c]["usable"]) for d in JUDGED for c in lock.COINS}
+
+
+def test_a_stale_sims_folder_of_a_killed_attempt_is_redone(world):
+    # a run killed during the trades stage leaves work/sims; the next start removes it and computes from day one
+    stale = world["work"] / "sims"
+    assert stale.is_dir()  # the first run wrote its simulations here
+    (stale / "stale.txt").write_text("leftover")
+    res, _ = runner.execute(world["tape"], world["expect"], [], world["work"], draws=1, span=SPAN, judged=JUDGED)
+    assert not (stale / "stale.txt").exists()
+    assert stale.is_dir()  # the trades stage restarted on a fresh sims folder
+    assert json.dumps(res, sort_keys=True, allow_nan=True) == json.dumps(world["res"], sort_keys=True, allow_nan=True)
 
 
 def test_a_work_folder_serves_one_run(world, tmp_path):
@@ -595,6 +608,7 @@ def test_dry_run_judges_against_the_oracle_and_marks_a_smoke_run(tmp_path, monke
 
     def fake_execute(tape, expect, gaps, work, *, draws, progress=None):
         (work / "features").mkdir(parents=True)
+        (work / "sims").mkdir(parents=True)
         planted = written[-1][0]
         return (_result(r2_10=0.0098) if planted else _result(r2_10=0.0, gate_10=False)), {
             h: type("F", (), {"real": h})() for h in readings.NULL_HORIZONS_S
@@ -607,9 +621,10 @@ def test_dry_run_judges_against_the_oracle_and_marks_a_smoke_run(tmp_path, monke
     assert res["registered"] is False and res["draws"] == 1 and res["seed"] == synth.SEED
     assert res["oracle"]["10"] == 0.01 and res["verdict"]["pass"] is True
     assert written == [(True, synth.SEED), (False, synth.SEED)]
-    for name in ("planted", "unplanted"):  # tape and features are gone after each run
+    for name in ("planted", "unplanted"):  # tape, features and sims are gone after each run
         assert not (tmp_path / "a" / name / "tape").exists()
         assert not (tmp_path / "a" / f"work_{name}" / "features").exists()
+        assert not (tmp_path / "a" / f"work_{name}" / "sims").exists()
     assert dry.dry_run(pat, tmp_path / "b", draws=lock.FIT_NULL_DRAWS)["registered"] is True
     # an oracle far above the pipeline's R2 fails the dry run: the oracle, not the pipeline's own R2, is the bar
     monkeypatch.setattr(dry, "oracle_r2", lambda real, work, odir: 0.03)
@@ -632,9 +647,10 @@ def test_dry_run_judges_against_the_oracle_and_marks_a_smoke_run(tmp_path, monke
         dry.dry_run(pat, tmp_path / "g", draws=1)
     (pat / dry.PATTERN_FILES[3]).write_bytes(dry.PATTERN_FILES[3].encode())
 
-    # a run that fails still frees its tape and features
+    # a run that fails still frees its tape, features and sims
     def broken(tape, expect, gaps, work, *, draws, progress=None):
         (work / "features").mkdir(parents=True)
+        (work / "sims").mkdir(parents=True)
         raise RuntimeError("boom")
 
     monkeypatch.setattr(dry.runner, "execute", broken)
@@ -642,3 +658,4 @@ def test_dry_run_judges_against_the_oracle_and_marks_a_smoke_run(tmp_path, monke
         dry.dry_run(pat, tmp_path / "f", draws=1)
     assert not (tmp_path / "f" / "planted" / "tape").exists()
     assert not (tmp_path / "f" / "work_planted" / "features").exists()
+    assert not (tmp_path / "f" / "work_planted" / "sims").exists()

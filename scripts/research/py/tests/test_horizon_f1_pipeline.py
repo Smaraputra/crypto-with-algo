@@ -436,6 +436,146 @@ def test_model_days(kept):
     assert math.isfinite(len(all_days))
 
 
+def _assert_tables_equal(a: report.Table, b: report.Table) -> None:
+    assert a.n_days == b.n_days and a.signals == b.signals
+    for name in (
+        "day",
+        "coin",
+        "k",
+        "side",
+        "lost",
+        "entry_kind",
+        "exit_kind",
+        "net",
+        "gross",
+        "crossed",
+        "entry_sized",
+        "exit_sized",
+        "entry_send_ms",
+        "exit_send_ms",
+    ):
+        x, y = getattr(a, name), getattr(b, name)
+        assert x.dtype == y.dtype, name
+        assert np.array_equal(x, y, equal_nan=True), name
+
+
+def test_simulate_all_with_store_dir_matches_the_in_memory_result(fits, sims, tmp_path):
+    # the key test: the disk store gives bit-identical tables and the identical assemble result
+    mem, _ = sims
+    real = {h: fits[h].real for h in lock.HORIZONS_S}
+    stored = pipeline.simulate_all(
+        real,
+        decisions,
+        ((d, {c: flat_grid(d) for c in lock.COINS}) for d in DAYS),
+        store_dir=tmp_path / "sims",
+    )
+    assert set(stored) == set(mem)
+    assert all(isinstance(v, pipeline.SimStore) for v in stored.values())
+
+    md = pipeline.model_days({FIRST + dt.timedelta(days=i): i in KEPT_INDEX for i in range(readings.SPAN_DAYS)}, DAYS)
+    for name in mem:
+        assert set(stored[name].keys()) == set(mem[name].keys())
+        _assert_tables_equal(report.build_table(stored[name], md), report.build_table(mem[name], md))
+
+    kept = {FIRST + dt.timedelta(days=i): i in KEPT_INDEX for i in range(readings.SPAN_DAYS)}
+    usable_counts = {(d, c): int(np.count_nonzero(block(d, c).usable)) for d in md for c in lock.COINS}
+    res_mem = pipeline.assemble(fits, mem, kept, usable_counts, days=DAYS)
+    res_disk = pipeline.assemble(fits, stored, kept, usable_counts, days=DAYS)
+    assert json.dumps(res_disk, sort_keys=True, allow_nan=True) == json.dumps(res_mem, sort_keys=True, allow_nan=True)
+
+
+def test_simstore_keys_lookup_and_files(fits, sims, tmp_path):
+    mem, _ = sims
+    real = {h: fits[h].real for h in lock.HORIZONS_S}
+    store_dir = tmp_path / "sims"
+    stored = pipeline.simulate_all(
+        real,
+        decisions,
+        ((d, {c: flat_grid(d) for c in lock.COINS}) for d in DAYS),
+        store_dir=store_dir,
+    )
+    first = next(iter(stored.values()))
+    key = next(iter(first))
+    assert key in first and len(first) == len(first.keys()) == len(set(first))
+    rows = first[key]
+    assert isinstance(rows, report.OrderRows)
+    with pytest.raises(KeyError):
+        first[(dt.date(1999, 1, 1), "BTC")]
+
+    # the file of a key holds exactly the 11 arrays and signals, with the DayOrders dtypes
+    spec_name = next(name for name in stored if len(stored[name]) > 0)
+    spec_index = [spec.name for spec in pipeline.sim_specs()].index(spec_name)
+    spec_dir = store_dir / f"{spec_index:02d}"
+    day, coin = next(k for k in stored[spec_name] if len(stored[spec_name][k].k) > 0)
+    file = spec_dir / f"{day.isoformat()}_{coin}.npz"
+    want_names = {
+        "k",
+        "side",
+        "entry_kind",
+        "exit_kind",
+        "net_bps",
+        "gross_bps",
+        "crossed",
+        "entry_sized",
+        "exit_sized",
+        "entry_send_ms",
+        "exit_send_ms",
+        "signals",
+    }
+    with np.load(file) as fdata:
+        assert set(fdata.files) == want_names
+        want_dtypes = {
+            "k": np.int32,
+            "side": np.int8,
+            "entry_kind": np.int8,
+            "exit_kind": np.int8,
+            "net_bps": np.float64,
+            "gross_bps": np.float64,
+            "crossed": np.bool_,
+            "entry_sized": np.bool_,
+            "exit_sized": np.bool_,
+            "entry_send_ms": np.int64,
+            "exit_send_ms": np.int64,
+        }
+        for name, dtype in want_dtypes.items():
+            assert fdata[name].dtype == np.dtype(dtype), name
+        # the file rows equal the in-memory rows of the same spec, day and coin
+        do = mem[spec_name][(day, coin)]
+        for name in want_dtypes:
+            assert np.array_equal(fdata[name], getattr(do, name), equal_nan=True), name
+
+
+def test_simulate_all_store_dir_must_not_exist(fits, tmp_path):
+    store_dir = tmp_path / "sims"
+    store_dir.mkdir()
+    real = {h: fits[h].real for h in lock.HORIZONS_S}
+    with pytest.raises(ValueError, match="store_dir"):
+        pipeline.simulate_all(
+            real,
+            decisions,
+            ((d, {c: flat_grid(d) for c in lock.COINS}) for d in DAYS[:1]),
+            store_dir=store_dir,
+        )
+    assert store_dir.is_dir()  # never deleted here
+
+
+def test_a_simulation_file_is_written_once(fits, tmp_path):
+    real = {h: fits[h].real for h in lock.HORIZONS_S}
+    stored = pipeline.simulate_all(
+        real,
+        decisions,
+        ((d, {c: flat_grid(d) for c in lock.COINS}) for d in DAYS[:1]),
+        store_dir=tmp_path / "sims",
+    )
+    name = next(iter(stored))
+    store = stored[name]
+    day, coin = next(iter(store))
+    spec_dir = tmp_path / "sims" / "00"
+    rows = store[(day, coin)]
+    with pytest.raises(ValueError, match="already exists"):
+        pipeline._save_order_rows(spec_dir, day, coin, rows)
+
+
 def test_imports_stay_inside_the_package():
     text = Path(pipeline.__file__).read_text(encoding="utf-8")
     tree = ast.parse(text)
@@ -450,5 +590,14 @@ def test_imports_stay_inside_the_package():
                 assert {alias.name for alias in node.names} <= allowed
             else:
                 seen.add(node.module)
-    assert seen <= {"__future__", "collections.abc", "dataclasses", "datetime", "math", "numpy", "typing"}, seen
+    assert seen <= {
+        "__future__",
+        "collections.abc",
+        "dataclasses",
+        "datetime",
+        "math",
+        "numpy",
+        "pathlib",
+        "typing",
+    }, seen
     assert "open(" not in text and "print(" not in text

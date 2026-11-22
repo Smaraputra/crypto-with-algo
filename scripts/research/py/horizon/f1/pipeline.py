@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
 
@@ -15,6 +16,7 @@ __all__ = [
     "HorizonFits",
     "MODELS",
     "SimSpec",
+    "SimStore",
     "assemble",
     "fit_all",
     "forecast_bps",
@@ -216,12 +218,81 @@ def forecast_bps(day: gate.DayResult, coin: str, model: str) -> np.ndarray | Non
 Decisions = Callable[[dt.date, str], tuple[np.ndarray, np.ndarray, np.ndarray]]
 
 
+class SimStore(Mapping):
+    """The simulated orders of one spec, on disk: read-only Mapping[(day, coin), report.OrderRows] that loads the
+    npz file of a key on __getitem__ (an unknown key is a KeyError) and holds nothing but its key set in memory."""
+
+    def __init__(self, spec_dir: Path, keys: Iterable[tuple[dt.date, str]]) -> None:
+        self._dir = Path(spec_dir)
+        self._keys = tuple(keys)
+        self._set = set(self._keys)
+
+    def __getitem__(self, key: tuple[dt.date, str]) -> report.OrderRows:
+        if key not in self._set:
+            raise KeyError(key)
+        day, coin = key
+        with np.load(self._dir / f"{day.isoformat()}_{coin}.npz") as f:
+            return report.OrderRows(
+                k=f["k"],
+                side=f["side"],
+                entry_kind=f["entry_kind"],
+                exit_kind=f["exit_kind"],
+                net_bps=f["net_bps"],
+                gross_bps=f["gross_bps"],
+                crossed=f["crossed"],
+                entry_sized=f["entry_sized"],
+                exit_sized=f["exit_sized"],
+                entry_send_ms=f["entry_send_ms"],
+                exit_send_ms=f["exit_send_ms"],
+                signals=int(f["signals"]),
+            )
+
+    def __iter__(self):
+        return iter(self._keys)
+
+    def __len__(self) -> int:
+        return len(self._keys)
+
+
+def _save_order_rows(spec_dir: Path, day: dt.date, coin: str, rows: report.OrderRows) -> None:
+    """np.savez (NOT compressed) at spec_dir / "{day}_{coin}.npz", written to a temporary name in the same folder and
+    renamed, like store.save_features. An existing file is a ValueError (a simulation is written once)."""
+    path = spec_dir / f"{day.isoformat()}_{coin}.npz"
+    if path.exists():
+        raise ValueError(f"simulation file already exists: {path}")
+    spec_dir.mkdir(parents=True, exist_ok=True)
+    tmp_path = spec_dir / f".tmp_{path.name}"
+    try:
+        np.savez(
+            tmp_path,
+            k=rows.k,
+            side=rows.side,
+            entry_kind=rows.entry_kind,
+            exit_kind=rows.exit_kind,
+            net_bps=rows.net_bps,
+            gross_bps=rows.gross_bps,
+            crossed=rows.crossed,
+            entry_sized=rows.entry_sized,
+            exit_sized=rows.exit_sized,
+            entry_send_ms=rows.entry_send_ms,
+            exit_send_ms=rows.exit_send_ms,
+            signals=rows.signals,
+        )
+        tmp_path.replace(path)
+    except BaseException:
+        if tmp_path.exists():
+            tmp_path.unlink()
+        raise
+
+
 def simulate_all(
     real: Mapping[int, gate.HorizonFit],
     decisions: Decisions,
     grids: Iterable[tuple[dt.date, Mapping[str, grid.VenueGrid]]],
     specs: Sequence[SimSpec] | None = None,
-) -> dict[str, dict[tuple[dt.date, str], trade.DayOrders]]:
+    *,
+    store_dir: Path | None = None,
+) -> dict[str, Mapping[tuple[dt.date, str], trade.DayOrders | report.OrderRows]]:
     """`real[h]` = the real fit of horizon h with its days kept. `grids` yields (day, {coin: Lighter grid of that day
     and the next}) in date order (store.trade_grids). For every yielded day, every spec (default sim_specs()) and
     every coin of lock.COINS: find the DayResult of that day in real[spec.horizon_s].days (none: the day has no
@@ -229,13 +300,26 @@ def simulate_all(
     usable = decisions(day, coin) (called once per coin and day, not once per spec); the orders are
     trade.simulate_day(g, day, f, spread, st, usable, trade.Settings(spec.horizon_s, spec.delay_ms, spec.threshold),
     state) with ONE trade.CoinState per (spec.name, coin) that lives across the days (R6.2). Result:
-    {spec.name: {(day, coin): DayOrders}} with an entry for every simulated (day, coin),
-    also when it has no order."""
+    {spec.name: {(day, coin): DayOrders}} with an entry for every simulated (day, coin), also when it has no order.
+    With store_dir (which must not exist yet, ValueError otherwise): the same result on disk, one npz file per
+    (spec index, day, coin) under store_dir / "{spec index:02d}", and {spec.name: SimStore} is returned; nothing but
+    the key sets is kept in memory. Simulations restart from day one (a CoinState lives across days), so a store_dir
+    left by a killed attempt is never continued: remove it before the call."""
     all_specs = sim_specs() if specs is None else tuple(specs)
     states: dict[tuple[str, str], trade.CoinState] = {
         (spec.name, coin): trade.CoinState() for spec in all_specs for coin in lock.COINS
     }
-    results: dict[str, dict[tuple[dt.date, str], trade.DayOrders]] = {spec.name: {} for spec in all_specs}
+    results: dict[str, dict[tuple[dt.date, str], trade.DayOrders]] | None = (
+        None if store_dir is not None else {spec.name: {} for spec in all_specs}
+    )
+    store_keys: dict[str, list[tuple[dt.date, str]]] | None = None
+    store_path: Path | None = None
+    if store_dir is not None:
+        store_path = Path(store_dir)
+        if store_path.exists():
+            raise ValueError(f"store_dir already exists: {store_path}")
+        store_path.mkdir(parents=True)
+        store_keys = {spec.name: [] for spec in all_specs}
 
     horizon_days: dict[int, dict[dt.date, gate.DayResult]] = {
         h: {dr.day: dr for dr in hf.days} for h, hf in real.items()
@@ -243,7 +327,7 @@ def simulate_all(
 
     for day, coin_grids in grids:
         coin_decisions: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
-        for spec in all_specs:
+        for spec_index, spec in enumerate(all_specs):
             dr = horizon_days.get(spec.horizon_s, {}).get(day)
             if dr is None:
                 continue
@@ -258,8 +342,19 @@ def simulate_all(
                 g = coin_grids[coin]
                 state = states[(spec.name, coin)]
                 orders = trade.simulate_day(g, day, f, spread, st, usable, settings, state)
-                results[spec.name][(day, coin)] = orders
+                if store_keys is not None:
+                    assert store_path is not None
+                    _save_order_rows(store_path / f"{spec_index:02d}", day, coin, report.order_rows(orders))
+                    store_keys[spec.name].append((day, coin))
+                else:
+                    assert results is not None
+                    results[spec.name][(day, coin)] = orders
 
+    if store_keys is not None:
+        assert store_path is not None
+        spec_dirs = {spec.name: store_path / f"{i:02d}" for i, spec in enumerate(all_specs)}
+        return {name: SimStore(spec_dirs[name], keys) for name, keys in store_keys.items()}
+    assert results is not None
     return results
 
 
@@ -315,7 +410,7 @@ def model_days(kept: Mapping[dt.date, bool], days: Sequence[dt.date] | None = No
 
 def assemble(
     fits: Mapping[int, HorizonFits],
-    sims: Mapping[str, Mapping[tuple[dt.date, str], trade.DayOrders]],
+    sims: Mapping[str, Mapping[tuple[dt.date, str], trade.DayOrders | report.OrderRows]],
     kept: Mapping[dt.date, bool],
     usable_counts: Mapping[tuple[dt.date, str], int],
     days: Sequence[dt.date] | None = None,
