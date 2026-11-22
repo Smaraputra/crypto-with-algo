@@ -8,6 +8,7 @@ import { describe, expect, it } from 'vitest';
 import { SCORER_CONFIG_VERSION } from '@/lib/signals/config-version';
 import { makeTestSetup } from '@/test/trader-engine-fakes';
 import { TraderEngine } from './engine';
+import { targetPriceOf } from './execution';
 import type { PerpScoreOutcome } from './perp-score';
 import { PC90D_RULE, PC90P_RULE, T80D_RULE, T80E_RULE, T80EP_RULE, type TailRuleConfig } from './rules-tail';
 import type { StopUnit } from './stop-unit';
@@ -400,5 +401,165 @@ describe('engine version 9: the take-profit books', () => {
     expect(p.exitPlan).toEqual({ timeStopAt: T + 6 * BAR, stopPrice: 102 });
     await tickAt(setup, engine, T + 79_000, [97.0, 97.1]);
     expect(p.status).toBe('open');
+  });
+  it('11. F3: a limit exit that expires inside the latency of a target cancel is followed by one market close, take profit', async () => {
+    const setup = setupBooks([PCP]);
+    const engine = new TraderEngine(setup.config, setup.deps);
+    await engine.start(T);
+    const p = await openLong(setup, engine, 'pc90p');
+
+    await tickAt(setup, engine, T + 6 * BAR, [101.9, 102.0]);
+    const limit = exitOrdersOf(setup, 'pc90p')[0];
+    expect(limit).toMatchObject({ type: 'limit', status: 'resting' });
+    const rest = T + 6 * BAR + 900_000;
+
+    // The target cancel is asked 50 ms before the order's own expiry, so the expiry lands first.
+    await tickAt(setup, engine, T + 6 * BAR + 1000, [101.9, 102.0]);
+    await tickAt(setup, engine, rest - 1000, [101.9, 102.0]);
+    await tickAt(setup, engine, rest - 50, [102.0, 102.1]);
+    expect(setup.logs.some((l) => l.data.event === 'pending_exit_cancel' && l.data.cause === 'target')).toBe(true);
+    expect(p.status).toBe('open');
+    await tickAt(setup, engine, rest + 10, [102.0, 102.1]);
+    await tickAt(setup, engine, rest + 1000, [102.0, 102.1]);
+
+    expect(limit.status).toBe('expired');
+    expect(p.status).toBe('closed');
+    expect(p.exitReason).toBe('take profit');
+    const exits = exitOrdersOf(setup, 'pc90p');
+    expect(exits).toHaveLength(2);
+    expect(exits[1]).toMatchObject({ type: 'market', reason: 'take profit', status: 'filled', replacesOrderId: limit.orderId });
+  });
+
+  it('12. F4: a target-cancelled information exit that meets a kill writes no exit_lost, logs target_blocked_by_kill and sends nothing, and after the unkill the position closes as take profit', async () => {
+    const setup = setupBooks([PCP]);
+    const engine = new TraderEngine(setup.config, setup.deps);
+    await engine.start(T);
+    const p = await openLong(setup, engine, 'pc90p');
+
+    // The composite falls back inside its 70th percentile at the next close: an information exit rests as a limit at the ask.
+    setup.setScoreOutcomes([scored(T, 'BTCUSDT', 0, 1, 101.95), scored(T, 'ETHUSDT', 0, 0, 50), scored(T, 'SOLUSDT', 0, 0, 20)]);
+    await tickAt(setup, engine, T + BAR + 75_000, [101.9, 102.2]);
+    await tickAt(setup, engine, T + BAR + 76_000, [101.9, 102.2]);
+    setup.setScoreOutcomes([]);
+    const limit = exitOrdersOf(setup, 'pc90p')[0];
+    expect(limit).toMatchObject({ type: 'limit', status: 'resting', limitPrice: 102.2 });
+    expect(limit.reason).toMatch(/^reading fell back/);
+
+    // The target is touched but not passed through: the target cancels the information exit.
+    await tickAt(setup, engine, T + BAR + 77_000, [102.0, 102.3]);
+    expect(setup.logs.some((l) => l.data.event === 'pending_exit_cancel' && l.data.cause === 'target')).toBe(true);
+
+    // A kill is up when the cancel lands: nothing is sent and the exit is not recorded as lost.
+    setup.store.state.killed = true;
+    await tickAt(setup, engine, T + BAR + 78_000, [102.0, 102.3]);
+    await tickAt(setup, engine, T + BAR + 79_000, [102.0, 102.3]);
+    expect(p.status).toBe('open');
+    expect(limit.status).toBe('cancelled');
+    expect(exitOrdersOf(setup, 'pc90p')).toHaveLength(1);
+    expect(setup.logs.some((l) => l.data.event === 'target_blocked_by_kill')).toBe(true);
+    expect(setup.store.audit.some((a) => a.kind === 'exit_lost')).toBe(false);
+
+    setup.store.state.killed = false;
+    await tickAt(setup, engine, T + BAR + 80_000, [102.0, 102.3]);
+    expect(p.status).toBe('closed');
+    expect(p.exitReason).toBe('take profit');
+  });
+  it('13. F5a: a market fallback entry (the limit rested unfilled) carries the target of its own fill', async () => {
+    const setup = setupBooks([PCP]);
+    const engine = new TraderEngine(setup.config, setup.deps);
+    await engine.start(T);
+    setup.setScoreOutcomes([scored(T - BAR, 'BTCUSDT', 0, 15, 100.05), ...quiet()]);
+    // The limit buy rests at the bid 100.0 and the market never trades through it.
+    await tickAt(setup, engine, T + 75_000, [100.0, 100.2]);
+    await tickAt(setup, engine, T + 76_000, [100.5, 100.6]);
+    await tickAt(setup, engine, T + 77_000, [100.5, 100.6]);
+    await tickAt(setup, engine, T + 75_000 + 900_000 + 1000, [100.5, 100.6]);
+    await tickAt(setup, engine, T + 75_000 + 900_000 + 2000, [100.5, 100.6]);
+    setup.setScoreOutcomes([]);
+    const entries = setup.store.orders.filter((o) => o.book === 'pc90p' && o.role === 'entry');
+    expect(entries.map((o) => [o.type, o.status])).toEqual([['limit', 'expired'], ['market', 'filled']]);
+    const p = setup.store.positions.find((x) => x.book === 'pc90p')!;
+    expect(p.status).toBe('open');
+    expect(p.entryPrice).toBeGreaterThan(100.5);
+    expect(p.exitPlan.stopPrice as number).toBeLessThan(p.entryPrice);
+    expect(p.exitPlan.targetPrice).toBe(targetPriceOf('long', p.entryPrice, 0.02, 0.1));
+    expect(p.exitPlan.targetPrice as number).toBeGreaterThan(p.entryPrice);
+  });
+
+  it('14. F5b: a re-entry at market after a signal cancel carries the target of its own fill', async () => {
+    const setup = setupBooks([PCP]);
+    const engine = new TraderEngine(setup.config, setup.deps);
+    await engine.start(T);
+    const first = await openLong(setup, engine, 'pc90p');
+    // The composite crosses to -25: the long's information exit rests, the short signal plans a re-entry.
+    setup.setScoreOutcomes([scored(T, 'BTCUSDT', 0, -25, 101), scored(T, 'ETHUSDT', 0, 0, 50), scored(T, 'SOLUSDT', 0, 0, 20)]);
+    await tickAt(setup, engine, T + BAR + 75_000, [101.0, 101.2]);
+    await tickAt(setup, engine, T + BAR + 76_000, [101.0, 101.2]);
+    setup.setScoreOutcomes([]);
+    expect(setup.store.audit.some((a) => a.kind === 'reentry_planned' && a.book === 'pc90p')).toBe(true);
+    await tickAt(setup, engine, T + BAR + 77_000, [101.0, 101.2]);
+    expect(first.status).toBe('closed');
+    const second = setup.store.positions.find((x) => x.book === 'pc90p' && x.status === 'open')!;
+    expect(second.side).toBe('short');
+    const entries = setup.store.orders.filter((o) => o.book === 'pc90p' && o.role === 'entry');
+    expect(entries[entries.length - 1]).toMatchObject({ type: 'market', status: 'filled' });
+    expect(second.exitPlan.targetPrice).toBe(targetPriceOf('short', second.entryPrice, 0.02, 0.1));
+    expect(second.exitPlan.targetPrice as number).toBeLessThan(second.entryPrice);
+    expect(second.exitPlan.stopPrice as number).toBeGreaterThan(second.entryPrice);
+  });
+
+  it('15. F5c: a limit exit that fills inside the latency of a target cancel closes the position once, with its own reason and no market close', async () => {
+    const setup = setupBooks([PCP]);
+    const engine = new TraderEngine(setup.config, setup.deps);
+    await engine.start(T);
+    const p = await openLong(setup, engine, 'pc90p');
+    await tickAt(setup, engine, T + 6 * BAR, [101.9, 102.0]);
+    const limit = exitOrdersOf(setup, 'pc90p')[0];
+    expect(limit).toMatchObject({ type: 'limit', status: 'resting', limitPrice: 102 });
+    await tickAt(setup, engine, T + 6 * BAR + 1000, [101.9, 102.0]);
+    await tickAt(setup, engine, T + 6 * BAR + 2000, [102.0, 102.1]);
+    expect(setup.logs.some((l) => l.data.event === 'pending_exit_cancel' && l.data.cause === 'target')).toBe(true);
+    // The bid trades through the limit before the cancel lands.
+    await tickAt(setup, engine, T + 6 * BAR + 2050, [102.5, 102.6]);
+    await tickAt(setup, engine, T + 6 * BAR + 3000, [102.5, 102.6]);
+    await tickAt(setup, engine, T + 6 * BAR + 4000, [102.5, 102.6]);
+    expect(p.status).toBe('closed');
+    expect(p.exitReason).toBe('time stop reached');
+    const exits = exitOrdersOf(setup, 'pc90p');
+    expect(exits).toHaveLength(1);
+    expect(exits[0]).toMatchObject({ type: 'limit', status: 'filled' });
+    expect(setup.store.audit.filter((a) => a.kind === 'position_closed' && a.book === 'pc90p')).toHaveLength(1);
+  });
+
+  it('16. F6: two books that share a rule id are refused at construction', () => {
+    const setup = setupBooks([]);
+    const base = setup.config.books[0];
+    const twice = () =>
+      new TraderEngine(
+        { ...setup.config, books: [{ ...base, book: 'pc90p', rule: PC90P_RULE }, { ...base, book: 'pc90d', rule: { ...PC90D_RULE, ruleId: PC90P_RULE.ruleId } }] },
+        setup.deps
+      );
+    expect(twice).toThrow(RangeError);
+    expect(twice).toThrow(`rule id ${PC90P_RULE.ruleId} is used by more than one book`);
+  });
+
+  it('17. F2 (known limit, pinned): a time-stop limit exit rejected would_cross while the bid is at the target closes by its market fallback with the time stop reason, not take profit, in one exit', async () => {
+    const setup = setupBooks([PCP]);
+    const engine = new TraderEngine(setup.config, setup.deps);
+    await engine.start(T);
+    const p = await openLong(setup, engine, 'pc90p');
+    await tickAt(setup, engine, T + 6 * BAR, [101.9, 102.0]);
+    const limit = exitOrdersOf(setup, 'pc90p')[0];
+    expect(limit).toMatchObject({ type: 'limit', status: 'resting', limitPrice: 102 });
+    await tickAt(setup, engine, T + 6 * BAR + 50, [102.3, 102.4]);
+    await tickAt(setup, engine, T + 6 * BAR + 1000, [102.3, 102.4]);
+    expect(limit).toMatchObject({ status: 'rejected', closeReason: 'would_cross' });
+    expect(p.status).toBe('closed');
+    expect(p.exitReason).toBe('time stop reached');
+    const exits = exitOrdersOf(setup, 'pc90p');
+    expect(exits).toHaveLength(2);
+    expect(exits[1]).toMatchObject({ type: 'market', status: 'filled', replacesOrderId: limit.orderId });
+    expect(exits[1].reason).toBe('time stop reached');
+    expect(exits.some((o) => o.reason === 'take profit')).toBe(false);
   });
 });

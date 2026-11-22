@@ -156,7 +156,7 @@ function assertExitPlan(plan: unknown): TraderExitPlan {
     (hasTrail && !keys.includes('trail')) ||
     (hasTarget && !keys.includes('targetPrice'))
   ) {
-    throw new TypeError('exitPlan must have exactly the fields timeStopAt and stopPrice');
+    throw new TypeError('exitPlan must have exactly the fields timeStopAt and stopPrice, and optionally trail and targetPrice');
   }
   const { timeStopAt, stopPrice } = plan as { timeStopAt: unknown; stopPrice: unknown };
   if (timeStopAt !== null && (typeof timeStopAt !== 'number' || !Number.isFinite(timeStopAt))) {

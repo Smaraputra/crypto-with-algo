@@ -734,8 +734,13 @@ export class TraderEngine {
     };
     this.deps = deps;
     const targetIds = new Set<string>();
+    const seenRuleIds = new Set<string>();
     for (const b of this.config.books) {
       const r = b.rule;
+      if (r !== undefined && r !== null) {
+        if (seenRuleIds.has(r.ruleId)) throw new RangeError(`rule id ${r.ruleId} is used by more than one book`);
+        seenRuleIds.add(r.ruleId);
+      }
       if ((r?.kind === 'tail' || r?.kind === 'flip') && r.managed?.target !== undefined) targetIds.add(r.ruleId);
     }
     this.targetRuleIds = targetIds.size > 0 ? targetIds : undefined;
