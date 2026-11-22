@@ -6,10 +6,13 @@ import { isAdminOnlyPage } from './policy';
 
 /**
  * Static coverage for the admin page policy: every page under src/app whose
- * URL isAdminOnlyPage must call requireAdmin itself or be covered by an
- * ancestor layout that does (up to but excluding the route group folder);
- * and no open page may sit under a guarding layout, which is what would catch
- * a /journal layout swallowing the open /journal/notes page.
+ * URL isAdminOnlyPage must call requireAdmin and redirect to /market in the
+ * page file itself. A guarding layout does NOT count: Next does not render a
+ * layout the client says it already holds (the Next-Router-State-Tree header
+ * of an RSC request), so a layout-only check can be skipped by a crafted
+ * request (reproduced on /research/lab-v4, 2026-11-22). Layouts may still
+ * guard as a second line. No open page may sit under a guarding layout, which
+ * is what would catch a /journal layout swallowing the open /journal/notes page.
  */
 
 const APP_ROOT = join(__dirname, '..', '..', 'app');
@@ -75,10 +78,9 @@ describe('admin page coverage', () => {
 
   it.each(pages)('%s enforces the policy', ({ file, path, source, guardedLayouts }) => {
     if (isAdminOnlyPage(path)) {
-      const covered = source.includes('requireAdmin(') || guardedLayouts.length > 0;
       expect(
-        covered,
-        `${file} (${path}) is admin-only and must call requireAdmin or sit under a guarding layout`
+        source.includes('requireAdmin(') && source.includes("redirect('/market')"),
+        `${file} (${path}) is admin-only and must call requireAdmin and redirect('/market') in the page itself (a layout guard can be skipped)`
       ).toBe(true);
     } else {
       expect(
