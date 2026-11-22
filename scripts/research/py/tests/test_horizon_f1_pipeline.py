@@ -4,6 +4,7 @@ modules it wires (each of which has its own reference test)."""
 from __future__ import annotations
 
 import ast
+import dataclasses
 import datetime as dt
 import json
 import math
@@ -597,6 +598,126 @@ def test_a_simulation_file_is_written_once(fits, tmp_path):
     rows = store[(day, coin)]
     with pytest.raises(ValueError, match="already exists"):
         pipeline._save_order_rows(spec_dir, day, coin, rows)
+
+
+def _distinct_day_orders(n: int = 8) -> trade.DayOrders:
+    assert n == 8, "n must be 8"
+    return trade.DayOrders(
+        k=np.array([100, 250, 400, 550, 700, 850, 1000, 1150], dtype=np.int32),
+        side=np.array([1, -1, 1, -1, 1, -1, 1, -1], dtype=np.int8),
+        forecast=np.array([2.5, -1.8, 0.5, 3.2, -4.1, 1.0, 2.2, -0.9], dtype=np.float64),
+        cost=np.full(8, 1.2, dtype=np.float64),
+        entry_send_ms=np.array(
+            [1_000_100, 1_010_100, 1_020_100, 1_030_100, 1_040_100, 1_050_100, 1_060_100, 1_070_100],
+            dtype=np.int64,
+        ),
+        exit_send_ms=np.array(
+            [1_005_100, 1_015_100, -1, 1_035_100, 1_045_100, -1, 1_065_100, 1_075_100],
+            dtype=np.int64,
+        ),
+        entry_kind=np.array([0, 1, 4, 2, 3, 4, 0, 1], dtype=np.int8),
+        exit_kind=np.array([1, 2, -1, 3, 0, -1, 2, 3], dtype=np.int8),
+        entry_idx=np.array([10, 20, -1, 40, 50, -1, 70, 80], dtype=np.int64),
+        exit_idx=np.array([15, 25, -1, 45, 55, -1, 75, 85], dtype=np.int64),
+        entry_price=np.array([100.0, 102.0, np.nan, 104.0, 106.0, np.nan, 108.0, 110.0], dtype=np.float64),
+        exit_price=np.array([101.0, 103.0, np.nan, 105.0, 107.0, np.nan, 109.0, 111.0], dtype=np.float64),
+        entry_mid=np.array([100.05, 102.05, np.nan, 104.05, 106.05, np.nan, 108.05, 110.05], dtype=np.float64),
+        exit_mid=np.array([101.05, 103.05, np.nan, 105.05, 107.05, np.nan, 109.05, 111.05], dtype=np.float64),
+        entry_sized=np.array([True, True, False, False, True, False, False, True], dtype=bool),
+        exit_sized=np.array([False, True, True, False, False, False, True, True], dtype=bool),
+        net_bps=np.array([1.5, -3.2, np.nan, 5.0, -1.1, np.nan, 4.4, 8.0], dtype=np.float64),
+        gross_bps=np.array([2.0, -2.8, np.nan, 6.2, -0.5, np.nan, 5.1, 9.5], dtype=np.float64),
+        crossed=np.array([True, False, False, True, False, False, True, False], dtype=bool),
+        free_ms=np.array(
+            [1_006_000, 1_016_000, 1_020_100, 1_036_000, 1_046_000, 1_050_100, 1_066_000, 1_076_000],
+            dtype=np.int64,
+        ),
+        signals=37,
+    )
+
+
+def test_simstore_round_trip_keeps_every_field_distinct(tmp_path):
+    do = _distinct_day_orders()
+    assert np.all(do.entry_kind != do.exit_kind)
+    assert not np.array_equal(do.crossed, do.entry_sized)
+    assert not np.array_equal(do.crossed, do.exit_sized)
+    assert not np.array_equal(do.entry_sized, do.exit_sized)
+    assert np.any(np.isnan(do.net_bps))
+    assert do.signals != 0
+
+    day = dt.date(2026, 11, 22)
+    coin = lock.COINS[0]
+    spec_dir = tmp_path / "00"
+
+    rows = report.order_rows(do)
+    pipeline._save_order_rows(spec_dir, day, coin, rows)
+
+    store = pipeline.SimStore(spec_dir, [(day, coin)])
+    back = store[(day, coin)]
+
+    for field in dataclasses.fields(report.OrderRows):
+        name = field.name
+        if name == "signals":
+            continue
+        back_val = getattr(back, name)
+        rows_val = getattr(rows, name)
+        do_val = getattr(do, name)
+        assert np.asarray(back_val).dtype == np.asarray(rows_val).dtype, name
+        if np.issubdtype(np.asarray(back_val).dtype, np.floating):
+            assert np.array_equal(back_val, do_val, equal_nan=True), name
+        else:
+            assert np.array_equal(back_val, do_val), name
+
+    assert back.signals == do.signals
+    assert isinstance(back.signals, int)
+
+    _assert_tables_equal(report.build_table({(day, coin): do}, [day]), report.build_table(store, [day]))
+
+
+def test_save_order_rows_writes_through_a_temporary_name(tmp_path, monkeypatch):
+    recorded: list[str] = []
+    real_savez = pipeline.np.savez
+
+    def wrapper(first_arg, *args, **kwargs):
+        recorded.append(Path(first_arg).name)
+        return real_savez(first_arg, *args, **kwargs)
+
+    monkeypatch.setattr(pipeline.np, "savez", wrapper)
+
+    day = dt.date(2026, 11, 22)
+    coin = lock.COINS[0]
+    spec_dir = tmp_path / "00"
+    rows = report.order_rows(_distinct_day_orders())
+
+    pipeline._save_order_rows(spec_dir, day, coin, rows)
+
+    assert len(recorded) == 1
+    assert recorded[0].startswith(".tmp_")
+    assert (spec_dir / f"{day.isoformat()}_{coin}.npz").exists()
+    assert not any(p.name.startswith(".tmp_") for p in spec_dir.iterdir())
+
+
+def test_save_order_rows_leaves_nothing_when_the_write_fails(tmp_path, monkeypatch):
+    def fake_savez(first_arg, *args, **kwargs):
+        p = Path(first_arg)
+        if not p.name.endswith(".npz"):
+            p = p.with_name(p.name + ".npz")
+        p.write_bytes(b"fail")
+        raise OSError("disk full")
+
+    monkeypatch.setattr(pipeline.np, "savez", fake_savez)
+
+    day = dt.date(2026, 11, 22)
+    coin = lock.COINS[0]
+    spec_dir = tmp_path / "00"
+    rows = report.order_rows(_distinct_day_orders())
+
+    with pytest.raises(OSError):
+        pipeline._save_order_rows(spec_dir, day, coin, rows)
+
+    assert not (spec_dir / f"{day.isoformat()}_{coin}.npz").exists()
+    assert not any(p.name.startswith(".tmp_") for p in spec_dir.iterdir())
+    assert list(spec_dir.iterdir()) == []
 
 
 def test_imports_stay_inside_the_package():
