@@ -7,6 +7,7 @@ import ast
 import datetime as dt
 import json
 import math
+import shutil
 from pathlib import Path
 
 import numpy as np
@@ -543,6 +544,28 @@ def test_simstore_keys_lookup_and_files(fits, sims, tmp_path):
         do = mem[spec_name][(day, coin)]
         for name in want_dtypes:
             assert np.array_equal(fdata[name], getattr(do, name), equal_nan=True), name
+
+
+def test_simstore_membership_reads_no_file(fits, tmp_path):
+    # "key in store" must answer from the recorded key set, never through __getitem__'s np.load,
+    # or build_table's "in" check would read every file twice
+    real = {h: fits[h].real for h in lock.HORIZONS_S}
+    stored = pipeline.simulate_all(
+        real,
+        decisions,
+        ((d, {c: flat_grid(d) for c in lock.COINS}) for d in DAYS[:1]),
+        store_dir=tmp_path / "sims",
+    )
+    name = next(iter(stored))
+    store = stored[name]
+    key = next(iter(store))
+    shutil.rmtree(tmp_path / "sims" / "00")
+
+    assert key in store
+    assert (dt.date(1999, 1, 1), "BTC") not in store
+    assert "not a tuple" not in store
+    with pytest.raises(OSError):
+        store[key]
 
 
 def test_simulate_all_store_dir_must_not_exist(fits, tmp_path):

@@ -227,6 +227,10 @@ class SimStore(Mapping):
         self._keys = tuple(keys)
         self._set = set(self._keys)
 
+    def __contains__(self, key: object) -> bool:
+        # Mapping.__contains__ would call __getitem__ and load the npz just to answer membership
+        return key in self._set
+
     def __getitem__(self, key: tuple[dt.date, str]) -> report.OrderRows:
         if key not in self._set:
             raise KeyError(key)
