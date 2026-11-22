@@ -659,15 +659,15 @@ describe('format', () => {
       "T80-TRAIL: v8 trend reading of the closed 4h bar in the coin's top 20% of the last 180 days and above 0 (Long), or bottom 20% and below 0 (Short). Limit entry, real stop that trails 2u behind the best price from 2u in favour, exits when the trend fades or after 24h. TP is not traded.",
       "T80-EP: v8 trend reading of the closed 4h bar in the coin's top 20% of the last 180 days and above 0 (Long), or bottom 20% and below 0 (Short). Only the first signal of an episode is taken. Limit entry, real stop, exits when the trend fades or after 24h. TP is not traded.",
       "T80-X: v8 trend reading of the closed 4h bar in the coin's top 20% of the last 180 days and above 0 (Long), or bottom 20% and below 0 (Short). Only the first signal of an episode is taken. Limit entry, real stop that trails 2u behind the best price from 2u in favour, exits when the trend fades or after 24h. TP is not traded.",
-      "T80-DYN, PC90-DYN, MT90-DYN, STF-DYN, T80-TRAIL, T80-EP and T80-X in detail: a post-only limit entry at the bar's close or the touch, whichever is the better price, then market when the limit is rejected or has not filled in 15 minutes. The real stop is 2u from the fill (at least 0.5%, at most 25%) and closes at market. T80-DYN, PC90-DYN, MT90-DYN, T80-TRAIL, T80-EP and T80-X each exit at a 4h close where the reading it ranks is back inside its exit percentile (T80-DYN, T80-TRAIL, T80-EP and T80-X the 60th for a Long and the 40th for a Short, PC90-DYN and MT90-DYN the 70th and the 30th) or has crossed 0, within 24 hours, by a limit at the touch that goes to market after 15 minutes. STF-DYN exits at a 4h close where SuperTrend has turned against the position, with the same time limit and the same limit order.",
+      "The dynamic rules in detail: a post-only limit entry at the bar's close or the touch (the better price), then market if the limit is rejected or unfilled after 15 minutes. The real stop is 2u from the fill (0.5% to 25%) and closes at market. Exit at a 4h close, within 24 hours, by a limit at the touch (market after 15 minutes): rules that rank a reading leave when it is back inside its exit percentile (T80-DYN, T80-TRAIL, T80-EP and T80-X the 60th for a Long and the 40th for a Short, PC90-DYN and MT90-DYN the 70th and the 30th) or has crossed 0, STF-DYN when SuperTrend has turned against the position.",
       "T80-TRAIL and T80-X trail their stop: from 2u in favour it follows the best price 2u behind, only ever tightened.",
       "PC90-TP and T80-EP-TP are PC90-DYN and T80-EP with a take-profit at the stop's distance from the fill, closed at market.",
       "T80-EP and T80-X take a signal only after the reading was back inside its 60th or 40th percentile (or across 0).",
       "Levels: u is the coin's median 4h true range over the last 1000 bars. TP1 2u, TP2 4u, SL1 1u, SL2 2u. The stop of a dynamic rule is its SL2.",
       "Each rule holds at most one position per coin. Different rules can hold the same coin, also in opposite directions.",
       "Entry Price is the paper fill. Only CONTROL is repeated on the first demo account.",
-      "Replies under a signal report the levels touched and the close, with the rule's running record.",
-      "Lines marked with a lightning bolt come from the follower's own demo account (PC90-DYN, MT90-DYN, STF-DYN, T80-X): leverage, margin, liquidation and result as a % of margin.",
+      "Replies report the levels touched and the close, with the rule's running record.",
+      "Lines with a lightning bolt come from the follower's own demo account (PC90-DYN, MT90-DYN, STF-DYN, T80-X): leverage, margin, liquidation and result as a % of margin.",
     ].join('\n');
 
     const legend = recordOutput(formatLegendMessage());
@@ -1536,7 +1536,7 @@ describe('format', () => {
 
   it('44. Legend: length below 4096, contains each rule tag and description, contains no banned words.', () => {
     const text = recordOutput(formatLegendMessage());
-    expect(text.length).toBeLessThan(4096);
+    expect(text.length).toBeLessThanOrEqual(3900);
     expect(text).toContain(`${CONTROL.tag}: ${CONTROL.description}`);
     expect(text).toContain(`${P1A.tag}: ${P1A.description}`);
     expect(text).toContain(`${T80D.tag}: ${T80D.description}`);
@@ -1763,11 +1763,11 @@ describe('format', () => {
       `CONTROL: ${CONTROL.description}`,
       `P1-A: ${P1A.description}`,
       `T80-DYN: ${T80D.description}`,
-      "T80-DYN in detail: a post-only limit entry at the bar's close or the touch, whichever is the better price, then market when the limit is rejected or has not filled in 15 minutes. The real stop is 2u from the fill (at least 0.5%, at most 25%) and closes at market. It exits at a 4h close where the reading it ranks is back inside its exit percentile (T80-DYN the 60th for a Long and the 40th for a Short) or has crossed 0, within 24 hours, by a limit at the touch that goes to market after 15 minutes.",
+      "T80-DYN in detail: a post-only limit entry at the bar's close or the touch (the better price), then market if the limit is rejected or unfilled after 15 minutes. The real stop is 2u from the fill (0.5% to 25%) and closes at market. It exits at a 4h close where the reading it ranks is back inside its exit percentile (T80-DYN the 60th for a Long and the 40th for a Short) or has crossed 0, within 24 hours, by a limit at the touch (market after 15 minutes).",
       "Levels: u is the coin's median 4h true range over the last 1000 bars. TP1 2u, TP2 4u, SL1 1u, SL2 2u. The stop of a dynamic rule is its SL2.",
       'Each rule holds at most one position per coin. Different rules can hold the same coin, also in opposite directions.',
       'Entry Price is the paper fill. Only CONTROL is repeated on the first demo account.',
-      "Replies under a signal report the levels touched and the close, with the rule's running record.",
+      "Replies report the levels touched and the close, with the rule's running record.",
     ]);
 
     // No managed rule: no paragraph, and the levels line does not speak of a dynamic stop.
@@ -1779,7 +1779,7 @@ describe('format', () => {
     // Three managed rules are listed with a comma and an "and", and no rule is mirrored.
     const third: SignalRule = { ...PC90D, tag: 'X-DYN', exit: { reading: 'x', upperPct: 55, lowerPct: 45 } };
     const three = recordOutput(formatLegendMessage([P1A, T80D, PC90D, third]));
-    expect(three).toContain('T80-DYN, PC90-DYN and X-DYN in detail:');
+    expect(three).toContain('The dynamic rules in detail:');
     expect(three).toContain('(T80-DYN the 60th for a Long and the 40th for a Short, PC90-DYN the 70th and the 30th, X-DYN the 55th and the 45th)');
     expect(three).toContain('\nEntry Price is the paper fill.\n');
     expect(three).not.toContain('demo venue');
@@ -1789,7 +1789,7 @@ describe('format', () => {
 
     // The default is every rule that posts.
     expect(formatLegendMessage()).toBe(formatLegendMessage(SIGNAL_RULES));
-    expect(formatLegendMessage().length).toBeLessThan(4096);
+    expect(formatLegendMessage().length).toBeLessThanOrEqual(3900);
   });
 
   it('50. Full MT90-DYN long signal exact match: the gate in its description and its first reason line, the trend exit at the 70th percentile.', () => {
@@ -2020,30 +2020,30 @@ describe('format', () => {
   it('54. The legend names how each dynamic rule leaves: a rule with a direction exit alone, beside one reading rule, beside several, and two direction rules.', () => {
     const alone = recordOutput(formatLegendMessage([CONTROL, STFD]));
     expect(alone.split('\n')[5]).toBe(
-      "STF-DYN in detail: a post-only limit entry at the bar's close or the touch, whichever is the better price, then market when the limit is rejected or has not filled in 15 minutes. The real stop is 2u from the fill (at least 0.5%, at most 25%) and closes at market. It exits at a 4h close where SuperTrend has turned against the position, within 24 hours, by a limit at the touch that goes to market after 15 minutes."
+      "STF-DYN in detail: a post-only limit entry at the bar's close or the touch (the better price), then market if the limit is rejected or unfilled after 15 minutes. The real stop is 2u from the fill (0.5% to 25%) and closes at market. It exits at a 4h close where SuperTrend has turned against the position, within 24 hours, by a limit at the touch (market after 15 minutes)."
     );
     expect(alone).not.toContain('percentile');
 
     const beside = recordOutput(formatLegendMessage([T80D, STFD]));
     expect(beside).toContain(
-      'closes at market. T80-DYN exits at a 4h close where the reading it ranks is back inside its exit percentile (T80-DYN the 60th for a Long and the 40th for a Short) or has crossed 0, within 24 hours, by a limit at the touch that goes to market after 15 minutes. STF-DYN exits at a 4h close where SuperTrend has turned against the position, with the same time limit and the same limit order.'
+      'closes at market. Exit at a 4h close, within 24 hours, by a limit at the touch (market after 15 minutes): rules that rank a reading leave when it is back inside its exit percentile (T80-DYN the 60th for a Long and the 40th for a Short) or has crossed 0, STF-DYN when SuperTrend has turned against the position.'
     );
-    expect(beside).toContain('T80-DYN and STF-DYN in detail:');
+    expect(beside).toContain('The dynamic rules in detail:');
 
     const second: SignalRule = { ...STFD, tag: 'Y-DYN' };
     const two = recordOutput(formatLegendMessage([T80D, PC90D, STFD, second]));
-    expect(two).toContain('T80-DYN and PC90-DYN each exit at a 4h close where the reading it ranks');
-    expect(two).toContain('STF-DYN and Y-DYN each exit at a 4h close where SuperTrend has turned against the position, with the same time limit and the same limit order.');
+    expect(two).toContain('(T80-DYN the 60th for a Long and the 40th for a Short, PC90-DYN the 70th and the 30th) or has crossed 0, STF-DYN and Y-DYN when SuperTrend has turned against the position.');
     const onlyTurns = recordOutput(formatLegendMessage([STFD, second]));
-    expect(onlyTurns).toContain('Each exits at a 4h close where SuperTrend has turned against the position, within 24 hours, by a limit at the touch that goes to market after 15 minutes.');
+    expect(onlyTurns).toContain('Each exits at a 4h close where SuperTrend has turned against the position, within 24 hours, by a limit at the touch (market after 15 minutes).');
 
     // Rules that leave on their reading only keep the earlier wording.
     const readingOnly = recordOutput(formatLegendMessage([T80D, PC90D, MT90D]));
     expect(readingOnly).toContain('closes at market. Each exits at a 4h close where the reading it ranks is back inside its exit percentile (');
     // The legend of the eleven rules (engine version 9: the two take-profit twins are one line, not two rule
-    // lines). It must stay below Telegram's limit of 4,096 characters: 4,091 at engine version 9.
+    // lines). It must stay at 3,900 characters or less, which leaves room for one more rule below Telegram's
+    // limit of 4,096 characters.
     const all = formatLegendMessage();
-    expect(all.length).toBeLessThan(4096);
+    expect(all.length).toBeLessThanOrEqual(3900);
     expect(all.split('\n')).toHaveLength(21);
   });
 
@@ -2647,7 +2647,7 @@ describe('format', () => {
     const legend = formatLegendMessage();
     expect(legend).not.toMatch(/\p{Extended_Pictographic}/u);
     expect(legend).toContain(
-      "Lines marked with a lightning bolt come from the follower's own demo account (PC90-DYN, MT90-DYN, STF-DYN, T80-X): leverage, margin, liquidation and result as a % of margin."
+      "Lines with a lightning bolt come from the follower's own demo account (PC90-DYN, MT90-DYN, STF-DYN, T80-X): leverage, margin, liquidation and result as a % of margin."
     );
     expect(legend).not.toContain('repeated on the demo venue');
     // A legend of rules the follower does not follow has no such sentence.
@@ -2765,20 +2765,48 @@ describe('format', () => {
             exitKind: 'market',
           },
           demo: { entryAvg: null, exitAvg: null },
+          managed: { stopPrice: 1728.59, targetPrice: 1638.63, entryKind: 'limit' },
         },
         rule: PC90P,
         record,
       })
     ).split('\n');
+    // A take-profit book never showed TP1, TP2, SL1 or SL2, so its close has no "Levels touched" line.
     expect(close).toEqual([
       'RULE: PC90-TP',
       'ETH/USDT Short, entry 1683.61',
       '✅ CLOSED at 1638.63 on 2026-11-22 12:30 UTC (market)',
       'Exit reason: take-profit hit',
       'Result: +2.67% before costs, +4.10 USDT net of fees and funding',
-      'Levels touched: none',
       '📊 Record: 1 closed, mean +2.67% before costs.',
     ]);
+    expect(close.some((l) => l.startsWith('Levels touched'))).toBe(false);
+
+    // The same close of a managed rule with no target keeps its "Levels touched" line.
+    const twinClose = recordOutput(
+      formatCloseMessage({
+        signal: {
+          symbol: 'ETHUSDT',
+          side: 'short',
+          entryPrice: 1683.61,
+          levels: null,
+          touches: emptyTouches,
+          closed: {
+            exitT: Date.UTC(2026, 10, 22, 12, 30),
+            exitPrice: 1638.63,
+            exitReason: TAKE_PROFIT_REASON,
+            realisedPnl: 4.1,
+            grossPct: 0.0267,
+            exitKind: 'market',
+          },
+          demo: { entryAvg: null, exitAvg: null },
+          managed: { stopPrice: 1728.59, entryKind: 'limit' },
+        },
+        rule: PC90D,
+        record,
+      })
+    ).split('\n');
+    expect(twinClose).toContain('Levels touched: none');
 
     expect(TAKE_PROFIT_REASON).toBe('take profit');
     expect(PC90P.description).toBe(describeTailRule(PC90P_RULE));

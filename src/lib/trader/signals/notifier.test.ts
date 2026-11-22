@@ -3655,7 +3655,7 @@ describe('SignalNotifier', () => {
     expect(legend.text).toContain('PC90-DYN:');
     expect(legend.text).toContain('MT90-DYN:');
     expect(legend.text).toContain('STF-DYN:');
-    expect(legend.text).toContain('STF-DYN exits at a 4h close where SuperTrend has turned against the position');
+    expect(legend.text).toContain('STF-DYN when SuperTrend has turned against the position');
     expect(legend.text).toBe(formatLegendMessage());
     expect(sender.sendCalls.map((c) => c.text)).toEqual([legend.text]);
     expect(sender.pinCalls.map((c) => c.messageId)).toEqual([legend.messageId]);
