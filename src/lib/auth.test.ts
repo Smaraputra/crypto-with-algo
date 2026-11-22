@@ -37,7 +37,7 @@ vi.mock('bcryptjs', () => ({
   default: { compare: vi.fn() },
 }));
 
-import { loginSchema, authorizeCredentials, EmailNotVerifiedError } from './auth';
+import { loginSchema, authorizeCredentials, EmailNotVerifiedError, oauthEmailVerified } from './auth';
 import { User } from './models/user';
 import bcrypt from 'bcryptjs';
 import NextAuth from 'next-auth';
@@ -304,7 +304,11 @@ describe('NextAuth configuration', () => {
 
   it('auto-verifies OAuth users via the signIn callback', async () => {
     const signInCallback = nextAuthConfig!.callbacks!.signIn! as CallbackFn;
-    const ok = await signInCallback({ user: { id: 'u1' }, account: { provider: 'google' } });
+    const ok = await signInCallback({
+      user: { id: 'u1', email: 'a@example.com' },
+      account: { provider: 'google' },
+      profile: { email_verified: true, email: 'a@example.com' },
+    });
     expect(ok).toBe(true);
     expect(User.updateOne).toHaveBeenCalledWith(
       { _id: 'u1', emailVerified: null },
@@ -314,7 +318,174 @@ describe('NextAuth configuration', () => {
 
   it('does not auto-verify credentials sign-ins', async () => {
     const signInCallback = nextAuthConfig!.callbacks!.signIn! as CallbackFn;
-    await signInCallback({ user: { id: 'u1' }, account: { provider: 'credentials' } });
+    const ok = await signInCallback({ user: { id: 'u1' }, account: { provider: 'credentials' } });
+    expect(ok).toBe(true);
     expect(User.updateOne).not.toHaveBeenCalled();
+  });
+
+  it('refuses a Google sign-in whose email Google did not verify, and stores nothing', async () => {
+    const signInCallback = nextAuthConfig!.callbacks!.signIn! as CallbackFn;
+    const ok = await signInCallback({
+      user: { id: 'u1', email: 'admin@example.com' },
+      account: { provider: 'google' },
+      profile: { email_verified: false },
+    });
+    expect(ok).toBe(false);
+    expect(User.updateOne).not.toHaveBeenCalled();
+  });
+
+  it('refuses a Google sign-in without a profile verification flag', async () => {
+    const signInCallback = nextAuthConfig!.callbacks!.signIn! as CallbackFn;
+    const ok = await signInCallback({
+      user: { id: 'u1', email: 'admin@example.com' },
+      account: { provider: 'google' },
+    });
+    expect(ok).toBe(false);
+  });
+
+  it('accepts a GitHub sign-in whose email GitHub lists as verified, asking with the sign-in token', async () => {
+    const fetchMock = vi.fn(async () => ({
+      ok: true,
+      json: async () => [{ email: 'gh@example.com', verified: true, primary: true }],
+    }));
+    vi.stubGlobal('fetch', fetchMock);
+    try {
+      const signInCallback = nextAuthConfig!.callbacks!.signIn! as CallbackFn;
+      const ok = await signInCallback({
+        user: { id: 'u2', email: 'gh@example.com' },
+        account: { provider: 'github', access_token: 'gh-token-9' },
+        profile: { email: 'someone-else@example.com' },
+      });
+      expect(ok).toBe(true);
+      expect(fetchMock).toHaveBeenCalledWith(
+        'https://api.github.com/user/emails',
+        expect.objectContaining({
+          headers: expect.objectContaining({ Authorization: 'Bearer gh-token-9' }),
+        })
+      );
+      expect(User.updateOne).toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('refuses a GitHub sign-in when the verified address is not the presented user email', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({
+        ok: true,
+        json: async () => [{ email: 'someone-else@example.com', verified: true, primary: true }],
+      }))
+    );
+    try {
+      const signInCallback = nextAuthConfig!.callbacks!.signIn! as CallbackFn;
+      const ok = await signInCallback({
+        user: { id: 'u2', email: 'admin@example.com' },
+        account: { provider: 'github', access_token: 'gh-token-9' },
+        profile: { email: 'someone-else@example.com' },
+      });
+      expect(ok).toBe(false);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('refuses a returning Google identity whose verified Google address is not the stored email', async () => {
+    const signInCallback = nextAuthConfig!.callbacks!.signIn! as CallbackFn;
+    const ok = await signInCallback({
+      user: { id: 'u1', email: 'admin@example.com' },
+      account: { provider: 'google' },
+      profile: { email_verified: true, email: 'new-address@example.com' },
+    });
+    expect(ok).toBe(false);
+    expect(User.updateOne).not.toHaveBeenCalled();
+  });
+
+  it('refuses a GitHub sign-in without an access token', async () => {
+    const signInCallback = nextAuthConfig!.callbacks!.signIn! as CallbackFn;
+    const ok = await signInCallback({
+      user: { id: 'u1', email: 'admin@example.com' },
+      account: { provider: 'github' },
+      profile: {},
+    });
+    expect(ok).toBe(false);
+    expect(User.updateOne).not.toHaveBeenCalled();
+  });
+});
+
+describe('oauthEmailVerified', () => {
+  function jsonResponse(body: unknown, ok = true): Response {
+    return { ok, json: async () => body } as unknown as Response;
+  }
+
+  it('Google: true only when email_verified is true for that same address', async () => {
+    const verified = { email_verified: true, email: 'A@example.com' };
+    expect(await oauthEmailVerified('google', 'a@example.com', verified, undefined)).toBe(true);
+    expect(await oauthEmailVerified('google', 'a@example.com', { ...verified, email_verified: false }, undefined)).toBe(false);
+    expect(await oauthEmailVerified('google', 'a@example.com', { ...verified, email_verified: 'true' }, undefined)).toBe(false);
+    expect(await oauthEmailVerified('google', 'a@example.com', { email_verified: true }, undefined)).toBe(false);
+    expect(await oauthEmailVerified('google', 'a@example.com', { ...verified, email: 'b@example.com' }, undefined)).toBe(false);
+    expect(await oauthEmailVerified('google', 'a@example.com', undefined, undefined)).toBe(false);
+  });
+
+  it('refuses a missing email for every provider', async () => {
+    expect(await oauthEmailVerified('google', undefined, { email_verified: true }, 'tok')).toBe(false);
+    expect(await oauthEmailVerified('github', null, {}, 'tok', vi.fn())).toBe(false);
+  });
+
+  it('GitHub: asks /user/emails with the sign-in token and accepts a verified match', async () => {
+    const fetchImpl = vi.fn(async () =>
+      jsonResponse([
+        { email: 'other@example.com', verified: false, primary: true },
+        { email: 'Admin@Example.com', verified: true, primary: false },
+      ])
+    );
+    expect(await oauthEmailVerified('github', 'ADMIN@example.COM', {}, 'tok-1', fetchImpl)).toBe(true);
+    expect(fetchImpl).toHaveBeenCalledWith(
+      'https://api.github.com/user/emails',
+      expect.objectContaining({
+        headers: expect.objectContaining({
+          Authorization: 'Bearer tok-1',
+          'User-Agent': 'cryptowithalgo',
+        }),
+        signal: expect.any(AbortSignal),
+      })
+    );
+  });
+
+  it('GitHub: refuses when the presented email is listed but not verified', async () => {
+    const fetchImpl = vi.fn(async () =>
+      jsonResponse([
+        { email: 'admin@example.com', verified: false, primary: true },
+        { email: 'else@example.com', verified: true, primary: false },
+      ])
+    );
+    expect(await oauthEmailVerified('github', 'admin@example.com', {}, 'tok', fetchImpl)).toBe(false);
+  });
+
+  it('GitHub: refuses when the email is not listed, the call fails, or the body is not a list', async () => {
+    const notListed = vi.fn(async () => jsonResponse([{ email: 'else@example.com', verified: true }]));
+    expect(await oauthEmailVerified('github', 'admin@example.com', {}, 'tok', notListed)).toBe(false);
+    const httpError = vi.fn(async () => jsonResponse({ message: 'Bad credentials' }, false));
+    expect(await oauthEmailVerified('github', 'admin@example.com', {}, 'tok', httpError)).toBe(false);
+    const notAList = vi.fn(async () => jsonResponse({ email: 'admin@example.com', verified: true }));
+    expect(await oauthEmailVerified('github', 'admin@example.com', {}, 'tok', notAList)).toBe(false);
+    const thrown = vi.fn(async () => {
+      throw new Error('network down');
+    });
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    expect(await oauthEmailVerified('github', 'admin@example.com', {}, 'tok', thrown)).toBe(false);
+  });
+
+  it('GitHub: refuses without an access token and never calls the API', async () => {
+    const fetchImpl = vi.fn();
+    expect(await oauthEmailVerified('github', 'admin@example.com', {}, undefined, fetchImpl)).toBe(false);
+    expect(fetchImpl).not.toHaveBeenCalled();
+  });
+
+  it('refuses any other provider', async () => {
+    expect(
+      await oauthEmailVerified('twitter', 'admin@example.com', { email_verified: true, email: 'admin@example.com' }, 'tok')
+    ).toBe(false);
   });
 });
