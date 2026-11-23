@@ -1,6 +1,6 @@
 import { intervalToMs } from '@/lib/intervals';
 
-/** The deploy rule of the paper trader (local CLAUDE.md section 10): never within 20 minutes after a 4h close. */
+/** The deploy rule of the paper trader (`.claude/skills/trader-ops/engine.md`): never within 20 minutes after a 4h close. */
 export const DEPLOY_QUIET_MS = 20 * 60_000;
 /** A deploy (image build and restart) takes minutes, so the window reads as closing this long before a 4h close. */
 export const DEPLOY_LEAD_MS = 15 * 60_000;
