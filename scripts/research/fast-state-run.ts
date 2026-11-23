@@ -187,7 +187,13 @@ export function summarizeTrades(trades: readonly SimTrade[]): TradeSummary {
 // ---------------------------------------------------------------- data checks
 
 export function rowsToBars(rows: readonly PerpCandleRow[]): OHLCV[] {
-  return rows.map((r) => ({ timestamp: r.t, open: r.o, high: r.h, low: r.l, close: r.c, volume: r.v }));
+  // takerBuyVolume is part of the engine's bars (fetchPerpKlinesOhlcv) and feeds the v8 volume category,
+  // so price4 differs without it. A null tbv is left out, as a legacy candle without the field.
+  return rows.map((r) => {
+    const bar: OHLCV = { timestamp: r.t, open: r.o, high: r.h, low: r.l, close: r.c, volume: r.v };
+    if (typeof r.tbv === 'number' && Number.isFinite(r.tbv)) bar.takerBuyVolume = r.tbv;
+    return bar;
+  });
 }
 
 /** The problems of one coin's bars against the lock's coverage rules, empty when none. */

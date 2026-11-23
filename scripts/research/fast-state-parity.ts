@@ -139,7 +139,7 @@ async function main() {
         }
       }
     }
-    const fres = await fetch(`https://fapi.binance.com/fapi/v1/fundingRate?symbol=${symbol}&startTime=${fromMs - 2 * BAR}&endTime=${toMs + 8 * BAR}&limit=1000`);
+    const fres = await fetch(`https://fapi.binance.com/fapi/v1/fundingRate?symbol=${symbol}&startTime=${fromMs - 2 * DAY - 2 * BAR}&endTime=${toMs + 8 * BAR}&limit=1000`);
     await sleep(300);
     const funding = fres.ok
       ? ((await fres.json()) as Array<{ fundingTime: number; fundingRate: string }>).map((r) => ({ t: Number(r.fundingTime), rate: Number(r.fundingRate) }))
@@ -154,10 +154,12 @@ async function main() {
     // The simulator needs UTC-midnight span ends: the last full day for which 1h bars exist.
     const simEnd = Math.floor(Math.min(lastClosed1h + H, toMs + 2 * DAY) / DAY) * DAY;
     if (simEnd <= fromMs) throw new Error('no full day of bars after --from');
+    // Start two days early so the simulated book holds what the engine held at --from (every position
+    // lasts at most 24h); only signals inside [--from, --to) are compared.
     const sim = simulateBook(coins, {
       rule, variant: null, fast: null,
       takerFeeBps: FAST_STATE_LOCK.costs.takerFeeBps, slippageBps: FAST_STATE_LOCK.costs.slippageBps,
-      spanStartMs: fromMs, spanEndMs: simEnd,
+      spanStartMs: fromMs - 2 * DAY, spanEndMs: simEnd,
     });
     const simTrades = sim.trades.filter((t: SimTrade) => t.signalBarT !== null && t.signalBarT >= fromMs && t.signalBarT < toMs);
     const live = (await TraderPosition.find({ book } as never).lean()) as unknown[];
@@ -179,7 +181,9 @@ async function main() {
       const s = simKeys.get(k);
       if (!s || l.status !== 'closed') continue;
       const lc = reasonCategory(l.reason);
-      if (lc !== s.exitReason) reasonDiff.push(`${k} engine ${lc} (${(l.reason ?? '').slice(0, 50)}) sim ${s.exitReason}`);
+      // A simulated span end at or after 24h of holding is the time stop the engine reached.
+      const sc = s.exitReason === 'span_end' && s.exitT - s.entryT >= FAST_STATE_LOCK.maxHoldBars * BAR ? 'max_hold' : s.exitReason;
+      if (lc !== sc) reasonDiff.push(`${k} engine ${lc} (${(l.reason ?? '').slice(0, 50)}) sim ${sc}`);
     }
     mismatches += onlySim.length + onlyLive.length + reasonDiff.length;
     report[book] = { sim: simKeys.size, live: liveKeys.size, onlySim, onlyLive, reasonDiff };

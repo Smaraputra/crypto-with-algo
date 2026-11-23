@@ -3,6 +3,7 @@ import type { OHLCV } from '@/types/market';
 import { FAST_STATE_LOCK } from './fast-state-v1';
 import type { SimTrade } from './fast-state-sim';
 import {
+  rowsToBars,
   SignatureRefusal,
   assertSigned,
   buildReadings,
@@ -318,5 +319,17 @@ describe('buildReadings', () => {
     expect([...parts.readings.price4]).toEqual([...whole.readings.price4]);
     expect([...parts.readings.supertrend]).toEqual([...whole.readings.supertrend]);
     expect(whole.readings.supertrend.size).toBe(40);
+  });
+});
+
+describe('rowsToBars', () => {
+  it('keeps the taker-buy volume the engine bars carry, and leaves a null one out', () => {
+    const bars = rowsToBars([
+      { t: 0, o: 1, h: 2, l: 0.5, c: 1.5, v: 10, qv: 15, n: 3, tbv: 4 },
+      { t: 3_600_000, o: 1.5, h: 2, l: 1, c: 1.8, v: 8, qv: 14, n: 2, tbv: null },
+    ]);
+    expect(bars[0]).toEqual({ timestamp: 0, open: 1, high: 2, low: 0.5, close: 1.5, volume: 10, takerBuyVolume: 4 });
+    expect(bars[1]).toEqual({ timestamp: 3_600_000, open: 1.5, high: 2, low: 1, close: 1.8, volume: 8 });
+    expect('takerBuyVolume' in bars[1]).toBe(false);
   });
 });
