@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed: the trader runbooks are a committed project skill (`trader-ops`)
+- **Why:** the local, untracked CLAUDE.md held the paper trader, demo follower, notifier and live follower runbooks (its sections 10 to 13, 62 KB of 97 KB), loaded on every turn, and the sibling worktrees had no copy of it.
+- **What moved:** `.claude/skills/trader-ops/` holds that text verbatim, split into `engine.md`, `engine-versions.md`, `rollback.md`, `readings.md`, `demo-follower.md`, `notifier.md` and `live-follower.md`, with a short `SKILL.md` (hard rules, current state, an index by task). The local CLAUDE.md keeps a short section 10 with the hard rules and a pointer.
+- **Code:** two comments in `src/lib/trader/web/` now cite the skill files. No behaviour changes.
+
 ### Changed: the high-value pages and APIs are admin-only (admin-only tiers)
 - **Why:** research, models and heavy compute cost more than they are worth when open to every signed-in user, so the owner asked to keep them for the admin while registration, marketing pages and plain market data stay open.
 - **Admin-only pages:** `/research` and all children, `/backtest`, `/cost-check`, `/journal`, `/trader` and `/admin` redirect a non-admin to `/market`. The check is the same server truth as before: `requireAdmin()` in `src/lib/admin-auth.ts` (session email equals `ADMIN_EMAIL`), applied in every admin page itself (research, backtest and cost-check keep their layout check as a second line). A layout check alone is not enough: Next does not render a layout the client says it already holds (the `Next-Router-State-Tree` header of an RSC request), and a crafted request with a junk cookie got the research pages past the layout (found in review, reproduced on a local production build, closed by the page guards). A research detail page also gives a non-admin only the generic title. `/journal/notes` and everything under it is an explicit open exception and stays a per-user notebook for any signed-in user.

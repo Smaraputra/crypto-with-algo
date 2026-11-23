@@ -1,6 +1,6 @@
 /**
  * What the read-only web pages may show of each paper book. The rules are the owner's standing ones
- * (local CLAUDE.md sections 10 to 12): never a return of P1-A, and the static twins' results withheld
+ * (`.claude/skills/trader-ops/`, engine.md and engine-versions.md): never a return of P1-A, and the static twins' results withheld
  * until their pair has PAIR_MIN_N closed pairs. A withheld figure's inputs are withheld too (an exit
  * fee implies the exit price), so every projection here is an ALLOW-list: a field added to a record
  * later stays hidden from an entry-only book until it is listed here on purpose.
