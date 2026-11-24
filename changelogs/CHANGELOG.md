@@ -7,11 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Added: fast-state v1, a locked test of a fast turning-point layer (draft, not signed)
+### Added: fast-state v1, a locked test of a fast turning-point layer (signed, run, NO TRIAL PASSES)
 - **Why:** on 2026-11-21 to 2026-11-23 every paper book lost while the market turned; fresh entries come after a median 60 to 71% of the move (event study of 2026-11-24, 7,155 events, report `.superpowers/research/reports/2026-11-24 loss diagnosis.md`).
 - **What:** `scripts/research/fast-state-v1.ts` (lock, 18 trials: T80D and PC90D x V1 veto, V2 early exit, V3 both, V4 rebound entry, STFD x V2, each with F1 = 24h return sign or F2 = 1h SuperTrend), `fast-state-sim.ts` (reuses the trader's tail, information-exit, stop-unit and SuperTrend code), `fast-state-run.ts` (data and funding checks, Bonferroni block-bootstrap decision, refuses to compute a return while unsigned), `fast-state-parity.ts`.
 - **Checks:** Opus gate review (no money or timing bug, its six findings fixed); `--check-only` on research-p3c clean for all 10 coins; parity on 2026-11-20 to 2026-11-22: rebuilt readings equal the stored ones 6,300 of 6,300, base decisions equal the engine's 13 of 14 (the one difference is the disclosed taker fill model).
-- **Not yet:** the owner's signature, the ledger entry (4,517 to 4,535) and the one run.
+- **Signed** by the owner on 2026-11-24 for the text at `f2769be0` ("Sign as written"); ledger 4,517 to 4,535.
+- **Result (one run, commit `e725bc86`):** no trial passes. The early exit on a fast flip costs 5 to 12 bps a day on T80D and PC90D in every third; rebound entries are negative; the closest, PC90D with the F2 veto, is +2.87 bps a day and positive in every third but its corrected bound is -2.22. The base rules lose on history: T80D -1.62, PC90D -5.80, STFD -1.31 bps a day net. Nothing is promoted to a paper book.
 
 ### Changed: the trader runbooks are a committed project skill (`trader-ops`)
 - **Why:** the local, untracked CLAUDE.md held the paper trader, demo follower, notifier and live follower runbooks (its sections 10 to 13, 62 KB of 97 KB), loaded on every turn, and the sibling worktrees had no copy of it.

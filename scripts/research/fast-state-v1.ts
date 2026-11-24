@@ -116,6 +116,39 @@
  *
  * POWER: not simulated before the signature (disclosed). With 1,461 days and a Bonferroni level of
  * 0.0028 one-sided, a difference must be large relative to its day-to-day noise to pass.
+ *
+ * RESULT (one run, 2026-11-24 on the VPS, commit e725bc86, image of crypto-trader with the three files
+ * mounted, --network none, datasets b4c1a0461ca5 and 11c87b9c8a97, output
+ * ~/lighter-track/pilot/fast-state/out/2026-11-24-result.json; no crash, no rerun):
+ * NO TRIAL PASSES. Mean daily difference d (variant minus base) in bps, its lower bound at 1 - 0.05/18,
+ * the three thirds, d under stressed costs, the variant's trade count:
+ *   T80D-V1-F1   mean  -1.38  bound  -5.11  thirds  -1.91  -4.00  +1.77  stressed  -0.99  trades  6608  fail
+ *   T80D-V1-F2   mean  -0.11  bound  -4.26  thirds  -1.50  -1.31  +2.49  stressed  +0.24  trades  6515  fail
+ *   T80D-V2-F1   mean -12.26  bound -17.94  thirds -14.77 -12.13  -9.88  stressed -15.12  trades 17867  fail
+ *   T80D-V2-F2   mean  -6.23  bound -11.11  thirds  -7.93  -6.08  -4.69  stressed  -7.86  trades 13574  fail
+ *   T80D-V3-F1   mean  -5.57  bound -11.92  thirds  -6.85  -8.25  -1.60  stressed  -5.91  trades  8642  fail
+ *   T80D-V3-F2   mean  -0.95  bound  -6.50  thirds  -1.97  -1.69  +0.81  stressed  -0.67  trades  6560  fail
+ *   T80D-V4-F1   mean  -2.33  bound  -4.94  thirds  -3.83  -3.77  +0.61  stressed  -2.36  trades  8096  fail
+ *   T80D-V4-F2   mean  -2.34  bound  -5.27  thirds  -5.02  -3.55  +1.56  stressed  -2.38  trades  8060  fail
+ *   PC90D-V1-F1  mean  +1.02  bound  -4.16  thirds  -0.95  +0.73  +3.29  stressed  +1.51  trades  3966  fail
+ *   PC90D-V1-F2  mean  +2.87  bound  -2.22  thirds  +1.31  +2.66  +4.64  stressed  +3.41  trades  3732  fail
+ *   PC90D-V2-F1  mean -11.06  bound -17.46  thirds -14.34  -7.92 -10.91  stressed -13.54  trades 15072  fail
+ *   PC90D-V2-F2  mean  -5.48  bound -10.49  thirds  -7.34  -3.75  -5.34  stressed  -7.37  trades 13047  fail
+ *   PC90D-V3-F1  mean  -2.38  bound  -9.43  thirds  -3.75  -1.89  -1.52  stressed  -2.09  trades  4941  fail
+ *   PC90D-V3-F2  mean  +2.08  bound  -3.75  thirds  +0.74  +3.06  +2.44  stressed  +2.71  trades  3766  fail
+ *   PC90D-V4-F1  mean  -0.87  bound  -2.02  thirds  -1.94  -0.78  +0.11  stressed  -0.99  trades  6296  fail
+ *   PC90D-V4-F2  mean  -0.92  bound  -2.09  thirds  -1.98  -0.76  -0.01  stressed  -1.03  trades  6278  fail
+ *   STFD-V2-F1   mean  +0.01  bound  -1.04  thirds  -0.41  -0.64  +1.08  stressed  +0.02  trades  1838  fail
+ *   STFD-V2-F2   mean  +0.11  bound  -0.61  thirds  -0.35  +0.14  +0.53  stressed  +0.11  trades  1838  fail
+ * The base rules themselves over 2022-07-01 to 2026-06-30 (reported, not judged):
+ *   T80D   mean daily net -1.62 bps (stressed -3.60), 7887 trades, per trade net -0.029%, minus BTC -0.071%
+ *   PC90D  mean daily net -5.80 bps (stressed -7.46), 6224 trades, per trade net -0.136%, minus BTC -0.158%
+ *   STFD   mean daily net -1.31 bps (stressed -1.81), 1838 trades, per trade net -0.106%, minus BTC -0.110%
+ * Reading: the early exit on a fast flip (V2) costs 5 to 12 bps a day on T80D and PC90D in every third
+ * (it pays round trips and cuts positions that recover); the rebound entry (V4) is negative on both rules;
+ * the veto (V1) is about zero on T80D and positive in every third on PC90D with F2 (+2.87 bps a day) but
+ * its bound is -2.22, so it does not pass. The layer is closed for these rules and nothing is promoted to
+ * a paper book. The three base rules lose on history at 14 bps a round trip.
  */
 
 export type FastReading = 'F1' | 'F2';
