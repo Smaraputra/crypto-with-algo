@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed: only CONTROL and the four follower books post in the signal channel
+- **Why:** the channel posted eleven rules, often several for the same coin and bar (about 20 posts at the 2026-11-23 16:00 close). The owner chose "Quiet the channel only" (2026-11-24).
+- **What:** `POSTING_BOOKS` (`control`, `t80x`, `pc90d`, `mt90d`, `stfd`) decides which books post new signals; the other rules keep their paper books, records and the replies of signals already created. The legend is built from the posting rules under `legend:v11` (five rules, 2,736 characters).
+- **Not changed:** no engine version, no book stopped, the follower untouched.
+
 ### Changed: the trader runbooks are a committed project skill (`trader-ops`)
 - **Why:** the local, untracked CLAUDE.md held the paper trader, demo follower, notifier and live follower runbooks (its sections 10 to 13, 62 KB of 97 KB), loaded on every turn, and the sibling worktrees had no copy of it.
 - **What moved:** `.claude/skills/trader-ops/` holds that text verbatim, split into `engine.md`, `engine-versions.md`, `rollback.md`, `readings.md`, `demo-follower.md`, `notifier.md` and `live-follower.md`, with a short `SKILL.md` (hard rules, current state, an index by task). The local CLAUDE.md keeps a short section 10 with the hard rules and a pointer.

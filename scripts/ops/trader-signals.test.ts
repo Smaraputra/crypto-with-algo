@@ -910,29 +910,24 @@ describe('scripts/ops/trader-signals.ts', () => {
       const p2: TraderPositionRecord = { ...p1, positionId: 'pos-2', entryT: 100 };
       const p3: TraderPositionRecord = { ...p1, positionId: 'pos-3', entryT: 200 };
 
-      // One read per rule book (the control, the trend rule, the managed trend rule, the managed composite rule, the managed gated trend rule), merged oldest entry first.
-      const p4: TraderPositionRecord = { ...p1, positionId: 'pos-4', book: 'p1a', entryT: 250 };
-      const p5: TraderPositionRecord = { ...p1, positionId: 'pos-5', book: 'p1a', entryT: 50 };
-      const p6: TraderPositionRecord = { ...p1, positionId: 'pos-6', book: 't80d', entryT: 150 };
+      // One read per POSTING book (owner 2026-11-24: control and the four follower books), in SIGNAL_RULES order,
+      // merged oldest entry first. The quiet books (p1a, t80d, t80t, t80e, pc90p, t80ep) are not read.
+      const p4: TraderPositionRecord = { ...p1, positionId: 'pos-4', book: 'pc90d', entryT: 250 };
+      const p5: TraderPositionRecord = { ...p1, positionId: 'pos-5', book: 'pc90d', entryT: 50 };
+      const p6: TraderPositionRecord = { ...p1, positionId: 'pos-6', book: 'stfd', entryT: 150 };
       const listPositionsSpy = vi
         .spyOn(traderStore, 'listPositions')
         .mockImplementation(async (q) =>
-          q?.book === 'control' ? [p1, p3, p2] : q?.book === 'p1a' ? [p4, p5] : q?.book === 't80d' ? [p6] : []
+          q?.book === 'control' ? [p1, p3, p2] : q?.book === 'pc90d' ? [p4, p5] : q?.book === 'stfd' ? [p6] : []
         );
       const resPositions = await store.listPaperPositions({ fromMs: 5 });
 
       expect(listPositionsSpy.mock.calls).toEqual([
         [{ book: 'control', fromMs: 5, limit: 1000 }],
-        [{ book: 'p1a', fromMs: 5, limit: 1000 }],
-        [{ book: 't80d', fromMs: 5, limit: 1000 }],
         [{ book: 'pc90d', fromMs: 5, limit: 1000 }],
         [{ book: 'mt90d', fromMs: 5, limit: 1000 }],
         [{ book: 'stfd', fromMs: 5, limit: 1000 }],
-        [{ book: 't80t', fromMs: 5, limit: 1000 }],
-        [{ book: 't80e', fromMs: 5, limit: 1000 }],
         [{ book: 't80x', fromMs: 5, limit: 1000 }],
-        [{ book: 'pc90p', fromMs: 5, limit: 1000 }],
-        [{ book: 't80ep', fromMs: 5, limit: 1000 }],
       ]);
       expect(resPositions.map((p) => [p.positionId, p.entryT])).toEqual([
         ['pos-5', 50],

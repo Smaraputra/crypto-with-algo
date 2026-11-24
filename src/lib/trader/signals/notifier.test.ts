@@ -11,6 +11,7 @@ import type { LiveOrderRecord, LiveTradeRecord, LiveVenue } from '@/lib/trader/l
 import {
   DEFAULT_SIGNAL_STATE,
   SIGNAL_CONFIG_DEFAULTS,
+  POSTING_RULES,
   SIGNAL_RULES,
   type SignalClose,
   type SignalConfig,
@@ -3244,9 +3245,9 @@ describe('SignalNotifier', () => {
     ).toEqual([{ book: 'p1a' }, { book: 'control' }]);
   });
 
-  it('69. The legend of the eleven rules: a channel that already has an older legend gets the new one, pinned, and a channel whose legend is not known to be older gets none.', async () => {
-    expect(LEGEND_KEY).toBe('legend:v10');
-    expect(OLDER_LEGEND_KEYS).toEqual(['legend:v1', 'legend:v2', 'legend:v3', 'legend:v4', 'legend:v5', 'legend:v6', 'legend:v7', 'legend:v8', 'legend:v9']);
+  it('69. The legend of the posting rules: a channel that already has an older legend gets the new one, pinned, and a channel whose legend is not known to be older gets none.', async () => {
+    expect(LEGEND_KEY).toBe('legend:v11');
+    expect(OLDER_LEGEND_KEYS).toEqual(['legend:v1', 'legend:v2', 'legend:v3', 'legend:v4', 'legend:v5', 'legend:v6', 'legend:v7', 'legend:v8', 'legend:v9', 'legend:v10']);
 
     // An older legend was sent and its id is stored.
     const h = createTestHarness();
@@ -3258,8 +3259,11 @@ describe('SignalNotifier', () => {
     const legend = h.store.posts.get(LEGEND_KEY)!;
     expect(legend.status).toBe('sent');
     expect(legend.kind).toBe('legend');
-    expect(legend.text).toContain(`${P1A.tag}: ${P1A.description}`);
-    expect(legend.text).toContain('T80-DYN:');
+    // owner 2026-11-24: only CONTROL and the four follower books post, so only they are in the legend
+    expect(POSTING_RULES.map((r) => r.tag)).toEqual(['CONTROL', 'PC90-DYN', 'MT90-DYN', 'STF-DYN', 'T80-X']);
+    expect(legend.text).toBe(formatLegendMessage(POSTING_RULES));
+    expect(legend.text).not.toContain(`${P1A.tag}: ${P1A.description}`);
+    expect(legend.text).not.toContain('T80-DYN:');
     expect(sender.sendCalls.map((c) => c.text)).toEqual([legend.text]);
     expect(sender.pinCalls.map((c) => c.messageId)).toEqual([legend.messageId]);
     expect(h.store.state.legendMessageId).toBe(legend.messageId);
@@ -3641,22 +3645,23 @@ describe('SignalNotifier', () => {
     expect(controlPost.text).toContain('TP and SL touched in the same minute, order unknown.');
   });
 
-  it('74. A channel that has legend:v9 gets legend:v10 once, pinned. A legend:v9 still waiting in the outbox is skipped, never sent.', async () => {
-    expect(LEGEND_KEY).toBe('legend:v10');
+  it('74. A channel that has legend:v9 gets legend:v11 once, pinned. A legend:v9 still waiting in the outbox is skipped, never sent.', async () => {
+    expect(LEGEND_KEY).toBe('legend:v11');
     const h = createTestHarness();
     h.store.state.sinceT = T;
     h.store.state.legendMessageId = 66;
     h.store.posts.set('legend:v9', postRow({ postKey: 'legend:v9', positionId: null, kind: 'legend', status: 'sent', messageId: 66, sentAt: T }));
     const sender = h.deps.sender as FakeSender;
     await h.notifier.tick(T + 10_000);
-    const legend = h.store.posts.get('legend:v10')!;
+    const legend = h.store.posts.get('legend:v11')!;
     expect(legend.status).toBe('sent');
-    expect(legend.text).toContain('T80-DYN:');
+    expect(legend.text).not.toContain('T80-DYN:');
     expect(legend.text).toContain('PC90-DYN:');
     expect(legend.text).toContain('MT90-DYN:');
     expect(legend.text).toContain('STF-DYN:');
+    expect(legend.text).toContain('T80-X:');
     expect(legend.text).toContain('STF-DYN when SuperTrend has turned against the position');
-    expect(legend.text).toBe(formatLegendMessage());
+    expect(legend.text).toBe(formatLegendMessage(POSTING_RULES));
     expect(sender.sendCalls.map((c) => c.text)).toEqual([legend.text]);
     expect(sender.pinCalls.map((c) => c.messageId)).toEqual([legend.messageId]);
     expect(h.store.state.legendMessageId).toBe(legend.messageId);
@@ -3675,7 +3680,7 @@ describe('SignalNotifier', () => {
     await waiting.notifier.tick(T + 10_000);
     await waiting.notifier.tick(T + 20_000);
     expect(waiting.store.posts.get('legend:v9')!.status).toBe('skipped_old');
-    expect((waiting.deps.sender as FakeSender).sendCalls.map((c) => c.text)).toEqual([waiting.store.posts.get('legend:v10')!.text]);
+    expect((waiting.deps.sender as FakeSender).sendCalls.map((c) => c.text)).toEqual([waiting.store.posts.get('legend:v11')!.text]);
   });
 
   it('76. Engine version 9: a pc90p position with a target price gives a managed row with targetPrice and a signal with the Target line and no TP1 or TP2. A pc90d position gives a row without the targetPrice key. A TP1 touch of a target signal posts nothing and is still stored.', async () => {

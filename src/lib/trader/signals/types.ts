@@ -288,6 +288,16 @@ export const SIGNAL_RULES: readonly SignalRule[] = [
 ];
 
 /**
+ * The books whose NEW entries post in the channel (owner 2026-11-24: "Quiet the channel only"): CONTROL and the
+ * four books the leveraged follower trades. The other rules of SIGNAL_RULES keep their paper books, records
+ * and the replies of signals already posted, but post no new signal. Order follows SIGNAL_RULES.
+ */
+export const POSTING_BOOKS: readonly TraderBook[] = ['control', 't80x', 'pc90d', 'mt90d', 'stfd'];
+
+/** The rules that post new signals: SIGNAL_RULES filtered to POSTING_BOOKS, in SIGNAL_RULES order. */
+export const POSTING_RULES: readonly SignalRule[] = SIGNAL_RULES.filter((r) => POSTING_BOOKS.includes(r.book));
+
+/**
  * The rule of a signal, by its book. A row of a book that no rule here trades (none is written
  * today) reads as its own rule id, explained by the composite, not mirrored.
  */
@@ -465,7 +475,7 @@ export const SIGNAL_POST_FINAL_STATUSES: readonly SignalPostStatus[] = ['sent', 
 
 /** The outbox: one row per message. Unique by postKey, and the row is the claim to send. */
 export interface TraderSignalPostRecord {
-  /** '<positionId>:signal', '<positionId>:demo_entry', '<positionId>:follower_entry:<venue>', '<positionId>:follower_close:<venue>', '<positionId>:touch:<n>', '<positionId>:close', 'legend:v10', 'test:<ms>'. */
+  /** '<positionId>:signal', '<positionId>:demo_entry', '<positionId>:follower_entry:<venue>', '<positionId>:follower_close:<venue>', '<positionId>:touch:<n>', '<positionId>:close', 'legend:v11', 'test:<ms>'. */
   postKey: string;
   positionId: string | null;
   kind: SignalPostKind;
