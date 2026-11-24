@@ -131,8 +131,13 @@ describe('refusal without a signature', () => {
     expect(() => assertSigned({ signature: { by: 'owner', date: '2026-11-24', words: 'sign', textCommit: 'abc' } })).not.toThrow();
   });
 
-  it('the shipped lock is unsigned', () => {
-    expect(FAST_STATE_LOCK.signature).toBeNull();
+  it('the shipped lock carries the owner signature for the text at f2769be0', () => {
+    expect(FAST_STATE_LOCK.signature).toEqual({
+      by: 'owner',
+      date: '2026-11-24',
+      words: 'Sign as written',
+      textCommit: 'f2769be049f9add1b141403f513124901ecb5d87',
+    });
   });
 
   it('runCli exits 2 before reading any file when the lock is unsigned and --check-only is absent', async () => {

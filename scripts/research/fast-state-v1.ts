@@ -18,8 +18,9 @@
  * the base rules themselves have no measured edge, the span was read by earlier studies, and a pass can
  * mean "loses less", not "earns".
  *
- * STATUS: draft for the owner's signature. The runner refuses every return-computing mode while
- * FAST_STATE_LOCK.signature is null. After the signature nothing in this file, in fast-state-sim.ts, in
+ * STATUS: SIGNED by the owner on 2026-11-24 for the text at f2769be0 ("Sign as written"). This commit
+ * records the signature and charges the ledger, and the one run follows at this commit. The runner
+ * refuses every return-computing mode while FAST_STATE_LOCK.signature is null. After the signature nothing in this file, in fast-state-sim.ts, in
  * fast-state-run.ts or in the trader and scoring code they import may change before the one run. A crash
  * before any return is printed may be fixed and rerun, and the RESULT block must say so.
  *
@@ -141,7 +142,12 @@ for (const rule of ['T80D', 'PC90D', 'STFD'] as const) {
 export const FAST_STATE_LOCK = {
   ledgerId: 'fast-state-v1',
   /** Set to the owner's words, the date and the commit of the signed text. Null: no return may be computed. */
-  signature: null as null | { by: string; date: string; words: string; textCommit: string },
+  signature: {
+    by: 'owner',
+    date: '2026-11-24',
+    words: 'Sign as written',
+    textCommit: 'f2769be049f9add1b141403f513124901ecb5d87',
+  } as null | { by: string; date: string; words: string; textCommit: string },
   trials: ALL_TRIALS as readonly TrialSpec[],
   universe: [
     'BTCUSDT',
