@@ -211,7 +211,7 @@
             "name": "EMA Cross",
             "direction": "bearish",
             "strength": 34.44820376735371,
-            "description": "EMA12 below EMA26 by 0.36%, 1.0x its recent average"
+            "description": "EMA21 below EMA55 by 0.36%, 1.0x its recent average"
           },
           {
             "name": "SMA Trend",
@@ -405,7 +405,7 @@
             "name": "EMA Cross",
             "direction": "bullish",
             "strength": 95.42924480227506,
-            "description": "EMA12 above EMA26 by 0.32%, 2.9x its recent average"
+            "description": "EMA5 above EMA13 by 0.32%, 2.9x its recent average"
           },
           {
             "name": "SMA Trend",
@@ -593,7 +593,7 @@
             "name": "EMA Cross",
             "direction": "bearish",
             "strength": 18.490557416620273,
-            "description": "EMA12 below EMA26 by 1.81%, 0.9x its recent average"
+            "description": "EMA50 below EMA200 by 1.81%, 0.9x its recent average"
           },
           {
             "name": "SMA Trend",
@@ -764,7 +764,7 @@
             "name": "EMA Cross",
             "direction": "bullish",
             "strength": 33.40365043573979,
-            "description": "EMA12 above EMA26 by 6.53%, 1.0x its recent average"
+            "description": "EMA21 above EMA55 by 6.53%, 1.0x its recent average"
           },
           {
             "name": "SMA Trend",

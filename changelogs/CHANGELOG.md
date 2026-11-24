@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed: the EMA cross description names the configured periods
+- **Why:** the v8 trend reason read "EMA12 above/below EMA26" at every style, while 4h and 1d (swing) use EMA 21/55, scalping 5/13 and position 50/200, so every 4h Telegram signal and web hover named the wrong averages.
+- **What:** `computeAllIndicators` carries `emaPeriods` from the style config and `interpretEMACross` names them (default 12/26). Text only: no score, strength or direction changes; the compute-engine golden changed in four description lines with identical numbers.
+
 ### Changed: the trader runbooks are a committed project skill (`trader-ops`)
 - **Why:** the local, untracked CLAUDE.md held the paper trader, demo follower, notifier and live follower runbooks (its sections 10 to 13, 62 KB of 97 KB), loaded on every turn, and the sibling worktrees had no copy of it.
 - **What moved:** `.claude/skills/trader-ops/` holds that text verbatim, split into `engine.md`, `engine-versions.md`, `rollback.md`, `readings.md`, `demo-follower.md`, `notifier.md` and `live-follower.md`, with a short `SKILL.md` (hard rules, current state, an index by task). The local CLAUDE.md keeps a short section 10 with the hard rules and a pointer.

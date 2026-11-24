@@ -418,6 +418,9 @@ export function computeAllIndicators(
   return {
     ema12,
     ema26,
+    // The configured periods behind the two fields named ema12 and ema26 (12/26 for day trading, 21/55 for
+    // swing trading): the EMA cross description names these, not the field names.
+    emaPeriods: { fast: config.ema.fast, slow: config.ema.slow },
     emaSpreadPct: computeEmaSpreadPct(ema12, ema26),
     sma50: computeSMA(close, config.sma.medium),
     sma200: computeSMA(close, config.sma.long),
