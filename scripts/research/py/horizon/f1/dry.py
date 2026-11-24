@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import gc
 import math
 import resource
 import shutil
@@ -278,6 +279,11 @@ def dry_run(
                 oracle = {str(h): oracle_r2(fits[h].real, work, root / "oracle") for h in readings.NULL_HORIZONS_S}
             else:
                 unplanted_res = res
+            # The fits of a run (the kept forecasts of every horizon, about 1 GB) and its tape bookkeeping are not
+            # needed once its oracle is computed. Bound to these names they lived on through the next run's
+            # execute, which is where smoke2 (2026-11-22) was killed by the 3 GB cap in unplanted:fits after the
+            # same stage had fitted under it in the planted run. Released before the next tape is written.
+            del res, fits, expect, gaps
         finally:
             # the synthetic tape (about 4.5 GB), the feature store (about 2.2 GB) and the simulations of a run are
             # not needed after its oracle is computed, and not at all after a failure: freed before the next tape
@@ -285,6 +291,7 @@ def dry_run(
             for spent in (root / "tape", work / "features", work / "sims"):
                 if spent.exists():
                     shutil.rmtree(spent)
+        gc.collect()
 
     assert planted_res is not None
     assert unplanted_res is not None
