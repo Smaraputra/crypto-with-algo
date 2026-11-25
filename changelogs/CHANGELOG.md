@@ -13,6 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Checks:** Opus gate review (no money or timing bug, its six findings fixed); `--check-only` on research-p3c clean for all 10 coins; parity on 2026-11-20 to 2026-11-22: rebuilt readings equal the stored ones 6,300 of 6,300, base decisions equal the engine's 13 of 14 (the one difference is the disclosed taker fill model).
 - **Signed** by the owner on 2026-11-24 for the text at `f2769be0` ("Sign as written"); ledger 4,517 to 4,535.
 - **Result (one run, commit `e725bc86`):** no trial passes. The early exit on a fast flip costs 5 to 12 bps a day on T80D and PC90D in every third; rebound entries are negative; the closest, PC90D with the F2 veto, is +2.87 bps a day and positive in every third but its corrected bound is -2.22. The base rules lose on history: T80D -1.62, PC90D -5.80, STFD -1.31 bps a day net. Nothing is promoted to a paper book.
+### Fixed: the EMA cross description names the configured periods
+- **Why:** the v8 trend reason read "EMA12 above/below EMA26" at every style, while 4h and 1d (swing) use EMA 21/55, scalping 5/13 and position 50/200, so every 4h Telegram signal and web hover named the wrong averages.
+- **What:** `computeAllIndicators` carries `emaPeriods` from the style config and `interpretEMACross` names them (default 12/26). Text only: no score, strength or direction changes; the compute-engine golden changed in four description lines with identical numbers.
 
 ### Changed: the trader runbooks are a committed project skill (`trader-ops`)
 - **Why:** the local, untracked CLAUDE.md held the paper trader, demo follower, notifier and live follower runbooks (its sections 10 to 13, 62 KB of 97 KB), loaded on every turn, and the sibling worktrees had no copy of it.

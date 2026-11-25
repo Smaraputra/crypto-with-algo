@@ -50,9 +50,12 @@ export function interpretEMACross(
   ema26: number,
   close: number,
   spreadValues: number[],
-  endIndex?: number
+  endIndex?: number,
+  periods: { fast: number; slow: number } = { fast: 12, slow: 26 }
 ): IndicatorSignal {
   const spread = ((ema12 - ema26) / ema26) * 100;
+  const fastLabel = `EMA${periods.fast}`;
+  const slowLabel = `EMA${periods.slow}`;
   const aboveEma = close > ema12;
 
   const end = endIndex ?? spreadValues.length - 1;
@@ -72,7 +75,7 @@ export function interpretEMACross(
       spread,
       'bullish',
       aboveEma ? strength : strength * 0.6,
-      `EMA12 above EMA26 by ${spread.toFixed(2)}%, ${multiple.toFixed(1)}x its recent average`
+      `${fastLabel} above ${slowLabel} by ${spread.toFixed(2)}%, ${multiple.toFixed(1)}x its recent average`
     );
   }
 
@@ -81,7 +84,7 @@ export function interpretEMACross(
     spread,
     'bearish',
     aboveEma ? strength * 0.6 : strength,
-    `EMA12 below EMA26 by ${Math.abs(spread).toFixed(2)}%, ${multiple.toFixed(1)}x its recent average`
+    `${fastLabel} below ${slowLabel} by ${Math.abs(spread).toFixed(2)}%, ${multiple.toFixed(1)}x its recent average`
   );
 }
 
@@ -480,7 +483,7 @@ export function interpretIndicators(raw: RawIndicators): IndicatorSuite {
 
   // Trend signals
   const trendSignals: IndicatorSignal[] = [
-    interpretEMACross(raw.ema12.current, raw.ema26.current, close, raw.emaSpreadPct.values),
+    interpretEMACross(raw.ema12.current, raw.ema26.current, close, raw.emaSpreadPct.values, undefined, raw.emaPeriods),
     interpretSMATrend(close, raw.sma50.current, raw.sma200.current),
   ];
   const ichimokuSignal = interpretIchimoku(raw.ichimoku, close);
