@@ -22,6 +22,7 @@ import {
   type SignalSide,
   type TraderSignalPostRecord,
   type TraderSignalRecord,
+  POSTING_RULES,
   signalRuleOf,
 } from './types';
 import { computeSignalLevels } from './levels';
@@ -60,10 +61,10 @@ export function delayedLine(minutes: number): string {
 }
 
 const INSTANCE_ID_PATTERN = /^[A-Za-z0-9-]{8,64}$/;
-/** The legend of the six rules (PC90-DYN since engine version 4, MT90-DYN since version 5, STF-DYN since version 6), built from the rules. A channel that got an older legend gets this one too. */
-export const LEGEND_KEY = 'legend:v10';
+/** The legend of the posting rules (POSTING_RULES, since 2026-11-24 five of the eleven), built from the rules. A channel that got an older legend gets this one too. */
+export const LEGEND_KEY = 'legend:v11';
 /** Keys of the legends before it. */
-export const OLDER_LEGEND_KEYS: readonly string[] = ['legend:v1', 'legend:v2', 'legend:v3', 'legend:v4', 'legend:v5', 'legend:v6', 'legend:v7', 'legend:v8', 'legend:v9'];
+export const OLDER_LEGEND_KEYS: readonly string[] = ['legend:v1', 'legend:v2', 'legend:v3', 'legend:v4', 'legend:v5', 'legend:v6', 'legend:v7', 'legend:v8', 'legend:v9', 'legend:v10'];
 export { REENTRY_REASON_SUFFIX };
 
 /** End reasons of a follower trade that says nothing in the channel: the follower never meant to follow it. */
@@ -1016,7 +1017,7 @@ export class SignalNotifier {
           postKey: LEGEND_KEY,
           positionId: null,
           kind: 'legend',
-          text: formatLegendMessage(),
+          text: formatLegendMessage(POSTING_RULES),
           replyToKey: null,
           status: 'pending',
         })

@@ -23,7 +23,7 @@ The paper trader places no order on any venue and validates nothing. Every rule 
 | :--- | :--- |
 | `trader` (`crypto-trader`) | Engine version 9 since 2026-11-22 13:28 UTC, paper, 1x. Books: control, p1a, t80, t80d, pc90, pc90d, mt90, mt90d, stf, stfd, t80t, t80e, t80x, pc90p, t80ep, manual |
 | `trader-demo` (`crypto-trader-demo`) | Sending since 2026-11-16: repeats the paper book `control` as market orders on the Binance demo venue |
-| `trader-signals` (`crypto-trader-signals`) | Live on the owner's private Telegram channel since 2026-11-18, legend `legend:v10` since 2026-11-22 |
+| `trader-signals` (`crypto-trader-signals`) | Live on the owner's private Telegram channel since 2026-11-18; since 2026-11-24 only CONTROL and the four follower books post (`POSTING_BOOKS`), legend `legend:v11` |
 | `trader-live` (`crypto-trader-live`) | Sending on the DEMO venue (the second demo account) since 2026-11-21 15:07 UTC, follows `LIVE_BOOKS` with leverage and venue stops. No live key on the server |
 
 ## Where to look

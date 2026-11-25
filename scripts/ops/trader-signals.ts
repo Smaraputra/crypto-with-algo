@@ -32,6 +32,7 @@ import {
   type SignalSender,
 } from '@/lib/trader/signals/notifier';
 import {
+  POSTING_RULES,
   SIGNAL_RULES,
   SIGNAL_CALLER,
   SIGNAL_CONFIG_DEFAULTS,
@@ -109,9 +110,11 @@ export function buildReasonsFor(input: Parameters<NotifierDeps['reasons']>[0]): 
 export function buildNotifierStore(): NotifierStore {
   return {
     listPaperPositions: async (q) => {
-      // One read per rule book, in the order of SIGNAL_RULES, then oldest entry first.
+      // One read per POSTING book (owner 2026-11-24: the other rules post no new signal), in the order of
+      // SIGNAL_RULES, then oldest entry first. Signals already posted for the other books keep their replies:
+      // they are tracked from the stored signal rows, not from this read.
       const positions: TraderPositionRecord[] = [];
-      for (const rule of SIGNAL_RULES) {
+      for (const rule of POSTING_RULES) {
         positions.push(
           ...(await traderStore.listPositions({
             book: rule.book,

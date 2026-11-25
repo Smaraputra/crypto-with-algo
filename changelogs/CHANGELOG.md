@@ -16,6 +16,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed: the EMA cross description names the configured periods
 - **Why:** the v8 trend reason read "EMA12 above/below EMA26" at every style, while 4h and 1d (swing) use EMA 21/55, scalping 5/13 and position 50/200, so every 4h Telegram signal and web hover named the wrong averages.
 - **What:** `computeAllIndicators` carries `emaPeriods` from the style config and `interpretEMACross` names them (default 12/26). Text only: no score, strength or direction changes; the compute-engine golden changed in four description lines with identical numbers.
+### Changed: only CONTROL and the four follower books post in the signal channel
+- **Why:** the channel posted eleven rules, often several for the same coin and bar (about 20 posts at the 2026-11-23 16:00 close). The owner chose "Quiet the channel only" (2026-11-24).
+- **What:** `POSTING_BOOKS` (`control`, `t80x`, `pc90d`, `mt90d`, `stfd`) decides which books post new signals; the other rules keep their paper books, records and the replies of signals already created. The legend is built from the posting rules under `legend:v11` (five rules, 2,736 characters).
+- **Not changed:** no engine version, no book stopped, the follower untouched.
 
 ### Changed: the trader runbooks are a committed project skill (`trader-ops`)
 - **Why:** the local, untracked CLAUDE.md held the paper trader, demo follower, notifier and live follower runbooks (its sections 10 to 13, 62 KB of 97 KB), loaded on every turn, and the sibling worktrees had no copy of it.
