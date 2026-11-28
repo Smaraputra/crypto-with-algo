@@ -859,7 +859,7 @@ describe('TraderEngine', () => {
     await engine.tick(t10);
     expect(stuckLogs().length).toBe(1);
     expect(stuckLogs()[0].event).toBe('error');
-    expect(stuckLogs()[0].data.ageMs).toBeGreaterThanOrEqual(600_000);
+    expect(stuckLogs()[0].data.ageMs).toBe(600_000);
 
     // +10 minutes 30 seconds: rate-limited to once a minute
     const t10_5 = T + 10 * 60_000 + 30_000;
@@ -872,7 +872,7 @@ describe('TraderEngine', () => {
     setup.quotesMap.set('BTCUSDT', { bid: 100, ask: 100.2, t: t11 });
     await engine.tick(t11);
     expect(stuckLogs().length).toBe(2);
-    expect(stuckLogs()[1].data.ageMs).toBeGreaterThanOrEqual(660_000);
+    expect(stuckLogs()[1].data.ageMs).toBe(660_000);
   });
 
   it('does not log accrueFunding_stuck when passes settle normally', async () => {
@@ -1675,6 +1675,113 @@ describe('TraderEngine', () => {
 
     await engine3.tick(nowTick + 4000);
     expect(setup3.store.audit.filter((a) => a.kind === 'flatten_done').length).toBe(1);
+  });
+
+  describe('Flatten with stray books', () => {
+    const makeStrayPosition = (book: TraderBook, symbol: string): TraderPositionRecord => ({
+      positionId: `stray-flatten-${book}-${symbol}`,
+      book,
+      engineVersion: 3,
+      ruleId: 'some-rule',
+      symbol,
+      side: 'long',
+      qty: 1,
+      entryPrice: 100,
+      entryT: T - 10_000,
+      leverage: 1,
+      liquidationPrice: null,
+      exitPlan: { timeStopAt: T + 1_000_000, stopPrice: null },
+      status: 'open',
+      exitPrice: null,
+      exitT: null,
+      exitReason: null,
+      fees: 0,
+      funding: 0,
+      realisedPnl: null,
+    });
+
+    it('flatten_done names the stray book and the flatten finishes as before', async () => {
+      const setup = makeTestSetup();
+      const engine = new TraderEngine(setup.config, setup.deps);
+      await engine.start(T);
+
+      setup.store.positions.push(makeStrayPosition('p1a', 'BTCUSDT'));
+      setup.store.state.flattenRequestedAt = T + 10_000;
+
+      await engine.tick(T + 10_000);
+      expect(setup.store.state.flattenHandledAt).toBe(T + 10_000);
+      const done = setup.store.audit.filter((a) => a.kind === 'flatten_done');
+      expect(done).toHaveLength(1);
+      expect(done[0].detail).toEqual({ strayBooks: ['p1a'] });
+      expect(setup.logs.filter((l) => l.data.event === 'flatten_done_with_strays')).toEqual([
+        { event: 'warn', data: { event: 'flatten_done_with_strays', books: ['p1a'] } },
+      ]);
+    });
+
+    it('a configured book returned by the store is not named as a stray', async () => {
+      const setup = makeTestSetup();
+      const engine = new TraderEngine(setup.config, setup.deps);
+      await engine.start(T);
+
+      vi.spyOn(setup.store, 'listOpenPositionBooks').mockResolvedValue(['control', 'p1a']);
+      setup.store.state.flattenRequestedAt = T + 10_000;
+
+      await engine.tick(T + 10_000);
+      const done = setup.store.audit.filter((a) => a.kind === 'flatten_done');
+      expect(done).toHaveLength(1);
+      expect(done[0].detail).toEqual({ strayBooks: ['p1a'] });
+    });
+
+    it('flatten_done keeps an empty detail and logs nothing when no stray book holds a position', async () => {
+      const setup = makeTestSetup();
+      const engine = new TraderEngine(setup.config, setup.deps);
+      await engine.start(T);
+
+      setup.store.state.flattenRequestedAt = T + 10_000;
+
+      await engine.tick(T + 10_000);
+      const done = setup.store.audit.filter((a) => a.kind === 'flatten_done');
+      expect(done).toHaveLength(1);
+      expect(done[0].detail).toEqual({});
+      expect(setup.logs.filter((l) => String(l.data.event).startsWith('flatten_done_with_strays'))).toEqual([]);
+      expect(setup.logs.filter((l) => l.data.event === 'flatten_strays_check_failed')).toEqual([]);
+    });
+
+    it('a failing stray check does not hold the flatten and is recorded', async () => {
+      const setup = makeTestSetup();
+      const engine = new TraderEngine(setup.config, setup.deps);
+      await engine.start(T);
+
+      setup.store.rejectOnce('listOpenPositionBooks');
+      setup.store.state.flattenRequestedAt = T + 10_000;
+
+      await engine.tick(T + 10_000);
+      expect(setup.store.state.flattenHandledAt).toBe(T + 10_000);
+      const done = setup.store.audit.filter((a) => a.kind === 'flatten_done');
+      expect(done).toHaveLength(1);
+      expect(done[0].detail).toEqual({ strayCheck: 'failed' });
+      expect(setup.logs.filter((l) => l.event === 'error' && l.data.event === 'flatten_strays_check_failed')).toHaveLength(1);
+    });
+
+    it('a handled flatten does not run again while the stray position stays open', async () => {
+      const setup = makeTestSetup();
+      const engine = new TraderEngine(setup.config, setup.deps);
+      await engine.start(T);
+
+      setup.store.positions.push(makeStrayPosition('p1a', 'BTCUSDT'));
+      setup.store.state.flattenRequestedAt = T + 10_000;
+
+      await engine.tick(T + 10_000);
+      expect(setup.store.state.flattenHandledAt).toBe(T + 10_000);
+
+      // A resumed engine must not be flattened again because a stray book is still open.
+      setup.store.state.paused = false;
+      await engine.tick(T + 20_000);
+      await engine.tick(T + 90_000);
+      expect(setup.store.audit.filter((a) => a.kind === 'flatten_done')).toHaveLength(1);
+      expect(setup.store.state.flattenHandledAt).toBe(T + 10_000);
+      expect(setup.logs.filter((l) => l.data.event === 'flatten_done_with_strays')).toHaveLength(1);
+    });
   });
 
   it('Liquidation that throws: position not time-stopped and not flattened in same tick, next tick liquidates it', async () => {

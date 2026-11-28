@@ -1286,6 +1286,23 @@ export class TraderEngine {
       }
 
       if (!anyRemainingOpen) {
+        // This flatten covers the configured books only. A book outside this configuration (a rollback
+        // to an image that does not know it) may still hold positions this process cannot close. The
+        // request is NOT held open for them: `resume` clears `paused` but not a pending request, so a
+        // held request would flatten every position the resumed engine opens. The audit row and a log
+        // line say what was left instead. A failed read is recorded the same way.
+        let strayBooks: string[] | null = [];
+        try {
+          const configured = new Set<string>(this.config.books.map((b) => b.book));
+          strayBooks = (await this.deps.store.listOpenPositionBooks()).filter((b) => !configured.has(b));
+        } catch (err) {
+          strayBooks = null;
+          this.log('error', { event: 'flatten_strays_check_failed', error: String(err) });
+        }
+        if (strayBooks !== null && strayBooks.length > 0) {
+          this.log('warn', { event: 'flatten_done_with_strays', books: strayBooks });
+        }
+
         // Never earlier than the request itself: a request stamped after this tick's clock (the
         // operator's clock, or a write between two reads) would otherwise stay open forever.
         await this.deps.store.patchEngineState({
@@ -1298,7 +1315,7 @@ export class TraderEngine {
           engineVersion: this.config.engineVersion,
           book: null,
           symbol: null,
-          detail: {},
+          detail: strayBooks === null ? { strayCheck: 'failed' } : strayBooks.length > 0 ? { strayBooks } : {},
         });
       }
     }
