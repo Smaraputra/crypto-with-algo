@@ -14,17 +14,18 @@ The paper trader places no order on any venue and validates nothing. Every rule 
 - A rollback below a version that added a book: read `rollback.md` and that version's entry in `engine-versions.md` first. `flatten` has no book argument.
 - A change of a rule, a cap, a size or the fill model is a new `ENGINE_VERSION` with a line in `ENGINE_CHANGES`. Re-record the golden fixture only for an intended change of the control, P1-A or manual books.
 - Never ask for, print or copy venue keys or Telegram credentials. The live key and the live switch are the owner's own steps.
+- The trader rule set is frozen (owner decision 2026-11-28, taken from "do all the recommended steps"): no new book and no new engine version until a registered test passes.
 - The web control center is read-only: no pause, kill, flatten or mute from a page.
 - Merges need the owner's go. Pushing and draft PRs do not.
 
-## Current state (2026-11-23)
+## Current state (2026-11-28)
 
 | Service (container) | State |
 | :--- | :--- |
 | `trader` (`crypto-trader`) | Engine version 9 since 2026-11-22 13:28 UTC, paper, 1x. Books: control, p1a, t80, t80d, pc90, pc90d, mt90, mt90d, stf, stfd, t80t, t80e, t80x, pc90p, t80ep, manual |
 | `trader-demo` (`crypto-trader-demo`) | Sending since 2026-11-16: repeats the paper book `control` as market orders on the Binance demo venue |
 | `trader-signals` (`crypto-trader-signals`) | Live on the owner's private Telegram channel since 2026-11-18; since 2026-11-24 only CONTROL and the four follower books post (`POSTING_BOOKS`), legend `legend:v11` |
-| `trader-live` (`crypto-trader-live`) | Sending on the DEMO venue (the second demo account) since 2026-11-21 15:07 UTC, follows `LIVE_BOOKS` with leverage and venue stops. No live key on the server |
+| `trader-live` (`crypto-trader-live`) | HALTED since 2026-11-27 17:46 UTC (`position_mismatch`, a false alarm from a venue status lag, diagnosis and the precondition of an unhalt in `live-follower.md`), stays halted by the owner's decision. Sent on the DEMO venue (the second demo account) from 2026-11-21 15:07 UTC, follows `LIVE_BOOKS` with leverage and venue stops. No live key on the server |
 
 ## Where to look
 
