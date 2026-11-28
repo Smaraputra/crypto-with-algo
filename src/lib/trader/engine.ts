@@ -219,6 +219,9 @@ const SCORING_RETRY_MS = 30_000;
 /** Ten minutes, far above the normal duration of a funding pass. */
 const FUNDING_STUCK_AFTER_MS = 600_000;
 
+/** The stray-book read at the end of a flatten gives up after this long, far below the 180 s lease. */
+const STRAY_CHECK_TIMEOUT_MS = 5_000;
+
 /**
  * A send clock reading more than this far after the tick's time is a wrong clock and is ignored. A
  * tick that decides a closed bar runs 2 to 3 seconds, so a reading 15 seconds ahead is not a slow tick.
@@ -1290,17 +1293,27 @@ export class TraderEngine {
         // to an image that does not know it) may still hold positions this process cannot close. The
         // request is NOT held open for them: `resume` clears `paused` but not a pending request, so a
         // held request would flatten every position the resumed engine opens. The audit row and a log
-        // line say what was left instead. A failed read is recorded the same way.
+        // line say what was left instead. A failed or slow read is recorded the same way. The read is
+        // bounded far below the lease (leaseStaleMs), so it cannot outlast the lease and let a newer
+        // engine's completion be overwritten by this tick's stale write.
         let strayBooks: string[] | null = [];
+        let strayTimer: ReturnType<typeof setTimeout> | undefined;
         try {
           const configured = new Set<string>(this.config.books.map((b) => b.book));
-          strayBooks = (await this.deps.store.listOpenPositionBooks()).filter((b) => !configured.has(b));
+          const timeout = new Promise<never>((_, reject) => {
+            strayTimer = setTimeout(
+              () => reject(new Error(`listOpenPositionBooks timed out after ${STRAY_CHECK_TIMEOUT_MS} ms`)),
+              STRAY_CHECK_TIMEOUT_MS
+            );
+          });
+          strayBooks = (await Promise.race([this.deps.store.listOpenPositionBooks(), timeout])).filter(
+            (b) => !configured.has(b)
+          );
         } catch (err) {
           strayBooks = null;
           this.log('error', { event: 'flatten_strays_check_failed', error: String(err) });
-        }
-        if (strayBooks !== null && strayBooks.length > 0) {
-          this.log('warn', { event: 'flatten_done_with_strays', books: strayBooks });
+        } finally {
+          clearTimeout(strayTimer);
         }
 
         // Never earlier than the request itself: a request stamped after this tick's clock (the
@@ -1317,6 +1330,10 @@ export class TraderEngine {
           symbol: null,
           detail: strayBooks === null ? { strayCheck: 'failed' } : strayBooks.length > 0 ? { strayBooks } : {},
         });
+        // Logged after the completion is written, so a failed write never leaves a warning without its row.
+        if (strayBooks !== null && strayBooks.length > 0) {
+          this.log('warn', { event: 'flatten_done_with_strays', books: strayBooks });
+        }
       }
     }
 

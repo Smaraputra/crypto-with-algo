@@ -853,13 +853,13 @@ describe('TraderEngine', () => {
     await engine.tick(t9);
     expect(stuckLogs().length).toBe(0);
 
-    // +10 minutes: logged once
-    const t10 = T + 10 * 60_000;
+    // +10 minutes 3 seconds: logged once
+    const t10 = T + 10 * 60_000 + 3_000;
     setup.quotesMap.set('BTCUSDT', { bid: 100, ask: 100.2, t: t10 });
     await engine.tick(t10);
     expect(stuckLogs().length).toBe(1);
     expect(stuckLogs()[0].event).toBe('error');
-    expect(stuckLogs()[0].data.ageMs).toBe(600_000);
+    expect(stuckLogs()[0].data.ageMs).toBe(603_000);
 
     // +10 minutes 30 seconds: rate-limited to once a minute
     const t10_5 = T + 10 * 60_000 + 30_000;
@@ -867,12 +867,12 @@ describe('TraderEngine', () => {
     await engine.tick(t10_5);
     expect(stuckLogs().length).toBe(1);
 
-    // +11 minutes: logged a second time
-    const t11 = T + 11 * 60_000;
+    // +11 minutes 7 seconds: logged a second time
+    const t11 = T + 11 * 60_000 + 7_000;
     setup.quotesMap.set('BTCUSDT', { bid: 100, ask: 100.2, t: t11 });
     await engine.tick(t11);
     expect(stuckLogs().length).toBe(2);
-    expect(stuckLogs()[1].data.ageMs).toBe(660_000);
+    expect(stuckLogs()[1].data.ageMs).toBe(667_000);
   });
 
   it('does not log accrueFunding_stuck when passes settle normally', async () => {
@@ -1707,8 +1707,10 @@ describe('TraderEngine', () => {
 
       setup.store.positions.push(makeStrayPosition('p1a', 'BTCUSDT'));
       setup.store.state.flattenRequestedAt = T + 10_000;
+      const readSpy = vi.spyOn(setup.store, 'listOpenPositionBooks');
 
       await engine.tick(T + 10_000);
+      expect(readSpy).toHaveBeenCalledTimes(1);
       expect(setup.store.state.flattenHandledAt).toBe(T + 10_000);
       const done = setup.store.audit.filter((a) => a.kind === 'flatten_done');
       expect(done).toHaveLength(1);
@@ -1774,13 +1776,63 @@ describe('TraderEngine', () => {
       await engine.tick(T + 10_000);
       expect(setup.store.state.flattenHandledAt).toBe(T + 10_000);
 
-      // A resumed engine must not be flattened again because a stray book is still open.
+      // A resumed engine must not be flattened again because a stray book is still open: a position
+      // of a configured book that appears after the flatten stays open.
       setup.store.state.paused = false;
+      setup.store.positions.push({
+        ...makeStrayPosition('control', 'BTCUSDT'),
+        positionId: 'after-flatten-control',
+        engineVersion: 1,
+        ruleId: 'control-v8-perp-4h',
+        entryT: T + 15_000,
+        exitPlan: { timeStopAt: null, stopPrice: null },
+      });
+      setup.quotesMap.set('BTCUSDT', { bid: 100, ask: 100.2, t: T + 20_000 });
       await engine.tick(T + 20_000);
+      setup.quotesMap.set('BTCUSDT', { bid: 100, ask: 100.2, t: T + 90_000 });
       await engine.tick(T + 90_000);
+      expect(setup.store.positions.find((p) => p.positionId === 'after-flatten-control')?.status).toBe('open');
       expect(setup.store.audit.filter((a) => a.kind === 'flatten_done')).toHaveLength(1);
       expect(setup.store.state.flattenHandledAt).toBe(T + 10_000);
       expect(setup.logs.filter((l) => l.data.event === 'flatten_done_with_strays')).toHaveLength(1);
+    });
+
+    it('a stray check that never answers is cut off after 5 seconds and recorded as failed', async () => {
+      vi.useFakeTimers();
+      try {
+        const setup = makeTestSetup();
+        const engine = new TraderEngine(setup.config, setup.deps);
+        await engine.start(T);
+
+        vi.spyOn(setup.store, 'listOpenPositionBooks').mockImplementation(() => new Promise(() => {}));
+        setup.store.state.flattenRequestedAt = T + 10_000;
+
+        const tick = engine.tick(T + 10_000);
+        await vi.advanceTimersByTimeAsync(5_000);
+        await tick;
+
+        expect(setup.store.state.flattenHandledAt).toBe(T + 10_000);
+        const done = setup.store.audit.filter((a) => a.kind === 'flatten_done');
+        expect(done).toHaveLength(1);
+        expect(done[0].detail).toEqual({ strayCheck: 'failed' });
+        expect(setup.logs.filter((l) => l.data.event === 'flatten_strays_check_failed')).toHaveLength(1);
+      } finally {
+        vi.useRealTimers();
+      }
+    });
+
+    it('no stray warning is logged when the completion cannot be written', async () => {
+      const setup = makeTestSetup();
+      const engine = new TraderEngine(setup.config, setup.deps);
+      await engine.start(T);
+
+      setup.store.positions.push(makeStrayPosition('p1a', 'BTCUSDT'));
+      setup.store.state.flattenRequestedAt = T + 10_000;
+      vi.spyOn(setup.store, 'patchEngineState').mockRejectedValueOnce(new Error('write refused'));
+
+      await engine.tick(T + 10_000).catch(() => undefined);
+      expect(setup.store.audit.some((a) => a.kind === 'flatten_done')).toBe(false);
+      expect(setup.logs.filter((l) => l.data.event === 'flatten_done_with_strays')).toEqual([]);
     });
   });
 
