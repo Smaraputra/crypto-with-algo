@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed: housekeeping from the gap audit of 2026-11-28 (no behaviour change)
+- **Removed `vercel.json`.** Its only content scheduled `/api/cron/monthly-optimization` once a month. The container crontab (`docker/crontab.template`) does not schedule that route, the monthly optimizer is stopped, and no test or document cites the file. The route itself stays.
+- **`.env.example`:** names `BINANCE_ARCHIVE_URL` and `BINANCE_ARCHIVE_LIST_URL` with their code defaults (the app loads this file, so they work). It also says that the `TAPE_*` and the `TRADER_*_TICK_MS` and `TRADER_BINANCE_WS_URL` variables cannot be set from this file, because `docker-compose.server.yml` does not pass them through and those services load no env file.
+- **`openInterest.sumValue` unit documented, not changed.** The live ingest route stores contracts there (the endpoint returns no notional), the archive ingest and the backfill store a notional value. No scorer and no lab reads the field. A code fix would make the field optional in the schema and in `scripts/research/dataset-format.ts`, which the research dataset format and its pinned datasets depend on, so it waits for the owner's decision.
+
 ### Added: fast-state v1, a locked test of a fast turning-point layer (signed, run, NO TRIAL PASSES)
 - **Why:** on 2026-11-21 to 2026-11-23 every paper book lost while the market turned; fresh entries come after a median 60 to 71% of the move (event study of 2026-11-24, 7,155 events, report `.superpowers/research/reports/2026-11-24 loss diagnosis.md`).
 - **What:** `scripts/research/fast-state-v1.ts` (lock, 18 trials: T80D and PC90D x V1 veto, V2 early exit, V3 both, V4 rebound entry, STFD x V2, each with F1 = 24h return sign or F2 = 1h SuperTrend), `fast-state-sim.ts` (reuses the trader's tail, information-exit, stop-unit and SuperTrend code), `fast-state-run.ts` (data and funding checks, Bonferroni block-bootstrap decision, refuses to compute a return while unsigned), `fast-state-parity.ts`.

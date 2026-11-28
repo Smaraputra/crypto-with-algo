@@ -17,6 +17,14 @@ export interface IHistoricalSnapshot extends Document {
     };
     openInterest?: {
       value: number;
+      /**
+       * The unit depends on the writer. The archive ingest and the snapshot backfill store a
+       * notional value in the quote currency (Binance's sum_open_interest_value and
+       * sumOpenInterestValue). The live ingest route stores the
+       * same number as `value`, in contracts (base-asset units), because the endpoint it calls
+       * returns no notional. No scorer and no lab reads this field. The dataset export, the
+       * admin LLM packet and the raw admin snapshot API pass it through, so read it per source.
+       */
       sumValue: number;
     };
     newsSentiment?: {
