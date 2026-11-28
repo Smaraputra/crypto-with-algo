@@ -809,6 +809,113 @@ describe('TraderEngine', () => {
     expect(pos?.funding).toBeGreaterThan(0);
   });
 
+  it('logs accrueFunding_stuck once a minute while a funding pass never settles', async () => {
+    const setup = makeTestSetup();
+    const deps = {
+      ...setup.deps,
+      fetchFunding: () => new Promise<never>(() => {}),
+    };
+    const engine = new TraderEngine(setup.config, deps);
+    await engine.start(T);
+
+    setup.store.positions.push({
+      positionId: 'pos-funding-stuck',
+      book: 'control',
+      engineVersion: 1,
+      ruleId: 'control-v8-perp-4h',
+      symbol: 'BTCUSDT',
+      side: 'long',
+      qty: 1,
+      entryPrice: 100,
+      entryT: T - 3600_000,
+      leverage: 1,
+      liquidationPrice: null,
+      exitPlan: { timeStopAt: null, stopPrice: null },
+      status: 'open',
+      exitPrice: null,
+      exitT: null,
+      exitReason: null,
+      fees: 0.05,
+      funding: 0,
+      realisedPnl: null,
+    });
+
+    const stuckLogs = () => setup.logs.filter((l) => l.data.event === 'accrueFunding_stuck');
+
+    setup.quotesMap.set('BTCUSDT', { bid: 100, ask: 100.2, t: T });
+    const r1 = await engine.tick(T);
+    expect(r1.fundingStarted).toBe(true);
+    expect(stuckLogs().length).toBe(0);
+
+    // +9 minutes: not yet stuck
+    const t9 = T + 9 * 60_000;
+    setup.quotesMap.set('BTCUSDT', { bid: 100, ask: 100.2, t: t9 });
+    await engine.tick(t9);
+    expect(stuckLogs().length).toBe(0);
+
+    // +10 minutes: logged once
+    const t10 = T + 10 * 60_000;
+    setup.quotesMap.set('BTCUSDT', { bid: 100, ask: 100.2, t: t10 });
+    await engine.tick(t10);
+    expect(stuckLogs().length).toBe(1);
+    expect(stuckLogs()[0].event).toBe('error');
+    expect(stuckLogs()[0].data.ageMs).toBeGreaterThanOrEqual(600_000);
+
+    // +10 minutes 30 seconds: rate-limited to once a minute
+    const t10_5 = T + 10 * 60_000 + 30_000;
+    setup.quotesMap.set('BTCUSDT', { bid: 100, ask: 100.2, t: t10_5 });
+    await engine.tick(t10_5);
+    expect(stuckLogs().length).toBe(1);
+
+    // +11 minutes: logged a second time
+    const t11 = T + 11 * 60_000;
+    setup.quotesMap.set('BTCUSDT', { bid: 100, ask: 100.2, t: t11 });
+    await engine.tick(t11);
+    expect(stuckLogs().length).toBe(2);
+    expect(stuckLogs()[1].data.ageMs).toBeGreaterThanOrEqual(660_000);
+  });
+
+  it('does not log accrueFunding_stuck when passes settle normally', async () => {
+    const setup = makeTestSetup();
+    const engine = new TraderEngine(setup.config, setup.deps);
+    await engine.start(T);
+
+    setup.store.positions.push({
+      positionId: 'pos-funding-normal',
+      book: 'control',
+      engineVersion: 1,
+      ruleId: 'control-v8-perp-4h',
+      symbol: 'BTCUSDT',
+      side: 'long',
+      qty: 1,
+      entryPrice: 100,
+      entryT: T - 3600_000,
+      leverage: 1,
+      liquidationPrice: null,
+      exitPlan: { timeStopAt: null, stopPrice: null },
+      status: 'open',
+      exitPrice: null,
+      exitT: null,
+      exitReason: null,
+      fees: 0.05,
+      funding: 0,
+      realisedPnl: null,
+    });
+
+    setup.setFundingRows([{ fundingTime: T - 1800_000, rate: 0.0001, markPrice: 100 }]);
+
+    for (let min = 0; min <= 30; min += 5) {
+      const now = T + min * 60_000;
+      setup.quotesMap.set('BTCUSDT', { bid: 100, ask: 100.2, t: now });
+      await engine.tick(now);
+      await engine.idle();
+    }
+
+    const stuckLogs = setup.logs.filter((l) => l.data.event === 'accrueFunding_stuck');
+    expect(stuckLogs.length).toBe(0);
+    expect(setup.fetchFundingCalls.length).toBeGreaterThan(1);
+  });
+
   it('Production scores: asked after evaluation, once per min, stopped after window', async () => {
     const setup = makeTestSetup();
     const engine = new TraderEngine(setup.config, setup.deps);

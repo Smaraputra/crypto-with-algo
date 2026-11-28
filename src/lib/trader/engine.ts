@@ -216,6 +216,9 @@ interface WaitingSpotBar {
 /** Wait this long between two scoring attempts, so a failing venue is not asked every tick. */
 const SCORING_RETRY_MS = 30_000;
 
+/** Ten minutes, far above the normal duration of a funding pass. */
+const FUNDING_STUCK_AFTER_MS = 600_000;
+
 /**
  * A send clock reading more than this far after the tick's time is a wrong clock and is ignored. A
  * tick that decides a closed bar runs 2 to 3 seconds, so a reading 15 seconds ahead is not a slow tick.
@@ -239,6 +242,7 @@ export class TraderEngine {
   private readonly lastExitSkipLog = new Map<string, number>();
   private lastHeartbeatAt: number | null = null;
   private lastFundingStartedAt: number | null = null;
+  private lastFundingStuckLogAt = -Infinity;
   private fundingInFlight = false;
   private fundingPromise: Promise<void> | null = null;
   private inFlightScoringBarT: number | null = null;
@@ -2131,6 +2135,14 @@ export class TraderEngine {
           this.fundingPromise = null;
         });
       this.fundingPromise = p;
+    } else if (
+      this.fundingInFlight &&
+      this.lastFundingStartedAt !== null &&
+      now - this.lastFundingStartedAt >= FUNDING_STUCK_AFTER_MS &&
+      now - this.lastFundingStuckLogAt >= 60_000
+    ) {
+      this.lastFundingStuckLogAt = now;
+      this.log('error', { event: 'accrueFunding_stuck', ageMs: now - this.lastFundingStartedAt });
     }
 
     return {
