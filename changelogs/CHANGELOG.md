@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added: four finished studies on the research page (fast-state v1, Round 4, scalp S1, venue spread)
+- **Why:** the gap audit of 2026-11-28 found that the page listed 31 studies and none of these four, all of which failed. A reader would not see that Round 4, the scalping study, the funding spread read and the fast-state test were run and rejected.
+- **What:** four `rejected` entries at the top of the research program group in `src/content/research/catalog.ts` (`fast-state-v1`, `round-4`, `scalp-s1-r`, `venue-spread-locked-read`), each figure traced to its source line. The venue spread entry says why its lock file still reads "UNSIGNED": the file is pinned by a sha256 that the ledger and the result block cite, and the owner's approval is recorded in the result block.
+- **Not added:** entries for `lighter-l1`, `horizon-e1`, `horizon-l1`, `horizon-l1c`, `pilot-p1` and the v9 historical run. They are listed in the session 61 handover.
+- **Checks:** `catalog.test.ts` (13 tests), `npm run typecheck` and lint pass. Every sentence that no test covers (fast-state costs and decision rule, the venue lock parameters, Round 4 counts and ranges, the scalp gate) was read against its source.
+
+### Changed: the trader runbook records the halted follower and the frozen rule set
+- **Why:** the leveraged demo follower has been halted since 2026-11-27 17:46 UTC with `position_mismatch`, and no record said why or what must change before it runs again.
+- **What:** `live-follower.md` holds the diagnosis (a flat position read about 2 seconds before the venue marked its stop `FINISHED`, and the code asks the venue once) and the precondition of any unhalt or live key (a second venue read before it halts). `SKILL.md` shows the follower as halted and adds the owner's rule that no new book or engine version is made until a registered test passes. No code changed and the follower stays halted.
+
 ### Added: fast-state v1, a locked test of a fast turning-point layer (signed, run, NO TRIAL PASSES)
 - **Why:** on 2026-11-21 to 2026-11-23 every paper book lost while the market turned; fresh entries come after a median 60 to 71% of the move (event study of 2026-11-24, 7,155 events, report `.superpowers/research/reports/2026-11-24 loss diagnosis.md`).
 - **What:** `scripts/research/fast-state-v1.ts` (lock, 18 trials: T80D and PC90D x V1 veto, V2 early exit, V3 both, V4 rebound entry, STFD x V2, each with F1 = 24h return sign or F2 = 1h SuperTrend), `fast-state-sim.ts` (reuses the trader's tail, information-exit, stop-unit and SuperTrend code), `fast-state-run.ts` (data and funding checks, Bonferroni block-bootstrap decision, refuses to compute a return while unsigned), `fast-state-parity.ts`.
