@@ -143,7 +143,7 @@ async function handler(req: NextRequest) {
         const oi = openInterestResult.value;
         data.openInterest = {
           value: oi.openInterest,
-          sumValue: oi.openInterest, // Same for spot OI
+          sumValue: oi.openInterest, // Contracts, not a notional value: see the unit note in historical-snapshot.ts
         };
       }
 
