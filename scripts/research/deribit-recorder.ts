@@ -46,10 +46,9 @@
  *   npx tsx scripts/research/deribit-recorder.ts --out <DIR> [--currencies BTC,ETH,USDC] [--dvol BTC,ETH] [--dry-run]
  */
 
-import { closeSync, fsyncSync, linkSync, mkdirSync, openSync, unlinkSync, writeFileSync } from 'node:fs';
-import { dirname, join } from 'node:path';
-import { gzipSync } from 'node:zlib';
+import { join } from 'node:path';
 
+import { publishGzipLines, snapshotRelPathIn } from './recorder-files';
 import { VenueHttpClient } from './venue-recorder';
 
 export const DERIBIT_BASE = 'https://www.deribit.com/api/v2/public';
@@ -231,40 +230,16 @@ export function envelopeProblem(json: unknown): string | null {
 
 /** Returns the relative UTC snapshot path under the output root. */
 export function snapshotRelPath(ts: number): string {
-  const iso = new Date(ts).toISOString();
-  const date = iso.slice(0, 10);
-  const time = iso.slice(11, 19).replace(/:/g, '-');
-  return `deribit-snapshots/${date}/${date}T${time}Z.jsonl.gz`;
+  return snapshotRelPathIn('deribit-snapshots', ts);
 }
 
 /**
  * Writes the gzipped manifest and call records to a new snapshot file and returns its path.
- * The bytes go to a private temp file that is synced, then a hard link publishes it: a link fails
- * when the name exists, so an existing snapshot is never replaced, also when two writers race.
+ * An existing snapshot is never replaced (see recorder-files.ts).
  */
 export function writeSnapshot(outDir: string, manifest: DeribitManifest, records: CallRecord[]): string {
   const finalPath = join(outDir, snapshotRelPath(manifest.ts));
-  mkdirSync(dirname(finalPath), { recursive: true, mode: 0o700 });
-
-  const lines = [JSON.stringify(manifest), ...records.map((r) => JSON.stringify(r))];
-  const compressed = gzipSync(lines.join('\n') + '\n');
-  const tmpPath = `${finalPath}.${process.pid}.tmp`;
-
-  const fd = openSync(tmpPath, 'wx', 0o600);
-  try {
-    try {
-      writeFileSync(fd, compressed);
-      fsyncSync(fd);
-    } finally {
-      closeSync(fd);
-    }
-    linkSync(tmpPath, finalPath);
-  } catch (error: unknown) {
-    unlinkSync(tmpPath);
-    if ((error as NodeJS.ErrnoException).code === 'EEXIST') throw new Error('snapshot exists: ' + finalPath);
-    throw error;
-  }
-  unlinkSync(tmpPath);
+  publishGzipLines(finalPath, [JSON.stringify(manifest), ...records.map((r) => JSON.stringify(r))]);
   return finalPath;
 }
 
