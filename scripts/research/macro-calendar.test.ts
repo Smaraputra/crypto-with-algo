@@ -85,10 +85,10 @@ const src = (id: string, type: SourceType, series: Series | null, ts: string, te
 const rel = (id: string, date: string, text: string): LoadedSource => src(id, 'fomc_release', null, '20261101000000', text, date);
 
 describe('SOURCES', () => {
-  it('pins 97 unique sources, each with a capture second and a digest', () => {
-    expect(SOURCES).toHaveLength(97);
-    expect(new Set(SOURCES.map((s) => s.id)).size).toBe(97);
-    expect(new Set(SOURCES.map((s) => s.url)).size).toBe(97);
+  it('pins 98 unique sources, each with a capture second and a digest', () => {
+    expect(SOURCES).toHaveLength(98);
+    expect(new Set(SOURCES.map((s) => s.id)).size).toBe(98);
+    expect(new Set(SOURCES.map((s) => s.url)).size).toBe(98);
     expect(SOURCES[0]).toEqual({
       id: 'bls-cpi-schedule-20191216023559',
       type: 'bls_schedule',
@@ -99,7 +99,7 @@ describe('SOURCES', () => {
     });
     const counts: Record<string, number> = {};
     for (const s of SOURCES) counts[s.type] = (counts[s.type] ?? 0) + 1;
-    expect(counts).toEqual({ bls_schedule: 27, bls_archive: 2, fomc_calendar: 8, fomc_release: 60 });
+    expect(counts).toEqual({ bls_schedule: 27, bls_archive: 2, fomc_calendar: 8, fomc_release: 61 });
     expect(SOURCES.find((s) => s.id === 'bls-nfp-archive-20261114175948')?.url).toBe(
       'https://web.archive.org/web/20261114175948id_/https://www.bls.gov/bls/news-release/empsit.htm'
     );
@@ -107,7 +107,8 @@ describe('SOURCES', () => {
       expect([s.id, /^[0-9a-f]{64}$/.test(s.sha256), /\/web\/\d{14}id_\/https:\/\/www\.(bls|federalreserve)\.gov\//.test(s.url)]).toEqual([s.id, true, true]);
       expect([s.id, s.id.endsWith(String(s.url.match(/\/web\/(\d{14})/)?.[1]))]).toEqual([s.id, true]);
       if (s.type === 'fomc_release') {
-        expect(s.url.endsWith(`/newsevents/pressreleases/monetary${String(s.date).replace(/-/g, '')}a.htm`)).toBe(true);
+        expect(s.url).toMatch(new RegExp(`/newsevents/pressreleases/monetary${String(s.date).replace(/-/g, '')}[a-z]\\.htm$`));
+        expect(s.id.startsWith(`fomc-release-${String(s.date).replace(/-/g, '')}`)).toBe(true);
       } else expect(s.date).toBeNull();
     }
   });
@@ -243,6 +244,15 @@ describe('parseFomcCalendar', () => {
       row(2024, '2024-05-01', 'scheduled', false, '2024-05-01'),
       row(2024, '2024-05-01', 'scheduled', false, null),
       row(2024, '2024-11-01', 'scheduled', true, null, null, true),
+    ]);
+  });
+
+  it('reads a press release link with another address letter, but not an attachment', () => {
+    const b = meeting('March', '19 (notation vote)', '20200319', { label: 'Press Release' }).replace('monetary20200319a.htm', 'monetary20200319b.htm');
+    const attachment = meeting('March', '20 (notation vote)', null).replace('<div>', '<div><a href="/newsevents/pressreleases/monetary20200320a1.htm">Note</a>');
+    expect(parseFomcCalendar(fomc([[2020, [b, attachment]]])).map((r) => [r.date, r.statementDate, r.releaseDate])).toEqual([
+      ['2020-03-19', null, '2020-03-19'],
+      ['2020-03-20', null, null],
     ]);
   });
 
@@ -462,8 +472,9 @@ describe('buildCalendar', () => {
       { kind: 'FOMC', ref: '2020-03-18', lastListedDate: '2020-03-18', firstListedAt: '2019-12-15T23:13:07.000Z', reason: 'cancelled' },
       { kind: 'FOMC', ref: '2027-12-08', lastListedDate: '2027-12-08', firstListedAt: '2025-12-12T04:26:03.000Z', reason: 'withdrawn' },
     ]);
+    // Listed as an ordinary meeting in the 2025 copy, labelled in the 2026 copy.
     expect(calendar.nonDecision).toEqual([
-      { kind: 'FOMC', date: '2027-10-27', label: 'Monetary Policy Strategy Meeting', firstListedAt: '2026-11-29T00:34:02.000Z' },
+      { kind: 'FOMC', date: '2027-10-27', label: 'Monetary Policy Strategy Meeting', firstListedAt: '2025-12-12T04:26:03.000Z', labelFirstSeenAt: '2026-11-29T00:34:02.000Z' },
     ]);
     expect(calendar.unscheduled).toEqual([
       {
@@ -519,7 +530,9 @@ describe('buildCalendar', () => {
   it('dates a strategy meeting and a cancellation from the first copy that showed them', () => {
     const strategy = (ts: string, id: string) => cal(id, ts, [[2027, [meeting('October', '26-27', null, { note: 'Monetary Policy Strategy Meeting' })]]]);
     const twice = buildCalendar([strategy('20261101000000', 'first'), strategy('20261201000000', 'second')]);
-    expect(twice.calendar.nonDecision).toEqual([{ kind: 'FOMC', date: '2027-10-27', label: 'Monetary Policy Strategy Meeting', firstListedAt: '2026-11-01T00:00:00.000Z' }]);
+    expect(twice.calendar.nonDecision).toEqual([
+      { kind: 'FOMC', date: '2027-10-27', label: 'Monetary Policy Strategy Meeting', firstListedAt: '2026-11-01T00:00:00.000Z', labelFirstSeenAt: '2026-11-01T00:00:00.000Z' },
+    ]);
     // A date only ever seen as cancelled was never seen as planned.
     const onlyCancelled = buildCalendar([cal('c', '20250101000000', [[2025, [meeting('March', '18-19 (cancelled)', null)]]])]);
     expect(onlyCancelled.calendar.cancelled).toEqual([{ kind: 'FOMC', ref: '2025-03-19', lastListedDate: '2025-03-19', firstListedAt: null, reason: 'cancelled' }]);
@@ -776,7 +789,7 @@ describe('the committed calendar file', () => {
     expect(new Set(file.events.map((e) => e.kind + ' ' + e.ref)).size).toBe(file.events.length);
     expect([file.events.length, file.events[0].date, file.events[file.events.length - 1].date]).toEqual([252, '2020-01-10', '2027-12-10']);
     // A pin of the whole file. A rebuild that changes anything in it must change this line on purpose.
-    expect(createHash('sha256').update(fileText).digest('hex')).toBe('ae26d1bcb5ae7d77f547e25fa20471512dd15b9232bccaf2fbd9b26d5bc073b2');
+    expect(createHash('sha256').update(fileText).digest('hex')).toBe('b8e466d2c394d2675ab86648b6939dcf597bb86a6da140afceb1458710be00e2');
   });
 
   it('is what the builder makes of the pinned pages kept in the repository', async () => {
@@ -802,7 +815,6 @@ describe('the committed calendar file', () => {
       ['CPI', '2025-10', '2025-11-13', 'not_released'],
       ['FOMC', '2027-12-08', '2027-12-08', 'withdrawn'],
     ]);
-    expect(file.nonDecision.map((n) => [n.date, n.label])).toEqual([['2027-10-27', 'Monetary Policy Strategy Meeting']]);
     const tally: Record<string, number> = {};
     for (const e of file.events) tally[`${e.kind} ${e.status} ${e.timeBasis}`] = (tally[`${e.kind} ${e.status} ${e.timeBasis}`] ?? 0) + 1;
     expect(tally).toEqual({
@@ -850,7 +862,7 @@ describe('the committed calendar file', () => {
     expect(file.unscheduled.map((u) => [u.date, u.tag, u.statementDate, u.releaseAt])).toEqual([
       ['2020-03-03', 'unscheduled', '2020-03-03', '2020-03-03T15:00:00.000Z'],
       ['2020-03-15', 'unscheduled', '2020-03-15', '2020-03-15T21:00:00.000Z'],
-      ['2020-03-19', 'notation vote', null, null],
+      ['2020-03-19', 'notation vote', null, '2020-03-19T13:00:00.000Z'],
       ['2020-03-23', 'notation vote', '2020-03-23', '2020-03-23T12:00:00.000Z'],
       ['2020-03-31', 'notation vote', null, '2020-03-31T12:30:00.000Z'],
       ['2020-08-27', 'notation vote', null, '2020-08-27T13:10:00.000Z'],
@@ -873,7 +885,9 @@ describe('the committed calendar file', () => {
     expect(file.cancelled.map((c) => c.firstListedAt)).toEqual([
       '2019-12-15T23:13:07.000Z', '2024-12-31T17:31:55.000Z', '2024-12-31T17:31:52.000Z', '2025-12-12T04:26:03.000Z',
     ]);
-    expect(file.nonDecision[0].firstListedAt).toBe('2026-11-29T00:34:02.000Z');
+    expect(file.nonDecision).toEqual([
+      { kind: 'FOMC', date: '2027-10-27', label: 'Monetary Policy Strategy Meeting', firstListedAt: '2025-12-12T04:26:03.000Z', labelFirstSeenAt: '2026-11-29T00:34:02.000Z' },
+    ]);
   });
 
   it('ties every first listing to a pinned schedule or calendar copy captured before the release', () => {

@@ -30,7 +30,7 @@ const NFP_SCHEDULE_URL = 'https://www.bls.gov/schedule/news_release/empsit.htm';
 const CPI_ARCHIVE_URL = 'https://www.bls.gov/bls/news-release/cpi.htm';
 const NFP_ARCHIVE_URL = 'https://www.bls.gov/bls/news-release/empsit.htm';
 const FOMC_CALENDAR_URL = 'https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm';
-const FOMC_RELEASE_URL = (ymd: string): string => `https://www.federalreserve.gov/newsevents/pressreleases/monetary${ymd}a.htm`;
+const FOMC_RELEASE_URL = (ymd: string, letter: string): string => `https://www.federalreserve.gov/newsevents/pressreleases/monetary${ymd}${letter}.htm`;
 
 const CPI_SCHEDULES: readonly Pin[] = [
   ['20191216023559', '66e0d3dcf81ad96aab70c4656c61406e6d3d5ad5bc897c55107b89acda26f5e9'],
@@ -84,11 +84,15 @@ const FOMC_CALENDARS: readonly Pin[] = [
   ['20261129003402', '75c4b31899cc2cadae218602b00b5685e54648d0caaa04765cad6324d0118e9e'],
 ];
 
-/** One page per Fed monetary press release a calendar row links to: `[date in the address, capture time, sha256]`. */
-const FOMC_RELEASES: readonly (readonly [ymd: string, captureTime: string, sha256: string])[] = [
+/**
+ * One page per Fed monetary press release a calendar row links to: `[date in the address, capture time, sha256]`,
+ * with the letter of the address when it is not `a`.
+ */
+const FOMC_RELEASES: readonly (readonly [ymd: string, captureTime: string, sha256: string, letter?: string])[] = [
   ['20200129', '20261111055754', 'ff1deeba7a764e1a164c1a3fe1526c3fb3504cc69dc2da753e5f80187187a83c'],
   ['20200303', '20261109175733', '96348cb12d3ecab69d605a33d5de3bb617a777090ed98ac0ffb5adcc92ee69e0'],
   ['20200315', '20261116015716', '7803bc6dbcac7c139ae134887b3a7a8f81b44d3b6fea18a7094c5a3e15cf350e'],
+  ['20200319', '20261108063927', 'a0d9f623db92d5ea3b401f9576f667bbad5e83bc1d843eded642c1674bad2d69', 'b'],
   ['20200323', '20261109175732', '002edf8f969dfd0b50716dfe54815d0b828edbc6c89fa48368e37c9228cc160f'],
   ['20200331', '20261009022956', '30361277d9b01cbb2eb7cc5ef1c50ee89b7ca898bd71ed18b2ab1f4cf4ecc75a'],
   ['20200429', '20261111055654', '9c159e621b19803d51c6edf449a65cd218d69e20c78ab79ba9c6f17b2c2adcb3'],
@@ -157,11 +161,11 @@ export const SOURCES: readonly SourceDef[] = [
   ...pinned('bls-cpi-archive', 'bls_archive', 'CPI', CPI_ARCHIVE_URL, CPI_ARCHIVES),
   ...pinned('bls-nfp-archive', 'bls_archive', 'NFP', NFP_ARCHIVE_URL, NFP_ARCHIVES),
   ...pinned('fomc-calendar', 'fomc_calendar', null, FOMC_CALENDAR_URL, FOMC_CALENDARS),
-  ...FOMC_RELEASES.map(([ymd, ts, sha256]): SourceDef => ({
-    id: `fomc-release-${ymd}-${ts}`,
+  ...FOMC_RELEASES.map(([ymd, ts, sha256, letter = 'a']): SourceDef => ({
+    id: `fomc-release-${ymd}${letter === 'a' ? '' : letter}-${ts}`,
     type: 'fomc_release',
     series: null,
-    url: `${WAYBACK}${ts}id_/${FOMC_RELEASE_URL(ymd)}`,
+    url: `${WAYBACK}${ts}id_/${FOMC_RELEASE_URL(ymd, letter)}`,
     sha256,
     date: `${ymd.slice(0, 4)}-${ymd.slice(4, 6)}-${ymd.slice(6, 8)}`,
   })),

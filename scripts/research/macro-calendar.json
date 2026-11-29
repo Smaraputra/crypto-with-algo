@@ -364,6 +364,15 @@
       "bytes": 84216
     },
     {
+      "id": "fomc-release-20200319b-20261108063927",
+      "type": "fomc_release",
+      "series": null,
+      "url": "https://web.archive.org/web/20261108063927id_/https://www.federalreserve.gov/newsevents/pressreleases/monetary20200319b.htm",
+      "capturedAt": "2026-11-08T06:39:27.000Z",
+      "sha256": "a0d9f623db92d5ea3b401f9576f667bbad5e83bc1d843eded642c1674bad2d69",
+      "bytes": 81234
+    },
+    {
       "id": "fomc-release-20200323-20261109175732",
       "type": "fomc_release",
       "series": null,
@@ -4445,11 +4454,11 @@
       "date": "2020-03-19",
       "tag": "notation vote",
       "statementDate": null,
-      "releaseDate": null,
-      "title": null,
-      "time": null,
-      "releaseAt": null,
-      "releaseAtMs": null
+      "releaseDate": "2020-03-19",
+      "title": "Federal Reserve announces the establishment of temporary U.S. dollar liquidity arrangements with other central banks",
+      "time": "09:00",
+      "releaseAt": "2020-03-19T13:00:00.000Z",
+      "releaseAtMs": 1584622800000
     },
     {
       "kind": "FOMC",
@@ -4531,7 +4540,8 @@
       "kind": "FOMC",
       "date": "2027-10-27",
       "label": "Monetary Policy Strategy Meeting",
-      "firstListedAt": "2026-11-29T00:34:02.000Z"
+      "firstListedAt": "2025-12-12T04:26:03.000Z",
+      "labelFirstSeenAt": "2026-11-29T00:34:02.000Z"
     }
   ]
 }

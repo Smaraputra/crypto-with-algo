@@ -34,7 +34,8 @@
  *     so), `'withdrawn'` (an FOMC date that no copy shows a statement for and the newest copy of that year no longer
  *     lists) and `'not_released'` (a BLS release that is still missing from the pinned archive list a week after
  *     its last listed time, which is a reading of that list, not a statement by BLS). `nonDecision` holds scheduled
- *     FOMC meetings the newest copy marks as a strategy meeting and no copy shows a statement for.
+ *     FOMC meetings the newest copy marks as a strategy meeting and no copy shows a statement for, with the time
+ *     the date was first listed and the time the label was first seen.
  *   - A statement link in ANY copy confirms an FOMC release. A later copy that drops the row, the link or adds a
  *     label does not undo it.
  *
@@ -132,7 +133,15 @@ export interface UnscheduledItem {
   releaseAt: string | null;
   releaseAtMs: number | null;
 }
-export interface NonDecisionItem { kind: 'FOMC'; date: string; label: string; firstListedAt: string | null }
+export interface NonDecisionItem {
+  kind: 'FOMC';
+  date: string;
+  label: string;
+  /** Capture time of the earliest copy that listed the date as a planned meeting, with or without the label. */
+  firstListedAt: string | null;
+  /** Capture time of the earliest copy that carried the label. */
+  labelFirstSeenAt: string;
+}
 export interface SourceRecord { id: string; type: SourceType; series: Series | null; url: string; capturedAt: string; sha256: string; bytes: number }
 export interface MacroCalendar {
   schema: number;
@@ -164,7 +173,8 @@ const FOMC_DATE_DIV_RE = /fomc-meeting__date[^>]*>([\s\S]*?)<\/div>/;
 const FOMC_DATE_DIV_COUNT_RE = /fomc-meeting__date/g;
 const FOMC_MINUTES_DIV_RE = /fomc-meeting__minutes[^>]*>([\s\S]*?)<\/div>/;
 const FOMC_DATE_TEXT_RE = /^(\d{1,2})(?:-(\d{1,2}))?(\*)?(?: \((unscheduled|notation vote|cancelled)\))?$/;
-const FOMC_RELEASE_LINK_RE = /pressreleases\/monetary(\d{4})(\d{2})(\d{2})a\.htm/;
+/** Any monetary press release page (`monetary20200319b.htm`), not its attachments (`...a1.htm`). */
+const FOMC_RELEASE_LINK_RE = /pressreleases\/monetary(\d{4})(\d{2})(\d{2})[a-z]\.htm/;
 /** The first monetary link after the label "Statement:", with no other label and at most 400 characters between. */
 const FOMC_STATEMENT_LINK_RE = /Statement:((?!Press Release|Implementation Note|Minutes|Statement)[\s\S]){0,400}?pressreleases\/monetary(\d{4})(\d{2})(\d{2})a\.htm/;
 const RELEASE_TIME_RE = /<p class="releaseTime">\s*For release at (\d{1,2}):(\d{2}) (a\.m\.|p\.m\.) (EST|EDT)\b/;
@@ -506,8 +516,11 @@ const buildFomcSeries = (
         // Planned in an older copy, and the newest copy of that year no longer lists it at all.
         cancelled.push({ kind: 'FOMC', ref: date, lastListedDate: date, firstListedAt: isoOf(planned), reason: 'withdrawn' });
       } else if (latest.row.strategy) {
-        const first = seen.find((x) => x.row.strategy)!.src;
-        nonDecision.push({ kind: 'FOMC', date, label: STRATEGY_MEETING_LABEL, firstListedAt: isoOf(first) });
+        const listed = seen.find((x) => x.row.tag === 'scheduled')?.src ?? null;
+        const labelled = seen.find((x) => x.row.strategy)!.src;
+        nonDecision.push({
+          kind: 'FOMC', date, label: STRATEGY_MEETING_LABEL, firstListedAt: isoOf(listed), labelFirstSeenAt: new Date(labelled.capturedAtMs).toISOString(),
+        });
       } else {
         events.push({
           kind: 'FOMC', ref: date, date, time: FOMC_TIME, status: 'scheduled', timeBasis: 'convention',
