@@ -25,6 +25,7 @@ import {
   quantileSet,
   utcDay,
   utcMonth,
+  type GapRow,
   type LiqRow,
 } from './liquidation-census';
 
@@ -261,6 +262,7 @@ describe('Census', () => {
       files: ['a.gz'],
       rows: 8,
       invalidRows: 2,
+      duplicateRows: 0,
       firstTradeTime: new Date(T0).toISOString(),
       lastTradeTime: new Date(T0 + DAY_MS + 30 * MINUTE_MS).toISOString(),
       spanDays: 1.02,
@@ -290,9 +292,12 @@ describe('Census', () => {
       shutdown: { gaps: 1, ms: 60000 },
       stale: { gaps: 1, ms: 60000 },
     });
+    expect(report.coverage.gapFile).toBe(true);
+    // Lengths inside the span: the open gap counts up to the last row, the first gap from the first row.
     expect(report.coverage.longest).toEqual([
-      { start: new Date(T0 + 3_600_000).toISOString(), minutes: 1, reason: 'shutdown (SIGTERM)' },
-      { start: new Date(T0 - 10_000).toISOString(), minutes: 0.5, reason: 'closed 1006' },
+      { start: new Date(T0 + 3_600_000).toISOString(), minutes: 1, reason: 'shutdown (SIGTERM)', open: false },
+      { start: new Date(T0 + DAY_MS + 29 * MINUTE_MS).toISOString(), minutes: 1, reason: 'stale: no message for 61 s', open: true },
+      { start: new Date(T0).toISOString(), minutes: 0.33, reason: 'closed 1006', open: false },
     ]);
 
     expect(report.daily).toEqual([
@@ -445,6 +450,133 @@ describe('Census', () => {
     expect(report.saturation.capSpacedShare).toBeNull();
     expect(report.hours).toHaveLength(24);
     expect(report.signalCoins).toHaveLength(10);
+  });
+});
+
+describe('Census review cases', () => {
+  const sell = (symbol: string, tradeTime: number, usd: number, extra: Partial<LiqRow> = {}): LiqRow =>
+    row({ symbol, tradeTime, avgPrice: usd, filledAccumulatedQty: 1, ...extra });
+
+  it('counts a repeated row once', () => {
+    const c = new Census();
+    c.add(sell('BTCUSDT', T0, 40_000));
+    c.add(sell('BTCUSDT', T0 + 1000, 40_000));
+    c.add(sell('BTCUSDT', T0 + 1000, 40_000));
+    // Same time and quantity on the other side is a different order.
+    c.add(sell('BTCUSDT', T0 + 1000, 40_000, { side: 'BUY' }));
+    const report = c.finish([], []);
+    expect([report.input.rows, report.input.duplicateRows]).toEqual([3, 1]);
+    expect(report.judged).toMatchObject({ rows: 3, usd: 120000, sellRows: 2, sellUsd: 80000 });
+    expect(report.bursts[0].bursts).toBe(0);
+    expect(report.latency.receivedMinusEvent.n).toBe(3);
+  });
+
+  it('keeps a burst whole across midnight and counts it on its start day', () => {
+    const midnight = Date.UTC(2026, 10, 1);
+    const c = new Census();
+    c.add(sell('BTCUSDT', midnight - 2000, 40_000));
+    c.add(sell('BTCUSDT', midnight - 1000, 30_000));
+    c.add(sell('BTCUSDT', midnight, 30_000));
+    const burst = c.finish([], []).bursts[0];
+    // Exactly at the threshold counts.
+    expect([burst.bursts, burst.days, burst.symbolDays]).toEqual([1, 1, 1]);
+    expect(burst.byMonth).toEqual({ '2026-10': 1 });
+    expect(burst.minutes.q.p50).toBe(2);
+  });
+
+  it('puts hour, weekday, day and late rows on the trade time', () => {
+    // Trade on Sunday 23:59:59.500 UTC, pushed on Monday, received two seconds after the push.
+    const sunday = Date.UTC(2026, 9, 18, 23, 59, 59, 500);
+    const c = new Census();
+    c.add(sell('BTCUSDT', sunday, 100, { eventTime: sunday + 1000, receivedAt: sunday + 3000 }));
+    const report = c.finish([], []);
+    expect(report.hours.filter((h) => h.rows > 0)).toEqual([{ hour: 23, rows: 1, usd: 100 }]);
+    expect(report.weekdays.filter((w) => w.rows > 0)).toEqual([{ weekday: 6, rows: 1, usd: 100 }]);
+    expect(report.daily).toEqual([{ day: '2026-10-18', rows: 1, usd: 100, sellUsd: 100, buyUsd: 0, symbols: 1 }]);
+    expect(report.latency.byDay).toEqual([{ day: '2026-10-18', rows: 1, over1s: 1, over10s: 0 }]);
+    expect(report.dailySummary.rows).toMatchObject({ n: 1, min: 1, max: 1 });
+  });
+
+  it('includes days without a judged row in the daily list and summary', () => {
+    const c = new Census();
+    c.add(sell('BTCUSDT', T0, 100));
+    c.add(sell('BTCUSDT', T0 + DAY_MS, 100, { status: 'NEW' }));
+    c.add(sell('BTCUSDT', T0 + 3 * DAY_MS, 300));
+    const report = c.finish([], []);
+    expect(report.daily.map((d) => [d.day, d.rows, d.usd])).toEqual([
+      ['2026-10-12', 1, 100], ['2026-10-13', 0, 0], ['2026-10-14', 0, 0], ['2026-10-15', 1, 300],
+    ]);
+    expect(report.dailySummary.rows).toMatchObject({ n: 4, min: 0, max: 1 });
+    expect(report.dailySummary.rows.q.p50).toBe(0.5);
+    expect(report.dailySummary.usd.q.p50).toBe(50);
+  });
+
+  it('takes the ten largest symbols for the top ten share', () => {
+    const c = new Census();
+    for (let i = 0; i < 11; i++) c.add(sell(`COIN${i}USDT`, T0 + i, 1000));
+    const report = c.finish([], []);
+    expect(report.top10UsdShare).toBe(0.9091);
+    expect(report.topSymbols).toHaveLength(11);
+    expect(report.topSymbols[0].symbol).toBe('COIN0USDT');
+  });
+
+  it('counts market minutes at the thresholds', () => {
+    const c = new Census();
+    c.add(sell('AUSDT', T0, 600_000));
+    c.add(sell('BUSDT', T0 + 30_000, 400_000));
+    c.add(sell('AUSDT', T0 + MINUTE_MS, 999_999));
+    c.add(sell('AUSDT', T0 + 2 * MINUTE_MS, 10_000_000));
+    const market = c.finish([], []).marketMinutes;
+    expect([market.activeMinutes, market.atLeast1m, market.atLeast10m]).toEqual([3, 2, 1]);
+  });
+
+  it('measures coverage on the union of the gaps inside the span', () => {
+    const c = new Census();
+    c.add(sell('BTCUSDT', T0, 100));
+    c.add(sell('BTCUSDT', T0 + 60 * MINUTE_MS, 100));
+    const gaps: GapRow[] = [
+      { start: T0, end: T0 + 50 * MINUTE_MS, reason: 'closed 1006' },
+      { start: T0 + 10 * MINUTE_MS, end: T0 + 60 * MINUTE_MS, reason: 'stale: x' },
+      { start: T0 + 10 * MINUTE_MS, end: T0 + 60 * MINUTE_MS, reason: 'stale: x' },
+      { start: T0 - 200 * MINUTE_MS, end: T0 - 80 * MINUTE_MS, reason: 'process-start' },
+    ];
+    const coverage = c.finish(gaps, []).coverage;
+    expect(coverage.gapMs).toBe(60 * MINUTE_MS);
+    expect(coverage.coveredShare).toBe(0);
+    // The gap that lies wholly before the first row has no length inside the span.
+    expect(coverage.longest.map((g) => [g.minutes, g.reason])).toEqual([[50, 'closed 1006'], [50, 'stale: x'], [50, 'stale: x']]);
+    expect(coverage.byReason['process-start']).toEqual({ gaps: 1, ms: 0 });
+
+    const open = new Census();
+    open.add(sell('BTCUSDT', T0, 100));
+    open.add(sell('BTCUSDT', T0 + 60 * MINUTE_MS, 100));
+    const openCoverage = open.finish([{ start: T0 + 10 * MINUTE_MS, end: null, reason: 'closed 1006' }], []).coverage;
+    expect(openCoverage.longest).toEqual([{ start: new Date(T0 + 10 * MINUTE_MS).toISOString(), minutes: 50, reason: 'closed 1006', open: true }]);
+    expect(openCoverage.coveredShare).toBeCloseTo(1 / 6, 6);
+  });
+
+  it('reports no covered share without a gap file', () => {
+    const c = new Census();
+    c.add(sell('BTCUSDT', T0, 100));
+    c.add(sell('BTCUSDT', T0 + 60 * MINUTE_MS, 100));
+    const coverage = c.finish(null, []).coverage;
+    expect([coverage.gapFile, coverage.gaps, coverage.coveredShare]).toEqual([false, 0, null]);
+    expect(c.finish([], []).coverage.coveredShare).toBe(1);
+  });
+
+  it('rejects a gap row with an unreadable or reversed end', () => {
+    expect(parseGapRow({ start: 10, end: 'bad', reason: 'x' })).toBeNull();
+    expect(parseGapRow({ start: 10, end: 5, reason: 'x' })).toBeNull();
+    expect(parseGapRow({ start: 10, end: 10, reason: 'x' })).toEqual({ start: 10, end: 10, reason: 'x' });
+  });
+
+  it('counts trade time gaps under the cap beside the push gaps', () => {
+    const c = new Census();
+    c.add(sell('BTCUSDT', T0, 100, { eventTime: T0 + 1000 }));
+    c.add(sell('BTCUSDT', T0 + 400, 100, { eventTime: T0 + 2000 }));
+    c.add(sell('BTCUSDT', T0 + 5000, 100, { eventTime: T0 + 5900 }));
+    const sat = c.finish([], []).saturation;
+    expect([sat.capSpaced, sat.faster, sat.tradeGapsUnderCap, sat.tradeGapsUnderCapShare]).toEqual([1, 0, 1, 0.5]);
   });
 });
 

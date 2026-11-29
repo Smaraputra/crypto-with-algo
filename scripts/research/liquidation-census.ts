@@ -8,23 +8,36 @@
  *
  * WHAT THE DATA IS.
  * Binance's `!forceOrder@arr` stream sends at most the latest liquidation order per symbol per
- * 1,000 ms, so every count and every sum here is a LOWER BOUND, never the market total. The
- * SATURATION section measures how often that cap was binding.
+ * 1,000 ms, so every row count and every notional sum here is a LOWER BOUND, never the market total.
+ * Burst counts are NOT a bound in either direction: a hidden order can lift a burst over a threshold,
+ * and a hidden order in a quiet stretch can join two counted bursts into one. Read them as the number
+ * of episodes this record shows.
  *
  * DEFINITIONS.
+ * - Rows: a row repeated in the input (same symbol, trade time, side and filled quantity, the
+ *   collection's unique key) is counted once and reported in `input.duplicateRows`.
  * - Class: `coin_m` when `symbolType === 2`, else `usdt` for `*USDT`, `usdc` for `*USDC`, else `other`.
  *   Judged rows are class `usdt` with `status === 'FILLED'`.
- * - Notional: `avgPrice * filledAccumulatedQty` in USD, rounded to 2 decimals only in the report.
+ * - Notional: `avgPrice * filledAccumulatedQty`, in the quote currency. The fields are named `usd` and
+ *   the thresholds are stated in USD on the assumption that 1 USDT is 1 USD. Rounded to 2 decimals only
+ *   in the report. Sums are floating point, so a total that is exactly a threshold in decimal can land a
+ *   hair under it.
+ * - Daily: by UTC day of the trade time, every day from the first to the last row, zero days included.
  * - Burst: consecutive active minutes for one `(symbol, side)` at most `BURST_GAP_MS` apart, counted
- *   when total notional is at least `thresholdUsd` and rows is at least `BURST_MIN_ROWS`.
+ *   when total notional is at least `thresholdUsd` and rows is at least `BURST_MIN_ROWS`. `days`,
+ *   `symbolDays` and `byMonth` use the UTC day of the burst START.
  * - Saturation: per `usdt` symbol across every status on distinct EVENT times (Binance's push time `E`)
- *   sorted ascending. Intervals in `[CAP_MIN_MS, CAP_MAX_MS]` count as cap-spaced: the next push came as
- *   soon as the cap allowed, so more liquidations of that symbol may have been hidden in between.
- *   Intervals `< CAP_MIN_MS` count as faster and would contradict the cap. The cap is on pushes, not on
- *   trades: trade times of consecutive pushes can be closer than a second (measured on the 2026-11-29
- *   export: no two pushes of one symbol under 1,000 ms apart, 2.3% of trade time gaps under 900 ms).
+ *   sorted ascending. `capSpaced` counts consecutive pushes 1,000 to 1,100 ms apart: the next push came
+ *   as soon as the cap allowed. It is the share of observed push intervals at the cap, an indication of
+ *   where orders may have been hidden, not a count of hidden orders. `faster` counts intervals under
+ *   1,000 ms and would contradict the cap. The cap is on pushes, not on trades, so `tradeGapsUnderCap`
+ *   counts consecutive distinct TRADE times of one symbol closer than 1,000 ms.
  * - Late rows: `receivedAt - eventTime` is how long the recorder took to see a push. `over1s` and
- *   `over10s` count rows later than that. It measures the recorder and the network path, not the market.
+ *   `over10s` count rows later than that, by UTC day of the trade time. It measures the recorder and
+ *   the network path, not the market.
+ * - Coverage: the recorder's gap rows clipped to the span from the first to the last trade time.
+ *   `gapMs` is the length of their union, `coveredShare` is null when no gap file was given. It says
+ *   nothing about time before the first or after the last row.
  *
  * Usage:
  *   npx tsx scripts/research/liquidation-census.ts --in <DIR> --out <FILE>
@@ -63,14 +76,17 @@ export interface QuantileSetResult { n: number; min: number | null; max: number 
 
 export interface CensusReport {
   schema: number;
-  input: { files: string[]; rows: number; invalidRows: number; firstTradeTime: string | null; lastTradeTime: string | null; spanDays: number };
+  input: { files: string[]; rows: number; invalidRows: number; duplicateRows: number; firstTradeTime: string | null; lastTradeTime: string | null; spanDays: number };
   classes: Record<LiqClass, number>;
   statuses: Record<string, number>;
   orderTypes: Record<string, number>;
   judged: { rows: number; usd: number; sellRows: number; sellUsd: number; buyRows: number; buyUsd: number; symbols: number };
   coverage: {
-    gaps: number; invalidGapRows: number; openGaps: number; byReason: Record<string, { gaps: number; ms: number }>;
-    gapMs: number; spanMs: number; coveredShare: number | null; longest: { start: string; minutes: number; reason: string }[];
+    gapFile: boolean; gaps: number; invalidGapRows: number; openGaps: number; byReason: Record<string, { gaps: number; ms: number }>;
+    /** Length of the union of the gaps inside the span. */
+    gapMs: number; spanMs: number; coveredShare: number | null;
+    /** The 10 longest gaps by their length inside the span, longest first. */
+    longest: { start: string; minutes: number; reason: string; open: boolean }[];
   };
   daily: { day: string; rows: number; usd: number; sellUsd: number; buyUsd: number; symbols: number }[];
   dailySummary: { rows: QuantileSetResult; usd: QuantileSetResult };
@@ -88,6 +104,7 @@ export interface CensusReport {
   };
   saturation: {
     events: number; capSpaced: number; faster: number; capSpacedShare: number | null; fasterShare: number | null;
+    tradeGapsUnderCap: number; tradeGapsUnderCapShare: number | null;
     longestRuns: { symbol: string; longestRun: number }[];
   };
   bursts: {
@@ -136,7 +153,9 @@ export function parseGapRow(json: unknown): GapRow | null {
   if (!isPlainObject(json)) return null;
   const { start, end, reason } = json;
   if (!isFin(start) || typeof reason !== 'string') return null;
-  return { start, end: isFin(end) ? end : null, reason };
+  if (end === undefined || end === null) return { start, end: null, reason };
+  if (!isFin(end) || end < start) return null;
+  return { start, end, reason };
 }
 
 export function classify(symbol: string, symbolType: number | null): LiqClass {
@@ -233,6 +252,8 @@ export function capStats(sortedTimes: readonly number[]): { events: number; capS
 export class Census {
   private rows = 0;
   private invalidRows = 0;
+  private duplicateRows = 0;
+  private seen = new Map<string, Set<string>>();
   private minTradeTime: number | null = null;
   private maxTradeTime: number | null = null;
   private classes: Record<LiqClass, number> = { coin_m: 0, other: 0, usdc: 0, usdt: 0 };
@@ -261,12 +282,17 @@ export class Census {
   private negativeReceived = 0;
   private lateByDay = new Map<string, { rows: number; over1s: number; over10s: number }>();
   private usdtTimes = new Map<string, number[]>();
+  private usdtTradeTimes = new Map<string, number[]>();
   private burstMinutes: Record<'BUY' | 'SELL', Map<string, Map<number, { rows: number; usd: number }>>> = { BUY: new Map(), SELL: new Map() };
   private marketMinutes = new Map<number, number>();
 
   addInvalid(): void { this.invalidRows++; }
 
   add(row: LiqRow): void {
+    const seenKeys = getOrSet(this.seen, row.symbol, () => new Set<string>());
+    const rowKey = `${row.tradeTime}|${row.side}|${row.filledAccumulatedQty}`;
+    if (seenKeys.has(rowKey)) { this.duplicateRows++; return; }
+    seenKeys.add(rowKey);
     this.rows++;
     if (this.minTradeTime === null || row.tradeTime < this.minTradeTime) this.minTradeTime = row.tradeTime;
     if (this.maxTradeTime === null || row.tradeTime > this.maxTradeTime) this.maxTradeTime = row.tradeTime;
@@ -286,7 +312,10 @@ export class Census {
     if (recLat > 10_000) late.over10s++;
     this.eventMinusTrade.push(row.eventTime - row.tradeTime);
 
-    if (cls === 'usdt') getOrSet(this.usdtTimes, row.symbol, () => []).push(row.eventTime);
+    if (cls === 'usdt') {
+      getOrSet(this.usdtTimes, row.symbol, () => []).push(row.eventTime);
+      getOrSet(this.usdtTradeTimes, row.symbol, () => []).push(row.tradeTime);
+    }
     if (cls !== 'usdt' || row.status !== 'FILLED') return;
 
     const usd = notionalUsd(row);
@@ -326,28 +355,39 @@ export class Census {
     mEntry.rows++; mEntry.usd += usd;
   }
 
-  private buildCoverage(gaps: GapRow[], invalidGapRows: number): CensusReport['coverage'] {
+  private buildCoverage(gaps: GapRow[] | null, invalidGapRows: number): CensusReport['coverage'] {
     const first = this.minTradeTime;
     const last = this.maxTradeTime;
     const spanMs = first !== null && last !== null ? last - first : 0;
+    const rows = gaps ?? [];
     let openGaps = 0;
-    let gapMs = 0;
     const byReason = new Map<string, { gaps: number; ms: number }>();
-    const closed: { startMs: number; durationMs: number; reason: string }[] = [];
+    const clipped: { startMs: number; endMs: number; reason: string; open: boolean }[] = [];
 
-    for (const gap of gaps) {
+    for (const gap of rows) {
       if (gap.end === null) openGaps++;
-      const clippedMs = first !== null && last !== null ? Math.max(0, Math.min(gap.end ?? last, last) - Math.max(gap.start, first)) : 0;
-      gapMs += clippedMs;
+      const startMs = first !== null ? Math.max(gap.start, first) : gap.start;
+      const endMs = last !== null ? Math.min(gap.end ?? last, last) : startMs;
+      const lengthMs = first !== null && last !== null ? Math.max(0, endMs - startMs) : 0;
       const reasonEntry = getOrSet(byReason, gapReasonClass(gap.reason), () => ({ gaps: 0, ms: 0 }));
-      reasonEntry.gaps++; reasonEntry.ms += clippedMs;
-      if (gap.end !== null) closed.push({ startMs: gap.start, durationMs: Math.max(0, gap.end - gap.start), reason: gap.reason });
+      reasonEntry.gaps++; reasonEntry.ms += lengthMs;
+      if (lengthMs > 0) clipped.push({ startMs, endMs, reason: gap.reason, open: gap.end === null });
     }
-    closed.sort((a, b) => b.durationMs - a.durationMs || a.startMs - b.startMs || cmpStr(a.reason, b.reason));
+    // Union of the clipped gaps, so overlapping or repeated rows are not counted twice.
+    let gapMs = 0;
+    let coveredTo = Number.NEGATIVE_INFINITY;
+    for (const g of clipped.slice().sort((a, b) => a.startMs - b.startMs || a.endMs - b.endMs)) {
+      if (g.endMs <= coveredTo) continue;
+      gapMs += g.endMs - Math.max(g.startMs, coveredTo);
+      coveredTo = g.endMs;
+    }
+    clipped.sort((a, b) => (b.endMs - b.startMs) - (a.endMs - a.startMs) || a.startMs - b.startMs || cmpStr(a.reason, b.reason));
     return {
-      gaps: gaps.length, invalidGapRows, openGaps, byReason: sortRecord(byReason.entries()), gapMs, spanMs,
-      coveredShare: spanMs > 0 ? roundN(1 - gapMs / spanMs, 1_000_000) : null,
-      longest: closed.slice(0, 10).map((g) => ({ start: new Date(g.startMs).toISOString(), minutes: round2(g.durationMs / MINUTE_MS), reason: g.reason })),
+      gapFile: gaps !== null, gaps: rows.length, invalidGapRows, openGaps, byReason: sortRecord(byReason.entries()), gapMs, spanMs,
+      coveredShare: gaps !== null && spanMs > 0 ? roundN(1 - gapMs / spanMs, 1_000_000) : null,
+      longest: clipped.slice(0, 10).map((g) => ({
+        start: new Date(g.startMs).toISOString(), minutes: round2((g.endMs - g.startMs) / MINUTE_MS), reason: g.reason, open: g.open,
+      })),
     };
   }
 
@@ -361,10 +401,16 @@ export class Census {
     }
     runs.sort((a, b) => b.longestRun - a.longestRun || cmpStr(a.symbol, b.symbol));
     const diffs = events - this.usdtTimes.size;
+    let tradeGaps = 0; let tradeGapsUnderCap = 0;
+    for (const rawTimes of this.usdtTradeTimes.values()) {
+      const stats = capStats(Array.from(new Set(rawTimes)).sort((a, b) => a - b));
+      tradeGaps += stats.events - 1; tradeGapsUnderCap += stats.faster;
+    }
     return {
       events, capSpaced, faster,
       capSpacedShare: diffs > 0 ? roundN(capSpaced / diffs, 10_000) : null,
       fasterShare: diffs > 0 ? roundN(faster / diffs, 10_000) : null,
+      tradeGapsUnderCap, tradeGapsUnderCapShare: tradeGaps > 0 ? roundN(tradeGapsUnderCap / tradeGaps, 10_000) : null,
       longestRuns: runs.slice(0, 5),
     };
   }
@@ -395,8 +441,15 @@ export class Census {
     });
   }
 
-  finish(gaps: GapRow[], files: string[], invalidGapRows = 0): CensusReport {
+  /** `gaps` is null when no gap file was read, which leaves `coverage.coveredShare` null. */
+  finish(gaps: GapRow[] | null, files: string[], invalidGapRows = 0): CensusReport {
     const spanMs = this.minTradeTime !== null && this.maxTradeTime !== null ? this.maxTradeTime - this.minTradeTime : 0;
+    if (this.minTradeTime !== null && this.maxTradeTime !== null) {
+      const lastDay = utcDay(this.maxTradeTime);
+      for (let t = Math.floor(this.minTradeTime / DAY_MS) * DAY_MS; utcDay(t) <= lastDay; t += DAY_MS) {
+        getOrSet(this.daily, utcDay(t), () => ({ rows: 0, usd: 0, sellUsd: 0, buyUsd: 0, symbols: new Set<string>() }));
+      }
+    }
     const dailyEntries = Array.from(this.daily.entries()).sort(([a], [b]) => cmpStr(a, b));
     const symbolTotals = Array.from(this.bySymbol.entries())
       .map(([symbol, s]) => ({ symbol, rows: s.rows, usd: s.usd, sellUsd: s.sellUsd }))
@@ -408,7 +461,7 @@ export class Census {
     return {
       schema: SCHEMA_VERSION,
       input: {
-        files: files.slice().sort(cmpStr), rows: this.rows, invalidRows: this.invalidRows,
+        files: files.slice().sort(cmpStr), rows: this.rows, invalidRows: this.invalidRows, duplicateRows: this.duplicateRows,
         firstTradeTime: this.minTradeTime !== null ? new Date(this.minTradeTime).toISOString() : null,
         lastTradeTime: this.maxTradeTime !== null ? new Date(this.maxTradeTime).toISOString() : null,
         spanDays: spanMs > 0 ? round2(spanMs / DAY_MS) : 0,
@@ -522,15 +575,17 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     );
   }
 
-  const gaps: GapRow[] = [];
+  let gaps: GapRow[] | null = null;
   let invalidGapRows = 0;
   const gapsPath = join(args.in, 'gaps.jsonl.gz');
   if (existsSync(gapsPath)) {
+    const read: GapRow[] = [];
     await readJsonLinesGz(
       gapsPath,
-      (json) => { const parsed = parseGapRow(json); if (parsed) gaps.push(parsed); else invalidGapRows++; },
+      (json) => { const parsed = parseGapRow(json); if (parsed) read.push(parsed); else invalidGapRows++; },
       () => { invalidGapRows++; }
     );
+    gaps = read;
   }
 
   const report = census.finish(gaps, eventFiles, invalidGapRows);
