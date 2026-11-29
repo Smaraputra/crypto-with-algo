@@ -5,7 +5,8 @@
  * the bytes as archived) together with the SHA-256 of its decoded body. The builder refuses a body with another
  * digest, so a rebuild reads exactly the pages the committed calendar was built from.
  *
- * To add a source: add its capture time with an empty digest, run the builder once, and copy the digest it prints.
+ * To add a source: add its capture time with an empty digest, run the builder once with `--cache` on a scratch
+ * folder, copy the digest it prints, and add the page (gzip) to `macro-calendar-pages/`.
  */
 
 export type Series = 'CPI' | 'NFP';

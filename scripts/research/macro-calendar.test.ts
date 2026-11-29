@@ -12,6 +12,7 @@ import {
   buildCalendar,
   capturedAtMs,
   decodeBody,
+  loadSources,
   main,
   nyToUtcMs,
   parseArgs,
@@ -290,7 +291,38 @@ describe('parseFedRelease and nyZone', () => {
   });
 });
 
+describe('boundary inputs', () => {
+  it('refuses times and dates that do not exist', () => {
+    // 02:30 on the spring day does not exist in New York. 01:30 on the autumn day happens twice: the first is returned.
+    expect(() => nyToUtcMs('2025-03-09', '02:30')).toThrow('no such New York time: 2025-03-09 02:30');
+    expect(nyToUtcMs('2025-03-09', '03:00')).toBe(Date.UTC(2025, 2, 9, 7, 0));
+    expect(nyToUtcMs('2025-11-02', '01:30')).toBe(Date.UTC(2025, 10, 2, 5, 30));
+    expect(() => capturedAtMs('https://web.archive.org/web/20250230120000id_/x')).toThrow('bad capture time');
+    expect(() => capturedAtMs('https://web.archive.org/web/20250228250000id_/x')).toThrow('bad capture time');
+    expect(() => parseFomcCalendar(fomc([[2025, [meeting('Dec/Jan', '31-1', null)]]]))).toThrow(/bad fomc date/);
+    expect(() => parseFomcCalendar(fomc([[2025, [meeting('Jan/Mar', '31-1', null)]]]))).toThrow(/bad fomc date/);
+  });
+
+  it('refuses Fed page variants that would move or drop a meeting', () => {
+    // A heading written with a non-breaking space is still a heading.
+    const nbsp = fomc([[2025, [meeting('January', '28-29', null)]], [2026, [meeting('January', '27-28', null)]]]).replace('2026 FOMC Meetings', '2026&nbsp;FOMC Meetings');
+    expect(parseFomcCalendar(nbsp).map((r) => r.date)).toEqual(['2025-01-29', '2026-01-28']);
+    expect(() => parseFomcCalendar(fomc([[2025, [meeting('January', '28-29', null)]], [2026, []]]))).toThrow('fomc meetings of 2026: none');
+    // "Statement:" with only a PDF, then a press release link under its own label, is not a statement link.
+    const pdfOnly = meeting('March', '31 (notation vote)', '20200331', { label: 'Press Release' }).replace('<a href="/newsevents', '<strong>Statement:</strong> <a href="/x.pdf">PDF</a> Press Release: <a href="/newsevents');
+    expect(parseFomcCalendar(fomc([[2020, [pdfOnly]]])).map((r) => [r.statementDate, r.releaseDate])).toEqual([[null, '2020-03-31']]);
+  });
+});
+
 describe('BLS page variants', () => {
+  it('refuses a schedule row with another number of cells and an archive link in other quotes', () => {
+    const four = '<table><tr><td>January 2025</td><td>Feb. 12, 2025</td><td>08:30 AM</td><td>Revised</td></tr></table>';
+    expect(() => parseBlsSchedule(four)).toThrow('bad schedule row: January 2025 | Feb. 12, 2025 | 08:30 AM | Revised');
+    const single = "<a href='/news.release/archives/cpi_02122025.htm'>January 2025 CPI</a>" + arch('cpi', [['03122025', 'February 2025 CPI']]);
+    expect(parseBlsArchive(single, 'cpi')).toEqual([{ ref: '2025-01', date: '2025-02-12' }, { ref: '2025-02', date: '2025-03-12' }]);
+    expect(() => parseBlsArchive('<a href=/news.release/archives/cpi_02122025.htm>January 2025 CPI</a>', 'cpi')).toThrow('archive links: 1 found, 0 read');
+  });
+
   it('reads a schedule whose first cell is a row header and refuses conflicting rows', () => {
     const th = '<table><tr><th scope="row">January 2025</th><td>Feb. 12, 2025</td><td>08:30 AM</td></tr></table>';
     expect(parseBlsSchedule(th)).toEqual([{ ref: '2025-01', date: '2025-02-12', time: '08:30' }]);
@@ -465,14 +497,75 @@ describe('buildCalendar', () => {
     expect(calendar.events.map((e) => [e.ref, e.status, e.firstListedSource])).toEqual([['2025-01-29', 'released', 'old']]);
   });
 
-  it('does not take advance notice from a row that listed the date as cancelled', () => {
-    const { calendar, errors } = buildCalendar([
-      cal('jan', '20250101000000', [[2025, [meeting('January', '28-29 (cancelled)', null)]]]),
-      cal('feb', '20250201000000', [[2025, [meeting('January', '28-29', '20250129')]]]),
-      rel('r', '2025-01-29', release('2:00 p.m.', 'EST', STATEMENT)),
+  it('keeps a statement that a newer copy no longer lists at all, or relabels', () => {
+    const page = rel('r', '2025-01-29', release('2:00 p.m.', 'EST', STATEMENT));
+    const dropped = buildCalendar([
+      cal('feb', '20250201000000', [[2025, [meeting('January', '28-29', '20250129'), meeting('March', '18-19*', null)]]]),
+      cal('apr', '20250401000000', [[2025, [meeting('March', '18-19*', null)]]]),
+      page,
     ]);
-    expect(errors).toEqual([]);
-    expect(calendar.events.map((e) => [e.ref, e.firstListedSource, e.firstListedAt])).toEqual([['2025-01-29', 'feb', '2025-02-01T00:00:00.000Z']]);
+    expect(dropped.errors).toEqual([]);
+    expect(dropped.calendar.events.map((e) => [e.ref, e.status])).toEqual([['2025-01-29', 'released'], ['2025-03-19', 'scheduled']]);
+    expect(dropped.calendar.cancelled).toEqual([]);
+    const relabelled = buildCalendar([
+      cal('feb', '20250201000000', [[2025, [meeting('January', '28-29', '20250129')]]]),
+      cal('apr', '20250401000000', [[2025, [meeting('January', '28-29', null, { note: 'Monetary Policy Strategy Meeting' })]]]),
+      page,
+    ]);
+    expect(relabelled.errors).toEqual([]);
+    expect([relabelled.calendar.events.map((e) => e.status), relabelled.calendar.nonDecision]).toEqual([['released'], []]);
+  });
+
+  it('dates a strategy meeting and a cancellation from the first copy that showed them', () => {
+    const strategy = (ts: string, id: string) => cal(id, ts, [[2027, [meeting('October', '26-27', null, { note: 'Monetary Policy Strategy Meeting' })]]]);
+    const twice = buildCalendar([strategy('20261101000000', 'first'), strategy('20261201000000', 'second')]);
+    expect(twice.calendar.nonDecision).toEqual([{ kind: 'FOMC', date: '2027-10-27', label: 'Monetary Policy Strategy Meeting', firstListedAt: '2026-11-01T00:00:00.000Z' }]);
+    // A date only ever seen as cancelled was never seen as planned.
+    const onlyCancelled = buildCalendar([cal('c', '20250101000000', [[2025, [meeting('March', '18-19 (cancelled)', null)]]])]);
+    expect(onlyCancelled.calendar.cancelled).toEqual([{ kind: 'FOMC', ref: '2025-03-19', lastListedDate: '2025-03-19', firstListedAt: null, reason: 'cancelled' }]);
+    // Cancelled in one copy and dropped by the next is still a cancellation.
+    const thenDropped = buildCalendar([
+      cal('a', '20250101000000', [[2025, [meeting('March', '18-19', null), meeting('June', '17-18', null)]]]),
+      cal('b', '20250201000000', [[2025, [meeting('March', '18-19 (cancelled)', null), meeting('June', '17-18', null)]]]),
+      cal('c', '20250301000000', [[2025, [meeting('June', '17-18', null)]]]),
+    ]);
+    expect(thenDropped.calendar.cancelled).toEqual([{ kind: 'FOMC', ref: '2025-03-19', lastListedDate: '2025-03-19', firstListedAt: '2025-01-01T00:00:00.000Z', reason: 'cancelled' }]);
+  });
+
+  it('reads an unscheduled statement time from the labelled statement page, not from another link', () => {
+    const row = meeting('January', '29 (unscheduled)', '20250129').replace('<strong>Statement:', '<a href="/newsevents/pressreleases/monetary20250128a.htm">Background</a> <strong>Statement:');
+    const sources = [
+      cal('c', '20250201000000', [[2025, [row]]]),
+      rel('r28', '2025-01-28', release('9:00 a.m.', 'EST', STATEMENT)),
+      rel('r29', '2025-01-29', release('4:00 p.m.', 'EST', STATEMENT)),
+    ];
+    const { calendar, errors } = buildCalendar(sources);
+    expect(calendar.unscheduled).toEqual([{
+      kind: 'FOMC', date: '2025-01-29', tag: 'unscheduled', statementDate: '2025-01-29', releaseDate: '2025-01-28',
+      title: STATEMENT, time: '16:00', releaseAt: '2025-01-29T21:00:00.000Z', releaseAtMs: Date.UTC(2025, 0, 29, 21, 0),
+    }]);
+    expect(errors).toEqual(['r28: no calendar row links to it']);
+  });
+
+  it('refuses contradictions between copies', () => {
+    const errorsOf = (...sources: LoadedSource[]): string[] => buildCalendar(sources).errors;
+    // The same release date at two times in two schedule copies.
+    expect(errorsOf(
+      src('s1', 'bls_schedule', 'CPI', '20250101000000', sched([['January 2025', 'Feb. 12, 2025', '08:30 AM']])),
+      src('s2', 'bls_schedule', 'CPI', '20250214000000', sched([['January 2025', 'Feb. 12, 2025', '10:00 AM']])),
+      src('a', 'bls_archive', 'CPI', '20250301000000', arch('cpi', [['02122025', 'January 2025 Consumer Price Index']]))
+    )).toEqual(['CPI: two times for 2025-01 on 2025-02-12']);
+    // An older copy that lists a date twice.
+    expect(errorsOf(
+      cal('old', '20250101000000', [[2025, [meeting('January', '28-29 (cancelled)', null), meeting('January', '28-29', null)]]]),
+      cal('new', '20250201000000', [[2025, [meeting('January', '28-29', null)]]])
+    )).toEqual(['old: two rows for 2025-01-29']);
+    // Cancelled in one copy, a statement in another.
+    expect(errorsOf(
+      cal('old', '20250101000000', [[2025, [meeting('January', '28-29 (cancelled)', null)]]]),
+      cal('new', '20250201000000', [[2025, [meeting('January', '28-29', '20250129')]]]),
+      rel('r', '2025-01-29', release('2:00 p.m.', 'EST', STATEMENT))
+    )).toEqual(['new: 2025-01-29 is listed both as cancelled and with a statement']);
   });
 
   it('collects data and parser errors without throwing', () => {
@@ -656,7 +749,7 @@ describe('loadSources and main', () => {
       expect(await main(['--cache', cache, '--out', outAfter, '--offline'], asFetch(fetchPages()), sleepSpy, defs)).toBe(1);
       expect(existsSync(outAfter)).toBe(false);
 
-      // Build errors write nothing.
+      // A build error writes no calendar. The page itself passed its digest, so it stays in the cache.
       const badDefs = defs.map((d) => (d.id === 'fomc-r' ? { ...d, sha256: sha('<p>nothing</p>') } : d));
       const noTime = fetchPages({ 'fomc-r': new Response('<p>nothing</p>', { status: 200 }) });
       const outBad = join(dir, 'bad.json');
@@ -669,7 +762,8 @@ describe('loadSources and main', () => {
 });
 
 describe('the committed calendar file', () => {
-  const file: MacroCalendar = JSON.parse(readFileSync(join(__dirname, 'macro-calendar.json'), 'utf8'));
+  const fileText = readFileSync(join(__dirname, 'macro-calendar.json'), 'utf8');
+  const file: MacroCalendar = JSON.parse(fileText);
   const count = (year: string, kind: string): number => file.events.filter((e) => e.kind === kind && e.date.startsWith(year)).length;
   const find = (kind: string, ref: string): MacroEvent => file.events.find((e) => e.kind === kind && e.ref === ref)!;
 
@@ -681,8 +775,18 @@ describe('the committed calendar file', () => {
     expect([...times].sort((a, b) => a - b)).toEqual(times);
     expect(new Set(file.events.map((e) => e.kind + ' ' + e.ref)).size).toBe(file.events.length);
     expect([file.events.length, file.events[0].date, file.events[file.events.length - 1].date]).toEqual([252, '2020-01-10', '2027-12-10']);
-    // A pin of the whole event list. A rebuild that changes any event must change this line on purpose.
-    expect(createHash('sha256').update(JSON.stringify(file.events)).digest('hex')).toBe('616ef9172283a56be4bc45bd146e4debe753c68bf5040e8c289d4a089ff537c9');
+    // A pin of the whole file. A rebuild that changes anything in it must change this line on purpose.
+    expect(createHash('sha256').update(fileText).digest('hex')).toBe('ae26d1bcb5ae7d77f547e25fa20471512dd15b9232bccaf2fbd9b26d5bc073b2');
+  });
+
+  it('is what the builder makes of the pinned pages kept in the repository', async () => {
+    const neverFetch = vi.fn(async () => { throw new Error('no network in this test'); });
+    const loaded = await loadSources(join(__dirname, 'macro-calendar-pages'), { offline: true, fetchImpl: neverFetch as unknown as typeof fetch, sleep: async () => {} });
+    expect(loaded).toHaveLength(SOURCES.length);
+    const { calendar, errors } = buildCalendar(loaded);
+    expect(errors).toEqual([]);
+    expect(serialize(calendar)).toBe(fileText);
+    expect(neverFetch).not.toHaveBeenCalled();
   });
 
   it('has twelve BLS releases and eight FOMC statements a year, with the known exceptions', () => {
@@ -752,14 +856,33 @@ describe('the committed calendar file', () => {
       ['2020-08-27', 'notation vote', null, '2020-08-27T13:10:00.000Z'],
       ['2025-08-22', 'notation vote', null, '2025-08-22T14:00:00.000Z'],
     ]);
-    expect(file.unscheduled.filter((u) => u.statementDate !== null).every((u) => u.title === 'Federal Reserve issues FOMC statement')).toBe(true);
+    expect(file.unscheduled.filter((u) => u.statementDate !== null)).toEqual([
+      {
+        kind: 'FOMC', date: '2020-03-03', tag: 'unscheduled', statementDate: '2020-03-03', releaseDate: '2020-03-03',
+        title: 'Federal Reserve issues FOMC statement', time: '10:00', releaseAt: '2020-03-03T15:00:00.000Z', releaseAtMs: 1583247600000,
+      },
+      {
+        kind: 'FOMC', date: '2020-03-15', tag: 'unscheduled', statementDate: '2020-03-15', releaseDate: '2020-03-15',
+        title: 'Federal Reserve issues FOMC statement', time: '17:00', releaseAt: '2020-03-15T21:00:00.000Z', releaseAtMs: 1584306000000,
+      },
+      {
+        kind: 'FOMC', date: '2020-03-23', tag: 'notation vote', statementDate: '2020-03-23', releaseDate: '2020-03-23',
+        title: 'Federal Reserve issues FOMC statement', time: '08:00', releaseAt: '2020-03-23T12:00:00.000Z', releaseAtMs: 1584964800000,
+      },
+    ]);
+    expect(file.cancelled.map((c) => c.firstListedAt)).toEqual([
+      '2019-12-15T23:13:07.000Z', '2024-12-31T17:31:55.000Z', '2024-12-31T17:31:52.000Z', '2025-12-12T04:26:03.000Z',
+    ]);
+    expect(file.nonDecision[0].firstListedAt).toBe('2026-11-29T00:34:02.000Z');
   });
 
   it('ties every first listing to a pinned schedule or calendar copy captured before the release', () => {
     const byId = new Map(file.sources.map((s) => [s.id, s]));
     for (const e of file.events) {
       const source = byId.get(e.firstListedSource ?? '');
-      expect([e.kind, e.ref, source?.type]).toEqual([e.kind, e.ref, e.kind === 'FOMC' ? 'fomc_calendar' : 'bls_schedule']);
+      expect([e.kind, e.ref, source?.type, source?.series]).toEqual(
+        e.kind === 'FOMC' ? [e.kind, e.ref, 'fomc_calendar', null] : [e.kind, e.ref, 'bls_schedule', e.kind]
+      );
       expect([e.ref, e.firstListedAt]).toEqual([e.ref, source!.capturedAt]);
       expect([e.ref, Date.parse(e.firstListedAt!) < e.releaseAtMs]).toEqual([e.ref, true]);
       expect([e.ref, e.releaseAt]).toEqual([e.ref, new Date(e.releaseAtMs).toISOString()]);
