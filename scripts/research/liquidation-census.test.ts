@@ -1,0 +1,534 @@
+// @vitest-environment node
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { gzipSync } from 'node:zlib';
+
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+import {
+  BURST_GAP_MS,
+  Census,
+  DAY_MS,
+  MINUTE_MS,
+  SIGNAL_COINS,
+  capStats,
+  classify,
+  formBursts,
+  gapReasonClass,
+  main,
+  notionalUsd,
+  parseArgs,
+  parseGapRow,
+  parseLiqRow,
+  quantile,
+  quantileSet,
+  utcDay,
+  utcMonth,
+  type LiqRow,
+} from './liquidation-census';
+
+const REAL_EVENT_LINE =
+  '{"_id":{"$oid":"6ac6ecebb4d762abbadf17f8"},"filledAccumulatedQty":917,"side":"SELL","tradeTime":1.791421671197E+12,"symbol":"SANDUSDT","avgPrice":0.07691,"eventTime":1.791421672205E+12,"lastFilledQty":917,"orderType":"LIMIT","origQty":917,"pair":"SANDUSDT","price":0.07621,"receivedAt":1.791421672819E+12,"status":"FILLED","symbolType":1,"timeInForce":"IOC"}';
+
+const REAL_GAP_LINE =
+  '{"_id":{"$oid":"6ac6eed833567d477e4d589f"},"start":1.791422167969E+12,"end":1.791422179586E+12,"reason":"shutdown (SIGTERM)"}';
+
+const row = (o: Partial<LiqRow> & { symbol: string; tradeTime: number }): LiqRow => ({
+  side: 'SELL',
+  status: 'FILLED',
+  orderType: 'LIMIT',
+  timeInForce: 'IOC',
+  avgPrice: 2,
+  filledAccumulatedQty: 50,
+  eventTime: o.tradeTime + 1000,
+  receivedAt: o.tradeTime + 1100,
+  symbolType: 1,
+  ...o,
+});
+
+const T0 = Date.UTC(2026, 9, 12, 10, 0, 0);
+
+describe('parseLiqRow', () => {
+  it('parses a real mongoexport event line and rejects invalid inputs', () => {
+    const parsed = JSON.parse(REAL_EVENT_LINE) as Record<string, unknown>;
+    expect(parseLiqRow(parsed)).toEqual({
+      symbol: 'SANDUSDT',
+      side: 'SELL',
+      status: 'FILLED',
+      orderType: 'LIMIT',
+      timeInForce: 'IOC',
+      avgPrice: 0.07691,
+      filledAccumulatedQty: 917,
+      tradeTime: 1791421671197,
+      eventTime: 1791421672205,
+      receivedAt: 1791421672819,
+      symbolType: 1,
+    });
+
+    expect(parseLiqRow(null)).toBeNull();
+    expect(parseLiqRow([])).toBeNull();
+    expect(parseLiqRow({})).toBeNull();
+    expect(parseLiqRow({ ...parsed, side: 'HOLD' })).toBeNull();
+    expect(parseLiqRow({ ...parsed, avgPrice: '1' })).toBeNull();
+    expect(parseLiqRow({ ...parsed, tradeTime: 0 })).toBeNull();
+    expect(parseLiqRow({ ...parsed, filledAccumulatedQty: -1 })).toBeNull();
+    expect(parseLiqRow({ ...parsed, symbol: '' })).toBeNull();
+
+    const withoutReceived = { ...parsed };
+    delete withoutReceived.receivedAt;
+    expect(parseLiqRow(withoutReceived)).toBeNull();
+
+    const withoutSymbolType = { ...parsed };
+    delete withoutSymbolType.symbolType;
+    expect(parseLiqRow(withoutSymbolType)?.symbolType).toBeNull();
+  });
+});
+
+describe('parseGapRow', () => {
+  it('parses a real gap line, handles missing/null end, and rejects invalid rows', () => {
+    const parsed = JSON.parse(REAL_GAP_LINE) as Record<string, unknown>;
+    expect(parseGapRow(parsed)).toEqual({
+      start: 1791422167969,
+      end: 1791422179586,
+      reason: 'shutdown (SIGTERM)',
+    });
+    expect(parseGapRow({ start: 100, end: null, reason: 'closed' })).toEqual({
+      start: 100,
+      end: null,
+      reason: 'closed',
+    });
+    expect(parseGapRow({ start: 100, reason: 'closed' })).toEqual({
+      start: 100,
+      end: null,
+      reason: 'closed',
+    });
+    expect(parseGapRow({ end: 5, reason: 'x' })).toBeNull();
+    expect(parseGapRow({ start: 1 })).toBeNull();
+  });
+});
+
+describe('classify and notionalUsd', () => {
+  it('classifies symbols by symbolType and suffix', () => {
+    expect(classify('BTCUSDT', 1)).toBe('usdt');
+    expect(classify('BTCUSDT', null)).toBe('usdt');
+    expect(classify('FILUSDC', 1)).toBe('usdc');
+    expect(classify('FILUSD_PERP', 2)).toBe('coin_m');
+    expect(classify('BTCUSDT', 2)).toBe('coin_m');
+    expect(classify('BTCUSD_PERP', 1)).toBe('other');
+  });
+
+  it('computes notionalUsd', () => {
+    expect(notionalUsd(row({ symbol: 'BTCUSDT', tradeTime: T0, avgPrice: 50_000, filledAccumulatedQty: 2 }))).toBe(
+      100_000
+    );
+  });
+});
+
+describe('quantile and quantileSet', () => {
+  it('computes linear interpolated quantiles and does not mutate input', () => {
+    expect(quantile([10, 20, 30, 40], 0.5)).toBe(25);
+    expect(quantile([10, 20, 30, 40], 0)).toBe(10);
+    expect(quantile([10, 20, 30, 40], 1)).toBe(40);
+    expect(quantile([7], 0.9)).toBe(7);
+    expect(quantile([], 0.5)).toBeNull();
+
+    const input = [40, 10, 30, 20];
+    const qs = quantileSet(input);
+    expect(input).toEqual([40, 10, 30, 20]);
+    expect(qs.n).toBe(4);
+    expect(qs.min).toBe(10);
+    expect(qs.max).toBe(40);
+    expect(qs.q.p10).toBeCloseTo(13, 10);
+    expect(qs.q.p25).toBeCloseTo(17.5, 10);
+    expect(qs.q.p50).toBeCloseTo(25, 10);
+    expect(qs.q.p75).toBeCloseTo(32.5, 10);
+    expect(qs.q.p90).toBeCloseTo(37, 10);
+    expect(qs.q.p99).toBeCloseTo(39.7, 10);
+
+    expect(quantileSet([])).toEqual({
+      n: 0,
+      min: null,
+      max: null,
+      q: { p10: null, p25: null, p50: null, p75: null, p90: null, p99: null },
+    });
+  });
+});
+
+describe('utcDay, utcMonth, gapReasonClass', () => {
+  it('formats UTC day and month boundaries', () => {
+    const endOfDay = Date.UTC(2026, 9, 12, 23, 59, 59, 999);
+    expect(utcDay(endOfDay)).toBe('2026-10-12');
+    expect(utcDay(endOfDay + 1)).toBe('2026-10-13');
+    expect(utcMonth(Date.UTC(2026, 10, 1))).toBe('2026-11');
+  });
+
+  it('classifies gap reasons', () => {
+    expect(gapReasonClass('closed 1006')).toBe('closed');
+    expect(gapReasonClass('stale: no message for 61 s')).toBe('stale');
+    expect(gapReasonClass('shutdown (SIGTERM)')).toBe('shutdown');
+    expect(gapReasonClass('process-start')).toBe('process-start');
+    expect(gapReasonClass('connect-timeout')).toBe('connect-timeout');
+    expect(gapReasonClass('weird')).toBe('other');
+  });
+});
+
+describe('formBursts', () => {
+  it('merges active minutes separated by at most gapMs regardless of map insertion order', () => {
+    const map = new Map<number, { rows: number; usd: number }>([
+      [T0 + 11 * MINUTE_MS, { rows: 4, usd: 900 }],
+      [T0, { rows: 2, usd: 100 }],
+      [T0 + 5 * MINUTE_MS, { rows: 1, usd: 50 }],
+    ]);
+    expect(formBursts('X', 'SELL', map, BURST_GAP_MS)).toEqual([
+      {
+        symbol: 'X',
+        side: 'SELL',
+        startMs: T0,
+        endMs: T0 + 6 * MINUTE_MS,
+        minutes: 6,
+        rows: 3,
+        usd: 150,
+      },
+      {
+        symbol: 'X',
+        side: 'SELL',
+        startMs: T0 + 11 * MINUTE_MS,
+        endMs: T0 + 12 * MINUTE_MS,
+        minutes: 1,
+        rows: 4,
+        usd: 900,
+      },
+    ]);
+    expect(formBursts('X', 'SELL', new Map(), BURST_GAP_MS)).toEqual([]);
+  });
+});
+
+describe('capStats', () => {
+  it('counts cap-spaced, faster, and longest consecutive cap-spaced run', () => {
+    expect(capStats([0, 1000, 2000, 2500, 3600, 4600, 5600, 20000])).toEqual({
+      events: 8,
+      capSpaced: 5,
+      faster: 1,
+      longestRun: 3,
+    });
+    expect(capStats([5])).toEqual({
+      events: 1,
+      capSpaced: 0,
+      faster: 0,
+      longestRun: 0,
+    });
+    // Boundary checks: 999 is faster, 1000 and 1100 count, 1101 does not.
+    expect(capStats([0, 999, 1999, 3099, 4200])).toEqual({
+      events: 5,
+      capSpaced: 2,
+      faster: 1,
+      longestRun: 2,
+    });
+    expect(capStats([0, 999, 1998, 3099])).toEqual({
+      events: 4,
+      capSpaced: 0,
+      faster: 2,
+      longestRun: 0,
+    });
+  });
+});
+
+describe('Census', () => {
+  it('aggregates an end-to-end mixed sequence accurately', () => {
+    const census = new Census();
+    census.add(row({ symbol: 'BTCUSDT', tradeTime: T0, avgPrice: 100_000, filledAccumulatedQty: 1 }));
+    census.add(row({ symbol: 'BTCUSDT', tradeTime: T0 + 1000, avgPrice: 100_000, filledAccumulatedQty: 0.5, side: 'BUY' }));
+    census.add(row({ symbol: 'BTCUSDT', tradeTime: T0 + 2000, avgPrice: 100_000, filledAccumulatedQty: 0.2 }));
+    census.add(row({ symbol: 'BTCUSDT', tradeTime: T0 + 61_000, avgPrice: 100_000, filledAccumulatedQty: 0.3 }));
+    census.add(
+      row({ symbol: 'DOGEUSDT', tradeTime: T0 + DAY_MS + 30 * MINUTE_MS, avgPrice: 0.5, filledAccumulatedQty: 1000 })
+    );
+    census.add(row({ symbol: 'BTCUSDT', tradeTime: T0 + 3000, status: 'NEW', filledAccumulatedQty: 0 }));
+    census.add(row({ symbol: 'FILUSDC', tradeTime: T0 + 4000 }));
+    census.add(row({ symbol: 'FILUSD_PERP', tradeTime: T0 + 5000, symbolType: 2 }));
+    census.addInvalid();
+    census.addInvalid();
+
+    const gaps = [
+      { start: T0 - 10_000, end: T0 + 20_000, reason: 'closed 1006' },
+      { start: T0 + 3_600_000, end: T0 + 3_660_000, reason: 'shutdown (SIGTERM)' },
+      { start: T0 + DAY_MS + 29 * MINUTE_MS, end: null, reason: 'stale: no message for 61 s' },
+    ];
+    const report = census.finish(gaps, ['a.gz']);
+
+    expect(report.input).toEqual({
+      files: ['a.gz'],
+      rows: 8,
+      invalidRows: 2,
+      firstTradeTime: new Date(T0).toISOString(),
+      lastTradeTime: new Date(T0 + DAY_MS + 30 * MINUTE_MS).toISOString(),
+      spanDays: 1.02,
+    });
+    expect(report.classes).toEqual({ coin_m: 1, other: 0, usdc: 1, usdt: 6 });
+    expect(report.statuses).toEqual({ FILLED: 7, NEW: 1 });
+    expect(report.orderTypes).toEqual({ 'LIMIT/IOC': 8 });
+    expect(report.judged).toEqual({
+      rows: 5,
+      usd: 200500,
+      sellRows: 4,
+      sellUsd: 150500,
+      buyRows: 1,
+      buyUsd: 50000,
+      symbols: 2,
+    });
+
+    const spanMs = DAY_MS + 30 * MINUTE_MS;
+    expect(report.coverage.gaps).toBe(3);
+    expect(report.coverage.openGaps).toBe(1);
+    expect(report.coverage.invalidGapRows).toBe(0);
+    expect(report.coverage.gapMs).toBe(140000);
+    expect(report.coverage.spanMs).toBe(spanMs);
+    expect(report.coverage.coveredShare).toBeCloseTo(1 - 140000 / spanMs, 6);
+    expect(report.coverage.byReason).toEqual({
+      closed: { gaps: 1, ms: 20000 },
+      shutdown: { gaps: 1, ms: 60000 },
+      stale: { gaps: 1, ms: 60000 },
+    });
+    expect(report.coverage.longest).toEqual([
+      { start: new Date(T0 + 3_600_000).toISOString(), minutes: 1, reason: 'shutdown (SIGTERM)' },
+      { start: new Date(T0 - 10_000).toISOString(), minutes: 0.5, reason: 'closed 1006' },
+    ]);
+
+    expect(report.daily).toEqual([
+      { day: '2026-10-12', rows: 4, usd: 200000, sellUsd: 150000, buyUsd: 50000, symbols: 1 },
+      { day: '2026-10-13', rows: 1, usd: 500, sellUsd: 500, buyUsd: 0, symbols: 1 },
+    ]);
+
+    expect(report.sizes.atLeast10k).toBe(4);
+    expect(report.sizes.atLeast100k).toBe(1);
+    expect(report.sizes.atLeast1m).toBe(0);
+    expect(report.sizes.usd.n).toBe(5);
+    expect(report.sizes.usd.max).toBe(100000);
+    expect(report.sizes.usd.q.p50).toBe(30000);
+
+    expect(report.topSymbols).toEqual([
+      { symbol: 'BTCUSDT', rows: 4, usd: 200000, sellShareUsd: 0.75 },
+      { symbol: 'DOGEUSDT', rows: 1, usd: 500, sellShareUsd: 1 },
+    ]);
+    expect(report.top10UsdShare).toBe(1);
+
+    expect(report.signalCoins).toHaveLength(SIGNAL_COINS.length);
+    expect(report.signalCoins.map((c) => c.symbol)).toEqual([...SIGNAL_COINS]);
+    expect(report.signalCoins[0]).toEqual({
+      symbol: 'BTCUSDT',
+      rows: 4,
+      usd: 200000,
+      medianUsd: 40000,
+      p90Usd: 85000,
+      maxUsd: 100000,
+    });
+    expect(report.signalCoins[1]).toEqual({
+      symbol: 'ETHUSDT',
+      rows: 0,
+      usd: 0,
+      medianUsd: null,
+      p90Usd: null,
+      maxUsd: null,
+    });
+    const dogeCoin = report.signalCoins.find((c) => c.symbol === 'DOGEUSDT');
+    expect(dogeCoin?.rows).toBe(1);
+    expect(dogeCoin?.usd).toBe(500);
+
+    expect(report.hours).toHaveLength(24);
+    expect(report.hours[10]).toEqual({ hour: 10, rows: 5, usd: 200500 });
+    for (let h = 0; h < 24; h++) {
+      if (h !== 10) expect(report.hours[h].rows).toBe(0);
+    }
+
+    expect(report.weekdays).toHaveLength(7);
+    expect(report.weekdays[0]).toEqual({ weekday: 0, rows: 4, usd: 200000 });
+    expect(report.weekdays[1]).toEqual({ weekday: 1, rows: 1, usd: 500 });
+
+    expect(report.latency.receivedMinusEvent.n).toBe(8);
+    expect(report.latency.receivedMinusEvent.q.p50).toBe(100);
+    expect(report.latency.eventMinusTrade.n).toBe(8);
+    expect(report.latency.eventMinusTrade.q.p50).toBe(1000);
+    expect(report.latency.negativeReceived).toBe(0);
+    expect([report.latency.over1s, report.latency.over10s]).toEqual([0, 0]);
+    expect(report.latency.byDay).toEqual([
+      { day: '2026-10-12', rows: 7, over1s: 0, over10s: 0 },
+      { day: '2026-10-13', rows: 1, over1s: 0, over10s: 0 },
+    ]);
+
+    expect(report.saturation.events).toBe(6);
+    expect(report.saturation.capSpaced).toBe(3);
+    expect(report.saturation.faster).toBe(0);
+    expect(report.saturation.capSpacedShare).toBe(0.75);
+    expect(report.saturation.fasterShare).toBe(0);
+    expect(report.saturation.longestRuns[0]).toEqual({ symbol: 'BTCUSDT', longestRun: 3 });
+
+    expect(report.bursts).toHaveLength(3);
+    expect(report.bursts[0]).toMatchObject({
+      thresholdUsd: 100000,
+      bursts: 1,
+      sell: 1,
+      buy: 0,
+      symbols: 1,
+      days: 1,
+      symbolDays: 1,
+      signalCoinBursts: 1,
+      byMonth: { '2026-10': 1 },
+    });
+    expect(report.bursts[0].minutes.q.p50).toBe(2);
+    expect(report.bursts[1]).toMatchObject({ thresholdUsd: 1000000, bursts: 0, byMonth: {} });
+    expect(report.bursts[2]).toMatchObject({ thresholdUsd: 10000000, bursts: 0, byMonth: {} });
+
+    expect(report.marketMinutes.activeMinutes).toBe(3);
+    expect(report.marketMinutes.atLeast1m).toBe(0);
+    expect(report.marketMinutes.atLeast10m).toBe(0);
+    expect(report.marketMinutes.usd.max).toBe(170000);
+  });
+
+  it('requires at least 3 rows for a burst', () => {
+    const threeRows = new Census();
+    threeRows.add(row({ symbol: 'ETHUSDT', tradeTime: T0, avgPrice: 20_000, filledAccumulatedQty: 2 }));
+    threeRows.add(row({ symbol: 'ETHUSDT', tradeTime: T0 + 1000, avgPrice: 20_000, filledAccumulatedQty: 2 }));
+    threeRows.add(row({ symbol: 'ETHUSDT', tradeTime: T0 + 2000, avgPrice: 20_000, filledAccumulatedQty: 2 }));
+    expect(threeRows.finish([], []).bursts[0].bursts).toBe(1);
+
+    const twoRows = new Census();
+    twoRows.add(row({ symbol: 'ETHUSDT', tradeTime: T0, avgPrice: 30_000, filledAccumulatedQty: 2 }));
+    twoRows.add(row({ symbol: 'ETHUSDT', tradeTime: T0 + 1000, avgPrice: 30_000, filledAccumulatedQty: 2 }));
+    expect(twoRows.finish([], []).bursts[0].bursts).toBe(0);
+  });
+
+  it('measures saturation on event times, not trade times', () => {
+    const c = new Census();
+    // Trades 400 ms apart whose pushes are 1,000 ms apart: the cap is on the pushes.
+    c.add(row({ symbol: 'BTCUSDT', tradeTime: T0, eventTime: T0 + 1000 }));
+    c.add(row({ symbol: 'BTCUSDT', tradeTime: T0 + 400, eventTime: T0 + 2000 }));
+    c.add(row({ symbol: 'BTCUSDT', tradeTime: T0 + 5000, eventTime: T0 + 5900 }));
+    const sat = c.finish([], []).saturation;
+    expect([sat.events, sat.capSpaced, sat.faster]).toEqual([3, 1, 0]);
+    expect(sat.capSpacedShare).toBe(0.5);
+  });
+
+  it('counts late rows by day', () => {
+    const c = new Census();
+    c.add(row({ symbol: 'BTCUSDT', tradeTime: T0, eventTime: T0 + 1000, receivedAt: T0 + 2000 }));
+    c.add(row({ symbol: 'BTCUSDT', tradeTime: T0 + 2000, eventTime: T0 + 3000, receivedAt: T0 + 4001 }));
+    c.add(row({ symbol: 'FILUSDC', tradeTime: T0 + 3000, eventTime: T0 + 4000, receivedAt: T0 + 14_000 }));
+    c.add(row({ symbol: 'ETHUSDT', tradeTime: T0 + DAY_MS, eventTime: T0 + DAY_MS + 1000, receivedAt: T0 + DAY_MS + 11_001 }));
+    const latency = c.finish([], []).latency;
+    expect([latency.over1s, latency.over10s]).toEqual([3, 1]);
+    expect(latency.byDay).toEqual([
+      { day: '2026-10-12', rows: 3, over1s: 2, over10s: 0 },
+      { day: '2026-10-13', rows: 1, over1s: 1, over10s: 1 },
+    ]);
+  });
+
+  it('deduplicates event times per symbol in saturation', () => {
+    const c = new Census();
+    c.add(row({ symbol: 'BTCUSDT', tradeTime: T0 }));
+    c.add(row({ symbol: 'BTCUSDT', tradeTime: T0, side: 'BUY' }));
+    c.add(row({ symbol: 'BTCUSDT', tradeTime: T0 + 1000 }));
+    const sat = c.finish([], []).saturation;
+    expect(sat.events).toBe(2);
+    expect(sat.capSpaced).toBe(1);
+    expect(sat.faster).toBe(0);
+  });
+
+  it('handles an empty census', () => {
+    const report = new Census().finish([], []);
+    expect(report.input.rows).toBe(0);
+    expect(report.input.firstTradeTime).toBeNull();
+    expect(report.input.spanDays).toBe(0);
+    expect(report.coverage.coveredShare).toBeNull();
+    expect(report.daily).toEqual([]);
+    expect(report.top10UsdShare).toBeNull();
+    expect(report.saturation.capSpacedShare).toBeNull();
+    expect(report.hours).toHaveLength(24);
+    expect(report.signalCoins).toHaveLength(10);
+  });
+});
+
+describe('parseArgs', () => {
+  it('parses required flags and rejects invalid invocations', () => {
+    expect(parseArgs(['--in', 'd', '--out', 'o'])).toEqual({ in: 'd', out: 'o' });
+    for (const bad of [
+      [],
+      ['--in', 'd'],
+      ['--in', 'd', '--out'],
+      ['--in', 'd', '--in', 'e', '--out', 'o'],
+      ['--in', 'd', '--out', 'o', '--x'],
+    ]) {
+      expect(() => parseArgs(bad)).toThrow(/^usage:/);
+    }
+  });
+});
+
+describe('main', () => {
+  const dirs: string[] = [];
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    while (dirs.length > 0) {
+      const d = dirs.pop();
+      if (d && existsSync(d)) {
+        rmSync(d, { recursive: true, force: true });
+      }
+    }
+  });
+
+  it('reads gzipped jsonl files, skips non-event files, and writes deterministic output', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    const dir = mkdtempSync(join(tmpdir(), 'liq-census-'));
+    dirs.push(dir);
+    const inDir = join(dir, 'in');
+    mkdirSync(inDir);
+
+    const day1 = [REAL_EVENT_LINE, 'not json', '', '{"symbol":"X"}'].join('\n') + '\n';
+    const day2 =
+      JSON.stringify({
+        symbol: 'BTCUSDT',
+        side: 'BUY',
+        status: 'FILLED',
+        orderType: 'LIMIT',
+        timeInForce: 'IOC',
+        avgPrice: 5e4,
+        filledAccumulatedQty: 1,
+        tradeTime: 1.791508071197e12,
+        eventTime: 1.791508072197e12,
+        receivedAt: 1.791508072297e12,
+        symbolType: 1,
+      }) + '\n';
+    const gapsContent = [REAL_GAP_LINE, '{"reason":"x"}'].join('\n') + '\n';
+
+    writeFileSync(join(inDir, 'events-2026-10-12.jsonl.gz'), gzipSync(day1));
+    writeFileSync(join(inDir, 'events-2026-10-13.jsonl.gz'), gzipSync(day2));
+    writeFileSync(join(inDir, 'gaps.jsonl.gz'), gzipSync(gapsContent));
+    writeFileSync(join(inDir, 'notes.txt'), 'ignore me\n');
+
+    const outPath = join(dir, 'out', 'census.json');
+    expect(await main(['--in', inDir, '--out', outPath])).toBe(0);
+
+    const raw1 = readFileSync(outPath, 'utf8');
+    expect(raw1.endsWith('\n')).toBe(true);
+    expect(readdirSync(join(dir, 'out')).some((f) => f.includes('.tmp'))).toBe(false);
+
+    const parsed = JSON.parse(raw1);
+    expect(parsed.input.files).toEqual(['events-2026-10-12.jsonl.gz', 'events-2026-10-13.jsonl.gz']);
+    expect(parsed.input.rows).toBe(2);
+    expect(parsed.input.invalidRows).toBe(2);
+    expect(parsed.coverage.gaps).toBe(1);
+    expect(parsed.coverage.invalidGapRows).toBe(1);
+
+    expect(await main(['--in', inDir, '--out', outPath])).toBe(0);
+    const raw2 = readFileSync(outPath, 'utf8');
+    expect(raw2).toBe(raw1);
+
+    const emptyIn = join(dir, 'empty');
+    mkdirSync(emptyIn);
+    const emptyOut = join(dir, 'empty-out.json');
+    expect(await main(['--in', emptyIn, '--out', emptyOut])).toBe(1);
+    expect(existsSync(emptyOut)).toBe(false);
+
+    expect(await main([])).toBe(64);
+  });
+});
