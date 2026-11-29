@@ -5,6 +5,8 @@
  * to a private temp file that is synced, then a hard link publishes it under its final name. A link
  * fails when the name exists, so an existing snapshot is never replaced, also when two writers
  * race. A leftover `<name>.<pid>.tmp` beside a snapshot is an interrupted run, not a snapshot.
+ * The folder is synced after the link, best effort, so the new name survives a host crash where
+ * the filesystem allows it.
  */
 
 import { closeSync, fsyncSync, linkSync, mkdirSync, openSync, unlinkSync, writeFileSync } from 'node:fs';
@@ -17,6 +19,23 @@ export function snapshotRelPathIn(folder: string, ts: number): string {
   const date = iso.slice(0, 10);
   const time = iso.slice(11, 19).replace(/:/g, '-');
   return `${folder}/${date}/${date}T${time}Z.jsonl.gz`;
+}
+
+/** Syncs a folder so a new name in it survives a crash. Best effort: not every system allows it. */
+export function syncDir(dir: string): void {
+  let fd: number;
+  try {
+    fd = openSync(dir, 'r');
+  } catch {
+    return;
+  }
+  try {
+    fsyncSync(fd);
+  } catch {
+    // Some filesystems refuse to sync a folder. The file itself is synced.
+  } finally {
+    closeSync(fd);
+  }
 }
 
 /**
@@ -44,4 +63,5 @@ export function publishGzipLines(finalPath: string, lines: string[]): void {
     throw error;
   }
   unlinkSync(tmpPath);
+  syncDir(dirname(finalPath));
 }

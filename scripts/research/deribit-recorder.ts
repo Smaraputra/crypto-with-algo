@@ -20,21 +20,24 @@
  * during a call is not detected.
  *
  * RAW RULE.
- * Every response body that arrived is stored whole and unchanged in `response`, also when it fails
- * a check (an error envelope, a testnet answer, an empty or truncated result). The counts in the
- * manifest are derived and drop nothing. Only a call that returned no body has no record.
+ * Every body of a successful HTTP response is stored whole and unchanged in `response`, also when
+ * it fails a check below (an error envelope with HTTP 200, a testnet answer, an empty, truncated
+ * or incomplete result). The counts in the manifest are derived and drop nothing. A call that
+ * failed at the HTTP level (a status of 400 or more, a timeout) has no record: the shared client
+ * does not keep those bodies, and it does not keep the bodies of attempts it retried.
  *
  * COMPLETENESS.
- * A call is ok only when its status is 'ok'. Other statuses: an HTTP status, 'timeout' or
- * 'network_error' from the client, 'invalid_shape', 'rpc_error:<code>', 'testnet', 'empty' (no
- * valid row), 'truncated' (the volatility index answered with a continuation cursor, so the window
- * is incomplete) and 'deadline' (the run passed MAX_RUN_MS and the call was not made). A file is
+ * A call is ok only when its status is 'ok', and ok means every row passed its check. Other
+ * statuses: an HTTP status, 'timeout' or 'network_error' from the client, 'invalid_shape',
+ * 'rpc_error:<code>', 'testnet', 'empty' (no valid row), 'invalid_rows' (at least one row failed
+ * its check: a book row needs an instrument name of the requested kind and currency and a finite
+ * mark price, a volatility row is five finite numbers), 'truncated' (the volatility index answered
+ * with a continuation cursor), 'out_of_window' (a volatility row outside the requested two hours),
+ * 'incomplete' (fewer than DVOL_MIN_ROWS distinct minutes, or the newest one older than
+ * DVOL_MAX_LAG_MS) and 'deadline' (the run passed MAX_RUN_MS and the call was not made). A file is
  * written for every run, a failed one included, so a missing file means the job did not run.
- * Exit code: 0 when every call is ok, 2 when some are, 1 when none is.
- *
- * UNITS AS STORED, UNCHANGED.
- * mark_iv and the volatility index are percent per year. open_interest units differ by
- * instrument and are NOT verified here.
+ * Exit code: 0 when every call is ok, 2 when some are, 1 when none is. `rev` in the manifest is
+ * the code revision the runner passed (RECORDER_REV), or null.
  *
  * OUTPUT LAYOUT.
  * <out>/deribit-snapshots/<YYYY-MM-DD>/<YYYY-MM-DD>T<HH>-<MM>-<SS>Z.jsonl.gz (UTC).
@@ -59,6 +62,12 @@ export const KINDS = ['option', 'future'] as const;
 export type Kind = (typeof KINDS)[number];
 export const DVOL_LOOKBACK_MS = 2 * 60 * 60 * 1000;
 export const DVOL_RESOLUTION = '60';
+/** One row covers this long. Deribit lists the row that contains the start of the window. */
+export const DVOL_STEP_MS = 60 * 1000;
+/** A two hour window holds about 120 one-minute rows. Fewer distinct minutes than this is a gap. */
+export const DVOL_MIN_ROWS = 110;
+/** The newest row may be this much older than the end of the window. */
+export const DVOL_MAX_LAG_MS = 5 * 60 * 1000;
 /** After this long the remaining calls are skipped, so a run cannot reach the next hourly start. */
 export const MAX_RUN_MS = 20 * 60 * 1000;
 /** Longest currency list a flag accepts. */
@@ -101,6 +110,8 @@ export interface DeribitManifest {
   schema: number;
   source: 'deribit';
   ts: number;
+  /** Code revision passed by the runner, or null. */
+  rev: string | null;
   calls: CallSummary[];
   errors: CallError[];
   durationMs: number;
@@ -131,9 +142,17 @@ function finiteOrNull(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) ? value : null;
 }
 
-function asBookRow(value: unknown): Record<string, unknown> | null {
+/**
+ * A book row is valid when it names an instrument of the requested kind (option names end in -C or
+ * -P), belongs to the requested currency (its base for BTC and ETH, its quote for USDC) and
+ * carries a finite mark price.
+ */
+function asBookRow(value: unknown, currency: string, kind: Kind): Record<string, unknown> | null {
   const obj = asPlainObject(value);
-  return obj && typeof obj.instrument_name === 'string' && obj.instrument_name.length > 0 ? obj : null;
+  if (!obj || typeof obj.instrument_name !== 'string' || obj.instrument_name.length === 0) return null;
+  if (/-[CP]$/.test(obj.instrument_name) !== (kind === 'option')) return null;
+  if ((currency === 'USDC' ? obj.quote_currency : obj.base_currency) !== currency) return null;
+  return finiteOrNull(obj.mark_price) === null ? null : obj;
 }
 
 function isValidDvolRow(value: unknown): value is number[] {
@@ -155,46 +174,48 @@ export function dvolUrl(currency: string, startMs: number, endMs: number): strin
 }
 
 /**
- * Counts the valid rows of a book summary envelope. A row is valid when it is an object with a
- * non-empty `instrument_name`. Returns null when `result` is not an array. `result` is the array
- * as received, nothing removed.
+ * Counts the valid rows of a book summary envelope (see asBookRow). Returns null when `result` is
+ * not an array. `result` is the array as received, nothing removed.
  */
-export function parseBookSummary(json: unknown): { result: unknown[]; rows: number; invalidRows: number } | null {
+export function parseBookSummary(
+  json: unknown,
+  currency: string,
+  kind: Kind
+): { result: unknown[]; rows: number; invalidRows: number; withMarkIv: number; byBase: Record<string, number> } | null {
   const env = asPlainObject(json);
   if (!env || !Array.isArray(env.result)) return null;
 
   let rows = 0;
   let invalidRows = 0;
-  for (const item of env.result) {
-    if (asBookRow(item)) rows++;
-    else invalidRows++;
-  }
-
-  return { result: env.result, rows, invalidRows };
-}
-
-/** Summarises valid book rows by base_currency and positive finite mark_iv count. */
-export function summarizeBook(result: unknown[]): { withMarkIv: number; byBase: Record<string, number> } {
   let withMarkIv = 0;
   const byBase: Record<string, number> = {};
-
-  for (const item of result) {
-    const row = asBookRow(item);
-    if (!row) continue;
+  for (const item of env.result) {
+    const row = asBookRow(item, currency, kind);
+    if (!row) {
+      invalidRows++;
+      continue;
+    }
+    rows++;
     const base = typeof row.base_currency === 'string' && row.base_currency.length > 0 ? row.base_currency : 'unknown';
     byBase[base] = (byBase[base] ?? 0) + 1;
     if (typeof row.mark_iv === 'number' && Number.isFinite(row.mark_iv) && row.mark_iv > 0) withMarkIv++;
   }
 
-  return { withMarkIv, byBase };
+  return { result: env.result, rows, invalidRows, withMarkIv, byBase };
 }
 
 /**
- * Counts the valid rows of a volatility index envelope (a row is an array of exactly 5 finite
- * numbers) and reads the continuation cursor. Returns null when `result.data` is not an array.
- * It filters nothing: the stored response keeps every row.
+ * Reads a volatility index envelope against the requested window. A row is valid when it is an
+ * array of exactly 5 finite numbers. `outOfWindow` counts valid rows that start a whole step or
+ * more before `startMs` (the row containing `startMs` is listed and belongs) or after `endMs`, `distinct` the different row times, `lastTs` the newest one. `continuation` is
+ * the cursor as received (null when absent). Returns null when `result.data` is not an array. It
+ * filters nothing: the stored response keeps every row.
  */
-export function parseDvol(json: unknown): { rows: number; invalidRows: number; continuation: number | null } | null {
+export function parseDvol(
+  json: unknown,
+  startMs: number,
+  endMs: number
+): { rows: number; invalidRows: number; continuation: unknown; outOfWindow: number; distinct: number; lastTs: number | null } | null {
   const env = asPlainObject(json);
   if (!env) return null;
   const res = asPlainObject(env.result);
@@ -202,12 +223,21 @@ export function parseDvol(json: unknown): { rows: number; invalidRows: number; c
 
   let rows = 0;
   let invalidRows = 0;
+  let outOfWindow = 0;
+  let lastTs: number | null = null;
+  const times = new Set<number>();
   for (const row of res.data) {
-    if (isValidDvolRow(row)) rows++;
-    else invalidRows++;
+    if (!isValidDvolRow(row)) {
+      invalidRows++;
+      continue;
+    }
+    rows++;
+    times.add(row[0]);
+    if (row[0] <= startMs - DVOL_STEP_MS || row[0] > endMs) outOfWindow++;
+    if (lastTs === null || row[0] > lastTs) lastTs = row[0];
   }
 
-  return { rows, invalidRows, continuation: finiteOrNull(res.continuation) };
+  return { rows, invalidRows, continuation: res.continuation ?? null, outOfWindow, distinct: times.size, lastTs };
 }
 
 /**
@@ -257,23 +287,35 @@ interface Judged {
 
 const NO_ROWS = { rows: 0, invalidRows: 0, withMarkIv: null, byBase: null } as const;
 
-function judgeBook(json: unknown): Judged {
-  const problem = envelopeProblem(json);
-  if (problem) return { status: problem, ...NO_ROWS };
-  const parsed = parseBookSummary(json);
-  if (!parsed) return { status: 'invalid_shape', ...NO_ROWS };
-  const counts = { rows: parsed.rows, invalidRows: parsed.invalidRows, ...summarizeBook(parsed.result) };
-  return { status: parsed.rows === 0 ? 'empty' : 'ok', ...counts };
+function judgeBook(currency: string, kind: Kind): (json: unknown) => Judged {
+  return (json) => {
+    const problem = envelopeProblem(json);
+    if (problem) return { status: problem, ...NO_ROWS };
+    const parsed = parseBookSummary(json, currency, kind);
+    if (!parsed) return { status: 'invalid_shape', ...NO_ROWS };
+    const counts = { rows: parsed.rows, invalidRows: parsed.invalidRows, withMarkIv: parsed.withMarkIv, byBase: parsed.byBase };
+    if (parsed.rows === 0) return { status: 'empty', ...counts };
+    return { status: parsed.invalidRows > 0 ? 'invalid_rows' : 'ok', ...counts };
+  };
 }
 
-function judgeDvol(json: unknown): Judged {
-  const problem = envelopeProblem(json);
-  if (problem) return { status: problem, ...NO_ROWS };
-  const parsed = parseDvol(json);
-  if (!parsed) return { status: 'invalid_shape', ...NO_ROWS };
-  const counts = { rows: parsed.rows, invalidRows: parsed.invalidRows, withMarkIv: null, byBase: null };
-  if (parsed.rows === 0) return { status: 'empty', ...counts };
-  return { status: parsed.continuation !== null ? 'truncated' : 'ok', ...counts };
+function judgeDvol(startMs: number, endMs: number): (json: unknown) => Judged {
+  return (json) => {
+    const problem = envelopeProblem(json);
+    if (problem) return { status: problem, ...NO_ROWS };
+    const parsed = parseDvol(json, startMs, endMs);
+    if (!parsed) return { status: 'invalid_shape', ...NO_ROWS };
+    const counts = { rows: parsed.rows, invalidRows: parsed.invalidRows, withMarkIv: null, byBase: null };
+    const status = ((): CallStatus => {
+      if (parsed.rows === 0) return 'empty';
+      if (parsed.continuation !== null) return 'truncated';
+      if (parsed.invalidRows > 0) return 'invalid_rows';
+      if (parsed.outOfWindow > 0) return 'out_of_window';
+      if (parsed.distinct < DVOL_MIN_ROWS || parsed.lastTs === null || parsed.lastTs < endMs - DVOL_MAX_LAG_MS) return 'incomplete';
+      return 'ok';
+    })();
+    return { status, ...counts };
+  };
 }
 
 /**
@@ -282,7 +324,7 @@ function judgeDvol(json: unknown): Judged {
  */
 export async function collectSnapshot(
   client: JsonClient,
-  opts: { currencies: readonly string[]; dvol: readonly string[]; now: () => number }
+  opts: { currencies: readonly string[]; dvol: readonly string[]; now: () => number; rev?: string | null }
 ): Promise<{ manifest: DeribitManifest; records: CallRecord[] }> {
   const ts = opts.now();
   const calls: CallSummary[] = [];
@@ -320,16 +362,16 @@ export async function collectSnapshot(
 
   for (const currency of opts.currencies) {
     for (const kind of KINDS) {
-      await runCall('book_summary', currency, kind, bookSummaryUrl(currency, kind), judgeBook);
+      await runCall('book_summary', currency, kind, bookSummaryUrl(currency, kind), judgeBook(currency, kind));
     }
   }
 
   for (const currency of opts.dvol) {
-    await runCall('dvol', currency, null, dvolUrl(currency, ts - DVOL_LOOKBACK_MS, ts), judgeDvol);
+    await runCall('dvol', currency, null, dvolUrl(currency, ts - DVOL_LOOKBACK_MS, ts), judgeDvol(ts - DVOL_LOOKBACK_MS, ts));
   }
 
   return {
-    manifest: { manifest: true, schema: SCHEMA_VERSION, source: 'deribit', ts, calls, errors, durationMs: opts.now() - ts },
+    manifest: { manifest: true, schema: SCHEMA_VERSION, source: 'deribit', ts, rev: opts.rev ?? null, calls, errors, durationMs: opts.now() - ts },
     records,
   };
 }
@@ -398,6 +440,7 @@ export async function main(
     currencies: args.currencies,
     dvol: args.dvol,
     now: Date.now,
+    rev: process.env.RECORDER_REV?.trim() || null,
   });
   const code = exitCodeFor(manifest);
 

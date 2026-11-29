@@ -5,7 +5,7 @@ import { dirname, join } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { publishGzipLines, snapshotRelPathIn } from './recorder-files';
+import { publishGzipLines, snapshotRelPathIn, syncDir } from './recorder-files';
 
 const linkFailure = vi.hoisted(() => ({ error: null as Error | null }));
 vi.mock('node:fs', async (importOriginal) => {
@@ -63,6 +63,12 @@ describe('recorder-files', () => {
     expect(readFileSync(path).equals(before)).toBe(true);
     expect(gunzipSync(readFileSync(path)).toString('utf8')).toBe('first\n');
     expect(readdirSync(dir)).toEqual(['one.jsonl.gz']);
+  });
+
+  it('syncDir never throws, also for a folder that is not there', () => {
+    const dir = makeTempDir();
+    expect(() => syncDir(dir)).not.toThrow();
+    expect(() => syncDir(join(dir, 'missing'))).not.toThrow();
   });
 
   it('publishGzipLines rethrows a failed publish and removes its temp file', () => {
