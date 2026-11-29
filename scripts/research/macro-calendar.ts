@@ -1,17 +1,41 @@
 /**
- * PURPOSE: builds `scripts/research/macro-calendar.json`, the calendar of CPI, Employment Situation (NFP)
- * and FOMC statement times from 2020-01-01. Dates only, no price, nothing judged.
+ * PURPOSE: builds `scripts/research/macro-calendar.json`, the calendar of United States CPI releases, Employment
+ * Situation (NFP) releases and FOMC statements from 2020-01-01. Dates and times only. No price is read and nothing
+ * is judged.
  *
- * SOURCES: every source is an Internet Archive copy pinned to its capture second, so a rebuild reads
- * the same bytes. BLS and FRED refuse scripted requests (probed 2026-11-29), the archive copies answer.
+ * SOURCES: every source is an Internet Archive copy pinned to its capture second and to the SHA-256 of its body
+ * (`macro-calendar-sources.ts`), so a rebuild reads the same bytes or fails. BLS and FRED refuse scripted requests
+ * (probed 2026-11-29), the archive copies answer. Four kinds of page:
+ *   - the BLS schedule page of a release (what BLS planned, as published on the capture day),
+ *   - the BLS list of archived releases (what was released, and on which day),
+ *   - the Fed's FOMC calendar page (meetings planned and held, with a link to each statement),
+ *   - the Fed's press release page of each statement (its stated release time).
  *
- * WHAT THE FIELDS PROVE: `status: 'released'` means the BLS archive list or a Fed statement link
- * confirms the date. `'scheduled'` means no source confirms it yet, which is not the same as "in the
- * future". `firstListedAt` is the capture time of the earliest pinned copy that lists this exact date,
- * so the date was public by then. It is an upper bound: the date was usually published earlier.
- * `firstListedAt` null or later than `releaseAt` means these sources do not show advance notice. `time`
- * for FOMC is the Fed's standing 14:00 New York statement time (`timeBasis: 'convention'`), not read from
- * a page.
+ * WHAT THE FIELDS PROVE
+ *   - `events` holds the releases that were on a published schedule: CPI, NFP and the statements of scheduled FOMC
+ *     meetings. `unscheduled` holds FOMC actions nobody could have had on a calendar (the two emergency meetings of
+ *     March 2020 and the notation votes), with their time when a release page is pinned. A study of every policy
+ *     statement must read both lists. `statementDate` is set only where the Fed's page labels the link "Statement".
+ *   - `status: 'released'` means a pinned page confirms it: the BLS archive list for CPI and NFP, a statement link
+ *     for FOMC. `'scheduled'` means no pinned page confirms it yet. That is not the same as "in the future": a
+ *     release after the capture of the archive list stays `'scheduled'` until a newer capture is pinned.
+ *   - `time` is the official time. For BLS it is the schedule page's time, for a released FOMC statement the "For
+ *     release at" line of its press release page (`timeBasis: 'fed_release_page'`), for a future FOMC meeting the
+ *     standing 14:00 New York time (`'convention'`). It is not an observed publication time.
+ *   - `firstListedAt` is the capture time of the earliest pinned SCHEDULE or CALENDAR copy that lists this exact
+ *     date as planned. The date was public by then. It is an upper bound, the date was usually published earlier.
+ *     Null, or later than `releaseAt`, means these copies do not show advance notice.
+ *   - `priorDates` lists other dates the schedule copies gave for the same BLS release (a moved release).
+ *   - `cancelled` holds what was listed and did not happen as listed: `'cancelled'` (the Fed's page says so),
+ *     `'withdrawn'` (an FOMC date in an older copy that the newest copy of that year no longer lists) and
+ *     `'not_released'` (a BLS release that is still missing from the archive list a week after its last listed
+ *     date). `nonDecision` holds scheduled FOMC meetings the Fed's page marks as not a policy meeting.
+ *
+ * KNOWN LIMITS
+ *   - An early leak is not recorded. BLS reported that part of the April 2024 CPI files were online about 30
+ *     minutes before 08:30 on 2024-05-15. That is not verified from a pinned source here.
+ *   - Dates the Fed gives in prose (for example a first meeting of the following year) are not read.
+ *   - Only these three releases. PCE, PPI, GDP, the FOMC minutes and speeches are not in the calendar.
  *
  * Usage:
  *   npx tsx scripts/research/macro-calendar.ts --cache <DIR> [--out <FILE>] [--offline] [--check]
@@ -21,6 +45,11 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from '
 import { dirname, join } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 
+import { SOURCES, type Series, type SourceDef, type SourceType } from './macro-calendar-sources';
+
+export { SOURCES };
+export type { Series, SourceDef, SourceType };
+
 export const SCHEMA_VERSION = 1;
 export const TIMEZONE = 'America/New_York';
 export const FROM_DATE = '2020-01-01';
@@ -28,15 +57,30 @@ export const FOMC_TIME = '14:00';
 export const BLS_DEFAULT_TIME = '08:30';
 export const FETCH_GAP_MS = 2000;
 export const FETCH_TIMEOUT_MS = 60_000;
+/** A BLS release still missing from the archive list this long after its last listed time counts as not released. */
+export const NOT_RELEASED_AFTER_MS = 7 * 86_400_000;
+export const FOMC_STATEMENT_TITLE = 'Federal Reserve issues FOMC statement';
+export const STRATEGY_MEETING_LABEL = 'Monetary Policy Strategy Meeting';
 
-export type Series = 'CPI' | 'NFP';
-export type SourceType = 'bls_schedule' | 'bls_archive' | 'fomc_calendar';
-export interface SourceDef { id: string; type: SourceType; series: Series | null; url: string }
-export interface LoadedSource extends SourceDef { capturedAtMs: number; text: string; sha256: string; bytes: number }
+export interface LoadedSource extends SourceDef { capturedAtMs: number; text: string; bytes: number }
 export interface ScheduleRow { ref: string; date: string; time: string }
 export interface ArchiveRow { ref: string; date: string }
 export type FomcTag = 'scheduled' | 'unscheduled' | 'notation vote' | 'cancelled';
-export interface FomcRow { year: number; date: string; tag: FomcTag; sep: boolean; statementDate: string | null }
+export interface FomcRow {
+  year: number;
+  /** The last day of the meeting. */
+  date: string;
+  tag: FomcTag;
+  sep: boolean;
+  /** The date of the link the page labels "Statement". */
+  statementDate: string | null;
+  /** The date of the first monetary press release link of the row, whatever its label. */
+  releaseDate: string | null;
+  /** The page marks the meeting as a monetary policy strategy meeting. */
+  strategy: boolean;
+}
+export interface FedRelease { time: string; zone: 'EST' | 'EDT'; title: string }
+export type TimeBasis = 'bls_schedule' | 'fed_release_page' | 'convention';
 export interface MacroEvent {
   kind: 'CPI' | 'NFP' | 'FOMC';
   /** BLS: the reference month `YYYY-MM`. FOMC: the last day of the meeting `YYYY-MM-DD`. */
@@ -48,43 +92,44 @@ export interface MacroEvent {
   releaseAt: string;
   releaseAtMs: number;
   status: 'released' | 'scheduled';
-  timeBasis: 'bls_schedule' | 'convention';
+  timeBasis: TimeBasis;
   firstListedAt: string | null;
   firstListedSource: string | null;
-  /** Other dates the pinned copies listed for the same ref (a rescheduled release). Always [] for FOMC. */
+  /** Other dates the pinned schedule copies listed for the same ref (a moved release). Always [] for FOMC. */
   priorDates: string[];
   /** FOMC only: the meeting carries a Summary of Economic Projections. Null for BLS. */
   sep: boolean | null;
 }
-export interface CancelledItem { kind: 'CPI' | 'NFP' | 'FOMC'; ref: string; lastListedDate: string; firstListedAt: string | null }
-export interface UnscheduledItem { kind: 'FOMC'; date: string; tag: 'unscheduled' | 'notation vote'; statementDate: string | null }
+export interface CancelledItem {
+  kind: 'CPI' | 'NFP' | 'FOMC';
+  ref: string;
+  lastListedDate: string;
+  firstListedAt: string | null;
+  reason: 'cancelled' | 'withdrawn' | 'not_released';
+}
+export interface UnscheduledItem {
+  kind: 'FOMC';
+  date: string;
+  tag: 'unscheduled' | 'notation vote';
+  statementDate: string | null;
+  releaseDate: string | null;
+  title: string | null;
+  time: string | null;
+  releaseAt: string | null;
+  releaseAtMs: number | null;
+}
+export interface NonDecisionItem { kind: 'FOMC'; date: string; label: string; firstListedAt: string | null }
 export interface SourceRecord { id: string; type: SourceType; series: Series | null; url: string; capturedAt: string; sha256: string; bytes: number }
 export interface MacroCalendar {
-  schema: number; timezone: string; from: string; sources: SourceRecord[];
-  events: MacroEvent[]; cancelled: CancelledItem[]; unscheduled: UnscheduledItem[];
+  schema: number;
+  timezone: string;
+  from: string;
+  sources: SourceRecord[];
+  events: MacroEvent[];
+  unscheduled: UnscheduledItem[];
+  cancelled: CancelledItem[];
+  nonDecision: NonDecisionItem[];
 }
-
-const makeSources = (prefix: string, type: SourceType, series: Series | null, pageUrl: string, tsList: readonly string[]): SourceDef[] =>
-  tsList.map((ts) => ({ id: `${prefix}-${ts}`, type, series, url: `https://web.archive.org/web/${ts}id_/${pageUrl}` }));
-
-export const SOURCES: readonly SourceDef[] = [
-  ...makeSources('bls-cpi-schedule', 'bls_schedule', 'CPI', 'https://www.bls.gov/schedule/news_release/cpi.htm', [
-    '20191216023559', '20201223200317', '20220108094312', '20230104040906', '20240104231820', '20241231173152',
-    '20251020220641', '20251113143722', '20251206065300', '20260207070202', '20260305210123', '20260731041423',
-    '20261124115522',
-  ]),
-  ...makeSources('bls-nfp-schedule', 'bls_schedule', 'NFP', 'https://www.bls.gov/schedule/news_release/empsit.htm', [
-    '20191216030043', '20201210210550', '20211202191023', '20230101123540', '20240104231820', '20241231173155',
-    '20251118191021', '20251123023725', '20260104120716', '20260130204053', '20260207205057', '20260306155637',
-    '20260731041428', '20261115120556',
-  ]),
-  ...makeSources('bls-cpi-archive', 'bls_archive', 'CPI', 'https://www.bls.gov/bls/news-release/cpi.htm', ['20261103104645']),
-  ...makeSources('bls-nfp-archive', 'bls_archive', 'NFP', 'https://www.bls.gov/bls/news-release/empsit.htm', ['20261114175948']),
-  ...makeSources('fomc-calendar', 'fomc_calendar', null, 'https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm', [
-    '20191215231307', '20201214202453', '20211215181537', '20221215000229',
-    '20231214224617', '20241215165539', '20251212042603', '20261129003402',
-  ]),
-];
 
 const MONTHS: Record<string, number> = {
   January: 1, February: 2, March: 3, April: 4, May: 5, June: 6,
@@ -98,11 +143,17 @@ const REF_MONTH_RE = new RegExp(`^(${MONTH_ALT}) (\\d{4})$`);
 const ARCHIVE_TEXT_RE = new RegExp(`^(${MONTH_ALT}) (\\d{4})(?: |$)`);
 const SCHED_DATE_RE = /^([A-Za-z]{3})[a-z]*\.? (\d{1,2}), (\d{4})$/;
 const SCHED_TIME_RE = /^(\d{1,2}):(\d{2}) (AM|PM)$/;
-const FOMC_SECTION_RE = /<a id="\d+">(\d{4}) FOMC Meetings<\/a>/g;
-const FOMC_MEETING_RE = /fomc-meeting__month[^>]*>\s*<strong>(.*?)<\/strong>/g;
+const FOMC_SECTION_RE = /<a\b[^>]*>\s*(\d{4}) FOMC Meetings\s*<\/a>/g;
+const FOMC_HEADING_TEXT_RE = /\b\d{4} FOMC Meetings\b/g;
+const FOMC_MEETING_RE = /fomc-meeting__month[^>]*>\s*<strong>([\s\S]*?)<\/strong>/g;
 const FOMC_DATE_DIV_RE = /fomc-meeting__date[^>]*>([\s\S]*?)<\/div>/;
+const FOMC_DATE_DIV_COUNT_RE = /fomc-meeting__date/g;
+const FOMC_MINUTES_DIV_RE = /fomc-meeting__minutes[^>]*>([\s\S]*?)<\/div>/;
 const FOMC_DATE_TEXT_RE = /^(\d{1,2})(?:-(\d{1,2}))?(\*)?(?: \((unscheduled|notation vote|cancelled)\))?$/;
-const FOMC_STATEMENT_RE = /pressreleases\/monetary(\d{4})(\d{2})(\d{2})a\.htm/;
+const FOMC_RELEASE_LINK_RE = /pressreleases\/monetary(\d{4})(\d{2})(\d{2})a\.htm/;
+const FOMC_STATEMENT_LINK_RE = /Statement:[\s\S]*?pressreleases\/monetary(\d{4})(\d{2})(\d{2})a\.htm/;
+const RELEASE_TIME_RE = /<p class="releaseTime">\s*For release at (\d{1,2}):(\d{2}) (a\.m\.|p\.m\.) (EST|EDT)\b/;
+const RELEASE_TITLE_RE = /<h3 class="title">([\s\S]*?)<\/h3>/;
 const NY_FMT = new Intl.DateTimeFormat('en-US', {
   timeZone: TIMEZONE, hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit',
 });
@@ -110,22 +161,29 @@ const NY_FMT = new Intl.DateTimeFormat('en-US', {
 const pad2 = (n: number): string => String(n).padStart(2, '0');
 const cmpStr = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
 const errMsg = (err: unknown): string => (err instanceof Error ? err.message : String(err));
+const stripComments = (html: string): string => html.replace(/<!--[\s\S]*?-->/g, '');
 const cleanHtml = (s: string): string =>
-  s.replace(/<[^>]*>/g, '').replace(/&nbsp;/gi, ' ').replace(/&amp;/gi, '&').replace(/\s+/g, ' ').trim();
+  s.replace(/<[^>]*>/g, ' ').replace(/&nbsp;/gi, ' ').replace(/&amp;/gi, '&').replace(/\s+/g, ' ').trim();
 const isValidYmd = (y: number, m: number, d: number): boolean => {
   if (m < 1 || m > 12 || d < 1 || d > 31) return false;
   const dt = new Date(Date.UTC(y, m - 1, d));
   return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
 };
+const to24h = (h12: number, half: 'AM' | 'PM'): number => (half === 'AM' ? (h12 === 12 ? 0 : h12) : h12 === 12 ? 12 : h12 + 12);
+const nyWallAsUtcMs = (ms: number): number => {
+  const vals: Record<string, number> = {};
+  for (const part of NY_FMT.formatToParts(new Date(ms))) if (part.type !== 'literal') vals[part.type] = Number(part.value);
+  return Date.UTC(vals.year, vals.month - 1, vals.day, vals.hour, vals.minute);
+};
 
-/** Parse the 14-digit UTC capture timestamp following `/web/` in a Wayback URL. */
+/** The 14 digit UTC capture time after `/web/` in an archive address, as epoch ms. */
 export function capturedAtMs(url: string): number {
   const m = /\/web\/(\d{4})(\d{2})(\d{2})(\d{2})(\d{2})(\d{2})/.exec(url);
   if (!m) throw new Error('no capture time in ' + url);
   return Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3]), Number(m[4]), Number(m[5]), Number(m[6]));
 }
 
-/** Gunzip if needed, compute SHA-256 over decoded bytes, and decode UTF-8 without a leading BOM. */
+/** Gunzips when needed. The digest and the length are of the decoded bytes, the text has no leading BOM. */
 export function decodeBody(raw: Uint8Array): { text: string; sha256: string; bytes: number } {
   const decoded = raw.length >= 2 && raw[0] === 0x1f && raw[1] === 0x8b ? gunzipSync(raw) : raw;
   const sha256 = createHash('sha256').update(decoded).digest('hex');
@@ -133,7 +191,7 @@ export function decodeBody(raw: Uint8Array): { text: string; sha256: string; byt
   return { text, sha256, bytes: decoded.byteLength };
 }
 
-/** Convert New York wall-clock date (`YYYY-MM-DD`) and time (`HH:MM`) to UTC epoch ms via two-pass correction. */
+/** New York wall clock (`YYYY-MM-DD`, `HH:MM`) to UTC epoch ms. */
 export function nyToUtcMs(date: string, time: string): number {
   const dm = /^(\d{4})-(\d{2})-(\d{2})$/.exec(date);
   const tm = /^(\d{2}):(\d{2})$/.exec(time);
@@ -142,24 +200,25 @@ export function nyToUtcMs(date: string, time: string): number {
   if (!isValidYmd(y, m, d) || hh > 23 || mm > 59) throw new Error(`malformed NY timestamp: ${date} ${time}`);
   const targetUtc = Date.UTC(y, m - 1, d, hh, mm);
   let guess = targetUtc;
-  for (let pass = 0; pass < 2; pass++) {
-    const vals: Record<string, number> = {};
-    for (const part of NY_FMT.formatToParts(new Date(guess))) {
-      if (part.type !== 'literal') vals[part.type] = Number(part.value);
-    }
-    guess += targetUtc - Date.UTC(vals.year, vals.month - 1, vals.day, vals.hour, vals.minute);
-  }
+  for (let pass = 0; pass < 2; pass++) guess += targetUtc - nyWallAsUtcMs(guess);
   return guess;
 }
 
-/** Extract scheduled release rows from a BLS release schedule HTML page. */
+/** The New York zone label in force at a UTC instant. */
+export function nyZone(ms: number): 'EST' | 'EDT' {
+  const minute = Math.floor(ms / 60_000) * 60_000;
+  return nyWallAsUtcMs(minute) - minute === -4 * 3_600_000 ? 'EDT' : 'EST';
+}
+
+/** The rows of a BLS release schedule page. A reference month listed twice with another date or time throws. */
 export function parseBlsSchedule(html: string): ScheduleRow[] {
-  const stripped = html.replace(/<!--[\s\S]*?-->/g, '');
+  const stripped = stripComments(html);
   const rows: ScheduleRow[] = [];
+  const byRef = new Map<string, ScheduleRow>();
   const rowRe = /<tr\b[^>]*>([\s\S]*?)<\/tr>/gi;
   for (let rm: RegExpExecArray | null; (rm = rowRe.exec(stripped)) !== null; ) {
     const cells: string[] = [];
-    const cellRe = /<td\b[^>]*>([\s\S]*?)<\/td>/gi;
+    const cellRe = /<t[dh]\b[^>]*>([\s\S]*?)<\/t[dh]>/gi;
     for (let cm: RegExpExecArray | null; (cm = cellRe.exec(rm[1])) !== null; ) cells.push(cleanHtml(cm[1]));
     if (cells.length !== 3) continue;
     const refMatch = REF_MONTH_RE.exec(cells[0]);
@@ -171,35 +230,52 @@ export function parseBlsSchedule(html: string): ScheduleRow[] {
     if (!dm || !tm || !rMonth || !isValidYmd(rYear, rMonth, rDay) || h12 < 1 || h12 > 12 || min > 59) {
       throw new Error('bad schedule row: ' + cells.join(' | '));
     }
-    const h24 = tm[3] === 'AM' ? (h12 === 12 ? 0 : h12) : h12 === 12 ? 12 : h12 + 12;
-    rows.push({ ref: `${refMatch[2]}-${pad2(MONTHS[refMatch[1]])}`, date: `${rYear}-${pad2(rMonth)}-${pad2(rDay)}`, time: `${pad2(h24)}:${pad2(min)}` });
+    const row: ScheduleRow = {
+      ref: `${refMatch[2]}-${pad2(MONTHS[refMatch[1]])}`,
+      date: `${rYear}-${pad2(rMonth)}-${pad2(rDay)}`,
+      time: `${pad2(to24h(h12, tm[3] as 'AM' | 'PM'))}:${pad2(min)}`,
+    };
+    const prev = byRef.get(row.ref);
+    if (prev) {
+      if (prev.date !== row.date || prev.time !== row.time) throw new Error('two entries for ' + row.ref);
+      continue;
+    }
+    byRef.set(row.ref, row);
+    rows.push(row);
   }
   return rows;
 }
 
-/** Extract published release links for `slug` from a BLS archive listing HTML page. */
+/** The releases a BLS archive list links to. Every link of `slug` must be read or the page is refused. */
 export function parseBlsArchive(html: string, slug: 'cpi' | 'empsit'): ArchiveRow[] {
-  const stripped = html.replace(/<!--[\s\S]*?-->/g, '');
-  const linkRe = new RegExp(`archives/${slug}_(\\d{2})(\\d{2})(\\d{4})\\.htm"[^>]*>([^<]*)</a>`, 'g');
+  const stripped = stripComments(html);
+  const linkRe = new RegExp(`archives/${slug}_(\\d{2})(\\d{2})(\\d{4})\\.htm"[^>]*>([\\s\\S]*?)</a>`, 'g');
+  const hrefCount = (stripped.match(new RegExp(`archives/${slug}_\\d{8}\\.htm"`, 'g')) ?? []).length;
   const rows: ArchiveRow[] = [];
+  let matched = 0;
   for (let m: RegExpExecArray | null; (m = linkRe.exec(stripped)) !== null; ) {
+    matched += 1;
     const date = `${m[3]}-${m[1]}-${m[2]}`;
-    const text = m[4].replace(/\s+/g, ' ').trim();
+    if (!isValidYmd(Number(m[3]), Number(m[1]), Number(m[2]))) throw new Error('bad archive link: ' + date);
+    const text = cleanHtml(m[4]);
     const tm = ARCHIVE_TEXT_RE.exec(text);
     if (tm) rows.push({ ref: `${tm[2]}-${pad2(MONTHS[tm[1]])}`, date });
     else if (date >= FROM_DATE) throw new Error('bad archive link: ' + date + ' ' + text);
   }
+  if (matched !== hrefCount) throw new Error(`archive links: ${hrefCount} found, ${matched} read`);
   return rows;
 }
 
-/** Extract meeting rows across all year sections of a Federal Reserve FOMC calendar HTML page. */
+/** The meeting rows of every year section of the Fed's FOMC calendar page. */
 export function parseFomcCalendar(html: string): FomcRow[] {
-  const stripped = html.replace(/<!--[\s\S]*?-->/g, '');
+  const stripped = stripComments(html);
   const sections: Array<{ year: number; start: number; bodyStart: number }> = [];
   FOMC_SECTION_RE.lastIndex = 0;
   for (let sm: RegExpExecArray | null; (sm = FOMC_SECTION_RE.exec(stripped)) !== null; ) {
     sections.push({ year: Number(sm[1]), start: sm.index, bodyStart: sm.index + sm[0].length });
   }
+  const headings = (stripped.match(FOMC_HEADING_TEXT_RE) ?? []).length;
+  if (headings !== sections.length) throw new Error(`fomc headings: ${headings} found, ${sections.length} read`);
   const rows: FomcRow[] = [];
   for (let i = 0; i < sections.length; i++) {
     const sec = sections[i];
@@ -209,6 +285,8 @@ export function parseFomcCalendar(html: string): FomcRow[] {
     for (let mm: RegExpExecArray | null; (mm = FOMC_MEETING_RE.exec(body)) !== null; ) {
       meetings.push({ month: cleanHtml(mm[1]), start: mm.index, bodyStart: mm.index + mm[0].length });
     }
+    const dateDivs = (body.match(FOMC_DATE_DIV_COUNT_RE) ?? []).length;
+    if (dateDivs !== meetings.length) throw new Error(`fomc meetings of ${sec.year}: ${dateDivs} found, ${meetings.length} read`);
     for (let j = 0; j < meetings.length; j++) {
       const mt = meetings[j];
       const block = body.slice(mt.bodyStart, j + 1 < meetings.length ? meetings[j + 1].start : body.length);
@@ -223,44 +301,62 @@ export function parseFomcCalendar(html: string): FomcRow[] {
       const lastDay = d2 ?? d1;
       const lastMonth = mParts.length === 2 && d2 !== null && d2 < d1 ? mParts[1] : mParts[0];
       if (!isValidYmd(sec.year, lastMonth, lastDay)) throw new Error('bad fomc date: ' + sec.year + ' ' + mt.month + ' ' + dateText);
-      const st = FOMC_STATEMENT_RE.exec(block);
+      const tag = (pm[4] as FomcTag | undefined) ?? 'scheduled';
+      const st = FOMC_STATEMENT_LINK_RE.exec(block);
+      const rel = FOMC_RELEASE_LINK_RE.exec(block);
+      const statementDate = st ? `${st[1]}-${st[2]}-${st[3]}` : null;
+      const minutes = FOMC_MINUTES_DIV_RE.exec(block);
+      const note = minutes ? cleanHtml(minutes[1]) : '';
+      const date = `${sec.year}-${pad2(lastMonth)}-${pad2(lastDay)}`;
+      // A planned meeting with no statement yet may carry a note. Only the known one is accepted. Years before
+      // FROM_DATE use an older layout and are not read into the calendar, so they are not checked.
+      if (date >= FROM_DATE && tag === 'scheduled' && statementDate === null && note !== '' && note !== STRATEGY_MEETING_LABEL) {
+        throw new Error('unknown fomc note: ' + sec.year + ' ' + mt.month + ' ' + dateText + ': ' + note);
+      }
       rows.push({
         year: sec.year,
-        date: `${sec.year}-${pad2(lastMonth)}-${pad2(lastDay)}`,
-        tag: (pm[4] as FomcTag | undefined) ?? 'scheduled',
+        date,
+        tag,
         sep: pm[3] === '*',
-        statementDate: st ? `${st[1]}-${st[2]}-${st[3]}` : null,
+        statementDate,
+        releaseDate: rel ? `${rel[1]}-${rel[2]}-${rel[3]}` : null,
+        strategy: tag === 'scheduled' && statementDate === null && note === STRATEGY_MEETING_LABEL,
       });
     }
   }
   return rows;
 }
 
+/** The stated release time and the title of a Fed press release page. */
+export function parseFedRelease(html: string): FedRelease {
+  const stripped = stripComments(html);
+  const tm = RELEASE_TIME_RE.exec(stripped);
+  const title = RELEASE_TITLE_RE.exec(stripped);
+  if (!tm || !title) throw new Error('no release time or title');
+  const [h12, min] = [Number(tm[1]), Number(tm[2])];
+  if (h12 < 1 || h12 > 12 || min > 59) throw new Error('bad release time');
+  return { time: `${pad2(to24h(h12, tm[3] === 'a.m.' ? 'AM' : 'PM'))}:${pad2(min)}`, zone: tm[4] as 'EST' | 'EDT', title: cleanHtml(title[1]) };
+}
+
 const isoOf = (src: LoadedSource | null): string | null => (src ? new Date(src.capturedAtMs).toISOString() : null);
+type EventDraft = Omit<MacroEvent, 'releaseAt' | 'releaseAtMs'>;
 
 const buildBlsSeries = (
   series: Series,
   schedCaps: Array<{ src: LoadedSource; rows: ScheduleRow[] }>,
   archCaps: Array<{ src: LoadedSource; rows: ArchiveRow[] }>,
   errors: string[],
-  events: MacroEvent[],
+  events: EventDraft[],
   cancelled: CancelledItem[]
 ): void => {
   if (schedCaps.length > 0 && archCaps.length === 0) errors.push(`${series}: no archive source`);
-  for (const cap of schedCaps) {
-    const seen = new Map<string, string>();
-    for (const r of cap.rows) {
-      const prev = seen.get(r.ref);
-      if (prev !== undefined && prev !== r.date) errors.push(`${cap.src.id}: two dates for ${r.ref}`);
-      else if (prev === undefined) seen.set(r.ref, r.date);
-    }
-  }
   const archiveByRef = new Map<string, ArchiveRow>();
-  let archiveUtcDate: string | null = null;
+  let archiveCapturedAtMs: number | null = null;
   for (const arch of archCaps) {
-    archiveUtcDate = new Date(arch.src.capturedAtMs).toISOString().slice(0, 10);
+    archiveCapturedAtMs = arch.src.capturedAtMs;
     for (const r of arch.rows) {
-      if (archiveByRef.has(r.ref)) errors.push(`${arch.src.id}: duplicate ref ${r.ref}`);
+      const prev = archiveByRef.get(r.ref);
+      if (prev && prev.date !== r.date) errors.push(`${arch.src.id}: two dates for ${r.ref}`);
       else archiveByRef.set(r.ref, r);
     }
   }
@@ -269,15 +365,10 @@ const buildBlsSeries = (
 
   for (const ref of allRefs) {
     const earliestWith = (d: string): LoadedSource | null => schedCaps.find((c) => c.rows.some((r) => r.ref === ref && r.date === d))?.src ?? null;
-    const priorFor = (d: string): string[] => {
-      const set = new Set<string>();
-      for (const cap of schedCaps) for (const r of cap.rows) if (r.ref === ref && r.date !== d) set.add(r.date);
-      return Array.from(set).sort(cmpStr);
-    };
     const archRow = archiveByRef.get(ref);
     let date: string;
     let time = BLS_DEFAULT_TIME;
-    let timeBasis: 'bls_schedule' | 'convention' = 'convention';
+    let timeBasis: TimeBasis = 'convention';
     let status: 'released' | 'scheduled';
     if (archRow) {
       date = archRow.date;
@@ -290,63 +381,112 @@ const buildBlsSeries = (
       let latestRow: ScheduleRow | null = null;
       for (let i = schedCaps.length - 1; i >= 0 && !latestRow; i--) latestRow = schedCaps[i].rows.find((r) => r.ref === ref) ?? null;
       if (!latestRow) continue;
-      if (archiveUtcDate !== null && latestRow.date <= archiveUtcDate) {
-        cancelled.push({ kind: series, ref, lastListedDate: latestRow.date, firstListedAt: isoOf(earliestWith(latestRow.date)) });
+      // Missing from the archive list well after it was due: not released. Shortly before or after: still open.
+      if (archiveCapturedAtMs !== null && nyToUtcMs(latestRow.date, latestRow.time) + NOT_RELEASED_AFTER_MS <= archiveCapturedAtMs) {
+        cancelled.push({ kind: series, ref, lastListedDate: latestRow.date, firstListedAt: isoOf(earliestWith(latestRow.date)), reason: 'not_released' });
         continue;
       }
       date = latestRow.date; time = latestRow.time; timeBasis = 'bls_schedule'; status = 'scheduled';
     }
     const earliest = earliestWith(date);
+    const prior = new Set<string>();
+    for (const cap of schedCaps) for (const r of cap.rows) if (r.ref === ref && r.date !== date) prior.add(r.date);
     events.push({
-      kind: series, ref, date, time, releaseAt: '', releaseAtMs: 0, status, timeBasis,
-      firstListedAt: isoOf(earliest), firstListedSource: earliest?.id ?? null, priorDates: priorFor(date), sep: null,
+      kind: series, ref, date, time, status, timeBasis,
+      firstListedAt: isoOf(earliest), firstListedSource: earliest?.id ?? null, priorDates: Array.from(prior).sort(cmpStr), sep: null,
     });
   }
 };
 
 const buildFomcSeries = (
   fomcCaps: Array<{ src: LoadedSource; byYear: Map<number, FomcRow[]> }>,
+  releases: Map<string, { src: LoadedSource; page: FedRelease }>,
   errors: string[],
-  events: MacroEvent[],
+  events: EventDraft[],
   cancelled: CancelledItem[],
-  unscheduled: UnscheduledItem[]
+  unscheduled: UnscheduledItem[],
+  nonDecision: NonDecisionItem[]
 ): void => {
+  const usedReleases = new Set<string>();
+  /** The pinned press release page of `date`, checked against the zone in force that day. */
+  const releaseOf = (date: string): { time: string; title: string; ms: number } | null => {
+    const rel = releases.get(date);
+    if (!rel) return null;
+    usedReleases.add(date);
+    const ms = nyToUtcMs(date, rel.page.time);
+    if (nyZone(ms) !== rel.page.zone) errors.push(`${rel.src.id}: the page says ${rel.page.zone}, the date is in ${nyZone(ms)}`);
+    return { time: rel.page.time, title: rel.page.title, ms };
+  };
   const years = new Set<number>();
   for (const cap of fomcCaps) for (const y of cap.byYear.keys()) years.add(y);
   for (const year of years) {
-    let recordCap: { src: LoadedSource; rows: FomcRow[] } | null = null;
-    for (let i = fomcCaps.length - 1; i >= 0; i--) {
-      const yRows = fomcCaps[i].byYear.get(year);
-      if (yRows) { recordCap = { src: fomcCaps[i].src, rows: yRows }; break; }
-    }
-    if (!recordCap) continue;
-    for (const r of recordCap.rows) {
-      const earliestSrc =
-        fomcCaps.find((c) => c.byYear.get(year)?.some((x) => x.date === r.date && (x.tag === 'scheduled' || x.tag === 'cancelled')))?.src ?? null;
-      if (r.tag === 'scheduled') {
-        if (r.statementDate !== null && r.statementDate !== r.date) {
-          errors.push(`${recordCap.src.id}: statement ${r.statementDate} does not match meeting ${r.date}`);
+    const withYear = fomcCaps.filter((c) => c.byYear.has(year));
+    const record = withYear[withYear.length - 1];
+    const rows = record.byYear.get(year)!;
+    const seen = new Set<string>();
+    for (const r of rows) {
+      if (seen.has(r.date)) { errors.push(`${record.src.id}: two rows for ${r.date}`); continue; }
+      seen.add(r.date);
+      if (r.date < FROM_DATE) continue;
+      const earliestAs = (tags: readonly FomcTag[]): LoadedSource | null =>
+        withYear.find((c) => c.byYear.get(year)!.some((x) => x.date === r.date && tags.includes(x.tag) && !x.strategy))?.src ?? null;
+      if (r.tag === 'cancelled') {
+        cancelled.push({ kind: 'FOMC', ref: r.date, lastListedDate: r.date, firstListedAt: isoOf(earliestAs(['scheduled', 'cancelled'])), reason: 'cancelled' });
+      } else if (r.tag === 'unscheduled' || r.tag === 'notation vote') {
+        const rel = r.releaseDate !== null ? releaseOf(r.releaseDate) : null;
+        if (r.releaseDate !== null && rel === null) errors.push(`${record.src.id}: no release page pinned for ${r.releaseDate}`);
+        if (r.statementDate !== null && rel !== null && rel.title !== FOMC_STATEMENT_TITLE) {
+          errors.push(`${record.src.id}: the release page of ${r.statementDate} is not an FOMC statement`);
         }
-        events.push({
-          kind: 'FOMC', ref: r.date, date: r.date, time: FOMC_TIME, releaseAt: '', releaseAtMs: 0,
-          status: r.statementDate ? 'released' : 'scheduled', timeBasis: 'convention',
-          firstListedAt: isoOf(earliestSrc), firstListedSource: earliestSrc?.id ?? null, priorDates: [], sep: r.sep,
+        unscheduled.push({
+          kind: 'FOMC', date: r.date, tag: r.tag, statementDate: r.statementDate, releaseDate: r.releaseDate,
+          title: rel?.title ?? null, time: rel?.time ?? null,
+          releaseAt: rel ? new Date(rel.ms).toISOString() : null, releaseAtMs: rel?.ms ?? null,
         });
-      } else if (r.tag === 'cancelled') {
-        cancelled.push({ kind: 'FOMC', ref: r.date, lastListedDate: r.date, firstListedAt: isoOf(earliestSrc) });
+      } else if (r.strategy) {
+        nonDecision.push({ kind: 'FOMC', date: r.date, label: STRATEGY_MEETING_LABEL, firstListedAt: isoOf(record.src) });
       } else {
-        unscheduled.push({ kind: 'FOMC', date: r.date, tag: r.tag, statementDate: r.statementDate });
+        // A statement link in any copy confirms the release, so a newer copy that lost the link does not undo it.
+        const statementDates = new Set<string>();
+        for (const c of withYear) {
+          for (const x of c.byYear.get(year)!) if (x.date === r.date && x.tag === 'scheduled' && x.statementDate !== null) statementDates.add(x.statementDate);
+        }
+        for (const s of statementDates) if (s !== r.date) errors.push(`${record.src.id}: statement ${s} does not match meeting ${r.date}`);
+        const released = statementDates.has(r.date);
+        let time = FOMC_TIME;
+        let timeBasis: TimeBasis = 'convention';
+        if (released) {
+          const rel = releaseOf(r.date);
+          if (rel === null) errors.push(`${record.src.id}: no release page pinned for ${r.date}`);
+          else if (rel.title !== FOMC_STATEMENT_TITLE) errors.push(`${record.src.id}: the release page of ${r.date} is not an FOMC statement`);
+          else { time = rel.time; timeBasis = 'fed_release_page'; }
+        }
+        const earliest = earliestAs(['scheduled']);
+        events.push({
+          kind: 'FOMC', ref: r.date, date: r.date, time, status: released ? 'released' : 'scheduled', timeBasis,
+          firstListedAt: isoOf(earliest), firstListedSource: earliest?.id ?? null, priorDates: [], sep: r.sep,
+        });
       }
     }
+    // A planned date of an older copy that the copy of record no longer lists at all.
+    const withdrawn = new Map<string, LoadedSource>();
+    for (const c of withYear) {
+      for (const x of c.byYear.get(year)!) {
+        if (x.tag === 'scheduled' && x.date >= FROM_DATE && !seen.has(x.date) && !withdrawn.has(x.date)) withdrawn.set(x.date, c.src);
+      }
+    }
+    for (const [date, src] of withdrawn) cancelled.push({ kind: 'FOMC', ref: date, lastListedDate: date, firstListedAt: isoOf(src), reason: 'withdrawn' });
   }
+  for (const [date, rel] of releases) if (!usedReleases.has(date)) errors.push(`${rel.src.id}: no calendar row links to it`);
 };
 
-/** Parse all loaded sources and reconcile scheduled, released, cancelled and unscheduled entries. */
+/** Reads every loaded source and reconciles what was planned with what was released. Never throws for a data problem. */
 export function buildCalendar(sources: LoadedSource[]): { calendar: MacroCalendar; errors: string[] } {
   const errors: string[] = [];
   const blsSched: Record<Series, Array<{ src: LoadedSource; rows: ScheduleRow[] }>> = { CPI: [], NFP: [] };
   const blsArch: Record<Series, Array<{ src: LoadedSource; rows: ArchiveRow[] }>> = { CPI: [], NFP: [] };
   const fomcCaps: Array<{ src: LoadedSource; byYear: Map<number, FomcRow[]> }> = [];
+  const releases = new Map<string, { src: LoadedSource; page: FedRelease }>();
 
   for (const s of sources) {
     try {
@@ -364,29 +504,42 @@ export function buildCalendar(sources: LoadedSource[]): { calendar: MacroCalenda
           for (const r of rows) { const list = byYear.get(r.year) ?? []; list.push(r); byYear.set(r.year, list); }
           fomcCaps.push({ src: s, byYear });
         }
+      } else if (s.type === 'fomc_release') {
+        if (s.date === null) errors.push(`${s.id}: no date`);
+        else if (releases.has(s.date)) errors.push(`${s.id}: a second release page for ${s.date}`);
+        else releases.set(s.date, { src: s, page: parseFedRelease(s.text) });
       }
     } catch (err) { errors.push(`${s.id}: ${errMsg(err)}`); }
   }
 
-  const rawEvents: MacroEvent[] = [];
+  const drafts: EventDraft[] = [];
   const rawCancelled: CancelledItem[] = [];
   const rawUnscheduled: UnscheduledItem[] = [];
+  const nonDecision: NonDecisionItem[] = [];
   for (const series of ['CPI', 'NFP'] as const) {
     blsSched[series].sort((a, b) => a.src.capturedAtMs - b.src.capturedAtMs);
     blsArch[series].sort((a, b) => a.src.capturedAtMs - b.src.capturedAtMs);
-    buildBlsSeries(series, blsSched[series], blsArch[series], errors, rawEvents, rawCancelled);
+    buildBlsSeries(series, blsSched[series], blsArch[series], errors, drafts, rawCancelled);
   }
   fomcCaps.sort((a, b) => a.src.capturedAtMs - b.src.capturedAtMs);
-  buildFomcSeries(fomcCaps, errors, rawEvents, rawCancelled, rawUnscheduled);
+  buildFomcSeries(fomcCaps, releases, errors, drafts, rawCancelled, rawUnscheduled, nonDecision);
 
-  const events = rawEvents
+  const events = drafts
     .filter((e) => e.date >= FROM_DATE)
-    .map((e) => { const ms = nyToUtcMs(e.date, e.time); return { ...e, releaseAtMs: ms, releaseAt: new Date(ms).toISOString() }; })
+    .map((e): MacroEvent => {
+      const ms = nyToUtcMs(e.date, e.time);
+      return {
+        kind: e.kind, ref: e.ref, date: e.date, time: e.time, releaseAt: new Date(ms).toISOString(), releaseAtMs: ms,
+        status: e.status, timeBasis: e.timeBasis, firstListedAt: e.firstListedAt, firstListedSource: e.firstListedSource,
+        priorDates: e.priorDates, sep: e.sep,
+      };
+    })
     .sort((a, b) => a.releaseAtMs - b.releaseAtMs || cmpStr(a.kind, b.kind));
   const cancelled = rawCancelled
     .filter((c) => c.lastListedDate >= FROM_DATE)
     .sort((a, b) => cmpStr(a.lastListedDate, b.lastListedDate) || cmpStr(a.kind, b.kind));
-  const unscheduled = rawUnscheduled.filter((u) => u.date >= FROM_DATE).sort((a, b) => cmpStr(a.date, b.date));
+  const unscheduled = rawUnscheduled.sort((a, b) => cmpStr(a.date, b.date));
+  nonDecision.sort((a, b) => cmpStr(a.date, b.date));
 
   return {
     calendar: {
@@ -395,16 +548,16 @@ export function buildCalendar(sources: LoadedSource[]): { calendar: MacroCalenda
         id: s.id, type: s.type, series: s.series, url: s.url,
         capturedAt: new Date(s.capturedAtMs).toISOString(), sha256: s.sha256, bytes: s.bytes,
       })),
-      events, cancelled, unscheduled,
+      events, unscheduled, cancelled, nonDecision,
     },
     errors,
   };
 }
 
-/** Format a MacroCalendar deterministically as pretty-printed JSON with a trailing newline. */
+/** The calendar as JSON text. It holds no build time, so the same sources always give the same bytes. */
 export const serialize = (calendar: MacroCalendar): string => JSON.stringify(calendar, null, 2) + '\n';
 
-/** Produce a compact per-year event count summary and cancelled/unscheduled totals. */
+/** One line of counts per year, then the sizes of the other lists. */
 export function summarize(calendar: MacroCalendar): string {
   const byYear = new Map<string, { CPI: number; NFP: number; FOMC: number }>();
   for (const ev of calendar.events) {
@@ -417,10 +570,10 @@ export function summarize(calendar: MacroCalendar): string {
     const c = byYear.get(y)!;
     return `${y} CPI ${c.CPI} NFP ${c.NFP} FOMC ${c.FOMC}`;
   });
-  return [...lines, `cancelled ${calendar.cancelled.length} unscheduled ${calendar.unscheduled.length}`].join('\n');
+  return [...lines, `cancelled ${calendar.cancelled.length} unscheduled ${calendar.unscheduled.length} nonDecision ${calendar.nonDecision.length}`].join('\n');
 }
 
-/** Parse CLI arguments, throwing an Error prefixed with `usage:` on invalid input. */
+/** Throws an Error whose message starts with `usage:` on a bad command line. */
 export function parseArgs(argv: string[]): { cache: string; out: string; offline: boolean; check: boolean } {
   let cache: string | undefined;
   let out: string | undefined;
@@ -443,41 +596,51 @@ export function parseArgs(argv: string[]): { cache: string; out: string; offline
   return { cache, out: out ?? 'scripts/research/macro-calendar.json', offline, check };
 }
 
-/** Load every source from the local cache or fetch and cache missing entries in order. */
+/**
+ * Loads every source from the cache folder, fetching what is missing. A redirect is refused (the address names one
+ * capture second, another copy must never stand in for it), and so is a body whose digest is not the pinned one.
+ */
 export async function loadSources(
   cacheDir: string,
-  opts: { offline: boolean; fetchImpl: typeof fetch; sleep: (ms: number) => Promise<void> }
+  opts: { offline: boolean; fetchImpl: typeof fetch; sleep: (ms: number) => Promise<void>; sources?: readonly SourceDef[] }
 ): Promise<LoadedSource[]> {
   const loaded: LoadedSource[] = [];
-  for (const def of SOURCES) {
+  for (const def of opts.sources ?? SOURCES) {
     const cachePath = join(cacheDir, `${def.id}.bin`);
     let raw: Uint8Array;
+    let fetched = false;
     if (existsSync(cachePath)) raw = readFileSync(cachePath);
     else if (opts.offline) throw new Error('missing in cache: ' + def.id);
     else {
-      const res = await opts.fetchImpl(def.url, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+      const res = await opts.fetchImpl(def.url, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS), redirect: 'error' });
+      await opts.sleep(FETCH_GAP_MS);
       if (res.status !== 200) throw new Error('fetch ' + def.id + ': HTTP ' + res.status);
       raw = new Uint8Array(await res.arrayBuffer());
+      fetched = true;
+    }
+    const body = decodeBody(raw);
+    if (body.sha256 !== def.sha256) throw new Error(`sha256 mismatch for ${def.id}: got ${body.sha256}`);
+    if (fetched) {
       mkdirSync(cacheDir, { recursive: true });
       writeFileSync(`${cachePath}.tmp`, raw);
       renameSync(`${cachePath}.tmp`, cachePath);
-      await opts.sleep(FETCH_GAP_MS);
     }
-    loaded.push({ ...def, capturedAtMs: capturedAtMs(def.url), ...decodeBody(raw) });
+    loaded.push({ ...def, capturedAtMs: capturedAtMs(def.url), text: body.text, bytes: body.bytes });
   }
   return loaded;
 }
 
-/** CLI entry point returning exit codes 0 (ok), 1 (load/build error), 3 (--check mismatch), or 64 (usage). */
+/** Exit codes: 0 ok, 1 a source or build error, 3 `--check` found a difference, 64 bad command line. */
 export async function main(
   argv: string[] = process.argv.slice(2),
   fetchImpl: typeof fetch = fetch,
-  sleep: (ms: number) => Promise<void> = (ms) => new Promise<void>((r) => setTimeout(r, ms))
+  sleep: (ms: number) => Promise<void> = (ms) => new Promise<void>((r) => setTimeout(r, ms)),
+  sourceDefs: readonly SourceDef[] = SOURCES
 ): Promise<number> {
   let args: ReturnType<typeof parseArgs>;
   try { args = parseArgs(argv); } catch (err) { console.error(errMsg(err)); return 64; }
   let sources: LoadedSource[];
-  try { sources = await loadSources(args.cache, { offline: args.offline, fetchImpl, sleep }); }
+  try { sources = await loadSources(args.cache, { offline: args.offline, fetchImpl, sleep, sources: sourceDefs }); }
   catch (err) { console.error('macro-calendar: ' + errMsg(err)); return 1; }
   const { calendar, errors } = buildCalendar(sources);
   if (errors.length > 0) { for (const err of errors) console.error('macro-calendar: ' + err); return 1; }
