@@ -69,10 +69,14 @@ test.describe('Signal Calibration', () => {
     await expect(page.getByTestId('overlapping-toggle')).toHaveText(/Non-overlapping/);
   });
 
-  test('renders the coverage header once the record loads', async ({ page }) => {
+  test('renders the coverage header or the empty state once the record loads', async ({ page }) => {
     test.skip(!page.url().includes('/admin/calibration'), ADMIN_ONLY);
 
-    await expect(page.getByTestId('coverage-header')).toBeVisible({ timeout: 30000 });
+    // A fresh E2E database holds no resolved outcome, so the page shows its empty state
+    // and no coverage header. The two branches are exclusive in CalibrationScreen.
+    const coverage = page.getByTestId('coverage-header');
+    const empty = page.getByText('No resolved outcomes for this style, interval and source.');
+    await expect(coverage.or(empty)).toBeVisible({ timeout: 30000 });
   });
 });
 
