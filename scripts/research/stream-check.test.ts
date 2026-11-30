@@ -30,7 +30,13 @@ let dir: string;
 
 beforeEach(() => {
   dir = fs.mkdtempSync(path.join(os.tmpdir(), 'stream-check-'));
+  writeBeat(H12 + 100 * HOUR_MS);
 });
+
+/** The recorder's heartbeat: how far the files account for. */
+function writeBeat(coveredUntil: number | null): void {
+  fs.writeFileSync(path.join(dir, 'heartbeat.json'), JSON.stringify({ t: H12 + 100 * HOUR_MS, coveredUntil }));
+}
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -411,7 +417,9 @@ describe('buildReport', () => {
     ] satisfies UniverseLine[]);
     r = buildReport(dir, H10, H11, STALE_AFTER_MS);
     expect(r.failedSymbols).toEqual([]);
-    expect(r.ok).toBe(true);
+    // Accepted in the end, but refused for 110 s of the window.
+    expect(r.refused).toEqual([{ symbol: 'ETHUSDT', ms: 110_000 }]);
+    expect(r.ok).toBe(false);
 
     // A bad row makes ok false
     writeDataFile(H10, [...baseFrames, 'not json']);
@@ -611,6 +619,135 @@ describe('buildReport coverage edges', () => {
 
     const report = buildReport(dir, H10, H11, STALE_AFTER_MS);
     expect(report.totals.frames).toBe(middle.length + 1);
+  });
+});
+
+describe('buildReport refuses to vouch for what it cannot see', () => {
+  const run: UniverseLine[] = [
+    { t: H10, event: 'start', carriedFrom: null },
+    { t: H10, event: 'universe', symbols: ['BTCUSDT'], added: ['BTCUSDT'], removed: [], rejected: [] },
+    { t: H10, event: 'subscribed', conn: 0, symbols: ['BTCUSDT'] },
+  ];
+  const wholeHour = () => writeDataFile(H10, regularFrames(H10, H11, 0));
+  const report = () => buildReport(dir, H10, H11, STALE_AFTER_MS);
+
+  it('passes a whole hour with a heartbeat that reaches the window end', () => {
+    appendJsonl('universe.jsonl', run);
+    wholeHour();
+    writeBeat(H11);
+    expect(report()).toMatchObject({ ok: true, problems: [], refused: [], unexplained: [], coveredUntil: H11 });
+  });
+
+  it('reports a window that starts before the first recording', () => {
+    const late = H10 + 30 * 60_000;
+    appendJsonl('universe.jsonl', run.map((line) => ({ ...line, t: late })));
+    writeDataFile(H10, regularFrames(late, H11, 0));
+    expect(report().unexplained).toEqual([{ conn: null, from: H10, to: late + 10_000, ms: late + 10_000 - H10 }]);
+    expect(report().ok).toBe(false);
+  });
+
+  it.each([
+    ['short of the window end', H11 - 1, `coverage recorded only up to ${new Date(H11 - 1).toISOString()}`],
+    ['null', null, 'coverage recorded only up to none'],
+  ])('refuses a heartbeat that is %s', (_name, coveredUntil, problem) => {
+    appendJsonl('universe.jsonl', run);
+    wholeHour();
+    writeBeat(coveredUntil);
+    expect(report()).toMatchObject({ ok: false, problems: [problem] });
+  });
+
+  it('refuses a missing heartbeat and a missing universe record', () => {
+    wholeHour();
+    fs.rmSync(path.join(dir, 'heartbeat.json'));
+    expect(report()).toMatchObject({ ok: false, problems: ['no universe record', 'no readable heartbeat.json'] });
+  });
+
+  it('counts unreadable lines of gaps.jsonl and universe.jsonl as bad rows', () => {
+    appendJsonl('universe.jsonl', run);
+    wholeHour();
+    fs.writeFileSync(path.join(dir, 'gaps.jsonl'), '{"reason":\n{"reason":"stale","from":"x","to":1}\n');
+    fs.appendFileSync(path.join(dir, 'universe.jsonl'), 'torn\n');
+    expect(report()).toMatchObject({ ok: false, totals: { badRows: 3 } });
+  });
+
+  it('lists a symbol that was refused for longer than the silence limit, though it was accepted later', () => {
+    appendJsonl('universe.jsonl', [...run, { t: H10 + 59 * 60_000, event: 'subscribed', conn: 0, symbols: ['BTCUSDT'] }]);
+    wholeHour();
+    appendJsonl('gaps.jsonl', [
+      { t: H10, reason: 'subscribe-failed', conn: 0, symbols: ['BTCUSDT'], from: H10, to: H10 + 5 * 60_000 },
+      { t: H10, reason: 'subscribe-failed', conn: 0, symbols: ['BTCUSDT'], from: H10 + 4 * 60_000, to: H10 + 59 * 60_000 },
+    ] satisfies RecorderGap[]);
+    expect(report()).toMatchObject({ ok: false, refused: [{ symbol: 'BTCUSDT', ms: 59 * 60_000 }], failedSymbols: [] });
+  });
+
+  it('does not count a subscription of an earlier run', () => {
+    const restart = H10 + 30 * 60_000;
+    appendJsonl('universe.jsonl', [
+      ...run,
+      { t: restart, event: 'start', carriedFrom: restart },
+      { t: restart, event: 'universe', symbols: ['BTCUSDT'], added: ['BTCUSDT'], removed: [], rejected: [] },
+    ] satisfies UniverseLine[]);
+    wholeHour();
+    expect(report()).toMatchObject({ ok: false, neverSubscribed: ['BTCUSDT'] });
+  });
+
+  it('does not expect a connection of an earlier run after a restart', () => {
+    const restart = H10 + 30 * 60_000;
+    appendJsonl('universe.jsonl', [
+      ...run,
+      { t: H10, event: 'subscribed', conn: 1, symbols: ['SOLUSDT'] },
+      { t: restart, event: 'start', carriedFrom: restart },
+      { t: restart, event: 'universe', symbols: ['BTCUSDT'], added: ['BTCUSDT'], removed: [], rejected: [] },
+      { t: restart, event: 'subscribed', conn: 0, symbols: ['BTCUSDT'] },
+    ] satisfies UniverseLine[]);
+    writeDataFile(H10, [...regularFrames(H10, H11, 0), ...regularFrames(H10, restart, 1)]);
+    expect(report()).toMatchObject({ ok: true, unexplained: [] });
+  });
+
+  it('does not expect a connection whose symbols have all left the list', () => {
+    const removed = H10 + 30 * 60_000;
+    appendJsonl('universe.jsonl', [
+      ...run,
+      { t: H10, event: 'subscribed', conn: 1, symbols: ['SOLUSDT'] },
+      { t: removed, event: 'universe', symbols: ['BTCUSDT'], added: [], removed: ['SOLUSDT'], rejected: [] },
+    ] satisfies UniverseLine[]);
+    writeDataFile(H10, [...regularFrames(H10, H11, 0), ...regularFrames(H10, removed, 1)]);
+    expect(report()).toMatchObject({ ok: true, unexplained: [] });
+  });
+
+  it('does not let a row for removed symbols explain the silence of a connection', () => {
+    appendJsonl('universe.jsonl', [...run, { t: H10, event: 'subscribed', conn: 1, symbols: ['SOLUSDT'] }]);
+    const half = H10 + 30 * 60_000;
+    writeDataFile(H10, [...regularFrames(H10, H11, 0), ...regularFrames(H10, half, 1)]);
+    appendJsonl('gaps.jsonl', [
+      { t: H11, reason: 'removed-during-gap', conn: 1, symbols: ['XRPUSDT'], from: half - 20_000, to: H11 },
+    ] satisfies RecorderGap[]);
+    expect(report().unexplained.map((silence) => silence.conn)).toEqual([1]);
+  });
+
+  it('refuses a crashed file beside an otherwise complete hour', () => {
+    appendJsonl('universe.jsonl', run);
+    wholeHour();
+    fs.writeFileSync(path.join(dir, `${dayFolder(H10)}/${DATA_STREAM}-${hourStr(H10)}.jsonl.gz.1.1.crashed-9`), 'x');
+    expect(report()).toMatchObject({ ok: false, problems: [], refused: [], unexplained: [] });
+  });
+
+  it('refuses a symbol whose last word was a refusal, however short', () => {
+    appendJsonl('universe.jsonl', run);
+    wholeHour();
+    const at = H10 + 60_000;
+    appendJsonl('gaps.jsonl', [
+      { t: at, reason: 'subscribe-failed', conn: 0, symbols: ['BTCUSDT'], from: at, to: at },
+    ] satisfies RecorderGap[]);
+    expect(report()).toMatchObject({ ok: false, failedSymbols: ['BTCUSDT'], refused: [], unexplained: [] });
+  });
+
+  it('refuses a window without a single frame, even when a gap covers all of it', () => {
+    appendJsonl('universe.jsonl', run);
+    appendJsonl('gaps.jsonl', [
+      { t: H11, reason: 'process-start', conn: null, symbols: null, from: H10, to: H11 },
+    ] satisfies RecorderGap[]);
+    expect(report()).toMatchObject({ ok: false, totals: { frames: 0 }, unexplained: [], problems: [] });
   });
 });
 

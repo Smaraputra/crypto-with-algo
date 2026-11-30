@@ -12,6 +12,9 @@
 #              pwd -P at start/check so the container stays pinned even if app is repointed.
 #   out/       the recorders' output, one folder each (bybit-liquidation/)
 #
+# The recorder runs as `node --import tsx`: the tsx command would relay SIGTERM through a second
+# process and can kill a busy recorder before it has closed its files.
+#
 # Limits:
 #   start: --cpuset-cpus STREAM_RECORDERS_CPUSET (default 7), --memory STREAM_RECORDERS_MEMORY
 #          (default 512m), --pids-limit 128, --read-only rootfs with 64m /tmp tmpfs,
@@ -109,7 +112,7 @@ case "$cmd" in
       -e HOME=/tmp -e TMPDIR=/tmp -e XDG_CACHE_HOME=/tmp -e "RECORDER_REV=$rev" \
       -v "$app/scripts:/app/scripts:ro" -v "$app/src:/app/src:ro" -v "$app/tsconfig.json:/app/tsconfig.json:ro" \
       -v "$out:/out" \
-      "$image" node_modules/.bin/tsx "scripts/research/$name-recorder.ts" --out /out --min-free-gb "$min_free_gb"
+      "$image" node --import tsx "scripts/research/$name-recorder.ts" --out /out --min-free-gb "$min_free_gb"
     ;;
 
   stop)
@@ -131,6 +134,6 @@ case "$cmd" in
       -e HOME=/tmp -e TMPDIR=/tmp -e XDG_CACHE_HOME=/tmp \
       -v "$app/scripts:/app/scripts:ro" -v "$app/src:/app/src:ro" -v "$app/tsconfig.json:/app/tsconfig.json:ro" \
       -v "$out:/out:ro" \
-      "$image" node_modules/.bin/tsx scripts/research/stream-check.ts --dir "/out/$name" ${@+"$@"}
+      "$image" node --import tsx scripts/research/stream-check.ts --dir "/out/$name" ${@+"$@"}
     ;;
 esac

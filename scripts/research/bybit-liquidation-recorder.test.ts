@@ -15,6 +15,7 @@ import {
   DATA_STREAM,
   DEFAULT_MIN_FREE_GB,
   DEFAULT_REFRESH_HOURS,
+  FAILED_RETRY_MS,
   HEARTBEAT_EVERY_MS,
   INSTRUMENT_STREAM,
   parseArgs,
@@ -98,7 +99,7 @@ function readHeartbeat(baseDir = dir): BybitHeartbeat | null {
   return JSON.parse(fs.readFileSync(filePath, 'utf8')) as BybitHeartbeat;
 }
 
-async function untilFs(check: () => boolean, probeDir = dir, maxRounds = 200): Promise<void> {
+async function untilFs(check: () => boolean, probeDir = dir, maxRounds = 50_000): Promise<void> {
   for (let i = 0; i < maxRounds; i++) {
     if (check()) return;
     await fs.promises.stat(probeDir);
@@ -213,6 +214,7 @@ describe('BybitLiquidationRecorder', () => {
 
     expect(readGaps()).toEqual([]);
     expect(readUniverse()).toEqual([
+      { t: T0, event: 'start', carriedFrom: null },
       { t: T0, event: 'universe', symbols, added: symbols, removed: [], rejected: [] },
       { t: T0 + 100, event: 'subscribed', conn: 0, symbols: symbols.slice(0, 10) },
       { t: T0 + 150, event: 'subscribed', conn: 0, symbols: symbols.slice(10) },
@@ -626,9 +628,8 @@ describe('BybitLiquidationRecorder', () => {
 
     // Advance to the minute timer (t = T0 + 60_000) without calling stop()
     await vi.advanceTimersByTimeAsync(HEARTBEAT_EVERY_MS - 20_000);
-    await untilFs(() => readHeartbeat() !== null);
+    await untilFs(() => readHeartbeat()?.t === T0 + HEARTBEAT_EVERY_MS);
     const beat = readHeartbeat();
-    expect(beat).not.toBeNull();
     expect(beat?.coveredUntil).toBe(lastFrame);
     expect(beat?.stopped).toBe(false);
 
@@ -970,7 +971,7 @@ describe('BybitLiquidationRecorder', () => {
     });
     expect(hbLog1.fields).not.toHaveProperty('symbols');
 
-    await untilFs(() => readHeartbeat() !== null);
+    await untilFs(() => readHeartbeat()?.t === T0 + HEARTBEAT_EVERY_MS);
     const beat1 = readHeartbeat();
     expect(beat1).toMatchObject({
       t: T0 + HEARTBEAT_EVERY_MS,
@@ -1127,7 +1128,7 @@ describe('BybitLiquidationRecorder', () => {
     expect(recorder.snapshot().coveredUntil).toBe(lastFrameAt);
 
     await vi.advanceTimersByTimeAsync(HEARTBEAT_EVERY_MS);
-    await untilFs(() => readHeartbeat() !== null);
+    await untilFs(() => (readHeartbeat()?.t ?? 0) >= T0 + HEARTBEAT_EVERY_MS);
     expect(readHeartbeat()?.coveredUntil).toBe(lastFrameAt);
 
     await recorder.stop('SIGTERM');
@@ -1190,7 +1191,7 @@ describe('BybitLiquidationRecorder', () => {
     await recorder.stop('SIGTERM');
 
     expect(readGaps()).toEqual([
-      { t: refreshAt, reason: 'disconnect', conn: 0, symbols: [initial[2]], from: lastFrameAt, to: refreshAt },
+      { t: refreshAt, reason: 'removed-during-gap', conn: 0, symbols: [initial[2]], from: lastFrameAt, to: refreshAt },
       { t: ackTime, reason: 'disconnect', conn: 0, symbols: reduced, from: lastFrameAt, to: ackTime },
     ]);
   });
@@ -1287,6 +1288,145 @@ describe('BybitLiquidationRecorder', () => {
 
     const gaps = readGaps();
     expect(gaps[gaps.length - 1]).toMatchObject({ reason: 'subscribe-failed', from: T0, to: T0 + 30_000 });
+  });
+
+  it('25. writes a start line and a heartbeat at once, before any acknowledgement', async () => {
+    const { recorder } = makeRecorder({ fetchFn: okFetch(symbolsList(2)) });
+    await recorder.start();
+    await untilFs(() => readHeartbeat() !== null);
+    expect(readHeartbeat()).toMatchObject({ t: T0, startedAt: T0, coveredUntil: null, stopped: false });
+    expect(readUniverse()[0]).toEqual({ t: T0, event: 'start', carriedFrom: null });
+    await recorder.stop('SIGTERM');
+  });
+
+  it('26. writes a heartbeat as soon as every connection is first complete', async () => {
+    const { recorder, sockets } = makeRecorder({ fetchFn: okFetch(symbolsList(2)) });
+    await recorder.start();
+    const sock = sockets.last();
+    sock.open();
+    await vi.advanceTimersByTimeAsync(2_000);
+    ackAllSent(sock);
+    await untilFs(() => readHeartbeat()?.coveredUntil === T0 + 2_000);
+    await recorder.stop('SIGTERM');
+  });
+
+  it('27. without a coverage time in the previous heartbeat, starts the gap at that run start', async () => {
+    fs.writeFileSync(
+      path.join(dir, 'heartbeat.json'),
+      JSON.stringify({ t: T0 - 1_000, startedAt: T0 - 100_000, coveredUntil: null, symbols: symbolsList(2) })
+    );
+    const { recorder, sockets } = makeRecorder({ fetchFn: okFetch(symbolsList(2)) });
+    await recorder.start();
+    sockets.last().open();
+    ackAllSent(sockets.last());
+    await recorder.stop('SIGTERM');
+    expect(readGaps()).toMatchObject([{ reason: 'process-start', from: T0 - 100_000, to: T0 }]);
+  });
+
+  it.each([
+    ['its carried time', T0 - 500_000, T0 - 500_000],
+    ['its own time', null, T0 - 300_000],
+  ])('28. with an unreadable heartbeat, starts the gap at the previous start line: %s', async (_name, carried, from) => {
+    fs.writeFileSync(path.join(dir, 'heartbeat.json'), '');
+    fs.writeFileSync(
+      path.join(dir, 'universe.jsonl'),
+      `${JSON.stringify({ t: T0 - 900_000, event: 'start', carriedFrom: null })}\n` +
+        `${JSON.stringify({ t: T0 - 300_000, event: 'start', carriedFrom: carried })}\n{"t":`
+    );
+    const { recorder, sockets } = makeRecorder({ fetchFn: okFetch(symbolsList(2)) });
+    await recorder.start();
+    sockets.last().open();
+    ackAllSent(sockets.last());
+    await recorder.stop('SIGTERM');
+    expect(readGaps()).toMatchObject([{ reason: 'process-start', from, to: T0 }]);
+  });
+
+  it('29. a stop during the recovery of a crashed file still writes its gap line', async () => {
+    fs.mkdirSync(path.join(dir, '2026-11-11'));
+    fs.writeFileSync(path.join(dir, '2026-11-11', `${DATA_STREAM}-11.jsonl.gz.1.1.tmp`), 'cut off');
+    const { recorder } = makeRecorder();
+
+    const started = recorder.start();
+    // The process exits as soon as stop resolves, so both must already be done at that point.
+    await recorder.stop('SIGTERM');
+    const gaps = readGaps();
+    const files = fs.readdirSync(path.join(dir, '2026-11-11'));
+    await started;
+
+    expect(gaps).toMatchObject([{ reason: 'crashed-file', stream: DATA_STREAM }]);
+    expect(files).toEqual([expect.stringContaining('.crashed-')]);
+  });
+
+  it('30. never vouches past a gap line that could not be written', async () => {
+    const { recorder, sockets } = makeRecorder({ fetchFn: okFetch(symbolsList(2)) });
+    await recorder.start();
+    const s1 = sockets.last();
+    s1.open();
+    ackAllSent(s1);
+    fs.mkdirSync(path.join(dir, 'gaps.jsonl'));
+
+    await vi.advanceTimersByTimeAsync(1_000);
+    s1.message('{"ret_msg":"pong"}');
+    const lastFrameAt = Date.now();
+    s1.serverClose(1006);
+    await vi.advanceTimersByTimeAsync(500);
+    const s2 = sockets.last();
+    s2.open();
+    ackAllSent(s2);
+    await untilFs(() => recorder.snapshot().coveredUntil === lastFrameAt);
+
+    await vi.advanceTimersByTimeAsync(20_000);
+    s2.message('{"ret_msg":"pong"}');
+    expect(recorder.snapshot().coveredUntil).toBe(lastFrameAt);
+    await recorder.stop('SIGTERM');
+    expect(readHeartbeat()?.coveredUntil).toBe(lastFrameAt);
+  });
+
+  it('33. a heartbeat queued behind a line that fails does not vouch past it', async () => {
+    fs.writeFileSync(
+      path.join(dir, 'heartbeat.json'),
+      JSON.stringify({ t: T0 - 1_000, startedAt: T0 - 60_000, coveredUntil: T0 - 2_000, symbols: symbolsList(2) })
+    );
+    fs.mkdirSync(path.join(dir, 'gaps.jsonl'));
+    const { recorder, sockets } = makeRecorder({ fetchFn: okFetch(symbolsList(2)) });
+    await recorder.start();
+    sockets.last().open();
+    await vi.advanceTimersByTimeAsync(3_000);
+    // The process-start gap and the completion heartbeat are queued together.
+    ackAllSent(sockets.last());
+    await untilFs(() => readHeartbeat()?.t === T0 + 3_000);
+    expect(readHeartbeat()?.coveredUntil).toBe(T0 - 2_000);
+    await recorder.stop('SIGTERM');
+  });
+
+  it('31. "already subscribed" for several symbols is asked again one by one', async () => {
+    const syms = symbolsList(2);
+    const { recorder, sockets } = makeRecorder({ fetchFn: okFetch(syms) });
+    await recorder.start();
+    const sock = sockets.last();
+    sock.open();
+    sock.message({ success: false, ret_msg: 'error:already subscribed', req_id: sock.sentJson()[0].req_id, op: 'subscribe' });
+    expect(recorder.snapshot()).toMatchObject({ subscribed: 0, shardsLive: 0 });
+    expect(sock.sentJson().slice(1).map((m) => m.args)).toEqual(syms.map((sym) => [`${TOPIC_PREFIX}${sym}`]));
+    await recorder.stop('SIGTERM');
+  });
+
+  it('32. asks again for a refused symbol after five minutes', async () => {
+    const { recorder, sockets } = makeRecorder({ fetchFn: okFetch(symbolsList(1)) });
+    await recorder.start();
+    const sock = sockets.last();
+    sock.open();
+    sock.message({ success: false, ret_msg: 'invalid', req_id: sock.sentJson()[0].req_id, op: 'subscribe' });
+    const asks = () => sock.sentJson().filter((m) => m.op === 'subscribe').length;
+
+    for (let elapsed = 20_000; elapsed < FAILED_RETRY_MS; elapsed += 20_000) {
+      await vi.advanceTimersByTimeAsync(20_000);
+      sock.message('{"ret_msg":"pong"}');
+    }
+    expect(asks()).toBe(1);
+    await vi.advanceTimersByTimeAsync(20_000);
+    expect(asks()).toBe(2);
+    await recorder.stop('SIGTERM');
   });
 
   it('16. parseArgs parses valid flags and throws on every invalid case', () => {

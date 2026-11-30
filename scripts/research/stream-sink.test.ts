@@ -162,12 +162,13 @@ describe('HourlyGzipSink files', () => {
     await until(() => fs.existsSync(file('lighter-1s', H12)));
     expect(readRows(file('lighter-1s', H12))).toEqual([{ n: 1 }, { n: 2 }]);
 
-    // Past the grace, a row for the closed hour is refused and counted.
-    expect(s.write('lighter-1s', H12 + HOUR - 50, { n: 4 })).toBe(false);
-    expect(s.late).toBe(1);
+    // Past the grace, a row for the published hour goes to a new part: nothing is dropped or overwritten.
+    expect(s.write('lighter-1s', H12 + HOUR - 50, { n: 4 })).toBe(true);
 
     await s.closeAll();
     expect(readRows(file('lighter-1s', H12 + HOUR))).toEqual([{ n: 3 }]);
+    expect(readRows(file('lighter-1s', H12))).toEqual([{ n: 1 }, { n: 2 }]);
+    expect(readRows(partFilePath(file('lighter-1s', H12), 2))).toEqual([{ n: 4 }]);
   });
 
   it('writes a restart inside the same hour as its own part file and leaves the first untouched', async () => {
@@ -338,6 +339,33 @@ describe('HourlyGzipSink line files and heartbeat', () => {
     expect(fs.readdirSync(dir)).toEqual(['heartbeat.json']);
   });
 
+  it('ends a torn last line before it appends', async () => {
+    fs.writeFileSync(path.join(dir, 'gaps.jsonl'), '{"a":1}\n{"b":');
+    const s = sink();
+    s.appendLine('gaps.jsonl', { c: 3 });
+    s.appendLine('gaps.jsonl', { d: 4 });
+    await s.closeAll();
+    expect(fs.readFileSync(path.join(dir, 'gaps.jsonl'), 'utf8')).toBe('{"a":1}\n{"b":\n{"c":3}\n{"d":4}\n');
+  });
+
+  it('reports a line that cannot be written', async () => {
+    fs.mkdirSync(path.join(dir, 'gaps.jsonl'));
+    const lost: [string, object][] = [];
+    const s = sink({}, dir, { onLineError: (name, row) => lost.push([name, row]) });
+    s.appendLine('gaps.jsonl', { from: 5 });
+    await s.closeAll();
+    expect(lost).toEqual([['gaps.jsonl', { from: 5 }]]);
+    expect(logs).toContain('line-write-error');
+  });
+
+  it('builds a heartbeat given as a function only after the lines queued before it', async () => {
+    const s = sink();
+    s.appendLine('gaps.jsonl', { from: 5 });
+    s.writeHeartbeat(() => ({ t: fs.existsSync(path.join(dir, 'gaps.jsonl')) ? 1 : 0 }));
+    await s.closeAll();
+    expect(await s.readHeartbeat()).toEqual({ t: 1 });
+  });
+
   it('readHeartbeat returns null for a missing file, invalid JSON, and {"t":"x"}', async () => {
     const s = sink();
     expect(await s.readHeartbeat()).toBeNull();
@@ -412,12 +440,13 @@ describe('HourlyGzipSink write errors', () => {
     expect(names().filter((n) => n.endsWith('.jsonl.gz'))).toEqual([]);
     expect(failedFiles()).toHaveLength(1);
     // The failure came 20 s in, but the rows from the first one (1 s in) are all unpublished.
+    // A second span covers the rows refused while the stream waited to reopen.
     expect(gaps).toEqual([
-      expect.objectContaining({ reason: 'write-error', from: H12 + 1_000, stream: 'lighter-1s' }),
+      expect.objectContaining({ reason: 'write-error', from: H12 + 1_000, to: H12 + 25_000, stream: 'lighter-1s' }),
+      { reason: 'write-error', from: H12 + 25_000, to: H12 + 25_000 + 3_600_000, stream: 'lighter-1s' },
     ]);
     expect(gaps[0]).not.toHaveProperty('venue');
     expect(gaps[0]).not.toHaveProperty('coin');
-    expect(gaps[0].to).toBe(H12 + 5_000 + 20_000 + 3_600_000);
   });
 
   it('C: also resolves when the hour rolls over by itself', async () => {
@@ -441,7 +470,65 @@ describe('HourlyGzipSink write errors', () => {
     });
     expect(s.write('lighter-1s', H12, { n: 1 })).toBe(false);
     await s.closeAll();
-    expect(gaps.map((g) => g.reason)).toEqual(['write-error']);
+    expect(gaps.map((g) => g.reason)).toEqual(['write-error', 'write-error']);
+  });
+
+  it('reports a failure at once, refuses rows for the retry delay, then opens a new part', async () => {
+    let opens = 0;
+    const s = sink({ pushEveryMs: 0, retryAfterFailureMs: 60_000 }, dir, {
+      openFile: (f) => (++opens === 1 ? new FailingFile(f) : fs.createWriteStream(f)),
+    });
+    s.write('lighter-1s', H12 + 1_000, { n: 1 });
+    expect(s.unsettledSince()).toBeNull();
+    now = H12 + 20_000;
+    s.tick(now);
+    await until(() => gaps.length === 1);
+    expect(gaps[0]).toMatchObject({ reason: 'write-error', from: H12 + 1_000, to: H12 + 20_000 });
+    expect(s.write('lighter-1s', H12 + 21_000, { n: 2 })).toBe(false);
+    expect(s.unsettledSince()).toBe(H12 + 20_000);
+
+    now = H12 + 79_999;
+    s.tick(now);
+    expect(gaps).toHaveLength(1);
+    now = H12 + 80_000;
+    s.tick(now);
+    expect(gaps[1]).toEqual({ reason: 'write-error', from: H12 + 20_000, to: H12 + 80_000, stream: 'lighter-1s' });
+    expect(s.unsettledSince()).toBeNull();
+
+    expect(s.write('lighter-1s', H12 + 81_000, { n: 3 })).toBe(true);
+    await s.closeAll();
+    expect(readRows(file('lighter-1s', H12))).toEqual([{ n: 3 }]);
+    expect(gaps).toHaveLength(2);
+  });
+
+  it('counts a failed stream as unsettled from its first row before its gap is reported', async () => {
+    let seen: number | null = null;
+    const s: HourlyGzipSink = sink({ pushEveryMs: 0 }, dir, {
+      ...failing(),
+      log: (event) => {
+        if (event === 'sink-error') seen = s.unsettledSince();
+      },
+    });
+    s.write('lighter-1s', H12 + 1_000, { n: 1 });
+    now = H12 + 20_000;
+    s.tick(now);
+    await until(() => gaps.length === 1);
+    expect(seen).toBe(H12 + 1_000);
+    await s.closeAll();
+  });
+
+  it('quarantines and reports a file that cannot be published', async () => {
+    const s = sink();
+    s.write('lighter-1s', H12 + 1_000, { n: 1 });
+    await until(() => fs.existsSync(path.join(dir, '2026-11-11')) && names().some((n) => n.endsWith('.tmp')));
+    fs.chmodSync(path.join(dir, '2026-11-11'), 0o500);
+    try {
+      await s.closeAll();
+    } finally {
+      fs.chmodSync(path.join(dir, '2026-11-11'), 0o700);
+    }
+    expect(names().filter((n) => n.endsWith('.jsonl.gz'))).toEqual([]);
+    expect(gaps).toEqual([expect.objectContaining({ reason: 'write-error', from: H12 + 1_000, stream: 'lighter-1s' })]);
   });
 });
 
@@ -560,6 +647,22 @@ describe('HourlyGzipSink disk floor', () => {
     expect(gaps).toEqual([{ reason: 'disk-floor', from: H12 + 5_000, to: H12 + 65_000 }]);
   });
 
+  it('reports an open floor and an open backpressure episode as unsettled', async () => {
+    const free = { bytes: 50 * GB };
+    const s = floorSink(free, { maxBufferBytes: 1 });
+    await s.checkDisk();
+    s.write('lighter-1s', H12, { n: 1 });
+    expect(s.unsettledSince()).toBeNull();
+    now = H12 + 7_000;
+    expect(s.write('lighter-1s', H12 + 1, { n: 2 })).toBe(false);
+    expect(s.unsettledSince()).toBe(H12 + 7_000);
+    free.bytes = 1 * GB;
+    now = H12 + 6_000;
+    await s.checkDisk();
+    expect(s.unsettledSince()).toBe(H12 + 6_000);
+    await s.closeAll();
+  });
+
   it('a floor of 0 disables the check', async () => {
     const s = sink({ minFreeBytes: 0 }, dir, {
       statfs: async () => {
@@ -644,6 +747,18 @@ describe('HourlyGzipSink crashed leftovers', () => {
     expect(gaps).toEqual([expect.objectContaining({ from: H12, to: H12 + HOUR })]);
   });
 
+  it('leaves a crashed file in place while its gap line cannot be written', async () => {
+    leftover('lighter-1s-12.jsonl.gz.1700.9.tmp', truncatedGzip([{ t: H12 + 60_000 }]));
+    fs.mkdirSync(path.join(dir, 'gaps.jsonl'));
+    const s: HourlyGzipSink = sink({}, dir, { onGap: (g) => s.appendLine('gaps.jsonl', g) });
+    expect(await s.recoverStale()).toEqual([]);
+    expect(names()).toEqual(['lighter-1s-12.jsonl.gz.1700.9.tmp']);
+
+    fs.rmdirSync(path.join(dir, 'gaps.jsonl'));
+    expect(await s.recoverStale()).toHaveLength(1);
+    expect(fs.readFileSync(path.join(dir, 'gaps.jsonl'), 'utf8')).toContain('crashed-file');
+  });
+
   it('a heartbeat before the first row never makes a negative span', async () => {
     leftover('lighter-1s-12.jsonl.gz.1700.5.tmp', truncatedGzip([{ t: H12 + 40 * 60_000 }, { t: H12 + 41 * 60_000 }]));
     fs.writeFileSync(path.join(dir, 'heartbeat.json'), JSON.stringify({ t: H12 + 10 * 60_000 }));
@@ -678,50 +793,22 @@ describe('HourlyGzipSink crashed leftovers', () => {
   });
 });
 
-describe('HourlyGzipSink closed hours (never reopened)', () => {
-  it('a row for an hour that has begun closing is refused with one late-row gap, never reopening a stream', async () => {
-    const opened: string[] = [];
-    const s = sink({ lateGraceMs: 15_000 }, dir, {
-      openFile: (f) => {
-        opened.push(f);
-        return fs.createWriteStream(f);
-      },
-    });
+describe('HourlyGzipSink hours that have closed', () => {
+  it('writes a row for a published hour into a new part, also after the clock stepped back', async () => {
+    const s = sink({ lateGraceMs: 15_000 });
     s.write('lighter-trades', H12 + 3_000_000, { n: 1 });
     now = H12 + HOUR + 15_000;
     s.tick(now);
     await until(() => fs.existsSync(file('lighter-trades', H12)));
     const published = fs.readFileSync(file('lighter-trades', H12));
-    expect(opened).toHaveLength(1);
 
-    // The wall clock steps back 14 s: the late check alone would accept this row.
-    now = H12 + HOUR + 1_000;
-    expect(s.write('lighter-trades', H12 + HOUR - 500, { n: 2 })).toBe(false);
-    expect(s.write('lighter-trades', H12 + HOUR - 400, { n: 3 })).toBe(false);
-    expect(s.late).toBe(2);
-    expect(opened).toHaveLength(1);
-    expect(gaps).toEqual([
-      {
-        reason: 'late-row',
-        from: H12 + HOUR - 500,
-        to: H12 + HOUR + 1_000,
-        stream: 'lighter-trades',
-        file: '2026-11-11/lighter-trades-12.jsonl.gz',
-      },
-    ]);
+    now = H12 + HOUR - 60_000;
+    expect(s.write('lighter-trades', now, { n: 2 })).toBe(true);
     await s.closeAll();
     expect(fs.readFileSync(file('lighter-trades', H12)).equals(published)).toBe(true);
-    expect(readRows(file('lighter-trades', H12))).toEqual([{ n: 1 }]);
+    expect(readRows(partFilePath(file('lighter-trades', H12), 2))).toEqual([{ n: 2 }]);
+    expect(gaps).toEqual([]);
     expect(names().some((n) => n.endsWith('.tmp'))).toBe(false);
-  });
-
-  it('closes in-flight work and also refuses rows for a stream closed by closeAll', async () => {
-    const s = sink();
-    s.write('binance-1s', H12 + 1_000, { n: 1 });
-    await s.closeAll();
-    expect(s.write('binance-1s', H12 + 2_000, { n: 2 })).toBe(false);
-    expect(gaps.map((g) => g.reason)).toEqual(['late-row']);
-    expect(readRows(file('binance-1s', H12))).toEqual([{ n: 1 }]);
   });
 
   it('gives every open its own tmp path (boot time and a sequence number)', async () => {
@@ -751,18 +838,5 @@ describe('HourlyGzipSink closed hours (never reopened)', () => {
     expect(opened.slice(0, 7).map((p) => /([a-z0-9]+(?:-[a-z0-9]+)*)-12\.jsonl\.gz/.exec(p)?.[1])).toEqual(streams);
     // A second sink started in the same millisecond still cannot reuse a path of a leftover: the leftover is renamed away first.
     await s.closeAll();
-  });
-
-  it('forgets closed hours after a while', async () => {
-    const s = sink({ lateGraceMs: 0 });
-    s.write('lighter-1s', H12, { n: 1 });
-    now = H12 + HOUR;
-    s.tick(now);
-    now = H12 + 3 * HOUR;
-    s.tick(now);
-    await s.closeAll();
-    // Still refused (late), but by the late check, with no growth of the closed set.
-    expect(s.write('lighter-1s', H12 + 1, { n: 2 })).toBe(false);
-    expect(gaps).toEqual([]);
   });
 });

@@ -169,7 +169,9 @@ describe('stream-recorders-run.sh', () => {
         '-v',
         `${h.outDir}:/out`,
         'crypto-ops:stream-recorders',
-        'node_modules/.bin/tsx',
+        'node',
+        '--import',
+        'tsx',
         'scripts/research/bybit-liquidation-recorder.ts',
         '--out',
         '/out',
@@ -270,8 +272,10 @@ describe('stream-recorders-run.sh', () => {
     const res = runScript(h, ['bybit-liquidation', 'check']);
     expect(res.status).toBe(0);
     expect(res.calls.length).toBe(1);
-    expect(res.calls[0].slice(-4)).toEqual([
-      'node_modules/.bin/tsx',
+    expect(res.calls[0].slice(-6)).toEqual([
+      'node',
+      '--import',
+      'tsx',
       'scripts/research/stream-check.ts',
       '--dir',
       '/out/bybit-liquidation',
@@ -292,8 +296,10 @@ describe('stream-recorders-run.sh', () => {
     expect(call).toContain('--cpuset-cpus');
     expect(call[call.indexOf('--cpuset-cpus') + 1]).toBe('0-6');
     expect(call).toContain(`${h.outDir}:/out:ro`);
-    expect(call.slice(-5)).toEqual([
-      'node_modules/.bin/tsx',
+    expect(call.slice(-7)).toEqual([
+      'node',
+      '--import',
+      'tsx',
       'scripts/research/stream-check.ts',
       '--dir',
       '/out/bybit-liquidation',

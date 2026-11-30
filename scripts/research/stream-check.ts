@@ -10,15 +10,29 @@
  * Inputs (`--dir`, typically `<out>/bybit-liquidation`):
  * - `YYYY-MM-DD/bybit-liquidation-HH.jsonl.gz` and `.partN.jsonl.gz` (published data)
  * - `gaps.jsonl` (recorded gap spans)
- * - `universe.jsonl` (universe snapshots and per-batch `subscribed` confirmations)
+ * - `universe.jsonl` (`start` lines, list snapshots and per-batch `subscribed` confirmations)
+ * - `heartbeat.json` (`coveredUntil`, how far the recorder says the files account for)
  * - Files containing `.tmp`, `.crashed-`, or `.failed-` are treated as unpublished.
  *
  * Unexplained silence:
- * For each connection `conn` (active in `[from, to)` or subscribed before `to`),
- * its expected interval is `[max(from, firstSubscribedAt), to]`. Every consecutive
- * pair of frame timestamps in that interval (plus the interval endpoints) spaced
- * wider than `maxSilenceMs` has the union of eligible gap spans subtracted; any
- * remaining piece longer than `maxSilenceMs` is reported as an unexplained silence.
+ * A connection is expected from its first `subscribed` line of a run until that
+ * run is followed by another `start` line or all its symbols leave the list.
+ * Within that time clipped to `[from, to]`, every pair of frame timestamps
+ * (plus the end points) wider apart than `maxSilenceMs` has the union of the
+ * eligible gap spans subtracted, and any remaining piece longer than
+ * `maxSilenceMs` is reported. The same test then runs over the whole window with
+ * the frames and gaps of all connections together, and reports with `conn` null
+ * what no single connection reported, so time before the first recording cannot
+ * pass unnoticed. Gap lines for single
+ * symbols (`subscribe-failed`, `removed-during-gap`) and for another stream
+ * explain no silence.
+ *
+ * Result:
+ * OK needs frames, no unexplained silence, no unreadable line or unpublished
+ * file, every listed symbol subscribed in the latest run and not refused for
+ * longer than `maxSilenceMs` in the window, and a heartbeat whose
+ * `coveredUntil` reaches the end of the window. A recorded gap is explained, not
+ * absent: read the gap totals too.
  *
  * Known limit:
  * Cannot detect a topic that silently stopped pushing while the WebSocket
@@ -64,7 +78,8 @@ export interface GapLine {
 }
 
 export interface Silence {
-  conn: number;
+  /** Null: the silence of all connections together. */
+  conn: number | null;
   from: number;
   to: number;
   ms: number;
@@ -83,6 +98,11 @@ export interface CheckReport {
   unexplained: Silence[];
   neverSubscribed: string[];
   failedSymbols: string[];
+  refused: { symbol: string; ms: number }[];
+  coveredUntil: number | null;
+  problems: string[];
+  /** Time in the window inside any gap that explains a silence. */
+  gapUnionMs: number;
   bytes: { total: number; byDay: Record<string, number> };
   ok: boolean;
 }
@@ -104,6 +124,9 @@ interface RawGap {
   stream?: string;
 }
 
+/** Reasons that describe single symbols, so they explain no silence of a connection. */
+const SYMBOL_REASONS = new Set(['subscribe-failed', 'removed-during-gap']);
+
 interface ConnAccumulator {
   frames: number;
   firstFrame: number | null;
@@ -119,9 +142,30 @@ function isWholeNonNegative(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
 }
 
-function nearestRankPercentile(sorted: readonly number[], percentile: number): number {
-  const index = Math.min(sorted.length - 1, Math.max(0, Math.ceil((percentile / 100) * sorted.length) - 1));
-  return sorted[index];
+/** Nearest-rank percentile of values given as counts, so a busy day does not need every lag in memory. */
+function histogramPercentile(values: readonly number[], counts: Map<number, number>, total: number, percentile: number): number {
+  const rank = Math.max(1, Math.ceil((percentile / 100) * total));
+  let seen = 0;
+  for (const value of values) {
+    seen += counts.get(value) ?? 0;
+    if (seen >= rank) return value;
+  }
+  return values[values.length - 1];
+}
+
+/** The lines of a decompressed file, one string at a time: a whole busy hour does not fit in one string. */
+function* bufferLines(buffer: Buffer): Generator<string> {
+  let start = 0;
+  while (start < buffer.length) {
+    const found = buffer.indexOf(0x0a, start);
+    const end = found === -1 ? buffer.length : found;
+    yield buffer.toString('utf8', start, end);
+    start = end + 1;
+  }
+}
+
+function spanMs(spans: readonly { from: number; to: number }[]): number {
+  return spans.reduce((sum, span) => sum + span.to - span.from, 0);
 }
 
 function parseIsoUtcZ(flag: string, raw: string | undefined): number {
@@ -324,7 +368,13 @@ function measureFolderBytes(rootDir: string): { total: number; byDay: Record<str
       if (entry.isDirectory()) {
         walk(fullPath);
       } else if (entry.isFile()) {
-        const size = fs.statSync(fullPath).size;
+        let size: number;
+        try {
+          size = fs.statSync(fullPath).size;
+        } catch {
+          // The recorder renamed it while we were looking.
+          continue;
+        }
         total += size;
         const rel = path.relative(rootDir, fullPath);
         const topSeg = rel.split(path.sep)[0];
@@ -391,7 +441,8 @@ export function buildReport(dir: string, from: number, to: number, maxSilenceMs:
   let totalLiquidations = 0;
   const totalSymbols = new Set<string>();
   let badRows = 0;
-  const lags: number[] = [];
+  const lagCounts = new Map<number, number>();
+  let lagTotal = 0;
   const connMap = new Map<number, ConnAccumulator>();
 
   const getConn = (connId: number): ConnAccumulator => {
@@ -430,9 +481,9 @@ export function buildReport(dir: string, from: number, to: number, maxSilenceMs:
 
     for (const name of publishedFiles) {
       const fullPath = path.join(dayDir, name);
-      let text: string;
+      let content: Buffer;
       try {
-        text = zlib.gunzipSync(fs.readFileSync(fullPath)).toString('utf8');
+        content = zlib.gunzipSync(fs.readFileSync(fullPath));
       } catch {
         badRows++;
         bucket.row.unpublished.push(`${day}/${name}`);
@@ -440,8 +491,7 @@ export function buildReport(dir: string, from: number, to: number, maxSilenceMs:
       }
 
       bucket.row.files++;
-      const lines = text.split('\n');
-      for (const line of lines) {
+      for (const line of bufferLines(content)) {
         if (line.trim() === '') continue;
         let parsed: unknown;
         try {
@@ -502,7 +552,9 @@ export function buildReport(dir: string, from: number, to: number, maxSilenceMs:
                 totalSymbols.add(entry.s);
               }
               if (typeof entry.T === 'number' && Number.isFinite(entry.T)) {
-                lags.push(t - entry.T);
+                const lag = t - entry.T;
+                lagCounts.set(lag, (lagCounts.get(lag) ?? 0) + 1);
+                lagTotal++;
               }
             }
           }
@@ -516,27 +568,26 @@ export function buildReport(dir: string, from: number, to: number, maxSilenceMs:
   }
 
   let lagMs: CheckReport['lagMs'] = null;
-  if (lags.length > 0) {
-    const sorted = [...lags].sort((a, b) => a - b);
-    lagMs = {
-      count: sorted.length,
-      min: sorted[0],
-      p50: nearestRankPercentile(sorted, 50),
-      p90: nearestRankPercentile(sorted, 90),
-      p99: nearestRankPercentile(sorted, 99),
-      max: sorted[sorted.length - 1],
-    };
+  if (lagTotal > 0) {
+    const values = [...lagCounts.keys()].sort((a, b) => a - b);
+    const at = (percentile: number) => histogramPercentile(values, lagCounts, lagTotal, percentile);
+    lagMs = { count: lagTotal, min: values[0], p50: at(50), p90: at(90), p99: at(99), max: values[values.length - 1] };
   }
 
-  const rawGaps: RawGap[] = [];
+  const problems: string[] = [];
+  const explaining: RawGap[] = [];
   const gaps: GapLine[] = [];
   const gapMsByReason: Record<string, number> = {};
   const latestFailedTo = new Map<string, number>();
+  const refusedSpans = new Map<string, { from: number; to: number }[]>();
 
   for (const line of readNonEmptyLines(path.join(dir, 'gaps.jsonl'))) {
     const g = parseRawGap(line);
-    if (!g) continue;
-    rawGaps.push(g);
+    if (!g) {
+      badRows++;
+      continue;
+    }
+    if (!SYMBOL_REASONS.has(g.reason) && (g.stream === undefined || g.stream === DATA_STREAM)) explaining.push(g);
 
     if (g.to >= from && g.from <= to) {
       const cFrom = Math.max(g.from, from);
@@ -553,61 +604,77 @@ export function buildReport(dir: string, from: number, to: number, maxSilenceMs:
       gapMsByReason[g.reason] = (gapMsByReason[g.reason] ?? 0) + ms;
     }
 
-    if (g.reason === 'subscribe-failed' && g.to < to && g.symbols) {
+    if (g.reason === 'subscribe-failed' && g.symbols) {
       for (const sym of g.symbols) {
-        const prev = latestFailedTo.get(sym);
-        if (prev === undefined || g.to > prev) {
-          latestFailedTo.set(sym, g.to);
-        }
+        if (g.to < to) latestFailedTo.set(sym, Math.max(g.to, latestFailedTo.get(sym) ?? g.to));
+        const spans = refusedSpans.get(sym) ?? [];
+        spans.push({ from: g.from, to: g.to });
+        refusedSpans.set(sym, spans);
       }
     }
   }
 
-  const firstSubscribedByConn = new Map<number, number>();
-  const subscribedBeforeToConns = new Set<number>();
+  // The universe record, in the order the recorder wrote it.
+  const members = new Map<number, Set<string>>();
+  const expectedSince = new Map<number, number>();
+  const expected = new Map<number, { from: number; to: number }[]>();
   const latestSubscribedBySymbol = new Map<string, number>();
   let lastUniverseSymbols: string[] = [];
+  const stopExpecting = (conn: number, at: number) => {
+    const since = expectedSince.get(conn);
+    if (since === undefined) return;
+    expectedSince.delete(conn);
+    expected.get(conn)?.push({ from: since, to: at });
+  };
 
-  for (const line of readNonEmptyLines(path.join(dir, 'universe.jsonl'))) {
+  const universePath = path.join(dir, 'universe.jsonl');
+  if (!fs.existsSync(universePath)) problems.push('no universe record');
+  for (const line of readNonEmptyLines(universePath)) {
     let parsed: unknown;
     try {
       parsed = JSON.parse(line);
     } catch {
+      badRows++;
       continue;
     }
-    if (!isPlainObject(parsed)) continue;
-    const u = parsed as Partial<UniverseLine>;
-    if (typeof u.t !== 'number' || !Number.isFinite(u.t)) continue;
+    if (!isPlainObject(parsed) || typeof parsed.t !== 'number' || !Number.isFinite(parsed.t)) {
+      badRows++;
+      continue;
+    }
+    const u = parsed as Partial<UniverseLine> & { t: number };
+    if (u.t >= to) continue;
+    const strings = (list: unknown) => (Array.isArray(list) ? list.filter((s): s is string => typeof s === 'string') : []);
 
-    if (u.event === 'universe' && Array.isArray(u.symbols)) {
-      if (u.t < to) {
-        lastUniverseSymbols = u.symbols.filter((s): s is string => typeof s === 'string');
+    if (u.event === 'start') {
+      // A new process: nothing of an earlier run is subscribed or expected any more.
+      for (const conn of [...expectedSince.keys()]) stopExpecting(conn, u.t);
+      members.clear();
+      latestSubscribedBySymbol.clear();
+    } else if (u.event === 'universe') {
+      lastUniverseSymbols = strings(u.symbols);
+      for (const [conn, set] of members) {
+        for (const sym of strings(u.removed)) set.delete(sym);
+        if (set.size === 0) stopExpecting(conn, u.t);
       }
-    } else if (u.event === 'subscribed' && isWholeNonNegative(u.conn) && Array.isArray(u.symbols)) {
-      const prevFirst = firstSubscribedByConn.get(u.conn);
-      if (prevFirst === undefined || u.t < prevFirst) {
-        firstSubscribedByConn.set(u.conn, u.t);
+    } else if (u.event === 'subscribed' && isWholeNonNegative(u.conn)) {
+      const set = members.get(u.conn) ?? new Set<string>();
+      members.set(u.conn, set);
+      if (!expected.has(u.conn)) expected.set(u.conn, []);
+      if (!expectedSince.has(u.conn)) expectedSince.set(u.conn, u.t);
+      for (const sym of strings(u.symbols)) {
+        set.add(sym);
+        latestSubscribedBySymbol.set(sym, Math.max(u.t, latestSubscribedBySymbol.get(sym) ?? u.t));
       }
-      if (u.t < to) {
-        subscribedBeforeToConns.add(u.conn);
-        for (const sym of u.symbols) {
-          if (typeof sym !== 'string') continue;
-          const prevSub = latestSubscribedBySymbol.get(sym);
-          if (prevSub === undefined || u.t > prevSub) {
-            latestSubscribedBySymbol.set(sym, u.t);
-          }
-        }
-      }
+    } else {
+      badRows++;
     }
   }
-
-  const allConnIds = new Set<number>([...connMap.keys(), ...subscribedBeforeToConns]);
-  const sortedConnIds = [...allConnIds].sort((a, b) => a - b);
+  for (const conn of [...expectedSince.keys()]) stopExpecting(conn, to);
 
   const connections: CheckReport['connections'] = [];
   const unexplained: Silence[] = [];
 
-  for (const connId of sortedConnIds) {
+  for (const connId of [...new Set<number>([...connMap.keys(), ...expected.keys()])].sort((a, b) => a - b)) {
     const acc = connMap.get(connId);
     connections.push({
       conn: connId,
@@ -615,23 +682,20 @@ export function buildReport(dir: string, from: number, to: number, maxSilenceMs:
       firstFrame: acc?.firstFrame ?? null,
       lastFrame: acc?.lastFrame ?? null,
     });
-
-    const firstSubT = firstSubscribedByConn.get(connId);
-    const start = firstSubT !== undefined ? Math.max(from, firstSubT) : from;
-    const end = to;
-    if (start >= end) continue;
-
-    const connGaps = rawGaps.filter((g) => {
-      if (g.conn !== connId && g.conn !== null) return false;
-      if (g.reason === 'subscribe-failed' || g.reason === 'late-row') return false;
-      if (g.stream !== undefined && g.stream !== DATA_STREAM) return false;
-      return true;
-    });
-
-    const silences = unexplainedSilences(acc?.frameTimes ?? [], connGaps, start, end, maxSilenceMs);
-    for (const s of silences) {
-      unexplained.push({ conn: connId, from: s.from, to: s.to, ms: s.ms });
+    const connGaps = explaining.filter((g) => g.conn === connId || g.conn === null);
+    for (const span of expected.get(connId) ?? []) {
+      const start = Math.max(from, span.from);
+      const end = Math.min(to, span.to);
+      for (const s of unexplainedSilences(acc?.frameTimes ?? [], connGaps, start, end, maxSilenceMs)) {
+        unexplained.push({ conn: connId, from: s.from, to: s.to, ms: s.ms });
+      }
     }
+  }
+
+  // All connections together: what no single connection reports, such as the time before the first recording.
+  const everyFrame = [...connMap.values()].flatMap((acc) => acc.frameTimes);
+  for (const s of unexplainedSilences(everyFrame, [...explaining, ...unexplained], from, to, maxSilenceMs)) {
+    unexplained.push({ conn: null, from: s.from, to: s.to, ms: s.ms });
   }
 
   const uniqueUniverse = [...new Set(lastUniverseSymbols)];
@@ -644,6 +708,24 @@ export function buildReport(dir: string, from: number, to: number, maxSilenceMs:
       return failTo !== undefined && failTo > subT;
     })
     .sort();
+  const refused = [...refusedSpans]
+    .map(([symbol, spans]) => ({ symbol, ms: spanMs(mergeIntervals(spans, from, to)) }))
+    .filter((entry) => entry.ms > maxSilenceMs)
+    .sort((a, b) => a.symbol.localeCompare(b.symbol));
+
+  let coveredUntil: number | null = null;
+  try {
+    const beat: unknown = JSON.parse(fs.readFileSync(path.join(dir, 'heartbeat.json'), 'utf8'));
+    if (!isPlainObject(beat)) throw new Error('not an object');
+    coveredUntil = typeof beat.coveredUntil === 'number' && Number.isFinite(beat.coveredUntil) ? beat.coveredUntil : null;
+    if (coveredUntil === null || coveredUntil < to) {
+      const upTo = coveredUntil === null ? 'none' : new Date(coveredUntil).toISOString();
+      problems.push(`coverage recorded only up to ${upTo}`);
+    }
+  } catch {
+    problems.push('no readable heartbeat.json');
+  }
+  const gapUnionMs = spanMs(mergeIntervals(explaining, from, to));
 
   const bytes = measureFolderBytes(dir);
 
@@ -653,7 +735,9 @@ export function buildReport(dir: string, from: number, to: number, maxSilenceMs:
     badRows === 0 &&
     hours.every((h) => h.unpublished.length === 0) &&
     neverSubscribed.length === 0 &&
-    failedSymbols.length === 0;
+    failedSymbols.length === 0 &&
+    refused.length === 0 &&
+    problems.length === 0;
 
   return {
     dir,
@@ -673,6 +757,10 @@ export function buildReport(dir: string, from: number, to: number, maxSilenceMs:
     unexplained,
     neverSubscribed,
     failedSymbols,
+    refused,
+    coveredUntil,
+    problems,
+    gapUnionMs,
     bytes,
     ok,
   };
@@ -732,12 +820,19 @@ export function formatReport(report: CheckReport): string {
     lines.push('  none');
   } else {
     for (const s of report.unexplained) {
-      lines.push(`  conn=${s.conn} ${new Date(s.from).toISOString()} to ${new Date(s.to).toISOString()} (${s.ms} ms)`);
+      lines.push(`  conn=${s.conn ?? 'all'} ${new Date(s.from).toISOString()} to ${new Date(s.to).toISOString()} (${s.ms} ms)`);
     }
   }
 
   lines.push(`Never subscribed: ${report.neverSubscribed.length > 0 ? report.neverSubscribed.join(', ') : 'none'}`);
   lines.push(`Failed symbols: ${report.failedSymbols.length > 0 ? report.failedSymbols.join(', ') : 'none'}`);
+  const refused = report.refused.map((entry) => `${entry.symbol} ${(entry.ms / 1000).toFixed(1)}s`);
+  lines.push(`Refused longer than the silence limit: ${refused.length > 0 ? refused.join(', ') : 'none'}`);
+  lines.push(
+    `Time inside a recorded gap: ${(report.gapUnionMs / 1000).toFixed(1)}s of ${((report.to - report.from) / 1000).toFixed(1)}s`
+  );
+  lines.push(`Covered until: ${report.coveredUntil === null ? 'none' : new Date(report.coveredUntil).toISOString()}`);
+  lines.push(`Problems: ${report.problems.length > 0 ? report.problems.join('; ') : 'none'}`);
 
   const totalMb = (report.bytes.total / (1024 * 1024)).toFixed(2);
   const dayParts = Object.keys(report.bytes.byDay)

@@ -27,17 +27,24 @@
  * - Instrument stream (`bybit-instruments-HH.jsonl.gz`): one `PageRecord` per REST page fetched
  * - Gaps (`gaps.jsonl`): each line is a span `[from, to]` in ms where data for `symbols`
  *   (or every symbol when `symbols` is null) may be missing.
- * - Universe (`universe.jsonl`): `universe` snapshots (`symbols`, `added`, `removed`, `rejected`)
- *   and per-batch `subscribed` confirmations (`conn`, `symbols`).
+ * - Universe (`universe.jsonl`): one `start` line per process, `universe` snapshots
+ *   (`symbols`, `added`, `removed`, `rejected`) and per-batch `subscribed` confirmations.
+ * - `heartbeat.json`: rewritten at start, when every connection is first complete,
+ *   every minute and at stop. `coveredUntil` is how far the files account for.
  *
  * A symbol was covered at time X when all of these hold:
- *   1. A `subscribed` line names it with `t <= X`. Let s be the latest such `t`.
+ *   0. X is not later than `coveredUntil` in `heartbeat.json`. A gap line is only
+ *      written when its span ends, so nothing after that time is accounted for.
+ *      Without a readable heartbeat, or with a null value, nothing is covered.
+ *   1. Let r be the latest `start` line with `t <= X`. A `subscribed` line names
+ *      the symbol with `r <= t <= X`. Let s be the latest such `t`. A line of an
+ *      earlier run does not count: the symbol may have left the list since.
  *   2. No `subscribe-failed` gap that names it has `s < to <= X`.
  *   3. No `universe` line that lists it in `removed` has `s < t <= X`.
  *   4. No gap line with `from <= X <= to` has `symbols` null or naming it,
  *      ignoring gap lines whose `stream` is `bybit-instruments`.
- * Rule 2 matters after a crash: a symbol that was refused again after a restart
- * still has an older `subscribed` line.
+ * If a gap or universe line cannot be written, `coveredUntil` stays at the start
+ * of that span until the process is restarted.
  *
  * KNOWN LIMIT:
  * If Bybit stopped pushing a topic while still answering pings, nothing here
@@ -46,6 +53,7 @@
  * Usage:
  * npx tsx scripts/research/bybit-liquidation-recorder.ts --out <dir> [--refresh-hours 24] [--min-free-gb 60]
  */
+import fs from 'node:fs';
 import path from 'node:path';
 
 import { ReconnectingConnection, type LostInfo } from '@/lib/tape-recorder/connection';
@@ -71,6 +79,8 @@ export const DEFAULT_REFRESH_HOURS = 24;
 export const REFRESH_RETRY_MS = 5 * 60_000;
 export const START_RETRY_MS = 30_000;
 export const DEFAULT_MIN_FREE_GB = 60;
+/** A refused symbol is asked for again after this long, because what it misses cannot be rebuilt. */
+export const FAILED_RETRY_MS = 5 * 60_000;
 
 export type RecorderGapReason =
   | 'process-start'
@@ -79,6 +89,8 @@ export type RecorderGapReason =
   | 'stale'
   | 'subscribe-timeout'
   | 'subscribe-failed'
+  /** Symbols that left the list while their connection had an open gap. */
+  | 'removed-during-gap'
   | SinkGapReason;
 
 /** One line of gaps.jsonl. A span of ms in which data of `symbols` (null: every symbol) may be missing. */
@@ -94,6 +106,7 @@ export interface RecorderGap {
 }
 
 export type UniverseLine =
+  | { t: number; event: 'start'; carriedFrom: number | null }
   | { t: number; event: 'universe'; symbols: string[]; added: string[]; removed: string[]; rejected: string[] }
   | { t: number; event: 'subscribed'; conn: number; symbols: string[] };
 
@@ -179,6 +192,27 @@ function chunkArray<T>(items: readonly T[], size: number): T[][] {
   return out;
 }
 
+/** The last readable `start` line of universe.jsonl, or null. */
+function lastStartLine(dir: string): { t: number; carriedFrom: number | null } | null {
+  let lines: string[];
+  try {
+    lines = fs.readFileSync(path.join(dir, 'universe.jsonl'), 'utf8').split('\n');
+  } catch {
+    return null;
+  }
+  for (let i = lines.length - 1; i >= 0; i--) {
+    try {
+      const line: unknown = JSON.parse(lines[i]);
+      if (isPlainObject(line) && line.event === 'start' && typeof line.t === 'number') {
+        return { t: line.t, carriedFrom: typeof line.carriedFrom === 'number' ? line.carriedFrom : null };
+      }
+    } catch {
+      // An empty or torn line.
+    }
+  }
+  return null;
+}
+
 function nearestRankPercentile(sorted: readonly number[], percentile: number): number {
   const index = Math.min(sorted.length - 1, Math.max(0, Math.ceil((percentile / 100) * sorted.length) - 1));
   return sorted[index];
@@ -201,6 +235,9 @@ export class BybitLiquidationRecorder {
   private resumeLoaded = false;
   /** The previous process's list, kept in the heartbeat until this process has a list of its own. */
   private carriedSymbols: string[] = [];
+  /** The start of the earliest span whose gap or universe line could not be written. Never vouch past it. */
+  private unrecordedFrom: number | null = null;
+  private recovery: Promise<string[]> | null = null;
 
   private reqSeq = 0;
   private framesLastMinute = 0;
@@ -231,6 +268,7 @@ export class BybitLiquidationRecorder {
       now: this.now,
       log: deps.log,
       onGap: (gap) => this.handleSinkGap(gap),
+      onLineError: (fileName, row) => this.handleLineError(fileName, row),
       ...(deps.minFreeBytes !== undefined ? { config: { minFreeBytes: deps.minFreeBytes } } : {}),
       ...(deps.statfs !== undefined ? { statfs: deps.statfs } : {}),
     });
@@ -264,7 +302,8 @@ export class BybitLiquidationRecorder {
     if (this.stopping) return;
     this.startedAt = this.now();
 
-    const recovered = await this.sink.recoverStale();
+    this.recovery = this.sink.recoverStale();
+    const recovered = await this.recovery;
     if (recovered.length > 0) {
       this.deps.log('recovered-tmp-files', { files: recovered });
     }
@@ -277,12 +316,16 @@ export class BybitLiquidationRecorder {
     if (this.stopping) return;
     this.resumeLoaded = true;
 
-    this.carriedFrom =
-      previous === null
-        ? null
-        : typeof previous.coveredUntil === 'number' && Number.isFinite(previous.coveredUntil)
-          ? previous.coveredUntil
-          : previous.t;
+    // Where the span this process has to account for begins. A previous run without a coverage time is
+    // taken as uncovered from its start, and without a readable heartbeat its `start` line stands in.
+    if (previous !== null) {
+      const known = [previous.coveredUntil, previous.startedAt, previous.t];
+      this.carriedFrom = known.find((v): v is number => typeof v === 'number' && Number.isFinite(v)) ?? null;
+    } else {
+      const line = lastStartLine(this.deps.dir);
+      this.carriedFrom = line === null ? null : (line.carriedFrom ?? line.t);
+      if (line !== null) this.deps.log('heartbeat-unreadable', { from: this.carriedFrom });
+    }
     this.lastCoveredUntil = this.carriedFrom;
 
     const prevSymbols =
@@ -295,9 +338,12 @@ export class BybitLiquidationRecorder {
         : null;
     this.carriedSymbols = prevSymbols;
     this.universeAt = prevUniverseAt;
+    const startLine: UniverseLine = { t: this.now(), event: 'start', carriedFrom: this.carriedFrom };
+    this.sink.appendLine('universe.jsonl', startLine);
+    this.queueHeartbeat(this.buildHeartbeat(false, this.carriedFrom));
 
     this.tickTimer = setInterval(() => this.tick(), TICK_MS);
-    this.heartbeatTimer = setInterval(() => this.emitHeartbeat(false), HEARTBEAT_EVERY_MS);
+    this.heartbeatTimer = setInterval(() => this.emitHeartbeat(), HEARTBEAT_EVERY_MS);
 
     while (!this.stopping) {
       const result = await fetchUniverse(this.deps.fetchFn, this.now);
@@ -392,7 +438,9 @@ export class BybitLiquidationRecorder {
     }
 
     this.stopped = true;
-    if (this.resumeLoaded) this.sink.writeHeartbeat(this.buildHeartbeat(true, this.finalCoveredUntil));
+    // A stop can arrive while the leftovers of a crash are still being reported.
+    await this.recovery?.catch((err) => this.deps.log('recover-error', { error: errorMessage(err) }));
+    if (this.resumeLoaded) this.queueHeartbeat(this.buildHeartbeat(true, this.finalCoveredUntil));
     await this.sink.closeAll();
     this.deps.log('stopped', { accepted: this.sink.accepted, rowsRefused: this.sink.refused });
   }
@@ -510,7 +558,7 @@ export class BybitLiquidationRecorder {
           if (shard.openGap) {
             this.writeGap({
               t: now,
-              reason: shard.openGap.reason,
+              reason: 'removed-during-gap',
               conn: shard.index,
               symbols: removedOnShard,
               from: shard.openGap.from,
@@ -537,7 +585,7 @@ export class BybitLiquidationRecorder {
       if (shard.openGap && removedOnShard.length > 0) {
         this.writeGap({
           t: now,
-          reason: shard.openGap.reason,
+          reason: 'removed-during-gap',
           conn: shard.index,
           symbols: removedOnShard,
           from: shard.openGap.from,
@@ -637,7 +685,8 @@ export class BybitLiquidationRecorder {
     shard.pending.delete(reqId);
 
     const retMsg = typeof parsed.ret_msg === 'string' ? parsed.ret_msg : '';
-    const ok = parsed.success === true || /already subscribed/i.test(retMsg);
+    // For several symbols "already subscribed" may refer to one of them only, so they are asked one by one.
+    const ok = parsed.success === true || (pending.symbols.length === 1 && /already subscribed/i.test(retMsg));
     const shardSet = new Set(shard.symbols);
     const activeSymbols = pending.symbols.filter((s) => shardSet.has(s));
 
@@ -783,6 +832,7 @@ export class BybitLiquidationRecorder {
           });
         }
         this.lastCoveredUntil = this.computeCoveredUntil();
+        this.queueHeartbeat(this.buildHeartbeat(false, this.lastCoveredUntil));
       }
     }
   }
@@ -793,10 +843,7 @@ export class BybitLiquidationRecorder {
     if (this.stopping) return;
     const now = this.now();
 
-    if (!this.sink.diskFloorActive) {
-      this.lastCoveredUntil = this.computeCoveredUntil();
-    }
-
+    this.lastCoveredUntil = this.computeCoveredUntil();
     this.sink.tick(now);
 
     for (const shard of this.shards) {
@@ -806,6 +853,11 @@ export class BybitLiquidationRecorder {
         if (now - req.sentAt >= ACK_TIMEOUT_MS) {
           timedOut = req;
           break;
+        }
+      }
+      if (!timedOut) {
+        for (const [sym, failedSince] of shard.failed) {
+          if (now - failedSince >= FAILED_RETRY_MS && !this.hasPendingSymbol(shard, sym)) this.sendSubscribe(shard, [sym], now);
         }
       }
       if (timedOut) {
@@ -825,8 +877,6 @@ export class BybitLiquidationRecorder {
     let result: number | null;
     if (!this.everAllComplete) {
       result = this.carriedFrom;
-    } else if (this.sink.diskFloorActive) {
-      result = this.lastCoveredUntil;
     } else {
       const nonEmpty = this.shards.filter((s) => s.symbols.length > 0);
       if (nonEmpty.length === 0) {
@@ -850,11 +900,16 @@ export class BybitLiquidationRecorder {
       }
     }
 
-    // Also when nothing else is known yet: after a crash the next start must begin no later than an open gap.
-    for (const shard of this.shards) {
-      if (shard.symbols.length > 0 && shard.openGap) {
-        result = result === null ? shard.openGap.from : Math.min(result, shard.openGap.from);
-      }
+    // Nothing past a span that no line accounts for yet: an open gap, rows the sink is losing, or a line that
+    // could not be written. This also holds when nothing else is known yet, so that after a crash the next
+    // start begins no later than that span.
+    const limits = [
+      ...this.shards.filter((s) => s.symbols.length > 0).map((s) => s.openGap?.from ?? null),
+      this.sink.unsettledSince(),
+      this.unrecordedFrom,
+    ];
+    for (const limit of limits) {
+      if (limit !== null) result = result === null ? limit : Math.min(result, limit);
     }
     return result;
   }
@@ -909,18 +964,29 @@ export class BybitLiquidationRecorder {
     };
   }
 
-  private emitHeartbeat(stopped: boolean): void {
-    const coveredUntil = this.computeCoveredUntil();
-    if (!this.sink.diskFloorActive) {
-      this.lastCoveredUntil = coveredUntil;
-    }
-    const beat = this.buildHeartbeat(stopped, coveredUntil);
-    this.sink.writeHeartbeat(beat);
+  /** A line queued before this heartbeat may turn out to be lost, so the limit is applied again when it is written. */
+  private queueHeartbeat(beat: BybitHeartbeat): void {
+    this.sink.writeHeartbeat(() => {
+      if (this.unrecordedFrom === null || beat.coveredUntil === null) return beat;
+      return { ...beat, coveredUntil: Math.min(beat.coveredUntil, this.unrecordedFrom) };
+    });
+  }
+
+  private emitHeartbeat(): void {
+    const beat = this.buildHeartbeat(false, this.computeCoveredUntil());
+    this.queueHeartbeat(beat);
     const { symbols, ...rest } = beat;
     this.deps.log('heartbeat', { ...rest, symbolCount: symbols.length });
     this.framesLastMinute = 0;
     this.liquidationsLastMinute = 0;
     this.lagsLastMinute = [];
+  }
+
+  private handleLineError(fileName: string, row: object): void {
+    const { from, t } = row as { from?: unknown; t?: unknown };
+    const at = typeof from === 'number' ? from : typeof t === 'number' ? t : this.now();
+    this.unrecordedFrom = this.unrecordedFrom === null ? at : Math.min(this.unrecordedFrom, at);
+    this.deps.log('line-lost', { file: fileName, unrecordedFrom: this.unrecordedFrom });
   }
 
   private handleSinkGap(gap: SinkGap): void {

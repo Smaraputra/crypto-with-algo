@@ -3,6 +3,8 @@ import path from 'node:path';
 import type { Writable } from 'node:stream';
 import zlib from 'node:zlib';
 
+import { syncDir } from './recorder-files';
+
 /**
  * Venue-neutral port of the tape sink (`TapeSink`) for the research stream
  * recorders. Writes hourly gzip JSON Lines files under
@@ -23,22 +25,27 @@ import zlib from 'node:zlib';
  * not the hour. `.tmp` files left by a crash are renamed `<name>.crashed-<ms>`
  * at start, in every dated folder; they are truncated gzip streams.
  *
- * WRITE ERRORS. A write error (disk full, I/O error) marks the stream
- * failed the moment it happens: the stream is destroyed, later rows for it are
- * dropped and counted, and at its close the tmp file is renamed
+ * WRITE ERRORS. A write, close, flush-to-disk or publish error marks the
+ * stream failed. It is destroyed and closed at once, its tmp file is renamed
  * `<final>.failed-<ms>` (never published, never merged into a good file) and a
- * `write-error` gap is reported, from the first row of that stream to the
- * close, because none of its rows are published. `closeAll` always resolves.
- * At start, a leftover `.tmp` (a crash) is renamed `.crashed-<ms>` with a
- * `crashed-file` gap, unless its link count is above 1, which means a crash
- * between link and unlink: the data is already published under the final name
- * and the leftover name is just removed.
+ * `write-error` gap is reported from its first row. The stream name is then
+ * refused for `retryAfterFailureMs`, after which a second `write-error` gap
+ * covers that wait and the next row opens a new part. `closeAll` always
+ * resolves. At start, a leftover `.tmp` (a crash) is reported as a
+ * `crashed-file` gap and only then renamed `.crashed-<ms>`, so a crash between
+ * the two repeats the report rather than losing it. A tmp file with a link
+ * count above 1 means a crash between link and unlink: the data is already
+ * published and the leftover name is just removed.
  *
- * CLOSED HOURS. Once a stream has begun closing, its (stream, hour) key is
- * remembered and a later row for it (a backward clock step, say) is refused,
- * with one `late-row` gap, rather than opening a second stream. Every open
- * gets its own tmp name (boot time and a sequence number), so two opens can
- * never share a path.
+ * HOURS. A row goes to the file of its own hour. When that hour was already
+ * published (a backward clock step, or a row stamped before a slow call
+ * ended), it opens a new part. Publishing never overwrites, so nothing is
+ * dropped for being late.
+ *
+ * DURABILITY. A file is flushed to disk before it is published, every appended
+ * line and every heartbeat is flushed to disk, and a torn last line left by a
+ * crash is ended before the next append. A line that cannot be written is
+ * passed to `onLineError`.
  *
  * BACKPRESSURE. Rows are only queued in memory while a stream can take them.
  * Once the bytes buffered for a stream reach `maxBufferBytes`, rows for that
@@ -50,6 +57,10 @@ import zlib from 'node:zlib';
  * read with `statfs` before the first write, once a minute and when a new hour
  * file opens. Below `minFreeBytes` no row is written, and when space returns
  * (5% above the floor) one `disk-floor` gap is reported for the span.
+ *
+ * UNSETTLED. `unsettledSince` is the start of the earliest span whose rows are
+ * being lost and that no gap line covers yet. A caller that records how far it
+ * vouches for the data must not go past it.
  */
 
 const HOUR_MS = 3_600_000;
@@ -58,7 +69,7 @@ export const STREAM_NAME = /^[a-z0-9]+(-[a-z0-9]+)*$/;
 const LINE_FILE_NAME = /^[a-z0-9-]+\.jsonl$/;
 const STREAM_FILE = /^([a-z0-9]+(?:-[a-z0-9]+)*)-(\d{2})\.jsonl\.gz\b/;
 
-export type SinkGapReason = 'backpressure' | 'write-error' | 'disk-floor' | 'crashed-file' | 'late-row';
+export type SinkGapReason = 'backpressure' | 'write-error' | 'disk-floor' | 'crashed-file';
 
 export interface SinkGap {
   reason: SinkGapReason;
@@ -80,6 +91,8 @@ export interface SinkConfig {
   minFreeBytes: number;
   diskCheckEveryMs: number;
   closeTimeoutMs: number;
+  /** After a failed stream, how long its name is refused before a new file is tried. */
+  retryAfterFailureMs: number;
 }
 
 export const DEFAULT_SINK_CONFIG: SinkConfig = {
@@ -92,6 +105,7 @@ export const DEFAULT_SINK_CONFIG: SinkConfig = {
   minFreeBytes: 60 * 1024 ** 3,
   diskCheckEveryMs: 60_000,
   closeTimeoutMs: 15_000,
+  retryAfterFailureMs: 60_000,
 };
 
 export interface StatfsResult {
@@ -104,6 +118,8 @@ export interface SinkDeps {
   now: () => number;
   log: SinkLogFn;
   onGap(gap: SinkGap): void;
+  /** A line of a `.jsonl` file could not be written. */
+  onLineError?(fileName: string, row: object): void;
   config?: Partial<SinkConfig>;
   openFile?: (file: string) => Writable;
   statfs?: (dir: string) => Promise<StatfsResult>;
@@ -147,9 +163,13 @@ export class HourlyGzipSink {
   private lastFlushAt = 0;
   private errorsLogged = 0;
   private openSeq = 0;
-  /** (stream, hour) keys that have begun closing, with the hour start, and those already reported. */
-  private readonly closedKeys = new Map<string, number>();
-  private readonly lateReported = new Set<string>();
+  /** Failed streams whose rows no gap line covers yet. */
+  private readonly failing = new Set<OpenStream>();
+  /** Stream names refused after a failure: since when, and when the next file may be tried. */
+  private readonly cooling = new Map<string, { since: number; retryAt: number }>();
+  /** `.jsonl` files whose last byte this process knows to be a newline. */
+  private readonly endedFiles = new Set<string>();
+  private lineErrors = 0;
 
   private diskOk = true;
   private diskFloorSince: number | null = null;
@@ -160,8 +180,6 @@ export class HourlyGzipSink {
   accepted = 0;
   /** Rows refused by backpressure or because their stream failed. */
   dropped = 0;
-  /** Rows refused because their hour file was already closed. */
-  late = 0;
   /** Rows refused while free space was below the floor. */
   diskDropped = 0;
 
@@ -181,7 +199,17 @@ export class HourlyGzipSink {
 
   /** Rows refused for any reason. */
   get refused(): number {
-    return this.dropped + this.late + this.diskDropped;
+    return this.dropped + this.diskDropped;
+  }
+
+  /** See UNSETTLED in the header. */
+  unsettledSince(): number | null {
+    const starts: number[] = [];
+    if (this.diskFloorSince !== null) starts.push(this.diskFloorSince);
+    for (const wait of this.cooling.values()) starts.push(wait.since);
+    for (const stream of this.failing) starts.push(lostFrom(stream));
+    for (const stream of this.open.values()) if (stream.dropStart !== null) starts.push(stream.dropStart);
+    return starts.length > 0 ? Math.min(...starts) : null;
   }
 
   private relative(file: string): string {
@@ -227,9 +255,17 @@ export class HourlyGzipSink {
             continue;
           }
           const to = `${from.replace(/\.(tmp|merge)$/, '')}.crashed-${now}`;
+          if (isTmp) {
+            const errorsBefore = this.lineErrors;
+            await this.reportCrashedFile(day, name, from, to, previousBeat?.t ?? null);
+            await this.fileChain;
+            if (this.lineErrors > errorsBefore) {
+              this.deps.log('recover-deferred', { file: from });
+              continue;
+            }
+          }
           await fs.promises.rename(from, to);
           recovered.push(to);
-          if (isTmp) await this.reportCrashedFile(day, name, to, previousBeat?.t ?? null);
         } catch (err) {
           this.deps.log('recover-error', { file: from, error: errorText(err) });
         }
@@ -238,14 +274,14 @@ export class HourlyGzipSink {
     return recovered;
   }
 
-  private async reportCrashedFile(day: string, name: string, crashed: string, beatT: number | null): Promise<void> {
+  private async reportCrashedFile(day: string, name: string, found: string, crashed: string, beatT: number | null): Promise<void> {
     const m = STREAM_FILE.exec(name);
     if (!m) return;
     const stream = m[1];
     const hourStart = Date.parse(`${day}T${m[2]}:00:00.000Z`);
     if (!Number.isFinite(hourStart)) return;
     const hourEnd = hourStart + HOUR_MS;
-    const first = (await this.firstRowTime(crashed)) ?? hourStart;
+    const first = (await this.firstRowTime(found)) ?? hourStart;
     const from = Math.max(hourStart, Math.min(first, hourEnd));
     const to = Math.max(from, Math.min(beatT ?? hourEnd, hourEnd));
     this.deps.onGap({
@@ -298,7 +334,7 @@ export class HourlyGzipSink {
       if (!Number.isFinite(free)) throw new Error('statfs returned a non-number');
     } catch (err) {
       // Keep the previous state: a failed probe is not a reason to start or stop writing.
-      if (this.errorsLogged++ < 20) this.deps.log('statfs-error', { error: errorText(err) });
+      this.logError('statfs-error', { error: errorText(err) });
       return;
     }
     const now = this.deps.now();
@@ -331,26 +367,15 @@ export class HourlyGzipSink {
       this.diskDropped++;
       return false;
     }
-    const hourStart = Math.floor(ts / HOUR_MS) * HOUR_MS;
-    if (hourStart + HOUR_MS + this.cfg.lateGraceMs <= now) {
-      this.late++;
-      return false;
-    }
-    const key = `${stream}|${hourStart}`;
-    if (this.closedKeys.has(key)) {
-      this.late++;
-      if (!this.lateReported.has(key)) {
-        this.lateReported.add(key);
-        this.deps.onGap({
-          reason: 'late-row',
-          from: ts,
-          to: now,
-          stream,
-          file: this.relative(hourFilePath(this.deps.dir, stream, hourStart)),
-        });
+    const wait = this.cooling.get(stream);
+    if (wait) {
+      if (now < wait.retryAt) {
+        this.dropped++;
+        return false;
       }
-      return false;
+      this.settleCooling(stream, now);
     }
+    const hourStart = Math.floor(ts / HOUR_MS) * HOUR_MS;
     const entry = this.openStream(stream, hourStart, now);
     if (entry.failure || !entry.gz || !entry.out) {
       this.dropped++;
@@ -388,12 +413,7 @@ export class HourlyGzipSink {
     for (const stream of [...this.open.values()]) {
       if (!stream.ending && stream.hourStart + HOUR_MS + this.cfg.lateGraceMs <= now) this.beginClose(stream);
     }
-    for (const [key, hourStart] of this.closedKeys) {
-      if (hourStart + 2 * HOUR_MS + this.cfg.lateGraceMs <= now) {
-        this.closedKeys.delete(key);
-        this.lateReported.delete(key);
-      }
-    }
+    for (const [name, wait] of this.cooling) if (now >= wait.retryAt) this.settleCooling(name, now);
     if (now - this.lastFlushAt >= this.cfg.flushEveryMs) {
       this.lastFlushAt = now;
       for (const stream of this.open.values()) {
@@ -407,6 +427,7 @@ export class HourlyGzipSink {
   async closeAll(): Promise<void> {
     for (const stream of [...this.open.values()]) if (!stream.ending) this.beginClose(stream);
     await Promise.all([...this.closing]);
+    for (const name of [...this.cooling.keys()]) this.settleCooling(name, this.deps.now());
     if (!this.diskOk && this.diskFloorSince !== null) {
       // The span is still open at shutdown: report it up to now.
       const now = this.deps.now();
@@ -420,20 +441,54 @@ export class HourlyGzipSink {
   appendLine(fileName: string, row: object): void {
     if (!LINE_FILE_NAME.test(fileName)) throw new Error('invalid line file name: ' + fileName);
     const file = path.join(this.deps.dir, fileName);
-    this.enqueueFile(async () => {
-      await fs.promises.mkdir(this.deps.dir, { recursive: true });
-      await fs.promises.appendFile(file, `${JSON.stringify(row)}\n`);
-    }, 'line-write-error');
+    this.enqueueFile(
+      async () => {
+        await fs.promises.mkdir(this.deps.dir, { recursive: true });
+        const handle = await fs.promises.open(file, 'a+');
+        try {
+          if (!this.endedFiles.has(fileName)) {
+            // A crash can leave a line without its newline: end it, so this row starts its own line.
+            const { size } = await handle.stat();
+            const last = Buffer.alloc(1);
+            if (size > 0) await handle.read(last, 0, 1, size - 1);
+            if (size > 0 && last[0] !== 0x0a) await handle.appendFile('\n');
+          }
+          await handle.appendFile(`${JSON.stringify(row)}\n`);
+          await handle.sync();
+          this.endedFiles.add(fileName);
+        } finally {
+          await handle.close();
+        }
+      },
+      'line-write-error',
+      () => {
+        this.endedFiles.delete(fileName);
+        this.lineErrors++;
+        this.deps.onLineError?.(fileName, row);
+      }
+    );
   }
 
-  /** Rewrites heartbeat.json atomically. */
-  writeHeartbeat(heartbeat: { t: number }): void {
+  /**
+   * Rewrites heartbeat.json atomically. A function is called when its turn in
+   * the file chain comes, so it can take into account whether earlier lines
+   * were written.
+   */
+  writeHeartbeat(heartbeat: { t: number } | (() => { t: number })): void {
     const file = path.join(this.deps.dir, 'heartbeat.json');
     this.enqueueFile(async () => {
+      const value = typeof heartbeat === 'function' ? heartbeat() : heartbeat;
       await fs.promises.mkdir(this.deps.dir, { recursive: true });
       const tmp = `${file}.tmp`;
-      await fs.promises.writeFile(tmp, JSON.stringify(heartbeat));
+      const handle = await fs.promises.open(tmp, 'w');
+      try {
+        await handle.writeFile(JSON.stringify(value));
+        await handle.sync();
+      } finally {
+        await handle.close();
+      }
       await fs.promises.rename(tmp, file);
+      syncDir(this.deps.dir);
     }, 'heartbeat-write-error');
   }
 
@@ -451,10 +506,27 @@ export class HourlyGzipSink {
 
   // --- Internals -----------------------------------------------------------
 
-  private enqueueFile(task: () => Promise<void>, event: string): void {
+  private enqueueFile(task: () => Promise<void>, event: string, onError?: () => void): void {
     this.fileChain = this.fileChain.then(task).catch((err) => {
-      if (this.errorsLogged++ < 20) this.deps.log(event, { error: errorText(err) });
+      this.logError(event, { error: errorText(err) });
+      onError?.();
     });
+  }
+
+  /** The first twenty errors are logged, then every hundredth, so a long failure stays visible. */
+  private logError(event: string, fields: Record<string, unknown>): void {
+    this.errorsLogged++;
+    if (this.errorsLogged <= 20 || this.errorsLogged % 100 === 0) {
+      this.deps.log(event, { ...fields, errorsSoFar: this.errorsLogged });
+    }
+  }
+
+  /** Ends the wait after a failure: the rows refused during it are reported. */
+  private settleCooling(name: string, now: number): void {
+    const wait = this.cooling.get(name);
+    if (!wait) return;
+    this.cooling.delete(name);
+    this.deps.onGap({ reason: 'write-error', from: wait.since, to: now, stream: name });
   }
 
   private push(stream: OpenStream, now: number): void {
@@ -519,17 +591,22 @@ export class HourlyGzipSink {
     if (!stream.failure) {
       stream.failure = { at: this.deps.now(), message: errorText(err) };
       stream.pending = '';
-      if (this.errorsLogged++ < 20) this.deps.log('sink-error', { file: stream.tmpPath, error: stream.failure.message });
+      this.failing.add(stream);
+      this.logError('sink-error', { file: stream.tmpPath, error: stream.failure.message });
     }
     stream.gz?.unpipe();
     stream.gz?.destroy();
     stream.out?.destroy();
+    // A stream that fails while it is being written is closed and reported at once, and its name waits.
+    if (!stream.ending) {
+      const { at } = stream.failure;
+      if (!this.cooling.has(stream.name)) this.cooling.set(stream.name, { since: at, retryAt: at + this.cfg.retryAfterFailureMs });
+      this.beginClose(stream);
+    }
   }
 
   private beginClose(stream: OpenStream): void {
-    const key = `${stream.name}|${stream.hourStart}`;
-    this.open.delete(key);
-    this.closedKeys.set(key, stream.hourStart);
+    this.open.delete(`${stream.name}|${stream.hourStart}`);
     stream.ending = true;
     const promise = this.finish(stream)
       .catch((err) => this.deps.log('sink-close-error', { file: stream.tmpPath, error: errorText(err) }))
@@ -562,7 +639,8 @@ export class HourlyGzipSink {
       const target = await this.publish(stream);
       if (target !== stream.finalPath) this.deps.log('part-file', { file: target });
     } catch (err) {
-      this.deps.log('sink-rename-error', { file: stream.tmpPath, error: errorText(err) });
+      this.fail(stream, err);
+      await this.quarantine(stream);
     }
   }
 
@@ -582,11 +660,12 @@ export class HourlyGzipSink {
     // None of this stream's rows are published, so the span starts at its first row, not at the failure.
     this.deps.onGap({
       reason: 'write-error',
-      from: Math.min(stream.firstRowTs ?? failure.at, failure.at),
+      from: lostFrom(stream),
       to: now,
       stream: stream.name,
       file: this.relative(kept ?? `${stream.finalPath}.failed-${now}`),
     });
+    this.failing.delete(stream);
   }
 
   /** Hard-links tmp to the first free `-HH`, `-HH.part2`, ... name and removes the tmp name. Never overwrites. */
@@ -595,6 +674,12 @@ export class HourlyGzipSink {
       await fs.promises.stat(stream.tmpPath);
     } catch {
       return stream.finalPath;
+    }
+    const handle = await fs.promises.open(stream.tmpPath, 'r+');
+    try {
+      await handle.sync();
+    } finally {
+      await handle.close();
     }
     for (let part = 1; part < 1_000; part++) {
       const target = partFilePath(stream.finalPath, part);
@@ -612,13 +697,21 @@ export class HourlyGzipSink {
         }
         if (exists) continue;
         await fs.promises.rename(stream.tmpPath, target);
+        syncDir(path.dirname(target));
         return target;
       }
       await fs.promises.unlink(stream.tmpPath);
+      syncDir(path.dirname(target));
       return target;
     }
     throw new Error(`no free part name for ${stream.finalPath}`);
   }
+}
+
+/** The start of the span lost with a failed stream: its first row, or the failure when it had none. */
+function lostFrom(stream: OpenStream): number {
+  const at = stream.failure?.at ?? 0;
+  return Math.min(stream.firstRowTs ?? at, at);
 }
 
 function errorText(err: unknown): string {
