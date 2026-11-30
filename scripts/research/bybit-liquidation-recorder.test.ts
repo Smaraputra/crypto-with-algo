@@ -824,7 +824,9 @@ describe('BybitLiquidationRecorder', () => {
     }
   });
 
-  it('13. schedules 24h refresh by default, handles 1 added and 1 removed leaving other shard untouched, and retries refused shrunken list in 5m', async () => {
+  it('13. schedules an hourly refresh by default, handles 1 added and 1 removed leaving other shard untouched, and retries refused shrunken list in 5m', async () => {
+    // A new listing is not recorded until the next refresh, so the default is one hour.
+    expect(DEFAULT_REFRESH_HOURS).toBe(1);
     const setTimeoutSpy = vi.spyOn(globalThis, 'setTimeout');
     const defaultDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bybit-24h-'));
     try {

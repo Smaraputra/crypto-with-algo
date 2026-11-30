@@ -54,7 +54,7 @@
  * would notice, because pong frames keep the socket alive and `lastFrame` fresh.
  *
  * Usage:
- * npx tsx scripts/research/bybit-liquidation-recorder.ts --out <dir> [--refresh-hours 24] [--min-free-gb 60]
+ * npx tsx scripts/research/bybit-liquidation-recorder.ts --out <dir> [--refresh-hours 1] [--min-free-gb 60]
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -78,7 +78,8 @@ export const PING_MESSAGE = '{"op":"ping"}';
 export const STALE_AFTER_MS = 50_000;
 export const TICK_MS = 250;
 export const HEARTBEAT_EVERY_MS = 60_000;
-export const DEFAULT_REFRESH_HOURS = 24;
+/** A new listing is recorded only from the refresh that first returns it. */
+export const DEFAULT_REFRESH_HOURS = 1;
 export const REFRESH_RETRY_MS = 5 * 60_000;
 export const START_RETRY_MS = 30_000;
 export const DEFAULT_MIN_FREE_GB = 60;
