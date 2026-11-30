@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added: hourly prediction-market recorder (not installed yet)
+- **Why:** market odds on Fed rate decisions, US CPI and BTC price levels are an input no study here has used, and an hour that is not recorded cannot be trusted to be rebuildable later (owner approval 2026-11-30). Recording is not a test: nothing is judged and the ledger is unchanged.
+- **Recorder (`scripts/research/prediction-recorder.ts`):** keyless and read-only. Polymarket open events under the tags `fed-rates`, `cpi` (all countries) and `bitcoin` without the `up-or-down` direction markets, and Kalshi open markets of 14 named series. A new Kalshi series is not picked up until the list changes. Every response is stored whole with its request and receipt time, one gzipped file a run.
+- **Runner (`scripts/ops/prediction-recorder-run.sh`):** one short-lived container an hour from the host crontab (minute 17), one run at a time, skipped below 60 GB free disk. No env file and no key.
+- **Checks:** 14 recorder tests and 9 runner tests, 30 source mutants all killed after 10 survivors led to more tests. Run on responses saved from both sources on 2026-11-30: 20 calls, 2,110 markets, no row refused, about 0.66 MB a run. No live run of the recorder itself yet.
+
 ### Added: Bybit liquidation stream recorder (not installed yet)
 - **Why:** Binance pushes at most one liquidation per symbol per second, so the held record is a lower bound. Bybit documents its `allLiquidation` stream as sending every one, and no archive exists (owner approval 2026-11-30). Recording is not a test: nothing is judged and the ledger is unchanged.
 - **Recorder (`scripts/research/bybit-liquidation-recorder.ts`):** every USDT linear perpetual in trading status (`bybit-universe.ts`, list refreshed hourly, so a new listing is missed for at most about an hour), 150 symbols a connection, every WebSocket frame stored unchanged with its receipt time in hourly gzip files (`stream-sink.ts`, a venue-neutral port of the tape sink), instrument responses stored raw, `gaps.jsonl`, `universe.jsonl` and a heartbeat. The file header states the one rule for when a symbol counts as covered: never past the heartbeat's `coveredUntil`, only with a subscription of the same process run, and outside every gap line.
