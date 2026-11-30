@@ -1,0 +1,1082 @@
+/**
+ * Long-lived Bybit V5 USDT linear perpetual liquidation stream recorder.
+ *
+ * Purpose:
+ * Records every WebSocket frame from Bybit's `allLiquidation` stream unchanged
+ * with our receipt timestamp, along with instrument list snapshots, universe
+ * transitions, and every gap span in which data may be missing. Records only:
+ * no strategy, scoring, or execution reads this data without a separate lock.
+ *
+ * The stream and the calls:
+ * - Public linear WebSocket: `wss://stream.bybit.com/v5/public/linear`
+ * - Subscribe / unsubscribe batches of 10 topics:
+ *   `{"op":"subscribe","req_id":"s0-1","args":["allLiquidation.BTCUSDT"]}`
+ * - Pushed every 500 ms per symbol; client heartbeat `{"op":"ping"}` every 20 s
+ * - Instrument universe via REST `GET /v5/market/instruments-info?category=linear&status=Trading&limit=1000`
+ *   (paginated sequentially through `bybit-universe.ts`), sharded at 150 symbols per socket.
+ *
+ * Time semantics:
+ * `t` in every output row, gap line, universe line, and heartbeat is OUR local
+ * clock in ms at receipt or event time. `T` (liquidation update time) and `ts`
+ * (push time) inside raw Bybit payloads are Bybit's clock. The measured lag
+ * (`t - T`) includes Bybit's 500 ms batching window plus any clock offset
+ * between our host and Bybit.
+ *
+ * Rows, gaps, and coverage rule:
+ * - Data stream (`bybit-liquidation-HH.jsonl.gz`): `{"t": <receipt ms>, "conn": <shard>, "raw": "<frame>"}`
+ * - Instrument stream (`bybit-instruments-HH.jsonl.gz`): one `PageRecord` per REST page fetched
+ * - Gaps (`gaps.jsonl`): each line is a span `[from, to]` in ms where data for `symbols`
+ *   (or every symbol when `symbols` is null) may be missing.
+ * - Universe (`universe.jsonl`): `universe` snapshots (`symbols`, `added`, `removed`, `rejected`)
+ *   and per-batch `subscribed` confirmations (`conn`, `symbols`).
+ *
+ * A symbol was covered at time X when all of these hold:
+ *   1. A `subscribed` line names it with `t <= X`. Let s be the latest such `t`.
+ *   2. No `subscribe-failed` gap that names it has `s < to <= X`.
+ *   3. No `universe` line that lists it in `removed` has `s < t <= X`.
+ *   4. No gap line with `from <= X <= to` has `symbols` null or naming it,
+ *      ignoring gap lines whose `stream` is `bybit-instruments`.
+ * Rule 2 matters after a crash: a symbol that was refused again after a restart
+ * still has an older `subscribed` line.
+ *
+ * KNOWN LIMIT:
+ * If Bybit stopped pushing a topic while still answering pings, nothing here
+ * would notice, because pong frames keep the socket alive and `lastFrame` fresh.
+ *
+ * Usage:
+ * npx tsx scripts/research/bybit-liquidation-recorder.ts --out <dir> [--refresh-hours 24] [--min-free-gb 60]
+ */
+import path from 'node:path';
+
+import { ReconnectingConnection, type LostInfo } from '@/lib/tape-recorder/connection';
+import { tapeSocketFactory, type TapeWebSocketConstructor } from '@/lib/tape-recorder/socket';
+import type { TapeSocketFactory } from '@/lib/tape-recorder/types';
+
+import { acceptUniverse, fetchUniverse, planShards, type FetchFn } from './bybit-universe';
+import { HourlyGzipSink, type SinkDeps, type SinkGap, type SinkGapReason, type SinkLogFn } from './stream-sink';
+
+export const BYBIT_LINEAR_WS = 'wss://stream.bybit.com/v5/public/linear';
+export const TOPIC_PREFIX = 'allLiquidation.';
+export const RECORDER_DIR = 'bybit-liquidation';
+export const DATA_STREAM = 'bybit-liquidation';
+export const INSTRUMENT_STREAM = 'bybit-instruments';
+export const SUBSCRIBE_BATCH = 10;
+export const ACK_TIMEOUT_MS = 10_000;
+export const PING_EVERY_MS = 20_000;
+export const PING_MESSAGE = '{"op":"ping"}';
+export const STALE_AFTER_MS = 50_000;
+export const TICK_MS = 250;
+export const HEARTBEAT_EVERY_MS = 60_000;
+export const DEFAULT_REFRESH_HOURS = 24;
+export const REFRESH_RETRY_MS = 5 * 60_000;
+export const START_RETRY_MS = 30_000;
+export const DEFAULT_MIN_FREE_GB = 60;
+
+export type RecorderGapReason =
+  | 'process-start'
+  | 'disconnect'
+  | 'connect-failed'
+  | 'stale'
+  | 'subscribe-timeout'
+  | 'subscribe-failed'
+  | SinkGapReason;
+
+/** One line of gaps.jsonl. A span of ms in which data of `symbols` (null: every symbol) may be missing. */
+export interface RecorderGap {
+  t: number;
+  reason: RecorderGapReason;
+  conn: number | null;
+  symbols: string[] | null;
+  from: number;
+  to: number;
+  stream?: string;
+  file?: string;
+}
+
+export type UniverseLine =
+  | { t: number; event: 'universe'; symbols: string[]; added: string[]; removed: string[]; rejected: string[] }
+  | { t: number; event: 'subscribed'; conn: number; symbols: string[] };
+
+export interface BybitHeartbeat {
+  t: number;
+  rev: string | null;
+  startedAt: number;
+  coveredUntil: number | null;
+  universeAt: number | null;
+  symbols: string[];
+  shards: number;
+  shardsConnected: number;
+  shardsLive: number;
+  subscribed: number;
+  failed: string[];
+  framesLastMinute: number;
+  liquidationsLastMinute: number;
+  lagMsP50: number | null;
+  lagMsP99: number | null;
+  lagMsMax: number | null;
+  rowsRefused: number;
+  diskFloor: boolean;
+  freeGb: number | null;
+  stopped: boolean;
+}
+
+export interface RecorderDeps {
+  /** The recorder's own folder (`<out>/bybit-liquidation`). */
+  dir: string;
+  socketFactory: TapeSocketFactory;
+  fetchFn: FetchFn;
+  log: SinkLogFn;
+  now?: () => number;
+  random?: () => number;
+  refreshEveryMs?: number;
+  minFreeBytes?: number;
+  statfs?: SinkDeps['statfs'];
+  rev?: string | null;
+}
+
+interface PendingSubscribe {
+  reqId: string;
+  symbols: string[];
+  sentAt: number;
+}
+
+interface ShardState {
+  index: number;
+  symbols: string[];
+  conn: ReconnectingConnection | null;
+  everLive: boolean;
+  subscribed: Set<string>;
+  pending: Map<string, PendingSubscribe>;
+  failed: Map<string, number>;
+  openGap: { reason: RecorderGapReason; from: number } | null;
+  pendingLostReason: RecorderGapReason | null;
+}
+
+type Timer = ReturnType<typeof setTimeout>;
+type Interval = ReturnType<typeof setInterval>;
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+function sameList(a: readonly string[], b: readonly string[]): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function chunkArray<T>(items: readonly T[], size: number): T[][] {
+  const out: T[][] = [];
+  for (let i = 0; i < items.length; i += size) {
+    out.push(items.slice(i, i + size));
+  }
+  return out;
+}
+
+function nearestRankPercentile(sorted: readonly number[], percentile: number): number {
+  const index = Math.min(sorted.length - 1, Math.max(0, Math.ceil((percentile / 100) * sorted.length) - 1));
+  return sorted[index];
+}
+
+export class BybitLiquidationRecorder {
+  private readonly now: () => number;
+  private readonly refreshEveryMs: number;
+  private readonly rev: string | null;
+  private readonly sink: HourlyGzipSink;
+
+  private readonly shards: ShardState[] = [];
+  private symbols: string[] = [];
+  private startedAt: number;
+  private universeAt: number | null = null;
+  private carriedFrom: number | null = null;
+  private lastCoveredUntil: number | null = null;
+  private everAllComplete = false;
+  /** False until the previous heartbeat has been read. Until then no heartbeat may be written. */
+  private resumeLoaded = false;
+  /** The previous process's list, kept in the heartbeat until this process has a list of its own. */
+  private carriedSymbols: string[] = [];
+
+  private reqSeq = 0;
+  private framesLastMinute = 0;
+  private liquidationsLastMinute = 0;
+  private lagsLastMinute: number[] = [];
+
+  private tickTimer: Interval | null = null;
+  private heartbeatTimer: Interval | null = null;
+  private refreshTimer: Timer | null = null;
+  private startRetryTimer: Timer | null = null;
+  private startRetryResolve: (() => void) | null = null;
+  private refreshInFlight = false;
+
+  private startPromise: Promise<void> | null = null;
+  private stopPromise: Promise<void> | null = null;
+  private stopping = false;
+  private stopped = false;
+  private finalCoveredUntil: number | null = null;
+
+  constructor(private readonly deps: RecorderDeps) {
+    this.now = deps.now ?? (() => Date.now());
+    this.refreshEveryMs = deps.refreshEveryMs ?? DEFAULT_REFRESH_HOURS * 3_600_000;
+    this.rev = deps.rev ?? null;
+    this.startedAt = this.now();
+
+    this.sink = new HourlyGzipSink({
+      dir: deps.dir,
+      now: this.now,
+      log: deps.log,
+      onGap: (gap) => this.handleSinkGap(gap),
+      ...(deps.minFreeBytes !== undefined ? { config: { minFreeBytes: deps.minFreeBytes } } : {}),
+      ...(deps.statfs !== undefined ? { statfs: deps.statfs } : {}),
+    });
+  }
+
+  /** Recovers leftovers, checks disk, reads prior heartbeat, starts timers, and acquires the initial universe. */
+  start(): Promise<void> {
+    if (!this.startPromise) {
+      this.startPromise = this.doStart();
+    }
+    return this.startPromise;
+  }
+
+  /** Gracefully stops connections, closes open gaps and failed-symbol spans, writes final heartbeat, and publishes files. */
+  stop(signal: string): Promise<void> {
+    if (!this.stopPromise) {
+      this.stopPromise = this.doStop(signal);
+    }
+    return this.stopPromise;
+  }
+
+  /** Returns the current heartbeat view without resetting the minute counters. */
+  snapshot(): BybitHeartbeat {
+    const coveredUntil = this.stopped ? this.finalCoveredUntil : this.computeCoveredUntil();
+    return this.buildHeartbeat(this.stopped, coveredUntil);
+  }
+
+  // --- Lifecycle -----------------------------------------------------------
+
+  private async doStart(): Promise<void> {
+    if (this.stopping) return;
+    this.startedAt = this.now();
+
+    const recovered = await this.sink.recoverStale();
+    if (recovered.length > 0) {
+      this.deps.log('recovered-tmp-files', { files: recovered });
+    }
+    if (this.stopping) return;
+
+    await this.sink.checkDisk();
+    if (this.stopping) return;
+
+    const previous = await this.sink.readHeartbeat<BybitHeartbeat>();
+    if (this.stopping) return;
+    this.resumeLoaded = true;
+
+    this.carriedFrom =
+      previous === null
+        ? null
+        : typeof previous.coveredUntil === 'number' && Number.isFinite(previous.coveredUntil)
+          ? previous.coveredUntil
+          : previous.t;
+    this.lastCoveredUntil = this.carriedFrom;
+
+    const prevSymbols =
+      previous && Array.isArray(previous.symbols)
+        ? previous.symbols.filter((s): s is string => typeof s === 'string')
+        : [];
+    const prevUniverseAt =
+      previous && typeof previous.universeAt === 'number' && Number.isFinite(previous.universeAt)
+        ? previous.universeAt
+        : null;
+    this.carriedSymbols = prevSymbols;
+    this.universeAt = prevUniverseAt;
+
+    this.tickTimer = setInterval(() => this.tick(), TICK_MS);
+    this.heartbeatTimer = setInterval(() => this.emitHeartbeat(false), HEARTBEAT_EVERY_MS);
+
+    while (!this.stopping) {
+      const result = await fetchUniverse(this.deps.fetchFn, this.now);
+      if (this.stopping) return;
+
+      for (const page of result.pages) {
+        this.sink.write(INSTRUMENT_STREAM, page.t, page);
+      }
+
+      if (result.ok) {
+        const verdict = acceptUniverse(prevSymbols, result.symbols);
+        if (verdict.accepted) {
+          this.universeAt = this.now();
+          this.applyUniverse(result.symbols, result.rejected, true);
+          this.scheduleRefresh(this.refreshEveryMs);
+          return;
+        }
+        this.deps.log('universe-rejected', { reason: verdict.reason });
+        if (prevSymbols.length > 0) {
+          this.applyUniverse(prevSymbols, [], true);
+          this.scheduleRefresh(REFRESH_RETRY_MS);
+          return;
+        }
+        this.deps.log('universe-failed', { error: verdict.reason });
+      } else {
+        this.deps.log('universe-failed', { error: result.error });
+        if (prevSymbols.length > 0) {
+          this.applyUniverse(prevSymbols, [], true);
+          this.scheduleRefresh(REFRESH_RETRY_MS);
+          return;
+        }
+      }
+
+      await this.waitStartRetry(START_RETRY_MS);
+    }
+  }
+
+  private async doStop(signal: string): Promise<void> {
+    this.stopping = true;
+    this.deps.log('stopping', { signal });
+
+    if (this.tickTimer) clearInterval(this.tickTimer);
+    this.tickTimer = null;
+    if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
+    this.heartbeatTimer = null;
+    if (this.refreshTimer) clearTimeout(this.refreshTimer);
+    this.refreshTimer = null;
+    if (this.startRetryTimer) clearTimeout(this.startRetryTimer);
+    this.startRetryTimer = null;
+    if (this.startRetryResolve) {
+      const resolve = this.startRetryResolve;
+      this.startRetryResolve = null;
+      resolve();
+    }
+
+    this.finalCoveredUntil = this.computeCoveredUntil();
+    const now = this.now();
+
+    for (const shard of this.shards) {
+      shard.conn?.stop();
+      shard.conn = null;
+      shard.subscribed.clear();
+      shard.pending.clear();
+    }
+
+    for (const shard of this.shards) {
+      if (shard.openGap) {
+        this.writeGap({
+          t: now,
+          reason: shard.openGap.reason,
+          conn: shard.index,
+          symbols: [...shard.symbols],
+          from: shard.openGap.from,
+          to: now,
+        });
+        shard.openGap = null;
+      }
+    }
+
+    for (const shard of this.shards) {
+      for (const [sym, failedSince] of shard.failed) {
+        this.writeGap({
+          t: now,
+          reason: 'subscribe-failed',
+          conn: shard.index,
+          symbols: [sym],
+          from: failedSince,
+          to: now,
+        });
+      }
+      shard.failed.clear();
+    }
+
+    this.stopped = true;
+    if (this.resumeLoaded) this.sink.writeHeartbeat(this.buildHeartbeat(true, this.finalCoveredUntil));
+    await this.sink.closeAll();
+    this.deps.log('stopped', { accepted: this.sink.accepted, rowsRefused: this.sink.refused });
+  }
+
+  private waitStartRetry(ms: number): Promise<void> {
+    if (this.stopping) return Promise.resolve();
+    return new Promise<void>((resolve) => {
+      this.startRetryResolve = resolve;
+      this.startRetryTimer = setTimeout(() => {
+        this.startRetryTimer = null;
+        this.startRetryResolve = null;
+        resolve();
+      }, ms);
+    });
+  }
+
+  private scheduleRefresh(delayMs: number): void {
+    if (this.stopping) return;
+    if (this.refreshTimer) clearTimeout(this.refreshTimer);
+    this.refreshTimer = setTimeout(() => {
+      this.refreshTimer = null;
+      void this.doRefresh();
+    }, delayMs);
+  }
+
+  private async doRefresh(): Promise<void> {
+    if (this.stopping || this.refreshInFlight) return;
+    this.refreshInFlight = true;
+    try {
+      const result = await fetchUniverse(this.deps.fetchFn, this.now);
+      if (this.stopping) return;
+
+      for (const page of result.pages) {
+        this.sink.write(INSTRUMENT_STREAM, page.t, page);
+      }
+
+      if (!result.ok) {
+        this.deps.log('universe-failed', { error: result.error });
+        this.scheduleRefresh(REFRESH_RETRY_MS);
+        return;
+      }
+
+      const verdict = acceptUniverse(this.symbols, result.symbols);
+      if (!verdict.accepted) {
+        this.deps.log('universe-rejected', { reason: verdict.reason });
+        this.scheduleRefresh(REFRESH_RETRY_MS);
+        return;
+      }
+
+      this.universeAt = this.now();
+      this.applyUniverse(result.symbols, result.rejected, false);
+      this.scheduleRefresh(this.refreshEveryMs);
+    } catch (err) {
+      this.deps.log('universe-failed', { error: errorMessage(err) });
+      if (!this.stopping) {
+        this.scheduleRefresh(REFRESH_RETRY_MS);
+      }
+    } finally {
+      this.refreshInFlight = false;
+    }
+  }
+
+  // --- Sharding and Universe Application -----------------------------------
+
+  private applyUniverse(nextSymbols: string[], rejected: string[], isInitial: boolean): void {
+    const now = this.now();
+    const existing = this.shards.map((s) => s.symbols);
+    const plan = planShards(nextSymbols, existing);
+
+    if (isInitial || !sameList(this.symbols, nextSymbols)) {
+      const line: UniverseLine = {
+        t: now,
+        event: 'universe',
+        symbols: [...nextSymbols],
+        added: plan.added,
+        removed: plan.removed,
+        rejected: [...rejected],
+      };
+      this.sink.appendLine('universe.jsonl', line);
+    }
+
+    this.symbols = [...nextSymbols];
+
+    for (let i = 0; i < plan.shards.length; i++) {
+      const newSyms = plan.shards[i];
+      if (i >= this.shards.length) {
+        const shard: ShardState = {
+          index: i,
+          symbols: [...newSyms],
+          conn: null,
+          everLive: false,
+          subscribed: new Set(),
+          pending: new Map(),
+          failed: new Map(),
+          openGap: null,
+          pendingLostReason: null,
+        };
+        this.shards.push(shard);
+        if (newSyms.length > 0) {
+          this.startShardConnection(shard);
+        }
+        continue;
+      }
+
+      const shard = this.shards[i];
+      const prevSet = new Set(shard.symbols);
+      const nextSet = new Set(newSyms);
+      const removedOnShard = shard.symbols.filter((s) => !nextSet.has(s));
+      const addedOnShard = newSyms.filter((s) => !prevSet.has(s));
+      const wasEmpty = shard.symbols.length === 0;
+      shard.symbols = [...newSyms];
+
+      if (newSyms.length === 0) {
+        if (!wasEmpty) {
+          if (shard.openGap) {
+            this.writeGap({
+              t: now,
+              reason: shard.openGap.reason,
+              conn: shard.index,
+              symbols: removedOnShard,
+              from: shard.openGap.from,
+              to: now,
+            });
+            shard.openGap = null;
+          }
+          shard.conn?.stop();
+          shard.conn = null;
+          shard.subscribed.clear();
+          shard.pending.clear();
+          shard.failed.clear();
+          shard.everLive = false;
+        }
+        continue;
+      }
+
+      if (wasEmpty) {
+        this.startShardConnection(shard);
+        continue;
+      }
+
+      // The gap row written when the connection is complete again no longer names a removed symbol.
+      if (shard.openGap && removedOnShard.length > 0) {
+        this.writeGap({
+          t: now,
+          reason: shard.openGap.reason,
+          conn: shard.index,
+          symbols: removedOnShard,
+          from: shard.openGap.from,
+          to: now,
+        });
+      }
+
+      for (const sym of removedOnShard) {
+        shard.subscribed.delete(sym);
+        shard.failed.delete(sym);
+      }
+
+      if (shard.conn && shard.conn.connected) {
+        if (removedOnShard.length > 0) {
+          this.sendUnsubscribeBatches(shard, removedOnShard);
+        }
+        if (addedOnShard.length > 0) {
+          this.sendSubscribeBatches(shard, addedOnShard, now);
+        }
+        if (!isInitial) {
+          for (const sym of shard.failed.keys()) {
+            if (!this.hasPendingSymbol(shard, sym)) {
+              this.sendSubscribe(shard, [sym], now);
+            }
+          }
+        }
+        this.maybeCompleteShard(shard, now);
+      }
+    }
+  }
+
+  private startShardConnection(shard: ShardState): void {
+    const conn = new ReconnectingConnection({
+      name: `bybit-${shard.index}`,
+      url: BYBIT_LINEAR_WS,
+      socketFactory: this.deps.socketFactory,
+      now: this.now,
+      random: this.deps.random,
+      log: this.deps.log,
+      config: {
+        keepaliveEveryMs: PING_EVERY_MS,
+        keepaliveMessage: PING_MESSAGE,
+        staleAfterMs: STALE_AFTER_MS,
+      },
+      onOpen: () => this.handleOpen(shard),
+      onFrame: (data, recv) => this.handleFrame(shard, data, recv),
+      onLost: (info) => this.handleLost(shard, info),
+      onGapClosed: () => undefined,
+    });
+    shard.conn = conn;
+    conn.start();
+  }
+
+  // --- Connection Handlers -------------------------------------------------
+
+  private handleOpen(shard: ShardState): void {
+    shard.subscribed.clear();
+    shard.pending.clear();
+    if (shard.symbols.length === 0) return;
+    this.sendSubscribeBatches(shard, shard.symbols, this.now());
+  }
+
+  private handleFrame(shard: ShardState, data: string, recv: number): void {
+    this.framesLastMinute++;
+    this.sink.write(DATA_STREAM, recv, { t: recv, conn: shard.index, raw: data });
+
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(data);
+    } catch {
+      return;
+    }
+    if (!isPlainObject(parsed)) return;
+
+    try {
+      if (typeof parsed.topic === 'string' && parsed.topic.startsWith(TOPIC_PREFIX) && Array.isArray(parsed.data)) {
+        this.liquidationsLastMinute += parsed.data.length;
+        for (const entry of parsed.data) {
+          if (isPlainObject(entry) && typeof entry.T === 'number' && Number.isFinite(entry.T)) {
+            this.lagsLastMinute.push(recv - entry.T);
+          }
+        }
+      }
+
+      if (parsed.op === 'subscribe' && typeof parsed.req_id === 'string') {
+        this.handleSubscribeAck(shard, parsed, recv);
+      }
+    } catch (err) {
+      this.deps.log('frame-handle-error', { conn: shard.index, error: errorMessage(err) });
+    }
+  }
+
+  private handleSubscribeAck(shard: ShardState, parsed: Record<string, unknown>, recv: number): void {
+    const reqId = parsed.req_id as string;
+    const pending = shard.pending.get(reqId);
+    if (!pending) return;
+    shard.pending.delete(reqId);
+
+    const retMsg = typeof parsed.ret_msg === 'string' ? parsed.ret_msg : '';
+    const ok = parsed.success === true || /already subscribed/i.test(retMsg);
+    const shardSet = new Set(shard.symbols);
+    const activeSymbols = pending.symbols.filter((s) => shardSet.has(s));
+
+    if (ok) {
+      if (activeSymbols.length > 0) {
+        for (const sym of activeSymbols) {
+          shard.subscribed.add(sym);
+          const failedSince = shard.failed.get(sym);
+          if (failedSince !== undefined) {
+            this.writeGap({
+              t: recv,
+              reason: 'subscribe-failed',
+              conn: shard.index,
+              symbols: [sym],
+              from: failedSince,
+              to: recv,
+            });
+            shard.failed.delete(sym);
+          }
+        }
+        this.sink.appendLine('universe.jsonl', {
+          t: recv,
+          event: 'subscribed',
+          conn: shard.index,
+          symbols: activeSymbols,
+        });
+      }
+    } else {
+      this.deps.log('subscribe-rejected', {
+        conn: shard.index,
+        reqId,
+        ret_msg: retMsg,
+        symbols: pending.symbols,
+      });
+      if (pending.symbols.length > 1) {
+        for (const sym of activeSymbols) {
+          this.sendSubscribe(shard, [sym], recv);
+        }
+      } else if (activeSymbols.length === 1) {
+        const sym = activeSymbols[0];
+        const from = shard.failed.get(sym) ?? shard.openGap?.from ?? recv;
+        shard.failed.set(sym, recv);
+        this.writeGap({
+          t: recv,
+          reason: 'subscribe-failed',
+          conn: shard.index,
+          symbols: [sym],
+          from,
+          to: recv,
+        });
+      }
+    }
+
+    this.maybeCompleteShard(shard, recv);
+  }
+
+  private handleLost(shard: ShardState, info: LostInfo): void {
+    const reason: RecorderGapReason = shard.pendingLostReason ?? info.reason;
+    shard.pendingLostReason = null;
+    // A connection that had any symbol confirmed had coverage to lose, complete or not.
+    const hadCoverage = shard.everLive || shard.subscribed.size > 0;
+    if (hadCoverage && shard.openGap === null) {
+      shard.openGap = { reason, from: info.lastFrameAt };
+    }
+    shard.subscribed.clear();
+    shard.pending.clear();
+  }
+
+  // --- Subscribe / Unsubscribe Helpers -------------------------------------
+
+  private sendSubscribeBatches(shard: ShardState, symbols: readonly string[], now: number): void {
+    for (const batch of chunkArray(symbols, SUBSCRIBE_BATCH)) {
+      this.sendSubscribe(shard, batch, now);
+    }
+  }
+
+  private sendSubscribe(shard: ShardState, symbols: readonly string[], now: number): void {
+    if (!shard.conn || symbols.length === 0) return;
+    const reqId = `s${shard.index}-${++this.reqSeq}`;
+    shard.pending.set(reqId, { reqId, symbols: [...symbols], sentAt: now });
+    shard.conn.send(
+      JSON.stringify({
+        op: 'subscribe',
+        req_id: reqId,
+        args: symbols.map((s) => `${TOPIC_PREFIX}${s}`),
+      })
+    );
+  }
+
+  private sendUnsubscribeBatches(shard: ShardState, symbols: readonly string[]): void {
+    if (!shard.conn) return;
+    for (const batch of chunkArray(symbols, SUBSCRIBE_BATCH)) {
+      const reqId = `u${shard.index}-${++this.reqSeq}`;
+      shard.conn.send(
+        JSON.stringify({
+          op: 'unsubscribe',
+          req_id: reqId,
+          args: batch.map((s) => `${TOPIC_PREFIX}${s}`),
+        })
+      );
+    }
+  }
+
+  private hasPendingSymbol(shard: ShardState, symbol: string): boolean {
+    for (const req of shard.pending.values()) {
+      if (req.symbols.includes(symbol)) return true;
+    }
+    return false;
+  }
+
+  private isShardComplete(shard: ShardState): boolean {
+    if (shard.symbols.length === 0 || !shard.conn || !shard.conn.connected) return false;
+    if (shard.pending.size > 0) return false;
+    return shard.symbols.every((s) => shard.subscribed.has(s) || shard.failed.has(s));
+  }
+
+  private maybeCompleteShard(shard: ShardState, now: number): void {
+    if (!this.isShardComplete(shard)) return;
+    shard.everLive = true;
+    if (shard.openGap) {
+      this.writeGap({
+        t: now,
+        reason: shard.openGap.reason,
+        conn: shard.index,
+        symbols: [...shard.symbols],
+        from: shard.openGap.from,
+        to: now,
+      });
+      shard.openGap = null;
+    }
+    if (!this.everAllComplete) {
+      const nonEmpty = this.shards.filter((s) => s.symbols.length > 0);
+      if (nonEmpty.length > 0 && nonEmpty.every((s) => this.isShardComplete(s))) {
+        this.everAllComplete = true;
+        if (this.carriedFrom !== null) {
+          this.writeGap({
+            t: now,
+            reason: 'process-start',
+            conn: null,
+            symbols: null,
+            from: this.carriedFrom,
+            to: now,
+          });
+        }
+        this.lastCoveredUntil = this.computeCoveredUntil();
+      }
+    }
+  }
+
+  // --- Tick, Heartbeat, and Gaps -------------------------------------------
+
+  private tick(): void {
+    if (this.stopping) return;
+    const now = this.now();
+
+    if (!this.sink.diskFloorActive) {
+      this.lastCoveredUntil = this.computeCoveredUntil();
+    }
+
+    this.sink.tick(now);
+
+    for (const shard of this.shards) {
+      if (shard.symbols.length === 0 || !shard.conn || !shard.conn.connected) continue;
+      let timedOut: PendingSubscribe | null = null;
+      for (const req of shard.pending.values()) {
+        if (now - req.sentAt >= ACK_TIMEOUT_MS) {
+          timedOut = req;
+          break;
+        }
+      }
+      if (timedOut) {
+        this.deps.log('subscribe-timeout', {
+          conn: shard.index,
+          reqId: timedOut.reqId,
+          symbols: timedOut.symbols,
+        });
+        shard.pendingLostReason = 'subscribe-timeout';
+        shard.conn.forceReconnect('stale');
+        shard.pendingLostReason = null;
+      }
+    }
+  }
+
+  private computeCoveredUntil(): number | null {
+    let result: number | null;
+    if (!this.everAllComplete) {
+      result = this.carriedFrom;
+    } else if (this.sink.diskFloorActive) {
+      result = this.lastCoveredUntil;
+    } else {
+      const nonEmpty = this.shards.filter((s) => s.symbols.length > 0);
+      if (nonEmpty.length === 0) {
+        result = this.lastCoveredUntil;
+      } else {
+        let min: number | null = null;
+        for (const shard of nonEmpty) {
+          let value: number | null;
+          if (shard.openGap) {
+            value = shard.openGap.from;
+          } else if (!shard.everLive) {
+            value = this.lastCoveredUntil;
+          } else {
+            value = shard.conn ? shard.conn.lastFrame : this.lastCoveredUntil;
+          }
+          if (value !== null) {
+            min = min === null ? value : Math.min(min, value);
+          }
+        }
+        result = min;
+      }
+    }
+
+    // Also when nothing else is known yet: after a crash the next start must begin no later than an open gap.
+    for (const shard of this.shards) {
+      if (shard.symbols.length > 0 && shard.openGap) {
+        result = result === null ? shard.openGap.from : Math.min(result, shard.openGap.from);
+      }
+    }
+    return result;
+  }
+
+  private buildHeartbeat(stopped: boolean, coveredUntil: number | null): BybitHeartbeat {
+    const nonEmpty = this.shards.filter((s) => s.symbols.length > 0);
+    let shardsConnected = 0;
+    let shardsLive = 0;
+    let subscribed = 0;
+    const failedSet = new Set<string>();
+
+    for (const shard of nonEmpty) {
+      if (shard.conn?.connected) shardsConnected++;
+      if (this.isShardComplete(shard)) shardsLive++;
+      subscribed += shard.subscribed.size;
+      for (const sym of shard.failed.keys()) {
+        failedSet.add(sym);
+      }
+    }
+
+    let lagMsP50: number | null = null;
+    let lagMsP99: number | null = null;
+    let lagMsMax: number | null = null;
+    if (this.lagsLastMinute.length > 0) {
+      const sorted = [...this.lagsLastMinute].sort((a, b) => a - b);
+      lagMsP50 = nearestRankPercentile(sorted, 50);
+      lagMsP99 = nearestRankPercentile(sorted, 99);
+      lagMsMax = sorted[sorted.length - 1];
+    }
+
+    return {
+      t: this.now(),
+      rev: this.rev,
+      startedAt: this.startedAt,
+      coveredUntil,
+      universeAt: this.universeAt,
+      symbols: [...(this.symbols.length > 0 ? this.symbols : this.carriedSymbols)],
+      shards: nonEmpty.length,
+      shardsConnected,
+      shardsLive,
+      subscribed,
+      failed: Array.from(failedSet).sort(),
+      framesLastMinute: this.framesLastMinute,
+      liquidationsLastMinute: this.liquidationsLastMinute,
+      lagMsP50,
+      lagMsP99,
+      lagMsMax,
+      rowsRefused: this.sink.refused,
+      diskFloor: this.sink.diskFloorActive,
+      freeGb: this.sink.freeGb,
+      stopped,
+    };
+  }
+
+  private emitHeartbeat(stopped: boolean): void {
+    const coveredUntil = this.computeCoveredUntil();
+    if (!this.sink.diskFloorActive) {
+      this.lastCoveredUntil = coveredUntil;
+    }
+    const beat = this.buildHeartbeat(stopped, coveredUntil);
+    this.sink.writeHeartbeat(beat);
+    const { symbols, ...rest } = beat;
+    this.deps.log('heartbeat', { ...rest, symbolCount: symbols.length });
+    this.framesLastMinute = 0;
+    this.liquidationsLastMinute = 0;
+    this.lagsLastMinute = [];
+  }
+
+  private handleSinkGap(gap: SinkGap): void {
+    this.writeGap({
+      t: this.now(),
+      reason: gap.reason,
+      conn: null,
+      symbols: null,
+      from: gap.from,
+      to: gap.to,
+      ...(gap.stream !== undefined ? { stream: gap.stream } : {}),
+      ...(gap.file !== undefined ? { file: gap.file } : {}),
+    });
+  }
+
+  private writeGap(gap: RecorderGap): void {
+    const row: RecorderGap = {
+      t: gap.t,
+      reason: gap.reason,
+      conn: gap.conn,
+      symbols: gap.symbols,
+      from: gap.from,
+      to: gap.to,
+      ...(gap.stream !== undefined ? { stream: gap.stream } : {}),
+      ...(gap.file !== undefined ? { file: gap.file } : {}),
+    };
+    this.sink.appendLine('gaps.jsonl', row);
+  }
+}
+
+// --- CLI -------------------------------------------------------------------
+
+function parseWholeNumber(flag: string, raw: string | undefined, min: number, max: number): number {
+  if (raw === undefined || raw.startsWith('--')) {
+    throw new Error(`missing value for ${flag}`);
+  }
+  if (!/^\d+$/.test(raw)) {
+    throw new Error(`${flag} must be a whole number, got "${raw}"`);
+  }
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value < min || value > max) {
+    throw new Error(`${flag} must be ${min} to ${max}, got ${value}`);
+  }
+  return value;
+}
+
+export function parseArgs(argv: string[]): { out: string; refreshHours: number; minFreeGb: number } {
+  let out: string | undefined;
+  let refreshHours = DEFAULT_REFRESH_HOURS;
+  let minFreeGb = DEFAULT_MIN_FREE_GB;
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (!arg.startsWith('--')) {
+      throw new Error(`unexpected argument: ${arg}`);
+    }
+    const next = argv[i + 1];
+    if (arg === '--out') {
+      if (next === undefined || next.startsWith('--') || next.trim() === '') {
+        throw new Error('missing value for --out');
+      }
+      out = next;
+      i++;
+    } else if (arg === '--refresh-hours') {
+      refreshHours = parseWholeNumber(arg, next, 1, 24);
+      i++;
+    } else if (arg === '--min-free-gb') {
+      minFreeGb = parseWholeNumber(arg, next, 0, 1000);
+      i++;
+    } else {
+      throw new Error(`unknown flag: ${arg}`);
+    }
+  }
+
+  if (!out) {
+    throw new Error('--out is required');
+  }
+
+  return { out, refreshHours, minFreeGb };
+}
+
+export async function main(argv: string[] = process.argv.slice(2)): Promise<number> {
+  const args = parseArgs(argv);
+  const Ctor = (globalThis as { WebSocket?: TapeWebSocketConstructor }).WebSocket;
+  if (!Ctor) {
+    throw new Error('No global WebSocket: the recorder needs Node 22 or later');
+  }
+  if (typeof globalThis.fetch !== 'function') {
+    throw new Error('No global fetch');
+  }
+
+  const now = () => Date.now();
+  const log: SinkLogFn = (event, fields) => {
+    console.log(JSON.stringify({ ts: new Date(now()).toISOString(), event, ...fields }));
+  };
+
+  const rev = process.env.RECORDER_REV?.trim() || null;
+
+  const recorder = new BybitLiquidationRecorder({
+    dir: path.join(path.resolve(args.out), RECORDER_DIR),
+    socketFactory: tapeSocketFactory(Ctor),
+    fetchFn: (url, init) => fetch(url, init),
+    log,
+    now,
+    refreshEveryMs: args.refreshHours * 3_600_000,
+    minFreeBytes: args.minFreeGb * 1024 ** 3,
+    rev,
+  });
+
+  return new Promise<number>((resolve) => {
+    let settled = false;
+    let signalled = false;
+
+    const finish = (code: number) => {
+      if (settled) return;
+      settled = true;
+      process.off('SIGTERM', onSignal);
+      process.off('SIGINT', onSignal);
+      resolve(code);
+    };
+
+    const onSignal = (signal: NodeJS.Signals) => {
+      if (signalled) {
+        console.error(JSON.stringify({ ts: new Date(now()).toISOString(), event: 'forced-exit', signal }));
+        process.exit(1);
+      }
+      signalled = true;
+      recorder.stop(signal).then(
+        () => finish(0),
+        (err) => {
+          console.error(
+            JSON.stringify({ ts: new Date(now()).toISOString(), event: 'stop-error', error: errorMessage(err) })
+          );
+          finish(1);
+        }
+      );
+    };
+
+    process.on('SIGTERM', onSignal);
+    process.on('SIGINT', onSignal);
+
+    recorder.start().catch((err) => {
+      log('start-error', { error: errorMessage(err) });
+      void recorder.stop('start-error').then(
+        () => finish(1),
+        () => finish(1)
+      );
+    });
+  });
+}
+
+if (require.main === module) {
+  main()
+    .then((code) => process.exit(code))
+    .catch((err) => {
+      console.error(JSON.stringify({ event: 'fatal', error: errorMessage(err) }));
+      process.exit(1);
+    });
+}
