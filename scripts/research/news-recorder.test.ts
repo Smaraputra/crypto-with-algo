@@ -333,10 +333,14 @@ describe('news-recorder: parsers', () => {
     ]);
     for (const bad of [{}, { data: [] }, { data: [{}] }]) expect(parseOkx(bad)).toBeNull();
     expect(parseOkx({ data: [{ details: [] }] })).toEqual({ items: [], skipped: 0 });
+    const second = { ...okxJson.data[0].details[0], url: 'https://www.okx.com/help/second', title: 'Second' };
+    expect(parseOkx({ data: [okxJson.data[0], { details: [second] }] })!.items.map((i) => i.title)).toEqual(['OKX Africa P2P Social Sharing Campaign', 'Second']);
+    expect(parseOkx({ data: [okxJson.data[0], {}] })).toBeNull();
+    expect(parseOkx({ data: [okxJson.data[0], 'x'] })).toBeNull();
   });
 
   it('parseBinance keys on the numeric id and builds the url from the code', () => {
-    expect(parseBinance(binanceJson)!.items).toEqual([
+    expect(parseBinance(binanceJson, 161)!.items).toEqual([
       {
         id: '290397',
         titleHash: titleHash('Notice of Removal of Spot Trading Pairs - 2026-11-20'),
@@ -347,8 +351,15 @@ describe('news-recorder: parsers', () => {
         summary: '',
       },
     ]);
-    for (const bad of [{}, { data: {} }, { data: { catalogs: [] } }, { data: { catalogs: [{}] } }]) expect(parseBinance(bad)).toBeNull();
-    const noId = parseBinance({ data: { catalogs: [{ catalogName: 'C', articles: [{ code: 'abc', title: 'T' }, { title: 'U' }, { id: 9 }] }] } });
+    for (const bad of [{}, { data: {} }, { data: { catalogs: [] } }, { data: { catalogs: [{}] } }, { data: { catalogs: [{ catalogId: 161 }] } }]) {
+      expect(parseBinance(bad, 161)).toBeNull();
+    }
+    const listings = { catalogId: 48, catalogName: 'New Cryptocurrency Listing', articles: [{ id: 7, code: 'n', title: 'Listing' }] };
+    expect(parseBinance({ data: { catalogs: [binanceJson.data.catalogs[0], listings] } }, 48)!.items.map((i) => [i.title, i.categories])).toEqual([
+      ['Listing', ['New Cryptocurrency Listing']],
+    ]);
+    expect(parseBinance(binanceJson, 48)).toBeNull();
+    const noId = parseBinance({ data: { catalogs: [{ catalogId: 161, catalogName: 'C', articles: [{ code: 'abc', title: 'T' }, { title: 'U' }, { id: 9 }] }] } }, 161);
     expect(noId!.items.map((i) => [i.id, i.title, i.url])).toEqual([
       ['abc', 'T', 'https://www.binance.com/en/support/announcement/abc'],
       ['U', 'U', ''],
@@ -368,7 +379,8 @@ describe('news-recorder: parsers', () => {
 
     const pinned = parseUpbit({ data: { fixed_notices: [{ id: 1, title: 'Pinned' }], notices: [{ id: 2, title: 'Plain' }] } });
     expect(pinned!.items.map((i) => i.id)).toEqual(['1', '2']);
-    expect(parseUpbit({ data: { fixed_notices: 'x', notices: [{ id: 2, title: 'Plain' }] } })!.items.map((i) => i.id)).toEqual(['2']);
+    expect(parseUpbit({ data: { fixed_notices: null, notices: [{ id: 2, title: 'Plain' }] } })!.items.map((i) => i.id)).toEqual(['2']);
+    for (const fixed of ['x', {}, 3]) expect(parseUpbit({ data: { fixed_notices: fixed, notices: [{ id: 2, title: 'Plain' }] } })).toBeNull();
   });
 
   it('apiProblem reads each exchange error envelope', () => {
@@ -496,7 +508,7 @@ describe('news-recorder: state', () => {
     expect(SEEN_TTL_MS).toBe(3_888_000_000);
   });
 
-  it('loadState and saveState round trip, and invalid content is moved aside', () => {
+  it('loadState and saveState round trip, and invalid content is copied aside', () => {
     const dir = makeTempDir();
     const path = join(dir, 'sub', 'state.json');
     expect(loadState(path, 5)).toEqual({ state: emptyState(), corrupt: false });
@@ -529,8 +541,10 @@ describe('news-recorder: state', () => {
     for (const content of invalid) {
       writeFileSync(path, content);
       expect(loadState(path, now), content).toEqual({ state: emptyState(), corrupt: true });
-      expect(existsSync(path), content).toBe(false);
       expect(readFileSync(`${path}.corrupt-${now}`, 'utf8')).toBe(content);
+      // A run that stops before it appends must find the same corruption again.
+      expect(readFileSync(path, 'utf8'), content).toBe(content);
+      expect(loadState(path, now), content).toEqual({ state: emptyState(), corrupt: true });
     }
   });
 
@@ -570,8 +584,12 @@ describe('news-recorder: fetchSource', () => {
                 controller.enqueue(bytes.slice(0, 40));
                 return;
               }
+              if (pulls === 2) {
+                clock = 800;
+                controller.enqueue(bytes.slice(40));
+                return;
+              }
               clock = 900;
-              controller.enqueue(bytes.slice(40));
               controller.close();
             },
           },
@@ -650,6 +668,8 @@ describe('news-recorder: fetchSource', () => {
     expect(decodeUtf8(bytesOf('x'), 'text/xml; charset=ISO-8859-1')).toEqual({ problem: 'unsupported_encoding' });
     expect(decodeUtf8(bytesOf("<?xml version='1.0' encoding='windows-1252'?><rss/>"), 'text/xml')).toEqual({ problem: 'unsupported_encoding' });
     expect(decodeUtf8(new Uint8Array([0xef, 0xbb, 0xbf, ...bytesOf('<?xml version="1.0" encoding="latin1"?><a/>')]), null)).toEqual({ problem: 'unsupported_encoding' });
+    const padded = `<?xml version="1.0"${' '.repeat(400)}encoding="ISO-8859-1"?><a/>`;
+    expect(decodeUtf8(bytesOf(padded), null)).toEqual({ problem: 'unsupported_encoding' });
     // Latin-1 bytes without a declaration are refused, not turned into replacement characters.
     expect(decodeUtf8(new Uint8Array([0x63, 0x61, 0x66, 0xe9]), null)).toEqual({ problem: 'invalid_encoding' });
   });
@@ -682,6 +702,14 @@ describe('news-recorder: fetchSource', () => {
       [A, ok(rssDoc(many(MAX_ITEMS_PER_POLL + 1))), 'too_many', 0],
       [A, ok(rssDoc(many(MAX_ITEMS_PER_POLL) + emptyItem)), 'too_many', 1],
       [A, ok('x'.repeat(MAX_BODY_BYTES + 1)), 'too_large', 0],
+      // An item anywhere but in the channel's own list would be dropped now and look new later.
+      [A, ok(rssDoc(`<item><title>a</title><link>https://example.com/a</link>${rssItem('b', 'https://example.com/b')}</item>`)), 'invalid_shape', 0],
+      [A, ok(rssDoc(rssItem('a', 'https://example.com/a')).replace('</channel>', `</channel>${rssItem('b', 'https://example.com/b')}`)), 'invalid_shape', 0],
+      [A, ok(rssDoc(`${rssItem('a', 'https://example.com/a')}<group>${rssItem('b', 'https://example.com/b')}</group>`)), 'invalid_shape', 0],
+      // A part of a body is not the list.
+      [A, () => new Response(rssXml, { status: 206 }), 206, 0],
+      [A, ok(rssDoc(emptyItem.repeat(MAX_ITEMS_PER_POLL + 1))), 'too_many', MAX_ITEMS_PER_POLL + 1],
+      [{ source: 'Bn', kind: 'binance', url: 'https://d.test/q?catalogId=48' }, okJson(binanceJson), 'invalid_shape', 0],
       [A, withType(rssXml, 'application/rss+xml; charset=ISO-8859-1'), 'unsupported_encoding', 0],
       [A, () => new Response(new Uint8Array([0x3c, 0x72, 0x73, 0x73, 0x3e, 0xe9]), { status: 200 }), 'invalid_encoding', 0],
       [B, ok('<html>'), 'invalid_json', 0],
@@ -705,6 +733,8 @@ describe('news-recorder: fetchSource', () => {
     const partly = await fetchSource(B, fakeFetch({ [B.url]: okJson({ code: '0', data: [{ details: [{ annType: 'x' }, okxJson.data[0].details[0]] }] }) }).fetchFn, () => 1);
     expect(partly).toMatchObject({ status: 'ok', skipped: 1 });
     expect(partly.raw).toHaveLength(1);
+    const asked: NewsSource = { source: 'Bn', kind: 'binance', url: 'https://d.test/q?catalogId=161' };
+    expect(await fetchSource(asked, fakeFetch({ [asked.url]: okJson(binanceJson) }).fetchFn, () => 1)).toMatchObject({ status: 'ok', skipped: 0 });
     // A declared UTF-8 body is read.
     expect((await fetchSource(A, fakeFetch({ [A.url]: withType(rssXml, 'application/rss+xml; charset=UTF-8') }).fetchFn, () => 1)).status).toBe('ok');
   });
@@ -804,10 +834,10 @@ describe('news-recorder: runOnce', () => {
     const file = dayFilePath(dir, DAY);
     expect(file).toBe(join(dir, 'news-items', '2026-11-29.jsonl'));
     expect(tailIsTorn(file)).toBe(false);
-    expect(repairTornTail(dir, DAY)).toBe(false);
+    expect(repairTornTail(dir)).toBe(false);
     mkdirSync(join(dir, 'news-items'), { recursive: true, mode: 0o755 });
     chmodSync(join(dir, 'news-items'), 0o755);
-    expect(repairTornTail(dir, DAY)).toBe(false);
+    expect(repairTornTail(dir)).toBe(false);
     writeFileSync(file, '');
     expect(tailIsTorn(file)).toBe(false);
     writeFileSync(file, '{"manifest":true}\n{"key":"abc","tit');
@@ -834,27 +864,39 @@ describe('news-recorder: runOnce', () => {
     expect(after.manifest.tornTail).toBe(true);
     expect(readLines(file).at(-1)).toBe('{"key":"zzz"');
     expect(readJsonLines(dayFilePath(dir, nextDay))).toEqual([after.manifest]);
-    expect(repairTornTail(dir, nextDay)).toBe(false);
+    expect(repairTornTail(dir)).toBe(false);
 
     // After a step of the clock back across midnight the run appends to the OLDER file, which
     // is checked too, not only the newest one.
     const newest = dayFilePath(dir, nextDay);
     writeFileSync(file, readFileSync(file, 'utf8') + '{"key":"old"');
     const newestBefore = readFileSync(newest, 'utf8');
-    expect(repairTornTail(dir, DAY)).toBe(true);
+    expect(repairTornTail(dir)).toBe(true);
     expect(readFileSync(file, 'utf8').endsWith('{"key":"old"\n')).toBe(true);
     expect(readFileSync(newest, 'utf8')).toBe(newestBefore);
 
     // Both are ended when both are torn, and an intact older file is left alone otherwise.
     writeFileSync(newest, newestBefore + '{"key":"new"');
     writeFileSync(file, readFileSync(file, 'utf8') + '{"key":"again"');
-    expect(repairTornTail(dir, DAY)).toBe(true);
+    expect(repairTornTail(dir)).toBe(true);
     expect(tailIsTorn(newest)).toBe(false);
     expect(tailIsTorn(file)).toBe(false);
     writeFileSync(newest, readFileSync(newest, 'utf8') + '{"key":"last"');
     const olderBefore = readFileSync(file, 'utf8');
-    expect(repairTornTail(dir, nextDay)).toBe(true);
+    expect(repairTornTail(dir)).toBe(true);
     expect(readFileSync(file, 'utf8')).toBe(olderBefore);
+  });
+
+  it('ends a torn line in any day file, also one that is neither the newest nor the target', () => {
+    const dir = makeTempDir();
+    mkdirSync(join(dir, 'news-items'), { recursive: true });
+    const middle = dayFilePath(dir, DAY + 86_400_000);
+    writeFileSync(dayFilePath(dir, DAY), '{"a":1}\n');
+    writeFileSync(middle, '{"b":1}\n{"torn');
+    writeFileSync(dayFilePath(dir, DAY + 2 * 86_400_000), '{"c":1}\n');
+    expect(repairTornTail(dir)).toBe(true);
+    expect(readFileSync(middle, 'utf8')).toBe('{"b":1}\n{"torn\n');
+    expect(repairTornTail(dir)).toBe(false);
   });
 
   it('appendRun writes the manifest line then the items, in the day file of the run start', () => {

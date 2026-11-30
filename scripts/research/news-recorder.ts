@@ -16,8 +16,9 @@
  *   the run and the write itself, so a live reader of the file gets it later than `firstSeenAt`.
  * - `publishedAt` is the PUBLISHER's stamp (epoch ms), unverified and sometimes rounded to a day.
  *   It must never be used as the time the item became known.
- * - `prevPollAt` is the previous successful poll of the same SOURCE, nothing more. It does not say
- *   that this poll listed or did not list the key, and it is no proof of when an item was
+ * - `prevPollAt` is the previous successful poll of the same SOURCE that reached the saved state,
+ *   nothing more (a run that appended its rows and failed to save the state leaves an older one in
+ *   use). It does not say that this poll listed or did not list the key, and it is no proof of when an item was
  *   published: lists are cached, items get pinned, re-listed and forgotten. A test keeps a row only
  *   when `0 <= firstSeenAt - prevPollAt <= its bound`: a larger gap is an outage, a negative one a
  *   step of the host clock.
@@ -37,17 +38,21 @@
  * `key` is the sha256 of the source name and the item's full, uncapped identifier: the guid of an
  * RSS item (else its link, else its whole title), the url of a Bybit or OKX notice, the numeric id
  * of a Binance or Upbit notice. XML entities are decoded first, so an identifier is the same
- * whether the publisher escapes it or wraps it in CDATA. An item identified only by its title gets
- * a new key when the title changes. A key not listed for 45 days is forgotten, so an item
- * re-listed later is recorded again: a reader keeps the EARLIEST row per key over the whole
- * record, not per day.
+ * whether the publisher escapes it or wraps it in CDATA (an identifier written as text mixed with
+ * CDATA sections loses the white space between the parts). An item identified only by its title
+ * gets a new key when the title changes. A key not listed for 45 days, or among the oldest ones
+ * past MAX_SEEN keys, is forgotten, so an item re-listed later is recorded again. For the first
+ * appearance of an item a reader keeps the EARLIEST row per key over the whole record, not per
+ * day. Rows with `edit: true` carry later titles and are needed where the title matters.
  *
  * COMPLETENESS.
  * A source is ok only when its status is 'ok'. Other statuses: an HTTP status, 'timeout',
  * 'network_error', 'too_large' (the body passed MAX_BODY_BYTES and the read was stopped),
  * 'unsupported_encoding' (a declared charset other than UTF-8), 'invalid_encoding' (bytes that are
  * not UTF-8), 'invalid_xml' (an RSS body that is not well-formed XML, which a cut-off body never
- * is), 'invalid_json', 'invalid_shape', 'api_error:<code>' (an exchange error envelope, also with
+ * is), 'invalid_json', 'invalid_shape' (also an RSS body with an `item` anywhere but in the
+ * channel's own list, and an exchange list without the requested catalog or with an unreadable
+ * group), 'api_error:<code>' (an exchange error envelope, also with
  * HTTP 200), 'empty' (no usable item), 'too_many' (more than MAX_ITEMS_PER_POLL listed entries,
  * never cut silently) and 'deadline' (the run passed MAX_RUN_MS and the source was not polled). A
  * source that is not ok never moves its baseline: `prevPollAt` stays at the last successful poll.
@@ -63,15 +68,17 @@
  * script by hand against the live folder: use --dry-run or another --out.
  * Crash rule: the batch is appended and synced before the state is saved. A crash between the two
  * repeats still-listed items on the next run with a later `firstSeenAt`. A crash inside the append
- * leaves a fragment at the end of a day file: the next run ends that line and its manifest says
+ * leaves a fragment at the end of a day file: the next run ends that line, in any day file, and
+ * its manifest says
  * `tornTail: true` (a crash during that repair can lose the flag, so a reader treats every line
  * that is not valid JSON as a fragment). A manifest followed by fewer item lines than its
  * `freshTotal` is an incomplete batch.
  *
  * LIMITS.
  * Exchange lists are read one page deep. The state file is checked for shape and for times after
- * the run start (a state from the future is set aside as corrupt), not for truth. Syncs are best
- * effort against a host power loss.
+ * the run start (a state from the future counts as corrupt), not for truth. A corrupt state is
+ * copied aside and stays in place until a saved state replaces it, so a run that stops early
+ * reports it again. Syncs are best effort against a host power loss.
  *
  * Usage:
  *   npx tsx scripts/research/news-recorder.ts --out <DIR> [--dry-run]
@@ -81,6 +88,7 @@ import { createHash } from 'node:crypto';
 import {
   chmodSync,
   closeSync,
+  copyFileSync,
   existsSync,
   fstatSync,
   fsyncSync,
@@ -332,9 +340,22 @@ export function xmlIsWellFormed(xml: string): boolean {
   return XMLValidator.validate(xml) === true;
 }
 
+/** Every `item` element of a parsed document, at any depth. */
+function countItems(node: unknown): number {
+  if (Array.isArray(node)) return node.reduce<number>((sum, child) => sum + countItems(child), 0);
+  if (!isPlainObject(node)) return 0;
+  let count = 0;
+  for (const [name, child] of Object.entries(node)) {
+    if (name === 'item') count += Array.isArray(child) ? child.length : 1;
+    count += countItems(child);
+  }
+  return count;
+}
+
 /**
- * Parses an RSS 2.0 body. Null when it is not well-formed XML or has no rss channel. An item is
- * identified by its guid, else its link, else its whole title.
+ * Parses an RSS 2.0 body. Null when it is not well-formed XML, has no rss channel, or holds an
+ * `item` outside the channel's own list, which would otherwise be dropped without a trace. An item
+ * is identified by its guid, else its link, else its whole title.
  */
 export function parseRss(xml: string): Parsed | null {
   if (!xmlIsWellFormed(xml)) return null;
@@ -349,6 +370,7 @@ export function parseRss(xml: string): Parsed | null {
   if (!isPlainObject(channel)) return null;
 
   const rawItems: unknown[] = channel.item === undefined ? [] : Array.isArray(channel.item) ? channel.item : [channel.item];
+  if (countItems(doc) !== rawItems.length) return null;
   return collect(rawItems, (item) => {
     const guid = firstText(item.guid).trim();
     const link = firstText(item.link).trim();
@@ -380,9 +402,12 @@ export function parseBybit(json: unknown): Parsed | null {
 /** Parses the OKX announcement list. Null on an unexpected shape. */
 export function parseOkx(json: unknown): Parsed | null {
   if (!isPlainObject(json) || !Array.isArray(json.data) || json.data.length === 0) return null;
-  const first: unknown = json.data[0];
-  if (!isPlainObject(first) || !Array.isArray(first.details)) return null;
-  return collect(first.details, (d) => ({
+  const details: unknown[] = [];
+  for (const group of json.data as unknown[]) {
+    if (!isPlainObject(group) || !Array.isArray(group.details)) return null;
+    details.push(...(group.details as unknown[]));
+  }
+  return collect(details, (d) => ({
     id: d.url,
     title: d.title,
     url: d.url,
@@ -392,12 +417,10 @@ export function parseOkx(json: unknown): Parsed | null {
   }));
 }
 
-/** Parses one Binance announcement catalog. Null on an unexpected shape. */
-export function parseBinance(json: unknown): Parsed | null {
-  if (!isPlainObject(json) || !isPlainObject(json.data) || !Array.isArray(json.data.catalogs) || json.data.catalogs.length === 0) {
-    return null;
-  }
-  const catalog: unknown = json.data.catalogs[0];
+/** Parses the Binance announcement catalog `catalogId`. Null when the answer does not hold it. */
+export function parseBinance(json: unknown, catalogId: number): Parsed | null {
+  if (!isPlainObject(json) || !isPlainObject(json.data) || !Array.isArray(json.data.catalogs)) return null;
+  const catalog = (json.data.catalogs as unknown[]).find((c) => isPlainObject(c) && c.catalogId === catalogId);
   if (!isPlainObject(catalog) || !Array.isArray(catalog.articles)) return null;
   return collect(catalog.articles, (a) => {
     const code = typeof a.code === 'string' && a.code.length > 0 ? a.code : '';
@@ -415,7 +438,9 @@ export function parseBinance(json: unknown): Parsed | null {
 /** Parses the Upbit notice list, pinned notices included. Null on an unexpected shape. */
 export function parseUpbit(json: unknown): Parsed | null {
   if (!isPlainObject(json) || !isPlainObject(json.data) || !Array.isArray(json.data.notices)) return null;
-  const pinned: unknown[] = Array.isArray(json.data.fixed_notices) ? json.data.fixed_notices : [];
+  const fixed: unknown = json.data.fixed_notices ?? [];
+  if (!Array.isArray(fixed)) return null;
+  const pinned: unknown[] = fixed;
   return collect([...pinned, ...json.data.notices], (n) => ({
     id: isFiniteNumber(n.id) ? n.id : '',
     title: n.title,
@@ -446,14 +471,14 @@ export function apiProblem(kind: Exclude<SourceKind, 'rss'>, json: unknown): str
   }
 }
 
-function parseJsonByKind(kind: Exclude<SourceKind, 'rss'>, json: unknown): Parsed | null {
+function parseJsonByKind(kind: Exclude<SourceKind, 'rss'>, json: unknown, url: string): Parsed | null {
   switch (kind) {
     case 'bybit':
       return parseBybit(json);
     case 'okx':
       return parseOkx(json);
     case 'binance':
-      return parseBinance(json);
+      return parseBinance(json, Number(new URL(url).searchParams.get('catalogId')));
     case 'upbit':
       return parseUpbit(json);
   }
@@ -484,9 +509,10 @@ function isValidState(value: unknown, now: number): value is RecorderState {
 
 /**
  * Loads the state. A missing file gives an empty state. A file whose content is not a valid state
- * (wrong shape, a time after `now`, a malformed key or hash) is moved aside
- * as `<path>.corrupt-<now>` and gives an empty state with `corrupt: true`. A file that cannot be
- * READ (a permission or I/O error) throws: healthy history is never moved aside.
+ * (wrong shape, a time after `now`, a malformed key or hash) is copied aside
+ * as `<path>.corrupt-<now>` and gives an empty state with `corrupt: true`. It stays in place until
+ * `saveState` replaces it. A file that cannot be
+ * READ (a permission or I/O error) throws: healthy history is never replaced.
  */
 export function loadState(path: string, now: number): { state: RecorderState; corrupt: boolean } {
   if (!existsSync(path)) return { state: emptyState(), corrupt: false };
@@ -497,7 +523,7 @@ export function loadState(path: string, now: number): { state: RecorderState; co
   } catch {
     // Not JSON: handled below as corrupt content.
   }
-  renameSync(path, `${path}.corrupt-${now}`);
+  copyFileSync(path, `${path}.corrupt-${now}`);
   return { state: emptyState(), corrupt: true };
 }
 
@@ -655,9 +681,11 @@ export async function readBodyCapped(res: Response, maxBytes: number): Promise<U
  * wrongly decoded identifier can never be recorded.
  */
 export function decodeUtf8(bytes: Uint8Array, contentType: string | null): { text: string } | { problem: string } {
+  // The XML declaration ends at the first '>', however long it is.
+  const head = Buffer.from(bytes.subarray(0, bytes.indexOf(0x3e) + 1)).toString('latin1').replace(/^\u00ef\u00bb\u00bf/, '');
   const declared = [
     /charset\s*=\s*"?([^";\s]+)/i.exec(contentType ?? '')?.[1],
-    /^\s*(?:\uFEFF)?<\?xml[^>]*encoding\s*=\s*["']([^"']+)["']/i.exec(Buffer.from(bytes.subarray(0, 256)).toString('latin1').replace(/^\u00ef\u00bb\u00bf/, ''))?.[1],
+    /^\s*(?:\uFEFF)?<\?xml[^>]*encoding\s*=\s*["']([^"']+)["']/i.exec(head)?.[1],
   ];
   for (const label of declared) {
     if (label !== undefined && !/^utf-?8$/i.test(label)) return { problem: 'unsupported_encoding' };
@@ -688,7 +716,8 @@ export async function fetchSource(
         Accept: source.kind === 'rss' ? 'application/rss+xml, application/xml, text/xml' : 'application/json',
       },
     });
-    if (!res.ok) return { raw: null, skipped: 0, status: res.status, polledAt: now() };
+    // Only a whole answer counts: a 206 is a part of one.
+    if (res.status !== 200) return { raw: null, skipped: 0, status: res.status, polledAt: now() };
     contentType = res.headers.get('content-type');
     bytes = await readBodyCapped(res, MAX_BODY_BYTES);
   } catch (error: unknown) {
@@ -714,14 +743,14 @@ export async function fetchSource(
     }
     const problem = apiProblem(source.kind, json);
     if (problem) return failAt(problem);
-    parsed = parseJsonByKind(source.kind, json);
+    parsed = parseJsonByKind(source.kind, json, source.url);
   }
   if (parsed === null) return failAt('invalid_shape');
 
-  // Every source here always lists items, so an answer with no usable item is not a baseline.
-  if (parsed.items.length === 0) return failAt('empty', parsed.skipped);
   // A list is never cut: a cut would drop items now and report them as new later.
   if (parsed.items.length + parsed.skipped > MAX_ITEMS_PER_POLL) return failAt('too_many', parsed.skipped);
+  // Every source here always lists items, so an answer with no usable item is not a baseline.
+  if (parsed.items.length === 0) return failAt('empty', parsed.skipped);
   return { raw: parsed.items, skipped: parsed.skipped, status: 'ok', polledAt };
 }
 
@@ -751,19 +780,17 @@ export function tailIsTorn(path: string): boolean {
 
 /**
  * Ends a torn last line with a newline, so the fragment stays alone on its line and the next batch
- * starts clean. It checks the newest day file (the one the last run wrote, also when that was an
- * earlier day) and the file this run will append to (they differ after a step of the clock).
- * Returns whether a torn tail was found.
+ * starts clean. Every day file is checked (one byte each): after a step of the clock the last
+ * write need not be in the newest file or in the one this run appends to. Returns whether a torn
+ * tail was found.
  */
-export function repairTornTail(outDir: string, ts: number): boolean {
+export function repairTornTail(outDir: string): boolean {
   const dir = join(outDir, 'news-items');
   if (!existsSync(dir)) return false;
   const dayFiles = readdirSync(dir).filter((name) => /^\d{4}-\d{2}-\d{2}\.jsonl$/.test(name)).sort();
-  const candidates = new Set<string>([dayFilePath(outDir, ts)]);
-  if (dayFiles.length > 0) candidates.add(join(dir, dayFiles[dayFiles.length - 1]));
 
   let torn = false;
-  for (const path of candidates) {
+  for (const path of dayFiles.map((name) => join(dir, name))) {
     if (!tailIsTorn(path)) continue;
     writeSynced(path, 'a', '\n');
     torn = true;
@@ -833,7 +860,7 @@ export async function runOnce(
     sources: summaries,
     freshTotal: items.length,
     stateCorrupt: loaded.corrupt,
-    tornTail: outDir !== null ? repairTornTail(outDir, ts) : false,
+    tornTail: outDir !== null ? repairTornTail(outDir) : false,
     rev: deps.rev ?? null,
     durationMs: deps.now() - ts,
   };
