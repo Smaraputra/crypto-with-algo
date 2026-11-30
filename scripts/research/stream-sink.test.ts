@@ -264,7 +264,7 @@ describe('HourlyGzipSink backpressure', () => {
     s.tick(now);
     await new Promise((r) => setTimeout(r, 50));
     expect(s.write('x-100ms', H12 + 3_000, { n: 5 })).toBe(true);
-    expect(gaps).toEqual([{ reason: 'backpressure', from: H12 + 5_000, to: H12 + 6_000, stream: 'x-100ms' }]);
+    expect(gaps).toEqual([{ reason: 'backpressure', from: H12 + 100, to: H12 + 6_000, stream: 'x-100ms' }]);
     expect(gaps[0]).not.toHaveProperty('file');
     expect(gaps[0]).not.toHaveProperty('venue');
     expect(gaps[0]).not.toHaveProperty('coin');
@@ -517,6 +517,33 @@ describe('HourlyGzipSink write errors', () => {
     await s.closeAll();
   });
 
+  it('keeps a failed file as .tmp while its gap line cannot be written', async () => {
+    fs.mkdirSync(path.join(dir, 'gaps.jsonl'));
+    const s: HourlyGzipSink = sink({}, dir, { ...failing(), onGap: (g) => s.appendLine('gaps.jsonl', g) });
+    s.write('lighter-1s', H12 + 1_000, { n: 1 });
+    await s.closeAll();
+    expect(names().filter((n) => n.includes('.failed-'))).toEqual([]);
+    expect(names().filter((n) => n.endsWith('.tmp'))).toHaveLength(1);
+  });
+
+  it('reports a file that vanished before it could be published', async () => {
+    const s = sink();
+    s.write('lighter-1s', H12 + 1_000, { n: 1 });
+    await until(() => fs.existsSync(path.join(dir, '2026-11-11')) && names().some((n) => n.endsWith('.tmp')));
+    fs.rmSync(path.join(dir, '2026-11-11', names()[0]));
+    await s.closeAll();
+    expect(gaps).toEqual([expect.objectContaining({ reason: 'write-error', from: H12 + 1_000 })]);
+  });
+
+  it('starts a backpressure span no later than the first refused row', async () => {
+    const s = sink({ maxBufferBytes: 1 });
+    s.write('lighter-1s', H12, { n: 1 });
+    now = H12 + 9_000;
+    expect(s.write('lighter-1s', H12 + 8_990, { n: 2 })).toBe(false);
+    await s.closeAll();
+    expect(gaps[0]).toMatchObject({ reason: 'backpressure', from: H12 + 8_990 });
+  });
+
   it('quarantines and reports a file that cannot be published', async () => {
     const s = sink();
     s.write('lighter-1s', H12 + 1_000, { n: 1 });
@@ -654,7 +681,7 @@ describe('HourlyGzipSink disk floor', () => {
     s.write('lighter-1s', H12, { n: 1 });
     expect(s.unsettledSince()).toBeNull();
     now = H12 + 7_000;
-    expect(s.write('lighter-1s', H12 + 1, { n: 2 })).toBe(false);
+    expect(s.write('lighter-1s', now, { n: 2 })).toBe(false);
     expect(s.unsettledSince()).toBe(H12 + 7_000);
     free.bytes = 1 * GB;
     now = H12 + 6_000;

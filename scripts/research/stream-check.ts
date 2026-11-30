@@ -24,13 +24,14 @@
  * the frames and gaps of all connections together, and reports with `conn` null
  * what no single connection reported, so time before the first recording cannot
  * pass unnoticed. Gap lines for single
- * symbols (`subscribe-failed`, `removed-during-gap`) and for another stream
+ * symbols (`subscribe-failed`, `symbol-removed`) and for another stream
  * explain no silence.
  *
  * Result:
- * OK needs frames, no unexplained silence, no unreadable line or unpublished
- * file, every listed symbol subscribed in the latest run and not refused for
- * longer than `maxSilenceMs` in the window, and a heartbeat whose
+ * OK needs frames, no unexplained silence, no unpublished file and no
+ * unreadable line placed in the window, every symbol listed for longer than
+ * `maxSilenceMs` subscribed in the latest run, none refused for longer than
+ * that in the window, and a heartbeat whose
  * `coveredUntil` reaches the end of the window. A recorded gap is explained, not
  * absent: read the gap totals too.
  *
@@ -125,7 +126,7 @@ interface RawGap {
 }
 
 /** Reasons that describe single symbols, so they explain no silence of a connection. */
-const SYMBOL_REASONS = new Set(['subscribe-failed', 'removed-during-gap']);
+const SYMBOL_REASONS = new Set(['subscribe-failed', 'symbol-removed']);
 
 interface ConnAccumulator {
   frames: number;
@@ -161,6 +162,41 @@ function* bufferLines(buffer: Buffer): Generator<string> {
     const end = found === -1 ? buffer.length : found;
     yield buffer.toString('utf8', start, end);
     start = end + 1;
+  }
+}
+
+/**
+ * Unreadable lines that may belong to the window. `timeOf` gives the time of a readable line and null
+ * otherwise, and an unreadable line is placed between the readable lines around it, so a line torn by an
+ * old crash does not fail every later window.
+ */
+function badLinesInWindow(lines: readonly string[], timeOf: (line: string) => number | null, from: number, to: number): number {
+  let counted = 0;
+  let pending = 0;
+  let before = -Infinity;
+  for (const line of lines) {
+    const t = timeOf(line);
+    if (t === null) {
+      pending++;
+      continue;
+    }
+    if (before <= to && t >= from) counted += pending;
+    pending = 0;
+    before = t;
+  }
+  if (before <= to) counted += pending;
+  return counted;
+}
+
+/** The `t` of a universe line this check understands, else null. */
+function universeTime(line: string): number | null {
+  try {
+    const parsed: unknown = JSON.parse(line);
+    if (!isPlainObject(parsed) || typeof parsed.t !== 'number' || !Number.isFinite(parsed.t)) return null;
+    const known = parsed.event === 'start' || parsed.event === 'universe' || (parsed.event === 'subscribed' && isWholeNonNegative(parsed.conn));
+    return known ? parsed.t : null;
+  } catch {
+    return null;
   }
 }
 
@@ -581,12 +617,11 @@ export function buildReport(dir: string, from: number, to: number, maxSilenceMs:
   const latestFailedTo = new Map<string, number>();
   const refusedSpans = new Map<string, { from: number; to: number }[]>();
 
-  for (const line of readNonEmptyLines(path.join(dir, 'gaps.jsonl'))) {
+  const gapLines = readNonEmptyLines(path.join(dir, 'gaps.jsonl'));
+  badRows += badLinesInWindow(gapLines, (line) => parseRawGap(line)?.to ?? null, from, to);
+  for (const line of gapLines) {
     const g = parseRawGap(line);
-    if (!g) {
-      badRows++;
-      continue;
-    }
+    if (!g) continue;
     if (!SYMBOL_REASONS.has(g.reason) && (g.stream === undefined || g.stream === DATA_STREAM)) explaining.push(g);
 
     if (g.to >= from && g.from <= to) {
@@ -620,6 +655,7 @@ export function buildReport(dir: string, from: number, to: number, maxSilenceMs:
   const expected = new Map<number, { from: number; to: number }[]>();
   const latestSubscribedBySymbol = new Map<string, number>();
   let lastUniverseSymbols: string[] = [];
+  const listedSince = new Map<string, number>();
   const stopExpecting = (conn: number, at: number) => {
     const since = expectedSince.get(conn);
     if (since === undefined) return;
@@ -629,19 +665,11 @@ export function buildReport(dir: string, from: number, to: number, maxSilenceMs:
 
   const universePath = path.join(dir, 'universe.jsonl');
   if (!fs.existsSync(universePath)) problems.push('no universe record');
-  for (const line of readNonEmptyLines(universePath)) {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(line);
-    } catch {
-      badRows++;
-      continue;
-    }
-    if (!isPlainObject(parsed) || typeof parsed.t !== 'number' || !Number.isFinite(parsed.t)) {
-      badRows++;
-      continue;
-    }
-    const u = parsed as Partial<UniverseLine> & { t: number };
+  const universeLines = readNonEmptyLines(universePath);
+  badRows += badLinesInWindow(universeLines, universeTime, from, to);
+  for (const line of universeLines) {
+    if (universeTime(line) === null) continue;
+    const u = JSON.parse(line) as Partial<UniverseLine> & { t: number };
     if (u.t >= to) continue;
     const strings = (list: unknown) => (Array.isArray(list) ? list.filter((s): s is string => typeof s === 'string') : []);
 
@@ -650,8 +678,11 @@ export function buildReport(dir: string, from: number, to: number, maxSilenceMs:
       for (const conn of [...expectedSince.keys()]) stopExpecting(conn, u.t);
       members.clear();
       latestSubscribedBySymbol.clear();
+      listedSince.clear();
     } else if (u.event === 'universe') {
       lastUniverseSymbols = strings(u.symbols);
+      for (const sym of lastUniverseSymbols) if (!listedSince.has(sym)) listedSince.set(sym, u.t);
+      for (const sym of strings(u.removed)) listedSince.delete(sym);
       for (const [conn, set] of members) {
         for (const sym of strings(u.removed)) set.delete(sym);
         if (set.size === 0) stopExpecting(conn, u.t);
@@ -665,8 +696,6 @@ export function buildReport(dir: string, from: number, to: number, maxSilenceMs:
         set.add(sym);
         latestSubscribedBySymbol.set(sym, Math.max(u.t, latestSubscribedBySymbol.get(sym) ?? u.t));
       }
-    } else {
-      badRows++;
     }
   }
   for (const conn of [...expectedSince.keys()]) stopExpecting(conn, to);
@@ -699,7 +728,10 @@ export function buildReport(dir: string, from: number, to: number, maxSilenceMs:
   }
 
   const uniqueUniverse = [...new Set(lastUniverseSymbols)];
-  const neverSubscribed = uniqueUniverse.filter((s) => !latestSubscribedBySymbol.has(s)).sort();
+  // A symbol listed moments before the end of the window has had no time to be acknowledged.
+  const neverSubscribed = uniqueUniverse
+    .filter((s) => !latestSubscribedBySymbol.has(s) && (listedSince.get(s) ?? from) <= to - maxSilenceMs)
+    .sort();
   const failedSymbols = uniqueUniverse
     .filter((s) => {
       const subT = latestSubscribedBySymbol.get(s);

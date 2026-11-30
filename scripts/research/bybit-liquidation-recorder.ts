@@ -43,6 +43,9 @@
  *   3. No `universe` line that lists it in `removed` has `s < t <= X`.
  *   4. No gap line with `from <= X <= to` has `symbols` null or naming it,
  *      ignoring gap lines whose `stream` is `bybit-instruments`.
+ *   5. No `.tmp` file of the data stream exists for the hour of X. An hour still
+ *      being written is not published yet, and after a crash the next start
+ *      reports it as `crashed-file`.
  * If a gap or universe line cannot be written, `coveredUntil` stays at the start
  * of that span until the process is restarted.
  *
@@ -89,8 +92,8 @@ export type RecorderGapReason =
   | 'stale'
   | 'subscribe-timeout'
   | 'subscribe-failed'
-  /** Symbols that left the list while their connection had an open gap. */
-  | 'removed-during-gap'
+  /** Symbols that left the list: whatever they pushed after the connection's last frame is not held. */
+  | 'symbol-removed'
   | SinkGapReason;
 
 /** One line of gaps.jsonl. A span of ms in which data of `symbols` (null: every symbol) may be missing. */
@@ -440,8 +443,10 @@ export class BybitLiquidationRecorder {
     this.stopped = true;
     // A stop can arrive while the leftovers of a crash are still being reported.
     await this.recovery?.catch((err) => this.deps.log('recover-error', { error: errorMessage(err) }));
-    if (this.resumeLoaded) this.queueHeartbeat(this.buildHeartbeat(true, this.finalCoveredUntil));
+    // The files are published first: a failure there limits what the last heartbeat may vouch for.
     await this.sink.closeAll();
+    if (this.resumeLoaded) this.queueHeartbeat(this.buildHeartbeat(true, this.finalCoveredUntil));
+    await this.sink.drain();
     this.deps.log('stopped', { accepted: this.sink.accepted, rowsRefused: this.sink.refused });
   }
 
@@ -556,15 +561,18 @@ export class BybitLiquidationRecorder {
       if (newSyms.length === 0) {
         if (!wasEmpty) {
           if (shard.openGap) {
+            // The whole connection leaves, so its open gap keeps its own reason.
             this.writeGap({
               t: now,
-              reason: 'removed-during-gap',
+              reason: shard.openGap.reason,
               conn: shard.index,
               symbols: removedOnShard,
               from: shard.openGap.from,
               to: now,
             });
             shard.openGap = null;
+          } else {
+            this.writeRemovalGap(shard, removedOnShard, now);
           }
           shard.conn?.stop();
           shard.conn = null;
@@ -581,17 +589,7 @@ export class BybitLiquidationRecorder {
         continue;
       }
 
-      // The gap row written when the connection is complete again no longer names a removed symbol.
-      if (shard.openGap && removedOnShard.length > 0) {
-        this.writeGap({
-          t: now,
-          reason: 'removed-during-gap',
-          conn: shard.index,
-          symbols: removedOnShard,
-          from: shard.openGap.from,
-          to: now,
-        });
-      }
+      this.writeRemovalGap(shard, removedOnShard, now);
 
       for (const sym of removedOnShard) {
         shard.subscribed.delete(sym);
@@ -615,6 +613,16 @@ export class BybitLiquidationRecorder {
         this.maybeCompleteShard(shard, now);
       }
     }
+  }
+
+  /**
+   * Removed symbols get their own row: from the open gap's start (the row written when the connection is
+   * complete again no longer names them), else from the last frame of the connection that carried them.
+   */
+  private writeRemovalGap(shard: ShardState, removed: string[], now: number): void {
+    const from = shard.openGap?.from ?? (shard.conn?.connected ? shard.conn.lastFrame : null);
+    if (removed.length === 0 || from === null) return;
+    this.writeGap({ t: now, reason: 'symbol-removed', conn: shard.index, symbols: removed, from, to: now });
   }
 
   private startShardConnection(shard: ShardState): void {
@@ -1008,8 +1016,9 @@ export class BybitLiquidationRecorder {
       reason: gap.reason,
       conn: gap.conn,
       symbols: gap.symbols,
-      from: gap.from,
-      to: gap.to,
+      // A clock that stepped back can put the end before the start: the span between them is what is lost.
+      from: Math.min(gap.from, gap.to),
+      to: Math.max(gap.from, gap.to),
       ...(gap.stream !== undefined ? { stream: gap.stream } : {}),
       ...(gap.file !== undefined ? { file: gap.file } : {}),
     };

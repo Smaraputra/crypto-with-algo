@@ -720,7 +720,7 @@ describe('buildReport refuses to vouch for what it cannot see', () => {
     const half = H10 + 30 * 60_000;
     writeDataFile(H10, [...regularFrames(H10, H11, 0), ...regularFrames(H10, half, 1)]);
     appendJsonl('gaps.jsonl', [
-      { t: H11, reason: 'removed-during-gap', conn: 1, symbols: ['XRPUSDT'], from: half - 20_000, to: H11 },
+      { t: H11, reason: 'symbol-removed', conn: 1, symbols: ['XRPUSDT'], from: half - 20_000, to: H11 },
     ] satisfies RecorderGap[]);
     expect(report().unexplained.map((silence) => silence.conn)).toEqual([1]);
   });
@@ -748,6 +748,34 @@ describe('buildReport refuses to vouch for what it cannot see', () => {
       { t: H11, reason: 'process-start', conn: null, symbols: null, from: H10, to: H11 },
     ] satisfies RecorderGap[]);
     expect(report()).toMatchObject({ ok: false, totals: { frames: 0 }, unexplained: [], problems: [] });
+  });
+
+  it('does not count a torn line that lies wholly before the window', () => {
+    const old = H10 - HOUR_MS;
+    appendJsonl('universe.jsonl', [{ t: old, event: 'start', carriedFrom: null }] satisfies UniverseLine[]);
+    fs.appendFileSync(path.join(dir, 'universe.jsonl'), '{"t":\n');
+    appendJsonl('universe.jsonl', run.map((line) => ({ ...line, t: H10 - 60_000 })));
+    wholeHour();
+    appendJsonl('gaps.jsonl', [
+      { t: old, reason: 'stale', conn: 0, symbols: ['BTCUSDT'], from: old, to: old + 1 },
+    ] satisfies RecorderGap[]);
+    fs.appendFileSync(path.join(dir, 'gaps.jsonl'), '{"t":\n');
+    appendJsonl('gaps.jsonl', [
+      { t: old + 2, reason: 'stale', conn: 0, symbols: ['BTCUSDT'], from: old + 1, to: old + 2 },
+    ] satisfies RecorderGap[]);
+    expect(report()).toMatchObject({ ok: true, totals: { badRows: 0 } });
+  });
+
+  it.each([
+    ['inside the silence limit of the window end', H11 - 10_000, true, []],
+    ['older than the silence limit', H11 - 60_000, false, ['SOLUSDT']],
+  ])('judges a symbol listed %s', (_name, listedAt, ok, never) => {
+    appendJsonl('universe.jsonl', [
+      ...run,
+      { t: listedAt, event: 'universe', symbols: ['BTCUSDT', 'SOLUSDT'], added: ['SOLUSDT'], removed: [], rejected: [] },
+    ] satisfies UniverseLine[]);
+    wholeHour();
+    expect(report()).toMatchObject({ ok, neverSubscribed: never });
   });
 });
 

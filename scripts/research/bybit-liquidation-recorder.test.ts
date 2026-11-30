@@ -1191,7 +1191,7 @@ describe('BybitLiquidationRecorder', () => {
     await recorder.stop('SIGTERM');
 
     expect(readGaps()).toEqual([
-      { t: refreshAt, reason: 'removed-during-gap', conn: 0, symbols: [initial[2]], from: lastFrameAt, to: refreshAt },
+      { t: refreshAt, reason: 'symbol-removed', conn: 0, symbols: [initial[2]], from: lastFrameAt, to: refreshAt },
       { t: ackTime, reason: 'disconnect', conn: 0, symbols: reduced, from: lastFrameAt, to: ackTime },
     ]);
   });
@@ -1397,6 +1397,87 @@ describe('BybitLiquidationRecorder', () => {
     await untilFs(() => readHeartbeat()?.t === T0 + 3_000);
     expect(readHeartbeat()?.coveredUntil).toBe(T0 - 2_000);
     await recorder.stop('SIGTERM');
+  });
+
+  it('34. the last heartbeat accounts for a publish that failed while stopping', async () => {
+    const { recorder, sockets } = makeRecorder({ fetchFn: okFetch(symbolsList(2)) });
+    await recorder.start();
+    sockets.last().open();
+    ackAllSent(sockets.last());
+    await vi.advanceTimersByTimeAsync(5_000);
+    sockets.last().message('{"ret_msg":"pong"}');
+    await untilFs(() => fs.readdirSync(path.join(dir, '2026-11-11')).some((n) => n.startsWith(`${DATA_STREAM}-`)));
+    fs.mkdirSync(path.join(dir, 'gaps.jsonl'));
+    fs.chmodSync(path.join(dir, '2026-11-11'), 0o500);
+    try {
+      await recorder.stop('SIGTERM');
+    } finally {
+      fs.chmodSync(path.join(dir, '2026-11-11'), 0o700);
+    }
+    // The first frame, at T0, is in the file that could not be published.
+    expect(readHeartbeat()).toMatchObject({ stopped: true, coveredUntil: T0 });
+  });
+
+  it('35. a symbol removed from a live connection is uncovered from that connection last frame', async () => {
+    const initial = symbolsList(3);
+    let calls = 0;
+    const fetchFn: FetchFn = async () => {
+      calls++;
+      return { status: 200, text: async () => instrumentsBody(calls === 1 ? initial : initial.slice(0, 2)) };
+    };
+    const { recorder, sockets } = makeRecorder({ fetchFn, refreshEveryMs: 30_000 });
+    await recorder.start();
+    sockets.last().open();
+    ackAllSent(sockets.last());
+    await vi.advanceTimersByTimeAsync(20_000);
+    sockets.last().message('{"ret_msg":"pong"}');
+    await vi.advanceTimersByTimeAsync(10_000);
+    await recorder.stop('SIGTERM');
+    expect(readGaps()).toEqual([
+      { t: T0 + 30_000, reason: 'symbol-removed', conn: 0, symbols: [initial[2]], from: T0 + 20_000, to: T0 + 30_000 },
+    ]);
+  });
+
+  it('36. a gap written after the clock stepped back still has from before to', async () => {
+    const { recorder, sockets } = makeRecorder({ fetchFn: okFetch(symbolsList(1)) });
+    await recorder.start();
+    const s1 = sockets.last();
+    s1.open();
+    ackAllSent(s1);
+    await vi.advanceTimersByTimeAsync(10_000);
+    s1.message('{"ret_msg":"pong"}');
+    s1.serverClose(1006);
+    await vi.advanceTimersByTimeAsync(500);
+    vi.setSystemTime(T0 + 4_000);
+    sockets.last().open();
+    ackAllSent(sockets.last());
+    await recorder.stop('SIGTERM');
+    expect(readGaps()).toMatchObject([{ reason: 'disconnect', from: T0 + 4_000, to: T0 + 10_000 }]);
+  });
+
+  it('37. a connection emptied while it is down writes the loss under its own reason', async () => {
+    const initial = symbolsList(151);
+    let calls = 0;
+    const fetchFn: FetchFn = async () => {
+      calls++;
+      return { status: 200, text: async () => instrumentsBody(calls === 1 ? initial : initial.slice(0, 150)) };
+    };
+    const { recorder, sockets } = makeRecorder({ fetchFn, refreshEveryMs: 30_000 });
+    await recorder.start();
+    const [s0, s1] = sockets.sockets;
+    s0.open();
+    s1.open();
+    ackAllSent(s0);
+    ackAllSent(s1);
+    s1.serverClose(1006);
+    for (let i = 0; i < 3; i++) {
+      await vi.advanceTimersByTimeAsync(10_000);
+      s0.message('{"ret_msg":"pong"}');
+    }
+    await recorder.stop('SIGTERM');
+    expect(readGaps().filter((g) => g.conn === 1)).toEqual([
+      { t: T0 + 30_000, reason: 'disconnect', conn: 1, symbols: [initial[150]], from: T0, to: T0 + 30_000 },
+    ]);
   });
 
   it('31. "already subscribed" for several symbols is asked again one by one', async () => {

@@ -36,6 +36,8 @@ import { syncDir } from './recorder-files';
  * the two repeats the report rather than losing it. A tmp file with a link
  * count above 1 means a crash between link and unlink: the data is already
  * published and the leftover name is just removed.
+ * A failed file is renamed only after its first gap line is on disk. If that
+ * line cannot be written it keeps its `.tmp` name, and the next start reports it.
  *
  * HOURS. A row goes to the file of its own hour. When that hour was already
  * published (a backward clock step, or a row stamped before a slow call
@@ -387,7 +389,7 @@ export class HourlyGzipSink {
       this.dropped++;
       entry.dropped++;
       if (entry.dropStart === null) {
-        entry.dropStart = now;
+        entry.dropStart = Math.min(ts, now);
         this.deps.log('backpressure-start', { stream });
       }
       return false;
@@ -435,6 +437,11 @@ export class HourlyGzipSink {
       this.diskFloorSince = now;
     }
     await this.fileChain;
+  }
+
+  /** Resolves when every line and heartbeat queued so far has been written or has failed. */
+  drain(): Promise<void> {
+    return this.fileChain;
   }
 
   /** Appends one JSON line to `<dir>/<fileName>` (not gzipped) through the serialised file chain. */
@@ -648,33 +655,34 @@ export class HourlyGzipSink {
   private async quarantine(stream: OpenStream): Promise<void> {
     const now = this.deps.now();
     const failure = stream.failure as { at: number; message: string };
-    let kept: string | null = null;
-    try {
-      const to = `${stream.finalPath}.failed-${now}`;
-      await fs.promises.rename(stream.tmpPath, to);
-      kept = to;
-    } catch {
-      // Nothing was written, or the file is gone.
-    }
-    this.deps.log('stream-failed', { file: stream.finalPath, error: failure.message, kept });
+    const failed = `${stream.finalPath}.failed-${now}`;
+    const errorsBefore = this.lineErrors;
     // None of this stream's rows are published, so the span starts at its first row, not at the failure.
     this.deps.onGap({
       reason: 'write-error',
       from: lostFrom(stream),
       to: now,
       stream: stream.name,
-      file: this.relative(kept ?? `${stream.finalPath}.failed-${now}`),
+      file: this.relative(failed),
     });
+    // The file keeps its .tmp name until the report is on disk, so a lost report is made again at the next start.
+    await this.fileChain;
+    let kept: string | null = null;
+    if (this.lineErrors === errorsBefore) {
+      try {
+        await fs.promises.rename(stream.tmpPath, failed);
+        kept = failed;
+      } catch {
+        // Nothing was written, or the file is gone.
+      }
+    }
+    this.deps.log('stream-failed', { file: stream.finalPath, error: failure.message, kept });
     this.failing.delete(stream);
   }
 
   /** Hard-links tmp to the first free `-HH`, `-HH.part2`, ... name and removes the tmp name. Never overwrites. */
   private async publish(stream: OpenStream): Promise<string> {
-    try {
-      await fs.promises.stat(stream.tmpPath);
-    } catch {
-      return stream.finalPath;
-    }
+    // Throws when the file has vanished, which is a failed publish like any other.
     const handle = await fs.promises.open(stream.tmpPath, 'r+');
     try {
       await handle.sync();
