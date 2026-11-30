@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { gunzipSync } from 'node:zlib';
@@ -80,6 +80,20 @@ describe('recorder-files', () => {
     opened.length = 0;
     publishGzipLines(join(dir, 'a', 'b', 'two.jsonl.gz'), ['y']);
     expect(opened).toEqual([join(dir, 'a', 'b')]);
+  });
+
+  // A wrong walk up from a relative path never ends, so this test hangs instead of failing.
+  it('ends the folder sync for a relative path whose first new folder has a one letter name', () => {
+    const dir = realpathSync(makeTempDir());
+    const before = process.cwd();
+    process.chdir(dir);
+    try {
+      opened.length = 0;
+      publishGzipLines(join('o', 'p', 'one.jsonl.gz'), ['x']);
+    } finally {
+      process.chdir(before);
+    }
+    expect([...new Set(opened)].sort()).toEqual([dir, join(dir, 'o'), join(dir, 'o', 'p')]);
   });
 
   it('syncDir never throws, also for a folder that is not there', () => {
