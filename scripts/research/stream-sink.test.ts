@@ -485,7 +485,8 @@ describe('HourlyGzipSink write errors', () => {
     await until(() => gaps.length === 1);
     expect(gaps[0]).toMatchObject({ reason: 'write-error', from: H12 + 1_000, to: H12 + 20_000 });
     expect(s.write('lighter-1s', H12 + 21_000, { n: 2 })).toBe(false);
-    expect(s.unsettledSince()).toBe(H12 + 20_000);
+    // Until the failed file is renamed, the unsettled span still starts at its first row.
+    await until(() => s.unsettledSince() === H12 + 20_000);
 
     now = H12 + 79_999;
     s.tick(now);
