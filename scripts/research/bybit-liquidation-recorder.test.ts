@@ -1195,6 +1195,100 @@ describe('BybitLiquidationRecorder', () => {
     ]);
   });
 
+  it('22. holds coveredUntil while the disk floor is active and records the span', async () => {
+    let free = 2_000;
+    const sockets = new FakeTapeSockets();
+    const recorder = new BybitLiquidationRecorder({
+      dir,
+      socketFactory: sockets.factory,
+      fetchFn: okFetch(symbolsList(2)),
+      log: () => undefined,
+      now: () => Date.now(),
+      random: () => 0,
+      minFreeBytes: 1_000,
+      statfs: async () => ({ bavail: free, bsize: 1 }),
+    });
+    await recorder.start();
+    const sock = sockets.last();
+    sock.open();
+    ackAllSent(sock);
+
+    // A pong every 20 s keeps the connection alive until the next minute disk check.
+    const pongFor = async (ms: number) => {
+      for (let elapsed = 0; elapsed < ms; elapsed += 20_000) {
+        await vi.advanceTimersByTimeAsync(20_000);
+        sock.message('{"ret_msg":"pong"}');
+      }
+    };
+
+    free = 500;
+    await pongFor(60_000);
+    await untilFs(() => recorder.snapshot().diskFloor);
+    const frozen = recorder.snapshot().coveredUntil as number;
+    await pongFor(40_000);
+    expect(recorder.snapshot().coveredUntil).toBe(frozen);
+    expect(frozen).toBeLessThanOrEqual(T0 + 60_000);
+
+    free = 2_000;
+    await pongFor(60_000);
+    await untilFs(() => !recorder.snapshot().diskFloor);
+    await pongFor(20_000);
+    expect(recorder.snapshot().coveredUntil).toBe(Date.now());
+    await recorder.stop('SIGTERM');
+
+    const floorGaps = readGaps().filter((g) => g.reason === 'disk-floor');
+    expect(floorGaps).toHaveLength(1);
+    expect(floorGaps[0]).toMatchObject({ conn: null, symbols: null });
+    expect(floorGaps[0].from).toBeGreaterThanOrEqual(frozen);
+    expect(floorGaps[0].to).toBeGreaterThanOrEqual(floorGaps[0].from + 40_000);
+  });
+
+  it('23. after a reconnect, waits for the pending retry of a refused symbol before it is complete', async () => {
+    const syms = symbolsList(11);
+    const { recorder, sockets } = makeRecorder({ fetchFn: okFetch(syms) });
+    await recorder.start();
+    const s1 = sockets.last();
+    s1.open();
+    const [first, second] = s1.sentJson();
+    s1.message({ success: true, ret_msg: '', req_id: first.req_id, op: 'subscribe' });
+    s1.message({ success: false, ret_msg: 'invalid', req_id: second.req_id, op: 'subscribe' });
+    expect(recorder.snapshot()).toMatchObject({ shardsLive: 1, failed: [syms[10]] });
+
+    s1.serverClose(1006);
+    await vi.advanceTimersByTimeAsync(500);
+    const s2 = sockets.last();
+    s2.open();
+    const retried = s2.sentJson();
+    s2.message({ success: true, ret_msg: '', req_id: retried[0].req_id, op: 'subscribe' });
+    expect(recorder.snapshot().shardsLive).toBe(0);
+    s2.message({ success: true, ret_msg: '', req_id: retried[1].req_id, op: 'subscribe' });
+    expect(recorder.snapshot()).toMatchObject({ shardsLive: 1, failed: [] });
+    await recorder.stop('SIGTERM');
+  });
+
+  it('24. asks again for a refused symbol at the next refresh, also when the list is unchanged', async () => {
+    const syms = symbolsList(1);
+    const { recorder, sockets } = makeRecorder({ fetchFn: okFetch(syms), refreshEveryMs: 30_000 });
+    await recorder.start();
+    const sock = sockets.last();
+    sock.open();
+    sock.message({ success: false, ret_msg: 'invalid', req_id: sock.sentJson()[0].req_id, op: 'subscribe' });
+
+    await vi.advanceTimersByTimeAsync(20_000);
+    sock.message('{"ret_msg":"pong"}');
+    const before = sock.sentJson().filter((m) => m.op === 'subscribe').length;
+    await vi.advanceTimersByTimeAsync(10_000);
+    const asks = sock.sentJson().filter((m) => m.op === 'subscribe').slice(before);
+    expect(asks.map((m) => m.args)).toEqual([[`${TOPIC_PREFIX}${syms[0]}`]]);
+
+    sock.message({ success: true, ret_msg: '', req_id: asks[0].req_id, op: 'subscribe' });
+    expect(recorder.snapshot()).toMatchObject({ subscribed: 1, failed: [] });
+    await recorder.stop('SIGTERM');
+
+    const gaps = readGaps();
+    expect(gaps[gaps.length - 1]).toMatchObject({ reason: 'subscribe-failed', from: T0, to: T0 + 30_000 });
+  });
+
   it('16. parseArgs parses valid flags and throws on every invalid case', () => {
     expect(parseArgs(['--out', '/tmp/data'])).toEqual({
       out: '/tmp/data',

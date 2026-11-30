@@ -573,3 +573,44 @@ describe('main and formatReport', () => {
     expect(parsed.ok).toBe(true);
   });
 });
+
+describe('buildReport coverage edges', () => {
+  const twoConnections: UniverseLine[] = [
+    { t: H10, event: 'universe', symbols: ['BTCUSDT', 'SOLUSDT'], added: ['BTCUSDT', 'SOLUSDT'], removed: [], rejected: [] },
+    { t: H10, event: 'subscribed', conn: 0, symbols: ['BTCUSDT'] },
+    { t: H10, event: 'subscribed', conn: 1, symbols: ['SOLUSDT'] },
+  ];
+
+  it('does not let a gap of another connection explain a silence', () => {
+    appendJsonl('universe.jsonl', twoConnections);
+    const half = H10 + 30 * 60_000;
+    writeDataFile(H10, [...regularFrames(H10, half, 0), ...regularFrames(H10, H11, 1)]);
+    appendJsonl('gaps.jsonl', [
+      { t: H11, reason: 'disconnect', conn: 1, symbols: ['SOLUSDT'], from: half - 20_000, to: H11 },
+    ] satisfies RecorderGap[]);
+
+    const report = buildReport(dir, H10, H11, STALE_AFTER_MS);
+    expect(report.unexplained.map((s) => s.conn)).toEqual([0]);
+    expect(report.ok).toBe(false);
+  });
+
+  it('reports a subscribed connection that has no frame at all', () => {
+    appendJsonl('universe.jsonl', twoConnections);
+    writeDataFile(H10, regularFrames(H10, H11, 0));
+
+    const report = buildReport(dir, H10, H11, STALE_AFTER_MS);
+    expect(report.unexplained).toEqual([{ conn: 1, from: H10, to: H11, ms: HOUR_MS }]);
+    expect(report.connections[1]).toEqual({ conn: 1, frames: 0, firstFrame: null, lastFrame: null });
+    expect(report.ok).toBe(false);
+  });
+
+  it('counts a row at the window start and not one at the window end', () => {
+    appendJsonl('universe.jsonl', twoConnections.slice(0, 2));
+    const middle = regularFrames(H10, H11, 0);
+    writeDataFile(H10, [pongFrame(H10, 0), ...middle, pongFrame(H11, 0)]);
+
+    const report = buildReport(dir, H10, H11, STALE_AFTER_MS);
+    expect(report.totals.frames).toBe(middle.length + 1);
+  });
+});
+
