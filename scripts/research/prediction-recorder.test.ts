@@ -285,6 +285,36 @@ describe('prediction-recorder', () => {
     }
   });
 
+  it('3b. reports each missing or unreadable field on its own, and needs both Kalshi tickers in the series', () => {
+    const pmFlags = (change: Record<string, unknown>) => parsePolymarketPage([{ ...pmEvent, markets: [{ ...pmFull, ...change }] }])!.markets[0];
+    const full = { id: '616902', bestBid: true, bestAsk: true, lastPrice: true, volume: true, resolutionTime: true };
+    expect(pmFlags({ bestBid: undefined })).toEqual({ ...full, bestBid: false });
+    expect(pmFlags({ bestAsk: undefined })).toEqual({ ...full, bestAsk: false });
+    expect(pmFlags({ bestAsk: '0.99' })).toEqual({ ...full, bestAsk: false });
+    expect(pmFlags({ lastTradePrice: undefined })).toEqual({ ...full, lastPrice: false });
+    expect(pmFlags({ endDate: 'soon' })).toEqual({ ...full, resolutionTime: false });
+
+    const kFlags = (change: Record<string, unknown>) =>
+      parseKalshiPage({ markets: [{ ...kalshiMarket, ...change }] }, 'KXFEDDECISION')!;
+    const kFull = { id: 'KXFEDDECISION-28JAN-H26', bestBid: true, bestAsk: true, lastPrice: true, volume: true, resolutionTime: true };
+    const cases: [string, keyof typeof kFull][] = [
+      ['yes_bid_dollars', 'bestBid'],
+      ['yes_ask_dollars', 'bestAsk'],
+      ['last_price_dollars', 'lastPrice'],
+      ['volume_fp', 'volume'],
+      ['close_time', 'resolutionTime'],
+    ];
+    for (const [field, flag] of cases) {
+      for (const value of [undefined, '', 'x']) {
+        expect(kFlags({ [field]: value }).markets, `${field}=${String(value)}`).toEqual([{ ...kFull, [flag]: false }]);
+      }
+    }
+
+    for (const change of [{ ticker: 'KXCPI-1' }, { event_ticker: 'KXCPI-1' }, { ticker: 7 }, { event_ticker: undefined }]) {
+      expect(kFlags(change), JSON.stringify(change)).toEqual({ markets: [], invalidRows: 1, cursor: '' });
+    }
+  });
+
   it('4. happy run executes 6 Polymarket calls then 14 Kalshi calls in order', async () => {
     const start = 1_700_000_000_000;
     const now = steppingClock(start, 10);
@@ -491,6 +521,12 @@ describe('prediction-recorder', () => {
     expect(btcCalls[0]).toMatchObject({ ok: false, status: 'invalid_rows', rows: 1, invalidRows: 1 });
     expect(btcCalls[1]).toMatchObject({ ok: true, status: 'ok', rows: 0, invalidRows: 0 });
 
+    // Every call that is not ok is named in the errors with its url, a stored body or not.
+    expect(manifest.errors).toEqual([
+      { call: polymarketEventsUrl('fed-rates', null, 0), status: 503 },
+      { call: polymarketEventsUrl('cpi', null, 0), status: 'invalid_shape' },
+      { call: polymarketEventsUrl('bitcoin', POLYMARKET_UPDOWN_TAG_ID, 0), status: 'invalid_rows' },
+    ]);
     expect(records.some((r) => r.query === 'fed-rates')).toBe(false);
     expect(records.find((r) => r.query === 'cpi')?.response).toBe(badShapeBody);
     expect(records.find((r) => r.query === 'bitcoin' && r.page === 0)?.response).toBe(invalidRowBody);
