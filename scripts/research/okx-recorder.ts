@@ -21,11 +21,12 @@
  * during a call is not detected.
  *
  * RAW RULE.
- * Every body of a successful HTTP response is stored whole and unchanged in `response`, also when
- * it fails a check below (an error envelope with HTTP 200, an empty, invalid, stale, truncated or
- * stuck result). The counts in the manifest are derived and drop nothing. A call that failed at
- * the HTTP level (a status of 400 or more, a timeout) has no record: the shared client does not
- * keep those bodies, and it does not keep the bodies of attempts it retried.
+ * Every JSON body of a successful HTTP response is stored whole in `response`, also when it fails a
+ * check below (an error envelope with HTTP 200, an empty, invalid, stale, truncated or stuck
+ * result). It is the parsed value written out again, so a number beyond double precision is
+ * rounded. The counts in the manifest are derived and drop nothing. A call that failed at the HTTP
+ * level (a status of 400 or more, a timeout) or answered with something that is not JSON has no
+ * record: the shared client does not keep those bodies, nor the bodies of attempts it retried.
  *
  * SOURCE LIMITS.
  * (1) OKX documents the three statistics calls at 5 requests per 2 seconds per IP, and says 5m
@@ -35,7 +36,9 @@
  * of history when probed on 2026-11-29.
  * (3) Paging asks for fills older than `after`. The next page is asked with the oldest time of
  * the page plus one millisecond, so fills that share that millisecond are fetched AGAIN and none
- * is skipped at a page boundary. Pages therefore overlap: a reader drops repeated fills, and
+ * is skipped at a page boundary above the lookback floor (ts - LIQ_LOOKBACK_MS). Paging stops at
+ * the floor, so a fill at or below the oldest millisecond of the last page can be missing there:
+ * the hourly runs before this one covered it. Pages overlap: a reader drops repeated fills, and
  * cannot tell two real fills with identical fields from one fill listed twice.
  * (4) An empty liquidation list is a valid answer for a quiet coin and cannot be told apart from
  * a broken list.
@@ -47,11 +50,14 @@
  * 'api_error:<code>', 'empty' (a statistics call with no valid row), 'invalid_rows' (at least one
  * row failed its check: a statistics row is a time followed by numbers, a fill needs a time, a
  * size and a price, and a liquidation group must belong to the requested coin), 'stale' (the
- * newest statistics row is older than STAT_MAX_AGE_MS), 'truncated' (liquidation paging stopped at
+ * newest statistics row was older than STAT_MAX_AGE_MS when the answer arrived), 'future' (it was
+ * more than STAT_MAX_LEAD_MS ahead of our clock then), 'truncated' (liquidation paging stopped at
  * LIQ_MAX_PAGES before reaching the lookback), 'stuck' (a full liquidation page did not move the
- * cursor back, as when more than a page of fills share one millisecond) and 'deadline' (the run
- * passed MAX_RUN_MS and the call was not made). A file is written for every run, a failed one
- * included, so a missing file means the job did not run.
+ * cursor back, as when more than a page of fills share one millisecond, or a page held a fill at or
+ * after the cursor it was asked with) and 'deadline' (the run passed MAX_RUN_MS and the call was
+ * not made). A statistics call is not checked for how many rows it holds. A file is written for
+ * every run, a failed one included, so a missing file means the job did not run or could not write
+ * it (see the runner's log).
  * Exit code: 0 when every call is ok, 2 when some are, 1 when none is. `rev` in the manifest is
  * the code revision the runner passed (RECORDER_REV), or null.
  *
@@ -82,6 +88,8 @@ export const LIQ_PAGE_LIMIT = 100;
 export const LIQ_MAX_PAGES = 10;
 /** The newest 5 minute statistics row may be this old. Older means the series stopped updating. */
 export const STAT_MAX_AGE_MS = 20 * 60 * 1000;
+/** A statistics time may be this far ahead of our clock. */
+export const STAT_MAX_LEAD_MS = 60 * 1000;
 /** Gap between requests: OKX allows 5 statistics requests per 2 seconds per IP. */
 export const MIN_GAP_MS = 500;
 export const MAX_RUN_MS = 20 * 60 * 1000;
@@ -148,7 +156,7 @@ function isDigitString(value: unknown): value is string {
 
 /** A string that reads as a finite number, such as "3.19" or "-0.5". */
 function isNumberString(value: unknown): value is string {
-  return typeof value === 'string' && /^-?\d+(\.\d+)?$/.test(value);
+  return typeof value === 'string' && /^-?\d+(\.\d+)?$/.test(value) && Number.isFinite(Number(value));
 }
 
 const STAT_PATHS: Record<StatSeries, (coin: string) => string> = {
@@ -216,7 +224,8 @@ export function parseStat(
 
 /**
  * Counts valid fills across `data[*].details`, total `listed` fills, invalid entries, and min/max
- * time bounds. A group must be of the requested coin (`instFamily` is `<coin>-USDT`), and a fill
+ * time bounds. A group must be of the requested coin (`instFamily` is `<coin>-USDT` and an
+ * `instId`, when present, starts with it), and a fill
  * needs a digit-only `ts`, a numeric `sz` and a numeric `bkPx`. Returns null when `data` is not an
  * array.
  */
@@ -234,7 +243,9 @@ export function parseLiquidations(
 
   for (const item of env.data) {
     const entry = asPlainObject(item);
-    if (!entry || !Array.isArray(entry.details) || entry.instFamily !== `${coin}-USDT`) {
+    const family = `${coin}-USDT`;
+    const instrumentFits = entry?.instId === undefined || (typeof entry.instId === 'string' && entry.instId.startsWith(`${family}-`));
+    if (!entry || !Array.isArray(entry.details) || entry.instFamily !== family || !instrumentFits) {
       invalidRows++;
       continue;
     }
@@ -281,8 +292,8 @@ interface Judged {
 
 const NO_ROWS = { rows: 0, invalidRows: 0, firstTs: null, lastTs: null } as const;
 
-function judgeStat(width: number, ts: number): (json: unknown) => Judged {
-  return (json) => {
+function judgeStat(width: number): (json: unknown, receivedAt: number) => Judged {
+  return (json, receivedAt) => {
     const problem = envelopeProblem(json);
     if (problem) return { status: problem, listed: 0, ...NO_ROWS };
     const parsed = parseStat(json, width);
@@ -290,7 +301,8 @@ function judgeStat(width: number, ts: number): (json: unknown) => Judged {
     const status = ((): CallStatus => {
       if (parsed.rows === 0) return 'empty';
       if (parsed.invalidRows > 0) return 'invalid_rows';
-      if (parsed.lastTs === null || parsed.lastTs < ts - STAT_MAX_AGE_MS) return 'stale';
+      if (parsed.lastTs === null || parsed.lastTs < receivedAt - STAT_MAX_AGE_MS) return 'stale';
+      if (parsed.lastTs > receivedAt + STAT_MAX_LEAD_MS) return 'future';
       return 'ok';
     })();
     return { status, listed: 0, ...parsed };
@@ -326,7 +338,7 @@ export async function collectSnapshot(
     coin: string,
     page: number | null,
     url: string,
-    judge: (json: unknown) => Judged
+    judge: (json: unknown, receivedAt: number) => Judged
   ): Promise<{ summary: CallSummary; listed: number }> => {
     const requestedAt = opts.now();
     if (requestedAt - ts > MAX_RUN_MS) {
@@ -346,7 +358,7 @@ export async function collectSnapshot(
       return { summary, listed: 0 };
     }
 
-    const { status, listed, ...counts } = judge(response.data);
+    const { status, listed, ...counts } = judge(response.data, receivedAt);
     records.push({ call, series, coin, page, requestedAt, receivedAt, rows: counts.rows, response: response.data });
     const summary: CallSummary = { call, series, coin, page, ok: status === 'ok', status, ...counts, requestedAt, receivedAt };
     calls.push(summary);
@@ -356,7 +368,7 @@ export async function collectSnapshot(
 
   for (const coin of opts.coins) {
     for (const series of STAT_SERIES) {
-      await runCall('stat', series, coin, null, statUrl(series, coin), judgeStat(STAT_WIDTH[series], ts));
+      await runCall('stat', series, coin, null, statUrl(series, coin), judgeStat(STAT_WIDTH[series]));
     }
 
     let after: number | null = null;
@@ -366,15 +378,20 @@ export async function collectSnapshot(
       const { summary, listed } = await runCall('liquidations', null, coin, page, url, judgeLiquidations(coin));
       if (summary.status !== 'ok') break;
 
-      // A full page whose oldest fill is still inside the lookback means older fills may remain.
-      const firstTs = summary.firstTs;
-      if (listed !== LIQ_PAGE_LIMIT || firstTs === null || firstTs <= ts - LIQ_LOOKBACK_MS) break;
-
       const stop = (status: 'stuck' | 'truncated'): void => {
         summary.ok = false;
         summary.status = status;
         errors.push({ call: url, status });
       };
+      // Every fill of a page must be older than the cursor it was asked with.
+      if (after !== null && summary.lastTs !== null && summary.lastTs >= after) {
+        stop('stuck');
+        break;
+      }
+      // A full page whose oldest fill is still inside the lookback means older fills may remain.
+      const firstTs = summary.firstTs;
+      if (listed < LIQ_PAGE_LIMIT || firstTs === null || firstTs <= ts - LIQ_LOOKBACK_MS) break;
+
       if (prevFirstTs !== null && firstTs >= prevFirstTs) {
         stop('stuck');
         break;

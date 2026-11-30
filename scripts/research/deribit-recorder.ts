@@ -20,22 +20,25 @@
  * during a call is not detected.
  *
  * RAW RULE.
- * Every body of a successful HTTP response is stored whole and unchanged in `response`, also when
- * it fails a check below (an error envelope with HTTP 200, a testnet answer, an empty, truncated
- * or incomplete result). The counts in the manifest are derived and drop nothing. A call that
- * failed at the HTTP level (a status of 400 or more, a timeout) has no record: the shared client
- * does not keep those bodies, and it does not keep the bodies of attempts it retried.
+ * Every JSON body of a successful HTTP response is stored whole in `response`, also when it fails a
+ * check below (an error envelope with HTTP 200, a testnet answer, an empty, truncated or incomplete
+ * result). It is the parsed value written out again, so a number beyond double precision is
+ * rounded. The counts in the manifest are derived and drop nothing. A call that failed at the HTTP
+ * level (a status of 400 or more, a timeout) or answered with something that is not JSON has no
+ * record: the shared client does not keep those bodies, nor the bodies of attempts it retried.
  *
  * COMPLETENESS.
  * A call is ok only when its status is 'ok', and ok means every row passed its check. Other
  * statuses: an HTTP status, 'timeout' or 'network_error' from the client, 'invalid_shape',
  * 'rpc_error:<code>', 'testnet', 'empty' (no valid row), 'invalid_rows' (at least one row failed
- * its check: a book row needs an instrument name of the requested kind and currency and a finite
- * mark price, a volatility row is five finite numbers), 'truncated' (the volatility index answered
+ * its check: a book row needs an instrument name of the requested kind that starts with its
+ * currency (`BTC-`, or `<base>_USDC-` for USDC) and a finite mark price, a volatility row is five
+ * finite numbers), 'truncated' (the volatility index answered
  * with a continuation cursor), 'out_of_window' (a volatility row outside the requested two hours),
  * 'incomplete' (fewer than DVOL_MIN_ROWS distinct minutes, or the newest one older than
  * DVOL_MAX_LAG_MS) and 'deadline' (the run passed MAX_RUN_MS and the call was not made). A file is
- * written for every run, a failed one included, so a missing file means the job did not run.
+ * written for every run, a failed one included, so a missing file means the job did not run or
+ * could not write it (see the runner's log).
  * Exit code: 0 when every call is ok, 2 when some are, 1 when none is. `rev` in the manifest is
  * the code revision the runner passed (RECORDER_REV), or null.
  *
@@ -144,14 +147,21 @@ function finiteOrNull(value: unknown): number | null {
 
 /**
  * A book row is valid when it names an instrument of the requested kind (option names end in -C or
- * -P), belongs to the requested currency (its base for BTC and ETH, its quote for USDC) and
- * carries a finite mark price.
+ * -P), belongs to the requested currency (its base for BTC and ETH, its quote for USDC), its name
+ * starts with that currency's prefix (`BTC-`, or `<base>_USDC-`, so a spot pair such as
+ * `BTC_USDC` is not a future) and carries a finite mark price.
  */
 function asBookRow(value: unknown, currency: string, kind: Kind): Record<string, unknown> | null {
   const obj = asPlainObject(value);
   if (!obj || typeof obj.instrument_name !== 'string' || obj.instrument_name.length === 0) return null;
   if (/-[CP]$/.test(obj.instrument_name) !== (kind === 'option')) return null;
   if ((currency === 'USDC' ? obj.quote_currency : obj.base_currency) !== currency) return null;
+  const name = obj.instrument_name;
+  const base = typeof obj.base_currency === 'string' ? obj.base_currency : '';
+  // Compared as text, never as a pattern: the values come from the venue.
+  const named =
+    currency !== 'USDC' ? name.startsWith(`${currency}-`) : base !== '' ? name.startsWith(`${base}_USDC-`) : /^[A-Z0-9]+_USDC-/.test(name);
+  if (!named) return null;
   return finiteOrNull(obj.mark_price) === null ? null : obj;
 }
 
@@ -207,7 +217,7 @@ export function parseBookSummary(
 /**
  * Reads a volatility index envelope against the requested window. A row is valid when it is an
  * array of exactly 5 finite numbers. `outOfWindow` counts valid rows that start a whole step or
- * more before `startMs` (the row containing `startMs` is listed and belongs) or after `endMs`, `distinct` the different row times, `lastTs` the newest one. `continuation` is
+ * more before `startMs` (the row containing `startMs` is listed and belongs) or after `endMs`, `distinct` the different minutes the rows start in, `lastTs` the newest one. `continuation` is
  * the cursor as received (null when absent). Returns null when `result.data` is not an array. It
  * filters nothing: the stored response keeps every row.
  */
@@ -232,7 +242,7 @@ export function parseDvol(
       continue;
     }
     rows++;
-    times.add(row[0]);
+    times.add(Math.floor(row[0] / DVOL_STEP_MS));
     if (row[0] <= startMs - DVOL_STEP_MS || row[0] > endMs) outOfWindow++;
     if (lastTs === null || row[0] > lastTs) lastTs = row[0];
   }

@@ -8,10 +8,16 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { publishGzipLines, snapshotRelPathIn, syncDir } from './recorder-files';
 
 const linkFailure = vi.hoisted(() => ({ error: null as Error | null }));
+/** Every path opened for reading, which is how a folder is opened to sync it. */
+const opened = vi.hoisted(() => [] as string[]);
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>();
   return {
     ...actual,
+    openSync: (...args: Parameters<typeof actual.openSync>) => {
+      if (args[1] === 'r') opened.push(String(args[0]));
+      return actual.openSync(...args);
+    },
     linkSync: (from: string, to: string) => {
       if (linkFailure.error) throw linkFailure.error;
       actual.linkSync(from, to);
@@ -63,6 +69,17 @@ describe('recorder-files', () => {
     expect(readFileSync(path).equals(before)).toBe(true);
     expect(gunzipSync(readFileSync(path)).toString('utf8')).toBe('first\n');
     expect(readdirSync(dir)).toEqual(['one.jsonl.gz']);
+  });
+
+  it('syncs every folder it created and the folder that holds the first of them', () => {
+    const dir = makeTempDir();
+    opened.length = 0;
+    publishGzipLines(join(dir, 'a', 'b', 'one.jsonl.gz'), ['x']);
+    expect([...new Set(opened)].sort()).toEqual([dir, join(dir, 'a'), join(dir, 'a', 'b')]);
+    // Nothing new was created: only the file's own folder.
+    opened.length = 0;
+    publishGzipLines(join(dir, 'a', 'b', 'two.jsonl.gz'), ['y']);
+    expect(opened).toEqual([join(dir, 'a', 'b')]);
   });
 
   it('syncDir never throws, also for a folder that is not there', () => {

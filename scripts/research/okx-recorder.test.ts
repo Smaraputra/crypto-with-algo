@@ -20,6 +20,7 @@ import {
   parseStat,
   snapshotRelPath,
   STAT_MAX_AGE_MS,
+  STAT_MAX_LEAD_MS,
   STAT_WIDTH,
   statUrl,
   writeSnapshot,
@@ -83,14 +84,18 @@ function statHandler(url: string): FakeResponse {
   return { data: emptyLiq, error: null };
 }
 
-/** The same answers with row times counted back from now, for runs that use the real clock. */
-function freshStatHandler(url: string): FakeResponse {
-  const res = statHandler(url);
-  const body = res.data as { data: string[][] };
-  if (url.includes('liquidation-orders')) return res;
-  const now = Date.now();
-  return { data: { ...body, data: body.data.map((row, i) => [String(now - i * 300_000), ...row.slice(1)]) }, error: null };
+/** The same answers with the newest statistics row dated `newest`, so it is current for a run at that time. */
+function statHandlerAt(newest: number): (url: string) => FakeResponse {
+  return (url) => {
+    const res = statHandler(url);
+    if (url.includes('liquidation-orders')) return res;
+    const body = res.data as { data: string[][] };
+    return { data: { ...body, data: body.data.map((row, i) => [String(newest - i * 300_000), ...row.slice(1)]) }, error: null };
+  };
 }
+
+/** For runs that use the real clock. */
+const freshStatHandler = (url: string): FakeResponse => statHandlerAt(Date.now())(url);
 
 function readSnapshot(path: string): unknown[] {
   const text = gunzipSync(readFileSync(path)).toString('utf8');
@@ -237,7 +242,7 @@ describe('okx-recorder', () => {
   });
 
   it('6. collectSnapshot calls one at a time, in order, for BTC and ETH', async () => {
-    const now = steppingClock(1_000_000_000, 10);
+    const now = steppingClock(1_795_946_400_000, 10);
     const urls: string[] = [];
     let inFlight = 0;
     let maxInFlight = 0;
@@ -270,7 +275,7 @@ describe('okx-recorder', () => {
       manifest: true,
       schema: 1,
       source: 'okx',
-      ts: 1_000_000_000,
+      ts: 1_795_946_400_000,
       coins: ['BTC', 'ETH'],
       errors: [],
       durationMs: 170,
@@ -292,8 +297,8 @@ describe('okx-recorder', () => {
       series: 'long_short',
       coin: 'BTC',
       page: null,
-      requestedAt: 1_000_000_010,
-      receivedAt: 1_000_000_020,
+      requestedAt: 1_795_946_400_010,
+      receivedAt: 1_795_946_400_020,
       rows: 2,
       response: ratioEnvelope,
     });
@@ -308,8 +313,8 @@ describe('okx-recorder', () => {
       invalidRows: 0,
       firstTs: 1795946100000,
       lastTs: 1795946400000,
-      requestedAt: 1_000_000_010,
-      receivedAt: 1_000_000_020,
+      requestedAt: 1_795_946_400_010,
+      receivedAt: 1_795_946_400_020,
     });
     expect(manifest.calls[3]).toMatchObject({
       rows: 0,
@@ -329,7 +334,7 @@ describe('okx-recorder', () => {
       if (url === liquidationUrl('BTC', null)) return { data: page1, error: null };
       if (url === liquidationUrl('BTC', 9_999_998_902)) return { data: page2, error: null };
       if (url === liquidationUrl('BTC', 9_999_998_803)) return { data: page3, error: null };
-      return statHandler(url);
+      return statHandlerAt(10_000_000_000)(url);
     });
 
     const { manifest, records } = await collectSnapshot(client, {
@@ -400,7 +405,7 @@ describe('okx-recorder', () => {
   it('9. liquidation paging stops with truncated at LIQ_MAX_PAGES and keeps all records', async () => {
     expect(LIQ_MAX_PAGES).toBe(10);
     const client = makeFakeClient((url) => {
-      if (!url.includes('liquidation-orders')) return statHandler(url);
+      if (!url.includes('liquidation-orders')) return statHandlerAt(10_000_000_000)(url);
       const match = /[?&]after=(\d+)/.exec(url);
       const top = match ? Number(match[1]) - 1 : 9_999_999_000;
       return { data: liqEnvelope(descendingRange(top, 100)), error: null };
@@ -427,7 +432,7 @@ describe('okx-recorder', () => {
   it('10. liquidation paging stops with stuck when the cursor does not move back', async () => {
     const page = liqEnvelope(descendingRange(9_999_999_099, 100));
     const client = makeFakeClient((url) =>
-      url.includes('liquidation-orders') ? { data: page, error: null } : statHandler(url)
+      url.includes('liquidation-orders') ? { data: page, error: null } : statHandlerAt(10_000_000_000)(url)
     );
 
     const { manifest } = await collectSnapshot(client, {
@@ -542,7 +547,7 @@ describe('okx-recorder', () => {
     expect(MAX_RUN_MS).toBe(1_200_000);
     const times = [5_000_000_000, 5_000_000_000, 5_000_000_000 + MAX_RUN_MS + 1];
     const now = () => (times.length > 1 ? times.shift()! : times[0]);
-    const client = makeFakeClient(statHandler);
+    const client = makeFakeClient(statHandlerAt(5_000_000_000 + MAX_RUN_MS));
 
     const { manifest } = await collectSnapshot(client, { coins: ['BTC'], now });
 
@@ -553,7 +558,7 @@ describe('okx-recorder', () => {
   it('12b. a skipped call is listed as an error, and row bounds do not depend on row order', async () => {
     const times = [5_000_000_000, 5_000_000_000, 5_000_000_000 + MAX_RUN_MS + 1];
     const now = () => (times.length > 1 ? times.shift()! : times[0]);
-    const { manifest } = await collectSnapshot(makeFakeClient(statHandler), { coins: ['BTC'], now });
+    const { manifest } = await collectSnapshot(makeFakeClient(statHandlerAt(5_000_000_000 + MAX_RUN_MS)), { coins: ['BTC'], now });
     expect(manifest.errors).toEqual([
       { call: statUrl('taker_volume', 'BTC'), status: 'deadline' },
       { call: statUrl('oi_volume', 'BTC'), status: 'deadline' },
@@ -572,7 +577,7 @@ describe('okx-recorder', () => {
     const run = async (oldest: number): Promise<string[]> => {
       const page1 = liqEnvelope(descendingRange(oldest + 99, 100));
       const client = makeFakeClient((url) => {
-        if (!url.includes('liquidation-orders')) return statHandler(url);
+        if (!url.includes('liquidation-orders')) return statHandlerAt(10_000_000_000)(url);
         return url.includes('after=') ? { data: emptyLiq, error: null } : { data: page1, error: null };
       });
       const { manifest } = await collectSnapshot(client, { coins: ['BTC'], now: () => 10_000_000_000 });
@@ -581,6 +586,72 @@ describe('okx-recorder', () => {
     };
     expect(await run(floor)).toEqual([liquidationUrl('BTC', null)]);
     expect(await run(floor + 1)).toEqual([liquidationUrl('BTC', null), liquidationUrl('BTC', floor + 2)]);
+  });
+
+  describe('second review', () => {
+    const RUN = 10_000_000_000;
+    const group = (tsList: number[], extra: Record<string, unknown> = {}) => ({
+      code: '0', msg: '', data: [{ instFamily: 'BTC-USDT', instId: 'BTC-USDT-SWAP', details: tsList.map(fill), ...extra }],
+    });
+    const stat = (rows: unknown[]) => ({ code: '0', msg: '', data: rows });
+    const fresh = (url: string, at: number): FakeResponse =>
+      url.includes('liquidation-orders')
+        ? { data: emptyLiq, error: null }
+        : { data: stat([url.includes('long-short-account-ratio') ? [String(at), '1'] : [String(at), '1', '2']]), error: null };
+    const liquidations = async (pages: (url: string) => unknown) => {
+      const client = makeFakeClient((url) => (url.includes('liquidation-orders') ? { data: pages(url), error: null } : fresh(url, RUN - 60_000)));
+      const { manifest } = await collectSnapshot(client, { coins: ['BTC'], now: () => RUN });
+      return {
+        requests: client.urls.filter((u) => u.includes('liquidation-orders')).length,
+        calls: manifest.calls.filter((c) => c.call === 'liquidations').map((c) => [c.page, c.status]),
+      };
+    };
+
+    it('stops as stuck on a page that holds a fill at or after its cursor', async () => {
+      const first = descendingRange(RUN - 1000, 100);
+      const oldest = first[99];
+      // The cursor is oldest + 1, so a fill 40 ms newer was not asked for: the cursor was ignored.
+      for (const second of [[oldest + 40], [oldest + 1], [...first.slice(1), oldest - 5]]) {
+        expect(await liquidations((url) => group(url.includes('after=') ? second : first))).toEqual({
+          requests: 2, calls: [[1, 'ok'], [2, 'stuck']],
+        });
+      }
+      expect(await liquidations((url) => group(url.includes('after=') ? [oldest, oldest - 5] : first))).toEqual({
+        requests: 2, calls: [[1, 'ok'], [2, 'ok']],
+      });
+    });
+
+    it('keeps paging after a page with more fills than the limit', async () => {
+      const first = descendingRange(RUN - 1000, 101);
+      expect(await liquidations((url) => group(url.includes('after=') ? [] : first))).toEqual({ requests: 2, calls: [[1, 'ok'], [2, 'ok']] });
+    });
+
+    it('refuses a group of another instrument and a number too large to read', async () => {
+      expect(parseLiquidations(group([5], { instId: 'ETH-USDT-SWAP' }), 'BTC')).toMatchObject({ rows: 0, invalidRows: 1 });
+      expect(parseLiquidations(group([5], { instId: 7 }), 'BTC')).toMatchObject({ rows: 0, invalidRows: 1 });
+      expect(parseLiquidations(group([5]), 'BTC')).toMatchObject({ rows: 1, invalidRows: 0 });
+      const huge = '9'.repeat(310);
+      expect(parseStat({ data: [['100', huge]] }, 2)).toMatchObject({ rows: 0, invalidRows: 1 });
+      expect(parseLiquidations({ data: [{ instFamily: 'BTC-USDT', details: [{ ...fill(5), sz: huge }] }] }, 'BTC')).toMatchObject({ rows: 0, invalidRows: 1 });
+    });
+
+    it('judges the age of a series when its answer arrived, and refuses a time ahead of it', async () => {
+      const statusAt = async (rowTime: number, receivedAfter: number): Promise<unknown> => {
+        // The run starts at RUN, every later clock reading is receivedAfter later.
+        let reads = 0;
+        const now = () => (reads++ === 0 ? RUN : RUN + receivedAfter);
+        const { manifest } = await collectSnapshot(makeFakeClient((url) => fresh(url, rowTime)), { coins: ['BTC'], now });
+        return manifest.calls[0].status;
+      };
+      const NINETEEN = 19 * 60_000;
+      expect(await statusAt(RUN - 5 * 60_000, NINETEEN)).toBe('stale');
+      expect(await statusAt(RUN + NINETEEN - STAT_MAX_AGE_MS, NINETEEN)).toBe('ok');
+      expect(await statusAt(RUN + STAT_MAX_LEAD_MS, 0)).toBe('ok');
+      expect(await statusAt(RUN + STAT_MAX_LEAD_MS + 1, 0)).toBe('future');
+      // Microseconds sent as milliseconds.
+      expect(await statusAt(RUN * 1000, 0)).toBe('future');
+      expect(STAT_MAX_LEAD_MS).toBe(60_000);
+    });
   });
 
   it('13. main writes snapshots on 0/2/1 exits and skips writing on dry-run', async () => {

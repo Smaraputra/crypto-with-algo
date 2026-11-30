@@ -171,6 +171,15 @@ describe('deribit-recorder', () => {
     expect(count(futureRow, 'BTC', 'future')).toBe(1);
     expect(count({ instrument_name: 'BTC-26MAR27-60000-C' })).toBe(0);
     for (const bad of [null, {}, 'x', [1]]) expect(count(bad)).toBe(0);
+    // The name must belong to the currency it is listed under, and a spot pair is no future.
+    expect(count({ ...btcOptionRow, instrument_name: 'ETH-26MAR27-3000-C' })).toBe(0);
+    expect(count({ ...futureRow, instrument_name: 'BTC_USDC' }, 'BTC', 'future')).toBe(0);
+    expect(count({ ...usdcFutureRow, instrument_name: 'BTC_USDC', base_currency: 'BTC' }, 'USDC', 'future')).toBe(0);
+    expect(count({ ...usdcFutureRow, base_currency: 'XRP' }, 'USDC', 'future')).toBe(0);
+    // Without a base the name still has to be a USDC instrument.
+    expect(count({ ...usdcFutureRow, base_currency: undefined }, 'USDC', 'future')).toBe(1);
+    expect(count({ ...usdcFutureRow, base_currency: undefined, instrument_name: 'BTC_USDC' }, 'USDC', 'future')).toBe(0);
+    expect(count(usdcFutureRow, 'USDC', 'future')).toBe(1);
     expect(parseBookSummary(bookEnvelope([btcOptionRow, null, {}, 'x', [1]]), 'BTC', 'option')).toMatchObject({ rows: 1, invalidRows: 4 });
   });
 
@@ -430,6 +439,9 @@ describe('deribit-recorder', () => {
     expect(await statusOf(withData(rows.slice(-109)))).toEqual([false, 'incomplete', 109]);
     // Repeated minutes do not count twice.
     expect(await statusOf(withData([...rows.slice(-109), rows[120], rows[120]]))).toEqual([false, 'incomplete', 111]);
+    // Distinct times inside one minute are one minute.
+    const crowded = Array.from({ length: 110 }, (_, i) => [ts - 200 + i, 1, 1, 1, 1]);
+    expect(await statusOf(withData(crowded))).toEqual([false, 'incomplete', 110]);
     // The newest row may be five minutes old, not more.
     expect(await statusOf(withData(rows.slice(0, 116)))).toEqual([true, 'ok', 116]);
     expect(await statusOf(withData(rows.slice(0, 115)))).toEqual([false, 'incomplete', 115]);
