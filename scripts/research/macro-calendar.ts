@@ -12,28 +12,32 @@
  *   - the Fed's press release page of each statement (its stated release time).
  *
  * WHAT THE FIELDS PROVE
- *   - `events` holds the releases that were on a published schedule: CPI, NFP and the statements of scheduled FOMC
- *     meetings. `unscheduled` holds the FOMC actions the Fed's page marks as unscheduled or as a notation vote (the
- *     two emergency meetings of March 2020 among them), with the time their press release page states. A study of
- *     every policy statement must read both lists. `statementDate` is set only where the Fed's page labels the link
+ *   - `events` holds CPI, NFP and the statements of scheduled FOMC meetings: those a schedule or calendar copy
+ *     lists, and any BLS release found only in the archive list (none in the committed file).
+ *   - `unscheduled` holds the FOMC actions the Fed's page marks as unscheduled or as a notation vote (the two
+ *     emergency meetings of March 2020 among them), with the time their press release page states. A study of every
+ *     policy statement must read both lists. `statementDate` is set only where the Fed's page labels the link
  *     "Statement", and the time of such an item is read from that statement's own page.
  *   - `status: 'released'` means a pinned page confirms it: the BLS archive list for CPI and NFP, a statement link
  *     for FOMC. `'scheduled'` means no pinned page confirms it yet. That is not the same as "in the future": a
  *     release after the capture of the archive list stays `'scheduled'` until a newer capture is pinned.
- *   - `time` is the official time. For BLS it is the schedule page's time (`timeBasis: 'bls_schedule'`). Every
- *     schedule copy that lists the date must give the same time, or the build fails. A BLS release that no pinned
- *     schedule copy lists on its date gets 08:30 with `'convention'` (none in the committed file). For a released
- *     FOMC statement it is the "For release at" line of its press release page (`'fed_release_page'`), for a future
- *     FOMC meeting the standing 14:00 New York time (`'convention'`). It is not an observed publication time.
- *   - `firstListedAt` is the capture time of the earliest pinned SCHEDULE or CALENDAR copy that lists this exact
- *     date as planned. The DATE was public by then. It is an upper bound, the date was usually published earlier.
- *     Null, or later than `releaseAt`, means these copies do not show advance notice. The archive lists and the
- *     press release pages are never used as a first listing.
+ *   - `time` is the scheduled or stated time, as `timeBasis` says. For BLS it is the schedule page's time
+ *     (`'bls_schedule'`). Every schedule copy that lists the date must give the same time, or the build fails. A BLS
+ *     release that no pinned schedule copy lists on its date gets 08:30 with `'convention'` (none in the committed
+ *     file). For a released FOMC statement it is the "For release at" line of its press release page
+ *     (`'fed_release_page'`). For an FOMC meeting with no statement yet it is the usual 14:00 New York time
+ *     (`'convention'`), which no pinned page states. None of these is an observed publication time.
+ *   - `firstListedAt` is the capture time of the earliest pinned SCHEDULE or CALENDAR copy whose release table or
+ *     meeting list holds this exact date as planned. The DATE was public by then. It is an upper bound only (see
+ *     KNOWN LIMITS). Null, or later than `releaseAt`, means these copies do not show advance notice. The archive
+ *     lists and the press release pages are never used as a first listing.
  *   - `priorDates` lists other dates the schedule copies gave for the same BLS release (a moved release).
- *   - `cancelled` holds what was listed and did not happen as listed: `'cancelled'` (a copy of the Fed's page says
- *     so), `'withdrawn'` (an FOMC date that no copy shows a statement for and the newest copy of that year no longer
- *     lists) and `'not_released'` (a BLS release that is still missing from the pinned archive list a week after
- *     its last listed time, which is a reading of that list, not a statement by BLS). `nonDecision` holds scheduled
+ *   - `cancelled` holds listed dates that were cancelled, dropped or not released: `'cancelled'` (a copy of the Fed's
+ *     page says so, and a later copy that lists the date as planned again fails the build), `'withdrawn'` (an FOMC
+ *     date that no copy shows a statement for and the newest copy of that year no longer lists, which can be long
+ *     before the date) and `'not_released'` (a BLS release with no link in the pinned archive list a week after its
+ *     last listed time. The builder infers it from the missing link. For the two October 2025 releases the list also
+ *     says in words that they were not published). `nonDecision` holds scheduled
  *     FOMC meetings the newest copy marks as a strategy meeting and no copy shows a statement for, with the time
  *     the date was first listed and the time the label was first seen.
  *   - A statement link in ANY copy confirms an FOMC release. A later copy that drops the row, the link or adds a
@@ -42,7 +46,9 @@
  * KNOWN LIMITS
  *   - An early leak is not recorded. BLS reported that part of the April 2024 CPI files were online about 30
  *     minutes before 08:30 on 2024-05-15. That is not verified from a pinned source here.
- *   - Dates the Fed gives in prose (for example a first meeting of the following year) are not read.
+ *   - Dates the Fed gives in prose are not read. The note "A two-day meeting is scheduled for ..." names the first
+ *     meeting of a later year, so the first meeting dates of 2021 to 2025 and of 2027 were public about a year before
+ *     their `firstListedAt`, and the first meeting of 2028, named by that note only, has no row.
  *   - Only these three releases. PCE, PPI, GDP, the FOMC minutes and speeches are not in the calendar.
  *
  * THE PINNED PAGES are kept in `scripts/research/macro-calendar-pages/` (one gzip file per source, 1.3 MB in all),
@@ -53,7 +59,8 @@
  *   npx tsx scripts/research/macro-calendar.ts --cache scripts/research/macro-calendar-pages --offline --check
  *
  * `--cache` is where page bodies are read from and, when missing and not `--offline`, fetched into. `--check`
- * writes nothing and exits 3 when the built calendar differs from `--out`.
+ * leaves the calendar file alone (a fetched page is still cached) and exits 3 when the built calendar differs from
+ * `--out`.
  */
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
@@ -91,6 +98,8 @@ export interface FomcRow {
   statementDate: string | null;
   /** The date of the first monetary press release link of the row, whatever its label. */
   releaseDate: string | null;
+  /** The letter of that link's address (`b` in `monetary20200319b.htm`), which names the page. */
+  releaseLetter: string | null;
   /** The page marks the meeting as a monetary policy strategy meeting. */
   strategy: boolean;
 }
@@ -174,7 +183,7 @@ const FOMC_DATE_DIV_COUNT_RE = /fomc-meeting__date/g;
 const FOMC_MINUTES_DIV_RE = /fomc-meeting__minutes[^>]*>([\s\S]*?)<\/div>/;
 const FOMC_DATE_TEXT_RE = /^(\d{1,2})(?:-(\d{1,2}))?(\*)?(?: \((unscheduled|notation vote|cancelled)\))?$/;
 /** Any monetary press release page (`monetary20200319b.htm`), not its attachments (`...a1.htm`). */
-const FOMC_RELEASE_LINK_RE = /pressreleases\/monetary(\d{4})(\d{2})(\d{2})[a-z]\.htm/;
+const FOMC_RELEASE_LINK_RE = /pressreleases\/monetary(\d{4})(\d{2})(\d{2})([a-z])\.htm/;
 /** The first monetary link after the label "Statement:", with no other label and at most 400 characters between. */
 const FOMC_STATEMENT_LINK_RE = /Statement:((?!Press Release|Implementation Note|Minutes|Statement)[\s\S]){0,400}?pressreleases\/monetary(\d{4})(\d{2})(\d{2})a\.htm/;
 const RELEASE_TIME_RE = /<p class="releaseTime">\s*For release at (\d{1,2}):(\d{2}) (a\.m\.|p\.m\.) (EST|EDT)\b/;
@@ -264,6 +273,8 @@ export function parseBlsSchedule(html: string): ScheduleRow[] {
       date: `${rYear}-${pad2(rMonth)}-${pad2(rDay)}`,
       time: `${pad2(to24h(h12, tm[3] as 'AM' | 'PM'))}:${pad2(min)}`,
     };
+    // Throws for a wall time the spring clock change skips, so the source is reported and not read.
+    nyToUtcMs(row.date, row.time);
     const prev = byRef.get(row.ref);
     if (prev) {
       if (prev.date !== row.date || prev.time !== row.time) throw new Error('two entries for ' + row.ref);
@@ -352,6 +363,7 @@ export function parseFomcCalendar(html: string): FomcRow[] {
         sep: pm[3] === '*',
         statementDate,
         releaseDate: rel ? `${rel[1]}-${rel[2]}-${rel[3]}` : null,
+        releaseLetter: rel ? rel[4] : null,
         strategy: tag === 'scheduled' && statementDate === null && note === STRATEGY_MEETING_LABEL,
       });
     }
@@ -395,6 +407,12 @@ const buildBlsSeries = (
   const allRefs = new Set<string>(archiveByRef.keys());
   for (const cap of schedCaps) for (const r of cap.rows) allRefs.add(r.ref);
 
+  const checkTimes = (ref: string, date: string): void => {
+    const times = new Set<string>();
+    for (const cap of schedCaps) for (const r of cap.rows) if (r.ref === ref && r.date === date) times.add(r.time);
+    if (times.size > 1) errors.push(`${series}: two times for ${ref} on ${date}`);
+  };
+
   for (const ref of allRefs) {
     const earliestWith = (d: string): LoadedSource | null => schedCaps.find((c) => c.rows.some((r) => r.ref === ref && r.date === d))?.src ?? null;
     const archRow = archiveByRef.get(ref);
@@ -415,14 +433,13 @@ const buildBlsSeries = (
       if (!latestRow) continue;
       // Missing from the archive list well after it was due: not released. Shortly before or after: still open.
       if (archiveCapturedAtMs !== null && nyToUtcMs(latestRow.date, latestRow.time) + NOT_RELEASED_AFTER_MS <= archiveCapturedAtMs) {
+        checkTimes(ref, latestRow.date);
         cancelled.push({ kind: series, ref, lastListedDate: latestRow.date, firstListedAt: isoOf(earliestWith(latestRow.date)), reason: 'not_released' });
         continue;
       }
       date = latestRow.date; time = latestRow.time; timeBasis = 'bls_schedule'; status = 'scheduled';
     }
-    const times = new Set<string>();
-    for (const cap of schedCaps) for (const r of cap.rows) if (r.ref === ref && r.date === date) times.add(r.time);
-    if (times.size > 1) errors.push(`${series}: two times for ${ref} on ${date}`);
+    checkTimes(ref, date);
     const earliest = earliestWith(date);
     const prior = new Set<string>();
     for (const cap of schedCaps) for (const r of cap.rows) if (r.ref === ref && r.date !== date) prior.add(r.date);
@@ -443,13 +460,19 @@ const buildFomcSeries = (
   nonDecision: NonDecisionItem[]
 ): void => {
   const usedReleases = new Set<string>();
-  /** The pinned press release page of `date`, checked against the zone in force that day. */
-  const releaseOf = (date: string): { time: string; title: string; ms: number } | null => {
+  /**
+   * The pinned press release page of `date` with the address letter the calendar row links, checked against the zone
+   * in force that day. `ms` is null when that day has no such New York time.
+   */
+  const releaseOf = (date: string, letter: string): { time: string; title: string; ms: number | null } | null => {
     const rel = releases.get(date);
-    if (!rel) return null;
+    if (!rel || !rel.src.url.endsWith(`/pressreleases/monetary${date.replace(/-/g, '')}${letter}.htm`)) return null;
     usedReleases.add(date);
-    const ms = nyToUtcMs(date, rel.page.time);
-    if (nyZone(ms) !== rel.page.zone) errors.push(`${rel.src.id}: the page says ${rel.page.zone}, the date is in ${nyZone(ms)}`);
+    let ms: number | null = null;
+    try {
+      ms = nyToUtcMs(date, rel.page.time);
+      if (nyZone(ms) !== rel.page.zone) errors.push(`${rel.src.id}: the page says ${rel.page.zone}, the date is in ${nyZone(ms)}`);
+    } catch (err) { errors.push(`${rel.src.id}: ${errMsg(err)}`); }
     return { time: rel.page.time, title: rel.page.title, ms };
   };
   const years = new Set<number>();
@@ -486,7 +509,9 @@ const buildFomcSeries = (
         const releaseDate = lastOf((r) => r.releaseDate);
         // The time is that of the labelled statement when there is one, else of the row's press release.
         const pageDate = statementDate ?? releaseDate;
-        const rel = pageDate !== null ? releaseOf(pageDate) : null;
+        // A statement link is always the `a` page.
+        const letter = statementDate !== null ? 'a' : lastOf((r) => r.releaseLetter);
+        const rel = pageDate !== null && letter !== null ? releaseOf(pageDate, letter) : null;
         if (pageDate !== null && rel === null) errors.push(`${latest.src.id}: no release page pinned for ${pageDate}`);
         if (statementDate !== null && rel !== null && rel.title !== FOMC_STATEMENT_TITLE) {
           errors.push(`${latest.src.id}: the release page of ${statementDate} is not an FOMC statement`);
@@ -494,7 +519,7 @@ const buildFomcSeries = (
         unscheduled.push({
           kind: 'FOMC', date, tag: latest.row.tag, statementDate, releaseDate,
           title: rel?.title ?? null, time: rel?.time ?? null,
-          releaseAt: rel ? new Date(rel.ms).toISOString() : null, releaseAtMs: rel?.ms ?? null,
+          releaseAt: rel && rel.ms !== null ? new Date(rel.ms).toISOString() : null, releaseAtMs: rel?.ms ?? null,
         });
       } else if (statementDate !== null) {
         // A statement link in any copy confirms the release. A later copy that lost the row or the link does not undo it.
@@ -502,15 +527,18 @@ const buildFomcSeries = (
         if (seen.some((x) => x.row.tag === 'cancelled')) errors.push(`${latest.src.id}: ${date} is listed both as cancelled and with a statement`);
         let time = FOMC_TIME;
         let timeBasis: TimeBasis = 'convention';
-        const rel = releaseOf(statementDate);
+        const rel = releaseOf(statementDate, 'a');
         if (rel === null) errors.push(`${latest.src.id}: no release page pinned for ${statementDate}`);
         else if (rel.title !== FOMC_STATEMENT_TITLE) errors.push(`${latest.src.id}: the release page of ${statementDate} is not an FOMC statement`);
-        else { time = rel.time; timeBasis = 'fed_release_page'; }
+        else if (rel.ms !== null) { time = rel.time; timeBasis = 'fed_release_page'; }
         events.push({
           kind: 'FOMC', ref: date, date, time, status: 'released', timeBasis,
           firstListedAt: isoOf(planned), firstListedSource: planned?.id ?? null, priorDates: [], sep: latest.row.sep,
         });
       } else if (seen.some((x) => x.row.tag === 'cancelled')) {
+        // A copy that lists the date as planned again contradicts the cancellation. It is not resolved here.
+        const again = seen.slice(seen.findIndex((x) => x.row.tag === 'cancelled')).find((x) => x.row.tag === 'scheduled');
+        if (again) errors.push(`${again.src.id}: ${date} is listed as planned after a copy listed it as cancelled`);
         cancelled.push({ kind: 'FOMC', ref: date, lastListedDate: date, firstListedAt: isoOf(planned), reason: 'cancelled' });
       } else if (!inRecord) {
         // Planned in an older copy, and the newest copy of that year no longer lists it at all.
@@ -529,7 +557,7 @@ const buildFomcSeries = (
       }
     }
   }
-  for (const [date, rel] of releases) if (!usedReleases.has(date)) errors.push(`${rel.src.id}: no calendar row links to it`);
+  for (const [date, rel] of releases) if (!usedReleases.has(date)) errors.push(`${rel.src.id}: no calendar row takes its time from it`);
 };
 
 /** Reads every loaded source and reconciles what was planned with what was released. Never throws for a data problem. */

@@ -85,7 +85,7 @@ const FOMC_CALENDARS: readonly Pin[] = [
 ];
 
 /**
- * One page per Fed monetary press release a calendar row links to: `[date in the address, capture time, sha256]`,
+ * The Fed monetary press release pages a release time is read from: `[date in the address, capture time, sha256]`,
  * with the letter of the address when it is not `a`.
  */
 const FOMC_RELEASES: readonly (readonly [ymd: string, captureTime: string, sha256: string, letter?: string])[] = [

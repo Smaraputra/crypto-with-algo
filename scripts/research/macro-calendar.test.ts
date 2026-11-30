@@ -82,7 +82,10 @@ const src = (id: string, type: SourceType, series: Series | null, ts: string, te
   sha256: 'h',
   bytes: text.length,
 });
-const rel = (id: string, date: string, text: string): LoadedSource => src(id, 'fomc_release', null, '20261101000000', text, date);
+const rel = (id: string, date: string, text: string, letter = 'a'): LoadedSource => ({
+  ...src(id, 'fomc_release', null, '20261101000000', text, date),
+  url: `https://web.archive.org/web/20261101000000id_/https://www.federalreserve.gov/newsevents/pressreleases/monetary${date.replace(/-/g, '')}${letter}.htm`,
+});
 
 describe('SOURCES', () => {
   it('pins 98 unique sources, each with a capture second and a digest', () => {
@@ -213,7 +216,7 @@ describe('parseBlsArchive', () => {
 
 describe('parseFomcCalendar', () => {
   const row = (year: number, date: string, tag: string, sep: boolean, statementDate: string | null, releaseDate: string | null = statementDate, strategy = false) =>
-    ({ year, date, tag, sep, statementDate, releaseDate, strategy });
+    ({ year, date, tag, sep, statementDate, releaseDate, releaseLetter: releaseDate === null ? null : 'a', strategy });
 
   it('parses sections, tags, sep flags, month wrap rules and labelled links', () => {
     const html = fomc([
@@ -250,9 +253,9 @@ describe('parseFomcCalendar', () => {
   it('reads a press release link with another address letter, but not an attachment', () => {
     const b = meeting('March', '19 (notation vote)', '20200319', { label: 'Press Release' }).replace('monetary20200319a.htm', 'monetary20200319b.htm');
     const attachment = meeting('March', '20 (notation vote)', null).replace('<div>', '<div><a href="/newsevents/pressreleases/monetary20200320a1.htm">Note</a>');
-    expect(parseFomcCalendar(fomc([[2020, [b, attachment]]])).map((r) => [r.date, r.statementDate, r.releaseDate])).toEqual([
-      ['2020-03-19', null, '2020-03-19'],
-      ['2020-03-20', null, null],
+    expect(parseFomcCalendar(fomc([[2020, [b, attachment]]])).map((r) => [r.date, r.statementDate, r.releaseDate, r.releaseLetter])).toEqual([
+      ['2020-03-19', null, '2020-03-19', 'b'],
+      ['2020-03-20', null, null, null],
     ]);
   });
 
@@ -557,7 +560,61 @@ describe('buildCalendar', () => {
       kind: 'FOMC', date: '2025-01-29', tag: 'unscheduled', statementDate: '2025-01-29', releaseDate: '2025-01-28',
       title: STATEMENT, time: '16:00', releaseAt: '2025-01-29T21:00:00.000Z', releaseAtMs: Date.UTC(2025, 0, 29, 21, 0),
     }]);
-    expect(errors).toEqual(['r28: no calendar row links to it']);
+    expect(errors).toEqual(['r28: no calendar row takes its time from it']);
+  });
+
+  it('takes a time only from the release page the calendar row links to', () => {
+    const row = meeting('March', '19 (notation vote)', '20200319', { label: 'Press Release' }).replace('monetary20200319a.htm', 'monetary20200319b.htm');
+    const build = (letter: string) => buildCalendar([
+      cal('c', '20200401000000', [[2020, [row]]]),
+      rel('r', '2020-03-19', release('9:00 a.m.', 'EDT', 'Federal Reserve Board announces a rule'), letter),
+    ]);
+    const other = build('a');
+    expect(other.errors).toEqual(['c: no release page pinned for 2020-03-19', 'r: no calendar row takes its time from it']);
+    expect(other.calendar.unscheduled.map((u) => u.releaseAt)).toEqual([null]);
+    const linked = build('b');
+    expect(linked.errors).toEqual([]);
+    expect(linked.calendar.unscheduled.map((u) => u.releaseAt)).toEqual(['2020-03-19T13:00:00.000Z']);
+  });
+
+  it('checks the schedule times of a release that was never published too', () => {
+    const { calendar, errors } = buildCalendar([
+      src('s1', 'bls_schedule', 'CPI', '20250101000000', sched([['October 2025', 'Nov. 13, 2025', '09:30 AM']])),
+      src('s2', 'bls_schedule', 'CPI', '20251021000000', sched([['October 2025', 'Nov. 13, 2025', '08:30 AM']])),
+      src('a', 'bls_archive', 'CPI', '20251120140000', arch('cpi', [['10242025', 'September 2025 Consumer Price Index']])),
+    ]);
+    expect(calendar.cancelled.map((c) => [c.ref, c.reason])).toEqual([['2025-10', 'not_released']]);
+    expect(errors).toEqual(['CPI: two times for 2025-10 on 2025-11-13']);
+  });
+
+  it('refuses a meeting listed as planned again after a copy cancelled it', () => {
+    const { errors } = buildCalendar([
+      cal('a', '20250101000000', [[2027, [meeting('December', '7-8', null)]]]),
+      cal('b', '20250201000000', [[2027, [meeting('December', '7-8 (cancelled)', null)]]]),
+      cal('c', '20250301000000', [[2027, [meeting('December', '7-8', null)]]]),
+    ]);
+    expect(errors).toEqual(['c: 2027-12-08 is listed as planned after a copy listed it as cancelled']);
+  });
+
+  it('reports a schedule time the clock change skips instead of throwing', () => {
+    const build = () => buildCalendar([
+      src('s', 'bls_schedule', 'CPI', '20250101000000', sched([['February 2025', 'Mar. 9, 2025', '02:30 AM']])),
+      src('a', 'bls_archive', 'CPI', '20250401000000', arch('cpi', [['02122025', 'January 2025 Consumer Price Index']])),
+    ]);
+    expect(build).not.toThrow();
+    expect(build().errors).toContain('s: no such New York time: 2025-03-09 02:30');
+  });
+
+  it('reports a release page time the clock change skips instead of throwing', () => {
+    const page = rel('r', '2025-03-09', release('2:30 a.m.', 'EST', STATEMENT));
+    const unscheduled = () => buildCalendar([cal('c', '20250401000000', [[2025, [meeting('March', '9 (unscheduled)', '20250309')]]]), page]);
+    expect(unscheduled).not.toThrow();
+    expect(unscheduled().errors).toEqual(['r: no such New York time: 2025-03-09 02:30']);
+    expect(unscheduled().calendar.unscheduled.map((u) => [u.time, u.releaseAt, u.releaseAtMs])).toEqual([['02:30', null, null]]);
+    const held = () => buildCalendar([cal('c', '20250401000000', [[2025, [meeting('March', '8-9', '20250309')]]]), page]);
+    expect(held).not.toThrow();
+    expect(held().errors).toEqual(['r: no such New York time: 2025-03-09 02:30']);
+    expect(held().calendar.events.map((e) => [e.time, e.timeBasis])).toEqual([['14:00', 'convention']]);
   });
 
   it('refuses contradictions between copies', () => {
@@ -572,7 +629,7 @@ describe('buildCalendar', () => {
     expect(errorsOf(
       cal('old', '20250101000000', [[2025, [meeting('January', '28-29 (cancelled)', null), meeting('January', '28-29', null)]]]),
       cal('new', '20250201000000', [[2025, [meeting('January', '28-29', null)]]])
-    )).toEqual(['old: two rows for 2025-01-29']);
+    )).toEqual(['old: two rows for 2025-01-29', 'new: 2025-01-29 is listed as planned after a copy listed it as cancelled']);
     // Cancelled in one copy, a statement in another.
     expect(errorsOf(
       cal('old', '20250101000000', [[2025, [meeting('January', '28-29 (cancelled)', null)]]]),
@@ -605,7 +662,7 @@ describe('buildCalendar', () => {
       'r: the page says EDT, the date is in EST',
     ]);
     expect(errorsOf(jan('20250129'), rel('r', '2025-01-29', release('2:00 p.m.', 'EST', STATEMENT)), rel('r2', '2025-03-19', release('2:00 p.m.', 'EDT', STATEMENT)))).toEqual([
-      'r2: no calendar row links to it',
+      'r2: no calendar row takes its time from it',
     ]);
     expect(errorsOf(jan(null), rel('r', '2025-01-29', '<p>nothing</p>'))).toContain('r: no release time or title');
     const twice = cal('f2', '20250201000000', [[2025, [meeting('January', '28-29', null), meeting('January', '28-29', null)]]]);
@@ -672,7 +729,8 @@ describe('loadSources and main', () => {
   };
   const sha = (text: string): string => createHash('sha256').update(Buffer.from(text, 'utf8')).digest('hex');
   const defs: SourceDef[] = Object.entries(pages).map(([id, p], i) => ({
-    id, type: p.type, series: p.series, date: p.date, sha256: sha(p.html), url: `https://web.archive.org/web/2025030100000${i}id_/https://example.test/${id}`,
+    id, type: p.type, series: p.series, date: p.date, sha256: sha(p.html),
+    url: `https://web.archive.org/web/2025030100000${i}id_/https://example.test/${p.type === 'fomc_release' ? 'pressreleases/monetary20250129a.htm' : id}`,
   }));
   const bodyOf = (id: string): Buffer => (pages[id].gzip ? gzipSync(Buffer.from(pages[id].html, 'utf8')) : Buffer.from(pages[id].html, 'utf8'));
   const fetchPages = (override: Record<string, Response> = {}) =>
@@ -890,7 +948,21 @@ describe('the committed calendar file', () => {
     ]);
   });
 
+  it('names a first listing page that lists that very date', async () => {
+    const loaded = await loadSources(join(__dirname, 'macro-calendar-pages'), { offline: true, fetchImpl: fetch, sleep: async () => {} });
+    const listed = new Map<string, Set<string>>();
+    for (const s of loaded) {
+      if (s.type === 'bls_schedule') listed.set(s.id, new Set(parseBlsSchedule(s.text).map((r) => `${r.ref} ${r.date}`)));
+      if (s.type === 'fomc_calendar') listed.set(s.id, new Set(parseFomcCalendar(s.text).filter((r) => r.tag === 'scheduled').map((r) => `${r.date} ${r.date}`)));
+    }
+    const unsupported = file.events.filter((e) => !listed.get(e.firstListedSource!)?.has(`${e.ref} ${e.date}`));
+    expect(unsupported.map((e) => [e.kind, e.ref, e.date, e.firstListedSource])).toEqual([]);
+  });
+
   it('ties every first listing to a pinned schedule or calendar copy captured before the release', () => {
+    /** The nth Sunday of a month, as UTC midnight. United States summer time runs from the 2nd of March to the 1st of November. */
+    const sunday = (year: number, month: number, nth: number): number =>
+      Date.UTC(year, month - 1, 1 + ((7 - new Date(Date.UTC(year, month - 1, 1)).getUTCDay()) % 7) + 7 * (nth - 1));
     const byId = new Map(file.sources.map((s) => [s.id, s]));
     for (const e of file.events) {
       const source = byId.get(e.firstListedSource ?? '');
@@ -900,11 +972,12 @@ describe('the committed calendar file', () => {
       expect([e.ref, e.firstListedAt]).toEqual([e.ref, source!.capturedAt]);
       expect([e.ref, Date.parse(e.firstListedAt!) < e.releaseAtMs]).toEqual([e.ref, true]);
       expect([e.ref, e.releaseAt]).toEqual([e.ref, new Date(e.releaseAtMs).toISOString()]);
-      // 08:30 or 14:00 in New York is one of exactly two UTC times, by the clock in force that day.
-      const summer = e.releaseAt.slice(11, 16) === (e.kind === 'FOMC' ? '18:00' : '12:30');
-      const winter = e.releaseAt.slice(11, 16) === (e.kind === 'FOMC' ? '19:00' : '13:30');
-      const month = Number(e.date.slice(5, 7));
-      expect([e.ref, summer || winter, month >= 4 && month <= 10 ? summer : true, month <= 2 || month === 12 ? winter : true]).toEqual([e.ref, true, true, true]);
+      // 08:30 or 14:00 in New York is one UTC time, set by the clock in force that day. No release falls on a Sunday.
+      const year = Number(e.date.slice(0, 4));
+      const day = Date.parse(`${e.date}T00:00:00Z`);
+      const summer = day >= sunday(year, 3, 2) && day < sunday(year, 11, 1);
+      const utc = e.kind === 'FOMC' ? (summer ? '18:00' : '19:00') : summer ? '12:30' : '13:30';
+      expect([e.ref, e.releaseAt.slice(0, 16)]).toEqual([e.ref, `${e.date}T${utc}`]);
     }
   });
 });
