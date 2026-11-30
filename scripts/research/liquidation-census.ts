@@ -8,14 +8,17 @@
  *
  * WHAT THE DATA IS.
  * Binance's `!forceOrder@arr` stream sends at most the latest liquidation order per symbol per
- * 1,000 ms, so every row count and every notional sum here is a LOWER BOUND, never the market total.
+ * 1,000 ms, so every row count and every notional sum here is a LOWER BOUND on the market total.
  * Burst counts are NOT a bound in either direction: a hidden order can lift a burst over a threshold,
  * and a hidden order in a quiet stretch can join two counted bursts into one. Read them as the number
  * of episodes this record shows.
  *
  * DEFINITIONS.
  * - Rows: a row repeated in the input (same symbol, trade time, side and filled quantity, the
- *   collection's unique key) is counted once and reported in `input.duplicateRows`.
+ *   collection's unique key) is counted once and reported in `input.duplicateRows`. The first one read
+ *   is kept. The unique index means one export holds no two rows with one key and other fields.
+ *   `tradeTime`, `eventTime` and `receivedAt` are epoch milliseconds, a value below `MIN_EPOCH_MS`
+ *   (a time in seconds) makes the row invalid.
  * - Class: `coin_m` when `symbolType === 2`, else `usdt` for `*USDT`, `usdc` for `*USDC`, else `other`.
  *   Judged rows are class `usdt` with `status === 'FILLED'`.
  * - Notional: `avgPrice * filledAccumulatedQty`, in the quote currency. The fields are named `usd` and
@@ -27,17 +30,19 @@
  *   when total notional is at least `thresholdUsd` and rows is at least `BURST_MIN_ROWS`. `days`,
  *   `symbolDays` and `byMonth` use the UTC day of the burst START.
  * - Saturation: per `usdt` symbol across every status on distinct EVENT times (Binance's push time `E`)
- *   sorted ascending. `capSpaced` counts consecutive pushes 1,000 to 1,100 ms apart: the next push came
- *   as soon as the cap allowed. It is the share of observed push intervals at the cap, an indication of
- *   where orders may have been hidden, not a count of hidden orders. `faster` counts intervals under
+ *   sorted ascending. `capSpaced` counts consecutive pushes 1,000 to 1,100 ms apart and `capSpacedShare`
+ *   is their share of the observed push intervals. An interval at the cap does not show that an order was
+ *   hidden or why the next push came then. `faster` counts intervals under
  *   1,000 ms and would contradict the cap. The cap is on pushes, not on trades, so `tradeGapsUnderCap`
  *   counts consecutive distinct TRADE times of one symbol closer than 1,000 ms.
  * - Late rows: `receivedAt - eventTime` is how long the recorder took to see a push. `over1s` and
  *   `over10s` count rows later than that, by UTC day of the trade time. It measures the recorder and
  *   the network path, not the market.
  * - Coverage: the recorder's gap rows clipped to the span from the first to the last trade time.
- *   `gapMs` is the length of their union, `coveredShare` is null when no gap file was given. It says
- *   nothing about time before the first or after the last row.
+ *   `gapMs` is the length of their union. `byReason` sums the rows of each reason, so rows that overlap
+ *   count twice there. `coveredShare` is null when no gap file was given or when a gap row could not be
+ *   read, because its length is unknown. Coverage says nothing about time before the first or after the
+ *   last row.
  *
  * Usage:
  *   npx tsx scripts/research/liquidation-census.ts --in <DIR> --out <FILE>
@@ -51,6 +56,8 @@ import { createGunzip } from 'node:zlib';
 export const SCHEMA_VERSION = 1;
 export const MINUTE_MS = 60_000;
 export const DAY_MS = 86_400_000;
+/** 2001-09-09 in milliseconds. A row time below it is not in milliseconds. */
+export const MIN_EPOCH_MS = 1_000_000_000_000;
 /** Same merge gap and minimum row count as the Lighter lock horizon-l1 (BURST_GAP_MS, BURST_MIN_ROWS). */
 export const BURST_GAP_MS = 5 * MINUTE_MS;
 export const BURST_MIN_ROWS = 3;
@@ -142,7 +149,7 @@ export function parseLiqRow(json: unknown): LiqRow | null {
   if (typeof symbol !== 'string' || symbol.length === 0 || (side !== 'BUY' && side !== 'SELL')) return null;
   if (typeof status !== 'string' || typeof orderType !== 'string' || typeof timeInForce !== 'string') return null;
   if (!isFin(avgPrice) || !isFin(filledAccumulatedQty) || !isFin(tradeTime) || !isFin(eventTime) || !isFin(receivedAt)) return null;
-  if (tradeTime <= 0 || avgPrice < 0 || filledAccumulatedQty < 0) return null;
+  if (Math.min(tradeTime, eventTime, receivedAt) < MIN_EPOCH_MS || avgPrice < 0 || filledAccumulatedQty < 0) return null;
   return {
     symbol, side, status, orderType, timeInForce, avgPrice, filledAccumulatedQty,
     tradeTime, eventTime, receivedAt, symbolType: isFin(symbolType) ? symbolType : null,
@@ -384,7 +391,7 @@ export class Census {
     clipped.sort((a, b) => (b.endMs - b.startMs) - (a.endMs - a.startMs) || a.startMs - b.startMs || cmpStr(a.reason, b.reason));
     return {
       gapFile: gaps !== null, gaps: rows.length, invalidGapRows, openGaps, byReason: sortRecord(byReason.entries()), gapMs, spanMs,
-      coveredShare: gaps !== null && spanMs > 0 ? roundN(1 - gapMs / spanMs, 1_000_000) : null,
+      coveredShare: gaps !== null && invalidGapRows === 0 && spanMs > 0 ? roundN(1 - gapMs / spanMs, 1_000_000) : null,
       longest: clipped.slice(0, 10).map((g) => ({
         start: new Date(g.startMs).toISOString(), minutes: round2((g.endMs - g.startMs) / MINUTE_MS), reason: g.reason, open: g.open,
       })),
