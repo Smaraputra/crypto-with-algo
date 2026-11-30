@@ -11,7 +11,7 @@
  */
 
 import { closeSync, fsyncSync, linkSync, mkdirSync, openSync, unlinkSync, writeFileSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { dirname, resolve } from 'node:path';
 import { gzipSync } from 'node:zlib';
 
 /** `<folder>/<YYYY-MM-DD>/<YYYY-MM-DD>T<HH>-<MM>-<SS>Z.jsonl.gz` in UTC. */
@@ -45,7 +45,8 @@ export function syncDir(dir: string): void {
  * the file is already there, and leaves that file and no temp file behind.
  */
 export function publishGzipLines(finalPath: string, lines: string[]): void {
-  const folder = dirname(finalPath);
+  // Absolute, so the walk up to the first created folder below always ends.
+  const folder = resolve(dirname(finalPath));
   const firstCreated = mkdirSync(folder, { recursive: true, mode: 0o700 });
   const compressed = gzipSync(lines.join('\n') + '\n');
   const tmpPath = `${finalPath}.${process.pid}.tmp`;

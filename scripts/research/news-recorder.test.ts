@@ -668,7 +668,7 @@ describe('news-recorder: fetchSource', () => {
     expect(decodeUtf8(bytesOf('x'), 'text/xml; charset=ISO-8859-1')).toEqual({ problem: 'unsupported_encoding' });
     expect(decodeUtf8(bytesOf("<?xml version='1.0' encoding='windows-1252'?><rss/>"), 'text/xml')).toEqual({ problem: 'unsupported_encoding' });
     expect(decodeUtf8(new Uint8Array([0xef, 0xbb, 0xbf, ...bytesOf('<?xml version="1.0" encoding="latin1"?><a/>')]), null)).toEqual({ problem: 'unsupported_encoding' });
-    const padded = `<?xml version="1.0"${' '.repeat(400)}encoding="ISO-8859-1"?><a/>`;
+    const padded = `<?xml version="1.0"${' '.repeat(2000)}encoding="ISO-8859-1"?><a/>`;
     expect(decodeUtf8(bytesOf(padded), null)).toEqual({ problem: 'unsupported_encoding' });
     // Latin-1 bytes without a declaration are refused, not turned into replacement characters.
     expect(decodeUtf8(new Uint8Array([0x63, 0x61, 0x66, 0xe9]), null)).toEqual({ problem: 'invalid_encoding' });
@@ -708,6 +708,9 @@ describe('news-recorder: fetchSource', () => {
       [A, ok(rssDoc(`${rssItem('a', 'https://example.com/a')}<group>${rssItem('b', 'https://example.com/b')}</group>`)), 'invalid_shape', 0],
       // A part of a body is not the list.
       [A, () => new Response(rssXml, { status: 206 }), 206, 0],
+      [A, () => new Response(rssXml, { status: 201 }), 201, 0],
+      [A, () => new Response(rssXml, { status: 203 }), 203, 0],
+      [A, ok(rssDoc(`${rssItem('a', 'https://example.com/a')}<x><y><z>${rssItem('b', 'https://example.com/b')}</z></y></x>`)), 'invalid_shape', 0],
       [A, ok(rssDoc(emptyItem.repeat(MAX_ITEMS_PER_POLL + 1))), 'too_many', MAX_ITEMS_PER_POLL + 1],
       [{ source: 'Bn', kind: 'binance', url: 'https://d.test/q?catalogId=48' }, okJson(binanceJson), 'invalid_shape', 0],
       [A, withType(rssXml, 'application/rss+xml; charset=ISO-8859-1'), 'unsupported_encoding', 0],

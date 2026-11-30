@@ -629,6 +629,8 @@ describe('okx-recorder', () => {
     it('refuses a group of another instrument and a number too large to read', async () => {
       expect(parseLiquidations(group([5], { instId: 'ETH-USDT-SWAP' }), 'BTC')).toMatchObject({ rows: 0, invalidRows: 1 });
       expect(parseLiquidations(group([5], { instId: 7 }), 'BTC')).toMatchObject({ rows: 0, invalidRows: 1 });
+      // The same coin against another quote currency is another family.
+      expect(parseLiquidations(group([5], { instId: 'BTC-USD-SWAP' }), 'BTC')).toMatchObject({ rows: 0, invalidRows: 1 });
       expect(parseLiquidations(group([5]), 'BTC')).toMatchObject({ rows: 1, invalidRows: 0 });
       const huge = '9'.repeat(310);
       expect(parseStat({ data: [['100', huge]] }, 2)).toMatchObject({ rows: 0, invalidRows: 1 });

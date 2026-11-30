@@ -174,6 +174,7 @@ describe('deribit-recorder', () => {
     // The name must belong to the currency it is listed under, and a spot pair is no future.
     expect(count({ ...btcOptionRow, instrument_name: 'ETH-26MAR27-3000-C' })).toBe(0);
     expect(count({ ...futureRow, instrument_name: 'BTC_USDC' }, 'BTC', 'future')).toBe(0);
+    expect(count({ ...futureRow, instrument_name: 'ETH-PERPETUAL' }, 'BTC', 'future')).toBe(0);
     expect(count({ ...usdcFutureRow, instrument_name: 'BTC_USDC', base_currency: 'BTC' }, 'USDC', 'future')).toBe(0);
     expect(count({ ...usdcFutureRow, base_currency: 'XRP' }, 'USDC', 'future')).toBe(0);
     // Without a base the name still has to be a USDC instrument.
@@ -442,6 +443,9 @@ describe('deribit-recorder', () => {
     // Distinct times inside one minute are one minute.
     const crowded = Array.from({ length: 110 }, (_, i) => [ts - 200 + i, 1, 1, 1, 1]);
     expect(await statusOf(withData(crowded))).toEqual([false, 'incomplete', 110]);
+    // 110 different seconds are two minutes, not 110.
+    const everySecond = Array.from({ length: 110 }, (_, i) => [ts - 110_000 + i * 1000, 1, 1, 1, 1]);
+    expect(await statusOf(withData(everySecond))).toEqual([false, 'incomplete', 110]);
     // The newest row may be five minutes old, not more.
     expect(await statusOf(withData(rows.slice(0, 116)))).toEqual([true, 'ok', 116]);
     expect(await statusOf(withData(rows.slice(0, 115)))).toEqual([false, 'incomplete', 115]);
