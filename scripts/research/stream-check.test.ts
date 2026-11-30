@@ -1,0 +1,575 @@
+// @vitest-environment node
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import zlib from 'node:zlib';
+
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+import {
+  DATA_STREAM,
+  STALE_AFTER_MS,
+  TOPIC_PREFIX,
+  type RecorderGap,
+  type UniverseLine,
+} from './bybit-liquidation-recorder';
+import {
+  buildReport,
+  formatReport,
+  main,
+  parseArgs,
+  unexplainedSilences,
+} from './stream-check';
+
+const HOUR_MS = 3_600_000;
+const H10 = Date.UTC(2026, 11, 5, 10, 0, 0);
+const H11 = H10 + HOUR_MS;
+const H12 = H11 + HOUR_MS;
+
+let dir: string;
+
+beforeEach(() => {
+  dir = fs.mkdtempSync(path.join(os.tmpdir(), 'stream-check-'));
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  fs.rmSync(dir, { recursive: true, force: true });
+});
+
+function dayFolder(ms: number): string {
+  return new Date(ms).toISOString().slice(0, 10);
+}
+
+function hourStr(ms: number): string {
+  return new Date(ms).toISOString().slice(11, 13);
+}
+
+function writeGzLines(relPath: string, lines: string[]): void {
+  const full = path.join(dir, relPath);
+  fs.mkdirSync(path.dirname(full), { recursive: true });
+  const body = lines.length > 0 ? `${lines.join('\n')}\n` : '';
+  fs.writeFileSync(full, zlib.gzipSync(Buffer.from(body, 'utf8')));
+}
+
+function writeDataFile(
+  hourStart: number,
+  rows: Array<{ t: number; conn: number; raw: string } | string>,
+  part?: number
+): string {
+  const day = dayFolder(hourStart);
+  const hh = hourStr(hourStart);
+  const suffix = part && part > 1 ? `.part${part}` : '';
+  const relPath = `${day}/${DATA_STREAM}-${hh}${suffix}.jsonl.gz`;
+  const lines = rows.map((r) => (typeof r === 'string' ? r : JSON.stringify(r)));
+  writeGzLines(relPath, lines);
+  return relPath;
+}
+
+function appendJsonl(fileName: string, rows: object[]): void {
+  const full = path.join(dir, fileName);
+  fs.mkdirSync(path.dirname(full), { recursive: true });
+  const content = rows.map((r) => JSON.stringify(r)).join('\n') + '\n';
+  fs.appendFileSync(full, content, 'utf8');
+}
+
+function liqFrame(t: number, conn: number, items: Array<{ s: string; T: number }>): { t: number; conn: number; raw: string } {
+  const symbol = items[0]?.s ?? 'BTCUSDT';
+  return {
+    t,
+    conn,
+    raw: JSON.stringify({
+      topic: `${TOPIC_PREFIX}${symbol}`,
+      type: 'snapshot',
+      ts: t,
+      data: items.map((it) => ({ T: it.T, s: it.s, S: 'Buy', v: '1', p: '100' })),
+    }),
+  };
+}
+
+function pongFrame(t: number, conn: number): { t: number; conn: number; raw: string } {
+  return { t, conn, raw: JSON.stringify({ op: 'pong', success: true }) };
+}
+
+function regularFrames(start: number, end: number, conn: number, stepMs = 20_000): Array<{ t: number; conn: number; raw: string }> {
+  const out: Array<{ t: number; conn: number; raw: string }> = [];
+  for (let t = start + 10_000; t < end; t += stepMs) {
+    out.push(pongFrame(t, conn));
+  }
+  return out;
+}
+
+describe('unexplainedSilences', () => {
+  const start = H10;
+  const end = H11;
+
+  it('reports the whole window when there are no frames and no gaps', () => {
+    expect(unexplainedSilences([], [], start, end, STALE_AFTER_MS)).toEqual([
+      { from: start, to: end, ms: HOUR_MS },
+    ]);
+  });
+
+  it('reports none when frames arrive every 20 s', () => {
+    const times: number[] = [];
+    for (let t = start + 10_000; t < end; t += 20_000) {
+      times.push(t);
+    }
+    expect(unexplainedSilences(times, [], start, end, STALE_AFTER_MS)).toEqual([]);
+  });
+
+  it('reports none for a 10 minute hole fully covered by one gap', () => {
+    const holeStart = start + 10 * 60_000;
+    const holeEnd = holeStart + 10 * 60_000;
+    const allTimes: number[] = [];
+    for (let t = start + 20_000; t <= holeStart; t += 20_000) allTimes.push(t);
+    for (let t = holeEnd; t < end; t += 20_000) allTimes.push(t);
+    expect(
+      unexplainedSilences(allTimes, [{ from: holeStart, to: holeEnd }], start, end, STALE_AFTER_MS)
+    ).toEqual([]);
+  });
+
+  it('reports none for a 10 minute hole covered by two touching gaps', () => {
+    const holeStart = start + 10 * 60_000;
+    const mid = holeStart + 5 * 60_000;
+    const holeEnd = holeStart + 10 * 60_000;
+    const allTimes: number[] = [];
+    for (let t = start + 20_000; t <= holeStart; t += 20_000) allTimes.push(t);
+    for (let t = holeEnd; t < end; t += 20_000) allTimes.push(t);
+    expect(
+      unexplainedSilences(
+        allTimes,
+        [
+          { from: holeStart, to: mid },
+          { from: mid, to: holeEnd },
+        ],
+        start,
+        end,
+        STALE_AFTER_MS
+      )
+    ).toEqual([]);
+  });
+
+  it('reports the 5 minute uncovered middle piece of a 15 minute hole', () => {
+    const holeStart = start + 10 * 60_000;
+    const g1End = holeStart + 5 * 60_000;
+    const g2Start = g1End + 5 * 60_000;
+    const holeEnd = g2Start + 5 * 60_000;
+    const allTimes: number[] = [];
+    for (let t = start + 20_000; t <= holeStart; t += 20_000) allTimes.push(t);
+    for (let t = holeEnd; t < end; t += 20_000) allTimes.push(t);
+    expect(
+      unexplainedSilences(
+        allTimes,
+        [
+          { from: holeStart, to: g1End },
+          { from: g2Start, to: holeEnd },
+        ],
+        start,
+        end,
+        STALE_AFTER_MS
+      )
+    ).toEqual([{ from: g1End, to: g2Start, ms: 5 * 60_000 }]);
+  });
+
+  it('does not report an uncovered piece of exactly maxSilenceMs', () => {
+    const holeStart = start + 10 * 60_000;
+    const gapStart = holeStart + STALE_AFTER_MS;
+    const holeEnd = holeStart + 5 * 60_000;
+    const allTimes: number[] = [];
+    for (let t = start + 20_000; t <= holeStart; t += 20_000) allTimes.push(t);
+    for (let t = holeEnd; t < end; t += 20_000) allTimes.push(t);
+    expect(
+      unexplainedSilences(allTimes, [{ from: gapStart, to: holeEnd }], start, end, STALE_AFTER_MS)
+    ).toEqual([]);
+  });
+
+  it('reports silence before the first frame and after the last frame', () => {
+    const first = start + 120_000;
+    const last = end - 120_000;
+    const times: number[] = [];
+    for (let t = first; t <= last; t += 20_000) times.push(t);
+    expect(unexplainedSilences(times, [], start, end, STALE_AFTER_MS)).toEqual([
+      { from: start, to: first, ms: 120_000 },
+      { from: last, to: end, ms: 120_000 },
+    ]);
+  });
+});
+
+describe('buildReport', () => {
+  it('computes exact per-hour counts, part files, lag percentiles, and ok: true for a two-hour two-connection window', () => {
+    const universe: UniverseLine[] = [
+      { t: H10, event: 'universe', symbols: ['BTCUSDT', 'ETHUSDT', 'SOLUSDT'], added: ['BTCUSDT', 'ETHUSDT', 'SOLUSDT'], removed: [], rejected: [] },
+      { t: H10, event: 'subscribed', conn: 0, symbols: ['BTCUSDT', 'ETHUSDT'] },
+      { t: H10, event: 'subscribed', conn: 1, symbols: ['SOLUSDT'] },
+    ];
+    appendJsonl('universe.jsonl', universe);
+
+    // Hour 10: conn 0 + conn 1 regular pongs, plus liquidation frames with known lags:
+    // lags: 10, 20, 30, 40, 50, 60, 70, 80, 90, 100 (count=10 => min=10, p50=50, p90=90, p99=100, max=100)
+    const h10Pongs0 = regularFrames(H10, H11, 0);
+    const h10Pongs1 = regularFrames(H10, H11, 1);
+    const h10Liq = [
+      liqFrame(H10 + 15_000, 0, [
+        { s: 'BTCUSDT', T: H10 + 15_000 - 10 },
+        { s: 'ETHUSDT', T: H10 + 15_000 - 20 },
+      ]),
+      liqFrame(H10 + 25_000, 0, [
+        { s: 'BTCUSDT', T: H10 + 25_000 - 30 },
+      ]),
+      liqFrame(H10 + 35_000, 1, [
+        { s: 'SOLUSDT', T: H10 + 35_000 - 40 },
+        { s: 'SOLUSDT', T: H10 + 35_000 - 50 },
+      ]),
+    ];
+    writeDataFile(H10, [...h10Pongs0, ...h10Pongs1, ...h10Liq]);
+
+    // Hour 11: main file has first half + part2 has second half
+    const h11Pongs0 = regularFrames(H11, H12, 0);
+    const h11Pongs1 = regularFrames(H11, H12, 1);
+    const mid = H11 + 30 * 60_000;
+    const h11MainRows = [
+      ...h11Pongs0.filter((r) => r.t < mid),
+      ...h11Pongs1.filter((r) => r.t < mid),
+      liqFrame(H11 + 15_000, 0, [
+        { s: 'BTCUSDT', T: H11 + 15_000 - 60 },
+        { s: 'BTCUSDT', T: H11 + 15_000 - 70 },
+      ]),
+    ];
+    const h11PartRows = [
+      ...h11Pongs0.filter((r) => r.t >= mid),
+      ...h11Pongs1.filter((r) => r.t >= mid),
+      liqFrame(H11 + 45 * 60_000 + 5_000, 1, [
+        { s: 'SOLUSDT', T: H11 + 45 * 60_000 + 5_000 - 80 },
+        { s: 'SOLUSDT', T: H11 + 45 * 60_000 + 5_000 - 90 },
+        { s: 'SOLUSDT', T: H11 + 45 * 60_000 + 5_000 - 100 },
+      ]),
+    ];
+    writeDataFile(H11, h11MainRows);
+    writeDataFile(H11, h11PartRows, 2);
+
+    const report = buildReport(dir, H10, H12, STALE_AFTER_MS);
+    expect(report.ok).toBe(true);
+    expect(report.hours).toEqual([
+      {
+        hour: new Date(H10).toISOString(),
+        files: 1,
+        frames: h10Pongs0.length + h10Pongs1.length + 3,
+        dataFrames: 3,
+        liquidations: 5,
+        symbols: 3,
+        unpublished: [],
+      },
+      {
+        hour: new Date(H11).toISOString(),
+        files: 2,
+        frames: h11Pongs0.length + h11Pongs1.length + 2,
+        dataFrames: 2,
+        liquidations: 5,
+        symbols: 2,
+        unpublished: [],
+      },
+    ]);
+    expect(report.totals).toEqual({
+      frames: h10Pongs0.length + h10Pongs1.length + h11Pongs0.length + h11Pongs1.length + 5,
+      liquidations: 10,
+      symbols: 3,
+      badRows: 0,
+    });
+    expect(report.lagMs).toEqual({
+      count: 10,
+      min: 10,
+      p50: 50,
+      p90: 90,
+      p99: 100,
+      max: 100,
+    });
+    expect(report.unexplained).toEqual([]);
+    expect(report.neverSubscribed).toEqual([]);
+    expect(report.failedSymbols).toEqual([]);
+    expect(report.connections).toEqual([
+      {
+        conn: 0,
+        frames: h10Pongs0.length + h11Pongs0.length + 3,
+        firstFrame: H10 + 10_000,
+        lastFrame: H12 - 10_000,
+      },
+      {
+        conn: 1,
+        frames: h10Pongs1.length + h11Pongs1.length + 2,
+        firstFrame: H10 + 10_000,
+        lastFrame: H12 - 10_000,
+      },
+    ]);
+    expect(report.bytes.total).toBeGreaterThan(0);
+    expect(report.bytes.byDay[dayFolder(H10)]).toBeGreaterThan(0);
+  });
+
+  it('treats a missing hour file for one connection as unexplained unless covered by process-start (conn: null), and not by subscribe-failed', () => {
+    const universe: UniverseLine[] = [
+      { t: H10, event: 'universe', symbols: ['BTCUSDT', 'SOLUSDT'], added: ['BTCUSDT', 'SOLUSDT'], removed: [], rejected: [] },
+      { t: H10, event: 'subscribed', conn: 0, symbols: ['BTCUSDT'] },
+      { t: H10, event: 'subscribed', conn: 1, symbols: ['SOLUSDT'] },
+    ];
+    appendJsonl('universe.jsonl', universe);
+
+    // Hour 10 has both connections; Hour 11 has only conn 0 (conn 1 is missing for the entire hour 11).
+    writeDataFile(H10, [...regularFrames(H10, H11, 0), ...regularFrames(H10, H11, 1)]);
+    writeDataFile(H11, regularFrames(H11, H12, 0));
+
+    const rMissing = buildReport(dir, H10, H12, STALE_AFTER_MS);
+    expect(rMissing.ok).toBe(false);
+    expect(rMissing.unexplained).toEqual([
+      { conn: 1, from: H11 - 10_000, to: H12, ms: HOUR_MS + 10_000 },
+    ]);
+
+    // Adding a subscribe-failed gap over it does NOT explain the silence.
+    const subFailedGap: RecorderGap = {
+      t: H12,
+      reason: 'subscribe-failed',
+      conn: 1,
+      symbols: ['SOLUSDT'],
+      from: H11 - 10_000,
+      to: H12,
+    };
+    fs.writeFileSync(path.join(dir, 'gaps.jsonl'), `${JSON.stringify(subFailedGap)}\n`);
+    const rSubFailed = buildReport(dir, H10, H12, STALE_AFTER_MS);
+    expect(rSubFailed.ok).toBe(false);
+    expect(rSubFailed.unexplained).toEqual([
+      { conn: 1, from: H11 - 10_000, to: H12, ms: HOUR_MS + 10_000 },
+    ]);
+
+    // Adding a process-start gap with conn: null over it makes it explained.
+    const startGap: RecorderGap = {
+      t: H12,
+      reason: 'process-start',
+      conn: null,
+      symbols: null,
+      from: H11 - 10_000,
+      to: H12,
+    };
+    fs.writeFileSync(path.join(dir, 'gaps.jsonl'), `${JSON.stringify(startGap)}\n`);
+    const rExplained = buildReport(dir, H10, H12, STALE_AFTER_MS);
+    expect(rExplained.unexplained).toEqual([]);
+    expect(rExplained.ok).toBe(true);
+  });
+
+  it('does not expect a connection before its first subscribed line', () => {
+    const lateStart = H10 + 30 * 60_000;
+    appendJsonl('universe.jsonl', [
+      { t: H10, event: 'universe', symbols: ['BTCUSDT', 'SOLUSDT'], added: ['BTCUSDT', 'SOLUSDT'], removed: [], rejected: [] },
+      { t: H10, event: 'subscribed', conn: 0, symbols: ['BTCUSDT'] },
+      { t: lateStart, event: 'subscribed', conn: 1, symbols: ['SOLUSDT'] },
+    ] satisfies UniverseLine[]);
+
+    writeDataFile(H10, [
+      ...regularFrames(H10, H11, 0),
+      ...regularFrames(lateStart, H11, 1),
+    ]);
+
+    const report = buildReport(dir, H10, H11, STALE_AFTER_MS);
+    expect(report.unexplained).toEqual([]);
+    expect(report.ok).toBe(true);
+  });
+
+  it('marks ok false for .crashed-123, bad row, neverSubscribed, failedSymbols, and handles equal subscribe/fail times and crashed-file stream filter', () => {
+    appendJsonl('universe.jsonl', [
+      { t: H10, event: 'universe', symbols: ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XRPUSDT'], added: ['BTCUSDT', 'ETHUSDT', 'SOLUSDT', 'XRPUSDT'], removed: [], rejected: [] },
+      { t: H10, event: 'subscribed', conn: 0, symbols: ['BTCUSDT', 'ETHUSDT', 'SOLUSDT'] },
+    ] satisfies UniverseLine[]);
+
+    const baseFrames = regularFrames(H10, H11, 0);
+    writeDataFile(H10, baseFrames);
+
+    // Baseline: XRPUSDT is neverSubscribed -> ok false
+    let r = buildReport(dir, H10, H11, STALE_AFTER_MS);
+    expect(r.neverSubscribed).toEqual(['XRPUSDT']);
+    expect(r.ok).toBe(false);
+
+    // Subscribe XRPUSDT; test failedSymbols when subscribe-failed to > subscribed t
+    const tSubXrp = H10 + 60_000;
+    const tFailAfter = H10 + 120_000;
+    appendJsonl('universe.jsonl', [
+      { t: tSubXrp, event: 'subscribed', conn: 0, symbols: ['XRPUSDT'] },
+    ] satisfies UniverseLine[]);
+    const gapFail: RecorderGap = {
+      t: tFailAfter,
+      reason: 'subscribe-failed',
+      conn: 0,
+      symbols: ['ETHUSDT'],
+      from: H10 + 10_000,
+      to: tFailAfter,
+    };
+    fs.writeFileSync(path.join(dir, 'gaps.jsonl'), `${JSON.stringify(gapFail)}\n`);
+    r = buildReport(dir, H10, H11, STALE_AFTER_MS);
+    expect(r.neverSubscribed).toEqual([]);
+    expect(r.failedSymbols).toEqual(['ETHUSDT']);
+    expect(r.ok).toBe(false);
+
+    // A subscribe-failed gap whose `to` equals a later-written subscribed line leaves the symbol out of failedSymbols.
+    appendJsonl('universe.jsonl', [
+      { t: tFailAfter, event: 'subscribed', conn: 0, symbols: ['ETHUSDT'] },
+    ] satisfies UniverseLine[]);
+    r = buildReport(dir, H10, H11, STALE_AFTER_MS);
+    expect(r.failedSymbols).toEqual([]);
+    expect(r.ok).toBe(true);
+
+    // A bad row makes ok false
+    writeDataFile(H10, [...baseFrames, 'not json']);
+    r = buildReport(dir, H10, H11, STALE_AFTER_MS);
+    expect(r.totals.badRows).toBe(1);
+    expect(r.ok).toBe(false);
+
+    // Restore clean data file, add .crashed-123 file -> ok false
+    writeDataFile(H10, baseFrames);
+    const crashedPath = path.join(dir, `${dayFolder(H10)}/${DATA_STREAM}-${hourStr(H10)}.jsonl.gz.1.1.crashed-123`);
+    fs.writeFileSync(crashedPath, 'partial');
+    r = buildReport(dir, H10, H11, STALE_AFTER_MS);
+    expect(r.hours[0].unpublished.length).toBe(1);
+    expect(r.ok).toBe(false);
+
+    // Remove crashed file, create a silence in data and test crashed-file stream filter
+    fs.rmSync(crashedPath);
+    const silenceMid = H10 + 20 * 60_000;
+    const silenceEnd = H10 + 30 * 60_000;
+    writeDataFile(H10, [
+      ...regularFrames(H10, silenceMid + 10_000, 0),
+      ...regularFrames(silenceEnd - 10_000, H11, 0),
+    ]);
+    const instGap: RecorderGap = {
+      t: silenceEnd,
+      reason: 'crashed-file',
+      conn: null,
+      symbols: null,
+      from: silenceMid,
+      to: silenceEnd,
+      stream: 'bybit-instruments',
+    };
+    fs.writeFileSync(path.join(dir, 'gaps.jsonl'), `${JSON.stringify(instGap)}\n`);
+    r = buildReport(dir, H10, H11, STALE_AFTER_MS);
+    expect(r.unexplained.length).toBe(1);
+    expect(r.ok).toBe(false);
+
+    const dataGap: RecorderGap = {
+      ...instGap,
+      stream: 'bybit-liquidation',
+    };
+    fs.writeFileSync(path.join(dir, 'gaps.jsonl'), `${JSON.stringify(dataGap)}\n`);
+    r = buildReport(dir, H10, H11, STALE_AFTER_MS);
+    expect(r.unexplained).toEqual([]);
+    expect(r.ok).toBe(true);
+  });
+});
+
+describe('parseArgs', () => {
+  it('computes default to and from around the 120s grace boundary', () => {
+    const nowBefore = Date.UTC(2026, 11, 5, 12, 1, 0);
+    const a1 = parseArgs(['--dir', '/tmp/x'], nowBefore);
+    expect(a1.to).toBe(Date.UTC(2026, 11, 5, 11, 0, 0));
+    expect(a1.from).toBe(a1.to - 24 * HOUR_MS);
+    expect(a1.maxSilenceMs).toBe(STALE_AFTER_MS);
+    expect(a1.json).toBe(false);
+
+    const nowAt = Date.UTC(2026, 11, 5, 12, 2, 0);
+    const a2 = parseArgs(['--dir', '/tmp/x'], nowAt);
+    expect(a2.to).toBe(Date.UTC(2026, 11, 5, 12, 0, 0));
+    expect(a2.from).toBe(a2.to - 24 * HOUR_MS);
+  });
+
+  it('throws on every invalid case in rule 1', () => {
+    const now = Date.UTC(2026, 11, 5, 12, 5, 0);
+    expect(() => parseArgs([], now)).toThrow();
+    expect(() => parseArgs(['--dir'], now)).toThrow();
+    expect(() => parseArgs(['--dir', '/tmp/x', '--unknown'], now)).toThrow();
+    expect(() => parseArgs(['--dir', '/tmp/x', 'positional'], now)).toThrow();
+    expect(() => parseArgs(['--dir', '/tmp/x', '--from'], now)).toThrow();
+    expect(() => parseArgs(['--dir', '/tmp/x', '--from', '2026-12-05T10:00:00'], now)).toThrow();
+    expect(() => parseArgs(['--dir', '/tmp/x', '--to', 'not-a-dateZ'], now)).toThrow();
+    expect(() => parseArgs(['--dir', '/tmp/x', '--from', '2026-02-30T10:00:00Z'], now)).toThrow();
+    expect(() =>
+      parseArgs(['--dir', '/tmp/x', '--from', '2026-12-05T11:00:00Z', '--to', '2026-12-05T11:00:00Z'], now)
+    ).toThrow();
+    expect(() =>
+      parseArgs(['--dir', '/tmp/x', '--from', '2026-12-05T12:00:00Z', '--to', '2026-12-05T11:00:00Z'], now)
+    ).toThrow();
+    expect(() => parseArgs(['--dir', '/tmp/x', '--max-silence-ms'], now)).toThrow();
+    expect(() => parseArgs(['--dir', '/tmp/x', '--max-silence-ms', '999'], now)).toThrow();
+    expect(() => parseArgs(['--dir', '/tmp/x', '--max-silence-ms', '1000.5'], now)).toThrow();
+    expect(() => parseArgs(['--dir', '/tmp/x', '--max-silence-ms', 'abc'], now)).toThrow();
+  });
+});
+
+describe('main and formatReport', () => {
+  it('returns 0 when ok, 2 when not ok, and 1 on bad args or unreadable folder', () => {
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => undefined);
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+
+    // 1 on bad args
+    expect(main(['--unknown'])).toBe(1);
+    expect(errSpy).toHaveBeenCalledTimes(1);
+
+    // 1 on missing folder
+    errSpy.mockClear();
+    expect(
+      main([
+        '--dir',
+        path.join(dir, 'does-not-exist'),
+        '--from',
+        new Date(H10).toISOString(),
+        '--to',
+        new Date(H11).toISOString(),
+      ])
+    ).toBe(1);
+    expect(errSpy).toHaveBeenCalledTimes(1);
+
+    // 2 when not ok (empty folder -> 0 frames)
+    logSpy.mockClear();
+    expect(
+      main([
+        '--dir',
+        dir,
+        '--from',
+        new Date(H10).toISOString(),
+        '--to',
+        new Date(H11).toISOString(),
+      ])
+    ).toBe(2);
+    expect(String(logSpy.mock.calls[0]?.[0] ?? '')).toContain('RESULT: NOT OK');
+
+    // 0 when ok (and test --json)
+    appendJsonl('universe.jsonl', [
+      { t: H10, event: 'universe', symbols: ['BTCUSDT'], added: ['BTCUSDT'], removed: [], rejected: [] },
+      { t: H10, event: 'subscribed', conn: 0, symbols: ['BTCUSDT'] },
+    ] satisfies UniverseLine[]);
+    writeDataFile(H10, regularFrames(H10, H11, 0));
+
+    logSpy.mockClear();
+    expect(
+      main([
+        '--dir',
+        dir,
+        '--from',
+        new Date(H10).toISOString(),
+        '--to',
+        new Date(H11).toISOString(),
+      ])
+    ).toBe(0);
+    const textOut = String(logSpy.mock.calls[0]?.[0] ?? '');
+    expect(textOut).toContain('RESULT: OK');
+    expect(formatReport(buildReport(dir, H10, H11, STALE_AFTER_MS))).toBe(textOut);
+
+    logSpy.mockClear();
+    expect(
+      main([
+        '--dir',
+        dir,
+        '--from',
+        new Date(H10).toISOString(),
+        '--to',
+        new Date(H11).toISOString(),
+        '--json',
+      ])
+    ).toBe(0);
+    const parsed = JSON.parse(String(logSpy.mock.calls[0]?.[0] ?? '{}'));
+    expect(parsed.ok).toBe(true);
+  });
+});
