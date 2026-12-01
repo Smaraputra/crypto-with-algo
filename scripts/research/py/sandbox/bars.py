@@ -46,6 +46,8 @@ INTERVAL_MS = {
 }
 # Every interval an export can hold. `resample` does not offer 3m or 3d.
 _SPAN_MS = {**INTERVAL_MS, "3m": 180_000, "3d": 3 * DAY_MS}
+# Rows refused for the history end, by file. Kept here so a study cannot forget to report them.
+_REFUSED: dict[str, int] = {}
 BAR_COLUMNS = ("openTime", "open", "high", "low", "close", "volume", "quoteVolume", "trades", "takerBuyVolume")
 
 _EXPORT_BAR_FLOAT_FIELDS = (
@@ -103,12 +105,30 @@ def _require_bool(value: object, name: str) -> bool:
     return value
 
 
-def _before_end(raw: pd.DataFrame, span_ms: int = 1) -> tuple[pd.DataFrame, int]:
+def reset_refused_rows() -> None:
+    """Forget the refused rows recorded so far. The runner calls this before a study."""
+    _REFUSED.clear()
+
+
+def refused_rows() -> dict[str, int]:
+    """Rows refused since the last reset, by resolved file path. A file read twice counts once."""
+    return dict(_REFUSED)
+
+
+def _note_refused(path: str | Path, count: int) -> None:
+    if count:
+        key = str(Path(path).resolve())
+        _REFUSED[key] = max(count, _REFUSED.get(key, 0))
+
+
+def _before_end(raw: pd.DataFrame, path: Path, span_ms: int = 1) -> tuple[pd.DataFrame, int]:
     """Drop export rows that reach past the end of the sandbox's history, and count them."""
     if raw.empty or "t" not in raw.columns:
         return raw, 0
     keep = as_ms(raw["t"], "t") + span_ms <= HISTORY_END_MS
-    return raw[keep].copy(), int((~keep).sum())
+    refused = int((~keep).sum())
+    _note_refused(path, refused)
+    return raw[keep].copy(), refused
 
 
 def _empty_bars_frame() -> pd.DataFrame:
@@ -187,7 +207,7 @@ def load_export_bars(
         if not include_lockbox and not raw.empty and "t" in raw.columns:
             raw = raw[raw["t"] < r4_data.LOCKBOX_START].copy()
 
-    raw, after_end_rows = _before_end(raw, _SPAN_MS[interval])
+    raw, after_end_rows = _before_end(raw, file_path, _SPAN_MS[interval])
     if raw.empty:
         return Loaded(
             frame=_empty_bars_frame(),
@@ -229,7 +249,7 @@ def load_export_funding(directory: str | Path, symbol: str, *, include_lockbox: 
         raise FileNotFoundError(str(file_path))
 
     raw = r4_data.load_funding(directory, symbol, allow_lockbox=include_lockbox, cache_dir=None).rows
-    raw, after_end_rows = _before_end(raw)
+    raw, after_end_rows = _before_end(raw, file_path)
     if raw.empty:
         return Loaded(
             frame=_empty_funding_frame(),
@@ -271,7 +291,7 @@ def load_export_metrics(directory: str | Path, symbol: str, *, include_lockbox: 
         raise FileNotFoundError(str(file_path))
 
     raw = r4_data.load_metrics(directory, symbol, allow_lockbox=include_lockbox, cache_dir=None).rows
-    raw, after_end_rows = _before_end(raw)
+    raw, after_end_rows = _before_end(raw, file_path)
     if raw.empty:
         return Loaded(
             frame=_empty_metrics_frame(_EXPORT_METRICS_FLOAT_COLUMNS),
@@ -411,6 +431,7 @@ def read_kline_file(path: str | Path) -> pd.DataFrame:
         trades_list.append(_parse_float(fields[8]) if len(fields) > 8 else math.nan)
         taker_buy_volumes.append(_parse_float(fields[9]) if len(fields) > 9 else math.nan)
 
+    _note_refused(p, after_end_rows)
     if not open_times:
         frame = _empty_bars_frame()
         frame.attrs["dropped_rows"] = dropped_rows
@@ -507,6 +528,7 @@ def read_funding_file(path: str | Path) -> pd.DataFrame:
         rates.append(rate)
         interval_hours.append(ih)
 
+    _note_refused(p, after_end_rows)
     if not times:
         frame = _empty_funding_frame()
         frame.attrs["dropped_rows"] = dropped_rows
@@ -520,15 +542,17 @@ def read_funding_file(path: str | Path) -> pd.DataFrame:
             "intervalHours": np.array(interval_hours, dtype=np.float64),
         }
     )
+    frame = frame.sort_values("time", kind="mergesort").reset_index(drop=True)
     frame.attrs["dropped_rows"] = dropped_rows
     frame.attrs["after_end_rows"] = after_end_rows
     return frame
 
 
 def read_metrics_file(path: str | Path) -> pd.DataFrame:
-    """Read a raw Binance archive metrics file (.csv or single-entry .zip).
+    """Read a raw Binance archive metrics file (.csv or single-entry .zip), sorted by time.
 
-    The publication delay of a metrics row is not in the file and must be set by the caller as a lag.
+    The archive's daily files are not always in time order. The publication delay of a metrics row is not
+    in the file and must be set by the caller as a lag.
     """
     p = Path(path)
     times: list[int] = []
@@ -546,13 +570,14 @@ def read_metrics_file(path: str | Path) -> pd.DataFrame:
         for idx, name in enumerate(_ARCHIVE_METRICS_FLOAT_COLUMNS, start=2):
             cols[name].append(_parse_float(fields[idx]))
 
+    _note_refused(p, after_end_rows)
     if not times:
         frame = _empty_metrics_frame(_ARCHIVE_METRICS_FLOAT_COLUMNS)
     else:
         data: dict[str, object] = {"time": np.array(times, dtype=np.int64)}
         for name in _ARCHIVE_METRICS_FLOAT_COLUMNS:
             data[name] = np.array(cols[name], dtype=np.float64)
-        frame = pd.DataFrame(data)
+        frame = pd.DataFrame(data).sort_values("time", kind="mergesort").reset_index(drop=True)
     frame.attrs["after_end_rows"] = after_end_rows
     return frame
 

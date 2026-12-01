@@ -15,6 +15,7 @@ import pytest
 from r4 import data as r4_data
 from r4 import stats as r4_stats
 from sandbox import HISTORY_END, HISTORY_END_MS
+from sandbox.bars import read_funding_file
 from sandbox.causality import CausalCase, CausalityError
 from sandbox.runlog import INTENTS_FILE, MARK, RUNS_FILE, LedgerCount, funnel, ledger_count, read_jsonl
 from sandbox.runner import (
@@ -226,6 +227,7 @@ def test_full_run_writes_logs_report_and_charges_configurations(tmp_path: Path) 
         assert row["include_lockbox"] is False
         assert row["span"] == [START_MS, END_MS]
         assert row["historyEnd"] == HISTORY_END
+        assert row["afterEndRows"] == {"ds1": 0}
         assert row["error"] is None
 
     assert run_rows[1]["figures"][0]["p"] == pytest.approx(0.005)
@@ -651,6 +653,46 @@ def test_config_hash_ignores_path_and_tracks_seed() -> None:
 
     assert config_hash(cfg_a) == config_hash(cfg_b)
     assert config_hash(cfg_a) != config_hash(cfg_c)
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_rows_refused_at_the_history_end_are_logged_and_a_pulled_dataset_is_a_defect(
+    tmp_path: Path, fails: bool
+) -> None:
+    _data_file, rev_file, cfg = _setup_inputs(tmp_path)
+    pulled = tmp_path / "pulled"
+    pulled.mkdir()
+    (pulled / "SHA256SUMS").write_text("0  x\n", encoding="utf-8")
+    late = pulled / "funding.csv"
+    late.write_text(f"{HISTORY_END_MS - 1},8,0.0001\n{HISTORY_END_MS},8,0.0002\n", encoding="utf-8")
+    stray = tmp_path / "stray.csv"
+    stray.write_text(f"{HISTORY_END_MS + 1},8,0.0001\n", encoding="utf-8")
+    cfg["datasets"].append({"id": "pulls", "path": str(pulled), "kind": "sums"})
+
+    def run_fn(context: Context, _planned: list[Planned]) -> StudyOutput:
+        read_funding_file(context.paths["pulls"] / "funding.csv")
+        read_funding_file(late)  # the same file twice counts once
+        read_funding_file(stray)
+        if fails:
+            raise ValueError("boom")
+        return StudyOutput(results=[_trial_result()])
+
+    study = _Study(lambda _ctx: [_base_planned()], _good_causal_cases, run_fn)
+    out_dir = tmp_path / "out"
+    expected = {"ds1": 0, "pulls": 1, "outside-datasets": 1}
+    if fails:
+        with pytest.raises(ValueError, match="boom"):
+            run_study(study, "sandbox.studies.demo", cfg, out_dir, revision_file=rev_file, now=_fixed_clock)
+    else:
+        record = run_study(study, "sandbox.studies.demo", cfg, out_dir, revision_file=rev_file, now=_fixed_clock)
+        report = (record.run_dir / "report.md").read_text(encoding="utf-8").splitlines()
+        assert "| rows refused at the history end: pulls | 1 |" in report
+        assert "| rows refused at the history end: ds1 | 0 |" in report
+        assert f"PULL DEFECT: dataset pulls holds 1 rows at or after {HISTORY_END}." in report
+        assert not any("PULL DEFECT: dataset outside-datasets" in line for line in report)
+
+    rows, _bad = read_jsonl(out_dir / RUNS_FILE)
+    assert [row["afterEndRows"] for row in rows] == [expected]
 
 
 def test_plan_accepts_a_span_ending_at_the_history_end() -> None:

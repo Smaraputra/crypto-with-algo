@@ -33,7 +33,7 @@ import numpy as np
 import r4
 from r4 import data as r4_data
 from r4 import stats as r4_stats
-from sandbox import HISTORY_END, HISTORY_END_MS, causality, runlog
+from sandbox import HISTORY_END, HISTORY_END_MS, bars, causality, runlog
 from sandbox.series import as_ms
 
 INPUTS = (
@@ -63,6 +63,7 @@ TARGETS = (
 )
 DATASET_KINDS = ("export", "sums", "file")
 MIN_NULL_DRAWS = 100
+OUTSIDE_DATASETS = "outside-datasets"
 REVISION_FILE = Path(__file__).with_name("REVISION")
 
 _COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -585,6 +586,28 @@ def _resolve_artifacts(run_dir: Path, artifacts: Sequence[str]) -> list[dict[str
     return resolved_entries
 
 
+def _refused_by_dataset(refused: dict[str, int], paths: dict[str, Path]) -> dict[str, int]:
+    """Rows refused for the history end, per configured dataset, every dataset named even at zero."""
+    roots = {ds_id: path.resolve() for ds_id, path in paths.items()}
+    counts = {ds_id: 0 for ds_id in sorted(roots)}
+    for file_path, count in refused.items():
+        file = Path(file_path)
+        owners = [ds_id for ds_id, root in roots.items() if file == root or root in file.parents]
+        # The most specific folder wins. A file under no dataset is reported under its own name.
+        owner = max(owners, key=lambda ds_id: len(roots[ds_id].parts)) if owners else OUTSIDE_DATASETS
+        counts[owner] = counts.get(owner, 0) + count
+    return counts
+
+
+def _history_end_lines(after_end: dict[str, int], kinds: dict[str, str]) -> list[str]:
+    """A pulled folder must hold no row past the history end, so any such row there is a defect."""
+    return [
+        f"PULL DEFECT: dataset {ds_id} holds {count} rows at or after {HISTORY_END}."
+        for ds_id, count in after_end.items()
+        if count and kinds.get(ds_id) == "sums"
+    ]
+
+
 def _build_row(
     *,
     run_id: str,
@@ -599,6 +622,7 @@ def _build_row(
     datasets: list[dict[str, str]],
     include_holdout_a: bool,
     include_lockbox: bool,
+    after_end: dict[str, int],
     cost: str | None,
     figures: list[dict[str, Any]],
     notes: str,
@@ -620,6 +644,7 @@ def _build_row(
         "include_holdout_a": include_holdout_a,
         "include_lockbox": include_lockbox,
         "historyEnd": HISTORY_END,
+        "afterEndRows": dict(after_end),
         "universe": item.universe,
         "span": [int(item.span[0]), int(item.span[1])],
         "input": item.input,
@@ -643,6 +668,8 @@ def _render_report(
     datasets: list[dict[str, str]],
     include_holdout_a: bool,
     include_lockbox: bool,
+    after_end: dict[str, int],
+    kinds: dict[str, str],
     seed: int,
     planned: Sequence[Planned],
     rows: Sequence[dict[str, Any]],
@@ -668,9 +695,12 @@ def _render_report(
             f"| include_holdout_a | {include_holdout_a} |",
             f"| include_lockbox | {include_lockbox} |",
             f"| history end (exclusive) | {HISTORY_END} |",
+            *(f"| rows refused at the history end: {ds_id} | {count} |" for ds_id, count in after_end.items()),
             f"| seed | {seed} |",
         ]
     )
+    for defect in _history_end_lines(after_end, kinds):
+        lines.extend(["", defect])
 
     for item, row in zip(planned, rows, strict=True):
         start_iso = _ms_to_iso(item.span[0])
@@ -765,6 +795,8 @@ def run_study(
         run_dir=run_dir,
     )
 
+    kinds = {entry["id"]: entry["kind"] for entry in config["datasets"]}
+    bars.reset_refused_rows()  # plan and causal_cases may read data too
     planned = study.plan(context)
     validate_plan(planned)
 
@@ -808,6 +840,7 @@ def run_study(
         artifact_entries = _resolve_artifacts(run_dir, study_output.artifacts)
         results_by_id = {res.record_id: res for res in study_output.results}
         finished_str = _format_utc(clock()).strftime("%Y-%m-%dT%H:%M:%SZ")
+        after_end = _refused_by_dataset(bars.refused_rows(), context.paths)
 
         rows = [
             _build_row(
@@ -823,6 +856,7 @@ def run_study(
                 datasets=datasets,
                 include_holdout_a=include_holdout_a,
                 include_lockbox=include_lockbox,
+                after_end=after_end,
                 cost=results_by_id[item.record_id].cost,
                 figures=[_segment_to_figure(seg) for seg in results_by_id[item.record_id].segments],
                 notes=results_by_id[item.record_id].notes,
@@ -840,6 +874,8 @@ def run_study(
             datasets=datasets,
             include_holdout_a=include_holdout_a,
             include_lockbox=include_lockbox,
+            after_end=after_end,
+            kinds=kinds,
             seed=seed,
             planned=planned,
             rows=rows,
@@ -863,6 +899,7 @@ def run_study(
     except BaseException as exc:
         finished_str = _format_utc(clock()).strftime("%Y-%m-%dT%H:%M:%SZ")
         error_text = _format_error(exc)
+        refused_so_far = _refused_by_dataset(bars.refused_rows(), context.paths)
         failed_rows = [
             _build_row(
                 run_id=run_id,
@@ -877,6 +914,7 @@ def run_study(
                 datasets=datasets,
                 include_holdout_a=include_holdout_a,
                 include_lockbox=include_lockbox,
+                after_end=refused_so_far,
                 cost=None,
                 figures=[],
                 notes="",

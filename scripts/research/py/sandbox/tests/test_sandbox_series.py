@@ -294,3 +294,20 @@ def test_event_key_filter() -> None:
     none_key = next_known_event(events, [T0 + H], key="UNKNOWN")
     assert none_key["time"].tolist() == [MISSING_TIME]
     assert np.isnan(none_key.loc[0, "hours"])
+
+
+def test_next_known_event_ignores_an_event_listed_after_the_bar() -> None:
+    events = make_events(
+        pd.DataFrame(
+            {
+                "time": [T0 + 5 * H],
+                "key": ["FOMC"],
+                "available_at": [T0 + 2 * H],
+                "retracted_at": [None],
+            }
+        )
+    )
+    res = next_known_event(events, [T0 + 2 * H - 1, T0 + 2 * H], key="FOMC")
+    assert res["time"].tolist() == [MISSING_TIME, T0 + 5 * H]
+    assert np.isnan(res.loc[0, "hours"])
+    assert res.loc[1, "hours"] == 3.0

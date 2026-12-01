@@ -679,3 +679,22 @@ def test_14_archive_readers_refuse_rows_past_the_history_end(tmp_path: Path) -> 
     metrics = read_metrics_file(metrics_csv)
     assert metrics["time"].tolist() == [HISTORY_END_MS - 300_000]
     assert metrics.attrs["after_end_rows"] == 1
+
+
+def test_15_archive_readers_sort_rows_by_time(tmp_path: Path) -> None:
+    metrics_csv = tmp_path / "metrics.csv"
+    metrics_csv.write_text(
+        "2025-06-01 00:10:00,BTCUSDT,3,2,3,4,5,6\n2025-06-01 00:00:00,BTCUSDT,1,2,3,4,5,6\n"
+        "2025-06-01 00:05:00,BTCUSDT,2,2,3,4,5,6\n",
+        encoding="utf-8",
+    )
+    metrics = read_metrics_file(metrics_csv)
+    assert metrics["openInterest"].tolist() == [1.0, 2.0, 3.0]
+    assert metrics["time"].is_monotonic_increasing
+    assert metrics.index.tolist() == [0, 1, 2]
+
+    funding_csv = tmp_path / "funding.csv"
+    funding_csv.write_text("1704096000000,8,0.0002\n1704067200000,8,0.0001\n", encoding="utf-8")
+    funding = read_funding_file(funding_csv)
+    assert funding["time"].tolist() == [1_704_067_200_000, 1_704_096_000_000]
+    assert funding["rate"].tolist() == [0.0001, 0.0002]
