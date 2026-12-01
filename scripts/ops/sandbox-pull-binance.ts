@@ -1,0 +1,1602 @@
+/**
+ * Pinned one-time pull of Binance public archive files for the research sandbox.
+ *
+ * Why this exists: the research sandbox needs an offline-verifiable archive mirror of Binance spot
+ * and USDT-M futures datasets (klines, funding, premium index, 5-minute metrics), including delisted
+ * symbols, with pinned SHA256 checksums, row counts, and gap reports.
+ *
+ * RESERVED FORWARD SAMPLE. History ends at 2026-10-31 (HISTORY_END_MS = 2026-11-01T00:00:00Z
+ * exclusive). No flag, argument, or environment variable moves this boundary. The guard runs on CLI
+ * parsing, plan selection, and immediately before every download.
+ *
+ * Subcommands:
+ *   plan   --dataset <id> --dir <dir> [--symbols <json file>] [--from-month YYYY-MM] [--to-month YYYY-MM]
+ *   fetch  --dir <dir> [--concurrency N] [--min-free-gb N]
+ *   verify --dir <dir>
+ *
+ * Imports no Mongoose model and opens no database connection.
+ */
+import { createHash } from 'node:crypto';
+import {
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  renameSync,
+  statfsSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { basename, dirname, isAbsolute, join } from 'node:path';
+
+import { looksLikeHeader, parseArchiveTimestamp, readSingleZipEntry } from '@/lib/external/binance-archive';
+import { listObjects, listPrefixes, type S3Object } from '@/lib/external/binance-archive-listing';
+
+import { STABLE_OR_GOLD_ASSETS } from '../research/universe-source';
+
+export const HISTORY_END_MS = 1_793_491_200_000; // 2026-11-01T00:00:00Z, exclusive
+export const LAST_MONTH = '2026-10';
+export const LAST_DAY = '2026-10-31';
+export const DEFAULT_MIN_FREE_GB = 60;
+export const DEFAULT_CONCURRENCY = 8;
+export const MAX_CONCURRENCY = 16;
+export const MAX_GAP_RANGES = 50;
+/** One request, body included. A stalled connection would otherwise hold a pull for good. */
+export const FETCH_TIMEOUT_MS = 120_000;
+export const PROGRESS_EVERY_FILES = 500;
+
+const HOUR_MS = 3_600_000;
+const DAY_MS = 86_400_000;
+const METRICS_STEP_MS = 300_000;
+const RETRY_WAITS_MS = [1000, 2000, 4000, 8000] as const;
+
+export type DatasetId =
+  | 'spot-1d'
+  | 'spot-1h'
+  | 'um-1d'
+  | 'um-1h'
+  | 'um-5m'
+  | 'um-1m'
+  | 'um-premium-1h'
+  | 'um-funding'
+  | 'um-metrics';
+
+export interface DatasetSpec {
+  id: DatasetId;
+  market: 'spot' | 'um';
+  root: 'data/spot' | 'data/futures/um';
+  kind: 'klines' | 'funding' | 'metrics';
+  interval: string | null;
+  intervalMs: number | null;
+  monthlyFolder: string | null;
+  dailyFolder: string | null;
+}
+
+export const DATASETS: Record<DatasetId, DatasetSpec> = {
+  'spot-1d': {
+    id: 'spot-1d',
+    market: 'spot',
+    root: 'data/spot',
+    kind: 'klines',
+    interval: '1d',
+    intervalMs: 86_400_000,
+    monthlyFolder: 'monthly/klines/',
+    dailyFolder: 'daily/klines/',
+  },
+  'spot-1h': {
+    id: 'spot-1h',
+    market: 'spot',
+    root: 'data/spot',
+    kind: 'klines',
+    interval: '1h',
+    intervalMs: 3_600_000,
+    monthlyFolder: 'monthly/klines/',
+    dailyFolder: 'daily/klines/',
+  },
+  'um-1d': {
+    id: 'um-1d',
+    market: 'um',
+    root: 'data/futures/um',
+    kind: 'klines',
+    interval: '1d',
+    intervalMs: 86_400_000,
+    monthlyFolder: 'monthly/klines/',
+    dailyFolder: 'daily/klines/',
+  },
+  'um-1h': {
+    id: 'um-1h',
+    market: 'um',
+    root: 'data/futures/um',
+    kind: 'klines',
+    interval: '1h',
+    intervalMs: 3_600_000,
+    monthlyFolder: 'monthly/klines/',
+    dailyFolder: 'daily/klines/',
+  },
+  'um-5m': {
+    id: 'um-5m',
+    market: 'um',
+    root: 'data/futures/um',
+    kind: 'klines',
+    interval: '5m',
+    intervalMs: 300_000,
+    monthlyFolder: 'monthly/klines/',
+    dailyFolder: 'daily/klines/',
+  },
+  'um-1m': {
+    id: 'um-1m',
+    market: 'um',
+    root: 'data/futures/um',
+    kind: 'klines',
+    interval: '1m',
+    intervalMs: 60_000,
+    monthlyFolder: 'monthly/klines/',
+    dailyFolder: 'daily/klines/',
+  },
+  'um-premium-1h': {
+    id: 'um-premium-1h',
+    market: 'um',
+    root: 'data/futures/um',
+    kind: 'klines',
+    interval: '1h',
+    intervalMs: 3_600_000,
+    monthlyFolder: 'monthly/premiumIndexKlines/',
+    dailyFolder: 'daily/premiumIndexKlines/',
+  },
+  'um-funding': {
+    id: 'um-funding',
+    market: 'um',
+    root: 'data/futures/um',
+    kind: 'funding',
+    interval: null,
+    intervalMs: null,
+    monthlyFolder: 'monthly/fundingRate/',
+    dailyFolder: null,
+  },
+  'um-metrics': {
+    id: 'um-metrics',
+    market: 'um',
+    root: 'data/futures/um',
+    kind: 'metrics',
+    interval: null,
+    intervalMs: 300_000,
+    monthlyFolder: null,
+    dailyFolder: 'daily/metrics/',
+  },
+};
+
+export interface MainDeps {
+  fetchFn?: typeof fetch;
+  listPrefixes?: (prefix: string) => Promise<string[]>;
+  listObjects?: (prefix: string) => Promise<S3Object[]>;
+  freeBytes?: (dir: string) => number;
+  now?: () => number | Date;
+  sleep?: (ms: number) => Promise<void>;
+  log?: (msg: string) => void;
+}
+
+export interface PlanSymbol {
+  symbol: string;
+  flags: string[];
+  files: number;
+}
+
+export interface PlanFile {
+  key: string;
+  size: number;
+}
+
+export interface PullPlan {
+  schema: 1;
+  dataset: DatasetId;
+  fromMonth: string | null;
+  toMonth: string;
+  historyEnd: '2026-11-01T00:00:00Z';
+  createdAt: string;
+  rev: string | null;
+  symbols: PlanSymbol[];
+  files: PlanFile[];
+  totals: {
+    symbols: number;
+    files: number;
+    bytes: number;
+  };
+}
+
+export interface ManifestEntry {
+  key: string;
+  symbol: string;
+  period: string;
+  bytes: number;
+  sha256: string;
+  rows: number;
+  badRows: number;
+  firstTime: number | null;
+  lastTime: number | null;
+  rowsAfterEnd: number;
+}
+
+export interface SymbolGapEntry {
+  symbol: string;
+  rows: number;
+  firstTime: number | null;
+  lastTime: number | null;
+  missingSteps: number;
+  gapRanges: [number, number][];
+  dailyFiles: string[];
+  conflicts: number;
+}
+
+export interface GapsReport {
+  dataset: DatasetId;
+  symbols: SymbolGapEntry[];
+}
+
+const PULL_SYMBOL_RE = /^[^_\/\\.\s]+USDT$/u;
+const MONTH_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
+const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
+
+const EXTRA_STABLE_OR_FIAT = new Set([
+  'PAX',
+  'SUSD',
+  'USDS',
+  'USDSB',
+  'UST',
+  'USTC',
+  'AEUR',
+  'GBP',
+  'AUD',
+  'XUSD',
+  'BFUSD',
+]);
+
+// ---------------------------------------------------------------------------
+// Symbols and period guards
+// ---------------------------------------------------------------------------
+
+/** Validates a pullable symbol folder name (excludes delivery contracts and path characters). */
+export function isPullSymbol(name: string): boolean {
+  return PULL_SYMBOL_RE.test(name);
+}
+
+/** Classifies spot symbols as leveraged tokens or stablecoin/fiat pairs; always [] for um. */
+export function symbolFlags(symbol: string, market: 'spot' | 'um', allSymbols: ReadonlySet<string>): string[] {
+  if (market === 'um') return [];
+  const base = symbol.endsWith('USDT') ? symbol.slice(0, -4) : symbol;
+  const flags: string[] = [];
+
+  const isUpDown =
+    (base.endsWith('UP') && base.length > 2 && allSymbols.has(`${base.slice(0, -2)}USDT`)) ||
+    (base.endsWith('DOWN') && base.length > 4 && allSymbols.has(`${base.slice(0, -4)}USDT`));
+  const isBullBear =
+    (base.endsWith('BULL') || base.endsWith('BEAR')) &&
+    (base.length === 4 || allSymbols.has(`${base.slice(0, -4)}USDT`));
+
+  if (isUpDown || isBullBear) flags.push('leveraged');
+  if (STABLE_OR_GOLD_ASSETS.has(base) || EXTRA_STABLE_OR_FIAT.has(base)) flags.push('stableOrFiat');
+
+  return flags;
+}
+
+function isRealCalendarDay(day: string): boolean {
+  if (!DAY_RE.test(day)) return false;
+  const parsed = Date.parse(`${day}T00:00:00Z`);
+  return Number.isFinite(parsed) && new Date(parsed).toISOString().slice(0, 10) === day;
+}
+
+function isPeriodAfterEnd(period: string): boolean {
+  return period.length === 7 ? period > LAST_MONTH : period > LAST_DAY;
+}
+
+/** Validates period format (YYYY-MM or YYYY-MM-DD) and enforces the 2026-10-31 history end. */
+export function assertPeriodAllowed(period: string): void {
+  if (MONTH_RE.test(period)) {
+    if (period > LAST_MONTH) {
+      throw new Error(`Period ${period} is after ${LAST_MONTH}: later data is a reserved forward sample`);
+    }
+    return;
+  }
+  if (isRealCalendarDay(period)) {
+    if (period > LAST_DAY) {
+      throw new Error(`Period ${period} is after ${LAST_DAY}: later data is a reserved forward sample`);
+    }
+    return;
+  }
+  throw new Error(`Period must be YYYY-MM or YYYY-MM-DD, got "${period}"`);
+}
+
+function compareCodeUnits(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function escapeRegExp(text: string): string {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function sha256Hex(data: Buffer | string): string {
+  return createHash('sha256').update(data).digest('hex');
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+// ---------------------------------------------------------------------------
+// Dataset keys and months
+// ---------------------------------------------------------------------------
+
+interface ParsedKey {
+  cadence: 'monthly' | 'daily';
+  symbol: string;
+  period: string;
+}
+
+function parseDatasetKey(dataset: DatasetSpec, key: string): ParsedKey | null {
+  if (dataset.monthlyFolder !== null) {
+    const prefix = `${dataset.root}/${dataset.monthlyFolder}`;
+    if (key.startsWith(prefix)) {
+      const parts = key.slice(prefix.length).split('/');
+      if (dataset.kind === 'klines' && dataset.interval !== null && parts.length === 3 && parts[1] === dataset.interval) {
+        const sym = parts[0];
+        if (!isPullSymbol(sym)) return null;
+        const re = new RegExp(`^${escapeRegExp(sym)}-${escapeRegExp(dataset.interval)}-(\\d{4}-\\d{2})\\.zip$`);
+        const m = re.exec(parts[2]);
+        if (m && MONTH_RE.test(m[1])) return { cadence: 'monthly', symbol: sym, period: m[1] };
+      } else if (dataset.kind === 'funding' && parts.length === 2) {
+        const sym = parts[0];
+        if (!isPullSymbol(sym)) return null;
+        const re = new RegExp(`^${escapeRegExp(sym)}-fundingRate-(\\d{4}-\\d{2})\\.zip$`);
+        const m = re.exec(parts[1]);
+        if (m && MONTH_RE.test(m[1])) return { cadence: 'monthly', symbol: sym, period: m[1] };
+      }
+      return null;
+    }
+  }
+
+  if (dataset.dailyFolder !== null) {
+    const prefix = `${dataset.root}/${dataset.dailyFolder}`;
+    if (key.startsWith(prefix)) {
+      const parts = key.slice(prefix.length).split('/');
+      if (dataset.kind === 'klines' && dataset.interval !== null && parts.length === 3 && parts[1] === dataset.interval) {
+        const sym = parts[0];
+        if (!isPullSymbol(sym)) return null;
+        const re = new RegExp(`^${escapeRegExp(sym)}-${escapeRegExp(dataset.interval)}-(\\d{4}-\\d{2}-\\d{2})\\.zip$`);
+        const m = re.exec(parts[2]);
+        if (m && isRealCalendarDay(m[1])) return { cadence: 'daily', symbol: sym, period: m[1] };
+      } else if (dataset.kind === 'metrics' && parts.length === 2) {
+        const sym = parts[0];
+        if (!isPullSymbol(sym)) return null;
+        const re = new RegExp(`^${escapeRegExp(sym)}-metrics-(\\d{4}-\\d{2}-\\d{2})\\.zip$`);
+        const m = re.exec(parts[1]);
+        if (m && isRealCalendarDay(m[1])) return { cadence: 'daily', symbol: sym, period: m[1] };
+      }
+      return null;
+    }
+  }
+
+  return null;
+}
+
+function nextMonth(month: string): string {
+  const year = Number(month.slice(0, 4));
+  const m = Number(month.slice(5, 7));
+  return m === 12 ? `${year + 1}-01` : `${year}-${String(m + 1).padStart(2, '0')}`;
+}
+
+function monthsBetween(firstMonth: string, lastMonth: string): string[] {
+  const out: string[] = [];
+  for (let m = firstMonth; m <= lastMonth; m = nextMonth(m)) {
+    out.push(m);
+  }
+  return out;
+}
+
+function monthPrefix(dataset: DatasetSpec, symbol: string): string {
+  if (dataset.monthlyFolder === null) throw new Error(`${dataset.id} has no monthly folder`);
+  const base = `${dataset.root}/${dataset.monthlyFolder}${symbol}/`;
+  return dataset.interval !== null ? `${base}${dataset.interval}/` : base;
+}
+
+function dailyFolderPrefix(dataset: DatasetSpec, symbol: string): string {
+  if (dataset.dailyFolder === null) throw new Error(`${dataset.id} has no daily folder`);
+  const base = `${dataset.root}/${dataset.dailyFolder}${symbol}/`;
+  return dataset.interval !== null ? `${base}${dataset.interval}/` : base;
+}
+
+function dailyMonthPrefix(dataset: DatasetSpec, symbol: string, month: string): string {
+  if (dataset.dailyFolder === null || dataset.interval === null) {
+    throw new Error(`${dataset.id} does not support daily month prefixes`);
+  }
+  return `${dataset.root}/${dataset.dailyFolder}${symbol}/${dataset.interval}/${symbol}-${dataset.interval}-${month}`;
+}
+
+// ---------------------------------------------------------------------------
+// Concurrency and checksums
+// ---------------------------------------------------------------------------
+
+async function forEachWithConcurrency<T>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T) => Promise<void>
+): Promise<void> {
+  let cursor = 0;
+  async function run(): Promise<void> {
+    for (;;) {
+      const idx = cursor++;
+      if (idx >= items.length) return;
+      await worker(items[idx]);
+    }
+  }
+  const count = Math.min(limit, items.length);
+  if (count === 0) return;
+  await Promise.all(Array.from({ length: count }, run));
+}
+
+function parseChecksumText(text: string, expectedFileName: string): string | null {
+  const trimmed = text.trim();
+  const match = /^([0-9a-fA-F]{64})\s+(\S+)$/.exec(trimmed);
+  if (!match) return null;
+  if (match[2] !== expectedFileName) return null;
+  return match[1].toLowerCase();
+}
+
+// ---------------------------------------------------------------------------
+// CLI parsing
+// ---------------------------------------------------------------------------
+
+type CliArgs =
+  | {
+      command: 'plan';
+      dataset: DatasetId;
+      dir: string;
+      symbolsFile: string | null;
+      fromMonth: string | null;
+      toMonth: string;
+    }
+  | {
+      command: 'fetch';
+      dir: string;
+      concurrency: number;
+      minFreeGb: number;
+    }
+  | {
+      command: 'verify';
+      dir: string;
+    };
+
+function parseFlags(argv: string[], allowed: readonly string[]): Map<string, string> {
+  const allowedSet = new Set(allowed);
+  const flags = new Map<string, string>();
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (!arg.startsWith('--')) throw new Error(`Unexpected argument "${arg}"`);
+    const name = arg.slice(2);
+    if (!allowedSet.has(name)) throw new Error(`Unknown flag "${arg}"`);
+    if (flags.has(name)) throw new Error(`Repeated flag "${arg}"`);
+    const value = argv[i + 1];
+    if (value === undefined || value.startsWith('--')) throw new Error(`Missing value for "${arg}"`);
+    flags.set(name, value);
+    i++;
+  }
+  return flags;
+}
+
+function parseWholeNumber(raw: string, flag: string, min: number, max: number): number {
+  if (!/^\d+$/.test(raw)) throw new Error(`--${flag} must be a whole number from ${min} to ${max}, got "${raw}"`);
+  const n = Number(raw);
+  if (!Number.isSafeInteger(n) || n < min || n > max) {
+    throw new Error(`--${flag} must be a whole number from ${min} to ${max}, got "${raw}"`);
+  }
+  return n;
+}
+
+function parseCli(argv: string[]): CliArgs {
+  if (argv.length === 0) throw new Error('Missing subcommand (expected plan, fetch, or verify)');
+  const [command, ...rest] = argv;
+
+  if (command === 'plan') {
+    const flags = parseFlags(rest, ['dataset', 'dir', 'symbols', 'from-month', 'to-month']);
+    const datasetRaw = flags.get('dataset');
+    const dir = flags.get('dir');
+    if (!datasetRaw) throw new Error('--dataset is required');
+    if (!Object.hasOwn(DATASETS, datasetRaw)) throw new Error(`Unknown dataset "${datasetRaw}"`);
+    if (!dir) throw new Error('--dir is required');
+
+    const fromMonth = flags.get('from-month') ?? null;
+    const toMonth = flags.get('to-month') ?? LAST_MONTH;
+    if (fromMonth !== null) {
+      if (!MONTH_RE.test(fromMonth)) throw new Error(`--from-month must be YYYY-MM, got "${fromMonth}"`);
+      assertPeriodAllowed(fromMonth);
+    }
+    if (!MONTH_RE.test(toMonth)) throw new Error(`--to-month must be YYYY-MM, got "${toMonth}"`);
+    assertPeriodAllowed(toMonth);
+    if (fromMonth !== null && fromMonth > toMonth) {
+      throw new Error(`--from-month ${fromMonth} is after --to-month ${toMonth}`);
+    }
+
+    return {
+      command: 'plan',
+      dataset: datasetRaw as DatasetId,
+      dir,
+      symbolsFile: flags.get('symbols') ?? null,
+      fromMonth,
+      toMonth,
+    };
+  }
+
+  if (command === 'fetch') {
+    const flags = parseFlags(rest, ['dir', 'concurrency', 'min-free-gb']);
+    const dir = flags.get('dir');
+    if (!dir) throw new Error('--dir is required');
+    const concurrency = flags.has('concurrency')
+      ? parseWholeNumber(flags.get('concurrency')!, 'concurrency', 1, MAX_CONCURRENCY)
+      : DEFAULT_CONCURRENCY;
+    const minFreeGb = flags.has('min-free-gb')
+      ? parseWholeNumber(flags.get('min-free-gb')!, 'min-free-gb', 0, 100_000)
+      : DEFAULT_MIN_FREE_GB;
+    return { command: 'fetch', dir, concurrency, minFreeGb };
+  }
+
+  if (command === 'verify') {
+    const flags = parseFlags(rest, ['dir']);
+    const dir = flags.get('dir');
+    if (!dir) throw new Error('--dir is required');
+    return { command: 'verify', dir };
+  }
+
+  throw new Error(`Unknown command "${command}"`);
+}
+
+// ---------------------------------------------------------------------------
+// Subcommand: plan
+// ---------------------------------------------------------------------------
+
+function makeTaggedError(tag: string, message: string): Error {
+  return Object.assign(new Error(message), { tag });
+}
+
+function hasErrorTag(error: unknown, tag: string): boolean {
+  return error instanceof Error && (error as { tag?: string }).tag === tag;
+}
+
+function extractFolderNames(prefixes: readonly string[], parent: string): string[] {
+  const names: string[] = [];
+  for (const p of prefixes) {
+    if (!p.startsWith(parent) || !p.endsWith('/')) continue;
+    const name = p.slice(parent.length, -1);
+    if (name.length > 0 && !name.includes('/')) names.push(name);
+  }
+  return names;
+}
+
+function selectZipsFromListing(
+  objects: readonly S3Object[],
+  dataset: DatasetSpec,
+  symbol: string,
+  expectedCadence: 'monthly' | 'daily',
+  keepPeriod: (period: string) => boolean
+): { key: string; size: number; period: string }[] {
+  const sizeByKey = new Map<string, number>();
+  for (const obj of objects) sizeByKey.set(obj.key, obj.size);
+
+  const kept: { key: string; size: number; period: string }[] = [];
+  for (const obj of objects) {
+    const parsed = parseDatasetKey(dataset, obj.key);
+    if (!parsed || parsed.symbol !== symbol || parsed.cadence !== expectedCadence) continue;
+    if (isPeriodAfterEnd(parsed.period)) continue;
+    if (!keepPeriod(parsed.period)) continue;
+    assertPeriodAllowed(parsed.period);
+    if (!sizeByKey.has(`${obj.key}.CHECKSUM`)) {
+      throw makeTaggedError('missing-checksum', `Missing .CHECKSUM sibling for ${obj.key}`);
+    }
+    kept.push({ key: obj.key, size: obj.size, period: parsed.period });
+  }
+  return kept;
+}
+
+async function runPlan(
+  args: Extract<CliArgs, { command: 'plan' }>,
+  deps: Required<MainDeps>
+): Promise<number> {
+  const planPath = join(args.dir, 'plan.json');
+  if (existsSync(planPath)) {
+    deps.log(`Refusing to overwrite existing plan at ${planPath}`);
+    return 64;
+  }
+
+  const dataset = DATASETS[args.dataset];
+
+  // List available symbols from monthly and/or daily root folders.
+  const listedSet = new Set<string>();
+  const prefixCalls: Promise<string[]>[] = [];
+  if (dataset.monthlyFolder !== null) {
+    const parent = `${dataset.root}/${dataset.monthlyFolder}`;
+    prefixCalls.push(deps.listPrefixes(parent).then((ps) => extractFolderNames(ps, parent)));
+  }
+  if (dataset.dailyFolder !== null) {
+    const parent = `${dataset.root}/${dataset.dailyFolder}`;
+    prefixCalls.push(deps.listPrefixes(parent).then((ps) => extractFolderNames(ps, parent)));
+  }
+  for (const names of await Promise.all(prefixCalls)) {
+    for (const name of names) {
+      if (isPullSymbol(name)) listedSet.add(name);
+    }
+  }
+
+  let selectedSymbols: string[];
+  if (args.symbolsFile !== null) {
+    let parsedJson: unknown;
+    try {
+      parsedJson = JSON.parse(readFileSync(args.symbolsFile, 'utf8'));
+    } catch (error) {
+      deps.log(`Invalid --symbols file ${args.symbolsFile}: ${errorMessage(error)}`);
+      return 64;
+    }
+    if (!Array.isArray(parsedJson) || !parsedJson.every((s): s is string => typeof s === 'string')) {
+      deps.log(`--symbols file ${args.symbolsFile} must be a JSON array of strings`);
+      return 64;
+    }
+    for (const sym of parsedJson) {
+      if (!isPullSymbol(sym)) {
+        deps.log(`Invalid symbol "${sym}" in ${args.symbolsFile}`);
+        return 64;
+      }
+      if (!listedSet.has(sym)) {
+        deps.log(`Symbol "${sym}" is not listed under ${dataset.id}`);
+        return 64;
+      }
+    }
+    selectedSymbols = [...new Set(parsedJson)].sort(compareCodeUnits);
+  } else {
+    selectedSymbols = [...listedSet].sort(compareCodeUnits);
+  }
+
+  const inMonthRange = (month: string): boolean =>
+    month <= args.toMonth && (args.fromMonth === null || month >= args.fromMonth);
+
+  const planSymbols: PlanSymbol[] = [];
+  const planFiles: PlanFile[] = [];
+  let checksumError: string | null = null;
+
+  await forEachWithConcurrency(selectedSymbols, DEFAULT_CONCURRENCY, async (sym) => {
+    if (checksumError !== null) return;
+    try {
+      const symFiles: PlanFile[] = [];
+
+      if (dataset.monthlyFolder !== null) {
+        const monthlyObjects = await deps.listObjects(monthPrefix(dataset, sym));
+        const allMonthlyAllowed = selectZipsFromListing(monthlyObjects, dataset, sym, 'monthly', () => true);
+        const monthlyMonths = allMonthlyAllowed.map((f) => f.period).sort(compareCodeUnits);
+
+        for (const f of allMonthlyAllowed) {
+          if (inMonthRange(f.period)) symFiles.push({ key: f.key, size: f.size });
+        }
+
+        if (dataset.dailyFolder !== null) {
+          if (monthlyMonths.length > 0) {
+            const monthlyMonthSet = new Set(monthlyMonths);
+            const firstMonthly = monthlyMonths[0];
+            const lastMonthly = monthlyMonths[monthlyMonths.length - 1];
+
+            // Interior missing months between first and last listed monthly month (within from..to)
+            const spanStart = args.fromMonth !== null && args.fromMonth > firstMonthly ? args.fromMonth : firstMonthly;
+            const spanEnd = args.toMonth < lastMonthly ? args.toMonth : lastMonthly;
+            if (spanStart <= spanEnd) {
+              for (const m of monthsBetween(spanStart, spanEnd)) {
+                if (monthlyMonthSet.has(m)) continue;
+                const dailyObjs = await deps.listObjects(dailyMonthPrefix(dataset, sym, m));
+                for (const f of selectZipsFromListing(dailyObjs, dataset, sym, 'daily', (d) => inMonthRange(d.slice(0, 7)))) {
+                  symFiles.push({ key: f.key, size: f.size });
+                }
+              }
+            }
+
+            // Trailing months after the last monthly month up to --to-month
+            for (let m = nextMonth(lastMonthly); m <= args.toMonth; m = nextMonth(m)) {
+              const dailyObjs = await deps.listObjects(dailyMonthPrefix(dataset, sym, m));
+              const allMonthDaily = selectZipsFromListing(dailyObjs, dataset, sym, 'daily', () => true);
+              if (allMonthDaily.length === 0) break;
+              for (const f of allMonthDaily) {
+                if (inMonthRange(f.period.slice(0, 7))) symFiles.push({ key: f.key, size: f.size });
+              }
+            }
+          } else {
+            // No monthly files at all: list the symbol's whole daily folder
+            const dailyObjs = await deps.listObjects(dailyFolderPrefix(dataset, sym));
+            for (const f of selectZipsFromListing(dailyObjs, dataset, sym, 'daily', (d) => inMonthRange(d.slice(0, 7)))) {
+              symFiles.push({ key: f.key, size: f.size });
+            }
+          }
+        }
+      } else if (dataset.dailyFolder !== null) {
+        const dailyObjs = await deps.listObjects(dailyFolderPrefix(dataset, sym));
+        for (const f of selectZipsFromListing(dailyObjs, dataset, sym, 'daily', (d) => inMonthRange(d.slice(0, 7)))) {
+          symFiles.push({ key: f.key, size: f.size });
+        }
+      }
+
+      planSymbols.push({
+        symbol: sym,
+        flags: symbolFlags(sym, dataset.market, listedSet),
+        files: symFiles.length,
+      });
+      for (const f of symFiles) planFiles.push(f);
+    } catch (error) {
+      if (hasErrorTag(error, 'missing-checksum')) {
+        if (checksumError === null) checksumError = errorMessage(error);
+        return;
+      }
+      throw error;
+    }
+  });
+
+  if (checksumError !== null) {
+    deps.log(checksumError);
+    return 2;
+  }
+
+  planSymbols.sort((a, b) => compareCodeUnits(a.symbol, b.symbol));
+  planFiles.sort((a, b) => compareCodeUnits(a.key, b.key));
+
+  const totalBytes = planFiles.reduce((sum, f) => sum + f.size, 0);
+  const rawRev = process.env.PULL_REV?.trim();
+  const nowValue = deps.now();
+  const createdAt = (nowValue instanceof Date ? nowValue : new Date(nowValue)).toISOString();
+
+  const plan: PullPlan = {
+    schema: 1,
+    dataset: dataset.id,
+    fromMonth: args.fromMonth,
+    toMonth: args.toMonth,
+    historyEnd: '2026-11-01T00:00:00Z',
+    createdAt,
+    rev: rawRev ? rawRev : null,
+    symbols: planSymbols,
+    files: planFiles,
+    totals: {
+      symbols: planSymbols.length,
+      files: planFiles.length,
+      bytes: totalBytes,
+    },
+  };
+
+  mkdirSync(args.dir, { recursive: true });
+  writeFileSync(planPath, `${JSON.stringify(plan, null, 2)}\n`, 'utf8');
+  deps.log(`plan ${dataset.id}: ${plan.totals.symbols} symbols, ${plan.totals.files} files, ${(totalBytes / 1e9).toFixed(2)} GB`);
+  return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Plan validation & file walking
+// ---------------------------------------------------------------------------
+
+function readAndValidatePlan(dir: string): { plan: PullPlan; dataset: DatasetSpec } {
+  const planPath = join(dir, 'plan.json');
+  if (!existsSync(planPath)) throw new Error(`Missing plan.json in ${dir}`);
+  const raw = JSON.parse(readFileSync(planPath, 'utf8')) as unknown;
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) {
+    throw new Error('plan.json must be a JSON object');
+  }
+  const rec = raw as Record<string, unknown>;
+  if (rec.schema !== 1) throw new Error(`Unsupported plan schema: ${String(rec.schema)}`);
+  if (typeof rec.dataset !== 'string' || !Object.hasOwn(DATASETS, rec.dataset)) {
+    throw new Error(`Invalid dataset in plan.json: ${String(rec.dataset)}`);
+  }
+  const dataset = DATASETS[rec.dataset as DatasetId];
+  if (!Array.isArray(rec.symbols) || !Array.isArray(rec.files)) {
+    throw new Error('plan.json must contain symbols and files arrays');
+  }
+
+  for (const symEntry of rec.symbols) {
+    if (typeof symEntry !== 'object' || symEntry === null) throw new Error('Invalid symbol entry in plan.json');
+    const s = (symEntry as Record<string, unknown>).symbol;
+    if (typeof s !== 'string' || !isPullSymbol(s)) throw new Error(`Invalid symbol in plan.json: ${String(s)}`);
+  }
+
+  for (const fileEntry of rec.files) {
+    if (typeof fileEntry !== 'object' || fileEntry === null) throw new Error('Invalid file entry in plan.json');
+    const f = fileEntry as Record<string, unknown>;
+    if (typeof f.key !== 'string' || typeof f.size !== 'number' || !Number.isFinite(f.size) || f.size < 0) {
+      throw new Error(`Invalid file entry in plan.json: ${JSON.stringify(fileEntry)}`);
+    }
+    const parsed = parseDatasetKey(dataset, f.key);
+    if (!parsed) throw new Error(`Planned key does not match dataset ${dataset.id}: ${f.key}`);
+    assertPeriodAllowed(parsed.period);
+  }
+
+  return { plan: raw as PullPlan, dataset };
+}
+
+function walkFilesRelative(rootDir: string): string[] {
+  const out: string[] = [];
+  if (!existsSync(rootDir)) return out;
+  const visit = (currentDir: string, relPrefix: string): void => {
+    const entries = readdirSync(currentDir, { withFileTypes: true });
+    for (const entry of entries) {
+      const rel = relPrefix === '' ? entry.name : `${relPrefix}/${entry.name}`;
+      const full = join(currentDir, entry.name);
+      if (entry.isDirectory()) visit(full, rel);
+      else if (entry.isFile()) out.push(rel);
+    }
+  };
+  visit(rootDir, '');
+  return out.sort(compareCodeUnits);
+}
+
+function removeLeftoverTmpsAndSums(dir: string): void {
+  const sumsPath = join(dir, 'SHA256SUMS');
+  if (existsSync(sumsPath)) unlinkSync(sumsPath);
+  for (const rel of walkFilesRelative(dir)) {
+    if (rel.endsWith('.tmp')) unlinkSync(join(dir, ...rel.split('/')));
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Downloading
+// ---------------------------------------------------------------------------
+
+function archiveObjectUrl(key: string): string {
+  const baseUrl = (process.env.BINANCE_ARCHIVE_URL || 'https://data.binance.vision').replace(/\/+$/, '');
+  const encodedKey = key
+    .split('/')
+    .map((segment) => encodeURIComponent(segment))
+    .join('/');
+  return `${baseUrl}/${encodedKey}`;
+}
+
+async function fetchBufferWithRetry(url: string, deps: Required<MainDeps>): Promise<Buffer> {
+  let lastError: unknown = null;
+  for (let attempt = 0; attempt <= RETRY_WAITS_MS.length; attempt++) {
+    try {
+      const res = await deps.fetchFn(url, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+      if (res.ok) return Buffer.from(await res.arrayBuffer());
+      await res.body?.cancel().catch(() => undefined);
+      if (res.status !== 429 && res.status < 500) {
+        throw makeTaggedError('non-retryable-http', `HTTP ${res.status} for ${url}`);
+      }
+      lastError = new Error(`HTTP ${res.status} for ${url}`);
+    } catch (error) {
+      if (hasErrorTag(error, 'non-retryable-http')) throw error;
+      lastError = error;
+    }
+    if (attempt < RETRY_WAITS_MS.length) {
+      await deps.sleep(RETRY_WAITS_MS[attempt]);
+    }
+  }
+  throw lastError instanceof Error ? lastError : new Error(`Failed to fetch ${url}`);
+}
+
+function isZipVerifiedOnDisk(zipPath: string, checksumPath: string): boolean {
+  if (!existsSync(zipPath) || !existsSync(checksumPath)) return false;
+  const expected = parseChecksumText(readFileSync(checksumPath, 'utf8'), basename(zipPath));
+  if (expected === null) return false;
+  return sha256Hex(readFileSync(zipPath)) === expected;
+}
+
+function writeAtomic(targetPath: string, data: Buffer): void {
+  const tmpPath = `${targetPath}.tmp`;
+  try {
+    writeFileSync(tmpPath, data);
+    renameSync(tmpPath, targetPath);
+  } catch (error) {
+    if (existsSync(tmpPath)) unlinkSync(tmpPath);
+    throw error;
+  }
+}
+
+function unlinkIfExists(filePath: string): void {
+  if (existsSync(filePath)) unlinkSync(filePath);
+}
+
+async function downloadVerifiedFile(
+  dir: string,
+  dataset: DatasetSpec,
+  key: string,
+  minFreeBytes: number,
+  deps: Required<MainDeps>,
+  abortState: { diskFull: boolean }
+): Promise<'skipped' | 'downloaded'> {
+  const parsed = parseDatasetKey(dataset, key);
+  if (!parsed) throw new Error(`Invalid dataset key: ${key}`);
+  assertPeriodAllowed(parsed.period);
+
+  const zipPath = join(dir, 'zips', ...key.split('/'));
+  const checksumPath = `${zipPath}.CHECKSUM`;
+
+  if (isZipVerifiedOnDisk(zipPath, checksumPath)) return 'skipped';
+
+  if (abortState.diskFull) throw makeTaggedError('disk-full', 'Disk guard triggered');
+  const currentFree = deps.freeBytes(dir);
+  if (currentFree < minFreeBytes) {
+    abortState.diskFull = true;
+    throw makeTaggedError('disk-full', `disk guard: free=${currentFree} bytes below floor=${minFreeBytes} bytes`);
+  }
+
+  const zipUrl = archiveObjectUrl(key);
+  const checksumUrl = `${zipUrl}.CHECKSUM`;
+  const zipFileName = basename(key);
+
+  let lastChecksumError: Error | null = null;
+  for (let fullAttempt = 0; fullAttempt < 2; fullAttempt++) {
+    try {
+      const checksumBuf = await fetchBufferWithRetry(checksumUrl, deps);
+      const expectedSha = parseChecksumText(checksumBuf.toString('utf8'), zipFileName);
+      if (expectedSha === null) {
+        lastChecksumError = new Error(`Malformed .CHECKSUM for ${key}`);
+        continue;
+      }
+
+      const zipBuf = await fetchBufferWithRetry(zipUrl, deps);
+      const actualSha = sha256Hex(zipBuf);
+      if (actualSha !== expectedSha) {
+        lastChecksumError = new Error(`Checksum mismatch for ${key}: expected ${expectedSha}, got ${actualSha}`);
+        continue;
+      }
+
+      mkdirSync(dirname(zipPath), { recursive: true });
+      writeAtomic(checksumPath, checksumBuf);
+      writeAtomic(zipPath, zipBuf);
+      return 'downloaded';
+    } catch (error) {
+      unlinkIfExists(`${checksumPath}.tmp`);
+      unlinkIfExists(`${zipPath}.tmp`);
+      unlinkIfExists(checksumPath);
+      unlinkIfExists(zipPath);
+      throw error;
+    }
+  }
+
+  unlinkIfExists(`${checksumPath}.tmp`);
+  unlinkIfExists(`${zipPath}.tmp`);
+  unlinkIfExists(checksumPath);
+  unlinkIfExists(zipPath);
+  throw lastChecksumError ?? new Error(`Checksum verification failed for ${key}`);
+}
+
+// ---------------------------------------------------------------------------
+// CSV reading & report generation (manifest.jsonl + gaps.json)
+// ---------------------------------------------------------------------------
+
+function iterateZipCsvRows(
+  zipPath: string,
+  onRow: (time: number, line: string, fields: string[]) => void,
+  onBadRow: () => void
+): void {
+  const zipBuf = readFileSync(zipPath);
+  const entry = readSingleZipEntry(zipBuf);
+  const lines = entry.data.toString('utf8').split('\n');
+  let firstNonBlank = true;
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (line === '') continue;
+    if (firstNonBlank) {
+      firstNonBlank = false;
+      if (looksLikeHeader(line)) continue;
+    }
+    const fields = line.split(',');
+    const time = parseArchiveTimestamp(fields[0] ?? '');
+    if (!Number.isFinite(time)) {
+      onBadRow();
+      continue;
+    }
+    onRow(time, line, fields);
+  }
+}
+
+function findDeficientUtcDays(zipPath: string, month: string, intervalMs: number): string[] {
+  const year = Number(month.slice(0, 4));
+  const m = Number(month.slice(5, 7));
+  const monthStart = Date.UTC(year, m - 1, 1);
+  const nextMonthStart = Date.UTC(year, m, 1);
+  const dayCount = Math.round((nextMonthStart - monthStart) / DAY_MS);
+  const expectedPerDay = DAY_MS / intervalMs;
+
+  const daySets = Array.from({ length: dayCount }, () => new Set<number>());
+  iterateZipCsvRows(
+    zipPath,
+    (time) => {
+      if (time >= monthStart && time < nextMonthStart) {
+        const dayIndex = Math.floor((time - monthStart) / DAY_MS);
+        daySets[dayIndex].add(time);
+      }
+    },
+    () => undefined
+  );
+
+  const deficient: string[] = [];
+  for (let d = 0; d < dayCount; d++) {
+    if (daySets[d].size < expectedPerDay) {
+      deficient.push(new Date(monthStart + d * DAY_MS).toISOString().slice(0, 10));
+    }
+  }
+  return deficient;
+}
+
+function computeGridGaps(sortedTimes: readonly number[], step: number): {
+  missingSteps: number;
+  gapRanges: [number, number][];
+} {
+  let missingSteps = 0;
+  const gapRanges: [number, number][] = [];
+  for (let i = 1; i < sortedTimes.length; i++) {
+    const prev = sortedTimes[i - 1];
+    const curr = sortedTimes[i];
+    const steps = Math.round((curr - prev) / step);
+    if (steps > 1) {
+      missingSteps += steps - 1;
+      if (gapRanges.length < MAX_GAP_RANGES) {
+        gapRanges.push([prev + step, curr - step]);
+      }
+    }
+  }
+  return { missingSteps, gapRanges };
+}
+
+interface ZipInfo {
+  key: string;
+  zipPath: string;
+  cadence: 'monthly' | 'daily';
+  symbol: string;
+  period: string;
+}
+
+function collectDiskZips(dir: string, dataset: DatasetSpec): ZipInfo[] {
+  const zipsRoot = join(dir, 'zips');
+  const out: ZipInfo[] = [];
+  for (const rel of walkFilesRelative(zipsRoot)) {
+    if (!rel.endsWith('.zip')) continue;
+    const parsed = parseDatasetKey(dataset, rel);
+    if (!parsed) throw new Error(`Unexpected zip under zips/: ${rel}`);
+    out.push({
+      key: rel,
+      zipPath: join(zipsRoot, ...rel.split('/')),
+      cadence: parsed.cadence,
+      symbol: parsed.symbol,
+      period: parsed.period,
+    });
+  }
+  return out.sort((a, b) => compareCodeUnits(a.key, b.key));
+}
+
+function readZipForManifestAndRows(
+  zipInfo: ZipInfo,
+  onValidPreEndRow: (time: number, line: string, fields: string[]) => void
+): ManifestEntry {
+  const zipBuf = readFileSync(zipInfo.zipPath);
+  const entry = readSingleZipEntry(zipBuf);
+  const lines = entry.data.toString('utf8').split('\n');
+
+  let firstNonBlank = true;
+  let rows = 0;
+  let badRows = 0;
+  let firstTime: number | null = null;
+  let lastTime: number | null = null;
+  let rowsAfterEnd = 0;
+
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (line === '') continue;
+    if (firstNonBlank) {
+      firstNonBlank = false;
+      if (looksLikeHeader(line)) continue;
+    }
+    const fields = line.split(',');
+    const time = parseArchiveTimestamp(fields[0] ?? '');
+    if (!Number.isFinite(time)) {
+      badRows++;
+      continue;
+    }
+    rows++;
+    if (firstTime === null || time < firstTime) firstTime = time;
+    if (lastTime === null || time > lastTime) lastTime = time;
+    if (time >= HISTORY_END_MS) {
+      rowsAfterEnd++;
+    } else {
+      onValidPreEndRow(time, line, fields);
+    }
+  }
+
+  return {
+    key: zipInfo.key,
+    symbol: zipInfo.symbol,
+    period: zipInfo.period,
+    bytes: zipBuf.length,
+    sha256: sha256Hex(zipBuf),
+    rows,
+    badRows,
+    firstTime,
+    lastTime,
+    rowsAfterEnd,
+  };
+}
+
+function buildReportsFromDisk(
+  dir: string,
+  dataset: DatasetSpec
+): {
+  manifestText: string;
+  gapsText: string;
+  manifestEntries: ManifestEntry[];
+  gapsReport: GapsReport;
+} {
+  const allZips = collectDiskZips(dir, dataset);
+  const bySymbol = new Map<string, ZipInfo[]>();
+  for (const z of allZips) {
+    const list = bySymbol.get(z.symbol);
+    if (list) list.push(z);
+    else bySymbol.set(z.symbol, [z]);
+  }
+
+  const manifestEntries: ManifestEntry[] = [];
+  const symbolGaps: SymbolGapEntry[] = [];
+  const sortedSymbols = [...bySymbol.keys()].sort(compareCodeUnits);
+
+  // Process one symbol at a time so memory stays bounded by one symbol's open times.
+  for (const sym of sortedSymbols) {
+    const symZips = bySymbol.get(sym)!;
+    const dailyZips = symZips.filter((z) => z.cadence === 'daily').sort((a, b) => compareCodeUnits(a.period, b.period));
+    const monthlyZips = symZips.filter((z) => z.cadence === 'monthly').sort((a, b) => compareCodeUnits(a.period, b.period));
+
+    if (dataset.kind === 'klines') {
+      const step = dataset.intervalMs!;
+      const seenTimes = new Set<number>();
+      let conflicts = 0;
+
+      if (monthlyZips.length > 0 && dailyZips.length > 0) {
+        const dailyRows = new Map<number, string>();
+        const checkedConflicts = new Set<number>();
+
+        for (const z of dailyZips) {
+          manifestEntries.push(
+            readZipForManifestAndRows(z, (time, line) => {
+              seenTimes.add(time);
+              if (!dailyRows.has(time)) dailyRows.set(time, line);
+            })
+          );
+        }
+
+        for (const z of monthlyZips) {
+          manifestEntries.push(
+            readZipForManifestAndRows(z, (time, line) => {
+              seenTimes.add(time);
+              const dailyLine = dailyRows.get(time);
+              if (dailyLine !== undefined && !checkedConflicts.has(time)) {
+                checkedConflicts.add(time);
+                if (dailyLine !== line) conflicts++;
+              }
+            })
+          );
+        }
+      } else {
+        for (const z of symZips) {
+          manifestEntries.push(
+            readZipForManifestAndRows(z, (time) => {
+              seenTimes.add(time);
+            })
+          );
+        }
+      }
+
+      const sortedTimes = [...seenTimes].sort((a, b) => a - b);
+      const { missingSteps, gapRanges } = computeGridGaps(sortedTimes, step);
+      symbolGaps.push({
+        symbol: sym,
+        rows: sortedTimes.length,
+        firstTime: sortedTimes.length > 0 ? sortedTimes[0] : null,
+        lastTime: sortedTimes.length > 0 ? sortedTimes[sortedTimes.length - 1] : null,
+        missingSteps,
+        gapRanges,
+        dailyFiles: dailyZips.map((z) => z.period),
+        conflicts,
+      });
+    } else if (dataset.kind === 'metrics') {
+      const positions = new Set<number>();
+      for (const z of symZips) {
+        manifestEntries.push(
+          readZipForManifestAndRows(z, (time) => {
+            positions.add(Math.round(time / METRICS_STEP_MS));
+          })
+        );
+      }
+      const sortedPos = [...positions].sort((a, b) => a - b);
+      let missingSteps = 0;
+      const gapRanges: [number, number][] = [];
+      for (let i = 1; i < sortedPos.length; i++) {
+        const diff = sortedPos[i] - sortedPos[i - 1];
+        if (diff > 1) {
+          missingSteps += diff - 1;
+          if (gapRanges.length < MAX_GAP_RANGES) {
+            gapRanges.push([(sortedPos[i - 1] + 1) * METRICS_STEP_MS, (sortedPos[i] - 1) * METRICS_STEP_MS]);
+          }
+        }
+      }
+      symbolGaps.push({
+        symbol: sym,
+        rows: sortedPos.length,
+        firstTime: sortedPos.length > 0 ? sortedPos[0] * METRICS_STEP_MS : null,
+        lastTime: sortedPos.length > 0 ? sortedPos[sortedPos.length - 1] * METRICS_STEP_MS : null,
+        missingSteps,
+        gapRanges,
+        dailyFiles: [],
+        conflicts: 0,
+      });
+    } else {
+      // funding
+      const hourIntervalMap = new Map<number, number>();
+      for (const z of symZips) {
+        manifestEntries.push(
+          readZipForManifestAndRows(z, (time, _line, fields) => {
+            const hourTime = Math.round(time / HOUR_MS) * HOUR_MS;
+            if (!hourIntervalMap.has(hourTime)) {
+              const rawH = fields[1]?.trim() ?? '';
+              const parsedH = rawH === '' ? NaN : Number(rawH);
+              const h = Number.isFinite(parsedH) && parsedH > 0 ? parsedH : 8;
+              hourIntervalMap.set(hourTime, h);
+            }
+          })
+        );
+      }
+      const sortedHours = [...hourIntervalMap.keys()].sort((a, b) => a - b);
+      let missingSteps = 0;
+      const gapRanges: [number, number][] = [];
+      for (let i = 1; i < sortedHours.length; i++) {
+        const earlier = sortedHours[i - 1];
+        const later = sortedHours[i];
+        const hMs = hourIntervalMap.get(later)! * HOUR_MS;
+        const diff = later - earlier;
+        if (diff > hMs) {
+          missingSteps += Math.ceil(diff / hMs) - 1;
+          if (gapRanges.length < MAX_GAP_RANGES) {
+            const rangeStart = earlier + hMs;
+            const rangeEnd = Math.max(rangeStart, later - hMs);
+            gapRanges.push([rangeStart, rangeEnd]);
+          }
+        }
+      }
+      symbolGaps.push({
+        symbol: sym,
+        rows: sortedHours.length,
+        firstTime: sortedHours.length > 0 ? sortedHours[0] : null,
+        lastTime: sortedHours.length > 0 ? sortedHours[sortedHours.length - 1] : null,
+        missingSteps,
+        gapRanges,
+        dailyFiles: [],
+        conflicts: 0,
+      });
+    }
+  }
+
+  manifestEntries.sort((a, b) => compareCodeUnits(a.key, b.key));
+  const manifestText = manifestEntries.map((e) => JSON.stringify(e)).join('\n') + (manifestEntries.length > 0 ? '\n' : '');
+  const gapsReport: GapsReport = { dataset: dataset.id, symbols: symbolGaps };
+  const gapsText = `${JSON.stringify(gapsReport, null, 2)}\n`;
+
+  return { manifestText, gapsText, manifestEntries, gapsReport };
+}
+
+// ---------------------------------------------------------------------------
+// Subcommand: fetch
+// ---------------------------------------------------------------------------
+
+async function runFetch(
+  args: Extract<CliArgs, { command: 'fetch' }>,
+  deps: Required<MainDeps>
+): Promise<number> {
+  let plan: PullPlan;
+  let dataset: DatasetSpec;
+  try {
+    ({ plan, dataset } = readAndValidatePlan(args.dir));
+  } catch (error) {
+    deps.log(errorMessage(error));
+    return 64;
+  }
+
+  removeLeftoverTmpsAndSums(args.dir);
+
+  const minFreeBytes = args.minFreeGb * 1e9;
+  const remaining = plan.files.reduce((sum, file) => {
+    const zipPath = join(args.dir, 'zips', ...file.key.split('/'));
+    return existsSync(zipPath) ? sum : sum + file.size;
+  }, 0);
+  const freeAtStart = deps.freeBytes(args.dir);
+  if (freeAtStart - remaining < minFreeBytes) {
+    deps.log(`disk guard: free=${freeAtStart} bytes, remaining=${remaining} bytes, floor=${minFreeBytes} bytes`);
+    return 2;
+  }
+
+  const failures: string[] = [];
+  const abortState = { diskFull: false };
+  let handled = 0;
+
+  await forEachWithConcurrency(plan.files, args.concurrency, async (file) => {
+    if (abortState.diskFull) return;
+    try {
+      await downloadVerifiedFile(args.dir, dataset, file.key, minFreeBytes, deps, abortState);
+    } catch (error) {
+      failures.push(`${file.key}: ${errorMessage(error)}`);
+    }
+    handled++;
+    if (handled % PROGRESS_EVERY_FILES === 0) {
+      deps.log(`progress: ${handled} of ${plan.files.length} planned files, ${failures.length} failed`);
+    }
+  });
+
+  // Repair deficient days for klines and premium datasets
+  if (!abortState.diskFull && dataset.kind === 'klines' && dataset.intervalMs !== null && dataset.dailyFolder !== null) {
+    const plannedKeys = new Set(plan.files.map((f) => f.key));
+    const monthlyFiles = plan.files
+      .map((f) => ({ file: f, parsed: parseDatasetKey(dataset, f.key)! }))
+      .filter((item) => item.parsed.cadence === 'monthly');
+
+    const repairKeys: string[] = [];
+    await forEachWithConcurrency(monthlyFiles, args.concurrency, async ({ file, parsed }) => {
+      if (abortState.diskFull) return;
+      const monthlyZipPath = join(args.dir, 'zips', ...file.key.split('/'));
+      if (!existsSync(monthlyZipPath)) return;
+
+      let deficient: string[];
+      try {
+        deficient = findDeficientUtcDays(monthlyZipPath, parsed.period, dataset.intervalMs!);
+      } catch (error) {
+        failures.push(`${file.key} repair scan: ${errorMessage(error)}`);
+        return;
+      }
+      if (deficient.length === 0) return;
+
+      const deficientSet = new Set(deficient);
+      try {
+        const objects = await deps.listObjects(dailyMonthPrefix(dataset, parsed.symbol, parsed.period));
+        const selected = selectZipsFromListing(objects, dataset, parsed.symbol, 'daily', (day) => deficientSet.has(day));
+        for (const item of selected) {
+          if (!plannedKeys.has(item.key)) repairKeys.push(item.key);
+        }
+      } catch (error) {
+        failures.push(`${parsed.symbol} ${parsed.period} repair listing: ${errorMessage(error)}`);
+      }
+    });
+
+    repairKeys.sort(compareCodeUnits);
+    await forEachWithConcurrency(repairKeys, args.concurrency, async (key) => {
+      if (abortState.diskFull) return;
+      try {
+        await downloadVerifiedFile(args.dir, dataset, key, minFreeBytes, deps, abortState);
+      } catch (error) {
+        failures.push(`${key}: ${errorMessage(error)}`);
+      }
+    });
+  }
+
+  if (failures.length > 0 || abortState.diskFull) {
+    for (const f of failures) deps.log(f);
+    return 2;
+  }
+
+  const { manifestText, gapsText, manifestEntries, gapsReport } = buildReportsFromDisk(args.dir, dataset);
+  writeFileSync(join(args.dir, 'manifest.jsonl'), manifestText, 'utf8');
+  writeFileSync(join(args.dir, 'gaps.json'), gapsText, 'utf8');
+
+  // Write SHA256SUMS covering every file under <dir> except SHA256SUMS itself
+  const allRelPaths = walkFilesRelative(args.dir).filter((rel) => rel !== 'SHA256SUMS');
+  const sumLines = allRelPaths.map((rel) => {
+    const hash = sha256Hex(readFileSync(join(args.dir, ...rel.split('/'))));
+    return `${hash}  ${rel}`;
+  });
+  writeFileSync(join(args.dir, 'SHA256SUMS'), sumLines.join('\n') + (sumLines.length > 0 ? '\n' : ''), 'utf8');
+
+  let totalRows = 0;
+  let totalMissing = 0;
+  let totalConflicts = 0;
+  let minFirst: number | null = null;
+  let maxLast: number | null = null;
+  for (const s of gapsReport.symbols) {
+    totalRows += s.rows;
+    totalMissing += s.missingSteps;
+    totalConflicts += s.conflicts;
+    if (s.firstTime !== null && (minFirst === null || s.firstTime < minFirst)) minFirst = s.firstTime;
+    if (s.lastTime !== null && (maxLast === null || s.lastTime > maxLast)) maxLast = s.lastTime;
+  }
+  const firstStr = minFirst !== null ? new Date(minFirst).toISOString() : 'none';
+  const lastStr = maxLast !== null ? new Date(maxLast).toISOString() : 'none';
+
+  deps.log(
+    `fetched ${dataset.id}: ${gapsReport.symbols.length} symbols, ${manifestEntries.length} files, ${totalRows} rows, ${firstStr} to ${lastStr}, ${totalMissing} missing steps, ${totalConflicts} conflicts`
+  );
+  return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Subcommand: verify (offline)
+// ---------------------------------------------------------------------------
+
+function isSafeRelativePath(relPath: string): boolean {
+  if (relPath === '' || relPath === '.' || relPath === 'SHA256SUMS') return false;
+  if (isAbsolute(relPath) || relPath.startsWith('/') || relPath.startsWith('\\') || /^[a-zA-Z]:/.test(relPath)) {
+    return false;
+  }
+  if (relPath.includes('\\') || relPath.includes('..')) return false;
+  const parts = relPath.split('/');
+  return !parts.some((p) => p === '' || p === '.' || p === '..');
+}
+
+function runVerify(args: Extract<CliArgs, { command: 'verify' }>, deps: Required<MainDeps>): number {
+  const problems: string[] = [];
+  const sumsPath = join(args.dir, 'SHA256SUMS');
+
+  // 1. Check SHA256SUMS
+  const listedPaths = new Set<string>();
+  if (!existsSync(sumsPath)) {
+    problems.push('SHA256SUMS is missing');
+  } else {
+    const rawSums = readFileSync(sumsPath, 'utf8');
+    const lines = rawSums.endsWith('\n') ? rawSums.slice(0, -1).split('\n') : rawSums.split('\n');
+    const nonEmpty = rawSums === '' ? [] : lines;
+    for (let i = 0; i < nonEmpty.length; i++) {
+      const line = nonEmpty[i];
+      const match = /^([0-9a-fA-F]{64})  (.+)$/.exec(line);
+      if (!match) {
+        problems.push(`Malformed line ${i + 1} in SHA256SUMS: ${line}`);
+        continue;
+      }
+      const expectedSha = match[1].toLowerCase();
+      const relPath = match[2];
+      if (!isSafeRelativePath(relPath)) {
+        problems.push(`Unsafe path in SHA256SUMS: ${relPath}`);
+        continue;
+      }
+      if (listedPaths.has(relPath)) {
+        problems.push(`Duplicate path in SHA256SUMS: ${relPath}`);
+        continue;
+      }
+      listedPaths.add(relPath);
+
+      const fullPath = join(args.dir, ...relPath.split('/'));
+      if (!existsSync(fullPath) || !lstatSync(fullPath).isFile()) {
+        problems.push(`Listed file missing: ${relPath}`);
+        continue;
+      }
+      const actualSha = sha256Hex(readFileSync(fullPath));
+      if (actualSha !== expectedSha) {
+        problems.push(`Hash mismatch for ${relPath}: expected ${expectedSha}, got ${actualSha}`);
+      }
+    }
+
+    for (const diskRel of walkFilesRelative(args.dir)) {
+      if (diskRel === 'SHA256SUMS') continue;
+      if (!listedPaths.has(diskRel)) {
+        problems.push(`Unlisted file on disk: ${diskRel}`);
+      }
+    }
+  }
+
+  // 2. Check plan.json, every planned zip, and every zip's .CHECKSUM
+  let planInfo: { plan: PullPlan; dataset: DatasetSpec } | null = null;
+  try {
+    planInfo = readAndValidatePlan(args.dir);
+  } catch (error) {
+    problems.push(`Invalid plan.json: ${errorMessage(error)}`);
+  }
+
+  if (planInfo) {
+    const { plan, dataset } = planInfo;
+    const checkedZips = new Set<string>();
+
+    for (const file of plan.files) {
+      checkedZips.add(file.key);
+      const zipPath = join(args.dir, 'zips', ...file.key.split('/'));
+      const checksumPath = `${zipPath}.CHECKSUM`;
+      if (!existsSync(zipPath)) {
+        problems.push(`Missing planned zip: ${file.key}`);
+        continue;
+      }
+      if (!existsSync(checksumPath)) {
+        problems.push(`Missing checksum file for planned zip: ${file.key}.CHECKSUM`);
+        continue;
+      }
+      const expectedSha = parseChecksumText(readFileSync(checksumPath, 'utf8'), basename(zipPath));
+      if (expectedSha === null) {
+        problems.push(`Malformed checksum file: ${file.key}.CHECKSUM`);
+        continue;
+      }
+      const actualSha = sha256Hex(readFileSync(zipPath));
+      if (actualSha !== expectedSha) {
+        problems.push(`Checksum mismatch for ${file.key}: expected ${expectedSha}, got ${actualSha}`);
+      }
+    }
+
+    let diskZips: ZipInfo[] = [];
+    try {
+      diskZips = collectDiskZips(args.dir, dataset);
+    } catch (error) {
+      problems.push(errorMessage(error));
+    }
+
+    for (const z of diskZips) {
+      if (checkedZips.has(z.key)) continue;
+      const checksumPath = `${z.zipPath}.CHECKSUM`;
+      if (!existsSync(checksumPath)) {
+        problems.push(`Missing checksum file for zip: ${z.key}.CHECKSUM`);
+        continue;
+      }
+      const expectedSha = parseChecksumText(readFileSync(checksumPath, 'utf8'), basename(z.zipPath));
+      if (expectedSha === null) {
+        problems.push(`Malformed checksum file: ${z.key}.CHECKSUM`);
+        continue;
+      }
+      const actualSha = sha256Hex(readFileSync(z.zipPath));
+      if (actualSha !== expectedSha) {
+        problems.push(`Checksum mismatch for ${z.key}: expected ${expectedSha}, got ${actualSha}`);
+      }
+    }
+
+    // 3. Rebuild manifest.jsonl and gaps.json in memory and compare byte for byte
+    try {
+      const rebuilt = buildReportsFromDisk(args.dir, dataset);
+      const manifestPath = join(args.dir, 'manifest.jsonl');
+      if (!existsSync(manifestPath)) {
+        problems.push('manifest.jsonl is missing');
+      } else if (!readFileSync(manifestPath).equals(Buffer.from(rebuilt.manifestText, 'utf8'))) {
+        problems.push('manifest.jsonl does not match rebuilt report');
+      }
+
+      const gapsPath = join(args.dir, 'gaps.json');
+      if (!existsSync(gapsPath)) {
+        problems.push('gaps.json is missing');
+      } else if (!readFileSync(gapsPath).equals(Buffer.from(rebuilt.gapsText, 'utf8'))) {
+        problems.push('gaps.json does not match rebuilt report');
+      }
+    } catch (error) {
+      problems.push(`Failed to rebuild reports: ${errorMessage(error)}`);
+    }
+  }
+
+  if (problems.length > 0) {
+    for (const p of problems) deps.log(p);
+    return 1;
+  }
+
+  deps.log('verified: identical');
+  return 0;
+}
+
+// ---------------------------------------------------------------------------
+// Entrypoint
+// ---------------------------------------------------------------------------
+
+function defaultFreeBytes(dir: string): number {
+  const stats = statfsSync(dir);
+  return Number(stats.bavail) * Number(stats.bsize);
+}
+
+export async function main(argv: string[] = process.argv.slice(2), deps: MainDeps = {}): Promise<number> {
+  const resolved: Required<MainDeps> = {
+    fetchFn: deps.fetchFn ?? globalThis.fetch,
+    listPrefixes: deps.listPrefixes ?? ((prefix) => listPrefixes(prefix)),
+    listObjects: deps.listObjects ?? ((prefix) => listObjects(prefix)),
+    freeBytes: deps.freeBytes ?? defaultFreeBytes,
+    now: deps.now ?? (() => Date.now()),
+    sleep: deps.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms))),
+    log: deps.log ?? ((msg) => console.log(msg)),
+  };
+
+  let args: CliArgs;
+  try {
+    args = parseCli(argv);
+  } catch (error) {
+    resolved.log(errorMessage(error));
+    return 64;
+  }
+
+  if (args.command === 'plan') return runPlan(args, resolved);
+  if (args.command === 'fetch') return runFetch(args, resolved);
+  return runVerify(args, resolved);
+}
+
+if (require.main === module) {
+  main()
+    .then((code) => process.exit(code))
+    .catch((error) => {
+      console.error(errorMessage(error));
+      process.exit(1);
+    });
+}
