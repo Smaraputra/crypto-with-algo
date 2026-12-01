@@ -301,7 +301,12 @@ def net_of_cost(trades: pd.DataFrame, cost_per_side: object) -> np.ndarray:
 
 
 def trade_funding(trades: pd.DataFrame, funding: pd.DataFrame | None) -> pd.DataFrame:
-    """Compute funding paid and coverage per trade over rounded whole-hour settlements."""
+    """Compute funding paid and coverage per trade over rounded whole-hour settlements.
+
+    `atIntervalChange` is True when the settlements bracketing a trade state more than one funding
+    interval. A study reports how many uncovered trades sit there, because the coverage rule can read a
+    change to a shorter interval as a gap.
+    """
     _require_columns(trades, ("sign", "entryTime", "exitTime"), "trades")
     n_trades = len(trades)
     if n_trades > 0:
@@ -315,22 +320,17 @@ def trade_funding(trades: pd.DataFrame, funding: pd.DataFrame | None) -> pd.Data
         entry_times = np.empty(0, dtype=np.int64)
         exit_times = np.empty(0, dtype=np.int64)
 
+    unknown = {
+        "fundingPaid": np.full(n_trades, np.nan, dtype=np.float64),
+        "covered": np.zeros(n_trades, dtype=bool),
+        "atIntervalChange": np.zeros(n_trades, dtype=bool),
+    }
     if funding is None:
-        return pd.DataFrame(
-            {
-                "fundingPaid": np.full(n_trades, np.nan, dtype=np.float64),
-                "covered": np.zeros(n_trades, dtype=bool),
-            }
-        )
+        return pd.DataFrame(unknown)
 
     _require_columns(funding, ("time", "rate", "intervalHours"), "funding")
     if len(funding) == 0:
-        return pd.DataFrame(
-            {
-                "fundingPaid": np.full(n_trades, np.nan, dtype=np.float64),
-                "covered": np.zeros(n_trades, dtype=bool),
-            }
-        )
+        return pd.DataFrame(unknown)
 
     raw_times = _int64_column(funding, "time", "funding")
     raw_rates = _float64_column(funding, "rate", "funding", require_finite=True)
@@ -352,12 +352,7 @@ def trade_funding(trades: pd.DataFrame, funding: pd.DataFrame | None) -> pd.Data
         raise ValueError("duplicate funding rows in the same rounded hour")
 
     if n_trades == 0:
-        return pd.DataFrame(
-            {
-                "fundingPaid": np.empty(0, dtype=np.float64),
-                "covered": np.empty(0, dtype=bool),
-            }
-        )
+        return pd.DataFrame(unknown)
 
     m = len(s_times)
     bad_gaps = np.zeros(m, dtype=np.int64)
@@ -365,6 +360,10 @@ def trade_funding(trades: pd.DataFrame, funding: pd.DataFrame | None) -> pd.Data
         gap_ms = (s_times[1:] - s_times[:-1]).astype(np.float64)
         bad_gaps[1:] = (gap_ms > s_intervals_ms[1:]).astype(np.int64)
     bad_prefix = np.cumsum(bad_gaps)
+    changes = np.zeros(m, dtype=np.int64)
+    if m > 1:
+        changes[1:] = (s_intervals_ms[1:] != s_intervals_ms[:-1]).astype(np.int64)
+    change_prefix = np.cumsum(changes)
 
     i0_arr = np.searchsorted(s_times, entry_times, side="right") - 1
     cand_i1 = np.searchsorted(s_times, exit_times, side="left")
@@ -376,6 +375,10 @@ def trade_funding(trades: pd.DataFrame, funding: pd.DataFrame | None) -> pd.Data
 
     paid_out = np.full(n_trades, np.nan, dtype=np.float64)
     covered_out = np.zeros(n_trades, dtype=bool)
+    # The settlements bracketing each trade, clipped to the ones that exist.
+    first_rows = np.maximum(i0_arr, 0)
+    last_rows = np.minimum(cand_i1, m - 1)
+    at_change_out = change_prefix[last_rows] - change_prefix[first_rows] > 0
 
     for idx, (sign, exit_t, i0, ci1, stop) in enumerate(
         zip(signs.tolist(), exit_times.tolist(), i0_arr.tolist(), cand_i1.tolist(), stop_arr.tolist(), strict=True)
@@ -397,7 +400,7 @@ def trade_funding(trades: pd.DataFrame, funding: pd.DataFrame | None) -> pd.Data
         paid_out[idx] = paid
         covered_out[idx] = True
 
-    return pd.DataFrame({"fundingPaid": paid_out, "covered": covered_out})
+    return pd.DataFrame({"fundingPaid": paid_out, "covered": covered_out, "atIntervalChange": at_change_out})
 
 
 def baseline_episodes(bars: pd.DataFrame) -> pd.DataFrame:

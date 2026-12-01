@@ -256,9 +256,33 @@ def test_4_trade_funding_settlements_coverage_and_errors() -> None:
     assert float(res.loc[4, "fundingPaid"]) == pytest.approx(0.0007, abs=1e-12)
     assert float(res.loc[5, "fundingPaid"]) == pytest.approx(0.0002, abs=1e-12)
 
+    # Only the trade from 40h to 56h is bracketed by rows of two intervals (8h and 16h).
+    assert res["atIntervalChange"].dtype == np.dtype("bool")
+    assert list(res["atIntervalChange"]) == [False, False, False, False, True, False]
+
     res_none = trade_funding(trades, None)
     assert (~res_none["covered"]).all()
     assert np.isnan(res_none["fundingPaid"]).all()
+    assert (~res_none["atIntervalChange"]).all()
+
+    # A change to a shorter interval reads as a gap: uncovered, and flagged as sitting at the change.
+    shortening = pd.DataFrame(
+        {
+            "time": np.array([T0, T0 + 8 * HOUR_MS, T0 + 12 * HOUR_MS], dtype=np.int64),
+            "rate": np.array([0.0001, 0.0001, 0.0001], dtype=np.float64),
+            "intervalHours": np.array([8.0, 4.0, 4.0], dtype=np.float64),
+        }
+    )
+    across = pd.DataFrame(
+        {
+            "sign": np.array([1, 1], dtype=np.int64),
+            "entryTime": np.array([T0, T0 + 8 * HOUR_MS], dtype=np.int64),
+            "exitTime": np.array([T0 + 8 * HOUR_MS, T0 + 12 * HOUR_MS], dtype=np.int64),
+        }
+    )
+    res_short = trade_funding(across, shortening)
+    assert list(res_short["covered"]) == [False, True]
+    assert list(res_short["atIntervalChange"]) == [True, False]
 
     empty_funding = pd.DataFrame(columns=["time", "rate", "intervalHours"])
     res_empty = trade_funding(trades, empty_funding)
