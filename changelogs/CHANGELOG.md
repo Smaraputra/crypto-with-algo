@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added: a downloader for the public Lighter trade archive (not run on any server yet)
+- **What:** `scripts/ops/lighter-archive-pull.sh pull|verify <folder>` copies the daily trade files from 2025-01-17 to 2026-06-30 (530 files, 86.6 GB). It resumes, takes a lock, stops before free disk goes under 60 GB, accepts a file only at its recorded size and keeps `SHA256SUMS`. `verify` rechecks the folder without the network.
+- **Expected sizes:** `scripts/ops/lighter-archive-days.tsv`, from the fold manifest on the production server.
+- **Hard stop:** the last date is a constant with no override. The slice from 2026-07-01 is not read.
+- **Found while checking:** `mawk` on Ubuntu 22.04 matches nothing with a regex interval such as `{64}`, without an error, so `verify` reported every file as unrecorded there while all tests passed on macOS. The script now checks the length instead. Run inside a Linux container with a stand-in `curl`.
+
 ### Fixed: local E2E runs without an admin address, and the Journal redirect test for an admin
 - **No `ADMIN_EMAIL`:** `playwright.config.ts` now sets an address no test user has, so a local run behaves like CI. `e2e/helpers/admin.ts` no longer reads a 5xx from the admin probe as "the test user is the admin": it fails the test and says why.
 - **Journal, as admin:** until the session has loaded, the top bar shows an admin the non-admin "Notes" link, so the test sometimes found two. It now looks for the link in the page itself.
