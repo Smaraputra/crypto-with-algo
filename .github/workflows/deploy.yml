@@ -42,6 +42,9 @@ jobs:
               exit 1
             fi
 
+            # The tape's run before this deploy, to compare with at the end.
+            tape_before=$(docker inspect -f '{{.State.StartedAt}} {{.Id}}' crypto-tape 2>/dev/null || true)
+
             docker compose -f docker-compose.server.yml up -d --build
             docker image prune -f
 
@@ -61,9 +64,16 @@ jobs:
               fi
             done
             # The tape is in the `tape` profile: this deploy neither builds nor recreates it, because a
-            # recreate is a gap in the tape. It must still be running.
-            if [ "$(docker inspect -f '{{.State.Running}}' crypto-tape 2>/dev/null)" != "true" ]; then
-              echo "NOT RUNNING: crypto-tape. Start it with: docker compose -f docker-compose.server.yml up -d --build tape"
+            # recreate is a gap in the tape. It must still be running, and be the same run as before the
+            # deploy. Docker reports State.Running=true for a container in a restart loop, and the loop
+            # reads `running` between restarts, so neither field is enough without the start time.
+            tape_state=$(docker inspect -f '{{.State.Status}}' crypto-tape 2>/dev/null || true)
+            tape_after=$(docker inspect -f '{{.State.StartedAt}} {{.Id}}' crypto-tape 2>/dev/null || true)
+            if [ "$tape_state" != "running" ]; then
+              echo "NOT RUNNING: crypto-tape is ${tape_state:-absent}. Start it with: docker compose -f docker-compose.server.yml up -d --build tape"
+              bad=1
+            elif [ "$tape_after" != "$tape_before" ]; then
+              echo "RESTARTED: crypto-tape (before: $tape_before, now: $tape_after). Read docker logs crypto-tape and its gaps.jsonl."
               bad=1
             fi
             echo "free disk after the build: $(df --output=avail -BG / | tail -1 | tr -dc '0-9') GB"
