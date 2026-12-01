@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added: the research sandbox package (draft, tests not yet run)
+- **Why:** an exploration space for momentum and trend studies over all stored history. SANDBOX, exploration, no claim: nothing computed there validates a rule, and nothing reaches the site or the trader.
+- **Package** `scripts/research/py/sandbox/`: point-in-time series and event joins, readers for the research export and raw Binance archive files, a cost model by volume rank, a run log that charges the trial ledger once per distinct key, a look-ahead check, a runner, five mechanical definitions of trends and momentum bursts, and next-open rule trades with settled funding, a naive baseline, block-shuffled surrogate bars and a volatility tercile.
+- **Rules built in:** the runner refuses code whose commit is not named and any scored study without a look-ahead check, and writes an intent line before a study runs, so a killed run is still charged. The readers take `include_holdout_a` and `include_lockbox` with no default.
+- **Not part of the app or of any registered study:** the folder is outside every study digest and the registered research image. Its tests live in `sandbox/tests/` and run on the research server only.
+
 ### Fixed: local E2E runs without an admin address, and the Journal redirect test for an admin
 - **No `ADMIN_EMAIL`:** `playwright.config.ts` now sets an address no test user has, so a local run behaves like CI. `e2e/helpers/admin.ts` no longer reads a 5xx from the admin probe as "the test user is the admin": it fails the test and says why.
 - **Journal, as admin:** until the session has loaded, the top bar shows an admin the non-admin "Notes" link, so the test sometimes found two. It now looks for the link in the page itself.
