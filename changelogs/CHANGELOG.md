@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed: a deploy no longer rebuilds or recreates the tape recorder (draft, not applied)
+- **Why:** `tape` built from the same stage as the trader services and that stage copies the whole repository, so any code change recreated the tape container and left a gap in the tape, which `horizon-f1` reads from 2026-11-22 to 2026-12-26.
+- **Change:** `docker-compose.server.yml` puts `tape` in the `tape` profile, which the deploy's `up -d --build` skips. The running container is left as it is, also on the first apply. The deploy workflow now fails when `crypto-tape` is not running.
+- **Consequence:** neither a fix to the tape recorder nor a change of its compose block reaches the server by a deploy. Both need `up -d --build tape` by hand, written beside the service.
+
 ### Added: fast-state v1, a locked test of a fast turning-point layer (signed, run, NO TRIAL PASSES)
 - **Why:** on 2026-11-21 to 2026-11-23 every paper book lost while the market turned; fresh entries come after a median 60 to 71% of the move (event study of 2026-11-24, 7,155 events, report `.superpowers/research/reports/2026-11-24 loss diagnosis.md`).
 - **What:** `scripts/research/fast-state-v1.ts` (lock, 18 trials: T80D and PC90D x V1 veto, V2 early exit, V3 both, V4 rebound entry, STFD x V2, each with F1 = 24h return sign or F2 = 1h SuperTrend), `fast-state-sim.ts` (reuses the trader's tail, information-exit, stop-unit and SuperTrend code), `fast-state-run.ts` (data and funding checks, Bonferroni block-bootstrap decision, refuses to compute a return while unsigned), `fast-state-parity.ts`.

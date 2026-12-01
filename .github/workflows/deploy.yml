@@ -60,5 +60,11 @@ jobs:
                 bad=1
               fi
             done
+            # The tape is in the `tape` profile: this deploy neither builds nor recreates it, because a
+            # recreate is a gap in the tape. It must still be running.
+            if [ "$(docker inspect -f '{{.State.Running}}' crypto-tape 2>/dev/null)" != "true" ]; then
+              echo "NOT RUNNING: crypto-tape. Start it with: docker compose -f docker-compose.server.yml up -d --build tape"
+              bad=1
+            fi
             echo "free disk after the build: $(df --output=avail -BG / | tail -1 | tr -dc '0-9') GB"
             exit "$bad"
