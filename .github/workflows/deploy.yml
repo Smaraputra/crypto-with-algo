@@ -42,8 +42,15 @@ jobs:
               exit 1
             fi
 
+            # The tape is in the `tape` profile, so a deploy leaves it alone. If something turns that profile on
+            # (COMPOSE_PROFILES in the environment or in .env), this deploy would rebuild and recreate it: a gap.
+            if docker compose -f docker-compose.server.yml config --services | grep -qx tape; then
+              echo "the tape profile is active (COMPOSE_PROFILES): not deploying, it would recreate crypto-tape"
+              exit 1
+            fi
+
             # The tape's run before this deploy, to compare with at the end.
-            tape_before=$(docker inspect -f '{{.State.StartedAt}} {{.Id}}' crypto-tape 2>/dev/null || true)
+            tape_before=$(docker container inspect -f '{{.State.StartedAt}} {{.Id}}' crypto-tape 2>/dev/null || true)
 
             docker compose -f docker-compose.server.yml up -d --build
             docker image prune -f
@@ -53,6 +60,8 @@ jobs:
             bad=0
             for c in $(docker compose -f docker-compose.server.yml ps -aq); do
               name=$(docker inspect -f '{{.Name}}' "$c")
+              # The tape has its own check below: its image tag moves when someone rebuilds it by hand.
+              [ "$name" = "/crypto-tape" ] && continue
               state=$(docker inspect -f '{{.State.Status}}' "$c")
               image=$(docker inspect -f '{{.Config.Image}}' "$c")
               want=$(docker image inspect -f '{{.Id}}' "$image")
@@ -67,10 +76,10 @@ jobs:
             # recreate is a gap in the tape. It must still be running, and be the same run as before the
             # deploy. Docker reports State.Running=true for a container in a restart loop, and the loop
             # reads `running` between restarts, so neither field is enough without the start time.
-            tape_state=$(docker inspect -f '{{.State.Status}}' crypto-tape 2>/dev/null || true)
-            tape_after=$(docker inspect -f '{{.State.StartedAt}} {{.Id}}' crypto-tape 2>/dev/null || true)
+            tape_state=$(docker container inspect -f '{{.State.Status}}' crypto-tape 2>/dev/null || true)
+            tape_after=$(docker container inspect -f '{{.State.StartedAt}} {{.Id}}' crypto-tape 2>/dev/null || true)
             if [ "$tape_state" != "running" ]; then
-              echo "NOT RUNNING: crypto-tape is ${tape_state:-absent}. Start it with: docker compose -f docker-compose.server.yml up -d --build tape"
+              echo "NOT RUNNING: crypto-tape is ${tape_state:-absent}. Start it with: docker tag crypto-tape crypto-tape:previous; docker compose -f docker-compose.server.yml up -d --build tape"
               bad=1
             elif [ "$tape_after" != "$tape_before" ]; then
               echo "RESTARTED: crypto-tape (before: $tape_before, now: $tape_after). Read docker logs crypto-tape and its gaps.jsonl."

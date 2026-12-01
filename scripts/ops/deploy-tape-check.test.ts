@@ -32,7 +32,8 @@ interface Tape {
  */
 const DOCKER_STUB = `#!/usr/bin/env node
 const fs = require('node:fs');
-const args = process.argv.slice(2);
+let args = process.argv.slice(2);
+if (args[0] === 'container') args = args.slice(1);
 const world = JSON.parse(fs.readFileSync(process.env.WORLD, 'utf8'));
 const render = (values) => args[2].replace(/\\{\\{(\\.[A-Za-z.]+)\\}\\}/g, (_, key) => {
   if (!(key in values)) throw new Error('unknown field ' + key);
@@ -43,9 +44,12 @@ if (args[0] === 'compose') {
     Object.assign(world.tape, world.duringDeploy);
     fs.writeFileSync(process.env.WORLD, JSON.stringify(world));
   }
-  if (args.includes('ps')) console.log('app1');
+  if (args.includes('ps')) console.log('app1\\n' + (world.tape ? 'tapeid' : ''));
+  if (args.includes('config')) console.log('app\\n' + (world.profileActive ? 'tape' : 'db'));
 } else if (args[0] === 'image') {
   if (args[1] === 'inspect') console.log('sha256:img1');
+} else if (args[0] === 'inspect' && args[3] === 'tapeid') {
+  console.log(render({ '.Name': '/crypto-tape', '.State.Status': 'running', '.Config.Image': 'crypto-tape', '.Image': 'sha256:rebuilt' }));
 } else if (args[0] === 'inspect' && args[3] === 'app1') {
   console.log(render({ '.Name': '/crypto-app', '.State.Status': 'running', '.Config.Image': 'crypto-app', '.Image': 'sha256:img1' }));
 } else if (args[0] === 'inspect' && args[3] === 'crypto-tape' && world.tape) {
@@ -66,7 +70,11 @@ afterEach(() => {
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
 });
 
-function deploy(tape: Tape | null, duringDeploy: Partial<Tape> = {}): { code: number | null; out: string } {
+function deploy(
+  tape: Tape | null,
+  duringDeploy: Partial<Tape> = {},
+  profileActive = false,
+): { code: number | null; out: string } {
   const dir = mkdtempSync(join(tmpdir(), 'deploy-tape-'));
   dirs.push(dir);
   const stub = (name: string, body: string) => {
@@ -76,7 +84,7 @@ function deploy(tape: Tape | null, duringDeploy: Partial<Tape> = {}): { code: nu
   stub('docker', DOCKER_STUB);
   stub('git', '#!/bin/sh\necho abc1234\n');
   stub('df', '#!/bin/sh\nprintf "Avail\\n 100G\\n"\n');
-  writeFileSync(join(dir, 'world.json'), JSON.stringify({ tape, duringDeploy }));
+  writeFileSync(join(dir, 'world.json'), JSON.stringify({ tape, duringDeploy, profileActive }));
   // The server folder does not exist here, so the script's `cd` does nothing.
   const run = spawnSync('bash', ['-c', `cd() { :; }\n${deployScript()}`], {
     encoding: 'utf8',
@@ -121,5 +129,24 @@ describe('deploy workflow: the tape recorder check', { timeout: 30_000 }, () => 
     const { code, out } = deploy(healthy, { id: 'tape2' });
     expect(out).toContain('RESTARTED: crypto-tape');
     expect(code).toBe(1);
+  });
+
+  it('stops before building when the tape profile has been switched on', () => {
+    const { code, out } = deploy(healthy, {}, true);
+    expect(out).toContain('the tape profile is active');
+    expect(out).not.toContain('free disk after the build');
+    expect(code).toBe(1);
+  });
+
+  it('does not fail a deploy because the tape image tag moved while the tape itself is untouched', () => {
+    const { code, out } = deploy(healthy);
+    expect(out).not.toContain('NOT DEPLOYED: /crypto-tape');
+    expect(code).toBe(0);
+  });
+
+  it('tells how to roll back before it tells how to start the tape again', () => {
+    const { out } = deploy(null);
+    expect(out.indexOf('docker tag crypto-tape crypto-tape:previous')).toBeGreaterThan(-1);
+    expect(out.indexOf('docker tag crypto-tape')).toBeLessThan(out.indexOf('up -d --build tape'));
   });
 });
