@@ -220,9 +220,10 @@ export class HourlyGzipSink {
 
   /**
    * Handles `.tmp` files a crashed process left behind, in every dated folder.
-   * Call before any write. A tmp file with a link count above 1 is the
-   * remnant of a crash between link and unlink: its data is already published,
-   * so the name is removed and no gap is reported. Any other tmp file is renamed
+   * Call before any write. A tmp file that is the same file as a published one
+   * in its folder is the remnant of a crash between link and unlink: its data is
+   * published, so the name is removed and no gap is reported. A second link
+   * alone proves nothing (a backup tool makes one too). Any other tmp file is renamed
    * `<name>.crashed-<ms>` and a `crashed-file` gap covers the hour it held:
    * from its first readable row (else the hour start) to the earlier of the
    * previous heartbeat and the hour end. Old `.merge` leftovers are renamed
@@ -251,7 +252,7 @@ export class HourlyGzipSink {
         if (!isTmp && !name.endsWith('.merge')) continue;
         const from = path.join(folder, name);
         try {
-          if (isTmp && (await fs.promises.stat(from)).nlink > 1) {
+          if (isTmp && (await this.isPublished(folder, names, from))) {
             await fs.promises.unlink(from);
             this.deps.log('recover-unlinked-published', { file: from });
             continue;
@@ -274,6 +275,22 @@ export class HourlyGzipSink {
       }
     }
     return recovered;
+  }
+
+  /** True when `tmp` is one file with a published name beside it. */
+  private async isPublished(folder: string, names: readonly string[], tmp: string): Promise<boolean> {
+    const own = await fs.promises.stat(tmp);
+    if (own.nlink < 2) return false;
+    for (const name of names) {
+      if (!name.endsWith('.jsonl.gz')) continue;
+      try {
+        const other = await fs.promises.stat(path.join(folder, name));
+        if (other.ino === own.ino && other.dev === own.dev) return true;
+      } catch {
+        // Gone since the folder was listed.
+      }
+    }
+    return false;
   }
 
   private async reportCrashedFile(day: string, name: string, found: string, crashed: string, beatT: number | null): Promise<void> {
@@ -381,6 +398,9 @@ export class HourlyGzipSink {
     const entry = this.openStream(stream, hourStart, now);
     if (entry.failure || !entry.gz || !entry.out) {
       this.dropped++;
+      // A file that fails as it is opened loses this row too, stamped before the failure.
+      const opened = this.cooling.get(stream);
+      if (opened && ts < opened.since) opened.since = ts;
       return false;
     }
     const buffered =

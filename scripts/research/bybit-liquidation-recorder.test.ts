@@ -152,6 +152,7 @@ function makeRecorder(opts: {
   logs?: LogEntry[];
   refreshEveryMs?: number;
   rev?: string | null;
+  monotonic?: () => number;
 } = {}) {
   const sockets = opts.sockets ?? new FakeTapeSockets();
   const logs = opts.logs ?? [];
@@ -165,6 +166,7 @@ function makeRecorder(opts: {
     minFreeBytes: 0,
     ...(opts.refreshEveryMs !== undefined ? { refreshEveryMs: opts.refreshEveryMs } : {}),
     ...(opts.rev !== undefined ? { rev: opts.rev } : {}),
+    ...(opts.monotonic !== undefined ? { monotonic: opts.monotonic } : {}),
   });
   return { recorder, sockets, logs };
 }
@@ -415,8 +417,9 @@ describe('BybitLiquidationRecorder', () => {
 
     // Advance to refresh at 30_000 -> SYM003USDT is subscribed on live s2, leave it unacked
     await vi.advanceTimersByTimeAsync(30_000);
+    // The two symbols of the unanswered batch were asked one by one, and the new one on its own.
     const sentBefore = s2.sentJson().filter((m) => m.op === 'subscribe');
-    expect(sentBefore).toHaveLength(2);
+    expect(sentBefore.map((m) => (m.args as string[]).length)).toEqual([1, 1, 1]);
 
     await vi.advanceTimersByTimeAsync(ACK_TIMEOUT_MS);
     expect(s2.closed).toBe(true);
@@ -856,8 +859,8 @@ describe('BybitLiquidationRecorder', () => {
     const fetchFn: FetchFn = async () => {
       stage++;
       if (stage === 1) return { status: 200, text: async () => instrumentsBody(initial) };
-      if (stage === 2) return { status: 200, text: async () => instrumentsBody(updated) };
-      if (stage === 3) return { status: 200, text: async () => instrumentsBody(shrunken) };
+      if (stage <= 3) return { status: 200, text: async () => instrumentsBody(updated) };
+      if (stage === 4) return { status: 200, text: async () => instrumentsBody(shrunken) };
       return { status: 200, text: async () => instrumentsBody(updated) };
     };
 
@@ -873,29 +876,35 @@ describe('BybitLiquidationRecorder', () => {
 
     const s0CountBefore = s0.sent.length;
     const s1CountBefore = s1.sent.length;
+    const sentSince = (sock: typeof s0, count: number) => sock.sentJson().slice(count).filter((m) => m.op !== 'ping');
 
+    // First refresh: the new symbol is subscribed at once, the missing one is only held.
     await vi.advanceTimersByTimeAsync(refreshEveryMs);
-    const refreshTime = Date.now();
+    const addTime = Date.now();
     expect(stage).toBe(2);
+    expect(sentSince(s0, s0CountBefore)).toEqual([]);
+    const added = sentSince(s1, s1CountBefore);
+    expect(added).toEqual([
+      { op: 'subscribe', req_id: expect.stringMatching(/^s1-\d+$/), args: [`${TOPIC_PREFIX}ZZZNEWUSDT`] },
+    ]);
+    s1.message({ success: true, ret_msg: '', req_id: added[0].req_id, op: 'subscribe' });
+    s0.message('{"ret_msg":"pong"}');
 
-    const s0NewMsgs = s0.sentJson().slice(s0CountBefore).filter((m) => m.op !== 'ping');
-    expect(s0NewMsgs).toHaveLength(2);
-    expect(s0NewMsgs[0]).toEqual({
-      op: 'unsubscribe',
-      req_id: expect.stringMatching(/^u0-\d+$/),
-      args: [`${TOPIC_PREFIX}${initial[0]}`],
-    });
-    expect(s0NewMsgs[1]).toEqual({
-      op: 'subscribe',
-      req_id: expect.stringMatching(/^s0-\d+$/),
-      args: [`${TOPIC_PREFIX}ZZZNEWUSDT`],
-    });
-    expect(s1.sentJson().slice(s1CountBefore).filter((m) => m.op !== 'ping')).toEqual([]);
-    s0.message({ success: true, ret_msg: '', req_id: s0NewMsgs[1].req_id, op: 'subscribe' });
+    // Second refresh agrees: now the missing symbol leaves, and the other connection is left alone.
+    const s1CountAfterAdd = s1.sent.length;
+    await vi.advanceTimersByTimeAsync(refreshEveryMs);
+    const removeTime = Date.now();
+    expect(stage).toBe(3);
+    expect(sentSince(s0, s0CountBefore)).toEqual([
+      { op: 'unsubscribe', req_id: expect.stringMatching(/^u0-\d+$/), args: [`${TOPIC_PREFIX}${initial[0]}`] },
+    ]);
+    expect(sentSince(s1, s1CountAfterAdd)).toEqual([]);
+    s0.message('{"ret_msg":"pong"}');
+    s1.message('{"ret_msg":"pong"}');
 
     // Next refresh returns shrunken list -> refused
     await vi.advanceTimersByTimeAsync(refreshEveryMs);
-    expect(stage).toBe(3);
+    expect(stage).toBe(4);
     expect(logs.some((l) => l.event === 'universe-rejected')).toBe(true);
     expect(recorder.snapshot().symbols).toEqual([...initial.slice(1), 'ZZZNEWUSDT'].sort());
 
@@ -907,17 +916,24 @@ describe('BybitLiquidationRecorder', () => {
         s1.message('{"ret_msg":"pong"}');
       }
     }
-    expect(stage).toBe(4);
+    expect(stage).toBe(5);
 
     await recorder.stop('SIGTERM');
 
     const uni = readUniverse();
-    const refreshEvent = uni.find((u) => u.event === 'universe' && u.t === refreshTime);
-    expect(refreshEvent).toEqual({
-      t: refreshTime,
+    expect(uni.find((u) => u.event === 'universe' && u.t === addTime)).toEqual({
+      t: addTime,
+      event: 'universe',
+      symbols: [...initial, 'ZZZNEWUSDT'].sort(),
+      added: ['ZZZNEWUSDT'],
+      removed: [],
+      rejected: [],
+    });
+    expect(uni.find((u) => u.event === 'universe' && u.t === removeTime)).toEqual({
+      t: removeTime,
       event: 'universe',
       symbols: [...initial.slice(1), 'ZZZNEWUSDT'].sort(),
-      added: ['ZZZNEWUSDT'],
+      added: [],
       removed: [initial[0]],
       rejected: [],
     });
@@ -1181,10 +1197,10 @@ describe('BybitLiquidationRecorder', () => {
     const lastFrameAt = Date.now();
     s1.serverClose(1006);
 
-    // No reconnect attempt is opened, so the gap is still open at the refresh.
-    await vi.advanceTimersByTimeAsync(29_000);
-    expect(calls).toBe(2);
-    const refreshAt = T0 + 30_000;
+    // No reconnect attempt is opened, so the gap is still open at both refreshes.
+    await vi.advanceTimersByTimeAsync(59_000);
+    expect(calls).toBe(3);
+    const refreshAt = T0 + 60_000;
     const s = sockets.last();
     s.open();
     await vi.advanceTimersByTimeAsync(50);
@@ -1431,12 +1447,14 @@ describe('BybitLiquidationRecorder', () => {
     await recorder.start();
     sockets.last().open();
     ackAllSent(sockets.last());
+    for (let i = 0; i < 2; i++) {
+      await vi.advanceTimersByTimeAsync(20_000);
+      sockets.last().message('{"ret_msg":"pong"}');
+    }
     await vi.advanceTimersByTimeAsync(20_000);
-    sockets.last().message('{"ret_msg":"pong"}');
-    await vi.advanceTimersByTimeAsync(10_000);
     await recorder.stop('SIGTERM');
     expect(readGaps()).toEqual([
-      { t: T0 + 30_000, reason: 'symbol-removed', conn: 0, symbols: [initial[2]], from: T0 + 20_000, to: T0 + 30_000 },
+      { t: T0 + 60_000, reason: 'symbol-removed', conn: 0, symbols: [initial[2]], from: T0 + 40_000, to: T0 + 60_000 },
     ]);
   });
 
@@ -1472,13 +1490,13 @@ describe('BybitLiquidationRecorder', () => {
     ackAllSent(s0);
     ackAllSent(s1);
     s1.serverClose(1006);
-    for (let i = 0; i < 3; i++) {
+    for (let i = 0; i < 6; i++) {
       await vi.advanceTimersByTimeAsync(10_000);
       s0.message('{"ret_msg":"pong"}');
     }
     await recorder.stop('SIGTERM');
     expect(readGaps().filter((g) => g.conn === 1)).toEqual([
-      { t: T0 + 30_000, reason: 'disconnect', conn: 1, symbols: [initial[150]], from: T0, to: T0 + 30_000 },
+      { t: T0 + 60_000, reason: 'disconnect', conn: 1, symbols: [initial[150]], from: T0, to: T0 + 60_000 },
     ]);
   });
 
@@ -1510,6 +1528,161 @@ describe('BybitLiquidationRecorder', () => {
     await vi.advanceTimersByTimeAsync(20_000);
     expect(asks()).toBe(2);
     await recorder.stop('SIGTERM');
+  });
+
+  it('38. writes a lost gap line again, so coverage moves on once the file takes it', async () => {
+    const { recorder, sockets } = makeRecorder({ fetchFn: okFetch(symbolsList(2)) });
+    await recorder.start();
+    const s1 = sockets.last();
+    s1.open();
+    ackAllSent(s1);
+    fs.mkdirSync(path.join(dir, 'gaps.jsonl'));
+    await vi.advanceTimersByTimeAsync(1_000);
+    s1.message('{"ret_msg":"pong"}');
+    const lastFrameAt = Date.now();
+    s1.serverClose(1006);
+    await vi.advanceTimersByTimeAsync(500);
+    const s2 = sockets.last();
+    s2.open();
+    ackAllSent(s2);
+    await untilFs(() => recorder.snapshot().coveredUntil === lastFrameAt);
+
+    fs.rmdirSync(path.join(dir, 'gaps.jsonl'));
+    for (let i = 0; i < 3; i++) {
+      await vi.advanceTimersByTimeAsync(20_000);
+      s2.message('{"ret_msg":"pong"}');
+    }
+    // The line counts as written only when its sync is over, which can be after it is readable.
+    await untilFs(() => readGaps().length === 1 && recorder.snapshot().coveredUntil === Date.now());
+    expect(readGaps()[0]).toMatchObject({ reason: 'disconnect', from: lastFrameAt });
+    await recorder.stop('SIGTERM');
+    expect(readGaps()).toHaveLength(1);
+    expect(readHeartbeat()?.coveredUntil).toBeGreaterThan(lastFrameAt);
+  });
+
+  it('38b. writes a gap line lost within the last minute again while stopping', async () => {
+    const { recorder, sockets } = makeRecorder({ fetchFn: okFetch(symbolsList(2)) });
+    await recorder.start();
+    sockets.last().open();
+    ackAllSent(sockets.last());
+    fs.mkdirSync(path.join(dir, 'gaps.jsonl'));
+    await vi.advanceTimersByTimeAsync(1_000);
+    sockets.last().message('{"ret_msg":"pong"}');
+    const lastFrameAt = Date.now();
+    sockets.last().serverClose(1006);
+    await vi.advanceTimersByTimeAsync(500);
+    sockets.last().open();
+    ackAllSent(sockets.last());
+    await untilFs(() => recorder.snapshot().coveredUntil === lastFrameAt);
+
+    fs.rmdirSync(path.join(dir, 'gaps.jsonl'));
+    await recorder.stop('SIGTERM');
+    expect(readGaps()).toMatchObject([{ reason: 'disconnect', from: lastFrameAt }]);
+  });
+
+  it('39. after an unanswered batch asks one by one, and gives up one symbol without dropping the connection', async () => {
+    const syms = symbolsList(12);
+    const { recorder, sockets } = makeRecorder({ fetchFn: okFetch(syms) });
+    await recorder.start();
+    const s1 = sockets.last();
+    s1.open();
+    // Bybit answers the second batch only: the first holds a symbol it never acknowledges.
+    s1.message({ success: true, ret_msg: '', req_id: s1.sentJson()[1].req_id, op: 'subscribe' });
+    await vi.advanceTimersByTimeAsync(ACK_TIMEOUT_MS);
+    expect(s1.closed).toBe(true);
+    await vi.advanceTimersByTimeAsync(500);
+    const s2 = sockets.last();
+    s2.open();
+    const sent = s2.sentJson();
+    expect(sent.map((m) => (m.args as string[]).length)).toEqual([2, ...Array<number>(10).fill(1)]);
+    const bad = `${TOPIC_PREFIX}${syms[0]}`;
+    for (const msg of sent) {
+      if ((msg.args as string[])[0] !== bad) s2.message({ success: true, ret_msg: '', req_id: msg.req_id, op: 'subscribe' });
+    }
+    await vi.advanceTimersByTimeAsync(ACK_TIMEOUT_MS);
+    const gaveUpAt = Date.now();
+    expect(s2.closed).toBe(false);
+    expect(recorder.snapshot()).toMatchObject({ failed: [syms[0]], subscribed: 11, shardsLive: 1 });
+
+    // Five minutes later it is asked again, stays unanswered, and the connection is still kept.
+    for (let elapsed = 0; elapsed < FAILED_RETRY_MS + 2 * ACK_TIMEOUT_MS; elapsed += 5_000) {
+      await vi.advanceTimersByTimeAsync(5_000);
+      s2.message('{"ret_msg":"pong"}');
+    }
+    expect(s2.sentJson().filter((m) => m.op === 'subscribe')).toHaveLength(sent.length + 1);
+    expect(sockets.sockets).toHaveLength(2);
+    expect(recorder.snapshot()).toMatchObject({ failed: [syms[0]], coveredUntil: Date.now() });
+    await recorder.stop('SIGTERM');
+
+    const refused = readGaps().filter((g) => g.reason === 'subscribe-failed');
+    expect(refused.length).toBeGreaterThanOrEqual(3);
+    expect(refused.every((g) => g.symbols?.join() === syms[0])).toBe(true);
+    // The rows join up: from the loss that began on the first connection to the stop.
+    expect(refused[0].to).toBe(gaveUpAt);
+    for (let i = 1; i < refused.length; i++) expect(refused[i].from).toBe(refused[i - 1].to);
+  });
+
+  it('40. records a stepped wall clock as a gap over everything it may have hidden', async () => {
+    let skew = 0;
+    const { recorder, sockets, logs } = makeRecorder({ fetchFn: okFetch(symbolsList(2)), monotonic: () => Date.now() - skew });
+    await recorder.start();
+    sockets.last().open();
+    ackAllSent(sockets.last());
+    await vi.advanceTimersByTimeAsync(10_000);
+    sockets.last().message('{"ret_msg":"pong"}');
+    expect(logs.some((l) => l.event === 'clock-step')).toBe(false);
+
+    const before = Date.now();
+    vi.setSystemTime(before - 300_000);
+    skew -= 300_000;
+    await vi.advanceTimersByTimeAsync(TICK_MS);
+    const after = Date.now();
+    await vi.advanceTimersByTimeAsync(TICK_MS);
+    await recorder.stop('SIGTERM');
+
+    expect(readGaps().filter((g) => g.reason === 'clock-step')).toEqual([
+      { t: after, reason: 'clock-step', conn: null, symbols: null, from: after - STALE_AFTER_MS, to: before },
+    ]);
+  });
+
+  it('41. keeps a symbol that one refresh drops and the next returns, and starts early when the list shrank', async () => {
+    const initial = symbolsList(3);
+    let calls = 0;
+    const fetchFn: FetchFn = async () => {
+      calls++;
+      return { status: 200, text: async () => instrumentsBody(calls === 2 ? initial.slice(0, 2) : initial) };
+    };
+    const { recorder, sockets } = makeRecorder({ fetchFn, refreshEveryMs: 30_000 });
+    await recorder.start();
+    sockets.last().open();
+    ackAllSent(sockets.last());
+    for (let i = 0; i < 4; i++) {
+      await vi.advanceTimersByTimeAsync(20_000);
+      sockets.last().message('{"ret_msg":"pong"}');
+    }
+    expect(calls).toBe(3);
+    await recorder.stop('SIGTERM');
+    expect(sockets.last().sentJson().filter((m) => m.op === 'unsubscribe')).toEqual([]);
+    expect(readGaps()).toEqual([]);
+    expect(readUniverse().filter((u) => u.event === 'universe')).toHaveLength(1);
+
+    // A start whose first list lacks a symbol of the previous run asks again after five minutes, not an hour.
+    let startCalls = 0;
+    const second = makeRecorder({
+      fetchFn: async () => {
+        startCalls++;
+        return { status: 200, text: async () => instrumentsBody(initial.slice(0, 2)) };
+      },
+    });
+    await second.recorder.start();
+    second.sockets.last().open();
+    ackAllSent(second.sockets.last());
+    for (let elapsed = 0; elapsed < REFRESH_RETRY_MS; elapsed += 20_000) {
+      await vi.advanceTimersByTimeAsync(20_000);
+      second.sockets.last().message('{"ret_msg":"pong"}');
+    }
+    expect(startCalls).toBe(2);
+    await second.recorder.stop('SIGTERM');
   });
 
   it('16. parseArgs parses valid flags and throws on every invalid case', () => {

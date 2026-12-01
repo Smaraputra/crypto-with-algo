@@ -46,8 +46,19 @@
  *   5. No `.tmp` file of the data stream exists for the hour of X. An hour still
  *      being written is not published yet, and after a crash the next start
  *      reports it as `crashed-file`.
- * If a gap or universe line cannot be written, `coveredUntil` stays at the start
- * of that span until the process is restarted.
+ * If a gap line cannot be written, `coveredUntil` stays at the start of that span
+ * while the line is tried again every minute. A universe line is not tried again,
+ * because that file is read in order: its span is held until the process restarts.
+ *
+ * What changes a subscription:
+ * - A subscribe request unanswered for 10 s closes its connection, and its symbols
+ *   are then asked one by one. One that stays unanswered while others on the
+ *   connection are acknowledged is recorded as `subscribe-failed` and asked again
+ *   every five minutes, so one bad symbol cannot keep a connection in a loop.
+ * - A symbol leaves the list only when two refreshes in a row lack it (the second
+ *   follows within five minutes), so one short answer unsubscribes nothing.
+ * - A wall clock that steps by more than a second writes a `clock-step` gap over
+ *   the step and the 50 s before it.
  *
  * KNOWN LIMIT:
  * If Bybit stopped pushing a topic while still answering pings, nothing here
@@ -81,6 +92,8 @@ export const HEARTBEAT_EVERY_MS = 60_000;
 /** A new listing is recorded only from the refresh that first returns it. */
 export const DEFAULT_REFRESH_HOURS = 1;
 export const REFRESH_RETRY_MS = 5 * 60_000;
+/** A wall clock that moved this much more or less than the monotonic one since the last tick has stepped. */
+export const CLOCK_STEP_MS = 1_000;
 export const START_RETRY_MS = 30_000;
 export const DEFAULT_MIN_FREE_GB = 60;
 /** A refused symbol is asked for again after this long, because what it misses cannot be rebuilt. */
@@ -95,6 +108,8 @@ export type RecorderGapReason =
   | 'subscribe-failed'
   /** Symbols that left the list: whatever they pushed after the connection's last frame is not held. */
   | 'symbol-removed'
+  /** The host clock stepped: stamps and silence timers around the step cannot be trusted. */
+  | 'clock-step'
   | SinkGapReason;
 
 /** One line of gaps.jsonl. A span of ms in which data of `symbols` (null: every symbol) may be missing. */
@@ -144,6 +159,8 @@ export interface RecorderDeps {
   fetchFn: FetchFn;
   log: SinkLogFn;
   now?: () => number;
+  /** Milliseconds that never step, to notice that the wall clock did. Defaults to `now`, which sees no step. */
+  monotonic?: () => number;
   random?: () => number;
   refreshEveryMs?: number;
   minFreeBytes?: number;
@@ -167,6 +184,8 @@ interface ShardState {
   failed: Map<string, number>;
   openGap: { reason: RecorderGapReason; from: number } | null;
   pendingLostReason: RecorderGapReason | null;
+  /** Symbols of a request that went unanswered. Each is asked alone until one is acknowledged. */
+  suspects: Set<string>;
 }
 
 type Timer = ReturnType<typeof setTimeout>;
@@ -224,6 +243,7 @@ function nearestRankPercentile(sorted: readonly number[], percentile: number): n
 
 export class BybitLiquidationRecorder {
   private readonly now: () => number;
+  private readonly monotonic: () => number;
   private readonly refreshEveryMs: number;
   private readonly rev: string | null;
   private readonly sink: HourlyGzipSink;
@@ -239,8 +259,15 @@ export class BybitLiquidationRecorder {
   private resumeLoaded = false;
   /** The previous process's list, kept in the heartbeat until this process has a list of its own. */
   private carriedSymbols: string[] = [];
-  /** The start of the earliest span whose gap or universe line could not be written. Never vouch past it. */
-  private unrecordedFrom: number | null = null;
+  /** The start of the earliest span whose universe line could not be written. Held until a restart. */
+  private universeLostFrom: number | null = null;
+  /** Gap lines that could not be written. They are tried again every minute. */
+  private lostGaps: object[] = [];
+  /** Gap lines being tried again, still unaccounted for until their write is over. */
+  private retryingGaps: object[] = [];
+  /** Symbols the last list dropped, kept until the next list drops them too. */
+  private pendingRemovals = new Set<string>();
+  private lastTick: { wall: number; mono: number } | null = null;
   private recovery: Promise<string[]> | null = null;
 
   private reqSeq = 0;
@@ -263,6 +290,7 @@ export class BybitLiquidationRecorder {
 
   constructor(private readonly deps: RecorderDeps) {
     this.now = deps.now ?? (() => Date.now());
+    this.monotonic = deps.monotonic ?? this.now;
     this.refreshEveryMs = deps.refreshEveryMs ?? DEFAULT_REFRESH_HOURS * 3_600_000;
     this.rev = deps.rev ?? null;
     this.startedAt = this.now();
@@ -362,7 +390,9 @@ export class BybitLiquidationRecorder {
         if (verdict.accepted) {
           this.universeAt = this.now();
           this.applyUniverse(result.symbols, result.rejected, true);
-          this.scheduleRefresh(this.refreshEveryMs);
+          const listed = new Set(result.symbols);
+          const shrank = prevSymbols.some((s) => !listed.has(s));
+          this.scheduleRefresh(shrank ? this.confirmDelayMs() : this.refreshEveryMs);
           return;
         }
         this.deps.log('universe-rejected', { reason: verdict.reason });
@@ -446,6 +476,7 @@ export class BybitLiquidationRecorder {
     await this.recovery?.catch((err) => this.deps.log('recover-error', { error: errorMessage(err) }));
     // The files are published first: a failure there limits what the last heartbeat may vouch for.
     await this.sink.closeAll();
+    this.retryLostGaps();
     if (this.resumeLoaded) this.queueHeartbeat(this.buildHeartbeat(true, this.finalCoveredUntil));
     await this.sink.drain();
     this.deps.log('stopped', { accepted: this.sink.accepted, rowsRefused: this.sink.refused });
@@ -497,8 +528,14 @@ export class BybitLiquidationRecorder {
       }
 
       this.universeAt = this.now();
-      this.applyUniverse(result.symbols, result.rejected, false);
-      this.scheduleRefresh(this.refreshEveryMs);
+      // One short answer must not unsubscribe anything: a symbol leaves when two lists in a row lack it.
+      const listed = new Set(result.symbols);
+      const held = this.symbols.filter((s) => !listed.has(s) && !this.pendingRemovals.has(s));
+      this.pendingRemovals = new Set(held);
+      if (held.length > 0) this.deps.log('universe-removal-held', { symbols: held });
+      const next = held.length > 0 ? [...result.symbols, ...held].sort() : result.symbols;
+      this.applyUniverse(next, result.rejected, false);
+      this.scheduleRefresh(held.length > 0 ? this.confirmDelayMs() : this.refreshEveryMs);
     } catch (err) {
       this.deps.log('universe-failed', { error: errorMessage(err) });
       if (!this.stopping) {
@@ -507,6 +544,10 @@ export class BybitLiquidationRecorder {
     } finally {
       this.refreshInFlight = false;
     }
+  }
+
+  private confirmDelayMs(): number {
+    return Math.min(REFRESH_RETRY_MS, this.refreshEveryMs);
   }
 
   // --- Sharding and Universe Application -----------------------------------
@@ -543,6 +584,7 @@ export class BybitLiquidationRecorder {
           failed: new Map(),
           openGap: null,
           pendingLostReason: null,
+          suspects: new Set(),
         };
         this.shards.push(shard);
         if (newSyms.length > 0) {
@@ -595,6 +637,7 @@ export class BybitLiquidationRecorder {
       for (const sym of removedOnShard) {
         shard.subscribed.delete(sym);
         shard.failed.delete(sym);
+        shard.suspects.delete(sym);
       }
 
       if (shard.conn && shard.conn.connected) {
@@ -703,6 +746,7 @@ export class BybitLiquidationRecorder {
       if (activeSymbols.length > 0) {
         for (const sym of activeSymbols) {
           shard.subscribed.add(sym);
+          shard.suspects.delete(sym);
           const failedSince = shard.failed.get(sym);
           if (failedSince !== undefined) {
             this.writeGap({
@@ -735,21 +779,18 @@ export class BybitLiquidationRecorder {
           this.sendSubscribe(shard, [sym], recv);
         }
       } else if (activeSymbols.length === 1) {
-        const sym = activeSymbols[0];
-        const from = shard.failed.get(sym) ?? shard.openGap?.from ?? recv;
-        shard.failed.set(sym, recv);
-        this.writeGap({
-          t: recv,
-          reason: 'subscribe-failed',
-          conn: shard.index,
-          symbols: [sym],
-          from,
-          to: recv,
-        });
+        this.markFailed(shard, activeSymbols[0], recv, recv);
       }
     }
 
     this.maybeCompleteShard(shard, recv);
+  }
+
+  /** Records a symbol as not subscribed from its last record (or `since`) to `at`. */
+  private markFailed(shard: ShardState, sym: string, since: number, at: number): void {
+    const from = shard.failed.get(sym) ?? shard.openGap?.from ?? since;
+    shard.failed.set(sym, at);
+    this.writeGap({ t: at, reason: 'subscribe-failed', conn: shard.index, symbols: [sym], from, to: at });
   }
 
   private handleLost(shard: ShardState, info: LostInfo): void {
@@ -767,9 +808,10 @@ export class BybitLiquidationRecorder {
   // --- Subscribe / Unsubscribe Helpers -------------------------------------
 
   private sendSubscribeBatches(shard: ShardState, symbols: readonly string[], now: number): void {
-    for (const batch of chunkArray(symbols, SUBSCRIBE_BATCH)) {
+    for (const batch of chunkArray(symbols.filter((s) => !shard.suspects.has(s)), SUBSCRIBE_BATCH)) {
       this.sendSubscribe(shard, batch, now);
     }
+    for (const sym of symbols) if (shard.suspects.has(sym)) this.sendSubscribe(shard, [sym], now);
   }
 
   private sendSubscribe(shard: ShardState, symbols: readonly string[], now: number): void {
@@ -851,35 +893,67 @@ export class BybitLiquidationRecorder {
   private tick(): void {
     if (this.stopping) return;
     const now = this.now();
+    this.noteClockStep(now);
 
     this.lastCoveredUntil = this.computeCoveredUntil();
     this.sink.tick(now);
 
     for (const shard of this.shards) {
       if (shard.symbols.length === 0 || !shard.conn || !shard.conn.connected) continue;
-      let timedOut: PendingSubscribe | null = null;
-      for (const req of shard.pending.values()) {
-        if (now - req.sentAt >= ACK_TIMEOUT_MS) {
-          timedOut = req;
-          break;
+      let reconnect: PendingSubscribe | null = null;
+      let gaveUp = false;
+      for (const req of [...shard.pending.values()]) {
+        if (now - req.sentAt < ACK_TIMEOUT_MS) continue;
+        const [first] = req.symbols;
+        // Asked alone for the second time while the connection answers for others: the symbol is the fault.
+        if (req.symbols.length === 1 && shard.suspects.has(first) && shard.subscribed.size > 0) {
+          shard.pending.delete(req.reqId);
+          this.deps.log('subscribe-unanswered', { conn: shard.index, symbol: first });
+          this.markFailed(shard, first, req.sentAt, now);
+          gaveUp = true;
+          continue;
         }
+        for (const sym of req.symbols) shard.suspects.add(sym);
+        reconnect ??= req;
       }
-      if (!timedOut) {
-        for (const [sym, failedSince] of shard.failed) {
-          if (now - failedSince >= FAILED_RETRY_MS && !this.hasPendingSymbol(shard, sym)) this.sendSubscribe(shard, [sym], now);
-        }
-      }
-      if (timedOut) {
+      if (reconnect) {
         this.deps.log('subscribe-timeout', {
           conn: shard.index,
-          reqId: timedOut.reqId,
-          symbols: timedOut.symbols,
+          reqId: reconnect.reqId,
+          symbols: reconnect.symbols,
         });
         shard.pendingLostReason = 'subscribe-timeout';
         shard.conn.forceReconnect('stale');
         shard.pendingLostReason = null;
+        continue;
       }
+      for (const [sym, failedSince] of shard.failed) {
+        if (now - failedSince >= FAILED_RETRY_MS && !this.hasPendingSymbol(shard, sym)) this.sendSubscribe(shard, [sym], now);
+      }
+      if (gaveUp) this.maybeCompleteShard(shard, now);
     }
+  }
+
+  /**
+   * A stepped wall clock stamps frames in the wrong place and delays the silence timers, so the span
+   * between the two readings, and a silence limit before it, is recorded as lost.
+   */
+  private noteClockStep(now: number): void {
+    const mono = this.monotonic();
+    const last = this.lastTick;
+    this.lastTick = { wall: now, mono };
+    if (last === null) return;
+    const step = now - last.wall - (mono - last.mono);
+    if (Math.abs(step) <= CLOCK_STEP_MS) return;
+    this.deps.log('clock-step', { stepMs: Math.round(step) });
+    this.writeGap({
+      t: now,
+      reason: 'clock-step',
+      conn: null,
+      symbols: null,
+      from: Math.min(last.wall, now) - STALE_AFTER_MS,
+      to: Math.max(last.wall, now),
+    });
   }
 
   private computeCoveredUntil(): number | null {
@@ -982,6 +1056,8 @@ export class BybitLiquidationRecorder {
   }
 
   private emitHeartbeat(): void {
+    // Queued before the heartbeat, so one that fails again limits it.
+    this.retryLostGaps();
     const beat = this.buildHeartbeat(false, this.computeCoveredUntil());
     this.queueHeartbeat(beat);
     const { symbols, ...rest } = beat;
@@ -991,11 +1067,39 @@ export class BybitLiquidationRecorder {
     this.lagsLastMinute = [];
   }
 
-  private handleLineError(fileName: string, row: object): void {
+  /** The start of the earliest span that no line on disk accounts for. Never vouch past it. */
+  private get unrecordedFrom(): number | null {
+    const starts = [...this.lostGaps, ...this.retryingGaps].map((row) => this.lineStart(row));
+    if (this.universeLostFrom !== null) starts.push(this.universeLostFrom);
+    return starts.length > 0 ? Math.min(...starts) : null;
+  }
+
+  private lineStart(row: object): number {
     const { from, t } = row as { from?: unknown; t?: unknown };
-    const at = typeof from === 'number' ? from : typeof t === 'number' ? t : this.now();
-    this.unrecordedFrom = this.unrecordedFrom === null ? at : Math.min(this.unrecordedFrom, at);
+    return typeof from === 'number' ? from : typeof t === 'number' ? t : this.now();
+  }
+
+  private handleLineError(fileName: string, row: object): void {
+    // A gap line means the same wherever it lands. universe.jsonl is read in order, so a late line
+    // there could claim a subscription that was already over.
+    if (fileName === 'gaps.jsonl') {
+      this.lostGaps.push(row);
+    } else {
+      const at = this.lineStart(row);
+      this.universeLostFrom = this.universeLostFrom === null ? at : Math.min(this.universeLostFrom, at);
+    }
     this.deps.log('line-lost', { file: fileName, unrecordedFrom: this.unrecordedFrom });
+  }
+
+  private retryLostGaps(): void {
+    const rows = this.lostGaps.splice(0);
+    if (rows.length === 0) return;
+    this.retryingGaps.push(...rows);
+    for (const row of rows) this.sink.appendLine('gaps.jsonl', row);
+    // Registered before any later file task, so a heartbeat queued next already sees the outcome.
+    void this.sink.drain().then(() => {
+      this.retryingGaps = this.retryingGaps.filter((row) => !rows.includes(row));
+    });
   }
 
   private handleSinkGap(gap: SinkGap): void {
@@ -1101,6 +1205,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     fetchFn: (url, init) => fetch(url, init),
     log,
     now,
+    monotonic: () => performance.now(),
     refreshEveryMs: args.refreshHours * 3_600_000,
     minFreeBytes: args.minFreeGb * 1024 ** 3,
     rev,

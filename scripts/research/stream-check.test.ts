@@ -691,6 +691,19 @@ describe('buildReport refuses to vouch for what it cannot see', () => {
     expect(report()).toMatchObject({ ok: false, neverSubscribed: ['BTCUSDT'] });
   });
 
+  it('does not report the symbols of a run that restarted moments before the window end', () => {
+    const restart = H11 - 1_250;
+    appendJsonl('universe.jsonl', [
+      ...run,
+      { t: restart, event: 'start', carriedFrom: restart },
+      // The new run read its list only after the window had ended.
+      { t: H11 + 1_750, event: 'universe', symbols: ['BTCUSDT'], added: ['BTCUSDT'], removed: [], rejected: [] },
+    ] satisfies UniverseLine[]);
+    wholeHour();
+    writeBeat(H11);
+    expect(report()).toMatchObject({ ok: true, neverSubscribed: [], unexplained: [] });
+  });
+
   it('does not expect a connection of an earlier run after a restart', () => {
     const restart = H10 + 30 * 60_000;
     appendJsonl('universe.jsonl', [
@@ -701,6 +714,23 @@ describe('buildReport refuses to vouch for what it cannot see', () => {
       { t: restart, event: 'subscribed', conn: 0, symbols: ['BTCUSDT'] },
     ] satisfies UniverseLine[]);
     writeDataFile(H10, [...regularFrames(H10, H11, 0), ...regularFrames(H10, restart, 1)]);
+    expect(report()).toMatchObject({ ok: true, unexplained: [] });
+  });
+
+  it('forgets the symbols a connection carried before a restart', () => {
+    const restart = H10 + 10 * 60_000;
+    const removed = H10 + 30 * 60_000;
+    appendJsonl('universe.jsonl', [
+      ...run,
+      { t: H10, event: 'subscribed', conn: 1, symbols: ['XRPUSDT'] },
+      { t: restart, event: 'start', carriedFrom: restart },
+      { t: restart, event: 'universe', symbols: ['BTCUSDT', 'SOLUSDT'], added: ['BTCUSDT', 'SOLUSDT'], removed: [], rejected: [] },
+      { t: restart, event: 'subscribed', conn: 0, symbols: ['BTCUSDT'] },
+      { t: restart, event: 'subscribed', conn: 1, symbols: ['SOLUSDT'] },
+      // The only symbol the second connection carries in this run leaves the list.
+      { t: removed, event: 'universe', symbols: ['BTCUSDT'], added: [], removed: ['SOLUSDT'], rejected: [] },
+    ] satisfies UniverseLine[]);
+    writeDataFile(H10, [...regularFrames(H10, H11, 0), ...regularFrames(H10, removed, 1)]);
     expect(report()).toMatchObject({ ok: true, unexplained: [] });
   });
 

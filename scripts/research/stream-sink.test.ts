@@ -819,6 +819,35 @@ describe('HourlyGzipSink crashed leftovers', () => {
     expect(names().filter((n) => n.includes('crashed'))).toHaveLength(1);
     expect(logs).toContain('recover-unlinked-published');
   });
+
+  it('a tmp file with a second link that is no published file, as a backup makes, is reported as crashed', async () => {
+    // Another hour is published beside it, so the folder holds a file that is not its twin.
+    const good = sink();
+    good.write('lighter-1s', H12 + 1_000, { n: 1 });
+    await good.closeAll();
+    leftover('binance-1s-12.jsonl.gz.1700.3.tmp', 'never published');
+    const tmp = path.join(dir, '2026-11-11', 'binance-1s-12.jsonl.gz.1700.3.tmp');
+    fs.linkSync(tmp, path.join(dir, 'backup-copy'));
+    gaps.length = 0;
+
+    const recovered = await sink().recoverStale();
+    expect(recovered).toHaveLength(1);
+    expect(fs.existsSync(tmp)).toBe(false);
+    expect(gaps).toEqual([expect.objectContaining({ reason: 'crashed-file', stream: 'binance-1s' })]);
+    expect(logs).not.toContain('recover-unlinked-published');
+  });
+
+  it('counts the row refused because its file could not be opened as part of the loss', async () => {
+    const s = sink({ retryAfterFailureMs: 60_000 }, dir, {
+      openFile: () => {
+        throw new Error('EACCES: permission denied');
+      },
+    });
+    expect(s.write('lighter-1s', H12 + 4_999, { n: 1 })).toBe(false);
+    expect(s.unsettledSince()).toBe(H12 + 4_999);
+    await s.closeAll();
+    expect(Math.min(...gaps.map((g) => g.from))).toBe(H12 + 4_999);
+  });
 });
 
 describe('HourlyGzipSink hours that have closed', () => {

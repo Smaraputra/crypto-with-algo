@@ -677,8 +677,12 @@ export function buildReport(dir: string, from: number, to: number, maxSilenceMs:
       // A new process: nothing of an earlier run is subscribed or expected any more.
       for (const conn of [...expectedSince.keys()]) stopExpecting(conn, u.t);
       members.clear();
-      latestSubscribedBySymbol.clear();
-      listedSince.clear();
+      // A run that started moments before the end has had no time to subscribe: its symbols are
+      // still judged on what the run before it recorded.
+      if (u.t <= to - maxSilenceMs) {
+        latestSubscribedBySymbol.clear();
+        listedSince.clear();
+      }
     } else if (u.event === 'universe') {
       lastUniverseSymbols = strings(u.symbols);
       for (const sym of lastUniverseSymbols) if (!listedSince.has(sym)) listedSince.set(sym, u.t);
