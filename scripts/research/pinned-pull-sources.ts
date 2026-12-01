@@ -71,6 +71,16 @@ function parseJsonStrict(body: string, label: string): unknown {
   }
 }
 
+/** Formats UTC ms as a full ISO time. */
+function isoTime(ms: number): string {
+  return new Date(ms).toISOString();
+}
+
+/** The receipt time of a stored response as a full ISO time, for the fetched_at column. */
+function fetchedAt(resp: StoredResponse): string {
+  return isoTime(resp.receivedAt);
+}
+
 /** Parses YYYY-MM-DD as UTC midnight ms, rejecting invalid calendar dates like 2026-02-30. */
 export function parseUtcDate(str: string): number | null {
   const match = /^(\d{4})-(\d{2})-(\d{2})$/.exec(str);
@@ -148,6 +158,8 @@ export function formatCsvRow(fields: readonly string[]): string {
 interface KeyedRow {
   key: number;
   row: string[];
+  /** The part of the row a duplicate must match. Left out, the whole row is compared. A receipt time is not part of it. */
+  identity?: string[];
 }
 
 function rowsEqual(a: readonly string[], b: readonly string[]): boolean {
@@ -165,19 +177,20 @@ function sortAndDedupeByKey(
 ): { rows: string[][]; keys: number[]; problems: string[] } {
   items.sort((a, b) => a.key - b.key);
   const rows: string[][] = [];
+  const identities: string[][] = [];
   const keys: number[] = [];
   const problems: string[] = [];
 
   for (const item of items) {
     if (keys.length > 0 && keys[keys.length - 1] === item.key) {
-      const prevRow = rows[rows.length - 1];
-      if (!rowsEqual(prevRow, item.row)) {
+      if (!rowsEqual(identities[identities.length - 1], item.identity ?? item.row)) {
         problems.push(`conflicting duplicate rows for key ${keyLabel(item.key)}`);
       }
       continue;
     }
     keys.push(item.key);
     rows.push(item.row);
+    identities.push(item.identity ?? item.row);
   }
 
   return { rows, keys, problems };
@@ -188,7 +201,7 @@ function sortAndDedupeByKey(
 // ---------------------------------------------------------------------------
 
 const DVOL_SERIES = ['BTC', 'ETH'] as const;
-const DVOL_COLUMNS = ['ts', 'iso', 'open', 'high', 'low', 'close'];
+const DVOL_COLUMNS = ['ts', 'iso', 'open', 'high', 'low', 'close', 'known_at', 'fetched_at'];
 
 function parseDvolPayload(body: string): { data: [number, number, number, number, number][]; continuation: number | null } {
   const parsed = parseJsonStrict(body, 'dvol');
@@ -293,10 +306,9 @@ const dvolSource: PullSource = {
       }
       for (const [ts, open, high, low, close] of payload.data) {
         if (ts < windowStart || ts >= windowEnd) continue;
-        items.push({
-          key: ts,
-          row: [String(ts), new Date(ts).toISOString(), String(open), String(high), String(low), String(close)],
-        });
+        // The hourly bar is final at the end of its hour.
+        const row = [String(ts), isoTime(ts), String(open), String(high), String(low), String(close), isoTime(ts + HOUR_MS)];
+        items.push({ key: ts, row: [...row, fetchedAt(resp)], identity: row });
       }
     }
 
@@ -315,7 +327,7 @@ const dvolSource: PullSource = {
 // ---------------------------------------------------------------------------
 
 const CANDLES_SERIES = ['coinbase-BTC-USD', 'coinbase-ETH-USD', 'upbit-KRW-BTC', 'upbit-KRW-ETH'] as const;
-const CANDLES_COLUMNS = ['ts', 'iso', 'open', 'high', 'low', 'close', 'volume', 'quote_volume'];
+const CANDLES_COLUMNS = ['ts', 'iso', 'open', 'high', 'low', 'close', 'volume', 'quote_volume', 'known_at', 'fetched_at'];
 
 const CANDLE_SERIES_META: Record<string, { exchange: 'coinbase' | 'upbit'; symbol: string }> = {
   'coinbase-BTC-USD': { exchange: 'coinbase', symbol: 'BTC-USD' },
@@ -503,37 +515,36 @@ const candlesSource: PullSource = {
           for (const [timeSec, low, high, open, close, volume] of parsed) {
             const ts = timeSec * 1000;
             if (ts < windowStart || ts >= windowEnd) continue;
-            items.push({
-              key: ts,
-              row: [
-                String(ts),
-                new Date(ts).toISOString(),
-                String(open),
-                String(high),
-                String(low),
-                String(close),
-                String(volume),
-                '',
-              ],
-            });
+            // The one-minute candle is final at the end of its minute.
+            const row = [
+              String(ts),
+              isoTime(ts),
+              String(open),
+              String(high),
+              String(low),
+              String(close),
+              String(volume),
+              '',
+              isoTime(ts + MINUTE_MS),
+            ];
+            items.push({ key: ts, row: [...row, fetchedAt(resp)], identity: row });
           }
         } else {
           const parsed = parseUpbitBody(resp.body, meta.symbol);
           for (const c of parsed) {
             if (c.ts < windowStart || c.ts >= windowEnd) continue;
-            items.push({
-              key: c.ts,
-              row: [
-                String(c.ts),
-                new Date(c.ts).toISOString(),
-                String(c.open),
-                String(c.high),
-                String(c.low),
-                String(c.close),
-                String(c.volume),
-                String(c.quoteVolume),
-              ],
-            });
+            const row = [
+              String(c.ts),
+              isoTime(c.ts),
+              String(c.open),
+              String(c.high),
+              String(c.low),
+              String(c.close),
+              String(c.volume),
+              String(c.quoteVolume),
+              isoTime(c.ts + MINUTE_MS),
+            ];
+            items.push({ key: c.ts, row: [...row, fetchedAt(resp)], identity: row });
           }
         }
       } catch (err) {
@@ -621,15 +632,37 @@ const ONE_OFF_CLOSURES = ['2018-12-05'];
 const FIRST_LIVE_LOADED_REPORT = '2022-09-13';
 
 /**
+ * A computed release time is an estimate that has been early by weeks, so published_at carries it plus
+ * this many days. The estimate itself sits in scheduled_release_at.
+ */
+const COMPUTED_SCHEDULE_LAG_DAYS = 7;
+
+/**
+ * A portal update this close to the load is the load's own bookkeeping, not a revision of the values.
+ * Anything later dates the stored values by the update.
+ */
+const REVISION_TOLERANCE_MS = 10 * MINUTE_MS;
+
+/** A time of day with an explicit Z or offset. Without one the host's own zone would decide. */
+const ZONED_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2})$/;
+
+/** Milliseconds of a portal time, NaN when it is absent or states no zone. */
+function parseZonedTime(raw: string | undefined): number {
+  if (raw === undefined || !ZONED_TIME.test(raw)) return Number.NaN;
+  return Date.parse(raw);
+}
+
+export interface PublicationTime {
+  publishedAt: string | null;
+  source: 'portal-created-at' | 'computed-schedule-plus-7d' | 'unknown-shutdown' | 'unknown-no-load-time';
+  /** The computed schedule, present only for computed-schedule-plus-7d rows. */
+  scheduledReleaseAt?: string;
+}
+
+/**
  * Computes CFTC COT report publication time from report date and Socrata :created_at.
  */
-export function publicationTime(
-  reportDate: string,
-  createdAt: string | undefined
-): {
-  publishedAt: string | null;
-  source: 'portal-created-at' | 'computed-schedule' | 'unknown-shutdown' | 'unknown-no-load-time';
-} {
+export function publicationTime(reportDate: string, createdAt: string | undefined): PublicationTime {
   const reportMs = parseUtcDate(reportDate);
   if (reportMs === null) {
     throw new Error(`Invalid reportDate "${reportDate}"`);
@@ -642,7 +675,7 @@ export function publicationTime(
   if (reportDate >= FIRST_LIVE_LOADED_REPORT) {
     // From here on only the load time counts: the schedule has been late by weeks, so it never
     // stands in. A load before the scheduled release is not believed.
-    const createdMs = createdAt === undefined ? Number.NaN : Date.parse(createdAt);
+    const createdMs = parseZonedTime(createdAt);
     const diffMs = createdMs - reportMs;
     if (!Number.isFinite(diffMs) || diffMs < 2 * DAY_MS || diffMs > 80 * DAY_MS) {
       return { publishedAt: null, source: 'unknown-no-load-time' };
@@ -652,7 +685,12 @@ export function publicationTime(
     return { publishedAt, source: 'portal-created-at' };
   }
 
-  return { publishedAt: new Date(scheduledReleaseMs(reportMs)).toISOString(), source: 'computed-schedule' };
+  const scheduled = scheduledReleaseMs(reportMs);
+  return {
+    publishedAt: new Date(scheduled + COMPUTED_SCHEDULE_LAG_DAYS * DAY_MS).toISOString(),
+    source: 'computed-schedule-plus-7d',
+    scheduledReleaseAt: new Date(scheduled).toISOString(),
+  };
 }
 
 /** The scheduled release of a report: Friday 15:30 New York, the Monday after in a holiday week. */
@@ -686,19 +724,20 @@ function scheduledReleaseMs(reportMs: number): number {
 }
 
 /**
- * When the STORED values of a row could first be known. A row the portal changed more than a day
- * after loading it holds the changed values, so it is dated by that change if that is later.
+ * When the STORED values of a row could first be known. A row the portal changed more than 10 minutes
+ * after loading it holds the changed values, so it is dated by that change if that is later than its
+ * first publication. The first publication stays in its own column.
  */
 function valuesKnownAt(
-  first: ReturnType<typeof publicationTime>,
+  first: PublicationTime,
   createdAt: string | undefined,
   updatedAt: string | undefined
-): { publishedAt: string | null; source: string } {
-  const created = createdAt === undefined ? Number.NaN : Date.parse(createdAt);
-  const updated = updatedAt === undefined ? Number.NaN : Date.parse(updatedAt);
-  if (!(updated - created > DAY_MS)) return first;
+): { publishedAt: string | null; source: string; scheduledReleaseAt?: string } {
+  const created = parseZonedTime(createdAt);
+  const updated = parseZonedTime(updatedAt);
+  if (!(updated - created > REVISION_TOLERANCE_MS)) return first;
   if (first.publishedAt !== null && Date.parse(first.publishedAt) >= updated) return first;
-  return { publishedAt: updatedAt as string, source: 'portal-revised' };
+  return { publishedAt: updatedAt as string, source: 'portal-revised', scheduledReleaseAt: first.scheduledReleaseAt };
 }
 
 const CFTC_SERIES_START: Record<string, string> = { 'cme-bitcoin': '2018-04-10', 'cme-ether': '2021-04-06' };
@@ -854,6 +893,7 @@ const cftcSource: PullSource = {
       'published_at',
       'published_source',
       'first_published_at',
+      'scheduled_release_at',
       'portal_created_at',
       'portal_updated_at',
       ...extraKeys,
@@ -873,6 +913,7 @@ const cftcSource: PullSource = {
         pub.publishedAt ?? '',
         pub.source,
         first.publishedAt ?? '',
+        pub.scheduledReleaseAt ?? '',
         portalCreatedAt,
         portalUpdatedAt,
         ...extraKeys.map((k) => {
@@ -911,7 +952,10 @@ const WIKI_CANONICAL: Record<string, string> = {
 };
 
 const WIKI_SERIES = Object.keys(WIKI_CANONICAL);
-const WIKI_COLUMNS = ['title', 'canonical', 'date', 'ts', 'views'];
+const WIKI_COLUMNS = ['title', 'canonical', 'date', 'ts', 'views', 'known_at', 'fetched_at'];
+
+/** A day's count is known after the day ends plus Wikimedia's processing time, stated here as 6 hours. */
+const WIKI_KNOWN_LAG_MS = 6 * HOUR_MS;
 
 function parseWikiRedirects(body: string, canonical: string): string[] {
   const parsed = parseJsonStrict(body, 'wiki query');
@@ -1112,10 +1156,15 @@ const wikiSource: PullSource = {
       const keyed: KeyedRow[] = [];
       for (const item of items) {
         if (item.dayMs < span.fromMs || item.dayMs >= span.toMsExclusive) continue;
-        keyed.push({
-          key: item.dayMs,
-          row: [title, isCanonical, item.date, String(item.dayMs), String(item.views)],
-        });
+        const row = [
+          title,
+          isCanonical,
+          item.date,
+          String(item.dayMs),
+          String(item.views),
+          isoTime(item.dayMs + DAY_MS + WIKI_KNOWN_LAG_MS),
+        ];
+        keyed.push({ key: item.dayMs, row: [...row, fetchedAt(resp)], identity: row });
       }
 
       if (i === 0) problems.push(...canonicalCoverage(keyed.map((k) => k.key), span));

@@ -25,11 +25,11 @@ function cftcUrl(code: string, from: string, to: string): string {
   return `https://publicreporting.cftc.gov/resource/gpe5-46if.json?${params.toString()}`;
 }
 
-function makeStored(url: string, body: unknown, status = 200): StoredResponse {
+function makeStored(url: string, body: unknown, status = 200, receivedAt = 1010): StoredResponse {
   return {
     url,
     requestedAt: 1000,
-    receivedAt: 1010,
+    receivedAt,
     status,
     body: typeof body === 'string' ? body : JSON.stringify(body),
   };
@@ -75,17 +75,22 @@ describe('dvol source', () => {
           },
         });
       }
-      return makeStored(url, {
-        result: {
-          data: [
-            [outBefore, 10, 10, 10, 10],
-            [t0, 45, 46, 44, 45.5],
-            [t1, 45.5, 47, 45, 46],
-            [t2, 50, 52, 49, 51], // identical duplicate across pages
-          ],
-          continuation: null,
+      return makeStored(
+        url,
+        {
+          result: {
+            data: [
+              [outBefore, 10, 10, 10, 10],
+              [t0, 45, 46, 44, 45.5],
+              [t1, 45.5, 47, 45, 46],
+              [t2, 50, 52, 49, 51], // identical duplicate across pages, received at another time
+            ],
+            continuation: null,
+          },
         },
-      });
+        200,
+        2000
+      );
     };
 
     const resps = await SOURCES.dvol.fetchUnit('BTC', '2026-01', span, get);
@@ -99,16 +104,17 @@ describe('dvol source', () => {
 
     const parsed = SOURCES.dvol.rows('BTC', '2026-01', span, resps);
     expect(parsed.problems).toEqual([]);
-    expect(parsed.columns).toEqual(['ts', 'iso', 'open', 'high', 'low', 'close']);
+    expect(parsed.columns).toEqual(['ts', 'iso', 'open', 'high', 'low', 'close', 'known_at', 'fetched_at']);
     expect(parsed.keys).toEqual([t0, t1, t2]);
 
     const csv = [formatCsvRow(parsed.columns), ...parsed.rows.map(formatCsvRow)].join('');
     expect(csv).toBe(
       [
-        'ts,iso,open,high,low,close',
-        `${t0},2026-01-15T00:00:00.000Z,45,46,44,45.5`,
-        `${t1},2026-01-15T01:00:00.000Z,45.5,47,45,46`,
-        `${t2},2026-01-16T23:00:00.000Z,50,52,49,51`,
+        'ts,iso,open,high,low,close,known_at,fetched_at',
+        // known_at is the end of the hour, fetched_at the receipt of the response the row came from (the first one for a duplicate).
+        `${t0},2026-01-15T00:00:00.000Z,45,46,44,45.5,2026-01-15T01:00:00.000Z,1970-01-01T00:00:02.000Z`,
+        `${t1},2026-01-15T01:00:00.000Z,45.5,47,45,46,2026-01-15T02:00:00.000Z,1970-01-01T00:00:02.000Z`,
+        `${t2},2026-01-16T23:00:00.000Z,50,52,49,51,2026-01-17T00:00:00.000Z,1970-01-01T00:00:01.010Z`,
         '',
       ].join('\n')
     );
@@ -193,9 +199,31 @@ describe('candles source', () => {
 
     const parsed = SOURCES.candles.rows('coinbase-BTC-USD', '2026-01', span, resps);
     expect(parsed.problems).toEqual([]);
-    expect(parsed.columns).toEqual(['ts', 'iso', 'open', 'high', 'low', 'close', 'volume', 'quote_volume']);
+    expect(parsed.columns).toEqual([
+      'ts',
+      'iso',
+      'open',
+      'high',
+      'low',
+      'close',
+      'volume',
+      'quote_volume',
+      'known_at',
+      'fetched_at',
+    ]);
     expect(parsed.rows).toEqual([
-      [String(span.fromMs), '2026-01-01T00:00:00.000Z', '95', '110', '90', '105', '12.5', ''],
+      [
+        String(span.fromMs),
+        '2026-01-01T00:00:00.000Z',
+        '95',
+        '110',
+        '90',
+        '105',
+        '12.5',
+        '',
+        '2026-01-01T00:01:00.000Z',
+        '1970-01-01T00:00:01.010Z',
+      ],
     ]);
   });
 
@@ -269,6 +297,8 @@ describe('candles source', () => {
       '95.5',
       '0.5',
       '47.75',
+      '2026-06-30T00:01:00.000Z',
+      '1970-01-01T00:00:01.010Z',
     ]);
     expect(parsed.rows[2][7]).toBe('151.5');
   });
@@ -348,51 +378,61 @@ describe('cftc source and publicationTime', () => {
       source: 'portal-created-at',
     });
     expect(publicationTime('2022-08-30', '2022-09-13T10:00:00.000Z')).toEqual({
-      publishedAt: '2022-09-02T19:30:00.000Z',
-      source: 'computed-schedule',
+      publishedAt: '2022-09-09T19:30:00.000Z',
+      source: 'computed-schedule-plus-7d',
+      scheduledReleaseAt: '2022-09-02T19:30:00.000Z',
     });
     // The 2022-09-06 report was loaded with the bulk load a week later. The next one is the first live row.
     expect(publicationTime('2022-09-06', '2022-09-13T14:16:00.000Z')).toEqual({
-      publishedAt: '2022-09-09T19:30:00.000Z',
-      source: 'computed-schedule',
+      publishedAt: '2022-09-16T19:30:00.000Z',
+      source: 'computed-schedule-plus-7d',
+      scheduledReleaseAt: '2022-09-09T19:30:00.000Z',
     });
     expect(publicationTime('2022-09-13', '2022-09-16T19:30:04.084Z')).toEqual({
       publishedAt: '2022-09-16T19:30:04.084Z',
       source: 'portal-created-at',
     });
     expect(publicationTime('2020-06-30', undefined)).toEqual({
-      publishedAt: '2020-07-06T19:30:00.000Z',
-      source: 'computed-schedule',
+      publishedAt: '2020-07-13T19:30:00.000Z',
+      source: 'computed-schedule-plus-7d',
+      scheduledReleaseAt: '2020-07-06T19:30:00.000Z',
     });
     expect(publicationTime('2020-06-16', undefined)).toEqual({
-      publishedAt: '2020-06-19T19:30:00.000Z',
-      source: 'computed-schedule',
+      publishedAt: '2020-06-26T19:30:00.000Z',
+      source: 'computed-schedule-plus-7d',
+      scheduledReleaseAt: '2020-06-19T19:30:00.000Z',
     });
     expect(publicationTime('2019-11-05', undefined)).toEqual({
-      publishedAt: '2019-11-08T20:30:00.000Z',
-      source: 'computed-schedule',
+      publishedAt: '2019-11-15T20:30:00.000Z',
+      source: 'computed-schedule-plus-7d',
+      scheduledReleaseAt: '2019-11-08T20:30:00.000Z',
     });
     expect(publicationTime('2020-11-10', undefined)).toEqual({
-      publishedAt: '2020-11-16T20:30:00.000Z',
-      source: 'computed-schedule',
+      publishedAt: '2020-11-23T20:30:00.000Z',
+      source: 'computed-schedule-plus-7d',
+      scheduledReleaseAt: '2020-11-16T20:30:00.000Z',
     });
     expect(publicationTime('2021-12-28', undefined)).toEqual({
-      publishedAt: '2022-01-03T20:30:00.000Z',
-      source: 'computed-schedule',
+      publishedAt: '2022-01-10T20:30:00.000Z',
+      source: 'computed-schedule-plus-7d',
+      scheduledReleaseAt: '2022-01-03T20:30:00.000Z',
     });
     // Daylight time began on 2021-03-14.
     expect(publicationTime('2021-03-02', undefined)).toEqual({
-      publishedAt: '2021-03-05T20:30:00.000Z',
-      source: 'computed-schedule',
+      publishedAt: '2021-03-12T20:30:00.000Z',
+      source: 'computed-schedule-plus-7d',
+      scheduledReleaseAt: '2021-03-05T20:30:00.000Z',
     });
     expect(publicationTime('2021-03-16', undefined)).toEqual({
-      publishedAt: '2021-03-19T19:30:00.000Z',
-      source: 'computed-schedule',
+      publishedAt: '2021-03-26T19:30:00.000Z',
+      source: 'computed-schedule-plus-7d',
+      scheduledReleaseAt: '2021-03-19T19:30:00.000Z',
     });
     // The government closed on Wednesday 2018-12-05, so the release moved to Monday.
     expect(publicationTime('2018-12-04', undefined)).toEqual({
-      publishedAt: '2018-12-10T20:30:00.000Z',
-      source: 'computed-schedule',
+      publishedAt: '2018-12-17T20:30:00.000Z',
+      source: 'computed-schedule-plus-7d',
+      scheduledReleaseAt: '2018-12-10T20:30:00.000Z',
     });
     expect(publicationTime('2026-03-03', undefined)).toEqual({ publishedAt: null, source: 'unknown-no-load-time' });
     // A load before the scheduled release (Friday 2026-07-03 was a holiday) is not believed.
@@ -435,13 +475,93 @@ describe('cftc source and publicationTime', () => {
       ]),
     ]);
     expect(parsed.problems).toEqual([]);
-    expect(parsed.rows.map((r) => r.slice(0, 4))).toEqual([
-      ['2022-09-06', '2023-01-05T10:00:00.000Z', 'portal-revised', '2022-09-09T19:30:00.000Z'],
-      ['2022-09-13', '2022-09-16T19:30:00.000Z', 'portal-created-at', '2022-09-16T19:30:00.000Z'],
-      ['2022-09-20', '2022-09-23T19:30:00.000Z', 'portal-created-at', '2022-09-23T19:30:00.000Z'],
-      ['2022-09-27', '2022-09-30T19:30:00.000Z', 'portal-created-at', '2022-09-30T19:30:00.000Z'],
-      ['2022-10-04', '2022-10-14T20:51:02.000Z', 'portal-revised', '2022-10-07T19:30:04.000Z'],
+    expect(parsed.rows.map((r) => r.slice(0, 5))).toEqual([
+      // A computed time is never in published_at as if measured: the schedule plus 7 days stands there.
+      ['2022-09-06', '2023-01-05T10:00:00.000Z', 'portal-revised', '2022-09-16T19:30:00.000Z', '2022-09-09T19:30:00.000Z'],
+      ['2022-09-13', '2022-09-16T19:30:00.000Z', 'portal-created-at', '2022-09-16T19:30:00.000Z', ''],
+      ['2022-09-20', '2022-09-24T10:00:00.000Z', 'portal-revised', '2022-09-23T19:30:00.000Z', ''],
+      ['2022-09-27', '2022-09-30T19:30:00.000Z', 'portal-created-at', '2022-09-30T19:30:00.000Z', ''],
+      ['2022-10-04', '2022-10-14T20:51:02.000Z', 'portal-revised', '2022-10-07T19:30:04.000Z', ''],
     ]);
+  });
+
+  it('dates a row by its revision whenever it came more than 10 minutes after the load, not only after a day', () => {
+    const span = spanFrom('2023-01-03', '2023-01-03');
+    const published = (created: string, updated: string) => {
+      const parsed = SOURCES.cftc.rows('cme-bitcoin', 'all', span, [
+        makeStored(cftcUrl('133741', '2023-01-03', '2023-01-03'), [
+          {
+            ':created_at': created,
+            ':updated_at': updated,
+            cftc_contract_market_code: '133741',
+            market_and_exchange_names: 'BITCOIN - CHICAGO MERCANTILE EXCHANGE',
+            report_date_as_yyyy_mm_dd: '2023-01-03T00:00:00.000',
+            open_interest_all: '999',
+          },
+        ]),
+      ]);
+      expect(parsed.problems).toEqual([]);
+      const [r] = parsed.rows;
+      return { publishedAt: r[1], source: r[2], first: r[3] };
+    };
+    // The review's case: values of 999 existed only from the update, 23 hours after the load.
+    expect(published('2023-01-06T20:30:00.000Z', '2023-01-07T19:30:00.000Z')).toEqual({
+      publishedAt: '2023-01-07T19:30:00.000Z',
+      source: 'portal-revised',
+      first: '2023-01-06T20:30:00.000Z',
+    });
+    // Loaded before the scheduled release (Friday 20:30Z), changed after it, both inside one day.
+    expect(published('2023-01-06T10:00:00.000Z', '2023-01-06T23:00:00.000Z')).toEqual({
+      publishedAt: '2023-01-06T23:00:00.000Z',
+      source: 'portal-revised',
+      first: '2023-01-06T20:30:00.000Z',
+    });
+    // Loaded and changed before the release: the values were public from the release on.
+    expect(published('2023-01-05T10:00:00.000Z', '2023-01-06T10:00:00.000Z')).toEqual({
+      publishedAt: '2023-01-06T20:30:00.000Z',
+      source: 'portal-created-at',
+      first: '2023-01-06T20:30:00.000Z',
+    });
+    // Inside the tolerance of 10 minutes (the portal's own load bookkeeping) the load time stands.
+    for (const gapMin of [0, 9, 10]) {
+      const updated = new Date(Date.parse('2023-01-06T20:30:00.000Z') + gapMin * 60_000).toISOString();
+      expect(published('2023-01-06T20:30:00.000Z', updated).source, `${gapMin} minutes`).toBe('portal-created-at');
+    }
+    const eleven = new Date(Date.parse('2023-01-06T20:30:00.000Z') + 11 * 60_000).toISOString();
+    expect(published('2023-01-06T20:30:00.000Z', eleven).source).toBe('portal-revised');
+  });
+
+  it('reads a portal time only with an explicit Z or offset, otherwise it is unknown', () => {
+    // No zone: the host's local time would decide, so the time is not believed.
+    expect(publicationTime('2026-06-30', '2026-07-06T19:30:52.611')).toEqual({
+      publishedAt: null,
+      source: 'unknown-no-load-time',
+    });
+    expect(publicationTime('2026-06-30', '2026-07-06T15:30:52.611-04:00')).toEqual({
+      publishedAt: '2026-07-06T15:30:52.611-04:00',
+      source: 'portal-created-at',
+    });
+    const span = spanFrom('2023-01-03', '2023-01-03');
+    const sources = (created: string, updated: string) => {
+      const [r] = SOURCES.cftc.rows('cme-bitcoin', 'all', span, [
+        makeStored(cftcUrl('133741', '2023-01-03', '2023-01-03'), [
+          {
+            ':created_at': created,
+            ':updated_at': updated,
+            cftc_contract_market_code: '133741',
+            market_and_exchange_names: 'BITCOIN - CHICAGO MERCANTILE EXCHANGE',
+            report_date_as_yyyy_mm_dd: '2023-01-03T00:00:00.000',
+          },
+        ]),
+      ]).rows;
+      return r.slice(1, 3);
+    };
+    // A revision time without a zone is not used to date the row.
+    expect(sources('2023-01-06T20:30:00.000Z', '2023-01-09T19:30:00.000')).toEqual([
+      '2023-01-06T20:30:00.000Z',
+      'portal-created-at',
+    ]);
+    expect(sources('2023-01-06T20:30:00.000', '2023-01-09T19:30:00.000Z')).toEqual(['', 'unknown-no-load-time']);
   });
 
   it('refuses a weekly report with a late start, a hole or an early end', () => {
@@ -499,6 +619,7 @@ describe('cftc source and publicationTime', () => {
       'published_at',
       'published_source',
       'first_published_at',
+      'scheduled_release_at',
       'portal_created_at',
       'portal_updated_at',
       'cftc_contract_market_code',
@@ -599,11 +720,12 @@ describe('wiki source', () => {
 
     const parsed = SOURCES.wiki.rows('BTC', 'all', span, resps);
     expect(parsed.problems).toEqual([]);
-    expect(parsed.columns).toEqual(['title', 'canonical', 'date', 'ts', 'views']);
+    expect(parsed.columns).toEqual(['title', 'canonical', 'date', 'ts', 'views', 'known_at', 'fetched_at']);
+    // known_at is the end of the day plus 6 hours, fetched_at the receipt of the response of that title.
     expect(parsed.rows).toEqual([
-      ['Bitcoin', '1', '2026-06-01', String(Date.UTC(2026, 5, 1)), '1000'],
-      ['Bitcoin', '1', '2026-06-02', String(Date.UTC(2026, 5, 2)), '1200'],
-      ['Bitcoins', '0', '2026-06-01', String(Date.UTC(2026, 5, 1)), '50'],
+      ['Bitcoin', '1', '2026-06-01', String(Date.UTC(2026, 5, 1)), '1000', '2026-06-02T06:00:00.000Z', '1970-01-01T00:00:01.010Z'],
+      ['Bitcoin', '1', '2026-06-02', String(Date.UTC(2026, 5, 2)), '1200', '2026-06-03T06:00:00.000Z', '1970-01-01T00:00:01.010Z'],
+      ['Bitcoins', '0', '2026-06-01', String(Date.UTC(2026, 5, 1)), '50', '2026-06-02T06:00:00.000Z', '1970-01-01T00:00:01.010Z'],
     ]);
 
     // Moved canonical fails

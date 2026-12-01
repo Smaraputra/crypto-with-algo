@@ -441,6 +441,8 @@ function deriveSeriesCsv(
   let lastKey: number | null = null;
   let missingSteps = 0;
   let prevKeyForSteps: number | null = null;
+  // The last key of the grid series so far, carried from unit to unit so a hole over a month end counts whole.
+  let gridPrevious: number | null = null;
   let currentWikiTitle: string | null = null;
   let headerWritten = false;
   const problems: string[] = [];
@@ -510,27 +512,34 @@ function deriveSeriesCsv(
         emitChunk(chunkLines.join(''));
       }
 
-      // Monthly units sit on a grid, so what is absent counts from the unit's own edges.
+      // Monthly units sit on a grid. A run of absent steps is measured from the last key of the previous
+      // unit, so a hole over a month end counts whole, and only the span's own start and end are sentinels.
       if (source.name === 'dvol' || source.name === 'candles') {
         const { windowStart, windowEnd } = unitWindow(unit, span);
         const expected = Math.round((windowEnd - windowStart) / stepMs);
         missingSteps += Math.max(0, expected - result.rows.length);
-        // A sentinel on each side makes the unit's edges count like any other hole.
-        let previous = windowStart - stepMs;
+        if (gridPrevious === null) gridPrevious = windowStart - stepMs;
+        const isLastUnit = unit === units[units.length - 1];
         let longest = 0;
         let longestFrom = windowStart;
-        for (const key of [...result.keys, windowEnd]) {
-          const absent = Math.round((key - previous) / stepMs) - 1;
+        for (const key of isLastUnit ? [...result.keys, windowEnd] : result.keys) {
+          const absent = Math.round((key - gridPrevious) / stepMs) - 1;
           if (absent > longest) {
             longest = absent;
-            longestFrom = previous + stepMs;
+            longestFrom = gridPrevious + stepMs;
           }
-          previous = key;
+          gridPrevious = key;
         }
         if (longest > maxGapSteps) {
+          const startUnit = new Date(longestFrom).toISOString().slice(0, 7);
+          const touched = units.filter((u) => u >= startUnit && u <= unit);
+          const files =
+            touched.length <= 1
+              ? `raw/${series}/${unit}.jsonl.gz`
+              : `raw/${series}/${touched[0]}.jsonl.gz to raw/${series}/${unit}.jsonl.gz`;
           problems.push(
             `${series} ${unit}: ${longest} steps absent in a row from ${new Date(longestFrom).toISOString()}, ` +
-              `over the allowed ${maxGapSteps}. Delete raw/${series}/${unit}.jsonl.gz to fetch it again.`
+              `over the allowed ${maxGapSteps}. Delete ${files} to fetch it again.`
           );
         }
       }
@@ -624,6 +633,14 @@ async function runFetch(
     if (existing.name !== name || existing.from !== from || existing.to !== to) {
       deps.log(
         `pull.json mismatch: existing (${existing.name} ${existing.from}..${existing.to}) != requested (${name} ${from}..${to})`
+      );
+      return 64;
+    }
+    const currentRev = process.env.RECORDER_REV?.trim() || null;
+    if (currentRev !== (existing.rev ?? null)) {
+      deps.log(
+        `code revision mismatch: pull.json was written by ${existing.rev ?? 'no revision'}, this run is ${currentRev ?? 'no revision'}. ` +
+          `A pull is fetched and derived by one revision, so start a new folder or run the original revision.`
       );
       return 64;
     }
@@ -792,15 +809,12 @@ function runVerify(dir: string, log: (msg: string) => void): number {
     }
   }
 
+  // The whole folder counts: a leftover temp or any other file beside the hashed set is a problem.
   const onDisk: string[] = [];
-  if (existsSync(join(dir, 'pull.json'))) {
-    onDisk.push('pull.json');
-  }
-  walkRelativeFiles(dir, 'raw', onDisk);
-  walkRelativeFiles(dir, 'rows', onDisk);
+  walkRelativeFiles(dir, '', onDisk);
 
   for (const relPath of onDisk) {
-    if (!listed.has(relPath)) {
+    if (relPath !== 'SHA256SUMS' && !listed.has(relPath)) {
       problems.push(`unlisted file: ${relPath}`);
     }
   }

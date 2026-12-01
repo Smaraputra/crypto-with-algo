@@ -430,3 +430,157 @@ describe('fetch, resume, verify, and rebuild lifecycle', () => {
     expect(existsSync(join(badRowsDir, 'SHA256SUMS'))).toBe(false);
   });
 });
+
+describe('holes that cross a month boundary', () => {
+  const HOUR = 3_600_000;
+  const MIN = 60_000;
+  const deps = (fetchFn: typeof fetch, logs: string[]): PinnedPullDeps => ({
+    fetchFn,
+    now: () => Date.UTC(2026, 11, 1),
+    sleep: async () => {},
+    log: (m) => logs.push(m),
+  });
+
+  it('measures two 11 hour DVOL holes on either side of a month end as one 22 hour hole', async () => {
+    const dir = join(makeTempDir(), 'dvol-hole');
+    const logs: string[] = [];
+    const holeFrom = Date.UTC(2024, 0, 31, 13);
+    const holeTo = Date.UTC(2024, 1, 1, 11);
+    const fetchFn: typeof fetch = async (input) => {
+      const u = new URL(typeof input === 'string' ? input : input.toString());
+      const start = Number(u.searchParams.get('start_timestamp'));
+      const end = Number(u.searchParams.get('end_timestamp'));
+      const data: number[][] = [];
+      for (let t = start; t <= end; t += HOUR) {
+        if (t >= holeFrom && t < holeTo) continue;
+        data.push([t, 50, 52, 49, 51]);
+      }
+      return new Response(JSON.stringify({ result: { data, continuation: null } }), { status: 200 });
+    };
+    const args = ['fetch', 'dvol', '--dir', dir, '--from', '2024-01-31', '--to', '2024-02-01'];
+
+    expect(await main(args, deps(fetchFn, logs))).toBe(1);
+    expect(existsSync(join(dir, 'SHA256SUMS'))).toBe(false);
+    expect(logs.some((l) => /^BTC 2024-02: 22 steps absent in a row from 2024-01-31T13:00:00\.000Z/.test(l))).toBe(true);
+
+    // Each half alone is inside the limit of 12, so the same data passes once the limit is raised on purpose.
+    expect(await main([...args, '--max-gap-steps', '22'], deps(fetchFn, logs))).toBe(0);
+    expect(await main(['rebuild', '--dir', dir], deps(fetchFn, logs))).toBe(0);
+  });
+
+  it('measures a 400 minute candle hole split 200 and 200 across two months as one hole', async () => {
+    const dir = join(makeTempDir(), 'candles-hole');
+    const logs: string[] = [];
+    const holeFrom = Date.UTC(2024, 0, 31, 20, 40);
+    const holeTo = Date.UTC(2024, 1, 1, 3, 20);
+    const present = (symbol: string, t: number) => !(symbol === 'BTC-USD' && t >= holeFrom && t < holeTo);
+    const fetchFn: typeof fetch = async (input) => {
+      const u = new URL(typeof input === 'string' ? input : input.toString());
+      if (u.hostname === 'api.exchange.coinbase.com') {
+        const symbol = u.pathname.split('/')[2];
+        const start = Date.parse(u.searchParams.get('start') as string);
+        const end = Date.parse(u.searchParams.get('end') as string);
+        const out: number[][] = [];
+        for (let t = start; t <= end; t += MIN) {
+          if (present(symbol, t)) out.push([t / 1000, 1, 3, 2, 2.5, 7]);
+        }
+        return new Response(JSON.stringify(out), { status: 200 });
+      }
+      const market = u.searchParams.get('market') as string;
+      const to = Date.parse(u.searchParams.get('to') as string);
+      const out: Record<string, unknown>[] = [];
+      for (let t = to - MIN; out.length < 200; t -= MIN) {
+        out.push({
+          market,
+          candle_date_time_utc: new Date(t).toISOString().slice(0, 19),
+          opening_price: 2,
+          high_price: 3,
+          low_price: 1,
+          trade_price: 2.5,
+          candle_acc_trade_volume: 7,
+          candle_acc_trade_price: 17.5,
+        });
+      }
+      return new Response(JSON.stringify(out), { status: 200 });
+    };
+    const args = ['fetch', 'candles', '--dir', dir, '--from', '2024-01-31', '--to', '2024-02-01'];
+
+    expect(await main(args, deps(fetchFn, logs))).toBe(1);
+    expect(existsSync(join(dir, 'SHA256SUMS'))).toBe(false);
+    expect(
+      logs.some((l) => /^coinbase-BTC-USD 2024-02: 400 steps absent in a row from 2024-01-31T20:40:00\.000Z/.test(l))
+    ).toBe(true);
+    // No other series has a hole.
+    expect(logs.filter((l) => /steps absent in a row/.test(l))).toHaveLength(1);
+  }, 60_000);
+});
+
+describe('resume and verify guards', () => {
+  const deps = (): PinnedPullDeps => ({
+    fetchFn: async () =>
+      new Response(JSON.stringify({ result: { data: [[Date.UTC(2026, 0, 1), 50, 52, 49, 51]], continuation: null } }), {
+        status: 200,
+      }),
+    now: () => Date.UTC(2026, 11, 1),
+    sleep: async () => {},
+    log: () => {},
+  });
+
+  it('refuses a resume under another code revision, and accepts the same one', async () => {
+    const dir = join(makeTempDir(), 'rev-pull');
+    const args = ['fetch', 'dvol', '--dir', dir, '--from', '2026-01-01', '--to', '2026-01-01', '--max-gap-steps', '24'];
+    const logs: string[] = [];
+    const previous = process.env.RECORDER_REV;
+    try {
+      process.env.RECORDER_REV = 'aaaa1111';
+      let failEth = true;
+      const failing: PinnedPullDeps = {
+        ...deps(),
+        fetchFn: async (input) => {
+          const url = typeof input === 'string' ? input : input.toString();
+          if (url.includes('currency=ETH') && failEth) return new Response('bad', { status: 400 });
+          return new Response(
+            JSON.stringify({ result: { data: [[Date.UTC(2026, 0, 1), 50, 52, 49, 51]], continuation: null } }),
+            { status: 200 }
+          );
+        },
+        log: (m) => logs.push(m),
+      };
+      expect(await main(args, failing)).toBe(2);
+      expect(JSON.parse(readFileSync(join(dir, 'pull.json'), 'utf8')).rev).toBe('aaaa1111');
+      failEth = false;
+
+      process.env.RECORDER_REV = 'bbbb2222';
+      expect(await main(args, failing)).toBe(64);
+      expect(logs.some((l) => /revision/.test(l) && l.includes('aaaa1111') && l.includes('bbbb2222'))).toBe(true);
+      expect(existsSync(join(dir, 'raw', 'ETH', '2026-01.jsonl.gz'))).toBe(false);
+
+      delete process.env.RECORDER_REV;
+      expect(await main(args, failing)).toBe(64);
+
+      process.env.RECORDER_REV = 'aaaa1111';
+      expect(await main(args, failing)).toBe(0);
+    } finally {
+      if (previous === undefined) delete process.env.RECORDER_REV;
+      else process.env.RECORDER_REV = previous;
+    }
+  });
+
+  it('reports every file of the folder that SHA256SUMS does not list, except SHA256SUMS itself', async () => {
+    const dir = join(makeTempDir(), 'stray-pull');
+    const args = ['fetch', 'dvol', '--dir', dir, '--from', '2026-01-01', '--to', '2026-01-01', '--max-gap-steps', '24'];
+    expect(await main(args, deps())).toBe(0);
+    expect(await main(['verify', '--dir', dir], { log: () => {} })).toBe(0);
+
+    for (const rel of [`pull.json.${process.pid}.tmp`, 'notes.txt', join('other', 'x.csv'), join('raw', 'extra.txt')]) {
+      const full = join(dir, rel);
+      mkdirSync(join(full, '..'), { recursive: true });
+      writeFileSync(full, 'stray');
+      const logs: string[] = [];
+      expect(await main(['verify', '--dir', dir], { log: (m) => logs.push(m) }), rel).toBe(1);
+      expect(logs.some((l) => l.includes('unlisted file') && l.includes(rel.split('\\').join('/'))), rel).toBe(true);
+      unlinkSync(full);
+    }
+    expect(await main(['verify', '--dir', dir], { log: () => {} })).toBe(0);
+  });
+});
