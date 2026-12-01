@@ -6,6 +6,10 @@ import { loadEnvConfig } from '@next/env';
 // .env.local, so the job-level env vars are used instead.
 loadEnvConfig(process.cwd());
 
+// With no ADMIN_EMAIL the admin routes answer 500, which no spec expects. An address no test user has makes such a
+// run behave like CI. To run the admin specs, set ADMIN_EMAIL to the test user's address.
+process.env.ADMIN_EMAIL ||= 'e2e-no-admin@example.invalid';
+
 // E2E tests use dedicated TEST_PORT (defaults to 3300) to avoid conflicts with dev server
 const TEST_PORT = process.env.TEST_PORT || '3300';
 
