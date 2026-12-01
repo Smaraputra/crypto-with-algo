@@ -171,7 +171,8 @@ describe('fetch, resume, verify, and rebuild lifecycle', () => {
       sleep: async () => {},
       log: () => {},
     };
-    expect(await main(['fetch', 'dvol', '--dir', dir, '--from', '2026-01-01', '--to', '2026-01-01'], deps)).toBe(0);
+    const args = ['fetch', 'dvol', '--dir', dir, '--from', '2026-01-01', '--to', '2026-01-01', '--max-gap-steps', '24'];
+    expect(await main(args, deps)).toBe(0);
     for (const rel of leftovers) expect(existsSync(join(dir, rel)), rel).toBe(false);
     expect(readFileSync(join(dir, 'SHA256SUMS'), 'utf8')).not.toContain('.tmp');
     expect(await main(['rebuild', '--dir', dir], deps)).toBe(0);
@@ -212,9 +213,9 @@ describe('fetch, resume, verify, and rebuild lifecycle', () => {
       log: (m) => logs.push(m),
     };
 
-    // Run 1: ETH fails -> exit 2, BTC raw written, no SHA256SUMS, no rows
+    // Run 1: ETH fails -> exit 2, BTC raw written, no SHA256SUMS, no rows. One row of 24 is allowed here.
     const code1 = await main(
-      ['fetch', 'dvol', '--dir', dir, '--from', '2026-01-01', '--to', '2026-01-01'],
+      ['fetch', 'dvol', '--dir', dir, '--from', '2026-01-01', '--to', '2026-01-01', '--max-gap-steps', '24'],
       deps1
     );
     expect(code1).toBe(2);
@@ -323,6 +324,48 @@ describe('fetch, resume, verify, and rebuild lifecycle', () => {
     writeFileSync(ethRawPath, origEthRaw);
   });
 
+  it('refuses a pull with a long hole, without hashes, until the limit is raised on purpose', async () => {
+    const dir = join(makeTempDir(), 'thin-pull');
+    const logs: string[] = [];
+    let requests = 0;
+    const deps: PinnedPullDeps = {
+      fetchFn: async () => {
+        requests++;
+        // The hashes of an earlier state are gone before anything is fetched.
+        expect(existsSync(join(dir, 'SHA256SUMS'))).toBe(false);
+        return new Response(
+          JSON.stringify({ result: { data: [[Date.UTC(2026, 0, 1), 50, 52, 49, 51]], continuation: null } }),
+          { status: 200 }
+        );
+      },
+      now: () => Date.UTC(2026, 11, 1),
+      sleep: async () => {},
+      log: (m) => logs.push(m),
+    };
+    const args = ['fetch', 'dvol', '--dir', dir, '--from', '2026-01-01', '--to', '2026-01-01'];
+
+    expect(await main(args, deps)).toBe(1);
+    expect(existsSync(join(dir, 'SHA256SUMS'))).toBe(false);
+    expect(logs.some((l) => l.startsWith('BTC 2026-01: 23 steps absent in a row from 2026-01-01T01:00:00.000Z'))).toBe(true);
+
+    // One step short of the hole still refuses, its own length passes. Nothing is fetched again.
+    expect(await main([...args, '--max-gap-steps', '22'], deps)).toBe(1);
+    expect(await main([...args, '--max-gap-steps', '23'], deps)).toBe(0);
+    expect(requests).toBe(2);
+    expect(logs).toContain('max gap steps changed from 12 to 22');
+    expect(await main(['rebuild', '--dir', dir], deps)).toBe(0);
+
+    // A unit fetched again must not stand behind the old hashes while it runs.
+    unlinkSync(join(dir, 'raw', 'ETH', '2026-01.jsonl.gz'));
+    expect(await main(args, deps)).toBe(0);
+
+    for (const bad of ['1.5', '-1', 'x', ' ', '100001']) {
+      expect(await main([...args, '--max-gap-steps', bad], deps), bad).toBe(64);
+    }
+    unlinkSync(join(dir, 'pull.json'));
+    expect(await main(args, deps)).toBe(64);
+  });
+
   it('reports missing steps on fetch, exits 1 on missing SHA256SUMS, and exits 1 with no SHA256SUMS on row problems', async () => {
     const baseDir = makeTempDir();
     const missingDir = join(baseDir, 'empty-dir');
@@ -334,7 +377,7 @@ describe('fetch, resume, verify, and rebuild lifecycle', () => {
     const t2 = Date.UTC(2026, 0, 1, 2, 0, 0);
     const gapLogs: string[] = [];
     const codeGap = await main(
-      ['fetch', 'dvol', '--dir', gapDir, '--from', '2026-01-01', '--to', '2026-01-01'],
+      ['fetch', 'dvol', '--dir', gapDir, '--from', '2026-01-01', '--to', '2026-01-01', '--max-gap-steps', '24'],
       {
         fetchFn: async () =>
           new Response(
@@ -356,13 +399,14 @@ describe('fetch, resume, verify, and rebuild lifecycle', () => {
     );
     expect(codeGap).toBe(0);
     expect(gapLogs).toContain(
-      'series BTC: 2 rows, 2026-01-01T00:00:00.000Z to 2026-01-01T02:00:00.000Z, 1 missing steps'
+      // Hours absent at the edges of the day count too.
+      'series BTC: 2 rows, 2026-01-01T00:00:00.000Z to 2026-01-01T02:00:00.000Z, 22 missing steps'
     );
 
     // Conflicting duplicate rows cause exit 1 and no SHA256SUMS
     const badRowsDir = join(baseDir, 'bad-rows-pull');
     const codeBad = await main(
-      ['fetch', 'dvol', '--dir', badRowsDir, '--from', '2026-01-01', '--to', '2026-01-01'],
+      ['fetch', 'dvol', '--dir', badRowsDir, '--from', '2026-01-01', '--to', '2026-01-01', '--max-gap-steps', '24'],
       {
         fetchFn: async () =>
           new Response(

@@ -57,6 +57,11 @@ function isFiniteNumber(val: unknown): val is number {
   return typeof val === 'number' && Number.isFinite(val);
 }
 
+/** True when `t` is a number from `from` to `to`, both ends included. */
+function within(t: number, from: number, to: number): boolean {
+  return Number.isFinite(t) && t >= from && t <= to;
+}
+
 function parseJsonStrict(body: string, label: string): unknown {
   try {
     return JSON.parse(body);
@@ -197,8 +202,12 @@ function parseDvolPayload(body: string): { data: [number, number, number, number
     }
     rows.push([entry[0], entry[1], entry[2], entry[3], entry[4]]);
   }
+  // The venue says `null` at the end. A missing key proves nothing, so it fails.
+  if (!('continuation' in parsed.result)) {
+    throw new Error('dvol: missing continuation');
+  }
   const cont = parsed.result.continuation;
-  if (cont === null || cont === undefined) {
+  if (cont === null) {
     return { data: rows, continuation: null };
   }
   if (!isFiniteNumber(cont)) {
@@ -267,7 +276,12 @@ const dvolSource: PullSource = {
     }
     const { windowStart, windowEnd } = unitWindow(unit, span);
     const items: KeyedRow[] = [];
-    const problems: string[] = [];
+    const prefix =
+      `https://www.deribit.com/api/v2/public/get_volatility_index_data?` +
+      `currency=${series}&start_timestamp=${windowStart}&`;
+    const problems: string[] = responses
+      .filter((r) => !r.url.startsWith(prefix))
+      .map((r) => `response of another request: ${r.url}`);
 
     for (const resp of responses) {
       let payload: ReturnType<typeof parseDvolPayload>;
@@ -436,8 +450,9 @@ const candlesSource: PullSource = {
         responses.push(resp);
 
         const candles = parseUpbitBody(resp.body, meta.symbol);
+        // The loop stops once the window start is reached, so an empty page is always before it.
         if (candles.length === 0) {
-          break;
+          throw new Error(`upbit ${series} ${unit}: empty page before the window start (to ${new Date(to).toISOString()})`);
         }
         let oldest = Infinity;
         for (const c of candles) {
@@ -474,6 +489,14 @@ const candlesSource: PullSource = {
     const problems: string[] = [];
 
     for (const resp of responses) {
+      const asked = new URL(resp.url);
+      const own =
+        meta.exchange === 'coinbase'
+          ? asked.pathname === `/products/${meta.symbol}/candles` &&
+            within(Date.parse(asked.searchParams.get('start') ?? ''), windowStart, windowEnd - 1)
+          : asked.searchParams.get('market') === meta.symbol &&
+            within(Date.parse(asked.searchParams.get('to') ?? ''), windowStart + 1, windowEnd);
+      if (!own) problems.push(`response of another request: ${resp.url}`);
       try {
         if (meta.exchange === 'coinbase') {
           const parsed = parseCoinbaseBody(resp.body);
@@ -588,6 +611,9 @@ function isUsEasternDstDate(utcMidnightMs: number): boolean {
   return utcMidnightMs >= dstStart && utcMidnightMs < dstEnd;
 }
 
+/** Days the federal government closed outside the yearly holidays, for computed release dates. */
+const ONE_OFF_CLOSURES = ['2018-12-05'];
+
 /**
  * The portal bulk loaded every older report on 2022-09-13, the 2022-09-06 report included, so the
  * load time of a row is its publication time only from the next report on.
@@ -602,26 +628,35 @@ export function publicationTime(
   createdAt: string | undefined
 ): {
   publishedAt: string | null;
-  source: 'portal-created-at' | 'computed-schedule' | 'unknown-shutdown';
+  source: 'portal-created-at' | 'computed-schedule' | 'unknown-shutdown' | 'unknown-no-load-time';
 } {
   const reportMs = parseUtcDate(reportDate);
   if (reportMs === null) {
     throw new Error(`Invalid reportDate "${reportDate}"`);
   }
 
-  if (reportDate >= FIRST_LIVE_LOADED_REPORT && createdAt !== undefined) {
-    const createdMs = Date.parse(createdAt);
-    if (Number.isFinite(createdMs)) {
-      const diffMs = createdMs - reportMs;
-      if (diffMs >= 2 * DAY_MS && diffMs <= 80 * DAY_MS) {
-        return { publishedAt: createdAt, source: 'portal-created-at' };
-      }
-    }
-  }
-
   if (reportDate >= '2018-12-18' && reportDate <= '2019-02-26') {
     return { publishedAt: null, source: 'unknown-shutdown' };
   }
+
+  if (reportDate >= FIRST_LIVE_LOADED_REPORT) {
+    // From here on only the load time counts: the schedule has been late by weeks, so it never
+    // stands in. A load before the scheduled release is not believed.
+    const createdMs = createdAt === undefined ? Number.NaN : Date.parse(createdAt);
+    const diffMs = createdMs - reportMs;
+    if (!Number.isFinite(diffMs) || diffMs < 2 * DAY_MS || diffMs > 80 * DAY_MS) {
+      return { publishedAt: null, source: 'unknown-no-load-time' };
+    }
+    const scheduled = scheduledReleaseMs(reportMs);
+    const publishedAt = createdMs >= scheduled ? (createdAt as string) : new Date(scheduled).toISOString();
+    return { publishedAt, source: 'portal-created-at' };
+  }
+
+  return { publishedAt: new Date(scheduledReleaseMs(reportMs)).toISOString(), source: 'computed-schedule' };
+}
+
+/** The scheduled release of a report: Friday 15:30 New York, the Monday after in a holiday week. */
+function scheduledReleaseMs(reportMs: number): number {
 
   const reportDow = new Date(reportMs).getUTCDay();
   const daysUntilFriday = (5 - reportDow + 7) % 7;
@@ -629,7 +664,7 @@ export function publicationTime(
 
   const startYear = new Date(reportMs).getUTCFullYear();
   const endYear = new Date(fridayMs).getUTCFullYear() + 1;
-  const holidays = new Set<number>();
+  const holidays = new Set<number>(ONE_OFF_CLOSURES.map((d) => parseUtcDate(d) as number));
   for (let y = startYear; y <= endYear; y++) {
     for (const h of usFederalObservedHolidaysForYear(y)) {
       holidays.add(h);
@@ -647,12 +682,41 @@ export function publicationTime(
 
   const pubDateMs = delayed ? fridayMs + 3 * DAY_MS : fridayMs;
   const offsetHours = isUsEasternDstDate(pubDateMs) ? 4 : 5;
-  const pubTsMs = pubDateMs + (15 + offsetHours) * HOUR_MS + 30 * MINUTE_MS;
+  return pubDateMs + (15 + offsetHours) * HOUR_MS + 30 * MINUTE_MS;
+}
 
-  return {
-    publishedAt: new Date(pubTsMs).toISOString(),
-    source: 'computed-schedule',
-  };
+/**
+ * When the STORED values of a row could first be known. A row the portal changed more than a day
+ * after loading it holds the changed values, so it is dated by that change if that is later.
+ */
+function valuesKnownAt(
+  first: ReturnType<typeof publicationTime>,
+  createdAt: string | undefined,
+  updatedAt: string | undefined
+): { publishedAt: string | null; source: string } {
+  const created = createdAt === undefined ? Number.NaN : Date.parse(createdAt);
+  const updated = updatedAt === undefined ? Number.NaN : Date.parse(updatedAt);
+  if (!(updated - created > DAY_MS)) return first;
+  if (first.publishedAt !== null && Date.parse(first.publishedAt) >= updated) return first;
+  return { publishedAt: updatedAt as string, source: 'portal-revised' };
+}
+
+const CFTC_SERIES_START: Record<string, string> = { 'cme-bitcoin': '2018-04-10', 'cme-ether': '2021-04-06' };
+
+/** The report is weekly. A hole, a late first report or an early last one means rows are missing. */
+function cftcContinuity(series: string, keys: readonly number[], span: Span): string[] {
+  if (keys.length === 0) return ['no report in the span'];
+  const problems: string[] = [];
+  const expectedFirst = Math.max(span.fromMs, parseUtcDate(CFTC_SERIES_START[series]) as number);
+  if (keys[0] > expectedFirst + 10 * DAY_MS) problems.push(`first report ${formatUtcDate(keys[0])} is late`);
+  for (let i = 1; i < keys.length; i++) {
+    if (keys[i] - keys[i - 1] > 10 * DAY_MS) {
+      problems.push(`reports missing between ${formatUtcDate(keys[i - 1])} and ${formatUtcDate(keys[i])}`);
+    }
+  }
+  const last = keys[keys.length - 1];
+  if (last < span.toMsExclusive - 18 * DAY_MS) problems.push(`last report ${formatUtcDate(last)} is early`);
+  return problems;
 }
 
 function parseCftcReportDate(raw: unknown): string {
@@ -742,7 +806,13 @@ const cftcSource: PullSource = {
     const parsedRecords: Array<{ record: Record<string, unknown>; reportDate: string; ts: number }> = [];
     const extraKeySet = new Set<string>();
 
+    const where =
+      `cftc_contract_market_code='${meta.code}' AND report_date_as_yyyy_mm_dd between ` +
+      `'${formatUtcDate(span.fromMs)}T00:00:00.000' and '${formatUtcDate(span.toMsExclusive - DAY_MS)}T23:59:59.999'`;
     for (const resp of responses) {
+      if (new URL(resp.url).searchParams.get('$where') !== where) {
+        problems.push(`response of another request: ${resp.url}`);
+      }
       let arr: unknown;
       try {
         arr = parseJsonStrict(resp.body, 'cftc');
@@ -783,6 +853,7 @@ const cftcSource: PullSource = {
       'report_date',
       'published_at',
       'published_source',
+      'first_published_at',
       'portal_created_at',
       'portal_updated_at',
       ...extraKeys,
@@ -790,7 +861,9 @@ const cftcSource: PullSource = {
 
     const keyed: KeyedRow[] = parsedRecords.map(({ record, reportDate, ts }) => {
       const createdAt = typeof record[':created_at'] === 'string' ? record[':created_at'] : undefined;
-      const pub = publicationTime(reportDate, createdAt);
+      const updatedAt = typeof record[':updated_at'] === 'string' ? record[':updated_at'] : undefined;
+      const first = publicationTime(reportDate, createdAt);
+      const pub = valuesKnownAt(first, createdAt, updatedAt);
       const portalCreatedAt =
         record[':created_at'] === undefined || record[':created_at'] === null ? '' : String(record[':created_at']);
       const portalUpdatedAt =
@@ -799,6 +872,7 @@ const cftcSource: PullSource = {
         reportDate,
         pub.publishedAt ?? '',
         pub.source,
+        first.publishedAt ?? '',
         portalCreatedAt,
         portalUpdatedAt,
         ...extraKeys.map((k) => {
@@ -814,7 +888,7 @@ const cftcSource: PullSource = {
       columns,
       rows: sorted.rows,
       keys: sorted.keys,
-      problems: [...problems, ...sorted.problems],
+      problems: [...problems, ...sorted.problems, ...cftcContinuity(series, sorted.keys, span)],
     };
   },
 };
@@ -905,6 +979,29 @@ function parseWikiPageviewsBody(body: string): Array<{ date: string; dayMs: numb
   return out;
 }
 
+function wikiViewsUrl(title: string, span: Span): string {
+  const day = (ms: number) => formatUtcDate(ms).replace(/-/g, '');
+  const encoded = encodeURIComponent(title.replace(/ /g, '_'));
+  return (
+    `https://wikimedia.org/api/rest_v1/metrics/pageviews/per-article/en.wikipedia/all-access/user/` +
+    `${encoded}/daily/${day(span.fromMs)}00/${day(span.toMsExclusive - DAY_MS)}00`
+  );
+}
+
+/** Share of days the article itself may lack between its first day with views and the span end. */
+const WIKI_MAX_MISSING_SHARE = 0.01;
+
+/** An article is read every day, so it must reach the last day of the span with hardly a hole. */
+function canonicalCoverage(days: readonly number[], span: Span): string[] {
+  const held = new Set(days.filter((d) => d >= span.fromMs && d < span.toMsExclusive));
+  if (held.size === 0) return ['the article has no day in the span'];
+  const last = span.toMsExclusive - DAY_MS;
+  if (!held.has(last)) return [`the article has no views for ${formatUtcDate(last)} yet`];
+  const expected = Math.round((last - Math.min(...held)) / DAY_MS) + 1;
+  const missing = expected - held.size;
+  return missing > expected * WIKI_MAX_MISSING_SHARE ? [`the article lacks ${missing} of ${expected} days`] : [];
+}
+
 const wikiSource: PullSource = {
   name: 'wiki',
   minGapMs: 2000,
@@ -934,29 +1031,22 @@ const wikiSource: PullSource = {
     const queryResp = await get(queryUrl);
     const titles = parseWikiRedirects(queryResp.body, canonical);
 
-    const fromYmd = formatUtcDate(span.fromMs).replace(/-/g, '');
-    const toYmd = formatUtcDate(span.toMsExclusive - DAY_MS).replace(/-/g, '');
     const responses: StoredResponse[] = [queryResp];
-    let totalRows = 0;
 
-    for (const title of titles) {
-      const encodedTitle = encodeURIComponent(title.replace(/ /g, '_'));
-      const pvUrl = `https://wikimedia.org/api/rest_v1/metrics/pageviews/per-article/en.wikipedia/all-access/user/${encodedTitle}/daily/${fromYmd}00/${toYmd}00`;
-      const pvResp = await get(pvUrl, true);
+    for (const [index, title] of titles.entries()) {
+      const pvUrl = wikiViewsUrl(title, span);
+      // A redirect may never have been read. The article itself must answer.
+      const pvResp = await get(pvUrl, index > 0);
       responses.push(pvResp);
       if (pvResp.status === 404) {
+        if (index === 0) throw new Error(`wiki ${series}: no views for the article ${title}`);
         continue;
       }
       const items = parseWikiPageviewsBody(pvResp.body);
-      for (const item of items) {
-        if (item.dayMs >= span.fromMs && item.dayMs < span.toMsExclusive) {
-          totalRows++;
-        }
+      if (index === 0) {
+        const problems = canonicalCoverage(items.map((i) => i.dayMs), span);
+        if (problems.length > 0) throw new Error(`wiki ${series}: ${problems.join('; ')}`);
       }
-    }
-
-    if (totalRows === 0) {
-      throw new Error(`wiki ${series}: no pageviews rows for any title`);
     }
     return responses;
   },
@@ -984,6 +1074,10 @@ const wikiSource: PullSource = {
       };
     }
 
+    if (new URL(responses[0].url).searchParams.get('titles') !== canonical) {
+      return { columns: [...WIKI_COLUMNS], rows: [], keys: [], problems: [`response of another request: ${responses[0].url}`] };
+    }
+
     if (responses.length !== 1 + titles.length) {
       return {
         columns: [...WIKI_COLUMNS],
@@ -1001,7 +1095,11 @@ const wikiSource: PullSource = {
       const title = titles[i];
       const isCanonical = i === 0 ? '1' : '0';
       const resp = responses[1 + i];
-      if (resp.status === 404) continue;
+      if (resp.url !== wikiViewsUrl(title, span)) problems.push(`response of another request: ${resp.url}`);
+      if (resp.status === 404) {
+        if (i === 0) problems.push(`no views for the article ${title}`);
+        continue;
+      }
 
       let items: ReturnType<typeof parseWikiPageviewsBody>;
       try {
@@ -1020,6 +1118,7 @@ const wikiSource: PullSource = {
         });
       }
 
+      if (i === 0) problems.push(...canonicalCoverage(keyed.map((k) => k.key), span));
       const sorted = sortAndDedupeByKey(keyed, (k) => `${title} ${formatUtcDate(k)}`);
       allRows.push(...sorted.rows);
       allKeys.push(...sorted.keys);

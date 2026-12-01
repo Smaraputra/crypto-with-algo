@@ -18,6 +18,13 @@ function spanFrom(from: string, to: string): Span {
   return { fromMs, toMsExclusive: toMs + 86_400_000 };
 }
 
+function cftcUrl(code: string, from: string, to: string): string {
+  const params = new URLSearchParams({
+    $where: `cftc_contract_market_code='${code}' AND report_date_as_yyyy_mm_dd between '${from}T00:00:00.000' and '${to}T23:59:59.999'`,
+  });
+  return `https://publicreporting.cftc.gov/resource/gpe5-46if.json?${params.toString()}`;
+}
+
 function makeStored(url: string, body: unknown, status = 200): StoredResponse {
   return {
     url,
@@ -143,6 +150,18 @@ describe('dvol source', () => {
         })
       )
     ).rejects.toThrow(/empty|no row/i);
+
+    await expect(
+      SOURCES.dvol.fetchUnit('BTC', '2026-01', span, async (url) =>
+        makeStored(url, { result: { data: [[span.fromMs, 50, 50, 50, 50]] } })
+      )
+    ).rejects.toThrow(/missing continuation/);
+
+    const foreign = await SOURCES.dvol.fetchUnit('ETH', '2026-01', span, async (url) =>
+      makeStored(url, { result: { data: [[span.fromMs, 50, 50, 50, 50]], continuation: null } })
+    );
+    expect(SOURCES.dvol.rows('ETH', '2026-01', span, foreign).problems).toEqual([]);
+    expect(SOURCES.dvol.rows('BTC', '2026-01', span, foreign).problems[0]).toMatch(/another request/);
   });
 });
 
@@ -294,6 +313,32 @@ describe('candles source', () => {
       )
     ).rejects.toThrow(/market/i);
   });
+
+  it('refuses an empty Upbit page before the window start, and rows of another request', async () => {
+    const span = spanFrom('2026-06-30', '2026-06-30');
+    const candle = {
+      market: 'KRW-BTC',
+      candle_date_time_utc: '2026-06-30T12:00:00',
+      opening_price: 1,
+      high_price: 1,
+      low_price: 1,
+      trade_price: 1,
+      candle_acc_trade_volume: 1,
+      candle_acc_trade_price: 1,
+    };
+    let calls = 0;
+    await expect(
+      SOURCES.candles.fetchUnit('upbit-KRW-BTC', '2026-06', span, async (url) => makeStored(url, ++calls === 1 ? [candle] : []))
+    ).rejects.toThrow(/empty page before the window start/);
+
+    const coinbase = await SOURCES.candles.fetchUnit('coinbase-BTC-USD', '2026-06', span, async (url) =>
+      makeStored(url, [[span.fromMs / 1000, 1, 1, 1, 1, 1]])
+    );
+    expect(SOURCES.candles.rows('coinbase-BTC-USD', '2026-06', span, coinbase).problems).toEqual([]);
+    expect(SOURCES.candles.rows('coinbase-ETH-USD', '2026-06', span, coinbase).problems[0]).toMatch(/another request/);
+    const otherDay = spanFrom('2026-06-29', '2026-06-29');
+    expect(SOURCES.candles.rows('coinbase-BTC-USD', '2026-06', otherDay, coinbase).problems[0]).toMatch(/another request/);
+  });
 });
 
 describe('cftc source and publicationTime', () => {
@@ -335,13 +380,25 @@ describe('cftc source and publicationTime', () => {
       publishedAt: '2022-01-03T20:30:00.000Z',
       source: 'computed-schedule',
     });
-    expect(publicationTime('2026-03-03', undefined)).toEqual({
-      publishedAt: '2026-03-06T20:30:00.000Z',
+    // Daylight time began on 2021-03-14.
+    expect(publicationTime('2021-03-02', undefined)).toEqual({
+      publishedAt: '2021-03-05T20:30:00.000Z',
       source: 'computed-schedule',
     });
-    expect(publicationTime('2026-03-10', undefined)).toEqual({
-      publishedAt: '2026-03-13T19:30:00.000Z',
+    expect(publicationTime('2021-03-16', undefined)).toEqual({
+      publishedAt: '2021-03-19T19:30:00.000Z',
       source: 'computed-schedule',
+    });
+    // The government closed on Wednesday 2018-12-05, so the release moved to Monday.
+    expect(publicationTime('2018-12-04', undefined)).toEqual({
+      publishedAt: '2018-12-10T20:30:00.000Z',
+      source: 'computed-schedule',
+    });
+    expect(publicationTime('2026-03-03', undefined)).toEqual({ publishedAt: null, source: 'unknown-no-load-time' });
+    // A load before the scheduled release (Friday 2026-07-03 was a holiday) is not believed.
+    expect(publicationTime('2026-06-30', '2026-07-02T10:00:00.000Z')).toEqual({
+      publishedAt: '2026-07-06T19:30:00.000Z',
+      source: 'portal-created-at',
     });
     expect(publicationTime('2019-01-08', undefined)).toEqual({
       publishedAt: null,
@@ -351,10 +408,61 @@ describe('cftc source and publicationTime', () => {
       publishedAt: '2023-04-01T00:00:00.000Z',
       source: 'portal-created-at',
     });
+    // Over 80 days after the report: the load time was reset, and the schedule must not stand in.
     expect(publicationTime('2023-02-07', '2023-06-01T00:00:00.000Z')).toEqual({
-      publishedAt: '2023-02-10T20:30:00.000Z',
-      source: 'computed-schedule',
+      publishedAt: null,
+      source: 'unknown-no-load-time',
     });
+  });
+
+  it('dates stored values by a later change of the row, and keeps the first publication', () => {
+    const span = spanFrom('2022-09-06', '2022-10-04');
+    const row = (report: string, created: string, updated: string) => ({
+      ':created_at': created,
+      ':updated_at': updated,
+      cftc_contract_market_code: '133741',
+      market_and_exchange_names: 'BITCOIN - CHICAGO MERCANTILE EXCHANGE',
+      report_date_as_yyyy_mm_dd: `${report}T00:00:00.000`,
+    });
+    const parsed = SOURCES.cftc.rows('cme-bitcoin', 'all', span, [
+      makeStored(cftcUrl('133741', '2022-09-06', '2022-10-04'), [
+        // Bulk loaded, then changed months later.
+        row('2022-09-06', '2022-09-13T14:16:00.000Z', '2023-01-05T10:00:00.000Z'),
+        row('2022-09-13', '2022-09-16T19:30:00.000Z', '2022-09-16T19:30:00.000Z'),
+        row('2022-09-20', '2022-09-23T19:30:00.000Z', '2022-09-24T10:00:00.000Z'),
+        row('2022-09-27', '2022-09-30T19:30:00.000Z', '2022-09-30T19:31:00.000Z'),
+        row('2022-10-04', '2022-10-07T19:30:04.000Z', '2022-10-14T20:51:02.000Z'),
+      ]),
+    ]);
+    expect(parsed.problems).toEqual([]);
+    expect(parsed.rows.map((r) => r.slice(0, 4))).toEqual([
+      ['2022-09-06', '2023-01-05T10:00:00.000Z', 'portal-revised', '2022-09-09T19:30:00.000Z'],
+      ['2022-09-13', '2022-09-16T19:30:00.000Z', 'portal-created-at', '2022-09-16T19:30:00.000Z'],
+      ['2022-09-20', '2022-09-23T19:30:00.000Z', 'portal-created-at', '2022-09-23T19:30:00.000Z'],
+      ['2022-09-27', '2022-09-30T19:30:00.000Z', 'portal-created-at', '2022-09-30T19:30:00.000Z'],
+      ['2022-10-04', '2022-10-14T20:51:02.000Z', 'portal-revised', '2022-10-07T19:30:04.000Z'],
+    ]);
+  });
+
+  it('refuses a weekly report with a late start, a hole or an early end', () => {
+    const span = spanFrom('2026-06-01', '2026-06-30');
+    const problems = (...dates: string[]) =>
+      SOURCES.cftc.rows('cme-bitcoin', 'all', span, [
+        makeStored(
+          cftcUrl('133741', '2026-06-01', '2026-06-30'),
+          dates.map((d) => ({
+            cftc_contract_market_code: '133741',
+            market_and_exchange_names: 'BITCOIN - CHICAGO MERCANTILE EXCHANGE',
+            report_date_as_yyyy_mm_dd: `${d}T00:00:00.000`,
+          }))
+        ),
+      ]).problems;
+    expect(problems('2026-06-02', '2026-06-09', '2026-06-15', '2026-06-23', '2026-06-30')).toEqual([]);
+    expect(problems('2026-06-30')).toEqual(['first report 2026-06-30 is late']);
+    expect(problems('2026-06-02', '2026-06-09', '2026-06-23', '2026-06-30')).toEqual([
+      'reports missing between 2026-06-09 and 2026-06-23',
+    ]);
+    expect(problems('2026-06-02', '2026-06-09')).toEqual(['last report 2026-06-09 is early']);
   });
 
   it('requests exact CFTC URL, orders columns, quotes commas, and rejects bad exchange or 5000 rows', async () => {
@@ -390,6 +498,7 @@ describe('cftc source and publicationTime', () => {
       'report_date',
       'published_at',
       'published_source',
+      'first_published_at',
       'portal_created_at',
       'portal_updated_at',
       'cftc_contract_market_code',
@@ -476,7 +585,8 @@ describe('wiki source', () => {
     });
 
     expect(calls).toHaveLength(4);
-    expect(calls[1].accept404).toBe(true);
+    // The article itself must answer, a redirect may have no views at all.
+    expect(calls.slice(1).map((c) => c.accept404)).toEqual([false, true, true]);
     expect(calls[1].url).toBe(
       'https://wikimedia.org/api/rest_v1/metrics/pageviews/per-article/en.wikipedia/all-access/user/Bitcoin/daily/2026060100/2026060200'
     );
@@ -532,13 +642,36 @@ describe('wiki source', () => {
         }
         return makeStored(url, 'Not found', 404);
       })
-    ).rejects.toThrow(/no pageviews/i);
+    ).rejects.toThrow(/no views for the article/i);
+  });
+
+  it('needs the article to reach the last day with hardly a hole', async () => {
+    const span = spanFrom('2026-01-01', '2026-06-30');
+    const query = { query: { pages: [{ pageid: 1, ns: 0, title: 'Bitcoin' }] } };
+    const days = Array.from({ length: 181 }, (_, i) => new Date(span.fromMs + i * 86_400_000).toISOString().slice(0, 10));
+    const run = (kept: string[]) =>
+      SOURCES.wiki.fetchUnit('BTC', 'all', span, async (url) =>
+        makeStored(
+          url,
+          url.includes('w/api.php') ? query : { items: kept.map((d) => ({ timestamp: `${d.replace(/-/g, '')}00`, views: 1 })) }
+        )
+      );
+    await expect(run(days.slice(0, -1))).rejects.toThrow(/no views for 2026-06-30 yet/);
+    await expect(run(days.filter((_, i) => i < 50 || i >= 53))).rejects.toThrow(/lacks 3 of 181 days/);
+    // An article younger than the span starts late, which is not a hole.
+    const young = await run(days.slice(100));
+    expect(SOURCES.wiki.rows('BTC', 'all', span, young).problems).toEqual([]);
+    // The stored answers are judged again at every rebuild.
+    const holed = [young[0], { ...young[1], body: JSON.stringify({ items: [{ timestamp: '2026063000', views: 1 }, { timestamp: '2026010100', views: 1 }] }) }];
+    expect(SOURCES.wiki.rows('BTC', 'all', span, holed).problems[0]).toMatch(/lacks 179 of 181 days/);
+    const gone = [young[0], { ...young[1], status: 404, body: 'x' }];
+    expect(SOURCES.wiki.rows('BTC', 'all', span, gone).problems[0]).toMatch(/no views for the article/);
   });
 
   it('flags conflicting duplicate rows in cftc', () => {
-    const span = spanFrom('2026-06-01', '2026-06-30');
+    const span = spanFrom('2026-06-30', '2026-06-30');
     const parsed = SOURCES.cftc.rows('cme-bitcoin', 'all', span, [
-      makeStored('https://example.com', [
+      makeStored(cftcUrl('133741', '2026-06-30', '2026-06-30'), [
         {
           cftc_contract_market_code: '133741',
           market_and_exchange_names: 'BITCOIN - CHICAGO MERCANTILE EXCHANGE',

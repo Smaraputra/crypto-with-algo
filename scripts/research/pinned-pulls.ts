@@ -27,6 +27,7 @@ import {
   formatCsvRow,
   formatUtcDate,
   parseUtcDate,
+  unitWindow,
   type PullSource,
   type Span,
   type StoredResponse,
@@ -39,6 +40,13 @@ const REQUEST_TIMEOUT_MS = 30_000;
 const MAX_RETRY_AFTER_SEC = 300;
 const READ_CHUNK_BYTES = 1024 * 1024;
 const ROW_FLUSH_BATCH = 512;
+
+/**
+ * The longest run of absent grid steps a monthly unit may hold, edges included. A truncated or empty
+ * answer leaves one long hole, while minutes without a trade are scattered. Minutes for candles,
+ * hours for dvol.
+ */
+export const DEFAULT_MAX_GAP_STEPS: Record<PullSource['name'], number> = { candles: 240, dvol: 12, cftc: 0, wiki: 0 };
 
 export const RETRY_WAITS_MS = [2_000, 4_000, 8_000, 16_000, 32_000, 64_000] as const;
 
@@ -63,6 +71,7 @@ export interface PullManifest {
   to: string;
   createdAt: string;
   rev: string | null;
+  maxGapSteps: number;
 }
 
 function compareStrings(a: string, b: string): number {
@@ -288,6 +297,7 @@ type ParsedCli =
       dir: string;
       from: string;
       to: string;
+      maxGapSteps: number | null;
     }
   | {
       cmd: 'verify' | 'rebuild';
@@ -314,7 +324,7 @@ function parseCli(argv: string[], nowMs: number): ParsedCli {
     idx++;
   }
 
-  const allowedFlags = cmd === 'fetch' ? new Set(['dir', 'from', 'to']) : new Set(['dir']);
+  const allowedFlags = cmd === 'fetch' ? new Set(['dir', 'from', 'to', 'max-gap-steps']) : new Set(['dir']);
   const flags = new Map<string, string>();
 
   while (idx < argv.length) {
@@ -368,7 +378,13 @@ function parseCli(argv: string[], nowMs: number): ParsedCli {
     throw new Error(`--to (${to}) must be strictly before today's UTC date (${todayUtc})`);
   }
 
-  return { cmd: 'fetch', name, dir, from, to };
+  const rawGap = flags.get('max-gap-steps');
+  if (rawGap !== undefined && !(/^\d{1,6}$/.test(rawGap) && Number(rawGap) <= 100_000)) {
+    throw new Error(`--max-gap-steps must be a whole number from 0 to 100000, got "${rawGap}"`);
+  }
+  const maxGapSteps = rawGap === undefined ? null : Number(rawGap);
+
+  return { cmd: 'fetch', name, dir, from, to, maxGapSteps };
 }
 
 // ---------------------------------------------------------------------------
@@ -413,7 +429,8 @@ function deriveSeriesCsv(
   source: PullSource,
   series: string,
   span: Span,
-  writeOutPath: string | null
+  writeOutPath: string | null,
+  maxGapSteps: number
 ): SeriesDerivationResult {
   const units = source.units(series, span);
   const hash = createHash('sha256');
@@ -481,11 +498,6 @@ function deriveSeriesCsv(
             missingSteps += Math.max(0, Math.round((key - prevKeyForSteps) / DAY_MS) - 1);
             prevKeyForSteps = key;
           }
-        } else if (stepMs > 0) {
-          if (prevKeyForSteps !== null) {
-            missingSteps += Math.max(0, Math.round((key - prevKeyForSteps) / stepMs) - 1);
-          }
-          prevKeyForSteps = key;
         }
 
         chunkLines.push(formatCsvRow(row));
@@ -496,6 +508,31 @@ function deriveSeriesCsv(
       }
       if (chunkLines.length > 0) {
         emitChunk(chunkLines.join(''));
+      }
+
+      // Monthly units sit on a grid, so what is absent counts from the unit's own edges.
+      if (source.name === 'dvol' || source.name === 'candles') {
+        const { windowStart, windowEnd } = unitWindow(unit, span);
+        const expected = Math.round((windowEnd - windowStart) / stepMs);
+        missingSteps += Math.max(0, expected - result.rows.length);
+        // A sentinel on each side makes the unit's edges count like any other hole.
+        let previous = windowStart - stepMs;
+        let longest = 0;
+        let longestFrom = windowStart;
+        for (const key of [...result.keys, windowEnd]) {
+          const absent = Math.round((key - previous) / stepMs) - 1;
+          if (absent > longest) {
+            longest = absent;
+            longestFrom = previous + stepMs;
+          }
+          previous = key;
+        }
+        if (longest > maxGapSteps) {
+          problems.push(
+            `${series} ${unit}: ${longest} steps absent in a row from ${new Date(longestFrom).toISOString()}, ` +
+              `over the allowed ${maxGapSteps}. Delete raw/${series}/${unit}.jsonl.gz to fetch it again.`
+          );
+        }
       }
     }
 
@@ -538,6 +575,10 @@ function deriveSeriesCsv(
 // Commands: fetch, verify, rebuild
 // ---------------------------------------------------------------------------
 
+function manifestText(manifest: PullManifest): string {
+  return JSON.stringify(manifest, null, 2) + '\n';
+}
+
 function readAndValidateManifest(dir: string): PullManifest {
   const manifestPath = join(dir, 'pull.json');
   const raw = readFileSync(manifestPath, 'utf8');
@@ -552,7 +593,8 @@ function readAndValidateManifest(dir: string): PullManifest {
     typeof parsed.to !== 'string' ||
     parseUtcDate(parsed.from) === null ||
     parseUtcDate(parsed.to) === null ||
-    parsed.from > parsed.to
+    parsed.from > parsed.to ||
+    typeof parsed.maxGapSteps !== 'number'
   ) {
     throw new Error('Invalid pull.json manifest');
   }
@@ -585,7 +627,17 @@ async function runFetch(
       );
       return 64;
     }
+    if (args.maxGapSteps !== null && args.maxGapSteps !== existing.maxGapSteps) {
+      deps.log(`max gap steps changed from ${existing.maxGapSteps} to ${args.maxGapSteps}`);
+      writeAtomicRename(manifestPath, manifestText({ ...existing, maxGapSteps: args.maxGapSteps }));
+    }
   } else {
+    const stray: string[] = [];
+    walkRelativeFiles(dir, 'raw', stray);
+    if (stray.length > 0) {
+      deps.log(`raw files without pull.json (their span is unknown): ${stray[0]}`);
+      return 64;
+    }
     const rev = process.env.RECORDER_REV?.trim() || null;
     const manifest: PullManifest = {
       schema: 1,
@@ -594,9 +646,15 @@ async function runFetch(
       to,
       createdAt: new Date(deps.now()).toISOString(),
       rev,
+      maxGapSteps: args.maxGapSteps ?? DEFAULT_MAX_GAP_STEPS[name],
     };
-    writeAtomicLink(manifestPath, Buffer.from(JSON.stringify(manifest, null, 2) + '\n', 'utf8'));
+    writeAtomicLink(manifestPath, Buffer.from(manifestText(manifest), 'utf8'));
   }
+
+  // From here the folder changes, so an earlier list of hashes no longer vouches for it.
+  const shaPath = join(dir, 'SHA256SUMS');
+  if (existsSync(shaPath)) unlinkSync(shaPath);
+  const { maxGapSteps } = readAndValidateManifest(dir);
 
   const client = new PinnedPullHttpClient(source.minGapMs, {
     fetchFn: deps.fetchFn,
@@ -631,14 +689,8 @@ async function runFetch(
     }
   }
 
-  const shaPath = join(dir, 'SHA256SUMS');
   if (anyUnitFailed) {
-    if (existsSync(shaPath)) unlinkSync(shaPath);
     return 2;
-  }
-
-  if (existsSync(shaPath)) {
-    unlinkSync(shaPath);
   }
 
   const summaryLines: string[] = [];
@@ -646,7 +698,7 @@ async function runFetch(
     const csvPath = join(dir, 'rows', `${series}.csv`);
     let derived: SeriesDerivationResult;
     try {
-      derived = deriveSeriesCsv(dir, source, series, span, csvPath);
+      derived = deriveSeriesCsv(dir, source, series, span, csvPath, maxGapSteps);
     } catch (err) {
       deps.log(`error building rows for ${series}: ${err instanceof Error ? err.message : String(err)}`);
       return 1;
@@ -830,7 +882,7 @@ function runRebuild(dir: string, log: (msg: string) => void): number {
   for (const series of source.series) {
     let derived: SeriesDerivationResult;
     try {
-      derived = deriveSeriesCsv(dir, source, series, span, null);
+      derived = deriveSeriesCsv(dir, source, series, span, null, manifest.maxGapSteps);
     } catch (err) {
       log(`error rebuilding ${series}: ${err instanceof Error ? err.message : String(err)}`);
       failed = true;
