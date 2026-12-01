@@ -7,10 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Added: evidence map of the trial ledger
+### Added: evidence map of the trial ledger and a dataset manifest
 - **Why:** a later screen of new inputs must know which combinations of input, horizon and target the 4,535 recorded trials have already read. No return was read to build it and the ledger is unchanged.
 - **Map (`scripts/research/evidence-map.json`):** every trial of each of the 24 ledger entries in one cell, each cell with its evidence and a confidence: 2,417 counted from code or lock, 71 stated by a record, 1,562 a reading of the split or label, 485 that the record does not allow to be split. A cell with trials is already read. A zero cell is not proof that nothing was read.
 - **Checks (`evidence-map.test.ts`):** one entry per ledger entry with the same count, the total equal to `ledgerTotal()`, a fixed vocabulary, cited source lines that exist, and the Lighter grid's 2,064 trials re-derived from the constants of its lock. The map was drafted by a model from the records, and the smaller entries were read through once by the session that committed it. The 1,562 judgement trials are not independently checked.
+- **Manifest (`dataset-manifest.json`, `dataset-manifest.test.ts`):** 104 datasets held, recording or planned, with span, cadence, universe, location, hash, whether it can be rebuilt and which ledger entries read it. Unknown values are null. A read-only look on 2026-12-01 found every listed production file or folder (seven had moved to the 2026-11-22 housekeeping backup and are listed there). No hash or size was recomputed and the research server was not looked at. 14 held datasets have no hash on record.
 
 ### Added: a macro event calendar and a census of the stored Binance liquidations (data only, nothing judged)
 - **Why:** the state layer of the horizon concept needs a calendar of scheduled macro releases, and the liquidation orders the market recorder has stored since 2026-10-08 had never been read. Both are return-free: no price series is read, no rule is judged, the ledger is unchanged.
