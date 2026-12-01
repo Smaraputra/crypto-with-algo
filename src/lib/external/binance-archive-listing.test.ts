@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { describe, it, expect, vi, afterEach } from 'vitest';
 
-import { listKeys, listPrefixes, parseS3Listing } from './binance-archive-listing';
+import { listKeys, listObjects, listPrefixes, parseS3Listing, parseS3Objects } from './binance-archive-listing';
 
 function page(opts: {
   prefixes?: string[];
@@ -106,6 +106,30 @@ describe('listing pagination', () => {
     );
     expect(await listKeys('data/x/', { retryBaseMs: 0 })).toEqual(['k1', 'k2', 'k3']);
     expect(markers).toEqual([null, 'k2']);
+  });
+
+  it('lists files with their sizes across pages', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (url: string) => {
+        const marker = new URL(url).searchParams.get('marker');
+        return new Response(marker ? page({ keys: ['k3'] }) : page({ keys: ['k1', 'k2'], truncated: true }), {
+          status: 200,
+        });
+      })
+    );
+    expect(await listObjects('data/x/', { retryBaseMs: 0 })).toEqual([
+      { key: 'k1', size: 1 },
+      { key: 'k2', size: 1 },
+      { key: 'k3', size: 1 },
+    ]);
+  });
+
+  it('reads sizes, decodes names and refuses an entry without a size', () => {
+    expect(parseS3Objects('<Contents><Key>a&amp;b.zip</Key><Size>4096</Size></Contents>')).toEqual([
+      { key: 'a&b.zip', size: 4096 },
+    ]);
+    expect(() => parseS3Objects('<Contents><Key>a.zip</Key></Contents>')).toThrow(/without a key and a size/);
   });
 
   it('retries a 5xx and then succeeds', async () => {
