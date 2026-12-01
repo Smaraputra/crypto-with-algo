@@ -960,4 +960,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    # `-m` runs this file as `__main__`, while a study imports `sandbox.runner`. Calling the imported module
+    # keeps one set of result classes, otherwise the runner refuses a study's own records.
+    from sandbox import runner
+
+    raise SystemExit(runner.main())

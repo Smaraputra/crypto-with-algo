@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import runpy
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -14,7 +15,7 @@ import pytest
 
 from r4 import data as r4_data
 from r4 import stats as r4_stats
-from sandbox import HISTORY_END, HISTORY_END_MS
+from sandbox import HISTORY_END, HISTORY_END_MS, runner
 from sandbox.bars import read_funding_file
 from sandbox.causality import CausalCase, CausalityError
 from sandbox.runlog import INTENTS_FILE, MARK, RUNS_FILE, LedgerCount, funnel, ledger_count, read_jsonl
@@ -693,6 +694,21 @@ def test_rows_refused_at_the_history_end_are_logged_and_a_pulled_dataset_is_a_de
 
     rows, _bad = read_jsonl(out_dir / RUNS_FILE)
     assert [row["afterEndRows"] for row in rows] == [expected]
+
+
+def test_command_line_entry_runs_the_imported_module(monkeypatch: pytest.MonkeyPatch) -> None:
+    # `python -m sandbox.runner` must not score studies with its own `__main__` copy of the result classes.
+    calls: list[object] = []
+
+    def fake_main(argv: object = None) -> int:
+        calls.append(argv)
+        return 7
+
+    monkeypatch.setattr(runner, "main", fake_main)
+    with pytest.warns(RuntimeWarning), pytest.raises(SystemExit) as exit_info:
+        runpy.run_module("sandbox.runner", run_name="__main__")
+    assert exit_info.value.code == 7
+    assert calls == [None]
 
 
 def test_plan_accepts_a_span_ending_at_the_history_end() -> None:
