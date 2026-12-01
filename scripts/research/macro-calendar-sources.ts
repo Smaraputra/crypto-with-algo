@@ -1,0 +1,172 @@
+/**
+ * The pinned sources of the macro event calendar (`macro-calendar.ts`).
+ *
+ * Every entry is an Internet Archive copy named by its capture second (`/web/<YYYYMMDDhhmmss>id_/`, which serves
+ * the bytes as archived) together with the SHA-256 of its decoded body. The builder refuses a body with another
+ * digest, so a rebuild reads exactly the pages the committed calendar was built from.
+ *
+ * To add a source: add its capture time with an empty digest, run the builder once with `--cache` on a scratch
+ * folder, copy the digest it prints, and add the page (gzip) to `macro-calendar-pages/`.
+ */
+
+export type Series = 'CPI' | 'NFP';
+export type SourceType = 'bls_schedule' | 'bls_archive' | 'fomc_calendar' | 'fomc_release';
+export interface SourceDef {
+  id: string;
+  type: SourceType;
+  series: Series | null;
+  url: string;
+  /** SHA-256 (hex) of the decoded body. */
+  sha256: string;
+  /** `fomc_release` only: the date in the page address, `YYYY-MM-DD`. */
+  date: string | null;
+}
+
+type Pin = readonly [captureTime: string, sha256: string];
+
+const WAYBACK = 'https://web.archive.org/web/';
+const CPI_SCHEDULE_URL = 'https://www.bls.gov/schedule/news_release/cpi.htm';
+const NFP_SCHEDULE_URL = 'https://www.bls.gov/schedule/news_release/empsit.htm';
+const CPI_ARCHIVE_URL = 'https://www.bls.gov/bls/news-release/cpi.htm';
+const NFP_ARCHIVE_URL = 'https://www.bls.gov/bls/news-release/empsit.htm';
+const FOMC_CALENDAR_URL = 'https://www.federalreserve.gov/monetarypolicy/fomccalendars.htm';
+const FOMC_RELEASE_URL = (ymd: string, letter: string): string => `https://www.federalreserve.gov/newsevents/pressreleases/monetary${ymd}${letter}.htm`;
+
+const CPI_SCHEDULES: readonly Pin[] = [
+  ['20191216023559', '66e0d3dcf81ad96aab70c4656c61406e6d3d5ad5bc897c55107b89acda26f5e9'],
+  ['20201223200317', '76d28e1b22ce3e50f4acbad44b13bad6237334a87026481816a31aec39c01179'],
+  ['20220108094312', '53f3989b8ea74cde7362e00f0106fb6e533e58426554333372c32164bda93e68'],
+  ['20230104040906', 'd5a18fdd42b79ca63a8ebc93060597191c08dfc425c8f4530cf0e02c0456bc84'],
+  ['20240104231820', '4fbfc0da3044c791ed2635960459a0a9ac8a07d20d25426e6b73aef1405d6a91'],
+  ['20241231173152', '943d94b06c85b547713f32e68bb514149d9d22b9ff92f549633182e890b98b69'],
+  ['20251020220641', '1f738e9ec3ac812d6cc78b0dd55c766a03e085eb6b0e3372389f54903f22f8e0'],
+  ['20251113143722', '1f738e9ec3ac812d6cc78b0dd55c766a03e085eb6b0e3372389f54903f22f8e0'],
+  ['20251206065300', 'f438037f8984732ae62fbc3b1cfc1041d14a4e33386b00d20efc82235a1f58ee'],
+  ['20260207070202', '9d3db688d242ada9f42b57275fa92ee5ac882541f4d2bf7fc07d48b6827daf5d'],
+  ['20260305210123', '273ee78602405934eb8f23af2d7da5af28624cf0b38fe3a7aa2125b82f03fb0e'],
+  ['20260731041423', '8d913d32582b1739b360cf82eda2dbcb24a9d78e533e7c4b9e7b7c29e729c05c'],
+  ['20261124115522', '03d8ae706002d30efe72ab92b71902a4a58d3f5b17a7fcc5b06eafc2a1ee752f'],
+];
+
+const NFP_SCHEDULES: readonly Pin[] = [
+  ['20191216030043', 'be2d59a70e420254c6b46ef047135a092811e9510c16fb1032e25c4e9178b677'],
+  ['20201210210550', '798fe19220fa7a3457786ee4b0f72fe44d1fdfe02c66da33811df3700cd77796'],
+  ['20211202191023', 'e092d367ef112a8ec7a670a551aefde65a66a9187e8d67e0e826694849a50ff7'],
+  ['20230101123540', 'd81824373ea6bea767a7358802f445e75b0152c33ba53274d7f1df0d0f5a3220'],
+  ['20240104231820', '670fdf79486c7ac13a2e4af89b4d1e0570e044aadc45ca2fa004cc7f66f70a93'],
+  ['20241231173155', 'f0ade86c897e3e7b64db2d326387e76c9f5c341c01936a63188015e403a170ca'],
+  ['20251118191021', 'c5df0f6c541aa73a9f30056e85215d20ad0688b4d38f41702b235cab25206fbb'],
+  ['20251123023725', '6ae82ecc38015c02586179a7e314b96e3d7c3555dfb383e93461830422b381d3'],
+  ['20260104120716', '6ae82ecc38015c02586179a7e314b96e3d7c3555dfb383e93461830422b381d3'],
+  ['20260130204053', '732b50584397b28398ada4aa55b4199475ff99e64f9d32fdb87da56561ae5094'],
+  ['20260207205057', 'aa9ba85be82e6c89ac9b18896dcba012bfccbddc95c9d39d7ff36d88e773720e'],
+  ['20260306155637', '0e1fa2327ee50aa91989328aa7d8e98facb60864ba6b29f9c6d27e234cfe970a'],
+  ['20260731041428', '95cbd6a2cd1744e9eb2afbc9d21a1bbb066a1d91fc3aac2bf9b1e38215919855'],
+  ['20261115120556', '939d7d01d2d4e136e54f7fec49ea3108e73dfcf9f50dba383fc7c723e21a556e'],
+];
+
+const CPI_ARCHIVES: readonly Pin[] = [
+  ['20261103104645', 'a6c6595103212f19425d454b5fa4b58f63eb4e037a5da6659b9f787c8e449b2b'],
+];
+
+const NFP_ARCHIVES: readonly Pin[] = [
+  ['20261114175948', '876329bf65bbcd0b5640b9ff04307a5d79779fbd696ce36a6865c9b11b2203ef'],
+];
+
+const FOMC_CALENDARS: readonly Pin[] = [
+  ['20191215231307', 'a6a72d8e2a3964beece91cae5cff835ffa5b492d3bf73a63adb28a439f725958'],
+  ['20201214202453', 'ca1b5ed1f68feaced9a3b5801f624a2dd7cd4dfab5a4b317c099e04718f30e45'],
+  ['20211215181537', 'e245d4ea0e0906d60b4d58721f9d2a797eff9c7ed2ce0c5d1d881b74f5a3d2ab'],
+  ['20221215000229', 'c26482f21a20244e74eca5f6aab4e202ddd5eddb5b0bd5d46aca1f775c45a034'],
+  ['20231214224617', '62fae6ad1a6067d02452321d2c2652e1ac823eed4ce82b69e958cdf179eb69a4'],
+  ['20241215165539', 'b8ab3ef221433f0b83f5ad50284a49512c9165c9f2f1c1aa1f6bf85907126461'],
+  ['20251212042603', '2b43e7a0ad6b7c0862a97a902e0e0c9e111cb99900550c4272f38ca4186a9be9'],
+  ['20261129003402', '75c4b31899cc2cadae218602b00b5685e54648d0caaa04765cad6324d0118e9e'],
+];
+
+/**
+ * The Fed monetary press release pages a release time is read from: `[date in the address, capture time, sha256]`,
+ * with the letter of the address when it is not `a`.
+ */
+const FOMC_RELEASES: readonly (readonly [ymd: string, captureTime: string, sha256: string, letter?: string])[] = [
+  ['20200129', '20261111055754', 'ff1deeba7a764e1a164c1a3fe1526c3fb3504cc69dc2da753e5f80187187a83c'],
+  ['20200303', '20261109175733', '96348cb12d3ecab69d605a33d5de3bb617a777090ed98ac0ffb5adcc92ee69e0'],
+  ['20200315', '20261116015716', '7803bc6dbcac7c139ae134887b3a7a8f81b44d3b6fea18a7094c5a3e15cf350e'],
+  ['20200319', '20261108063927', 'a0d9f623db92d5ea3b401f9576f667bbad5e83bc1d843eded642c1674bad2d69', 'b'],
+  ['20200323', '20261109175732', '002edf8f969dfd0b50716dfe54815d0b828edbc6c89fa48368e37c9228cc160f'],
+  ['20200331', '20261009022956', '30361277d9b01cbb2eb7cc5ef1c50ee89b7ca898bd71ed18b2ab1f4cf4ecc75a'],
+  ['20200429', '20261111055654', '9c159e621b19803d51c6edf449a65cd218d69e20c78ab79ba9c6f17b2c2adcb3'],
+  ['20200610', '20261109175732', 'b54dd461c381ecf8a70746a8cb1bc4fa18736db2abbda3d14fe00f777b94e9a0'],
+  ['20200729', '20261111060252', 'e2fceaf6c517e2e86c3d00bc3cfb875f9295e254700fe45d4dff4d41543a4b24'],
+  ['20200827', '20261111055643', 'a52fa42d6bb14be31d95f9e78c778e181ab4c3d37921c7f07448f8c96230906c'],
+  ['20200916', '20261116013836', 'c8b34cd37feb22a6a802b6ff82809fbb32f7e91e89ce9673e6ae876603fb8915'],
+  ['20201105', '20261111060123', '56fd56ef41953b5d7ddf0515f002e25860be1e4cadc41b657035f06b28130529'],
+  ['20201216', '20261109175732', 'e30437a4bbeb6029c2da22c2fef9b6337830c5b2a5f4ece532eee1a94f9ccd80'],
+  ['20210127', '20261109175732', '40038f95ca1c2f102a8b8f78cbaea4d8ddc1f12860391ba4c0efd1f776fefe07'],
+  ['20210317', '20261111060314', '0dc1ebfdae4d50ccf921adfd12a4f57d4fc817204f3ab0b23688a255e53a6384'],
+  ['20210428', '20261116005430', '98d3ba90848a8e923689c84c1275d6b3c3ae98efb5dfecb98086f9da0b4de6d8'],
+  ['20210616', '20261109175732', '72fba8587b32d676f42cf4e601e40c8eb8a7dda2a0b347672d40f3dcdd5c5a69'],
+  ['20210728', '20261115232747', '9f9be2a257b06ef1e76e92152044c8e842b12f82800070d3f781d9fd5d90ec8d'],
+  ['20210922', '20261111060220', '3dc59fff0393004151029c9c81f652572a0d2095d26e72f5976e3e98d4d7547b'],
+  ['20211103', '20261110020356', 'a56f3f4814f3b8bc9aeaebcb4a655e4adae23ec4a646ac0ab1d6c86defcd5ab3'],
+  ['20211215', '20261109175733', '8ab02e549f93bbfa325000480e2398725fd768b91ccb9f0d7b82d6c11a63500b'],
+  ['20220126', '20261116112916', '0f761a571dbf9ecbc33c960e26c09cff29e8aff866246640671a876fb15841b6'],
+  ['20220316', '20261111025207', 'd24b6044563b30014bc7a8c1252f96f19ee51652b6398a4912b2b32cb4d8bc42'],
+  ['20220504', '20261110020356', 'bf7187ff44591cb8805a0507c4f726c46afbb4a96ef1cddfa2394819102fce67'],
+  ['20220615', '20261111033226', '9ed9ca27250fe05220a8412d8a338be5133f08fde0f7e26de0a0cea8ea16f70d'],
+  ['20220727', '20261116011943', '0fe084793a80959524b0c70e694a06dd29f426592d4eb9a15c7a474d614052c1'],
+  ['20220921', '20261109175732', 'd6520ca3f740d696a3fe6ce7fc95c094594d736d46ec62ea6bd72607a8ad4a6e'],
+  ['20221102', '20261109175732', 'b6989b25a2290b1046eeb98553cf5a3174b3fc2a6a96262138e9e94bee1553b2'],
+  ['20221214', '20261107000722', '48edc0cfc7448600ebb92905686e6a5edbe36a7e01802744a476d647ba2c4563'],
+  ['20230201', '20261115170718', '7611f856955bb244c1344ab80a3d5fd97d769597d6116f79e9f292d6625a5424'],
+  ['20230322', '20261102113507', '6fe8ae97acc6f788ea76c0b4bab71668e6906e6cbede60f5ea79aa0371eb8680'],
+  ['20230503', '20261115083848', '2caf72c3183cd421340220945c4998ca7fa29dbed3815cc9f28f10198d551e0a'],
+  ['20230614', '20261028141956', 'd4f87a82ec27ebcb6bed57411e61537b4cb2be540a53023ff1d47aff5be072a7'],
+  ['20230726', '20261117075417', '26bcce2f1bc5c3984d0ca2ba09d6397bd9638927c13a111d6b4f654b49ec040c'],
+  ['20230920', '20261029153805', 'f3b2102a1a939eb75f271860c18df69e795c046fb12f04d2d40c86fea6baa39b'],
+  ['20231101', '20261107125639', 'e92a3584ce23391b14a3b992593dd0ff348f90293d04c6af156718cd926ed727'],
+  ['20231213', '20261118083552', '4f6dbc0913964b54515ce7a4fa72b8206679d790bf5417e29d51fcad9248edd2'],
+  ['20240131', '20261111055941', 'b774a386623d4e7dbe14e758b45ac152cb3e96dd99ce13d4629ee94b6cb7846e'],
+  ['20240320', '20261102182410', '203f6043166d45afdde47efd33f0894d4b6cbb3c635c5b9b9089fd313a9b24cd'],
+  ['20240501', '20261020174959', '98626ca9e20a278dfa6b3c406efcefc954c72ab356e5df178be1814c28804a94'],
+  ['20240612', '20261002081531', '159e1c582d8e868a5f2e9809dba3c231b60d6ba0051f3236f6754f8718ee6b94'],
+  ['20240731', '20261027162204', 'fb41f0908b40ec54f87a4662b7ecbd6399a4e2abc1026c4ef34c19115c3af7e5'],
+  ['20240918', '20261105223530', '02aff6962dd8662eb84c06e48b0db6ebcd826cb35ac9f6c55804a950eadc46fe'],
+  ['20241107', '20261111055631', '895bc7720b74733c7dcdf5a3afc7b0eca565e625169fbdc3d4ef3e752c25f14b'],
+  ['20241218', '20261030222652', 'db0bbee96856f0be518ba58ad33ed54bcf791da579022c58661b2b7544ccc7a2'],
+  ['20250129', '20261107111019', '800ffb943e8e29bc08baa37b6932b11e0195a56260990efe9c37f17a73f82c10'],
+  ['20250319', '20261111055525', '4bc88b125dc4eb02c4cefbb68b983a423261fea2f266102a245565fc9532bca9'],
+  ['20250507', '20261117212242', 'e482f798a64e8637d59251880bec8c54e88ca01a7f4f531cc60d03cfb88839b5'],
+  ['20250618', '20261106192949', '2aae0f7d0b4e59cd28f80dceb52312e125b70f7ed5cc4cbbde5db45dbc22bc8a'],
+  ['20250730', '20261112190546', 'f4b8668a9f0656268cce12b3050aa5201c10278e5e53b7067e66c67672cc6fd7'],
+  ['20250822', '20261029230922', '69f6b71774d00a37f15c78ba70a59ad01088ddcb893b4465192d4b30a28de720'],
+  ['20250917', '20261017211948', '20e965268fe558e74554c72ec22d224fd2c555ddb445388e135809d4551c5337'],
+  ['20251029', '20261101152833', '3e209ded9ba0accd4299a9e792bc1fe904d9196564baf99aec5ea25eb867e76e'],
+  ['20251210', '20261111215010', '744cd402e63291320d4120650f6b8d15e144e3e899561becf998065e55786839'],
+  ['20260128', '20261118070507', '6f8eae998fa3c73e7a455e34ebcdb7d4ab77ac314b7af8d7b41e1a63b1fac990'],
+  ['20260318', '20261026172919', '5b47c4b08e588086ad89c15d70ab81d158dae0385ee1de7651af39624dfc3d24'],
+  ['20260429', '20261107111019', '23ac94acef31e45141101c3e2792c1d170f12fb5095863edee4c82a5e0f49b60'],
+  ['20260617', '20261110014645', 'a6dec64e90a32e08049ff66397c15f701b5db0ea65766bd695ed7fb5c578cd6e'],
+  ['20260729', '20261118005724', '38e237aababa2d283d41d877c72b5c9a5e1e83a1e8b6b295e567440947ea8ecc'],
+  ['20260916', '20261122110259', '4635288da01dcadd5c9da7a5245f7eddda5744b08c3ea767a7442399b2307108'],
+  ['20261028', '20261125185405', '145197f9e5616e9cb6d62ad8a96c7413f1c52713a8e5a20a5f2bc875459fb874'],
+];
+
+const pinned = (prefix: string, type: SourceType, series: Series | null, pageUrl: string, pins: readonly Pin[]): SourceDef[] =>
+  pins.map(([ts, sha256]) => ({ id: `${prefix}-${ts}`, type, series, url: `${WAYBACK}${ts}id_/${pageUrl}`, sha256, date: null }));
+
+export const SOURCES: readonly SourceDef[] = [
+  ...pinned('bls-cpi-schedule', 'bls_schedule', 'CPI', CPI_SCHEDULE_URL, CPI_SCHEDULES),
+  ...pinned('bls-nfp-schedule', 'bls_schedule', 'NFP', NFP_SCHEDULE_URL, NFP_SCHEDULES),
+  ...pinned('bls-cpi-archive', 'bls_archive', 'CPI', CPI_ARCHIVE_URL, CPI_ARCHIVES),
+  ...pinned('bls-nfp-archive', 'bls_archive', 'NFP', NFP_ARCHIVE_URL, NFP_ARCHIVES),
+  ...pinned('fomc-calendar', 'fomc_calendar', null, FOMC_CALENDAR_URL, FOMC_CALENDARS),
+  ...FOMC_RELEASES.map(([ymd, ts, sha256, letter = 'a']): SourceDef => ({
+    id: `fomc-release-${ymd}${letter === 'a' ? '' : letter}-${ts}`,
+    type: 'fomc_release',
+    series: null,
+    url: `${WAYBACK}${ts}id_/${FOMC_RELEASE_URL(ymd, letter)}`,
+    sha256,
+    date: `${ymd.slice(0, 4)}-${ymd.slice(4, 6)}-${ymd.slice(6, 8)}`,
+  })),
+];
