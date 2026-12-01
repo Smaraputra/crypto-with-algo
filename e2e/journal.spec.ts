@@ -18,7 +18,8 @@ test.describe('Journal page (authenticated)', () => {
       await expect(viewGroup.getByRole('radio', { name: 'Trades', exact: true })).toBeVisible();
       await expect(viewGroup.getByRole('radio', { name: 'Stats', exact: true })).toBeVisible();
 
-      const notesLink = page.getByRole('link', { name: 'Notes', exact: true });
+      // In the page only: until the session has loaded, the top bar offers a Notes link too.
+      const notesLink = page.getByRole('main').getByRole('link', { name: 'Notes', exact: true });
       await expect(notesLink).toBeVisible();
       await expect(notesLink).toHaveAttribute('href', '/journal/notes');
 

@@ -3,7 +3,7 @@ import { test, expect } from '@playwright/test';
 /**
  * The admin-only, read-only trader area (/trader). Owner rule: "no trade actions should happen in the website".
  *
- * ADMIN_EMAIL is not set in the E2E environment, so the Playwright user is never the admin and the
+ * The E2E ADMIN_EMAIL matches no test user, so the Playwright user is never the admin and the
  * admin-branch tests skip, as in calibration.spec.ts. The first tests run unconditionally and assert
  * whichever branch is taken, so a gate regression cannot pass unnoticed. Nothing asserts a trader figure:
  * the E2E database holds no trader rows.
