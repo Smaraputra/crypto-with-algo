@@ -847,7 +847,8 @@ function archiveObjectUrl(key: string): string {
 
 async function fetchBufferWithRetry(url: string, deps: Required<MainDeps>): Promise<Buffer> {
   let lastError: unknown = null;
-  for (let attempt = 0; attempt <= RETRY_WAITS_MS.length; attempt++) {
+  // One attempt per wait, then a last one with nothing after it.
+  for (const waitMs of [...RETRY_WAITS_MS, null]) {
     try {
       const res = await deps.fetchFn(url, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
       if (res.ok) return Buffer.from(await res.arrayBuffer());
@@ -860,9 +861,7 @@ async function fetchBufferWithRetry(url: string, deps: Required<MainDeps>): Prom
       if (hasErrorTag(error, 'non-retryable-http')) throw error;
       lastError = error;
     }
-    if (attempt < RETRY_WAITS_MS.length) {
-      await deps.sleep(RETRY_WAITS_MS[attempt]);
-    }
+    if (waitMs !== null) await deps.sleep(waitMs);
   }
   throw lastError instanceof Error ? lastError : new Error(`Failed to fetch ${url}`);
 }
@@ -1433,7 +1432,7 @@ function runVerify(args: Extract<CliArgs, { command: 'verify' }>, deps: Required
     const nonEmpty = rawSums === '' ? [] : lines;
     for (let i = 0; i < nonEmpty.length; i++) {
       const line = nonEmpty[i];
-      const match = /^([0-9a-fA-F]{64})  (.+)$/.exec(line);
+      const match = /^([0-9a-fA-F]{64}) {2}(.+)$/.exec(line);
       if (!match) {
         problems.push(`Malformed line ${i + 1} in SHA256SUMS: ${line}`);
         continue;
