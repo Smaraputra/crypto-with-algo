@@ -3,11 +3,14 @@ import { ADMIN_ONLY, isAdminUser } from './helpers/admin';
 import { mockSymbols } from './helpers/live-data';
 
 test.describe('Journal page (authenticated)', () => {
-  test('lands on /market for a non-admin, or renders for the admin', async ({ page }) => {
+  test('lands on /market for a non-admin, or renders for the admin', async ({ page, request }) => {
+    // The branch comes from the API, not from the address: the page streams behind a loading screen, so the address
+    // still reads /journal until a non-admin's redirect has arrived.
+    const admin = await isAdminUser(request);
     await page.goto('/journal', { waitUntil: 'domcontentloaded' });
-    await page.waitForURL(/\/(journal|market)/, { timeout: 30000 });
+    await page.waitForURL(admin ? /\/journal/ : /\/market/, { timeout: 30000 });
 
-    if (page.url().includes('/journal')) {
+    if (admin) {
       await expect(page.getByRole('heading', { name: 'Journal', exact: true })).toBeVisible();
 
       const viewGroup = page.getByRole('group', { name: 'View', exact: true });
@@ -22,7 +25,6 @@ test.describe('Journal page (authenticated)', () => {
       const topBar = page.getByRole('navigation', { name: 'Desktop primary' });
       await expect(topBar.getByRole('link', { name: 'Journal', exact: true })).toBeVisible();
     } else {
-      expect(page.url()).toContain('/market');
       await expect(page.getByRole('heading', { name: 'Journal', exact: true })).toHaveCount(0);
     }
   });

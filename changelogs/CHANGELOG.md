@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed: E2E failed on every ready pull request
+- **Cause:** the CI end to end job set no `ADMIN_EMAIL`. Since the admin-only tier of 2026-11-22 an admin route then answers 500, `e2e/helpers/admin.ts` reads anything but 401 as "the test user is the admin", the admin specs ran instead of skipping, and the trader read route test saw 500 where it expects 401 (35 failures on PR #230). No job had run between 2026-11-21 and 2026-12-01, so it did not show earlier.
+- **Fix:** the job sets an address that no test user has (`ci-admin@example.invalid`).
+- **Journal redirect test:** it read the address while it still said `/journal`, before a non-admin's redirect had arrived, and failed. It now takes the branch from the API and waits for that address, so a non-admin who is given the page now fails it.
+
 ### Added: a macro event calendar and a census of the stored Binance liquidations (data only, nothing judged)
 - **Why:** the state layer of the horizon concept needs a calendar of scheduled macro releases, and the liquidation orders the market recorder has stored since 2026-10-08 had never been read. Both are return-free: no price series is read, no rule is judged, the ledger is unchanged.
 - **Calendar:** `scripts/research/macro-calendar.ts` builds `scripts/research/macro-calendar.json` from 98 Internet Archive copies pinned by capture second and SHA-256 (`macro-calendar-sources.ts`): the BLS schedule pages and lists of archived releases for the CPI and the Employment Situation, the Fed's FOMC calendar, and the press release page of every FOMC statement. 252 scheduled events from 2020-01-10 to 2027-12-10 with their UTC time, whether a source confirms the release, and the capture time of the earliest copy that listed the date. Separate lists hold the unscheduled FOMC actions (the March 2020 emergency statements with their stated times), what was listed and did not happen (the March 2020 meeting, the October 2025 CPI and jobs report, a withdrawn December 2027 meeting) and the October 2027 strategy meeting. BLS and FRED refuse scripted requests, which is why the archive copies are the source.
