@@ -4,6 +4,10 @@ The owner opened all history to the sandbox on 2026-12-01. The export readers th
 `include_holdout_a` and `include_lockbox` as required keyword arguments, so every study states in its
 config what it reads. With `include_holdout_a=True` the file is read without r4's holdout filter and
 without its read ledger, which belongs to the closed Round 4 track.
+
+No reader returns a row at or after `HISTORY_END_MS`, nor a bar that closes after it. Such rows are
+dropped and counted (`after_end_rows`), because an export may legitimately hold later data. No argument
+turns this off.
 """
 
 from __future__ import annotations
@@ -20,6 +24,7 @@ import numpy as np
 import pandas as pd
 
 from r4 import data as r4_data
+from sandbox import HISTORY_END_MS
 from sandbox.series import as_ms
 
 DAY_MS = 86_400_000
@@ -39,6 +44,8 @@ INTERVAL_MS = {
     "1d": DAY_MS,
     "1w": WEEK_MS,
 }
+# Every interval an export can hold. `resample` does not offer 3m or 3d.
+_SPAN_MS = {**INTERVAL_MS, "3m": 180_000, "3d": 3 * DAY_MS}
 BAR_COLUMNS = ("openTime", "open", "high", "low", "close", "volume", "quoteVolume", "trades", "takerBuyVolume")
 
 _EXPORT_BAR_FLOAT_FIELDS = (
@@ -87,12 +94,21 @@ class Loaded:
     path: str
     holdout_a_rows: int
     lockbox_rows: int
+    after_end_rows: int
 
 
 def _require_bool(value: object, name: str) -> bool:
     if type(value) is not bool:
         raise TypeError(f"{name} must be a bool, got {type(value).__name__}")
     return value
+
+
+def _before_end(raw: pd.DataFrame, span_ms: int = 1) -> tuple[pd.DataFrame, int]:
+    """Drop export rows that reach past the end of the sandbox's history, and count them."""
+    if raw.empty or "t" not in raw.columns:
+        return raw, 0
+    keep = as_ms(raw["t"], "t") + span_ms <= HISTORY_END_MS
+    return raw[keep].copy(), int((~keep).sum())
 
 
 def _empty_bars_frame() -> pd.DataFrame:
@@ -171,8 +187,15 @@ def load_export_bars(
         if not include_lockbox and not raw.empty and "t" in raw.columns:
             raw = raw[raw["t"] < r4_data.LOCKBOX_START].copy()
 
+    raw, after_end_rows = _before_end(raw, _SPAN_MS[interval])
     if raw.empty:
-        return Loaded(frame=_empty_bars_frame(), path=rel_path, holdout_a_rows=0, lockbox_rows=0)
+        return Loaded(
+            frame=_empty_bars_frame(),
+            path=rel_path,
+            holdout_a_rows=0,
+            lockbox_rows=0,
+            after_end_rows=after_end_rows,
+        )
     if "t" not in raw.columns:
         raise ValueError(f"missing 't' column in {rel_path}")
 
@@ -188,7 +211,13 @@ def load_export_bars(
     holdout_end = r4_data.holdout_a_end(market, interval)
     holdout_a_rows = int((frame["openTime"] < holdout_end).sum())
     lockbox_rows = int((frame["openTime"] >= r4_data.LOCKBOX_START).sum())
-    return Loaded(frame=frame, path=rel_path, holdout_a_rows=holdout_a_rows, lockbox_rows=lockbox_rows)
+    return Loaded(
+        frame=frame,
+        path=rel_path,
+        holdout_a_rows=holdout_a_rows,
+        lockbox_rows=lockbox_rows,
+        after_end_rows=after_end_rows,
+    )
 
 
 def load_export_funding(directory: str | Path, symbol: str, *, include_lockbox: bool) -> Loaded:
@@ -200,8 +229,15 @@ def load_export_funding(directory: str | Path, symbol: str, *, include_lockbox: 
         raise FileNotFoundError(str(file_path))
 
     raw = r4_data.load_funding(directory, symbol, allow_lockbox=include_lockbox, cache_dir=None).rows
+    raw, after_end_rows = _before_end(raw)
     if raw.empty:
-        return Loaded(frame=_empty_funding_frame(), path=rel_path, holdout_a_rows=0, lockbox_rows=0)
+        return Loaded(
+            frame=_empty_funding_frame(),
+            path=rel_path,
+            holdout_a_rows=0,
+            lockbox_rows=0,
+            after_end_rows=after_end_rows,
+        )
     if "t" not in raw.columns:
         raise ValueError(f"missing 't' column in {rel_path}")
 
@@ -217,7 +253,13 @@ def load_export_funding(directory: str | Path, symbol: str, *, include_lockbox: 
     frame = frame.sort_values("time", kind="mergesort").reset_index(drop=True)
 
     lockbox_rows = int((frame["time"] >= r4_data.LOCKBOX_START).sum())
-    return Loaded(frame=frame, path=rel_path, holdout_a_rows=0, lockbox_rows=lockbox_rows)
+    return Loaded(
+        frame=frame,
+        path=rel_path,
+        holdout_a_rows=0,
+        lockbox_rows=lockbox_rows,
+        after_end_rows=after_end_rows,
+    )
 
 
 def load_export_metrics(directory: str | Path, symbol: str, *, include_lockbox: bool) -> Loaded:
@@ -229,12 +271,14 @@ def load_export_metrics(directory: str | Path, symbol: str, *, include_lockbox: 
         raise FileNotFoundError(str(file_path))
 
     raw = r4_data.load_metrics(directory, symbol, allow_lockbox=include_lockbox, cache_dir=None).rows
+    raw, after_end_rows = _before_end(raw)
     if raw.empty:
         return Loaded(
             frame=_empty_metrics_frame(_EXPORT_METRICS_FLOAT_COLUMNS),
             path=rel_path,
             holdout_a_rows=0,
             lockbox_rows=0,
+            after_end_rows=after_end_rows,
         )
     if "t" not in raw.columns:
         raise ValueError(f"missing 't' column in {rel_path}")
@@ -249,7 +293,13 @@ def load_export_metrics(directory: str | Path, symbol: str, *, include_lockbox: 
     frame = frame.sort_values("time", kind="mergesort").reset_index(drop=True)
 
     lockbox_rows = int((frame["time"] >= r4_data.LOCKBOX_START).sum())
-    return Loaded(frame=frame, path=rel_path, holdout_a_rows=0, lockbox_rows=lockbox_rows)
+    return Loaded(
+        frame=frame,
+        path=rel_path,
+        holdout_a_rows=0,
+        lockbox_rows=lockbox_rows,
+        after_end_rows=after_end_rows,
+    )
 
 
 def parse_archive_time(text: str) -> int:
@@ -331,11 +381,17 @@ def read_kline_file(path: str | Path) -> pd.DataFrame:
     trades_list: list[float] = []
     taker_buy_volumes: list[float] = []
     dropped_rows = 0
+    after_end_rows = 0
 
     for line_no, fields in _iter_data_rows(p):
         if len(fields) < 6:
             raise ValueError(f"{p.name} line {line_no}: expected at least 6 fields, got {len(fields)}")
         t_ms = parse_archive_time(fields[0])
+        # Field 6 is the close time, so a weekly bar that opens in October and closes later is refused too.
+        close_ms = parse_archive_time(fields[6]) if len(fields) > 6 else t_ms
+        if max(t_ms, close_ms) >= HISTORY_END_MS:
+            after_end_rows += 1
+            continue
         open_val = _parse_float(fields[1])
         high_val = _parse_float(fields[2])
         low_val = _parse_float(fields[3])
@@ -358,6 +414,7 @@ def read_kline_file(path: str | Path) -> pd.DataFrame:
     if not open_times:
         frame = _empty_bars_frame()
         frame.attrs["dropped_rows"] = dropped_rows
+        frame.attrs["after_end_rows"] = after_end_rows
         return frame
 
     frame = pd.DataFrame(
@@ -374,6 +431,7 @@ def read_kline_file(path: str | Path) -> pd.DataFrame:
         }
     )
     frame.attrs["dropped_rows"] = dropped_rows
+    frame.attrs["after_end_rows"] = after_end_rows
     return frame
 
 
@@ -381,9 +439,11 @@ def read_kline_files(paths: Iterable[str | Path]) -> pd.DataFrame:
     """Read and merge raw Binance archive kline files, deduplicating identical overlaps."""
     frames: list[pd.DataFrame] = []
     total_dropped = 0
+    total_after_end = 0
     for path in paths:
         df = read_kline_file(path)
         total_dropped += int(df.attrs.get("dropped_rows", 0))
+        total_after_end += int(df.attrs.get("after_end_rows", 0))
         if not df.empty:
             frames.append(df)
 
@@ -391,6 +451,7 @@ def read_kline_files(paths: Iterable[str | Path]) -> pd.DataFrame:
         frame = _empty_bars_frame()
         frame.attrs["dropped_rows"] = total_dropped
         frame.attrs["duplicate_rows"] = 0
+        frame.attrs["after_end_rows"] = total_after_end
         return frame
 
     combined = pd.concat(frames, ignore_index=True)
@@ -417,6 +478,7 @@ def read_kline_files(paths: Iterable[str | Path]) -> pd.DataFrame:
 
     combined.attrs["dropped_rows"] = total_dropped
     combined.attrs["duplicate_rows"] = duplicate_rows
+    combined.attrs["after_end_rows"] = total_after_end
     return combined
 
 
@@ -427,11 +489,15 @@ def read_funding_file(path: str | Path) -> pd.DataFrame:
     rates: list[float] = []
     interval_hours: list[float] = []
     dropped_rows = 0
+    after_end_rows = 0
 
     for line_no, fields in _iter_data_rows(p):
         if len(fields) < 3:
             raise ValueError(f"{p.name} line {line_no}: expected at least 3 fields, got {len(fields)}")
         t_ms = parse_archive_time(fields[0])
+        if t_ms >= HISTORY_END_MS:
+            after_end_rows += 1
+            continue
         ih = _parse_float(fields[1])
         rate = _parse_float(fields[2])
         if not math.isfinite(rate):
@@ -444,6 +510,7 @@ def read_funding_file(path: str | Path) -> pd.DataFrame:
     if not times:
         frame = _empty_funding_frame()
         frame.attrs["dropped_rows"] = dropped_rows
+        frame.attrs["after_end_rows"] = after_end_rows
         return frame
 
     frame = pd.DataFrame(
@@ -454,6 +521,7 @@ def read_funding_file(path: str | Path) -> pd.DataFrame:
         }
     )
     frame.attrs["dropped_rows"] = dropped_rows
+    frame.attrs["after_end_rows"] = after_end_rows
     return frame
 
 
@@ -465,21 +533,28 @@ def read_metrics_file(path: str | Path) -> pd.DataFrame:
     p = Path(path)
     times: list[int] = []
     cols: dict[str, list[float]] = {name: [] for name in _ARCHIVE_METRICS_FLOAT_COLUMNS}
+    after_end_rows = 0
 
     for line_no, fields in _iter_data_rows(p):
         if len(fields) < 8:
             raise ValueError(f"{p.name} line {line_no}: expected at least 8 fields, got {len(fields)}")
-        times.append(parse_archive_time(fields[0]))
+        t_ms = parse_archive_time(fields[0])
+        if t_ms >= HISTORY_END_MS:
+            after_end_rows += 1
+            continue
+        times.append(t_ms)
         for idx, name in enumerate(_ARCHIVE_METRICS_FLOAT_COLUMNS, start=2):
             cols[name].append(_parse_float(fields[idx]))
 
     if not times:
-        return _empty_metrics_frame(_ARCHIVE_METRICS_FLOAT_COLUMNS)
-
-    data: dict[str, object] = {"time": np.array(times, dtype=np.int64)}
-    for name in _ARCHIVE_METRICS_FLOAT_COLUMNS:
-        data[name] = np.array(cols[name], dtype=np.float64)
-    return pd.DataFrame(data)
+        frame = _empty_metrics_frame(_ARCHIVE_METRICS_FLOAT_COLUMNS)
+    else:
+        data: dict[str, object] = {"time": np.array(times, dtype=np.int64)}
+        for name in _ARCHIVE_METRICS_FLOAT_COLUMNS:
+            data[name] = np.array(cols[name], dtype=np.float64)
+        frame = pd.DataFrame(data)
+    frame.attrs["after_end_rows"] = after_end_rows
+    return frame
 
 
 def resample(bars: pd.DataFrame, from_interval: str, to_interval: str) -> tuple[pd.DataFrame, int]:

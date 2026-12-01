@@ -33,7 +33,7 @@ import numpy as np
 import r4
 from r4 import data as r4_data
 from r4 import stats as r4_stats
-from sandbox import causality, runlog
+from sandbox import HISTORY_END, HISTORY_END_MS, causality, runlog
 from sandbox.series import as_ms
 
 INPUTS = (
@@ -363,6 +363,8 @@ def validate_plan(planned: Sequence[Planned]) -> None:
             raise RunnerError(f"Record {item.record_id!r}: invalid span: {exc}") from exc
         if int(span_ms[0]) >= int(span_ms[1]):
             raise RunnerError(f"Record {item.record_id!r}: span start must be < end")
+        if int(span_ms[1]) > HISTORY_END_MS:
+            raise RunnerError(f"Record {item.record_id!r}: span ends after the sandbox's history end {HISTORY_END}")
 
         if not isinstance(item.input, str) or item.input not in INPUTS:
             raise RunnerError(f"Record {item.record_id!r}: unknown input {item.input!r}")
@@ -617,6 +619,7 @@ def _build_row(
         "datasets": [dict(d) for d in datasets],
         "include_holdout_a": include_holdout_a,
         "include_lockbox": include_lockbox,
+        "historyEnd": HISTORY_END,
         "universe": item.universe,
         "span": [int(item.span[0]), int(item.span[1])],
         "input": item.input,
@@ -664,6 +667,7 @@ def _render_report(
         [
             f"| include_holdout_a | {include_holdout_a} |",
             f"| include_lockbox | {include_lockbox} |",
+            f"| history end (exclusive) | {HISTORY_END} |",
             f"| seed | {seed} |",
         ]
     )
@@ -782,6 +786,7 @@ def run_study(
         "datasets": [dict(d) for d in datasets],
         "include_holdout_a": include_holdout_a,
         "include_lockbox": include_lockbox,
+        "historyEnd": HISTORY_END,
         "planned": [
             {"recordId": item.record_id, "kind": item.kind, "configurations": item.configurations} for item in planned
         ],

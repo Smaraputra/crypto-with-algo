@@ -14,6 +14,7 @@ import pytest
 
 from r4 import data as r4_data
 from r4 import stats as r4_stats
+from sandbox import HISTORY_END, HISTORY_END_MS
 from sandbox.causality import CausalCase, CausalityError
 from sandbox.runlog import INTENTS_FILE, MARK, RUNS_FILE, LedgerCount, funnel, ledger_count, read_jsonl
 from sandbox.runner import (
@@ -28,6 +29,7 @@ from sandbox.runner import (
     fingerprint,
     r4_digest,
     run_study,
+    validate_plan,
 )
 
 START_MS = 1_700_000_000_000
@@ -223,6 +225,7 @@ def test_full_run_writes_logs_report_and_charges_configurations(tmp_path: Path) 
         assert row["include_holdout_a"] is True
         assert row["include_lockbox"] is False
         assert row["span"] == [START_MS, END_MS]
+        assert row["historyEnd"] == HISTORY_END
         assert row["error"] is None
 
     assert run_rows[1]["figures"][0]["p"] == pytest.approx(0.005)
@@ -231,6 +234,7 @@ def test_full_run_writes_logs_report_and_charges_configurations(tmp_path: Path) 
     intent = intent_rows[0]
     assert intent["mark"] == MARK
     assert intent["runId"] == record.run_id
+    assert intent["historyEnd"] == "2026-11-01T00:00:00Z"
     assert intent["planned"] == [
         {"recordId": "desc-1", "kind": "descriptive", "configurations": 0},
         {"recordId": "trial-1", "kind": "trial", "configurations": 2},
@@ -241,6 +245,7 @@ def test_full_run_writes_logs_report_and_charges_configurations(tmp_path: Path) 
     report_lines = (record.run_dir / "report.md").read_text(encoding="utf-8").splitlines()
     assert report_lines[0] == f"# Sandbox run {record.run_id}"
     assert MARK in report_lines
+    assert f"| history end (exclusive) | {HISTORY_END} |" in report_lines
     assert "## Extra Section" in report_lines
 
     result_json = json.loads((record.run_dir / "result.json").read_text(encoding="utf-8"))
@@ -355,6 +360,7 @@ def test_bad_config_refuses_without_writing(tmp_path: Path, mutate: Callable[[di
         [_base_planned(kind="trial", configurations=0)],
         [_base_planned(kind="descriptive", configurations=1)],
         [_base_planned(span=(END_MS, START_MS))],
+        [_base_planned(span=(START_MS, HISTORY_END_MS + 1))],
     ],
 )
 def test_bad_plan_refuses_without_writing(tmp_path: Path, bad_plan: list[Planned]) -> None:
@@ -645,6 +651,10 @@ def test_config_hash_ignores_path_and_tracks_seed() -> None:
 
     assert config_hash(cfg_a) == config_hash(cfg_b)
     assert config_hash(cfg_a) != config_hash(cfg_c)
+
+
+def test_plan_accepts_a_span_ending_at_the_history_end() -> None:
+    validate_plan([_base_planned(span=(START_MS, HISTORY_END_MS))])
 
 
 def test_random_series_passes_circular_block_null_at_nominal_rate() -> None:

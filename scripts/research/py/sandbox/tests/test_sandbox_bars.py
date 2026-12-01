@@ -13,6 +13,7 @@ import pandas as pd
 import pytest
 
 from r4.data import LOCKBOX_START, PERP_INTRADAY_END, SPOT_DAILY_END
+from sandbox import HISTORY_END, HISTORY_END_MS
 from sandbox.bars import (
     BAR_COLUMNS,
     DAY_MS,
@@ -584,3 +585,97 @@ def test_12_resample_refusals() -> None:
     dup = pd.concat([base, base], ignore_index=True)
     with pytest.raises(ValueError, match="duplicate"):
         resample(dup, "1h", "4h")
+
+
+def test_13_export_readers_refuse_rows_past_the_history_end(tmp_path: Path) -> None:
+    assert HISTORY_END == "2026-11-01T00:00:00Z"
+    assert HISTORY_END_MS == 1_793_491_200_000
+    ds_dir = tmp_path / "ds"
+    _write_manifest(ds_dir)
+    last_day = HISTORY_END_MS - DAY_MS
+    last_hour = HISTORY_END_MS - HOUR_MS
+    monday_of_the_last_week = HISTORY_END_MS - 6 * DAY_MS  # 2026-10-26, closes 2026-11-02
+    _write_jsonl_gz(ds_dir / "candles/BTCUSDT/1d.jsonl.gz", [_bar_row(last_day, 10.0), _bar_row(HISTORY_END_MS, 20.0)])
+    _write_jsonl_gz(ds_dir / "perp/BTCUSDT/1h.jsonl.gz", [_bar_row(last_hour, 10.0), _bar_row(HISTORY_END_MS, 20.0)])
+    _write_jsonl_gz(ds_dir / "candles/BTCUSDT/1w.jsonl.gz", [_bar_row(monday_of_the_last_week, 10.0)])
+
+    # Both flags open everything else, and the end of history still holds.
+    for market, interval, expected in (("spot", "1d", last_day), ("perp", "1h", last_hour)):
+        for include_holdout_a in (False, True):
+            res = load_export_bars(
+                ds_dir,
+                "BTCUSDT",
+                interval,
+                market=market,
+                include_holdout_a=include_holdout_a,
+                include_lockbox=True,
+            )
+            assert res.frame["openTime"].tolist() == [expected]
+            assert res.after_end_rows == 1
+
+    weekly = load_export_bars(ds_dir, "BTCUSDT", "1w", market="spot", include_holdout_a=True, include_lockbox=True)
+    assert len(weekly.frame) == 0
+    assert tuple(weekly.frame.columns) == BAR_COLUMNS
+    assert weekly.after_end_rows == 1
+
+    _write_jsonl_gz(
+        ds_dir / "funding/BTCUSDT/settlements.jsonl.gz",
+        [
+            {"t": HISTORY_END_MS - 1, "rate": 0.0001, "intervalHours": 8},
+            {"t": HISTORY_END_MS, "rate": 0.0002, "intervalHours": 8},
+        ],
+    )
+    funding = load_export_funding(ds_dir, "BTCUSDT", include_lockbox=True)
+    assert funding.frame["time"].tolist() == [HISTORY_END_MS - 1]
+    assert funding.after_end_rows == 1
+
+    _write_jsonl_gz(
+        ds_dir / "metrics/BTCUSDT/5m.jsonl.gz",
+        [{"t": HISTORY_END_MS - 300_000, "openInterest": 1.0}, {"t": HISTORY_END_MS, "openInterest": 2.0}],
+    )
+    metrics = load_export_metrics(ds_dir, "BTCUSDT", include_lockbox=True)
+    assert metrics.frame["time"].tolist() == [HISTORY_END_MS - 300_000]
+    assert metrics.after_end_rows == 1
+
+
+def test_14_archive_readers_refuse_rows_past_the_history_end(tmp_path: Path) -> None:
+    def line(open_text: str, close_text: str, close: str = "11.0") -> str:
+        return f"{open_text},10.0,12.0,9.0,{close},50.0,{close_text},550.0,12,5.0,500.0,0"
+
+    last_day = HISTORY_END_MS - DAY_MS
+    monday = HISTORY_END_MS - 6 * DAY_MS
+    csv = tmp_path / "klines.csv"
+    csv.write_text(
+        "\n".join(
+            [
+                line(str(last_day), str(HISTORY_END_MS - 1)),
+                line(str(HISTORY_END_MS), str(HISTORY_END_MS + DAY_MS - 1)),
+                # Microsecond stamps, and a price that is not read because the time is refused first.
+                line(f"{HISTORY_END_MS}000", f"{HISTORY_END_MS + DAY_MS - 1}999", close=""),
+                line(str(monday), str(monday + 7 * DAY_MS - 1)),
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    bars = read_kline_file(csv)
+    assert bars["openTime"].tolist() == [last_day]
+    assert bars.attrs["after_end_rows"] == 3
+    assert bars.attrs["dropped_rows"] == 0
+    merged = read_kline_files([csv, csv])
+    assert merged["openTime"].tolist() == [last_day]
+    assert merged.attrs["after_end_rows"] == 6
+
+    funding_csv = tmp_path / "funding.csv"
+    funding_csv.write_text(f"{HISTORY_END_MS - 1},8,0.0001\n{HISTORY_END_MS + 5},8,0.0002\n", encoding="utf-8")
+    funding = read_funding_file(funding_csv)
+    assert funding["time"].tolist() == [HISTORY_END_MS - 1]
+    assert funding.attrs["after_end_rows"] == 1
+
+    metrics_csv = tmp_path / "metrics.csv"
+    metrics_csv.write_text(
+        "2026-10-31 23:55:00,BTCUSDT,1,2,3,4,5,6\n2026-11-01 00:00:00,BTCUSDT,1,2,3,4,5,6\n", encoding="utf-8"
+    )
+    metrics = read_metrics_file(metrics_csv)
+    assert metrics["time"].tolist() == [HISTORY_END_MS - 300_000]
+    assert metrics.attrs["after_end_rows"] == 1
