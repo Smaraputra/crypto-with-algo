@@ -44,7 +44,7 @@ from sandbox.atlas import (
     pooled_per_bar,
     shape_stats,
     table1,
-    table2,
+    table2_full,
     table3_lateness,
     table3_overlap,
 )
@@ -640,6 +640,17 @@ def _add_vol_tercile(episodes: pd.DataFrame, data: dict[str, CoinData]) -> pd.Da
     return episodes.assign(volTercile=tercile, volSource=pd.Series(source, index=episodes.index, dtype="str"))
 
 
+def _bar_groups(coin: CoinData, bars: pd.DataFrame) -> dict[str, np.ndarray]:
+    """The UTC year of every bar and the volatility tercile known at its open (-1 unknown), for Table 2."""
+    open_time = bars["openTime"].to_numpy(dtype=np.int64)
+    found = vol_tercile(_spliced(coin, "1h"), _spliced(coin, "1d"), at_times=open_time)
+    tercile = found["volTercile"].to_numpy(dtype=np.float64)
+    return {
+        "year": open_time.astype("datetime64[ms]").astype("datetime64[Y]").astype(np.int64) + 1970,
+        "volTercile": np.where(np.isnan(tercile), -1.0, tercile).astype(np.int64),
+    }
+
+
 def _check_table1(episodes: pd.DataFrame, first_table: pd.DataFrame, keys: Sequence[tuple[str, str]]) -> None:
     """The pooled episode counts of Table 1 must add up to the catalogue rows."""
     pooled = first_table[first_table["symbol"] == "ALL"]
@@ -675,9 +686,12 @@ def _describe(data: dict[str, CoinData], inputs: Inputs) -> dict[str, pd.DataFra
         tables["table3_overlap"].append(_tag(table3_overlap(episodes, bar_counts), era, timeframe))
         late = table3_lateness(episodes, segment.bars)
         tables["table3_lateness"].append(_tag(late, era, timeframe))
+        bar_groups = {symbol: _bar_groups(data[symbol], bars) for symbol, bars in segment.bars.items()}
         for symbol in ("ALL", *segment.bars):
             of_symbol = episodes if symbol == "ALL" else episodes[episodes["symbol"] == symbol]
-            by_group = table2(of_symbol, of_symbol["volTercile"].to_numpy(dtype=np.float64))
+            members = bar_groups if symbol == "ALL" else {symbol: bar_groups[symbol]}
+            terciles = of_symbol["volTercile"].to_numpy(dtype=np.float64)
+            by_group = table2_full(of_symbol, terciles, members, timeframe)
             by_group.insert(0, "symbol", symbol)
             tables["table2"].append(_tag(by_group, era, timeframe))
             summary = lateness_summary(late if symbol == "ALL" else late[late["symbol"] == symbol])

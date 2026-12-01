@@ -23,6 +23,7 @@ from sandbox.atlas import (
     state_masks,
     table1,
     table2,
+    table2_full,
     table3_lateness,
     table3_overlap,
 )
@@ -580,3 +581,30 @@ def test_8_shape_stats_counts_zero_for_an_expected_symbol_without_episodes() -> 
     empty = result[result["symbol"] == "EMPTY"]
     assert (empty[empty["feature"] == "count"]["value"] == 0.0).all()
     assert empty[empty["feature"] != "count"]["value"].isna().all()
+
+
+def test_9_table2_full_shares_and_counts_by_year_and_tercile() -> None:
+    # Ten hourly bars, five in 2024 and five in 2025, and one up state over bars 3 to 6.
+    episodes = _episodes([("X", "D2", 20, 1, 3, 3, 6, True, 0.1, 1.0, 2024)])
+    groups = {"X": {"year": np.array([2024] * 5 + [2025] * 5), "volTercile": np.array([-1] * 2 + [1] * 8)}}
+
+    result = table2_full(episodes, np.array([1.0]), groups, "1h")
+
+    first = _row(result, definition="D2_20", group="year", value=2024)
+    assert first["exposureBars"] == 5
+    assert first["episodes"] == 1
+    _assert_figures(first, {"shareUp": 0.4, "shareDown": 0.0, "shareNeither": 0.6, "barsP50": 4.0})
+    assert first["perYear"] == pytest.approx(365.25 * 24 / 5)
+
+    # A year with bars and no episode keeps its row.
+    second = _row(result, definition="D2_20", group="year", value=2025)
+    assert second["episodes"] == 0
+    assert second["perYear"] == 0.0
+    _assert_figures(second, {"shareUp": 0.4, "shareNeither": 0.6, "barsP50": math.nan})
+
+    calm = _row(result, definition="D2_20", group="volTercile", value=1)
+    assert calm["exposureBars"] == 8
+    _assert_figures(calm, {"shareUp": 0.5})
+    unknown = _row(result, definition="D2_20", group="volTercile", value=-1)
+    assert unknown["episodes"] == 0
+    assert len(result) == 4 * len(DEFINITION_COLUMNS)

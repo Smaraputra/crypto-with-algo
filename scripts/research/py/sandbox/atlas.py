@@ -338,6 +338,56 @@ def table2(episodes: pd.DataFrame, vol_tercile: np.ndarray) -> pd.DataFrame:
     return pd.DataFrame(rows, columns=list(_TABLE2_COLUMNS))
 
 
+def table2_full(
+    episodes: pd.DataFrame,
+    vol_tercile: np.ndarray,
+    bar_groups: dict[str, dict[str, np.ndarray]],
+    interval: str,
+) -> pd.DataFrame:
+    """Table 2 as Table 1 split by year and by volatility tercile, pooled over the symbols of `bar_groups`.
+
+    `bar_groups` holds, per symbol, one `year` and one `volTercile` value (-1 unknown) for every bar. A group
+    with bars and no episode keeps its row, with a count of 0.
+    """
+    step = _interval_ms(interval)
+    bar_counts = {symbol: len(groups["year"]) for symbol, groups in bar_groups.items()}
+    masks = _masks_by_symbol(episodes, bar_counts)
+
+    rows: list[dict[str, object]] = []
+    for group in ("year", "volTercile"):
+        values = sorted({value for groups in bar_groups.values() for value in groups[group].tolist()})
+        for definition in DEFINITION_COLUMNS:
+            for value in values:
+                total = up = down = neither = 0
+                for symbol, groups in bar_groups.items():
+                    inside = groups[group] == value
+                    up_mask, down_mask = masks[symbol][definition]
+                    total += int(inside.sum())
+                    up += int((up_mask & inside).sum())
+                    down += int((down_mask & inside).sum())
+                    neither += int((inside & ~(up_mask | down_mask)).sum())
+                rows.append(
+                    {
+                        "definition": definition,
+                        "group": group,
+                        "value": value,
+                        "exposureBars": total,
+                        "shareUp": up / total,
+                        "shareDown": down / total,
+                        "shareNeither": neither / total,
+                    }
+                )
+    keys = {"definition": "str", "group": "str", "value": "int64"}
+    exposure = pd.DataFrame(rows).astype(keys)
+    # The key types are set on both sides: a table without a single episode would otherwise hold objects.
+    counted = table2(episodes, vol_tercile).astype(keys)
+    out = exposure.merge(counted, on=list(keys), how="left", validate="one_to_one")
+    out["episodes"] = out["episodes"].fillna(0).astype(np.int64)
+    out["perYear"] = out["episodes"] / (out["exposureBars"] * step / YEAR_MS)
+    leading = ["definition", "group", "value", "exposureBars", "episodes", "perYear"]
+    return out[[*leading, "shareUp", "shareDown", "shareNeither", *_QUARTILE_COLUMNS]]
+
+
 def _overlap_counts(masks_a: Masks, masks_b: Masks) -> tuple[int, int]:
     """Bars where both definitions hold the same side, and bars where either holds any side."""
     up_a, down_a = masks_a
