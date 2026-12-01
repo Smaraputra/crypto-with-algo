@@ -273,9 +273,15 @@ def test_1_a_coin_without_a_spot_file_has_no_spot_era(tmp_path: Path) -> None:
         assert list(inputs[("perp", timeframe)].bars) == SYMBOLS
         step = {"1h": HOUR_MS, "4h": FOUR_HOURS_MS, "1d": DAY_MS, "1w": 7 * DAY_MS}[timeframe]
         assert int(spot["openTime"].iloc[-1]) + step <= int(data["BTCUSDT"].bars["perp"][timeframe]["openTime"].iloc[0])
-    section = m1_atlas._left_out_section(m1_atlas._data_table(data, settings))
+    table = m1_atlas._data_table(data, settings)
+    section = m1_atlas._left_out_section(table)
     assert "- spot 4h ETHUSDT: left out (no spot file)" in section.splitlines()
     assert "- ETHUSDT 1d" in section.splitlines()
+    header = m1_atlas._spot_header(table)
+    assert header.startswith("Spot era dropped, so these spot rows hold fewer coins")
+    assert "ETHUSDT 4h (no spot file)" in header
+    assert "BTCUSDT" not in header
+    assert m1_atlas._spot_header(table[table["symbol"] == "BTCUSDT"]).startswith("Spot era dropped for no coin")
 
 
 # 2. Config refusals.
@@ -620,3 +626,4 @@ def test_7_funding_section_names_the_flagged_rows_first() -> None:
     assert "200 trades, 6 read funding not included, 3 of those" in flagged
     assert "FUNDING RULE CHECK" not in clear
     assert "100 trades, 1 read funding not included, 1 of those" in clear
+    assert "sum over table rows, a trade can appear in more than one row, not a portfolio figure" in clear

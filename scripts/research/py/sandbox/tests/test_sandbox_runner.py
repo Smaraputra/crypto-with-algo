@@ -199,6 +199,7 @@ def test_full_run_writes_logs_report_and_charges_configurations(tmp_path: Path) 
             ],
             sections=["## Extra Section\n\nObserved details."],
             artifacts=["notes.txt"],
+            header=["Header line for the reader."],
         )
 
     study = _Study(lambda _ctx: plans, _good_causal_cases, run_fn)
@@ -250,6 +251,9 @@ def test_full_run_writes_logs_report_and_charges_configurations(tmp_path: Path) 
     assert MARK in report_lines
     assert f"| history end (exclusive) | {HISTORY_END} |" in report_lines
     assert "## Extra Section" in report_lines
+    # The header comes before the first record, the sections after the records.
+    assert report_lines.index("Header line for the reader.") < report_lines.index("## desc-1")
+    assert report_lines.index("## desc-1") < report_lines.index("## Extra Section")
 
     result_json = json.loads((record.run_dir / "result.json").read_text(encoding="utf-8"))
     assert result_json["mark"] == MARK

@@ -134,6 +134,8 @@ class StudyOutput:
     results: list[Result]
     sections: list[str] = field(default_factory=list)
     artifacts: list[str] = field(default_factory=list)
+    # Printed at the top of the report, before any record: what a reader must know to read the tables.
+    header: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -675,6 +677,7 @@ def _render_report(
     rows: Sequence[dict[str, Any]],
     sections: Sequence[str],
     artifacts: Sequence[dict[str, Any]],
+    header: Sequence[str] = (),
 ) -> str:
     lines: list[str] = [
         f"# Sandbox run {run_id}",
@@ -699,8 +702,8 @@ def _render_report(
             f"| seed | {seed} |",
         ]
     )
-    for defect in _history_end_lines(after_end, kinds):
-        lines.extend(["", defect])
+    for note in [*_history_end_lines(after_end, kinds), *header]:
+        lines.extend(["", note])
 
     for item, row in zip(planned, rows, strict=True):
         start_iso = _ms_to_iso(item.span[0])
@@ -832,10 +835,10 @@ def run_study(
             raise RunnerError(f"run(context, planned) must return StudyOutput, got {type(study_output).__name__}")
         validate_results(planned, study_output.results)
 
-        if not isinstance(study_output.sections, (list, tuple)) or not all(
-            isinstance(s, str) for s in study_output.sections
-        ):
-            raise RunnerError("StudyOutput.sections must be a sequence of strings")
+        for name in ("sections", "header"):
+            texts = getattr(study_output, name)
+            if not isinstance(texts, (list, tuple)) or not all(isinstance(s, str) for s in texts):
+                raise RunnerError(f"StudyOutput.{name} must be a sequence of strings")
 
         artifact_entries = _resolve_artifacts(run_dir, study_output.artifacts)
         results_by_id = {res.record_id: res for res in study_output.results}
@@ -881,6 +884,7 @@ def run_study(
             rows=rows,
             sections=study_output.sections,
             artifacts=artifact_entries,
+            header=study_output.header,
         )
         (run_dir / "report.md").write_text(report_text, encoding="utf-8")
 

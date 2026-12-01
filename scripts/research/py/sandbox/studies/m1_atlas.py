@@ -810,7 +810,7 @@ def _funding_section(records: pd.DataFrame) -> str:
         f"Summed over the {len(perp)} perp rows of records.csv: {int(perp['trades'].sum())} trades, "
         f"{int(perp['fundingUncovered'].sum())} read funding not included, "
         f"{int(perp['fundingUncoveredAtChange'].sum())} of those sit at a funding interval change. "
-        "Rows of one timeframe hold overlapping trades, so a trade counts once in each row that holds it."
+        "This is a sum over table rows, a trade can appear in more than one row, not a portfolio figure."
     )
     if flagged:
         warning = (
@@ -900,6 +900,22 @@ def _left_out_section(table: pd.DataFrame) -> str:
         lines.extend(["", "Spot files that are missing, so the coin has no spot era there:", ""])
         lines.extend(f"- {row.symbol} {row.timeframe}" for row in missing.itertuples(index=False))
     return "\n".join(lines)
+
+
+def _spot_header(table: pd.DataFrame) -> str:
+    """For the top of the report: the coins whose spot era a row does not hold, and why."""
+    dropped = table[(table["era"] == "spot") & table["listed"] & ~table["inSegment"]]
+    if dropped.empty:
+        return "Spot era dropped for no coin: every spot row holds all the coins."
+    items = [
+        f"{row.symbol} {row.timeframe} "
+        f"({'no spot file' if row.spotFileMissing else f'{row.bars} spot bars before the perp'})"
+        for row in dropped.itertuples(index=False)
+    ]
+    return (
+        "Spot era dropped, so these spot rows hold fewer coins and say nothing about the coins left out: "
+        f"{'; '.join(items)}."
+    )
 
 
 def _threshold_section(thresholds: pd.DataFrame) -> str:
@@ -1070,7 +1086,7 @@ def run(context: Context, planned: list[Planned]) -> StudyOutput:
         config_section,
         _limits_section(settings),
     ]
-    return StudyOutput(results=results, sections=sections, artifacts=artifacts)
+    return StudyOutput(results=results, sections=sections, artifacts=artifacts, header=[_spot_header(data_table)])
 
 
 # Timing tool (clarification 24).
