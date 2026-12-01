@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed: local E2E runs without an admin address, and the Journal redirect test for an admin
+- **No `ADMIN_EMAIL`:** `playwright.config.ts` now sets an address no test user has, so a local run behaves like CI. `e2e/helpers/admin.ts` no longer reads a 5xx from the admin probe as "the test user is the admin": it fails the test and says why.
+- **Journal, as admin:** until the session has loaded, the top bar shows an admin the non-admin "Notes" link, so the test sometimes found two. It now looks for the link in the page itself.
+
 ### Fixed: E2E failed on every ready pull request
 - **Cause:** the CI end to end job set no `ADMIN_EMAIL`. Since the admin-only tier of 2026-11-22 an admin route then answers 500, `e2e/helpers/admin.ts` reads anything but 401 as "the test user is the admin", the admin specs ran instead of skipping, and the trader read route test saw 500 where it expects 401 (35 failures on PR #230). No job had run between 2026-11-21 and 2026-12-01, so it did not show earlier.
 - **Fix:** the job sets an address that no test user has (`ci-admin@example.invalid`).
