@@ -1,0 +1,1118 @@
+"""Study M1, run A: an atlas of trend and momentum episodes. SANDBOX, exploration, no claim.
+
+The signal coins of the research export: their perp bars, and their spot bars from before each perp existed.
+Rules and figures follow study brief M1 and its clarifications 1 to 24. `sandbox.runner` runs the study.
+Time one surrogate draw per era and timeframe first, from `scripts/research/py`:
+
+    python -m sandbox.studies.m1_atlas time --config CONFIG.json
+
+The environment variable M1_WORKERS (default 1) sets the number of worker processes. It is not part of the
+config, so it changes neither the config hash nor the ledger charge, and no result depends on it.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import multiprocessing
+import os
+import re
+import sys
+import time
+from collections.abc import Sequence
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import dataclass
+from datetime import UTC, datetime, timedelta
+from functools import lru_cache
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+from r4 import stats as r4_stats
+from sandbox import costs, runner
+from sandbox.atlas import (
+    against_band,
+    bar_returns,
+    catalogue,
+    lateness_summary,
+    outside_share_consistent,
+    pooled_per_bar,
+    shape_stats,
+    table1,
+    table2,
+    table3_lateness,
+    table3_overlap,
+)
+from sandbox.bars import INTERVAL_MS, WEEK_MS, load_export_bars, load_export_funding, resample
+from sandbox.causality import CausalCase
+from sandbox.episodes import (
+    D1_K,
+    D2_N,
+    D4_N,
+    D5_W,
+    channel_breakout,
+    directional_change,
+    known_states,
+    momentum_burst,
+    slope_state,
+    trend_scan,
+)
+from sandbox.measures import baseline_episodes, net_of_cost, rule_trades, trade_funding, vol_tercile
+from sandbox.runlog import MARK
+from sandbox.runner import MIN_NULL_DRAWS, Context, Planned, Result, Segment, StudyOutput, Year
+from sandbox.surrogates import BLOCK_BARS, joint_surrogates
+
+STUDY_RECORD = "m1-atlas"
+CONFIG_KEYS = (
+    "include_holdout_a",
+    "include_lockbox",
+    "seed",
+    "datasets",
+    "symbols",
+    "timeframes",
+    "draws",
+    "d3_draws_1h",
+)
+TIMEFRAMES = ("1h", "4h", "1d", "1w")
+VOL_TIMEFRAMES = ("1h", "1d")  # loaded even when not listed: the volatility tercile reads them
+HORIZONS = {"1h": "1h", "4h": "4h-8h", "1d": "1d", "1w": "ge-1w"}
+ERAS = ("perp", "spot")
+# Part of every surrogate seed. Changing a code changes every draw.
+ERA_CODES = {"perp": 0, "spot": 1}
+TIMEFRAME_CODES = {"1h": 0, "4h": 1, "1d": 2, "1w": 3}
+LAGS = (0, 1)
+BASELINE = "baseline"
+D3_COLUMN = "D3_0"
+NULL_NAME = "joint-block-shuffle"
+WORKERS_ENV = "M1_WORKERS"
+MIN_SEGMENT_BARS = 2
+SKIPPED_BLOCKS_FLAG = 0.25
+FUNDING_RULE_PERCENT = 1
+CASE_BARS = 4_000
+TERCILE_CASE_BARS = 10_000
+SPOT_NOTE = "perp cost applied to spot prices, no funding, short side not tradable at the time"
+
+CATALOGUE_FILE = "catalogue.parquet"
+TRADE_KEYS = ("bars", "trades", "openAtEnd", "meanNetPerTrade", "longNetPerBar", "shortNetPerBar")
+FUNDING_KEYS = (
+    "fundingCovered",
+    "fundingUncovered",
+    "fundingUncoveredAtChange",
+    "coveredNetPerTrade",
+    "coveredNetPerTradeWithFunding",
+)
+RECORD_COLUMNS = (
+    "recordId",
+    "kind",
+    "family",
+    "parameter",
+    "lag",
+    "timeframe",
+    "era",
+    "coins",
+    "observed",
+    "p",
+    "nullDraws",
+    "gross",
+    "net",
+    *TRADE_KEYS,
+    *FUNDING_KEYS,
+    "cost",
+    "note",
+)
+
+_EPOCH_UTC = datetime(1970, 1, 1, tzinfo=UTC)
+_WORKERS_RE = re.compile(r"[1-9][0-9]*")
+_WORKER_STATE: dict[str, Any] = {}
+
+
+@dataclass(frozen=True)
+class Settings:
+    """The validated config. `timeframes` is in the fixed order, `first_timeframe` as the config lists it."""
+
+    dataset_id: str
+    symbols: tuple[str, ...]
+    timeframes: tuple[str, ...]
+    first_timeframe: str
+    seed: int
+    draws: int
+    d3_draws_1h: int
+
+
+@dataclass(frozen=True)
+class Rule:
+    """One scored rule on one timeframe's bars: D2 or D4 with a parameter and a fill lag, or the baseline."""
+
+    family: str
+    parameter: int
+    lag: int
+
+    @property
+    def episode_key(self) -> str:
+        return BASELINE if self.family == BASELINE else f"{self.family}_{self.parameter}"
+
+    def record_id(self, timeframe: str) -> str:
+        if self.family == BASELINE:
+            return f"m1-{BASELINE}-{timeframe}"
+        return f"m1-{self.family.lower()}-{self.parameter}-{timeframe}-lag{self.lag}"
+
+
+RULES = (
+    *(Rule("D2", n, lag) for n in D2_N for lag in LAGS),
+    *(Rule("D4", n, lag) for n in D4_N for lag in LAGS),
+    Rule(BASELINE, 0, 0),
+)
+
+
+@dataclass(frozen=True)
+class CoinData:
+    """One coin: bars by era and timeframe, the timeframes without a spot file, and the perp funding."""
+
+    bars: dict[str, dict[str, pd.DataFrame]]
+    spot_missing: frozenset[str]
+    funding: pd.DataFrame
+
+
+@dataclass(frozen=True)
+class EraInput:
+    """The coins of one era and timeframe that have enough bars, in symbol order, with their cost per side."""
+
+    bars: dict[str, pd.DataFrame]
+    costs: dict[str, float]
+
+
+@dataclass(frozen=True)
+class DrawTask:
+    """One surrogate draw to compute."""
+
+    era: str
+    timeframe: str
+    draw: int
+    with_d3: bool
+
+
+@dataclass(frozen=True)
+class DrawResult:
+    """What one surrogate draw contributes, and how long its D3 labels took (for the timing tool only)."""
+
+    nets: dict[Rule, float]
+    shapes: pd.DataFrame
+    skipped: dict[str, float]
+    d3_seconds: float
+
+
+Inputs = dict[tuple[str, str], EraInput]
+
+
+# Config.
+
+
+def _whole(value: object, name: str, minimum: int, maximum: int | None = None) -> int:
+    if not isinstance(value, int) or isinstance(value, bool):
+        raise ValueError(f"config[{name!r}] must be an integer, got {type(value).__name__}")
+    if value < minimum or (maximum is not None and value > maximum):
+        limit = f"at least {minimum}" if maximum is None else f"in {minimum} .. {maximum}"
+        raise ValueError(f"config[{name!r}] must be {limit}, got {value}")
+    return value
+
+
+def _names(value: object, name: str, allowed: Sequence[str]) -> tuple[str, ...]:
+    if not isinstance(value, list) or not value:
+        raise ValueError(f"config[{name!r}] must be a non-empty list")
+    unknown = [item for item in value if not isinstance(item, str) or item not in allowed]
+    if unknown:
+        raise ValueError(f"config[{name!r}] holds {unknown}, allowed are {list(allowed)}")
+    if len(set(value)) != len(value):
+        raise ValueError(f"config[{name!r}] must not repeat a value")
+    return tuple(value)
+
+
+def parse_config(config: object) -> Settings:
+    """Validate every field of this study's config and return it."""
+    if not isinstance(config, dict):
+        raise ValueError(f"config must be a dict, got {type(config).__name__}")
+    missing = [key for key in CONFIG_KEYS if key not in config]
+    unknown = sorted(set(config) - set(CONFIG_KEYS))
+    if missing or unknown:
+        raise ValueError(f"config keys: missing {missing}, unknown {unknown}")
+    for flag in ("include_holdout_a", "include_lockbox"):
+        if config[flag] is not True:
+            raise ValueError(f"config[{flag!r}] must be true: run A reads the whole history")
+
+    datasets = config["datasets"]
+    if not (
+        isinstance(datasets, list)
+        and len(datasets) == 1
+        and isinstance(datasets[0], dict)
+        and datasets[0].get("kind") == "export"
+        and isinstance(datasets[0].get("id"), str)
+    ):
+        raise ValueError("config['datasets'] must hold exactly one dataset of kind 'export' with an id")
+
+    timeframes = _names(config["timeframes"], "timeframes", TIMEFRAMES)
+    draws = _whole(config["draws"], "draws", MIN_NULL_DRAWS)
+    return Settings(
+        dataset_id=datasets[0]["id"],
+        # Only the coins with a per coin slippage figure can be priced.
+        symbols=_names(config["symbols"], "symbols", tuple(costs.COIN_SLIPPAGE_BPS)),
+        timeframes=tuple(tf for tf in TIMEFRAMES if tf in timeframes),
+        first_timeframe=timeframes[0],
+        seed=_whole(config["seed"], "seed", 0),
+        draws=draws,
+        d3_draws_1h=_whole(config["d3_draws_1h"], "d3_draws_1h", 0, draws),
+    )
+
+
+def worker_count() -> int:
+    """The number of worker processes from the environment, 1 when unset."""
+    text = os.environ.get(WORKERS_ENV, "1")
+    if not _WORKERS_RE.fullmatch(text):
+        raise ValueError(f"{WORKERS_ENV} must be a whole number of at least 1, got {text!r}")
+    return int(text)
+
+
+def include_d3(timeframe: str, draw: int, settings: Settings) -> bool:
+    """D3 is a label, not a trial, so at 1h only the first `d3_draws_1h` draws compute it."""
+    return timeframe != "1h" or draw < settings.d3_draws_1h
+
+
+# Data.
+
+
+def _loaded_timeframes(timeframes: tuple[str, ...]) -> tuple[str, ...]:
+    return tuple(tf for tf in TIMEFRAMES if tf in timeframes or tf in VOL_TIMEFRAMES)
+
+
+def _closed_by(frame: pd.DataFrame, step: int, time_ms: int) -> pd.DataFrame:
+    """The bars that close at or before a time."""
+    return frame[frame["openTime"] + step <= time_ms].reset_index(drop=True)
+
+
+def _load_coin(directory: str, symbol: str, timeframes: tuple[str, ...]) -> CoinData:
+    perp: dict[str, pd.DataFrame] = {}
+    spot: dict[str, pd.DataFrame] = {}
+    missing: set[str] = set()
+    for timeframe in _loaded_timeframes(timeframes):
+        if timeframe == "1w":
+            continue
+        perp[timeframe] = load_export_bars(
+            directory, symbol, timeframe, market="perp", include_holdout_a=True, include_lockbox=True
+        ).frame
+        if perp[timeframe].empty:
+            raise ValueError(f"{symbol}: the perp {timeframe} file holds no bar, so the spot era has no end")
+        try:
+            whole = load_export_bars(
+                directory, symbol, timeframe, market="spot", include_holdout_a=True, include_lockbox=True
+            ).frame
+        except FileNotFoundError:
+            missing.add(timeframe)
+            whole = perp[timeframe].iloc[:0]
+        spot[timeframe] = _closed_by(whole, INTERVAL_MS[timeframe], int(perp[timeframe]["openTime"].iloc[0]))
+
+    if "1w" in timeframes:
+        # Each era's weeks come from its own daily bars, so no week mixes the two markets.
+        perp["1w"] = resample(perp["1d"], "1d", "1w")[0]
+        weeks = resample(spot["1d"], "1d", "1w")[0]
+        if len(perp["1w"]):
+            weeks = _closed_by(weeks, WEEK_MS, int(perp["1w"]["openTime"].iloc[0]))
+        spot["1w"] = weeks
+        if "1d" in missing:
+            missing.add("1w")
+
+    funding = load_export_funding(directory, symbol, include_lockbox=True).frame
+    return CoinData(bars={"perp": perp, "spot": spot}, spot_missing=frozenset(missing), funding=funding)
+
+
+@lru_cache(maxsize=1)
+def _load_coins(directory: str, timeframes: tuple[str, ...], symbols: tuple[str, ...]) -> dict[str, CoinData]:
+    return {symbol: _load_coin(directory, symbol, timeframes) for symbol in symbols}
+
+
+def load_market(context: Context, settings: Settings) -> dict[str, CoinData]:
+    """Every configured coin by symbol, in symbol order, read once and cached."""
+    directory = str(context.paths[settings.dataset_id])
+    return _load_coins(directory, settings.timeframes, tuple(sorted(settings.symbols)))
+
+
+def _cost(symbol: str) -> float:
+    return costs.cost_per_side(symbol, None, fee=costs.BINANCE_FUTURES_TAKER_FEE, tail_bps=None)
+
+
+def draw_inputs(data: dict[str, CoinData], settings: Settings) -> Inputs:
+    """The segments: every era and listed timeframe in which some coin has enough bars."""
+    inputs: Inputs = {}
+    for era in ERAS:
+        for timeframe in settings.timeframes:
+            frames = {symbol: coin.bars[era][timeframe] for symbol, coin in data.items()}
+            kept = {symbol: frame for symbol, frame in frames.items() if len(frame) >= MIN_SEGMENT_BARS}
+            if kept:
+                inputs[(era, timeframe)] = EraInput(bars=kept, costs={symbol: _cost(symbol) for symbol in kept})
+    return inputs
+
+
+def _spliced(coin: CoinData, timeframe: str) -> pd.DataFrame:
+    """Spot-era bars followed by perp bars: the input of the volatility tercile and of nothing else."""
+    return pd.concat([coin.bars["spot"][timeframe], coin.bars["perp"][timeframe]], ignore_index=True)
+
+
+def _span(frames: list[tuple[pd.DataFrame, str]]) -> tuple[int, int]:
+    """First open and last close over (bars, timeframe) pairs."""
+    filled = [(frame["openTime"], INTERVAL_MS[timeframe]) for frame, timeframe in frames if len(frame)]
+    return (
+        min(int(times.iloc[0]) for times, _ in filled),
+        max(int(times.iloc[-1]) + step for times, step in filled),
+    )
+
+
+# Plan and look-ahead cases.
+
+
+def plan(context: Context) -> list[Planned]:
+    """The descriptive record, then one record per rule and timeframe."""
+    settings = parse_config(context.config)
+    worker_count()  # a bad value is refused here, before the runner writes the line that charges the run
+    # The runner has just reset its count of refused rows, so this run has to read the files itself.
+    _load_coins.cache_clear()
+    data = load_market(context, settings)
+    inputs = draw_inputs(data, settings)
+
+    by_timeframe: dict[str, list[tuple[str, EraInput]]] = {}
+    for timeframe in settings.timeframes:
+        by_timeframe[timeframe] = [(era, inputs[(era, timeframe)]) for era in ERAS if (era, timeframe) in inputs]
+        if not by_timeframe[timeframe]:
+            raise ValueError(f"no coin has {MIN_SEGMENT_BARS} bars at {timeframe}")
+
+    used = [(frame, timeframe) for (_, timeframe), segment in inputs.items() for frame in segment.bars.values()]
+    tercile = [(_spliced(coin, timeframe), timeframe) for coin in data.values() for timeframe in VOL_TIMEFRAMES]
+    everyone = sorted({symbol for segment in inputs.values() for symbol in segment.bars})
+    planned = [
+        Planned(
+            record_id=STUDY_RECORD,
+            kind="descriptive",
+            universe=",".join(everyone),
+            span=_span(used + tercile),
+            input="price-ohlcv",
+            horizon="mixed",
+            target="direction",
+            configurations=0,
+        )
+    ]
+    for rule in RULES:
+        control = rule.family == BASELINE
+        for timeframe in settings.timeframes:
+            segments = by_timeframe[timeframe]
+            frames = [(frame, timeframe) for _, segment in segments for frame in segment.bars.values()]
+            planned.append(
+                Planned(
+                    record_id=rule.record_id(timeframe),
+                    kind="control" if control else "trial",
+                    universe=",".join(sorted({symbol for _, segment in segments for symbol in segment.bars})),
+                    span=_span(frames),
+                    input="price-ohlcv",
+                    horizon=HORIZONS[timeframe],
+                    target="control" if control else "direction",
+                    configurations=1,
+                )
+            )
+    return planned
+
+
+def _tercile_at_open(frame: pd.DataFrame) -> pd.DataFrame:
+    # The check perturbs later prices, possibly below zero, which vol_tercile refuses. Real prices pass unchanged.
+    safe = frame.assign(close=frame["close"].where(frame["close"] > 0.0, 1.0))
+    out = vol_tercile(safe, None, safe["openTime"])
+    out.index = frame.index
+    return out
+
+
+def causal_cases(context: Context) -> list[CausalCase]:
+    """The causal definition states and the volatility tercile, on the first configured coin."""
+    settings = parse_config(context.config)
+    coin = load_market(context, settings)[settings.symbols[0]]
+    symbol = settings.symbols[0]
+    timeframe = "4h" if "4h" in settings.timeframes else settings.first_timeframe
+    step = INTERVAL_MS[timeframe]
+    return [
+        CausalCase(
+            name=f"known_states-{symbol}-perp-{timeframe}",
+            build=lambda frame: known_states(frame, step),
+            frame=coin.bars["perp"][timeframe].tail(CASE_BARS).reset_index(drop=True),
+        ),
+        CausalCase(
+            name=f"vol_tercile-{symbol}-1h",
+            build=_tercile_at_open,
+            frame=_spliced(coin, "1h").tail(TERCILE_CASE_BARS).reset_index(drop=True),
+        ),
+    ]
+
+
+# Scoring, the same for the real bars and for a surrogate draw.
+
+
+def _trade_rule(
+    rule: Rule,
+    episodes: dict[str, dict[str, pd.DataFrame]],
+    bars_by_symbol: dict[str, pd.DataFrame],
+    cost_by_symbol: dict[str, float],
+    step: int,
+) -> tuple[dict[str, pd.DataFrame], dict]:
+    """The trades of one rule per coin, and the per bar figures pooled over the coins."""
+    trades = {
+        symbol: rule_trades(episodes[symbol][rule.episode_key], bars, step, delay=rule.lag, mark_open_at_end=True)[0]
+        for symbol, bars in bars_by_symbol.items()
+    }
+    pooled = pooled_per_bar(
+        [bar_returns(trades[symbol], bars, cost_by_symbol[symbol]) for symbol, bars in bars_by_symbol.items()]
+    )
+    return trades, pooled
+
+
+def _mean(values: np.ndarray) -> float | None:
+    return float(values.mean()) if values.size else None
+
+
+def _extras(
+    trades: dict[str, pd.DataFrame],
+    pooled: dict,
+    cost_by_symbol: dict[str, float],
+    funding: dict[str, pd.DataFrame] | None,
+) -> dict[str, float | None]:
+    """The untested figures of one segment. `funding` is given for perp trades only."""
+    net = np.concatenate([net_of_cost(frame, cost_by_symbol[symbol]) for symbol, frame in trades.items()])
+    extra: dict[str, float | None] = {
+        "bars": float(pooled["bars"]),
+        "trades": float(net.size),
+        "openAtEnd": float(sum(int(frame["markedOpen"].sum()) for frame in trades.values())),
+        "meanNetPerTrade": _mean(net),
+        "longNetPerBar": pooled["longNet"],
+        "shortNetPerBar": pooled["shortNet"],
+    }
+    if funding is None:
+        return extra
+
+    settled = [trade_funding(frame, funding[symbol]) for symbol, frame in trades.items()]
+    paid = np.concatenate([frame["fundingPaid"].to_numpy(dtype=np.float64) for frame in settled])
+    covered = np.concatenate([frame["covered"].to_numpy(dtype=bool) for frame in settled])
+    changed = np.concatenate([frame["atIntervalChange"].to_numpy(dtype=bool) for frame in settled])
+    extra.update(
+        {
+            "fundingCovered": float(covered.sum()),
+            "fundingUncovered": float((~covered).sum()),
+            "fundingUncoveredAtChange": float((~covered & changed).sum()),
+            "coveredNetPerTrade": _mean(net[covered]),
+            "coveredNetPerTradeWithFunding": _mean(net[covered] - paid[covered]),
+        }
+    )
+    return extra
+
+
+def _score_real(data: dict[str, CoinData], inputs: Inputs) -> dict[tuple[str, str], dict[Rule, tuple[dict, dict]]]:
+    """Pooled figures and extras of every rule on the real bars of every segment."""
+    scored: dict[tuple[str, str], dict[Rule, tuple[dict, dict]]] = {}
+    for (era, timeframe), segment in inputs.items():
+        step = INTERVAL_MS[timeframe]
+        episodes = {
+            symbol: {
+                **{f"D2_{n}": channel_breakout(bars, step, n) for n in D2_N},
+                **{f"D4_{n}": slope_state(bars, step, n) for n in D4_N},
+                BASELINE: baseline_episodes(bars),
+            }
+            for symbol, bars in segment.bars.items()
+        }
+        funding = {symbol: data[symbol].funding for symbol in segment.bars} if era == "perp" else None
+        of_segment: dict[Rule, tuple[dict, dict]] = {}
+        for rule in RULES:
+            trades, pooled = _trade_rule(rule, episodes, segment.bars, segment.costs, step)
+            of_segment[rule] = (pooled, _extras(trades, pooled, segment.costs, funding))
+        scored[(era, timeframe)] = of_segment
+    return scored
+
+
+# Surrogate draws.
+
+
+def _definition_frames(bars: pd.DataFrame, step: int, with_d3: bool) -> tuple[dict[str, pd.DataFrame], float]:
+    """The episodes of every definition column, D3 only on request, and the seconds D3 took."""
+    frames = {f"D1_{k}": directional_change(bars, step, k) for k in D1_K}
+    frames.update({f"D2_{n}": channel_breakout(bars, step, n) for n in D2_N})
+    d3_seconds = 0.0
+    if with_d3:
+        started = time.perf_counter()
+        frames[D3_COLUMN] = trend_scan(bars, step)
+        d3_seconds = time.perf_counter() - started
+    frames.update({f"D4_{n}": slope_state(bars, step, n) for n in D4_N})
+    frames.update({f"D5_{w}": momentum_burst(bars, step, w)[0] for w in D5_W})
+    return frames, d3_seconds
+
+
+def surrogate_draw(inputs: Inputs, seed: int, task: DrawTask) -> DrawResult:
+    """One joint surrogate of one segment: every rule's net per bar, the episode shapes and the block usage."""
+    segment = inputs[(task.era, task.timeframe)]
+    step = INTERVAL_MS[task.timeframe]
+    rng = np.random.default_rng([seed, ERA_CODES[task.era], TIMEFRAME_CODES[task.timeframe], task.draw])
+    surrogate, usage = joint_surrogates(segment.bars, step, BLOCK_BARS[task.timeframe], rng)
+
+    episodes: dict[str, dict[str, pd.DataFrame]] = {}
+    labelled: list[pd.DataFrame] = []
+    d3_seconds = 0.0
+    for symbol, bars in surrogate.items():
+        definitions, seconds = _definition_frames(bars, step, task.with_d3)
+        d3_seconds += seconds
+        of_symbol = pd.concat(list(definitions.values()), ignore_index=True)
+        of_symbol.insert(0, "symbol", pd.Series([symbol] * len(of_symbol), index=of_symbol.index, dtype="str"))
+        labelled.append(of_symbol)
+        episodes[symbol] = {**definitions, BASELINE: baseline_episodes(bars)}
+
+    nets = {rule: _trade_rule(rule, episodes, surrogate, segment.costs, step)[1]["net"] for rule in RULES}
+    shapes = shape_stats(pd.concat(labelled, ignore_index=True), symbols_expected=list(surrogate))
+    if not task.with_d3:
+        # shape_stats counts zero D3 episodes here. The draw did not compute them, so it holds no D3 row.
+        shapes = shapes[shapes["definition"] != D3_COLUMN].reset_index(drop=True)
+    skipped = {symbol: 1.0 - used.blocks_used / used.blocks_total for symbol, used in usage.items()}
+    return DrawResult(nets=nets, shapes=shapes, skipped=skipped, d3_seconds=d3_seconds)
+
+
+def _init_worker(inputs: Inputs, seed: int) -> None:
+    _WORKER_STATE.update(inputs=inputs, seed=seed)
+
+
+def _worker_draw(task: DrawTask) -> DrawResult:
+    return surrogate_draw(_WORKER_STATE["inputs"], _WORKER_STATE["seed"], task)
+
+
+def _run_draws(inputs: Inputs, settings: Settings, workers: int) -> dict[tuple[str, str], list[DrawResult]]:
+    """Every draw of every segment, in draw order."""
+    tasks = [
+        DrawTask(era, timeframe, draw, include_d3(timeframe, draw, settings))
+        for era, timeframe in inputs
+        for draw in range(settings.draws)
+    ]
+    if workers == 1:
+        results = [surrogate_draw(inputs, settings.seed, task) for task in tasks]
+    else:
+        # Spawn, not fork: this process may already hold numeric library threads. Each worker receives the
+        # bars once, when it starts, and reads no file.
+        with ProcessPoolExecutor(
+            max_workers=workers,
+            mp_context=multiprocessing.get_context("spawn"),
+            initializer=_init_worker,
+            initargs=(inputs, settings.seed),
+        ) as pool:
+            results = list(pool.map(_worker_draw, tasks))
+    return {key: results[i * settings.draws : (i + 1) * settings.draws] for i, key in enumerate(inputs)}
+
+
+# Tables.
+
+
+def _stack(frames: list[pd.DataFrame]) -> pd.DataFrame:
+    """Concatenate, leaving empty frames out so that they do not widen a column's type."""
+    filled = [frame for frame in frames if len(frame)]
+    return pd.concat(filled or frames[:1], ignore_index=True)
+
+
+def _tag(frame: pd.DataFrame, era: str, timeframe: str) -> pd.DataFrame:
+    """The frame with leading `era` and `timeframe` columns."""
+    out = frame.drop(columns=["timeframe"], errors="ignore")
+    for position, (name, value) in enumerate((("era", era), ("timeframe", timeframe))):
+        out.insert(position, name, pd.Series([value] * len(out), index=out.index, dtype="str"))
+    return out
+
+
+def _add_vol_tercile(episodes: pd.DataFrame, data: dict[str, CoinData]) -> pd.DataFrame:
+    """The volatility tercile known at each episode's start, from the coin's spot-era and perp bars."""
+    tercile = np.full(len(episodes), np.nan, dtype=np.float64)
+    source = np.full(len(episodes), "", dtype=object)
+    symbols = episodes["symbol"].to_numpy(dtype=object)
+    starts = episodes["tStart"].to_numpy(dtype=np.int64)
+    for symbol, coin in data.items():
+        rows = np.flatnonzero(symbols == symbol)
+        if rows.size == 0:
+            continue
+        found = vol_tercile(_spliced(coin, "1h"), _spliced(coin, "1d"), at_times=starts[rows])
+        tercile[rows] = found["volTercile"].to_numpy(dtype=np.float64)
+        source[rows] = found["volSource"].to_numpy(dtype=object)
+    return episodes.assign(volTercile=tercile, volSource=pd.Series(source, index=episodes.index, dtype="str"))
+
+
+def _check_table1(episodes: pd.DataFrame, first_table: pd.DataFrame, keys: Sequence[tuple[str, str]]) -> None:
+    """The pooled episode counts of Table 1 must add up to the catalogue rows."""
+    pooled = first_table[first_table["symbol"] == "ALL"]
+    for era, timeframe in keys:
+        counted = int(pooled[(pooled["era"] == era) & (pooled["timeframe"] == timeframe)]["episodes"].sum())
+        rows = int(((episodes["era"] == era) & (episodes["timeframe"] == timeframe)).sum())
+        if counted != rows:
+            raise RuntimeError(f"Table 1 counts {counted} episodes for {era} {timeframe}, the catalogue holds {rows}")
+    if int(pooled["episodes"].sum()) != len(episodes):
+        raise RuntimeError(
+            f"Table 1 counts {int(pooled['episodes'].sum())} episodes, the catalogue holds {len(episodes)}"
+        )
+
+
+def _describe(data: dict[str, CoinData], inputs: Inputs) -> dict[str, pd.DataFrame]:
+    """The catalogue of the real bars with Tables 1 to 3 and the D5 bars without a threshold."""
+    found: list[pd.DataFrame] = []
+    thresholds: list[pd.DataFrame] = []
+    for (era, timeframe), segment in inputs.items():
+        episodes, without = catalogue(segment.bars, timeframe)
+        episodes.insert(2, "era", pd.Series([era] * len(episodes), index=episodes.index, dtype="str"))
+        found.append(episodes)
+        thresholds.append(_tag(without, era, timeframe))
+    everything = _add_vol_tercile(_stack(found), data)
+
+    tables: dict[str, list[pd.DataFrame]] = {
+        name: [] for name in ("table1", "table2", "table3_overlap", "table3_lateness", "table3_summary")
+    }
+    for (era, timeframe), segment in inputs.items():
+        episodes = everything[(everything["era"] == era) & (everything["timeframe"] == timeframe)]
+        bar_counts = {symbol: len(bars) for symbol, bars in segment.bars.items()}
+        tables["table1"].append(_tag(table1(episodes, bar_counts, timeframe), era, timeframe))
+        tables["table3_overlap"].append(_tag(table3_overlap(episodes, bar_counts), era, timeframe))
+        late = table3_lateness(episodes, segment.bars)
+        tables["table3_lateness"].append(_tag(late, era, timeframe))
+        for symbol in ("ALL", *segment.bars):
+            of_symbol = episodes if symbol == "ALL" else episodes[episodes["symbol"] == symbol]
+            by_group = table2(of_symbol, of_symbol["volTercile"].to_numpy(dtype=np.float64))
+            by_group.insert(0, "symbol", symbol)
+            tables["table2"].append(_tag(by_group, era, timeframe))
+            summary = lateness_summary(late if symbol == "ALL" else late[late["symbol"] == symbol])
+            summary.insert(0, "symbol", symbol)
+            tables["table3_summary"].append(_tag(summary, era, timeframe))
+
+    out = {name: _stack(frames) for name, frames in tables.items()}
+    _check_table1(everything, out["table1"], list(inputs))
+    out["catalogue"] = everything
+    out["thresholds"] = _stack(thresholds)
+    return out
+
+
+def _against_chance(
+    episodes: pd.DataFrame,
+    inputs: Inputs,
+    outcomes: dict[tuple[str, str], list[DrawResult]],
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Table 4, its share of rows outside the band, and the share of blocks each coin skipped."""
+    bands: list[pd.DataFrame] = []
+    shares: list[dict[str, object]] = []
+    usage: list[dict[str, object]] = []
+    for (era, timeframe), segment in inputs.items():
+        of_segment = episodes[(episodes["era"] == era) & (episodes["timeframe"] == timeframe)]
+        real = shape_stats(of_segment, symbols_expected=list(segment.bars))
+        band = against_band(real, [outcome.shapes for outcome in outcomes[(era, timeframe)]])
+        bands.append(_tag(band, era, timeframe))
+
+        compared = band["distance"].notna()
+        n_rows = int(compared.sum())
+        n_outside = int(band.loc[compared, "outside"].sum())
+        consistent, p = outside_share_consistent(n_outside, n_rows) if n_rows else (None, None)
+        shares.append(
+            {
+                "era": era,
+                "timeframe": timeframe,
+                "rows": n_rows,
+                "outside": n_outside,
+                "share": n_outside / n_rows if n_rows else None,
+                "p": p,
+                "consistent": consistent,
+            }
+        )
+
+        for symbol in segment.bars:
+            skipped = [outcome.skipped[symbol] for outcome in outcomes[(era, timeframe)]]
+            mean = math.fsum(skipped) / len(skipped)
+            usage.append(
+                {
+                    "era": era,
+                    "timeframe": timeframe,
+                    "symbol": symbol,
+                    "draws": len(skipped),
+                    "meanSkippedShare": mean,
+                    "flagged": era == "perp" and mean > SKIPPED_BLOCKS_FLAG,
+                }
+            )
+    return _stack(bands), pd.DataFrame(shares), pd.DataFrame(usage)
+
+
+def _utc(ms: int) -> str:
+    return (_EPOCH_UTC + timedelta(milliseconds=ms)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _data_table(data: dict[str, CoinData], settings: Settings) -> pd.DataFrame:
+    """Per coin, era and loaded timeframe: bars, first open, last close and funding rows."""
+    rows: list[dict[str, object]] = []
+    for symbol, coin in data.items():
+        for era in ERAS:
+            for timeframe in _loaded_timeframes(settings.timeframes):
+                frame = coin.bars[era][timeframe]
+                first = int(frame["openTime"].iloc[0]) if len(frame) else None
+                last = int(frame["openTime"].iloc[-1]) + INTERVAL_MS[timeframe] if len(frame) else None
+                listed = timeframe in settings.timeframes
+                rows.append(
+                    {
+                        "era": era,
+                        "timeframe": timeframe,
+                        "symbol": symbol,
+                        "bars": len(frame),
+                        "firstOpen": first,
+                        "lastClose": last,
+                        "firstOpenUtc": None if first is None else _utc(first),
+                        "lastCloseUtc": None if last is None else _utc(last),
+                        "fundingRows": len(coin.funding) if era == "perp" else None,
+                        "listed": listed,
+                        "spotFileMissing": era == "spot" and timeframe in coin.spot_missing,
+                        "inSegment": listed and len(frame) >= MIN_SEGMENT_BARS,
+                    }
+                )
+    out = pd.DataFrame(rows)
+    return out.astype({"firstOpen": "Int64", "lastClose": "Int64", "fundingRows": "Int64"})
+
+
+# Report.
+
+
+def funding_rule_flagged(uncovered_at_change: int, trades: int) -> bool:
+    """Clarification 20: more than 1% of a row's trades are uncovered and sit at an interval change."""
+    if not 0 <= uncovered_at_change <= trades:
+        raise ValueError(f"need 0 <= uncovered_at_change <= trades, got {uncovered_at_change} and {trades}")
+    # Whole numbers on both sides, so that exactly 1% never reads as more than 1%.
+    return uncovered_at_change * 100 > trades * FUNDING_RULE_PERCENT
+
+
+def _funding_section(records: pd.DataFrame) -> str:
+    perp = records[records["era"] == "perp"]
+    flagged = [
+        record_id
+        for record_id, changed, trades in zip(
+            perp["recordId"], perp["fundingUncoveredAtChange"], perp["trades"], strict=True
+        )
+        if funding_rule_flagged(int(changed), int(trades))
+    ]
+    totals = (
+        f"Summed over the {len(perp)} perp rows of records.csv: {int(perp['trades'].sum())} trades, "
+        f"{int(perp['fundingUncovered'].sum())} read funding not included, "
+        f"{int(perp['fundingUncoveredAtChange'].sum())} of those sit at a funding interval change. "
+        "Rows of one timeframe hold overlapping trades, so a trade counts once in each row that holds it."
+    )
+    if flagged:
+        warning = (
+            "In each of these rows more than 1% of the trades are uncovered at a funding interval change. "
+            "Their funding figures (fundingCovered, coveredNetPerTrade, coveredNetPerTradeWithFunding) must "
+            "not be read before the coverage rule is looked at."
+        )
+        return "\n\n".join([f"FUNDING RULE CHECK: {', '.join(flagged)}", warning, totals])
+    clear = "No perp row has more than 1% of its trades uncovered at a funding interval change."
+    return "\n\n".join(["## Funding rule check", clear, totals])
+
+
+def _text(value: object) -> str:
+    if value is None or value is pd.NA:
+        return "n/a"
+    if isinstance(value, (float, np.floating)):
+        return "n/a" if math.isnan(value) else f"{value:.6g}"
+    return str(value)
+
+
+def _markdown_table(frame: pd.DataFrame, columns: Sequence[str]) -> str:
+    lines = [f"| {' | '.join(columns)} |", f"| {' | '.join('---' for _ in columns)} |"]
+    for row in frame[list(columns)].itertuples(index=False, name=None):
+        lines.append(f"| {' | '.join(_text(value) for value in row)} |")
+    return "\n".join(lines)
+
+
+def _furthest_section(band: pd.DataFrame) -> str:
+    title = "## Table 4 rows furthest outside their band"
+    outside = band[band["distance"] > 0.0].sort_values("distance", ascending=False, kind="mergesort").head(3)
+    if outside.empty:
+        return f"{title}\n\nNo row of table4.csv lies outside its band."
+    columns = ("era", "timeframe", "symbol", "definition", "feature", "real", "low", "high", "distance")
+    return f"{title}\n\n{_markdown_table(outside, columns)}"
+
+
+def _flagged_coins(usage: pd.DataFrame, timeframe: str) -> list[str]:
+    of_timeframe = usage[usage["flagged"] & (usage["timeframe"] == timeframe)]
+    return of_timeframe["symbol"].tolist()
+
+
+def _share_section(shares: pd.DataFrame, usage: pd.DataFrame) -> str:
+    beside = [
+        (", ".join(_flagged_coins(usage, timeframe)) or "none") if era == "perp" else "n/a"
+        for era, timeframe in zip(shares["era"], shares["timeframe"], strict=True)
+    ]
+    shown = shares.assign(perpCoinsOver25PercentSkipped=beside)
+    return (
+        "## Share of Table 4 rows outside the band\n\n"
+        "From table4_share.csv. The p value is a two sided binomial test against a share of 10%, over the rows "
+        "that have a distance. `consistent` means p above 0.01.\n\n"
+        + _markdown_table(shown, (*shares.columns, "perpCoinsOver25PercentSkipped"))
+    )
+
+
+def _lateness_section(summary: pd.DataFrame) -> str:
+    title = "## BTCUSDT lateness at 1h and 1d"
+    chosen = summary[(summary["symbol"] == "BTCUSDT") & summary["timeframe"].isin(["1h", "1d"])]
+    if chosen.empty:
+        return f"{title}\n\ntable3_summary.csv holds no BTCUSDT row at 1h or 1d."
+    columns = ("era", "timeframe", "signal", "legs", "missed", "medianDelayBars", "medianShareAhead")
+    return (
+        f"{title}\n\nOver the complete D1 legs with k = 4. The share ahead uses the leg's end, a label, so it is "
+        f"not a tradable result.\n\n{_markdown_table(chosen, columns)}"
+    )
+
+
+def _usage_section(usage: pd.DataFrame) -> str:
+    title = "## Skipped surrogate blocks"
+    flagged = usage[usage["flagged"]]
+    if flagged.empty:
+        return f"{title}\n\nNo perp coin skips more than 25% of the blocks on average. All shares are in usage.csv."
+    columns = ("era", "timeframe", "symbol", "draws", "meanSkippedShare")
+    return f"{title}\n\nPerp coins above 25% on average (usage.csv).\n\n{_markdown_table(flagged, columns)}"
+
+
+def _left_out_section(table: pd.DataFrame) -> str:
+    lines = ["## Coins left out of segments", ""]
+    left_out = table[table["listed"] & ~table["inSegment"]]
+    if left_out.empty:
+        lines.append("Every coin is in every segment.")
+    for row in left_out.itertuples(index=False):
+        reason = "no spot file" if row.spotFileMissing else f"{row.bars} bars"
+        lines.append(f"- {row.era} {row.timeframe} {row.symbol}: left out ({reason})")
+    missing = table[table["spotFileMissing"]]
+    if not missing.empty:
+        lines.extend(["", "Spot files that are missing, so the coin has no spot era there:", ""])
+        lines.extend(f"- {row.symbol} {row.timeframe}" for row in missing.itertuples(index=False))
+    return "\n".join(lines)
+
+
+def _threshold_section(thresholds: pd.DataFrame) -> str:
+    columns = ["era", "timeframe", "symbol"]
+    rows = []
+    for key, group in thresholds.groupby(columns, sort=False):
+        counts = dict(zip(group["parameter"], group["barsWithoutThreshold"], strict=True))
+        rows.append((*key, *(counts[w] for w in D5_W)))
+    names = [*columns, *(f"w = {w}" for w in D5_W)]
+    return "## D5 bars without a threshold\n\nFrom thresholds.csv.\n\n" + _markdown_table(
+        pd.DataFrame(rows, columns=names), names
+    )
+
+
+def _limits_section(settings: Settings) -> str:
+    return "\n".join(
+        [
+            "## What this cannot show",
+            "",
+            f"- Run A covers {len(settings.symbols)} signal coins that all survived. It says nothing about coins "
+            "that failed or were delisted.",
+            "- The D1 and D3 labels use the future. A D1 pivot and end, every D3 run and the end of a D5 run are "
+            "known only later, and so is the share of a leg still ahead.",
+            "- Spot-era trades were not tradable short at the time. They pay a perp cost on spot prices and no "
+            "funding.",
+            "- A surrogate keeps the order of returns only inside a block and breaks it across blocks.",
+            f"- A p value over {len(RULES) * len(settings.timeframes)} rows and two eras is not corrected for the "
+            "number of rows.",
+            "- Nothing here is a claim.",
+        ]
+    )
+
+
+def _cost_text(symbols: Sequence[str]) -> str:
+    slippage = ", ".join(f"{s} {costs.slippage_bps(s, None, tail_bps=None):g} bps" for s in sorted(symbols))
+    return (
+        f"Per side: taker fee {costs.BINANCE_FUTURES_TAKER_FEE * 10_000:g} bps plus slippage ({slippage}), "
+        "charged at entry and at exit, also for a trade marked at the end of the data. Spot-era trades pay the "
+        "same perp cost. Funding is not in the tested figure."
+    )
+
+
+def _write_csv(frame: pd.DataFrame, run_dir: Path, name: str) -> str:
+    frame.assign(mark=MARK).to_csv(run_dir / name, index=False, lineterminator="\n")
+    return name
+
+
+def _write_catalogue(episodes: pd.DataFrame, run_dir: Path) -> str:
+    table = pa.Table.from_pandas(episodes, preserve_index=False)
+    metadata = {**(table.schema.metadata or {}), b"mark": MARK.encode("utf-8")}
+    pq.write_table(table.replace_schema_metadata(metadata), run_dir / CATALOGUE_FILE)
+    return CATALOGUE_FILE
+
+
+def run(context: Context, planned: list[Planned]) -> StudyOutput:
+    """Compute the atlas, the surrogate draws and every planned record, and write the table files."""
+    settings = parse_config(context.config)
+    workers = worker_count()
+    data = load_market(context, settings)
+    inputs = draw_inputs(data, settings)
+
+    # Everything on the real bars first, so that a failed check does not cost the draws.
+    tables = _describe(data, inputs)
+    scored = _score_real(data, inputs)
+    outcomes = _run_draws(inputs, settings, workers)
+    band, shares, usage = _against_chance(tables["catalogue"], inputs, outcomes)
+
+    specs = {rule.record_id(timeframe): (rule, timeframe) for rule in RULES for timeframe in settings.timeframes}
+    cost_text = _cost_text(settings.symbols)
+    results: list[Result] = []
+    record_rows: list[dict[str, object]] = []
+    year_rows: list[dict[str, object]] = []
+    null_frames: list[pd.DataFrame] = []
+    for item in planned:
+        if item.record_id == STUDY_RECORD:
+            note = "The catalogue and Tables 1 to 4 are in the artifacts of this run."
+            results.append(Result(record_id=item.record_id, notes=note))
+            continue
+        rule, timeframe = specs[item.record_id]
+        segments: list[Segment] = []
+        notes: list[str] = []
+        for era in ERAS:
+            if (era, timeframe) not in inputs:
+                continue
+            pooled, extra = scored[(era, timeframe)][rule]
+            draws = np.array([outcome.nets[rule] for outcome in outcomes[(era, timeframe)]], dtype=np.float64)
+            segments.append(
+                Segment(
+                    label=era,
+                    years=tuple(Year(year=y, n=n, gross=g, net=v) for y, n, g, v in pooled["years"]),
+                    gross=pooled["gross"],
+                    net=pooled["net"],
+                    observed=pooled["net"],
+                    null_draws=draws,
+                    null_name=NULL_NAME,
+                    extra=extra,
+                )
+            )
+            keys = {"recordId": item.record_id, "timeframe": timeframe, "era": era}
+            record_rows.append(
+                {
+                    **keys,
+                    "kind": item.kind,
+                    "family": rule.family,
+                    "parameter": rule.parameter,
+                    "lag": rule.lag,
+                    "coins": " ".join(inputs[(era, timeframe)].bars),
+                    "observed": pooled["net"],
+                    "p": r4_stats.p_value(pooled["net"], draws),
+                    "nullDraws": len(draws),
+                    "gross": pooled["gross"],
+                    "net": pooled["net"],
+                    **extra,
+                    "cost": cost_text,
+                    "note": SPOT_NOTE if era == "spot" else "",
+                }
+            )
+            year_rows.extend({**keys, "year": y, "n": n, "gross": g, "net": v} for y, n, g, v in pooled["years"])
+            null_frames.append(pd.DataFrame({**keys, "draw": np.arange(len(draws)), "netPerBar": draws}))
+            if era == "spot":
+                notes.append(f"Spot segment: {SPOT_NOTE}.")
+        flagged = _flagged_coins(usage, timeframe)
+        if flagged:
+            notes.append(f"Perp segment: more than 25% of the surrogate blocks are skipped for {', '.join(flagged)}.")
+        results.append(
+            Result(record_id=item.record_id, cost=cost_text, segments=tuple(segments), notes=" ".join(notes))
+        )
+
+    records = pd.DataFrame(record_rows, columns=list(RECORD_COLUMNS))
+    data_table = _data_table(data, settings)
+    run_dir = context.run_dir
+    run_dir.mkdir(parents=True, exist_ok=True)
+    files = {
+        "table1.csv": tables["table1"],
+        "table2.csv": tables["table2"],
+        "table3_overlap.csv": tables["table3_overlap"],
+        "table3_lateness.csv": tables["table3_lateness"],
+        "table3_summary.csv": tables["table3_summary"],
+        "table4.csv": band,
+        "table4_share.csv": shares,
+        "thresholds.csv": tables["thresholds"],
+        "usage.csv": usage,
+        "records.csv": records,
+        "years.csv": pd.DataFrame(year_rows),
+        "nulls.csv": pd.concat(null_frames, ignore_index=True),
+        "data.csv": data_table,
+    }
+    artifacts = [_write_catalogue(tables["catalogue"], run_dir)]
+    artifacts.extend(_write_csv(frame, run_dir, name) for name, frame in files.items())
+
+    catalogue_section = (
+        f"## Catalogue\n\n{CATALOGUE_FILE} holds {len(tables['catalogue'])} episodes. The pooled rows of "
+        "table1.csv add up to the same number, in every era and timeframe and in all.\n\n"
+        "The volatility tercile of an episode is read at its tStart from the coin's spot-era 1h and 1d bars "
+        "followed by its perp bars: it splices spot before perp. The perp era of a coin and timeframe starts at "
+        "the firstOpen of its perp row in data.csv."
+    )
+    config_section = f"## Config\n\n```json\n{json.dumps(context.config, indent=2, sort_keys=True)}\n```"
+    sections = [
+        _funding_section(records),
+        catalogue_section,
+        _furthest_section(band),
+        _share_section(shares, usage),
+        _lateness_section(tables["table3_summary"]),
+        _usage_section(usage),
+        _left_out_section(data_table),
+        _threshold_section(tables["thresholds"]),
+        config_section,
+        _limits_section(settings),
+    ]
+    return StudyOutput(results=results, sections=sections, artifacts=artifacts)
+
+
+# Timing tool (clarification 24).
+
+
+def _time_draws(inputs: Inputs, settings: Settings, workers: int) -> None:
+    """Time draw 0 of every segment and print what the full number of draws would take. No figure is printed."""
+    total = 0.0
+    for era in ERAS:
+        for timeframe in settings.timeframes:
+            if (era, timeframe) not in inputs:
+                print(f"{era} {timeframe}: no coin has {MIN_SEGMENT_BARS} bars, no draws")
+                continue
+            segment = inputs[(era, timeframe)]
+            started = time.perf_counter()
+            outcome = surrogate_draw(inputs, settings.seed, DrawTask(era, timeframe, 0, True))
+            seconds = time.perf_counter() - started
+            with_d3 = sum(include_d3(timeframe, draw, settings) for draw in range(settings.draws))
+            work = with_d3 * seconds + (settings.draws - with_d3) * (seconds - outcome.d3_seconds)
+            projected = work / min(workers, settings.draws)
+            total += projected
+            print(
+                f"{era} {timeframe}: {len(segment.bars)} coins, {sum(map(len, segment.bars.values()))} bars, "
+                f"one draw {seconds:.2f} s (D3 {outcome.d3_seconds:.2f} s), projected {projected:.0f} s for "
+                f"{settings.draws} draws with D3 in {with_d3}",
+                flush=True,
+            )
+    print(
+        f"total: {total / 3600:.2f} hours of surrogate draws at {WORKERS_ENV}={workers}, "
+        "assuming that the workers do not slow each other"
+    )
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """`time --config FILE`: time the surrogate draws. Writes no file and no log. Exit 2 for a bad config."""
+    parser = argparse.ArgumentParser(prog="python -m sandbox.studies.m1_atlas")
+    commands = parser.add_subparsers(dest="command", required=True)
+    timing = commands.add_parser("time")
+    timing.add_argument("--config", required=True)
+    args = parser.parse_args(argv)
+
+    try:
+        with open(args.config, encoding="utf-8") as handle:
+            config = json.load(handle)
+        runner.validate_config(config)
+        settings = parse_config(config)
+        workers = worker_count()
+        directory = config["datasets"][0]["path"]
+        data = _load_coins(str(Path(directory)), settings.timeframes, tuple(sorted(settings.symbols)))
+    except (OSError, ValueError, runner.RunnerError) as exc:
+        print(f"bad config: {exc}", file=sys.stderr)
+        return 2
+
+    _time_draws(draw_inputs(data, settings), settings, workers)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
