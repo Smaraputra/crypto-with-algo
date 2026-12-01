@@ -5,7 +5,7 @@ import path from 'node:path';
 import { Writable } from 'node:stream';
 import zlib from 'node:zlib';
 
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
   DEFAULT_SINK_CONFIG,
@@ -45,7 +45,7 @@ function sink(config: Partial<SinkConfig> = {}, d = dir, extra: Partial<SinkDeps
     log: (e) => logs.push(e),
     onGap: (g) => gaps.push(g),
     // The real disk is not what these tests are about.
-    config: { minFreeBytes: 0, ...config },
+    config: { minFreeBytes: 0, liveFileWindowMs: 0, ...config },
     ...extra,
   });
 }
@@ -895,5 +895,202 @@ describe('HourlyGzipSink hours that have closed', () => {
     expect(opened.slice(0, 7).map((p) => /([a-z0-9]+(?:-[a-z0-9]+)*)-12\.jsonl\.gz/.exec(p)?.[1])).toEqual(streams);
     // A second sink started in the same millisecond still cannot reuse a path of a leftover: the leftover is renamed away first.
     await s.closeAll();
+  });
+});
+
+describe('HourlyGzipSink publish', { timeout: 30_000 }, () => {
+  it('a failed unlink of the tmp name after a successful link leaves a published hour, a log line and no gap', async () => {
+    const s = sink();
+    for (let i = 0; i < 20; i++) s.write('lighter-1s', H12 + 1_000 + i, { n: i });
+    const real = fs.promises.unlink;
+    const spy = vi.spyOn(fs.promises, 'unlink').mockImplementation(async (p) => {
+      if (String(p).endsWith('.tmp')) throw Object.assign(new Error('EIO simulated'), { code: 'EIO' });
+      return real.call(fs.promises, p);
+    });
+    try {
+      await s.closeAll();
+    } finally {
+      spy.mockRestore();
+    }
+    expect(gaps).toEqual([]);
+    expect(readRows(file('lighter-1s', H12))).toHaveLength(20);
+    // No `.failed-` second name for the same inode: the leftover tmp name stays as it is.
+    expect(names().some((n) => n.includes('.failed-'))).toBe(false);
+    expect(logs).toContain('tmp-unlink-error');
+    expect(logs).not.toContain('stream-failed');
+  });
+
+  it('the tmp name left by a failed unlink is removed at the next start without a gap', async () => {
+    const s = sink();
+    s.write('lighter-1s', H12 + 1_000, { n: 1 });
+    const real = fs.promises.unlink;
+    const spy = vi.spyOn(fs.promises, 'unlink').mockImplementation(async (p) => {
+      if (String(p).endsWith('.tmp')) throw Object.assign(new Error('EIO simulated'), { code: 'EIO' });
+      return real.call(fs.promises, p);
+    });
+    try {
+      await s.closeAll();
+    } finally {
+      spy.mockRestore();
+    }
+    expect(names().filter((n) => n.endsWith('.tmp'))).toHaveLength(1);
+    await sink().recoverStale();
+    expect(names()).toEqual(['lighter-1s-12.jsonl.gz']);
+    expect(gaps).toEqual([]);
+  });
+});
+
+describe('HourlyGzipSink one writer per folder', { timeout: 30_000 }, () => {
+  const A = { host: 'container-a', pid: 7 };
+  const day = () => path.join(dir, '2026-11-11');
+  const staleMs = DEFAULT_SINK_CONFIG.claimStaleAfterMs;
+
+  const claimOf = () => JSON.parse(fs.readFileSync(path.join(dir, 'writer.json'), 'utf8')) as Record<string, unknown>;
+  const beat = (t: number, extra: object = {}) => fs.writeFileSync(path.join(dir, 'heartbeat.json'), JSON.stringify({ t, ...extra }));
+
+  it('a second writer on a folder with a live heartbeat is refused and renames none of the first writer files', async () => {
+    const first = sink({}, dir, { identity: A });
+    await first.claimFolder();
+    await first.recoverStale();
+    first.write('lighter-1s', H12 + 1_000, { n: 1 });
+    first.writeHeartbeat({ t: now });
+    await first.drain();
+    await until(() => fs.existsSync(day()) && names().some((n) => n.endsWith('.tmp')));
+    const before = names();
+
+    const second = sink({}, dir, { identity: { host: 'container-b', pid: 9 } });
+    await expect(second.claimFolder()).rejects.toThrow('another recorder (container-a, pid 7) is writing');
+    expect(claimOf()).toMatchObject({ host: 'container-a', pid: 7 });
+    expect(names()).toEqual(before);
+    expect(gaps).toEqual([]);
+
+    await first.closeAll();
+    expect(gaps).toEqual([]);
+    expect(readRows(file('lighter-1s', H12))).toEqual([{ n: 1 }]);
+    expect(names().some((n) => n.includes('crashed'))).toBe(false);
+  });
+
+  it('takes the folder when it has no claim, writing one with host, pid and time', async () => {
+    await sink({}, dir, { identity: A }).claimFolder();
+    expect(claimOf()).toEqual({ host: 'container-a', pid: 7, t: now });
+    expect(fs.readdirSync(dir)).toEqual(['writer.json']);
+  });
+
+  it('a restarted container (same host name) takes over at once, whether its old pid is gone or reused', async () => {
+    await sink({}, dir, { identity: A }).claimFolder();
+    beat(now);
+    const gone = { ...A, pid: 8, isAlive: () => false };
+    await sink({}, dir, { identity: gone }).claimFolder();
+    expect(claimOf()).toMatchObject({ host: 'container-a', pid: 8 });
+    // The same pid again, as in a restarted container.
+    await sink({}, dir, { identity: { ...A, pid: 8, isAlive: () => true } }).claimFolder();
+    expect(claimOf()).toMatchObject({ host: 'container-a', pid: 8 });
+  });
+
+  it('a second process of the same host while the first one is alive and beating is refused', async () => {
+    await sink({}, dir, { identity: A }).claimFolder();
+    beat(now);
+    const other = { ...A, pid: 8, isAlive: () => true };
+    await expect(sink({}, dir, { identity: other }).claimFolder()).rejects.toThrow('another recorder');
+  });
+
+  it('another host may take a claim whose heartbeat stopped, is stale, or whose claim is stale', async () => {
+    const b = { host: 'container-b', pid: 9 };
+    await sink({}, dir, { identity: A }).claimFolder();
+    beat(now, { stopped: true });
+    // The heartbeat is newer than the claim only when it is not equal: write the claim earlier.
+    now += 1_000;
+    beat(now, { stopped: true });
+    await sink({}, dir, { identity: b }).claimFolder();
+    expect(claimOf()).toMatchObject({ host: 'container-b' });
+
+    now += 10_000;
+    beat(now);
+    await expect(sink({}, dir, { identity: A }).claimFolder()).rejects.toThrow('another recorder');
+    now += staleMs - 1;
+    await expect(sink({}, dir, { identity: A }).claimFolder()).rejects.toThrow('another recorder');
+    now += 1;
+    await sink({}, dir, { identity: A }).claimFolder();
+    expect(claimOf()).toMatchObject({ host: 'container-a' });
+  });
+
+  it('a claim that has no heartbeat yet blocks another host until it is stale', async () => {
+    await sink({}, dir, { identity: A }).claimFolder();
+    const b = { host: 'container-b', pid: 9 };
+    now += staleMs - 1;
+    await expect(sink({}, dir, { identity: b }).claimFolder()).rejects.toThrow('another recorder');
+    now += 1;
+    await sink({}, dir, { identity: b }).claimFolder();
+    expect(claimOf()).toMatchObject({ host: 'container-b' });
+  });
+
+  it('a claim written after the last heartbeat of an earlier run counts: the new holder has not beaten yet', async () => {
+    beat(now - 5_000, { stopped: true });
+    await sink({}, dir, { identity: A }).claimFolder();
+    await expect(sink({}, dir, { identity: { host: 'container-b', pid: 9 } }).claimFolder()).rejects.toThrow('another recorder');
+  });
+
+  it('replaces a claim file that cannot be read', async () => {
+    fs.writeFileSync(path.join(dir, 'writer.json'), '{"host":');
+    await sink({}, dir, { identity: A }).claimFolder();
+    expect(claimOf()).toMatchObject({ host: 'container-a', pid: 7 });
+    expect(fs.readdirSync(dir)).toEqual(['writer.json']);
+  });
+
+  it('two first-ever claims at once leave exactly one winner', async () => {
+    const results = await Promise.allSettled([
+      sink({}, dir, { identity: A }).claimFolder(),
+      sink({}, dir, { identity: { host: 'container-b', pid: 9 } }).claimFolder(),
+    ]);
+    expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+    expect(results.filter((r) => r.status === 'rejected')).toHaveLength(1);
+    expect(fs.readdirSync(dir)).toEqual(['writer.json']);
+  });
+});
+
+describe('HourlyGzipSink recovery leaves a growing tmp file alone', { timeout: 30_000 }, () => {
+  const day = () => path.join(dir, '2026-11-11');
+
+  it('a tmp file that is still written to is not renamed and raises no gap, a static one is recovered', async () => {
+    fs.mkdirSync(day(), { recursive: true });
+    const busy = path.join(day(), 'lighter-1s-12.jsonl.gz.1700.1.tmp');
+    const idle = path.join(day(), 'binance-1s-12.jsonl.gz.1700.2.tmp');
+    fs.writeFileSync(busy, 'a');
+    fs.writeFileSync(idle, 'b');
+    let running = true;
+    const writer = setInterval(() => {
+      if (running) fs.appendFileSync(busy, 'more');
+    }, 20);
+    try {
+      const recovered = await sink({ liveFileWindowMs: 300 }).recoverStale();
+      expect(recovered).toHaveLength(1);
+    } finally {
+      running = false;
+      clearInterval(writer);
+    }
+    expect(fs.existsSync(busy)).toBe(true);
+    expect(fs.existsSync(idle)).toBe(false);
+    expect(gaps).toEqual([expect.objectContaining({ reason: 'crashed-file', stream: 'binance-1s' })]);
+    expect(logs).toContain('recover-skipped-live');
+  });
+
+  it('a tmp file of a writer that died moments ago is recovered after one window', async () => {
+    fs.mkdirSync(day(), { recursive: true });
+    fs.writeFileSync(path.join(day(), 'lighter-1s-12.jsonl.gz.1700.1.tmp'), 'cut off');
+    const started = Date.now();
+    expect(await sink({ liveFileWindowMs: 200 }).recoverStale()).toHaveLength(1);
+    expect(Date.now() - started).toBeGreaterThanOrEqual(190);
+    expect(names()).toEqual([`lighter-1s-12.jsonl.gz.1700.1.crashed-${now}`]);
+  });
+
+  it('a file older than the window is recovered without waiting', async () => {
+    fs.mkdirSync(day(), { recursive: true });
+    const old = path.join(day(), 'lighter-1s-12.jsonl.gz.1700.1.tmp');
+    fs.writeFileSync(old, 'cut off');
+    const past = new Date(Date.now() - 60_000);
+    fs.utimesSync(old, past, past);
+    const started = Date.now();
+    expect(await sink({ liveFileWindowMs: 5_000 }).recoverStale()).toHaveLength(1);
+    expect(Date.now() - started).toBeLessThan(2_000);
   });
 });

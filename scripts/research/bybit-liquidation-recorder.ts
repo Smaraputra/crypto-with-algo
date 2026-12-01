@@ -24,6 +24,8 @@
  *
  * Rows, gaps, and coverage rule:
  * - Data stream (`bybit-liquidation-HH.jsonl.gz`): `{"t": <receipt ms>, "conn": <shard>, "raw": "<frame>"}`
+ * - Canary stream (`bybit-canary-HH.jsonl.gz`): `{"t": <receipt ms>, "conn": <shard>}` for every frame of the
+ *   canary topic (see CANARY below). Those frames are not in the data stream.
  * - Instrument stream (`bybit-instruments-HH.jsonl.gz`): one `PageRecord` per REST page fetched
  * - Gaps (`gaps.jsonl`): each line is a span `[from, to]` in ms where data for `symbols`
  *   (or every symbol when `symbols` is null) may be missing.
@@ -36,6 +38,8 @@
  *   0. X is not later than `coveredUntil` in `heartbeat.json`. A gap line is only
  *      written when its span ends, so nothing after that time is accounted for.
  *      Without a readable heartbeat, or with a null value, nothing is covered.
+ *      `coveredUntil` never passes the last canary frame of a shard whose canary
+ *      is acknowledged, so a feed that stopped while pings are answered stops it.
  *   1. Let r be the latest `start` line with `t <= X`. A `subscribed` line names
  *      the symbol with `r <= t <= X`. Let s be the latest such `t`. A line of an
  *      earlier run does not count: the symbol may have left the list since.
@@ -55,14 +59,36 @@
  *   are then asked one by one. One that stays unanswered while others on the
  *   connection are acknowledged is recorded as `subscribe-failed` and asked again
  *   every five minutes, so one bad symbol cannot keep a connection in a loop.
+ * - An answer to a request that was given up on (`subscribe-unanswered`) is taken when it comes
+ *   late and succeeds: the symbol is subscribed from then on and its failed span ends.
  * - A symbol leaves the list only when two refreshes in a row lack it (the second
- *   follows within five minutes), so one short answer unsubscribes nothing.
+ *   follows within five minutes), so one short answer unsubscribes nothing. At start the
+ *   previous run's list stands in for the first of the two.
  * - A wall clock that steps by more than a second writes a `clock-step` gap over
  *   the step and the 50 s before it.
  *
- * KNOWN LIMIT:
- * If Bybit stopped pushing a topic while still answering pings, nothing here
- * would notice, because pong frames keep the socket alive and `lastFrame` fresh.
+ * CANARY:
+ * Liquidations are rare, so a quiet shard is normal and a pong (sent every 20 s) says only that the socket
+ * answers. Every connection therefore also subscribes `kline.1.BTCUSDT`, which Bybit pushes all the time
+ * (its documentation says every 1 to 60 s, not checked against the venue by this code). Its frames go to
+ * the canary stream. For a shard with an acknowledged canary, `coveredUntil` never passes the last canary
+ * frame, and CANARY_STALE_AFTER_MS (60 s) without one closes the connection and records a `stale` gap from
+ * that frame, whatever pongs arrived. A gap that starts at a loss starts at the last canary frame when
+ * that is earlier than the last frame. `stream-check.ts` takes no pong as a frame and takes the canary
+ * rows as the frames of their connection.
+ *
+ * KNOWN LIMITS:
+ * - A canary that Bybit refuses or leaves unanswered for 10 s is dropped with a log line (`canary-rejected`,
+ *   `canary-unanswered`), and that shard is then judged by any frame again, which a pong feeds. The
+ *   heartbeat counts the shards with a canary in `canaryShards`.
+ * - A single topic that stops while the canary keeps flowing (a server that drops one subscription) is not
+ *   noticed.
+ *
+ * One writer per folder and a stuck disk:
+ * The folder is claimed (`writer.json`, see `HourlyGzipSink.claimFolder`) before anything in it is
+ * touched, and a second recorder on it exits with an error instead of renaming the first one's open
+ * files. Ten heartbeats in a row that cannot be written stop the recorder with exit code 1, so a
+ * container that can write nothing does not stay "Up".
  *
  * Usage:
  * npx tsx scripts/research/bybit-liquidation-recorder.ts --out <dir> [--refresh-hours 1] [--min-free-gb 60]
@@ -75,7 +101,14 @@ import { tapeSocketFactory, type TapeWebSocketConstructor } from '@/lib/tape-rec
 import type { TapeSocketFactory } from '@/lib/tape-recorder/types';
 
 import { acceptUniverse, fetchUniverse, planShards, type FetchFn } from './bybit-universe';
-import { HourlyGzipSink, type SinkDeps, type SinkGap, type SinkGapReason, type SinkLogFn } from './stream-sink';
+import {
+  HourlyGzipSink,
+  type SinkConfig,
+  type SinkDeps,
+  type SinkGap,
+  type SinkGapReason,
+  type SinkLogFn,
+} from './stream-sink';
 
 export const BYBIT_LINEAR_WS = 'wss://stream.bybit.com/v5/public/linear';
 export const TOPIC_PREFIX = 'allLiquidation.';
@@ -96,8 +129,23 @@ export const REFRESH_RETRY_MS = 5 * 60_000;
 export const CLOCK_STEP_MS = 1_000;
 export const START_RETRY_MS = 30_000;
 export const DEFAULT_MIN_FREE_GB = 60;
+/** Heartbeats that failed to reach the disk in a row after which the recorder asks to be stopped. */
+export const HEARTBEAT_STUCK_AFTER = 10;
 /** A refused symbol is asked for again after this long, because what it misses cannot be rebuilt. */
 export const FAILED_RETRY_MS = 5 * 60_000;
+/**
+ * Every shard also subscribes one steady topic, the canary, which Bybit pushes all the time. Liquidations
+ * are rare, so a shard can be quiet for minutes with nothing wrong, but a canary that stops while pings
+ * are still answered means the feed is gone. Its frames go to their own small stream, not the data stream.
+ */
+export const CANARY_TOPIC = 'kline.1.BTCUSDT';
+export const CANARY_STREAM = 'bybit-canary';
+/**
+ * No canary frame for this long closes the connection and records the span from the last canary frame.
+ * Bybit's documentation gives a push every 1 to 60 s for kline topics (not checked against the venue by
+ * this code), and BTCUSDT trades all the time, so a minute without a push is not a quiet market.
+ */
+export const CANARY_STALE_AFTER_MS = 60_000;
 
 export type RecorderGapReason =
   | 'process-start'
@@ -139,6 +187,8 @@ export interface BybitHeartbeat {
   shards: number;
   shardsConnected: number;
   shardsLive: number;
+  /** Shards whose canary is acknowledged: their silence is judged by the canary, not by any frame. */
+  canaryShards: number;
   subscribed: number;
   failed: string[];
   framesLastMinute: number;
@@ -165,6 +215,14 @@ export interface RecorderDeps {
   refreshEveryMs?: number;
   minFreeBytes?: number;
   statfs?: SinkDeps['statfs'];
+  /** Who this process is, for the claim on the folder. Defaults to the host name and pid. Tests set it. */
+  identity?: SinkDeps['identity'];
+  /** Overrides of the sink's settings. Tests set them. */
+  sinkConfig?: Partial<SinkConfig>;
+  /** Called once when the recorder cannot do its job and should be stopped with a failing exit code. */
+  onFatal?: (reason: string) => void;
+  /** Whether each shard subscribes the canary topic. On unless false; only tests of other behaviour turn it off. */
+  canary?: boolean;
   rev?: string | null;
 }
 
@@ -186,6 +244,10 @@ interface ShardState {
   pendingLostReason: RecorderGapReason | null;
   /** Symbols of a request that went unanswered. Each is asked alone until one is acknowledged. */
   suspects: Set<string>;
+  /** Requests given up on (their symbol is recorded as failed), kept in case Bybit answers late. Cleared on a loss. */
+  givenUp: Map<string, PendingSubscribe>;
+  /** The canary subscription of this connection, or null when none is asked for (or Bybit refused it). */
+  canary: { reqId: string; sentAt: number; ackedAt: number | null; lastAt: number | null } | null;
 }
 
 type Timer = ReturnType<typeof setTimeout>;
@@ -268,9 +330,12 @@ export class BybitLiquidationRecorder {
   /** Symbols the last list dropped, kept until the next list drops them too. */
   private pendingRemovals = new Set<string>();
   private lastTick: { wall: number; mono: number } | null = null;
+  private heartbeatFailures = 0;
+  private fatalRaised = false;
   private recovery: Promise<string[]> | null = null;
 
   private reqSeq = 0;
+  private canarySeq = 0;
   private framesLastMinute = 0;
   private liquidationsLastMinute = 0;
   private lagsLastMinute: number[] = [];
@@ -301,8 +366,9 @@ export class BybitLiquidationRecorder {
       log: deps.log,
       onGap: (gap) => this.handleSinkGap(gap),
       onLineError: (fileName, row) => this.handleLineError(fileName, row),
-      ...(deps.minFreeBytes !== undefined ? { config: { minFreeBytes: deps.minFreeBytes } } : {}),
+      config: { ...(deps.minFreeBytes !== undefined ? { minFreeBytes: deps.minFreeBytes } : {}), ...deps.sinkConfig },
       ...(deps.statfs !== undefined ? { statfs: deps.statfs } : {}),
+      ...(deps.identity !== undefined ? { identity: deps.identity } : {}),
     });
   }
 
@@ -334,7 +400,9 @@ export class BybitLiquidationRecorder {
     if (this.stopping) return;
     this.startedAt = this.now();
 
-    this.recovery = this.sink.recoverStale();
+    // Before anything in the folder is touched: a second recorder must not rename this one's open files.
+    // Part of the recovery promise, so a stop that arrives meanwhile waits for both.
+    this.recovery = this.sink.claimFolder().then(() => this.sink.recoverStale());
     const recovered = await this.recovery;
     if (recovered.length > 0) {
       this.deps.log('recovered-tmp-files', { files: recovered });
@@ -389,10 +457,15 @@ export class BybitLiquidationRecorder {
         const verdict = acceptUniverse(prevSymbols, result.symbols);
         if (verdict.accepted) {
           this.universeAt = this.now();
-          this.applyUniverse(result.symbols, result.rejected, true);
+          // The same two-list rule as in a refresh: one short answer unsubscribes nothing, so a symbol of the
+          // previous run that this list lacks is still subscribed and leaves only if the confirming list lacks it too.
           const listed = new Set(result.symbols);
-          const shrank = prevSymbols.some((s) => !listed.has(s));
-          this.scheduleRefresh(shrank ? this.confirmDelayMs() : this.refreshEveryMs);
+          const missing = prevSymbols.filter((s) => !listed.has(s));
+          this.pendingRemovals = new Set(missing);
+          if (missing.length > 0) this.deps.log('universe-removal-held', { symbols: missing });
+          const first = missing.length > 0 ? [...result.symbols, ...missing].sort() : result.symbols;
+          this.applyUniverse(first, result.rejected, true);
+          this.scheduleRefresh(missing.length > 0 ? this.confirmDelayMs() : this.refreshEveryMs);
           return;
         }
         this.deps.log('universe-rejected', { reason: verdict.reason });
@@ -585,6 +658,8 @@ export class BybitLiquidationRecorder {
           openGap: null,
           pendingLostReason: null,
           suspects: new Set(),
+          givenUp: new Map(),
+          canary: null,
         };
         this.shards.push(shard);
         if (newSyms.length > 0) {
@@ -621,6 +696,7 @@ export class BybitLiquidationRecorder {
           shard.conn = null;
           shard.subscribed.clear();
           shard.pending.clear();
+          shard.givenUp.clear();
           shard.failed.clear();
           shard.everLive = false;
         }
@@ -696,20 +772,44 @@ export class BybitLiquidationRecorder {
   private handleOpen(shard: ShardState): void {
     shard.subscribed.clear();
     shard.pending.clear();
+    shard.givenUp.clear();
+    shard.canary = null;
     if (shard.symbols.length === 0) return;
-    this.sendSubscribeBatches(shard, shard.symbols, this.now());
+    const now = this.now();
+    this.sendSubscribeBatches(shard, shard.symbols, now);
+    if (this.deps.canary !== false) this.sendCanarySubscribe(shard, now);
+  }
+
+  private sendCanarySubscribe(shard: ShardState, now: number): void {
+    if (!shard.conn) return;
+    const reqId = `k${shard.index}-${++this.canarySeq}`;
+    shard.canary = { reqId, sentAt: now, ackedAt: null, lastAt: null };
+    shard.conn.send(JSON.stringify({ op: 'subscribe', req_id: reqId, args: [CANARY_TOPIC] }));
+  }
+
+  /** The time of the last canary frame, or null while the shard has no acknowledged canary. */
+  private canaryAt(shard: ShardState): number | null {
+    const canary = shard.canary;
+    return canary !== null && canary.ackedAt !== null ? (canary.lastAt ?? canary.ackedAt) : null;
   }
 
   private handleFrame(shard: ShardState, data: string, recv: number): void {
-    this.framesLastMinute++;
-    this.sink.write(DATA_STREAM, recv, { t: recv, conn: shard.index, raw: data });
-
-    let parsed: unknown;
+    let parsed: unknown = null;
     try {
       parsed = JSON.parse(data);
     } catch {
+      // Stored below like any other frame.
+    }
+
+    if (isPlainObject(parsed) && parsed.topic === CANARY_TOPIC && shard.canary?.ackedAt != null) {
+      // Only a frame of an acknowledged canary: it proves the feed is alive and is not a liquidation.
+      shard.canary.lastAt = recv;
+      this.sink.write(CANARY_STREAM, recv, { t: recv, conn: shard.index });
       return;
     }
+
+    this.framesLastMinute++;
+    this.sink.write(DATA_STREAM, recv, { t: recv, conn: shard.index, raw: data });
     if (!isPlainObject(parsed)) return;
 
     try {
@@ -732,8 +832,18 @@ export class BybitLiquidationRecorder {
 
   private handleSubscribeAck(shard: ShardState, parsed: Record<string, unknown>, recv: number): void {
     const reqId = parsed.req_id as string;
-    const pending = shard.pending.get(reqId);
-    if (!pending) return;
+    if (shard.canary?.reqId === reqId) {
+      this.handleCanaryAck(shard, parsed, recv);
+      return;
+    }
+    let pending = shard.pending.get(reqId);
+    if (!pending) {
+      // A request given up on that Bybit answers after all: the topic is live, so take it like any answer.
+      const late = shard.givenUp.get(reqId);
+      if (!late || parsed.success !== true) return;
+      shard.givenUp.delete(reqId);
+      pending = late;
+    }
     shard.pending.delete(reqId);
 
     const retMsg = typeof parsed.ret_msg === 'string' ? parsed.ret_msg : '';
@@ -786,6 +896,18 @@ export class BybitLiquidationRecorder {
     this.maybeCompleteShard(shard, recv);
   }
 
+  private handleCanaryAck(shard: ShardState, parsed: Record<string, unknown>, recv: number): void {
+    const canary = shard.canary;
+    if (canary === null || canary.ackedAt !== null) return;
+    if (parsed.success === true) {
+      canary.ackedAt = recv;
+      return;
+    }
+    // Without a canary this shard falls back to judging silence by any frame, which a pong feeds.
+    this.deps.log('canary-rejected', { conn: shard.index, ret_msg: typeof parsed.ret_msg === 'string' ? parsed.ret_msg : '' });
+    shard.canary = null;
+  }
+
   /** Records a symbol as not subscribed from its last record (or `since`) to `at`. */
   private markFailed(shard: ShardState, sym: string, since: number, at: number): void {
     const from = shard.failed.get(sym) ?? shard.openGap?.from ?? since;
@@ -799,10 +921,14 @@ export class BybitLiquidationRecorder {
     // A connection that had any symbol confirmed had coverage to lose, complete or not.
     const hadCoverage = shard.everLive || shard.subscribed.size > 0;
     if (hadCoverage && shard.openGap === null) {
-      shard.openGap = { reason, from: info.lastFrameAt };
+      // Pongs are frames too: what the connection may have lost starts at the last canary frame when that is earlier.
+      const canaryAt = this.canaryAt(shard);
+      shard.openGap = { reason, from: canaryAt === null ? info.lastFrameAt : Math.min(info.lastFrameAt, canaryAt) };
     }
     shard.subscribed.clear();
     shard.pending.clear();
+    shard.givenUp.clear();
+    shard.canary = null;
   }
 
   // --- Subscribe / Unsubscribe Helpers -------------------------------------
@@ -900,6 +1026,20 @@ export class BybitLiquidationRecorder {
 
     for (const shard of this.shards) {
       if (shard.symbols.length === 0 || !shard.conn || !shard.conn.connected) continue;
+      const canary = shard.canary;
+      if (canary !== null && canary.ackedAt === null && now - canary.sentAt >= ACK_TIMEOUT_MS) {
+        this.deps.log('canary-unanswered', { conn: shard.index });
+        shard.canary = null;
+      }
+      const canaryAt = this.canaryAt(shard);
+      if (canaryAt !== null && now - canaryAt > CANARY_STALE_AFTER_MS) {
+        // The socket answers pings but the feed is silent: the span is open from the last canary frame.
+        this.deps.log('canary-silent', { conn: shard.index, lastCanaryAt: canaryAt });
+        shard.pendingLostReason = 'stale';
+        shard.conn.forceReconnect('stale');
+        shard.pendingLostReason = null;
+        continue;
+      }
       let reconnect: PendingSubscribe | null = null;
       let gaveUp = false;
       for (const req of [...shard.pending.values()]) {
@@ -908,6 +1048,7 @@ export class BybitLiquidationRecorder {
         // Asked alone for the second time while the connection answers for others: the symbol is the fault.
         if (req.symbols.length === 1 && shard.suspects.has(first) && shard.subscribed.size > 0) {
           shard.pending.delete(req.reqId);
+          shard.givenUp.set(req.reqId, req);
           this.deps.log('subscribe-unanswered', { conn: shard.index, symbol: first });
           this.markFailed(shard, first, req.sentAt, now);
           gaveUp = true;
@@ -968,13 +1109,20 @@ export class BybitLiquidationRecorder {
         let min: number | null = null;
         for (const shard of nonEmpty) {
           let value: number | null;
+          // Nothing past the last canary frame: pongs keep a silent feed's connection looking alive.
+          const canaryAt = this.canaryAt(shard);
           if (shard.openGap) {
             value = shard.openGap.from;
           } else if (!shard.everLive) {
-            value = this.lastCoveredUntil;
+            // A shard that has not completed yet holds only the symbols it has acknowledged, and each has its
+            // own `subscribed` line, so it bounds coverage only while it carries one. Holding the last value
+            // instead froze every other shard until this one completed (a loss of an acknowledged symbol
+            // opens a gap, which the first branch counts).
+            value = shard.conn?.connected && shard.subscribed.size > 0 ? shard.conn.lastFrame : null;
           } else {
             value = shard.conn ? shard.conn.lastFrame : this.lastCoveredUntil;
           }
+          if (value !== null && canaryAt !== null && !shard.openGap) value = Math.min(value, canaryAt);
           if (value !== null) {
             min = min === null ? value : Math.min(min, value);
           }
@@ -1001,12 +1149,14 @@ export class BybitLiquidationRecorder {
     const nonEmpty = this.shards.filter((s) => s.symbols.length > 0);
     let shardsConnected = 0;
     let shardsLive = 0;
+    let canaryShards = 0;
     let subscribed = 0;
     const failedSet = new Set<string>();
 
     for (const shard of nonEmpty) {
       if (shard.conn?.connected) shardsConnected++;
       if (this.isShardComplete(shard)) shardsLive++;
+      if (this.canaryAt(shard) !== null) canaryShards++;
       subscribed += shard.subscribed.size;
       for (const sym of shard.failed.keys()) {
         failedSet.add(sym);
@@ -1033,6 +1183,7 @@ export class BybitLiquidationRecorder {
       shards: nonEmpty.length,
       shardsConnected,
       shardsLive,
+      canaryShards,
       subscribed,
       failed: Array.from(failedSet).sort(),
       framesLastMinute: this.framesLastMinute,
@@ -1049,10 +1200,29 @@ export class BybitLiquidationRecorder {
 
   /** A line queued before this heartbeat may turn out to be lost, so the limit is applied again when it is written. */
   private queueHeartbeat(beat: BybitHeartbeat): void {
-    this.sink.writeHeartbeat(() => {
-      if (this.unrecordedFrom === null || beat.coveredUntil === null) return beat;
-      return { ...beat, coveredUntil: Math.min(beat.coveredUntil, this.unrecordedFrom) };
-    });
+    this.sink.writeHeartbeat(
+      () => {
+        if (this.unrecordedFrom === null || beat.coveredUntil === null) return beat;
+        return { ...beat, coveredUntil: Math.min(beat.coveredUntil, this.unrecordedFrom) };
+      },
+      (ok) => this.noteHeartbeat(ok)
+    );
+  }
+
+  /**
+   * A recorder that cannot write its heartbeat writes nothing at all (an unwritable folder, a read-only
+   * remount), yet its container would stay "Up". After HEARTBEAT_STUCK_AFTER failures in a row it asks to
+   * be stopped with a failing exit code, so Docker's restart count shows the fault.
+   */
+  private noteHeartbeat(ok: boolean): void {
+    if (ok) {
+      this.heartbeatFailures = 0;
+      return;
+    }
+    if (++this.heartbeatFailures < HEARTBEAT_STUCK_AFTER || this.fatalRaised || this.stopping) return;
+    this.fatalRaised = true;
+    this.deps.log('heartbeat-stuck', { failures: this.heartbeatFailures });
+    this.deps.onFatal?.('heartbeat-stuck');
   }
 
   private emitHeartbeat(): void {
@@ -1069,9 +1239,16 @@ export class BybitLiquidationRecorder {
 
   /** The start of the earliest span that no line on disk accounts for. Never vouch past it. */
   private get unrecordedFrom(): number | null {
-    const starts = [...this.lostGaps, ...this.retryingGaps].map((row) => this.lineStart(row));
-    if (this.universeLostFrom !== null) starts.push(this.universeLostFrom);
-    return starts.length > 0 ? Math.min(...starts) : null;
+    // A loop, not Math.min(...rows): a gap file that stays unwritable for weeks piles up more rows than
+    // a spread can take, and the error would end the process from inside a timer.
+    let min = this.universeLostFrom;
+    for (const rows of [this.lostGaps, this.retryingGaps]) {
+      for (const row of rows) {
+        const start = this.lineStart(row);
+        if (min === null || start < min) min = start;
+      }
+    }
+    return min;
   }
 
   private lineStart(row: object): number {
@@ -1199,7 +1376,10 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
 
   const rev = process.env.RECORDER_REV?.trim() || null;
 
+  // Set below, once the process can finish with a code.
+  let onFatal: (reason: string) => void = () => undefined;
   const recorder = new BybitLiquidationRecorder({
+    onFatal: (reason) => onFatal(reason),
     dir: path.join(path.resolve(args.out), RECORDER_DIR),
     socketFactory: tapeSocketFactory(Ctor),
     fetchFn: (url, init) => fetch(url, init),
@@ -1237,6 +1417,16 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
           );
           finish(1);
         }
+      );
+    };
+
+    // The recorder cannot write anything: stop it cleanly and exit 1, so Docker's restart count shows it.
+    onFatal = (reason) => {
+      if (signalled) return;
+      signalled = true;
+      void recorder.stop(reason).then(
+        () => finish(1),
+        () => finish(1)
       );
     };
 

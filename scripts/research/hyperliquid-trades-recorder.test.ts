@@ -10,6 +10,7 @@ import { FakeTapeSockets } from '@/test/fake-tape-socket';
 
 import {
   ACK_TIMEOUT_MS,
+  CANARY_STALE_AFTER_MS,
   CLOCK_STEP_MS,
   DATA_STREAM,
   DEFAULT_DEXES,
@@ -189,6 +190,9 @@ function makeRecorder(
     statfs?: (dir: string) => Promise<{ bavail: number | bigint; bsize: number | bigint }>;
     rev?: string | null;
     monotonic?: () => number;
+    identity?: { host: string; pid: number };
+    onFatal?: (reason: string) => void;
+    canary?: boolean;
   } = {}
 ) {
   const sockets = opts.sockets ?? new FakeTapeSockets();
@@ -201,6 +205,8 @@ function makeRecorder(
     now: () => Date.now(),
     random: () => 0,
     minFreeBytes: opts.minFreeBytes ?? 0,
+    // Real file times against a faked clock: the growth check is tested in stream-sink.test.ts.
+    sinkConfig: { liveFileWindowMs: 0 },
     ...(opts.top !== undefined ? { top: opts.top } : {}),
     ...(opts.dexes !== undefined ? { dexes: opts.dexes } : {}),
     ...(opts.coins !== undefined ? { coins: opts.coins } : {}),
@@ -208,6 +214,11 @@ function makeRecorder(
     ...(opts.statfs !== undefined ? { statfs: opts.statfs } : {}),
     ...(opts.rev !== undefined ? { rev: opts.rev } : {}),
     ...(opts.monotonic !== undefined ? { monotonic: opts.monotonic } : {}),
+    ...(opts.identity !== undefined ? { identity: opts.identity } : {}),
+    ...(opts.onFatal !== undefined ? { onFatal: opts.onFatal } : {}),
+    // Off unless a test asks for it: these tests are about other behaviour and use pongs as proof of life.
+    // The canary has its own tests (below).
+    canary: opts.canary ?? false,
   });
   return { recorder, sockets, logs };
 }
@@ -274,6 +285,7 @@ describe('HyperliquidTradesRecorder', () => {
           log: (event, fields) => logs.push({ event, fields }),
           now: () => Date.now(),
           minFreeBytes: 0,
+          sinkConfig: { liveFileWindowMs: 0 },
           ...extra,
         });
         void r.start();
@@ -362,6 +374,7 @@ describe('HyperliquidTradesRecorder', () => {
       symbols: expectedList,
       connected: true,
       live: true,
+      canary: false,
       subscribed: 4,
       quarantined: [],
     });
@@ -1375,6 +1388,7 @@ describe('HyperliquidTradesRecorder', () => {
       symbols: ['BTC', 'xyz:AAPL'],
       connected: true,
       live: true,
+      canary: false,
       subscribed: 2,
       quarantined: [],
       framesLastMinute: 0,
@@ -1628,5 +1642,283 @@ describe('HyperliquidTradesRecorder', () => {
     } finally {
       fs.rmSync(dirC, { recursive: true, force: true });
     }
+  });
+});
+
+describe('HyperliquidTradesRecorder one writer per folder', { timeout: 30_000 }, () => {
+  it('M1. a second recorder on a folder with a live recorder is refused before it touches any file', async () => {
+    const first = makeRecorder({ identity: { host: 'container-a', pid: 7 } });
+    await first.recorder.start();
+    const sock = first.sockets.last();
+    sock.open();
+    ackAllSent(sock);
+    sock.message({ channel: 'trades', data: [{ coin: 'BTC', px: '1', sz: '1', time: Date.now(), tid: 1 }] });
+    await untilFs(() => readHeartbeat()?.subscribed === 5 && fs.existsSync(path.join(dir, '2026-11-11')));
+    await untilFs(() => fs.readdirSync(path.join(dir, '2026-11-11')).some((n) => n.startsWith(`${DATA_STREAM}-12`) && n.endsWith('.tmp')));
+    const before = fs.readdirSync(path.join(dir, '2026-11-11')).sort();
+    const universeBefore = fs.readFileSync(path.join(dir, 'universe.jsonl'), 'utf8');
+    const beatBefore = fs.readFileSync(path.join(dir, 'heartbeat.json'), 'utf8');
+
+    const second = makeRecorder({ identity: { host: 'container-b', pid: 9 } });
+    await expect(second.recorder.start()).rejects.toThrow('another recorder (container-a, pid 7) is writing');
+    await second.recorder.stop('start-error');
+    expect(second.sockets.sockets).toHaveLength(0);
+
+    expect(fs.readdirSync(path.join(dir, '2026-11-11')).sort()).toEqual(before);
+    expect(fs.readFileSync(path.join(dir, 'universe.jsonl'), 'utf8')).toBe(universeBefore);
+    expect(fs.readFileSync(path.join(dir, 'heartbeat.json'), 'utf8')).toBe(beatBefore);
+    expect(readGaps()).toEqual([]);
+
+    await first.recorder.stop('SIGTERM');
+    expect(readGaps()).toEqual([]);
+    expect(readPublishedRows<{ raw: string }>(DATA_STREAM).some((r) => r.raw.includes('trades'))).toBe(true);
+    expect(fs.readdirSync(path.join(dir, '2026-11-11')).some((n) => n.includes('crashed'))).toBe(false);
+  });
+});
+
+describe('HyperliquidTradesRecorder unwritable gap file', { timeout: 30_000 }, () => {
+  it('m6. a very long backlog of gap lines that cannot be written does not crash the coverage calculation', async () => {
+    const { recorder } = makeRecorder();
+    await recorder.start();
+    const internals = recorder as unknown as { lostGaps: object[]; retryingGaps: object[] };
+    internals.lostGaps = Array.from({ length: 300_000 }, (_, i) => ({ from: T0 + 10_000 - (i % 5_000) }));
+    internals.retryingGaps = Array.from({ length: 300_000 }, (_, i) => ({ from: T0 + 20_000 + i }));
+    let beat: HyperliquidHeartbeat | undefined;
+    expect(() => {
+      beat = recorder.snapshot();
+    }).not.toThrow();
+    expect(beat?.coveredUntil).toBeLessThanOrEqual(T0 + 10_000 - 4_999);
+    internals.lostGaps = [];
+    internals.retryingGaps = [];
+    await recorder.stop('SIGTERM');
+  });
+});
+
+describe('HyperliquidTradesRecorder a recorder that can write nothing', { timeout: 30_000 }, () => {
+  it('m7. asks to be stopped after ten failed heartbeats in a row, once, and a good heartbeat starts the count again', async () => {
+    const fatal: string[] = [];
+    const logs: LogEntry[] = [];
+    // A folder in the place of heartbeat.json makes every heartbeat write fail.
+    fs.mkdirSync(path.join(dir, 'heartbeat.json'), { recursive: true });
+    const { recorder } = makeRecorder({ logs, onFatal: (r) => fatal.push(r) });
+    const failures = () => logs.filter((l) => l.event === 'heartbeat-write-error').length;
+    await recorder.start();
+    await untilFs(() => failures() >= 1);
+    for (let i = 0; i < 8; i++) {
+      await vi.advanceTimersByTimeAsync(HEARTBEAT_EVERY_MS);
+      await untilFs(() => failures() >= i + 2);
+    }
+    expect(failures()).toBe(9);
+    expect(fatal).toEqual([]);
+
+    // One good write in between: the count starts again.
+    fs.rmSync(path.join(dir, 'heartbeat.json'), { recursive: true });
+    await vi.advanceTimersByTimeAsync(HEARTBEAT_EVERY_MS);
+    await untilFs(() => readHeartbeat() !== null);
+    expect(fatal).toEqual([]);
+    fs.rmSync(path.join(dir, 'heartbeat.json'));
+    fs.mkdirSync(path.join(dir, 'heartbeat.json'));
+    for (let k = 1; k <= 10; k++) {
+      await vi.advanceTimersByTimeAsync(HEARTBEAT_EVERY_MS);
+      await untilFs(() => failures() >= 9 + k);
+      // Written once the failure is counted, so look only before the tenth.
+      if (k < 10) expect(fatal).toEqual([]);
+    }
+    await untilFs(() => fatal.length > 0);
+    expect(fatal).toEqual(['heartbeat-stuck']);
+    expect(logs.filter((l) => l.event === 'heartbeat-stuck')).toHaveLength(1);
+    await recorder.stop('heartbeat-stuck');
+  });
+});
+
+describe('HyperliquidTradesRecorder lists at start', { timeout: 30_000 }, () => {
+  const priorRun = (symbols: string[]) => {
+    fs.writeFileSync(
+      path.join(dir, 'heartbeat.json'),
+      JSON.stringify({ t: T0 - 60_000, startedAt: T0 - 3_600_000, coveredUntil: T0 - 60_000, universeAt: T0 - 60_000, symbols })
+    );
+    // The main coins are chosen once and kept: the previous run's choice stands.
+    fs.writeFileSync(
+      path.join(dir, 'universe.jsonl'),
+      `${JSON.stringify({ t: T0 - 3_600_000, event: 'selection', coins: symbols.filter((c) => !c.includes(':')) })}\n`
+    );
+  };
+  const prior = ['BTC', 'ETH', 'SOL', 'DOGE', 'xyz:AAPL', 'xyz:NVDA', 'xyz:TSLA'];
+
+  it('m2. one short first list after a restart subscribes the missing coins anyway, and drops them only when the confirming list lacks them too', async () => {
+    priorRun(prior);
+    const { recorder, sockets } = makeRecorder();
+    await recorder.start();
+    const sock = sockets.last();
+    sock.open();
+    expect(sentSubCoins(sock).sort()).toEqual([...prior].sort());
+    await untilFs(() => readUniverse().some((u) => u.event === 'universe'));
+    expect(readUniverse().find((u) => u.event === 'universe')).toMatchObject({ removed: [] });
+    ackAllSent(sock);
+
+    for (let elapsed = 0; elapsed < REFRESH_RETRY_MS; elapsed += 20_000) {
+      await vi.advanceTimersByTimeAsync(20_000);
+      sock.message('{"channel":"pong"}');
+    }
+    await untilFs(() => sentUnsubCoins(sock).length === 2);
+    expect(sentUnsubCoins(sock).sort()).toEqual(['DOGE', 'xyz:NVDA']);
+    await recorder.stop('SIGTERM');
+  });
+
+  it('m2. coins that the first list lacks and the confirming list has again are never unsubscribed', async () => {
+    priorRun(prior);
+    let calls = 0;
+    const fetchFn: FetchFn = async (_url, init) => {
+      const req = JSON.parse(init.body) as { dex?: string };
+      if (calls < 2) {
+        // The first answer (main and dex) is short.
+        calls++;
+        return { status: 200, text: async () => metaCtxBody(req.dex === undefined ? ['BTC', 'ETH', 'SOL'] : ['xyz:AAPL', 'xyz:TSLA']) };
+      }
+      return {
+        status: 200,
+        text: async () => metaCtxBody(req.dex === undefined ? ['BTC', 'ETH', 'SOL', 'DOGE'] : ['xyz:AAPL', 'xyz:NVDA', 'xyz:TSLA']),
+      };
+    };
+    const { recorder, sockets } = makeRecorder({ fetchFn, top: 30 });
+    await recorder.start();
+    const sock = sockets.last();
+    sock.open();
+    ackAllSent(sock);
+    for (let elapsed = 0; elapsed < REFRESH_RETRY_MS + 20_000; elapsed += 20_000) {
+      await vi.advanceTimersByTimeAsync(20_000);
+      sock.message('{"channel":"pong"}');
+    }
+    await recorder.stop('SIGTERM');
+    expect(sentUnsubCoins(sock)).toEqual([]);
+    expect(readGaps().filter((g) => g.reason === 'symbol-removed')).toEqual([]);
+  });
+});
+
+describe('HyperliquidTradesRecorder canary', { timeout: 30_000 }, () => {
+  type Sock = ReturnType<FakeTapeSockets['last']>;
+  let tid = 0;
+  const trade = (sock: Sock, coin: string) =>
+    sock.message({
+      channel: 'trades',
+      data: [{ coin, side: 'B', px: '1', sz: '1', time: Date.now(), hash: '0xabc', tid: ++tid, users: ['0xa', '0xb'] }],
+    });
+  const PONG = '{"channel":"pong"}';
+
+  async function liveFeed(opts: Parameters<typeof makeRecorder>[0] = {}) {
+    const made = makeRecorder({ canary: true, ...opts });
+    await made.recorder.start();
+    const sock = made.sockets.last();
+    sock.open();
+    ackAllSent(sock);
+    return { ...made, sock };
+  }
+
+  /** Pongs every 20 s for `ms`, nothing else. */
+  async function pongsOnly(sock: Sock, ms: number) {
+    for (let elapsed = 0; elapsed < ms; elapsed += 20_000) {
+      await vi.advanceTimersByTimeAsync(20_000);
+      sock.message(PONG);
+    }
+  }
+
+  it('follows the trades of BTC and ETH for coverage: a pong after them does not move it', async () => {
+    const { recorder, sock } = await liveFeed();
+    expect(recorder.snapshot()).toMatchObject({ canary: true, live: true });
+    await vi.advanceTimersByTimeAsync(2_000);
+    trade(sock, 'ETH');
+    const ethAt = Date.now();
+    await vi.advanceTimersByTimeAsync(10_000);
+    sock.message(PONG);
+    expect(recorder.snapshot().coveredUntil).toBe(ethAt);
+    await vi.advanceTimersByTimeAsync(3_000);
+    trade(sock, 'BTC');
+    expect(recorder.snapshot().coveredUntil).toBe(Date.now());
+    await recorder.stop('SIGTERM');
+  });
+
+  it('a coin that is no canary does not keep the feed alive', async () => {
+    const { recorder, sock } = await liveFeed();
+    await vi.advanceTimersByTimeAsync(2_000);
+    trade(sock, 'BTC');
+    const lastCanary = Date.now();
+    for (let elapsed = 0; elapsed < 60_000; elapsed += 10_000) {
+      await vi.advanceTimersByTimeAsync(10_000);
+      trade(sock, 'SOL');
+      expect(recorder.snapshot().coveredUntil).toBe(lastCanary);
+    }
+    await recorder.stop('SIGTERM');
+  });
+
+  it('pongs alone past the bound drop the connection and record the span from the last canary trade for every coin', async () => {
+    const { recorder, sockets, sock } = await liveFeed();
+    const symbols = ['BTC', 'ETH', 'SOL', 'xyz:AAPL', 'xyz:TSLA'];
+    await vi.advanceTimersByTimeAsync(2_000);
+    trade(sock, 'BTC');
+    const lastCanary = Date.now();
+
+    await pongsOnly(sock, CANARY_STALE_AFTER_MS - 20_000);
+    expect(sock.closed).toBe(false);
+    expect(recorder.snapshot().coveredUntil).toBe(lastCanary);
+
+    await pongsOnly(sock, 40_000);
+    expect(sock.closed).toBe(true);
+    expect(recorder.snapshot().coveredUntil).toBe(lastCanary);
+
+    await vi.advanceTimersByTimeAsync(500);
+    const s2 = sockets.last();
+    expect(s2).not.toBe(sock);
+    s2.open();
+    await vi.advanceTimersByTimeAsync(50);
+    const ackedAt = Date.now();
+    ackAllSent(s2);
+    await recorder.stop('SIGTERM');
+
+    const gaps = readGaps();
+    expect(gaps).toEqual([{ t: ackedAt, reason: 'stale', conn: 0, symbols, from: lastCanary, to: ackedAt }]);
+  });
+
+  it('a loss while only pongs arrived starts the gap at the last canary trade, not at the last pong', async () => {
+    const { recorder, sockets, sock } = await liveFeed();
+    await vi.advanceTimersByTimeAsync(2_000);
+    trade(sock, 'BTC');
+    const lastCanary = Date.now();
+    await vi.advanceTimersByTimeAsync(20_000);
+    sock.message(PONG);
+    await vi.advanceTimersByTimeAsync(1_000);
+    sock.serverClose(1006);
+    await vi.advanceTimersByTimeAsync(500);
+    const s2 = sockets.last();
+    s2.open();
+    await vi.advanceTimersByTimeAsync(50);
+    ackAllSent(s2);
+    await recorder.stop('SIGTERM');
+    expect(readGaps()).toEqual([expect.objectContaining({ reason: 'disconnect', from: lastCanary })]);
+  });
+
+  it('starts again on a new connection: the acknowledgement is the first sign of life', async () => {
+    const { recorder, sockets, sock } = await liveFeed();
+    await vi.advanceTimersByTimeAsync(2_000);
+    trade(sock, 'BTC');
+    sock.serverClose(1006);
+    await vi.advanceTimersByTimeAsync(500);
+    const s2 = sockets.last();
+    s2.open();
+    await vi.advanceTimersByTimeAsync(5_000);
+    const ackedAt = Date.now();
+    ackAllSent(s2);
+    await vi.advanceTimersByTimeAsync(10_000);
+    s2.message(PONG);
+    expect(recorder.snapshot().coveredUntil).toBe(ackedAt);
+    await recorder.stop('SIGTERM');
+  });
+
+  it('without a canary coin in the list the silence limit stays what it was, and the heartbeat says so', async () => {
+    const { recorder, sock } = await liveFeed({ coins: ['SOL'], dexes: ['xyz'] });
+    expect(recorder.snapshot().canary).toBe(false);
+    await pongsOnly(sock, 5 * 60_000);
+    expect(recorder.snapshot().coveredUntil).toBe(Date.now());
+    expect(sock.closed).toBe(false);
+    await recorder.stop('SIGTERM');
   });
 });

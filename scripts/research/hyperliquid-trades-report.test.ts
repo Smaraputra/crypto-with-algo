@@ -123,11 +123,33 @@ function pongFrame(t: number): { t: number; raw: string } {
   return { t, raw: JSON.stringify({ channel: 'pong' }) };
 }
 
+/** A frame that is neither a pong nor a trade: it stands for what a live connection delivers regularly. */
+function otherFrame(t: number): { t: number; raw: string } {
+  return { t, raw: JSON.stringify({ channel: 'notification', data: { text: 'x' } }) };
+}
+
+function regularFrames(start: number, end: number, stepMs = 20_000): Array<{ t: number; raw: string }> {
+  const out: Array<{ t: number; raw: string }> = [];
+  for (let t = start + 10_000; t < end; t += stepMs) {
+    out.push(otherFrame(t));
+  }
+  return out;
+}
+
 function regularPongs(start: number, end: number, stepMs = 20_000): Array<{ t: number; raw: string }> {
   const out: Array<{ t: number; raw: string }> = [];
   for (let t = start + 10_000; t < end; t += stepMs) {
     out.push(pongFrame(t));
   }
+  return out;
+}
+
+let canaryTid = 100_000;
+
+/** Live trades of a canary coin every minute, each with its own id and a lag of 5 ms. */
+function canaryTrades(start: number, end: number, coin = 'BTC', stepMs = 60_000): Array<{ t: number; raw: string }> {
+  const out: Array<{ t: number; raw: string }> = [];
+  for (let t = start + 30_000; t < end; t += stepMs) out.push(tradeFrame(t, [{ coin, tid: ++canaryTid, time: t - 5 }]));
   return out;
 }
 
@@ -142,7 +164,8 @@ describe('buildReport core accounting', () => {
 
     // H10 main: 1 beforeWindow trade, 2 live trades (lags: 10, 20), 1 backlog trade (>= from, < t - 60_000)
     const h10MainRows = [
-      ...regularPongs(H10, H10 + 30 * 60_000),
+      ...regularFrames(H10, H10 + 30 * 60_000),
+      ...canaryTrades(H10, H10 + 30 * 60_000),
       // beforeWindow: time < H10
       tradeFrame(H10 + 5_000, [{ coin: 'BTC', tid: 1, time: H10 - 5_000 }]),
       // live trade tid=2 (lag 10)
@@ -156,7 +179,8 @@ describe('buildReport core accounting', () => {
 
     // H10 part2: repeat of tid=2 and tid=1 (beforeWindow resent on reconnect), plus new live trade tid=5 (lag 30)
     const h10Part2Rows = [
-      ...regularPongs(H10 + 30 * 60_000, H11),
+      ...regularFrames(H10 + 30 * 60_000, H11),
+      ...canaryTrades(H10 + 30 * 60_000, H11),
       tradeFrame(H10 + 31 * 60_000, [
         { coin: 'BTC', tid: 1, time: H10 - 5_000 },
         { coin: 'BTC', tid: 2, time: H10 + 15_000 - 10 },
@@ -166,7 +190,8 @@ describe('buildReport core accounting', () => {
 
     // H11 main: repeat of tid=5 across hour boundary + new live trades tid=6 (lag 40), tid=7 (lag 100)
     const h11Rows = [
-      ...regularPongs(H11, H12),
+      ...regularFrames(H11, H12),
+      ...canaryTrades(H11, H12),
       tradeFrame(H11 + 15_000, [
         { coin: 'xyz:TSLA', tid: 5, time: H10 + 31 * 60_000 - 30 },
         { coin: 'BTC', tid: 6, time: H11 + 15_000 - 40 },
@@ -187,7 +212,7 @@ describe('buildReport core accounting', () => {
         hour: new Date(H10).toISOString(),
         files: 2,
         rows: h10MainRows.length + h10Part2Rows.length,
-        trades: 4, // tid 2, 3, 4, 5 (tid 1 is beforeWindow)
+        trades: 4 + 60, // tid 2, 3, 4, 5 (tid 1 is beforeWindow) and one canary trade a minute
         compressedBytes: f10.size + f10p2.size,
         unpublished: [],
       },
@@ -195,25 +220,25 @@ describe('buildReport core accounting', () => {
         hour: new Date(H11).toISOString(),
         files: 1,
         rows: h11Rows.length,
-        trades: 2, // tid 6, 7 (tid 5 was already seen in H10)
+        trades: 2 + 60, // tid 6, 7 (tid 5 was already seen in H10) and the canary trades
         compressedBytes: f11.size,
         unpublished: [],
       },
     ]);
     expect(report.totals.rows).toBe(h10MainRows.length + h10Part2Rows.length + h11Rows.length);
-    expect(report.totals.trades).toBe(6);
+    expect(report.totals.trades).toBe(6 + 120);
     expect(report.totals.repeats).toBe(3); // tid 1 resent, tid 2 resent, tid 5 resent
     expect(report.totals.beforeWindow).toBe(1); // tid 1 first seen with time < from
     expect(report.totals.badRows).toBe(0);
     expect(report.totals.compressedBytes).toBe(f10.size + f10p2.size + f11.size);
     expect(report.totals.rawBytes).toBeGreaterThan(0);
 
-    // lagMs: only live unique trades (10, 20, 30, 40, 100) -> count 5, p50=30, p90=100, p99=100, max=100
+    // lagMs: only live unique trades: 120 canary trades with 5, then 10, 20, 30, 40, 100.
     expect(report.lagMs).toEqual({
-      count: 5,
-      p50: 30,
-      p90: 100,
-      p99: 100,
+      count: 125,
+      p50: 5,
+      p90: 5,
+      p99: 40,
       max: 100,
     });
 
@@ -240,8 +265,8 @@ describe('buildReport core accounting', () => {
       { t: H10, event: 'subscribed', symbols: ['BTC'] },
     ] satisfies UniverseLine[]);
 
-    const h10Rows = [...regularPongs(H10, H11), tradeFrame(H10 + 40 * 60_000, [{ coin: 'BTC', tid: 1, time: H10 + 40 * 60_000 - 5 }])];
-    const h11Rows = [...regularPongs(H11, H12), tradeFrame(H11 + 10 * 60_000, [{ coin: 'BTC', tid: 2, time: H11 + 10 * 60_000 - 5 }])];
+    const h10Rows = [...regularFrames(H10, H11), tradeFrame(H10 + 40 * 60_000, [{ coin: 'BTC', tid: 1, time: H10 + 40 * 60_000 - 5 }])];
+    const h11Rows = [...regularFrames(H11, H12), tradeFrame(H11 + 10 * 60_000, [{ coin: 'BTC', tid: 2, time: H11 + 10 * 60_000 - 5 }])];
 
     writeDataFile(H10, h10Rows);
     const f11 = writeDataFile(H11, h11Rows);
@@ -264,7 +289,7 @@ describe('buildReport core accounting', () => {
       { t: H10, event: 'subscribed', symbols: ['BTC'] },
     ] satisfies UniverseLine[]);
 
-    const pongs = regularPongs(H10, H11);
+    const pongs = regularFrames(H10, H11);
     writeDataFile(H10, [
       tradeFrame(H10 - 1, [{ coin: 'BTC', tid: 1, time: H10 - 1 }]),
       tradeFrame(H10, [{ coin: 'BTC', tid: 2, time: H10 }]),
@@ -296,7 +321,7 @@ describe('suggested cut', () => {
     //Wait: can we just check how fast gzipping 45 MB in node is? Actually, zlib.gzipSync(..., { level: 1 }) or write a valid gzip with stored blocks (level 0)!
     // YES! zlib.gzipSync(buf, { level: 0 }) creates a 100% valid gzip file of 50 MB in ~20ms!
     const rows: string[] = [];
-    for (const t of regularPongs(H10, H11)) rows.push(JSON.stringify(t));
+    for (const t of regularFrames(H10, H11)) rows.push(JSON.stringify(t));
 
     // Proportional raw frame bytes: xyz:BIG = 50%, BTC = 30%, ETH = 15%, SOL = 5%
     // If gbPerDay = ~1.2 GB/d:
@@ -347,11 +372,11 @@ describe('gaps, silences, refused, neverSubscribed, torn lines, and problems', (
     const hole3End = H10 + 50 * 60_000;
 
     writeDataFile(H10, [
-      ...regularPongs(H10, hole1Start + 10_000),
+      ...regularFrames(H10, hole1Start + 10_000),
       tradeFrame(hole1Start, [{ coin: 'BTC', tid: 1, time: hole1Start }]),
-      ...regularPongs(hole1End - 10_000, hole2Start + 10_000),
-      ...regularPongs(hole2End - 10_000, hole3Start + 10_000),
-      ...regularPongs(hole3End - 10_000, H11),
+      ...regularFrames(hole1End - 10_000, hole2Start + 10_000),
+      ...regularFrames(hole2End - 10_000, hole3Start + 10_000),
+      ...regularFrames(hole3End - 10_000, H11),
     ]);
 
     appendJsonl('gaps.jsonl', [
@@ -389,7 +414,7 @@ describe('gaps, silences, refused, neverSubscribed, torn lines, and problems', (
     ] satisfies UniverseLine[]);
 
     writeDataFile(H10, [
-      ...regularPongs(H10, H11),
+      ...regularFrames(H10, H11),
       tradeFrame(H10 + 10_000, [{ coin: 'BTC', tid: 1, time: H10 + 10_000 }]),
     ]);
 
@@ -415,7 +440,7 @@ describe('gaps, silences, refused, neverSubscribed, torn lines, and problems', (
       raw: JSON.stringify({ channel: 'subscriptionResponse', data: { method: 'subscribe', subscription: { type: 'trades', coin: 'BTC' } } }),
     });
     writeDataFile(H10, [
-      ...regularPongs(H10, H11),
+      ...regularFrames(H10, H11),
       ack(H10 + 1_000),
       tradeFrame(H10 + 1_001, [{ coin: 'BTC', tid: 1, time: H10 - 30_000 + 31_001 }]),
       tradeFrame(H10 + 2_000, [{ coin: 'BTC', tid: 2, time: H10 + 2_000 - 7 }]),
@@ -442,7 +467,8 @@ describe('gaps, silences, refused, neverSubscribed, torn lines, and problems', (
     appendJsonl('gaps.jsonl', [{ t: old + 2, reason: 'stale', conn: 0, symbols: null, from: old + 1, to: old + 2 }] satisfies RecorderGap[]);
 
     writeDataFile(H10, [
-      ...regularPongs(H10, H11),
+      ...regularFrames(H10, H11),
+      ...canaryTrades(H10, H11),
       tradeFrame(H10 + 15_000, [{ coin: 'BTC', tid: 1, time: H10 + 15_000 }]),
     ]);
 
@@ -452,7 +478,8 @@ describe('gaps, silences, refused, neverSubscribed, torn lines, and problems', (
 
     // Add a torn line in data file and a .tmp file -> badRows = 1, unpublished = 1, ok = false
     writeDataFile(H10, [
-      ...regularPongs(H10, H11),
+      ...regularFrames(H10, H11),
+      ...canaryTrades(H10, H11),
       tradeFrame(H10 + 15_000, [{ coin: 'BTC', tid: 1, time: H10 + 15_000 }]),
       'not-json-row',
     ]);
@@ -475,7 +502,7 @@ describe('privacy rule', () => {
 
     const badFramePayload = `{"channel":"trades","data":[{"coin":"BTC","users":["${BAD_ADDR}"],"hash":"${BAD_HASH}"`; // truncated bad JSON inside raw
     writeDataFile(H10, [
-      ...regularPongs(H10, H11),
+      ...regularFrames(H10, H11),
       tradeFrame(H10 + 15_000, [{ coin: 'BTC', tid: 1, time: H10 + 15_000 }]),
       { t: H10 + 25_000, raw: badFramePayload },
     ]);
@@ -557,7 +584,8 @@ describe('CLI parseArgs and main', () => {
       { t: H10, event: 'subscribed', symbols: ['BTC'] },
     ] satisfies UniverseLine[]);
     writeDataFile(H10, [
-      ...regularPongs(H10, H11),
+      ...regularFrames(H10, H11),
+      ...canaryTrades(H10, H11),
       tradeFrame(H10 + 15_000, [{ coin: 'BTC', tid: 1, time: H10 + 15_000 - 10 }]),
     ]);
 
@@ -591,7 +619,7 @@ describe('CLI parseArgs and main', () => {
     const frames = coins.map((c, idx) =>
       tradeFrame(H10 + 15_000 + idx, [{ coin: c, tid: idx + 1, time: H10 + 15_000, pad: 'a'.repeat(50 - idx) }])
     );
-    writeDataFile(H10, [...regularPongs(H10, H11), ...frames]);
+    writeDataFile(H10, [...regularFrames(H10, H11), ...frames]);
 
     // Missing universe.jsonl and short heartbeat
     writeBeat(H11 - 1);
@@ -612,5 +640,72 @@ describe('CLI parseArgs and main', () => {
     fs.rmSync(path.join(dir, 'heartbeat.json'));
     const noBeatReport = await buildReport(dir, H10, H11, STALE_AFTER_MS);
     expect(noBeatReport.problems).toEqual(['no universe record', 'no readable heartbeat.json']);
+  });
+});
+
+describe('pongs and canary coins', () => {
+  const listed = (symbols: string[]) =>
+    appendJsonl('universe.jsonl', [
+      { t: H10, event: 'universe', symbols, added: symbols, removed: [] },
+      { t: H10, event: 'subscribed', symbols },
+    ] satisfies UniverseLine[]);
+  const run = () => buildReport(dir, H10, H11, STALE_AFTER_MS);
+
+  it('a feed that only answers pings is reported as silent: pongs end no silence', async () => {
+    listed(['BTC']);
+    writeDataFile(H10, [tradeFrame(H10 + 1_000, [{ coin: 'BTC', tid: 1, time: H10 + 990 }]), ...regularPongs(H10, H11)]);
+    const report = await run();
+    expect(report.ok).toBe(false);
+    expect(report.unexplained).toEqual([{ from: H10 + 1_000, to: H11, ms: H11 - H10 - 1_000 }]);
+    // They are still stored rows.
+    expect(report.totals.rows).toBe(1 + regularPongs(H10, H11).length);
+  });
+
+  it('other frames keep a connection alive in the general test, but not the canary coins', async () => {
+    listed(['BTC', 'ETH', 'SOL']);
+    const mid = H10 + 30 * 60_000;
+    writeDataFile(H10, [
+      ...regularFrames(H10, H11),
+      ...canaryTrades(H10, mid),
+      ...canaryTrades(mid + 10 * 60_000, H11, 'ETH'),
+      ...canaryTrades(H10, H11, 'SOL', 20_000),
+    ]);
+    const report = await run();
+    expect(report.unexplained).toEqual([]);
+    expect(report.canarySilences).toHaveLength(1);
+    const silence = report.canarySilences[0];
+    expect(silence.ms).toBeGreaterThan(9 * 60_000);
+    expect(silence.from).toBeGreaterThanOrEqual(mid - 60_000);
+    expect(report.ok).toBe(false);
+    expect(formatReport(report)).toContain('Silences of the canary coins (BTC, ETH):\n  ');
+    expect(formatReport(report)).not.toContain('Silences of the canary coins (BTC, ETH):\n  none');
+  });
+
+  it('either canary coin is enough, and BTC with ETH trading in turn leaves no silence', async () => {
+    listed(['BTC', 'ETH']);
+    writeDataFile(H10, [...regularFrames(H10, H11), ...canaryTrades(H10, H11, 'BTC', 120_000), ...canaryTrades(H10 + 60_000, H11, 'ETH', 120_000)]);
+    const report = await run();
+    expect(report.canarySilences).toEqual([]);
+    expect(report.ok).toBe(true);
+  });
+
+  it('a gap that names every coin explains a canary silence, one that names a single coin does not', async () => {
+    listed(['BTC', 'ETH']);
+    const from = H10 + 20 * 60_000;
+    const to = H10 + 30 * 60_000;
+    writeDataFile(H10, [...regularFrames(H10, H11), ...canaryTrades(H10, from), ...canaryTrades(to, H11)]);
+    appendJsonl('gaps.jsonl', [{ t: to, reason: 'stale', conn: 0, symbols: ['BTC'], from, to }] satisfies RecorderGap[]);
+    expect((await run()).canarySilences).toHaveLength(1);
+    fs.rmSync(path.join(dir, 'gaps.jsonl'));
+    appendJsonl('gaps.jsonl', [{ t: to, reason: 'stale', conn: 0, symbols: ['BTC', 'ETH'], from: from - 1_000, to: to + 1_000 }] satisfies RecorderGap[]);
+    expect((await run()).canarySilences).toEqual([]);
+  });
+
+  it('looks for no canary silence when neither canary coin is listed', async () => {
+    listed(['SOL']);
+    writeDataFile(H10, [...regularFrames(H10, H11), ...canaryTrades(H10, H11, 'SOL')]);
+    const report = await run();
+    expect(report.canarySilences).toEqual([]);
+    expect(report.ok).toBe(true);
   });
 });

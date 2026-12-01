@@ -9,6 +9,13 @@
  * 1.00 GB/day budget, receipt lag percentiles, gap coverage, unexplained
  * silences, and subscription/heartbeat health.
  *
+ * Silences:
+ * A pong (`{"channel":"pong"}`) is stored and counted as a row but is no frame here: the general
+ * silence test takes every other row. A second test takes only the frames with a trade of a canary coin
+ * (BTC, ETH), and any spell of the window longer than max(120 s, `--max-silence-ms`) without one that no
+ * gap naming every coin explains is a canary silence and fails the result. It runs only when a canary
+ * coin is listed.
+ *
  * Privacy rule:
  * Trade frames hold wallet addresses (`users`) and transaction hashes (`hash`).
  * No address, `users` value, `hash`, or raw frame text may appear in any
@@ -23,6 +30,8 @@ import readline from 'node:readline';
 import zlib from 'node:zlib';
 
 import {
+  CANARY_COINS,
+  CANARY_STALE_AFTER_MS,
   DATA_STREAM,
   INSTRUMENT_STREAM,
   STALE_AFTER_MS,
@@ -102,6 +111,8 @@ export interface ReportResult {
   gaps: Record<string, GapSummary>;
   gapUnionMs: number;
   unexplained: { from: number; to: number; ms: number }[];
+  /** Spells without any trade of a canary coin (BTC, ETH) that no gap naming every coin explains. */
+  canarySilences: { from: number; to: number; ms: number }[];
   neverSubscribed: string[];
   refused: RefusedCoin[];
   coveredUntil: number | null;
@@ -493,6 +504,8 @@ export async function buildReport(
   const lagCounts = new Map<number, number>();
   let lagTotal = 0;
   const rowTimes: number[] = [];
+  /** Receipt times of frames that carry a trade of a canary coin. */
+  const canaryTimes: number[] = [];
   /** Coins acknowledged whose next trades frame is the backlog the venue resends on subscribe. */
   const backlogDue = new Set<string>();
 
@@ -576,9 +589,6 @@ export async function buildReport(
           const targetBucket = hourMap.get(rowHour) ?? bucket;
           targetBucket.row.rows++;
           totalRows++;
-          if (rowTimes.length === 0 || rowTimes[rowTimes.length - 1] !== t) {
-            rowTimes.push(t);
-          }
 
           let rawParsed: unknown;
           try {
@@ -592,7 +602,19 @@ export async function buildReport(
             return;
           }
 
+          // A pong shows that the socket answers, not that the venue still pushes data: it ends no silence.
+          if (rawParsed.channel !== 'pong' && (rowTimes.length === 0 || rowTimes[rowTimes.length - 1] !== t)) {
+            rowTimes.push(t);
+          }
+
           if (rawParsed.channel !== 'trades') return;
+          if (
+            Array.isArray(rawParsed.data) &&
+            rawParsed.data.some((entry) => isPlainObject(entry) && typeof entry.coin === 'string' && CANARY_COINS.includes(entry.coin)) &&
+            (canaryTimes.length === 0 || canaryTimes[canaryTimes.length - 1] !== t)
+          ) {
+            canaryTimes.push(t);
+          }
           if (!Array.isArray(rawParsed.data)) {
             badRows++;
             return;
@@ -773,6 +795,12 @@ export async function buildReport(
 
   const gapUnionMs = spanMs(mergeIntervals(explaining, from, to));
   const unexplained = unexplainedSilences(rowTimes, explaining, from, to, maxSilenceMs);
+  // BTC and ETH trade all the time. A spell of the window without any of their trades means the feed (or
+  // the subscription) was gone while the socket answered pings, unless a gap of every coin explains it.
+  const canaryListed = CANARY_COINS.some((coin) => uniqueUniverseSet.has(coin));
+  const canarySilences = canaryListed
+    ? unexplainedSilences(canaryTimes, explaining, from, to, Math.max(CANARY_STALE_AFTER_MS, maxSilenceMs))
+    : [];
 
   const refused: RefusedCoin[] = [...refusedSpans]
     .map(([coin, spans]) => ({ coin, ms: spanMs(mergeIntervals(spans, from, to)) }))
@@ -851,6 +879,7 @@ export async function buildReport(
   const ok =
     totalTrades > 0 &&
     unexplained.length === 0 &&
+    canarySilences.length === 0 &&
     badRows === 0 &&
     allUnpublished.length === 0 &&
     neverSubscribed.length === 0 &&
@@ -880,6 +909,7 @@ export async function buildReport(
     gaps,
     gapUnionMs,
     unexplained,
+    canarySilences,
     neverSubscribed,
     refused,
     coveredUntil,
@@ -970,6 +1000,15 @@ export function formatReport(report: ReportResult): string {
     lines.push('  none');
   } else {
     for (const s of report.unexplained) {
+      lines.push(`  ${new Date(s.from).toISOString()} to ${new Date(s.to).toISOString()} (${s.ms} ms)`);
+    }
+  }
+
+  lines.push('Silences of the canary coins (BTC, ETH):');
+  if (report.canarySilences.length === 0) {
+    lines.push('  none');
+  } else {
+    for (const s of report.canarySilences) {
       lines.push(`  ${new Date(s.from).toISOString()} to ${new Date(s.to).toISOString()} (${s.ms} ms)`);
     }
   }

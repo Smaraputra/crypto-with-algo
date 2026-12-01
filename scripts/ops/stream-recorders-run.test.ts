@@ -203,6 +203,38 @@ describe('stream-recorders-run.sh', { timeout: 30_000 }, () => {
     expect(res.calls.some((c) => c[0] === 'run')).toBe(false);
   });
 
+  // A file mode does not stop root, so the case cannot be built there.
+  const asRoot = process.getuid?.() === 0;
+
+  it.skipIf(asRoot)('start when the out folder or the recorder folder is not writable exits 64 and never calls docker', () => {
+    const h = setupHarness();
+    fs.chmodSync(h.outDir, 0o555);
+    try {
+      const res = runScript(h, ['bybit-liquidation', 'start']);
+      expect(res.status).toBe(64);
+      expect(res.stderr).toContain(`${h.outDir} is not writable by`);
+      expect(res.calls).toEqual([]);
+    } finally {
+      fs.chmodSync(h.outDir, 0o755);
+    }
+
+    // Left by an earlier run as another user: the folder exists and cannot be written.
+    const folder = path.join(h.outDir, 'bybit-liquidation');
+    fs.mkdirSync(folder);
+    fs.chmodSync(folder, 0o555);
+    try {
+      const res = runScript(h, ['bybit-liquidation', 'start']);
+      expect(res.status).toBe(64);
+      expect(res.stderr).toContain(`${folder} is not writable by`);
+      expect(res.calls).toEqual([]);
+    } finally {
+      fs.chmodSync(folder, 0o755);
+    }
+
+    // Writable again: it starts.
+    expect(runScript(h, ['bybit-liquidation', 'start']).status).toBe(0);
+  });
+
   it('missing recorder file exits 64 without calling docker', () => {
     const h = setupHarness();
     fs.rmSync(path.join(h.appReal, 'scripts', 'research', 'bybit-liquidation-recorder.ts'));

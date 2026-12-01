@@ -12,9 +12,15 @@
  * - `gaps.jsonl` (recorded gap spans)
  * - `universe.jsonl` (`start` lines, list snapshots and per-batch `subscribed` confirmations)
  * - `heartbeat.json` (`coveredUntil`, how far the recorder says the files account for)
- * - Files containing `.tmp`, `.crashed-`, or `.failed-` are treated as unpublished.
+ * - `YYYY-MM-DD/bybit-canary-HH.jsonl.gz` and `.partN` (one `{t, conn}` row for every frame of the canary
+ *   topic, see the recorder), the proof of life of each connection
+ * - Files containing `.tmp`, `.crashed-`, or `.failed-` are treated as unpublished, those of the canary
+ *   stream too.
  *
  * Unexplained silence:
+ * A pong (`"op":"ping"`, `"op":"pong"` or `"ret_msg":"pong"`) is stored and counted as a row but is no
+ * frame here: it shows that the socket answers, not that Bybit still pushes data. The frames of a
+ * connection are its other data rows and its canary rows.
  * A connection is expected from its first `subscribed` line of a run until that
  * run is followed by another `start` line or all its symbols leave the list.
  * Within that time clipped to `[from, to]`, every pair of frame timestamps
@@ -25,7 +31,8 @@
  * what no single connection reported, so time before the first recording cannot
  * pass unnoticed. Gap lines for single
  * symbols (`subscribe-failed`, `symbol-removed`) and for another stream
- * explain no silence.
+ * explain no silence (the canary stream is the exception: a loss of its rows explains the silence
+ * they would have ended).
  *
  * Result:
  * OK needs frames, no unexplained silence, no unpublished file and no
@@ -36,8 +43,9 @@
  * absent: read the gap totals too.
  *
  * Known limit:
- * Cannot detect a topic that silently stopped pushing while the WebSocket
- * connection kept answering client pings (pong frames still advance frame times).
+ * Cannot detect a single topic that stopped pushing while the canary topic and the WebSocket kept
+ * flowing. A connection without canary rows (Bybit refused the canary) shows up as silent here whenever
+ * it carries no liquidation for longer than the silence limit, because its pongs no longer count.
  *
  * Usage:
  * npx tsx scripts/research/stream-check.ts --dir <DIR> [--from <ISO-Z>] [--to <ISO-Z>] [--max-silence-ms <N>] [--json]
@@ -47,6 +55,7 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 
 import {
+  CANARY_STREAM,
   DATA_STREAM,
   STALE_AFTER_MS,
   TOPIC_PREFIX,
@@ -137,6 +146,11 @@ interface ConnAccumulator {
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** A reply to the client keepalive. It proves the socket answers, not that the venue still pushes data. */
+function isPong(frame: Record<string, unknown>): boolean {
+  return frame.op === 'pong' || frame.op === 'ping' || frame.ret_msg === 'pong';
 }
 
 function isWholeNonNegative(value: unknown): value is number {
@@ -500,16 +514,51 @@ export function buildReport(dir: string, from: number, to: number, maxSilenceMs:
 
     const entries = fs.readdirSync(dayDir);
     const publishedRe = new RegExp(`^${DATA_STREAM}-${hh}(?:\\.part\\d+)?\\.jsonl\\.gz$`);
+    const canaryRe = new RegExp(`^${CANARY_STREAM}-${hh}(?:\\.part\\d+)?\\.jsonl\\.gz$`);
     const unpublishedPrefix = `${DATA_STREAM}-${hh}.`;
+    const canaryUnpublishedPrefix = `${CANARY_STREAM}-${hh}.`;
     const publishedFiles: string[] = [];
+    const canaryFiles: string[] = [];
 
     for (const name of entries.sort()) {
-      if (isUnpublishedMarker(name) && name.startsWith(unpublishedPrefix)) {
+      if (isUnpublishedMarker(name) && (name.startsWith(unpublishedPrefix) || name.startsWith(canaryUnpublishedPrefix))) {
         bucket.row.unpublished.push(`${day}/${name}`);
         continue;
       }
       if (!isUnpublishedMarker(name) && publishedRe.test(name)) {
         publishedFiles.push(name);
+      } else if (!isUnpublishedMarker(name) && canaryRe.test(name)) {
+        canaryFiles.push(name);
+      }
+    }
+
+    // The canary rows: one per frame of the canary topic, which Bybit pushes all the time. They are the
+    // proof of life of a connection, because pongs are not (see `isPong`).
+    canaryFiles.sort((a, b) => partSortOrder(a) - partSortOrder(b) || a.localeCompare(b));
+    for (const name of canaryFiles) {
+      let content: Buffer;
+      try {
+        content = zlib.gunzipSync(fs.readFileSync(path.join(dayDir, name)));
+      } catch {
+        badRows++;
+        bucket.row.unpublished.push(`${day}/${name}`);
+        continue;
+      }
+      for (const line of bufferLines(content)) {
+        if (line.trim() === '') continue;
+        let row: unknown;
+        try {
+          row = JSON.parse(line);
+        } catch {
+          badRows++;
+          continue;
+        }
+        if (!isPlainObject(row) || typeof row.t !== 'number' || !Number.isFinite(row.t) || !isWholeNonNegative(row.conn)) {
+          badRows++;
+          continue;
+        }
+        if (row.t < from || row.t >= to) continue;
+        getConn(row.conn).frameTimes.push(row.t);
       }
     }
 
@@ -559,18 +608,20 @@ export function buildReport(dir: string, from: number, to: number, maxSilenceMs:
         targetBucket.row.frames++;
         totalFrames++;
 
+        let rawParsed: unknown = null;
+        try {
+          rawParsed = JSON.parse(parsed.raw);
+        } catch {
+          // Counted below as a frame like any other.
+        }
+
         const connAcc = getConn(connId);
         connAcc.frames++;
         connAcc.firstFrame = connAcc.firstFrame === null ? t : Math.min(connAcc.firstFrame, t);
         connAcc.lastFrame = connAcc.lastFrame === null ? t : Math.max(connAcc.lastFrame, t);
-        connAcc.frameTimes.push(t);
+        // A pong only shows that the socket answers: it neither ends a silence nor proves the feed is alive.
+        if (!(isPlainObject(rawParsed) && isPong(rawParsed))) connAcc.frameTimes.push(t);
 
-        let rawParsed: unknown;
-        try {
-          rawParsed = JSON.parse(parsed.raw);
-        } catch {
-          continue;
-        }
         if (!isPlainObject(rawParsed)) continue;
 
         if (
@@ -622,7 +673,8 @@ export function buildReport(dir: string, from: number, to: number, maxSilenceMs:
   for (const line of gapLines) {
     const g = parseRawGap(line);
     if (!g) continue;
-    if (!SYMBOL_REASONS.has(g.reason) && (g.stream === undefined || g.stream === DATA_STREAM)) explaining.push(g);
+    // A loss in the canary stream is the only thing that can hide the proof of life of a healthy connection.
+    if (!SYMBOL_REASONS.has(g.reason) && (g.stream === undefined || g.stream === DATA_STREAM || g.stream === CANARY_STREAM)) explaining.push(g);
 
     if (g.to >= from && g.from <= to) {
       const cFrom = Math.max(g.from, from);

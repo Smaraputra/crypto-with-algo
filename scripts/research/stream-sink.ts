@@ -1,4 +1,5 @@
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import type { Writable } from 'node:stream';
 import zlib from 'node:zlib';
@@ -38,6 +39,8 @@ import { syncDir } from './recorder-files';
  * published and the leftover name is just removed.
  * A failed file is renamed only after its first gap line is on disk. If that
  * line cannot be written it keeps its `.tmp` name, and the next start reports it.
+ * Once a file is linked under its published name the data is published: a tmp name that then cannot be
+ * removed is only logged (`tmp-unlink-error`), and the next start removes it.
  *
  * HOURS. A row goes to the file of its own hour. When that hour was already
  * published (a backward clock step, or a row stamped before a slow call
@@ -59,6 +62,13 @@ import { syncDir } from './recorder-files';
  * read with `statfs` before the first write, once a minute and when a new hour
  * file opens. Below `minFreeBytes` no row is written, and when space returns
  * (5% above the floor) one `disk-floor` gap is reported for the span.
+ *
+ * ONE WRITER. `claimFolder` writes `writer.json` (host name, pid, start) before
+ * anything else touches the folder, and refuses to start while another live
+ * writer holds it, so a second process (a smoke test, a second container) can
+ * never rename the first one's open hour files. Recovery also leaves alone a
+ * `.tmp` file that is still growing. See `claimFolder` for how a stale claim of a
+ * dead container is told from a live one.
  *
  * UNSETTLED. `unsettledSince` is the start of the earliest span whose rows are
  * being lost and that no gap line covers yet. A caller that records how far it
@@ -95,6 +105,16 @@ export interface SinkConfig {
   closeTimeoutMs: number;
   /** After a failed stream, how long its name is refused before a new file is tried. */
   retryAfterFailureMs: number;
+  /**
+   * A claim or heartbeat older than this is a dead writer's. Three heartbeat intervals (the
+   * recorders write one a minute), so one late heartbeat does not hand the folder to a second writer.
+   */
+  claimStaleAfterMs: number;
+  /**
+   * Recovery leaves a `.tmp` file alone when it changes within this long: a live writer
+   * sync-flushes every `flushEveryMs`, a dead one writes nothing. 0 turns the observation off.
+   */
+  liveFileWindowMs: number;
 }
 
 export const DEFAULT_SINK_CONFIG: SinkConfig = {
@@ -108,6 +128,8 @@ export const DEFAULT_SINK_CONFIG: SinkConfig = {
   diskCheckEveryMs: 60_000,
   closeTimeoutMs: 15_000,
   retryAfterFailureMs: 60_000,
+  claimStaleAfterMs: 180_000,
+  liveFileWindowMs: 15_000,
 };
 
 export interface StatfsResult {
@@ -125,6 +147,35 @@ export interface SinkDeps {
   config?: Partial<SinkConfig>;
   openFile?: (file: string) => Writable;
   statfs?: (dir: string) => Promise<StatfsResult>;
+  /** Who this writer is, for `claimFolder`. Defaults to this machine's host name and this process. */
+  identity?: WriterIdentity;
+}
+
+export interface WriterIdentity {
+  host: string;
+  pid: number;
+  /** Whether a process of this host is alive. Defaults to a signal-0 probe. */
+  isAlive?: (pid: number) => boolean;
+}
+
+/** The content of `writer.json`. */
+export interface WriterClaim {
+  host: string;
+  pid: number;
+  /** When this writer took the folder (the sink's clock). */
+  t: number;
+}
+
+export const WRITER_FILE = 'writer.json';
+
+function processAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    // EPERM: the process exists but belongs to someone else.
+    return (err as NodeJS.ErrnoException).code === 'EPERM';
+  }
 }
 
 interface OpenStream {
@@ -239,6 +290,7 @@ export class HourlyGzipSink {
       return recovered;
     }
     const previousBeat = days.length > 0 ? await this.readHeartbeat() : null;
+    const growing = await this.findGrowingTmpFiles(days);
     for (const day of days) {
       const folder = path.join(this.deps.dir, day);
       let names: string[];
@@ -251,6 +303,11 @@ export class HourlyGzipSink {
         const isTmp = name.endsWith('.tmp');
         if (!isTmp && !name.endsWith('.merge')) continue;
         const from = path.join(folder, name);
+        if (isTmp && growing.has(from)) {
+          // Not a crash leftover: some writer still appends to it. Its hour stays unpublished (rule 5).
+          this.deps.log('recover-skipped-live', { file: from });
+          continue;
+        }
         try {
           if (isTmp && (await this.isPublished(folder, names, from))) {
             await fs.promises.unlink(from);
@@ -275,6 +332,141 @@ export class HourlyGzipSink {
       }
     }
     return recovered;
+  }
+
+  /**
+   * The `.tmp` files that a writer is still appending to. A file written to within `liveFileWindowMs` is
+   * looked at again after that long: one that changed in size or time belongs to a live writer. A dead
+   * writer's file does not change, so a recorder restarted within seconds of a crash waits this long
+   * once and then recovers it as before.
+   */
+  private async findGrowingTmpFiles(days: readonly string[]): Promise<Set<string>> {
+    const live = new Set<string>();
+    const window = this.cfg.liveFileWindowMs;
+    if (window <= 0) return live;
+    const first = new Map<string, { size: number; mtimeMs: number }>();
+    for (const day of days) {
+      const folder = path.join(this.deps.dir, day);
+      let names: string[];
+      try {
+        names = await fs.promises.readdir(folder);
+      } catch {
+        continue;
+      }
+      for (const name of names) {
+        if (!name.endsWith('.tmp')) continue;
+        const file = path.join(folder, name);
+        try {
+          const st = await fs.promises.stat(file);
+          // The file system's clock is the real one: the injected `now` may be a test's.
+          if (Date.now() - st.mtimeMs < window) first.set(file, { size: st.size, mtimeMs: st.mtimeMs });
+        } catch {
+          // Gone since the folder was listed.
+        }
+      }
+    }
+    if (first.size === 0) return live;
+    await new Promise<void>((resolve) => setTimeout(resolve, window));
+    for (const [file, before] of first) {
+      try {
+        const st = await fs.promises.stat(file);
+        if (st.size !== before.size || st.mtimeMs !== before.mtimeMs) live.add(file);
+      } catch {
+        // Renamed or removed meanwhile: nothing left to recover under this name.
+      }
+    }
+    return live;
+  }
+
+  /**
+   * Takes the folder for this writer, or throws when another live writer holds it. Call first, before
+   * `recoverStale` or any write. The claim is `writer.json` (host, pid, time), made atomically (a hard link
+   * of a finished temp file, so two first-ever claims cannot both succeed).
+   *
+   * Taking over is allowed when any of these holds, and refused otherwise:
+   * - the holder is this very writer (same host and pid), which is a container that restarted with the
+   *   same process numbers;
+   * - the holder is neither alive by its heartbeat (a heartbeat of its own, not marked `stopped`, younger
+   *   than `claimStaleAfterMs`) nor alive by its claim (a claim newer than its last heartbeat, which means
+   *   it has not written a first heartbeat yet, and younger than `claimStaleAfterMs`);
+   * - the holder is on this host and its pid is gone. A container keeps its host name over a restart, and
+   *   the container name is fixed, so a crashed recorder is taken over at once, without waiting for its
+   *   heartbeat to age. A stale claim of a dead container therefore never blocks the restart. A
+   *   container that is replaced (new host name) after a crash is refused until its predecessor's
+   *   heartbeat is `claimStaleAfterMs` old, and the refusal makes the process exit so Docker tries again.
+   * A claim of a live writer on this host with another pid is refused: that is a second process.
+   * A pid reused by an unrelated process makes a dead holder look alive only until its heartbeat ages out.
+   */
+  async claimFolder(): Promise<void> {
+    const me = this.deps.identity ?? { host: os.hostname(), pid: process.pid };
+    const isAlive = me.isAlive ?? processAlive;
+    const file = path.join(this.deps.dir, WRITER_FILE);
+    await fs.promises.mkdir(this.deps.dir, { recursive: true });
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const seen = await this.readClaim(file);
+      const holder = seen.kind === 'held' ? seen.claim : null;
+      if (holder !== null && !(await this.mayTakeOver(holder, me, isAlive))) {
+        throw new Error(`another recorder (${holder.host}, pid ${holder.pid}) is writing ${this.deps.dir}`);
+      }
+      const claim: WriterClaim = { host: me.host, pid: me.pid, t: this.deps.now() };
+      const tmp = `${file}.${me.pid}.tmp`;
+      const handle = await fs.promises.open(tmp, 'w');
+      try {
+        await handle.writeFile(JSON.stringify(claim));
+        await handle.sync();
+      } finally {
+        await handle.close();
+      }
+      try {
+        if (seen.kind === 'absent') {
+          // Exclusive: of two first-ever claims at once exactly one link succeeds.
+          await fs.promises.link(tmp, file);
+          await fs.promises.unlink(tmp);
+        } else {
+          // A stale claim, or a file that cannot be read: replaced.
+          await fs.promises.rename(tmp, file);
+        }
+      } catch (err) {
+        await fs.promises.unlink(tmp).catch(() => undefined);
+        if ((err as NodeJS.ErrnoException).code === 'EEXIST') continue; // Another writer claimed it first: look again.
+        throw err;
+      }
+      syncDir(this.deps.dir);
+      // Two writers that take over the same stale claim at the same moment both rename: the later one wins.
+      const after = await this.readClaim(file);
+      if (after.kind === 'held' && after.claim.host === claim.host && after.claim.pid === claim.pid && after.claim.t === claim.t) return;
+      throw new Error(`another recorder took over ${this.deps.dir} at the same moment`);
+    }
+    throw new Error(`another recorder keeps claiming ${this.deps.dir}`);
+  }
+
+  private async readClaim(file: string): Promise<{ kind: 'absent' } | { kind: 'unreadable' } | { kind: 'held'; claim: WriterClaim }> {
+    let text: string;
+    try {
+      text = await fs.promises.readFile(file, 'utf8');
+    } catch (err) {
+      return (err as NodeJS.ErrnoException).code === 'ENOENT' ? { kind: 'absent' } : { kind: 'unreadable' };
+    }
+    try {
+      const parsed: unknown = JSON.parse(text);
+      if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return { kind: 'unreadable' };
+      const { host, pid, t } = parsed as Record<string, unknown>;
+      if (typeof host !== 'string' || typeof pid !== 'number' || typeof t !== 'number') return { kind: 'unreadable' };
+      return { kind: 'held', claim: { host, pid, t } };
+    } catch {
+      return { kind: 'unreadable' };
+    }
+  }
+
+  private async mayTakeOver(holder: WriterClaim, me: WriterIdentity, isAlive: (pid: number) => boolean): Promise<boolean> {
+    if (holder.host === me.host && holder.pid === me.pid) return true;
+    const now = this.deps.now();
+    const stale = this.cfg.claimStaleAfterMs;
+    const beat = await this.readHeartbeat<{ t: number; stopped?: unknown }>();
+    const aliveByBeat = beat !== null && beat.stopped !== true && now - beat.t < stale;
+    const aliveByClaim = (beat === null || beat.t < holder.t) && now - holder.t < stale;
+    if (!aliveByBeat && !aliveByClaim) return true;
+    return holder.host === me.host && !isAlive(holder.pid);
   }
 
   /** True when `tmp` is one file with a published name beside it. */
@@ -499,9 +691,9 @@ export class HourlyGzipSink {
   /**
    * Rewrites heartbeat.json atomically. A function is called when its turn in
    * the file chain comes, so it can take into account whether earlier lines
-   * were written.
+   * were written. `onResult` is told whether this write reached the disk.
    */
-  writeHeartbeat(heartbeat: { t: number } | (() => { t: number })): void {
+  writeHeartbeat(heartbeat: { t: number } | (() => { t: number }), onResult?: (ok: boolean) => void): void {
     const file = path.join(this.deps.dir, 'heartbeat.json');
     this.enqueueFile(async () => {
       const value = typeof heartbeat === 'function' ? heartbeat() : heartbeat;
@@ -516,7 +708,8 @@ export class HourlyGzipSink {
       }
       await fs.promises.rename(tmp, file);
       syncDir(this.deps.dir);
-    }, 'heartbeat-write-error');
+      onResult?.(true);
+    }, 'heartbeat-write-error', () => onResult?.(false));
   }
 
   /** The previous process's last heartbeat, or null when absent, unreadable, or lacking numeric `t`. */
@@ -728,8 +921,13 @@ export class HourlyGzipSink {
         syncDir(path.dirname(target));
         return target;
       }
-      await fs.promises.unlink(stream.tmpPath);
+      // The link made the data published. A tmp name that cannot be removed now is a log line, not a loss:
+      // failing here would report a published hour as lost and rename the same file a second time.
+      // The next start removes the leftover name, because it is one file with a published name.
       syncDir(path.dirname(target));
+      await fs.promises
+        .unlink(stream.tmpPath)
+        .catch((err) => this.deps.log('tmp-unlink-error', { file: stream.tmpPath, error: errorText(err) }));
       return target;
     }
     throw new Error(`no free part name for ${stream.finalPath}`);

@@ -7,6 +7,7 @@ import zlib from 'node:zlib';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import {
+  CANARY_STREAM,
   DATA_STREAM,
   STALE_AFTER_MS,
   TOPIC_PREFIX,
@@ -93,8 +94,29 @@ function liqFrame(t: number, conn: number, items: Array<{ s: string; T: number }
   };
 }
 
+/**
+ * A frame that is not a pong: it stands for what a live connection delivers regularly (the canary rows
+ * of a real recording are written by `canaryRows`). A pong is no proof of life, see the tests below.
+ */
 function pongFrame(t: number, conn: number): { t: number; conn: number; raw: string } {
-  return { t, conn, raw: JSON.stringify({ op: 'pong', success: true }) };
+  return { t, conn, raw: JSON.stringify({ op: 'subscribe', success: true, req_id: 'x' }) };
+}
+
+function realPong(t: number, conn: number): { t: number; conn: number; raw: string } {
+  return { t, conn, raw: JSON.stringify({ success: true, ret_msg: 'pong', conn_id: 'c1', op: 'ping' }) };
+}
+
+function canaryRows(start: number, end: number, conn: number, stepMs = 5_000): Array<{ t: number; conn: number }> {
+  const out: Array<{ t: number; conn: number }> = [];
+  for (let t = start + 1_000; t < end; t += stepMs) out.push({ t, conn });
+  return out;
+}
+
+function writeCanaryFile(hourStart: number, rows: Array<{ t: number; conn: number } | string>, part?: number): string {
+  const suffix = part && part > 1 ? `.part${part}` : '';
+  const relPath = `${dayFolder(hourStart)}/${CANARY_STREAM}-${hourStr(hourStart)}${suffix}.jsonl.gz`;
+  writeGzLines(relPath, rows.map((r) => (typeof r === 'string' ? r : JSON.stringify(r))));
+  return relPath;
 }
 
 function regularFrames(start: number, end: number, conn: number, stepMs = 20_000): Array<{ t: number; conn: number; raw: string }> {
@@ -809,3 +831,113 @@ describe('buildReport refuses to vouch for what it cannot see', () => {
   });
 });
 
+
+describe('buildReport judges a connection by its canary, not by pongs', () => {
+  const run: UniverseLine[] = [
+    { t: H10, event: 'start', carriedFrom: null },
+    { t: H10, event: 'universe', symbols: ['BTCUSDT'], added: ['BTCUSDT'], removed: [], rejected: [] },
+    { t: H10, event: 'subscribed', conn: 0, symbols: ['BTCUSDT'] },
+  ];
+  const report = () => buildReport(dir, H10, H11, STALE_AFTER_MS);
+  const dataWithLiquidation = (extra: Array<{ t: number; conn: number; raw: string }> = []) => [
+    liqFrame(H10 + 1_000, 0, [{ s: 'BTCUSDT', T: H10 + 900 }]),
+    ...extra,
+  ];
+
+  it('a connection that delivers only pongs for an hour is reported silent', () => {
+    appendJsonl('universe.jsonl', run);
+    const pongs: Array<{ t: number; conn: number; raw: string }> = [];
+    for (let t = H10 + 10_000; t < H11; t += 20_000) pongs.push(realPong(t, 0));
+    writeDataFile(H10, dataWithLiquidation(pongs));
+    writeBeat(H11);
+    const r = report();
+    expect(r.ok).toBe(false);
+    expect(r.unexplained).toEqual([expect.objectContaining({ conn: 0, from: H10 + 1_000, to: H11 })]);
+    // The pongs are still stored and counted as rows.
+    expect(r.totals.frames).toBe(1 + pongs.length);
+  });
+
+  it('does not take the op ping or op pong frame of any venue shape for proof of life', () => {
+    appendJsonl('universe.jsonl', run);
+    const shapes = [{ op: 'pong' }, { op: 'ping' }, { ret_msg: 'pong' }];
+    const rows: Array<{ t: number; conn: number; raw: string }> = [];
+    for (let t = H10 + 10_000, i = 0; t < H11; t += 20_000, i++) rows.push({ t, conn: 0, raw: JSON.stringify(shapes[i % 3]) });
+    writeDataFile(H10, [liqFrame(H10 + 1_000, 0, [{ s: 'BTCUSDT', T: H10 + 900 }]), ...rows]);
+    writeBeat(H11);
+    expect(report().unexplained).toEqual([expect.objectContaining({ conn: 0, from: H10 + 1_000, to: H11 })]);
+  });
+
+  it('canary rows count as the frames of their connection and keep a pong-only data stream OK', () => {
+    appendJsonl('universe.jsonl', run);
+    const pongs: Array<{ t: number; conn: number; raw: string }> = [];
+    for (let t = H10 + 10_000; t < H11; t += 20_000) pongs.push(realPong(t, 0));
+    writeDataFile(H10, dataWithLiquidation(pongs));
+    writeCanaryFile(H10, canaryRows(H10, H11, 0));
+    writeBeat(H11);
+    const r = report();
+    expect(r).toMatchObject({ ok: true, unexplained: [], problems: [] });
+    // Canary rows are no data frames.
+    expect(r.connections).toEqual([expect.objectContaining({ conn: 0, frames: 1 + pongs.length })]);
+  });
+
+  it('a canary that stops while pongs go on is an unexplained silence of that connection', () => {
+    appendJsonl('universe.jsonl', run);
+    const pongs: Array<{ t: number; conn: number; raw: string }> = [];
+    for (let t = H10 + 10_000; t < H11; t += 20_000) pongs.push(realPong(t, 0));
+    writeDataFile(H10, dataWithLiquidation(pongs));
+    const mid = H10 + 30 * 60_000;
+    writeCanaryFile(H10, [...canaryRows(H10, mid, 0), ...canaryRows(mid + 5 * 60_000, H11, 0)]);
+    writeBeat(H11);
+    const r = report();
+    expect(r.ok).toBe(false);
+    expect(r.unexplained).toEqual([expect.objectContaining({ conn: 0, from: expect.any(Number), to: expect.any(Number) })]);
+    const silence = r.unexplained[0];
+    expect(silence.ms).toBeGreaterThan(4 * 60_000);
+    expect(silence.from).toBeGreaterThanOrEqual(mid - 5_000);
+  });
+
+  it('a recorded gap explains the silence of a canary, and so does a gap of the canary stream itself', () => {
+    appendJsonl('universe.jsonl', run);
+    const pongs: Array<{ t: number; conn: number; raw: string }> = [];
+    for (let t = H10 + 10_000; t < H11; t += 20_000) pongs.push(realPong(t, 0));
+    writeDataFile(H10, dataWithLiquidation(pongs));
+    const mid = H10 + 30 * 60_000;
+    writeCanaryFile(H10, [...canaryRows(H10, mid, 0), ...canaryRows(mid + 5 * 60_000, H11, 0)]);
+    writeBeat(H11);
+    expect(report().unexplained).toHaveLength(1);
+
+    appendJsonl('gaps.jsonl', [
+      { t: mid, reason: 'write-error', conn: null, symbols: null, from: mid - 2_000, to: mid + 5 * 60_000 + 2_000, stream: CANARY_STREAM },
+    ] satisfies RecorderGap[]);
+    expect(report().unexplained).toEqual([]);
+    expect(report().ok).toBe(true);
+
+    // A gap of the connection explains it as well.
+    fs.rmSync(path.join(dir, 'gaps.jsonl'));
+    appendJsonl('gaps.jsonl', [
+      { t: mid, reason: 'stale', conn: 0, symbols: ['BTCUSDT'], from: mid - 2_000, to: mid + 5 * 60_000 + 2_000 },
+    ] satisfies RecorderGap[]);
+    expect(report().unexplained).toEqual([]);
+  });
+
+  it('a canary file that is not published makes the hour unpublished', () => {
+    appendJsonl('universe.jsonl', run);
+    writeDataFile(H10, [...regularFrames(H10, H11, 0)]);
+    const tmp = path.join(dir, dayFolder(H10), `${CANARY_STREAM}-${hourStr(H10)}.jsonl.gz.1.1.tmp`);
+    fs.writeFileSync(tmp, 'partial');
+    writeBeat(H11);
+    const r = report();
+    expect(r.ok).toBe(false);
+    expect(r.hours[0].unpublished).toEqual([`${dayFolder(H10)}/${CANARY_STREAM}-${hourStr(H10)}.jsonl.gz.1.1.tmp`]);
+  });
+
+  it('counts a canary row without a valid time or connection as a bad row', () => {
+    appendJsonl('universe.jsonl', run);
+    writeDataFile(H10, [...regularFrames(H10, H11, 0)]);
+    writeCanaryFile(H10, [...canaryRows(H10, H11, 0), '{"t":"x","conn":0}', '{"t":1,"conn":-1}', 'not json']);
+    writeBeat(H11);
+    const r = report();
+    expect(r.totals.badRows).toBe(3);
+    expect(r.ok).toBe(false);
+  });
+});

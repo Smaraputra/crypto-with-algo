@@ -36,7 +36,8 @@
 # Exit codes:
 #   0   success (for check: coverage OK)
 #   2   for check: coverage NOT OK
-#   64  bad argument, extra arguments on non-check command, missing layout, or container exists
+#   64  bad argument, extra arguments on non-check command, missing layout, an output folder the
+#       container user cannot write, or container exists
 #   75  free space below STREAM_RECORDERS_MIN_FREE_GB
 #   *   exit code from docker stop / rm / logs / run
 set -u
@@ -89,6 +90,16 @@ resolve_app() {
 case "$cmd" in
   start)
     resolve_app
+    # A folder the container user cannot write (left by an earlier run as another user, or mounted
+    # read-only) would leave a recorder that is "Up" and writes nothing.
+    if [ ! -w "$out" ]; then
+      echo "$name: $out is not writable by $(id -u)" >&2
+      exit 64
+    fi
+    if [ -e "$out/$name" ] && [ ! -w "$out/$name" ]; then
+      echo "$name: $out/$name is not writable by $(id -u)" >&2
+      exit 64
+    fi
     if docker container inspect "$container" >/dev/null 2>&1; then
       echo "$name: container $container already exists, stop it first" >&2
       exit 64

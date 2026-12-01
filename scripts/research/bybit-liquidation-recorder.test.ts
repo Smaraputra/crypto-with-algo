@@ -12,6 +12,9 @@ import {
   ACK_TIMEOUT_MS,
   BYBIT_LINEAR_WS,
   BybitLiquidationRecorder,
+  CANARY_STALE_AFTER_MS,
+  CANARY_STREAM,
+  CANARY_TOPIC,
   DATA_STREAM,
   DEFAULT_MIN_FREE_GB,
   DEFAULT_REFRESH_HOURS,
@@ -153,6 +156,9 @@ function makeRecorder(opts: {
   refreshEveryMs?: number;
   rev?: string | null;
   monotonic?: () => number;
+  identity?: { host: string; pid: number };
+  onFatal?: (reason: string) => void;
+  canary?: boolean;
 } = {}) {
   const sockets = opts.sockets ?? new FakeTapeSockets();
   const logs = opts.logs ?? [];
@@ -164,9 +170,16 @@ function makeRecorder(opts: {
     now: () => Date.now(),
     random: () => 0,
     minFreeBytes: 0,
+    // Real file times against a faked clock: the growth check is tested in stream-sink.test.ts.
+    sinkConfig: { liveFileWindowMs: 0 },
     ...(opts.refreshEveryMs !== undefined ? { refreshEveryMs: opts.refreshEveryMs } : {}),
     ...(opts.rev !== undefined ? { rev: opts.rev } : {}),
     ...(opts.monotonic !== undefined ? { monotonic: opts.monotonic } : {}),
+    ...(opts.identity !== undefined ? { identity: opts.identity } : {}),
+    ...(opts.onFatal !== undefined ? { onFatal: opts.onFatal } : {}),
+    // Off unless a test asks for it: these tests are about other behaviour and use pongs as proof of life.
+    // The canary has its own tests (below).
+    canary: opts.canary ?? false,
   });
   return { recorder, sockets, logs };
 }
@@ -652,6 +665,7 @@ describe('BybitLiquidationRecorder', () => {
         now: () => Date.now(),
         random: () => 0,
         minFreeBytes: 0,
+        sinkConfig: { liveFileWindowMs: 0 },
       });
       await r2.start();
       s2Sockets.last().open();
@@ -724,6 +738,7 @@ describe('BybitLiquidationRecorder', () => {
       shards: 1,
       shardsConnected: 1,
       shardsLive: 1,
+      canaryShards: 0,
       subscribed: 2,
       failed: [],
       framesLastMinute: 0,
@@ -779,6 +794,7 @@ describe('BybitLiquidationRecorder', () => {
         now: () => Date.now(),
         random: () => 0,
         minFreeBytes: 0,
+        sinkConfig: { liveFileWindowMs: 0 },
       });
 
       let resolved = false;
@@ -810,6 +826,7 @@ describe('BybitLiquidationRecorder', () => {
         now: () => Date.now(),
         random: () => 0,
         minFreeBytes: 0,
+        sinkConfig: { liveFileWindowMs: 0 },
       });
       let resolvedC = false;
       const startC = rC.start().then(() => {
@@ -842,6 +859,7 @@ describe('BybitLiquidationRecorder', () => {
         now: () => Date.now(),
         random: () => 0,
         minFreeBytes: 0,
+        sinkConfig: { liveFileWindowMs: 0 },
       });
       await defRec.start();
       expect(setTimeoutSpy.mock.calls.some(([, ms]) => ms === DEFAULT_REFRESH_HOURS * 3_600_000)).toBe(true);
@@ -1225,6 +1243,8 @@ describe('BybitLiquidationRecorder', () => {
       now: () => Date.now(),
       random: () => 0,
       minFreeBytes: 1_000,
+      sinkConfig: { liveFileWindowMs: 0 },
+      canary: false,
       statfs: async () => ({ bavail: free, bsize: 1 }),
     });
     await recorder.start();
@@ -1727,5 +1747,398 @@ describe('BybitLiquidationRecorder', () => {
     for (const argv of invalidCases) {
       expect(() => parseArgs(argv), `expected throw for ${JSON.stringify(argv)}`).toThrow();
     }
+  });
+});
+
+describe('BybitLiquidationRecorder one writer per folder', { timeout: 30_000 }, () => {
+  it('M1. a second recorder on a folder with a live recorder is refused before it touches any file', async () => {
+    const first = makeRecorder({ fetchFn: okFetch(symbolsList(2)), identity: { host: 'container-a', pid: 7 } });
+    await first.recorder.start();
+    const sock = first.sockets.last();
+    sock.open();
+    ackAllSent(sock);
+    sock.message('{"ret_msg":"pong"}');
+    await untilFs(() => readHeartbeat()?.subscribed === 2 && fs.existsSync(path.join(dir, '2026-11-11')));
+    await untilFs(() => fs.readdirSync(path.join(dir, '2026-11-11')).some((n) => n.startsWith(`${DATA_STREAM}-12`) && n.endsWith('.tmp')));
+    const before = fs.readdirSync(path.join(dir, '2026-11-11')).sort();
+    const universeBefore = fs.readFileSync(path.join(dir, 'universe.jsonl'), 'utf8');
+    const beatBefore = fs.readFileSync(path.join(dir, 'heartbeat.json'), 'utf8');
+
+    const second = makeRecorder({ fetchFn: okFetch(symbolsList(2)), identity: { host: 'container-b', pid: 9 } });
+    await expect(second.recorder.start()).rejects.toThrow('another recorder (container-a, pid 7) is writing');
+    // What the CLI does with a failed start.
+    await second.recorder.stop('start-error');
+    expect(second.sockets.sockets).toHaveLength(0);
+
+    expect(fs.readdirSync(path.join(dir, '2026-11-11')).sort()).toEqual(before);
+    expect(fs.readFileSync(path.join(dir, 'universe.jsonl'), 'utf8')).toBe(universeBefore);
+    expect(fs.readFileSync(path.join(dir, 'heartbeat.json'), 'utf8')).toBe(beatBefore);
+    expect(readGaps()).toEqual([]);
+
+    await first.recorder.stop('SIGTERM');
+    expect(readGaps()).toEqual([]);
+    expect(readPublishedRows<{ raw: string }>(DATA_STREAM).some((r) => r.raw.includes('pong'))).toBe(true);
+    expect(fs.readdirSync(path.join(dir, '2026-11-11')).some((n) => n.includes('crashed'))).toBe(false);
+  });
+});
+
+describe('BybitLiquidationRecorder unwritable gap file', { timeout: 30_000 }, () => {
+  it('m6. a very long backlog of gap lines that cannot be written does not crash the coverage calculation', async () => {
+    const { recorder } = makeRecorder({ fetchFn: okFetch(symbolsList(2)) });
+    await recorder.start();
+    const internals = recorder as unknown as { lostGaps: object[]; retryingGaps: object[] };
+    // More than a spread into Math.min can take (about 125 000 arguments on Node 24).
+    internals.lostGaps = Array.from({ length: 300_000 }, (_, i) => ({ from: T0 + 10_000 - (i % 5_000) }));
+    internals.retryingGaps = Array.from({ length: 300_000 }, (_, i) => ({ from: T0 + 20_000 + i }));
+    let beat: BybitHeartbeat | undefined;
+    expect(() => {
+      beat = recorder.snapshot();
+    }).not.toThrow();
+    expect(beat?.coveredUntil).toBeLessThanOrEqual(T0 + 10_000 - 4_999);
+    internals.lostGaps = [];
+    internals.retryingGaps = [];
+    await recorder.stop('SIGTERM');
+  });
+});
+
+describe('BybitLiquidationRecorder a recorder that can write nothing', { timeout: 30_000 }, () => {
+  it('m7. asks to be stopped after ten failed heartbeats in a row, once, and a good heartbeat starts the count again', async () => {
+    const fatal: string[] = [];
+    const logs: LogEntry[] = [];
+    // A folder in the place of heartbeat.json makes every heartbeat write fail.
+    fs.mkdirSync(path.join(dir, 'heartbeat.json'), { recursive: true });
+    const { recorder } = makeRecorder({ fetchFn: okFetch(symbolsList(2)), logs, onFatal: (r) => fatal.push(r) });
+    const failures = () => logs.filter((l) => l.event === 'heartbeat-write-error').length;
+    await recorder.start();
+    await untilFs(() => failures() >= 1);
+    for (let i = 0; i < 8; i++) {
+      await vi.advanceTimersByTimeAsync(HEARTBEAT_EVERY_MS);
+      await untilFs(() => failures() >= i + 2);
+    }
+    expect(failures()).toBe(9);
+    expect(fatal).toEqual([]);
+
+    // One good write in between: the count starts again.
+    fs.rmSync(path.join(dir, 'heartbeat.json'), { recursive: true });
+    await vi.advanceTimersByTimeAsync(HEARTBEAT_EVERY_MS);
+    await untilFs(() => readHeartbeat() !== null);
+    expect(fatal).toEqual([]);
+    fs.rmSync(path.join(dir, 'heartbeat.json'));
+    fs.mkdirSync(path.join(dir, 'heartbeat.json'));
+    for (let k = 1; k <= 10; k++) {
+      await vi.advanceTimersByTimeAsync(HEARTBEAT_EVERY_MS);
+      await untilFs(() => failures() >= 9 + k);
+      // Written once the failure is counted, so look only before the tenth.
+      if (k < 10) expect(fatal).toEqual([]);
+    }
+    await untilFs(() => fatal.length > 0);
+    expect(fatal).toEqual(['heartbeat-stuck']);
+    expect(logs.filter((l) => l.event === 'heartbeat-stuck')).toHaveLength(1);
+    await recorder.stop('heartbeat-stuck');
+  });
+});
+
+describe('BybitLiquidationRecorder lists at start', { timeout: 30_000 }, () => {
+  const priorRun = (symbols: string[]) =>
+    fs.writeFileSync(
+      path.join(dir, 'heartbeat.json'),
+      JSON.stringify({ t: T0 - 60_000, startedAt: T0 - 3_600_000, coveredUntil: T0 - 60_000, universeAt: T0 - 60_000, symbols })
+    );
+
+  it('m2. one short first list after a restart subscribes the missing symbol anyway, and drops it only when the confirming list lacks it too', async () => {
+    const full = symbolsList(4);
+    priorRun(full);
+    const { recorder, sockets } = makeRecorder({ fetchFn: okFetch(full.slice(0, 3)) });
+    await recorder.start();
+    const sock = sockets.last();
+    sock.open();
+    const asked = sock.sentJson().filter((m) => m.op === 'subscribe').flatMap((m) => m.args as string[]);
+    expect(asked).toEqual(full.map((s) => `${TOPIC_PREFIX}${s}`));
+    await untilFs(() => readUniverse().some((u) => u.event === 'universe'));
+    expect(readUniverse().find((u) => u.event === 'universe')).toMatchObject({ symbols: full, removed: [] });
+    ackAllSent(sock);
+
+    // The confirming list, five minutes later, lacks it again: now it leaves.
+    for (let elapsed = 0; elapsed < REFRESH_RETRY_MS; elapsed += 20_000) {
+      await vi.advanceTimersByTimeAsync(20_000);
+      sock.message('{"ret_msg":"pong"}');
+    }
+    await untilFs(() => sock.sentJson().some((m) => m.op === 'unsubscribe'));
+    expect(sock.sentJson().filter((m) => m.op === 'unsubscribe').flatMap((m) => m.args as string[])).toEqual([
+      `${TOPIC_PREFIX}${full[3]}`,
+    ]);
+    await recorder.stop('SIGTERM');
+    const lines = readUniverse().filter((u) => u.event === 'universe');
+    expect(lines).toHaveLength(2);
+    expect(lines[1]).toMatchObject({ symbols: full.slice(0, 3), removed: [full[3]] });
+  });
+
+  it('m2. a first list that lacks a symbol and a confirming list that has it again unsubscribes nothing', async () => {
+    const full = symbolsList(4);
+    priorRun(full);
+    let calls = 0;
+    const fetchFn: FetchFn = async () => {
+      calls++;
+      return { status: 200, text: async () => instrumentsBody(calls === 1 ? full.slice(0, 3) : full) };
+    };
+    const { recorder, sockets } = makeRecorder({ fetchFn });
+    await recorder.start();
+    const sock = sockets.last();
+    sock.open();
+    ackAllSent(sock);
+    for (let elapsed = 0; elapsed < REFRESH_RETRY_MS + 20_000; elapsed += 20_000) {
+      await vi.advanceTimersByTimeAsync(20_000);
+      sock.message('{"ret_msg":"pong"}');
+    }
+    expect(calls).toBeGreaterThanOrEqual(2);
+    await recorder.stop('SIGTERM');
+    expect(sock.sentJson().filter((m) => m.op === 'unsubscribe')).toEqual([]);
+    expect(readGaps().filter((g) => g.reason === 'symbol-removed')).toEqual([]);
+  });
+});
+
+describe('BybitLiquidationRecorder late answers and new shards', { timeout: 30_000 }, () => {
+  /** The flow of test 39 up to the moment the recorder gave up on one symbol. */
+  async function giveUpOnFirstSymbol() {
+    const syms = symbolsList(12);
+    const made = makeRecorder({ fetchFn: okFetch(syms) });
+    await made.recorder.start();
+    const s1 = made.sockets.last();
+    s1.open();
+    s1.message({ success: true, ret_msg: '', req_id: s1.sentJson()[1].req_id, op: 'subscribe' });
+    await vi.advanceTimersByTimeAsync(ACK_TIMEOUT_MS);
+    await vi.advanceTimersByTimeAsync(500);
+    const s2 = made.sockets.last();
+    s2.open();
+    const sent = s2.sentJson();
+    const bad = `${TOPIC_PREFIX}${syms[0]}`;
+    for (const msg of sent) {
+      if ((msg.args as string[])[0] !== bad) s2.message({ success: true, ret_msg: '', req_id: msg.req_id, op: 'subscribe' });
+    }
+    await vi.advanceTimersByTimeAsync(ACK_TIMEOUT_MS);
+    const badReq = sent.find((m) => (m.args as string[])[0] === bad)?.req_id as string;
+    return { ...made, syms, s2, badReq };
+  }
+
+  it('m3. a late acknowledgement of a symbol given up on is taken: it is subscribed from then on and its failed span ends', async () => {
+    const { recorder, syms, s2, badReq } = await giveUpOnFirstSymbol();
+    expect(recorder.snapshot()).toMatchObject({ failed: [syms[0]], subscribed: 11 });
+
+    await vi.advanceTimersByTimeAsync(3_000);
+    const lateAt = Date.now();
+    s2.message({ success: true, ret_msg: '', req_id: badReq, op: 'subscribe' });
+    expect(recorder.snapshot()).toMatchObject({ failed: [], subscribed: 12 });
+
+    await vi.advanceTimersByTimeAsync(FAILED_RETRY_MS);
+    s2.message('{"ret_msg":"pong"}');
+    await recorder.stop('SIGTERM');
+    const lines = readUniverse().filter((u) => u.event === 'subscribed');
+    expect(lines[lines.length - 1]).toEqual({ t: lateAt, event: 'subscribed', conn: 0, symbols: [syms[0]] });
+    const failed = readGaps().filter((g) => g.reason === 'subscribe-failed');
+    expect(failed.length).toBeGreaterThan(0);
+    expect(Math.max(...failed.map((g) => g.to))).toBe(lateAt);
+    // No new request: it is no longer a failed symbol.
+    expect(s2.sentJson().filter((m) => m.op === 'subscribe' && (m.args as string[]).includes(`${TOPIC_PREFIX}${syms[0]}`))).toHaveLength(1);
+  });
+
+  it('m3. a failed acknowledgement of a symbol given up on changes nothing', async () => {
+    const { recorder, syms, s2, badReq } = await giveUpOnFirstSymbol();
+    s2.message({ success: false, ret_msg: 'handler not found', req_id: badReq, op: 'subscribe' });
+    expect(recorder.snapshot()).toMatchObject({ failed: [syms[0]], subscribed: 11 });
+    await recorder.stop('SIGTERM');
+  });
+
+  it('m4. a new shard that never completes does not hold back the coverage of the shards that do', async () => {
+    const small = symbolsList(150);
+    const grown = symbolsList(151);
+    let calls = 0;
+    const fetchFn: FetchFn = async () => {
+      calls++;
+      return { status: 200, text: async () => instrumentsBody(calls === 1 ? small : grown) };
+    };
+    const { recorder, sockets } = makeRecorder({ fetchFn, refreshEveryMs: 60_000 });
+    await recorder.start();
+    const s0 = sockets.last();
+    s0.open();
+    ackAllSent(s0);
+    expect(recorder.snapshot().shardsLive).toBe(1);
+
+    // The list grows past 150: a second socket opens and never answers.
+    for (let elapsed = 0; elapsed < 60_000; elapsed += 20_000) {
+      await vi.advanceTimersByTimeAsync(20_000);
+      s0.message('{"ret_msg":"pong"}');
+    }
+    expect(sockets.sockets.length).toBeGreaterThanOrEqual(2);
+    const s1 = sockets.sockets[1];
+    expect(recorder.snapshot().shards).toBe(2);
+
+    for (let i = 0; i < 6; i++) {
+      await vi.advanceTimersByTimeAsync(5_000);
+      s0.message('{"topic":"allLiquidation.SYM001USDT","data":[]}');
+    }
+    // Never opened, never answered: no symbol of it is covered, yet the first shard's frames count.
+    expect(s1.sent).toEqual([]);
+    expect(recorder.snapshot().coveredUntil).toBe(Date.now());
+    await recorder.stop('SIGTERM');
+  });
+});
+
+describe('BybitLiquidationRecorder canary', { timeout: 30_000 }, () => {
+  type Sock = ReturnType<FakeTapeSockets['last']>;
+  const canaryFrame = (sock: Sock) =>
+    sock.message({ topic: CANARY_TOPIC, type: 'snapshot', ts: Date.now(), data: [{ start: Date.now(), close: '1' }] });
+  const canaryReq = (sock: Sock) =>
+    sock.sentJson().find((m) => m.op === 'subscribe' && (m.args as string[]).includes(CANARY_TOPIC));
+  const PONG = '{"success":true,"ret_msg":"pong","conn_id":"c1","op":"ping"}';
+
+  async function liveShard(symbolCount = 2) {
+    const made = makeRecorder({ fetchFn: okFetch(symbolsList(symbolCount)), canary: true });
+    await made.recorder.start();
+    const sock = made.sockets.last();
+    sock.open();
+    ackAllSent(sock);
+    return { ...made, sock };
+  }
+
+  it('subscribes one canary topic on every shard, after the symbol batches, with its own request id', async () => {
+    const { recorder, sockets } = makeRecorder({ fetchFn: okFetch(symbolsList(151)), canary: true });
+    await recorder.start();
+    const [s0, s1] = sockets.sockets;
+    s0.open();
+    s1.open();
+    for (const sock of [s0, s1]) {
+      const sent = sock.sentJson();
+      const last = sent[sent.length - 1];
+      expect(last.args).toEqual([CANARY_TOPIC]);
+      expect(String(last.req_id)).toMatch(/^k\d-\d+$/);
+      expect(sent.filter((m) => (m.args as string[]).includes(CANARY_TOPIC))).toHaveLength(1);
+    }
+    expect(s0.sentJson().filter((m) => String(m.req_id).startsWith('s0-'))).toHaveLength(15);
+    ackAllSent(s0);
+    ackAllSent(s1);
+    expect(recorder.snapshot()).toMatchObject({ shards: 2, shardsLive: 2, canaryShards: 2 });
+    await recorder.stop('SIGTERM');
+  });
+
+  it('stores canary frames in their own stream, not among the liquidations, and follows them for coverage', async () => {
+    const { recorder, sock } = await liveShard();
+    await vi.advanceTimersByTimeAsync(1_000);
+    const canaryAt = Date.now();
+    canaryFrame(sock);
+    await vi.advanceTimersByTimeAsync(5_000);
+    sock.message(PONG);
+    // The pong is newer than the canary frame, and coverage still stops at the canary frame.
+    expect(recorder.snapshot()).toMatchObject({ coveredUntil: canaryAt, canaryShards: 1 });
+    await recorder.stop('SIGTERM');
+
+    expect(readPublishedRows<{ t: number; conn: number }>(CANARY_STREAM)).toEqual([{ t: canaryAt, conn: 0 }]);
+    const dataRaws = readPublishedRows<{ raw: string }>(DATA_STREAM).map((r) => r.raw);
+    expect(dataRaws.some((raw) => raw.includes(CANARY_TOPIC) && raw.includes('snapshot'))).toBe(false);
+    expect(dataRaws).toContain(PONG);
+  });
+
+  it('pongs alone do not advance coverage, and past the bound the connection is dropped and the span recorded from the last canary frame', async () => {
+    const symbols = symbolsList(2);
+    const { recorder, sockets, sock } = await liveShard();
+    await vi.advanceTimersByTimeAsync(2_000);
+    const lastCanary = Date.now();
+    canaryFrame(sock);
+
+    let elapsed = 0;
+    while (elapsed < CANARY_STALE_AFTER_MS - 5_000) {
+      await vi.advanceTimersByTimeAsync(5_000);
+      elapsed += 5_000;
+      if (elapsed % 20_000 === 0) sock.message(PONG);
+      expect(recorder.snapshot().coveredUntil).toBe(lastCanary);
+    }
+    expect(sock.closed).toBe(false);
+
+    // Past the bound (the next tick after 60 s without a canary frame).
+    await vi.advanceTimersByTimeAsync(5_000 + 1_000);
+    sock.message(PONG);
+    expect(sock.closed).toBe(true);
+    expect(recorder.snapshot().coveredUntil).toBe(lastCanary);
+
+    await vi.advanceTimersByTimeAsync(500);
+    const s2 = sockets.last();
+    expect(s2).not.toBe(sock);
+    s2.open();
+    // The canary is asked again on the new connection.
+    expect(canaryReq(s2)?.req_id).not.toBe(canaryReq(sock)?.req_id);
+    await vi.advanceTimersByTimeAsync(50);
+    const ackedAt = Date.now();
+    ackAllSent(s2);
+    await recorder.stop('SIGTERM');
+
+    expect(readGaps()).toEqual([{ t: ackedAt, reason: 'stale', conn: 0, symbols, from: lastCanary, to: ackedAt }]);
+  });
+
+  it('a loss while only pongs arrived starts the gap at the last canary frame, not at the last pong', async () => {
+    const symbols = symbolsList(2);
+    const { recorder, sockets, sock } = await liveShard();
+    await vi.advanceTimersByTimeAsync(2_000);
+    const lastCanary = Date.now();
+    canaryFrame(sock);
+    await vi.advanceTimersByTimeAsync(20_000);
+    sock.message(PONG);
+    await vi.advanceTimersByTimeAsync(1_000);
+    sock.serverClose(1006);
+    await vi.advanceTimersByTimeAsync(500);
+    const s2 = sockets.last();
+    s2.open();
+    await vi.advanceTimersByTimeAsync(50);
+    const ackedAt = Date.now();
+    ackAllSent(s2);
+    await recorder.stop('SIGTERM');
+    expect(readGaps()).toEqual([{ t: ackedAt, reason: 'disconnect', conn: 0, symbols, from: lastCanary, to: ackedAt }]);
+  });
+
+  it('a canary frame of a connection that was not acknowledged yet is stored as a frame, not trusted', async () => {
+    const { recorder, sockets } = makeRecorder({ fetchFn: okFetch(symbolsList(2)), canary: true });
+    await recorder.start();
+    const sock = sockets.last();
+    sock.open();
+    canaryFrame(sock);
+    expect(recorder.snapshot().canaryShards).toBe(0);
+    await recorder.stop('SIGTERM');
+    expect(readPublishedRows(CANARY_STREAM)).toEqual([]);
+    expect(readPublishedRows<{ raw: string }>(DATA_STREAM)).toHaveLength(1);
+  });
+
+  it('a canary that Bybit refuses is dropped with a log line, and the shard falls back to judging silence by any frame', async () => {
+    const logs: LogEntry[] = [];
+    const { recorder, sockets } = makeRecorder({ fetchFn: okFetch(symbolsList(2)), canary: true, logs });
+    await recorder.start();
+    const sock = sockets.last();
+    sock.open();
+    const req = canaryReq(sock);
+    sock.message({ success: false, ret_msg: 'handler not found', req_id: req?.req_id, op: 'subscribe' });
+    for (const msg of sock.sentJson()) {
+      if (msg.req_id !== req?.req_id) sock.message({ success: true, ret_msg: '', req_id: msg.req_id, op: 'subscribe' });
+    }
+    expect(logs.some((l) => l.event === 'canary-rejected')).toBe(true);
+    expect(recorder.snapshot()).toMatchObject({ canaryShards: 0, shardsLive: 1 });
+    await vi.advanceTimersByTimeAsync(20_000);
+    sock.message(PONG);
+    expect(recorder.snapshot().coveredUntil).toBe(Date.now());
+    expect(sockets.sockets).toHaveLength(1);
+    await recorder.stop('SIGTERM');
+  });
+
+  it('a canary that stays unanswered is dropped after the acknowledgement time without closing the connection', async () => {
+    const logs: LogEntry[] = [];
+    const { recorder, sockets } = makeRecorder({ fetchFn: okFetch(symbolsList(2)), canary: true, logs });
+    await recorder.start();
+    const sock = sockets.last();
+    sock.open();
+    const req = canaryReq(sock);
+    for (const msg of sock.sentJson()) {
+      if (msg.req_id !== req?.req_id) sock.message({ success: true, ret_msg: '', req_id: msg.req_id, op: 'subscribe' });
+    }
+    await vi.advanceTimersByTimeAsync(ACK_TIMEOUT_MS + 1_000);
+    expect(logs.some((l) => l.event === 'canary-unanswered')).toBe(true);
+    expect(sock.closed).toBe(false);
+    expect(recorder.snapshot().canaryShards).toBe(0);
+    await recorder.stop('SIGTERM');
   });
 });

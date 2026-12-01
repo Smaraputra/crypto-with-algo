@@ -30,7 +30,7 @@
 # PREDICTION_RECORDER_MIN_FREE_GB free (default 60).
 #
 # Exit codes of the recorder: 0 every call ok, 2 some calls failed, 1 none ok. This script adds
-# 64 (bad argument, missing layout or unreadable disk space) and 75 (lock held or disk floor).
+# 64 (bad argument, missing layout, an unopenable lock file or unreadable disk space) and 75 (lock held or disk floor).
 set -u
 
 if [ "$#" -gt 0 ]; then
@@ -52,7 +52,12 @@ if [ -z "$app" ] || [ ! -f "$app/scripts/research/prediction-recorder.ts" ] || [
 fi
 
 # The lock stays held by this process and by the container client it becomes (exec keeps descriptor 9 open).
-exec 9> "$root/locks/prediction.lock"
+# A lock file that cannot be opened is not "the previous run holds the lock": say what is wrong, or the
+# hourly cron line would hide it behind exit 75.
+exec 9> "$root/locks/prediction.lock" || {
+  echo "$stamp prediction: cannot open $root/locks/prediction.lock" >&2
+  exit 64
+}
 if ! flock -n 9; then
   echo "$stamp prediction: skipped, the previous run still holds the lock" >&2
   exit 75

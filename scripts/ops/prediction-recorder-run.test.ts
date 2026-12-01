@@ -300,6 +300,19 @@ describe('prediction-recorder-run.sh', { timeout: 30_000 }, () => {
     expect(res.stderr).toContain('lock');
   });
 
+  it('exits 64 naming the lock file, not "lock held", when the lock file cannot be opened', () => {
+    const h = setupHarness();
+    // A folder in the place of the lock file fails the redirection for any user, also root.
+    fs.mkdirSync(path.join(h.locksDir, 'prediction.lock'));
+    const res = runScript(h);
+
+    expect(res.status).toBe(64);
+    expect(res.stderr).toContain(`cannot open ${h.home}/locks/prediction.lock`);
+    expect(res.stderr).not.toContain('still holds the lock');
+    expect(res.flockCalls).toEqual([]);
+    expect(res.dockerCalls).toEqual([]);
+  });
+
   it('checks disk space floor, unreadable df output, and custom min free GB', () => {
     const belowDefault = setupHarness();
     const rBelow = runScript(belowDefault, [], { FAKE_DF_FREE_KB: String(60 * GB_IN_KB - 1) });

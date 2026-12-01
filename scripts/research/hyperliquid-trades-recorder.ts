@@ -69,10 +69,26 @@
  * `tid`) and a short gap may be partly filled, which the coverage rule does not
  * claim.
  *
- * Known limit:
- * If Hyperliquid stopped pushing trades for a coin while still answering pings,
- * nothing here would notice, because pong frames keep the socket alive and
- * `lastFrame` fresh.
+ * Canary:
+ * A pong (sent every 20 s) says only that the socket answers. While BTC or ETH is subscribed and
+ * acknowledged on the connection, `coveredUntil` never passes the last sign of life of those coins (their
+ * acknowledgement, then each of their trades), and CANARY_STALE_AFTER_MS (120 s) without one closes the
+ * connection and records a `stale` gap for every coin from that time, whatever pongs arrived. A gap that
+ * starts at a loss starts at the last canary trade when that is earlier than the last frame. The report
+ * takes no pong as a frame and fails on a spell of the window without a trade of a canary coin that no
+ * gap of every coin explains. The heartbeat field `canary` says whether a canary coin is acknowledged.
+ *
+ * Known limits:
+ * - With neither BTC nor ETH in the list (`--coins` without them), or while both are refused, there is no
+ *   canary and a feed that stopped while pings are answered is judged by any frame again, which a pong feeds.
+ * - A single coin that stops while the canary coins keep trading is not noticed.
+ *
+ * One writer per folder and a stuck disk:
+ * The folder is claimed (`writer.json`, see `HourlyGzipSink.claimFolder`) before anything in it is
+ * touched, and a second recorder on it exits with an error instead of renaming the first one's open
+ * files. Ten heartbeats in a row that cannot be written stop the recorder with exit code 1, so a
+ * container that can write nothing does not stay "Up". At start the previous run's list stands in for the
+ * first of the two lists that remove a coin, so one short first answer unsubscribes nothing.
  *
  * Usage:
  * npx tsx scripts/research/hyperliquid-trades-recorder.ts --out <dir> [--top 30] [--dexes xyz] [--coins A,B] [--refresh-hours 1] [--min-free-gb 60]
@@ -84,7 +100,14 @@ import { ReconnectingConnection, type LostInfo } from '@/lib/tape-recorder/conne
 import { tapeSocketFactory, type TapeWebSocketConstructor } from '@/lib/tape-recorder/socket';
 import type { TapeSocketFactory } from '@/lib/tape-recorder/types';
 
-import { HourlyGzipSink, type SinkDeps, type SinkGap, type SinkGapReason, type SinkLogFn } from './stream-sink';
+import {
+  HourlyGzipSink,
+  type SinkConfig,
+  type SinkDeps,
+  type SinkGap,
+  type SinkGapReason,
+  type SinkLogFn,
+} from './stream-sink';
 
 export const HL_INFO_URL = 'https://api.hyperliquid.xyz/info';
 export const HL_WS_URL = 'wss://api.hyperliquid.xyz/ws';
@@ -111,6 +134,15 @@ export const MAX_SUBSCRIPTIONS = 900;
 export const MIN_KEPT_SHARE = 0.5;
 export const CLOCK_STEP_MS = 1_000;
 export const DEFAULT_MIN_FREE_GB = 60;
+/**
+ * Coins that trade all the time. While one of them is subscribed, a spell without any of their trades
+ * is a feed that stopped, however often the socket answers a ping (a pong is no proof of life).
+ */
+export const CANARY_COINS: readonly string[] = ['BTC', 'ETH'];
+/** No trade of any canary coin for this long closes the connection and records the span from the last one. */
+export const CANARY_STALE_AFTER_MS = 120_000;
+/** Heartbeats that failed to reach the disk in a row after which the recorder asks to be stopped. */
+export const HEARTBEAT_STUCK_AFTER = 10;
 
 const REQUEST_TIMEOUT_MS = 20_000;
 const ALREADY_SUBSCRIBED_PREFIX = 'Already subscribed:';
@@ -183,6 +215,8 @@ export interface HyperliquidHeartbeat {
   symbols: string[];
   connected: boolean;
   live: boolean;
+  /** A canary coin is acknowledged: the silence of the feed is judged by its trades, not by any frame. */
+  canary: boolean;
   subscribed: number;
   quarantined: string[];
   framesLastMinute: number;
@@ -212,6 +246,14 @@ export interface RecorderDeps {
   refreshEveryMs?: number;
   minFreeBytes?: number;
   statfs?: SinkDeps['statfs'];
+  /** Who this process is, for the claim on the folder. Defaults to the host name and pid. Tests set it. */
+  identity?: SinkDeps['identity'];
+  /** Overrides of the sink's settings. Tests set them. */
+  sinkConfig?: Partial<SinkConfig>;
+  /** Called once when the recorder cannot do its job and should be stopped with a failing exit code. */
+  onFatal?: (reason: string) => void;
+  /** Whether the canary coins judge the feed. On unless false; only tests of other behaviour turn it off. */
+  canary?: boolean;
   rev?: string | null;
 }
 
@@ -472,6 +514,8 @@ export class HyperliquidTradesRecorder {
   private aloneCoin: string | null = null;
   /** A coin lost alone on a socket that had answered for nothing: asked again as soon as one answers. */
   private unproven: string | null = null;
+  /** Last sign of life of each acknowledged canary coin on this connection: its acknowledgement, then its trades. */
+  private canaryLastAt = new Map<string, number>();
   private acksOnConnection = 0;
   private lastAckAt: number | null = null;
   private silentLosses = 0;
@@ -497,6 +541,8 @@ export class HyperliquidTradesRecorder {
   /** Symbols the last list dropped, kept until the next list drops them too. */
   private pendingRemovals = new Set<string>();
   private lastTick: { wall: number; mono: number } | null = null;
+  private heartbeatFailures = 0;
+  private fatalRaised = false;
   private recovery: Promise<string[]> | null = null;
 
   private framesLastMinute = 0;
@@ -534,8 +580,9 @@ export class HyperliquidTradesRecorder {
       log: this.safeLog,
       onGap: (gap) => this.handleSinkGap(gap),
       onLineError: (fileName, row) => this.handleLineError(fileName, row),
-      ...(deps.minFreeBytes !== undefined ? { config: { minFreeBytes: deps.minFreeBytes } } : {}),
+      config: { ...(deps.minFreeBytes !== undefined ? { minFreeBytes: deps.minFreeBytes } : {}), ...deps.sinkConfig },
       ...(deps.statfs !== undefined ? { statfs: deps.statfs } : {}),
+      ...(deps.identity !== undefined ? { identity: deps.identity } : {}),
     });
   }
 
@@ -567,7 +614,9 @@ export class HyperliquidTradesRecorder {
     if (this.stopping) return;
     this.startedAt = this.now();
 
-    this.recovery = this.sink.recoverStale();
+    // Before anything in the folder is touched: a second recorder must not rename this one's open files.
+    // Part of the recovery promise, so a stop that arrives meanwhile waits for both.
+    this.recovery = this.sink.claimFolder().then(() => this.sink.recoverStale());
     const recovered = await this.recovery;
     if (recovered.length > 0) {
       this.safeLog('recovered-tmp-files', { files: recovered });
@@ -637,13 +686,13 @@ export class HyperliquidTradesRecorder {
             });
           }
           this.universeAt = this.now();
+          this.pendingRemovals = new Set(plan.held);
+          if (plan.held.length > 0) this.safeLog('universe-removal-held', { symbols: plan.held });
           this.lastMainCoins = plan.mainCoins;
           this.updatePrevDexCoins(plan.dexLiveByDex, plan.symbols);
-          const listed = new Set(plan.symbols);
-          const shrank = prevSymbols.some((s) => !listed.has(s));
           this.applyUniverse(plan.symbols, true);
           if (!this.refreshInFlight && !this.refreshTimer) {
-            this.scheduleRefresh(shrank ? this.confirmDelayMs() : this.refreshEveryMs);
+            this.scheduleRefresh(plan.held.length > 0 ? this.confirmDelayMs() : this.refreshEveryMs);
           }
           return;
         }
@@ -884,20 +933,11 @@ export class HyperliquidTradesRecorder {
       return { accepted: false, reason: `list length ${rawList.length} exceeds ${MAX_SUBSCRIPTIONS}` };
     }
 
-    if (isInitial) {
-      return {
-        accepted: true,
-        symbols: rawList,
-        mainCoins,
-        dexLiveByDex,
-        held: [],
-        newSelection,
-      };
-    }
-
     const listed = new Set(rawList);
+    // At start the previous run's list stands in for the current one: one short answer unsubscribes nothing.
+    const before = isInitial ? this.carriedSymbols : this.symbols;
     // Quarantined coins were already refused by the WS twice; if the refresh omits them, they leave at once.
-    const held = this.symbols.filter((s) => !listed.has(s) && !this.pendingRemovals.has(s) && !this.refused.has(s));
+    const held = before.filter((s) => !listed.has(s) && !this.pendingRemovals.has(s) && !this.refused.has(s));
     if (held.length === 0) {
       return {
         accepted: true,
@@ -1093,6 +1133,7 @@ export class HyperliquidTradesRecorder {
     this.aloneCoin = null;
     this.acksOnConnection = 0;
     this.lastAckAt = null;
+    this.canaryLastAt.clear();
 
     for (const [coin, until] of [...this.quarantinedUntil.entries()]) {
       if (now >= until) {
@@ -1127,6 +1168,9 @@ export class HyperliquidTradesRecorder {
       if (parsed.channel === 'trades' && Array.isArray(parsed.data)) {
         this.tradesLastMinute += parsed.data.length;
         for (const entry of parsed.data) {
+          if (isPlainObject(entry) && typeof entry.coin === 'string' && this.canaryLastAt.has(entry.coin)) {
+            this.canaryLastAt.set(entry.coin, recv);
+          }
           if (isPlainObject(entry) && typeof entry.time === 'number' && Number.isFinite(entry.time)) {
             if (this.connOpenedAt !== null && entry.time >= this.connOpenedAt) {
               this.lagsLastMinute.push(recv - entry.time);
@@ -1184,6 +1228,7 @@ export class HyperliquidTradesRecorder {
     if (!this.symbolSet.has(coin)) return;
 
     this.subscribed.add(coin);
+    if (CANARY_COINS.includes(coin)) this.canaryLastAt.set(coin, recv);
     this.pendingSubscribed.push(coin);
     this.pendingSubscribedT = this.pendingSubscribedT === null ? recv : Math.max(this.pendingSubscribedT, recv);
 
@@ -1228,8 +1273,11 @@ export class HyperliquidTradesRecorder {
     // A connection that had any coin confirmed had coverage to lose, complete or not.
     const hadCoverage = this.everComplete || this.subscribed.size > 0;
     if (hadCoverage && this.openGap === null) {
-      this.openGap = { reason, from: info.lastFrameAt };
+      // Pongs are frames too: what the connection may have lost starts at the last canary trade when that is earlier.
+      const canaryAt = this.canaryAt();
+      this.openGap = { reason, from: canaryAt === null ? info.lastFrameAt : Math.min(info.lastFrameAt, canaryAt) };
     }
+    this.canaryLastAt.clear();
 
     const culprit = reason === 'disconnect' || reason === 'subscribe-timeout' ? this.blame() : null;
 
@@ -1323,6 +1371,17 @@ export class HyperliquidTradesRecorder {
     );
   }
 
+  /** The time of the last sign of life of any acknowledged canary coin, or null while there is none. */
+  private canaryAt(): number | null {
+    if (this.deps.canary === false) return null;
+    let latest: number | null = null;
+    for (const [coin, at] of this.canaryLastAt) {
+      if (!this.subscribed.has(coin)) continue;
+      if (latest === null || at > latest) latest = at;
+    }
+    return latest;
+  }
+
   private isComplete(): boolean {
     if (this.symbols.length === 0 || !this.conn || !this.conn.connected) return false;
     if (this.pending.size > 0) return false;
@@ -1375,6 +1434,16 @@ export class HyperliquidTradesRecorder {
 
     if (!this.conn || !this.conn.connected || this.symbols.length === 0) return;
 
+    const canaryAt = this.canaryAt();
+    if (canaryAt !== null && now - canaryAt > CANARY_STALE_AFTER_MS) {
+      // The socket answers pings but the feed is silent: the span is open from the last canary trade.
+      this.safeLog('canary-silent', { lastCanaryAt: canaryAt });
+      this.pendingLostReason = 'stale';
+      this.conn.forceReconnect('stale');
+      this.pendingLostReason = null;
+      return;
+    }
+
     if (this.pending.size > 0) {
       // A long burst is answered one by one: the limit runs from the last answer, not from the send.
       const since = Math.max(Math.min(...this.pending.values()), this.lastAckAt ?? 0);
@@ -1425,7 +1494,9 @@ export class HyperliquidTradesRecorder {
     } else if (this.openGap) {
       result = this.openGap.from;
     } else if (this.conn) {
-      result = this.conn.lastFrame;
+      // Nothing past the last canary trade: pongs keep a silent feed's connection looking alive.
+      const canaryAt = this.canaryAt();
+      result = canaryAt === null ? this.conn.lastFrame : Math.min(this.conn.lastFrame, canaryAt);
     } else {
       result = this.lastCoveredUntil;
     }
@@ -1457,6 +1528,7 @@ export class HyperliquidTradesRecorder {
       symbols: [...(this.symbols.length > 0 ? this.symbols : this.carriedSymbols)],
       connected: this.conn?.connected ?? false,
       live: this.isComplete(),
+      canary: this.canaryAt() !== null,
       subscribed: this.subscribed.size,
       quarantined: Array.from(this.quarantinedUntil.keys()).sort(compareAsc),
       framesLastMinute: this.framesLastMinute,
@@ -1472,10 +1544,29 @@ export class HyperliquidTradesRecorder {
   }
 
   private queueHeartbeat(beat: HyperliquidHeartbeat): void {
-    this.sink.writeHeartbeat(() => {
-      if (this.unrecordedFrom === null || beat.coveredUntil === null) return beat;
-      return { ...beat, coveredUntil: Math.min(beat.coveredUntil, this.unrecordedFrom) };
-    });
+    this.sink.writeHeartbeat(
+      () => {
+        if (this.unrecordedFrom === null || beat.coveredUntil === null) return beat;
+        return { ...beat, coveredUntil: Math.min(beat.coveredUntil, this.unrecordedFrom) };
+      },
+      (ok) => this.noteHeartbeat(ok)
+    );
+  }
+
+  /**
+   * A recorder that cannot write its heartbeat writes nothing at all (an unwritable folder, a read-only
+   * remount), yet its container would stay "Up". After HEARTBEAT_STUCK_AFTER failures in a row it asks to
+   * be stopped with a failing exit code, so Docker's restart count shows the fault.
+   */
+  private noteHeartbeat(ok: boolean): void {
+    if (ok) {
+      this.heartbeatFailures = 0;
+      return;
+    }
+    if (++this.heartbeatFailures < HEARTBEAT_STUCK_AFTER || this.fatalRaised || this.stopping) return;
+    this.fatalRaised = true;
+    this.safeLog('heartbeat-stuck', { failures: this.heartbeatFailures });
+    this.deps.onFatal?.('heartbeat-stuck');
   }
 
   private emitHeartbeat(): void {
@@ -1506,9 +1597,16 @@ export class HyperliquidTradesRecorder {
   }
 
   private get unrecordedFrom(): number | null {
-    const starts = [...this.lostGaps, ...this.retryingGaps].map((row) => this.lineStart(row));
-    if (this.universeLostFrom !== null) starts.push(this.universeLostFrom);
-    return starts.length > 0 ? Math.min(...starts) : null;
+    // A loop, not Math.min(...rows): a gap file that stays unwritable for weeks piles up more rows than
+    // a spread can take, and the error would end the process from inside a timer.
+    let min = this.universeLostFrom;
+    for (const rows of [this.lostGaps, this.retryingGaps]) {
+      for (const row of rows) {
+        const start = this.lineStart(row);
+        if (min === null || start < min) min = start;
+      }
+    }
+    return min;
   }
 
   private lineStart(row: object): number {
@@ -1664,7 +1762,10 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
 
   const rev = process.env.RECORDER_REV?.trim() || null;
 
+  // Set below, once the process can finish with a code.
+  let onFatal: (reason: string) => void = () => undefined;
   const recorder = new HyperliquidTradesRecorder({
+    onFatal: (reason) => onFatal(reason),
     dir: path.join(path.resolve(args.out), RECORDER_DIR),
     socketFactory: tapeSocketFactory(Ctor),
     fetchFn: (url, init) => fetch(url, { ...init, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) }),
@@ -1709,6 +1810,16 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
           );
           finish(1);
         }
+      );
+    };
+
+    // The recorder cannot write anything: stop it cleanly and exit 1, so Docker's restart count shows it.
+    onFatal = (reason) => {
+      if (signalled) return;
+      signalled = true;
+      void recorder.stop(reason).then(
+        () => finish(1),
+        () => finish(1)
       );
     };
 
