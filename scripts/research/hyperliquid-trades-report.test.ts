@@ -404,6 +404,30 @@ describe('gaps, silences, refused, neverSubscribed, torn lines, and problems', (
     expect(report.ok).toBe(false);
   });
 
+  it('leaves the backlog that follows an acknowledgement out of the lag, however young it is', async () => {
+    appendJsonl('universe.jsonl', [
+      { t: H10, event: 'start', carriedFrom: null },
+      { t: H10, event: 'universe', symbols: ['BTC'], added: ['BTC'], removed: [] },
+      { t: H10, event: 'subscribed', symbols: ['BTC'] },
+    ] satisfies UniverseLine[]);
+    const ack = (t: number) => ({
+      t,
+      raw: JSON.stringify({ channel: 'subscriptionResponse', data: { method: 'subscribe', subscription: { type: 'trades', coin: 'BTC' } } }),
+    });
+    writeDataFile(H10, [
+      ...regularPongs(H10, H11),
+      ack(H10 + 1_000),
+      tradeFrame(H10 + 1_001, [{ coin: 'BTC', tid: 1, time: H10 - 30_000 + 31_001 }]),
+      tradeFrame(H10 + 2_000, [{ coin: 'BTC', tid: 2, time: H10 + 2_000 - 7 }]),
+      ack(H10 + 40_000),
+      tradeFrame(H10 + 40_001, [{ coin: 'BTC', tid: 3, time: H10 + 20_000 }]),
+      tradeFrame(H10 + 41_000, [{ coin: 'BTC', tid: 4, time: H10 + 41_000 - 9 }]),
+    ].sort((a, b) => a.t - b.t));
+    const report = await buildReport(dir, H10, H11, STALE_AFTER_MS);
+    expect(report.totals.trades).toBe(4);
+    expect(report.lagMs).toEqual({ count: 2, p50: 7, p90: 9, p99: 9, max: 9 });
+  });
+
   it('counts torn/bad rows inside window, ignores torn lines wholly before window, and flags unpublished files', async () => {
     const old = H10 - HOUR_MS;
     appendJsonl('universe.jsonl', [{ t: old, event: 'start', carriedFrom: null }] satisfies UniverseLine[]);

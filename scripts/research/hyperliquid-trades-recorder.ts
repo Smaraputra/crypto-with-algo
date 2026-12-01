@@ -47,13 +47,21 @@
  * Coverage rule:
  * A coin was covered at time X when all of these hold:
  *   0. X <= `coveredUntil` in `heartbeat.json`.
- *   1. A `subscribed` line in `universe.jsonl` since the latest `start` line
- *      (and not after X) names the coin.
- *   2. No `universe` line removes it after that `subscribed` line up to X.
+ *   1. Let r be the latest `start` line with `t <= X`. A `subscribed` line names
+ *      the coin with `r <= t <= X`. Let s be the latest such `t`.
+ *   2. No `universe` line that lists it in `removed` has `s < t <= X`.
  *   3. No gap line containing X (`from <= X <= to`) names it or has `symbols`
  *      null, ignoring gap lines whose `stream` is `hl-instruments`.
- *   4. No `subscribe-refused` row names it between that `subscribed` line and X.
+ *   4. No `subscribe-refused` row naming it has `s < to <= X`.
  *   5. No `.tmp` file of the data stream exists for the hour of X.
+ *
+ * A coin the venue refuses:
+ * Subscribing an unknown coin closes the whole socket without a message, and the
+ * acknowledgements of coins sent just before it can be lost too. After a loss
+ * with unanswered coins, those coins are asked one by one. A coin refused while
+ * asked alone, on a socket that had answered for another, is left out for ten
+ * minutes, then asked alone again, and each further refusal doubles the wait up
+ * to six hours. Two losses in a row without any answer start the same search.
  *
  * Backlog and duplicates:
  * On each subscribe, Hyperliquid sends up to about 30 earlier trades per coin,
@@ -94,8 +102,11 @@ export const DEFAULT_DEXES = ['xyz'];
 export const DEFAULT_REFRESH_HOURS = 1;
 export const REFRESH_RETRY_MS = 5 * 60_000;
 export const START_RETRY_MS = 30_000;
+/** First time a refused coin is left out. Each further refusal doubles it, up to the maximum. */
 export const QUARANTINE_MS = 10 * 60_000;
-export const POISON_STRIKES = 2;
+export const QUARANTINE_MAX_MS = 6 * 3_600_000;
+/** Losses in a row without one acknowledgement after which the unanswered coins are asked one by one. */
+export const SILENT_LOSSES_BEFORE_SERIAL = 2;
 export const MAX_SUBSCRIPTIONS = 900;
 export const MIN_KEPT_SHARE = 0.5;
 export const CLOCK_STEP_MS = 1_000;
@@ -453,7 +464,17 @@ export class HyperliquidTradesRecorder {
   private quarantinedUntil = new Map<string, number>();
   /** Refused coins mapped to the end timestamp of the last `subscribe-refused` row written. */
   private refused = new Map<string, number>();
-  private poisonCandidate: { coin: string; strikes: number } | null = null;
+  /** How often a coin was refused since it was last acknowledged. */
+  private convictions = new Map<string, number>();
+  /** Coins that may be the refused one, in the order they will be asked, each alone. */
+  private suspects = new Set<string>();
+  /** The coin sent on its own and not yet answered. */
+  private aloneCoin: string | null = null;
+  /** A coin lost alone on a socket that had answered for nothing: asked again as soon as one answers. */
+  private unproven: string | null = null;
+  private acksOnConnection = 0;
+  private lastAckAt: number | null = null;
+  private silentLosses = 0;
 
   private openGap: { reason: RecorderGapReason; from: number } | null = null;
   private pendingLostReason: RecorderGapReason | null = null;
@@ -696,6 +717,7 @@ export class HyperliquidTradesRecorder {
     }
     this.refused.clear();
     this.quarantinedUntil.clear();
+    this.suspects.clear();
 
     this.stopped = true;
     await this.recovery?.catch((err) => this.safeLog('recover-error', { error: errorMessage(err) }));
@@ -999,9 +1021,9 @@ export class HyperliquidTradesRecorder {
         }
         this.subscribed.delete(coin);
         this.pending.delete(coin);
-        if (this.poisonCandidate?.coin === coin) {
-          this.poisonCandidate = null;
-        }
+        this.suspects.delete(coin);
+        this.convictions.delete(coin);
+        if (this.aloneCoin === coin) this.aloneCoin = null;
       }
 
       if (normalRemoved.length > 0) {
@@ -1026,11 +1048,14 @@ export class HyperliquidTradesRecorder {
     }
 
     if (this.conn.connected) {
+      // While suspects are being asked one by one, a new coin joins their queue.
+      const serial = this.suspects.size > 0;
       for (const coin of added) {
-        if (!this.isQuarantined(coin, now)) {
-          this.sendSubscribe(coin, now);
-        }
+        if (this.isQuarantined(coin, now)) continue;
+        if (serial) this.suspects.add(coin);
+        else this.sendSubscribe(coin, now);
       }
+      this.sendNextSuspect(now);
       this.maybeComplete(now);
     }
   }
@@ -1065,18 +1090,24 @@ export class HyperliquidTradesRecorder {
     this.connOpenedAt = now;
     this.subscribed.clear();
     this.pending.clear();
+    this.aloneCoin = null;
+    this.acksOnConnection = 0;
+    this.lastAckAt = null;
 
     for (const [coin, until] of [...this.quarantinedUntil.entries()]) {
       if (now >= until) {
         this.quarantinedUntil.delete(coin);
+        // It was refused before, so it is asked alone, after the others.
+        this.suspects.add(coin);
       }
     }
 
     for (const coin of this.symbols) {
-      if (!this.quarantinedUntil.has(coin)) {
+      if (!this.quarantinedUntil.has(coin) && !this.suspects.has(coin)) {
         this.sendSubscribe(coin, now);
       }
     }
+    this.sendNextSuspect(now);
   }
 
   private handleFrame(data: string, recv: number): void {
@@ -1144,6 +1175,12 @@ export class HyperliquidTradesRecorder {
   private confirmCoin(coin: string, recv: number): void {
     if (!this.pending.has(coin)) return;
     this.pending.delete(coin);
+    this.acksOnConnection++;
+    this.lastAckAt = recv;
+    this.silentLosses = 0;
+    this.suspects.delete(coin);
+    this.convictions.delete(coin);
+    if (this.aloneCoin === coin) this.aloneCoin = null;
     if (!this.symbolSet.has(coin)) return;
 
     this.subscribed.add(coin);
@@ -1165,6 +1202,7 @@ export class HyperliquidTradesRecorder {
       this.quarantinedUntil.delete(coin);
     }
 
+    this.sendNextSuspect(recv);
     this.maybeComplete(recv);
   }
 
@@ -1193,43 +1231,51 @@ export class HyperliquidTradesRecorder {
       this.openGap = { reason, from: info.lastFrameAt };
     }
 
-    let quarantinedCoin: string | null = null;
-    if (reason === 'disconnect' || reason === 'subscribe-timeout') {
-      const firstPending = this.pending.keys().next().value as string | undefined;
-      if (firstPending === undefined) {
-        this.poisonCandidate = null;
-      } else {
-        if (this.poisonCandidate && this.poisonCandidate.coin === firstPending) {
-          this.poisonCandidate.strikes++;
-        } else {
-          this.poisonCandidate = { coin: firstPending, strikes: 1 };
-        }
-        if (this.poisonCandidate.strikes >= POISON_STRIKES) {
-          quarantinedCoin = firstPending;
-          this.poisonCandidate = null;
-        }
-      }
-    }
+    const culprit = reason === 'disconnect' || reason === 'subscribe-timeout' ? this.blame() : null;
 
     this.subscribed.clear();
     this.pending.clear();
+    this.aloneCoin = null;
 
-    if (quarantinedCoin !== null) {
-      const now = info.at;
-      const from = this.refused.get(quarantinedCoin) ?? this.openGap?.from ?? info.lastFrameAt ?? now;
-      this.quarantinedUntil.set(quarantinedCoin, now + QUARANTINE_MS);
-      this.refused.set(quarantinedCoin, now);
-      this.safeLog('coin-quarantined', { coin: quarantinedCoin, until: now + QUARANTINE_MS });
-      this.writeGap({
-        t: now,
-        reason: 'subscribe-refused',
-        conn: 0,
-        symbols: [quarantinedCoin],
-        from,
-        to: now,
-      });
-      this.triggerImmediateRefresh();
+    if (culprit !== null) this.quarantine(culprit, info.at, info.lastFrameAt);
+  }
+
+  /**
+   * Decides what a loss with unanswered coins shows. The venue closes the whole socket on a coin it
+   * does not know, and the acknowledgements of coins sent just before it can be lost with it, so a
+   * burst names nobody: its unanswered coins become suspects and are asked one by one. A coin is the
+   * culprit only when it was asked alone on a socket that had already answered for another.
+   */
+  private blame(): string | null {
+    if (this.pending.size === 0) return null;
+    const alone = this.pending.size === 1 && this.aloneCoin !== null && this.pending.has(this.aloneCoin) ? this.aloneCoin : null;
+    if (alone !== null) {
+      if (this.acksOnConnection > 0) return alone;
+      // Nothing shows the socket worked. Ask another first, then this one again.
+      this.suspects.delete(alone);
+      this.suspects.add(alone);
+      this.unproven = alone;
+      return null;
     }
+    // A socket that answered for nothing is usually just a bad connection: only a repeat counts.
+    if (this.acksOnConnection === 0 && ++this.silentLosses < SILENT_LOSSES_BEFORE_SERIAL) return null;
+    for (const coin of this.pending.keys()) this.suspects.add(coin);
+    return null;
+  }
+
+  private quarantine(coin: string, now: number, lastFrameAt: number): void {
+    const times = (this.convictions.get(coin) ?? 0) + 1;
+    this.convictions.set(coin, times);
+    const until = now + Math.min(QUARANTINE_MS * 2 ** (times - 1), QUARANTINE_MAX_MS);
+    const from = this.refused.get(coin) ?? this.openGap?.from ?? lastFrameAt;
+    this.quarantinedUntil.set(coin, until);
+    this.refused.set(coin, now);
+    // The culprit is known, so the others go back to being asked together.
+    this.suspects.clear();
+    this.unproven = null;
+    this.safeLog('coin-quarantined', { coin, until, times });
+    this.writeGap({ t: now, reason: 'subscribe-refused', conn: 0, symbols: [coin], from, to: now });
+    this.triggerImmediateRefresh();
   }
 
   // --- Subscribe / Unsubscribe Helpers -------------------------------------
@@ -1255,6 +1301,18 @@ export class HyperliquidTradesRecorder {
     );
   }
 
+  /** Asks the next suspect once nothing else is waiting, so that a loss then names it. */
+  private sendNextSuspect(now: number): void {
+    if (!this.conn?.connected || this.pending.size > 0) return;
+    const proven = this.acksOnConnection > 0 && this.unproven !== null && this.suspects.has(this.unproven);
+    for (const coin of proven ? [this.unproven as string, ...this.suspects] : this.suspects) {
+      if (!this.symbolSet.has(coin) || this.quarantinedUntil.has(coin) || this.subscribed.has(coin)) continue;
+      this.aloneCoin = coin;
+      this.sendSubscribe(coin, now);
+      return;
+    }
+  }
+
   private sendUnsubscribe(coin: string): void {
     if (!this.conn) return;
     this.conn.send(
@@ -1274,7 +1332,6 @@ export class HyperliquidTradesRecorder {
   private maybeComplete(now: number): void {
     if (!this.isComplete()) return;
     this.flushSubscribed();
-    this.poisonCandidate = null;
 
     if (this.openGap) {
       this.writeGap({
@@ -1318,22 +1375,27 @@ export class HyperliquidTradesRecorder {
 
     if (!this.conn || !this.conn.connected || this.symbols.length === 0) return;
 
-    for (const sentAt of this.pending.values()) {
-      if (now - sentAt >= ACK_TIMEOUT_MS) {
+    if (this.pending.size > 0) {
+      // A long burst is answered one by one: the limit runs from the last answer, not from the send.
+      const since = Math.max(Math.min(...this.pending.values()), this.lastAckAt ?? 0);
+      if (now - since >= ACK_TIMEOUT_MS) {
         const firstPending = this.pending.keys().next().value as string | undefined;
         this.safeLog('subscribe-timeout', { firstPending, pendingCount: this.pending.size });
         this.pendingLostReason = 'subscribe-timeout';
         this.conn.forceReconnect('stale');
         this.pendingLostReason = null;
-        return;
       }
+      return;
     }
 
     for (const [coin, until] of [...this.quarantinedUntil.entries()]) {
       if (now < until) continue;
       this.quarantinedUntil.delete(coin);
-      if (!this.subscribed.has(coin) && !this.pending.has(coin) && this.symbolSet.has(coin)) {
-        this.sendSubscribe(coin, now);
+      if (!this.subscribed.has(coin) && this.symbolSet.has(coin)) {
+        // One at a time, so a second refusal is its own.
+        this.suspects.add(coin);
+        this.sendNextSuspect(now);
+        return;
       }
     }
   }

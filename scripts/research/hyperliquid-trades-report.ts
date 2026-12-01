@@ -377,6 +377,19 @@ function parseWholeMin(flag: string, raw: string | undefined, min: number): numb
   return value;
 }
 
+/** The coin a trades subscription acknowledgement names, or null for any other frame. */
+function ackedCoin(raw: string): string | null {
+  if (!raw.includes('"subscriptionResponse"')) return null;
+  try {
+    const frame: unknown = JSON.parse(raw);
+    if (!isPlainObject(frame) || !isPlainObject(frame.data) || frame.data.method !== 'subscribe') return null;
+    const sub = frame.data.subscription;
+    return isPlainObject(sub) && sub.type === 'trades' && typeof sub.coin === 'string' ? sub.coin : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Parses CLI flags, defaulting the window to the last 24 closed hours ending at least 120s ago. */
 export function parseArgs(argv: string[], now: number = Date.now()): ParsedArgs {
   let dir: string | undefined;
@@ -480,6 +493,8 @@ export async function buildReport(
   const lagCounts = new Map<number, number>();
   let lagTotal = 0;
   const rowTimes: number[] = [];
+  /** Coins acknowledged whose next trades frame is the backlog the venue resends on subscribe. */
+  const backlogDue = new Set<string>();
 
   for (let h = firstHour; h < to; h += HOUR_MS) {
     const iso = new Date(h).toISOString();
@@ -545,6 +560,10 @@ export async function buildReport(
           }
           lastT = t;
 
+          // Read before the window test: an acknowledgement just outside it still announces a backlog.
+          const acked = typeof parsed.raw === 'string' ? ackedCoin(parsed.raw) : null;
+          if (acked !== null) backlogDue.add(acked);
+
           if (t < from || t >= to) return;
 
           if (typeof parsed.raw !== 'string') {
@@ -580,6 +599,7 @@ export async function buildReport(
           }
 
           const firstEntry = rawParsed.data[0];
+          const isBacklog = isPlainObject(firstEntry) && typeof firstEntry.coin === 'string' && backlogDue.delete(firstEntry.coin);
           if (isPlainObject(firstEntry) && typeof firstEntry.coin === 'string' && firstEntry.coin !== '') {
             const frameLen = Buffer.byteLength(parsed.raw, 'utf8');
             coinFrameBytes.set(firstEntry.coin, (coinFrameBytes.get(firstEntry.coin) ?? 0) + frameLen);
@@ -627,7 +647,8 @@ export async function buildReport(
             targetBucket.row.trades++;
             coinTrades.set(coin, (coinTrades.get(coin) ?? 0) + 1);
 
-            if (time >= t - BACKLOG_MAX_AGE_MS) {
+            // The age limit also catches a backlog whose acknowledgement is not in the files.
+            if (!isBacklog && time >= t - BACKLOG_MAX_AGE_MS) {
               const lag = t - time;
               lagCounts.set(lag, (lagCounts.get(lag) ?? 0) + 1);
               lagTotal++;

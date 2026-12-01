@@ -1,16 +1,17 @@
 #!/bin/bash
 # shellcheck shell=bash
-# Host runner of the long-lived stream recorders (scripts/research/bybit-liquidation-recorder.ts)
-# and their coverage check (scripts/research/stream-check.ts). Runs one long-lived container
+# Host runner of the long-lived stream recorders (scripts/research/bybit-liquidation-recorder.ts,
+# hyperliquid-trades-recorder.ts) and their checks (stream-check.ts for Bybit,
+# hyperliquid-trades-report.ts for Hyperliquid). Runs one long-lived container a recorder,
 # pinned to a reserved CPU core, as the calling user.
 #
-#   stream-recorders-run.sh bybit-liquidation start|stop|status|check [check flags]
+#   stream-recorders-run.sh bybit-liquidation|hyperliquid-trades start|stop|status|check [check flags]
 #
 # Layout under RECORDERS_HOME (default $HOME/lighter-track/recorders):
 #   app/       a copy of the repository's scripts/, src/ and tsconfig.json at one commit
 #              (a symlink to app-<commit>), with the commit id in app/REVISION. Resolved via
 #              pwd -P at start/check so the container stays pinned even if app is repointed.
-#   out/       the recorders' output, one folder each (bybit-liquidation/)
+#   out/       the recorders' output, one folder each (bybit-liquidation/, hyperliquid-trades/)
 #
 # The recorder runs as `node --import tsx`: the tsx command would relay SIGTERM through a second
 # process and can kill a busy recorder before it has closed its files.
@@ -41,7 +42,7 @@
 set -u
 
 usage() {
-  echo "usage: $0 bybit-liquidation start|stop|status|check [check flags]" >&2
+  echo "usage: $0 bybit-liquidation|hyperliquid-trades start|stop|status|check [check flags]" >&2
   exit 64
 }
 
@@ -49,7 +50,8 @@ name="${1:-}"
 cmd="${2:-}"
 
 case "$name" in
-  bybit-liquidation) ;;
+  bybit-liquidation) check_script=scripts/research/stream-check.ts ;;
+  hyperliquid-trades) check_script=scripts/research/hyperliquid-trades-report.ts ;;
   *) usage ;;
 esac
 
@@ -134,6 +136,6 @@ case "$cmd" in
       -e HOME=/tmp -e TMPDIR=/tmp -e XDG_CACHE_HOME=/tmp \
       -v "$app/scripts:/app/scripts:ro" -v "$app/src:/app/src:ro" -v "$app/tsconfig.json:/app/tsconfig.json:ro" \
       -v "$out:/out:ro" \
-      "$image" node --import tsx scripts/research/stream-check.ts --dir "/out/$name" ${@+"$@"}
+      "$image" node --import tsx "$check_script" --dir "/out/$name" ${@+"$@"}
     ;;
 esac

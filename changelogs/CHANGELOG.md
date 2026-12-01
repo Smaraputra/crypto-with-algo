@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added: Hyperliquid trades recorder and its size report (not installed yet)
+- **Why:** public Hyperliquid trades carry both wallet addresses, and the HIP-3 `xyz` markets (stocks and commodities) have about 30 days of free history (owner approval 2026-11-30). Recording is not a test: nothing is judged and the ledger is unchanged.
+- **Recorder (`scripts/research/hyperliquid-trades-recorder.ts`):** one keyless WebSocket for the 30 largest main perps by open interest (chosen once and kept) and every live `xyz` market, every frame stored whole with its receipt time, gaps, subscriptions and a heartbeat on the same sink as the Bybit recorder. Wallet addresses stay in the data files and reach no log, heartbeat, gap or index file. A coin the venue does not know closes the whole socket, so after such a loss the unanswered coins are asked one by one and only a coin refused alone is left out.
+- **Report (`scripts/research/hyperliquid-trades-report.ts`):** rows, unique trades, bytes and GB a day, the share of each coin, a suggested cut against the 1 GB a day budget, receipt lag without the resent backlog, gaps and silences. `stream-recorders-run.sh` takes `hyperliquid-trades`.
+- **Live from a workstation (2026-12-01):** 155 coins acknowledged, no gap over 200 s, a restart kept the coin selection, a hard kill read as `crashed-file` and `process-start`, and an unknown coin added on purpose was found and left out, in the middle of the list (complete after 9 s) and first in it (19 s). Size over 200 quiet-hour seconds about 0.46 GB a day. The 24 hour probe has not run.
+- **Checks:** recorder, report and runner tests, 28 source mutants all killed, 3,706 tests of `scripts/` pass.
+- **Review (read-only, 2026-12-01):** no case of missing data read as covered and no address leak. It showed that the first unanswered coin is often a healthy neighbour of the refused one, that healthy coins could be left out after silent losses, and that each retry cost every coin a reconnect. Fixed as above, and those fixes are not reviewed yet.
+
 ### Added: hourly prediction-market recorder (not installed yet)
 - **Why:** market odds on Fed rate decisions, US CPI and BTC price levels are an input no study here has used, and an hour that is not recorded cannot be trusted to be rebuildable later (owner approval 2026-11-30). Recording is not a test: nothing is judged and the ledger is unchanged.
 - **Recorder (`scripts/research/prediction-recorder.ts`):** keyless and read-only. Polymarket open events under the tags `fed-rates`, `cpi` (all countries) and `bitcoin` without the `up-or-down` direction markets, and Kalshi open markets of 14 named series. A new Kalshi series is not picked up until the list changes. Every response is stored whole with its request and receipt time, one gzipped file a run.

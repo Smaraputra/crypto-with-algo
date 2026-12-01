@@ -27,7 +27,6 @@ import {
   parseMetaAndCtxs,
   PING_EVERY_MS,
   PING_MESSAGE,
-  POISON_STRIKES,
   QUARANTINE_MS,
   RECORDER_DIR,
   REFRESH_RETRY_MS,
@@ -648,6 +647,8 @@ describe('HyperliquidTradesRecorder', () => {
 
     await vi.advanceTimersByTimeAsync(500);
     const s2 = sockets.last();
+    // A closed socket here would mean the backoff has not run out and the step proves nothing.
+    expect(s2.closed).toBe(false);
     s2.open();
     await vi.advanceTimersByTimeAsync(50);
     const staleAckAt = Date.now();
@@ -658,12 +659,16 @@ describe('HyperliquidTradesRecorder', () => {
     await vi.advanceTimersByTimeAsync(ACK_TIMEOUT_MS);
     expect(s2.closed).toBe(true);
 
-    await vi.advanceTimersByTimeAsync(500);
-    const s3 = sockets.last();
-    s3.open();
+    // This loss backs off longer than the first one did.
+    const s3 = await reopen(sockets);
+    expect(s3).not.toBe(s2);
     await vi.advanceTimersByTimeAsync(50);
     const timeoutAckAt = Date.now();
-    ackAllSent(s3);
+    ackCoin(s3, 'BTC');
+    expect(sentSubCoins(s3)).toEqual(['BTC', 'xyz:TSLA']);
+    ackCoin(s3, 'xyz:TSLA');
+    expect(sentSubCoins(s3)).toEqual(['BTC', 'xyz:TSLA', 'xyz:NVDA']);
+    ackCoin(s3, 'xyz:NVDA');
 
     await recorder.stop('SIGTERM');
 
@@ -687,227 +692,266 @@ describe('HyperliquidTradesRecorder', () => {
     ]);
   });
 
-  it('7. refused coin: 2 strikes quarantine it, stale does not count, different coin resets, rows join over minutes, retried after quarantine', async () => {
-    const coins = ['GOOD1', 'BAD', 'GOOD2'];
-    let refreshCount = 0;
-    const { recorder, sockets } = makeRecorder({
-      fetchFn: async (_u, init) => {
-        const req = JSON.parse(init.body) as { dex?: string };
-        if (req.dex === 'xyz') {
-          refreshCount++;
-          return { status: 200, text: async () => metaCtxBody(['xyz:TSLA']) };
-        }
-        return { status: 200, text: async () => metaCtxBody(coins) };
-      },
-      top: 3,
-      refreshEveryMs: 3_600_000,
-    });
+  const threeCoins = () => okFetch(['GOOD1', 'NEAR1', 'BAD', 'GOOD2'], { xyz: ['xyz:TSLA'] });
 
+  /** Opens the socket that follows a loss, after the backoff. */
+  async function reopen(sockets: FakeTapeSockets): Promise<ReturnType<FakeTapeSockets['last']>> {
+    const before = sockets.sockets.length;
+    for (let i = 0; i < 400 && sockets.sockets.length === before; i++) await vi.advanceTimersByTimeAsync(250);
+    expect(sockets.sockets.length).toBe(before + 1);
+    sockets.last().open();
+    return sockets.last();
+  }
+
+  it('7. names a refused coin only when it was asked alone, not the neighbour whose answer was lost', async () => {
+    const { recorder, sockets } = makeRecorder({ fetchFn: threeCoins(), top: 4 });
     await recorder.start();
     const s1 = sockets.last();
     s1.open();
+    // The venue refuses BAD, and the answer for NEAR1, sent just before it, is lost with the socket.
     await vi.advanceTimersByTimeAsync(10);
-    ackCoin(s1, 'GOOD1'); // GOOD1 confirmed; BAD is first pending
+    ackCoin(s1, 'GOOD1');
     const coverageEnd = Date.now();
-
-    // Strike 1 on GOOD1? No, BAD is first pending -> disconnect
-    await vi.advanceTimersByTimeAsync(10);
     s1.serverClose(1006);
+    expect(recorder.snapshot().quarantined).toEqual([]);
 
-    // Backoff 500ms -> s2 times out connecting (15_000ms -> connect-failed): must NOT count and must NOT reset BAD's strike!
-    await vi.advanceTimersByTimeAsync(500);
-    await vi.advanceTimersByTimeAsync(15_000);
-    expect(sockets.sockets).toHaveLength(2);
-    expect(sockets.last().closed).toBe(true);
+    const s2 = await reopen(sockets);
+    expect(sentSubCoins(s2)).toEqual(['GOOD1']);
+    ackCoin(s2, 'GOOD1');
+    expect(sentSubCoins(s2)).toEqual(['GOOD1', 'NEAR1']);
+    ackCoin(s2, 'NEAR1');
+    expect(sentSubCoins(s2)).toEqual(['GOOD1', 'NEAR1', 'BAD']);
+    const refusedAt = Date.now();
+    s2.serverClose(1006);
+    expect(recorder.snapshot().quarantined).toEqual(['BAD']);
 
-    // Backoff 1000ms -> s3 opens: BAD is still first pending (after GOOD1 acks) -> disconnect = strike 2 -> quarantine BAD!
-    await vi.advanceTimersByTimeAsync(1_000);
-    const s3 = sockets.last();
-    s3.open();
-    await vi.advanceTimersByTimeAsync(10);
-    ackCoin(s3, 'GOOD1');
-    const quarantineAt = Date.now() + 10;
-    await vi.advanceTimersByTimeAsync(10);
-    const refreshesBefore = refreshCount;
-    s3.serverClose(1006);
-    // Immediate refresh ran
-    await untilFs(() => refreshCount > refreshesBefore);
-
-    // s4 opens after 2000ms backoff (attempt=2): skips BAD, subscribes GOOD1, GOOD2, xyz:TSLA -> completes!
-    await vi.advanceTimersByTimeAsync(2_000);
-    expect(sockets.sockets).toHaveLength(4);
-    const s4 = sockets.last();
-    s4.open();
-    expect(sentSubCoins(s4)).toEqual(['GOOD1', 'GOOD2', 'xyz:TSLA']);
+    // The culprit is known, so everything else goes out together again.
+    const s3 = await reopen(sockets);
+    expect(sentSubCoins(s3)).toEqual(['GOOD1', 'NEAR1', 'GOOD2', 'xyz:TSLA']);
     await vi.advanceTimersByTimeAsync(20);
     const completeAt = Date.now();
-    ackAllSent(s4);
-
-    expect(recorder.snapshot()).toMatchObject({
-      connected: true,
-      live: true,
-      subscribed: 3,
-      quarantined: ['BAD'],
-    });
-
-    // Advance over heartbeat minutes keeping socket alive, until QUARANTINE_MS elapses and BAD is asked again
-    let askedAgain = false;
-    let retrySentCount = 0;
-    for (let elapsed = 0; elapsed < QUARANTINE_MS + 20_000 && !askedAgain; elapsed += 5_000) {
-      await vi.advanceTimersByTimeAsync(5_000);
-      if ((elapsed + 5_000) % 20_000 === 0) s4.message('{"channel":"pong"}');
-      const subs = sentSubCoins(s4);
-      if (subs.includes('BAD')) {
-        askedAgain = true;
-        retrySentCount = subs.filter((c) => c === 'BAD').length;
-      }
-    }
-    expect(askedAgain).toBe(true);
-    expect(retrySentCount).toBe(1);
-
-    // Confirm BAD at last -> final subscribe-refused row joins up and subscribed line comes before it
-    await vi.advanceTimersByTimeAsync(50);
-    const recoveredAt = Date.now();
-    ackCoin(s4, 'BAD');
-    expect(recorder.snapshot()).toMatchObject({
-      live: true,
-      subscribed: 4,
-      quarantined: [],
-    });
-
+    ackAllSent(s3);
+    expect(recorder.snapshot()).toMatchObject({ live: true, subscribed: 4, quarantined: ['BAD'] });
     await recorder.stop('SIGTERM');
 
     const gaps = readGaps();
-    const disconnectGap = gaps.find((g) => g.reason === 'disconnect');
-    expect(disconnectGap).toEqual({
+    expect(gaps.find((g) => g.reason === 'disconnect')).toEqual({
       t: completeAt,
       reason: 'disconnect',
       conn: 0,
-      symbols: ['GOOD1', 'BAD', 'GOOD2', 'xyz:TSLA'],
+      symbols: ['GOOD1', 'NEAR1', 'BAD', 'GOOD2', 'xyz:TSLA'],
       from: coverageEnd,
       to: completeAt,
     });
-
-    const refused = gaps.filter((g) => g.reason === 'subscribe-refused');
-    expect(refused.length).toBeGreaterThanOrEqual(10);
-    expect(refused[0]).toEqual({
-      t: quarantineAt,
+    expect(gaps.find((g) => g.reason === 'subscribe-refused')).toEqual({
+      t: refusedAt,
       reason: 'subscribe-refused',
       conn: 0,
       symbols: ['BAD'],
       from: coverageEnd,
-      to: quarantineAt,
+      to: refusedAt,
     });
-    expect(refused[refused.length - 1].to).toBe(recoveredAt);
-    for (let i = 1; i < refused.length; i++) {
-      expect(refused[i].from).toBe(refused[i - 1].to);
-      expect(refused[i].symbols).toEqual(['BAD']);
+  });
+
+  it('7b. never names a coin for losses of a socket that answered nothing', async () => {
+    const { recorder, sockets } = makeRecorder({ fetchFn: threeCoins(), top: 4 });
+    await recorder.start();
+    const all = ['GOOD1', 'NEAR1', 'BAD', 'GOOD2', 'xyz:TSLA'];
+    sockets.last().open();
+    sockets.last().serverClose(1006);
+    // One silent loss changes nothing.
+    const s2 = await reopen(sockets);
+    expect(sentSubCoins(s2)).toEqual(all);
+    s2.serverClose(1006);
+    // After the second the coins are asked one by one, and a silent loss moves the first to the back.
+    for (const expected of ['GOOD1', 'NEAR1', 'BAD']) {
+      const sock = await reopen(sockets);
+      expect(sentSubCoins(sock)).toEqual([expected]);
+      sock.serverClose(1006);
+      expect(recorder.snapshot().quarantined).toEqual([]);
     }
+    await recorder.stop('SIGTERM');
+    expect(readGaps().filter((g) => g.reason === 'subscribe-refused')).toEqual([]);
+  });
 
-    const uni = readUniverse();
-    const badSubIdx = uni.findIndex((u) => u.event === 'subscribed' && u.symbols.includes('BAD'));
-    expect(badSubIdx).toBeGreaterThan(-1);
-    expect(uni[badSubIdx].t).toBe(recoveredAt);
+  it('7c. finds a refused coin that comes first in the list', async () => {
+    const { recorder, sockets } = makeRecorder({ fetchFn: okFetch(['BAD', 'GOOD'], { xyz: ['xyz:TSLA'] }), top: 2 });
+    await recorder.start();
+    sockets.last().open();
+    sockets.last().serverClose(1006);
+    (await reopen(sockets)).serverClose(1006);
+    const s3 = await reopen(sockets);
+    expect(sentSubCoins(s3)).toEqual(['BAD']);
+    s3.serverClose(1006);
+    const s4 = await reopen(sockets);
+    expect(sentSubCoins(s4)).toEqual(['GOOD']);
+    // One answer shows the socket works, so the coin lost before is asked next, not after all the rest.
+    ackCoin(s4, 'GOOD');
+    expect(sentSubCoins(s4)).toEqual(['GOOD', 'BAD']);
+    s4.serverClose(1006);
+    expect(recorder.snapshot().quarantined).toEqual(['BAD']);
+    const s5 = await reopen(sockets);
+    expect(sentSubCoins(s5)).toEqual(['GOOD', 'xyz:TSLA']);
+    await recorder.stop('SIGTERM');
+  });
 
-    // Part B: different first pending coin resets strike count, and immediate refresh dropping coin removes it at once
-    const dirB = fs.mkdtempSync(path.join(os.tmpdir(), 'hl-reset-'));
-    try {
-      let stageB = 0;
-      const rB = makeRecorder({
-        baseDir: dirB,
-        fetchFn: async (_u, init) => {
-          const req = JSON.parse(init.body) as { dex?: string };
-          if (req.dex === 'xyz') return { status: 200, text: async () => metaCtxBody(['xyz:TSLA']) };
-          stageB++;
-          // Drop C2 once quarantined so immediate refresh removes it
-          return { status: 200, text: async () => metaCtxBody(stageB <= 1 ? ['C1', 'C2'] : ['C1']) };
-        },
-        top: 2,
-      });
-      await rB.recorder.start();
-      // Conn 1: C1 is first pending -> disconnect (strike 1 on C1)
-      const b1 = rB.sockets.last();
-      b1.open();
-      b1.serverClose(1006);
+  it('7d. asks a refused coin alone again, convicts it on that one answer and doubles the wait', async () => {
+    const { recorder, sockets } = makeRecorder({ fetchFn: okFetch(['GOOD', 'BAD'], { xyz: ['xyz:TSLA'] }), top: 2 });
+    await recorder.start();
+    const s1 = sockets.last();
+    s1.open();
+    ackCoin(s1, 'GOOD');
+    s1.serverClose(1006);
+    const s2 = await reopen(sockets);
+    ackCoin(s2, 'GOOD');
+    s2.serverClose(1006);
+    const s3 = await reopen(sockets);
+    ackAllSent(s3);
+    expect(recorder.snapshot()).toMatchObject({ live: true, quarantined: ['BAD'] });
 
-      // Conn 2 (500ms backoff): C1 confirms, C2 is first pending -> disconnect (resets to strike 1 on C2, NOT quarantined!)
-      await vi.advanceTimersByTimeAsync(500);
-      expect(rB.sockets.sockets).toHaveLength(2);
-      const b2 = rB.sockets.last();
-      b2.open();
-      ackCoin(b2, 'C1');
-      b2.serverClose(1006);
-      expect(rB.recorder.snapshot().quarantined).toEqual([]);
+    const waitForRetry = async (sock: ReturnType<FakeTapeSockets['last']>, limit: number) => {
+      const asked = sentSubCoins(sock).filter((c) => c === 'BAD').length;
+      const since = Date.now();
+      while (Date.now() - since < limit) {
+        await vi.advanceTimersByTimeAsync(5_000);
+        sock.message('{"channel":"pong"}');
+        if (sentSubCoins(sock).filter((c) => c === 'BAD').length > asked) return Date.now() - since;
+      }
+      return null;
+    };
+    const first = await waitForRetry(s3, QUARANTINE_MS + 20_000);
+    expect(first).toBeGreaterThan(QUARANTINE_MS - 20_000);
+    s3.serverClose(1006);
+    expect(recorder.snapshot().quarantined).toEqual(['BAD']);
 
-      // Conn 3 (1000ms backoff): C1 confirms, C2 is first pending -> disconnect (strike 2 on C2 -> quarantined, immediate refresh drops C2!)
-      await vi.advanceTimersByTimeAsync(1_000);
-      expect(rB.sockets.sockets).toHaveLength(3);
-      const b3 = rB.sockets.last();
-      b3.open();
-      ackCoin(b3, 'C1');
-      b3.serverClose(1006);
+    const s4 = await reopen(sockets);
+    expect(sentSubCoins(s4)).toEqual(['GOOD', 'xyz:TSLA']);
+    ackAllSent(s4);
+    expect(await waitForRetry(s4, QUARANTINE_MS + 20_000)).toBeNull();
+    expect(await waitForRetry(s4, QUARANTINE_MS)).not.toBeNull();
 
-      await untilFs(() => rB.recorder.snapshot().symbols.join(',') === 'C1,xyz:TSLA', dirB);
-      expect(rB.recorder.snapshot().quarantined).toEqual([]);
-      await rB.recorder.stop('SIGTERM');
-      expect(readGaps(dirB).filter((g) => g.reason === 'subscribe-refused')).toHaveLength(2);
-    } finally {
-      fs.rmSync(dirB, { recursive: true, force: true });
+    // Accepted at last: the record closes and the wait starts over.
+    ackCoin(s4, 'BAD');
+    expect(recorder.snapshot()).toMatchObject({ live: true, subscribed: 3, quarantined: [] });
+    await recorder.stop('SIGTERM');
+
+    const refused = readGaps().filter((g) => g.reason === 'subscribe-refused');
+    expect(refused.length).toBeGreaterThanOrEqual(20);
+    for (let i = 1; i < refused.length; i++) expect(refused[i].from).toBe(refused[i - 1].to);
+    const subscribed = readUniverse().filter((u) => u.event === 'subscribed' && u.symbols.includes('BAD'));
+    expect(subscribed.map((u) => u.t)).toEqual([refused[refused.length - 1].to]);
+  });
+
+  it('7g. asks a coin whose wait ran out on its own after a reconnect, and starts the count again once it is accepted', async () => {
+    const { recorder, sockets } = makeRecorder({ fetchFn: okFetch(['GOOD', 'BAD'], { xyz: ['xyz:TSLA'] }), top: 2 });
+    await recorder.start();
+    /** Keeps the socket alive until `ms` have passed. */
+    const live = async (sock: ReturnType<FakeTapeSockets['last']>, ms: number) => {
+      for (let left = ms; left > 0; left -= 5_000) {
+        await vi.advanceTimersByTimeAsync(Math.min(5_000, left));
+        sock.message('{"channel":"pong"}');
+      }
+    };
+    /** From a fresh list, loses sockets until BAD is refused while asked alone. */
+    const refuse = async (sock: ReturnType<FakeTapeSockets['last']>) => {
+      sock.serverClose(1006);
+      const next = await reopen(sockets);
+      ackCoin(next, 'GOOD');
+      next.serverClose(1006);
+      expect(recorder.snapshot().quarantined).toEqual(['BAD']);
+    };
+
+    const s1 = sockets.last();
+    s1.open();
+    ackCoin(s1, 'GOOD');
+    await refuse(s1);
+    const refusedAt = Date.now();
+
+    // The wait runs out while the socket is down: the next one asks it after the others, alone.
+    const s3 = await reopen(sockets);
+    ackAllSent(s3);
+    await live(s3, QUARANTINE_MS - (Date.now() - refusedAt) - 200);
+    s3.serverClose(1006);
+    const s4 = await reopen(sockets);
+    expect(sentSubCoins(s4)).toEqual(['GOOD', 'xyz:TSLA']);
+    ackAllSent(s4);
+    expect(sentSubCoins(s4)).toEqual(['GOOD', 'xyz:TSLA', 'BAD']);
+    ackCoin(s4, 'BAD');
+
+    // Accepted, then refused again later: the wait is the first one, not a doubled one.
+    s4.serverClose(1006);
+    const s5 = await reopen(sockets);
+    expect(sentSubCoins(s5)).toEqual(['GOOD', 'BAD', 'xyz:TSLA']);
+    ackCoin(s5, 'GOOD');
+    await refuse(s5);
+    const s7 = await reopen(sockets);
+    ackAllSent(s7);
+    expect(sentSubCoins(s7)).not.toContain('BAD');
+    await live(s7, QUARANTINE_MS);
+    expect(sentSubCoins(s7)).toContain('BAD');
+    await recorder.stop('SIGTERM');
+  });
+
+  it('7h. vouches for nothing past a loss that came before the first completion', async () => {
+    const { recorder, sockets } = makeRecorder({ fetchFn: okFetch(['BTC', 'ETH'], { xyz: ['xyz:TSLA'] }), top: 2 });
+    await recorder.start();
+    const s1 = sockets.last();
+    s1.open();
+    ackCoin(s1, 'BTC');
+    await vi.advanceTimersByTimeAsync(1_000);
+    s1.message('{"channel":"pong"}');
+    const lastFrame = Date.now();
+    s1.serverClose(1006);
+    const s2 = await reopen(sockets);
+    await vi.advanceTimersByTimeAsync(2_000);
+    s2.message('{"channel":"pong"}');
+    expect(recorder.snapshot().coveredUntil).toBe(lastFrame);
+    await recorder.stop('SIGTERM');
+    expect(readHeartbeat()?.coveredUntil).toBe(lastFrame);
+  });
+
+  it('7e. counts the ack limit from the last answer, and a coin left unanswered alone is the one named', async () => {
+    const { recorder, sockets } = makeRecorder({ fetchFn: okFetch(['A', 'B', 'C'], { xyz: ['xyz:TSLA'] }), top: 3 });
+    await recorder.start();
+    const s1 = sockets.last();
+    s1.open();
+    for (const coin of ['A', 'B', 'C']) {
+      await vi.advanceTimersByTimeAsync(ACK_TIMEOUT_MS - 2_000);
+      ackCoin(s1, coin);
     }
+    expect(s1.closed).toBe(false);
+    await vi.advanceTimersByTimeAsync(ACK_TIMEOUT_MS);
+    expect(s1.closed).toBe(true);
+    const s2 = await reopen(sockets);
+    expect(sentSubCoins(s2)).toEqual(['A', 'B', 'C']);
+    ackAllSent(s2);
+    expect(sentSubCoins(s2)).toEqual(['A', 'B', 'C', 'xyz:TSLA']);
+    await vi.advanceTimersByTimeAsync(ACK_TIMEOUT_MS);
+    expect(recorder.snapshot().quarantined).toEqual(['xyz:TSLA']);
+    await recorder.stop('SIGTERM');
+  });
 
-    // Part C: a stale loss while a coin is pending neither counts as a strike nor resets
-    const dirC = fs.mkdtempSync(path.join(os.tmpdir(), 'hl-stale-poison-'));
-    try {
-      let stageC = 0;
-      const rC = makeRecorder({
-        baseDir: dirC,
-        fetchFn: async (_u, init) => {
-          const req = JSON.parse(init.body) as { dex?: string };
-          if (req.dex === undefined) return { status: 200, text: async () => metaCtxBody(['BTC']) };
-          stageC++;
-          return {
-            status: 200,
-            text: async () => metaCtxBody(stageC === 1 ? ['xyz:GOOD'] : ['xyz:BAD', 'xyz:GOOD']),
-          };
-        },
-        top: 1,
-        refreshEveryMs: 48_000,
-      });
-      await rC.recorder.start();
-      const c1 = rC.sockets.last();
-      c1.open();
-      ackAllSent(c1);
-
-      // Silence until refresh at 48_000 adds xyz:BAD (pending for 7s when stale fires at 55_000)
-      await vi.advanceTimersByTimeAsync(55_000);
-      expect(c1.closed).toBe(true);
-      expect(rC.recorder.snapshot().quarantined).toEqual([]);
-
-      // Next connect (500ms backoff): BTC & xyz:GOOD ack, xyz:BAD disconnects -> only strike 1 (stale did not count!)
-      await vi.advanceTimersByTimeAsync(500);
-      expect(rC.sockets.sockets).toHaveLength(2);
-      const c2 = rC.sockets.last();
-      c2.open();
-      ackCoin(c2, 'BTC');
-      ackCoin(c2, 'xyz:GOOD');
-      c2.serverClose(1006);
-      expect(rC.recorder.snapshot().quarantined).toEqual([]);
-
-      // Next connect (1000ms backoff): BTC & xyz:GOOD ack, xyz:BAD disconnects -> strike 2 -> quarantined!
-      await vi.advanceTimersByTimeAsync(1_000);
-      expect(rC.sockets.sockets).toHaveLength(3);
-      const c3 = rC.sockets.last();
-      c3.open();
-      ackCoin(c3, 'BTC');
-      ackCoin(c3, 'xyz:GOOD');
-      c3.serverClose(1006);
-      expect(rC.recorder.snapshot().quarantined).toEqual(['xyz:BAD']);
-      await rC.recorder.stop('SIGTERM');
-    } finally {
-      fs.rmSync(dirC, { recursive: true, force: true });
-    }
-
-    expect(POISON_STRIKES).toBe(2);
+  it('7f. does not search for a refused coin after a stale loss, and a refresh can remove a suspect', async () => {
+    let dexCalls = 0;
+    const { recorder, sockets } = makeRecorder({
+      fetchFn: async (_u, init) => {
+        const req = JSON.parse(init.body) as { dex?: string };
+        if (req.dex === undefined) return { status: 200, text: async () => metaCtxBody(['BTC']) };
+        dexCalls++;
+        return { status: 200, text: async () => metaCtxBody(dexCalls === 1 ? ['xyz:GOOD'] : ['xyz:BAD', 'xyz:GOOD']) };
+      },
+      top: 1,
+      refreshEveryMs: 48_000,
+    });
+    await recorder.start();
+    const s1 = sockets.last();
+    s1.open();
+    ackAllSent(s1);
+    await vi.advanceTimersByTimeAsync(55_000);
+    expect(s1.closed).toBe(true);
+    const s2 = await reopen(sockets);
+    expect(sentSubCoins(s2)).toEqual(['BTC', 'xyz:BAD', 'xyz:GOOD']);
+    await recorder.stop('SIGTERM');
   });
 
   it('8. refresh: new dex coin subscribed live, two-refresh removal, failed/shrunken refresh keeps list, shrunk start retries early', async () => {
@@ -1111,6 +1155,8 @@ describe('HyperliquidTradesRecorder', () => {
 
     await vi.advanceTimersByTimeAsync(500);
     const s2 = sockets.last();
+    // A closed socket here would mean the backoff has not run out and the step proves nothing.
+    expect(s2.closed).toBe(false);
     s2.open();
     ackAllSent(s2);
     await untilFs(() => recorder.snapshot().coveredUntil === lastFrame);
@@ -1504,52 +1550,7 @@ describe('HyperliquidTradesRecorder', () => {
     expect(readHeartbeat()).toMatchObject({ stopped: true, coveredUntil: T0 });
   });
 
-  it('16. re-quarantines a retried coin seamlessly, holds coverage on lost universe line, and opens gap on partial confirm loss', async () => {
-    // Part A: re-quarantine after QUARANTINE_MS joins subscribe-refused rows seamlessly
-    const { recorder, sockets } = makeRecorder({ fetchFn: okFetch(['GOOD', 'BAD'], { xyz: ['xyz:TSLA'] }), top: 2 });
-    await recorder.start();
-    const s1 = sockets.last();
-    s1.open();
-    ackCoin(s1, 'GOOD');
-    s1.serverClose(1006);
-
-    await vi.advanceTimersByTimeAsync(500);
-    const s2 = sockets.last();
-    s2.open();
-    ackCoin(s2, 'GOOD');
-    s2.serverClose(1006);
-
-    await vi.advanceTimersByTimeAsync(1_000);
-    const s3 = sockets.last();
-    s3.open();
-    ackAllSent(s3);
-    expect(recorder.snapshot()).toMatchObject({ live: true, quarantined: ['BAD'] });
-
-    // Wait out QUARANTINE_MS until BAD is subscribed again on live s3
-    let retried = false;
-    for (let elapsed = 0; elapsed < QUARANTINE_MS + 20_000 && !retried; elapsed += 5_000) {
-      await vi.advanceTimersByTimeAsync(5_000);
-      if ((elapsed + 5_000) % 20_000 === 0) s3.message('{"channel":"pong"}');
-      if (sentSubCoins(s3).includes('BAD')) retried = true;
-    }
-    expect(retried).toBe(true);
-    // Strike 1 on retried BAD, then strike 2 -> quarantined again!
-    s3.serverClose(1006);
-    await vi.advanceTimersByTimeAsync(500);
-    const s4 = sockets.last();
-    s4.open();
-    ackCoin(s4, 'GOOD');
-    ackCoin(s4, 'xyz:TSLA');
-    s4.serverClose(1006);
-    expect(recorder.snapshot().quarantined).toEqual(['BAD']);
-    await recorder.stop('SIGTERM');
-
-    const refused = readGaps().filter((g) => g.reason === 'subscribe-refused');
-    expect(refused.length).toBeGreaterThanOrEqual(12);
-    for (let i = 1; i < refused.length; i++) {
-      expect(refused[i].from).toBe(refused[i - 1].to);
-    }
-
+  it('16. holds coverage on a lost universe line, and opens a gap on a partial confirm loss', async () => {
     // Part B: universe.jsonl failure holds coveredUntil even across subsequent minutes
     const dirB = fs.mkdtempSync(path.join(os.tmpdir(), 'hl-unilost-'));
     try {
@@ -1593,6 +1594,8 @@ describe('HyperliquidTradesRecorder', () => {
 
       await vi.advanceTimersByTimeAsync(500);
       const c2 = rC.sockets.last();
+      // A closed socket here would mean the backoff has not run out and the step proves nothing.
+      expect(c2.closed).toBe(false);
       c2.open();
       ackCoin(c2, 'BTC'); // partial confirm!
       await vi.advanceTimersByTimeAsync(400);
@@ -1603,6 +1606,8 @@ describe('HyperliquidTradesRecorder', () => {
 
       await vi.advanceTimersByTimeAsync(1_000);
       const c3 = rC.sockets.last();
+      // A closed socket here would mean the backoff has not run out and the step proves nothing.
+      expect(c3.closed).toBe(false);
       c3.open();
       await vi.advanceTimersByTimeAsync(50);
       const completeAt = Date.now();

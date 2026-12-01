@@ -283,6 +283,36 @@ describe('stream-recorders-run.sh', { timeout: 30_000 }, () => {
     ]);
   });
 
+  it('runs the Hyperliquid recorder and its report under their own names', () => {
+    const h = setupHarness();
+    fs.writeFileSync(path.join(h.appReal, 'scripts/research/hyperliquid-trades-recorder.ts'), '');
+    const started = runScript(h, ['hyperliquid-trades', 'start']);
+    expect(started.status).toBe(0);
+    expect(started.calls[0]).toEqual(['container', 'inspect', 'stream-recorder-hyperliquid-trades']);
+    expect(started.calls[1]).toContain('stream-recorder-hyperliquid-trades');
+    expect(started.calls[1].slice(-8)).toEqual([
+      'node',
+      '--import',
+      'tsx',
+      'scripts/research/hyperliquid-trades-recorder.ts',
+      '--out',
+      '/out',
+      '--min-free-gb',
+      '0',
+    ]);
+
+    const checked = runScript(h, ['hyperliquid-trades', 'check']);
+    expect(checked.status).toBe(0);
+    expect(checked.calls.at(-1)?.slice(-6)).toEqual([
+      'node',
+      '--import',
+      'tsx',
+      'scripts/research/hyperliquid-trades-report.ts',
+      '--dir',
+      '/out/hyperliquid-trades',
+    ]);
+  });
+
   it('check --json passes --json last and uses --cpuset-cpus 0-6 and --network none', () => {
     const h = setupHarness();
     const res = runScript(h, ['bybit-liquidation', 'check', '--json']);
