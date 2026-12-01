@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added: evidence map of the trial ledger
+- **Why:** a later screen of new inputs must know which combinations of input, horizon and target the 4,535 recorded trials have already read. No return was read to build it and the ledger is unchanged.
+- **Map (`scripts/research/evidence-map.json`):** every trial of each of the 24 ledger entries in one cell, each cell with its evidence and a confidence: 2,417 counted from code or lock, 71 stated by a record, 1,562 a reading of the split or label, 485 that the record does not allow to be split. A cell with trials is already read. A zero cell is not proof that nothing was read.
+- **Checks (`evidence-map.test.ts`):** one entry per ledger entry with the same count, the total equal to `ledgerTotal()`, a fixed vocabulary, cited source lines that exist, and the Lighter grid's 2,064 trials re-derived from the constants of its lock. The map was drafted by a model from the records, and the smaller entries were read through once by the session that committed it. The 1,562 judgement trials are not independently checked.
+
 ### Added: three keyless forward data recorders (Deribit options, news and announcements, OKX positioning and liquidations)
 - **Why:** the owner asked for new data to feed research (2026-11-29). A check of what is already held found the order book and trades (tape), Binance liquidations (`crypto-recorder`), five-venue funding, open interest and depth (venue recorder) and bar volume all recorded. Not held, and not rebuildable later: option implied volatility, a wide first-seen record of news and exchange notices (the app's headline recorder had 377 rows after 14 days from four feeds), and OKX's short-lived 5 minute positioning statistics and liquidation list. Recording is not a test: nothing here is judged, the ledger is unchanged, and no score or rule reads this data.
 - **Deribit (`scripts/research/deribit-recorder.ts`, hourly):** the option and future book summaries of BTC, ETH and the USDC-settled markets (options on BTC, ETH, SOL, XRP, AVAX, HYPE and TRX, about 4,500 instruments with `mark_iv`) and the last two hours of the one-minute volatility index for BTC and ETH. Eight calls, about 2.5 seconds and 0.24 MB a run.
