@@ -33,6 +33,7 @@ SUMS_TMP=""
 cleanup() {
   local rc=$?
   if [[ "$LOCK_HELD" -eq 1 ]]; then
+    rm -f "$LOCK_DIR/pid" 2>/dev/null || true
     rmdir "$LOCK_DIR" 2>/dev/null || true
   fi
   if [[ -n "$SUMS_TMP" && -f "$SUMS_TMP" ]]; then
@@ -60,12 +61,30 @@ if [[ ! -f "$DAYS_FILE" || ! -r "$DAYS_FILE" ]]; then
   exit 2
 fi
 
+# Calendar helpers in plain bash, so that macOS and Ubuntu agree (no date -d, no date -v).
+days_in_month() {
+  local y=$((10#$1)) m=$((10#$2))
+  case "$m" in
+    1|3|5|7|8|10|12) echo 31 ;;
+    4|6|9|11) echo 30 ;;
+    *) if (( (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 )); then echo 29; else echo 28; fi ;;
+  esac
+}
+next_day() {
+  local y=${1:0:4} m=${1:5:2} d=${1:8:2}
+  y=$((10#$y)); m=$((10#$m)); d=$((10#$d + 1))
+  if (( d > $(days_in_month "$y" "$m") )); then d=1; m=$((m + 1)); fi
+  if (( m > 12 )); then m=1; y=$((y + 1)); fi
+  printf '%04d-%02d-%02d' "$y" "$m" "$d"
+}
+
 DATES=()
 BYTES=()
+prev_date=""
 seen_dates="|"
 listed_files="|"
 tab=$'\t'
-line_re="^([0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01]))${tab}([0-9]+)${tab}([0-9]+)$"
+line_re="^([0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01]))${tab}(0|[1-9][0-9]*)${tab}(0|[1-9][0-9]*)$"
 lineno=0
 
 while IFS= read -r line || [[ -n "$line" ]]; do
@@ -83,12 +102,21 @@ while IFS= read -r line || [[ -n "$line" ]]; do
     echo "days file line ${lineno}: date ${d} out of range ${FIRST_DATE}..${LAST_DATE}" >&2
     exit 2
   fi
+  if (( 10#${d:8:2} > $(days_in_month "${d:0:4}" "${d:5:2}") )); then
+    echo "days file line ${lineno}: ${d} is not a calendar date" >&2
+    exit 2
+  fi
   case "$seen_dates" in
     *"|${d}|"*)
       echo "days file line ${lineno}: duplicate date ${d}" >&2
       exit 2
       ;;
   esac
+  if [[ -n "$prev_date" && "$d" != "$(next_day "$prev_date")" ]]; then
+    echo "days file line ${lineno}: ${d} does not follow ${prev_date} (a day is missing or the order is wrong)" >&2
+    exit 2
+  fi
+  prev_date="$d"
   seen_dates="${seen_dates}${d}|"
   listed_files="${listed_files}date=${d}.trades.parquet|"
   DATES[${#DATES[@]}]="$d"
@@ -157,10 +185,20 @@ set_sum() {
 run_pull() {
   mkdir -p "$DEST"
   if ! mkdir "$LOCK_DIR" 2>/dev/null; then
-    echo "another run holds lock: $LOCK_DIR" >&2
-    exit 3
+    local owner=""
+    [[ -f "$LOCK_DIR/pid" ]] && owner=$(tr -cd '0-9' < "$LOCK_DIR/pid")
+    if [[ -n "$owner" ]] && ! kill -0 "$owner" 2>/dev/null; then
+      echo "taking over the lock of process ${owner}, which is not running: $LOCK_DIR" >&2
+      rm -f "$LOCK_DIR/pid"
+      rmdir "$LOCK_DIR" 2>/dev/null || { echo "cannot remove the stale lock: $LOCK_DIR" >&2; exit 3; }
+      mkdir "$LOCK_DIR" 2>/dev/null || { echo "another run holds lock: $LOCK_DIR" >&2; exit 3; }
+    else
+      echo "another run holds lock: $LOCK_DIR (owner ${owner:-unknown})" >&2
+      exit 3
+    fi
   fi
   LOCK_HELD=1
+  echo "$$" > "$LOCK_DIR/pid"
   SUMS_TMP="${DEST}/.SHA256SUMS.tmp.$$"
 
   local floor_kb=$((MIN_FREE_GB * 1048576))
@@ -179,6 +217,7 @@ run_pull() {
     local fpath="${DEST}/${fname}"
     local part="${fpath}.part"
     local bad="${fpath}.bad"
+    local etag_file="${part}.etag"
     local url="${BASE_URL}/date=${d}/trades.parquet"
 
     if [[ -f "$fpath" ]]; then
@@ -221,12 +260,33 @@ run_pull() {
     fi
 
     if [[ ! -f "$part" || "$part_bytes" -lt "$expected_bytes" ]]; then
-      local curl_rc=0
-      if [[ -n "$LIMIT_RATE" ]]; then
-        curl --fail --silent --show-error --location --connect-timeout 30 --retry 5 --retry-delay 10 --speed-limit 1024 --speed-time 120 -C - --limit-rate "$LIMIT_RATE" -o "$part" "$url" || curl_rc=$?
-      else
-        curl --fail --silent --show-error --location --connect-timeout 30 --retry 5 --retry-delay 10 --speed-limit 1024 --speed-time 120 -C - -o "$part" "$url" || curl_rc=$?
+      local attempt=0 curl_rc=0
+      # A partial file is continued only when the object's ETag was saved with it and the server still has that
+      # object (If-Match). Otherwise two versions of a day could be spliced into one file of the right size.
+      if [[ -f "$part" && ! -s "$etag_file" ]]; then
+        rm -f "$part" "$etag_file"
+        part_bytes=0
       fi
+      while :; do
+        attempt=$((attempt + 1))
+        curl_rc=0
+        local args=(--fail --silent --show-error --location --connect-timeout 30 --retry 5 --retry-delay 10
+          --speed-limit 1024 --speed-time 120 --max-filesize "$expected_bytes" --etag-save "$etag_file" -o "$part")
+        if [[ -f "$part" ]]; then
+          local saved_etag
+          saved_etag=$(cat "$etag_file")
+          args=(-C - -H "If-Match: ${saved_etag}" "${args[@]}")
+        fi
+        [[ -n "$LIMIT_RATE" ]] && args=(--limit-rate "$LIMIT_RATE" "${args[@]}")
+        curl "${args[@]}" "$url" || curl_rc=$?
+        if [[ "$curl_rc" -ne 0 && "$attempt" -eq 1 && "$part_bytes" -gt 0 ]]; then
+          # The resume was refused (object changed, ranges unsupported): start this day again from zero, once.
+          rm -f "$part" "$etag_file"
+          part_bytes=0
+          continue
+        fi
+        break
+      done
 
       if [[ "$curl_rc" -ne 0 ]]; then
         echo "curl failed ${d} exit=${curl_rc}"
@@ -246,6 +306,7 @@ run_pull() {
 
     if [[ "$got_bytes" -eq "$expected_bytes" ]]; then
       mv "$part" "$fpath"
+      rm -f "$etag_file" "$bad"
       local h
       h=$(compute_sha256 "$fpath")
       set_sum "$fname" "$h"
@@ -263,16 +324,24 @@ run_pull() {
   local end_free_kb
   end_free_kb=$(get_free_kb "$DEST")
   local end_free_gb=$((end_free_kb / 1048576))
-  echo "days=${total_days} present=${present} downloaded=${downloaded} failed=${failed} free_gb=${end_free_gb}"
+  echo "days=${total_days} present=${present} downloaded=${downloaded} failed=${failed} free_gb=${end_free_gb} span=${DATES[0]}..${DATES[$((total_days - 1))]}"
 
   if [[ "$failed" -eq 0 && $((present + downloaded)) -eq "$total_days" ]]; then
-    exit 0
+    # Complete by the counts: confirm with a full check of what is on disk (sizes, hashes, leftovers, SHA256SUMS).
+    verify_folder pull
+    if [[ "$VERIFY_PROBLEMS" -eq 0 ]]; then
+      exit 0
+    fi
+    echo "pull finished its downloads but the folder fails its check (${VERIFY_PROBLEMS} problems)"
   fi
   exit 1
 }
 
-run_verify() {
-  local problems=0
+# Checks the whole folder against the day list and SHA256SUMS. Prints one line per problem and the summary line.
+# Sets VERIFY_PROBLEMS. With "pull" as the first argument the lock of this very run is not a problem.
+verify_folder() {
+  local who="${1:-verify}"
+  VERIFY_PROBLEMS=0
   local passed_files=0
   local passed_bytes=0
   local i=0
@@ -287,7 +356,7 @@ run_verify() {
 
     if [[ ! -f "$fpath" ]]; then
       echo "MISSING ${fname}"
-      problems=$((problems + 1))
+      VERIFY_PROBLEMS=$((VERIFY_PROBLEMS + 1))
       continue
     fi
 
@@ -295,7 +364,7 @@ run_verify() {
     got_bytes=$(file_size "$fpath")
     if [[ "$got_bytes" -ne "$expected_bytes" ]]; then
       echo "SIZE ${fname} expected ${expected_bytes} got ${got_bytes}"
-      problems=$((problems + 1))
+      VERIFY_PROBLEMS=$((VERIFY_PROBLEMS + 1))
       continue
     fi
 
@@ -303,7 +372,7 @@ run_verify() {
     recorded_hash=$(lookup_sum "$fname")
     if [[ -z "$recorded_hash" ]]; then
       echo "UNRECORDED ${fname}"
-      problems=$((problems + 1))
+      VERIFY_PROBLEMS=$((VERIFY_PROBLEMS + 1))
       continue
     fi
 
@@ -311,7 +380,7 @@ run_verify() {
     actual_hash=$(compute_sha256 "$fpath")
     if [[ "$actual_hash" != "$recorded_hash" ]]; then
       echo "HASH ${fname}"
-      problems=$((problems + 1))
+      VERIFY_PROBLEMS=$((VERIFY_PROBLEMS + 1))
       continue
     fi
 
@@ -320,17 +389,55 @@ run_verify() {
   done
 
   if [[ -d "$DEST" ]]; then
+    local entry base
     for entry in "$DEST"/*.trades.parquet; do
       [[ -e "$entry" ]] || continue
-      local base="${entry##*/}"
+      base="${entry##*/}"
       case "$listed_files" in
         *"|${base}|"*) ;;
         *)
           echo "EXTRA ${base}"
-          problems=$((problems + 1))
+          VERIFY_PROBLEMS=$((VERIFY_PROBLEMS + 1))
           ;;
       esac
     done
+    # Leftovers of an interrupted or doubtful run.
+    for entry in "$DEST"/*.part "$DEST"/*.etag; do
+      [[ -e "$entry" ]] || continue
+      echo "PART ${entry##*/}"
+      VERIFY_PROBLEMS=$((VERIFY_PROBLEMS + 1))
+    done
+    for entry in "$DEST"/*.bad; do
+      [[ -e "$entry" ]] || continue
+      echo "BAD ${entry##*/}"
+      VERIFY_PROBLEMS=$((VERIFY_PROBLEMS + 1))
+    done
+    for entry in "$DEST"/.SHA256SUMS.tmp.*; do
+      [[ -e "$entry" ]] || continue
+      echo "TEMP ${entry##*/}"
+      VERIFY_PROBLEMS=$((VERIFY_PROBLEMS + 1))
+    done
+    if [[ "$who" != "pull" && -e "$LOCK_DIR" ]]; then
+      echo "LOCKED a pull may be writing: ${LOCK_DIR}"
+      VERIFY_PROBLEMS=$((VERIFY_PROBLEMS + 1))
+    fi
+  fi
+
+  # SHA256SUMS itself: every line 64 hex characters, two spaces, a listed name, each name once, nothing else.
+  if [[ -f "$SUMS_FILE" ]]; then
+    local sums_report
+    sums_report=$(awk -v listed="$listed_files" '
+      {
+        ok = (length($1) == 64 && $1 ~ /^[0-9a-fA-F]+$/ && NF == 2 && substr($0, 65, 2) == "  ")
+        if (!ok) { print "SUMS_MALFORMED line " NR; next }
+        if ($2 in seen) print "SUMS_DUPLICATE " $2
+        seen[$2] = 1
+        if (index(listed, "|" $2 "|") == 0) print "SUMS_EXTRA " $2
+      }' "$SUMS_FILE")
+    if [[ -n "$sums_report" ]]; then
+      echo "$sums_report"
+      VERIFY_PROBLEMS=$((VERIFY_PROBLEMS + $(printf '%s\n' "$sums_report" | wc -l)))
+    fi
   fi
 
   local sums_sha256
@@ -352,8 +459,11 @@ run_verify() {
   local free_gb=$((free_kb / 1048576))
 
   echo "files=${passed_files} bytes=${passed_bytes} sums_sha256=${sums_sha256} free_gb=${free_gb}"
+}
 
-  if [[ "$problems" -eq 0 ]]; then
+run_verify() {
+  verify_folder verify
+  if [[ "$VERIFY_PROBLEMS" -eq 0 ]]; then
     echo "VERIFY_EXIT 0"
     exit 0
   fi

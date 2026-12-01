@@ -66,12 +66,25 @@ if (logFile) {
 
 let outPath = '';
 let resume = false;
+let etagFile = '';
+let ifMatch = '';
+let maxFilesize = Infinity;
 for (let i = 0; i < args.length; i += 1) {
   if (args[i] === '-o' && i + 1 < args.length) {
     outPath = args[i + 1];
     i += 1;
   } else if (args[i] === '-C' && i + 1 < args.length && args[i + 1] === '-') {
     resume = true;
+    i += 1;
+  } else if (args[i] === '--etag-save' && i + 1 < args.length) {
+    etagFile = args[i + 1];
+    i += 1;
+  } else if (args[i] === '-H' && i + 1 < args.length) {
+    const m2 = /^If-Match: (.*)$/.exec(args[i + 1]);
+    if (m2) ifMatch = m2[1];
+    i += 1;
+  } else if (args[i] === '--max-filesize' && i + 1 < args.length) {
+    maxFilesize = Number(args[i + 1]);
     i += 1;
   }
 }
@@ -91,6 +104,16 @@ if (!fs.existsSync(srcPath)) {
 }
 
 const srcBuf = fs.readFileSync(srcPath);
+const etag = '"' + require('node:crypto').createHash('sha1').update(srcBuf).digest('hex') + '"';
+if (ifMatch && ifMatch !== etag) {
+  process.stderr.write('stub curl: 412 precondition failed\\n');
+  process.exit(22);
+}
+if (srcBuf.length > maxFilesize && !process.env.STUB_IGNORE_MAX) {
+  process.stderr.write('stub curl: maximum file size exceeded\\n');
+  process.exit(63);
+}
+if (etagFile) fs.writeFileSync(etagFile, etag);
 if (!outPath) {
   process.stderr.write('stub curl: missing -o\\n');
   process.exit(2);
@@ -233,9 +256,12 @@ describe('lighter-archive-pull.sh', { timeout: 30_000 }, () => {
       expect(args).toContain('--silent');
       expect(args).toContain('--show-error');
       expect(args).toContain('--location');
-      expect(args).toContain('-C');
-      const cIdx = args.indexOf('-C');
-      expect(args[cIdx + 1]).toBe('-');
+      expect(args).not.toContain('-C');
+      expect(args).not.toContain('-H');
+      expect(args[args.indexOf('--max-filesize') + 1]).toBe(String(d.bytes));
+      expect(args[args.indexOf('--etag-save') + 1]).toBe(
+        join(env.destDir, `date=${d.date}.trades.parquet.part.etag`),
+      );
       const oIdx = args.indexOf('-o');
       expect(args[oIdx + 1]).toBe(join(env.destDir, `date=${d.date}.trades.parquet.part`));
       expect(args[args.length - 1]).toBe(
@@ -276,6 +302,8 @@ describe('lighter-archive-pull.sh', { timeout: 30_000 }, () => {
       join(env.destDir, `date=${THREE_DAYS[0].date}.trades.parquet.part`),
       firstBuf.subarray(0, 500),
     );
+    const etag0 = `"${createHash('sha1').update(firstBuf).digest('hex')}"`;
+    writeFileSync(join(env.destDir, `date=${THREE_DAYS[0].date}.trades.parquet.part.etag`), etag0);
 
     const res = runScript(env, 'pull', env.destDir);
     expect(res.status).toBe(0);
@@ -286,9 +314,11 @@ describe('lighter-archive-pull.sh', { timeout: 30_000 }, () => {
     expect(existsSync(join(env.destDir, `date=${THREE_DAYS[0].date}.trades.parquet.part`))).toBe(false);
     const calls = readCurlCalls(env.curlLog);
     expect(calls[0]).toContain('-C');
+    expect(calls[0][calls[0].indexOf('-H') + 1]).toBe(`If-Match: ${etag0}`);
+    expect(calls).toHaveLength(3);
   });
 
-  it('4. short and long sources emit SIZE MISMATCH, keep short part, delete long part, still download third day, and exit 1', () => {
+  it('4. a short source emits SIZE MISMATCH and keeps its part, a long source is refused by --max-filesize, still download third day, and exit 1', () => {
     const env = setupEnv(THREE_DAYS);
     writeSourceDay(env.srcDir, THREE_DAYS[0].date, makePayload(THREE_DAYS[0].date, 900));
     writeSourceDay(env.srcDir, THREE_DAYS[1].date, makePayload(THREE_DAYS[1].date, 2800));
@@ -298,7 +328,8 @@ describe('lighter-archive-pull.sh', { timeout: 30_000 }, () => {
     const res = runScript(env, 'pull', env.destDir);
     expect(res.status).toBe(1);
     expect(res.out).toContain(`SIZE MISMATCH ${THREE_DAYS[0].date} expected 1024 got 900`);
-    expect(res.out).toContain(`SIZE MISMATCH ${THREE_DAYS[1].date} expected 2500 got 2800`);
+    // The longer source is refused by --max-filesize before a byte is kept.
+    expect(res.out).toContain(`curl failed ${THREE_DAYS[1].date} exit=63`);
     expect(res.stdout).toContain('days=3 present=0 downloaded=1 failed=2');
     expect(lastNonEmptyLine(res.stdout)).toBe('PULL_EXIT 1');
 
@@ -439,9 +470,7 @@ describe('lighter-archive-pull.sh', { timeout: 30_000 }, () => {
     expect(res.stdout).toContain('days=3 present=1 downloaded=2 failed=0');
     expect(lastNonEmptyLine(res.stdout)).toBe('PULL_EXIT 0');
 
-    expect(
-      readFileSync(join(env.destDir, `date=${THREE_DAYS[0].date}.trades.parquet.bad`)),
-    ).toEqual(badDay1);
+    expect(existsSync(join(env.destDir, `date=${THREE_DAYS[0].date}.trades.parquet.bad`))).toBe(false);
     expect(readFileSync(join(env.destDir, `date=${THREE_DAYS[0].date}.trades.parquet`))).toEqual(
       sources.get(THREE_DAYS[0].date),
     );
@@ -614,5 +643,144 @@ describe('lighter-archive-pull.sh', { timeout: 30_000 }, () => {
     expect(vSize.status).toBe(1);
     expect(vSize.stdout).toContain(`SIZE date=${THREE_DAYS[0].date}.trades.parquet expected 1024 got 100`);
     expect(lastNonEmptyLine(vSize.stdout)).toBe('VERIFY_EXIT 1');
+  });
+
+  it('13. a partial file without its saved ETag is thrown away and the day is fetched from zero', () => {
+    const env = setupEnv(THREE_DAYS);
+    for (const d of THREE_DAYS) writeSourceDay(env.srcDir, d.date, makePayload(d.date, d.bytes));
+    mkdirSync(env.destDir, { recursive: true });
+    const part = join(env.destDir, `date=${THREE_DAYS[0].date}.trades.parquet.part`);
+    writeFileSync(part, makePayload('other-version', 400));
+
+    const res = runScript(env, 'pull', env.destDir);
+    expect(res.status).toBe(0);
+    const calls = readCurlCalls(env.curlLog);
+    expect(calls[0]).not.toContain('-C');
+    expect(readFileSync(join(env.destDir, `date=${THREE_DAYS[0].date}.trades.parquet`))).toEqual(
+      makePayload(THREE_DAYS[0].date, THREE_DAYS[0].bytes),
+    );
+  });
+
+  it('14. a partial file of an object that has since changed is not spliced: refused, refetched whole', () => {
+    const env = setupEnv(THREE_DAYS);
+    const v1 = makePayload('version-1', THREE_DAYS[0].bytes);
+    const v2 = makePayload('version-2', THREE_DAYS[0].bytes);
+    writeSourceDay(env.srcDir, THREE_DAYS[0].date, v2);
+    for (const d of THREE_DAYS.slice(1)) writeSourceDay(env.srcDir, d.date, makePayload(d.date, d.bytes));
+    mkdirSync(env.destDir, { recursive: true });
+    const base = join(env.destDir, `date=${THREE_DAYS[0].date}.trades.parquet.part`);
+    writeFileSync(base, v1.subarray(0, 500));
+    writeFileSync(`${base}.etag`, `"${createHash('sha1').update(v1).digest('hex')}"`);
+
+    const res = runScript(env, 'pull', env.destDir);
+    expect(res.status).toBe(0);
+    expect(readFileSync(join(env.destDir, `date=${THREE_DAYS[0].date}.trades.parquet`))).toEqual(v2);
+    const calls = readCurlCalls(env.curlLog);
+    expect(calls[0]).toContain('-C');
+    expect(calls[1]).not.toContain('-C');
+    expect(existsSync(`${base}.etag`)).toBe(false);
+  });
+
+  it('15. verify reports leftovers, a locked folder and every kind of SHA256SUMS fault', () => {
+    const env = setupEnv(THREE_DAYS);
+    const sources = new Map<string, Buffer>();
+    for (const d of THREE_DAYS) {
+      sources.set(d.date, makePayload(d.date, d.bytes));
+      writeSourceDay(env.srcDir, d.date, sources.get(d.date)!);
+    }
+    expect(runScript(env, 'pull', env.destDir).status).toBe(0);
+    expect(runScript(env, 'verify', env.destDir).status).toBe(0);
+
+    const d0 = `date=${THREE_DAYS[0].date}.trades.parquet`;
+    writeFileSync(join(env.destDir, `${d0}.part`), 'x');
+    writeFileSync(join(env.destDir, `${d0}.bad`), 'x');
+    writeFileSync(join(env.destDir, '.SHA256SUMS.tmp.99'), 'x');
+    mkdirSync(join(env.destDir, '.lock'));
+    const sumsPath = join(env.destDir, 'SHA256SUMS');
+    const good = readFileSync(sumsPath, 'utf8');
+    writeFileSync(sumsPath, `${'0'.repeat(64)}  ${d0}\n${good}not a sums line\n${'1'.repeat(64)}  date=2030-01-01.trades.parquet\n`);
+
+    const res = runScript(env, 'verify', env.destDir);
+    expect(res.status).toBe(1);
+    for (const word of ['PART ', 'BAD ', 'TEMP ', 'LOCKED', 'SUMS_DUPLICATE', 'SUMS_MALFORMED', 'SUMS_EXTRA']) {
+      expect(res.stdout, word).toContain(word);
+    }
+    expect(lastNonEmptyLine(res.stdout)).toBe('VERIFY_EXIT 1');
+  });
+
+  it('16. a pull never ends in success on a folder whose content differs from its recorded hash', () => {
+    const env = setupEnv(THREE_DAYS);
+    for (const d of THREE_DAYS) writeSourceDay(env.srcDir, d.date, makePayload(d.date, d.bytes));
+    expect(runScript(env, 'pull', env.destDir).status).toBe(0);
+    const f = join(env.destDir, `date=${THREE_DAYS[1].date}.trades.parquet`);
+    const damaged = Buffer.from(readFileSync(f));
+    damaged[7] = damaged[7] ^ 0xff;
+    writeFileSync(f, damaged);
+
+    const res = runScript(env, 'pull', env.destDir);
+    expect(res.status).toBe(1);
+    expect(res.stdout).toContain('HASH ');
+    expect(lastNonEmptyLine(res.stdout)).toBe('PULL_EXIT 1');
+  });
+
+  it('17. day lists with a gap, a leading zero or an impossible date exit 2 before any work', () => {
+    const cases: Array<[string, string]> = [
+      ['gap', '2025-01-17\t1024\t1\n2025-01-19\t1024\t1\n'],
+      ['leading zero', '2025-01-17\t01024\t1\n'],
+      ['rows leading zero', '2025-01-17\t1024\t08\n'],
+      ['impossible date', '2025-02-30\t1024\t1\n'],
+      ['out of order', '2025-01-18\t1024\t1\n2025-01-17\t1024\t1\n'],
+    ];
+    for (const [label, body] of cases) {
+      const env = setupEnv(THREE_DAYS);
+      writeFileSync(env.daysFile, body);
+      const res = runScript(env, 'pull', env.destDir);
+      expect(res.status, label).toBe(2);
+      expect(readCurlCalls(env.curlLog), label).toHaveLength(0);
+    }
+    const env = setupEnv(THREE_DAYS);
+    writeFileSync(env.daysFile, '2025-02-28\t1024\t1\n2025-03-01\t1024\t1\n');
+    expect(runScript(env, 'verify', env.destDir).status).toBe(0 | 1);
+    writeFileSync(env.daysFile, '2025-02-27\t1\t1\n2025-02-28\t1\t1\n2025-03-01\t1\t1\n');
+    expect(runScript(env, 'verify', env.destDir).stdout).not.toContain('does not follow');
+  });
+
+  it('18. a lock of a dead process is taken over, a lock of a live process is respected', () => {
+    const env = setupEnv(THREE_DAYS);
+    for (const d of THREE_DAYS) writeSourceDay(env.srcDir, d.date, makePayload(d.date, d.bytes));
+    mkdirSync(join(env.destDir, '.lock'), { recursive: true });
+    writeFileSync(join(env.destDir, '.lock', 'pid'), String(process.pid));
+    const live = runScript(env, 'pull', env.destDir);
+    expect(live.status).toBe(3);
+    expect(readCurlCalls(env.curlLog)).toHaveLength(0);
+
+    writeFileSync(join(env.destDir, '.lock', 'pid'), '999999');
+    const dead = runScript(env, 'pull', env.destDir);
+    expect(dead.status).toBe(0);
+    expect(dead.out).toContain('taking over the lock of process 999999');
+    expect(existsSync(join(env.destDir, '.lock'))).toBe(false);
+  });
+
+  it('19. an object longer than recorded that curl lets through is caught by the size rule and deleted', () => {
+    const env = setupEnv(THREE_DAYS);
+    writeSourceDay(env.srcDir, THREE_DAYS[0].date, makePayload(THREE_DAYS[0].date, 1300));
+    for (const d of THREE_DAYS.slice(1)) writeSourceDay(env.srcDir, d.date, makePayload(d.date, d.bytes));
+    const res = runScript(env, 'pull', env.destDir, { STUB_IGNORE_MAX: '1' });
+    expect(res.status).toBe(1);
+    expect(res.out).toContain(`SIZE MISMATCH ${THREE_DAYS[0].date} expected 1024 got 1300`);
+    expect(existsSync(join(env.destDir, `date=${THREE_DAYS[0].date}.trades.parquet`))).toBe(false);
+    expect(existsSync(join(env.destDir, `date=${THREE_DAYS[0].date}.trades.parquet.part`))).toBe(false);
+  });
+
+  it('20. a wrong-size final file stays as .bad when its replacement cannot be fetched', () => {
+    const env = setupEnv(THREE_DAYS);
+    for (const d of THREE_DAYS.slice(1)) writeSourceDay(env.srcDir, d.date, makePayload(d.date, d.bytes));
+    mkdirSync(env.destDir, { recursive: true });
+    const f = join(env.destDir, `date=${THREE_DAYS[0].date}.trades.parquet`);
+    writeFileSync(f, 'short');
+    const res = runScript(env, 'pull', env.destDir);
+    expect(res.status).toBe(1);
+    expect(existsSync(f)).toBe(false);
+    expect(readFileSync(`${f}.bad`, 'utf8')).toBe('short');
   });
 });

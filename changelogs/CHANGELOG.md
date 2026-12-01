@@ -8,7 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added: a downloader for the public Lighter trade archive (not run on any server yet)
-- **What:** `scripts/ops/lighter-archive-pull.sh pull|verify <folder>` copies the daily trade files from 2025-01-17 to 2026-06-30 (530 files, 86.6 GB). It resumes, takes a lock, stops before free disk goes under 60 GB, accepts a file only at its recorded size and keeps `SHA256SUMS`. `verify` rechecks the folder without the network.
+- **What:** `scripts/ops/lighter-archive-pull.sh pull|verify <folder>` copies the daily trade files from 2025-01-17 to 2026-06-30 (530 files, 86.6 GB). It resumes, takes a lock, stops before free disk goes under 60 GB, accepts a file only at its recorded size and keeps `SHA256SUMS`. `verify` rechecks the folder without the network, and a pull ends with the same full check. A resume continues only the same object (saved ETag and `If-Match`), an object longer than recorded is refused, a dead process's lock is taken over, and a day list with a gap, a leading zero or an impossible date is refused. Claude-side review (2026-12-02) found these gaps in the first version.
 - **Expected sizes:** `scripts/ops/lighter-archive-days.tsv`, from the fold manifest on the production server.
 - **Hard stop:** the last date is a constant with no override. The slice from 2026-07-01 is not read.
 - **Found while checking:** `mawk` on Ubuntu 22.04 matches nothing with a regex interval such as `{64}`, without an error, so `verify` reported every file as unrecorded there while all tests passed on macOS. The script now checks the length instead. Run inside a Linux container with a stand-in `curl`.
