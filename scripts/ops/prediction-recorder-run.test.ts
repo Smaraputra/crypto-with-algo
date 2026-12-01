@@ -170,7 +170,8 @@ function runScript(
   };
 }
 
-describe('prediction-recorder-run.sh', () => {
+// Each case starts bash several times, which takes seconds on a loaded machine.
+describe('prediction-recorder-run.sh', { timeout: 30_000 }, () => {
   it('passes bash -n syntax check and is executable', () => {
     const res = spawnSync('bash', ['-n', SCRIPT], { encoding: 'utf8' });
     expect(res.status).toBe(0);

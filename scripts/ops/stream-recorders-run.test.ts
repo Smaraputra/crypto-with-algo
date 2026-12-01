@@ -113,7 +113,8 @@ function runScript(
   };
 }
 
-describe('stream-recorders-run.sh', () => {
+// Each case starts bash several times, which takes seconds on a loaded machine.
+describe('stream-recorders-run.sh', { timeout: 30_000 }, () => {
   it('start calls docker container inspect then docker run with the exact argument list', () => {
     const h = setupHarness();
     const uid = process.getuid ? process.getuid() : 0;

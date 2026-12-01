@@ -274,13 +274,14 @@ describe('prediction-recorder', () => {
       cursor: 'c1',
     });
 
-    expect(parseKalshiPage({ markets: [], cursor: 123 }, 'KXFEDDECISION')).toEqual({
+    expect(parseKalshiPage({ markets: [], cursor: '' }, 'KXFEDDECISION')).toEqual({
       markets: [],
       invalidRows: 0,
       cursor: '',
     });
 
-    for (const bad of [null, [], 'x', {}, { markets: 'x' }]) {
+    // The end is said with an empty cursor. A page without one proves nothing.
+    for (const bad of [null, [], 'x', {}, { markets: 'x' }, { markets: [] }, { markets: [kalshiMarket], cursor: 123 }]) {
       expect(parseKalshiPage(bad, 'KXFEDDECISION')).toBeNull();
     }
   });
@@ -295,7 +296,7 @@ describe('prediction-recorder', () => {
     expect(pmFlags({ endDate: 'soon' })).toEqual({ ...full, resolutionTime: false });
 
     const kFlags = (change: Record<string, unknown>) =>
-      parseKalshiPage({ markets: [{ ...kalshiMarket, ...change }] }, 'KXFEDDECISION')!;
+      parseKalshiPage({ markets: [{ ...kalshiMarket, ...change }], cursor: '' }, 'KXFEDDECISION')!;
     const kFull = { id: 'KXFEDDECISION-28JAN-H26', bestBid: true, bestAsk: true, lastPrice: true, volume: true, resolutionTime: true };
     const cases: [string, keyof typeof kFull][] = [
       ['yes_bid_dollars', 'bestBid'],
@@ -388,6 +389,41 @@ describe('prediction-recorder', () => {
     expect(fedCalls.at(-1)?.ok).toBe(true);
     expect(manifest.counts.polymarket.byQuery['fed-rates']).toBe(25);
     expect(manifest.counts.polymarket.markets).toBe(27);
+  });
+
+  it('5b. a Polymarket page that shares no event with the ones before it, or repeats them, is not ok', async () => {
+    const events = Array.from({ length: 250 }, (_, i) => makePmEvent(`ev-${i}`, `mkt-${i}`));
+    const run = async (serve: (offset: number) => unknown[]) => {
+      const { manifest } = await collectSnapshot(
+        makeFakeClient((url) => {
+          const u = new URL(url);
+          if (u.searchParams.get('tag_slug') !== 'fed-rates') return happyHandler(url);
+          return { data: serve(Number(u.searchParams.get('offset'))), error: null };
+        }),
+        { now: () => 1_000_000 }
+      );
+      const calls = manifest.calls.filter((c) => c.query === 'fed-rates');
+      return { statuses: calls.map((c) => c.status), seen: manifest.counts.polymarket.byQuery['fed-rates'], exit: exitCodeFor(manifest) };
+    };
+
+    expect(await run((offset) => events.slice(offset, offset + 100))).toEqual({
+      statuses: ['ok', 'ok', 'ok', 'ok'],
+      seen: 250,
+      exit: 0,
+    });
+    // An empty answer where events were still open.
+    expect(await run((offset) => (offset === 0 ? events.slice(0, 100) : []))).toEqual({
+      statuses: ['ok', 'page_gap'],
+      seen: 100,
+      exit: 2,
+    });
+    // The server ignores the offset.
+    expect(await run(() => events.slice(0, 100))).toEqual({ statuses: ['ok', 'repeated_page'], seen: 100, exit: 2 });
+    // Fifteen events closed after the first page, so the second starts past open ones.
+    const closed = events.slice(15);
+    const skipped = await run((offset) => (offset === 0 ? events : closed).slice(offset, offset + 100));
+    expect(skipped.statuses[1]).toBe('page_gap');
+    expect(skipped.exit).toBe(2);
   });
 
   it('6. Polymarket event closing between pages loses no remaining event', async () => {

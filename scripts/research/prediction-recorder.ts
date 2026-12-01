@@ -18,6 +18,8 @@
  * `KXFED`, `KXRATECUTCOUNT`), US CPI (`KXCPI`, `KXCPIYOY`, `KXCPICORE`, `KXCPICOREYOY`), and BTC
  * price levels (`KXBTC`, `KXBTCD`, `KXBTCY`, `KXBTCMAXY`, `KXBTCMINY`, `KXBTCMAXMON`,
  * `KXBTCMINMON`). New Kalshi series are NOT picked up automatically until `KALSHI_SERIES` changes.
+ * `status=open` leaves out markets that Kalshi has paused, so a paused market is absent from the
+ * snapshots of that time.
  *
  * TIME SEMANTICS.
  * `ts` is OUR clock at the start of the run. `requestedAt` and `receivedAt` are OUR clock around
@@ -39,7 +41,9 @@
  * `'network_error'` from the client, `'invalid_shape'` (unexpected top-level structure, query
  * stops), `'invalid_rows'` (at least one event or market failed its check), `'empty'` (first
  * Polymarket page returned no events, or all pages of a Kalshi series held no markets),
- * `'repeated_cursor'` (Kalshi returned a cursor already used by that series), `'truncated'` (a
+ * `'repeated_cursor'` (Kalshi returned a cursor already used by that series), `'page_gap'` (a
+ * Polymarket page shares no event with the pages before it, so events between them may be missing),
+ * `'repeated_page'` (more already seen events than the overlap, and nothing new), `'truncated'` (a
  * query reached `PM_MAX_PAGES` or `KALSHI_MAX_PAGES` with more pages remaining), and `'deadline'`
  * (the run passed `MAX_RUN_MS` and the call was not made). A file is written for every run, a
  * failed one included, so a missing file means the job did not run or could not write it.
@@ -251,9 +255,10 @@ export function parseKalshiPage(
   series: string
 ): { markets: MarketFields[]; invalidRows: number; cursor: string } | null {
   const env = asPlainObject(json);
-  if (!env || !Array.isArray(env.markets)) return null;
+  // The venue says the end with an empty cursor, so a body without one proves nothing.
+  if (!env || !Array.isArray(env.markets) || typeof env.cursor !== 'string') return null;
 
-  const cursor = typeof env.cursor === 'string' ? env.cursor : '';
+  const cursor = env.cursor;
   const prefix = `${series}-`;
   const markets: MarketFields[] = [];
   let invalidRows = 0;
@@ -437,6 +442,7 @@ async function collectPolymarketQuery(
   const queryIds = new Set<string>();
   const seenEvents = new Set<string>();
   let offset = 0;
+  let previousReturned = 0;
 
   for (let page = 0; page < PM_MAX_PAGES; page++) {
     const url = polymarketEventsUrl(queryCfg.tag, queryCfg.excludeTagId, offset);
@@ -455,6 +461,9 @@ async function collectPolymarketQuery(
     }
 
     const returned = (res.data as unknown[]).length;
+    // Pages overlap, so a later one must show an event already seen, unless the one before held only one.
+    const joins = page === 0 || previousReturned <= 1 || parsed.eventIds.some((id) => seenEvents.has(id));
+    previousReturned = returned;
     const fresh = parsed.eventIds.filter((id) => !seenEvents.has(id));
     for (const id of fresh) seenEvents.add(id);
 
@@ -463,10 +472,15 @@ async function collectPolymarketQuery(
 
     if (fresh.length === 0) {
       if (page === 0 && returned === 0) status = 'empty';
+      // The last page holds the overlap at most. More known events than that means the offset was ignored.
+      else if (returned > PM_PAGE_OVERLAP) status = 'repeated_page';
+      else if (!joins) status = 'page_gap';
       done = true;
     } else if (page + 1 >= PM_MAX_PAGES) {
       status = 'truncated';
       done = true;
+    } else if (!joins) {
+      status = 'page_gap';
     }
 
     recordBodyResult(
