@@ -1,0 +1,1594 @@
+"""The scan of clause C1 of the sandbox confirmation rule. SANDBOX, exploration, no claim.
+
+At the end of a module the scan reads a finished run and lists, in a fixed order, the cells that meet the conditions
+of C1. It names the nominee mechanically so that no person picks a candidate after looking at results. It runs once
+per study. The rule text is `.superpowers/research/reports/2026-12-02 sandbox confirmation rule draft.md` (draft 5),
+and where this module and that text differ the text decides.
+
+    python -m sandbox.scan --out-root OUT --study m1_atlas --program-count N [--replacement RUNID --defect-note TEXT]
+
+The scan writes `OUT/scans/STUDY/scan.json` and `scan.md`, never overwrites them and prints only their two paths and
+the line "scan written". Every bar and funding row it reads comes from the study's own loaders, which cut at the end
+of exploration (`sandbox.EXPLORE_END_MS`). Nothing here opens the sealed span, and nothing outside the code changes
+that. `HISTORY_END_MS` is used only to count how many complete bars a timeframe gives inside the sealed span, never to
+load anything.
+
+The scan refuses to run when `OUT/scans/STUDY/scan.json` or `scan.md` exists. It never nominates a cell that an earlier
+scan record in `OUT/scans/*/scan.json` listed, nor one whose record id matches an entry of `OUT/scans/STUDY/closed.json`
+(a JSON list of record ids or `fnmatch` patterns that a person writes after a sealed read closes a neighbour set).
+
+The study registry `STUDIES` is the one part that later briefs extend, before their study runs.
+"""
+
+from __future__ import annotations
+
+import argparse
+import fnmatch
+import json
+import math
+import re
+import sys
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from types import MappingProxyType
+from typing import Any
+
+import numpy as np
+import pandas as pd
+import pyarrow.parquet as pq
+
+from r4 import data as r4_data
+from r4 import stats as r4_stats
+from sandbox import EXPLORE_END_MS, HISTORY_END_MS, runlog, runner
+from sandbox.atlas import bar_returns
+from sandbox.bars import DAY_MS, INTERVAL_MS, MONDAY_OFFSET_MS, WEEK_MS
+from sandbox.measures import DEFAULT_FUNDING_HOURS, HOUR_MS, trade_funding
+from sandbox.studies import m1_atlas
+
+SEED = 20261202
+RESAMPLES = 10_000
+MEAN_BLOCK_DAYS = 20
+UNCOVERED_MAX_PERCENT = 1
+NULL_P_MAX = 0.01
+DEFLATED_MIN = 0.95
+SIGN_P_MAX = 0.05
+BASELINE_P_MAX = 0.05
+MIN_YEAR_DAYS = 180
+MIN_YEARS = 3
+SEALED_BARS_FLOOR = 250
+SEALED_LEVEL_Z = 2.3263
+SEALED_DAYS = (HISTORY_END_MS - EXPLORE_END_MS) // DAY_MS
+ITEMS = (1, 2, 3, 4, 5, 6, 7)
+
+SCANS_DIR = "scans"
+SCAN_JSON = "scan.json"
+SCAN_MD = "scan.md"
+CLOSED_FILE = "closed.json"
+RESULT_FILE = "result.json"
+NO_CANDIDATE = "No cell qualifies. No candidate."
+FUNDING_FRAME_NOTE = (
+    "The funding frame charged belongs to the pull whose fingerprint the run logged: the fingerprint of every dataset "
+    "(its SHA256SUMS file) was checked against the run log, and the zip files are not hashed again."
+)
+DOES_NOT_DECIDE = "does not decide"
+INFORMS = "informs the owner, does not decide"
+FORBIDDEN_WORDS = ("validated", "confirmed", "works", "proven", "edge found")
+
+_EPOCH_UTC = datetime(1970, 1, 1, tzinfo=UTC)
+_CONFIG_RE = re.compile(r"^## Config\n\n```json\n(.*?)\n```", re.DOTALL | re.MULTILINE)
+
+
+class ScanError(Exception):
+    """Raised when the scan cannot run or refuses to: the message is one line and names what is wrong."""
+
+
+# The study registry.
+
+
+@dataclass(frozen=True)
+class CellSpec:
+    """A cell that may be nominated: a charged trial with a fill delay of zero bars, with its delay arm and baseline."""
+
+    record_id: str
+    family: str
+    parameter: int
+    timeframe: str
+    arm_id: str
+    baseline_id: str
+
+
+@dataclass(frozen=True)
+class Market:
+    """What the run read, as the study's own loaders give it: perp bars and cost per side by timeframe and coin.
+
+    `hour_span` holds, per coin, the open of its first perp 1h bar and the close of its last: the reference of the
+    gaps of kinds (b) and (c), whatever the timeframe of the cell.
+    """
+
+    bars: Mapping[str, Mapping[str, pd.DataFrame]]
+    costs: Mapping[str, Mapping[str, float]]
+    funding: Mapping[str, pd.DataFrame]
+    hour_span: Mapping[str, tuple[int, int]]
+
+
+@dataclass(frozen=True)
+class StudySpec:
+    """What the scan knows about one study.
+
+    `timeframes` are those that may be nominated, `cells` cover every timeframe the study can log. `load` reloads the
+    run's bars, funding and cost per side from the run's config with the study's own code. `config_of` finds that
+    config in the run's folder. `fitted_keys` are the config keys that hold the refit schedule, the penalty grid and
+    the training window of a fitted model.
+    """
+
+    name: str
+    logged_name: str
+    planned_cells: int
+    fitted: bool
+    fitted_keys: tuple[str, ...]
+    eras: tuple[str, ...]
+    timeframes: tuple[str, ...]
+    cells: tuple[CellSpec, ...]
+    config_of: Callable[[Path], dict[str, Any]]
+    load: Callable[[dict[str, Any], Mapping[str, Any]], Market]
+
+
+def complete_bars_in_sealed_span(timeframe: str) -> int:
+    """The complete bars of a timeframe that open at or after `EXPLORE_END_MS` and close by `HISTORY_END_MS`.
+
+    Only the count is computed, from the two constants and the step. Weekly bars sit on the Monday grid.
+    """
+    step = INTERVAL_MS[timeframe]
+    offset = MONDAY_OFFSET_MS if step == WEEK_MS else 0
+    first = -((offset - EXPLORE_END_MS) // step) * step + offset
+    return max(0, (HISTORY_END_MS - first) // step)
+
+
+def _report_config(run_dir: Path) -> dict[str, Any]:
+    """The config that the run printed in its report, which `config_hash` is then checked against."""
+    try:
+        text = (run_dir / "report.md").read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ScanError(f"the report of the run is unreadable ({run_dir / 'report.md'}): {exc}") from exc
+    found = _CONFIG_RE.search(text)
+    if found is None:
+        raise ScanError(f"the report {run_dir / 'report.md'} holds no Config section")
+    try:
+        config = json.loads(found.group(1))
+    except json.JSONDecodeError as exc:
+        raise ScanError(f"the Config section of {run_dir / 'report.md'} is not JSON: {exc}") from exc
+    if not isinstance(config, dict):
+        raise ScanError(f"the Config section of {run_dir / 'report.md'} is not an object")
+    return config
+
+
+def _m1_load(config: dict[str, Any], row: Mapping[str, Any]) -> Market:
+    """The perp bars, funding and cost per side of an M1 run, from the study's own loading and segment code."""
+    settings = m1_atlas.parse_config(config)
+    datasets = tuple(dict(entry) for entry in row["datasets"])
+    context = runner.Context(
+        config=config,
+        study=str(row["study"]),
+        commit=str(row["commit"]),
+        config_hash=str(row["configHash"]),
+        datasets=datasets,
+        paths={entry["id"]: Path(entry["path"]) for entry in config["datasets"]},
+        include_holdout_a=bool(config["include_holdout_a"]),
+        include_lockbox=bool(config["include_lockbox"]),
+        seed=int(config["seed"]),
+        run_dir=Path("."),
+    )
+    # The study caches its last load. The scan reads the files again so that it holds what is on disk now.
+    m1_atlas._load_coins.cache_clear()
+    data = m1_atlas.load_market(context, settings)
+    inputs = m1_atlas.draw_inputs(data, settings)
+    perp = {timeframe: segment for (era, timeframe), segment in inputs.items() if era == "perp"}
+    return Market(
+        bars={timeframe: dict(segment.bars) for timeframe, segment in perp.items()},
+        costs={timeframe: dict(segment.costs) for timeframe, segment in perp.items()},
+        funding={symbol: coin.funding for symbol, coin in data.items()},
+        hour_span={
+            symbol: (
+                int(coin.bars["perp"]["1h"]["openTime"].iloc[0]),
+                int(coin.bars["perp"]["1h"]["openTime"].iloc[-1]) + HOUR_MS,
+            )
+            for symbol, coin in data.items()
+        },
+    )
+
+
+def _m1_cells() -> tuple[CellSpec, ...]:
+    """Every D2 and D4 rule with a fill delay of zero on every timeframe, with its delay arm and its baseline."""
+    baseline = next(rule for rule in m1_atlas.RULES if rule.family == m1_atlas.BASELINE)
+    cells = []
+    for rule in m1_atlas.RULES:
+        if rule.family == m1_atlas.BASELINE or rule.lag != 0:
+            continue
+        arm = next(
+            other
+            for other in m1_atlas.RULES
+            if (other.family, other.parameter) == (rule.family, rule.parameter) and other.lag == 1
+        )
+        for timeframe in m1_atlas.TIMEFRAMES:
+            cells.append(
+                CellSpec(
+                    record_id=rule.record_id(timeframe),
+                    family=rule.family,
+                    parameter=rule.parameter,
+                    timeframe=timeframe,
+                    arm_id=arm.record_id(timeframe),
+                    baseline_id=baseline.record_id(timeframe),
+                )
+            )
+    return tuple(cells)
+
+
+def _nominable(timeframes: Sequence[str]) -> tuple[str, ...]:
+    return tuple(tf for tf in timeframes if complete_bars_in_sealed_span(tf) >= SEALED_BARS_FLOOR)
+
+
+STUDIES: Mapping[str, StudySpec] = MappingProxyType(
+    {
+        "m1_atlas": StudySpec(
+            name="m1_atlas",
+            logged_name="sandbox.studies.m1_atlas",
+            planned_cells=52,
+            fitted=False,
+            fitted_keys=(),
+            eras=("perp",),
+            timeframes=_nominable(m1_atlas.TIMEFRAMES),
+            cells=_m1_cells(),
+            config_of=_report_config,
+            load=_m1_load,
+        )
+    }
+)
+
+
+# The series of a cell.
+
+
+@dataclass(frozen=True)
+class SeriesBuild:
+    """A cell's daily series, its drift-free series and the gaps of the funding data under its held coin-days.
+
+    `days` are the UTC day starts in ms, increasing. The other arrays hold the mean over the coins of the coin's
+    net simple return of that day at 1x, after fee, slippage and settled funding. `uncovered_coin_days` counts a
+    coin-day once however many gaps meet it, `uncovered_by_kind` counts it once per kind of gap ("a", "b", "c").
+    `funding_flags` lists the coins of the series whose funding rows lack a stated interval or lie closer than their
+    stated interval to the previous row, with both counts.
+    """
+
+    coins: tuple[str, ...]
+    days: np.ndarray
+    values: np.ndarray
+    drift_free: np.ndarray
+    held_coin_days: int
+    uncovered_coin_days: int
+    uncovered_by_kind: Mapping[str, int] = field(default_factory=dict)
+    funding_flags: Mapping[str, Mapping[str, int]] = field(default_factory=dict)
+
+    @property
+    def n_coins(self) -> int:
+        return len(self.coins)
+
+    @property
+    def has_series(self) -> bool:
+        """At most 1% of the held coin-days lie inside a gap of the coin's funding data."""
+        return self.uncovered_coin_days * 100 <= self.held_coin_days * UNCOVERED_MAX_PERCENT
+
+    @property
+    def uncovered_share(self) -> float:
+        return self.uncovered_coin_days / self.held_coin_days if self.held_coin_days else 0.0
+
+
+@dataclass(frozen=True)
+class _Charges:
+    """Funding settlements assigned to trades: trade row, rounded settlement time (ms), charge (sign times rate)."""
+
+    trade: np.ndarray
+    time: np.ndarray
+    charge: np.ndarray
+
+
+def _day_iso(day_ms: int) -> str:
+    return (_EPOCH_UTC + timedelta(milliseconds=int(day_ms))).strftime("%Y-%m-%d")
+
+
+def _agree(mine: np.ndarray, theirs: np.ndarray) -> np.ndarray:
+    """Element-wise `math.isclose` with the tolerances of the study's own consistency check."""
+    scale = np.maximum(np.abs(mine), np.abs(theirs))
+    bound = np.maximum(m1_atlas.CONSISTENCY_REL_TOL * scale, m1_atlas.CONSISTENCY_ABS_TOL)
+    return np.abs(mine - theirs) <= bound
+
+
+def _sum_by_day(day: np.ndarray, *columns: np.ndarray) -> tuple[np.ndarray, list[np.ndarray]]:
+    """Sums of columns over each run of equal days, in bar order. The bars increase in time, so a day is one run."""
+    if len(day) == 0:
+        return np.empty(0, np.int64), [np.empty(0, np.float64) for _ in columns]
+    starts = np.flatnonzero(np.concatenate(([True], day[1:] != day[:-1])))
+    return day[starts], [np.add.reduceat(column, starts) for column in columns]
+
+
+def settlement_charges(trades: pd.DataFrame, funding: pd.DataFrame) -> _Charges:
+    """The settlement-by-settlement assignment behind `measures.trade_funding`, for every trade.
+
+    Settlement times are rounded to the hour (half hours up), a trade takes the settlements in (entryTime, exitTime],
+    and each costs the trade's sign times the rate. This holds whatever the trade's `covered` flag: a trade the study
+    flags uncovered still pays the settlements that exist (Amendment 1, A1.1).
+    """
+    entry = trades["entryTime"].to_numpy(dtype=np.int64)
+    leave = trades["exitTime"].to_numpy(dtype=np.int64)
+    sign = trades["sign"].to_numpy(dtype=np.int64)
+    rounded = ((funding["time"].to_numpy(dtype=np.int64) + HOUR_MS // 2) // HOUR_MS) * HOUR_MS
+    order = np.argsort(rounded, kind="mergesort")
+    times = rounded[order]
+    rates = funding["rate"].to_numpy(dtype=np.float64)[order]
+    first = np.searchsorted(times, entry, side="right")
+    stop = np.searchsorted(times, leave, side="right")
+    rows: list[int] = []
+    settled: list[int] = []
+    amounts: list[float] = []
+    for k in range(len(trades)):
+        for j in range(int(first[k]), int(stop[k])):
+            rows.append(k)
+            settled.append(int(times[j]))
+            amounts.append(float(sign[k]) * float(rates[j]))
+    return _Charges(
+        trade=np.array(rows, dtype=np.int64),
+        time=np.array(settled, dtype=np.int64),
+        charge=np.array(amounts, dtype=np.float64),
+    )
+
+
+def _funding_matches(trades: pd.DataFrame, funding: pd.DataFrame, record_id: str, symbol: str) -> _Charges:
+    """Rebuild a coin's trade funding from the reloaded funding rows, check it against `trades.parquet`, assign it.
+
+    Every trade is assigned its settlements. The sum is compared with `fundingPaid` only where `covered` is true,
+    because the study gives no figure to the other trades.
+    """
+    where = f"{record_id} {symbol}"
+    core = trades[["sign", "entryTime", "exitTime"]]
+    try:
+        fresh = trade_funding(core, funding)
+    except ValueError as exc:
+        raise ScanError(f"funding: the reloaded funding of {where} cannot be assigned to its trades: {exc}") from exc
+    covered = trades["covered"].to_numpy(dtype=bool)
+    if not np.array_equal(fresh["covered"].to_numpy(dtype=bool), covered):
+        raise ScanError(f"funding: the reloaded funding of {where} gives other `covered` flags than trades.parquet")
+    changes = trades["atIntervalChange"].to_numpy(dtype=bool)
+    if not np.array_equal(fresh["atIntervalChange"].to_numpy(dtype=bool), changes):
+        raise ScanError(f"funding: the reloaded funding of {where} gives other `atIntervalChange` than trades.parquet")
+    paid = trades["fundingPaid"].to_numpy(dtype=np.float64)
+    reloaded = fresh["fundingPaid"].to_numpy(dtype=np.float64)
+    if not np.array_equal(np.isnan(paid), ~covered) or not np.array_equal(np.isnan(reloaded), ~covered):
+        raise ScanError(f"funding: `fundingPaid` of {where} is not missing exactly where `covered` is false")
+    if not _agree(reloaded[covered], paid[covered]).all():
+        raise ScanError(f"funding: the reloaded funding of {where} gives other `fundingPaid` than trades.parquet")
+
+    charges = settlement_charges(trades, funding)
+    per_trade = np.zeros(len(trades), dtype=np.float64)
+    bounds = np.searchsorted(charges.trade, np.arange(len(trades) + 1))
+    for k in np.flatnonzero(covered).tolist():
+        mine = charges.charge[bounds[k] : bounds[k + 1]]
+        # `trade_funding` pays 0.0 for a total rate of exactly 0, never a signed zero.
+        per_trade[k] = math.fsum(mine.tolist()) if mine.size else 0.0
+    if not _agree(per_trade[covered], paid[covered]).all():
+        bad = int(np.flatnonzero(covered & ~_agree(per_trade, np.where(covered, paid, 0.0)))[0])
+        raise ScanError(
+            f"funding: the settlements assigned to trade {bad} of {where} sum to {per_trade[bad]!r}, "
+            f"`fundingPaid` of trades.parquet is {paid[bad]!r}"
+        )
+    if charges.time.size and int(charges.time.max()) // DAY_MS * DAY_MS >= EXPLORE_END_MS:
+        raise ScanError(f"funding: a settlement of {where} lies on or after the end of exploration")
+    return charges
+
+
+def _holding(n: int, entry: np.ndarray, leave: np.ndarray, marked: np.ndarray, sign: np.ndarray | None) -> np.ndarray:
+    """Trades held on each bar, each counted once (or by its sign), as `atlas.bar_returns` holds them.
+
+    A trade holds from its entry bar up to the bar before its exit bar. A trade marked open at the end holds its last
+    bar too, which closes it.
+    """
+    weight = np.ones(len(entry), dtype=np.int64) if sign is None else sign.astype(np.int64)
+    change = np.zeros(n, dtype=np.int64)
+    np.add.at(change, entry, weight)
+    np.add.at(change, leave, -weight)
+    held = np.zeros(n, dtype=np.int64)
+    held[:-1] = np.cumsum(change)[:-1]
+    held[-1] = int(weight[marked].sum())
+    return held
+
+
+def _check_daily(
+    where: str,
+    days: np.ndarray,
+    gross: np.ndarray,
+    cost: np.ndarray,
+    bar_count: np.ndarray,
+    daily: pd.DataFrame,
+) -> None:
+    """The rebuilt per day log figures must equal `gross`, `cost`, `net` and `bars` of `daily.parquet`."""
+    theirs_days = daily["day"].to_numpy(dtype=np.int64)
+    if not np.array_equal(days, theirs_days):
+        different = np.setxor1d(days, theirs_days)
+        raise ScanError(
+            f"reconstruction: {where} has other days than daily.parquet, first difference {_day_iso(int(different[0]))}"
+        )
+    checks = (
+        ("bars", bar_count, daily["bars"].to_numpy(dtype=np.float64)),
+        ("gross", gross, daily["gross"].to_numpy(dtype=np.float64)),
+        ("cost", cost, daily["cost"].to_numpy(dtype=np.float64)),
+        ("net", gross - cost, daily["net"].to_numpy(dtype=np.float64)),
+    )
+    for name, mine, theirs in checks:
+        agree = _agree(mine, theirs)
+        if not agree.all():
+            at = int(np.flatnonzero(~agree)[0])
+            raise ScanError(
+                f"reconstruction: {where} day {_day_iso(int(days[at]))} {name} rebuilt {mine[at]!r}, "
+                f"daily.parquet has {theirs[at]!r}"
+            )
+
+
+GAP_KINDS = ("a", "b", "c")
+
+
+@dataclass(frozen=True)
+class Gap:
+    """A stretch of time in which a coin's funding holds no settlement although one was due.
+
+    `first` and `last` are the first and the last millisecond of the gap, both inside it. A gap that the text of
+    Amendment 1 closes at one end and opens at the other is given here by the nearest millisecond inside.
+    """
+
+    kind: str
+    first: int
+    last: int
+
+
+def _funding_times(funding: pd.DataFrame) -> tuple[list[int], list[int | None]]:
+    """The settlement times rounded to the hour as `measures.trade_funding` rounds them, increasing, with the stated
+    interval of each row in ms (None when the row states none)."""
+    rounded = ((funding["time"].to_numpy(dtype=np.int64) + HOUR_MS // 2) // HOUR_MS) * HOUR_MS
+    order = np.argsort(rounded, kind="mergesort")
+    hours = funding["intervalHours"].to_numpy(dtype=np.float64)[order]
+    stated = [None if math.isnan(h) else int(round(h * HOUR_MS)) for h in hours.tolist()]
+    return rounded[order].tolist(), stated
+
+
+def funding_gaps(funding: pd.DataFrame, first_open_ms: int, last_close_ms: int) -> list[Gap]:
+    """The gaps of one coin's funding frame (Amendment 1, A1.1). This function alone decides what a gap is.
+
+    `first_open_ms` is the open of the coin's first perp 1h bar in the run and `last_close_ms` the close of its last.
+    Settlement times are rounded to the hour. A row without a stated interval has `DEFAULT_FUNDING_HOURS`.
+    (a) Consecutive settlements s1 < s2 with s2 - s1 longer than L, the longer of their two intervals: [s1 + L, s2).
+    (b) The first settlement f lies more than its interval I after the first open B: (B, f - I].
+    (c) The last close C lies at least the interval I of the last settlement s after s: [s + I, C], except that when
+    C is the end of exploration the instant C is not part of the gap. A frame with no row is one gap of kind (b) over
+    the whole span of the bars, a case the text does not name.
+    """
+    if len(funding) == 0:
+        return [Gap("b", first_open_ms + 1, last_close_ms)]
+    times, stated = _funding_times(funding)
+    default = DEFAULT_FUNDING_HOURS * HOUR_MS
+    intervals = [default if value is None else value for value in stated]
+
+    gaps: list[Gap] = []
+    if times[0] - first_open_ms > intervals[0]:
+        gaps.append(Gap("b", first_open_ms + 1, times[0] - intervals[0]))
+    for i in range(1, len(times)):
+        longer = max(intervals[i - 1], intervals[i])
+        if times[i] - times[i - 1] > longer:
+            gaps.append(Gap("a", times[i - 1] + longer, times[i] - 1))
+    if last_close_ms - times[-1] >= intervals[-1]:
+        end = last_close_ms - 1 if last_close_ms == EXPLORE_END_MS else last_close_ms
+        if times[-1] + intervals[-1] <= end:
+            gaps.append(Gap("c", times[-1] + intervals[-1], end))
+    return gaps
+
+
+def funding_flags(funding: pd.DataFrame) -> dict[str, int]:
+    """Rows with no stated interval, and rows that lie closer than their stated interval to the previous row."""
+    if len(funding) == 0:
+        return {"noInterval": 0, "tooClose": 0}
+    times, stated = _funding_times(funding)
+    return {
+        "noInterval": sum(value is None for value in stated),
+        "tooClose": sum(
+            value is not None and times[i] - times[i - 1] < value for i, value in enumerate(stated) if i > 0
+        ),
+    }
+
+
+def _held_days(bar_open: np.ndarray, held: np.ndarray) -> np.ndarray:
+    """The UTC days of the opens of the held bars, as sorted unique day starts in ms."""
+    return np.unique(bar_open[held] // DAY_MS * DAY_MS)
+
+
+def _gap_days(
+    gaps: Sequence[Gap], bar_open: np.ndarray, bar_close: np.ndarray, held: np.ndarray
+) -> dict[str, np.ndarray]:
+    """By kind, the days of the held bars whose (open, close] meets a gap."""
+    found: dict[str, list[np.ndarray]] = {kind: [] for kind in GAP_KINDS}
+    for gap in gaps:
+        meets = held & (np.maximum(bar_open + 1, gap.first) <= np.minimum(bar_close, gap.last))
+        found[gap.kind].append(_held_days(bar_open, meets))
+    return {kind: np.unique(np.concatenate(parts)) if parts else np.empty(0, np.int64) for kind, parts in found.items()}
+
+
+@dataclass(frozen=True)
+class _CoinDays:
+    """One coin: its days, net and drift-free net per day, its held days and its uncovered days by kind of gap."""
+
+    days: np.ndarray
+    net: np.ndarray
+    net_free: np.ndarray
+    held_days: np.ndarray
+    uncovered_days: dict[str, np.ndarray]
+    flags: dict[str, int]
+
+
+def _coin_days(
+    record_id: str,
+    symbol: str,
+    bars: pd.DataFrame,
+    cost: float,
+    rows: pd.DataFrame,
+    funding: pd.DataFrame,
+    daily: pd.DataFrame,
+    step_ms: int,
+    span: tuple[int, int],
+) -> _CoinDays:
+    where = f"{record_id} {symbol}"
+    try:
+        logged = bar_returns(rows, bars, cost)
+    except ValueError as exc:
+        raise ScanError(f"reconstruction: the trades of {where} do not fit the bars: {exc}") from exc
+
+    n = len(bars)
+    open_time = bars["openTime"].to_numpy(dtype=np.int64)
+    opens = bars["open"].to_numpy(dtype=np.float64)
+    closes = bars["close"].to_numpy(dtype=np.float64)
+    # A bar's log return is open to open, and for the last bar open to close: the return `bar_returns` charges a
+    # trade that is marked open at the end of the data.
+    r = np.empty(n, dtype=np.float64)
+    r[:-1] = np.log(opens[1:] / opens[:-1])
+    r[-1] = np.log(closes[-1] / opens[-1])
+    sign = rows["sign"].to_numpy(dtype=np.int64)
+    entry = rows["entryIdx"].to_numpy(dtype=np.int64)
+    leave = rows["exitIdx"].to_numpy(dtype=np.int64)
+    marked = rows["markedOpen"].to_numpy(dtype=bool)
+    position = _holding(n, entry, leave, marked, sign)
+    side_cost = np.zeros(n, dtype=np.float64)
+    np.add.at(side_cost, entry, float(cost))
+    np.add.at(side_cost, leave, float(cost))
+    log_gross = position * r
+
+    # The rebuild must equal the study's own per bar figures, and then the daily rows that it wrote.
+    for name, mine, theirs in (
+        ("gross", log_gross, logged["gross"].to_numpy(dtype=np.float64)),
+        ("cost", side_cost, logged["cost"].to_numpy(dtype=np.float64)),
+    ):
+        agree = _agree(mine, theirs)
+        if not agree.all():
+            bar = int(np.flatnonzero(~agree)[0])
+            raise ScanError(
+                f"reconstruction: {where} bar {bar} ({_day_iso(int(open_time[bar]) // DAY_MS * DAY_MS)}) {name} "
+                f"rebuilt {mine[bar]!r}, atlas.bar_returns gives {theirs[bar]!r}"
+            )
+    day = open_time // DAY_MS * DAY_MS
+    days, (gross_sum, cost_sum, bar_count) = _sum_by_day(day, log_gross, side_cost, np.ones(n, dtype=np.float64))
+    _check_daily(where, days, gross_sum, cost_sum, bar_count, daily)
+
+    # exp(r) - 1 as `expm1`, the same number. Drift-free: each bar's return less the coin's mean over all its bars.
+    simple = np.expm1(r)
+    drift = float(np.mean(simple))
+    _, (term, term_free) = _sum_by_day(day, position * simple - side_cost, position * (simple - drift) - side_cost)
+
+    charges = _funding_matches(rows, funding, record_id, symbol)
+    charge_day = charges.time // DAY_MS * DAY_MS
+    paid_days, inverse = np.unique(charge_day, return_inverse=True)
+    paid = np.bincount(inverse, weights=charges.charge, minlength=len(paid_days)).astype(np.float64)
+
+    coin_days = np.union1d(days, paid_days)
+    net = np.zeros(len(coin_days), dtype=np.float64)
+    net_free = np.zeros(len(coin_days), dtype=np.float64)
+    at = np.searchsorted(coin_days, days)
+    net[at] += term
+    net_free[at] += term_free
+    at_paid = np.searchsorted(coin_days, paid_days)
+    net[at_paid] -= paid
+    net_free[at_paid] -= paid
+
+    # A bar closes at the next open, the last bar one step after its own. It is held when a trade holds it.
+    bar_close = np.empty(n, dtype=np.int64)
+    bar_close[:-1] = open_time[1:]
+    bar_close[-1] = open_time[-1] + step_ms
+    held = _holding(n, entry, leave, marked, None) > 0
+    gaps = funding_gaps(funding, span[0], span[1])
+    return _CoinDays(
+        coin_days,
+        net,
+        net_free,
+        _held_days(open_time, held),
+        _gap_days(gaps, open_time, bar_close, held),
+        funding_flags(funding),
+    )
+
+
+def build_series(
+    record_id: str,
+    bars: Mapping[str, pd.DataFrame],
+    costs: Mapping[str, float],
+    funding: Mapping[str, pd.DataFrame],
+    trades: pd.DataFrame,
+    daily: pd.DataFrame,
+    step_ms: int,
+    hour_span: Mapping[str, tuple[int, int]],
+) -> SeriesBuild:
+    """The series of one record on its perp segment, rebuilt from the run's bars, trades and funding.
+
+    `trades` and `daily` hold the rows of this record and era only, as `trades.parquet` and `daily.parquet` wrote
+    them. The segment's coins, N and the days come from `daily`: a coin with no trade is absent from `trades` and is
+    still one of the N. The rebuilt log figures are checked against `daily` coin by coin and day by day, so a series
+    that does not match the way the study scored the record is never returned. `step_ms` is the bar length and
+    `hour_span` gives each coin's first perp 1h open and last perp 1h close, the reference of the funding gaps.
+    """
+    coins = tuple(sorted(str(symbol) for symbol in daily["symbol"].unique()))
+    if not coins:
+        raise ScanError(f"reconstruction: daily.parquet holds no row of {record_id}")
+    if set(coins) != set(bars):
+        raise ScanError(
+            f"reconstruction: the coins of {record_id} in daily.parquet {list(coins)} are not the coins of the "
+            f"reloaded segment {sorted(bars)}"
+        )
+    parts: dict[str, _CoinDays] = {}
+    for symbol in coins:
+        parts[symbol] = _coin_days(
+            record_id,
+            symbol,
+            bars[symbol],
+            float(costs[symbol]),
+            trades[trades["symbol"] == symbol].reset_index(drop=True),
+            funding[symbol],
+            daily[daily["symbol"] == symbol].reset_index(drop=True),
+            step_ms,
+            hour_span[symbol],
+        )
+    days = np.unique(np.concatenate([part.days for part in parts.values()]))
+    values = np.zeros(len(days), dtype=np.float64)
+    free = np.zeros(len(days), dtype=np.float64)
+    for part in parts.values():
+        at = np.searchsorted(days, part.days)
+        values[at] += part.net / len(coins)
+        free[at] += part.net_free / len(coins)
+    return SeriesBuild(
+        coins=coins,
+        days=days,
+        values=values,
+        drift_free=free,
+        held_coin_days=sum(len(part.held_days) for part in parts.values()),
+        uncovered_coin_days=sum(
+            len(np.unique(np.concatenate(list(p.uncovered_days.values())))) for p in parts.values()
+        ),
+        uncovered_by_kind={kind: sum(len(p.uncovered_days[kind]) for p in parts.values()) for kind in GAP_KINDS},
+        funding_flags={
+            symbol: dict(part.flags)
+            for symbol, part in parts.items()
+            if part.flags["noInterval"] or part.flags["tooClose"]
+        },
+    )
+
+
+# The conditions of C1.
+
+
+@dataclass(frozen=True)
+class Item:
+    """One condition for one cell: `pass`, `fail` or `n/a`, with its figure and, where useful, a note."""
+
+    outcome: str
+    figure: dict[str, Any] = field(default_factory=dict)
+    note: str = ""
+
+    def as_json(self) -> dict[str, Any]:
+        return {"outcome": self.outcome, "figure": _clean(self.figure), "note": self.note}
+
+
+def _clean(value: Any) -> Any:
+    """JSON-safe copy: NaN and infinite numbers become None, numpy numbers become Python numbers."""
+    if isinstance(value, dict):
+        return {str(key): _clean(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_clean(item) for item in value]
+    if isinstance(value, (np.floating, float)):
+        number = float(value)
+        return number if math.isfinite(number) else None
+    if isinstance(value, np.integer):
+        return int(value)
+    if isinstance(value, np.bool_):
+        return bool(value)
+    return value
+
+
+def _sign(value: float) -> int:
+    return int(np.sign(value))
+
+
+def _no_series(series: SeriesBuild, name: str) -> str:
+    return (
+        f"{name} has no series: {series.uncovered_coin_days} of {series.held_coin_days} held coin-days "
+        f"({series.uncovered_share:.2%}) lie inside gaps of the funding data, over the "
+        f"{UNCOVERED_MAX_PERCENT}% limit"
+    )
+
+
+def item_1(p: float | None) -> Item:
+    """The cell's `p` against its registered null on the perp segment is at most 0.01."""
+    if p is None or not math.isfinite(p):
+        return Item("fail", {"p": p}, "the run logged no p for the perp segment")
+    return Item("pass" if p <= NULL_P_MAX else "fail", {"p": p, "max": NULL_P_MAX})
+
+
+def probability_qualifies(probability: float) -> bool:
+    """A deflated Sharpe probability of at least 0.95 qualifies. A probability that is not a number does not."""
+    return not math.isnan(probability) and probability >= DEFLATED_MIN
+
+
+def item_2(drift_free: np.ndarray, trials: int, program_count: int) -> tuple[Item, float | None]:
+    """Selection: the deflated Sharpe probability of the drift-free series, and the Sharpe minus the benchmark.
+
+    Called in daily units with the variance of Amendment 4.2 of lock M, as clause C1 states. The second figure
+    is the order key of the qualifying cells, None when the call cannot be made.
+    """
+    length = len(drift_free)
+    if length < 2:
+        return Item("fail", {"days": length}, "the drift-free series is shorter than 2 days"), None
+    sharpe = r4_stats.per_period_sharpe(drift_free)
+    skewness = r4_stats.sample_skewness(drift_free)
+    kurtosis = r4_stats.sample_kurtosis(drift_free)
+    lam = r4_stats.long_run_variance_factor(drift_free)
+    variance = lam / (length - 1)
+
+    def call(num_trials: int) -> tuple[float, float]:
+        return r4_stats.deflated_sharpe(
+            observed_sharpe=sharpe,
+            num_trials=num_trials,
+            variance_of_trial_sharpes=variance,
+            n_observations=length,
+            skewness=skewness,
+            kurtosis=kurtosis,
+            lam=lam,
+        )
+
+    benchmark, probability = call(trials)
+    program_benchmark, program_probability = call(program_count + trials)
+    figure = {
+        "observedSharpe": sharpe,
+        "benchmark": benchmark,
+        "sharpeMinusBenchmark": sharpe - benchmark,
+        "probability": probability,
+        "minProbability": DEFLATED_MIN,
+        "numTrials": trials,
+        "days": length,
+        "skewness": skewness,
+        "kurtosis": kurtosis,
+        "lam": lam,
+        "varianceOfTrialSharpes": variance,
+        "programCount": program_count,
+        "probabilityAtProgramCount": program_probability,
+        "benchmarkAtProgramCount": program_benchmark,
+        "programCountNote": f"the probability at the program count plus N {DOES_NOT_DECIDE}",
+    }
+    note = "" if not math.isnan(probability) else "the probability is not a number, so the cell does not qualify"
+    outcome = "pass" if probability_qualifies(probability) else "fail"
+    return Item(outcome, figure, note), sharpe - benchmark
+
+
+def item_3(values: np.ndarray, arm: SeriesBuild | None) -> Item:
+    """The mean of the series has the same sign as the mean of the series of the one-bar delay arm."""
+    if arm is None:
+        return Item("fail", {}, "the run holds no delay arm of this cell")
+    if not arm.has_series:
+        return Item("fail", {"uncoveredShare": arm.uncovered_share}, _no_series(arm, "the delay arm"))
+    mine, theirs = float(np.mean(values)), float(np.mean(arm.values))
+    figure = {"meanCell": mine, "meanDelayArm": theirs}
+    same = _sign(mine) != 0 and _sign(mine) == _sign(theirs)
+    return Item("pass" if same else "fail", figure)
+
+
+def _years(days: np.ndarray) -> np.ndarray:
+    return days.astype("datetime64[ms]").astype("datetime64[Y]").astype(np.int64) + 1970
+
+
+def item_4(days: np.ndarray, values: np.ndarray) -> Item:
+    """The mean keeps its sign in two thirds (rounded up) of the calendar years with 180 days, three years at least."""
+    years = _years(days)
+    overall = _sign(float(np.mean(values)))
+    kept = [int(y) for y in np.unique(years) if int((years == y).sum()) >= MIN_YEAR_DAYS]
+    means = {y: float(np.mean(values[years == y])) for y in kept}
+    agree = sum(1 for y in kept if overall != 0 and _sign(means[y]) == overall)
+    needed = (2 * len(kept) + 2) // 3
+    figure = {
+        "years": {str(y): {"days": int((years == y).sum()), "mean": means[y]} for y in kept},
+        "yearsHeld": len(kept),
+        "yearsAgreeing": agree,
+        "yearsNeeded": needed,
+        "minYears": MIN_YEARS,
+    }
+    if len(kept) < MIN_YEARS:
+        return Item("fail", figure, f"fewer than {MIN_YEARS} calendar years hold {MIN_YEAR_DAYS} days")
+    if overall == 0:
+        return Item("fail", figure, "the overall mean is zero")
+    return Item("pass" if agree >= needed else "fail", figure)
+
+
+def item_5(p_sign: float | None) -> Item:
+    """Where the study gives a sign surrogate figure: `pSign` is at most 0.05. Where it gives none: not applicable."""
+    if p_sign is None:
+        return Item("n/a", {}, "the study gives no sign surrogate figure for this cell")
+    return Item("pass" if p_sign <= SIGN_P_MAX else "fail", {"pSign": p_sign, "max": SIGN_P_MAX})
+
+
+def bootstrap_p(difference: np.ndarray, resamples: int | None = None) -> tuple[float, float]:
+    """One-sided p of the mean of `difference` and that mean, by the stationary bootstrap of its centred values.
+
+    One generator is made from `SEED` and passed to every call of `stationary_bootstrap_indices` in order, so the
+    resamples differ. p is (1 + the count of resampled means at or above the observed mean) / (resamples + 1).
+    """
+    count_draws = RESAMPLES if resamples is None else resamples
+    n = len(difference)
+    observed = float(np.mean(difference))
+    centred = difference - observed
+    rng = np.random.default_rng(SEED)
+    at_or_above = 0
+    for _ in range(count_draws):
+        indices = r4_stats.stationary_bootstrap_indices(n, MEAN_BLOCK_DAYS, rng)
+        if float(np.mean(centred[indices])) >= observed:
+            at_or_above += 1
+    return (1 + at_or_above) / (count_draws + 1), observed
+
+
+def item_6(cell: SeriesBuild, baseline: SeriesBuild | None) -> Item:
+    """The daily difference from the baseline of the same timeframe and era has a one-sided p of at most 0.05."""
+    if baseline is None:
+        return Item("fail", {}, "the run holds no baseline of this timeframe")
+    if not baseline.has_series:
+        return Item("fail", {"uncoveredShare": baseline.uncovered_share}, _no_series(baseline, "the baseline"))
+    _, mine, theirs = np.intersect1d(cell.days, baseline.days, return_indices=True)
+    if len(mine) < 2:
+        return Item("fail", {"commonDays": len(mine)}, "fewer than 2 common days with the baseline")
+    p, observed = bootstrap_p(cell.values[mine] - baseline.values[theirs])
+    figure = {
+        "p": p,
+        "max": BASELINE_P_MAX,
+        "meanDifference": observed,
+        "commonDays": len(mine),
+        "resamples": RESAMPLES,
+        "meanBlockDays": MEAN_BLOCK_DAYS,
+        "seed": SEED,
+    }
+    return Item("pass" if p <= BASELINE_P_MAX else "fail", figure)
+
+
+def item_7(spec: StudySpec, config: Mapping[str, Any]) -> Item:
+    """A fitted model has its refit schedule, penalty grid and training window in the config that the run hashes."""
+    if not spec.fitted:
+        return Item("n/a", {}, "not a fitted model: there is no refit schedule, penalty grid or training window")
+    missing = [key for key in spec.fitted_keys if key not in config]
+    return Item("pass" if not missing else "fail", {"keys": list(spec.fitted_keys), "missing": missing})
+
+
+def sealed_power(sharpe: float) -> float:
+    """Normal-approximation power of one sealed read at level 0.01 on the sealed days, at a daily Sharpe."""
+    return r4_stats.normal_cdf(sharpe * math.sqrt(SEALED_DAYS) - SEALED_LEVEL_Z)
+
+
+# Which run.
+
+
+@dataclass(frozen=True)
+class RunPick:
+    """A complete run of a study: its rows in the run log, in order."""
+
+    run_id: str
+    rows: tuple[dict[str, Any], ...]
+
+    @property
+    def commit(self) -> str:
+        return str(self.rows[0]["commit"])
+
+    @property
+    def config_hash(self) -> str:
+        return str(self.rows[0]["configHash"])
+
+
+def complete_runs(out_root: Path, logged_name: str) -> list[RunPick]:
+    """The runs of a study, in the order of `runs.jsonl`, that scored every charged cell at one commit.
+
+    A run is complete when every row is ok, all rows share one commit, and every planned record of kind trial or
+    control (as its intent line wrote them) has a row.
+    """
+    rows, _ = runlog.read_jsonl(out_root / runlog.RUNS_FILE)
+    intents, _ = runlog.read_jsonl(out_root / runlog.INTENTS_FILE)
+    planned = {
+        str(line.get("runId")): {
+            str(item.get("recordId"))
+            for item in line.get("planned", [])
+            if isinstance(item, dict) and item.get("kind") in runlog.CHARGED_KINDS
+        }
+        for line in intents
+        if line.get("study") == logged_name
+    }
+    by_run: dict[str, list[dict[str, Any]]] = {}
+    for row in rows:
+        if row.get("study") == logged_name:
+            by_run.setdefault(str(row.get("runId")), []).append(row)
+    picked = []
+    for run_id, run_rows in by_run.items():
+        charged = {str(row.get("recordId")) for row in run_rows if row.get("status") == "ok"}
+        ok = all(row.get("status") == "ok" for row in run_rows)
+        one_commit = len({row.get("commit") for row in run_rows}) == 1
+        if ok and one_commit and run_id in planned and planned[run_id] <= charged:
+            picked.append(RunPick(run_id, tuple(run_rows)))
+    return picked
+
+
+def charged_in_logs(out_root: Path) -> int:
+    """The run-log count of charged configurations, trials and controls, over every month that appears in the logs."""
+    runs, planned, _ = runlog._load_logs(out_root)
+    months = sorted({entry.time[:7] for entry in (*runs, *planned)})
+    return sum(runlog.ledger_count(out_root, month).configurations for month in months)
+
+
+def trials_of(out_root: Path) -> tuple[int, int, int]:
+    """N for item 2 with its two parts: the planned charged cells of every registered study, the logged count."""
+    planned = sum(spec.planned_cells for spec in STUDIES.values())
+    logged = charged_in_logs(out_root)
+    return max(planned, logged), planned, logged
+
+
+def verify_artifacts(run_dir: Path, run: RunPick) -> list[dict[str, Any]]:
+    """Check `result.json` against the run log and every artifact against its hash. Names the file that fails."""
+    path = run_dir / RESULT_FILE
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ScanError(f"{path} is unreadable: {exc}") from exc
+    if payload.get("runId") != run.run_id or payload.get("rows") != list(run.rows):
+        raise ScanError(f"{path} disagrees with the rows of run {run.run_id} in runs.jsonl")
+    artifacts = payload.get("artifacts")
+    if not isinstance(artifacts, list):
+        raise ScanError(f"{path} lists no artifacts")
+    root = run_dir.resolve()
+    checked = []
+    for entry in artifacts:
+        target = (run_dir / str(entry["path"])).resolve()
+        if root not in target.parents or not target.is_file():
+            raise ScanError(f"artifact {entry['path']} of run {run.run_id} is missing from {run_dir}")
+        if r4_data.sha256_file(target) != entry["sha256"]:
+            raise ScanError(f"artifact {entry['path']} of run {run.run_id} does not match its hash in {RESULT_FILE}")
+        checked.append({"path": entry["path"], "sha256": entry["sha256"]})
+    listed = {entry["path"] for entry in checked}
+    for name in (m1_atlas.DAILY_FILE, m1_atlas.TRADES_FILE):
+        if name not in listed:
+            raise ScanError(f"run {run.run_id} lists no artifact {name}")
+    return checked
+
+
+# The scan of one run.
+
+
+@dataclass
+class CellOutcome:
+    """One cell after the scan: `excluded` (never nominated), `ineligible` (no series) or `eligible` with its items."""
+
+    spec: CellSpec
+    status: str
+    reason: str = ""
+    items: dict[int, Item] = field(default_factory=dict)
+    series: dict[str, Any] = field(default_factory=dict)
+    arm_series: dict[str, Any] = field(default_factory=dict)
+    baseline_series: dict[str, Any] = field(default_factory=dict)
+    excess: float | None = None
+    sharpe: float | None = None
+    first_run_qualifies: bool | None = None
+    blocked: str = ""
+
+    @property
+    def qualifies(self) -> bool:
+        """Eligible, every applicable item passed, and, with a replacement run, qualifying in the first run too."""
+        passed = all(item.outcome in ("pass", "n/a") for item in self.items.values())
+        return self.status == "eligible" and passed and not self.blocked
+
+    @property
+    def first_failed(self) -> int | None:
+        return next((number for number, item in sorted(self.items.items()) if item.outcome == "fail"), None)
+
+
+@dataclass(frozen=True)
+class RunEvaluation:
+    run: RunPick
+    artifacts: list[dict[str, Any]]
+    datasets: list[dict[str, str]]
+    outcomes: dict[str, CellOutcome]
+    funding_checks: dict[str, dict[str, int]] = field(default_factory=dict)
+
+
+def _figure_of(row: Mapping[str, Any]) -> Mapping[str, Any] | None:
+    return next((fig for fig in row.get("figures", []) if fig.get("label") == "perp"), None)
+
+
+def _series_figures(series: SeriesBuild) -> dict[str, Any]:
+    return {
+        "coins": series.n_coins,
+        "days": len(series.days),
+        "firstDay": _day_iso(int(series.days[0])) if len(series.days) else None,
+        "lastDay": _day_iso(int(series.days[-1])) if len(series.days) else None,
+        "mean": float(np.mean(series.values)) if len(series.days) else None,
+        "dailySharpe": r4_stats.per_period_sharpe(series.values),
+        "heldCoinDays": series.held_coin_days,
+        "uncoveredCoinDays": series.uncovered_coin_days,
+        "uncoveredCoinDaysByKind": dict(series.uncovered_by_kind),
+        "fundingRowFlags": {symbol: dict(counts) for symbol, counts in series.funding_flags.items()},
+        "uncoveredShare": series.uncovered_share,
+    }
+
+
+def evaluate_run(
+    out_root: Path,
+    spec: StudySpec,
+    run: RunPick,
+    *,
+    trials: int,
+    program_count: int,
+    listed_before: set[str],
+    closed: Sequence[str],
+) -> RunEvaluation:
+    """Verify one run, reload what it read, rebuild every series and judge every cell."""
+    run_dir = out_root / "runs" / spec.logged_name / run.run_id
+    artifacts = verify_artifacts(run_dir, run)
+
+    config = spec.config_of(run_dir)
+    try:
+        hashed = runner.config_hash(config)
+    except runner.RunnerError as exc:
+        raise ScanError(f"the config of run {run.run_id} is not a valid config: {exc}") from exc
+    if hashed != run.config_hash:
+        raise ScanError(f"the config printed in the report of run {run.run_id} does not give its configHash")
+    try:
+        datasets = runner.fingerprint(config["datasets"])
+    except runner.RunnerError as exc:
+        raise ScanError(f"dataset fingerprint of run {run.run_id}: {exc}") from exc
+    recorded = [dict(entry) for entry in run.rows[0]["datasets"]]
+    if datasets != recorded:
+        changed = sorted({d["id"] for d in datasets} ^ {d["id"] for d in recorded}) or [
+            d["id"] for d, r in zip(datasets, recorded, strict=True) if d != r
+        ]
+        raise ScanError(f"the datasets {changed} do not have the fingerprints that run {run.run_id} recorded")
+
+    market = spec.load(config, run.rows[0])
+    trades = pq.read_table(run_dir / m1_atlas.TRADES_FILE).to_pandas()
+    daily = pq.read_table(run_dir / m1_atlas.DAILY_FILE).to_pandas()
+    trades = trades[trades["era"] == "perp"]
+    daily = daily[daily["era"] == "perp"]
+    rows = {str(row["recordId"]): row for row in run.rows}
+
+    built: dict[str, SeriesBuild] = {}
+
+    def series_of(record_id: str, timeframe: str) -> SeriesBuild:
+        if record_id not in built:
+            built[record_id] = build_series(
+                record_id,
+                market.bars[timeframe],
+                market.costs[timeframe],
+                market.funding,
+                trades[trades["recordId"] == record_id],
+                daily[daily["recordId"] == record_id],
+                INTERVAL_MS[timeframe],
+                market.hour_span,
+            )
+        return built[record_id]
+
+    outcomes: dict[str, CellOutcome] = {}
+    for cell in spec.cells:
+        if cell.record_id not in rows:
+            continue
+        outcome = _judge_cell(cell, spec, rows, config, series_of, market, trials, program_count, listed_before, closed)
+        outcomes[cell.record_id] = outcome
+    checks = {symbol: funding_flags(frame) for symbol, frame in sorted(market.funding.items())}
+    return RunEvaluation(run, artifacts, datasets, outcomes, checks)
+
+
+def _judge_cell(
+    cell: CellSpec,
+    spec: StudySpec,
+    rows: Mapping[str, Mapping[str, Any]],
+    config: Mapping[str, Any],
+    series_of: Callable[[str, str], SeriesBuild],
+    market: Market,
+    trials: int,
+    program_count: int,
+    listed_before: set[str],
+    closed: Sequence[str],
+) -> CellOutcome:
+    row = rows[cell.record_id]
+    if row.get("kind") != "trial":
+        return CellOutcome(cell, "excluded", "not a record of kind trial")
+    if cell.timeframe not in spec.timeframes:
+        count = complete_bars_in_sealed_span(cell.timeframe)
+        return CellOutcome(
+            cell,
+            "excluded",
+            f"{cell.timeframe} gives {count} complete bars inside the sealed span, under the floor of "
+            f"{SEALED_BARS_FLOOR}",
+        )
+    if cell.record_id in listed_before:
+        return CellOutcome(cell, "excluded", "listed by an earlier scan record")
+    if any(fnmatch.fnmatchcase(cell.record_id, pattern) for pattern in closed):
+        return CellOutcome(cell, "excluded", "in a neighbour set that a sealed read closed (closed.json)")
+    figure = _figure_of(row)
+    if figure is None or cell.timeframe not in market.bars:
+        return CellOutcome(cell, "ineligible", "the run holds no perp segment for this cell")
+    series = series_of(cell.record_id, cell.timeframe)
+    figures = _series_figures(series)
+    arm = series_of(cell.arm_id, cell.timeframe) if cell.arm_id in rows else None
+    baseline = series_of(cell.baseline_id, cell.timeframe) if cell.baseline_id in rows else None
+    arm_figures = _series_figures(arm) if arm is not None else {}
+    baseline_figures = _series_figures(baseline) if baseline is not None else {}
+    if not series.has_series:
+        return CellOutcome(
+            cell,
+            "ineligible",
+            _no_series(series, "the cell"),
+            series=figures,
+            arm_series=arm_figures,
+            baseline_series=baseline_figures,
+        )
+
+    two, excess = item_2(series.drift_free, trials, program_count)
+    outcome = CellOutcome(cell, "eligible", series=figures, excess=excess, sharpe=figures["dailySharpe"])
+    outcome.arm_series = arm_figures
+    outcome.baseline_series = baseline_figures
+    outcome.items = {
+        1: item_1(figure.get("p")),
+        2: two,
+        3: item_3(series.values, arm),
+        4: item_4(series.days, series.values),
+        5: item_5(figure.get("extra", {}).get("pSign")),
+        6: item_6(series, baseline),
+        7: item_7(spec, config),
+    }
+    return outcome
+
+
+def combine(first: RunEvaluation, second: RunEvaluation) -> dict[str, CellOutcome]:
+    """A cell qualifies only if it qualifies in both runs. The figures are those of the replacement."""
+    combined: dict[str, CellOutcome] = {}
+    for record_id, outcome in second.outcomes.items():
+        before = first.outcomes.get(record_id)
+        outcome.first_run_qualifies = bool(before is not None and before.qualifies)
+        if outcome.qualifies and not outcome.first_run_qualifies:
+            outcome.blocked = "qualifies in the replacement run but not in the first run"
+        combined[record_id] = outcome
+    return combined
+
+
+def ordered_qualifying(outcomes: Mapping[str, CellOutcome]) -> list[CellOutcome]:
+    """The qualifying cells, largest Sharpe minus benchmark first, ties by record id ascending."""
+    qualifying = [outcome for outcome in outcomes.values() if outcome.qualifies]
+    return sorted(qualifying, key=lambda o: (-(o.excess if o.excess is not None else -math.inf), o.spec.record_id))
+
+
+# Earlier scans and exclusions.
+
+
+def _listed_before(out_root: Path, study: str) -> set[str]:
+    listed: set[str] = set()
+    for path in sorted((out_root / SCANS_DIR).glob(f"*/{SCAN_JSON}")):
+        if path.parent.name == study:
+            continue
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+            listed.update(str(entry["recordId"]) for entry in payload["qualifying"])
+        except (OSError, json.JSONDecodeError, KeyError, TypeError) as exc:
+            raise ScanError(f"the earlier scan record {path} is unreadable: {exc}") from exc
+    return listed
+
+
+def _closed_patterns(folder: Path) -> list[str]:
+    path = folder / CLOSED_FILE
+    if not path.exists():
+        return []
+    try:
+        patterns = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ScanError(f"{path} is unreadable: {exc}") from exc
+    if not isinstance(patterns, list) or not all(isinstance(item, str) for item in patterns):
+        raise ScanError(f"{path} must be a JSON list of record id strings or fnmatch patterns")
+    return patterns
+
+
+# Output.
+
+
+def _cell_json(outcome: CellOutcome) -> dict[str, Any]:
+    cell = outcome.spec
+    out: dict[str, Any] = {
+        "recordId": cell.record_id,
+        "family": cell.family,
+        "parameter": cell.parameter,
+        "timeframe": cell.timeframe,
+        "delayArm": cell.arm_id,
+        "baseline": cell.baseline_id,
+        "status": outcome.status,
+        "reason": outcome.reason,
+        "qualifies": outcome.qualifies,
+        "blockedByFirstRun": outcome.blocked or None,
+        "series": _clean(outcome.series),
+        "delayArmSeries": _clean(outcome.arm_series),
+        "baselineSeries": _clean(outcome.baseline_series),
+        "sharpeMinusBenchmark": _clean(outcome.excess),
+        "items": {str(number): item.as_json() for number, item in sorted(outcome.items.items())},
+    }
+    if outcome.first_run_qualifies is not None:
+        out["qualifiesInFirstRun"] = outcome.first_run_qualifies
+    return out
+
+
+def _fmt(value: Any) -> str:
+    if value is None:
+        return "n/a"
+    if isinstance(value, float):
+        return f"{value:.6g}"
+    return str(value)
+
+
+def _table(headers: Sequence[str], rows: Sequence[Sequence[Any]]) -> list[str]:
+    lines = [f"| {' | '.join(headers)} |", f"| {' | '.join('---' for _ in headers)} |"]
+    lines.extend(f"| {' | '.join(_fmt(cell) for cell in row)} |" for row in rows)
+    return lines
+
+
+def _first_failure(outcome: CellOutcome) -> list[Any]:
+    """The first item a cell failed and why, as two table cells."""
+    number = outcome.first_failed
+    if number is None:
+        return ["replacement run", outcome.blocked]
+    item = outcome.items[number]
+    figure = "; ".join(f"{key} {_fmt(value)}" for key, value in item.figure.items() if isinstance(value, (int, float)))
+    return [number, item.note or figure]
+
+
+def render_markdown(
+    record: Mapping[str, Any], outcomes: Mapping[str, CellOutcome], order: Sequence[CellOutcome]
+) -> str:
+    """The same record as `scan.json`, for a reader. Its first line is the mark."""
+    lines = [runlog.MARK, "", f"# Scan of {record['study']}", ""]
+    nominee = record["nominee"]
+    if nominee is None:
+        lines.append(NO_CANDIDATE)
+    else:
+        lines.append(f"Nominated for a sealed read: {nominee['recordId']}")
+        power = nominee["power"]
+        lines.extend(
+            [
+                "",
+                f"Power of one sealed read at level 0.01 on {SEALED_DAYS} days (normal approximation, {INFORMS}):",
+                "",
+                *_table(
+                    ["Daily Sharpe", "Power"],
+                    [
+                        [power["sharpe"], power["power"]],
+                        [power["halfSharpe"], power["halfPower"]],
+                    ],
+                ),
+            ]
+        )
+    lines.extend(
+        [
+            "",
+            "## Run read",
+            "",
+            *_table(
+                ["Field", "Value"],
+                [
+                    ["run", record["runId"]],
+                    ["commit", record["commit"]],
+                    ["config hash", record["configHash"]],
+                    ["replacement run", (record["replacement"] or {}).get("runId")],
+                    ["defect note", (record["replacement"] or {}).get("defectNote")],
+                    ["N (deciding)", record["trials"]["deciding"]],
+                    ["N, planned in the registry", record["trials"]["planned"]],
+                    ["N, charged in the run logs", record["trials"]["logged"]],
+                    ["program count given", record["programCount"]],
+                    ["seed", record["seed"]],
+                    ["time of the scan", record["time"]],
+                ],
+            ),
+            "",
+            "## Qualifying cells, in order",
+            "",
+        ]
+    )
+    if order:
+        rows = []
+        for rank, outcome in enumerate(order, start=1):
+            two = outcome.items[2].figure
+            rows.append(
+                [
+                    rank,
+                    outcome.spec.record_id,
+                    outcome.excess,
+                    two["probability"],
+                    two["probabilityAtProgramCount"],
+                    outcome.items[6].figure["p"],
+                ]
+            )
+        lines.extend(
+            _table(
+                [
+                    "Rank",
+                    "Record",
+                    "Sharpe minus benchmark",
+                    "Probability",
+                    f"Probability at the program count ({DOES_NOT_DECIDE})",
+                    "Baseline p",
+                ],
+                rows,
+            )
+        )
+    else:
+        lines.append("None.")
+    others = [o for o in outcomes.values() if o.status == "eligible" and not o.qualifies]
+    lines.extend(["", "## Other eligible cells, with the first item each failed", ""])
+    if others:
+        lines.extend(
+            _table(
+                ["Record", "First item failed", "Reason"],
+                [[o.spec.record_id, *_first_failure(o)] for o in sorted(others, key=lambda o: o.spec.record_id)],
+            )
+        )
+    else:
+        lines.append("None.")
+    lines.extend(["", "## Cells with no series or never nominated", ""])
+    rest = [o for o in outcomes.values() if o.status != "eligible"]
+    if rest:
+        lines.extend(
+            _table(
+                ["Record", "Status", "Reason"],
+                [[o.spec.record_id, o.status, o.reason] for o in sorted(rest, key=lambda o: o.spec.record_id)],
+            )
+        )
+    else:
+        lines.append("None.")
+    lines.extend(["", "## Held and uncovered coin-days, by kind of gap in the funding data", ""])
+    coverage = []
+    for outcome in sorted(outcomes.values(), key=lambda o: o.spec.record_id):
+        for role, record_id, figures in (
+            ("cell", outcome.spec.record_id, outcome.series),
+            ("delay arm", outcome.spec.arm_id, outcome.arm_series),
+            ("baseline", outcome.spec.baseline_id, outcome.baseline_series),
+        ):
+            if figures:
+                kinds = figures["uncoveredCoinDaysByKind"]
+                coverage.append(
+                    [
+                        outcome.spec.record_id,
+                        role,
+                        record_id,
+                        figures["heldCoinDays"],
+                        figures["uncoveredCoinDays"],
+                        kinds["a"],
+                        kinds["b"],
+                        kinds["c"],
+                        "; ".join(
+                            f"{symbol} {c['noInterval']}/{c['tooClose']}"
+                            for symbol, c in figures["fundingRowFlags"].items()
+                        )
+                        or None,
+                    ]
+                )
+    lines.extend(
+        _table(
+            [
+                "Cell",
+                "Role",
+                "Record",
+                "Held",
+                "Uncovered",
+                "Kind a",
+                "Kind b",
+                "Kind c",
+                "Flagged funding rows (no interval/too close)",
+            ],
+            coverage,
+        )
+        if coverage
+        else ["None."]
+    )
+    lines.extend(["", "## Funding data of the run", "", record["fundingFrame"], ""])
+    lines.extend(
+        _table(
+            ["Coin", "Rows without a stated interval", "Rows closer than their stated interval"],
+            [[symbol, c["noInterval"], c["tooClose"]] for symbol, c in record["fundingRowChecks"].items()],
+        )
+        if record["fundingRowChecks"]
+        else ["None."]
+    )
+    counts = record["counts"]
+    lines.extend(
+        [
+            "",
+            "## Counts",
+            "",
+            *_table(["Count", "Cells"], [[name, value] for name, value in counts.items()]),
+            "",
+            "Item 7 is not applicable: this study fits no model."
+            if not record["fitted"]
+            else "Item 7 was checked against the config of the run.",
+            "",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def _read_replacement(
+    picks: list[RunPick], first: RunPick, replacement: str | None, note: str | None
+) -> RunPick | None:
+    if replacement is None and note is None:
+        return None
+    if replacement is None or note is None or not note.strip():
+        raise ScanError("--replacement and a non-empty --defect-note go together")
+    ids = [pick.run_id for pick in picks]
+    if replacement not in ids:
+        raise ScanError(f"{replacement} is not a complete run of the study in runs.jsonl")
+    if ids.index(replacement) <= ids.index(first.run_id):
+        raise ScanError(f"{replacement} is not a later complete run than {first.run_id}")
+    return picks[ids.index(replacement)]
+
+
+def run_scan(
+    out_root: str | Path,
+    study: str,
+    program_count: int,
+    *,
+    replacement: str | None = None,
+    defect_note: str | None = None,
+    now: Callable[[], datetime] | None = None,
+) -> tuple[Path, Path]:
+    """Scan one study once and write `scan.json` and `scan.md`. Returns their paths."""
+    root = Path(out_root)
+    if study not in STUDIES:
+        raise ScanError(f"the study {study!r} is not in the registry of the scan {sorted(STUDIES)}")
+    spec = STUDIES[study]
+    if isinstance(program_count, bool) or not isinstance(program_count, int) or program_count < 0:
+        raise ScanError("--program-count must be a whole number of at least 0")
+    folder = root / SCANS_DIR / study
+    if (folder / SCAN_JSON).exists() or (folder / SCAN_MD).exists():
+        raise ScanError(f"a scan record of {study} already exists in {folder}: the scan runs once per module")
+
+    picks = complete_runs(root, spec.logged_name)
+    if not picks:
+        raise ScanError(f"no run of {study} in {root / runlog.RUNS_FILE} scored every charged cell at one commit")
+    first = picks[0]
+    later = _read_replacement(picks, first, replacement, defect_note)
+
+    trials, planned, logged = trials_of(root)
+    listed = _listed_before(root, study)
+    closed = _closed_patterns(folder)
+    options = {"trials": trials, "program_count": program_count, "listed_before": listed, "closed": closed}
+    evaluated_first = evaluate_run(root, spec, first, **options)
+    if later is None:
+        outcomes = evaluated_first.outcomes
+        read = evaluated_first
+    else:
+        read = evaluate_run(root, spec, later, **options)
+        outcomes = combine(evaluated_first, read)
+
+    order = ordered_qualifying(outcomes)
+    nominee = order[0] if order else None
+    status_counts = {
+        "cells": len(outcomes),
+        "excluded": sum(o.status == "excluded" for o in outcomes.values()),
+        "ineligible": sum(o.status == "ineligible" for o in outcomes.values()),
+        "eligible": sum(o.status == "eligible" for o in outcomes.values()),
+        "qualifying": len(order),
+    }
+    clock = now if now is not None else (lambda: datetime.now(UTC))
+    nominee_json = None
+    if nominee is not None:
+        sharpe = float(nominee.sharpe or 0.0)
+        nominee_json = {
+            "recordId": nominee.spec.record_id,
+            "wording": "nominated for a sealed read",
+            "power": {
+                "sharpe": sharpe,
+                "power": sealed_power(sharpe),
+                "halfSharpe": sharpe / 2,
+                "halfPower": sealed_power(sharpe / 2),
+                "days": SEALED_DAYS,
+                "level": 0.01,
+                "note": INFORMS,
+            },
+        }
+    record: dict[str, Any] = {
+        "mark": runlog.MARK,
+        "study": study,
+        "loggedStudy": spec.logged_name,
+        "runId": read.run.run_id,
+        "commit": read.run.commit,
+        "configHash": read.run.config_hash,
+        "firstRun": {"runId": first.run_id, "commit": first.commit, "configHash": first.config_hash},
+        "replacement": None
+        if later is None
+        else {
+            "runId": later.run_id,
+            "commit": later.commit,
+            "configHash": later.config_hash,
+            "defectNote": defect_note,
+        },
+        "artifactHashes": {
+            "firstRun": evaluated_first.artifacts,
+            "replacement": None if later is None else read.artifacts,
+        },
+        "datasetFingerprints": read.datasets,
+        "fundingFrame": FUNDING_FRAME_NOTE,
+        "fundingRowChecks": read.funding_checks,
+        "trials": {"deciding": trials, "planned": planned, "logged": logged},
+        "programCount": program_count,
+        "programCountNote": f"the figure at the program count plus N {DOES_NOT_DECIDE}",
+        "seed": SEED,
+        "resamples": RESAMPLES,
+        "time": clock().astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "cells": [_cell_json(outcomes[cell.record_id]) for cell in spec.cells if cell.record_id in outcomes],
+        "qualifying": [
+            {"recordId": o.spec.record_id, "rank": rank, "sharpeMinusBenchmark": _clean(o.excess)}
+            for rank, o in enumerate(order, start=1)
+        ],
+        "nominee": _clean(nominee_json),
+        "counts": status_counts,
+        "fitted": spec.fitted,
+        "statement": NO_CANDIDATE if nominee is None else "A nominee is nominated for a sealed read, nothing more.",
+    }
+    text_json = json.dumps(record, indent=2, allow_nan=False) + "\n"
+    text_md = render_markdown(record, outcomes, order)
+    folder.mkdir(parents=True, exist_ok=True)
+    paths = (folder / SCAN_JSON, folder / SCAN_MD)
+    for path, text in zip(paths, (text_json, text_md), strict=True):
+        with open(path, "x", encoding="utf-8") as handle:
+            handle.write(text)
+    return paths
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Run the scan. Prints the two paths and one line, and nothing else: no figure goes to the terminal."""
+    parser = argparse.ArgumentParser(prog="python -m sandbox.scan")
+    parser.add_argument("--out-root", required=True)
+    parser.add_argument("--study", required=True)
+    parser.add_argument("--program-count", required=True, type=int)
+    parser.add_argument("--replacement")
+    parser.add_argument("--defect-note")
+    args = parser.parse_args(argv)
+    try:
+        paths = run_scan(
+            args.out_root,
+            args.study,
+            args.program_count,
+            replacement=args.replacement,
+            defect_note=args.defect_note,
+        )
+    except ScanError as exc:
+        print(f"scan refused: {exc}".splitlines()[0], file=sys.stderr)
+        return 2
+    for path in paths:
+        print(path)
+    print("scan written")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
