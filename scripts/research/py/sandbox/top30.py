@@ -16,7 +16,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from sandbox import HISTORY_END
+from sandbox import EXPLORE_END, HISTORY_END
 from sandbox.costs import monthly_volume_ranks
 from sandbox.pulls import daily_panel, open_pull
 
@@ -73,6 +73,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     closes_count = len(ranks.attrs.get("closes", []))
     ranked_symbols_count = int(ranks["symbol"].nunique()) if not ranks.empty else 0
     after_end_rows = int(panel.attrs.get("after_end_rows", 0))
+    sealed_files = int(panel.attrs.get("sealed_files", 0))
+    sealed_rows = int(panel.attrs.get("sealed_rows", 0))
     conflicts = int(panel.attrs.get("conflicts", 0))
 
     print("SANDBOX, exploration, no claim")
@@ -80,6 +82,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     print(f"monthly closes: {closes_count}")
     print(f"symbols ranked at least once: {ranked_symbols_count}")
     print(f"top {args.top} union size: {len(union)}")
+    print(f"sealed from {EXPLORE_END} onward, not read: {sealed_files} files, {sealed_rows} rows")
     print(f"rows at or after the history end: {after_end_rows}")
     print(f"conflicting monthly and daily rows: {conflicts}")
     if after_end_rows > 0:

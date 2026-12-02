@@ -33,7 +33,7 @@ import numpy as np
 import r4
 from r4 import data as r4_data
 from r4 import stats as r4_stats
-from sandbox import HISTORY_END, HISTORY_END_MS, bars, causality, runlog
+from sandbox import EXPLORE_END, EXPLORE_END_MS, HISTORY_END, bars, causality, runlog
 from sandbox.series import as_ms
 
 INPUTS = (
@@ -366,8 +366,10 @@ def validate_plan(planned: Sequence[Planned]) -> None:
             raise RunnerError(f"Record {item.record_id!r}: invalid span: {exc}") from exc
         if int(span_ms[0]) >= int(span_ms[1]):
             raise RunnerError(f"Record {item.record_id!r}: span start must be < end")
-        if int(span_ms[1]) > HISTORY_END_MS:
-            raise RunnerError(f"Record {item.record_id!r}: span ends after the sandbox's history end {HISTORY_END}")
+        if int(span_ms[1]) > EXPLORE_END_MS:
+            raise RunnerError(
+                f"Record {item.record_id!r}: span ends after EXPLORE_END ({EXPLORE_END}), the span after it is sealed"
+            )
 
         if not isinstance(item.input, str) or item.input not in INPUTS:
             raise RunnerError(f"Record {item.record_id!r}: unknown input {item.input!r}")
@@ -589,7 +591,10 @@ def _resolve_artifacts(run_dir: Path, artifacts: Sequence[str]) -> list[dict[str
 
 
 def _refused_by_dataset(refused: dict[str, int], paths: dict[str, Path]) -> dict[str, int]:
-    """Rows refused for the history end, per configured dataset, every dataset named even at zero."""
+    """Counts by file path summed per configured dataset, every dataset named even at zero.
+
+    Used for the rows refused at the history end, and for the rows and files of the sealed span.
+    """
     roots = {ds_id: path.resolve() for ds_id, path in paths.items()}
     counts = {ds_id: 0 for ds_id in sorted(roots)}
     for file_path, count in refused.items():
@@ -607,6 +612,16 @@ def _history_end_lines(after_end: dict[str, int], kinds: dict[str, str]) -> list
         f"PULL DEFECT: dataset {ds_id} holds {count} rows at or after {HISTORY_END}."
         for ds_id, count in after_end.items()
         if count and kinds.get(ds_id) == "sums"
+    ]
+
+
+def _sealed_lines(sealed_files: dict[str, int], sealed_rows: dict[str, int]) -> list[str]:
+    """One line per dataset that holds sealed files or rows. Only the counts are printed, never their content."""
+    return [
+        f"SEALED: dataset {ds_id} holds {sealed_files.get(ds_id, 0)} files and {sealed_rows.get(ds_id, 0)} rows "
+        f"from {EXPLORE_END} onward, not read (owner, 2026-12-02)."
+        for ds_id in sorted(set(sealed_files) | set(sealed_rows))
+        if sealed_files.get(ds_id, 0) or sealed_rows.get(ds_id, 0)
     ]
 
 
@@ -645,6 +660,7 @@ def _build_row(
         "datasets": [dict(d) for d in datasets],
         "include_holdout_a": include_holdout_a,
         "include_lockbox": include_lockbox,
+        "exploreEnd": EXPLORE_END,
         "historyEnd": HISTORY_END,
         "afterEndRows": dict(after_end),
         "universe": item.universe,
@@ -671,6 +687,8 @@ def _render_report(
     include_holdout_a: bool,
     include_lockbox: bool,
     after_end: dict[str, int],
+    sealed_files: dict[str, int],
+    sealed_rows: dict[str, int],
     kinds: dict[str, str],
     seed: int,
     planned: Sequence[Planned],
@@ -697,12 +715,13 @@ def _render_report(
         [
             f"| include_holdout_a | {include_holdout_a} |",
             f"| include_lockbox | {include_lockbox} |",
+            f"| explore end (exclusive) | {EXPLORE_END} |",
             f"| history end (exclusive) | {HISTORY_END} |",
             *(f"| rows refused at the history end: {ds_id} | {count} |" for ds_id, count in after_end.items()),
             f"| seed | {seed} |",
         ]
     )
-    for note in [*_history_end_lines(after_end, kinds), *header]:
+    for note in [*_history_end_lines(after_end, kinds), *_sealed_lines(sealed_files, sealed_rows), *header]:
         lines.extend(["", note])
 
     for item, row in zip(planned, rows, strict=True):
@@ -821,6 +840,7 @@ def run_study(
         "datasets": [dict(d) for d in datasets],
         "include_holdout_a": include_holdout_a,
         "include_lockbox": include_lockbox,
+        "exploreEnd": EXPLORE_END,
         "historyEnd": HISTORY_END,
         "planned": [
             {"recordId": item.record_id, "kind": item.kind, "configurations": item.configurations} for item in planned
@@ -844,6 +864,8 @@ def run_study(
         results_by_id = {res.record_id: res for res in study_output.results}
         finished_str = _format_utc(clock()).strftime("%Y-%m-%dT%H:%M:%SZ")
         after_end = _refused_by_dataset(bars.refused_rows(), context.paths)
+        sealed_files = _refused_by_dataset(bars.sealed_files(), context.paths)
+        sealed_rows = _refused_by_dataset(bars.sealed_rows(), context.paths)
 
         rows = [
             _build_row(
@@ -878,6 +900,8 @@ def run_study(
             include_holdout_a=include_holdout_a,
             include_lockbox=include_lockbox,
             after_end=after_end,
+            sealed_files=sealed_files,
+            sealed_rows=sealed_rows,
             kinds=kinds,
             seed=seed,
             planned=planned,

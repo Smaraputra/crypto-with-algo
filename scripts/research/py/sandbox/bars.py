@@ -5,9 +5,15 @@ The owner opened all history to the sandbox on 2026-12-01. The export readers th
 config what it reads. With `include_holdout_a=True` the file is read without r4's holdout filter and
 without its read ledger, which belongs to the closed Round 4 track.
 
-No reader returns a row at or after `HISTORY_END_MS`, nor a bar that closes after it. Such rows are
-dropped and counted (`after_end_rows`), because an export may legitimately hold later data. No argument
-turns this off.
+No reader returns a row at or after `EXPLORE_END_MS`, nor a bar that closes after it: the span from there to
+`HISTORY_END_MS` is sealed (owner, 2026-12-02) and is tested once by a separate package. Such rows are dropped
+and counted apart from the rows at or after `HISTORY_END_MS`, which a pull must never hold:
+
+- sealed rows (`sealed_rows()`, and the `sealed_rows` of every frame) are expected, and only their number is kept,
+- refused rows (`refused_rows`, `after_end_rows`) lie at or after `HISTORY_END_MS` and are a defect of a pull.
+
+A pull file whose period lies wholly in the sealed span is not opened at all (`sandbox.pulls`) and is counted as
+a sealed file (`sealed_files`). No argument turns any of this off.
 """
 
 from __future__ import annotations
@@ -24,7 +30,7 @@ import numpy as np
 import pandas as pd
 
 from r4 import data as r4_data
-from sandbox import HISTORY_END_MS
+from sandbox import EXPLORE_END_MS, HISTORY_END_MS
 from sandbox.series import as_ms
 
 DAY_MS = 86_400_000
@@ -48,6 +54,9 @@ INTERVAL_MS = {
 _SPAN_MS = {**INTERVAL_MS, "3m": 180_000, "3d": 3 * DAY_MS}
 # Rows refused for the history end, by file. Kept here so a study cannot forget to report them.
 _REFUSED: dict[str, int] = {}
+# Rows cut at the end of exploration, by file, and files not opened because their period is sealed.
+_SEALED_ROWS: dict[str, int] = {}
+_SEALED_FILES: dict[str, int] = {}
 BAR_COLUMNS = ("openTime", "open", "high", "low", "close", "volume", "quoteVolume", "trades", "takerBuyVolume")
 
 _EXPORT_BAR_FLOAT_FIELDS = (
@@ -97,6 +106,7 @@ class Loaded:
     holdout_a_rows: int
     lockbox_rows: int
     after_end_rows: int
+    sealed_rows: int
 
 
 def _require_bool(value: object, name: str) -> bool:
@@ -106,13 +116,25 @@ def _require_bool(value: object, name: str) -> bool:
 
 
 def reset_refused_rows() -> None:
-    """Forget the refused rows recorded so far. The runner calls this before a study."""
+    """Forget the refused and sealed counts recorded so far. The runner calls this before a study."""
     _REFUSED.clear()
+    _SEALED_ROWS.clear()
+    _SEALED_FILES.clear()
 
 
 def refused_rows() -> dict[str, int]:
     """Rows refused since the last reset, by resolved file path. A file read twice counts once."""
     return dict(_REFUSED)
+
+
+def sealed_rows() -> dict[str, int]:
+    """Rows cut at the end of exploration since the last reset, by resolved file path. A file read twice counts once."""
+    return dict(_SEALED_ROWS)
+
+
+def sealed_files() -> dict[str, int]:
+    """Files not opened because their period is sealed, since the last reset, by resolved path, each counted once."""
+    return dict(_SEALED_FILES)
 
 
 def _note_refused(path: str | Path, count: int) -> None:
@@ -121,14 +143,32 @@ def _note_refused(path: str | Path, count: int) -> None:
         _REFUSED[key] = max(count, _REFUSED.get(key, 0))
 
 
-def _before_end(raw: pd.DataFrame, path: Path, span_ms: int = 1) -> tuple[pd.DataFrame, int]:
-    """Drop export rows that reach past the end of the sandbox's history, and count them."""
+def _note_sealed(path: str | Path, count: int) -> None:
+    if count:
+        key = str(Path(path).resolve())
+        _SEALED_ROWS[key] = max(count, _SEALED_ROWS.get(key, 0))
+
+
+def note_sealed_file(path: str | Path) -> None:
+    """Record that a file was left unopened because its whole period lies in the sealed span."""
+    _SEALED_FILES[str(Path(path).resolve())] = 1
+
+
+def _before_end(raw: pd.DataFrame, path: Path, span_ms: int = 1) -> tuple[pd.DataFrame, int, int]:
+    """Keep export rows that end at or before the end of exploration.
+
+    Returns the kept rows, the number of rows at or after the history end (refused) and the number between the end
+    of exploration and the history end (sealed). Only the two counts of the cut rows are kept, never their content.
+    """
     if raw.empty or "t" not in raw.columns:
-        return raw, 0
-    keep = as_ms(raw["t"], "t") + span_ms <= HISTORY_END_MS
-    refused = int((~keep).sum())
+        return raw, 0, 0
+    ends = as_ms(raw["t"], "t") + span_ms
+    keep = ends <= EXPLORE_END_MS
+    refused = int((ends > HISTORY_END_MS).sum())
+    sealed = int((~keep).sum()) - refused
     _note_refused(path, refused)
-    return raw[keep].copy(), refused
+    _note_sealed(path, sealed)
+    return raw[keep].copy(), refused, sealed
 
 
 def _empty_bars_frame() -> pd.DataFrame:
@@ -207,7 +247,7 @@ def load_export_bars(
         if not include_lockbox and not raw.empty and "t" in raw.columns:
             raw = raw[raw["t"] < r4_data.LOCKBOX_START].copy()
 
-    raw, after_end_rows = _before_end(raw, file_path, _SPAN_MS[interval])
+    raw, after_end_rows, sealed_rows_cut = _before_end(raw, file_path, _SPAN_MS[interval])
     if raw.empty:
         return Loaded(
             frame=_empty_bars_frame(),
@@ -215,6 +255,7 @@ def load_export_bars(
             holdout_a_rows=0,
             lockbox_rows=0,
             after_end_rows=after_end_rows,
+            sealed_rows=sealed_rows_cut,
         )
     if "t" not in raw.columns:
         raise ValueError(f"missing 't' column in {rel_path}")
@@ -237,6 +278,7 @@ def load_export_bars(
         holdout_a_rows=holdout_a_rows,
         lockbox_rows=lockbox_rows,
         after_end_rows=after_end_rows,
+        sealed_rows=sealed_rows_cut,
     )
 
 
@@ -249,7 +291,7 @@ def load_export_funding(directory: str | Path, symbol: str, *, include_lockbox: 
         raise FileNotFoundError(str(file_path))
 
     raw = r4_data.load_funding(directory, symbol, allow_lockbox=include_lockbox, cache_dir=None).rows
-    raw, after_end_rows = _before_end(raw, file_path)
+    raw, after_end_rows, sealed_rows_cut = _before_end(raw, file_path)
     if raw.empty:
         return Loaded(
             frame=_empty_funding_frame(),
@@ -257,6 +299,7 @@ def load_export_funding(directory: str | Path, symbol: str, *, include_lockbox: 
             holdout_a_rows=0,
             lockbox_rows=0,
             after_end_rows=after_end_rows,
+            sealed_rows=sealed_rows_cut,
         )
     if "t" not in raw.columns:
         raise ValueError(f"missing 't' column in {rel_path}")
@@ -279,6 +322,7 @@ def load_export_funding(directory: str | Path, symbol: str, *, include_lockbox: 
         holdout_a_rows=0,
         lockbox_rows=lockbox_rows,
         after_end_rows=after_end_rows,
+        sealed_rows=sealed_rows_cut,
     )
 
 
@@ -291,7 +335,7 @@ def load_export_metrics(directory: str | Path, symbol: str, *, include_lockbox: 
         raise FileNotFoundError(str(file_path))
 
     raw = r4_data.load_metrics(directory, symbol, allow_lockbox=include_lockbox, cache_dir=None).rows
-    raw, after_end_rows = _before_end(raw, file_path)
+    raw, after_end_rows, sealed_rows_cut = _before_end(raw, file_path)
     if raw.empty:
         return Loaded(
             frame=_empty_metrics_frame(_EXPORT_METRICS_FLOAT_COLUMNS),
@@ -299,6 +343,7 @@ def load_export_metrics(directory: str | Path, symbol: str, *, include_lockbox: 
             holdout_a_rows=0,
             lockbox_rows=0,
             after_end_rows=after_end_rows,
+            sealed_rows=sealed_rows_cut,
         )
     if "t" not in raw.columns:
         raise ValueError(f"missing 't' column in {rel_path}")
@@ -319,6 +364,7 @@ def load_export_metrics(directory: str | Path, symbol: str, *, include_lockbox: 
         holdout_a_rows=0,
         lockbox_rows=lockbox_rows,
         after_end_rows=after_end_rows,
+        sealed_rows=sealed_rows_cut,
     )
 
 
@@ -402,15 +448,20 @@ def read_kline_file(path: str | Path) -> pd.DataFrame:
     taker_buy_volumes: list[float] = []
     dropped_rows = 0
     after_end_rows = 0
+    sealed_rows_cut = 0
 
     for line_no, fields in _iter_data_rows(p):
         if len(fields) < 6:
             raise ValueError(f"{p.name} line {line_no}: expected at least 6 fields, got {len(fields)}")
         t_ms = parse_archive_time(fields[0])
-        # Field 6 is the close time, so a weekly bar that opens in October and closes later is refused too.
+        # Field 6 is the close time, so a bar that opens before an end and closes after it is cut too.
         close_ms = parse_archive_time(fields[6]) if len(fields) > 6 else t_ms
-        if max(t_ms, close_ms) >= HISTORY_END_MS:
+        last_ms = max(t_ms, close_ms)
+        if last_ms >= HISTORY_END_MS:
             after_end_rows += 1
+            continue
+        if last_ms >= EXPLORE_END_MS:
+            sealed_rows_cut += 1
             continue
         open_val = _parse_float(fields[1])
         high_val = _parse_float(fields[2])
@@ -432,10 +483,12 @@ def read_kline_file(path: str | Path) -> pd.DataFrame:
         taker_buy_volumes.append(_parse_float(fields[9]) if len(fields) > 9 else math.nan)
 
     _note_refused(p, after_end_rows)
+    _note_sealed(p, sealed_rows_cut)
     if not open_times:
         frame = _empty_bars_frame()
         frame.attrs["dropped_rows"] = dropped_rows
         frame.attrs["after_end_rows"] = after_end_rows
+        frame.attrs["sealed_rows"] = sealed_rows_cut
         return frame
 
     frame = pd.DataFrame(
@@ -453,6 +506,7 @@ def read_kline_file(path: str | Path) -> pd.DataFrame:
     )
     frame.attrs["dropped_rows"] = dropped_rows
     frame.attrs["after_end_rows"] = after_end_rows
+    frame.attrs["sealed_rows"] = sealed_rows_cut
     return frame
 
 
@@ -461,10 +515,12 @@ def read_kline_files(paths: Iterable[str | Path]) -> pd.DataFrame:
     frames: list[pd.DataFrame] = []
     total_dropped = 0
     total_after_end = 0
+    total_sealed = 0
     for path in paths:
         df = read_kline_file(path)
         total_dropped += int(df.attrs.get("dropped_rows", 0))
         total_after_end += int(df.attrs.get("after_end_rows", 0))
+        total_sealed += int(df.attrs.get("sealed_rows", 0))
         if not df.empty:
             frames.append(df)
 
@@ -473,6 +529,7 @@ def read_kline_files(paths: Iterable[str | Path]) -> pd.DataFrame:
         frame.attrs["dropped_rows"] = total_dropped
         frame.attrs["duplicate_rows"] = 0
         frame.attrs["after_end_rows"] = total_after_end
+        frame.attrs["sealed_rows"] = total_sealed
         return frame
 
     combined = pd.concat(frames, ignore_index=True)
@@ -500,6 +557,7 @@ def read_kline_files(paths: Iterable[str | Path]) -> pd.DataFrame:
     combined.attrs["dropped_rows"] = total_dropped
     combined.attrs["duplicate_rows"] = duplicate_rows
     combined.attrs["after_end_rows"] = total_after_end
+    combined.attrs["sealed_rows"] = total_sealed
     return combined
 
 
@@ -511,6 +569,7 @@ def read_funding_file(path: str | Path) -> pd.DataFrame:
     interval_hours: list[float] = []
     dropped_rows = 0
     after_end_rows = 0
+    sealed_rows_cut = 0
 
     for line_no, fields in _iter_data_rows(p):
         if len(fields) < 3:
@@ -518,6 +577,9 @@ def read_funding_file(path: str | Path) -> pd.DataFrame:
         t_ms = parse_archive_time(fields[0])
         if t_ms >= HISTORY_END_MS:
             after_end_rows += 1
+            continue
+        if t_ms >= EXPLORE_END_MS:
+            sealed_rows_cut += 1
             continue
         ih = _parse_float(fields[1])
         rate = _parse_float(fields[2])
@@ -529,10 +591,12 @@ def read_funding_file(path: str | Path) -> pd.DataFrame:
         interval_hours.append(ih)
 
     _note_refused(p, after_end_rows)
+    _note_sealed(p, sealed_rows_cut)
     if not times:
         frame = _empty_funding_frame()
         frame.attrs["dropped_rows"] = dropped_rows
         frame.attrs["after_end_rows"] = after_end_rows
+        frame.attrs["sealed_rows"] = sealed_rows_cut
         return frame
 
     frame = pd.DataFrame(
@@ -545,6 +609,7 @@ def read_funding_file(path: str | Path) -> pd.DataFrame:
     frame = frame.sort_values("time", kind="mergesort").reset_index(drop=True)
     frame.attrs["dropped_rows"] = dropped_rows
     frame.attrs["after_end_rows"] = after_end_rows
+    frame.attrs["sealed_rows"] = sealed_rows_cut
     return frame
 
 
@@ -558,6 +623,7 @@ def read_metrics_file(path: str | Path) -> pd.DataFrame:
     times: list[int] = []
     cols: dict[str, list[float]] = {name: [] for name in _ARCHIVE_METRICS_FLOAT_COLUMNS}
     after_end_rows = 0
+    sealed_rows_cut = 0
 
     for line_no, fields in _iter_data_rows(p):
         if len(fields) < 8:
@@ -566,11 +632,15 @@ def read_metrics_file(path: str | Path) -> pd.DataFrame:
         if t_ms >= HISTORY_END_MS:
             after_end_rows += 1
             continue
+        if t_ms >= EXPLORE_END_MS:
+            sealed_rows_cut += 1
+            continue
         times.append(t_ms)
         for idx, name in enumerate(_ARCHIVE_METRICS_FLOAT_COLUMNS, start=2):
             cols[name].append(_parse_float(fields[idx]))
 
     _note_refused(p, after_end_rows)
+    _note_sealed(p, sealed_rows_cut)
     if not times:
         frame = _empty_metrics_frame(_ARCHIVE_METRICS_FLOAT_COLUMNS)
     else:
@@ -579,6 +649,7 @@ def read_metrics_file(path: str | Path) -> pd.DataFrame:
             data[name] = np.array(cols[name], dtype=np.float64)
         frame = pd.DataFrame(data).sort_values("time", kind="mergesort").reset_index(drop=True)
     frame.attrs["after_end_rows"] = after_end_rows
+    frame.attrs["sealed_rows"] = sealed_rows_cut
     return frame
 
 

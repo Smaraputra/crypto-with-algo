@@ -12,8 +12,10 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from r4.data import LOCKBOX_START, PERP_INTRADAY_END, SPOT_DAILY_END
+from r4 import data as r4_data
+from r4.data import PERP_INTRADAY_END, SPOT_DAILY_END
 from sandbox import HISTORY_END, HISTORY_END_MS
+from sandbox import bars as bars_module
 from sandbox.bars import (
     BAR_COLUMNS,
     DAY_MS,
@@ -31,6 +33,19 @@ from sandbox.bars import (
 
 HOUR_MS = 3_600_000
 JAN_01_2024_MS = 1_704_067_200_000
+# The real lockbox of r4 starts in the sealed span, so these tests move it to 2024-07-01 to keep the flag in play.
+TEST_LOCKBOX_START = 1_719_792_000_000
+
+
+@pytest.fixture
+def history_end_alone(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Move the end of exploration onto the history end, for the two tests of the history-end refusal.
+
+    Those tests plant rows just before `HISTORY_END_MS` and expect them back. Since the seal such rows are sealed,
+    which `test_sandbox_sealed.py` covers. With both ends on one instant no row is sealed, so the refusal at the
+    history end is tested on its own and every assertion keeps its meaning.
+    """
+    monkeypatch.setattr(bars_module, "EXPLORE_END_MS", HISTORY_END_MS)
 
 
 def _write_manifest(ds_dir: Path) -> None:
@@ -112,12 +127,13 @@ def test_1_export_spot_1d_holdout_a_boundary(tmp_path: Path) -> None:
     assert res_yes.frame["open"].tolist() == [10.0, 20.0, 30.0]
 
 
-def test_2_export_perp_1h_four_flag_combinations(tmp_path: Path) -> None:
+def test_2_export_perp_1h_four_flag_combinations(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(r4_data, "LOCKBOX_START", TEST_LOCKBOX_START)
     ds_dir = tmp_path / "ds"
     _write_manifest(ds_dir)
     t_holdout = PERP_INTRADAY_END - HOUR_MS
     t_main = PERP_INTRADAY_END + HOUR_MS
-    t_lockbox = LOCKBOX_START
+    t_lockbox = TEST_LOCKBOX_START
     rows = [_bar_row(t_main, 20.0), _bar_row(t_lockbox, 30.0), _bar_row(t_holdout, 10.0)]
     _write_jsonl_gz(ds_dir / "perp/ETHUSDT/1h.jsonl.gz", rows)
 
@@ -234,11 +250,12 @@ def test_4_export_bars_refusals(tmp_path: Path) -> None:
         load_export_bars(ds_dir, "BTCUSDT", "1d", market="spot", include_holdout_a=True, include_lockbox=False)
 
 
-def test_5_export_funding_and_metrics(tmp_path: Path) -> None:
+def test_5_export_funding_and_metrics(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(r4_data, "LOCKBOX_START", TEST_LOCKBOX_START)
     ds_dir = tmp_path / "ds"
     _write_manifest(ds_dir)
     t_pre = 1_700_000_000_000
-    t_lb = LOCKBOX_START
+    t_lb = TEST_LOCKBOX_START
     _write_jsonl_gz(
         ds_dir / "funding/BTCUSDT/settlements.jsonl.gz",
         [
@@ -587,7 +604,7 @@ def test_12_resample_refusals() -> None:
         resample(dup, "1h", "4h")
 
 
-def test_13_export_readers_refuse_rows_past_the_history_end(tmp_path: Path) -> None:
+def test_13_export_readers_refuse_rows_past_the_history_end(tmp_path: Path, history_end_alone: None) -> None:
     assert HISTORY_END == "2026-11-01T00:00:00Z"
     assert HISTORY_END_MS == 1_793_491_200_000
     ds_dir = tmp_path / "ds"
@@ -638,7 +655,7 @@ def test_13_export_readers_refuse_rows_past_the_history_end(tmp_path: Path) -> N
     assert metrics.after_end_rows == 1
 
 
-def test_14_archive_readers_refuse_rows_past_the_history_end(tmp_path: Path) -> None:
+def test_14_archive_readers_refuse_rows_past_the_history_end(tmp_path: Path, history_end_alone: None) -> None:
     def line(open_text: str, close_text: str, close: str = "11.0") -> str:
         return f"{open_text},10.0,12.0,9.0,{close},50.0,{close_text},550.0,12,5.0,500.0,0"
 
@@ -684,8 +701,8 @@ def test_14_archive_readers_refuse_rows_past_the_history_end(tmp_path: Path) -> 
 def test_15_archive_readers_sort_rows_by_time(tmp_path: Path) -> None:
     metrics_csv = tmp_path / "metrics.csv"
     metrics_csv.write_text(
-        "2025-06-01 00:10:00,BTCUSDT,3,2,3,4,5,6\n2025-06-01 00:00:00,BTCUSDT,1,2,3,4,5,6\n"
-        "2025-06-01 00:05:00,BTCUSDT,2,2,3,4,5,6\n",
+        "2024-06-01 00:10:00,BTCUSDT,3,2,3,4,5,6\n2024-06-01 00:00:00,BTCUSDT,1,2,3,4,5,6\n"
+        "2024-06-01 00:05:00,BTCUSDT,2,2,3,4,5,6\n",
         encoding="utf-8",
     )
     metrics = read_metrics_file(metrics_csv)

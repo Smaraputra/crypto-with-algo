@@ -10,7 +10,7 @@ The config names any one file as its dataset, for example the synced tree's `san
 
 from __future__ import annotations
 
-from sandbox import HISTORY_END_MS
+from sandbox import EXPLORE_END_MS
 from sandbox.causality import CausalCase
 from sandbox.runner import Context, Planned, Result, StudyOutput
 
@@ -19,13 +19,13 @@ RECORD_ID = "smoke"
 
 
 def plan(context: Context) -> list[Planned]:
-    """One descriptive record over the last day of the sandbox's history."""
+    """One descriptive record over the last day before the end of exploration."""
     return [
         Planned(
             record_id=RECORD_ID,
             kind="descriptive",
             universe="none",
-            span=(HISTORY_END_MS - DAY_MS, HISTORY_END_MS),
+            span=(EXPLORE_END_MS - DAY_MS, EXPLORE_END_MS),
             input="synthetic-control",
             horizon="mixed",
             target="direction",

@@ -9,6 +9,8 @@ Each coin's spot era ends at the earlier of its first perp bar and the `perp_sta
 time, with the source in `perp_start_source`), so the months between a listing and the first pulled bar belong to
 neither era. A coin is tested in an era and timeframe only with at least `MIN_SEGMENT_BARS` bars there.
 Rules and figures follow study brief M1 and its clarifications 1 to 29. `sandbox.runner` runs the study.
+Every bar and every funding row ends before `EXPLORE_END` (2025-01-01 00:00 UTC): the span from there to the end of
+history is sealed (owner, 2026-12-02) and is neither read nor summarised here.
 Look at the inputs first, from `scripts/research/py`. `preflight` prints counts of the loaded bars and the segment
 table. It makes no surrogate draw and computes no return, position or episode:
 
@@ -54,7 +56,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from r4 import stats as r4_stats
-from sandbox import HISTORY_END_MS, costs, runner
+from sandbox import EXPLORE_END, EXPLORE_END_MS, HISTORY_END, costs, runner
 from sandbox.atlas import (
     against_band,
     bar_returns,
@@ -450,10 +452,10 @@ def _perp_starts(value: object, symbols: tuple[str, ...]) -> tuple[tuple[str, in
             raise ValueError(
                 f"config['perp_start'][{symbol!r}] must be a whole number of milliseconds, got {type(start).__name__}"
             )
-        if not PERP_START_MIN_MS <= start < HISTORY_END_MS:
+        if not PERP_START_MIN_MS <= start < EXPLORE_END_MS:
             raise ValueError(
                 f"config['perp_start'][{symbol!r}] must be at or after 2019-01-01 ({PERP_START_MIN_MS}) and before "
-                f"the history end ({HISTORY_END_MS}), got {start}"
+                f"the end of exploration ({EXPLORE_END_MS}), got {start}"
             )
         starts.append((symbol, start))
     return tuple(starts)
@@ -1943,7 +1945,7 @@ def _segment_lines(data: dict[str, CoinData], settings: Settings) -> list[str]:
 
 
 def preflight_report(data: dict[str, CoinData], settings: Settings) -> list[str]:
-    """The six blocks of `preflight`, each under its own heading and separated by an empty line."""
+    """The sealed-span line, then the six blocks of `preflight`, each under a heading, set apart by a blank line."""
     blocks = (
         ("Bars per coin, market and timeframe", _bars_lines(data, settings)),
         ("Perp bars of the pulls and the export", _overlay_lines(data)),
@@ -1952,7 +1954,10 @@ def preflight_report(data: dict[str, CoinData], settings: Settings) -> list[str]
         ("Perp start per coin", _perp_start_lines(data)),
         (f"Segments, a coin is in with at least {MIN_SEGMENT_BARS} bars", _segment_lines(data, settings)),
     )
-    lines: list[str] = []
+    lines: list[str] = [
+        f"Exploration ends before {EXPLORE_END}. The span from there to {HISTORY_END} is sealed and not read.",
+        "",
+    ]
     for position, (heading, body) in enumerate(blocks):
         if position:
             lines.append("")

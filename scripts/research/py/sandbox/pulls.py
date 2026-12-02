@@ -3,6 +3,11 @@
 The file list comes from the pull's manifest. A monthly row wins over a daily row of the same time, as in
 the pull's own gap report. Rows at or after the end of history are dropped and counted by `sandbox.bars`. In a
 pulled folder any such row is a defect of the pull, so the count travels with every frame.
+
+The span from `EXPLORE_END` to the end of history is sealed (owner, 2026-12-02). A file whose manifest period lies
+wholly in it is never opened and is counted as a sealed file. A file that may reach across the end of exploration
+is read and cut row by row, and the cut rows are counted as sealed rows. A file whose period starts at or after the
+end of history is read as before, and all its rows are refused.
 """
 
 from __future__ import annotations
@@ -11,14 +16,14 @@ import json
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path, PurePosixPath
 
 import numpy as np
 import pandas as pd
 
-from sandbox import HISTORY_END
-from sandbox.bars import BAR_COLUMNS, read_funding_file, read_kline_file, read_metrics_file
+from sandbox import EXPLORE_END_MS, HISTORY_END, HISTORY_END_MS
+from sandbox.bars import BAR_COLUMNS, note_sealed_file, read_funding_file, read_kline_file, read_metrics_file
 
 _KLINE_DATASETS = frozenset({"spot-1d", "spot-1h", "um-1d", "um-1h", "um-5m", "um-1m", "um-premium-1h"})
 _DAILY_DATASETS = frozenset({"spot-1d", "um-1d"})
@@ -63,6 +68,20 @@ def _period_rank(period: str) -> int:
             raise ValueError(f"invalid calendar date period in manifest: {period!r}") from exc
         return 1
     raise ValueError(f"invalid period shape in manifest: {period!r}")
+
+
+def _period_start_ms(period: str) -> int:
+    """The first millisecond of a manifest period, `YYYY-MM` or `YYYY-MM-DD`, in UTC."""
+    shape = "%Y-%m" if _period_rank(period) == 0 else "%Y-%m-%d"
+    return int(datetime.strptime(period, shape).replace(tzinfo=UTC).timestamp() * 1000)
+
+
+def _is_sealed_period(period: str) -> bool:
+    """True when the whole period lies from `EXPLORE_END_MS` up to `HISTORY_END_MS`, so its file is left unopened.
+
+    A month or a day cannot reach across either end, because both ends are midnight at the start of a month.
+    """
+    return EXPLORE_END_MS <= _period_start_ms(period) < HISTORY_END_MS
 
 
 def _validate_manifest_key(key: str) -> None:
@@ -186,12 +205,20 @@ def _load_and_merge(
     frames: list[pd.DataFrame] = []
     total_dropped = 0
     total_after_end = 0
+    total_sealed_rows = 0
+    total_sealed_files = 0
 
-    for _period, key in pairs:
-        df = reader(_zip_path(pull.directory, key))
+    for period, key in pairs:
+        file = _zip_path(pull.directory, key)
+        if _is_sealed_period(period):
+            note_sealed_file(file)
+            total_sealed_files += 1
+            continue
+        df = reader(file)
         if track_dropped:
             total_dropped += int(df.attrs.get("dropped_rows", 0))
         total_after_end += int(df.attrs.get("after_end_rows", 0))
+        total_sealed_rows += int(df.attrs.get("sealed_rows", 0))
         if not df.empty:
             frames.append(df)
 
@@ -200,6 +227,8 @@ def _load_and_merge(
         if track_dropped:
             out.attrs["dropped_rows"] = total_dropped
         out.attrs["after_end_rows"] = total_after_end
+        out.attrs["sealed_rows"] = total_sealed_rows
+        out.attrs["sealed_files"] = total_sealed_files
         out.attrs["duplicate_rows"] = 0
         if not raise_on_conflict:
             out.attrs["conflicts"] = 0
@@ -233,6 +262,8 @@ def _load_and_merge(
     if track_dropped:
         combined.attrs["dropped_rows"] = total_dropped
     combined.attrs["after_end_rows"] = total_after_end
+    combined.attrs["sealed_rows"] = total_sealed_rows
+    combined.attrs["sealed_files"] = total_sealed_files
     combined.attrs["duplicate_rows"] = duplicate_rows
     if not raise_on_conflict:
         combined.attrs["conflicts"] = conflicts
@@ -294,11 +325,15 @@ def daily_panel(pull: Pull) -> pd.DataFrame:
     vol_chunks: list[np.ndarray] = []
     qv_chunks: list[np.ndarray] = []
     total_after_end = 0
+    total_sealed_rows = 0
+    total_sealed_files = 0
     total_conflicts = 0
 
     for sym in sorted(pull.files):
         bars = load_bars(pull, sym)
         total_after_end += int(bars.attrs.get("after_end_rows", 0))
+        total_sealed_rows += int(bars.attrs.get("sealed_rows", 0))
+        total_sealed_files += int(bars.attrs.get("sealed_files", 0))
         total_conflicts += int(bars.attrs.get("conflicts", 0))
         if bars.empty:
             continue
@@ -327,5 +362,7 @@ def daily_panel(pull: Pull) -> pd.DataFrame:
         )
 
     out.attrs["after_end_rows"] = total_after_end
+    out.attrs["sealed_rows"] = total_sealed_rows
+    out.attrs["sealed_files"] = total_sealed_files
     out.attrs["conflicts"] = total_conflicts
     return out

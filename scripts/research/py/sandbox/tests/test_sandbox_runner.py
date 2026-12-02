@@ -15,7 +15,7 @@ import pytest
 
 from r4 import data as r4_data
 from r4 import stats as r4_stats
-from sandbox import HISTORY_END, HISTORY_END_MS, runner
+from sandbox import EXPLORE_END_MS, HISTORY_END, HISTORY_END_MS, runner
 from sandbox.bars import read_funding_file
 from sandbox.causality import CausalCase, CausalityError
 from sandbox.runlog import INTENTS_FILE, MARK, RUNS_FILE, LedgerCount, funnel, ledger_count, read_jsonl
@@ -715,8 +715,8 @@ def test_command_line_entry_runs_the_imported_module(monkeypatch: pytest.MonkeyP
     assert calls == [None]
 
 
-def test_plan_accepts_a_span_ending_at_the_history_end() -> None:
-    validate_plan([_base_planned(span=(START_MS, HISTORY_END_MS))])
+def test_plan_accepts_a_span_ending_at_the_end_of_exploration() -> None:
+    validate_plan([_base_planned(span=(START_MS, EXPLORE_END_MS))])
 
 
 def test_random_series_passes_circular_block_null_at_nominal_rate() -> None:

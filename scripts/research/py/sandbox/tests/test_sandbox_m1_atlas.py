@@ -12,6 +12,8 @@ import gzip
 import hashlib
 import io
 import json
+import re
+import sys
 import zipfile
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -25,7 +27,7 @@ import pytest
 
 from r4 import data as r4_data
 from r4 import stats as r4_stats
-from sandbox import HISTORY_END, HISTORY_END_MS, causality, runner
+from sandbox import EXPLORE_END_MS, HISTORY_END, causality, runner
 from sandbox.atlas import against_band, bar_returns, outside_share_consistent, pooled_per_bar
 from sandbox.bars import BAR_COLUMNS, DAY_MS, INTERVAL_MS, resample
 from sandbox.costs import BINANCE_FUTURES_TAKER_FEE, cost_per_side
@@ -1703,9 +1705,9 @@ def test_9_the_perp_start_is_kept_in_symbol_order_and_hashable() -> None:
     assert settings.perp_start_source == config["perp_start_source"]
     hash(settings.perp_start)
     # The last accepted millisecond.
-    last = {symbol: HISTORY_END_MS - 1 for symbol in SYMBOLS}
+    last = {symbol: EXPLORE_END_MS - 1 for symbol in SYMBOLS}
     assert m1_atlas.parse_config({**config, "symbols": list(SYMBOLS), "perp_start": last}).perp_start[0][1] == (
-        HISTORY_END_MS - 1
+        EXPLORE_END_MS - 1
     )
 
 
@@ -1741,13 +1743,13 @@ PERP_START_REFUSALS = {
         _with("perp_start", {"BTCUSDT": PERP_START_MS, "ETHUSDT": 1_546_300_799_999}),
         r"perp_start'\]\['ETHUSDT'\] must be at or after 2019-01-01",
     ),
-    "at the history end": (
-        _with("perp_start", {"BTCUSDT": HISTORY_END_MS, "ETHUSDT": PERP_START_MS}),
-        r"perp_start'\]\['BTCUSDT'\] must be .* before the history end",
+    "at the end of exploration": (
+        _with("perp_start", {"BTCUSDT": EXPLORE_END_MS, "ETHUSDT": PERP_START_MS}),
+        r"perp_start'\]\['BTCUSDT'\] must be .* before the end of exploration",
     ),
-    "after the history end": (
-        _with("perp_start", {"BTCUSDT": PERP_START_MS, "ETHUSDT": HISTORY_END_MS + DAY_MS}),
-        r"perp_start'\]\['ETHUSDT'\] must be .* before the history end",
+    "after the end of exploration": (
+        _with("perp_start", {"BTCUSDT": PERP_START_MS, "ETHUSDT": EXPLORE_END_MS + DAY_MS}),
+        r"perp_start'\]\['ETHUSDT'\] must be .* before the end of exploration",
     ),
     "perp_start_source missing": (_without("perp_start_source"), r"missing \['perp_start_source'\]"),
     "perp_start_source empty": (_with("perp_start_source", ""), r"perp_start_source'\] must be a non-empty string"),
@@ -2286,3 +2288,145 @@ def test_10_time_preflight_and_the_causal_cases_compute_no_tercile_without_the_s
     assert capsys.readouterr().out.splitlines()[-1].startswith("total: ")
     assert m1_atlas.main(["preflight", "--config", str(config_file)]) == 0
     assert "Segments, a coin is in with at least 2 bars" in capsys.readouterr().out.splitlines()
+
+
+# 11. The sealed span (owner, 2026-12-02): the study reads and writes nothing from 2025-01-01 00:00 UTC onward.
+
+SEALED_START_MS = 1_730_678_400_000  # Monday 2024-11-04 00:00 UTC, so that the 120 days cross 2025-01-01
+DRIFT_PER_HOUR = 0.003
+
+
+@pytest.fixture
+def across_the_end(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, small_floor: None) -> dict[str, Any]:
+    """Two coins with strongly rising bars from 2024-11-04 to 2025-03-04, the perp era from 2024-12-14.
+
+    Every pulled zip of a period from 2025-01 onward is replaced by bytes that are not a zip, so that a run that
+    opened one would fail. The export's perp files hold bars on both sides of the end.
+    """
+    this = sys.modules[__name__]
+    original = this._hourly
+
+    def rising(seed: int, price: float, count: int = TOTAL_DAYS * 24) -> pd.DataFrame:
+        frame = original(seed, price, count)
+        factor = np.exp(DRIFT_PER_HOUR * np.arange(count, dtype=np.float64))
+        frame[["open", "high", "low", "close"]] = frame[["open", "high", "low", "close"]].mul(factor, axis=0)
+        return frame
+
+    monkeypatch.setattr(this, "START_MS", SEALED_START_MS)
+    monkeypatch.setattr(this, "PERP_START_MS", SEALED_START_MS + SPOT_ONLY_DAYS * DAY_MS)
+    monkeypatch.setattr(this, "END_MS", SEALED_START_MS + TOTAL_DAYS * DAY_MS)
+    monkeypatch.setattr(this, "_hourly", rising)
+    monkeypatch.delenv(m1_atlas.WORKERS_ENV, raising=False)
+
+    export = _build_export(tmp_path / "export")
+    pulls = _build_pulls(tmp_path / "pulls")
+    corrupted = 0
+    for folder in pulls.values():
+        for archive in (folder / "zips").rglob("*.zip"):
+            if re.search(r"-(2025|2026)-\d{2}\.zip$", archive.name):
+                archive.write_bytes(b"sealed, never opened")
+                corrupted += 1
+    assert corrupted > 0
+    return {"export": export, "pulls": pulls, "tmp": tmp_path}
+
+
+def _plain_text(lines: list[str]) -> str:
+    return "\n".join(lines)
+
+
+def test_11_no_segment_holds_a_bar_that_closes_after_the_end(across_the_end: dict[str, Any]) -> None:
+    export, pulls, tmp = across_the_end["export"], across_the_end["pulls"], across_the_end["tmp"]
+    _settings, data, inputs = _loaded(export, pulls, tmp / "run", ALL_TIMEFRAMES)
+
+    perp_last: dict[str, int] = {}
+    for coin in data.values():
+        for era in ("spot", "perp"):
+            for timeframe, frame in coin.bars[era].items():
+                if len(frame):
+                    assert int(frame["openTime"].iloc[-1]) + INTERVAL_MS[timeframe] <= EXPLORE_END_MS
+        perp_last = {timeframe: int(frame["openTime"].iloc[-1]) for timeframe, frame in coin.bars["perp"].items()}
+        # The last kept hourly and daily bar is the one that closes exactly at the end.
+        assert perp_last["1h"] + HOUR_MS == EXPLORE_END_MS
+        assert perp_last["1d"] + DAY_MS == EXPLORE_END_MS
+        assert perp_last["4h"] + FOUR_HOURS_MS == EXPLORE_END_MS
+        # 2024-12-30 is a Monday: its week closes on 2025-01-06, so it is not built from the days before the end.
+        assert perp_last["1w"] == EXPLORE_END_MS - 2 * DAY_MS - 7 * DAY_MS
+        assert perp_last["1w"] + 7 * DAY_MS <= EXPLORE_END_MS
+    for segment in inputs.values():
+        for frame in segment.bars.values():
+            assert (frame["openTime"] < EXPLORE_END_MS).all()
+
+
+def test_11_the_series_files_hold_no_day_and_no_trade_after_the_end_and_an_open_trade_is_marked_at_the_last_bar(
+    across_the_end: dict[str, Any],
+) -> None:
+    export, pulls, tmp = across_the_end["export"], across_the_end["pulls"], across_the_end["tmp"]
+    revision = tmp / "REVISION"
+    revision.write_text(f"{COMMIT}\n", encoding="utf-8")
+    record = runner.run_study(
+        m1_atlas,
+        STUDY,
+        _config(export, pulls, ["4h", "1d", "1w"]),
+        tmp / "out",
+        revision_file=revision,
+        now=lambda: FIXED_NOW,
+    )
+
+    daily, trades = _series_files(record.run_dir)
+    assert len(daily) > 0
+    assert (daily["day"] + DAY_MS <= EXPLORE_END_MS).all()
+    assert int(daily["day"].max()) == EXPLORE_END_MS - DAY_MS
+    assert len(trades) > 0
+    assert (trades["entryTime"] < EXPLORE_END_MS).all()
+    assert (trades["exitTime"] <= EXPLORE_END_MS).all()
+    open_trades = trades[trades["markedOpen"]]
+    assert len(open_trades) > 0
+
+    data = _loaded(export, pulls, tmp / "run", ["4h", "1d", "1w"])[1]
+    checked = 0
+    for trade in open_trades.itertuples():
+        frame = data[trade.symbol].bars[trade.era][trade.timeframe]
+        last_bar = frame.iloc[-1]
+        # An open trade is marked at the close of the last kept bar of its own segment, and at that bar's close price.
+        assert trade.exitTime == int(last_bar["openTime"]) + INTERVAL_MS[trade.timeframe]
+        assert trade.exitPrice == float(last_bar["close"])
+        checked += 1
+    assert checked == len(open_trades)
+    perp_open = open_trades[(open_trades["era"] == "perp") & (open_trades["timeframe"] != "1w")]
+    assert len(perp_open) > 0
+    assert (perp_open["exitTime"] == EXPLORE_END_MS).all()
+
+    report = (record.run_dir / "report.md").read_text(encoding="utf-8").splitlines()
+    assert "| explore end (exclusive) | 2025-01-01T00:00:00Z |" in report
+    sealed = [line for line in report if line.startswith("SEALED: dataset p3c")]
+    assert len(sealed) == 1
+    assert sealed[0].startswith("SEALED: dataset p3c holds 0 files and ")
+    assert any(line.startswith("SEALED: dataset um-1h holds ") and " 0 rows" in line for line in report)
+    assert not any(line.startswith("PULL DEFECT") for line in report)
+    assert all(row["exploreEnd"] == "2025-01-01T00:00:00Z" for row in record.rows)
+    assert all(row["span"][1] <= EXPLORE_END_MS for row in record.rows)
+
+
+def test_11_preflight_starts_with_the_sealed_span_and_shows_no_last_close_after_the_end(
+    across_the_end: dict[str, Any], capsys: pytest.CaptureFixture[str]
+) -> None:
+    export, pulls, tmp = across_the_end["export"], across_the_end["pulls"], across_the_end["tmp"]
+    config_file = tmp / "config.json"
+    config_file.write_text(json.dumps(_config(export, pulls, ALL_TIMEFRAMES)), encoding="utf-8")
+
+    assert m1_atlas.main(["preflight", "--config", str(config_file)]) == 0
+
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0] == (
+        "Exploration ends before 2025-01-01T00:00:00Z. The span from there to 2026-11-01T00:00:00Z is sealed and "
+        "not read."
+    )
+    assert lines[1] == ""
+    assert lines[2] == "Bars per coin, market and timeframe"
+    block = lines[3 : lines.index("", 3)]
+    closes = [re.search(r"last close (\S+),", line) for line in block]
+    assert len(block) > 0
+    assert all(match is not None for match in closes)
+    # A segment without a bar prints "n/a" for its last close.
+    assert all(match.group(1) == "n/a" or match.group(1) <= "2025-01-01T00:00:00Z" for match in closes if match)
+    assert any(match.group(1) == "2025-01-01T00:00:00Z" for match in closes if match)
