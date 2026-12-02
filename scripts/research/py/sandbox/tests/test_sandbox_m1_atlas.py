@@ -30,7 +30,7 @@ from sandbox.atlas import against_band, bar_returns, outside_share_consistent, p
 from sandbox.bars import BAR_COLUMNS, DAY_MS, INTERVAL_MS, resample
 from sandbox.costs import BINANCE_FUTURES_TAKER_FEE, cost_per_side
 from sandbox.episodes import EPISODE_COLUMNS, channel_breakout
-from sandbox.measures import rule_trades
+from sandbox.measures import net_of_cost, rule_trades, trade_funding
 from sandbox.runlog import MARK, ledger_count
 from sandbox.studies import m1_atlas
 
@@ -75,7 +75,45 @@ ARTIFACTS = {
     "years.csv",
     "nulls.csv",
     "data.csv",
+    "daily.parquet",
+    "trades.parquet",
 }
+DAILY_COLUMNS = {
+    "recordId": "string",
+    "era": "string",
+    "timeframe": "string",
+    "symbol": "string",
+    "day": "int64",
+    "bars": "int32",
+    "gross": "double",
+    "cost": "double",
+    "net": "double",
+    "longNet": "double",
+    "shortNet": "double",
+}
+TRADES_COLUMNS = {
+    "recordId": "string",
+    "era": "string",
+    "timeframe": "string",
+    "symbol": "string",
+    "sign": "int64",
+    "signalIdx": "int64",
+    "exitSignalIdx": "int64",
+    "entryIdx": "int64",
+    "exitIdx": "int64",
+    "entryTime": "int64",
+    "exitTime": "int64",
+    "entryPrice": "double",
+    "exitPrice": "double",
+    "gross": "double",
+    "markedOpen": "bool",
+    "year": "int64",
+    "net": "double",
+    "fundingPaid": "double",
+    "covered": "bool",
+    "atIntervalChange": "bool",
+}
+FUNDING_TRADE_COLUMNS = ("fundingPaid", "covered", "atIntervalChange")
 _EXPORT_NAMES = {
     "openTime": "t",
     "open": "o",
@@ -574,7 +612,12 @@ def test_3_full_run_logs_and_charges(full_run: tuple[runner.RunRecord, Path]) ->
 
     report = (record.run_dir / "report.md").read_text(encoding="utf-8")
     assert MARK in report.splitlines()
-    for heading in ("## Catalogue", "## BTCUSDT lateness at 1h and 1d", "## What this cannot show"):
+    for heading in (
+        "## Catalogue",
+        "## Daily series and trades",
+        "## BTCUSDT lateness at 1h and 1d",
+        "## What this cannot show",
+    ):
         assert heading in report
     assert "A p value over 26 rows and two eras" in report
     assert "Two nulls, 100 draws of each for every segment" in report
@@ -738,6 +781,226 @@ def test_4_observed_net_per_bar_recomputes_from_the_bars(full_run: tuple[runner.
     assert figure["observed"] == pytest.approx(net_of_trades / pooled["bars"], rel=1e-9, abs=1e-12)
 
 
+# 4b. The daily series and the trades of the real bars.
+
+LINE = "m1-d2-20-4h-lag0"
+
+
+def _hand_bars(symbol: str, era: str, timeframe: str) -> pd.DataFrame:
+    """One coin's bars of an era, built from the series' own 1h bars and not read from a folder."""
+    spot_hourly, perp_hourly = _series(symbol)
+    bars = resample(perp_hourly if era == "perp" else spot_hourly, "1h", timeframe)[0]
+    if era == "spot":
+        bars = bars[bars["openTime"] + INTERVAL_MS[timeframe] <= PERP_START_MS].reset_index(drop=True)
+    return bars
+
+
+def _hand_trades(symbol: str, era: str) -> tuple[pd.DataFrame, pd.DataFrame, float]:
+    """The trades of LINE on one coin, its bars and its cost per side, in the order of the stored rows."""
+    bars = _hand_bars(symbol, era, "4h")
+    trades, _ = rule_trades(
+        channel_breakout(bars, FOUR_HOURS_MS, 20), bars, FOUR_HOURS_MS, delay=0, mark_open_at_end=True
+    )
+    order = np.argsort(trades["entryTime"].to_numpy(), kind="stable")
+    cost = cost_per_side(symbol, None, fee=BINANCE_FUTURES_TAKER_FEE, tail_bps=None)
+    return trades.iloc[order].reset_index(drop=True), bars, cost
+
+
+def _series_files(run_dir: Path) -> tuple[pd.DataFrame, pd.DataFrame]:
+    return (
+        pq.read_table(run_dir / "daily.parquet").to_pandas(),
+        pq.read_table(run_dir / "trades.parquet").to_pandas(),
+    )
+
+
+def test_4_the_two_series_files_hold_their_columns_types_and_order(full_run: tuple[runner.RunRecord, Path]) -> None:
+    record, _ = full_run
+    daily, trades = _series_files(record.run_dir)
+    for name, columns in (("daily.parquet", DAILY_COLUMNS), ("trades.parquet", TRADES_COLUMNS)):
+        table = pq.read_table(record.run_dir / name)
+        assert table.schema.names == list(columns)
+        assert {field.name: str(field.type) for field in table.schema} == columns
+        assert table.schema.metadata[b"mark"] == MARK.encode("utf-8")
+
+    keys = ["recordId", "era", "symbol", "day"]
+    assert len(daily) > 0
+    assert not daily.duplicated(keys).any()
+    assert daily[keys].equals(daily.sort_values(keys, kind="stable")[keys])
+    assert set(daily["recordId"]) == {row["recordId"] for row in record.rows if row["recordId"] != "m1-atlas"}
+    assert (daily["bars"] >= 1).all()
+    assert np.array_equal(daily["day"].to_numpy() % DAY_MS, np.zeros(len(daily), dtype=np.int64))
+
+    keys = ["recordId", "era", "symbol", "entryTime"]
+    assert len(trades) > 0
+    assert trades[keys].equals(trades.sort_values(keys, kind="stable")[keys])
+
+    report = (record.run_dir / "report.md").read_text(encoding="utf-8")
+    for name, frame in (("daily.parquet", daily), ("trades.parquet", trades)):
+        assert f"{name} holds {len(frame)} rows." in report
+        path = record.run_dir / name
+        assert f"| {name} | {r4_data.sha256_file(path)} | {path.stat().st_size} |" in report.splitlines()
+    assert (
+        "The daily series and the trades are the run's own returns, written so that no later reading needs a "
+        "second charged run. No figure is tested on them here."
+    ) in report
+
+
+def test_4_the_daily_net_over_the_bars_is_the_reported_net_per_bar_of_every_line_and_segment(
+    full_run: tuple[runner.RunRecord, Path],
+) -> None:
+    record, _ = full_run
+    daily, _ = _series_files(record.run_dir)
+    sums = daily.groupby(["recordId", "era"])[["net", "bars"]].sum()
+
+    checked = 0
+    for row in record.rows:
+        for figure in row.get("figures", []):
+            of_line = sums.loc[(row["recordId"], figure["label"])]
+            assert of_line["net"] / of_line["bars"] == pytest.approx(figure["observed"], rel=1e-9, abs=1e-15)
+            assert of_line["bars"] == figure["extra"]["bars"]
+            checked += 1
+    assert checked == len(sums) == 52
+
+
+@pytest.mark.parametrize("era", ["perp", "spot"])
+def test_4_the_daily_rows_of_one_coin_recompute_from_its_bars(
+    full_run: tuple[runner.RunRecord, Path], era: str
+) -> None:
+    record, _ = full_run
+    daily, _ = _series_files(record.run_dir)
+    trades, bars, cost = _hand_trades("BTCUSDT", era)
+    returns = bar_returns(trades, bars, cost)
+    expected = (
+        returns.assign(day=returns["openTime"] // DAY_MS * DAY_MS)
+        .groupby("day")
+        .agg(
+            bars=("openTime", "size"),
+            gross=("gross", "sum"),
+            cost=("cost", "sum"),
+            longNet=("longNet", "sum"),
+            shortNet=("shortNet", "sum"),
+        )
+    )
+    expected["net"] = expected["gross"] - expected["cost"]
+    stored = daily[(daily["recordId"] == LINE) & (daily["era"] == era) & (daily["symbol"] == "BTCUSDT")]
+
+    assert len(trades) > 0
+    assert (stored["timeframe"] == "4h").all()
+    assert stored["day"].tolist() == expected.index.tolist()
+    assert stored["bars"].tolist() == expected["bars"].tolist()
+    assert int(stored["bars"].sum()) == len(bars)
+    for name in ("gross", "cost", "net", "longNet", "shortNet"):
+        np.testing.assert_allclose(stored[name].to_numpy(), expected[name].to_numpy(), rtol=1e-9, atol=1e-15)
+
+
+def test_4_the_trades_file_holds_every_trade_with_its_net_and_funding(
+    full_run: tuple[runner.RunRecord, Path], export: Path, pulls: dict[str, Path], tmp_path: Path, small_floor: None
+) -> None:
+    record, _ = full_run
+    _, trades = _series_files(record.run_dir)
+    table = pq.read_table(record.run_dir / "trades.parquet")
+    counts = trades.groupby(["recordId", "era"]).size()
+    for row in record.rows:
+        for figure in row.get("figures", []):
+            of_line = trades[(trades["recordId"] == row["recordId"]) & (trades["era"] == figure["label"])]
+            assert counts.get((row["recordId"], figure["label"]), 0) == figure["extra"]["trades"]
+            if figure["label"] == "perp":
+                assert figure["extra"]["fundingCovered"] == int(of_line["covered"].sum())
+                assert figure["extra"]["fundingUncovered"] == int((~of_line["covered"].astype(bool)).sum())
+                assert figure["extra"]["fundingUncoveredAtChange"] == int(
+                    (~of_line["covered"].astype(bool) & of_line["atIntervalChange"].astype(bool)).sum()
+                )
+
+    # Spot trades carry no funding at all, in the file as arrow nulls. A perp trade has all three columns set.
+    spot = trades["era"] == "spot"
+    assert spot.sum() > 0 and (~spot).sum() > 0
+    for name in FUNDING_TRADE_COLUMNS:
+        assert table.column(name).null_count == spot.sum()
+    perp = trades[~spot]
+    assert perp["covered"].notna().all() and perp["atIntervalChange"].notna().all()
+    assert perp["fundingPaid"].notna().tolist() == perp["covered"].astype(bool).tolist()
+
+    _, data, _ = _loaded(export, pulls, tmp_path / "run", ["4h", "1d"])
+    for era in ("perp", "spot"):
+        expected, _, cost = _hand_trades("BTCUSDT", era)
+        stored = trades[
+            (trades["recordId"] == LINE) & (trades["era"] == era) & (trades["symbol"] == "BTCUSDT")
+        ].reset_index(drop=True)
+        assert len(expected) > 0
+        assert (stored["timeframe"] == "4h").all()
+        pd.testing.assert_frame_equal(stored[list(expected.columns)], expected)
+        np.testing.assert_array_equal(stored["net"].to_numpy(), net_of_cost(expected, cost))
+        if era == "perp":
+            funded = trade_funding(expected, data["BTCUSDT"].funding)
+            # The whole column is object because of its spot nulls, so the perp rows are cast back to bool.
+            held = stored[list(funded.columns)].astype({"covered": bool, "atIntervalChange": bool})
+            pd.testing.assert_frame_equal(held, funded)
+            assert list(funded.columns) == list(FUNDING_TRADE_COLUMNS)
+
+
+def test_4_the_files_hold_the_real_bars_and_no_surrogate_draw(
+    full_run: tuple[runner.RunRecord, Path], export: Path, pulls: dict[str, Path], tmp_path: Path, small_floor: None
+) -> None:
+    record, _ = full_run
+    daily, _ = _series_files(record.run_dir)
+    _, _, inputs = _loaded(export, pulls, tmp_path / "run", ["4h", "1d"])
+    expected = {
+        (rule.record_id(timeframe), era, symbol, int(day))
+        for (era, timeframe), segment in inputs.items()
+        for rule in m1_atlas.RULES
+        for symbol, frame in segment.bars.items()
+        for day in (frame["openTime"] // DAY_MS * DAY_MS).unique()
+    }
+    keys = list(zip(daily["recordId"], daily["era"], daily["symbol"], daily["day"].astype(int), strict=True))
+
+    assert len(keys) == len(expected)
+    assert set(keys) == expected
+
+
+def test_4_the_check_refuses_a_daily_series_that_does_not_add_up(full_run: tuple[runner.RunRecord, Path]) -> None:
+    record, _ = full_run
+    daily, _ = _series_files(record.run_dir)
+    records = pd.read_csv(record.run_dir / "records.csv")
+    m1_atlas._check_daily(daily, records)
+
+    changed_net = daily.copy()
+    changed_net.loc[0, "net"] += 1e-3
+    with pytest.raises(ValueError, match="net per bar"):
+        m1_atlas._check_daily(changed_net, records)
+
+    changed_bars = daily.copy()
+    changed_bars.loc[0, "bars"] += 1
+    with pytest.raises(ValueError, match="bars"):
+        m1_atlas._check_daily(changed_bars, records)
+
+    lost_line = daily[daily["recordId"] != LINE]
+    with pytest.raises(ValueError, match="disagree"):
+        m1_atlas._check_daily(lost_line, records)
+
+
+def test_4_time_and_preflight_write_no_series_file(
+    export: Path,
+    pulls: dict[str, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    small_floor: None,
+) -> None:
+    monkeypatch.delenv(m1_atlas.WORKERS_ENV, raising=False)
+    config_file = tmp_path / "config.json"
+    config_file.write_text(json.dumps(_config(export, pulls, ["1d"])), encoding="utf-8")
+    working = tmp_path / "cwd"
+    working.mkdir()
+    monkeypatch.chdir(working)
+
+    assert m1_atlas.main(["time", "--config", str(config_file)]) == 0
+    assert m1_atlas.main(["preflight", "--config", str(config_file)]) == 0
+    capsys.readouterr()
+
+    assert not [path for path in tmp_path.rglob("*") if path.suffix == ".parquet"]
+    assert list(working.iterdir()) == []
+
+
 # 5. Determinism, and surrogate draws.
 
 
@@ -751,7 +1014,9 @@ def _direct_run(config: dict[str, Any], run_dir: Path) -> tuple[dict, dict[str, 
         for result in output.results
         for segment in result.segments
     }
-    files = {name: (run_dir / name).read_bytes() for name in output.artifacts if name.endswith(".csv")}
+    # The two series files are compared byte for byte, the catalogue below as a frame.
+    kept = (m1_atlas.DAILY_FILE, m1_atlas.TRADES_FILE)
+    files = {name: (run_dir / name).read_bytes() for name in output.artifacts if name.endswith(".csv") or name in kept}
     return nulls, files, pq.read_table(run_dir / "catalogue.parquet").to_pandas(), output.sections
 
 

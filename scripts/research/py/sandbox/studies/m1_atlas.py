@@ -129,6 +129,56 @@ PULL_IDS = (FUNDING_PULL, *PERP_PULLS.values(), *SPOT_PULLS.values())
 COMPARED_COLUMNS = ["open", "high", "low", "close", "volume"]
 
 CATALOGUE_FILE = "catalogue.parquet"
+DAILY_FILE = "daily.parquet"
+TRADES_FILE = "trades.parquet"
+DAILY_SCHEMA = pa.schema(
+    [
+        ("recordId", pa.string()),
+        ("era", pa.string()),
+        ("timeframe", pa.string()),
+        ("symbol", pa.string()),
+        ("day", pa.int64()),
+        ("bars", pa.int32()),
+        ("gross", pa.float64()),
+        ("cost", pa.float64()),
+        ("net", pa.float64()),
+        ("longNet", pa.float64()),
+        ("shortNet", pa.float64()),
+    ]
+)
+# The columns of `measures.rule_trades` and of `measures.trade_funding`, in the order they come back.
+TRADE_SOURCE_SCHEMA = pa.schema(
+    [
+        ("sign", pa.int64()),
+        ("signalIdx", pa.int64()),
+        ("exitSignalIdx", pa.int64()),
+        ("entryIdx", pa.int64()),
+        ("exitIdx", pa.int64()),
+        ("entryTime", pa.int64()),
+        ("exitTime", pa.int64()),
+        ("entryPrice", pa.float64()),
+        ("exitPrice", pa.float64()),
+        ("gross", pa.float64()),
+        ("markedOpen", pa.bool_()),
+        ("year", pa.int64()),
+    ]
+)
+TRADE_FUNDING_SCHEMA = pa.schema(
+    [("fundingPaid", pa.float64()), ("covered", pa.bool_()), ("atIntervalChange", pa.bool_())]
+)
+TRADES_SCHEMA = pa.schema(
+    [
+        ("recordId", pa.string()),
+        ("era", pa.string()),
+        ("timeframe", pa.string()),
+        ("symbol", pa.string()),
+        *TRADE_SOURCE_SCHEMA,
+        ("net", pa.float64()),
+        *TRADE_FUNDING_SCHEMA,
+    ]
+)
+CONSISTENCY_REL_TOL = 1e-9
+CONSISTENCY_ABS_TOL = 1e-15
 TRADE_KEYS = ("bars", "trades", "openAtEnd", "meanNetPerTrade", "longNetPerBar", "shortNetPerBar")
 FUNDING_KEYS = (
     "fundingCovered",
@@ -726,6 +776,24 @@ def causal_cases(context: Context) -> list[CausalCase]:
 # Scoring, the same for the real bars and for a surrogate draw.
 
 
+def _bars_of_rule(
+    rule: Rule,
+    episodes: dict[str, dict[str, pd.DataFrame]],
+    bars_by_symbol: dict[str, pd.DataFrame],
+    cost_by_symbol: dict[str, float],
+    step: int,
+) -> tuple[dict[str, pd.DataFrame], dict[str, pd.DataFrame]]:
+    """The trades of one rule per coin, and the per bar returns of each coin."""
+    trades = {
+        symbol: rule_trades(episodes[symbol][rule.episode_key], bars, step, delay=rule.lag, mark_open_at_end=True)[0]
+        for symbol, bars in bars_by_symbol.items()
+    }
+    returns = {
+        symbol: bar_returns(trades[symbol], bars, cost_by_symbol[symbol]) for symbol, bars in bars_by_symbol.items()
+    }
+    return trades, returns
+
+
 def _trade_rule(
     rule: Rule,
     episodes: dict[str, dict[str, pd.DataFrame]],
@@ -734,14 +802,8 @@ def _trade_rule(
     step: int,
 ) -> tuple[dict[str, pd.DataFrame], dict]:
     """The trades of one rule per coin, and the per bar figures pooled over the coins."""
-    trades = {
-        symbol: rule_trades(episodes[symbol][rule.episode_key], bars, step, delay=rule.lag, mark_open_at_end=True)[0]
-        for symbol, bars in bars_by_symbol.items()
-    }
-    pooled = pooled_per_bar(
-        [bar_returns(trades[symbol], bars, cost_by_symbol[symbol]) for symbol, bars in bars_by_symbol.items()]
-    )
-    return trades, pooled
+    trades, returns = _bars_of_rule(rule, episodes, bars_by_symbol, cost_by_symbol, step)
+    return trades, pooled_per_bar(list(returns.values()))
 
 
 def _mean(values: np.ndarray) -> float | None:
@@ -752,9 +814,9 @@ def _extras(
     trades: dict[str, pd.DataFrame],
     pooled: dict,
     cost_by_symbol: dict[str, float],
-    funding: dict[str, pd.DataFrame] | None,
+    settled: dict[str, pd.DataFrame] | None,
 ) -> dict[str, float | None]:
-    """The untested figures of one segment. `funding` is given for perp trades only."""
+    """The untested figures of one segment. `settled` holds each coin's `trade_funding` frame, for perp only."""
     net = np.concatenate([net_of_cost(frame, cost_by_symbol[symbol]) for symbol, frame in trades.items()])
     extra: dict[str, float | None] = {
         "bars": float(pooled["bars"]),
@@ -764,13 +826,12 @@ def _extras(
         "longNetPerBar": pooled["longNet"],
         "shortNetPerBar": pooled["shortNet"],
     }
-    if funding is None:
+    if settled is None:
         return extra
 
-    settled = [trade_funding(frame, funding[symbol]) for symbol, frame in trades.items()]
-    paid = np.concatenate([frame["fundingPaid"].to_numpy(dtype=np.float64) for frame in settled])
-    covered = np.concatenate([frame["covered"].to_numpy(dtype=bool) for frame in settled])
-    changed = np.concatenate([frame["atIntervalChange"].to_numpy(dtype=bool) for frame in settled])
+    paid = np.concatenate([settled[symbol]["fundingPaid"].to_numpy(dtype=np.float64) for symbol in trades])
+    covered = np.concatenate([settled[symbol]["covered"].to_numpy(dtype=bool) for symbol in trades])
+    changed = np.concatenate([settled[symbol]["atIntervalChange"].to_numpy(dtype=bool) for symbol in trades])
     extra.update(
         {
             "fundingCovered": float(covered.sum()),
@@ -783,9 +844,105 @@ def _extras(
     return extra
 
 
-def _score_real(data: dict[str, CoinData], inputs: Inputs) -> dict[tuple[str, str], dict[Rule, tuple[dict, dict]]]:
-    """Pooled figures and extras of every rule on the real bars of every segment."""
+def _daily_of(returns: pd.DataFrame) -> pd.DataFrame:
+    """One coin's per bar returns summed by the UTC day of the bar's open time, in day order.
+
+    The bars are strictly increasing in time, so each day is a run of rows and is summed in bar order.
+    """
+    columns = ("gross", "cost", "longNet", "shortNet")
+    open_time = returns["openTime"].to_numpy(dtype=np.int64)
+    day = open_time // DAY_MS * DAY_MS
+    starts = np.flatnonzero(np.concatenate(([True], day[1:] != day[:-1]))) if len(day) else np.empty(0, np.int64)
+    sums = {name: np.add.reduceat(returns[name].to_numpy(dtype=np.float64), starts) for name in columns}
+    return pd.DataFrame(
+        {
+            "day": day[starts],
+            "bars": np.diff(np.append(starts, len(day))).astype(np.int32),
+            "gross": sums["gross"],
+            "cost": sums["cost"],
+            "net": sums["gross"] - sums["cost"],
+            "longNet": sums["longNet"],
+            "shortNet": sums["shortNet"],
+        }
+    )
+
+
+def _daily_table(record_id: str, era: str, timeframe: str, returns: dict[str, pd.DataFrame]) -> pa.Table:
+    """The daily rows of one line and segment: every coin in symbol order, each coin's days in order."""
+    frames = [_daily_of(returns[symbol]).assign(symbol=symbol) for symbol in sorted(returns)]
+    frame = pd.concat(frames, ignore_index=True)
+    columns: dict[str, pa.Array] = {
+        "recordId": pa.array([record_id] * len(frame), type=pa.string()),
+        "era": pa.array([era] * len(frame), type=pa.string()),
+        "timeframe": pa.array([timeframe] * len(frame), type=pa.string()),
+    }
+    for field in DAILY_SCHEMA:
+        if field.name not in columns:
+            columns[field.name] = pa.array(frame[field.name].to_numpy(), type=field.type)
+    return pa.table(columns, schema=DAILY_SCHEMA)
+
+
+def _trades_table(
+    record_id: str,
+    era: str,
+    timeframe: str,
+    trades: dict[str, pd.DataFrame],
+    settled: dict[str, pd.DataFrame] | None,
+    cost_by_symbol: dict[str, float],
+) -> pa.Table:
+    """The trades of one line and segment: every coin in symbol order, each coin's trades by entry time.
+
+    A perp trade carries `fundingPaid`, `covered` and `atIntervalChange` as `trade_funding` returns them. A trade
+    that the funding rows do not cover keeps its NaN `fundingPaid` and `covered` False. A spot trade has all three
+    null: no funding was read for it.
+    """
+    source = [field.name for field in TRADE_SOURCE_SCHEMA]
+    funding_names = [field.name for field in TRADE_FUNDING_SCHEMA]
+    parts: list[pa.Table] = []
+    for symbol in sorted(trades):
+        frame = trades[symbol]
+        if list(frame.columns) != source:
+            raise ValueError(f"the trades of {symbol} have columns {list(frame.columns)}, expected {source}")
+        order = np.argsort(frame["entryTime"].to_numpy(dtype=np.int64), kind="stable")
+        frame = frame.iloc[order].reset_index(drop=True)
+        count = len(frame)
+        columns: dict[str, pa.Array] = {
+            "recordId": pa.array([record_id] * count, type=pa.string()),
+            "era": pa.array([era] * count, type=pa.string()),
+            "timeframe": pa.array([timeframe] * count, type=pa.string()),
+            "symbol": pa.array([symbol] * count, type=pa.string()),
+        }
+        for field in TRADE_SOURCE_SCHEMA:
+            columns[field.name] = pa.array(frame[field.name].to_numpy(), type=field.type)
+        columns["net"] = pa.array(net_of_cost(frame, cost_by_symbol[symbol]), type=pa.float64())
+        if settled is None:
+            for field in TRADE_FUNDING_SCHEMA:
+                columns[field.name] = pa.nulls(count, type=field.type)
+        else:
+            funded = settled[symbol]
+            if list(funded.columns) != funding_names:
+                raise ValueError(
+                    f"the funding of {symbol} has columns {list(funded.columns)}, expected {funding_names}"
+                )
+            for field in TRADE_FUNDING_SCHEMA:
+                columns[field.name] = pa.array(funded[field.name].to_numpy()[order], type=field.type)
+        parts.append(pa.table(columns, schema=TRADES_SCHEMA))
+    return pa.concat_tables(parts) if parts else TRADES_SCHEMA.empty_table()
+
+
+Kept = dict[tuple[str, str, Rule], tuple[pa.Table, pa.Table]]
+
+
+def _score_real(
+    data: dict[str, CoinData], inputs: Inputs
+) -> tuple[dict[tuple[str, str], dict[Rule, tuple[dict, dict]]], Kept]:
+    """Pooled figures and extras of every rule on the real bars of every segment, and the series behind them.
+
+    The second result holds, by era, timeframe and rule, the daily table and the trades table of that line. Each
+    coin's per bar returns are summed to days as soon as the line is scored and are not kept.
+    """
     scored: dict[tuple[str, str], dict[Rule, tuple[dict, dict]]] = {}
+    kept: Kept = {}
     for (era, timeframe), segment in inputs.items():
         step = INTERVAL_MS[timeframe]
         episodes = {
@@ -796,13 +953,23 @@ def _score_real(data: dict[str, CoinData], inputs: Inputs) -> dict[tuple[str, st
             }
             for symbol, bars in segment.bars.items()
         }
-        funding = {symbol: data[symbol].funding for symbol in segment.bars} if era == "perp" else None
         of_segment: dict[Rule, tuple[dict, dict]] = {}
         for rule in RULES:
-            trades, pooled = _trade_rule(rule, episodes, segment.bars, segment.costs, step)
-            of_segment[rule] = (pooled, _extras(trades, pooled, segment.costs, funding))
+            record_id = rule.record_id(timeframe)
+            trades, returns = _bars_of_rule(rule, episodes, segment.bars, segment.costs, step)
+            pooled = pooled_per_bar(list(returns.values()))
+            settled = (
+                {symbol: trade_funding(frame, data[symbol].funding) for symbol, frame in trades.items()}
+                if era == "perp"
+                else None
+            )
+            of_segment[rule] = (pooled, _extras(trades, pooled, segment.costs, settled))
+            kept[(era, timeframe, rule)] = (
+                _daily_table(record_id, era, timeframe, returns),
+                _trades_table(record_id, era, timeframe, trades, settled, segment.costs),
+            )
         scored[(era, timeframe)] = of_segment
-    return scored
+    return scored, kept
 
 
 # Surrogate draws.
@@ -1350,6 +1517,40 @@ def _write_catalogue(episodes: pd.DataFrame, run_dir: Path) -> str:
     return CATALOGUE_FILE
 
 
+def _write_parquet(tables: Sequence[pa.Table], schema: pa.Schema, run_dir: Path, name: str) -> str:
+    """Write the tables in order under a fixed schema, one row group each. No table gives a valid empty file."""
+    with pq.ParquetWriter(run_dir / name, schema.with_metadata({b"mark": MARK.encode("utf-8")})) as writer:
+        for table in tables:
+            writer.write_table(table)
+    return name
+
+
+def _check_daily(daily: pd.DataFrame, records: pd.DataFrame) -> None:
+    """Refuse a daily series that does not add up to the figures the run reports.
+
+    For every line and segment the days' `net` over their `bars` must equal the reported net per bar, and the
+    days' `bars` the reported bar count.
+    """
+    sums = daily.groupby(["recordId", "era"], sort=True)[["net", "bars"]].sum()
+    reported = records.set_index(["recordId", "era"])[["net", "bars"]]
+    if set(sums.index) != set(reported.index):
+        missing = sorted(set(reported.index) ^ set(sums.index))
+        raise ValueError(f"daily.parquet and records.csv disagree on their lines and segments: {missing[:5]}")
+    for key, row in sums.iterrows():
+        expected = reported.loc[key]
+        if int(row["bars"]) != int(expected["bars"]):
+            raise ValueError(
+                f"daily.parquet holds {int(row['bars'])} bars for {key}, the run reports {expected['bars']}"
+            )
+        if not math.isclose(
+            row["net"] / row["bars"], expected["net"], rel_tol=CONSISTENCY_REL_TOL, abs_tol=CONSISTENCY_ABS_TOL
+        ):
+            raise ValueError(
+                f"daily.parquet gives {row['net'] / row['bars']!r} net per bar for {key}, the run reports "
+                f"{expected['net']!r}"
+            )
+
+
 def run(context: Context, planned: list[Planned]) -> StudyOutput:
     """Compute the atlas, the surrogate draws and every planned record, and write the table files."""
     settings = parse_config(context.config)
@@ -1359,7 +1560,7 @@ def run(context: Context, planned: list[Planned]) -> StudyOutput:
 
     # Everything on the real bars first, so that a failed check does not cost the draws.
     tables = _describe(data, inputs)
-    scored = _score_real(data, inputs)
+    scored, kept = _score_real(data, inputs)
     outcomes = _run_draws(inputs, settings, workers)
     band, shares, usage = _against_chance(tables["catalogue"], inputs, outcomes)
 
@@ -1457,8 +1658,15 @@ def run(context: Context, planned: list[Planned]) -> StudyOutput:
         "nulls.csv": pd.concat(null_frames, ignore_index=True),
         "data.csv": data_table,
     }
+    # Lines in the order of the files: record id, then era. Each line's tables are already in symbol order.
+    lines = sorted(kept, key=lambda key: (key[2].record_id(key[1]), key[0]))
+    daily_tables = [kept[line][0] for line in lines]
+    trade_tables = [kept[line][1] for line in lines]
+    _check_daily(pa.concat_tables(daily_tables).to_pandas(), records)
     artifacts = [_write_catalogue(tables["catalogue"], run_dir)]
     artifacts.extend(_write_csv(frame, run_dir, name) for name, frame in files.items())
+    artifacts.append(_write_parquet(daily_tables, DAILY_SCHEMA, run_dir, DAILY_FILE))
+    artifacts.append(_write_parquet(trade_tables, TRADES_SCHEMA, run_dir, TRADES_FILE))
 
     catalogue_section = (
         f"## Catalogue\n\n{CATALOGUE_FILE} holds {len(tables['catalogue'])} episodes. The pooled rows of "
@@ -1467,10 +1675,23 @@ def run(context: Context, planned: list[Planned]) -> StudyOutput:
         "followed by its perp bars: it splices spot before perp. The perp era of a coin and timeframe starts at "
         "the firstOpen of its perp row in data.csv."
     )
+    series_section = (
+        "## Daily series and trades\n\n"
+        f"{DAILY_FILE} holds {sum(table.num_rows for table in daily_tables)} rows. A row is one charged line, "
+        "segment, coin and UTC day that holds at least one bar of the segment, with the sums of the day's per bar "
+        "gross, cost, net, long net and short net. For 1w a bar is a week, so a row is the week's bar on the day "
+        "it opens and `bars` is 1.\n\n"
+        f"{TRADES_FILE} holds {sum(table.num_rows for table in trade_tables)} rows. A row is one trade of a charged "
+        "line, segment and coin, as `rule_trades` built it, with its net of cost and, for perp, the funding columns "
+        "of `trade_funding`. Spot trades hold no funding.\n\n"
+        "The daily series and the trades are the run's own returns, written so that no later reading needs a "
+        "second charged run. No figure is tested on them here."
+    )
     config_section = f"## Config\n\n```json\n{json.dumps(context.config, indent=2, sort_keys=True)}\n```"
     sections = [
         _funding_section(records),
         catalogue_section,
+        series_section,
         _furthest_section(band),
         _share_section(shares, usage),
         _lateness_section(tables["table3_summary"]),
