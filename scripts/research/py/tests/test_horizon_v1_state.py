@@ -237,18 +237,16 @@ def test_coin_forecasts_component_boundaries_week_and_month() -> None:
     rv = {d: 0.001 for d in range(start, aug1)}
 
     # Test days inside 2024-08 (after refit R = 2024-08-01):
-    # Remove aug1 + 10 so aug1 + 11 fails PREV = RV(D - 1).
+    # The days from aug1 on are added by the loop below, which leaves out three of them:
+    # aug1 + 10 so that aug1 + 11 has no PREV = RV(D - 1),
     d_prev_miss = aug1 + 11
-    del rv[d_prev_miss - 1]
-    # Remove two days in [d_week_5 - 7, d_week_5 - 1] (neither is d_week_5 - 1): only 5 of 7 remain.
+    # and two days in [d_week_5 - 7, d_week_5 - 1] (neither is d_week_5 - 1), so only 5 of 7 remain.
     d_week_5 = aug1 + 20
-    del rv[d_week_5 - 3]
-    del rv[d_week_5 - 4]
-    # Add a separate day in 2024-09 with exactly 6 of 7 in week (1 missing, not D - 1): valid!
     sep1 = _day_num(2024, 9, 1)
     for d in range(aug1, sep1 + 30):
         if d not in (d_prev_miss - 1, d_week_5 - 3, d_week_5 - 4):
             rv[d] = 0.001
+    # A day in 2024-09 with exactly 6 of 7 in the week (1 missing, not D - 1) is valid.
     d_week_6 = sep1 + 10
     del rv[d_week_6 - 5]
 
@@ -278,11 +276,11 @@ def test_coin_forecasts_component_boundaries_week_and_month() -> None:
 def test_coin_forecasts_min_180_and_strict_refit_cutoff() -> None:
     # Target refit R = 2024-03-01.
     r_day = _day_num(2024, 3, 1)
-    # 30 warmup days needed so x(D) exists starting at first_x = first_rv + 30.
+    # Rule 4b needs 26 valid RV days in the month window, so x(D) exists from first_x = first_rv + 26.
     # Want x(D) & RV(D) on exactly 179 days strictly before R - 1: [r_day - 180, r_day - 2],
     # plus RV(r_day - 1) present so (r_day - 1) would be the 180th if T(D)+24h <= R were used.
     first_x = r_day - 180
-    first_rv = first_x - 30
+    first_rv = first_x - state_mod.MONTH_MIN_DAYS
     rv_179 = {d: 0.002 for d in range(first_rv, r_day)}  # includes r_day - 1; train_days = 179
     fc_179 = state_mod.coin_forecasts(rv_179)
     assert r_day not in fc_179
@@ -298,16 +296,18 @@ def test_coin_forecasts_24_month_lookback_boundary() -> None:
     # Target refit R = 2024-03-01 -> lookback starts at 2022-03-01 (inclusive).
     r_day = _day_num(2024, 3, 1)
     lb_day = _day_num(2022, 3, 1)
-    # Warmup starts 30 days before lb_day - 1 (2022-02-28) so x(2022-02-28) exists,
-    # while 2022-02-28 is strictly before R - 24 calendar months and must be excluded.
-    rv = {d: 0.001 for d in range(lb_day - 1 - 30, lb_day)}
-    # Add 30 warmup days + 179 training days inside [lb_day + 40, ...].
+    # Rule 4b needs 26 valid RV days in the month window, so x(D) exists from the 27th day of a block on
+    # (the 26 days before D plus D itself). x(2022-02-28) exists but lies before the lookback start.
+    warmup = state_mod.MONTH_MIN_DAYS
+    rv = {d: 0.001 for d in range(lb_day - 1 - warmup, lb_day)}
+    # A block with 26 warmup days + 179 training days, far from lb_day so no window reaches back to it.
     block_start = lb_day + 40
-    for d in range(block_start, block_start + 30 + 179):
+    for d in range(block_start, block_start + warmup + 179):
         rv[d] = 0.001
-    # Provide 30 RV days [r_day - 30, r_day - 1] so x(r_day) exists at 2024-03-01
-    # without adding any training day before r_day - 1.
-    for d in range(r_day - 30, r_day):
+    # The last 26 RV days [r_day - 26, r_day - 1] give x(r_day) at 2024-03-01 but x(D) for no
+    # earlier day (D = r_day - 1 would need 26 valid days in [D - 30, D - 1], it has 25), so no
+    # training day is added before r_day - 1.
+    for d in range(r_day - warmup, r_day):
         rv[d] = 0.001
 
     # 179 training days inside [2022-03-01, 2024-02-28] (+ 2022-02-28 excluded) -> no fit.
@@ -334,14 +334,17 @@ def test_coin_forecasts_ols_s2_floor_and_never_recomputed() -> None:
     rv = {d: 0.001 * (1.2 + 0.5 * math.sin(d * 0.7)) for d in range(start, r3)}
     fc = state_mod.coin_forecasts(rv)
 
-    # Verify 2023-08 forecast matches lstsq + s2 / 2 on [2023-01-31, 2023-07-30].
-    train_days = [d for d in range(start + 30, r1 - 1)]
+    # Verify 2023-08 forecast matches lstsq + s2 / 2 on the training days of rule 4c: x(D) exists from
+    # start + 26 (rule 4b: week needs 6 of 7, month needs 26 of 30, the mean is over the valid days), and
+    # T(D) + 24 h must be strictly before R = 2023-08-01, so the last training day is r1 - 2.
+    train_days = [d for d in range(start + state_mod.MONTH_MIN_DAYS, r1 - 1)]
     assert len(train_days) >= state_mod.MIN_TRAIN_DAYS
     x_rows = []
     y_vals = []
     for d in train_days:
         w = sum(rv[j] for j in range(d - 7, d)) / 7.0
-        m = sum(rv[j] for j in range(d - 30, d)) / 30.0
+        month_vals = [rv[j] for j in range(d - 30, d) if j in rv]
+        m = sum(month_vals) / len(month_vals)
         x_rows.append([1.0, math.log(rv[d - 1]), math.log(w), math.log(m)])
         y_vals.append(math.log(rv[d]))
     x_mat = np.array(x_rows, dtype=np.float64)
@@ -585,12 +588,23 @@ def test_end_to_end_synthetic_pipeline(tmp_path: Path) -> None:
     start = _day_num(2023, 1, 1)
     n_days = 620
     ranks_by_coin: dict[str, dict[int, float]] = {}
+    # Persistent log-volatility (AR(1), a market factor plus a coin factor) with a level shift in the last
+    # 40 days. A deterministic sine would make the HAR regressors collinear and the fitted slopes huge, so
+    # the forecast would fall on a spike. The generator is seeded, so the series is the same on every run.
+    rng = np.random.default_rng(20261201)
+    common = np.zeros(n_days)
+    for k in range(1, n_days):
+        common[k] = 0.9 * common[k - 1] + 0.15 * rng.standard_normal()
     for idx, coin in enumerate(data_mod.SIGNAL_COINS):
+        own = np.zeros(n_days)
+        for k in range(1, n_days):
+            own[k] = 0.9 * own[k - 1] + 0.05 * rng.standard_normal()
+        log_amp = math.log(0.005 + 0.0005 * idx) + common + own
+        log_amp[n_days - 40 :] += 1.2
         t_parts, o_parts, h_parts, l_parts, c_parts, v_parts = [], [], [], [], [], []
         for offset in range(n_days):
             d = start + offset
-            # Rising vol regime near end so rank exceeds 0.80 and triggers a HIGH spell.
-            amp = 0.005 + 0.0005 * idx + (0.04 if offset >= n_days - 20 else 0.002 * math.sin(offset + idx))
+            amp = math.exp(float(log_amp[offset]))
             dt_a, do_a, dh_a, dl_a, dc_a, dv_a = _make_day_bars_arrays(d, r1=amp, r2=-0.5 * amp)
             t_parts.append(dt_a)
             o_parts.append(do_a)
@@ -620,3 +634,6 @@ def test_end_to_end_synthetic_pipeline(tmp_path: Path) -> None:
     found_spells = state_mod.spells(states)
     assert len(found_spells) >= 1
     assert all(length >= 1 and start_d >= first for start_d, length in found_spells)
+    # The level shift lifts the median rank above 0.80 near the end, and the state is HIGH from there.
+    assert states[last] == state_mod.STATE_HIGH
+    assert max(readings[d] for d in range(last - 30, last + 1)) >= state_mod.HIGH_ENTER_THRESHOLD
