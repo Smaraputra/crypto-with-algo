@@ -1,6 +1,7 @@
 """Study M1, run A: an atlas of trend and momentum episodes. SANDBOX, exploration, no claim.
 
 The signal coins of the research export: their perp bars, and their spot bars from before each perp existed.
+Their perp funding comes from the pulled `um-funding` folder (a `sums` dataset), not from the export.
 Rules and figures follow study brief M1 and its clarifications 1 to 25. `sandbox.runner` runs the study.
 Time one surrogate draw per era and timeframe first, from `scripts/research/py`:
 
@@ -48,7 +49,7 @@ from sandbox.atlas import (
     table3_lateness,
     table3_overlap,
 )
-from sandbox.bars import INTERVAL_MS, WEEK_MS, load_export_bars, load_export_funding, resample
+from sandbox.bars import INTERVAL_MS, WEEK_MS, load_export_bars, resample
 from sandbox.causality import CausalCase
 from sandbox.episodes import (
     D1_K,
@@ -63,6 +64,7 @@ from sandbox.episodes import (
     trend_scan,
 )
 from sandbox.measures import baseline_episodes, net_of_cost, rule_trades, trade_funding, vol_tercile
+from sandbox.pulls import Pull, load_funding, open_pull
 from sandbox.runlog import MARK
 from sandbox.runner import MIN_NULL_DRAWS, Context, Planned, Result, Segment, StudyOutput, Year
 from sandbox.surrogates import BLOCK_BARS, joint_sign_surrogates, joint_surrogates
@@ -101,6 +103,8 @@ FUNDING_RULE_PERCENT = 1
 CASE_BARS = 4_000
 TERCILE_CASE_BARS = 10_000
 SPOT_NOTE = "perp cost applied to spot prices, no funding, short side not tradable at the time"
+
+FUNDING_COLUMNS = ("time", "rate", "intervalHours")
 
 CATALOGUE_FILE = "catalogue.parquet"
 TRADE_KEYS = ("bars", "trades", "openAtEnd", "meanNetPerTrade", "longNetPerBar", "shortNetPerBar")
@@ -143,6 +147,7 @@ class Settings:
     """The validated config. `timeframes` is in the fixed order, `first_timeframe` as the config lists it."""
 
     dataset_id: str
+    funding_dataset_id: str
     symbols: tuple[str, ...]
     timeframes: tuple[str, ...]
     first_timeframe: str
@@ -241,6 +246,21 @@ def _names(value: object, name: str, allowed: Sequence[str]) -> tuple[str, ...]:
     return tuple(value)
 
 
+def _dataset_of_kind(datasets: list[dict[str, Any]], kind: str) -> dict[str, Any]:
+    """The one dataset entry of a kind, in a `datasets` list that `parse_config` has validated."""
+    return next(entry for entry in datasets if entry["kind"] == kind)
+
+
+def data_directories(config: dict[str, Any]) -> tuple[str, str]:
+    """The export directory and the pulled funding directory of a config that `parse_config` accepts."""
+    parse_config(config)
+    datasets = config["datasets"]
+    return (
+        str(Path(_dataset_of_kind(datasets, "export")["path"])),
+        str(Path(_dataset_of_kind(datasets, "sums")["path"])),
+    )
+
+
 def parse_config(config: object) -> Settings:
     """Validate every field of this study's config and return it."""
     if not isinstance(config, dict):
@@ -256,12 +276,15 @@ def parse_config(config: object) -> Settings:
     datasets = config["datasets"]
     if not (
         isinstance(datasets, list)
-        and len(datasets) == 1
-        and isinstance(datasets[0], dict)
-        and datasets[0].get("kind") == "export"
-        and isinstance(datasets[0].get("id"), str)
+        and len(datasets) == 2
+        and all(isinstance(entry, dict) and isinstance(entry.get("id"), str) for entry in datasets)
+        and {entry.get("kind") for entry in datasets} == {"export", "sums"}
+        and datasets[0]["id"] != datasets[1]["id"]
     ):
-        raise ValueError("config['datasets'] must hold exactly one dataset of kind 'export' with an id")
+        raise ValueError(
+            "config['datasets'] must hold exactly two datasets with distinct ids, "
+            "one of kind 'export' (the bars) and one of kind 'sums' (the pulled um-funding folder)"
+        )
 
     if config["nulls"] != list(NULLS):
         raise ValueError(f"config['nulls'] must be {list(NULLS)} in that order: M1 runs both nulls (clarification 25)")
@@ -269,7 +292,8 @@ def parse_config(config: object) -> Settings:
     timeframes = _names(config["timeframes"], "timeframes", TIMEFRAMES)
     draws = _whole(config["draws"], "draws", MIN_NULL_DRAWS)
     return Settings(
-        dataset_id=datasets[0]["id"],
+        dataset_id=_dataset_of_kind(datasets, "export")["id"],
+        funding_dataset_id=_dataset_of_kind(datasets, "sums")["id"],
         # Only the coins with a per coin slippage figure can be priced.
         symbols=_names(config["symbols"], "symbols", tuple(costs.COIN_SLIPPAGE_BPS)),
         timeframes=tuple(tf for tf in TIMEFRAMES if tf in timeframes),
@@ -306,7 +330,7 @@ def _closed_by(frame: pd.DataFrame, step: int, time_ms: int) -> pd.DataFrame:
     return frame[frame["openTime"] + step <= time_ms].reset_index(drop=True)
 
 
-def _load_coin(directory: str, symbol: str, timeframes: tuple[str, ...]) -> CoinData:
+def _load_coin(directory: str, pull: Pull, symbol: str, timeframes: tuple[str, ...]) -> CoinData:
     perp: dict[str, pd.DataFrame] = {}
     spot: dict[str, pd.DataFrame] = {}
     missing: set[str] = set()
@@ -337,19 +361,29 @@ def _load_coin(directory: str, symbol: str, timeframes: tuple[str, ...]) -> Coin
         if "1d" in missing:
             missing.add("1w")
 
-    funding = load_export_funding(directory, symbol, include_lockbox=True).frame
+    try:
+        funding: pd.DataFrame | None = load_funding(pull, symbol)
+    except KeyError:
+        funding = None
+    if funding is None or funding.empty:
+        raise ValueError(f"{symbol}: no funding rows in the pull {pull.directory}")
+    funding = funding[list(FUNDING_COLUMNS)].reset_index(drop=True)
     return CoinData(bars={"perp": perp, "spot": spot}, spot_missing=frozenset(missing), funding=funding)
 
 
 @lru_cache(maxsize=1)
-def _load_coins(directory: str, timeframes: tuple[str, ...], symbols: tuple[str, ...]) -> dict[str, CoinData]:
-    return {symbol: _load_coin(directory, symbol, timeframes) for symbol in symbols}
+def _load_coins(
+    directory: str, funding_directory: str, timeframes: tuple[str, ...], symbols: tuple[str, ...]
+) -> dict[str, CoinData]:
+    pull = open_pull(funding_directory)
+    return {symbol: _load_coin(directory, pull, symbol, timeframes) for symbol in symbols}
 
 
 def load_market(context: Context, settings: Settings) -> dict[str, CoinData]:
     """Every configured coin by symbol, in symbol order, read once and cached."""
     directory = str(context.paths[settings.dataset_id])
-    return _load_coins(directory, settings.timeframes, tuple(sorted(settings.symbols)))
+    funding_directory = str(context.paths[settings.funding_dataset_id])
+    return _load_coins(directory, funding_directory, settings.timeframes, tuple(sorted(settings.symbols)))
 
 
 def _cost(symbol: str) -> float:
@@ -1218,8 +1252,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         runner.validate_config(config)
         settings = parse_config(config)
         workers = worker_count()
-        directory = config["datasets"][0]["path"]
-        data = _load_coins(str(Path(directory)), settings.timeframes, tuple(sorted(settings.symbols)))
+        directory, funding_directory = data_directories(config)
+        data = _load_coins(directory, funding_directory, settings.timeframes, tuple(sorted(settings.symbols)))
     except (OSError, ValueError, runner.RunnerError) as exc:
         print(f"bad config: {exc}", file=sys.stderr)
         return 2
