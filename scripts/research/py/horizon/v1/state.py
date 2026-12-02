@@ -51,9 +51,12 @@ def _day_to_date(day: int) -> dt.date:
     return _EPOCH_DATE + dt.timedelta(days=day)
 
 
-JUDGE_LAST_DAY: int = int(  # Rule 5c: 2026-06-29 as UTC day number
-    (dt.datetime(2026, 6, 29, 0, 0, 0, tzinfo=dt.UTC) - _EPOCH_DT).total_seconds()
-) // SECONDS_PER_DAY
+JUDGE_LAST_DAY: int = (
+    int(  # Rule 5c: 2026-06-29 as UTC day number
+        (dt.datetime(2026, 6, 29, 0, 0, 0, tzinfo=dt.UTC) - _EPOCH_DT).total_seconds()
+    )
+    // SECONDS_PER_DAY
+)
 
 
 def day_rv(bars: Bars) -> dict[int, float]:

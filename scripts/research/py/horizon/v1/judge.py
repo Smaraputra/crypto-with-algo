@@ -379,32 +379,17 @@ def reported(
         c: sum(1 for d in range(judge_first_day, judge_last_day + 2) if marks(bars_by_coin[c], d) is None)
         for c in coin_names
     }
-    rv_map = (
-        {c: day_rv(bars_by_coin[c]) for c in coin_names}
-        if rv_by_coin is None
-        else rv_by_coin
-    )
+    rv_map = {c: day_rv(bars_by_coin[c]) for c in coin_names} if rv_by_coin is None else rv_by_coin
     fc_map = (
-        {c: coin_forecasts(rv_map.get(c, {})) for c in coin_names}
-        if forecasts_by_coin is None
-        else forecasts_by_coin
+        {c: coin_forecasts(rv_map.get(c, {})) for c in coin_names} if forecasts_by_coin is None else forecasts_by_coin
     )
-    invalid_days = {
-        c: sum(1 for d in days if d not in rv_map.get(c, {}))
-        for c in coin_names
-    }
-    days_without_forecast = {
-        c: sum(1 for d in days if d not in fc_map.get(c, {}))
-        for c in coin_names
-    }
+    invalid_days = {c: sum(1 for d in days if d not in rv_map.get(c, {})) for c in coin_names}
+    days_without_forecast = {c: sum(1 for d in days if d not in fc_map.get(c, {})) for c in coin_names}
     days_without_reading = sum(1 for d in days if d not in readings)
 
     start_ms = mark_ms(judge_first_day)
     end_ms = mark_ms(judge_last_day + 1)
-    settlement_gaps = {
-        c: count_settlement_gaps(settlements_by_coin.get(c), start_ms, end_ms)
-        for c in coin_names
-    }
+    settlement_gaps = {c: count_settlement_gaps(settlements_by_coin.get(c), start_ms, end_ms) for c in coin_names}
 
     verdict_res = verdict(
         p=p_main,

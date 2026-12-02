@@ -91,9 +91,7 @@ def draw_states(
 
     if any(x <= 0 for x in high_list) or any(x <= 0 for x in normal_list):
         raise ValueError("all run lengths must be positive")
-    if (k > 0 or m > 0) and (
-        (starts_high and k not in (m, m + 1)) or (not starts_high and m not in (k, k + 1))
-    ):
+    if (k > 0 or m > 0) and ((starts_high and k not in (m, m + 1)) or (not starts_high and m not in (k, k + 1))):
         raise ValueError(f"incompatible run counts k={k}, m={m} for starts_high={starts_high}")
 
     a = rng.permutation(k)

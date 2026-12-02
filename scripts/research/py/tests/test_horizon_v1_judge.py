@@ -174,11 +174,26 @@ def test_reported_hand_computed_end_to_end_synthetic() -> None:
     d0 = _day_num(2024, 12, 22)
     n_days = 20  # d0..d0+9 in 2024 (10 days), d0+10..d0+19 in 2025 (10 days)
     states_list = [
-        0, 0, 0, 0,  # 0..3 NORMAL
-        1, 1, 1,  # 4..6 HIGH (spell 1)
-        0, 0, 0, 0, 0,  # 7..11 NORMAL (5 < 30 gap -> merged into 1 episode)
-        1, 1, 1, 1,  # 12..15 HIGH (spell 2)
-        0, 0, 0, 0,  # 16..19 NORMAL
+        0,
+        0,
+        0,
+        0,  # 0..3 NORMAL
+        1,
+        1,
+        1,  # 4..6 HIGH (spell 1)
+        0,
+        0,
+        0,
+        0,
+        0,  # 7..11 NORMAL (5 < 30 gap -> merged into 1 episode)
+        1,
+        1,
+        1,
+        1,  # 12..15 HIGH (spell 2)
+        0,
+        0,
+        0,
+        0,  # 16..19 NORMAL
     ]
     states = {d0 + i: s for i, s in enumerate(states_list)}
     # Reading missing on d0 + 8 -> days_without_reading == 1.
@@ -237,11 +252,26 @@ def test_reported_hand_computed_end_to_end_synthetic() -> None:
 
     expected_b = np.array(
         [
-            0.0, 0.019, 0.02, 0.02,
-            -0.04, -0.04, -0.04,
-            0.02, 0.02, 0.02, 0.02, 0.02,
-            -0.04, -0.04, -0.04, -0.04,
-            0.02, 0.02, 0.02, 0.02,
+            0.0,
+            0.019,
+            0.02,
+            0.02,
+            -0.04,
+            -0.04,
+            -0.04,
+            0.02,
+            0.02,
+            0.02,
+            0.02,
+            0.02,
+            -0.04,
+            -0.04,
+            -0.04,
+            -0.04,
+            0.02,
+            0.02,
+            0.02,
+            0.02,
         ],
         dtype=np.float64,
     )
@@ -306,13 +336,20 @@ def test_reported_top5_spells_share_with_seven_spells() -> None:
     # First 5 spells avoid -0.05 each; last 2 spells avoid -0.01 each.
     states_list = [0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0]
     b_list = [
-        0.01, -0.05,
-        0.01, -0.05,
-        0.01, -0.05,
-        0.01, -0.05,
-        0.01, -0.05,
-        0.01, -0.01,
-        0.01, -0.01,
+        0.01,
+        -0.05,
+        0.01,
+        -0.05,
+        0.01,
+        -0.05,
+        0.01,
+        -0.05,
+        0.01,
+        -0.05,
+        0.01,
+        -0.01,
+        0.01,
+        -0.01,
         0.01,
     ]
     prices = [100.0]
