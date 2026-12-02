@@ -497,8 +497,7 @@ def test_3_records_carry_the_second_null_beside_the_tested_one(full_run: tuple[r
     nulls = pd.read_csv(record.run_dir / "nulls.csv", float_precision="round_trip")
     columns = list(records.columns)
     draws = {
-        key: group["netPerBar"].to_numpy(dtype=np.float64)
-        for key, group in nulls.groupby(["recordId", "era", "null"])
+        key: group["netPerBar"].to_numpy(dtype=np.float64) for key, group in nulls.groupby(["recordId", "era", "null"])
     }
 
     assert columns.index("pSign") == columns.index("p") + 1
