@@ -1,7 +1,10 @@
 """Study M1, run A: an atlas of trend and momentum episodes. SANDBOX, exploration, no claim.
 
-The signal coins of the research export: their perp bars, and their spot bars from before each perp existed.
-Their perp funding comes from the pulled `um-funding` folder (a `sums` dataset), not from the export.
+The signal coins: their perp bars, and their spot bars from before each perp existed. The bars come from the
+pulled folders (`um-1h`, `um-1d`, `spot-1h`, `spot-1d`), and wherever the research export holds a perp bar for the
+same time, the export's repaired bar replaces the pulled one. Spot bars come from the pulls only: the export's
+spot starts after every coin's first perp bar, so it never reaches a spot era. The perp funding comes from the
+pulled `um-funding` folder. The 4h bars are built from the 1h bars.
 Rules and figures follow study brief M1 and its clarifications 1 to 25. `sandbox.runner` runs the study.
 Time one surrogate draw per era and timeframe first, from `scripts/research/py`:
 
@@ -21,13 +24,13 @@ import os
 import re
 import sys
 import time
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 import numpy as np
 import pandas as pd
@@ -49,7 +52,7 @@ from sandbox.atlas import (
     table3_lateness,
     table3_overlap,
 )
-from sandbox.bars import INTERVAL_MS, WEEK_MS, load_export_bars, resample
+from sandbox.bars import BAR_COLUMNS, INTERVAL_MS, WEEK_MS, load_export_bars, resample
 from sandbox.causality import CausalCase
 from sandbox.episodes import (
     D1_K,
@@ -64,7 +67,7 @@ from sandbox.episodes import (
     trend_scan,
 )
 from sandbox.measures import baseline_episodes, net_of_cost, rule_trades, trade_funding, vol_tercile
-from sandbox.pulls import Pull, load_funding, open_pull
+from sandbox.pulls import Pull, load_bars, load_funding, open_pull
 from sandbox.runlog import MARK
 from sandbox.runner import MIN_NULL_DRAWS, Context, Planned, Result, Segment, StudyOutput, Year
 from sandbox.surrogates import BLOCK_BARS, joint_sign_surrogates, joint_surrogates
@@ -105,6 +108,13 @@ TERCILE_CASE_BARS = 10_000
 SPOT_NOTE = "perp cost applied to spot prices, no funding, short side not tradable at the time"
 
 FUNDING_COLUMNS = ("time", "rate", "intervalHours")
+# The five pulled folders, by dataset id, that a config must list beside the export. Each folder's own dataset
+# name in plan.json is checked against the same name.
+FUNDING_PULL = "um-funding"
+PERP_PULLS = {"1h": "um-1h", "1d": "um-1d"}
+SPOT_PULLS = {"1h": "spot-1h", "1d": "spot-1d"}
+PULL_IDS = (FUNDING_PULL, *PERP_PULLS.values(), *SPOT_PULLS.values())
+COMPARED_COLUMNS = ["open", "high", "low", "close", "volume"]
 
 CATALOGUE_FILE = "catalogue.parquet"
 TRADE_KEYS = ("bars", "trades", "openAtEnd", "meanNetPerTrade", "longNetPerBar", "shortNetPerBar")
@@ -148,6 +158,10 @@ class Settings:
 
     dataset_id: str
     funding_dataset_id: str
+    perp_1h_dataset_id: str
+    perp_1d_dataset_id: str
+    spot_1h_dataset_id: str
+    spot_1d_dataset_id: str
     symbols: tuple[str, ...]
     timeframes: tuple[str, ...]
     first_timeframe: str
@@ -183,12 +197,45 @@ RULES = (
 
 
 @dataclass(frozen=True)
+class OverlayCounts:
+    """One coin's perp series: pulled bars, how many have a bar at the same time in the export, how many differ."""
+
+    pulled: int
+    replaced: int
+    differ: int
+
+
+@dataclass(frozen=True)
 class CoinData:
-    """One coin: bars by era and timeframe, the timeframes without a spot file, and the perp funding."""
+    """One coin: bars by era and timeframe, the timeframes without a spot pull, the perp funding, the overlay counts.
+
+    `overlay` is keyed by the perp timeframe that is read from a pull and the export, "1h" and "1d".
+    """
 
     bars: dict[str, dict[str, pd.DataFrame]]
     spot_missing: frozenset[str]
     funding: pd.DataFrame
+    overlay: dict[str, OverlayCounts]
+
+
+class Directories(NamedTuple):
+    """The folders of a config, as strings so that they can key a cache."""
+
+    export: str
+    funding: str
+    perp_1h: str
+    perp_1d: str
+    spot_1h: str
+    spot_1d: str
+
+
+@dataclass(frozen=True)
+class OpenPulls:
+    """The five pulled folders, opened once."""
+
+    funding: Pull
+    perp: dict[str, Pull]
+    spot: dict[str, Pull]
 
 
 @dataclass(frozen=True)
@@ -251,14 +298,39 @@ def _dataset_of_kind(datasets: list[dict[str, Any]], kind: str) -> dict[str, Any
     return next(entry for entry in datasets if entry["kind"] == kind)
 
 
-def data_directories(config: dict[str, Any]) -> tuple[str, str]:
-    """The export directory and the pulled funding directory of a config that `parse_config` accepts."""
-    parse_config(config)
-    datasets = config["datasets"]
+def _datasets_valid(datasets: object) -> bool:
+    """One export and the five pulled folders, each of the five once under its own id, all ids distinct."""
+    if not (
+        isinstance(datasets, list)
+        and len(datasets) == 1 + len(PULL_IDS)
+        and all(isinstance(entry, dict) and isinstance(entry.get("id"), str) for entry in datasets)
+    ):
+        return False
+    kinds = sorted(str(entry.get("kind")) for entry in datasets)
+    pulls = sorted(entry["id"] for entry in datasets if entry.get("kind") == "sums")
     return (
-        str(Path(_dataset_of_kind(datasets, "export")["path"])),
-        str(Path(_dataset_of_kind(datasets, "sums")["path"])),
+        kinds == ["export", *["sums"] * len(PULL_IDS)]
+        and pulls == sorted(PULL_IDS)
+        and len({entry["id"] for entry in datasets}) == len(datasets)
     )
+
+
+def _directories(settings: Settings, paths: Mapping[str, Any]) -> Directories:
+    """The export folder and the five pulled folders, by the dataset ids of `settings`."""
+    return Directories(
+        export=str(paths[settings.dataset_id]),
+        funding=str(paths[settings.funding_dataset_id]),
+        perp_1h=str(paths[settings.perp_1h_dataset_id]),
+        perp_1d=str(paths[settings.perp_1d_dataset_id]),
+        spot_1h=str(paths[settings.spot_1h_dataset_id]),
+        spot_1d=str(paths[settings.spot_1d_dataset_id]),
+    )
+
+
+def data_directories(config: dict[str, Any]) -> Directories:
+    """The export directory and the five pulled directories of a config that `parse_config` accepts."""
+    settings = parse_config(config)
+    return _directories(settings, {entry["id"]: Path(entry["path"]) for entry in config["datasets"]})
 
 
 def parse_config(config: object) -> Settings:
@@ -274,16 +346,10 @@ def parse_config(config: object) -> Settings:
             raise ValueError(f"config[{flag!r}] must be true: run A reads the whole history")
 
     datasets = config["datasets"]
-    if not (
-        isinstance(datasets, list)
-        and len(datasets) == 2
-        and all(isinstance(entry, dict) and isinstance(entry.get("id"), str) for entry in datasets)
-        and {entry.get("kind") for entry in datasets} == {"export", "sums"}
-        and datasets[0]["id"] != datasets[1]["id"]
-    ):
+    if not _datasets_valid(datasets):
         raise ValueError(
-            "config['datasets'] must hold exactly two datasets with distinct ids, "
-            "one of kind 'export' (the bars) and one of kind 'sums' (the pulled um-funding folder)"
+            f"config['datasets'] must hold exactly {1 + len(PULL_IDS)} datasets with distinct ids: one of kind "
+            f"'export' (the repaired bars) and one of kind 'sums' for each pulled folder, with the ids {list(PULL_IDS)}"
         )
 
     if config["nulls"] != list(NULLS):
@@ -293,7 +359,11 @@ def parse_config(config: object) -> Settings:
     draws = _whole(config["draws"], "draws", MIN_NULL_DRAWS)
     return Settings(
         dataset_id=_dataset_of_kind(datasets, "export")["id"],
-        funding_dataset_id=_dataset_of_kind(datasets, "sums")["id"],
+        funding_dataset_id=FUNDING_PULL,
+        perp_1h_dataset_id=PERP_PULLS["1h"],
+        perp_1d_dataset_id=PERP_PULLS["1d"],
+        spot_1h_dataset_id=SPOT_PULLS["1h"],
+        spot_1d_dataset_id=SPOT_PULLS["1d"],
         # Only the coins with a per coin slippage figure can be priced.
         symbols=_names(config["symbols"], "symbols", tuple(costs.COIN_SLIPPAGE_BPS)),
         timeframes=tuple(tf for tf in TIMEFRAMES if tf in timeframes),
@@ -330,26 +400,87 @@ def _closed_by(frame: pd.DataFrame, step: int, time_ms: int) -> pd.DataFrame:
     return frame[frame["openTime"] + step <= time_ms].reset_index(drop=True)
 
 
-def _load_coin(directory: str, pull: Pull, symbol: str, timeframes: tuple[str, ...]) -> CoinData:
-    perp: dict[str, pd.DataFrame] = {}
-    spot: dict[str, pd.DataFrame] = {}
-    missing: set[str] = set()
-    for timeframe in _loaded_timeframes(timeframes):
-        if timeframe == "1w":
-            continue
-        perp[timeframe] = load_export_bars(
+def _overlaid(pulled: pd.DataFrame, exported: pd.DataFrame | None) -> tuple[pd.DataFrame, OverlayCounts]:
+    """The pulled bars with the export's bar wherever it has one for the same time, and the three counts.
+
+    Rows only in one source are kept. A pulled bar and an export bar differ when any of open, high, low, close
+    and volume is not close to the other (relative 1e-9, a NaN equals a NaN).
+    """
+    base = pulled[list(BAR_COLUMNS)]
+    if exported is None or exported.empty:
+        return base.reset_index(drop=True), OverlayCounts(pulled=len(base), replaced=0, differ=0)
+    repaired = exported[list(BAR_COLUMNS)]
+    shared = base["openTime"].isin(repaired["openTime"])
+    replaced = int(shared.sum())
+    differ = 0
+    if replaced:
+        mine = base[shared].set_index("openTime")[COMPARED_COLUMNS].to_numpy(dtype=np.float64)
+        theirs = repaired.set_index("openTime").loc[base.loc[shared, "openTime"], COMPARED_COLUMNS]
+        same = np.isclose(mine, theirs.to_numpy(dtype=np.float64), rtol=1e-9, atol=0.0, equal_nan=True)
+        differ = int((~same.all(axis=1)).sum())
+    kept = [frame for frame in (base[~shared], repaired) if len(frame)]
+    merged = pd.concat(kept, ignore_index=True).sort_values("openTime", kind="mergesort").reset_index(drop=True)
+    return merged, OverlayCounts(pulled=len(base), replaced=replaced, differ=differ)
+
+
+def _perp_bars(directory: str, pull: Pull, symbol: str, timeframe: str) -> tuple[pd.DataFrame, OverlayCounts]:
+    """A coin's perp bars at 1h or 1d: the pulled bars, the export's repaired bars winning."""
+    try:
+        pulled = load_bars(pull, symbol)
+    except KeyError:
+        raise ValueError(f"{symbol}: no perp {timeframe} bars in the pull {pull.directory}") from None
+    if pulled.empty:
+        raise ValueError(f"{symbol}: the pulled perp {timeframe} bars hold no bar, so the spot era has no end")
+    try:
+        exported: pd.DataFrame | None = load_export_bars(
             directory, symbol, timeframe, market="perp", include_holdout_a=True, include_lockbox=True
         ).frame
-        if perp[timeframe].empty:
-            raise ValueError(f"{symbol}: the perp {timeframe} file holds no bar, so the spot era has no end")
-        try:
-            whole = load_export_bars(
-                directory, symbol, timeframe, market="spot", include_holdout_a=True, include_lockbox=True
-            ).frame
-        except FileNotFoundError:
+    except FileNotFoundError:
+        exported = None  # the pulls alone then give this coin's bars
+    return _overlaid(pulled, exported)
+
+
+def _spot_bars(pull: Pull, symbol: str) -> pd.DataFrame | None:
+    """A coin's pulled spot bars, None when the pull has no file for it."""
+    try:
+        return load_bars(pull, symbol)
+    except KeyError:
+        return None
+
+
+def _load_coin(directory: str, pulls: OpenPulls, symbol: str, timeframes: tuple[str, ...]) -> CoinData:
+    loaded = _loaded_timeframes(timeframes)
+    perp: dict[str, pd.DataFrame] = {}
+    overlay: dict[str, OverlayCounts] = {}
+    for timeframe in PERP_PULLS:
+        perp[timeframe], overlay[timeframe] = _perp_bars(directory, pulls.perp[timeframe], symbol, timeframe)
+    if "4h" in loaded:
+        perp["4h"] = resample(perp["1h"], "1h", "4h")[0]
+        if perp["4h"].empty:
+            raise ValueError(f"{symbol}: the perp 1h bars hold no complete 4h bar, so the spot era has no end")
+
+    # Spot comes from the pulls only: the export's spot starts after every coin's first perp bar, so none of it
+    # lies in a spot era.
+    whole: dict[str, pd.DataFrame] = {}
+    missing: set[str] = set()
+    for timeframe in SPOT_PULLS:
+        found = _spot_bars(pulls.spot[timeframe], symbol)
+        if found is None:
             missing.add(timeframe)
-            whole = perp[timeframe].iloc[:0]
-        spot[timeframe] = _closed_by(whole, INTERVAL_MS[timeframe], int(perp[timeframe]["openTime"].iloc[0]))
+        else:
+            whole[timeframe] = found
+    if "4h" in loaded:
+        if "1h" in whole:
+            whole["4h"] = resample(whole["1h"], "1h", "4h")[0]
+        else:
+            missing.add("4h")
+
+    spot: dict[str, pd.DataFrame] = {}
+    for timeframe in loaded:
+        if timeframe == "1w":
+            continue
+        frame = whole.get(timeframe, perp[timeframe].iloc[:0])
+        spot[timeframe] = _closed_by(frame, INTERVAL_MS[timeframe], int(perp[timeframe]["openTime"].iloc[0]))
 
     if "1w" in timeframes:
         # Each era's weeks come from its own daily bars, so no week mixes the two markets.
@@ -362,28 +493,48 @@ def _load_coin(directory: str, pull: Pull, symbol: str, timeframes: tuple[str, .
             missing.add("1w")
 
     try:
-        funding: pd.DataFrame | None = load_funding(pull, symbol)
+        funding: pd.DataFrame | None = load_funding(pulls.funding, symbol)
     except KeyError:
         funding = None
     if funding is None or funding.empty:
-        raise ValueError(f"{symbol}: no funding rows in the pull {pull.directory}")
+        raise ValueError(f"{symbol}: no funding rows in the pull {pulls.funding.directory}")
     funding = funding[list(FUNDING_COLUMNS)].reset_index(drop=True)
-    return CoinData(bars={"perp": perp, "spot": spot}, spot_missing=frozenset(missing), funding=funding)
+    return CoinData(
+        bars={"perp": perp, "spot": spot},
+        spot_missing=frozenset(missing),
+        funding=funding,
+        overlay=overlay,
+    )
+
+
+def _open_expected(directory: str, expected: str) -> Pull:
+    """Open a pulled folder and check that it holds the dataset the config id says."""
+    pull = open_pull(directory)
+    if pull.dataset != expected:
+        raise ValueError(f"the folder {directory} holds the dataset {pull.dataset!r}, the config says {expected!r}")
+    return pull
 
 
 @lru_cache(maxsize=1)
-def _load_coins(
-    directory: str, funding_directory: str, timeframes: tuple[str, ...], symbols: tuple[str, ...]
-) -> dict[str, CoinData]:
-    pull = open_pull(funding_directory)
-    return {symbol: _load_coin(directory, pull, symbol, timeframes) for symbol in symbols}
+def _load_coins(directories: Directories, timeframes: tuple[str, ...], symbols: tuple[str, ...]) -> dict[str, CoinData]:
+    pulls = OpenPulls(
+        funding=_open_expected(directories.funding, FUNDING_PULL),
+        perp={
+            "1h": _open_expected(directories.perp_1h, PERP_PULLS["1h"]),
+            "1d": _open_expected(directories.perp_1d, PERP_PULLS["1d"]),
+        },
+        spot={
+            "1h": _open_expected(directories.spot_1h, SPOT_PULLS["1h"]),
+            "1d": _open_expected(directories.spot_1d, SPOT_PULLS["1d"]),
+        },
+    )
+    return {symbol: _load_coin(directories.export, pulls, symbol, timeframes) for symbol in symbols}
 
 
 def load_market(context: Context, settings: Settings) -> dict[str, CoinData]:
     """Every configured coin by symbol, in symbol order, read once and cached."""
-    directory = str(context.paths[settings.dataset_id])
-    funding_directory = str(context.paths[settings.funding_dataset_id])
-    return _load_coins(directory, funding_directory, settings.timeframes, tuple(sorted(settings.symbols)))
+    directories = _directories(settings, context.paths)
+    return _load_coins(directories, settings.timeframes, tuple(sorted(settings.symbols)))
 
 
 def _cost(symbol: str) -> float:
@@ -997,6 +1148,26 @@ def _spot_header(table: pd.DataFrame) -> str:
     )
 
 
+def _counts_text(counts: OverlayCounts) -> str:
+    return f"{counts.pulled} pulled, {counts.replaced} also in the export, {counts.differ} differ"
+
+
+def _bars_header(data: dict[str, CoinData]) -> list[str]:
+    """For the top of the report: per perp series, the bars summed over the coins and how many the export replaced."""
+    lines = []
+    for timeframe in PERP_PULLS:
+        total = OverlayCounts(
+            pulled=sum(coin.overlay[timeframe].pulled for coin in data.values()),
+            replaced=sum(coin.overlay[timeframe].replaced for coin in data.values()),
+            differ=sum(coin.overlay[timeframe].differ for coin in data.values()),
+        )
+        lines.append(
+            f"Perp {timeframe} bars from the pulls, summed over {len(data)} coins: {_counts_text(total)} "
+            "(the export's bar is used where the two differ)."
+        )
+    return lines
+
+
 def _nulls_header(settings: Settings) -> str:
     """For the top of the report: the two nulls and what each is used for."""
     return (
@@ -1196,7 +1367,7 @@ def run(context: Context, planned: list[Planned]) -> StudyOutput:
         config_section,
         _limits_section(settings),
     ]
-    header = [_spot_header(data_table), _nulls_header(settings)]
+    header = [_spot_header(data_table), *_bars_header(data), _nulls_header(settings)]
     return StudyOutput(results=results, sections=sections, artifacts=artifacts, header=header)
 
 
@@ -1252,12 +1423,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         runner.validate_config(config)
         settings = parse_config(config)
         workers = worker_count()
-        directory, funding_directory = data_directories(config)
-        data = _load_coins(directory, funding_directory, settings.timeframes, tuple(sorted(settings.symbols)))
+        data = _load_coins(data_directories(config), settings.timeframes, tuple(sorted(settings.symbols)))
     except (OSError, ValueError, runner.RunnerError) as exc:
         print(f"bad config: {exc}", file=sys.stderr)
         return 2
 
+    for symbol, coin in data.items():
+        for timeframe, counts in coin.overlay.items():
+            print(f"{symbol} perp {timeframe}: {_counts_text(counts)} (the export's bar is used)")
     _time_draws(draw_inputs(data, settings), settings, workers)
     return 0
 

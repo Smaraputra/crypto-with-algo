@@ -27,7 +27,7 @@ from r4 import data as r4_data
 from r4 import stats as r4_stats
 from sandbox import HISTORY_END, causality, runner
 from sandbox.atlas import against_band, bar_returns, outside_share_consistent, pooled_per_bar
-from sandbox.bars import DAY_MS, load_export_bars, resample
+from sandbox.bars import BAR_COLUMNS, DAY_MS, resample
 from sandbox.costs import BINANCE_FUTURES_TAKER_FEE, cost_per_side
 from sandbox.episodes import EPISODE_COLUMNS, channel_breakout
 from sandbox.measures import rule_trades
@@ -120,16 +120,24 @@ def _write_rows(directory: Path, relative: str, rows: list[dict[str, Any]]) -> d
     return {"path": relative, "sha256": r4_data.sha256_file(path)}
 
 
-def _build_export(directory: Path, *, without_spot: tuple[str, ...] = ()) -> Path:
-    """An export whose spot files cover all 120 days and whose perp files start on day 40."""
+def _series(symbol: str, perp_from_ms: int = PERP_START_MS) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """A coin's hourly spot bars over all 120 days, and its perp bars from `perp_from_ms`, 0.1% above the spot."""
+    spot = _hourly(100 + SYMBOLS.index(symbol), 100.0 / (SYMBOLS.index(symbol) + 1))
+    perp = spot[spot["openTime"] >= perp_from_ms].reset_index(drop=True)
+    perp[["open", "high", "low", "close"]] = perp[["open", "high", "low", "close"]] * 1.001
+    return spot, perp
+
+
+def _build_export(directory: Path, *, perp: dict[str, pd.DataFrame] | None = None) -> Path:
+    """An export whose spot files cover all 120 days and whose perp files start on day 40 unless `perp` says otherwise.
+
+    `perp` maps a coin to its hourly perp bars. The 4h and 1d files are the aggregate of the 1h bars. The study
+    reads the export's perp 1h and 1d files only: its spot and 4h files are there to show that they are ignored.
+    """
     files: list[dict[str, str]] = []
-    for position, symbol in enumerate(SYMBOLS):
-        spot = _hourly(100 + position, 100.0 / (position + 1))
-        perp = spot[spot["openTime"] >= PERP_START_MS].reset_index(drop=True)
-        perp[["open", "high", "low", "close"]] = perp[["open", "high", "low", "close"]] * 1.001
-        for folder, hourly in (("candles", spot), ("perp", perp)):
-            if folder == "candles" and symbol in without_spot:
-                continue
+    for symbol in SYMBOLS:
+        spot, default_perp = _series(symbol)
+        for folder, hourly in (("candles", spot), ("perp", (perp or {}).get(symbol, default_perp))):
             for timeframe in ("1h", "4h", "1d"):
                 frame = hourly if timeframe == "1h" else resample(hourly, "1h", timeframe)[0]
                 rows = frame.rename(columns=_EXPORT_NAMES).to_dict("records")
@@ -138,6 +146,29 @@ def _build_export(directory: Path, *, without_spot: tuple[str, ...] = ()) -> Pat
     manifest = {"datasetHash": r4_data.dataset_hash_of(files), "files": files}
     (directory / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
     return directory
+
+
+def _write_zip(directory: Path, key: str, member: str, text: str) -> str:
+    """One zip of a pulled folder, and its line of SHA256SUMS."""
+    path = directory.joinpath("zips", *key.split("/"))
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr(member, text)
+    return f"{hashlib.sha256(path.read_bytes()).hexdigest()}  zips/{key}\n"
+
+
+def _finish_pull(
+    directory: Path, dataset: str, entries: list[dict[str, Any]], manifest: list[dict[str, str]], sums: list[str]
+) -> Path:
+    plan = {"dataset": dataset, "historyEnd": HISTORY_END, "symbols": entries, "toMonth": "2026-10"}
+    (directory / "plan.json").write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
+    (directory / "manifest.jsonl").write_text("".join(json.dumps(row) + "\n" for row in manifest), encoding="utf-8")
+    (directory / "SHA256SUMS").write_text("".join(sums), encoding="utf-8")
+    return directory
+
+
+def _month_of(time_ms: int) -> str:
+    return datetime.fromtimestamp(time_ms / 1000, tz=UTC).strftime("%Y-%m")
 
 
 def _build_funding_pull(
@@ -158,35 +189,100 @@ def _build_funding_pull(
         if symbol not in empty:
             for k in range((TOTAL_DAYS - SPOT_ONLY_DAYS) * 3):
                 time_ms = PERP_START_MS + k * 8 * HOUR_MS
-                month = datetime.fromtimestamp(time_ms / 1000, tz=UTC).strftime("%Y-%m")
                 rate = 0.0001 * (1 if k % 5 else -1)
-                by_month.setdefault(month, []).append(f"{time_ms + 1},8,{rate}")
+                by_month.setdefault(_month_of(time_ms), []).append(f"{time_ms + 1},8,{rate}")
         else:
             by_month["2021-02"] = []
         entries.append({"symbol": symbol, "flags": [], "files": len(by_month)})
         for month, lines in by_month.items():
             key = f"data/futures/um/monthly/fundingRate/{symbol}/{symbol}-fundingRate-{month}.zip"
-            path = directory.joinpath("zips", *key.split("/"))
-            path.parent.mkdir(parents=True, exist_ok=True)
-            with zipfile.ZipFile(path, "w") as archive:
-                archive.writestr(f"{symbol}-fundingRate-{month}.csv", "\n".join([header, *lines]) + "\n")
+            sums.append(
+                _write_zip(directory, key, f"{symbol}-fundingRate-{month}.csv", "\n".join([header, *lines]) + "\n")
+            )
             manifest.append({"key": key, "symbol": symbol, "period": month})
-            sums.append(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  zips/{key}\n")
-    plan = {"dataset": "um-funding", "historyEnd": HISTORY_END, "symbols": entries, "toMonth": "2026-10"}
-    (directory / "plan.json").write_text(json.dumps(plan, indent=2) + "\n", encoding="utf-8")
-    (directory / "manifest.jsonl").write_text("".join(json.dumps(row) + "\n" for row in manifest), encoding="utf-8")
-    (directory / "SHA256SUMS").write_text("".join(sums), encoding="utf-8")
-    return directory
+    return _finish_pull(directory, "um-funding", entries, manifest, sums)
 
 
-def _config(export: Path, funding: Path, timeframes: list[str], **changes: Any) -> dict[str, Any]:
+KLINE_HEADER = (
+    "open_time,open,high,low,close,volume,close_time,quote_volume,count,taker_buy_volume,taker_buy_quote_volume,ignore"
+)
+
+
+def _kline_line(row: tuple[Any, ...], step_ms: int) -> str:
+    time_ms, open_, high, low, close, volume, quote, count, taker = row
+    # repr keeps every digit, so that a pulled bar equals the export's bar of the same series exactly.
+    numbers = [repr(float(value)) for value in (open_, high, low, close, volume)]
+    return ",".join(
+        [
+            str(int(time_ms)),
+            *numbers,
+            str(int(time_ms) + step_ms - 1),
+            repr(float(quote)),
+            repr(float(count)),
+            repr(float(taker)),
+            "0",
+            "0",
+        ]
+    )
+
+
+def _build_kline_pull(directory: Path, dataset: str, frames: dict[str, pd.DataFrame]) -> Path:
+    """A pulled klines folder (`um-1h`, `spot-1d` and so on): one monthly zip per coin and month, in CSV."""
+    market, interval = dataset.split("-")
+    step = {"1h": HOUR_MS, "1d": DAY_MS}[interval]
+    prefix = "data/spot" if market == "spot" else "data/futures/um"
+    entries: list[dict[str, Any]] = []
+    manifest: list[dict[str, str]] = []
+    sums: list[str] = []
+    for symbol, frame in frames.items():
+        months = frame["openTime"].map(_month_of)
+        grouped = list(frame.groupby(months, sort=True))
+        entries.append({"symbol": symbol, "flags": [], "files": len(grouped)})
+        for month, part in grouped:
+            key = f"{prefix}/monthly/klines/{symbol}/{interval}/{symbol}-{interval}-{month}.zip"
+            lines = [_kline_line(row, step) for row in part[list(BAR_COLUMNS)].itertuples(index=False, name=None)]
+            text = "\n".join([KLINE_HEADER, *lines]) + "\n"
+            sums.append(_write_zip(directory, key, f"{symbol}-{interval}-{month}.csv", text))
+            manifest.append({"key": key, "symbol": symbol, "period": month})
+    return _finish_pull(directory, dataset, entries, manifest, sums)
+
+
+def _build_pulls(
+    root: Path,
+    *,
+    perp: dict[str, pd.DataFrame] | None = None,
+    without: dict[str, tuple[str, ...]] | None = None,
+) -> dict[str, Path]:
+    """The five pulled folders, by dataset id, holding the same bars as `_build_export` unless `perp` says otherwise.
+
+    `perp` maps a coin to its hourly perp bars (the pulled 1d bars are their aggregate). `without` maps a dataset
+    id to the coins that the folder leaves out.
+    """
+    left_out = without or {}
+    perp_frames = {symbol: _series(symbol)[1] for symbol in SYMBOLS} | (perp or {})
+    spot_frames = {symbol: _series(symbol)[0] for symbol in SYMBOLS}
+    folders: dict[str, Path] = {}
+    for market, frames in (("um", perp_frames), ("spot", spot_frames)):
+        for interval in ("1h", "1d"):
+            dataset = f"{market}-{interval}"
+            kept = {
+                symbol: frame if interval == "1h" else resample(frame, "1h", "1d")[0]
+                for symbol, frame in frames.items()
+                if symbol not in left_out.get(dataset, ())
+            }
+            folders[dataset] = _build_kline_pull(root / dataset, dataset, kept)
+    folders["um-funding"] = _build_funding_pull(root / "um-funding")
+    return folders
+
+
+def _config(export: Path, pulls: dict[str, Path], timeframes: list[str], **changes: Any) -> dict[str, Any]:
     config: dict[str, Any] = {
         "include_holdout_a": True,
         "include_lockbox": True,
         "seed": 20261202,
         "datasets": [
             {"id": "p3c", "path": str(export), "kind": "export"},
-            {"id": "um-funding", "path": str(funding), "kind": "sums"},
+            *({"id": dataset, "path": str(pulls[dataset]), "kind": "sums"} for dataset in m1_atlas.PULL_IDS),
         ],
         "symbols": list(SYMBOLS),
         "timeframes": list(timeframes),
@@ -196,6 +292,11 @@ def _config(export: Path, funding: Path, timeframes: list[str], **changes: Any) 
     }
     config.update(changes)
     return config
+
+
+def _paths_only() -> dict[str, Path]:
+    """Pulled folders that do not exist, for the tests that only parse a config."""
+    return {dataset: Path(f"/{dataset}") for dataset in m1_atlas.PULL_IDS}
 
 
 def _context(config: dict[str, Any], run_dir: Path) -> runner.Context:
@@ -213,9 +314,9 @@ def _context(config: dict[str, Any], run_dir: Path) -> runner.Context:
     )
 
 
-def _loaded(export: Path, funding: Path, run_dir: Path, timeframes: list[str], **changes: Any):
+def _loaded(export: Path, pulls: dict[str, Path], run_dir: Path, timeframes: list[str], **changes: Any):
     """Settings, coins and surrogate inputs, as `run` builds them."""
-    context = _context(_config(export, funding, timeframes, **changes), run_dir)
+    context = _context(_config(export, pulls, timeframes, **changes), run_dir)
     settings = m1_atlas.parse_config(context.config)
     data = m1_atlas.load_market(context, settings)
     return settings, data, m1_atlas.draw_inputs(data, settings)
@@ -227,13 +328,13 @@ def export(tmp_path_factory: pytest.TempPathFactory) -> Path:
 
 
 @pytest.fixture(scope="module")
-def funding_pull(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    return _build_funding_pull(tmp_path_factory.mktemp("m1-funding"))
+def pulls(tmp_path_factory: pytest.TempPathFactory) -> dict[str, Path]:
+    return _build_pulls(tmp_path_factory.mktemp("m1-pulls"))
 
 
 @pytest.fixture(scope="module")
 def full_run(
-    export: Path, funding_pull: Path, tmp_path_factory: pytest.TempPathFactory
+    export: Path, pulls: dict[str, Path], tmp_path_factory: pytest.TempPathFactory
 ) -> tuple[runner.RunRecord, Path]:
     root = tmp_path_factory.mktemp("m1-full")
     revision = root / "REVISION"
@@ -243,7 +344,7 @@ def full_run(
         record = runner.run_study(
             m1_atlas,
             STUDY,
-            _config(export, funding_pull, ["4h", "1d"]),
+            _config(export, pulls, ["4h", "1d"]),
             root / "out",
             revision_file=revision,
             now=lambda: FIXED_NOW,
@@ -255,10 +356,10 @@ def full_run(
 
 
 def test_1_plan_over_all_timeframes_charges_52(
-    export: Path, funding_pull: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    export: Path, pulls: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.delenv(m1_atlas.WORKERS_ENV, raising=False)
-    context = _context(_config(export, funding_pull, ALL_TIMEFRAMES), tmp_path / "run")
+    context = _context(_config(export, pulls, ALL_TIMEFRAMES), tmp_path / "run")
 
     planned = m1_atlas.plan(context)
 
@@ -311,10 +412,12 @@ def test_1_the_tercile_case_has_values_and_survives_altered_prices() -> None:
     assert values.iloc[-1] in (1.0, 2.0, 3.0)
 
 
-def test_1_a_coin_without_a_spot_file_has_no_spot_era(funding_pull: Path, tmp_path: Path) -> None:
-    directory = _build_export(tmp_path / "ds", without_spot=("ETHUSDT",))
+def test_1_a_coin_without_a_spot_pull_has_no_spot_era(export: Path, tmp_path: Path) -> None:
+    # The export keeps ETHUSDT's spot files: they are not read, so the coin has no spot era.
+    no_spot = {"spot-1h": ("ETHUSDT",), "spot-1d": ("ETHUSDT",)}
+    folders = _build_pulls(tmp_path / "pulls", without=no_spot)
 
-    settings, data, inputs = _loaded(directory, funding_pull, tmp_path / "run", ALL_TIMEFRAMES)
+    settings, data, inputs = _loaded(export, folders, tmp_path / "run", ALL_TIMEFRAMES)
 
     assert data["ETHUSDT"].spot_missing == frozenset(ALL_TIMEFRAMES)
     assert data["BTCUSDT"].spot_missing == frozenset()
@@ -384,7 +487,7 @@ def test_1_a_coin_without_a_spot_file_has_no_spot_era(funding_pull: Path, tmp_pa
     ],
 )
 def test_2_config_refusals(key: str, value: object) -> None:
-    config = _config(Path("/p3c"), Path("/um-funding"), ["4h"])
+    config = _config(Path("/p3c"), _paths_only(), ["4h"])
     config[key] = value
 
     with pytest.raises(ValueError, match=key):
@@ -392,7 +495,7 @@ def test_2_config_refusals(key: str, value: object) -> None:
 
 
 def test_2_missing_and_unknown_keys_are_refused() -> None:
-    config = _config(Path("/p3c"), Path("/um-funding"), ["1d", "4h"], d3_draws_1h=0)
+    config = _config(Path("/p3c"), _paths_only(), ["1d", "4h"], d3_draws_1h=0)
     settings = m1_atlas.parse_config(config)
     assert settings.timeframes == ("4h", "1d")
     assert settings.first_timeframe == "1d"
@@ -406,7 +509,7 @@ def test_2_missing_and_unknown_keys_are_refused() -> None:
 
 
 def test_2_a_config_without_nulls_is_refused() -> None:
-    config = _config(Path("/p3c"), Path("/um-funding"), ["4h"])
+    config = _config(Path("/p3c"), _paths_only(), ["4h"])
     del config["nulls"]
 
     with pytest.raises(ValueError, match="missing.*nulls"):
@@ -414,7 +517,7 @@ def test_2_a_config_without_nulls_is_refused() -> None:
 
 
 def test_2_the_refusal_of_the_nulls_names_the_clarification() -> None:
-    config = _config(Path("/p3c"), Path("/um-funding"), ["4h"], nulls=["joint-block-shuffle"])
+    config = _config(Path("/p3c"), _paths_only(), ["4h"], nulls=["joint-block-shuffle"])
 
     with pytest.raises(ValueError, match="M1 runs both nulls"):
         m1_atlas.parse_config(config)
@@ -454,6 +557,11 @@ def test_3_full_run_logs_and_charges(full_run: tuple[runner.RunRecord, Path]) ->
         assert heading in report
     assert "A p value over 26 rows and two eras" in report
     assert "Two nulls, 100 draws of each for every segment" in report
+    # The fixture's export holds every pulled perp bar, identical: 80 days of hourly bars for each of two coins.
+    assert (
+        "Perp 1h bars from the pulls, summed over 2 coins: 3840 pulled, 3840 also in the export, 0 differ "
+        "(the export's bar is used where the two differ)."
+    ) in report.splitlines()
     assert (
         "- The sign surrogate keeps every bar's absolute return and gives each bar position one random sign "
         "shared by all coins. It removes drift, so a rule that is long most of the time in a rising market "
@@ -579,9 +687,7 @@ def test_3_records_carry_the_second_null_beside_the_tested_one(full_run: tuple[r
 
 
 @pytest.mark.parametrize("era", ["perp", "spot"])
-def test_4_observed_net_per_bar_recomputes_from_the_bars(
-    export: Path, full_run: tuple[runner.RunRecord, Path], era: str
-) -> None:
+def test_4_observed_net_per_bar_recomputes_from_the_bars(full_run: tuple[runner.RunRecord, Path], era: str) -> None:
     record, _ = full_run
     row = next(row for row in record.rows if row["recordId"] == "m1-d2-20-4h-lag0")
     figure = next(figure for figure in row["figures"] if figure["label"] == era)
@@ -590,7 +696,9 @@ def test_4_observed_net_per_bar_recomputes_from_the_bars(
     trade_count = 0
     net_of_trades = 0.0
     for symbol in SYMBOLS:
-        bars = load_export_bars(export, symbol, "4h", market=era, include_holdout_a=True, include_lockbox=True).frame
+        # The 4h bars are the aggregate of the series' own 1h bars, built here and not read from a folder.
+        spot_hourly, perp_hourly = _series(symbol)
+        bars = resample(perp_hourly if era == "perp" else spot_hourly, "1h", "4h")[0]
         if era == "spot":
             bars = bars[bars["openTime"] + FOUR_HOURS_MS <= PERP_START_MS].reset_index(drop=True)
         episodes = channel_breakout(bars, FOUR_HOURS_MS, 20)
@@ -633,9 +741,9 @@ def _null_rows(files: dict[str, bytes], null: str) -> pd.DataFrame:
 
 
 def test_5_same_config_same_draws_for_any_number_of_workers(
-    export: Path, funding_pull: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    export: Path, pulls: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    config = _config(export, funding_pull, ["1d"], symbols=["BTCUSDT"])
+    config = _config(export, pulls, ["1d"], symbols=["BTCUSDT"])
     monkeypatch.delenv(m1_atlas.WORKERS_ENV, raising=False)
     first = _direct_run(config, tmp_path / "first")
     again = _direct_run(config, tmp_path / "again")
@@ -656,8 +764,8 @@ def test_5_same_config_same_draws_for_any_number_of_workers(
         assert other[3] == first[3]
 
 
-def test_5_a_draw_without_d3_holds_no_d3_row(export: Path, funding_pull: Path, tmp_path: Path) -> None:
-    settings, _, inputs = _loaded(export, funding_pull, tmp_path / "run", ["1h"], d3_draws_1h=10)
+def test_5_a_draw_without_d3_holds_no_d3_row(export: Path, pulls: dict[str, Path], tmp_path: Path) -> None:
+    settings, _, inputs = _loaded(export, pulls, tmp_path / "run", ["1h"], d3_draws_1h=10)
     assert m1_atlas.include_d3("1h", 9, settings)
     assert not m1_atlas.include_d3("1h", 10, settings)
     assert m1_atlas.include_d3("4h", 99, settings)
@@ -679,8 +787,8 @@ def test_5_a_draw_without_d3_holds_no_d3_row(export: Path, funding_pull: Path, t
     assert (counts[counts["definition"] == "D2_20"]["draws"] == 2).all()
 
 
-def test_5_eras_and_draws_use_their_own_random_numbers(export: Path, funding_pull: Path, tmp_path: Path) -> None:
-    settings, _, inputs = _loaded(export, funding_pull, tmp_path / "run", ["4h"])
+def test_5_eras_and_draws_use_their_own_random_numbers(export: Path, pulls: dict[str, Path], tmp_path: Path) -> None:
+    settings, _, inputs = _loaded(export, pulls, tmp_path / "run", ["4h"])
 
     first = m1_atlas.surrogate_draw(inputs, settings.seed, m1_atlas.DrawTask("perp", "4h", 0, True))
     second = m1_atlas.surrogate_draw(inputs, settings.seed, m1_atlas.DrawTask("perp", "4h", 1, True))
@@ -691,9 +799,9 @@ def test_5_eras_and_draws_use_their_own_random_numbers(export: Path, funding_pul
 
 
 def test_5_each_null_has_its_own_seed_and_the_block_shuffle_seed_is_unchanged(
-    export: Path, funding_pull: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    export: Path, pulls: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    settings, _, inputs = _loaded(export, funding_pull, tmp_path / "run", ["4h"])
+    settings, _, inputs = _loaded(export, pulls, tmp_path / "run", ["4h"])
     states: dict[str, dict[str, Any]] = {}
 
     def spy(name: str, real: Callable[..., Any]) -> Callable[..., Any]:
@@ -719,15 +827,15 @@ def test_5_each_null_has_its_own_seed_and_the_block_shuffle_seed_is_unchanged(
     assert set(sign.shapes["definition"]) == set(shuffle.shapes["definition"])
 
 
-def test_5_an_unknown_null_is_refused(export: Path, funding_pull: Path, tmp_path: Path) -> None:
-    settings, _, inputs = _loaded(export, funding_pull, tmp_path / "run", ["4h"])
+def test_5_an_unknown_null_is_refused(export: Path, pulls: dict[str, Path], tmp_path: Path) -> None:
+    settings, _, inputs = _loaded(export, pulls, tmp_path / "run", ["4h"])
 
     with pytest.raises(ValueError, match="unknown null"):
         m1_atlas.surrogate_draw(inputs, settings.seed, m1_atlas.DrawTask("perp", "4h", 0, True, "joint-nothing"))
 
 
-def test_5_the_draws_come_back_by_null_era_and_timeframe(export: Path, funding_pull: Path, tmp_path: Path) -> None:
-    settings, _, inputs = _loaded(export, funding_pull, tmp_path / "run", ["1d"], symbols=["BTCUSDT"])
+def test_5_the_draws_come_back_by_null_era_and_timeframe(export: Path, pulls: dict[str, Path], tmp_path: Path) -> None:
+    settings, _, inputs = _loaded(export, pulls, tmp_path / "run", ["1d"], symbols=["BTCUSDT"])
 
     outcomes = m1_atlas._run_draws(inputs, settings, 1)
 
@@ -738,9 +846,9 @@ def test_5_the_draws_come_back_by_null_era_and_timeframe(export: Path, funding_p
 
 
 def test_5_weekly_segments_without_episodes_still_make_the_tables(
-    export: Path, funding_pull: Path, tmp_path: Path
+    export: Path, pulls: dict[str, Path], tmp_path: Path
 ) -> None:
-    settings, data, inputs = _loaded(export, funding_pull, tmp_path / "run", ["1w"])
+    settings, data, inputs = _loaded(export, pulls, tmp_path / "run", ["1w"])
 
     tables = m1_atlas._describe(data, inputs)
     outcomes = {
@@ -772,34 +880,36 @@ def _files(*roots: Path) -> set[Path]:
 
 def test_6_timing_tool_prints_one_line_per_segment_and_writes_nothing(
     export: Path,
-    funding_pull: Path,
+    pulls: dict[str, Path],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.delenv(m1_atlas.WORKERS_ENV, raising=False)
     config_file = tmp_path / "config.json"
-    config_file.write_text(json.dumps(_config(export, funding_pull, ["1h", "1d"], d3_draws_1h=10)), encoding="utf-8")
+    config_file.write_text(json.dumps(_config(export, pulls, ["1h", "1d"], d3_draws_1h=10)), encoding="utf-8")
     working = tmp_path / "cwd"
     working.mkdir()
     monkeypatch.chdir(working)
-    before = _files(tmp_path, export, funding_pull)
+    before = _files(tmp_path, export, *pulls.values())
 
     assert m1_atlas.main(["time", "--config", str(config_file)]) == 0
 
     lines = capsys.readouterr().out.splitlines()
-    assert [line.split(":")[0] for line in lines[:-1]] == ["perp 1h", "perp 1d", "spot 1h", "spot 1d"]
-    assert lines[0].endswith("D3 in 10") and lines[1].endswith("D3 in 100")
-    assert all(f"{null} one draw " in line for line in lines[:-1] for null in NULLS)
+    # One line per coin and perp series come first, then the segment lines and the total.
+    segments = lines[2 * len(SYMBOLS) : -1]
+    assert [line.split(":")[0] for line in segments] == ["perp 1h", "perp 1d", "spot 1h", "spot 1d"]
+    assert segments[0].endswith("D3 in 10") and segments[1].endswith("D3 in 100")
+    assert all(f"{null} one draw " in line for line in segments for null in NULLS)
     assert lines[-1].startswith("total: ") and "hours" in lines[-1]
-    assert _files(tmp_path, export, funding_pull) == before
+    assert _files(tmp_path, export, *pulls.values()) == before
 
 
 def test_6_timing_tool_exits_2_for_a_bad_config(
-    export: Path, funding_pull: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+    export: Path, pulls: dict[str, Path], tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     config_file = tmp_path / "config.json"
-    config_file.write_text(json.dumps(_config(export, funding_pull, ["1d"], draws=5)), encoding="utf-8")
+    config_file.write_text(json.dumps(_config(export, pulls, ["1d"], draws=5)), encoding="utf-8")
 
     assert m1_atlas.main(["time", "--config", str(config_file)]) == 2
     assert capsys.readouterr().err.startswith("bad config: ")
@@ -808,14 +918,14 @@ def test_6_timing_tool_exits_2_for_a_bad_config(
 
 def test_6_timing_tool_exits_0_on_the_pulled_funding(
     export: Path,
-    funding_pull: Path,
+    pulls: dict[str, Path],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     monkeypatch.delenv(m1_atlas.WORKERS_ENV, raising=False)
     config_file = tmp_path / "config.json"
-    config_file.write_text(json.dumps(_config(export, funding_pull, ["1d"], draws=100)), encoding="utf-8")
+    config_file.write_text(json.dumps(_config(export, pulls, ["1d"], draws=100)), encoding="utf-8")
 
     assert m1_atlas.main(["time", "--config", str(config_file)]) == 0
 
@@ -823,8 +933,8 @@ def test_6_timing_tool_exits_0_on_the_pulled_funding(
     assert captured.err == ""
     assert captured.out.splitlines()[-1].startswith("total: ")
     data = m1_atlas.load_market(
-        _context(_config(export, funding_pull, ["1d"]), tmp_path / "run"),
-        m1_atlas.parse_config(_config(export, funding_pull, ["1d"])),
+        _context(_config(export, pulls, ["1d"]), tmp_path / "run"),
+        m1_atlas.parse_config(_config(export, pulls, ["1d"])),
     )
     for coin in data.values():
         assert list(coin.funding.columns) == ["time", "rate", "intervalHours"]
@@ -836,14 +946,20 @@ def test_6_timing_tool_exits_0_on_the_pulled_funding(
 
 @pytest.mark.parametrize("empty", [(), ("ETHUSDT",)])
 def test_6_a_coin_without_funding_in_the_pull_exits_2_and_is_named(
-    export: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str], empty: tuple[str, ...]
+    export: Path,
+    pulls: dict[str, Path],
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    empty: tuple[str, ...],
 ) -> None:
     # Without ETHUSDT in the pull at all, or with an ETHUSDT file that holds only the header.
     pull = _build_funding_pull(
         tmp_path / "funding", symbols=("BTCUSDT", "ETHUSDT") if empty else ("BTCUSDT",), empty=empty
     )
     config_file = tmp_path / "config.json"
-    config_file.write_text(json.dumps(_config(export, pull, ["1d"], draws=100)), encoding="utf-8")
+    config_file.write_text(
+        json.dumps(_config(export, {**pulls, "um-funding": pull}, ["1d"], draws=100)), encoding="utf-8"
+    )
 
     assert m1_atlas.main(["time", "--config", str(config_file)]) == 2
 
@@ -851,6 +967,263 @@ def test_6_a_coin_without_funding_in_the_pull_exits_2_and_is_named(
     assert len(lines) == 1
     assert lines[0].startswith("bad config: ETHUSDT: no funding rows in the pull ")
     assert str(pull) in lines[0]
+
+
+# 8. The bars come from the pulls, the export's repaired bars win.
+
+# Hours of the repaired scenario, counted from the first perp bar.
+VOLUME_HOUR = PERP_START_MS + 100 * HOUR_MS  # BTCUSDT: the export's volume is twice the pulled volume
+TINY_HOUR = PERP_START_MS + 200 * HOUR_MS  # ETHUSDT: the export's close is 1e-12 (relative) off, not a difference
+PERP_HOURS = (TOTAL_DAYS - SPOT_ONLY_DAYS) * 24
+BAR_COLUMN_LIST = list(BAR_COLUMNS)
+
+
+def _repaired_perp() -> dict[str, pd.DataFrame]:
+    """The export's perp bars: the pulled ones, but for the volume of BTCUSDT at VOLUME_HOUR and a tiny change."""
+    btc = _series("BTCUSDT")[1]
+    btc.loc[btc["openTime"] == VOLUME_HOUR, "volume"] *= 2.0
+    eth = _series("ETHUSDT")[1]
+    eth.loc[eth["openTime"] == TINY_HOUR, "close"] *= 1.0 + 1e-12
+    return {"BTCUSDT": btc, "ETHUSDT": eth}
+
+
+@pytest.fixture(scope="module")
+def repaired(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, dict[str, Path]]:
+    """An export that differs from the pulled perp bars at two hours, and the (unchanged) pulls."""
+    export_dir = _build_export(tmp_path_factory.mktemp("m1-repaired-export"), perp=_repaired_perp())
+    return export_dir, _build_pulls(tmp_path_factory.mktemp("m1-repaired-pulls"))
+
+
+def test_8_an_export_bar_wins_and_the_counts_say_so(repaired: tuple[Path, dict[str, Path]], tmp_path: Path) -> None:
+    export_dir, folders = repaired
+
+    _, data, _ = _loaded(export_dir, folders, tmp_path / "run", ["1d"])
+
+    btc, eth = data["BTCUSDT"], data["ETHUSDT"]
+    expected_1h = _repaired_perp()["BTCUSDT"]
+    pd.testing.assert_frame_equal(btc.bars["perp"]["1h"], expected_1h[BAR_COLUMN_LIST])
+    # Only the one row is not the pulled row: every other row equals the pulled series' row.
+    pulled_1h = _series("BTCUSDT")[1]
+    changed = (btc.bars["perp"]["1h"][BAR_COLUMN_LIST] != pulled_1h[BAR_COLUMN_LIST]).any(axis=1)
+    assert changed.sum() == 1
+    row = btc.bars["perp"]["1h"][btc.bars["perp"]["1h"]["openTime"] == VOLUME_HOUR].iloc[0]
+    assert row["volume"] == 2.0 * float(pulled_1h[pulled_1h["openTime"] == VOLUME_HOUR]["volume"].iloc[0])
+    # The 1d bar of that day is the export's 1d bar, which is the aggregate of the export's own hours.
+    pd.testing.assert_frame_equal(btc.bars["perp"]["1d"], resample(expected_1h, "1h", "1d")[0][BAR_COLUMN_LIST])
+
+    assert btc.overlay == {
+        "1h": m1_atlas.OverlayCounts(pulled=PERP_HOURS, replaced=PERP_HOURS, differ=1),
+        "1d": m1_atlas.OverlayCounts(pulled=PERP_HOURS // 24, replaced=PERP_HOURS // 24, differ=1),
+    }
+    # A change under the relative tolerance of 1e-9 replaces the bar but is not a difference.
+    assert eth.overlay == {
+        "1h": m1_atlas.OverlayCounts(pulled=PERP_HOURS, replaced=PERP_HOURS, differ=0),
+        "1d": m1_atlas.OverlayCounts(pulled=PERP_HOURS // 24, replaced=PERP_HOURS // 24, differ=0),
+    }
+    eth_1h = eth.bars["perp"]["1h"]
+    tiny = eth_1h[eth_1h["openTime"] == TINY_HOUR]["close"].iloc[0]
+    assert tiny == _repaired_perp()["ETHUSDT"].loc[200, "close"]
+    assert tiny != _series("ETHUSDT")[1].loc[200, "close"]
+
+
+def test_8_rows_only_in_the_pulls_and_only_in_the_export_are_both_kept(tmp_path: Path) -> None:
+    perp = {symbol: _series(symbol)[1] for symbol in SYMBOLS}
+    # Days 40 to 110 are pulled and days 60 to 120 are exported: the pulls alone hold 20 days, the export 10.
+    start, middle = PERP_START_MS + 20 * DAY_MS, PERP_START_MS + 70 * DAY_MS
+    pulled = {symbol: frame[frame["openTime"] < middle].reset_index(drop=True) for symbol, frame in perp.items()}
+    exported = {symbol: frame[frame["openTime"] >= start].reset_index(drop=True) for symbol, frame in perp.items()}
+    export_dir = _build_export(tmp_path / "export", perp=exported)
+    folders = _build_pulls(tmp_path / "pulls", perp=pulled)
+
+    _, data, _ = _loaded(export_dir, folders, tmp_path / "run", ["4h"])
+
+    for symbol in SYMBOLS:
+        bars = data[symbol].bars["perp"]
+        pd.testing.assert_frame_equal(bars["1h"], perp[symbol][BAR_COLUMN_LIST])
+        pd.testing.assert_frame_equal(bars["1d"], resample(perp[symbol], "1h", "1d")[0][BAR_COLUMN_LIST])
+        assert bars["1h"]["openTime"].is_monotonic_increasing and bars["1h"]["openTime"].is_unique
+        assert data[symbol].overlay["1h"] == m1_atlas.OverlayCounts(
+            pulled=len(pulled[symbol]), replaced=50 * 24, differ=0
+        )
+        assert data[symbol].overlay["1d"] == m1_atlas.OverlayCounts(pulled=70, replaced=50, differ=0)
+        assert str(bars["1h"]["openTime"].dtype) == "int64"
+
+
+def test_8_a_perp_coin_without_a_pull_exits_2_and_is_named(
+    export: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for dataset, interval in (("um-1h", "1h"), ("um-1d", "1d")):
+        folders = _build_pulls(tmp_path / dataset, without={dataset: ("ETHUSDT",)})
+        config_file = tmp_path / f"{dataset}.json"
+        config_file.write_text(json.dumps(_config(export, folders, ["1d"], draws=100)), encoding="utf-8")
+
+        assert m1_atlas.main(["time", "--config", str(config_file)]) == 2
+
+        lines = capsys.readouterr().err.splitlines()
+        assert len(lines) == 1
+        assert lines[0].startswith(f"bad config: ETHUSDT: no perp {interval} bars in the pull ")
+        assert str(folders[dataset]) in lines[0]
+
+
+def test_8_a_folder_with_the_wrong_dataset_is_refused_and_named(
+    export: Path, pulls: dict[str, Path], tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    wrong = {**pulls, "um-1h": pulls["spot-1h"]}
+    config_file = tmp_path / "config.json"
+    config_file.write_text(json.dumps(_config(export, wrong, ["1d"], draws=100)), encoding="utf-8")
+
+    assert m1_atlas.main(["time", "--config", str(config_file)]) == 2
+
+    lines = capsys.readouterr().err.splitlines()
+    assert len(lines) == 1
+    assert lines[0].startswith("bad config: ")
+    assert str(pulls["spot-1h"]) in lines[0] and "'spot-1h'" in lines[0] and "'um-1h'" in lines[0]
+
+
+DATASET_REFUSALS = {
+    "a pull is missing": lambda ds: [e for e in ds if e["id"] != "um-funding"],
+    "a spot pull is missing": lambda ds: [e for e in ds if e["id"] != "spot-1d"],
+    "the export is missing": lambda ds: [e for e in ds if e["kind"] != "export"],
+    "a wrong id": lambda ds: [{**e, "id": "um-1hh"} if e["id"] == "um-1h" else e for e in ds],
+    "a duplicate id": lambda ds: [{**e, "id": "um-1h"} if e["id"] == "um-1d" else e for e in ds],
+    "the export has a pull's id": lambda ds: [{**e, "id": "um-1h"} if e["kind"] == "export" else e for e in ds],
+    "two exports": lambda ds: [{**e, "kind": "export"} if e["id"] == "spot-1d" else e for e in ds],
+    "a pull of another kind": lambda ds: [{**e, "kind": "file"} if e["id"] == "spot-1h" else e for e in ds],
+    "an extra dataset": lambda ds: [*ds, {"id": "extra", "path": "/extra", "kind": "sums"}],
+}
+
+
+@pytest.mark.parametrize("mutate", DATASET_REFUSALS.values(), ids=DATASET_REFUSALS.keys())
+def test_8_a_config_without_exactly_the_six_datasets_is_refused(mutate: Callable[[list[dict[str, Any]]], Any]) -> None:
+    config = _config(Path("/p3c"), _paths_only(), ["4h"])
+    assert m1_atlas.parse_config(config).funding_dataset_id == "um-funding"
+    config["datasets"] = mutate(config["datasets"])
+
+    with pytest.raises(ValueError, match=r"config\['datasets'\] must hold exactly 6 datasets") as raised:
+        m1_atlas.parse_config(config)
+    assert "um-funding" in str(raised.value) and "spot-1d" in str(raised.value)
+
+
+def test_8_the_directories_are_the_export_and_the_five_pulls(export: Path, pulls: dict[str, Path]) -> None:
+    config = _config(export, pulls, ["4h"])
+
+    assert m1_atlas.data_directories(config) == m1_atlas.Directories(
+        export=str(export),
+        funding=str(pulls["um-funding"]),
+        perp_1h=str(pulls["um-1h"]),
+        perp_1d=str(pulls["um-1d"]),
+        spot_1h=str(pulls["spot-1h"]),
+        spot_1d=str(pulls["spot-1d"]),
+    )
+    hash(m1_atlas.data_directories(config))
+
+
+def test_8_the_4h_bars_are_the_aggregate_of_the_1h_bars_and_a_gap_drops_its_bucket(tmp_path: Path) -> None:
+    gap = PERP_START_MS + 50 * HOUR_MS  # the third hour of a 4h bucket
+    bucket = gap - gap % FOUR_HOURS_MS
+    perp = {}
+    for symbol in SYMBOLS:
+        frame = _series(symbol)[1]
+        perp[symbol] = frame[frame["openTime"] != gap].reset_index(drop=True) if symbol == "BTCUSDT" else frame
+    repaired_btc = perp["BTCUSDT"].copy()
+    repaired_btc.loc[repaired_btc["openTime"] == PERP_START_MS + 7 * HOUR_MS, "volume"] *= 3.0
+    # Both sources lack the hour, so the overlay cannot fill it. The export also repairs one volume.
+    export_dir = _build_export(tmp_path / "export", perp={**perp, "BTCUSDT": repaired_btc})
+    folders = _build_pulls(tmp_path / "pulls", perp=perp)
+
+    _, data, _ = _loaded(export_dir, folders, tmp_path / "run", ["4h"])
+
+    btc = data["BTCUSDT"].bars
+    hourly = btc["perp"]["1h"]
+    assert len(hourly) == PERP_HOURS - 1
+    pd.testing.assert_frame_equal(hourly, repaired_btc[BAR_COLUMN_LIST])
+    four_hour = btc["perp"]["4h"]
+    pd.testing.assert_frame_equal(four_hour, resample(hourly, "1h", "4h")[0][BAR_COLUMN_LIST])
+    assert len(four_hour) == PERP_HOURS // 4 - 1
+    assert bucket not in set(four_hour["openTime"])
+    # The repaired hour is inside the second bucket of the perp era.
+    second = four_hour[four_hour["openTime"] == PERP_START_MS + FOUR_HOURS_MS].iloc[0]
+    assert second["volume"] == pytest.approx(hourly["volume"].iloc[4:8].sum(), rel=1e-12)
+    # The other coin has every hour.
+    assert len(data["ETHUSDT"].bars["perp"]["4h"]) == PERP_HOURS // 4
+    # Spot 4h bars are the aggregate of the pulled spot 1h bars, up to the first perp 4h bar.
+    spot_hourly = _series("BTCUSDT")[0]
+    expected_spot = resample(spot_hourly, "1h", "4h")[0]
+    expected_spot = expected_spot[expected_spot["openTime"] + FOUR_HOURS_MS <= int(four_hour["openTime"].iloc[0])]
+    pd.testing.assert_frame_equal(btc["spot"]["4h"], expected_spot.reset_index(drop=True)[BAR_COLUMN_LIST])
+
+
+def test_8_the_spot_era_ends_at_the_first_perp_bar_of_the_overlaid_series(tmp_path: Path) -> None:
+    export_dir = _build_export(tmp_path / "export")  # the export's perp starts on day 40
+    # A perp pull that starts on day 20 gives the coin a shorter spot era than the export alone would.
+    early = _series("BTCUSDT", perp_from_ms=START_MS + 20 * DAY_MS)[1]
+    folders = _build_pulls(tmp_path / "early", perp={"BTCUSDT": early})
+    # A perp pull that starts on day 60 does not shorten the era the other way: the export's earlier bars are kept.
+    late = _series("BTCUSDT", perp_from_ms=START_MS + 60 * DAY_MS)[1]
+    later = _build_pulls(tmp_path / "late", perp={"BTCUSDT": late})
+
+    _, data, _ = _loaded(export_dir, folders, tmp_path / "run-early", ["4h"])
+    _, data_late, _ = _loaded(export_dir, later, tmp_path / "run-late", ["4h"])
+
+    cases = (
+        (data, 20, 100, {"1h": 20 * 24, "4h": 20 * 6, "1d": 20}),
+        (data_late, 40, 80, {"1h": 40 * 24, "4h": 40 * 6, "1d": 40}),
+    )
+    for found, spot_days, perp_days, spot_bars in cases:
+        btc = found["BTCUSDT"].bars
+        for timeframe, count in spot_bars.items():
+            assert len(btc["spot"][timeframe]) == count
+            first_perp = int(btc["perp"][timeframe]["openTime"].iloc[0])
+            assert first_perp == START_MS + spot_days * DAY_MS
+            assert int(btc["spot"][timeframe]["openTime"].iloc[-1]) + m1_atlas.INTERVAL_MS[timeframe] == first_perp
+        assert len(btc["perp"]["1h"]) == perp_days * 24
+        # The other coin's perp starts on day 40 in both.
+        assert len(found["ETHUSDT"].bars["spot"]["1h"]) == 40 * 24
+    assert data["BTCUSDT"].overlay["1h"] == m1_atlas.OverlayCounts(pulled=100 * 24, replaced=80 * 24, differ=0)
+    assert data_late["BTCUSDT"].overlay["1h"] == m1_atlas.OverlayCounts(pulled=60 * 24, replaced=60 * 24, differ=0)
+
+
+def test_8_the_time_output_holds_the_counts_of_every_coin_and_series_before_the_segments(
+    repaired: tuple[Path, dict[str, Path]],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    export_dir, folders = repaired
+    monkeypatch.delenv(m1_atlas.WORKERS_ENV, raising=False)
+    config_file = tmp_path / "config.json"
+    config_file.write_text(json.dumps(_config(export_dir, folders, ["1d"])), encoding="utf-8")
+
+    assert m1_atlas.main(["time", "--config", str(config_file)]) == 0
+
+    lines = capsys.readouterr().out.splitlines()
+    tail = "(the export's bar is used)"
+    assert lines[:4] == [
+        f"BTCUSDT perp 1h: {PERP_HOURS} pulled, {PERP_HOURS} also in the export, 1 differ {tail}",
+        f"BTCUSDT perp 1d: {PERP_HOURS // 24} pulled, {PERP_HOURS // 24} also in the export, 1 differ {tail}",
+        f"ETHUSDT perp 1h: {PERP_HOURS} pulled, {PERP_HOURS} also in the export, 0 differ {tail}",
+        f"ETHUSDT perp 1d: {PERP_HOURS // 24} pulled, {PERP_HOURS // 24} also in the export, 0 differ {tail}",
+    ]
+    assert lines[4].startswith("perp 1d: ") and lines[-1].startswith("total: ")
+    # No figure of a return is printed with the counts.
+    assert all(line.split(":")[0] in ("perp 1d", "spot 1d", "total") for line in lines[4:])
+
+
+def test_8_the_report_header_sums_the_counts_over_the_coins(
+    repaired: tuple[Path, dict[str, Path]], tmp_path: Path
+) -> None:
+    export_dir, folders = repaired
+    _, data, _ = _loaded(export_dir, folders, tmp_path / "run", ["1d"])
+
+    header = m1_atlas._bars_header(data)
+
+    tail = "(the export's bar is used where the two differ)."
+    assert header == [
+        f"Perp 1h bars from the pulls, summed over 2 coins: {2 * PERP_HOURS} pulled, {2 * PERP_HOURS} also in "
+        f"the export, 1 differ {tail}",
+        f"Perp 1d bars from the pulls, summed over 2 coins: {2 * PERP_HOURS // 24} pulled, "
+        f"{2 * PERP_HOURS // 24} also in the export, 1 differ {tail}",
+    ]
 
 
 # 7. The funding rule check.
