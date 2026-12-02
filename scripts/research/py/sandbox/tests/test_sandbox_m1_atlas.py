@@ -25,9 +25,9 @@ import pytest
 
 from r4 import data as r4_data
 from r4 import stats as r4_stats
-from sandbox import HISTORY_END, causality, runner
+from sandbox import HISTORY_END, HISTORY_END_MS, causality, runner
 from sandbox.atlas import against_band, bar_returns, outside_share_consistent, pooled_per_bar
-from sandbox.bars import BAR_COLUMNS, DAY_MS, resample
+from sandbox.bars import BAR_COLUMNS, DAY_MS, INTERVAL_MS, resample
 from sandbox.costs import BINANCE_FUTURES_TAKER_FEE, cost_per_side
 from sandbox.episodes import EPISODE_COLUMNS, channel_breakout
 from sandbox.measures import rule_trades
@@ -128,17 +128,22 @@ def _series(symbol: str, perp_from_ms: int = PERP_START_MS) -> tuple[pd.DataFram
     return spot, perp
 
 
-def _build_export(directory: Path, *, perp: dict[str, pd.DataFrame] | None = None) -> Path:
+def _build_export(
+    directory: Path, *, perp: dict[str, pd.DataFrame] | None = None, no_daily: tuple[str, ...] = ()
+) -> Path:
     """An export whose spot files cover all 120 days and whose perp files start on day 40 unless `perp` says otherwise.
 
     `perp` maps a coin to its hourly perp bars. The 4h and 1d files are the aggregate of the 1h bars. The study
     reads the export's perp 1h and 1d files only: its spot and 4h files are there to show that they are ignored.
+    A coin in `no_daily` has no perp 1d file, so the pulled 1d bars alone give its perp 1d series.
     """
     files: list[dict[str, str]] = []
     for symbol in SYMBOLS:
         spot, default_perp = _series(symbol)
         for folder, hourly in (("candles", spot), ("perp", (perp or {}).get(symbol, default_perp))):
             for timeframe in ("1h", "4h", "1d"):
+                if folder == "perp" and timeframe == "1d" and symbol in no_daily:
+                    continue
                 frame = hourly if timeframe == "1h" else resample(hourly, "1h", timeframe)[0]
                 rows = frame.rename(columns=_EXPORT_NAMES).to_dict("records")
                 files.append(_write_rows(directory, f"{folder}/{symbol}/{timeframe}.jsonl.gz", rows))
@@ -252,11 +257,12 @@ def _build_pulls(
     *,
     perp: dict[str, pd.DataFrame] | None = None,
     without: dict[str, tuple[str, ...]] | None = None,
+    daily: dict[str, pd.DataFrame] | None = None,
 ) -> dict[str, Path]:
     """The five pulled folders, by dataset id, holding the same bars as `_build_export` unless `perp` says otherwise.
 
-    `perp` maps a coin to its hourly perp bars (the pulled 1d bars are their aggregate). `without` maps a dataset
-    id to the coins that the folder leaves out.
+    `perp` maps a coin to its hourly perp bars (the pulled 1d bars are their aggregate unless `daily` gives a coin's
+    perp 1d bars). `without` maps a dataset id to the coins that the folder leaves out.
     """
     left_out = without or {}
     perp_frames = {symbol: _series(symbol)[1] for symbol in SYMBOLS} | (perp or {})
@@ -265,8 +271,9 @@ def _build_pulls(
     for market, frames in (("um", perp_frames), ("spot", spot_frames)):
         for interval in ("1h", "1d"):
             dataset = f"{market}-{interval}"
+            given = (daily or {}) if dataset == "um-1d" else {}
             kept = {
-                symbol: frame if interval == "1h" else resample(frame, "1h", "1d")[0]
+                symbol: frame if interval == "1h" else given.get(symbol, resample(frame, "1h", "1d")[0])
                 for symbol, frame in frames.items()
                 if symbol not in left_out.get(dataset, ())
             }
@@ -289,8 +296,12 @@ def _config(export: Path, pulls: dict[str, Path], timeframes: list[str], **chang
         "draws": 100,
         "d3_draws_1h": 100,
         "nulls": list(NULLS),
+        "perp_start_source": "the synthetic fixture: the first perp bar of every coin",
     }
     config.update(changes)
+    if "perp_start" not in changes:
+        # Each coin's first perp bar is on day 40, so that the old spot era and its numbers hold.
+        config["perp_start"] = {symbol: PERP_START_MS for symbol in config["symbols"]}
     return config
 
 
@@ -322,6 +333,15 @@ def _loaded(export: Path, pulls: dict[str, Path], run_dir: Path, timeframes: lis
     return settings, data, m1_atlas.draw_inputs(data, settings)
 
 
+SMALL_FLOOR = 2
+
+
+@pytest.fixture
+def small_floor(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The synthetic series hold a few dozen bars per segment, far under the study's floor: lower the floor to 2."""
+    monkeypatch.setattr(m1_atlas, "MIN_SEGMENT_BARS", SMALL_FLOOR)
+
+
 @pytest.fixture(scope="module")
 def export(tmp_path_factory: pytest.TempPathFactory) -> Path:
     return _build_export(tmp_path_factory.mktemp("m1-export"))
@@ -341,6 +361,7 @@ def full_run(
     revision.write_text(f"{COMMIT}\n", encoding="utf-8")
     with pytest.MonkeyPatch.context() as patch:
         patch.delenv(m1_atlas.WORKERS_ENV, raising=False)
+        patch.setattr(m1_atlas, "MIN_SEGMENT_BARS", SMALL_FLOOR)  # a module scoped fixture cannot use `small_floor`
         record = runner.run_study(
             m1_atlas,
             STUDY,
@@ -356,7 +377,7 @@ def full_run(
 
 
 def test_1_plan_over_all_timeframes_charges_52(
-    export: Path, pulls: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    export: Path, pulls: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, small_floor: None
 ) -> None:
     monkeypatch.delenv(m1_atlas.WORKERS_ENV, raising=False)
     context = _context(_config(export, pulls, ALL_TIMEFRAMES), tmp_path / "run")
@@ -412,7 +433,7 @@ def test_1_the_tercile_case_has_values_and_survives_altered_prices() -> None:
     assert values.iloc[-1] in (1.0, 2.0, 3.0)
 
 
-def test_1_a_coin_without_a_spot_pull_has_no_spot_era(export: Path, tmp_path: Path) -> None:
+def test_1_a_coin_without_a_spot_pull_has_no_spot_era(export: Path, tmp_path: Path, small_floor: None) -> None:
     # The export keeps ETHUSDT's spot files: they are not read, so the coin has no spot era.
     no_spot = {"spot-1h": ("ETHUSDT",), "spot-1d": ("ETHUSDT",)}
     folders = _build_pulls(tmp_path / "pulls", without=no_spot)
@@ -741,7 +762,7 @@ def _null_rows(files: dict[str, bytes], null: str) -> pd.DataFrame:
 
 
 def test_5_same_config_same_draws_for_any_number_of_workers(
-    export: Path, pulls: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    export: Path, pulls: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, small_floor: None
 ) -> None:
     config = _config(export, pulls, ["1d"], symbols=["BTCUSDT"])
     monkeypatch.delenv(m1_atlas.WORKERS_ENV, raising=False)
@@ -834,7 +855,9 @@ def test_5_an_unknown_null_is_refused(export: Path, pulls: dict[str, Path], tmp_
         m1_atlas.surrogate_draw(inputs, settings.seed, m1_atlas.DrawTask("perp", "4h", 0, True, "joint-nothing"))
 
 
-def test_5_the_draws_come_back_by_null_era_and_timeframe(export: Path, pulls: dict[str, Path], tmp_path: Path) -> None:
+def test_5_the_draws_come_back_by_null_era_and_timeframe(
+    export: Path, pulls: dict[str, Path], tmp_path: Path, small_floor: None
+) -> None:
     settings, _, inputs = _loaded(export, pulls, tmp_path / "run", ["1d"], symbols=["BTCUSDT"])
 
     outcomes = m1_atlas._run_draws(inputs, settings, 1)
@@ -846,7 +869,7 @@ def test_5_the_draws_come_back_by_null_era_and_timeframe(export: Path, pulls: di
 
 
 def test_5_weekly_segments_without_episodes_still_make_the_tables(
-    export: Path, pulls: dict[str, Path], tmp_path: Path
+    export: Path, pulls: dict[str, Path], tmp_path: Path, small_floor: None
 ) -> None:
     settings, data, inputs = _loaded(export, pulls, tmp_path / "run", ["1w"])
 
@@ -884,6 +907,7 @@ def test_6_timing_tool_prints_one_line_per_segment_and_writes_nothing(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    small_floor: None,
 ) -> None:
     monkeypatch.delenv(m1_atlas.WORKERS_ENV, raising=False)
     config_file = tmp_path / "config.json"
@@ -922,6 +946,7 @@ def test_6_timing_tool_exits_0_on_the_pulled_funding(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    small_floor: None,
 ) -> None:
     monkeypatch.delenv(m1_atlas.WORKERS_ENV, raising=False)
     config_file = tmp_path / "config.json"
@@ -1188,6 +1213,7 @@ def test_8_the_time_output_holds_the_counts_of_every_coin_and_series_before_the_
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    small_floor: None,
 ) -> None:
     export_dir, folders = repaired
     monkeypatch.delenv(m1_atlas.WORKERS_ENV, raising=False)
@@ -1267,3 +1293,407 @@ def test_7_funding_section_names_the_flagged_rows_first() -> None:
     assert "FUNDING RULE CHECK" not in clear
     assert "100 trades, 1 read funding not included, 1 of those" in clear
     assert "sum over table rows, a trade can appear in more than one row, not a portfolio figure" in clear
+
+
+# 9. The floor, the perp start and the preflight.
+
+BTC_ETH_START = {symbol: PERP_START_MS for symbol in SYMBOLS}
+# The perp of the early scenario was listed 14 days and 5 hours before its first pulled bar.
+EARLY_START_MS = PERP_START_MS - 14 * DAY_MS - 5 * HOUR_MS
+# The same hours, counted from the first perp bar of BTCUSDT, in the planted scenario of the preflight.
+MISSING_HOUR = PERP_START_MS + 10 * DAY_MS + 5 * HOUR_MS
+FLAT_HOUR = PERP_START_MS + 12 * DAY_MS + 3 * HOUR_MS
+BAD_DAY = PERP_START_MS + 15 * DAY_MS
+
+
+def test_9_the_floor_is_250_and_a_coin_under_it_is_left_out_with_its_bar_count(tmp_path: Path) -> None:
+    assert m1_atlas.MIN_SEGMENT_BARS == 250
+    perp = {
+        "BTCUSDT": _series("BTCUSDT")[1].iloc[:249].reset_index(drop=True),
+        "ETHUSDT": _series("ETHUSDT")[1].iloc[:250].reset_index(drop=True),
+    }
+    export_dir = _build_export(tmp_path / "export", perp=perp)
+    folders = _build_pulls(tmp_path / "pulls", perp=perp)
+
+    settings, data, inputs = _loaded(export_dir, folders, tmp_path / "run", ["1h"])
+
+    assert [len(data[symbol].bars["perp"]["1h"]) for symbol in SYMBOLS] == [249, 250]
+    assert list(inputs[("perp", "1h")].bars) == ["ETHUSDT"]
+    assert list(inputs[("spot", "1h")].bars) == SYMBOLS
+    table = m1_atlas._data_table(data, settings)
+    chosen = table[(table["era"] == "perp") & (table["timeframe"] == "1h")].set_index("symbol")
+    assert chosen["inSegment"].to_dict() == {"BTCUSDT": False, "ETHUSDT": True}
+    lines = m1_atlas._left_out_section(table).splitlines()
+    assert "- perp 1h BTCUSDT: left out (249 bars)" in lines
+    assert not any("ETHUSDT" in line and "left out" in line for line in lines)
+    assert "A coin is tested in an era and timeframe only with at least 250 bars there." in lines
+
+
+def test_9_a_timeframe_where_no_coin_reaches_the_floor_in_either_era_fails_the_plan(
+    export: Path, pulls: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv(m1_atlas.WORKERS_ENV, raising=False)
+    # Daily bars: 80 in the perp era and 40 in the spot era, both under 250.
+    context = _context(_config(export, pulls, ["1h", "1d"]), tmp_path / "run")
+
+    with pytest.raises(ValueError, match=r"no coin has at least 250 bars at 1d in either era"):
+        m1_atlas.plan(context)
+
+
+def test_9_a_perp_start_before_the_first_bar_shortens_the_spot_era_and_the_gap_is_reported(
+    export: Path, pulls: dict[str, Path], tmp_path: Path
+) -> None:
+    early = {symbol: EARLY_START_MS for symbol in SYMBOLS}
+    settings, data, _ = _loaded(export, pulls, tmp_path / "run", ALL_TIMEFRAMES, perp_start=early)
+    # EARLY_START_MS is day 25 at 19:00 UTC. The last 1h bar that closes by it opens at 18:00, the last 4h bar at 12:00,
+    # and the last full week closes on day 21.
+    expected = {"1h": 25 * 24 + 19, "4h": 25 * 6 + 4, "1d": 25, "1w": 3}
+
+    for symbol in SYMBOLS:
+        coin = data[symbol]
+        for timeframe, count in expected.items():
+            spot = coin.bars["spot"][timeframe]
+            assert len(spot) == count
+            assert int(spot["openTime"].iloc[-1]) + INTERVAL_MS[timeframe] <= EARLY_START_MS
+            # The perp era is not touched.
+            assert len(coin.bars["perp"][timeframe]) == ERA_BARS[timeframe][1]
+        assert coin.perp_start_configured == EARLY_START_MS
+        assert coin.first_perp_bar == PERP_START_MS
+        assert coin.unread_perp_ms == 14 * DAY_MS + 5 * HOUR_MS
+
+    table = m1_atlas._data_table(data, settings)
+    perp_rows = table[table["era"] == "perp"]
+    assert (perp_rows["perpStartConfigured"] == EARLY_START_MS).all()
+    assert (perp_rows["firstPerpBar"] == PERP_START_MS).all()
+    assert (perp_rows["unreadPerpMs"] == 14 * DAY_MS + 5 * HOUR_MS).all()
+    assert table[table["era"] == "spot"][["perpStartConfigured", "firstPerpBar", "unreadPerpMs"]].isna().all().all()
+
+    section = m1_atlas._perp_start_section(data, settings.perp_start_source).splitlines()
+    assert section[0] == "## Perp listings before the pulled bars"
+    assert f"Source of the configured perp starts: {settings.perp_start_source}" in section
+    for symbol in SYMBOLS:
+        assert (
+            f"- {symbol}: the perp was listed 2021-01-29, the pulled bars start 2021-02-13, "
+            "the 14.21 days between belong to neither era"
+        ) in section
+    assert "Every perp's bars start at its listing." not in section
+    lines = m1_atlas._perp_start_lines(data)
+    assert lines[0] == (
+        "BTCUSDT: configured perp start 2021-01-29T19:00:00Z, first perp bar 2021-02-13T00:00:00Z, 14.21 days between"
+    )
+
+
+def test_9_a_perp_start_after_the_first_bar_changes_nothing(
+    export: Path, pulls: dict[str, Path], tmp_path: Path
+) -> None:
+    _, base, _ = _loaded(export, pulls, tmp_path / "base", ALL_TIMEFRAMES)
+    late = {symbol: PERP_START_MS + 10 * DAY_MS for symbol in SYMBOLS}
+    settings, later, _ = _loaded(export, pulls, tmp_path / "late", ALL_TIMEFRAMES, perp_start=late)
+
+    for symbol in SYMBOLS:
+        for era in ("perp", "spot"):
+            for timeframe in ALL_TIMEFRAMES:
+                pd.testing.assert_frame_equal(later[symbol].bars[era][timeframe], base[symbol].bars[era][timeframe])
+        assert later[symbol].perp_start_configured == PERP_START_MS + 10 * DAY_MS
+        assert (later[symbol].first_perp_bar, later[symbol].unread_perp_ms) == (PERP_START_MS, 0)
+    section = m1_atlas._perp_start_section(later, settings.perp_start_source).splitlines()
+    assert "Every perp's bars start at its listing." in section
+    assert not any(line.startswith("- ") for line in section)
+
+
+def test_9_the_report_and_data_table_of_a_run_name_the_perp_start(full_run: tuple[runner.RunRecord, Path]) -> None:
+    record, _ = full_run
+
+    report = (record.run_dir / "report.md").read_text(encoding="utf-8").splitlines()
+    assert "## Perp listings before the pulled bars" in report
+    assert "Source of the configured perp starts: the synthetic fixture: the first perp bar of every coin" in report
+    assert "Every perp's bars start at its listing." in report
+    data_table = pd.read_csv(record.run_dir / "data.csv")
+    perp_rows = data_table[data_table["era"] == "perp"]
+    assert (perp_rows["perpStartConfigured"] == PERP_START_MS).all()
+    assert (perp_rows["firstPerpBar"] == PERP_START_MS).all()
+    assert (perp_rows["unreadPerpMs"] == 0).all()
+    assert data_table[data_table["era"] == "spot"]["perpStartConfigured"].isna().all()
+
+
+def test_9_the_perp_start_is_kept_in_symbol_order_and_hashable() -> None:
+    config = _config(
+        Path("/p3c"),
+        _paths_only(),
+        ["4h"],
+        symbols=["ETHUSDT", "BTCUSDT"],
+        perp_start={"ETHUSDT": PERP_START_MS, "BTCUSDT": 1_546_300_800_000},
+    )
+
+    settings = m1_atlas.parse_config(config)
+
+    assert settings.perp_start == (("BTCUSDT", 1_546_300_800_000), ("ETHUSDT", PERP_START_MS))
+    assert settings.perp_start_source == config["perp_start_source"]
+    hash(settings.perp_start)
+    # The last accepted millisecond.
+    last = {symbol: HISTORY_END_MS - 1 for symbol in SYMBOLS}
+    assert m1_atlas.parse_config({**config, "symbols": list(SYMBOLS), "perp_start": last}).perp_start[0][1] == (
+        HISTORY_END_MS - 1
+    )
+
+
+def _without(key: str) -> Callable[[dict[str, Any]], None]:
+    return lambda config: config.pop(key)
+
+
+def _with(key: str, value: object) -> Callable[[dict[str, Any]], None]:
+    return lambda config: config.__setitem__(key, value)
+
+
+PERP_START_REFUSALS = {
+    "perp_start missing": (_without("perp_start"), r"missing \['perp_start'\]"),
+    "perp_start is a list": (_with("perp_start", [PERP_START_MS]), r"perp_start'\] must be an object"),
+    "a symbol missing": (_with("perp_start", {"BTCUSDT": PERP_START_MS}), r"perp_start.*missing \['ETHUSDT'\]"),
+    "an extra symbol": (
+        _with("perp_start", {**BTC_ETH_START, "SOLUSDT": PERP_START_MS}),
+        r"perp_start.*extra \['SOLUSDT'\]",
+    ),
+    "a float": (
+        _with("perp_start", {"BTCUSDT": PERP_START_MS, "ETHUSDT": float(PERP_START_MS)}),
+        r"perp_start'\]\['ETHUSDT'\] must be a whole number of milliseconds, got float",
+    ),
+    "a bool": (
+        _with("perp_start", {"BTCUSDT": True, "ETHUSDT": PERP_START_MS}),
+        r"perp_start'\]\['BTCUSDT'\] must be a whole number of milliseconds, got bool",
+    ),
+    "a string": (
+        _with("perp_start", {"BTCUSDT": "2021-02-13", "ETHUSDT": PERP_START_MS}),
+        r"perp_start'\]\['BTCUSDT'\] must be a whole number of milliseconds, got str",
+    ),
+    "before 2019-01-01": (
+        _with("perp_start", {"BTCUSDT": PERP_START_MS, "ETHUSDT": 1_546_300_799_999}),
+        r"perp_start'\]\['ETHUSDT'\] must be at or after 2019-01-01",
+    ),
+    "at the history end": (
+        _with("perp_start", {"BTCUSDT": HISTORY_END_MS, "ETHUSDT": PERP_START_MS}),
+        r"perp_start'\]\['BTCUSDT'\] must be .* before the history end",
+    ),
+    "after the history end": (
+        _with("perp_start", {"BTCUSDT": PERP_START_MS, "ETHUSDT": HISTORY_END_MS + DAY_MS}),
+        r"perp_start'\]\['ETHUSDT'\] must be .* before the history end",
+    ),
+    "perp_start_source missing": (_without("perp_start_source"), r"missing \['perp_start_source'\]"),
+    "perp_start_source empty": (_with("perp_start_source", ""), r"perp_start_source'\] must be a non-empty string"),
+    "perp_start_source blank": (_with("perp_start_source", "  "), r"perp_start_source'\] must be a non-empty string"),
+    "perp_start_source a number": (_with("perp_start_source", 7), r"perp_start_source'\] must be a non-empty string"),
+}
+
+
+@pytest.mark.parametrize(("mutate", "message"), PERP_START_REFUSALS.values(), ids=PERP_START_REFUSALS.keys())
+def test_9_a_config_without_a_valid_perp_start_is_refused(
+    mutate: Callable[[dict[str, Any]], None], message: str
+) -> None:
+    config = _config(Path("/p3c"), _paths_only(), ["4h"])
+    m1_atlas.parse_config(config)
+    mutate(config)
+
+    with pytest.raises(ValueError, match=message):
+        m1_atlas.parse_config(config)
+
+
+def _planted() -> tuple[pd.DataFrame, pd.DataFrame]:
+    """BTCUSDT's perp bars with one hour missing and one flat zero-volume hour, and a 1d bar that does not close
+    where its 23:00 hour does."""
+    full = _series("BTCUSDT")[1]
+    hourly = full[full["openTime"] != MISSING_HOUR].reset_index(drop=True)
+    flat = hourly["openTime"] == FLAT_HOUR
+    hourly.loc[flat, ["open", "high", "low", "close"]] = float(hourly.loc[flat, "open"].iloc[0])
+    hourly.loc[flat, ["volume", "quoteVolume", "takerBuyVolume"]] = 0.0
+    # The daily bars are the aggregate of the full series: the archive's 1d bar exists although an hour is missing.
+    daily = resample(full, "1h", "1d")[0]
+    bad = daily["openTime"] == BAD_DAY
+    daily.loc[bad, "close"] = daily.loc[bad, "low"]
+    last_hour = full[full["openTime"] == BAD_DAY + 23 * HOUR_MS]["close"].iloc[0]
+    assert daily.loc[bad, "close"].iloc[0] != pytest.approx(last_hour, rel=1e-6)
+    return hourly, daily
+
+
+@pytest.fixture(scope="module")
+def planted(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, dict[str, Path]]:
+    hourly, daily = _planted()
+    export_dir = _build_export(
+        tmp_path_factory.mktemp("m1-planted-export"), perp={"BTCUSDT": hourly}, no_daily=("BTCUSDT",)
+    )
+    folders = _build_pulls(
+        tmp_path_factory.mktemp("m1-planted-pulls"), perp={"BTCUSDT": hourly}, daily={"BTCUSDT": daily}
+    )
+    return export_dir, folders
+
+
+def test_9_preflight_prints_five_blocks_of_counts_and_computes_nothing_else(
+    planted: tuple[Path, dict[str, Path]],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    small_floor: None,
+) -> None:
+    export_dir, folders = planted
+
+    def no_draw(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("preflight made a surrogate draw")
+
+    monkeypatch.setattr(m1_atlas, "surrogate_draw", no_draw)
+    config_file = tmp_path / "config.json"
+    config_file.write_text(json.dumps(_config(export_dir, folders, ["1h", "1d"])), encoding="utf-8")
+    working = tmp_path / "cwd"
+    working.mkdir()
+    monkeypatch.chdir(working)
+    before = _files(tmp_path, export_dir, *folders.values())
+
+    assert m1_atlas.main(["preflight", "--config", str(config_file)]) == 0
+
+    captured = capsys.readouterr()
+    assert captured.err == ""
+    lines = captured.out.splitlines()
+    assert _files(tmp_path, export_dir, *folders.values()) == before
+    headings = [
+        "Bars per coin, market and timeframe",
+        "Perp bars of the pulls and the export",
+        "1d closes against the 23:00 UTC 1h close of the same day",
+        "Perp start per coin",
+        "Segments, a coin is in with at least 2 bars",
+    ]
+    positions = [lines.index(heading) for heading in headings]
+    assert positions == sorted(positions)
+    assert all(lines[position - 1] == "" for position in positions[1:])
+    blocks = [lines[a + 1 : b - 1] for a, b in zip(positions, [*positions[1:], len(lines) + 1], strict=True)]
+    bars, overlay, closes, starts, segments = blocks
+
+    first, last = "2021-02-13T00:00:00Z", "2021-05-04T00:00:00Z"
+    assert len(bars) == 2 * 2 * 2  # two coins, two eras, the two configured timeframes
+    assert (
+        f"BTCUSDT perp 1h: 1919 bars, first open {first}, last close {last}, 1 missing steps, "
+        "1 flat zero-volume bars, in segment"
+    ) in bars
+    assert (
+        f"BTCUSDT perp 1d: 80 bars, first open {first}, last close {last}, 0 missing steps, "
+        "0 flat zero-volume bars, in segment"
+    ) in bars
+    assert (
+        f"ETHUSDT perp 1h: 1920 bars, first open {first}, last close {last}, 0 missing steps, "
+        "0 flat zero-volume bars, in segment"
+    ) in bars
+    assert (
+        "BTCUSDT spot 1h: 960 bars, first open 2021-01-04T00:00:00Z, last close 2021-02-13T00:00:00Z, "
+        "0 missing steps, 0 flat zero-volume bars, in segment"
+    ) in bars
+
+    tail = "(the export's bar is used)"
+    assert overlay == [
+        f"BTCUSDT perp 1h: 1919 pulled, 1919 also in the export, 0 differ {tail}",
+        f"BTCUSDT perp 1d: 80 pulled, 0 also in the export, 0 differ {tail}",
+        f"ETHUSDT perp 1h: 1920 pulled, 1920 also in the export, 0 differ {tail}",
+        f"ETHUSDT perp 1d: 80 pulled, 80 also in the export, 0 differ {tail}",
+    ]
+
+    what = "days have a 1d close that differs from the close of the 23:00 UTC 1h bar"
+    assert closes == [
+        f"BTCUSDT perp: 1 of 80 {what}",
+        f"BTCUSDT spot: 0 of 40 {what}",
+        f"ETHUSDT perp: 0 of 80 {what}",
+        f"ETHUSDT spot: 0 of 40 {what}",
+    ]
+
+    assert starts == [
+        f"BTCUSDT: configured perp start {first}, first perp bar {first}, 0 days between",
+        f"ETHUSDT: configured perp start {first}, first perp bar {first}, 0 days between",
+    ]
+
+    assert segments == [
+        "perp 1h: in BTCUSDT, ETHUSDT; left out none; 3839 bars of the coins in",
+        "perp 1d: in BTCUSDT, ETHUSDT; left out none; 160 bars of the coins in",
+        "spot 1h: in BTCUSDT, ETHUSDT; left out none; 1920 bars of the coins in",
+        "spot 1d: in BTCUSDT, ETHUSDT; left out none; 80 bars of the coins in",
+    ]
+
+
+def test_9_preflight_exits_1_with_its_line_when_a_timeframe_has_no_perp_segment(
+    export: Path,
+    pulls: dict[str, Path],
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # The floor is the study's 250: the 1d series hold 80 perp and 40 spot bars, the 1h series 1920 and 960.
+    config_file = tmp_path / "config.json"
+    config_file.write_text(json.dumps(_config(export, pulls, ["1h", "1d"])), encoding="utf-8")
+
+    assert m1_atlas.main(["preflight", "--config", str(config_file)]) == 1
+
+    captured = capsys.readouterr()
+    assert captured.err.splitlines() == ["preflight: no coin reaches 250 bars in perp 1d"]
+    lines = captured.out.splitlines()
+    assert "perp 1h: in BTCUSDT, ETHUSDT; left out none; 3840 bars of the coins in" in lines
+    assert "perp 1d: no segment, left out BTCUSDT (80 bars), ETHUSDT (80 bars)" in lines
+    assert "spot 1d: no segment, left out BTCUSDT (40 bars), ETHUSDT (40 bars)" in lines
+
+
+def test_9_preflight_exits_2_for_a_missing_pull_and_a_missing_file(
+    export: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    folders = _build_pulls(tmp_path / "pulls", without={"um-1h": ("ETHUSDT",)})
+    config_file = tmp_path / "config.json"
+    config_file.write_text(json.dumps(_config(export, folders, ["1h"])), encoding="utf-8")
+
+    assert m1_atlas.main(["preflight", "--config", str(config_file)]) == 2
+
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    lines = captured.err.splitlines()
+    assert len(lines) == 1
+    assert lines[0].startswith("bad config: ETHUSDT: no perp 1h bars in the pull ")
+    assert m1_atlas.main(["preflight", "--config", str(tmp_path / "absent.json")]) == 2
+    assert capsys.readouterr().err.startswith("bad config: ")
+
+
+def _frame(times: list[int], **columns: list[float]) -> pd.DataFrame:
+    return pd.DataFrame({"openTime": np.array(times, dtype=np.int64), **columns})
+
+
+def test_9_missing_steps_counts_the_gaps_between_the_first_and_last_open() -> None:
+    # Hours 0, 1, 2, 5, 6 and 10: the gaps hold hours 3 and 4, and hours 7, 8 and 9.
+    two_gaps = _frame([h * HOUR_MS for h in (0, 1, 2, 5, 6, 10)])
+
+    assert m1_atlas.missing_steps(two_gaps, HOUR_MS) == 5
+    assert m1_atlas.missing_steps(_frame([h * HOUR_MS for h in range(6)]), HOUR_MS) == 0
+    assert m1_atlas.missing_steps(_frame([7 * HOUR_MS]), HOUR_MS) == 0
+    assert m1_atlas.missing_steps(_frame([]), HOUR_MS) == 0
+    # The same open times at a coarser step: one bar every 4 hours is complete.
+    assert m1_atlas.missing_steps(_frame([0, 4 * HOUR_MS, 12 * HOUR_MS]), FOUR_HOURS_MS) == 1
+
+
+def test_9_a_flat_zero_volume_bar_needs_both_conditions() -> None:
+    frame = _frame(
+        [0, HOUR_MS, 2 * HOUR_MS, 3 * HOUR_MS, 4 * HOUR_MS],
+        open=[5.0, 5.0, 5.0, 5.0, 5.0],
+        high=[5.0, 5.0, 6.0, 5.0, 5.0],
+        low=[5.0, 5.0, 5.0, 4.0, 5.0],
+        close=[5.0, 5.0, 5.0, 5.0, 5.5],
+        volume=[10.0, 0.0, 0.0, 0.0, 0.0],
+    )
+
+    # Bar 0 is flat with volume, bar 1 is flat without, bars 2 to 4 have volume 0 but are not flat.
+    assert m1_atlas.flat_zero_volume(frame) == 1
+    assert m1_atlas.flat_zero_volume(frame.iloc[:0]) == 0
+
+
+def test_9_the_daily_close_is_compared_with_the_close_of_the_2300_hour_of_the_same_day() -> None:
+    day = START_MS
+    daily = _frame(
+        [day + k * DAY_MS for k in range(4)],
+        close=[10.0, 11.0, 12.0, 13.0],
+    )
+    # Every day has an hour at 22:00 (never used). Days 0 to 2 have a 23:00 hour: day 0 agrees, day 1 differs,
+    # day 2 is off by 1e-12 relative, which is not a difference. Day 3 has no 23:00 hour, so it is not compared.
+    hours = [(0, 22, 99.0), (0, 23, 10.0), (1, 22, 11.0), (1, 23, 11.5), (2, 23, 12.0 * (1.0 + 1e-12)), (3, 22, 13.0)]
+    hourly = _frame(
+        [day + k * DAY_MS + hour * HOUR_MS for k, hour, _ in hours],
+        close=[close for _, _, close in hours],
+    )
+
+    assert m1_atlas.day_close_mismatches(daily, hourly) == (1, 3)
+    assert m1_atlas.day_close_mismatches(daily, hourly.iloc[:0]) == (0, 0)

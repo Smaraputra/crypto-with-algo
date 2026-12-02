@@ -5,8 +5,16 @@ pulled folders (`um-1h`, `um-1d`, `spot-1h`, `spot-1d`), and wherever the resear
 same time, the export's repaired bar replaces the pulled one. Spot bars come from the pulls only: the export's
 spot starts after every coin's first perp bar, so it never reaches a spot era. The perp funding comes from the
 pulled `um-funding` folder. The 4h bars are built from the 1h bars.
-Rules and figures follow study brief M1 and its clarifications 1 to 25. `sandbox.runner` runs the study.
-Time one surrogate draw per era and timeframe first, from `scripts/research/py`:
+Each coin's spot era ends at the earlier of its first perp bar and the `perp_start` of the config (its listing
+time, with the source in `perp_start_source`), so the months between a listing and the first pulled bar belong to
+neither era. A coin is tested in an era and timeframe only with at least `MIN_SEGMENT_BARS` bars there.
+Rules and figures follow study brief M1 and its clarifications 1 to 26. `sandbox.runner` runs the study.
+Look at the inputs first, from `scripts/research/py`. `preflight` prints counts of the loaded bars and the segment
+table. It makes no surrogate draw and computes no return, position or episode:
+
+    python -m sandbox.studies.m1_atlas preflight --config CONFIG.json
+
+Then time one surrogate draw per era and timeframe:
 
     python -m sandbox.studies.m1_atlas time --config CONFIG.json
 
@@ -38,7 +46,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 
 from r4 import stats as r4_stats
-from sandbox import costs, runner
+from sandbox import HISTORY_END_MS, costs, runner
 from sandbox.atlas import (
     against_band,
     bar_returns,
@@ -52,7 +60,7 @@ from sandbox.atlas import (
     table3_lateness,
     table3_overlap,
 )
-from sandbox.bars import BAR_COLUMNS, INTERVAL_MS, WEEK_MS, load_export_bars, resample
+from sandbox.bars import BAR_COLUMNS, DAY_MS, INTERVAL_MS, WEEK_MS, load_export_bars, resample
 from sandbox.causality import CausalCase
 from sandbox.episodes import (
     D1_K,
@@ -83,6 +91,8 @@ CONFIG_KEYS = (
     "draws",
     "d3_draws_1h",
     "nulls",
+    "perp_start",
+    "perp_start_source",
 )
 TIMEFRAMES = ("1h", "4h", "1d", "1w")
 VOL_TIMEFRAMES = ("1h", "1d")  # loaded even when not listed: the volatility tercile reads them
@@ -100,7 +110,9 @@ NULLS = (NULL_NAME, SIGN_NULL_NAME)
 SIGN_SEED_TAG = 1  # the last number of a sign draw's seed, so that it never repeats a block shuffle seed
 SIGNIFICANCE = 0.05
 WORKERS_ENV = "M1_WORKERS"
-MIN_SEGMENT_BARS = 2
+# Below 250 bars D5 has no threshold and D4's 200-bar average has under 50 bars of defined state.
+MIN_SEGMENT_BARS = 250
+PERP_START_MIN_MS = 1_546_300_800_000  # 2019-01-01 00:00 UTC
 SKIPPED_BLOCKS_FLAG = 0.25
 FUNDING_RULE_PERCENT = 1
 CASE_BARS = 4_000
@@ -169,6 +181,8 @@ class Settings:
     draws: int
     d3_draws_1h: int
     nulls: tuple[str, ...]
+    perp_start: tuple[tuple[str, int], ...]  # (symbol, ms) in symbol order, hashable so that it can key a cache
+    perp_start_source: str
 
 
 @dataclass(frozen=True)
@@ -210,12 +224,18 @@ class CoinData:
     """One coin: bars by era and timeframe, the timeframes without a spot pull, the perp funding, the overlay counts.
 
     `overlay` is keyed by the perp timeframe that is read from a pull and the export, "1h" and "1d".
+    `perp_start_configured` is the config's start of the perp and `first_perp_bar` the open time of the first perp
+    1h bar. `unread_perp_ms` is the time between them when the configured start is earlier, else 0: those
+    months belong to neither era.
     """
 
     bars: dict[str, dict[str, pd.DataFrame]]
     spot_missing: frozenset[str]
     funding: pd.DataFrame
     overlay: dict[str, OverlayCounts]
+    perp_start_configured: int
+    first_perp_bar: int
+    unread_perp_ms: int
 
 
 class Directories(NamedTuple):
@@ -333,6 +353,32 @@ def data_directories(config: dict[str, Any]) -> Directories:
     return _directories(settings, {entry["id"]: Path(entry["path"]) for entry in config["datasets"]})
 
 
+def _perp_starts(value: object, symbols: tuple[str, ...]) -> tuple[tuple[str, int], ...]:
+    """The perp start of every configured symbol, in symbol order, each a whole number of ms in the allowed range."""
+    if not isinstance(value, dict):
+        raise ValueError(f"config['perp_start'] must be an object with one entry per configured symbol, got {value!r}")
+    missing = sorted(set(symbols) - set(value))
+    extra = sorted(set(value) - set(symbols))
+    if missing or extra:
+        raise ValueError(
+            f"config['perp_start'] must hold exactly the configured symbols: missing {missing}, extra {extra}"
+        )
+    starts: list[tuple[str, int]] = []
+    for symbol in sorted(symbols):
+        start = value[symbol]
+        if not isinstance(start, int) or isinstance(start, bool):
+            raise ValueError(
+                f"config['perp_start'][{symbol!r}] must be a whole number of milliseconds, got {type(start).__name__}"
+            )
+        if not PERP_START_MIN_MS <= start < HISTORY_END_MS:
+            raise ValueError(
+                f"config['perp_start'][{symbol!r}] must be at or after 2019-01-01 ({PERP_START_MIN_MS}) and before "
+                f"the history end ({HISTORY_END_MS}), got {start}"
+            )
+        starts.append((symbol, start))
+    return tuple(starts)
+
+
 def parse_config(config: object) -> Settings:
     """Validate every field of this study's config and return it."""
     if not isinstance(config, dict):
@@ -357,6 +403,12 @@ def parse_config(config: object) -> Settings:
 
     timeframes = _names(config["timeframes"], "timeframes", TIMEFRAMES)
     draws = _whole(config["draws"], "draws", MIN_NULL_DRAWS)
+    # Only the coins with a per coin slippage figure can be priced.
+    symbols = _names(config["symbols"], "symbols", tuple(costs.COIN_SLIPPAGE_BPS))
+    perp_start = _perp_starts(config["perp_start"], symbols)
+    source = config["perp_start_source"]
+    if not isinstance(source, str) or not source.strip():
+        raise ValueError("config['perp_start_source'] must be a non-empty string: where the perp start times come from")
     return Settings(
         dataset_id=_dataset_of_kind(datasets, "export")["id"],
         funding_dataset_id=FUNDING_PULL,
@@ -364,14 +416,15 @@ def parse_config(config: object) -> Settings:
         perp_1d_dataset_id=PERP_PULLS["1d"],
         spot_1h_dataset_id=SPOT_PULLS["1h"],
         spot_1d_dataset_id=SPOT_PULLS["1d"],
-        # Only the coins with a per coin slippage figure can be priced.
-        symbols=_names(config["symbols"], "symbols", tuple(costs.COIN_SLIPPAGE_BPS)),
+        symbols=symbols,
         timeframes=tuple(tf for tf in TIMEFRAMES if tf in timeframes),
         first_timeframe=timeframes[0],
         seed=_whole(config["seed"], "seed", 0),
         draws=draws,
         d3_draws_1h=_whole(config["d3_draws_1h"], "d3_draws_1h", 0, draws),
         nulls=NULLS,
+        perp_start=perp_start,
+        perp_start_source=source,
     )
 
 
@@ -448,7 +501,9 @@ def _spot_bars(pull: Pull, symbol: str) -> pd.DataFrame | None:
         return None
 
 
-def _load_coin(directory: str, pulls: OpenPulls, symbol: str, timeframes: tuple[str, ...]) -> CoinData:
+def _load_coin(
+    directory: str, pulls: OpenPulls, symbol: str, timeframes: tuple[str, ...], configured_start: int
+) -> CoinData:
     loaded = _loaded_timeframes(timeframes)
     perp: dict[str, pd.DataFrame] = {}
     overlay: dict[str, OverlayCounts] = {}
@@ -475,19 +530,22 @@ def _load_coin(directory: str, pulls: OpenPulls, symbol: str, timeframes: tuple[
         else:
             missing.add("4h")
 
+    # The spot era of a timeframe ends at the coin's perp start: the first perp bar of that timeframe, or the
+    # configured start when that is earlier (the archive begins at 2020-01-01, some perps were listed before).
     spot: dict[str, pd.DataFrame] = {}
     for timeframe in loaded:
         if timeframe == "1w":
             continue
         frame = whole.get(timeframe, perp[timeframe].iloc[:0])
-        spot[timeframe] = _closed_by(frame, INTERVAL_MS[timeframe], int(perp[timeframe]["openTime"].iloc[0]))
+        era_end = min(int(perp[timeframe]["openTime"].iloc[0]), configured_start)
+        spot[timeframe] = _closed_by(frame, INTERVAL_MS[timeframe], era_end)
 
     if "1w" in timeframes:
         # Each era's weeks come from its own daily bars, so no week mixes the two markets.
         perp["1w"] = resample(perp["1d"], "1d", "1w")[0]
         weeks = resample(spot["1d"], "1d", "1w")[0]
         if len(perp["1w"]):
-            weeks = _closed_by(weeks, WEEK_MS, int(perp["1w"]["openTime"].iloc[0]))
+            weeks = _closed_by(weeks, WEEK_MS, min(int(perp["1w"]["openTime"].iloc[0]), configured_start))
         spot["1w"] = weeks
         if "1d" in missing:
             missing.add("1w")
@@ -499,11 +557,15 @@ def _load_coin(directory: str, pulls: OpenPulls, symbol: str, timeframes: tuple[
     if funding is None or funding.empty:
         raise ValueError(f"{symbol}: no funding rows in the pull {pulls.funding.directory}")
     funding = funding[list(FUNDING_COLUMNS)].reset_index(drop=True)
+    first_perp_bar = int(perp["1h"]["openTime"].iloc[0])
     return CoinData(
         bars={"perp": perp, "spot": spot},
         spot_missing=frozenset(missing),
         funding=funding,
         overlay=overlay,
+        perp_start_configured=configured_start,
+        first_perp_bar=first_perp_bar,
+        unread_perp_ms=max(0, first_perp_bar - configured_start),
     )
 
 
@@ -516,7 +578,12 @@ def _open_expected(directory: str, expected: str) -> Pull:
 
 
 @lru_cache(maxsize=1)
-def _load_coins(directories: Directories, timeframes: tuple[str, ...], symbols: tuple[str, ...]) -> dict[str, CoinData]:
+def _load_coins(
+    directories: Directories,
+    timeframes: tuple[str, ...],
+    symbols: tuple[str, ...],
+    perp_starts: tuple[tuple[str, int], ...],
+) -> dict[str, CoinData]:
     pulls = OpenPulls(
         funding=_open_expected(directories.funding, FUNDING_PULL),
         perp={
@@ -528,17 +595,24 @@ def _load_coins(directories: Directories, timeframes: tuple[str, ...], symbols: 
             "1d": _open_expected(directories.spot_1d, SPOT_PULLS["1d"]),
         },
     )
-    return {symbol: _load_coin(directories.export, pulls, symbol, timeframes) for symbol in symbols}
+    start_of = dict(perp_starts)
+    return {symbol: _load_coin(directories.export, pulls, symbol, timeframes, start_of[symbol]) for symbol in symbols}
 
 
 def load_market(context: Context, settings: Settings) -> dict[str, CoinData]:
     """Every configured coin by symbol, in symbol order, read once and cached."""
     directories = _directories(settings, context.paths)
-    return _load_coins(directories, settings.timeframes, tuple(sorted(settings.symbols)))
+    return _load_coins(directories, settings.timeframes, tuple(sorted(settings.symbols)), settings.perp_start)
 
 
 def _cost(symbol: str) -> float:
     return costs.cost_per_side(symbol, None, fee=costs.BINANCE_FUTURES_TAKER_FEE, tail_bps=None)
+
+
+def _by_floor(frames: dict[str, pd.DataFrame]) -> tuple[dict[str, pd.DataFrame], dict[str, int]]:
+    """The coins with at least `MIN_SEGMENT_BARS` bars, and the bar count of each coin under it, in symbol order."""
+    kept = {symbol: frame for symbol, frame in frames.items() if len(frame) >= MIN_SEGMENT_BARS}
+    return kept, {symbol: len(frame) for symbol, frame in frames.items() if symbol not in kept}
 
 
 def draw_inputs(data: dict[str, CoinData], settings: Settings) -> Inputs:
@@ -547,7 +621,7 @@ def draw_inputs(data: dict[str, CoinData], settings: Settings) -> Inputs:
     for era in ERAS:
         for timeframe in settings.timeframes:
             frames = {symbol: coin.bars[era][timeframe] for symbol, coin in data.items()}
-            kept = {symbol: frame for symbol, frame in frames.items() if len(frame) >= MIN_SEGMENT_BARS}
+            kept, _ = _by_floor(frames)
             if kept:
                 inputs[(era, timeframe)] = EraInput(bars=kept, costs={symbol: _cost(symbol) for symbol in kept})
     return inputs
@@ -583,7 +657,7 @@ def plan(context: Context) -> list[Planned]:
     for timeframe in settings.timeframes:
         by_timeframe[timeframe] = [(era, inputs[(era, timeframe)]) for era in ERAS if (era, timeframe) in inputs]
         if not by_timeframe[timeframe]:
-            raise ValueError(f"no coin has {MIN_SEGMENT_BARS} bars at {timeframe}")
+            raise ValueError(f"no coin has at least {MIN_SEGMENT_BARS} bars at {timeframe} in either era")
 
     used = [(frame, timeframe) for (_, timeframe), segment in inputs.items() for frame in segment.bars.values()]
     tercile = [(_spliced(coin, timeframe), timeframe) for coin in data.values() for timeframe in VOL_TIMEFRAMES]
@@ -979,7 +1053,10 @@ def _utc(ms: int) -> str:
 
 
 def _data_table(data: dict[str, CoinData], settings: Settings) -> pd.DataFrame:
-    """Per coin, era and loaded timeframe: bars, first open, last close and funding rows."""
+    """Per coin, era and loaded timeframe: bars, first open, last close and funding rows.
+
+    The perp rows also carry the coin's configured perp start, its first perp bar and the time between them.
+    """
     rows: list[dict[str, object]] = []
     for symbol, coin in data.items():
         for era in ERAS:
@@ -988,6 +1065,7 @@ def _data_table(data: dict[str, CoinData], settings: Settings) -> pd.DataFrame:
                 first = int(frame["openTime"].iloc[0]) if len(frame) else None
                 last = int(frame["openTime"].iloc[-1]) + INTERVAL_MS[timeframe] if len(frame) else None
                 listed = timeframe in settings.timeframes
+                is_perp = era == "perp"
                 rows.append(
                     {
                         "era": era,
@@ -998,14 +1076,26 @@ def _data_table(data: dict[str, CoinData], settings: Settings) -> pd.DataFrame:
                         "lastClose": last,
                         "firstOpenUtc": None if first is None else _utc(first),
                         "lastCloseUtc": None if last is None else _utc(last),
-                        "fundingRows": len(coin.funding) if era == "perp" else None,
+                        "fundingRows": len(coin.funding) if is_perp else None,
+                        "perpStartConfigured": coin.perp_start_configured if is_perp else None,
+                        "firstPerpBar": coin.first_perp_bar if is_perp else None,
+                        "unreadPerpMs": coin.unread_perp_ms if is_perp else None,
                         "listed": listed,
                         "spotFileMissing": era == "spot" and timeframe in coin.spot_missing,
                         "inSegment": listed and len(frame) >= MIN_SEGMENT_BARS,
                     }
                 )
     out = pd.DataFrame(rows)
-    return out.astype({"firstOpen": "Int64", "lastClose": "Int64", "fundingRows": "Int64"})
+    return out.astype(
+        {
+            "firstOpen": "Int64",
+            "lastClose": "Int64",
+            "fundingRows": "Int64",
+            "perpStartConfigured": "Int64",
+            "firstPerpBar": "Int64",
+            "unreadPerpMs": "Int64",
+        }
+    )
 
 
 # Report.
@@ -1118,7 +1208,12 @@ def _usage_section(usage: pd.DataFrame) -> str:
 
 
 def _left_out_section(table: pd.DataFrame) -> str:
-    lines = ["## Coins left out of segments", ""]
+    lines = [
+        "## Coins left out of segments",
+        "",
+        f"A coin is tested in an era and timeframe only with at least {MIN_SEGMENT_BARS} bars there.",
+        "",
+    ]
     left_out = table[table["listed"] & ~table["inSegment"]]
     if left_out.empty:
         lines.append("Every coin is in every segment.")
@@ -1129,6 +1224,24 @@ def _left_out_section(table: pd.DataFrame) -> str:
     if not missing.empty:
         lines.extend(["", "Spot files that are missing, so the coin has no spot era there:", ""])
         lines.extend(f"- {row.symbol} {row.timeframe}" for row in missing.itertuples(index=False))
+    return "\n".join(lines)
+
+
+def _days(ms: int) -> str:
+    return f"{round(ms / DAY_MS, 2):g}"
+
+
+def _perp_start_section(data: dict[str, CoinData], source: str) -> str:
+    """The coins whose configured perp start is earlier than their first pulled bar, and where the starts come from."""
+    lines = ["## Perp listings before the pulled bars", "", f"Source of the configured perp starts: {source}", ""]
+    gaps = [(symbol, coin) for symbol, coin in data.items() if coin.unread_perp_ms > 0]
+    if not gaps:
+        lines.append("Every perp's bars start at its listing.")
+    for symbol, coin in gaps:
+        lines.append(
+            f"- {symbol}: the perp was listed {_utc(coin.perp_start_configured)[:10]}, the pulled bars start "
+            f"{_utc(coin.first_perp_bar)[:10]}, the {_days(coin.unread_perp_ms)} days between belong to neither era"
+        )
     return "\n".join(lines)
 
 
@@ -1363,6 +1476,7 @@ def run(context: Context, planned: list[Planned]) -> StudyOutput:
         _lateness_section(tables["table3_summary"]),
         _usage_section(usage),
         _left_out_section(data_table),
+        _perp_start_section(data, settings.perp_start_source),
         _threshold_section(tables["thresholds"]),
         config_section,
         _limits_section(settings),
@@ -1383,7 +1497,7 @@ def _time_draws(inputs: Inputs, settings: Settings, workers: int) -> None:
     for era in ERAS:
         for timeframe in settings.timeframes:
             if (era, timeframe) not in inputs:
-                print(f"{era} {timeframe}: no coin has {MIN_SEGMENT_BARS} bars, no draws")
+                print(f"{era} {timeframe}: no coin has at least {MIN_SEGMENT_BARS} bars, no draws")
                 continue
             segment = inputs[(era, timeframe)]
             with_d3 = sum(include_d3(timeframe, draw, settings) for draw in range(settings.draws))
@@ -1409,28 +1523,179 @@ def _time_draws(inputs: Inputs, settings: Settings, workers: int) -> None:
     )
 
 
+# Preflight: the inputs of a run, counted. No draw, no score, no return, position or episode.
+
+DAY_LAST_HOUR_MS = DAY_MS - INTERVAL_MS["1h"]  # the 23:00 UTC 1h bar opens this long after midnight
+
+
+def missing_steps(frame: pd.DataFrame, step: int) -> int:
+    """The bar times missing between the first and the last open of a frame: span / step + 1 minus the bar count."""
+    if frame.empty:
+        return 0
+    times = frame["openTime"]
+    return int((int(times.iloc[-1]) - int(times.iloc[0])) // step + 1 - len(frame))
+
+
+def flat_zero_volume(frame: pd.DataFrame) -> int:
+    """The bars with volume 0 and open = high = low = close."""
+    flat = (frame["open"] == frame["high"]) & (frame["high"] == frame["low"]) & (frame["low"] == frame["close"])
+    return int(((frame["volume"] == 0) & flat).sum())
+
+
+def day_close_mismatches(daily: pd.DataFrame, hourly: pd.DataFrame) -> tuple[int, int]:
+    """For the days with a 1d bar and a 1h bar opening at 23:00 UTC: how many closes differ, and the days compared.
+
+    Closes are equal when `np.isclose` says so with a relative tolerance of 1e-9 and none absolute.
+    """
+    last_hour = hourly[hourly["openTime"] % DAY_MS == DAY_LAST_HOUR_MS]
+    hour_close = pd.DataFrame({"openTime": last_hour["openTime"] - DAY_LAST_HOUR_MS, "hourClose": last_hour["close"]})
+    joined = daily[["openTime", "close"]].merge(hour_close, on="openTime")
+    if joined.empty:
+        return 0, 0
+    same = np.isclose(
+        joined["close"].to_numpy(dtype=np.float64), joined["hourClose"].to_numpy(dtype=np.float64), rtol=1e-9, atol=0.0
+    )
+    return int((~same).sum()), len(joined)
+
+
+def _membership(coin: CoinData, era: str, timeframe: str, settings: Settings) -> str:
+    if timeframe not in settings.timeframes:
+        return "not a configured timeframe"
+    if era == "spot" and timeframe in coin.spot_missing:
+        return "left out (no spot file)"
+    bars = len(coin.bars[era][timeframe])
+    return "in segment" if bars >= MIN_SEGMENT_BARS else f"left out ({bars} bars)"
+
+
+def _bars_lines(data: dict[str, CoinData], settings: Settings) -> list[str]:
+    lines = []
+    for symbol, coin in data.items():
+        for era in ERAS:
+            for timeframe in _loaded_timeframes(settings.timeframes):
+                frame = coin.bars[era][timeframe]
+                step = INTERVAL_MS[timeframe]
+                first = _utc(int(frame["openTime"].iloc[0])) if len(frame) else "n/a"
+                last = _utc(int(frame["openTime"].iloc[-1]) + step) if len(frame) else "n/a"
+                lines.append(
+                    f"{symbol} {era} {timeframe}: {len(frame)} bars, first open {first}, last close {last}, "
+                    f"{missing_steps(frame, step)} missing steps, {flat_zero_volume(frame)} flat zero-volume bars, "
+                    f"{_membership(coin, era, timeframe, settings)}"
+                )
+    return lines
+
+
+def _overlay_lines(data: dict[str, CoinData]) -> list[str]:
+    """One line per coin and perp series: the pulled bars, those also in the export, those that differ."""
+    return [
+        f"{symbol} perp {timeframe}: {_counts_text(counts)} (the export's bar is used)"
+        for symbol, coin in data.items()
+        for timeframe, counts in coin.overlay.items()
+    ]
+
+
+def _day_close_lines(data: dict[str, CoinData]) -> list[str]:
+    lines = []
+    for symbol, coin in data.items():
+        for era in ERAS:
+            differ, compared = day_close_mismatches(coin.bars[era]["1d"], coin.bars[era]["1h"])
+            lines.append(
+                f"{symbol} {era}: {differ} of {compared} days have a 1d close that differs from the close of the "
+                "23:00 UTC 1h bar"
+            )
+    return lines
+
+
+def _perp_start_lines(data: dict[str, CoinData]) -> list[str]:
+    return [
+        f"{symbol}: configured perp start {_utc(coin.perp_start_configured)}, first perp bar "
+        f"{_utc(coin.first_perp_bar)}, {_days(coin.unread_perp_ms)} days between"
+        for symbol, coin in data.items()
+    ]
+
+
+def _segment_lines(data: dict[str, CoinData], settings: Settings) -> list[str]:
+    lines = []
+    for era in ERAS:
+        for timeframe in settings.timeframes:
+            kept, under = _by_floor({symbol: coin.bars[era][timeframe] for symbol, coin in data.items()})
+            left_out = ", ".join(f"{symbol} ({bars} bars)" for symbol, bars in under.items()) or "none"
+            if not kept:
+                lines.append(f"{era} {timeframe}: no segment, left out {left_out}")
+                continue
+            lines.append(
+                f"{era} {timeframe}: in {', '.join(kept)}; left out {left_out}; "
+                f"{sum(map(len, kept.values()))} bars of the coins in"
+            )
+    return lines
+
+
+def preflight_report(data: dict[str, CoinData], settings: Settings) -> list[str]:
+    """The five blocks of `preflight`, each under its own heading and separated by an empty line."""
+    blocks = (
+        ("Bars per coin, market and timeframe", _bars_lines(data, settings)),
+        ("Perp bars of the pulls and the export", _overlay_lines(data)),
+        ("1d closes against the 23:00 UTC 1h close of the same day", _day_close_lines(data)),
+        ("Perp start per coin", _perp_start_lines(data)),
+        (f"Segments, a coin is in with at least {MIN_SEGMENT_BARS} bars", _segment_lines(data, settings)),
+    )
+    lines: list[str] = []
+    for position, (heading, body) in enumerate(blocks):
+        if position:
+            lines.append("")
+        lines.extend([heading, *body])
+    return lines
+
+
+def preflight_failures(data: dict[str, CoinData], settings: Settings) -> list[str]:
+    """One line for each configured timeframe in which no coin reaches the floor in the perp era."""
+    return [
+        f"preflight: no coin reaches {MIN_SEGMENT_BARS} bars in perp {timeframe}"
+        for timeframe in settings.timeframes
+        if not _by_floor({symbol: coin.bars["perp"][timeframe] for symbol, coin in data.items()})[0]
+    ]
+
+
+def _read_inputs(path: str) -> tuple[Settings, dict[str, CoinData]]:
+    """The validated config and the coins of a config file."""
+    with open(path, encoding="utf-8") as handle:
+        config = json.load(handle)
+    runner.validate_config(config)
+    settings = parse_config(config)
+    data = _load_coins(
+        data_directories(config), settings.timeframes, tuple(sorted(settings.symbols)), settings.perp_start
+    )
+    return settings, data
+
+
 def main(argv: Sequence[str] | None = None) -> int:
-    """`time --config FILE`: time the surrogate draws. Writes no file and no log. Exit 2 for a bad config."""
+    """`preflight --config FILE` prints counts of the loaded bars and the segment table, `time --config FILE` times the
+    surrogate draws. Neither writes a file or a log, and `preflight` makes no draw. Exit 2 for a bad config. `preflight`
+    exits 1 when a configured timeframe has no perp segment at the floor of `MIN_SEGMENT_BARS` bars.
+
+    The config also holds `perp_start` (a start time in ms for each symbol) and `perp_start_source`.
+    """
     parser = argparse.ArgumentParser(prog="python -m sandbox.studies.m1_atlas")
     commands = parser.add_subparsers(dest="command", required=True)
-    timing = commands.add_parser("time")
-    timing.add_argument("--config", required=True)
+    for name in ("preflight", "time"):
+        commands.add_parser(name).add_argument("--config", required=True)
     args = parser.parse_args(argv)
 
     try:
-        with open(args.config, encoding="utf-8") as handle:
-            config = json.load(handle)
-        runner.validate_config(config)
-        settings = parse_config(config)
-        workers = worker_count()
-        data = _load_coins(data_directories(config), settings.timeframes, tuple(sorted(settings.symbols)))
+        settings, data = _read_inputs(args.config)
+        workers = worker_count() if args.command == "time" else 1
     except (OSError, ValueError, runner.RunnerError) as exc:
         print(f"bad config: {exc}", file=sys.stderr)
         return 2
 
-    for symbol, coin in data.items():
-        for timeframe, counts in coin.overlay.items():
-            print(f"{symbol} perp {timeframe}: {_counts_text(counts)} (the export's bar is used)")
+    if args.command == "preflight":
+        print("\n".join(preflight_report(data, settings)))
+        failures = preflight_failures(data, settings)
+        for line in failures:
+            print(line, file=sys.stderr)
+        return 1 if failures else 0
+
+    for line in _overlay_lines(data):
+        print(line)
     _time_draws(draw_inputs(data, settings), settings, workers)
     return 0
 
