@@ -1,6 +1,8 @@
-"""Tests for sandbox.surrogates (block order, calendar positions, joint surrogates, block usage)."""
+"""Tests for sandbox.surrogates (block order, calendar positions, joint surrogates, block usage, sign surrogates)."""
 
 from __future__ import annotations
+
+import itertools
 
 import numpy as np
 import pandas as pd
@@ -9,7 +11,7 @@ import pytest
 from r4.stats import circular_block_shuffle
 from sandbox.bars import BAR_COLUMNS
 from sandbox.measures import HOUR_MS, surrogate_bars
-from sandbox.surrogates import BlockUsage, block_order, calendar_positions, joint_surrogates
+from sandbox.surrogates import BlockUsage, block_order, calendar_positions, joint_sign_surrogates, joint_surrogates
 
 T0 = 1_704_067_200_000  # 2024-01-01 00:00 UTC
 N_BARS = 25  # calendar positions 0 .. 24, so 24 return positions
@@ -232,3 +234,210 @@ def test_5_refusals() -> None:
     bad_rng: object = 7
     with pytest.raises(TypeError):
         joint_surrogates({"A": bars}, HOUR_MS, 4, bad_rng)
+
+
+# 6. The joint sign surrogate.
+
+
+def _sign_inputs() -> dict[str, pd.DataFrame]:
+    """Four coins on one calendar: whole, listed later, with a gap at position 12, and falling."""
+    return {
+        "UP": _bars(1e-4),
+        "LATE": _bars(-2e-4, np.arange(10, N_BARS)),
+        "HOLED": _bars(3e-4, np.delete(np.arange(N_BARS), 12)),
+        "DOWN": _bars(-1e-4),
+    }
+
+
+def _reference_signs(seed: int) -> np.ndarray:
+    """The signs of one draw: one per calendar position, taken in one call."""
+    return np.where(np.random.default_rng(seed).integers(0, 2, size=N_BARS) == 1, 1.0, -1.0)
+
+
+def _sign_by_time(real: pd.DataFrame, surrogate: pd.DataFrame) -> dict[int, int]:
+    """The sign each bar after the first got, by open time: the surrogate return over the real return."""
+    ratio = _returns(surrogate) / _returns(real)
+    np.testing.assert_allclose(np.abs(ratio), 1.0, rtol=0.0, atol=1e-9)
+    times = real["openTime"].to_numpy()[1:].tolist()
+    return dict(zip(times, np.sign(ratio).astype(np.int64).tolist(), strict=True))
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_6_sign_surrogates_keep_the_absolute_returns_and_the_calendar(seed: int) -> None:
+    inputs = _sign_inputs()
+
+    frames = joint_sign_surrogates(inputs, HOUR_MS, np.random.default_rng(seed))
+
+    assert list(frames) == sorted(inputs)
+    for symbol, real in inputs.items():
+        surrogate = frames[symbol]
+        assert tuple(surrogate.columns) == BAR_COLUMNS
+        assert len(surrogate) == len(real)
+        np.testing.assert_array_equal(surrogate["openTime"].to_numpy(), real["openTime"].to_numpy())
+        np.testing.assert_allclose(np.abs(_returns(surrogate)), np.abs(_returns(real)), rtol=0.0, atol=1e-12)
+        np.testing.assert_array_equal(surrogate["volume"].to_numpy(), real["volume"].to_numpy())
+        assert surrogate["quoteVolume"].isna().all()
+        assert surrogate["trades"].isna().all()
+
+
+@pytest.mark.parametrize("seed", range(4))
+def test_6_sign_surrogates_leave_bar_zero_unchanged(seed: int) -> None:
+    inputs = _sign_inputs()
+
+    frames = joint_sign_surrogates(inputs, HOUR_MS, np.random.default_rng(seed))
+
+    for symbol, real in inputs.items():
+        for column in ("openTime", "open", "high", "low", "close", "volume", "takerBuyVolume"):
+            assert frames[symbol].loc[0, column] == real.loc[0, column]
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_6_every_coin_gets_the_sign_of_the_calendar_position(seed: int) -> None:
+    inputs = _sign_inputs()
+    reference = _reference_signs(seed)
+
+    frames = joint_sign_surrogates(inputs, HOUR_MS, np.random.default_rng(seed))
+
+    by_symbol = {symbol: _sign_by_time(real, frames[symbol]) for symbol, real in inputs.items()}
+    seen: set[int] = set()
+    for signs in by_symbol.values():
+        for open_time, sign in signs.items():
+            assert sign == reference[(open_time - T0) // HOUR_MS]
+            seen.add(sign)
+    assert seen == {-1, 1}
+    for first, second in itertools.combinations(by_symbol, 2):
+        shared = by_symbol[first].keys() & by_symbol[second].keys()
+        assert shared
+        assert all(by_symbol[first][open_time] == by_symbol[second][open_time] for open_time in shared)
+
+    # The bar after the gap has the real return across the gap, times the sign of its own position.
+    holed = frames["HOLED"]
+    row = int(np.flatnonzero(holed["openTime"].to_numpy() == T0 + 13 * HOUR_MS)[0])
+    assert _returns(holed)[row - 1] == pytest.approx(reference[13] * 3e-4 * (12 + 13), abs=1e-12)
+
+
+def test_6_the_draw_is_one_integer_call_over_the_whole_calendar() -> None:
+    rng = np.random.default_rng(3)
+    reference = np.random.default_rng(3)
+
+    frames = joint_sign_surrogates(_sign_inputs(), HOUR_MS, rng)
+
+    reference.integers(0, 2, size=N_BARS)
+    # Nothing else was drawn, so both generators are left in the same state.
+    assert rng.integers(0, 2**31) == reference.integers(0, 2**31)
+    signs = _reference_signs(3)
+    expected = {T0 + position * HOUR_MS: int(signs[position]) for position in range(1, N_BARS)}
+    assert _sign_by_time(_bars(1e-4), frames["UP"]) == expected
+
+
+def test_6_a_flipped_bar_is_mirrored_about_the_previous_close() -> None:
+    plain = _bars(1e-4)
+    real = plain.assign(open=plain["close"] * 0.9995, takerBuyVolume=plain["volume"] * 0.3)
+    reference = _reference_signs(0)
+    assert (reference[1:] < 0.0).any()
+    assert (reference[1:] > 0.0).any()
+
+    surrogate = joint_sign_surrogates({"A": real}, HOUR_MS, np.random.default_rng(0))["A"]
+
+    for i in range(1, N_BARS):
+        close = real.loc[i, "close"]
+        if reference[i] < 0.0:
+            expected = (close / real.loc[i, "open"], close / real.loc[i, "low"], close / real.loc[i, "high"])
+            taker = real.loc[i, "volume"] - real.loc[i, "takerBuyVolume"]
+        else:
+            expected = (real.loc[i, "open"] / close, real.loc[i, "high"] / close, real.loc[i, "low"] / close)
+            taker = real.loc[i, "takerBuyVolume"]
+        new_close = surrogate.loc[i, "close"]
+        got = (
+            surrogate.loc[i, "open"] / new_close,
+            surrogate.loc[i, "high"] / new_close,
+            surrogate.loc[i, "low"] / new_close,
+        )
+        np.testing.assert_allclose(got, expected, rtol=1e-12)
+        assert surrogate.loc[i, "takerBuyVolume"] == pytest.approx(taker, rel=1e-12)
+        assert surrogate.loc[i, "volume"] == real.loc[i, "volume"]
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_6_surrogate_bars_keep_their_low_below_and_high_above(seed: int) -> None:
+    frames = joint_sign_surrogates(_sign_inputs(), HOUR_MS, np.random.default_rng(seed))
+
+    for surrogate in frames.values():
+        body_low = np.minimum(surrogate["open"], surrogate["close"])
+        body_high = np.maximum(surrogate["open"], surrogate["close"])
+        assert (surrogate["low"] <= body_low).all()
+        assert (surrogate["high"] >= body_high).all()
+        assert (surrogate["low"] <= surrogate["high"]).all()
+
+
+def test_6_drift_is_removed() -> None:
+    rising = _bars(1e-3)
+    assert (_returns(rising) > 0.0).all()
+
+    means = [
+        _returns(joint_sign_surrogates({"A": rising}, HOUR_MS, np.random.default_rng(seed))["A"]).mean()
+        for seed in range(200)
+    ]
+
+    # The real mean return is 0.0125. The mean over 200 draws has a standard deviation near 0.0002.
+    assert abs(float(np.mean(means))) < 3e-3
+    one = joint_sign_surrogates({"A": rising}, HOUR_MS, np.random.default_rng(0))["A"]
+    steps = np.diff(one["close"].to_numpy())
+    assert (steps > 0.0).any()
+    assert (steps < 0.0).any()
+
+
+def test_6_sign_surrogates_are_deterministic_and_do_not_depend_on_the_coins_given() -> None:
+    inputs = _sign_inputs()
+
+    first = joint_sign_surrogates(inputs, HOUR_MS, np.random.default_rng(1))
+    again = joint_sign_surrogates(dict(reversed(inputs.items())), HOUR_MS, np.random.default_rng(1))
+    other = joint_sign_surrogates(inputs, HOUR_MS, np.random.default_rng(2))
+    alone = joint_sign_surrogates({"UP": inputs["UP"]}, HOUR_MS, np.random.default_rng(1))
+
+    for symbol in inputs:
+        pd.testing.assert_frame_equal(first[symbol], again[symbol], check_exact=True)
+    pd.testing.assert_frame_equal(first["UP"], alone["UP"], check_exact=True)
+    assert not np.array_equal(first["UP"]["close"].to_numpy(), other["UP"]["close"].to_numpy())
+
+
+def test_6_sign_surrogates_leave_their_inputs_untouched() -> None:
+    inputs = _sign_inputs()
+    before = {symbol: bars.copy(deep=True) for symbol, bars in inputs.items()}
+
+    joint_sign_surrogates(inputs, HOUR_MS, np.random.default_rng(1))
+
+    for symbol, bars in inputs.items():
+        pd.testing.assert_frame_equal(bars, before[symbol], check_exact=True)
+
+
+def test_6_sign_surrogate_refusals() -> None:
+    bars = _bars(1e-4)
+    rng = np.random.default_rng(0)
+
+    zero_low = bars.copy()
+    zero_low.loc[3, "low"] = 0.0
+    missing_close = bars.copy()
+    missing_close.loc[3, "close"] = np.nan
+    infinite_open = bars.copy()
+    infinite_open.loc[3, "open"] = np.inf
+    off_grid = bars.assign(openTime=bars["openTime"] + HOUR_MS // 2)
+    bad_inputs: list[dict[str, pd.DataFrame]] = [
+        {},
+        {"A": bars.iloc[:1]},
+        {"A": zero_low},
+        {"A": missing_close},
+        {"A": infinite_open},
+        {"A": bars.drop(columns=["volume"])},
+        {"A": bars, "B": off_grid},
+        {"A": bars.iloc[::-1].reset_index(drop=True)},
+    ]
+    for bad in bad_inputs:
+        with pytest.raises(ValueError):
+            joint_sign_surrogates(bad, HOUR_MS, rng)
+
+    with pytest.raises(ValueError):
+        joint_sign_surrogates({"A": bars}, 0, rng)
+    bad_rng: object = 7
+    with pytest.raises(TypeError):
+        joint_sign_surrogates({"A": bars}, HOUR_MS, bad_rng)

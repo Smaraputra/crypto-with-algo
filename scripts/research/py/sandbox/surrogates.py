@@ -1,8 +1,10 @@
-"""Shuffled bar series that keep the co-movement of several coins. SANDBOX, exploration, no claim.
+"""Surrogate bar series that keep the co-movement of several coins. SANDBOX, exploration, no claim.
 
-Study brief M1, clarifications 4 and 23. Each bar is one row: its close to close log return, its open, high and
-low as ratios to its own close, its volume and its taker buy volume. One draw takes ONE block order over the
-calendar the coins share and applies it to every coin.
+Study brief M1, clarifications 4, 23 and 25. Each bar is one row: its close to close log return, its open, high
+and low as ratios to its own close, its volume and its taker buy volume. Two surrogates, each one draw for every
+coin. The joint block shuffle takes ONE block order over the calendar the coins share and applies it to every
+coin. The joint sign surrogate takes ONE random sign per calendar position and gives it to every coin that has a
+bar there.
 """
 
 from __future__ import annotations
@@ -156,3 +158,62 @@ def joint_surrogates(
         out[symbol] = _rebuild(times, values, drawn[np.repeat(covered, lengths)])
         usage[symbol] = BlockUsage(blocks_total=len(blocks), blocks_used=int(covered.sum()))
     return out, usage
+
+
+def _signed(open_time: np.ndarray, values: dict[str, np.ndarray], signs: np.ndarray) -> pd.DataFrame:
+    """Bar 0 unchanged, then each bar with its return times its sign, a flipped bar mirrored about the last close."""
+    closes = values["close"]
+    n = len(closes)
+    flipped = signs[1:] < 0.0
+    log_returns = (np.log(closes[1:] / closes[:-1]) * signs[1:]).tolist()
+
+    out_close = np.empty(n, dtype=np.float64)
+    out_close[0] = closes[0]
+    previous = float(closes[0])
+    for t, log_return in enumerate(log_returns, start=1):
+        previous = previous * math.exp(log_return)
+        out_close[t] = previous
+
+    columns: dict[str, np.ndarray] = {"openTime": open_time.copy(), "close": out_close}
+    # A mirrored bar swaps the roles of its low and its high: the new high ratio is close / low.
+    for column, mirror in (("open", "open"), ("high", "low"), ("low", "high")):
+        rebuilt = np.empty(n, dtype=np.float64)
+        rebuilt[0] = values[column][0]
+        ratio = np.where(flipped, closes[1:] / values[mirror][1:], values[column][1:] / closes[1:])
+        rebuilt[1:] = out_close[1:] * ratio
+        columns[column] = rebuilt
+    taker = values["takerBuyVolume"].copy()
+    taker[1:] = np.where(flipped, values["volume"][1:] - taker[1:], taker[1:])
+    columns["volume"] = values["volume"].copy()
+    columns["takerBuyVolume"] = taker
+    for column in ("quoteVolume", "trades"):
+        columns[column] = np.full(n, np.nan, dtype=np.float64)
+    return pd.DataFrame({column: columns[column] for column in BAR_COLUMNS})
+
+
+def joint_sign_surrogates(
+    frames: dict[str, pd.DataFrame],
+    interval_ms: int,
+    rng: np.random.Generator,
+) -> dict[str, pd.DataFrame]:
+    """One surrogate draw for every symbol from one random sign per calendar position.
+
+    Every coin with a bar at a position gets that position's sign. A bar keeps its open time and the size of its
+    close to close return (from the coin's previous bar, also across a gap), and the sign multiplies the return.
+    No block is skipped and no bar is dropped, so each surrogate coin has the bars of its real series. The signs
+    are drawn for the whole calendar in one call, so a draw does not depend on which coins are given.
+    """
+    if not isinstance(rng, np.random.Generator):
+        raise TypeError(f"rng must be a numpy.random.Generator, got {type(rng).__name__}")
+    if not frames:
+        raise ValueError("frames must not be empty")
+
+    symbols = sorted(frames)
+    arrays = {symbol: _bar_arrays(symbol, frames[symbol]) for symbol in symbols}
+    start_ms = min(int(times.min()) for times, _ in arrays.values())
+    positions = {symbol: calendar_positions(arrays[symbol][0], start_ms, interval_ms) for symbol in symbols}
+    size = 1 + max(int(own[-1]) for own in positions.values())
+
+    # The sign at position 0 is drawn and never used: no coin has a return there.
+    signs = np.where(rng.integers(0, 2, size=size) == 1, 1.0, -1.0)
+    return {symbol: _signed(arrays[symbol][0], arrays[symbol][1], signs[positions[symbol]]) for symbol in symbols}

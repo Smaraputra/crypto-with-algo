@@ -1,15 +1,17 @@
 """Tests for sandbox.studies.m1_atlas on a small synthetic export.
 
-Sizing: two coins, 120 days of seeded hourly bars (40 spot only, then 80 with a perp), 100 draws, the fewest
-the runner accepts. The one run through the runner uses 4h and 1d (400 draws over two coins) and is shared by
-the tests that read it. The determinism test runs one coin at 1d three times. Everything else computes at most
-a few draws.
+Sizing: two coins, 120 days of seeded hourly bars (40 spot only, then 80 with a perp), 100 draws of each null,
+the fewest the runner accepts. The one run through the runner uses 4h and 1d (800 draws over two coins) and is
+shared by the tests that read it. The determinism test runs one coin at 1d three times. Everything else computes
+at most a few draws.
 """
 
 from __future__ import annotations
 
 import gzip
+import io
 import json
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -20,8 +22,9 @@ import pyarrow.parquet as pq
 import pytest
 
 from r4 import data as r4_data
+from r4 import stats as r4_stats
 from sandbox import causality, runner
-from sandbox.atlas import against_band, bar_returns, pooled_per_bar
+from sandbox.atlas import against_band, bar_returns, outside_share_consistent, pooled_per_bar
 from sandbox.bars import DAY_MS, load_export_bars, resample
 from sandbox.costs import BINANCE_FUTURES_TAKER_FEE, cost_per_side
 from sandbox.episodes import EPISODE_COLUMNS, channel_breakout
@@ -53,6 +56,8 @@ FUNDING_KEYS = {
     "coveredNetPerTrade",
     "coveredNetPerTradeWithFunding",
 }
+SIGN_KEYS = {"pSign", "nullsDisagree"}
+NULLS = ["joint-block-shuffle", "joint-sign-flip"]
 ARTIFACTS = {
     "catalogue.parquet",
     "table1.csv",
@@ -148,6 +153,7 @@ def _config(export: Path, timeframes: list[str], **changes: Any) -> dict[str, An
         "timeframes": list(timeframes),
         "draws": 100,
         "d3_draws_1h": 100,
+        "nulls": list(NULLS),
     }
     config.update(changes)
     return config
@@ -307,6 +313,12 @@ def test_1_a_coin_without_a_spot_file_has_no_spot_era(tmp_path: Path) -> None:
         ("d3_draws_1h", -1),
         ("d3_draws_1h", 101),
         ("d3_draws_1h", True),
+        ("nulls", ["joint-block-shuffle"]),
+        ("nulls", ["joint-sign-flip"]),
+        ("nulls", ["joint-sign-flip", "joint-block-shuffle"]),
+        ("nulls", ["joint-block-shuffle", "joint-sign-flip", "joint-sign-flip"]),
+        ("nulls", []),
+        ("nulls", "joint-block-shuffle"),
     ],
 )
 def test_2_config_refusals(key: str, value: object) -> None:
@@ -322,11 +334,27 @@ def test_2_missing_and_unknown_keys_are_refused() -> None:
     settings = m1_atlas.parse_config(config)
     assert settings.timeframes == ("4h", "1d")
     assert settings.first_timeframe == "1d"
+    assert settings.nulls == tuple(NULLS)
 
     with pytest.raises(ValueError, match="unknown"):
         m1_atlas.parse_config({**config, "workers": 2})
     del config["draws"]
     with pytest.raises(ValueError, match="missing"):
+        m1_atlas.parse_config(config)
+
+
+def test_2_a_config_without_nulls_is_refused() -> None:
+    config = _config(Path("/p3c"), ["4h"])
+    del config["nulls"]
+
+    with pytest.raises(ValueError, match="missing.*nulls"):
+        m1_atlas.parse_config(config)
+
+
+def test_2_the_refusal_of_the_nulls_names_the_clarification() -> None:
+    config = _config(Path("/p3c"), ["4h"], nulls=["joint-block-shuffle"])
+
+    with pytest.raises(ValueError, match="M1 runs both nulls"):
         m1_atlas.parse_config(config)
 
 
@@ -363,13 +391,20 @@ def test_3_full_run_logs_and_charges(full_run: tuple[runner.RunRecord, Path]) ->
     for heading in ("## Catalogue", "## BTCUSDT lateness at 1h and 1d", "## What this cannot show"):
         assert heading in report
     assert "A p value over 26 rows and two eras" in report
+    assert "Two nulls, 100 draws of each for every segment" in report
+    assert (
+        "- The sign surrogate keeps every bar's absolute return and gives each bar position one random sign "
+        "shared by all coins. It removes drift, so a rule that is long most of the time in a rising market "
+        "beats it by drift alone: read `pSign` of a rule line against `pSign` of the baseline line of the same "
+        "timeframe and era."
+    ) in report.splitlines()
 
 
 def test_3_scored_records_hold_two_eras_with_their_nulls(full_run: tuple[runner.RunRecord, Path]) -> None:
     record, _ = full_run
     records = pd.read_csv(record.run_dir / "records.csv").set_index(["recordId", "era"])
     assert len(records) == 52
-    assert len(pd.read_csv(record.run_dir / "nulls.csv")) == 52 * 100
+    assert len(pd.read_csv(record.run_dir / "nulls.csv")) == 52 * 2 * 100
 
     for row in record.rows:
         if row["kind"] == "descriptive":
@@ -385,9 +420,11 @@ def test_3_scored_records_hold_two_eras_with_their_nulls(full_run: tuple[runner.
             table_row = records.loc[(row["recordId"], figure["label"])]
             assert table_row["observed"] == pytest.approx(figure["observed"], rel=1e-12, abs=1e-15)
             assert table_row["p"] == pytest.approx(figure["p"], rel=1e-12)
+            assert figure["extra"]["pSign"] == pytest.approx(table_row["pSign"], rel=1e-12)
+            assert figure["extra"]["nullsDisagree"] == float(table_row["nullsDisagree"])
         perp, spot = (figure["extra"] for figure in row["figures"])
-        assert set(spot) == TRADE_KEYS
-        assert set(perp) == TRADE_KEYS | FUNDING_KEYS
+        assert set(spot) == TRADE_KEYS | SIGN_KEYS
+        assert set(perp) == TRADE_KEYS | FUNDING_KEYS | SIGN_KEYS
         assert perp["fundingCovered"] + perp["fundingUncovered"] == perp["trades"]
         assert perp["fundingUncoveredAtChange"] == 0.0
 
@@ -422,6 +459,59 @@ def test_3_tables_agree_with_the_catalogue(full_run: tuple[runner.RunRecord, Pat
         for timeframe in ("1h", "4h", "1d"):
             chosen = data_table[(data_table["era"] == era) & (data_table["timeframe"] == timeframe)]
             assert chosen["bars"].tolist() == [ERA_BARS[timeframe][position]] * 2
+
+
+def test_3_table4_and_the_nulls_file_hold_both_nulls(full_run: tuple[runner.RunRecord, Path]) -> None:
+    record, _ = full_run
+    band = pd.read_csv(record.run_dir / "table4.csv")
+    shares = pd.read_csv(record.run_dir / "table4_share.csv")
+    nulls = pd.read_csv(record.run_dir / "nulls.csv")
+
+    for frame in (band, shares, nulls):
+        assert set(frame["null"]) == set(NULLS)
+    # The same rows once per null, with the same real figure and each null's own band.
+    assert band.groupby("null").size().nunique() == 1
+    keys = ["era", "timeframe", "symbol", "definition", "feature"]
+    first, second = (band[band["null"] == null].reset_index(drop=True) for null in NULLS)
+    pd.testing.assert_frame_equal(first[keys], second[keys])
+    pd.testing.assert_series_equal(first["real"], second["real"])
+    assert not np.allclose(first["high"], second["high"], equal_nan=True)
+    assert (band["draws"].dropna() <= 100).all()
+    assert shares.groupby("null").size().tolist() == [4, 4]
+    assert nulls.groupby("null").size().tolist() == [52 * 100, 52 * 100]
+
+    # The random-walk share check is made on each null's own rows.
+    for row in shares.itertuples(index=False):
+        of_null = band[(band["null"] == row.null) & (band["era"] == row.era) & (band["timeframe"] == row.timeframe)]
+        compared = of_null["distance"].notna()
+        assert row.rows == int(compared.sum())
+        assert row.outside == int(of_null.loc[compared, "outside"].sum())
+        consistent, p = outside_share_consistent(int(row.outside), int(row.rows))
+        assert row.consistent == consistent
+        assert row.p == pytest.approx(p, rel=1e-9)
+
+
+def test_3_records_carry_the_second_null_beside_the_tested_one(full_run: tuple[runner.RunRecord, Path]) -> None:
+    record, _ = full_run
+    records = pd.read_csv(record.run_dir / "records.csv", float_precision="round_trip")
+    nulls = pd.read_csv(record.run_dir / "nulls.csv", float_precision="round_trip")
+    columns = list(records.columns)
+    draws = {
+        key: group["netPerBar"].to_numpy(dtype=np.float64)
+        for key, group in nulls.groupby(["recordId", "era", "null"])
+    }
+
+    assert columns.index("pSign") == columns.index("p") + 1
+    assert columns.index("nullsDisagree") == columns.index("p") + 2
+    for row in records.itertuples(index=False):
+        shuffle = draws[(row.recordId, row.era, NULLS[0])]
+        sign = draws[(row.recordId, row.era, NULLS[1])]
+        assert len(shuffle) == len(sign) == row.nullDraws == 100
+        assert row.p == pytest.approx(r4_stats.p_value(row.observed, shuffle), rel=1e-12)
+        assert row.pSign == pytest.approx(r4_stats.p_value(row.observed, sign), rel=1e-12)
+        assert bool(row.nullsDisagree) == ((row.p <= 0.05) != (row.pSign <= 0.05))
+    assert records["nullsDisagree"].dtype == bool
+    assert not np.array_equal(records["p"].to_numpy(), records["pSign"].to_numpy())
 
 
 # 4. A hand check of one record.
@@ -475,6 +565,12 @@ def _direct_run(config: dict[str, Any], run_dir: Path) -> tuple[dict, dict[str, 
     return nulls, files, pq.read_table(run_dir / "catalogue.parquet").to_pandas(), output.sections
 
 
+def _null_rows(files: dict[str, bytes], null: str) -> pd.DataFrame:
+    """The rows of one null in a run's nulls.csv."""
+    frame = pd.read_csv(io.BytesIO(files["nulls.csv"]))
+    return frame[frame["null"] == null].reset_index(drop=True)
+
+
 def test_5_same_config_same_draws_for_any_number_of_workers(
     export: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -486,7 +582,11 @@ def test_5_same_config_same_draws_for_any_number_of_workers(
     parallel = _direct_run(config, tmp_path / "parallel")
 
     assert np.unique(first[0][("m1-baseline-1d", "perp")]).size > 1
+    assert set(_null_rows(first[1], NULLS[1])["null"]) == {NULLS[1]}
+    assert _null_rows(first[1], NULLS[1])["netPerBar"].nunique() > 1
     for other in (again, parallel):
+        for null in NULLS:
+            pd.testing.assert_frame_equal(_null_rows(other[1], null), _null_rows(first[1], null))
         assert other[0].keys() == first[0].keys()
         for key, draws in first[0].items():
             np.testing.assert_array_equal(other[0][key], draws)
@@ -529,12 +629,61 @@ def test_5_eras_and_draws_use_their_own_random_numbers(export: Path, tmp_path: P
     assert first.nets != other_seed.nets
 
 
+def test_5_each_null_has_its_own_seed_and_the_block_shuffle_seed_is_unchanged(
+    export: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    settings, _, inputs = _loaded(export, tmp_path / "run", ["4h"])
+    states: dict[str, dict[str, Any]] = {}
+
+    def spy(name: str, real: Callable[..., Any]) -> Callable[..., Any]:
+        def wrapper(*args: Any) -> Any:
+            states[name] = args[-1].bit_generator.state
+            return real(*args)
+
+        return wrapper
+
+    monkeypatch.setattr(m1_atlas, "joint_surrogates", spy("shuffle", m1_atlas.joint_surrogates))
+    monkeypatch.setattr(m1_atlas, "joint_sign_surrogates", spy("sign", m1_atlas.joint_sign_surrogates))
+
+    shuffle = m1_atlas.surrogate_draw(inputs, settings.seed, m1_atlas.DrawTask("perp", "4h", 3, True))
+    sign = m1_atlas.surrogate_draw(inputs, settings.seed, m1_atlas.DrawTask("perp", "4h", 3, True, NULLS[1]))
+
+    # Era code 0 (perp), timeframe code 1 (4h), draw 3. The sign draw adds a fifth number.
+    assert states["shuffle"] == np.random.default_rng([settings.seed, 0, 1, 3]).bit_generator.state
+    assert states["sign"] == np.random.default_rng([settings.seed, 0, 1, 3, 1]).bit_generator.state
+    assert shuffle.skipped == {symbol: 0.0 for symbol in SYMBOLS}
+    assert sign.skipped == {}
+    assert shuffle.nets != sign.nets
+    assert set(shuffle.nets) == set(sign.nets)
+    assert set(sign.shapes["definition"]) == set(shuffle.shapes["definition"])
+
+
+def test_5_an_unknown_null_is_refused(export: Path, tmp_path: Path) -> None:
+    settings, _, inputs = _loaded(export, tmp_path / "run", ["4h"])
+
+    with pytest.raises(ValueError, match="unknown null"):
+        m1_atlas.surrogate_draw(inputs, settings.seed, m1_atlas.DrawTask("perp", "4h", 0, True, "joint-nothing"))
+
+
+def test_5_the_draws_come_back_by_null_era_and_timeframe(export: Path, tmp_path: Path) -> None:
+    settings, _, inputs = _loaded(export, tmp_path / "run", ["1d"], symbols=["BTCUSDT"])
+
+    outcomes = m1_atlas._run_draws(inputs, settings, 1)
+
+    assert list(outcomes) == [(null, era, "1d") for null in NULLS for era in ("perp", "spot")]
+    assert all(len(draws) == 100 for draws in outcomes.values())
+    assert all(draw.skipped == {} for draw in outcomes[(NULLS[1], "perp", "1d")])
+    assert all(set(draw.skipped) == {"BTCUSDT"} for draw in outcomes[(NULLS[0], "perp", "1d")])
+
+
 def test_5_weekly_segments_without_episodes_still_make_the_tables(export: Path, tmp_path: Path) -> None:
     settings, data, inputs = _loaded(export, tmp_path / "run", ["1w"])
 
     tables = m1_atlas._describe(data, inputs)
     outcomes = {
-        key: [m1_atlas.surrogate_draw(inputs, settings.seed, m1_atlas.DrawTask(*key, 0, True))] for key in inputs
+        (null, *key): [m1_atlas.surrogate_draw(inputs, settings.seed, m1_atlas.DrawTask(*key, 0, True, null))]
+        for null in NULLS
+        for key in inputs
     }
     band, shares, usage = m1_atlas._against_chance(tables["catalogue"], inputs, outcomes)
 
@@ -543,9 +692,12 @@ def test_5_weekly_segments_without_episodes_still_make_the_tables(export: Path, 
     # Both eras, 13 definition columns, each pooled and per coin.
     assert len(tables["table1"]) == 2 * 13 * 3
     assert (tables["table1"]["episodes"] == 0).all()
-    assert shares["era"].tolist() == ["perp", "spot"]
+    # One row per era and null, the two nulls of a segment next to each other.
+    assert shares["era"].tolist() == ["perp", "perp", "spot", "spot"]
+    assert shares["null"].tolist() == NULLS * 2
     assert len(usage) == 4
     assert set(band["era"]) == {"perp", "spot"}
+    assert set(band["null"]) == set(NULLS)
 
 
 # 6. The timing tool.
@@ -571,6 +723,7 @@ def test_6_timing_tool_prints_one_line_per_segment_and_writes_nothing(
     lines = capsys.readouterr().out.splitlines()
     assert [line.split(":")[0] for line in lines[:-1]] == ["perp 1h", "perp 1d", "spot 1h", "spot 1d"]
     assert lines[0].endswith("D3 in 10") and lines[1].endswith("D3 in 100")
+    assert all(f"{null} one draw " in line for line in lines[:-1] for null in NULLS)
     assert lines[-1].startswith("total: ") and "hours" in lines[-1]
     assert _files(tmp_path, export) == before
 

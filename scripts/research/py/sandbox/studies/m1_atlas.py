@@ -1,7 +1,7 @@
 """Study M1, run A: an atlas of trend and momentum episodes. SANDBOX, exploration, no claim.
 
 The signal coins of the research export: their perp bars, and their spot bars from before each perp existed.
-Rules and figures follow study brief M1 and its clarifications 1 to 24. `sandbox.runner` runs the study.
+Rules and figures follow study brief M1 and its clarifications 1 to 25. `sandbox.runner` runs the study.
 Time one surrogate draw per era and timeframe first, from `scripts/research/py`:
 
     python -m sandbox.studies.m1_atlas time --config CONFIG.json
@@ -65,7 +65,7 @@ from sandbox.episodes import (
 from sandbox.measures import baseline_episodes, net_of_cost, rule_trades, trade_funding, vol_tercile
 from sandbox.runlog import MARK
 from sandbox.runner import MIN_NULL_DRAWS, Context, Planned, Result, Segment, StudyOutput, Year
-from sandbox.surrogates import BLOCK_BARS, joint_surrogates
+from sandbox.surrogates import BLOCK_BARS, joint_sign_surrogates, joint_surrogates
 
 STUDY_RECORD = "m1-atlas"
 CONFIG_KEYS = (
@@ -77,6 +77,7 @@ CONFIG_KEYS = (
     "timeframes",
     "draws",
     "d3_draws_1h",
+    "nulls",
 )
 TIMEFRAMES = ("1h", "4h", "1d", "1w")
 VOL_TIMEFRAMES = ("1h", "1d")  # loaded even when not listed: the volatility tercile reads them
@@ -88,7 +89,11 @@ TIMEFRAME_CODES = {"1h": 0, "4h": 1, "1d": 2, "1w": 3}
 LAGS = (0, 1)
 BASELINE = "baseline"
 D3_COLUMN = "D3_0"
-NULL_NAME = "joint-block-shuffle"
+NULL_NAME = "joint-block-shuffle"  # the tested null of every charged line
+SIGN_NULL_NAME = "joint-sign-flip"
+NULLS = (NULL_NAME, SIGN_NULL_NAME)
+SIGN_SEED_TAG = 1  # the last number of a sign draw's seed, so that it never repeats a block shuffle seed
+SIGNIFICANCE = 0.05
 WORKERS_ENV = "M1_WORKERS"
 MIN_SEGMENT_BARS = 2
 SKIPPED_BLOCKS_FLAG = 0.25
@@ -117,6 +122,8 @@ RECORD_COLUMNS = (
     "coins",
     "observed",
     "p",
+    "pSign",
+    "nullsDisagree",
     "nullDraws",
     "gross",
     "net",
@@ -142,6 +149,7 @@ class Settings:
     seed: int
     draws: int
     d3_draws_1h: int
+    nulls: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -188,12 +196,13 @@ class EraInput:
 
 @dataclass(frozen=True)
 class DrawTask:
-    """One surrogate draw to compute."""
+    """One surrogate draw to compute, of the block shuffle unless `null` says otherwise."""
 
     era: str
     timeframe: str
     draw: int
     with_d3: bool
+    null: str = NULL_NAME
 
 
 @dataclass(frozen=True)
@@ -254,6 +263,9 @@ def parse_config(config: object) -> Settings:
     ):
         raise ValueError("config['datasets'] must hold exactly one dataset of kind 'export' with an id")
 
+    if config["nulls"] != list(NULLS):
+        raise ValueError(f"config['nulls'] must be {list(NULLS)} in that order: M1 runs both nulls (clarification 25)")
+
     timeframes = _names(config["timeframes"], "timeframes", TIMEFRAMES)
     draws = _whole(config["draws"], "draws", MIN_NULL_DRAWS)
     return Settings(
@@ -265,6 +277,7 @@ def parse_config(config: object) -> Settings:
         seed=_whole(config["seed"], "seed", 0),
         draws=draws,
         d3_draws_1h=_whole(config["d3_draws_1h"], "d3_draws_1h", 0, draws),
+        nulls=NULLS,
     )
 
 
@@ -551,11 +564,23 @@ def _definition_frames(bars: pd.DataFrame, step: int, with_d3: bool) -> tuple[di
 
 
 def surrogate_draw(inputs: Inputs, seed: int, task: DrawTask) -> DrawResult:
-    """One joint surrogate of one segment: every rule's net per bar, the episode shapes and the block usage."""
+    """One joint surrogate of one segment: every rule's net per bar, the episode shapes and the block usage.
+
+    A sign draw skips no block, so its `skipped` is empty.
+    """
     segment = inputs[(task.era, task.timeframe)]
     step = INTERVAL_MS[task.timeframe]
-    rng = np.random.default_rng([seed, ERA_CODES[task.era], TIMEFRAME_CODES[task.timeframe], task.draw])
-    surrogate, usage = joint_surrogates(segment.bars, step, BLOCK_BARS[task.timeframe], rng)
+    stream = [seed, ERA_CODES[task.era], TIMEFRAME_CODES[task.timeframe], task.draw]
+    skipped: dict[str, float] = {}
+    if task.null == NULL_NAME:
+        rng = np.random.default_rng(stream)
+        surrogate, usage = joint_surrogates(segment.bars, step, BLOCK_BARS[task.timeframe], rng)
+        skipped = {symbol: 1.0 - used.blocks_used / used.blocks_total for symbol, used in usage.items()}
+    elif task.null == SIGN_NULL_NAME:
+        rng = np.random.default_rng([*stream, SIGN_SEED_TAG])
+        surrogate = joint_sign_surrogates(segment.bars, step, rng)
+    else:
+        raise ValueError(f"unknown null {task.null!r}, M1 runs {list(NULLS)}")
 
     episodes: dict[str, dict[str, pd.DataFrame]] = {}
     labelled: list[pd.DataFrame] = []
@@ -573,7 +598,6 @@ def surrogate_draw(inputs: Inputs, seed: int, task: DrawTask) -> DrawResult:
     if not task.with_d3:
         # shape_stats counts zero D3 episodes here. The draw did not compute them, so it holds no D3 row.
         shapes = shapes[shapes["definition"] != D3_COLUMN].reset_index(drop=True)
-    skipped = {symbol: 1.0 - used.blocks_used / used.blocks_total for symbol, used in usage.items()}
     return DrawResult(nets=nets, shapes=shapes, skipped=skipped, d3_seconds=d3_seconds)
 
 
@@ -585,11 +609,12 @@ def _worker_draw(task: DrawTask) -> DrawResult:
     return surrogate_draw(_WORKER_STATE["inputs"], _WORKER_STATE["seed"], task)
 
 
-def _run_draws(inputs: Inputs, settings: Settings, workers: int) -> dict[tuple[str, str], list[DrawResult]]:
-    """Every draw of every segment, in draw order."""
+def _run_draws(inputs: Inputs, settings: Settings, workers: int) -> dict[tuple[str, str, str], list[DrawResult]]:
+    """Every draw of every null and segment, in draw order, by (null, era, timeframe)."""
+    keys = [(null, era, timeframe) for null in settings.nulls for era, timeframe in inputs]
     tasks = [
-        DrawTask(era, timeframe, draw, include_d3(timeframe, draw, settings))
-        for era, timeframe in inputs
+        DrawTask(era, timeframe, draw, include_d3(timeframe, draw, settings), null)
+        for null, era, timeframe in keys
         for draw in range(settings.draws)
     ]
     if workers == 1:
@@ -604,7 +629,7 @@ def _run_draws(inputs: Inputs, settings: Settings, workers: int) -> dict[tuple[s
             initargs=(inputs, settings.seed),
         ) as pool:
             results = list(pool.map(_worker_draw, tasks))
-    return {key: results[i * settings.draws : (i + 1) * settings.draws] for i, key in enumerate(inputs)}
+    return {key: results[i * settings.draws : (i + 1) * settings.draws] for i, key in enumerate(keys)}
 
 
 # Tables.
@@ -621,6 +646,13 @@ def _tag(frame: pd.DataFrame, era: str, timeframe: str) -> pd.DataFrame:
     out = frame.drop(columns=["timeframe"], errors="ignore")
     for position, (name, value) in enumerate((("era", era), ("timeframe", timeframe))):
         out.insert(position, name, pd.Series([value] * len(out), index=out.index, dtype="str"))
+    return out
+
+
+def _tag_null(frame: pd.DataFrame, null: str) -> pd.DataFrame:
+    """The frame with a leading `null` column."""
+    out = frame.copy()
+    out.insert(0, "null", pd.Series([null] * len(out), index=out.index, dtype="str"))
     return out
 
 
@@ -708,36 +740,41 @@ def _describe(data: dict[str, CoinData], inputs: Inputs) -> dict[str, pd.DataFra
 def _against_chance(
     episodes: pd.DataFrame,
     inputs: Inputs,
-    outcomes: dict[tuple[str, str], list[DrawResult]],
+    outcomes: dict[tuple[str, str, str], list[DrawResult]],
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    """Table 4, its share of rows outside the band, and the share of blocks each coin skipped."""
+    """Table 4 and its share of rows outside the band under each null, and the share of blocks each coin skipped.
+
+    `outcomes` is keyed by (null, era, timeframe). The skipped blocks come from the block shuffle draws only.
+    """
     bands: list[pd.DataFrame] = []
     shares: list[dict[str, object]] = []
     usage: list[dict[str, object]] = []
     for (era, timeframe), segment in inputs.items():
         of_segment = episodes[(episodes["era"] == era) & (episodes["timeframe"] == timeframe)]
         real = shape_stats(of_segment, symbols_expected=list(segment.bars))
-        band = against_band(real, [outcome.shapes for outcome in outcomes[(era, timeframe)]])
-        bands.append(_tag(band, era, timeframe))
+        for null in NULLS:
+            band = against_band(real, [outcome.shapes for outcome in outcomes[(null, era, timeframe)]])
+            bands.append(_tag_null(_tag(band, era, timeframe), null))
 
-        compared = band["distance"].notna()
-        n_rows = int(compared.sum())
-        n_outside = int(band.loc[compared, "outside"].sum())
-        consistent, p = outside_share_consistent(n_outside, n_rows) if n_rows else (None, None)
-        shares.append(
-            {
-                "era": era,
-                "timeframe": timeframe,
-                "rows": n_rows,
-                "outside": n_outside,
-                "share": n_outside / n_rows if n_rows else None,
-                "p": p,
-                "consistent": consistent,
-            }
-        )
+            compared = band["distance"].notna()
+            n_rows = int(compared.sum())
+            n_outside = int(band.loc[compared, "outside"].sum())
+            consistent, p = outside_share_consistent(n_outside, n_rows) if n_rows else (None, None)
+            shares.append(
+                {
+                    "null": null,
+                    "era": era,
+                    "timeframe": timeframe,
+                    "rows": n_rows,
+                    "outside": n_outside,
+                    "share": n_outside / n_rows if n_rows else None,
+                    "p": p,
+                    "consistent": consistent,
+                }
+            )
 
         for symbol in segment.bars:
-            skipped = [outcome.skipped[symbol] for outcome in outcomes[(era, timeframe)]]
+            skipped = [outcome.skipped[symbol] for outcome in outcomes[(NULL_NAME, era, timeframe)]]
             mean = math.fsum(skipped) / len(skipped)
             usage.append(
                 {
@@ -839,12 +876,19 @@ def _markdown_table(frame: pd.DataFrame, columns: Sequence[str]) -> str:
 
 
 def _furthest_section(band: pd.DataFrame) -> str:
-    title = "## Table 4 rows furthest outside their band"
-    outside = band[band["distance"] > 0.0].sort_values("distance", ascending=False, kind="mergesort").head(3)
-    if outside.empty:
-        return f"{title}\n\nNo row of table4.csv lies outside its band."
+    parts = [
+        "## Table 4 rows furthest outside their band\n\n"
+        f"Each null on its own: the band of the {NULL_NAME} draws, then the band of the {SIGN_NULL_NAME} draws."
+    ]
     columns = ("era", "timeframe", "symbol", "definition", "feature", "real", "low", "high", "distance")
-    return f"{title}\n\n{_markdown_table(outside, columns)}"
+    for null in NULLS:
+        of_null = band[band["null"] == null]
+        outside = of_null[of_null["distance"] > 0.0].sort_values("distance", ascending=False, kind="mergesort").head(3)
+        if outside.empty:
+            parts.append(f"### Null {null}\n\nNo row of table4.csv lies outside its band under this null.")
+        else:
+            parts.append(f"### Null {null}\n\n{_markdown_table(outside, columns)}")
+    return "\n\n".join(parts)
 
 
 def _flagged_coins(usage: pd.DataFrame, timeframe: str) -> list[str]:
@@ -854,14 +898,15 @@ def _flagged_coins(usage: pd.DataFrame, timeframe: str) -> list[str]:
 
 def _share_section(shares: pd.DataFrame, usage: pd.DataFrame) -> str:
     beside = [
-        (", ".join(_flagged_coins(usage, timeframe)) or "none") if era == "perp" else "n/a"
-        for era, timeframe in zip(shares["era"], shares["timeframe"], strict=True)
+        (", ".join(_flagged_coins(usage, timeframe)) or "none") if era == "perp" and null == NULL_NAME else "n/a"
+        for null, era, timeframe in zip(shares["null"], shares["era"], shares["timeframe"], strict=True)
     ]
     shown = shares.assign(perpCoinsOver25PercentSkipped=beside)
     return (
         "## Share of Table 4 rows outside the band\n\n"
-        "From table4_share.csv. The p value is a two sided binomial test against a share of 10%, over the rows "
-        "that have a distance. `consistent` means p above 0.01.\n\n"
+        "From table4_share.csv, one row per null. The p value is a two sided binomial test against a share of "
+        "10%, over the rows that have a distance. `consistent` means p above 0.01. Only the block shuffle skips "
+        "blocks, so the sign surrogate rows read n/a in the last column.\n\n"
         + _markdown_table(shown, (*shares.columns, "perpCoinsOver25PercentSkipped"))
     )
 
@@ -879,7 +924,7 @@ def _lateness_section(summary: pd.DataFrame) -> str:
 
 
 def _usage_section(usage: pd.DataFrame) -> str:
-    title = "## Skipped surrogate blocks"
+    title = "## Skipped surrogate blocks (block shuffle only)"
     flagged = usage[usage["flagged"]]
     if flagged.empty:
         return f"{title}\n\nNo perp coin skips more than 25% of the blocks on average. All shares are in usage.csv."
@@ -918,6 +963,15 @@ def _spot_header(table: pd.DataFrame) -> str:
     )
 
 
+def _nulls_header(settings: Settings) -> str:
+    """For the top of the report: the two nulls and what each is used for."""
+    return (
+        f"Two nulls, {settings.draws} draws of each for every segment: {NULL_NAME} is the tested null of the "
+        f"charged lines (`p`), {SIGN_NULL_NAME} is the second null (`pSign`, `nullsDisagree`, not tested). "
+        "Table 4 shows the band of each."
+    )
+
+
 def _threshold_section(thresholds: pd.DataFrame) -> str:
     columns = ["era", "timeframe", "symbol"]
     rows = []
@@ -941,7 +995,15 @@ def _limits_section(settings: Settings) -> str:
             "known only later, and so is the share of a leg still ahead.",
             "- Spot-era trades were not tradable short at the time. They pay a perp cost on spot prices and no "
             "funding.",
-            "- A surrogate keeps the order of returns only inside a block and breaks it across blocks.",
+            f"- The {NULL_NAME} surrogate keeps the drift and the order of returns only inside a block and breaks "
+            "it across blocks, so it removes volatility clustering. It is the tested null of every charged line "
+            "(`p`).",
+            "- The sign surrogate keeps every bar's absolute return and gives each bar position one random sign "
+            "shared by all coins. It removes drift, so a rule that is long most of the time in a rising market "
+            "beats it by drift alone: read `pSign` of a rule line against `pSign` of the baseline line of the same "
+            "timeframe and era.",
+            "- `pSign` and `nullsDisagree` are extra figures and are not tested. `nullsDisagree` is set where "
+            f"exactly one of `p` and `pSign` is at or below {SIGNIFICANCE}.",
             f"- A p value over {len(RULES) * len(settings.timeframes)} rows and two eras is not corrected for the "
             "number of rows.",
             "- Nothing here is a claim.",
@@ -1001,7 +1063,15 @@ def run(context: Context, planned: list[Planned]) -> StudyOutput:
             if (era, timeframe) not in inputs:
                 continue
             pooled, extra = scored[(era, timeframe)][rule]
-            draws = np.array([outcome.nets[rule] for outcome in outcomes[(era, timeframe)]], dtype=np.float64)
+            draws = np.array(
+                [outcome.nets[rule] for outcome in outcomes[(NULL_NAME, era, timeframe)]], dtype=np.float64
+            )
+            sign_draws = np.array(
+                [outcome.nets[rule] for outcome in outcomes[(SIGN_NULL_NAME, era, timeframe)]], dtype=np.float64
+            )
+            p = r4_stats.p_value(pooled["net"], draws)
+            p_sign = r4_stats.p_value(pooled["net"], sign_draws)
+            disagree = (p <= SIGNIFICANCE) != (p_sign <= SIGNIFICANCE)
             segments.append(
                 Segment(
                     label=era,
@@ -1011,7 +1081,8 @@ def run(context: Context, planned: list[Planned]) -> StudyOutput:
                     observed=pooled["net"],
                     null_draws=draws,
                     null_name=NULL_NAME,
-                    extra=extra,
+                    # The runner takes numbers only, so the flag is 1.0 or 0.0 here and a bool in records.csv.
+                    extra={**extra, "pSign": p_sign, "nullsDisagree": float(disagree)},
                 )
             )
             keys = {"recordId": item.record_id, "timeframe": timeframe, "era": era}
@@ -1024,7 +1095,9 @@ def run(context: Context, planned: list[Planned]) -> StudyOutput:
                     "lag": rule.lag,
                     "coins": " ".join(inputs[(era, timeframe)].bars),
                     "observed": pooled["net"],
-                    "p": r4_stats.p_value(pooled["net"], draws),
+                    "p": p,
+                    "pSign": p_sign,
+                    "nullsDisagree": disagree,
                     "nullDraws": len(draws),
                     "gross": pooled["gross"],
                     "net": pooled["net"],
@@ -1034,7 +1107,10 @@ def run(context: Context, planned: list[Planned]) -> StudyOutput:
                 }
             )
             year_rows.extend({**keys, "year": y, "n": n, "gross": g, "net": v} for y, n, g, v in pooled["years"])
-            null_frames.append(pd.DataFrame({**keys, "draw": np.arange(len(draws)), "netPerBar": draws}))
+            for null, values in ((NULL_NAME, draws), (SIGN_NULL_NAME, sign_draws)):
+                null_frames.append(
+                    pd.DataFrame({**keys, "null": null, "draw": np.arange(len(values)), "netPerBar": values})
+                )
             if era == "spot":
                 notes.append(f"Spot segment: {SPOT_NOTE}.")
         flagged = _flagged_coins(usage, timeframe)
@@ -1086,14 +1162,18 @@ def run(context: Context, planned: list[Planned]) -> StudyOutput:
         config_section,
         _limits_section(settings),
     ]
-    return StudyOutput(results=results, sections=sections, artifacts=artifacts, header=[_spot_header(data_table)])
+    header = [_spot_header(data_table), _nulls_header(settings)]
+    return StudyOutput(results=results, sections=sections, artifacts=artifacts, header=header)
 
 
 # Timing tool (clarification 24).
 
 
 def _time_draws(inputs: Inputs, settings: Settings, workers: int) -> None:
-    """Time draw 0 of every segment and print what the full number of draws would take. No figure is printed."""
+    """Time draw 0 of each null for every segment and print what the full number of draws would take.
+
+    No figure is printed. A segment's line holds both nulls, and the total is the sum over both.
+    """
     total = 0.0
     for era in ERAS:
         for timeframe in settings.timeframes:
@@ -1101,21 +1181,25 @@ def _time_draws(inputs: Inputs, settings: Settings, workers: int) -> None:
                 print(f"{era} {timeframe}: no coin has {MIN_SEGMENT_BARS} bars, no draws")
                 continue
             segment = inputs[(era, timeframe)]
-            started = time.perf_counter()
-            outcome = surrogate_draw(inputs, settings.seed, DrawTask(era, timeframe, 0, True))
-            seconds = time.perf_counter() - started
             with_d3 = sum(include_d3(timeframe, draw, settings) for draw in range(settings.draws))
-            work = with_d3 * seconds + (settings.draws - with_d3) * (seconds - outcome.d3_seconds)
-            projected = work / min(workers, settings.draws)
+            projected = 0.0
+            timed: list[str] = []
+            for null in settings.nulls:
+                started = time.perf_counter()
+                outcome = surrogate_draw(inputs, settings.seed, DrawTask(era, timeframe, 0, True, null))
+                seconds = time.perf_counter() - started
+                work = with_d3 * seconds + (settings.draws - with_d3) * (seconds - outcome.d3_seconds)
+                projected += work / min(workers, settings.draws)
+                timed.append(f"{null} one draw {seconds:.2f} s (D3 {outcome.d3_seconds:.2f} s)")
             total += projected
             print(
                 f"{era} {timeframe}: {len(segment.bars)} coins, {sum(map(len, segment.bars.values()))} bars, "
-                f"one draw {seconds:.2f} s (D3 {outcome.d3_seconds:.2f} s), projected {projected:.0f} s for "
-                f"{settings.draws} draws with D3 in {with_d3}",
+                f"{', '.join(timed)}, projected {projected:.0f} s for {settings.draws} draws of each null "
+                f"with D3 in {with_d3}",
                 flush=True,
             )
     print(
-        f"total: {total / 3600:.2f} hours of surrogate draws at {WORKERS_ENV}={workers}, "
+        f"total: {total / 3600:.2f} hours of surrogate draws of both nulls at {WORKERS_ENV}={workers}, "
         "assuming that the workers do not slow each other"
     )
 
