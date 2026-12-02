@@ -638,12 +638,13 @@ def test_13_export_readers_refuse_rows_past_the_history_end(tmp_path: Path, hist
     _write_jsonl_gz(
         ds_dir / "funding/BTCUSDT/settlements.jsonl.gz",
         [
-            {"t": HISTORY_END_MS - 1, "rate": 0.0001, "intervalHours": 8},
+            {"t": HISTORY_END_MS - 3_600_000 + 5, "rate": 0.0001, "intervalHours": 8},
             {"t": HISTORY_END_MS, "rate": 0.0002, "intervalHours": 8},
         ],
     )
+    # A funding row is cut on its time rounded to the hour: a row at HISTORY_END_MS - 1 would round to the end.
     funding = load_export_funding(ds_dir, "BTCUSDT", include_lockbox=True)
-    assert funding.frame["time"].tolist() == [HISTORY_END_MS - 1]
+    assert funding.frame["time"].tolist() == [HISTORY_END_MS - 3_600_000 + 5]
     assert funding.after_end_rows == 1
 
     _write_jsonl_gz(
@@ -684,9 +685,11 @@ def test_14_archive_readers_refuse_rows_past_the_history_end(tmp_path: Path, his
     assert merged.attrs["after_end_rows"] == 6
 
     funding_csv = tmp_path / "funding.csv"
-    funding_csv.write_text(f"{HISTORY_END_MS - 1},8,0.0001\n{HISTORY_END_MS + 5},8,0.0002\n", encoding="utf-8")
+    funding_csv.write_text(
+        f"{HISTORY_END_MS - 3_600_000 + 5},8,0.0001\n{HISTORY_END_MS + 5},8,0.0002\n", encoding="utf-8"
+    )
     funding = read_funding_file(funding_csv)
-    assert funding["time"].tolist() == [HISTORY_END_MS - 1]
+    assert funding["time"].tolist() == [HISTORY_END_MS - 3_600_000 + 5]
     assert funding.attrs["after_end_rows"] == 1
 
     metrics_csv = tmp_path / "metrics.csv"

@@ -12,6 +12,10 @@ and counted apart from the rows at or after `HISTORY_END_MS`, which a pull must 
 - sealed rows (`sealed_rows()`, and the `sealed_rows` of every frame) are expected, and only their number is kept,
 - refused rows (`refused_rows`, `after_end_rows`) lie at or after `HISTORY_END_MS` and are a defect of a pull.
 
+A funding row is cut on its settlement time rounded to the nearest hour, half hours up, as `measures.trade_funding`
+rounds it: a row stamped just before the end of exploration acts as the settlement of that instant, so it is a sealed
+row and no value of it is parsed. Kline and metrics rows are cut on their own times.
+
 A pull file whose period lies wholly in the sealed span is not opened at all (`sandbox.pulls`) and is counted as
 a sealed file (`sealed_files`). No argument turns any of this off.
 """
@@ -52,6 +56,8 @@ INTERVAL_MS = {
 }
 # Every interval an export can hold. `resample` does not offer 3m or 3d.
 _SPAN_MS = {**INTERVAL_MS, "3m": 180_000, "3d": 3 * DAY_MS}
+_FUNDING_HOUR_MS = 3_600_000
+_FUNDING_HALF_HOUR_MS = _FUNDING_HOUR_MS // 2
 # Rows refused for the history end, by file. Kept here so a study cannot forget to report them.
 _REFUSED: dict[str, int] = {}
 # Rows cut at the end of exploration, by file, and files not opened because their period is sealed.
@@ -154,16 +160,29 @@ def note_sealed_file(path: str | Path) -> None:
     _SEALED_FILES[str(Path(path).resolve())] = 1
 
 
-def _before_end(raw: pd.DataFrame, path: Path, span_ms: int = 1) -> tuple[pd.DataFrame, int, int]:
+def funding_settlement_hour(t_ms: int) -> int:
+    """A funding time rounded to the nearest hour, half hours up: the arithmetic of `measures.trade_funding`."""
+    return ((t_ms + _FUNDING_HALF_HOUR_MS) // _FUNDING_HOUR_MS) * _FUNDING_HOUR_MS
+
+
+def _before_end(
+    raw: pd.DataFrame, path: Path, span_ms: int = 1, *, round_to_hour: bool = False
+) -> tuple[pd.DataFrame, int, int]:
     """Keep export rows that end at or before the end of exploration.
 
     Returns the kept rows, the number of rows at or after the history end (refused) and the number between the end
     of exploration and the history end (sealed). Only the two counts of the cut rows are kept, never their content.
+    With `round_to_hour` (funding) a row is kept only when its time rounded to the hour lies before the end of
+    exploration, and the refused count still rests on the raw time.
     """
     if raw.empty or "t" not in raw.columns:
         return raw, 0, 0
-    ends = as_ms(raw["t"], "t") + span_ms
-    keep = ends <= EXPLORE_END_MS
+    times = as_ms(raw["t"], "t")
+    ends = times + span_ms
+    if round_to_hour:
+        keep = ((times + _FUNDING_HALF_HOUR_MS) // _FUNDING_HOUR_MS) * _FUNDING_HOUR_MS < EXPLORE_END_MS
+    else:
+        keep = ends <= EXPLORE_END_MS
     refused = int((ends > HISTORY_END_MS).sum())
     sealed = int((~keep).sum()) - refused
     _note_refused(path, refused)
@@ -291,7 +310,7 @@ def load_export_funding(directory: str | Path, symbol: str, *, include_lockbox: 
         raise FileNotFoundError(str(file_path))
 
     raw = r4_data.load_funding(directory, symbol, allow_lockbox=include_lockbox, cache_dir=None).rows
-    raw, after_end_rows, sealed_rows_cut = _before_end(raw, file_path)
+    raw, after_end_rows, sealed_rows_cut = _before_end(raw, file_path, round_to_hour=True)
     if raw.empty:
         return Loaded(
             frame=_empty_funding_frame(),
@@ -578,7 +597,7 @@ def read_funding_file(path: str | Path) -> pd.DataFrame:
         if t_ms >= HISTORY_END_MS:
             after_end_rows += 1
             continue
-        if t_ms >= EXPLORE_END_MS:
+        if funding_settlement_hour(t_ms) >= EXPLORE_END_MS:
             sealed_rows_cut += 1
             continue
         ih = _parse_float(fields[1])

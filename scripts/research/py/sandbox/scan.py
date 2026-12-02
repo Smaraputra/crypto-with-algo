@@ -86,6 +86,12 @@ class ScanError(Exception):
 
 # The study registry.
 
+# The charged cells (trials and controls) planned in module briefs that are written and whose study is not yet in
+# `STUDIES`, by study name. Clause C1 counts them in N. X1 is 3,360 trials and 10 controls (study brief
+# `briefs/X1-cross-section.md`, section "Trials"). When a brief's study registers, its entry moves from here to
+# `STUDIES` (a key in both raises at import).
+PLANNED_BRIEFS: dict[str, int] = {"x1_cross_section": 3_370}
+
 
 @dataclass(frozen=True)
 class CellSpec:
@@ -378,8 +384,7 @@ def _funding_matches(trades: pd.DataFrame, funding: pd.DataFrame, record_id: str
     if not _agree(per_trade[covered], paid[covered]).all():
         bad = int(np.flatnonzero(covered & ~_agree(per_trade, np.where(covered, paid, 0.0)))[0])
         raise ScanError(
-            f"funding: the settlements assigned to trade {bad} of {where} sum to {per_trade[bad]!r}, "
-            f"`fundingPaid` of trades.parquet is {paid[bad]!r}"
+            f"funding: the settlements assigned to trade {bad} of {where} do not sum to `fundingPaid` of trades.parquet"
         )
     if charges.time.size and int(charges.time.max()) // DAY_MS * DAY_MS >= EXPLORE_END_MS:
         raise ScanError(f"funding: a settlement of {where} lies on or after the end of exploration")
@@ -428,8 +433,7 @@ def _check_daily(
         if not agree.all():
             at = int(np.flatnonzero(~agree)[0])
             raise ScanError(
-                f"reconstruction: {where} day {_day_iso(int(days[at]))} {name} rebuilt {mine[at]!r}, "
-                f"daily.parquet has {theirs[at]!r}"
+                f"reconstruction: {where} day {_day_iso(int(days[at]))} {name} rebuilt differs from daily.parquet"
             )
 
 
@@ -546,7 +550,8 @@ def _coin_days(
     try:
         logged = bar_returns(rows, bars, cost)
     except ValueError as exc:
-        raise ScanError(f"reconstruction: the trades of {where} do not fit the bars: {exc}") from exc
+        # The message of the study's own check can hold a cost: only the kind of error is shown.
+        raise ScanError(f"reconstruction: the trades of {where} do not fit the bars ({type(exc).__name__})") from exc
 
     n = len(bars)
     open_time = bars["openTime"].to_numpy(dtype=np.int64)
@@ -577,7 +582,7 @@ def _coin_days(
             bar = int(np.flatnonzero(~agree)[0])
             raise ScanError(
                 f"reconstruction: {where} bar {bar} ({_day_iso(int(open_time[bar]) // DAY_MS * DAY_MS)}) {name} "
-                f"rebuilt {mine[bar]!r}, atlas.bar_returns gives {theirs[bar]!r}"
+                "rebuilt differs from atlas.bar_returns"
             )
     day = open_time // DAY_MS * DAY_MS
     days, (gross_sum, cost_sum, bar_count) = _sum_by_day(day, log_gross, side_cost, np.ones(n, dtype=np.float64))
@@ -603,9 +608,11 @@ def _coin_days(
     net[at_paid] -= paid
     net_free[at_paid] -= paid
 
-    # A bar closes at the next open, the last bar one step after its own. It is held when a trade holds it.
+    # A bar is (open, open + step]: it closes at the next open, or one step after its own open when bars are missing
+    # (Amendment 1, A1.1), so a missing bar never stretches the bar before it over a gap. It is held when a trade
+    # holds it.
     bar_close = np.empty(n, dtype=np.int64)
-    bar_close[:-1] = open_time[1:]
+    bar_close[:-1] = np.minimum(open_time[1:], open_time[:-1] + step_ms)
     bar_close[-1] = open_time[-1] + step_ms
     held = _holding(n, entry, leave, marked, None) > 0
     gaps = funding_gaps(funding, span[0], span[1])
@@ -896,6 +903,7 @@ class RunPick:
 
     run_id: str
     rows: tuple[dict[str, Any], ...]
+    planned_configurations: int = 0
 
     @property
     def commit(self) -> str:
@@ -912,14 +920,25 @@ def complete_runs(out_root: Path, logged_name: str) -> list[RunPick]:
     A run is complete when every row is ok, all rows share one commit, and every planned record of kind trial or
     control (as its intent line wrote them) has a row.
     """
-    rows, _ = runlog.read_jsonl(out_root / runlog.RUNS_FILE)
-    intents, _ = runlog.read_jsonl(out_root / runlog.INTENTS_FILE)
+    rows = _read_log(out_root, runlog.RUNS_FILE)
+    intents = _read_log(out_root, runlog.INTENTS_FILE)
     planned = {
         str(line.get("runId")): {
             str(item.get("recordId"))
             for item in line.get("planned", [])
             if isinstance(item, dict) and item.get("kind") in runlog.CHARGED_KINDS
         }
+        for line in intents
+        if line.get("study") == logged_name
+    }
+    configurations = {
+        str(line.get("runId")): sum(
+            item["configurations"]
+            for item in line.get("planned", [])
+            if isinstance(item, dict)
+            and item.get("kind") in runlog.CHARGED_KINDS
+            and isinstance(item.get("configurations"), int)
+        )
         for line in intents
         if line.get("study") == logged_name
     }
@@ -933,20 +952,53 @@ def complete_runs(out_root: Path, logged_name: str) -> list[RunPick]:
         ok = all(row.get("status") == "ok" for row in run_rows)
         one_commit = len({row.get("commit") for row in run_rows}) == 1
         if ok and one_commit and run_id in planned and planned[run_id] <= charged:
-            picked.append(RunPick(run_id, tuple(run_rows)))
+            picked.append(RunPick(run_id, tuple(run_rows), configurations[run_id]))
     return picked
+
+
+def _read_log(out_root: Path, name: str) -> list[dict[str, Any]]:
+    """The rows of one run log file. A file with an unreadable line is refused: its lines would drop out of N."""
+    rows, bad_lines = runlog.read_jsonl(out_root / name)
+    if bad_lines:
+        raise ScanError(
+            f"{out_root / name} holds {bad_lines} unreadable line(s): the scan does not run on a damaged log"
+        )
+    return rows
 
 
 def charged_in_logs(out_root: Path) -> int:
     """The run-log count of charged configurations, trials and controls, over every month that appears in the logs."""
+    _read_log(out_root, runlog.RUNS_FILE)
+    _read_log(out_root, runlog.INTENTS_FILE)
     runs, planned, _ = runlog._load_logs(out_root)
     months = sorted({entry.time[:7] for entry in (*runs, *planned)})
     return sum(runlog.ledger_count(out_root, month).configurations for month in months)
 
 
+def check_briefs_not_registered(briefs: Mapping[str, int], studies: Mapping[str, StudySpec]) -> None:
+    """A brief whose study is in the registry is counted there: a key in both would be counted twice."""
+    both = sorted(set(briefs) & set(studies))
+    if both:
+        raise ScanError(f"{both} are in both PLANNED_BRIEFS and STUDIES: move the count out of PLANNED_BRIEFS")
+
+
+check_briefs_not_registered(PLANNED_BRIEFS, STUDIES)
+
+
+def planned_parts() -> tuple[dict[str, int], dict[str, int]]:
+    """The two parts of the planned count, by name: the registered studies, and the module briefs written."""
+    check_briefs_not_registered(PLANNED_BRIEFS, STUDIES)
+    return (
+        {name: spec.planned_cells for name, spec in STUDIES.items()},
+        {name: count for name, count in PLANNED_BRIEFS.items() if name not in STUDIES},
+    )
+
+
 def trials_of(out_root: Path) -> tuple[int, int, int]:
-    """N for item 2 with its two parts: the planned charged cells of every registered study, the logged count."""
-    planned = sum(spec.planned_cells for spec in STUDIES.values())
+    """N for item 2 (clause C1, item 2): the larger of the charged cells planned in the module briefs written (the
+    registered studies and `PLANNED_BRIEFS`) and the logged count, with those two numbers."""
+    studies, briefs = planned_parts()
+    planned = sum(studies.values()) + sum(briefs.values())
     logged = charged_in_logs(out_root)
     return max(planned, logged), planned, logged
 
@@ -1247,6 +1299,10 @@ def _fmt(value: Any) -> str:
     return str(value)
 
 
+def _named_counts(counts: Mapping[str, int]) -> str:
+    return ", ".join(f"{name} {count}" for name, count in counts.items()) or "none"
+
+
 def _table(headers: Sequence[str], rows: Sequence[Sequence[Any]]) -> list[str]:
     lines = [f"| {' | '.join(headers)} |", f"| {' | '.join('---' for _ in headers)} |"]
     lines.extend(f"| {' | '.join(_fmt(cell) for cell in row)} |" for row in rows)
@@ -1302,7 +1358,15 @@ def render_markdown(
                     ["replacement run", (record["replacement"] or {}).get("runId")],
                     ["defect note", (record["replacement"] or {}).get("defectNote")],
                     ["N (deciding)", record["trials"]["deciding"]],
-                    ["N, planned in the registry", record["trials"]["planned"]],
+                    ["N, planned (registry and briefs)", record["trials"]["planned"]],
+                    [
+                        "N, planned in the registry, by study",
+                        _named_counts(record["trials"]["plannedInRegistry"]),
+                    ],
+                    [
+                        "N, planned in module briefs not yet registered, by brief",
+                        _named_counts(record["trials"]["plannedInBriefsNotRegistered"]),
+                    ],
                     ["N, charged in the run logs", record["trials"]["logged"]],
                     ["program count given", record["programCount"]],
                     ["seed", record["seed"]],
@@ -1476,8 +1540,15 @@ def run_scan(
         raise ScanError(f"no run of {study} in {root / runlog.RUNS_FILE} scored every charged cell at one commit")
     first = picks[0]
     later = _read_replacement(picks, first, replacement, defect_note)
+    for pick in (first, later) if later is not None else (first,):
+        if pick.planned_configurations != spec.planned_cells:
+            raise ScanError(
+                f"run {pick.run_id} planned {pick.planned_configurations} charged configurations, "
+                f"the registry says {spec.planned_cells} for {study}"
+            )
 
     trials, planned, logged = trials_of(root)
+    registry_cells, brief_cells = planned_parts()
     listed = _listed_before(root, study)
     closed = _closed_patterns(folder)
     options = {"trials": trials, "program_count": program_count, "listed_before": listed, "closed": closed}
@@ -1538,7 +1609,13 @@ def run_scan(
         "datasetFingerprints": read.datasets,
         "fundingFrame": FUNDING_FRAME_NOTE,
         "fundingRowChecks": read.funding_checks,
-        "trials": {"deciding": trials, "planned": planned, "logged": logged},
+        "trials": {
+            "deciding": trials,
+            "planned": planned,
+            "plannedInRegistry": registry_cells,
+            "plannedInBriefsNotRegistered": brief_cells,
+            "logged": logged,
+        },
         "programCount": program_count,
         "programCountNote": f"the figure at the program count plus N {DOES_NOT_DECIDE}",
         "seed": SEED,
@@ -1583,6 +1660,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
     except ScanError as exc:
         print(f"scan refused: {exc}".splitlines()[0], file=sys.stderr)
+        return 2
+    except Exception as exc:
+        # The message of any other error can hold a figure of the run: only the kind of error is shown, with no
+        # traceback.
+        print(f"scan failed: {type(exc).__name__}", file=sys.stderr)
         return 2
     for path in paths:
         print(path)

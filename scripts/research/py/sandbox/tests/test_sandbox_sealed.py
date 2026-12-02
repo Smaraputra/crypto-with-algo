@@ -14,6 +14,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+import pandas as pd
 import pytest
 
 import sandbox
@@ -28,6 +30,7 @@ from sandbox.bars import (
     read_kline_file,
     read_metrics_file,
 )
+from sandbox.measures import trade_funding
 from sandbox.pulls import daily_panel, load_bars, load_funding, load_metrics, open_pull
 from sandbox.runner import Context, Planned, Result, StudyOutput, run_study, validate_plan
 
@@ -118,13 +121,13 @@ def test_b_export_bars_keep_only_bars_that_close_at_or_before_the_end(tmp_path: 
 
 def test_b_export_funding_and_metrics_keep_only_rows_before_the_end(tmp_path: Path) -> None:
     export = _export(tmp_path)
-    funding_times = [EXPLORE_END_MS - 1, EXPLORE_END_MS, HISTORY_END_MS - 1, HISTORY_END_MS]
+    funding_times = [EXPLORE_END_MS - HOUR_MS + 5, EXPLORE_END_MS, HISTORY_END_MS - 1, HISTORY_END_MS]
     _write_jsonl_gz(
         export / "funding/BTCUSDT/settlements.jsonl.gz",
         [{"t": t, "rate": 0.0001, "intervalHours": 8} for t in funding_times],
     )
     funding = load_export_funding(export, "BTCUSDT", include_lockbox=True)
-    assert funding.frame["time"].tolist() == [EXPLORE_END_MS - 1]
+    assert funding.frame["time"].tolist() == [EXPLORE_END_MS - HOUR_MS + 5]
     assert funding.sealed_rows == 2
     assert funding.after_end_rows == 1
 
@@ -142,6 +145,98 @@ def test_b_export_funding_and_metrics_keep_only_rows_before_the_end(tmp_path: Pa
     assert _count_for(bars.refused_rows(), export / "funding/BTCUSDT/settlements.jsonl.gz") == 1
     assert _count_for(bars.sealed_rows(), export / "metrics/BTCUSDT/5m.jsonl.gz") == 2
     assert _count_for(bars.refused_rows(), export / "metrics/BTCUSDT/5m.jsonl.gz") == 1
+
+
+def _settles_before_the_end(t_ms: int) -> bool:
+    """Whether `measures.trade_funding` puts a settlement stamped `t_ms` at or before one hour before the end.
+
+    Two rows, an anchor eight hours before the end and the row under test, and one trade that exits one hour before
+    the end: the trade pays the row exactly when the row's time rounded to the hour is at or before that exit.
+    """
+    anchor = EXPLORE_END_MS - 8 * HOUR_MS
+    funding = pd.DataFrame(
+        {
+            "time": np.array([anchor, t_ms], dtype=np.int64),
+            "rate": np.array([0.0002, 0.0001], dtype=np.float64),
+            "intervalHours": np.array([8.0, 8.0]),
+        }
+    )
+    trades = pd.DataFrame({"sign": [1], "entryTime": [anchor], "exitTime": [EXPLORE_END_MS - HOUR_MS]})
+    paid = trade_funding(trades, funding)
+    assert paid["covered"].tolist() == [True]
+    return float(paid["fundingPaid"].iloc[0]) != 0.0
+
+
+FUNDING_CUT_CASES = [
+    EXPLORE_END_MS - 100,
+    EXPLORE_END_MS + 3,
+    EXPLORE_END_MS - HOUR_MS + 5,
+    EXPLORE_END_MS - HOUR_MS // 2,  # exactly 30 minutes before the end: rounds up to the end
+    EXPLORE_END_MS - HOUR_MS // 2 - 1,  # one millisecond earlier: rounds down to one hour before the end
+    EXPLORE_END_MS - HOUR_MS // 2 + 1,
+    EXPLORE_END_MS - HOUR_MS,
+]
+
+
+@pytest.mark.parametrize("t_ms", FUNDING_CUT_CASES)
+def test_b_an_export_funding_row_is_cut_on_the_rounded_hour_as_trade_funding_rounds_it(
+    tmp_path: Path, t_ms: int
+) -> None:
+    export = _export(tmp_path)
+    _write_jsonl_gz(export / "funding/BTCUSDT/settlements.jsonl.gz", [{"t": t_ms, "rate": 0.0001, "intervalHours": 8}])
+
+    funding = load_export_funding(export, "BTCUSDT", include_lockbox=True)
+
+    kept = _settles_before_the_end(t_ms)
+    assert funding.frame["time"].tolist() == ([t_ms] if kept else [])
+    assert funding.sealed_rows == (0 if kept else 1)
+    assert funding.after_end_rows == 0
+
+
+@pytest.mark.parametrize("t_ms", FUNDING_CUT_CASES)
+def test_b_an_archive_funding_row_is_cut_on_the_rounded_hour_as_trade_funding_rounds_it(
+    tmp_path: Path, t_ms: int
+) -> None:
+    csv = tmp_path / "funding.csv"
+    csv.write_text(f"{t_ms},8,0.0001\n", encoding="utf-8")
+
+    funding = read_funding_file(csv)
+
+    kept = _settles_before_the_end(t_ms)
+    assert funding["time"].tolist() == ([t_ms] if kept else [])
+    assert funding.attrs["sealed_rows"] == (0 if kept else 1)
+    assert _count_for(bars.sealed_rows(), csv) == (0 if kept else 1)
+
+
+def test_b_funding_rows_just_before_and_after_the_end_are_sealed_and_their_values_are_never_parsed(
+    tmp_path: Path,
+) -> None:
+    just_before, just_after, kept = EXPLORE_END_MS - 100, EXPLORE_END_MS + 3, EXPLORE_END_MS - HOUR_MS + 5
+    export = _export(tmp_path)
+    _write_jsonl_gz(
+        export / "funding/BTCUSDT/settlements.jsonl.gz",
+        [
+            {"t": just_before, "rate": "not a number", "intervalHours": "not a number"},
+            {"t": just_after, "rate": "not a number", "intervalHours": "not a number"},
+            {"t": kept, "rate": 0.0001, "intervalHours": 8},
+        ],
+    )
+    csv = tmp_path / "funding.csv"
+    csv.write_text(f"{just_before},x,y\n{just_after},x,y\n{kept},8,0.0001\n", encoding="utf-8")
+
+    from_export = load_export_funding(export, "BTCUSDT", include_lockbox=True)
+    from_archive = read_funding_file(csv)
+
+    assert from_export.frame["time"].tolist() == [kept] and from_export.sealed_rows == 2
+    assert from_archive["time"].tolist() == [kept] and from_archive.attrs["sealed_rows"] == 2
+    assert _count_for(bars.sealed_rows(), export / "funding/BTCUSDT/settlements.jsonl.gz") == 2
+    assert _count_for(bars.sealed_rows(), csv) == 2
+    assert _count_for(bars.refused_rows(), csv) == 0
+
+
+def test_b_the_rounding_the_funding_readers_use_is_the_one_of_trade_funding() -> None:
+    for t_ms in FUNDING_CUT_CASES:
+        assert (bars.funding_settlement_hour(t_ms) < EXPLORE_END_MS) == _settles_before_the_end(t_ms)
 
 
 def _kline_line(open_ms: int, close_ms: int) -> str:
@@ -176,12 +271,14 @@ def test_b_archive_kline_file_cuts_a_bar_that_closes_after_the_end(tmp_path: Pat
 def test_b_archive_funding_and_metrics_files_cut_rows_from_the_end(tmp_path: Path) -> None:
     funding_csv = tmp_path / "funding.csv"
     funding_csv.write_text(
-        "\n".join(f"{t},8,0.0001" for t in (EXPLORE_END_MS - 1, EXPLORE_END_MS, HISTORY_END_MS - 1, HISTORY_END_MS))
+        "\n".join(
+            f"{t},8,0.0001" for t in (EXPLORE_END_MS - HOUR_MS + 5, EXPLORE_END_MS, HISTORY_END_MS - 1, HISTORY_END_MS)
+        )
         + "\n",
         encoding="utf-8",
     )
     funding = read_funding_file(funding_csv)
-    assert funding["time"].tolist() == [EXPLORE_END_MS - 1]
+    assert funding["time"].tolist() == [EXPLORE_END_MS - HOUR_MS + 5]
     assert funding.attrs["sealed_rows"] == 2
     assert funding.attrs["after_end_rows"] == 1
 
@@ -270,13 +367,13 @@ def test_b_load_bars_and_daily_panel_cut_each_file_and_keep_the_counts_apart(tmp
 def test_b_load_funding_and_load_metrics_cut_each_file_and_keep_the_counts_apart(tmp_path: Path) -> None:
     funding_key = "data/futures/um/monthly/fundingRate/BTCUSDT/BTCUSDT-fundingRate-2024-12.zip"
     funding_text = "calc_time,funding_interval_hours,last_funding_rate\n" + "".join(
-        f"{t},8,0.0001\n" for t in (EXPLORE_END_MS - 1, EXPLORE_END_MS, HISTORY_END_MS - 1, HISTORY_END_MS)
+        f"{t},8,0.0001\n" for t in (EXPLORE_END_MS - HOUR_MS + 5, EXPLORE_END_MS, HISTORY_END_MS - 1, HISTORY_END_MS)
     )
     funding_pull = open_pull(
         _write_pull(tmp_path / "um-funding", "um-funding", [("BTCUSDT", "2024-12", funding_key, funding_text)])
     )
     funding = load_funding(funding_pull, "BTCUSDT")
-    assert funding["time"].tolist() == [EXPLORE_END_MS - 1]
+    assert funding["time"].tolist() == [EXPLORE_END_MS - HOUR_MS + 5]
     assert funding.attrs["sealed_rows"] == 2
     assert funding.attrs["after_end_rows"] == 1
 
@@ -395,7 +492,7 @@ def _inputs(tmp_path: Path) -> tuple[Path, dict[str, Any]]:
     key = "data/futures/um/monthly/fundingRate/BTCUSDT/BTCUSDT-fundingRate-2024-12.zip"
     sealed_key = "data/futures/um/monthly/fundingRate/BTCUSDT/BTCUSDT-fundingRate-2025-01.zip"
     text = "calc_time,funding_interval_hours,last_funding_rate\n" + "".join(
-        f"{t},8,0.0001\n" for t in (EXPLORE_END_MS - 1, EXPLORE_END_MS, HISTORY_END_MS - 1)
+        f"{t},8,0.0001\n" for t in (EXPLORE_END_MS - HOUR_MS + 5, EXPLORE_END_MS, HISTORY_END_MS - 1)
     )
     _write_pull(
         pulled,
@@ -438,7 +535,7 @@ def test_d_the_runner_writes_the_end_into_the_rows_and_reports_the_sealed_counts
 
     def run_fn(context: Context, _planned: list[Planned]) -> StudyOutput:
         frame = load_funding(open_pull(context.paths["pulls"]), "BTCUSDT")
-        assert frame["time"].tolist() == [EXPLORE_END_MS - 1]
+        assert frame["time"].tolist() == [EXPLORE_END_MS - HOUR_MS + 5]
         return StudyOutput(results=[Result(record_id="trial-1")])
 
     class Study:
