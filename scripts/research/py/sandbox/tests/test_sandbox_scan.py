@@ -11,8 +11,9 @@ import dataclasses
 import hashlib
 import json
 import math
+import re
 import shutil
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -32,6 +33,7 @@ from sandbox.studies import m1_atlas
 
 SCAN_NOW = datetime(2026, 12, 3, 12, 0, 0, tzinfo=UTC)
 FAST_RESAMPLES = 60
+FIXTURE_CELLS = 26  # 4h and 1d: 12 trials and one control on each of the two timeframes
 STUDY = "m1_atlas"
 LOGGED = "sandbox.studies.m1_atlas"
 DEBUG: list[Any] = []
@@ -77,7 +79,14 @@ def fixture_run(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, runner.
 
 
 @pytest.fixture
-def root(fixture_run: tuple[Path, runner.RunRecord], tmp_path: Path) -> Path:
+def fixture_registry(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The registry says 52 charged cells for a full M1 run. The fixture run has two timeframes: 26 of them."""
+    spec = dataclasses.replace(scan.STUDIES[STUDY], planned_cells=FIXTURE_CELLS)
+    monkeypatch.setattr(scan, "STUDIES", {STUDY: spec})
+
+
+@pytest.fixture
+def root(fixture_run: tuple[Path, runner.RunRecord], tmp_path: Path, fixture_registry: None) -> Path:
     """A fresh copy of the fixture run's output root, which a scan may write into."""
     target = tmp_path / "out"
     shutil.copytree(fixture_run[0], target)
@@ -172,14 +181,104 @@ def test_a_an_altered_daily_value_fails_naming_record_coin_and_day(reloaded: Rel
     daily = reloaded.daily[reloaded.daily["recordId"] == record_id].copy()
     row = daily.index[3]
     symbol, day = daily.loc[row, "symbol"], int(daily.loc[row, "day"])
-    daily.loc[row, "net"] += 1e-6
+    stored = float(daily.loc[row, "net"])
+    altered = stored + 1e-6
+    daily.loc[row, "net"] = altered
 
     with pytest.raises(scan.ScanError) as caught:
         _rebuild(reloaded, record_id, daily=daily)
 
     message = str(caught.value)
     assert record_id in message and symbol in message and scan._day_iso(day) in message
-    assert "daily.parquet" in message
+    assert "daily.parquet" in message and "net" in message
+    # Neither the rebuilt value (the stored one before the change) nor the altered one is in the message.
+    for value in (stored, altered):
+        assert repr(value) not in message and str(value) not in message
+    _assert_no_figure(message)
+
+
+def _assert_no_figure(message: str) -> None:
+    """A message may hold names, counts and dates, never a decimal number or a numpy scalar."""
+    dateless = re.sub(r"\d{4}-\d{2}-\d{2}", "", message)
+    assert re.search(r"\d\.\d|\de[-+]?\d|np\.float|nan|inf\b", dateless) is None, message
+
+
+@pytest.mark.parametrize("name", ["bars", "gross", "cost", "net"])
+def test_a_a_daily_mismatch_of_each_figure_names_the_figure_and_prints_no_value(reloaded: Reloaded, name: str) -> None:
+    record_id = _busy(reloaded)
+    daily = reloaded.daily[reloaded.daily["recordId"] == record_id].copy()
+    daily[name] = daily[name].astype("float64")
+    row = daily.index[3]
+    symbol, day = daily.loc[row, "symbol"], int(daily.loc[row, "day"])
+    stored = float(daily.loc[row, name])
+    daily.loc[row, name] = stored + 0.123456
+
+    with pytest.raises(scan.ScanError) as caught:
+        _rebuild(reloaded, record_id, daily=daily)
+
+    message = str(caught.value)
+    assert f"{symbol} day {scan._day_iso(day)} {name} " in message
+    assert "0.123456" not in message and repr(stored) not in message and repr(stored + 0.123456) not in message
+    _assert_no_figure(message)
+
+
+@pytest.mark.parametrize("name", ["gross", "cost"])
+def test_a_a_bar_level_mismatch_names_the_bar_and_the_figure_and_prints_no_value(
+    reloaded: Reloaded, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    record_id = _busy(reloaded)
+    seen: list[float] = []
+
+    def shifted(rows: pd.DataFrame, bars: pd.DataFrame, cost: float) -> pd.DataFrame:
+        out = bar_returns(rows, bars, cost)
+        seen.extend(out[name].tolist())
+        return out.assign(**{name: out[name] + 0.123456})
+
+    monkeypatch.setattr(scan, "bar_returns", shifted)
+
+    with pytest.raises(scan.ScanError) as caught:
+        _rebuild(reloaded, record_id)
+
+    message = str(caught.value)
+    assert record_id in message and " bar 0 " in message and f"{name} rebuilt differs from atlas.bar_returns" in message
+    assert "0.123456" not in message and all(repr(value) not in message for value in set(seen) if value != 0.0)
+    _assert_no_figure(message)
+
+
+def test_a_a_funding_sum_mismatch_names_the_trade_and_prints_no_value(monkeypatch: pytest.MonkeyPatch) -> None:
+    funding = _funding_frame([DAY0 + k * H8 + 1 for k in range(0, 8)], [0.001] * 8)
+    rows = _trade_rows([(1, DAY0 + H8, DAY0 + 4 * H8)], funding)
+    real = scan.settlement_charges
+
+    def doubled(trades: pd.DataFrame, frame: pd.DataFrame) -> scan._Charges:
+        charges = real(trades, frame)
+        return scan._Charges(charges.trade, charges.time, charges.charge * 2.0)
+
+    monkeypatch.setattr(scan, "settlement_charges", doubled)
+
+    with pytest.raises(scan.ScanError) as caught:
+        scan._funding_matches(rows, funding, "rec", "X")
+
+    message = str(caught.value)
+    assert "trade 0 of rec X" in message and "`fundingPaid`" in message
+    assert "0.003" not in message and "0.006" not in message
+    _assert_no_figure(message)
+
+
+def test_a_a_failing_study_check_inside_the_rebuild_shows_only_its_kind(
+    reloaded: Reloaded, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def failing(rows: pd.DataFrame, bars: pd.DataFrame, cost: float) -> pd.DataFrame:
+        raise ValueError(f"cost_per_side must be finite and >= 0, got {cost} and 0.123456")
+
+    monkeypatch.setattr(scan, "bar_returns", failing)
+
+    with pytest.raises(scan.ScanError, match="reconstruction") as caught:
+        _rebuild(reloaded, _busy(reloaded))
+
+    message = str(caught.value)
+    assert "ValueError" in message and "0.123456" not in message and "cost_per_side" not in message
+    _assert_no_figure(message)
 
 
 def test_a_a_dropped_trade_row_fails_loudly(reloaded: Reloaded) -> None:
@@ -672,16 +771,45 @@ def _intent(run_id: str, time: str, records: list[tuple[str, str, int]]) -> dict
 
 
 def test_e_n_is_the_larger_of_the_planned_and_the_logged_counts(tmp_path: Path) -> None:
-    assert scan.trials_of(tmp_path) == (52, 52, 0)  # an empty log: the planned 52 decide
+    # An empty log: the planned cells decide, 52 of the registered study and 3,370 of the X1 brief.
+    assert scan.PLANNED_BRIEFS == {"x1_cross_section": 3_370}
+    assert scan.trials_of(tmp_path) == (3_422, 3_422, 0)
 
     small = [(f"t{k}", "trial", 1) for k in range(30)]
     runlog.append_jsonl(tmp_path / runlog.INTENTS_FILE, [_intent("r1", "2026-12-02T10:00:00Z", small)])
-    assert scan.trials_of(tmp_path) == (52, 52, 30)
+    assert scan.trials_of(tmp_path) == (3_422, 3_422, 30)
 
-    # 40 more in another month: the log counts 70 over both months, which is more than the planned 52.
-    more = [(f"u{k}", "control", 1) for k in range(40)]
+    # 3,400 more in another month: the log counts 3,430 over both months, which is more than the planned 3,422.
+    more = [("u", "control", 3_400)]
     runlog.append_jsonl(tmp_path / runlog.INTENTS_FILE, [_intent("r2", "2027-01-05T10:00:00Z", more)])
-    assert scan.trials_of(tmp_path) == (70, 52, 70)
+    assert scan.trials_of(tmp_path) == (3_430, 3_422, 3_430)
+
+
+def test_e_without_a_brief_beyond_the_registry_n_is_the_52_of_the_registry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(scan, "PLANNED_BRIEFS", {})
+
+    assert scan.trials_of(tmp_path) == (52, 52, 0)
+    assert scan.planned_parts() == ({STUDY: 52}, {})
+
+
+def test_e_the_parts_of_the_planned_count_are_named() -> None:
+    assert scan.planned_parts() == ({STUDY: 52}, {"x1_cross_section": 3_370})
+
+
+def test_e_a_brief_whose_study_is_registered_is_not_counted_twice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(scan, "PLANNED_BRIEFS", {"x1_cross_section": 3_370, STUDY: 52})
+
+    with pytest.raises(scan.ScanError, match="both PLANNED_BRIEFS and STUDIES"):
+        scan.trials_of(tmp_path)
+    with pytest.raises(scan.ScanError, match="both PLANNED_BRIEFS and STUDIES"):
+        scan.planned_parts()
+    with pytest.raises(scan.ScanError, match=STUDY):
+        scan.check_briefs_not_registered({STUDY: 1}, scan.STUDIES)
+    scan.check_briefs_not_registered({"x1_cross_section": 1}, scan.STUDIES)  # a brief of its own is fine
 
 
 def test_e_the_program_count_figure_is_beside_the_deciding_one_and_differs() -> None:
@@ -788,6 +916,13 @@ def test_g_no_qualifying_cell_gives_no_candidate_and_a_null_nominee(root: Path, 
     eligible = [cell for cell in record["cells"] if cell["status"] == "eligible"]
     assert eligible and all(not cell["qualifies"] for cell in eligible)
     assert all(cell["items"]["4"]["outcome"] == "fail" for cell in eligible)  # one calendar year, not three
+    # N lists its two parts by name: the registered study and the module brief that is written but not registered.
+    assert record["trials"]["plannedInRegistry"] == {STUDY: FIXTURE_CELLS}
+    assert record["trials"]["plannedInBriefsNotRegistered"] == {"x1_cross_section": 3_370}
+    assert (
+        record["trials"]["planned"] == FIXTURE_CELLS + 3_370 and record["trials"]["deciding"] == FIXTURE_CELLS + 3_370
+    )
+    assert "x1_cross_section 3370" in text and f"{STUDY} {FIXTURE_CELLS}" in text
 
 
 @pytest.fixture
@@ -1017,6 +1152,118 @@ def test_i_a_replacement_must_be_a_later_complete_run_with_a_note(root: Path) ->
     assert not (root / "scans" / STUDY / scan.SCAN_JSON).exists()
 
 
+def _valid_lines(
+    run_id: str, time: str, plan: list[tuple[str, str, int]]
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """An intent line and the ok run lines of a run, each valid for the whole run-log reader."""
+    intent = _intent(run_id, time, plan)
+    context = {field: intent[field] for field in runlog.CONTEXT_FIELDS}
+    rows = [
+        dict(context, runId=run_id, time=time, recordId=rid, kind=kind, configurations=n, status="ok")
+        for rid, kind, n in plan
+    ]
+    return intent, rows
+
+
+def _valid_log(root: Path, run_id: str, time: str, plan: list[tuple[str, str, int]]) -> None:
+    intent, rows = _valid_lines(run_id, time, plan)
+    runlog.append_jsonl(root / runlog.INTENTS_FILE, [intent])
+    runlog.append_jsonl(root / runlog.RUNS_FILE, rows)
+
+
+def _complete_log(root: Path) -> None:
+    _valid_log(
+        root,
+        "r1",
+        "2026-12-02T01:00:00Z",
+        [("rec-a", "trial", 1), ("rec-b", "control", 1), ("rec-desc", "descriptive", 0)],
+    )
+
+
+def _truncated_line(path: Path) -> None:
+    with open(path, "ab") as handle:
+        handle.write(b'{"runId": "r9", "study": "sandbox.stud\n')
+
+
+@pytest.mark.parametrize("name", [runlog.INTENTS_FILE, runlog.RUNS_FILE])
+def test_i_a_log_file_with_an_unreadable_line_refuses_the_scan_and_names_the_file(tmp_path: Path, name: str) -> None:
+    _complete_log(tmp_path)
+    assert [pick.run_id for pick in scan.complete_runs(tmp_path, LOGGED)] == ["r1"]  # the clean log passes
+    assert scan.charged_in_logs(tmp_path) == 2
+    _truncated_line(tmp_path / name)
+
+    for call in (
+        lambda: scan.complete_runs(tmp_path, LOGGED),
+        lambda: scan.charged_in_logs(tmp_path),
+        lambda: scan.trials_of(tmp_path),
+    ):
+        with pytest.raises(scan.ScanError, match="unreadable") as caught:
+            call()
+        assert name in str(caught.value) and "1 unreadable" in str(caught.value)
+
+
+def test_i_an_intents_file_with_a_valid_line_and_a_truncated_one_is_refused_in_a_scan(root: Path) -> None:
+    _truncated_line(root / runlog.INTENTS_FILE)
+
+    with pytest.raises(scan.ScanError, match=r"intents\.jsonl holds 1 unreadable") as caught:
+        scan.run_scan(root, STUDY, 0, now=lambda: SCAN_NOW)
+
+    assert not (root / "scans").exists()
+    assert str(root / runlog.INTENTS_FILE) in str(caught.value)
+
+
+def _prepend_reduced_run(root: Path, records: int) -> str:
+    """Put a complete run of `records` one-configuration trials in front of the existing runs in both log files."""
+    run_id = "20261201T000000Z-0ddba11"
+    intent, rows = _valid_lines(run_id, "2026-12-01T00:00:00Z", [(f"reduced-{k}", "trial", 1) for k in range(records)])
+    for name, extra in ((runlog.INTENTS_FILE, [intent]), (runlog.RUNS_FILE, rows)):
+        path = root / name
+        old = path.read_bytes()
+        path.write_bytes(b"".join(json.dumps(row, sort_keys=True).encode() + b"\n" for row in extra) + old)
+    return run_id
+
+
+def test_i_a_reduced_earlier_run_is_refused_and_not_taken_as_the_first_pick(root: Path) -> None:
+    reduced = _prepend_reduced_run(root, 1)
+
+    assert scan.complete_runs(root, LOGGED)[0].run_id == reduced  # it is complete as its own plan says
+    with pytest.raises(scan.ScanError, match="charged configurations") as caught:
+        scan.run_scan(root, STUDY, 0, now=lambda: SCAN_NOW)
+
+    message = str(caught.value)
+    assert reduced in message and "planned 1 " in message and f"the registry says {FIXTURE_CELLS}" in message
+    assert not (root / "scans").exists()
+
+
+def test_i_a_picked_run_with_the_registry_cell_count_passes_the_check(tmp_path: Path) -> None:
+    plan = [(f"cell-{k}", "trial", 1) for k in range(51)] + [
+        ("cell-ctl", "control", 1),
+        ("cell-desc", "descriptive", 0),
+    ]
+    _valid_log(tmp_path, "r1", "2026-12-02T01:00:00Z", plan)
+
+    pick = scan.complete_runs(tmp_path, LOGGED)[0]
+    assert pick.planned_configurations == 52 == scan.STUDIES[STUDY].planned_cells
+    # The count passes: the scan goes on to read the run's folder, which a hand-made log does not have.
+    with pytest.raises(scan.ScanError) as caught:
+        scan.run_scan(tmp_path, STUDY, 0)
+    assert "charged configurations" not in str(caught.value) and "result.json" in str(caught.value)
+
+
+def test_i_a_reduced_replacement_run_is_refused_too(root: Path, fast: None) -> None:
+    second = _duplicate_run(root, "20261202T100000Z-feedbeef")
+    intents, _ = runlog.read_jsonl(root / runlog.INTENTS_FILE)
+    reduced = [dict(line, planned=line["planned"][:5]) if line["runId"] == second else line for line in intents]
+    (root / runlog.INTENTS_FILE).write_text(
+        "".join(json.dumps(line, sort_keys=True) + "\n" for line in reduced), encoding="utf-8"
+    )
+
+    with pytest.raises(scan.ScanError, match="charged configurations") as caught:
+        scan.run_scan(root, STUDY, 0, replacement=second, defect_note="a defect", now=lambda: SCAN_NOW)
+
+    assert second in str(caught.value)
+
+
 def test_i_a_cell_that_qualifies_in_only_one_of_the_two_runs_does_not_qualify() -> None:
     def evaluation(outcomes: dict[str, scan.CellOutcome]) -> scan.RunEvaluation:
         pick = scan.RunPick("r", ({"commit": "a" * 40, "configHash": "c"},))
@@ -1174,6 +1421,33 @@ def test_l_the_terminal_shows_only_the_two_paths_and_one_line(
     assert not any(char.isdigit() for char in remainder)
 
 
+@pytest.mark.parametrize("target", ["run_scan", "trials_of"])
+def test_l_an_unexpected_exception_shows_only_its_class_name_and_no_traceback(
+    root: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], target: str
+) -> None:
+    def failing(*args: Any, **kwargs: Any) -> Any:
+        raise ValueError("0.123456")
+
+    monkeypatch.setattr(scan, target, failing)
+
+    code = scan.main(["--out-root", str(root), "--study", STUDY, "--program-count", "0"])
+
+    out = capsys.readouterr()
+    assert code == 2
+    assert out.err == "scan failed: ValueError\n"
+    assert out.out == ""
+    assert "0.123456" not in out.err + out.out and "Traceback" not in out.err
+    assert not (root / "scans").exists()
+
+
+def test_l_a_scan_error_still_prints_its_message(root: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    code = scan.main(["--out-root", str(root / "elsewhere"), "--study", STUDY, "--program-count", "0"])
+
+    out = capsys.readouterr()
+    assert code == 2 and out.out == ""
+    assert out.err.startswith("scan refused: no run of m1_atlas")
+
+
 # (m) The sealed span.
 
 
@@ -1208,6 +1482,7 @@ def test_m_bars_planted_after_2025_never_reach_a_series(tmp_path: Path, fast: No
         patch.setattr(m1t, "START_MS", start)
         patch.setattr(m1t, "PERP_START_MS", start)
         patch.setattr(m1t, "SPOT_ONLY_DAYS", 0)
+        patch.setattr(scan, "STUDIES", {STUDY: dataclasses.replace(scan.STUDIES[STUDY], planned_cells=13)})
         planted = m1t._hourly(101, 100.0)
         assert int(planted["openTime"].iloc[-1]) > EXPLORE_END_MS + 20 * DAY_MS  # 30 days of bars after 2025-01-01
         export = m1t._build_export(tmp_path / "export")
@@ -1250,10 +1525,16 @@ def _hand_series(
     funding: pd.DataFrame,
     trades: list[tuple[int, int, bool]],
     span: tuple[int, int] | None = None,
+    missing_bars: Sequence[int] = (),
 ) -> tuple[scan.SeriesBuild, pd.DataFrame]:
-    """One coin, `count` bars of `step` from `start`, long trades given as (entry bar, exit bar, marked open)."""
+    """One coin, `count` bars of `step` from `start`, long trades given as (entry bar, exit bar, marked open).
+
+    `missing_bars` are positions of the regular grid whose bars are absent, and the trades count the bars that remain.
+    """
     symbol, cost = "AAAUSDT", 0.0005
     bars = _stepped_bars(start, step, count)
+    if missing_bars:
+        bars = bars.drop(index=list(missing_bars)).reset_index(drop=True)
     rows = pd.DataFrame([_hand_trade(1, entry, leave, bars, marked, step) for entry, leave, marked in trades])
     label = LABELS[step]
     record = RULE.format(label)
@@ -1368,6 +1649,29 @@ def test_n_one_missing_settlement_uncovers_the_days_it_touches_and_the_rest_is_c
     found = scan._gap_days(scan.funding_gaps(funding, start, start + 120 * DAY_MS), opens, opens + DAY_MS, held)
     assert found["a"].tolist() == [start + day * DAY_MS for day in days]  # exactly these days and no other
     assert not found["b"].size and not found["c"].size
+
+
+@pytest.mark.parametrize(
+    "missing_bars",
+    [(), tuple(range(21, 32))],  # none, and the 1h bars from day 0 21:00 to day 1 07:00
+    ids=["no missing bar", "bars missing before the gap"],
+)
+def test_n_a_bar_is_open_to_open_plus_step_so_missing_bars_do_not_stretch_it_over_a_gap(
+    missing_bars: tuple[int, ...],
+) -> None:
+    start = _stamp("2021-03-01")
+    gap_start = start + DAY_MS + 8 * HOUR  # the settlement at 08:00 of day 1 is missing: gap [08:00, 16:00)
+    times = [t for t in _settlements(start - 8 * HOUR, start + 10 * DAY_MS, 8 * HOUR) if t != gap_start]
+    funding = _funding_frame(times, [0.0001] * len(times))
+    count = 72
+    last = count - len(missing_bars) - 2
+
+    built, _ = _hand_series(start, HOUR, count, funding, [(2, last, False)], missing_bars=missing_bars)
+
+    # Three days are held. Only day 1 meets the gap: bar 20:00 of day 0 is (20:00, 21:00] when bars are missing after
+    # it, not (20:00, 08:00], so the missing bars never carry day 0 into the gap.
+    assert built.held_coin_days == 3
+    assert built.uncovered_by_kind == {"a": 1, "b": 0, "c": 0} and built.uncovered_coin_days == 1
 
 
 def test_n_a_trade_ending_at_a_missing_settlement_is_uncovered_and_one_ending_a_bar_earlier_is_covered() -> None:
