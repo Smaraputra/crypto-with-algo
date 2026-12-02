@@ -35,16 +35,20 @@ def _digest(sp: synth.SynthPanel) -> str:
         h.update(np.asarray(arr, dtype=np.int64).tobytes())
     for arr in (sp.delisted, sp.jumps):
         h.update(np.asarray(arr, dtype=np.uint8).tobytes())
+    for arr in (sp.jump_term, sp.drift):
+        h.update(arr.astype(np.float32).tobytes())
     h.update(str(sp.judge_from).encode())
     h.update(",".join(p.symbols).encode())
     return h.hexdigest()
 
 
 PINNED = {
-    ("independent", "explore"): "40aade25966bf24c9a14ab5e516d529e8d018abba0edf6af330d0e49a36a331e",
-    ("independent", "sealed"): "6dde2ef32de686e343655fe5c8406a781e1d1ab405b8c7f0a0a88d0b087ad775",
-    ("stressed", "explore"): "a325d417dfee1b5097fb410ff3a0fd0e38d1982b7d99774325b51f187580f263",
-    ("stressed", "sealed"): "376114feee2156d360c4e16c7269346be3c4872bd3d14bd667065c154594ba0d",
+    ("independent", "explore"): "ed1c706e2372a24ca9bcf88f9a2b16dabb67b9ea050d292fa94b12345c592ed2",
+    ("independent", "sealed"): "1a9022a397d75865c3868186bd77b393c6c5e8ccc598eb76896a38241eb3acd3",
+    ("stressed", "explore"): "69e1173f9cb8a96a715fa3858b316482e0e4f970aaa50a5f3e27cad9d2cabd57",
+    ("stressed", "sealed"): "0d5e267f732c51450e8a9cc67ae587e7f0495e68b3ef2363fdce2ad82bd733b8",
+    ("drifting", "explore"): "95b984561eea7641c337f5a224ef0361ee997cabd9571f9c0004128941792d6d",
+    ("drifting", "sealed"): "1f955d8897174af782282a07d6293cc0c959e0aef6d534aa00e9ce7f6975c636",
 }
 
 
@@ -52,7 +56,10 @@ def _panel(kind: str, shape: str, *key: int) -> synth.SynthPanel:
     return synth.make_panel(_rng(*key), kind, shape)
 
 
-@pytest.mark.parametrize(("kind", "shape"), [(k, s) for k in synth.KINDS for s in synth.SHAPES])
+ALL_COMBOS = [(k, s) for k in synth.ALL_KINDS for s in synth.SHAPES]
+
+
+@pytest.mark.parametrize(("kind", "shape"), ALL_COMBOS)
 def test_a_panel_is_a_pure_function_of_its_seed(kind: str, shape: str) -> None:
     first = synth.make_panel(np.random.default_rng([99, 1, 2, 3]), kind, shape)
     again = synth.make_panel(np.random.default_rng([99, 1, 2, 3]), kind, shape)
@@ -70,9 +77,29 @@ def test_a_panel_is_a_pure_function_of_its_seed(kind: str, shape: str) -> None:
 def test_the_design_is_one_hashed_dictionary() -> None:
     d = synth.design()
     assert d["shapeTable"]["explore"]["days"] == 1_500
-    assert d["shapeTable"]["sealed"]["days"] == 1_069
+    assert d["shapeTable"]["sealed"]["days"] == 1_189
+    assert d["shapeTable"]["sealed"]["judge_from"] == 520
+    assert d["shapeTable"]["sealed"]["late_lo"] == 520
     assert synth.design_hash() == hashlib.sha256(synth.canonical_json(d).encode("ascii")).hexdigest()
     assert len(synth.design_hash()) == 64
+    assert d["kinds"] == ["independent", "stressed"]
+    assert d["viewKinds"] == ["drifting"]
+    assert d["drawOrder"][-2:] == ["jump uniforms (stressed only)", "drift innovations (drifting only)"]
+    assert d["leverage"]["gamma"] == 0.10 and d["jumpPCap"] == 0.05
+    assert d["drift"]["sd"] == 0.002 and d["drift"]["phi"] == pytest.approx(1.0 - 1.0 / 365.0)
+
+
+@pytest.mark.parametrize("name", ["LEVERAGE", "JUMP_P_CAP", "DRIFT_PHI", "DRIFT_SD", "JUMP_PROB", "SIZE_SD"])
+def test_every_constant_of_the_new_panels_moves_the_design_hash(name: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    before = synth.design_hash()
+    monkeypatch.setattr(synth, name, getattr(synth, name) * 1.5)
+    assert synth.design_hash() != before
+
+
+def test_the_drifting_kind_is_a_view_and_not_a_registered_kind() -> None:
+    assert synth.KINDS == ("independent", "stressed")
+    assert synth.VIEW_KINDS == ("drifting",)
+    assert synth.ALL_KINDS == ("independent", "stressed", "drifting")
 
 
 def test_invalid_kind_or_shape_is_refused() -> None:
@@ -82,7 +109,7 @@ def test_invalid_kind_or_shape_is_refused() -> None:
         synth.make_panel(_rng(0), "independent", "bad")
 
 
-@pytest.mark.parametrize("kind", synth.KINDS)
+@pytest.mark.parametrize("kind", synth.ALL_KINDS)
 def test_explore_shape(kind: str) -> None:
     sp = _panel(kind, "explore", 1)
     p = sp.panel
@@ -100,17 +127,17 @@ def test_explore_shape(kind: str) -> None:
     _check_lives(sp)
 
 
-@pytest.mark.parametrize("kind", synth.KINDS)
+@pytest.mark.parametrize("kind", synth.ALL_KINDS)
 def test_sealed_shape(kind: str) -> None:
     sp = _panel(kind, "sealed", 2)
     p = sp.panel
-    assert p.open.shape == (1_069, 370)
-    assert sp.judge_from == 400
+    assert p.open.shape == (1_189, 370)
+    assert sp.judge_from == 520
     assert sp.start[0] == 0
     assert sp.start[:120].min() >= 0
-    assert sp.start[:120].max() <= 299
-    assert sp.start[120:].min() >= 400
-    assert sp.start[120:].max() <= 1_069 - 31
+    assert sp.start[:120].max() <= 10
+    assert sp.start[120:].min() >= 520
+    assert sp.start[120:].max() <= 1_189 - 31
     _check_lives(sp)
 
 
@@ -134,7 +161,7 @@ def _check_lives(sp: synth.SynthPanel) -> None:
             assert sp.end[i] - sp.start[i] <= sp.life[i]
 
 
-@pytest.mark.parametrize(("kind", "shape"), [(k, s) for k in synth.KINDS for s in synth.SHAPES])
+@pytest.mark.parametrize(("kind", "shape"), ALL_COMBOS)
 def test_prices_and_volume(kind: str, shape: str) -> None:
     sp = _panel(kind, shape, 3)
     p = sp.panel
@@ -212,7 +239,7 @@ def stressed_panels() -> Iterator[list[dict[str, object]]]:
         sp = _panel("stressed", "sealed", 20, i)
         p = sp.panel
         bar = book.has_bar(p)
-        late = sp.start >= 1_069 // 3
+        late = sp.start >= 1_189 // 3
         last_close = np.array([p.close[sp.end[j] - 1, j] for j in range(len(sp.start))])
         rows.append(
             {
@@ -263,14 +290,105 @@ def test_stressed_jumps(stressed_panels: list[dict[str, object]]) -> None:
     assert all(r["jump_on_no_bar"] == 0 for r in stressed_panels)
 
 
-def test_stressed_jump_adjusts_the_mean_of_every_coin_but_btc() -> None:
+def test_stressed_differs_from_independent_by_the_late_shift_only_in_the_constant_means() -> None:
     a = _panel("stressed", "explore", 30)
     b = _panel("independent", "explore", 30)
-    # Same draws up to the jumps, so the means differ by exactly the late shift and the jump adjustment.
-    diff = (a.mean - b.mean)[1:]
-    late = a.start[1:] >= 1_500 // 3
-    assert np.allclose(diff, np.where(late, -0.0015, 0.0) - 0.002)
+    # Same draws up to the jumps. The jumps are compensated each day, so the constant means differ by the late shift
+    # alone (the old design moved every mean by the jump rate).
+    late = a.start >= 1_500 // 3
+    assert np.allclose(a.mean - b.mean, np.where(late, -0.0015, 0.0))
     assert a.mean[0] == b.mean[0]
+    assert not b.jump_term.any() and not b.drift.any()
+
+
+def test_the_jump_term_has_mean_zero_and_the_jump_probability_follows_the_variance() -> None:
+    total = 0.0
+    squares = 0.0
+    count = 0
+    for i in range(100):
+        sp = _panel("stressed", "sealed", 61, i)
+        bar = book.has_bar(sp.panel)
+        assert not sp.jump_term[:, 0].any(), "BTC has no jump and no compensation"
+        assert not sp.jump_term[~bar].any(), "no jump term outside a coin's life"
+        term = sp.jump_term[:, 1:][bar[:, 1:]]
+        total += float(term.sum())
+        squares += float((term * term).sum())
+        count += len(term)
+    mean = total / count
+    standard_error = math.sqrt(squares / count) / math.sqrt(count)
+    # Each term is a jump (+1) minus its probability, so its conditional mean is zero given the past.
+    assert count > 5_000_000
+    assert abs(mean) < 3.0 * standard_error
+
+
+def test_the_jump_probability_rises_with_the_conditional_variance() -> None:
+    # A jump day shows a term of 1 - p, a quiet day -p, so p is recoverable from the term of a quiet day. A stressed
+    # coin's quiet-day compensation is larger after a large shock than in a calm spell.
+    calm: list[float] = []
+    wild: list[float] = []
+    for i in range(20):
+        sp = _panel("stressed", "sealed", 62, i)
+        bar = book.has_bar(sp.panel)
+        ret = np.where(bar, sp.panel.close / sp.panel.open - 1.0, np.nan)
+        quiet = bar & (sp.jump_term < 0.0)
+        previous = np.vstack([np.full((1, ret.shape[1]), np.nan), np.abs(ret[:-1])])
+        big = quiet & (previous > 0.15)
+        small = quiet & (previous < 0.02)
+        big[:, 0] = small[:, 0] = False
+        wild.append(float((-sp.jump_term[big]).mean()))
+        calm.append(float((-sp.jump_term[small]).mean()))
+    assert float(np.mean(wild)) > 1.5 * float(np.mean(calm))
+    assert float(np.mean(wild)) <= synth.JUMP_P_CAP
+
+
+def test_quote_volume_follows_the_price_but_quote_volume_over_close_does_not() -> None:
+    pooled_units: list[np.ndarray] = []
+    pooled_quote: list[np.ndarray] = []
+    pooled_past: list[np.ndarray] = []
+    for i in range(40):
+        p = _panel("independent", "explore", 60, i).panel
+        lc = np.log(p.close)
+        past = lc[30:-1] - lc[:-31]  # day t reads days t - 31 and t - 1
+        units = (np.log(p.quote_volume) - lc)[31:]
+        quote = np.log(p.quote_volume)[31:]
+        ok = np.isfinite(past) & np.isfinite(units)
+        for arr, store in ((units, pooled_units), (quote, pooled_quote), (past, pooled_past)):
+            held = np.where(ok, arr, np.nan)
+            store.append((held - np.nanmean(held, axis=0))[ok])
+    units_all = np.concatenate(pooled_units)
+    quote_all = np.concatenate(pooled_quote)
+    past_all = np.concatenate(pooled_past)
+    assert len(past_all) > 5_000_000
+    assert abs(float(np.corrcoef(units_all, past_all)[0, 1])) < 0.005
+    assert float(np.corrcoef(quote_all, past_all)[0, 1]) > 0.05
+
+
+def test_stressed_returns_have_no_serial_dependence_in_mean() -> None:
+    per_panel = []
+    for i in range(60):
+        per_panel.append(float(np.nanmean(_per_panel_stats(_panel("stressed", "explore", 63, i)).lag1)))
+    assert abs(float(np.mean(per_panel))) < 0.01
+
+
+def test_the_drifting_kind_moves_the_coin_mean_slowly() -> None:
+    numerator = 0.0
+    denominator = 0.0
+    spreads = []
+    for i in range(30):
+        sp = _panel("drifting", "explore", 70, i)
+        bar = book.has_bar(sp.panel)
+        assert not sp.drift[:, 0].any(), "BTC has no drift"
+        assert not sp.drift[~bar].any()
+        both = bar[30:] & bar[:-30]
+        numerator += float((sp.drift[30:] * sp.drift[:-30])[both].sum())
+        denominator += float((sp.drift[:-30] ** 2)[both].sum())
+        spreads.append(float(sp.drift[bar].std()))
+    assert numerator / denominator > 0.8
+    assert float(np.mean(spreads)) == pytest.approx(0.002, rel=0.15)
+    plain = _panel("independent", "explore", 70, 0)
+    drifting = _panel("drifting", "explore", 70, 0)
+    assert np.array_equal(plain.mean, drifting.mean)
+    assert not np.array_equal(plain.panel.close, drifting.panel.close, equal_nan=True)
 
 
 @pytest.fixture(scope="module")

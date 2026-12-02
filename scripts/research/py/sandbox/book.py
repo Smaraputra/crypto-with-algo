@@ -1,19 +1,19 @@
-"""The book library of study X1: daily panels, signals, tranche books, the drift-free series and the nulls.
+"""The book library of study X1: daily panels, signals, tranche books, the stale-score twin and the nulls.
 
 SANDBOX, exploration, no claim. Everything here works on arrays and frames that the caller passes in: it reads no
 file and no market data. All arrays are float64 of shape (T, N) unless stated: T consecutive UTC days, N coins in
 ascending symbol order, `NaN` for "no value". Day d is the daily bar that opens at 00:00 UTC of day d, and its close
 is known at the decision instant `days[d] + DAY_MS`.
 
-The words of the study brief (`briefs/X1-cross-section.md`) and of build brief 21 govern. Nothing here tunes a
-formula: where the brief gives a sentence, the code follows it.
+The words of the study brief (`briefs/X1-cross-section.md`, draft 5) and of build briefs 21 and 23 govern. Nothing
+here tunes a formula: where the brief gives a sentence, the code follows it.
 """
 
 from __future__ import annotations
 
 import hashlib
 import math
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 import numpy as np
@@ -50,24 +50,25 @@ __all__ = [
     "build_series",
     "cell_id",
     "cell_rng",
-    "coin_days_by_year",
     "cost_of_side",
     "daily_returns",
     "decision_ranks",
     "funding_arrays",
     "has_bar",
-    "leave_window_out_mean",
+    "lagged",
     "mirror",
     "panel_from_frames",
     "residual_returns",
+    "restrict",
     "run_book",
     "sign_blocks",
     "sign_flip_p",
     "signal",
+    "stale_lags",
     "t_stat",
     "t_stat_rows",
     "target_weights",
-    "window_j",
+    "twin_books",
     "zero_cost",
     "zero_funding",
 ]
@@ -406,12 +407,6 @@ def cell_id(cell: Cell) -> str:
     return f"x1-{cell.signal}-L{cell.L}-S{cell.S}-{cell.direction}-H{cell.H}-U{cell.U}-{cell.weights}-d{cell.delay}"
 
 
-def window_j(cell: Cell) -> int:
-    """J of point 9: the days a coin's weight could have depended on, plus the holding period and the fill."""
-    reach = cell.L + cell.S + (BETA_DAYS if cell.signal == "res" else 0)
-    return max(reach, 61) + cell.H + cell.delay + 1
-
-
 @dataclass(frozen=True, eq=False)
 class Book:
     """The daily figures of a book of H tranches, each with capital 1, as the mean over the tranches.
@@ -441,6 +436,41 @@ def mirror(book: Book) -> Book:
         exits=book.exits,
         first_invested=book.first_invested,
     )
+
+
+def stale_lags(cell: Cell) -> tuple[int, ...]:
+    """The stale lags of point 9 of the study brief, in days.
+
+    k = L + S + H + delay + 1, plus 60 when the signal is `res`. The lags are `(k,)` when L is more than 30, and
+    `(k, k + (L + S), k + 2 (L + S))` when L is at most 30.
+    """
+    k = cell.L + cell.S + cell.H + cell.delay + 1 + (BETA_DAYS if cell.signal == "res" else 0)
+    if cell.L > 30:
+        return (k,)
+    step = cell.L + cell.S
+    return (k, k + step, k + 2 * step)
+
+
+def lagged(score: np.ndarray, lag: int) -> np.ndarray:
+    """Row t holds row t - `lag` of `score`. The first `lag` rows are NaN."""
+    if not isinstance(score, np.ndarray) or score.ndim != 2:
+        raise ValueError("score must be a 2-D array")
+    if isinstance(lag, bool) or not isinstance(lag, (int, np.integer)) or lag < 1:
+        raise ValueError("lag must be an integer >= 1")
+    lag = int(lag)
+    out = np.full(score.shape, np.nan, dtype=np.float64)
+    if lag < score.shape[0]:
+        out[lag:] = score[:-lag]
+    return out
+
+
+def restrict(score: np.ndarray, lags: Sequence[int]) -> np.ndarray:
+    """`score` with NaN wherever the fresh score or any lagged score is not finite (a coin is a candidate on day t
+    only where this is finite)."""
+    ok = np.isfinite(score)
+    for lag in lags:
+        ok &= np.isfinite(lagged(score, lag))
+    return np.where(ok, score, np.nan)
 
 
 def target_weights(
@@ -605,6 +635,53 @@ def run_book(
     )
 
 
+def twin_books(
+    panel: Panel,
+    R: np.ndarray,
+    last_bar: np.ndarray,
+    score: np.ndarray,
+    rank: np.ndarray,
+    cost: np.ndarray,
+    rate_open: np.ndarray,
+    rate_intraday: np.ndarray,
+    *,
+    cell: Cell,
+) -> tuple[Book, tuple[Book, ...]]:
+    """The cell's book and its stale-score twin books (point 9 of the study brief).
+
+    `score` is the `mom` direction score of the cell's signal. The cell book is `run_book` on `restrict(score,
+    lags)`. Twin book j is `run_book` on the score of `lags[j]` days earlier, kept only where the cell's restricted
+    score is finite (the same candidates), with the cell's H, U, weights and delay, a cost of zero and the same
+    funding rates (charged on its own holdings). For a `rev` cell the cell book and every twin book are the mirrors
+    of the `mom` ones.
+    """
+    if cell.weights == "ew":
+        raise ValueError("an equal-weight control has no twin")
+    lags = stale_lags(cell)
+    fresh = restrict(score, lags)
+    candidates = np.isfinite(fresh)
+    common = {"H": cell.H, "U": cell.U, "weights": cell.weights, "delay": cell.delay}
+    cell_book = run_book(panel, R, last_bar, fresh, rank, cost, rate_open, rate_intraday, **common)
+    free = zero_cost(panel)
+    twins = tuple(
+        run_book(
+            panel,
+            R,
+            last_bar,
+            np.where(candidates, lagged(score, lag), np.nan),
+            rank,
+            free,
+            rate_open,
+            rate_intraday,
+            **common,
+        )
+        for lag in lags
+    )
+    if cell.direction == "rev":
+        return mirror(cell_book), tuple(mirror(b) for b in twins)
+    return cell_book, twins
+
+
 def zero_funding(panel: Panel) -> tuple[np.ndarray, np.ndarray]:
     """Two arrays of zeros for `rate_open` and `rate_intraday`."""
     return np.zeros(panel.open.shape), np.zeros(panel.open.shape)
@@ -642,38 +719,19 @@ def funding_arrays(panel: Panel, funding: Mapping[str, pd.DataFrame]) -> tuple[n
     return rate_open, rate_intraday
 
 
-# 6. Series and the drift-free series
-
-
-def leave_window_out_mean(
-    R: np.ndarray, J: int, *, judge_from: int = 0, floor: int = 250
-) -> tuple[np.ndarray, np.ndarray]:
-    """Return (m, enough): m[d, i] is the mean of the coin's finite R(j) over days j >= `judge_from`, leaving out
-    the days d - J to d. `enough` is true where at least `floor` such days remain, and m is NaN elsewhere.
-    """
-    if J < 0 or judge_from < 0 or floor < 0:
-        raise ValueError("J, judge_from and floor must be non-negative")
-    t_len = R.shape[0]
-    finite = np.isfinite(R)
-    finite[:judge_from] = False
-    sums = _window_sums(np.where(finite, R, 0.0))
-    counts = _window_counts(finite)
-    d = np.arange(t_len)
-    lo = np.maximum(d - J, 0)
-    left_count = counts[t_len] - (counts[d + 1] - counts[lo])
-    left_sum = sums[t_len] - (sums[d + 1] - sums[lo])
-    enough = (left_count >= floor) & (left_count > 0)
-    with np.errstate(invalid="ignore", divide="ignore"):
-        m = np.where(enough, left_sum / np.where(left_count > 0, left_count, 1), np.nan)
-    return m, enough
+# 6. Series and the tested series
 
 
 @dataclass(frozen=True, eq=False)
 class Series:
     """A cell's daily series from day `start` to the last day of the panel, in simple returns on capital 1.
 
-    `held_per_day` counts the coins with a non-zero book weight, `floor_per_day` those of them whose leave-window-out
-    mean has fewer than the floor of days left.
+    `gross`, `cost`, `funding`, `net_ex_funding` and `net` are the cell's own (a long pays a positive funding rate,
+    `net` is gross less cost less funding). The tested fields are the stale-score twin of point 9 of the study
+    brief: `tested_gross` is the cell's gross less the mean over the twin books of their gross, `tested_funding` the
+    cell's funding less the mean of their funding, `tested_net` is `tested_gross` less `tested_funding` less the
+    cell's cost. With no twin book (the controls) the three tested fields are None. `held_per_day` counts the coins
+    with a non-zero weight in the cell's book.
     """
 
     start: int
@@ -682,65 +740,56 @@ class Series:
     funding: np.ndarray
     net_ex_funding: np.ndarray
     net: np.ndarray
-    drift_free_gross: np.ndarray
-    drift_free_net: np.ndarray
+    tested_gross: np.ndarray | None
+    tested_funding: np.ndarray | None
+    tested_net: np.ndarray | None
     held_per_day: np.ndarray
-    floor_per_day: np.ndarray
 
     @property
     def held_coin_days(self) -> int:
         return int(self.held_per_day.sum())
 
-    @property
-    def floor_coin_days(self) -> int:
-        return int(self.floor_per_day.sum())
-
-
-def coin_days_by_year(series: Series, days: np.ndarray) -> dict[int, tuple[int, int]]:
-    """Per calendar year of the day: (held coin-days, floor coin-days) of the series. `days` is the panel's days."""
-    stamps = pd.to_datetime(days[series.start :], unit="ms", utc=True)
-    years = np.asarray(stamps.year, dtype=np.int64)
-    out: dict[int, tuple[int, int]] = {}
-    for year in np.unique(years):
-        pick = years == year
-        out[int(year)] = (int(series.held_per_day[pick].sum()), int(series.floor_per_day[pick].sum()))
-    return out
-
 
 def build_series(
-    book: Book,
-    R: np.ndarray,
-    cell_J: int,
+    cell_book: Book,
+    twin_books: Sequence[Book],
     *,
     judge_from: int = 0,
-    floor: int = 250,
     start: int | None = None,
 ) -> Series:
-    """The series of a book from `max(first_invested, judge_from)`, or from `start` when given.
+    """The series of a cell and its twin books.
 
-    The drift-free gross is the sum over coins of W times (R - m) where the leave-window-out mean m has at least
-    `floor` days, and zero for a coin-day where it has not. Cost and funding stay in the drift-free net. A book
-    that never invests has an empty series unless `start` is given.
+    It starts on the latest `first_invested` of the cell and of every twin book, and not before `judge_from`, or on
+    `start` when given. If the cell or any twin book never invests, the series is empty unless `start` is given.
+    With an empty tuple of twin books the tested fields are None.
     """
-    t_len = book.gross.shape[0]
-    if R.shape != book.W.shape:
-        raise ValueError("R must have the shape of the book")
+    twins = tuple(twin_books)
+    t_len = cell_book.gross.shape[0]
+    for other in twins:
+        if other.gross.shape != cell_book.gross.shape or other.W.shape != cell_book.W.shape:
+            raise ValueError("a twin book must have the shape of the cell book")
+    if judge_from < 0:
+        raise ValueError("judge_from must be non-negative")
     if start is None:
-        begin = t_len if book.first_invested is None else max(book.first_invested, judge_from)
-        begin = min(begin, t_len)
+        firsts = [cell_book.first_invested, *(other.first_invested for other in twins)]
+        if any(f is None for f in firsts):
+            begin = t_len
+        else:
+            begin = min(max(max(f for f in firsts if f is not None), judge_from), t_len)
     else:
         if not 0 <= start <= t_len:
             raise ValueError("start must lie between 0 and the number of days")
         begin = start
-    m, enough = leave_window_out_mean(R, cell_J, judge_from=judge_from, floor=floor)
-    weight = book.W[begin:]
-    ok = enough[begin:] & np.isfinite(R[begin:])
-    excess = np.where(ok, R[begin:] - m[begin:], 0.0)
-    drift_free_gross = (weight * excess).sum(axis=1)
-    held = weight != 0.0
-    gross = book.gross[begin:]
-    cost = book.cost[begin:]
-    funding = book.funding[begin:]
+    gross = cell_book.gross[begin:]
+    cost = cell_book.cost[begin:]
+    funding = cell_book.funding[begin:]
+    tested_gross: np.ndarray | None = None
+    tested_funding: np.ndarray | None = None
+    tested_net: np.ndarray | None = None
+    if twins:
+        tested_gross = np.mean([gross - other.gross[begin:] for other in twins], axis=0)
+        tested_funding = np.mean([funding - other.funding[begin:] for other in twins], axis=0)
+        tested_net = tested_gross - tested_funding - cost
     return Series(
         start=begin,
         gross=gross,
@@ -748,10 +797,10 @@ def build_series(
         funding=funding,
         net_ex_funding=gross - cost,
         net=gross - cost - funding,
-        drift_free_gross=drift_free_gross,
-        drift_free_net=drift_free_gross - cost - funding,
-        held_per_day=held.sum(axis=1).astype(np.int64),
-        floor_per_day=(held & ~enough[begin:]).sum(axis=1).astype(np.int64),
+        tested_gross=tested_gross,
+        tested_funding=tested_funding,
+        tested_net=tested_net,
+        held_per_day=(cell_book.W[begin:] != 0.0).sum(axis=1).astype(np.int64),
     )
 
 
@@ -797,7 +846,7 @@ def t_stat_rows(X: np.ndarray) -> np.ndarray:
     return out
 
 
-def bootstrap_indices(T: int, n_resamples: int, rng: np.random.Generator, *, mean_block: float = 20.0) -> np.ndarray:
+def bootstrap_indices(T: int, n_resamples: int, rng: np.random.Generator, *, mean_block: float = 5.0) -> np.ndarray:
     """(B, T) int64 resample indices, each row from `r4.stats.stationary_bootstrap_indices`, in order, one generator."""
     out = np.empty((n_resamples, T), dtype=np.int64)
     for b in range(n_resamples):
@@ -806,7 +855,7 @@ def bootstrap_indices(T: int, n_resamples: int, rng: np.random.Generator, *, mea
 
 
 def bootstrap_indices_fast(
-    T: int, n_resamples: int, rng: np.random.Generator, *, mean_block: float = 20.0
+    T: int, n_resamples: int, rng: np.random.Generator, *, mean_block: float = 5.0
 ) -> np.ndarray:
     """A vectorised stationary bootstrap with the same law as `bootstrap_indices` and a different stream.
 
@@ -849,28 +898,29 @@ def sign_blocks(days: np.ndarray) -> np.ndarray:
 
 
 def sign_flip_p(
-    drift_free_gross: np.ndarray,
+    tested_gross: np.ndarray,
     cost: np.ndarray,
-    funding: np.ndarray,
+    tested_funding: np.ndarray,
     blocks: np.ndarray,
     signs: np.ndarray,
 ) -> tuple[float, float]:
-    """The null `book-sign-flip`: the sign of the drift-free gross is drawn per block of 5 days.
+    """The null `book-sign-flip`: the sign of the tested gross is drawn per block of 5 days.
 
     `signs` is (B, n_blocks_total) of +1 and -1, indexed by the block value of `blocks` (one entry per day of the
-    series). Each draw's series is s times g - cost - funding. Returns (p, t_obs) against t_stat(g - cost - funding).
+    series). Each draw's series is s times g - cost - funding, g being the tested gross and funding the tested
+    funding. Returns (p, t_obs) against t_stat(g - cost - funding).
     """
-    g = np.asarray(drift_free_gross, dtype=np.float64)
-    if not (len(g) == len(cost) == len(funding) == len(blocks)):
+    g = np.asarray(tested_gross, dtype=np.float64)
+    if not (len(g) == len(cost) == len(tested_funding) == len(blocks)):
         raise ValueError("series and blocks must have the same length")
     if signs.ndim != 2:
         raise ValueError("signs must be 2-D")
     if len(g) and (blocks.min() < 0 or blocks.max() >= signs.shape[1]):
         raise ValueError("a block index lies outside the signs matrix")
-    t_obs = t_stat(g - cost - funding)
+    t_obs = t_stat(g - cost - tested_funding)
     if math.isnan(t_obs):
         return math.nan, math.nan
-    drawn = signs[:, blocks] * g[None, :] - cost[None, :] - funding[None, :]
+    drawn = signs[:, blocks] * g[None, :] - cost[None, :] - tested_funding[None, :]
     return _p_with_nan_as_high(t_obs, t_stat_rows(drawn)), t_obs
 
 

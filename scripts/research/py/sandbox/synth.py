@@ -3,18 +3,27 @@
 SANDBOX, calibration on synthetic data, no market data read, nothing charged. Nothing here reads a file or touches
 the network. A panel is a pure function of the generator it is given.
 
-Two kinds of panel, both with no serial dependence in the mean of a return:
+Three kinds of panel, all with no serial dependence in the mean of a return except where a kind says so:
 
 - `independent`: the lives of the coins do not depend on their returns.
 - `stressed`: coins listed in the last two thirds of the panel have a lower mean, a coin is delisted on the first day
-  its close is at or below 0.2 times its listing open, and every coin but BTC has rare single-day jumps of +100%,
-  with the mean of every day adjusted so that the jump leaves it unchanged.
+  its close is at or below 0.2 times its listing open, the variance has a GJR leverage term of 0.10, and every coin but
+  BTC has single-day jumps of +100% whose daily probability is 0.002 times the coin's conditional variance over its
+  base variance (at most 0.05), compensated each day so that the conditional mean of the day is unchanged.
+- `drifting` (a view, not in `KINDS`, in `VIEW_KINDS`): as `independent`, plus a slowly moving part of every coin
+  mean, an AR(1) with coefficient 1 - 1 / 365 and a stationary standard deviation of 0.002, zero for BTC.
 
-Two shapes: `explore` (1,500 days, judged from day 0) and `sealed` (400 warm-up days and 669 judged days).
+In every kind the quote volume of a coin and day is its close times the coin's size times the day's noise, so that
+volume ranks follow past returns (units traded are independent of price).
+
+Two shapes: `explore` (1,500 days, judged from day 0) and `sealed` (520 warm-up days and 669 judged days, 120
+coins from the start with a start day uniform on 0 to 10, so that the longest history a calibrated setting needs, 509
+days for `res` at L = 180 and H = 28, exists for every judged day, and 250 coins listed on days 520 to T - 31).
 
 Order of draws (one generator per panel, a panel is a pure function of its seed). `make_panel` draws, in this order:
 
-1. start days of the coins that start early: `integers(0, EARLY_START_MAX + 1, n_early)`
+1. start days of the coins that start early: `integers(0, early_start_max + 1, n_early)` (0 for `explore`,
+   10 for `sealed`)
 2. start days of the coins listed later: `integers(late_lo, late_hi + 1, n_late)`
 3. lives: `integers(150, 1801, n)`
 4. standard normal for mu: `standard_normal(n)`
@@ -25,6 +34,7 @@ Order of draws (one generator per panel, a panel is a pure function of its seed)
 9. coin sizes: `standard_normal(n)`, then the volume noise: `standard_normal((T, n))`
 10. high and low excursions: `normal(0, 0.01, (T, n))` for u, then `normal(0, 0.01, (T, n))` for v
 11. stressed only: the jump draws `random((T, n))`
+12. drifting only: the drift innovations `standard_normal((T, n))`
 
 `placebo_scores` then draws, per call: the innovations `standard_normal((T, n))`, then the starting values
 `standard_normal(n)`. The caller draws the panel first, then the placebo scores for L = 1, then for L = 180.
@@ -43,6 +53,8 @@ import numpy as np
 from sandbox import book
 
 KINDS = ("independent", "stressed")
+VIEW_KINDS = ("drifting",)
+ALL_KINDS = KINDS + VIEW_KINDS
 SHAPES = ("explore", "sealed")
 
 PANEL_START_DAY = 18_262  # 2020-01-01, as a day number since 1970-01-01
@@ -57,6 +69,10 @@ SCALE_LOW, SCALE_HIGH = 0.03, 0.08
 GARCH_OMEGA_SHARE = 0.05
 GARCH_ALPHA = 0.10
 GARCH_BETA = 0.85
+LEVERAGE = 0.10
+JUMP_P_CAP = 0.05
+DRIFT_PHI = 1.0 - 1.0 / 365.0
+DRIFT_SD = 0.002
 T_DF = 4
 RETURN_CLIP = (-0.9, 3.0)
 LATE_MU_MEAN = -0.0015
@@ -81,13 +97,13 @@ SHAPE_TABLE: dict[str, dict[str, int]] = {
         "late_hi": 1_500 - 151,
     },
     "sealed": {
-        "days": 1_069,
-        "judge_from": 400,
+        "days": 1_189,
+        "judge_from": 520,
         "early_count": 120,
-        "early_start_max": 299,
+        "early_start_max": 10,
         "late_count": 250,
-        "late_lo": 400,
-        "late_hi": 1_069 - 31,
+        "late_lo": 520,
+        "late_hi": 1_189 - 31,
     },
 }
 
@@ -105,6 +121,7 @@ DRAW_ORDER = (
     "high excursion u",
     "low excursion v",
     "jump uniforms (stressed only)",
+    "drift innovations (drifting only)",
 )
 PLACEBO_DRAW_ORDER = ("innovations", "starting values")
 
@@ -113,6 +130,7 @@ def design() -> dict[str, Any]:
     """Every constant of the panels as one dictionary (JSON serialisable)."""
     return {
         "kinds": list(KINDS),
+        "viewKinds": list(VIEW_KINDS),
         "shapes": list(SHAPES),
         "panelStartDay": PANEL_START_DAY,
         "lifeMin": LIFE_MIN,
@@ -122,17 +140,28 @@ def design() -> dict[str, Any]:
         "beta": [BETA_LOW, BETA_HIGH],
         "scale": [SCALE_LOW, SCALE_HIGH],
         "garch": {"omegaShare": GARCH_OMEGA_SHARE, "alpha": GARCH_ALPHA, "beta": GARCH_BETA},
+        "leverage": {
+            "stressedOnly": True,
+            "gamma": LEVERAGE,
+            "alphaInStressed": GARCH_ALPHA - LEVERAGE / 2.0,
+            "rule": "h gets gamma times the squared shock extra after a negative shock",
+        },
         "tDf": T_DF,
         "returnClip": list(RETURN_CLIP),
         "lateMuMean": LATE_MU_MEAN,
         "lateFrom": "start day at least T // 3",
         "jumpProb": JUMP_PROB,
+        "jumpProbRule": "jumpProb times h over the coin's base variance, at most jumpPCap, BTC none",
+        "jumpPCap": JUMP_P_CAP,
         "jumpSize": JUMP_SIZE,
+        "jumpCompensation": "each day, size times the day's jump probability is subtracted from the return",
+        "drift": {"phi": DRIFT_PHI, "sd": DRIFT_SD, "start": "stationary at the coin's first day", "btc": 0.0},
         "delistLevel": DELIST_LEVEL,
         "excursionSd": EXCURSION_SD,
         "lowCap": LOW_CAP,
         "volumeNoiseSd": VOLUME_NOISE_SD,
         "sizeSd": SIZE_SD,
+        "quoteVolume": "close times size times the day's noise",
         "shapeTable": {name: dict(row) for name, row in SHAPE_TABLE.items()},
         "drawOrder": list(DRAW_ORDER),
         "placeboDrawOrder": list(PLACEBO_DRAW_ORDER),
@@ -159,10 +188,12 @@ def symbol_names(n_coins: int) -> tuple[str, ...]:
 class SynthPanel:
     """A synthetic panel and its true parameters.
 
-    `start[i]` is the coin's first day, `end[i]` the first day after its last bar (exclusive), `mean[i]` the mean of
-    its daily return in the formula (for the stressed kind, with the jump adjustment of every coin but BTC),
-    `life[i]` the drawn life before any cut, `delisted[i]` whether the delisting rule ended it, `jumps[d, i]` whether
-    the coin jumped on a day of its life.
+    `start[i]` is the coin's first day, `end[i]` the first day after its last bar (exclusive), `mean[i]` the constant
+    part of the mean of its daily return (the draw of the coin plus the late shift of the stressed kind), `life[i]`
+    the drawn life before any cut, `delisted[i]` whether the delisting rule ended it, `jumps[d, i]` whether the coin
+    jumped on a day of its life, `jump_term[d, i]` the compensated jump term added to that day's return (zero outside
+    the coin's life and for BTC), `drift[d, i]` the moving part of the coin's mean (zero except in the `drifting`
+    kind).
     """
 
     panel: book.Panel
@@ -175,12 +206,14 @@ class SynthPanel:
     life: np.ndarray
     delisted: np.ndarray
     jumps: np.ndarray
+    jump_term: np.ndarray
+    drift: np.ndarray
 
 
 def make_panel(rng: np.random.Generator, kind: str, shape: str) -> SynthPanel:
     """Draw one panel. The order of draws is the one in the module docstring."""
-    if kind not in KINDS:
-        raise ValueError(f"kind must be one of {KINDS}")
+    if kind not in ALL_KINDS:
+        raise ValueError(f"kind must be one of {ALL_KINDS}")
     if shape not in SHAPES:
         raise ValueError(f"shape must be one of {SHAPES}")
     spec = SHAPE_TABLE[shape]
@@ -188,6 +221,7 @@ def make_panel(rng: np.random.Generator, kind: str, shape: str) -> SynthPanel:
     n_early, n_late = spec["early_count"], spec["late_count"]
     n = n_early + n_late
     stressed = kind == "stressed"
+    drifting = kind == "drifting"
 
     start = np.empty(n, dtype=np.int64)
     start[:n_early] = rng.integers(0, spec["early_start_max"] + 1, n_early)
@@ -207,18 +241,24 @@ def make_panel(rng: np.random.Generator, kind: str, shape: str) -> SynthPanel:
     factor = rng.normal(0.0, FACTOR_SD, t_len)
     z = rng.standard_t(T_DF, (t_len, n)) / math.sqrt(T_DF / (T_DF - 2))
 
+    leverage = LEVERAGE if stressed else 0.0
+    alpha = GARCH_ALPHA - leverage / 2.0
     s2 = scale * scale
     omega = GARCH_OMEGA_SHARE * s2
     h = np.zeros(n)
     prev = np.zeros(n)
     eps = np.empty((t_len, n))
+    cond_var = np.empty((t_len, n))
     for t in range(t_len):
-        h = np.where(start == t, s2, omega + GARCH_ALPHA * prev * prev + GARCH_BETA * h)
+        h = np.where(
+            start == t, s2, omega + alpha * prev * prev + leverage * prev * prev * (prev < 0.0) + GARCH_BETA * h
+        )
+        cond_var[t] = h
         prev = np.sqrt(h) * z[t]
         eps[t] = prev
 
     size = np.exp(SIZE_SD * rng.standard_normal(n))
-    quote_volume = size[None, :] * np.exp(VOLUME_NOISE_SD * rng.standard_normal((t_len, n)))
+    noise = np.exp(VOLUME_NOISE_SD * rng.standard_normal((t_len, n)))
     up = np.abs(rng.normal(0.0, EXCURSION_SD, (t_len, n)))
     down = np.minimum(np.abs(rng.normal(0.0, EXCURSION_SD, (t_len, n))), LOW_CAP)
 
@@ -226,15 +266,26 @@ def make_panel(rng: np.random.Generator, kind: str, shape: str) -> SynthPanel:
     in_life = (day >= start[None, :]) & (day < end[None, :])
 
     if stressed:
-        jumps = rng.random((t_len, n)) < JUMP_PROB
-        jumps[:, 0] = False
-        jumps &= in_life
-        mean = mean.copy()
-        mean[1:] -= JUMP_PROB * JUMP_SIZE
+        draws = rng.random((t_len, n))
+        p = np.minimum(JUMP_PROB * cond_var / s2[None, :], JUMP_P_CAP)
+        p[:, 0] = 0.0
+        jumps = (draws < p) & in_life
+        jump_term = JUMP_SIZE * (jumps - p)
     else:
         jumps = np.zeros((t_len, n), dtype=bool)
+        jump_term = np.zeros((t_len, n))
 
-    ret = mean[None, :] + factor[:, None] * beta[None, :] + eps + JUMP_SIZE * jumps
+    drift = np.zeros((t_len, n))
+    if drifting:
+        innov = rng.standard_normal((t_len, n))
+        sd_step = DRIFT_SD * math.sqrt(1.0 - DRIFT_PHI * DRIFT_PHI)
+        cur = DRIFT_SD * innov[0]
+        for t in range(t_len):
+            cur = np.where(start == t, DRIFT_SD * innov[t], DRIFT_PHI * cur + sd_step * innov[t])
+            drift[t] = cur
+        drift[:, 0] = 0.0
+
+    ret = mean[None, :] + drift + factor[:, None] * beta[None, :] + eps + jump_term
     ret = np.clip(ret, RETURN_CLIP[0], RETURN_CLIP[1])
     growth = np.where(in_life, 1.0 + ret, 1.0)
     close = np.cumprod(growth, axis=0)
@@ -251,6 +302,7 @@ def make_panel(rng: np.random.Generator, kind: str, shape: str) -> SynthPanel:
         end = np.where(delisted, first + 1, end)
         in_life = (day >= start[None, :]) & (day < end[None, :])
 
+    quote_volume = close * size[None, :] * noise
     top = np.maximum(opens, close) * (1.0 + up)
     bottom = np.minimum(opens, close) * (1.0 - down)
     nan = np.nan
@@ -279,6 +331,8 @@ def make_panel(rng: np.random.Generator, kind: str, shape: str) -> SynthPanel:
         life=life,
         delisted=delisted,
         jumps=jumps & in_life,
+        jump_term=np.where(in_life, jump_term, 0.0),
+        drift=np.where(in_life, drift, 0.0),
     )
 
 

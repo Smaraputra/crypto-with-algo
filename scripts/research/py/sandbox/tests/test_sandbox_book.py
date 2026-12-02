@@ -1,11 +1,13 @@
 """Tests for sandbox.book, the book library of study X1, on synthetic arrays only.
 
 The tests share no code with the library. The reference book is plain loops over days, tranches and coins with
-dictionaries for holdings, written from the sentences of build brief 21. Hand cases write every number out.
+dictionaries for holdings, written from the sentences of build brief 21, and the reference twin series is plain loops
+over that book, written from point 9 of the study brief. Hand cases write every number out.
 """
 
 from __future__ import annotations
 
+import inspect
 import math
 from typing import Any
 
@@ -15,7 +17,7 @@ import pytest
 
 from r4 import stats as r4_stats
 from r4.costs import COIN_SLIPPAGE_BPS
-from sandbox import book, costs
+from sandbox import book, costs, synth
 from sandbox.measures import HOUR_MS
 
 DAY_MS = 86_400_000
@@ -878,101 +880,504 @@ def test_cost_of_side_takes_the_larger_of_the_tier_and_the_table_value_for_the_t
         book.cost_of_side(panel, rank[:, :3])
 
 
-# The leave-window-out mean.
+# The stale-score twin.
 
 
-def _ref_lwo(r: np.ndarray, j: int, judge_from: int, floor: int) -> tuple[np.ndarray, np.ndarray]:
-    t_len, n = r.shape
-    m = np.full((t_len, n), np.nan)
-    enough = np.zeros((t_len, n), dtype=bool)
-    for d in range(t_len):
-        for i in range(n):
-            days = [k for k in range(judge_from, t_len) if math.isfinite(r[k, i]) and not (d - j <= k <= d)]
-            if len(days) >= floor and len(days) > 0:
-                enough[d, i] = True
-                m[d, i] = sum(r[k, i] for k in days) / len(days)
-    return m, enough
+def _ref_lags(signal: str, length: int, skip: int, h: int, delay: int) -> list[int]:
+    """The stale lags written from the sentence of point 9 of the study brief, with no code of the library."""
+    k = length + skip + h + delay + 1 + (60 if signal == "res" else 0)
+    if length > 30:
+        return [k]
+    return [k, k + (length + skip), k + 2 * (length + skip)]
 
 
-def test_leave_window_out_mean_equals_a_loop() -> None:
-    rng = np.random.default_rng(13)
-    t_len = 120
-    r = rng.normal(0.0, 0.05, (t_len, 4))
-    r[rng.random((t_len, 4)) < 0.1] = np.nan
-    r[:80, 3] = np.nan  # a coin with few days
-    for j in (0, 1, 7, 61, 119, 400):
-        for judge_from in (0, 25):
-            for floor in (1, 30, 250):
-                got_m, got_enough = book.leave_window_out_mean(r, j, judge_from=judge_from, floor=floor)
-                ref_m, ref_enough = _ref_lwo(r, j, judge_from, floor)
-                assert (got_enough == ref_enough).all()
-                _same(got_m, ref_m, atol=1e-12)
-    # Coins with fewer than the floor of days have none; the others do.
-    _, enough = book.leave_window_out_mean(r, 5, floor=60)
-    assert not enough[:, 3].any() and enough[:, 0].any()
+@pytest.mark.parametrize(
+    ("signal", "length", "skip", "h", "delay", "expected"),
+    [
+        ("ret", 1, 0, 1, 0, (3, 4, 5)),
+        ("ret", 1, 0, 1, 1, (4, 5, 6)),
+        ("ret", 30, 0, 1, 0, (32, 62, 92)),
+        ("ret", 30, 0, 7, 0, (38, 68, 98)),
+        ("ret", 30, 0, 7, 1, (39, 69, 99)),
+        ("ret", 31, 0, 7, 0, (39,)),
+        ("ret", 31, 0, 7, 1, (40,)),
+        ("ret", 60, 0, 28, 0, (89,)),
+        ("ret", 60, 0, 28, 1, (90,)),
+        ("ret", 180, 0, 28, 0, (209,)),
+        ("ret", 180, 0, 28, 1, (210,)),
+        ("high", 1, 0, 28, 0, (30, 31, 32)),
+        ("high", 30, 7, 1, 1, (40, 77, 114)),
+        ("high", 180, 7, 1, 0, (189,)),
+        ("res", 1, 0, 1, 0, (63, 64, 65)),
+        ("res", 1, 0, 1, 1, (64, 65, 66)),
+        ("res", 30, 0, 1, 0, (92, 122, 152)),
+        ("res", 31, 0, 1, 0, (93,)),
+        ("res", 60, 0, 28, 1, (150,)),
+        ("res", 180, 0, 28, 0, (269,)),
+        ("res", 180, 0, 28, 1, (270,)),
+        ("placebo", 1, 0, 1, 0, (3, 4, 5)),
+        ("placebo", 180, 0, 28, 1, (210,)),
+    ],
+)
+def test_stale_lags_by_hand(signal: str, length: int, skip: int, h: int, delay: int, expected: tuple[int, ...]) -> None:
+    cell = book.Cell(signal, length, skip, "mom", h, 30, "q5", delay)
+    assert book.stale_lags(cell) == expected
+    assert _ref_lags(signal, length, skip, h, delay) == list(expected)
+    # The direction and the weights do not change the lags.
+    other = book.Cell(signal, length, skip, "rev", h, 100, "rk", delay)
+    assert book.stale_lags(other) == expected
 
 
-def test_a_coin_day_below_the_floor_adds_zero_to_the_drift_free_gross_but_keeps_cost_and_funding() -> None:
-    # Six days from 2020-12-30. R of coin 0 is 0.1 .. 0.6. J = 1 and floor = 5 leave only day 0 with enough days:
-    # its mean is that of days 1 to 5, (0.2 + 0.3 + 0.4 + 0.5 + 0.6) / 5 = 0.4. Coin 1 has too few days everywhere.
-    t_len = 6
-    r = np.full((t_len, 2), np.nan)
-    r[:, 0] = [0.1, 0.2, 0.3, 0.4, 0.5, 0.6]
-    r[:, 1] = [np.nan, np.nan, 0.1, 0.1, 0.1, 0.1]
-    w = np.zeros((t_len, 2))
-    w[:, 0] = 0.5
-    w[2:, 1] = -0.25
-    gross = np.array([0.0, 0.01, 0.02, 0.03, 0.04, 0.05])
-    cost = np.array([0.0, 0.001, 0.002, 0.003, 0.004, 0.005])
-    funding = np.array([0.0, 0.0001, 0.0002, 0.0003, 0.0004, 0.0005])
-    bk = book.Book(
-        gross=gross,
-        cost=cost,
-        funding=funding,
-        W=w,
-        traded=np.zeros((t_len, 2)),
-        exits=np.zeros(t_len, dtype=np.int64),
-        first_invested=0,
+def test_lagged_and_restrict_by_hand() -> None:
+    score = np.array([[1.0, 2.0], [3.0, np.nan], [5.0, 6.0], [7.0, 8.0]])
+    got = book.lagged(score, 2)
+    _same(got, np.array([[np.nan, np.nan], [np.nan, np.nan], [1.0, 2.0], [3.0, np.nan]]))
+    _same(book.lagged(score, 1), np.array([[np.nan, np.nan], [1.0, 2.0], [3.0, np.nan], [5.0, 6.0]]))
+    assert np.isnan(book.lagged(score, 4)).all() and np.isnan(book.lagged(score, 9)).all()
+    assert book.lagged(score, 1).shape == score.shape
+    # Rows 0 and 1 lack lag 2 for both coins. Coin 1 lacks its score at lag 1 on day 2 (row 1 holds NaN) and at lag 2
+    # on day 3 (row 1 again).
+    _same(
+        book.restrict(score, (1, 2)),
+        np.array([[np.nan, np.nan], [np.nan, np.nan], [5.0, np.nan], [7.0, np.nan]]),
     )
-    ser = book.build_series(bk, r, 1, floor=5)
-    # Only day 0 of coin 0 is above the floor: 0.5 * (0.1 - 0.4) = -0.15. Every other coin-day adds exactly zero.
-    np.testing.assert_allclose(ser.drift_free_gross, [-0.15, 0, 0, 0, 0, 0], atol=1e-15)
-    np.testing.assert_allclose(ser.drift_free_net, ser.drift_free_gross - cost - funding, atol=1e-15)
-    assert ser.drift_free_net[3] == pytest.approx(-0.003 - 0.0003, abs=1e-15)
-    np.testing.assert_allclose(ser.gross, gross)
-    np.testing.assert_allclose(ser.net_ex_funding, gross - cost, atol=1e-15)
-    np.testing.assert_allclose(ser.net, gross - cost - funding, atol=1e-15)
-    # Held coin-days: coin 0 on all 6 days, coin 1 on days 2 to 5. Floor coin-days: every held day but day 0.
-    # 2020 holds days 0 and 1 of coin 0 (2 held, 1 under the floor), 2021 holds days 2 to 5 of both coins.
-    assert ser.held_coin_days == 10
-    assert ser.floor_coin_days == 9
-    days = (np.arange(t_len, dtype=np.int64) + 18_626) * DAY_MS  # 2020-12-30 .. 2021-01-04
-    assert pd.Timestamp(int(days[0]), unit="ms").strftime("%Y-%m-%d") == "2020-12-30"
-    assert book.coin_days_by_year(ser, days) == {2020: (2, 1), 2021: (4 + 4, 4 + 4)}
+    # Lag 1 alone: coin 1 on day 2 is missing its lagged score (row 1 holds NaN), and day 3 has both. Day 1 keeps
+    # coin 0 only, because coin 1 has no fresh score there.
+    _same(book.restrict(score, (1,)), np.array([[np.nan, np.nan], [3.0, np.nan], [5.0, np.nan], [7.0, 8.0]]))
+    _same(book.restrict(score, ()), score)
+    with pytest.raises(ValueError):
+        book.lagged(score, 0)
+    with pytest.raises(ValueError):
+        book.lagged(score[0], 1)
+
+
+def _twin_inputs(
+    rng: np.random.Generator,
+) -> tuple[book.Panel, np.ndarray, np.ndarray, dict[str, np.ndarray], dict[str, Any]]:
+    market = _random_market(rng)
+    t_len, n_coins = market["t_len"], market["n_coins"]
+    symbols = [f"C{i:02d}USDT" for i in range(n_coins)]
+    inputs = _random_inputs(rng, t_len, n_coins)
+    panel = _panel_from_arrays(symbols, market["o"], market["c"])
+    r, last = book.daily_returns(panel)
+    return panel, r, last, inputs, market
+
+
+def _twin(
+    panel: book.Panel, r: np.ndarray, last: np.ndarray, inputs: dict[str, np.ndarray], cell: book.Cell
+) -> tuple[book.Book, tuple[book.Book, ...]]:
+    return book.twin_books(
+        panel, r, last, inputs["score"], inputs["rank"], inputs["cost"], inputs["ro"], inputs["ri"], cell=cell
+    )
+
+
+@pytest.mark.parametrize("weights", ["q5", "rk"])
+def test_a_score_constant_over_time_gives_a_tested_gross_of_exactly_zero(weights: str) -> None:
+    rng = np.random.default_rng(81)
+    investing = 0
+    for case in range(10):
+        panel, r, last, inputs, market = _twin_inputs(rng)
+        t_len, n_coins = market["t_len"], market["n_coins"]
+        score = np.tile(rng.normal(0.0, 1.0, n_coins), (t_len, 1))
+        u = [12, 20, 100][case % 3]
+        for h in (1, 7, 28):
+            for delay in (0, 1):
+                cell = book.Cell("ret", 3, 0, "mom", h, u, weights, delay)
+                got = book.twin_books(
+                    panel,
+                    r,
+                    last,
+                    score,
+                    inputs["rank"],
+                    inputs["cost"],
+                    inputs["ro"],
+                    inputs["ri"],
+                    cell=cell,
+                )
+                cell_book, twins = got
+                assert len(twins) == 3
+                series = book.build_series(cell_book, twins)
+                assert series.tested_gross is not None and series.tested_funding is not None
+                assert (series.tested_gross == 0.0).all()
+                assert (series.tested_funding == 0.0).all()
+                assert series.tested_net is not None
+                np.testing.assert_array_equal(series.tested_net, -series.cost)
+                if len(series.gross) and np.abs(series.gross).max() > 0.0:
+                    investing += 1
+    assert investing > 25, "the zero must not come from books that never invest"
+
+
+@pytest.mark.parametrize("delay", [0, 1])
+def test_a_coin_missing_a_lagged_score_has_weight_zero_in_the_cell_and_every_twin(delay: int) -> None:
+    t_len, n_coins, t0 = 60, 12, 40
+    panel, rank = _ranked_panel(n_coins, t_len)
+    cell = book.Cell("ret", 3, 0, "mom", 1, 100, "q5", delay)
+    lags = book.stale_lags(cell)
+    assert lags == (5 + delay, 8 + delay, 11 + delay)  # k = 3 + 0 + 1 + delay + 1, then k + 3 and k + 6
+    base = np.tile(np.arange(float(n_coins), 0.0, -1.0), (t_len, 1))  # coin 0 on top, coin 11 at the bottom
+    r, last = book.daily_returns(panel)
+    zero = np.zeros((t_len, n_coins))
+    fill = t0 + 1 + delay
+
+    def run(score: np.ndarray) -> tuple[book.Book, tuple[book.Book, ...]]:
+        return book.twin_books(panel, r, last, score, rank, zero, zero, zero, cell=cell)
+
+    cell_book, twins = run(base)
+    assert cell_book.W[fill, 0] > 0.0 and all(b.W[fill, 0] > 0.0 for b in twins)
+    for lag in lags:
+        score = base.copy()
+        score[t0 - lag, 0] = np.nan  # the coin lacks this one stale score on the decision day t0
+        cell_book, twins = run(score)
+        assert cell_book.W[fill, 0] == 0.0, lag
+        assert all(b.W[fill, 0] == 0.0 for b in twins), lag
+        # The next coin takes the place at the top: n = 11 candidates, k = 3, so 1 / 6 each on three coins.
+        np.testing.assert_allclose(cell_book.W[fill, 1:4], 0.5 / 3.0, atol=1e-15)
+    # The fresh score missing on t0 has the same effect.
+    score = base.copy()
+    score[t0, 0] = np.nan
+    cell_book, twins = run(score)
+    assert cell_book.W[fill, 0] == 0.0 and all(b.W[fill, 0] == 0.0 for b in twins)
+
+
+@pytest.mark.parametrize("delay", [0, 1])
+def test_the_twin_books_rebuild_on_exactly_the_cells_rebuild_days(delay: int) -> None:
+    h, t_len, n_coins = 7, 150, 12
+    length = 34 - delay  # k = L + H + delay + 1 = 42, a multiple of H, so a stale score has the schedule's phase
+    cell = book.Cell("ret", length, 0, "mom", h, 100, "q5", delay)
+    assert book.stale_lags(cell) == (42,)
+    panel, rank = _ranked_panel(n_coins, t_len)
+    day_number = panel.days // DAY_MS
+    live = day_number % h == 3  # only the tranche with remainder 3 has scores
+    rng = np.random.default_rng(83)
+    score = np.full((t_len, n_coins), np.nan)
+    score[live] = rng.normal(0.0, 1.0, (int(live.sum()), n_coins))
+    r, last = book.daily_returns(panel)
+    zero = np.zeros((t_len, n_coins))
+    cell_book, twins = book.twin_books(panel, r, last, score, rank, zero, zero, zero, cell=cell)
+    expected = {t + 1 + delay for t in range(t_len) if live[t] and t >= 42 and t + 1 + delay < t_len}
+    assert len(expected) >= 10
+    for label, b in (("cell", cell_book), *[(f"twin {j}", w) for j, w in enumerate(twins)]):
+        trading_days = set(np.nonzero(b.traded.sum(axis=1) > 1e-15)[0].tolist())
+        assert trading_days == expected, label
+    # The twin holds different coins from the cell (it reads older scores), so the schedule match is not trivial.
+    assert not np.array_equal(cell_book.W, twins[0].W)
+
+
+def test_mirror_works_for_twin_books_and_rev_is_the_mirror_of_mom() -> None:
+    rng = np.random.default_rng(84)
+    compared = 0
+    for _ in range(8):
+        panel, r, last, inputs, _ = _twin_inputs(rng)
+        for delay in (0, 1):
+            mom = book.Cell("ret", 3, 0, "mom", 7, 20, "q5", delay)
+            rev = book.Cell("ret", 3, 0, "rev", 7, 20, "q5", delay)
+            cell_m, twins_m = _twin(panel, r, last, inputs, mom)
+            cell_r, twins_r = _twin(panel, r, last, inputs, rev)
+            series_m = book.build_series(cell_m, twins_m)
+            series_r = book.build_series(cell_r, twins_r)
+            assert series_m.start == series_r.start
+            assert series_m.tested_gross is not None and series_r.tested_gross is not None
+            assert series_m.tested_funding is not None and series_r.tested_funding is not None
+            np.testing.assert_array_equal(series_r.tested_gross, -series_m.tested_gross)
+            np.testing.assert_array_equal(series_r.tested_funding, -series_m.tested_funding)
+            np.testing.assert_array_equal(series_r.cost, series_m.cost)
+            for a, b in zip(twins_m, twins_r, strict=True):
+                assert not a.cost.any() and not b.cost.any()
+                np.testing.assert_array_equal(b.gross, -a.gross)
+                np.testing.assert_array_equal(b.funding, -a.funding)
+            assert series_m.cost.any() or len(series_m.cost) == 0
+            compared += len(series_m.cost) > 10
+    assert compared >= 8
+    # mirror itself keeps a zero cost at zero and flips gross, funding and the weights.
+    flipped = book.mirror(twins_m[0])
+    assert not flipped.cost.any()
+    np.testing.assert_array_equal(flipped.W, -twins_m[0].W)
+
+
+def test_tested_net_is_the_cell_net_of_funding_less_the_mean_twin_figure_less_the_cell_cost() -> None:
+    rng = np.random.default_rng(85)
+    checked = 0
+    for case in range(10):
+        panel, r, last, inputs, _ = _twin_inputs(rng)
+        for length, direction in ((3, "mom"), (3, "rev"), (31, "mom")):
+            cell = book.Cell("ret", length, 0, direction, 7, 20, "q5", case % 2)
+            cell_book, twins = _twin(panel, r, last, inputs, cell)
+            series = book.build_series(cell_book, twins)
+            if len(series.gross) == 0:
+                continue
+            b = series.start
+            assert cell_book.cost.any() and cell_book.funding.any()
+            assert all(not w.cost.any() for w in twins) and any(w.funding.any() for w in twins)
+            expected = (
+                (cell_book.gross - cell_book.funding)[b:]
+                - np.mean([(w.gross - w.funding)[b:] for w in twins], axis=0)
+                - cell_book.cost[b:]
+            )
+            assert series.tested_net is not None
+            np.testing.assert_allclose(series.tested_net, expected, rtol=0.0, atol=1e-12)
+            np.testing.assert_allclose(
+                series.net, (cell_book.gross - cell_book.funding - cell_book.cost)[b:], atol=1e-15
+            )
+            checked += 1
+    assert checked >= 20
+
+
+def _ref_twin_series(
+    market: dict[str, Any],
+    inputs: dict[str, np.ndarray],
+    symbols: list[str],
+    day_number: np.ndarray,
+    *,
+    signal: str,
+    length: int,
+    skip: int,
+    h: int,
+    u: int,
+    weights: str,
+    delay: int,
+    direction: str,
+    judge_from: int,
+) -> dict[str, np.ndarray] | None:
+    """The tested series by plain loops. It shares no code with `twin_books` or `build_series`."""
+    lags = _ref_lags(signal, length, skip, h, delay)
+    t_len, n_coins = market["o"].shape
+    sl = inputs["score"].tolist()
+    nan = math.nan
+    fresh = [[nan] * n_coins for _ in range(t_len)]
+    for t in range(t_len):
+        for i in range(n_coins):
+            if math.isfinite(sl[t][i]) and all(t - lag >= 0 and math.isfinite(sl[t - lag][i]) for lag in lags):
+                fresh[t][i] = sl[t][i]
+    common = {"h": h, "u": u, "weights": weights, "delay": delay}
+    o, c = market["o"], market["c"]
+    cell_ref = _ref_book(
+        o, c, np.array(fresh), inputs["rank"], inputs["cost"], inputs["ro"], inputs["ri"], day_number, symbols, **common
+    )
+    zero_cost = np.zeros((t_len, n_coins))
+    twin_refs = []
+    for lag in lags:
+        stale = [[sl[t - lag][i] if math.isfinite(fresh[t][i]) else nan for i in range(n_coins)] for t in range(t_len)]
+        twin_refs.append(
+            _ref_book(
+                o,
+                c,
+                np.array(stale),
+                inputs["rank"],
+                zero_cost,
+                inputs["ro"],
+                inputs["ri"],
+                day_number,
+                symbols,
+                **common,
+            )
+        )
+    firsts = [b["first_invested"] for b in (cell_ref, *twin_refs)]
+    if any(f is None for f in firsts):
+        return None
+    begin = max(max(firsts), judge_from)
+    sign = -1.0 if direction == "rev" else 1.0
+    tested_gross, tested_funding, tested_net = [], [], []
+    for d in range(begin, t_len):
+        gross = sign * cell_ref["gross"][d]
+        funding = sign * cell_ref["funding"][d]
+        twin_gross = sum(sign * b["gross"][d] for b in twin_refs) / len(twin_refs)
+        twin_funding = sum(sign * b["funding"][d] for b in twin_refs) / len(twin_refs)
+        tested_gross.append(gross - twin_gross)
+        tested_funding.append(funding - twin_funding)
+        tested_net.append(gross - twin_gross - (funding - twin_funding) - cell_ref["cost"][d])
+    return {
+        "begin": np.array([begin]),
+        "tested_gross": np.array(tested_gross),
+        "tested_funding": np.array(tested_funding),
+        "tested_net": np.array(tested_net),
+    }
+
+
+def test_the_twin_series_equals_a_slow_loop_on_the_forty_ragged_panels() -> None:
+    rng = np.random.default_rng(20261203)  # the panels of the reference test of the book
+    compared = 0
+    nonzero = 0
+    for case in range(40):
+        market = _random_market(rng)
+        t_len, n_coins = market["t_len"], market["n_coins"]
+        symbols = [f"C{i:02d}USDT" for i in range(n_coins)]
+        inputs = _random_inputs(rng, t_len, n_coins)
+        panel = _panel_from_arrays(symbols, market["o"], market["c"])
+        r, last = book.daily_returns(panel)
+        u = [12, 20, 100][case % 3]
+        length = (1, 3, 31)[case % 3]
+        skip = case % 2
+        direction = "rev" if case % 2 else "mom"
+        judge_from = (0, 4, 9)[case % 3]
+        day_number = panel.days // DAY_MS
+        for h in (1, 7, 28):
+            for weights in ("q5", "rk"):
+                for delay in (0, 1):
+                    cell = book.Cell("ret", length, skip, direction, h, u, weights, delay)
+                    cell_book, twins = _twin(panel, r, last, inputs, cell)
+                    got = book.build_series(cell_book, twins, judge_from=judge_from)
+                    ref = _ref_twin_series(
+                        market,
+                        inputs,
+                        symbols,
+                        day_number,
+                        signal="ret",
+                        length=length,
+                        skip=skip,
+                        h=h,
+                        u=u,
+                        weights=weights,
+                        delay=delay,
+                        direction=direction,
+                        judge_from=judge_from,
+                    )
+                    label = (case, h, weights, delay)
+                    if ref is None:
+                        assert len(got.gross) == 0, label
+                        continue
+                    assert got.start == int(ref["begin"][0]), label
+                    for name in ("tested_gross", "tested_funding", "tested_net"):
+                        np.testing.assert_allclose(
+                            getattr(got, name), ref[name], rtol=0.0, atol=1e-12, err_msg=str(label)
+                        )
+                    compared += 1
+                    nonzero += int(np.abs(ref["tested_gross"]).max(initial=0.0) > 1e-9)
+    assert compared > 150
+    assert nonzero > 100
 
 
 def test_build_series_start_judge_from_and_never_invested() -> None:
     t_len = 8
-    r = np.full((t_len, 1), 0.01)
-    base = {
-        "gross": np.arange(t_len, dtype=float),
+    shared = {
         "cost": np.zeros(t_len),
-        "funding": np.zeros(t_len),
         "W": np.ones((t_len, 1)),
         "traded": np.zeros((t_len, 1)),
         "exits": np.zeros(t_len, dtype=np.int64),
     }
-    bk = book.Book(first_invested=3, **base)
-    assert book.build_series(bk, r, 1, floor=1).start == 3
-    assert book.build_series(bk, r, 1, floor=1, judge_from=5).start == 5
-    ser = book.build_series(bk, r, 1, floor=1, start=1)
-    assert ser.start == 1 and len(ser.gross) == 7
-    # A series from a start earlier than the first invested day counts the flat days as the book's own zeros.
-    never = book.build_series(book.Book(first_invested=None, **base), r, 1, floor=1)
-    assert len(never.gross) == 0 and never.held_coin_days == 0
-    assert len(book.build_series(book.Book(first_invested=None, **base), r, 1, floor=1, start=2).gross) == 6
+    cell = book.Book(gross=np.arange(t_len, dtype=float), funding=np.full(t_len, 0.5), first_invested=3, **shared)
+    early = book.Book(gross=np.full(t_len, 1.0), funding=np.full(t_len, 0.25), first_invested=2, **shared)
+    late = book.Book(gross=np.full(t_len, 2.0), funding=np.full(t_len, 0.125), first_invested=5, **shared)
+    # The series starts on the latest first invested day of the cell and its twin books.
+    ser = book.build_series(cell, (early, late))
+    assert ser.start == 5 and len(ser.gross) == 3
+    np.testing.assert_allclose(ser.tested_gross, np.array([5.0, 6.0, 7.0]) - 1.5, atol=1e-15)
+    np.testing.assert_allclose(ser.tested_funding, 0.5 - (0.25 + 0.125) / 2, atol=1e-15)
+    np.testing.assert_allclose(ser.tested_net, ser.tested_gross - ser.tested_funding, atol=1e-15)
+    np.testing.assert_allclose(ser.gross, [5.0, 6.0, 7.0])
+    np.testing.assert_allclose(ser.net, ser.gross - 0.5, atol=1e-15)
+    assert ser.held_coin_days == 3
+    # Not before judge_from.
+    assert book.build_series(cell, (early,), judge_from=6).start == 6
+    assert book.build_series(cell, (early,), judge_from=1).start == 3
+    # An explicit start earlier than the first invested day counts the flat days as the books' own values.
+    assert len(book.build_series(cell, (early, late), start=1).gross) == 7
+    # With no twin book (a control) the tested fields are None.
+    control = book.build_series(cell, ())
+    assert control.start == 3 and control.tested_gross is None
+    assert control.tested_funding is None and control.tested_net is None
+    # A book that never invests, the cell or a twin, gives an empty series unless a start is given.
+    never = book.Book(gross=np.zeros(t_len), funding=np.zeros(t_len), first_invested=None, **shared)
+    for args in ((never, (early,)), (cell, (never,)), (cell, (early, never))):
+        empty = book.build_series(*args)
+        assert len(empty.gross) == 0 and empty.held_coin_days == 0
+        assert empty.tested_gross is not None and len(empty.tested_gross) == 0
+    assert len(book.build_series(never, (), start=2).gross) == 6
     with pytest.raises(ValueError):
-        book.build_series(bk, r, 1, start=9)
+        book.build_series(cell, (early,), start=9)
+    with pytest.raises(ValueError):
+        book.build_series(cell, (early,), judge_from=-1)
+    short = book.Book(
+        gross=np.zeros(5),
+        funding=np.zeros(5),
+        first_invested=1,
+        cost=np.zeros(5),
+        W=np.ones((5, 1)),
+        traded=np.zeros((5, 1)),
+        exits=np.zeros(5, dtype=np.int64),
+    )
+    with pytest.raises(ValueError):
+        book.build_series(cell, (short,))
+
+
+def test_twin_books_refuse_an_equal_weight_cell() -> None:
+    panel, rank = _ranked_panel(10, 40)
+    r, last = book.daily_returns(panel)
+    zero = np.zeros((40, 10))
+    with pytest.raises(ValueError, match="twin"):
+        book.twin_books(
+            panel, r, last, zero, rank, zero, zero, zero, cell=book.Cell("ret", 1, 0, "mom", 1, 10, "ew", 0)
+        )
+
+
+def test_a_sealed_shaped_panel_takes_its_stale_scores_at_the_span_start_from_warm_up_bars() -> None:
+    sp = synth.make_panel(np.random.default_rng([7_654_321, 90, 0]), "independent", "sealed")
+    panel = sp.panel
+    judge_from = sp.judge_from
+    assert judge_from == 520 and panel.open.shape[0] == 1_189
+    r, last = book.daily_returns(panel)
+    rank = book.decision_ranks(panel)
+    zero = book.zero_cost(panel)
+    ro, ri = book.zero_funding(panel)
+    for length, h, delay in ((30, 7, 0), (30, 1, 1), (180, 7, 0)):
+        cell = book.Cell("ret", length, 0, "mom", h, 100, "q5", delay)
+        score = book.signal(panel, "ret", length, 0)
+        lags = book.stale_lags(cell)
+        cell_book, twins = book.twin_books(panel, r, last, score, rank, zero, ro, ri, cell=cell)
+        # Every book is already invested before the first judged day, from warm-up bars alone.
+        assert all(b.first_invested is not None and b.first_invested < judge_from for b in (cell_book, *twins))
+        series = book.build_series(cell_book, twins, judge_from=judge_from)
+        assert series.start == judge_from
+        for name in ("gross", "cost", "funding", "net", "tested_gross", "tested_funding", "tested_net"):
+            assert len(getattr(series, name)) == 1_189 - judge_from == 669
+            assert np.isfinite(getattr(series, name)).all()
+        np.testing.assert_array_equal(series.gross, cell_book.gross[judge_from:])
+        # The decision behind the first judged day is made on day judge_from - 1 - delay, and every stale row it
+        # reads lies before judge_from.
+        decision = judge_from - 1 - delay
+        restricted = book.restrict(score, lags)
+        assert np.isfinite(restricted[decision]).sum() >= book.MIN_CANDIDATES
+        assert all(decision - lag < judge_from for lag in lags)
+        assert np.isfinite(score[decision - max(lags)]).sum() >= 1
+        assert cell_book.W[judge_from].any() and all(b.W[judge_from].any() for b in twins)
+    # A judge_from later than the first invested day moves the start and nothing earlier appears.
+    later = book.build_series(cell_book, twins, judge_from=700)
+    assert later.start == 700 and len(later.tested_gross) == 489
+    np.testing.assert_array_equal(later.tested_gross, series.tested_gross[180:])
+
+
+def test_res_at_the_longest_setting_is_judged_on_every_day_of_a_sealed_panel() -> None:
+    cell = book.Cell("res", 180, 0, "mom", 28, 100, "q5", 0)
+    starts = {"independent": [], "stressed": []}
+    for kind in starts:
+        for i in range(10):
+            sp = synth.make_panel(np.random.default_rng([7_654_321, 92, i]), kind, "sealed")
+            panel = sp.panel
+            r, last = book.daily_returns(panel)
+            rank = book.decision_ranks(panel)
+            zero = book.zero_cost(panel)
+            ro, ri = book.zero_funding(panel)
+            score = book.signal(panel, "res", 180, 0)
+            cell_book, twins = book.twin_books(panel, r, last, score, rank, zero, ro, ri, cell=cell)
+            series = book.build_series(cell_book, twins, judge_from=sp.judge_from)
+            starts[kind].append(series.start)
+            if kind == "independent":
+                assert series.start == sp.judge_from == 520
+                assert len(series.tested_net) == 669
+    assert starts["independent"] == [520] * 10
+    # Observed on these ten stressed panels too (delisting follows a fall, yet at least ten seasoned candidates remain
+    # on the first judged day), so the same start is asserted there.
+    assert starts["stressed"] == [520] * 10
+
+
+def test_the_default_mean_block_is_five() -> None:
+    for fn in (book.bootstrap_indices, book.bootstrap_indices_fast):
+        assert inspect.signature(fn).parameters["mean_block"].default == 5.0
+    t_len = 600
+    fast = book.bootstrap_indices_fast(t_len, 800, np.random.default_rng(6))
+    slow = book.bootstrap_indices(t_len, 200, np.random.default_rng(6))
+    for sample in (fast, slow):
+        step = (sample[:, 1:] == (sample[:, :-1] + 1) % t_len).mean()
+        assert step == pytest.approx((1.0 - 1.0 / 5.0) + (1.0 / 5.0) / t_len, abs=0.006)
 
 
 # Funding arrays.
@@ -1071,7 +1476,7 @@ def test_bootstrap_indices_follow_the_r4_function_in_order_and_bootstrap_p_equal
     assert indices.shape == (n_resamples, t_len) and indices.dtype == np.int64
     generator = np.random.default_rng(99)
     for b in range(n_resamples):
-        assert (indices[b] == r4_stats.stationary_bootstrap_indices(t_len, 20.0, generator)).all()
+        assert (indices[b] == r4_stats.stationary_bootstrap_indices(t_len, 5.0, generator)).all()
     p, t_obs = book.bootstrap_p(x, indices)
     centred = x - x.mean()
     null = [_formula_t(centred[indices[b]]) for b in range(n_resamples)]
@@ -1131,47 +1536,41 @@ def test_sign_blocks_sign_flip_p_equals_a_loop_and_cell_rng() -> None:
     assert (a == b).all() and not (a == c).all() and not (a == d).all()
 
 
-# The level of the drift-free statistic under no edge.
+# The level of the tested statistic under no edge.
 
 
-def test_level_of_the_drift_free_gross_leave_window_out_against_the_whole_span_mean() -> None:
-    rng = np.random.default_rng(2026)
-    t_len, n_coins = 700, 40
-    cell = book.Cell("ret", 60, 0, "mom", 7, 30, "q5", 0)
-    rank = np.tile(np.arange(1.0, n_coins + 1.0), (t_len, 1))
-    zero = np.zeros((t_len, n_coins))
-    symbols = [f"C{i:02d}USDT" for i in range(n_coins)]
-    t_lwo = []
-    t_whole = []
-    for _ in range(120):
-        mu = rng.normal(0.0, 0.002, n_coins)
-        logp = np.vstack([np.zeros(n_coins), np.cumsum(mu + 0.05 * rng.standard_normal((t_len, n_coins)), axis=0)])
-        o, c = np.exp(logp[:-1]), np.exp(logp[1:])
-        panel = _panel_from_arrays(symbols, o, c)
+def test_level_of_the_tested_gross_on_sealed_independent_panels_with_unequal_coin_means() -> None:
+    cell = book.Cell("ret", 30, 0, "mom", 1, 100, "q5", 0)
+    t_values = []
+    for i in range(60):
+        sp = synth.make_panel(np.random.default_rng([7_654_321, 91, i]), "independent", "sealed")
+        panel = sp.panel
         r, last = book.daily_returns(panel)
-        score = book.signal(panel, "ret", 60, 0)
-        bk = book.run_book(panel, r, last, score, rank, zero, zero, zero, H=7, U=30, weights="q5", delay=0)
-        ser = book.build_series(bk, r, book.window_j(cell))
-        t_lwo.append(book.t_stat(ser.drift_free_gross))
-        whole_mean = r.mean(axis=0)
-        t_whole.append(book.t_stat((bk.W[ser.start :] * (r[ser.start :] - whole_mean)).sum(axis=1)))
-    assert abs(float(np.mean(t_lwo))) < 0.30
-    assert float(np.mean(t_whole)) < -0.5
+        rank = book.decision_ranks(panel)
+        zero = book.zero_cost(panel)
+        ro, ri = book.zero_funding(panel)
+        score = book.signal(panel, "ret", 30, 0)
+        cell_book, twins = book.twin_books(panel, r, last, score, rank, zero, ro, ri, cell=cell)
+        series = book.build_series(cell_book, twins, judge_from=sp.judge_from)
+        assert series.tested_gross is not None and len(series.tested_gross) == 669
+        t_values.append(book.t_stat(series.tested_gross))
+    t_arr = np.asarray(t_values)
+    assert np.isfinite(t_arr).all()
+    # The bound is three standard errors of the mean of 60 plain t values: 3 * 1.16 / sqrt(60) = 0.45, with 1.16 a
+    # generous standard deviation for one t (a t of a series with no edge has a standard deviation near 1, a little
+    # more with the fat tails of these panels, so the bound is not loose by much).
+    assert float(t_arr.std(ddof=1)) < 1.3
+    assert abs(float(t_arr.mean())) < 0.45
 
 
-# Cell, id and J.
+# Cell and id.
 
 
-def test_cell_id_and_window_j() -> None:
+def test_cell_id() -> None:
     res = book.Cell("res", 30, 7, "rev", 28, 100, "rk", 1)
     assert book.cell_id(res) == "x1-res-L30-S7-rev-H28-U100-rk-d1"
-    assert book.window_j(res) == max(30 + 7 + 60, 61) + 28 + 1 + 1
     ret = book.Cell("ret", 90, 0, "mom", 7, 30, "q5", 0)
     assert book.cell_id(ret) == "x1-ret-L90-S0-mom-H7-U30-q5-d0"
-    assert book.window_j(ret) == max(90, 61) + 7 + 0 + 1
-    short = book.Cell("high", 1, 0, "mom", 1, 30, "q5", 0)
-    assert book.window_j(short) == 61 + 1 + 0 + 1
-    assert book.window_j(book.Cell("placebo", 1, 0, "mom", 28, 30, "ew", 1)) == 61 + 28 + 1 + 1
     with pytest.raises(ValueError):
         book.Cell("x", 1, 0, "mom", 1, 30, "q5", 0)
     with pytest.raises(ValueError):
