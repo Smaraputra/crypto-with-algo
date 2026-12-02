@@ -296,22 +296,28 @@ def _build_pulls(
     perp: dict[str, pd.DataFrame] | None = None,
     without: dict[str, tuple[str, ...]] | None = None,
     daily: dict[str, pd.DataFrame] | None = None,
+    spot: dict[str, pd.DataFrame] | None = None,
+    spot_daily: dict[str, pd.DataFrame] | None = None,
 ) -> dict[str, Path]:
     """The five pulled folders, by dataset id, holding the same bars as `_build_export` unless `perp` says otherwise.
 
     `perp` maps a coin to its hourly perp bars (the pulled 1d bars are their aggregate unless `daily` gives a coin's
-    perp 1d bars). `without` maps a dataset id to the coins that the folder leaves out.
+    perp 1d bars). `spot` and `spot_daily` do the same for the spot folders, and a coin's spot 1d bars are the
+    aggregate of the hourly bars that lie on the hour grid unless `spot_daily` gives them. `without` maps a dataset id
+    to the coins that the folder leaves out.
     """
     left_out = without or {}
     perp_frames = {symbol: _series(symbol)[1] for symbol in SYMBOLS} | (perp or {})
-    spot_frames = {symbol: _series(symbol)[0] for symbol in SYMBOLS}
+    spot_frames = {symbol: _series(symbol)[0] for symbol in SYMBOLS} | (spot or {})
     folders: dict[str, Path] = {}
     for market, frames in (("um", perp_frames), ("spot", spot_frames)):
         for interval in ("1h", "1d"):
             dataset = f"{market}-{interval}"
-            given = (daily or {}) if dataset == "um-1d" else {}
+            given = (daily or {}) if dataset == "um-1d" else (spot_daily or {}) if dataset == "spot-1d" else {}
             kept = {
-                symbol: frame if interval == "1h" else given.get(symbol, resample(frame, "1h", "1d")[0])
+                symbol: frame
+                if interval == "1h"
+                else given.get(symbol, resample(frame[frame["openTime"] % HOUR_MS == 0], "1h", "1d")[0])
                 for symbol, frame in frames.items()
                 if symbol not in left_out.get(dataset, ())
             }
@@ -335,6 +341,7 @@ def _config(export: Path, pulls: dict[str, Path], timeframes: list[str], **chang
         "d3_draws_1h": 100,
         "nulls": list(NULLS),
         "perp_start_source": "the synthetic fixture: the first perp bar of every coin",
+        "vol_split": True,
     }
     config.update(changes)
     if "perp_start" not in changes:
@@ -1138,7 +1145,7 @@ def test_5_weekly_segments_without_episodes_still_make_the_tables(
 ) -> None:
     settings, data, inputs = _loaded(export, pulls, tmp_path / "run", ["1w"])
 
-    tables = m1_atlas._describe(data, inputs)
+    tables = m1_atlas._describe(data, inputs, True)
     outcomes = {
         (null, *key): [m1_atlas.surrogate_draw(inputs, settings.seed, m1_atlas.DrawTask(*key, 0, True, null))]
         for null in NULLS
@@ -1790,7 +1797,7 @@ def planted(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, dict[str, P
     return export_dir, folders
 
 
-def test_9_preflight_prints_five_blocks_of_counts_and_computes_nothing_else(
+def test_9_preflight_prints_six_blocks_of_counts_and_computes_nothing_else(
     planted: tuple[Path, dict[str, Path]],
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1819,6 +1826,7 @@ def test_9_preflight_prints_five_blocks_of_counts_and_computes_nothing_else(
     headings = [
         "Bars per coin, market and timeframe",
         "Perp bars of the pulls and the export",
+        "Spot bars off their grid, dropped",
         "1d closes against the 23:00 UTC 1h close of the same day",
         "Perp start per coin",
         "Segments, a coin is in with at least 2 bars",
@@ -1827,7 +1835,7 @@ def test_9_preflight_prints_five_blocks_of_counts_and_computes_nothing_else(
     assert positions == sorted(positions)
     assert all(lines[position - 1] == "" for position in positions[1:])
     blocks = [lines[a + 1 : b - 1] for a, b in zip(positions, [*positions[1:], len(lines) + 1], strict=True)]
-    bars, overlay, closes, starts, segments = blocks
+    bars, overlay, off_grid, closes, starts, segments = blocks
 
     first, last = "2021-02-13T00:00:00Z", "2021-05-04T00:00:00Z"
     assert len(bars) == 2 * 2 * 2  # two coins, two eras, the two configured timeframes
@@ -1855,6 +1863,8 @@ def test_9_preflight_prints_five_blocks_of_counts_and_computes_nothing_else(
         f"ETHUSDT perp 1h: 1920 pulled, 1920 also in the export, 0 differ {tail}",
         f"ETHUSDT perp 1d: 80 pulled, 80 also in the export, 0 differ {tail}",
     ]
+
+    assert off_grid == ["No spot bar is off its grid."]
 
     what = "days have a 1d close that differs from the close of the 23:00 UTC 1h bar"
     assert closes == [
@@ -1962,3 +1972,317 @@ def test_9_the_daily_close_is_compared_with_the_close_of_the_2300_hour_of_the_sa
 
     assert m1_atlas.day_close_mismatches(daily, hourly) == (1, 3)
     assert m1_atlas.day_close_mismatches(daily, hourly.iloc[:0]) == (0, 0)
+
+
+# 10. Spot bars off their grid, and the withheld volatility split.
+
+OFF_GRID_MS = 28 * 60_000 + 14_800  # the exchange came back from an outage 28 minutes and 14.8 seconds past the hour
+OFF_SHARED_HOURS = (5, 6)  # the off-grid bar shares its hour with a regular bar
+OFF_ALONE_HOURS = (10, 11, 300)  # the regular bar of the hour is absent
+OFF_FIRST_UTC = "2021-01-04T05:28:14Z"
+OFF_LAST_UTC = "2021-01-16T12:28:14Z"
+OFF_DAY_MS = START_MS + 3 * DAY_MS + 13 * HOUR_MS  # a spot 1d bar that opens at 13:00 UTC
+OFF_DAY_UTC = "2021-01-07T13:00:00Z"
+OFF_BTC_1H = f"BTCUSDT spot 1h: 5 bars off the 1h grid dropped, {OFF_FIRST_UTC} to {OFF_LAST_UTC}"
+OFF_BTC_1D = f"BTCUSDT spot 1d: 1 bars off the 1d grid dropped, {OFF_DAY_UTC} to {OFF_DAY_UTC}"
+NO_OFF_GRID = "No spot bar is off its grid."
+WITHHELD = (
+    "The volatility tercile is withheld in this run (owner, 2026-12-02: the hold on volatility states of the ten "
+    "signal coins until the result of `horizon-v1` is committed covers this split). `volTercile` is empty in the "
+    "catalogue, Table 2 has its year rows only, and no volatility state of any coin was computed."
+)
+
+
+def _with_off_grid_bars() -> tuple[pd.DataFrame, pd.DataFrame]:
+    """BTCUSDT's hourly spot bars with five off-grid bars planted, and its spot 1d bars with one more.
+
+    Two off-grid hourly bars lie in an hour that keeps its regular bar, three lie in an hour whose regular bar is
+    absent. The off-grid bars hold the values of the regular bar of their hour, so that a bar that is kept can be
+    told from one that is not by its time only.
+    """
+    clean = _series("BTCUSDT")[0]
+    hours = (*OFF_SHARED_HOURS, *OFF_ALONE_HOURS)
+    off = clean[clean["openTime"].isin([START_MS + h * HOUR_MS for h in hours])].copy()
+    off["openTime"] = off["openTime"] + OFF_GRID_MS
+    kept = clean[~clean["openTime"].isin([START_MS + h * HOUR_MS for h in OFF_ALONE_HOURS])]
+    hourly = pd.concat([kept, off], ignore_index=True).sort_values("openTime").reset_index(drop=True)
+    daily = resample(clean, "1h", "1d")[0]
+    stray = daily[daily["openTime"] == START_MS + 3 * DAY_MS].copy()
+    stray["openTime"] = OFF_DAY_MS
+    return hourly, pd.concat([daily, stray], ignore_index=True).sort_values("openTime").reset_index(drop=True)
+
+
+@pytest.fixture(scope="module")
+def off_grid(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, dict[str, Path]]:
+    hourly, daily = _with_off_grid_bars()
+    export_dir = _build_export(tmp_path_factory.mktemp("m1-off-export"))
+    folders = _build_pulls(
+        tmp_path_factory.mktemp("m1-off-pulls"), spot={"BTCUSDT": hourly}, spot_daily={"BTCUSDT": daily}
+    )
+    return export_dir, folders
+
+
+def test_10_off_grid_spot_bars_are_dropped_counted_and_never_moved(
+    off_grid: tuple[Path, dict[str, Path]], tmp_path: Path
+) -> None:
+    export_dir, folders = off_grid
+
+    settings, data, _ = _loaded(export_dir, folders, tmp_path / "run", ["4h"])
+
+    btc, eth = data["BTCUSDT"], data["ETHUSDT"]
+    first = START_MS + OFF_SHARED_HOURS[0] * HOUR_MS + OFF_GRID_MS
+    last = START_MS + OFF_ALONE_HOURS[-1] * HOUR_MS + OFF_GRID_MS
+    assert btc.off_grid == {
+        "1h": m1_atlas.OffGrid(dropped=5, first=first, last=last),
+        "1d": m1_atlas.OffGrid(dropped=1, first=OFF_DAY_MS, last=OFF_DAY_MS),
+    }
+    assert eth.off_grid == {tf: m1_atlas.OffGrid(dropped=0, first=None, last=None) for tf in ("1h", "1d")}
+
+    # Every regular bar is kept, with its own values and time. Only the hours without a regular bar are empty.
+    clean = _series("BTCUSDT")[0]
+    expected = clean[
+        (clean["openTime"] < PERP_START_MS) & ~clean["openTime"].isin([START_MS + h * HOUR_MS for h in OFF_ALONE_HOURS])
+    ]
+    spot_1h = btc.bars["spot"]["1h"]
+    assert (spot_1h["openTime"] % HOUR_MS == 0).all()
+    pd.testing.assert_frame_equal(spot_1h, expected.reset_index(drop=True)[BAR_COLUMN_LIST])
+    assert m1_atlas.missing_steps(spot_1h, HOUR_MS) == len(OFF_ALONE_HOURS)
+    assert len(spot_1h) == ERA_BARS["1h"][0] - len(OFF_ALONE_HOURS)
+
+    # The 4h bars are built from the bars that are left: a bucket with an empty hour is dropped (hours 10 and 11 share
+    # one, hour 300 is in another).
+    spot_4h = btc.bars["spot"]["4h"]
+    pd.testing.assert_frame_equal(spot_4h, resample(spot_1h, "1h", "4h")[0][BAR_COLUMN_LIST])
+    assert len(spot_4h) == ERA_BARS["4h"][0] - 2
+    assert (btc.bars["spot"]["1d"]["openTime"] % DAY_MS == 0).all()
+    assert OFF_DAY_MS not in set(btc.bars["spot"]["1d"]["openTime"])
+    # The coin without planted bars is as before.
+    assert len(eth.bars["spot"]["1h"]) == ERA_BARS["1h"][0]
+
+    table = m1_atlas._data_table(data, settings)
+    spot = table[table["era"] == "spot"].set_index(["symbol", "timeframe"])["offGridDropped"]
+    assert spot[("BTCUSDT", "1h")] == 5 and spot[("BTCUSDT", "1d")] == 1
+    assert spot[("ETHUSDT", "1h")] == 0 and spot[("ETHUSDT", "1d")] == 0
+    # Not a pulled spot series, not a spot row: empty.
+    assert spot[("BTCUSDT", "4h")] is pd.NA or pd.isna(spot[("BTCUSDT", "4h")])
+    assert table[table["era"] == "perp"]["offGridDropped"].isna().all()
+    assert str(table["offGridDropped"].dtype) == "Int64"
+
+
+def test_10_the_off_grid_count_is_printed_in_the_header_time_and_preflight(
+    off_grid: tuple[Path, dict[str, Path]],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    small_floor: None,
+) -> None:
+    export_dir, folders = off_grid
+    monkeypatch.delenv(m1_atlas.WORKERS_ENV, raising=False)
+    config_file = tmp_path / "config.json"
+    config_file.write_text(json.dumps(_config(export_dir, folders, ["1d"])), encoding="utf-8")
+    _, data, _ = _loaded(export_dir, folders, tmp_path / "run", ["1d"])
+
+    header = m1_atlas._bars_header(data)
+
+    assert header[2:] == [OFF_BTC_1H, OFF_BTC_1D]
+    assert len(header) == 4
+
+    assert m1_atlas.main(["time", "--config", str(config_file)]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[4:6] == [OFF_BTC_1H, OFF_BTC_1D]
+    assert lines[6].startswith("perp 1d: ")
+
+    assert m1_atlas.main(["preflight", "--config", str(config_file)]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    heading = lines.index("Spot bars off their grid, dropped")
+    assert lines[heading - 1] == "" and lines[heading + 1 : heading + 4] == [OFF_BTC_1H, OFF_BTC_1D, ""]
+    assert lines[heading + 4] == "1d closes against the 23:00 UTC 1h close of the same day"
+    assert lines.index("Perp bars of the pulls and the export") < heading
+    assert NO_OFF_GRID not in lines
+    # The dropped hours are part of the missing steps of the series.
+    assert (
+        f"BTCUSDT spot 1h: {ERA_BARS['1h'][0] - 3} bars, first open 2021-01-04T00:00:00Z, last close "
+        "2021-02-13T00:00:00Z, 3 missing steps, 0 flat zero-volume bars, not a configured timeframe"
+    ) in lines
+
+
+def test_10_without_an_off_grid_spot_bar_the_count_is_zero_and_preflight_says_so(
+    export: Path,
+    pulls: dict[str, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    small_floor: None,
+) -> None:
+    monkeypatch.delenv(m1_atlas.WORKERS_ENV, raising=False)
+    config_file = tmp_path / "config.json"
+    config_file.write_text(json.dumps(_config(export, pulls, ["1d"])), encoding="utf-8")
+    settings, data, _ = _loaded(export, pulls, tmp_path / "run", ["1d"])
+
+    for coin in data.values():
+        assert coin.off_grid == {tf: m1_atlas.OffGrid(dropped=0, first=None, last=None) for tf in ("1h", "1d")}
+    table = m1_atlas._data_table(data, settings)
+    spot = table[(table["era"] == "spot") & table["timeframe"].isin(["1h", "1d"])]
+    assert len(spot) == 4 and (spot["offGridDropped"] == 0).all()
+    # Nothing is added to the header or to the output of `time`.
+    assert len(m1_atlas._bars_header(data)) == 2
+    assert m1_atlas.main(["time", "--config", str(config_file)]) == 0
+    assert capsys.readouterr().out.splitlines()[4].startswith("perp 1d: ")
+
+    assert m1_atlas.main(["preflight", "--config", str(config_file)]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    heading = lines.index("Spot bars off their grid, dropped")
+    assert lines[heading + 1 : heading + 3] == [NO_OFF_GRID, ""]
+    assert not any("off the" in line and "grid dropped" in line for line in lines)
+
+
+def test_10_an_off_grid_perp_bar_is_still_refused(tmp_path: Path) -> None:
+    perp = _series("BTCUSDT")[1]
+    stray = perp[perp["openTime"] == PERP_START_MS + 5 * HOUR_MS].copy()
+    stray["openTime"] = stray["openTime"] + OFF_GRID_MS
+    crooked = pd.concat([perp, stray], ignore_index=True).sort_values("openTime").reset_index(drop=True)
+    export_dir = _build_export(tmp_path / "export")
+    folders = _build_pulls(tmp_path / "pulls", perp={"BTCUSDT": crooked})
+
+    with pytest.raises(ValueError, match=r"openTime values must be aligned to 1h"):
+        _loaded(export_dir, folders, tmp_path / "run", ["4h"])
+
+
+VOL_SPLIT_REFUSALS = {
+    "missing": (_without("vol_split"), r"missing \['vol_split'\]"),
+    "zero": (_with("vol_split", 0), r"vol_split'\] must be true or false, got 0"),
+    "one": (_with("vol_split", 1), r"vol_split'\] must be true or false, got 1"),
+    "a string": (_with("vol_split", "false"), r"vol_split'\] must be true or false, got 'false'"),
+    "none": (_with("vol_split", None), r"vol_split'\] must be true or false, got None"),
+}
+
+
+@pytest.mark.parametrize(("mutate", "message"), VOL_SPLIT_REFUSALS.values(), ids=VOL_SPLIT_REFUSALS.keys())
+def test_10_vol_split_must_be_a_boolean(mutate: Callable[[dict[str, Any]], None], message: str) -> None:
+    config = _config(Path("/p3c"), _paths_only(), ["4h"])
+    assert m1_atlas.parse_config(config).vol_split is True
+    mutate(config)
+
+    with pytest.raises(ValueError, match=message):
+        m1_atlas.parse_config(config)
+
+
+def test_10_the_config_hash_and_the_settings_tell_the_two_modes_apart() -> None:
+    on = _config(Path("/p3c"), _paths_only(), ["4h"], vol_split=True)
+    off = _config(Path("/p3c"), _paths_only(), ["4h"], vol_split=False)
+
+    assert runner.config_hash(on) != runner.config_hash(off)
+    assert m1_atlas.parse_config(on) != m1_atlas.parse_config(off)
+    assert (m1_atlas.parse_config(on).vol_split, m1_atlas.parse_config(off).vol_split) == (True, False)
+
+
+def _no_tercile(*args: Any, **kwargs: Any) -> None:
+    raise AssertionError("a volatility tercile was computed with vol_split false")
+
+
+@pytest.fixture(scope="module")
+def withheld_run(
+    export: Path, pulls: dict[str, Path], tmp_path_factory: pytest.TempPathFactory
+) -> tuple[runner.RunRecord, Path]:
+    """The same run as `full_run` with `vol_split` false, in which `measures.vol_tercile` raises when called."""
+    root = tmp_path_factory.mktemp("m1-withheld")
+    revision = root / "REVISION"
+    revision.write_text(f"{COMMIT}\n", encoding="utf-8")
+    with pytest.MonkeyPatch.context() as patch:
+        patch.delenv(m1_atlas.WORKERS_ENV, raising=False)
+        patch.setattr(m1_atlas, "MIN_SEGMENT_BARS", SMALL_FLOOR)
+        patch.setattr(m1_atlas, "vol_tercile", _no_tercile)
+        record = runner.run_study(
+            m1_atlas,
+            STUDY,
+            _config(export, pulls, ["4h", "1d"], vol_split=False),
+            root / "out",
+            revision_file=revision,
+            now=lambda: FIXED_NOW,
+        )
+    return record, root / "out"
+
+
+def test_10_a_run_without_the_split_computes_no_tercile_and_keeps_the_columns(
+    full_run: tuple[runner.RunRecord, Path], withheld_run: tuple[runner.RunRecord, Path]
+) -> None:
+    full, _ = full_run
+    withheld, _ = withheld_run
+
+    assert len(withheld.rows) == 27 and all(row["status"] == "ok" for row in withheld.rows)
+    kept = pq.read_table(full.run_dir / "catalogue.parquet").to_pandas()
+    found = pq.read_table(withheld.run_dir / "catalogue.parquet").to_pandas()
+    assert list(found.columns) == list(kept.columns)
+    assert found.dtypes.to_dict() == kept.dtypes.to_dict()
+    assert len(found) == len(kept) > 0
+    assert found["volTercile"].isna().all()
+    assert (found["volSource"] == "withheld").all()
+    leaving = ["volTercile", "volSource"]
+    pd.testing.assert_frame_equal(found.drop(columns=leaving), kept.drop(columns=leaving))
+
+
+def test_10_table2_holds_its_year_rows_only_and_they_are_the_rows_of_the_split_run(
+    full_run: tuple[runner.RunRecord, Path], withheld_run: tuple[runner.RunRecord, Path]
+) -> None:
+    full, _ = full_run
+    withheld, _ = withheld_run
+    kept = pd.read_csv(full.run_dir / "table2.csv")
+    found = pd.read_csv(withheld.run_dir / "table2.csv")
+
+    assert set(kept["group"]) == {"year", "volTercile"}
+    assert set(found["group"]) == {"year"}
+    pd.testing.assert_frame_equal(found, kept[kept["group"] == "year"].reset_index(drop=True))
+
+
+def test_10_the_run_does_not_depend_on_the_split(
+    full_run: tuple[runner.RunRecord, Path], withheld_run: tuple[runner.RunRecord, Path]
+) -> None:
+    full, _ = full_run
+    withheld, _ = withheld_run
+
+    for name in ("records.csv", "nulls.csv", "years.csv", "daily.parquet", "trades.parquet"):
+        assert (withheld.run_dir / name).read_bytes() == (full.run_dir / name).read_bytes(), name
+    assert (withheld.run_dir / "daily.parquet").stat().st_size > 0
+    assert [row["recordId"] for row in withheld.rows] == [row["recordId"] for row in full.rows]
+
+
+def test_10_the_report_says_that_the_tercile_is_withheld_only_when_it_is(
+    full_run: tuple[runner.RunRecord, Path], withheld_run: tuple[runner.RunRecord, Path]
+) -> None:
+    full, _ = full_run
+    withheld, _ = withheld_run
+    split_report = (full.run_dir / "report.md").read_text(encoding="utf-8")
+    report = (withheld.run_dir / "report.md").read_text(encoding="utf-8")
+    read = "it splices spot before perp. The perp era of a coin and timeframe starts at the firstOpen of its perp row"
+
+    # Once in the header lines and once in the catalogue section.
+    assert report.count(WITHHELD) == 2
+    assert read not in report
+    assert "The perp era of a coin and timeframe starts at the firstOpen of its perp row in data.csv." in report
+    assert "withheld" not in split_report
+    assert read in split_report
+
+
+def test_10_time_preflight_and_the_causal_cases_compute_no_tercile_without_the_split(
+    export: Path,
+    pulls: dict[str, Path],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    small_floor: None,
+) -> None:
+    monkeypatch.delenv(m1_atlas.WORKERS_ENV, raising=False)
+    monkeypatch.setattr(m1_atlas, "vol_tercile", _no_tercile)
+    config = _config(export, pulls, ["4h", "1d"], vol_split=False)
+    config_file = tmp_path / "config.json"
+    config_file.write_text(json.dumps(config), encoding="utf-8")
+    context = _context(config, tmp_path / "run")
+
+    runner.validate_plan(m1_atlas.plan(context))
+    cases = m1_atlas.causal_cases(context)
+    assert [case.name for case in cases] == ["known_states-BTCUSDT-perp-4h"]
+    assert causality.check_all(cases, seed=context.seed) == 1
+    assert m1_atlas.main(["time", "--config", str(config_file)]) == 0
+    assert capsys.readouterr().out.splitlines()[-1].startswith("total: ")
+    assert m1_atlas.main(["preflight", "--config", str(config_file)]) == 0
+    assert "Segments, a coin is in with at least 2 bars" in capsys.readouterr().out.splitlines()

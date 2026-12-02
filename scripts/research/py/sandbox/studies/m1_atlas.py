@@ -8,11 +8,19 @@ pulled `um-funding` folder. The 4h bars are built from the 1h bars.
 Each coin's spot era ends at the earlier of its first perp bar and the `perp_start` of the config (its listing
 time, with the source in `perp_start_source`), so the months between a listing and the first pulled bar belong to
 neither era. A coin is tested in an era and timeframe only with at least `MIN_SEGMENT_BARS` bars there.
-Rules and figures follow study brief M1 and its clarifications 1 to 26. `sandbox.runner` runs the study.
+Rules and figures follow study brief M1 and its clarifications 1 to 29. `sandbox.runner` runs the study.
 Look at the inputs first, from `scripts/research/py`. `preflight` prints counts of the loaded bars and the segment
 table. It makes no surrogate draw and computes no return, position or episode:
 
     python -m sandbox.studies.m1_atlas preflight --config CONFIG.json
+
+Its block after the overlay counts lists the spot bars whose open time is off the grid of their timeframe. Such bars
+are dropped on loading and never moved (perp bars are not filtered: an off-grid perp bar stops the load), and the
+count and the first and last dropped time are printed in the report header, by `time` and by `preflight`.
+
+The config key `vol_split` (a boolean) switches the volatility tercile split. False withholds it: the catalogue holds
+no tercile, Table 2 holds its year rows only, and no volatility state of any coin is computed. Nothing else depends
+on it, so the charged lines, the nulls, the daily series and the trades are the same in both modes.
 
 Then time one surrogate draw per era and timeframe:
 
@@ -93,6 +101,7 @@ CONFIG_KEYS = (
     "nulls",
     "perp_start",
     "perp_start_source",
+    "vol_split",
 )
 TIMEFRAMES = ("1h", "4h", "1d", "1w")
 VOL_TIMEFRAMES = ("1h", "1d")  # loaded even when not listed: the volatility tercile reads them
@@ -117,6 +126,13 @@ SKIPPED_BLOCKS_FLAG = 0.25
 FUNDING_RULE_PERCENT = 1
 CASE_BARS = 4_000
 TERCILE_CASE_BARS = 10_000
+NO_OFF_GRID = "No spot bar is off its grid."
+VOL_WITHHELD = (
+    "The volatility tercile is withheld in this run (owner, 2026-12-02: the hold on volatility states of the ten "
+    "signal coins until the result of `horizon-v1` is committed covers this split). `volTercile` is empty in the "
+    "catalogue, Table 2 has its year rows only, and no volatility state of any coin was computed."
+)
+VOL_SOURCE_WITHHELD = "withheld"
 SPOT_NOTE = "perp cost applied to spot prices, no funding, short side not tradable at the time"
 
 FUNDING_COLUMNS = ("time", "rate", "intervalHours")
@@ -233,6 +249,7 @@ class Settings:
     nulls: tuple[str, ...]
     perp_start: tuple[tuple[str, int], ...]  # (symbol, ms) in symbol order, hashable so that it can key a cache
     perp_start_source: str
+    vol_split: bool  # False withholds the volatility tercile: nothing of it is computed
 
 
 @dataclass(frozen=True)
@@ -270,13 +287,25 @@ class OverlayCounts:
 
 
 @dataclass(frozen=True)
+class OffGrid:
+    """One spot series: the bars dropped because their open time is not a whole multiple of the interval.
+
+    `first` and `last` are the open times of the first and the last dropped bar, None when none was dropped.
+    """
+
+    dropped: int
+    first: int | None
+    last: int | None
+
+
+@dataclass(frozen=True)
 class CoinData:
     """One coin: bars by era and timeframe, the timeframes without a spot pull, the perp funding, the overlay counts.
 
     `overlay` is keyed by the perp timeframe that is read from a pull and the export, "1h" and "1d".
     `perp_start_configured` is the config's start of the perp and `first_perp_bar` the open time of the first perp
     1h bar. `unread_perp_ms` is the time between them when the configured start is earlier, else 0: those
-    months belong to neither era.
+    months belong to neither era. `off_grid` is keyed by each spot timeframe that is read from a pull, "1h" and "1d".
     """
 
     bars: dict[str, dict[str, pd.DataFrame]]
@@ -286,6 +315,7 @@ class CoinData:
     perp_start_configured: int
     first_perp_bar: int
     unread_perp_ms: int
+    off_grid: dict[str, OffGrid]
 
 
 class Directories(NamedTuple):
@@ -441,6 +471,12 @@ def parse_config(config: object) -> Settings:
         if config[flag] is not True:
             raise ValueError(f"config[{flag!r}] must be true: run A reads the whole history")
 
+    if not isinstance(config["vol_split"], bool):
+        raise ValueError(
+            f"config['vol_split'] must be true or false, got {config['vol_split']!r}: true splits Table 2 and the "
+            "catalogue by volatility tercile, false withholds the split"
+        )
+
     datasets = config["datasets"]
     if not _datasets_valid(datasets):
         raise ValueError(
@@ -475,6 +511,7 @@ def parse_config(config: object) -> Settings:
         nulls=NULLS,
         perp_start=perp_start,
         perp_start_source=source,
+        vol_split=config["vol_split"],
     )
 
 
@@ -543,12 +580,23 @@ def _perp_bars(directory: str, pull: Pull, symbol: str, timeframe: str) -> tuple
     return _overlaid(pulled, exported)
 
 
-def _spot_bars(pull: Pull, symbol: str) -> pd.DataFrame | None:
-    """A coin's pulled spot bars, None when the pull has no file for it."""
+def _spot_bars(pull: Pull, symbol: str, timeframe: str) -> tuple[pd.DataFrame, OffGrid] | None:
+    """A coin's pulled spot bars, None when the pull has no file for it.
+
+    A bar whose open time is not a whole multiple of the interval is dropped and counted, never moved. The hour or
+    day it leaves is then a missing step like any other.
+    """
     try:
-        return load_bars(pull, symbol)
+        found = load_bars(pull, symbol)
     except KeyError:
         return None
+    off = (found["openTime"] % INTERVAL_MS[timeframe] != 0).to_numpy()
+    if not off.any():
+        return found, OffGrid(dropped=0, first=None, last=None)
+    times = found.loc[off, "openTime"]
+    return found[~off].reset_index(drop=True), OffGrid(
+        dropped=int(off.sum()), first=int(times.min()), last=int(times.max())
+    )
 
 
 def _load_coin(
@@ -567,13 +615,14 @@ def _load_coin(
     # Spot comes from the pulls only: the export's spot starts after every coin's first perp bar, so none of it
     # lies in a spot era.
     whole: dict[str, pd.DataFrame] = {}
+    off_grid: dict[str, OffGrid] = {}
     missing: set[str] = set()
     for timeframe in SPOT_PULLS:
-        found = _spot_bars(pulls.spot[timeframe], symbol)
+        found = _spot_bars(pulls.spot[timeframe], symbol, timeframe)
         if found is None:
             missing.add(timeframe)
         else:
-            whole[timeframe] = found
+            whole[timeframe], off_grid[timeframe] = found
     if "4h" in loaded:
         if "1h" in whole:
             whole["4h"] = resample(whole["1h"], "1h", "4h")[0]
@@ -616,6 +665,7 @@ def _load_coin(
         perp_start_configured=configured_start,
         first_perp_bar=first_perp_bar,
         unread_perp_ms=max(0, first_perp_bar - configured_start),
+        off_grid=off_grid,
     )
 
 
@@ -753,24 +803,28 @@ def _tercile_at_open(frame: pd.DataFrame) -> pd.DataFrame:
 
 
 def causal_cases(context: Context) -> list[CausalCase]:
-    """The causal definition states and the volatility tercile, on the first configured coin."""
+    """The causal definition states, and the volatility tercile unless `vol_split` is false, on the first coin."""
     settings = parse_config(context.config)
     coin = load_market(context, settings)[settings.symbols[0]]
     symbol = settings.symbols[0]
     timeframe = "4h" if "4h" in settings.timeframes else settings.first_timeframe
     step = INTERVAL_MS[timeframe]
-    return [
+    cases = [
         CausalCase(
             name=f"known_states-{symbol}-perp-{timeframe}",
             build=lambda frame: known_states(frame, step),
             frame=coin.bars["perp"][timeframe].tail(CASE_BARS).reset_index(drop=True),
-        ),
-        CausalCase(
-            name=f"vol_tercile-{symbol}-1h",
-            build=_tercile_at_open,
-            frame=_spliced(coin, "1h").tail(TERCILE_CASE_BARS).reset_index(drop=True),
-        ),
+        )
     ]
+    if settings.vol_split:
+        cases.append(
+            CausalCase(
+                name=f"vol_tercile-{symbol}-1h",
+                build=_tercile_at_open,
+                frame=_spliced(coin, "1h").tail(TERCILE_CASE_BARS).reset_index(drop=True),
+            )
+        )
+    return cases
 
 
 # Scoring, the same for the real bars and for a surrogate draw.
@@ -1082,10 +1136,16 @@ def _tag_null(frame: pd.DataFrame, null: str) -> pd.DataFrame:
     return out
 
 
-def _add_vol_tercile(episodes: pd.DataFrame, data: dict[str, CoinData]) -> pd.DataFrame:
-    """The volatility tercile known at each episode's start, from the coin's spot-era and perp bars."""
+def _add_vol_tercile(episodes: pd.DataFrame, data: dict[str, CoinData], vol_split: bool) -> pd.DataFrame:
+    """The volatility tercile known at each episode's start, from the coin's spot-era and perp bars.
+
+    Without `vol_split` the columns stay, `volTercile` is NaN and `volSource` is "withheld" on every row, and no
+    tercile is computed.
+    """
     tercile = np.full(len(episodes), np.nan, dtype=np.float64)
-    source = np.full(len(episodes), "", dtype=object)
+    source = np.full(len(episodes), VOL_SOURCE_WITHHELD if not vol_split else "", dtype=object)
+    if not vol_split:
+        return episodes.assign(volTercile=tercile, volSource=pd.Series(source, index=episodes.index, dtype="str"))
     symbols = episodes["symbol"].to_numpy(dtype=object)
     starts = episodes["tStart"].to_numpy(dtype=np.int64)
     for symbol, coin in data.items():
@@ -1098,15 +1158,18 @@ def _add_vol_tercile(episodes: pd.DataFrame, data: dict[str, CoinData]) -> pd.Da
     return episodes.assign(volTercile=tercile, volSource=pd.Series(source, index=episodes.index, dtype="str"))
 
 
-def _bar_groups(coin: CoinData, bars: pd.DataFrame) -> dict[str, np.ndarray]:
-    """The UTC year of every bar and the volatility tercile known at its open (-1 unknown), for Table 2."""
+def _bar_groups(coin: CoinData, bars: pd.DataFrame, vol_split: bool) -> dict[str, np.ndarray]:
+    """The UTC year of every bar and the volatility tercile known at its open (-1 unknown), for Table 2.
+
+    Without `vol_split` every tercile is -1 and none is computed.
+    """
     open_time = bars["openTime"].to_numpy(dtype=np.int64)
+    year = open_time.astype("datetime64[ms]").astype("datetime64[Y]").astype(np.int64) + 1970
+    if not vol_split:
+        return {"year": year, "volTercile": np.full(len(open_time), -1, dtype=np.int64)}
     found = vol_tercile(_spliced(coin, "1h"), _spliced(coin, "1d"), at_times=open_time)
     tercile = found["volTercile"].to_numpy(dtype=np.float64)
-    return {
-        "year": open_time.astype("datetime64[ms]").astype("datetime64[Y]").astype(np.int64) + 1970,
-        "volTercile": np.where(np.isnan(tercile), -1.0, tercile).astype(np.int64),
-    }
+    return {"year": year, "volTercile": np.where(np.isnan(tercile), -1.0, tercile).astype(np.int64)}
 
 
 def _check_table1(episodes: pd.DataFrame, first_table: pd.DataFrame, keys: Sequence[tuple[str, str]]) -> None:
@@ -1123,8 +1186,11 @@ def _check_table1(episodes: pd.DataFrame, first_table: pd.DataFrame, keys: Seque
         )
 
 
-def _describe(data: dict[str, CoinData], inputs: Inputs) -> dict[str, pd.DataFrame]:
-    """The catalogue of the real bars with Tables 1 to 3 and the D5 bars without a threshold."""
+def _describe(data: dict[str, CoinData], inputs: Inputs, vol_split: bool) -> dict[str, pd.DataFrame]:
+    """The catalogue of the real bars with Tables 1 to 3 and the D5 bars without a threshold.
+
+    Without `vol_split` Table 2 keeps its year rows only.
+    """
     found: list[pd.DataFrame] = []
     thresholds: list[pd.DataFrame] = []
     for (era, timeframe), segment in inputs.items():
@@ -1132,7 +1198,7 @@ def _describe(data: dict[str, CoinData], inputs: Inputs) -> dict[str, pd.DataFra
         episodes.insert(2, "era", pd.Series([era] * len(episodes), index=episodes.index, dtype="str"))
         found.append(episodes)
         thresholds.append(_tag(without, era, timeframe))
-    everything = _add_vol_tercile(_stack(found), data)
+    everything = _add_vol_tercile(_stack(found), data, vol_split)
 
     tables: dict[str, list[pd.DataFrame]] = {
         name: [] for name in ("table1", "table2", "table3_overlap", "table3_lateness", "table3_summary")
@@ -1144,12 +1210,14 @@ def _describe(data: dict[str, CoinData], inputs: Inputs) -> dict[str, pd.DataFra
         tables["table3_overlap"].append(_tag(table3_overlap(episodes, bar_counts), era, timeframe))
         late = table3_lateness(episodes, segment.bars)
         tables["table3_lateness"].append(_tag(late, era, timeframe))
-        bar_groups = {symbol: _bar_groups(data[symbol], bars) for symbol, bars in segment.bars.items()}
+        bar_groups = {symbol: _bar_groups(data[symbol], bars, vol_split) for symbol, bars in segment.bars.items()}
         for symbol in ("ALL", *segment.bars):
             of_symbol = episodes if symbol == "ALL" else episodes[episodes["symbol"] == symbol]
             members = bar_groups if symbol == "ALL" else {symbol: bar_groups[symbol]}
             terciles = of_symbol["volTercile"].to_numpy(dtype=np.float64)
             by_group = table2_full(of_symbol, terciles, members, timeframe)
+            if not vol_split:
+                by_group = by_group[by_group["group"] == "year"].reset_index(drop=True)
             by_group.insert(0, "symbol", symbol)
             tables["table2"].append(_tag(by_group, era, timeframe))
             summary = lateness_summary(late if symbol == "ALL" else late[late["symbol"] == symbol])
@@ -1222,7 +1290,8 @@ def _utc(ms: int) -> str:
 def _data_table(data: dict[str, CoinData], settings: Settings) -> pd.DataFrame:
     """Per coin, era and loaded timeframe: bars, first open, last close and funding rows.
 
-    The perp rows also carry the coin's configured perp start, its first perp bar and the time between them.
+    The perp rows also carry the coin's configured perp start, its first perp bar and the time between them. The
+    spot rows of 1h and 1d carry `offGridDropped`, the spot bars dropped for an open time off the grid.
     """
     rows: list[dict[str, object]] = []
     for symbol, coin in data.items():
@@ -1233,6 +1302,7 @@ def _data_table(data: dict[str, CoinData], settings: Settings) -> pd.DataFrame:
                 last = int(frame["openTime"].iloc[-1]) + INTERVAL_MS[timeframe] if len(frame) else None
                 listed = timeframe in settings.timeframes
                 is_perp = era == "perp"
+                off_grid = coin.off_grid.get(timeframe) if era == "spot" else None
                 rows.append(
                     {
                         "era": era,
@@ -1250,6 +1320,7 @@ def _data_table(data: dict[str, CoinData], settings: Settings) -> pd.DataFrame:
                         "listed": listed,
                         "spotFileMissing": era == "spot" and timeframe in coin.spot_missing,
                         "inSegment": listed and len(frame) >= MIN_SEGMENT_BARS,
+                        "offGridDropped": None if off_grid is None else off_grid.dropped,
                     }
                 )
     out = pd.DataFrame(rows)
@@ -1261,6 +1332,7 @@ def _data_table(data: dict[str, CoinData], settings: Settings) -> pd.DataFrame:
             "perpStartConfigured": "Int64",
             "firstPerpBar": "Int64",
             "unreadPerpMs": "Int64",
+            "offGridDropped": "Int64",
         }
     )
 
@@ -1433,7 +1505,10 @@ def _counts_text(counts: OverlayCounts) -> str:
 
 
 def _bars_header(data: dict[str, CoinData]) -> list[str]:
-    """For the top of the report: per perp series, the bars summed over the coins and how many the export replaced."""
+    """For the top of the report: per perp series, the bars summed over the coins and how many the export replaced.
+
+    Lines for the spot bars dropped off their grid follow, none when no bar was dropped.
+    """
     lines = []
     for timeframe in PERP_PULLS:
         total = OverlayCounts(
@@ -1445,7 +1520,7 @@ def _bars_header(data: dict[str, CoinData]) -> list[str]:
             f"Perp {timeframe} bars from the pulls, summed over {len(data)} coins: {_counts_text(total)} "
             "(the export's bar is used where the two differ)."
         )
-    return lines
+    return [*lines, *_off_grid_lines(data)]
 
 
 def _nulls_header(settings: Settings) -> str:
@@ -1559,7 +1634,7 @@ def run(context: Context, planned: list[Planned]) -> StudyOutput:
     inputs = draw_inputs(data, settings)
 
     # Everything on the real bars first, so that a failed check does not cost the draws.
-    tables = _describe(data, inputs)
+    tables = _describe(data, inputs, settings.vol_split)
     scored, kept = _score_real(data, inputs)
     outcomes = _run_draws(inputs, settings, workers)
     band, shares, usage = _against_chance(tables["catalogue"], inputs, outcomes)
@@ -1668,12 +1743,16 @@ def run(context: Context, planned: list[Planned]) -> StudyOutput:
     artifacts.append(_write_parquet(daily_tables, DAILY_SCHEMA, run_dir, DAILY_FILE))
     artifacts.append(_write_parquet(trade_tables, TRADES_SCHEMA, run_dir, TRADES_FILE))
 
+    tercile_text = (
+        "The volatility tercile of an episode is read at its tStart from the coin's spot-era 1h and 1d bars "
+        "followed by its perp bars: it splices spot before perp."
+        if settings.vol_split
+        else VOL_WITHHELD
+    )
     catalogue_section = (
         f"## Catalogue\n\n{CATALOGUE_FILE} holds {len(tables['catalogue'])} episodes. The pooled rows of "
         "table1.csv add up to the same number, in every era and timeframe and in all.\n\n"
-        "The volatility tercile of an episode is read at its tStart from the coin's spot-era 1h and 1d bars "
-        "followed by its perp bars: it splices spot before perp. The perp era of a coin and timeframe starts at "
-        "the firstOpen of its perp row in data.csv."
+        f"{tercile_text} The perp era of a coin and timeframe starts at the firstOpen of its perp row in data.csv."
     )
     series_section = (
         "## Daily series and trades\n\n"
@@ -1703,6 +1782,8 @@ def run(context: Context, planned: list[Planned]) -> StudyOutput:
         _limits_section(settings),
     ]
     header = [_spot_header(data_table), *_bars_header(data), _nulls_header(settings)]
+    if not settings.vol_split:
+        header.append(VOL_WITHHELD)
     return StudyOutput(results=results, sections=sections, artifacts=artifacts, header=header)
 
 
@@ -1814,6 +1895,17 @@ def _overlay_lines(data: dict[str, CoinData]) -> list[str]:
     ]
 
 
+def _off_grid_lines(data: dict[str, CoinData]) -> list[str]:
+    """One line per coin and spot timeframe that dropped a bar for an open time off its grid, none otherwise."""
+    return [
+        f"{symbol} spot {timeframe}: {found.dropped} bars off the {timeframe} grid dropped, "
+        f"{_utc(found.first)} to {_utc(found.last)}"
+        for symbol, coin in data.items()
+        for timeframe, found in coin.off_grid.items()
+        if found.dropped and found.first is not None and found.last is not None
+    ]
+
+
 def _day_close_lines(data: dict[str, CoinData]) -> list[str]:
     lines = []
     for symbol, coin in data.items():
@@ -1851,10 +1943,11 @@ def _segment_lines(data: dict[str, CoinData], settings: Settings) -> list[str]:
 
 
 def preflight_report(data: dict[str, CoinData], settings: Settings) -> list[str]:
-    """The five blocks of `preflight`, each under its own heading and separated by an empty line."""
+    """The six blocks of `preflight`, each under its own heading and separated by an empty line."""
     blocks = (
         ("Bars per coin, market and timeframe", _bars_lines(data, settings)),
         ("Perp bars of the pulls and the export", _overlay_lines(data)),
+        ("Spot bars off their grid, dropped", _off_grid_lines(data) or [NO_OFF_GRID]),
         ("1d closes against the 23:00 UTC 1h close of the same day", _day_close_lines(data)),
         ("Perp start per coin", _perp_start_lines(data)),
         (f"Segments, a coin is in with at least {MIN_SEGMENT_BARS} bars", _segment_lines(data, settings)),
@@ -1891,9 +1984,12 @@ def _read_inputs(path: str) -> tuple[Settings, dict[str, CoinData]]:
 def main(argv: Sequence[str] | None = None) -> int:
     """`preflight --config FILE` prints counts of the loaded bars and the segment table, `time --config FILE` times the
     surrogate draws. Neither writes a file or a log, and `preflight` makes no draw. Exit 2 for a bad config. `preflight`
-    exits 1 when a configured timeframe has no perp segment at the floor of `MIN_SEGMENT_BARS` bars.
+    exits 1 when a configured timeframe has no perp segment at the floor of `MIN_SEGMENT_BARS` bars. Its block after
+    the perp overlay counts lists the spot bars dropped for an open time off the grid of their timeframe, or says that
+    none is. `time` prints the same lines (none when no bar was dropped) after the overlay counts.
 
-    The config also holds `perp_start` (a start time in ms for each symbol) and `perp_start_source`.
+    The config also holds `perp_start` (a start time in ms for each symbol), `perp_start_source` and `vol_split`
+    (false withholds the volatility tercile: no volatility state is computed, in any command).
     """
     parser = argparse.ArgumentParser(prog="python -m sandbox.studies.m1_atlas")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -1915,7 +2011,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(line, file=sys.stderr)
         return 1 if failures else 0
 
-    for line in _overlay_lines(data):
+    for line in [*_overlay_lines(data), *_off_grid_lines(data)]:
         print(line)
     _time_draws(draw_inputs(data, settings), settings, workers)
     return 0
