@@ -1,0 +1,29 @@
+name: Sandbox (Python)
+
+# Pull requests that touch the research sandbox (scripts/research/py/sandbox). The sandbox is not copied into the
+# research image, so Research (Python) neither lints nor tests it. This job builds that image's test target and
+# runs ruff and pytest on the sandbox through a read-only bind mount, with no network. It reads no research data:
+# every test builds its own synthetic series. A few minutes a push.
+on:
+  pull_request:
+    branches: [main]
+    paths: ['scripts/research/py/sandbox/**', '.github/workflows/sandbox-py.yml']
+
+# A newer push to the same PR cancels the run still going for the older commit.
+concurrency:
+  group: sandbox-py-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  lint-and-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker build --target test -t round4-py-test scripts/research/py
+      - name: Ruff and pytest on the sandbox
+        run: |
+          docker run --rm --network none \
+            -v "$PWD/scripts/research/py/sandbox:/app/sandbox:ro" \
+            round4-py-test \
+            sh -c "ruff check --no-cache sandbox && ruff format --no-cache --check sandbox && pytest -q -p no:cacheprovider sandbox/tests"
