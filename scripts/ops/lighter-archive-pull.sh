@@ -1,9 +1,48 @@
 #!/usr/bin/env bash
 # Resumable downloader and offline verifier for the public Lighter daily trade archive.
-# Usage: lighter-archive-pull.sh pull|verify <dest-dir>
+#
+# Usage: nice -n 19 ionice -c3 lighter-archive-pull.sh pull|verify|head <dest-dir>
+#   (the X1 calibration and the E2 power table use all 8 cores of the research server, so a pull
+#    runs at the lowest CPU and disk priority; the script itself does not call nice)
+#
+#   pull    downloads the 530 daily files (2025-01-17 to 2026-06-30, 86,579,660,244 bytes, 80.6 GiB),
+#           one at a time, resumable, and ends with the full check of "verify".
+#   verify  checks the folder offline against the day list and SHA256SUMS (no network, no writes).
+#   head    asks the source for the size of every day with one HEAD request each (no body, no data
+#           file is ever written), compares it with the day list and records the response headers in
+#           SOURCE-HEADERS.tsv. Exit 0 only if every day is equal.
+#
+# Integrity: sizes are checked against the production fold manifest of 2026-11-11 PLUS our own
+# sha256 of the received bytes (SHA256SUMS). It is NOT a hash against the source. As extra and
+# partial evidence the ETag of each response is kept in SOURCE-HEADERS.tsv, and where the ETag is a
+# plain MD5 (a single-part upload, no "-N" suffix) the received bytes are compared with it.
+#
+# SOURCE-HEADERS.tsv, one line per day, tab separated: date, content_length, etag, last_modified,
+# md5_check. md5_check is one of: match, MISMATCH (the day is refused and kept as .bad),
+# n/a-multipart (ETag with a "-N" suffix), n/a-etag-not-md5 (any other ETag, or none),
+# n/a-no-md5-tool, n/a-preexisting (a file that was already in the folder at the right size, or an
+# exactly sized .part, accepted without a response of this run: hashed and kept, no network check),
+# n/a-head-only (written by "head"; a line of a pull is never replaced by "head").
+#
+# Destination: an absolute path, normally $HOME/lighter-archive/e1-2025-01-17_2026-06-30. The tool
+# creates it with mode 700 (and the agreed parent $HOME/lighter-archive with mode 700), accepted
+# files get mode 400. The files lie inside a span sealed for the research sandbox, so the real path
+# (symlinks resolved) must NOT be $HOME, "/", a folder that contains one of the refused folders, or
+# equal to or under $HOME/sandbox, $HOME/x1-calibration, $HOME/horizon-v1, $HOME/lighter-track.
+# Environment (all optional):
+#   LIGHTER_ARCHIVE_REFUSE      colon separated absolute paths added to the refused list
+#   LIGHTER_ARCHIVE_PARENT      the agreed parent (default $HOME/lighter-archive); a destination must
+#                               lie inside it
+#   LIGHTER_ARCHIVE_ALLOW_DEST  an absolute path that is allowed although it lies outside the agreed
+#                               parent (it must equal the real destination; it never lifts a refusal)
+#   LIGHTER_ARCHIVE_LOCK        "mkdir" forces the mkdir lock even where flock exists
+#   MIN_FREE_GB                 free-space floor in GiB (default 60, whole number, base 10)
+#   LIMIT_RATE                  passed to curl --limit-rate
+#   DAYS_FILE                   the day list (default: lighter-archive-days.tsv next to this script)
 
 set -euo pipefail
 export LC_ALL=C
+umask 077
 
 readonly BASE_URL="https://aws-public-blockchain.s3.amazonaws.com/v1.1/lighter/core/mainnet/trades"
 readonly FIRST_DATE="2025-01-17"
@@ -15,20 +54,25 @@ MIN_FREE_GB="${MIN_FREE_GB:-60}"
 LIMIT_RATE="${LIMIT_RATE:-}"
 
 usage() {
-  echo "Usage: lighter-archive-pull.sh pull|verify <dest-dir>" >&2
+  echo "Usage: lighter-archive-pull.sh pull|verify|head <dest-dir>" >&2
 }
 
-if [[ $# -ne 2 ]] || [[ -z "$2" ]] || [[ "$1" != "pull" && "$1" != "verify" ]]; then
+if [[ $# -ne 2 ]] || [[ -z "$2" ]] || [[ "$1" != "pull" && "$1" != "verify" && "$1" != "head" ]]; then
   usage
   exit 2
 fi
 
 MODE="$1"
-DEST="$2"
-LOCK_DIR="${DEST}/.lock"
+DEST_ARG="$2"
+DEST=""
+LOCK_DIR=""
+LOCK_FILE=""
 LOCK_HELD=0
-SUMS_FILE="${DEST}/SHA256SUMS"
+PRINT_SUMS_SHA=0
+SUMS_FILE=""
 SUMS_TMP=""
+HEADERS_FILE=""
+HEADERS_TMP=""
 
 cleanup() {
   local rc=$?
@@ -39,8 +83,16 @@ cleanup() {
   if [[ -n "$SUMS_TMP" && -f "$SUMS_TMP" ]]; then
     rm -f "$SUMS_TMP" 2>/dev/null || true
   fi
+  if [[ -n "$HEADERS_TMP" && -f "$HEADERS_TMP" ]]; then
+    rm -f "$HEADERS_TMP" 2>/dev/null || true
+  fi
   if [[ "$MODE" == "pull" ]]; then
+    if [[ "$PRINT_SUMS_SHA" -eq 1 && -f "$SUMS_FILE" ]]; then
+      echo "SUMS_SHA256 $(compute_sha256 "$SUMS_FILE")"
+    fi
     echo "PULL_EXIT $rc"
+  elif [[ "$MODE" == "head" ]]; then
+    echo "HEAD_EXIT $rc"
   fi
 }
 
@@ -51,7 +103,7 @@ trap cleanup EXIT
 
 case "$MIN_FREE_GB" in
   ''|*[!0-9]*)
-    echo "invalid MIN_FREE_GB (expected non-negative integer): $MIN_FREE_GB" >&2
+    echo "invalid MIN_FREE_GB (expected a non-negative whole number of GiB): $MIN_FREE_GB" >&2
     exit 2
     ;;
 esac
@@ -84,7 +136,7 @@ prev_date=""
 seen_dates="|"
 listed_files="|"
 tab=$'\t'
-line_re="^([0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01]))${tab}(0|[1-9][0-9]*)${tab}(0|[1-9][0-9]*)$"
+line_re="^([0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01]))${tab}(0|[1-9][0-9]*)$"
 lineno=0
 
 while IFS= read -r line || [[ -n "$line" ]]; do
@@ -93,11 +145,15 @@ while IFS= read -r line || [[ -n "$line" ]]; do
     \#*) continue ;;
   esac
   if ! [[ "$line" =~ $line_re ]]; then
-    echo "days file line ${lineno}: malformed line (expected date<TAB>bytes<TAB>rows)" >&2
+    echo "days file line ${lineno}: malformed line (expected date<TAB>bytes)" >&2
     exit 2
   fi
   d="${BASH_REMATCH[1]}"
   b="${BASH_REMATCH[4]}"
+  if [[ "$b" == "0" ]]; then
+    echo "days file line ${lineno}: size 0 for ${d} is refused (curl reads --max-filesize 0 as no limit)" >&2
+    exit 2
+  fi
   if [[ "$d" < "$FIRST_DATE" || "$d" > "$LAST_DATE" ]]; then
     echo "days file line ${lineno}: date ${d} out of range ${FIRST_DATE}..${LAST_DATE}" >&2
     exit 2
@@ -153,6 +209,187 @@ sha256_stdin() {
   fi
 }
 
+compute_md5() {
+  if command -v md5sum >/dev/null 2>&1; then
+    md5sum "$1" | awk '{ print $1 }'
+  elif command -v md5 >/dev/null 2>&1; then
+    md5 -q "$1"
+  else
+    return 1
+  fi
+}
+
+# ---------------------------------------------------------------------------------------------
+# Destination: absolute, real path, refused list, agreed parent.
+# ---------------------------------------------------------------------------------------------
+
+# Prints the real path (symlinks resolved) of an absolute path that may not exist yet: the deepest
+# existing folder is resolved with cd -P, the missing rest is appended. Nothing is created.
+resolve_real() {
+  local p="$1" rest="" base real
+  while [[ "$p" == */ && "$p" != "/" ]]; do p="${p%/}"; done
+  while [[ "$p" == *//* ]]; do p="${p//\/\//\/}"; done
+  while [[ ! -d "$p" ]]; do
+    if [[ -e "$p" || -L "$p" ]]; then
+      echo "not a folder: $p" >&2
+      return 1
+    fi
+    base="${p##*/}"
+    p="${p%/*}"
+    [[ -z "$p" ]] && p="/"
+    rest="/${base}${rest}"
+  done
+  real=$(cd -P "$p" 2>/dev/null && pwd -P) || return 1
+  if [[ "$real" == "/" ]]; then
+    printf '%s' "${rest:-/}"
+  else
+    printf '%s%s' "$real" "$rest"
+  fi
+}
+
+# True when $1 is equal to $2 or lies inside it ($2 = "/" contains everything).
+path_within() {
+  [[ "$2" == "/" || "$1" == "$2" || "$1" == "$2"/* ]]
+}
+
+refuse_dest() {
+  echo "destination refused: $1" >&2
+  echo "  the real path is ${2}" >&2
+  exit 2
+}
+
+PARENT_REAL=""
+PARENT_OK=0
+
+prepare_dest() {
+  local raw="$1"
+  if [[ "$raw" != /* ]]; then
+    echo "destination must be an absolute path: $raw" >&2
+    exit 2
+  fi
+  case "/${raw}/" in
+    */../*|*/./*)
+      echo "destination must not contain . or .. components: $raw" >&2
+      exit 2
+      ;;
+  esac
+  local home="${HOME:-}"
+  if [[ -z "$home" || "$home" != /* ]]; then
+    echo "HOME is not set to an absolute path" >&2
+    exit 2
+  fi
+
+  local real home_real
+  real=$(resolve_real "$raw") || { echo "cannot resolve the destination: $raw" >&2; exit 2; }
+  home_real=$(resolve_real "$home") || { echo "cannot resolve HOME: $home" >&2; exit 2; }
+
+  # The home folder itself, "/" and every folder that contains the home folder.
+  if path_within "$home_real" "$real"; then
+    refuse_dest "it is the home folder, \"/\" or a folder that contains the home folder" "$real"
+  fi
+
+  local refused="${home}/sandbox:${home}/x1-calibration:${home}/horizon-v1:${home}/lighter-track"
+  if [[ -n "${LIGHTER_ARCHIVE_REFUSE:-}" ]]; then
+    refused="${refused}:${LIGHTER_ARCHIVE_REFUSE}"
+  fi
+  local refused_list=() r rr
+  IFS=':' read -r -a refused_list <<< "$refused"
+  for r in "${refused_list[@]}"; do
+    [[ -z "$r" ]] && continue
+    if [[ "$r" != /* ]]; then
+      echo "LIGHTER_ARCHIVE_REFUSE entry is not an absolute path: $r" >&2
+      exit 2
+    fi
+    rr=$(resolve_real "$r") || { echo "cannot resolve refused folder: $r" >&2; exit 2; }
+    if path_within "$real" "$rr" || path_within "$rr" "$real"; then
+      refuse_dest "it is, lies under or contains the refused folder ${rr}" "$real"
+    fi
+  done
+
+  local parent_raw="${LIGHTER_ARCHIVE_PARENT:-${home}/lighter-archive}"
+  if [[ "$parent_raw" != /* ]]; then
+    echo "LIGHTER_ARCHIVE_PARENT is not an absolute path: $parent_raw" >&2
+    exit 2
+  fi
+  PARENT_REAL=$(resolve_real "$parent_raw") || { echo "cannot resolve the agreed parent: $parent_raw" >&2; exit 2; }
+  PARENT_OK=0
+  if [[ "$real" != "$PARENT_REAL" ]] && path_within "$real" "$PARENT_REAL"; then
+    PARENT_OK=1
+  else
+    local allow="${LIGHTER_ARCHIVE_ALLOW_DEST:-}" allow_real=""
+    if [[ -n "$allow" && "$allow" == /* ]]; then
+      allow_real=$(resolve_real "$allow") || allow_real=""
+    fi
+    if [[ -z "$allow_real" || "$allow_real" != "$real" ]]; then
+      echo "destination is outside the agreed parent ${PARENT_REAL}: $real" >&2
+      echo "  to use it anyway set LIGHTER_ARCHIVE_ALLOW_DEST=${real}" >&2
+      exit 2
+    fi
+  fi
+
+  if [[ "$MODE" != "verify" ]]; then
+    mkdir -p "$real" || { echo "cannot create the destination: $real" >&2; exit 2; }
+    chmod 700 "$real" || { echo "cannot set mode 700 on the destination: $real" >&2; exit 2; }
+    if [[ "$PARENT_OK" -eq 1 && -d "$PARENT_REAL" ]]; then
+      chmod 700 "$PARENT_REAL" || { echo "cannot set mode 700 on the agreed parent: $PARENT_REAL" >&2; exit 2; }
+    fi
+  fi
+
+  DEST="$real"
+  LOCK_DIR="${DEST}/.lock"
+  LOCK_FILE="${DEST}/.lock.flock"
+  SUMS_FILE="${DEST}/SHA256SUMS"
+  HEADERS_FILE="${DEST}/SOURCE-HEADERS.tsv"
+}
+
+# ---------------------------------------------------------------------------------------------
+# Lock for the whole run: flock where it exists, otherwise a mkdir lock with the pid inside.
+# ---------------------------------------------------------------------------------------------
+
+take_lock() {
+  if [[ "${LIGHTER_ARCHIVE_LOCK:-auto}" != "mkdir" ]] && command -v flock >/dev/null 2>&1; then
+    # fd 9 stays open for the whole run and is inherited by every curl, so an orphaned curl keeps the lock.
+    exec 9>"$LOCK_FILE"
+    if ! flock -n 9; then
+      echo "another run holds lock: ${LOCK_FILE}" >&2
+      exit 3
+    fi
+    echo "lock: flock on ${LOCK_FILE}"
+    # Holding the flock proves that no other run is alive, so a .lock folder is a leftover of a crashed run.
+    rm -rf "$LOCK_DIR"
+    mkdir "$LOCK_DIR"
+  else
+    if [[ "${LIGHTER_ARCHIVE_LOCK:-auto}" == "mkdir" ]]; then
+      echo "lock: mkdir ${LOCK_DIR} (forced by LIGHTER_ARCHIVE_LOCK)"
+    else
+      echo "lock: mkdir ${LOCK_DIR} (flock not found on this machine)"
+    fi
+    if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+      local owner=""
+      [[ -f "$LOCK_DIR/pid" ]] && owner=$(tr -cd '0-9' < "$LOCK_DIR/pid")
+      if [[ -n "$owner" ]] && ! kill -0 "$owner" 2>/dev/null; then
+        echo "taking over the lock of process ${owner}, which is not running: $LOCK_DIR" >&2
+        rm -f "$LOCK_DIR/pid"
+        rmdir "$LOCK_DIR" 2>/dev/null || { echo "cannot remove the stale lock: $LOCK_DIR" >&2; exit 3; }
+        mkdir "$LOCK_DIR" 2>/dev/null || { echo "another run holds lock: $LOCK_DIR" >&2; exit 3; }
+      else
+        echo "another run holds lock: $LOCK_DIR (owner ${owner:-unknown})" >&2
+        exit 3
+      fi
+    fi
+  fi
+  LOCK_HELD=1
+  echo "$$" > "$LOCK_DIR/pid"
+  SUMS_TMP="${DEST}/.SHA256SUMS.tmp.$$"
+  HEADERS_TMP="${DEST}/.SOURCE-HEADERS.tsv.tmp.$$"
+  # Temporary files of an earlier run that died: the lock is ours, so they belong to nobody.
+  rm -f "$DEST"/.SHA256SUMS.tmp.* "$DEST"/.SOURCE-HEADERS.tsv.tmp.* 2>/dev/null || true
+}
+
+# ---------------------------------------------------------------------------------------------
+# SHA256SUMS and SOURCE-HEADERS.tsv
+# ---------------------------------------------------------------------------------------------
+
 lookup_sum() {
   local fname="$1"
   if [[ ! -f "$SUMS_FILE" ]]; then
@@ -182,26 +419,79 @@ set_sum() {
   mv "$SUMS_TMP" "$SUMS_FILE"
 }
 
-run_pull() {
-  mkdir -p "$DEST"
-  if ! mkdir "$LOCK_DIR" 2>/dev/null; then
-    local owner=""
-    [[ -f "$LOCK_DIR/pid" ]] && owner=$(tr -cd '0-9' < "$LOCK_DIR/pid")
-    if [[ -n "$owner" ]] && ! kill -0 "$owner" 2>/dev/null; then
-      echo "taking over the lock of process ${owner}, which is not running: $LOCK_DIR" >&2
-      rm -f "$LOCK_DIR/pid"
-      rmdir "$LOCK_DIR" 2>/dev/null || { echo "cannot remove the stale lock: $LOCK_DIR" >&2; exit 3; }
-      mkdir "$LOCK_DIR" 2>/dev/null || { echo "another run holds lock: $LOCK_DIR" >&2; exit 3; }
-    else
-      echo "another run holds lock: $LOCK_DIR (owner ${owner:-unknown})" >&2
-      exit 3
-    fi
+# md5_check value of the line for a date, empty when there is none.
+header_md5() {
+  if [[ -f "$HEADERS_FILE" ]]; then
+    awk -F'\t' -v d="$1" '$1 == d { v = $5 } END { if (v != "") print v }' "$HEADERS_FILE"
   fi
-  LOCK_HELD=1
-  echo "$$" > "$LOCK_DIR/pid"
-  SUMS_TMP="${DEST}/.SHA256SUMS.tmp.$$"
+}
 
-  local floor_kb=$((MIN_FREE_GB * 1048576))
+# Replaces the line of a date (or adds it), sorted by date, through a temporary file and a rename.
+set_header_line() {
+  {
+    if [[ -f "$HEADERS_FILE" ]]; then
+      awk -F'\t' -v d="$1" '$1 != d' "$HEADERS_FILE"
+    fi
+    printf '%s\t%s\t%s\t%s\t%s\n' "$1" "$2" "$3" "$4" "$5"
+  } | sort > "$HEADERS_TMP"
+  mv "$HEADERS_TMP" "$HEADERS_FILE"
+}
+
+# Reads response headers on stdin (one or more blocks, CRLF or LF) and prints
+# "content_length|etag|last_modified" of the LAST block. A 206 answer gives the total of Content-Range.
+# A missing header is "-".
+parse_headers() {
+  awk '
+    function trim(s) { sub(/^[ \t]+/, "", s); sub(/[ \t]+$/, "", s); return s }
+    { sub(/\r$/, "") }
+    /^HTTP\// { cl = ""; cr = ""; et = ""; lm = ""; next }
+    {
+      low = tolower($0)
+      if (index(low, "content-length:") == 1) { cl = trim(substr($0, 16)) }
+      else if (index(low, "content-range:") == 1) { cr = trim(substr($0, 15)) }
+      else if (index(low, "etag:") == 1) { et = trim(substr($0, 6)) }
+      else if (index(low, "last-modified:") == 1) { lm = trim(substr($0, 15)) }
+    }
+    END {
+      total = cl
+      if (cr != "") { n = split(cr, parts, "/"); if (parts[n] ~ /^[0-9]+$/) total = parts[n] }
+      if (total == "") total = "-"
+      if (et == "") et = "-"
+      if (lm == "") lm = "-"
+      printf "%s|%s|%s\n", total, et, lm
+    }'
+}
+
+md5_etag_re='^"([0-9a-fA-F]{32})"$'
+multipart_etag_re='^"[0-9a-fA-F]+-[0-9]+"$'
+
+# Prints the md5_check value for a received file and the ETag of its response.
+md5_verdict() {
+  local file="$1" etag="$2" want got
+  if [[ "$etag" =~ $multipart_etag_re ]]; then
+    echo "n/a-multipart"
+  elif [[ "$etag" =~ $md5_etag_re ]]; then
+    want=$(printf '%s' "${BASH_REMATCH[1]}" | tr 'A-F' 'a-f')
+    if ! got=$(compute_md5 "$file"); then
+      echo "n/a-no-md5-tool"
+      return 0
+    fi
+    got=$(printf '%s' "$got" | tr 'A-F' 'a-f')
+    if [[ "$got" == "$want" ]]; then echo "match"; else echo "MISMATCH"; fi
+  else
+    echo "n/a-etag-not-md5"
+  fi
+}
+
+# ---------------------------------------------------------------------------------------------
+# pull
+# ---------------------------------------------------------------------------------------------
+
+run_pull() {
+  take_lock
+  PRINT_SUMS_SHA=1
+
+  local floor_kb=$((10#$MIN_FREE_GB * 1048576))
   local present=0
   local downloaded=0
   local failed=0
@@ -218,18 +508,25 @@ run_pull() {
     local part="${fpath}.part"
     local bad="${fpath}.bad"
     local etag_file="${part}.etag"
+    local hdr_file="${part}.hdr"
     local url="${BASE_URL}/date=${d}/trades.parquet"
 
     if [[ -f "$fpath" ]]; then
       local actual_bytes
       actual_bytes=$(file_size "$fpath")
       if [[ "$actual_bytes" -eq "$expected_bytes" ]]; then
+        # Accepted already: leftovers of an interrupted earlier run for this day are stale.
+        rm -f "$part" "$etag_file" "$hdr_file" "$bad"
+        chmod 400 "$fpath" || echo "warning: cannot set mode 400 on ${fname}" >&2
         local existing_hash
         existing_hash=$(lookup_sum "$fname")
         if [[ -z "$existing_hash" ]]; then
           local h
           h=$(compute_sha256 "$fpath")
           set_sum "$fname" "$h"
+        fi
+        if [[ -z "$(header_md5 "$d")" ]]; then
+          set_header_line "$d" "-" "-" "-" "n/a-preexisting"
         fi
         present=$((present + 1))
         consec_failures=0
@@ -244,7 +541,7 @@ run_pull() {
     if [[ -f "$part" ]]; then
       part_bytes=$(file_size "$part")
       if [[ "$part_bytes" -gt "$expected_bytes" ]]; then
-        rm -f "$part"
+        rm -f "$part" "$etag_file" "$hdr_file"
         part_bytes=0
       fi
     fi
@@ -259,29 +556,35 @@ run_pull() {
       exit 4
     fi
 
+    local fetched=0
     if [[ ! -f "$part" || "$part_bytes" -lt "$expected_bytes" ]]; then
       local attempt=0 curl_rc=0
       # A partial file is continued only when the object's ETag was saved with it and the server still has that
       # object (If-Match). Otherwise two versions of a day could be spliced into one file of the right size.
       if [[ -f "$part" && ! -s "$etag_file" ]]; then
-        rm -f "$part" "$etag_file"
+        rm -f "$part" "$etag_file" "$hdr_file"
         part_bytes=0
       fi
       while :; do
         attempt=$((attempt + 1))
         curl_rc=0
-        local args=(--fail --silent --show-error --location --connect-timeout 30 --retry 5 --retry-delay 10
-          --speed-limit 1024 --speed-time 120 --max-filesize "$expected_bytes" --etag-save "$etag_file" -o "$part")
+        rm -f "$hdr_file"
+        # -q is the literal first argument (no .curlrc); only https, also after a redirect; no proxy.
+        local args=(-q --fail --silent --show-error --location --proto '=https' --proto-redir '=https' --noproxy '*'
+          --connect-timeout 30 --retry 5 --retry-delay 10 --speed-limit 1024 --speed-time 120
+          --max-filesize "$expected_bytes" --etag-save "$etag_file" -D "$hdr_file" -o "$part")
         if [[ -f "$part" ]]; then
           local saved_etag
           saved_etag=$(cat "$etag_file")
-          args=(-C - -H "If-Match: ${saved_etag}" "${args[@]}")
+          args+=(-C - -H "If-Match: ${saved_etag}")
         fi
-        [[ -n "$LIMIT_RATE" ]] && args=(--limit-rate "$LIMIT_RATE" "${args[@]}")
+        if [[ -n "$LIMIT_RATE" ]]; then
+          args+=(--limit-rate "$LIMIT_RATE")
+        fi
         curl "${args[@]}" "$url" || curl_rc=$?
         if [[ "$curl_rc" -ne 0 && "$attempt" -eq 1 && "$part_bytes" -gt 0 ]]; then
           # The resume was refused (object changed, ranges unsupported): start this day again from zero, once.
-          rm -f "$part" "$etag_file"
+          rm -f "$part" "$etag_file" "$hdr_file"
           part_bytes=0
           continue
         fi
@@ -297,6 +600,7 @@ run_pull() {
         fi
         continue
       fi
+      fetched=1
     fi
 
     local got_bytes=0
@@ -305,26 +609,62 @@ run_pull() {
     fi
 
     if [[ "$got_bytes" -eq "$expected_bytes" ]]; then
+      # Evidence from the source: headers of this run, else the ETag saved with the partial file.
+      local h_len="-" h_etag="-" h_lm="-" parsed verdict
+      if [[ -s "$hdr_file" ]]; then
+        parsed=$(parse_headers < "$hdr_file")
+        IFS='|' read -r h_len h_etag h_lm <<< "$parsed"
+      fi
+      if [[ "$h_etag" == "-" && -s "$etag_file" ]]; then
+        h_etag=$(tr -d '\r\n' < "$etag_file")
+      fi
+      if [[ "$fetched" -eq 0 && "$h_etag" == "-" ]]; then
+        verdict="n/a-preexisting"
+      else
+        verdict=$(md5_verdict "$part" "$h_etag")
+      fi
+
+      if [[ "$verdict" == "MISMATCH" ]]; then
+        echo "MD5 MISMATCH ${d} etag ${h_etag}"
+        mv -f "$part" "$bad"
+        rm -f "$etag_file" "$hdr_file"
+        set_header_line "$d" "$h_len" "$h_etag" "$h_lm" "MISMATCH"
+        failed=$((failed + 1))
+        consec_failures=$((consec_failures + 1))
+        if [[ "$consec_failures" -ge 5 ]]; then
+          break
+        fi
+        continue
+      fi
+
       mv "$part" "$fpath"
-      rm -f "$etag_file" "$bad"
+      chmod 400 "$fpath" || echo "warning: cannot set mode 400 on ${fname}" >&2
+      rm -f "$etag_file" "$hdr_file" "$bad"
       local h
       h=$(compute_sha256 "$fpath")
       set_sum "$fname" "$h"
+      set_header_line "$d" "$h_len" "$h_etag" "$h_lm" "$verdict"
       downloaded=$((downloaded + 1))
       consec_failures=0
     else
       echo "SIZE MISMATCH ${d} expected ${expected_bytes} got ${got_bytes}"
       failed=$((failed + 1))
-      if [[ "$got_bytes" -gt "$expected_bytes" ]]; then
-        rm -f "$part"
+      consec_failures=$((consec_failures + 1))
+      # A short .part stays only when it can be resumed (its ETag was saved with it).
+      if [[ "$got_bytes" -gt "$expected_bytes" || ! -s "$etag_file" ]]; then
+        rm -f "$part" "$etag_file"
+      fi
+      rm -f "$hdr_file"
+      if [[ "$consec_failures" -ge 5 ]]; then
+        break
       fi
     fi
   done
 
   local end_free_kb
   end_free_kb=$(get_free_kb "$DEST")
-  local end_free_gb=$((end_free_kb / 1048576))
-  echo "days=${total_days} present=${present} downloaded=${downloaded} failed=${failed} free_gb=${end_free_gb} span=${DATES[0]}..${DATES[$((total_days - 1))]}"
+  local end_free_gib=$((end_free_kb / 1048576))
+  echo "days=${total_days} present=${present} downloaded=${downloaded} failed=${failed} free_gib=${end_free_gib} span=${DATES[0]}..${DATES[$((total_days - 1))]}"
 
   if [[ "$failed" -eq 0 && $((present + downloaded)) -eq "$total_days" ]]; then
     # Complete by the counts: confirm with a full check of what is on disk (sizes, hashes, leftovers, SHA256SUMS).
@@ -336,6 +676,81 @@ run_pull() {
   fi
   exit 1
 }
+
+# ---------------------------------------------------------------------------------------------
+# head: one HEAD request per day, sizes against the day list, headers into SOURCE-HEADERS.tsv.
+# ---------------------------------------------------------------------------------------------
+
+run_head() {
+  take_lock
+
+  local checked=0 equal=0 different=0 errors=0 consec=0 kept=0 stopped=0
+  local i=0
+
+  while [[ "$i" -lt "$total_days" ]]; do
+    local d="${DATES[$i]}"
+    local expected_bytes="${BYTES[$i]}"
+    i=$((i + 1))
+    local url="${BASE_URL}/date=${d}/trades.parquet"
+
+    local out="" rc=0
+    out=$(curl -q -sS -I --fail --proto '=https' --proto-redir '=https' --noproxy '*' \
+      --connect-timeout 30 --max-time 120 "$url") || rc=$?
+
+    local h_len="-" h_etag="-" h_lm="-" parsed=""
+    if [[ "$rc" -eq 0 ]]; then
+      parsed=$(printf '%s\n' "$out" | parse_headers)
+      IFS='|' read -r h_len h_etag h_lm <<< "$parsed"
+      if ! [[ "$h_len" =~ ^[0-9]+$ ]]; then
+        echo "ERROR ${d} no usable Content-Length in the answer"
+        rc=1
+      fi
+    else
+      echo "ERROR ${d} curl exit=${rc}"
+    fi
+
+    if [[ "$rc" -ne 0 ]]; then
+      errors=$((errors + 1))
+      consec=$((consec + 1))
+      if [[ "$consec" -ge 5 ]]; then
+        stopped=1
+        break
+      fi
+      continue
+    fi
+
+    consec=0
+    checked=$((checked + 1))
+    if [[ "$((10#$h_len))" -eq "$expected_bytes" ]]; then
+      equal=$((equal + 1))
+    else
+      different=$((different + 1))
+      echo "DIFFERENT ${d} expected ${expected_bytes} source ${h_len}"
+    fi
+
+    # A line written by a pull (with an md5 result) is never replaced by a head-only line.
+    local existing
+    existing=$(header_md5 "$d")
+    if [[ -z "$existing" || "$existing" == "n/a-head-only" ]]; then
+      set_header_line "$d" "$h_len" "$h_etag" "$h_lm" "n/a-head-only"
+    else
+      kept=$((kept + 1))
+    fi
+  done
+
+  if [[ "$stopped" -eq 1 ]]; then
+    echo "head stopped after 5 consecutive request failures"
+  fi
+  echo "head: days=${total_days} checked=${checked} equal=${equal} different=${different} errors=${errors} kept_pull_lines=${kept} span=${DATES[0]}..${DATES[$((total_days - 1))]}"
+  if [[ "$equal" -eq "$total_days" && "$errors" -eq 0 && "$different" -eq 0 ]]; then
+    exit 0
+  fi
+  exit 1
+}
+
+# ---------------------------------------------------------------------------------------------
+# verify
+# ---------------------------------------------------------------------------------------------
 
 # Checks the whole folder against the day list and SHA256SUMS. Prints one line per problem and the summary line.
 # Sets VERIFY_PROBLEMS. With "pull" as the first argument the lock of this very run is not a problem.
@@ -402,7 +817,7 @@ verify_folder() {
       esac
     done
     # Leftovers of an interrupted or doubtful run.
-    for entry in "$DEST"/*.part "$DEST"/*.etag; do
+    for entry in "$DEST"/*.part "$DEST"/*.etag "$DEST"/*.hdr; do
       [[ -e "$entry" ]] || continue
       echo "PART ${entry##*/}"
       VERIFY_PROBLEMS=$((VERIFY_PROBLEMS + 1))
@@ -412,7 +827,7 @@ verify_folder() {
       echo "BAD ${entry##*/}"
       VERIFY_PROBLEMS=$((VERIFY_PROBLEMS + 1))
     done
-    for entry in "$DEST"/.SHA256SUMS.tmp.*; do
+    for entry in "$DEST"/.SHA256SUMS.tmp.* "$DEST"/.SOURCE-HEADERS.tsv.tmp.*; do
       [[ -e "$entry" ]] || continue
       echo "TEMP ${entry##*/}"
       VERIFY_PROBLEMS=$((VERIFY_PROBLEMS + 1))
@@ -440,6 +855,31 @@ verify_folder() {
     fi
   fi
 
+  # SOURCE-HEADERS.tsv: counts, offline. A MISMATCH line or a malformed line is a problem, the n/a kinds are not.
+  if [[ -f "$HEADERS_FILE" ]]; then
+    local headers_report headers_problems
+    headers_report=$(awk -F'\t' '
+      /^#/ { next }
+      {
+        n++
+        if (NF != 5) { print "SOURCE_MALFORMED line " NR; next }
+        v = $5
+        if (v == "match") m++
+        else if (v == "MISMATCH") { x++; print "SOURCE_MISMATCH " $1 }
+        else if (v == "n/a-multipart") mp++
+        else if (v == "n/a-preexisting") pre++
+        else o++
+      }
+      END { printf "source_headers lines=%d match=%d mismatch=%d multipart=%d preexisting=%d other_n_a=%d\n", n, m, x, mp, pre, o }
+    ' "$HEADERS_FILE")
+    headers_problems=$(printf '%s\n' "$headers_report" | awk '/^SOURCE_/')
+    if [[ -n "$headers_problems" ]]; then
+      echo "$headers_problems"
+      VERIFY_PROBLEMS=$((VERIFY_PROBLEMS + $(printf '%s\n' "$headers_problems" | wc -l)))
+    fi
+    printf '%s\n' "$headers_report" | awk '/^source_headers /'
+  fi
+
   local sums_sha256
   if [[ -f "$SUMS_FILE" ]]; then
     sums_sha256=$(sort "$SUMS_FILE" | sha256_stdin)
@@ -456,13 +896,16 @@ verify_folder() {
   fi
   local free_kb
   free_kb=$(get_free_kb "$df_target")
-  local free_gb=$((free_kb / 1048576))
+  local free_gib=$((free_kb / 1048576))
 
-  echo "files=${passed_files} bytes=${passed_bytes} sums_sha256=${sums_sha256} free_gb=${free_gb}"
+  echo "files=${passed_files} bytes=${passed_bytes} sums_sha256=${sums_sha256} free_gib=${free_gib}"
 }
 
 run_verify() {
   verify_folder verify
+  if [[ -f "$SUMS_FILE" ]]; then
+    echo "SUMS_SHA256 $(compute_sha256 "$SUMS_FILE")"
+  fi
   if [[ "$VERIFY_PROBLEMS" -eq 0 ]]; then
     echo "VERIFY_EXIT 0"
     exit 0
@@ -471,8 +914,10 @@ run_verify() {
   exit 1
 }
 
-if [[ "$MODE" == "pull" ]]; then
-  run_pull
-else
-  run_verify
-fi
+prepare_dest "$DEST_ARG"
+
+case "$MODE" in
+  pull) run_pull ;;
+  head) run_head ;;
+  *) run_verify ;;
+esac
