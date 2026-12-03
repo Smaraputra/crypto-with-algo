@@ -9,6 +9,7 @@ import math
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 import pytest
 
 from horizon.v1 import stream as stream_mod
@@ -656,6 +657,8 @@ def _write_first_run(out: Path, m: syn.PartCounts, f: syn.PartCounts, *, hashes:
         "first_run_counts": {"M": dataclasses.asdict(m), "F": dataclasses.asdict(f)},
         "consequences": dataclasses.asdict(outcome),
         "package_sha256": syn.package_hashes() if hashes is None else hashes,
+        "numpy": np.__version__,
+        "pandas": pd.__version__,
     }
     (out / syn.RESULT_FILE).write_text(json.dumps(payload))
 
@@ -761,20 +764,46 @@ def test_registered_commands_refuse_without_the_attestation(
     monkeypatch.delenv("HORIZON_TREE_CLEAN", raising=False)
     for key, value in env.items():
         monkeypatch.setenv(key, value)
+    monkeypatch.setattr(syn, "POWER_REPLICATES", 1)
     called: list[tuple[int, int, int, int, tuple[str, ...]]] = []
     monkeypatch.setattr(syn, "run_replicate", _flags_stub(calls=called))
-    _write_first_run(tmp_path, OK, _c(b=126))
-    before = sorted(p.name for p in tmp_path.iterdir())
+    # Trial F's second run is pending here, trial M and F are final in the power folder: each command is refused for
+    # the attestation alone, and `power` would otherwise run to the end.
+    pending = tmp_path / "pending"
+    final = tmp_path / "final"
+    pending.mkdir()
+    final.mkdir()
+    _write_first_run(pending, OK, _c(b=126))
+    _write_first_run(final, OK, OK)
+    before = {d: sorted(p.name for p in d.iterdir()) for d in (pending, final)}
     for command in (
         lambda: syn.dry_run(tmp_path / "new", 1),
-        lambda: syn.second_run(tmp_path, "F", 1),
-        lambda: syn.power(tmp_path, 1),
+        lambda: syn.second_run(pending, "F", 1),
+        lambda: syn.power(final, 1),
     ):
-        with pytest.raises(SystemExit):
+        with pytest.raises(SystemExit, match="HORIZON_"):
             command()
     assert not called
-    assert sorted(p.name for p in tmp_path.iterdir()) == before
+    assert {d: sorted(p.name for p in d.iterdir()) for d in (pending, final)} == before
     assert not (tmp_path / "new").exists()
+
+
+def test_power_runs_once_the_attestation_is_set(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("HORIZON_GIT_HEAD", raising=False)
+    monkeypatch.delenv("HORIZON_TREE_CLEAN", raising=False)
+    monkeypatch.setattr(syn, "POWER_REPLICATES", 1)
+    called: list[tuple[int, int, int, int, tuple[str, ...]]] = []
+    monkeypatch.setattr(syn, "run_replicate", _flags_stub(calls=called))
+    _write_first_run(tmp_path, OK, OK)  # both trials have a final rule: nothing else can stop `power`
+    with pytest.raises(SystemExit, match="HORIZON_GIT_HEAD"):
+        syn.power(tmp_path, 1)
+    assert not called and not (tmp_path / syn.POWER_FILE).exists()
+    monkeypatch.setenv("HORIZON_GIT_HEAD", HEAD)
+    with pytest.raises(SystemExit, match="HORIZON_TREE_CLEAN"):
+        syn.power(tmp_path, 1)
+    monkeypatch.setenv("HORIZON_TREE_CLEAN", "1")
+    syn.power(tmp_path, 1)
+    assert len(called) == 42 and (tmp_path / syn.POWER_FILE).exists()
 
 
 def test_second_run_refuses_without_second_run_needed(
@@ -858,6 +887,85 @@ def test_second_run_while_trial_f_is_struck(tmp_path: Path, tiny_parts: None, mo
     )
     with pytest.raises(SystemExit):  # F is struck: it has no second run
         syn.second_run(tmp_path, "F", 1)
+
+
+def test_second_run_stores_and_prints_the_circular_count_as_passes(
+    tmp_path: Path, tiny_parts: None, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.setattr(syn, "PLANTED_GATE_MIN", 2)
+    _write_first_run(tmp_path, _c(b=126), OK)
+    # Plain flag True for 2 of 2 replicates would read 2, the circular flag True for none reads 0: they differ.
+    monkeypatch.setattr(syn, "run_replicate", _flags_stub(m=(True, False)))
+    payload = syn.second_run(tmp_path, "M", 1)
+    for key in ("a", "b", "c_m"):
+        stored = payload["parts"][key]["M"]
+        assert stored["passes"] == stored["passes_circular"] == 0
+        assert stored["passes_plain"] == 2
+    assert payload["counts"] == {"a": 0, "b": 0, "c": 0}
+    printed = capsys.readouterr().out
+    assert "circular-shift condition counted" in printed
+    row = next(line for line in printed.splitlines() if line.startswith("a     M"))
+    assert row.split()[2:4] == ["0", "0"]  # the printed passes column is the circular count, not the plain 2
+    monkeypatch.setattr(syn, "run_replicate", _flags_stub(f=(False, True)))
+    other = tmp_path / "f"
+    other.mkdir()
+    _write_first_run(other, OK, _c(b=126))
+    stored_f = syn.second_run(other, "F", 1)["parts"]["c_f"]["F"]
+    assert stored_f["passes"] == stored_f["passes_circular"] == 2 and stored_f["passes_plain"] == 0
+
+
+def test_second_run_is_refused_once_the_lock_cannot_register(
+    tmp_path: Path, tiny_parts: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Two replicates per part never reach the planted gate of 140: M's second run misses its gate.
+    _write_first_run(tmp_path, _c(b=126), _c(b=126))
+    monkeypatch.setattr(syn, "run_replicate", _flags_stub(m=(False, True)))
+    missed = syn.second_run(tmp_path, "M", 1)["consequences"]
+    assert missed["lock"] == "not registered"
+    called: list[tuple[int, int, int, int, tuple[str, ...]]] = []
+    monkeypatch.setattr(syn, "run_replicate", _flags_stub(calls=called, f=(False, True)))
+    attempts_before = _attempts(tmp_path)
+    with pytest.raises(SystemExit, match="not registered"):
+        syn.second_run(tmp_path, "F", 1)
+    assert not called and _attempts(tmp_path) == attempts_before
+    assert not (tmp_path / "second_run_F.json").exists()
+
+
+def test_second_run_of_m_is_allowed_after_f_missed_its_gate(
+    tmp_path: Path, tiny_parts: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _write_first_run(tmp_path, _c(b=126), _c(b=126))
+    _write_second_run(tmp_path, "F", _c(c=0))  # F's second run missed the planted gate (the gate is 2 below)
+    monkeypatch.setattr(syn, "PLANTED_GATE_MIN", 2)
+    monkeypatch.setattr(syn, "run_replicate", _flags_stub(m=(False, True)))
+    out = syn.second_run(tmp_path, "M", 1)["consequences"]
+    assert (out["lock"], out["trial_m"], out["trial_f"]) == (
+        "registered",
+        "registered with the circular-shift condition",
+        "struck",
+    )
+
+
+def test_second_run_and_power_refuse_after_a_library_version_changed(
+    tmp_path: Path, tiny_parts: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    called: list[tuple[int, int, int, int, tuple[str, ...]]] = []
+    monkeypatch.setattr(syn, "run_replicate", _flags_stub(calls=called))
+    for library, current in (("numpy", np.__version__), ("pandas", pd.__version__)):
+        _write_first_run(tmp_path, OK, _c(b=126))
+        stored = json.loads((tmp_path / syn.RESULT_FILE).read_text())
+        stored[library] = current + ".changed"
+        (tmp_path / syn.RESULT_FILE).write_text(json.dumps(stored))
+        with pytest.raises(SystemExit, match=library) as err:
+            syn.second_run(tmp_path, "F", 1)
+        assert current not in str(err.value)
+        _write_second_run(tmp_path, "F", _c())
+        with pytest.raises(SystemExit, match=library) as err_power:
+            syn.power(tmp_path, 1)
+        assert current not in str(err_power.value)
+        (tmp_path / "second_run_F.json").unlink()
+    assert not called and not _attempts(tmp_path)
+    assert not (tmp_path / syn.POWER_FILE).exists() and not (tmp_path / "second_run_F.json").exists()
 
 
 def test_second_run_and_power_refuse_after_a_package_file_changed(
@@ -1107,9 +1215,61 @@ def test_write_new_over_an_existing_file_fails_and_leaves_it_unchanged(tmp_path:
     assert [p.name for p in tmp_path.iterdir()] == ["x.json"]
 
 
-def test_git_head_prefers_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("HORIZON_GIT_HEAD", "deadbeef")
-    assert syn.git_head() == "deadbeef"
+def test_publish_ignores_a_stale_temporary_file_of_the_old_name(tmp_path: Path) -> None:
+    stale = tmp_path / ".x.json.1.tmp"
+    stale.write_text("left by a crash")
+    syn._write_new(tmp_path / "x.json", {"a": 1})
+    assert json.loads((tmp_path / "x.json").read_text()) == {"a": 1}
+    assert stale.read_text() == "left by a crash"
+    assert sorted(p.name for p in tmp_path.iterdir()) == [".x.json.1.tmp", "x.json"]
+
+
+def test_publish_removes_its_temporary_file_when_the_target_exists(tmp_path: Path) -> None:
+    (tmp_path / "x.json").write_text("original")
+    with pytest.raises(FileExistsError):
+        syn._publish(tmp_path / "x.json", "new")
+    assert [p.name for p in tmp_path.iterdir()] == ["x.json"]
+
+
+def _unserialisable(monkeypatch: pytest.MonkeyPatch) -> None:
+    real = syn._provenance
+    monkeypatch.setattr(syn, "_provenance", lambda head: {**real(head), "bad": object()})
+
+
+def test_dry_run_with_an_unserialisable_payload_leaves_neither_file(
+    tmp_path: Path, tiny_parts: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(syn, "run_replicate", _flags_stub())
+    _unserialisable(monkeypatch)
+    with pytest.raises(TypeError):
+        syn.dry_run(tmp_path, 1)
+    assert not (tmp_path / syn.RESULT_FILE).exists()
+    assert not (tmp_path / syn.DRY_RUN_REPLICATES_FILE).exists()
+    assert not [p for p in tmp_path.iterdir() if p.name.endswith(".tmp")]
+
+
+def test_power_with_an_unserialisable_payload_leaves_neither_file(
+    tmp_path: Path, attested: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(syn, "POWER_REPLICATES", 1)
+    _write_first_run(tmp_path, OK, OK)
+    monkeypatch.setattr(syn, "run_replicate", _flags_stub())
+    _unserialisable(monkeypatch)
+    with pytest.raises(TypeError):
+        syn.power(tmp_path, 1)
+    assert not (tmp_path / syn.POWER_FILE).exists()
+    assert not (tmp_path / syn.POWER_REPLICATES_FILE).exists()
+    assert not [p for p in tmp_path.iterdir() if p.name.endswith(".tmp")]
+
+
+def test_dry_run_publishes_with_a_stale_temporary_file_in_the_folder(
+    tmp_path: Path, tiny_parts: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / f".{syn.RESULT_FILE}.1.tmp").write_text("stale")
+    (tmp_path / f".{syn.DRY_RUN_REPLICATES_FILE}.1.tmp").write_text("stale")
+    monkeypatch.setattr(syn, "run_replicate", _flags_stub())
+    syn.dry_run(tmp_path, 1)
+    assert (tmp_path / syn.RESULT_FILE).exists() and (tmp_path / syn.DRY_RUN_REPLICATES_FILE).exists()
 
 
 def test_main_dispatches_commands(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

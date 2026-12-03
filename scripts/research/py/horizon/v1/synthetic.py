@@ -19,10 +19,11 @@ return is ``exp(m + v / 2)`` with ``m = ln(0.03^2)`` and ``v = 0.40^2 + 0.28^2 +
 of the power table are defined so that the average daily drift over the judged days equals that of a Sharpe ratio of
 0.5 at the scenario's ``rho``, exactly in every replicate:
 
-* proportional to volatility: ``mu(D) = D0.5 * v(D) / mean_D(v)`` with ``v(D) = mean over the ten coins of exp(h / 2)``,
-* proportional to variance: ``mu(D) = D0.5 * w(D) / mean_D(w)`` with ``w(D) = mean over the ten coins of exp(h)``,
+* proportional to volatility: ``mu(D) = d * v(D) / mean_D(v)`` with ``v(D) = mean over the ten coins of exp(h / 2)``,
+* proportional to variance: ``mu(D) = d * w(D) / mean_D(w)`` with ``w(D) = mean over the ten coins of exp(h)``,
 
-where ``h`` is the latent log variance of the stream's own set and ``mean_D`` runs over the judged days.
+where ``d`` is the daily drift of annual Sharpe 0.5 at the scenario's ``rho``, ``h`` is the latent log variance of the
+stream's own set and ``mean_D`` runs over the judged days.
 
 Seeds. The generator of replicate r of part k in run j is ``numpy.random.default_rng([BASE, j, k, r])``, the null
 generators are ``[BASE, j, k, r, 1]`` (trial M) and ``[BASE, j, k, r, 2]`` (trial F), with ``BASE`` equal to
@@ -51,8 +52,8 @@ import json
 import math
 import os
 import re
-import subprocess
 import sys
+import tempfile
 import time
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ProcessPoolExecutor
@@ -691,20 +692,6 @@ def run_part(
 # ---------------------------------------------------------------------------
 
 
-def git_head() -> str:
-    """The git commit from HORIZON_GIT_HEAD, else `git rev-parse HEAD` beside this file. Raises when neither works."""
-    env = os.environ.get("HORIZON_GIT_HEAD")
-    if env:
-        return env
-    done = subprocess.run(
-        ["git", "rev-parse", "HEAD"], cwd=Path(__file__).resolve().parent, capture_output=True, text=True, check=False
-    )
-    head = done.stdout.strip()
-    if done.returncode != 0 or not head:
-        raise RuntimeError("no git commit: set HORIZON_GIT_HEAD or run inside the checkout")
-    return head
-
-
 TREE_ATTESTATION: str = "attested by environment"
 
 
@@ -738,10 +725,14 @@ def _utc_now() -> str:
 
 def _publish(path: Path, text: str) -> None:
     """Write `text` to a temporary file in the folder, fsync it and publish it with a hard link (fails if it exists)."""
-    # CHOICE: the temporary file is a hidden sibling named after the target and the process id.
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    # CHOICE: the temporary file is made by mkstemp (a fresh random name in the target's folder), so a stale file of an
+    # earlier crash never blocks a publish, and it is removed in a finally. Its mode is set to 0o644, the usual mode of
+    # a file made by open(), because mkstemp makes files readable by their owner only.
+    fd, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    tmp = Path(name)
     try:
-        with open(tmp, "x", encoding="utf-8") as handle:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            os.fchmod(handle.fileno(), 0o644)
             handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())
@@ -750,9 +741,14 @@ def _publish(path: Path, text: str) -> None:
         tmp.unlink(missing_ok=True)
 
 
+def _dump(payload: Mapping[str, Any]) -> str:
+    """The JSON text of a result file. Raises (TypeError) before anything is written when it cannot be serialised."""
+    return json.dumps(payload, indent=2, sort_keys=True) + "\n"
+
+
 def _write_new(path: Path, payload: Mapping[str, Any]) -> None:
     """Publish `payload` as JSON at `path` exclusively and atomically. Unserialisable payloads leave nothing."""
-    _publish(path, json.dumps(payload, indent=2, sort_keys=True) + "\n")
+    _publish(path, _dump(payload))
 
 
 def _provenance(head: str) -> dict[str, Any]:
@@ -792,13 +788,30 @@ def _check_same_code(stored: Mapping[str, Any]) -> None:
         raise SystemExit(f"horizon/v1 code differs from the first run in: {', '.join(differing)}")
 
 
+def _check_same_libraries(stored: Mapping[str, Any]) -> None:
+    """Refuse (SystemExit) when numpy or pandas differs from the first run's, naming the library and no version."""
+    current = {"numpy": np.__version__, "pandas": pd.__version__}
+    for library, version in current.items():
+        before = stored.get(library)
+        if not isinstance(before, str):
+            raise SystemExit(f"{RESULT_FILE} holds no {library} version: the first run's libraries cannot be compared")
+        if before != version:
+            raise SystemExit(f"{library} differs from the first run: the registered commands need the same libraries")
+
+
 def _fmt_pct(d: Mapping[str, float], scale: float = 1.0, digits: int = 1) -> str:
     return "/".join(f"{d[key] * scale:.{digits}f}" for key in ("p5", "p50", "p95"))
 
 
-def format_table(summaries: Mapping[str, Mapping[str, Any]], titles: Mapping[str, str]) -> str:
-    """A plain-text table of passes, circular passes, JOINT, both and the percentiles of K, share and changes."""
-    lines = [
+def format_table(
+    summaries: Mapping[str, Mapping[str, Any]], titles: Mapping[str, str], heading: str | None = None
+) -> str:
+    """A plain-text table of passes, circular passes, JOINT, both and the percentiles of K, share and changes.
+
+    `heading`, when given, is the first line (the second run says that its passes are the circular-shift ones).
+    """
+    lines = [] if heading is None else [heading]
+    lines += [
         f"{'part':<6}{'trial':<6}{'passes':>7}{'circ':>6}{'joint':>7}{'both':>6}  "
         f"{'K p5/50/95':<14}{'HIGH % p5/50/95':<20}{'changes p5/50/95':<18}"
     ]
@@ -876,8 +889,9 @@ def dry_run(out: Path, workers: int) -> dict[str, Any]:
         "replicates_sha256": hashlib.sha256(replicates_text.encode("utf-8")).hexdigest(),
         **provenance,
     }
+    payload_text = _dump(payload)  # both texts exist before either file is published
     _publish(replicates_path, replicates_text)
-    _write_new(result_path, payload)
+    _publish(result_path, payload_text)
     print(format_table(summaries, {p.key: p.title for p in PARTS}))
     print(json.dumps(payload["consequences"], indent=2, sort_keys=True))
     return payload
@@ -894,33 +908,45 @@ def second_run(out: Path, trial: str, workers: int) -> dict[str, Any]:
         raise SystemExit("trial must be M or F")
     first = _read_first_run(out)
     _check_same_code(first)
+    _check_same_libraries(first)
     state = first["consequences"]["trial_m" if trial == TRIAL_M else "trial_f"]
     if state != STATE_SECOND_RUN:
         raise SystemExit(f"trial {trial} reads {state!r} in the first run, not {STATE_SECOND_RUN!r}")
     target = out / f"second_run_{trial}.json"
     if target.exists():
         raise SystemExit(f"{target} exists: there is no third run")
+    first_counts = {t: PartCounts(**first["first_run_counts"][t]) for t in (TRIAL_M, TRIAL_F)}
+    other = TRIAL_F if trial == TRIAL_M else TRIAL_M
+    other_path = out / f"second_run_{other}.json"
+    other_counts: dict[str, PartCounts] = {}
+    if other_path.exists():
+        other_counts[other] = PartCounts(**json.loads(other_path.read_text(encoding="utf-8"))["counts"])
+    try:
+        standing = consequences(first_counts, other_counts)
+    except ValueError as err:
+        raise SystemExit(f"the first and second runs are inconsistent: {err}") from err
+    # CHOICE: a second run is refused once the lock cannot register (the other trial's second run missed a gate and
+    # trial M's miss fails the lock), because it could not change the outcome of the lock and would spend a run.
+    if standing.lock == STATE_NOT_REGISTERED:
+        raise SystemExit(f"the lock already reads {STATE_NOT_REGISTERED!r}: no second run for trial {trial}")
+    if (standing.trial_m if trial == TRIAL_M else standing.trial_f) == STATE_STRUCK:
+        raise SystemExit(f"trial {trial} already reads {STATE_STRUCK!r}: no second run for it")
     provenance = _provenance(head)
     _record_attempt(out, f"second-run {trial}", provenance)
     c_key = "c_m" if trial == TRIAL_M else "c_f"
     by_key = {p.key: p for p in PARTS}
     summaries: dict[str, dict[str, Any]] = {}
+    circular_rule = {trial: FinalRule(True, STATE_REGISTERED_CIRCULAR)}  # the second run's passes are the gated ones
     for key in ("a", "b", c_key):
         part = by_key[key]
         _log(f"second run, trial {trial}, part {key}: {part.replicates} replicates")
-        summaries[key] = summarise(run_part(part, DRY_RUN_SEED, 2, workers, trials=(trial,)))
+        summaries[key] = summarise(run_part(part, DRY_RUN_SEED, 2, workers, trials=(trial,)), circular_rule)
     counts = PartCounts(
         summaries["a"][trial]["passes_circular"],
         summaries["b"][trial]["passes_circular"],
         summaries[c_key][trial]["passes_circular"],
     )
-    first_counts = {t: PartCounts(**first["first_run_counts"][t]) for t in (TRIAL_M, TRIAL_F)}
-    second_counts: dict[str, PartCounts] = {trial: counts}
-    other = TRIAL_F if trial == TRIAL_M else TRIAL_M
-    other_path = out / f"second_run_{other}.json"
-    if other_path.exists():
-        second_counts[other] = PartCounts(**json.loads(other_path.read_text(encoding="utf-8"))["counts"])
-    outcome = consequences(first_counts, second_counts)
+    outcome = consequences(first_counts, {**other_counts, trial: counts})
     payload = {
         "seed": DRY_RUN_SEED,
         "run": 2,
@@ -932,7 +958,7 @@ def second_run(out: Path, trial: str, workers: int) -> dict[str, Any]:
         **provenance,
     }
     _write_new(target, payload)
-    print(format_table(summaries, {p.key: p.title for p in PARTS}))
+    print(format_table(summaries, {p.key: p.title for p in PARTS}, heading="circular-shift condition counted"))
     print(json.dumps(payload["consequences"], indent=2, sort_keys=True))
     return payload
 
@@ -1054,7 +1080,9 @@ def power(out: Path, workers: int) -> dict[str, Any]:
             raise SystemExit(f"{path} exists")
     rules = final_rules(out)
     # CHOICE: the code check compares with the first run's stored hashes only (the second runs passed the same check).
-    _check_same_code(_read_first_run(out))
+    first = _read_first_run(out)
+    _check_same_code(first)
+    _check_same_libraries(first)
     # CHOICE: a struck trial F is not run at all in the power table, so its columns hold null and JOINT is M's count.
     trials = tuple(t for t in (TRIAL_M, TRIAL_F) if not rules[t].struck)
     provenance = _provenance(head)
@@ -1083,8 +1111,9 @@ def power(out: Path, workers: int) -> dict[str, Any]:
         "replicates_sha256": hashlib.sha256(replicates_text.encode("utf-8")).hexdigest(),
         **provenance,
     }
+    payload_text = _dump(payload)  # both texts exist before either file is published
     _publish(replicates_path, replicates_text)
-    _write_new(target, payload)
+    _publish(target, payload_text)
     print(format_table(summaries, titles))
     return payload
 
