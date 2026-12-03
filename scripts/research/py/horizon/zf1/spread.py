@@ -12,9 +12,16 @@ over the market-weeks of the perp markets with symbol exactly BTC, ETH or SOL in
 to the last week that ends on or before the last judged Sunday, 2026-06-28 for the full span). `SHARE = 0.10 / S_ref`
 and `S*_kv = min(max(S_kv, 0.5 S_ref), 10 S_ref)`.
 
+A week with a day in a month of EXCLUDED_MONTHS (rule 2 item 2, filled from checks C4 and C7 by stage B, EMPTY here) is
+not a judged week, so `S_ref`, the floor and cap counts and `judged_week` use the other weeks only. The 500-minute
+threshold counts DISTINCT minutes of a market-week: a fold row repeating a (market, minute) pair counts once, and two
+rows of one pair with different spreads stop the command.
+
 STOPS (no record is written): the fold manifest hash differs from the pinned one, a fold day file differs from its
-manifest line, a fold day of the range is missing, a price at or below zero in a fold row, `span_first` is not a Monday,
-or `S_ref` is missing, not finite or at or below zero.
+manifest line, a fold day of the range is missing, a price at or below zero in a fold row, a minute outside its file's
+UTC day, `span_first` is not a Monday or is outside the archive's dates, the days are not a run of distinct consecutive
+dates that starts on or before `span_first` and has all seven days of every judged week, or `S_ref` is missing, not
+finite or at or below zero.
 
 MEMORY: one ISO week of minutes of the perp markets is held at a time (at most 10,080 minutes per market).
 """
@@ -23,6 +30,7 @@ from __future__ import annotations
 
 import datetime as dt
 import math
+import re
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -30,7 +38,7 @@ from typing import Any
 import numpy as np
 
 from horizon.zf1 import data
-from horizon.zf1.data import DataError
+from horizon.zf1.data import DataError, DayListError
 
 SPREAD_MIN_MINUTES = 500
 MAX_TS_GAP_MS = 2_000
@@ -38,6 +46,10 @@ SIZE_LINE_BPS = 0.10
 FLOOR_FACTOR = 0.5
 CAP_FACTOR = 10.0
 REFERENCE_SYMBOLS = ("BTC", "ETH", "SOL")
+# Months (`YYYY-MM`) that checks C4 and C7 exclude. Stage B fills it from those checks. A week that has a day in one of
+# them is not a judged week (rule 2 item 2).
+EXCLUDED_MONTHS: tuple[str, ...] = ()
+_MONTH_TEXT = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
 
 
 def week_start(day: dt.date) -> dt.date:
@@ -49,9 +61,18 @@ def last_judged_sunday(last_day: dt.date) -> dt.date:
     return last_day - dt.timedelta(days=(last_day.weekday() + 1) % 7)
 
 
-def _minute_spreads(table: Any, perp_ids: np.ndarray, label: str) -> dict[int, np.ndarray]:
-    """y in basis points per perp market for the qualifying minutes of one fold day."""
-    mid = table.column("market_id").to_numpy(zero_copy_only=False)
+def _minute_spreads(table: Any, perp_ids: np.ndarray, day: dt.date) -> dict[int, np.ndarray]:
+    """y in basis points per perp market for the qualifying DISTINCT minutes of one fold day."""
+    label = f"fold day {day.isoformat()}"
+    mid_col = table.column("market_id")
+    minute_col = table.column("minute")
+    if mid_col.null_count or minute_col.null_count:
+        raise DataError(f"{label}: a fold row has a null market id or minute, the command stops")
+    mid = np.asarray(mid_col.to_numpy(zero_copy_only=False), dtype=np.int64)
+    minute = np.asarray(minute_col.to_numpy(zero_copy_only=False), dtype=np.int64)
+    start, end = data.day_bounds_ms(day)
+    if len(minute) and (int(minute.min()) < start or int(minute.max()) >= end):
+        raise DataError(f"{label}: a fold row holds a minute outside its file's UTC day, the command stops")
     buy_px = table.column("last_buy_px")
     sell_px = table.column("last_sell_px")
     buy_ts = table.column("last_buy_ts")
@@ -69,10 +90,52 @@ def _minute_spreads(table: Any, perp_ids: np.ndarray, label: str) -> dict[int, n
     ok = present & (np.abs(bt - st) <= MAX_TS_GAP_MS) & np.isin(mid, perp_ids)
     y = np.zeros(len(mid), dtype=np.float64)
     y[ok] = 10_000.0 * (bp[ok] - sp[ok]) / ((bp[ok] + sp[ok]) / 2.0)
+    index = np.flatnonzero(ok)
+    order = index[np.lexsort((minute[index], mid[index]))]
+    same = (mid[order][1:] == mid[order][:-1]) & (minute[order][1:] == minute[order][:-1])
+    if same.any():
+        if (y[order][1:][same] != y[order][:-1][same]).any():
+            raise DataError(f"{label}: two fold rows of one market and minute disagree, the command stops")
+        order = order[np.concatenate([[True], ~same])]
     out: dict[int, np.ndarray] = {}
-    for market in np.unique(mid[ok]).tolist():
-        out[int(market)] = y[ok & (mid == market)]
+    for market in np.unique(mid[order]).tolist():
+        out[int(market)] = y[order][mid[order] == market]
     return out
+
+
+def _check_days(days: Sequence[dt.date], span_first: dt.date, judged_end: dt.date) -> None:
+    """The days must be distinct and consecutive, start on or before `span_first`, and hold all seven days of every
+    judged week. The unjudged weeks at either end may be partial. No date is written into an error."""
+    for day in days:
+        data.check_date(day)
+    if len(set(days)) != len(days):
+        raise DayListError("a fold day is given more than once")
+    for earlier, later in zip(days, days[1:], strict=False):
+        if later != earlier + dt.timedelta(days=1):
+            raise DayListError("the fold days are not consecutive dates in order, a day lies outside its week")
+    if days[0] > span_first:
+        raise DayListError("the fold days start after --span-first, its first judged week is not whole")
+    have = set(days)
+    monday = span_first
+    while monday + dt.timedelta(days=6) <= judged_end:
+        if any(monday + dt.timedelta(days=k) not in have for k in range(7)):
+            raise DayListError("a judged week does not have all seven days")
+        monday += dt.timedelta(days=7)
+
+
+def _excluded(months: Sequence[str]) -> tuple[str, ...]:
+    out = tuple(months)
+    if any(not isinstance(m, str) or not _MONTH_TEXT.match(m) for m in out):
+        raise DataError("EXCLUDED_MONTHS holds a value that is not a YYYY-MM month")
+    return out
+
+
+def week_has_excluded_month(monday: dt.date, excluded: Sequence[str]) -> bool:
+    """True when any of the seven days of the week lies in a month of `excluded`."""
+    return any(
+        f"{(monday + dt.timedelta(days=k)).year:04d}-{(monday + dt.timedelta(days=k)).month:02d}" in excluded
+        for k in range(7)
+    )
 
 
 def build_spread_record(
@@ -83,12 +146,16 @@ def build_spread_record(
     manifest_sha256: str,
     span_first: dt.date,
     days: Sequence[dt.date],
+    excluded_months: Sequence[str] | None = None,
 ) -> dict[str, Any]:
     """Compute the spread record. Raises DataError on every stop listed in the module docstring."""
+    data.check_date(span_first)
     if span_first.weekday() != 0:
         raise DataError(f"--span-first {span_first.isoformat()} is not a Monday")
     if not days:
         raise DataError("no fold days requested")
+    excluded = _excluded(EXCLUDED_MONTHS if excluded_months is None else excluded_months)
+    _check_days(days, span_first, last_judged_sunday(days[-1]))
     manifest = data.read_fold_manifest(manifest_path)
     if manifest.sha256 != manifest_sha256.strip().lower():
         raise DataError("the fold manifest's sha256 differs from the pinned --manifest-sha256")
@@ -122,12 +189,16 @@ def build_spread_record(
         if monday != current:
             flush()
             current, bucket = monday, {}
-        for market, y in _minute_spreads(table, perp_ids, f"fold day {day.isoformat()}").items():
+        for market, y in _minute_spreads(table, perp_ids, day).items():
             bucket.setdefault(market, []).append(y)
     flush()
 
     def judged(monday: dt.date) -> bool:
-        return monday >= span_first and monday + dt.timedelta(days=6) <= judged_end
+        return (
+            monday >= span_first
+            and monday + dt.timedelta(days=6) <= judged_end
+            and not week_has_excluded_month(monday, excluded)
+        )
 
     reference = [
         w["S_kv"]
@@ -165,6 +236,7 @@ def build_spread_record(
             "first_day": first_day.isoformat(),
             "last_day": last_day.isoformat(),
             "last_judged_sunday": judged_end.isoformat(),
+            "excluded_months": list(excluded),
             "manifest_sha256": manifest_sha256.strip().lower(),
             "manifest_file": Path(manifest_path).name,
             "markets_file": Path(markets_path).name,
@@ -198,10 +270,17 @@ def run_spread(
     manifest_sha256: str,
     span_first: dt.date,
     days: Sequence[dt.date],
+    excluded_months: Sequence[str] | None = None,
 ) -> tuple[Path, str]:
     """Build the record and write it atomically. Returns its path and sha256. Nothing is written on a stop."""
     record = build_spread_record(
-        fold_root, manifest_path, markets_path, manifest_sha256=manifest_sha256, span_first=span_first, days=days
+        fold_root,
+        manifest_path,
+        markets_path,
+        manifest_sha256=manifest_sha256,
+        span_first=span_first,
+        days=days,
+        excluded_months=excluded_months,
     )
     digest = data.write_json_atomic(out, record)
     return Path(out), digest

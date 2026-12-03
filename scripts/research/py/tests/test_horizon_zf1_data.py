@@ -10,11 +10,12 @@ from pathlib import Path
 from typing import Any
 
 import pyarrow as pa
+import pyarrow.compute as pc
 import pyarrow.parquet as pq
 import pytest
 
-from horizon.zf1 import checks, data
-from horizon.zf1.data import DataError
+from horizon.zf1 import checks, data, run
+from horizon.zf1.data import DataError, ReaderError
 
 D1 = dt.date(2025, 1, 20)
 D2 = dt.date(2025, 1, 21)
@@ -70,11 +71,17 @@ def make_rows(day: dt.date, overrides: list[dict[str, Any]]) -> list[dict[str, A
     return rows
 
 
-def write_day(root: Path, day: dt.date, overrides: list[dict[str, Any]], group: int | None = None) -> Path:
+def write_day(
+    root: Path,
+    day: dt.date,
+    overrides: list[dict[str, Any]],
+    group: int | None = None,
+    schema: pa.Schema = SCHEMA,
+) -> Path:
     folder = root / f"date={day.isoformat()}"
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / "trades.parquet"
-    pq.write_table(pa.Table.from_pylist(make_rows(day, overrides), schema=SCHEMA), path, row_group_size=group)
+    pq.write_table(pa.Table.from_pylist(make_rows(day, overrides), schema=schema), path, row_group_size=group)
     return path
 
 
@@ -167,7 +174,8 @@ def test_a_later_folder_is_never_opened_or_listed(
     checks.check_fees(tmp_path, days, markets)
     assert opened
     assert all("2026-07" not in p for p in opened)
-    assert all(str(tmp_path / "date=2025-01-20") in p for p in opened)
+    base = str((tmp_path / "date=2025-01-20").resolve())
+    assert all(base in p for p in opened)
 
 
 def test_return_free_reader_refuses_each_price_column(tmp_path: Path) -> None:
@@ -193,9 +201,11 @@ def test_reader_projects_columns_row_group_by_row_group(tmp_path: Path, monkeypa
     monkeypatch.setattr(pq.ParquetFile, "read_row_group", spy)
     tables = list(data.read_day(tmp_path, D1, ["id"]))
     assert [t.num_rows for t in tables] == [3, 3, 3, 1]
-    assert [c[0] for c in calls] == [0, 1, 2, 3]
+    # pass 1 reads the block time column alone for the whole day, pass 2 reads the named columns plus the block time
+    assert [c[0] for c in calls] == [0, 1, 2, 3, 0, 1, 2, 3]
     assert all(c[1] is not None and not set(c[1]) & set(data.PRICE_COLUMNS) for c in calls)
-    assert all(set(c[1]) == {"id", "timestamp"} for c in calls)
+    assert [list(c[1]) for c in calls[:4]] == [["timestamp"]] * 4
+    assert all(set(c[1]) == {"id", "timestamp"} for c in calls[4:])
 
 
 def test_a_late_row_stops_the_read_and_names_file_and_count(tmp_path: Path) -> None:
@@ -262,28 +272,29 @@ def test_print_filter_drops_by_reason_and_counts_market_types(tmp_path: Path, ma
         {"trade_type": "liquidation"},
         {"trade_type": None},
         {"ask_account_id": 7, "bid_account_id": 7},  # equal
-        {"bid_account_id": None},  # kept with a null account
+        {"bid_account_id": None},  # dropped: a missing account id
         {"market_id": 3, "trade_type": "liquidation"},  # counted once, as market
     ]
     write_day(tmp_path, D1, rows)
     table = next(data.read_day(tmp_path, D1, list(data.PRINT_FILTER_COLUMNS)))
     types = data.market_types(markets)
     keep, counts = data.filter_prints(table, types, perp_only=True)
-    assert keep.tolist() == [True, True, False, False, False, False, False, False, True, False]
+    assert keep.tolist() == [True, True, False, False, False, False, False, False, False, False]
     assert counts.as_dict() == {
         "rows_read": 10,
         "rows_by_market_type": {"null_market_id": 1, "perp": 6, "spot": 2, "unlisted": 1},
         "rows_dropped_market": 4,
         "rows_not_trade": 2,
         "rows_equal_accounts": 1,
-        "rows_kept": 3,
-        "rows_kept_with_null_account": 1,
+        "rows_dropped_null_account": {"2025-01": 1},
+        "rows_dropped_null_account_total": 1,
+        "rows_kept": 2,
     }
     keep_all, counts_all = data.filter_prints(table, types, perp_only=False)
-    assert keep_all.sum() == 6
+    assert keep_all.sum() == 5
     assert counts_all.rows_dropped_market == 0
     keep_eq, counts_eq = data.filter_prints(table, types, perp_only=True, drop_equal_accounts=False)
-    assert keep_eq.sum() == 4 and counts_eq.rows_equal_accounts == 0
+    assert keep_eq.sum() == 4 and counts_eq.rows_equal_accounts == 0 and not counts_eq.rows_dropped_null_account
     none_keep, none_counts = data.filter_prints(table.slice(0, 0), types)
     assert len(none_keep) == 0 and none_counts.rows_read == 0
 
@@ -401,3 +412,405 @@ def test_the_fold_reader_stops_on_a_time_after_the_cut_off(tmp_path: Path) -> No
     manifest = data.read_fold_manifest(_manifest(tmp_path, [dt.date(2026, 6, 30)]))
     with pytest.raises(DataError, match="at or after 2026-07-01"):
         data.read_fold_day(tmp_path, manifest, dt.date(2026, 6, 30))
+
+
+# ---------------------------------------------------------------- fee and clock column allow-lists (A1, B1)
+
+NOT_FEE_COLUMNS = [
+    "ask_account_id",
+    "bid_account_id",
+    "order_id",
+    "ask_id",
+    "bid_id",
+    "id",
+    "timestamp",
+    "transaction_time",
+    "created_at",
+    "fee_paid_by_maker",
+    "unknown_fee",
+    "",
+]
+
+
+@pytest.mark.parametrize("name", NOT_FEE_COLUMNS)
+def test_a_fee_column_outside_the_allow_list_is_refused_without_its_name(name: str) -> None:
+    for role in ("maker", "taker"):
+        with pytest.raises(DataError) as info:
+            data.check_fee_column(name, role)
+        assert name not in str(info.value) or name == ""
+    with pytest.raises(DataError):
+        checks.Columns(maker_fee=name)
+    with pytest.raises(DataError):
+        checks.Columns(taker_fee=name)
+
+
+def test_the_allow_list_pairs_each_role_with_its_own_column() -> None:
+    assert data.check_fee_column("maker_fee", "maker") == "maker_fee"
+    assert data.check_fee_column("taker_fee", "taker") == "taker_fee"
+    with pytest.raises(DataError):
+        data.check_fee_column("taker_fee", "maker")
+    with pytest.raises(DataError):
+        data.check_fee_column("maker_fee", "taker")
+    assert checks.Columns().maker_fee == "maker_fee"
+    assert data.check_clock_column("transaction_time") == "transaction_time"
+    assert data.check_clock_column("timestamp") == "timestamp"
+    for bad in ("ask_account_id", "id", "exec_time"):
+        with pytest.raises(DataError):
+            data.check_clock_column(bad)
+
+
+@pytest.mark.parametrize("command", ["fees", "clock", "accounts"])
+@pytest.mark.parametrize("flag", ["--maker-fee-column", "--taker-fee-column", "--clock-column"])
+@pytest.mark.parametrize("name", ["ask_account_id", "bid_account_id", "order_id", "transaction_time_ns", "unknown"])
+def test_the_cli_refuses_a_column_outside_the_allow_list_and_writes_no_record(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], command: str, flag: str, name: str
+) -> None:
+    archive = tmp_path / "archive"
+    write_day(archive, D1, [{}])
+    markets = write_markets(tmp_path / "m.json", MARKETS)
+    out = tmp_path / "rec" / "x.json"
+    code = run.main(
+        [command, "--archive-root", str(archive), "--markets", str(markets), "--days", "2025-01-20:2025-01-20"]
+        + [flag, name, "--out", str(out)]
+    )
+    captured = capsys.readouterr()
+    assert code == 2 and captured.out == "" and name not in captured.err and "refused" in captured.err
+    assert not out.exists() and not out.parent.exists()
+
+
+# ---------------------------------------------------------------- paths resolve before they are checked (A2)
+
+
+def _spy_on_opens(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    opened: list[str] = []
+    original = pq.ParquetFile.__init__
+
+    def spy(self: pq.ParquetFile, source: Any, *args: Any, **kwargs: Any) -> None:
+        opened.append(str(source))
+        original(self, source, *args, **kwargs)
+
+    def no_hash(*_a: Any, **_k: Any) -> str:
+        raise AssertionError("a refused file was hashed")
+
+    monkeypatch.setattr(pq.ParquetFile, "__init__", spy)
+    monkeypatch.setattr(data, "_hash_stream", no_hash)
+    return opened
+
+
+def test_a_symlink_to_a_later_day_is_refused_before_it_is_opened_or_hashed(
+    tmp_path: Path, markets: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "archive"
+    target = write_day(tmp_path / "elsewhere", dt.date(2026, 7, 1), [{}])
+    (root / f"date={D2.isoformat()}").mkdir(parents=True)
+    (root / f"date={D2.isoformat()}" / "trades.parquet").symlink_to(target)
+    opened = _spy_on_opens(monkeypatch)
+    for call in (
+        lambda: checks.check_schema(root, [D2]),
+        lambda: checks.check_fees(root, [D2], markets),
+        lambda: list(data.read_day(root, D2, ["id"])),
+        lambda: data.open_day_file(root, D2),
+    ):
+        with pytest.raises(DataError, match="not a regular file at its own day name"):
+            call()
+    listing = tmp_path / "l.tsv"
+    listing.write_text("date\tbytes\n2025-01-21\t1\n")
+    with pytest.raises(DataError, match="not a regular file at its own day name"):
+        checks.check_copy(root, listing, [D2])
+    assert opened == []
+
+
+def test_a_symlink_named_like_an_early_day_but_pointing_elsewhere_is_refused(
+    tmp_path: Path, markets: dict[str, Any]
+) -> None:
+    root = tmp_path / "archive"
+    write_day(root, D1, [{}])
+    elsewhere = write_day(tmp_path / "other", D1, [{}])
+    (root / f"date={D2.isoformat()}").mkdir()
+    # a link to another day inside the root, a link to a same-named file outside the root, a link to a folder
+    (root / f"date={D2.isoformat()}" / "trades.parquet").symlink_to(root / f"date={D1.isoformat()}" / "trades.parquet")
+    with pytest.raises(DataError, match="own day name"):
+        checks.check_fees(root, [D2], markets)
+    d3 = dt.date(2025, 1, 22)
+    (root / f"date={d3.isoformat()}").mkdir()
+    (root / f"date={d3.isoformat()}" / "trades.parquet").symlink_to(elsewhere)
+    with pytest.raises(DataError, match="own day name"):
+        checks.check_fees(root, [d3], markets)
+    d4 = dt.date(2025, 1, 23)
+    (root / f"date={d4.isoformat()}").symlink_to(root / f"date={D1.isoformat()}", target_is_directory=True)
+    with pytest.raises(DataError, match="own day name"):
+        checks.check_fees(root, [d4], markets)
+    d5 = dt.date(2025, 1, 24)
+    (root / f"date={d5.isoformat()}").mkdir()
+    (root / f"date={d5.isoformat()}" / "trades.parquet").symlink_to(root / "nothing.parquet")
+    with pytest.raises(DataError, match="cannot be resolved"):
+        checks.check_fees(root, [d5], markets)
+
+
+def test_a_root_that_is_itself_a_link_to_the_real_folder_still_reads(tmp_path: Path, markets: dict[str, Any]) -> None:
+    write_day(tmp_path / "real", D1, [{}, {}])
+    (tmp_path / "link").symlink_to(tmp_path / "real", target_is_directory=True)
+    out = checks.check_fees(tmp_path / "link", [D1], markets)
+    assert out["days_read"] == 1 and out["perp_prints"] == 2
+
+
+def test_metadata_files_refuse_a_day_file_even_through_a_link(tmp_path: Path) -> None:
+    day_file = write_day(tmp_path / "archive", D1, [{}])
+    fold = _fold_file(tmp_path / "fold", D1)
+    manifest = _manifest(tmp_path / "fold", [D1])
+    for read in (
+        data.read_markets,
+        data.read_fold_manifest,
+        checks.read_listing,
+        data.sha256_file,
+    ):
+        for bad in (day_file, fold):
+            with pytest.raises(DataError, match="day file or lies inside a day-file folder"):
+                read(bad)
+    link = tmp_path / "markets.json"
+    link.symlink_to(day_file)
+    with pytest.raises(DataError, match="day file or lies inside a day-file folder"):
+        data.read_markets(link)
+    hidden = day_file.parent / "markets.json"
+    hidden.write_text(json.dumps({"order_books": []}))
+    with pytest.raises(DataError, match="day file or lies inside a day-file folder"):
+        data.read_markets(hidden)
+    assert data.read_fold_manifest(manifest).entries
+    assert data.sha256_file(manifest) == hashlib.sha256(manifest.read_bytes()).hexdigest()
+
+
+def test_the_cli_refuses_a_day_file_as_manifest_markets_or_listing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    archive = tmp_path / "archive"
+    day_file = write_day(archive, D1, [{}])
+    markets = write_markets(tmp_path / "m.json", MARKETS)
+    _fold_file(tmp_path / "fold", D1)
+    manifest = _manifest(tmp_path / "fold", [D1])
+    pinned = hashlib.sha256(manifest.read_bytes()).hexdigest()
+    out = tmp_path / "rec" / "x.json"
+    base = ["--days", "2025-01-20:2025-01-20", "--out", str(out)]
+    cases = [
+        ["copy", "--archive-root", str(archive), "--listing", str(day_file), *base],
+        ["fees", "--archive-root", str(archive), "--markets", str(day_file), *base],
+        [
+            "spread", "--fold-root", str(tmp_path), "--manifest", str(day_file), "--manifest-sha256", "0" * 64,
+            "--markets", str(markets), "--span-first", "2025-01-20", *base,
+        ],
+        [
+            "spread", "--fold-root", str(tmp_path / "fold"), "--manifest", str(manifest), "--manifest-sha256", pinned,
+            "--markets", str(day_file), "--span-first", "2025-01-20", *base,
+        ],
+    ]  # fmt: skip
+    for argv in cases:
+        code = run.main(argv)
+        captured = capsys.readouterr()
+        assert code == 2 and captured.out == "" and "day file or lies inside" in captured.err, argv
+        assert not out.exists()
+
+
+@pytest.mark.parametrize(
+    ("span_first", "needle"), [("2026-07-06", "after the hard last day"), ("2025-01-13", "before")]
+)
+def test_span_first_goes_through_the_date_guard(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], span_first: str, needle: str
+) -> None:
+    out = tmp_path / "x.json"
+    with pytest.raises(DataError, match=needle):
+        data.parse_day(span_first)
+    code = run.main(
+        [
+            "spread", "--fold-root", str(tmp_path), "--manifest", str(tmp_path / "m.jsonl"),
+            "--manifest-sha256", "0" * 64, "--markets", str(tmp_path / "k.json"), "--span-first", span_first,
+            "--days", "2025-01-20:2025-01-26", "--out", str(out),
+        ]
+    )  # fmt: skip
+    captured = capsys.readouterr()
+    assert code == 2 and needle in captured.err and not out.exists()
+
+
+# ---------------------------------------------------------------- a day is read whole before any of it is used (A3, P3)
+
+
+def test_a_late_row_in_the_last_group_yields_nothing_at_all(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    day = dt.date(2026, 6, 30)
+    rows: list[dict[str, Any]] = [{} for _ in range(6)]
+    rows[5]["timestamp"] = data.NOTHING_FROM_MS + 1
+    write_day(tmp_path, day, rows, group=2)
+    reads: list[Any] = []
+    original = pq.ParquetFile.read_row_group
+
+    def spy(self: pq.ParquetFile, i: int, columns: Any = None, *args: Any, **kwargs: Any) -> pa.Table:
+        reads.append(list(columns))
+        return original(self, i, columns, *args, **kwargs)
+
+    monkeypatch.setattr(pq.ParquetFile, "read_row_group", spy)
+    reader = data.read_day(tmp_path, day, ["id"])
+    with pytest.raises(DataError, match="1 row.s. with a block time at or after 2026-07-01"):
+        next(reader)
+    assert reads == [["timestamp"]] * 3
+
+
+@pytest.mark.parametrize("scale", [1_000, 1_000_000])
+def test_a_block_time_in_seconds_or_below_the_floor_is_refused(tmp_path: Path, scale: int) -> None:
+    rows = [{"timestamp": data.day_bounds_ms(D1)[0] // scale + i} for i in range(3)]
+    write_day(tmp_path, D1, rows)
+    with pytest.raises(DataError, match="3 row.s. with a block time before 2025-01-17"):
+        next(data.read_day(tmp_path, D1, ["id"]))
+
+
+def test_a_row_outside_the_files_own_utc_day_is_refused_and_the_edges_are_read(tmp_path: Path) -> None:
+    start, end = data.day_bounds_ms(D1)
+    write_day(tmp_path, D1, [{"timestamp": start}, {"timestamp": end - 1}])
+    assert sum(t.num_rows for t in data.read_day(tmp_path, D1, ["id"])) == 2
+    # the first millisecond after D1 is a row of D2's day, so it is refused inside the file of D1
+    write_day(tmp_path, D2, [{"timestamp": end - 1}])
+    with pytest.raises(DataError, match="outside the file's own UTC day"):
+        list(data.read_day(tmp_path, D2, ["id"]))
+    day = dt.date(2025, 1, 31)
+    month_end = data.day_bounds_ms(day)[1]
+    write_day(tmp_path, day, [{}, {"timestamp": month_end}])  # 2025-02-01 00:00:00.000 inside the file of 01-31
+    with pytest.raises(DataError, match="1 row.s. with a block time outside the file's own UTC day"):
+        list(data.read_day(tmp_path, day, ["id"]))
+
+
+def test_one_month_definition_in_every_check(tmp_path: Path, markets: dict[str, Any]) -> None:
+    jan31, feb1 = dt.date(2025, 1, 31), dt.date(2025, 2, 1)
+    write_day(tmp_path, jan31, [{"maker_fee": 0}, {"maker_fee": 2}, {"ask_account_id": 5}])
+    write_day(tmp_path, feb1, [{"maker_fee": 0}, {"maker_fee": 2}])
+    fees = checks.check_fees(tmp_path, [jan31, feb1], markets)
+    assert set(fees["c2_fee_values"]["by_month"]) == {"2025-01", "2025-02"}
+    assert set(fees["c3_stability"]["maker"]["by_month"]) == {"2025-01", "2025-02"}
+    assert fees["c3_stability"]["maker"]["by_month"]["2025-02"]["fills"] == 2
+    assert fees["c2_fee_values"]["by_month"]["2025-02"]["maker"]["rows"] == 2
+    assert set(checks.check_clock(tmp_path, [jan31, feb1], markets)["by_month"]) == {"2025-01", "2025-02"}
+    assert set(checks.check_accounts(tmp_path, [jan31, feb1], markets)["by_month"]) == {"2025-01", "2025-02"}
+
+
+# ---------------------------------------------------------------- missing account ids drop the row (A4)
+
+
+def test_a_missing_account_id_drops_the_row_and_is_counted_per_month(tmp_path: Path, markets: dict[str, Any]) -> None:
+    jan31, feb1 = dt.date(2025, 1, 31), dt.date(2025, 2, 1)
+    write_day(
+        tmp_path,
+        jan31,
+        [{"ask_account_id": None}, {"bid_account_id": None}, {"ask_account_id": None, "bid_account_id": None}, {}],
+    )
+    write_day(tmp_path, feb1, [{"ask_account_id": None}, {}, {}])
+    types = data.market_types(markets)
+    table = next(data.read_day(tmp_path, jan31, list(data.PRINT_FILTER_COLUMNS)))
+    keep, counts = data.filter_prints(table, types)
+    assert keep.tolist() == [False, False, False, True]
+    assert counts.rows_dropped_null_account == {"2025-01": 3} and counts.rows_kept == 1
+    assert counts.rows_equal_accounts == 0
+    out = checks.check_fees(tmp_path, [jan31, feb1], markets)
+    assert out["print_filter"]["rows_dropped_null_account"] == {"2025-01": 3, "2025-02": 1}
+    assert out["print_filter"]["rows_dropped_null_account_total"] == 4
+    assert out["print_filter"]["rows_kept"] == 3 and "rows_kept_with_null_account" not in out["print_filter"]
+    assert out["perp_prints"] == 3
+    clock = checks.check_clock(tmp_path, [jan31, feb1], markets)
+    assert clock["by_month"]["2025-01"]["prints"] == 1 and clock["by_month"]["2025-02"]["prints"] == 2
+    accounts = checks.check_accounts(tmp_path, [jan31, feb1], markets)
+    assert accounts["by_month"]["2025-01"]["rows_dropped_null_account"] == 3
+    assert accounts["by_month"]["2025-02"]["rows_dropped_null_account"] == 1
+    assert accounts["by_month"]["2025-01"]["ask_account_id"]["null_share"] == pytest.approx(2 / 4)
+
+
+# ---------------------------------------------------------------- no id-bearing Arrow error (P1)
+
+SECRET = "123456789012"
+
+
+def _fees_argv(tmp_path: Path) -> tuple[list[str], Path]:
+    archive = tmp_path / "archive"
+    write_day(archive, D1, [{}])
+    markets = write_markets(tmp_path / "m.json", MARKETS)
+    out = tmp_path / "rec" / "x.json"
+    return [
+        "fees",
+        "--archive-root",
+        str(archive),
+        "--markets",
+        str(markets),
+        "--days",
+        "2025-01-20:2025-01-20",
+        "--out",
+        str(out),
+    ], out
+
+
+def test_an_arrow_error_that_carries_a_value_never_reaches_the_output(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    argv, out = _fees_argv(tmp_path)
+
+    def boom_read(self: pq.ParquetFile, i: int, columns: Any = None, *args: Any, **kwargs: Any) -> pa.Table:
+        raise pa.ArrowInvalid(f"Integer value {SECRET} not in range: 0 to 9223372036854775807")
+
+    monkeypatch.setattr(pq.ParquetFile, "read_row_group", boom_read)
+    code = run.main(argv)
+    captured = capsys.readouterr()
+    assert code == 2 and SECRET not in captured.out + captured.err and not out.exists()
+    assert "ArrowInvalid" in captured.err and "date=2025-01-20" in captured.err and "timestamp" in captured.err
+    monkeypatch.undo()
+
+    def boom_equal(*_a: Any, **_k: Any) -> Any:
+        raise pa.ArrowInvalid(f"Integer value {SECRET} not in range: 0 to 9223372036854775807")
+
+    monkeypatch.setattr(pc, "equal", boom_equal)
+    for command in ("fees", "clock", "accounts"):
+        argv[0] = command
+        code = run.main(argv)
+        captured = capsys.readouterr()
+        assert code == 2 and SECRET not in captured.out + captured.err and not out.exists()
+        assert "ArrowInvalid" in captured.err and "date=2025-01-20" in captured.err
+    monkeypatch.undo()
+
+
+def test_a_reader_error_hides_the_chained_message_and_main_prints_value_errors_by_class(
+    tmp_path: Path, markets: dict[str, Any], capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write_day(tmp_path, D1, [{}])
+
+    def boom_equal(*_a: Any, **_k: Any) -> Any:
+        raise pa.ArrowInvalid(f"Integer value {SECRET} not in range")
+
+    monkeypatch.setattr(pc, "equal", boom_equal)
+    with pytest.raises(ReaderError) as info:
+        checks.check_fees(tmp_path, [D1], markets)
+    assert SECRET not in str(info.value) and info.value.__cause__ is None and info.value.__suppress_context__
+    monkeypatch.undo()
+
+    def boom_run(_argv: Any) -> int:
+        raise ValueError(f"bad value {SECRET}")
+
+    monkeypatch.setattr(run, "run", boom_run)
+    assert run.main([]) == 2
+    captured = capsys.readouterr()
+    assert captured.err == "horizon-zf1: ValueError\n" and SECRET not in captured.err
+
+
+def test_a_real_unsigned_64_bit_id_above_the_signed_range_gives_no_value_in_any_message(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    big = 2**63 + 98_765
+    mixed = pa.schema([pa.field(f.name, pa.uint64()) if f.name == "ask_account_id" else f for f in SCHEMA])
+    archive = tmp_path / "archive"
+    write_day(archive, D1, [{"ask_account_id": big}], schema=mixed)
+    markets = write_markets(tmp_path / "m.json", MARKETS)
+    out = tmp_path / "x.json"
+    for command in ("fees", "clock", "accounts"):
+        code = run.main(
+            [command, "--archive-root", str(archive), "--markets", str(markets), "--days", "2025-01-20:2025-01-20"]
+            + ["--out", str(out)]
+        )
+        captured = capsys.readouterr()
+        assert code == 2 and str(big) not in captured.out + captured.err and not out.exists(), command
+        assert "ArrowInvalid" in captured.err or "signed 64-bit" in captured.err
+    both = pa.schema([pa.field(f.name, pa.uint64()) if f.name.endswith("account_id") else f for f in SCHEMA])
+    write_day(archive, D2, [{"ask_account_id": big, "bid_account_id": big + 1}], schema=both)
+    table = next(data.read_day(archive, D2, ["ask_account_id", "bid_account_id"]))
+    with pytest.raises(DataError, match="signed 64-bit range") as info:
+        data.int_column(table, "ask_account_id", "label")
+    assert str(big) not in str(info.value)

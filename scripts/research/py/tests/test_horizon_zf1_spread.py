@@ -5,16 +5,20 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
+import re
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
 from horizon.zf1 import data, run, spread
 from horizon.zf1.data import DataError
-from tests.test_horizon_zf1_checks import write_day
+from tests.test_horizon_zf1_checks import SCHEMA, write_day
+
+MONTH_TEXT = re.compile(r"^\d{4}-\d{2}$")
 
 W1_FRI = dt.date(2025, 1, 17)
 W2_MON = dt.date(2025, 1, 20)
@@ -59,26 +63,35 @@ def foo_minutes() -> Minutes:
     return [*blocks((500, 5000, 0)), *([None] * 940)]
 
 
-def write_fold_day(root: Path, day: dt.date, per_market: dict[int, Minutes], sell: int = SELL) -> Path:
+def write_fold_day(
+    root: Path,
+    day: dt.date,
+    per_market: dict[int, Minutes],
+    sell: int = SELL,
+    repeats: dict[int, int] | None = None,
+    shift_ms: int = 0,
+) -> Path:
+    """One fold day. `repeats` writes each row of a market that many times, `shift_ms` moves every minute."""
     cols: dict[str, list[Any]] = {
         k: [] for k in ("market_id", "minute", "last_buy_px", "last_sell_px", "last_buy_ts", "last_sell_ts")
     }
     for market, minutes in per_market.items():
         for k, entry in enumerate(minutes):
-            minute = day_ms(day) + 60_000 * k
-            cols["market_id"].append(market)
-            cols["minute"].append(minute)
-            if entry is None:
-                cols["last_buy_px"].append(None)
-                cols["last_sell_px"].append(None)
-                cols["last_buy_ts"].append(None)
-                cols["last_sell_ts"].append(None)
-            else:
-                d, gap = entry
-                cols["last_buy_px"].append(sell + d)
-                cols["last_sell_px"].append(sell)
-                cols["last_buy_ts"].append(minute + 5_000 + gap)
-                cols["last_sell_ts"].append(minute + 5_000)
+            minute = day_ms(day) + 60_000 * k + shift_ms
+            for _ in range((repeats or {}).get(market, 1)):
+                cols["market_id"].append(market)
+                cols["minute"].append(minute)
+                if entry is None:
+                    cols["last_buy_px"].append(None)
+                    cols["last_sell_px"].append(None)
+                    cols["last_buy_ts"].append(None)
+                    cols["last_sell_ts"].append(None)
+                else:
+                    d, gap = entry
+                    cols["last_buy_px"].append(sell + d)
+                    cols["last_sell_px"].append(sell)
+                    cols["last_buy_ts"].append(minute + 5_000 + gap)
+                    cols["last_sell_ts"].append(minute + 5_000)
     table = pa.table(
         {
             "market_id": pa.array(cols["market_id"], pa.int16()),
@@ -124,6 +137,7 @@ def write_markets(root: Path) -> Path:
 
 
 def standard_week(root: Path) -> tuple[list[dt.date], Path, str, Path]:
+    """Friday 17 (the end of an unjudged week), the whole judged week Monday 20 to Sunday 26, and Monday 27."""
     huge = blocks((1440, 900_000, 0))
     base = {
         1: btc_minutes(),
@@ -133,10 +147,16 @@ def standard_week(root: Path) -> tuple[list[dt.date], Path, str, Path]:
         5: blocks((1440, 900_000, 0)),
         77: huge,
     }
-    write_fold_day(root, W1_FRI, {1: huge})
-    write_fold_day(root, W2_MON, base)
-    write_fold_day(root, W3_MON, {1: blocks((1440, 100, 0))})
-    days = [W1_FRI, W2_MON, W3_MON]
+    days = [W1_FRI + dt.timedelta(days=i) for i in range((W3_MON - W1_FRI).days + 1)]
+    for day in days:
+        if day == W1_FRI:
+            write_fold_day(root, day, {1: huge})
+        elif day == W2_MON:
+            write_fold_day(root, day, base)
+        elif day == W3_MON:
+            write_fold_day(root, day, {1: blocks((1440, 100, 0))})
+        else:
+            write_fold_day(root, day, {1: [None]})
     manifest, sha = write_manifest(root, days)
     return days, manifest, sha, write_markets(root)
 
@@ -258,10 +278,6 @@ def test_stop_on_a_fold_day_file_that_differs_from_its_manifest_line(tmp_path: P
 def test_stop_on_a_missing_fold_day(tmp_path: Path) -> None:
     out = tmp_path / "s.json"
     days, manifest, sha, markets = standard_week(tmp_path)
-    (tmp_path / "v1" / f"date={W2_MON.isoformat()}.parquet").unlink()
-    with pytest.raises(DataError, match="missing"):
-        spread.run_spread(tmp_path, manifest, markets, out, manifest_sha256=sha, span_first=W2_MON, days=days)
-    assert not out.exists()
     with pytest.raises(DataError, match="no manifest line"):
         spread.run_spread(
             tmp_path,
@@ -270,8 +286,12 @@ def test_stop_on_a_missing_fold_day(tmp_path: Path) -> None:
             out,
             manifest_sha256=sha,
             span_first=W2_MON,
-            days=[days[0], dt.date(2025, 2, 3)],
+            days=[*days, days[-1] + dt.timedelta(days=1)],
         )
+    assert not out.exists()
+    (tmp_path / "v1" / f"date={W2_MON.isoformat()}.parquet").unlink()
+    with pytest.raises(DataError, match="missing"):
+        spread.run_spread(tmp_path, manifest, markets, out, manifest_sha256=sha, span_first=W2_MON, days=days)
     assert not out.exists()
 
 
@@ -412,11 +432,12 @@ def test_cli_copy_exits_non_zero_but_still_writes_its_record(
     assert_path_and_hash_only(stdout, out)
 
 
-def test_cli_refuses_a_day_after_the_hard_last_and_a_missing_column(
+def test_cli_refuses_a_day_after_the_hard_last_and_an_absent_column(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     archive = tmp_path / "archive"
-    write_day(archive, W2_MON, [{}])
+    schema = pa.schema([f for f in SCHEMA if f.name != "maker_fee"])
+    write_day(archive, W2_MON, [{}], schema=schema)
     markets = write_markets(tmp_path)
     out = tmp_path / "x.json"
     code, stdout, stderr = run_cli(
@@ -427,10 +448,10 @@ def test_cli_refuses_a_day_after_the_hard_last_and_a_missing_column(
         capsys,
         [
             "fees", "--archive-root", str(archive), "--markets", str(markets), "--days", "2025-01-20:2025-01-20",
-            "--maker-fee-column", "fee_m", "--out", str(out),
+            "--out", str(out),
         ],
     )  # fmt: skip
-    assert code == 2 and stdout == "" and "fee_m" in stderr and "transaction_time" in stderr and not out.exists()
+    assert code == 2 and stdout == "" and "maker_fee" in stderr and "transaction_time" in stderr and not out.exists()
 
 
 def test_the_command_set_is_stage_a_only() -> None:
@@ -440,3 +461,169 @@ def test_the_command_set_is_stage_a_only() -> None:
     for banned in ("run", "density", "pattern", "dry-run"):
         with pytest.raises(SystemExit):
             parser.parse_args([banned])
+
+
+# ---------------------------------------------------------------- EXCLUDED_MONTHS (A5)
+
+W_A = dt.date(2025, 1, 20)  # Monday to Sunday 2025-01-20 to 2025-01-26, all January
+W_B = dt.date(2025, 1, 27)  # 2025-01-27 to 2025-02-02, January and February
+W_C = dt.date(2025, 2, 3)  # 2025-02-03 to 2025-02-09, all February
+
+
+def three_weeks(root: Path) -> tuple[list[dt.date], Path, str, Path]:
+    """Three whole weeks of BTC with a different spread each (d = 100, 200, 400 on the Monday of the week)."""
+    days = [W_A + dt.timedelta(days=i) for i in range(21)]
+    level = {W_A: 100, W_B: 200, W_C: 400}
+    for day in days:
+        write_fold_day(root, day, {1: blocks((1440, level[day], 0)) if day in level else [None]})
+    manifest, sha = write_manifest(root, days)
+    return days, manifest, sha, write_markets(root)
+
+
+def test_excluded_months_is_a_tuple_of_month_strings_and_empty_in_stage_a() -> None:
+    assert isinstance(spread.EXCLUDED_MONTHS, tuple)
+    assert all(isinstance(m, str) and MONTH_TEXT.match(m) for m in spread.EXCLUDED_MONTHS)
+    assert spread.EXCLUDED_MONTHS == ()
+
+
+def test_a_week_with_a_day_in_an_excluded_month_is_not_judged_and_leaves_s_ref(tmp_path: Path) -> None:
+    days, manifest, sha, markets = three_weeks(tmp_path)
+
+    def record(excluded: Any) -> dict[str, Any]:
+        out = tmp_path / "s.json"
+        spread.run_spread(
+            tmp_path, manifest, markets, out, manifest_sha256=sha, span_first=W_A, days=days, excluded_months=excluded
+        )
+        return json.loads(out.read_text())
+
+    free = record(None)
+    assert free["S_ref"] == pytest.approx(y_of(200)) and free["S_ref_market_weeks"] == 3
+    assert [w["judged_week"] for w in free["market_weeks"]] == [True, True, True]
+    assert free["arguments"]["excluded_months"] == []
+    feb = record(("2025-02",))  # W_B has two February days, W_C is all February
+    assert [w["judged_week"] for w in feb["market_weeks"]] == [True, False, False]
+    assert feb["S_ref"] == pytest.approx(y_of(100)) and feb["S_ref_market_weeks"] == 1
+    assert feb["arguments"]["excluded_months"] == ["2025-02"]
+    jan = record(["2025-01"])  # W_A and W_B each have a January day
+    assert [w["judged_week"] for w in jan["market_weeks"]] == [False, False, True]
+    assert jan["S_ref"] == pytest.approx(y_of(400))
+    # the spread of an unjudged week is still computed and written
+    assert [w["S_kv"] for w in feb["market_weeks"]] == pytest.approx([y_of(100), y_of(200), y_of(400)])
+    # both months excluded: no judged week is left to set S_ref
+    with pytest.raises(DataError, match="S_ref is undefined"):
+        record(("2025-01", "2025-02"))
+    for bad in (("2025-1",), ("2025-13",), ("January",), (202502,)):
+        with pytest.raises(DataError, match="EXCLUDED_MONTHS"):
+            record(bad)
+
+
+def test_the_module_constant_is_what_a_call_without_an_argument_uses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    days, manifest, sha, markets = three_weeks(tmp_path)
+    monkeypatch.setattr(spread, "EXCLUDED_MONTHS", ("2025-02",))
+    out = tmp_path / "s.json"
+    spread.run_spread(tmp_path, manifest, markets, out, manifest_sha256=sha, span_first=W_A, days=days)
+    assert json.loads(out.read_text())["S_ref"] == pytest.approx(y_of(100))
+
+
+def test_week_has_excluded_month_looks_at_all_seven_days() -> None:
+    assert spread.week_has_excluded_month(W_B, ("2025-02",)) and spread.week_has_excluded_month(W_B, ("2025-01",))
+    assert not spread.week_has_excluded_month(W_A, ("2025-02",)) and not spread.week_has_excluded_month(W_A, ())
+    assert spread.week_has_excluded_month(dt.date(2025, 12, 29), ("2026-01",))
+
+
+# ---------------------------------------------------------------- whole weeks and distinct minutes (A6)
+
+
+def _refuse(tmp_path: Path, days: list[dt.date], span_first: dt.date = W2_MON) -> ValueError:
+    with pytest.raises(ValueError) as info:
+        spread.build_spread_record(
+            tmp_path,
+            tmp_path / "m.jsonl",
+            tmp_path / "k.json",
+            manifest_sha256="0" * 64,
+            span_first=span_first,
+            days=days,
+        )
+    return info.value
+
+
+def test_a_judged_week_without_all_seven_days_a_duplicate_and_a_stray_day_are_refused(tmp_path: Path) -> None:
+    week = [W2_MON + dt.timedelta(days=i) for i in range(7)]
+    problems = {
+        "a day missing inside the week": [*week[:2], *week[3:]],
+        "the first judged week starts late": week[1:] + [W3_MON],
+        "a duplicate date": [*week, week[-1], W3_MON],
+        "a day that is outside the week": [*week, W3_MON + dt.timedelta(days=7)],
+        "days out of order": [week[1], week[0], *week[2:], W3_MON],
+    }
+    for name, days in problems.items():
+        error = _refuse(tmp_path, days)
+        assert isinstance(error, data.DayListError), name
+        assert "2025" not in str(error), name
+    with pytest.raises(DataError, match="after the hard last day"):
+        _refuse(tmp_path, [*week, dt.date(2026, 7, 1)])
+    assert "more than once" in str(_refuse(tmp_path, [*week, week[-1], W3_MON]))
+    assert "whole" in str(_refuse(tmp_path, week[1:] + [W3_MON]))
+
+
+def test_the_command_line_refuses_a_partial_judged_week_without_writing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    _days, manifest, sha, markets = week_of(tmp_path, {1: btc_minutes(), 2: eth_minutes()})
+    out = tmp_path / "rec" / "spread.json"
+    argv = spread_argv(tmp_path, manifest, sha, markets, out)
+    argv[argv.index("2025-01-20:2025-01-26")] = "2025-01-21:2025-01-26"
+    code, stdout, stderr = run_cli(capsys, argv)
+    assert code == 2 and stdout == "" and "start after --span-first" in stderr and not out.exists()
+
+
+def test_the_500_minute_threshold_counts_distinct_minutes_not_rows(tmp_path: Path) -> None:
+    out = tmp_path / "s.json"
+    days = [W2_MON + dt.timedelta(days=i) for i in range(7)]
+    per_market = {1: btc_minutes(), 4: blocks((250, 100, 0)), 3: blocks((499, 100, 0))}
+    write_fold_day(tmp_path, days[0], per_market, repeats={4: 2, 3: 3})  # 500 rows for FOO, 1,497 for SOL
+    for day in days[1:]:
+        write_fold_day(tmp_path, day, {1: [None]})
+    manifest, sha = write_manifest(tmp_path, days)
+    markets = write_markets(tmp_path)
+    spread.run_spread(tmp_path, manifest, markets, out, manifest_sha256=sha, span_first=W2_MON, days=days)
+    weeks = by_week(json.loads(out.read_text()))
+    assert weeks[(4, "2025-01-20")]["minutes"] == 250 and weeks[(4, "2025-01-20")]["S_kv"] is None
+    assert weeks[(3, "2025-01-20")]["minutes"] == 499 and weeks[(3, "2025-01-20")]["S_kv"] is None
+    assert weeks[(1, "2025-01-20")]["minutes"] == 1440 and weeks[(1, "2025-01-20")]["S_kv"] is not None
+
+
+def test_two_rows_of_one_market_and_minute_that_disagree_stop_the_command(tmp_path: Path) -> None:
+    day = W2_MON
+    minute = day_ms(day)
+    table = pa.table(
+        {
+            "market_id": pa.array([1, 1], pa.int16()),
+            "minute": pa.array([minute, minute], pa.int64()),
+            "last_buy_px": pa.array([SELL + 100, SELL + 200], pa.int64()),
+            "last_sell_px": pa.array([SELL, SELL], pa.int64()),
+            "last_buy_ts": pa.array([minute + 1, minute + 1], pa.int64()),
+            "last_sell_ts": pa.array([minute + 1, minute + 1], pa.int64()),
+        }
+    )
+    with pytest.raises(DataError, match="disagree"):
+        spread._minute_spreads(table, np.array([1]), day)
+    same = table.set_column(2, "last_buy_px", pa.array([SELL + 100, SELL + 100], pa.int64()))
+    assert spread._minute_spreads(same, np.array([1]), day)[1].tolist() == pytest.approx([y_of(100)])
+
+
+@pytest.mark.parametrize("shift_ms", [-60_000, 86_400_000 - 60_000 * 1439])
+def test_a_fold_minute_outside_its_files_utc_day_stops_the_command(tmp_path: Path, shift_ms: int) -> None:
+    days = [W2_MON + dt.timedelta(days=i) for i in range(7)]
+    write_fold_day(tmp_path, days[0], {1: btc_minutes()}, shift_ms=shift_ms)
+    for day in days[1:]:
+        write_fold_day(tmp_path, day, {1: [None]})
+    manifest, sha = write_manifest(tmp_path, days)
+    out = tmp_path / "s.json"
+    with pytest.raises(DataError, match="minute outside its file's UTC day"):
+        spread.run_spread(
+            tmp_path, manifest, write_markets(tmp_path), out, manifest_sha256=sha, span_first=W2_MON, days=days
+        )
+    assert not out.exists()

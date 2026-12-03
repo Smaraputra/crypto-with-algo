@@ -12,11 +12,23 @@ GUARDS
   function that turns a date into a path. The root folders are never listed: a file is opened only through a path built
   from a date that passed the guard, so a folder of a later date is never opened or listed for content.
 - The return-free reader refuses a column list that holds `price`, `size` or `usdc_amount`, reads one row group at a
-  time with column projection, and stops a day file that holds a row whose block time `timestamp` (milliseconds) is at
-  or after 2026-07-01 00:00:00 UTC. The error names the file and the count and prints no value of any row.
+  time with column projection, and checks the block time `timestamp` (milliseconds) of the WHOLE day file before it
+  yields one row: a first pass reads the `timestamp` column only (no price, size, amount, account or fee column), row
+  group by row group, and stops the file when a block time is null, at or after 2026-07-01 00:00:00 UTC, before
+  FLOOR_MS (the first archive day, so seconds in place of milliseconds fail), or outside the file's own UTC day (a
+  day file is one UTC day, so the month of a row and the month of its file name always agree). The error names the
+  file and the counts and prints no value of any row.
+- Every path is resolved (symlinks followed, the target must exist) BEFORE it is checked. A day file is a regular file
+  whose resolved path is exactly `<resolved root>/date=<its day>/trades.parquet` (fold: `<root>/v1/date=<day>.parquet`),
+  so a link to another day or to a file outside the root is refused before it is opened or hashed. The metadata files
+  (markets, fold manifest, listing, and `sha256_file`) accept only files that are NOT day files.
 - The fold reader checks each day file against the `output_sha256` of its manifest line before reading it, and reads
   only the six columns of `FOLD_COLUMNS` (no account id, no fee, no size).
-- No function here prints, logs or writes an account id.
+- Fee and clock column names are allow-listed (`check_fee_column`, `check_clock_column`): an account id can never be
+  read as a fee value.
+- No function here prints, logs or writes an account id. An Arrow, value or overflow error raised while reading is
+  re-raised as a `ReaderError` that holds the exception class name, the file label and the column name, never the
+  exception's own text (Arrow messages can carry a value).
 """
 
 from __future__ import annotations
@@ -25,9 +37,11 @@ import datetime as dt
 import hashlib
 import json
 import os
+import re
 import tempfile
 from collections import Counter
 from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -40,11 +54,20 @@ import pyarrow.parquet as pq
 HARD_LAST = dt.date(2026, 6, 30)
 FIRST_DAY = dt.date(2025, 1, 17)
 NOTHING_FROM_MS = int(dt.datetime(2026, 7, 1, tzinfo=dt.UTC).timestamp() * 1000)
+FLOOR_MS = int(dt.datetime(2025, 1, 17, tzinfo=dt.UTC).timestamp() * 1000)
+DAY_MS = 86_400_000
+INT64_MAX = 2**63 - 1
 PRICE_COLUMNS = ("price", "size", "usdc_amount")
 
 DEFAULT_MAKER_FEE = "maker_fee"
 DEFAULT_TAKER_FEE = "taker_fee"
 DEFAULT_CLOCK = "transaction_time"
+# The only fee columns the lock text names (rule 3 item 5, check C1: the WebSocket names `maker_fee` and `taker_fee`),
+# one per role, and the only clock columns (rule 3 item 1 and check C4: `transaction_time`, or the block time
+# `timestamp` where C4 finds no usable execution time).
+FEE_COLUMN_ALLOWED = {"maker": DEFAULT_MAKER_FEE, "taker": DEFAULT_TAKER_FEE}
+CLOCK_COLUMN_ALLOWED = (DEFAULT_CLOCK, "timestamp")
+FORBIDDEN_NAME_PARTS = ("account", "id", "order", "time", "ts")
 BLOCK_TIME = "timestamp"
 TRADE_TYPE = "trade"
 PERP = "perp"
@@ -54,6 +77,50 @@ FOLD_VERSION_DIR = "v1"
 
 class DataError(RuntimeError):
     """Raised when an input is missing, malformed or refused by a guard."""
+
+
+class ReaderError(DataError):
+    """A read failed inside pyarrow or numpy. Its text holds the exception class name, a file label and a column name,
+    never the exception's own message (Arrow messages can carry a value, an account id included)."""
+
+
+class DayListError(DataError, ValueError):
+    """The list of days given to a command is not a run of consecutive, distinct, whole weeks. No date in the text."""
+
+
+@contextmanager
+def arrow_guard(label: str, what: str) -> Iterator[None]:
+    """Turn an Arrow, value or overflow error into a ReaderError that carries only the class name.
+
+    The new error is raised outside the `except` block with `from None`, so no traceback chain (and no pytest failure
+    report) prints the original message.
+    """
+    failure: str | None = None
+    try:
+        yield
+    except DataError:
+        raise
+    except (pa.ArrowException, ValueError, OverflowError) as exc:
+        failure = type(exc).__name__
+    if failure is not None:
+        raise ReaderError(f"{label}: {failure} while {what}") from None
+
+
+def check_fee_column(name: str, role: str) -> str:
+    """The one shared check of a fee column name (C2, C3 and C7). The text of a refusal holds no column value."""
+    if not isinstance(name, str) or role not in FEE_COLUMN_ALLOWED:
+        raise DataError("a fee column name is refused: not a known fee column")
+    lowered = name.lower()
+    if any(part in lowered for part in FORBIDDEN_NAME_PARTS) or name != FEE_COLUMN_ALLOWED[role]:
+        # one text for both reasons, and never the name itself
+        raise DataError(f"the {role} fee column name is refused, only {FEE_COLUMN_ALLOWED[role]} is accepted")
+    return name
+
+
+def check_clock_column(name: str) -> str:
+    if not isinstance(name, str) or name not in CLOCK_COLUMN_ALLOWED:
+        raise DataError(f"the clock column name is refused: only {', '.join(CLOCK_COLUMN_ALLOWED)} are accepted")
+    return name
 
 
 # ---------------------------------------------------------------- dates and paths
@@ -112,12 +179,92 @@ def fold_day_path(fold_root: Path | str, day: dt.date) -> Path:
     return Path(fold_root) / FOLD_VERSION_DIR / f"date={day.isoformat()}.parquet"
 
 
-def sha256_file(path: Path | str) -> str:
+def _resolve_root(root: Path | str, what: str) -> Path:
+    try:
+        resolved = Path(root).resolve(strict=True)
+    except (OSError, RuntimeError):
+        raise DataError(f"{what} root cannot be resolved") from None
+    if not resolved.is_dir():
+        raise DataError(f"{what} root is not a folder")
+    return resolved
+
+
+def _resolve_exact(built: Path, expected: Path, label: str) -> Path | None:
+    """Resolve a day path FIRST (links followed, target must exist), then require the resolved path to be exactly the
+    expected one. None when nothing exists at the built path. A link to another day or to a file outside the root is
+    refused here, before any open or hash."""
+    if not os.path.lexists(built):
+        return None
+    try:
+        resolved = built.resolve(strict=True)
+    except (OSError, RuntimeError):
+        raise DataError(f"day file {label} cannot be resolved, refused") from None
+    if resolved != expected or not resolved.is_file():
+        raise DataError(f"day file {label} is not a regular file at its own day name inside the root, refused")
+    return resolved
+
+
+def resolve_day_file(archive_root: Path | str, day: dt.date) -> Path | None:
+    """The resolved path of the archive file of one day, None when the file is absent, DataError when the path is a link
+    (or anything) that does not resolve to `<resolved root>/date=<day>/trades.parquet`."""
+    built = archive_day_path(archive_root, day)
+    label = archive_day_name(day)
+    if not os.path.lexists(built):
+        return None
+    root = _resolve_root(archive_root, "archive")
+    return _resolve_exact(built, root / f"date={day.isoformat()}" / "trades.parquet", label)
+
+
+def resolve_fold_file(fold_root: Path | str, day: dt.date) -> Path | None:
+    built = fold_day_path(fold_root, day)
+    label = f"date={day.isoformat()}.parquet"
+    if not os.path.lexists(built):
+        return None
+    root = _resolve_root(fold_root, "fold")
+    return _resolve_exact(built, root / FOLD_VERSION_DIR / label, label)
+
+
+_DAY_DIR_NAME = re.compile(r"^date=\d{4}-\d{2}-\d{2}$")
+_DAY_FILE_NAME = re.compile(r"^date=\d{4}-\d{2}-\d{2}(\.parquet)?$")
+
+
+def resolve_metadata_file(path: Path | str, what: str) -> Path:
+    """Resolve a markets, manifest or listing path and refuse a day file (or a Parquet file at all, or a file inside a
+    `date=...` folder). The check runs on the RESOLVED path, so a link named like a metadata file is caught."""
+    p = Path(path)
+    try:
+        resolved = p.resolve(strict=True)
+    except FileNotFoundError:
+        raise DataError(f"{what} missing: {p.name}") from None
+    except (OSError, RuntimeError):
+        raise DataError(f"{what} cannot be resolved: {p.name}") from None
+    if not resolved.is_file():
+        raise DataError(f"{what} missing: {p.name}")
+    if (
+        resolved.suffix == ".parquet"
+        or _DAY_FILE_NAME.match(resolved.name)
+        or any(_DAY_DIR_NAME.match(part) for part in resolved.parts)
+    ):
+        raise DataError(f"{what} {p.name} is a day file or lies inside a day-file folder, refused")
+    return resolved
+
+
+def _hash_stream(path: Path) -> str:
     digest = hashlib.sha256()
     with open(path, "rb") as handle:
         for chunk in iter(lambda: handle.read(8 * 1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def sha256_file(path: Path | str) -> str:
+    """The sha256 of a metadata file. It refuses a day file: day files are hashed only through `sha256_day_file`."""
+    return _hash_stream(resolve_metadata_file(path, "file to hash"))
+
+
+def sha256_day_file(resolved_path: Path) -> str:
+    """The sha256 of a day file that `resolve_day_file` or `resolve_fold_file` returned."""
+    return _hash_stream(resolved_path)
 
 
 def sha256_bytes(data: bytes) -> str:
@@ -148,9 +295,7 @@ def write_json_atomic(path: Path | str, payload: Any) -> str:
 
 def read_markets(path: Path | str) -> tuple[dict[str, Any], str]:
     """Read markets.json as a file. Returns its content and the sha256 of its bytes."""
-    p = Path(path)
-    if not p.is_file():
-        raise DataError(f"markets file missing: {p.name}")
+    p = resolve_metadata_file(path, "markets file")
     raw = p.read_bytes()
     try:
         content = json.loads(raw.decode("utf-8"))
@@ -213,15 +358,17 @@ def _return_free_columns(columns: Sequence[str]) -> list[str]:
 
 def open_day_file(archive_root: Path | str, day: dt.date) -> tuple[pq.ParquetFile, str]:
     """Open the footer of one day file. Returns the file and its label (`date=YYYY-MM-DD/trades.parquet`)."""
-    path = archive_day_path(archive_root, day)
     label = archive_day_name(day)
-    if not path.is_file():
+    path = resolve_day_file(archive_root, day)
+    if path is None:
         raise DataError(f"archive day file missing: {label}")
-    return pq.ParquetFile(path), label
+    with arrow_guard(label, "opening the footer"):
+        pf = pq.ParquetFile(path)
+    return pf, label
 
 
 def day_file_exists(archive_root: Path | str, day: dt.date) -> bool:
-    return archive_day_path(archive_root, day).is_file()
+    return resolve_day_file(archive_root, day) is not None
 
 
 def require_columns(names: Sequence[str], wanted: Sequence[str], label: str) -> None:
@@ -230,36 +377,79 @@ def require_columns(names: Sequence[str], wanted: Sequence[str], label: str) -> 
         raise DataError(f"{label}: column(s) {missing} absent, the file's columns are {list(names)}")
 
 
-def _late_row_error(pf: pq.ParquetFile, label: str) -> DataError:
-    """Count the rows at or after the cut-off over the whole file (block time only), for the error text."""
-    late = 0
-    nulls = 0
-    for i in range(pf.num_row_groups):
-        ts = pf.read_row_group(i, columns=[BLOCK_TIME]).column(BLOCK_TIME)
-        nulls += ts.null_count
-        late += int(pc.sum(pc.cast(pc.greater_equal(ts, NOTHING_FROM_MS), pa.int64())).as_py() or 0)
-    if late:
-        return DataError(f"{label}: {late} row(s) with a block time at or after 2026-07-01 00:00 UTC, the read stops")
-    return DataError(f"{label}: {nulls} row(s) with a null block time, the read stops")
+def day_bounds_ms(day: dt.date) -> tuple[int, int]:
+    """The first millisecond of the UTC day and the first millisecond after it."""
+    start = int(dt.datetime(day.year, day.month, day.day, tzinfo=dt.UTC).timestamp() * 1000)
+    return start, start + DAY_MS
+
+
+def _count(mask: Any) -> int:
+    return int(pc.sum(pc.cast(pc.fill_null(mask, False), pa.int64())).as_py() or 0)
+
+
+def block_time_findings(ts: Any, day: dt.date) -> Counter:
+    """Count the rows of a block time column that a day file may not hold. The groups are exclusive and a value is never
+    returned: `null`, `late` (at or after 2026-07-01), `below_floor` (before 2025-01-17, a unit mistake such as seconds)
+    and `outside_day` (any other time that is not inside the file's own UTC day)."""
+    start, end = day_bounds_ms(day)
+    out: Counter = Counter()
+    out["null"] = int(ts.null_count)
+    late = pc.greater_equal(ts, NOTHING_FROM_MS)
+    below = pc.less(ts, FLOOR_MS)
+    outside = pc.or_kleene(pc.less(ts, start), pc.greater_equal(ts, end))
+    out["late"] = _count(late)
+    out["below_floor"] = _count(pc.and_kleene(below, pc.invert(pc.fill_null(late, False))))
+    out["outside_day"] = _count(
+        pc.and_kleene(
+            outside, pc.and_kleene(pc.invert(pc.fill_null(late, False)), pc.invert(pc.fill_null(below, False)))
+        )
+    )
+    return out
+
+
+def _block_time_error(findings: Counter, label: str) -> DataError:
+    parts: list[str] = []
+    if findings["null"]:
+        parts.append(f"{findings['null']} row(s) with a null block time")
+    if findings["late"]:
+        parts.append(f"{findings['late']} row(s) with a block time at or after 2026-07-01 00:00 UTC")
+    if findings["below_floor"]:
+        parts.append(
+            f"{findings['below_floor']} row(s) with a block time before 2025-01-17 00:00 UTC (a unit mistake?)"
+        )
+    if findings["outside_day"]:
+        parts.append(f"{findings['outside_day']} row(s) with a block time outside the file's own UTC day")
+    return DataError(f"{label}: {'; '.join(parts)}, the read stops")
 
 
 def read_day(archive_root: Path | str, day: dt.date, columns: Sequence[str]) -> Iterator[pa.Table]:
     """Yield the day file one row group at a time with the named columns plus `timestamp`.
 
-    Refuses price columns, a missing column (the error lists the file's real columns), a null block time and a row
-    at or after NOTHING_FROM_MS. Memory is one row group.
+    The WHOLE day is checked before the first row group is yielded, by a first pass that reads the `timestamp` column
+    only (never a price, size, amount, account or fee column), one row group at a time. The second pass reads the
+    named columns plus `timestamp`, so `timestamp` is read twice and nothing else is. Refuses price columns, a missing
+    column (the error lists the file's real columns), a null block time, a row at or after NOTHING_FROM_MS, a row before
+    FLOOR_MS and a row outside the file's UTC day. Memory is one row group.
     """
     cols = _return_free_columns(columns)
     pf, label = open_day_file(archive_root, day)
     require_columns(pf.schema_arrow.names, [BLOCK_TIME, *cols], label)
     wanted = list(dict.fromkeys([*cols, BLOCK_TIME]))
+    totals: Counter = Counter()
+    with arrow_guard(label, f"reading column {BLOCK_TIME}"):
+        for i in range(pf.num_row_groups):
+            ts = pf.read_row_group(i, columns=[BLOCK_TIME]).column(BLOCK_TIME)
+            if not pa.types.is_integer(ts.type):
+                raise DataError(f"{label}: the block time column is {ts.type}, not an integer")
+            totals.update(block_time_findings(ts, day))
+    if any(totals.values()):
+        raise _block_time_error(totals, label)
     for i in range(pf.num_row_groups):
-        table = pf.read_row_group(i, columns=wanted)
-        ts = table.column(BLOCK_TIME)
-        if not pa.types.is_integer(ts.type):
-            raise DataError(f"{label}: the block time column is {ts.type}, not an integer")
-        if ts.null_count or (table.num_rows and (pc.max(ts).as_py() or 0) >= NOTHING_FROM_MS):
-            raise _late_row_error(pf, label)
+        with arrow_guard(label, f"reading column(s) {', '.join(wanted)}"):
+            table = pf.read_row_group(i, columns=wanted)
+            again = block_time_findings(table.column(BLOCK_TIME), day)
+        if any(again.values()):
+            raise _block_time_error(again, label)
         yield table
 
 
@@ -271,9 +461,14 @@ def int_column(table: pa.Table, name: str, label: str = "") -> tuple[np.ndarray,
     col = table.column(name)
     if not pa.types.is_integer(col.type):
         raise DataError(f"{label or 'table'}: column {name} is {col.type}, an integer is needed")
-    arr = col.combine_chunks()
-    null = np.asarray(arr.is_null().to_numpy(zero_copy_only=False), dtype=bool)
-    vals = np.asarray(pc.fill_null(arr, 0).to_numpy(zero_copy_only=False), dtype=np.int64)
+    with arrow_guard(label or "table", f"reading column {name}"):
+        if pa.types.is_unsigned_integer(col.type) and col.type.bit_width == 64 and len(col):
+            top = pc.max(col).as_py()
+            if top is not None and top > INT64_MAX:
+                raise DataError(f"{label or 'table'}: column {name} holds a value above the signed 64-bit range")
+        arr = col.combine_chunks()
+        null = np.asarray(arr.is_null().to_numpy(zero_copy_only=False), dtype=bool)
+        vals = np.asarray(pc.fill_null(arr, 0).to_numpy(zero_copy_only=False), dtype=np.int64)
     return vals, null
 
 
@@ -282,13 +477,19 @@ def bool_column(table: pa.Table, name: str, label: str = "") -> tuple[np.ndarray
     col = table.column(name)
     if not pa.types.is_boolean(col.type):
         raise DataError(f"{label or 'table'}: column {name} is {col.type}, a boolean is needed")
-    arr = col.combine_chunks()
-    null = np.asarray(arr.is_null().to_numpy(zero_copy_only=False), dtype=bool)
-    vals = np.asarray(pc.fill_null(arr, False).to_numpy(zero_copy_only=False), dtype=bool)
+    with arrow_guard(label or "table", f"reading column {name}"):
+        arr = col.combine_chunks()
+        null = np.asarray(arr.is_null().to_numpy(zero_copy_only=False), dtype=bool)
+        vals = np.asarray(pc.fill_null(arr, False).to_numpy(zero_copy_only=False), dtype=bool)
     return vals, null
 
 
 # ---------------------------------------------------------------- prints
+
+
+def month_labels(ts: np.ndarray) -> np.ndarray:
+    """`YYYY-MM` labels of epoch-millisecond times (the month of the block time, in UTC)."""
+    return np.asarray(ts, dtype=np.int64).astype("datetime64[ms]").astype("datetime64[M]").astype(str)
 
 
 @dataclass
@@ -300,8 +501,8 @@ class PrintCounts:
     rows_dropped_market: int = 0
     rows_not_trade: int = 0
     rows_equal_accounts: int = 0
+    rows_dropped_null_account: Counter = field(default_factory=Counter)
     rows_kept: int = 0
-    rows_kept_with_null_account: int = 0
 
     def add(self, other: PrintCounts) -> None:
         self.rows_read += other.rows_read
@@ -309,8 +510,8 @@ class PrintCounts:
         self.rows_dropped_market += other.rows_dropped_market
         self.rows_not_trade += other.rows_not_trade
         self.rows_equal_accounts += other.rows_equal_accounts
+        self.rows_dropped_null_account.update(other.rows_dropped_null_account)
         self.rows_kept += other.rows_kept
-        self.rows_kept_with_null_account += other.rows_kept_with_null_account
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -319,8 +520,9 @@ class PrintCounts:
             "rows_dropped_market": self.rows_dropped_market,
             "rows_not_trade": self.rows_not_trade,
             "rows_equal_accounts": self.rows_equal_accounts,
+            "rows_dropped_null_account": dict(sorted(self.rows_dropped_null_account.items())),
+            "rows_dropped_null_account_total": sum(self.rows_dropped_null_account.values()),
             "rows_kept": self.rows_kept,
-            "rows_kept_with_null_account": self.rows_kept_with_null_account,
         }
 
 
@@ -333,55 +535,62 @@ def filter_prints(
     *,
     perp_only: bool = True,
     drop_equal_accounts: bool = True,
+    label: str = "",
 ) -> tuple[np.ndarray, PrintCounts]:
     """The print filter of rule 2 items 4 and 5. Returns the keep mask and what it dropped, by reason.
 
     Reasons apply in this order, each row counted once: a market that is not a perp (a listed spot or other type, or an
-    id the file does not list, only when `perp_only`), a `trade_type` other than `trade`, two equal account ids (only
-    when `drop_equal_accounts`). `rows_by_market_type` counts every row read by its market's type, `unlisted` for an id
-    the file does not list and `null_market_id` for a null one. A null account id is not equal to anything: such a row
-    is kept and counted in `rows_kept_with_null_account`.
+    id the file does not list, only when `perp_only`), a `trade_type` other than `trade`, then, only when
+    `drop_equal_accounts` (rule 2 item 5: "rows whose two account ids are equal or of which either account id is
+    missing are dropped"), a row of which either account id is missing (counted per month of the block time in
+    `rows_dropped_null_account`) and a row whose two ids are equal. `rows_by_market_type` counts every row read by its
+    market's type, `unlisted` for an id the file does not list and `null_market_id` for a null one. With
+    `drop_equal_accounts` False (check C7, which counts missing and equal ids itself) neither account rule applies.
     """
     n = table.num_rows
     counts = PrintCounts(rows_read=n)
     if n == 0:
         return np.zeros(0, dtype=bool), counts
-    mid, mid_null = int_column(table, "market_id", "print filter")
+    where = label or "print filter"
+    mid, mid_null = int_column(table, "market_id", where)
     labels = np.empty(n, dtype=object)
-    uniq, inverse, cnt = np.unique(mid, return_inverse=True, return_counts=True)
+    uniq, inverse = np.unique(mid, return_inverse=True)
     uniq_labels = np.array([types.get(int(u), "unlisted") for u in uniq], dtype=object)
     labels[:] = uniq_labels[inverse]
     labels[mid_null] = "null_market_id"
-    for label in set(labels.tolist()):
-        counts.rows_by_market_type[label] = int((labels == label).sum())
+    for kind in set(labels.tolist()):
+        counts.rows_by_market_type[kind] = int((labels == kind).sum())
     if perp_only:
         market_ok = labels == PERP
     else:
         market_ok = np.ones(n, dtype=bool)
     counts.rows_dropped_market = int((~market_ok).sum())
-    is_trade = np.asarray(
-        pc.fill_null(pc.equal(table.column("trade_type").combine_chunks(), TRADE_TYPE), False).to_numpy(
-            zero_copy_only=False
-        ),
-        dtype=bool,
-    )
-    after_market = market_ok
-    counts.rows_not_trade = int((after_market & ~is_trade).sum())
-    after_trade = after_market & is_trade
-    ask = table.column("ask_account_id").combine_chunks()
-    bid = table.column("bid_account_id").combine_chunks()
-    equal = np.asarray(pc.fill_null(pc.equal(ask, bid), False).to_numpy(zero_copy_only=False), dtype=bool)
-    any_null = np.asarray(
-        pc.or_(pc.is_null(ask), pc.is_null(bid)).to_numpy(zero_copy_only=False),
-        dtype=bool,
-    )
+    for name in ("ask_account_id", "bid_account_id"):
+        if not pa.types.is_integer(table.column(name).type):
+            raise DataError(f"{where}: column {name} is {table.column(name).type}, an integer is needed")
+    with arrow_guard(where, "applying the print filter to ask_account_id and bid_account_id"):
+        is_trade = np.asarray(
+            pc.fill_null(pc.equal(table.column("trade_type").combine_chunks(), TRADE_TYPE), False).to_numpy(
+                zero_copy_only=False
+            ),
+            dtype=bool,
+        )
+        after_trade = market_ok & is_trade
+        counts.rows_not_trade = int((market_ok & ~is_trade).sum())
+        ask = table.column("ask_account_id").combine_chunks()
+        bid = table.column("bid_account_id").combine_chunks()
+        any_null = np.asarray(pc.or_(pc.is_null(ask), pc.is_null(bid)).to_numpy(zero_copy_only=False), dtype=bool)
+        equal = np.asarray(pc.fill_null(pc.equal(ask, bid), False).to_numpy(zero_copy_only=False), dtype=bool)
     if drop_equal_accounts:
-        counts.rows_equal_accounts = int((after_trade & equal).sum())
-        keep = after_trade & ~equal
+        null_drop = after_trade & any_null
+        if null_drop.any():
+            ts, _ = int_column(table, BLOCK_TIME, where)
+            counts.rows_dropped_null_account.update(Counter(month_labels(ts[null_drop]).tolist()))
+        counts.rows_equal_accounts = int((after_trade & ~any_null & equal).sum())
+        keep = after_trade & ~any_null & ~equal
     else:
         keep = after_trade
     counts.rows_kept = int(keep.sum())
-    counts.rows_kept_with_null_account = int((keep & any_null).sum())
     return keep, counts
 
 
@@ -399,12 +608,14 @@ def read_fold_manifest(path: Path | str) -> FoldManifest:
 
     The last line of a date wins. Lines of later dates are parsed to find their date and dropped, never used.
     """
-    p = Path(path)
-    if not p.is_file():
-        raise DataError(f"fold manifest missing: {p.name}")
+    p = resolve_metadata_file(path, "fold manifest")
     raw = p.read_bytes()
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise DataError(f"fold manifest {p.name} is not UTF-8 text") from None
     entries: dict[dt.date, dict[str, Any]] = {}
-    for number, line in enumerate(raw.decode("utf-8").splitlines(), start=1):
+    for number, line in enumerate(text.splitlines(), start=1):
         if not line.strip():
             continue
         try:
@@ -420,20 +631,22 @@ def read_fold_manifest(path: Path | str) -> FoldManifest:
 
 def read_fold_day(fold_root: Path | str, manifest: FoldManifest, day: dt.date) -> pa.Table:
     """One fold day file with the six columns of FOLD_COLUMNS, after its hash matched its manifest line."""
-    path = fold_day_path(fold_root, day)
     name = f"date={day.isoformat()}.parquet"
     entry = manifest.entries.get(day)
     if entry is None:
+        check_date(day)
         raise DataError(f"fold day {day.isoformat()} has no manifest line")
-    if not path.is_file():
+    path = resolve_fold_file(fold_root, day)
+    if path is None:
         raise DataError(f"fold day file missing: {name}")
-    if sha256_file(path) != entry.get("output_sha256"):
+    if sha256_day_file(path) != entry.get("output_sha256"):
         raise DataError(f"fold day file {name} differs from its manifest line")
-    pf = pq.ParquetFile(path)
-    require_columns(pf.schema_arrow.names, FOLD_COLUMNS, name)
-    table = pf.read(columns=list(FOLD_COLUMNS))
-    for col in ("minute", "last_buy_ts", "last_sell_ts"):
-        top = pc.max(table.column(col)).as_py() if table.num_rows else None
-        if top is not None and top >= NOTHING_FROM_MS:
-            raise DataError(f"fold day file {name} holds a time at or after 2026-07-01 00:00 UTC in {col}")
+    with arrow_guard(name, f"reading the columns {', '.join(FOLD_COLUMNS)}"):
+        pf = pq.ParquetFile(path)
+        require_columns(pf.schema_arrow.names, FOLD_COLUMNS, name)
+        table = pf.read(columns=list(FOLD_COLUMNS))
+        for col in ("minute", "last_buy_ts", "last_sell_ts"):
+            top = pc.max(table.column(col)).as_py() if table.num_rows else None
+            if top is not None and top >= NOTHING_FROM_MS:
+                raise DataError(f"fold day file {name} holds a time at or after 2026-07-01 00:00 UTC in {col}")
     return table

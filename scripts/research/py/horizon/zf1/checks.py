@@ -7,35 +7,52 @@ id: accounts are grouped for counts, shares and ranks only.
 POPULATIONS
 - C2 counts the prints (rule 2 item 5) of every market the file lists or not, so that the by-market-type view can show
   whether fees differ for spot. Its first-positive-day figure is given for all prints and for perp prints. C3, C4, C6
-  and C7 use the prints of perp markets only (the judged population). C7 reads the perp `trade` rows before the
-  equal-account drop, to count the rows with equal ids, and takes its fee-value shares from the prints.
+  and C7 use the prints of perp markets only (the judged population). A row of which either account id is missing is
+  dropped by the print filter (rule 2 item 5) and counted per month in `rows_dropped_null_account`. C7 reads the perp
+  `trade` rows before the equal-account and missing-account drops, to count the rows with equal or missing ids (it
+  reports the missing ones per month as `rows_dropped_null_account` too), and takes its fee-value shares from the
+  prints that have both ids.
 - A day file that is absent from the requested range is listed under `days_missing` and skipped (C9 is the check that
   fails on it). A range with no file at all is an error.
 
 PASSES AND MEMORY
-- `run_pass` reads each day file once, one row group at a time, and feeds every accumulator, so C2 to C7 cost one read
-  of the archive. Per-file state is bounded by the day: C3 keeps about 40 bytes per print and role of the day, C4 and C6
-  about 30 bytes per print, all released at the end of the day.
+- `run_pass` reads each day file once, one row group at a time (after the reader's first pass over the block time
+  column alone), and feeds every accumulator, so C2 to C7 cost one read of the archive. Per-file state is bounded by the
+  day: C3 keeps about 40 bytes per print and role of the day, C4 and C6 about 30 bytes per print, all released at the
+  end of the day, except what crosses midnight (below).
+- Across midnight, when both day files are present and the days are consecutive: C4 carries the last print of each
+  market of a day (id and clock) to the next day, so the pair of prints around midnight is compared. C6 holds the
+  per-order summary (market, order id, number of prints, lowest and highest clock) of the last day until the next day
+  has been read, so a taker order that fills on both sides of midnight is one order with its clocks from both days. It
+  is counted once, in the month of the earlier day. An order that spans three days is counted as two. A missing day
+  file ends the carry.
 - State that crosses days is compact: C3 keeps, per role, two dicts of integers keyed by account (the last value code
   and the count of value changes), so its memory is O(distinct accounts). C7 keeps, per month and fee value, a dict
   of account to fill count, so O(distinct accounts x months x fee values). C2 keeps a counter keyed by market, month and
   value code, capped at MAX_DISTINCT_VALUES distinct values per role (further values count as `other`).
 - Changes across a day without a file are counted as if the days were adjacent.
 
+MONTH: ONE definition everywhere, the UTC month of the block time `timestamp`. The reader refuses a day file with a row
+outside the file's own UTC day, so that month is always the month of the file name too (# CHOICE: the lock text does not
+say which, and the clock `x` can cross midnight, so the block time is used and never the clock).
+
 FEE VALUE KEYS: a fee value is read as a number or string and written as a plain key (an integer-valued float reads
-`2`). Null and zero are kept apart: null is its own count, zero is the key `0`.
+`2`, a decimal is written exactly, never rounded to 28 digits). Null and zero are kept apart: null is its own code,
+never a string key, so a fee string `(null)` is a value of its own. In an output table keyed by value a real value that
+reads `(null)` or `(other)` is written in JSON quotes.
 """
 
 from __future__ import annotations
 
 import datetime as dt
 import heapq
+import json
 import math
 import re
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from decimal import Decimal
+from decimal import Context, Decimal
 from pathlib import Path
 from typing import Any
 
@@ -70,6 +87,13 @@ class Columns:
     taker_fee: str = data.DEFAULT_TAKER_FEE
     clock: str = data.DEFAULT_CLOCK
 
+    def __post_init__(self) -> None:
+        # The one shared allow-list of C2, C3, C4, C6 and C7: a column that holds an account id, an order id or a time
+        # is never read as a fee value, whatever the command line says.
+        data.check_fee_column(self.maker_fee, "maker")
+        data.check_fee_column(self.taker_fee, "taker")
+        data.check_clock_column(self.clock)
+
 
 # ---------------------------------------------------------------- small helpers
 
@@ -100,7 +124,8 @@ def value_key(value: Any) -> str | None:
             return str(int(value))
         return repr(value)
     if isinstance(value, Decimal):
-        return format(value.normalize(), "f")
+        # exact: the default context rounds to 28 digits, a decimal128 holds 38
+        return format(value.normalize(Context(prec=max(len(value.as_tuple().digits), 1) + 2)), "f")
     return str(value)
 
 
@@ -109,6 +134,16 @@ def key_is_positive(key: str) -> bool:
         return float(key) > 0
     except ValueError:
         return False
+
+
+def key_is_zero(key: str) -> bool:
+    try:
+        return float(key) == 0
+    except ValueError:
+        return False
+
+
+RESERVED_LABELS = ("(null)", "(other)")
 
 
 class ValueCodes:
@@ -135,19 +170,42 @@ class ValueCodes:
             self.positive.add(code)
         return code
 
-    def codes_for(self, column: pa.ChunkedArray) -> np.ndarray:
+    def classify(self, column: pa.ChunkedArray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """Per row: its code, whether its value is positive and whether it is zero (null is neither).
+
+        The positive and zero flags come from the value itself, never from the capped table, so a first positive fee
+        that arrives after the cap still sets the first-positive day.
+        """
         arr = column.combine_chunks()
         if len(arr) == 0:
-            return np.zeros(0, dtype=np.int64)
+            return np.zeros(0, dtype=np.int64), np.zeros(0, dtype=bool), np.zeros(0, dtype=bool)
         enc = pc.dictionary_encode(arr)
         if isinstance(enc, pa.ChunkedArray):
             enc = enc.combine_chunks()
-        lookup = np.array([self.code(value_key(v)) for v in enc.dictionary.to_pylist()] or [NULL_CODE], dtype=np.int64)
+        keys = [value_key(v) for v in enc.dictionary.to_pylist()]
+        lookup = np.array([self.code(k) for k in keys] or [NULL_CODE], dtype=np.int64)
+        is_pos = np.array([k is not None and key_is_positive(k) for k in keys] or [False], dtype=bool)
+        is_zero = np.array([k is not None and key_is_zero(k) for k in keys] or [False], dtype=bool)
         idx = np.asarray(pc.fill_null(enc.indices, -1).to_numpy(zero_copy_only=False), dtype=np.int64)
-        return np.where(idx < 0, NULL_CODE, lookup[np.maximum(idx, 0)])
+        present = idx >= 0
+        safe = np.maximum(idx, 0)
+        return np.where(present, lookup[safe], NULL_CODE), present & is_pos[safe], present & is_zero[safe]
+
+    def codes_for(self, column: pa.ChunkedArray) -> np.ndarray:
+        return self.classify(column)[0]
 
     def label(self, code: int) -> str:
         return self.labels[code]
+
+    def output_label(self, code: int) -> str:
+        """The label of a code in a table keyed by value: null `(null)`, other `(other)`, a real value as it reads,
+        except that a real value equal to a reserved label is written in JSON quotes so that it cannot collide."""
+        if code == NULL_CODE:
+            return "(null)"
+        if code == OTHER_CODE:
+            return "(other)"
+        text = self.labels[code]
+        return json.dumps(text) if text in RESERVED_LABELS else text
 
 
 def merge_counts(target: dict[int, int], values: np.ndarray) -> None:
@@ -207,14 +265,19 @@ def run_pass(archive_root: Path | str, days: Sequence[dt.date], accumulators: Se
         if not data.day_file_exists(archive_root, day):
             missing.append(day.isoformat())
             continue
+        label = data.archive_day_name(day)
         for table in data.read_day(archive_root, day, columns):
             for acc in accumulators:
-                acc.update(day, table)
+                with data.arrow_guard(label, f"updating {type(acc).__name__}"):
+                    acc.update(day, table)
         for acc in accumulators:
-            acc.end_day(day)
+            with data.arrow_guard(label, f"ending the day in {type(acc).__name__}"):
+                acc.end_day(day)
         read.append(day)
     if not read:
         raise DataError("no day file of the requested range exists")
+    for acc in accumulators:
+        acc.finish()
     return {
         "days_requested": len(days),
         "days_read": len(read),
@@ -243,24 +306,25 @@ def check_schema(archive_root: Path | str, days: Sequence[dt.date]) -> dict[str,
         if not data.day_file_exists(archive_root, day):
             missing.append(day.isoformat())
             continue
-        pf, _label = data.open_day_file(archive_root, day)
-        signature = tuple((f.name, str(f.type)) for f in pf.schema_arrow)
+        pf, label = data.open_day_file(archive_root, day)
+        nulls: dict[str, int | None] = {}
+        with data.arrow_guard(label, "reading the footer"):
+            signature = tuple((f.name, str(f.type)) for f in pf.schema_arrow)
+            meta = pf.metadata
+            leaves = [meta.schema.column(j).path for j in range(meta.num_columns)]
+            for j, name in enumerate(leaves):
+                total: int | None = 0
+                for i in range(meta.num_row_groups):
+                    stats = meta.row_group(i).column(j).statistics
+                    if stats is None or not stats.has_null_count or total is None:
+                        total = None
+                    else:
+                        total += int(stats.null_count)
+                nulls[name] = total
         if signature not in index:
             index[signature] = len(schemas)
             schemas.append([{"name": n, "type": t} for n, t in signature])
         sid = index[signature]
-        meta = pf.metadata
-        nulls: dict[str, int | None] = {}
-        leaves = [meta.schema.column(j).path for j in range(meta.num_columns)]
-        for j, name in enumerate(leaves):
-            total: int | None = 0
-            for i in range(meta.num_row_groups):
-                stats = meta.row_group(i).column(j).statistics
-                if stats is None or not stats.has_null_count or total is None:
-                    total = None
-                else:
-                    total += int(stats.null_count)
-            nulls[name] = total
         out_days.append(
             {
                 "date": day.isoformat(),
@@ -312,9 +376,11 @@ class FeeCheck:
         self.perp = np.array(sorted(i for i, k in self.types.items() if k == data.PERP), dtype=np.int64)
         self.registries = {"maker": ValueCodes(), "taker": ValueCodes()}
         self.counts = data.PrintCounts()
-        # C2
+        # C2. The first positive and the first zero day are scalars per role and scope, set from the value of each
+        # row and not from the capped table of distinct values.
         self.core: dict[str, Counter] = {"maker": Counter(), "taker": Counter()}
         self.first_positive: dict[str, dict[str, str]] = {"all_prints": {}, "perp_prints": {}}
+        self.first_zero: dict[str, dict[str, str]] = {"all_prints": {}, "perp_prints": {}}
         # C3, one day at a time
         self._day_rows: dict[str, list[tuple[np.ndarray, ...]]] = {"maker": [], "taker": []}
         self.rows_excluded_c3 = 0
@@ -333,12 +399,12 @@ class FeeCheck:
         self._changes: dict[str, dict[int, int]] = {"maker": {}, "taker": {}}
 
     def update(self, day: dt.date, table: pa.Table) -> None:
-        keep, counts = data.filter_prints(table, self.types, perp_only=False)
+        label = data.archive_day_name(day)
+        keep, counts = data.filter_prints(table, self.types, perp_only=False, label=label)
         self.counts.add(counts)
         if not keep.any():
             return
         t = table.filter(pa.array(keep))
-        label = data.archive_day_name(day)
         mid, mid_null = data.int_column(t, "market_id", label)
         mid = np.where(mid_null, -1, mid)
         ts, _ = data.int_column(t, data.BLOCK_TIME, label)
@@ -354,22 +420,22 @@ class FeeCheck:
         accounts = {"maker": np.where(side, ask, bid), "taker": np.where(side, bid, ask)}
         for role, name in (("maker", self.cols.maker_fee), ("taker", self.cols.taker_fee)):
             reg = self.registries[role]
-            codes = reg.codes_for(t.column(name))
+            codes, positive, zero = reg.classify(t.column(name))
             key = ((mid + 1) * MONTH_SPAN + months) * VALUE_CODE_SPAN + codes
             uniq, cnt = np.unique(key, return_counts=True)
             for k, v in zip(uniq.tolist(), cnt.tolist(), strict=True):
                 rest, code = divmod(k, VALUE_CODE_SPAN)
                 market_plus, month = divmod(rest, MONTH_SPAN)
                 self.core[role][(market_plus - 1, month, code)] += v
-            if reg.positive:
-                pos = np.isin(codes, np.array(sorted(reg.positive), dtype=np.int64))
-                for scope, sel in (("all_prints", pos), ("perp_prints", pos & is_perp)):
+            for table_of_days, flag in ((self.first_positive, positive), (self.first_zero, zero)):
+                for scope, sel in (("all_prints", flag), ("perp_prints", flag & is_perp)):
                     if sel.any():
-                        previous = self.first_positive[scope].get(role)
-                        self.first_positive[scope][role] = (
-                            min(previous, day.isoformat()) if previous else day.isoformat()
-                        )
+                        previous = table_of_days[scope].get(role)
+                        table_of_days[scope][role] = min(previous, day.isoformat()) if previous else day.isoformat()
             self._day_rows[role].append((accounts[role][usable], mid[usable], codes[usable], ts[usable], ids[usable]))
+
+    def finish(self) -> None:
+        return None
 
     def end_day(self, day: dt.date) -> None:
         month = day_month(day)
@@ -487,6 +553,7 @@ class FeeCheck:
             "c3_perp_prints_without_side_or_account": self.rows_excluded_c3,
             "c2_fee_values": fees,
             "c2_first_positive_day": self.first_positive,
+            "c2_first_zero_day": self.first_zero,
             "c2_fee_columns": {"maker": self.cols.maker_fee, "taker": self.cols.taker_fee},
             "c3_stability": stability,
         }
@@ -527,6 +594,7 @@ def _new_clock_month() -> dict[str, Any]:
         "orders": 0,
         "orders_multi_clock": 0,
         "prints_in_multi_clock_orders": 0,
+        "orders_by_market": {},
     }
 
 
@@ -548,17 +616,21 @@ class ClockCheck:
         self.months: dict[int, dict[str, Any]] = {}
         self._order_rows: list[tuple[np.ndarray, ...]] = []
         self._order_event_rows: list[tuple[np.ndarray, ...]] = []
+        # C4: per market the last print (id, clock) of the previous day, and the day it belongs to
+        self._carry_order: tuple[dt.date, dict[int, tuple[int, int]]] | None = None
+        # C6: the per-order summary of the last day, not counted until the next day has been read
+        self._pending_orders: tuple[dt.date, tuple[np.ndarray, ...]] | None = None
 
     def _month(self, code: int) -> dict[str, Any]:
         return self.months.setdefault(int(code), _new_clock_month())
 
     def update(self, day: dt.date, table: pa.Table) -> None:
-        keep, counts = data.filter_prints(table, self.types, perp_only=True)
+        label = data.archive_day_name(day)
+        keep, counts = data.filter_prints(table, self.types, perp_only=True, label=label)
         self.counts.add(counts)
         if not keep.any():
             return
         t = table.filter(pa.array(keep))
-        label = data.archive_day_name(day)
         ts, _ = data.int_column(t, data.BLOCK_TIME, label)
         clock, clock_null = clock_array(t, self.cols.clock, label)
         mid, _ = data.int_column(t, "market_id", label)
@@ -605,40 +677,130 @@ class ClockCheck:
         self._order_event_rows.append((mid[event_ok], taker_order[event_ok], clock[event_ok]))
 
     def end_day(self, day: dt.date) -> None:
+        self._end_day_order(day)
+        self._end_day_orders(day)
+
+    def finish(self) -> None:
+        """Count the orders of the last day, which wait for a next day that does not come."""
+        if self._pending_orders is not None:
+            pending_day, arrays = self._pending_orders
+            self._pending_orders = None
+            self._count_orders(pending_day, arrays)
+
+    def _end_day_order(self, day: dt.date) -> None:
+        """C4's id-order check: sorted per market by id, adjacent prints compared, and the last print of each market
+        carried to the next consecutive day."""
         parts = self._order_rows
         self._order_rows = []
-        if parts:
-            mid, ids, clock, months = (np.concatenate([p[i] for p in parts]) for i in range(4))
-            if len(mid) > 1:
-                order = np.lexsort((ids, mid))
-                m, c, mo = mid[order], clock[order], months[order]
-                same = m[1:] == m[:-1]
-                bad = same & (c[1:] < c[:-1])
-                for code in np.unique(mo[1:]).tolist():
-                    sel = mo[1:] == code
-                    st = self._month(code)
-                    st["order_pairs"] += int((same & sel).sum())
-                    st["order_disagreements"] += int((bad & sel).sum())
+        carry = self._carry_order
+        self._carry_order = None
+        previous = carry[1] if carry is not None and carry[0] == day - dt.timedelta(days=1) else {}
+        if not parts:
+            return
+        mid, ids, clock, months = (np.concatenate([p[i] for p in parts]) for i in range(4))
+        if len(mid) == 0:
+            return
+        order = np.lexsort((ids, mid))
+        m, i, c, mo = mid[order], ids[order], clock[order], months[order]
+        if len(m) > 1:
+            same = m[1:] == m[:-1]
+            bad = same & (c[1:] < c[:-1])
+            for code in np.unique(mo[1:]).tolist():
+                sel = mo[1:] == code
+                st = self._month(code)
+                st["order_pairs"] += int((same & sel).sum())
+                st["order_disagreements"] += int((bad & sel).sum())
+        first = np.ones(len(m), dtype=bool)
+        first[1:] = m[1:] != m[:-1]
+        if previous:
+            for k in np.flatnonzero(first).tolist():
+                before = previous.get(int(m[k]))
+                if before is not None and int(i[k]) > before[0]:
+                    st = self._month(int(mo[k]))
+                    st["order_pairs"] += 1
+                    st["order_disagreements"] += int(int(c[k]) < before[1])
+        last = np.ones(len(m), dtype=bool)
+        last[:-1] = m[1:] != m[:-1]
+        self._carry_order = (
+            day,
+            {int(m[k]): (int(i[k]), int(c[k])) for k in np.flatnonzero(last).tolist()},
+        )
+
+    def _end_day_orders(self, day: dt.date) -> None:
+        """C6: one summary per (market, taker order id) of the day, merged with the previous day's summary when the
+        previous day is the day before, then counted."""
         parts = self._order_event_rows
         self._order_event_rows = []
+        today: tuple[np.ndarray, ...] | None = None
         if parts:
             mid, order_id, clock = (np.concatenate([p[i] for p in parts]) for i in range(3))
             n = len(mid)
             if n:
-                order = np.lexsort((clock, order_id, mid))
+                order = np.lexsort((order_id, mid))
                 m, o, c = mid[order], order_id[order], clock[order]
                 start = np.ones(n, dtype=bool)
                 start[1:] = (m[1:] != m[:-1]) | (o[1:] != o[:-1])
                 starts = np.flatnonzero(start)
-                changed = np.zeros(n, dtype=np.int64)
-                changed[1:] = (~start[1:]) & (c[1:] != c[:-1])
-                multi = np.add.reduceat(changed, starts) > 0
-                sizes = np.diff(np.append(starts, n))
-                month_code = int(np.datetime64(day.isoformat(), "M").astype(np.int64))
-                st = self._month(month_code)
-                st["orders"] += len(starts)
-                st["orders_multi_clock"] += int(multi.sum())
-                st["prints_in_multi_clock_orders"] += int(sizes[multi].sum())
+                today = (
+                    m[starts],
+                    o[starts],
+                    np.diff(np.append(starts, n)).astype(np.int64),
+                    np.minimum.reduceat(c, starts),
+                    np.maximum.reduceat(c, starts),
+                )
+        pending = self._pending_orders
+        self._pending_orders = None
+        if pending is not None and pending[0] != day - dt.timedelta(days=1):
+            self._count_orders(pending[0], pending[1])
+            pending = None
+        if pending is None:
+            if today is not None:
+                self._pending_orders = (day, today)
+            return
+        if today is None:
+            self._count_orders(pending[0], pending[1])
+            return
+        pm, po, pn, plo, phi = pending[1]
+        tm, to, tn, tlo, thi = today
+        m = np.concatenate([pm, tm])
+        o = np.concatenate([po, to])
+        n = np.concatenate([pn, tn])
+        lo = np.concatenate([plo, tlo])
+        hi = np.concatenate([phi, thi])
+        src = np.concatenate([np.zeros(len(pm), dtype=np.int64), np.ones(len(tm), dtype=np.int64)])
+        order = np.lexsort((src, o, m))
+        m, o, n, lo, hi, src = (x[order] for x in (m, o, n, lo, hi, src))
+        start = np.ones(len(m), dtype=bool)
+        start[1:] = (m[1:] != m[:-1]) | (o[1:] != o[:-1])
+        starts = np.flatnonzero(start)
+        gm, go = m[starts], o[starts]
+        gn = np.add.reduceat(n, starts)
+        glo = np.minimum.reduceat(lo, starts)
+        ghi = np.maximum.reduceat(hi, starts)
+        has_prev = np.add.reduceat((src == 0).astype(np.int64), starts) > 0
+        self._count_orders(pending[0], (gm[has_prev], go[has_prev], gn[has_prev], glo[has_prev], ghi[has_prev]))
+        only_today = ~has_prev
+        if only_today.any():
+            self._pending_orders = (
+                day,
+                (gm[only_today], go[only_today], gn[only_today], glo[only_today], ghi[only_today]),
+            )
+
+    def _count_orders(self, day: dt.date, arrays: tuple[np.ndarray, ...]) -> None:
+        m, _o, n, lo, hi = arrays
+        if len(m) == 0:
+            return
+        multi = lo != hi
+        st = self._month(int(np.datetime64(day.isoformat(), "M").astype(np.int64)))
+        st["orders"] += len(m)
+        st["orders_multi_clock"] += int(multi.sum())
+        st["prints_in_multi_clock_orders"] += int(n[multi].sum())
+        for market in np.unique(m).tolist():
+            sel = m == market
+            cell = st["orders_by_market"].setdefault(int(market), {"orders": 0, "multi": 0, "prints_multi": 0})
+            cell["orders"] += int(sel.sum())
+            cell["multi"] += int((sel & multi).sum())
+            cell["prints_multi"] += int(n[sel & multi].sum())
 
     def result(self) -> dict[str, Any]:
         months: dict[str, Any] = {}
@@ -681,6 +843,15 @@ class ClockCheck:
                     "with_more_than_one_clock_value": st["orders_multi_clock"],
                     "share_with_more_than_one_clock_value": _share(st["orders_multi_clock"], st["orders"]),
                     "prints_in_such_orders": st["prints_in_multi_clock_orders"],
+                    "by_market": {
+                        str(market): {
+                            "taker_order_ids": cell["orders"],
+                            "with_more_than_one_clock_value": cell["multi"],
+                            "share_with_more_than_one_clock_value": _share(cell["multi"], cell["orders"]),
+                            "prints_in_such_orders": cell["prints_multi"],
+                        }
+                        for market, cell in sorted(st["orders_by_market"].items())
+                    },
                     "taker_order_id_null_rows": st["taker_order_null"],
                     "side_null_rows": st["side_null"],
                     "ask_id_null_share": _share(st["ask_id_null"], st["prints"]),
@@ -725,18 +896,19 @@ class AccountCheck:
             self.months[code] = {
                 "rows": 0,
                 "equal_ids": 0,
+                "null_account": 0,
                 "ask": {"null": 0, "zero": 0, "counter": {}},
                 "bid": {"null": 0, "zero": 0, "counter": {}},
             }
         return self.months[code]
 
     def update(self, day: dt.date, table: pa.Table) -> None:
-        keep, counts = data.filter_prints(table, self.types, perp_only=True, drop_equal_accounts=False)
+        label = data.archive_day_name(day)
+        keep, counts = data.filter_prints(table, self.types, perp_only=True, drop_equal_accounts=False, label=label)
         self.counts.add(counts)
         if not keep.any():
             return
         t = table.filter(pa.array(keep))
-        label = data.archive_day_name(day)
         ts, _ = data.int_column(t, data.BLOCK_TIME, label)
         ask, ask_null = data.int_column(t, "ask_account_id", label)
         bid, bid_null = data.int_column(t, "bid_account_id", label)
@@ -748,6 +920,8 @@ class AccountCheck:
             st = self._month(m)
             st["rows"] += int(sel.sum())
             st["equal_ids"] += int((sel & equal).sum())
+            # the rows that rule 2 item 5 drops for a missing id, counted here because this check keeps them in view
+            st["null_account"] += int((sel & (ask_null | bid_null)).sum())
             for name, vals, null in (("ask", ask, ask_null), ("bid", bid, bid_null)):
                 part = st[name]
                 part["null"] += int((sel & null).sum())
@@ -757,7 +931,7 @@ class AccountCheck:
         self.rows_side_null += int((~equal & side_null).sum())
         accounts = {"maker": np.where(side, ask, bid), "taker": np.where(side, bid, ask)}
         for role, name in (("maker", self.cols.maker_fee), ("taker", self.cols.taker_fee)):
-            codes = self.registries[role].codes_for(t.column(name))
+            codes = self.registries[role].classify(t.column(name))[0]
             for m in np.unique(months[usable]).tolist():
                 sel = usable & (months == m)
                 for code in np.unique(codes[sel]).tolist():
@@ -767,12 +941,19 @@ class AccountCheck:
     def end_day(self, day: dt.date) -> None:
         return None
 
+    def finish(self) -> None:
+        return None
+
     def result(self) -> dict[str, Any]:
         months: dict[str, Any] = {}
         for code in sorted(self.months):
             st = self.months[code]
             rows = st["rows"]
-            entry: dict[str, Any] = {"perp_trade_rows": rows, "rows_with_equal_account_ids": st["equal_ids"]}
+            entry: dict[str, Any] = {
+                "perp_trade_rows": rows,
+                "rows_with_equal_account_ids": st["equal_ids"],
+                "rows_dropped_null_account": st["null_account"],
+            }
             for name in ("ask", "bid"):
                 part = st[name]
                 top = max(part["counter"].values()) if part["counter"] else 0
@@ -789,7 +970,7 @@ class AccountCheck:
                         continue
                     fills = sum(holder.values())
                     top_values = heapq.nlargest(TOP_N, holder.values())
-                    shares.setdefault(role, {})[reg.label(c) if c != NULL_CODE else "(null)"] = {
+                    shares.setdefault(role, {})[reg.output_label(c)] = {
                         "fills": fills,
                         "accounts": len(holder),
                         "largest_account_share": _share(top_values[0], fills),
@@ -831,16 +1012,26 @@ def _find_header(header: Sequence[str], options: Sequence[str]) -> int | None:
     return None
 
 
-def read_listing(path: Path | str) -> dict[dt.date, dict[str, Any]]:
-    """Read the tab-separated production listing: a date or name column, a bytes column, a sha256 column if present.
+@dataclass(frozen=True)
+class Listing:
+    """What the production listing holds. `rows` keeps the LAST row of a date, `duplicates` names every date that has
+    more than one row, `sha_column` says whether the file has a digest column and `blank_digest_days` names the dates
+    whose digest cell is blank."""
 
-    Returns date to {bytes, sha256 or None}, every row of the file. The caller keeps the rows of its day range and
-    counts the rest.
-    """
-    p = Path(path)
-    if not p.is_file():
-        raise DataError(f"listing file missing: {p.name}")
-    lines = [ln for ln in p.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    rows: dict[dt.date, dict[str, Any]]
+    duplicates: list[dt.date]
+    sha_column: bool
+    blank_digest_days: list[dt.date]
+
+
+def read_listing(path: Path | str) -> Listing:
+    """Read the tab-separated production listing: a date or name column, a bytes column, a sha256 column if present."""
+    p = data.resolve_metadata_file(path, "listing file")
+    try:
+        text = p.read_text(encoding="utf-8")
+    except UnicodeDecodeError:
+        raise DataError(f"listing file {p.name} is not UTF-8 text") from None
+    lines = [ln for ln in text.splitlines() if ln.strip()]
     if not lines:
         raise DataError(f"listing file {p.name} is empty")
     header = lines[0].split("\t")
@@ -851,6 +1042,8 @@ def read_listing(path: Path | str) -> dict[dt.date, dict[str, Any]]:
     if (date_col is None and name_col is None) or bytes_col is None:
         raise DataError(f"listing header {header} needs a date or name column and a bytes column")
     out: dict[dt.date, dict[str, Any]] = {}
+    duplicates: list[dt.date] = []
+    blank: list[dt.date] = []
     for number, line in enumerate(lines[1:], start=2):
         cells = line.split("\t")
         try:
@@ -863,10 +1056,14 @@ def read_listing(path: Path | str) -> dict[dt.date, dict[str, Any]]:
                 day = dt.date.fromisoformat(found.group(1))
             size = int(cells[bytes_col].strip())
             sha = cells[sha_col].strip().lower() if sha_col is not None and cells[sha_col].strip() else None
-        except (IndexError, ValueError) as exc:
-            raise DataError(f"listing line {number} cannot be read") from exc
+        except (IndexError, ValueError):
+            raise DataError(f"listing line {number} cannot be read") from None
+        if day in out and day not in duplicates:
+            duplicates.append(day)
+        if sha_col is not None and sha is None:
+            blank.append(day)
         out[day] = {"bytes": size, "sha256": sha}
-    return out
+    return Listing(rows=out, duplicates=sorted(duplicates), sha_column=sha_col is not None, blank_digest_days=blank)
 
 
 def check_copy(
@@ -876,27 +1073,36 @@ def check_copy(
 ) -> dict[str, Any]:
     """C9: file count, bytes and sha256 of every day file of the range against the production listing.
 
-    The returned `ok` is false when a day is missing from the copy, an extra day is in the copy, or bytes or a hash
-    differ. `manifest` is the file manifest (name, bytes, sha256) of the day files found.
+    The returned `ok` is false when a requested day is absent from the listing (whether or not the copy has it, so an
+    empty listing with an empty copy fails), a day is missing from the copy, an extra day is in the copy, bytes or a
+    hash differ, a requested day has two listing rows, or the listing has a digest column and a requested day's digest
+    cell is blank. `covers_full_span` says whether the requested range is the whole span FIRST_DAY to HARD_LAST: a
+    partial range can be `ok` and is not a registrable record. `manifest` is the file manifest (name, bytes, sha256) of
+    the day files found.
     """
     listing = read_listing(listing_path)
+    for day in days:
+        data.check_date(day)
     wanted = set(days)
-    in_span = {d: v for d, v in listing.items() if d in wanted}
-    outside_span = sum(1 for d in listing if d < data.FIRST_DAY or d > data.HARD_LAST)
+    in_span = {d: v for d, v in listing.rows.items() if d in wanted}
+    outside_span = sum(1 for d in listing.rows if d < data.FIRST_DAY or d > data.HARD_LAST)
     manifest: list[dict[str, Any]] = []
     missing: list[str] = []
+    absent_from_both: list[str] = []
     extra: list[str] = []
     bytes_diff: list[dict[str, Any]] = []
     sha_diff: list[str] = []
     total = 0
     for day in days:
-        path = data.archive_day_path(archive_root, day)
-        if not path.is_file():
+        path = data.resolve_day_file(archive_root, day)
+        if path is None:
             if day in in_span:
                 missing.append(day.isoformat())
+            else:
+                absent_from_both.append(day.isoformat())
             continue
         size = path.stat().st_size
-        digest = data.sha256_file(path)
+        digest = data.sha256_day_file(path)
         total += size
         manifest.append({"name": data.archive_day_name(day), "bytes": size, "sha256": digest})
         expected = in_span.get(day)
@@ -907,16 +1113,22 @@ def check_copy(
             bytes_diff.append({"date": day.isoformat(), "listing_bytes": expected["bytes"], "copy_bytes": size})
         if expected["sha256"] is not None and expected["sha256"] != digest:
             sha_diff.append(day.isoformat())
-    ok = not (missing or extra or bytes_diff or sha_diff)
+    duplicate_days = [d.isoformat() for d in listing.duplicates if d in wanted]
+    blank_days = [d.isoformat() for d in listing.blank_digest_days if d in wanted]
+    ok = not (missing or absent_from_both or extra or bytes_diff or sha_diff or duplicate_days or blank_days)
     return {
         "ok": ok,
+        "covers_full_span": wanted == set(data.day_range(data.FIRST_DAY, data.HARD_LAST)),
         "files": len(manifest),
         "total_bytes": total,
         "listing_rows_in_range": len(in_span),
         "listing_rows_outside_span": outside_span,
-        "listing_has_sha256": any(v["sha256"] is not None for v in listing.values()),
+        "listing_has_sha256": listing.sha_column and bool(listing.rows) and not listing.blank_digest_days,
         "missing_in_copy": missing,
+        "absent_from_listing_and_copy": absent_from_both,
         "extra_in_copy": extra,
+        "listing_duplicate_days": duplicate_days,
+        "listing_blank_digest_days": blank_days,
         "bytes_differ": bytes_diff,
         "sha256_differ": sha_diff,
         "manifest": manifest,

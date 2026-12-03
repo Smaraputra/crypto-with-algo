@@ -203,6 +203,8 @@ def test_fee_values_keep_null_and_zero_apart_and_find_the_first_positive_day(
         ],
     )
     out = checks.check_fees(tmp_path, [D1, D2], markets)
+    assert out["c2_first_zero_day"]["all_prints"] == {"maker": "2025-01-20", "taker": "2025-01-20"}
+    assert out["c2_first_zero_day"]["perp_prints"] == {"maker": "2025-01-20", "taker": "2025-01-20"}
     fees = out["c2_fee_values"]
     month = fees["by_month"]["2025-01"]
     assert month["maker"] == {"rows": 6, "null": 1, "other_distinct_values": 0, "values": {"0": 3, "3": 1, "5": 1}}
@@ -247,12 +249,15 @@ def test_class_stability_counts_accounts_that_switch_value(tmp_path: Path, marke
 def test_fee_check_fails_with_the_real_column_names_when_a_fee_column_is_absent(
     tmp_path: Path, markets: dict[str, Any]
 ) -> None:
-    write_day(tmp_path, D1, [{}])
+    no_maker = pa.schema([f for f in SCHEMA if f.name != "maker_fee"])
+    write_day(tmp_path, D1, [{}], schema=no_maker)
     with pytest.raises(DataError) as info:
-        checks.check_fees(tmp_path, [D1], markets, checks.Columns(maker_fee="fee_paid_by_maker"))
-    assert "fee_paid_by_maker" in str(info.value) and "transaction_time" in str(info.value)
+        checks.check_fees(tmp_path, [D1], markets)
+    assert "maker_fee" in str(info.value) and "transaction_time" in str(info.value)
+    no_clock = pa.schema([f for f in SCHEMA if f.name != "transaction_time"])
+    write_day(tmp_path, D2, [{}], schema=no_clock)
     with pytest.raises(DataError, match="absent"):
-        checks.check_clock(tmp_path, [D1], markets, checks.Columns(clock="exec_time"))
+        checks.check_clock(tmp_path, [D2], markets)
 
 
 # ---------------------------------------------------------------- C4 and C6
@@ -479,3 +484,209 @@ def test_copy_needs_a_usable_listing_header(tmp_path: Path) -> None:
         checks.check_copy(tmp_path, bad, [D1])
     with pytest.raises(DataError, match="missing"):
         checks.check_copy(tmp_path, tmp_path / "none.tsv", [D1])
+
+
+# ---------------------------------------------------------------- C4 across days (B2)
+
+
+def _one_print(print_id: int, clock: int, **extra: Any) -> dict[str, Any]:
+    return {"id": print_id, "transaction_time": clock, **extra}
+
+
+def test_the_clock_order_pair_across_midnight_is_compared(tmp_path: Path, markets: dict[str, Any]) -> None:
+    late = day_ms(D2) * 1000 + 5_000_000
+    write_day(tmp_path, D1, [_one_print(1, late)])
+    write_day(tmp_path, D2, [_one_print(2, day_ms(D2) * 1000 + 1_000)])
+    order = checks.check_clock(tmp_path, [D1, D2], markets)["by_month"]["2025-01"]["order"]
+    assert order == {"adjacent_pairs": 1, "clock_decreases_with_id": 1, "share": 1.0}
+    # the same two days with a day between them that has no file: not adjacent, nothing is compared
+    write_day(tmp_path, D3, [_one_print(3, day_ms(D3) * 1000 + 1_000)])
+    skipped = checks.check_clock(tmp_path, [D1, D3], markets)["by_month"]["2025-01"]["order"]
+    assert skipped == {"adjacent_pairs": 0, "clock_decreases_with_id": 0, "share": None}
+    # an agreeing pair is a pair without a disagreement, and a pair is per market
+    write_day(tmp_path, D1, [_one_print(1, day_ms(D1) * 1000 + 10), _one_print(9, 1_000, market_id=2)])
+    write_day(tmp_path, D2, [_one_print(2, day_ms(D2) * 1000 + 10), _one_print(10, 2_000, market_id=2)])
+    order = checks.check_clock(tmp_path, [D1, D2], markets)["by_month"]["2025-01"]["order"]
+    assert order == {"adjacent_pairs": 2, "clock_decreases_with_id": 0, "share": 0.0}
+
+
+def test_the_clock_pair_across_a_month_end_counts_in_the_month_of_the_later_print(
+    tmp_path: Path, markets: dict[str, Any]
+) -> None:
+    jan31, feb1 = dt.date(2025, 1, 31), dt.date(2025, 2, 1)
+    write_day(tmp_path, jan31, [_one_print(1, day_ms(feb1) * 1000 + 9_000_000)])
+    write_day(tmp_path, feb1, [_one_print(2, day_ms(feb1) * 1000 + 1_000)])
+    months = checks.check_clock(tmp_path, [jan31, feb1], markets)["by_month"]
+    assert months["2025-02"]["order"]["adjacent_pairs"] == 1
+    assert months["2025-02"]["order"]["clock_decreases_with_id"] == 1
+    assert months["2025-01"]["order"]["adjacent_pairs"] == 0
+
+
+# ---------------------------------------------------------------- C6 across days and per market (B3)
+
+
+def test_a_taker_order_filled_on_both_sides_of_midnight_is_one_order_with_two_clocks(
+    tmp_path: Path, markets: dict[str, Any]
+) -> None:
+    t1, t2 = day_ms(D1) * 1000, day_ms(D2) * 1000
+    write_day(
+        tmp_path,
+        D1,
+        [
+            {"bid_id": 900, "transaction_time": t1 + 5_000},
+            {"bid_id": 901, "transaction_time": t1 + 6_000},
+            {"market_id": 2, "bid_id": 900, "transaction_time": t1 + 7_000},
+        ],
+    )
+    write_day(
+        tmp_path,
+        D2,
+        [
+            {"bid_id": 900, "transaction_time": t2 + 1_000},
+            {"bid_id": 902, "transaction_time": t2 + 2_000},
+            {"market_id": 2, "bid_id": 900, "transaction_time": t1 + 7_000},
+        ],
+    )
+    orders = checks.check_clock(tmp_path, [D1, D2], markets)["by_month"]["2025-01"]["orders"]
+    assert orders["taker_order_ids_per_market"] == 4
+    assert orders["with_more_than_one_clock_value"] == 1 and orders["prints_in_such_orders"] == 2
+    assert orders["by_market"]["1"] == {
+        "taker_order_ids": 3,
+        "with_more_than_one_clock_value": 1,
+        "share_with_more_than_one_clock_value": pytest.approx(1 / 3),
+        "prints_in_such_orders": 2,
+    }
+    assert orders["by_market"]["2"] == {
+        "taker_order_ids": 1,
+        "with_more_than_one_clock_value": 0,
+        "share_with_more_than_one_clock_value": 0.0,
+        "prints_in_such_orders": 0,
+    }
+    # days that are not consecutive do not share orders: the same prints read as two single-clock orders
+    write_day(tmp_path, D3, [{"bid_id": 900, "transaction_time": day_ms(D3) * 1000 + 1_000}])
+    apart = checks.check_clock(tmp_path, [D1, D3], markets)["by_month"]["2025-01"]["orders"]
+    assert apart["taker_order_ids_per_market"] == 4 and apart["with_more_than_one_clock_value"] == 0
+
+
+def test_taker_orders_are_reported_per_market_so_a_small_market_is_not_hidden(
+    tmp_path: Path, markets: dict[str, Any]
+) -> None:
+    t = day_ms(D1) * 1000
+    rows = [{"bid_id": 100 + i, "transaction_time": t + 1_000 + i} for i in range(50)]
+    rows += [
+        {"market_id": 2, "bid_id": 7, "transaction_time": t + 5_000},
+        {"market_id": 2, "bid_id": 7, "transaction_time": t + 6_000},
+    ]
+    write_day(tmp_path, D1, rows)
+    orders = checks.check_clock(tmp_path, [D1], markets)["by_month"]["2025-01"]["orders"]
+    assert orders["share_with_more_than_one_clock_value"] == pytest.approx(1 / 51)
+    assert orders["by_market"]["1"]["share_with_more_than_one_clock_value"] == 0.0
+    assert orders["by_market"]["2"]["share_with_more_than_one_clock_value"] == 1.0
+
+
+# ---------------------------------------------------------------- C9 completeness (B4)
+
+
+def test_copy_fails_when_a_day_is_absent_from_both_the_listing_and_the_copy(tmp_path: Path) -> None:
+    listing = tmp_path / "l.tsv"
+    listing.write_text("date\tbytes\tsha256\n")
+    empty = tmp_path / "archive"
+    empty.mkdir()
+    out = checks.check_copy(empty, listing, [D1, D2])
+    assert out["ok"] is False and out["files"] == 0
+    assert out["absent_from_listing_and_copy"] == ["2025-01-20", "2025-01-21"]
+    assert out["covers_full_span"] is False and out["listing_has_sha256"] is False
+    full = checks.check_copy(empty, listing, data.day_range(data.FIRST_DAY, data.HARD_LAST))
+    assert full["ok"] is False and len(full["absent_from_listing_and_copy"]) == 530 and full["covers_full_span"] is True
+
+
+def test_copy_fails_on_two_listing_rows_for_one_file_even_when_the_last_matches(tmp_path: Path) -> None:
+    write_day(tmp_path, D1, [{}])
+    day, size, sha = _row(tmp_path, D1)
+    listing = _listing(tmp_path / "l.tsv", [(day, size + 1, sha), (day, size, sha)])
+    out = checks.check_copy(tmp_path, listing, [D1])
+    assert out["ok"] is False and out["listing_duplicate_days"] == ["2025-01-20"]
+    assert out["bytes_differ"] == [] and out["listing_rows_in_range"] == 1
+
+
+def test_copy_fails_on_a_blank_digest_when_the_listing_has_a_digest_column(tmp_path: Path) -> None:
+    write_day(tmp_path, D1, [{}])
+    write_day(tmp_path, D2, [{}])
+    day1, size1, sha1 = _row(tmp_path, D1)
+    day2, size2, _sha2 = _row(tmp_path, D2)
+    listing = tmp_path / "l.tsv"
+    listing.write_text(f"date\tbytes\tsha256\n{day1}\t{size1}\t{sha1}\n{day2}\t{size2}\t\n")
+    out = checks.check_copy(tmp_path, listing, [D1, D2])
+    assert out["ok"] is False and out["listing_blank_digest_days"] == ["2025-01-21"]
+    assert out["listing_has_sha256"] is False and out["sha256_differ"] == []
+    # a blank digest outside the requested range is not a failure of the range, but the listing still lacks a digest
+    partial = checks.check_copy(tmp_path, listing, [D1])
+    assert partial["ok"] is True and partial["listing_has_sha256"] is False
+    # a listing with every digest present
+    complete = _listing(tmp_path / "c.tsv", [_row(tmp_path, D1), _row(tmp_path, D2)])
+    done = checks.check_copy(tmp_path, complete, [D1, D2])
+    assert done["ok"] is True and done["listing_has_sha256"] is True and done["covers_full_span"] is False
+
+
+# ---------------------------------------------------------------- the capped value tables (B5, P2)
+
+
+def test_the_first_positive_and_first_zero_days_do_not_depend_on_the_cap(
+    tmp_path: Path, markets: dict[str, Any]
+) -> None:
+    write_day(
+        tmp_path,
+        D1,
+        [{"maker_fee": 0}, {"maker_fee": -1}, {"maker_fee": -2}, {"maker_fee": -3, "taker_fee": 4}, {"maker_fee": 3}],
+    )
+    write_day(tmp_path, D2, [{"maker_fee": 5, "taker_fee": 0}])
+    acc = checks.FeeCheck(data.market_types(markets))
+    acc.registries = {"maker": checks.ValueCodes(cap=2), "taker": checks.ValueCodes(cap=2)}
+    checks.run_pass(tmp_path, [D1, D2], [acc])
+    out = acc.result()
+    cell = out["c2_fee_values"]["by_month"]["2025-01"]["maker"]
+    assert cell["values"] == {"0": 1, "-1": 1} and cell["other_distinct_values"] == 4
+    assert out["c2_first_positive_day"]["perp_prints"]["maker"] == "2025-01-20"
+    assert out["c2_first_positive_day"]["all_prints"]["maker"] == "2025-01-20"
+    assert out["c2_first_zero_day"]["perp_prints"]["maker"] == "2025-01-20"
+    assert out["c2_first_positive_day"]["perp_prints"]["taker"] == "2025-01-20"
+    assert out["c2_first_zero_day"]["perp_prints"]["taker"] == "2025-01-20"
+
+
+def test_the_first_zero_day_can_come_after_the_first_positive_day(tmp_path: Path, markets: dict[str, Any]) -> None:
+    write_day(tmp_path, D1, [{"maker_fee": 3, "taker_fee": None}])
+    write_day(tmp_path, D2, [{"maker_fee": 0, "taker_fee": 0}])
+    out = checks.check_fees(tmp_path, [D1, D2], markets)
+    assert out["c2_first_positive_day"]["perp_prints"]["maker"] == "2025-01-20"
+    assert out["c2_first_zero_day"]["perp_prints"] == {"maker": "2025-01-21", "taker": "2025-01-21"}
+    assert "taker" not in out["c2_first_positive_day"]["perp_prints"]
+
+
+def test_a_null_string_fee_does_not_collide_with_a_null_fee(tmp_path: Path, markets: dict[str, Any]) -> None:
+    schema = pa.schema([pa.field("maker_fee", pa.string()) if f.name == "maker_fee" else f for f in SCHEMA])
+    fees = ["(null)", None, "other", "(other)", "(null)"]
+    write_day(tmp_path, D1, [{"maker_fee": f} for f in fees], schema=schema)
+    fee_cell = checks.check_fees(tmp_path, [D1], markets)["c2_fee_values"]["by_month"]["2025-01"]["maker"]
+    assert fee_cell["null"] == 1 and fee_cell["values"] == {"(null)": 2, "other": 1, "(other)": 1}
+    maker = checks.check_accounts(tmp_path, [D1], markets)["by_month"]["2025-01"]["fee_value_concentration"]["maker"]
+    assert {k: v["fills"] for k, v in maker.items()} == {'"(null)"': 2, "(null)": 1, "other": 1, '"(other)"': 1}
+
+
+def test_output_labels_keep_null_other_and_real_values_apart() -> None:
+    reg = checks.ValueCodes(cap=3)
+    col = pa.chunked_array([pa.array(["(null)", None, "(other)", "x", "y"], pa.string())])
+    codes = reg.codes_for(col).tolist()
+    assert [reg.output_label(c) for c in codes] == ['"(null)"', "(null)", '"(other)"', "x", "(other)"]
+    assert codes[4] == checks.OTHER_CODE
+
+
+def test_decimal_fees_are_written_exactly_past_28_digits(tmp_path: Path, markets: dict[str, Any]) -> None:
+    a = Decimal("12345678901234567890123456789012345")
+    b = Decimal("12345678901234567890123456789012346")
+    assert checks.value_key(a) != checks.value_key(b)
+    assert checks.value_key(a) == "12345678901234567890123456789012345"
+    assert checks.value_key(Decimal("0.0200")) == "0.02" and checks.value_key(Decimal("100")) == "100"
+    schema = pa.schema([pa.field("maker_fee", pa.decimal128(38, 0)) if f.name == "maker_fee" else f for f in SCHEMA])
+    write_day(tmp_path, D1, [{"maker_fee": a}, {"maker_fee": b}, {"maker_fee": a}], schema=schema)
+    cell = checks.check_fees(tmp_path, [D1], markets)["c2_fee_values"]["by_month"]["2025-01"]["maker"]
+    assert cell["values"] == {str(a): 2, str(b): 1}

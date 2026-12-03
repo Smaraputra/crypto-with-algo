@@ -5,17 +5,22 @@ Each writes its JSON record to `--out` and prints one line, the path and the sha
 tab, and nothing else. Errors go to stderr with exit code 2. `copy` exits 1 after writing its record when the copy
 differs from the listing. No subcommand reads a price from the archive, and none of the later stage exists here.
 
+The fee and clock column names are allow-listed (`maker_fee`, `taker_fee`, `transaction_time` or `timestamp`): any other
+name, an account or id column among them, is refused with exit code 2 before a file is opened. A message never holds a
+data value: an Arrow, value or overflow error is reported by its class name only.
+
 Run: python -m horizon.zf1.run fees --archive-root ARCHIVE --markets markets.json --days 2025-01-17:2025-01-31 --out OUT
 """
 
 from __future__ import annotations
 
 import argparse
-import datetime as dt
 import sys
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
+
+import pyarrow as pa
 
 from horizon.zf1 import checks, data, spread
 from horizon.zf1.data import DataError
@@ -85,8 +90,8 @@ def run(argv: Sequence[str] | None = None) -> int:
         _emit(args.out, _envelope("C1", arguments, result))
         return 0
     if args.command in ("fees", "clock", "accounts"):
-        markets, markets_sha = data.read_markets(args.markets)
         cols = _columns(args)
+        markets, markets_sha = data.read_markets(args.markets)
         arguments.update(
             {"markets_sha256": markets_sha, "maker_fee_column": cols.maker_fee, "taker_fee_column": cols.taker_fee}
         )
@@ -108,7 +113,7 @@ def run(argv: Sequence[str] | None = None) -> int:
         _emit(args.out, _envelope("C9", arguments, result))
         return 0 if result["ok"] else 1
     if args.command == "spread":
-        span_first = dt.date.fromisoformat(args.span_first)
+        span_first = data.parse_day(args.span_first)
         path, digest = spread.run_spread(
             args.fold_root,
             args.manifest,
@@ -126,8 +131,12 @@ def run(argv: Sequence[str] | None = None) -> int:
 def main(argv: Sequence[str] | None = None) -> int:
     try:
         return run(argv)
-    except (DataError, ValueError) as exc:
+    except DataError as exc:
         sys.stderr.write(f"horizon-zf1: {exc}\n")
+        return 2
+    except (ValueError, OverflowError, pa.ArrowException) as exc:
+        # never `str(exc)`: an Arrow or value error can carry a value of the data
+        sys.stderr.write(f"horizon-zf1: {type(exc).__name__}\n")
         return 2
 
 
