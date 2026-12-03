@@ -27,6 +27,9 @@
  * - Canary stream (`bybit-canary-HH.jsonl.gz`): `{"t": <receipt ms>, "conn": <shard>}` for every frame of the
  *   canary topic (see CANARY below). Those frames are not in the data stream.
  * - Instrument stream (`bybit-instruments-HH.jsonl.gz`): one `PageRecord` per REST page fetched
+ * - Parts ledger (`parts.jsonl`): one line per published part file of the data and canary streams (stream, hour,
+ *   file name, rows, sha256 of the decompressed content), so `stream-check.ts` can tell a lost part of an hour
+ *   from a whole hour (see PARTS LEDGER in `stream-sink.ts`).
  * - Gaps (`gaps.jsonl`): each line is a span `[from, to]` in ms where data for `symbols`
  *   (or every symbol when `symbols` is null) may be missing.
  * - Universe (`universe.jsonl`): one `start` line per process, `universe` snapshots
@@ -78,17 +81,25 @@
  * rows as the frames of their connection.
  *
  * KNOWN LIMITS:
- * - A canary that Bybit refuses or leaves unanswered for 10 s is dropped with a log line (`canary-rejected`,
- *   `canary-unanswered`), and that shard is then judged by any frame again, which a pong feeds. The
- *   heartbeat counts the shards with a canary in `canaryShards`.
+ * - A canary that Bybit refuses or leaves unanswered for 10 s is logged (`canary-rejected`,
+ *   `canary-unanswered`) and asked for again, under a new request id, after CANARY_RETRY_MS. Until one is
+ *   acknowledged, coverage of that shard stays at the moment the canary was first asked for: pongs never
+ *   move it. The heartbeat counts only the shards with an acknowledged canary in `canaryShards`. When a
+ *   later request is acknowledged after more than CANARY_STALE_AFTER_MS, the stretch since the first request
+ *   is recorded as a `stale` gap. Only the newest request's answer is taken.
  * - A single topic that stops while the canary keeps flowing (a server that drops one subscription) is not
  *   noticed.
+ * - An unsubscribe (a symbol that left the list) is acknowledged like a subscribe: unanswered or refused for
+ *   10 s it is sent once more, then the connection is replaced, so Bybit cannot go on pushing a topic the
+ *   recorder no longer lists. Frames of a symbol that is no longer on the shard are not stored.
  *
  * One writer per folder and a stuck disk:
  * The folder is claimed (`writer.json`, see `HourlyGzipSink.claimFolder`) before anything in it is
  * touched, and a second recorder on it exits with an error instead of renaming the first one's open
- * files. Ten heartbeats in a row that cannot be written stop the recorder with exit code 1, so a
- * container that can write nothing does not stay "Up".
+ * files. If the claim is taken over by another writer anyway, the next heartbeat, ledger line or new hour
+ * file notices (the claim carries a random token), all writing stops and the recorder exits with code 1.
+ * Ten heartbeats in a row that cannot be written stop the recorder with exit code 1 too, so a container that
+ * can write nothing does not stay "Up".
  *
  * Usage:
  * npx tsx scripts/research/bybit-liquidation-recorder.ts --out <dir> [--refresh-hours 1] [--min-free-gb 60]
@@ -103,10 +114,10 @@ import type { TapeSocketFactory } from '@/lib/tape-recorder/types';
 import { acceptUniverse, fetchUniverse, planShards, type FetchFn } from './bybit-universe';
 import {
   HourlyGzipSink,
+  SINK_GAP_REASONS,
   type SinkConfig,
   type SinkDeps,
   type SinkGap,
-  type SinkGapReason,
   type SinkLogFn,
 } from './stream-sink';
 
@@ -146,19 +157,30 @@ export const CANARY_STREAM = 'bybit-canary';
  * this code), and BTCUSDT trades all the time, so a minute without a push is not a quiet market.
  */
 export const CANARY_STALE_AFTER_MS = 60_000;
+/**
+ * The silence the recorder can let through: it judges the canary only on a tick, so a silence of up to
+ * CANARY_STALE_AFTER_MS plus one tick may be unanswered by a gap. A reader of the files must not call that
+ * silent (stream-check.ts default).
+ */
+export const CANARY_JUDGED_LIMIT_MS = CANARY_STALE_AFTER_MS + TICK_MS;
+/** A canary request that Bybit refused or left unanswered is sent again (with a new request id) after this long. */
+export const CANARY_RETRY_MS = 30_000;
 
-export type RecorderGapReason =
-  | 'process-start'
-  | 'disconnect'
-  | 'connect-failed'
-  | 'stale'
-  | 'subscribe-timeout'
-  | 'subscribe-failed'
+/** Every reason a line of gaps.jsonl can carry (`stream-check.ts` accepts no other as the explanation of a silence). */
+export const RECORDER_GAP_REASONS = [
+  'process-start',
+  'disconnect',
+  'connect-failed',
+  'stale',
+  'subscribe-timeout',
+  'subscribe-failed',
   /** Symbols that left the list: whatever they pushed after the connection's last frame is not held. */
-  | 'symbol-removed'
+  'symbol-removed',
   /** The host clock stepped: stamps and silence timers around the step cannot be trusted. */
-  | 'clock-step'
-  | SinkGapReason;
+  'clock-step',
+  ...SINK_GAP_REASONS,
+] as const;
+export type RecorderGapReason = (typeof RECORDER_GAP_REASONS)[number];
 
 /** One line of gaps.jsonl. A span of ms in which data of `symbols` (null: every symbol) may be missing. */
 export interface RecorderGap {
@@ -197,6 +219,10 @@ export interface BybitHeartbeat {
   lagMsP99: number | null;
   lagMsMax: number | null;
   rowsRefused: number;
+  /** Lines of gaps.jsonl, universe.jsonl and parts.jsonl refused (below half the disk floor, or a full write queue), each line counted once. */
+  linesRefused: number;
+  /** Gap lines that are not on disk yet and are tried again every minute. */
+  linesWaiting: number;
   diskFloor: boolean;
   freeGb: number | null;
   stopped: boolean;
@@ -232,6 +258,28 @@ interface PendingSubscribe {
   sentAt: number;
 }
 
+interface PendingUnsubscribe {
+  reqId: string;
+  symbols: string[];
+  sentAt: number;
+  /** 0 for the first request, 1 for the one repeat. */
+  tries: number;
+}
+
+interface CanaryState {
+  /** The newest request. Answers to older ids are ignored. */
+  reqId: string;
+  sentAt: number;
+  /** When this connection first asked for the canary. */
+  firstSentAt: number;
+  ackedAt: number | null;
+  lastAt: number | null;
+  /** True while the newest request waits for its answer. */
+  open: boolean;
+  /** When the newest request was refused or given up on, for the next try. */
+  settledAt: number | null;
+}
+
 interface ShardState {
   index: number;
   symbols: string[];
@@ -246,8 +294,12 @@ interface ShardState {
   suspects: Set<string>;
   /** Requests given up on (their symbol is recorded as failed), kept in case Bybit answers late. Cleared on a loss. */
   givenUp: Map<string, PendingSubscribe>;
-  /** The canary subscription of this connection, or null when none is asked for (or Bybit refused it). */
-  canary: { reqId: string; sentAt: number; ackedAt: number | null; lastAt: number | null } | null;
+  /** The canary subscription of this connection, or null when none is asked for. Refused or unanswered, it is asked for again. */
+  canary: CanaryState | null;
+  /** True once Bybit has answered any request of this connection (a pong is not an answer). */
+  answered: boolean;
+  /** Unsubscribe requests waiting for their answer. */
+  unsubs: Map<string, PendingUnsubscribe>;
 }
 
 type Timer = ReturnType<typeof setTimeout>;
@@ -338,6 +390,8 @@ export class BybitLiquidationRecorder {
   private canarySeq = 0;
   private framesLastMinute = 0;
   private liquidationsLastMinute = 0;
+  private strayFrames = 0;
+  private lineLostLogged = 0;
   private lagsLastMinute: number[] = [];
 
   private tickTimer: Interval | null = null;
@@ -366,9 +420,12 @@ export class BybitLiquidationRecorder {
       log: deps.log,
       onGap: (gap) => this.handleSinkGap(gap),
       onLineError: (fileName, row) => this.handleLineError(fileName, row),
-      config: { ...(deps.minFreeBytes !== undefined ? { minFreeBytes: deps.minFreeBytes } : {}), ...deps.sinkConfig },
+      // The parts ledger lets the checker tell a lost part file of an hour from a whole hour.
+      config: { partsLedger: true, ...(deps.minFreeBytes !== undefined ? { minFreeBytes: deps.minFreeBytes } : {}), ...deps.sinkConfig },
       ...(deps.statfs !== undefined ? { statfs: deps.statfs } : {}),
       ...(deps.identity !== undefined ? { identity: deps.identity } : {}),
+      // Another writer took the folder: this one has stopped writing and asks to be stopped.
+      onFatal: (reason) => this.raiseFatal(reason),
     });
   }
 
@@ -660,6 +717,8 @@ export class BybitLiquidationRecorder {
           suspects: new Set(),
           givenUp: new Map(),
           canary: null,
+          answered: false,
+          unsubs: new Map(),
         };
         this.shards.push(shard);
         if (newSyms.length > 0) {
@@ -697,6 +756,7 @@ export class BybitLiquidationRecorder {
           shard.subscribed.clear();
           shard.pending.clear();
           shard.givenUp.clear();
+          shard.unsubs.clear();
           shard.failed.clear();
           shard.everLive = false;
         }
@@ -718,7 +778,7 @@ export class BybitLiquidationRecorder {
 
       if (shard.conn && shard.conn.connected) {
         if (removedOnShard.length > 0) {
-          this.sendUnsubscribeBatches(shard, removedOnShard);
+          this.sendUnsubscribeBatches(shard, removedOnShard, now);
         }
         if (addedOnShard.length > 0) {
           this.sendSubscribeBatches(shard, addedOnShard, now);
@@ -740,7 +800,10 @@ export class BybitLiquidationRecorder {
    * complete again no longer names them), else from the last frame of the connection that carried them.
    */
   private writeRemovalGap(shard: ShardState, removed: string[], now: number): void {
-    const from = shard.openGap?.from ?? (shard.conn?.connected ? shard.conn.lastFrame : null);
+    // Pongs are frames too: what the connection may have lost starts at the last canary frame when that is earlier.
+    const canaryAt = this.canaryAt(shard);
+    const lastFrame = shard.conn?.connected ? shard.conn.lastFrame : null;
+    const from = shard.openGap?.from ?? (lastFrame === null ? null : canaryAt === null ? lastFrame : Math.min(lastFrame, canaryAt));
     if (removed.length === 0 || from === null) return;
     this.writeGap({ t: now, reason: 'symbol-removed', conn: shard.index, symbols: removed, from, to: now });
   }
@@ -773,7 +836,9 @@ export class BybitLiquidationRecorder {
     shard.subscribed.clear();
     shard.pending.clear();
     shard.givenUp.clear();
+    shard.unsubs.clear();
     shard.canary = null;
+    shard.answered = false;
     if (shard.symbols.length === 0) return;
     const now = this.now();
     this.sendSubscribeBatches(shard, shard.symbols, now);
@@ -783,14 +848,33 @@ export class BybitLiquidationRecorder {
   private sendCanarySubscribe(shard: ShardState, now: number): void {
     if (!shard.conn) return;
     const reqId = `k${shard.index}-${++this.canarySeq}`;
-    shard.canary = { reqId, sentAt: now, ackedAt: null, lastAt: null };
+    // A new id retires the old one: only the newest request's answer is taken.
+    shard.canary = {
+      reqId,
+      sentAt: now,
+      firstSentAt: shard.canary?.firstSentAt ?? now,
+      ackedAt: null,
+      lastAt: null,
+      open: true,
+      settledAt: null,
+    };
     shard.conn.send(JSON.stringify({ op: 'subscribe', req_id: reqId, args: [CANARY_TOPIC] }));
   }
 
-  /** The time of the last canary frame, or null while the shard has no acknowledged canary. */
+  /** True while the canary of this connection is acknowledged. */
+  private canaryAcked(shard: ShardState): boolean {
+    return shard.canary !== null && shard.canary.ackedAt !== null;
+  }
+
+  /**
+   * How far the canary lets coverage of this shard go, or null when no canary is asked for. An acknowledged
+   * canary vouches up to its last frame. One that is not acknowledged (refused, unanswered, or answered late)
+   * vouches for nothing past the moment it was first asked for, so pongs alone never move coverage.
+   */
   private canaryAt(shard: ShardState): number | null {
     const canary = shard.canary;
-    return canary !== null && canary.ackedAt !== null ? (canary.lastAt ?? canary.ackedAt) : null;
+    if (canary === null) return null;
+    return canary.ackedAt !== null ? (canary.lastAt ?? canary.ackedAt) : canary.firstSentAt;
   }
 
   private handleFrame(shard: ShardState, data: string, recv: number): void {
@@ -806,6 +890,16 @@ export class BybitLiquidationRecorder {
       shard.canary.lastAt = recv;
       this.sink.write(CANARY_STREAM, recv, { t: recv, conn: shard.index });
       return;
+    }
+
+    if (isPlainObject(parsed) && typeof parsed.topic === 'string' && parsed.topic.startsWith(TOPIC_PREFIX)) {
+      // A symbol that left this shard (its unsubscribe is on the way, or was refused) is not recorded as covered.
+      if (!shard.symbols.includes(parsed.topic.slice(TOPIC_PREFIX.length))) {
+        if (++this.strayFrames === 1 || this.strayFrames % 1_000 === 0) {
+          this.deps.log('frame-of-removed-symbol', { conn: shard.index, topic: parsed.topic, strayFrames: this.strayFrames });
+        }
+        return;
+      }
     }
 
     this.framesLastMinute++;
@@ -824,6 +918,8 @@ export class BybitLiquidationRecorder {
 
       if (parsed.op === 'subscribe' && typeof parsed.req_id === 'string') {
         this.handleSubscribeAck(shard, parsed, recv);
+      } else if (parsed.op === 'unsubscribe' && typeof parsed.req_id === 'string') {
+        this.handleUnsubscribeAck(shard, parsed);
       }
     } catch (err) {
       this.deps.log('frame-handle-error', { conn: shard.index, error: errorMessage(err) });
@@ -833,17 +929,20 @@ export class BybitLiquidationRecorder {
   private handleSubscribeAck(shard: ShardState, parsed: Record<string, unknown>, recv: number): void {
     const reqId = parsed.req_id as string;
     if (shard.canary?.reqId === reqId) {
+      shard.answered = true;
       this.handleCanaryAck(shard, parsed, recv);
       return;
     }
     let pending = shard.pending.get(reqId);
     if (!pending) {
       // A request given up on that Bybit answers after all: the topic is live, so take it like any answer.
+      // Asking again retires the old id, so this is always the newest request for its symbol.
       const late = shard.givenUp.get(reqId);
       if (!late || parsed.success !== true) return;
       shard.givenUp.delete(reqId);
       pending = late;
     }
+    shard.answered = true;
     shard.pending.delete(reqId);
 
     const retMsg = typeof parsed.ret_msg === 'string' ? parsed.ret_msg : '';
@@ -899,13 +998,56 @@ export class BybitLiquidationRecorder {
   private handleCanaryAck(shard: ShardState, parsed: Record<string, unknown>, recv: number): void {
     const canary = shard.canary;
     if (canary === null || canary.ackedAt !== null) return;
-    if (parsed.success === true) {
+    const retMsg = typeof parsed.ret_msg === 'string' ? parsed.ret_msg : '';
+    canary.open = false;
+    if (parsed.success === true || /already subscribed/i.test(retMsg)) {
+      // Coverage was held at the first request while the canary was out: an unverified stretch longer than
+      // the canary's own silence limit is recorded as lost instead of being vouched for now.
+      if (recv - canary.firstSentAt > CANARY_STALE_AFTER_MS && shard.symbols.length > 0) {
+        this.writeGap({ t: recv, reason: 'stale', conn: shard.index, symbols: [...shard.symbols], from: canary.firstSentAt, to: recv });
+      }
       canary.ackedAt = recv;
       return;
     }
-    // Without a canary this shard falls back to judging silence by any frame, which a pong feeds.
-    this.deps.log('canary-rejected', { conn: shard.index, ret_msg: typeof parsed.ret_msg === 'string' ? parsed.ret_msg : '' });
-    shard.canary = null;
+    // Refused: coverage stays where it is (a pong does not move it) and the request is made again later.
+    this.deps.log('canary-rejected', { conn: shard.index, ret_msg: retMsg });
+    canary.settledAt = recv;
+  }
+
+  private handleUnsubscribeAck(shard: ShardState, parsed: Record<string, unknown>): void {
+    const reqId = parsed.req_id as string;
+    const req = shard.unsubs.get(reqId);
+    if (!req) return;
+    shard.answered = true;
+    shard.unsubs.delete(reqId);
+    if (parsed.success === true) return;
+    this.deps.log('unsubscribe-rejected', {
+      conn: shard.index,
+      reqId,
+      ret_msg: typeof parsed.ret_msg === 'string' ? parsed.ret_msg : '',
+      symbols: req.symbols,
+    });
+    if (this.retryUnsubscribe(shard, req, this.now())) this.replaceConnectionAfterUnsubscribe(shard);
+  }
+
+  /** Bybit keeps a topic this recorder dropped: a new connection subscribes the current list only. */
+  private replaceConnectionAfterUnsubscribe(shard: ShardState): void {
+    if (!shard.conn) return;
+    shard.pendingLostReason = 'subscribe-timeout';
+    shard.conn.forceReconnect('stale');
+    shard.pendingLostReason = null;
+  }
+
+  /** An unsubscribe that was refused or not answered: asked once more, then the connection is replaced. */
+  private retryUnsubscribe(shard: ShardState, req: PendingUnsubscribe, now: number): boolean {
+    const left = req.symbols.filter((s) => !shard.symbols.includes(s));
+    if (left.length === 0) return false;
+    if (req.tries === 0) {
+      this.sendUnsubscribe(shard, left, 1, now);
+      return false;
+    }
+    this.deps.log('unsubscribe-failed', { conn: shard.index, symbols: left });
+    return true;
   }
 
   /** Records a symbol as not subscribed from its last record (or `since`) to `at`. */
@@ -928,7 +1070,9 @@ export class BybitLiquidationRecorder {
     shard.subscribed.clear();
     shard.pending.clear();
     shard.givenUp.clear();
+    shard.unsubs.clear();
     shard.canary = null;
+    shard.answered = false;
   }
 
   // --- Subscribe / Unsubscribe Helpers -------------------------------------
@@ -943,6 +1087,11 @@ export class BybitLiquidationRecorder {
   private sendSubscribe(shard: ShardState, symbols: readonly string[], now: number): void {
     if (!shard.conn || symbols.length === 0) return;
     const reqId = `s${shard.index}-${++this.reqSeq}`;
+    // The new id retires any earlier request given up on for these symbols: only the newest one is answered,
+    // so a late success of an old id cannot undo what a newer request is waiting for.
+    for (const [oldId, old] of shard.givenUp) {
+      if (old.symbols.some((sym) => symbols.includes(sym))) shard.givenUp.delete(oldId);
+    }
     shard.pending.set(reqId, { reqId, symbols: [...symbols], sentAt: now });
     shard.conn.send(
       JSON.stringify({
@@ -953,18 +1102,21 @@ export class BybitLiquidationRecorder {
     );
   }
 
-  private sendUnsubscribeBatches(shard: ShardState, symbols: readonly string[]): void {
-    if (!shard.conn) return;
-    for (const batch of chunkArray(symbols, SUBSCRIBE_BATCH)) {
-      const reqId = `u${shard.index}-${++this.reqSeq}`;
-      shard.conn.send(
-        JSON.stringify({
-          op: 'unsubscribe',
-          req_id: reqId,
-          args: batch.map((s) => `${TOPIC_PREFIX}${s}`),
-        })
-      );
-    }
+  private sendUnsubscribeBatches(shard: ShardState, symbols: readonly string[], now: number): void {
+    for (const batch of chunkArray(symbols, SUBSCRIBE_BATCH)) this.sendUnsubscribe(shard, batch, 0, now);
+  }
+
+  private sendUnsubscribe(shard: ShardState, symbols: readonly string[], tries: number, now: number): void {
+    if (!shard.conn || symbols.length === 0) return;
+    const reqId = `u${shard.index}-${++this.reqSeq}`;
+    shard.unsubs.set(reqId, { reqId, symbols: [...symbols], sentAt: now, tries });
+    shard.conn.send(
+      JSON.stringify({
+        op: 'unsubscribe',
+        req_id: reqId,
+        args: symbols.map((s) => `${TOPIC_PREFIX}${s}`),
+      })
+    );
   }
 
   private hasPendingSymbol(shard: ShardState, symbol: string): boolean {
@@ -1027,11 +1179,17 @@ export class BybitLiquidationRecorder {
     for (const shard of this.shards) {
       if (shard.symbols.length === 0 || !shard.conn || !shard.conn.connected) continue;
       const canary = shard.canary;
-      if (canary !== null && canary.ackedAt === null && now - canary.sentAt >= ACK_TIMEOUT_MS) {
-        this.deps.log('canary-unanswered', { conn: shard.index });
-        shard.canary = null;
+      if (canary !== null && canary.ackedAt === null) {
+        if (canary.open && now - canary.sentAt >= ACK_TIMEOUT_MS) {
+          // Coverage stays held at the first request: a pong never stands in for a canary.
+          this.deps.log('canary-unanswered', { conn: shard.index });
+          canary.open = false;
+          canary.settledAt = now;
+        } else if (!canary.open && canary.settledAt !== null && now - canary.settledAt >= CANARY_RETRY_MS) {
+          this.sendCanarySubscribe(shard, now);
+        }
       }
-      const canaryAt = this.canaryAt(shard);
+      const canaryAt = this.canaryAcked(shard) ? this.canaryAt(shard) : null;
       if (canaryAt !== null && now - canaryAt > CANARY_STALE_AFTER_MS) {
         // The socket answers pings but the feed is silent: the span is open from the last canary frame.
         this.deps.log('canary-silent', { conn: shard.index, lastCanaryAt: canaryAt });
@@ -1040,13 +1198,24 @@ export class BybitLiquidationRecorder {
         shard.pendingLostReason = null;
         continue;
       }
+      let unsubscribeFailed = false;
+      for (const req of [...shard.unsubs.values()]) {
+        if (now - req.sentAt < ACK_TIMEOUT_MS) continue;
+        shard.unsubs.delete(req.reqId);
+        this.deps.log('unsubscribe-unanswered', { conn: shard.index, reqId: req.reqId, symbols: req.symbols });
+        if (this.retryUnsubscribe(shard, req, now)) unsubscribeFailed = true;
+      }
+      if (unsubscribeFailed) {
+        this.replaceConnectionAfterUnsubscribe(shard);
+        continue;
+      }
       let reconnect: PendingSubscribe | null = null;
       let gaveUp = false;
       for (const req of [...shard.pending.values()]) {
         if (now - req.sentAt < ACK_TIMEOUT_MS) continue;
         const [first] = req.symbols;
         // Asked alone for the second time while the connection answers for others: the symbol is the fault.
-        if (req.symbols.length === 1 && shard.suspects.has(first) && shard.subscribed.size > 0) {
+        if (req.symbols.length === 1 && shard.suspects.has(first) && (shard.subscribed.size > 0 || shard.answered)) {
           shard.pending.delete(req.reqId);
           shard.givenUp.set(req.reqId, req);
           this.deps.log('subscribe-unanswered', { conn: shard.index, symbol: first });
@@ -1156,7 +1325,7 @@ export class BybitLiquidationRecorder {
     for (const shard of nonEmpty) {
       if (shard.conn?.connected) shardsConnected++;
       if (this.isShardComplete(shard)) shardsLive++;
-      if (this.canaryAt(shard) !== null) canaryShards++;
+      if (this.canaryAcked(shard)) canaryShards++;
       subscribed += shard.subscribed.size;
       for (const sym of shard.failed.keys()) {
         failedSet.add(sym);
@@ -1192,6 +1361,8 @@ export class BybitLiquidationRecorder {
       lagMsP99,
       lagMsMax,
       rowsRefused: this.sink.refused,
+      linesRefused: this.sink.linesRefused,
+      linesWaiting: this.lostGaps.length + this.retryingGaps.length,
       diskFloor: this.sink.diskFloorActive,
       freeGb: this.sink.freeGb,
       stopped,
@@ -1219,17 +1390,24 @@ export class BybitLiquidationRecorder {
       this.heartbeatFailures = 0;
       return;
     }
-    if (++this.heartbeatFailures < HEARTBEAT_STUCK_AFTER || this.fatalRaised || this.stopping) return;
-    this.fatalRaised = true;
+    if (++this.heartbeatFailures < HEARTBEAT_STUCK_AFTER || this.stopping) return;
     this.deps.log('heartbeat-stuck', { failures: this.heartbeatFailures });
-    this.deps.onFatal?.('heartbeat-stuck');
+    this.raiseFatal('heartbeat-stuck');
+  }
+
+  private raiseFatal(reason: string): void {
+    if (this.fatalRaised) return;
+    this.fatalRaised = true;
+    this.deps.onFatal?.(reason);
   }
 
   private emitHeartbeat(): void {
-    // Queued before the heartbeat, so one that fails again limits it.
-    this.retryLostGaps();
     const beat = this.buildHeartbeat(false, this.computeCoveredUntil());
+    // The heartbeat goes first: a backlog of retried lines that fills the queue must not drop it (a recorder that
+    // cannot write its heartbeat asks to be stopped). Lines that are tried again still limit what it vouches for,
+    // because its coverage is limited again when its turn in the queue comes (see queueHeartbeat).
     this.queueHeartbeat(beat);
+    this.retryLostGaps();
     const { symbols, ...rest } = beat;
     this.deps.log('heartbeat', { ...rest, symbolCount: symbols.length });
     this.framesLastMinute = 0;
@@ -1258,24 +1436,31 @@ export class BybitLiquidationRecorder {
 
   private handleLineError(fileName: string, row: object): void {
     // A gap line means the same wherever it lands. universe.jsonl is read in order, so a late line
-    // there could claim a subscription that was already over.
+    // there could claim a subscription that was already over. A parts.jsonl line that is lost leaves a part
+    // that nobody can check: it is held like a universe line, and the coverage is not vouched for past it.
     if (fileName === 'gaps.jsonl') {
       this.lostGaps.push(row);
     } else {
       const at = this.lineStart(row);
       this.universeLostFrom = this.universeLostFrom === null ? at : Math.min(this.universeLostFrom, at);
     }
-    this.deps.log('line-lost', { file: fileName, unrecordedFrom: this.unrecordedFrom });
+    // A line that cannot be written is tried again every minute: the log shows the first twenty and then every thousandth.
+    if (++this.lineLostLogged <= 20 || this.lineLostLogged % 1_000 === 0) {
+      this.deps.log('line-lost', { file: fileName, lost: this.lineLostLogged, unrecordedFrom: this.unrecordedFrom });
+    }
   }
 
   private retryLostGaps(): void {
     const rows = this.lostGaps.splice(0);
     if (rows.length === 0) return;
-    this.retryingGaps.push(...rows);
+    // Loops and a set, not a spread and `includes`: a gap file that stays unwritable for weeks piles up
+    // hundreds of thousands of rows, more than a spread can take and too many for a linear search per row.
+    for (const row of rows) this.retryingGaps.push(row);
     for (const row of rows) this.sink.appendLine('gaps.jsonl', row);
+    const sent = new Set<object>(rows);
     // Registered before any later file task, so a heartbeat queued next already sees the outcome.
     void this.sink.drain().then(() => {
-      this.retryingGaps = this.retryingGaps.filter((row) => !rows.includes(row));
+      this.retryingGaps = this.retryingGaps.filter((row) => !sent.has(row));
     });
   }
 

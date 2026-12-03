@@ -1,4 +1,5 @@
 // @vitest-environment node
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -46,6 +47,8 @@ function sink(config: Partial<SinkConfig> = {}, d = dir, extra: Partial<SinkDeps
     onGap: (g) => gaps.push(g),
     // The real disk is not what these tests are about.
     config: { minFreeBytes: 0, liveFileWindowMs: 0, ...config },
+    // The second look at a claim of another host does not wait for a real minute.
+    sleep: async () => undefined,
     ...extra,
   });
 }
@@ -604,6 +607,7 @@ describe('HourlyGzipSink disk floor', () => {
     await s.checkDisk();
     expect(s.freeGb).toBe(50);
     expect(s.write('lighter-1s', H12, { n: 1 })).toBe(true);
+    await s.checkDisk(); // the probe of the new hour file
 
     free.bytes = 9 * GB;
     now += 61_000;
@@ -680,6 +684,7 @@ describe('HourlyGzipSink disk floor', () => {
     const s = floorSink(free, { maxBufferBytes: 1 });
     await s.checkDisk();
     s.write('lighter-1s', H12, { n: 1 });
+    await s.checkDisk(); // the probe of the new hour file
     expect(s.unsettledSince()).toBeNull();
     now = H12 + 7_000;
     expect(s.write('lighter-1s', now, { n: 2 })).toBe(false);
@@ -972,7 +977,7 @@ describe('HourlyGzipSink one writer per folder', { timeout: 30_000 }, () => {
 
   it('takes the folder when it has no claim, writing one with host, pid and time', async () => {
     await sink({}, dir, { identity: A }).claimFolder();
-    expect(claimOf()).toEqual({ host: 'container-a', pid: 7, t: now });
+    expect(claimOf()).toEqual({ host: 'container-a', pid: 7, t: now, token: expect.stringMatching(/^[0-9a-f-]{36}$/) });
     expect(fs.readdirSync(dir)).toEqual(['writer.json']);
   });
 
@@ -1048,6 +1053,488 @@ describe('HourlyGzipSink one writer per folder', { timeout: 30_000 }, () => {
   });
 });
 
+describe('HourlyGzipSink fenced claim', { timeout: 30_000 }, () => {
+  const A = { host: 'container-a', pid: 7 };
+  const B = { host: 'container-b', pid: 9 };
+  const staleMs = DEFAULT_SINK_CONFIG.claimStaleAfterMs;
+  const claimPath = () => path.join(dir, 'writer.json');
+  const claimOf = () => JSON.parse(fs.readFileSync(claimPath(), 'utf8')) as Record<string, unknown>;
+  const writeClaim = (claim: object) => fs.writeFileSync(claimPath(), JSON.stringify(claim));
+  const lines = (name: string) => fs.readFileSync(path.join(dir, name), 'utf8').split('\n').filter(Boolean);
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it('two stale takeovers that interleave leave one writer: the other stops before it appends', async () => {
+    writeClaim({ host: 'old', pid: 1, t: now - staleMs - 1, token: 'old-token' });
+    const fatalA: string[] = [];
+    const a = sink({}, dir, { identity: A, onFatal: (r) => fatalA.push(r) });
+    const fatalB: string[] = [];
+    const b = sink({}, dir, { identity: B, onFatal: (r) => fatalB.push(r) });
+
+    // B has judged the stale claim and is about to rename: A takes the whole of its turn first.
+    const realRename = fs.promises.rename.bind(fs.promises);
+    let interleaved = false;
+    vi.spyOn(fs.promises, 'rename').mockImplementation(async (from, to) => {
+      if (!interleaved) {
+        interleaved = true;
+        await a.claimFolder();
+      }
+      return realRename(from, to);
+    });
+    await b.claimFolder();
+    // Both calls returned: the read-back alone cannot tell them apart.
+    expect(claimOf()).toMatchObject({ host: 'container-b' });
+
+    a.appendLine('universe.jsonl', { from: 'a' });
+    b.appendLine('universe.jsonl', { from: 'b' });
+    await Promise.all([a.drain(), b.drain()]);
+    expect(fatalA).toEqual(['writer-lost']);
+    expect(fatalB).toEqual([]);
+    expect(a.writerLost).toBe(true);
+    expect(logs.filter((l) => l === 'writer-lost')).toHaveLength(1);
+    expect(lines('universe.jsonl')).toEqual([JSON.stringify({ from: 'b' })]);
+    expect(fs.readdirSync(dir).sort()).toEqual(['universe.jsonl', 'writer.json']);
+  });
+
+  it('refuses a holder that is alive on this host even when its claim and heartbeat are old', async () => {
+    await sink({}, dir, { identity: A }).claimFolder();
+    now += 10 * staleMs;
+    const claimBefore = fs.readFileSync(claimPath(), 'utf8');
+    await expect(sink({}, dir, { identity: { host: A.host, pid: 8, isAlive: () => true } }).claimFolder()).rejects.toThrow(
+      'another recorder (container-a, pid 7) is writing'
+    );
+    expect(fs.readFileSync(claimPath(), 'utf8')).toBe(claimBefore);
+    // Once its pid is gone the claim is taken at once.
+    await sink({}, dir, { identity: { host: A.host, pid: 8, isAlive: () => false } }).claimFolder();
+    expect(claimOf()).toMatchObject({ pid: 8 });
+  });
+
+  it('takes the claim of another host only after the claim and heartbeat stayed the same for a heartbeat interval', async () => {
+    await sink({}, dir, { identity: A }).claimFolder();
+    now += staleMs + 1;
+    const waits: number[] = [];
+    const beatPath = path.join(dir, 'heartbeat.json');
+    // The old holder writes a heartbeat while the second look waits: it is alive.
+    await expect(
+      sink({}, dir, {
+        identity: B,
+        sleep: async (ms) => {
+          waits.push(ms);
+          fs.writeFileSync(beatPath, JSON.stringify({ t: now - staleMs - 5 }));
+        },
+      }).claimFolder()
+    ).rejects.toThrow('is still writing');
+    expect(waits).toEqual([DEFAULT_SINK_CONFIG.claimObserveMs]);
+    expect(claimOf()).toMatchObject({ host: 'container-a' });
+
+    const quiet: number[] = [];
+    await sink({}, dir, { identity: B, sleep: async (ms) => void quiet.push(ms) }).claimFolder();
+    expect(quiet).toEqual([DEFAULT_SINK_CONFIG.claimObserveMs]);
+    expect(claimOf()).toMatchObject({ host: 'container-b' });
+  });
+
+  it('gives two claimants with the same pid and different hosts staging files of their own', async () => {
+    const opened: string[] = [];
+    const realOpen = fs.promises.open.bind(fs.promises);
+    vi.spyOn(fs.promises, 'open').mockImplementation(((file: fs.PathLike, ...rest: unknown[]) => {
+      opened.push(String(file));
+      return (realOpen as (...args: unknown[]) => unknown)(file, ...rest);
+    }) as typeof fs.promises.open);
+    const results = await Promise.allSettled([
+      sink({}, dir, { identity: { host: 'one', pid: 1 } }).claimFolder(),
+      sink({}, dir, { identity: { host: 'two', pid: 1 } }).claimFolder(),
+    ]);
+    expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+    const staging = opened.filter((f) => path.basename(f).startsWith('writer.json.'));
+    expect(staging.length).toBeGreaterThanOrEqual(2);
+    expect(new Set(staging).size).toBe(staging.length);
+    expect(staging.some((f) => f.includes('.one.1.'))).toBe(true);
+    expect(staging.some((f) => f.includes('.two.1.'))).toBe(true);
+    expect(fs.readdirSync(dir)).toEqual(['writer.json']);
+  });
+
+  it('never opens a staging file that exists already: the collision is refused and a new token is drawn', async () => {
+    const stagingFor = (token: string) => path.join(dir, `writer.json.${A.host}.${A.pid}.${token}.tmp`);
+    fs.writeFileSync(stagingFor('taken'), 'foreign');
+    const tokens = ['taken', 'fresh'];
+    const drawn: string[] = [];
+    const opened: string[] = [];
+    const realOpen = fs.promises.open.bind(fs.promises);
+    vi.spyOn(fs.promises, 'open').mockImplementation(((target: fs.PathLike, ...rest: unknown[]) => {
+      opened.push(String(target));
+      return (realOpen as (...args: unknown[]) => unknown)(target, ...rest);
+    }) as typeof fs.promises.open);
+    await sink({}, dir, {
+      identity: A,
+      newToken: () => {
+        const token = tokens.shift() ?? 'unexpected';
+        drawn.push(token);
+        return token;
+      },
+    }).claimFolder();
+    // The wx open of the first name really ran, collided, and left the foreign file alone.
+    expect(opened).toContain(stagingFor('taken'));
+    expect(fs.readFileSync(stagingFor('taken'), 'utf8')).toBe('foreign');
+    expect(drawn).toEqual(['taken', 'fresh']);
+    expect(claimOf()).toMatchObject({ host: A.host, pid: A.pid, token: 'fresh' });
+    expect(fs.existsSync(stagingFor('fresh'))).toBe(false);
+  });
+
+  it('refuses to start when every staging name it can draw exists already, and overwrites none of them', async () => {
+    const stagingFor = (token: string) => path.join(dir, `writer.json.${A.host}.${A.pid}.${token}.tmp`);
+    fs.writeFileSync(stagingFor('same'), 'foreign');
+    await expect(sink({}, dir, { identity: A, newToken: () => 'same' }).claimFolder()).rejects.toThrow('keeps claiming');
+    expect(fs.readFileSync(stagingFor('same'), 'utf8')).toBe('foreign');
+    expect(fs.existsSync(claimPath())).toBe(false);
+  });
+
+  it('a writer whose claim was replaced by a newer token stops at its next heartbeat and writes nothing more', async () => {
+    const fatal: string[] = [];
+    const a = sink({}, dir, { identity: A, onFatal: (r) => fatal.push(r) });
+    await a.claimFolder();
+    a.writeHeartbeat({ t: now });
+    await a.drain();
+    expect(JSON.parse(fs.readFileSync(path.join(dir, 'heartbeat.json'), 'utf8'))).toEqual({ t: now });
+
+    // The same host and pid, a newer token: a claim by another start of the same container.
+    writeClaim({ host: A.host, pid: A.pid, t: now + 1, token: 'newer' });
+    const results: boolean[] = [];
+    a.writeHeartbeat({ t: now + 60_000 }, (ok) => results.push(ok));
+    await a.drain();
+    expect(fatal).toEqual(['writer-lost']);
+    expect(results).toEqual([false]);
+    expect(JSON.parse(fs.readFileSync(path.join(dir, 'heartbeat.json'), 'utf8'))).toEqual({ t: now });
+    a.writeHeartbeat({ t: now + 120_000 });
+    await a.drain();
+    expect(fatal).toEqual(['writer-lost']);
+    expect(logs.filter((l) => l === 'writer-lost')).toHaveLength(1);
+  });
+
+  it('an unreadable claim counts as lost', async () => {
+    const fatal: string[] = [];
+    const a = sink({}, dir, { identity: A, onFatal: (r) => fatal.push(r) });
+    await a.claimFolder();
+    fs.writeFileSync(claimPath(), '{"host":');
+    a.appendLine('gaps.jsonl', { n: 1 });
+    await a.drain();
+    expect(fatal).toEqual(['writer-lost']);
+    expect(fs.existsSync(path.join(dir, 'gaps.jsonl'))).toBe(false);
+  });
+
+  it('A5. one failed read of the claim (EIO) is looked at again and does not lose the folder', async () => {
+    const fatal: string[] = [];
+    const waits: number[] = [];
+    const a = sink({}, dir, { identity: A, onFatal: (r) => fatal.push(r), sleep: async (ms) => void waits.push(ms) });
+    await a.claimFolder();
+    waits.length = 0;
+    const realRead = fs.promises.readFile.bind(fs.promises);
+    let failures = 1;
+    vi.spyOn(fs.promises, 'readFile').mockImplementation((async (target: fs.PathLike, ...rest: unknown[]) => {
+      if (String(target) === claimPath() && failures-- > 0) throw Object.assign(new Error('EIO: i/o error'), { code: 'EIO' });
+      return (realRead as (...args: unknown[]) => unknown)(target, ...rest);
+    }) as typeof fs.promises.readFile);
+    a.appendLine('gaps.jsonl', { n: 1 });
+    await a.drain();
+    expect(fatal).toEqual([]);
+    expect(a.writerLost).toBe(false);
+    expect(waits).toEqual([DEFAULT_SINK_CONFIG.claimRereadMs]);
+    expect(lines('gaps.jsonl')).toEqual(['{"n":1}']);
+  });
+
+  it('A5. two failed reads in a row, a missing claim, a torn claim and a claim with another token all lose the folder', async () => {
+    const realRead = fs.promises.readFile.bind(fs.promises);
+    const cases: Array<{ label: string; arrange: () => void }> = [
+      {
+        label: 'two EIO',
+        arrange: () => {
+          vi.spyOn(fs.promises, 'readFile').mockImplementation((async (target: fs.PathLike, ...rest: unknown[]) => {
+            if (String(target) === claimPath()) throw Object.assign(new Error('EIO: i/o error'), { code: 'EIO' });
+            return (realRead as (...args: unknown[]) => unknown)(target, ...rest);
+          }) as typeof fs.promises.readFile);
+        },
+      },
+      { label: 'ENOENT', arrange: () => fs.rmSync(claimPath()) },
+      { label: 'parse error', arrange: () => fs.writeFileSync(claimPath(), '{"host":') },
+      { label: 'foreign token', arrange: () => writeClaim({ host: B.host, pid: B.pid, t: now, token: 'other' }) },
+    ];
+    for (const c of cases) {
+      vi.restoreAllMocks();
+      fs.rmSync(dir, { recursive: true, force: true });
+      fs.mkdirSync(dir, { recursive: true });
+      const fatal: string[] = [];
+      const a = sink({}, dir, { identity: A, onFatal: (r) => fatal.push(r) });
+      await a.claimFolder();
+      c.arrange();
+      a.appendLine('gaps.jsonl', { n: 1 });
+      await a.drain();
+      expect(fatal, c.label).toEqual(['writer-lost']);
+      expect(a.writerLost, c.label).toBe(true);
+    }
+  });
+
+  it('A5. one failed read of the claim before a new hour file is looked at again, after a short wait', async () => {
+    const waits: number[] = [];
+    const a = sink({}, dir, { identity: A, syncSleep: (ms) => void waits.push(ms) });
+    await a.claimFolder();
+    const realRead = fs.readFileSync;
+    let failures = 1;
+    vi.spyOn(fs, 'readFileSync').mockImplementation(((target: fs.PathOrFileDescriptor, ...rest: unknown[]) => {
+      if (String(target) === claimPath() && failures-- > 0) throw Object.assign(new Error('EMFILE: too many open files'), { code: 'EMFILE' });
+      return (realRead as (...args: unknown[]) => unknown)(target, ...rest);
+    }) as typeof fs.readFileSync);
+    expect(a.write('lighter-1s', H12 + 1_000, { n: 1 })).toBe(true);
+    expect(waits).toEqual([DEFAULT_SINK_CONFIG.claimRereadMs]);
+    expect(a.writerLost).toBe(false);
+    vi.restoreAllMocks();
+    await a.closeAll();
+    expect(readRows(file('lighter-1s', H12))).toEqual([{ n: 1 }]);
+  });
+
+  it('A13. a claim of another host is observed for 90 s, one and a half heartbeat intervals', () => {
+    expect(DEFAULT_SINK_CONFIG.claimObserveMs).toBe(90_000);
+  });
+
+  it('creates no hour file once the claim is gone, and refuses the row', async () => {
+    const a = sink({}, dir, { identity: A });
+    await a.claimFolder();
+    fs.rmSync(claimPath());
+    expect(a.write('lighter-1s', H12 + 1_000, { n: 1 })).toBe(false);
+    expect(fs.existsSync(path.join(dir, '2026-11-11'))).toBe(false);
+    expect(a.dropped).toBe(1);
+    await a.closeAll();
+  });
+
+  it('abandons its open files unpublished when the claim changes before the publish', async () => {
+    const a = sink({}, dir, { identity: A });
+    await a.claimFolder();
+    a.write('lighter-1s', H12 + 1_000, { n: 1 });
+    await until(() => fs.existsSync(path.join(dir, '2026-11-11')) && fs.readdirSync(path.join(dir, '2026-11-11')).some((n) => n.endsWith('.tmp')));
+    writeClaim({ host: B.host, pid: B.pid, t: now, token: 'other' });
+    await a.closeAll();
+    expect(names().some((n) => !n.endsWith('.tmp'))).toBe(false);
+    expect(fs.existsSync(file('lighter-1s', H12))).toBe(false);
+    expect(gaps).toEqual([]);
+    expect(logs.filter((l) => l === 'writer-lost')).toHaveLength(1);
+  });
+});
+
+describe('HourlyGzipSink disk probe and ledger limits', () => {
+  const probeSink = (statfs: SinkDeps['statfs'], config: Partial<SinkConfig> = {}, extra: Partial<SinkDeps> = {}) =>
+    sink({ minFreeBytes: 10 * GB, ...config }, dir, { statfs, ...extra });
+
+  it('writes nothing until the first probe has returned, and reports the wait only when a row was refused', async () => {
+    const s = probeSink(async () => ({ bavail: 50 * GB, bsize: 1 }));
+    expect(s.write('lighter-1s', H12, { n: 1 })).toBe(false);
+    expect(s.diskDropped).toBe(1);
+    expect(s.unsettledSince()).toBe(H12 + 5_000);
+    now += 1_000;
+    await s.checkDisk();
+    expect(gaps).toEqual([{ reason: 'disk-probe-failed', from: H12 + 5_000, to: H12 + 6_000 }]);
+    expect(s.write('lighter-1s', H12 + 6_000, { n: 2 })).toBe(true);
+    await s.closeAll();
+    expect(readRows(file('lighter-1s', H12))).toEqual([{ n: 2 }]);
+
+    gaps.length = 0;
+    const quiet = probeSink(async () => ({ bavail: 50 * GB, bsize: 1 }));
+    await quiet.checkDisk();
+    expect(gaps).toEqual([]);
+    expect(quiet.unsettledSince()).toBeNull();
+  });
+
+  it('a probe that fails at start keeps rows out and records a probe-failed gap when it works again', async () => {
+    let fail = true;
+    const s = probeSink(async () => {
+      if (fail) throw new Error('statfs failed');
+      return { bavail: 50 * GB, bsize: 1 };
+    });
+    await s.checkDisk();
+    expect(s.diskFloorActive).toBe(true);
+    expect(s.write('lighter-1s', H12 + 1_000, { n: 1 })).toBe(false);
+    now += 60_000;
+    await s.checkDisk();
+    expect(s.write('lighter-1s', H12 + 61_000, { n: 2 })).toBe(false);
+    fail = false;
+    now += 60_000;
+    await s.checkDisk();
+    expect(gaps).toEqual([{ reason: 'disk-probe-failed', from: H12 + 5_000, to: H12 + 125_000 }]);
+    expect(s.write('lighter-1s', H12 + 125_000, { n: 3 })).toBe(true);
+    await s.closeAll();
+  });
+
+  it('a probe that starts failing after a good one stops the rows until it succeeds', async () => {
+    let fail = false;
+    const s = probeSink(async () => {
+      if (fail) throw new Error('statfs failed');
+      return { bavail: 50 * GB, bsize: 1 };
+    });
+    await s.checkDisk();
+    expect(s.write('lighter-1s', H12, { n: 1 })).toBe(true);
+    await s.checkDisk();
+    fail = true;
+    now += 60_000;
+    await s.checkDisk();
+    expect(s.write('lighter-1s', H12 + 60_000, { n: 2 })).toBe(false);
+    expect(s.unsettledSince()).toBe(H12 + 65_000);
+    fail = false;
+    now += 60_000;
+    await s.checkDisk();
+    expect(gaps).toEqual([{ reason: 'disk-probe-failed', from: H12 + 65_000, to: H12 + 125_000 }]);
+    await s.closeAll();
+    expect(readRows(file('lighter-1s', H12))).toEqual([{ n: 1 }]);
+  });
+
+  it('a new hour file holds its rows until its own probe returns, and drops them when the probe finds the floor', async () => {
+    const free = { bytes: 50 * GB };
+    let release: () => void = () => undefined;
+    let hold: Promise<void> | null = null;
+    const s = probeSink(async () => {
+      if (hold) await hold;
+      return { bavail: free.bytes, bsize: 1 };
+    });
+    await s.checkDisk();
+    hold = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    now += 61_000;
+    expect(s.write('lighter-1s', H12 + 61_000, { n: 1 })).toBe(true);
+    s.tick(now + 1_000);
+    // Rows of this file are not handed to gzip while its probe is out.
+    await new Promise((r) => setTimeout(r, 30));
+    expect(s.diskDropped).toBe(0);
+    free.bytes = 1 * GB;
+    release();
+    await until(() => s.diskFloorActive);
+    expect(s.diskDropped).toBe(1);
+    expect(s.unsettledSince()).toBe(H12 + 61_000);
+    await s.closeAll();
+    expect(readRows(file('lighter-1s', H12))).toEqual([]);
+  });
+
+  it('A12. a probe that never returns counts as failed after the timeout: rows do not wait and closeAll does not hang', async () => {
+    let calls = 0;
+    let answerLate: (st: { bavail: number; bsize: number }) => void = () => undefined;
+    const s = probeSink(
+      () => {
+        calls++;
+        if (calls === 1) return Promise.resolve({ bavail: 50 * GB, bsize: 1 });
+        return new Promise((resolve) => {
+          answerLate = resolve;
+        });
+      },
+      { probeTimeoutMs: 40 }
+    );
+    await s.checkDisk();
+    expect(s.diskFloorActive).toBe(false);
+    now += 61_000;
+    // A new hour file: its own probe hangs.
+    expect(s.write('lighter-1s', H12 + 61_000, { n: 1 })).toBe(true);
+    const closed = await Promise.race([s.closeAll().then(() => 'closed'), new Promise((r) => setTimeout(() => r('hung'), 3_000))]);
+    expect(closed).toBe('closed');
+    expect(s.diskFloorActive).toBe(true);
+    expect(s.diskDropped).toBe(1);
+    expect(logs).toContain('disk-probe-failed');
+    expect(gaps).toEqual([expect.objectContaining({ reason: 'disk-probe-failed' })]);
+
+    // The answer that comes late is not trusted: the block stays until a probe that returns in time.
+    answerLate({ bavail: 50 * GB, bsize: 1 });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(s.diskFloorActive).toBe(true);
+    now += 60_000;
+    calls = 0;
+    await s.checkDisk();
+    expect(s.diskFloorActive).toBe(false);
+  });
+
+  it('A3. a line refused again and again is counted once, whether the floor or a full queue refused it', async () => {
+    const free = { bytes: 50 * GB };
+    const s = probeSink(async () => ({ bavail: free.bytes, bsize: 1 }), {}, { onLineError: () => undefined });
+    await s.checkDisk();
+    free.bytes = 4 * GB;
+    now += 60_000;
+    await s.checkDisk();
+    const row = { n: 1 };
+    for (let i = 0; i < 5; i++) s.appendLine('gaps.jsonl', row);
+    expect(s.linesRefused).toBe(1);
+    s.appendLine('gaps.jsonl', { n: 2 });
+    expect(s.linesRefused).toBe(2);
+
+    const q = sink({ maxQueuedFileTasks: 1 }, dir, { onLineError: () => undefined });
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const realMkdir = fs.promises.mkdir.bind(fs.promises);
+    vi.spyOn(fs.promises, 'mkdir').mockImplementation(((...args: Parameters<typeof fs.promises.mkdir>) =>
+      gate.then(() => realMkdir(...args))) as typeof fs.promises.mkdir);
+    try {
+      q.appendLine('universe.jsonl', { held: true });
+      const again = { n: 3 };
+      for (let i = 0; i < 4; i++) q.appendLine('universe.jsonl', again);
+      expect(q.linesRefused).toBe(1);
+    } finally {
+      release();
+      vi.restoreAllMocks();
+    }
+    await q.drain();
+  });
+
+  it('stops appending ledger lines below half the floor and counts them, and keeps the heartbeat', async () => {
+    const free = { bytes: 50 * GB };
+    const lost: string[] = [];
+    const s = probeSink(async () => ({ bavail: free.bytes, bsize: 1 }), {}, { onLineError: (f) => lost.push(f) });
+    await s.checkDisk();
+    s.appendLine('gaps.jsonl', { n: 1 });
+    free.bytes = 8 * GB;
+    now += 60_000;
+    await s.checkDisk();
+    expect(s.diskFloorActive).toBe(true);
+    s.appendLine('gaps.jsonl', { n: 2 });
+    expect(s.linesRefused).toBe(0);
+    free.bytes = 4 * GB;
+    now += 60_000;
+    await s.checkDisk();
+    s.appendLine('gaps.jsonl', { n: 3 });
+    s.appendLine('universe.jsonl', { n: 4 });
+    s.writeHeartbeat({ t: now });
+    await s.drain();
+    expect(s.linesRefused).toBe(2);
+    expect(lost).toEqual(['gaps.jsonl', 'universe.jsonl']);
+    expect(fs.readFileSync(path.join(dir, 'gaps.jsonl'), 'utf8')).toBe('{"n":1}\n{"n":2}\n');
+    expect(fs.existsSync(path.join(dir, 'universe.jsonl'))).toBe(false);
+    expect(JSON.parse(fs.readFileSync(path.join(dir, 'heartbeat.json'), 'utf8'))).toEqual({ t: now });
+  });
+
+  it('drops writes behind a stalled file operation once the queue is full, counts them and logs once', async () => {
+    const lost: string[] = [];
+    const s = sink({ maxQueuedFileTasks: 3 }, dir, { onLineError: (f) => lost.push(f) });
+    let release: () => void = () => undefined;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const realMkdir = fs.promises.mkdir.bind(fs.promises);
+    vi.spyOn(fs.promises, 'mkdir').mockImplementation(((...args: Parameters<typeof fs.promises.mkdir>) =>
+      gate.then(() => realMkdir(...args))) as typeof fs.promises.mkdir);
+    try {
+      for (let i = 0; i < 6; i++) s.appendLine('gaps.jsonl', { n: i });
+      s.writeHeartbeat({ t: now });
+      // Three lines and the heartbeat did not fit.
+      expect(s.linesRefused).toBe(4);
+      expect(lost).toEqual(['gaps.jsonl', 'gaps.jsonl', 'gaps.jsonl']);
+      expect(logs.filter((l) => l === 'file-queue-full')).toHaveLength(1);
+    } finally {
+      release();
+      vi.restoreAllMocks();
+    }
+    await s.drain();
+    s.appendLine('gaps.jsonl', { n: 9 });
+    await s.drain();
+    expect(s.linesRefused).toBe(4);
+    expect(fs.readFileSync(path.join(dir, 'gaps.jsonl'), 'utf8')).toBe('{"n":0}\n{"n":1}\n{"n":2}\n{"n":9}\n');
+  });
+});
+
 describe('HourlyGzipSink recovery leaves a growing tmp file alone', { timeout: 30_000 }, () => {
   const day = () => path.join(dir, '2026-11-11');
 
@@ -1092,5 +1579,72 @@ describe('HourlyGzipSink recovery leaves a growing tmp file alone', { timeout: 3
     const started = Date.now();
     expect(await sink({ liveFileWindowMs: 5_000 }).recoverStale()).toHaveLength(1);
     expect(Date.now() - started).toBeLessThan(2_000);
+  });
+});
+
+describe('HourlyGzipSink parts ledger', { timeout: 30_000 }, () => {
+  const ledger = () =>
+    fs
+      .readFileSync(path.join(dir, 'parts.jsonl'), 'utf8')
+      .split('\n')
+      .filter(Boolean)
+      .map((l) => JSON.parse(l) as Record<string, unknown>);
+  const sha = (f: string) => crypto.createHash('sha256').update(zlib.gunzipSync(fs.readFileSync(f))).digest('hex');
+
+  it('writes nothing by default', async () => {
+    const s = sink();
+    s.write('lighter-1s', H12 + 1_000, { n: 1 });
+    await s.closeAll();
+    expect(fs.existsSync(path.join(dir, 'parts.jsonl'))).toBe(false);
+  });
+
+  it('lists every published part with its row count and the sha256 of its decompressed content', async () => {
+    const first = sink({ partsLedger: true });
+    first.write('lighter-1s', H12 + 1_000, { n: 1 });
+    first.write('lighter-1s', H12 + 2_000, { n: 2 });
+    first.write('lighter-canary', H12 + 2_500, { n: 9 });
+    await first.closeAll();
+    now += 1_000;
+    const second = sink({ partsLedger: true });
+    second.write('lighter-1s', H12 + 9_000, { n: 3 });
+    await second.closeAll();
+
+    const entries = ledger();
+    const mine = entries.filter((e) => e.stream === 'lighter-1s');
+    expect(mine).toEqual([
+      { t: expect.any(Number), stream: 'lighter-1s', hour: H12, file: '2026-11-11/lighter-1s-12.jsonl.gz', rows: 2, sha256: sha(file('lighter-1s', H12)) },
+      {
+        t: expect.any(Number),
+        stream: 'lighter-1s',
+        hour: H12,
+        file: '2026-11-11/lighter-1s-12.part2.jsonl.gz',
+        rows: 1,
+        sha256: sha(partFilePath(file('lighter-1s', H12), 2)),
+      },
+    ]);
+    expect(entries.filter((e) => e.stream === 'lighter-canary')).toHaveLength(1);
+    expect(mine[0].sha256).not.toBe(mine[1].sha256);
+  });
+
+  it('lists a failed or abandoned stream not at all, and a part it cannot read back without content', async () => {
+    const failed = sink({ partsLedger: true }, dir, failing());
+    failed.write('lighter-1s', H12 + 1_000, { n: 1 });
+    await failed.closeAll();
+    expect(fs.existsSync(path.join(dir, 'parts.jsonl'))).toBe(false);
+
+    const s = sink({ partsLedger: true });
+    s.write('lighter-1s', H12 + 3_000, { n: 2 });
+    const realCreate = fs.createReadStream;
+    vi.spyOn(fs, 'createReadStream').mockImplementation(((target: fs.PathLike, ...rest: unknown[]) => {
+      if (String(target).endsWith('.jsonl.gz')) throw new Error('EIO: i/o error');
+      return (realCreate as (...args: unknown[]) => unknown)(target, ...rest);
+    }) as typeof fs.createReadStream);
+    await s.closeAll();
+    vi.restoreAllMocks();
+    expect(ledger()).toEqual([
+      { t: expect.any(Number), stream: 'lighter-1s', hour: H12, file: expect.stringContaining('lighter-1s-12'), rows: null, sha256: null },
+    ]);
+    expect(logs).toContain('part-hash-error');
+    expect(fs.existsSync(file('lighter-1s', H12)) || fs.readdirSync(path.join(dir, '2026-11-11')).some((n) => n.endsWith('.jsonl.gz'))).toBe(true);
   });
 });

@@ -21,8 +21,12 @@
 #          (default 512m), --pids-limit 128, --read-only rootfs with 64m /tmp tmpfs,
 #          --cap-drop ALL, --security-opt no-new-privileges, --restart unless-stopped,
 #          --stop-timeout 30, rotating json-file logs (10m x 3).
-#   check: --cpuset-cpus STREAM_CHECK_CPUSET (default 0-6), --memory 1g, --read-only rootfs,
-#          --network none, /out mounted read-only.
+#   check: --cpuset-cpus STREAM_CHECK_CPUSET (default 6, one core: the recorder has 7, cores 0 to 5
+#          belong to registered research jobs; only 6, 7 or 6-7 are accepted unless
+#          STREAM_CHECK_ANY_CPUSET=1), --memory 1g, --read-only rootfs, --network none, /out mounted
+#          read-only. The check reads every hour file as a stream, so its memory does not grow with the hour.
+#   Every recorder container carries the label stream-recorder=<name>. stop refuses a container of that
+#   name that does not carry it (it is not this runner's).
 #
 # Security:
 #   Nothing here reads a secret: no env file is passed, and the container gets no key.
@@ -37,7 +41,9 @@
 #   0   success (for check: coverage OK)
 #   2   for check: coverage NOT OK
 #   64  bad argument, extra arguments on non-check command, missing layout, an output folder the
-#       container user cannot write, or container exists
+#       container user cannot write, an output path that is not a folder, a free-space floor that is not a
+#       whole number, a check cpuset outside 6-7, a container to stop that is missing or lacks the label,
+#       or container exists
 #   75  free space below STREAM_RECORDERS_MIN_FREE_GB
 #   *   exit code from docker stop / rm / logs / run
 set -u
@@ -69,7 +75,7 @@ fi
 root="${RECORDERS_HOME:-$HOME/lighter-track/recorders}"
 image="${STREAM_RECORDERS_IMAGE:-crypto-ops:stream-recorders}"
 cpus="${STREAM_RECORDERS_CPUSET:-7}"
-check_cpus="${STREAM_CHECK_CPUSET:-0-6}"
+check_cpus="${STREAM_CHECK_CPUSET:-6}"
 memory="${STREAM_RECORDERS_MEMORY:-512m}"
 min_free_gb="${STREAM_RECORDERS_MIN_FREE_GB:-60}"
 out="$root/out"
@@ -90,6 +96,18 @@ resolve_app() {
 case "$cmd" in
   start)
     resolve_app
+    # A value the recorder would refuse, found here instead of after a detached start and a restart loop.
+    case "$min_free_gb" in
+      '' | *[!0-9]*)
+        echo "$name: STREAM_RECORDERS_MIN_FREE_GB must be a whole number of GB, got '$min_free_gb'" >&2
+        exit 64
+        ;;
+    esac
+    # A file (or anything else) where the recorder's folder belongs passes -w and fails in the container.
+    if [ -e "$out/$name" ] && [ ! -d "$out/$name" ]; then
+      echo "$name: $out/$name exists and is not a directory" >&2
+      exit 64
+    fi
     # A folder the container user cannot write (left by an earlier run as another user, or mounted
     # read-only) would leave a recorder that is "Up" and writes nothing.
     if [ ! -w "$out" ]; then
@@ -118,6 +136,7 @@ case "$cmd" in
     fi
 
     exec docker run -d --name "$container" --restart unless-stopped \
+      --label "stream-recorder=$name" \
       --cpuset-cpus "$cpus" --memory "$memory" --user "$(id -u):$(id -g)" \
       --read-only --tmpfs /tmp:rw,noexec,nosuid,size=64m,mode=1777 \
       --cap-drop ALL --security-opt no-new-privileges --pids-limit 128 \
@@ -129,6 +148,12 @@ case "$cmd" in
     ;;
 
   stop)
+    # The name is exact and the container must be one this runner started (it carries the label).
+    found="$(docker container inspect --format '{{.Name}}|{{ index .Config.Labels "stream-recorder" }}' "$container" 2>/dev/null)"
+    if [ "$found" != "/$container|$name" ]; then
+      echo "$name: no container named exactly $container with the label stream-recorder=$name, nothing stopped" >&2
+      exit 64
+    fi
     docker stop -t 30 "$container" || exit $?
     docker rm "$container" || exit $?
     ;;
@@ -140,6 +165,16 @@ case "$cmd" in
 
   check)
     resolve_app
+    # One core outside the registered research jobs: the recorder has 7, cores 0 to 5 are theirs.
+    if [ "${STREAM_CHECK_ANY_CPUSET:-0}" != "1" ]; then
+      case "$check_cpus" in
+        6 | 7 | 6-7) ;;
+        *)
+          echo "$name: STREAM_CHECK_CPUSET must be 6, 7 or 6-7 (set STREAM_CHECK_ANY_CPUSET=1 to override), got '$check_cpus'" >&2
+          exit 64
+          ;;
+      esac
+    fi
     exec docker run --rm --name "stream-check-$name-$$" \
       --cpuset-cpus "$check_cpus" --memory 1g --user "$(id -u):$(id -g)" \
       --read-only --tmpfs /tmp:rw,noexec,nosuid,size=64m,mode=1777 \

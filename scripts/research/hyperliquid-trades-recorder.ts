@@ -225,6 +225,10 @@ export interface HyperliquidHeartbeat {
   lagMsP99: number | null;
   lagMsMax: number | null;
   rowsRefused: number;
+  /** Lines of gaps.jsonl and universe.jsonl refused (below half the disk floor, or a full write queue), each line counted once. */
+  linesRefused: number;
+  /** Gap lines that are not on disk yet and are tried again every minute. */
+  linesWaiting: number;
   diskFloor: boolean;
   freeGb: number | null;
   stopped: boolean;
@@ -542,6 +546,7 @@ export class HyperliquidTradesRecorder {
   private pendingRemovals = new Set<string>();
   private lastTick: { wall: number; mono: number } | null = null;
   private heartbeatFailures = 0;
+  private lineLostLogged = 0;
   private fatalRaised = false;
   private recovery: Promise<string[]> | null = null;
 
@@ -583,6 +588,12 @@ export class HyperliquidTradesRecorder {
       config: { ...(deps.minFreeBytes !== undefined ? { minFreeBytes: deps.minFreeBytes } : {}), ...deps.sinkConfig },
       ...(deps.statfs !== undefined ? { statfs: deps.statfs } : {}),
       ...(deps.identity !== undefined ? { identity: deps.identity } : {}),
+      // Another writer took the folder: the sink has stopped writing, so ask to be stopped.
+      onFatal: (reason) => {
+        if (this.fatalRaised) return;
+        this.fatalRaised = true;
+        this.deps.onFatal?.(reason);
+      },
     });
   }
 
@@ -1036,6 +1047,9 @@ export class HyperliquidTradesRecorder {
     }
 
     if (removed.length > 0) {
+      // Pongs are frames too: what the connection may have lost starts at the last canary trade when that is
+      // earlier, as in handleLost. Taken before the loop below drops the removed coins from the canary.
+      const canaryAt = this.canaryAt();
       const normalRemoved: string[] = [];
       const unsubCoins: string[] = [];
 
@@ -1067,7 +1081,9 @@ export class HyperliquidTradesRecorder {
       }
 
       if (normalRemoved.length > 0) {
-        const from = this.openGap?.from ?? (this.conn.connected ? this.conn.lastFrame : null);
+        const lastFrame = this.conn.connected ? this.conn.lastFrame : null;
+        const from =
+          this.openGap?.from ?? (lastFrame === null ? null : canaryAt === null ? lastFrame : Math.min(lastFrame, canaryAt));
         if (from !== null) {
           this.writeGap({
             t: now,
@@ -1537,6 +1553,8 @@ export class HyperliquidTradesRecorder {
       lagMsP99,
       lagMsMax,
       rowsRefused: this.sink.refused,
+      linesRefused: this.sink.linesRefused,
+      linesWaiting: this.lostGaps.length + this.retryingGaps.length,
       diskFloor: this.sink.diskFloorActive,
       freeGb: this.sink.freeGb,
       stopped,
@@ -1621,16 +1639,23 @@ export class HyperliquidTradesRecorder {
       const at = this.lineStart(row);
       this.universeLostFrom = this.universeLostFrom === null ? at : Math.min(this.universeLostFrom, at);
     }
-    this.safeLog('line-lost', { file: fileName, unrecordedFrom: this.unrecordedFrom });
+    // A line that cannot be written is tried again every minute, and unrecordedFrom reads the whole backlog:
+    // the log shows the first twenty and then every thousandth.
+    if (++this.lineLostLogged <= 20 || this.lineLostLogged % 1_000 === 0) {
+      this.safeLog('line-lost', { file: fileName, lost: this.lineLostLogged, unrecordedFrom: this.unrecordedFrom });
+    }
   }
 
   private retryLostGaps(): void {
     const rows = this.lostGaps.splice(0);
     if (rows.length === 0) return;
-    this.retryingGaps.push(...rows);
+    // Loops and a set, not a spread and `includes`: a gap file that stays unwritable for weeks piles up
+    // hundreds of thousands of rows, more than a spread can take and too many for a linear search per row.
+    for (const row of rows) this.retryingGaps.push(row);
     for (const row of rows) this.sink.appendLine('gaps.jsonl', row);
+    const sent = new Set<object>(rows);
     void this.sink.drain().then(() => {
-      this.retryingGaps = this.retryingGaps.filter((row) => !rows.includes(row));
+      this.retryingGaps = this.retryingGaps.filter((row) => !sent.has(row));
     });
   }
 
@@ -1745,20 +1770,53 @@ export function parseArgs(argv: string[]): ParsedArgs {
   return { out, top, dexes, coins, refreshHours, minFreeGb };
 }
 
-export async function main(argv: string[] = process.argv.slice(2)): Promise<number> {
+/** How long the fatal path may take before the process exits 1 whatever the stop is doing. */
+export const FATAL_DEADLINE_MS = 30_000;
+
+export interface SignalSource {
+  on(event: 'SIGTERM' | 'SIGINT', listener: (signal: NodeJS.Signals) => void): unknown;
+  off(event: 'SIGTERM' | 'SIGINT', listener: (signal: NodeJS.Signals) => void): unknown;
+}
+
+/** What `main` takes from the process. Tests replace them, the recorder never does. */
+export interface MainOverrides {
+  socketFactory?: TapeSocketFactory;
+  fetchFn?: FetchFn;
+  log?: SinkLogFn;
+  statfs?: SinkDeps['statfs'];
+  /** Called for a second signal, instead of `process.exit(1)`. */
+  exit?: (code: number) => void;
+  fatalDeadlineMs?: number;
+  /** Receives the process signals (default: the process itself). */
+  signals?: SignalSource;
+  /** Where the error lines of the stop and the forced exit go (default: console.error). */
+  logError?: (line: string) => void;
+}
+
+export async function main(argv: string[] = process.argv.slice(2), overrides: MainOverrides = {}): Promise<number> {
   const args = parseArgs(argv);
-  const Ctor = (globalThis as { WebSocket?: TapeWebSocketConstructor }).WebSocket;
-  if (!Ctor) {
-    throw new Error('No global WebSocket: the recorder needs Node 22 or later');
+  let socketFactory = overrides.socketFactory;
+  if (!socketFactory) {
+    const Ctor = (globalThis as { WebSocket?: TapeWebSocketConstructor }).WebSocket;
+    if (!Ctor) {
+      throw new Error('No global WebSocket: the recorder needs Node 22 or later');
+    }
+    socketFactory = tapeSocketFactory(Ctor);
   }
-  if (typeof globalThis.fetch !== 'function') {
+  if (!overrides.fetchFn && typeof globalThis.fetch !== 'function') {
     throw new Error('No global fetch');
   }
 
   const now = () => Date.now();
-  const log: SinkLogFn = (event, fields) => {
-    console.log(JSON.stringify({ ts: new Date(now()).toISOString(), event, ...sanitizeLogFields(fields) }));
-  };
+  const log: SinkLogFn =
+    overrides.log ??
+    ((event, fields) => {
+      console.log(JSON.stringify({ ts: new Date(now()).toISOString(), event, ...sanitizeLogFields(fields) }));
+    });
+  const logError = overrides.logError ?? ((line: string) => console.error(line));
+  const exit = overrides.exit ?? ((code: number) => process.exit(code));
+  const signals = overrides.signals ?? process;
+  const fatalDeadlineMs = overrides.fatalDeadlineMs ?? FATAL_DEADLINE_MS;
 
   const rev = process.env.RECORDER_REV?.trim() || null;
 
@@ -1767,8 +1825,8 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
   const recorder = new HyperliquidTradesRecorder({
     onFatal: (reason) => onFatal(reason),
     dir: path.join(path.resolve(args.out), RECORDER_DIR),
-    socketFactory: tapeSocketFactory(Ctor),
-    fetchFn: (url, init) => fetch(url, { ...init, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) }),
+    socketFactory,
+    fetchFn: overrides.fetchFn ?? ((url, init) => fetch(url, { ...init, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) })),
     log,
     now,
     monotonic: () => performance.now(),
@@ -1777,31 +1835,35 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     coins: args.coins,
     refreshEveryMs: args.refreshHours * 3_600_000,
     minFreeBytes: args.minFreeGb * 1024 ** 3,
+    ...(overrides.statfs !== undefined ? { statfs: overrides.statfs } : {}),
     rev,
   });
 
   return new Promise<number>((resolve) => {
     let settled = false;
     let signalled = false;
+    let deadline: Timer | null = null;
 
     const finish = (code: number) => {
       if (settled) return;
       settled = true;
-      process.off('SIGTERM', onSignal);
-      process.off('SIGINT', onSignal);
+      if (deadline !== null) clearTimeout(deadline);
+      signals.off('SIGTERM', onSignal);
+      signals.off('SIGINT', onSignal);
       resolve(code);
     };
 
     const onSignal = (signal: NodeJS.Signals) => {
       if (signalled) {
-        console.error(JSON.stringify({ ts: new Date(now()).toISOString(), event: 'forced-exit', signal }));
-        process.exit(1);
+        logError(JSON.stringify({ ts: new Date(now()).toISOString(), event: 'forced-exit', signal }));
+        exit(1);
+        return;
       }
       signalled = true;
       recorder.stop(signal).then(
         () => finish(0),
         (err) => {
-          console.error(
+          logError(
             JSON.stringify({
               ts: new Date(now()).toISOString(),
               event: 'stop-error',
@@ -1814,17 +1876,23 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     };
 
     // The recorder cannot write anything: stop it cleanly and exit 1, so Docker's restart count shows it.
+    // A stop that does not come back (a hung file operation) must not keep a recorder that writes nothing
+    // alive: after the deadline the process exits 1 whatever the stop is doing.
     onFatal = (reason) => {
       if (signalled) return;
       signalled = true;
+      deadline = setTimeout(() => {
+        logError(JSON.stringify({ ts: new Date(now()).toISOString(), event: 'fatal-deadline', reason }));
+        finish(1);
+      }, fatalDeadlineMs);
       void recorder.stop(reason).then(
         () => finish(1),
         () => finish(1)
       );
     };
 
-    process.on('SIGTERM', onSignal);
-    process.on('SIGINT', onSignal);
+    signals.on('SIGTERM', onSignal);
+    signals.on('SIGINT', onSignal);
 
     recorder.start().catch((err) => {
       log('start-error', { error: sanitizeServerError(errorMessage(err)) });

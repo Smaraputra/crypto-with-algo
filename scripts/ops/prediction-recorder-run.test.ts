@@ -194,7 +194,7 @@ describe('prediction-recorder-run.sh', { timeout: 30_000 }, () => {
         '--name',
         `prediction-recorder-${res.pid}`,
         '--cpuset-cpus',
-        '0-6',
+        '6',
         '--memory',
         '512m',
         '--cpu-shares',
@@ -375,17 +375,54 @@ describe('prediction-recorder-run.sh', { timeout: 30_000 }, () => {
     expect(res.stderr).toContain(`usage: ${SCRIPT}`);
   });
 
-  it('honours PREDICTION_RECORDER_IMAGE and PREDICTION_RECORDER_CPUSET overrides', () => {
+  it('honours PREDICTION_RECORDER_IMAGE and a PREDICTION_RECORDER_CPUSET inside cores 6 to 7', () => {
     const h = setupHarness();
     const res = runScript(h, [], {
       PREDICTION_RECORDER_IMAGE: 'custom-repo:v1',
-      PREDICTION_RECORDER_CPUSET: '2-3',
+      PREDICTION_RECORDER_CPUSET: '6-7',
     });
 
     expect(res.status).toBe(0);
     expect(res.dockerCalls).toHaveLength(1);
     const args = res.dockerCalls[0];
-    expect(args[args.indexOf('--cpuset-cpus') + 1]).toBe('2-3');
+    expect(args[args.indexOf('--cpuset-cpus') + 1]).toBe('6-7');
     expect(args).toContain('custom-repo:v1');
+  });
+
+  it('refuses a cpuset outside cores 6 to 7 before docker, unless PREDICTION_RECORDER_ANY_CPUSET=1', () => {
+    for (const bad of ['0-6', '2-3', '5', '0', '6,2', 'all']) {
+      const h = setupHarness();
+      const res = runScript(h, [], { PREDICTION_RECORDER_CPUSET: bad });
+      expect(res.status, bad).toBe(64);
+      expect(res.dockerCalls, bad).toEqual([]);
+      expect(res.stderr, bad).toContain('PREDICTION_RECORDER_CPUSET must be 6, 7 or 6-7');
+      expect(res.stderr, bad).toContain(`got '${bad}'`);
+    }
+
+    const h = setupHarness();
+    const res = runScript(h, [], { PREDICTION_RECORDER_CPUSET: '2-3', PREDICTION_RECORDER_ANY_CPUSET: '1' });
+    expect(res.status).toBe(0);
+    const args = res.dockerCalls[0];
+    expect(args[args.indexOf('--cpuset-cpus') + 1]).toBe('2-3');
+  });
+
+  it('refuses an output folder the container user cannot write, before the lock and docker', () => {
+    const h = setupHarness();
+    fs.chmodSync(h.outDir, 0o555);
+    try {
+      // root passes -w for any mode, so the case only means something for another user.
+      const isRoot = process.getuid?.() === 0;
+      const res = runScript(h);
+      if (isRoot) {
+        expect(res.status).toBe(0);
+      } else {
+        expect(res.status).toBe(64);
+        expect(res.stderr).toContain(`${h.outDir} is not writable by`);
+        expect(res.flockCalls).toEqual([]);
+        expect(res.dockerCalls).toEqual([]);
+      }
+    } finally {
+      fs.chmodSync(h.outDir, 0o755);
+    }
   });
 });

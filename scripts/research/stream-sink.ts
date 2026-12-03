@@ -1,7 +1,9 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { Writable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import zlib from 'node:zlib';
 
 import { syncDir } from './recorder-files';
@@ -58,17 +60,42 @@ import { syncDir } from './recorder-files';
  * A drop episode is reported once, when rows are accepted again or when the
  * stream closes, as a `backpressure` gap naming the `stream`.
  *
- * DISK FLOOR. The volume may be shared with other services. Free space is
- * read with `statfs` before the first write, once a minute and when a new hour
- * file opens. Below `minFreeBytes` no row is written, and when space returns
- * (5% above the floor) one `disk-floor` gap is reported for the span.
+ * DISK FLOOR. The volume may be shared with other services, and the floor fails
+ * closed. Free space is read with `statfs` before the first write, once a minute
+ * and when a new hour file opens. Until the first probe has returned, and while
+ * the last probe failed, no row is written and the span is reported as a
+ * `disk-probe-failed` gap. Below `minFreeBytes` no row is written, and when space
+ * returns (5% above the floor) one `disk-floor` gap is reported for the span. A
+ * new hour file holds its rows in memory until its own probe has returned, and
+ * drops them when that probe finds the floor. A probe that has not returned after
+ * `probeTimeoutMs` counts as a failed probe (a hung `statfs` never keeps rows waiting
+ * or `closeAll` hanging), and its late answer is ignored. Below half the floor `appendLine`
+ * writes nothing either, and counts the lines it dropped in `linesRefused`
+ * (the heartbeat is small and replaced, so it keeps going).
  *
- * ONE WRITER. `claimFolder` writes `writer.json` (host name, pid, start) before
- * anything else touches the folder, and refuses to start while another live
- * writer holds it, so a second process (a smoke test, a second container) can
- * never rename the first one's open hour files. Recovery also leaves alone a
- * `.tmp` file that is still growing. See `claimFolder` for how a stale claim of a
- * dead container is told from a live one.
+ * ONE WRITER. `claimFolder` writes `writer.json` (host name, pid, start and a
+ * random token) before anything else touches the folder, and refuses to start
+ * while another live writer holds it, so a second process (a smoke test, a second
+ * container) can never rename the first one's open hour files. The claim is then
+ * fenced: before a new hour file is created, before every line appended to a
+ * `.jsonl` file, on every heartbeat and before a publish, the sink reads
+ * `writer.json` again and compares the token. On a mismatch or an unreadable claim
+ * it stops all writing (open files are abandoned unpublished), logs one
+ * `writer-lost` line and calls `onFatal`, so of two writers that both won a race
+ * the loser stops before it appends. Recovery also leaves alone a `.tmp` file that
+ * is still growing. See `claimFolder` for how a stale claim of a dead container is
+ * told from a live one.
+ *
+ * PARTS LEDGER. With `partsLedger` on, every published part file adds one line to
+ * `parts.jsonl`: the stream, the hour, the file name, the number of rows and the
+ * sha256 of the decompressed content. A restart inside an hour makes a second part,
+ * and a part that is lost afterwards leaves the other parts looking like a whole
+ * hour. A reader that has the ledger can tell: every entry of its window must find a
+ * published part with that content.
+ *
+ * QUEUE. Line and heartbeat writes run one after the other. When more than
+ * `maxQueuedFileTasks` wait behind a stalled file operation, new ones are dropped,
+ * counted in `linesRefused` and reported through `onLineError`.
  *
  * UNSETTLED. `unsettledSince` is the start of the earliest span whose rows are
  * being lost and that no gap line covers yet. A caller that records how far it
@@ -81,7 +108,8 @@ export const STREAM_NAME = /^[a-z0-9]+(-[a-z0-9]+)*$/;
 const LINE_FILE_NAME = /^[a-z0-9-]+\.jsonl$/;
 const STREAM_FILE = /^([a-z0-9]+(?:-[a-z0-9]+)*)-(\d{2})\.jsonl\.gz\b/;
 
-export type SinkGapReason = 'backpressure' | 'write-error' | 'disk-floor' | 'crashed-file';
+export const SINK_GAP_REASONS = ['backpressure', 'write-error', 'disk-floor', 'disk-probe-failed', 'crashed-file'] as const;
+export type SinkGapReason = (typeof SINK_GAP_REASONS)[number];
 
 export interface SinkGap {
   reason: SinkGapReason;
@@ -115,6 +143,19 @@ export interface SinkConfig {
    * sync-flushes every `flushEveryMs`, a dead one writes nothing. 0 turns the observation off.
    */
   liveFileWindowMs: number;
+  /**
+   * A claim of another host that looks stale is taken only after its claim file and its heartbeat file
+   * stayed unchanged for this long (one heartbeat interval). 0 skips the second look.
+   */
+  claimObserveMs: number;
+  /** Line and heartbeat writes allowed to wait behind a stalled file operation. */
+  maxQueuedFileTasks: number;
+  /** A free-space reading that has not returned after this long counts as a failed reading. */
+  probeTimeoutMs: number;
+  /** After a claim file could not be read at all (not: read and wrong), it is read once more after this long. */
+  claimRereadMs: number;
+  /** Adds one line to `parts.jsonl` for every published part file (see PARTS LEDGER in the header). */
+  partsLedger: boolean;
 }
 
 export const DEFAULT_SINK_CONFIG: SinkConfig = {
@@ -130,6 +171,12 @@ export const DEFAULT_SINK_CONFIG: SinkConfig = {
   retryAfterFailureMs: 60_000,
   claimStaleAfterMs: 180_000,
   liveFileWindowMs: 15_000,
+  // One and a half heartbeat intervals: a heartbeat that is a little late still shows in the second look.
+  claimObserveMs: 90_000,
+  maxQueuedFileTasks: 10_000,
+  probeTimeoutMs: 30_000,
+  claimRereadMs: 50,
+  partsLedger: false,
 };
 
 export interface StatfsResult {
@@ -149,6 +196,14 @@ export interface SinkDeps {
   statfs?: (dir: string) => Promise<StatfsResult>;
   /** Who this writer is, for `claimFolder`. Defaults to this machine's host name and this process. */
   identity?: WriterIdentity;
+  /** Waits for `ms`. Defaults to a timer. Tests set it. */
+  sleep?: (ms: number) => Promise<void>;
+  /** Blocks for `ms` where the caller cannot wait (the claim read before a new hour file). Defaults to `Atomics.wait`. */
+  syncSleep?: (ms: number) => void;
+  /** A new random token for a claim. Defaults to `crypto.randomUUID`. Tests set it. */
+  newToken?: () => string;
+  /** Called once when the folder was taken over by another writer, after all writing has stopped. */
+  onFatal?: (reason: string) => void;
 }
 
 export interface WriterIdentity {
@@ -164,6 +219,8 @@ export interface WriterClaim {
   pid: number;
   /** When this writer took the folder (the sink's clock). */
   t: number;
+  /** Random per claim, so a writer can tell its own claim from a later one by the same host and pid. */
+  token?: string;
 }
 
 export const WRITER_FILE = 'writer.json';
@@ -178,6 +235,63 @@ function processAlive(pid: number): boolean {
   }
 }
 
+/** An append or heartbeat found that this writer no longer holds the folder. */
+class WriterLostError extends Error {
+  constructor() {
+    super('the folder is held by another writer');
+  }
+}
+
+type ClaimRead =
+  | { kind: 'absent'; raw: null }
+  | { kind: 'unreadable'; raw: string | null }
+  | { kind: 'held'; raw: string; claim: WriterClaim };
+
+function parseClaim(text: string): ClaimRead {
+  try {
+    const parsed: unknown = JSON.parse(text);
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return { kind: 'unreadable', raw: text };
+    const { host, pid, t, token } = parsed as Record<string, unknown>;
+    if (typeof host !== 'string' || typeof pid !== 'number' || typeof t !== 'number') return { kind: 'unreadable', raw: text };
+    return { kind: 'held', raw: text, claim: { host, pid, t, ...(typeof token === 'string' ? { token } : {}) } };
+  } catch {
+    return { kind: 'unreadable', raw: text };
+  }
+}
+
+function defaultSleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function defaultSyncSleep(ms: number): void {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+/** The row count (newlines) and the sha256 of the decompressed content of a gzip file, read as a stream. */
+async function describePart(file: string): Promise<{ rows: number; sha256: string }> {
+  const hash = crypto.createHash('sha256');
+  let rows = 0;
+  let lastByte = 0x0a;
+  await pipeline(fs.createReadStream(file), zlib.createGunzip(), async (source: AsyncIterable<Buffer>) => {
+    for await (const chunk of source) {
+      hash.update(chunk);
+      for (let i = 0; i < chunk.length; i++) if (chunk[i] === 0x0a) rows++;
+      if (chunk.length > 0) lastByte = chunk[chunk.length - 1];
+    }
+  });
+  // A last line without its newline is a row too.
+  if (lastByte !== 0x0a) rows++;
+  return { rows, sha256: hash.digest('hex') };
+}
+
+interface DiskBlock {
+  reason: 'disk-floor' | 'disk-probe-failed';
+  since: number;
+  /** Before the first probe has returned: reported only if a row was refused. */
+  startup: boolean;
+  refused: number;
+}
+
 interface OpenStream {
   name: string;
   hourStart: number;
@@ -186,6 +300,10 @@ interface OpenStream {
   gz: zlib.Gzip | null;
   out: Writable | null;
   pending: string;
+  pendingRows: number;
+  /** True until the probe that was started when this file opened has returned. Nothing is pushed meanwhile. */
+  probing: boolean;
+  probe: Promise<void> | null;
   lastPushAt: number;
   ending: boolean;
   /** Timestamp of the earliest row accepted into this stream. */
@@ -224,26 +342,53 @@ export class HourlyGzipSink {
   private readonly endedFiles = new Set<string>();
   private lineErrors = 0;
 
-  private diskOk = true;
-  private diskFloorSince: number | null = null;
+  /** Why rows are refused for lack of a trustworthy free-space reading, or null while writing is allowed. */
+  private blocked: DiskBlock | null = null;
   private freeBytes: number | null = null;
   private lastDiskCheckAt = -Infinity;
   private diskChecking: Promise<void> | null = null;
+  /** Counts probes, so the late answer of one that timed out is ignored. */
+  private probeGen = 0;
 
   accepted = 0;
   /** Rows refused by backpressure or because their stream failed. */
   dropped = 0;
-  /** Rows refused while free space was below the floor. */
+  /** Rows refused while free space was below the floor or could not be read. */
   diskDropped = 0;
+  /** Lines of `.jsonl` files dropped below half the floor or behind a full queue, each line counted once. */
+  private ledgerDropped = 0;
+  private queueDropped = 0;
+  /** Lines already counted as refused: a caller that offers the same line again is not counted again. */
+  private readonly refusedRows = new WeakSet<object>();
+  private queuedTasks = 0;
+  private token: string | null = null;
+  private lost = false;
 
   constructor(private readonly deps: SinkDeps) {
     this.cfg = { ...DEFAULT_SINK_CONFIG, ...deps.config };
     this.bootMs = deps.now();
     this.lastFlushAt = this.bootMs;
+    // Fail closed: nothing is written before the first free-space reading.
+    if (this.cfg.minFreeBytes > 0) this.blocked = { reason: 'disk-probe-failed', since: this.bootMs, startup: true, refused: 0 };
   }
 
+  /** True while rows are refused for the floor or because free space cannot be read. */
   get diskFloorActive(): boolean {
-    return !this.diskOk;
+    return this.blocked !== null;
+  }
+
+  /**
+   * Lines of `.jsonl` files this sink did not write for lack of space or a full queue. A line is counted when
+   * it is first refused: offering the same row object again (a retry) adds nothing, so the number is lines,
+   * not attempts. Heartbeats refused behind a full queue are counted each time (each is a new write).
+   */
+  get linesRefused(): number {
+    return this.ledgerDropped + this.queueDropped;
+  }
+
+  /** True after another writer took the folder: nothing is written any more. */
+  get writerLost(): boolean {
+    return this.lost;
   }
 
   get freeGb(): number | null {
@@ -258,7 +403,7 @@ export class HourlyGzipSink {
   /** See UNSETTLED in the header. */
   unsettledSince(): number | null {
     const starts: number[] = [];
-    if (this.diskFloorSince !== null) starts.push(this.diskFloorSince);
+    if (this.blocked !== null && !(this.blocked.startup && this.blocked.refused === 0)) starts.push(this.blocked.since);
     for (const wait of this.cooling.values()) starts.push(wait.since);
     for (const stream of this.failing) starts.push(lostFrom(stream));
     for (const stream of this.open.values()) if (stream.dropStart !== null) starts.push(stream.dropStart);
@@ -380,93 +525,177 @@ export class HourlyGzipSink {
 
   /**
    * Takes the folder for this writer, or throws when another live writer holds it. Call first, before
-   * `recoverStale` or any write. The claim is `writer.json` (host, pid, time), made atomically (a hard link
-   * of a finished temp file, so two first-ever claims cannot both succeed).
+   * `recoverStale` or any write. The claim is `writer.json` (host, pid, time and a random token), made
+   * atomically (a hard link of a finished temp file, so two first-ever claims cannot both succeed). The
+   * temp file is named by host, pid and token and opened exclusively, so two containers with the same
+   * internal pid never share it, and it is removed on every path.
    *
-   * Taking over is allowed when any of these holds, and refused otherwise:
-   * - the holder is this very writer (same host and pid), which is a container that restarted with the
-   *   same process numbers;
-   * - the holder is neither alive by its heartbeat (a heartbeat of its own, not marked `stopped`, younger
-   *   than `claimStaleAfterMs`) nor alive by its claim (a claim newer than its last heartbeat, which means
-   *   it has not written a first heartbeat yet, and younger than `claimStaleAfterMs`);
-   * - the holder is on this host and its pid is gone. A container keeps its host name over a restart, and
-   *   the container name is fixed, so a crashed recorder is taken over at once, without waiting for its
-   *   heartbeat to age. A stale claim of a dead container therefore never blocks the restart. A
-   *   container that is replaced (new host name) after a crash is refused until its predecessor's
-   *   heartbeat is `claimStaleAfterMs` old, and the refusal makes the process exit so Docker tries again.
-   * A claim of a live writer on this host with another pid is refused: that is a second process.
-   * A pid reused by an unrelated process makes a dead holder look alive only until its heartbeat ages out.
+   * A claim on this host is taken over only when its pid is gone (or is this very pid, a container that
+   * restarted with the same process numbers). A holder that is alive on this host is never taken over,
+   * whatever its heartbeat age: a paused process is still the writer. A claim of another host is taken
+   * over only when it is stale (no heartbeat of its own younger than `claimStaleAfterMs`, and no claim
+   * younger than that without a heartbeat) AND the claim file and the heartbeat file stay byte for byte
+   * unchanged over `claimObserveMs` (one heartbeat interval). The file that replaces a stale claim is
+   * compared with the one judged just before the rename, and after the rename the claim is read back.
+   * Two writers can still both pass that read-back (rename A, read A, rename B, read B): the fence
+   * (see ONE WRITER in the header) then stops the earlier one before it appends anything. A pid reused
+   * by an unrelated process keeps a dead holder looking alive: remove `writer.json` by hand then.
    */
   async claimFolder(): Promise<void> {
     const me = this.deps.identity ?? { host: os.hostname(), pid: process.pid };
     const isAlive = me.isAlive ?? processAlive;
     const file = path.join(this.deps.dir, WRITER_FILE);
     await fs.promises.mkdir(this.deps.dir, { recursive: true });
+    const newToken = this.deps.newToken ?? (() => crypto.randomUUID());
     for (let attempt = 0; attempt < 3; attempt++) {
+      // A new token for every attempt: a staging name that exists already is never opened again.
+      const token = newToken();
       const seen = await this.readClaim(file);
       const holder = seen.kind === 'held' ? seen.claim : null;
-      if (holder !== null && !(await this.mayTakeOver(holder, me, isAlive))) {
-        throw new Error(`another recorder (${holder.host}, pid ${holder.pid}) is writing ${this.deps.dir}`);
+      if (holder !== null) {
+        const verdict = await this.mayTakeOver(holder, me, isAlive);
+        if (verdict === 'refuse') {
+          throw new Error(
+            `another recorder (${holder.host}, pid ${holder.pid}) is writing ${this.deps.dir}; if that process is not a recorder, remove ${file}`
+          );
+        }
+        if (verdict === 'observe') await this.requireQuiet(file, seen.raw, holder);
       }
-      const claim: WriterClaim = { host: me.host, pid: me.pid, t: this.deps.now() };
-      const tmp = `${file}.${me.pid}.tmp`;
-      const handle = await fs.promises.open(tmp, 'w');
+      const claim: WriterClaim = { host: me.host, pid: me.pid, t: this.deps.now(), token };
+      const tmp = `${file}.${me.host.replace(/[^A-Za-z0-9_.-]/g, '_')}.${me.pid}.${token}.tmp`;
+      let again = false;
+      // Only a staging file this attempt created is removed: a name that existed already is someone else's.
+      let created = false;
       try {
-        await handle.writeFile(JSON.stringify(claim));
-        await handle.sync();
-      } finally {
-        await handle.close();
-      }
-      try {
+        const handle = await fs.promises.open(tmp, 'wx');
+        created = true;
+        try {
+          await handle.writeFile(JSON.stringify(claim));
+          await handle.sync();
+        } finally {
+          await handle.close();
+        }
         if (seen.kind === 'absent') {
           // Exclusive: of two first-ever claims at once exactly one link succeeds.
           await fs.promises.link(tmp, file);
-          await fs.promises.unlink(tmp);
+        } else if ((await this.readClaim(file)).raw !== seen.raw) {
+          // Someone replaced it since it was judged: look again instead of overwriting their claim.
+          again = true;
         } else {
           // A stale claim, or a file that cannot be read: replaced.
           await fs.promises.rename(tmp, file);
         }
       } catch (err) {
-        await fs.promises.unlink(tmp).catch(() => undefined);
-        if ((err as NodeJS.ErrnoException).code === 'EEXIST') continue; // Another writer claimed it first: look again.
-        throw err;
+        // Another writer claimed it first, or the staging name exists already (a new token is drawn next time).
+        if ((err as NodeJS.ErrnoException).code === 'EEXIST' && seen.kind === 'absent') again = true;
+        else throw err;
+      } finally {
+        if (created) await fs.promises.unlink(tmp).catch(() => undefined);
       }
+      if (again) continue;
       syncDir(this.deps.dir);
-      // Two writers that take over the same stale claim at the same moment both rename: the later one wins.
       const after = await this.readClaim(file);
-      if (after.kind === 'held' && after.claim.host === claim.host && after.claim.pid === claim.pid && after.claim.t === claim.t) return;
+      if (after.kind === 'held' && after.claim.token === token) {
+        this.token = token;
+        this.lost = false;
+        return;
+      }
       throw new Error(`another recorder took over ${this.deps.dir} at the same moment`);
     }
     throw new Error(`another recorder keeps claiming ${this.deps.dir}`);
   }
 
-  private async readClaim(file: string): Promise<{ kind: 'absent' } | { kind: 'unreadable' } | { kind: 'held'; claim: WriterClaim }> {
+  private async readClaim(file: string): Promise<ClaimRead> {
     let text: string;
     try {
       text = await fs.promises.readFile(file, 'utf8');
     } catch (err) {
-      return (err as NodeJS.ErrnoException).code === 'ENOENT' ? { kind: 'absent' } : { kind: 'unreadable' };
+      return (err as NodeJS.ErrnoException).code === 'ENOENT' ? { kind: 'absent', raw: null } : { kind: 'unreadable', raw: null };
     }
-    try {
-      const parsed: unknown = JSON.parse(text);
-      if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return { kind: 'unreadable' };
-      const { host, pid, t } = parsed as Record<string, unknown>;
-      if (typeof host !== 'string' || typeof pid !== 'number' || typeof t !== 'number') return { kind: 'unreadable' };
-      return { kind: 'held', claim: { host, pid, t } };
-    } catch {
-      return { kind: 'unreadable' };
-    }
+    return parseClaim(text);
   }
 
-  private async mayTakeOver(holder: WriterClaim, me: WriterIdentity, isAlive: (pid: number) => boolean): Promise<boolean> {
-    if (holder.host === me.host && holder.pid === me.pid) return true;
+  private async mayTakeOver(holder: WriterClaim, me: WriterIdentity, isAlive: (pid: number) => boolean): Promise<'take' | 'observe' | 'refuse'> {
+    if (holder.host === me.host) {
+      // The same pid on the same host is this process or a restart of its container: a second live
+      // process of one pid namespace cannot have it.
+      if (holder.pid === me.pid) return 'take';
+      return isAlive(holder.pid) ? 'refuse' : 'take';
+    }
     const now = this.deps.now();
     const stale = this.cfg.claimStaleAfterMs;
     const beat = await this.readHeartbeat<{ t: number; stopped?: unknown }>();
     const aliveByBeat = beat !== null && beat.stopped !== true && now - beat.t < stale;
     const aliveByClaim = (beat === null || beat.t < holder.t) && now - holder.t < stale;
-    if (!aliveByBeat && !aliveByClaim) return true;
-    return holder.host === me.host && !isAlive(holder.pid);
+    return aliveByBeat || aliveByClaim ? 'refuse' : 'observe';
+  }
+
+  /** Throws when the claim of another host or its heartbeat changes within `claimObserveMs`: its writer is alive. */
+  private async requireQuiet(file: string, claimRaw: string | null, holder: WriterClaim): Promise<void> {
+    if (this.cfg.claimObserveMs <= 0) return;
+    const beatFile = path.join(this.deps.dir, 'heartbeat.json');
+    const readBeat = () => fs.promises.readFile(beatFile, 'utf8').catch(() => null);
+    const beatBefore = await readBeat();
+    await (this.deps.sleep ?? defaultSleep)(this.cfg.claimObserveMs);
+    const claimAfter = (await this.readClaim(file)).raw;
+    const beatAfter = await readBeat();
+    if (claimAfter !== claimRaw || beatAfter !== beatBefore) {
+      throw new Error(`another recorder (${holder.host}, pid ${holder.pid}) is still writing ${this.deps.dir}`);
+    }
+  }
+
+  /** True while this writer still holds the folder (or never claimed it). Stops all writing when it does not. */
+  private async stillOwner(): Promise<boolean> {
+    if (this.token === null) return true;
+    if (this.lost) return false;
+    const file = path.join(this.deps.dir, WRITER_FILE);
+    let read = await this.readClaim(file);
+    if (read.kind === 'unreadable' && read.raw === null) {
+      // The file could not be read at all (EIO, EMFILE): one more look before the folder is called lost.
+      await (this.deps.sleep ?? defaultSleep)(this.cfg.claimRereadMs);
+      read = await this.readClaim(file);
+    }
+    if (read.kind === 'held' && read.claim.token === this.token) return true;
+    this.loseFolder(read.kind);
+    return false;
+  }
+
+  private stillOwnerSync(): boolean {
+    if (this.token === null) return true;
+    if (this.lost) return false;
+    const file = path.join(this.deps.dir, WRITER_FILE);
+    const readOnce = (): ClaimRead => {
+      try {
+        return parseClaim(fs.readFileSync(file, 'utf8'));
+      } catch (err) {
+        return (err as NodeJS.ErrnoException).code === 'ENOENT' ? { kind: 'absent', raw: null } : { kind: 'unreadable', raw: null };
+      }
+    };
+    let read = readOnce();
+    if (read.kind === 'unreadable' && read.raw === null) {
+      (this.deps.syncSleep ?? defaultSyncSleep)(this.cfg.claimRereadMs);
+      read = readOnce();
+    }
+    if (read.kind === 'held' && read.claim.token === this.token) return true;
+    this.loseFolder(read.kind);
+    return false;
+  }
+
+  /** Another writer holds the folder, or its claim cannot be read: write nothing more, and ask the caller to stop. */
+  private loseFolder(why: string): void {
+    if (this.lost) return;
+    this.lost = true;
+    this.deps.log('writer-lost', { dir: this.deps.dir, claim: why });
+    for (const stream of this.open.values()) {
+      // Left as .tmp files, truncated: the writer that holds the folder now recovers them.
+      stream.ending = true;
+      stream.pending = '';
+      stream.gz?.unpipe();
+      stream.gz?.destroy();
+      stream.out?.destroy();
+    }
+    this.open.clear();
+    this.deps.onFatal?.('writer-lost');
   }
 
   /** True when `tmp` is one file with a published name beside it. */
@@ -528,13 +757,36 @@ export class HourlyGzipSink {
   checkDisk(): Promise<void> {
     if (this.diskChecking) return this.diskChecking;
     this.lastDiskCheckAt = this.deps.now();
-    this.diskChecking = this.doCheckDisk().finally(() => {
+    const gen = ++this.probeGen;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    // A reading that never returns is a failed reading: rows must not wait for it, nor closeAll.
+    const timeout = new Promise<void>((resolve) => {
+      timer = setTimeout(() => {
+        if (gen === this.probeGen) {
+          this.probeGen++;
+          this.noteProbeFailed(new Error(`statfs did not return within ${this.cfg.probeTimeoutMs} ms`));
+        }
+        resolve();
+      }, this.cfg.probeTimeoutMs);
+      (timer as { unref?: () => void }).unref?.();
+    });
+    this.diskChecking = Promise.race([this.doCheckDisk(gen), timeout]).finally(() => {
+      clearTimeout(timer);
       this.diskChecking = null;
     });
     return this.diskChecking;
   }
 
-  private async doCheckDisk(): Promise<void> {
+  /** Fail closed: free space is unknown, so no row is written until a probe succeeds. */
+  private noteProbeFailed(err: unknown): void {
+    this.logError('statfs-error', { error: errorText(err) });
+    if (this.blocked === null) {
+      this.blocked = { reason: 'disk-probe-failed', since: this.deps.now(), startup: false, refused: 0 };
+      this.deps.log('disk-probe-failed', {});
+    }
+  }
+
+  private async doCheckDisk(gen: number): Promise<void> {
     if (this.cfg.minFreeBytes <= 0) return;
     let free: number;
     try {
@@ -544,27 +796,38 @@ export class HourlyGzipSink {
       free = Number(st.bavail) * Number(st.bsize);
       if (!Number.isFinite(free)) throw new Error('statfs returned a non-number');
     } catch (err) {
-      // Keep the previous state: a failed probe is not a reason to start or stop writing.
-      this.logError('statfs-error', { error: errorText(err) });
+      if (gen === this.probeGen) this.noteProbeFailed(err);
       return;
     }
+    // This reading was given up on (its timeout fired): its answer is not trusted any more.
+    if (gen !== this.probeGen) return;
     const now = this.deps.now();
     this.freeBytes = free;
-    if (this.diskOk && free < this.cfg.minFreeBytes) {
-      this.diskOk = false;
-      this.diskFloorSince = now;
-      this.deps.log('disk-floor-start', { freeGb: this.freeGb, floorGb: this.cfg.minFreeBytes / 1024 ** 3 });
-    } else if (!this.diskOk && free >= this.cfg.minFreeBytes * 1.05) {
-      this.endDiskFloor(now);
+    const floor = this.cfg.minFreeBytes;
+    const block = this.blocked;
+    if (block === null) {
+      if (free < floor) this.startFloor(now);
+    } else if (block.reason === 'disk-floor') {
+      if (free >= floor * 1.05) this.endBlock(now);
+    } else {
+      // The probe works again: the span without a reading ends, and the floor starts if the reading is low.
+      this.endBlock(now);
+      if (free < floor) this.startFloor(now);
     }
   }
 
-  private endDiskFloor(now: number): void {
-    const from = this.diskFloorSince ?? now;
-    this.diskOk = true;
-    this.diskFloorSince = null;
-    this.deps.log('disk-floor-over', { freeGb: this.freeGb, rowsRefused: this.diskDropped });
-    this.deps.onGap({ reason: 'disk-floor', from, to: now });
+  private startFloor(now: number): void {
+    this.blocked = { reason: 'disk-floor', since: now, startup: false, refused: 0 };
+    this.deps.log('disk-floor-start', { freeGb: this.freeGb, floorGb: this.cfg.minFreeBytes / 1024 ** 3 });
+  }
+
+  private endBlock(now: number): void {
+    const block = this.blocked;
+    if (block === null) return;
+    this.blocked = null;
+    if (block.reason === 'disk-floor') this.deps.log('disk-floor-over', { freeGb: this.freeGb, rowsRefused: this.diskDropped });
+    // The wait for the first reading is a loss only if a row was refused in it.
+    if (!(block.startup && block.refused === 0)) this.deps.onGap({ reason: block.reason, from: block.since, to: now });
   }
 
   /**
@@ -574,7 +837,12 @@ export class HourlyGzipSink {
   write(stream: string, ts: number, row: object): boolean {
     if (!STREAM_NAME.test(stream)) throw new Error('invalid stream name: ' + stream);
     const now = this.deps.now();
-    if (!this.diskOk) {
+    if (this.lost) {
+      this.dropped++;
+      return false;
+    }
+    if (this.blocked !== null) {
+      this.blocked.refused++;
       this.diskDropped++;
       return false;
     }
@@ -588,6 +856,10 @@ export class HourlyGzipSink {
     }
     const hourStart = Math.floor(ts / HOUR_MS) * HOUR_MS;
     const entry = this.openStream(stream, hourStart, now);
+    if (entry === null) {
+      this.dropped++;
+      return false;
+    }
     if (entry.failure || !entry.gz || !entry.out) {
       this.dropped++;
       // A file that fails as it is opened loses this row too, stamped before the failure.
@@ -613,6 +885,7 @@ export class HourlyGzipSink {
       entry.dropped = 0;
     }
     entry.pending += `${JSON.stringify(row)}\n`;
+    entry.pendingRows++;
     if (entry.firstRowTs === null || ts < entry.firstRowTs) entry.firstRowTs = ts;
     this.accepted++;
     if (entry.pending.length >= this.cfg.pushBytes) this.push(entry, now);
@@ -631,10 +904,11 @@ export class HourlyGzipSink {
     if (now - this.lastFlushAt >= this.cfg.flushEveryMs) {
       this.lastFlushAt = now;
       for (const stream of this.open.values()) {
-        if (!stream.ending && !stream.failure) stream.gz?.flush(zlib.constants.Z_SYNC_FLUSH);
+        if (!stream.ending && !stream.failure && !stream.probing) stream.gz?.flush(zlib.constants.Z_SYNC_FLUSH);
       }
     }
-    if (now - this.lastDiskCheckAt >= this.cfg.diskCheckEveryMs) void this.checkDisk();
+    // A wall clock that stepped back must not delay the next reading.
+    if (now - this.lastDiskCheckAt >= this.cfg.diskCheckEveryMs || now < this.lastDiskCheckAt) void this.checkDisk();
   }
 
   /** Closes and publishes every open file, and waits for the line and heartbeat writes. Always resolves. */
@@ -642,11 +916,11 @@ export class HourlyGzipSink {
     for (const stream of [...this.open.values()]) if (!stream.ending) this.beginClose(stream);
     await Promise.all([...this.closing]);
     for (const name of [...this.cooling.keys()]) this.settleCooling(name, this.deps.now());
-    if (!this.diskOk && this.diskFloorSince !== null) {
+    if (this.blocked !== null && !(this.blocked.startup && this.blocked.refused === 0)) {
       // The span is still open at shutdown: report it up to now.
       const now = this.deps.now();
-      this.deps.onGap({ reason: 'disk-floor', from: this.diskFloorSince, to: now });
-      this.diskFloorSince = now;
+      this.deps.onGap({ reason: this.blocked.reason, from: this.blocked.since, to: now });
+      this.blocked.since = now;
     }
     await this.fileChain;
   }
@@ -660,8 +934,20 @@ export class HourlyGzipSink {
   appendLine(fileName: string, row: object): void {
     if (!LINE_FILE_NAME.test(fileName)) throw new Error('invalid line file name: ' + fileName);
     const file = path.join(this.deps.dir, fileName);
+    // Below half the floor even the ledgers stop: the line is counted, and the heartbeat tells.
+    if (this.lost || (this.blocked?.reason === 'disk-floor' && this.freeBytes !== null && this.freeBytes < this.cfg.minFreeBytes / 2)) {
+      if (!this.refusedRows.has(row)) {
+        this.refusedRows.add(row);
+        this.ledgerDropped++;
+      }
+      this.endedFiles.delete(fileName);
+      this.lineErrors++;
+      this.deps.onLineError?.(fileName, row);
+      return;
+    }
     this.enqueueFile(
       async () => {
+        if (!(await this.stillOwner())) throw new WriterLostError();
         await fs.promises.mkdir(this.deps.dir, { recursive: true });
         const handle = await fs.promises.open(file, 'a+');
         try {
@@ -684,7 +970,8 @@ export class HourlyGzipSink {
         this.endedFiles.delete(fileName);
         this.lineErrors++;
         this.deps.onLineError?.(fileName, row);
-      }
+      },
+      row
     );
   }
 
@@ -696,6 +983,7 @@ export class HourlyGzipSink {
   writeHeartbeat(heartbeat: { t: number } | (() => { t: number }), onResult?: (ok: boolean) => void): void {
     const file = path.join(this.deps.dir, 'heartbeat.json');
     this.enqueueFile(async () => {
+      if (!(await this.stillOwner())) throw new WriterLostError();
       const value = typeof heartbeat === 'function' ? heartbeat() : heartbeat;
       await fs.promises.mkdir(this.deps.dir, { recursive: true });
       const tmp = `${file}.tmp`;
@@ -726,11 +1014,30 @@ export class HourlyGzipSink {
 
   // --- Internals -----------------------------------------------------------
 
-  private enqueueFile(task: () => Promise<void>, event: string, onError?: () => void): void {
-    this.fileChain = this.fileChain.then(task).catch((err) => {
-      this.logError(event, { error: errorText(err) });
+  private enqueueFile(task: () => Promise<void>, event: string, onError?: () => void, row?: object): void {
+    if (this.queuedTasks >= this.cfg.maxQueuedFileTasks) {
+      // A file operation is stalled and its queue is full: this write is a counted loss, not more memory.
+      if (row === undefined || !this.refusedRows.has(row)) {
+        if (row !== undefined) this.refusedRows.add(row);
+        this.queueDropped++;
+        if (this.queueDropped === 1 || this.queueDropped % 1_000 === 0) {
+          this.deps.log('file-queue-full', { dropped: this.queueDropped, limit: this.cfg.maxQueuedFileTasks });
+        }
+      }
       onError?.();
-    });
+      return;
+    }
+    this.queuedTasks++;
+    this.fileChain = this.fileChain
+      .then(task)
+      .catch((err) => {
+        // The loss of the folder was logged once when it was found.
+        if (!(err instanceof WriterLostError)) this.logError(event, { error: errorText(err) });
+        onError?.();
+      })
+      .finally(() => {
+        this.queuedTasks--;
+      });
   }
 
   /** The first twenty errors are logged, then every hundredth, so a long failure stays visible. */
@@ -750,19 +1057,20 @@ export class HourlyGzipSink {
   }
 
   private push(stream: OpenStream, now: number): void {
-    if (!stream.pending || !stream.gz || stream.failure) return;
+    if (!stream.pending || !stream.gz || stream.failure || stream.probing) return;
     const text = stream.pending;
     stream.pending = '';
+    stream.pendingRows = 0;
     stream.lastPushAt = now;
     stream.gz.write(text);
   }
 
-  private openStream(name: string, hourStart: number, now: number): OpenStream {
+  /** The stream for a row, or null when this writer no longer holds the folder (checked before a new file is created). */
+  private openStream(name: string, hourStart: number, now: number): OpenStream | null {
     const key = `${name}|${hourStart}`;
     const existing = this.open.get(key);
     if (existing) return existing;
-    // A new hour file: refresh the free-space reading (used from the next row on).
-    if (now - this.lastDiskCheckAt > 5_000) void this.checkDisk();
+    if (!this.stillOwnerSync()) return null;
 
     const finalPath = hourFilePath(this.deps.dir, name, hourStart);
     let resolveClosed: () => void = () => undefined;
@@ -774,6 +1082,9 @@ export class HourlyGzipSink {
       gz: null,
       out: null,
       pending: '',
+      pendingRows: 0,
+      probing: false,
+      probe: null,
       lastPushAt: now,
       ending: false,
       firstRowTs: null,
@@ -785,6 +1096,11 @@ export class HourlyGzipSink {
       dropped: 0,
     };
     this.open.set(key, stream);
+    // A new hour file: its rows wait in memory until a free-space reading taken now has returned.
+    if (this.cfg.minFreeBytes > 0) {
+      stream.probing = true;
+      stream.probe = this.checkDisk().then(() => this.releaseProbe(stream));
+    }
     try {
       fs.mkdirSync(path.dirname(finalPath), { recursive: true });
       const out = this.deps.openFile ? this.deps.openFile(stream.tmpPath) : fs.createWriteStream(stream.tmpPath);
@@ -805,6 +1121,23 @@ export class HourlyGzipSink {
       resolveClosed();
     }
     return stream;
+  }
+
+  /** The probe of a new hour file has returned: its waiting rows are written, or dropped when the floor is on. */
+  private releaseProbe(stream: OpenStream): void {
+    stream.probing = false;
+    if (this.blocked !== null) {
+      if (stream.pendingRows > 0) {
+        this.diskDropped += stream.pendingRows;
+        this.blocked.refused += stream.pendingRows;
+        if (stream.firstRowTs !== null) this.blocked.since = Math.min(this.blocked.since, stream.firstRowTs);
+      }
+      stream.pending = '';
+      stream.pendingRows = 0;
+      stream.firstRowTs = null;
+    } else if (!stream.ending && stream.pending.length >= this.cfg.pushBytes) {
+      this.push(stream, this.deps.now());
+    }
   }
 
   private fail(stream: OpenStream, err: unknown): void {
@@ -835,6 +1168,7 @@ export class HourlyGzipSink {
   }
 
   private async finish(stream: OpenStream): Promise<void> {
+    if (stream.probe) await stream.probe;
     if (stream.dropStart !== null) {
       this.deps.onGap({ reason: 'backpressure', from: stream.dropStart, to: this.deps.now(), stream: stream.name });
       stream.dropStart = null;
@@ -855,13 +1189,37 @@ export class HourlyGzipSink {
       await this.quarantine(stream);
       return;
     }
+    if (!(await this.stillOwner())) {
+      // Not ours any more: leave the file as it is for the writer that holds the folder.
+      this.failing.delete(stream);
+      return;
+    }
     try {
       const target = await this.publish(stream);
       if (target !== stream.finalPath) this.deps.log('part-file', { file: target });
+      if (this.cfg.partsLedger) await this.notePart(stream, target);
     } catch (err) {
       this.fail(stream, err);
       await this.quarantine(stream);
     }
+  }
+
+  /** One line in `parts.jsonl` for a part that was just published. A part that cannot be read back is listed without its content. */
+  private async notePart(stream: OpenStream, target: string): Promise<void> {
+    let content: { rows: number | null; sha256: string | null } = { rows: null, sha256: null };
+    try {
+      content = await describePart(target);
+    } catch (err) {
+      this.deps.log('part-hash-error', { file: target, error: errorText(err) });
+    }
+    this.appendLine('parts.jsonl', {
+      t: this.deps.now(),
+      stream: stream.name,
+      hour: stream.hourStart,
+      file: this.relative(target),
+      rows: content.rows,
+      sha256: content.sha256,
+    });
   }
 
   /** A failed stream's file is never published: it is kept as `.failed-<ms>` and the span is reported. */

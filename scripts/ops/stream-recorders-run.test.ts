@@ -50,6 +50,10 @@ function setupHarness(): Harness {
     'done',
     'printf -- "--END--\\n" >> "$FAKE_DOCKER_LOG"',
     'if [ "${1:-}" = "container" ] && [ "${2:-}" = "inspect" ]; then',
+    '  if [ "${3:-}" = "--format" ]; then',
+    '    if [ -n "${FAKE_INSPECT_OUT+x}" ]; then printf "%s\\n" "$FAKE_INSPECT_OUT"; exit 0; fi',
+    '    exit 1',
+    '  fi',
     '  if [ "${FAKE_EXISTS:-0}" = "1" ]; then',
     '    exit 0',
     '  fi',
@@ -131,6 +135,8 @@ describe('stream-recorders-run.sh', { timeout: 30_000 }, () => {
         'stream-recorder-bybit-liquidation',
         '--restart',
         'unless-stopped',
+        '--label',
+        'stream-recorder=bybit-liquidation',
         '--cpuset-cpus',
         '7',
         '--memory',
@@ -253,12 +259,16 @@ describe('stream-recorders-run.sh', { timeout: 30_000 }, () => {
     expect(res.status).toBe(0);
   });
 
-  it('stop calls docker stop then docker rm, and does not call rm if stop fails', () => {
+  const INSPECT = ['container', 'inspect', '--format', '{{.Name}}|{{ index .Config.Labels "stream-recorder" }}', 'stream-recorder-bybit-liquidation'];
+  const OWN = { FAKE_INSPECT_OUT: '/stream-recorder-bybit-liquidation|bybit-liquidation' };
+
+  it('stop checks the exact name and the label, then calls docker stop then docker rm, and does not call rm if stop fails', () => {
     const h = setupHarness();
-    const res = runScript(h, ['bybit-liquidation', 'stop']);
+    const res = runScript(h, ['bybit-liquidation', 'stop'], OWN);
 
     expect(res.status).toBe(0);
     expect(res.calls).toEqual([
+      INSPECT,
       ['stop', '-t', '30', 'stream-recorder-bybit-liquidation'],
       ['rm', 'stream-recorder-bybit-liquidation'],
     ]);
@@ -270,17 +280,56 @@ describe('stream-recorders-run.sh', { timeout: 30_000 }, () => {
         '#!/bin/bash',
         'for arg in "$@"; do printf "%s\\n" "$arg" >> "$FAKE_DOCKER_LOG"; done',
         'printf -- "--END--\\n" >> "$FAKE_DOCKER_LOG"',
+        'if [ "${1:-}" = "container" ]; then printf "%s\\n" "$FAKE_INSPECT_OUT"; exit 0; fi',
         'if [ "${1:-}" = "stop" ]; then exit 42; fi',
         'exit 0',
         '',
       ].join('\n')
     );
     fs.chmodSync(path.join(h.binDir, 'docker'), 0o755);
-    const resFail = runScript(h, ['bybit-liquidation', 'stop']);
+    const resFail = runScript(h, ['bybit-liquidation', 'stop'], OWN);
     expect(resFail.status).toBe(42);
     expect(resFail.calls).toEqual([
+      INSPECT,
       ['stop', '-t', '30', 'stream-recorder-bybit-liquidation'],
     ]);
+  });
+
+  it.each([
+    ['a container without the label', '/stream-recorder-bybit-liquidation|'],
+    ['a container with another label', '/stream-recorder-bybit-liquidation|hyperliquid-trades'],
+    ['another container whose name only contains it', '/x-stream-recorder-bybit-liquidation|bybit-liquidation'],
+  ])('stop refuses %s and stops and removes nothing', (_name, out) => {
+    const h = setupHarness();
+    const res = runScript(h, ['bybit-liquidation', 'stop'], { FAKE_INSPECT_OUT: out });
+    expect(res.status).toBe(64);
+    expect(res.stderr).toContain('nothing stopped');
+    expect(res.calls).toEqual([INSPECT]);
+  });
+
+  it('stop refuses when there is no container of that name', () => {
+    const h = setupHarness();
+    const res = runScript(h, ['bybit-liquidation', 'stop']);
+    expect(res.status).toBe(64);
+    expect(res.calls).toEqual([INSPECT]);
+  });
+
+  it('start refuses an output path that is a file, and a floor that is negative or not a whole number, before any docker call', () => {
+    const h = setupHarness();
+    fs.writeFileSync(path.join(h.outDir, 'bybit-liquidation'), 'a file');
+    const asFile = runScript(h, ['bybit-liquidation', 'start']);
+    expect(asFile.status).toBe(64);
+    expect(asFile.stderr).toContain('is not a directory');
+    expect(asFile.calls).toEqual([]);
+    fs.rmSync(path.join(h.outDir, 'bybit-liquidation'));
+
+    for (const floor of ['-5', 'abc', '1.5', '10 GB']) {
+      const res = runScript(h, ['bybit-liquidation', 'start'], { STREAM_RECORDERS_MIN_FREE_GB: floor });
+      expect(res.status, `floor ${JSON.stringify(floor)}`).toBe(64);
+      expect(res.stderr).toContain('whole number');
+      expect(res.calls).toEqual([]);
+    }
+    expect(runScript(h, ['bybit-liquidation', 'start']).status).toBe(0);
   });
 
   it('status runs docker ps then docker logs', () => {
@@ -345,7 +394,7 @@ describe('stream-recorders-run.sh', { timeout: 30_000 }, () => {
     ]);
   });
 
-  it('check --json passes --json last and uses --cpuset-cpus 0-6 and --network none', () => {
+  it('check --json passes --json last and uses one core, 6, and --network none', () => {
     const h = setupHarness();
     const res = runScript(h, ['bybit-liquidation', 'check', '--json']);
 
@@ -357,7 +406,7 @@ describe('stream-recorders-run.sh', { timeout: 30_000 }, () => {
     expect(call).toContain('--network');
     expect(call[call.indexOf('--network') + 1]).toBe('none');
     expect(call).toContain('--cpuset-cpus');
-    expect(call[call.indexOf('--cpuset-cpus') + 1]).toBe('0-6');
+    expect(call[call.indexOf('--cpuset-cpus') + 1]).toBe('6');
     expect(call).toContain(`${h.outDir}:/out:ro`);
     expect(call.slice(-7)).toEqual([
       'node',
@@ -368,6 +417,26 @@ describe('stream-recorders-run.sh', { timeout: 30_000 }, () => {
       '/out/bybit-liquidation',
       '--json',
     ]);
+  });
+
+  it('check accepts a cpuset override inside 6-7 and refuses any other unless STREAM_CHECK_ANY_CPUSET=1', () => {
+    const h = setupHarness();
+    const cpusOf = (res: ReturnType<typeof runScript>) => res.calls[0][res.calls[0].indexOf('--cpuset-cpus') + 1];
+    for (const ok of ['6', '7', '6-7']) {
+      const res = runScript(h, ['bybit-liquidation', 'check'], { STREAM_CHECK_CPUSET: ok });
+      expect(res.status).toBe(0);
+      expect(cpusOf(res)).toBe(ok);
+      fs.rmSync(h.logFile, { force: true });
+    }
+    for (const bad of ['0-6', '0', '5', '0-7', '6,0']) {
+      const res = runScript(h, ['bybit-liquidation', 'check'], { STREAM_CHECK_CPUSET: bad });
+      expect(res.status, bad).toBe(64);
+      expect(res.stderr).toContain('STREAM_CHECK_CPUSET must be 6, 7 or 6-7');
+      expect(res.calls).toEqual([]);
+    }
+    const forced = runScript(h, ['bybit-liquidation', 'check'], { STREAM_CHECK_CPUSET: '0-6', STREAM_CHECK_ANY_CPUSET: '1' });
+    expect(forced.status).toBe(0);
+    expect(cpusOf(forced)).toBe('0-6');
   });
 
   it('unknown name, unknown command, and start extra exit 64 without calling docker', () => {

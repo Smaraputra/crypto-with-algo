@@ -402,6 +402,67 @@ describe('gaps, silences, refused, neverSubscribed, torn lines, and problems', (
     expect(report.ok).toBe(false);
   });
 
+  describe('an outage gap is judged against the coins in force at its time', () => {
+    const holeStart = H10 + 10 * 60_000;
+    const holeEnd = H10 + 15 * 60_000;
+    let tid = 0;
+
+    /** BTC trades every 20 s outside the hole: the feed is alive, so only the hole needs explaining. */
+    function writeFeedWithHole(): void {
+      const rows: Array<{ t: number; raw: string }> = [];
+      for (let t = H10 + 10_000; t < H11; t += 20_000) {
+        if (t >= holeStart && t < holeEnd) continue;
+        rows.push(tradeFrame(t, [{ coin: 'BTC', tid: ++tid, time: t }]));
+      }
+      writeDataFile(H10, rows);
+    }
+
+    it('S1. a coin listed after the outage in the same window does not make the outage unexplained', async () => {
+      appendJsonl('universe.jsonl', [
+        { t: H10, event: 'start', carriedFrom: null },
+        { t: H10, event: 'universe', symbols: ['BTC', 'ETH'], added: ['BTC', 'ETH'], removed: [] },
+        { t: H10, event: 'subscribed', symbols: ['BTC', 'ETH'] },
+        { t: H10 + 40 * 60_000, event: 'universe', symbols: ['BTC', 'ETH', 'SOL'], added: ['SOL'], removed: [] },
+        { t: H10 + 40 * 60_000, event: 'subscribed', symbols: ['SOL'] },
+      ] satisfies UniverseLine[]);
+      writeFeedWithHole();
+      // The recorder wrote this gap with the list in force when the outage ended: BTC and ETH.
+      appendJsonl('gaps.jsonl', [
+        { t: holeEnd, reason: 'disconnect', conn: 0, symbols: ['BTC', 'ETH'], from: holeStart, to: holeEnd },
+      ] satisfies RecorderGap[]);
+
+      const report = await buildReport(dir, H10, H11, STALE_AFTER_MS);
+      expect(report.unexplained).toEqual([]);
+      expect(report.canarySilences).toEqual([]);
+      expect(report.gapUnionMs).toBe(5 * 60_000);
+      expect(report.ok).toBe(true);
+    });
+
+    it('S1. a coin that left during the outage is not required in the gap, a coin that stayed still is', async () => {
+      appendJsonl('universe.jsonl', [
+        { t: H10, event: 'start', carriedFrom: null },
+        { t: H10, event: 'universe', symbols: ['BTC', 'ETH', 'DOGE'], added: ['BTC', 'ETH', 'DOGE'], removed: [] },
+        { t: H10, event: 'subscribed', symbols: ['BTC', 'ETH', 'DOGE'] },
+        { t: H10 + 12 * 60_000, event: 'universe', symbols: ['BTC', 'ETH'], added: [], removed: ['DOGE'] },
+      ] satisfies UniverseLine[]);
+      writeFeedWithHole();
+      appendJsonl('gaps.jsonl', [
+        { t: holeEnd, reason: 'disconnect', conn: 0, symbols: ['BTC', 'ETH'], from: holeStart, to: holeEnd },
+      ] satisfies RecorderGap[]);
+      const removedOk = await buildReport(dir, H10, H11, STALE_AFTER_MS);
+      expect(removedOk.unexplained).toEqual([]);
+
+      // The same outage naming only BTC leaves ETH, which stayed, unaccounted for.
+      fs.rmSync(path.join(dir, 'gaps.jsonl'));
+      appendJsonl('gaps.jsonl', [
+        { t: holeEnd, reason: 'disconnect', conn: 0, symbols: ['BTC'], from: holeStart, to: holeEnd },
+      ] satisfies RecorderGap[]);
+      const missing = await buildReport(dir, H10, H11, STALE_AFTER_MS);
+      expect(missing.unexplained).toEqual([{ from: expect.any(Number), to: expect.any(Number), ms: expect.any(Number) }]);
+      expect(missing.ok).toBe(false);
+    });
+  });
+
   it('tracks refused coins > maxSilenceMs and neverSubscribed respecting start/listing grace', async () => {
     const recent = H11 - 10_000;
     appendJsonl('universe.jsonl', [

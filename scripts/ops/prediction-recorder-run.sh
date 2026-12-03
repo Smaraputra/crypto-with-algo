@@ -26,6 +26,10 @@
 # Nothing here reads a secret: no env file is passed, and the container gets no key. It uses the
 # default bridge network only (no --network flag, no compose service).
 #
+# CPU: one named core (6, shared only with the stream checker). Cores 0 to 5 belong to registered
+# research jobs, core 7 to the stream recorders. PREDICTION_RECORDER_CPUSET must be 6, 7 or 6-7,
+# or PREDICTION_RECORDER_ANY_CPUSET=1 must be set.
+#
 # Disk: a run is skipped (exit 75) while the output disk has less than
 # PREDICTION_RECORDER_MIN_FREE_GB free (default 60).
 #
@@ -40,7 +44,7 @@ fi
 
 root="${RECORDERS_HOME:-$HOME/lighter-track/recorders}"
 image="${PREDICTION_RECORDER_IMAGE:-crypto-ops:stream-recorders}"
-cpus="${PREDICTION_RECORDER_CPUSET:-0-6}"
+cpus="${PREDICTION_RECORDER_CPUSET:-6}"
 min_free_gb="${PREDICTION_RECORDER_MIN_FREE_GB:-60}"
 out="$root/out"
 stamp="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
@@ -48,6 +52,23 @@ stamp="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 app="$(cd "$root/app" 2>/dev/null && pwd -P)"
 if [ -z "$app" ] || [ ! -f "$app/scripts/research/prediction-recorder.ts" ] || [ ! -d "$app/src" ] || [ ! -f "$app/tsconfig.json" ] || [ ! -d "$out" ] || [ ! -d "$root/locks" ]; then
   echo "$stamp prediction: missing app, scripts/research/prediction-recorder.ts, src, tsconfig.json, out or locks under $root" >&2
+  exit 64
+fi
+
+# One core outside the registered research jobs: cores 0 to 5 are theirs.
+if [ "${PREDICTION_RECORDER_ANY_CPUSET:-0}" != "1" ]; then
+  case "$cpus" in
+    6 | 7 | 6-7) ;;
+    *)
+      echo "$stamp prediction: PREDICTION_RECORDER_CPUSET must be 6, 7 or 6-7 (set PREDICTION_RECORDER_ANY_CPUSET=1 to override), got '$cpus'" >&2
+      exit 64
+      ;;
+  esac
+fi
+
+# A folder the container user cannot write would leave a run that fails inside the container, every hour.
+if [ ! -w "$out" ]; then
+  echo "$stamp prediction: $out is not writable by $(id -u)" >&2
   exit 64
 fi
 

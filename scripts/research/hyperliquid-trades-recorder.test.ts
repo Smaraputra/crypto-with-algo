@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -19,9 +20,11 @@ import {
   DEFAULT_TOP,
   HEARTBEAT_EVERY_MS,
   HL_INFO_URL,
+  FATAL_DEADLINE_MS,
   HL_WS_URL,
   HyperliquidTradesRecorder,
   INSTRUMENT_STREAM,
+  main,
   MAX_SUBSCRIPTIONS,
   MIN_KEPT_SHARE,
   parseArgs,
@@ -171,6 +174,11 @@ function ackAllSent(socket: ReturnType<FakeTapeSockets['last']>, except: Readonl
   }
 }
 
+const GB = 1024 ** 3;
+/** The floor of the default test recorder, far below what the fake statfs reports. */
+const PLENTY_FLOOR_BYTES = 1 * GB;
+const plentyOfSpace = async () => ({ bavail: 500 * GB, bsize: 1 });
+
 interface LogEntry {
   event: string;
   fields: Record<string, unknown>;
@@ -193,6 +201,7 @@ function makeRecorder(
     identity?: { host: string; pid: number };
     onFatal?: (reason: string) => void;
     canary?: boolean;
+    sinkConfig?: Record<string, number>;
   } = {}
 ) {
   const sockets = opts.sockets ?? new FakeTapeSockets();
@@ -204,14 +213,16 @@ function makeRecorder(
     log: (event, fields) => logs.push({ event, fields }),
     now: () => Date.now(),
     random: () => 0,
-    minFreeBytes: opts.minFreeBytes ?? 0,
+    // The fail-closed free-space probe runs in every test unless one names `minFreeBytes: 0`: a fake statfs
+    // reports plenty of space, so rows flow once the first reading has returned.
+    minFreeBytes: opts.minFreeBytes ?? PLENTY_FLOOR_BYTES,
+    statfs: opts.statfs ?? plentyOfSpace,
     // Real file times against a faked clock: the growth check is tested in stream-sink.test.ts.
-    sinkConfig: { liveFileWindowMs: 0 },
+    sinkConfig: { liveFileWindowMs: 0, ...opts.sinkConfig },
     ...(opts.top !== undefined ? { top: opts.top } : {}),
     ...(opts.dexes !== undefined ? { dexes: opts.dexes } : {}),
     ...(opts.coins !== undefined ? { coins: opts.coins } : {}),
     ...(opts.refreshEveryMs !== undefined ? { refreshEveryMs: opts.refreshEveryMs } : {}),
-    ...(opts.statfs !== undefined ? { statfs: opts.statfs } : {}),
     ...(opts.rev !== undefined ? { rev: opts.rev } : {}),
     ...(opts.monotonic !== undefined ? { monotonic: opts.monotonic } : {}),
     ...(opts.identity !== undefined ? { identity: opts.identity } : {}),
@@ -1397,6 +1408,8 @@ describe('HyperliquidTradesRecorder', () => {
       lagMsP99: null,
       lagMsMax: null,
       rowsRefused: 0,
+      linesRefused: 0,
+      linesWaiting: 0,
       diskFloor: false,
       freeGb: null,
       stopped: true,
@@ -1694,6 +1707,43 @@ describe('HyperliquidTradesRecorder unwritable gap file', { timeout: 30_000 }, (
   });
 });
 
+describe('HyperliquidTradesRecorder real retry of a long gap backlog', { timeout: 60_000 }, () => {
+  it('S2. 300,000 unwritten gap lines go through the real retry method without a RangeError, in linear time', async () => {
+    const { recorder } = makeRecorder({ sinkConfig: { maxQueuedFileTasks: 20 } });
+    await recorder.start();
+    const internals = recorder as unknown as {
+      lostGaps: object[];
+      retryingGaps: object[];
+      retryLostGaps: () => void;
+      sink: { drain: () => Promise<void> };
+    };
+    await internals.sink.drain();
+    internals.lostGaps = Array.from({ length: 300_000 }, (_, i) => ({
+      t: T0 + i,
+      reason: 'disconnect',
+      conn: 0,
+      symbols: null,
+      from: T0 + i,
+      to: T0 + i + 1,
+    }));
+    const startedAt = performance.now();
+    expect(() => internals.retryLostGaps()).not.toThrow();
+    await internals.sink.drain();
+    // The quadratic filter with includes needed minutes for this size.
+    expect(performance.now() - startedAt).toBeLessThan(20_000);
+    const written = readGaps().length;
+    expect(written).toBeGreaterThan(0);
+    expect(written).toBeLessThanOrEqual(20);
+    // What the queue took is on disk, the rest is back in the backlog (still unaccounted for), nothing is lost silently.
+    expect(internals.lostGaps.length + written).toBe(300_000);
+    expect(internals.retryingGaps).toEqual([]);
+    // M2: the heartbeat carries the lines refused (once each) and the lines that still wait.
+    expect(recorder.snapshot()).toMatchObject({ linesRefused: 300_000 - written, linesWaiting: 300_000 - written });
+    internals.lostGaps = [];
+    await recorder.stop('SIGTERM');
+  });
+});
+
 describe('HyperliquidTradesRecorder a recorder that can write nothing', { timeout: 30_000 }, () => {
   it('m7. asks to be stopped after ten failed heartbeats in a row, once, and a good heartbeat starts the count again', async () => {
     const fatal: string[] = [];
@@ -1913,6 +1963,39 @@ describe('HyperliquidTradesRecorder canary', { timeout: 30_000 }, () => {
     await recorder.stop('SIGTERM');
   });
 
+  it('S3. a removed coin\'s gap starts at the last canary trade when that is earlier than the last frame', async () => {
+    let dexCalls = 0;
+    const fetchFn: FetchFn = async (_u, init) => {
+      const req = JSON.parse(init.body) as { dex?: string };
+      if (req.dex === undefined) return { status: 200, text: async () => metaCtxBody(['BTC', 'ETH', 'SOL']) };
+      dexCalls++;
+      // Refresh 1 misses xyz:B once (held), refresh 2 five minutes later confirms it is gone.
+      return { status: 200, text: async () => metaCtxBody(dexCalls === 1 ? ['xyz:A', 'xyz:B'] : ['xyz:A']) };
+    };
+    const { recorder, sock } = await liveFeed({ fetchFn, refreshEveryMs: 600_000 });
+    const refreshTwoAt = T0 + 600_000 + REFRESH_RETRY_MS;
+    let lastCanaryTrade = 0;
+    // Canary trades until 100 s before the removal (inside the 120 s bound), then only pongs.
+    while (Date.now() < refreshTwoAt) {
+      await vi.advanceTimersByTimeAsync(20_000);
+      if (Date.now() <= refreshTwoAt - 100_000) {
+        trade(sock, 'BTC');
+        lastCanaryTrade = Date.now();
+      } else if (Date.now() < refreshTwoAt) {
+        sock.message(PONG);
+      }
+    }
+    await vi.advanceTimersByTimeAsync(10);
+    expect(dexCalls).toBe(3);
+    expect(sock.closed).toBe(false);
+    const removedAt = refreshTwoAt;
+    await recorder.stop('SIGTERM');
+
+    expect(lastCanaryTrade).toBe(refreshTwoAt - 100_000);
+    const removed = readGaps().filter((g) => g.reason === 'symbol-removed');
+    expect(removed).toEqual([expect.objectContaining({ symbols: ['xyz:B'], from: lastCanaryTrade, to: removedAt })]);
+  });
+
   it('without a canary coin in the list the silence limit stays what it was, and the heartbeat says so', async () => {
     const { recorder, sock } = await liveFeed({ coins: ['SOL'], dexes: ['xyz'] });
     expect(recorder.snapshot().canary).toBe(false);
@@ -1920,5 +2003,239 @@ describe('HyperliquidTradesRecorder canary', { timeout: 30_000 }, () => {
     expect(recorder.snapshot().coveredUntil).toBe(Date.now());
     expect(sock.closed).toBe(false);
     await recorder.stop('SIGTERM');
+  });
+});
+
+describe('HyperliquidTradesRecorder free-space probe and a lost folder (brief 11, S5)', { timeout: 30_000 }, () => {
+  const tradeOf = (coin: string, tid: number) => ({
+    channel: 'trades',
+    data: [{ coin, side: 'B', px: '1', sz: '1', time: Date.now(), hash: '0xabc', tid, users: ['0xa', '0xb'] }],
+  });
+
+  it('S5. the default test recorder runs the fail-closed probe: it reads free space and refuses rows until it has', async () => {
+    const calls: string[] = [];
+    const { recorder, sockets } = makeRecorder({
+      statfs: async (d) => {
+        calls.push(d);
+        return { bavail: 200 * GB, bsize: 1 };
+      },
+    });
+    await recorder.start();
+    const sock = sockets.last();
+    sock.open();
+    ackAllSent(sock);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(calls.length).toBeGreaterThan(0);
+    sock.message(tradeOf('BTC', 1));
+    expect(recorder.snapshot()).toMatchObject({ diskFloor: false, freeGb: 200, rowsRefused: 0, linesRefused: 0, linesWaiting: 0 });
+    await recorder.stop('SIGTERM');
+    expect(readPublishedRows<{ raw: string }>(DATA_STREAM).some((r) => r.raw.includes('"tid":1'))).toBe(true);
+  });
+
+  it('S5. a statfs that fails keeps the recorder running, refuses the rows and records a disk-probe-failed gap when it works again', async () => {
+    let failing = true;
+    const fatal: string[] = [];
+    const logs: LogEntry[] = [];
+    const { recorder, sockets } = makeRecorder({
+      logs,
+      onFatal: (r) => fatal.push(r),
+      statfs: async () => {
+        if (failing) throw new Error('statfs: EIO');
+        return { bavail: 200 * GB, bsize: 1 };
+      },
+    });
+    await recorder.start();
+    const sock = sockets.last();
+    sock.open();
+    ackAllSent(sock);
+    await vi.advanceTimersByTimeAsync(2_000);
+    const refusedAt = Date.now();
+    const refusedBefore = recorder.snapshot().rowsRefused;
+    sock.message(tradeOf('BTC', 1));
+    expect(recorder.snapshot()).toMatchObject({ diskFloor: true, rowsRefused: refusedBefore + 1, connected: true });
+    expect(logs.some((l) => l.event === 'statfs-error')).toBe(true);
+
+    failing = false;
+    for (let elapsed = 0; elapsed < 61_000; elapsed += 20_000) {
+      await vi.advanceTimersByTimeAsync(20_000);
+      sock.message('{"channel":"pong"}');
+    }
+    sock.message(tradeOf('BTC', 2));
+    await untilFs(() => readGaps().some((g) => g.reason === 'disk-probe-failed'));
+    const gap = readGaps().find((g) => g.reason === 'disk-probe-failed');
+    expect(gap?.from).toBeLessThanOrEqual(refusedAt);
+    expect(recorder.snapshot()).toMatchObject({ diskFloor: false, connected: true });
+    expect(fatal).toEqual([]);
+    await recorder.stop('SIGTERM');
+    const raws = readPublishedRows<{ raw: string }>(DATA_STREAM).map((r) => r.raw);
+    expect(raws.some((r) => r.includes('"tid":2'))).toBe(true);
+    expect(raws.some((r) => r.includes('"tid":1'))).toBe(false);
+  });
+
+  it('S5. a claim taken by another writer asks to be stopped once, and nothing more is written', async () => {
+    const fatal: string[] = [];
+    const { recorder, sockets } = makeRecorder({ onFatal: (r) => fatal.push(r), identity: { host: 'container-a', pid: 7 } });
+    await recorder.start();
+    const sock = sockets.last();
+    sock.open();
+    ackAllSent(sock);
+    await vi.advanceTimersByTimeAsync(2_000);
+    fs.writeFileSync(path.join(dir, 'writer.json'), JSON.stringify({ host: 'container-b', pid: 9, t: Date.now(), token: 'taken' }));
+    await vi.advanceTimersByTimeAsync(HEARTBEAT_EVERY_MS);
+    await untilFs(() => fatal.length > 0);
+    expect(fatal).toEqual(['writer-lost']);
+    const beatPath = path.join(dir, 'heartbeat.json');
+    const beatBefore = fs.existsSync(beatPath) ? fs.readFileSync(beatPath, 'utf8') : null;
+    sock.message(tradeOf('BTC', 5));
+    await vi.advanceTimersByTimeAsync(HEARTBEAT_EVERY_MS);
+    await recorder.stop('writer-lost');
+    expect(fatal).toEqual(['writer-lost']);
+    expect(fs.existsSync(beatPath) ? fs.readFileSync(beatPath, 'utf8') : null).toBe(beatBefore);
+    expect(fs.readFileSync(path.join(dir, 'writer.json'), 'utf8')).toContain('"token":"taken"');
+    expect(readPublishedRows<{ raw: string }>(DATA_STREAM).some((r) => r.raw.includes('"tid":5'))).toBe(false);
+  });
+});
+
+describe('HyperliquidTradesRecorder main (brief 11, S5, M3)', { timeout: 30_000 }, () => {
+  function mainHarness(extra: Partial<Parameters<typeof main>[1]> = {}) {
+    const sockets = new FakeTapeSockets();
+    const signals = new EventEmitter();
+    const exits: number[] = [];
+    const errors: string[] = [];
+    const lines: LogEntry[] = [];
+    const overrides = {
+      socketFactory: sockets.factory,
+      fetchFn: okFetch(),
+      statfs: plentyOfSpace,
+      signals,
+      exit: (code: number) => void exits.push(code),
+      logError: (line: string) => void errors.push(line),
+      log: (event: string, fields: Record<string, unknown>) => void lines.push({ event, fields }),
+      ...extra,
+    };
+    const result = main(['--out', dir, '--min-free-gb', '1', '--top', '2'], overrides);
+    let settled: number | null = null;
+    void result.then((code) => {
+      settled = code;
+    });
+    return { sockets, signals, exits, errors, lines, result, settled: () => settled };
+  }
+  const recorderDir = () => path.join(dir, RECORDER_DIR);
+
+  async function connected(h: ReturnType<typeof mainHarness>) {
+    // The recorder starts on real file operations: wait for its socket, not for fake time.
+    await untilFs(() => h.sockets.sockets.length > 0);
+    await vi.advanceTimersByTimeAsync(1_000);
+    const sock = h.sockets.last();
+    sock.open();
+    ackAllSent(sock);
+    await vi.advanceTimersByTimeAsync(2_000);
+    return sock;
+  }
+
+  it('a signal stops the recorder cleanly and main resolves 0, with the signal handlers removed', async () => {
+    const h = mainHarness();
+    const sock = await connected(h);
+    expect(h.signals.listenerCount('SIGTERM')).toBe(1);
+    expect(h.signals.listenerCount('SIGINT')).toBe(1);
+    h.signals.emit('SIGTERM', 'SIGTERM');
+    expect(await h.result).toBe(0);
+    expect(sock.closed).toBe(true);
+    expect(h.signals.listenerCount('SIGTERM')).toBe(0);
+    expect(h.signals.listenerCount('SIGINT')).toBe(0);
+    expect(h.exits).toEqual([]);
+    const beat = JSON.parse(fs.readFileSync(path.join(recorderDir(), 'heartbeat.json'), 'utf8')) as HyperliquidHeartbeat;
+    expect(beat.stopped).toBe(true);
+  });
+
+  it('a second signal while the stop is under way exits 1 at once', async () => {
+    const stop = vi.spyOn(HyperliquidTradesRecorder.prototype, 'stop').mockReturnValue(new Promise<void>(() => undefined));
+    try {
+      const h = mainHarness();
+      await connected(h);
+      h.signals.emit('SIGTERM', 'SIGTERM');
+      expect(h.exits).toEqual([]);
+      h.signals.emit('SIGINT', 'SIGINT');
+      expect(h.exits).toEqual([1]);
+      expect(h.errors.map((l) => JSON.parse(l) as { event: string })).toEqual([expect.objectContaining({ event: 'forced-exit' })]);
+      expect(h.settled()).toBeNull();
+    } finally {
+      stop.mockRestore();
+    }
+  });
+
+  it('a stop that fails resolves 1 and says why', async () => {
+    const stop = vi.spyOn(HyperliquidTradesRecorder.prototype, 'stop').mockRejectedValue(new Error('disk gone'));
+    try {
+      const h = mainHarness();
+      await connected(h);
+      h.signals.emit('SIGTERM', 'SIGTERM');
+      expect(await h.result).toBe(1);
+      expect(h.errors.map((l) => JSON.parse(l) as { event: string; error: string })).toEqual([
+        expect.objectContaining({ event: 'stop-error', error: expect.stringContaining('disk gone') }),
+      ]);
+    } finally {
+      stop.mockRestore();
+    }
+  });
+
+  it('a folder taken by another writer stops the recorder and main resolves 1, not 0', async () => {
+    const h = mainHarness();
+    const sock = await connected(h);
+    fs.writeFileSync(path.join(recorderDir(), 'writer.json'), JSON.stringify({ host: 'container-b', pid: 9, t: Date.now(), token: 'taken' }));
+    await vi.advanceTimersByTimeAsync(HEARTBEAT_EVERY_MS + 1_000);
+    expect(await h.result).toBe(1);
+    expect(sock.closed).toBe(true);
+    expect(h.signals.listenerCount('SIGTERM')).toBe(0);
+    expect(h.lines.some((l) => l.event === 'writer-lost')).toBe(true);
+    // A signal after that finds nobody listening, and nothing was exited by force.
+    expect(h.exits).toEqual([]);
+  });
+
+  it('M3. a stop that never returns after a fatal error ends in exit code 1 after the deadline', async () => {
+    expect(FATAL_DEADLINE_MS).toBe(30_000);
+    let stoppedAt = 0;
+    const stop = vi.spyOn(HyperliquidTradesRecorder.prototype, 'stop').mockImplementation(() => {
+      stoppedAt = Date.now();
+      return new Promise<void>(() => undefined);
+    });
+    try {
+      const h = mainHarness({ fatalDeadlineMs: 5_000 });
+      await connected(h);
+      fs.writeFileSync(path.join(recorderDir(), 'writer.json'), JSON.stringify({ host: 'container-b', pid: 9, t: Date.now(), token: 'taken' }));
+      // Small steps with real file work in between: the fatal path starts at the first write that finds the claim
+      // gone, and the deadline runs from that moment.
+      for (let step = 0; step < 30 && stoppedAt === 0; step++) {
+        await vi.advanceTimersByTimeAsync(500);
+        await fs.promises.stat(dir);
+        await fs.promises.stat(dir);
+      }
+      await untilFs(() => stoppedAt > 0);
+      // The fatal path has started and its stop hangs: main has not returned yet.
+      expect(stop).toHaveBeenCalledWith('writer-lost');
+      const deadlineAt = stoppedAt + 5_000;
+      expect(Date.now()).toBeLessThan(deadlineAt - 1_000);
+      expect(h.settled()).toBeNull();
+      await vi.advanceTimersByTimeAsync(deadlineAt - 1_000 - Date.now());
+      expect(h.settled()).toBeNull();
+      await vi.advanceTimersByTimeAsync(1_001);
+      expect(await h.result).toBe(1);
+      expect(h.errors.map((l) => JSON.parse(l) as { event: string; reason: string })).toEqual([
+        expect.objectContaining({ event: 'fatal-deadline', reason: 'writer-lost' }),
+      ]);
+      expect(h.signals.listenerCount('SIGTERM')).toBe(0);
+    } finally {
+      stop.mockRestore();
+    }
+  });
+
+  it('a start that fails stops the recorder and resolves 1', async () => {
+    const h = mainHarness({ fetchFn: async () => ({ status: 503, text: async () => 'down' }) });
+    await untilFs(() => fs.existsSync(path.join(dir, RECORDER_DIR, 'universe.jsonl')));
+    await vi.advanceTimersByTimeAsync(1_000);
+    // No list and no earlier heartbeat: the recorder retries by itself, and a signal ends it cleanly.
+    expect(h.settled()).toBeNull();
+    h.signals.emit('SIGTERM', 'SIGTERM');
+    expect(await h.result).toBe(0);
   });
 });

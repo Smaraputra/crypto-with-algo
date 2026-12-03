@@ -12,6 +12,7 @@ import {
   ACK_TIMEOUT_MS,
   BYBIT_LINEAR_WS,
   BybitLiquidationRecorder,
+  CANARY_RETRY_MS,
   CANARY_STALE_AFTER_MS,
   CANARY_STREAM,
   CANARY_TOPIC,
@@ -159,6 +160,7 @@ function makeRecorder(opts: {
   identity?: { host: string; pid: number };
   onFatal?: (reason: string) => void;
   canary?: boolean;
+  sinkConfig?: NonNullable<ConstructorParameters<typeof BybitLiquidationRecorder>[0]['sinkConfig']>;
 } = {}) {
   const sockets = opts.sockets ?? new FakeTapeSockets();
   const logs = opts.logs ?? [];
@@ -171,7 +173,7 @@ function makeRecorder(opts: {
     random: () => 0,
     minFreeBytes: 0,
     // Real file times against a faked clock: the growth check is tested in stream-sink.test.ts.
-    sinkConfig: { liveFileWindowMs: 0 },
+    sinkConfig: { liveFileWindowMs: 0, ...opts.sinkConfig },
     ...(opts.refreshEveryMs !== undefined ? { refreshEveryMs: opts.refreshEveryMs } : {}),
     ...(opts.rev !== undefined ? { rev: opts.rev } : {}),
     ...(opts.monotonic !== undefined ? { monotonic: opts.monotonic } : {}),
@@ -747,6 +749,8 @@ describe('BybitLiquidationRecorder', () => {
       lagMsP99: null,
       lagMsMax: null,
       rowsRefused: 0,
+      linesRefused: 0,
+      linesWaiting: 0,
       diskFloor: false,
       freeGb: null,
       stopped: true,
@@ -2105,40 +2109,407 @@ describe('BybitLiquidationRecorder canary', { timeout: 30_000 }, () => {
     expect(readPublishedRows<{ raw: string }>(DATA_STREAM)).toHaveLength(1);
   });
 
-  it('a canary that Bybit refuses is dropped with a log line, and the shard falls back to judging silence by any frame', async () => {
+  it('a canary that Bybit refuses is logged and asked again later, and pongs alone never move coverage meanwhile', async () => {
     const logs: LogEntry[] = [];
     const { recorder, sockets } = makeRecorder({ fetchFn: okFetch(symbolsList(2)), canary: true, logs });
     await recorder.start();
     const sock = sockets.last();
     sock.open();
-    const req = canaryReq(sock);
-    sock.message({ success: false, ret_msg: 'handler not found', req_id: req?.req_id, op: 'subscribe' });
+    const first = canaryReq(sock);
+    sock.message({ success: false, ret_msg: 'handler not found', req_id: first?.req_id, op: 'subscribe' });
     for (const msg of sock.sentJson()) {
-      if (msg.req_id !== req?.req_id) sock.message({ success: true, ret_msg: '', req_id: msg.req_id, op: 'subscribe' });
+      if (msg.req_id !== first?.req_id) sock.message({ success: true, ret_msg: '', req_id: msg.req_id, op: 'subscribe' });
     }
     expect(logs.some((l) => l.event === 'canary-rejected')).toBe(true);
     expect(recorder.snapshot()).toMatchObject({ canaryShards: 0, shardsLive: 1 });
     await vi.advanceTimersByTimeAsync(20_000);
     sock.message(PONG);
-    expect(recorder.snapshot().coveredUntil).toBe(Date.now());
+    // The old fallback vouched for the pong's time here. Now coverage stays at the first request.
+    expect(recorder.snapshot().coveredUntil).toBe(T0);
+    expect(sockets.sockets).toHaveLength(1);
+
+    // After CANARY_RETRY_MS a new request goes out, under a new id.
+    await vi.advanceTimersByTimeAsync(CANARY_RETRY_MS);
+    sock.message(PONG);
+    const requests = sock.sentJson().filter((m) => m.op === 'subscribe' && (m.args as string[]).includes(CANARY_TOPIC));
+    expect(requests).toHaveLength(2);
+    expect(requests[1].req_id).not.toBe(first?.req_id);
+    // An answer to the old id is ignored, the new one is taken.
+    sock.message({ success: true, ret_msg: '', req_id: first?.req_id, op: 'subscribe' });
+    expect(recorder.snapshot().canaryShards).toBe(0);
+    sock.message({ success: true, ret_msg: '', req_id: requests[1].req_id, op: 'subscribe' });
+    expect(recorder.snapshot().canaryShards).toBe(1);
+    await recorder.stop('SIGTERM');
+  });
+
+  it('a canary request whose answer is lost holds coverage, is repeated, and the unverified stretch is recorded once it works', async () => {
+    const symbols = symbolsList(2);
+    const logs: LogEntry[] = [];
+    const { recorder, sockets } = makeRecorder({ fetchFn: okFetch(symbols), canary: true, logs });
+    await recorder.start();
+    const sock = sockets.last();
+    sock.open();
+    const first = canaryReq(sock);
+    for (const msg of sock.sentJson()) {
+      if (msg.req_id !== first?.req_id) sock.message({ success: true, ret_msg: '', req_id: msg.req_id, op: 'subscribe' });
+    }
+    // Pongs for 85 s, the canary request never answered, and a repeat every CANARY_RETRY_MS after each give-up.
+    for (let elapsed = 0; elapsed < 80_000; elapsed += 20_000) {
+      await vi.advanceTimersByTimeAsync(20_000);
+      sock.message(PONG);
+      expect(recorder.snapshot().coveredUntil).toBe(T0);
+    }
+    expect(logs.filter((l) => l.event === 'canary-unanswered').length).toBeGreaterThanOrEqual(2);
+    expect(sock.closed).toBe(false);
+    const requests = sock.sentJson().filter((m) => m.op === 'subscribe' && (m.args as string[]).includes(CANARY_TOPIC));
+    expect(requests.length).toBeGreaterThanOrEqual(3);
+    expect(new Set(requests.map((r) => r.req_id)).size).toBe(requests.length);
+
+    await vi.advanceTimersByTimeAsync(5_000);
+    const ackedAt = Date.now();
+    sock.message({ success: true, ret_msg: '', req_id: requests[requests.length - 1].req_id, op: 'subscribe' });
+    expect(recorder.snapshot().canaryShards).toBe(1);
+    await recorder.stop('SIGTERM');
+    expect(readGaps()).toEqual([{ t: ackedAt, reason: 'stale', conn: 0, symbols, from: T0, to: ackedAt }]);
+  });
+});
+
+describe('BybitLiquidationRecorder coverage and subscription state (brief 10, B3)', { timeout: 60_000 }, () => {
+  type Sock = ReturnType<FakeTapeSockets['last']>;
+  const PONG = '{"success":true,"ret_msg":"pong","conn_id":"c1","op":"ping"}';
+  const canaryFrame = (sock: Sock) =>
+    sock.message({ topic: CANARY_TOPIC, type: 'snapshot', ts: Date.now(), data: [{ start: Date.now(), close: '1' }] });
+
+  /** Advances in 20 s steps, keeping every socket answering pings and delivering canary frames. */
+  async function keepAlive(socks: Sock[], ms: number): Promise<void> {
+    for (let elapsed = 0; elapsed < ms; elapsed += 20_000) {
+      await vi.advanceTimersByTimeAsync(Math.min(20_000, ms - elapsed));
+      for (const sock of socks) {
+        sock.message(PONG);
+        canaryFrame(sock);
+      }
+    }
+  }
+
+  const subscribeCount = (sock: Sock, symbol: string) =>
+    sock.sentJson().filter((m) => m.op === 'subscribe' && (m.args as string[]).includes(`${TOPIC_PREFIX}${symbol}`)).length;
+
+  it('B3a. a symbol removed from a shard starts its loss at the last canary frame when that is earlier than the last pong', async () => {
+    const initial = symbolsList(12);
+    const shrunken = initial.slice(1);
+    let calls = 0;
+    const fetchFn: FetchFn = async () => {
+      calls++;
+      return { status: 200, text: async () => instrumentsBody(calls === 1 ? initial : shrunken) };
+    };
+    const { recorder, sockets } = makeRecorder({ fetchFn, canary: true, refreshEveryMs: 30_000 });
+    await recorder.start();
+    const sock = sockets.last();
+    sock.open();
+    ackAllSent(sock);
+
+    await vi.advanceTimersByTimeAsync(25_000);
+    const lastCanary = Date.now();
+    canaryFrame(sock);
+    await vi.advanceTimersByTimeAsync(4_000);
+    sock.message(PONG);
+    await vi.advanceTimersByTimeAsync(1_000); // first refresh: the symbol is only held
+    expect(calls).toBe(2);
+    await vi.advanceTimersByTimeAsync(28_000);
+    sock.message(PONG);
+    await vi.advanceTimersByTimeAsync(3_000); // second refresh: it leaves
+    expect(calls).toBe(3);
+    // The second list arrives 60 s after the start.
+    const removedAt = T0 + 60_000;
+    await recorder.stop('SIGTERM');
+
+    const removal = readGaps().filter((g) => g.reason === 'symbol-removed');
+    expect(removal).toEqual([
+      { t: removedAt, reason: 'symbol-removed', conn: 0, symbols: [initial[0]], from: lastCanary, to: removedAt },
+    ]);
+  });
+
+  async function giveUpOnFirstSymbol() {
+    const syms = symbolsList(12);
+    const logs: LogEntry[] = [];
+    const made = makeRecorder({ fetchFn: okFetch(syms), logs });
+    await made.recorder.start();
+    const s1 = made.sockets.last();
+    s1.open();
+    s1.message({ success: true, ret_msg: '', req_id: s1.sentJson()[1].req_id, op: 'subscribe' });
+    await vi.advanceTimersByTimeAsync(ACK_TIMEOUT_MS);
+    await vi.advanceTimersByTimeAsync(500);
+    const s2 = made.sockets.last();
+    s2.open();
+    const sent = s2.sentJson();
+    const bad = `${TOPIC_PREFIX}${syms[0]}`;
+    for (const msg of sent) {
+      if ((msg.args as string[])[0] !== bad) s2.message({ success: true, ret_msg: '', req_id: msg.req_id, op: 'subscribe' });
+    }
+    await vi.advanceTimersByTimeAsync(ACK_TIMEOUT_MS);
+    const badReq = sent.find((m) => (m.args as string[])[0] === bad)?.req_id as string;
+    return { ...made, logs, syms, s2, badReq };
+  }
+
+  it('B3c. a late success of an old request id does not undo the newer retry: only the newest id is answered', async () => {
+    const { recorder, syms, s2, badReq } = await giveUpOnFirstSymbol();
+    expect(recorder.snapshot()).toMatchObject({ failed: [syms[0]], subscribed: 11 });
+    const internals = recorder as unknown as { shards: Array<{ givenUp: Map<string, unknown> }> };
+    expect(internals.shards[0].givenUp.size).toBe(1);
+
+    for (let elapsed = 0; elapsed < FAILED_RETRY_MS; elapsed += 20_000) {
+      await vi.advanceTimersByTimeAsync(20_000);
+      s2.message(PONG);
+    }
+    const retries = s2.sentJson().filter((m) => m.op === 'subscribe' && (m.args as string[])[0] === `${TOPIC_PREFIX}${syms[0]}`);
+    expect(retries).toHaveLength(2);
+    const retryId = retries[1].req_id as string;
+    expect(retryId).not.toBe(badReq);
+    // The old id is retired: its late success changes nothing.
+    s2.message({ success: true, ret_msg: '', req_id: badReq, op: 'subscribe' });
+    expect(recorder.snapshot()).toMatchObject({ failed: [syms[0]], subscribed: 11 });
+    // The newest request is rejected: the symbol is failed and nothing says it is also subscribed.
+    s2.message({ success: false, ret_msg: 'handler not found', req_id: retryId, op: 'subscribe' });
+    expect(recorder.snapshot()).toMatchObject({ failed: [syms[0]], subscribed: 11 });
+    expect(internals.shards[0].givenUp.size).toBe(0);
+    await recorder.stop('SIGTERM');
+    expect(readUniverse().filter((u) => u.event === 'subscribed' && u.symbols.includes(syms[0]))).toEqual([]);
+  });
+
+  it('B3c. an unanswered retry does not keep the retired id: the given-up map holds one request per symbol', async () => {
+    const { recorder, syms, s2, badReq } = await giveUpOnFirstSymbol();
+    for (let elapsed = 0; elapsed < FAILED_RETRY_MS + ACK_TIMEOUT_MS + 1_000; elapsed += 5_000) {
+      await vi.advanceTimersByTimeAsync(5_000);
+      if (elapsed % 20_000 === 0) s2.message(PONG);
+    }
+    const internals = recorder as unknown as { shards: Array<{ givenUp: Map<string, { symbols: string[] }> }> };
+    const held = [...internals.shards[0].givenUp.keys()];
+    expect(held).toHaveLength(1);
+    expect(held[0]).not.toBe(badReq);
+    expect(internals.shards[0].givenUp.get(held[0])?.symbols).toEqual([syms[0]]);
+    await recorder.stop('SIGTERM');
+  });
+
+  it('B3d. a one-symbol shard whose liquidation request stays unanswered is given up on after one reconnect, not looped on', async () => {
+    const syms = symbolsList(151);
+    const logs: LogEntry[] = [];
+    const { recorder, sockets } = makeRecorder({ fetchFn: okFetch(syms), canary: true, logs });
+    await recorder.start();
+    const [s0, s1] = sockets.sockets;
+    s0.open();
+    ackAllSent(s0);
+    s1.open();
+    const ackAllButSymbol = (sock: Sock) => {
+      for (const msg of sock.sentJson()) {
+        if (!(msg.args as string[]).some((a) => a.startsWith(TOPIC_PREFIX))) {
+          sock.message({ success: true, ret_msg: '', req_id: msg.req_id, op: 'subscribe' });
+        }
+      }
+    };
+    ackAllButSymbol(s1);
+
+    // The first time out replaces the connection, the second gives up on the symbol.
+    await keepAlive([s0], ACK_TIMEOUT_MS + 1_000);
+    const s1b = sockets.sockets.find((sock, i) => i > 1 && sock !== s0) as Sock;
+    expect(s1b).toBeDefined();
+    s1b.open();
+    ackAllButSymbol(s1b);
+    await keepAlive([s0, s1b], ACK_TIMEOUT_MS + 1_000);
+    expect(sockets.sockets).toHaveLength(3);
+    expect(recorder.snapshot()).toMatchObject({ failed: [syms[150]], shardsLive: 2, canaryShards: 2 });
+    expect(logs.some((l) => l.event === 'subscribe-unanswered')).toBe(true);
+
+    // It keeps being asked for on the five-minute schedule, without another reconnect.
+    const before = subscribeCount(s1b, syms[150]);
+    await keepAlive([s0, s1b], FAILED_RETRY_MS);
+    expect(subscribeCount(s1b, syms[150])).toBeGreaterThan(before);
+    expect(sockets.sockets).toHaveLength(3);
+    expect(recorder.snapshot().coveredUntil).not.toBeNull();
+    await recorder.stop('SIGTERM');
+  });
+
+  async function removalSetup() {
+    const initial = symbolsList(12);
+    const shrunken = initial.slice(1);
+    let calls = 0;
+    const fetchFn: FetchFn = async () => {
+      calls++;
+      return { status: 200, text: async () => instrumentsBody(calls === 1 ? initial : shrunken) };
+    };
+    const logs: LogEntry[] = [];
+    const made = makeRecorder({ fetchFn, canary: true, refreshEveryMs: 30_000, logs });
+    await made.recorder.start();
+    const sock = made.sockets.last();
+    sock.open();
+    ackAllSent(sock);
+    await keepAlive([sock], 55_000);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(calls).toBe(3);
+    const unsubs = () => sock.sentJson().filter((m) => m.op === 'unsubscribe');
+    return { ...made, logs, initial, sock, unsubs };
+  }
+
+  it('B3e. an unsubscribe that is refused or unanswered is asked once more, then the connection is replaced', async () => {
+    const { recorder, sockets, sock, unsubs, initial } = await removalSetup();
+    expect(unsubs()).toHaveLength(1);
+    expect(String(unsubs()[0].req_id)).toMatch(/^u0-\d+$/);
+    expect(unsubs()[0].args).toEqual([`${TOPIC_PREFIX}${initial[0]}`]);
+
+    await keepAlive([sock], ACK_TIMEOUT_MS + 1_000);
+    expect(unsubs()).toHaveLength(2);
+    expect(unsubs()[1].req_id).not.toBe(unsubs()[0].req_id);
+    expect(unsubs()[1].args).toEqual(unsubs()[0].args);
+    expect(sockets.sockets).toHaveLength(1);
+
+    await keepAlive([sock], ACK_TIMEOUT_MS + 1_000);
+    expect(sock.closed).toBe(true);
+    expect(sockets.sockets).toHaveLength(2);
+    await recorder.stop('SIGTERM');
+  });
+
+  it('B3e. an answered unsubscribe settles, and a refused one is repeated at once', async () => {
+    const { recorder, sockets, sock, unsubs } = await removalSetup();
+    sock.message({ success: true, ret_msg: '', req_id: unsubs()[0].req_id, op: 'unsubscribe' });
+    await keepAlive([sock], 2 * ACK_TIMEOUT_MS);
+    expect(unsubs()).toHaveLength(1);
+    expect(sockets.sockets).toHaveLength(1);
+    await recorder.stop('SIGTERM');
+
+    const second = await removalSetup();
+    second.sock.message({ success: false, ret_msg: 'not subscribed', req_id: second.unsubs()[0].req_id, op: 'unsubscribe' });
+    expect(second.unsubs()).toHaveLength(2);
+    await second.recorder.stop('SIGTERM');
+  });
+
+  it('A2. an unsubscribe that is refused twice replaces the connection at once', async () => {
+    const { recorder, sockets, sock, unsubs, logs } = await removalSetup();
+    sock.message({ success: false, ret_msg: 'not subscribed', req_id: unsubs()[0].req_id, op: 'unsubscribe' });
+    expect(unsubs()).toHaveLength(2);
+    expect(sock.closed).toBe(false);
+    sock.message({ success: false, ret_msg: 'not subscribed', req_id: unsubs()[1].req_id, op: 'unsubscribe' });
+    expect(logs.some((l) => l.event === 'unsubscribe-failed')).toBe(true);
+    expect(sock.closed).toBe(true);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(sockets.sockets).toHaveLength(2);
+    // The new connection subscribes the current list only: no unsubscribe goes out again.
+    const s2 = sockets.last();
+    s2.open();
+    expect(s2.sentJson().filter((m) => m.op === 'unsubscribe')).toEqual([]);
+    await recorder.stop('SIGTERM');
+  });
+
+  it('A2. an answer that comes after the wait ran out changes nothing: the retry is the one that counts', async () => {
+    const { recorder, sockets, sock, unsubs } = await removalSetup();
+    const firstId = unsubs()[0].req_id;
+    await keepAlive([sock], ACK_TIMEOUT_MS + 1_000);
+    expect(unsubs()).toHaveLength(2);
+    // The old request is answered late, with a refusal: it is no longer known, so nothing is repeated or replaced.
+    sock.message({ success: false, ret_msg: 'late', req_id: firstId, op: 'unsubscribe' });
+    expect(unsubs()).toHaveLength(2);
+    expect(sock.closed).toBe(false);
+    sock.message({ success: true, ret_msg: '', req_id: unsubs()[1].req_id, op: 'unsubscribe' });
+    await keepAlive([sock], 3 * ACK_TIMEOUT_MS);
+    expect(unsubs()).toHaveLength(2);
+    expect(sock.closed).toBe(false);
     expect(sockets.sockets).toHaveLength(1);
     await recorder.stop('SIGTERM');
   });
 
-  it('a canary that stays unanswered is dropped after the acknowledgement time without closing the connection', async () => {
+  it('B3e. frames of a symbol that left the shard are not stored as covered', async () => {
+    const { recorder, sock, initial, logs } = await removalSetup();
+    const gone = JSON.stringify({ topic: `${TOPIC_PREFIX}${initial[0]}`, data: [{ T: Date.now(), s: initial[0] }] });
+    const kept = JSON.stringify({ topic: `${TOPIC_PREFIX}${initial[1]}`, data: [{ T: Date.now(), s: initial[1] }] });
+    sock.message(gone);
+    sock.message(kept);
+    await recorder.stop('SIGTERM');
+    const raws = readPublishedRows<{ raw: string }>(DATA_STREAM).map((r) => r.raw);
+    expect(raws).toContain(kept);
+    expect(raws).not.toContain(gone);
+    expect(logs.some((l) => l.event === 'frame-of-removed-symbol')).toBe(true);
+  });
+
+  it('B3f. a backlog of 300,000 unwritten gap lines goes through the real retry path without a RangeError, and the queue behind it is bounded', async () => {
     const logs: LogEntry[] = [];
-    const { recorder, sockets } = makeRecorder({ fetchFn: okFetch(symbolsList(2)), canary: true, logs });
+    const { recorder } = makeRecorder({ fetchFn: okFetch(symbolsList(2)), logs, sinkConfig: { maxQueuedFileTasks: 20 } });
     await recorder.start();
-    const sock = sockets.last();
-    sock.open();
-    const req = canaryReq(sock);
-    for (const msg of sock.sentJson()) {
-      if (msg.req_id !== req?.req_id) sock.message({ success: true, ret_msg: '', req_id: msg.req_id, op: 'subscribe' });
+    const internals = recorder as unknown as {
+      lostGaps: object[];
+      retryingGaps: object[];
+      retryLostGaps: () => void;
+      sink: { drain: () => Promise<void>; linesRefused: number };
+    };
+    await internals.sink.drain();
+    internals.lostGaps = Array.from({ length: 300_000 }, (_, i) => ({ t: T0 + i, reason: 'disconnect', conn: 0, symbols: null, from: T0 + i, to: T0 + i + 1 }));
+    expect(() => internals.retryLostGaps()).not.toThrow();
+    await internals.sink.drain();
+    // What the queue took is on disk, the rest is back in the backlog (still unaccounted for), nothing is lost silently.
+    const written = readGaps().length;
+    expect(written).toBeGreaterThan(0);
+    expect(written).toBeLessThanOrEqual(20);
+    expect(internals.lostGaps.length + written).toBe(300_000);
+    expect(internals.retryingGaps).toEqual([]);
+    // Each line is counted once, when the queue first refused it.
+    const refusedOnce = 300_000 - written;
+    expect(internals.sink.linesRefused).toBe(refusedOnce);
+    expect(logs.filter((l) => l.event === 'line-lost').length).toBeLessThan(400);
+    expect(logs.some((l) => l.event === 'file-queue-full')).toBe(true);
+    internals.lostGaps = [];
+    await recorder.stop('SIGTERM');
+  });
+
+  it('A3. a refused gap line that is tried again every minute is counted once, and the heartbeat tells how many wait', async () => {
+    const { recorder } = makeRecorder({ fetchFn: okFetch(symbolsList(2)), sinkConfig: { maxQueuedFileTasks: 20 } });
+    await recorder.start();
+    const internals = recorder as unknown as {
+      lostGaps: object[];
+      retryLostGaps: () => void;
+      sink: { drain: () => Promise<void>; linesRefused: number };
+    };
+    await internals.sink.drain();
+    internals.lostGaps = Array.from({ length: 100 }, (_, i) => ({ t: T0 + i, reason: 'disconnect', conn: 0, symbols: null, from: T0 + i, to: T0 + i + 1 }));
+    internals.retryLostGaps();
+    await internals.sink.drain();
+    const afterFirst = internals.sink.linesRefused;
+    expect(afterFirst).toBeGreaterThan(0);
+    expect(recorder.snapshot().linesRefused).toBe(afterFirst);
+    expect(recorder.snapshot().linesWaiting).toBe(internals.lostGaps.length);
+    expect(internals.lostGaps.length).toBe(100 - readGaps().length);
+
+    // The same refused lines are offered again each minute: nothing new is refused, so the count stays.
+    for (let minute = 0; minute < 3; minute++) {
+      internals.retryLostGaps();
+      await internals.sink.drain();
+      expect(internals.sink.linesRefused).toBe(afterFirst);
     }
-    await vi.advanceTimersByTimeAsync(ACK_TIMEOUT_MS + 1_000);
-    expect(logs.some((l) => l.event === 'canary-unanswered')).toBe(true);
-    expect(sock.closed).toBe(false);
-    expect(recorder.snapshot().canaryShards).toBe(0);
+    expect(readGaps().length + internals.lostGaps.length).toBe(100);
+    expect(recorder.snapshot().linesWaiting).toBe(internals.lostGaps.length);
+    internals.lostGaps = [];
+    await recorder.stop('SIGTERM');
+  });
+
+  it('A4. a backlog of retried lines that fills the queue does not drop the heartbeat, and the recorder does not exit heartbeat-stuck', async () => {
+    const fatal: string[] = [];
+    const logs: LogEntry[] = [];
+    const { recorder } = makeRecorder({
+      fetchFn: okFetch(symbolsList(2)),
+      logs,
+      onFatal: (r) => fatal.push(r),
+      sinkConfig: { maxQueuedFileTasks: 20 },
+    });
+    await recorder.start();
+    const internals = recorder as unknown as { lostGaps: object[]; sink: { drain: () => Promise<void> } };
+    await internals.sink.drain();
+    internals.lostGaps = Array.from({ length: 5_000 }, (_, i) => ({ t: T0 + i, reason: 'disconnect', conn: 0, symbols: null, from: T0 + i, to: T0 + i + 1 }));
+    // More than HEARTBEAT_STUCK_AFTER minutes with the backlog standing: every minute offers it to a queue of 20.
+    for (let minute = 1; minute <= 14; minute++) {
+      await vi.advanceTimersByTimeAsync(HEARTBEAT_EVERY_MS);
+      await internals.sink.drain();
+      expect(readHeartbeat()?.t, `heartbeat of minute ${minute}`).toBe(Date.now());
+    }
+    expect(fatal).toEqual([]);
+    expect(logs.some((l) => l.event === 'heartbeat-stuck')).toBe(false);
+    expect(readHeartbeat()?.linesWaiting).toBeGreaterThan(0);
+    internals.lostGaps = [];
     await recorder.stop('SIGTERM');
   });
 });

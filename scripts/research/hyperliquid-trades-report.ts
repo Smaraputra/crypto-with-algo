@@ -709,6 +709,8 @@ export async function buildReport(
   const problems: string[] = [];
   let selection: string[] | null = null;
   let lastUniverseSymbols: string[] = [];
+  // Every universe line with its time, in file order: a gap is judged against the list in force at its time.
+  const universeHistory: Array<{ t: number; symbols: Set<string> }> = [];
   const latestSubscribedBySymbol = new Map<string, number>();
   const listedSince = new Map<string, number>();
 
@@ -732,6 +734,7 @@ export async function buildReport(
       selection = strings(u.coins);
     } else if (u.event === 'universe') {
       lastUniverseSymbols = strings(u.symbols);
+      universeHistory.push({ t: u.t, symbols: new Set(lastUniverseSymbols) });
       for (const sym of lastUniverseSymbols) {
         if (!listedSince.has(sym)) listedSince.set(sym, u.t);
       }
@@ -753,6 +756,24 @@ export async function buildReport(
   const explaining: RawGap[] = [];
   const refusedSpans = new Map<string, { from: number; to: number }[]>();
 
+  // The list in force at a time: the last universe line at or before it, the first line when none is.
+  const universeAt = (t: number): Set<string> => {
+    let found: Set<string> | null = null;
+    let foundAt = -Infinity;
+    for (const entry of universeHistory) {
+      if (entry.t <= t && entry.t >= foundAt) {
+        found = entry.symbols;
+        foundAt = entry.t;
+      }
+    }
+    if (found !== null) return found;
+    let first: { t: number; symbols: Set<string> } | null = null;
+    for (const entry of universeHistory) {
+      if (first === null || entry.t < first.t) first = entry;
+    }
+    return first === null ? new Set() : first.symbols;
+  };
+
   const gapLines = readNonEmptyLines(path.join(dir, 'gaps.jsonl'));
   badRows += badLinesInWindow(gapLines, (line) => parseRawGap(line)?.to ?? null, from, to);
 
@@ -771,16 +792,23 @@ export async function buildReport(
     }
 
     if (!SYMBOL_REASONS.has(g.reason) && (g.stream === undefined || g.stream === DATA_STREAM)) {
+      // The recorder writes an outage gap with the list in force when the outage ends. A coin that joined or
+      // left during the outage is not required in it, and a coin that joined after it is not either: only the
+      // coins in force at both its start and its end must be named.
       const coversAll =
         g.symbols === null ||
-        (uniqueUniverseSet.size > 0 &&
-          (() => {
-            const symSet = new Set(g.symbols);
-            for (const c of uniqueUniverseSet) {
-              if (!symSet.has(c)) return false;
-            }
-            return true;
-          })());
+        (() => {
+          const atStart = universeAt(g.from);
+          const atEnd = universeAt(g.to);
+          let required = 0;
+          const symSet = new Set(g.symbols);
+          for (const c of atStart) {
+            if (!atEnd.has(c)) continue;
+            required++;
+            if (!symSet.has(c)) return false;
+          }
+          return required > 0;
+        })();
       if (coversAll) explaining.push(g);
     }
 

@@ -17,10 +17,19 @@
  * - Files containing `.tmp`, `.crashed-`, or `.failed-` are treated as unpublished, those of the canary
  *   stream too.
  *
+ * Frames and evidence:
+ * Every row is read as a stream (a gzip stream parsed line by line, never a whole hour in memory), so the
+ * memory of a check does not depend on the size of an hour. A row must parse, so must the frame inside it.
+ * An unparsable frame, an invalid liquidation entry, a row dated outside the hour of its file and a part
+ * file whose content is byte for byte the content of another part of the same hour are bad rows or problems
+ * and are never evidence of health. A pong, a subscription reply or any other control reply (`isControlReply`)
+ * is stored and counted as a row but is no frame here: it shows that the socket answers, not that Bybit still
+ * pushes data. The frames of a connection are its liquidation frames (a topic of the stream with at least one
+ * valid entry) and its canary rows. Every UTC hour of the window that is not entirely inside a recorded
+ * gap needs a published data file with at least one such liquidation frame: canaries alone never stand in
+ * for it.
+ *
  * Unexplained silence:
- * A pong (`"op":"ping"`, `"op":"pong"` or `"ret_msg":"pong"`) is stored and counted as a row but is no
- * frame here: it shows that the socket answers, not that Bybit still pushes data. The frames of a
- * connection are its other data rows and its canary rows.
  * A connection is expected from its first `subscribed` line of a run until that
  * run is followed by another `start` line or all its symbols leave the list.
  * Within that time clipped to `[from, to]`, every pair of frame timestamps
@@ -29,35 +38,59 @@
  * `maxSilenceMs` is reported. The same test then runs over the whole window with
  * the frames and gaps of all connections together, and reports with `conn` null
  * what no single connection reported, so time before the first recording cannot
- * pass unnoticed. Gap lines for single
- * symbols (`subscribe-failed`, `symbol-removed`) and for another stream
- * explain no silence (the canary stream is the exception: a loss of its rows explains the silence
- * they would have ended).
+ * pass unnoticed. A gap line explains a silence only when it is valid (a known reason, a `conn` that is null
+ * or a connection number, `symbols` null or a list of strings) and it names every symbol the connection
+ * carried at that time (a gap of one symbol of a shard explains nothing of the shard). Gap lines for single
+ * symbols (`subscribe-failed`, `symbol-removed`) and for another stream explain no silence (the canary
+ * stream is the exception: a loss of its rows explains the silence they would have ended). The default
+ * `maxSilenceMs` is the recorder's own canary limit plus its tick (`CANARY_JUDGED_LIMIT_MS`), so a feed the
+ * recorder accepts is never called silent here.
+ *
+ * Parts ledger:
+ * With `parts.jsonl` (one line per published part: stream, hour, file name, rows and the sha256 of the
+ * decompressed content), every entry whose hour lies in the window must find a published part of that stream
+ * and hour with that content and row count, matched by content and not by name (a part that was lost and
+ * whose name was taken again by a later run still shows as lost). A restart inside an hour makes a second
+ * part, and without the ledger the loss of either part would leave the other looking like a whole hour. A
+ * part with no row is never called a duplicate of another empty part.
  *
  * Result:
- * OK needs frames, no unexplained silence, no unpublished file and no
- * unreadable line placed in the window, every symbol listed for longer than
- * `maxSilenceMs` subscribed in the latest run, none refused for longer than
- * that in the window, and a heartbeat whose
- * `coveredUntil` reaches the end of the window. A recorded gap is explained, not
+ * OK needs frames, a liquidation frame in every hour that no gap covers, no unexplained silence, no
+ * unpublished file and no unreadable line placed in the window, a universe record with at least one line,
+ * every symbol listed for longer than `maxSilenceMs` subscribed in the latest run after it was last listed,
+ * none refused for longer than that in the window, and a heartbeat whose
+ * `coveredUntil` reaches the end of the window. A `.tmp` name that is the same file as a published name (a
+ * link that succeeded and an unlink that did not) counts as published. A recorded gap is explained, not
  * absent: read the gap totals too.
  *
  * Known limit:
  * Cannot detect a single topic that stopped pushing while the canary topic and the WebSocket kept
- * flowing. A connection without canary rows (Bybit refused the canary) shows up as silent here whenever
- * it carries no liquidation for longer than the silence limit, because its pongs no longer count.
+ * flowing. A connection without an acknowledged canary shows up as silent here whenever it carries no
+ * liquidation for longer than the silence limit, because its pongs do not count. Two parts of one hour are
+ * called duplicates only when their content is identical, not when they merely overlap.
+ *
+ * Window:
+ * The default window is the last 24 full hours. A recorder that started later than that has nothing before its
+ * first recording, so the check reads NOT OK until it has run for the whole window: the output then says
+ * "window starts before the first recording at <iso>", and `--from <ISO-Z>` starts the window later.
  *
  * Usage:
  * npx tsx scripts/research/stream-check.ts --dir <DIR> [--from <ISO-Z>] [--to <ISO-Z>] [--max-silence-ms <N>] [--json]
+ * npx tsx scripts/research/stream-check.ts --help
  */
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
+import type { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+import { StringDecoder } from 'node:string_decoder';
 import zlib from 'node:zlib';
 
 import {
+  CANARY_JUDGED_LIMIT_MS,
   CANARY_STREAM,
   DATA_STREAM,
-  STALE_AFTER_MS,
+  RECORDER_GAP_REASONS,
   TOPIC_PREFIX,
   type RecorderGap,
   type UniverseLine,
@@ -76,6 +109,14 @@ export interface HourRow {
   liquidations: number;
   symbols: number;
   unpublished: string[];
+  /** Rows dated outside the hour of the file that holds them. */
+  misfiled: number;
+  /** Parts of this hour whose content equals the content of an earlier part of the same stream. */
+  duplicates: string[];
+  firstFrame: number | null;
+  lastFrame: number | null;
+  /** The longest time between two rows of one file, in the order they were written. */
+  longestPauseMs: number;
 }
 
 export interface GapLine {
@@ -110,6 +151,8 @@ export interface CheckReport {
   failedSymbols: string[];
   refused: { symbol: string; ms: number }[];
   coveredUntil: number | null;
+  /** The earliest time the universe record shows the recorder running, or null when it shows none. */
+  firstRecordingAt: number | null;
   problems: string[];
   /** Time in the window inside any gap that explains a silence. */
   gapUnionMs: number;
@@ -141,8 +184,12 @@ interface ConnAccumulator {
   frames: number;
   firstFrame: number | null;
   lastFrame: number | null;
-  frameTimes: number[];
+  /** The frames that count as proof of life, as runs (see `FrameClusters`), not as one number per frame. */
+  clusters: FrameClusters;
 }
+
+/** The gap reasons a recorder writes. A line with any other reason explains nothing. */
+const KNOWN_GAP_REASONS: ReadonlySet<string> = new Set(RECORDER_GAP_REASONS);
 
 function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -151,6 +198,11 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 /** A reply to the client keepalive. It proves the socket answers, not that the venue still pushes data. */
 function isPong(frame: Record<string, unknown>): boolean {
   return frame.op === 'pong' || frame.op === 'ping' || frame.ret_msg === 'pong';
+}
+
+/** A pong or a reply to a subscribe or unsubscribe request: the socket answers, the feed is not shown to push. */
+function isControlReply(frame: Record<string, unknown>): boolean {
+  return isPong(frame) || frame.op === 'subscribe' || frame.op === 'unsubscribe' || (typeof frame.req_id === 'string' && typeof frame.success === 'boolean');
 }
 
 function isWholeNonNegative(value: unknown): value is number {
@@ -168,14 +220,71 @@ function histogramPercentile(values: readonly number[], counts: Map<number, numb
   return values[values.length - 1];
 }
 
-/** The lines of a decompressed file, one string at a time: a whole busy hour does not fit in one string. */
-function* bufferLines(buffer: Buffer): Generator<string> {
-  let start = 0;
-  while (start < buffer.length) {
-    const found = buffer.indexOf(0x0a, start);
-    const end = found === -1 ? buffer.length : found;
-    yield buffer.toString('utf8', start, end);
-    start = end + 1;
+/**
+ * Calls `onLine` for every line of a gzip stream as it is inflated, so the memory used does not depend on the
+ * size of the file. Rejects when the stream is not valid gzip (the lines before that point were already given).
+ */
+export async function scanGzipLines(input: Readable, onLine: (line: string) => void, hash?: crypto.Hash): Promise<void> {
+  const decoder = new StringDecoder('utf8');
+  let rest = '';
+  await pipeline(input, zlib.createGunzip(), async (source: AsyncIterable<Buffer>) => {
+    for await (const chunk of source) {
+      hash?.update(chunk);
+      rest += decoder.write(chunk);
+      let from = 0;
+      for (let nl = rest.indexOf('\n', from); nl !== -1; nl = rest.indexOf('\n', from)) {
+        onLine(rest.slice(from, nl));
+        from = nl + 1;
+      }
+      rest = rest.slice(from);
+    }
+    rest += decoder.end();
+    if (rest !== '') onLine(rest);
+  });
+}
+
+/**
+ * The frames of one stream as runs: points no further apart than `gapMs` form one run `[lo, hi]`, so the
+ * silences wider than `gapMs` are exactly the spaces between runs, and the memory is one pair per silence
+ * instead of one number per frame.
+ */
+export class FrameClusters {
+  readonly runs: Array<{ lo: number; hi: number }> = [];
+
+  constructor(private readonly gapMs: number) {}
+
+  add(t: number): void {
+    this.addRun(t, t);
+  }
+
+  addRun(lo: number, hi: number): void {
+    const runs = this.runs;
+    const last = runs[runs.length - 1];
+    if (last === undefined || lo - last.hi > this.gapMs) {
+      runs.push({ lo, hi });
+      return;
+    }
+    if (lo >= last.lo) {
+      // The usual case, frames in time order: it extends the last run.
+      last.hi = Math.max(last.hi, hi);
+      return;
+    }
+    // Out of order: merge every run this one touches (closer than the gap, or overlapping).
+    let i = 0;
+    while (i < runs.length && runs[i].hi + this.gapMs < lo) i++;
+    let j = i;
+    let mergedLo = lo;
+    let mergedHi = hi;
+    while (j < runs.length && runs[j].lo - this.gapMs <= hi) {
+      mergedLo = Math.min(mergedLo, runs[j].lo);
+      mergedHi = Math.max(mergedHi, runs[j].hi);
+      j++;
+    }
+    runs.splice(i, j - i, { lo: mergedLo, hi: mergedHi });
+  }
+
+  merge(other: FrameClusters): void {
+    for (const run of other.runs) this.addRun(run.lo, run.hi);
   }
 }
 
@@ -262,7 +371,9 @@ export function parseArgs(argv: string[], now: number = Date.now()): ParsedArgs 
   let dir: string | undefined;
   let from: number | undefined;
   let to: number | undefined;
-  let maxSilenceMs = STALE_AFTER_MS;
+  // The recorder accepts a canary every CANARY_STALE_AFTER_MS and judges it only on a tick: the check must
+  // not call that silent.
+  let maxSilenceMs = CANARY_JUDGED_LIMIT_MS;
   let json = false;
 
   for (let i = 0; i < argv.length; i++) {
@@ -340,6 +451,69 @@ function mergeIntervals(
   return merged;
 }
 
+/** The pieces of `[a, b]` that no gap covers and that are longer than `maxSilenceMs`. */
+function subtractGaps(
+  a: number,
+  b: number,
+  merged: readonly { from: number; to: number }[],
+  maxSilenceMs: number,
+  out: { from: number; to: number; ms: number }[]
+): void {
+  let cursor = a;
+  for (const g of merged) {
+    if (g.to <= cursor) continue;
+    if (g.from >= b) break;
+    if (g.from > cursor) {
+      const pieceEnd = Math.min(b, g.from);
+      const ms = pieceEnd - cursor;
+      if (ms > maxSilenceMs) {
+        out.push({ from: cursor, to: pieceEnd, ms });
+      }
+    }
+    cursor = Math.max(cursor, Math.min(b, g.to));
+    if (cursor >= b) break;
+  }
+
+  if (cursor < b) {
+    const ms = b - cursor;
+    if (ms > maxSilenceMs) {
+      out.push({ from: cursor, to: b, ms });
+    }
+  }
+}
+
+/**
+ * The silences inside `[start, end]` of a stream given as runs of frames, with the gap spans taken off. The
+ * points are `start`, the frames inside the window and `end`, and a silence is a pair of neighbours further
+ * apart than `maxSilenceMs`: with runs, those are the two edges and the spaces between runs.
+ */
+export function silencesOfRuns(
+  runs: readonly { lo: number; hi: number }[],
+  gaps: readonly { from: number; to: number }[],
+  start: number,
+  end: number,
+  maxSilenceMs: number
+): { from: number; to: number; ms: number }[] {
+  if (start >= end) return [];
+  const merged = mergeIntervals(gaps, start, end);
+  const out: { from: number; to: number; ms: number }[] = [];
+  const inside = runs.filter((r) => r.hi >= start && r.lo <= end);
+  const candidates: Array<[number, number]> = [];
+  if (inside.length === 0) {
+    candidates.push([start, end]);
+  } else {
+    // A run that began before the window has a frame within `maxSilenceMs` after `start`: no silence at that edge.
+    if (inside[0].lo > start) candidates.push([start, inside[0].lo]);
+    for (let i = 0; i < inside.length - 1; i++) candidates.push([inside[i].hi, inside[i + 1].lo]);
+    if (inside[inside.length - 1].hi < end) candidates.push([inside[inside.length - 1].hi, end]);
+  }
+  for (const [a, b] of candidates) {
+    if (b - a <= maxSilenceMs) continue;
+    subtractGaps(a, b, merged, maxSilenceMs, out);
+  }
+  return out;
+}
+
 export function unexplainedSilences(
   frameTimes: readonly number[],
   gaps: readonly { from: number; to: number }[],
@@ -347,49 +521,9 @@ export function unexplainedSilences(
   end: number,
   maxSilenceMs: number
 ): { from: number; to: number; ms: number }[] {
-  if (start >= end) return [];
-
-  const interior: number[] = [];
-  for (const t of frameTimes) {
-    if (t >= start && t <= end) {
-      interior.push(t);
-    }
-  }
-  interior.sort((a, b) => a - b);
-
-  const points: number[] = [start, ...interior, end];
-  const merged = mergeIntervals(gaps, start, end);
-  const out: { from: number; to: number; ms: number }[] = [];
-
-  for (let i = 0; i < points.length - 1; i++) {
-    const a = points[i];
-    const b = points[i + 1];
-    if (b - a <= maxSilenceMs) continue;
-
-    let cursor = a;
-    for (const g of merged) {
-      if (g.to <= cursor) continue;
-      if (g.from >= b) break;
-      if (g.from > cursor) {
-        const pieceEnd = Math.min(b, g.from);
-        const ms = pieceEnd - cursor;
-        if (ms > maxSilenceMs) {
-          out.push({ from: cursor, to: pieceEnd, ms });
-        }
-      }
-      cursor = Math.max(cursor, Math.min(b, g.to));
-      if (cursor >= b) break;
-    }
-
-    if (cursor < b) {
-      const ms = b - cursor;
-      if (ms > maxSilenceMs) {
-        out.push({ from: cursor, to: b, ms });
-      }
-    }
-  }
-
-  return out;
+  const clusters = new FrameClusters(maxSilenceMs);
+  for (const t of frameTimes) clusters.add(t);
+  return silencesOfRuns(clusters.runs, gaps, start, end, maxSilenceMs);
 }
 
 function partSortOrder(fileName: string): number {
@@ -439,7 +573,12 @@ function measureFolderBytes(rootDir: string): { total: number; byDay: Record<str
   return { total, byDay };
 }
 
-function parseRawGap(line: string): RawGap | null {
+/**
+ * A gap line, or null when it cannot be read at all (not JSON, no numbers for its span). `valid` is false
+ * for a line whose reason is unknown, whose `conn` is missing or not null or a connection number, or whose
+ * `symbols` is missing or not null or a list of strings: such a line explains nothing.
+ */
+function parseRawGap(line: string): (RawGap & { valid: boolean }) | null {
   let parsed: unknown;
   try {
     parsed = JSON.parse(line);
@@ -451,19 +590,245 @@ function parseRawGap(line: string): RawGap | null {
   if (typeof g.reason !== 'string') return null;
   if (typeof g.from !== 'number' || !Number.isFinite(g.from)) return null;
   if (typeof g.to !== 'number' || !Number.isFinite(g.to)) return null;
-  const conn = g.conn === null ? null : isWholeNonNegative(g.conn) ? g.conn : null;
-  if (g.conn !== null && g.conn !== undefined && !isWholeNonNegative(g.conn)) return null;
-  const symbols =
-    g.symbols === null || g.symbols === undefined
-      ? null
-      : Array.isArray(g.symbols) && g.symbols.every((s): s is string => typeof s === 'string')
-        ? g.symbols
-        : null;
+  const connOk = g.conn === null || isWholeNonNegative(g.conn);
+  const symbolsOk = g.symbols === null || (Array.isArray(g.symbols) && g.symbols.every((s): s is string => typeof s === 'string'));
   const stream = typeof g.stream === 'string' ? g.stream : undefined;
-  return { reason: g.reason, conn, symbols, from: g.from, to: g.to, stream };
+  return {
+    reason: g.reason,
+    conn: connOk ? (g.conn as number | null) : null,
+    symbols: symbolsOk ? (g.symbols as string[] | null) : null,
+    from: g.from,
+    to: g.to,
+    stream,
+    valid: KNOWN_GAP_REASONS.has(g.reason) && connOk && symbolsOk,
+  };
 }
 
-export function buildReport(dir: string, from: number, to: number, maxSilenceMs: number): CheckReport {
+interface PartEntry {
+  t: number;
+  stream: string;
+  hour: number;
+  file: string;
+  rows: number | null;
+  sha256: string | null;
+}
+
+/** A line of `parts.jsonl`, or null when it cannot be read as one. */
+function parsePartEntry(line: string): PartEntry | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(line);
+  } catch {
+    return null;
+  }
+  if (!isPlainObject(parsed)) return null;
+  const { t, stream, hour, file, rows, sha256 } = parsed;
+  if (typeof t !== 'number' || !Number.isFinite(t)) return null;
+  if (typeof stream !== 'string' || typeof file !== 'string') return null;
+  if (typeof hour !== 'number' || !Number.isFinite(hour)) return null;
+  if (rows !== null && !isWholeNonNegative(rows)) return null;
+  if (sha256 !== null && (typeof sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(sha256))) return null;
+  return { t, stream, hour, file, rows: rows as number | null, sha256: sha256 as string | null };
+}
+
+interface ScanContext {
+  from: number;
+  to: number;
+  hourStart: number;
+  gapMs: number;
+}
+
+interface DataScan {
+  /** Non-empty lines of the whole file, whatever the window. */
+  rows: number;
+  frames: number;
+  dataFrames: number;
+  liquidations: number;
+  bad: number;
+  misfiled: number;
+  firstFrame: number | null;
+  lastFrame: number | null;
+  longestPauseMs: number;
+  symbols: Set<string>;
+  lags: Map<number, number>;
+  lagTotal: number;
+  conns: Map<number, ConnAccumulator>;
+  sha256: string;
+}
+
+interface CanaryScan {
+  rows: number;
+  bad: number;
+  misfiled: number;
+  conns: Map<number, FrameClusters>;
+  sha256: string;
+}
+
+/** One published data file, read as a stream. Its result is merged only when the whole file was readable. */
+export async function scanDataFile(input: Readable, ctx: ScanContext): Promise<DataScan> {
+  const scan: DataScan = {
+    rows: 0,
+    frames: 0,
+    dataFrames: 0,
+    liquidations: 0,
+    bad: 0,
+    misfiled: 0,
+    firstFrame: null,
+    lastFrame: null,
+    longestPauseMs: 0,
+    symbols: new Set<string>(),
+    lags: new Map<number, number>(),
+    lagTotal: 0,
+    conns: new Map<number, ConnAccumulator>(),
+    sha256: '',
+  };
+  const hourEnd = ctx.hourStart + HOUR_MS;
+  let previous: number | null = null;
+  const hash = crypto.createHash('sha256');
+  await scanGzipLines(
+    input,
+    (line) => {
+      if (line.trim() === '') return;
+      scan.rows++;
+      let row: unknown;
+      try {
+        row = JSON.parse(line);
+      } catch {
+        scan.bad++;
+        return;
+      }
+      if (!isPlainObject(row) || typeof row.t !== 'number' || !Number.isFinite(row.t)) {
+        scan.bad++;
+        return;
+      }
+      const t = row.t;
+      if (t < ctx.hourStart || t >= hourEnd) {
+        scan.misfiled++;
+        scan.bad++;
+        return;
+      }
+      if (previous !== null) scan.longestPauseMs = Math.max(scan.longestPauseMs, Math.abs(t - previous));
+      previous = t;
+      if (t < ctx.from || t >= ctx.to) return;
+      if (!isWholeNonNegative(row.conn) || typeof row.raw !== 'string') {
+        scan.bad++;
+        return;
+      }
+      let frame: unknown;
+      try {
+        frame = JSON.parse(row.raw);
+      } catch {
+        // Not a frame: never health evidence.
+        scan.bad++;
+        return;
+      }
+      if (!isPlainObject(frame)) {
+        scan.bad++;
+        return;
+      }
+      scan.frames++;
+      scan.firstFrame = scan.firstFrame === null ? t : Math.min(scan.firstFrame, t);
+      scan.lastFrame = scan.lastFrame === null ? t : Math.max(scan.lastFrame, t);
+      let acc = scan.conns.get(row.conn);
+      if (!acc) {
+        acc = { frames: 0, firstFrame: null, lastFrame: null, clusters: new FrameClusters(ctx.gapMs) };
+        scan.conns.set(row.conn, acc);
+      }
+      acc.frames++;
+      acc.firstFrame = acc.firstFrame === null ? t : Math.min(acc.firstFrame, t);
+      acc.lastFrame = acc.lastFrame === null ? t : Math.max(acc.lastFrame, t);
+      // A control reply shows that the socket answers, never that the feed is alive.
+      if (isControlReply(frame)) return;
+      if (typeof frame.topic !== 'string' || !frame.topic.startsWith(TOPIC_PREFIX)) return;
+      if (!Array.isArray(frame.data)) {
+        scan.bad++;
+        return;
+      }
+      let valid = 0;
+      for (const entry of frame.data) {
+        if (isPlainObject(entry) && typeof entry.s === 'string' && typeof entry.T === 'number' && Number.isFinite(entry.T)) {
+          valid++;
+          scan.liquidations++;
+          scan.symbols.add(entry.s);
+          const lag = t - entry.T;
+          scan.lags.set(lag, (scan.lags.get(lag) ?? 0) + 1);
+          scan.lagTotal++;
+        } else {
+          scan.bad++;
+        }
+      }
+      if (valid > 0) {
+        scan.dataFrames++;
+        acc.clusters.add(t);
+      }
+    },
+    hash
+  );
+  scan.sha256 = hash.digest('hex');
+  return scan;
+}
+
+/** One published canary file, read as a stream: one `{t, conn}` row for every frame of the canary topic. */
+async function scanCanaryFile(input: Readable, ctx: ScanContext): Promise<CanaryScan> {
+  const scan: CanaryScan = { rows: 0, bad: 0, misfiled: 0, conns: new Map<number, FrameClusters>(), sha256: '' };
+  const hourEnd = ctx.hourStart + HOUR_MS;
+  const hash = crypto.createHash('sha256');
+  await scanGzipLines(
+    input,
+    (line) => {
+      if (line.trim() === '') return;
+      scan.rows++;
+      let row: unknown;
+      try {
+        row = JSON.parse(line);
+      } catch {
+        scan.bad++;
+        return;
+      }
+      if (!isPlainObject(row) || typeof row.t !== 'number' || !Number.isFinite(row.t) || !isWholeNonNegative(row.conn)) {
+        scan.bad++;
+        return;
+      }
+      if (row.t < ctx.hourStart || row.t >= hourEnd) {
+        scan.misfiled++;
+        scan.bad++;
+        return;
+      }
+      if (row.t < ctx.from || row.t >= ctx.to) return;
+      let clusters = scan.conns.get(row.conn);
+      if (!clusters) {
+        clusters = new FrameClusters(ctx.gapMs);
+        scan.conns.set(row.conn, clusters);
+      }
+      clusters.add(row.t);
+    },
+    hash
+  );
+  scan.sha256 = hash.digest('hex');
+  return scan;
+}
+
+/** True when a name with `.tmp` in it is one file with a published name of the same hour (a link that held, an unlink that did not). */
+function isHardLinkOfPublished(dayDir: string, name: string, published: readonly string[]): boolean {
+  if (!name.includes('.tmp')) return false;
+  try {
+    const own = fs.statSync(path.join(dayDir, name));
+    if (own.nlink < 2) return false;
+    return published.some((other) => {
+      const st = fs.statSync(path.join(dayDir, other));
+      return st.ino === own.ino && st.dev === own.dev;
+    });
+  } catch {
+    return false;
+  }
+}
+
+function coveredBy(gaps: readonly { from: number; to: number }[], start: number, end: number): boolean {
+  const merged = mergeIntervals(gaps, start, end);
+  return merged.length === 1 && merged[0].from <= start && merged[0].to >= end;
+}
+
+export async function buildReport(dir: string, from: number, to: number, maxSilenceMs: number): Promise<CheckReport> {
   const dirStat = fs.statSync(dir);
   if (!dirStat.isDirectory()) {
     throw new Error(`not a directory: ${dir}`);
@@ -482,6 +847,11 @@ export function buildReport(dir: string, from: number, to: number, maxSilenceMs:
       liquidations: 0,
       symbols: 0,
       unpublished: [],
+      misfiled: 0,
+      duplicates: [],
+      firstFrame: null,
+      lastFrame: null,
+      longestPauseMs: 0,
     };
     hours.push(row);
     hourMap.set(h, { row, symbols: new Set<string>() });
@@ -494,11 +864,14 @@ export function buildReport(dir: string, from: number, to: number, maxSilenceMs:
   const lagCounts = new Map<number, number>();
   let lagTotal = 0;
   const connMap = new Map<number, ConnAccumulator>();
+  /** Every readable published part: by stream, hour and content, for the check against the parts ledger. */
+  const partsFound = new Map<string, { file: string; rows: number }>();
+  const publishedNames = new Set<string>();
 
   const getConn = (connId: number): ConnAccumulator => {
     let acc = connMap.get(connId);
     if (!acc) {
-      acc = { frames: 0, firstFrame: null, lastFrame: null, frameTimes: [] };
+      acc = { frames: 0, firstFrame: null, lastFrame: null, clusters: new FrameClusters(maxSilenceMs) };
       connMap.set(connId, acc);
     }
     return acc;
@@ -519,10 +892,11 @@ export function buildReport(dir: string, from: number, to: number, maxSilenceMs:
     const canaryUnpublishedPrefix = `${CANARY_STREAM}-${hh}.`;
     const publishedFiles: string[] = [];
     const canaryFiles: string[] = [];
+    const markers: string[] = [];
 
     for (const name of entries.sort()) {
       if (isUnpublishedMarker(name) && (name.startsWith(unpublishedPrefix) || name.startsWith(canaryUnpublishedPrefix))) {
-        bucket.row.unpublished.push(`${day}/${name}`);
+        markers.push(name);
         continue;
       }
       if (!isUnpublishedMarker(name) && publishedRe.test(name)) {
@@ -531,121 +905,86 @@ export function buildReport(dir: string, from: number, to: number, maxSilenceMs:
         canaryFiles.push(name);
       }
     }
+    for (const name of markers) {
+      // A temporary name that is the same file as a published one is published data with a leftover name.
+      if (!isHardLinkOfPublished(dayDir, name, [...publishedFiles, ...canaryFiles])) bucket.row.unpublished.push(`${day}/${name}`);
+    }
+
+    const ctx: ScanContext = { from, to, hourStart: h, gapMs: maxSilenceMs };
 
     // The canary rows: one per frame of the canary topic, which Bybit pushes all the time. They are the
-    // proof of life of a connection, because pongs are not (see `isPong`).
+    // proof of life of a connection, because pongs are not (see `isControlReply`).
     canaryFiles.sort((a, b) => partSortOrder(a) - partSortOrder(b) || a.localeCompare(b));
+    const canarySeen = new Map<string, string>();
     for (const name of canaryFiles) {
-      let content: Buffer;
+      let scan: CanaryScan;
       try {
-        content = zlib.gunzipSync(fs.readFileSync(path.join(dayDir, name)));
+        scan = await scanCanaryFile(fs.createReadStream(path.join(dayDir, name)), ctx);
       } catch {
         badRows++;
         bucket.row.unpublished.push(`${day}/${name}`);
         continue;
       }
-      for (const line of bufferLines(content)) {
-        if (line.trim() === '') continue;
-        let row: unknown;
-        try {
-          row = JSON.parse(line);
-        } catch {
-          badRows++;
-          continue;
-        }
-        if (!isPlainObject(row) || typeof row.t !== 'number' || !Number.isFinite(row.t) || !isWholeNonNegative(row.conn)) {
-          badRows++;
-          continue;
-        }
-        if (row.t < from || row.t >= to) continue;
-        getConn(row.conn).frameTimes.push(row.t);
+      publishedNames.add(`${day}/${name}`);
+      partsFound.set(`${CANARY_STREAM}|${h}|${scan.sha256}`, { file: `${day}/${name}`, rows: scan.rows });
+      // A part with no row has the content of every other empty part: it is no copy of anything.
+      const twin = scan.rows > 0 ? canarySeen.get(scan.sha256) : undefined;
+      if (twin !== undefined) {
+        bucket.row.duplicates.push(`${day}/${name}`);
+        continue;
       }
+      if (scan.rows > 0) canarySeen.set(scan.sha256, name);
+      badRows += scan.bad;
+      bucket.row.misfiled += scan.misfiled;
+      for (const [connId, clusters] of scan.conns) getConn(connId).clusters.merge(clusters);
     }
 
     publishedFiles.sort((a, b) => partSortOrder(a) - partSortOrder(b) || a.localeCompare(b));
+    const dataSeen = new Map<string, string>();
 
     for (const name of publishedFiles) {
-      const fullPath = path.join(dayDir, name);
-      let content: Buffer;
+      let scan: DataScan;
       try {
-        content = zlib.gunzipSync(fs.readFileSync(fullPath));
+        scan = await scanDataFile(fs.createReadStream(path.join(dayDir, name)), ctx);
       } catch {
         badRows++;
         bucket.row.unpublished.push(`${day}/${name}`);
         continue;
       }
+      publishedNames.add(`${day}/${name}`);
+      partsFound.set(`${DATA_STREAM}|${h}|${scan.sha256}`, { file: `${day}/${name}`, rows: scan.rows });
+      // A part with no row has the content of every other empty part: it is no copy of anything.
+      const twin = scan.rows > 0 ? dataSeen.get(scan.sha256) : undefined;
+      if (twin !== undefined) {
+        // The same bytes again under another part name: counting them would count every liquidation twice.
+        bucket.row.duplicates.push(`${day}/${name}`);
+        continue;
+      }
+      if (scan.rows > 0) dataSeen.set(scan.sha256, name);
 
       bucket.row.files++;
-      for (const line of bufferLines(content)) {
-        if (line.trim() === '') continue;
-        let parsed: unknown;
-        try {
-          parsed = JSON.parse(line);
-        } catch {
-          badRows++;
-          continue;
-        }
-        if (!isPlainObject(parsed)) {
-          badRows++;
-          continue;
-        }
-        const t = parsed.t;
-        if (typeof t !== 'number' || !Number.isFinite(t)) {
-          badRows++;
-          continue;
-        }
-        if (t < from || t >= to) {
-          continue;
-        }
-        if (!isWholeNonNegative(parsed.conn) || typeof parsed.raw !== 'string') {
-          badRows++;
-          continue;
-        }
-
-        const connId = parsed.conn;
-        const rowHour = Math.floor(t / HOUR_MS) * HOUR_MS;
-        const targetBucket = hourMap.get(rowHour) ?? bucket;
-        targetBucket.row.frames++;
-        totalFrames++;
-
-        let rawParsed: unknown = null;
-        try {
-          rawParsed = JSON.parse(parsed.raw);
-        } catch {
-          // Counted below as a frame like any other.
-        }
-
-        const connAcc = getConn(connId);
-        connAcc.frames++;
-        connAcc.firstFrame = connAcc.firstFrame === null ? t : Math.min(connAcc.firstFrame, t);
-        connAcc.lastFrame = connAcc.lastFrame === null ? t : Math.max(connAcc.lastFrame, t);
-        // A pong only shows that the socket answers: it neither ends a silence nor proves the feed is alive.
-        if (!(isPlainObject(rawParsed) && isPong(rawParsed))) connAcc.frameTimes.push(t);
-
-        if (!isPlainObject(rawParsed)) continue;
-
-        if (
-          typeof rawParsed.topic === 'string' &&
-          rawParsed.topic.startsWith(TOPIC_PREFIX) &&
-          Array.isArray(rawParsed.data)
-        ) {
-          targetBucket.row.dataFrames++;
-          for (const entry of rawParsed.data) {
-            targetBucket.row.liquidations++;
-            totalLiquidations++;
-            if (isPlainObject(entry)) {
-              if (typeof entry.s === 'string') {
-                targetBucket.symbols.add(entry.s);
-                totalSymbols.add(entry.s);
-              }
-              if (typeof entry.T === 'number' && Number.isFinite(entry.T)) {
-                const lag = t - entry.T;
-                lagCounts.set(lag, (lagCounts.get(lag) ?? 0) + 1);
-                lagTotal++;
-              }
-            }
-          }
-        }
+      badRows += scan.bad;
+      bucket.row.misfiled += scan.misfiled;
+      bucket.row.frames += scan.frames;
+      bucket.row.dataFrames += scan.dataFrames;
+      bucket.row.liquidations += scan.liquidations;
+      bucket.row.longestPauseMs = Math.max(bucket.row.longestPauseMs, scan.longestPauseMs);
+      if (scan.firstFrame !== null) bucket.row.firstFrame = Math.min(bucket.row.firstFrame ?? scan.firstFrame, scan.firstFrame);
+      if (scan.lastFrame !== null) bucket.row.lastFrame = Math.max(bucket.row.lastFrame ?? scan.lastFrame, scan.lastFrame);
+      totalFrames += scan.frames;
+      totalLiquidations += scan.liquidations;
+      for (const sym of scan.symbols) {
+        bucket.symbols.add(sym);
+        totalSymbols.add(sym);
+      }
+      for (const [lag, count] of scan.lags) lagCounts.set(lag, (lagCounts.get(lag) ?? 0) + count);
+      lagTotal += scan.lagTotal;
+      for (const [connId, part] of scan.conns) {
+        const acc = getConn(connId);
+        acc.frames += part.frames;
+        if (part.firstFrame !== null) acc.firstFrame = acc.firstFrame === null ? part.firstFrame : Math.min(acc.firstFrame, part.firstFrame);
+        if (part.lastFrame !== null) acc.lastFrame = acc.lastFrame === null ? part.lastFrame : Math.max(acc.lastFrame, part.lastFrame);
+        acc.clusters.merge(part.clusters);
       }
     }
   }
@@ -662,19 +1001,28 @@ export function buildReport(dir: string, from: number, to: number, maxSilenceMs:
   }
 
   const problems: string[] = [];
-  const explaining: RawGap[] = [];
+  const rawGaps: RawGap[] = [];
   const gaps: GapLine[] = [];
   const gapMsByReason: Record<string, number> = {};
   const latestFailedTo = new Map<string, number>();
   const refusedSpans = new Map<string, { from: number; to: number }[]>();
 
   const gapLines = readNonEmptyLines(path.join(dir, 'gaps.jsonl'));
-  badRows += badLinesInWindow(gapLines, (line) => parseRawGap(line)?.to ?? null, from, to);
+  // A line that cannot be read, or that claims a reason, a connection or symbols this check does not know, is
+  // a bad row: it explains nothing and fails the check when it lies in the window.
+  badRows += badLinesInWindow(
+    gapLines,
+    (line) => {
+      const g = parseRawGap(line);
+      return g !== null && g.valid ? g.to : null;
+    },
+    from,
+    to
+  );
   for (const line of gapLines) {
     const g = parseRawGap(line);
-    if (!g) continue;
-    // A loss in the canary stream is the only thing that can hide the proof of life of a healthy connection.
-    if (!SYMBOL_REASONS.has(g.reason) && (g.stream === undefined || g.stream === DATA_STREAM || g.stream === CANARY_STREAM)) explaining.push(g);
+    if (!g || !g.valid) continue;
+    rawGaps.push(g);
 
     if (g.to >= from && g.from <= to) {
       const cFrom = Math.max(g.from, from);
@@ -703,6 +1051,13 @@ export function buildReport(dir: string, from: number, to: number, maxSilenceMs:
 
   // The universe record, in the order the recorder wrote it.
   const members = new Map<number, Set<string>>();
+  /** Per connection, the symbols it carried after each change, for judging which gap lines speak for it. */
+  const membership = new Map<number, Array<{ t: number; symbols: Set<string> }>>();
+  const noteMembers = (conn: number, at: number) => {
+    const list = membership.get(conn) ?? [];
+    membership.set(conn, list);
+    list.push({ t: at, symbols: new Set(members.get(conn) ?? []) });
+  };
   const expectedSince = new Map<number, number>();
   const expected = new Map<number, { from: number; to: number }[]>();
   const latestSubscribedBySymbol = new Map<string, number>();
@@ -718,6 +1073,9 @@ export function buildReport(dir: string, from: number, to: number, maxSilenceMs:
   const universePath = path.join(dir, 'universe.jsonl');
   if (!fs.existsSync(universePath)) problems.push('no universe record');
   const universeLines = readNonEmptyLines(universePath);
+  if (fs.existsSync(universePath) && !universeLines.some((line) => universeTime(line) !== null)) {
+    problems.push('universe record has no readable line');
+  }
   badRows += badLinesInWindow(universeLines, universeTime, from, to);
   for (const line of universeLines) {
     if (universeTime(line) === null) continue;
@@ -729,6 +1087,7 @@ export function buildReport(dir: string, from: number, to: number, maxSilenceMs:
       // A new process: nothing of an earlier run is subscribed or expected any more.
       for (const conn of [...expectedSince.keys()]) stopExpecting(conn, u.t);
       members.clear();
+      for (const conn of membership.keys()) noteMembers(conn, u.t);
       // A run that started moments before the end has had no time to subscribe: its symbols are
       // still judged on what the run before it recorded.
       if (u.t <= to - maxSilenceMs) {
@@ -738,9 +1097,14 @@ export function buildReport(dir: string, from: number, to: number, maxSilenceMs:
     } else if (u.event === 'universe') {
       lastUniverseSymbols = strings(u.symbols);
       for (const sym of lastUniverseSymbols) if (!listedSince.has(sym)) listedSince.set(sym, u.t);
-      for (const sym of strings(u.removed)) listedSince.delete(sym);
+      for (const sym of strings(u.removed)) {
+        listedSince.delete(sym);
+        // A symbol that left and came back needs a new acknowledgement: the old one is not evidence.
+        latestSubscribedBySymbol.delete(sym);
+      }
       for (const [conn, set] of members) {
         for (const sym of strings(u.removed)) set.delete(sym);
+        noteMembers(conn, u.t);
         if (set.size === 0) stopExpecting(conn, u.t);
       }
     } else if (u.event === 'subscribed' && isWholeNonNegative(u.conn)) {
@@ -752,9 +1116,37 @@ export function buildReport(dir: string, from: number, to: number, maxSilenceMs:
         set.add(sym);
         latestSubscribedBySymbol.set(sym, Math.max(u.t, latestSubscribedBySymbol.get(sym) ?? u.t));
       }
+      noteMembers(u.conn, u.t);
     }
   }
   for (const conn of [...expectedSince.keys()]) stopExpecting(conn, to);
+  let firstRecordingAt: number | null = null;
+  for (const line of universeLines) {
+    const at = universeTime(line);
+    if (at !== null && (firstRecordingAt === null || at < firstRecordingAt)) firstRecordingAt = at;
+  }
+
+  /** The symbols a connection carried at `at`: the latest record at or before it, else the first one. */
+  const membersAt = (conn: number, at: number): Set<string> => {
+    const list = membership.get(conn) ?? [];
+    let found: Set<string> | undefined;
+    for (const entry of list) {
+      if (entry.t <= at) found = entry.symbols;
+      else break;
+    }
+    return found ?? list[0]?.symbols ?? new Set<string>();
+  };
+  /** A gap line speaks for a connection only if it names every symbol the connection carried when it ended. */
+  const speaksForAll = (g: RawGap): boolean => {
+    if (g.symbols === null) return true;
+    const named = new Set(g.symbols);
+    const carried = g.conn === null ? [...membership.keys()].flatMap((c) => [...membersAt(c, g.to)]) : [...membersAt(g.conn, g.to)];
+    return carried.every((sym) => named.has(sym));
+  };
+  // A loss in the canary stream is the only thing that can hide the proof of life of a healthy connection.
+  const explaining = rawGaps.filter(
+    (g) => !SYMBOL_REASONS.has(g.reason) && (g.stream === undefined || g.stream === DATA_STREAM || g.stream === CANARY_STREAM) && speaksForAll(g)
+  );
 
   const connections: CheckReport['connections'] = [];
   const unexplained: Silence[] = [];
@@ -771,16 +1163,57 @@ export function buildReport(dir: string, from: number, to: number, maxSilenceMs:
     for (const span of expected.get(connId) ?? []) {
       const start = Math.max(from, span.from);
       const end = Math.min(to, span.to);
-      for (const s of unexplainedSilences(acc?.frameTimes ?? [], connGaps, start, end, maxSilenceMs)) {
+      for (const s of silencesOfRuns(acc?.clusters.runs ?? [], connGaps, start, end, maxSilenceMs)) {
         unexplained.push({ conn: connId, from: s.from, to: s.to, ms: s.ms });
       }
     }
   }
 
   // All connections together: what no single connection reports, such as the time before the first recording.
-  const everyFrame = [...connMap.values()].flatMap((acc) => acc.frameTimes);
-  for (const s of unexplainedSilences(everyFrame, [...explaining, ...unexplained], from, to, maxSilenceMs)) {
+  const everyFrame = new FrameClusters(maxSilenceMs);
+  for (const acc of connMap.values()) everyFrame.merge(acc.clusters);
+  for (const s of silencesOfRuns(everyFrame.runs, [...explaining, ...unexplained], from, to, maxSilenceMs)) {
     unexplained.push({ conn: null, from: s.from, to: s.to, ms: s.ms });
+  }
+
+  // Every hour needs a liquidation frame of its own, unless a recorded gap covers the whole hour: the canary
+  // proves the connection lives, not that the stream was written.
+  const knownConns = [...new Set<number>([...connMap.keys(), ...expected.keys()])];
+  for (const [hourStart, { row }] of hourMap) {
+    const start = Math.max(hourStart, from);
+    const end = Math.min(hourStart + HOUR_MS, to);
+    if (end <= start || row.dataFrames > 0) continue;
+    const covered =
+      knownConns.length === 0
+        ? coveredBy(explaining.filter((g) => g.conn === null), start, end)
+        : knownConns.every((c) => coveredBy(explaining.filter((g) => g.conn === c || g.conn === null), start, end));
+    if (!covered) problems.push(`no liquidation frame recorded in the hour of ${row.hour}`);
+  }
+  for (const { row } of hourMap.values()) {
+    for (const name of row.duplicates) problems.push(`${name} repeats the content of another part of its hour`);
+    if (row.misfiled > 0) problems.push(`${row.misfiled} row(s) filed in the wrong hour at ${row.hour}`);
+  }
+
+  // The parts ledger: every part the recorder says it published in this window must still be there.
+  const ledgerLines = readNonEmptyLines(path.join(dir, 'parts.jsonl'));
+  badRows += badLinesInWindow(ledgerLines, (line) => parsePartEntry(line)?.t ?? null, from, to);
+  for (const line of ledgerLines) {
+    const entry = parsePartEntry(line);
+    if (entry === null || !hourMap.has(entry.hour)) continue;
+    if (entry.stream !== DATA_STREAM && entry.stream !== CANARY_STREAM) continue;
+    const hourIso = new Date(entry.hour).toISOString();
+    if (entry.sha256 === null) {
+      // The recorder could not read the part back when it listed it: only the name can be checked.
+      if (!publishedNames.has(entry.file)) problems.push(`part ${entry.file} of ${hourIso} is missing (listed in parts.jsonl)`);
+      continue;
+    }
+    const found = partsFound.get(`${entry.stream}|${entry.hour}|${entry.sha256}`);
+    if (found === undefined) {
+      const rows = entry.rows === null ? '' : `, ${entry.rows} rows`;
+      problems.push(`part ${entry.file} of ${hourIso} is missing or changed (listed in parts.jsonl${rows})`);
+    } else if (entry.rows !== null && found.rows !== entry.rows) {
+      problems.push(`part ${found.file} has ${found.rows} rows, parts.jsonl lists ${entry.rows}`);
+    }
   }
 
   const uniqueUniverse = [...new Set(lastUniverseSymbols)];
@@ -821,7 +1254,7 @@ export function buildReport(dir: string, from: number, to: number, maxSilenceMs:
     totalFrames > 0 &&
     unexplained.length === 0 &&
     badRows === 0 &&
-    hours.every((h) => h.unpublished.length === 0) &&
+    hours.every((h) => h.unpublished.length === 0 && h.duplicates.length === 0 && h.misfiled === 0) &&
     neverSubscribed.length === 0 &&
     failedSymbols.length === 0 &&
     refused.length === 0 &&
@@ -847,6 +1280,7 @@ export function buildReport(dir: string, from: number, to: number, maxSilenceMs:
     failedSymbols,
     refused,
     coveredUntil,
+    firstRecordingAt,
     problems,
     gapUnionMs,
     bytes,
@@ -858,11 +1292,15 @@ export function formatReport(report: CheckReport): string {
   const lines: string[] = [];
   lines.push(`Dir: ${report.dir}`);
   lines.push(`Window: ${new Date(report.from).toISOString()} to ${new Date(report.to).toISOString()}`);
+  if (report.firstRecordingAt !== null && report.from < report.firstRecordingAt) {
+    lines.push(`Note: window starts before the first recording at ${new Date(report.firstRecordingAt).toISOString()} (start later with --from)`);
+  }
 
   lines.push('Hours:');
   for (const h of report.hours) {
+    const extra = [h.misfiled > 0 ? `  misfiled=${h.misfiled}` : '', h.duplicates.length > 0 ? `  duplicates=${h.duplicates.length}` : ''].join('');
     lines.push(
-      `  ${h.hour}  files=${h.files}  frames=${h.frames}  dataFrames=${h.dataFrames}  liquidations=${h.liquidations}  symbols=${h.symbols}  unpublished=${h.unpublished.length}`
+      `  ${h.hour}  files=${h.files}  frames=${h.frames}  dataFrames=${h.dataFrames}  liquidations=${h.liquidations}  symbols=${h.symbols}  unpublished=${h.unpublished.length}${extra}`
     );
   }
 
@@ -932,12 +1370,29 @@ export function formatReport(report: CheckReport): string {
   return lines.join('\n');
 }
 
-export function main(argv: string[] = process.argv.slice(2)): number {
+export const USAGE = [
+  'Usage: stream-check.ts --dir <DIR> [--from <ISO-Z>] [--to <ISO-Z>] [--max-silence-ms <N>] [--json]',
+  '',
+  '  --dir <DIR>             the recorder folder, for example <out>/bybit-liquidation',
+  '  --from <ISO-Z>          start of the window (default: 24 hours before --to). A recorder that started less',
+  '                          than 24 hours ago reads NOT OK for the time before its first recording: give the',
+  '                          time of its first recording (or later) here.',
+  '  --to <ISO-Z>            end of the window (default: the last full hour, 2 minutes after it)',
+  `  --max-silence-ms <N>    longest silence of a connection that needs no gap (default ${CANARY_JUDGED_LIMIT_MS}, the recorder's canary limit plus its tick)`,
+  '  --json                  print the report as JSON',
+  '  --help                  print this text',
+].join('\n');
+
+export async function main(argv: string[] = process.argv.slice(2)): Promise<number> {
+  if (argv.includes('--help') || argv.includes('-h')) {
+    console.log(USAGE);
+    return 0;
+  }
   let args: ParsedArgs;
   let report: CheckReport;
   try {
     args = parseArgs(argv, Date.now());
-    report = buildReport(args.dir, args.from, args.to, args.maxSilenceMs);
+    report = await buildReport(args.dir, args.from, args.to, args.maxSilenceMs);
   } catch (err) {
     console.error(err instanceof Error ? err.message : String(err));
     return 1;
@@ -948,5 +1403,5 @@ export function main(argv: string[] = process.argv.slice(2)): number {
 }
 
 if (require.main === module) {
-  process.exit(main());
+  void main().then((code) => process.exit(code));
 }
