@@ -439,6 +439,31 @@ describe('stream-recorders-run.sh', { timeout: 30_000 }, () => {
     expect(cpusOf(forced)).toBe('0-6');
   });
 
+  it('item 10. start accepts the recorder core 7 (or 6-7) and refuses any other cpuset unless STREAM_RECORDERS_ANY_CPUSET=1', () => {
+    const h = setupHarness();
+    const cpusOf = (res: ReturnType<typeof runScript>) => {
+      const run = res.calls.find((c) => c[0] === 'run') as string[];
+      return run[run.indexOf('--cpuset-cpus') + 1];
+    };
+    for (const ok of ['7', '6-7']) {
+      const res = runScript(h, ['bybit-liquidation', 'start'], { STREAM_RECORDERS_CPUSET: ok });
+      expect(res.status, ok).toBe(0);
+      expect(cpusOf(res)).toBe(ok);
+      fs.rmSync(h.logFile, { force: true });
+    }
+    // Cores 0 to 5 belong to registered research jobs, core 6 to the checker: neither is the recorder's.
+    for (const bad of ['0-6', '0', '5', '6', '0-7', '6,7', 'all']) {
+      const res = runScript(h, ['bybit-liquidation', 'start'], { STREAM_RECORDERS_CPUSET: bad });
+      expect(res.status, bad).toBe(64);
+      expect(res.stderr, bad).toContain('STREAM_RECORDERS_CPUSET must be 7 or 6-7');
+      expect(res.stderr, bad).toContain(`got '${bad}'`);
+      expect(res.calls, bad).toEqual([]);
+    }
+    const forced = runScript(h, ['bybit-liquidation', 'start'], { STREAM_RECORDERS_CPUSET: '0-6', STREAM_RECORDERS_ANY_CPUSET: '1' });
+    expect(forced.status).toBe(0);
+    expect(cpusOf(forced)).toBe('0-6');
+  });
+
   it('unknown name, unknown command, and start extra exit 64 without calling docker', () => {
     const h = setupHarness();
 

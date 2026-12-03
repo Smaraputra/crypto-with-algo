@@ -868,6 +868,11 @@ export async function buildReport(dir: string, from: number, to: number, maxSile
   const partsFound = new Map<string, { file: string; rows: number }>();
   const publishedNames = new Set<string>();
 
+  // The ledger is read BEFORE the hour folders: a ledger line always follows its publish, so every part it lists
+  // is on disk already when the folders are read. Read after the scan, a part published during the scan would
+  // be listed and yet not found.
+  const ledgerLines = readNonEmptyLines(path.join(dir, 'parts.jsonl'));
+
   const getConn = (connId: number): ConnAccumulator => {
     let acc = connMap.get(connId);
     if (!acc) {
@@ -1194,8 +1199,7 @@ export async function buildReport(dir: string, from: number, to: number, maxSile
     if (row.misfiled > 0) problems.push(`${row.misfiled} row(s) filed in the wrong hour at ${row.hour}`);
   }
 
-  // The parts ledger: every part the recorder says it published in this window must still be there.
-  const ledgerLines = readNonEmptyLines(path.join(dir, 'parts.jsonl'));
+  // The parts ledger (read before the scan): every part the recorder says it published in this window must still be there.
   badRows += badLinesInWindow(ledgerLines, (line) => parsePartEntry(line)?.t ?? null, from, to);
   for (const line of ledgerLines) {
     const entry = parsePartEntry(line);

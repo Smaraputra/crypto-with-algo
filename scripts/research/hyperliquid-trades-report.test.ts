@@ -463,6 +463,29 @@ describe('gaps, silences, refused, neverSubscribed, torn lines, and problems', (
     });
   });
 
+  it('item 5. an outage that runs past the window end, with a coin removed after the end but before the outage ended, is explained', async () => {
+    const holeFrom = H10 + 55 * 60_000;
+    const holeTo = H11 + 10 * 60_000;
+    appendJsonl('universe.jsonl', [
+      { t: H10, event: 'start', carriedFrom: null },
+      { t: H10, event: 'universe', symbols: ['BTC', 'ETH', 'DOGE'], added: ['BTC', 'ETH', 'DOGE'], removed: [] },
+      { t: H10, event: 'subscribed', symbols: ['BTC', 'ETH', 'DOGE'] },
+      // Removed after the window end and before the outage ended.
+      { t: H11 + 5 * 60_000, event: 'universe', symbols: ['BTC', 'ETH'], added: [], removed: ['DOGE'] },
+    ] satisfies UniverseLine[]);
+    const rows: Array<{ t: number; raw: string }> = [];
+    for (let t = H10 + 10_000, tid = 0; t < holeFrom; t += 20_000) rows.push(tradeFrame(t, [{ coin: 'BTC', tid: ++tid, time: t }]));
+    writeDataFile(H10, rows);
+    // The recorder wrote the gap when the outage ended, with the list in force then: BTC and ETH.
+    appendJsonl('gaps.jsonl', [
+      { t: holeTo, reason: 'disconnect', conn: 0, symbols: ['BTC', 'ETH'], from: holeFrom, to: holeTo },
+    ] satisfies RecorderGap[]);
+    const report = await buildReport(dir, H10, H11, STALE_AFTER_MS);
+    expect(report.unexplained).toEqual([]);
+    expect(report.problems).toEqual([]);
+    expect(report.ok).toBe(true);
+  });
+
   it('tracks refused coins > maxSilenceMs and neverSubscribed respecting start/listing grace', async () => {
     const recent = H11 - 10_000;
     appendJsonl('universe.jsonl', [

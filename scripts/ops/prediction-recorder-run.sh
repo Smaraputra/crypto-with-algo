@@ -71,6 +71,17 @@ if [ ! -w "$out" ]; then
   echo "$stamp prediction: $out is not writable by $(id -u)" >&2
   exit 64
 fi
+# The recorder writes to out/prediction-snapshots. A file there, or a folder the container user cannot write
+# (left by an earlier run as another user), passes the check above and fails inside the container every hour.
+# An absent folder is fine: the container creates it, because out is writable.
+if [ -e "$out/prediction-snapshots" ] && [ ! -d "$out/prediction-snapshots" ]; then
+  echo "$stamp prediction: $out/prediction-snapshots exists and is not a directory" >&2
+  exit 64
+fi
+if [ -e "$out/prediction-snapshots" ] && [ ! -w "$out/prediction-snapshots" ]; then
+  echo "$stamp prediction: $out/prediction-snapshots is not writable by $(id -u)" >&2
+  exit 64
+fi
 
 # The lock stays held by this process and by the container client it becomes (exec keeps descriptor 9 open).
 # A lock file that cannot be opened is not "the previous run holds the lock": say what is wrong, or the

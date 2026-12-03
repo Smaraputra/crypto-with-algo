@@ -425,4 +425,40 @@ describe('prediction-recorder-run.sh', { timeout: 30_000 }, () => {
       fs.chmodSync(h.outDir, 0o755);
     }
   });
+  it('item 7. refuses the snapshot folder when it is a file or cannot be written, and passes when it is absent or writable', () => {
+    // The recorder writes to out/prediction-snapshots: a folder out of reach there fails inside the container.
+    const asFile = setupHarness();
+    fs.writeFileSync(path.join(asFile.outDir, 'prediction-snapshots'), 'x');
+    const fileRes = runScript(asFile);
+    expect(fileRes.status).toBe(64);
+    expect(fileRes.stderr).toContain(`${asFile.outDir}/prediction-snapshots exists and is not a directory`);
+    expect(fileRes.flockCalls).toEqual([]);
+    expect(fileRes.dockerCalls).toEqual([]);
+
+    const locked = setupHarness();
+    const folder = path.join(locked.outDir, 'prediction-snapshots');
+    fs.mkdirSync(folder);
+    fs.chmodSync(folder, 0o555);
+    try {
+      // root passes -w for any mode, so the case only means something for another user.
+      const isRoot = process.getuid?.() === 0;
+      const res = runScript(locked);
+      if (isRoot) {
+        expect(res.status).toBe(0);
+      } else {
+        expect(res.status).toBe(64);
+        expect(res.stderr).toContain(`${folder} is not writable by`);
+        expect(res.flockCalls).toEqual([]);
+        expect(res.dockerCalls).toEqual([]);
+      }
+    } finally {
+      fs.chmodSync(folder, 0o755);
+    }
+
+    // Absent (the container creates it in the writable out folder) and writable: both run.
+    expect(runScript(setupHarness()).status).toBe(0);
+    const ok = setupHarness();
+    fs.mkdirSync(path.join(ok.outDir, 'prediction-snapshots'));
+    expect(runScript(ok).status).toBe(0);
+  });
 });

@@ -1409,6 +1409,7 @@ describe('HyperliquidTradesRecorder', () => {
       lagMsMax: null,
       rowsRefused: 0,
       linesRefused: 0,
+      heartbeatsRefused: 0,
       linesWaiting: 0,
       diskFloor: false,
       freeGb: null,
@@ -2229,7 +2230,20 @@ describe('HyperliquidTradesRecorder main (brief 11, S5, M3)', { timeout: 30_000 
     }
   });
 
-  it('a start that fails stops the recorder and resolves 1', async () => {
+  it('item 12. a start that rejects is logged, stops the recorder and main resolves 1', async () => {
+    const start = vi.spyOn(HyperliquidTradesRecorder.prototype, 'start').mockRejectedValue(new Error('cannot claim the folder'));
+    try {
+      const h = mainHarness();
+      expect(await h.result).toBe(1);
+      expect(h.lines.find((l) => l.event === 'start-error')?.fields).toEqual({ error: 'cannot claim the folder' });
+      expect(h.signals.listenerCount('SIGTERM')).toBe(0);
+      expect(h.exits).toEqual([]);
+    } finally {
+      start.mockRestore();
+    }
+  });
+
+  it('a list that cannot be fetched keeps the recorder retrying, and a signal then ends it cleanly with 0', async () => {
     const h = mainHarness({ fetchFn: async () => ({ status: 503, text: async () => 'down' }) });
     await untilFs(() => fs.existsSync(path.join(dir, RECORDER_DIR, 'universe.jsonl')));
     await vi.advanceTimersByTimeAsync(1_000);
@@ -2237,5 +2251,58 @@ describe('HyperliquidTradesRecorder main (brief 11, S5, M3)', { timeout: 30_000 
     expect(h.settled()).toBeNull();
     h.signals.emit('SIGTERM', 'SIGTERM');
     expect(await h.result).toBe(0);
+  });
+});
+
+describe('HyperliquidTradesRecorder heartbeat first at the queue cap (brief 12, S-B)', { timeout: 60_000 }, () => {
+  const backlogRows = (count: number) =>
+    Array.from({ length: count }, (_, i) => ({ t: T0 + i, reason: 'disconnect', conn: 0, symbols: null, from: T0 + i, to: T0 + i + 1 }));
+
+  it('S-B1. a gap backlog of the whole queue, refilled every minute, does not starve the minute heartbeat, and the stuck counter stays at 0', async () => {
+    const fatal: string[] = [];
+    const logs: LogEntry[] = [];
+    // A cap of 200 tasks keeps the run short (each line is a real fsync): the point is a backlog at or above the cap.
+    const { recorder } = makeRecorder({ logs, onFatal: (r) => fatal.push(r), sinkConfig: { maxQueuedFileTasks: 200 } });
+    await recorder.start();
+    const internals = recorder as unknown as { lostGaps: object[]; heartbeatFailures: number; sink: { drain: () => Promise<void> } };
+    await internals.sink.drain();
+    for (let minute = 1; minute <= 12; minute++) {
+      internals.lostGaps = backlogRows(300);
+      await vi.advanceTimersByTimeAsync(HEARTBEAT_EVERY_MS);
+      await internals.sink.drain();
+      expect(readHeartbeat()?.t, `heartbeat of minute ${minute}`).toBe(Date.now());
+      expect(internals.heartbeatFailures, `stuck counter of minute ${minute}`).toBe(0);
+    }
+    expect(fatal).toEqual([]);
+    expect(logs.some((l) => l.event === 'heartbeat-stuck')).toBe(false);
+    internals.lostGaps = [];
+    await recorder.stop('SIGTERM');
+  });
+
+  it('S-B2. the final stopped heartbeat is still written when a backlog of the whole queue is waiting at stop', async () => {
+    const { recorder } = makeRecorder({ sinkConfig: { maxQueuedFileTasks: 500 } });
+    await recorder.start();
+    const internals = recorder as unknown as { lostGaps: object[]; sink: { drain: () => Promise<void> } };
+    await internals.sink.drain();
+    internals.lostGaps = backlogRows(600);
+    await recorder.stop('SIGTERM');
+    expect(readHeartbeat()).toMatchObject({ stopped: true });
+  });
+
+  it('I1. linesWaiting counts a refused row once while it is in the retry list and back in the backlog (read before the drain)', async () => {
+    const { recorder } = makeRecorder({ sinkConfig: { maxQueuedFileTasks: 20 } });
+    await recorder.start();
+    const internals = recorder as unknown as { lostGaps: object[]; retryingGaps: object[]; retryLostGaps: () => void; sink: { drain: () => Promise<void> } };
+    await internals.sink.drain();
+    internals.lostGaps = backlogRows(100);
+    internals.retryLostGaps();
+    // Twenty rows are in the queue and eighty were refused at once: the refused ones sit in both lists right now.
+    expect(internals.lostGaps.length).toBeGreaterThan(0);
+    expect(internals.retryingGaps.length).toBe(100);
+    expect(recorder.snapshot().linesWaiting).toBe(100);
+    await internals.sink.drain();
+    expect(recorder.snapshot().linesWaiting).toBe(internals.lostGaps.length);
+    internals.lostGaps = [];
+    await recorder.stop('SIGTERM');
   });
 });

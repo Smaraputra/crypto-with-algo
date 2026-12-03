@@ -722,8 +722,13 @@ export async function buildReport(
   for (const line of universeLines) {
     if (universeTime(line) === null) continue;
     const u = JSON.parse(line) as Partial<UniverseLine> & { t: number };
-    if (u.t >= to) continue;
     const strings = (list: unknown) => (Array.isArray(list) ? list.filter((s): s is string => typeof s === 'string') : []);
+    if (u.t >= to) {
+      // After the window: not judged, but the list in force then is needed for an outage that runs past the
+      // window end (the recorder wrote its gap with the list in force when the outage ended).
+      if (u.event === 'universe') universeHistory.push({ t: u.t, symbols: new Set(strings(u.symbols)) });
+      continue;
+    }
 
     if (u.event === 'start') {
       if (u.t <= to - maxSilenceMs) {

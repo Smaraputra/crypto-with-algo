@@ -101,6 +101,8 @@ import { tapeSocketFactory, type TapeWebSocketConstructor } from '@/lib/tape-rec
 import type { TapeSocketFactory } from '@/lib/tape-recorder/types';
 
 import {
+  countWaitingOnce,
+  FATAL_DEADLINE_MS,
   HourlyGzipSink,
   type SinkConfig,
   type SinkDeps,
@@ -225,9 +227,11 @@ export interface HyperliquidHeartbeat {
   lagMsP99: number | null;
   lagMsMax: number | null;
   rowsRefused: number;
-  /** Lines of gaps.jsonl and universe.jsonl refused (below half the disk floor, or a full write queue), each line counted once. */
+  /** Lines of gaps.jsonl and universe.jsonl refused (below half the disk floor, or a full write queue), each line counted once. A refused heartbeat is no line: see `heartbeatsRefused`. */
   linesRefused: number;
-  /** Gap lines that are not on disk yet and are tried again every minute. */
+  /** Heartbeat writes refused behind a full write queue, each counted when it is refused. */
+  heartbeatsRefused: number;
+  /** Gap lines that are not on disk yet and are tried again every minute, each counted once. */
   linesWaiting: number;
   diskFloor: boolean;
   freeGb: number | null;
@@ -782,8 +786,10 @@ export class HyperliquidTradesRecorder {
     this.stopped = true;
     await this.recovery?.catch((err) => this.safeLog('recover-error', { error: errorMessage(err) }));
     await this.sink.closeAll();
-    this.retryLostGaps();
+    // The final heartbeat goes first: a backlog of retried lines that fills the queue must not drop it. Its
+    // coverage is limited again when its turn comes, so lines that are lost meanwhile still limit it.
     if (this.resumeLoaded) this.queueHeartbeat(this.buildHeartbeat(true, this.finalCoveredUntil));
+    this.retryLostGaps();
     await this.sink.drain();
     this.safeLog('stopped', { accepted: this.sink.accepted, rowsRefused: this.sink.refused });
   }
@@ -1554,7 +1560,8 @@ export class HyperliquidTradesRecorder {
       lagMsMax,
       rowsRefused: this.sink.refused,
       linesRefused: this.sink.linesRefused,
-      linesWaiting: this.lostGaps.length + this.retryingGaps.length,
+      heartbeatsRefused: this.sink.heartbeatsRefused,
+      linesWaiting: countWaitingOnce(this.lostGaps, this.retryingGaps),
       diskFloor: this.sink.diskFloorActive,
       freeGb: this.sink.freeGb,
       stopped,
@@ -1590,6 +1597,11 @@ export class HyperliquidTradesRecorder {
   private emitHeartbeat(): void {
     if (this.stopping) return;
     const now = this.now();
+    // The heartbeat goes first: a backlog of retried lines (or any bulk of lines queued before it) that fills the
+    // queue must not drop it, because a recorder that cannot write its heartbeat asks to be stopped. Lines that
+    // are tried again still limit what it vouches for, because its coverage is limited again at its turn.
+    const beat = this.buildHeartbeat(false, this.computeCoveredUntil(), now);
+    this.queueHeartbeat(beat);
     this.flushSubscribed();
     this.retryLostGaps();
 
@@ -1605,8 +1617,6 @@ export class HyperliquidTradesRecorder {
       this.refused.set(coin, now);
     }
 
-    const beat = this.buildHeartbeat(false, this.computeCoveredUntil(), now);
-    this.queueHeartbeat(beat);
     const { symbols, ...rest } = beat;
     this.safeLog('heartbeat', { ...rest, symbolCount: symbols.length });
     this.framesLastMinute = 0;
@@ -1770,8 +1780,7 @@ export function parseArgs(argv: string[]): ParsedArgs {
   return { out, top, dexes, coins, refreshHours, minFreeGb };
 }
 
-/** How long the fatal path may take before the process exits 1 whatever the stop is doing. */
-export const FATAL_DEADLINE_MS = 30_000;
+export { FATAL_DEADLINE_MS };
 
 export interface SignalSource {
   on(event: 'SIGTERM' | 'SIGINT', listener: (signal: NodeJS.Signals) => void): unknown;

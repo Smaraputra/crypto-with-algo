@@ -17,7 +17,8 @@
 # process and can kill a busy recorder before it has closed its files.
 #
 # Limits:
-#   start: --cpuset-cpus STREAM_RECORDERS_CPUSET (default 7), --memory STREAM_RECORDERS_MEMORY
+#   start: --cpuset-cpus STREAM_RECORDERS_CPUSET (default 7; only 7 or 6-7 are accepted unless
+#          STREAM_RECORDERS_ANY_CPUSET=1), --memory STREAM_RECORDERS_MEMORY
 #          (default 512m), --pids-limit 128, --read-only rootfs with 64m /tmp tmpfs,
 #          --cap-drop ALL, --security-opt no-new-privileges, --restart unless-stopped,
 #          --stop-timeout 30, rotating json-file logs (10m x 3).
@@ -42,7 +43,7 @@
 #   2   for check: coverage NOT OK
 #   64  bad argument, extra arguments on non-check command, missing layout, an output folder the
 #       container user cannot write, an output path that is not a folder, a free-space floor that is not a
-#       whole number, a check cpuset outside 6-7, a container to stop that is missing or lacks the label,
+#       whole number, a recorder cpuset outside 7 or 6-7, a check cpuset outside 6-7, a container to stop that is missing or lacks the label,
 #       or container exists
 #   75  free space below STREAM_RECORDERS_MIN_FREE_GB
 #   *   exit code from docker stop / rm / logs / run
@@ -103,6 +104,16 @@ case "$cmd" in
         exit 64
         ;;
     esac
+    # Cores 0 to 5 belong to registered research jobs and core 6 to the checker: the recorder has core 7.
+    if [ "${STREAM_RECORDERS_ANY_CPUSET:-0}" != "1" ]; then
+      case "$cpus" in
+        7 | 6-7) ;;
+        *)
+          echo "$name: STREAM_RECORDERS_CPUSET must be 7 or 6-7 (set STREAM_RECORDERS_ANY_CPUSET=1 to override), got '$cpus'" >&2
+          exit 64
+          ;;
+      esac
+    fi
     # A file (or anything else) where the recorder's folder belongs passes -w and fails in the container.
     if [ -e "$out/$name" ] && [ ! -d "$out/$name" ]; then
       echo "$name: $out/$name exists and is not a directory" >&2

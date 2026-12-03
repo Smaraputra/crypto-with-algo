@@ -1,4 +1,5 @@
 // @vitest-environment node
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -20,8 +21,10 @@ import {
   DEFAULT_MIN_FREE_GB,
   DEFAULT_REFRESH_HOURS,
   FAILED_RETRY_MS,
+  FATAL_DEADLINE_MS,
   HEARTBEAT_EVERY_MS,
   INSTRUMENT_STREAM,
+  main,
   parseArgs,
   PING_EVERY_MS,
   PING_MESSAGE,
@@ -37,6 +40,7 @@ import {
   type UniverseLine,
 } from './bybit-liquidation-recorder';
 import { BYBIT_REST_BASE, INSTRUMENTS_LIMIT, type FetchFn, type PageRecord } from './bybit-universe';
+import { buildReport } from './stream-check';
 
 const T0 = Date.UTC(2026, 10, 11, 12, 0, 0);
 
@@ -750,6 +754,7 @@ describe('BybitLiquidationRecorder', () => {
       lagMsMax: null,
       rowsRefused: 0,
       linesRefused: 0,
+      heartbeatsRefused: 0,
       linesWaiting: 0,
       diskFloor: false,
       freeGb: null,
@@ -2511,5 +2516,276 @@ describe('BybitLiquidationRecorder coverage and subscription state (brief 10, B3
     expect(readHeartbeat()?.linesWaiting).toBeGreaterThan(0);
     internals.lostGaps = [];
     await recorder.stop('SIGTERM');
+  });
+});
+
+describe('BybitLiquidationRecorder heartbeat first at the queue cap (brief 12, S-B)', { timeout: 60_000 }, () => {
+  const backlogRows = (count: number) =>
+    Array.from({ length: count }, (_, i) => ({ t: T0 + i, reason: 'disconnect', conn: 0, symbols: null, from: T0 + i, to: T0 + i + 1 }));
+
+  it('S-B1. a gap backlog of the whole queue, refilled every minute, does not starve the minute heartbeat, and the stuck counter stays at 0', async () => {
+    const fatal: string[] = [];
+    const logs: LogEntry[] = [];
+    // A cap of 200 tasks keeps the run short (each line is a real fsync): the point is a backlog at or above the cap, whatever the cap is.
+    const { recorder } = makeRecorder({ fetchFn: okFetch(symbolsList(2)), logs, onFatal: (r) => fatal.push(r), sinkConfig: { maxQueuedFileTasks: 200 } });
+    await recorder.start();
+    const internals = recorder as unknown as { lostGaps: object[]; heartbeatFailures: number; sink: { drain: () => Promise<void> } };
+    await internals.sink.drain();
+    // More than HEARTBEAT_STUCK_AFTER minutes with a backlog of at least the cap waiting at every minute.
+    for (let minute = 1; minute <= 12; minute++) {
+      internals.lostGaps = backlogRows(300);
+      await vi.advanceTimersByTimeAsync(HEARTBEAT_EVERY_MS);
+      await internals.sink.drain();
+      expect(readHeartbeat()?.t, `heartbeat of minute ${minute}`).toBe(Date.now());
+      expect(internals.heartbeatFailures, `stuck counter of minute ${minute}`).toBe(0);
+    }
+    expect(fatal).toEqual([]);
+    expect(logs.some((l) => l.event === 'heartbeat-stuck')).toBe(false);
+    internals.lostGaps = [];
+    await recorder.stop('SIGTERM');
+  });
+
+  it('S-B2. the final stopped heartbeat is still written when a backlog of the whole queue is waiting at stop', async () => {
+    const { recorder } = makeRecorder({ fetchFn: okFetch(symbolsList(2)), sinkConfig: { maxQueuedFileTasks: 500 } });
+    await recorder.start();
+    const internals = recorder as unknown as { lostGaps: object[]; sink: { drain: () => Promise<void> } };
+    await internals.sink.drain();
+    internals.lostGaps = backlogRows(600);
+    await recorder.stop('SIGTERM');
+    expect(readHeartbeat()).toMatchObject({ stopped: true });
+  });
+
+  it('I1. linesWaiting counts a refused row once while it is in the retry list and back in the backlog (read before the drain)', async () => {
+    const { recorder } = makeRecorder({ fetchFn: okFetch(symbolsList(2)), sinkConfig: { maxQueuedFileTasks: 20 } });
+    await recorder.start();
+    const internals = recorder as unknown as { lostGaps: object[]; retryingGaps: object[]; retryLostGaps: () => void; sink: { drain: () => Promise<void> } };
+    await internals.sink.drain();
+    internals.lostGaps = backlogRows(100);
+    internals.retryLostGaps();
+    // Twenty rows are in the queue and eighty were refused at once: the refused ones sit in both lists right now.
+    expect(internals.lostGaps.length).toBeGreaterThan(0);
+    expect(internals.retryingGaps.length).toBe(100);
+    expect(recorder.snapshot().linesWaiting).toBe(100);
+    await internals.sink.drain();
+    expect(recorder.snapshot().linesWaiting).toBe(internals.lostGaps.length);
+    internals.lostGaps = [];
+    await recorder.stop('SIGTERM');
+  });
+});
+
+describe('BybitLiquidationRecorder a lost parts.jsonl line (brief 12, S-A)', { timeout: 120_000 }, () => {
+  const frame = (sym: string) => JSON.stringify({ topic: `${TOPIC_PREFIX}${sym}`, data: [{ T: Date.now(), s: sym }] });
+
+  /** Runs the recorder with a liquidation frame every ten seconds. */
+  async function feed(sock: ReturnType<FakeTapeSockets['last']>, ms: number): Promise<number> {
+    let lastFrame = Date.now();
+    for (let spent = 0; spent < ms; spent += 10_000) {
+      sock.message(frame('SYM001USDT'));
+      lastFrame = Date.now();
+      await vi.advanceTimersByTimeAsync(10_000);
+    }
+    return lastFrame;
+  }
+
+  /** The fake clock runs ahead of the real file system: lets every queued write finish. */
+  async function settle(recorder: BybitLiquidationRecorder): Promise<void> {
+    const sink = (recorder as unknown as { sink: { queuedTasks: number; drain: () => Promise<void> } }).sink;
+    for (let i = 0; i < 50; i++) {
+      await sink.drain();
+      await fs.promises.stat(dir);
+      if (sink.queuedTasks === 0) return;
+    }
+  }
+
+  async function runningRecorder(logs: LogEntry[]) {
+    // A close must not time out on fake time while the real file system is still working.
+    const made = makeRecorder({ fetchFn: okFetch(symbolsList(2)), logs, sinkConfig: { closeTimeoutMs: 24 * 3_600_000 } });
+    await made.recorder.start();
+    const sock = made.sockets.last();
+    sock.open();
+    ackAllSent(sock);
+    return { ...made, sock };
+  }
+
+  /** Runs through the 13:00 hour change with the ledger unwritable, until the lost line was seen. */
+  async function throughHourChange(logs: LogEntry[]) {
+    const run = await runningRecorder(logs);
+    // A folder in the place of the ledger makes its write fail at the hour change.
+    fs.mkdirSync(path.join(dir, 'parts.jsonl'));
+    await feed(run.sock, 62 * 60_000);
+    await untilFs(() => logs.some((l) => l.event === 'line-lost' && l.fields.file === 'parts.jsonl'));
+    await feed(run.sock, 4 * 60_000);
+    await settle(run.recorder);
+    return run;
+  }
+
+  it('S-A1. a parts line that fails at an hour change does not cap the coverage, is written by the retry, and the checker reads OK', async () => {
+    const logs: LogEntry[] = [];
+    const { recorder, sock } = await throughHourChange(logs);
+    const beat = readHeartbeat();
+    // Not capped at the time the part was listed: it reaches the last frame of the minute.
+    expect(beat?.coveredUntil).toBeGreaterThanOrEqual((beat?.t ?? 0) - 20_000);
+    expect(beat?.linesWaiting).toBeGreaterThan(0);
+
+    fs.rmSync(path.join(dir, 'parts.jsonl'), { recursive: true });
+    await feed(sock, 70_000);
+    await settle(recorder);
+    const ledger = readJsonl<{ stream: string; hour: number; file: string }>(path.join(dir, 'parts.jsonl'));
+    expect(ledger.some((e) => e.stream === DATA_STREAM && e.hour === T0)).toBe(true);
+    expect(recorder.snapshot().linesWaiting).toBe(0);
+
+    const lastFrame = await feed(sock, 20_000);
+    await recorder.stop('SIGTERM');
+    const report = await buildReport(dir, T0, lastFrame, 60_000);
+    expect(report.problems).toEqual([]);
+    expect(report.ok).toBe(true);
+  });
+
+  it('S-A2. a parts line that can never be written leaves the part unledgered and logged, and the coverage is not capped', async () => {
+    const logs: LogEntry[] = [];
+    const { recorder, sock } = await throughHourChange(logs);
+    await feed(sock, 5 * 60_000);
+    await settle(recorder);
+    const unledgered = logs.filter((l) => l.event === 'part-unledgered').map((l) => String(l.fields.part));
+    expect(unledgered.some((file) => file.includes(`${DATA_STREAM}-12`))).toBe(true);
+    // Each lost line is reported once, however often it is tried again.
+    expect(unledgered).toHaveLength(new Set(unledgered).size);
+    const beat = readHeartbeat();
+    expect(beat?.coveredUntil).toBeGreaterThanOrEqual((beat?.t ?? 0) - 20_000);
+    expect(beat?.linesWaiting).toBeGreaterThan(0);
+    const lastFrame = await feed(sock, 20_000);
+    await recorder.stop('SIGTERM');
+    expect(readHeartbeat()).toMatchObject({ stopped: true });
+    expect(readHeartbeat()?.coveredUntil).toBeGreaterThanOrEqual(lastFrame);
+  });
+
+  it('S-A3. a lost universe line still caps the coverage, and a lost parts line beside it does not lower the cap', async () => {
+    const { recorder, sock } = await runningRecorder([]);
+    await feed(sock, 30_000);
+    const internals = recorder as unknown as { handleLineError: (file: string, row: object) => void };
+    const open = recorder.snapshot().coveredUntil as number;
+    expect(open).toBeGreaterThan(T0 + 10_000);
+    internals.handleLineError('parts.jsonl', { t: T0 + 1_000, stream: DATA_STREAM, hour: T0, file: 'x', rows: 1, sha256: 'y' });
+    expect(recorder.snapshot().coveredUntil).toBe(open);
+    internals.handleLineError('universe.jsonl', { t: T0 + 5_000, event: 'subscribed', symbols: [] });
+    expect(recorder.snapshot().coveredUntil).toBe(T0 + 5_000);
+    await recorder.stop('SIGTERM');
+  });
+});
+
+describe('BybitLiquidationRecorder main (brief 12, item 9)', { timeout: 30_000 }, () => {
+  function mainHarness(extra: Partial<NonNullable<Parameters<typeof main>[1]>> = {}) {
+    const sockets = new FakeTapeSockets();
+    const signals = new EventEmitter();
+    const exits: number[] = [];
+    const errors: string[] = [];
+    const lines: LogEntry[] = [];
+    const overrides = {
+      socketFactory: sockets.factory,
+      fetchFn: okFetch(symbolsList(2)),
+      signals,
+      exit: (code: number) => void exits.push(code),
+      logError: (line: string) => void errors.push(line),
+      log: (event: string, fields: Record<string, unknown>) => void lines.push({ event, fields }),
+      ...extra,
+    };
+    const result = main(['--out', dir, '--min-free-gb', '0'], overrides);
+    let settled: number | null = null;
+    void result.then((code) => {
+      settled = code;
+    });
+    return { sockets, signals, exits, errors, lines, result, settled: () => settled };
+  }
+  const recorderDir = () => path.join(dir, RECORDER_DIR);
+
+  async function connected(h: ReturnType<typeof mainHarness>) {
+    // The recorder starts on real file operations: wait for its socket, not for fake time.
+    await untilFs(() => h.sockets.sockets.length > 0);
+    await vi.advanceTimersByTimeAsync(1_000);
+    const sock = h.sockets.last();
+    sock.open();
+    ackAllSent(sock);
+    await vi.advanceTimersByTimeAsync(2_000);
+    return sock;
+  }
+
+  it('a signal stops the recorder cleanly and main resolves 0, with the signal handlers removed', async () => {
+    const h = mainHarness();
+    const sock = await connected(h);
+    expect(h.signals.listenerCount('SIGTERM')).toBe(1);
+    expect(h.signals.listenerCount('SIGINT')).toBe(1);
+    h.signals.emit('SIGTERM', 'SIGTERM');
+    expect(await h.result).toBe(0);
+    expect(sock.closed).toBe(true);
+    expect(h.signals.listenerCount('SIGTERM')).toBe(0);
+    expect(h.signals.listenerCount('SIGINT')).toBe(0);
+    expect(h.exits).toEqual([]);
+    const beat = JSON.parse(fs.readFileSync(path.join(recorderDir(), 'heartbeat.json'), 'utf8')) as BybitHeartbeat;
+    expect(beat.stopped).toBe(true);
+  });
+
+  it('a second signal while the stop is under way exits 1 at once', async () => {
+    const stop = vi.spyOn(BybitLiquidationRecorder.prototype, 'stop').mockReturnValue(new Promise<void>(() => undefined));
+    try {
+      const h = mainHarness();
+      await connected(h);
+      h.signals.emit('SIGTERM', 'SIGTERM');
+      expect(h.exits).toEqual([]);
+      h.signals.emit('SIGINT', 'SIGINT');
+      expect(h.exits).toEqual([1]);
+      expect(h.errors.map((l) => JSON.parse(l) as { event: string })).toEqual([expect.objectContaining({ event: 'forced-exit' })]);
+      expect(h.settled()).toBeNull();
+    } finally {
+      stop.mockRestore();
+    }
+  });
+
+  it('item 9. a stop that never returns after a fatal error ends in exit code 1 after the deadline', async () => {
+    expect(FATAL_DEADLINE_MS).toBe(30_000);
+    let stoppedAt = 0;
+    const stop = vi.spyOn(BybitLiquidationRecorder.prototype, 'stop').mockImplementation(() => {
+      stoppedAt = Date.now();
+      return new Promise<void>(() => undefined);
+    });
+    try {
+      const h = mainHarness({ fatalDeadlineMs: 5_000 });
+      await connected(h);
+      fs.writeFileSync(path.join(recorderDir(), 'writer.json'), JSON.stringify({ host: 'container-b', pid: 9, t: Date.now(), token: 'taken' }));
+      // Small steps with real file work in between: the fatal path starts at the first write that finds the claim
+      // gone, and the deadline runs from that moment.
+      for (let step = 0; step < 30 && stoppedAt === 0; step++) {
+        await vi.advanceTimersByTimeAsync(500);
+        await fs.promises.stat(dir);
+        await fs.promises.stat(dir);
+      }
+      await untilFs(() => stoppedAt > 0);
+      expect(stop).toHaveBeenCalledWith('writer-lost');
+      const deadlineAt = stoppedAt + 5_000;
+      expect(Date.now()).toBeLessThan(deadlineAt - 1_000);
+      expect(h.settled()).toBeNull();
+      await vi.advanceTimersByTimeAsync(deadlineAt - 1_000 - Date.now());
+      expect(h.settled()).toBeNull();
+      await vi.advanceTimersByTimeAsync(1_001);
+      expect(await h.result).toBe(1);
+      expect(h.errors.map((l) => JSON.parse(l) as { event: string; reason: string })).toEqual([
+        expect.objectContaining({ event: 'fatal-deadline', reason: 'writer-lost' }),
+      ]);
+      expect(h.signals.listenerCount('SIGTERM')).toBe(0);
+    } finally {
+      stop.mockRestore();
+    }
+  });
+
+  it('item 12. a start that rejects is logged, stops the recorder and main resolves 1', async () => {
+    const start = vi.spyOn(BybitLiquidationRecorder.prototype, 'start').mockRejectedValue(new Error('cannot claim the folder'));
+    try {
+      const h = mainHarness();
+      expect(await h.result).toBe(1);
+      expect(h.lines.find((l) => l.event === 'start-error')?.fields).toEqual({ error: 'cannot claim the folder' });
+      expect(h.signals.listenerCount('SIGTERM')).toBe(0);
+      expect(h.exits).toEqual([]);
+    } finally {
+      start.mockRestore();
+    }
   });
 });

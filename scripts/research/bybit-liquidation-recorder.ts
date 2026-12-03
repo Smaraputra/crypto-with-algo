@@ -113,6 +113,8 @@ import type { TapeSocketFactory } from '@/lib/tape-recorder/types';
 
 import { acceptUniverse, fetchUniverse, planShards, type FetchFn } from './bybit-universe';
 import {
+  countWaitingOnce,
+  FATAL_DEADLINE_MS,
   HourlyGzipSink,
   SINK_GAP_REASONS,
   type SinkConfig,
@@ -219,9 +221,11 @@ export interface BybitHeartbeat {
   lagMsP99: number | null;
   lagMsMax: number | null;
   rowsRefused: number;
-  /** Lines of gaps.jsonl, universe.jsonl and parts.jsonl refused (below half the disk floor, or a full write queue), each line counted once. */
+  /** Lines of gaps.jsonl, universe.jsonl and parts.jsonl refused (below half the disk floor, or a full write queue), each line counted once. A refused heartbeat is no line: see `heartbeatsRefused`. */
   linesRefused: number;
-  /** Gap lines that are not on disk yet and are tried again every minute. */
+  /** Heartbeat writes refused behind a full write queue, each counted when it is refused. */
+  heartbeatsRefused: number;
+  /** Gap lines and parts lines that are not on disk yet and are tried again every minute, each counted once. */
   linesWaiting: number;
   diskFloor: boolean;
   freeGb: number | null;
@@ -379,6 +383,14 @@ export class BybitLiquidationRecorder {
   private lostGaps: object[] = [];
   /** Gap lines being tried again, still unaccounted for until their write is over. */
   private retryingGaps: object[] = [];
+  /**
+   * `parts.jsonl` lines that were not written. A part line does not depend on the order of the file and says
+   * nothing about what the feed recorded, so it is tried again every minute and never limits the coverage.
+   */
+  private lostParts: object[] = [];
+  private retryingParts: object[] = [];
+  /** Part lines already reported as unledgered, so a line refused again every minute is logged once. */
+  private unledgeredLogged = new WeakSet<object>();
   /** Symbols the last list dropped, kept until the next list drops them too. */
   private pendingRemovals = new Set<string>();
   private lastTick: { wall: number; mono: number } | null = null;
@@ -606,8 +618,10 @@ export class BybitLiquidationRecorder {
     await this.recovery?.catch((err) => this.deps.log('recover-error', { error: errorMessage(err) }));
     // The files are published first: a failure there limits what the last heartbeat may vouch for.
     await this.sink.closeAll();
-    this.retryLostGaps();
+    // The final heartbeat goes first: a backlog of retried lines that fills the queue must not drop it. Its
+    // coverage is limited again when its turn comes, so lines that are lost meanwhile still limit it.
     if (this.resumeLoaded) this.queueHeartbeat(this.buildHeartbeat(true, this.finalCoveredUntil));
+    this.retryLostLines();
     await this.sink.drain();
     this.deps.log('stopped', { accepted: this.sink.accepted, rowsRefused: this.sink.refused });
   }
@@ -1362,7 +1376,8 @@ export class BybitLiquidationRecorder {
       lagMsMax,
       rowsRefused: this.sink.refused,
       linesRefused: this.sink.linesRefused,
-      linesWaiting: this.lostGaps.length + this.retryingGaps.length,
+      heartbeatsRefused: this.sink.heartbeatsRefused,
+      linesWaiting: this.countLinesWaiting(),
       diskFloor: this.sink.diskFloorActive,
       freeGb: this.sink.freeGb,
       stopped,
@@ -1407,7 +1422,7 @@ export class BybitLiquidationRecorder {
     // cannot write its heartbeat asks to be stopped). Lines that are tried again still limit what it vouches for,
     // because its coverage is limited again when its turn in the queue comes (see queueHeartbeat).
     this.queueHeartbeat(beat);
-    this.retryLostGaps();
+    this.retryLostLines();
     const { symbols, ...rest } = beat;
     this.deps.log('heartbeat', { ...rest, symbolCount: symbols.length });
     this.framesLastMinute = 0;
@@ -1435,11 +1450,18 @@ export class BybitLiquidationRecorder {
   }
 
   private handleLineError(fileName: string, row: object): void {
-    // A gap line means the same wherever it lands. universe.jsonl is read in order, so a late line
-    // there could claim a subscription that was already over. A parts.jsonl line that is lost leaves a part
-    // that nobody can check: it is held like a universe line, and the coverage is not vouched for past it.
+    // A gap line means the same wherever it lands, and so does a parts.jsonl line (one line per part, in no
+    // order that matters): both are tried again. universe.jsonl is read in order, so a late line there could
+    // claim a subscription that was already over: it limits the coverage and is not retried.
     if (fileName === 'gaps.jsonl') {
       this.lostGaps.push(row);
+    } else if (fileName === 'parts.jsonl') {
+      this.lostParts.push(row);
+      if (!this.unledgeredLogged.has(row)) {
+        this.unledgeredLogged.add(row);
+        // The part is on disk but not in the ledger: the checker cannot tell if it is later lost.
+        this.deps.log('part-unledgered', { part: (row as { file?: unknown }).file ?? null });
+      }
     } else {
       const at = this.lineStart(row);
       this.universeLostFrom = this.universeLostFrom === null ? at : Math.min(this.universeLostFrom, at);
@@ -1448,6 +1470,17 @@ export class BybitLiquidationRecorder {
     if (++this.lineLostLogged <= 20 || this.lineLostLogged % 1_000 === 0) {
       this.deps.log('line-lost', { file: fileName, lost: this.lineLostLogged, unrecordedFrom: this.unrecordedFrom });
     }
+  }
+
+  /** Lines that are not on disk and are tried again, each counted once (a refused row is in both lists until its retry settles). */
+  private countLinesWaiting(): number {
+    return countWaitingOnce(this.lostGaps, this.retryingGaps) + countWaitingOnce(this.lostParts, this.retryingParts);
+  }
+
+  /** Tries every line that waits again: gap lines and parts lines. */
+  private retryLostLines(): void {
+    this.retryLostGaps();
+    this.retryLostParts();
   }
 
   private retryLostGaps(): void {
@@ -1461,6 +1494,17 @@ export class BybitLiquidationRecorder {
     // Registered before any later file task, so a heartbeat queued next already sees the outcome.
     void this.sink.drain().then(() => {
       this.retryingGaps = this.retryingGaps.filter((row) => !sent.has(row));
+    });
+  }
+
+  private retryLostParts(): void {
+    const rows = this.lostParts.splice(0);
+    if (rows.length === 0) return;
+    for (const row of rows) this.retryingParts.push(row);
+    for (const row of rows) this.sink.appendLine('parts.jsonl', row);
+    const sent = new Set<object>(rows);
+    void this.sink.drain().then(() => {
+      this.retryingParts = this.retryingParts.filter((row) => !sent.has(row));
     });
   }
 
@@ -1544,20 +1588,51 @@ export function parseArgs(argv: string[]): { out: string; refreshHours: number; 
   return { out, refreshHours, minFreeGb };
 }
 
-export async function main(argv: string[] = process.argv.slice(2)): Promise<number> {
+export { FATAL_DEADLINE_MS };
+
+export interface SignalSource {
+  on(event: 'SIGTERM' | 'SIGINT', listener: (signal: NodeJS.Signals) => void): unknown;
+  off(event: 'SIGTERM' | 'SIGINT', listener: (signal: NodeJS.Signals) => void): unknown;
+}
+
+/** What `main` takes from the process. Tests replace them, the recorder never does. */
+export interface MainOverrides {
+  socketFactory?: TapeSocketFactory;
+  fetchFn?: FetchFn;
+  log?: SinkLogFn;
+  /** Called for a second signal, instead of `process.exit(1)`. */
+  exit?: (code: number) => void;
+  fatalDeadlineMs?: number;
+  /** Receives the process signals (default: the process itself). */
+  signals?: SignalSource;
+  /** Where the error lines of the stop and the forced exit go (default: console.error). */
+  logError?: (line: string) => void;
+}
+
+export async function main(argv: string[] = process.argv.slice(2), overrides: MainOverrides = {}): Promise<number> {
   const args = parseArgs(argv);
-  const Ctor = (globalThis as { WebSocket?: TapeWebSocketConstructor }).WebSocket;
-  if (!Ctor) {
-    throw new Error('No global WebSocket: the recorder needs Node 22 or later');
+  let socketFactory = overrides.socketFactory;
+  if (!socketFactory) {
+    const Ctor = (globalThis as { WebSocket?: TapeWebSocketConstructor }).WebSocket;
+    if (!Ctor) {
+      throw new Error('No global WebSocket: the recorder needs Node 22 or later');
+    }
+    socketFactory = tapeSocketFactory(Ctor);
   }
-  if (typeof globalThis.fetch !== 'function') {
+  if (!overrides.fetchFn && typeof globalThis.fetch !== 'function') {
     throw new Error('No global fetch');
   }
 
   const now = () => Date.now();
-  const log: SinkLogFn = (event, fields) => {
-    console.log(JSON.stringify({ ts: new Date(now()).toISOString(), event, ...fields }));
-  };
+  const log: SinkLogFn =
+    overrides.log ??
+    ((event, fields) => {
+      console.log(JSON.stringify({ ts: new Date(now()).toISOString(), event, ...fields }));
+    });
+  const logError = overrides.logError ?? ((line: string) => console.error(line));
+  const exit = overrides.exit ?? ((code: number) => process.exit(code));
+  const signals = overrides.signals ?? process;
+  const fatalDeadlineMs = overrides.fatalDeadlineMs ?? FATAL_DEADLINE_MS;
 
   const rev = process.env.RECORDER_REV?.trim() || null;
 
@@ -1566,8 +1641,8 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
   const recorder = new BybitLiquidationRecorder({
     onFatal: (reason) => onFatal(reason),
     dir: path.join(path.resolve(args.out), RECORDER_DIR),
-    socketFactory: tapeSocketFactory(Ctor),
-    fetchFn: (url, init) => fetch(url, init),
+    socketFactory,
+    fetchFn: overrides.fetchFn ?? ((url, init) => fetch(url, init)),
     log,
     now,
     monotonic: () => performance.now(),
@@ -1579,44 +1654,51 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
   return new Promise<number>((resolve) => {
     let settled = false;
     let signalled = false;
+    let deadline: ReturnType<typeof setTimeout> | null = null;
 
     const finish = (code: number) => {
       if (settled) return;
       settled = true;
-      process.off('SIGTERM', onSignal);
-      process.off('SIGINT', onSignal);
+      if (deadline !== null) clearTimeout(deadline);
+      signals.off('SIGTERM', onSignal);
+      signals.off('SIGINT', onSignal);
       resolve(code);
     };
 
     const onSignal = (signal: NodeJS.Signals) => {
       if (signalled) {
-        console.error(JSON.stringify({ ts: new Date(now()).toISOString(), event: 'forced-exit', signal }));
-        process.exit(1);
+        logError(JSON.stringify({ ts: new Date(now()).toISOString(), event: 'forced-exit', signal }));
+        exit(1);
+        return;
       }
       signalled = true;
       recorder.stop(signal).then(
         () => finish(0),
         (err) => {
-          console.error(
-            JSON.stringify({ ts: new Date(now()).toISOString(), event: 'stop-error', error: errorMessage(err) })
-          );
+          logError(JSON.stringify({ ts: new Date(now()).toISOString(), event: 'stop-error', error: errorMessage(err) }));
           finish(1);
         }
       );
     };
 
     // The recorder cannot write anything: stop it cleanly and exit 1, so Docker's restart count shows it.
+    // A stop that does not come back (a hung file operation) must not keep a recorder that writes nothing
+    // alive: after the deadline the process exits 1 whatever the stop is doing.
     onFatal = (reason) => {
       if (signalled) return;
       signalled = true;
+      deadline = setTimeout(() => {
+        logError(JSON.stringify({ ts: new Date(now()).toISOString(), event: 'fatal-deadline', reason }));
+        finish(1);
+      }, fatalDeadlineMs);
       void recorder.stop(reason).then(
         () => finish(1),
         () => finish(1)
       );
     };
 
-    process.on('SIGTERM', onSignal);
-    process.on('SIGINT', onSignal);
+    signals.on('SIGTERM', onSignal);
+    signals.on('SIGINT', onSignal);
 
     recorder.start().catch((err) => {
       log('start-error', { error: errorMessage(err) });

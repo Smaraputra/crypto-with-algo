@@ -1519,8 +1519,9 @@ describe('HourlyGzipSink disk probe and ledger limits', () => {
     try {
       for (let i = 0; i < 6; i++) s.appendLine('gaps.jsonl', { n: i });
       s.writeHeartbeat({ t: now });
-      // Three lines and the heartbeat did not fit.
-      expect(s.linesRefused).toBe(4);
+      // Three lines did not fit, and the heartbeat did not fit: the heartbeat is no line, it has its own count.
+      expect(s.linesRefused).toBe(3);
+      expect(s.heartbeatsRefused).toBe(1);
       expect(lost).toEqual(['gaps.jsonl', 'gaps.jsonl', 'gaps.jsonl']);
       expect(logs.filter((l) => l === 'file-queue-full')).toHaveLength(1);
     } finally {
@@ -1530,7 +1531,8 @@ describe('HourlyGzipSink disk probe and ledger limits', () => {
     await s.drain();
     s.appendLine('gaps.jsonl', { n: 9 });
     await s.drain();
-    expect(s.linesRefused).toBe(4);
+    expect(s.linesRefused).toBe(3);
+    expect(s.heartbeatsRefused).toBe(1);
     expect(fs.readFileSync(path.join(dir, 'gaps.jsonl'), 'utf8')).toBe('{"n":0}\n{"n":1}\n{"n":2}\n{"n":9}\n');
   });
 });

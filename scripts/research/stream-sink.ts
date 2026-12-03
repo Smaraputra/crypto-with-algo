@@ -94,8 +94,9 @@ import { syncDir } from './recorder-files';
  * published part with that content.
  *
  * QUEUE. Line and heartbeat writes run one after the other. When more than
- * `maxQueuedFileTasks` wait behind a stalled file operation, new ones are dropped,
- * counted in `linesRefused` and reported through `onLineError`.
+ * `maxQueuedFileTasks` wait behind a stalled file operation, new ones are dropped:
+ * a line is counted in `linesRefused` and reported through `onLineError`, a heartbeat is
+ * counted in `heartbeatsRefused` (it is no line).
  *
  * UNSETTLED. `unsettledSince` is the start of the earliest span whose rows are
  * being lost and that no gap line covers yet. A caller that records how far it
@@ -103,6 +104,9 @@ import { syncDir } from './recorder-files';
  */
 
 const HOUR_MS = 3_600_000;
+
+/** How long a recorder's fatal path may take before its process exits 1 whatever the stop is doing (both recorders share it). */
+export const FATAL_DEADLINE_MS = 30_000;
 
 export const STREAM_NAME = /^[a-z0-9]+(-[a-z0-9]+)*$/;
 const LINE_FILE_NAME = /^[a-z0-9-]+\.jsonl$/;
@@ -320,6 +324,18 @@ export function hourFilePath(dir: string, name: string, hourStart: number): stri
   return path.join(dir, iso.slice(0, 10), `${name}-${iso.slice(11, 13)}.jsonl.gz`);
 }
 
+/**
+ * How many rows wait in two lists that may hold the same row: a row that was refused again is back in the
+ * backlog while it is still in the list of rows being retried. Each row counts once.
+ */
+export function countWaitingOnce(backlog: readonly object[], retrying: readonly object[]): number {
+  if (retrying.length === 0) return backlog.length;
+  const seen = new Set<object>(backlog);
+  let extra = 0;
+  for (const row of retrying) if (!seen.has(row)) extra++;
+  return backlog.length + extra;
+}
+
 /** `x-12.jsonl.gz` -> `x-12.part2.jsonl.gz`. */
 export function partFilePath(finalPath: string, part: number): string {
   return part <= 1 ? finalPath : finalPath.replace(/\.jsonl\.gz$/, `.part${part}.jsonl.gz`);
@@ -358,6 +374,7 @@ export class HourlyGzipSink {
   /** Lines of `.jsonl` files dropped below half the floor or behind a full queue, each line counted once. */
   private ledgerDropped = 0;
   private queueDropped = 0;
+  private heartbeatDropped = 0;
   /** Lines already counted as refused: a caller that offers the same line again is not counted again. */
   private readonly refusedRows = new WeakSet<object>();
   private queuedTasks = 0;
@@ -380,10 +397,15 @@ export class HourlyGzipSink {
   /**
    * Lines of `.jsonl` files this sink did not write for lack of space or a full queue. A line is counted when
    * it is first refused: offering the same row object again (a retry) adds nothing, so the number is lines,
-   * not attempts. Heartbeats refused behind a full queue are counted each time (each is a new write).
+   * not attempts. A refused heartbeat is not a line: it is counted in `heartbeatsRefused`.
    */
   get linesRefused(): number {
     return this.ledgerDropped + this.queueDropped;
+  }
+
+  /** Heartbeat writes refused behind a full queue, each counted when it is refused (each is a new write). */
+  get heartbeatsRefused(): number {
+    return this.heartbeatDropped;
   }
 
   /** True after another writer took the folder: nothing is written any more. */
@@ -1017,8 +1039,14 @@ export class HourlyGzipSink {
   private enqueueFile(task: () => Promise<void>, event: string, onError?: () => void, row?: object): void {
     if (this.queuedTasks >= this.cfg.maxQueuedFileTasks) {
       // A file operation is stalled and its queue is full: this write is a counted loss, not more memory.
-      if (row === undefined || !this.refusedRows.has(row)) {
-        if (row !== undefined) this.refusedRows.add(row);
+      if (row === undefined) {
+        // A heartbeat (the only write without a row): each refusal is a new write, counted apart from the lines.
+        this.heartbeatDropped++;
+        if (this.heartbeatDropped === 1 || this.heartbeatDropped % 1_000 === 0) {
+          this.deps.log('heartbeat-queue-full', { heartbeatsDropped: this.heartbeatDropped, limit: this.cfg.maxQueuedFileTasks });
+        }
+      } else if (!this.refusedRows.has(row)) {
+        this.refusedRows.add(row);
         this.queueDropped++;
         if (this.queueDropped === 1 || this.queueDropped % 1_000 === 0) {
           this.deps.log('file-queue-full', { dropped: this.queueDropped, limit: this.cfg.maxQueuedFileTasks });

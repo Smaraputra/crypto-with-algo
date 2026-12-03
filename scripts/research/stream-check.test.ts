@@ -1199,6 +1199,27 @@ describe('parts ledger, empty parts, limits and the first recording (brief 11, A
     expect(await report()).toMatchObject({ ok: true, problems: [], hours: [expect.objectContaining({ files: 2 })] });
   });
 
+  it('item 4. a part that is published and ledgered while the hour folders are scanned is not reported missing', async () => {
+    twoRunsInTheHour();
+    const dayDir = path.join(dir, dayFolder(H10));
+    const realReaddir = fs.readdirSync;
+    let published = false;
+    vi.spyOn(fs, 'readdirSync').mockImplementation(((...args: unknown[]) => {
+      const result = (realReaddir as (...a: unknown[]) => unknown)(...args);
+      if (!published && args.length === 1 && args[0] === dayDir) {
+        // The recorder publishes a third part and lists it right after the folder was read.
+        published = true;
+        const rel = writeDataFile(H10, [liveFrame(H10 + 50 * 60_000, 0)], 3);
+        listPart(rel, DATA_STREAM, H10);
+      }
+      return result;
+    }) as typeof fs.readdirSync);
+    const r = await report();
+    expect(published).toBe(true);
+    expect(r.problems).toEqual([]);
+    expect(r.ok).toBe(true);
+  });
+
   it('A1. a lost second data part makes the check NOT OK and names the part, though the hour still has data', async () => {
     const { data } = twoRunsInTheHour();
     fs.rmSync(path.join(dir, data[1]));
