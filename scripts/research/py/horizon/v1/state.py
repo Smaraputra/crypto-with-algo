@@ -8,7 +8,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
-from horizon.v1.data import Bars
+from horizon.v1.data import SIGNAL_COINS, Bars
 
 SECONDS_PER_DAY: int = 86_400  # Rule 3: seconds in 24 h
 MS_PER_DAY: int = 86_400_000  # Rule 3: milliseconds in 24 h
@@ -306,8 +306,13 @@ def median_reading(ranks_by_coin: dict[str, dict[int, float]]) -> dict[int, floa
     return readings
 
 
-def judge_first(ranks_by_coin: dict[str, dict[int, float]]) -> int:
-    """Return the first day on which all ten coin ranks exist, or raise ValueError (rule 5c)."""
+def judge_first(ranks_by_coin: dict[str, dict[int, float]], *, exact_signal_coins: bool = False) -> int:
+    """Return the first day on which all ten coin ranks exist, or raise ValueError (rule 5c).
+
+    With `exact_signal_coins` the keys must be exactly the ten `SIGNAL_COINS` of rule 1 (the default only counts them).
+    """
+    if exact_signal_coins and set(ranks_by_coin) != set(SIGNAL_COINS):
+        raise ValueError(f"the coins must be exactly the ten signal coins, got {sorted(ranks_by_coin)}")
     if len(ranks_by_coin) != N_SIGNAL_COINS:
         raise ValueError(f"expected {N_SIGNAL_COINS} coins, got {len(ranks_by_coin)}")
     common_days = set.intersection(*(set(ranks.keys()) for ranks in ranks_by_coin.values()))

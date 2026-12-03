@@ -471,6 +471,23 @@ def test_judge_last_day_and_judge_first() -> None:
         state_mod.judge_first({c: {100: 0.5} for c in coins[:9]})
 
 
+def test_judge_first_exact_signal_coins_checks_the_ten_names() -> None:
+    names = list(data_mod.SIGNAL_COINS)
+    day = {501: 0.5, 502: 0.6}
+    exact = {c: dict(day) for c in names}
+    assert state_mod.judge_first(exact, exact_signal_coins=True) == 501
+    # Nine names, eleven names, and ten names with one other name are refused with the flag.
+    with pytest.raises(ValueError):
+        state_mod.judge_first({c: dict(day) for c in names[:9]}, exact_signal_coins=True)
+    with pytest.raises(ValueError):
+        state_mod.judge_first({**exact, "XYZUSDT": dict(day)}, exact_signal_coins=True)
+    swapped = {c: dict(day) for c in names[:9]} | {"XYZUSDT": dict(day)}
+    with pytest.raises(ValueError, match="signal coins"):
+        state_mod.judge_first(swapped, exact_signal_coins=True)
+    # The default keeps counting only: ten other names are accepted as before.
+    assert state_mod.judge_first(swapped) == 501
+
+
 # ---------------------------------------------------------------------------
 # Rules 5d & 5e: state_series and spells
 # ---------------------------------------------------------------------------

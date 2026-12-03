@@ -10,10 +10,14 @@ correlation of ``h`` between two coins is ``rho`` (base 0.85). The observed day 
 coin day return is ``exp(h / 2) * (sqrt(0.7) * common_shock + sqrt(0.3) * own_shock)``. The basket B(D) is the mean of
 the ten coins' returns plus the day's drift. A coin's RV exists from its recorded first full day.
 
-Drift. A drift "worth an annual Sharpe ratio of B of s" has the daily mean
-``s / sqrt(365) * 0.03 * sqrt(0.7 + 0.3 / 10)`` (``D1`` is that mean for s = 1). The two proportional drifts of
-the power table are defined so that the average daily drift over the judged days equals that of a Sharpe ratio of
-0.5, exactly in every replicate:
+Drift. A drift "worth an annual Sharpe ratio of B of s" has the daily mean ``s / sqrt(365) * basket_sd(rho)``, where
+``basket_sd(rho)`` is the UNCONDITIONAL standard deviation of one day's basket B (the mean of the ten coins' returns,
+before any drift) in this generator. The Sharpe ratio of B is the unconditional ratio of the mean to the standard
+deviation of B, annualised by ``sqrt(365)`` (the closed form of the variance is in ``basket_sd``). The
+0.03 above is the MEDIAN volatility of a coin, not its standard deviation: ``h`` is lognormal, so the variance of a coin
+return is ``exp(m + v / 2)`` with ``m = ln(0.03^2)`` and ``v = 0.40^2 + 0.28^2 + 0.42^2``. The two proportional drifts
+of the power table are defined so that the average daily drift over the judged days equals that of a Sharpe ratio of
+0.5 at the scenario's ``rho``, exactly in every replicate:
 
 * proportional to volatility: ``mu(D) = D0.5 * v(D) / mean_D(v)`` with ``v(D) = mean over the ten coins of exp(h / 2)``,
 * proportional to variance: ``mu(D) = D0.5 * w(D) / mean_D(w)`` with ``w(D) = mean over the ten coins of exp(h)``,
@@ -24,6 +28,18 @@ Seeds. The generator of replicate r of part k in run j is ``numpy.random.default
 generators are ``[BASE, j, k, r, 1]`` (trial M) and ``[BASE, j, k, r, 2]`` (trial F), with ``BASE`` equal to
 ``DRY_RUN_SEED`` for the dry run and ``POWER_SEED`` for the power table. A replicate's result depends on nothing but
 these numbers.
+
+Commands. ``dry-run``, ``second-run`` and ``power`` need the environment variables ``HORIZON_GIT_HEAD`` (the 40
+lowercase hex characters of the commit) and ``HORIZON_TREE_CLEAN`` equal to ``1``: the server wrapper attests that the
+tree is clean, and each command appends one line to ``dry_run_attempts.jsonl`` with the sha256 of every
+``horizon/v1/*.py`` file before its first replicate. ``second-run`` and ``power`` refuse when any of those files
+differs from the one stored in ``dry_run_result.json``. ``smoke`` is exempt and writes nothing.
+
+Run the registered commands in ONE folder named ``registered``. A second folder is a second dry run.
+
+The dry run writes ``dry_run_replicates.jsonl`` (one line per replicate) FIRST and ``dry_run_result.json`` second, both
+by exclusive creation, and refuses when either exists. A crash between the two writes leaves the replicates file and
+needs a manual removal that the research lead logs.
 """
 
 from __future__ import annotations
@@ -34,6 +50,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import subprocess
 import sys
 import time
@@ -83,6 +100,7 @@ WEIGHT_SLOW: float = 0.40
 WEIGHT_FAST: float = 0.28
 WEIGHT_NOISE: float = 0.42
 RV_NOISE: float = 0.08
+LOGVAR_VARIANCE: float = WEIGHT_SLOW**2 + WEIGHT_FAST**2 + WEIGHT_NOISE**2  # Variance of h about ln(0.03^2)
 COMMON_SHOCK_SHARE: float = 0.7
 REGIME_FLIP_PROBABILITY: float = 1.0 / 120.0  # Mean regime length 120 days
 REGIME_SHARPE: float = 1.0
@@ -127,6 +145,9 @@ STATE_NOT_REGISTERED: str = "not registered"
 RESULT_FILE: str = "dry_run_result.json"
 ATTEMPTS_FILE: str = "dry_run_attempts.jsonl"
 POWER_FILE: str = "power_result.json"
+DRY_RUN_REPLICATES_FILE: str = "dry_run_replicates.jsonl"
+POWER_REPLICATES_FILE: str = "power_replicates.jsonl"
+SMOKE_MAX_REPLICATES: int = 20
 
 
 # ---------------------------------------------------------------------------
@@ -134,14 +155,34 @@ POWER_FILE: str = "power_result.json"
 # ---------------------------------------------------------------------------
 
 
-def daily_mean_for_sharpe(annual_sharpe: float) -> float:
-    """Daily mean of B worth an annual Sharpe ratio of B of `annual_sharpe` (draft section 7)."""
-    return (
-        annual_sharpe
-        / math.sqrt(365.0)
-        * DAILY_VOL
-        * math.sqrt(COMMON_SHOCK_SHARE + (1.0 - COMMON_SHOCK_SHARE) / N_COINS)
-    )
+def basket_sd(rho: float = RHO_BASE) -> float:
+    """Unconditional standard deviation of one day's basket B (mean of the ten coins' returns, no drift).
+
+    With ``m = ln(0.03^2)``, ``v = 0.40^2 + 0.28^2 + 0.42^2`` (the variance of each coin's ``h`` about ``m``, every
+    component having unit variance), ``n = 10`` coins and ``share = 0.7`` (the common-shock share), a coin return is
+    ``exp(h / 2) * (sqrt(share) * c + sqrt(1 - share) * e_i)`` with ``c`` and ``e_i`` independent standard normals,
+    independent of ``h``. Its mean is zero, so ``Var(B) = E[B^2]`` and, using ``E exp(X) = exp(E X + Var X / 2)``:
+
+    * a coin's second moment is ``E exp(h_i) = exp(m + v / 2)``, and the diagonal terms carry
+      ``share + (1 - share) = 1``;
+    * for two coins ``Cov(h_i, h_j) = rho * v``, so ``Var((h_i + h_j) / 2) = v * (1 + rho) / 2`` and
+      ``E[r_i r_j] = share * exp(m + v * (1 + rho) / 4)``.
+
+    ``Var(B) = (1 / n^2) * [n * exp(m + v / 2) + n * (n - 1) * share * exp(m + v * (1 + rho) / 4)]``.
+    """
+    n = N_COINS
+    diagonal = n * math.exp(LN_BASE + LOGVAR_VARIANCE / 2.0)
+    off_diagonal = n * (n - 1) * COMMON_SHOCK_SHARE * math.exp(LN_BASE + LOGVAR_VARIANCE * (1.0 + rho) / 4.0)
+    return math.sqrt((diagonal + off_diagonal) / (n * n))
+
+
+def daily_mean_for_sharpe(annual_sharpe: float, rho: float = RHO_BASE) -> float:
+    """Daily mean of B worth an annual Sharpe ratio of B of `annual_sharpe` (rule 14, draft section 7).
+
+    The Sharpe ratio of B is the unconditional ratio of the mean to the standard deviation of B, annualised by
+    ``sqrt(365)``, so the daily mean is ``annual_sharpe / sqrt(365) * basket_sd(rho)`` (closed form in `basket_sd`).
+    """
+    return annual_sharpe / math.sqrt(365.0) * basket_sd(rho)
 
 
 def _ar1(rng: np.random.Generator, phi: float, rows: int, n_days: int) -> np.ndarray:
@@ -229,7 +270,7 @@ def build_states(rv_by_coin: Mapping[str, dict[int, float]]) -> StatePair:
     """Rules 4b to 5f on the given RV, over JUDGE_FIRST to 2026-06-29, with horizon.v1.state only."""
     forecasts = {c: coin_forecasts(rv_by_coin[c]) for c in SIGNAL_COINS}
     ranks = {c: coin_ranks(forecasts[c]) for c in SIGNAL_COINS}
-    first = judge_first(ranks)
+    first = judge_first(ranks, exact_signal_coins=True)
     n = JUDGE_LAST_DAY - first + 1
     if first != EXPECTED_JUDGE_FIRST or n != EXPECTED_N:
         raise RuntimeError(f"JUDGE_FIRST {first} and N {n} differ from {EXPECTED_JUDGE_FIRST} and {EXPECTED_N}")
@@ -291,19 +332,19 @@ def plant(basket: np.ndarray, states: np.ndarray, effect: float) -> np.ndarray:
 def drift_series(scenario: Scenario, coin_set: CoinSet, first: int, n: int, rng: np.random.Generator) -> np.ndarray:
     """The daily drift added to B over the judged days (first index first - START_DAY)."""
     if scenario.drift == DRIFT_CONSTANT:
-        return np.full(n, daily_mean_for_sharpe(scenario.sharpe))
+        return np.full(n, daily_mean_for_sharpe(scenario.sharpe, scenario.rho))
     if scenario.drift == DRIFT_REGIMES:
         # CHOICE: "each day the sign flips with chance 1/120" starts on the first judged day, the first sign is
         # drawn with equal chance, then one uniform draw per later day.
         sign = 1.0 if int(rng.integers(0, 2)) == 1 else -1.0
         flips = rng.random(n - 1) < REGIME_FLIP_PROBABILITY
         signs = sign * np.concatenate(([1.0], np.where(flips, -1.0, 1.0))).cumprod()
-        return signs * daily_mean_for_sharpe(REGIME_SHARPE)
+        return signs * daily_mean_for_sharpe(REGIME_SHARPE, scenario.rho)
     i0 = first - START_DAY
     h = coin_set.log_var[:, i0 : i0 + n]
     # CHOICE: the average daily drift is made equal to that of Sharpe 0.5 exactly in each replicate (docstring).
     shape = np.exp(h / 2.0).mean(axis=0) if scenario.drift == DRIFT_VOLATILITY else np.exp(h).mean(axis=0)
-    return daily_mean_for_sharpe(scenario.sharpe) * shape / shape.mean()
+    return daily_mean_for_sharpe(scenario.sharpe, scenario.rho) * shape / shape.mean()
 
 
 @dataclass(frozen=True)
@@ -444,7 +485,6 @@ PARTS: tuple[Part, ...] = (
     Part("d05", 6, "(d) no information, Sharpe 0.5", Scenario(STATE_OWN, sharpe=0.5), 1000),
     Part("d10", 7, "(d) no information, Sharpe 1.0", Scenario(STATE_OWN, sharpe=1.0), 1000),
 )
-JOINT_PARTS: tuple[str, ...] = ("a", "b", "d0", "d05", "d10")  # Parts that count JOINT and both
 
 
 def _pct(values: Sequence[float]) -> dict[str, float]:
@@ -452,29 +492,81 @@ def _pct(values: Sequence[float]) -> dict[str, float]:
     return {"p5": p5, "p50": p50, "p95": p95}
 
 
-def summarise(results: Sequence[ReplicateResult]) -> dict[str, Any]:
-    """Counts and percentiles of a list of replicate results (rule 14, section 3 of the brief)."""
+@dataclass(frozen=True)
+class FinalRule:
+    """A trial's final verdict rule after rule 14: plain, with the circular-shift condition, or struck."""
+
+    circular_required: bool
+    status: str
+
+    @property
+    def struck(self) -> bool:
+        return self.status == STATE_STRUCK
+
+
+def _final_flag(read: TrialRead, rule: FinalRule | None) -> bool:
+    """The trial's pass under its final rule (plain when no final rule is given)."""
+    return read.passes_circular if rule is not None and rule.circular_required else read.passes
+
+
+def summarise(results: Sequence[ReplicateResult], rules: Mapping[str, FinalRule] | None = None) -> dict[str, Any]:
+    """Counts and percentiles of a list of replicate results (rule 14, section 3 of the brief).
+
+    Without `rules` every trial is read under the plain rule (the first run). With `rules` (the final rule of each
+    trial, from `final_rules`) a trial's ``passes`` and the ``joint`` and ``both`` counts use that trial's own rule
+    (its circular-shift pass when its rule is circular), and a struck trial's entry is None. ``passes_plain`` and
+    ``passes_circular`` and ``joint_plain``, ``both_plain``, ``joint_circular``, ``both_circular`` keep both readings
+    so a row can be re-tabulated.
+    """
     summary: dict[str, Any] = {"replicates": len(results)}
-    for name, reads in (("M", [x.m for x in results]), ("F", [x.f for x in results])):
+    final: dict[str, FinalRule | None] = {t: (rules or {}).get(t) for t in (TRIAL_M, TRIAL_F)}
+    for name, reads in ((TRIAL_M, [x.m for x in results]), (TRIAL_F, [x.f for x in results])):
+        rule = final[name]
+        if rule is not None and rule.struck:
+            summary[name] = None
+            continue
         valid = [x for x in reads if x is not None]
         if not valid:
             continue
         summary[name] = {
-            "passes": sum(1 for x in valid if x.passes),
+            "passes": sum(1 for x in valid if _final_flag(x, rule)),
+            "passes_plain": sum(1 for x in valid if x.passes),
             "passes_circular": sum(1 for x in valid if x.passes_circular),
             "k": _pct([x.k for x in valid]),
             "high_share": _pct([x.high_days / EXPECTED_N for x in valid]),
             "changes": _pct([x.changes for x in valid]),
         }
+    f_rule = final[TRIAL_F]
+    if f_rule is not None and f_rule.struck:
+        m_reads = [x.m for x in results if x.m is not None]
+        if m_reads:
+            summary["joint"] = sum(1 for m in m_reads if _final_flag(m, final[TRIAL_M]))
+            summary["both"] = None
+            summary["joint_note"] = "trial F is struck: JOINT equals trial M's count and BOTH is not defined"
+        return summary
     both_reads = [(x.m, x.f) for x in results if x.m is not None and x.f is not None]
     if both_reads:
-        summary["joint"] = sum(1 for m, f in both_reads if m.passes or f.passes)
-        summary["both"] = sum(1 for m, f in both_reads if m.passes and f.passes)
+        m_rule = final[TRIAL_M]
+        summary["joint"] = sum(1 for m, f in both_reads if _final_flag(m, m_rule) or _final_flag(f, f_rule))
+        summary["both"] = sum(1 for m, f in both_reads if _final_flag(m, m_rule) and _final_flag(f, f_rule))
+        summary["joint_plain"] = sum(1 for m, f in both_reads if m.passes or f.passes)
+        summary["both_plain"] = sum(1 for m, f in both_reads if m.passes and f.passes)
         summary["joint_circular"] = sum(1 for m, f in both_reads if m.passes_circular or f.passes_circular)
         summary["both_circular"] = sum(1 for m, f in both_reads if m.passes_circular and f.passes_circular)
         both_days = [x.both_high_days for x in results if x.both_high_days is not None]
         summary["both_high_days"] = _pct(both_days)
     return summary
+
+
+def replicate_record(key: str, r: int, result: ReplicateResult) -> dict[str, Any]:
+    """One line of a replicates file: the part, the replicate number and every field of each trial's read."""
+    return {
+        "part": key,
+        "r": r,
+        "m": None if result.m is None else asdict(result.m),
+        "f": None if result.f is None else asdict(result.f),
+        "both_high_days": result.both_high_days,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -613,6 +705,24 @@ def git_head() -> str:
     return head
 
 
+TREE_ATTESTATION: str = "attested by environment"
+
+
+def attested_head() -> str:
+    """The commit of a registered command: HORIZON_GIT_HEAD (40 lowercase hex) with HORIZON_TREE_CLEAN equal to 1.
+
+    The registered commands refuse (SystemExit) otherwise, before anything is written. The tree is not inspected here:
+    the server wrapper attests it through the environment and the record says so.
+    """
+    head = os.environ.get("HORIZON_GIT_HEAD", "")
+    # CHOICE: only a full 40-character lowercase SHA-1 is accepted as the attested commit.
+    if not re.fullmatch(r"[0-9a-f]{40}", head):
+        raise SystemExit("HORIZON_GIT_HEAD must be the 40 lowercase hex characters of the commit")
+    if os.environ.get("HORIZON_TREE_CLEAN") != "1":
+        raise SystemExit("HORIZON_TREE_CLEAN must be 1: the registered commands run on a clean tree only")
+    return head
+
+
 def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -626,20 +736,60 @@ def _utc_now() -> str:
     return dt.datetime.now(dt.UTC).isoformat()
 
 
+def _publish(path: Path, text: str) -> None:
+    """Write `text` to a temporary file in the folder, fsync it and publish it with a hard link (fails if it exists)."""
+    # CHOICE: the temporary file is a hidden sibling named after the target and the process id.
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        with open(tmp, "x", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.link(tmp, path)
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
 def _write_new(path: Path, payload: Mapping[str, Any]) -> None:
-    with open(path, "x", encoding="utf-8") as handle:
-        json.dump(payload, handle, indent=2, sort_keys=True)
-        handle.write("\n")
+    """Publish `payload` as JSON at `path` exclusively and atomically. Unserialisable payloads leave nothing."""
+    _publish(path, json.dumps(payload, indent=2, sort_keys=True) + "\n")
 
 
-def _provenance() -> dict[str, Any]:
+def _provenance(head: str) -> dict[str, Any]:
     return {
-        "commit": git_head(),
+        "commit": head,
+        "tree": TREE_ATTESTATION,
         "synthetic_sha256": _sha256(Path(__file__).resolve()),
         "package_sha256": package_hashes(),
         "numpy": np.__version__,
         "pandas": pd.__version__,
     }
+
+
+def _record_attempt(out: Path, command: str, provenance: Mapping[str, Any]) -> None:
+    """Append one line to the attempts file, before the first replicate of a registered command."""
+    attempt = {
+        "time": _utc_now(),
+        "command": command,
+        "commit": provenance["commit"],
+        "tree": provenance["tree"],
+        "package_sha256": provenance["package_sha256"],
+    }
+    with open(out / ATTEMPTS_FILE, "a", encoding="utf-8") as handle:
+        handle.write(json.dumps(attempt, sort_keys=True) + "\n")
+        handle.flush()
+        os.fsync(handle.fileno())
+
+
+def _check_same_code(stored: Mapping[str, Any]) -> None:
+    """Refuse (SystemExit) when any horizon/v1 file differs from the one the first run stored, naming the file."""
+    before = stored.get("package_sha256")
+    if not isinstance(before, dict):
+        raise SystemExit(f"{RESULT_FILE} holds no package_sha256: the first run's code cannot be compared")
+    now = package_hashes()
+    differing = sorted(name for name in set(before) | set(now) if before.get(name) != now.get(name))
+    if differing:
+        raise SystemExit(f"horizon/v1 code differs from the first run in: {', '.join(differing)}")
 
 
 def _fmt_pct(d: Mapping[str, float], scale: float = 1.0, digits: int = 1) -> str:
@@ -657,10 +807,15 @@ def format_table(summaries: Mapping[str, Mapping[str, Any]], titles: Mapping[str
             if trial not in summary:
                 continue
             t = summary[trial]
-            joint = summary.get("joint", "")
-            both = summary.get("both", "")
+            joint = summary.get("joint")
+            both = summary.get("both")
+            joint_text = "-" if joint is None else str(joint)
+            both_text = "-" if both is None else str(both)
+            if t is None:
+                lines.append(f"{key:<6}{trial:<6}{'-':>7}{'-':>6}{joint_text:>7}{both_text:>6}  struck")
+                continue
             lines.append(
-                f"{key:<6}{trial:<6}{t['passes']:>7}{t['passes_circular']:>6}{joint!s:>7}{both!s:>6}  "
+                f"{key:<6}{trial:<6}{t['passes']:>7}{t['passes_circular']:>6}{joint_text:>7}{both_text:>6}  "
                 f"{_fmt_pct(t['k'], 1.0, 0):<14}{_fmt_pct(t['high_share'], 100.0, 1):<20}"
                 f"{_fmt_pct(t['changes'], 1.0, 0):<18}"
             )
@@ -677,22 +832,38 @@ def _log(message: str) -> None:
     print(f"[{_utc_now()}] {message}", file=sys.stderr, flush=True)
 
 
-def dry_run(out: Path, workers: int) -> dict[str, Any]:
-    """The seven parts of the first run. Refuses when `dry_run_result.json` exists (rule 14: run once)."""
+def _read_first_run(out: Path) -> dict[str, Any]:
     result_path = out / RESULT_FILE
-    if result_path.exists():
-        raise SystemExit(f"{result_path} exists: the dry run is run once (rule 14)")
+    if not result_path.exists():
+        raise SystemExit(f"{result_path} is absent: no first run exists")
+    loaded: dict[str, Any] = json.loads(result_path.read_text(encoding="utf-8"))
+    return loaded
+
+
+def dry_run(out: Path, workers: int) -> dict[str, Any]:
+    """The seven parts of the first run, run once (rule 14).
+
+    Refuses when `dry_run_result.json` or `dry_run_replicates.jsonl` exists. Writes the replicates file FIRST and the
+    result file second, each by exclusive atomic creation. A crash between the two writes needs a manual removal of
+    the replicates file that the research lead logs.
+    """
+    head = attested_head()
+    result_path = out / RESULT_FILE
+    replicates_path = out / DRY_RUN_REPLICATES_FILE
+    for path in (result_path, replicates_path):  # CHOICE: either file blocks a second dry run
+        if path.exists():
+            raise SystemExit(f"{path} exists: the dry run is run once (rule 14)")
     out.mkdir(parents=True, exist_ok=True)
-    provenance = _provenance()
-    attempt = {"time": _utc_now(), "commit": provenance["commit"], "synthetic_sha256": provenance["synthetic_sha256"]}
-    with open(out / ATTEMPTS_FILE, "a", encoding="utf-8") as handle:
-        handle.write(json.dumps(attempt, sort_keys=True) + "\n")
-        handle.flush()
-        os.fsync(handle.fileno())
+    provenance = _provenance(head)
+    _record_attempt(out, "dry-run", provenance)
     summaries: dict[str, dict[str, Any]] = {}
+    lines: list[str] = []
     for part in PARTS:
         _log(f"part {part.key}: {part.replicates} replicates")
-        summaries[part.key] = summarise(run_part(part, DRY_RUN_SEED, 1, workers))
+        results = run_part(part, DRY_RUN_SEED, 1, workers)
+        summaries[part.key] = summarise(results)
+        lines.extend(json.dumps(replicate_record(part.key, r, x), sort_keys=True) + "\n" for r, x in enumerate(results))
+    replicates_text = "".join(lines)
     outcome = consequences(first_run_part_counts(summaries))
     payload = {
         "seed": DRY_RUN_SEED,
@@ -701,8 +872,11 @@ def dry_run(out: Path, workers: int) -> dict[str, Any]:
         "parts": summaries,
         "first_run_counts": {t: asdict(c) for t, c in first_run_part_counts(summaries).items()},
         "consequences": asdict(outcome),
+        "replicates_file": DRY_RUN_REPLICATES_FILE,
+        "replicates_sha256": hashlib.sha256(replicates_text.encode("utf-8")).hexdigest(),
         **provenance,
     }
+    _publish(replicates_path, replicates_text)
     _write_new(result_path, payload)
     print(format_table(summaries, {p.key: p.title for p in PARTS}))
     print(json.dumps(payload["consequences"], indent=2, sort_keys=True))
@@ -710,20 +884,24 @@ def dry_run(out: Path, workers: int) -> dict[str, Any]:
 
 
 def second_run(out: Path, trial: str, workers: int) -> dict[str, Any]:
-    """Parts (a), (b) and the trial's (c) once more with `j = 2` and the circular condition (rule 14)."""
+    """Parts (a), (b) and the trial's (c) once more with `j = 2` and the circular condition (rule 14).
+
+    The counts are those of the circular-shift pass flag. JOINT under each trial's final rule is the business of
+    `power`, which reads the result of this run through `final_rules`.
+    """
+    head = attested_head()
     if trial not in (TRIAL_M, TRIAL_F):
         raise SystemExit("trial must be M or F")
-    result_path = out / RESULT_FILE
-    if not result_path.exists():
-        raise SystemExit(f"{result_path} is absent: no first run exists")
-    first = json.loads(result_path.read_text(encoding="utf-8"))
+    first = _read_first_run(out)
+    _check_same_code(first)
     state = first["consequences"]["trial_m" if trial == TRIAL_M else "trial_f"]
     if state != STATE_SECOND_RUN:
         raise SystemExit(f"trial {trial} reads {state!r} in the first run, not {STATE_SECOND_RUN!r}")
     target = out / f"second_run_{trial}.json"
     if target.exists():
         raise SystemExit(f"{target} exists: there is no third run")
-    provenance = _provenance()
+    provenance = _provenance(head)
+    _record_attempt(out, f"second-run {trial}", provenance)
     c_key = "c_m" if trial == TRIAL_M else "c_f"
     by_key = {p.key: p for p in PARTS}
     summaries: dict[str, dict[str, Any]] = {}
@@ -757,6 +935,42 @@ def second_run(out: Path, trial: str, workers: int) -> dict[str, Any]:
     print(format_table(summaries, {p.key: p.title for p in PARTS}))
     print(json.dumps(payload["consequences"], indent=2, sort_keys=True))
     return payload
+
+
+def final_rules(out: Path) -> dict[str, FinalRule]:
+    """Each trial's final verdict rule from `dry_run_result.json` and every `second_run_<trial>.json` of the folder.
+
+    Calls `consequences` on the first run's counts and the second runs' counts: "registered" is the plain rule,
+    "registered with the circular-shift condition" the circular one, and "struck" (trial F) is not computed.
+    Refuses (SystemExit) when the first run is absent, when the lock reads "not registered" and when a trial still
+    reads "second run needed".
+    """
+    first = _read_first_run(out)
+    first_counts = {t: PartCounts(**first["first_run_counts"][t]) for t in (TRIAL_M, TRIAL_F)}
+    second_counts: dict[str, PartCounts] = {}
+    for trial in (TRIAL_M, TRIAL_F):
+        path = out / f"second_run_{trial}.json"
+        if path.exists():
+            second_counts[trial] = PartCounts(**json.loads(path.read_text(encoding="utf-8"))["counts"])
+    try:
+        outcome = consequences(first_counts, second_counts)
+    except ValueError as err:
+        raise SystemExit(f"the first and second runs are inconsistent: {err}") from err
+    if outcome.lock == STATE_NOT_REGISTERED:
+        raise SystemExit("the lock reads 'not registered': there is no final rule and no power table")
+    rules: dict[str, FinalRule] = {}
+    for trial, status in ((TRIAL_M, outcome.trial_m), (TRIAL_F, outcome.trial_f)):
+        if status == STATE_SECOND_RUN:
+            raise SystemExit(f"trial {trial} still reads 'second run needed': run its second run first")
+        if status == STATE_REGISTERED:
+            rules[trial] = FinalRule(False, STATE_REGISTERED)
+        elif status == STATE_REGISTERED_CIRCULAR:
+            rules[trial] = FinalRule(True, STATE_REGISTERED_CIRCULAR)
+        elif status == STATE_STRUCK and trial == TRIAL_F:
+            rules[trial] = FinalRule(False, STATE_STRUCK)
+        else:
+            raise SystemExit(f"trial {trial} reads {status!r}: there is no final rule")
+    return rules
 
 
 POWER_ROWS: tuple[tuple[str, dict[str, Any]], ...] = (
@@ -816,27 +1030,60 @@ def power_parts() -> list[tuple[Part, str]]:
     return out
 
 
+ROW_DEFINITIONS: dict[str, str] = {
+    "passes": "replicates in which the trial passes under its own final rule (circular-shift pass when circular)",
+    "passes_plain": "replicates in which the trial's p is at most 0.10 and rule 11 holds, whatever its final rule",
+    "passes_circular": "the same with the circular-shift p also at most 0.10",
+    "joint": "replicates in which at least one trial passes under its own final rule (M's count when F is struck)",
+    "both": "replicates in which both trials pass under their own final rules (null when F is struck)",
+}
+
+
 def power(out: Path, workers: int) -> dict[str, Any]:
-    """The power table of the POWER block, base setting and rho 0.60 and 0.30, from POWER_SEED. Refuses to overwrite."""
+    """The power table of the POWER block, base setting and rho 0.60 and 0.30, from POWER_SEED. Refuses to overwrite.
+
+    Runs after the dry run: each trial is read under its FINAL rule (`final_rules`), and JOINT and BOTH use those
+    per-trial flags. A struck trial F is not computed (its columns hold null) and JOINT equals trial M's count.
+    Writes `power_replicates.jsonl` first and `power_result.json` second, each by exclusive atomic creation.
+    """
+    head = attested_head()
     target = out / POWER_FILE
-    if target.exists():
-        raise SystemExit(f"{target} exists")
-    out.mkdir(parents=True, exist_ok=True)
-    provenance = _provenance()
+    replicates_path = out / POWER_REPLICATES_FILE
+    for path in (target, replicates_path):
+        if path.exists():
+            raise SystemExit(f"{path} exists")
+    rules = final_rules(out)
+    # CHOICE: the code check compares with the first run's stored hashes only (the second runs passed the same check).
+    _check_same_code(_read_first_run(out))
+    # CHOICE: a struck trial F is not run at all in the power table, so its columns hold null and JOINT is M's count.
+    trials = tuple(t for t in (TRIAL_M, TRIAL_F) if not rules[t].struck)
+    provenance = _provenance(head)
+    _record_attempt(out, "power", provenance)
     summaries: dict[str, dict[str, Any]] = {}
     titles: dict[str, str] = {}
+    lines: list[str] = []
     for part, title in power_parts():
         _log(f"power row {part.key}: {title}")
-        summaries[part.key] = summarise(run_part(part, POWER_SEED, 1, workers))
+        results = run_part(part, POWER_SEED, 1, workers, trials=trials)
+        summaries[part.key] = summarise(results, rules)
         titles[part.key] = title
+        lines.extend(json.dumps(replicate_record(part.key, r, x), sort_keys=True) + "\n" for r, x in enumerate(results))
+    # CHOICE: the power table also keeps one line per replicate (`power_replicates.jsonl`, written before the result)
+    # so a row can be re-tabulated under another rule; the text names no such file.
+    replicates_text = "".join(lines)
     payload = {
         "seed": POWER_SEED,
         "run": 1,
         "finished": _utc_now(),
         "titles": titles,
+        "final_rules": {t: asdict(rule) for t, rule in rules.items()},
+        "row_definitions": ROW_DEFINITIONS,
         "rows": summaries,
+        "replicates_file": POWER_REPLICATES_FILE,
+        "replicates_sha256": hashlib.sha256(replicates_text.encode("utf-8")).hexdigest(),
         **provenance,
     }
+    _publish(replicates_path, replicates_text)
     _write_new(target, payload)
     print(format_table(summaries, titles))
     return payload
@@ -848,6 +1095,8 @@ def smoke(part_index: int, replicates: int, base_seed: int) -> dict[str, Any]:
         raise SystemExit("smoke refuses the registered seeds of the dry run and the power table")
     if replicates < 1:
         raise SystemExit("replicates must be at least 1")
+    if replicates > SMOKE_MAX_REPLICATES:
+        raise SystemExit(f"smoke runs at most {SMOKE_MAX_REPLICATES} replicates")
     by_index = {p.k: p for p in PARTS}
     if part_index not in by_index:
         raise SystemExit(f"part must be one of {sorted(by_index)}")
