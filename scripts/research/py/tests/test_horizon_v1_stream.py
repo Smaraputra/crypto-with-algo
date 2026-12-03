@@ -200,3 +200,37 @@ def test_log_wealth_drawdown_and_calmar_hand_computed() -> None:
     # Zero drawdown yields NaN Calmar.
     assert stream_mod.max_drawdown([0.01, 0.02]) == 0.0
     assert math.isnan(stream_mod.calmar([0.01, 0.02]))
+
+
+# ---------------------------------------------------------------------------
+# Rule 1 / 6c: the basket for a judged span holds exactly the ten signal coins
+# ---------------------------------------------------------------------------
+
+
+def test_exact_signal_coins_guard_nine_ten_eleven() -> None:
+    coins = list(data_mod.SIGNAL_COINS)
+    ten: dict[str, float | None] = {c: 0.01 for c in coins}
+    val, void = stream_mod.basket(ten, exact_signal_coins=True)
+    assert void is False
+    assert val == pytest.approx(0.01, abs=1e-15)
+
+    nine = {c: 0.01 for c in coins[:9]}
+    with pytest.raises(ValueError):
+        stream_mod.basket(nine, exact_signal_coins=True)
+    # The default keeps rule 6c's own check: nine coins give a non-void basket (nine valid of nine).
+    assert stream_mod.basket(nine)[1] is False
+
+    eleven = {**ten, "XYZUSDT": 0.01}
+    with pytest.raises(ValueError):
+        stream_mod.basket(eleven, exact_signal_coins=True)
+
+    # Ten coins with one wrong name.
+    swapped = {**{c: 0.01 for c in coins[:9]}, "XYZUSDT": 0.01}
+    with pytest.raises(ValueError):
+        stream_mod.basket(swapped, exact_signal_coins=True)
+
+    stream_mod.require_signal_coins(coins)
+    with pytest.raises(ValueError):
+        stream_mod.require_signal_coins(coins[:9])
+    with pytest.raises(ValueError):
+        stream_mod.require_signal_coins([*coins, "XYZUSDT"])

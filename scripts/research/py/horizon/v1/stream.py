@@ -3,11 +3,11 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 
 import numpy as np
 
-from horizon.v1.data import Bars, Settlements
+from horizon.v1.data import SIGNAL_COINS, Bars, Settlements
 from horizon.v1.state import MARK_OFFSET_MS, MS_PER_DAY, STATE_HIGH, STATE_NORMAL
 
 N_BASKET_COINS: int = 10  # Rule 6c: ten signal coins in the basket
@@ -81,8 +81,26 @@ def coin_day_returns(
     return returns
 
 
-def basket(coin_returns: Mapping[str, float | None]) -> tuple[float, bool]:
-    """Compute equal-weight basket return B(D) and void flag (rule 6c)."""
+def require_signal_coins(names: Iterable[str]) -> None:
+    """Raise ValueError unless `names` are exactly the ten signal coins of rule 1."""
+    given = tuple(names)
+    if len(given) != len(SIGNAL_COINS) or set(given) != set(SIGNAL_COINS):
+        missing = sorted(set(SIGNAL_COINS) - set(given))
+        extra = sorted(set(given) - set(SIGNAL_COINS))
+        raise ValueError(
+            f"expected exactly the {len(SIGNAL_COINS)} signal coins of rule 1, "
+            f"got {len(given)} (missing {missing}, unexpected {extra})"
+        )
+
+
+def basket(coin_returns: Mapping[str, float | None], *, exact_signal_coins: bool = False) -> tuple[float, bool]:
+    """Compute equal-weight basket return B(D) and void flag (rule 6c).
+
+    With `exact_signal_coins` the mapping must hold exactly the ten signal coins of rule 1 (rule 6c: at least
+    8 valid of the ten). The default keeps the rule's own "at most ten given" check for partial inputs.
+    """
+    if exact_signal_coins:
+        require_signal_coins(coin_returns.keys())
     if len(coin_returns) > N_BASKET_COINS:
         raise ValueError(f"expected at most {N_BASKET_COINS} coins, got {len(coin_returns)}")
     valid = [float(val) for val in coin_returns.values() if val is not None and math.isfinite(val)]

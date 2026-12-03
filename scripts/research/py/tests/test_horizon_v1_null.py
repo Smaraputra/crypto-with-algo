@@ -155,3 +155,41 @@ def test_circular_shift_p_uses_caller_rng_sequentially() -> None:
         manual_null.append(stream_mod.sharpe(stream_mod.filtered_stream(b, np.roll(s, shift))))
     expected_p = null_mod.p_value(obs_s, manual_null)
     assert got_p == pytest.approx(expected_p, abs=1e-15)
+
+
+# ---------------------------------------------------------------------------
+# Rule 8: trial F's own generator and a flag-like state
+# ---------------------------------------------------------------------------
+
+
+def test_seed_f_is_its_own_constant() -> None:
+    assert null_mod.SEED_F == 20261202
+    assert null_mod.SEED_F != null_mod.SEED
+    a = np.random.default_rng(null_mod.SEED).permutation(10)
+    b = np.random.default_rng(null_mod.SEED_F).permutation(10)
+    assert list(a) != list(b)
+
+
+def test_flag_like_state_keeps_counts_run_lengths_and_changes_in_every_draw() -> None:
+    gen = np.random.default_rng(5)
+    # Many runs of length 1 and 2, as a threshold flag gives.
+    real: list[int] = []
+    state = 0
+    while len(real) < 300:
+        real.extend([state] * int(gen.integers(1, 3)))
+        state = 1 - state
+    real = real[:300]
+    real_h, real_n, real_sh = null_mod.run_lengths(real)
+    assert max(real_h) <= 2 and max(real_n) <= 2
+    assert len(real_h) > 50
+
+    rng = np.random.default_rng(null_mod.SEED_F)
+    for _ in range(300):
+        draw = null_mod.draw_states(real_h, real_n, real_sh, rng)
+        assert len(draw) == len(real)
+        assert draw[0] == real[0]
+        assert sum(draw) == sum(real)
+        assert _count_transitions(draw) == _count_transitions(real)
+        d_h, d_n, _ = null_mod.run_lengths(draw)
+        assert sorted(d_h) == sorted(real_h)
+        assert sorted(d_n) == sorted(real_n)

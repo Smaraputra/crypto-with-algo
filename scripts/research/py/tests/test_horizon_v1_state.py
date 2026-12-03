@@ -637,3 +637,236 @@ def test_end_to_end_synthetic_pipeline(tmp_path: Path) -> None:
     # The level shift lifts the median rank above 0.80 near the end, and the state is HIGH from there.
     assert states[last] == state_mod.STATE_HIGH
     assert max(readings[d] for d in range(last - 30, last + 1)) >= state_mod.HIGH_ENTER_THRESHOLD
+
+
+# ---------------------------------------------------------------------------
+# Rule 4d: absent forecasts and fit diagnostics
+# ---------------------------------------------------------------------------
+
+
+def test_forecast_value_overflow_and_underflow_are_absent_without_error() -> None:
+    x_row = (1.0, 0.0, 0.0, 0.0)
+    ok = state_mod._forecast_value(x_row, np.array([1.0, 0.0, 0.0, 0.0]), 0.0)
+    assert ok == pytest.approx(math.e, rel=1e-15)
+    # Exponent 709.78 is the first that overflows math.exp.
+    assert state_mod._forecast_value(x_row, np.array([709.0, 0.0, 0.0, 0.0]), 0.0) is not None
+    assert state_mod._forecast_value(x_row, np.array([710.0, 0.0, 0.0, 0.0]), 0.0) is None
+    assert state_mod._forecast_value(x_row, np.array([1.0, 0.0, 0.0, 0.0]), 1500.0) is None
+    # Underflow gives 0.0, which is not above zero.
+    assert state_mod._forecast_value(x_row, np.array([-800.0, 0.0, 0.0, 0.0]), 0.0) is None
+    # Not finite exponents.
+    assert state_mod._forecast_value(x_row, np.array([float("nan"), 0.0, 0.0, 0.0]), 0.0) is None
+    assert state_mod._forecast_value(x_row, np.array([float("inf"), 0.0, 0.0, 0.0]), 0.0) is None
+    assert state_mod._forecast_value(x_row, np.array([-float("inf"), 0.0, 0.0, 0.0]), 0.0) is None
+
+
+def test_coin_forecasts_overflow_gives_no_forecast_and_counts_absent(monkeypatch: pytest.MonkeyPatch) -> None:
+    d0 = _day_num(2022, 1, 1)
+    rv = {d0 + i: 1e100 for i in range(500)}
+
+    def fake_lstsq(a: np.ndarray, b: np.ndarray, rcond: object = None) -> tuple[np.ndarray, None, None, None]:
+        return np.array([0.0, 4.0, 0.0, 0.0]), None, None, None
+
+    monkeypatch.setattr(np.linalg, "lstsq", fake_lstsq)
+    forecasts, diag = state_mod.coin_forecasts_with_diagnostics(rv)
+    assert forecasts == {}
+    assert state_mod.coin_forecasts(rv) == {}
+    assert len(diag.refits) > 0
+    assert diag.n_forecasts_above_100x_median == 0
+    x_days = set(state_mod._build_components(rv))
+    for refit in diag.refits:
+        assert refit.min_forecast is None
+        assert refit.max_forecast is None
+        assert refit.n_absent_forecasts > 0
+    # Every x day on or after the first refit is absent: the counts add up exactly.
+    assert sum(r.n_absent_forecasts for r in diag.refits) == len([d for d in x_days if d >= diag.refits[0].refit_day])
+
+
+def _seeded_rv(n_days: int, seed: int, first_day: int) -> dict[int, float]:
+    gen = np.random.default_rng(seed)
+    return {first_day + i: float(math.exp(gen.normal(-8.0, 0.6))) for i in range(n_days)}
+
+
+def test_coin_forecasts_diagnostics_on_small_synthetic_coin() -> None:
+    d0 = _day_num(2022, 1, 1)
+    rv = _seeded_rv(500, 11, d0)
+    forecasts, diag = state_mod.coin_forecasts_with_diagnostics(rv)
+
+    # The wrapper keeps coin_forecasts's return type and value.
+    assert state_mod.coin_forecasts(rv) == forecasts
+    assert len(forecasts) > 0
+    assert len(diag.refits) > 0
+    assert diag.n_forecasts_above_100x_median == 0
+
+    refit_days = [r.refit_day for r in diag.refits]
+    assert refit_days == sorted(refit_days)
+    for i, refit in enumerate(diag.refits):
+        # x(D) exists from d0 + 26 on (26 of the 30 month days present), and a training day D needs
+        # (D + 1) * MS < R * MS, so the training days are d0 + 26 to R - 2.
+        assert refit.n_train_days == refit.refit_day - d0 - 27
+        assert refit.n_train_days >= state_mod.MIN_TRAIN_DAYS
+        assert math.isfinite(refit.condition_number)
+        assert refit.condition_number >= 1.0
+        assert len(refit.beta) == 4
+        assert refit.s2 > 0.0
+        assert refit.n_absent_forecasts == 0
+        assert refit.min_forecast is not None and refit.max_forecast is not None
+        assert 0.0 < refit.min_forecast <= refit.max_forecast
+        next_refit = diag.refits[i + 1].refit_day if i + 1 < len(diag.refits) else max(forecasts) + 1
+        in_month = [v for d, v in forecasts.items() if refit.refit_day <= d < next_refit]
+        assert len(in_month) > 0
+        assert refit.min_forecast == min(in_month)
+        assert refit.max_forecast == max(in_month)
+
+
+def test_coin_forecasts_counts_absent_and_outsized_forecasts(monkeypatch: pytest.MonkeyPatch) -> None:
+    d0 = _day_num(2022, 1, 1)
+    rv = _seeded_rv(500, 12, d0)
+    calls = {"n": 0}
+
+    def fake_forecast(x_row: tuple[float, float, float, float], beta: np.ndarray, s2: float) -> float | None:
+        calls["n"] += 1
+        i = calls["n"]
+        if i in (100, 101, 102):
+            return 1000.0
+        if i == 103:
+            return 100.0  # exactly 100 times the median: not above it
+        if i == 104:
+            return None
+        return 1.0
+
+    monkeypatch.setattr(state_mod, "_forecast_value", fake_forecast)
+    forecasts, diag = state_mod.coin_forecasts_with_diagnostics(rv)
+    assert diag.n_forecasts_above_100x_median == 3
+    assert sum(r.n_absent_forecasts for r in diag.refits) == 1
+    assert len(forecasts) == calls["n"] - 1
+    month_with_absent = [r for r in diag.refits if r.n_absent_forecasts == 1]
+    assert len(month_with_absent) == 1
+
+
+# ---------------------------------------------------------------------------
+# Rule 5f: flag_ranks, flag_series
+# ---------------------------------------------------------------------------
+
+
+def _rv_for_rank_case() -> dict[int, float]:
+    # D = 400, RV(D - 1) = rv[399] = 5.0. The 365 window values are rv[34..398].
+    rv: dict[int, float] = {}
+    for j in range(34, 399):
+        k = j - 34
+        if k < 100:
+            rv[j] = 5.0  # ties with RV(D - 1): not counted (strict)
+        elif k < 200:
+            rv[j] = 1.0  # below: counted
+        else:
+            rv[j] = 9.0  # above
+    rv[399] = 5.0
+    return rv
+
+
+def test_flag_ranks_hand_computed_with_strict_tie() -> None:
+    rv = _rv_for_rank_case()
+    ranks = state_mod.flag_ranks(rv)
+    assert ranks[400] == pytest.approx(100 / 365, rel=1e-15)
+    # Window values exist from day 34: D = 364 has 329 of them, D = 365 has 330.
+    assert 364 not in ranks
+    assert 365 in ranks
+    assert 401 not in ranks  # RV(400) is absent
+
+
+def test_flag_ranks_329_versus_330_present_values() -> None:
+    rv = _rv_for_rank_case()
+    # 365 window values rv[34..398]: drop 35 of them (all 9.0 ones) leaves 330.
+    dropped_35 = {d: v for d, v in rv.items() if not (34 + 200 <= d < 34 + 235)}
+    ranks_330 = state_mod.flag_ranks(dropped_35)
+    assert ranks_330[400] == pytest.approx(100 / 330, rel=1e-15)
+    dropped_36 = {d: v for d, v in rv.items() if not (34 + 200 <= d < 34 + 236)}
+    assert 400 not in state_mod.flag_ranks(dropped_36)
+
+
+def test_flag_ranks_missing_previous_day_and_causality() -> None:
+    rv = _rv_for_rank_case()
+    without_prev = {d: v for d, v in rv.items() if d != 399}
+    assert 400 not in state_mod.flag_ranks(without_prev)
+
+    base = state_mod.flag_ranks(rv)[400]
+    changed = dict(rv)
+    changed[400] = 1e9
+    for d in range(401, 420):
+        changed[d] = 1e-9
+    assert state_mod.flag_ranks(changed)[400] == base
+    # RV(400) feeds u(401) and later days only.
+    assert 401 in state_mod.flag_ranks(changed)
+
+
+def test_flag_series_thresholds_missing_reading_and_one_day_runs() -> None:
+    assert state_mod.FLAG_THRESHOLD == 0.80
+    series = state_mod.flag_series({10: 0.80, 11: 0.7999999, 12: 0.80, 13: 0.0}, 10, 13)
+    assert series == {10: 1, 11: 0, 12: 1, 13: 0}  # one-day HIGH runs are possible, no dwell
+
+    # A day without a reading keeps the state of the day before, including HIGH and NORMAL.
+    kept = state_mod.flag_series({10: 0.9, 12: 0.1, 14: 0.95}, 10, 15)
+    assert kept == {10: 1, 11: 1, 12: 0, 13: 0, 14: 1, 15: 1}
+
+    with pytest.raises(ValueError):
+        state_mod.flag_series({11: 0.9}, 10, 12)
+    with pytest.raises(ValueError):
+        state_mod.flag_series({10: 0.9}, 12, 10)
+
+
+def _slow_flag_u(rv: dict[int, float], d: int) -> float | None:
+    """Literal rule 5f: u(D) = #(j in D-365..D-1 with RV(j-1) < RV(D-1)) / #(j in that range with RV(j-1))."""
+    if (d - 1) not in rv:
+        return None
+    present = 0
+    below = 0
+    for j in range(d - 365, d):
+        if (j - 1) in rv:
+            present += 1
+            if rv[j - 1] < rv[d - 1]:
+                below += 1
+    if present < 330:
+        return None
+    return below / present
+
+
+def test_flag_ranks_and_series_match_literal_slow_rule_on_ten_seeded_coins() -> None:
+    gen = np.random.default_rng(2026)
+    n_days = 1250
+    coins = [f"C{i}" for i in range(10)]
+    rv_by_coin: dict[str, dict[int, float]] = {}
+    for idx, coin in enumerate(coins):
+        vals = np.exp(gen.normal(-8.0, 0.7, size=n_days))
+        # Rounding creates exact ties between days, which the strict rule must not count.
+        vals = np.round(vals, 5)
+        vals[vals == 0.0] = 1e-5
+        missing = set(gen.choice(n_days, size=30, replace=False).tolist())
+        if idx >= 7:
+            missing |= set(range(900, 925))  # three coins lose D - 1 for 25 days: fewer than 8 ranks then
+        rv_by_coin[coin] = {i: float(vals[i]) for i in range(n_days) if i not in missing}
+
+    ranks_by_coin = {c: state_mod.flag_ranks(rv) for c, rv in rv_by_coin.items()}
+    for c, rv in rv_by_coin.items():
+        expected = {d: u for d in range(n_days + 1) if (u := _slow_flag_u(rv, d)) is not None}
+        assert ranks_by_coin[c] == expected
+
+    readings = state_mod.median_reading(ranks_by_coin)
+    # Literal rule 5b median.
+    slow_readings: dict[int, float] = {}
+    for d in range(n_days + 1):
+        vals_d = sorted(r[d] for r in ranks_by_coin.values() if d in r)
+        k = len(vals_d)
+        if k >= 8:
+            slow_readings[d] = vals_d[(k + 1) // 2 - 1] if k % 2 == 1 else (vals_d[k // 2 - 1] + vals_d[k // 2]) / 2
+    assert readings == slow_readings
+
+    first, last = min(readings), max(readings)
+    assert last - first >= 800
+    assert any(d not in readings for d in range(first, last + 1))  # the gap exists, so "keeps state" is exercised
+    series = state_mod.flag_series(readings, first, last)
+    state = 1 if readings[first] >= 0.80 else 0
+    for d in range(first, last + 1):
+        if d in readings:
+            state = 1 if readings[d] >= 0.80 else 0
+        assert series[d] == state
+    assert set(series.values()) == {0, 1}

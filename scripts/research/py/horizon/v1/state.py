@@ -1,9 +1,10 @@
-"""Pure volatility forecast, coin rank, median reading and regime state for horizon-v1 (rules 3 to 5)."""
+"""Pure volatility forecast, coin rank, median reading, regime state and flag for horizon-v1 (rules 3 to 5)."""
 
 from __future__ import annotations
 
 import datetime as dt
 import math
+from dataclasses import dataclass
 
 import numpy as np
 
@@ -37,6 +38,9 @@ STATE_HIGH: int = 1  # Rule 5d: HIGH state (1 = HIGH)
 HIGH_ENTER_THRESHOLD: float = 0.80  # Rule 5d: NORMAL -> HIGH when m(D) >= 0.80
 HIGH_EXIT_THRESHOLD: float = 0.60  # Rule 5d: HIGH -> NORMAL when m(D) < 0.60
 MIN_DWELL_DAYS: int = 5  # Rule 5d: state changes only if current state began at least 5 days earlier
+
+FLAG_THRESHOLD: float = 0.80  # Rule 5f: the flag is HIGH when w(D) >= 0.80, NORMAL when w(D) < 0.80
+OUTLIER_FORECAST_MULTIPLE: float = 100.0  # Rule 4d: forecasts above 100 times the coin's median forecast are counted
 
 _EPOCH_DT = dt.datetime(1970, 1, 1, 0, 0, 0, tzinfo=dt.UTC)
 _EPOCH_DATE = dt.date(1970, 1, 1)
@@ -138,14 +142,48 @@ def _build_components(rv: dict[int, float]) -> dict[int, tuple[float, float, flo
     return x_by_day
 
 
-def coin_forecasts(rv: dict[int, float]) -> dict[int, float]:
-    """Compute monthly-refit HAR-RV volatility forecasts f(D) for a single coin (rules 4b to 4d)."""
+@dataclass(frozen=True)
+class RefitDiagnostics:
+    """Fit record of one monthly refit of one coin (rule 4d)."""
+
+    refit_day: int
+    n_train_days: int
+    condition_number: float
+    beta: tuple[float, float, float, float]
+    s2: float
+    min_forecast: float | None
+    max_forecast: float | None
+    n_absent_forecasts: int
+
+
+@dataclass(frozen=True)
+class CoinDiagnostics:
+    """Fit records of every refit of one coin and its count of outsized forecasts (rule 4d)."""
+
+    refits: tuple[RefitDiagnostics, ...]
+    n_forecasts_above_100x_median: int
+
+
+def _forecast_value(x_row: tuple[float, float, float, float], beta: np.ndarray, s2: float) -> float | None:
+    """Return exp(x . beta + s2 / 2), or None when it is not finite or not above zero (rule 4d)."""
+    exponent = float(np.dot(x_row, beta)) + s2 / 2.0
+    try:
+        value = math.exp(exponent)
+    except OverflowError:
+        return None
+    if not math.isfinite(value) or not value > 0.0:
+        return None
+    return value
+
+
+def coin_forecasts_with_diagnostics(rv: dict[int, float]) -> tuple[dict[int, float], CoinDiagnostics]:
+    """Compute monthly-refit HAR-RV forecasts f(D) and the fit diagnostics of rule 4d for a single coin."""
     if not rv:
-        return {}
+        return {}, CoinDiagnostics(refits=(), n_forecasts_above_100x_median=0)
 
     x_by_day = _build_components(rv)
     if not x_by_day:
-        return {}
+        return {}, CoinDiagnostics(refits=(), n_forecasts_above_100x_median=0)
 
     first_date = _day_to_date(min(x_by_day))
     last_date = _day_to_date(max(x_by_day))
@@ -155,6 +193,7 @@ def coin_forecasts(rv: dict[int, float]) -> dict[int, float]:
     sorted_x_days = sorted(x_by_day)
 
     forecasts: dict[int, float] = {}
+    refits: list[RefitDiagnostics] = []
     for ym in range(start_ym, end_ym + 1):
         year, month0 = divmod(ym, 12)
         month = month0 + 1
@@ -188,10 +227,44 @@ def coin_forecasts(rv: dict[int, float]) -> dict[int, float]:
         resid = y_vec - x_mat @ beta
         s2 = float(np.dot(resid, resid)) / (len(train_days) - N_REGRESSORS)
 
+        month_values: list[float] = []
+        n_absent = 0
         for d in range(refit_day, next_refit_day):
             if d in x_by_day:
-                forecasts[d] = math.exp(float(np.dot(x_by_day[d], beta)) + s2 / 2.0)
+                value = _forecast_value(x_by_day[d], beta, s2)
+                if value is None:
+                    n_absent += 1
+                else:
+                    forecasts[d] = value
+                    month_values.append(value)
 
+        refits.append(
+            RefitDiagnostics(
+                refit_day=refit_day,
+                n_train_days=len(train_days),
+                condition_number=float(np.linalg.cond(x_mat)),
+                beta=(float(beta[0]), float(beta[1]), float(beta[2]), float(beta[3])),
+                s2=s2,
+                min_forecast=min(month_values) if month_values else None,
+                max_forecast=max(month_values) if month_values else None,
+                n_absent_forecasts=n_absent,
+            )
+        )
+
+    if forecasts:
+        # CHOICE: "above 100 times the coin's median forecast" is strict (>) and the median is taken over the
+        # coin's present forecasts only (absent forecasts are not in it), by numpy.median.
+        median_value = float(np.median(list(forecasts.values())))
+        n_outsized = sum(1 for v in forecasts.values() if v > OUTLIER_FORECAST_MULTIPLE * median_value)
+    else:
+        n_outsized = 0
+
+    return forecasts, CoinDiagnostics(refits=tuple(refits), n_forecasts_above_100x_median=n_outsized)
+
+
+def coin_forecasts(rv: dict[int, float]) -> dict[int, float]:
+    """Compute monthly-refit HAR-RV volatility forecasts f(D) for a single coin (rules 4b to 4d)."""
+    forecasts, _ = coin_forecasts_with_diagnostics(rv)
     return forecasts
 
 
@@ -266,6 +339,44 @@ def state_series(readings: dict[int, float], first: int, last: int) -> dict[int,
                 run_start = d
         states[d] = state
 
+    return states
+
+
+def flag_ranks(rv: dict[int, float]) -> dict[int, float]:
+    """Compute the flag's coin rank u(D) from yesterday's RV, strict RV(j - 1) < RV(D - 1) (rule 5f)."""
+    ranks: dict[int, float] = {}
+    for d in sorted({day + PREV_LAG_DAYS for day in rv}):
+        ref = rv[d - PREV_LAG_DAYS]
+        denom = 0
+        numer = 0
+        for j in range(d - RANK_LOOKBACK_DAYS, d):
+            val = rv.get(j - PREV_LAG_DAYS)
+            if val is None:
+                continue
+            denom += 1
+            if val < ref:
+                numer += 1
+        if denom < RANK_MIN_DAYS:
+            continue
+        ranks[d] = numer / denom
+    return ranks
+
+
+def flag_series(readings: dict[int, float], first: int, last: int) -> dict[int, int]:
+    """Compute the flag state (0 = NORMAL, 1 = HIGH) over [first, last] inclusive (rule 5f)."""
+    if first > last:
+        raise ValueError(f"first day {first} is after last day {last}")
+    w_first = readings.get(first)
+    if w_first is None:
+        raise ValueError(f"no flag reading on the first judged day {first}: trial F is not registered")
+
+    state = STATE_HIGH if w_first >= FLAG_THRESHOLD else STATE_NORMAL
+    states: dict[int, int] = {first: state}
+    for d in range(first + 1, last + 1):
+        w = readings.get(d)
+        if w is not None:
+            state = STATE_HIGH if w >= FLAG_THRESHOLD else STATE_NORMAL
+        states[d] = state
     return states
 
 

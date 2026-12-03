@@ -5,7 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 
@@ -22,12 +22,14 @@ from horizon.v1.state import (
     STATE_HIGH,
     coin_forecasts,
     day_rv,
+    flag_ranks,
     spells,
 )
 from horizon.v1.stream import (
     ANNUAL_DAYS,
     COST,
     SHARPE_DDOF,
+    align_basket_and_states,
     basket,
     calmar,
     coin_day_returns,
@@ -55,6 +57,10 @@ VERDICT_PASS: str = "PASS"  # Rule 10: pass verdict
 VERDICT_FAIL: str = "FAIL"  # Rule 10: fail verdict
 VERDICT_CANNOT_BE_DECIDED: str = "CANNOT_BE_DECIDED"  # Rule 11: cannot-be-decided verdict
 
+TRIAL_M: str = "M"  # Rule 5d state (the model)
+TRIAL_F: str = "F"  # Rule 5f state (the flag)
+TRIALS: tuple[str, ...] = (TRIAL_M, TRIAL_F)
+
 _EPOCH_DATE = dt.date(1970, 1, 1)
 
 
@@ -73,6 +79,7 @@ class Verdict:
     void_share: float
     no_reading_share: float
     high_share: float
+    circular_p: float | None = None
 
 
 @dataclass(frozen=True)
@@ -127,6 +134,33 @@ class ReportedMetrics:
     days_without_reading: int
     settlement_gaps_per_coin: dict[str, int]
     verdict: Verdict
+    trial: str = TRIAL_M
+    # Trial F only: per coin, days of the judged span on which the coin has no flag rank u(D) (rule 5f). Empty for
+    # trial M, whose per-coin count of days without a forecast is `days_without_forecast_per_coin` (empty for F).
+    days_without_flag_rank_per_coin: dict[str, int] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class DaySet:
+    """Count, mean and variance (n - 1) of B on one of the four side-by-side day sets (rule 12)."""
+
+    n_days: int
+    b_mean: float
+    b_var: float
+
+
+@dataclass(frozen=True)
+class SideBySide:
+    """The two states side by side (rule 12, first bullet). No p is computed for the difference."""
+
+    both_high: DaySet
+    only_model: DaySet
+    only_flag: DaySet
+    neither: DaySet
+    s_model: float
+    s_flag: float
+    s_difference: float
+    s_annual_difference: float
 
 
 def verdict(
@@ -136,10 +170,19 @@ def verdict(
     void_days: int,
     no_reading_days: int,
     high_days: int,
+    *,
+    circular_required: bool = False,
+    circular_p: float | None = None,
 ) -> Verdict:
-    """Return PASS, FAIL or CANNOT_BE_DECIDED with reasons per rules 9 to 11."""
+    """Return PASS, FAIL or CANNOT_BE_DECIDED with reasons per rules 9 to 11.
+
+    With `circular_required` (rule 10, when rule 14 (b) missed its gate for the trial) a PASS also needs
+    `circular_p <= 0.10`, and p <= 0.10 with a circular-shift p above 0.10 reads FAIL. Rule 11 still comes first.
+    """
     if min(n_days, k_spells, void_days, no_reading_days, high_days) < 0:
         raise ValueError("counts must be non-negative")
+    if circular_required and circular_p is None:
+        raise ValueError("circular_required needs circular_p")
 
     if n_days == 0:
         void_share = 0.0
@@ -166,14 +209,20 @@ def verdict(
     if not math.isfinite(p):
         # CHOICE: non-finite p produces CANNOT_BE_DECIDED rather than FAIL or PASS.
         reasons.append("non_finite_p")
+    if circular_required and circular_p is not None and not math.isfinite(circular_p):
+        # CHOICE: a non-finite circular-shift p, when rule 10 requires it, is CANNOT_BE_DECIDED like a non-finite p.
+        reasons.append("non_finite_circular_p")
 
     if reasons:
         status = VERDICT_CANNOT_BE_DECIDED
-    elif p <= KILL_P_MAX:
+    elif p <= KILL_P_MAX and (not circular_required or (circular_p is not None and circular_p <= KILL_P_MAX)):
         status = VERDICT_PASS
     else:
         status = VERDICT_FAIL
-        reasons.append("rule_10_p_above_0.10")
+        if p > KILL_P_MAX:
+            reasons.append("rule_10_p_above_0.10")
+        else:
+            reasons.append("rule_10_circular_p_above_0.10")
 
     return Verdict(
         status=status,
@@ -187,6 +236,7 @@ def verdict(
         void_share=void_share,
         no_reading_share=no_reading_share,
         high_share=high_share,
+        circular_p=None if circular_p is None else float(circular_p),
     )
 
 
@@ -244,8 +294,19 @@ def reported(
     forecasts_by_coin: Mapping[str, Mapping[int, float]] | None = None,
     draws: int = DRAWS,
     circular_draws: int = CIRCULAR_SHIFT_DRAWS,
+    trial: str = TRIAL_M,
+    circular_required: bool = False,
 ) -> ReportedMetrics:
-    """Compute all rule 12 reported numbers and the rule 9-11 verdict."""
+    """Compute all rule 12 reported numbers and the rule 9-11 verdict for one trial.
+
+    `rng` is the trial's own generator (trial M: default_rng(SEED), trial F: default_rng(SEED_F)), created by the
+    caller and never here. For trial F `readings` are the flag's w(D), `forecasts_by_coin` (when given) are the
+    flag's coin ranks u(D), and the per-coin count of days without one is `days_without_flag_rank_per_coin`.
+    `circular_required` is the trial's lock constant from rule 14: when true the verdict also needs the
+    circular-shift p computed here (rule 10). The draws are the same either way.
+    """
+    if trial not in TRIALS:
+        raise ValueError(f"trial must be one of {TRIALS}, got {trial!r}")
     if not states:
         raise ValueError("states must not be empty")
     days = sorted(states.keys())
@@ -272,7 +333,8 @@ def reported(
     prev_g: float | None = None
     for idx, d in enumerate(days):
         coin_rets = coin_day_returns(bars_by_coin, settlements_by_coin, d)
-        b_val, is_void = basket(coin_rets)
+        # CHOICE: the run hands this function the ten signal coins of rule 1, so the exact-ten guard is on here.
+        b_val, is_void = basket(coin_rets, exact_signal_coins=True)
         b_list.append(b_val)
         if is_void:
             void_days += 1
@@ -357,6 +419,7 @@ def reported(
     if not high_spells:
         top5_share = 0.0
     else:
+        # Rule 12: "the five spells with the largest stay-out gain net of their entry and exit costs".
         # CHOICE: each spell's contribution is its net stay-out gain sum(-B(D)) minus its entry/exit
         # COSTs (summing across all K spells to sum(X - B)); top-5 share is top 5 gains / sum(X - B).
         total_filter_gain = float(np.sum(x_arr - b_arr))
@@ -380,11 +443,16 @@ def reported(
         for c in coin_names
     }
     rv_map = {c: day_rv(bars_by_coin[c]) for c in coin_names} if rv_by_coin is None else rv_by_coin
-    fc_map = (
-        {c: coin_forecasts(rv_map.get(c, {})) for c in coin_names} if forecasts_by_coin is None else forecasts_by_coin
-    )
+    if forecasts_by_coin is not None:
+        fc_map = forecasts_by_coin
+    elif trial == TRIAL_F:
+        fc_map = {c: flag_ranks(dict(rv_map.get(c, {}))) for c in coin_names}
+    else:
+        fc_map = {c: coin_forecasts(rv_map.get(c, {})) for c in coin_names}
     invalid_days = {c: sum(1 for d in days if d not in rv_map.get(c, {})) for c in coin_names}
-    days_without_forecast = {c: sum(1 for d in days if d not in fc_map.get(c, {})) for c in coin_names}
+    days_missing_coin_value = {c: sum(1 for d in days if d not in fc_map.get(c, {})) for c in coin_names}
+    days_without_forecast = days_missing_coin_value if trial == TRIAL_M else {}
+    days_without_flag_rank = days_missing_coin_value if trial == TRIAL_F else {}
     days_without_reading = sum(1 for d in days if d not in readings)
 
     start_ms = mark_ms(judge_first_day)
@@ -398,6 +466,8 @@ def reported(
         void_days=void_days,
         no_reading_days=days_without_reading,
         high_days=high_days,
+        circular_required=circular_required,
+        circular_p=circ_p if circular_required else None,
     )
 
     return ReportedMetrics(
@@ -438,4 +508,55 @@ def reported(
         days_without_reading=days_without_reading,
         settlement_gaps_per_coin=settlement_gaps,
         verdict=verdict_res,
+        trial=trial,
+        days_without_flag_rank_per_coin=days_without_flag_rank,
+    )
+
+
+def side_by_side(
+    b: Sequence[float] | np.ndarray | Mapping[int, float],
+    states_m: Sequence[int] | np.ndarray | Mapping[int, int],
+    states_f: Sequence[int] | np.ndarray | Mapping[int, int],
+) -> SideBySide:
+    """Split the judged days by the two states and compare the two filtered Sharpe ratios (rule 12, first bullet).
+
+    The four sets are both HIGH, only the model's state (trial M), only the flag (trial F) and neither. Each reports
+    its number of days and the mean and variance (n - 1) of B. S of trial M less S of trial F uses `filtered_stream`
+    with each trial's own state, so each trial's own position changes are charged. No p is computed.
+    """
+    if isinstance(states_m, Mapping) and isinstance(states_f, Mapping) and set(states_m) != set(states_f):
+        raise ValueError("states_m and states_f must cover the same days")
+    b_arr, s_m = align_basket_and_states(b, states_m)
+    b_arr_f, s_f = align_basket_and_states(b, states_f)
+    if len(b_arr_f) != len(b_arr):
+        raise ValueError("states_m and states_f must have the same length")
+
+    m_high = s_m == STATE_HIGH
+    f_high = s_f == STATE_HIGH
+    sets = {
+        "both_high": m_high & f_high,
+        "only_model": m_high & ~f_high,
+        "only_flag": ~m_high & f_high,
+        "neither": ~m_high & ~f_high,
+    }
+    day_sets: dict[str, DaySet] = {}
+    for name, mask in sets.items():
+        mean_val, var_val = _mean_and_var(b_arr[mask])
+        day_sets[name] = DaySet(n_days=int(np.count_nonzero(mask)), b_mean=mean_val, b_var=var_val)
+
+    s_model = sharpe(filtered_stream(b_arr, s_m))
+    s_flag = sharpe(filtered_stream(b_arr, s_f))
+    diff = s_model - s_flag
+    # CHOICE: the difference is reported in daily S units (as `sharpe` returns it) and times sqrt(365), the
+    # annualization rule 12 uses for the other S figures. A NaN S on either side gives NaN.
+    diff_annual = diff * math.sqrt(ANNUAL_DAYS) if math.isfinite(diff) else float("nan")
+    return SideBySide(
+        both_high=day_sets["both_high"],
+        only_model=day_sets["only_model"],
+        only_flag=day_sets["only_flag"],
+        neither=day_sets["neither"],
+        s_model=s_model,
+        s_flag=s_flag,
+        s_difference=diff,
+        s_annual_difference=diff_annual,
     )

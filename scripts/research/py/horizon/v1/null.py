@@ -19,7 +19,8 @@ from horizon.v1.stream import (
 )
 
 DRAWS: int = 10_000  # Rule 8: number of run-length permutation draws
-SEED: int = 20261201  # Rule 8: fixed seed for numpy.random.default_rng
+SEED: int = 20261201  # Rule 8: fixed seed for numpy.random.default_rng (trial M)
+SEED_F: int = 20261202  # Rule 8: trial F's own generator, 10,000 draws and then 2,000 circular shifts
 CIRCULAR_SHIFT_DRAWS: int = 2_000  # Rule 12: number of circular-shift draws after the 10,000
 
 

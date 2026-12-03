@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import math
+import statistics
 
 import numpy as np
 import pytest
@@ -375,3 +376,340 @@ def test_reported_top5_spells_share_with_seven_spells() -> None:
     expected_share = (5 * big) / (5 * big + 2 * small)
     assert rep.k_spells == 7
     assert rep.top5_spells_share == pytest.approx(expected_share, rel=1e-12)
+
+
+# ---------------------------------------------------------------------------
+# Rule 10: the circular-shift condition
+# ---------------------------------------------------------------------------
+
+
+def _verdict_with_circular(
+    p: float, circular_p: float | None, *, required: bool = True, k: int = 15
+) -> judge_mod.Verdict:
+    return judge_mod.verdict(
+        p=p,
+        n_days=1400,
+        k_spells=k,
+        void_days=0,
+        no_reading_days=0,
+        high_days=200,
+        circular_required=required,
+        circular_p=circular_p,
+    )
+
+
+def test_verdict_circular_required_table() -> None:
+    passed = _verdict_with_circular(0.05, 0.10)
+    assert passed.status == judge_mod.VERDICT_PASS
+    assert passed.circular_p == 0.10
+
+    failed = _verdict_with_circular(0.05, 0.100001)
+    assert failed.status == judge_mod.VERDICT_FAIL
+    assert "rule_10_circular_p_above_0.10" in failed.reasons
+    assert "rule_10_p_above_0.10" not in failed.reasons
+
+    # p above 0.10 fails whatever the circular p is.
+    for circ in (0.01, 0.5):
+        v = _verdict_with_circular(0.100001, circ)
+        assert v.status == judge_mod.VERDICT_FAIL
+        assert "rule_10_p_above_0.10" in v.reasons
+
+    # Rule 11 comes first, whatever p and the circular p are.
+    cbd = _verdict_with_circular(0.001, 0.5, k=14)
+    assert cbd.status == judge_mod.VERDICT_CANNOT_BE_DECIDED
+    assert "rule_11a_k_under_15" in cbd.reasons
+    cbd_p = _verdict_with_circular(float("nan"), 0.01)
+    assert cbd_p.status == judge_mod.VERDICT_CANNOT_BE_DECIDED
+    cbd_circ = _verdict_with_circular(0.05, float("nan"))
+    assert cbd_circ.status == judge_mod.VERDICT_CANNOT_BE_DECIDED
+    assert "non_finite_circular_p" in cbd_circ.reasons
+
+    # circular_required without a circular p raises.
+    with pytest.raises(ValueError):
+        _verdict_with_circular(0.05, None)
+
+    # With the defaults a circular p is recorded but changes nothing.
+    ignored = _verdict_with_circular(0.05, 0.9, required=False)
+    assert ignored.status == judge_mod.VERDICT_PASS
+    default_call = judge_mod.verdict(0.05, 1400, 15, 0, 0, 200)
+    assert default_call.status == judge_mod.VERDICT_PASS
+    assert default_call.circular_p is None
+
+
+# ---------------------------------------------------------------------------
+# Rule 12: reported for trial F
+# ---------------------------------------------------------------------------
+
+
+def _flat_bars_for(d0: int, n_days: int, prices: list[float]) -> dict[str, data_mod.Bars]:
+    coins = data_mod.SIGNAL_COINS
+    t_arr = np.array([stream_mod.mark_ms(d0 + k) for k in range(n_days + 1)], dtype=np.int64)
+    o_arr = np.array(prices, dtype=np.float64)
+    v_arr = np.full(n_days + 1, 10.0, dtype=np.float64)
+    bars = data_mod.Bars(t=t_arr, o=o_arr, h=o_arr, l=o_arr, c=o_arr, v=v_arr)
+    return {c: bars for c in coins}
+
+
+def test_reported_trial_f_counts_flag_readings_and_flag_ranks() -> None:
+    d0 = _day_num(2025, 1, 1)
+    n_days = 20
+    states_list = [0, 0, 1, 0, 1, 1, 0, 0, 1, 0, 0, 1, 0, 1, 0, 0, 1, 1, 0, 0]
+    states = {d0 + i: s for i, s in enumerate(states_list)}
+    # The flag has no reading on days 3 and 4 and 11 (three days).
+    readings = {d0 + i: (0.9 if states_list[i] == 1 else 0.3) for i in range(n_days) if i not in (3, 4, 11)}
+    prices = [100.0]
+    for s in states_list:
+        prices.append(prices[-1] * (0.97 if s == 1 else 1.01))
+    bars_by_coin = _flat_bars_for(d0, n_days, prices)
+    coins = data_mod.SIGNAL_COINS
+    sett = {c: data_mod.Settlements.empty() for c in coins}
+    rv_by_coin = {c: {d0 + i: 0.001 for i in range(n_days)} for c in coins}
+    # Flag ranks passed in place of forecasts: coin 0 lacks days 5 and 6, coin 4 lacks day 19.
+    ranks_by_coin: dict[str, dict[int, float]] = {c: {d0 + i: 0.5 for i in range(n_days)} for c in coins}
+    del ranks_by_coin[coins[0]][d0 + 5]
+    del ranks_by_coin[coins[0]][d0 + 6]
+    del ranks_by_coin[coins[4]][d0 + 19]
+
+    rng = np.random.default_rng(null_mod.SEED_F)
+    rep = judge_mod.reported(
+        bars_by_coin,
+        sett,
+        states,
+        readings,
+        rng,
+        rv_by_coin=rv_by_coin,
+        forecasts_by_coin=ranks_by_coin,
+        draws=40,
+        circular_draws=15,
+        trial="F",
+    )
+    assert rep.trial == "F"
+    assert rep.days_without_reading == 3
+    assert rep.days_without_flag_rank_per_coin == {c: {0: 2, 4: 1}.get(i, 0) for i, c in enumerate(coins)}
+    assert rep.days_without_forecast_per_coin == {}
+    assert rep.n_days == 20
+    assert rep.k_spells == 6
+    assert rep.high_days == 8
+
+    # The caller's generator is used as given: same draws as calling the null functions on SEED_F directly.
+    expected_b = np.array([-0.03 if s == 1 else 0.01 for s in states_list], dtype=np.float64)
+    rng2 = np.random.default_rng(null_mod.SEED_F)
+    null_s = null_mod.null_sharpes(expected_b, states_list, rng2, draws=40)
+    assert rep.p == null_mod.p_value(rep.s, null_s)
+    assert rep.circular_shift_p == null_mod.circular_shift_p(expected_b, states_list, rng2, draws=15)
+
+    # Trial M leaves the new field empty and fills the old one.
+    rep_m = judge_mod.reported(
+        bars_by_coin,
+        sett,
+        states,
+        readings,
+        np.random.default_rng(null_mod.SEED),
+        rv_by_coin=rv_by_coin,
+        forecasts_by_coin=ranks_by_coin,
+        draws=40,
+        circular_draws=15,
+    )
+    assert rep_m.trial == "M"
+    assert rep_m.days_without_flag_rank_per_coin == {}
+    assert rep_m.days_without_forecast_per_coin == rep.days_without_flag_rank_per_coin
+
+
+def test_reported_trial_f_computes_flag_ranks_from_rv_when_not_given() -> None:
+    d0 = _day_num(2025, 1, 1)
+    n_days = 12
+    states_list = [0, 0, 1, 0, 1, 1, 0, 0, 1, 0, 0, 1]
+    states = {d0 + i: s for i, s in enumerate(states_list)}
+    readings = {d0 + i: 0.5 for i in range(n_days)}
+    prices = [100.0]
+    for s in states_list:
+        prices.append(prices[-1] * (0.97 if s == 1 else 1.01))
+    bars_by_coin = _flat_bars_for(d0, n_days, prices)
+    coins = data_mod.SIGNAL_COINS
+    sett = {c: data_mod.Settlements.empty() for c in coins}
+    # 12 days of RV can never give 330 window days, so no coin has a flag rank on any judged day.
+    rv_by_coin = {c: {d0 + i: 0.001 + 0.0001 * i for i in range(n_days)} for c in coins}
+    rep = judge_mod.reported(
+        bars_by_coin,
+        sett,
+        states,
+        readings,
+        np.random.default_rng(null_mod.SEED_F),
+        rv_by_coin=rv_by_coin,
+        draws=10,
+        circular_draws=10,
+        trial="F",
+    )
+    assert rep.days_without_flag_rank_per_coin == {c: 12 for c in coins}
+
+    with pytest.raises(ValueError):
+        judge_mod.reported(
+            bars_by_coin, sett, states, readings, np.random.default_rng(1), rv_by_coin=rv_by_coin, trial="X"
+        )
+
+
+def test_reported_refuses_anything_but_the_ten_signal_coins() -> None:
+    d0 = _day_num(2025, 1, 1)
+    n_days = 6
+    states_list = [0, 1, 1, 0, 0, 1]
+    states = {d0 + i: s for i, s in enumerate(states_list)}
+    prices = [100.0 + i for i in range(n_days + 1)]
+    bars_by_coin = _flat_bars_for(d0, n_days, prices)
+    coins = data_mod.SIGNAL_COINS
+    nine = {c: bars_by_coin[c] for c in coins[:9]}
+    sett = {c: data_mod.Settlements.empty() for c in coins}
+    with pytest.raises(ValueError):
+        judge_mod.reported(nine, sett, states, {}, np.random.default_rng(1), rv_by_coin={}, forecasts_by_coin={})
+
+
+# ---------------------------------------------------------------------------
+# Rule 12: the two states side by side
+# ---------------------------------------------------------------------------
+
+
+def test_side_by_side_hand_made_twelve_days() -> None:
+    b = [0.01, 0.03, -0.02, 0.00, 0.02, -0.01, 0.04, 0.01, -0.03, 0.02, 0.05, -0.04]
+    m = [1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0]
+    f = [1, 1, 0, 0, 1, 1, 1, 0, 0, 0, 0, 0]
+    # both HIGH: days 0, 1. only M: 2, 3. only F: 4, 5, 6. neither: 7 to 11.
+    res = judge_mod.side_by_side(b, m, f)
+    assert (res.both_high.n_days, res.only_model.n_days, res.only_flag.n_days, res.neither.n_days) == (2, 2, 3, 5)
+    assert res.both_high.b_mean == pytest.approx(0.02, abs=1e-15)
+    assert res.both_high.b_var == pytest.approx(statistics.variance([0.01, 0.03]), rel=1e-12)
+    assert res.only_model.b_mean == pytest.approx(-0.01, abs=1e-15)
+    assert res.only_model.b_var == pytest.approx(statistics.variance([-0.02, 0.00]), rel=1e-12)
+    assert res.only_flag.b_mean == pytest.approx(statistics.mean([0.02, -0.01, 0.04]), rel=1e-12)
+    assert res.only_flag.b_var == pytest.approx(statistics.variance([0.02, -0.01, 0.04]), rel=1e-12)
+    neither = [0.01, -0.03, 0.02, 0.05, -0.04]
+    assert res.neither.b_mean == pytest.approx(statistics.mean(neither), rel=1e-12)
+    assert res.neither.b_var == pytest.approx(statistics.variance(neither), rel=1e-12)
+
+    s_m = stream_mod.sharpe(stream_mod.filtered_stream(b, m))
+    s_f = stream_mod.sharpe(stream_mod.filtered_stream(b, f))
+    assert res.s_model == pytest.approx(s_m, rel=1e-15)
+    assert res.s_flag == pytest.approx(s_f, rel=1e-15)
+    assert res.s_difference == pytest.approx(s_m - s_f, rel=1e-12)
+    assert res.s_annual_difference == pytest.approx((s_m - s_f) * math.sqrt(365), rel=1e-12)
+    # Each trial pays its own position changes: M changes once, F changes four times.
+    x_m = stream_mod.filtered_stream(b, m)
+    assert x_m[4] == pytest.approx(0.02 - stream_mod.COST, abs=1e-15)
+    x_f = stream_mod.filtered_stream(b, f)
+    assert float(np.sum(b) - np.sum(x_f)) != float(np.sum(b) - np.sum(x_m))
+
+    # Mappings by day give the same view.
+    as_map = judge_mod.side_by_side(
+        {100 + i: v for i, v in enumerate(b)},
+        {100 + i: v for i, v in enumerate(m)},
+        {100 + i: v for i, v in enumerate(f)},
+    )
+    assert as_map == res
+
+
+def test_side_by_side_empty_and_single_day_sets() -> None:
+    b = [0.01, 0.02, -0.01, 0.03, -0.02, 0.01]
+    m = [1, 1, 0, 0, 0, 1]
+    f = [1, 0, 0, 0, 0, 1]  # F is HIGH only where M is: the only-flag set is empty
+    res = judge_mod.side_by_side(b, m, f)
+    assert res.only_flag.n_days == 0
+    assert math.isnan(res.only_flag.b_mean)
+    assert math.isnan(res.only_flag.b_var)
+    assert res.only_model.n_days == 1
+    assert res.only_model.b_mean == pytest.approx(0.02, abs=1e-15)
+    assert math.isnan(res.only_model.b_var)
+    assert res.both_high.n_days == 2
+    assert res.neither.n_days == 3
+
+    with pytest.raises(ValueError):
+        judge_mod.side_by_side(b, m, f[:-1])
+    with pytest.raises(ValueError):
+        judge_mod.side_by_side({1: 0.0, 2: 0.1}, {1: 0, 2: 1}, {2: 0, 3: 1})
+
+
+# ---------------------------------------------------------------------------
+# Trial M's numbers must not change (pinned at the head 2504f583, before brief 03)
+# ---------------------------------------------------------------------------
+
+
+def test_trial_m_permutation_p_and_circular_p_are_pinned() -> None:
+    d0 = _day_num(2025, 1, 1)
+    n = 300
+    gen = np.random.default_rng(424242)
+    readings = {d0 + i: float(gen.uniform()) for i in range(n)}
+    states = state_mod.state_series(readings, d0, d0 + n - 1)
+    coins = data_mod.SIGNAL_COINS
+    bars_by_coin: dict[str, data_mod.Bars] = {}
+    for coin in coins:
+        steps = gen.normal(0.0004, 0.02, size=n)
+        prices = 100.0 * np.concatenate(([1.0], np.cumprod(1.0 + steps)))
+        t_arr = np.array([stream_mod.mark_ms(d0 + k) for k in range(n + 1)], dtype=np.int64)
+        v_arr = np.full(n + 1, 10.0)
+        bars_by_coin[coin] = data_mod.Bars(t=t_arr, o=prices, h=prices, l=prices, c=prices, v=v_arr)
+    sett = {c: data_mod.Settlements.empty() for c in coins}
+
+    rng = np.random.default_rng(null_mod.SEED)
+    rep = judge_mod.reported(
+        bars_by_coin,
+        sett,
+        states,
+        readings,
+        rng,
+        rv_by_coin={c: {} for c in coins},
+        forecasts_by_coin={c: {} for c in coins},
+        draws=1000,
+        circular_draws=300,
+    )
+    # Literals captured from the code at the head before brief 03 changed judge.py.
+    assert rep.k_spells == 19
+    assert rep.high_days == 100
+    assert rep.s == 0.07901370916838349
+    assert rep.p == 0.33266733266733267
+    assert rep.circular_shift_p == 0.34551495016611294
+
+
+def test_reported_passes_the_circular_condition_to_the_verdict() -> None:
+    d0 = _day_num(2025, 1, 1)
+    n_days = 20
+    states_list = [0, 0, 1, 0, 1, 1, 0, 0, 1, 0, 0, 1, 0, 1, 0, 0, 1, 1, 0, 0]
+    states = {d0 + i: s for i, s in enumerate(states_list)}
+    readings = {d0 + i: (0.9 if s == 1 else 0.3) for i, s in enumerate(states_list)}
+    prices = [100.0]
+    for s in states_list:
+        prices.append(prices[-1] * (0.97 if s == 1 else 1.01))
+    bars_by_coin = _flat_bars_for(d0, n_days, prices)
+    coins = data_mod.SIGNAL_COINS
+    sett = {c: data_mod.Settlements.empty() for c in coins}
+    rv_by_coin = {c: {d0 + i: 0.001 for i in range(n_days)} for c in coins}
+    values = {c: {d0 + i: 0.5 for i in range(n_days)} for c in coins}
+
+    def run(circular_required: bool) -> judge_mod.ReportedMetrics:
+        return judge_mod.reported(
+            bars_by_coin,
+            sett,
+            states,
+            readings,
+            np.random.default_rng(null_mod.SEED),
+            rv_by_coin=rv_by_coin,
+            forecasts_by_coin=values,
+            draws=40,
+            circular_draws=15,
+            circular_required=circular_required,
+        )
+
+    plain = run(False)
+    strict = run(True)
+    # Rule 8: the draws do not depend on the condition, only the verdict reads the circular-shift p.
+    assert strict.p == plain.p
+    assert strict.circular_shift_p == plain.circular_shift_p
+    assert plain.verdict.circular_p is None
+    assert strict.verdict.circular_p == strict.circular_shift_p
+    expected = judge_mod.verdict(
+        p=strict.p,
+        n_days=strict.n_days,
+        k_spells=strict.k_spells,
+        void_days=strict.void_days,
+        no_reading_days=strict.days_without_reading,
+        high_days=strict.high_days,
+        circular_required=True,
+        circular_p=strict.circular_shift_p,
+    )
+    assert strict.verdict == expected
