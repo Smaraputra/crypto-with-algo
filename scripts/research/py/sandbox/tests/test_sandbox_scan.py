@@ -93,6 +93,8 @@ def fixture_registry(monkeypatch: pytest.MonkeyPatch) -> None:
     spec = _registry_of(("4h", "1d"))
     assert spec.planned_cells == FIXTURE_CELLS
     monkeypatch.setattr(scan, "STUDIES", {STUDY: spec})
+    # X1 is registered in the shipped registry, so the fixture's registry holds M1 only and X1 stays a brief here.
+    monkeypatch.setattr(scan, "PLANNED_BRIEFS", {"x1_cross_section": 3_370})
 
 
 @pytest.fixture
@@ -781,8 +783,8 @@ def _intent(run_id: str, time: str, records: list[tuple[str, str, int]]) -> dict
 
 
 def test_e_n_is_the_larger_of_the_planned_and_the_logged_counts(tmp_path: Path) -> None:
-    # An empty log: the planned cells decide, 52 of the registered study and 3,370 of the X1 brief.
-    assert scan.PLANNED_BRIEFS == {"x1_cross_section": 3_370}
+    # An empty log: the planned cells decide, 52 of M1 and 3,370 of X1, both registered.
+    assert scan.PLANNED_BRIEFS == {}
     assert scan.trials_of(tmp_path) == (3_422, 3_422, 0)
 
     small = [(f"t{k}", "trial", 1) for k in range(30)]
@@ -799,13 +801,14 @@ def test_e_without_a_brief_beyond_the_registry_n_is_the_52_of_the_registry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(scan, "PLANNED_BRIEFS", {})
+    monkeypatch.setattr(scan, "STUDIES", {STUDY: scan.STUDIES[STUDY]})
 
     assert scan.trials_of(tmp_path) == (52, 52, 0)
     assert scan.planned_parts() == ({STUDY: 52}, {})
 
 
 def test_e_the_parts_of_the_planned_count_are_named() -> None:
-    assert scan.planned_parts() == ({STUDY: 52}, {"x1_cross_section": 3_370})
+    assert scan.planned_parts() == ({STUDY: 52, "x1_cross_section": 3_370}, {})
 
 
 def test_e_a_brief_whose_study_is_registered_is_not_counted_twice(
@@ -819,7 +822,7 @@ def test_e_a_brief_whose_study_is_registered_is_not_counted_twice(
         scan.planned_parts()
     with pytest.raises(scan.ScanError, match=STUDY):
         scan.check_briefs_not_registered({STUDY: 1}, scan.STUDIES)
-    scan.check_briefs_not_registered({"x1_cross_section": 1}, scan.STUDIES)  # a brief of its own is fine
+    scan.check_briefs_not_registered({"x2_time_series": 1}, scan.STUDIES)  # a brief of its own is fine
 
 
 def test_e_charged_ids_of_the_shipped_study_hold_every_cell_arm_and_baseline() -> None:

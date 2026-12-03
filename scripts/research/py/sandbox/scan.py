@@ -24,12 +24,13 @@ from __future__ import annotations
 
 import argparse
 import fnmatch
+import importlib
 import json
 import math
 import re
 import sys
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import MappingProxyType
@@ -41,7 +42,8 @@ import pyarrow.parquet as pq
 
 from r4 import data as r4_data
 from r4 import stats as r4_stats
-from sandbox import EXPLORE_END_MS, HISTORY_END_MS, runlog, runner
+from sandbox import EXPLORE_END_MS, HISTORY_END_MS, runlog, runner, x1_declaration
+from sandbox import book as book_engine
 from sandbox.atlas import bar_returns
 from sandbox.bars import DAY_MS, INTERVAL_MS, MONDAY_OFFSET_MS, WEEK_MS
 from sandbox.measures import DEFAULT_FUNDING_HOURS, HOUR_MS, trade_funding
@@ -87,10 +89,10 @@ class ScanError(Exception):
 # The study registry.
 
 # The charged cells (trials and controls) planned in module briefs that are written and whose study is not yet in
-# `STUDIES`, by study name. Clause C1 counts them in N. X1 is 3,360 trials and 10 controls (study brief
-# `briefs/X1-cross-section.md`, section "Trials"). When a brief's study registers, its entry moves from here to
-# `STUDIES` (a key in both raises at import).
-PLANNED_BRIEFS: dict[str, int] = {"x1_cross_section": 3_370}
+# `STUDIES`, by study name. Clause C1 counts them in N. When a brief's study registers, its entry moves from here to
+# `STUDIES` (a key in both raises at import). X1's moved on registering: 3,360 trials and 10 controls (study brief
+# `briefs/X1-cross-section.md`, section "Trials"), now `STUDIES["x1_cross_section"].planned_cells`.
+PLANNED_BRIEFS: dict[str, int] = {}
 
 
 @dataclass(frozen=True)
@@ -127,6 +129,12 @@ class StudySpec:
     run's bars, funding and cost per side from the run's config with the study's own code. `config_of` finds that
     config in the run's folder. `fitted_keys` are the config keys that hold the refit schedule, the penalty grid and
     the training window of a fitted model.
+
+    A book study (Amendment 2) sets `book`: a cell with a figure and no `pSign` fails item 5. `extra_charged_ids` are
+    charged records that no cell, arm or baseline names (X1's equal-weight controls). `reader` names a module for a
+    study that writes no `trades.parquet`: it holds `verify_artifacts(run_dir, run)`, `judged_rows(rows)` and
+    `series_reader(run_dir, market, rows)`, and is imported on use because it imports this module. A study with no
+    `reader` is read as M1 is.
     """
 
     name: str
@@ -139,11 +147,15 @@ class StudySpec:
     cells: tuple[CellSpec, ...]
     config_of: Callable[[Path], dict[str, Any]]
     load: Callable[[dict[str, Any], Mapping[str, Any]], Market]
+    book: bool = False
+    extra_charged_ids: tuple[str, ...] = ()
+    reader: str | None = None
 
     @property
     def charged_ids(self) -> frozenset[str]:
-        """Every charged record the study's cells rest on: each cell, its delay arm and its baseline."""
-        ids: set[str] = set()
+        """Every charged record the study's cells rest on: each cell, its delay arm and its baseline, and the
+        records that no cell names."""
+        ids: set[str] = set(self.extra_charged_ids)
         for cell in self.cells:
             ids.update((cell.record_id, cell.arm_id, cell.baseline_id))
         return frozenset(ids)
@@ -239,6 +251,40 @@ def _m1_cells() -> tuple[CellSpec, ...]:
     return tuple(cells)
 
 
+X1_READER = "sandbox.scan_x1"
+
+
+def _x1_load(config: dict[str, Any], row: Mapping[str, Any]) -> Market:
+    """The market of an X1 run, from `sandbox.scan_x1` (imported on use: that module imports this one)."""
+    return importlib.import_module(X1_READER).load(config, row)
+
+
+def _x1_config(run_dir: Path) -> dict[str, Any]:
+    """The config of an X1 run, from `sandbox.scan_x1`: its report prints none, see `scan_x1.config_of`."""
+    return importlib.import_module(X1_READER).config_of(run_dir)
+
+
+def _x1_cells() -> tuple[CellSpec, ...]:
+    """The 1,680 delay-0 cells of X1, each with its delay-1 partner and the flat baseline `x1-baseline-flat`.
+
+    The family of a cell is its signal and direction and its parameter the lookback (the study has more axes: the
+    full id names them all).
+    """
+    cells = []
+    for cell in x1_declaration.expand_cells():
+        cells.append(
+            CellSpec(
+                record_id=book_engine.cell_id(cell),
+                family=f"{cell.signal}-{cell.direction}",
+                parameter=cell.L,
+                timeframe="1d",
+                arm_id=book_engine.cell_id(replace(cell, delay=1)),
+                baseline_id=x1_declaration.BASELINE_FLAT_ID,
+            )
+        )
+    return tuple(cells)
+
+
 def _nominable(timeframes: Sequence[str]) -> tuple[str, ...]:
     return tuple(tf for tf in timeframes if complete_bars_in_sealed_span(tf) >= SEALED_BARS_FLOOR)
 
@@ -256,7 +302,23 @@ STUDIES: Mapping[str, StudySpec] = MappingProxyType(
             cells=_m1_cells(),
             config_of=_report_config,
             load=_m1_load,
-        )
+        ),
+        "x1_cross_section": StudySpec(
+            name="x1_cross_section",
+            # The name the runner logs: the importable module of the study (`sandbox.studies.x1_cross_section`).
+            logged_name="sandbox.studies.x1_cross_section",
+            planned_cells=3_370,
+            fitted=False,
+            fitted_keys=(),
+            eras=("perp",),
+            timeframes=_nominable(("1d",)),
+            cells=_x1_cells(),
+            config_of=_x1_config,
+            load=_x1_load,
+            book=True,
+            extra_charged_ids=x1_declaration.control_ids(),
+            reader=X1_READER,
+        ),
     }
 )
 
@@ -841,9 +903,16 @@ def item_4(days: np.ndarray, values: np.ndarray) -> Item:
     return Item("pass" if agree >= needed else "fail", figure)
 
 
-def item_5(p_sign: float | None) -> Item:
-    """Where the study gives a sign surrogate figure: `pSign` is at most 0.05. Where it gives none: not applicable."""
+def item_5(p_sign: float | None, book: bool = False) -> Item:
+    """Where the study gives a sign surrogate figure: `pSign` is at most 0.05. Where it gives none: not applicable.
+
+    For a book study (`book`, Amendment 2, A2.2) a cell that has a figure and no `pSign` fails.
+    """
     if p_sign is None:
+        if book:
+            return Item(
+                "fail", {}, "the study gives no pSign for this cell, which a book study must (Amendment 2, A2.2)"
+            )
         return Item("n/a", {}, "the study gives no sign surrogate figure for this cell")
     return Item("pass" if p_sign <= SIGN_P_MAX else "fail", {"pSign": p_sign, "max": SIGN_P_MAX})
 
@@ -1122,7 +1191,8 @@ def evaluate_run(
 ) -> RunEvaluation:
     """Verify one run, reload what it read, rebuild every series and judge every cell."""
     run_dir = out_root / "runs" / spec.logged_name / run.run_id
-    artifacts = verify_artifacts(run_dir, run)
+    reader = importlib.import_module(spec.reader) if spec.reader else None
+    artifacts = verify_artifacts(run_dir, run) if reader is None else reader.verify_artifacts(run_dir, run)
 
     config = spec.config_of(run_dir)
     try:
@@ -1143,27 +1213,29 @@ def evaluate_run(
         raise ScanError(f"the datasets {changed} do not have the fingerprints that run {run.run_id} recorded")
 
     market = spec.load(config, run.rows[0])
-    trades = pq.read_table(run_dir / m1_atlas.TRADES_FILE).to_pandas()
-    daily = pq.read_table(run_dir / m1_atlas.DAILY_FILE).to_pandas()
-    trades = trades[trades["era"] == "perp"]
-    daily = daily[daily["era"] == "perp"]
     rows = {str(row["recordId"]): row for row in run.rows}
+    if reader is not None:
+        series_of = reader.series_reader(run_dir, market, rows)
+    else:
+        trades = pq.read_table(run_dir / m1_atlas.TRADES_FILE).to_pandas()
+        daily = pq.read_table(run_dir / m1_atlas.DAILY_FILE).to_pandas()
+        trades = trades[trades["era"] == "perp"]
+        daily = daily[daily["era"] == "perp"]
+        built: dict[str, SeriesBuild] = {}
 
-    built: dict[str, SeriesBuild] = {}
-
-    def series_of(record_id: str, timeframe: str) -> SeriesBuild:
-        if record_id not in built:
-            built[record_id] = build_series(
-                record_id,
-                market.bars[timeframe],
-                market.costs[timeframe],
-                market.funding,
-                trades[trades["recordId"] == record_id],
-                daily[daily["recordId"] == record_id],
-                INTERVAL_MS[timeframe],
-                market.hour_span,
-            )
-        return built[record_id]
+        def series_of(record_id: str, timeframe: str) -> SeriesBuild:
+            if record_id not in built:
+                built[record_id] = build_series(
+                    record_id,
+                    market.bars[timeframe],
+                    market.costs[timeframe],
+                    market.funding,
+                    trades[trades["recordId"] == record_id],
+                    daily[daily["recordId"] == record_id],
+                    INTERVAL_MS[timeframe],
+                    market.hour_span,
+                )
+            return built[record_id]
 
     missing = sorted(cell.record_id for cell in spec.cells if cell.record_id not in rows)
     if missing:
@@ -1171,9 +1243,15 @@ def evaluate_run(
             f"run {run.run_id} has no row for {len(missing)} cell(s) of the registry, "
             f"the first: {', '.join(missing[:3])}"
         )
+    judged = rows if reader is None else reader.judged_rows(rows)
     outcomes: dict[str, CellOutcome] = {}
     for cell in spec.cells:
-        outcome = _judge_cell(cell, spec, rows, config, series_of, market, trials, program_count, listed_before, closed)
+        outcome = _judge_cell(
+            cell, spec, judged, config, series_of, market, trials, program_count, listed_before, closed
+        )
+        if spec.book and outcome.status == "eligible":
+            figure = _figure_of(judged[cell.record_id]) or {}
+            outcome.items[5] = item_5(figure.get("extra", {}).get("pSign"), book=True)
         outcomes[cell.record_id] = outcome
     checks = {symbol: funding_flags(frame) for symbol, frame in sorted(market.funding.items())}
     return RunEvaluation(run, artifacts, datasets, outcomes, checks)
@@ -1705,4 +1783,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    # Run as `python -m sandbox.scan`, a study's reader module imports `sandbox.scan` a second time: its errors must be
+    # the ones `main` catches, so `main` is taken from that module and not from `__main__`.
+    from sandbox.scan import main as _main
+
+    raise SystemExit(_main())
