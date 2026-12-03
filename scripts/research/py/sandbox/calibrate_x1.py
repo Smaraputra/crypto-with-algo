@@ -48,6 +48,7 @@ import hashlib
 import json
 import math
 import os
+import platform
 import re
 import sys
 import time
@@ -57,9 +58,11 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import pandas as pd
+import scipy
 
 from sandbox import book, synth
-from sandbox.runner import REVISION_FILE, RunnerError, read_commit
+from sandbox.runner import REVISION_FILE, RunnerError, r4_digest, read_commit
 
 CALIBRATION_SEED = 20_261_203
 TIMING_SEED = CALIBRATION_SEED + 1
@@ -579,7 +582,53 @@ def _write_bytes_atomic(final: Path, data: bytes) -> None:
     _publish(tmp, final)
 
 
-SHARD_RE = re.compile(r"^shard-(\d+)-of-(\d+)\.json$")
+SHARD_NUMBERS = r"shard-(0|[1-9][0-9]*)-of-([1-9][0-9]*)"
+SHARD_RE = re.compile(rf"^{SHARD_NUMBERS}\.json$")
+SHARD_NPZ_RE = re.compile(rf"^{SHARD_NUMBERS}\.npz$")
+PACKAGE_DIR = Path(__file__).resolve().parent
+ENVIRONMENT_KEYS = ("python", "numpy", "scipy", "pandas", "machine")
+
+
+def code_digest(package_dir: Path | None = None) -> str:
+    """sha256 over the code that makes and merges the shards: every `*.py` file of the `sandbox` package folder except
+    the `tests` folder, in sorted POSIX relative path order, each as the relative path, a zero byte, the file bytes and
+    a zero byte (the scheme of `runner.r4_digest`), then the digest of the `r4` package. Lowercase hex."""
+    root = PACKAGE_DIR if package_dir is None else Path(package_dir)
+    files = sorted(
+        (p for p in root.rglob("*.py") if p.is_file() and p.relative_to(root).parts[0] != "tests"),
+        key=lambda p: p.relative_to(root).as_posix(),
+    )
+    hasher = hashlib.sha256()
+    for path in files:
+        hasher.update(path.relative_to(root).as_posix().encode("utf-8"))
+        hasher.update(b"\x00")
+        hasher.update(path.read_bytes())
+        hasher.update(b"\x00")
+    hasher.update(r4_digest().encode("ascii"))
+    return hasher.hexdigest().lower()
+
+
+def environment() -> dict[str, str]:
+    """The interpreter and the libraries that make the numbers, as strings."""
+    return {
+        "python": platform.python_version(),
+        "numpy": str(np.__version__),
+        "scipy": str(scipy.__version__),
+        "pandas": str(pd.__version__),
+        "machine": platform.machine(),
+    }
+
+
+def _canonical_shard_jsons(out: Path) -> list[Path]:
+    """The canonical shard record files of a folder, in name order. A file that looks like a shard file but has a
+    non-canonical name (a leading zero, a letter) is refused instead of ignored."""
+    for path in sorted([*out.glob("shard-*-of-*.json"), *out.glob("shard-*-of-*.npz")]):
+        regex = SHARD_RE if path.suffix == ".json" else SHARD_NPZ_RE
+        if regex.fullmatch(path.name) is None:
+            raise CalibrationError(
+                f"{path.name} is not a canonical shard file name (shard-<i>-of-<n>, no leading zeros)"
+            )
+    return sorted(out.glob("shard-*-of-*.json"))
 
 
 def shard_paths(out: Path, index: int, count: int) -> tuple[Path, Path]:
@@ -623,6 +672,8 @@ def _meta(mode: str, seed: int, index: int, count: int, total: int, draws: int, 
         "draws": draws,
         "designHash": design_hash(draws),
         "commit": commit,
+        "codeDigest": code_digest(),
+        "environment": environment(),
     }
 
 
@@ -634,11 +685,21 @@ def check_directory(out: Path, meta: dict[str, Any]) -> None:
         raise CalibrationError("calibration.json exists, the calibration is done and is not rerun")
     if json_path.exists() or npz_path.exists():
         raise CalibrationError(f"{json_path.name} or its data file already exists, nothing is overwritten")
-    for other in sorted(out.glob("shard-*-of-*.json")):
-        if SHARD_RE.fullmatch(other.name) is None:
-            continue
+    for other in _canonical_shard_jsons(out):
         record = _read_json(other)
-        for key in ("format", "mode", "of", "designHash", "commit", "seed", "panelsTotal", "viewPanelsTotal", "draws"):
+        for key in (
+            "format",
+            "mode",
+            "of",
+            "designHash",
+            "commit",
+            "codeDigest",
+            "environment",
+            "seed",
+            "panelsTotal",
+            "viewPanelsTotal",
+            "draws",
+        ):
             if record.get(key) != meta[key]:
                 raise CalibrationError(f"{other.name} has another {key}, this directory belongs to another run")
 
@@ -776,6 +837,39 @@ ARRAY_NAMES = ("p_boot", "p_sign", "stat")
 VIEW_ARRAY_NAMES = ("view_p_boot", "view_p_sign", "view_stat")
 
 
+def _check_provenance_fields(name: str, record: dict[str, Any]) -> None:
+    """A shard must carry the digest of the code and the environment that made it, in the stored form."""
+    digest, env = record.get("codeDigest"), record.get("environment")
+    if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+        raise CalibrationError(f"{name} has no valid codeDigest, shards made before it was recorded are not merged")
+    if (
+        not isinstance(env, dict)
+        or sorted(env) != sorted(ENVIRONMENT_KEYS)
+        or not all(isinstance(v, str) and v for v in env.values())
+    ):
+        raise CalibrationError(f"{name} has no valid environment, shards made before it was recorded are not merged")
+
+
+def _check_p_and_figures(
+    name: str, arrays: dict[str, np.ndarray], names: tuple[str, str, str], panel_ids: list[int], draws: int
+) -> None:
+    """A figure is finite if and only if both p values are, and a finite p has the form (1 + count) / (1 + draws), so
+    it lies in [1 / (draws + 1), 1]. Nothing else (an infinity included) is a stored value."""
+    p_boot, p_sign, stat = (np.asarray(arrays[n], dtype=np.float64) for n in names)
+    low = 1.0 / (draws + 1)
+    fin_stat, fin_boot, fin_sign = np.isfinite(stat), np.isfinite(p_boot), np.isfinite(p_sign)
+    bad = (fin_stat != fin_boot) | (fin_stat != fin_sign)
+    bad |= np.isinf(stat) | np.isinf(p_boot) | np.isinf(p_sign)
+    bad |= fin_boot & ((p_boot < low) | (p_boot > 1.0))
+    bad |= fin_sign & ((p_sign < low) | (p_sign > 1.0))
+    if bad.any():
+        c, a, j = (int(x) for x in np.argwhere(bad)[0])
+        view = "view " if names[0].startswith("view_") else ""
+        raise CalibrationError(
+            f"{name} holds an inconsistent p value or figure at {view}combo {c}, panel {panel_ids[a]}, setting {j}"
+        )
+
+
 def load_shards(out: Path) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
     """Read every shard of one run, check them against each other, and return (record, arrays by name).
 
@@ -785,16 +879,16 @@ def load_shards(out: Path) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
     """
     records: dict[int, dict[str, Any]] = {}
     count = None
-    for path in sorted(out.glob("shard-*-of-*.json")):
+    for path in _canonical_shard_jsons(out):
         match = SHARD_RE.fullmatch(path.name)
-        if match is None:
-            continue
+        assert match is not None
         index, of = int(match.group(1)), int(match.group(2))
         record = _read_json(path)
         if record.get("format") != FORMAT:
             raise CalibrationError(
                 f"{path.name} has format {record.get('format')}, this code reads format {FORMAT} only"
             )
+        _check_provenance_fields(path.name, record)
         if record.get("shard") != index or record.get("of") != of:
             raise CalibrationError(f"{path.name} names another shard than its file")
         if count is None:
@@ -809,7 +903,18 @@ def load_shards(out: Path) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
         raise CalibrationError(f"missing shards {missing} of {count}")
     first = records[0]
     for index, record in records.items():
-        for key in ("format", "mode", "seed", "panelsTotal", "viewPanelsTotal", "draws", "designHash", "commit"):
+        for key in (
+            "format",
+            "mode",
+            "seed",
+            "panelsTotal",
+            "viewPanelsTotal",
+            "draws",
+            "designHash",
+            "commit",
+            "codeDigest",
+            "environment",
+        ):
             if record.get(key) != first.get(key):
                 raise CalibrationError(f"shard {index} differs from shard 0 in {key}")
     mode, seed, total, draws = first["mode"], first["seed"], first["panelsTotal"], first["draws"]
@@ -817,6 +922,8 @@ def load_shards(out: Path) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
         raise CalibrationError("unknown mode")
     if first["designHash"] != design_hash(draws):
         raise CalibrationError("the design hash of the shards is not the design of this code")
+    if first["codeDigest"] != code_digest():
+        raise CalibrationError("the code that made the shards is not the code that merges them")
     if first["viewPanelsTotal"] != view_total(total):
         raise CalibrationError("the view panels of the shards are not those of this code")
     if mode == "registered" and (seed != CALIBRATION_SEED or total != REGISTERED_PANELS or draws != REGISTERED_DRAWS):
@@ -851,6 +958,8 @@ def load_shards(out: Path) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
             if arr.shape != expected_shape:
                 raise CalibrationError(f"{name} of shard {index} has the wrong shape")
             parts[name].append(arr)
+        _check_p_and_figures(npz_path.name, arrays, VIEW_ARRAY_NAMES, want_views, draws)
+        _check_p_and_figures(npz_path.name, arrays, ARRAY_NAMES, want, draws)
         panels.append(shard_panels)
         view_panels.append(shard_views)
     merged: dict[str, np.ndarray] = {}
@@ -944,6 +1053,8 @@ def build_result(record: dict[str, Any], arrays: dict[str, np.ndarray]) -> dict[
         "design": design(draws),
         "designHash": record["designHash"],
         "commit": record["commit"],
+        "codeDigest": record["codeDigest"],
+        "environment": record["environment"],
         "seed": record["seed"],
         "panels": record["panelsTotal"],
         "viewPanels": record["viewPanelsTotal"],
@@ -1090,6 +1201,10 @@ def render_markdown(result: dict[str, Any]) -> str:
     lines += [
         f"Commit: {result['commit']}",
         "",
+        f"Code digest: {result['codeDigest']}",
+        "",
+        "Environment: " + ", ".join(f"{key} {result['environment'][key]}" for key in ENVIRONMENT_KEYS),
+        "",
         f"Design hash: {result['designHash']}",
         "",
         f"Seed: {result['seed']}. Panels per kind and shape: {result['panels']}. Panels of the view kind: "
@@ -1158,8 +1273,11 @@ def merge(out: str | os.PathLike[str]) -> dict[str, Any]:
         raise CalibrationError("calibration.json or calibration.md exists, nothing is overwritten")
     record, arrays = load_shards(out_dir)
     result = build_result(record, arrays)
-    _write_bytes_atomic(md_path, render_markdown(result).encode("utf-8"))
-    _write_bytes_atomic(json_path, (json.dumps(result, indent=2, allow_nan=False) + "\n").encode("utf-8"))
+    # Both texts are built before either file is written, so a failure leaves nothing that blocks the next merge.
+    md_bytes = render_markdown(result).encode("utf-8")
+    json_bytes = (json.dumps(result, indent=2, allow_nan=False) + "\n").encode("utf-8")
+    _write_bytes_atomic(md_path, md_bytes)
+    _write_bytes_atomic(json_path, json_bytes)
     return result
 
 

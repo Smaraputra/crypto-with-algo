@@ -145,6 +145,12 @@ def test_the_design_is_hashed_with_the_settings() -> None:
     assert calibrate_x1.TIMING_SEED == CALIBRATION_SEED + 1
 
 
+def test_the_design_hash_is_the_one_the_reviews_and_the_amendment_name() -> None:
+    """The design of the registered calibration is fixed: a change of the merge, the shard files or the provenance
+    must leave this hash as it is."""
+    assert calibrate_x1.design_hash() == "cff36d01ddfc3bda5ce55060b98731f30de796783baa1d3010ebd0678acca9ae"
+
+
 def test_each_constant_of_the_lines_moves_the_design_hash(monkeypatch: pytest.MonkeyPatch) -> None:
     base = calibrate_x1.design_hash()
     seen = {base}
@@ -352,6 +358,9 @@ def test_the_trial_files_are_written_and_well_formed(trial_dirs: tuple[Path, Pat
     assert meta0["viewPanelsTotal"] == SMOKE_PANELS
     assert meta0["commit"] == "a" * 40
     assert meta0["designHash"] == calibrate_x1.design_hash(SMOKE_DRAWS)
+    assert meta0["codeDigest"] == calibrate_x1.code_digest()
+    assert meta0["environment"] == calibrate_x1.environment()
+    assert sorted(meta0["environment"]) == ["machine", "numpy", "pandas", "python", "scipy"]
     with np.load(shards / "shard-0-of-2.npz") as data:
         assert sorted(data.files) == sorted(
             ["panels", "p_boot", "p_sign", "stat", "view_panels", "view_p_boot", "view_p_sign", "view_stat"]
@@ -1203,8 +1212,8 @@ def test_a_registered_merge_on_every_line_passes_and_one_past_each_line_fails(tm
 def test_the_view_kind_never_enters_the_verdict(tmp_path: Path) -> None:
     rev = _revision(tmp_path)
     out = tmp_path / "view"
-    # Every panel of the view kind rejects at p = 0.001 in every setting: far above any line, and no effect.
-    _write_registered(out, rev, view_value=0.001)
+    # Every panel of the view kind rejects at p = 0.002 in every setting: far above any line, and no effect.
+    _write_registered(out, rev, view_value=0.002)
     result = calibrate_x1.merge(out)
     assert result["verdict"] == "PASS"
     assert result["failedChecks"] == []
@@ -1245,6 +1254,294 @@ def test_a_registered_merge_refuses_another_seed_and_panel_count(tmp_path: Path)
     calibrate_x1.write_shard(out2, meta, calibrate_x1.expected_panels(0, 1, 3_000), pb, ps, st, view_panels, *view)
     with pytest.raises(CalibrationError, match="registered shards must carry"):
         calibrate_x1.merge(out2)
+
+
+# 5b. Provenance, consistency and the writing of the merge
+
+
+def _tiny_package(root: Path) -> Path:
+    (root / "sub").mkdir(parents=True)
+    (root / "tests").mkdir()
+    (root / "a.py").write_text("A = 1\n", encoding="utf-8")
+    (root / "sub" / "b.py").write_text("B = 2\n", encoding="utf-8")
+    (root / "tests" / "test_a.py").write_text("def test_a(): pass\n", encoding="utf-8")
+    (root / "notes.txt").write_text("not code\n", encoding="utf-8")
+    return root
+
+
+def test_code_digest_is_stable_and_follows_the_source_and_the_r4_digest(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pkg = _tiny_package(tmp_path / "pkg")
+    monkeypatch.setattr(calibrate_x1, "r4_digest", lambda: "f" * 64)
+    base = calibrate_x1.code_digest(pkg)
+    assert base == calibrate_x1.code_digest(pkg)
+    assert len(base) == 64 and base == base.lower()
+    # The scheme: relative path, a zero byte, the bytes, a zero byte, in path order, then the r4 digest.
+    hasher = hashlib.sha256()
+    for rel, body in (("a.py", b"A = 1\n"), ("sub/b.py", b"B = 2\n")):
+        hasher.update(rel.encode() + b"\x00" + body + b"\x00")
+    hasher.update(b"f" * 64)
+    assert base == hasher.hexdigest()
+    # The tests folder and other file types are left out.
+    (pkg / "tests" / "test_a.py").write_text("def test_a(): assert True\n", encoding="utf-8")
+    (pkg / "notes.txt").write_text("changed\n", encoding="utf-8")
+    assert calibrate_x1.code_digest(pkg) == base
+    # A change of a source file, a new file, a rename and another r4 digest each move it.
+    seen = {base}
+    (pkg / "sub" / "b.py").write_text("B = 3\n", encoding="utf-8")
+    seen.add(calibrate_x1.code_digest(pkg))
+    (pkg / "c.py").write_text("C = 1\n", encoding="utf-8")
+    seen.add(calibrate_x1.code_digest(pkg))
+    (pkg / "c.py").rename(pkg / "d.py")
+    seen.add(calibrate_x1.code_digest(pkg))
+    monkeypatch.setattr(calibrate_x1, "r4_digest", lambda: "e" * 64)
+    seen.add(calibrate_x1.code_digest(pkg))
+    assert len(seen) == 5
+
+
+def test_the_code_digest_of_the_package_covers_its_sources_and_not_its_tests() -> None:
+    package = Path(calibrate_x1.__file__).resolve().parent
+    hasher = hashlib.sha256()
+    names = []
+    for path in sorted(package.rglob("*.py"), key=lambda p: p.relative_to(package).as_posix()):
+        rel = path.relative_to(package).as_posix()
+        if rel.split("/")[0] == "tests":
+            continue
+        names.append(rel)
+        hasher.update(rel.encode() + b"\x00" + path.read_bytes() + b"\x00")
+    hasher.update(calibrate_x1.r4_digest().encode("ascii"))
+    assert calibrate_x1.code_digest() == hasher.hexdigest()
+    assert "calibrate_x1.py" in names and "book.py" in names and "synth.py" in names
+    assert not any(n.startswith("tests/") for n in names)
+
+
+def test_the_environment_names_the_versions() -> None:
+    env = calibrate_x1.environment()
+    assert list(env) == ["python", "numpy", "scipy", "pandas", "machine"]
+    assert env["numpy"] == np.__version__
+    assert all(isinstance(v, str) and v for v in env.values())
+
+
+def test_the_result_holds_the_code_digest_and_the_environment(trial_dirs: tuple[Path, Path]) -> None:
+    _, merged = trial_dirs
+    result = json.loads((merged / "calibration.json").read_text(encoding="utf-8"))
+    assert result["codeDigest"] == calibrate_x1.code_digest()
+    assert result["environment"] == calibrate_x1.environment()
+    md = (merged / "calibration.md").read_text(encoding="utf-8")
+    assert f"Code digest: {calibrate_x1.code_digest()}" in md
+    assert "Environment: python " in md and f"numpy {np.__version__}" in md
+
+
+def _edit_records(directory: Path, edit: Any, only: int | None = None) -> None:
+    for i in range(2):
+        if only is not None and i != only:
+            continue
+        path = directory / f"shard-{i}-of-2.json"
+        record = json.loads(path.read_text(encoding="utf-8"))
+        edit(record)
+        path.write_text(json.dumps(record), encoding="utf-8")
+
+
+def _shards_copy(trial_dirs: tuple[Path, Path], tmp_path: Path, name: str) -> Path:
+    target = tmp_path / name
+    shutil.copytree(trial_dirs[0], target)
+    return target
+
+
+def test_merge_refuses_shards_made_by_other_code(trial_dirs: tuple[Path, Path], tmp_path: Path) -> None:
+    other = _shards_copy(trial_dirs, tmp_path, "other-code")
+    _edit_records(other, lambda r: r.update(codeDigest="0" * 64))
+    with pytest.raises(CalibrationError, match="the code that made the shards is not the code that merges them"):
+        calibrate_x1.merge(other)
+    assert not (other / "calibration.json").exists() and not (other / "calibration.md").exists()
+    mixed = _shards_copy(trial_dirs, tmp_path, "mixed-code")
+    _edit_records(mixed, lambda r: r.update(codeDigest="1" * 64), only=1)
+    with pytest.raises(CalibrationError, match="shard 1 differs from shard 0 in codeDigest"):
+        calibrate_x1.merge(mixed)
+
+
+def test_merge_refuses_shards_without_the_provenance_keys(trial_dirs: tuple[Path, Path], tmp_path: Path) -> None:
+    for key in ("codeDigest", "environment"):
+        for only in (None, 1):
+            broken = _shards_copy(trial_dirs, tmp_path, f"no-{key}-{only}")
+            _edit_records(broken, lambda r, key=key: r.pop(key), only=only)
+            with pytest.raises(CalibrationError, match=f"no valid {key}"):
+                calibrate_x1.merge(broken)
+    bad_forms = {
+        "codeDigest": ["", "A" * 64, "a" * 63, 5, None],
+        "environment": [{}, {"python": "3.12"}, "linux", {**calibrate_x1.environment(), "extra": "x"}, None],
+    }
+    for key, values in bad_forms.items():
+        for n, value in enumerate(values):
+            broken = _shards_copy(trial_dirs, tmp_path, f"bad-{key}-{n}")
+            _edit_records(broken, lambda r, key=key, value=value: r.update({key: value}))
+            with pytest.raises(CalibrationError, match=f"no valid {key}"):
+                calibrate_x1.merge(broken)
+
+
+def test_merge_refuses_shards_made_in_different_environments(trial_dirs: tuple[Path, Path], tmp_path: Path) -> None:
+    broken = _shards_copy(trial_dirs, tmp_path, "environments")
+    _edit_records(broken, lambda r: r.update(environment={**r["environment"], "numpy": "0.0.1"}), only=1)
+    with pytest.raises(CalibrationError, match="shard 1 differs from shard 0 in environment"):
+        calibrate_x1.merge(broken)
+
+
+def test_a_directory_refuses_a_shard_of_other_code_or_another_environment(tmp_path: Path) -> None:
+    rev = _revision(tmp_path)
+    for key, value in (("codeDigest", "b" * 64), ("environment", {**calibrate_x1.environment(), "numpy": "0.0.1"})):
+        out = tmp_path / f"dir-{key}"
+        out.mkdir()
+        meta = calibrate_x1._meta("trial", 5, 1, 2, 2, SMOKE_DRAWS, "a" * 40)
+        (out / "shard-1-of-2.json").write_text(json.dumps({**meta, key: value}), encoding="utf-8")
+        with pytest.raises(CalibrationError, match=f"another {key}"):
+            calibrate_x1.run_trial(out, 5, 2, 0, 2, draws=SMOKE_DRAWS, revision_file=rev)
+        assert not (out / "shard-0-of-2.json").exists()
+
+
+def _write_trial_pair(
+    out: Path, edit: Any | None = None, view_edit: Any | None = None, draws: int = SMOKE_DRAWS, total: int = 4
+) -> None:
+    """Two hand-made trial shards of `total` panels with honest p values of 0.5 and figures of 0."""
+    out.mkdir(parents=True, exist_ok=True)
+    for i in range(2):
+        panels = calibrate_x1.expected_panels(i, 2, total)
+        meta = calibrate_x1._meta("trial", 5, i, 2, total, draws, "a" * 40)
+        pb, ps, st = (np.full((4, len(panels), 100), v) for v in (0.5, 0.5, 0.0))
+        vpb, vps, vst = (np.full((2, len(panels), 100), v) for v in (0.5, 0.5, 0.0))
+        if i == 0 and edit is not None:
+            edit(pb, ps, st)
+        if i == 0 and view_edit is not None:
+            view_edit(vpb, vps, vst)
+        calibrate_x1.write_shard(out, meta, panels, pb, ps, st, panels, vpb, vps, vst)
+
+
+def test_honest_hand_made_trial_shards_merge(tmp_path: Path) -> None:
+    _write_trial_pair(tmp_path / "honest")
+    result = calibrate_x1.merge(tmp_path / "honest")
+    assert result["verdict"] == "trial"
+    nan_ok = tmp_path / "nan-ok"
+
+    def no_figure(pb: np.ndarray, ps: np.ndarray, st: np.ndarray) -> None:
+        pb[1, 1, 3] = ps[1, 1, 3] = st[1, 1, 3] = np.nan
+        pb[0, 0, 0] = ps[0, 0, 0] = 1 / (SMOKE_DRAWS + 1)
+        pb[0, 0, 1] = ps[0, 0, 1] = 1.0
+
+    _write_trial_pair(nan_ok, no_figure)
+    assert calibrate_x1.merge(nan_ok)["verdict"] == "trial"
+
+
+INCONSISTENT = {
+    "finite figure, NaN p_boot": lambda pb, ps, st: pb.__setitem__((1, 1, 3), np.nan),
+    "finite figure, NaN p_sign": lambda pb, ps, st: ps.__setitem__((1, 1, 3), np.nan),
+    "NaN figure, finite p": lambda pb, ps, st: st.__setitem__((1, 1, 3), np.nan),
+    "NaN figure and p_boot, finite p_sign": lambda pb, ps, st: (
+        pb.__setitem__((1, 1, 3), np.nan),
+        st.__setitem__((1, 1, 3), np.nan),
+    ),
+    "p_boot of 0": lambda pb, ps, st: pb.__setitem__((1, 1, 3), 0.0),
+    "p_sign of 0": lambda pb, ps, st: ps.__setitem__((1, 1, 3), 0.0),
+    "p_boot above 1": lambda pb, ps, st: pb.__setitem__((1, 1, 3), 1.5),
+    "p_sign above 1": lambda pb, ps, st: ps.__setitem__((1, 1, 3), 1.0000001),
+    "p_boot below 1 over draws plus 1": lambda pb, ps, st: pb.__setitem__((1, 1, 3), 0.5 / (SMOKE_DRAWS + 1)),
+    "p_sign below 1 over draws plus 1": lambda pb, ps, st: ps.__setitem__((1, 1, 3), 0.009),
+    "negative p": lambda pb, ps, st: pb.__setitem__((1, 1, 3), -0.5),
+    "infinite p": lambda pb, ps, st: pb.__setitem__((1, 1, 3), np.inf),
+    "infinite figure with infinite p": lambda pb, ps, st: (
+        pb.__setitem__((1, 1, 3), np.inf),
+        ps.__setitem__((1, 1, 3), np.inf),
+        st.__setitem__((1, 1, 3), np.inf),
+    ),
+}
+
+
+@pytest.mark.parametrize("case", list(INCONSISTENT))
+def test_merge_refuses_an_inconsistent_p_or_figure(case: str, tmp_path: Path) -> None:
+    out = tmp_path / "bad"
+    _write_trial_pair(out, INCONSISTENT[case])
+    # Panel index 2 is the second panel of shard 0.
+    with pytest.raises(
+        CalibrationError,
+        match=r"shard-0-of-2\.npz holds an inconsistent p value or figure at combo 1, panel 2, setting 3",
+    ):
+        calibrate_x1.merge(out)
+    assert not (out / "calibration.json").exists() and not (out / "calibration.md").exists()
+
+
+@pytest.mark.parametrize("case", list(INCONSISTENT))
+def test_merge_refuses_an_inconsistent_p_or_figure_in_the_view(case: str, tmp_path: Path) -> None:
+    out = tmp_path / "bad-view"
+    _write_trial_pair(out, view_edit=INCONSISTENT[case])
+    with pytest.raises(
+        CalibrationError, match=r"holds an inconsistent p value or figure at view combo 1, panel 2, setting 3"
+    ):
+        calibrate_x1.merge(out)
+
+
+def test_an_inconsistent_value_reports_the_first_one_by_combo_panel_setting(tmp_path: Path) -> None:
+    def two(pb: np.ndarray, ps: np.ndarray, st: np.ndarray) -> None:
+        pb[2, 0, 5] = 1.5
+        pb[1, 1, 9] = 1.5
+        pb[1, 1, 7] = 1.5
+
+    out = tmp_path / "first"
+    _write_trial_pair(out, two)
+    with pytest.raises(CalibrationError, match="combo 1, panel 2, setting 7"):
+        calibrate_x1.merge(out)
+
+
+def test_merge_writes_neither_file_when_either_text_fails(
+    trial_dirs: tuple[Path, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refuse(*args: Any, **kwargs: Any) -> Any:
+        raise ValueError("cannot serialise")
+
+    class JsonThatFails:
+        loads = staticmethod(json.loads)
+        dumps = staticmethod(refuse)
+
+    for name, attribute, value in (
+        ("markdown", "render_markdown", refuse),
+        ("json", "json", JsonThatFails),
+    ):
+        broken = _shards_copy(trial_dirs, tmp_path, f"write-{name}")
+        with monkeypatch.context() as patch:
+            patch.setattr(calibrate_x1, attribute, value)
+            with pytest.raises(ValueError, match="cannot serialise"):
+                calibrate_x1.merge(broken)
+        assert not (broken / "calibration.md").exists() and not (broken / "calibration.json").exists()
+        assert sorted(p.name for p in broken.iterdir()) == [
+            "shard-0-of-2.json",
+            "shard-0-of-2.npz",
+            "shard-1-of-2.json",
+            "shard-1-of-2.npz",
+        ]
+        assert calibrate_x1.merge(broken)["verdict"] == "trial"
+        assert (broken / "calibration.md").is_file() and (broken / "calibration.json").is_file()
+
+
+def test_only_canonical_shard_names_are_read(trial_dirs: tuple[Path, Path], tmp_path: Path) -> None:
+    for name, source in (
+        ("shard-00-of-2.json", "shard-0-of-2.json"),
+        ("shard-0-of-02.json", "shard-0-of-2.json"),
+        ("shard-x-of-2.npz", "shard-0-of-2.npz"),
+        ("shard-01-of-2.npz", "shard-1-of-2.npz"),
+        ("shard-1-of-0.json", "shard-1-of-2.json"),
+    ):
+        broken = _shards_copy(trial_dirs, tmp_path, f"name-{name}")
+        shutil.copy(broken / source, broken / name)
+        with pytest.raises(CalibrationError, match=f"{name} is not a canonical shard file name"):
+            calibrate_x1.merge(broken)
+        assert not (broken / "calibration.json").exists()
+    # A run of one shard refuses the same stray files before any panel.
+    rev = _revision(tmp_path)
+    out = tmp_path / "stray"
+    out.mkdir()
+    (out / "shard-00-of-2.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(CalibrationError, match="not a canonical shard file name"):
+        calibrate_x1.run_trial(out, 5, 2, 0, 2, draws=SMOKE_DRAWS, revision_file=rev)
+    for good in ("shard-0-of-1.json", "shard-10-of-12.json", "shard-0-of-10.npz"):
+        assert (calibrate_x1.SHARD_RE if good.endswith(".json") else calibrate_x1.SHARD_NPZ_RE).fullmatch(good)
 
 
 # 5. The bootstrap indices as the command calls them
