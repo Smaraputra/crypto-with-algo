@@ -1,0 +1,135 @@
+"""Command line of horizon-zf1, stage A: the return-free checks and the spread record.
+
+Subcommands: `schema` (C1), `fees` (C2 and C3), `clock` (C4 and C6), `accounts` (C7), `copy` (C9), `spread` (C11).
+Each writes its JSON record to `--out` and prints one line, the path and the sha256 of what it wrote, separated by a
+tab, and nothing else. Errors go to stderr with exit code 2. `copy` exits 1 after writing its record when the copy
+differs from the listing. No subcommand reads a price from the archive, and none of the later stage exists here.
+
+Run: python -m horizon.zf1.run fees --archive-root ARCHIVE --markets markets.json --days 2025-01-17:2025-01-31 --out OUT
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import sys
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+from horizon.zf1 import checks, data, spread
+from horizon.zf1.data import DataError
+
+STUDY = "horizon-zf1"
+STAGE = "A"
+
+
+def _envelope(check: str, arguments: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
+    return {"study": STUDY, "stage": STAGE, "check": check, "arguments": arguments, "result": result}
+
+
+def _emit(out: Path, payload: dict[str, Any]) -> None:
+    digest = data.write_json_atomic(out, payload)
+    sys.stdout.write(f"{out}\t{digest}\n")
+
+
+def _columns(args: argparse.Namespace) -> checks.Columns:
+    return checks.Columns(maker_fee=args.maker_fee_column, taker_fee=args.taker_fee_column, clock=args.clock_column)
+
+
+def _common(sub: argparse.ArgumentParser, *, archive: bool = True) -> None:
+    if archive:
+        sub.add_argument("--archive-root", required=True, type=Path)
+    sub.add_argument("--days", default=None, help="FIRST:LAST inclusive ISO dates, default 2025-01-17:2026-06-30")
+    sub.add_argument("--out", required=True, type=Path)
+
+
+def _column_args(sub: argparse.ArgumentParser) -> None:
+    sub.add_argument("--markets", required=True, type=Path)
+    sub.add_argument("--maker-fee-column", default=data.DEFAULT_MAKER_FEE)
+    sub.add_argument("--taker-fee-column", default=data.DEFAULT_TAKER_FEE)
+    sub.add_argument("--clock-column", default=data.DEFAULT_CLOCK)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="horizon.zf1.run", description=__doc__.splitlines()[0])
+    subs = parser.add_subparsers(dest="command", required=True)
+    _common(subs.add_parser("schema", help="C1: footer schema and null counts"))
+    for name, text in (
+        ("fees", "C2 and C3: fee values and class stability"),
+        ("clock", "C4 and C6: clock and taker orders"),
+        ("accounts", "C7: account ids"),
+    ):
+        sub = subs.add_parser(name, help=text)
+        _common(sub)
+        _column_args(sub)
+    copy = subs.add_parser("copy", help="C9: day files against the production listing")
+    _common(copy)
+    copy.add_argument("--listing", required=True, type=Path)
+    sp = subs.add_parser("spread", help="C11: the spread record from the fold")
+    _common(sp, archive=False)
+    sp.add_argument("--fold-root", required=True, type=Path)
+    sp.add_argument("--manifest", required=True, type=Path)
+    sp.add_argument("--manifest-sha256", required=True)
+    sp.add_argument("--markets", required=True, type=Path)
+    sp.add_argument("--span-first", required=True, help="the first judged Monday (ISO date)")
+    return parser
+
+
+def run(argv: Sequence[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    days = data.parse_days(args.days)
+    arguments = {"days": f"{days[0].isoformat()}:{days[-1].isoformat()}"}
+    if args.command == "schema":
+        result = checks.check_schema(args.archive_root, days)
+        _emit(args.out, _envelope("C1", arguments, result))
+        return 0
+    if args.command in ("fees", "clock", "accounts"):
+        markets, markets_sha = data.read_markets(args.markets)
+        cols = _columns(args)
+        arguments.update(
+            {"markets_sha256": markets_sha, "maker_fee_column": cols.maker_fee, "taker_fee_column": cols.taker_fee}
+        )
+        arguments["clock_column"] = cols.clock
+        if args.command == "fees":
+            _emit(
+                args.out, _envelope("C2 and C3", arguments, checks.check_fees(args.archive_root, days, markets, cols))
+            )
+        elif args.command == "clock":
+            _emit(
+                args.out, _envelope("C4 and C6", arguments, checks.check_clock(args.archive_root, days, markets, cols))
+            )
+        else:
+            _emit(args.out, _envelope("C7", arguments, checks.check_accounts(args.archive_root, days, markets, cols)))
+        return 0
+    if args.command == "copy":
+        result = checks.check_copy(args.archive_root, args.listing, days)
+        arguments["listing_file"] = args.listing.name
+        _emit(args.out, _envelope("C9", arguments, result))
+        return 0 if result["ok"] else 1
+    if args.command == "spread":
+        span_first = dt.date.fromisoformat(args.span_first)
+        path, digest = spread.run_spread(
+            args.fold_root,
+            args.manifest,
+            args.markets,
+            args.out,
+            manifest_sha256=args.manifest_sha256,
+            span_first=span_first,
+            days=days,
+        )
+        sys.stdout.write(f"{path}\t{digest}\n")
+        return 0
+    raise DataError(f"unknown command {args.command}")
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    try:
+        return run(argv)
+    except (DataError, ValueError) as exc:
+        sys.stderr.write(f"horizon-zf1: {exc}\n")
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())
