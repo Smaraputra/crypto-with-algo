@@ -26,7 +26,8 @@
 # exactly sized .part, accepted without a response of this run: hashed and kept, no network check),
 # n/a-head-only (written by "head"; a line of a pull is never replaced by "head").
 # The evidence files of a day (.part.etag, .part.hdr) are removed only after its sums line and its
-# sidecar line are written, so an interrupted run can still record the ETag on the next run.
+# sidecar line are written, so an interrupted run can still record the ETag on the next run. When a
+# day has such evidence its sidecar line is always rewritten, whatever line it had (n/a-head-only, MISMATCH).
 #
 # MISMATCH-LOG.tsv (append only, mode 600): one line per MD5 mismatch, tab separated: UTC time, date,
 # expected bytes, got bytes, ETag, md5 of the received bytes. A later match for the day does not remove
@@ -451,6 +452,8 @@ prepare_dest() {
 
   if [[ "$MODE" != "verify" ]]; then
     make_dest_dirs "$real"
+    # Before anything in it is changed: the destination must still be where it was approved.
+    recheck_dest
     chmod 700 "$real" || { echo "cannot set mode 700 on the destination: $real" >&2; exit 2; }
     recheck_dest
     # Only the agreed parent itself ($HOME/lighter-archive) is chmodded when it already existed. The mode of
@@ -468,6 +471,8 @@ prepare_dest() {
 # ---------------------------------------------------------------------------------------------
 
 take_lock() {
+  # First of all: nothing is created or removed in the destination unless it is still where it was approved.
+  recheck_dest
   if [[ "${LIGHTER_ARCHIVE_LOCK:-auto}" != "mkdir" ]] && command -v flock >/dev/null 2>&1; then
     # fd 9 stays open for the whole run and is inherited by every curl, so an orphaned curl keeps the lock.
     exec 9>"$LOCK_FILE"
@@ -702,7 +707,9 @@ run_pull() {
         local have_line verdict="n/a-preexisting"
         have_line=$(header_md5 "$d")
         load_evidence "$hdr_file" "$etag_file"
-        if [[ -z "$have_line" && "$EV_ETAG" != "-" ]]; then
+        # Evidence of the source (an ETag left by a run that was killed after the rename) is always judged and
+        # always recorded, whatever line the day has: a line written by head or by an earlier mismatch is replaced.
+        if [[ "$EV_ETAG" != "-" ]]; then
           verdict=$(md5_verdict "$fpath" "$EV_ETAG")
           if [[ "$verdict" == "MISMATCH" ]]; then
             echo "MD5 MISMATCH ${d} etag ${EV_ETAG}"
@@ -724,7 +731,8 @@ run_pull() {
           h=$(compute_sha256 "$fpath")
           set_sum "$fname" "$h"
         fi
-        if [[ -z "$have_line" ]]; then
+        # With no evidence a line that exists is kept and a day without one is recorded as n/a-preexisting.
+        if [[ "$EV_ETAG" != "-" || -z "$have_line" ]]; then
           set_header_line "$d" "$EV_LEN" "$EV_ETAG" "$EV_LM" "$verdict"
         fi
         rm -f "$etag_file" "$hdr_file"

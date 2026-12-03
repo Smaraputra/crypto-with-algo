@@ -1846,4 +1846,170 @@ describe('lighter-archive-pull.sh destination, modes, head, lock, evidence', { t
       expect(modeOf(join(env.destDir, n)), n).toBe(0o600);
     }
   });
+
+  function installSidecarKillStub(env: TestEnv): void {
+    // The rename of the sidecar fails while STUB_MV_DIE is set: a run killed right after the sums line.
+    writeFileSync(
+      join(env.binDir, 'mv'),
+      [
+        '#!/bin/sh',
+        'for a; do last="$a"; done',
+        'case "$last" in',
+        '  *SOURCE-HEADERS.tsv) if [ -n "$STUB_MV_DIE" ]; then exit 1; fi ;;',
+        'esac',
+        'exec /bin/mv "$@"',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    chmodSync(join(env.binDir, 'mv'), 0o755);
+  }
+
+  it('54. round 4 item 1a: after head, a pull killed between the rename and the sidecar line still records the ETag as match', () => {
+    const env = setupEnv(THREE_DAYS);
+    const sources = stageSources(env);
+    installSidecarKillStub(env);
+    expect(runScript(env, 'head', env.destDir).status).toBe(0);
+    expect(sourceHeaderRows(env.destDir).map((r) => r[4])).toEqual(['n/a-head-only', 'n/a-head-only', 'n/a-head-only']);
+
+    const killed = runScript(env, 'pull', env.destDir, { STUB_MV_DIE: '1' });
+    expect(killed.status).toBe(1);
+    const f1 = join(env.destDir, `date=${DAY1}.trades.parquet`);
+    expect(existsSync(f1)).toBe(true);
+    expect(existsSync(`${f1}.part.etag`)).toBe(true);
+    expect(sourceHeaderRows(env.destDir)[0][4]).toBe('n/a-head-only');
+
+    const next = runScript(env, 'pull', env.destDir);
+    expect(next.status).toBe(0);
+    expect(lastNonEmptyLine(next.stdout)).toBe('PULL_EXIT 0');
+    const rows = sourceHeaderRows(env.destDir);
+    expect(rows[0][4]).toBe('match');
+    expect(rows[0][2]).toBe(`"${md5Hex(sources.get(DAY1)!)}"`);
+    expect(rows.map((r) => r[4])).toEqual(['match', 'match', 'match']);
+    expect(readdirSync(env.destDir).filter((n) => /\.(part|etag|hdr)$/.test(n))).toEqual([]);
+  });
+
+  it('55. round 4 item 1b: a day that mismatched and was retried well, with the retry killed before the sidecar line, ends as match without SOURCE_MISMATCH, log and .bad kept', () => {
+    const env = setupEnv(THREE_DAYS);
+    stageSources(env);
+    installSidecarKillStub(env);
+    writeFileSync(join(env.srcDir, `date=${DAY2}.etag`), `"${'0'.repeat(32)}"`);
+    expect(runScript(env, 'pull', env.destDir).status).toBe(1);
+    const base = join(env.destDir, `date=${DAY2}.trades.parquet`);
+    expect(existsSync(`${base}.bad`)).toBe(true);
+    expect(sourceHeaderRows(env.destDir).find((r) => r[0] === DAY2)?.[4]).toBe('MISMATCH');
+
+    rmSync(join(env.srcDir, `date=${DAY2}.etag`));
+    const killed = runScript(env, 'pull', env.destDir, { STUB_MV_DIE: '1' });
+    expect(killed.status).toBe(1);
+    expect(existsSync(base)).toBe(true);
+    expect(sourceHeaderRows(env.destDir).find((r) => r[0] === DAY2)?.[4]).toBe('MISMATCH');
+
+    const next = runScript(env, 'pull', env.destDir);
+    expect(next.status).toBe(0);
+    expect(next.stdout).not.toContain('SOURCE_MISMATCH');
+    expect(lastNonEmptyLine(next.stdout)).toBe('PULL_EXIT 0');
+    expect(sourceHeaderRows(env.destDir).map((r) => r[4])).toEqual(['match', 'match', 'match']);
+    const ver = runScript(env, 'verify', env.destDir);
+    expect(ver.status).toBe(0);
+    expect(ver.stdout).not.toContain('SOURCE_MISMATCH');
+    expect(existsSync(`${base}.bad`)).toBe(true);
+    expect(readFileSync(join(env.destDir, 'MISMATCH-LOG.tsv'), 'utf8').trim().split('\n')).toHaveLength(1);
+    expect(readdirSync(env.destDir).filter((n) => /\.(part|etag|hdr)$/.test(n))).toEqual([]);
+  });
+
+  it('56. round 4 item 1c: with no evidence an existing line is kept and a day without a line gets n/a-preexisting', () => {
+    const env = setupEnv(THREE_DAYS);
+    stageSources(env);
+    expect(runScript(env, 'pull', env.destDir).status).toBe(0);
+    const file = join(env.destDir, 'SOURCE-HEADERS.tsv');
+    const rows = sourceHeaderRows(env.destDir);
+    rows[0][4] = 'n/a-head-only';
+    const kept = rows.filter((r) => r[0] !== DAY2);
+    writeFileSync(file, `${kept.map((r) => r.join('\t')).join('\n')}\n`, { mode: 0o600 });
+    expect(readdirSync(env.destDir).filter((n) => /\.(part|etag|hdr)$/.test(n))).toEqual([]);
+
+    const res = runScript(env, 'pull', env.destDir);
+    expect(res.status).toBe(0);
+    const after = sourceHeaderRows(env.destDir);
+    expect(after.find((r) => r[0] === DAY1)?.[4]).toBe('n/a-head-only');
+    expect(after.find((r) => r[0] === DAY2)?.[4]).toBe('n/a-preexisting');
+    expect(after.find((r) => r[0] === DAY3)?.[4]).toBe('match');
+  });
+
+  it('57. round 4 item 2a: a destination swapped for a link into a refused tree before the chmod is caught before the chmod, the target mode stays', () => {
+    const env = setupEnv(THREE_DAYS);
+    stageSources(env);
+    const refusedTree = join(env.home, 'sandbox', 'data');
+    mkdirSync(refusedTree, { recursive: true });
+    chmodSync(refusedTree, 0o755);
+    mkdirSync(env.destDir, { recursive: true });
+    // The account lookup runs after the destination was resolved and before anything is created or chmodded.
+    writeFileSync(
+      join(env.binDir, 'getent'),
+      [
+        '#!/bin/sh',
+        'if [ ! -L "$STUB_SWAP" ]; then',
+        '  /bin/mv "$STUB_SWAP" "$STUB_SWAP.moved" && ln -s "$STUB_INTO" "$STUB_SWAP"',
+        'fi',
+        'echo "stub:x:1000:1000::$STUB_HOME:/bin/sh"',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    chmodSync(join(env.binDir, 'getent'), 0o755);
+
+    const res = runScript(env, 'pull', env.destDir, {
+      STUB_SWAP: env.destDir,
+      STUB_INTO: refusedTree,
+      STUB_HOME: env.home,
+    });
+    expect(res.status).toBe(2);
+    expect(res.stderr).toContain('destination moved after it was approved');
+    expect(modeOf(refusedTree)).toBe(0o755);
+    expect(readdirSync(refusedTree)).toEqual([]);
+    expect(readCurlCalls(env.curlLog)).toHaveLength(0);
+  });
+
+  it('58. round 4 item 2b: a destination swapped for a link before the lock is caught first, no lock file is made and a lock folder in the refused tree is untouched, in both lock modes', () => {
+    for (const lockMode of ['auto', 'mkdir']) {
+      const env = setupEnv(THREE_DAYS);
+      stageSources(env);
+      writeFileSync(join(env.binDir, 'flock'), '#!/bin/sh\nexit 0\n', 'utf8');
+      chmodSync(join(env.binDir, 'flock'), 0o755);
+      const refusedTree = join(env.home, 'sandbox', 'data');
+      mkdirSync(join(refusedTree, '.lock'), { recursive: true });
+      const deadPid = String(spawnSync(process.execPath, ['-e', '0']).pid);
+      writeFileSync(join(refusedTree, '.lock', 'pid'), deadPid);
+      mkdirSync(env.destDir, { recursive: true });
+      // The chmod of the agreed parent is the last step of the destination setup, right before the lock.
+      writeFileSync(
+        join(env.binDir, 'chmod'),
+        [
+          '#!/bin/sh',
+          'for a; do last="$a"; done',
+          'if [ "$last" = "$STUB_TRIGGER" ] && [ ! -L "$STUB_SWAP" ]; then',
+          '  /bin/mv "$STUB_SWAP" "$STUB_SWAP.moved" && ln -s "$STUB_INTO" "$STUB_SWAP"',
+          'fi',
+          'exec /bin/chmod "$@"',
+          '',
+        ].join('\n'),
+        'utf8',
+      );
+      chmodSync(join(env.binDir, 'chmod'), 0o755);
+
+      const res = runScript(env, 'pull', env.destDir, {
+        LIGHTER_ARCHIVE_LOCK: lockMode,
+        STUB_TRIGGER: join(env.home, 'lighter-archive'),
+        STUB_SWAP: env.destDir,
+        STUB_INTO: refusedTree,
+      });
+      expect(res.status, lockMode).toBe(2);
+      expect(res.stderr, lockMode).toContain('destination moved after it was approved');
+      expect(existsSync(join(refusedTree, '.lock.flock')), lockMode).toBe(false);
+      expect(readdirSync(refusedTree), lockMode).toEqual(['.lock']);
+      expect(readFileSync(join(refusedTree, '.lock', 'pid'), 'utf8'), lockMode).toBe(deadPid);
+      expect(readCurlCalls(env.curlLog), lockMode).toHaveLength(0);
+    }
+  });
 });
