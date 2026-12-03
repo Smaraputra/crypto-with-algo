@@ -592,7 +592,8 @@ describe('lighter-archive-pull.sh', { timeout: 30_000 }, () => {
     expect(res.stdout).toContain('days=3 present=1 downloaded=2 failed=0');
     expect(lastNonEmptyLine(res.stdout)).toBe('PULL_EXIT 0');
 
-    expect(existsSync(join(env.destDir, `date=${THREE_DAYS[0].date}.trades.parquet.bad`))).toBe(false);
+    // The refused file is evidence: it stays after the successful re-fetch.
+    expect(readFileSync(join(env.destDir, `date=${THREE_DAYS[0].date}.trades.parquet.bad`))).toEqual(badDay1);
     expect(readFileSync(join(env.destDir, `date=${THREE_DAYS[0].date}.trades.parquet`))).toEqual(
       sources.get(THREE_DAYS[0].date),
     );
@@ -629,13 +630,12 @@ describe('lighter-archive-pull.sh', { timeout: 30_000 }, () => {
 
     const sumsPath = join(env.destDir, 'SHA256SUMS');
     const origSums = readFileSync(sumsPath, 'utf8');
-    const sortedSums = `${origSums.trimEnd().split('\n').sort().join('\n')}\n`;
-    const expectedSumsSha = sha256Hex(sortedSums);
     const totalBytes = THREE_DAYS.reduce((acc, d) => acc + d.bytes, 0);
 
     const ok = runScript(env, 'verify', env.destDir);
     expect(ok.status).toBe(0);
-    expect(ok.stdout).toContain(`files=3 bytes=${totalBytes} sums_sha256=${expectedSumsSha} free_gib=10`);
+    expect(ok.stdout).toContain(`files=3 bytes=${totalBytes} free_gib=10 days_sha256=`);
+    expect(ok.stdout).not.toContain('sums_sha256=');
     expect(lastNonEmptyLine(ok.stdout)).toBe('VERIFY_EXIT 0');
     expect(readCurlCalls(env.curlLog)).toHaveLength(0);
 
@@ -823,9 +823,13 @@ describe('lighter-archive-pull.sh', { timeout: 30_000 }, () => {
 
     const res = runScript(env, 'verify', env.destDir);
     expect(res.status).toBe(1);
-    for (const word of ['PART ', 'BAD ', 'TEMP ', 'LOCKED', 'SUMS_DUPLICATE', 'SUMS_MALFORMED', 'SUMS_EXTRA']) {
+    for (const word of ['PART ', 'TEMP ', 'LOCKED', 'SUMS_DUPLICATE', 'SUMS_MALFORMED', 'SUMS_EXTRA']) {
       expect(res.stdout, word).toContain(word);
     }
+    // A kept .bad file is a note, not a problem.
+    expect(res.stdout).toContain(`NOTE kept refused file ${d0}.bad`);
+    expect(res.stdout).not.toMatch(/^BAD /m);
+    expect(res.stdout).toContain('bad_files_kept=1');
     expect(lastNonEmptyLine(res.stdout)).toBe('VERIFY_EXIT 1');
   });
 
@@ -993,7 +997,10 @@ describe('lighter-archive-pull.sh destination, modes, head, lock, evidence', { t
     symlinkSync(env.home, homeLink);
     const viaLink = runScript(env, 'pull', join(homeLink, 'sandbox', 'x'), { HOME: homeLink });
     expect(viaLink.status).toBe(2);
-    expect(existsSync(join(target, 'x'))).toBe(false);
+    // The destination named <HOME>/sandbox/x: that very folder must not have been created.
+    expect(existsSync(join(env.home, 'sandbox', 'x'))).toBe(false);
+    expect(existsSync(join(homeLink, 'sandbox', 'x'))).toBe(false);
+    expect(readdirSync(join(env.home, 'sandbox')).sort()).toEqual(['data']);
     const okViaLink = runScript(env, 'pull', join(homeLink, 'lighter-archive', 'e1'), { HOME: homeLink });
     expect(okViaLink.status).toBe(0);
     expect(existsSync(join(env.home, 'lighter-archive', 'e1', `date=${DAY1}.trades.parquet`))).toBe(true);
@@ -1273,13 +1280,19 @@ describe('lighter-archive-pull.sh destination, modes, head, lock, evidence', { t
     const before = runScript(env, 'verify', env.destDir);
     expect(before.status).toBe(1);
     expect(before.stdout).toContain(`PART date=${DAY1}.trades.parquet.part.hdr`);
+    expect(before.stdout).not.toMatch(/^BAD /m);
 
     const res = runScript(env, 'pull', env.destDir);
     expect(res.status).toBe(0);
     expect(lastNonEmptyLine(res.stdout)).toBe('PULL_EXIT 0');
     expect(readCurlCalls(env.curlLog)).toHaveLength(0);
-    expect(readdirSync(env.destDir).filter((n) => /\.(part|etag|hdr|bad)$|\.tmp\./.test(n))).toEqual([]);
-    expect(runScript(env, 'verify', env.destDir).status).toBe(0);
+    expect(readdirSync(env.destDir).filter((n) => /\.(part|etag|hdr)$|\.tmp\./.test(n))).toEqual([]);
+    // The .bad file is evidence and is kept, without failing the pull or the check.
+    expect(readFileSync(`${f1}.bad`, 'utf8')).toBe('old');
+    const after = runScript(env, 'verify', env.destDir);
+    expect(after.status).toBe(0);
+    expect(after.stdout).toContain(`NOTE kept refused file date=${DAY1}.trades.parquet.bad`);
+    expect(after.stdout).toContain('bad_files_kept=1');
   });
 
   it('34. S5: every curl call (pull, resume, restart from zero, head) starts with -q and carries the protocol and proxy options', () => {
@@ -1346,9 +1359,9 @@ describe('lighter-archive-pull.sh destination, modes, head, lock, evidence', { t
     expect(vlines[vlines.length - 2]).toBe(`SUMS_SHA256 ${sumsSha}`);
   });
 
-  it('36. S1: an ETag that is a plain MD5 and does not match fails the day (.bad, failure, reported), a retry fixes it', () => {
+  it('36. S1 and S5b: an ETag that is a plain MD5 and does not match fails the day (.bad, failure, log line, reported), a retry fixes it and keeps both records', () => {
     const env = setupEnv(THREE_DAYS);
-    stageSources(env);
+    const sources = stageSources(env);
     writeFileSync(join(env.srcDir, `date=${DAY2}.etag`), `"${'0'.repeat(32)}"`);
     const res = runScript(env, 'pull', env.destDir);
     expect(res.status).toBe(1);
@@ -1363,15 +1376,27 @@ describe('lighter-archive-pull.sh destination, modes, head, lock, evidence', { t
     const ver = runScript(env, 'verify', env.destDir);
     expect(ver.status).toBe(1);
     expect(ver.stdout).toContain(`SOURCE_MISMATCH ${DAY2}`);
-    expect(ver.stdout).toContain(`BAD date=${DAY2}.trades.parquet.bad`);
+    expect(ver.stdout).toContain(`NOTE kept refused file date=${DAY2}.trades.parquet.bad`);
     expect(ver.stdout).toContain('mismatch=1');
+    expect(ver.stdout).toContain('mismatch_log lines=1');
 
     rmSync(join(env.srcDir, `date=${DAY2}.etag`));
     const retry = runScript(env, 'pull', env.destDir);
     expect(retry.status).toBe(0);
-    expect(existsSync(join(env.destDir, `date=${DAY2}.trades.parquet.bad`))).toBe(false);
+    expect(existsSync(join(env.destDir, `date=${DAY2}.trades.parquet.bad`))).toBe(true);
     expect(sourceHeaderRows(env.destDir).find((r) => r[0] === DAY2)?.[4]).toBe('match');
-    expect(runScript(env, 'verify', env.destDir).status).toBe(0);
+    const log = readFileSync(join(env.destDir, 'MISMATCH-LOG.tsv'), 'utf8').trim().split('\n');
+    expect(log).toHaveLength(1);
+    const cols = log[0].split('\t');
+    expect(cols).toHaveLength(6);
+    expect(cols[0]).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$/);
+    expect(cols.slice(1, 5)).toEqual([DAY2, String(THREE_DAYS[1].bytes), String(THREE_DAYS[1].bytes), `"${'0'.repeat(32)}"`]);
+    expect(cols[5]).toBe(md5Hex(sources.get(DAY2)!));
+    expect(modeOf(join(env.destDir, 'MISMATCH-LOG.tsv'))).toBe(0o600);
+    const verAfter = runScript(env, 'verify', env.destDir);
+    expect(verAfter.status).toBe(0);
+    expect(verAfter.stdout).toContain(`NOTE kept refused file date=${DAY2}.trades.parquet.bad`);
+    expect(verAfter.stdout).toContain('mismatch_log lines=1');
   });
 
   it('37. S1: multipart and other ETags are recorded as n/a and do not fail the day or verify', () => {
@@ -1451,17 +1476,374 @@ describe('lighter-archive-pull.sh destination, modes, head, lock, evidence', { t
     expect(readCurlCalls(zero.curlLog)).toHaveLength(0);
   });
 
-  it('41. rulings 3 and 4: the script header and the CHANGELOG state the integrity wording and the nice run line', () => {
-    const header = readFileSync(SCRIPT, 'utf8').split('\n').slice(0, 40).join('\n').replace(/\n#\s*/g, ' ');
+  it('41. rulings 3 and 4 and minor 11: the script header and the CHANGELOG state the integrity wording, the nice run line and the ETag rule, and name no assistant', () => {
+    const header = readFileSync(SCRIPT, 'utf8').split('\n').slice(0, 90).join('\n').replace(/\n#\s*/g, ' ');
     expect(header).toContain('nice -n 19 ionice -c3 lighter-archive-pull.sh pull|verify|head <dest-dir>');
     expect(header).toContain(
       'sizes are checked against the production fold manifest of 2026-11-11 PLUS our own sha256 of the received bytes',
     );
     expect(header).toContain('NOT a hash against the source');
+    expect(header).toContain('is recorded as n/a-etag-not-md5 and not checked');
+    expect(header).toContain('the operator must read the ETag column of "head" before a pull');
     const changelog = readFileSync(join(dirname(dirname(__dirname)), 'changelogs', 'CHANGELOG.md'), 'utf8');
-    const entry = changelog.slice(changelog.indexOf('a downloader for the public Lighter trade archive'));
-    expect(entry.slice(0, 6000)).toContain('nice -n 19 ionice -c3 lighter-archive-pull.sh pull');
-    expect(entry.slice(0, 6000)).toContain('NOT a hash against the source');
-    expect(entry.slice(0, 6000)).toContain('GiB');
+    const from = changelog.indexOf('a downloader for the public Lighter trade archive');
+    const entry = changelog.slice(from, changelog.indexOf('\n### ', from + 10));
+    expect(entry.slice(0, 9000)).toContain('nice -n 19 ionice -c3 lighter-archive-pull.sh pull');
+    expect(entry.slice(0, 9000)).toContain('NOT a hash against the source');
+    expect(entry.slice(0, 9000)).toContain('GiB');
+    expect(entry).toContain('Independent review');
+    expect(entry).toContain('n/a-etag-not-md5');
+    expect(entry).toContain('the operator must read the ETag column of `head` before a pull');
+    expect(entry).toContain('an exactly sized `.part`');
+    expect(entry).toContain('MISMATCH-LOG.tsv');
+    expect(entry).toContain('when no day failed');
+    // No wording that names an assistant, an AI or a model.
+    expect(entry).not.toMatch(/\b(Claude|assistant|AI|LLM|Opus|Sonnet|Codex|model)\b/i);
+    expect(readFileSync(SCRIPT, 'utf8')).not.toMatch(/\b(Claude|assistant|LLM|Opus|Sonnet|Codex)\b/i);
+  });
+
+  it('42. S1: a link swapped in while the destination is created is caught, the new folder is removed and nothing stays in the refused tree', () => {
+    const env = setupEnv(THREE_DAYS);
+    stageSources(env);
+    const parent = join(env.home, 'lighter-archive');
+    const refusedTree = join(env.home, 'sandbox', 'data');
+    mkdirSync(parent, { recursive: true });
+    mkdirSync(refusedTree, { recursive: true });
+    writeFileSync(
+      join(env.binDir, 'mkdir'),
+      [
+        '#!/bin/sh',
+        'for a; do last="$a"; done',
+        'if [ "$last" = "$STUB_MKDIR_TRIGGER" ]; then',
+        '  rmdir "$STUB_MKDIR_SWAP" && ln -s "$STUB_MKDIR_INTO" "$STUB_MKDIR_SWAP"',
+        'fi',
+        'exec /bin/mkdir "$@"',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    chmodSync(join(env.binDir, 'mkdir'), 0o755);
+
+    const res = runScript(env, 'pull', env.destDir, {
+      STUB_MKDIR_TRIGGER: env.destDir,
+      STUB_MKDIR_SWAP: parent,
+      STUB_MKDIR_INTO: refusedTree,
+    });
+    expect(res.status).toBe(2);
+    expect(res.stderr).toContain('destination moved while it was created');
+    expect(res.stderr).toContain('destination refused');
+    expect(lastNonEmptyLine(res.stdout)).toBe('PULL_EXIT 2');
+    expect(readdirSync(refusedTree)).toEqual([]);
+    expect(readCurlCalls(env.curlLog)).toHaveLength(0);
+  });
+
+  it('43. S1: a link swapped in after the lock was taken is caught, the lock is removed again and nothing stays in the refused tree', () => {
+    const env = setupEnv(THREE_DAYS);
+    stageSources(env);
+    const refusedTree = join(env.home, 'sandbox', 'data');
+    mkdirSync(refusedTree, { recursive: true });
+    mkdirSync(env.destDir, { recursive: true });
+    writeFileSync(
+      join(env.binDir, 'mkdir'),
+      [
+        '#!/bin/sh',
+        'for a; do last="$a"; done',
+        'if [ "$last" = "$STUB_MKDIR_TRIGGER" ]; then',
+        '  /bin/mv "$STUB_MKDIR_SWAP" "$STUB_MKDIR_SWAP.moved" && ln -s "$STUB_MKDIR_INTO" "$STUB_MKDIR_SWAP"',
+        'fi',
+        'exec /bin/mkdir "$@"',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    chmodSync(join(env.binDir, 'mkdir'), 0o755);
+
+    const res = runScript(env, 'pull', env.destDir, {
+      STUB_MKDIR_TRIGGER: join(env.destDir, '.lock'),
+      STUB_MKDIR_SWAP: env.destDir,
+      STUB_MKDIR_INTO: refusedTree,
+    });
+    expect(res.status).toBe(2);
+    expect(res.stderr).toContain('destination moved after it was approved');
+    expect(res.stderr).toContain('destination refused');
+    expect(readdirSync(refusedTree)).toEqual([]);
+    expect(readCurlCalls(env.curlLog)).toHaveLength(0);
+  });
+
+  it('44. S2: the refused trees apply to the home of the account as well as to HOME, also with the override, and a line says so', () => {
+    const env = setupEnv(THREE_DAYS);
+    stageSources(env);
+    const stubHome = join(env.root, 'stubhome');
+    writeFileSync(
+      join(env.binDir, 'getent'),
+      '#!/bin/sh\necho "$STUB_GETENT_LINE"\n',
+      'utf8',
+    );
+    chmodSync(join(env.binDir, 'getent'), 0o755);
+    const base = { STUB_GETENT_LINE: `stub:x:1000:1000::${stubHome}:/bin/sh` };
+
+    const dest = join(stubHome, 'sandbox', 'x');
+    const res = runScript(env, 'pull', dest, { ...base, LIGHTER_ARCHIVE_ALLOW_DEST: dest });
+    expect(res.status).toBe(2);
+    expect(res.stderr).toContain('destination refused');
+    expect(res.stdout).toContain(`note: HOME (${env.home}) is not the home folder of the account (${stubHome})`);
+    expect(existsSync(stubHome)).toBe(false);
+
+    // The home of the account itself, and a folder that contains it, are refused as well.
+    for (const d of [stubHome, env.root]) {
+      const r = runScript(env, 'pull', d, { ...base, LIGHTER_ARCHIVE_ALLOW_DEST: d });
+      expect(r.status, d).toBe(2);
+      expect(r.stderr, d).toContain('destination refused');
+    }
+    expect(existsSync(stubHome)).toBe(false);
+
+    // The agreed parent stays under HOME, and the agreed place still works.
+    const ok = runScript(env, 'pull', env.destDir, base);
+    expect(ok.status).toBe(0);
+
+    // When both homes are the same folder there is no note.
+    const same = runScript(env, 'verify', env.destDir, { STUB_GETENT_LINE: `stub:x:1000:1000::${env.home}:/bin/sh` });
+    expect(same.status).toBe(0);
+    expect(same.stdout).not.toContain('note: HOME');
+  });
+
+  it('45. S3: a flock run does not delete the lock folder of a live mkdir-mode run, and still clears one of a dead process', () => {
+    const env = setupEnv(THREE_DAYS);
+    stageSources(env);
+    writeFileSync(join(env.binDir, 'flock'), '#!/bin/sh\nexit 0\n', 'utf8');
+    chmodSync(join(env.binDir, 'flock'), 0o755);
+    const lockDir = join(env.destDir, '.lock');
+    mkdirSync(lockDir, { recursive: true });
+    writeFileSync(join(lockDir, 'pid'), String(process.pid));
+
+    const live = runScript(env, 'pull', env.destDir, { LIGHTER_ARCHIVE_LOCK: 'auto' });
+    expect(live.status).toBe(3);
+    expect(live.stderr).toContain('another run holds lock');
+    expect(lastNonEmptyLine(live.stdout)).toBe('PULL_EXIT 3');
+    expect(readFileSync(join(lockDir, 'pid'), 'utf8')).toBe(String(process.pid));
+    expect(readCurlCalls(env.curlLog)).toHaveLength(0);
+
+    // The reverse order stays refused: the mkdir lock sees the same live pid.
+    const reverse = runScript(env, 'pull', env.destDir, { LIGHTER_ARCHIVE_LOCK: 'mkdir' });
+    expect(reverse.status).toBe(3);
+    expect(reverse.stderr).toContain('another run holds lock');
+
+    // A lock folder of a process that has ended is a leftover and is cleared.
+    const deadPid = spawnSync(process.execPath, ['-e', '0']).pid;
+    writeFileSync(join(lockDir, 'pid'), String(deadPid));
+    const dead = runScript(env, 'pull', env.destDir, { LIGHTER_ARCHIVE_LOCK: 'auto' });
+    expect(dead.status).toBe(0);
+    expect(existsSync(lockDir)).toBe(false);
+  });
+
+  it('46. S4: pull and verify print one hash name, the sha256 of the raw SHA256SUMS file, whatever the order of its lines', () => {
+    const env = setupEnv(THREE_DAYS);
+    stageSources(env);
+    expect(runScript(env, 'pull', env.destDir).status).toBe(0);
+    const sumsPath = join(env.destDir, 'SHA256SUMS');
+    // Acceptance order that differs from the sorted order.
+    const lines = readFileSync(sumsPath, 'utf8').trim().split('\n');
+    writeFileSync(sumsPath, `${[...lines].reverse().join('\n')}\n`);
+    const raw = sha256Hex(readFileSync(sumsPath));
+    const sorted = sha256Hex(`${[...lines].sort().join('\n')}\n`);
+    expect(raw).not.toBe(sorted);
+
+    const ver = runScript(env, 'verify', env.destDir);
+    expect(ver.status).toBe(0);
+    expect(ver.stdout).toContain(`SUMS_SHA256 ${raw}`);
+    expect(ver.stdout).not.toContain(sorted);
+    expect(ver.stdout.toLowerCase()).not.toContain('sums_sha256=');
+
+    const again = runScript(env, 'pull', env.destDir);
+    expect(again.status).toBe(0);
+    expect(again.stdout).toContain(`SUMS_SHA256 ${raw}`);
+    expect(again.stdout.toLowerCase()).not.toContain('sums_sha256=');
+  });
+
+  it('47. S5a: a run killed after the sums line, or after the sidecar line, loses no ETag: the next run records the day with it', () => {
+    // Kill 1: the sidecar rename fails right after the sums line was written.
+    const env = setupEnv(THREE_DAYS);
+    const sources = stageSources(env);
+    writeFileSync(
+      join(env.binDir, 'mv'),
+      [
+        '#!/bin/sh',
+        'for a; do last="$a"; done',
+        'case "$last" in',
+        '  *SOURCE-HEADERS.tsv) if [ -n "$STUB_MV_DIE" ]; then exit 1; fi ;;',
+        'esac',
+        'exec /bin/mv "$@"',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    chmodSync(join(env.binDir, 'mv'), 0o755);
+    const killed = runScript(env, 'pull', env.destDir, { STUB_MV_DIE: '1' });
+    expect(killed.status).toBe(1);
+    const f1 = join(env.destDir, `date=${DAY1}.trades.parquet`);
+    expect(existsSync(f1)).toBe(true);
+    expect(readFileSync(join(env.destDir, 'SHA256SUMS'), 'utf8')).toContain(`date=${DAY1}.trades.parquet`);
+    expect(sourceHeaderRows(env.destDir)).toHaveLength(0);
+    expect(existsSync(`${f1}.part.etag`)).toBe(true);
+
+    rmSync(env.curlLog, { force: true });
+    const next = runScript(env, 'pull', env.destDir);
+    expect(next.status).toBe(0);
+    expect(lastNonEmptyLine(next.stdout)).toBe('PULL_EXIT 0');
+    const rows = sourceHeaderRows(env.destDir);
+    expect(rows.map((r) => r[4])).toEqual(['match', 'match', 'match']);
+    expect(rows[0][2]).toBe(`"${md5Hex(sources.get(DAY1)!)}"`);
+    expect(rows[0][1]).toBe(String(THREE_DAYS[0].bytes));
+    expect(readdirSync(env.destDir).filter((n) => /\.(part|etag|hdr)$/.test(n))).toEqual([]);
+    expect(runScript(env, 'verify', env.destDir).status).toBe(0);
+
+    // Kill 2: the removal of the evidence files fails after both lines were written.
+    const env2 = setupEnv(THREE_DAYS);
+    stageSources(env2);
+    writeFileSync(
+      join(env2.binDir, 'rm'),
+      [
+        '#!/bin/sh',
+        'for a; do',
+        '  case "$a" in',
+        '    *.part.etag) if [ -n "$STUB_RM_DIE" ]; then exit 1; fi ;;',
+        '  esac',
+        'done',
+        'exec /bin/rm "$@"',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    chmodSync(join(env2.binDir, 'rm'), 0o755);
+    const killed2 = runScript(env2, 'pull', env2.destDir, { STUB_RM_DIE: '1' });
+    expect(killed2.status).toBe(1);
+    const g1 = join(env2.destDir, `date=${DAY1}.trades.parquet`);
+    expect(sourceHeaderRows(env2.destDir).map((r) => r[4])).toEqual(['match']);
+    expect(existsSync(`${g1}.part.etag`)).toBe(true);
+    const next2 = runScript(env2, 'pull', env2.destDir);
+    expect(next2.status).toBe(0);
+    expect(sourceHeaderRows(env2.destDir).map((r) => r[4])).toEqual(['match', 'match', 'match']);
+    expect(readdirSync(env2.destDir).filter((n) => /\.(part|etag|hdr)$/.test(n))).toEqual([]);
+  });
+
+  it('48. S5b: a second mismatch of a day keeps both .bad files, the log is append only, verify counts both and still passes after a good retry', () => {
+    const env = setupEnv(THREE_DAYS);
+    stageSources(env);
+    writeFileSync(join(env.srcDir, `date=${DAY2}.etag`), `"${'0'.repeat(32)}"`);
+    expect(runScript(env, 'pull', env.destDir).status).toBe(1);
+    expect(runScript(env, 'pull', env.destDir).status).toBe(1);
+    const base = join(env.destDir, `date=${DAY2}.trades.parquet`);
+    expect(existsSync(`${base}.bad`)).toBe(true);
+    expect(existsSync(`${base}.bad.2`)).toBe(true);
+    const log = readFileSync(join(env.destDir, 'MISMATCH-LOG.tsv'), 'utf8').trim().split('\n');
+    expect(log).toHaveLength(2);
+
+    rmSync(join(env.srcDir, `date=${DAY2}.etag`));
+    expect(runScript(env, 'pull', env.destDir).status).toBe(0);
+    expect(existsSync(`${base}.bad`)).toBe(true);
+    expect(existsSync(`${base}.bad.2`)).toBe(true);
+    expect(readFileSync(join(env.destDir, 'MISMATCH-LOG.tsv'), 'utf8').trim().split('\n')).toHaveLength(2);
+    const ver = runScript(env, 'verify', env.destDir);
+    expect(ver.status).toBe(0);
+    expect(ver.stdout).toContain('bad_files_kept=2');
+    expect(ver.stdout).toContain(`NOTE kept refused file date=${DAY2}.trades.parquet.bad.2`);
+    expect(ver.stdout).toContain('mismatch_log lines=2');
+  });
+
+  it('49. S6: pull, verify and head print the sha256 of the day list, and another list gives another value', () => {
+    const env = setupEnv(THREE_DAYS);
+    stageSources(env);
+    const want = sha256Hex(readFileSync(env.daysFile));
+    const pull = runScript(env, 'pull', env.destDir);
+    expect(pull.status).toBe(0);
+    expect(pull.stdout).toContain(`days_sha256=${want}`);
+    const ver = runScript(env, 'verify', env.destDir);
+    expect(ver.stdout).toContain(`days_sha256=${want}`);
+    const head = runScript(env, 'head', env.destDir);
+    expect(head.stdout).toContain(`days_sha256=${want}`);
+
+    const other = join(env.root, 'other-days.tsv');
+    writeFileSync(other, `# other\n${THREE_DAYS.map((d) => `${d.date}\t${d.bytes + 1}`).join('\n')}\n`);
+    const wantOther = sha256Hex(readFileSync(other));
+    expect(wantOther).not.toBe(want);
+    const v2 = runScript(env, 'verify', env.destDir, { DAYS_FILE: other });
+    expect(v2.stdout).toContain(`days_sha256=${wantOther}`);
+    expect(v2.stdout).not.toContain(want);
+  });
+
+  it('50. minor 1: the mode of a folder the tool did not create is left alone, except the agreed parent itself', () => {
+    const env = setupEnv(THREE_DAYS);
+    stageSources(env);
+    // The parent is overridden to an existing folder (here HOME itself): its mode stays.
+    mkdirSync(env.home, { recursive: true });
+    chmodSync(env.home, 0o755);
+    const dest = join(env.home, 'archive-x', 'e1');
+    const res = runScript(env, 'pull', dest, { LIGHTER_ARCHIVE_PARENT: env.home });
+    expect(res.status).toBe(0);
+    expect(modeOf(env.home)).toBe(0o755);
+    expect(modeOf(join(env.home, 'archive-x'))).toBe(0o700);
+    expect(modeOf(dest)).toBe(0o700);
+
+    // A pre-existing overridden parent that is not HOME.
+    const parent = join(env.root, 'par');
+    mkdirSync(parent);
+    chmodSync(parent, 0o750);
+    const res2 = runScript(env, 'pull', join(parent, 'e1'), { LIGHTER_ARCHIVE_PARENT: parent });
+    expect(res2.status).toBe(0);
+    expect(modeOf(parent)).toBe(0o750);
+
+    // The agreed parent itself is still set to 700 when it existed.
+    const agreed = join(env.home, 'lighter-archive');
+    mkdirSync(agreed);
+    chmodSync(agreed, 0o755);
+    expect(runScript(env, 'pull', env.destDir).status).toBe(0);
+    expect(modeOf(agreed)).toBe(0o700);
+  });
+
+  it('51. minor 2: a MIN_FREE_GB with more than 4 digits is refused with exit 2', () => {
+    const env = setupEnv(THREE_DAYS);
+    stageSources(env);
+    for (const v of ['10000', '00060', '99999999999999999999']) {
+      const res = runScript(env, 'pull', env.destDir, { MIN_FREE_GB: v });
+      expect(res.status, v).toBe(2);
+      expect(res.stderr, v).toContain('more than 4 digits');
+      expect(lastNonEmptyLine(res.stdout), v).toBe('PULL_EXIT 2');
+    }
+    expect(readCurlCalls(env.curlLog)).toHaveLength(0);
+    expect(existsSync(env.destDir)).toBe(false);
+    expect(runScript(env, 'pull', env.destDir, { MIN_FREE_GB: '9999', STUB_FREE_KB: String(10000 * 1048576) }).status).toBe(0);
+  });
+
+  it('52. minor 3: head follows a redirect like the pull does, with the protocol options, and still starts with -q', () => {
+    const env = setupEnv(THREE_DAYS);
+    stageSources(env);
+    expect(runScript(env, 'head', env.destDir).status).toBe(0);
+    const calls = readCurlCalls(env.curlLog);
+    expect(calls).toHaveLength(3);
+    for (const args of calls) {
+      expect(args[0]).toBe('-q');
+      expect(args).toContain('-I');
+      expect(args).toContain('--location');
+      expect(hasPair(args, '--proto', '=https')).toBe(true);
+      expect(hasPair(args, '--proto-redir', '=https')).toBe(true);
+    }
+  });
+
+  it('53. minor 4: files of an earlier run are narrowed to mode 600 at start, the lock file too', () => {
+    const env = setupEnv(THREE_DAYS);
+    writeFileSync(join(env.binDir, 'flock'), '#!/bin/sh\nexit 0\n', 'utf8');
+    chmodSync(join(env.binDir, 'flock'), 0o755);
+    mkdirSync(env.destDir, { recursive: true });
+    const names = ['SHA256SUMS', 'SOURCE-HEADERS.tsv', 'MISMATCH-LOG.tsv', '.lock.flock'];
+    for (const n of names) {
+      writeFileSync(join(env.destDir, n), '');
+      chmodSync(join(env.destDir, n), 0o644);
+    }
+    // No source files: every day fails, so nothing rewrites these files and only the start can have narrowed them.
+    const res = runScript(env, 'pull', env.destDir, { LIGHTER_ARCHIVE_LOCK: 'auto' });
+    expect(res.status).toBe(1);
+    for (const n of names) {
+      expect(modeOf(join(env.destDir, n)), n).toBe(0o600);
+    }
   });
 });

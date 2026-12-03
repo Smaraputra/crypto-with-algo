@@ -15,7 +15,9 @@
 # Integrity: sizes are checked against the production fold manifest of 2026-11-11 PLUS our own
 # sha256 of the received bytes (SHA256SUMS). It is NOT a hash against the source. As extra and
 # partial evidence the ETag of each response is kept in SOURCE-HEADERS.tsv, and where the ETag is a
-# plain MD5 (a single-part upload, no "-N" suffix) the received bytes are compared with it.
+# plain MD5 (a single-part upload, no "-N" suffix) the received bytes are compared with it. A
+# single-part day whose ETag is not a plain 32-hex MD5 is recorded as n/a-etag-not-md5 and not
+# checked: the operator must read the ETag column of "head" before a pull.
 #
 # SOURCE-HEADERS.tsv, one line per day, tab separated: date, content_length, etag, last_modified,
 # md5_check. md5_check is one of: match, MISMATCH (the day is refused and kept as .bad),
@@ -23,12 +25,23 @@
 # n/a-no-md5-tool, n/a-preexisting (a file that was already in the folder at the right size, or an
 # exactly sized .part, accepted without a response of this run: hashed and kept, no network check),
 # n/a-head-only (written by "head"; a line of a pull is never replaced by "head").
+# The evidence files of a day (.part.etag, .part.hdr) are removed only after its sums line and its
+# sidecar line are written, so an interrupted run can still record the ETag on the next run.
+#
+# MISMATCH-LOG.tsv (append only, mode 600): one line per MD5 mismatch, tab separated: UTC time, date,
+# expected bytes, got bytes, ETag, md5 of the received bytes. A later match for the day does not remove
+# it. The refused file is kept as date=...parquet.bad (a numeric suffix if the name exists) and the
+# tool never deletes it: "verify" reports kept .bad files as a NOTE, not as a problem.
 #
 # Destination: an absolute path, normally $HOME/lighter-archive/e1-2025-01-17_2026-06-30. The tool
-# creates it with mode 700 (and the agreed parent $HOME/lighter-archive with mode 700), accepted
-# files get mode 400. The files lie inside a span sealed for the research sandbox, so the real path
-# (symlinks resolved) must NOT be $HOME, "/", a folder that contains one of the refused folders, or
-# equal to or under $HOME/sandbox, $HOME/x1-calibration, $HOME/horizon-v1, $HOME/lighter-track.
+# creates it with mode 700 (and the agreed parent $HOME/lighter-archive with mode 700; the mode of any
+# other existing folder, such as an overridden parent, is left alone), accepted files get mode 400.
+# The files lie inside a span sealed for the research sandbox, so the real path (symlinks resolved)
+# must NOT be $HOME, "/", a folder that contains one of the refused folders, or equal to or under
+# $HOME/sandbox, $HOME/x1-calibration, $HOME/horizon-v1, $HOME/lighter-track. These checks apply to
+# $HOME and also to the home folder of the account from the passwd entry (when it is another folder
+# a line says so). The real path is checked again after the folders are created and after the lock
+# is taken, and the run refuses (exit 2) if it moved.
 # Environment (all optional):
 #   LIGHTER_ARCHIVE_REFUSE      colon separated absolute paths added to the refused list
 #   LIGHTER_ARCHIVE_PARENT      the agreed parent (default $HOME/lighter-archive); a destination must
@@ -36,9 +49,14 @@
 #   LIGHTER_ARCHIVE_ALLOW_DEST  an absolute path that is allowed although it lies outside the agreed
 #                               parent (it must equal the real destination; it never lifts a refusal)
 #   LIGHTER_ARCHIVE_LOCK        "mkdir" forces the mkdir lock even where flock exists
-#   MIN_FREE_GB                 free-space floor in GiB (default 60, whole number, base 10)
+#   MIN_FREE_GB                 free-space floor in GiB (default 60, whole number of at most 4
+#                               digits, base 10)
 #   LIMIT_RATE                  passed to curl --limit-rate
 #   DAYS_FILE                   the day list (default: lighter-archive-days.tsv next to this script)
+#
+# The summaries of pull, verify and head end with days_sha256=<hex>, the sha256 of the day list.
+# pull and verify end with SUMS_SHA256 <hex>, the sha256 of the raw SHA256SUMS file (the one name
+# for that hash; "sha256sum SHA256SUMS" gives the same value).
 
 set -euo pipefail
 export LC_ALL=C
@@ -73,6 +91,7 @@ SUMS_FILE=""
 SUMS_TMP=""
 HEADERS_FILE=""
 HEADERS_TMP=""
+MISMATCH_FILE=""
 
 cleanup() {
   local rc=$?
@@ -107,6 +126,10 @@ case "$MIN_FREE_GB" in
     exit 2
     ;;
 esac
+if [[ "${#MIN_FREE_GB}" -gt 4 ]]; then
+  echo "invalid MIN_FREE_GB (more than 4 digits, a floor that large can never be met): $MIN_FREE_GB" >&2
+  exit 2
+fi
 
 if [[ ! -f "$DAYS_FILE" || ! -r "$DAYS_FILE" ]]; then
   echo "days file missing or unreadable: $DAYS_FILE" >&2
@@ -201,14 +224,6 @@ compute_sha256() {
   fi
 }
 
-sha256_stdin() {
-  if command -v sha256sum >/dev/null 2>&1; then
-    sha256sum | awk '{ print $1 }'
-  else
-    shasum -a 256 | awk '{ print $1 }'
-  fi
-}
-
 compute_md5() {
   if command -v md5sum >/dev/null 2>&1; then
     md5sum "$1" | awk '{ print $1 }'
@@ -218,6 +233,8 @@ compute_md5() {
     return 1
   fi
 }
+
+DAYS_SHA256="$(compute_sha256 "$DAYS_FILE")"
 
 # ---------------------------------------------------------------------------------------------
 # Destination: absolute, real path, refused list, agreed parent.
@@ -258,8 +275,116 @@ refuse_dest() {
   exit 2
 }
 
+# The home folder of the account from the passwd entry, without trusting $HOME. Prints nothing when
+# it cannot be found. getent where it exists, else the shell's own ~user expansion (macOS).
+account_home() {
+  local user h=""
+  user=$(id -un 2>/dev/null) || return 0
+  case "$user" in
+    ''|*[!A-Za-z0-9._-]*) return 0 ;;
+  esac
+  if command -v getent >/dev/null 2>&1; then
+    h=$(getent passwd "$user" 2>/dev/null | awk -F: 'NR == 1 { print $6 }') || h=""
+  fi
+  if [[ -z "$h" ]]; then
+    h=$(eval "echo ~${user}" 2>/dev/null) || h=""
+  fi
+  if [[ "$h" == /* ]]; then
+    printf '%s' "$h"
+  fi
+}
+
 PARENT_REAL=""
 PARENT_OK=0
+HOMES=()
+HOME_REALS=()
+
+# Refuses (exit 2) a real path that is a home folder, "/", a folder that contains a home folder, or equal
+# to, under or containing a refused folder. The refused trees are applied to every home in HOMES (the union).
+check_refusals() {
+  local real="$1" h rr r refused refused_list
+  for h in "${HOME_REALS[@]}"; do
+    # The home folder itself, "/" and every folder that contains a home folder.
+    if path_within "$h" "$real"; then
+      refuse_dest "it is the home folder, \"/\" or a folder that contains the home folder" "$real"
+    fi
+  done
+  if [[ -n "${LIGHTER_ARCHIVE_REFUSE:-}" ]]; then
+    IFS=':' read -r -a refused_list <<< "$LIGHTER_ARCHIVE_REFUSE"
+    for r in "${refused_list[@]}"; do
+      [[ -z "$r" ]] && continue
+      if [[ "$r" != /* ]]; then
+        echo "LIGHTER_ARCHIVE_REFUSE entry is not an absolute path: $r" >&2
+        exit 2
+      fi
+    done
+  fi
+  refused=""
+  for h in "${HOMES[@]}"; do
+    refused="${refused}${refused:+:}${h}/sandbox:${h}/x1-calibration:${h}/horizon-v1:${h}/lighter-track"
+  done
+  if [[ -n "${LIGHTER_ARCHIVE_REFUSE:-}" ]]; then
+    refused="${refused}:${LIGHTER_ARCHIVE_REFUSE}"
+  fi
+  IFS=':' read -r -a refused_list <<< "$refused"
+  for r in "${refused_list[@]}"; do
+    [[ -z "$r" ]] && continue
+    rr=$(resolve_real "$r") || { echo "cannot resolve refused folder: $r" >&2; exit 2; }
+    if path_within "$real" "$rr" || path_within "$rr" "$real"; then
+      refuse_dest "it is, lies under or contains the refused folder ${rr}" "$real"
+    fi
+  done
+}
+
+# Creates the missing folders of a real path one at a time with plain mkdir (mode 700 through the umask) and
+# checks after each one that it lies where it was resolved to. If a link was swapped in between, the folder
+# that was just made is removed again, the refusals run on the new real path, and the run ends with exit 2.
+make_dest_dirs() {
+  local p="$1" missing=() n cur now created
+  while [[ ! -d "$p" ]]; do
+    missing[${#missing[@]}]="$p"
+    p="${p%/*}"
+    [[ -z "$p" ]] && p="/"
+  done
+  n=${#missing[@]}
+  while [[ "$n" -gt 0 ]]; do
+    n=$((n - 1))
+    cur="${missing[$n]}"
+    created=0
+    if mkdir "$cur" 2>/dev/null; then
+      created=1
+    elif [[ ! -d "$cur" ]]; then
+      echo "cannot create the destination: $cur" >&2
+      exit 2
+    fi
+    now=$(cd -P "$cur" 2>/dev/null && pwd -P) || now=""
+    if [[ "$now" != "$cur" ]]; then
+      if [[ "$created" -eq 1 ]]; then
+        rmdir "$cur" 2>/dev/null || true
+      fi
+      echo "destination moved while it was created (a link was swapped in): $cur" >&2
+      if [[ -n "$now" ]]; then
+        check_refusals "$now"
+      fi
+      echo "  it now resolves to ${now:-nothing}, run refused" >&2
+      exit 2
+    fi
+  done
+}
+
+# The destination must still resolve to the real path that was approved.
+recheck_dest() {
+  local now
+  now=$(cd -P "$DEST" 2>/dev/null && pwd -P) || now=""
+  if [[ "$now" != "$DEST" ]]; then
+    echo "destination moved after it was approved: $DEST" >&2
+    if [[ -n "$now" ]]; then
+      check_refusals "$now"
+    fi
+    echo "  it now resolves to ${now:-nothing}, run refused" >&2
+    exit 2
+  fi
+}
 
 prepare_dest() {
   local raw="$1"
@@ -279,32 +404,22 @@ prepare_dest() {
     exit 2
   fi
 
-  local real home_real
+  local real home_real acct acct_real=""
   real=$(resolve_real "$raw") || { echo "cannot resolve the destination: $raw" >&2; exit 2; }
   home_real=$(resolve_real "$home") || { echo "cannot resolve HOME: $home" >&2; exit 2; }
-
-  # The home folder itself, "/" and every folder that contains the home folder.
-  if path_within "$home_real" "$real"; then
-    refuse_dest "it is the home folder, \"/\" or a folder that contains the home folder" "$real"
+  HOMES=("$home")
+  HOME_REALS=("$home_real")
+  acct=$(account_home)
+  if [[ -n "$acct" ]]; then
+    acct_real=$(resolve_real "$acct") || acct_real=""
+  fi
+  if [[ -n "$acct_real" && "$acct_real" != "$home_real" ]]; then
+    HOMES[${#HOMES[@]}]="$acct"
+    HOME_REALS[${#HOME_REALS[@]}]="$acct_real"
+    echo "note: HOME (${home}) is not the home folder of the account (${acct}), the home and refused-folder checks apply to both"
   fi
 
-  local refused="${home}/sandbox:${home}/x1-calibration:${home}/horizon-v1:${home}/lighter-track"
-  if [[ -n "${LIGHTER_ARCHIVE_REFUSE:-}" ]]; then
-    refused="${refused}:${LIGHTER_ARCHIVE_REFUSE}"
-  fi
-  local refused_list=() r rr
-  IFS=':' read -r -a refused_list <<< "$refused"
-  for r in "${refused_list[@]}"; do
-    [[ -z "$r" ]] && continue
-    if [[ "$r" != /* ]]; then
-      echo "LIGHTER_ARCHIVE_REFUSE entry is not an absolute path: $r" >&2
-      exit 2
-    fi
-    rr=$(resolve_real "$r") || { echo "cannot resolve refused folder: $r" >&2; exit 2; }
-    if path_within "$real" "$rr" || path_within "$rr" "$real"; then
-      refuse_dest "it is, lies under or contains the refused folder ${rr}" "$real"
-    fi
-  done
+  check_refusals "$real"
 
   local parent_raw="${LIGHTER_ARCHIVE_PARENT:-${home}/lighter-archive}"
   if [[ "$parent_raw" != /* ]]; then
@@ -327,19 +442,25 @@ prepare_dest() {
     fi
   fi
 
-  if [[ "$MODE" != "verify" ]]; then
-    mkdir -p "$real" || { echo "cannot create the destination: $real" >&2; exit 2; }
-    chmod 700 "$real" || { echo "cannot set mode 700 on the destination: $real" >&2; exit 2; }
-    if [[ "$PARENT_OK" -eq 1 && -d "$PARENT_REAL" ]]; then
-      chmod 700 "$PARENT_REAL" || { echo "cannot set mode 700 on the agreed parent: $PARENT_REAL" >&2; exit 2; }
-    fi
-  fi
-
   DEST="$real"
   LOCK_DIR="${DEST}/.lock"
   LOCK_FILE="${DEST}/.lock.flock"
   SUMS_FILE="${DEST}/SHA256SUMS"
   HEADERS_FILE="${DEST}/SOURCE-HEADERS.tsv"
+  MISMATCH_FILE="${DEST}/MISMATCH-LOG.tsv"
+
+  if [[ "$MODE" != "verify" ]]; then
+    make_dest_dirs "$real"
+    chmod 700 "$real" || { echo "cannot set mode 700 on the destination: $real" >&2; exit 2; }
+    recheck_dest
+    # Only the agreed parent itself ($HOME/lighter-archive) is chmodded when it already existed. The mode of
+    # any other folder, such as an overridden parent, is left alone (a folder this run made is 700 by the umask).
+    local agreed_real=""
+    agreed_real=$(resolve_real "${home}/lighter-archive") || agreed_real=""
+    if [[ "$PARENT_OK" -eq 1 && -d "$PARENT_REAL" && "$PARENT_REAL" == "$agreed_real" ]]; then
+      chmod 700 "$PARENT_REAL" || { echo "cannot set mode 700 on the agreed parent: $PARENT_REAL" >&2; exit 2; }
+    fi
+  fi
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -355,8 +476,17 @@ take_lock() {
       exit 3
     fi
     echo "lock: flock on ${LOCK_FILE}"
-    # Holding the flock proves that no other run is alive, so a .lock folder is a leftover of a crashed run.
-    rm -rf "$LOCK_DIR"
+    # Holding the flock proves that no other flock run is alive. A .lock folder is then a leftover of a crashed
+    # run, unless it names a live process: a run that holds the mkdir lock does not know about this flock.
+    if [[ -e "$LOCK_DIR" || -L "$LOCK_DIR" ]]; then
+      local flock_owner=""
+      [[ -f "$LOCK_DIR/pid" ]] && flock_owner=$(tr -cd '0-9' < "$LOCK_DIR/pid")
+      if [[ -n "$flock_owner" ]] && kill -0 "$flock_owner" 2>/dev/null; then
+        echo "another run holds lock: $LOCK_DIR (owner ${flock_owner})" >&2
+        exit 3
+      fi
+      rm -rf "$LOCK_DIR"
+    fi
     mkdir "$LOCK_DIR"
   else
     if [[ "${LIGHTER_ARCHIVE_LOCK:-auto}" == "mkdir" ]]; then
@@ -380,10 +510,19 @@ take_lock() {
   fi
   LOCK_HELD=1
   echo "$$" > "$LOCK_DIR/pid"
+  # The destination must still be where it was approved (a failure here removes the lock again through the exit trap).
+  recheck_dest
   SUMS_TMP="${DEST}/.SHA256SUMS.tmp.$$"
   HEADERS_TMP="${DEST}/.SOURCE-HEADERS.tsv.tmp.$$"
   # Temporary files of an earlier run that died: the lock is ours, so they belong to nobody.
   rm -f "$DEST"/.SHA256SUMS.tmp.* "$DEST"/.SOURCE-HEADERS.tsv.tmp.* 2>/dev/null || true
+  # Files of an earlier run are narrowed to mode 600 (a link is never followed).
+  local f
+  for f in "$SUMS_FILE" "$HEADERS_FILE" "$MISMATCH_FILE" "$LOCK_FILE"; do
+    if [[ -f "$f" && ! -L "$f" ]]; then
+      chmod 600 "$f" 2>/dev/null || echo "warning: cannot set mode 600 on ${f##*/}" >&2
+    fi
+  done
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -483,6 +622,47 @@ md5_verdict() {
   fi
 }
 
+# Sets EV_LEN, EV_ETAG and EV_LM from the response headers of a day (file $1) or, failing that, the ETag
+# saved with its partial file (file $2). A missing value is "-".
+load_evidence() {
+  local parsed
+  EV_LEN="-"
+  EV_ETAG="-"
+  EV_LM="-"
+  if [[ -s "$1" ]]; then
+    parsed=$(parse_headers < "$1")
+    IFS='|' read -r EV_LEN EV_ETAG EV_LM <<< "$parsed"
+  fi
+  if [[ "$EV_ETAG" == "-" && -s "$2" ]]; then
+    EV_ETAG=$(tr -d '\r\n' < "$2")
+  fi
+}
+
+# Moves a refused file to <final path>.bad, or .bad.2, .bad.3 and so on when a name is taken. A .bad file is
+# never deleted by this tool.
+keep_bad() {
+  local src="$1" base="$2" name="$2" n=1
+  while [[ -e "$name" || -L "$name" ]]; do
+    n=$((n + 1))
+    name="${base}.${n}"
+  done
+  mv "$src" "$name"
+}
+
+# A received file whose bytes do not match the plain-MD5 ETag: one line in MISMATCH-LOG.tsv (append only),
+# the file kept as .bad, the day's sidecar line set to MISMATCH. Arguments: date, file, final path, expected
+# bytes, ETag, content length, last modified.
+quarantine_mismatch() {
+  local d="$1" file="$2" fpath="$3" expected="$4" etag="$5" len="$6" lm="$7" got md5 ts
+  got=$(file_size "$file")
+  md5=$(compute_md5 "$file") || md5="n/a"
+  ts=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+  printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$ts" "$d" "$expected" "$got" "$etag" "$md5" >> "$MISMATCH_FILE"
+  chmod 600 "$MISMATCH_FILE" 2>/dev/null || true
+  keep_bad "$file" "${fpath}.bad"
+  set_header_line "$d" "$len" "$etag" "$lm" "MISMATCH"
+}
+
 # ---------------------------------------------------------------------------------------------
 # pull
 # ---------------------------------------------------------------------------------------------
@@ -515,9 +695,28 @@ run_pull() {
       local actual_bytes
       actual_bytes=$(file_size "$fpath")
       if [[ "$actual_bytes" -eq "$expected_bytes" ]]; then
-        # Accepted already: leftovers of an interrupted earlier run for this day are stale.
-        rm -f "$part" "$etag_file" "$hdr_file" "$bad"
+        # Accepted already: a .part next to it is stale. The ETag and header files stay until the day has its
+        # sums line and its sidecar line, so a run that was killed after the rename can still record the ETag.
+        rm -f "$part"
         chmod 400 "$fpath" || echo "warning: cannot set mode 400 on ${fname}" >&2
+        local have_line verdict="n/a-preexisting"
+        have_line=$(header_md5 "$d")
+        load_evidence "$hdr_file" "$etag_file"
+        if [[ -z "$have_line" && "$EV_ETAG" != "-" ]]; then
+          verdict=$(md5_verdict "$fpath" "$EV_ETAG")
+          if [[ "$verdict" == "MISMATCH" ]]; then
+            echo "MD5 MISMATCH ${d} etag ${EV_ETAG}"
+            remove_sum "$fname"
+            quarantine_mismatch "$d" "$fpath" "$fpath" "$expected_bytes" "$EV_ETAG" "$EV_LEN" "$EV_LM"
+            rm -f "$etag_file" "$hdr_file"
+            failed=$((failed + 1))
+            consec_failures=$((consec_failures + 1))
+            if [[ "$consec_failures" -ge 5 ]]; then
+              break
+            fi
+            continue
+          fi
+        fi
         local existing_hash
         existing_hash=$(lookup_sum "$fname")
         if [[ -z "$existing_hash" ]]; then
@@ -525,14 +724,15 @@ run_pull() {
           h=$(compute_sha256 "$fpath")
           set_sum "$fname" "$h"
         fi
-        if [[ -z "$(header_md5 "$d")" ]]; then
-          set_header_line "$d" "-" "-" "-" "n/a-preexisting"
+        if [[ -z "$have_line" ]]; then
+          set_header_line "$d" "$EV_LEN" "$EV_ETAG" "$EV_LM" "$verdict"
         fi
+        rm -f "$etag_file" "$hdr_file"
         present=$((present + 1))
         consec_failures=0
         continue
       else
-        mv "$fpath" "$bad"
+        keep_bad "$fpath" "$bad"
         remove_sum "$fname"
       fi
     fi
@@ -610,25 +810,18 @@ run_pull() {
 
     if [[ "$got_bytes" -eq "$expected_bytes" ]]; then
       # Evidence from the source: headers of this run, else the ETag saved with the partial file.
-      local h_len="-" h_etag="-" h_lm="-" parsed verdict
-      if [[ -s "$hdr_file" ]]; then
-        parsed=$(parse_headers < "$hdr_file")
-        IFS='|' read -r h_len h_etag h_lm <<< "$parsed"
-      fi
-      if [[ "$h_etag" == "-" && -s "$etag_file" ]]; then
-        h_etag=$(tr -d '\r\n' < "$etag_file")
-      fi
-      if [[ "$fetched" -eq 0 && "$h_etag" == "-" ]]; then
+      local verdict
+      load_evidence "$hdr_file" "$etag_file"
+      if [[ "$fetched" -eq 0 && "$EV_ETAG" == "-" ]]; then
         verdict="n/a-preexisting"
       else
-        verdict=$(md5_verdict "$part" "$h_etag")
+        verdict=$(md5_verdict "$part" "$EV_ETAG")
       fi
 
       if [[ "$verdict" == "MISMATCH" ]]; then
-        echo "MD5 MISMATCH ${d} etag ${h_etag}"
-        mv -f "$part" "$bad"
+        echo "MD5 MISMATCH ${d} etag ${EV_ETAG}"
+        quarantine_mismatch "$d" "$part" "$fpath" "$expected_bytes" "$EV_ETAG" "$EV_LEN" "$EV_LM"
         rm -f "$etag_file" "$hdr_file"
-        set_header_line "$d" "$h_len" "$h_etag" "$h_lm" "MISMATCH"
         failed=$((failed + 1))
         consec_failures=$((consec_failures + 1))
         if [[ "$consec_failures" -ge 5 ]]; then
@@ -639,11 +832,12 @@ run_pull() {
 
       mv "$part" "$fpath"
       chmod 400 "$fpath" || echo "warning: cannot set mode 400 on ${fname}" >&2
-      rm -f "$etag_file" "$hdr_file" "$bad"
       local h
       h=$(compute_sha256 "$fpath")
       set_sum "$fname" "$h"
-      set_header_line "$d" "$h_len" "$h_etag" "$h_lm" "$verdict"
+      set_header_line "$d" "$EV_LEN" "$EV_ETAG" "$EV_LM" "$verdict"
+      # The evidence files go last: until both lines are written a killed run can still record the ETag.
+      rm -f "$etag_file" "$hdr_file"
       downloaded=$((downloaded + 1))
       consec_failures=0
     else
@@ -664,7 +858,7 @@ run_pull() {
   local end_free_kb
   end_free_kb=$(get_free_kb "$DEST")
   local end_free_gib=$((end_free_kb / 1048576))
-  echo "days=${total_days} present=${present} downloaded=${downloaded} failed=${failed} free_gib=${end_free_gib} span=${DATES[0]}..${DATES[$((total_days - 1))]}"
+  echo "days=${total_days} present=${present} downloaded=${downloaded} failed=${failed} free_gib=${end_free_gib} span=${DATES[0]}..${DATES[$((total_days - 1))]} days_sha256=${DAYS_SHA256}"
 
   if [[ "$failed" -eq 0 && $((present + downloaded)) -eq "$total_days" ]]; then
     # Complete by the counts: confirm with a full check of what is on disk (sizes, hashes, leftovers, SHA256SUMS).
@@ -694,7 +888,7 @@ run_head() {
     local url="${BASE_URL}/date=${d}/trades.parquet"
 
     local out="" rc=0
-    out=$(curl -q -sS -I --fail --proto '=https' --proto-redir '=https' --noproxy '*' \
+    out=$(curl -q -sS -I --fail --location --proto '=https' --proto-redir '=https' --noproxy '*' \
       --connect-timeout 30 --max-time 120 "$url") || rc=$?
 
     local h_len="-" h_etag="-" h_lm="-" parsed=""
@@ -741,7 +935,7 @@ run_head() {
   if [[ "$stopped" -eq 1 ]]; then
     echo "head stopped after 5 consecutive request failures"
   fi
-  echo "head: days=${total_days} checked=${checked} equal=${equal} different=${different} errors=${errors} kept_pull_lines=${kept} span=${DATES[0]}..${DATES[$((total_days - 1))]}"
+  echo "head: days=${total_days} checked=${checked} equal=${equal} different=${different} errors=${errors} kept_pull_lines=${kept} span=${DATES[0]}..${DATES[$((total_days - 1))]} days_sha256=${DAYS_SHA256}"
   if [[ "$equal" -eq "$total_days" && "$errors" -eq 0 && "$different" -eq 0 ]]; then
     exit 0
   fi
@@ -822,11 +1016,14 @@ verify_folder() {
       echo "PART ${entry##*/}"
       VERIFY_PROBLEMS=$((VERIFY_PROBLEMS + 1))
     done
-    for entry in "$DEST"/*.bad; do
+    # A refused file kept by an earlier run is evidence, not a fault of the folder: counted and named, no problem.
+    local bad_kept=0
+    for entry in "$DEST"/*.bad "$DEST"/*.bad.[0-9]*; do
       [[ -e "$entry" ]] || continue
-      echo "BAD ${entry##*/}"
-      VERIFY_PROBLEMS=$((VERIFY_PROBLEMS + 1))
+      echo "NOTE kept refused file ${entry##*/}"
+      bad_kept=$((bad_kept + 1))
     done
+    echo "bad_files_kept=${bad_kept}"
     for entry in "$DEST"/.SHA256SUMS.tmp.* "$DEST"/.SOURCE-HEADERS.tsv.tmp.*; do
       [[ -e "$entry" ]] || continue
       echo "TEMP ${entry##*/}"
@@ -880,12 +1077,11 @@ verify_folder() {
     printf '%s\n' "$headers_report" | awk '/^source_headers /'
   fi
 
-  local sums_sha256
-  if [[ -f "$SUMS_FILE" ]]; then
-    sums_sha256=$(sort "$SUMS_FILE" | sha256_stdin)
-  else
-    sums_sha256=$(printf '' | sha256_stdin)
+  local mismatch_lines=0
+  if [[ -f "$MISMATCH_FILE" ]]; then
+    mismatch_lines=$(wc -l < "$MISMATCH_FILE" | tr -d '[:space:]')
   fi
+  echo "mismatch_log lines=${mismatch_lines}"
 
   local df_target="$DEST"
   while [[ ! -e "$df_target" && "$df_target" != "/" && "$df_target" != "." ]]; do
@@ -898,7 +1094,7 @@ verify_folder() {
   free_kb=$(get_free_kb "$df_target")
   local free_gib=$((free_kb / 1048576))
 
-  echo "files=${passed_files} bytes=${passed_bytes} sums_sha256=${sums_sha256} free_gib=${free_gib}"
+  echo "files=${passed_files} bytes=${passed_bytes} free_gib=${free_gib} days_sha256=${DAYS_SHA256}"
 }
 
 run_verify() {
