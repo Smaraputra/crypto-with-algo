@@ -78,10 +78,20 @@ def fixture_run(tmp_path_factory: pytest.TempPathFactory) -> tuple[Path, runner.
     return base / "run" / "out", record
 
 
+def _registry_of(timeframes: tuple[str, ...]) -> scan.StudySpec:
+    """The M1 registry entry cut to the timeframes of a fixture run: 13 charged records on each of them."""
+    full = scan.STUDIES[STUDY]
+    cells = tuple(cell for cell in full.cells if cell.timeframe in timeframes)
+    spec = dataclasses.replace(full, planned_cells=13 * len(timeframes), cells=cells)
+    assert len(spec.charged_ids) == spec.planned_cells
+    return spec
+
+
 @pytest.fixture
 def fixture_registry(monkeypatch: pytest.MonkeyPatch) -> None:
     """The registry says 52 charged cells for a full M1 run. The fixture run has two timeframes: 26 of them."""
-    spec = dataclasses.replace(scan.STUDIES[STUDY], planned_cells=FIXTURE_CELLS)
+    spec = _registry_of(("4h", "1d"))
+    assert spec.planned_cells == FIXTURE_CELLS
     monkeypatch.setattr(scan, "STUDIES", {STUDY: spec})
 
 
@@ -812,6 +822,38 @@ def test_e_a_brief_whose_study_is_registered_is_not_counted_twice(
     scan.check_briefs_not_registered({"x1_cross_section": 1}, scan.STUDIES)  # a brief of its own is fine
 
 
+def test_e_charged_ids_of_the_shipped_study_hold_every_cell_arm_and_baseline() -> None:
+    spec = scan.STUDIES[STUDY]
+
+    ids = spec.charged_ids
+
+    assert isinstance(ids, frozenset) and len(ids) == 52 == spec.planned_cells
+    for cell in spec.cells:
+        assert {cell.record_id, cell.arm_id, cell.baseline_id} <= ids
+    assert len(spec.cells) == 24 and len({c.arm_id for c in spec.cells}) == 24
+    assert {c.baseline_id for c in spec.cells} == {f"m1-baseline-{tf}" for tf in m1_atlas.TIMEFRAMES}
+    scan.check_registry_counts(scan.STUDIES)  # the shipped registry passes
+
+
+def test_e_the_records_a_full_m1_run_charges_are_exactly_the_charged_ids_of_the_registry() -> None:
+    # `m1_atlas.plan` charges one record per rule and timeframe (`rule.record_id(timeframe)`), every rule being a
+    # trial or the baseline control. A full run plans every timeframe, so the scan must not refuse it for its ids.
+    charged_by_the_study = {rule.record_id(timeframe) for rule in m1_atlas.RULES for timeframe in m1_atlas.TIMEFRAMES}
+
+    assert charged_by_the_study == scan.STUDIES[STUDY].charged_ids
+    assert len(charged_by_the_study) == len(m1_atlas.RULES) * len(m1_atlas.TIMEFRAMES) == 52
+
+
+def test_e_a_registry_count_that_differs_from_its_charged_ids_raises_naming_the_study_and_both_counts() -> None:
+    faulty = dataclasses.replace(scan.STUDIES[STUDY], planned_cells=51)
+
+    with pytest.raises(scan.ScanError) as caught:
+        scan.check_registry_counts({STUDY: faulty})
+
+    message = str(caught.value)
+    assert STUDY in message and "51" in message and "52" in message
+
+
 def test_e_the_program_count_figure_is_beside_the_deciding_one_and_differs() -> None:
     series = np.random.default_rng(5).normal(0.002, 0.01, 800)
 
@@ -1235,19 +1277,66 @@ def test_i_a_reduced_earlier_run_is_refused_and_not_taken_as_the_first_pick(root
     assert not (root / "scans").exists()
 
 
-def test_i_a_picked_run_with_the_registry_cell_count_passes_the_check(tmp_path: Path) -> None:
-    plan = [(f"cell-{k}", "trial", 1) for k in range(51)] + [
-        ("cell-ctl", "control", 1),
-        ("cell-desc", "descriptive", 0),
-    ]
-    _valid_log(tmp_path, "r1", "2026-12-02T01:00:00Z", plan)
+def _registry_plan(*, rename: dict[str, str] | None = None) -> list[tuple[str, str, int]]:
+    """The intent plan of a full M1 run: one configuration per charged record of the registry, and a descriptive one."""
+    spec = scan.STUDIES[STUDY]
+    controls = {cell.baseline_id for cell in spec.cells}
+    renamed = rename or {}
+    plan = [(renamed.get(rid, rid), "control" if rid in controls else "trial", 1) for rid in sorted(spec.charged_ids)]
+    return [*plan, ("m1-descriptive", "descriptive", 0)]
+
+
+def test_i_a_picked_run_with_the_registry_ids_passes_the_check(tmp_path: Path) -> None:
+    _valid_log(tmp_path, "r1", "2026-12-02T01:00:00Z", _registry_plan())
 
     pick = scan.complete_runs(tmp_path, LOGGED)[0]
     assert pick.planned_configurations == 52 == scan.STUDIES[STUDY].planned_cells
-    # The count passes: the scan goes on to read the run's folder, which a hand-made log does not have.
+    assert pick.planned_ids == scan.STUDIES[STUDY].charged_ids
+    # The checks of the plan pass: the scan goes on to read the run's folder, which a hand-made log does not have.
     with pytest.raises(scan.ScanError) as caught:
         scan.run_scan(tmp_path, STUDY, 0)
-    assert "charged configurations" not in str(caught.value) and "result.json" in str(caught.value)
+    assert "charged" not in str(caught.value) and "result.json" in str(caught.value)
+
+
+def test_i_a_picked_run_with_52_charged_records_and_one_other_id_is_refused_naming_it(tmp_path: Path) -> None:
+    spec = scan.STUDIES[STUDY]
+    held = "m1-d2-20-1d-lag0"
+    assert held in spec.charged_ids
+    _valid_log(tmp_path, "r1", "2026-12-02T01:00:00Z", _registry_plan(rename={held: "m1-d2-21-1d-lag0"}))
+
+    pick = scan.complete_runs(tmp_path, LOGGED)[0]
+    assert pick.planned_configurations == spec.planned_cells  # the count check alone would pass it
+    with pytest.raises(scan.ScanError, match="registry does not hold") as caught:
+        scan.run_scan(tmp_path, STUDY, 0)
+
+    message = str(caught.value)
+    assert "run r1" in message and "m1-d2-21-1d-lag0" in message and held in message
+    assert "planned 1 charged record(s)" in message and "did not plan 1 " in message
+    assert not (tmp_path / "scans").exists()
+
+
+def test_i_the_message_of_an_id_mismatch_lists_at_most_three_ids_of_each_side_in_order(tmp_path: Path) -> None:
+    spec = scan.STUDIES[STUDY]
+    renames = {rid: f"zz-other-{k}" for k, rid in enumerate(sorted(spec.charged_ids)[:5])}
+    _valid_log(tmp_path, "r1", "2026-12-02T01:00:00Z", _registry_plan(rename=renames))
+
+    with pytest.raises(scan.ScanError, match="registry does not hold") as caught:
+        scan.run_scan(tmp_path, STUDY, 0)
+
+    message = str(caught.value)
+    assert "planned 5 charged record(s)" in message and "did not plan 5 " in message
+    assert "zz-other-0, zz-other-1, zz-other-2" in message and "zz-other-3" not in message
+    first_three = ", ".join(sorted(renames)[:3])
+    assert first_three in message and sorted(renames)[3] not in message
+
+
+def test_i_complete_runs_fills_the_planned_ids_with_the_charged_ids_of_the_intent_line(tmp_path: Path) -> None:
+    _log(tmp_path, "r1", "2026-12-02T01:00:00Z", {"rec-a": "ok", "rec-b": "ok", "rec-desc": "ok"})
+
+    pick = scan.complete_runs(tmp_path, LOGGED)[0]
+
+    assert pick.planned_ids == frozenset({"rec-a", "rec-b"})  # the descriptive record is left out
+    assert scan.RunPick("r", ({"commit": "a" * 40},)).planned_ids == frozenset()
 
 
 def test_i_a_reduced_replacement_run_is_refused_too(root: Path, fast: None) -> None:
@@ -1355,6 +1444,28 @@ def test_k_a_changed_byte_in_an_artifact_is_caught_before_anything_is_computed(
         scan.run_scan(root, STUDY, 0)
 
     assert calls == [] and not (root / "scans").exists()
+
+
+def test_k_a_run_without_the_row_of_a_registry_cell_is_refused_naming_it_and_writes_nothing(root: Path) -> None:
+    pick = scan.complete_runs(root, LOGGED)[0]
+    spec = scan.STUDIES[STUDY]
+    template = spec.cells[0]
+    # The run's rows are checked against result.json first, so the registry gets the cells that the run lacks.
+    extra = tuple(
+        dataclasses.replace(template, record_id=f"m1-zz-extra-{k}-1d-lag0", arm_id=f"m1-zz-extra-{k}-1d-lag1")
+        for k in (3, 1, 2, 0)
+    )
+    wider = dataclasses.replace(spec, cells=(*spec.cells, *extra))
+    before = _tree_hashes(root)
+
+    with pytest.raises(scan.ScanError, match="no row for 4 cell") as caught:
+        scan.evaluate_run(root, wider, pick, trials=52, program_count=0, listed_before=set(), closed=[])
+
+    message = str(caught.value)
+    assert pick.run_id in message
+    assert "m1-zz-extra-0-1d-lag0, m1-zz-extra-1-1d-lag0, m1-zz-extra-2-1d-lag0" in message
+    assert "m1-zz-extra-3-1d-lag0" not in message
+    assert _tree_hashes(root) == before and not (root / "scans").exists()
 
 
 def test_k_a_result_file_that_disagrees_with_the_run_log_is_refused(root: Path) -> None:
@@ -1482,7 +1593,7 @@ def test_m_bars_planted_after_2025_never_reach_a_series(tmp_path: Path, fast: No
         patch.setattr(m1t, "START_MS", start)
         patch.setattr(m1t, "PERP_START_MS", start)
         patch.setattr(m1t, "SPOT_ONLY_DAYS", 0)
-        patch.setattr(scan, "STUDIES", {STUDY: dataclasses.replace(scan.STUDIES[STUDY], planned_cells=13)})
+        patch.setattr(scan, "STUDIES", {STUDY: _registry_of(("1d",))})
         planted = m1t._hourly(101, 100.0)
         assert int(planted["openTime"].iloc[-1]) > EXPLORE_END_MS + 20 * DAY_MS  # 30 days of bars after 2025-01-01
         export = m1t._build_export(tmp_path / "export")

@@ -140,6 +140,14 @@ class StudySpec:
     config_of: Callable[[Path], dict[str, Any]]
     load: Callable[[dict[str, Any], Mapping[str, Any]], Market]
 
+    @property
+    def charged_ids(self) -> frozenset[str]:
+        """Every charged record the study's cells rest on: each cell, its delay arm and its baseline."""
+        ids: set[str] = set()
+        for cell in self.cells:
+            ids.update((cell.record_id, cell.arm_id, cell.baseline_id))
+        return frozenset(ids)
+
 
 def complete_bars_in_sealed_span(timeframe: str) -> int:
     """The complete bars of a timeframe that open at or after `EXPLORE_END_MS` and close by `HISTORY_END_MS`.
@@ -904,6 +912,7 @@ class RunPick:
     run_id: str
     rows: tuple[dict[str, Any], ...]
     planned_configurations: int = 0
+    planned_ids: frozenset[str] = frozenset()
 
     @property
     def commit(self) -> str:
@@ -952,7 +961,7 @@ def complete_runs(out_root: Path, logged_name: str) -> list[RunPick]:
         ok = all(row.get("status") == "ok" for row in run_rows)
         one_commit = len({row.get("commit") for row in run_rows}) == 1
         if ok and one_commit and run_id in planned and planned[run_id] <= charged:
-            picked.append(RunPick(run_id, tuple(run_rows), configurations[run_id]))
+            picked.append(RunPick(run_id, tuple(run_rows), configurations[run_id], frozenset(planned[run_id])))
     return picked
 
 
@@ -982,7 +991,18 @@ def check_briefs_not_registered(briefs: Mapping[str, int], studies: Mapping[str,
         raise ScanError(f"{both} are in both PLANNED_BRIEFS and STUDIES: move the count out of PLANNED_BRIEFS")
 
 
+def check_registry_counts(studies: Mapping[str, StudySpec]) -> None:
+    """The registry's count of charged configurations must equal the charged records its cells rest on."""
+    for name, spec in studies.items():
+        if len(spec.charged_ids) != spec.planned_cells:
+            raise ScanError(
+                f"the study {name} says {spec.planned_cells} planned cells in the registry "
+                f"but its cells rest on {len(spec.charged_ids)} charged records"
+            )
+
+
 check_briefs_not_registered(PLANNED_BRIEFS, STUDIES)
+check_registry_counts(STUDIES)
 
 
 def planned_parts() -> tuple[dict[str, int], dict[str, int]]:
@@ -1145,10 +1165,14 @@ def evaluate_run(
             )
         return built[record_id]
 
+    missing = sorted(cell.record_id for cell in spec.cells if cell.record_id not in rows)
+    if missing:
+        raise ScanError(
+            f"run {run.run_id} has no row for {len(missing)} cell(s) of the registry, "
+            f"the first: {', '.join(missing[:3])}"
+        )
     outcomes: dict[str, CellOutcome] = {}
     for cell in spec.cells:
-        if cell.record_id not in rows:
-            continue
         outcome = _judge_cell(cell, spec, rows, config, series_of, market, trials, program_count, listed_before, closed)
         outcomes[cell.record_id] = outcome
     checks = {symbol: funding_flags(frame) for symbol, frame in sorted(market.funding.items())}
@@ -1545,6 +1569,14 @@ def run_scan(
             raise ScanError(
                 f"run {pick.run_id} planned {pick.planned_configurations} charged configurations, "
                 f"the registry says {spec.planned_cells} for {study}"
+            )
+        if pick.planned_ids != spec.charged_ids:
+            extra = sorted(pick.planned_ids - spec.charged_ids)
+            absent = sorted(spec.charged_ids - pick.planned_ids)
+            raise ScanError(
+                f"run {pick.run_id} planned {len(extra)} charged record(s) the registry does not hold "
+                f"(first: {', '.join(extra[:3]) or 'none'}) and did not plan {len(absent)} the registry holds "
+                f"(first: {', '.join(absent[:3]) or 'none'}) for {study}"
             )
 
     trials, planned, logged = trials_of(root)
