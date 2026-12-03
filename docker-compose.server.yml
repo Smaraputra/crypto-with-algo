@@ -155,8 +155,9 @@ services:
   # was started with and the tape gets no gap. Changes to this block wait as well.
   # To start it, or to give it new code or settings, keeping the old image for a
   # rollback first, on the server in the checkout:
-  #   docker tag crypto-tape crypto-tape:previous
-  #   docker compose -f docker-compose.server.yml up -d --build tape
+  #   docker tag crypto-tape crypto-tape:previous-$(date -u +%Y%m%dT%H%M%SZ) && docker compose -f docker-compose.server.yml up -d --build tape
+  # (the tag carries the time, so a second run does not overwrite the good image
+  # with a bad rebuild, and && stops the rebuild when the tag failed)
   # A recreate is logged as a process-start gap in gaps.jsonl. The deploy fails
   # when the container is not running, so a server cannot be left without it.
   tape:
