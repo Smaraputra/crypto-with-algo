@@ -9,13 +9,14 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
@@ -24,7 +25,7 @@ from sandbox import book, causality, runner, x1_cells
 from sandbox import x1_declaration as decl
 from sandbox.runlog import MARK
 from sandbox.studies import x1_cross_section as m
-from sandbox.x1_universe import UniverseData, universe_from_frames
+from sandbox.x1_universe import UniverseData, load_classes, universe_from_frames
 
 HEX_A = "a" * 64
 HEX_B = "b" * 64
@@ -56,10 +57,10 @@ def bars_of(panel: book.Panel) -> dict[str, pd.DataFrame]:
     return out
 
 
-def synthetic_universe(n_days: int = N_DAYS, n_coins: int = N_COINS) -> UniverseData:
+def synthetic_universe(n_days: int = N_DAYS, n_coins: int = N_COINS, classes_sha256: str = HEX_A) -> UniverseData:
     panel, funding = m.timing_panel(n_coins, n_days, seed=11)
     frames = {s: f.assign(intervalHours=8.0) for s, f in funding.items()}
-    return universe_from_frames(bars_of(panel), frames, classes_sha256=HEX_A, exchange_info_sha256=HEX_B)
+    return universe_from_frames(bars_of(panel), frames, classes_sha256=classes_sha256, exchange_info_sha256=HEX_B)
 
 
 def cut_lines() -> tuple[book.Cell, ...]:
@@ -118,7 +119,11 @@ def cut(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(m, "controls", lambda: CUT_CONTROLS)
     monkeypatch.setattr(m, "NULL_RESAMPLES", DRAWS)
     monkeypatch.setattr(m, "SIGN_DRAWS", DRAWS)
-    monkeypatch.setattr(m, "load_market", lambda paths: synthetic_universe())
+    monkeypatch.setattr(
+        m,
+        "load_market",
+        lambda paths: synthetic_universe(classes_sha256=load_classes(paths[m.CLASSES_ID]).file_sha256),
+    )
 
 
 # A config, its files and a context
@@ -194,8 +199,10 @@ def test_a_valid_config_parses() -> None:
     config = make_config_in_memory()
     settings = m.parse_config(config)
     assert settings.module_seed == decl.MODULE_SEED and settings.sign_seed == decl.SIGN_SEED
-    assert settings.workers is None and settings.declaration_hash == HEX_A
-    assert m.parse_config({**config, "workers": 3}).workers == 3
+    assert settings.declaration_hash == HEX_A and not hasattr(settings, "workers")
+    # The number of workers is not a key of the config: it comes from X1_WORKERS only.
+    with pytest.raises(m.ConfigError, match="unknown"):
+        m.parse_config({**config, "workers": 3})
 
 
 def make_config_in_memory(**changes: Any) -> dict[str, Any]:
@@ -235,11 +242,7 @@ def datasets_with(**changes: Any) -> list[dict[str, str]]:
         {"declarationHash": "A" * 64},
         {"declarationHash": "a" * 63},
         {"declarationHash": 5},
-        {"workers": 0},
-        {"workers": 7},
-        {"workers": True},
-        {"workers": "2"},
-        {"workers": 2.0},
+        {"workers": 1},
         {"datasets": []},
         {"datasets": "x"},
         {"datasets": datasets_with(kind="file")},
@@ -260,7 +263,7 @@ def test_missing_and_unknown_keys_are_refused() -> None:
         trimmed = {k: v for k, v in base.items() if k != key}
         with pytest.raises(m.ConfigError, match="missing"):
             m.parse_config(trimmed)
-    for extra in ("draws", "universes", "lookbacks", "module_seed", "timeframes"):
+    for extra in ("draws", "universes", "lookbacks", "module_seed", "timeframes", "workers"):
         with pytest.raises(m.ConfigError, match="unknown"):
             m.parse_config({**base, extra: 1})
     with pytest.raises(m.ConfigError):
@@ -351,8 +354,14 @@ def test_a_trial_maps_to_one_segment_book_with_its_null_and_extras(world: World)
         assert [(y.year, y.n, y.gross, y.net) for y in segment.years] == [
             (y.year, y.n, y.gross, y.net) for y in scored.years or ()
         ]
-        assert set(segment.extra) == {"pSign", "tail25Net", "tail10Net"}
-        assert segment.extra == {"pSign": scored.p_sign, "tail25Net": scored.net_tail25, "tail10Net": scored.net_tail10}
+        assert set(segment.extra) == {"pSign", "tail25Net", "tail10Net", "exits"}
+        assert segment.extra == {
+            "pSign": scored.p_sign,
+            "tail25Net": scored.net_tail25,
+            "tail10Net": scored.net_tail10,
+            "exits": float(scored.exits),
+        }
+        assert scored.exits is not None and scored.exits >= 0
         assert all(v is None or np.isfinite(v) for v in segment.extra.values())
         assert np.isfinite(np.asarray(segment.null_draws)).all() and len(segment.null_draws) == DRAWS  # type: ignore[arg-type]
         # The p of the runner, computed from `observed` and the draws, is the engine's p.
@@ -404,8 +413,25 @@ def read(path: Path) -> pd.DataFrame:
     return pq.read_table(path).to_pandas()
 
 
+def written_cells(world: World) -> dict[str, book.Cell]:
+    """The cells with a figure, of either delay, by id: the ones whose books are written."""
+    return {book.cell_id(c): c for c, r in zip(world.cells, world.scored, strict=False) if r.status == "ok"}
+
+
+def write(world: World, path: Path, **kwargs: Any) -> m.ArtifactReport:
+    return m.write_artifacts(
+        world.prep, world.universe.funding, world.cells, world.controls, world.scored, path, **kwargs
+    )
+
+
+def check_files(world: World, daily: Path, weights: Path, funding: Path) -> m.CheckSummary:
+    return m.check_artifacts(
+        world.prep, world.universe.funding, world.cells, world.controls, world.scored, daily, weights, funding
+    )
+
+
 def test_the_artifacts_are_written_once_and_add_up(world: World, tmp_path: Path) -> None:
-    report = m.write_artifacts(world.prep, world.cells, world.controls, world.scored, tmp_path)
+    report = write(world, tmp_path)
     assert sorted(p.name for p in tmp_path.iterdir()) == sorted(m.ARTIFACT_FILES)
     daily = read(tmp_path / "daily.parquet")
     weights = read(tmp_path / "weights.parquet")
@@ -423,7 +449,7 @@ def test_the_artifacts_are_written_once_and_add_up(world: World, tmp_path: Path)
         "held",
     ]
     assert list(weights.columns) == ["book", "cell", "day", "symbol", "weight", "traded", "cost"]
-    assert list(funding.columns) == ["cell", "day", "symbol", "funding"]
+    assert list(funding.columns) == ["book", "cell", "day", "symbol", "funding"]
     assert report.rows == {
         "daily.parquet": len(daily),
         "weights.parquet": len(weights),
@@ -446,29 +472,37 @@ def test_the_artifacts_are_written_once_and_add_up(world: World, tmp_path: Path)
     assert cells["testedNet"].notna().all() and cells["testedGross"].notna().all()
     flat = daily[daily["cell"] == decl.BASELINE_FLAT_ID]
     assert len(flat) == len(world.prep.panel.days) and (flat["net"] == 0.0).all()
-    # Weights and funding: the delay-0 cells with a figure only, with the `book` column.
-    delay0 = {
-        book.cell_id(c) for c, r in zip(world.cells, world.scored, strict=False) if c.delay == 0 and r.status == "ok"
-    }
-    assert set(weights["cell"]) <= delay0 and set(funding["cell"]) <= delay0
-    assert set(weights["book"]) == {"cell"}
-    assert not any(i.endswith("-d1") for i in set(weights["cell"]) | set(funding["cell"]))
-    # Rebuilt again from the files, the check holds.
-    m.check_artifacts(
-        world.prep,
-        world.cells,
-        world.controls,
-        world.scored,
-        tmp_path / "daily.parquet",
-        tmp_path / "weights.parquet",
-        tmp_path / "funding.parquet",
+    # Weights and funding: every cell with a figure of either delay. A delay-0 cell holds its own book and its twins, a
+    # delay-1 cell its own book.
+    written = written_cells(world)
+    assert len(written) == 11
+    assert set(weights["cell"]) == set(written) and set(funding["cell"]) <= set(written)
+    for cell_id, cell in written.items():
+        books = set(weights[weights["cell"] == cell_id]["book"])
+        assert books == set(m.expected_books(cell))
+        assert set(funding[funding["cell"] == cell_id]["book"]) <= books
+        if cell.delay == 1:
+            assert books == {"cell"}
+        else:
+            assert books == {"cell", *(f"twin-{lag}" for lag in book.stale_lags(cell))}
+    assert not set(weights["cell"]) & set(world.controls)
+    # The check read the files back and rebuilt every cell and book.
+    assert report.check == m.CheckSummary(
+        lines=13,
+        cells_rebuilt=11,
+        books_rebuilt=sum(len(m.expected_books(c)) for c in written.values()),
+        funding_stride=1,
+        funding_seed=m.FUNDING_CHECK_SEED,
+        funding_cells_checked=11,
     )
+    again = check_files(world, tmp_path / "daily.parquet", tmp_path / "weights.parquet", tmp_path / "funding.parquet")
+    assert again == report.check
     with pytest.raises(m.ArtifactError, match="written once"):
-        m.write_artifacts(world.prep, world.cells, world.controls, world.scored, tmp_path)
+        write(world, tmp_path)
 
 
 def test_the_net_rebuilt_from_the_weights_equals_the_daily_series(world: World, tmp_path: Path) -> None:
-    m.write_artifacts(world.prep, world.cells, world.controls, world.scored, tmp_path)
+    write(world, tmp_path)
     weights = read(tmp_path / "weights.parquet")
     funding = read(tmp_path / "funding.parquet")
     panel = world.prep.panel
@@ -477,73 +511,253 @@ def test_the_net_rebuilt_from_the_weights_equals_the_daily_series(world: World, 
     r_fill = np.where(np.isfinite(world.prep.R), world.prep.R, 0.0)
     checked = 0
     for cell, r in zip(world.cells, world.scored, strict=False):
-        if cell.delay != 0 or r.status != x1_cells.STATUS_OK:
+        if r.status != x1_cells.STATUS_OK:
             continue
-        rows = weights[weights["cell"] == book.cell_id(cell)]
+        own = (weights["cell"] == book.cell_id(cell)) & (weights["book"] == "cell")
+        rows = weights[own]
         d = ((rows["day"].to_numpy() - day0) // DAY_MS).astype(int)
         j = np.array([coin[s] for s in rows["symbol"]])
         gross = np.bincount(d, weights=rows["weight"].to_numpy() * r_fill[d, j], minlength=len(panel.days))
         cost = np.bincount(d, weights=rows["cost"].to_numpy(), minlength=len(panel.days))
-        frows = funding[funding["cell"] == book.cell_id(cell)]
+        frows = funding[(funding["cell"] == book.cell_id(cell)) & (funding["book"] == "cell")]
         fd = ((frows["day"].to_numpy() - day0) // DAY_MS).astype(int)
         fund = np.bincount(fd, weights=frows["funding"].to_numpy(), minlength=len(panel.days))
         s = slice(r.start, None)
         assert np.max(np.abs((gross - cost - fund)[s] - r.net)) <= 1e-12
         checked += 1
-    assert checked == 8
+    assert checked == 11
+    # A delay-1 line starts on the day of its delay-0 line (build brief 28b1b, F1).
+    for k in (0, 2, 4):
+        assert world.scored[k + 1].start == world.scored[k].start
 
 
-def corrupted(src: Path, dst: Path, column: str, row: int, delta: float) -> None:
-    """Copy a parquet file with the same row groups, adding `delta` to one value of the first row group."""
-    import pyarrow as pa
-
+def corrupted(src: Path, dst: Path, column: str, row: int, delta: float, group: int = 0) -> None:
+    """Copy a parquet file with the same row groups, adding `delta` to one value of one row group."""
     source = pq.ParquetFile(src)
     with pq.ParquetWriter(dst, source.schema_arrow) as writer:
         for g in range(source.metadata.num_row_groups):
             table = source.read_row_group(g)
-            if g == 0:
+            if g == group:
                 values = table.column(column).to_numpy().copy()
                 values[row] += delta
                 table = table.set_column(table.schema.get_field_index(column), column, pa.array(values))
             writer.write_table(table)
 
 
+def with_extra_group(src: Path, dst: Path, edit: Any) -> None:
+    """Copy a parquet file with the same row groups and one more: the first row group, edited by `edit`."""
+    source = pq.ParquetFile(src)
+    with pq.ParquetWriter(dst, source.schema_arrow) as writer:
+        for g in range(source.metadata.num_row_groups):
+            writer.write_table(source.read_row_group(g))
+        writer.write_table(edit(source.read_row_group(0)))
+
+
+def with_text(column: str, value: str) -> Any:
+    def edit(table: pa.Table) -> pa.Table:
+        return table.set_column(
+            table.schema.get_field_index(column), column, pa.array([value] * table.num_rows, pa.string())
+        )
+
+    return edit
+
+
 @pytest.mark.parametrize(
-    ("column", "file", "message"),
+    ("column", "file", "group", "message"),
     [
-        ("weight", "weights", "funding of|rebuilt from the weights differs"),
-        ("cost", "weights", "cost column"),
-        ("funding", "funding", "funding of"),
+        ("weight", "weights", 0, "rebuilt from the stored books differs|settlements"),
+        ("weight", "weights", 1, "rebuilt from the stored books differs|settlements"),
+        ("cost", "weights", 0, "cost column"),
+        ("funding", "funding", 0, "rebuilt from the stored books differs|settlements"),
+        ("funding", "funding", 2, "rebuilt from the stored books differs|settlements"),
     ],
 )
 def test_a_broken_artifact_fails_the_consistency_check(
-    world: World, tmp_path: Path, column: str, file: str, message: str
+    world: World, tmp_path: Path, column: str, file: str, group: int, message: str
 ) -> None:
-    m.write_artifacts(world.prep, world.cells, world.controls, world.scored, tmp_path)
+    write(world, tmp_path)
     paths = {name: tmp_path / f"{name}.parquet" for name in ("daily", "weights", "funding")}
     broken = tmp_path / f"broken-{file}.parquet"
-    corrupted(paths[file], broken, column, 3, 1e-6)
+    corrupted(paths[file], broken, column, 3, 1e-6, group)
     paths[file] = broken
     with pytest.raises(m.ArtifactError, match=message):
-        m.check_artifacts(
-            world.prep, world.cells, world.controls, world.scored, paths["daily"], paths["weights"], paths["funding"]
-        )
+        check_files(world, paths["daily"], paths["weights"], paths["funding"])
 
 
 def test_a_changed_daily_column_fails_the_consistency_check(world: World, tmp_path: Path) -> None:
-    m.write_artifacts(world.prep, world.cells, world.controls, world.scored, tmp_path)
+    write(world, tmp_path)
     broken = tmp_path / "broken-daily.parquet"
     corrupted(tmp_path / "daily.parquet", broken, "net", 5, 1e-9)
     with pytest.raises(m.ArtifactError, match="column net of"):
-        m.check_artifacts(
-            world.prep,
-            world.cells,
-            world.controls,
-            world.scored,
-            broken,
-            tmp_path / "weights.parquet",
-            tmp_path / "funding.parquet",
-        )
+        check_files(world, broken, tmp_path / "weights.parquet", tmp_path / "funding.parquet")
+
+
+@pytest.mark.parametrize(
+    ("file", "edit", "message"),
+    [
+        ("daily", lambda table: table, "more than one row group"),
+        ("daily", with_text("cell", "x1-not-a-line"), "not a planned line"),
+        ("weights", lambda table: table, "more than one row group"),
+        ("weights", with_text("cell", "x1-not-a-line"), "not a planned line"),
+        ("weights", with_text("cell", CUT_CONTROLS[0]), "not a cell with a figure"),
+        ("weights", with_text("book", "twin-999"), "does not write"),
+        ("funding", lambda table: table, "more than one row group"),
+        ("funding", with_text("cell", "x1-not-a-line"), "not a planned line"),
+        ("funding", with_text("book", "twin-999"), "does not write"),
+    ],
+)
+def test_an_extra_duplicate_or_unplanned_row_group_is_refused(
+    world: World, tmp_path: Path, file: str, edit: Any, message: str
+) -> None:
+    write(world, tmp_path)
+    paths = {name: tmp_path / f"{name}.parquet" for name in ("daily", "weights", "funding")}
+    broken = tmp_path / f"extra-{file}.parquet"
+    with_extra_group(paths[file], broken, edit)
+    paths[file] = broken
+    with pytest.raises(m.ArtifactError, match=message):
+        check_files(world, paths["daily"], paths["weights"], paths["funding"])
+
+
+def test_a_delay_1_book_with_a_twin_group_is_refused(world: World, tmp_path: Path) -> None:
+    write(world, tmp_path)
+    delay1 = book.cell_id(world.cells[1])
+    broken = tmp_path / "extra-weights.parquet"
+    source = pq.ParquetFile(tmp_path / "weights.parquet")
+    keys = [(g, source.read_row_group(g).column("cell")[0].as_py()) for g in range(source.metadata.num_row_groups)]
+    group = next(g for g, cell_id in keys if cell_id == delay1)
+
+    with pq.ParquetWriter(broken, source.schema_arrow) as writer:
+        for g in range(source.metadata.num_row_groups):
+            writer.write_table(source.read_row_group(g))
+        writer.write_table(with_text("book", "twin-5")(source.read_row_group(group)))
+    with pytest.raises(m.ArtifactError, match="does not write"):
+        check_files(world, tmp_path / "daily.parquet", broken, tmp_path / "funding.parquet")
+
+
+def test_net_ex_funding_is_rebuilt_from_gross_and_cost(world: World, tmp_path: Path) -> None:
+    scored = list(world.scored)
+    result = scored[0]
+    assert isinstance(result, x1_cells.CellResult) and result.net_ex_funding is not None
+    scored[0] = replace(result, net_ex_funding=result.net_ex_funding + 1e-6)
+    with pytest.raises(m.ArtifactError, match="netExFunding"):
+        m.write_artifacts(world.prep, world.universe.funding, world.cells, world.controls, scored, tmp_path)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_the_funding_is_rederived_from_the_raw_settlements(world: World, tmp_path: Path) -> None:
+    """The writer's funding comes from `prep.rate_open` and `prep.rate_intraday`. With those scaled and every result
+    scored from them, the weights, the funding and `daily.parquet` agree with one another, and only the settlements of
+    the pull, read apart from them, show it."""
+    bad = replace(world.prep, rate_open=world.prep.rate_open * 1.01)
+    scored = x1_cells.score_all(
+        bad,
+        world.cells[:3],
+        (),
+        module_seed=decl.MODULE_SEED,
+        sign_seed=decl.SIGN_SEED,
+        workers=1,
+        draws=DRAWS,
+        sign_draws=DRAWS,
+    )
+    with pytest.raises(m.ArtifactError, match="settlements"):
+        m.write_artifacts(bad, world.universe.funding, world.cells[:3], (), scored, tmp_path)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_the_settlement_funding_equals_the_writers_funding(world: World) -> None:
+    for cell in (world.cells[0], world.cells[4], world.cells[8], world.cells[3]):
+        built = m._cell_book(world.prep, cell)
+        dense = m._funding_dense(world.prep, built.W)
+        raw = m._settlement_funding(world.prep, world.universe.funding, built.W, 0)
+        assert np.max(np.abs(dense - raw)) <= 1e-12 and np.abs(raw).sum() > 0.0
+
+
+def test_the_funding_check_samples_one_in_the_stride_with_a_recorded_seed(
+    world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(m, "FUNDING_CHECK_STRIDE", 10)
+    report = write(world, tmp_path)
+    assert report.check.funding_stride == 10 and report.check.funding_seed == m.FUNDING_CHECK_SEED
+    assert report.check.funding_cells_checked == 2 and report.check.cells_rebuilt == 11
+    text = m._artifact_section(report)
+    assert "a seeded sample of one in 10 (seed 5150707)" in text and "2 of the 11 lines" in text
+    ids = [f"c{i}" for i in range(25)]
+    assert m._funding_sample(ids, 10, 1) == m._funding_sample(ids, 10, 1)
+    assert len(m._funding_sample(ids, 10, 1)) == 3 and m._funding_sample(ids, 1, 1) == set(ids)
+
+
+def rebuild_inputs(world: World, k: int) -> tuple[Any, ...]:
+    """The arguments of `m._rebuild_line` for line `k` of the world, with copies of the stored columns."""
+    cell, result = world.cells[k], world.scored[k]
+    assert isinstance(result, x1_cells.CellResult)
+    rows = m.book_rows(world.prep, cell, result)
+    parts = {
+        r.book: ({n: v.copy() for n, v in r.weights.items()}, {n: v.copy() for n, v in r.funding.items()}) for r in rows
+    }
+    daily = {
+        "day": result.days,
+        "gross": result.gross,
+        "cost": result.cost,
+        "funding": result.funding,
+        "netExFunding": result.net_ex_funding,
+        "net": result.net,
+        "held": result.held_per_day,
+    }
+    if cell.delay == 0:
+        daily["testedGross"] = result.tested_gross
+        daily["testedNet"] = result.tested_net
+    panel = world.prep.panel
+    grid = m._Grid(day0=int(panel.days[0]), shape=panel.open.shape, coins=pd.Index(panel.symbols))
+    return world.prep, world.universe.funding, grid, cell, result, daily, parts
+
+
+def test_the_tested_columns_are_rebuilt_from_the_stored_twin_books(world: World) -> None:
+    for k in (0, 2, 4, 8):
+        args = rebuild_inputs(world, k)
+        assert m._rebuild_line(*args, settlements=True, daily_name="daily.parquet") == 4
+    args = rebuild_inputs(world, 2)
+    twin = f"twin-{book.stale_lags(world.cells[2])[0]}"
+    twin_weights = args[6][twin][0]["weight"]
+    twin_weights[len(twin_weights) // 2] += 1e-6
+    with pytest.raises(m.ArtifactError, match="testedGross"):
+        m._rebuild_line(*args, settlements=False, daily_name="daily.parquet")
+    # The same corruption is also seen by the settlements, which every twin's funding goes through.
+    with pytest.raises(m.ArtifactError, match="settlements"):
+        m._rebuild_line(*args, settlements=True, daily_name="daily.parquet")
+
+
+def test_a_delay_1_line_is_rebuilt_from_its_own_book_and_must_start_on_its_delay_0_day(
+    world: World, tmp_path: Path
+) -> None:
+    for k in (1, 3, 5):
+        args = rebuild_inputs(world, k)
+        assert world.cells[k].delay == 1
+        assert m._rebuild_line(*args, settlements=True, daily_name="daily.parquet") == 1
+    scored = list(world.scored)
+    late = scored[1]
+    assert isinstance(late, x1_cells.CellResult) and late.start is not None
+    scored[1] = replace(late, start=int(late.start) + 1)
+    with pytest.raises(m.ArtifactError, match="must start on the day"):
+        m.write_artifacts(world.prep, world.universe.funding, world.cells, world.controls, scored, tmp_path)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_the_cost_of_a_delay_1_book_splits_rebuild_trades_and_exits(world: World) -> None:
+    for k in (1, 3):
+        cell = world.cells[k]
+        built = m._cell_book(world.prep, cell)
+        rebuilt, leaving = m._trade_split(world.prep, cell)
+        assert np.max(np.abs(rebuilt + leaving - built.traded)) <= 1e-12
+        assert (rebuilt >= 0.0).all() and (leaving >= 0.0).all()
+        cost = m._cost_matrix(world.prep, cell, built)
+        assert np.max(np.abs(cost.sum(axis=1) - built.cost)) <= 1e-12
+        # Each coin-day pays its notional times the cost of one day or of two days before the fill.
+        c = world.prep.cost50
+        expected = np.zeros_like(cost)
+        expected[2:] += rebuilt[2:] * c[:-2]
+        expected[1:] += leaving[1:] * c[:-1]
+        assert np.array_equal(cost, expected)
+        assert world.scored[k].exits is not None
 
 
 def test_a_failed_check_leaves_no_file(world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -552,19 +766,37 @@ def test_a_failed_check_leaves_no_file(world: World, tmp_path: Path, monkeypatch
 
     monkeypatch.setattr(m, "check_artifacts", fail)
     with pytest.raises(m.ArtifactError, match="on purpose"):
-        m.write_artifacts(world.prep, world.cells, world.controls, world.scored, tmp_path)
+        write(world, tmp_path)
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_a_failing_second_rename_removes_the_final_files_it_created(
+    world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = Path.rename
+    calls: list[str] = []
+
+    def flaky(self: Path, target: Any) -> Any:
+        calls.append(self.name)
+        if len(calls) == 2:
+            raise OSError("rename failed on purpose")
+        return real(self, target)
+
+    monkeypatch.setattr(Path, "rename", flaky)
+    with pytest.raises(OSError, match="on purpose"):
+        write(world, tmp_path)
+    assert calls == ["daily.parquet.partial", "weights.parquet.partial"]
     assert list(tmp_path.iterdir()) == []
 
 
 def test_keep_false_measures_the_files_and_leaves_nothing(world: World, tmp_path: Path) -> None:
-    report = m.write_artifacts(world.prep, world.cells, world.controls, world.scored, tmp_path, keep=False)
+    report = write(world, tmp_path, keep=False)
     assert list(tmp_path.iterdir()) == []
     assert report.daily_bytes > 0 and all(b > 0 for b in report.file_bytes.values())
-    delay0 = {book.cell_id(c) for c in world.cells if c.delay == 0}
-    assert set(report.weights_bytes) <= delay0 and set(report.weights_bytes) == set(report.funding_bytes) | set(
-        report.weights_bytes
-    )
+    written = set(written_cells(world))
+    assert set(report.weights_bytes) == written and set(report.funding_bytes) <= written
     assert sum(report.weights_bytes.values()) > 0
+    assert report.write_seconds > 0.0 and report.check_seconds > 0.0
 
 
 def test_the_cell_book_is_the_cell_book_of_the_twin_builder(world: World) -> None:
@@ -587,49 +819,76 @@ def test_the_cell_book_is_the_cell_book_of_the_twin_builder(world: World) -> Non
         assert mine.first_invested == expected.first_invested
 
 
-def test_the_funding_accessor_equals_the_engines_funding_per_coin(world: World, tmp_path: Path) -> None:
-    m.write_artifacts(world.prep, world.cells, world.controls, world.scored, tmp_path)
+def test_the_funding_accessors_equal_the_engines_funding_per_coin(world: World, tmp_path: Path) -> None:
+    write(world, tmp_path)
     table = read(tmp_path / "funding.parquet")
-    cell = world.cells[0]
-    result = world.scored[0]
-    assert isinstance(result, x1_cells.CellResult)
-    cell_id = book.cell_id(cell)
+    index = m.funding_index(table)
     panel = world.prep.panel
-    # The engine's funding of one coin: the book run with the settlements of that coin alone.
-    for symbol in table[table["cell"] == cell_id]["symbol"].unique()[:3]:
-        only = {symbol: world.universe.funding[symbol]}
-        alone = x1_cells.prepare_panel(panel, only)
-        engine = m._cell_book(alone, cell).funding[result.start :]
-        accessor = np.array([m.funding_of(table, cell_id, symbol, int(d)) for d in result.days])
-        assert np.max(np.abs(accessor - engine)) <= 1e-12
-        assert np.abs(engine).sum() > 0.0
+    seen = 0
+    for k in (0, 2):
+        cell = world.cells[k]
+        result = world.scored[k]
+        assert isinstance(result, x1_cells.CellResult)
+        cell_id = book.cell_id(cell)
+        # The engine's funding of one coin: the book run with the settlements of that coin alone.
+        for symbol in table[(table["cell"] == cell_id) & (table["book"] == "cell")]["symbol"].unique()[:3]:
+            alone = x1_cells.prepare_panel(panel, {symbol: world.universe.funding[symbol]})
+            engine = m._cell_book(alone, cell).funding[result.start :]
+            from_index = np.array([m.funding_from_index(index, cell_id, symbol, int(d)) for d in result.days])
+            from_table = np.array([m.funding_of(table, cell_id, symbol, int(d)) for d in result.days])
+            assert np.max(np.abs(from_index - engine)) <= 1e-12
+            assert np.array_equal(from_index, from_table)
+            assert np.abs(engine).sum() > 0.0
+            seen += 1
+    assert seen == 6
+    cell_id = book.cell_id(world.cells[0])
+    result = world.scored[0]
     # A coin-day with no charge is zero, an unknown cell or coin too.
-    assert m.funding_of(table, cell_id, "NOSUCHUSDT", int(result.days[0])) == 0.0
-    assert m.funding_of(table, "no-cell", "BTCUSDT", int(result.days[0])) == 0.0
+    for accessor in (
+        lambda c, s, d: m.funding_of(table, c, s, d),
+        lambda c, s, d: m.funding_from_index(index, c, s, d),
+    ):
+        assert accessor(cell_id, "NOSUCHUSDT", int(result.days[0])) == 0.0
+        assert accessor("no-cell", "BTCUSDT", int(result.days[0])) == 0.0
+        assert accessor(cell_id, "BTCUSDT", 12345) == 0.0
     # Summed over the coins it is the cell's funding of the day.
     day = int(result.days[40])
-    total = table[(table["cell"] == cell_id) & (table["day"] == day)]["funding"].sum()
-    assert abs(total - result.funding[40]) <= 1e-12
+    own = table[(table["cell"] == cell_id) & (table["book"] == "cell") & (table["day"] == day)]
+    assert abs(own["funding"].sum() - result.funding[40]) <= 1e-12
+    # A twin book is read through the same accessor.
+    twin = f"twin-{book.stale_lags(world.cells[0])[0]}"
+    twin_rows = table[(table["cell"] == cell_id) & (table["book"] == twin)]
+    first = twin_rows.iloc[0]
+    assert m.funding_from_index(index, cell_id, first["symbol"], int(first["day"]), book_name=twin) == first["funding"]
+    assert m.funding_of(table, cell_id, first["symbol"], int(first["day"]), book_name=twin) == first["funding"]
 
 
 # 5. The size projection
 
 
-def test_the_size_projection_is_the_sum_over_the_groups_of_the_grid() -> None:
+def test_the_size_projection_is_a_bound_over_the_groups_of_the_grid() -> None:
     counts = {("q5", 1, 30): 10, ("rk", 7, 50): 4}
     samples = [
-        m.SizeSample(("q5", 1, 30), 1, 1_000, 100),
-        m.SizeSample(("q5", 1, 30), 2, 3_000, 200),
-        m.SizeSample(("rk", 7, 50), 1, 5_000, 250),
+        m.SizeSample(("q5", 1, 30), 0, "a", 1_000, 100),
+        m.SizeSample(("q5", 1, 30), 0, "b", 3_000, 200),
+        m.SizeSample(("q5", 1, 30), 1, "c", 500, 100),
+        m.SizeSample(("rk", 7, 50), 0, "d", 5_000, 250),
+        m.SizeSample(("rk", 7, 50), 1, "e", 1_000, 100),
     ]
     total, lines = m.project_artifact_bytes(samples, counts, daily_bytes_per_line_day=2.0, n_lines=3, days=1_000)
-    # q5: 4,000 bytes over 300 cell-days = 13.33 a day, 10 cells, 1,000 days. rk: 20 a day, 4 cells.
-    # Daily: 2 x 3 x 1,000.
-    expected = 4_000 / 300 * 10 * 1_000 + 5_000 / 250 * 4 * 1_000 + 2.0 * 3 * 1_000
+    # The cell with the most bytes per cell-day of a group and delay sets the figure: q5 delay 0 is "b" (15 a day, not
+    # the 10 of "a"), delay 1 is "c" (5 a day); rk is 20 and 10. Daily: 2 x 3 x 1,000.
+    expected = (15 + 5) * 10 * 1_000 + (20 + 10) * 4 * 1_000 + 2.0 * 3 * 1_000
     assert total == round(expected)
-    assert len(lines) == 4 and "total" in lines[-1] and "limit 40 GB" in lines[-1]
+    assert len(lines) == 4 and "total on 1000 days" in lines[-1] and "limit 40 GB" in lines[-1]
+    assert "set by b" in lines[0] and "set by c" in lines[0] and "set by d" in lines[1] and "set by e" in lines[1]
     with pytest.raises(ValueError, match="no sample"):
-        m.project_artifact_bytes(samples[:2], counts, daily_bytes_per_line_day=2.0, n_lines=3)
+        m.project_artifact_bytes(samples[:3], counts, daily_bytes_per_line_day=2.0, n_lines=3, days=1_000)
+    with pytest.raises(ValueError, match="no sample"):
+        m.project_artifact_bytes(
+            [s for s in samples if s.cell_id != "e"], counts, daily_bytes_per_line_day=2.0, n_lines=3, days=1_000
+        )
+    assert m.PROJECTED_DAYS == (1_827, 3_000) and m.REAL_DAYS == 1_827
 
 
 def test_the_grid_groups_add_up_to_the_cells() -> None:
@@ -638,14 +897,24 @@ def test_the_grid_groups_add_up_to_the_cells() -> None:
     assert len(counts) == 18 and set(w for w, _, _ in counts) == {"q5", "rk"}
 
 
-def test_the_timing_sample_has_every_group_and_the_asked_size() -> None:
-    sample = m.timing_sample(40)
-    assert len(sample) == 40 and len(set(sample)) == 40
-    groups = {(c.weights, c.H, c.U) for c in sample[:18]}
-    assert groups == set(m.grid_group_counts()) and all(c.delay == 0 for c in sample[:18])
-    assert all((c.signal, c.L, c.S) == ("ret", 30, 0) for c in sample[:18])
-    with pytest.raises(ValueError, match="at least 18"):
-        m.timing_sample(17)
+def test_the_sizing_cells_are_ret_with_no_skip_in_every_group_and_both_delays() -> None:
+    sizing = m.size_sample_cells()
+    # 18 groups x lookbacks 1 and 30 x two directions x two delays, less the cells of U = 100 and H = 1 at L = 1.
+    assert len(sizing) == len(set(sizing)) == 18 * 8 - 2 * 4 == 136
+    assert all((c.signal, c.S) == ("ret", 0) and c.L in (1, 30) for c in sizing)
+    assert {(c.weights, c.H, c.U) for c in sizing} == set(m.grid_group_counts())
+    assert {(c.direction, c.delay) for c in sizing} == {("mom", 0), ("mom", 1), ("rev", 0), ("rev", 1)}
+    assert set(sizing) <= set(decl.trial_lines())
+    assert not [c for c in sizing if (c.H, c.U, c.L) == (1, 100, 1)]
+
+
+def test_the_timing_sample_starts_with_the_sizing_cells_and_has_the_asked_size() -> None:
+    sizing = m.size_sample_cells()
+    sample = m.timing_sample(200)
+    assert len(sample) == 200 and len(set(sample)) == 200 and sample[: len(sizing)] == sizing
+    assert m.timing_sample(len(sizing)) == sizing
+    with pytest.raises(ValueError, match="at least 136"):
+        m.timing_sample(135)
 
 
 # 6. A whole run, through the runner
@@ -681,7 +950,7 @@ def test_the_runner_runs_the_cut_study_and_logs_every_line(study_run: Any) -> No
     (figure,) = trial["figures"]
     assert figure["label"] == "book" and figure["nullName"] == "studentized-block-bootstrap"
     assert figure["nullDraws"] == DRAWS and figure["p"] is not None
-    assert set(figure["extra"]) == {"pSign", "tail25Net", "tail10Net"}
+    assert set(figure["extra"]) == {"pSign", "tail25Net", "tail10Net", "exits"}
     assert [a["path"] for a in json.loads((record.run_dir / "result.json").read_text())["artifacts"]] == list(
         m.ARTIFACT_FILES
     )
@@ -730,7 +999,12 @@ def test_the_report_has_the_header_and_the_sections_and_no_ranking(study_run: An
     for part in (config["declarationHash"], "3360", "20261206", "20261207", "classes file sha256", "fingerprint um-1d"):
         assert part in declaration, part
     assert "| cell | days | observed t | p | pSign | gross sum | net sum |" in table
+    assert "| net tail 25 | net tail 10 | exits |" in table
+    assert "`exits` is the number of missing-bar exits" in table
     assert "no figure" in table
+    artifacts = text.split("## Artifacts")[1].split("## Not built here")[0]
+    assert "every delay-0 cell's and delay-1 cell's with a figure, and its twins" in artifacts
+    assert "re-derived from the raw settlements of the pull for every line with a figure" in artifacts
     assert len(world.cells) == 12
 
 
@@ -782,7 +1056,7 @@ def test_run_refuses_a_plan_that_is_not_the_declared_lines(tmp_path: Path, cut: 
         m.run(context, planned[1:])
 
 
-def test_run_takes_its_workers_from_the_config_before_the_environment(
+def test_run_takes_its_workers_from_the_environment_only(
     tmp_path: Path, cut: None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     seen: list[int] = []
@@ -794,13 +1068,49 @@ def test_run_takes_its_workers_from_the_config_before_the_environment(
 
     monkeypatch.setattr(x1_cells, "score_all", spy)
     monkeypatch.setenv("X1_WORKERS", "2")
-    for k, extra in enumerate(({}, {"workers": 1})):
-        config = make_config(tmp_path, **extra)
-        run_dir = tmp_path / f"run{k}"
-        run_dir.mkdir()
-        context = make_context(config, run_dir)
-        m.run(context, m.plan(context))
-    assert seen == [2, 1]
+    config = make_config(tmp_path)
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    context = make_context(config, run_dir)
+    m.run(context, m.plan(context))
+    assert seen == [2]
+    # A config that carries `workers` is refused as an unknown key.
+    with pytest.raises(m.ConfigError, match="unknown"):
+        m.plan(make_context(make_config(tmp_path, workers=1), tmp_path / "other"))
+
+
+def test_nothing_is_written_when_a_report_section_fails(
+    tmp_path: Path, cut: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = make_config(tmp_path)
+    run_dir = tmp_path / "run"
+    context = make_context(config, run_dir)
+    planned = m.plan(context)
+
+    def boom(universe: Any) -> None:
+        raise RuntimeError("preflight failed")
+
+    monkeypatch.setattr(m.x1_preflight, "preflight", boom)
+    run_dir.mkdir()
+    with pytest.raises(RuntimeError, match="preflight failed"):
+        m.run(context, planned)
+    # No final file and no partial file: every section but the artifacts' is built before the first write.
+    assert list(run_dir.iterdir()) == []
+
+
+def test_run_refuses_a_universe_built_with_another_classes_file(
+    tmp_path: Path, cut: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = make_config(tmp_path)
+    run_dir = tmp_path / "run"
+    context = make_context(config, run_dir)
+    planned = m.plan(context)
+    m._MARKET.clear()
+    monkeypatch.setattr(m, "load_market", lambda paths: synthetic_universe(classes_sha256=HEX_A))
+    run_dir.mkdir()
+    with pytest.raises(m.ConfigError, match="classes file"):
+        m.run(context, planned)
+    assert list(run_dir.iterdir()) == []
 
 
 def test_a_bad_environment_workers_value_is_refused_by_the_plan(
@@ -815,10 +1125,22 @@ def test_a_bad_environment_workers_value_is_refused_by_the_plan(
 # 7. Timing and preflight
 
 
+TINY_SIZING = (
+    book.Cell("ret", 3, 0, "mom", 1, 30, "q5", 0),
+    book.Cell("ret", 3, 0, "mom", 1, 30, "q5", 1),
+    book.Cell("ret", 3, 0, "rev", 7, 30, "rk", 0),
+    book.Cell("ret", 3, 0, "rev", 7, 30, "rk", 1),
+)
+TINY_GROUPS = {("q5", 1, 30): 5, ("rk", 7, 30): 3}
+
+
 @pytest.fixture
 def tiny_timing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Two groups and four sizing cells instead of the grid's 18 groups and 136 cells, and 100 draws."""
     monkeypatch.setattr(m, "NULL_RESAMPLES", DRAWS)
     monkeypatch.setattr(m, "SIGN_DRAWS", DRAWS)
+    monkeypatch.setattr(m, "size_sample_cells", lambda: TINY_SIZING)
+    monkeypatch.setattr(m, "grid_group_counts", lambda: TINY_GROUPS)
     monkeypatch.delenv("X1_WORKERS", raising=False)
 
 
@@ -826,34 +1148,40 @@ def test_timing_on_a_tiny_panel_prints_times_and_the_projection_and_no_figure(
     tmp_path: Path, tiny_timing: None, capsys: pytest.CaptureFixture[str]
 ) -> None:
     out = tmp_path / "temp"
-    code = m.main(["--timing", "--out", str(out), "--lines", "18", "--days", "400", "--coins", "30"])
+    code = m.main(["--timing", "--out", str(out), "--lines", "12", "--days", "400", "--coins", "30"])
     printed = capsys.readouterr().out
     assert code == 0
     for part in (
-        "timing panel: 30 coins, 400 days, 18 lines",
+        "timing panel: 30 coins, 400 days, 12 lines",
         "prepare:",
         "scoring:",
         "peak memory:",
-        "artifact writing and read-back check",
-        "artifact size projection (1680 delay-0 cells, 3000 days):",
+        "MB in this process,",
+        "MB in the largest worker process",
+        "artifact writing, serial:",
+        "artifact read-back check, serial:",
+        "artifact size projection (1680 delay-0 cells and their delay-1 partners, 1827 days):",
+        "artifact size projection (1680 delay-0 cells and their delay-1 partners, 3000 days):",
         "daily:",
-        "total:",
+        "total on 1827 days:",
+        "total on 3000 days:",
+        "(set by x1-ret-L3-S0-",
         "one shard of 560 lines",
     ):
         assert part in printed, part
-    assert printed.count("weights ") == 18
+    assert printed.count("  weights ") == 2 * len(TINY_GROUPS)
     # No file is left behind, and nothing is printed that is a figure of a cell (no p, no t, no net).
     assert list(out.iterdir()) == []
     for word in ("net", "observed", "p value", "pSign"):
         assert word not in printed.replace("artifact", "")
 
 
-def test_timing_stops_when_the_projection_exceeds_the_limit(
+def test_timing_stops_when_the_projection_on_the_real_span_exceeds_the_limit(
     tmp_path: Path, tiny_timing: None, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(m, "SIZE_LIMIT_BYTES", 1)
-    code = m.main(["--timing", "--out", str(tmp_path / "t"), "--lines", "18", "--days", "400", "--coins", "30"])
-    assert code == 1 and "STOP: the projection exceeds" in capsys.readouterr().out
+    code = m.main(["--timing", "--out", str(tmp_path / "t"), "--lines", "12", "--days", "400", "--coins", "30"])
+    assert code == 1 and "STOP: the projection on 1827 days exceeds" in capsys.readouterr().out
 
 
 def test_timing_refuses_a_folder_that_is_not_empty_and_bad_arguments(
@@ -863,12 +1191,22 @@ def test_timing_refuses_a_folder_that_is_not_empty_and_bad_arguments(
     assert m.main(["--timing", "--out", str(tmp_path)]) == 2
     assert "empty folder" in capsys.readouterr().err
     assert m.main(["--timing", "--out", str(tmp_path / "t"), "--days", "100"]) == 2
+    # The panel starts on 2017-01-01 and must end before 2025: 2,922 days at most.
+    assert m.main(["--timing", "--out", str(tmp_path / "t"), "--days", "2923", "--lines", "4"]) == 2
+    assert "at most 2922" in capsys.readouterr().err
     assert m.main(["--timing"]) == 2
     assert m.main(["--preflight"]) == 2
     with pytest.raises(SystemExit):
         m.main([])
     with pytest.raises(SystemExit):
         m.main(["--timing", "--preflight", "--out", "x", "--config", "y"])
+
+
+def test_the_timing_panel_of_2900_days_starts_on_2017_01_01_and_ends_before_2025() -> None:
+    panel, funding = m.timing_panel(25, m.TIMING_DAYS)
+    assert int(panel.days[0]) == int(datetime(2017, 1, 1, tzinfo=UTC).timestamp() * 1000)
+    assert int(panel.days[-1]) + DAY_MS < 1_735_689_600_000 and len(panel.days) == 2_900
+    assert max(int(f["time"].max()) for f in funding.values()) < 1_735_689_600_000
 
 
 def test_timing_panel_is_ragged_and_deterministic() -> None:
@@ -897,8 +1235,9 @@ def test_preflight_prints_counts_the_hash_and_no_price(
     # A config with another hash says so.
     wrong = {**config, "declarationHash": HEX_A}
     path.write_text(json.dumps(wrong), encoding="utf-8")
-    assert m.main(["--preflight", "--config", str(path)]) == 0
-    assert "config declarationHash DIFFERS" in capsys.readouterr().out
+    assert m.main(["--preflight", "--config", str(path)]) == 1
+    differs = capsys.readouterr().out
+    assert "config declarationHash DIFFERS" in differs and "cells 1680" in differs
     # A bad config is refused with exit 2.
     path.write_text(json.dumps({**config, "seed": 1}), encoding="utf-8")
     assert m.main(["--preflight", "--config", str(path)]) == 2
