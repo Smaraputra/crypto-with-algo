@@ -336,6 +336,37 @@ export function countWaitingOnce(backlog: readonly object[], retrying: readonly 
   return backlog.length + extra;
 }
 
+/**
+ * Starts one retry batch: every row goes into the list of rows being retried (once, however many batches
+ * hold it) and its count of writes in flight goes up by one. A drain that takes longer than a minute lets the
+ * next minute's batch pick up a row that the first batch still holds.
+ */
+export function beginRetry(retrying: object[], inFlight: Map<object, number>, rows: readonly object[]): void {
+  for (const row of rows) {
+    const count = inFlight.get(row) ?? 0;
+    if (count === 0) retrying.push(row);
+    inFlight.set(row, count + 1);
+  }
+}
+
+/**
+ * Ends one retry batch: the count of every row goes down by one, and only a row with no write left in flight
+ * leaves the list of rows being retried. Returns the list to keep.
+ */
+export function endRetry(retrying: object[], inFlight: Map<object, number>, rows: readonly object[]): object[] {
+  const done = new Set<object>();
+  for (const row of rows) {
+    const count = (inFlight.get(row) ?? 0) - 1;
+    if (count > 0) {
+      inFlight.set(row, count);
+    } else {
+      inFlight.delete(row);
+      done.add(row);
+    }
+  }
+  return done.size === 0 ? retrying : retrying.filter((row) => !done.has(row));
+}
+
 /** `x-12.jsonl.gz` -> `x-12.part2.jsonl.gz`. */
 export function partFilePath(finalPath: string, part: number): string {
   return part <= 1 ? finalPath : finalPath.replace(/\.jsonl\.gz$/, `.part${part}.jsonl.gz`);

@@ -101,7 +101,9 @@ import { tapeSocketFactory, type TapeWebSocketConstructor } from '@/lib/tape-rec
 import type { TapeSocketFactory } from '@/lib/tape-recorder/types';
 
 import {
+  beginRetry,
   countWaitingOnce,
+  endRetry,
   FATAL_DEADLINE_MS,
   HourlyGzipSink,
   type SinkConfig,
@@ -546,6 +548,8 @@ export class HyperliquidTradesRecorder {
   private lostGaps: object[] = [];
   /** Gap lines being tried again, still unaccounted for until their write is over. */
   private retryingGaps: object[] = [];
+  /** Writes in flight per row of `retryingGaps`: a row leaves the list only when its last write is over. */
+  private retryingGapWrites = new Map<object, number>();
   /** Symbols the last list dropped, kept until the next list drops them too. */
   private pendingRemovals = new Set<string>();
   private lastTick: { wall: number; mono: number } | null = null;
@@ -1597,14 +1601,10 @@ export class HyperliquidTradesRecorder {
   private emitHeartbeat(): void {
     if (this.stopping) return;
     const now = this.now();
-    // The heartbeat goes first: a backlog of retried lines (or any bulk of lines queued before it) that fills the
-    // queue must not drop it, because a recorder that cannot write its heartbeat asks to be stopped. Lines that
-    // are tried again still limit what it vouches for, because its coverage is limited again at its turn.
-    const beat = this.buildHeartbeat(false, this.computeCoveredUntil(), now);
-    this.queueHeartbeat(beat);
     this.flushSubscribed();
-    this.retryLostGaps();
-
+    // The refused-coin lines of this minute go first, at most one per refused coin (so at most MAX_SUBSCRIPTIONS
+    // of them, far below the queue cap). The heartbeat is queued behind them, so one of them that then fails with
+    // an I/O error is a lost line that the heartbeat sees when its turn comes and does not vouch past.
     for (const [coin, lastEnd] of this.refused) {
       this.writeGap({
         t: now,
@@ -1616,6 +1616,12 @@ export class HyperliquidTradesRecorder {
       });
       this.refused.set(coin, now);
     }
+    // The heartbeat goes ahead of the retry, which is unbounded: a backlog of retried lines that fills the queue
+    // must not drop it, because a recorder that cannot write its heartbeat asks to be stopped. Lines that are
+    // tried again still limit what it vouches for, because its coverage is limited again at its turn.
+    const beat = this.buildHeartbeat(false, this.computeCoveredUntil(), now);
+    this.queueHeartbeat(beat);
+    this.retryLostGaps();
 
     const { symbols, ...rest } = beat;
     this.safeLog('heartbeat', { ...rest, symbolCount: symbols.length });
@@ -1661,11 +1667,11 @@ export class HyperliquidTradesRecorder {
     if (rows.length === 0) return;
     // Loops and a set, not a spread and `includes`: a gap file that stays unwritable for weeks piles up
     // hundreds of thousands of rows, more than a spread can take and too many for a linear search per row.
-    for (const row of rows) this.retryingGaps.push(row);
+    beginRetry(this.retryingGaps, this.retryingGapWrites, rows);
     for (const row of rows) this.sink.appendLine('gaps.jsonl', row);
-    const sent = new Set<object>(rows);
+    // A drain that takes longer than a minute can overlap the next batch: a row leaves the list only when no write is left.
     void this.sink.drain().then(() => {
-      this.retryingGaps = this.retryingGaps.filter((row) => !sent.has(row));
+      this.retryingGaps = endRetry(this.retryingGaps, this.retryingGapWrites, rows);
     });
   }
 

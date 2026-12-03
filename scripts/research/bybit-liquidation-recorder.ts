@@ -113,7 +113,9 @@ import type { TapeSocketFactory } from '@/lib/tape-recorder/types';
 
 import { acceptUniverse, fetchUniverse, planShards, type FetchFn } from './bybit-universe';
 import {
+  beginRetry,
   countWaitingOnce,
+  endRetry,
   FATAL_DEADLINE_MS,
   HourlyGzipSink,
   SINK_GAP_REASONS,
@@ -225,8 +227,10 @@ export interface BybitHeartbeat {
   linesRefused: number;
   /** Heartbeat writes refused behind a full write queue, each counted when it is refused. */
   heartbeatsRefused: number;
-  /** Gap lines and parts lines that are not on disk yet and are tried again every minute, each counted once. */
+  /** Gap lines that are not on disk yet and are tried again every minute, each counted once. They are the lines that cap `coveredUntil`. */
   linesWaiting: number;
+  /** `parts.jsonl` lines that are not on disk yet and are tried again every minute, each counted once. They never cap `coveredUntil`. */
+  partsWaiting: number;
   diskFloor: boolean;
   freeGb: number | null;
   stopped: boolean;
@@ -383,12 +387,15 @@ export class BybitLiquidationRecorder {
   private lostGaps: object[] = [];
   /** Gap lines being tried again, still unaccounted for until their write is over. */
   private retryingGaps: object[] = [];
+  /** Writes in flight per row of `retryingGaps`: a row leaves the list only when its last write is over. */
+  private retryingGapWrites = new Map<object, number>();
   /**
    * `parts.jsonl` lines that were not written. A part line does not depend on the order of the file and says
    * nothing about what the feed recorded, so it is tried again every minute and never limits the coverage.
    */
   private lostParts: object[] = [];
   private retryingParts: object[] = [];
+  private retryingPartWrites = new Map<object, number>();
   /** Part lines already reported as unledgered, so a line refused again every minute is logged once. */
   private unledgeredLogged = new WeakSet<object>();
   /** Symbols the last list dropped, kept until the next list drops them too. */
@@ -1377,7 +1384,8 @@ export class BybitLiquidationRecorder {
       rowsRefused: this.sink.refused,
       linesRefused: this.sink.linesRefused,
       heartbeatsRefused: this.sink.heartbeatsRefused,
-      linesWaiting: this.countLinesWaiting(),
+      linesWaiting: countWaitingOnce(this.lostGaps, this.retryingGaps),
+      partsWaiting: countWaitingOnce(this.lostParts, this.retryingParts),
       diskFloor: this.sink.diskFloorActive,
       freeGb: this.sink.freeGb,
       stopped,
@@ -1472,11 +1480,6 @@ export class BybitLiquidationRecorder {
     }
   }
 
-  /** Lines that are not on disk and are tried again, each counted once (a refused row is in both lists until its retry settles). */
-  private countLinesWaiting(): number {
-    return countWaitingOnce(this.lostGaps, this.retryingGaps) + countWaitingOnce(this.lostParts, this.retryingParts);
-  }
-
   /** Tries every line that waits again: gap lines and parts lines. */
   private retryLostLines(): void {
     this.retryLostGaps();
@@ -1488,23 +1491,22 @@ export class BybitLiquidationRecorder {
     if (rows.length === 0) return;
     // Loops and a set, not a spread and `includes`: a gap file that stays unwritable for weeks piles up
     // hundreds of thousands of rows, more than a spread can take and too many for a linear search per row.
-    for (const row of rows) this.retryingGaps.push(row);
+    beginRetry(this.retryingGaps, this.retryingGapWrites, rows);
     for (const row of rows) this.sink.appendLine('gaps.jsonl', row);
-    const sent = new Set<object>(rows);
-    // Registered before any later file task, so a heartbeat queued next already sees the outcome.
+    // Registered before any later file task, so a heartbeat queued next already sees the outcome. A drain that
+    // takes longer than a minute can overlap the next batch: a row leaves the list only when no write is left.
     void this.sink.drain().then(() => {
-      this.retryingGaps = this.retryingGaps.filter((row) => !sent.has(row));
+      this.retryingGaps = endRetry(this.retryingGaps, this.retryingGapWrites, rows);
     });
   }
 
   private retryLostParts(): void {
     const rows = this.lostParts.splice(0);
     if (rows.length === 0) return;
-    for (const row of rows) this.retryingParts.push(row);
+    beginRetry(this.retryingParts, this.retryingPartWrites, rows);
     for (const row of rows) this.sink.appendLine('parts.jsonl', row);
-    const sent = new Set<object>(rows);
     void this.sink.drain().then(() => {
-      this.retryingParts = this.retryingParts.filter((row) => !sent.has(row));
+      this.retryingParts = endRetry(this.retryingParts, this.retryingPartWrites, rows);
     });
   }
 

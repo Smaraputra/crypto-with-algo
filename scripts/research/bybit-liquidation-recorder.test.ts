@@ -756,6 +756,7 @@ describe('BybitLiquidationRecorder', () => {
       linesRefused: 0,
       heartbeatsRefused: 0,
       linesWaiting: 0,
+      partsWaiting: 0,
       diskFloor: false,
       freeGb: null,
       stopped: true,
@@ -2571,6 +2572,98 @@ describe('BybitLiquidationRecorder heartbeat first at the queue cap (brief 12, S
     internals.lostGaps = [];
     await recorder.stop('SIGTERM');
   });
+
+  describe.each([
+    {
+      name: 'gap',
+      file: 'gaps.jsonl',
+      lost: 'lostGaps',
+      retrying: 'retryingGaps',
+      field: 'linesWaiting' as const,
+      caps: true,
+      row: { t: T0 + 1_000, reason: 'disconnect', conn: 0, symbols: null, from: T0 + 1_000, to: T0 + 2_000 },
+    },
+    {
+      name: 'parts',
+      file: 'parts.jsonl',
+      lost: 'lostParts',
+      retrying: 'retryingParts',
+      field: 'partsWaiting' as const,
+      caps: false,
+      row: { t: T0 + 1_000, stream: DATA_STREAM, hour: T0, file: 'x', rows: 1, sha256: 'y' },
+    },
+  ])('R4c. a slow drain and a row retried again ($name list)', ({ file, lost, retrying, field, caps, row }) => {
+    it('keeps the row counted once and, for gaps, the heartbeat from vouching past it, at every step', async () => {
+      const { recorder, sockets } = makeRecorder({ fetchFn: okFetch(symbolsList(2)) });
+      await recorder.start();
+      const sock = sockets.last();
+      sock.open();
+      ackAllSent(sock);
+      const internals = recorder as unknown as Record<string, object[]> & {
+        handleLineError: (f: string, r: object) => void;
+        sink: {
+          appendLine: (f: string, r: object) => void;
+          drain: () => Promise<void>;
+          writeHeartbeat: (beat: unknown, onResult?: (ok: boolean) => void) => void;
+        };
+      };
+      await internals.sink.drain();
+      const sink = internals.sink;
+      const real = { appendLine: sink.appendLine, drain: sink.drain, writeHeartbeat: sink.writeHeartbeat };
+      let mode: 'refuse' | 'queue' = 'refuse';
+      const drains: Array<() => void> = [];
+      const beats: Array<() => { coveredUntil: number | null }> = [];
+      sink.appendLine = (f, r) => {
+        if (f !== file) return real.appendLine.call(sink, f, r);
+        if (mode === 'refuse') internals.handleLineError(f, r);
+      };
+      sink.drain = () => new Promise<void>((resolve) => drains.push(resolve));
+      sink.writeHeartbeat = (beat) => {
+        beats.push(beat as () => { coveredUntil: number | null });
+      };
+      const minute = async () => {
+        for (let left = HEARTBEAT_EVERY_MS; left > 0; left -= 10_000) {
+          sock.message(JSON.stringify({ topic: `${TOPIC_PREFIX}SYM001USDT`, data: [{ T: Date.now(), s: 'SYM001USDT' }] }));
+          await vi.advanceTimersByTimeAsync(10_000);
+        }
+      };
+      internals[lost] = [row];
+
+      // Minute N: the queue is full, the row is refused at once, and the drain of this minute is slow.
+      await minute();
+      expect(recorder.snapshot()[field]).toBe(1);
+      // Minute N+1: room again, the row goes into the queue while N's drain is still pending.
+      mode = 'queue';
+      await minute();
+      expect(drains).toHaveLength(2);
+      expect(recorder.snapshot()[field]).toBe(1);
+      // N's drain ends before the heartbeat of N+1 comes to its turn in the queue.
+      drains[0]();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(recorder.snapshot()[field]).toBe(1);
+      if (caps) expect(beats.at(-1)?.().coveredUntil ?? Number.POSITIVE_INFINITY).toBeLessThanOrEqual(row.t);
+      // The second copy's write fails with an I/O error: the row is a lost line again, still counted once.
+      internals.handleLineError(file, row);
+      drains[1]();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(recorder.snapshot()[field]).toBe(1);
+      expect(internals[retrying]).toEqual([]);
+      expect(internals[lost]).toEqual([row]);
+      // Minute N+2: the row is written for good.
+      await minute();
+      drains[2]();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(recorder.snapshot()[field]).toBe(0);
+      // The next heartbeat is built with nothing waiting, so it vouches again.
+      await minute();
+      if (caps) expect(beats.at(-1)?.().coveredUntil ?? 0).toBeGreaterThan(row.t);
+
+      sink.appendLine = real.appendLine;
+      sink.drain = real.drain;
+      sink.writeHeartbeat = real.writeHeartbeat;
+      await recorder.stop('SIGTERM');
+    });
+  });
 });
 
 describe('BybitLiquidationRecorder a lost parts.jsonl line (brief 12, S-A)', { timeout: 120_000 }, () => {
@@ -2625,14 +2718,16 @@ describe('BybitLiquidationRecorder a lost parts.jsonl line (brief 12, S-A)', { t
     const beat = readHeartbeat();
     // Not capped at the time the part was listed: it reaches the last frame of the minute.
     expect(beat?.coveredUntil).toBeGreaterThanOrEqual((beat?.t ?? 0) - 20_000);
-    expect(beat?.linesWaiting).toBeGreaterThan(0);
+    expect(beat?.partsWaiting).toBeGreaterThan(0);
+    // A parts line does not cap the coverage, so it is not counted with the lines that do.
+    expect(beat?.linesWaiting).toBe(0);
 
     fs.rmSync(path.join(dir, 'parts.jsonl'), { recursive: true });
     await feed(sock, 70_000);
     await settle(recorder);
     const ledger = readJsonl<{ stream: string; hour: number; file: string }>(path.join(dir, 'parts.jsonl'));
     expect(ledger.some((e) => e.stream === DATA_STREAM && e.hour === T0)).toBe(true);
-    expect(recorder.snapshot().linesWaiting).toBe(0);
+    expect(recorder.snapshot()).toMatchObject({ linesWaiting: 0, partsWaiting: 0 });
 
     const lastFrame = await feed(sock, 20_000);
     await recorder.stop('SIGTERM');
@@ -2652,7 +2747,9 @@ describe('BybitLiquidationRecorder a lost parts.jsonl line (brief 12, S-A)', { t
     expect(unledgered).toHaveLength(new Set(unledgered).size);
     const beat = readHeartbeat();
     expect(beat?.coveredUntil).toBeGreaterThanOrEqual((beat?.t ?? 0) - 20_000);
-    expect(beat?.linesWaiting).toBeGreaterThan(0);
+    expect(beat?.partsWaiting).toBeGreaterThan(0);
+    // A parts line does not cap the coverage, so it is not counted with the lines that do.
+    expect(beat?.linesWaiting).toBe(0);
     const lastFrame = await feed(sock, 20_000);
     await recorder.stop('SIGTERM');
     expect(readHeartbeat()).toMatchObject({ stopped: true });

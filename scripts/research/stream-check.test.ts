@@ -1330,6 +1330,125 @@ describe('parts ledger, empty parts, limits and the first recording (brief 11, A
   });
 });
 
+describe('universe lines after the window end (brief 13, b)', () => {
+  const report = async (from = H10, to = H11) => await buildReport(dir, from, to, CANARY_JUDGED_LIMIT_MS);
+  const base: UniverseLine[] = [
+    { t: H10, event: 'start', carriedFrom: null },
+    { t: H10, event: 'universe', symbols: ['BTCUSDT', 'SOLUSDT'], added: ['BTCUSDT', 'SOLUSDT'], removed: [], rejected: [] },
+    { t: H10, event: 'subscribed', conn: 0, symbols: ['BTCUSDT', 'SOLUSDT'] },
+  ];
+
+  it('b1. an outage that runs past the window end, with a symbol removed after the end and before the outage closed, is explained by the gap that names the remaining symbols', async () => {
+    const cut = H10 + 30 * 60_000;
+    const removedAt = H11 + 5 * 60_000;
+    appendJsonl('universe.jsonl', [
+      ...base,
+      { t: removedAt, event: 'universe', symbols: ['BTCUSDT'], added: [], removed: ['SOLUSDT'], rejected: [] },
+    ] satisfies UniverseLine[]);
+    writeDataFile(H10, regularFrames(H10, cut, 0));
+    // The recorder closes the outage after the removal, so the line names only the symbol that is left.
+    appendJsonl('gaps.jsonl', [
+      { t: H11 + 10 * 60_000, reason: 'disconnect', conn: 0, symbols: ['BTCUSDT'], from: cut, to: H11 + 10 * 60_000 },
+    ] satisfies RecorderGap[]);
+    const r = await report();
+    expect(r.unexplained).toEqual([]);
+    expect(r.problems).toEqual([]);
+    expect(r.ok).toBe(true);
+  });
+
+  it('b2. a gap that does not name a symbol the connection still carried at its end is still no explanation', async () => {
+    const cut = H10 + 30 * 60_000;
+    appendJsonl('universe.jsonl', [
+      ...base,
+      { t: H11 + 5 * 60_000, event: 'universe', symbols: ['BTCUSDT', 'SOLUSDT'], added: [], removed: [], rejected: [] },
+    ] satisfies UniverseLine[]);
+    writeDataFile(H10, regularFrames(H10, cut, 0));
+    appendJsonl('gaps.jsonl', [
+      { t: H11 + 10 * 60_000, reason: 'disconnect', conn: 0, symbols: ['BTCUSDT'], from: cut, to: H11 + 10 * 60_000 },
+    ] satisfies RecorderGap[]);
+    const r = await report();
+    expect(r.unexplained.length).toBeGreaterThan(0);
+    expect(r.ok).toBe(false);
+  });
+
+  it('b3. a removal or a subscription after the window end changes nothing that is judged inside the window', async () => {
+    // XRPUSDT is listed in the window and never acknowledged, and the list drops it after the window end.
+    appendJsonl('universe.jsonl', [
+      { t: H10, event: 'start', carriedFrom: null },
+      { t: H10, event: 'universe', symbols: ['BTCUSDT', 'XRPUSDT'], added: ['BTCUSDT', 'XRPUSDT'], removed: [], rejected: [] },
+      { t: H10, event: 'subscribed', conn: 0, symbols: ['BTCUSDT'] },
+      { t: H11 + 60_000, event: 'universe', symbols: ['BTCUSDT'], added: [], removed: ['XRPUSDT'], rejected: [] },
+      // A connection that first subscribed after the window end is not expected inside it.
+      { t: H11 + 120_000, event: 'subscribed', conn: 1, symbols: ['SOLUSDT'] },
+    ] satisfies UniverseLine[]);
+    writeDataFile(H10, regularFrames(H10, H11, 0));
+    const r = await report();
+    expect(r.neverSubscribed).toEqual(['XRPUSDT']);
+    expect(r.unexplained).toEqual([]);
+    expect(r.ok).toBe(false);
+  });
+});
+
+describe('a published part that is in no ledger read (brief 13, d)', () => {
+  const run: UniverseLine[] = [
+    { t: H10, event: 'start', carriedFrom: null },
+    { t: H10, event: 'universe', symbols: ['BTCUSDT'], added: ['BTCUSDT'], removed: [], rejected: [] },
+    { t: H10, event: 'subscribed', conn: 0, symbols: ['BTCUSDT'] },
+  ];
+  const report = async () => await buildReport(dir, H10, H11, CANARY_JUDGED_LIMIT_MS);
+  const contentHash = (rel: string) => crypto.createHash('sha256').update(zlib.gunzipSync(fs.readFileSync(path.join(dir, rel)))).digest('hex');
+  const rowsOf = (rel: string) => zlib.gunzipSync(fs.readFileSync(path.join(dir, rel))).toString('utf8').split('\n').filter(Boolean).length;
+  const listPart = (rel: string, stream: string, hour: number) =>
+    appendJsonl('parts.jsonl', [{ t: hour + 60_000, stream, hour, file: rel, rows: rowsOf(rel), sha256: contentHash(rel) }]);
+
+  it('d1. a part that is on disk and was never ledgered is named as a note, with its hour, and the check stays OK', async () => {
+    appendJsonl('universe.jsonl', run);
+    const half = H10 + 30 * 60_000;
+    const canary = writeCanaryFile(H10, canaryRows(H10, H11, 0));
+    const first = writeDataFile(H10, [liveFrame(H10 + 5_000, 0)]);
+    const second = writeDataFile(H10, [liveFrame(half + 5_000, 0)], 2);
+    listPart(canary, CANARY_STREAM, H10);
+    listPart(first, DATA_STREAM, H10);
+    // The recorder crashed between publishing the second part and writing its ledger line.
+    const r = await report();
+    expect(r.ok).toBe(true);
+    expect(r.problems).toEqual([]);
+    expect(r.unledgeredParts).toEqual([{ file: second, hour: new Date(H10).toISOString() }]);
+    const text = formatReport(r);
+    expect(text).toContain(`UNLEDGERED PART ${second} of ${new Date(H10).toISOString()}`);
+    expect(text).toContain('a later loss of it cannot be detected');
+    expect(text).toMatch(/Totals: .*unledgeredParts=1/);
+    expect(text).toContain('RESULT: OK');
+  });
+
+  it('d1. a part that was ledgered between the two reads of the ledger is not named', async () => {
+    appendJsonl('universe.jsonl', run);
+    const canary = writeCanaryFile(H10, canaryRows(H10, H11, 0));
+    const first = writeDataFile(H10, [liveFrame(H10 + 5_000, 0)]);
+    listPart(canary, CANARY_STREAM, H10);
+    listPart(first, DATA_STREAM, H10);
+    const dayDir = path.join(dir, dayFolder(H10));
+    const realReaddir = fs.readdirSync;
+    let published = false;
+    vi.spyOn(fs, 'readdirSync').mockImplementation(((...args: unknown[]) => {
+      if (!published && args.length === 1 && args[0] === dayDir) {
+        // The first read of the ledger is over. The recorder publishes a second part and ledgers it, and the
+        // folder read that follows sees the part: it is in the second read of the ledger and not in the first.
+        published = true;
+        const rel = writeDataFile(H10, [liveFrame(H10 + 50 * 60_000, 0)], 2);
+        listPart(rel, DATA_STREAM, H10);
+      }
+      return (realReaddir as (...a: unknown[]) => unknown)(...args);
+    }) as typeof fs.readdirSync);
+    const r = await report();
+    expect(published).toBe(true);
+    expect(r.hours[0].files).toBe(2);
+    expect(r.unledgeredParts).toEqual([]);
+    expect(r.ok).toBe(true);
+    expect(formatReport(r)).not.toContain('UNLEDGERED PART');
+  });
+});
+
 describe('streaming read (brief 10, B4c)', () => {
   it('FrameClusters gives the silences of the sorted points, whatever the order of arrival', () => {
     const points = [5, 1, 90_000, 20, 90_030, 400_000, 100, 399_990];

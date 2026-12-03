@@ -52,7 +52,10 @@
  * and hour with that content and row count, matched by content and not by name (a part that was lost and
  * whose name was taken again by a later run still shows as lost). A restart inside an hour makes a second
  * part, and without the ledger the loss of either part would leave the other looking like a whole hour. A
- * part with no row is never called a duplicate of another empty part.
+ * part with no row is never called a duplicate of another empty part. The ledger is read twice, before and after
+ * the folder scan: a published part of the window that is in neither read is named as an UNLEDGERED PART (a
+ * note with the part and its hour, and a count in the Totals line, never a problem: a crash between the publish
+ * and the ledger line leaves one). A later loss of such a part cannot be detected.
  *
  * Result:
  * OK needs frames, a liquidation frame in every hour that no gap covers, no unexplained silence, no
@@ -153,6 +156,12 @@ export interface CheckReport {
   coveredUntil: number | null;
   /** The earliest time the universe record shows the recorder running, or null when it shows none. */
   firstRecordingAt: number | null;
+  /**
+   * Published parts of the window that are in no read of `parts.jsonl` (one before the folder scan, one after).
+   * A note, not a problem: a crash between the publish and its ledger line leaves one. A later loss of such a
+   * part cannot be detected, because nothing says it was ever there.
+   */
+  unledgeredParts: { file: string; hour: string }[];
   problems: string[];
   /** Time in the window inside any gap that explains a silence. */
   gapUnionMs: number;
@@ -1085,41 +1094,49 @@ export async function buildReport(dir: string, from: number, to: number, maxSile
   for (const line of universeLines) {
     if (universeTime(line) === null) continue;
     const u = JSON.parse(line) as Partial<UniverseLine> & { t: number };
-    if (u.t >= to) continue;
+    // A line at or after the window end still changes who carried what, which decides whether a gap that runs
+    // past the end explains anything (the recorder closes an outage naming the symbols it has by then). It
+    // changes nothing that is judged inside the window: what was acknowledged, listed or expected stays as it
+    // was at the window end.
+    const late = u.t >= to;
     const strings = (list: unknown) => (Array.isArray(list) ? list.filter((s): s is string => typeof s === 'string') : []);
 
     if (u.event === 'start') {
       // A new process: nothing of an earlier run is subscribed or expected any more.
-      for (const conn of [...expectedSince.keys()]) stopExpecting(conn, u.t);
+      if (!late) for (const conn of [...expectedSince.keys()]) stopExpecting(conn, u.t);
       members.clear();
       for (const conn of membership.keys()) noteMembers(conn, u.t);
       // A run that started moments before the end has had no time to subscribe: its symbols are
       // still judged on what the run before it recorded.
-      if (u.t <= to - maxSilenceMs) {
+      if (!late && u.t <= to - maxSilenceMs) {
         latestSubscribedBySymbol.clear();
         listedSince.clear();
       }
     } else if (u.event === 'universe') {
-      lastUniverseSymbols = strings(u.symbols);
-      for (const sym of lastUniverseSymbols) if (!listedSince.has(sym)) listedSince.set(sym, u.t);
-      for (const sym of strings(u.removed)) {
-        listedSince.delete(sym);
-        // A symbol that left and came back needs a new acknowledgement: the old one is not evidence.
-        latestSubscribedBySymbol.delete(sym);
+      if (!late) {
+        lastUniverseSymbols = strings(u.symbols);
+        for (const sym of lastUniverseSymbols) if (!listedSince.has(sym)) listedSince.set(sym, u.t);
+        for (const sym of strings(u.removed)) {
+          listedSince.delete(sym);
+          // A symbol that left and came back needs a new acknowledgement: the old one is not evidence.
+          latestSubscribedBySymbol.delete(sym);
+        }
       }
       for (const [conn, set] of members) {
         for (const sym of strings(u.removed)) set.delete(sym);
         noteMembers(conn, u.t);
-        if (set.size === 0) stopExpecting(conn, u.t);
+        if (!late && set.size === 0) stopExpecting(conn, u.t);
       }
     } else if (u.event === 'subscribed' && isWholeNonNegative(u.conn)) {
       const set = members.get(u.conn) ?? new Set<string>();
       members.set(u.conn, set);
-      if (!expected.has(u.conn)) expected.set(u.conn, []);
-      if (!expectedSince.has(u.conn)) expectedSince.set(u.conn, u.t);
+      if (!late) {
+        if (!expected.has(u.conn)) expected.set(u.conn, []);
+        if (!expectedSince.has(u.conn)) expectedSince.set(u.conn, u.t);
+      }
       for (const sym of strings(u.symbols)) {
         set.add(sym);
-        latestSubscribedBySymbol.set(sym, Math.max(u.t, latestSubscribedBySymbol.get(sym) ?? u.t));
+        if (!late) latestSubscribedBySymbol.set(sym, Math.max(u.t, latestSubscribedBySymbol.get(sym) ?? u.t));
       }
       noteMembers(u.conn, u.t);
     }
@@ -1220,6 +1237,24 @@ export async function buildReport(dir: string, from: number, to: number, maxSile
     }
   }
 
+  // The ledger a second time, after the scan: a part that was ledgered while the folders were read is in this read
+  // and not in the first. A part in neither was published and never ledgered (a crash between the two steps, or a
+  // ledger line that was lost for good). It is a note and no problem, and a later loss of it cannot be detected.
+  const ledgeredContent = new Set<string>();
+  const ledgeredNames = new Set<string>();
+  for (const line of [...ledgerLines, ...readNonEmptyLines(path.join(dir, 'parts.jsonl'))]) {
+    const entry = parsePartEntry(line);
+    if (entry === null) continue;
+    if (entry.sha256 !== null) ledgeredContent.add(`${entry.stream}|${entry.hour}|${entry.sha256}`);
+    ledgeredNames.add(entry.file);
+  }
+  const unledgeredParts: { file: string; hour: string }[] = [];
+  for (const [key, found] of partsFound) {
+    if (ledgeredContent.has(key) || ledgeredNames.has(found.file)) continue;
+    unledgeredParts.push({ file: found.file, hour: new Date(Number(key.split('|')[1])).toISOString() });
+  }
+  unledgeredParts.sort((a, b) => a.file.localeCompare(b.file));
+
   const uniqueUniverse = [...new Set(lastUniverseSymbols)];
   // A symbol listed moments before the end of the window has had no time to be acknowledged.
   const neverSubscribed = uniqueUniverse
@@ -1285,6 +1320,7 @@ export async function buildReport(dir: string, from: number, to: number, maxSile
     refused,
     coveredUntil,
     firstRecordingAt,
+    unledgeredParts,
     problems,
     gapUnionMs,
     bytes,
@@ -1309,8 +1345,11 @@ export function formatReport(report: CheckReport): string {
   }
 
   lines.push(
-    `Totals: frames=${report.totals.frames} liquidations=${report.totals.liquidations} symbols=${report.totals.symbols} badRows=${report.totals.badRows}`
+    `Totals: frames=${report.totals.frames} liquidations=${report.totals.liquidations} symbols=${report.totals.symbols} badRows=${report.totals.badRows} unledgeredParts=${report.unledgeredParts.length}`
   );
+  for (const part of report.unledgeredParts) {
+    lines.push(`Note: UNLEDGERED PART ${part.file} of ${part.hour} (published and in no read of parts.jsonl, not a problem; a later loss of it cannot be detected)`);
+  }
 
   if (report.lagMs) {
     const l = report.lagMs;

@@ -2305,4 +2305,110 @@ describe('HyperliquidTradesRecorder heartbeat first at the queue cap (brief 12, 
     internals.lostGaps = [];
     await recorder.stop('SIGTERM');
   });
+
+  it('R4a. a refused-coin gap line whose write fails with an I/O error in the minute does not leave a heartbeat that vouches past it', async () => {
+    const { recorder, sockets } = makeRecorder();
+    await recorder.start();
+    sockets.last().open();
+    ackAllSent(sockets.last());
+    const internals = recorder as unknown as {
+      refused: Map<string, number>;
+      lostGaps: object[];
+      sink: { drain: () => Promise<void> };
+    };
+    await internals.sink.drain();
+    // gaps.jsonl is a folder: every write of a gap line fails with an I/O error (EISDIR), the queue is not full.
+    fs.mkdirSync(path.join(dir, 'gaps.jsonl'));
+    const refusedSince = T0 - 30_000;
+    internals.refused.set('BAD', refusedSince);
+    // Frames keep arriving, so without the refused line the coverage would reach the heartbeat's own time.
+    for (let left = HEARTBEAT_EVERY_MS; left > 0; left -= 5_000) {
+      await vi.advanceTimersByTimeAsync(5_000);
+      sockets.last().message('{"channel":"pong"}');
+    }
+    await internals.sink.drain();
+    expect(internals.lostGaps).toHaveLength(1);
+    const beat = readHeartbeat();
+    expect(beat?.t).toBe(Date.now());
+    // The line that would explain the minute is missing from the disk: the heartbeat on disk must not vouch past it.
+    expect(beat?.coveredUntil ?? Number.POSITIVE_INFINITY).toBeLessThanOrEqual(refusedSince);
+    internals.refused.clear();
+    internals.lostGaps = [];
+    fs.rmdirSync(path.join(dir, 'gaps.jsonl'));
+    await recorder.stop('SIGTERM');
+  });
+
+  it('R4c. a slow drain (longer than a minute) and a refused row retried again: the row stays counted once and the heartbeat does not vouch past it, to the end', async () => {
+    const { recorder, sockets } = makeRecorder();
+    await recorder.start();
+    const sock = sockets.last();
+    sock.open();
+    ackAllSent(sock);
+    const internals = recorder as unknown as {
+      lostGaps: object[];
+      retryingGaps: object[];
+      handleLineError: (file: string, row: object) => void;
+      sink: {
+        appendLine: (file: string, row: object) => void;
+        drain: () => Promise<void>;
+        writeHeartbeat: (beat: unknown, onResult?: (ok: boolean) => void) => void;
+      };
+    };
+    await internals.sink.drain();
+    const real = { appendLine: internals.sink.appendLine, drain: internals.sink.drain, writeHeartbeat: internals.sink.writeHeartbeat };
+    const sink = internals.sink;
+    let mode: 'refuse' | 'queue' = 'refuse';
+    const drains: Array<() => void> = [];
+    const beats: Array<() => { coveredUntil: number | null }> = [];
+    sink.appendLine = (file, row) => {
+      if (file !== 'gaps.jsonl') return real.appendLine.call(sink, file, row);
+      if (mode === 'refuse') internals.handleLineError(file, row);
+    };
+    sink.drain = () => new Promise<void>((resolve) => drains.push(resolve));
+    sink.writeHeartbeat = (beat) => {
+      beats.push(beat as () => { coveredUntil: number | null });
+    };
+    const minute = async () => {
+      for (let left = HEARTBEAT_EVERY_MS; left > 0; left -= 5_000) {
+        await vi.advanceTimersByTimeAsync(5_000);
+        sock.message('{"channel":"pong"}');
+      }
+    };
+    const row = { t: T0 + 1_000, reason: 'disconnect', conn: 0, symbols: null, from: T0 + 1_000, to: T0 + 2_000 };
+    internals.lostGaps = [row];
+
+    // Minute N: the queue is full, the row is refused again at once, and the drain of this minute is slow.
+    await minute();
+    expect(recorder.snapshot().linesWaiting).toBe(1);
+    // Minute N+1: room again, the row is accepted into the queue while N's drain is still pending.
+    mode = 'queue';
+    await minute();
+    expect(drains).toHaveLength(2);
+    expect(recorder.snapshot().linesWaiting).toBe(1);
+    // N's drain ends before the heartbeat of N+1 comes to its turn in the queue.
+    drains[0]();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(recorder.snapshot().linesWaiting).toBe(1);
+    expect(beats.at(-1)?.().coveredUntil ?? Number.POSITIVE_INFINITY).toBeLessThanOrEqual(row.from);
+    // The second copy's write then fails with an I/O error: the row is a lost line again, counted once.
+    internals.handleLineError('gaps.jsonl', row);
+    drains[1]();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(recorder.snapshot().linesWaiting).toBe(1);
+    expect(internals.retryingGaps).toEqual([]);
+    expect(internals.lostGaps).toEqual([row]);
+    // Minute N+2: the row is written for good.
+    await minute();
+    drains[2]();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(recorder.snapshot().linesWaiting).toBe(0);
+    // The next heartbeat is built with nothing waiting, so it vouches again.
+    await minute();
+    expect(beats.at(-1)?.().coveredUntil ?? 0).toBeGreaterThan(row.from);
+
+    sink.appendLine = real.appendLine;
+    sink.drain = real.drain;
+    sink.writeHeartbeat = real.writeHeartbeat;
+    await recorder.stop('SIGTERM');
+  });
 });
