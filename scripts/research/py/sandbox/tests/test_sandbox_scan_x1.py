@@ -172,6 +172,28 @@ def _result(world: World, record_id: str) -> x1_cells.CellResult:
     return result
 
 
+def _held_pairs(world: World, cell: book.Cell, result: x1_cells.CellResult, *, twins: bool) -> np.ndarray:
+    """Boolean (days of the series, coins) mask of the coin-days held by the cell's own book and, with `twins`, by
+    any twin book, rebuilt with the study's own books and not with the builder."""
+    own, others = book.twin_books(
+        world.prep.panel,
+        world.prep.R,
+        world.prep.last_bar,
+        world.prep.score(cell.signal, cell.L, cell.S),
+        world.prep.rank,
+        world.prep.cost50,
+        world.prep.rate_open,
+        world.prep.rate_intraday,
+        cell=cell,
+    )
+    start = int(result.start or 0)
+    mask = own.W[start:] != 0.0
+    if twins:
+        for other in others:
+            mask = mask | (other.W[start:] != 0.0)
+    return mask
+
+
 # The registry entry
 
 
@@ -267,7 +289,17 @@ def test_the_builder_reproduces_the_daily_figures_of_a_cell_and_its_arm(world: W
         assert np.array_equal(built.days, result.days)
         assert np.array_equal(built.values, result.net)
         assert result.tested_net is not None and np.array_equal(built.drift_free, result.tested_net)
-        assert built.held_coin_days == int(result.held_per_day.sum()) > 0  # type: ignore[union-attr]
+        delay_0 = record_id in (ID_UP, ID_DOWN)
+        cell = CELL_UP if record_id == ID_UP else CELL_DOWN
+        own_only = int(result.held_per_day.sum())  # type: ignore[union-attr]
+        assert own_only > 0
+        if delay_0:
+            # The union of the cell's and its twins' coin-days, each pair once, is larger than the cell's own.
+            union = int(_held_pairs(world, cell, result, twins=True).sum())
+            assert built.held_coin_days == union > own_only
+            assert own_only == int(_held_pairs(world, cell, result, twins=False).sum())
+        else:
+            assert built.held_coin_days == own_only  # a delay-1 arm: its own book only
         assert built.n_coins == len(built.coins) > 0 and built.has_series
         assert built.uncovered_coin_days == 0 and built.uncovered_by_kind == {"a": 0, "b": 0, "c": 0}
         assert built.funding_flags == {}
@@ -311,22 +343,66 @@ def gap_world(tmp_path_factory: pytest.TempPathFactory) -> World:
     return World(universe, prep, scored, run_dir, _rows_of(scored, ids), _market(universe, prep))
 
 
-def test_held_coin_days_inside_a_gap_of_the_funding_data_are_counted_by_kind(gap_world: World) -> None:
+def _inside_gap(world: World, result: x1_cells.CellResult) -> np.ndarray:
+    """Which days of the series have a bar, (open, close], that meets the gap [00:00 of day 500, 00:00 of day 540):
+    the bars of panel days 499 to 539."""
     first, stop = GAP_DAYS
+    assert result.days is not None
+    index = (result.days - int(world.prep.panel.days[0])) // xt.DAY_MS
+    return (index >= first - 1) & (index <= stop - 1)
+
+
+def test_held_coin_days_inside_a_gap_of_the_funding_data_are_counted_by_kind(gap_world: World) -> None:
     result = gap_world.scored[0]
-    assert isinstance(result, x1_cells.CellResult) and result.days is not None and result.held_per_day is not None
-    # A day is uncovered when its bar, (open, close], meets the gap [00:00 of day 500, 00:00 of day 540): the bars of
-    # days 499 to 539. The expected count is read from the study's own count of coins held, not from the builder.
-    index = (result.days - int(gap_world.prep.panel.days[0])) // xt.DAY_MS
-    inside = (index >= first - 1) & (index <= stop - 1)
-    expected = int(result.held_per_day[inside].sum())
+    assert isinstance(result, x1_cells.CellResult) and result.held_per_day is not None
+    inside = _inside_gap(gap_world, result)
+    # The expected counts come from the study's own books (the cell and its twins), not from the builder.
+    union = _held_pairs(gap_world, CELL_UP, result, twins=True)
+    own = _held_pairs(gap_world, CELL_UP, result, twins=False)
+    assert int(own.sum()) == int(result.held_per_day.sum())
+    expected = int(union[inside].sum())
 
     built = scan_x1.series_reader(gap_world.run_dir, gap_world.market, gap_world.rows)(ID_UP, "1d")
 
-    assert expected > 0 and built.held_coin_days == int(result.held_per_day.sum())
+    assert expected > 0 and built.held_coin_days == int(union.sum())
     assert built.uncovered_by_kind == {"a": expected, "b": 0, "c": 0}
     assert built.uncovered_coin_days == expected
     assert built.uncovered_share == expected / built.held_coin_days > 0.01 and not built.has_series
+
+
+def test_a_coin_day_held_only_by_a_twin_book_inside_a_gap_raises_the_uncovered_count(
+    gap_world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result = gap_world.scored[0]
+    assert isinstance(result, x1_cells.CellResult)
+    inside = _inside_gap(gap_world, result)
+    union = _held_pairs(gap_world, CELL_UP, result, twins=True)
+    own = _held_pairs(gap_world, CELL_UP, result, twins=False)
+    only_twins = union & ~own
+    assert int(only_twins[inside].sum()) > 0  # coin-days that only a twin holds, inside the gap
+
+    built = scan_x1.series_reader(gap_world.run_dir, gap_world.market, gap_world.rows)(ID_UP, "1d")
+
+    own_uncovered = int(own[inside].sum())
+    assert built.uncovered_coin_days == own_uncovered + int(only_twins[inside].sum()) > own_uncovered
+    own_share = own_uncovered / int(own.sum())
+    assert built.uncovered_share > own_share
+    # A limit between the two shares: the cell's own book alone would have a series, the union has none.
+    monkeypatch.setattr(scan, "UNCOVERED_MAX_PERCENT", 100 * (own_share + built.uncovered_share) / 2)
+    assert not built.has_series
+    assert dataclasses.replace(built, held_coin_days=int(own.sum()), uncovered_coin_days=own_uncovered).has_series
+
+
+def test_a_delay_1_arm_is_judged_over_its_own_book_only(gap_world: World) -> None:
+    result = gap_world.scored[1]
+    assert isinstance(result, x1_cells.CellResult) and result.held_per_day is not None
+    inside = _inside_gap(gap_world, result)
+    own = int(result.held_per_day[inside].sum())
+
+    built = scan_x1.series_reader(gap_world.run_dir, gap_world.market, gap_world.rows)(book.cell_id(ARM_UP), "1d")
+
+    assert own > 0 and built.held_coin_days == int(result.held_per_day.sum())
+    assert built.uncovered_by_kind == {"a": own, "b": 0, "c": 0} and built.uncovered_coin_days == own
 
 
 def test_the_last_bar_after_the_last_settlement_is_a_gap_of_kind_c_when_the_reference_span_runs_on(
@@ -338,8 +414,12 @@ def test_the_last_bar_after_the_last_settlement_is_a_gap_of_kind_c_when_the_refe
 
     built = scan_x1.series_reader(world.run_dir, market, world.rows)(ID_UP, "1d")
 
-    assert result.held_per_day is not None
-    assert built.uncovered_by_kind == {"a": 0, "b": 0, "c": int(result.held_per_day[-1])}
+    # The coins held on the last day by the cell or by any twin book, each once.
+    assert built.uncovered_by_kind == {
+        "a": 0,
+        "b": 0,
+        "c": int(_held_pairs(world, CELL_UP, result, twins=True)[-1].sum()),
+    }
     assert built.has_series  # about one day in a thousand: under the 1% limit
 
 

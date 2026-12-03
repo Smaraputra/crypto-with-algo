@@ -20,6 +20,8 @@ What the builder does for a cell:
   twin of point 9 of the study brief), both verified by the rebuild for a delay-0 cell.
 - Counts held coin-days and the uncovered ones from the gaps of the funding data (Amendment 1, A1.1, through
   `scan.funding_gaps`), with the coin's first and last `um-1d` bar as the reference bars of kinds (b) and (c).
+  A delay-0 cell is judged over the union of the (coin, day) pairs of its own book and its twin books, each pair once;
+  a delay-1 arm has no twin books stored and is judged over its own book.
 
 The config: X1's report prints none (M1's does), so `config_of` reads `config.json` from the run folder when the
 report has no Config section. The scan checks it by the run's `configHash` and the dataset fingerprints, like any
@@ -281,14 +283,18 @@ class BookSeries:
         except x1.ArtifactError as exc:
             # The study's messages name the line and the column and hold no figure.
             raise scan.ScanError(f"reconstruction: {exc}".splitlines()[0]) from exc
-        own_weights = parts[x1.BOOK_CELL][0]
-        held_days, held_symbols = self._held(own_weights, int(days[0]))
+        # The tested series subtracts the twin books' funding, so a coin-day is judged for coverage when the cell's book
+        # or any of its twin books holds the coin that day (a delay-1 arm has no twin books stored: its own book only).
+        # A pair held by several books is counted once (`_series` takes the unique days of each coin).
+        held = [self._held(weights, int(days[0])) for weights, _ in parts.values()]
+        held_days = np.concatenate([day for day, _ in held])
+        held_symbols = np.concatenate([symbol for _, symbol in held])
         return self._series(days, daily, held_days, held_symbols)
 
     @staticmethod
     def _held(weights: Mapping[str, np.ndarray] | None, first_day: int) -> tuple[np.ndarray, np.ndarray]:
-        """The days and symbols of the coin-days the cell's own book holds: a weight held after the day's open, on a
-        day of the series (the weights are stored from the day before it, for the funding of the first day)."""
+        """The days and symbols of the coin-days one book holds: a weight held after the day's open, on a day of the
+        series (the weights are stored from the day before it, for the funding of the first day)."""
         if weights is None:
             return np.empty(0, dtype=np.int64), np.empty(0, dtype=object)
         keep = (weights["weight"] != 0.0) & (weights["day"] >= first_day)
@@ -318,7 +324,7 @@ class BookSeries:
         uncovered_total = 0
         flags: dict[str, dict[str, int]] = {}
         for symbol in coins:
-            mine = np.sort(held_days[held_symbols == symbol])
+            mine = np.unique(held_days[held_symbols == symbol])
             gap_days = scan._gap_days(self._gaps_of(symbol), mine, mine + DAY_MS, np.ones(len(mine), dtype=bool))
             held_total += len(mine)
             uncovered_total += len(np.unique(np.concatenate(list(gap_days.values()))))
