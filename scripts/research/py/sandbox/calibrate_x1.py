@@ -2,7 +2,7 @@
 
 SANDBOX, calibration on synthetic data, no market data read, nothing charged.
 
-The study brief (`briefs/X1-cross-section.md`, draft 5, bullet "Calibration, before X1 runs") asks that the registered
+The study brief (`briefs/X1-cross-section.md`, draft 6, bullet "Calibration, before X1 runs") asks that the registered
 null (`studentized-block-bootstrap`) and the second null (`book-sign-flip`) keep their level when the study's own
 signal, universe, stale-score twin and book code runs on panels with no serial dependence in mean. This module runs
 that check. Its seed and its design are fixed in code, the registered run is one run, and a failed calibration is
@@ -12,9 +12,21 @@ visible only in the handover and in the commit, and the owner and the research l
 
 What is tested on a panel is the tested net series of a setting (`book.build_series` on the cell book and its twin
 books, cost and funding at zero, so the tested net equals the tested gross), by both nulls with 500 resamples or
-draws and a mean block of 5 days. The lines are in `LINES` (each null alone, 1.5 times nominal), `JOINT_LINE` (both
-nulls at 0.01 in the sealed shape) and `NO_FIGURE_LINE`. A third kind of panel, `drifting` (a view), runs on
-`VIEW_PANELS` panels and is printed under "View, no line": it never enters the verdict.
+draws and a mean block of 5 days. A third kind of panel, `drifting` (a view), runs on `VIEW_PANELS` panels and is
+printed under "View, no line": it never enters the verdict.
+
+Lines (draft 6, gate review 5). Two properties are checked apart, and each count of panels with a figure treats a
+panel with no figure as no rejection:
+
+- The level of the nulls is held only where the tested series has mean zero: every setting of the `independent` kind
+  and the 16 placebo settings of the `stressed` kind (the "level-checked" settings). Each null alone is held to
+  `LINES` (1.5 times nominal, 928 checks), and in the sealed shape both nulls at 0.01 are held to `JOINT_LINE` (116
+  checks).
+- The 84 real-signal settings of the `stressed` kind (the "gross-checked" settings) are held to gross bounds only: in
+  the sealed shape both nulls at 0.01 to `STRESSED_REAL_JOINT_LINE` (84 checks), and the mean tested t to
+  `MEAN_T_BOUND` in absolute value in each shape (168 checks). Their per-null counts are printed with no line.
+- A setting with more than `NO_FIGURE_LINE` panels without a figure in a kind and shape fails that check alone (400
+  checks).
 
 Order of draws inside one panel, one generator `default_rng([seed, kind_index, shape_index, panel_index])`, with
 `kind_index` the position in `synth.ALL_KINDS` (the view kind has its own stream):
@@ -58,11 +70,20 @@ MEAN_BLOCK = 5.0
 LEVELS = (0.01, 0.05)
 LINES = {0.01: 74, 0.05: 285}
 JOINT_LINE = 51
-NO_FIGURE_LINE = 30
+STRESSED_REAL_JOINT_LINE = 90
+MEAN_T_BOUND = 0.40
+NO_FIGURE_LINE = 300
+SCOPE_RULE = (
+    "level-checked: kind independent, or kind stressed and the setting is a placebo; "
+    "gross-checked: kind stressed and the setting is not a placebo; "
+    "a panel with no figure counts as no rejection"
+)
 TOLERANCE = 1e-12
 NULLS = ("bootstrap", "sign")
 NULL_NAMES = {"bootstrap": "studentized-block-bootstrap", "sign": "book-sign-flip"}
 JOINT_NAME = "both nulls"
+MEAN_T_NAME = "mean tested t"
+NO_FIGURE_NAME = "no figure"
 BANNER = "SANDBOX, calibration on synthetic data, no market data read, nothing charged"
 TRIAL_BANNER = "TRIAL, not the registered calibration"
 VIEW_TITLE = "View, no line"
@@ -103,6 +124,11 @@ class Setting:
         return book.cell_id(self.cell)
 
     @property
+    def is_placebo(self) -> bool:
+        """A placebo setting has scores independent of returns, so its tested series has mean zero in every kind."""
+        return self.signal == "placebo"
+
+    @property
     def book_key(self) -> tuple[str, int, int, int, str, int]:
         """What the `mom` cell book and its twin books depend on (the direction only mirrors them)."""
         return (self.signal, self.L, self.H, self.U, self.weights, self.delay)
@@ -138,12 +164,41 @@ N_REGISTERED_KINDS = len(synth.KINDS)
 N_COMBOS = N_REGISTERED_KINDS * len(synth.SHAPES)
 N_VIEW_COMBOS = len(synth.VIEW_KINDS) * len(synth.SHAPES)
 SEALED_INDEX = synth.SHAPES.index("sealed")
-N_CHECKS = N_COMBOS * N_SETTINGS * len(NULLS) * len(LEVELS)
-N_JOINT_CHECKS = N_REGISTERED_KINDS * N_SETTINGS
-if (N_SETTINGS, N_CHECKS, N_JOINT_CHECKS) != (100, 1_600, 200):
+
+
+def is_level_checked(kind: str, setting: Setting) -> bool:
+    """True where the tested series has mean zero: every setting of kind `independent` and the placebo settings of
+    kind `stressed`. The level of each null is held there."""
+    return kind == "independent" or (kind == "stressed" and setting.is_placebo)
+
+
+def is_gross_checked(kind: str, setting: Setting) -> bool:
+    """True for the real-signal settings of kind `stressed`, held to gross bounds only."""
+    return kind == "stressed" and not setting.is_placebo
+
+
+N_LEVEL_SETTINGS = sum(is_level_checked(kind, s) for kind in synth.KINDS for s in SETTINGS)
+N_GROSS_SETTINGS = sum(is_gross_checked(kind, s) for kind in synth.KINDS for s in SETTINGS)
+N_SEALED_SHAPES = 1
+N_LEVEL_CHECKS = N_LEVEL_SETTINGS * len(synth.SHAPES) * len(NULLS) * len(LEVELS)
+N_JOINT_CHECKS = N_LEVEL_SETTINGS * N_SEALED_SHAPES
+N_GROSS_JOINT_CHECKS = N_GROSS_SETTINGS * N_SEALED_SHAPES
+N_MEAN_T_CHECKS = N_GROSS_SETTINGS * len(synth.SHAPES)
+N_NO_FIGURE_CHECKS = N_REGISTERED_KINDS * N_SETTINGS * len(synth.SHAPES)
+N_ALL_CHECKS = N_LEVEL_CHECKS + N_JOINT_CHECKS + N_GROSS_JOINT_CHECKS + N_MEAN_T_CHECKS + N_NO_FIGURE_CHECKS
+if (N_SETTINGS, N_LEVEL_CHECKS, N_JOINT_CHECKS, N_GROSS_JOINT_CHECKS, N_MEAN_T_CHECKS, N_NO_FIGURE_CHECKS) != (
+    100,
+    928,
+    116,
+    84,
+    168,
+    400,
+):
     raise RuntimeError(
-        f"the design must have 100 settings, 1,600 checks and 200 joint checks, "
-        f"got {N_SETTINGS}, {N_CHECKS} and {N_JOINT_CHECKS}"
+        "the design must have 100 settings, 928 per-null checks, 116 joint checks, 84 gross joint checks, "
+        "168 mean t checks and 400 no figure checks, got "
+        f"{N_SETTINGS}, {N_LEVEL_CHECKS}, {N_JOINT_CHECKS}, {N_GROSS_JOINT_CHECKS}, {N_MEAN_T_CHECKS} "
+        f"and {N_NO_FIGURE_CHECKS}"
     )
 if len({s.setting_id for s in SETTINGS}) != N_SETTINGS:
     raise RuntimeError("the settings must be distinct")
@@ -196,14 +251,20 @@ def design(draws: int = REGISTERED_DRAWS) -> dict[str, Any]:
             for s in SETTINGS
         ],
         "tested": "tested net of book.build_series(cell book, twin books), cost and funding zero",
-        "checks": N_CHECKS,
+        "checks": N_LEVEL_CHECKS,
         "jointChecks": N_JOINT_CHECKS,
+        "grossJointChecks": N_GROSS_JOINT_CHECKS,
+        "meanTChecks": N_MEAN_T_CHECKS,
+        "noFigureChecks": N_NO_FIGURE_CHECKS,
+        "scopeRule": SCOPE_RULE,
         "draws": draws,
         "meanBlock": MEAN_BLOCK,
         "signBlockDays": book.SIGN_BLOCK_DAYS,
         "levels": list(LEVELS),
         "lines": {f"{level}": LINES[level] for level in LEVELS},
         "jointLine": JOINT_LINE,
+        "stressedRealJointLine": STRESSED_REAL_JOINT_LINE,
+        "meanTBound": MEAN_T_BOUND,
         "noFigureLine": NO_FIGURE_LINE,
         "registeredPanels": REGISTERED_PANELS,
         "viewKinds": list(synth.VIEW_KINDS),
@@ -329,6 +390,9 @@ def summarize(p_boot: np.ndarray, p_sign: np.ndarray, stat: np.ndarray) -> dict[
     stat64 = stat.astype(np.float64)
     with_figure = np.isfinite(stat64)
     n_figure = with_figure.sum(axis=1)
+    # A panel with no figure counts as no rejection in every count, whatever its p values hold.
+    p_boot = np.where(with_figure, p_boot, np.nan)
+    p_sign = np.where(with_figure, p_sign, np.nan)
     counts = {
         "bootstrap": {level: count_at_most(p_boot, level) for level in LEVELS},
         "sign": {level: count_at_most(p_sign, level) for level in LEVELS},
@@ -360,67 +424,134 @@ def scaled_line(line: int, panels: int) -> int:
     return -(-line * panels // REGISTERED_PANELS)
 
 
+def _entry(
+    kind: str,
+    shape: str,
+    setting: Setting,
+    no_figure: int,
+    check: str,
+    null: str,
+    level: float | None,
+    count: float | int | None,
+    line: float | int,
+    reason: str,
+) -> dict[str, Any]:
+    """One failed check as the report and the result file hold it."""
+    return {
+        "kind": kind,
+        "shape": shape,
+        "setting": setting.setting_id,
+        "check": check,
+        "null": null,
+        "level": level,
+        "count": count,
+        "line": line,
+        "noFigure": no_figure,
+        "reasons": [reason],
+    }
+
+
 def checks_above_lines(
     summary: dict[str, Any], panels: int | None = None, *, scaled: bool = False
 ) -> list[dict[str, Any]]:
-    """The checks of the registered kinds and shapes whose count lies above its line.
+    """The checks of the registered kinds and shapes that fail their lines.
 
-    The lines are scaled to `panels` (default: the summary's own count) by `ceil(line * panels / 3000)`, which is
-    the registered line itself at 3,000 panels. A check is one count of one null at one level in one setting
-    (1,600), and in the sealed shape the count of panels where both nulls give p at most 0.01 against `JOINT_LINE`
-    (200). A setting with more panels without a figure than the scaled `NO_FIGURE_LINE` fails each of its checks.
-    With `scaled` (a trial) the reasons read "above the scaled line" instead of "above the line".
+    The count lines are scaled to `panels` (default: the summary's own count) by `ceil(line * panels / 3000)`, which
+    is the registered line itself at 3,000 panels. The mean t bound is a bound on a mean and is never scaled. The
+    checks, with their counts at 3,000 panels:
+
+    - "level": one count of one null at one level in a level-checked setting (928),
+    - "joint": in the sealed shape, the count of panels where both nulls give p at most 0.01, in a level-checked
+      setting (116),
+    - "grossJoint": the same count in a gross-checked setting, against `STRESSED_REAL_JOINT_LINE` (84),
+    - "meanT": the mean tested t of a gross-checked setting, in absolute value, against `MEAN_T_BOUND`, a mean that
+      is not a number failing (168),
+    - "noFigure": the panels of a setting without a figure, against `NO_FIGURE_LINE`, in every setting (400).
+
+    Each entry names its check, so a setting above its no-figure line fails that check alone. With `scaled` (a
+    trial) the reasons read "above the scaled line" instead of "above the line".
     """
     word = "above the scaled line" if scaled else "above the line"
+    gross_word = "above the scaled gross line" if scaled else "above the gross line"
     if summary["combos"] != N_COMBOS:
         raise ValueError(f"the checks cover the {N_COMBOS} combos of the registered kinds and shapes")
     count_panels = summary["panels"] if panels is None else panels
-    no_figure_line = scaled_line(NO_FIGURE_LINE, count_panels)
     out: list[dict[str, Any]] = []
     for c, (k, s) in enumerate(combos()):
+        kind, shape = synth.KINDS[k], synth.SHAPES[s]
+        sealed = s == SEALED_INDEX
         for j, setting in enumerate(SETTINGS):
             no_figure = int(summary["noFigure"][c, j])
-            checks: list[tuple[str, float, int, int]] = []
-            for null in NULLS:
-                for level in LEVELS:
-                    checks.append(
-                        (
-                            NULL_NAMES[null],
-                            level,
-                            int(summary["counts"][null][level][c, j]),
-                            scaled_line(LINES[level], count_panels),
+            if is_level_checked(kind, setting):
+                for null in NULLS:
+                    for level in LEVELS:
+                        count = int(summary["counts"][null][level][c, j])
+                        line = scaled_line(LINES[level], count_panels)
+                        if count > line:
+                            reason = f"count {word}"
+                            out.append(
+                                _entry(
+                                    kind,
+                                    shape,
+                                    setting,
+                                    no_figure,
+                                    "level",
+                                    NULL_NAMES[null],
+                                    level,
+                                    count,
+                                    line,
+                                    reason,
+                                )
+                            )
+                if sealed:
+                    count = int(summary["bothAt001"][c, j])
+                    line = scaled_line(JOINT_LINE, count_panels)
+                    if count > line:
+                        reason = f"count {word}"
+                        out.append(
+                            _entry(kind, shape, setting, no_figure, "joint", JOINT_NAME, LEVELS[0], count, line, reason)
                         )
-                    )
-            if s == SEALED_INDEX:
-                checks.append(
-                    (JOINT_NAME, LEVELS[0], int(summary["bothAt001"][c, j]), scaled_line(JOINT_LINE, count_panels))
-                )
-            for name, level, count, line in checks:
-                reasons = []
-                if count > line:
-                    reasons.append(f"count {word}")
-                if no_figure > no_figure_line:
-                    reasons.append(f"noFigure {word}")
-                if reasons:
+            elif is_gross_checked(kind, setting):
+                if sealed:
+                    count = int(summary["bothAt001"][c, j])
+                    line = scaled_line(STRESSED_REAL_JOINT_LINE, count_panels)
+                    if count > line:
+                        reason = f"joint {gross_word}"
+                        out.append(
+                            _entry(
+                                kind,
+                                shape,
+                                setting,
+                                no_figure,
+                                "grossJoint",
+                                JOINT_NAME,
+                                LEVELS[0],
+                                count,
+                                line,
+                                reason,
+                            )
+                        )
+                mean = float(summary["statMean"][c, j])
+                if math.isnan(mean) or abs(mean) > MEAN_T_BOUND + TOLERANCE:
+                    shown = None if math.isnan(mean) else mean
+                    reason = "mean t above the bound"
                     out.append(
-                        {
-                            "kind": synth.KINDS[k],
-                            "shape": synth.SHAPES[s],
-                            "setting": setting.setting_id,
-                            "null": name,
-                            "level": level,
-                            "count": count,
-                            "line": line,
-                            "noFigure": no_figure,
-                            "reasons": reasons,
-                        }
+                        _entry(kind, shape, setting, no_figure, "meanT", MEAN_T_NAME, None, shown, MEAN_T_BOUND, reason)
                     )
+            line = scaled_line(NO_FIGURE_LINE, count_panels)
+            if no_figure > line:
+                reason = f"no figure {word}"
+                out.append(
+                    _entry(kind, shape, setting, no_figure, "noFigure", NO_FIGURE_NAME, None, no_figure, line, reason)
+                )
     return out
 
 
 def failed_checks(summary: dict[str, Any]) -> list[dict[str, Any]]:
     """The checks that fail, for a summary of the registered 3,000 panels (74 and 285 of 3,000 per null at 0.01 and
-    0.05, 51 of 3,000 for both nulls at 0.01 in the sealed shape, 30 panels without a figure)."""
+    0.05 and 51 of 3,000 for both nulls at 0.01 in the sealed shape, in the level-checked settings. 90 of 3,000 for
+    both nulls at 0.01 in the sealed shape and a mean t of at most 0.40 in absolute value, in the gross-checked
+    settings. 300 panels without a figure, in every setting)."""
     if summary["panels"] != REGISTERED_PANELS:
         raise ValueError(f"the lines apply to {REGISTERED_PANELS} panels, the summary has {summary['panels']}")
     return checks_above_lines(summary)
@@ -736,6 +867,15 @@ def load_shards(out: Path) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
     return first, merged
 
 
+def scope_of(kind: str, setting: Setting) -> str | None:
+    """ "level" or "gross" for a setting of a registered kind, None for a kind with no line (the view kind)."""
+    if is_level_checked(kind, setting):
+        return "level"
+    if is_gross_checked(kind, setting):
+        return "gross"
+    return None
+
+
 def _num(x: float) -> float | None:
     return None if not math.isfinite(x) else float(x)
 
@@ -760,6 +900,7 @@ def _combo_rows(
                 },
                 "statMean": _num(summary["statMean"][c, j]),
                 "statSd": _num(summary["statSd"][c, j]),
+                "scope": scope_of(names[k], setting),
             }
             if shape_name == "sealed":
                 row["bothNullsAt0.01"] = int(summary["bothAt001"][c, j])
@@ -807,9 +948,19 @@ def build_result(record: dict[str, Any], arrays: dict[str, np.ndarray]) -> dict[
         "panels": record["panelsTotal"],
         "viewPanels": record["viewPanelsTotal"],
         "draws": draws,
-        "checks": N_CHECKS,
+        "checks": N_LEVEL_CHECKS,
         "jointChecks": N_JOINT_CHECKS,
-        "lines": {f"{level}": LINES[level] for level in LEVELS} | {"joint": JOINT_LINE, "noFigure": NO_FIGURE_LINE},
+        "grossJointChecks": N_GROSS_JOINT_CHECKS,
+        "meanTChecks": N_MEAN_T_CHECKS,
+        "noFigureChecks": N_NO_FIGURE_CHECKS,
+        "allChecks": N_ALL_CHECKS,
+        "lines": {f"{level}": LINES[level] for level in LEVELS}
+        | {
+            "joint": JOINT_LINE,
+            "grossJoint": STRESSED_REAL_JOINT_LINE,
+            "meanT": MEAN_T_BOUND,
+            "noFigure": NO_FIGURE_LINE,
+        },
         "pooled": pooled,
         "combos": combo_rows,
         "view": {
@@ -827,6 +978,7 @@ def build_result(record: dict[str, Any], arrays: dict[str, np.ndarray]) -> dict[
     else:
         result["scaledLines"] = {f"{level}": scaled_line(LINES[level], record["panelsTotal"]) for level in LEVELS} | {
             "joint": scaled_line(JOINT_LINE, record["panelsTotal"]),
+            "grossJoint": scaled_line(STRESSED_REAL_JOINT_LINE, record["panelsTotal"]),
             "noFigure": scaled_line(NO_FIGURE_LINE, record["panelsTotal"]),
         }
         result["aboveScaledLine"] = checks_above_lines(summary, scaled=True)
@@ -838,8 +990,15 @@ def _fmt(x: float | None, digits: int = 3) -> str:
     return "n/a" if x is None else f"{x:.{digits}f}"
 
 
-def _render_combo(combo: dict[str, Any], heading: str) -> list[str]:
+PRINTED_NO_LINE = "printed, no line"
+
+
+def _render_combo(combo: dict[str, Any], heading: str, gross_line: int | None = None) -> list[str]:
+    """One table per kind and shape. In a registered combo a column names, per setting, whether the per-null counts
+    are held to a line or are "printed, no line" (a gross-checked setting), and a gross-checked setting shows its
+    mean t against `MEAN_T_BOUND` and, in the sealed shape, its joint count against `gross_line`."""
     sealed = combo["shape"] == "sealed"
+    registered = any(row.get("scope") is not None for row in combo["settings"])
     lines = [
         f"{heading} {combo['kind']}, {combo['shape']}",
         "",
@@ -852,17 +1011,29 @@ def _render_combo(combo: dict[str, Any], heading: str) -> list[str]:
     if sealed:
         head += " Both at 0.01 |"
         align += " ---: |"
+    if registered:
+        head += " Per-null counts |"
+        align += " :--- |"
     lines += [head, align]
     for row in combo["settings"]:
         boot = row["counts"][NULL_NAMES["bootstrap"]]
         sign = row["counts"][NULL_NAMES["sign"]]
+        gross = row.get("scope") == "gross"
+        t_mean = _fmt(row["statMean"])
+        both = row.get("bothNullsAt0.01")
+        if gross:
+            t_mean += f" (bound {MEAN_T_BOUND:.2f})"
+            if sealed and gross_line is not None:
+                both = f"{both} (line {gross_line})"
         text = (
             f"| {row['id']} | {row['noFigure']} | {boot['0.01']} | {boot['0.05']} "
             f"| {sign['0.01']} | {sign['0.05']} "
-            f"| {_fmt(row['statMean'])} | {_fmt(row['statSd'])} |"
+            f"| {t_mean} | {_fmt(row['statSd'])} |"
         )
         if sealed:
-            text += f" {row['bothNullsAt0.01']} |"
+            text += f" {both} |"
+        if registered:
+            text += f" {PRINTED_NO_LINE if gross else 'held'} |"
         lines.append(text)
     lines.append("")
     return lines
@@ -883,15 +1054,23 @@ def _render_pooled(rows: list[dict[str, Any]]) -> list[str]:
     return lines
 
 
+def _fmt_check_value(x: float | int | None) -> str:
+    if x is None:
+        return "n/a"
+    return f"{x:.3f}" if isinstance(x, float) else str(x)
+
+
 def _render_check_table(rows: list[dict[str, Any]], line_name: str) -> list[str]:
     lines = [
-        f"| Kind | Shape | Setting | Null | Level | Count | {line_name} | noFigure | Reason |",
-        "| :--- | :--- | :--- | :--- | ---: | ---: | ---: | ---: | :--- |",
+        f"| Kind | Shape | Setting | Check | Null | Level | Count | {line_name} | noFigure | Reason |",
+        "| :--- | :--- | :--- | :--- | :--- | ---: | ---: | ---: | ---: | :--- |",
     ]
     for f in rows:
+        level = "n/a" if f["level"] is None else f["level"]
         lines.append(
-            f"| {f['kind']} | {f['shape']} | {f['setting']} | {f['null']} | {f['level']} "
-            f"| {f['count']} | {f['line']} | {f['noFigure']} | {', '.join(f['reasons'])} |"
+            f"| {f['kind']} | {f['shape']} | {f['setting']} | {f['check']} | {f['null']} | {level} "
+            f"| {_fmt_check_value(f['count'])} | {_fmt_check_value(f['line'])} | {f['noFigure']} "
+            f"| {', '.join(f['reasons'])} |"
         )
     lines.append("")
     return lines
@@ -923,21 +1102,24 @@ def render_markdown(result: dict[str, Any]) -> str:
             "Verdict: none, this is a trial.",
             "",
             f"Lines scaled to {result['panels']} panels: {scaled['0.01']} at 0.01 and {scaled['0.05']} at 0.05 for "
-            f"each null alone, {scaled['joint']} for both nulls at 0.01 in the sealed shape, {scaled['noFigure']} "
-            "panels without a figure.",
+            f"each null alone and {scaled['joint']} for both nulls at 0.01 in the sealed shape (settings held to the "
+            f"level of the nulls), {scaled['grossJoint']} for both nulls at 0.01 in the sealed shape in the "
+            f"gross-checked settings, {scaled['noFigure']} panels without a figure. The mean tested t of a "
+            f"gross-checked setting is held to {MEAN_T_BOUND:.2f} in absolute value at any panel count.",
             "",
         ]
         above = result["aboveScaledLine"]
-        lines += [f"Checks above the scaled line: {len(above)} of {result['checks'] + result['jointChecks']:,}.", ""]
+        lines += [f"Checks above the scaled line: {len(above)} of {result['allChecks']:,}.", ""]
         if above:
             lines += _render_check_table(above, "Scaled line")
     else:
         failed = result["failedChecks"]
-        total_checks = result["checks"] + result["jointChecks"]
+        total_checks = result["allChecks"]
         if not failed:
             lines += [
-                f"Verdict: PASS. All {result['checks']:,} per-null checks and {result['jointChecks']:,} joint "
-                f"checks keep their lines ({total_checks:,} in all).",
+                f"Verdict: PASS. All {result['checks']:,} per-null checks, {result['jointChecks']:,} joint checks, "
+                f"{result['grossJointChecks']:,} gross joint checks, {result['meanTChecks']:,} mean t checks and "
+                f"{result['noFigureChecks']:,} no figure checks keep their lines ({total_checks:,} in all).",
                 "",
             ]
         else:
@@ -951,8 +1133,9 @@ def render_markdown(result: dict[str, Any]) -> str:
         "",
     ]
     lines += _render_pooled(result["pooled"])
+    gross_line = result["scaledLines"]["grossJoint"] if trial else STRESSED_REAL_JOINT_LINE
     for combo in result["combos"]:
-        lines += _render_combo(combo, "##")
+        lines += _render_combo(combo, "##", gross_line)
     view = result["view"]
     lines += [
         f"## {VIEW_TITLE}",

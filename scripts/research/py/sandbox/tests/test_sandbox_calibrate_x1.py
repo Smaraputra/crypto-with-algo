@@ -63,8 +63,12 @@ def test_the_settings_list() -> None:
     assert sum(s.weights == "rk" for s in settings) == 6
     assert sum(s.delay == 1 for s in settings) == 6
     assert sum(s.signal == "placebo" for s in settings) == 16
-    assert calibrate_x1.N_CHECKS == 2 * 2 * 100 * 2 * 2 == 1_600
-    assert calibrate_x1.N_JOINT_CHECKS == 2 * 100 == 200
+    assert calibrate_x1.N_LEVEL_CHECKS == (100 + 16) * 2 * 2 * 2 == 928
+    assert calibrate_x1.N_JOINT_CHECKS == 100 + 16 == 116
+    assert calibrate_x1.N_GROSS_JOINT_CHECKS == 100 - 16 == 84
+    assert calibrate_x1.N_MEAN_T_CHECKS == 84 * 2 == 168
+    assert calibrate_x1.N_NO_FIGURE_CHECKS == 100 * 2 * 2 == 400
+    assert calibrate_x1.N_ALL_CHECKS == 928 + 116 + 84 + 168 + 400 == 1_696
     assert len({s.setting_id for s in settings}) == 100
     for s in settings:
         reference = book.Cell(
@@ -108,6 +112,9 @@ def test_the_constants_of_the_registered_design() -> None:
     assert calibrate_x1.VIEW_PANELS == 500
     assert calibrate_x1.LINES == {0.01: 74, 0.05: 285}
     assert calibrate_x1.JOINT_LINE == 51
+    assert calibrate_x1.STRESSED_REAL_JOINT_LINE == 90
+    assert calibrate_x1.MEAN_T_BOUND == 0.40
+    assert calibrate_x1.NO_FIGURE_LINE == 300
     assert calibrate_x1.FORMAT == 2
     assert calibrate_x1.view_total(3_000) == 500 and calibrate_x1.view_total(20) == 20
     assert calibrate_x1.scaled_line(74, 3_000) == 74 and calibrate_x1.scaled_line(51, 3_000) == 51
@@ -122,11 +129,60 @@ def test_the_design_is_hashed_with_the_settings() -> None:
     assert d["meanBlock"] == 5.0 and d["jointLine"] == 51 and d["viewPanels"] == 500
     assert d["viewKinds"] == ["drifting"] and d["registeredPanels"] == 3_000
     assert d["lines"] == {"0.01": 74, "0.05": 285}
+    assert d["stressedRealJointLine"] == 90 and d["meanTBound"] == 0.40 and d["noFigureLine"] == 300
+    assert d["scopeRule"] == calibrate_x1.SCOPE_RULE
+    assert (d["checks"], d["jointChecks"], d["grossJointChecks"], d["meanTChecks"], d["noFigureChecks"]) == (
+        928,
+        116,
+        84,
+        168,
+        400,
+    )
     assert sum(row["delay"] == 1 for row in d["settings"]) == 6
     assert "floor" not in d and all("J" not in row for row in d["settings"])
     assert calibrate_x1.design_hash() == calibrate_x1.design_hash()
     assert calibrate_x1.design_hash(100) != calibrate_x1.design_hash(500)
     assert calibrate_x1.TIMING_SEED == CALIBRATION_SEED + 1
+
+
+def test_each_constant_of_the_lines_moves_the_design_hash(monkeypatch: pytest.MonkeyPatch) -> None:
+    base = calibrate_x1.design_hash()
+    seen = {base}
+    changes: list[tuple[str, Any]] = [
+        ("LINES", {0.01: 75, 0.05: 285}),
+        ("LINES", {0.01: 74, 0.05: 286}),
+        ("JOINT_LINE", 52),
+        ("STRESSED_REAL_JOINT_LINE", 91),
+        ("MEAN_T_BOUND", 0.41),
+        ("NO_FIGURE_LINE", 301),
+        ("SCOPE_RULE", calibrate_x1.SCOPE_RULE + " (changed)"),
+    ]
+    for name, value in changes:
+        with monkeypatch.context() as patch:
+            patch.setattr(calibrate_x1, name, value)
+            moved = calibrate_x1.design_hash()
+        assert moved != base, name
+        assert moved not in seen, name
+        seen.add(moved)
+    assert calibrate_x1.design_hash() == base
+
+
+def test_the_scope_of_the_lines() -> None:
+    settings = calibrate_x1.SETTINGS
+    placebo = [s for s in settings if s.is_placebo]
+    assert len(placebo) == 16 and all(s.signal == "placebo" for s in placebo)
+    assert sum(s.is_placebo for s in settings) == 16
+    for s in settings:
+        assert calibrate_x1.is_level_checked("independent", s)
+        assert not calibrate_x1.is_gross_checked("independent", s)
+        assert calibrate_x1.is_level_checked("stressed", s) == s.is_placebo
+        assert calibrate_x1.is_gross_checked("stressed", s) == (not s.is_placebo)
+        assert not calibrate_x1.is_level_checked("drifting", s)
+        assert not calibrate_x1.is_gross_checked("drifting", s)
+        assert calibrate_x1.scope_of("independent", s) == "level"
+        assert calibrate_x1.scope_of("stressed", s) == ("level" if s.is_placebo else "gross")
+        assert calibrate_x1.scope_of("drifting", s) is None
+    assert calibrate_x1.N_LEVEL_SETTINGS == 116 and calibrate_x1.N_GROSS_SETTINGS == 84
 
 
 # 2. Refusals
@@ -312,7 +368,16 @@ def test_the_trial_files_are_written_and_well_formed(trial_dirs: tuple[Path, Pat
     result = json.loads((merged / "calibration.json").read_text(encoding="utf-8"))
     assert result["verdict"] == "trial"
     assert result["mode"] == "trial"
-    assert result["checks"] == 1_600 and result["jointChecks"] == 200
+    assert (result["checks"], result["jointChecks"], result["grossJointChecks"]) == (928, 116, 84)
+    assert (result["meanTChecks"], result["noFigureChecks"], result["allChecks"]) == (168, 400, 1_696)
+    assert result["lines"] == {
+        "0.01": 74,
+        "0.05": 285,
+        "joint": 51,
+        "grossJoint": 90,
+        "meanT": 0.40,
+        "noFigure": 300,
+    }
     assert result["panels"] == SMOKE_PANELS
     assert len(result["combos"]) == 4
     assert all(len(c["settings"]) == 100 for c in result["combos"])
@@ -330,12 +395,18 @@ def test_the_trial_files_are_written_and_well_formed(trial_dirs: tuple[Path, Pat
     view = result["view"]
     assert view["title"] == "View, no line" and view["panels"] == SMOKE_PANELS
     assert [(c["kind"], c["shape"]) for c in view["combos"]] == [("drifting", "explore"), ("drifting", "sealed")]
-    assert result["scaledLines"] == {"0.01": 1, "0.05": 1, "joint": 1, "noFigure": 1}
+    assert result["scaledLines"] == {"0.01": 1, "0.05": 1, "joint": 1, "grossJoint": 1, "noFigure": 1}
+    scopes = [[row["scope"] for row in c["settings"]] for c in result["combos"]]
+    assert scopes[0] == scopes[1] == ["level"] * 100
+    assert scopes[2] == scopes[3] == ["gross"] * 84 + ["level"] * 16
+    assert all(row["scope"] is None for c in result["view"]["combos"] for row in c["settings"])
     md = (merged / "calibration.md").read_text(encoding="utf-8")
     assert md.splitlines()[0] == "# SANDBOX, calibration on synthetic data, no market data read, nothing charged"
     assert "| :--- |" in md
     assert "## View, no line" in md
     assert "| t mean | t sd |" in md and "Floor share" not in md
+    assert md.count("printed, no line") == 2 * 84
+    assert f"(bound {calibrate_x1.MEAN_T_BOUND:.2f})" in md and "(line 1)" in md
 
 
 def _tally(
@@ -418,12 +489,25 @@ def test_trial_files_say_trial_and_never_a_verdict(trial_dirs: tuple[Path, Path]
     md = (merged / "calibration.md").read_text(encoding="utf-8")
     assert "Verdict: none, this is a trial." in md
     assert "Checks above the scaled line:" in md
-    # With one panel per shard and a scaled line of 1 or 0, a count of 2 or more is above it, and only then.
+    # With two panels the count lines scale to 1 (the mean t bound is not scaled), so a count of 2 or more is above
+    # a count line, and only then.
     above = result["aboveScaledLine"]
+    reasons_of = {
+        "level": "count above the scaled line",
+        "joint": "count above the scaled line",
+        "grossJoint": "joint above the scaled gross line",
+        "meanT": "mean t above the bound",
+        "noFigure": "no figure above the scaled line",
+    }
     for entry in above:
-        assert entry["count"] > entry["line"] and entry["line"] == 1
-        assert "count above the scaled line" in entry["reasons"]
-    assert len(above) == len({(e["kind"], e["shape"], e["setting"], e["null"], e["level"]) for e in above})
+        assert entry["reasons"] == [reasons_of[entry["check"]]]
+        if entry["check"] == "meanT":
+            assert entry["line"] == calibrate_x1.MEAN_T_BOUND
+            assert entry["count"] is None or abs(entry["count"]) > entry["line"]
+        else:
+            assert entry["count"] > entry["line"] and entry["line"] == 1
+    keys = [(e["kind"], e["shape"], e["setting"], e["check"], e["null"], e["level"]) for e in above]
+    assert len(above) == len(set(keys))
 
 
 def test_a_trial_marks_counts_above_the_scaled_line_and_gives_no_verdict() -> None:
@@ -604,6 +688,10 @@ def test_compute_combo_tests_the_tested_net_of_the_twin_of_a_setting() -> None:
 # 4. The lines, with hand-made p values
 
 
+REAL_J = 4  # a real-signal setting (kind stressed: gross-checked)
+PLACEBO_J = 90  # a placebo setting (kind stressed: level-checked)
+
+
 def _arrays(panels: int = 3_000) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     shape = (4, panels, 100)
     return np.full(shape, 0.5), np.full(shape, 0.5), np.zeros(shape, dtype=np.float32)
@@ -645,10 +733,11 @@ def test_the_lines_at_the_005_level() -> None:
 
 def test_the_joint_line_applies_to_the_sealed_shape_only() -> None:
     pb, ps, st = _arrays()
-    for combo in (1, 3):
-        pb[combo, :51, 4] = ps[combo, :51, 4] = 0.005
+    # Combo 1 is independent and sealed, combo 3 is stressed and sealed (a placebo setting is level-checked there).
+    pb[1, :51, REAL_J] = ps[1, :51, REAL_J] = 0.005
+    pb[3, :51, PLACEBO_J] = ps[3, :51, PLACEBO_J] = 0.005
     assert _failed(pb, ps, st) == []
-    pb[1, 51, 4] = ps[1, 51, 4] = 0.005
+    pb[1, 51, REAL_J] = ps[1, 51, REAL_J] = 0.005
     failed = _failed(pb, ps, st)
     assert len(failed) == 1
     assert (failed[0]["null"], failed[0]["level"], failed[0]["count"], failed[0]["line"]) == (
@@ -657,51 +746,266 @@ def test_the_joint_line_applies_to_the_sealed_shape_only() -> None:
         52,
         51,
     )
+    assert (failed[0]["check"], failed[0]["reasons"]) == ("joint", ["count above the line"])
     assert (failed[0]["kind"], failed[0]["shape"]) == ("independent", "sealed")
+    pb[3, 51, PLACEBO_J] = ps[3, 51, PLACEBO_J] = 0.005
+    assert [(f["kind"], f["shape"], f["check"]) for f in _failed(pb, ps, st)] == [
+        ("independent", "sealed", "joint"),
+        ("stressed", "sealed", "joint"),
+    ]
     # The same count in an explore combo is held to no joint line.
-    pb[0, :60, 4] = ps[0, :60, 4] = 0.005
-    assert len(_failed(pb, ps, st)) == 1
+    pb[0, :60, REAL_J] = ps[0, :60, REAL_J] = 0.005
+    pb[2, :60, PLACEBO_J] = ps[2, :60, PLACEBO_J] = 0.005
+    assert len(_failed(pb, ps, st)) == 2
     # Both nulls rejecting on different panels is not a joint rejection.
     pb2, ps2, st2 = _arrays()
-    pb2[3, :70, 9] = 0.005
-    ps2[3, 70:140, 9] = 0.005
+    pb2[3, :70, PLACEBO_J] = 0.005
+    ps2[3, 70:140, PLACEBO_J] = 0.005
     assert _failed(pb2, ps2, st2) == []
-    assert calibrate_x1.summarize(pb2, ps2, st2)["bothAt001"][3, 9] == 0
+    assert calibrate_x1.summarize(pb2, ps2, st2)["bothAt001"][3, PLACEBO_J] == 0
 
 
-def test_both_nulls_are_held_to_both_lines_in_every_setting() -> None:
+def test_level_checks_exist_only_for_independent_settings_and_stressed_placebos() -> None:
     pb, ps, st = _arrays()
     pb[:, :75, :] = 0.005
     failed = _failed(pb, ps, st)
-    assert len(failed) == 4 * 100
+    # Combos 0 and 1 (independent): 100 settings each. Combos 2 and 3 (stressed): the 16 placebo settings only.
+    assert len(failed) == 2 * 100 + 2 * 16
+    assert {f["check"] for f in failed} == {"level"}
     assert {f["null"] for f in failed} == {"studentized-block-bootstrap"}
+    stressed = [f for f in failed if f["kind"] == "stressed"]
+    placebo_ids = {s.setting_id for s in calibrate_x1.SETTINGS if s.is_placebo}
+    assert {f["setting"] for f in stressed} == placebo_ids
     ps[:, :75, :] = 0.005
-    # Each setting fails both nulls at 0.01, and in the two sealed combos also the joint line (75 above 51).
-    assert len(_failed(pb, ps, st)) == 2 * 4 * 100 + 2 * 100
+    failed = _failed(pb, ps, st)
+    level = [f for f in failed if f["check"] == "level"]
+    joint = [f for f in failed if f["check"] == "joint"]
+    gross = [f for f in failed if f["check"] == "grossJoint"]
+    # Both nulls fail at 0.01 in each level-checked setting, and the joint line of 51 fails in the two sealed combos.
+    assert len(level) == 2 * (2 * 100 + 2 * 16)
+    assert len(joint) == 100 + 16
+    assert gross == []  # 75 is below the gross line of 90
+    assert len(failed) == len(level) + len(joint)
 
 
-def test_no_figure_above_thirty_fails_all_checks_of_the_setting() -> None:
+def test_a_stressed_real_setting_has_no_per_null_line() -> None:
+    assert not calibrate_x1.SETTINGS[REAL_J].is_placebo and calibrate_x1.SETTINGS[PLACEBO_J].is_placebo
+    pb, ps, st = _arrays()
+    for combo in (2, 3):
+        pb[combo, :200, REAL_J] = 0.005
+        ps[combo, :200, REAL_J] = 0.04
+        ps[combo, 200:400, REAL_J] = 0.005
+    summary = calibrate_x1.summarize(pb, ps, st)
+    assert summary["counts"]["bootstrap"][0.01][3, REAL_J] == 200
+    assert summary["counts"]["sign"][0.05][3, REAL_J] == 400
+    assert _failed(pb, ps, st) == []
+    # The same count in an independent setting fails its line at 0.01 (200 is below the line of 285 at 0.05).
+    pb[0, :200, REAL_J] = 0.005
+    failed = _failed(pb, ps, st)
+    assert [(f["kind"], f["null"], f["level"], f["count"], f["line"]) for f in failed] == [
+        ("independent", "studentized-block-bootstrap", 0.01, 200, 74)
+    ]
+
+
+def test_a_stressed_placebo_setting_fails_at_75_and_passes_at_74() -> None:
+    pb, ps, st = _arrays()
+    pb[2, :74, PLACEBO_J] = 0.005
+    assert _failed(pb, ps, st) == []
+    pb[2, 74, PLACEBO_J] = 0.005
+    failed = _failed(pb, ps, st)
+    assert [(f["kind"], f["shape"], f["setting"], f["check"], f["count"], f["line"]) for f in failed] == [
+        (
+            "stressed",
+            "explore",
+            calibrate_x1.SETTINGS[PLACEBO_J].setting_id,
+            "level",
+            75,
+            74,
+        )
+    ]
+    # An independent real setting at 75 fails in the same way.
+    pb2, ps2, st2 = _arrays()
+    pb2[0, :75, REAL_J] = 0.005
+    failed = _failed(pb2, ps2, st2)
+    assert [(f["kind"], f["check"], f["count"]) for f in failed] == [("independent", "level", 75)]
+
+
+def test_the_gross_joint_line_of_a_stressed_real_setting() -> None:
+    pb, ps, st = _arrays()
+    pb[3, :90, REAL_J] = ps[3, :90, REAL_J] = 0.005
+    assert _failed(pb, ps, st) == []
+    pb[3, 90, REAL_J] = ps[3, 90, REAL_J] = 0.005
+    failed = _failed(pb, ps, st)
+    assert len(failed) == 1
+    assert (failed[0]["kind"], failed[0]["shape"], failed[0]["check"]) == ("stressed", "sealed", "grossJoint")
+    assert (failed[0]["null"], failed[0]["level"], failed[0]["count"], failed[0]["line"]) == (
+        "both nulls",
+        0.01,
+        91,
+        90,
+    )
+    assert failed[0]["reasons"] == ["joint above the gross line"]
+    # The same setting in the explore shape has no joint check, however many panels reject.
+    pb2, ps2, st2 = _arrays()
+    pb2[2, :500, REAL_J] = ps2[2, :500, REAL_J] = 0.005
+    assert _failed(pb2, ps2, st2) == []
+    # The lines of an independent setting are not the gross line.
+    pb3, ps3, st3 = _arrays()
+    pb3[1, :52, REAL_J] = ps3[1, :52, REAL_J] = 0.005
+    assert [f["check"] for f in _failed(pb3, ps3, st3)] == ["joint"]
+
+
+def _with_mean(value: float, combo: int, j: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    pb, ps, st = _arrays()
+    st = st.astype(np.float64)
+    st[combo, :, j] = value
+    return pb, ps, st
+
+
+def test_the_mean_t_bound_of_a_stressed_real_setting() -> None:
+    for combo in (2, 3):
+        for value in (0.40, -0.40, 0.0):
+            assert _failed(*_with_mean(value, combo, REAL_J)) == []
+        for value in (0.41, -0.41):
+            failed = _failed(*_with_mean(value, combo, REAL_J))
+            assert len(failed) == 1
+            assert (failed[0]["check"], failed[0]["reasons"]) == ("meanT", ["mean t above the bound"])
+            assert failed[0]["null"] == "mean tested t" and failed[0]["level"] is None
+            assert failed[0]["count"] == pytest.approx(value) and failed[0]["line"] == 0.40
+            assert (failed[0]["kind"], failed[0]["shape"]) == ("stressed", "sealed" if combo == 3 else "explore")
+    # Independent settings and stressed placebo settings have no mean t check.
+    for combo, j in ((0, REAL_J), (1, REAL_J), (2, PLACEBO_J), (3, PLACEBO_J), (0, PLACEBO_J)):
+        assert _failed(*_with_mean(0.6, combo, j)) == []
+    # A mean that is not a number fails: a setting whose every panel has no figure also fails its no-figure check.
+    pb, ps, st = _arrays()
+    summary = calibrate_x1.summarize(pb, ps, st)
+    summary["statMean"][2, REAL_J] = np.nan
+    failed = calibrate_x1.failed_checks(summary)
+    assert len(failed) == 1 and failed[0]["check"] == "meanT" and failed[0]["count"] is None
+    # The bound is a bound on a mean and is not scaled with the panel count.
+    pb6, ps6, st6 = _arrays(600)
+    st6 = st6.astype(np.float64)
+    st6[3, :, REAL_J] = 0.41
+    summary6 = calibrate_x1.summarize(pb6, ps6, st6)
+    above = calibrate_x1.checks_above_lines(summary6, scaled=True)
+    assert [(a["check"], a["line"], a["reasons"]) for a in above] == [("meanT", 0.40, ["mean t above the bound"])]
+    st6[3, :, REAL_J] = 0.39
+    assert calibrate_x1.checks_above_lines(calibrate_x1.summarize(pb6, ps6, st6), scaled=True) == []
+
+
+def test_no_figure_above_the_line_fails_its_own_check_only() -> None:
     pb, ps, st = _arrays()
     for p_array in (pb, ps):
-        p_array[2, :30, 5] = np.nan
-    st[2, :30, 5] = np.nan
+        p_array[2, :300, 5] = np.nan
+    st[2, :300, 5] = np.nan
     assert _failed(pb, ps, st) == []
     summary = calibrate_x1.summarize(pb, ps, st)
-    assert summary["noFigure"][2, 5] == 30
+    assert summary["noFigure"][2, 5] == 300
     for p_array in (pb, ps):
-        p_array[2, 30, 5] = np.nan
-    st[2, 30, 5] = np.nan
+        p_array[2, 300, 5] = np.nan
+    st[2, 300, 5] = np.nan
     failed = _failed(pb, ps, st)
-    assert len(failed) == 4  # an explore combo has four checks per setting
-    assert {(f["null"], f["level"]) for f in failed} == {
-        (n, level) for n in ("studentized-block-bootstrap", "book-sign-flip") for level in (0.01, 0.05)
-    }
-    assert all(f["noFigure"] == 31 and f["reasons"] == ["noFigure above the line"] for f in failed)
-    assert calibrate_x1.summarize(pb, ps, st)["noFigure"][2, 5] == 31
+    assert len(failed) == 1
+    assert failed[0]["check"] == "noFigure" and failed[0]["reasons"] == ["no figure above the line"]
+    assert (failed[0]["kind"], failed[0]["shape"], failed[0]["noFigure"], failed[0]["count"]) == (
+        "stressed",
+        "explore",
+        301,
+        301,
+    )
+    assert failed[0]["line"] == 300 and failed[0]["setting"] == calibrate_x1.SETTINGS[5].setting_id
+    assert calibrate_x1.summarize(pb, ps, st)["noFigure"][2, 5] == 301
+    # The other checks of the setting are untouched, and a sealed combo adds nothing but its own no-figure check.
     for p_array in (pb, ps):
-        p_array[3, :31, 5] = np.nan
-    st[3, :31, 5] = np.nan
-    assert len(_failed(pb, ps, st)) == 4 + 5  # a sealed combo adds its joint check
+        p_array[3, :301, 5] = np.nan
+    st[3, :301, 5] = np.nan
+    assert [(f["kind"], f["shape"], f["check"]) for f in _failed(pb, ps, st)] == [
+        ("stressed", "explore", "noFigure"),
+        ("stressed", "sealed", "noFigure"),
+    ]
+    # 300 of 3,000 are not above the line in an independent setting either.
+    pb2, ps2, st2 = _arrays()
+    for p_array in (pb2, ps2):
+        p_array[0, :301, 8] = np.nan
+    st2[0, :301, 8] = np.nan
+    assert [(f["kind"], f["check"]) for f in _failed(pb2, ps2, st2)] == [("independent", "noFigure")]
+
+
+def test_a_panel_with_no_figure_is_no_rejection_and_is_left_out_of_the_mean() -> None:
+    pb, ps, st = _arrays(10)
+    st = st.astype(np.float64)
+    pb[3, :4, 20] = ps[3, :4, 20] = 0.001
+    pb[3, 4:6, 20] = ps[3, 4:6, 20] = np.nan
+    st[3, 4:6, 20] = np.nan
+    st[3, :4, 20] = 0.5
+    st[3, 6:, 20] = 0.5
+    # A p of 0.001 on a panel whose statistic is missing is still no rejection.
+    pb[3, 8, 20] = ps[3, 8, 20] = 0.001
+    st[3, 8, 20] = np.nan
+    summary = calibrate_x1.summarize(pb, ps, st)
+    assert summary["noFigure"][3, 20] == 3
+    assert summary["counts"]["bootstrap"][0.01][3, 20] == 4
+    assert summary["counts"]["sign"][0.05][3, 20] == 4
+    assert summary["bothAt001"][3, 20] == 4
+    assert summary["statMean"][3, 20] == pytest.approx(0.5) and summary["statSd"][3, 20] == pytest.approx(0.0)
+    assert calibrate_x1.count_at_most(np.array([[[np.nan, 0.001]]]), 0.01).tolist() == [[0, 1]]
+
+
+def test_every_line_scales_with_the_panel_count() -> None:
+    panels = 500
+    assert calibrate_x1.scaled_line(calibrate_x1.LINES[0.01], panels) == 13
+    assert calibrate_x1.scaled_line(calibrate_x1.LINES[0.05], panels) == 48
+    assert calibrate_x1.scaled_line(calibrate_x1.JOINT_LINE, panels) == 9
+    assert calibrate_x1.scaled_line(calibrate_x1.STRESSED_REAL_JOINT_LINE, panels) == 15
+    assert calibrate_x1.scaled_line(calibrate_x1.NO_FIGURE_LINE, panels) == 50
+    pb, ps, st = _arrays(panels)
+    summary = calibrate_x1.summarize(pb, ps, st)
+    assert calibrate_x1.checks_above_lines(summary, scaled=True) == []
+
+    def above_after(edit: Any) -> list[tuple[str, str, str, int, int]]:
+        a, b, c = _arrays(panels)
+        edit(a, b, c)
+        found = calibrate_x1.checks_above_lines(calibrate_x1.summarize(a, b, c), scaled=True)
+        return [(f["kind"], f["shape"], f["check"], f["count"], f["line"]) for f in found]
+
+    def per_null_001(count: int) -> Any:
+        return lambda a, b, c: a.__setitem__((0, slice(0, count), REAL_J), 0.005)
+
+    assert above_after(per_null_001(13)) == []
+    assert above_after(per_null_001(14)) == [("independent", "explore", "level", 14, 13)]
+
+    def per_null_005(count: int) -> Any:
+        return lambda a, b, c: a.__setitem__((0, slice(0, count), REAL_J), 0.04)
+
+    assert above_after(per_null_005(48)) == []
+    assert above_after(per_null_005(49)) == [("independent", "explore", "level", 49, 48)]
+
+    def joint(count: int, combo: int, j: int) -> Any:
+        def edit(a: np.ndarray, b: np.ndarray, c: np.ndarray) -> None:
+            a[combo, :count, j] = 0.005
+            b[combo, :count, j] = 0.005
+
+        return edit
+
+    assert above_after(joint(9, 1, REAL_J)) == []
+    assert above_after(joint(10, 1, REAL_J)) == [("independent", "sealed", "joint", 10, 9)]
+    assert above_after(joint(15, 3, REAL_J)) == []
+    assert above_after(joint(16, 3, REAL_J)) == [("stressed", "sealed", "grossJoint", 16, 15)]
+
+    def no_figure(count: int) -> Any:
+        def edit(a: np.ndarray, b: np.ndarray, c: np.ndarray) -> None:
+            for arr in (a, b, c):
+                arr[2, :count, 3] = np.nan
+
+        return edit
+
+    assert above_after(no_figure(50)) == []
+    assert above_after(no_figure(51)) == [("stressed", "explore", "noFigure", 51, 50)]
+    # Trial reasons say "scaled".
+    a, b, c = _arrays(panels)
+    a[0, :14, REAL_J] = 0.005
+    found = calibrate_x1.checks_above_lines(calibrate_x1.summarize(a, b, c), scaled=True)
+    assert found[0]["reasons"] == ["count above the scaled line"]
 
 
 def test_a_p_of_5_over_501_counts_at_001_and_6_over_501_does_not() -> None:
@@ -722,27 +1026,38 @@ def test_the_lines_apply_to_three_thousand_panels_only() -> None:
 
 def test_the_line_arithmetic_with_the_binomial() -> None:
     n = calibrate_x1.REGISTERED_PANELS
-    per_level = calibrate_x1.N_CHECKS // len(calibrate_x1.LEVELS)  # 800 checks at each level
+    per_level = calibrate_x1.N_LEVEL_CHECKS // len(calibrate_x1.LEVELS)  # 464 checks at each level
+    assert per_level == 464
     f01 = binom.sf(calibrate_x1.LINES[0.01], n, 0.01 * 1.5)
     f05 = binom.sf(calibrate_x1.LINES[0.05], n, 0.05 * 1.5)
-    # With every true level at 1.5 times nominal, at least one of the 1,600 per-null checks fails with a chance of at
-    # most 0.05 (independent checks, and the union bound as a second reading).
-    chance_independent = 1.0 - (1.0 - f01) ** per_level * (1.0 - f05) ** per_level
-    assert chance_independent <= 0.05
-    assert per_level * (f01 + f05) <= 0.05
+    # With every true level at 1.5 times nominal, at least one of the 928 per-null checks fails with a chance of about
+    # 0.021 (the union bound over both levels, and independent checks as a second reading).
+    union = per_level * (f01 + f05)
+    independent = 1.0 - (1.0 - f01) ** per_level * (1.0 - f05) ** per_level
+    assert union == pytest.approx(0.021, abs=0.003)
+    assert independent == pytest.approx(0.021, abs=0.003)
+    assert independent <= union
     # A setting whose true level is 3 times nominal fails its 0.01 line with a chance of at least 0.9.
     assert binom.sf(calibrate_x1.LINES[0.01], n, 0.03) >= 0.9
     assert binom.sf(calibrate_x1.LINES[0.05], n, 0.15) >= 0.99
     # A true level at the nominal one rarely fails: no more than one check in a thousand.
     assert binom.sf(calibrate_x1.LINES[0.01], n, 0.01) < 1e-3
-    # The joint line: with every joint level at 0.01, at least one of the 200 joint checks fails with a chance of at
-    # most 0.05, and a joint level of 0.02 fails its line with a chance of at least 0.85.
+    # The joint line: with every joint level at exactly 0.01, at least one of the 116 joint checks fails with a chance
+    # of about 0.018, and a joint level of 0.02 fails its line with a chance of about 0.87.
     joint = binom.sf(calibrate_x1.JOINT_LINE, n, 0.01)
-    assert 1.0 - (1.0 - joint) ** calibrate_x1.N_JOINT_CHECKS <= 0.05
-    assert binom.sf(calibrate_x1.JOINT_LINE, n, 0.02) >= 0.85
-    # The lines are the smallest counts that hold these chances: one count lower breaks the first of them.
-    assert 1.0 - (1.0 - binom.sf(calibrate_x1.JOINT_LINE - 1, n, 0.01)) ** calibrate_x1.N_JOINT_CHECKS > 0.05
+    assert 1.0 - (1.0 - joint) ** calibrate_x1.N_JOINT_CHECKS == pytest.approx(0.018, abs=0.003)
+    assert binom.sf(calibrate_x1.JOINT_LINE, n, 0.02) == pytest.approx(0.87, abs=0.01)
+    # One count lower, the line of 50 would fail with a chance of about 0.03 at an exact null.
+    assert 1.0 - (1.0 - binom.sf(calibrate_x1.JOINT_LINE - 1, n, 0.01)) ** calibrate_x1.N_JOINT_CHECKS > 0.025
     assert calibrate_x1.scaled_line(calibrate_x1.JOINT_LINE, n) == calibrate_x1.JOINT_LINE
+    # The gross line of 90 for both nulls at 0.01: a true 3% fails with a chance of about 0.47, a true 2% with about
+    # 1e-4, and a true 3.5% almost surely.
+    gross = calibrate_x1.STRESSED_REAL_JOINT_LINE
+    assert binom.sf(gross, n, 0.03) == pytest.approx(0.47, abs=0.01)
+    assert 3e-5 < binom.sf(gross, n, 0.02) < 3e-4
+    assert binom.sf(gross, n, 0.035) > 0.9
+    # The no-figure line: a true 5% of panels without a figure exceeds 300 of 3,000 with a chance near zero.
+    assert binom.sf(calibrate_x1.NO_FIGURE_LINE, n, 0.05) < 1e-20
 
 
 def _write_registered(out: Path, rev: Path, edit: Any | None = None, view_value: float = 0.5) -> None:
@@ -754,7 +1069,7 @@ def _write_registered(out: Path, rev: Path, edit: Any | None = None, view_value:
         meta = calibrate_x1._meta("registered", CALIBRATION_SEED, i, 2, 3_000, 500, commit)
         pb, ps, st = _arrays(len(panels))
         if edit is not None and i == 0:
-            edit(pb, ps)
+            edit(pb, ps, st)
         shape = (2, len(views), 100)
         calibrate_x1.write_shard(
             out,
@@ -771,12 +1086,26 @@ def _write_registered(out: Path, rev: Path, edit: Any | None = None, view_value:
 
 
 def _hand_edit(bad: int, joint: int = 0) -> Any:
-    def edit(pb: np.ndarray, ps: np.ndarray) -> None:
+    def edit(pb: np.ndarray, ps: np.ndarray, st: np.ndarray) -> None:
         pb[0, :bad, 3] = 0.005
         if joint:
             pb[1, :joint, 4] = ps[1, :joint, 4] = 0.005
 
     return edit
+
+
+def _on_every_line(pb: np.ndarray, ps: np.ndarray, st: np.ndarray) -> None:
+    """Hand-made counts exactly on each of the five lines, all in shard 0 so that the lines apply to the merged 3,000
+    panels and not to a shard's 1,500."""
+    pb[0, :74, 3] = 0.005  # a per-null line at 0.01 (independent, explore)
+    pb[0, :285, 6] = 0.04  # a per-null line at 0.05
+    pb[1, :51, 4] = ps[1, :51, 4] = 0.005  # the joint line (independent, sealed)
+    pb[2, :74, PLACEBO_J] = 0.005  # a stressed placebo setting on its line
+    pb[3, :90, REAL_J] = ps[3, :90, REAL_J] = 0.005  # the gross joint line (stressed real, sealed)
+    st[2, :, REAL_J] = 0.75  # a mean of 0.375 over the merged panels (shard 1 holds zeros), below the bound
+    st[3, :, REAL_J] = -0.75
+    for array in (pb, ps, st):
+        array[2, :300, 9] = np.nan  # the no-figure line
 
 
 def test_a_registered_merge_of_hand_made_shards_gives_pass_or_fail(tmp_path: Path) -> None:
@@ -792,12 +1121,14 @@ def test_a_registered_merge_of_hand_made_shards_gives_pass_or_fail(tmp_path: Pat
     assert "Verdict: PASS" in md
     assert "TRIAL" not in md
     assert md.splitlines()[0] == "# SANDBOX, calibration on synthetic data, no market data read, nothing charged"
+    assert "928 per-null checks, 116 joint checks, 84 gross joint checks, 168 mean t checks and 400 no figure" in md
+    assert "(1,696 in all)" in md
     bad = tmp_path / "bad"
     _write_registered(bad, rev, _hand_edit(75))
     result = calibrate_x1.merge(bad)
     assert result["verdict"] == "FAIL"
     assert len(result["failedChecks"]) == 1
-    assert "Verdict: FAIL. 1 of 1,800 checks" in (bad / "calibration.md").read_text(encoding="utf-8")
+    assert "Verdict: FAIL. 1 of 1,696 checks" in (bad / "calibration.md").read_text(encoding="utf-8")
     joint = tmp_path / "joint"
     _write_registered(joint, rev, _hand_edit(0, 52))
     result = calibrate_x1.merge(joint)
@@ -807,6 +1138,66 @@ def test_a_registered_merge_of_hand_made_shards_gives_pass_or_fail(tmp_path: Pat
         calibrate_x1.run_registered(ok, 1, 2, revision_file=rev)
     with pytest.raises(CalibrationError, match="nothing is overwritten"):
         calibrate_x1.merge(ok)
+
+
+def test_a_registered_merge_on_every_line_passes_and_one_past_each_line_fails(tmp_path: Path) -> None:
+    rev = _revision(tmp_path)
+    on_lines = tmp_path / "on-lines"
+    _write_registered(on_lines, rev, _on_every_line)
+    result = calibrate_x1.merge(on_lines)
+    assert result["failedChecks"] == []
+    assert result["verdict"] == "PASS"
+    md = (on_lines / "calibration.md").read_text(encoding="utf-8")
+    assert md.count("printed, no line") == 2 * 84
+    assert "(bound 0.40)" in md and "(line 90)" in md and "| Per-null counts |" in md
+    assert "held" in md
+
+    def one_past(name: str, edit: Any) -> dict[str, Any]:
+        def both(pb: np.ndarray, ps: np.ndarray, st: np.ndarray) -> None:
+            _on_every_line(pb, ps, st)
+            edit(pb, ps, st)
+
+        out = tmp_path / name
+        _write_registered(out, rev, both)
+        return calibrate_x1.merge(out)
+
+    def level(pb: np.ndarray, ps: np.ndarray, st: np.ndarray) -> None:
+        pb[2, 74, PLACEBO_J] = 0.005
+
+    def joint(pb: np.ndarray, ps: np.ndarray, st: np.ndarray) -> None:
+        pb[1, 51, 4] = ps[1, 51, 4] = 0.005
+
+    def gross(pb: np.ndarray, ps: np.ndarray, st: np.ndarray) -> None:
+        pb[3, 90, REAL_J] = ps[3, 90, REAL_J] = 0.005
+
+    def mean_t(pb: np.ndarray, ps: np.ndarray, st: np.ndarray) -> None:
+        st[2, :, REAL_J] = 0.85  # a merged mean of 0.425
+
+    def no_figure(pb: np.ndarray, ps: np.ndarray, st: np.ndarray) -> None:
+        for array in (pb, ps, st):
+            array[2, 300, 9] = np.nan
+
+    cases = {
+        "level": (level, "level", "count above the line", ("stressed", "explore")),
+        "joint": (joint, "joint", "count above the line", ("independent", "sealed")),
+        "gross": (gross, "grossJoint", "joint above the gross line", ("stressed", "sealed")),
+        "mean-t": (mean_t, "meanT", "mean t above the bound", ("stressed", "explore")),
+        "no-figure": (no_figure, "noFigure", "no figure above the line", ("stressed", "explore")),
+    }
+    for name, (edit, check, reason, where) in cases.items():
+        result = one_past(name, edit)
+        assert result["verdict"] == "FAIL", name
+        assert len(result["failedChecks"]) == 1, name
+        failure = result["failedChecks"][0]
+        assert (failure["check"], failure["reasons"], (failure["kind"], failure["shape"])) == (
+            check,
+            [reason],
+            where,
+        )
+        text = (tmp_path / name / "calibration.md").read_text(encoding="utf-8")
+        assert "Verdict: FAIL. 1 of 1,696 checks" in text
+        assert reason in text
+        assert (tmp_path / name / "calibration.json").is_file()
 
 
 def test_the_view_kind_never_enters_the_verdict(tmp_path: Path) -> None:
