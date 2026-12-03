@@ -17,8 +17,9 @@ config's hash is another. It computes no position, no return and no score:
 
 `--timing` scores a sample of lines on a synthetic panel of the real panel's shape (it starts on 2017-01-01, so that
 2,900 days end before 2025-01-01), writes their artifacts into a folder that must be empty or absent, prints elapsed
-seconds, the peak memory and the projection of the size of the artifacts of the whole run (on the real span of 1,827
-days and on 3,000), and deletes the artifacts. It prints no figure of a cell:
+seconds, the peak memory, the time of the monthly label permutation view on 4 representatives with 10 draws each and its
+extrapolation to the registered 6 x 200, and the projection of the size of the artifacts of the whole run (on the real
+span of 1,827 days and on 3,000), and deletes the artifacts. It prints no figure of a cell:
 
     python -m sandbox.studies.x1_cross_section --timing --out TEMP_DIR [--lines N] [--days D] [--coins C]
 
@@ -29,13 +30,17 @@ for it, and it changes no result. The registered study itself is only run by the
 from __future__ import annotations
 
 import argparse
+import contextlib
+import hashlib
 import json
 import math
 import re
 import resource
+import signal
 import sys
+import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -68,6 +73,7 @@ from sandbox.x1_declaration import (
     control_ids,
     declaration_hash,
     expand_cells,
+    skip_values,
     trial_lines,
 )
 from sandbox.x1_universe import UniverseData, iso_day, load_classes, load_universe
@@ -105,6 +111,24 @@ FUNDING_CHECK_STRIDE = 1
 FUNDING_CHECK_SEED = 5_150_707
 FUNDING_CHECK_LIMIT_SECONDS = 300
 HOUR_MS = 3_600_000
+# The monthly label permutation (brief 28c, view 2): six declared representatives of the grid at delay 0, 200 draws
+# each.
+# PERMUTATION_SEED is this view's own seed. It is NOT a registered seed of any other study or of this one's nulls (the
+# scan 20261202, the calibration 20261203, E2 20261204 and 20261205, X1's module seed 20261206 and sign seed 20261207).
+PERMUTATION_SEED = 20261208
+PERMUTATION_DRAWS = 200
+PERMUTATION_L = 30
+PERMUTATION_H = 7
+PERMUTATION_U = 100
+PERMUTATION_WEIGHTS = "q5"
+# CHOICE: `skip_values(30)` gives two skips, (0, 7). The brief says "the skip value that `skip_values(30)` gives", and a
+# skip of 0 needs no lookup, so the representatives take the second one, 7 (the momentum that skips the last week).
+PERMUTATION_SKIP = skip_values(PERMUTATION_L)[1]
+# The timing command times the view on 4 of the 6 representatives with 10 draws each.
+TIMING_VIEW_CELLS = 4
+TIMING_VIEW_DRAWS = 10
+# The statistic of a sign draw that this module reads is the engine's: see `x1_cells.CellResult.sign_t`.
+TERMINATE_CODE = 128 + int(signal.SIGTERM)
 # A day number since 1970-01-01: 2017-01-01. 2,900 days from it end on 2024-12-09, before the end of exploration.
 TIMING_START_DAY = 17_167
 # Not a registered seed (the scan 20261202, the calibration 20261203, E2 20261204 and 20261205, X1 20261206 and
@@ -112,7 +136,10 @@ TIMING_START_DAY = 17_167
 TIMING_SEED = 515_151
 TIMING_DAYS = 2_900
 # The lookbacks of the cells that size the artifacts (`ret`, no skip): the shortest and the longest with three twins.
+# A group whose grid drops L = 1 (U = 100 with H = 1) also samples `SIZE_SAMPLE_FALLBACK`, so that its figure is still
+# a bound over the lookbacks the group holds.
 SIZE_SAMPLE_LOOKBACKS = (1, 30)
+SIZE_SAMPLE_FALLBACK = 7
 TIMING_COINS = 400
 SHARDS = 6
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
@@ -167,24 +194,33 @@ __all__ = [
     "CONFIG_KEYS",
     "FUNDING_ID",
     "NULL_NAME",
+    "PERMUTATION_DRAWS",
+    "PERMUTATION_SEED",
     "SIZE_LIMIT_BYTES",
     "ArtifactError",
     "CheckSummary",
     "ConfigError",
+    "FamilyShare",
+    "PermutationFigure",
     "Settings",
     "SizeSample",
+    "Terminated",
     "book_rows",
     "causal_cases",
     "check_artifacts",
     "controls",
     "cost_text",
     "expected_books",
+    "family_wise_share",
     "funding_from_index",
     "funding_index",
     "funding_of",
+    "label_permutation_view",
     "lines",
     "main",
     "parse_config",
+    "permutation_cells",
+    "permute_scores",
     "plan",
     "project_artifact_bytes",
     "rebuild_declaration",
@@ -745,8 +781,9 @@ def write_artifacts(
     others.
 
     The files are written under a `.partial` name, read back and checked with `check_artifacts` (which needs the raw
-    funding frames of the pull), and only then renamed. On any failure every partial file and every final file that this
-    call created is removed and the error is raised again, so a failed run leaves no artifact. The caller builds every
+    funding frames of the pull), and only then renamed. On any failure (an interrupt or a SIGTERM
+    included) every partial file and every final name is removed and the error is raised again, so a failed run leaves
+    no artifact. The caller builds every
     section of the report that does not describe the artifacts BEFORE this call: it is the last step that can fail.
 
     # CHOICE: `daily.parquet` holds the controls too (their `testedGross` and `testedNet` are null), and the flat
@@ -769,7 +806,6 @@ def write_artifacts(
         for name, schema in ((DAILY_FILE, DAILY_SCHEMA), (WEIGHTS_FILE, WEIGHTS_SCHEMA), (FUNDING_FILE, FUNDING_SCHEMA))
     }
     rows = dict.fromkeys(ARTIFACT_FILES, 0)
-    created: list[Path] = []
     try:
         started = time.perf_counter()
         with (
@@ -818,17 +854,18 @@ def write_artifacts(
             check_seconds=check_seconds,
         )
         if keep:
-            # CHOICE: the three renames cannot be one step of the operating system. A failure after the first one
-            # removes the final files this call created, so no run keeps a part of the set.
+            # CHOICE: the three renames cannot be one step of the operating system. Any failure from here on removes
+            # all three final names, whether or not the rename of each had happened (an interrupt can land between a
+            # rename and the bookkeeping of it): their absence was checked at entry and the run folder is unique to this
+            # run, so every final file that exists then is this call's.
             for name in ARTIFACT_FILES:
                 partial[name].rename(final[name])
-                created.append(final[name])
         else:
             for name in ARTIFACT_FILES:
                 partial[name].unlink()
         return report
     except BaseException:
-        for path in (*partial.values(), *created):
+        for path in (*partial.values(), *final.values()):
             path.unlink(missing_ok=True)
         raise
 
@@ -904,6 +941,18 @@ def _settlement_funding(
     return out[start:]
 
 
+def _refuse_early_rows(
+    grid: _Grid, columns: Mapping[str, np.ndarray] | None, first_index: int, where: str, what: str
+) -> None:
+    """Refuse a stored row dated before the panel index `first_index` (the line's weights are written from the day
+    before its series starts, its funding from its first day: an earlier row is not a row of this line)."""
+    if columns is None or len(columns["day"]) == 0:
+        return
+    limit = grid.day0 + max(first_index, 0) * DAY_MS
+    if int(np.min(columns["day"])) < limit:
+        raise ArtifactError(f"{where}: a {what} row lies before the first day this line stores it")
+
+
 def _check_cost_column(
     prep: x1_cells.Prepared, cell: book.Cell, name: str, traded: np.ndarray, cost_col: np.ndarray, where: str
 ) -> None:
@@ -961,6 +1010,8 @@ def _rebuild_line(
     for name in names:
         w_cols, f_cols = parts[name]
         where = f"{line_id} {name}"
+        _refuse_early_rows(grid, w_cols, start - 1, where, "weights")
+        _refuse_early_rows(grid, f_cols, start, where, "funding")
         w = _dense(grid, w_cols, ("weight", "traded", "cost"), where)
         f = _dense(grid, f_cols, ("funding",), where)
         W, traded, cost_col, fund = w["weight"], w["traded"], w["cost"], f["funding"]
@@ -1208,7 +1259,8 @@ def grid_group_counts() -> dict[tuple[str, int, int], int]:
 
 def size_sample_cells() -> tuple[book.Cell, ...]:
     """The lines that size the artifacts of a group: `ret` with no skip, L in `SIZE_SAMPLE_LOOKBACKS`, both directions
-    and both delays, those of them that the grid holds (U = 100 with H = 1 drops L = 1).
+    and both delays, those of them that the grid holds. A group in which L = 1 is dropped from the grid (U = 100 with
+    H = 1) also samples L = `SIZE_SAMPLE_FALLBACK`, so that it is sized by a lookback it really holds.
 
     # CHOICE: the brief names "L = 1 and L = 30 for the `ret` signal, S 0, and the highest-turnover direction". A `rev`
     # book is the mirror of the `mom` book, with the same rows, so both are sampled and the larger bytes decide.
@@ -1216,11 +1268,14 @@ def size_sample_cells() -> tuple[book.Cell, ...]:
     wanted = {
         (c.weights, c.H, c.U, c.signal, c.L, c.S, c.direction, c.delay): c
         for c in trial_lines()
-        if c.signal == "ret" and c.S == 0 and c.L in SIZE_SAMPLE_LOOKBACKS
+        if c.signal == "ret" and c.S == 0 and c.L in (*SIZE_SAMPLE_LOOKBACKS, SIZE_SAMPLE_FALLBACK)
     }
     out: list[book.Cell] = []
     for weights, H, U in sorted(grid_group_counts()):
-        for L in SIZE_SAMPLE_LOOKBACKS:
+        lookbacks = SIZE_SAMPLE_LOOKBACKS
+        if (weights, H, U, "ret", SIZE_SAMPLE_LOOKBACKS[0], 0, "mom", 0) not in wanted:
+            lookbacks = (*lookbacks, SIZE_SAMPLE_FALLBACK)
+        for L in lookbacks:
             for direction in book.DIRECTIONS:
                 for delay in (0, 1):
                     cell = wanted.get((weights, H, U, "ret", L, 0, direction, delay))
@@ -1503,13 +1558,6 @@ def _artifact_section(report: ArtifactReport) -> str:
     )
 
 
-def _not_built_section() -> str:
-    return (
-        "## Not built here\n\nThe family-wise share of sign draws and the monthly label permutation are views of the "
-        "study brief that need every cell at once. They are not built in this module (brief 28c)."
-    )
-
-
 def _header(declaration: Declaration, digest: str) -> list[str]:
     fingerprints = ", ".join(f"{name} {sha}" for name, sha in sorted(declaration.fingerprints.items()))
     return [
@@ -1519,6 +1567,262 @@ def _header(declaration: Declaration, digest: str) -> list[str]:
     ]
 
 
+# 7b. The two family-wide views (brief 28c). Neither decides anything and neither feeds the scan.
+
+
+@dataclass(frozen=True)
+class FamilyShare:
+    """The family-wise share of sign draws: how many draws have a largest t at or above the observed largest t."""
+
+    cells: int
+    observed_max: float | None
+    at_or_above: int
+    draws: int
+
+
+def family_wise_share(results: Sequence[x1_cells.CellResult | ControlResult]) -> FamilyShare:
+    """Over the delay-0 cells with a figure, the share of the sign draws d for which the largest `sign_t[d]` over those
+    cells is at or above the largest tested t observed over them.
+
+    A NaN statistic is skipped, and a draw in which every cell is NaN is not at or above. The cell that holds the
+    largest t is not named and nothing here ranks a cell.
+
+    # CHOICE: the observed largest t is the largest `observed` (the tested t of the cell), and the draws are the
+    # statistics of `x1_cells.CellResult.sign_t`, which share their blocks and signs across the cells.
+    """
+    picked = [
+        r
+        for r in results
+        if isinstance(r, x1_cells.CellResult)
+        and r.status == x1_cells.STATUS_OK
+        and r.cell.delay == 0
+        and r.sign_t is not None
+        and r.observed is not None
+        and math.isfinite(r.observed)
+    ]
+    if not picked:
+        return FamilyShare(0, None, 0, 0)
+    lengths = {len(r.sign_t) for r in picked}  # type: ignore[arg-type]
+    if len(lengths) != 1:
+        raise ValueError("every cell must carry the same number of sign draws")
+    stack = np.vstack([r.sign_t for r in picked])
+    largest = np.where(np.isnan(stack), -np.inf, stack).max(axis=0)
+    observed_max = max(float(r.observed) for r in picked)  # type: ignore[arg-type]
+    return FamilyShare(len(picked), observed_max, int((largest >= observed_max).sum()), stack.shape[1])
+
+
+def permutation_cells() -> tuple[book.Cell, ...]:
+    """The six declared representatives of view 2: signal `ret`, `res`, `high` times `mom`, `rev` at delay 0, L = 30,
+    skip `PERMUTATION_SKIP`, H = 7, U = 100, `q5`. A representative that the declared grid does not hold is refused."""
+    cells = tuple(
+        book.Cell(
+            signal, PERMUTATION_L, PERMUTATION_SKIP, direction, PERMUTATION_H, PERMUTATION_U, PERMUTATION_WEIGHTS, 0
+        )
+        for signal in x1_cells.SCORED_SIGNALS
+        for direction in book.DIRECTIONS
+    )
+    declared = set(expand_cells())
+    missing = [book.cell_id(c) for c in cells if c not in declared]
+    if missing:
+        raise ValueError(f"the declared grid holds no cell {missing}")
+    return cells
+
+
+def permute_scores(
+    score: np.ndarray, rank: np.ndarray, days: np.ndarray, U: int, rng: np.random.Generator
+) -> np.ndarray:
+    """The score matrix with the labels of the coins permuted once per calendar month (UTC).
+
+    For each month, the coins whose rank is at most `U` at the month's first decision day (its first row) are the
+    permutation set. One permutation of that set is drawn per month and applied to the columns of the set for every row
+    of the month. A copy is returned.
+
+    # CHOICE: a coin that enters the universe later in the month keeps its own scores. A coin of the set that leaves
+    # keeps the permuted scores until it drops out (they simply stop where the label's own scores stop). A coin of the
+    # set takes the whole column of another coin of the set, a missing score included, so the permutation moves the
+    # candidates too. The rank and the cost stay with the coin that is held. Ties in a score are broken by the symbol
+    # of the column, as in the book. A month with fewer than two coins in the set is left as it is.
+    # CHOICE: the next month draws a new permutation of its own set, and the stale lags of a cell read the permuted
+    # matrix as a whole, so across a month boundary a coin's fresh and stale scores can carry different labels.
+    """
+    out = score.copy()
+    month = np.asarray(days, dtype=np.int64).astype("datetime64[ms]").astype("datetime64[M]")
+    edges = np.concatenate([[0], np.flatnonzero(month[1:] != month[:-1]) + 1, [len(month)]])
+    with np.errstate(invalid="ignore"):
+        inside = rank <= U
+    for a, b in zip(edges[:-1], edges[1:], strict=True):
+        members = np.flatnonzero(inside[a])
+        if len(members) < 2:
+            continue
+        out[a:b, members] = score[a:b][:, members[rng.permutation(len(members))]]
+    return out
+
+
+def _permuted_t(prep: x1_cells.Prepared, task: tuple[book.Cell, int]) -> float:
+    """The tested t of one cell on one draw of the monthly label permutation (NaN when the series gives no figure).
+
+    The generator of a draw depends on the seed, the cell id and the draw number only, so no result depends on the
+    process that runs it. The book and the tested series are `x1_cells.score_cell`'s (the cell's book and its twin books
+    on the permuted score, the same cost and funding, `book.build_series` with the book's own start).
+    """
+    cell, draw = task
+    key = int.from_bytes(hashlib.sha256(book.cell_id(cell).encode()).digest()[:8], "big")
+    rng = np.random.default_rng([PERMUTATION_SEED, key, draw])
+    score = permute_scores(prep.score(cell.signal, cell.L, cell.S), prep.rank, prep.panel.days, cell.U, rng)
+    cell_book, twins = book.twin_books(
+        prep.panel,
+        prep.R,
+        prep.last_bar,
+        score,
+        prep.rank,
+        prep.cost50,
+        prep.rate_open,
+        prep.rate_intraday,
+        cell=cell,
+    )
+    series = book.build_series(cell_book, twins)
+    if len(series.gross) < book.MIN_STAT_DAYS or series.tested_net is None:
+        return math.nan
+    return float(book.t_stat(series.tested_net))
+
+
+@dataclass(frozen=True)
+class PermutationFigure:
+    """One representative of view 2: its observed tested t (None when it has none), the number of draws and how many
+    gave a figure, the mean and standard deviation (ddof 1) of the permuted t, and how many are at or above the
+    observed."""
+
+    cell_id: str
+    observed: float | None
+    draws: int
+    with_figure: int
+    mean: float | None
+    sd: float | None
+    at_or_above: int | None
+
+
+def label_permutation_view(
+    prep: x1_cells.Prepared,
+    observed: Mapping[str, float | None],
+    *,
+    cells: Sequence[book.Cell] | None = None,
+    draws: int | None = None,
+    workers: int = 1,
+) -> list[PermutationFigure]:
+    """View 2: for each representative, `draws` permuted tested t against its observed tested t (`observed` maps a cell
+    id to its t, a missing or None entry gives no comparison).
+
+    A view of whether the choice of coin matters: it keeps no level as a test (gate review 1, B1), adds no ledger line
+    and writes no artifact. `draws` defaults to `PERMUTATION_DRAWS`, read at the call.
+
+    # CHOICE: a draw with no figure is left out of the mean and the standard deviation and does not count as at or above
+    # the observed t, and the share is a count over all `draws` draws.
+    """
+    chosen = permutation_cells() if cells is None else tuple(cells)
+    count = PERMUTATION_DRAWS if draws is None else draws
+    if isinstance(count, bool) or not isinstance(count, int) or count < 1:
+        raise ValueError("draws must be a positive integer")
+    tasks = [(cell, draw) for cell in chosen for draw in range(count)]
+    values = np.asarray(x1_cells.map_prepared(prep, _permuted_t, tasks, workers), dtype=np.float64)
+    figures: list[PermutationFigure] = []
+    for row, cell in zip(values.reshape(len(chosen), count), chosen, strict=True):
+        cell_id = book.cell_id(cell)
+        seen = row[np.isfinite(row)]
+        t_obs = observed.get(cell_id)
+        figures.append(
+            PermutationFigure(
+                cell_id=cell_id,
+                observed=t_obs,
+                draws=count,
+                with_figure=len(seen),
+                mean=float(seen.mean()) if len(seen) else None,
+                sd=float(seen.std(ddof=1)) if len(seen) > 1 else None,
+                at_or_above=None if t_obs is None else int((seen >= t_obs).sum()),
+            )
+        )
+    return figures
+
+
+def _family_section(share: FamilyShare) -> str:
+    rows: list[Sequence[object]] = [
+        ("delay-0 cells with a figure", share.cells),
+        ("observed largest tested t", share.observed_max),
+        (
+            "sign draws whose largest t is at or above it",
+            "n/a" if not share.draws else f"{share.at_or_above} of {share.draws}",
+        ),
+    ]
+    return (
+        "## Family-wise share of sign draws\n\n"
+        "Over every delay-0 cell with a figure: the share of the sign draws (the signs of the second null, shared by "
+        "all cells) whose largest t over those cells is at or above the observed largest tested t. A view, it decides "
+        "nothing, and it ranks no cell. The cell that holds the largest t is not named.\n\n"
+        + _md_table(("quantity", "value"), rows)
+    )
+
+
+def _permutation_section(figures: Sequence[PermutationFigure]) -> str:
+    rows = [
+        [
+            f.cell_id,
+            f.observed,
+            f"{f.with_figure} of {f.draws}",
+            f.mean,
+            f.sd,
+            "n/a" if f.at_or_above is None else f"{f.at_or_above} of {f.draws}",
+        ]
+        for f in figures
+    ]
+    return (
+        "## Monthly label permutation\n\n"
+        "A view of whether the choice of coin matters: the six declared representatives (signal `ret`, `res`, `high` "
+        f"times `mom`, `rev`, delay 0, L = {PERMUTATION_L}, skip {PERMUTATION_SKIP}, H = {PERMUTATION_H}, "
+        f"U = {PERMUTATION_U}, `{PERMUTATION_WEIGHTS}`), each run with the labels of the coins in its universe "
+        "permuted once per calendar month (the same permutation for every day of the month, drawn on the month's "
+        "first decision day). The book, the twin books, the cost and the funding are the cell's own. The columns are "
+        "the observed tested t, the draws that gave a figure, the mean and standard deviation of the permuted tested "
+        "t, and the draws at or above the observed t. "
+        f"Seed {PERMUTATION_SEED} (this view's own constant, not a registered seed of any other study). It keeps no "
+        "level as a test (gate review 1, B1), it decides nothing, and it adds no ledger line and no artifact.\n\n"
+        + _md_table(
+            (
+                "cell",
+                "observed t",
+                "permuted draws with a figure",
+                "permuted mean",
+                "permuted sd",
+                "at or above observed",
+            ),
+            rows,
+        )
+    )
+
+
+@contextlib.contextmanager
+def _sigterm_raises() -> Iterator[None]:
+    """Turn a SIGTERM into an exception (`Terminated`) for the life of the block, so that a terminated run unwinds
+    through `write_artifacts` and removes its files. The old handler is restored on the way out. Outside the main
+    thread signals cannot be set, and the block runs with them as they are."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    def handler(signum: int, frame: Any) -> None:
+        raise Terminated(TERMINATE_CODE)
+
+    previous = signal.getsignal(signal.SIGTERM)
+    signal.signal(signal.SIGTERM, handler)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, signal.SIG_DFL if previous is None else previous)
+
+
+class Terminated(SystemExit):
+    """The run was ended by SIGTERM. A `SystemExit` with code 143, so that the runner's own `except BaseException`
+    logs it and the process ends with that code."""
+
+
 # 8. Run
 
 
@@ -1526,11 +1830,17 @@ def run(context: Context, planned: list[Planned]) -> StudyOutput:
     """Score every line, map the results, build the report, then write the artifacts and check them.
 
     All of the real-data work (reading, scoring, mapping, validation of the results against the plan) and every section
-    of the report that does not describe the artifacts, the universe preflight included, happen before the first file is
-    written. The artifacts are the last step that can fail: they are written under a partial name, read back, checked
-    and only then renamed, and the artifact section is built from the values the write returns. A failure leaves no
-    artifact.
+    of the report that does not describe the artifacts, the universe preflight and the two family-wide views included,
+    happen before the first file is written. The artifacts are the last step that can fail: they are written under a
+    partial name, read back, checked and only then renamed, and the artifact section is built from the values the write
+    returns. A failure, a SIGTERM (while the run is in the main thread) included, leaves no artifact. The two views add
+    no ledger line and no artifact.
     """
+    with _sigterm_raises():
+        return _run(context, planned)
+
+
+def _run(context: Context, planned: list[Planned]) -> StudyOutput:
     settings = parse_config(context.config)
     declaration, digest = rebuild_declaration(context.paths, context.datasets)
     if digest != settings.declaration_hash:
@@ -1559,6 +1869,13 @@ def run(context: Context, planned: list[Planned]) -> StudyOutput:
     results = [to_result(line_id, r) for line_id, r in zip(ids, scored, strict=True)]
     runner.validate_results(planned, results)
 
+    # The two views come after the scoring and before the first file is written. Their observed t is the line's own,
+    # when the line is among the scored ones (the cut studies of the tests score fewer lines than the grid has).
+    observed = {
+        r.cell_id: r.observed
+        for r in scored[: len(cell_list)]
+        if isinstance(r, x1_cells.CellResult) and r.cell.delay == 0
+    }
     sections = [
         _declaration_section(declaration, digest),
         _preflight_section(universe),
@@ -1566,9 +1883,13 @@ def run(context: Context, planned: list[Planned]) -> StudyOutput:
         _control_table(scored, len(cell_list)),
         _year_table(scored, cell_list),
         _rolling_table(cell_list, scored),
+        _family_section(family_wise_share(scored)),
+        _permutation_section(
+            label_permutation_view(prep, observed, draws=PERMUTATION_DRAWS, workers=x1_cells.worker_count())
+        ),
     ]
     report = write_artifacts(prep, universe.funding, cell_list, control_list, scored, context.run_dir)
-    sections.extend([_artifact_section(report), _not_built_section()])
+    sections.append(_artifact_section(report))
     return StudyOutput(
         results=results,
         sections=sections,
@@ -1711,6 +2032,17 @@ def run_timing(out: Path, n_lines: int, n_days: int, n_coins: int, workers: int,
     )
     if report.check_seconds > FUNDING_CHECK_LIMIT_SECONDS and report.check.funding_stride <= 1:
         write(f"NOTE: the check took more than {FUNDING_CHECK_LIMIT_SECONDS} s: set FUNDING_CHECK_STRIDE to 10")
+    reps = permutation_cells()[:TIMING_VIEW_CELLS]
+    started = time.perf_counter()
+    label_permutation_view(prep, {}, cells=reps, draws=TIMING_VIEW_DRAWS, workers=workers)
+    view_s = time.perf_counter() - started
+    view_runs = len(reps) * TIMING_VIEW_DRAWS
+    registered_runs = len(permutation_cells()) * PERMUTATION_DRAWS
+    write(
+        f"permutation view: {view_s:.1f} s for {len(reps)} cells x {TIMING_VIEW_DRAWS} draws on {workers} worker(s), "
+        f"{view_s / view_runs:.2f} s a book run. The registered view of {registered_runs} runs at this rate: "
+        f"{view_s / view_runs * registered_runs / 3600:.2f} hours"
+    )
     own, children = _peak_memory_mb()
     write(f"peak memory: {own:.0f} MB in this process, {children:.0f} MB in the largest worker process")
 

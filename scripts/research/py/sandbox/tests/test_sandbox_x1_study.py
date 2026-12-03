@@ -7,8 +7,11 @@ to 100.
 
 from __future__ import annotations
 
+import hashlib
 import json
-from collections.abc import Iterator
+import signal
+import threading
+from collections.abc import Iterator, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -21,7 +24,7 @@ import pyarrow.parquet as pq
 import pytest
 
 from r4.stats import p_value
-from sandbox import book, causality, runner, x1_cells
+from sandbox import book, calibrate_x1, causality, runner, scan, synth, x1_cells
 from sandbox import x1_declaration as decl
 from sandbox.runlog import MARK
 from sandbox.studies import x1_cross_section as m
@@ -119,6 +122,7 @@ def cut(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(m, "controls", lambda: CUT_CONTROLS)
     monkeypatch.setattr(m, "NULL_RESAMPLES", DRAWS)
     monkeypatch.setattr(m, "SIGN_DRAWS", DRAWS)
+    monkeypatch.setattr(m, "PERMUTATION_DRAWS", 4)
     monkeypatch.setattr(
         m,
         "load_market",
@@ -799,6 +803,111 @@ def test_keep_false_measures_the_files_and_leaves_nothing(world: World, tmp_path
     assert report.write_seconds > 0.0 and report.check_seconds > 0.0
 
 
+def test_an_interrupt_right_after_the_second_rename_leaves_no_final_file(
+    world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = Path.rename
+    calls: list[str] = []
+
+    def interrupted(self: Path, target: Any) -> Any:
+        calls.append(self.name)
+        moved = real(self, target)
+        if len(calls) == 2:
+            raise KeyboardInterrupt  # after the rename, before the bookkeeping of it
+        return moved
+
+    monkeypatch.setattr(Path, "rename", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        write(world, tmp_path)
+    assert calls == ["daily.parquet.partial", "weights.parquet.partial"]
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_sigterm_becomes_an_exception_while_the_block_runs_and_the_old_handler_comes_back() -> None:
+    before = signal.getsignal(signal.SIGTERM)
+    with m._sigterm_raises():
+        assert signal.getsignal(signal.SIGTERM) is not before
+        with pytest.raises(m.Terminated) as caught:
+            signal.raise_signal(signal.SIGTERM)
+        assert caught.value.code == 143 == m.TERMINATE_CODE
+        assert isinstance(caught.value, SystemExit)
+    assert signal.getsignal(signal.SIGTERM) == before
+
+
+def test_signals_are_left_alone_outside_the_main_thread() -> None:
+    before = signal.getsignal(signal.SIGTERM)
+    seen: list[Any] = []
+
+    def work() -> None:
+        with m._sigterm_raises():
+            seen.append(signal.getsignal(signal.SIGTERM))
+
+    thread = threading.Thread(target=work)
+    thread.start()
+    thread.join()
+    assert seen == [before] and signal.getsignal(signal.SIGTERM) == before
+
+
+def test_a_sigterm_during_the_run_unwinds_through_the_artifact_write_and_leaves_nothing(
+    tmp_path: Path, cut: None, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config = make_config(tmp_path)
+    run_dir = tmp_path / "run"
+    context = make_context(config, run_dir)
+    planned = m.plan(context)
+    run_dir.mkdir()
+
+    def terminated(*args: Any, **kwargs: Any) -> None:
+        # The files exist by now: the three partial ones, under their partial names.
+        assert sorted(p.name for p in run_dir.iterdir()) == sorted(f"{n}.partial" for n in m.ARTIFACT_FILES)
+        signal.raise_signal(signal.SIGTERM)
+
+    before = signal.getsignal(signal.SIGTERM)
+    monkeypatch.setattr(m, "check_artifacts", terminated)
+    with pytest.raises(m.Terminated):
+        m.run(context, planned)
+    assert list(run_dir.iterdir()) == []
+    assert signal.getsignal(signal.SIGTERM) == before
+
+
+def test_a_weights_row_before_the_day_before_the_start_and_a_funding_row_before_the_start_are_refused(
+    world: World,
+) -> None:
+    k = 2
+    result = world.scored[k]
+    assert isinstance(result, x1_cells.CellResult) and result.start is not None and result.start >= 4
+    day0 = int(world.prep.panel.days[0])
+    start = int(result.start)
+    # The honest rows pass, with the weights from the day before the start and the funding from the start.
+    args = rebuild_inputs(world, k)
+    weights, funding = args[6]["cell"]
+    assert int(weights["day"].min()) >= day0 + (start - 1) * DAY_MS
+    assert int(funding["day"].min()) >= day0 + start * DAY_MS
+    assert m._rebuild_line(*args, settlements=True, daily_name="daily.parquet") == 4
+    # The day before the start is the earliest weights day allowed (the rule is not off by one).
+    args = rebuild_inputs(world, k)
+    args[6]["cell"][0]["day"][0] = day0 + (start - 1) * DAY_MS
+    with pytest.raises(m.ArtifactError) as other:
+        m._rebuild_line(*args, settlements=True, daily_name="daily.parquet")
+    assert "lies before" not in str(other.value)
+    # A funding row on the day before the start of the series.
+    args = rebuild_inputs(world, k)
+    args[6]["cell"][1]["day"][0] = day0 + (start - 1) * DAY_MS
+    with pytest.raises(m.ArtifactError, match="funding row lies before"):
+        m._rebuild_line(*args, settlements=True, daily_name="daily.parquet")
+    # A weights row three days before the start (two days before the day the weights begin).
+    args = rebuild_inputs(world, k)
+    args[6]["cell"][0]["day"][0] = day0 + (start - 3) * DAY_MS
+    with pytest.raises(m.ArtifactError, match="weights row lies before"):
+        m._rebuild_line(*args, settlements=True, daily_name="daily.parquet")
+    # A twin book is held to the same rule.
+    args = rebuild_inputs(world, k)
+    twin = f"twin-{book.stale_lags(world.cells[k])[0]}"
+    args[6][twin][0]["day"][0] = day0 + (start - 3) * DAY_MS
+    with pytest.raises(m.ArtifactError, match="weights row lies before"):
+        m._rebuild_line(*args, settlements=True, daily_name="daily.parquet")
+
+
 def test_the_cell_book_is_the_cell_book_of_the_twin_builder(world: World) -> None:
     for cell in (world.cells[0], world.cells[4], world.cells[8]):
         score = world.prep.score(cell.signal, cell.L, cell.S)
@@ -899,13 +1008,23 @@ def test_the_grid_groups_add_up_to_the_cells() -> None:
 
 def test_the_sizing_cells_are_ret_with_no_skip_in_every_group_and_both_delays() -> None:
     sizing = m.size_sample_cells()
-    # 18 groups x lookbacks 1 and 30 x two directions x two delays, less the cells of U = 100 and H = 1 at L = 1.
-    assert len(sizing) == len(set(sizing)) == 18 * 8 - 2 * 4 == 136
-    assert all((c.signal, c.S) == ("ret", 0) and c.L in (1, 30) for c in sizing)
+    # 16 groups x lookbacks 1 and 30 x two directions x two delays, and the two groups of U = 100 with H = 1 (no L = 1
+    # in the grid) x lookbacks 7 and 30 x two directions x two delays (build brief 28c, F4).
+    assert len(sizing) == len(set(sizing)) == 16 * 8 + 2 * 8 == 144
+    assert all((c.signal, c.S) == ("ret", 0) and c.L in (1, 7, 30) for c in sizing)
     assert {(c.weights, c.H, c.U) for c in sizing} == set(m.grid_group_counts())
     assert {(c.direction, c.delay) for c in sizing} == {("mom", 0), ("mom", 1), ("rev", 0), ("rev", 1)}
     assert set(sizing) <= set(decl.trial_lines())
     assert not [c for c in sizing if (c.H, c.U, c.L) == (1, 100, 1)]
+    # L = 7 is sampled in exactly the groups that have no L = 1, and in no other.
+    assert {(c.weights, c.H, c.U) for c in sizing if c.L == 7} == {("q5", 1, 100), ("rk", 1, 100)}
+    assert {(c.weights, c.H, c.U) for c in sizing if c.L == 1} == set(m.grid_group_counts()) - {
+        ("q5", 1, 100),
+        ("rk", 1, 100),
+    }
+    # Every group is sampled at L = 30 and, where the grid has them, at a short lookback as well.
+    for group in m.grid_group_counts():
+        assert {c.L for c in sizing if (c.weights, c.H, c.U) == group} in ({1, 30}, {7, 30})
 
 
 def test_the_timing_sample_starts_with_the_sizing_cells_and_has_the_asked_size() -> None:
@@ -913,8 +1032,8 @@ def test_the_timing_sample_starts_with_the_sizing_cells_and_has_the_asked_size()
     sample = m.timing_sample(200)
     assert len(sample) == 200 and len(set(sample)) == 200 and sample[: len(sizing)] == sizing
     assert m.timing_sample(len(sizing)) == sizing
-    with pytest.raises(ValueError, match="at least 136"):
-        m.timing_sample(135)
+    with pytest.raises(ValueError, match="at least 144"):
+        m.timing_sample(143)
 
 
 # 6. A whole run, through the runner
@@ -984,12 +1103,29 @@ def test_the_report_has_the_header_and_the_sections_and_no_ranking(study_run: An
         "## Controls",
         "## Calendar years",
         "## Rolling 365-day windows",
+        "## Family-wise share of sign draws",
+        "## Monthly label permutation",
         "## Artifacts",
-        "## Not built here",
     ):
         assert section in text, section
-    assert "family-wise share of sign draws and the monthly label permutation are" in text
-    assert "brief 28c" in text
+    assert "## Not built here" not in text
+    family = text.split("## Family-wise share of sign draws")[1].split("## Monthly label permutation")[0]
+    assert "A view, it decides nothing, and it ranks no cell" in family
+    with_figure = sum(1 for r in world.scored[:12] if r.status == "ok" and r.cell.delay == 0)
+    assert (
+        0 < with_figure < 12 and f"| delay-0 cells with a figure | {with_figure} |" in family and "of 100 |" in family
+    )
+    assert "x1-" not in family
+    permutation = text.split("## Monthly label permutation")[1].split("## Artifacts")[0]
+    assert f"Seed {m.PERMUTATION_SEED}" in permutation and "it decides nothing" in permutation
+    listed_reps = [row.split("|")[1].strip() for row in permutation.splitlines() if row.startswith("| x1-")]
+    assert listed_reps == [book.cell_id(c) for c in m.permutation_cells()]
+    assert (
+        text.index("## Rolling")
+        < text.index("## Family-wise")
+        < text.index("## Monthly label")
+        < text.index("## Artifacts")
+    )
     # The cells table lists the lines in declaration order, never sorted by a figure.
     table = text.split("## Cells")[1].split("## Controls")[0]
     listed = [row.split("|")[1].strip() for row in table.splitlines() if row.startswith("| x1-")]
@@ -1002,7 +1138,7 @@ def test_the_report_has_the_header_and_the_sections_and_no_ranking(study_run: An
     assert "| net tail 25 | net tail 10 | exits |" in table
     assert "`exits` is the number of missing-bar exits" in table
     assert "no figure" in table
-    artifacts = text.split("## Artifacts")[1].split("## Not built here")[0]
+    artifacts = text.split("## Artifacts")[1]
     assert "every delay-0 cell's and delay-1 cell's with a figure, and its twins" in artifacts
     assert "re-derived from the raw settlements of the pull for every line with a figure" in artifacts
     assert len(world.cells) == 12
@@ -1122,6 +1258,307 @@ def test_a_bad_environment_workers_value_is_refused_by_the_plan(
         m.plan(make_context(config, tmp_path / "run"))
 
 
+# 6b. The two family-wide views (brief 28c)
+
+
+def planted_cell(
+    cell_id: str, observed: float | None, sign_t: np.ndarray | None, delay: int = 0, status: str = "ok"
+) -> Any:
+    return x1_cells.CellResult(
+        cell_id=cell_id,
+        cell=book.Cell("ret", 3, 0, "mom", 7, 30, "q5", delay),
+        status=status,
+        n_days=100,
+        observed=observed,
+        sign_t=sign_t,
+    )
+
+
+def test_the_family_wise_share_counts_the_draws_whose_largest_t_reaches_the_observed_largest() -> None:
+    rng = np.random.default_rng(3)
+    # A planted case: one cell has an observed t of 8, every draw of every cell is standard normal noise.
+    planted = [planted_cell(f"c{i}", 8.0 if i == 7 else float(rng.normal()), rng.normal(size=2000)) for i in range(30)]
+    share = m.family_wise_share(planted)
+    assert share == m.FamilyShare(cells=30, observed_max=8.0, at_or_above=0, draws=2000)
+    # A null case: the observed largest t is the median of the draws' largest t, so about half of the draws reach it.
+    stack = rng.normal(size=(30, 2000))
+    median = float(np.quantile(stack.max(axis=0), 0.5))
+    null = [planted_cell(f"n{i}", median if i == 3 else -1.0, stack[i]) for i in range(30)]
+    share = m.family_wise_share(null)
+    assert share.cells == 30 and share.observed_max == median and share.draws == 2000
+    assert 990 <= share.at_or_above <= 1010
+
+
+def test_the_family_wise_share_skips_nan_and_ignores_what_is_not_a_delay_0_cell_with_a_figure() -> None:
+    nan = np.nan
+    a = planted_cell("a", 4.0, np.array([nan, 5.0, nan, 1.0]))
+    b = planted_cell("b", 3.0, np.array([nan, 2.0, 7.0, nan]))
+    # Draw 0 has no figure for any cell, so it is not at or above. Draws 1 and 2 reach 4. Draw 3 (1) does not.
+    assert m.family_wise_share([a, b]) == m.FamilyShare(2, 4.0, 2, 4)
+    ignored = [
+        planted_cell("late", 99.0, np.array([99.0] * 4), delay=1),
+        planted_cell("none", None, np.array([99.0] * 4)),
+        planted_cell("nofigure", None, None, status="no-figure"),
+        planted_cell("nodraws", 99.0, None),
+        planted_cell("inf", float("inf"), np.array([99.0] * 4)),
+    ]
+    assert m.family_wise_share([a, b, *ignored]) == m.FamilyShare(2, 4.0, 2, 4)
+    assert m.family_wise_share(ignored) == m.FamilyShare(0, None, 0, 0)
+    assert m.family_wise_share([]) == m.FamilyShare(0, None, 0, 0)
+    with pytest.raises(ValueError, match="same number"):
+        m.family_wise_share([a, planted_cell("short", 1.0, np.array([1.0, 2.0]))])
+
+
+def test_the_family_wise_share_over_the_scored_world_is_the_hand_count(world: World) -> None:
+    share = m.family_wise_share(world.scored)
+    cells = [r for r in world.scored[:12] if r.status == "ok" and r.cell.delay == 0]
+    assert share.cells == len(cells) and share.draws == DRAWS
+    largest = max(r.observed for r in cells)
+    assert share.observed_max == largest
+    hand = sum(1 for d in range(DRAWS) if max(r.sign_t[d] for r in cells if not np.isnan(r.sign_t[d])) >= largest)
+    assert share.at_or_above == hand
+
+
+def ar_prep(phi: float, seed: int, n_days: int = 420, n_coins: int = 40) -> x1_cells.Prepared:
+    """A panel of `n_coins` coins whose daily log return is an AR(1) with coefficient `phi` and sd 0.02."""
+    rng = np.random.default_rng(seed)
+    z = rng.standard_normal((n_days, n_coins)) * 0.02
+    lr = np.empty_like(z)
+    lr[0] = z[0]
+    for d in range(1, n_days):
+        lr[d] = phi * lr[d - 1] + z[d]
+    close = np.exp(np.cumsum(lr, axis=0))
+    opens = np.vstack([np.ones((1, n_coins)), close[:-1]])
+    top = np.maximum(opens, close) * (1.0 + np.abs(rng.normal(0.0, 0.01, (n_days, n_coins))))
+    bottom = np.minimum(opens, close) * (1.0 - np.abs(rng.normal(0.0, 0.01, (n_days, n_coins))))
+    size = np.exp(1.5 * rng.standard_normal(n_coins))
+    quote = close * size[None, :] * np.exp(0.5 * rng.standard_normal((n_days, n_coins)))
+    panel = book.Panel(
+        days=(m.TIMING_START_DAY + np.arange(n_days, dtype=np.int64)) * DAY_MS,
+        symbols=synth.symbol_names(n_coins),
+        open=opens,
+        high=top,
+        low=bottom,
+        close=close,
+        volume=quote / close,
+        quote_volume=quote,
+    )
+    funding = {s: pd.DataFrame({"time": panel.days, "rate": np.full(n_days, 0.00005)}) for s in panel.symbols}
+    return x1_cells.prepare_panel(panel, funding)
+
+
+ENGINE_CELLS = (
+    book.Cell("ret", 1, 0, "mom", 1, 30, "q5", 0),
+    book.Cell("ret", 3, 0, "mom", 1, 30, "q5", 0),
+    book.Cell("high", 3, 0, "mom", 7, 30, "q5", 0),
+    book.Cell("ret", 1, 0, "rev", 7, 30, "q5", 0),
+)
+
+
+def engine_scores(prep: x1_cells.Prepared) -> list[Any]:
+    return x1_cells.score_all(
+        prep,
+        ENGINE_CELLS,
+        (),
+        module_seed=decl.MODULE_SEED,
+        sign_seed=decl.SIGN_SEED,
+        workers=1,
+        draws=DRAWS,
+        sign_draws=200,
+    )
+
+
+def test_the_family_wise_share_of_the_engine_is_small_on_a_planted_panel_and_large_on_a_null_panel() -> None:
+    planted = engine_scores(ar_prep(0.3, seed=11))
+    assert all(r.status == "ok" for r in planted) and max(r.observed for r in planted) > 5.0
+    share = m.family_wise_share(planted)
+    assert share.cells == 4 and share.draws == 200 and share.at_or_above <= 4
+    noise = engine_scores(ar_prep(0.0, seed=12))
+    assert all(r.status == "ok" for r in noise)
+    share = m.family_wise_share(noise)
+    assert share.cells == 4 and share.draws == 200 and share.at_or_above >= 20
+
+
+# The monthly label permutation
+
+
+def month_days(first: str, n: int) -> np.ndarray:
+    start = int(datetime.fromisoformat(first).replace(tzinfo=UTC).timestamp() * 1000)
+    return start + np.arange(n, dtype=np.int64) * DAY_MS
+
+
+def test_the_labels_are_permuted_once_a_month_among_the_coins_of_the_universe_on_the_first_day() -> None:
+    n_days, n_coins = 100, 8
+    days = month_days("2020-01-20", n_days)  # Jan 20 to Apr 28: Jan, Feb, Mar and Apr, the 1st of Apr is row 72
+    score = 1000.0 * np.arange(n_coins)[None, :] + np.arange(n_days)[:, None]
+    rank = np.tile(np.arange(1, n_coins + 1, dtype=float), (n_days, 1))
+    rank[:50, 7] = np.nan  # coin 7 has no rank until row 50, in the middle of March
+    rank[50:, 7] = 3.0
+    rank[10:, 6] = 1.0  # coin 6 is outside the universe (rank 7) on the first day of January only
+    rank[:, 4] = np.where(np.arange(n_days) < 5, 5.0, 40.0)  # coin 4 leaves after the first days of January
+    original = score.copy()
+    rng = np.random.default_rng(5)
+    out = m.permute_scores(score, rank, days, 5, rng)
+    assert np.array_equal(score, original), "the input is not changed"
+    month = days.astype("datetime64[ms]").astype("datetime64[M]")
+    firsts = [0, *(np.flatnonzero(month[1:] != month[:-1]) + 1), n_days]
+    assert [int(b - a) for a, b in zip(firsts[:-1], firsts[1:], strict=True)] == [12, 29, 31, 28]
+    permutations = []
+    for a, b in zip(firsts[:-1], firsts[1:], strict=True):
+        members = np.flatnonzero(rank[a] <= 5)
+        rows = np.arange(a, b)
+        sources = []
+        for j in members:
+            source = int(out[a, j] // 1000)
+            sources.append(source)
+            # The same permutation on every day of the month: column j holds column `source`.
+            assert np.array_equal(out[a:b, j], 1000.0 * source + rows)
+        assert sorted(sources) == sorted(members.tolist()), "a permutation of the set"
+        permutations.append(tuple(sources))
+        for j in set(range(n_coins)) - set(members.tolist()):
+            assert np.array_equal(out[a:b, j], original[a:b, j]), "coins outside the set keep their own scores"
+    # The set is read on the first row: coin 4 (leaves after row 5) and coin 6 (inside from row 10) in January.
+    assert 4 in np.flatnonzero(rank[0] <= 5) and 6 not in np.flatnonzero(rank[0] <= 5)
+    # Coin 7 enters in the middle of March: its scores stay its own in March, and it is in April's set.
+    assert np.array_equal(out[firsts[2] : firsts[3], 7], original[firsts[2] : firsts[3], 7])
+    assert 7 in np.flatnonzero(rank[firsts[3]] <= 5)
+    # Each month has its own permutation, and a generator of the same seed gives the same result.
+    assert len(set(permutations)) > 1
+    again = m.permute_scores(score, rank, days, 5, np.random.default_rng(5))
+    assert np.array_equal(again, out, equal_nan=True)
+    other = m.permute_scores(score, rank, days, 5, np.random.default_rng(6))
+    assert not np.array_equal(other, out)
+
+
+def test_a_month_with_fewer_than_two_coins_in_the_universe_is_left_as_it_is_and_nan_moves_with_the_label() -> None:
+    days = month_days("2020-03-01", 40)
+    score = np.arange(40 * 4, dtype=float).reshape(40, 4)
+    rank = np.full((40, 4), 99.0)
+    rank[0, 1] = 1.0  # one coin only on March 1st, and then nobody on April 1st (row 31)
+    out = m.permute_scores(score, rank, days, 5, np.random.default_rng(1))
+    assert np.array_equal(out, score)
+    rank[0, :] = [1.0, 2.0, np.nan, 3.0]
+    score[:, 0] = np.nan  # coin 0 has no score: the label that gets it has none either
+    out = m.permute_scores(score, rank, days, 5, np.random.default_rng(2))
+    moved = [j for j in (0, 1, 3) if np.isnan(out[0, j])]
+    assert len(moved) == 1 and np.array_equal(out[:31, 2], score[:31, 2])
+    assert np.isnan(out[:31, moved[0]]).all()
+
+
+def test_the_six_representatives_are_declared_cells_at_delay_0() -> None:
+    cells = m.permutation_cells()
+    assert [book.cell_id(c) for c in cells] == [
+        f"x1-{signal}-L30-S7-{direction}-H7-U100-q5-d0"
+        for signal in ("ret", "res", "high")
+        for direction in ("mom", "rev")
+    ]
+    assert m.PERMUTATION_SKIP == decl.skip_values(30)[1] == 7
+    assert set(cells) <= set(decl.expand_cells())
+    assert m.PERMUTATION_DRAWS == 200 and len(cells) * m.PERMUTATION_DRAWS == 1_200
+
+
+def test_the_permutation_seed_is_nobody_elses_and_a_draw_follows_it(world: World) -> None:
+    others = {
+        decl.MODULE_SEED,
+        decl.SIGN_SEED,
+        m.FUNDING_CHECK_SEED,
+        m.TIMING_SEED,
+        x1_cells.CAUSAL_SEED,
+        calibrate_x1.CALIBRATION_SEED,
+        calibrate_x1.TIMING_SEED,
+        scan.SEED,
+        20261204,
+        20261205,
+    }
+    assert m.PERMUTATION_SEED == 20261208 and m.PERMUTATION_SEED not in others
+    # A draw is a function of the seed, the cell id and the draw number only.
+    cell = book.Cell("ret", 3, 1, "mom", 7, 30, "q5", 0)
+    prep = world.prep
+    key = int.from_bytes(hashlib.sha256(book.cell_id(cell).encode()).digest()[:8], "big")
+    rng = np.random.default_rng([m.PERMUTATION_SEED, key, 2])
+    score = m.permute_scores(prep.score("ret", 3, 1), prep.rank, prep.panel.days, 30, rng)
+    cell_book, twins = book.twin_books(
+        prep.panel, prep.R, prep.last_bar, score, prep.rank, prep.cost50, prep.rate_open, prep.rate_intraday, cell=cell
+    )
+    expected = book.t_stat(book.build_series(cell_book, twins).tested_net)
+    assert m._permuted_t(prep, (cell, 2)) == expected
+    assert m._permuted_t(prep, (cell, 3)) != expected
+    assert m._permuted_t(prep, (cell, 2)) == expected
+
+
+def view_cells() -> tuple[book.Cell, ...]:
+    return (book.Cell("ret", 1, 0, "mom", 1, 30, "q5", 0), book.Cell("high", 3, 0, "rev", 7, 30, "q5", 0))
+
+
+def test_a_planted_signal_scores_far_above_its_permuted_draws_and_noise_sits_inside_them() -> None:
+    cells = view_cells()[:1]
+    planted_prep, noise_prep = ar_prep(0.3, seed=11), ar_prep(0.0, seed=12)
+    for prep, is_planted in ((planted_prep, True), (noise_prep, False)):
+        observed = {book.cell_id(c): r.observed for c, r in zip(cells, engine_scores_for(prep, cells), strict=True)}
+        (figure,) = m.label_permutation_view(prep, observed, cells=cells, draws=20)
+        assert figure.draws == 20 and figure.with_figure == 20 and figure.sd > 0.0
+        if is_planted:
+            assert figure.observed > 5.0 and figure.at_or_above == 0
+            assert figure.mean + 3.0 * figure.sd < figure.observed
+        else:
+            assert abs(figure.observed - figure.mean) < 3.0 * figure.sd
+            assert 0 < figure.at_or_above < 20
+
+
+def engine_scores_for(prep: x1_cells.Prepared, cells: Sequence[book.Cell]) -> list[Any]:
+    return x1_cells.score_all(
+        prep,
+        cells,
+        (),
+        module_seed=decl.MODULE_SEED,
+        sign_seed=decl.SIGN_SEED,
+        workers=1,
+        draws=DRAWS,
+        sign_draws=DRAWS,
+    )
+
+
+def test_the_view_has_no_comparison_without_an_observed_figure_and_refuses_bad_draws() -> None:
+    prep = ar_prep(0.0, seed=13, n_days=300)
+    (figure,) = m.label_permutation_view(prep, {}, cells=view_cells()[:1], draws=3)
+    assert figure.observed is None and figure.at_or_above is None and figure.draws == 3
+    for bad in (0, -1, True, 2.5):
+        with pytest.raises(ValueError, match="positive integer"):
+            m.label_permutation_view(prep, {}, cells=view_cells()[:1], draws=bad)  # type: ignore[arg-type]
+
+
+def test_the_view_is_equal_for_one_and_three_workers() -> None:
+    prep = ar_prep(0.1, seed=14, n_days=300)
+    cells = view_cells()
+    observed = {book.cell_id(c): 0.5 for c in cells}
+    one = m.label_permutation_view(prep, observed, cells=cells, draws=5, workers=1)
+    three = m.label_permutation_view(prep, observed, cells=cells, draws=5, workers=3)
+    assert one == three and len(one) == 2 and all(f.with_figure == 5 for f in one)
+
+
+def test_a_failing_view_leaves_no_artifact(tmp_path: Path, cut: None, monkeypatch: pytest.MonkeyPatch) -> None:
+    config = make_config(tmp_path)
+    run_dir = tmp_path / "run"
+    context = make_context(config, run_dir)
+    planned = m.plan(context)
+
+    def boom(*args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("the view failed")
+
+    monkeypatch.setattr(m, "label_permutation_view", boom)
+    run_dir.mkdir()
+    with pytest.raises(RuntimeError, match="the view failed"):
+        m.run(context, planned)
+    assert list(run_dir.iterdir()) == []
+
+
+def test_the_views_add_no_ledger_line_and_no_artifact(study_run: Any) -> None:
+    record, out, _ = study_run
+    assert len(record.rows) == 14
+    assert len((out / "runs.jsonl").read_text().splitlines()) == 14
+    assert sorted(p.name for p in record.run_dir.iterdir() if p.suffix == ".parquet") == sorted(m.ARTIFACT_FILES)
+
+
 # 7. Timing and preflight
 
 
@@ -1139,6 +1576,7 @@ def tiny_timing(monkeypatch: pytest.MonkeyPatch) -> None:
     """Two groups and four sizing cells instead of the grid's 18 groups and 136 cells, and 100 draws."""
     monkeypatch.setattr(m, "NULL_RESAMPLES", DRAWS)
     monkeypatch.setattr(m, "SIGN_DRAWS", DRAWS)
+    monkeypatch.setattr(m, "TIMING_VIEW_DRAWS", 2)
     monkeypatch.setattr(m, "size_sample_cells", lambda: TINY_SIZING)
     monkeypatch.setattr(m, "grid_group_counts", lambda: TINY_GROUPS)
     monkeypatch.delenv("X1_WORKERS", raising=False)
@@ -1158,6 +1596,10 @@ def test_timing_on_a_tiny_panel_prints_times_and_the_projection_and_no_figure(
         "peak memory:",
         "MB in this process,",
         "MB in the largest worker process",
+        "permutation view:",
+        "4 cells x 2 draws on 1 worker(s)",
+        "The registered view of 1200 runs at this rate:",
+        "hours",
         "artifact writing, serial:",
         "artifact read-back check, serial:",
         "artifact size projection (1680 delay-0 cells and their delay-1 partners, 1827 days):",

@@ -129,7 +129,7 @@ def hand_series(prep: Prepared, cell: book.Cell, start: int | None = None) -> tu
 
 def same_value(a: Any, b: Any) -> bool:
     if isinstance(a, np.ndarray) or isinstance(b, np.ndarray):
-        return isinstance(a, np.ndarray) and isinstance(b, np.ndarray) and np.array_equal(a, b)
+        return isinstance(a, np.ndarray) and isinstance(b, np.ndarray) and np.array_equal(a, b, equal_nan=True)
     return bool(a == b)
 
 
@@ -623,6 +623,68 @@ def test_the_sign_matrix_follows_the_calibration_draw() -> None:
     assert x1_cells.sign_matrix(days, SIGN_SEED)[0].shape[0] == decl.SIGN_DRAWS == 2000
     with pytest.raises(ValueError):
         x1_cells.sign_matrix(days, SIGN_SEED, 0)
+
+
+def test_sign_t_is_kept_for_a_delay_zero_line_and_p_sign_is_read_from_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    prep = make_prep(n_days=300, n_coins=40, phi=0.1, seed=21)
+    signs, blocks = signs_for(prep)
+
+    def forbidden(*args: Any, **kwargs: Any) -> None:
+        raise AssertionError("the sign draws are computed once in score_cell, not by book.sign_flip_p")
+
+    monkeypatch.setattr(book, "sign_flip_p", forbidden)
+    delay0 = [score(prep, q5("ret", 3, 0, "mom", 7, 30)), score(prep, q5("high", 7, 0, "rev", 1, 30))]
+    delay1 = score(prep, q5("ret", 3, 0, "mom", 7, 30, 1))
+    monkeypatch.undo()
+    for result in (*delay0, delay1):
+        assert result.status == x1_cells.STATUS_OK and result.p_sign is not None
+        observed = book.t_stat(result.tested_gross - result.cost - result.tested_funding)
+        # The engine's own rule: p = (1 + draws at or above) / (1 + draws), a NaN draw counting as at or above.
+        if result.sign_t is not None:
+            assert result.sign_t.dtype == np.float64 and result.sign_t.shape == (SIGN_DRAWS,)
+            assert result.p_sign == p_value(observed, np.where(np.isnan(result.sign_t), np.inf, result.sign_t))
+        # And it is the p of the book's own function on the same series.
+        book_p = book.sign_flip_p(
+            result.tested_gross, result.cost, result.tested_funding, blocks[result.start :], signs
+        )[0]
+        assert result.p_sign == book_p
+    assert delay0[0].sign_t is not None and delay0[1].sign_t is not None
+    # A delay-1 line keeps no draws (only the delay-0 cells enter the family-wise view).
+    assert delay1.sign_t is None
+
+
+def test_a_nan_sign_draw_is_kept_as_nan_and_counts_as_at_or_above(monkeypatch: pytest.MonkeyPatch) -> None:
+    prep = make_prep(n_days=300, n_coins=40, phi=0.1, seed=22)
+    cell = q5("ret", 3, 0, "mom", 7, 30)
+    clean = score(prep, cell)
+    real = book.t_stat_rows
+    calls: list[int] = []
+
+    def with_nan(matrix: np.ndarray) -> np.ndarray:
+        out = real(matrix)
+        calls.append(1)
+        if len(calls) == 3:  # the null (1), the one inside bootstrap_p (2), the sign draws (3)
+            out = out.copy()
+            out[0] = np.nan
+        return out
+
+    monkeypatch.setattr(book, "t_stat_rows", with_nan)
+    got = score(prep, cell)
+    monkeypatch.undo()
+    assert len(calls) == 3 and np.isnan(got.sign_t[0]) and np.isfinite(got.sign_t[1:]).all()
+    assert np.array_equal(got.sign_t[1:], clean.sign_t[1:])
+    observed = book.t_stat(got.tested_gross - got.cost - got.tested_funding)
+    assert got.p_sign == p_value(observed, np.where(np.isnan(got.sign_t), np.inf, got.sign_t))
+    assert got.p_sign >= clean.p_sign
+
+
+def test_map_prepared_keeps_the_order_and_refuses_bad_worker_counts() -> None:
+    prep = make_prep(n_days=120, n_coins=20, seed=3)
+    assert x1_cells.map_prepared(prep, lambda p, t: t * 2, [3, 1, 2], 1) == [6, 2, 4]
+    assert x1_cells.map_prepared(prep, lambda p, t: t, [], 1) == []
+    for bad in (0, 7, True, 1.5):
+        with pytest.raises(ValueError, match="workers"):
+            x1_cells.map_prepared(prep, lambda p, t: t, [1, 2], bad)  # type: ignore[arg-type]
 
 
 @pytest.mark.parametrize("value", ["", "0", "01", "7", "10", "-1", "+2", "2.5", " 2", "2 ", "2\n", "two", "٣"])

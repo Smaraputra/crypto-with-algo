@@ -9,8 +9,9 @@ The words of the study brief (`briefs/X1-cross-section.md`, draft 6: "The book",
 clarifications) and of build brief 28b1 govern. The study module that plugs this into the runner (config, plan, run,
 artifacts, report, timing) is brief 28b2.
 
-Not built here, because they are views of the spec that need every cell at once: the monthly label permutation and the
-family-wise share of sign draws (brief 28c).
+The two views of the spec that need every cell (the family-wise share of sign draws and the monthly label
+permutation, brief 28c) are built in the study module. This module hands them what they need: `CellResult.sign_t` and
+`map_prepared`.
 
 Segment totals are simple sums of daily simple returns on capital 1. Nothing is compounded.
 """
@@ -18,6 +19,7 @@ Segment totals are simple sums of daily simple returns on capital 1. Nothing is 
 from __future__ import annotations
 
 import contextlib
+import math
 import multiprocessing
 import os
 import re
@@ -29,6 +31,7 @@ from typing import Any, NamedTuple
 import numpy as np
 import pandas as pd
 
+from r4.stats import p_value
 from sandbox import book, causality, costs, synth
 from sandbox.x1_declaration import (
     BASELINE_FLAT_ID,
@@ -88,6 +91,7 @@ __all__ = [
     "build_cell_case",
     "causal_cases",
     "causal_frame",
+    "map_prepared",
     "prepare",
     "prepare_panel",
     "score_all",
@@ -196,6 +200,8 @@ class CellResult:
     number of coins held, `share_beyond_50` the share of the gross from coins beyond rank 50 or unranked at the
     decision before the day, `long_gross` and `short_gross` the gross of the positive and the negative weights,
     `net_ex_funding_sum` the net sum without funding and `exits` the number of missing-bar exits on the series' days.
+    `sign_t` holds the statistics of the sign draws that gave `p_sign` (float64, NaN where a draw gave no figure). It is
+    kept for a delay-0 line with a figure only (None for a delay-1 line), for the family-wise view of the study module.
     """
 
     cell_id: str
@@ -231,6 +237,7 @@ class CellResult:
     short_gross: float | None = None
     net_ex_funding_sum: float | None = None
     exits: int | None = None
+    sign_t: np.ndarray | None = None
 
 
 @dataclass(frozen=True, eq=False)
@@ -351,7 +358,7 @@ def score_cell(
     (the latest first invested day of the cell and its twins). `score_all` gives a delay-1 line the start of the delay-0
     line of the same cell (study brief, point 8: the delay arm and the baseline use the same days).
 
-    Not built here: the monthly label permutation and the family-wise share of sign draws, which need every cell.
+    The result of a delay-0 line keeps its sign-draw statistics (`sign_t`) for the family-wise view of the study module.
     """
     if not isinstance(draws, int) or isinstance(draws, bool) or draws < 1:
         raise ValueError("draws must be a positive integer")
@@ -378,7 +385,23 @@ def score_cell(
     # CHOICE: a NaN statistic counts as at or above the observed one in `book.bootstrap_p`. The runner refuses
     # non-finite draws, so the NaN becomes the largest float, which `p_value` also counts as at or above.
     null_draws = np.where(np.isnan(null), np.finfo(np.float64).max, null).astype(np.float64)
-    p_sign = book.sign_flip_p(tested_gross, series.cost, tested_funding, sign_blocks[series.start :], sign_signs)[0]
+    # CHOICE: the sign draws are computed once, here, with the formula of `book.sign_flip_p` (which returns only its p
+    # and cannot be edited), and `p_sign` is read from them by the same rule (`p_value`, a NaN statistic counts as at or
+    # above the observed one). A test pins that `book.sign_flip_p` gives the same p.
+    blocks = sign_blocks[series.start :]
+    if sign_signs.ndim != 2:
+        raise ValueError("sign_signs must be 2-D")
+    if len(blocks) and (blocks.min() < 0 or blocks.max() >= sign_signs.shape[1]):
+        raise ValueError("a block index lies outside the signs matrix")
+    sign_observed = book.t_stat(tested_gross - series.cost - tested_funding)
+    sign_t = book.t_stat_rows(
+        sign_signs[:, blocks] * tested_gross[None, :] - series.cost[None, :] - tested_funding[None, :]
+    )
+    p_sign = (
+        math.nan
+        if np.isnan(sign_observed)
+        else p_value(float(sign_observed), np.where(np.isnan(sign_t), np.inf, sign_t))
+    )
 
     start = series.start
     days = prep.panel.days[start:]
@@ -433,6 +456,7 @@ def score_cell(
         short_gross=float(np.where(weights < 0.0, contribution, 0.0).sum()),
         net_ex_funding_sum=float(series.net_ex_funding.sum()),
         exits=exits,
+        sign_t=sign_t if cell.delay == 0 else None,
     )
 
 
@@ -709,6 +733,45 @@ def score_all(
         results[index] = result
     assert all(r is not None for r in results)
     return [r for r in results if r is not None]
+
+
+_MAP_WORKER: dict[str, Any] = {}
+
+
+def _init_map_worker(prep: Prepared) -> None:
+    _single_thread_environment()
+    _MAP_WORKER.update(prep=prep)
+
+
+def _map_task(call: tuple[Any, Any]) -> Any:
+    function, task = call
+    return function(_MAP_WORKER["prep"], task)
+
+
+def map_prepared(prep: Prepared, function: Any, tasks: Sequence[Any], workers: int) -> list[Any]:
+    """`[function(prep, task) for task in tasks]`, in the order of `tasks`, on `workers` processes.
+
+    `function` must be defined at the top level of a module (it is sent by name to a spawned worker). One worker runs in
+    this process. More workers run in a spawned pool that receives a copy of `prep` with an empty score cache once,
+    through the initializer, with the numeric libraries set to one thread, as `score_all` does. Consecutive tasks go to
+    one worker, so a run of tasks on one score reuses its cache. The result of a task must not depend on which process
+    runs it, so the list is the same for any number of workers.
+    """
+    if isinstance(workers, bool) or not isinstance(workers, int) or not 1 <= workers <= MAX_WORKERS:
+        raise ValueError(f"workers must be an integer from 1 to {MAX_WORKERS}")
+    if workers == 1 or len(tasks) <= 1:
+        return [function(prep, task) for task in tasks]
+    chunk = max(1, -(-len(tasks) // (workers * 4)))
+    with (
+        _threads_pinned(),
+        ProcessPoolExecutor(
+            max_workers=workers,
+            mp_context=multiprocessing.get_context("spawn"),
+            initializer=_init_map_worker,
+            initargs=(_worker_prep(prep),),
+        ) as pool,
+    ):
+        return list(pool.map(_map_task, [(function, task) for task in tasks], chunksize=chunk))
 
 
 # 6. The causal wrapper
