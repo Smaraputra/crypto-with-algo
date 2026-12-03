@@ -1,0 +1,829 @@
+// @vitest-environment node
+import { createHash } from 'node:crypto';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { deflateRawSync } from 'node:zlib';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+
+import {
+  DATASETS,
+  DEFAULT_CONCURRENCY,
+  DEFAULT_MIN_FREE_GB,
+  FETCH_TIMEOUT_MS,
+  HISTORY_END_MS,
+  LAST_DAY,
+  LAST_MONTH,
+  MAX_CONCURRENCY,
+  MAX_GAP_RANGES,
+  PROGRESS_EVERY_FILES,
+  assertPeriodAllowed,
+  isPullSymbol,
+  main,
+  symbolFlags,
+  type MainDeps,
+} from './sandbox-pull-binance';
+
+const HOUR_MS = 3_600_000;
+const DAY_MS = 86_400_000;
+const FIVE_MIN_MS = 300_000;
+
+function sha256(data: Buffer | string): string {
+  return createHash('sha256').update(data).digest('hex');
+}
+
+function buildZip(name: string, contents: string, opts: { method?: 0 | 8 } = {}): Buffer {
+  const method = opts.method ?? 8;
+  const raw = Buffer.from(contents, 'utf8');
+  const body = method === 8 ? deflateRawSync(raw) : raw;
+  const nameBuf = Buffer.from(name, 'utf8');
+  const crc = 0x12345678;
+
+  const local = Buffer.alloc(30);
+  local.writeUInt32LE(0x04034b50, 0);
+  local.writeUInt16LE(20, 4);
+  local.writeUInt16LE(0, 6);
+  local.writeUInt16LE(method, 8);
+  local.writeUInt32LE(crc, 14);
+  local.writeUInt32LE(body.length, 18);
+  local.writeUInt32LE(raw.length, 22);
+  local.writeUInt16LE(nameBuf.length, 26);
+  local.writeUInt16LE(0, 28);
+
+  const central = Buffer.alloc(46);
+  central.writeUInt32LE(0x02014b50, 0);
+  central.writeUInt16LE(20, 4);
+  central.writeUInt16LE(20, 6);
+  central.writeUInt16LE(0, 8);
+  central.writeUInt16LE(method, 10);
+  central.writeUInt32LE(crc, 16);
+  central.writeUInt32LE(body.length, 20);
+  central.writeUInt32LE(raw.length, 24);
+  central.writeUInt16LE(nameBuf.length, 28);
+  central.writeUInt32LE(0, 42);
+
+  const centralStart = local.length + nameBuf.length + body.length;
+  const centralSize = central.length + nameBuf.length;
+
+  const eocd = Buffer.alloc(22);
+  eocd.writeUInt32LE(0x06054b50, 0);
+  eocd.writeUInt16LE(1, 8);
+  eocd.writeUInt16LE(1, 10);
+  eocd.writeUInt32LE(centralSize, 12);
+  eocd.writeUInt32LE(centralStart, 16);
+
+  return Buffer.concat([local, nameBuf, body, central, nameBuf, eocd]);
+}
+
+function checksumText(zipKey: string, zipBuf: Buffer): string {
+  const fileName = zipKey.slice(zipKey.lastIndexOf('/') + 1);
+  return `${sha256(zipBuf)}  ${fileName}\n`;
+}
+
+function putZip(bucket: Map<string, Buffer>, key: string, csvName: string, csvText: string): Buffer {
+  const zip = buildZip(csvName, csvText);
+  bucket.set(key, zip);
+  bucket.set(`${key}.CHECKSUM`, Buffer.from(checksumText(key, zip), 'utf8'));
+  return zip;
+}
+
+function makeFakeDeps(
+  bucket: Map<string, Buffer>,
+  overrides: Partial<MainDeps> & {
+    fetchRequests?: string[];
+    waits?: number[];
+    logs?: string[];
+  } = {}
+): { deps: MainDeps; fetchRequests: string[]; waits: number[]; logs: string[] } {
+  const fetchRequests = overrides.fetchRequests ?? [];
+  const waits = overrides.waits ?? [];
+  const logs = overrides.logs ?? [];
+
+  const listPrefixes =
+    overrides.listPrefixes ??
+    (async (prefix: string) => {
+      const seen = new Set<string>();
+      for (const key of bucket.keys()) {
+        if (!key.startsWith(prefix)) continue;
+        const rest = key.slice(prefix.length);
+        const slash = rest.indexOf('/');
+        if (slash > 0) {
+          seen.add(`${prefix}${rest.slice(0, slash + 1)}`);
+        }
+      }
+      return [...seen].sort();
+    });
+
+  const listObjects =
+    overrides.listObjects ??
+    (async (prefix: string) => {
+      const out: { key: string; size: number }[] = [];
+      for (const [key, buf] of bucket.entries()) {
+        if (key.startsWith(prefix)) out.push({ key, size: buf.length });
+      }
+      return out.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+    });
+
+  const fetchFn =
+    overrides.fetchFn ??
+    ((async (input: string | URL) => {
+      const url = String(input);
+      fetchRequests.push(url);
+      const parsed = new URL(url);
+      const key = decodeURIComponent(parsed.pathname.replace(/^\/+/, ''));
+      const data = bucket.get(key);
+      if (!data) {
+        return new Response('Not Found', { status: 404 });
+      }
+      return new Response(new Uint8Array(data), { status: 200 });
+    }) as typeof fetch);
+
+  const deps: MainDeps = {
+    fetchFn,
+    listPrefixes,
+    listObjects,
+    freeBytes: overrides.freeBytes ?? (() => 500 * 1e9),
+    now: overrides.now ?? (() => Date.UTC(2026, 10, 1, 0, 0, 0)),
+    sleep:
+      overrides.sleep ??
+      (async (ms: number) => {
+        waits.push(ms);
+      }),
+    log:
+      overrides.log ??
+      ((msg: string) => {
+        logs.push(msg);
+      }),
+  };
+
+  return { deps, fetchRequests, waits, logs };
+}
+
+function klineRow(openTime: number, close = '100.5'): string {
+  return `${openTime},100,101,99,${close},10,${openTime + 3599_999},1005,5,5,502.5,0`;
+}
+
+let dir: string;
+const origEnv: Record<string, string | undefined> = {};
+
+beforeEach(() => {
+  dir = mkdtempSync(join(tmpdir(), 'sandbox-pull-'));
+  origEnv.PULL_REV = process.env.PULL_REV;
+  origEnv.BINANCE_ARCHIVE_URL = process.env.BINANCE_ARCHIVE_URL;
+  delete process.env.PULL_REV;
+  delete process.env.BINANCE_ARCHIVE_URL;
+});
+
+afterEach(() => {
+  rmSync(dir, { recursive: true, force: true });
+  if (origEnv.PULL_REV === undefined) delete process.env.PULL_REV;
+  else process.env.PULL_REV = origEnv.PULL_REV;
+  if (origEnv.BINANCE_ARCHIVE_URL === undefined) delete process.env.BINANCE_ARCHIVE_URL;
+  else process.env.BINANCE_ARCHIVE_URL = origEnv.BINANCE_ARCHIVE_URL;
+});
+
+describe('constants and datasets', () => {
+  it('exports the pinned constants and all 9 datasets', () => {
+    expect(HISTORY_END_MS).toBe(1_793_491_200_000);
+    expect(LAST_MONTH).toBe('2026-10');
+    expect(LAST_DAY).toBe('2026-10-31');
+    expect(DEFAULT_MIN_FREE_GB).toBe(60);
+    expect(DEFAULT_CONCURRENCY).toBe(8);
+    expect(MAX_CONCURRENCY).toBe(16);
+    expect(MAX_GAP_RANGES).toBe(50);
+    expect(Object.keys(DATASETS).sort()).toEqual([
+      'spot-1d',
+      'spot-1h',
+      'um-1d',
+      'um-1h',
+      'um-1m',
+      'um-5m',
+      'um-funding',
+      'um-metrics',
+      'um-premium-1h',
+    ]);
+  });
+});
+
+describe('1. isPullSymbol and symbolFlags', () => {
+  it('validates pull symbols, rejecting delivery contracts and path chars while allowing non-ASCII', () => {
+    expect(isPullSymbol('BTCUSDT')).toBe(true);
+    expect(isPullSymbol('币安USDT')).toBe(true);
+    expect(isPullSymbol('1000PEPEUSDT')).toBe(true);
+
+    expect(isPullSymbol('BTCUSDT_210625')).toBe(false);
+    expect(isPullSymbol('../BTCUSDT')).toBe(false);
+    expect(isPullSymbol('BTC/USDT')).toBe(false);
+    expect(isPullSymbol('BTC\\USDT')).toBe(false);
+    expect(isPullSymbol('BTC.USDT')).toBe(false);
+    expect(isPullSymbol('BTC USDT')).toBe(false);
+    expect(isPullSymbol('USDT')).toBe(false);
+  });
+
+  it('computes symbolFlags accurately for spot and always [] for um', () => {
+    const withBtcAndEth = new Set(['BTCUSDT', 'ETHUSDT', 'BTCUPUSDT', 'JUPUSDT', 'SYRUPUSDT', 'BULLUSDT', 'ETHBEARUSDT', 'FDUSDUSDT']);
+    expect(symbolFlags('BTCUPUSDT', 'spot', withBtcAndEth)).toEqual(['leveraged']);
+    expect(symbolFlags('BTCUPUSDT', 'spot', new Set(['BTCUPUSDT']))).toEqual([]);
+    expect(symbolFlags('JUPUSDT', 'spot', withBtcAndEth)).toEqual([]);
+    expect(symbolFlags('SYRUPUSDT', 'spot', withBtcAndEth)).toEqual([]);
+    expect(symbolFlags('BULLUSDT', 'spot', new Set(['BULLUSDT']))).toEqual(['leveraged']);
+    expect(symbolFlags('ETHBEARUSDT', 'spot', withBtcAndEth)).toEqual(['leveraged']);
+    expect(symbolFlags('ETHBEARUSDT', 'spot', new Set(['ETHBEARUSDT']))).toEqual([]);
+    expect(symbolFlags('FDUSDUSDT', 'spot', withBtcAndEth)).toEqual(['stableOrFiat']);
+    expect(symbolFlags('AEURUSDT', 'spot', new Set(['AEURUSDT']))).toEqual(['stableOrFiat']);
+    expect(symbolFlags('PAXGUSDT', 'spot', new Set(['PAXGUSDT']))).toEqual(['stableOrFiat']);
+
+    expect(symbolFlags('BTCUPUSDT', 'um', withBtcAndEth)).toEqual([]);
+    expect(symbolFlags('FDUSDUSDT', 'um', withBtcAndEth)).toEqual([]);
+  });
+});
+
+describe('2. assertPeriodAllowed and CLI validation', () => {
+  it('allows periods up to 2026-10 / 2026-10-31 and rejects later or malformed ones', () => {
+    expect(() => assertPeriodAllowed('2026-10')).not.toThrow();
+    expect(() => assertPeriodAllowed('2026-10-31')).not.toThrow();
+
+    expect(() => assertPeriodAllowed('2026-11')).toThrow();
+    expect(() => assertPeriodAllowed('2026-11-01')).toThrow();
+    expect(() => assertPeriodAllowed('2027-01')).toThrow();
+    expect(() => assertPeriodAllowed('2026-1')).toThrow();
+    expect(() => assertPeriodAllowed('2026-02-30')).toThrow();
+  });
+
+  it('returns exit 64 for --to-month 2026-11 and invalid CLI invocations', async () => {
+    const bucket = new Map<string, Buffer>();
+    const { deps } = makeFakeDeps(bucket);
+
+    expect(await main(['plan', '--dataset', 'spot-1h', '--dir', dir, '--to-month', '2026-11'], deps)).toBe(64);
+    expect(await main(['unknown', '--dir', dir], deps)).toBe(64);
+    expect(await main(['plan', '--dataset', 'spot-1h', '--dir', dir, '--dir', dir], deps)).toBe(64);
+    expect(await main(['plan', '--dataset', 'spot-1h', '--dir'], deps)).toBe(64);
+    expect(await main(['fetch', '--dir', dir, '--concurrency', '17'], deps)).toBe(64);
+    expect(await main(['fetch', '--dir', dir, '--min-free-gb', '-1'], deps)).toBe(64);
+    expect(await main(['verify', '--dir', dir, '--bogus', '1'], deps)).toBe(64);
+  });
+});
+
+describe('3. plan for spot-1h', () => {
+  it('plans interior daily holes, trailing daily month, ignores Nov & delivery, records flags/totals, and refuses second plan', async () => {
+    process.env.PULL_REV = '  abc123  ';
+    const bucket = new Map<string, Buffer>();
+
+    // BTCUSDT: monthly 2026-07, 2026-09, and 2026-11 (ignored); daily fills 2026-08 hole & 2026-10 trailing
+    const m07 = 'data/spot/monthly/klines/BTCUSDT/1h/BTCUSDT-1h-2026-07.zip';
+    const m09 = 'data/spot/monthly/klines/BTCUSDT/1h/BTCUSDT-1h-2026-09.zip';
+    const m11 = 'data/spot/monthly/klines/BTCUSDT/1h/BTCUSDT-1h-2026-11.zip';
+    const d08 = 'data/spot/daily/klines/BTCUSDT/1h/BTCUSDT-1h-2026-08-01.zip';
+    const d10 = 'data/spot/daily/klines/BTCUSDT/1h/BTCUSDT-1h-2026-10-01.zip';
+
+    putZip(bucket, m07, 'BTCUSDT-1h-2026-07.csv', klineRow(Date.UTC(2026, 6, 1)));
+    putZip(bucket, m09, 'BTCUSDT-1h-2026-09.csv', klineRow(Date.UTC(2026, 8, 1)));
+    putZip(bucket, m11, 'BTCUSDT-1h-2026-11.csv', klineRow(Date.UTC(2026, 10, 1)));
+    putZip(bucket, d08, 'BTCUSDT-1h-2026-08-01.csv', klineRow(Date.UTC(2026, 7, 1)));
+    putZip(bucket, d10, 'BTCUSDT-1h-2026-10-01.csv', klineRow(Date.UTC(2026, 9, 1)));
+
+    // BTCUPUSDT: flagged leveraged (BTCUSDT is listed)
+    const up09 = 'data/spot/monthly/klines/BTCUPUSDT/1h/BTCUPUSDT-1h-2026-09.zip';
+    putZip(bucket, up09, 'BTCUPUSDT-1h-2026-09.csv', klineRow(Date.UTC(2026, 8, 1)));
+
+    // Delivery symbol ignored
+    const deliv = 'data/spot/monthly/klines/BTCUSDT_210625/1h/BTCUSDT_210625-1h-2026-09.zip';
+    putZip(bucket, deliv, 'BTCUSDT_210625-1h-2026-09.csv', klineRow(Date.UTC(2026, 8, 1)));
+
+    const { deps, logs } = makeFakeDeps(bucket);
+    const code = await main(['plan', '--dataset', 'spot-1h', '--dir', dir], deps);
+    expect(code).toBe(0);
+
+    const planPath = join(dir, 'plan.json');
+    expect(existsSync(planPath)).toBe(true);
+    const rawPlan = readFileSync(planPath, 'utf8');
+    expect(rawPlan.endsWith('\n')).toBe(true);
+    const plan = JSON.parse(rawPlan);
+
+    expect(plan.schema).toBe(1);
+    expect(plan.dataset).toBe('spot-1h');
+    expect(plan.fromMonth).toBeNull();
+    expect(plan.toMonth).toBe('2026-10');
+    expect(plan.historyEnd).toBe('2026-11-01T00:00:00Z');
+    expect(plan.createdAt).toBe('2026-11-01T00:00:00.000Z');
+    expect(plan.rev).toBe('abc123');
+
+    expect(plan.symbols).toEqual([
+      { symbol: 'BTCUPUSDT', flags: ['leveraged'], files: 1 },
+      { symbol: 'BTCUSDT', flags: [], files: 4 },
+    ]);
+
+    const expectedKeys = [d08, d10, m07, m09, up09].sort();
+    expect(plan.files.map((f: { key: string }) => f.key)).toEqual(expectedKeys);
+    const totalBytes = expectedKeys.reduce((acc, k) => acc + bucket.get(k)!.length, 0);
+    expect(plan.totals).toEqual({ symbols: 2, files: 5, bytes: totalBytes });
+    expect(logs.some((l) => l.startsWith('plan spot-1h: 2 symbols, 5 files,'))).toBe(true);
+
+    // Refuses a second plan
+    expect(await main(['plan', '--dataset', 'spot-1h', '--dir', dir], deps)).toBe(64);
+  });
+
+  it('exits 2 and writes no plan when a zip has no checksum sibling', async () => {
+    const bucket = new Map<string, Buffer>();
+    const m09 = 'data/spot/monthly/klines/BTCUSDT/1h/BTCUSDT-1h-2026-09.zip';
+    bucket.set(m09, buildZip('BTCUSDT-1h-2026-09.csv', klineRow(Date.UTC(2026, 8, 1))));
+
+    const { deps, logs } = makeFakeDeps(bucket);
+    const code = await main(['plan', '--dataset', 'spot-1h', '--dir', dir], deps);
+    expect(code).toBe(2);
+    expect(existsSync(join(dir, 'plan.json'))).toBe(false);
+    expect(logs.some((l) => l.includes('CHECKSUM'))).toBe(true);
+  });
+});
+
+describe('4. plan for um-metrics and um-funding', () => {
+  it('plans um-metrics (daily only) leaving out November days', async () => {
+    const bucket = new Map<string, Buffer>();
+    const d1 = 'data/futures/um/daily/metrics/ETHUSDT/ETHUSDT-metrics-2026-10-30.zip';
+    const d2 = 'data/futures/um/daily/metrics/ETHUSDT/ETHUSDT-metrics-2026-10-31.zip';
+    const dNov = 'data/futures/um/daily/metrics/ETHUSDT/ETHUSDT-metrics-2026-11-01.zip';
+    putZip(bucket, d1, 'ETHUSDT-metrics-2026-10-30.csv', '2026-10-30 00:00:00,ETHUSDT,1,1,1,1,1,1');
+    putZip(bucket, d2, 'ETHUSDT-metrics-2026-10-31.csv', '2026-10-31 00:00:00,ETHUSDT,1,1,1,1,1,1');
+    putZip(bucket, dNov, 'ETHUSDT-metrics-2026-11-01.csv', '2026-11-01 00:00:00,ETHUSDT,1,1,1,1,1,1');
+
+    const { deps } = makeFakeDeps(bucket);
+    const code = await main(['plan', '--dataset', 'um-metrics', '--dir', dir], deps);
+    expect(code).toBe(0);
+    const plan = JSON.parse(readFileSync(join(dir, 'plan.json'), 'utf8'));
+    expect(plan.files.map((f: { key: string }) => f.key)).toEqual([d1, d2]);
+    expect(plan.symbols).toEqual([{ symbol: 'ETHUSDT', flags: [], files: 2 }]);
+  });
+
+  it('plans um-funding (monthly only)', async () => {
+    const bucket = new Map<string, Buffer>();
+    const f1 = 'data/futures/um/monthly/fundingRate/BTCUSDT/BTCUSDT-fundingRate-2026-10.zip';
+    const fNov = 'data/futures/um/monthly/fundingRate/BTCUSDT/BTCUSDT-fundingRate-2026-11.zip';
+    putZip(bucket, f1, 'BTCUSDT-fundingRate-2026-10.csv', `${Date.UTC(2026, 9, 1)},8,0.0001`);
+    putZip(bucket, fNov, 'BTCUSDT-fundingRate-2026-11.csv', `${Date.UTC(2026, 10, 1)},8,0.0001`);
+
+    const { deps } = makeFakeDeps(bucket);
+    const code = await main(['plan', '--dataset', 'um-funding', '--dir', dir], deps);
+    expect(code).toBe(0);
+    const plan = JSON.parse(readFileSync(join(dir, 'plan.json'), 'utf8'));
+    expect(plan.files.map((f: { key: string }) => f.key)).toEqual([f1]);
+  });
+});
+
+describe('5. fetch with daily repair, conflicts, reports, SHA256SUMS, and resume', () => {
+  it('downloads planned files, repairs only deficient days that exist, keeps monthly on conflict, and skips on rerun', async () => {
+    const bucket = new Map<string, Buffer>();
+    const mKey = 'data/futures/um/monthly/klines/BTCUSDT/1h/BTCUSDT-1h-2026-09.zip';
+
+    // Build 2026-09 (30 days):
+    // - Day 15 (idx 14): completely missing in monthly; daily exists
+    // - Day 16 (idx 15): missing hours 10 and 11 in monthly; daily exists with conflicting hour 0
+    // - Day 17 (idx 16): missing hour 5 in monthly; NO daily file exists (stays a gap)
+    const header = 'open_time,open,high,low,close,volume,close_time,quote_volume,count,taker_buy_volume,taker_buy_quote_volume,ignore';
+    const monthlyLines = [header];
+    const baseMs = Date.UTC(2026, 8, 1);
+    for (let d = 0; d < 30; d++) {
+      if (d === 14) continue;
+      for (let h = 0; h < 24; h++) {
+        if (d === 15 && (h === 10 || h === 11)) continue;
+        if (d === 16 && h === 5) continue;
+        monthlyLines.push(klineRow(baseMs + d * DAY_MS + h * HOUR_MS, '100.5'));
+      }
+    }
+    const monthlyZip = putZip(bucket, mKey, 'BTCUSDT-1h-2026-09.csv', monthlyLines.join('\n') + '\n');
+
+    // Full daily files for days 1..30 EXCEPT day 17 (idx 16), to verify only deficient days 15 & 16 are downloaded
+    const d14Key = 'data/futures/um/daily/klines/BTCUSDT/1h/BTCUSDT-1h-2026-09-14.zip';
+    const d15Key = 'data/futures/um/daily/klines/BTCUSDT/1h/BTCUSDT-1h-2026-09-15.zip';
+    const d16Key = 'data/futures/um/daily/klines/BTCUSDT/1h/BTCUSDT-1h-2026-09-16.zip';
+
+    const buildDayCsv = (dayIdx: number, conflictHour0: boolean): string => {
+      const lines = [header];
+      for (let h = 0; h < 24; h++) {
+        const close = conflictHour0 && h === 0 ? '999.9' : '100.5';
+        lines.push(klineRow(baseMs + dayIdx * DAY_MS + h * HOUR_MS, close));
+      }
+      return lines.join('\n') + '\n';
+    };
+
+    putZip(bucket, d14Key, 'BTCUSDT-1h-2026-09-14.csv', buildDayCsv(13, false));
+    const d15Zip = putZip(bucket, d15Key, 'BTCUSDT-1h-2026-09-15.csv', buildDayCsv(14, false));
+    const d16Zip = putZip(bucket, d16Key, 'BTCUSDT-1h-2026-09-16.csv', buildDayCsv(15, true));
+
+    const { deps, fetchRequests, logs } = makeFakeDeps(bucket);
+    expect(await main(['plan', '--dataset', 'um-1h', '--dir', dir], deps)).toBe(0);
+    expect(await main(['fetch', '--dir', dir, '--concurrency', '2'], deps)).toBe(0);
+
+    // Byte-for-byte storage
+    expect(readFileSync(join(dir, 'zips', mKey)).equals(monthlyZip)).toBe(true);
+    expect(readFileSync(join(dir, 'zips', d15Key)).equals(d15Zip)).toBe(true);
+    expect(readFileSync(join(dir, 'zips', d16Key)).equals(d16Zip)).toBe(true);
+    expect(existsSync(join(dir, 'zips', d14Key))).toBe(false);
+
+    // Only monthly + deficient days 15 & 16 downloaded
+    const downloadedZips = fetchRequests.filter((u) => u.endsWith('.zip')).map((u) => new URL(u).pathname.slice(1));
+    expect(downloadedZips.sort()).toEqual([d15Key, d16Key, mKey].sort());
+
+    // Exact manifest.jsonl
+    const manifestLines = readFileSync(join(dir, 'manifest.jsonl'), 'utf8')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l));
+    expect(manifestLines.map((e) => e.key)).toEqual([d15Key, d16Key, mKey].sort());
+    const mEntry = manifestLines.find((e) => e.key === mKey);
+    expect(mEntry).toEqual({
+      key: mKey,
+      symbol: 'BTCUSDT',
+      period: '2026-09',
+      bytes: monthlyZip.length,
+      sha256: sha256(monthlyZip),
+      rows: 29 * 24 - 3,
+      badRows: 0,
+      firstTime: baseMs,
+      lastTime: baseMs + 29 * DAY_MS + 23 * HOUR_MS,
+      rowsAfterEnd: 0,
+    });
+
+    // Exact gaps.json
+    const gaps = JSON.parse(readFileSync(join(dir, 'gaps.json'), 'utf8'));
+    const missingTs = baseMs + 16 * DAY_MS + 5 * HOUR_MS;
+    expect(gaps).toEqual({
+      dataset: 'um-1h',
+      symbols: [
+        {
+          symbol: 'BTCUSDT',
+          rows: 30 * 24 - 1,
+          firstTime: baseMs,
+          lastTime: baseMs + 29 * DAY_MS + 23 * HOUR_MS,
+          missingSteps: 1,
+          gapRanges: [[missingTs, missingTs]],
+          dailyFiles: ['2026-09-15', '2026-09-16'],
+          conflicts: 1,
+        },
+      ],
+    });
+
+    expect(existsSync(join(dir, 'SHA256SUMS'))).toBe(true);
+    expect(logs.some((l) => l.includes('fetched um-1h: 1 symbols, 3 files, 719 rows,'))).toBe(true);
+
+    // Second fetch makes no download request for files already good
+    fetchRequests.length = 0;
+    expect(await main(['fetch', '--dir', dir], deps)).toBe(0);
+    expect(fetchRequests).toEqual([]);
+  });
+});
+
+describe('6. checksum failures and HTTP retry behavior', () => {
+  it('exits 2, keeps no zip and writes no SHA256SUMS when checksum never matches', async () => {
+    const bucket = new Map<string, Buffer>();
+    const mKey = 'data/futures/um/monthly/fundingRate/BTCUSDT/BTCUSDT-fundingRate-2026-10.zip';
+    putZip(bucket, mKey, 'BTCUSDT-fundingRate-2026-10.csv', `${Date.UTC(2026, 9, 1)},8,0.0001\n`);
+    bucket.set(`${mKey}.CHECKSUM`, Buffer.from(`${'0'.repeat(64)}  BTCUSDT-fundingRate-2026-10.zip\n`));
+
+    const { deps, fetchRequests } = makeFakeDeps(bucket);
+    expect(await main(['plan', '--dataset', 'um-funding', '--dir', dir], deps)).toBe(0);
+    expect(await main(['fetch', '--dir', dir], deps)).toBe(2);
+
+    // Two full attempts (2 checksums + 2 zips = 4 requests)
+    expect(fetchRequests.filter((u) => u.endsWith('.zip'))).toHaveLength(2);
+    expect(existsSync(join(dir, 'zips', mKey))).toBe(false);
+    expect(existsSync(join(dir, 'zips', `${mKey}.CHECKSUM`))).toBe(false);
+    expect(existsSync(join(dir, 'SHA256SUMS'))).toBe(false);
+  });
+
+  it('recovers on second full attempt when checksum mismatches once, retries 503 with wait, and never retries 403', async () => {
+    const bucket = new Map<string, Buffer>();
+    const kGood = 'data/futures/um/monthly/fundingRate/BTCUSDT/BTCUSDT-fundingRate-2026-10.zip';
+    const kRetry = 'data/futures/um/monthly/fundingRate/ETHUSDT/ETHUSDT-fundingRate-2026-10.zip';
+    const k403 = 'data/futures/um/monthly/fundingRate/SOLUSDT/SOLUSDT-fundingRate-2026-10.zip';
+
+    const zipGood = putZip(bucket, kGood, 'BTCUSDT-fundingRate-2026-10.csv', `${Date.UTC(2026, 9, 1)},8,0.0001\n`);
+    putZip(bucket, kRetry, 'ETHUSDT-fundingRate-2026-10.csv', `${Date.UTC(2026, 9, 1)},8,0.0001\n`);
+    putZip(bucket, k403, 'SOLUSDT-fundingRate-2026-10.csv', `${Date.UTC(2026, 9, 1)},8,0.0001\n`);
+
+    // Part A: checksum mismatch on first attempt then good on second attempt (for kGood alone)
+    {
+      const { deps: planDeps } = makeFakeDeps(bucket);
+      const subDir = join(dir, 'retry-checksum');
+      const symsFile = join(dir, 'syms-good.json');
+      writeFileSync(symsFile, JSON.stringify(['BTCUSDT']));
+      expect(await main(['plan', '--dataset', 'um-funding', '--dir', subDir, '--symbols', symsFile], planDeps)).toBe(0);
+
+      let goodZipCalls = 0;
+      const { deps: fetchDeps } = makeFakeDeps(bucket, {
+        fetchFn: (async (input: string | URL) => {
+          const key = decodeURIComponent(new URL(String(input)).pathname.replace(/^\/+/, ''));
+          if (key === kGood) {
+            goodZipCalls++;
+            if (goodZipCalls === 1) return new Response(new Uint8Array(Buffer.from('corrupt-bytes')), { status: 200 });
+          }
+          return new Response(new Uint8Array(bucket.get(key)!), { status: 200 });
+        }) as typeof fetch,
+      });
+
+      expect(await main(['fetch', '--dir', subDir], fetchDeps)).toBe(0);
+      expect(goodZipCalls).toBe(2);
+      expect(readFileSync(join(subDir, 'zips', kGood)).equals(zipGood)).toBe(true);
+    }
+
+    // Part B: 503 then 200 retries with recorded wait, 403 is not retried
+    {
+      const { deps: planDeps } = makeFakeDeps(bucket);
+      const subDir = join(dir, 'retry-http');
+      const symsFile = join(dir, 'syms-http.json');
+      writeFileSync(symsFile, JSON.stringify(['ETHUSDT', 'SOLUSDT']));
+      expect(await main(['plan', '--dataset', 'um-funding', '--dir', subDir, '--symbols', symsFile], planDeps)).toBe(0);
+
+      let eth503Count = 0;
+      let sol403Calls = 0;
+      const waits: number[] = [];
+      const { deps: fetchDeps } = makeFakeDeps(bucket, {
+        waits,
+        fetchFn: (async (input: string | URL) => {
+          const key = decodeURIComponent(new URL(String(input)).pathname.replace(/^\/+/, ''));
+          if (key === `${kRetry}.CHECKSUM`) {
+            eth503Count++;
+            if (eth503Count === 1) return new Response('busy', { status: 503 });
+          }
+          if (key === `${k403}.CHECKSUM`) {
+            sol403Calls++;
+            return new Response('forbidden', { status: 403 });
+          }
+          return new Response(new Uint8Array(bucket.get(key)!), { status: 200 });
+        }) as typeof fetch,
+      });
+
+      expect(await main(['fetch', '--dir', subDir, '--concurrency', '1'], fetchDeps)).toBe(2);
+      expect(waits).toEqual([1000]);
+      expect(sol403Calls).toBe(1);
+      expect(existsSync(join(subDir, 'zips', kRetry))).toBe(true);
+      expect(existsSync(join(subDir, 'SHA256SUMS'))).toBe(false);
+    }
+  });
+});
+
+describe('7. disk guard', () => {
+  it('exits 2 with no request when freeBytes - remaining < minFreeGb * 1e9', async () => {
+    const bucket = new Map<string, Buffer>();
+    const k = 'data/futures/um/monthly/fundingRate/BTCUSDT/BTCUSDT-fundingRate-2026-10.zip';
+    const zip = putZip(bucket, k, 'BTCUSDT-fundingRate-2026-10.csv', `${Date.UTC(2026, 9, 1)},8,0.0001\n`);
+
+    const { deps, fetchRequests, logs } = makeFakeDeps(bucket, {
+      freeBytes: () => 60 * 1e9 + zip.length - 1,
+    });
+    expect(await main(['plan', '--dataset', 'um-funding', '--dir', dir], deps)).toBe(0);
+    expect(await main(['fetch', '--dir', dir, '--min-free-gb', '60'], deps)).toBe(2);
+    expect(fetchRequests).toEqual([]);
+    expect(logs.some((l) => l.includes(String(zip.length)))).toBe(true);
+  });
+});
+
+describe('8. fetch refuses hand-edited November key', () => {
+  it('exits 64 with no request when plan.json contains a 2026-11 key', async () => {
+    const bucket = new Map<string, Buffer>();
+    const k = 'data/futures/um/monthly/fundingRate/BTCUSDT/BTCUSDT-fundingRate-2026-10.zip';
+    putZip(bucket, k, 'BTCUSDT-fundingRate-2026-10.csv', `${Date.UTC(2026, 9, 1)},8,0.0001\n`);
+
+    const { deps, fetchRequests } = makeFakeDeps(bucket);
+    expect(await main(['plan', '--dataset', 'um-funding', '--dir', dir], deps)).toBe(0);
+
+    const planPath = join(dir, 'plan.json');
+    const plan = JSON.parse(readFileSync(planPath, 'utf8'));
+    plan.files[0].key = 'data/futures/um/monthly/fundingRate/BTCUSDT/BTCUSDT-fundingRate-2026-11.zip';
+    writeFileSync(planPath, JSON.stringify(plan, null, 2) + '\n');
+
+    expect(await main(['fetch', '--dir', dir], deps)).toBe(64);
+    expect(fetchRequests).toEqual([]);
+  });
+});
+
+describe('9. verify', () => {
+  it('passes offline and catches zip byte mutation, zip deletion, unlisted file, and tampered manifest with rehashed SHA256SUMS', async () => {
+    const bucket = new Map<string, Buffer>();
+    const k = 'data/futures/um/monthly/fundingRate/BTCUSDT/BTCUSDT-fundingRate-2026-10.zip';
+    putZip(bucket, k, 'BTCUSDT-fundingRate-2026-10.csv', `${Date.UTC(2026, 9, 1)},8,0.0001\n`);
+
+    const { deps } = makeFakeDeps(bucket);
+    expect(await main(['plan', '--dataset', 'um-funding', '--dir', dir], deps)).toBe(0);
+    expect(await main(['fetch', '--dir', dir], deps)).toBe(0);
+
+    const offlineLogs: string[] = [];
+    const offlineDeps: MainDeps = {
+      ...deps,
+      fetchFn: (() => {
+        throw new Error('fetchFn must not be called during verify');
+      }) as typeof fetch,
+      log: (m) => offlineLogs.push(m),
+    };
+    expect(await main(['verify', '--dir', dir], offlineDeps)).toBe(0);
+    expect(offlineLogs).toEqual(['verified: identical']);
+
+    // Save original SHA256SUMS, zip, manifest
+    const sumsPath = join(dir, 'SHA256SUMS');
+    const origSums = readFileSync(sumsPath);
+    const zipPath = join(dir, 'zips', k);
+    const origZip = readFileSync(zipPath);
+    const manifestPath = join(dir, 'manifest.jsonl');
+    const origManifest = readFileSync(manifestPath);
+
+    // 1. Mutate a zip byte
+    const mutatedZip = Buffer.from(origZip);
+    mutatedZip[mutatedZip.length - 1] ^= 0xff;
+    writeFileSync(zipPath, mutatedZip);
+    expect(await main(['verify', '--dir', dir], offlineDeps)).toBe(1);
+    writeFileSync(zipPath, origZip);
+
+    // 2. Delete a zip
+    rmSync(zipPath);
+    expect(await main(['verify', '--dir', dir], offlineDeps)).toBe(1);
+    writeFileSync(zipPath, origZip);
+
+    // 3. Add an unlisted file
+    const extraPath = join(dir, 'extra.txt');
+    writeFileSync(extraPath, 'unlisted');
+    expect(await main(['verify', '--dir', dir], offlineDeps)).toBe(1);
+    rmSync(extraPath);
+
+    // 4. Edit manifest.jsonl and re-hash SHA256SUMS
+    const tampered = origManifest.toString('utf8').replace('"rows":1', '"rows":99');
+    writeFileSync(manifestPath, tampered);
+    const newSums = origSums
+      .toString('utf8')
+      .replace(`${sha256(origManifest)}  manifest.jsonl`, `${sha256(tampered)}  manifest.jsonl`);
+    writeFileSync(sumsPath, newSums);
+    expect(await main(['verify', '--dir', dir], offlineDeps)).toBe(1);
+  });
+});
+
+describe('10. funding and metrics gap rules and HISTORY_END_MS boundary', () => {
+  it('handles funding 5ms drift, 8h->4h interval change, and HISTORY_END_MS boundary', async () => {
+    const bucket = new Map<string, Buffer>();
+    const k = 'data/futures/um/monthly/fundingRate/BTCUSDT/BTCUSDT-fundingRate-2026-10.zip';
+    const t0 = Date.UTC(2026, 9, 30, 0, 0, 0);
+    // t0 (8h) -> t0+8h+5ms (8h, no gap) -> t0+12h (4h, no gap) -> t0+20h (4h, missing 1 step at t0+16h) -> HISTORY_END_MS (ignored in gaps, counted in rowsAfterEnd)
+    const csv = [
+      'calc_time,funding_interval_hours,last_funding_rate',
+      `${t0},,0.0001`,
+      `${t0 + 8 * HOUR_MS + 5},8,0.0001`,
+      `${t0 + 12 * HOUR_MS},4,0.0002`,
+      `${t0 + 20 * HOUR_MS},4,0.0003`,
+      `${HISTORY_END_MS},8,0.0004`,
+    ].join('\n');
+    putZip(bucket, k, 'BTCUSDT-fundingRate-2026-10.csv', csv);
+
+    const { deps } = makeFakeDeps(bucket);
+    expect(await main(['plan', '--dataset', 'um-funding', '--dir', dir], deps)).toBe(0);
+    expect(await main(['fetch', '--dir', dir], deps)).toBe(0);
+
+    const manifest = JSON.parse(readFileSync(join(dir, 'manifest.jsonl'), 'utf8').trim());
+    expect(manifest.rows).toBe(5);
+    expect(manifest.rowsAfterEnd).toBe(1);
+    expect(manifest.lastTime).toBe(HISTORY_END_MS);
+
+    const gaps = JSON.parse(readFileSync(join(dir, 'gaps.json'), 'utf8'));
+    expect(gaps.symbols).toEqual([
+      {
+        symbol: 'BTCUSDT',
+        rows: 4,
+        firstTime: t0,
+        lastTime: t0 + 20 * HOUR_MS,
+        missingSteps: 1,
+        gapRanges: [[t0 + 16 * HOUR_MS, t0 + 16 * HOUR_MS]],
+        dailyFiles: [],
+        conflicts: 0,
+      },
+    ]);
+  });
+
+  it('handles metrics 5m grid rounding and HISTORY_END_MS boundary', async () => {
+    const bucket = new Map<string, Buffer>();
+    const k = 'data/futures/um/daily/metrics/ETHUSDT/ETHUSDT-metrics-2026-10-31.zip';
+    const t0 = Date.UTC(2026, 9, 31, 23, 40, 0);
+    const csv = [
+      'create_time,symbol,sum_open_interest,sum_open_interest_value,count_toptrader_long_short_ratio,sum_toptrader_long_short_ratio,count_long_short_ratio,sum_taker_long_short_vol_ratio',
+      '2026-10-31 23:40:00,ETHUSDT,1,1,1,1,1,1',
+      // skip 23:45 and 23:50 (2 missing steps)
+      `${t0 + 3 * FIVE_MIN_MS},ETHUSDT,1,1,1,1,1,1`,
+      '2026-11-01 00:00:00,ETHUSDT,1,1,1,1,1,1',
+    ].join('\n');
+    putZip(bucket, k, 'ETHUSDT-metrics-2026-10-31.csv', csv);
+
+    const { deps } = makeFakeDeps(bucket);
+    expect(await main(['plan', '--dataset', 'um-metrics', '--dir', dir], deps)).toBe(0);
+    expect(await main(['fetch', '--dir', dir], deps)).toBe(0);
+
+    const manifest = JSON.parse(readFileSync(join(dir, 'manifest.jsonl'), 'utf8').trim());
+    expect(manifest.rows).toBe(3);
+    expect(manifest.rowsAfterEnd).toBe(1);
+    expect(manifest.lastTime).toBe(HISTORY_END_MS);
+
+    const gaps = JSON.parse(readFileSync(join(dir, 'gaps.json'), 'utf8'));
+    expect(gaps.symbols).toEqual([
+      {
+        symbol: 'ETHUSDT',
+        rows: 2,
+        firstTime: t0,
+        lastTime: t0 + 3 * FIVE_MIN_MS,
+        missingSteps: 2,
+        gapRanges: [[t0 + FIVE_MIN_MS, t0 + 2 * FIVE_MIN_MS]],
+        dailyFiles: [],
+        conflicts: 0,
+      },
+    ]);
+  });
+});
+
+describe('long pulls', () => {
+  it('gives every request a timeout signal and logs progress every 500 planned files', async () => {
+    const bucket = new Map<string, Buffer>();
+    for (let i = 0; i < PROGRESS_EVERY_FILES; i++) {
+      const symbol = `S${String(i).padStart(3, '0')}USDT`;
+      const key = `data/futures/um/monthly/fundingRate/${symbol}/${symbol}-fundingRate-2026-10.zip`;
+      putZip(bucket, key, `${symbol}-fundingRate-2026-10.csv`, `${Date.UTC(2026, 9, 1)},8,0.0001\n`);
+    }
+    const inner = makeFakeDeps(bucket);
+    const signals: unknown[] = [];
+    const deps: MainDeps = {
+      ...inner.deps,
+      fetchFn: ((input: string | URL, init?: RequestInit) => {
+        signals.push(init?.signal);
+        return inner.deps.fetchFn!(input, init);
+      }) as typeof fetch,
+    };
+
+    expect(await main(['plan', '--dataset', 'um-funding', '--dir', dir], deps)).toBe(0);
+    expect(await main(['fetch', '--dir', dir, '--concurrency', '16'], deps)).toBe(0);
+
+    expect(signals).toHaveLength(PROGRESS_EVERY_FILES * 2);
+    expect(signals.every((s) => s instanceof AbortSignal)).toBe(true);
+    expect(inner.logs.filter((l) => l.startsWith('progress:'))).toEqual([
+      'progress: 500 of 500 planned files, 0 failed',
+    ]);
+    expect(FETCH_TIMEOUT_MS).toBe(120_000);
+  }, 60_000); // a thousand small files on disk
+});
+
+describe('extra edge cases: 429 waits, path safety, --symbols, badRows, non-ASCII URL encoding', () => {
+  it('retries 429 with 1, 2, 4, 8s waits before failing', async () => {
+    const bucket = new Map<string, Buffer>();
+    const k = 'data/futures/um/monthly/fundingRate/BTCUSDT/BTCUSDT-fundingRate-2026-10.zip';
+    putZip(bucket, k, 'BTCUSDT-fundingRate-2026-10.csv', `${Date.UTC(2026, 9, 1)},8,0.0001\n`);
+
+    const waits: number[] = [];
+    const { deps: planDeps } = makeFakeDeps(bucket);
+    expect(await main(['plan', '--dataset', 'um-funding', '--dir', dir], planDeps)).toBe(0);
+
+    const { deps: fetchDeps } = makeFakeDeps(bucket, {
+      waits,
+      fetchFn: (async () => new Response('rate limited', { status: 429 })) as typeof fetch,
+    });
+    expect(await main(['fetch', '--dir', dir], fetchDeps)).toBe(2);
+    expect(waits).toEqual([1000, 2000, 4000, 8000]);
+  });
+
+  it('rejects .. and absolute paths in SHA256SUMS without reading them', async () => {
+    const bucket = new Map<string, Buffer>();
+    const k = 'data/futures/um/monthly/fundingRate/BTCUSDT/BTCUSDT-fundingRate-2026-10.zip';
+    putZip(bucket, k, 'BTCUSDT-fundingRate-2026-10.csv', `${Date.UTC(2026, 9, 1)},8,0.0001\n`);
+    const { deps } = makeFakeDeps(bucket);
+    expect(await main(['plan', '--dataset', 'um-funding', '--dir', dir], deps)).toBe(0);
+    expect(await main(['fetch', '--dir', dir], deps)).toBe(0);
+
+    const sumsPath = join(dir, 'SHA256SUMS');
+    const orig = readFileSync(sumsPath, 'utf8');
+    writeFileSync(sumsPath, `${orig}${'a'.repeat(64)}  ../outside.txt\n${'b'.repeat(64)}  /etc/passwd\n`);
+    const logs: string[] = [];
+    expect(await main(['verify', '--dir', dir], { ...deps, log: (m) => logs.push(m) })).toBe(1);
+    expect(logs.some((l) => l.includes('../outside.txt'))).toBe(true);
+    expect(logs.some((l) => l.includes('/etc/passwd'))).toBe(true);
+  });
+
+  it('validates --symbols and encodes non-ASCII keys in URLs', async () => {
+    const bucket = new Map<string, Buffer>();
+    const nonAsciiKey = 'data/spot/monthly/klines/币安USDT/1d/币安USDT-1d-2026-10.zip';
+    putZip(
+      bucket,
+      nonAsciiKey,
+      '币安USDT-1d-2026-10.csv',
+      `open_time,open,high,low,close,volume,close_time,quote_volume,count,taker_buy_volume,taker_buy_quote_volume,ignore\nbad_ts,1,2,3,4,5,6,7,8,9,10,0\n${Date.UTC(2026, 9, 1)},1,2,3,4,5,6,7,8,9,10,0\n`
+    );
+
+    const badSyms = join(dir, 'bad-syms.json');
+    writeFileSync(badSyms, JSON.stringify(['BTCUSDT_210625']));
+    const { deps: d1 } = makeFakeDeps(bucket);
+    expect(await main(['plan', '--dataset', 'spot-1d', '--dir', join(dir, 'p1'), '--symbols', badSyms], d1)).toBe(64);
+
+    const unlistedSyms = join(dir, 'unlisted-syms.json');
+    writeFileSync(unlistedSyms, JSON.stringify(['DOGEUSDT']));
+    expect(await main(['plan', '--dataset', 'spot-1d', '--dir', join(dir, 'p2'), '--symbols', unlistedSyms], d1)).toBe(64);
+
+    const goodDir = join(dir, 'good');
+    const { deps: d2, fetchRequests } = makeFakeDeps(bucket);
+    expect(await main(['plan', '--dataset', 'spot-1d', '--dir', goodDir], d2)).toBe(0);
+    expect(await main(['fetch', '--dir', goodDir], d2)).toBe(0);
+    expect(fetchRequests.some((u) => u.includes(encodeURIComponent('币安USDT')))).toBe(true);
+
+    const manifest = JSON.parse(readFileSync(join(goodDir, 'manifest.jsonl'), 'utf8').trim());
+    expect(manifest.badRows).toBe(1);
+    expect(manifest.rows).toBe(1);
+  });
+});

@@ -111,14 +111,14 @@ async function fetchPage(url: string, retryBaseMs: number): Promise<string> {
     : new Error(`Archive listing failed after ${MAX_ATTEMPTS} attempts for ${url}`);
 }
 
-async function listAll(
+/** Requests every page of one listing in order and hands each to `onPage`. */
+async function walkPages(
   prefix: string,
   delimiter: boolean,
-  options: ListOptions
-): Promise<S3Listing> {
+  options: ListOptions,
+  onPage: (parsed: S3Listing, xml: string) => void
+): Promise<void> {
   const retryBaseMs = options.retryBaseMs ?? RETRY_BASE_MS;
-  const prefixes: string[] = [];
-  const keys: string[] = [];
   let marker: string | null = null;
 
   for (let page = 0; page < MAX_PAGES; page++) {
@@ -128,15 +128,28 @@ async function listAll(
     if (marker) params.set('marker', marker);
     const xml = await fetchPage(`${getListUrl()}?${params.toString()}`, retryBaseMs);
     const parsed = parseS3Listing(xml);
-    prefixes.push(...parsed.prefixes);
-    keys.push(...parsed.keys);
-    if (!parsed.isTruncated) return { prefixes, keys, isTruncated: false, nextMarker: null };
+    onPage(parsed, xml);
+    if (!parsed.isTruncated) return;
     if (!parsed.nextMarker || parsed.nextMarker === marker) {
       throw new Error(`Archive listing for "${prefix}" is truncated but cannot advance`);
     }
     marker = parsed.nextMarker;
   }
   throw new Error(`Archive listing for "${prefix}" exceeded ${MAX_PAGES} pages`);
+}
+
+async function listAll(
+  prefix: string,
+  delimiter: boolean,
+  options: ListOptions
+): Promise<S3Listing> {
+  const prefixes: string[] = [];
+  const keys: string[] = [];
+  await walkPages(prefix, delimiter, options, (parsed) => {
+    prefixes.push(...parsed.prefixes);
+    keys.push(...parsed.keys);
+  });
+  return { prefixes, keys, isTruncated: false, nextMarker: null };
 }
 
 /** Every folder directly under `prefix` (full prefixes, trailing slash kept). */
@@ -147,4 +160,30 @@ export async function listPrefixes(prefix: string, options: ListOptions = {}): P
 /** Every key under `prefix` (recursive), `.CHECKSUM` siblings included. */
 export async function listKeys(prefix: string, options: ListOptions = {}): Promise<string[]> {
   return (await listAll(prefix, false, options)).keys;
+}
+
+export interface S3Object {
+  key: string;
+  size: number;
+}
+
+/** Pure parser for the files of one listing page. An entry without a key and a size is an error. */
+export function parseS3Objects(xml: string): S3Object[] {
+  const out: S3Object[] = [];
+  for (const match of xml.matchAll(/<Contents>([\s\S]*?)<\/Contents>/g)) {
+    const key = /<Key>([\s\S]*?)<\/Key>/.exec(match[1]);
+    const size = /<Size>(\d+)<\/Size>/.exec(match[1]);
+    if (!key || !size) throw new Error('Archive listing entry without a key and a size');
+    out.push({ key: decodeEntities(key[1]), size: Number(size[1]) });
+  }
+  return out;
+}
+
+/** Every file under `prefix` (recursive) with its size in bytes, `.CHECKSUM` siblings included. */
+export async function listObjects(prefix: string, options: ListOptions = {}): Promise<S3Object[]> {
+  const objects: S3Object[] = [];
+  await walkPages(prefix, false, options, (_parsed, xml) => {
+    objects.push(...parseS3Objects(xml));
+  });
+  return objects;
 }
