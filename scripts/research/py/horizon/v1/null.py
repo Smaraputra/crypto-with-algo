@@ -10,6 +10,7 @@ import numpy as np
 
 from horizon.v1.state import STATE_HIGH, STATE_NORMAL
 from horizon.v1.stream import (
+    COST,
     align_basket_and_states,
     calmar,
     filtered_stream,
@@ -118,6 +119,8 @@ def null_sharpes(
     states: Sequence[int] | np.ndarray | Mapping[int, int],
     rng: np.random.Generator,
     draws: int = DRAWS,
+    *,
+    cost: float = COST,
 ) -> np.ndarray:
     """Compute S* across `draws` run-length permutations of states with fixed basket B(D) (rule 8)."""
     if draws < 0:
@@ -128,7 +131,7 @@ def null_sharpes(
     out = np.empty(draws, dtype=np.float64)
     for i in range(draws):
         draw_s = draw_states(high_lengths, normal_lengths, starts_high, rng)
-        out[i] = sharpe(filtered_stream(b_arr, draw_s))
+        out[i] = sharpe(filtered_stream(b_arr, draw_s, cost=cost))
     return out
 
 
@@ -205,12 +208,14 @@ def circular_shift_p(
     states: Sequence[int] | np.ndarray | Mapping[int, int],
     rng: np.random.Generator,
     draws: int = CIRCULAR_SHIFT_DRAWS,
+    *,
+    cost: float = COST,
 ) -> float:
     """Compute p-value under `draws` random circular shifts of the state timeline (rule 12)."""
     if draws < 0:
         raise ValueError("draws must be non-negative")
     b_arr, s_arr = align_basket_and_states(basket, states)
-    obs_s = sharpe(filtered_stream(b_arr, s_arr))
+    obs_s = sharpe(filtered_stream(b_arr, s_arr, cost=cost))
     n = len(s_arr)
     null_s = np.empty(draws, dtype=np.float64)
     for i in range(draws):
@@ -218,5 +223,5 @@ def circular_shift_p(
         # and rolls states with np.roll, including 0-shift (least favourable to a pass).
         shift = int(rng.integers(0, n)) if n > 0 else 0
         shifted = np.roll(s_arr, shift)
-        null_s[i] = sharpe(filtered_stream(b_arr, shifted))
+        null_s[i] = sharpe(filtered_stream(b_arr, shifted, cost=cost))
     return p_value(obs_s, null_s)

@@ -157,8 +157,13 @@ def align_basket_and_states(
 def filtered_stream(
     basket_returns: Sequence[float] | np.ndarray | Mapping[int, float],
     states: Sequence[int] | np.ndarray | Mapping[int, int],
+    *,
+    cost: float = COST,
 ) -> np.ndarray:
-    """Compute filtered daily stream X(D) = g(D)*B(D) - COST*k(D) (rules 6d to 6f)."""
+    """Compute filtered daily stream X(D) = g(D)*B(D) - cost*k(D) (rules 6d to 6f); `cost` defaults to COST.
+
+    Only the dry run of rule 14 passes another value (0.0: "no cost and no funding").
+    """
     b_arr, s_arr = align_basket_and_states(basket_returns, states)
     if len(b_arr) == 0:
         return np.array([], dtype=np.float64)
@@ -166,7 +171,7 @@ def filtered_stream(
     k = np.zeros(len(g), dtype=np.float64)
     if len(g) > 1:
         k[1:] = (g[1:] != g[:-1]).astype(np.float64)
-    return g * b_arr - COST * k
+    return g * b_arr - cost * k
 
 
 def sharpe(x: Sequence[float] | np.ndarray) -> float:
