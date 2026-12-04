@@ -677,17 +677,182 @@ def test_a_trial_merge_recomputes_the_counts_from_the_data_files(trial_dirs: tup
     for c, (kind, shape) in enumerate([(k, s) for k in synth.KINDS for s in synth.SHAPES]):
         want = sum(r["counts"]["studentized-block-bootstrap"]["0.05"] for r in result["partA"]["combos"][c]["settings"])
         assert pooled[(kind, shape, "studentized-block-bootstrap")]["count0.05"] == want
-    # The lean: the mean of the stat means of the 12 oipx settings of the stressed kind, per shape.
+    # The lean: the 12 oipx settings of the stressed kind per shape, and the mean over the six `mom` settings only (each
+    # `rev` setting is the mirror of its `mom` setting, so a mean over all twelve is zero by construction).
     for entry, c in zip(result["delistingLean"], (2, 3), strict=True):
-        means = [
-            r["statMean"]
-            for r in result["partA"]["combos"][c]["settings"]
-            if r["scope"] == "gross" and r["statMean"] is not None
+        gross_rows = [r for r in result["partA"]["combos"][c]["settings"] if r["scope"] == "gross"]
+        mom_means = [r["statMean"] for r in gross_rows if "-mom-" in r["id"] and r["statMean"] is not None]
+        rev_means = [r["statMean"] for r in gross_rows if "-rev-" in r["id"] and r["statMean"] is not None]
+        assert len(gross_rows) == 12 and len(mom_means) == 6 and len(rev_means) == 6
+        assert [r["statMean"] for r in entry["settings"]] == [r["statMean"] for r in gross_rows]
+        assert "meanOverSettings" not in entry
+        assert entry["meanOverMomSettings"] == pytest.approx(float(np.mean(mom_means)))
+        assert sorted(rev_means) == pytest.approx(sorted(-m for m in mom_means))
+        assert abs(entry["meanOverMomSettings"]) > 1e-9, "the figure of the trial is not the zero of the old mean"
+
+
+def _md_rows(md: str, section: str, heading: str | None, first_cell: str) -> list[list[str]]:
+    """The cells of every table row of `calibration.md` whose first cell is `first_cell`, inside the `## section` and
+    (when given) under the `### heading` that last opened."""
+    rows: list[list[str]] = []
+    current_section = current_heading = ""
+    for line in md.splitlines():
+        if line.startswith("## "):
+            current_section, current_heading = line[3:], ""
+        elif line.startswith("### "):
+            current_heading = line[4:]
+        elif line.startswith("|") and current_section == section and heading in (None, current_heading):
+            cells = [c.strip() for c in line.strip().strip("|").split("|")]
+            if cells[0] == first_cell:
+                rows.append(cells)
+    return rows
+
+
+def _f3(x: float | None) -> str:
+    return "n/a" if x is None else f"{x:.3f}"
+
+
+def _f3_n(mean: float | None, n: int) -> str:
+    return f"{_f3(mean)} (n {n})"
+
+
+def _counts(row: dict[str, Any]) -> list[str]:
+    boot = row["counts"]["studentized-block-bootstrap"]
+    sign = row["counts"]["book-sign-flip"]
+    return [
+        str(row["panelsWithFigure"]),
+        *(str(boot[k]) for k in ("0.01", "0.05")),
+        *(str(sign[k]) for k in ("0.01", "0.05")),
+    ]
+
+
+def _differing(rows: list[dict[str, Any]], *keys: str) -> dict[str, Any]:
+    """The first row whose named figures all exist and print differently, so a mix-up of two columns shows."""
+    for row in rows:
+        values = [row[k] for k in keys]
+        if all(v is not None for v in values) and len({_f3(v) for v in values}) == len(values):
+            return row
+    raise AssertionError(f"no row has distinct printed figures for {keys}")
+
+
+def test_the_figures_printed_in_calibration_md_are_those_of_calibration_json(trial_dirs: tuple[Path, Path]) -> None:
+    _, merged = trial_dirs
+    result = json.loads((merged / "calibration.json").read_text(encoding="utf-8"))
+    md = (merged / "calibration.md").read_text(encoding="utf-8")
+    # Part A, a sealed combo (independent, sealed): a level-checked row.
+    combo = result["partA"]["combos"][1]
+    assert (combo["kind"], combo["shape"]) == ("independent", "sealed")
+    row = _differing([r for r in combo["settings"] if r["scope"] == "level"], "statMean", "statSd")
+    cells = _md_rows(md, "Part A", "independent, sealed", row["id"])
+    assert len(cells) == 1
+    assert cells[0] == [
+        row["id"],
+        *_counts(row),
+        _f3(row["statMean"]),
+        _f3(row["statSd"]),
+        str(row["bothNullsAt0.01"]),
+        "held",
+    ]
+    # Part A, a gross-checked row of the stressed sealed combo (bound and line printed beside the figures).
+    combo = result["partA"]["combos"][3]
+    row = _differing([r for r in combo["settings"] if r["scope"] == "gross"], "statMean", "statSd")
+    cells = _md_rows(md, "Part A", "stressed, sealed", row["id"])
+    assert len(cells) == 1
+    assert cells[0] == [
+        row["id"],
+        *_counts(row),
+        f"{_f3(row['statMean'])} (bound 0.40)",
+        _f3(row["statSd"]),
+        f"{row['bothNullsAt0.01']} (line 1)",
+        "printed, no line",
+    ]
+    # Part B, a level-checked row and a printed row of the stressed sealed combo.
+    combo = result["partB"]["combos"][3]
+    assert (combo["kind"], combo["shape"]) == ("stressed", "sealed")
+    for scope, last in (("level", "held"), (None, "printed, no line")):
+        row = _differing(
+            [r for r in combo["settings"] if r["scope"] == scope], "statMean", "tFundingMean", "tGrossMean"
+        )
+        cells = _md_rows(md, "Part B", "stressed, sealed", row["id"])
+        assert len(cells) == 1
+        assert cells[0] == [
+            row["id"],
+            *_counts(row),
+            _f3(row["statMean"]),
+            _f3_n(row["tFundingMean"], row["tFundingN"]),
+            _f3_n(row["tGrossMean"], row["tGrossN"]),
+            str(row["bothNullsAt0.01"]),
+            last,
         ]
-        assert [r["statMean"] for r in entry["settings"]] == [
-            r["statMean"] for r in result["partA"]["combos"][c]["settings"] if r["scope"] == "gross"
+    # Part B in an explore combo has no "Both at 0.01" column.
+    combo = result["partB"]["combos"][0]
+    row = _differing([r for r in combo["settings"] if r["scope"] == "level"], "statMean", "tFundingMean", "tGrossMean")
+    cells = _md_rows(md, "Part B", "independent, explore", row["id"])
+    assert len(cells) == 1 and len(cells[0]) == 10
+    assert cells[0][6:9] == [
+        _f3(row["statMean"]),
+        _f3_n(row["tFundingMean"], row["tFundingN"]),
+        _f3_n(row["tGrossMean"], row["tGrossN"]),
+    ]
+    # The view, one row per shape.
+    for row in result["view"]["combos"]:
+        assert len({_f3(row["statMean"]), _f3(row["statSd"]), _f3(row["tFundingMean"]), _f3(row["tGrossMean"])}) == 4
+        cells = _md_rows(md, calibrate_c1m.VIEW_TITLE, None, row["shape"])
+        assert len(cells) == 1
+        assert cells[0] == [
+            row["shape"],
+            *_counts(row),
+            str(row["bothNullsAt0.01"]),
+            _f3(row["statMean"]),
+            _f3_n(row["tFundingMean"], row["tFundingN"]),
+            _f3_n(row["tGrossMean"], row["tGrossN"]),
         ]
-        assert entry["meanOverSettings"] == pytest.approx(float(np.mean(means)))
+    # The delisting lean: a setting row and the mean over the six `mom` settings.
+    for entry in result["delistingLean"]:
+        first = entry["settings"][0]
+        assert _md_rows(md, "Size of the delisting lean", None, entry["shape"])[0] == [
+            entry["shape"],
+            first["id"],
+            _f3(first["statMean"]),
+        ]
+        mean_row = [
+            r for r in _md_rows(md, "Size of the delisting lean", None, entry["shape"]) if r[1].startswith("mean over")
+        ]
+        assert mean_row == [
+            [
+                entry["shape"],
+                "mean over the six `mom` settings (each `rev` setting is its mirror, with minus the same figure)",
+                _f3(entry["meanOverMomSettings"]),
+            ]
+        ]
+    assert "mean over the settings" not in md
+
+
+def test_the_report_words_name_their_figures_and_their_lines(trial_dirs: tuple[Path, Path]) -> None:
+    _, merged = trial_dirs
+    md = (merged / "calibration.md").read_text(encoding="utf-8")
+    assert (
+        "Source files that made the shards (sha256 read from disk at the start of each shard and again at the merge):"
+    ) in md
+    assert "at the commit of the run" not in md
+    view = md.split(f"## {calibrate_c1m.VIEW_TITLE}")[1].split("## Size of the delisting lean")[0]
+    assert "| t mean | t of minus funding | t gross |" in view and "| t funding |" not in view
+    sentence = " ".join(view.split())
+    assert (
+        "The t of minus funding column is the mean t of minus the tested funding series and the t gross column the "
+        "mean t of the tested gross series, each over the panels with a figure and a finite value, with the number of "
+        "those "
+        "panels in brackets, as in Part B."
+    ) in sentence
+    # A trial names the scaled lines (1 at 0.01, 1 at 0.05, 1 joint) above each level-checked table of Part B.
+    part_b = md.split("## Part B")[1].split(f"## {calibrate_c1m.VIEW_TITLE}")[0]
+    explore = "The rows are held to 1 at 0.01 and 1 at 0.05, per null (lines scaled to 2 panels, a trial)."
+    sealed = (
+        "The rows are held to 1 at 0.01 and 1 at 0.05, per null, and to 1 for both nulls at 0.01 in the sealed shape "
+        "(lines scaled to 2 panels, a trial)."
+    )
+    assert part_b.count(explore) == 2 and part_b.count(sealed) == 2
+    assert part_b.count("The rows are held to") == 4
 
 
 def test_trial_files_say_trial_and_never_a_verdict(trial_dirs: tuple[Path, Path]) -> None:
@@ -882,6 +1047,77 @@ def test_the_command_line_runs_a_trial_and_merges_it(tmp_path: Path, capsys: pyt
     assert calibrate_c1m.main(["merge", "--out", str(out)]) == 2
     assert calibrate_c1m.main(["run", "--mode", "trial", "--out", str(tmp_path / "none")]) == 2
     assert not (tmp_path / "none").exists()
+
+
+@contextlib.contextmanager
+def _encoding_computation() -> Iterator[None]:
+    """Fakes whose figures encode their arguments: Part A's `stat` is 100 k + 10 s + panel / 1000, Part B's `stat` the
+    same plus 1000, its t funding plus 2000 and its t gross plus 3000, the view's `stat` 10 s + panel / 1000 and its t
+    funding and t gross that plus 2000 and 3000. Every p value is 0.5."""
+
+    def combo(
+        seed: int, kind_index: int, shape_index: int, panel_index: int, draws: int, *, registered: bool = False
+    ) -> Any:
+        code = 100.0 * kind_index + 10.0 * shape_index + panel_index / 1000.0
+        return calibrate_c1m.ComboResult(
+            a_p_boot=np.full(N_A, 0.5),
+            a_p_sign=np.full(N_A, 0.5),
+            a_stat=np.full(N_A, code),
+            b_p_boot=np.full(N_B, 0.5),
+            b_p_sign=np.full(N_B, 0.5),
+            b_stat=np.full(N_B, 1000.0 + code),
+            b_t_funding=np.full(N_B, 2000.0 + code),
+            b_t_gross=np.full(N_B, 3000.0 + code),
+            seconds=MappingProxyType(
+                dict.fromkeys(("inputs", "scores", "a_books", "a_nulls", "b_books", "b_nulls"), 0.0)
+            ),
+        )
+
+    def view(seed: int, shape_index: int, panel_index: int, draws: int, *, registered: bool = False) -> Any:
+        code = 10.0 * shape_index + panel_index / 1000.0
+        return calibrate_c1m.ViewResult(0.5, 0.5, code, 2000.0 + code, 3000.0 + code)
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(calibrate_c1m, "compute_combo", combo)
+        patch.setattr(calibrate_c1m, "compute_view", view)
+        yield
+
+
+def test_a_shard_stores_each_panel_under_its_combo_its_panel_row_and_its_view_shape(tmp_path: Path) -> None:
+    rev = _revision(tmp_path)
+    total, count = 7, 2
+    with _encoding_computation():
+        for i in range(count):
+            calibrate_c1m.run_trial(tmp_path / "enc", 4711, total, i, count, draws=SMOKE_DRAWS, revision_file=rev)
+    f32 = np.float32
+    grid = calibrate_c1m.combos()
+    assert len(grid) == 4 and len({calibrate_c1m.combo_index(k, s) for k, s in grid}) == 4
+    for i in range(count):
+        panels = calibrate_x1.expected_panels(i, count, total)
+        views = calibrate_x1.expected_panels(i, count, calibrate_x1.view_total(total))
+        assert len(panels) >= 3 and len(views) >= 3
+        with np.load(tmp_path / "enc" / f"shard-{i}-of-{count}.npz") as data:
+            assert data["panels"].tolist() == panels and data["view_panels"].tolist() == views
+            for c, (k, s) in enumerate(grid):
+                assert calibrate_c1m.combo_index(k, s) == c
+                for a, panel in enumerate(panels):
+                    code = 100.0 * k + 10.0 * s + panel / 1000.0
+                    for name, offset in (
+                        ("a_stat", 0.0),
+                        ("b_stat", 1000.0),
+                        ("b_t_funding", 2000.0),
+                        ("b_t_gross", 3000.0),
+                    ):
+                        width = N_A if name == "a_stat" else N_B
+                        assert data[name][c, a, :].tolist() == [float(f32(offset + code))] * width, (name, c, a)
+                    assert data["a_p_boot"][c, a, :].tolist() == [0.5] * N_A
+                    assert data["b_p_sign"][c, a, :].tolist() == [0.5] * N_B
+            for s in range(2):
+                for a, panel in enumerate(views):
+                    code = 10.0 * s + panel / 1000.0
+                    for name, offset in (("view_stat", 0.0), ("view_t_funding", 2000.0), ("view_t_gross", 3000.0)):
+                        assert data[name][s, a, 0] == f32(offset + code), (name, s, a)
+                    assert data["view_p_boot"][s, a, 0] == 0.5
 
 
 # 4. Hand-made shards: consistency, refusals, the verdict
@@ -1187,6 +1423,16 @@ def test_a_registered_merge_on_every_line_passes_and_one_past_each_line_fails(tm
         == "# SANDBOX, calibration of study C1m on synthetic data, no market data read, nothing charged"
     )
     assert "(bound 0.40)" in md and "(line 90)" in md and "| Per-null counts |" in md and "held" in md
+    part_b = md.split("## Part B")[1].split("## View")[0]
+    assert part_b.count("The rows are held to 74 at 0.01 and 285 at 0.05, per null (the registered lines).") == 2
+    assert (
+        part_b.count(
+            "The rows are held to 74 at 0.01 and 285 at 0.05, per null, and to 51 for both nulls at 0.01 in the "
+            "sealed shape (the registered lines)."
+        )
+        == 2
+    )
+    assert "scaled" not in part_b and "t of minus funding" in md
     assert md.count("printed, no line") == 2 * 12 + 4 * 48
     stored = json.loads((on_lines / "calibration.json").read_text(encoding="utf-8"))
     assert stored["verdict"] == "PASS" and stored["failedChecks"] == []
@@ -1577,6 +1823,36 @@ def test_num_is_calibrate_x1s_num() -> None:
         assert calibrate_c1m._num(value) == calibrate_x1._num(value)
 
 
+def test_the_text_helpers_are_calibrate_x1s_on_the_same_inputs() -> None:
+    for value in (None, 0, 1.5, -0.0004, 0.12345, 12345.6789, np.float64(2.5), float("nan")):
+        for digits in (0, 1, 3, 5):
+            assert calibrate_c1m._fmt(value, digits) == calibrate_x1._fmt(value, digits)
+        assert calibrate_c1m._fmt(value) == calibrate_x1._fmt(value)
+    for check_value in (None, 0, 3, -2, 74, 0.4, 3.14159, -0.0004, np.float64(1.5), np.float32(1.5), np.int64(7)):
+        assert calibrate_c1m._fmt_check_value(check_value) == calibrate_x1._fmt_check_value(check_value)
+    rows = [
+        {
+            "kind": "independent",
+            "shape": "explore",
+            "null": "studentized-block-bootstrap",
+            "count0.01": 3,
+            "count0.05": 9,
+            "panelSettingsWithFigure": 100,
+            "panelSettings": 112,
+        },
+        {
+            "kind": "stressed",
+            "shape": "sealed",
+            "null": "both nulls",
+            "count0.01": 1,
+            "panelSettingsWithFigure": 90,
+            "panelSettings": 112,
+        },
+    ]
+    assert calibrate_c1m._render_pooled(rows) == calibrate_x1._render_pooled(rows)
+    assert calibrate_c1m._render_pooled([]) == calibrate_x1._render_pooled([])
+
+
 # 7. Timing
 
 
@@ -1670,6 +1946,18 @@ def test_timing_writes_nothing_and_reads_the_peak_memory_in_megabytes(
         patch.setattr(sys, "platform", "linux")
         assert calibrate_c1m._peak_memory_mb() == pytest.approx(100.0)
     assert calibrate_c1m._peak_memory_mb() > 0.0
+
+
+def test_the_peak_memory_reading_is_calibrate_t1s_on_the_same_readings(monkeypatch: pytest.MonkeyPatch) -> None:
+    from sandbox import calibrate_t1
+
+    for platform, raw in (("darwin", 321 * 1024 * 1024 + 17), ("linux", 321 * 1024 + 17), ("darwin", 0)):
+        with monkeypatch.context() as patch:
+            patch.setattr(calibrate_c1m.resource, "getrusage", lambda who, raw=raw: SimpleNamespace(ru_maxrss=raw))
+            patch.setattr(sys, "platform", platform)
+            assert calibrate_c1m._peak_memory_mb() == calibrate_t1._peak_memory_mb()
+    assert calibrate_c1m.resource is calibrate_t1.resource
+    assert calibrate_c1m._peak_memory_mb() > 0.0 and calibrate_t1._peak_memory_mb() > 0.0
 
 
 # 8. The module keeps the sentence about a second, fresh directory

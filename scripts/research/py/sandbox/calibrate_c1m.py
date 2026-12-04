@@ -1385,8 +1385,9 @@ def _canonical_shard_jsons(out: Path) -> list[Path]:
 def _check_p_and_figures(
     name: str, arrays: Mapping[str, np.ndarray], names: Sequence[str], panel_ids: Sequence[int], draws: int
 ) -> None:
-    """A figure is finite if and only if both p values are, and a finite p has the form (1 + count) / (1 + draws), so
-    it lies in [1 / (draws + 1), 1]. Nothing else (an infinity included) is a stored value.
+    """A figure is finite if and only if both p values are, and a finite p lies in [1 / (draws + 1), 1]. The code
+    checks that interval and no more (it does not check that p has the form (1 + count) / (1 + draws)). An infinity
+    is never a stored value.
 
     # CHOICE: a copy of `calibrate_x1._check_p_and_figures` (a private name). A test ties the two.
     """
@@ -1840,22 +1841,24 @@ def _pooled(summary: dict[str, Any], c: int, kind: str, shape: str, width: int) 
 
 def _lean_rows(summary_a: dict[str, Any]) -> list[dict[str, Any]]:
     """The mean tested t of the Part A `oipx` settings of kind `stressed`, per shape (the delisting lean), with the
-    mean of those means."""
+    mean of those over the six `mom` settings. Each `rev` setting is the mirror of its `mom` setting (minus the same
+    figure, panel by panel), so a mean over all twelve settings is zero by construction and says nothing."""
     out = []
     for c, (k, s) in enumerate(combos()):
         if KINDS[k] != "stressed":
             continue
-        rows = [
-            {"id": setting.setting_id, "statMean": _num(summary_a["statMean"][c, j])}
-            for j, setting in enumerate(SETTINGS_A)
-            if is_gross_checked("stressed", setting)
+        checked = [(j, setting) for j, setting in enumerate(SETTINGS_A) if is_gross_checked("stressed", setting)]
+        rows = [{"id": setting.setting_id, "statMean": _num(summary_a["statMean"][c, j])} for j, setting in checked]
+        mom_values = [
+            row["statMean"]
+            for row, (_, setting) in zip(rows, checked, strict=True)
+            if setting.direction == "mom" and row["statMean"] is not None
         ]
-        values = [r["statMean"] for r in rows if r["statMean"] is not None]
         out.append(
             {
                 "shape": SHAPES[s],
                 "settings": rows,
-                "meanOverSettings": _num(float(np.mean(values))) if values else None,
+                "meanOverMomSettings": _num(float(np.mean(mom_values))) if mom_values else None,
             }
         )
     return out
@@ -1971,6 +1974,7 @@ def _setting_rows_view(
 
 
 def _fmt(x: float | None, digits: int = 3) -> str:
+    """# CHOICE: a copy of `calibrate_x1._fmt` (a private name). A test ties the two."""
     return "n/a" if x is None else f"{x:.{digits}f}"
 
 
@@ -1979,6 +1983,7 @@ def _fmt_with_n(mean: float | None, n: int) -> str:
 
 
 def _fmt_check_value(x: float | int | None) -> str:
+    """# CHOICE: a copy of `calibrate_x1._fmt_check_value` (a private name). A test ties the two."""
     if x is None:
         return "n/a"
     return f"{x:.3f}" if isinstance(x, float) else str(x)
@@ -2068,7 +2073,24 @@ def _render_part_a_combo(combo: dict[str, Any], heading: str, gross_line: int) -
     return lines
 
 
-def _render_part_b_combo(combo: dict[str, Any], gross_line: int | None = None) -> list[str]:
+def _held_sentence(lines_of_run: Mapping[str, Any], sealed: bool) -> str:
+    """The sentence above the level-checked settings of Part B: the lines the rows are held to, with the numbers of the
+    run (the registered lines, or the lines scaled to the panel count of a trial)."""
+    text = (
+        f"The rows are held to {lines_of_run['0.01']} at 0.01 and {lines_of_run['0.05']} at 0.05, per null"
+        + (f", and to {lines_of_run['joint']} for both nulls at 0.01 in the sealed shape" if sealed else "")
+        + (
+            f" (lines scaled to {lines_of_run['panels']} panels, a trial)."
+            if lines_of_run["scaled"]
+            else " (the registered lines)."
+        )
+    )
+    return text
+
+
+def _render_part_b_combo(
+    combo: dict[str, Any], gross_line: int | None = None, lines_of_run: Mapping[str, Any] | None = None
+) -> list[str]:
     sealed = combo["shape"] == "sealed"
     out = [f"### {combo['kind']}, {combo['shape']}", ""]
     for title, wanted in (("Level-checked settings", "level"), ("Printed settings", None)):
@@ -2080,6 +2102,8 @@ def _render_part_b_combo(combo: dict[str, Any], gross_line: int | None = None) -
             + (" Held to the lines." if wanted else " No line."),
             "",
         ]
+        if wanted and lines_of_run is not None:
+            out += [_held_sentence(lines_of_run, sealed), ""]
         head = (
             "| Setting | Panels with a figure | Bootstrap 0.01 | Bootstrap 0.05 | Sign 0.01 | Sign 0.05 | t mean "
             "| t funding | t gross |"
@@ -2105,6 +2129,7 @@ def _render_part_b_combo(combo: dict[str, Any], gross_line: int | None = None) -
 
 
 def _render_pooled(rows: Sequence[dict[str, Any]]) -> list[str]:
+    """# CHOICE: a copy of `calibrate_x1._render_pooled` (a private name). A test ties the two."""
     lines = [
         "| Kind | Shape | Null | At 0.01 | At 0.05 | Panel-settings with a figure | Panel-settings |",
         "| :--- | :--- | :--- | ---: | ---: | ---: | ---: |",
@@ -2142,7 +2167,7 @@ def render_markdown(result: dict[str, Any]) -> str:
         f"Seed: {result['seed']}. Panels per kind and shape: {result['panels']}. View panels per shape: "
         f"{result['viewPanels']}. Draws per null: {result['draws']}.",
         "",
-        "Source files at the commit of the run:",
+        "Source files that made the shards (sha256 read from disk at the start of each shard and again at the merge):",
         "",
         "| File | sha256 |",
         "| :--- | :--- |",
@@ -2196,8 +2221,13 @@ def render_markdown(result: dict[str, Any]) -> str:
     for combo in result["partA"]["combos"]:
         lines += _render_part_a_combo(combo, "###", gross_line)
     lines += ["## Part B", "", "Synthetic funding is carried in the cell and in the twin books. " + PLACEBO_NOTE, ""]
+    lines_of_run = (
+        {**result["scaledLines"], "panels": result["panels"], "scaled": True}
+        if trial
+        else {**result["lines"], "panels": result["panels"], "scaled": False}
+    )
     for combo in result["partB"]["combos"]:
-        lines += _render_part_b_combo(combo)
+        lines += _render_part_b_combo(combo, lines_of_run=lines_of_run)
     view = result["view"]
     lines += [
         f"## {VIEW_TITLE}",
@@ -2206,8 +2236,13 @@ def render_markdown(result: dict[str, Any]) -> str:
         f"noisy copy of the next day's funding, on {view['panels']} panels per shape. It has no line and never enters "
         "the verdict.",
         "",
+        "The t of minus funding column is the mean t of minus the tested funding series and the t gross column the "
+        "mean t of the tested gross series, each over the panels with a figure and a finite value, with the number of "
+        "those "
+        "panels in brackets, as in Part B.",
+        "",
         "| Shape | Panels with a figure | Bootstrap 0.01 | Bootstrap 0.05 | Sign 0.01 | Sign 0.05 | Both at 0.01 "
-        "| t mean | t funding | t gross |",
+        "| t mean | t of minus funding | t gross |",
         "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for row in view["combos"]:
@@ -2233,7 +2268,10 @@ def render_markdown(result: dict[str, Any]) -> str:
     for entry in result["delistingLean"]:
         for row in entry["settings"]:
             lines.append(f"| {entry['shape']} | {row['id']} | {_fmt(row['statMean'])} |")
-        lines.append(f"| {entry['shape']} | mean over the settings | {_fmt(entry['meanOverSettings'])} |")
+        lines.append(
+            f"| {entry['shape']} | mean over the six `mom` settings (each `rev` setting is its mirror, with minus the "
+            f"same figure) | {_fmt(entry['meanOverMomSettings'])} |"
+        )
     lines.append("")
     return "\n".join(lines)
 
