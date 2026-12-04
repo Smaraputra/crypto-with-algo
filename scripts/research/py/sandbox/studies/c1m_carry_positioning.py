@@ -2181,7 +2181,7 @@ def _check_trades_on_bars(segment: c1m_single.Segment, symbol: str, rows: pd.Dat
     if not _agree(gross, sign * np.log(exit_price / entry_price)):
         raise ArtifactError(f"{where}: the gross of a trade is not its sign times the log of exit over entry price")
     _refuse_sealed_days(entry_time, where)
-    if int(exit_time.max()) > EXPLORE_END_MS:
+    if int(exit_time.max()) > EXPLORE_END_MS or (exit_time[~marked] >= EXPLORE_END_MS).any():
         raise ArtifactError(f"{where}: an exit lies after 2025-01-01, the sealed span is not written")
 
 
@@ -3614,6 +3614,16 @@ def project_bytes(
     return Projection(days, rounded, sum(rounded.values()), tuple(text), tuple(missing))
 
 
+def projection_is_estimate(missing_kinds: int, single_trade_rows: int, n_coins: int) -> bool:
+    """Whether the size projection of a timing run is an estimate and not a bound.
+
+    It is one when a kind of line had no sample, when the sample held no single-coin trade, or when the panel has fewer
+    coins than the real one (`TIMING_COINS`): such a panel holds smaller books (a universe of 100 cannot fill) and fewer
+    feature rows, which the missing-kind count does not see.
+    """
+    return missing_kinds > 0 or single_trade_rows == 0 or n_coins < TIMING_COINS
+
+
 def run_timing(out: Path, n_lines: int, n_days: int, n_coins: int, workers: int, write: Callable[[str], None]) -> int:
     """Time a sample of lines on a synthetic panel and project the size of the six artifacts. No figure of a cell.
 
@@ -3663,31 +3673,34 @@ def run_timing(out: Path, n_lines: int, n_days: int, n_coins: int, workers: int,
     prepare_seconds = time.perf_counter() - started
     out.mkdir(parents=True, exist_ok=True)
     started = time.perf_counter()
-    try:
-        report = write_artifacts(
-            prep,
-            market,
-            book_cells,
-            book_controls,
-            book_scored,
-            single_lines_scored,
-            segment,
-            out,
-            keep=True,
-            observed={r.line.line_id: r.observed for r in single_scored},
-        )
-        artifacts_seconds = time.perf_counter() - started
-        book_sample = book_samples(book_cells, book_scored, out / WEIGHTS_FILE, out / FUNDING_FILE)
-        single_sample = single_samples(
-            single_lines_scored, single_cells, out / SINGLE_DAILY_FILE, out / SINGLE_TRADES_FILE
-        )
-        sizes = {name: (out / name).stat().st_size for name in ARTIFACT_FILES}
-        rows = {**report.book.rows, **report.single.rows, **report.features.rows}
-        baseline_trades = _group_sizes(out / SINGLE_TRADES_FILE, ("recordId",)).get((baseline.line_id,), (0, 0))[1]
-    finally:
-        for name in ARTIFACT_FILES:
-            (out / name).unlink(missing_ok=True)
-            (out / f"{name}{PARTIAL_SUFFIX}").unlink(missing_ok=True)
+    # A SIGTERM while the six files exist must unwind through the `finally` below, as in `run`: the timing run leaves
+    # no file behind.
+    with _sigterm_raises():
+        try:
+            report = write_artifacts(
+                prep,
+                market,
+                book_cells,
+                book_controls,
+                book_scored,
+                single_lines_scored,
+                segment,
+                out,
+                keep=True,
+                observed={r.line.line_id: r.observed for r in single_scored},
+            )
+            artifacts_seconds = time.perf_counter() - started
+            book_sample = book_samples(book_cells, book_scored, out / WEIGHTS_FILE, out / FUNDING_FILE)
+            single_sample = single_samples(
+                single_lines_scored, single_cells, out / SINGLE_DAILY_FILE, out / SINGLE_TRADES_FILE
+            )
+            sizes = {name: (out / name).stat().st_size for name in ARTIFACT_FILES}
+            rows = {**report.book.rows, **report.single.rows, **report.features.rows}
+            baseline_trades = _group_sizes(out / SINGLE_TRADES_FILE, ("recordId",)).get((baseline.line_id,), (0, 0))[1]
+        finally:
+            for name in ARTIFACT_FILES:
+                (out / name).unlink(missing_ok=True)
+                (out / f"{name}{PARTIAL_SUFFIX}").unlink(missing_ok=True)
     own_peak, children_peak = _peak_memory_mb()
 
     with_figure = sum(1 for r in book_scored[: len(book_cells)] if r.status == STATUS_OK)
@@ -3785,13 +3798,18 @@ def run_timing(out: Path, n_lines: int, n_days: int, n_coins: int, workers: int,
                 "of the same delay"
             )
     real = totals[REAL_DAYS]
-    incomplete = bool(real.missing) or single_trade_rows == 0
+    incomplete = projection_is_estimate(len(real.missing), single_trade_rows, n_coins)
     over = real.total > SIZE_LIMIT_BYTES
     verdict = "OVER" if over else "UNDER"
     write(
         f"projection on {REAL_DAYS} days is {verdict} the limit of {SIZE_LIMIT_BYTES} bytes "
         f"({real.total / SIZE_LIMIT_BYTES:.1%} of it)"
-        + (": the sample is incomplete, so this is an estimate and not a bound" if incomplete else "")
+        + (
+            f": the sample is incomplete or the panel has fewer than {TIMING_COINS} coins, so this is an estimate and "
+            "not a bound"
+            if incomplete
+            else ""
+        )
     )
     if over:
         write(f"STOP: the projection on {REAL_DAYS} days exceeds {SIZE_LIMIT_BYTES / 1e9:.0f} GB")

@@ -1626,3 +1626,56 @@ def test_a_rev_book_is_the_mom_book_with_the_weights_turned_over(small: Small, t
     assert len(first) == len(second) > 0
     assert (first["day"] == second["day"]).all() and (first["symbol"] == second["symbol"]).all()
     assert np.allclose(first["weight"].to_numpy(), -second["weight"].to_numpy(), rtol=0, atol=1e-12)
+
+
+def test_a_stored_trade_that_exits_at_the_end_instant_is_refused_unless_it_is_marked_open() -> None:
+    """Lead L4 of the narrow review of the timing commit: the check of the stored trades, like the writer's guard,
+    accepts an exit at 2025-01-01 00:00 only for a trade marked open at the last close. The bars here are hand-made
+    and hold a bar that opens at the end instant, which no loader gives: it is the only way an unmarked exit can
+    carry that time, and the check must refuse it on its own."""
+    import types
+
+    day = 86_400_000
+    end = EXPLORE_END_MS
+    open_time = np.array([end - 3 * day, end - 2 * day, end - day, end], dtype=np.int64)
+    frame = pd.DataFrame({"openTime": open_time, "open": [10.0, 11.0, 12.0, 13.0], "close": [11.0, 12.0, 13.0, 14.0]})
+    segment = types.SimpleNamespace(frames={"BTCUSDT": frame})
+
+    def rows(exit_idx: int, marked: bool) -> pd.DataFrame:
+        exit_time = int(open_time[-1]) + day if marked else int(open_time[exit_idx])
+        exit_price = 14.0 if marked else float(frame["open"].iloc[exit_idx])
+        return pd.DataFrame(
+            {
+                "sign": [1],
+                "entryIdx": [0],
+                "exitIdx": [exit_idx],
+                "markedOpen": [marked],
+                "entryTime": [int(open_time[0])],
+                "exitTime": [exit_time],
+                "entryPrice": [10.0],
+                "exitPrice": [exit_price],
+                "gross": [float(np.log(exit_price / 10.0))],
+            }
+        )
+
+    # an unmarked exit at a bar that opens before the end instant passes
+    m._check_trades_on_bars(segment, "BTCUSDT", rows(2, False), "line x, BTCUSDT")
+    # an unmarked exit at the open of a bar at the end instant is refused, although the fills equal the bars
+    with pytest.raises(m.ArtifactError, match="the sealed span is not written"):
+        m._check_trades_on_bars(segment, "BTCUSDT", rows(3, False), "line x, BTCUSDT")
+    # a trade marked open on bars that END on 2024-12-31 exits at the end instant and passes
+    short = types.SimpleNamespace(frames={"BTCUSDT": frame.iloc[:3].reset_index(drop=True)})
+    marked = pd.DataFrame(
+        {
+            "sign": [1],
+            "entryIdx": [0],
+            "exitIdx": [2],
+            "markedOpen": [True],
+            "entryTime": [int(open_time[0])],
+            "exitTime": [end],
+            "entryPrice": [10.0],
+            "exitPrice": [13.0],
+            "gross": [float(np.log(13.0 / 10.0))],
+        }
+    )
+    m._check_trades_on_bars(short, "BTCUSDT", marked, "line x, BTCUSDT")

@@ -14,6 +14,7 @@ import json
 import os
 import signal
 import threading
+import time
 import zipfile
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
@@ -2266,7 +2267,8 @@ def test_a_small_timing_run_prints_each_line_kind_and_leaves_the_folder_empty(
     for name in m.ARTIFACT_FILES:
         assert sum(1 for p in printed if p.startswith(f"  projected bytes of {name}: ")) == 2  # one for each span
     assert "NOTE: no single-coin trade in the sample" in text and "NOT SAMPLED" in text
-    assert "is UNDER the limit of 40000000000 bytes" in text and "the sample is incomplete" in text
+    assert "is UNDER the limit of 40000000000 bytes" in text
+    assert "the sample is incomplete or the panel has fewer than 400 coins, so this is an estimate" in text
     # the last line is the total on the real span and the comparison with the limit is printed before it
     assert printed[-1].startswith("PROJECTED_TOTAL_BYTES ") and int(printed[-1].split()[1]) > 0
     total_1827 = next(p for p in printed if p.startswith("  total on 1827 days"))
@@ -2323,3 +2325,35 @@ def test_a_failing_artifact_write_still_removes_every_file_of_the_timing_run(
         m.run_timing(out_dir, 4, 60, 12, 1, lambda line: None)
     assert list(out_dir.iterdir()) == []
     monkeypatch.setattr(m, "book_samples", real)
+
+
+def test_a_sigterm_during_the_timing_run_removes_every_file(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The six files exist while the timing run measures them. A SIGTERM then must unwind through the `finally` that
+    deletes them (lead L1 of the narrow review of the timing command), and the old handler is restored."""
+    small_timing(monkeypatch)
+    out_dir = tmp_path / "t"
+    seen: list[list[str]] = []
+
+    def terminate(*args: Any, **kwargs: Any) -> Any:
+        seen.append(sorted(p.name for p in out_dir.iterdir()))
+        os.kill(os.getpid(), signal.SIGTERM)
+        time.sleep(5)  # the handler raises before this returns
+        raise AssertionError("the SIGTERM was not turned into an exception")
+
+    monkeypatch.setattr(m, "book_samples", terminate)
+    before = signal.getsignal(signal.SIGTERM)
+    with pytest.raises(m.Terminated) as caught:
+        m.run_timing(out_dir, 4, 90, 12, 1, lambda line: None)
+    assert caught.value.code == m.TERMINATE_CODE
+    assert seen == [sorted(m.ARTIFACT_FILES)]  # the files were there when the signal came
+    assert list(out_dir.iterdir()) == []
+    assert signal.getsignal(signal.SIGTERM) is before
+
+
+def test_a_small_panel_is_called_an_estimate_even_when_every_kind_is_sampled() -> None:
+    """Lead L2: fewer coins than the real panel makes the projection an estimate, whatever the sample covers."""
+    assert m.TIMING_COINS == 400
+    assert m.projection_is_estimate(0, 5, 400) is False and m.projection_is_estimate(0, 5, 1_000) is False
+    assert m.projection_is_estimate(0, 5, 399) is True  # the panel alone
+    assert m.projection_is_estimate(1, 5, 400) is True  # a kind with no sample
+    assert m.projection_is_estimate(0, 0, 400) is True  # no single-coin trade in the sample
