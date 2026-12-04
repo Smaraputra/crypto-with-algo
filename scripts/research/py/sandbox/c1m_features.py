@@ -102,6 +102,8 @@ def _check_days(days: object) -> np.ndarray:
         raise ValueError("panel_days must be a non-empty 1-D int64 array")
     if (days % DAY_MS != 0).any() or (np.diff(days) != DAY_MS).any():
         raise ValueError("panel_days must be consecutive whole days")
+    if int(days[-1]) >= EXPLORE_END_MS:
+        raise ValueError("panel_days reach 2025-01-01 or later: the sealed span is not read")
     return days
 
 
@@ -168,7 +170,7 @@ def spot_close_matrix(
     """
     t_len, n = panel.open.shape
     out = np.full((t_len, n), np.nan, dtype=np.float64)
-    d0 = int(panel.days[0])
+    d0 = int(_check_days(panel.days)[0])
     needed = ("openTime", "open", "high", "low", "close", "volume")
     for j, symbol in enumerate(panel.symbols):
         pair = pairs.get(symbol)
@@ -202,8 +204,9 @@ def spot_close_matrix(
 @dataclass(frozen=True, eq=False)
 class FundingDaily:
     """`sums[t, i]`: the sum of the rates of the settlements whose rounded time falls in UTC day t, a per-day rate on
-    notional whatever the stated interval. `ok[t, i]`: no funding gap of Amendment 1 meets day t, and day t is not
-    before the coin's first reference bar. `gaps`: the number of gaps by kind (a, b, c) of each coin."""
+    notional whatever the stated interval. `ok[t, i]`: no funding gap of Amendment 1 meets day t. `gaps`: the number
+    of gaps by kind (a, b, c) of each coin. The rule for days before a coin's first bar is not here: layer 2 applies
+    it from the panel."""
 
     sums: np.ndarray
     ok: np.ndarray
@@ -219,21 +222,17 @@ def funding_daily(
 
     `frames` holds one funding frame per perp symbol with the columns `time` (ms), `rate` and `intervalHours`. The
     settlement time of a row is `bars.funding_settlement_hour(time)`, and a rate is summed into the UTC day of that
-    time. A settlement outside the panel's days is ignored.
+    time. A settlement outside the panel's days is ignored, except that a rounded time at or after 2025-01-01 raises a
+    ValueError (the sealed span is not read), and so does a panel whose last day is at or after 2025-01-01.
 
     Coverage: the gaps are those of `scan.funding_gaps` (Amendment 1: kinds a and b, and kind c up to the end), with
     the coin's first and last perp 1d bar as reference bars, as the brief says for the funding window rule. The first
     reference open is the open of the coin's first bar on the panel, and the last reference close is the open of its
     last bar plus one day, at most the end of exploration. `gap_info` may give `(first_open_ms, last_close_ms)` for a
     coin instead (a coin without bars on the panel needs it to have any coverage).
-
-    # CHOICE: a day before the first reference bar is not covered. Amendment 1's gaps start at the first open and say
-    # nothing about time before it, so by the letter a window that reaches back before a listing would count the
-    # listing days only, divided by L, and understate the level of a new coin. Such a day is marked not covered, so
-    # fund_L exists only from L - 1 days after the first bar.
     """
     t_len, n = panel.open.shape
-    d0 = int(panel.days[0])
+    d0 = int(_check_days(panel.days)[0])
     bar = book.has_bar(panel)
     sums = np.zeros((t_len, n), dtype=np.float64)
     ok = np.ones((t_len, n), dtype=bool)
@@ -253,6 +252,8 @@ def funding_daily(
             if not np.isfinite(rates).all():
                 raise ValueError(f"{symbol}: funding rate must be finite")
             settle = np.fromiter((funding_settlement_hour(int(t)) for t in times), dtype=np.int64, count=len(times))
+            if (settle >= EXPLORE_END_MS).any():
+                raise ValueError(f"{symbol}: a settlement is dated 2025-01-01 or later: the sealed span is not read")
             day = (settle - d0) // DAY_MS
             inside = (day >= 0) & (day < t_len)
             if inside.any():
@@ -270,8 +271,6 @@ def funding_daily(
                 continue
             first_open = d0 + int(present[0]) * DAY_MS
             last_close = min(d0 + (int(present[-1]) + 1) * DAY_MS, EXPLORE_END_MS)
-        first_day = min(max(-((d0 - first_open) // DAY_MS), 0), t_len)
-        ok[:first_day, j] = False
         found = funding_gaps(frame[["time", "intervalHours"]], first_open, last_close)
         counts = dict.fromkeys(_GAP_KINDS, 0)
         for gap in found:
@@ -476,6 +475,7 @@ class DailyInputs:
     funding_ok: np.ndarray
 
     def __post_init__(self) -> None:
+        _check_days(self.panel.days)
         t_len, n = self.panel.open.shape
         shape = (t_len, n)
         for name in ("spot_close", "oi", "funding_sum"):
@@ -578,8 +578,21 @@ def _window_int_sum(a: np.ndarray, length: int) -> tuple[np.ndarray, np.ndarray]
 
 
 def _fund(inputs: DailyInputs, length: int) -> np.ndarray:
+    """fund_L(t) with the pre-listing rule of the research lead (stricter than the letter of Amendment 1).
+
+    # CHOICE: fund_L(t) exists only if the coin's first perp 1d bar on the panel is on or before day t - L + 1, so the
+    # whole window lies inside the coin's life. By the letter a window that reaches back before a listing would count
+    # the listing days only, divided by L, and understate the level of a new coin (and push its fdelta up). The rule
+    # reads the panel alone, so the registered calibration, which builds `funding_ok` itself, gets the same levels as
+    # the study. A coin with no bar on the panel has no level.
+    """
+    has_bar = book.has_bar(inputs.panel)
+    t_len, n = has_bar.shape
+    first_bar = np.where(has_bar.any(axis=0), has_bar.argmax(axis=0), t_len)
+    window_start = np.arange(t_len)[:, None] - length + 1
+    inside_life = window_start >= first_bar[None, :]
     flagged = np.where(inputs.funding_ok, inputs.funding_sum, np.nan)
-    return np.where(book.has_bar(inputs.panel), _window_mean(flagged, length), np.nan)
+    return np.where(has_bar & inside_life, _window_mean(flagged, length), np.nan)
 
 
 def _basis_days(inputs: DailyInputs) -> tuple[np.ndarray, np.ndarray]:
@@ -618,7 +631,7 @@ def scores_from_daily(
     at row t uses inputs at rows up to t. The definitions are those of the brief's "Common quantities":
 
     - `fund` L: (1 / L) times the sum of the funding rates of days t - L + 1 to t, if every one of those days is
-      covered and the coin has a perp bar on day t.
+      covered, the coin has a perp bar on day t and its first bar on the panel is on or before day t - L + 1.
     - `fdelta` L: fund L at t less fund L at t - L.
     - `basis` L: the mean of b over days t - L + 1 to t, b = ln(Cperp / (m Cspot)), needing every day, a day with
       |b| above ln 2 having none. `bchg` L: basis L at t less basis L at t - L.

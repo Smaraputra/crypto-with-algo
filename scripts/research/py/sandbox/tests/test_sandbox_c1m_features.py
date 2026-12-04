@@ -255,8 +255,18 @@ def make_inputs(seed: int = 3, n_days: int = 40) -> feat.DailyInputs:
     )
 
 
+def d_first_bar(inp: feat.DailyInputs, i: int) -> int:
+    """The first day on which coin i has a bar, or the number of days if it has none (a loop, no vector tricks)."""
+    for j in range(inp.panel.open.shape[0]):
+        if math.isfinite(float(inp.panel.open[j, i])):
+            return j
+    return inp.panel.open.shape[0]
+
+
 def d_fund(inp: feat.DailyInputs, t: int, i: int, length: int) -> float:
     if t - length + 1 < 0 or not np.isfinite(inp.panel.open[t, i]):
+        return NAN
+    if t - length + 1 < d_first_bar(inp, i):  # the window reaches back before the coin's first bar
         return NAN
     total = 0.0
     for j in range(t - length + 1, t + 1):
@@ -688,18 +698,61 @@ def test_a_day_without_settlements_is_a_gap_and_uncovers_the_windows_with_it() -
     assert np.isnan(fund3[7:10]).all() and not np.isnan(fund3[10]) and not np.isnan(fund3[6])
 
 
-def test_a_day_before_the_first_bar_is_not_covered() -> None:
+def test_a_day_before_the_first_bar_is_not_a_funding_gap_and_layer_two_applies_the_listing_rule() -> None:
     n_days = 12
     absent = np.zeros((n_days, 1), dtype=bool)
     absent[:3, 0] = True
     panel = make_panel(("AAAUSDT",), n_days, seed=0, absent=absent)
     times = [D0 + k * 8 * HOUR for k in range(12 * 3 + 1)]
     funding = feat.funding_daily({"AAAUSDT": funding_frame(times, [0.0001] * len(times))}, panel)
-    assert funding.ok[:, 0].tolist() == [False] * 3 + [True] * 9
+    # layer 0 holds no listing rule: only the gaps of Amendment 1 uncover a day
+    assert funding.ok[:, 0].all() and dict(funding.gaps["AAAUSDT"]) == {"a": 0, "b": 0, "c": 0}
     inp = dummy_inputs(panel, funding_sum=funding.sums, funding_ok=funding.ok)
     fund3 = feat.scores_from_daily(inp, lookbacks=(3,), names=("fund",)).matrices[("fund", 3)][:, 0]
     assert np.isnan(fund3[:5]).all()  # day 3 and 4 would have read days before the listing
     assert fund3[5] == pytest.approx(0.0003)
+
+
+def test_layer_two_alone_applies_the_listing_rule_on_the_reviews_failing_input() -> None:
+    # one coin, 8 days, no bar on days 0 to 2, funding sum 3e-4 on the bar days, funding_ok true everywhere
+    n_days = 8
+    absent = np.zeros((n_days, 1), dtype=bool)
+    absent[:3, 0] = True
+    panel = make_panel(("AAAUSDT",), n_days, seed=0, absent=absent)
+    sums = np.where(absent, 0.0, 3e-4)
+    inp = dummy_inputs(panel, funding_sum=sums, funding_ok=np.ones((n_days, 1), dtype=bool))
+    scores = feat.scores_from_daily(inp, lookbacks=(1, 3), names=("fund", "fdelta"))
+    fund3 = scores.matrices[("fund", 3)][:, 0]
+    np.testing.assert_allclose(fund3, [NAN, NAN, NAN, NAN, NAN, 3e-4, 3e-4, 3e-4], rtol=1e-12, equal_nan=True)
+    # L = 1: the window is the day itself, so the level exists from the first bar day
+    fund1 = scores.matrices[("fund", 1)][:, 0]
+    np.testing.assert_allclose(fund1, [NAN, NAN, NAN, 3e-4, 3e-4, 3e-4, 3e-4, 3e-4], rtol=1e-12, equal_nan=True)
+    # fdelta_L is NaN up to f + 2L - 2 (f = 3): L = 3 gives NaN through day 7, L = 1 through day 3
+    assert np.isnan(scores.matrices[("fdelta", 3)][:, 0]).all()
+    fdelta1 = scores.matrices[("fdelta", 1)][:, 0]
+    np.testing.assert_allclose(fdelta1, [NAN, NAN, NAN, NAN, 0.0, 0.0, 0.0, 0.0], atol=1e-18, equal_nan=True)
+
+
+def test_the_listing_rule_changes_nothing_for_a_coin_listed_before_the_panel_and_a_coin_with_no_bar_has_no_level() -> (
+    None
+):
+    n_days = 40
+    absent = np.zeros((n_days, 3), dtype=bool)
+    absent[:, 2] = True  # no bar on the panel at all
+    panel = make_panel(("AAAUSDT", "BBBUSDT", "CCCUSDT"), n_days, seed=2, absent=absent)
+    rng = np.random.default_rng(5)
+    sums = rng.normal(0.0, 3e-4, (n_days, 3))
+    inp = dummy_inputs(panel, funding_sum=sums)
+    scores = feat.scores_from_daily(inp, names=("fund", "fdelta"))
+    for length in (1, 7, 30):
+        fund = scores.matrices[("fund", length)]
+        for t in range(n_days):
+            for i in (0, 1):
+                want = sums[t - length + 1 : t + 1, i].mean() if t - length + 1 >= 0 else NAN
+                assert (math.isnan(fund[t, i]) and math.isnan(want)) or fund[t, i] == pytest.approx(want, rel=1e-12)
+        assert np.isnan(fund[:, 2]).all() and np.isnan(scores.matrices[("fdelta", length)][:, 2]).all()
+    # fdelta exists at 2L - 1 days from the start for a coin that was listed before the panel
+    assert np.isfinite(scores.matrices[("fdelta", 7)][13, 0]) and np.isnan(scores.matrices[("fdelta", 7)][12, 0])
 
 
 def test_funding_gap_info_overrides_the_reference_bars_and_a_coin_without_a_frame_has_no_cover() -> None:
@@ -709,13 +762,58 @@ def test_funding_gap_info_overrides_the_reference_bars_and_a_coin_without_a_fram
     funding = feat.funding_daily(frames, panel)
     assert funding.ok[:, 0].all() and not funding.ok[:, 1].any()
     assert dict(funding.gaps["BBBUSDT"])["b"] == 1
-    # reference bars that start two days later leave the first two days uncovered
-    shifted = feat.funding_daily(frames, panel, {"AAAUSDT": (D0 + 2 * DAY, D0 + 6 * DAY)})
-    assert shifted.ok[:, 0].tolist() == [False, False, True, True, True, True]
+    # reference bars that end earlier (the last close at day 4) move the end gap: three settlements stop at day 2
+    short = {"AAAUSDT": funding_frame(times[:9], [0.0001] * 9)}
+    assert feat.funding_daily(short, panel).ok[:, 0].tolist() == [True, True, True, False, False, False]
+    shifted = feat.funding_daily(short, panel, {"AAAUSDT": (D0, D0 + 4 * DAY)})
+    assert shifted.ok[:, 0].tolist() == [True, True, True, False, False, True]
     with pytest.raises(ValueError, match="column"):
         feat.funding_daily({"AAAUSDT": pd.DataFrame({"time": [D0], "rate": [0.0]})}, panel)
     with pytest.raises(ValueError, match="finite"):
         feat.funding_daily({"AAAUSDT": funding_frame([D0], [math.nan])}, panel)
+
+
+def test_funding_daily_refuses_a_settlement_of_2025_and_accepts_the_last_allowed_one() -> None:
+    n_days = 3
+    base = EXPLORE_END_MS - n_days * DAY
+    panel = replace_panel(make_panel(("AAAUSDT",), n_days, seed=0), days=base + np.arange(n_days, dtype=np.int64) * DAY)
+    times = [base + k * 8 * HOUR for k in range(n_days * 3)]
+    assert round_hour(times[-1]) == EXPLORE_END_MS - 8 * HOUR
+    allowed = [*times, EXPLORE_END_MS - HOUR + 5]  # rounds to 2024-12-31 23:00 UTC
+    funding = feat.funding_daily({"AAAUSDT": funding_frame(allowed, [0.0001] * len(allowed))}, panel)
+    assert funding.sums[-1, 0] == pytest.approx(0.0004)
+    late = [*times, 1_735_689_600_000]  # 2025-01-01 00:00 UTC
+    with pytest.raises(ValueError, match="2025"):
+        feat.funding_daily({"AAAUSDT": funding_frame(late, [0.0001] * len(late))}, panel)
+    rounds_up = [*times, EXPLORE_END_MS - 20 * 60_000]  # 23:40 on 2024-12-31 rounds to 2025-01-01 00:00
+    with pytest.raises(ValueError, match="2025"):
+        feat.funding_daily({"AAAUSDT": funding_frame(rounds_up, [0.0001] * len(rounds_up))}, panel)
+
+
+def test_a_panel_with_a_day_at_or_after_2025_is_refused_by_every_entry_point() -> None:
+    n_days = 3
+    ok_days = EXPLORE_END_MS - n_days * DAY + np.arange(n_days, dtype=np.int64) * DAY
+    late_days = ok_days + DAY  # the last day opens at 2025-01-01 00:00 UTC
+    assert int(ok_days[-1]) == EXPLORE_END_MS - DAY and int(late_days[-1]) == EXPLORE_END_MS
+    good = replace_panel(make_panel(("AAAUSDT",), n_days, seed=0), days=ok_days)
+    bad = replace_panel(make_panel(("AAAUSDT",), n_days, seed=0), days=late_days)
+    feat.decision_instants(ok_days)
+    feat.funding_daily({}, good)
+    dummy_inputs(good)
+    with pytest.raises(ValueError, match="2025"):
+        feat.decision_instants(late_days)
+    with pytest.raises(ValueError, match="2025"):
+        feat.metrics_cutoffs(late_days)
+    with pytest.raises(ValueError, match="2025"):
+        feat.locked_metrics_days([], ("AAAUSDT",), late_days)
+    with pytest.raises(ValueError, match="2025"):
+        feat.coin_daily_metrics(metrics_frame(np.empty(0, dtype=np.int64)), late_days)
+    with pytest.raises(ValueError, match="2025"):
+        feat.funding_daily({}, bad)
+    with pytest.raises(ValueError, match="2025"):
+        feat.spot_close_matrix({}, {}, bad)
+    with pytest.raises(ValueError, match="2025"):
+        dummy_inputs(bad)
 
 
 # The two layers together against a direct computation on rows (the specification's unit test)
@@ -818,7 +916,7 @@ def test_the_two_layers_equal_a_direct_computation_on_rows() -> None:
     funding = feat.funding_daily(funding_frames, panel)
     assert not funding.ok[20, 0] and funding.ok[19, 0] and funding.ok[21, 0]
     assert dict(funding.gaps["AAAUSDT"]) == {"a": 1, "b": 0, "c": 0}
-    assert not funding.ok[:3, 2].any() and funding.ok[3:, 2].all()
+    assert funding.ok[:, 2].all()  # the listing rule is layer 2's, not a coverage flag
     spot = feat.spot_close_matrix(world["spot_frames"], pairs, panel)  # type: ignore[arg-type]
     assert math.isnan(spot[7, 0]) and math.isnan(spot[9, 1]) and np.isnan(spot[:, 2]).all()
     inp = feat.daily_inputs(panel, spot, feat.multiplier_vector(pairs, symbols), daily, funding)
