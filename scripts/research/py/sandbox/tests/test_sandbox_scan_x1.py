@@ -216,8 +216,8 @@ def test_the_registry_entry_validates_and_names_the_study() -> None:
 def test_the_planned_count_is_5369_and_x1_is_not_counted_twice(tmp_path: Path) -> None:
     registry, briefs = scan.planned_parts()
 
-    assert registry == {"m1_atlas": 52, STUDY: 3_370}
-    assert briefs == {"t1_time_series": 675, "c1m_carry_positioning": 1_272}
+    assert registry == {"m1_atlas": 52, STUDY: 3_370, "t1_time_series": 675}
+    assert briefs == {"c1m_carry_positioning": 1_272}
     assert sum(registry.values()) + sum(briefs.values()) == 5_369
     assert scan.trials_of(tmp_path) == (5_369, 5_369, 0)
     assert scan.PLANNED_BRIEFS == briefs
