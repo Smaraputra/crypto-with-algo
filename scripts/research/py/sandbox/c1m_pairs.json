@@ -1,0 +1,2640 @@
+{
+ "counts": {
+  "nameOnly": 27,
+  "pairs": 345,
+  "prefix": 7,
+  "same": 338,
+  "unpaired": 51,
+  "unpairedByReason": {
+   "base asset mismatch": 0,
+   "no overlapping daily bars": 0,
+   "no spot symbol with a file before 2025": 51
+  }
+ },
+ "pairs": [
+  {
+   "kind": "prefix",
+   "multiplier": 1000,
+   "nameOnly": false,
+   "perp": "1000BONKUSDT",
+   "spot": "BONKUSDT"
+  },
+  {
+   "kind": "prefix",
+   "multiplier": 1000,
+   "nameOnly": true,
+   "perp": "1000BTTCUSDT",
+   "spot": "BTTCUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "1000CATUSDT",
+   "spot": "1000CATUSDT"
+  },
+  {
+   "kind": "prefix",
+   "multiplier": 1000,
+   "nameOnly": false,
+   "perp": "1000FLOKIUSDT",
+   "spot": "FLOKIUSDT"
+  },
+  {
+   "kind": "prefix",
+   "multiplier": 1000,
+   "nameOnly": false,
+   "perp": "1000LUNCUSDT",
+   "spot": "LUNCUSDT"
+  },
+  {
+   "kind": "prefix",
+   "multiplier": 1000,
+   "nameOnly": false,
+   "perp": "1000PEPEUSDT",
+   "spot": "PEPEUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "1000SATSUSDT",
+   "spot": "1000SATSUSDT"
+  },
+  {
+   "kind": "prefix",
+   "multiplier": 1000,
+   "nameOnly": false,
+   "perp": "1000SHIBUSDT",
+   "spot": "SHIBUSDT"
+  },
+  {
+   "kind": "prefix",
+   "multiplier": 1000,
+   "nameOnly": false,
+   "perp": "1000XECUSDT",
+   "spot": "XECUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "1INCHUSDT",
+   "spot": "1INCHUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "1MBABYDOGEUSDT",
+   "spot": "1MBABYDOGEUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "AAVEUSDT",
+   "spot": "AAVEUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "ACEUSDT",
+   "spot": "ACEUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "ACHUSDT",
+   "spot": "ACHUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "ACTUSDT",
+   "spot": "ACTUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "ACXUSDT",
+   "spot": "ACXUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "ADAUSDT",
+   "spot": "ADAUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": true,
+   "perp": "AERGOUSDT",
+   "spot": "AERGOUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "AEVOUSDT",
+   "spot": "AEVOUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "AGIXUSDT",
+   "spot": "AGIXUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "AGLDUSDT",
+   "spot": "AGLDUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "AIUSDT",
+   "spot": "AIUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": true,
+   "perp": "AKROUSDT",
+   "spot": "AKROUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "ALGOUSDT",
+   "spot": "ALGOUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "ALICEUSDT",
+   "spot": "ALICEUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "ALPACAUSDT",
+   "spot": "ALPACAUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "ALPHAUSDT",
+   "spot": "ALPHAUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "ALTUSDT",
+   "spot": "ALTUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "AMBUSDT",
+   "spot": "AMBUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": true,
+   "perp": "ANCUSDT",
+   "spot": "ANCUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "ANKRUSDT",
+   "spot": "ANKRUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": true,
+   "perp": "ANTUSDT",
+   "spot": "ANTUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "APEUSDT",
+   "spot": "APEUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "API3USDT",
+   "spot": "API3USDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "APTUSDT",
+   "spot": "APTUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "ARBUSDT",
+   "spot": "ARBUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "ARKMUSDT",
+   "spot": "ARKMUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "ARKUSDT",
+   "spot": "ARKUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "ARPAUSDT",
+   "spot": "ARPAUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "ARUSDT",
+   "spot": "ARUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "ASTRUSDT",
+   "spot": "ASTRUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "ATAUSDT",
+   "spot": "ATAUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "ATOMUSDT",
+   "spot": "ATOMUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "AUCTIONUSDT",
+   "spot": "AUCTIONUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": true,
+   "perp": "AUDIOUSDT",
+   "spot": "AUDIOUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "AVAUSDT",
+   "spot": "AVAUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "AVAXUSDT",
+   "spot": "AVAXUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "AXLUSDT",
+   "spot": "AXLUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "AXSUSDT",
+   "spot": "AXSUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "BADGERUSDT",
+   "spot": "BADGERUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "BAKEUSDT",
+   "spot": "BAKEUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "BALUSDT",
+   "spot": "BALUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "BANANAUSDT",
+   "spot": "BANANAUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "BANDUSDT",
+   "spot": "BANDUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "BATUSDT",
+   "spot": "BATUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "BBUSDT",
+   "spot": "BBUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "BCHUSDT",
+   "spot": "BCHUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "BEAMXUSDT",
+   "spot": "BEAMXUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "BELUSDT",
+   "spot": "BELUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "BICOUSDT",
+   "spot": "BICOUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "BLURUSDT",
+   "spot": "BLURUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "BLZUSDT",
+   "spot": "BLZUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "BNBUSDT",
+   "spot": "BNBUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "BNTUSDT",
+   "spot": "BNTUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "BNXUSDT",
+   "spot": "BNXUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "BOMEUSDT",
+   "spot": "BOMEUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "BONDUSDT",
+   "spot": "BONDUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "BSWUSDT",
+   "spot": "BSWUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": true,
+   "perp": "BTCSTUSDT",
+   "spot": "BTCSTUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "BTCUSDT",
+   "spot": "BTCUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": true,
+   "perp": "BTSUSDT",
+   "spot": "BTSUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": true,
+   "perp": "BTTUSDT",
+   "spot": "BTTUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": true,
+   "perp": "BZRXUSDT",
+   "spot": "BZRXUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "C98USDT",
+   "spot": "C98USDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "CAKEUSDT",
+   "spot": "CAKEUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "CATIUSDT",
+   "spot": "CATIUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "CELOUSDT",
+   "spot": "CELOUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "CELRUSDT",
+   "spot": "CELRUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "CETUSUSDT",
+   "spot": "CETUSUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "CFXUSDT",
+   "spot": "CFXUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "CHESSUSDT",
+   "spot": "CHESSUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "CHRUSDT",
+   "spot": "CHRUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "CHZUSDT",
+   "spot": "CHZUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "CKBUSDT",
+   "spot": "CKBUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": true,
+   "perp": "COCOSUSDT",
+   "spot": "COCOSUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "COMBOUSDT",
+   "spot": "COMBOUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "COMPUSDT",
+   "spot": "COMPUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "COSUSDT",
+   "spot": "COSUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "COTIUSDT",
+   "spot": "COTIUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "COWUSDT",
+   "spot": "COWUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "CRVUSDT",
+   "spot": "CRVUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "CTKUSDT",
+   "spot": "CTKUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "CTSIUSDT",
+   "spot": "CTSIUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "CVCUSDT",
+   "spot": "CVCUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "CVXUSDT",
+   "spot": "CVXUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "CYBERUSDT",
+   "spot": "CYBERUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "DARUSDT",
+   "spot": "DARUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "DASHUSDT",
+   "spot": "DASHUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "DEGOUSDT",
+   "spot": "DEGOUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "DENTUSDT",
+   "spot": "DENTUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "DEXEUSDT",
+   "spot": "DEXEUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "DFUSDT",
+   "spot": "DFUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "DGBUSDT",
+   "spot": "DGBUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "DIAUSDT",
+   "spot": "DIAUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": true,
+   "perp": "DODOUSDT",
+   "spot": "DODOUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "DOGEUSDT",
+   "spot": "DOGEUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "DOGSUSDT",
+   "spot": "DOGSUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "DOTUSDT",
+   "spot": "DOTUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "DUSKUSDT",
+   "spot": "DUSKUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "DYDXUSDT",
+   "spot": "DYDXUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "DYMUSDT",
+   "spot": "DYMUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "EDUUSDT",
+   "spot": "EDUUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "EGLDUSDT",
+   "spot": "EGLDUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "EIGENUSDT",
+   "spot": "EIGENUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "ENAUSDT",
+   "spot": "ENAUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "ENJUSDT",
+   "spot": "ENJUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "ENSUSDT",
+   "spot": "ENSUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": true,
+   "perp": "EOSUSDT",
+   "spot": "EOSUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "ETCUSDT",
+   "spot": "ETCUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "ETHFIUSDT",
+   "spot": "ETHFIUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "ETHUSDT",
+   "spot": "ETHUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "FETUSDT",
+   "spot": "FETUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "FIDAUSDT",
+   "spot": "FIDAUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "FILUSDT",
+   "spot": "FILUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "FIOUSDT",
+   "spot": "FIOUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "FLMUSDT",
+   "spot": "FLMUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "FLOWUSDT",
+   "spot": "FLOWUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "FLUXUSDT",
+   "spot": "FLUXUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": true,
+   "perp": "FRONTUSDT",
+   "spot": "FRONTUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "FTMUSDT",
+   "spot": "FTMUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "FTTUSDT",
+   "spot": "FTTUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "FXSUSDT",
+   "spot": "FXSUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "GALAUSDT",
+   "spot": "GALAUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": true,
+   "perp": "GALUSDT",
+   "spot": "GALUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "GASUSDT",
+   "spot": "GASUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "GHSTUSDT",
+   "spot": "GHSTUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "GLMRUSDT",
+   "spot": "GLMRUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "GLMUSDT",
+   "spot": "GLMUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "GMTUSDT",
+   "spot": "GMTUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "GMXUSDT",
+   "spot": "GMXUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "GRTUSDT",
+   "spot": "GRTUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "GTCUSDT",
+   "spot": "GTCUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "GUSDT",
+   "spot": "GUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "HBARUSDT",
+   "spot": "HBARUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "HFTUSDT",
+   "spot": "HFTUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "HIFIUSDT",
+   "spot": "HIFIUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "HIGHUSDT",
+   "spot": "HIGHUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "HIVEUSDT",
+   "spot": "HIVEUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "HMSTRUSDT",
+   "spot": "HMSTRUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": true,
+   "perp": "HNTUSDT",
+   "spot": "HNTUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "HOOKUSDT",
+   "spot": "HOOKUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "HOTUSDT",
+   "spot": "HOTUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "ICPUSDT",
+   "spot": "ICPUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "ICXUSDT",
+   "spot": "ICXUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "IDEXUSDT",
+   "spot": "IDEXUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "IDUSDT",
+   "spot": "IDUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "ILVUSDT",
+   "spot": "ILVUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "IMXUSDT",
+   "spot": "IMXUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "INJUSDT",
+   "spot": "INJUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "IOSTUSDT",
+   "spot": "IOSTUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "IOTAUSDT",
+   "spot": "IOTAUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "IOTXUSDT",
+   "spot": "IOTXUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "IOUSDT",
+   "spot": "IOUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "JASMYUSDT",
+   "spot": "JASMYUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "JOEUSDT",
+   "spot": "JOEUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "JTOUSDT",
+   "spot": "JTOUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "JUPUSDT",
+   "spot": "JUPUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "KAIAUSDT",
+   "spot": "KAIAUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "KAVAUSDT",
+   "spot": "KAVAUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "KDAUSDT",
+   "spot": "KDAUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": true,
+   "perp": "KEEPUSDT",
+   "spot": "KEEPUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "KEYUSDT",
+   "spot": "KEYUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "KLAYUSDT",
+   "spot": "KLAYUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "KNCUSDT",
+   "spot": "KNCUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "KSMUSDT",
+   "spot": "KSMUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "LDOUSDT",
+   "spot": "LDOUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": true,
+   "perp": "LENDUSDT",
+   "spot": "LENDUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "LEVERUSDT",
+   "spot": "LEVERUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "LINAUSDT",
+   "spot": "LINAUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "LINKUSDT",
+   "spot": "LINKUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "LISTAUSDT",
+   "spot": "LISTAUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "LITUSDT",
+   "spot": "LITUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "LOKAUSDT",
+   "spot": "LOKAUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "LOOMUSDT",
+   "spot": "LOOMUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "LPTUSDT",
+   "spot": "LPTUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "LQTYUSDT",
+   "spot": "LQTYUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "LRCUSDT",
+   "spot": "LRCUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "LSKUSDT",
+   "spot": "LSKUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "LTCUSDT",
+   "spot": "LTCUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "LUMIAUSDT",
+   "spot": "LUMIAUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": true,
+   "perp": "LUNAUSDT",
+   "spot": "LUNAUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "MAGICUSDT",
+   "spot": "MAGICUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "MANAUSDT",
+   "spot": "MANAUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "MANTAUSDT",
+   "spot": "MANTAUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "MASKUSDT",
+   "spot": "MASKUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": true,
+   "perp": "MATICUSDT",
+   "spot": "MATICUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "MAVUSDT",
+   "spot": "MAVUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": true,
+   "perp": "MBLUSDT",
+   "spot": "MBLUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "MBOXUSDT",
+   "spot": "MBOXUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "MDTUSDT",
+   "spot": "MDTUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "MEMEUSDT",
+   "spot": "MEMEUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "METISUSDT",
+   "spot": "METISUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "MEUSDT",
+   "spot": "MEUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "MINAUSDT",
+   "spot": "MINAUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "MKRUSDT",
+   "spot": "MKRUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "MOVEUSDT",
+   "spot": "MOVEUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "MOVRUSDT",
+   "spot": "MOVRUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "MTLUSDT",
+   "spot": "MTLUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "NEARUSDT",
+   "spot": "NEARUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "NEIROUSDT",
+   "spot": "NEIROUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "NEOUSDT",
+   "spot": "NEOUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "NFPUSDT",
+   "spot": "NFPUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "NKNUSDT",
+   "spot": "NKNUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "NMRUSDT",
+   "spot": "NMRUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "NOTUSDT",
+   "spot": "NOTUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "NTRNUSDT",
+   "spot": "NTRNUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "NULSUSDT",
+   "spot": "NULSUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": true,
+   "perp": "NUUSDT",
+   "spot": "NUUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "OCEANUSDT",
+   "spot": "OCEANUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "OGNUSDT",
+   "spot": "OGNUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "OMGUSDT",
+   "spot": "OMGUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "OMNIUSDT",
+   "spot": "OMNIUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "OMUSDT",
+   "spot": "OMUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "ONEUSDT",
+   "spot": "ONEUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "ONGUSDT",
+   "spot": "ONGUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "ONTUSDT",
+   "spot": "ONTUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "OPUSDT",
+   "spot": "OPUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "ORCAUSDT",
+   "spot": "ORCAUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "ORDIUSDT",
+   "spot": "ORDIUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "OXTUSDT",
+   "spot": "OXTUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "PENDLEUSDT",
+   "spot": "PENDLEUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "PENGUUSDT",
+   "spot": "PENGUUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "PEOPLEUSDT",
+   "spot": "PEOPLEUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "PERPUSDT",
+   "spot": "PERPUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "PHAUSDT",
+   "spot": "PHAUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "PHBUSDT",
+   "spot": "PHBUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "PIXELUSDT",
+   "spot": "PIXELUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "PNUTUSDT",
+   "spot": "PNUTUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "POLUSDT",
+   "spot": "POLUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "POLYXUSDT",
+   "spot": "POLYXUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "PORTALUSDT",
+   "spot": "PORTALUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "POWRUSDT",
+   "spot": "POWRUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "PYTHUSDT",
+   "spot": "PYTHUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "QNTUSDT",
+   "spot": "QNTUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "QTUMUSDT",
+   "spot": "QTUMUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "QUICKUSDT",
+   "spot": "QUICKUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "RADUSDT",
+   "spot": "RADUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "RAREUSDT",
+   "spot": "RAREUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "RAYUSDT",
+   "spot": "RAYUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "RDNTUSDT",
+   "spot": "RDNTUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "REEFUSDT",
+   "spot": "REEFUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "REIUSDT",
+   "spot": "REIUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "RENDERUSDT",
+   "spot": "RENDERUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "RENUSDT",
+   "spot": "RENUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "REZUSDT",
+   "spot": "REZUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "RIFUSDT",
+   "spot": "RIFUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "RLCUSDT",
+   "spot": "RLCUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": true,
+   "perp": "RNDRUSDT",
+   "spot": "RNDRUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "RONINUSDT",
+   "spot": "RONINUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "ROSEUSDT",
+   "spot": "ROSEUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "RPLUSDT",
+   "spot": "RPLUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "RSRUSDT",
+   "spot": "RSRUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "RUNEUSDT",
+   "spot": "RUNEUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "RVNUSDT",
+   "spot": "RVNUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "SAGAUSDT",
+   "spot": "SAGAUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "SANDUSDT",
+   "spot": "SANDUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "SANTOSUSDT",
+   "spot": "SANTOSUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "SCRTUSDT",
+   "spot": "SCRTUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "SCRUSDT",
+   "spot": "SCRUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "SCUSDT",
+   "spot": "SCUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "SEIUSDT",
+   "spot": "SEIUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "SFPUSDT",
+   "spot": "SFPUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "SKLUSDT",
+   "spot": "SKLUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "SLPUSDT",
+   "spot": "SLPUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "SNTUSDT",
+   "spot": "SNTUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "SNXUSDT",
+   "spot": "SNXUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "SOLUSDT",
+   "spot": "SOLUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "SPELLUSDT",
+   "spot": "SPELLUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": true,
+   "perp": "SRMUSDT",
+   "spot": "SRMUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "SSVUSDT",
+   "spot": "SSVUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "STEEMUSDT",
+   "spot": "STEEMUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "STGUSDT",
+   "spot": "STGUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "STMXUSDT",
+   "spot": "STMXUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "STORJUSDT",
+   "spot": "STORJUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "STPTUSDT",
+   "spot": "STPTUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "STRAXUSDT",
+   "spot": "STRAXUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "STRKUSDT",
+   "spot": "STRKUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "STXUSDT",
+   "spot": "STXUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "SUIUSDT",
+   "spot": "SUIUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "SUNUSDT",
+   "spot": "SUNUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "SUPERUSDT",
+   "spot": "SUPERUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "SUSHIUSDT",
+   "spot": "SUSHIUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": true,
+   "perp": "SXPUSDT",
+   "spot": "SXPUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "SYNUSDT",
+   "spot": "SYNUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "SYSUSDT",
+   "spot": "SYSUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "TAOUSDT",
+   "spot": "TAOUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "THETAUSDT",
+   "spot": "THETAUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "THEUSDT",
+   "spot": "THEUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "TIAUSDT",
+   "spot": "TIAUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "TLMUSDT",
+   "spot": "TLMUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "TNSRUSDT",
+   "spot": "TNSRUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": true,
+   "perp": "TOMOUSDT",
+   "spot": "TOMOUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "TONUSDT",
+   "spot": "TONUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "TRBUSDT",
+   "spot": "TRBUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "TROYUSDT",
+   "spot": "TROYUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "TRUUSDT",
+   "spot": "TRUUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "TRXUSDT",
+   "spot": "TRXUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "TURBOUSDT",
+   "spot": "TURBOUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "TUSDT",
+   "spot": "TUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "TWTUSDT",
+   "spot": "TWTUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "UMAUSDT",
+   "spot": "UMAUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "UNFIUSDT",
+   "spot": "UNFIUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "UNIUSDT",
+   "spot": "UNIUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "USDCUSDT",
+   "spot": "USDCUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "USTCUSDT",
+   "spot": "USTCUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "USUALUSDT",
+   "spot": "USUALUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "VANAUSDT",
+   "spot": "VANAUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "VANRYUSDT",
+   "spot": "VANRYUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "VELODROMEUSDT",
+   "spot": "VELODROMEUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "VETUSDT",
+   "spot": "VETUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "VIDTUSDT",
+   "spot": "VIDTUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "VOXELUSDT",
+   "spot": "VOXELUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "WAVESUSDT",
+   "spot": "WAVESUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "WAXPUSDT",
+   "spot": "WAXPUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "WIFUSDT",
+   "spot": "WIFUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "WLDUSDT",
+   "spot": "WLDUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "WOOUSDT",
+   "spot": "WOOUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "WUSDT",
+   "spot": "WUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "XAIUSDT",
+   "spot": "XAIUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "XEMUSDT",
+   "spot": "XEMUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "XLMUSDT",
+   "spot": "XLMUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "XMRUSDT",
+   "spot": "XMRUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "XRPUSDT",
+   "spot": "XRPUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "XTZUSDT",
+   "spot": "XTZUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "XVGUSDT",
+   "spot": "XVGUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "XVSUSDT",
+   "spot": "XVSUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": true,
+   "perp": "YFIIUSDT",
+   "spot": "YFIIUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "YFIUSDT",
+   "spot": "YFIUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "YGGUSDT",
+   "spot": "YGGUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "ZECUSDT",
+   "spot": "ZECUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "ZENUSDT",
+   "spot": "ZENUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "ZILUSDT",
+   "spot": "ZILUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "ZKUSDT",
+   "spot": "ZKUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "ZROUSDT",
+   "spot": "ZROUSDT"
+  },
+  {
+   "kind": "same",
+   "multiplier": 1,
+   "nameOnly": false,
+   "perp": "ZRXUSDT",
+   "spot": "ZRXUSDT"
+  }
+ ],
+ "pairsCsvSha256": "8662dc4a7b19ca331d6581fd8b9014e3b0ea79d75254b4274ebc17608b656566",
+ "perpExchangeInfoSha256": "d06adf1353400395f7c33a8507b2c236e55d891979bfc8ed7ac34813a502763f",
+ "rule": "names and dates only, see C1m brief draft 4, section Pairs of perp and spot",
+ "unpaired": [
+  {
+   "perp": "1000000MOGUSDT",
+   "reason": "no spot symbol with a file before 2025"
+  },
+  {
+   "perp": "1000CHEEMSUSDT",
+   "reason": "no spot symbol with a file before 2025"
+  },
+  {
+   "perp": "1000RATSUSDT",
+   "reason": "no spot symbol with a file before 2025"
+  },
+  {
+   "perp": "1000WHYUSDT",
+   "reason": "no spot symbol with a file before 2025"
+  },
+  {
+   "perp": "1000XUSDT",
+   "reason": "no spot symbol with a file before 2025"
+  },
+  {
+   "perp": "AEROUSDT",
+   "reason": "no spot symbol with a file before 2025"
+  },
+  {
+   "perp": "AIXBTUSDT",
+   "reason": "no spot symbol with a file before 2025"
+  },
+  {
+   "perp": "AKTUSDT",
+   "reason": "no spot symbol with a file before 2025"
+  },
+  {
+   "perp": "BANUSDT",
+   "reason": "no spot symbol with a file before 2025"
+  },
+  {
+   "perp": "BIGTIMEUSDT",
+   "reason": "no spot symbol with a file before 2025"
+  },
+  {
+   "perp": "BLUEBIRDUSDT",
+   "reason": "no spot symbol with a file before 2025"
+  },
+  {
+   "perp": "BRETTUSDT",
+   "reason": "no spot symbol with a file before 2025"
+  },
+  {
+   "perp": "BSVUSDT",
+   "reason": "no spot symbol with a file before 2025"
+  },
+  {
+   "perp": "BTCDOMUSDT",
+   "reason": "no spot symbol with a file before 2025"
+  },
+  {
+   "perp": "CGPTUSDT",
+   "reason": "no spot symbol with a file before 2025"
+  },
+  {
+   "perp": "CHILLGUYUSDT",
+   "reason": "no spot symbol with a file before 2025"
+  },
+  {
+   "perp": "DEFIUSDT",
+   "reason": "no spot symbol with a file before 2025"
+  },
+  {
+   "perp": "DEGENUSDT",
+   "reason": "no spot symbol with a file before 2025"
+  },
+  {
+   "perp": "DODOXUSDT",
+   "reason": "no spot symbol with a file before 2025"
+  },
+  {
+   "perp": "DOTECOUSDT",
+   "reason": "no spot symbol with a file before 2025"
+  },
+  {
+   "perp": "DRIFTUSDT",
+   "reason": "no spot symbol with a file before 2025"
+  },
+  {
+   "perp": "ETHWUSDT",
+   "reason": "no spot symbol with a file before 2025"
+  },
+  {
+   "perp": "FARTCOINUSDT",
+   "reason": "no spot symbol with a file before 2025"
+  },
+  {
+   "perp": "FOOTBALLUSDT",
+   "reason": "no spot symbol with a file before 2025"
+  },
+  {
+   "perp": "GOATUSDT",
+   "reason": "no spot symbol with a file before 2025"
+  },
+  {
+   "perp": "GRASSUSDT",
+   "reason": "no spot symbol with a file before 2025"
+  },
+  {
+   "perp": "HIPPOUSDT",
+   "reason": "no spot symbol with a file before 2025"
+  },
+  {
+   "perp": "KASUSDT",
+   "reason": "no spot symbol with a file before 2025"
+  },
+  {
+   "perp": "KMNOUSDT",
+   "reason": "no spot symbol with a file before 2025"
+  },
+  {
+   "perp": "KOMAUSDT",
+   "reason": "no spot symbol with a file before 2025"
+  },
+  {
+   "perp": "LUNA2USDT",
+   "reason": "no spot symbol with a file before 2025"
+  },
+  {
+   "perp": "MAVIAUSDT",
+   "reason": "no spot symbol with a file before 2025"
+  },
+  {
+   "perp": "MEWUSDT",
+   "reason": "no spot symbol with a file before 2025"
+  },
+  {
+   "perp": "MOCAUSDT",
+   "reason": "no spot symbol with a file before 2025"
+  },
+  {
+   "perp": "MOODENGUSDT",
+   "reason": "no spot symbol with a file before 2025"
+  },
+  {
+   "perp": "MORPHOUSDT",
+   "reason": "no spot symbol with a file before 2025"
+  },
+  {
+   "perp": "MYROUSDT",
+   "reason": "no spot symbol with a file before 2025"
+  },
+  {
+   "perp": "NEIROETHUSDT",
+   "reason": "no spot symbol with a file before 2025"
+  },
+  {
+   "perp": "ONDOUSDT",
+   "reason": "no spot symbol with a file before 2025"
+  },
+  {
+   "perp": "ORBSUSDT",
+   "reason": "no spot symbol with a file before 2025"
+  },
+  {
+   "perp": "PONKEUSDT",
+   "reason": "no spot symbol with a file before 2025"
+  },
+  {
+   "perp": "POPCATUSDT",
+   "reason": "no spot symbol with a file before 2025"
+  },
+  {
+   "perp": "RAYSOLUSDT",
+   "reason": "no spot symbol with a file before 2025"
+  },
+  {
+   "perp": "SAFEUSDT",
+   "reason": "no spot symbol with a file before 2025"
+  },
+  {
+   "perp": "SLERFUSDT",
+   "reason": "no spot symbol with a file before 2025"
+  },
+  {
+   "perp": "SPXUSDT",
+   "reason": "no spot symbol with a file before 2025"
+  },
+  {
+   "perp": "SWELLUSDT",
+   "reason": "no spot symbol with a file before 2025"
+  },
+  {
+   "perp": "TOKENUSDT",
+   "reason": "no spot symbol with a file before 2025"
+  },
+  {
+   "perp": "UXLINKUSDT",
+   "reason": "no spot symbol with a file before 2025"
+  },
+  {
+   "perp": "VIRTUALUSDT",
+   "reason": "no spot symbol with a file before 2025"
+  },
+  {
+   "perp": "ZETAUSDT",
+   "reason": "no spot symbol with a file before 2025"
+  }
+ ]
+}
