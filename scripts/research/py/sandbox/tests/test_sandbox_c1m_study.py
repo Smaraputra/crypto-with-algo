@@ -25,7 +25,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from sandbox import EXPLORE_END_MS, HISTORY_END, book, c1m_cells, c1m_single, causality, runner, scan, x1_cells
+from sandbox import EXPLORE_END_MS, HISTORY_END, book, c1m_cells, c1m_single, causality, costs, runner, scan, x1_cells
 from sandbox import c1m_declaration as decl
 from sandbox import c1m_features as feat
 from sandbox.calibrate_x1 import code_digest
@@ -357,11 +357,9 @@ def test_c1m_workers_has_the_semantics_of_x1_workers(raw: str | None, monkeypatc
     assert m.WORKERS_ENV == "C1M_WORKERS"
     assert x1_cells.WORKERS_ENV == "X1_WORKERS"
     assert mine == outcome(x1_cells.WORKERS_ENV, x1_cells.worker_count)
-    assert mine == (1 if raw is None else mine)
-    if raw in ("3", "6"):
-        assert mine == int(raw)
-    if raw in ("7", "0", "01", "-1", "+2", "1.5", "", "two", " 2", "2 "):
-        assert mine == "refused"
+    # the expected value of every raw string is written out here, not derived from the call under test
+    expected: dict[str | None, int | str] = {None: 1, "1": 1, "3": 3, "6": 6}
+    assert mine == expected.get(raw, "refused")
 
 
 def test_a_bad_c1m_workers_is_refused_in_plan(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cut: None) -> None:
@@ -460,7 +458,10 @@ def test_the_signal_panel_is_the_ten_columns_and_refuses_a_missing_coin(world: W
         m.signal_panel(make_universe(without).panel)
 
 
-def test_the_signal_scores_equal_the_same_columns_of_the_scores_of_the_whole_panel(world: World) -> None:
+def test_on_the_plain_world_the_signal_scores_equal_the_same_columns_of_the_scores_of_the_whole_panel(
+    world: World,
+) -> None:
+    """The plain world has no listing, hole or gap among the ten coins: this is the baseline of the test below."""
     market = world.market
     at = [market.universe.panel.symbols.index(s) for s in SIGNAL_COINS]
     assert market.signal_inputs.panel.symbols == SIGNAL_COINS
@@ -468,6 +469,68 @@ def test_the_signal_scores_equal_the_same_columns_of_the_scores_of_the_whole_pan
     for key, matrix in market.signal_scores.matrices.items():
         np.testing.assert_array_equal(matrix, market.scores.matrices[key][:, at], err_msg=str(key))
     np.testing.assert_array_equal(market.signal_scores.basis_bound_days, market.scores.basis_bound_days[at])
+
+
+def perturbed_world() -> tuple[UniverseData, feat.DailyInputs, feat.FundingDaily]:
+    """A world in which the signal coins are not alike: SOLUSDT is listed 50 days late, ETHUSDT has 5 missing bars (days
+    100, 101, 200, 201 and 202) and BTCUSDT misses 6 settlements (days 100 and 101, a funding gap of kind a)."""
+    bars = make_bars()
+    bars["SOLUSDT"] = bars["SOLUSDT"].iloc[50:].reset_index(drop=True)
+    bars["ETHUSDT"] = bars["ETHUSDT"].drop(index=[100, 101, 200, 201, 202]).reset_index(drop=True)
+    funding = make_funding(bars)
+    btc_rows = np.flatnonzero((funding["BTCUSDT"]["time"] // DAY_MS - START_DAY).between(100, 101).to_numpy())
+    assert len(btc_rows) == 6
+    funding["BTCUSDT"] = funding["BTCUSDT"].drop(index=btc_rows).reset_index(drop=True)
+    universe = universe_from_frames(bars, funding, classes_sha256=HEX_A, exchange_info_sha256=HEX_B)
+    inputs, funding_daily = make_inputs(universe)
+    return universe, inputs, funding_daily
+
+
+def test_the_ten_coin_scores_recomputed_by_hand_equal_the_column_slices_of_the_full_scores_bit_for_bit() -> None:
+    """With a late listing, missing bars and a funding gap among the signal coins: the scores of the ten coins, built
+    here from hand-sliced inputs (not `signal_inputs`), equal the same columns of the scores of all 18 coins in every
+    finite value (the bytes) and in the places of the NaN, for each of the 27 matrices, and the market's own signal
+    scores are those too."""
+    universe, inputs, funding = perturbed_world()
+    panel = universe.panel
+    market = m.assemble_market(universe, feat.read_pairs(), inputs, COUNTS, funding.gaps)
+    at = [panel.symbols.index(s) for s in SIGNAL_COINS]
+    sub_panel = book.Panel(
+        days=panel.days.copy(),
+        symbols=SIGNAL_COINS,
+        open=panel.open[:, at],
+        high=panel.high[:, at],
+        low=panel.low[:, at],
+        close=panel.close[:, at],
+        volume=panel.volume[:, at],
+        quote_volume=panel.quote_volume[:, at],
+    )
+    sub = feat.DailyInputs(
+        panel=sub_panel,
+        spot_close=inputs.spot_close[:, at],
+        multiplier=inputs.multiplier[at],
+        oi=inputs.oi[:, at],
+        lnsum={c: inputs.lnsum[c][:, at] for c in feat.RATIO_COLUMNS},
+        lncount={c: inputs.lncount[c][:, at] for c in feat.RATIO_COLUMNS},
+        funding_sum=inputs.funding_sum[:, at],
+        funding_ok=inputs.funding_ok[:, at],
+    )
+    recomputed = feat.scores_from_daily(sub)
+    assert set(recomputed.matrices) == set(market.scores.matrices) and len(recomputed.matrices) == 27
+    for key, full in market.scores.matrices.items():
+        part = full[:, at]
+        for label, other in (("by hand", recomputed.matrices[key]), ("market", market.signal_scores.matrices[key])):
+            assert np.array_equal(np.isnan(part), np.isnan(other)), (key, label)
+            assert part[~np.isnan(part)].tobytes() == other[~np.isnan(other)].tobytes(), (key, label)
+    np.testing.assert_array_equal(recomputed.basis_bound_days, market.scores.basis_bound_days[at])
+    # the perturbations are really in the world, and show in the NaN of the scores that are compared
+    sol, eth, btc = (panel.symbols.index(s) for s in ("SOLUSDT", "ETHUSDT", "BTCUSDT"))
+    fund7 = market.scores.matrices[("fund", 7)]
+    assert np.isnan(fund7[:56, sol]).all() and np.isfinite(fund7[56:, sol]).all()  # the listing rule, 50 + 7 - 1
+    assert np.isnan(fund7[100:108, btc]).all() and np.isfinite(fund7[99, btc]) and np.isfinite(fund7[108, btc])
+    basis1 = market.scores.matrices[("basis", 1)]
+    assert np.isnan(basis1[[100, 101, 200, 201, 202], eth]).all() and np.isfinite(basis1[[99, 102, 203], eth]).all()
+    assert (~book.has_bar(panel)[:, eth]).sum() == 5 and (~inputs.funding_ok[:, btc]).sum() == 2
 
 
 def test_the_scores_are_those_of_layer_two_on_the_inputs(world: World) -> None:
@@ -547,6 +610,38 @@ def test_build_market_equals_the_three_loaders_and_passes_no_gap_info(
     np.testing.assert_array_equal(market.inputs.spot_close, feat.spot_close_matrix(spot, pairs, panel))
     np.testing.assert_array_equal(market.inputs.multiplier, feat.multiplier_vector(pairs, panel.symbols))
     assert market.inputs.panel is panel
+
+
+def test_the_market_funding_flags_equal_a_hand_computation_of_the_amendment_1_gap_rule() -> None:
+    """One coin (BTCUSDT) has 3 settlements missing in a row (the 08:00 and 16:00 settlements of day 100 and the 00:00
+    one of day 101). By the rule of Amendment 1 (a): the settlements around the hole are s1 = day 100 00:00 and
+    s2 = day 101 08:00, both of 8 hours, so the gap is [s1 + 8 h, s2 - 1 ms], which meets days 100 and 101 and no other
+    day. The coin's first settlement is at its first bar and its last one is the interval before the close of its last
+    bar, which is the one instant `last close` (kind c, which meets no day of the panel). A coin that is listed on day
+    f, with funding from its first bar, has no gap of kind b: the reference bar is its own first bar and not the
+    panel's. The hand values below are written from the rule and the frame, not read from the market."""
+    bars = make_bars()
+    funding = make_funding(bars)
+    rates_btc = funding["BTCUSDT"]["rate"].to_numpy().copy()
+    assert (funding["BTCUSDT"]["time"].iloc[300] - START_DAY * DAY_MS) == 100 * DAY_MS  # row 300 is day 100 00:00
+    funding["BTCUSDT"] = funding["BTCUSDT"].drop(index=[301, 302, 303]).reset_index(drop=True)
+    universe = universe_from_frames(bars, funding, classes_sha256=HEX_A, exchange_info_sha256=HEX_B)
+    panel = universe.panel
+    market = m.build_market(universe, feat.read_pairs(), make_spot(bars), {})
+    btc = panel.symbols.index("BTCUSDT")
+    expected_ok = np.ones(len(panel.days), dtype=bool)
+    expected_ok[[100, 101]] = False
+    np.testing.assert_array_equal(market.inputs.funding_ok[:, btc], expected_ok)
+    np.testing.assert_array_equal(market.inputs.funding_ok[:, [j for j in range(len(panel.symbols)) if j != btc]], True)
+    # the sums of the days around the hole are those of the settlements that exist
+    sums = market.inputs.funding_sum[:, btc]
+    assert sums[100] == rates_btc[300] and sums[101] == rates_btc[304] + rates_btc[305]
+    assert sums[99] == rates_btc[297] + rates_btc[298] + rates_btc[299]
+    # gaps by kind: one of kind a for BTCUSDT, and one of kind c (the closing instant) for each coin
+    assert dict(market.funding_gaps["BTCUSDT"]) == {"a": 1, "b": 0, "c": 1}
+    assert all(dict(counts) == {"a": 0, "b": 0, "c": 1} for s, counts in market.funding_gaps.items() if s != "BTCUSDT")
+    late = [s for s in EXTRA_COINS if int(bars[s]["openTime"].iloc[0]) > START_DAY * DAY_MS]
+    assert late and all(market.funding_gaps[s]["b"] == 0 for s in late)
 
 
 # 4b. The locked metrics files
@@ -869,27 +964,162 @@ def test_plan_reads_the_market_once_and_run_takes_it(
     assert calls == [1]
 
 
-# 6. Look-ahead case
+# 6. Look-ahead cases
+
+LAYER_2_CASE = "c1m-causal-scores"
+X1_CASE_NAMES = [c.name for c in x1_cells.causal_cases()]
 
 
-def test_the_look_ahead_case_passes_and_is_a_case_of_the_feature_layer() -> None:
+def case_named(name: str) -> causality.CausalCase:
+    return next(c for c in m.causal_cases(None) if c.name == name)
+
+
+def fails_the_check(case: causality.CausalCase, seed: int = 0) -> bool:
+    try:
+        causality.check_causal(case, seed=seed)
+    except causality.CausalityError:
+        return True
+    return False
+
+
+def test_the_look_ahead_cases_cover_layer_1_layer_2_the_single_coin_part_and_x1s_book_cases() -> None:
     cases = m.causal_cases(None)
-    assert [c.name for c in cases] == ["c1m-causal-scores"]
-    assert causality.check_all(cases, seed=1) == 1
-    out = cases[0].build(cases[0].frame.copy())
-    assert len(out) == len(cases[0].frame) and out.shape[1] == 27 * m.CAUSAL_COINS
+    names = [c.name for c in cases]
+    assert names == ["c1m-causal-metrics", LAYER_2_CASE, "c1m-causal-single", *X1_CASE_NAMES]
+    assert len(names) == 11 and len(set(names)) == 11 and len(X1_CASE_NAMES) == 8
+    # the run's own seed, and two others
+    for seed in (decl.MODULE_SEED, 0, 1):
+        assert causality.check_all(m.causal_cases(None), seed=seed) == 11
+    out = cases[1].build(cases[1].frame.copy())
+    assert len(out) == len(cases[1].frame) and out.shape[1] == 27 * m.CAUSAL_COINS
 
 
-def test_the_look_ahead_case_sees_a_look_ahead() -> None:
+def test_the_look_ahead_case_of_layer_2_sees_a_look_ahead() -> None:
     """A builder that reads the next row fails the same check (the case would not be a check otherwise)."""
 
     def leaky(frame: pd.DataFrame) -> pd.DataFrame:
         scores = m._score_columns(frame)
         return scores.assign(**{"lead": frame["close_0"].shift(-1)})
 
-    case = causality.CausalCase("leaky", leaky, m.causal_cases(None)[0].frame)
+    case = causality.CausalCase("leaky", leaky, case_named(LAYER_2_CASE).frame)
     with pytest.raises(causality.CausalityError):
         causality.check_causal(case)
+
+
+def test_a_look_ahead_in_a_layer_2_function_fails_its_case(monkeypatch: pytest.MonkeyPatch) -> None:
+    real = feat._window_mean
+
+    def ahead(a: np.ndarray, length: int) -> np.ndarray:
+        out = np.full(a.shape, np.nan)
+        out[:-1] = real(a, length)[1:]
+        return out
+
+    monkeypatch.setattr(feat, "_window_mean", ahead)
+    assert fails_the_check(case_named(LAYER_2_CASE))
+
+
+def test_the_layer_1_case_is_not_vacuous_and_its_first_cut_ends_one_row_after_a_cut_off() -> None:
+    case = case_named("c1m-causal-metrics")
+    frame = case.frame
+    out = case.build(frame.copy())
+    assert list(out.columns) == ["oi", *(f"{kind}_{c}" for c in feat.RATIO_COLUMNS for kind in ("lnsum", "lncount"))]
+    assert len(out) == len(frame) == 2882 and (np.diff(frame["time"].to_numpy()) > 0).all()
+    # the 288 rows before the first cut-off have no value, and every column takes several values over the later days
+    assert out.isna().all(axis=1).sum() == 288 and out.nunique().min() >= 5
+    times = frame["time"].to_numpy()
+
+    def cutoff_of_day(j: int) -> int:  # D(j) less the 1 hour lag, written out from the declaration
+        return (START_DAY + j) * DAY_MS + DAY_MS - 3_600_000
+
+    # a run of 15 rows up to the cut-off of day 6 is missing: the open interest of that day is older than 1 hour, so it
+    # has no value, while the ratio windows of that day still hold rows
+    first_after_day_6 = int(np.searchsorted(times, cutoff_of_day(6), side="right"))
+    assert times[first_after_day_6 - 1] == cutoff_of_day(6) - 15 * 300_000
+    assert np.isnan(out["oi"].iloc[first_after_day_6])
+    assert np.isfinite(out["lnsum_takerLongShortRatio"].iloc[first_after_day_6])
+    # the first cut of the check keeps the rows up to and including the cut-off row of day 4
+    first_cut = int(len(frame) * 0.5)
+    assert int(times[first_cut - 1]) == cutoff_of_day(m.METRICS_CAUSAL_CUT_DAY)
+    assert (times % 300_000 != 0).sum() == 3  # three off-grid rows, dropped by the builder
+
+
+def test_the_layer_1_case_catches_a_cut_off_one_row_later_and_one_day_later(monkeypatch: pytest.MonkeyPatch) -> None:
+    case = case_named("c1m-causal-metrics")
+    real = feat.metrics_cutoffs
+    for delta, label in ((300_000, "one row"), (DAY_MS, "one day")):
+        monkeypatch.setattr(feat, "metrics_cutoffs", lambda days, delta=delta: real(days) + delta)
+        assert fails_the_check(case), label
+    # a cut-off that is EARLIER reads less, never the future: the case does not reject every change
+    monkeypatch.setattr(feat, "metrics_cutoffs", lambda days: real(days) - 300_000)
+    assert not fails_the_check(case)
+
+
+def test_the_single_coin_case_is_not_vacuous() -> None:
+    case = case_named("c1m-causal-single")
+    out = case.build(case.frame.copy())
+    n = m.SINGLE_CAUSAL_COINS
+    assert out.shape == (m.SINGLE_CAUSAL_DAYS, 2 * 5 * n)
+    for tag, _ in m.SINGLE_CAUSAL_CELLS:
+        states = out[[f"{tag}_state_{i}" for i in range(n)]].to_numpy()
+        positions = out[[f"{tag}_pos_{i}" for i in range(n)]].to_numpy()
+        costs = out[[f"{tag}_cost_{i}" for i in range(n)]].to_numpy()
+        assert (states == 1).sum() > 40 and (states == -1).sum() > 40  # both signs, from day 250 on
+        assert (np.nan_to_num(positions) != 0.0).sum() > 100 and (np.nan_to_num(costs) > 0.0).sum() > 100
+        assert np.isnan(positions[:40, 2]).all() and np.isnan(positions[[200, 201, 202, 400], 1]).all()
+        assert (states[:250] == 0).all()
+    follow, fade = (out[[f"{tag}_state_{i}" for i in range(n)]].to_numpy() for tag, _ in m.SINGLE_CAUSAL_CELLS)
+    np.testing.assert_array_equal(follow, -fade)  # the fade cell is the mirror of the follow cell
+
+
+def test_a_look_ahead_in_the_bands_the_signal_or_the_position_fails_the_single_coin_case(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    case = case_named("c1m-causal-single")
+    bands, signal, hold = c1m_single.percentile_bands, c1m_single.signal_matrix, c1m_single._holding
+
+    def whole_sample_bands(values: np.ndarray, q: int) -> tuple[np.ndarray, np.ndarray]:
+        """Thresholds from the whole sample of each coin, which a later value moves."""
+        high, low = np.full(values.shape, np.nan), np.full(values.shape, np.nan)
+        for j in range(values.shape[1]):
+            held = values[np.isfinite(values[:, j]), j]
+            high[:, j], low[:, j] = np.percentile(held, [q, 100 - q])
+        return high, low
+
+    def next_day_signal(scores: Any, name: str, length: int) -> np.ndarray:
+        values = signal(scores, name, length)
+        out = np.full_like(values, np.nan)
+        out[:-1] = values[1:]
+        return out
+
+    def position_one_row_early(n: int, trades: pd.DataFrame) -> np.ndarray:
+        held = hold(n, trades)
+        out = held.copy()
+        out[:-1] = held[1:]
+        return out
+
+    for attribute, leak in (
+        ("percentile_bands", whole_sample_bands),
+        ("signal_matrix", next_day_signal),
+        ("_holding", position_one_row_early),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setattr(c1m_single, attribute, leak)
+            assert fails_the_check(case), attribute
+    assert not fails_the_check(case) and bands is c1m_single.percentile_bands
+
+
+def test_a_look_ahead_in_the_book_code_fails_the_book_cases_of_the_list(monkeypatch: pytest.MonkeyPatch) -> None:
+    real = book.signal
+
+    def ahead(panel: book.Panel, kind: str, L: int, S: int, **kw: Any) -> np.ndarray:
+        values = real(panel, kind, L, S, **kw)
+        out = np.full_like(values, np.nan)
+        out[:-1] = values[1:]
+        return out
+
+    monkeypatch.setattr(book, "signal", ahead)
+    failed = [c.name for c in m.causal_cases(None) if fails_the_check(c)]
+    assert {"x1-causal-ret-mom", "x1-causal-res-mom", "x1-causal-high-mom"} <= set(failed)
 
 
 # 7. Results
@@ -927,8 +1157,14 @@ def test_run_returns_a_result_for_every_planned_line_and_validate_results_passes
     runner.validate_results(ran.planned, ran.output.results)
     assert ran.output.artifacts == []  # brief 31d2 plugs the artifacts in
     assert all(isinstance(s, str) for s in (*ran.output.sections, *ran.output.header))
-    book_ids = [i for i in ids if i.startswith("c1m-") and not i.startswith("c1m-baseline")][:14]
-    assert all(ran.output.results[ids.index(i)].segments[0].label in ("book", "perp") for i in book_ids)
+    # one segment each, labelled `book` for a book line or control and `perp` for a single-coin line or its baseline
+    expected = {decl.line_id(line): "book" if isinstance(line, decl.C1mCell) else "perp" for line in cut_lines()}
+    expected.update({c: "perp" if c == decl.SINGLE_BASELINE_ID else "book" for c in CUT_CONTROLS})
+    assert set(expected) == set(ids)
+    for result in ran.output.results:
+        assert [segment.label for segment in result.segments] == [expected[result.record_id]], result.record_id
+    labels = [result.segments[0].label for result in ran.output.results]
+    assert (labels.count("book"), labels.count("perp")) == (14 + 2, 6 + 1)
 
 
 def result_of(ran: Ran, record_id: str) -> runner.Result:
@@ -1190,6 +1426,87 @@ def test_run_refuses_planned_records_that_are_not_the_lines_and_a_changed_hash(t
         m.run(other, planned)
 
 
+def run_with(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, **stubs: Any) -> None:
+    """Plan the cut run, replace the named engine calls of `m` by `stubs` (each gets the real result and returns the
+    one to use) and run it."""
+    context = make_context(make_config(tmp_path), tmp_path / "run")
+    planned = m.plan(context)
+    with monkeypatch.context() as patch:
+        for name, stub in stubs.items():
+            real = getattr(m, name)
+            patch.setattr(m, name, lambda *a, real=real, stub=stub, **k: stub(real(*a, **k)))
+        m.run(context, planned)
+
+
+def test_a_reordered_book_line_result_is_refused_with_the_first_difference(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cut: None
+) -> None:
+    def swap_first_two(results: list[Any]) -> list[Any]:
+        return [results[1], results[0], *results[2:]]
+
+    first, second = decl.line_id(cut_lines()[0]), decl.line_id(cut_lines()[1])
+    with pytest.raises(ValueError, match=rf"book lines: result 0 is '{second}', the plan has '{first}'"):
+        run_with(monkeypatch, tmp_path, score_book_part=swap_first_two)
+
+
+def test_a_reordered_book_control_result_is_refused_with_the_first_difference(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cut: None
+) -> None:
+    n_book = sum(isinstance(line, decl.C1mCell) for line in cut_lines())
+
+    def swap_controls(results: list[Any]) -> list[Any]:
+        return [*results[:n_book], results[n_book + 1], results[n_book]]
+
+    with pytest.raises(
+        ValueError, match=rf"book controls: result 0 is '{CUT_CONTROLS[1]}', the plan has '{CUT_CONTROLS[0]}'"
+    ):
+        run_with(monkeypatch, tmp_path, score_book_part=swap_controls)
+
+
+def test_a_result_that_moved_between_the_book_lines_and_the_controls_is_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cut: None
+) -> None:
+    n_book = sum(isinstance(line, decl.C1mCell) for line in cut_lines())
+
+    def control_first(results: list[Any]) -> list[Any]:
+        return [results[n_book], *results[:n_book], *results[n_book + 1 :]]
+
+    with pytest.raises(ValueError, match="book lines: result 0 is 'c1m-eqw-H7-U30'"):
+        run_with(monkeypatch, tmp_path, score_book_part=control_first)
+
+
+def test_a_missing_book_result_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cut: None) -> None:
+    with pytest.raises(ValueError, match=r"book part: 15 results for 16 planned"):
+        run_with(monkeypatch, tmp_path, score_book_part=lambda results: results[:-1])
+
+
+def test_a_reordered_single_coin_result_and_a_wrong_baseline_are_refused(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cut: None
+) -> None:
+    single = [line for line in cut_lines() if isinstance(line, decl.C1mSingleCell)]
+
+    def reverse(parts: tuple[list[Any], Any, Any]) -> tuple[list[Any], Any, Any]:
+        return list(reversed(parts[0])), parts[1], parts[2]
+
+    with pytest.raises(
+        ValueError,
+        match=rf"single-coin lines: result 0 is '{decl.line_id(single[-1])}', the plan has '{decl.line_id(single[0])}'",
+    ):
+        run_with(monkeypatch, tmp_path, score_single_part=reverse)
+
+    def other_baseline(parts: tuple[list[Any], Any, Any]) -> tuple[list[Any], Any, Any]:
+        return parts[0], replace(parts[1], line_id="c1m1-other"), parts[2]
+
+    with pytest.raises(ValueError, match="single-coin baseline: the result is 'c1m1-other'"):
+        run_with(monkeypatch, tmp_path, score_single_part=other_baseline)
+
+
+def test_results_in_the_planned_order_pass_the_id_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, cut: None
+) -> None:
+    run_with(monkeypatch, tmp_path, score_book_part=lambda results: results)  # the stub changes nothing
+
+
 # 9. Report
 
 
@@ -1265,6 +1582,242 @@ def test_the_preflight_section_counts_days_with_no_basis_because_of_the_bound(wo
     assert "| pairs with a day of no basis because of the bound | 1 |" in text
 
 
+def month_end_days(universe: UniverseData) -> dict[str, int]:
+    """The index of the last panel day of each calendar month, from the dates of the days (written by hand)."""
+    names = [datetime.fromtimestamp(int(d) / 1000, UTC).strftime("%Y-%m") for d in universe.panel.days]
+    return {name: max(i for i, n in enumerate(names) if n == name) for name in dict.fromkeys(names)}
+
+
+def test_the_preflight_counts_per_month_and_universe_equal_a_hand_count(world: World) -> None:
+    """Counts of the synthetic market from the bar frames alone: the ten signal coins live from day 0, the eight other
+    coins from their own first day and every coin has a bar on each day after it. A coin has a volume rank at the
+    decision of a month's last day d when it has at least `costs.MIN_RANKING_BARS` (20) bars in the 30 days up to d,
+    that is when its first bar is on or before day d - 19 (no month has more than 30 such coins: the universe never
+    binds). The signals are counted from their definitions: `basis` needs a spot bar (only the ten have spot), `doi`
+    and the ratio means need only the coin's own history (open interest and ratios exist from day 0), and `fdelta` of
+    30 days needs the coin's first bar on or before day d - 59 (fund over days d - 29 to d, and again 30 days
+    earlier)."""
+    facts = m.preflight_facts(world.market)
+    first = {s: int(f["openTime"].iloc[0]) // DAY_MS - START_DAY for s, f in make_bars().items()}
+    ends = month_end_days(world.universe)
+    assert facts["months"] == list(ends) == [f"2022-{i:02d}" for i in range(1, 13)] + ["2023-01", "2023-02"]
+    assert ends["2022-01"] == 30 and ends["2022-02"] == 58 and ends["2022-04"] == 119 and ends["2023-02"] == 419
+    assert sorted(first.values())[:10] == [0] * 10 and any(0 < v < 59 for v in first.values())
+    assert costs.RANKING_WINDOW_DAYS == 30 and costs.MIN_RANKING_BARS == 20
+    for U in decl.UNIVERSES:
+        by_month = {entry["month"]: entry for entry in facts["coins"][U]}
+        for month, d in ends.items():
+            entry = by_month[month]
+            ranked = sum(f <= d - 19 for f in first.values())
+            assert entry["ranked"] == ranked, (U, month)
+            signals = entry["signals"]
+            assert signals["basis-L1"] == 10 and signals["basis-L30"] == (10 if d >= 29 else 0), (U, month)
+            assert signals["doi-L7"] == signals["lsrTop-L7"] == signals["taker-L7"] == ranked, (U, month)
+            assert signals["fdelta-L30"] == sum(f <= d - 59 for f in first.values()), (U, month)
+
+
+def test_the_preflight_first_day_with_ten_candidates_equals_a_hand_computation(world: World) -> None:
+    """A rank is read on the last day of the first month at the earliest (the decision of day d is the instant d + 1
+    day, and the month's rank is read from the volumes of the month before it, so the decision of 31 January is the
+    first that has a rank). `basis`, `doi` and the ratio means exist from day 0 for the ten signal coins, so their
+    first day is 2022-01-31. `fdelta` of 30 days needs the first bar on or before day t - 59, so day 59 is the first
+    on which the ten signal coins (first bar day 0) all have it."""
+    facts = m.preflight_facts(world.market)
+    jan_31 = datetime.fromtimestamp((START_DAY + 30) * 86_400, UTC).strftime("%Y-%m-%d")
+    day_59 = datetime.fromtimestamp((START_DAY + 59) * 86_400, UTC).strftime("%Y-%m-%d")
+    assert (jan_31, day_59) == ("2022-01-31", "2022-03-01")
+    for label in ("basis-L1", "basis-L7", "doi-L7", "lsrTop-L30", "taker-L1"):
+        assert facts["firstDay"][label] == {30: jan_31, 100: jan_31}, label
+    assert facts["firstDay"]["fdelta-L30"] == {30: day_59, 100: day_59}
+    assert set(facts["firstDay"]) == set(facts["labels"]) and len(facts["labels"]) == len(m._signal_keys())
+
+
+def test_a_signal_that_never_has_ten_candidates_is_n_a_in_the_facts_the_section_and_the_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    cut_day = (START_DAY + 40) * DAY_MS
+    short = make_universe({s: f[f["openTime"] < cut_day].reset_index(drop=True) for s, f in make_bars().items()})
+    assert len(short.panel.days) == 40  # fdelta of 30 days needs day 59: never within 40 days
+    inputs, funding = make_inputs(short)
+    market = m.assemble_market(short, feat.read_pairs(), inputs, COUNTS, funding.gaps)
+    facts = m.preflight_facts(market)
+    assert facts["firstDay"]["fdelta-L30"] == {30: None, 100: None} and facts["firstDay"]["basis-L1"][30] is not None
+    assert "| fdelta-L30 | n/a | n/a |" in m._preflight_section(market)
+    monkeypatch.setattr(m, "load_market", lambda paths: market)
+    assert m.main(["--preflight", "--config", str(write_config(tmp_path))]) == 0
+    assert "firstDayWith10 fdelta-L30 U30=n/a U100=n/a" in capsys.readouterr().out.splitlines()
+
+
+def counted_world() -> tuple[m.C1mMarket, dict[str, Any]]:
+    """A market built by `build_market` from frames made to carry known counts, and those counts, written by hand:
+
+    - funding: every coin's funding runs to the settlement at the close of its last bar (so no kind c). BTCUSDT misses
+      3 settlements in a row (one gap of kind a), ETHUSDT its first 6 (kind b), ADAUSDT its last 7 (kind c) and SOLUSDT
+      has no funding frame at all (kind b over the whole span). So a = 1, b = 2, c = 1, one coin each for a and c, two
+      for b, and four coins in all.
+    - metrics: frames of 576 on-grid rows for 7 coins, with off-grid rows: DOGE 7, BNB 6, ETH 5, XRP 5, BTC 3, ADA 2 and
+      DOT 1 (29 in all). The five with most: DOGE, BNB, then ETH before XRP (a tie is ordered by name), then BTC.
+    - spot: no spot frame for DOTUSDT, so it is the one pair with no overlap of perp and spot bars.
+    - basis bound: ETHUSDT's spot close is a fifth of its perp close for 10 days, 10 days with |ln 5| above ln 2.
+    """
+    bars = make_bars()
+    funding = make_funding(bars)
+    for symbol, frame in funding.items():
+        closing = int(bars[symbol]["openTime"].iloc[-1]) + DAY_MS
+        funding[symbol] = pd.concat(
+            [frame, pd.DataFrame({"time": [closing], "rate": [0.0001], "intervalHours": [8.0]})], ignore_index=True
+        )
+    funding["BTCUSDT"] = funding["BTCUSDT"].drop(index=[301, 302, 303]).reset_index(drop=True)
+    funding["ETHUSDT"] = funding["ETHUSDT"].iloc[6:].reset_index(drop=True)
+    funding["ADAUSDT"] = funding["ADAUSDT"].iloc[:-7].reset_index(drop=True)
+    del funding["SOLUSDT"]
+    universe = universe_from_frames(bars, funding, classes_sha256=HEX_A, exchange_info_sha256=HEX_B)
+    spot = make_spot(bars)
+    del spot["DOTUSDT"]
+    eth = spot["ETHUSDT"].copy()
+    eth.loc[100:109, "close"] = bars["ETHUSDT"]["close"].iloc[100:110].to_numpy() / 5.0
+    spot["ETHUSDT"] = eth
+    off_grid = {"DOGEUSDT": 7, "BNBUSDT": 6, "ETHUSDT": 5, "XRPUSDT": 5, "BTCUSDT": 3, "ADAUSDT": 2, "DOTUSDT": 1}
+    last = int(universe.panel.days[-1]) + DAY_MS
+    on_grid = np.arange(last - 2 * DAY_MS, last, 300_000, dtype=np.int64)
+    metrics: dict[str, pd.DataFrame] = {}
+    for symbol, extra in off_grid.items():
+        times = np.sort(np.concatenate([on_grid, on_grid[10 : 10 + extra] + 60_000 + 7]))
+        metrics[symbol] = pd.DataFrame(
+            {
+                "time": times,
+                "openInterest": 1_000.0,
+                "openInterestValue": 1.0,
+                "topTraderAccountRatio": 1.0,
+                "topTraderPositionRatio": 1.0,
+                "globalAccountRatio": 1.0,
+                "takerLongShortRatio": 1.0,
+            }
+        )
+    market = m.build_market(universe, feat.read_pairs(), spot, metrics)
+    expected = {
+        "gaps": {"a": 1, "b": 2, "c": 1},
+        "gap_coins": {"a": 1, "b": 2, "c": 1},
+        "coins_with_gap": 4,
+        "rows": 7 * len(on_grid) + sum(off_grid.values()),
+        "off_grid": sum(off_grid.values()),
+        "top": [("DOGEUSDT", 7), ("BNBUSDT", 6), ("ETHUSDT", 5), ("XRPUSDT", 5), ("BTCUSDT", 3)],
+    }
+    return market, expected
+
+
+@pytest.fixture(scope="module")
+def counted() -> tuple[m.C1mMarket, dict[str, Any]]:
+    return counted_world()
+
+
+def test_the_preflight_funding_gaps_by_kind_equal_a_hand_count(counted: tuple[m.C1mMarket, dict[str, Any]]) -> None:
+    market, expected = counted
+    facts = m.preflight_facts(market)
+    assert facts["fundingGaps"] == expected["gaps"] and facts["fundingGapCoins"] == expected["gap_coins"]
+    assert facts["coinsWithFundingGap"] == expected["coins_with_gap"]
+    assert {s: dict(c) for s, c in market.funding_gaps.items() if any(c.values())} == {
+        "BTCUSDT": {"a": 1, "b": 0, "c": 0},
+        "ETHUSDT": {"a": 0, "b": 1, "c": 0},
+        "ADAUSDT": {"a": 0, "b": 0, "c": 1},
+        "SOLUSDT": {"a": 0, "b": 1, "c": 0},
+    }
+
+
+def test_the_preflight_off_grid_rows_total_and_top_five_equal_a_hand_count(
+    counted: tuple[m.C1mMarket, dict[str, Any]],
+) -> None:
+    market, expected = counted
+    facts = m.preflight_facts(market)
+    assert facts["metricsOffGridRows"] == expected["off_grid"] == 29 and facts["metricsRows"] == expected["rows"]
+    assert facts["metricsOffGridTop"] == expected["top"] and len(facts["metricsOffGridTop"]) == m.OFF_GRID_TOP
+    assert dict(market.metrics_off_grid) == {
+        "DOGEUSDT": 7,
+        "BNBUSDT": 6,
+        "ETHUSDT": 5,
+        "XRPUSDT": 5,
+        "BTCUSDT": 3,
+        "ADAUSDT": 2,
+        "DOTUSDT": 1,
+    }
+    assert market.metrics_counts["offGridRows"] == 29
+
+
+def test_the_preflight_pairs_with_no_overlap_and_the_basis_bound_days_equal_a_hand_count(
+    counted: tuple[m.C1mMarket, dict[str, Any]],
+) -> None:
+    market, _ = counted
+    facts = m.preflight_facts(market)
+    assert facts["pairsNoOverlap"] == ["DOTUSDT"] and facts["symbolsWithPair"] == 10
+    assert facts["basisBoundDays"] == {"ETHUSDT": 10} and facts["basisBoundDaysTotal"] == 10
+
+
+def test_the_preflight_section_shows_the_counted_facts(counted: tuple[m.C1mMarket, dict[str, Any]]) -> None:
+    market, _ = counted
+    text = m._preflight_section(market)
+    for line in (
+        "| funding gaps kind a | 1 |",
+        "| funding gaps kind b | 2 |",
+        "| funding gaps kind c | 1 |",
+        "| coins with a funding gap of kind b | 2 |",
+        "| coins with a funding gap | 4 |",
+        "| metrics rows dropped as off-grid | 29 |",
+        "| pairs in the panel with no overlap of perp and spot bars | 1 |",
+        "| days with no basis because of the bound, all pairs | 10 |",
+        "| ETHUSDT | 10 |",
+        "| DOTUSDT |",
+    ):
+        assert line in text, line
+    top = text.split("the 5 coins with the most (none if no coin has one):")[1].split("Pairs of the panel")[0]
+    assert [row.split(" | ")[0].strip("| ") for row in top.strip().splitlines()[2:]] == [
+        "DOGEUSDT",
+        "BNBUSDT",
+        "ETHUSDT",
+        "XRPUSDT",
+        "BTCUSDT",
+    ]
+    # nothing in the section is a price, a rate or a ratio: the numbers are counts, and the dates are day names
+    assert "price" not in text.lower().replace("no price", "")
+
+
+def test_the_preflight_command_prints_the_counted_facts(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    counted: tuple[m.C1mMarket, dict[str, Any]],
+) -> None:
+    market, _ = counted
+    monkeypatch.setattr(m, "load_market", lambda paths: market)
+    assert m.main(["--preflight", "--config", str(write_config(tmp_path))]) == 0
+    lines = capsys.readouterr().out.splitlines()
+    for line in (
+        "months 14",
+        'fundingGaps {"a": 1, "b": 2, "c": 1}',
+        'fundingGapCoins {"a": 1, "b": 2, "c": 1}',
+        "coinsWithFundingGap 4",
+        "metricsOffGridRows 29",
+        "pairsNoOverlap 1",
+        "pairNoOverlap DOTUSDT",
+        "basisBoundDays 10",
+        "basisBoundPair ETHUSDT 10",
+        # only 9 coins have a spot bar (DOTUSDT has none), and open interest and ratios exist on the last two days only
+        "firstDayWith10 basis-L1 U30=n/a U100=n/a",
+        "firstDayWith10 doi-L7 U30=n/a U100=n/a",
+        "firstDayWith10 taker-L1 U30=n/a U100=n/a",
+    ):
+        assert line in lines, line
+    assert [ln for ln in lines if ln.startswith("metricsOffGridTop ")] == [
+        "metricsOffGridTop DOGEUSDT 7",
+        "metricsOffGridTop BNBUSDT 6",
+        "metricsOffGridTop ETHUSDT 5",
+        "metricsOffGridTop XRPUSDT 5",
+        "metricsOffGridTop BTCUSDT 3",
+    ]
+    monthly = [ln for ln in lines if ln.startswith("coins U")]
+    assert len(monthly) == 2 * 14 and monthly[0].startswith("coins U30 2022-01 ranked ")
+    assert len(decl.BOOK_SIGNALS) * len(decl.BOOK_LOOKBACKS) == 24 and all(ln.count("=") == 24 for ln in monthly)
+
+
 def test_the_cell_tables_have_one_row_per_line_and_no_ranking(ran: Ran) -> None:
     book_text, single_text, control_text = ran.output.sections[2:5]
     n_book = sum(isinstance(line, decl.C1mCell) for line in cut_lines())
@@ -1315,12 +1868,13 @@ def write_config(tmp_path: Path, **changes: Any) -> Path:
 def test_the_preflight_command_exits_0_on_the_right_hash_and_1_on_another(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], world: World
 ) -> None:
-    monkeypatch.setattr(m, "load_universe_data", lambda paths: world.universe)
+    loaded: list[dict[str, Path]] = []
 
-    def refuse(paths: Any) -> Any:
-        raise AssertionError("the preflight command must not read the metrics, the spot pull or build the market")
+    def load(paths: Any) -> m.C1mMarket:
+        loaded.append(paths)
+        return world.market
 
-    monkeypatch.setattr(m, "load_market", refuse)
+    monkeypatch.setattr(m, "load_market", load)
     path = write_config(tmp_path)
     digest = json.loads(path.read_text(encoding="utf-8"))["declarationHash"]
     assert m.main(["--preflight", "--config", str(path)]) == 0
@@ -1337,12 +1891,20 @@ def test_the_preflight_command_exits_0_on_the_right_hash_and_1_on_another(
         "symbolsInPanel 18",
         "firstDay 2022-01-01",
         "explore end 2025-01-01T00:00:00Z",
+        "months 14",
+        "firstDayWith10 basis-L1 U30=2022-01-31 U100=2022-01-31",
+        "firstDayWith10 fdelta-L30 U30=2022-03-01 U100=2022-03-01",
+        "pairsNoOverlap 0",
+        "metricsOffGridRows 0",
+        "coinsWithFundingGap 18",
     ):
         assert line in out.splitlines(), line
+    assert "coins U100 2023-02 ranked 18 fdelta-L1=18" in out and "coins U30 2022-01 ranked 10 " in out
     other = write_config(tmp_path, declarationHash=HEX_A)
     assert m.main(["--preflight", "--config", str(other)]) == 1
     out = capsys.readouterr().out
     assert f"declaration hash {digest}" in out and "config declarationHash DIFFERS" in out
+    assert len(loaded) == 2 and all(set(paths) == set(m.DATASET_KINDS) for paths in loaded)  # once per command, no run
 
 
 def test_the_preflight_command_refuses_a_bad_config_with_exit_2(
@@ -1364,12 +1926,46 @@ def test_the_command_line_needs_preflight_and_a_config() -> None:
         m.main(["--preflight"])
 
 
-# 11. No placeholder, no weakened check
+# 11. The one hour pull and the end of exploration
 
 
-def test_the_module_never_opens_the_one_hour_pull_and_no_input_reaches_2025(world: World) -> None:
-    source = Path(m.__file__).read_text(encoding="utf-8")
-    assert "open_pull(paths[HOURLY_ID])" not in source and "paths[HOURLY_ID]" not in source
+def test_plan_and_load_market_open_no_file_of_the_one_hour_pull(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The config names a `um-1h` pull that exists on disk with data files. `load_market` and `plan` are run for real
+    on the four pulls, every path that a `pulls` reader or `open_pull` is given is recorded, and none of them is the
+    one hour pull's (nor is a data file of it, by any reader)."""
+    from sandbox import pulls
+
+    paths = disk_world(tmp_path)
+    hourly_frames = make_bars(seed=2, n_days=60, start_day=int(datetime(2024, 11, 2, tzinfo=UTC).timestamp()) // 86_400)
+    hourly = write_pull(
+        tmp_path / "um-1h", "um-1h", [(s, "2024-11", kline_csv(hourly_frames[s])) for s in ("BTCUSDT", "ETHUSDT")]
+    )
+    config = make_config(tmp_path)
+    context = make_context(config, tmp_path / "run")
+    assert context.paths[m.HOURLY_ID] == hourly and any(d["id"] == "um-1h" for d in config["datasets"])
+    assert list(hourly.joinpath("zips", "data", "um-1h", "BTCUSDT").glob("*.zip"))
+    files: list[Path] = []
+    opened: list[Path] = []
+    for name in ("read_kline_file", "read_funding_file", "read_metrics_file"):
+        original = getattr(pulls, name)
+        monkeypatch.setattr(pulls, name, lambda path, original=original: (files.append(Path(path)), original(path))[1])
+    real_open = pulls.open_pull
+    monkeypatch.setattr(pulls, "open_pull", lambda directory: (opened.append(Path(directory)), real_open(directory))[1])
+    m.load_market(paths)
+    assert files and opened
+    files_after_load, opened_after_load = len(files), len(opened)
+    m._MARKET.clear()
+    planned = m.plan(context)
+    assert len(planned) == 1272 and len(files) == 2 * files_after_load and len(opened) == 2 * opened_after_load
+    for directory in (paths[m.BARS_ID], paths[m.FUNDING_ID], paths[m.SPOT_ID], paths[m.METRICS_ID]):
+        assert directory in opened and any(directory in file.parents for file in files), directory
+    assert hourly not in opened and not any(hourly in file.parents for file in files)
+    assert sorted(opened_pull.name for opened_pull in set(opened)) == ["spot-1d", "um-1d", "um-funding", "um-metrics"]
+
+
+def test_the_datasets_name_the_one_hour_pull_and_no_input_reaches_2025(world: World) -> None:
     assert m.DATASET_KINDS[m.HOURLY_ID] == "sums" and m.HOURLY_ID == "um-1h"
     assert int(world.universe.panel.days[-1]) < EXPLORE_END_MS
     assert hashlib.sha256(Path(decl.PAIRS_PATH).read_bytes()).hexdigest() == decl.PAIRS_SHA256
