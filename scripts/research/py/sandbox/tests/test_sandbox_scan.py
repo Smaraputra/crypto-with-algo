@@ -783,18 +783,19 @@ def _intent(run_id: str, time: str, records: list[tuple[str, str, int]]) -> dict
 
 
 def test_e_n_is_the_larger_of_the_planned_and_the_logged_counts(tmp_path: Path) -> None:
-    # An empty log: the planned cells decide, 52 of M1 and 3,370 of X1, both registered.
-    assert scan.PLANNED_BRIEFS == {}
-    assert scan.trials_of(tmp_path) == (3_422, 3_422, 0)
+    # An empty log: the planned cells decide, 52 of M1 and 3,370 of X1, both registered, and the briefs written
+    # (T1's 675 and C1m's 1,272), 5,369 in all.
+    assert scan.PLANNED_BRIEFS == {"t1_time_series": 675, "c1m_carry_positioning": 1_272}
+    assert scan.trials_of(tmp_path) == (5_369, 5_369, 0)
 
     small = [(f"t{k}", "trial", 1) for k in range(30)]
     runlog.append_jsonl(tmp_path / runlog.INTENTS_FILE, [_intent("r1", "2026-12-02T10:00:00Z", small)])
-    assert scan.trials_of(tmp_path) == (3_422, 3_422, 30)
+    assert scan.trials_of(tmp_path) == (5_369, 5_369, 30)
 
-    # 3,400 more in another month: the log counts 3,430 over both months, which is more than the planned 3,422.
-    more = [("u", "control", 3_400)]
+    # 5,400 more in another month: the log counts 5,430 over both months, which is more than the planned 5,369.
+    more = [("u", "control", 5_400)]
     runlog.append_jsonl(tmp_path / runlog.INTENTS_FILE, [_intent("r2", "2027-01-05T10:00:00Z", more)])
-    assert scan.trials_of(tmp_path) == (3_430, 3_422, 3_430)
+    assert scan.trials_of(tmp_path) == (5_430, 5_369, 5_430)
 
 
 def test_e_without_a_brief_beyond_the_registry_n_is_the_52_of_the_registry(
@@ -808,7 +809,10 @@ def test_e_without_a_brief_beyond_the_registry_n_is_the_52_of_the_registry(
 
 
 def test_e_the_parts_of_the_planned_count_are_named() -> None:
-    assert scan.planned_parts() == ({STUDY: 52, "x1_cross_section": 3_370}, {})
+    assert scan.planned_parts() == (
+        {STUDY: 52, "x1_cross_section": 3_370},
+        {"t1_time_series": 675, "c1m_carry_positioning": 1_272},
+    )
 
 
 def test_e_a_brief_whose_study_is_registered_is_not_counted_twice(
