@@ -92,7 +92,13 @@ class ScanError(Exception):
 # `STUDIES`, by study name. Clause C1 counts them in N. When a brief's study registers, its entry moves from here to
 # `STUDIES` (a key in both raises at import). X1's moved on registering: 3,360 trials and 10 controls (study brief
 # `briefs/X1-cross-section.md`, section "Trials"), now `STUDIES["x1_cross_section"].planned_cells`.
-PLANNED_BRIEFS: dict[str, int] = {}
+PLANNED_BRIEFS: dict[str, int] = {
+    # Module briefs written before X1's scan, counted in N by clause C1 ("written by the day of the scan"): T1's 336
+    # cells x 2 + 3 controls (brief `T1-time-series-exits-draft4.md`, "The count") and C1m's 632 cells x 2 + 8
+    # controls (brief `C1m-carry-positioning-draft4.md`). When a brief's study registers, its entry moves to `STUDIES`.
+    "t1_time_series": 675,
+    "c1m_carry_positioning": 1272,
+}
 
 
 @dataclass(frozen=True)
