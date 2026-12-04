@@ -139,13 +139,9 @@ def _books_equal(a: book.Book, b: book.Book) -> bool:
 # Shared results (module scoped, computed with the real functions on trial seeds)
 
 
-@pytest.fixture(scope="module")
-def tiny_run() -> Iterator[SimpleNamespace]:
-    """Independent kind, explore shape, tiny: the combo twice, the inputs, scores, and the series of both parts."""
-    with tiny_shapes():
-        first = _REAL_COMBO(TRIAL_SEED, 0, 0, 0, DRAWS)
-        repeat = _REAL_COMBO(TRIAL_SEED, 0, 0, 0, DRAWS)
-        si = _REAL_INPUTS(TRIAL_SEED, 0, 0, 0)
+def _build_series(si: Any) -> SimpleNamespace:
+    """The scores, the context, the funding frames and the series of both parts of one set of synthetic inputs, built
+    by the module's own functions (the series are what `compute_combo` builds before its nulls)."""
     scores = calibrate_c1m.score_set(si)
     ctx = calibrate_c1m.panel_context(si.sp)
     zero = {None: book.zero_funding(ctx.panel)}
@@ -165,26 +161,30 @@ def tiny_run() -> Iterator[SimpleNamespace]:
         calibrate_c1m.group_matrices(calibrate_c1m.SETTINGS_B, calibrate_c1m.GROUPS_B, si, scores),
         charged,
     )
-    yield SimpleNamespace(
-        first=first,
-        repeat=repeat,
-        si=si,
-        scores=scores,
-        ctx=ctx,
-        series_a=series_a,
-        series_b=series_b,
-        frames=frames,
-        charged=charged,
+    return SimpleNamespace(
+        si=si, scores=scores, ctx=ctx, series_a=series_a, series_b=series_b, frames=frames, charged=charged
     )
 
 
 @pytest.fixture(scope="module")
+def tiny_run() -> Iterator[SimpleNamespace]:
+    """Independent kind, explore shape, tiny: the combo twice, the inputs, scores, and the series of both parts."""
+    with tiny_shapes():
+        first = _REAL_COMBO(TRIAL_SEED, 0, 0, 0, DRAWS)
+        repeat = _REAL_COMBO(TRIAL_SEED, 0, 0, 0, DRAWS)
+        si = _REAL_INPUTS(TRIAL_SEED, 0, 0, 0)
+    built = _build_series(si)
+    yield SimpleNamespace(first=first, repeat=repeat, **vars(built))
+
+
+@pytest.fixture(scope="module")
 def stressed_run() -> Iterator[SimpleNamespace]:
-    """Stressed kind, sealed shape, tiny."""
+    """Stressed kind, sealed shape, tiny (judge_from 150): the combo, the inputs and the series of both parts."""
     with tiny_shapes():
         combo = _REAL_COMBO(OTHER_SEED, 1, 1, 0, DRAWS)
         si = _REAL_INPUTS(OTHER_SEED, 1, 1, 0)
-    yield SimpleNamespace(combo=combo, si=si)
+    built = _build_series(si)
+    yield SimpleNamespace(combo=combo, **vars(built))
 
 
 @pytest.fixture(scope="module")
@@ -408,28 +408,40 @@ def test_the_design_holds_every_constant() -> None:
 def test_each_constant_moves_the_design_hash(monkeypatch: pytest.MonkeyPatch) -> None:
     c = calibrate_c1m
     base = c.design_hash()
-    changes: list[tuple[str, Any]] = [
-        ("LINES", {0.01: 75, 0.05: 285}),
-        ("LINES", {0.01: 74, 0.05: 286}),
-        ("JOINT_LINE", 52),
-        ("GROSS_JOINT_LINE", 91),
-        ("MEAN_T_BOUND", 0.41),
-        ("NO_FIGURE_LINE", 301),
-        ("SCOPE_RULE", c.SCOPE_RULE + " (changed)"),
-        ("TIMING_SEED", 20_261_214),
-        ("B_PROCESS", replace(c.B_PROCESS, coefficient=0.8)),
-        ("B_PROCESS", replace(c.B_PROCESS, mean=0.001)),
-        ("B_PROCESS", replace(c.B_PROCESS, sd=0.004)),
-        ("OI_START_LOG", 13.9),
-        ("OI_STEP_SD", 0.06),
-        ("VIEW_CORRELATION", 0.6),
-        ("INTERVAL_HOURS", 4.0),
-        ("BPS", 1e-5),
+    changes: list[tuple[Any, str, Any]] = [
+        (c, "LINES", {0.01: 75, 0.05: 285}),
+        (c, "LINES", {0.01: 74, 0.05: 286}),
+        (c, "JOINT_LINE", 52),
+        (c, "GROSS_JOINT_LINE", 91),
+        (c, "MEAN_T_BOUND", 0.41),
+        (c, "NO_FIGURE_LINE", 301),
+        (c, "SCOPE_RULE", c.SCOPE_RULE + " (changed)"),
+        (c, "TIMING_SEED", 20_261_214),
+        (c, "B_PROCESS", replace(c.B_PROCESS, coefficient=0.8)),
+        (c, "B_PROCESS", replace(c.B_PROCESS, mean=0.001)),
+        (c, "B_PROCESS", replace(c.B_PROCESS, sd=0.004)),
+        (c, "OI_START_LOG", 13.9),
+        (c, "OI_STEP_SD", 0.06),
+        (c, "VIEW_CORRELATION", 0.6),
+        (c, "INTERVAL_HOURS", 4.0),
+        (c, "BPS", 1e-5),
+        (c, "PLACEBO_LS", (1, 31)),
+        (c, "SETTLEMENT_OFFSETS_MS", (0, 8 * 3_600_000, 15 * 3_600_000)),
+        (c, "VIEW_STREAM_CODE", 8),
+        (c, "VIEW_SETTING", {**c.VIEW_SETTING, "H": 2}),
+        (c, "VIEW_SETTING", {**c.VIEW_SETTING, "direction": "rev"}),
+        (c, "MEAN_BLOCK", 6.0),
+        (c, "LOOKBACKS", (1, 7, 31)),
+        (c, "RATIO_COLUMNS", tuple(reversed(RATIO_COLUMNS))),
+        (book, "MIN_STAT_DAYS", 31),
+        (book, "MIN_CANDIDATES", 11),
+        (book, "LAM_LAGS", 11),
     ]
     for column, process in c.RATIO_PROCESSES.items():
         for field, value in (("coefficient", process.coefficient + 0.05), ("mean", 0.1), ("sd", process.sd * 1.1)):
             changes.append(
                 (
+                    c,
                     "RATIO_PROCESSES",
                     MappingProxyType({**c.RATIO_PROCESSES, column: replace(process, **{field: value})}),
                 )
@@ -443,16 +455,24 @@ def test_each_constant_moves_the_design_hash(monkeypatch: pytest.MonkeyPatch) ->
         ):
             edited = list(c.FUNDING_KINDS)
             edited[k] = replace(kind, **{field: value})
-            changes.append(("FUNDING_KINDS", tuple(edited)))
+            changes.append((c, "FUNDING_KINDS", tuple(edited)))
     seen = {base}
-    for name, value in changes:
+    for target, name, value in changes:
         with monkeypatch.context() as patch:
-            patch.setattr(c, name, value)
+            patch.setattr(target, name, value)
             moved = c.design_hash()
         assert moved != base, (name, value)
         assert moved not in seen, (name, value)
         seen.add(moved)
     assert c.design_hash() == base
+
+
+def test_the_design_names_the_ratio_order_the_statistic_constants_and_one_lookback_constant() -> None:
+    d = calibrate_c1m.design()
+    assert d["ratioOrder"] == list(RATIO_COLUMNS) == list(calibrate_c1m.RATIO_PROCESSES)
+    assert (d["minStatDays"], d["minCandidates"], d["lamLags"]) == (30, 10, 10)
+    assert (book.MIN_STAT_DAYS, book.MIN_CANDIDATES, book.LAM_LAGS) == (30, 10, 10)
+    assert calibrate_c1m.LOOKBACKS == (1, 7, 30) and d["lookbacks"] == [1, 7, 30]
 
 
 def test_the_seed_rules_of_r2() -> None:
@@ -1031,6 +1051,212 @@ def test_compute_view_is_deterministic_and_has_five_figures(tiny: None) -> None:
     assert math.isfinite(sealed.stat)
     with pytest.raises(ValueError, match="draws"):
         _REAL_VIEW(TRIAL_SEED, 0, 0, 0)
+
+
+# 9b. The nulls and the figures, recomputed from fresh generators (step 0 of the Part 2 dispatch)
+
+LENGTHS_SEEN: dict[str, list[int]] = {}
+
+
+def _independent_nulls(
+    series_list: list[book.Series],
+    members: list[int],
+    key: list[int],
+    part_index: int,
+    funding_kind: int,
+    panel_days: np.ndarray,
+    draws: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, list[int]]:
+    """Both nulls of `members` from a fresh `default_rng([*key, 2, part index, funding kind])`: the block signs, then
+    one bootstrap index matrix per distinct length of at least `book.MIN_STAT_DAYS` in ascending order. Written
+    here from the stated order, not by calling the module's null code. Returns the three arrays (NaN for no figure)
+    and the distinct lengths."""
+    rng = np.random.default_rng([*key, 2, part_index, funding_kind])
+    all_blocks = book.sign_blocks(panel_days)
+    first_block = int(all_blocks[0])
+    n_blocks = int(all_blocks[-1]) - first_block + 1
+    signs = np.where(rng.random((draws, n_blocks)) < 0.5, -1.0, 1.0)
+    lengths = sorted(
+        {len(series_list[j].tested_net) for j in members if len(series_list[j].tested_net) >= book.MIN_STAT_DAYS}
+    )
+    indices: dict[int, np.ndarray] = {}
+    for length in lengths:
+        indices[length] = book.bootstrap_indices_fast(length, draws, rng, mean_block=5.0)
+    n = len(series_list)
+    p_boot, p_sign, stat = (np.full(n, np.nan) for _ in range(3))
+    for j in members:
+        series = series_list[j]
+        if len(series.tested_net) < book.MIN_STAT_DAYS:
+            continue
+        p_b, t_obs = book.bootstrap_p(series.tested_net, indices[len(series.tested_net)])
+        if math.isnan(t_obs):
+            continue
+        blocks = all_blocks[series.start :] - first_block
+        p_s, _ = book.sign_flip_p(series.tested_gross, series.cost, series.tested_funding, blocks, signs)
+        p_boot[j], p_sign[j], stat[j] = p_b, p_s, t_obs
+    return p_boot, p_sign, stat, lengths
+
+
+def _same(a: np.ndarray, b: np.ndarray) -> bool:
+    return bool(np.array_equal(a, b, equal_nan=True))
+
+
+def test_the_null_streams_and_the_p_values_follow_the_stated_generators(
+    tiny_run: SimpleNamespace, stressed_run: SimpleNamespace
+) -> None:
+    cases = (
+        ("explore", tiny_run, tiny_run.first, [TRIAL_SEED, 0, 0, 0]),
+        ("sealed", stressed_run, stressed_run.combo, [OTHER_SEED, 1, 1, 0]),
+    )
+    for shape, run, result, key in cases:
+        days = run.ctx.panel.days
+        everyone = list(range(calibrate_c1m.N_A))
+        p_boot, p_sign, stat, lengths = _independent_nulls(run.series_a, everyone, key, 0, 0, days, DRAWS)
+        LENGTHS_SEEN[f"{shape} A"] = lengths
+        assert _same(p_boot, result.a_p_boot) and _same(p_sign, result.a_p_sign) and _same(stat, result.a_stat)
+        assert np.isfinite(stat).sum() > 80
+        if shape == "explore":
+            assert len(lengths) >= 2
+        else:
+            assert min(s.start for s in run.series_a) > 0
+        for fk in (0, 1):
+            members = [j for j, s in enumerate(calibrate_c1m.SETTINGS_B) if s.funding_kind == fk]
+            p_boot, p_sign, stat, lengths = _independent_nulls(run.series_b, members, key, 1, fk, days, DRAWS)
+            LENGTHS_SEEN[f"{shape} B{fk}"] = lengths
+            for got, want in ((p_boot, result.b_p_boot), (p_sign, result.b_p_sign), (stat, result.b_stat)):
+                assert _same(got[members], want[members])
+            assert np.isfinite(stat[members]).sum() > 30
+            if shape == "explore":
+                assert len(lengths) >= 2
+            else:
+                assert min(run.series_b[j].start for j in members) > 0
+    # The placebo settings named by the brief: one of Part A and one of each funding kind of Part B are among them.
+    j_a, _ = _a("placebo", "rev", L=30, H=28, U=100)
+    j_b0, _ = _b("placebo", 0, "mom", L=1, H=1, U=30)
+    j_b1, _ = _b("placebo", 1, "rev", L=30, H=28, U=100)
+    assert np.isfinite(tiny_run.first.a_stat[j_a]) and np.isfinite(tiny_run.first.b_stat[[j_b0, j_b1]]).all()
+
+
+def _view_series(vp: Any) -> book.Series:
+    panel = vp.sp.panel
+    ctx = calibrate_c1m.panel_context(vp.sp)
+    rate_open, rate_intraday = book.funding_arrays(panel, calibrate_c1m.funding_frames(panel, vp.bar, vp.f_daily))
+    cell = book.Cell("placebo", 1, 0, "mom", 1, 100, "q5", 0)
+    cell_book, twins = book.twin_books(
+        panel, ctx.returns, ctx.last_bar, vp.score, ctx.rank, ctx.cost, rate_open, rate_intraday, cell=cell
+    )
+    return book.build_series(cell_book, twins, judge_from=ctx.judge_from)
+
+
+def test_the_view_follows_its_single_generator(tiny: None) -> None:
+    for shape_index in (0, 1):
+        vp = calibrate_c1m.view_panel(TRIAL_SEED, shape_index, 0)
+        result = calibrate_c1m.compute_view(TRIAL_SEED, shape_index, 0, DRAWS)
+        rng = np.random.default_rng([TRIAL_SEED, 9, shape_index, 0])
+        sp = synth.make_panel(rng, "independent", synth.SHAPES[shape_index])
+        t_len, n = sp.panel.open.shape
+        mu = (3.0 + 3.0 * rng.standard_normal(n)) * 1e-4
+        innov = rng.standard_normal((t_len, n))
+        start = rng.standard_normal(n)
+        noise = rng.standard_normal((t_len, n))
+        f_daily = np.where(vp.bar, mu[None, :] + _by_hand_ar1(sp, innov, start, 0.97, 3e-4, 0.0), np.nan)
+        np.testing.assert_allclose(vp.f_daily, f_daily, rtol=0, atol=1e-14, equal_nan=True)
+        f_next = np.full((t_len, n), np.nan)
+        f_next[:-1] = f_daily[1:]
+        score = np.where(
+            vp.bar & np.isfinite(f_next),
+            0.5 * (f_next - 3e-4) / (math.sqrt(18.0) * 1e-4) + math.sqrt(0.75) * noise,
+            np.nan,
+        )
+        np.testing.assert_allclose(vp.score, score, rtol=0, atol=1e-12, equal_nan=True)
+        series = _view_series(vp)
+        all_blocks = book.sign_blocks(sp.panel.days)
+        first_block = int(all_blocks[0])
+        signs = np.where(rng.random((DRAWS, int(all_blocks[-1]) - first_block + 1)) < 0.5, -1.0, 1.0)
+        indices = book.bootstrap_indices_fast(len(series.tested_net), DRAWS, rng, mean_block=5.0)
+        p_b, t_obs = book.bootstrap_p(series.tested_net, indices)
+        p_s, _ = book.sign_flip_p(
+            series.tested_gross, series.cost, series.tested_funding, all_blocks[series.start :] - first_block, signs
+        )
+        assert math.isfinite(t_obs)
+        assert (result.p_boot, result.p_sign, result.stat) == (p_b, p_s, t_obs)
+        assert result.t_funding == book.t_stat(-series.tested_funding)
+        assert result.t_gross == book.t_stat(series.tested_gross)
+        LENGTHS_SEEN[f"view {synth.SHAPES[shape_index]}"] = [len(series.tested_net)]
+    assert LENGTHS_SEEN["view sealed"][0] < LENGTHS_SEEN["view explore"][0]
+
+
+def test_part_b_figures_are_the_t_of_the_stated_series(tiny_run: SimpleNamespace) -> None:
+    first, series_b = tiny_run.first, tiny_run.series_b
+    finite = [j for j in range(calibrate_c1m.N_B) if math.isfinite(first.b_stat[j])]
+    assert len(finite) > 70
+    funding_differs = gross_differs = 0
+    for j in range(calibrate_c1m.N_B):
+        series = series_b[j]
+        t_net = book.t_stat(series.tested_net)
+        t_funding = book.t_stat(-series.tested_funding)
+        t_gross = book.t_stat(series.tested_gross)
+        if j not in finite:
+            assert math.isnan(first.b_stat[j]) and math.isnan(first.b_t_funding[j]) and math.isnan(first.b_t_gross[j])
+            continue
+        assert first.b_stat[j] == t_net
+        for got, want in ((first.b_t_funding[j], t_funding), (first.b_t_gross[j], t_gross)):
+            assert (math.isnan(got) and math.isnan(want)) or got == want
+        funding_differs += math.isfinite(t_funding) and first.b_t_funding[j] != book.t_stat(series.tested_funding)
+        gross_differs += math.isfinite(t_gross) and first.b_t_gross[j] != first.b_stat[j]
+    assert funding_differs > 0 and gross_differs > 0
+    for j, setting in enumerate(calibrate_c1m.SETTINGS_B):
+        if setting.is_placebo:
+            assert np.any(series_b[j].tested_funding != 0.0), setting.setting_id
+
+
+def test_every_series_starts_at_the_larger_of_its_first_invested_day_and_judge_from(
+    stressed_run: SimpleNamespace,
+) -> None:
+    run = stressed_run
+    judge_from = run.si.sp.judge_from
+    assert judge_from == 150
+    t_len = run.ctx.panel.open.shape[0]
+    zero = book.zero_funding(run.ctx.panel)
+    binding = 0
+    for part, series_list, funding in (
+        ("A", run.series_a, {None: zero}),
+        ("B", run.series_b, run.charged),
+    ):
+        settings = calibrate_c1m.settings_of(part)
+        groups = calibrate_c1m.groups_of(part)
+        matrices = calibrate_c1m.group_matrices(settings, groups, run.si, run.scores)
+        for key, members in groups.items():
+            first = settings[members[0]]
+            cell_book, twins = calibrate_c1m.group_books(run.ctx, first, matrices[key], *funding[first.funding_kind])
+            firsts = [cell_book.first_invested, *(t.first_invested for t in twins)]
+            latest = t_len if any(f is None for f in firsts) else max(f for f in firsts if f is not None)
+            binding += latest < judge_from
+            for j in members:
+                assert series_list[j].start == min(max(latest, judge_from), t_len), settings[j].setting_id
+    assert binding > 0
+    # In the sealed shape the figure is the t of the series judged from `judge_from`, which is not the t from day 0.
+    j, setting = _a("basis", "mom", L=1, H=1)
+    matrices = calibrate_c1m.group_matrices(calibrate_c1m.SETTINGS_A, calibrate_c1m.GROUPS_A, run.si, run.scores)
+    cell_book, twins = calibrate_c1m.group_books(run.ctx, setting, matrices[setting.group_key], *zero)
+    judged = book.t_stat(book.build_series(cell_book, twins, judge_from=judge_from).tested_net)
+    from_zero = book.t_stat(book.build_series(cell_book, twins, judge_from=0).tested_net)
+    assert math.isfinite(judged) and math.isfinite(from_zero)
+    assert run.combo.a_stat[j] == judged and run.combo.a_stat[j] != from_zero
+
+
+def test_a_shape_index_outside_the_registered_shapes_is_refused_before_any_draw(tiny: None) -> None:
+    for bad in (2, -1, 7):
+        with pytest.raises(ValueError, match="shape_index"):
+            calibrate_c1m.view_panel(TRIAL_SEED, bad, 0)
+        with pytest.raises(ValueError, match="shape_index"):
+            calibrate_c1m.compute_view(TRIAL_SEED, bad, 0, 10)
+        with pytest.raises(ValueError, match="shape_index"):
+            _REAL_VIEW_PANEL(TRIAL_SEED, bad, 0)
+    # The seed check comes first, and the registered shapes still run.
+    with pytest.raises(CalibrationError, match="registered seed"):
+        _REAL_VIEW_PANEL(CALIBRATION_SEED, 7, 0)
+    assert calibrate_c1m.view_panel(TRIAL_SEED, 1, 0).sp.panel.open.shape[0] == 420
 
 
 # 10. Counts and lines
