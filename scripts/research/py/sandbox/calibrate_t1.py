@@ -1,9 +1,10 @@
-"""The calibration of the two nulls of study T1, part 2: the design, its hash, the per-panel compute, the shards and the
-merge. SANDBOX, calibration on synthetic data, no market data read, nothing charged.
+"""The calibration of the two nulls of study T1: the design, its hash, the per-panel compute, the shards, the merge,
+the checks with their report, the timing run and the CI smoke command. SANDBOX, calibration on synthetic data, no
+market data read, nothing charged.
 
-The specification is "Calibration before the run" of `briefs/T1-time-series-exits-draft4.md` and build brief 30f2.
-This module makes and merges the per-panel records and decides NOTHING about the checks: the counts, the lines, the
-report, the timing and the CI smoke command are part 3 (brief 30f3), which reads what `merge` writes.
+The specification is "Calibration before the run" of `briefs/T1-time-series-exits-draft4.md` and build briefs 30f2
+(design, compute, shards, merge) and 30f3 (`check`, `timing`, `smoke`). `compute` and `merge` make and merge the
+per-panel records and decide nothing about the checks. `check` reads what `merge` writes.
 
 One panel is the 1h panel of `t1_synth.make_panel` (ten coins, 1,500 days) with the 4h and 1d panels built from it
 (`t1_synth.panels_for`, `bars.resample`). For each timeframe of the part, the cells of the part (delay 0, size `f`,
@@ -28,27 +29,34 @@ Files of a run, in one folder, with the prefix `notregistered-` on every name wh
 - `shard-<i>-of-<n>.json`, the provenance, written last, the marker of a complete shard
 - after `merge`: `merged.npz`, `merged.json` and `SHA256SUMS`, which `merge` writes last
 
-Subcommands: `design` (prints the design hash and the design, computes nothing), `compute` (one shard) and `merge`.
-The registered mode, the fixed seed, runs only with the exact `--commit` and `--design-hash` that the server lead
-supplies and refuses to start otherwise.
+Subcommands: `design` (prints the design hash and the design, computes nothing), `compute` (one shard), `merge`,
+`check` (the lines and the report of one merged part), `timing` (seconds, memory and projections only, writes nothing)
+and `smoke` (the machinery on two panels per kind, not a calibration). The registered mode, the fixed seed, runs only
+with the exact `--commit` and `--design-hash` that the server lead supplies and refuses to start otherwise.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import math
 import os
 import re
+import resource
 import sys
-from collections.abc import Mapping, Sequence
+import tempfile
+import time
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+from scipy import stats as scipy_stats
 
+from r4 import stats as r4_stats
 from sandbox import calibrate_t1_lines, surrogates, t1_declaration, t1_synth
 from sandbox.bars import INTERVAL_MS
 from sandbox.calibrate_x1 import (
@@ -843,7 +851,691 @@ def merge(out: str | os.PathLike[str]) -> dict[str, Any]:
     return record
 
 
-# 5. Command line
+# 5. The checks
+
+
+TAIL_CHECKS = calibrate_t1_lines.TAIL_CHECKS
+OFFSET_CHECKS = calibrate_t1_lines.OFFSET_CHECKS
+LEVELS = calibrate_t1_lines.LEVELS
+LINES_DRAWS = calibrate_t1_lines.DRAWS
+NO_TRADE_NOTE_PERCENT = 10
+TITLE = "SANDBOX, exploration, no claim"
+SUBTITLE = "calibration, synthetic panels, no real data"
+REGISTERED_STATUS = "REGISTERED"
+KIND_LABELS = {
+    0: "kind (i), zero mean",
+    1: "kind (ii), drift of 0.1% a day",
+    2: "kind (iii), asymmetric volatility response, printed only",
+}
+NULL_LABELS = {"block": "block shuffle", "sign": "sign flip"}
+STOP_SENTENCE = (
+    "A failed calibration stops T1: the nulls go back to the gate, and the calibration is never rerun with another "
+    "seed."
+)
+TRIAL_SENTENCE = "NOT REGISTERED: a trial run of the machinery, it decides nothing for T1."
+KIND3_SENTENCE = (
+    "On kind (iii) the sign null's count at 0.05 exceeds the line it would have at its panel count, so the level of "
+    "pSign is not shown under an asymmetric volatility response. Kind (iii) has no line and never fails the run."
+)
+SIGN_CONVENTION = (
+    "u is 1 plus the number of draws at or above the real figure, so p is u / (draws + 1), the study's own "
+    "`r4.stats.p_value`, and a tie with a draw counts against the real figure. The normal score s is minus the normal "
+    "quantile of (u - 0.5) / (draws + 1): a positive s means that the real figure sits above its draws, toward "
+    "rejection, and the mean of s is 0 under an exact null. The offset line is one-sided: a negative mean is printed "
+    "and has no line."
+)
+
+
+def has_line(kind: int, null: str) -> bool:
+    """Kind 0 has a line under both nulls, kind 1 under the block shuffle only, kind 2 under neither."""
+    return kind == 0 or (kind == 1 and null == "block")
+
+
+def rank_positions(real: np.ndarray, draws: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """`u` and the study's `p` of every panel: `real` is (panels,), `draws` is (panels, draws).
+
+    # CHOICE: `u = 1 + #(draws >= real)`, ties at or above, the study's convention (`r4.stats.p_value`). `p` comes from
+    # that function and `u` from the same comparison, and a mismatch raises, so the offset and the tail share one rank.
+    """
+    n_draws = draws.shape[1]
+    u = 1 + (draws >= real[:, None]).sum(axis=1)
+    p = np.array([r4_stats.p_value(float(real[i]), draws[i]) for i in range(len(real))], dtype=np.float64)
+    if not np.array_equal(p, u / (n_draws + 1)):
+        raise CalibrationError("the study's p-value function and the position of the real figure disagree")
+    return u, p
+
+
+def normal_scores(u: np.ndarray, n_draws: int) -> np.ndarray:
+    """`s = -Phi^-1((u - 0.5) / (draws + 1))`, positive when the real figure sits above its draws.
+
+    # CHOICE: the sign is the negative of the quantile of the position from the top, so that a shift of the real
+    # figure upward (toward rejection) raises the mean, and the one-sided offset line catches it.
+    """
+    return -scipy_stats.norm.ppf((u - 0.5) / (n_draws + 1))
+
+
+def _num(x: Any) -> float:
+    value = float(x)
+    if not math.isfinite(value):
+        raise CalibrationError("a result is not finite")
+    return value
+
+
+def cell_row(
+    kind: int,
+    timeframe: str,
+    cell: str,
+    null: str,
+    real: np.ndarray,
+    draws: np.ndarray,
+    real_trades: np.ndarray,
+    draw_trades: np.ndarray,
+    panels: np.ndarray,
+) -> dict[str, Any]:
+    """Everything printed for one cell, timeframe, kind and null, over the panels of that kind of the part."""
+    u, p = rank_positions(real, draws)
+    s = normal_scores(u, draws.shape[1])
+    settings = np.array([setting_of(int(k)) for k in panels])
+    by_setting = {
+        str(setting): (_num(s[settings == setting].mean()) if (settings == setting).any() else None)
+        for setting in t1_synth.SETTINGS
+    }
+    n = len(real)
+    no_trade = int((real_trades == 0).sum())
+    row: dict[str, Any] = {
+        "kind": kind,
+        "timeframe": timeframe,
+        "cell": cell,
+        "null": null,
+        "panels": n,
+        "hasLine": has_line(kind, null),
+        "offsetMean": _num(s.mean()),
+        "offsetBySetting": by_setting,
+        "realTrades": _num(real_trades.mean()),
+        "drawTrades": _num(draw_trades.mean()),
+        "meanFigure": _num(real.mean()),
+        "noTradePanels": no_trade,
+        "noTradeNote": no_trade * 100 > NO_TRADE_NOTE_PERCENT * n,
+    }
+    for level in LEVELS:
+        row[f"count{level}"] = int((p <= level).sum())
+    return row
+
+
+def _check_entry(row: Mapping[str, Any], name: str, value: float | int, line: float | int | None) -> dict[str, Any]:
+    return {
+        "kind": row["kind"],
+        "timeframe": row["timeframe"],
+        "cell": row["cell"],
+        "null": row["null"],
+        "check": name,
+        "panels": row["panels"],
+        "value": value,
+        "line": line,
+        "holds": None if line is None else bool(value <= line),
+        "excess": None if line is None else value - line,
+    }
+
+
+def checks_of(row: Mapping[str, Any], apply_lines: bool) -> list[dict[str, Any]]:
+    """The offset check and the two tail checks of a row that has a line. The line of a check uses the panels of that
+    kind of the part, and the divisors are fixed at `TAIL_CHECKS` and `OFFSET_CHECKS` whatever part runs."""
+    if not row["hasLine"]:
+        return []
+    n = row["panels"]
+    offset_line = calibrate_t1_lines.offset_line(n, OFFSET_CHECKS) if apply_lines else None
+    out = [_check_entry(row, "offset", row["offsetMean"], offset_line)]
+    for level in LEVELS:
+        line = calibrate_t1_lines.tail_line(n, level, TAIL_CHECKS) if apply_lines else None
+        out.append(_check_entry(row, f"tail{level}", row[f"count{level}"], line))
+    return out
+
+
+def kind3_note(rows: Sequence[Mapping[str, Any]], apply_lines: bool) -> dict[str, Any]:
+    """The kind (iii) note: the sign null's count at 0.05 against the line it would have at its panel count."""
+    sign_rows = [r for r in rows if r["kind"] == 2 and r["null"] == "sign"]
+    exceeds: list[dict[str, Any]] = []
+    if apply_lines:
+        for row in sign_rows:
+            line = calibrate_t1_lines.tail_line(row["panels"], 0.05, TAIL_CHECKS)
+            if row["count0.05"] > line:
+                exceeds.append(
+                    {"timeframe": row["timeframe"], "cell": row["cell"], "count": row["count0.05"], "line": line}
+                )
+    return {
+        "present": bool(sign_rows),
+        "applied": apply_lines,
+        "exceeds": exceeds,
+        "sentence": KIND3_SENTENCE if exceeds else None,
+    }
+
+
+def build_check_result(
+    record: Mapping[str, Any],
+    arrays: Mapping[tuple[int, str], Mapping[str, np.ndarray]],
+    *,
+    smoke: bool = False,
+    apply_lines: bool = True,
+) -> dict[str, Any]:
+    """The result of `check`: every printed number, every check with its line and flag, the verdict."""
+    part = Part.from_mapping(record["part"])
+    draws_n = int(record["draws"])
+    rows: list[dict[str, Any]] = []
+    for kind in part.kinds():
+        for timeframe in part.timeframes:
+            data = arrays[(kind, timeframe)]
+            for j, cell in enumerate(part.cell_ids(timeframe)):
+                for null in NULLS:
+                    draw_trades = data[f"{null}_trades"][:, j]
+                    rows.append(
+                        cell_row(
+                            kind,
+                            timeframe,
+                            cell,
+                            null,
+                            data["real"][:, j],
+                            data[null][:, j, :],
+                            data["real_trades"][:, j],
+                            draw_trades,
+                            data["panels"],
+                        )
+                    )
+    checks = [entry for row in rows for entry in checks_of(row, apply_lines)]
+    failed = [entry for entry in checks if entry["holds"] is False]
+    registered = bool(record["registered"]) and not smoke
+    if smoke:
+        verdict = f"{SMOKE_SENTENCE}, the lines are for the registered panel counts and are not applied"
+    elif failed:
+        verdict = f"FAILED: {len(failed)} checks"
+    else:
+        verdict = "ALL CHECKS HOLD"
+    made = sum(row["hasLine"] for row in rows)
+    result: dict[str, Any] = {
+        "title": TITLE,
+        "subtitle": SUBTITLE,
+        "status": REGISTERED_STATUS if registered else NOT_REGISTERED,
+        "registered": registered,
+        "smoke": smoke,
+        "part": record["part"],
+        "designHash": record["designHash"],
+        "commit": record["commit"],
+        "codeDigest": record["codeDigest"],
+        "environment": record["environment"],
+        "seed": record["seed"],
+        "draws": draws_n,
+        "panelsByKind": {str(kind): part.panels[kind] for kind in part.kinds()},
+        "levels": list(LEVELS),
+        "fixedDivisors": {"tail": TAIL_CHECKS, "offset": OFFSET_CHECKS},
+        "checksMade": {"offset": made, "tail": made * len(LEVELS), "total": made * (1 + len(LEVELS))},
+        "linesApplied": apply_lines,
+        "linesNote": (
+            None
+            if draws_n == LINES_DRAWS or not apply_lines
+            else f"the lines are derived for {LINES_DRAWS} draws and this run has {draws_n}: an approximation"
+        ),
+        "convention": SIGN_CONVENTION,
+        "rows": rows,
+        "checks": checks,
+        "failed": failed,
+        "kind3": kind3_note(rows, apply_lines),
+        "noTradeNotes": [
+            {
+                "kind": r["kind"],
+                "timeframe": r["timeframe"],
+                "cell": r["cell"],
+                "null": r["null"],
+                "panels": r["noTradePanels"],
+                "of": r["panels"],
+            }
+            for r in rows
+            if r["noTradeNote"] and r["null"] == NULLS[0]
+        ],
+        "verdict": verdict,
+        "stop": None if smoke or not failed else (STOP_SENTENCE if registered else TRIAL_SENTENCE),
+    }
+    return result
+
+
+def merged_files(out: Path) -> tuple[bool, Path, Path, Path]:
+    """(registered, merged.json, merged.npz, SHA256SUMS) of the one run in a folder."""
+    found = [r for r in (True, False) if (out / f"{_prefix(r)}merged.json").exists()]
+    if not found:
+        raise CalibrationError("no merged.json in the folder, run merge first")
+    if len(found) != 1:
+        raise CalibrationError("the folder holds the merged result of both modes, use another folder")
+    registered = found[0]
+    prefix = _prefix(registered)
+    return registered, out / f"{prefix}merged.json", out / f"{prefix}merged.npz", out / f"{prefix}SHA256SUMS"
+
+
+def load_merged(
+    out: str | os.PathLike[str], allow_unregistered: bool = False
+) -> tuple[dict[str, Any], dict[tuple[int, str], dict[str, np.ndarray]]]:
+    """Read the merged part of a folder and check it against this code: the same design and design hash, the
+    registered seed in the registered mode only, the hashes of its files and the shape of its arrays. A NOT REGISTERED
+    run is refused unless `allow_unregistered`."""
+    out_dir = Path(out)
+    registered, json_path, npz_path, sums_path = merged_files(out_dir)
+    record = _read_json(json_path)
+    if record.get("format") != FORMAT:
+        raise CalibrationError(f"{json_path.name} has format {record.get('format')}, this code reads format {FORMAT}")
+    _check_provenance_fields(json_path.name, record)
+    if record.get("registered") is not registered:
+        raise CalibrationError(f"{json_path.name} has a name of the other mode than its record")
+    if not registered and not allow_unregistered:
+        raise CalibrationError("this merged result is NOT REGISTERED, it is refused unless --allow-unregistered")
+    seed, draws = record.get("seed"), record.get("draws")
+    if any(isinstance(v, bool) or not isinstance(v, int) for v in (seed, draws)) or seed < 0 or draws < 1:
+        raise CalibrationError(f"{json_path.name} has no valid seed and draws")
+    if registered and (seed != CALIBRATION_SEED or draws != REGISTERED_DRAWS):
+        raise CalibrationError("a registered result must carry the registered seed and draws")
+    if not registered and seed == CALIBRATION_SEED:
+        raise CalibrationError("a NOT REGISTERED result must not carry the registered seed")
+    part = Part.from_mapping(record.get("part"))
+    if record.get("designHash") != design_hash(part, seed, draws) or record.get("design") != design(part, seed, draws):
+        raise CalibrationError("the design of this merged result is not the design of this code and part")
+    if record["codeDigest"] != code_digest():
+        raise CalibrationError("the code that made this merged result is not the code that checks it")
+    json_sha = hashlib.sha256(json_path.read_bytes()).hexdigest()
+    try:
+        npz_sha = hashlib.sha256(npz_path.read_bytes()).hexdigest()
+        sums = sums_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise CalibrationError("cannot read the merged files") from exc
+    if (
+        sums != f"{npz_sha}  {npz_path.name}\n{json_sha}  {json_path.name}\n"
+        or record.get("mergedNpzSha256") != npz_sha
+    ):
+        raise CalibrationError("the merged files do not match their SHA256SUMS")
+    if record.get("cellIds") != {tf: list(part.cell_ids(tf)) for tf in part.timeframes}:
+        raise CalibrationError("the cell ids of the merged result are not those of its part")
+    wanted = {
+        merged_key(k, tf, name): (k, tf, name) for k in part.kinds() for tf in part.timeframes for name in FILE_ARRAYS
+    }
+    arrays: dict[tuple[int, str], dict[str, np.ndarray]] = {}
+    with np.load(npz_path) as data:
+        if sorted(data.files) != sorted(wanted):
+            raise CalibrationError("the merged arrays are not those of its part")
+        for key, (kind, timeframe, name) in wanted.items():
+            arrays.setdefault((kind, timeframe), {})[name] = np.asarray(data[key])
+    for (kind, timeframe), by_name in arrays.items():
+        _check_arrays(
+            f"{npz_path.name} k{kind} {timeframe}", by_name, list(range(part.panels[kind])), len(part.pairs), draws
+        )
+    return record, arrays
+
+
+def _f(x: float | None, digits: int = 3) -> str:
+    return "n/a" if x is None else f"{x:.{digits}f}"
+
+
+def _line_text(entry: Mapping[str, Any] | None) -> str:
+    if entry is None or entry["line"] is None:
+        return "no line"
+    line = entry["line"]
+    return _f(line) if isinstance(line, float) else str(line)
+
+
+def _holds_text(entries: Sequence[Mapping[str, Any]], has_row_line: bool, applied: bool) -> str:
+    if not has_row_line:
+        return "no line"
+    if not applied:
+        return "not applied"
+    return "yes" if all(e["holds"] for e in entries) else "NO"
+
+
+def render_check_markdown(result: Mapping[str, Any]) -> str:
+    """The report in plain words. No cell is ranked: the rows keep the order of the part."""
+    part = result["part"]
+    lines = [f"# {TITLE}", "", f"{SUBTITLE[0].upper()}{SUBTITLE[1:]}.", ""]
+    if result["smoke"]:
+        lines += [f"{SMOKE_SENTENCE}.", ""]
+    lines += [
+        f"Status: {result['status']}.",
+        "",
+        f"Part: timeframes {', '.join(part['timeframes'])}, {part['cellSet']} cells, panels per kind "
+        f"{', '.join(str(n) for n in part['panels'])} (kinds 0, 1 and 2).",
+        "",
+        f"Design hash: {result['designHash']}",
+        "",
+        f"Commit: {result['commit']}. Code digest: {result['codeDigest']}",
+        "",
+        f"Seed: {result['seed']}. Draws per null: {result['draws']}.",
+        "",
+        f"Verdict: {result['verdict']}.",
+        "",
+    ]
+    if result["stop"]:
+        lines += [result["stop"], ""]
+    if result["linesNote"]:
+        lines += [result["linesNote"], ""]
+    made, fixed = result["checksMade"], result["fixedDivisors"]
+    lines += [
+        f"Checks made in this part: {made['tail']} tail checks and {made['offset']} offset checks. The divisors are "
+        f"fixed at {fixed['tail']} for the tail lines and {fixed['offset']} for the offset line, whatever part runs.",
+        "",
+    ]
+    if result["failed"]:
+        lines += [
+            "## Failed checks",
+            "",
+            "| Kind | Timeframe | Cell | Null | Check | Value | Line | By how much |",
+            "| :--- | :--- | :--- | :--- | :--- | ---: | ---: | ---: |",
+        ]
+        for f in result["failed"]:
+            lines.append(
+                f"| {f['kind']} | {f['timeframe']} | {f['cell']} | {NULL_LABELS[f['null']]} | {f['check']} "
+                f"| {_f(f['value']) if isinstance(f['value'], float) else f['value']} | {_line_text(f)} "
+                f"| {_f(f['excess']) if isinstance(f['excess'], float) else f['excess']} |"
+            )
+        lines.append("")
+    kind3 = result["kind3"]
+    if kind3["sentence"]:
+        lines += [kind3["sentence"], ""]
+        lines += [f"- {e['timeframe']} {e['cell']}: count {e['count']}, line {e['line']}" for e in kind3["exceeds"]] + [
+            ""
+        ]
+    for note in result["noTradeNotes"]:
+        lines.append(
+            f"Note, not a failure: kind {note['kind']}, {note['timeframe']}, {note['cell']} makes no trade in "
+            f"{note['panels']} of {note['of']} panels, more than 10%."
+        )
+    if result["noTradeNotes"]:
+        lines.append("")
+    lines += ["## How the numbers are read", "", result["convention"], ""]
+    lines += [
+        "A line with no trade has the figure 0, so every panel has a figure and the specification's no-figure clauses "
+        "are dropped. The two generator settings pool in the checks, and the offset mean of each setting is printed "
+        "with no line.",
+        "",
+    ]
+    by_key = {(e["kind"], e["timeframe"], e["cell"], e["null"]): [] for e in result["checks"]}
+    for entry in result["checks"]:
+        by_key[(entry["kind"], entry["timeframe"], entry["cell"], entry["null"])].append(entry)
+    head = (
+        "| Cell | Null | Count 0.01 | Line | Count 0.05 | Line | Offset mean | Line | Offset, setting 1 "
+        "| Offset, setting 2 | Trades, real | Trades, draws | Mean figure | Panels with no trade | Holds |"
+    )
+    align = "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |"
+    seen: list[tuple[int, str]] = []
+    for row in result["rows"]:
+        key = (row["kind"], row["timeframe"])
+        if key not in seen:
+            seen.append(key)
+    for kind, timeframe in seen:
+        lines += [
+            f"## {KIND_LABELS[kind]}, {timeframe}, {result['panelsByKind'][str(kind)]} panels",
+            "",
+            head,
+            align,
+        ]
+        for row in result["rows"]:
+            if (row["kind"], row["timeframe"]) != (kind, timeframe):
+                continue
+            entries = by_key.get((kind, timeframe, row["cell"], row["null"]), [])
+            named = {e["check"]: e for e in entries}
+            lines.append(
+                f"| {row['cell']} | {NULL_LABELS[row['null']]} | {row['count0.01']} "
+                f"| {_line_text(named.get('tail0.01'))} "
+                f"| {row['count0.05']} | {_line_text(named.get('tail0.05'))} | {_f(row['offsetMean'])} "
+                f"| {_line_text(named.get('offset'))} | {_f(row['offsetBySetting']['1'])} "
+                f"| {_f(row['offsetBySetting']['2'])} | {_f(row['realTrades'], 1)} | {_f(row['drawTrades'], 1)} "
+                f"| {_f(row['meanFigure'], 4)} | {row['noTradePanels']} "
+                f"| {_holds_text(entries, row['hasLine'], result['linesApplied'])} |"
+            )
+        lines.append("")
+    return "\n".join(lines)
+
+
+def check_folder(
+    out: str | os.PathLike[str], allow_unregistered: bool = False, *, smoke: bool = False
+) -> dict[str, Any]:
+    """Check the merged part of a folder and write `calibration.json` and `calibration.md` (with the prefix of a
+    NOT REGISTERED run) beside it, refusing to overwrite. The result is written whether the checks hold or not."""
+    out_dir = Path(out)
+    record, arrays = load_merged(out_dir, allow_unregistered or smoke)
+    prefix = _prefix(record["registered"])
+    json_path, md_path = out_dir / f"{prefix}calibration.json", out_dir / f"{prefix}calibration.md"
+    if json_path.exists() or md_path.exists():
+        raise CalibrationError(f"{json_path.name} or {md_path.name} exists, nothing is overwritten")
+    result = build_check_result(record, arrays, smoke=smoke, apply_lines=not smoke)
+    md_bytes = render_check_markdown(result).encode("utf-8")
+    json_bytes = (json.dumps(result, indent=2, sort_keys=True, allow_nan=False) + "\n").encode("utf-8")
+    _write_bytes_atomic(md_path, md_bytes)
+    _write_bytes_atomic(json_path, json_bytes)
+    return result
+
+
+# 6. Timing
+
+# A seed that is none of the registered ones (20261220 to 20261222, 20261230) and none of the study's timing seeds
+# (515152 and 515153), for the timing run only.
+TIMING_SEED = 515_160
+TIMING_DRAWS = 5
+TIMING_CORES = 6
+HOURS_LIMIT = 24.0
+FIRST_PART_PANELS = (1_000, 1_000, 300)
+HOUR_OPTIONS: tuple[tuple[str, int], ...] = (
+    ("16", 1_000),
+    ("16", 600),
+    ("16", 300),
+    ("8", 1_000),
+    ("8", 600),
+    ("8", 300),
+)
+KIND3_HOUR_PANELS = 300
+SPEC_ESTIMATE_FIRST_PART = "20 to 450 core-hours (up to about 75 hours on six cores)"
+SPEC_ESTIMATE_HOUR_PART = "80 to 1,600 core-hours"
+STOP_FIRST_PART = (
+    "STOP: the 1d and 4h part projects more than 24 hours on six cores. Nothing starts, and the research lead decides "
+    "before the registered seed is used, with no reduction pre-authorised."
+)
+STOP_HOUR_PART = (
+    "STOP: 300 panels per kind of the 8 cells do not fit the 24 hours of the 1h part. Nothing starts. The research "
+    "lead asks the owner whether the 1h cells run with no calibration and say so in their pass sentence, or are not "
+    "nominated."
+)
+SMOKE_SEED = 515_161
+SMOKE_DRAWS = 3
+SMOKE_PANELS = (2, 2, 2)
+SMOKE_CELL_SET = "smoke"
+SMOKE_COMMIT = "0" * 40
+SMOKE_SENTENCE = "SMOKE, 2 panels per kind, 3 draws, not a calibration"
+if len({TIMING_SEED, SMOKE_SEED, CALIBRATION_SEED, t1_declaration.MODULE_SEED, t1_declaration.SIGN_SEED}) != 5:
+    raise RuntimeError("the timing and smoke seeds must be none of the registered seeds")
+
+
+@dataclass(frozen=True)
+class TimingMeasurement:
+    """Seconds per panel on this machine, one worker.
+
+    `generation[kind]` is the seconds to make the 1h panel and build the 4h and 1d panels from it.
+    `scoring[(cells, kind, timeframe)]` is the seconds per panel at `REGISTERED_DRAWS` draws of one timeframe with the
+    generation taken out.
+    """
+
+    draws: int
+    days: int
+    generation: dict[int, float]
+    scoring: dict[tuple[str, int, str], float]
+    peak_mb: float
+
+
+def _peak_memory_mb() -> float:
+    """# CHOICE: a copy of the study's private `_peak_memory_mb` for this process (bytes on macOS, KB on Linux)."""
+    scale = 1.0 / (1024.0 * 1024.0) if sys.platform == "darwin" else 1.0 / 1024.0
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * scale
+
+
+def _time_panel(part: Part, kind: int, draws: int) -> float:
+    began = time.perf_counter()
+    compute_panel(design(part, TIMING_SEED, draws), kind, 0)
+    return time.perf_counter() - began
+
+
+def measure_timing(draws: int = TIMING_DRAWS, cell_sets: Sequence[str] = ("16", "8")) -> TimingMeasurement:
+    """Time `compute_panel` on one synthetic panel per kind, timeframe and cell set, on `TIMING_SEED`.
+
+    # CHOICE: each (kind, timeframe, cell set) is timed at 1 draw and at `draws` draws per null. The cost of one draw is
+    # the difference over `draws - 1`, the fixed part (the real scoring and the generation) is what is left of the
+    # 1-draw time, and the seconds at 100 draws is the fixed part without the generation plus 100 times the cost of a
+    # draw. The generation is timed on its own and counted once per panel, as a part with several timeframes makes it.
+    """
+    if isinstance(draws, bool) or not isinstance(draws, int) or draws < 2:
+        raise CalibrationError("--draws must be an integer of at least 2")
+    generation: dict[int, float] = {}
+    scoring: dict[tuple[str, int, str], float] = {}
+    for kind in KINDS:
+        began = time.perf_counter()
+        panel = t1_synth.make_panel(
+            t1_synth.panel_rng(TIMING_SEED, kind, 0),
+            kind,
+            setting_of(0),
+            days=PANEL_DAYS,
+            coins=len(t1_synth.SIGNAL_COINS),
+        )
+        t1_synth.panels_for(panel)
+        generation[kind] = time.perf_counter() - began
+        only = tuple(1 if k == kind else 0 for k in KINDS)
+        for cells in cell_sets:
+            for timeframe in TIMEFRAME_ORDER:
+                part = Part((timeframe,), cells, only)
+                one, many = _time_panel(part, kind, 1), _time_panel(part, kind, draws)
+                per_draw = max((many - one) / (draws - 1), 0.0)
+                fixed = max(one - per_draw - generation[kind], 0.0)
+                scoring[(cells, kind, timeframe)] = fixed + REGISTERED_DRAWS * per_draw
+    return TimingMeasurement(draws, PANEL_DAYS, generation, scoring, _peak_memory_mb())
+
+
+def part_seconds(m: TimingMeasurement, cells: str, timeframes: Sequence[str]) -> dict[int, float]:
+    """Seconds per panel of each kind for a part: the generation once and the scoring of each timeframe."""
+    return {k: m.generation[k] + sum(m.scoring[(cells, k, tf)] for tf in timeframes) for k in KINDS}
+
+
+def projected_hours(seconds_by_kind: Mapping[int, float], panels: Sequence[int], cores: int = TIMING_CORES) -> float:
+    """Hours on `cores` cores for `panels` panels of each kind, assuming that the workers do not slow each other."""
+    return sum(seconds_by_kind[k] * panels[k] for k in KINDS) / cores / 3600.0
+
+
+def plan_hour_part(
+    m: TimingMeasurement, limit: float = HOURS_LIMIT, cores: int = TIMING_CORES
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    """The options of the 1h part in the order of the specification and the first that fits `limit` hours.
+
+    An option is the cell set and the panels of kinds 0 and 1. Kind 2 is added at `KIND3_HOUR_PANELS` panels to the
+    1,000 option only, and only if the projection with it still fits.
+    """
+    options: list[dict[str, Any]] = []
+    for cells, n in HOUR_OPTIONS:
+        seconds = part_seconds(m, cells, ("1h",))
+        without = projected_hours(seconds, (n, n, 0), cores)
+        with_kind3 = projected_hours(seconds, (n, n, KIND3_HOUR_PANELS), cores) if n == 1_000 else None
+        options.append(
+            {"cells": cells, "panels": n, "hours": without, "hoursWithKind3": with_kind3, "fits": without <= limit}
+        )
+    chosen = next((o for o in options if o["fits"]), None)
+    if chosen is not None:
+        chosen = {**chosen, "kind3": chosen["hoursWithKind3"] is not None and chosen["hoursWithKind3"] <= limit}
+    return options, chosen
+
+
+def timing_report(m: TimingMeasurement) -> tuple[list[str], int]:
+    """The printed lines of the timing run and its exit code (1 when a stop of the specification applies). Seconds,
+    memory and hours only, nothing of any panel's result."""
+    out = [
+        f"{TITLE}. T1 calibration timing on synthetic panels, no real data. Seconds, memory and hours only, nothing is "
+        "written.",
+        f"timing seed {TIMING_SEED} (none of the registered seeds {t1_declaration.MODULE_SEED}, "
+        f"{t1_declaration.SIGN_SEED}, {t1_declaration.CALIBRATION_SEED}, 20261230, and not the study's 515152)",
+        f"one worker, one panel per kind of {m.days} days, timed at 1 draw and at {m.draws} draws per null and scaled "
+        f"linearly to {REGISTERED_DRAWS} draws (the cost of a draw is the difference over {m.draws - 1}, the rest is "
+        "fixed, the generation of the panels is added once per panel and timed apart)",
+        "",
+    ]
+    for kind in KINDS:
+        out.append(f"kind {kind}: generation of the 1h, 4h and 1d panels {m.generation[kind]:.2f} s per panel")
+        for cells in ("16", "8"):
+            per_tf = ", ".join(f"{tf} {m.scoring[(cells, kind, tf)]:.1f} s" for tf in ("1d", "4h", "1h"))
+            out.append(f"kind {kind}, {cells} cells, seconds per panel at {REGISTERED_DRAWS} draws: {per_tf}")
+    out.append(f"peak memory: {m.peak_mb:.0f} MB in this process")
+    out.append("")
+    stop = False
+    first = part_seconds(m, "16", ("1d", "4h"))
+    hours = projected_hours(first, FIRST_PART_PANELS)
+    core_hours = projected_hours(first, (1_000, 1_000, 0), 1)
+    out += [
+        f"1d and 4h part, 16 cells, panels per kind {FIRST_PART_PANELS[0]}, {FIRST_PART_PANELS[1]} and "
+        f"{FIRST_PART_PANELS[2]}: {hours:.1f} hours on {TIMING_CORES} cores, assuming that the workers do not slow "
+        f"each other ({projected_hours(first, FIRST_PART_PANELS, 1):.1f} core-hours)",
+        f"  specification's estimate, to be replaced by this measurement: {SPEC_ESTIMATE_FIRST_PART}; measured for "
+        f"1,000 panels of two kinds: {core_hours:.1f} core-hours, {core_hours / TIMING_CORES:.1f} hours on "
+        f"{TIMING_CORES} cores",
+    ]
+    if hours > HOURS_LIMIT:
+        out.append(STOP_FIRST_PART)
+        stop = True
+    options, chosen = plan_hour_part(m)
+    sixteen = part_seconds(m, "16", ("1h",))
+    hour_core = projected_hours(sixteen, (1_000, 1_000, 0), 1)
+    out.append(f"1h part, in at most {HOURS_LIMIT:g} hours on {TIMING_CORES} cores, in the order of the specification:")
+    for option in options:
+        extra = (
+            f", with kind 2 at {KIND3_HOUR_PANELS}: {option['hoursWithKind3']:.1f} hours"
+            if option["hoursWithKind3"] is not None
+            else ""
+        )
+        out.append(
+            f"  {option['cells']} cells, {option['panels']} panels of kinds 0 and 1: {option['hours']:.1f} hours"
+            f"{extra}, {'fits' if option['fits'] else 'does not fit'}"
+        )
+    out.append(
+        f"  specification's estimate, to be replaced by this measurement: {SPEC_ESTIMATE_HOUR_PART} for 16 cells at "
+        f"1,000 panels of two kinds; measured: {hour_core:.1f} core-hours, {hour_core / TIMING_CORES:.1f} hours on "
+        f"{TIMING_CORES} cores"
+    )
+    if chosen is None:
+        out.append(STOP_HOUR_PART)
+        stop = True
+    else:
+        kind3 = f", kind 2 at {KIND3_HOUR_PANELS} panels included" if chosen["kind3"] else ", kind 2 left out"
+        out.append(f"  first that fits: {chosen['cells']} cells, {chosen['panels']} panels of kinds 0 and 1{kind3}")
+    return out, 1 if stop else 0
+
+
+# 7. Smoke
+
+
+@contextlib.contextmanager
+def _smoke_cell_set() -> Iterator[None]:
+    """# CHOICE: the smoke run has 2 cells, and a part names its cells through `CELL_SETS`, so the two are registered
+    under a private name for the length of the run and removed after it. The design of every real part is untouched."""
+    if SMOKE_CELL_SET in CELL_SETS:
+        raise CalibrationError("the smoke cell set exists already")
+    CELL_SETS[SMOKE_CELL_SET] = CELLS_8[:2]
+    try:
+        yield
+    finally:
+        del CELL_SETS[SMOKE_CELL_SET]
+
+
+def run_smoke(out: str | os.PathLike[str] | None = None) -> dict[str, Any]:
+    """2 panels per kind, 3 draws, 1d only, 2 cells, one shard, merge, check, on `SMOKE_SEED`. NOT REGISTERED, the
+    lines are not applied. The files go to `out` when it is given, else to a folder that is removed."""
+    with contextlib.ExitStack() as stack:
+        if out is None:
+            folder = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="t1-smoke-"))) / "run"
+        else:
+            folder = Path(out)
+        revision = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="t1-smoke-revision-"))) / "REVISION"
+        revision.write_text(SMOKE_COMMIT + "\n", encoding="utf-8")
+        stack.enter_context(_smoke_cell_set())
+        part = Part(("1d",), SMOKE_CELL_SET, SMOKE_PANELS)
+        run_trial(part, folder, SMOKE_SEED, 0, 1, draws=SMOKE_DRAWS, revision_file=revision)
+        merge(folder)
+        return check_folder(folder, smoke=True)
+
+
+# 8. Command line
 
 
 def _part_from_args(args: argparse.Namespace) -> Part:
@@ -885,7 +1577,33 @@ def build_parser() -> argparse.ArgumentParser:
     compute.add_argument("--revision-file", default=None, help="another seed only")
     merge_parser = sub.add_parser("merge", help="merge the shards of a folder")
     merge_parser.add_argument("--out", required=True)
+    check = sub.add_parser("check", help="apply the lines to a merged part and write calibration.json and .md")
+    check.add_argument("--out", required=True, help="the folder of the merged part, the result is written there")
+    check.add_argument(
+        "--allow-unregistered", action="store_true", help="check a NOT REGISTERED run (the result says so)"
+    )
+    timing = sub.add_parser("timing", help="print seconds, memory and projections on synthetic panels, write nothing")
+    timing.add_argument("--draws", type=int, default=TIMING_DRAWS, help="draws per null to time, scaled to 100")
+    smoke = sub.add_parser("smoke", help="run the machinery on 2 panels per kind, not a calibration")
+    smoke.add_argument("--out", default=None, help="keep the files of the smoke run in this folder")
     return parser
+
+
+def _print_check(result: Mapping[str, Any], folder: str | os.PathLike[str]) -> None:
+    prefix = _prefix(result["registered"])
+    print(f"calibration result: {Path(folder) / f'{prefix}calibration.json'}")
+    print(f"status: {result['status']}")
+    print(f"verdict: {result['verdict']}")
+    for f in result["failed"]:
+        value, line = (f"{x:.4f}" if isinstance(x, float) else str(x) for x in (f["value"], f["line"]))
+        print(
+            f"failed: kind {f['kind']}, {f['timeframe']}, {f['cell']}, {f['null']}, {f['check']}: "
+            f"{value} against the line {line}"
+        )
+    if result["stop"]:
+        print(result["stop"])
+    if result["kind3"]["sentence"]:
+        print(result["kind3"]["sentence"])
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -894,6 +1612,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "merge":
             record = merge(args.out)
             print(f"merged: {Path(args.out) / record['mergedNpz']}")
+            return 0
+        if args.command == "check":
+            result = check_folder(args.out, args.allow_unregistered)
+            _print_check(result, args.out)
+            return 1 if result["failed"] else 0
+        if args.command == "timing":
+            lines, code = timing_report(measure_timing(args.draws))
+            print("\n".join(lines))
+            return code
+        if args.command == "smoke":
+            result = run_smoke(args.out)
+            print(SMOKE_SENTENCE)
+            print(f"status: {result['status']}")
+            print("the lines are for the registered panel counts and are not applied here")
+            print(f"machinery ran: {len(result['rows'])} rows, {len(result['checks'])} checks computed")
             return 0
         part = _part_from_args(args)
         seed = CALIBRATION_SEED if args.seed is None else args.seed
