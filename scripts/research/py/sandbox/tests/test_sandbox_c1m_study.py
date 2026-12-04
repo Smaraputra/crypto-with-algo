@@ -1155,7 +1155,7 @@ def test_run_returns_a_result_for_every_planned_line_and_validate_results_passes
     assert [p.record_id for p in ran.planned] == ids
     assert [r.record_id for r in ran.output.results] == ids
     runner.validate_results(ran.planned, ran.output.results)
-    assert ran.output.artifacts == []  # brief 31d2 plugs the artifacts in
+    assert ran.output.artifacts == list(m.ARTIFACT_FILES)  # brief 31d2: the six files, in this order
     assert all(isinstance(s, str) for s in (*ran.output.sections, *ran.output.header))
     # one segment each, labelled `book` for a book line or control and `perp` for a single-coin line or its baseline
     expected = {decl.line_id(line): "book" if isinstance(line, decl.C1mCell) else "perp" for line in cut_lines()}
@@ -1512,7 +1512,7 @@ def test_results_in_the_planned_order_pass_the_id_check(
 
 def test_every_section_is_a_string_and_the_declaration_carries_the_hash(ran: Ran) -> None:
     sections = ran.output.sections
-    assert len(sections) == 7 and all(isinstance(s, str) and s.startswith("## ") for s in sections)
+    assert len(sections) == 8 and all(isinstance(s, str) and s.startswith("## ") for s in sections)
     assert ran.declaration_hash in sections[0]
     headers = [s.splitlines()[0] for s in sections]
     assert headers == [
@@ -1523,6 +1523,7 @@ def test_every_section_is_a_string_and_the_declaration_carries_the_hash(ran: Ran
         "## Controls",
         "## Calendar years",
         "## Zero-exposure runs",
+        "## Artifacts",
     ]
     assert ran.output.header[0] == f"{MARK}." and any(ran.declaration_hash in line for line in ran.output.header)
     assert any("No figure here is a sealed read" in line for line in ran.output.header)

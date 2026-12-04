@@ -12,10 +12,20 @@ committed list of pairs. The `um-1h` pull is fingerprinted and never read here (
 first and last bar). Every reader returns nothing from 2025-01-01 onward: the span from there to the end of history is
 sealed (owner, 2026-12-02), and no figure of this module is a sealed read.
 
-NOT in this module (brief 31d2): the artifacts (`trades.parquet`, `daily.parquet`, `weights.parquet`,
-`funding.parquet`, `features.parquet`) and their check. `StudyOutput.artifacts` is empty here. The two family-wide
-views of X1 (the family-wise share and the label permutation) are not part of this module either: the specification
-decides later whether C1m has them. There is no `--timing` command.
+Artifacts (brief 31d2, spec correction 7). The book lines and the single-coin lines cannot share one `daily.parquet`
+(X1's and M1's daily schemas differ), so six files are written, in this order:
+
+- BOOK, X1's schemas byte for byte: `daily.parquet` (every book line with a figure and the book controls),
+  `weights.parquet` (with the `book` column) and `funding.parquet` (with the `book` column).
+- SINGLE-COIN, M1's schemas byte for byte: `single-daily.parquet` and `single-trades.parquet` (the single-coin lines
+  with a figure and the single-coin baseline).
+- `features.parquet`: coin, day and one column per signal and window (`<name>_<L>`), the score as used. It is a hashed
+  artifact for readers. The scan does NOT need it: the study checks it against the score matrices, nothing reads it.
+
+Each group is written under a `.partial` name, read back and checked, then renamed. `write_artifacts` writes all six
+as the last step that can fail, and any failure (a SIGTERM included) removes every partial and final file. The two
+family-wide views of X1 (the family-wise share and the label permutation) are not part of this module: the
+specification decides later whether C1m has them. There is no `--timing` command.
 
 `sandbox.runner` runs the study. Look at the inputs first, from `scripts/research/py`. `--preflight` prints the counts
 of the declaration, of the universe and of the data (per month and universe the coins with a rank and with each
@@ -41,6 +51,7 @@ import re
 import signal
 import sys
 import threading
+import time
 import zipfile
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
@@ -50,6 +61,8 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
 
 from sandbox import (
     EXPLORE_END,
@@ -63,12 +76,22 @@ from sandbox import (
 )
 from sandbox import c1m_declaration as decl
 from sandbox import c1m_features as feat
+from sandbox.atlas import bar_returns
 from sandbox.calibrate_x1 import code_digest
 from sandbox.causality import CausalCase
 from sandbox.checks.c1m_coverage import LOCKED_METRICS_FILES
+from sandbox.measures import trade_funding
 from sandbox.runlog import MARK
 from sandbox.runner import Context, Planned, Result, Segment, StudyOutput, Year
-from sandbox.x1_cells import MAX_WORKERS, STATUS_OK, CellResult, ControlResult
+from sandbox.studies.m1_atlas import CONSISTENCY_ABS_TOL, CONSISTENCY_REL_TOL
+from sandbox.studies.m1_atlas import DAILY_SCHEMA as SINGLE_DAILY_SCHEMA
+from sandbox.studies.m1_atlas import TRADES_SCHEMA as SINGLE_TRADES_SCHEMA
+from sandbox.studies.x1_cross_section import DAILY_SCHEMA as BOOK_DAILY_SCHEMA
+from sandbox.studies.x1_cross_section import FUNDING_SCHEMA as BOOK_FUNDING_SCHEMA
+from sandbox.studies.x1_cross_section import WEIGHTS_SCHEMA as BOOK_WEIGHTS_SCHEMA
+from sandbox.studies.x1_cross_section import ArtifactReport, BookRows, CheckSummary
+from sandbox.studies.x1_cross_section import expected_books as x1_expected_books
+from sandbox.x1_cells import MAX_WORKERS, STATUS_OK, CellResult, ControlResult, Prepared
 from sandbox.x1_cells import causal_cases as book_causal_cases
 from sandbox.x1_universe import (
     ReaderError,
@@ -108,8 +131,9 @@ SINGLE_DRAWS = c1m_single.DRAWS
 # CHOICE: the nulls are called with the declaration's constants through these module names, so that a test cuts them.
 NULL_RESAMPLES = decl.NULL_RESAMPLES
 SIGN_DRAWS = decl.SIGN_DRAWS
-# CHOICE: M1's SIGNIFICANCE (the level at which `nullsDisagree` is set). Copied, not imported: this module does not
-# import from `sandbox.studies`. A test ties it to M1's.
+# CHOICE: M1's SIGNIFICANCE (the level at which `nullsDisagree` is set). Copied, not imported: the imports from
+# `sandbox.studies` are the schemas and the public classes of the artifact section, and a helper or a constant stays a
+# copy. A test ties it to M1's.
 SIGNIFICANCE = 0.05
 WORKERS_ENV = "C1M_WORKERS"
 TERMINATE_CODE = 128 + int(signal.SIGTERM)
@@ -163,6 +187,32 @@ METRICS_CAUSAL_CUT_DAY = 4
 # CHOICE: the preflight names the 5 coins with the most off-grid metrics rows (brief 31d1b: "top 5 by count").
 OFF_GRID_TOP = 5
 
+# The artifacts (brief 31d2, spec correction 7). The three book names are X1's (a test ties them), the two single-coin
+# names and the features name are C1m's own, because the two kinds of line cannot share one `daily.parquet`.
+DAILY_FILE = "daily.parquet"
+WEIGHTS_FILE = "weights.parquet"
+FUNDING_FILE = "funding.parquet"
+SINGLE_DAILY_FILE = "single-daily.parquet"
+SINGLE_TRADES_FILE = "single-trades.parquet"
+FEATURES_FILE = "features.parquet"
+BOOK_FILES = (DAILY_FILE, WEIGHTS_FILE, FUNDING_FILE)
+SINGLE_FILES = (SINGLE_DAILY_FILE, SINGLE_TRADES_FILE)
+ARTIFACT_FILES = (*BOOK_FILES, *SINGLE_FILES, FEATURES_FILE)
+BOOK_CELL = "cell"  # the `book` value of a cell's own book in weights.parquet and funding.parquet
+TWIN_PREFIX = "twin-"  # the `book` value of a twin is `twin-<lag>`, the lags being those of `decl.stale_lags`
+PARTIAL_SUFFIX = ".partial"
+PARQUET_COMPRESSION = "zstd"
+CONSISTENCY_TOL = 1e-12
+# CHOICE: copies of X1's constants of the artifact check (`x1_cross_section.PARTIAL_SUFFIX`, `PARQUET_COMPRESSION`,
+# `CONSISTENCY_TOL`, `FUNDING_CHECK_STRIDE`, `FUNDING_CHECK_SEED` and `FUNDING_CHECK_LIMIT_SECONDS`, `HOUR_MS`). The
+# stride is 1: every line with a figure is checked against the raw settlements of the pull. X1's timing command printed
+# the seconds of that check and moved to a seeded sample of one line in 10 above 300 s; C1m has no timing command, so
+# the stride stays 1 and the sample code (`_funding_sample`) is kept, and a test ties each constant to X1's.
+FUNDING_CHECK_STRIDE = 1
+FUNDING_CHECK_SEED = 5_150_707
+FUNDING_CHECK_LIMIT_SECONDS = 300
+HOUR_MS = feat.HOUR_MS
+
 __all__ = [
     "BARS_ID",
     "BOOK_LABEL",
@@ -176,13 +226,27 @@ __all__ = [
     "SINGLE_LABEL",
     "SPOT_ID",
     "STUDY_ID",
+    "ARTIFACT_FILES",
+    "BOOK_FILES",
+    "FEATURES_FILE",
+    "SINGLE_FILES",
+    "ArtifactError",
+    "ArtifactsReport",
     "C1mMarket",
     "ConfigError",
+    "FeaturesReport",
     "Settings",
+    "SingleArtifactReport",
+    "SingleCheckSummary",
     "Terminated",
     "assemble_market",
+    "book_line_rows",
+    "book_prepared",
     "build_market",
     "causal_cases",
+    "check_book_artifacts",
+    "check_features",
+    "check_single_artifacts",
     "controls",
     "cost_text",
     "load_market",
@@ -202,11 +266,19 @@ __all__ = [
     "to_result",
     "without_locked_files",
     "worker_count",
+    "write_artifacts",
+    "write_book_artifacts",
+    "write_features",
+    "write_single_artifacts",
 ]
 
 
 class ConfigError(ValueError):
     """The config or the declaration it names is refused."""
+
+
+class ArtifactError(ValueError):
+    """The artifacts do not add up to the figures of the run, or hold something the run may not write."""
 
 
 # 1. Config
@@ -1036,9 +1108,7 @@ def score_book_part(
     the universe's panel (spec correction 6e: the guard is the caller's word). A market whose inputs sit on another
     panel is refused with a ValueError.
     """
-    prep = c1m_cells.prepare_c1m(
-        market.universe.panel, market.universe.funding, market.scores, scores_panel=market.inputs.panel
-    )
+    prep = book_prepared(market)
     return c1m_cells.score_all(
         prep,
         book_lines,
@@ -1087,6 +1157,1300 @@ def score_single_part(
     )
     baseline = c1m_single.baseline_line(segment) if with_baseline else None
     return results, baseline, segment
+
+
+# 6b. Artifacts (brief 31d2, spec correction 7)
+
+
+def book_prepared(market: C1mMarket) -> c1m_cells.C1mPrepared:
+    """The book part's `C1mPrepared`: X1's prepared panel and the market's scores, with `scores_panel` the panel the
+    scores were built on (spec correction 6e: the guard is the caller's word)."""
+    return c1m_cells.prepare_c1m(
+        market.universe.panel, market.universe.funding, market.scores, scores_panel=market.inputs.panel
+    )
+
+
+def expected_books(line: decl.C1mCell) -> tuple[str, ...]:
+    """The `book` values written for a book line: a delay-0 cell holds its own book and its twins (`twin-<lag>`, the
+    lags of D14 through the carrier cell), a delay-1 cell its own book. X1's rule (`x1_cross_section.expected_books`) on
+    the carrier."""
+    return x1_expected_books(decl.carrier(line))
+
+
+# CHOICE: the helpers below are copies of X1's underscore helpers (`x1_cross_section._growth`, `_funding_dense`,
+# `_trade_split`, `_cost_matrix`, `_rows_of`, `_table`, `_daily_table`, `_group_keys`, `_unique_groups`,
+# `_bytes_by_cell`, `_same`, `_close`, `_Grid`, `_dense`, `_settlement_funding`, `_refuse_early_rows`,
+# `_check_cost_column`, `_rebuild_line`, `_funding_sample`, `_columns`): an underscore name of another module is not
+# imported. They differ
+# from the originals in one way only: the score of a cell is the C1m matrix and the cell handed to the book is the
+# carrier (`decl.carrier`), so no score cache of X1 is read and the id of a line is `decl.line_id`. Tests tie them to
+# the originals (`tests/test_sandbox_c1m_artifacts.py`): the three files of the C1m writer equal X1's writer's
+# files value for value on a panel where a C1m cell's score is X1's `ret` score, and each helper is called beside its
+# original.
+
+
+def _growth(base: Prepared) -> np.ndarray:
+    return 1.0 + np.where(np.isfinite(base.R), base.R, 0.0)
+
+
+def _funding_dense(base: Prepared, W: np.ndarray) -> np.ndarray:
+    """The funding charged per day and coin from the weights alone (the writer's; the check does not use it).
+
+    A settlement at 00:00 UTC of day d is charged on the notional held at the close of day d - 1 (the weight of that day
+    times its growth), any other settlement of day d on the weight of day d (study brief, "The book", point 6).
+    """
+    arriving = np.zeros_like(W)
+    arriving[1:] = W[:-1] * _growth(base)[:-1]
+    return base.rate_open * arriving + base.rate_intraday * W
+
+
+def _own_book(base: Prepared, score: np.ndarray, carrier: book.Cell) -> book.Book:
+    """The cell's own book, as `book.twin_books` builds it (the twins are not needed here)."""
+    fresh = book.restrict(score, book.stale_lags(carrier))
+    built = book.run_book(
+        base.panel,
+        base.R,
+        base.last_bar,
+        fresh,
+        base.rank,
+        base.cost50,
+        base.rate_open,
+        base.rate_intraday,
+        H=carrier.H,
+        U=carrier.U,
+        weights=carrier.weights,
+        delay=carrier.delay,
+    )
+    return book.mirror(built) if carrier.direction == "rev" else built
+
+
+def _trade_split(base: Prepared, score: np.ndarray, carrier: book.Cell) -> tuple[np.ndarray, np.ndarray]:
+    """The notional traded per day and coin split in two: the rebuild trades and the missing-bar exits.
+
+    `book.run_book` only returns their sum (`Book.traded`) and its cost per day, but a rebuild trade pays the cost of
+    the decision, `delay` days before the fill, and an exit the cost of the day before it, so for a delay of 1 the
+    cost of a coin-day needs the split. This is the tranche accounting of `run_book` for the trades alone, scaled by
+    1 / H. The caller refuses a split whose sum differs from `Book.traded` or whose cost differs from `Book.cost`.
+
+    # CHOICE: the loop repeats the trade accounting of `book.run_book` (the book file is certified and not edited here).
+    # A drift between the two shows as an `ArtifactError` when the artifacts are written.
+    """
+    panel = base.panel
+    t_len, n_coins = panel.open.shape
+    fresh = book.restrict(score, book.stale_lags(carrier))
+    bar = book.has_bar(panel)
+    target = book.target_weights(fresh, base.rank, bar, U=carrier.U, weights=carrier.weights)
+    day_number = panel.days // DAY_MS
+    growth = _growth(base)
+    rebuilt = np.zeros((t_len, n_coins))
+    leaving = np.zeros((t_len, n_coins))
+    carried: dict[int, np.ndarray] = {}
+    H, delay = carrier.H, carrier.delay
+    for t in range(t_len - 1 - delay):
+        f = t + 1 + delay
+        k = int(day_number[t] % H)
+        e = min(f + H - 1, t_len - 1)
+        m = e - f + 1
+        arriving = carried.pop(k, None)
+        goal = np.where(bar[f], target[t], 0.0)
+        rebuilt[f] += np.abs(goal) if arriving is None else np.abs(goal - arriving)
+        if not goal.any():
+            continue
+        steps = np.empty((m, n_coins))
+        steps[0] = goal
+        if m > 1:
+            steps[1:] = growth[f:e]
+        w = np.cumprod(steps, axis=0)
+        left = base.last_bar[f : e + 1]
+        if m > 1:
+            w[1:][np.logical_or.accumulate(left[:-1], axis=0)] = 0.0
+        end_notional = w * growth[f : e + 1]
+        exiting = (w != 0.0) & left
+        if e == t_len - 1:
+            exiting[-1] = False
+        if exiting.any():
+            leaving[f : e + 1] += np.where(exiting, np.abs(end_notional), 0.0)
+        if e < t_len - 1:
+            carried[k] = np.where(left[-1], 0.0, end_notional[-1])
+    return rebuilt / H, leaving / H
+
+
+def _cost_matrix(
+    base: Prepared, score: np.ndarray, carrier: book.Cell, cell_book: book.Book, line_name: str
+) -> np.ndarray:
+    """The cost of a side paid per day and coin by the cell's own book (the sum over the coins is `Book.cost`).
+
+    A delay of 0: the traded notional times the cost of the day before the fill (the decision and the exit read the same
+    row). A delay of 1: a rebuild trade pays the cost of two days before the fill and an exit that of the day before it.
+    """
+    c = base.cost50
+    cost = np.zeros_like(cell_book.traded)
+    if carrier.delay == 0:
+        cost[1:] = cell_book.traded[1:] * c[:-1]
+    else:
+        rebuilt, leaving = _trade_split(base, score, carrier)
+        if np.max(np.abs(rebuilt + leaving - cell_book.traded), initial=0.0) > CONSISTENCY_TOL:
+            raise ArtifactError(f"{line_name}: the trade split does not add up to the traded notional")
+        cost[2:] += rebuilt[2:] * c[:-2]
+        cost[1:] += leaving[1:] * c[:-1]
+    if np.max(np.abs(cost.sum(axis=1) - cell_book.cost), initial=0.0) > CONSISTENCY_TOL:
+        raise ArtifactError(f"{line_name}: the cost per coin does not add up to the cost of the book")
+    return cost
+
+
+def _rows_of(base: Prepared, name: str, built: book.Book, cost_matrix: np.ndarray | None, start: int) -> BookRows:
+    """Weights: a row per day and coin with a weight held after the day's open or a notional traded at it, from the day
+    before the series starts (the funding of the first day needs the weight held before it). Funding: a row per day of
+    the series and coin with a charge. `cost_matrix` None means a book that pays no cost (a twin)."""
+    W, traded = built.W, built.traded
+    first = max(start - 1, 0)
+    day_idx, coin_idx = np.nonzero((W[first:] != 0.0) | (traded[first:] != 0.0))
+    day_idx = day_idx + first
+    days = base.panel.days
+    symbols = np.asarray(base.panel.symbols)
+    weights = {
+        "day": days[day_idx],
+        "symbol": symbols[coin_idx],
+        "weight": W[day_idx, coin_idx],
+        "traded": traded[day_idx, coin_idx],
+        "cost": np.zeros(len(day_idx)) if cost_matrix is None else cost_matrix[day_idx, coin_idx],
+    }
+    fund = _funding_dense(base, W)
+    f_day, f_coin = np.nonzero(fund[start:] != 0.0)
+    f_day = f_day + start
+    funding = {"day": days[f_day], "symbol": symbols[f_coin], "funding": fund[f_day, f_coin]}
+    return BookRows(name, weights, funding)
+
+
+def book_line_rows(prep: c1m_cells.C1mPrepared, line: decl.C1mCell, result: CellResult) -> list[BookRows]:
+    """The books written for one book line with a figure, from the day before its series starts.
+
+    A delay-0 cell: its own book (`book` value `cell`) and every twin book (`twin-<lag>`), as `book.twin_books` builds
+    them from the C1m signal matrix through the carrier cell. A delay-1 cell: its own book only. The scan's series
+    builder reads these rows: `daily.parquet`'s tested columns of a delay-0 cell come from its cell and twin books
+    alone.
+    """
+    base = prep.base
+    carrier = decl.carrier(line)
+    score = feat.signal_matrix(prep.scores, line.signal, line.L)
+    start = int(result.start or 0)
+    name = decl.line_id(line)
+    if line.delay == 1:
+        own = _own_book(base, score, carrier)
+        return [_rows_of(base, BOOK_CELL, own, _cost_matrix(base, score, carrier, own, name), start)]
+    own, twins = book.twin_books(
+        base.panel,
+        base.R,
+        base.last_bar,
+        score,
+        base.rank,
+        base.cost50,
+        base.rate_open,
+        base.rate_intraday,
+        cell=carrier,
+    )
+    out = [_rows_of(base, BOOK_CELL, own, _cost_matrix(base, score, carrier, own, name), start)]
+    for lag, twin in zip(book.stale_lags(carrier), twins, strict=True):
+        out.append(_rows_of(base, f"{TWIN_PREFIX}{lag}", twin, None, start))
+    return out
+
+
+def _book_table(schema: pa.Schema, line_id: str, book_name: str, columns: Mapping[str, np.ndarray]) -> pa.Table:
+    n = len(next(iter(columns.values())))
+    data: dict[str, Any] = {}
+    for field_ in schema:
+        if field_.name == "cell":
+            data["cell"] = pa.array([line_id] * n, pa.string())
+        elif field_.name == "book":
+            data["book"] = pa.array([book_name] * n, pa.string())
+        else:
+            data[field_.name] = pa.array(columns[field_.name], field_.type)
+    return pa.table(data, schema=schema)
+
+
+def _book_daily_table(line_id: str, scored: CellResult | ControlResult) -> pa.Table:
+    n = len(scored.gross)  # type: ignore[arg-type]
+    nan = np.full(n, np.nan)
+    tested_gross = getattr(scored, "tested_gross", None)
+    tested_net = getattr(scored, "tested_net", None)
+    columns = {
+        "day": scored.days,
+        "gross": scored.gross,
+        "cost": scored.cost,
+        "funding": scored.funding,
+        "netExFunding": scored.net_ex_funding,
+        "net": scored.net,
+        "testedGross": nan if tested_gross is None else tested_gross,
+        "testedNet": nan if tested_net is None else tested_net,
+        "held": scored.held_per_day,
+    }
+    table = _book_table(BOOK_DAILY_SCHEMA, line_id, BOOK_CELL, columns)  # type: ignore[arg-type]
+    if tested_gross is None:
+        # A control has no tested series: the two columns hold nulls and not NaN.
+        nulls = pa.nulls(n, pa.float64())
+        for name in ("testedGross", "testedNet"):
+            table = table.set_column(BOOK_DAILY_SCHEMA.get_field_index(name), name, nulls)
+    return table
+
+
+def _is_written_cell(result: CellResult | ControlResult) -> bool:
+    """A cell with a figure, of either delay, has its books in `weights.parquet` and `funding.parquet`."""
+    return isinstance(result, CellResult) and result.status == STATUS_OK
+
+
+def _group_keys(file: pq.ParquetFile, names: Sequence[str]) -> list[tuple[str, ...]]:
+    """The values of the key columns of every row group of a file written here (each group holds one value of each)."""
+    meta = file.metadata
+    columns = [file.schema_arrow.get_field_index(name) for name in names]
+    out: list[tuple[str, ...]] = []
+    for g in range(meta.num_row_groups):
+        key: list[str] = []
+        for column in columns:
+            stats = meta.row_group(g).column(column).statistics
+            if stats is None or stats.min != stats.max:
+                raise ArtifactError("a row group must hold exactly one value of each key column")
+            key.append(stats.min)
+        out.append(tuple(key))
+    return out
+
+
+def _unique_groups(file: pq.ParquetFile, names: Sequence[str], label: str) -> dict[tuple[str, ...], int]:
+    """Key of each row group to its index. More than one group for a key is refused."""
+    out: dict[tuple[str, ...], int] = {}
+    for g, key in enumerate(_group_keys(file, names)):
+        if key in out:
+            raise ArtifactError(f"{label}: more than one row group for {key}")
+        out[key] = g
+    return out
+
+
+def _bytes_by_cell(path: Path) -> dict[str, int]:
+    """The compressed bytes of the row groups of a file written here, summed per cell id (one group per book)."""
+    file = pq.ParquetFile(path)
+    meta = file.metadata
+    out: dict[str, int] = {}
+    for g, key in enumerate(_group_keys(file, ("cell",))):
+        rg = meta.row_group(g)
+        out[key[0]] = out.get(key[0], 0) + sum(rg.column(c).total_compressed_size for c in range(rg.num_columns))
+    return out
+
+
+def _marked_schema(schema: pa.Schema) -> pa.Schema:
+    return schema.with_metadata({b"mark": MARK.encode("utf-8")})
+
+
+def _refuse_existing(run_dir: Path, names: Sequence[str]) -> None:
+    for name in names:
+        for path in (run_dir / name, run_dir / f"{name}{PARTIAL_SUFFIX}"):
+            if path.exists():
+                raise ArtifactError(f"{path.name} exists already: the artifacts are written once")
+
+
+def _refuse_sealed_days(days: np.ndarray, where: str) -> None:
+    """Refuse a frame that holds a day at or after 2025-01-01 (the sealed span is not written)."""
+    if len(days) and int(np.max(days)) >= EXPLORE_END_MS:
+        raise ArtifactError(f"{where}: a day lies on or after 2025-01-01, the sealed span is not written")
+
+
+@dataclass(frozen=True)
+class ArtifactsReport:
+    """What `write_artifacts` wrote: the report of each group, in the order of the six files."""
+
+    book: ArtifactReport
+    single: SingleArtifactReport
+    features: FeaturesReport
+
+    @property
+    def names(self) -> tuple[str, ...]:
+        """The six file names in the order daily, weights, funding, single-daily, single-trades, features."""
+        return (*self.book.names, *self.single.names, *self.features.names)
+
+
+def write_book_artifacts(
+    prep: c1m_cells.C1mPrepared,
+    funding_frames: Mapping[str, pd.DataFrame],
+    cells: Sequence[decl.C1mCell],
+    control_list: Sequence[str],
+    scored: Sequence[CellResult | ControlResult],
+    run_dir: Path,
+    *,
+    keep: bool = True,
+) -> ArtifactReport:
+    """Write `daily.parquet` (every book line with a figure, the book controls and the flat baseline),
+    `weights.parquet` and `funding.parquet` (the books of every cell with a figure, both delays), once, and check that
+    they reproduce the figures of the run. X1's rules (`x1_cross_section.write_artifacts`) with the C1m line ids.
+
+    A delay-0 cell writes its own book (`book` value `cell`) and its twin books (`twin-<lag>`), a delay-1 cell its own
+    book, so that the scan can rebuild `testedGross` and `testedNet` of every delay-0 cell and the net of every delay-1
+    line from the stored books alone. The controls and the flat baseline write rows in `daily.parquet` only and a line
+    with no figure writes nothing. One row group per line in `daily.parquet`, one per cell and book in the other two.
+    The weights of a cell are rebuilt from the C1m signal matrix through the carrier cell and its stale lags.
+
+    The files are written under a `.partial` name, read back and checked with `check_book_artifacts` (which needs the
+    raw funding frames of the pull), and only then renamed. On any failure (an interrupt or a SIGTERM included) every
+    partial file and every final name of the three is removed and the error is raised again. The caller builds every
+    section of the report that does not describe the artifacts BEFORE this call: it is the last step that can fail.
+
+    # CHOICE: `daily.parquet` holds the controls too (their `testedGross` and `testedNet` are null), and the flat
+    # baseline a row for every day of the panel, as X1's. `funding.parquet` carries a `book` column like
+    # `weights.parquet`, because the twin books pay funding too.
+    With `keep` false the three files are deleted after the check.
+    """
+    ids = _line_ids(cells, control_list)
+    if len(ids) != len(scored):
+        raise ValueError("one result is needed for every line")
+    for k, result in enumerate(scored):
+        if _result_id(result) != ids[k]:
+            raise ValueError(f"result {k} is {_result_id(result)!r}, the line is {ids[k]!r}")
+    run_dir.mkdir(parents=True, exist_ok=True)
+    _refuse_existing(run_dir, BOOK_FILES)
+    for k, result in enumerate(scored):
+        if result.status == STATUS_OK:
+            _refuse_sealed_days(np.asarray(result.days), ids[k])
+    _refuse_sealed_days(prep.panel.days, "the panel")
+    partial = {name: run_dir / f"{name}{PARTIAL_SUFFIX}" for name in BOOK_FILES}
+    final = {name: run_dir / name for name in BOOK_FILES}
+    schemas = {
+        DAILY_FILE: _marked_schema(BOOK_DAILY_SCHEMA),
+        WEIGHTS_FILE: _marked_schema(BOOK_WEIGHTS_SCHEMA),
+        FUNDING_FILE: _marked_schema(BOOK_FUNDING_SCHEMA),
+    }
+    rows = dict.fromkeys(BOOK_FILES, 0)
+    try:
+        started = time.perf_counter()
+        with (
+            pq.ParquetWriter(partial[DAILY_FILE], schemas[DAILY_FILE], compression=PARQUET_COMPRESSION) as daily,
+            pq.ParquetWriter(partial[WEIGHTS_FILE], schemas[WEIGHTS_FILE], compression=PARQUET_COMPRESSION) as weights,
+            pq.ParquetWriter(partial[FUNDING_FILE], schemas[FUNDING_FILE], compression=PARQUET_COMPRESSION) as funding,
+        ):
+            for k, result in enumerate(scored):
+                if result.status != STATUS_OK:
+                    continue
+                table = _book_daily_table(ids[k], result)
+                daily.write_table(table)
+                rows[DAILY_FILE] += table.num_rows
+                if k < len(cells) and _is_written_cell(result):
+                    for part in book_line_rows(prep, cells[k], result):  # type: ignore[arg-type]
+                        if len(part.weights["day"]):
+                            wt = _book_table(BOOK_WEIGHTS_SCHEMA, ids[k], part.book, part.weights)
+                            weights.write_table(wt)
+                            rows[WEIGHTS_FILE] += wt.num_rows
+                        if len(part.funding["day"]):
+                            ft = _book_table(BOOK_FUNDING_SCHEMA, ids[k], part.book, part.funding)
+                            funding.write_table(ft)
+                            rows[FUNDING_FILE] += ft.num_rows
+        write_seconds = time.perf_counter() - started
+        started = time.perf_counter()
+        summary = check_book_artifacts(
+            prep,
+            funding_frames,
+            cells,
+            control_list,
+            scored,
+            partial[DAILY_FILE],
+            partial[WEIGHTS_FILE],
+            partial[FUNDING_FILE],
+        )
+        check_seconds = time.perf_counter() - started
+        report = ArtifactReport(
+            names=BOOK_FILES,
+            rows=rows,
+            weights_bytes=_bytes_by_cell(partial[WEIGHTS_FILE]) if rows[WEIGHTS_FILE] else {},
+            funding_bytes=_bytes_by_cell(partial[FUNDING_FILE]) if rows[FUNDING_FILE] else {},
+            daily_bytes=partial[DAILY_FILE].stat().st_size,
+            file_bytes={name: partial[name].stat().st_size for name in BOOK_FILES},
+            check=summary,
+            write_seconds=write_seconds,
+            check_seconds=check_seconds,
+        )
+        if keep:
+            # CHOICE: the three renames cannot be one step of the operating system. Any failure from here on removes
+            # all three final names, whether or not the rename of each had happened (an interrupt can land between a
+            # rename and the bookkeeping of it): their absence was checked at entry and the run folder is unique to this
+            # run, so every final file that exists then is this call's.
+            for name in BOOK_FILES:
+                partial[name].rename(final[name])
+        else:
+            for name in BOOK_FILES:
+                partial[name].unlink()
+        return report
+    except BaseException:
+        for path in (*partial.values(), *final.values()):
+            path.unlink(missing_ok=True)
+        raise
+
+
+# 6c. The consistency check of the book files
+
+
+def _same(a: np.ndarray, b: np.ndarray) -> bool:
+    return bool(np.array_equal(a, b, equal_nan=True))
+
+
+def _close(a: np.ndarray, b: np.ndarray) -> bool:
+    return a.shape == b.shape and bool(np.all(np.abs(a - b) <= CONSISTENCY_TOL))
+
+
+@dataclass(frozen=True)
+class _Grid:
+    """The panel's day grid and coin index, to turn stored rows back into (day, coin) arrays."""
+
+    day0: int
+    shape: tuple[int, int]
+    coins: pd.Index
+
+
+def _dense(
+    grid: _Grid, columns: Mapping[str, np.ndarray] | None, names: Sequence[str], where: str
+) -> dict[str, np.ndarray]:
+    """Stored rows (columns `day`, `symbol` and `names`) as arrays of the panel's shape. No group means no row."""
+    out = {name: np.zeros(grid.shape) for name in names}
+    if columns is None or len(columns["day"]) == 0:
+        return out
+    t_len, n_coins = grid.shape
+    offset = np.asarray(columns["day"], dtype=np.int64) - grid.day0
+    coin = grid.coins.get_indexer(columns["symbol"])
+    if (coin < 0).any() or (offset % DAY_MS != 0).any() or (offset < 0).any() or (offset >= t_len * DAY_MS).any():
+        raise ArtifactError(f"{where}: a row names a coin or a day outside the panel")
+    day = offset // DAY_MS
+    flat = day * n_coins + coin
+    if len(np.unique(flat)) != len(flat):
+        raise ArtifactError(f"{where}: a coin and day appear twice")
+    for name in names:
+        out[name][day, coin] = columns[name]
+    return out
+
+
+def _settlement_funding(base: Prepared, frames: Mapping[str, pd.DataFrame], W: np.ndarray, start: int) -> np.ndarray:
+    """The funding of a book per day and coin from the RAW settlements of the pull, written apart from the writer's.
+
+    Each settlement time is rounded to the hour as the engine rounds it. One at 00:00 UTC of day d is charged on the
+    previous day's weight times its growth, any other on the weight of its own day, a long paying a positive rate. A
+    settlement outside the panel's days is ignored. Coins the book never holds are skipped (their funding is zero).
+    """
+    t_len = W.shape[0]
+    day0 = int(base.panel.days[0])
+    growth = _growth(base)
+    out = np.zeros_like(W)
+    for j in np.flatnonzero((W != 0.0).any(axis=0)):
+        frame = frames.get(base.panel.symbols[j])
+        if frame is None or len(frame) == 0:
+            continue
+        times = np.asarray(frame["time"]).astype(np.int64)
+        rates = np.asarray(frame["rate"], dtype=np.float64)
+        rel = (times + HOUR_MS // 2) // HOUR_MS * HOUR_MS - day0
+        day = rel // DAY_MS
+        inside = (day >= 0) & (day < t_len)
+        rel, day, rates = rel[inside], day[inside], rates[inside]
+        previous = np.zeros(t_len)
+        previous[1:] = W[:-1, j] * growth[:-1, j]
+        notional = np.where(rel % DAY_MS == 0, previous[day], W[day, j])
+        out[:, j] = np.bincount(day, weights=rates * notional, minlength=t_len)
+    return out[start:]
+
+
+def _refuse_early_rows(
+    grid: _Grid, columns: Mapping[str, np.ndarray] | None, first_index: int, where: str, what: str
+) -> None:
+    """Refuse a stored row dated before the panel index `first_index` (the line's weights are written from the day
+    before its series starts, its funding from its first day: an earlier row is not a row of this line)."""
+    if columns is None or len(columns["day"]) == 0:
+        return
+    limit = grid.day0 + max(first_index, 0) * DAY_MS
+    if int(np.min(columns["day"])) < limit:
+        raise ArtifactError(f"{where}: a {what} row lies before the first day this line stores it")
+
+
+def _check_cost_column(
+    base: Prepared, delay: int, name: str, traded: np.ndarray, cost_col: np.ndarray, where: str
+) -> None:
+    """A twin pays no cost. A delay-0 cell's cost column is its traded notional times the cost of the day before the
+    fill. A delay-1 cell's lies between that notional times the cost of one day before and of two days before the fill
+    (the split of rebuild trades and exits is the writer's, and the sum over coins is checked by the rebuilt net)."""
+    c = base.cost50
+    if name != BOOK_CELL:
+        if np.any(cost_col != 0.0):
+            raise ArtifactError(f"{where}: the cost column of a twin book must be zero")
+        return
+    newer = np.zeros_like(c)
+    newer[1:] = c[:-1]
+    if delay == 0:
+        if not _close(cost_col, traded * newer):
+            raise ArtifactError(f"{where}: the cost column is not the traded notional times the cost of a side")
+        return
+    older = np.zeros_like(c)
+    older[2:] = c[:-2]
+    older[1] = c[0]
+    low = traded * np.minimum(newer, older) - CONSISTENCY_TOL
+    high = traded * np.maximum(newer, older) + CONSISTENCY_TOL
+    if np.any(cost_col < low) or np.any(cost_col > high):
+        raise ArtifactError(f"{where}: the cost column is outside what the cost of a side allows")
+
+
+def _rebuild_line(
+    base: Prepared,
+    frames: Mapping[str, pd.DataFrame],
+    grid: _Grid,
+    line: decl.C1mCell,
+    result: CellResult,
+    daily: Mapping[str, np.ndarray],
+    parts: Mapping[str, tuple[Mapping[str, np.ndarray] | None, Mapping[str, np.ndarray] | None]],
+    *,
+    settlements: bool,
+    daily_name: str,
+) -> int:
+    """Rebuild one cell's series from its stored books through `book.build_series` and compare with `daily.parquet`.
+
+    Every book (the cell's own, and for a delay-0 cell each twin) is rebuilt from its stored weights, traded notional,
+    cost and funding rows: gross is the sum of weight times the day's return, cost and funding the sums of their
+    columns. The series starts on `result.start`. Gross, cost, funding, `netExFunding`, net and the coins held must
+    equal the daily columns within 1e-12, and for a delay-0 cell so must `testedGross` and `testedNet` (the twin books
+    are stored; the twins of a delay-1 line are not, so its tested columns are only compared with the result). With
+    `settlements` the funding rows of every book must also equal the funding re-derived from the raw settlements.
+    Returns the number of books rebuilt.
+    """
+    line_id = result.cell_id
+    t_len = grid.shape[0]
+    start = int(result.start)  # type: ignore[arg-type]
+    r_fill = np.where(np.isfinite(base.R), base.R, 0.0)
+    names = expected_books(line)
+    built: dict[str, book.Book] = {}
+    for name in names:
+        w_cols, f_cols = parts[name]
+        where = f"{line_id} {name}"
+        _refuse_early_rows(grid, w_cols, start - 1, where, "weights")
+        _refuse_early_rows(grid, f_cols, start, where, "funding")
+        w = _dense(grid, w_cols, ("weight", "traded", "cost"), where)
+        f = _dense(grid, f_cols, ("funding",), where)
+        W, traded, cost_col, fund = w["weight"], w["traded"], w["cost"], f["funding"]
+        _check_cost_column(base, line.delay, name, traded, cost_col, where)
+        if settlements and not _close(fund[start:], _settlement_funding(base, frames, W, start)):
+            raise ArtifactError(f"{where}: the funding differs from the funding of the settlements of the pull")
+        built[name] = book.Book(
+            gross=(W * r_fill).sum(axis=1),
+            cost=cost_col.sum(axis=1),
+            funding=fund.sum(axis=1),
+            W=W,
+            traded=traded,
+            exits=np.zeros(t_len, dtype=np.int64),
+            first_invested=start,
+        )
+    series = book.build_series(built[BOOK_CELL], tuple(built[n] for n in names[1:]), start=start)
+    pairs = [
+        ("gross", series.gross),
+        ("cost", series.cost),
+        ("funding", series.funding),
+        ("netExFunding", series.net_ex_funding),
+        ("net", series.net),
+    ]
+    if line.delay == 0:
+        pairs += [("testedGross", series.tested_gross), ("testedNet", series.tested_net)]
+    for name, rebuilt in pairs:
+        if not _close(np.asarray(rebuilt), np.asarray(daily[name])):
+            raise ArtifactError(f"{line_id}: the {name} rebuilt from the stored books differs from {daily_name}")
+    if not np.array_equal(series.held_per_day, daily["held"]):
+        raise ArtifactError(f"{line_id}: the coins held rebuilt from the stored books differ from {daily_name}")
+    return len(names)
+
+
+def _funding_sample(cell_ids: Sequence[str], stride: int, seed: int) -> set[str]:
+    """The lines whose books are checked against the raw settlements: all when the stride is 1, else a seeded sample of
+    one line in `stride` (at least one)."""
+    if stride <= 1 or not cell_ids:
+        return set(cell_ids)
+    rng = np.random.default_rng(seed)
+    picked = rng.choice(len(cell_ids), size=max(1, math.ceil(len(cell_ids) / stride)), replace=False)
+    return {cell_ids[int(i)] for i in picked}
+
+
+def _group_columns(file: pq.ParquetFile, group: int | None, names: Sequence[str]) -> dict[str, np.ndarray] | None:
+    if group is None:
+        return None
+    table = file.read_row_group(group)
+    out = {name: table.column(name).to_numpy() for name in names if name != "symbol"}
+    out["symbol"] = np.asarray(table.column("symbol").to_pandas())
+    return out
+
+
+BOOK_DAILY_COLUMNS = ("day", "gross", "cost", "funding", "netExFunding", "net", "held")
+
+
+def _check_schema(file: pq.ParquetFile, schema: pa.Schema, name: str) -> None:
+    """The file's columns and types are the expected schema's, in its order."""
+    if not file.schema_arrow.remove_metadata().equals(schema):
+        raise ArtifactError(f"{name}: the columns or their types differ from the expected schema")
+
+
+def check_book_artifacts(
+    prep: c1m_cells.C1mPrepared,
+    funding_frames: Mapping[str, pd.DataFrame],
+    cells: Sequence[decl.C1mCell],
+    control_list: Sequence[str],
+    scored: Sequence[CellResult | ControlResult],
+    daily_path: Path,
+    weights_path: Path,
+    funding_path: Path,
+) -> CheckSummary:
+    """Read the three book files back and refuse (ArtifactError) anything they do not reproduce.
+
+    Groups: `daily.parquet` holds exactly one row group for every line with a figure, a planned line and no other, and
+    `weights.parquet` and `funding.parquet` at most one per cell and book of a cell with a figure (a missing group is an
+    empty book, which the rebuild then tests). A duplicate group, an id that is not a planned line, a control or a line
+    with no figure in the weights, and a book that the cell does not write are refused.
+
+    Lines: the rows of every line must equal the arrays of its result exactly, and `netExFunding` and `net` must be
+    gross less cost, less funding (within 1e-12). Every cell with a figure is rebuilt from its stored books with
+    `_rebuild_line` (the delay-0 cells' tested columns from their twin books too), and a delay-1 line must start on the
+    day of its delay-0 line. The funding rows of every book are re-derived from the raw settlements of the pull for
+    every line (`FUNDING_CHECK_STRIDE` 1) or a seeded sample of one in the stride.
+    """
+    ids = _line_ids(cells, control_list)
+    if len(ids) != len(scored):
+        raise ValueError("one result is needed for every line")
+    n_cells = len(cells)
+    base = prep.base
+    panel = base.panel
+    grid = _Grid(day0=int(panel.days[0]), shape=panel.open.shape, coins=pd.Index(panel.symbols))
+    daily_file = pq.ParquetFile(daily_path)
+    w_file = pq.ParquetFile(weights_path)
+    f_file = pq.ParquetFile(funding_path)
+    for file, schema, path in (
+        (daily_file, BOOK_DAILY_SCHEMA, daily_path),
+        (w_file, BOOK_WEIGHTS_SCHEMA, weights_path),
+        (f_file, BOOK_FUNDING_SCHEMA, funding_path),
+    ):
+        _check_schema(file, schema, path.name)
+    planned = set(ids)
+    with_figure = {ids[k] for k, r in enumerate(scored) if r.status == STATUS_OK}
+    written = {ids[k]: cells[k] for k in range(n_cells) if _is_written_cell(scored[k])}
+    d_groups = _unique_groups(daily_file, ("cell",), daily_path.name)
+    w_groups = _unique_groups(w_file, ("cell", "book"), weights_path.name)
+    f_groups = _unique_groups(f_file, ("cell", "book"), funding_path.name)
+    for (line_id,) in d_groups:
+        if line_id not in planned:
+            raise ArtifactError(f"{daily_path.name}: rows for {line_id}, which is not a planned line")
+        if line_id not in with_figure:
+            raise ArtifactError(f"{line_id} has no figure but has rows in {daily_path.name}")
+    for line_id in sorted(with_figure):
+        if (line_id,) not in d_groups:
+            raise ArtifactError(f"{line_id} has no rows in {daily_path.name}")
+    for path, groups in ((weights_path, w_groups), (funding_path, f_groups)):
+        for line_id, name in groups:
+            if line_id not in planned:
+                raise ArtifactError(f"{path.name}: rows for {line_id}, which is not a planned line")
+            if line_id not in written:
+                raise ArtifactError(f"{path.name}: rows for {line_id}, which is not a cell with a figure")
+            if name not in expected_books(written[line_id]):
+                raise ArtifactError(f"{path.name}: {line_id} has a group for the book {name}, which it does not write")
+    position = {line_id: k for k, line_id in enumerate(ids)}
+    sample = _funding_sample([i for i in ids[:n_cells] if i in written], FUNDING_CHECK_STRIDE, FUNDING_CHECK_SEED)
+    cells_rebuilt = books_rebuilt = checked = 0
+    for k, result in enumerate(scored):
+        line_id = ids[k]
+        if result.status != STATUS_OK:
+            continue
+        table = daily_file.read_row_group(d_groups[(line_id,)])
+        daily = {name: table.column(name).to_numpy() for name in BOOK_DAILY_COLUMNS}
+        _refuse_sealed_days(daily["day"], f"{daily_path.name} {line_id}")
+        for name, expected in (
+            ("day", result.days),
+            ("gross", result.gross),
+            ("cost", result.cost),
+            ("funding", result.funding),
+            ("netExFunding", result.net_ex_funding),
+            ("net", result.net),
+            ("held", result.held_per_day),
+        ):
+            if not _same(daily[name], np.asarray(expected)):
+                raise ArtifactError(f"{daily_path.name}: column {name} of {line_id} differs from the result")
+        for name, attr in (("testedGross", "tested_gross"), ("testedNet", "tested_net")):
+            expected = getattr(result, attr, None)
+            have = table.column(name).to_numpy()
+            if expected is None:
+                if table.column(name).null_count != len(have):
+                    raise ArtifactError(f"{daily_path.name}: column {name} of control {line_id} must be null")
+            else:
+                daily[name] = have
+                if not _same(have, np.asarray(expected)):
+                    raise ArtifactError(f"{daily_path.name}: column {name} of {line_id} differs from the result")
+        if not _close(daily["netExFunding"], daily["gross"] - daily["cost"]):
+            raise ArtifactError(f"{line_id}: netExFunding is not gross less cost in {daily_path.name}")
+        if not _close(daily["net"], daily["gross"] - daily["cost"] - daily["funding"]):
+            raise ArtifactError(f"{line_id}: net is not gross less cost less funding in {daily_path.name}")
+        if line_id not in written:
+            continue
+        line = written[line_id]
+        if line.delay == 1:
+            partner = position.get(decl.line_id(replace(line, delay=0)))
+            if partner is not None:
+                other = scored[partner]
+                if other.status == STATUS_OK and other.start != result.start:  # type: ignore[union-attr]
+                    raise ArtifactError(f"{line_id}: a delay-1 line must start on the day of its delay-0 line")
+        parts = {
+            name: (
+                _group_columns(w_file, w_groups.get((line_id, name)), ("day", "symbol", "weight", "traded", "cost")),
+                _group_columns(f_file, f_groups.get((line_id, name)), ("day", "symbol", "funding")),
+            )
+            for name in expected_books(line)
+        }
+        settlements = line_id in sample
+        books_rebuilt += _rebuild_line(
+            base,
+            funding_frames,
+            grid,
+            line,
+            result,  # type: ignore[arg-type]
+            daily,
+            parts,
+            settlements=settlements,
+            daily_name=daily_path.name,
+        )
+        cells_rebuilt += 1
+        checked += 1 if settlements else 0
+    return CheckSummary(
+        lines=len(with_figure),
+        cells_rebuilt=cells_rebuilt,
+        books_rebuilt=books_rebuilt,
+        funding_stride=FUNDING_CHECK_STRIDE,
+        funding_seed=FUNDING_CHECK_SEED,
+        funding_cells_checked=checked,
+    )
+
+
+# 6d. The single-coin artifacts: M1's two files
+
+
+@dataclass(frozen=True)
+class SingleCheckSummary:
+    """What `check_single_artifacts` verified: counts of lines and rows, and how many trades had their funding
+    re-derived from the raw settlements and how many lines were held to the reported net per bar."""
+
+    lines: int
+    daily_rows: int
+    trade_rows: int
+    funding_trades_rederived: int
+    observed_checked: int
+
+
+@dataclass(frozen=True)
+class SingleArtifactReport:
+    """What `write_single_artifacts` wrote: the names, the rows and bytes of each file and the check."""
+
+    names: tuple[str, ...]
+    rows: Mapping[str, int]
+    file_bytes: Mapping[str, int]
+    check: SingleCheckSummary
+    write_seconds: float
+    check_seconds: float
+
+
+def _single_table(frame: pd.DataFrame, schema: pa.Schema, where: str) -> pa.Table:
+    """One line's frame as a table of M1's schema: the coins in symbol order, each coin's rows in the frame's order.
+
+    A frame whose columns are not the schema's columns in order is refused. The strings are written as strings, the
+    numbers and flags with the schema's types, a NaN as a NaN (`fundingPaid` of an uncovered trade).
+    """
+    names = [field_.name for field_ in schema]
+    if list(frame.columns) != names:
+        raise ArtifactError(f"{where}: the columns {list(frame.columns)} are not {names}")
+    ordered = frame.sort_values("symbol", kind="stable").reset_index(drop=True)
+    columns: dict[str, pa.Array] = {}
+    for field_ in schema:
+        values = ordered[field_.name]
+        if pa.types.is_string(field_.type):
+            columns[field_.name] = pa.array(values.astype(object).tolist(), type=pa.string())
+        else:
+            columns[field_.name] = pa.array(values.to_numpy(), type=field_.type)
+    return pa.table(columns, schema=schema)
+
+
+def _refuse_sealed_single(line: c1m_single.SingleLine) -> None:
+    """Refuse a line with a day, an entry or an exit in the sealed span. The exit of a trade marked open at the end is
+    the close of the last bar, which is the end instant itself when the last bar is 2024-12-31, so an exit may equal
+    `EXPLORE_END_MS` and no entry or day may."""
+    _refuse_sealed_days(line.daily["day"].to_numpy(dtype=np.int64), f"{line.line_id} daily")
+    if len(line.trades_frame):
+        _refuse_sealed_days(line.trades_frame["entryTime"].to_numpy(dtype=np.int64), f"{line.line_id} trades")
+        if int(line.trades_frame["exitTime"].max()) > EXPLORE_END_MS:
+            raise ArtifactError(f"{line.line_id} trades: an exit lies after 2025-01-01, the sealed span is not written")
+
+
+def write_single_artifacts(
+    segment: c1m_single.Segment,
+    lines_scored: Sequence[c1m_single.SingleLine],
+    run_dir: Path,
+    *,
+    keep: bool = True,
+    observed: Mapping[str, float] | None = None,
+) -> SingleArtifactReport:
+    """Write `single-daily.parquet` and `single-trades.parquet` in M1's schemas, once, and check them.
+
+    `lines_scored` are the single-coin lines (`SingleResult.line`, delay 0 and delay 1) and the baseline
+    `c1m1-baseline`, in the order they are written. The `recordId` of a row is the line id (`c1m_declaration.line_id`),
+    `era` is `perp`, `timeframe` is `1d` and `symbol` the coin, and the rows are those of the line's `daily` and
+    `trades_frame` (`c1m_single` builds both with M1's columns and dtypes from `measures.rule_trades`, `net_of_cost`,
+    `trade_funding` and `atlas.bar_returns`), the coins in symbol order. One row group per line in each file. A line
+    with no daily row has no figure and writes nothing, a line with no trade writes no trade row. `observed` maps a line
+    id to the reported mean net log return per bar (`SingleResult.observed`), which the check holds the daily rows to
+    (M1's consistency rule).
+
+    # CHOICE: `observed` is an optional keyword the brief's signature does not name: the baseline has no reported
+    # figure, and the rows of a line are checked against the trades in any case.
+    The files are written under a `.partial` name, read back and checked with `check_single_artifacts`, and only then
+    renamed. On any failure (an interrupt or a SIGTERM included) every partial and final name of the two is removed.
+    With `keep` false the files are deleted after the check.
+    """
+    ids = [line.line_id for line in lines_scored]
+    if len(set(ids)) != len(ids):
+        raise ValueError("a line appears twice")
+    run_dir.mkdir(parents=True, exist_ok=True)
+    _refuse_existing(run_dir, SINGLE_FILES)
+    for line in lines_scored:
+        _refuse_sealed_single(line)
+    partial = {name: run_dir / f"{name}{PARTIAL_SUFFIX}" for name in SINGLE_FILES}
+    final = {name: run_dir / name for name in SINGLE_FILES}
+    rows = dict.fromkeys(SINGLE_FILES, 0)
+    try:
+        started = time.perf_counter()
+        with (
+            pq.ParquetWriter(
+                partial[SINGLE_DAILY_FILE], _marked_schema(SINGLE_DAILY_SCHEMA), compression=PARQUET_COMPRESSION
+            ) as daily,
+            pq.ParquetWriter(
+                partial[SINGLE_TRADES_FILE], _marked_schema(SINGLE_TRADES_SCHEMA), compression=PARQUET_COMPRESSION
+            ) as trades,
+        ):
+            for line in lines_scored:
+                if not len(line.daily):
+                    continue
+                table = _single_table(line.daily, SINGLE_DAILY_SCHEMA, f"{line.line_id} daily")
+                daily.write_table(table)
+                rows[SINGLE_DAILY_FILE] += table.num_rows
+                if len(line.trades_frame):
+                    table = _single_table(line.trades_frame, SINGLE_TRADES_SCHEMA, f"{line.line_id} trades")
+                    trades.write_table(table)
+                    rows[SINGLE_TRADES_FILE] += table.num_rows
+        write_seconds = time.perf_counter() - started
+        started = time.perf_counter()
+        summary = check_single_artifacts(
+            segment, lines_scored, partial[SINGLE_DAILY_FILE], partial[SINGLE_TRADES_FILE], observed=observed
+        )
+        check_seconds = time.perf_counter() - started
+        report = SingleArtifactReport(
+            names=SINGLE_FILES,
+            rows=rows,
+            file_bytes={name: partial[name].stat().st_size for name in SINGLE_FILES},
+            check=summary,
+            write_seconds=write_seconds,
+            check_seconds=check_seconds,
+        )
+        if keep:
+            for name in SINGLE_FILES:
+                partial[name].rename(final[name])
+        else:
+            for name in SINGLE_FILES:
+                partial[name].unlink()
+        return report
+    except BaseException:
+        for path in (*partial.values(), *final.values()):
+            path.unlink(missing_ok=True)
+        raise
+
+
+def _daily_of(returns: pd.DataFrame) -> pd.DataFrame:
+    """One coin's per bar returns summed by the UTC day of the bar's open time, in day order.
+
+    # CHOICE: copy of `c1m_single._daily_of` (itself a copy of M1's), so that the check rebuilds the daily rows from
+    # the STORED trades. A test ties it to the original.
+    """
+    columns = ("gross", "cost", "longNet", "shortNet")
+    open_time = returns["openTime"].to_numpy(dtype=np.int64)
+    day = open_time // DAY_MS * DAY_MS
+    starts = np.flatnonzero(np.concatenate(([True], day[1:] != day[:-1]))) if len(day) else np.empty(0, np.int64)
+    sums = {name: np.add.reduceat(returns[name].to_numpy(dtype=np.float64), starts) for name in columns}
+    return pd.DataFrame(
+        {
+            "day": day[starts],
+            "bars": np.diff(np.append(starts, len(day))).astype(np.int32),
+            "gross": sums["gross"],
+            "cost": sums["cost"],
+            "net": sums["gross"] - sums["cost"],
+            "longNet": sums["longNet"],
+            "shortNet": sums["shortNet"],
+        }
+    )
+
+
+def _frame_equals(table: pa.Table, frame: pd.DataFrame, schema: pa.Schema, where: str) -> None:
+    """Every column of a stored line equals the line's frame (the coins in symbol order) exactly, NaN equal to NaN."""
+    ordered = frame.sort_values("symbol", kind="stable").reset_index(drop=True)
+    if table.num_rows != len(ordered):
+        raise ArtifactError(f"{where}: {table.num_rows} rows, the line has {len(ordered)}")
+    for field_ in schema:
+        got = table.column(field_.name)
+        want = ordered[field_.name]
+        if pa.types.is_string(field_.type):
+            same = got.to_pylist() == want.astype(object).tolist()
+        else:
+            same = _same(got.to_numpy(), want.to_numpy())
+        if not same:
+            raise ArtifactError(f"{where}: column {field_.name} differs from the result")
+
+
+def _check_trades_on_bars(segment: c1m_single.Segment, symbol: str, rows: pd.DataFrame, where: str) -> None:
+    """Rebuild what a coin's stored trades must say from its bars: the fills, the prices, the gross, and no run without
+    exposure (an entry and an exit on the same open, spec correction 6c)."""
+    frame = segment.frames[symbol]
+    n = len(frame)
+    open_time = frame["openTime"].to_numpy(dtype=np.int64)
+    opens = frame["open"].to_numpy(dtype=np.float64)
+    closes = frame["close"].to_numpy(dtype=np.float64)
+    sign = rows["sign"].to_numpy(dtype=np.int64)
+    entry = rows["entryIdx"].to_numpy(dtype=np.int64)
+    leave = rows["exitIdx"].to_numpy(dtype=np.int64)
+    marked = rows["markedOpen"].to_numpy(dtype=bool)
+    if len(rows) == 0:
+        return
+    if not np.isin(sign, (-1, 1)).all():
+        raise ArtifactError(f"{where}: a trade has a sign other than +1 or -1")
+    if ((entry < 0) | (entry >= n) | (leave < entry) | (leave >= n)).any():
+        raise ArtifactError(f"{where}: a trade has a fill row outside the coin's bars")
+    if (entry[~marked] == leave[~marked]).any():
+        raise ArtifactError(f"{where}: a trade enters and leaves on the same open (a run with no exposure is no trade)")
+    if (leave[marked] != n - 1).any():
+        raise ArtifactError(f"{where}: a trade marked open at the end must exit on the last bar")
+    entry_time = rows["entryTime"].to_numpy(dtype=np.int64)
+    exit_time = rows["exitTime"].to_numpy(dtype=np.int64)
+    entry_price = rows["entryPrice"].to_numpy(dtype=np.float64)
+    exit_price = rows["exitPrice"].to_numpy(dtype=np.float64)
+    want_exit_time = np.where(marked, open_time[n - 1] + DAY_MS, open_time[leave])
+    want_exit_price = np.where(marked, closes[n - 1], opens[leave])
+    if (
+        not np.array_equal(entry_time, open_time[entry])
+        or not np.array_equal(entry_price, opens[entry])
+        or not np.array_equal(exit_time, want_exit_time)
+        or not np.array_equal(exit_price, want_exit_price)
+    ):
+        raise ArtifactError(f"{where}: the fills do not equal the coin's bars at the entry and exit rows")
+    gross = rows["gross"].to_numpy(dtype=np.float64)
+    if not np.allclose(
+        gross, sign * np.log(exit_price / entry_price), rtol=CONSISTENCY_REL_TOL, atol=CONSISTENCY_ABS_TOL
+    ):
+        raise ArtifactError(f"{where}: the gross of a trade is not its sign times the log of exit over entry price")
+    _refuse_sealed_days(entry_time, where)
+    if int(exit_time.max()) > EXPLORE_END_MS:
+        raise ArtifactError(f"{where}: an exit lies after 2025-01-01, the sealed span is not written")
+
+
+def _settled_funding(trades: pd.DataFrame, funding: pd.DataFrame) -> np.ndarray:
+    """The funding of each trade from the raw settlements, apart from `measures.trade_funding`: each time rounded to the
+    hour, the settlements in (entryTime, exitTime], each charged the trade's sign times its rate."""
+    rounded = (funding["time"].to_numpy(dtype=np.int64) + HOUR_MS // 2) // HOUR_MS * HOUR_MS
+    order = np.argsort(rounded, kind="mergesort")
+    times = rounded[order]
+    rates = funding["rate"].to_numpy(dtype=np.float64)[order]
+    cumulative = np.concatenate(([0.0], np.cumsum(rates)))
+    first = np.searchsorted(times, trades["entryTime"].to_numpy(dtype=np.int64), side="right")
+    stop = np.searchsorted(times, trades["exitTime"].to_numpy(dtype=np.int64), side="right")
+    return trades["sign"].to_numpy(dtype=np.float64) * (cumulative[stop] - cumulative[first])
+
+
+def check_single_artifacts(
+    segment: c1m_single.Segment,
+    lines_scored: Sequence[c1m_single.SingleLine],
+    daily_path: Path,
+    trades_path: Path,
+    *,
+    observed: Mapping[str, float] | None = None,
+) -> SingleCheckSummary:
+    """Read the two single-coin files back and refuse (ArtifactError) anything they do not reproduce.
+
+    Groups: one row group per line with a daily row in `single-daily.parquet`, one per line with a trade in
+    `single-trades.parquet`, a planned line and no other (a duplicate group is refused). Lines: every row of a line
+    equals its result's frame exactly. The stored trades are held to the coin's bars (fills, prices, gross, no run with
+    no exposure, nothing in the sealed span). The daily rows are rebuilt from the stored trades through
+    `atlas.bar_returns`: `bars` exactly and `gross`, `cost`, `net`, `longNet` and `shortNet` within M1's consistency
+    tolerances (`CONSISTENCY_REL_TOL`, `CONSISTENCY_ABS_TOL`), and when `observed` names the line its `net` per bar
+    equals the reported figure by the same rule as M1's `_check_daily`. The funding of every trade is re-derived from
+    the raw settlements of the segment (`trade_funding`, and the cumulative sum of the rounded settlements for a covered
+    trade).
+    """
+    daily_file = pq.ParquetFile(daily_path)
+    trades_file = pq.ParquetFile(trades_path)
+    _check_schema(daily_file, SINGLE_DAILY_SCHEMA, daily_path.name)
+    _check_schema(trades_file, SINGLE_TRADES_SCHEMA, trades_path.name)
+    by_id = {line.line_id: line for line in lines_scored}
+    if len(by_id) != len(lines_scored):
+        raise ValueError("a line appears twice")
+    d_groups = _unique_groups(daily_file, ("recordId",), daily_path.name)
+    t_groups = _unique_groups(trades_file, ("recordId",), trades_path.name)
+    for (line_id,) in d_groups:
+        if line_id not in by_id:
+            raise ArtifactError(f"{daily_path.name}: rows for {line_id}, which is not a planned line")
+        if not len(by_id[line_id].daily):
+            raise ArtifactError(f"{line_id} has no figure but has rows in {daily_path.name}")
+    for (line_id,) in t_groups:
+        if line_id not in by_id:
+            raise ArtifactError(f"{trades_path.name}: rows for {line_id}, which is not a planned line")
+        if not len(by_id[line_id].trades_frame):
+            raise ArtifactError(f"{line_id} has no trade but has rows in {trades_path.name}")
+    daily_rows = trade_rows = funding_trades = observed_checked = 0
+    figured = 0
+    for line_id, line in by_id.items():
+        if len(line.daily):
+            if (line_id,) not in d_groups:
+                raise ArtifactError(f"{line_id} has no rows in {daily_path.name}")
+            figured += 1
+            d_table = daily_file.read_row_group(d_groups[(line_id,)])
+            _frame_equals(d_table, line.daily, SINGLE_DAILY_SCHEMA, f"{daily_path.name} {line_id}")
+        else:
+            d_table = None
+        if len(line.trades_frame):
+            if (line_id,) not in t_groups:
+                raise ArtifactError(f"{line_id} has no rows in {trades_path.name}")
+            t_table = trades_file.read_row_group(t_groups[(line_id,)])
+            _frame_equals(t_table, line.trades_frame, SINGLE_TRADES_SCHEMA, f"{trades_path.name} {line_id}")
+            if t_table.num_rows != line.n_trades:
+                raise ArtifactError(
+                    f"{trades_path.name}: {line_id} holds {t_table.num_rows} trades, the line has {line.n_trades}"
+                )
+            stored_trades = t_table.to_pandas()
+        else:
+            stored_trades = pd.DataFrame({name: [] for name in SINGLE_TRADES_SCHEMA.names})
+        if d_table is None:
+            continue
+        stored_daily = d_table.to_pandas()
+        for column, want in (("recordId", line_id), ("era", c1m_single.ERA), ("timeframe", c1m_single.TIMEFRAME)):
+            if not (stored_daily[column] == want).all() or (
+                len(stored_trades) and not (stored_trades[column] == want).all()
+            ):
+                raise ArtifactError(f"{line_id}: column {column} must be {want!r} in every row")
+        _refuse_sealed_days(stored_daily["day"].to_numpy(dtype=np.int64), f"{daily_path.name} {line_id}")
+        for symbol in segment.symbols:
+            where = f"{line_id} {symbol}"
+            trades = stored_trades[stored_trades["symbol"] == symbol].reset_index(drop=True)
+            _check_trades_on_bars(segment, symbol, trades, where)
+            try:
+                returns = bar_returns(trades, segment.frames[symbol], segment.costs[symbol])
+            except ValueError as exc:
+                raise ArtifactError(f"{where}: the stored trades cannot be turned into bar returns: {exc}") from exc
+            rebuilt = _daily_of(returns)
+            stored = stored_daily[stored_daily["symbol"] == symbol].reset_index(drop=True)
+            if not np.array_equal(
+                rebuilt["day"].to_numpy(), stored["day"].to_numpy(dtype=np.int64)
+            ) or not np.array_equal(rebuilt["bars"].to_numpy(), stored["bars"].to_numpy(dtype=np.int32)):
+                raise ArtifactError(f"{where}: the days or the bar counts of {daily_path.name} differ from the trades")
+            for column in ("gross", "cost", "net", "longNet", "shortNet"):
+                if not np.allclose(
+                    rebuilt[column].to_numpy(),
+                    stored[column].to_numpy(dtype=np.float64),
+                    rtol=CONSISTENCY_REL_TOL,
+                    atol=CONSISTENCY_ABS_TOL,
+                ):
+                    raise ArtifactError(f"{where}: {column} of {daily_path.name} differs from the one the trades give")
+            funding = segment.funding[symbol]
+            core = trades[["sign", "entryTime", "exitTime"]]
+            fresh = trade_funding(core, funding)
+            covered = trades["covered"].to_numpy(dtype=bool)
+            paid = trades["fundingPaid"].to_numpy(dtype=np.float64)
+            if (
+                not np.array_equal(fresh["covered"].to_numpy(dtype=bool), covered)
+                or not np.array_equal(
+                    fresh["atIntervalChange"].to_numpy(dtype=bool), trades["atIntervalChange"].to_numpy(dtype=bool)
+                )
+                or not _same(fresh["fundingPaid"].to_numpy(dtype=np.float64), paid)
+            ):
+                raise ArtifactError(f"{where}: the funding of a trade differs from the one the raw settlements give")
+            if funding is not None and len(funding) and len(trades):
+                own = _settled_funding(trades, funding)
+                if not np.allclose(own[covered], paid[covered], rtol=1e-9, atol=1e-12):
+                    raise ArtifactError(f"{where}: fundingPaid is not the sum of the settlements of the trade")
+            funding_trades += len(trades)
+            trade_rows += len(trades)
+        daily_rows += len(stored_daily)
+        if observed is not None and line_id in observed:
+            per_bar = float(stored_daily["net"].sum()) / float(stored_daily["bars"].sum())
+            if not math.isclose(per_bar, observed[line_id], rel_tol=CONSISTENCY_REL_TOL, abs_tol=CONSISTENCY_ABS_TOL):
+                raise ArtifactError(
+                    f"{daily_path.name} gives {per_bar!r} net per bar for {line_id}, "
+                    f"the run reports {observed[line_id]!r}"
+                )
+            observed_checked += 1
+    return SingleCheckSummary(
+        lines=figured,
+        daily_rows=daily_rows,
+        trade_rows=trade_rows,
+        funding_trades_rederived=funding_trades,
+        observed_checked=observed_checked,
+    )
+
+
+# 6e. The features artifact
+
+
+@dataclass(frozen=True)
+class FeaturesReport:
+    """What `write_features` wrote: the name, the rows and columns, the matrices, the bytes and the check."""
+
+    names: tuple[str, ...]
+    rows: Mapping[str, int]
+    columns: int
+    matrices: int
+    file_bytes: Mapping[str, int]
+    values_checked: int
+    write_seconds: float
+    check_seconds: float
+
+
+def _feature_keys(scores: feat.Scores) -> list[tuple[str, int]]:
+    """The `(name, L)` of every matrix, in the order of `c1m_features.SIGNAL_NAMES` then L."""
+    order = {name: i for i, name in enumerate(feat.SIGNAL_NAMES)}
+    return sorted(scores.matrices, key=lambda key: (order[key[0]], key[1]))
+
+
+def _feature_schema(keys: Sequence[tuple[str, int]]) -> pa.Schema:
+    return pa.schema(
+        [("coin", pa.string()), ("day", pa.int64()), *((f"{name}_{length}", pa.float64()) for name, length in keys)]
+    )
+
+
+def write_features(scores: feat.Scores, panel: book.Panel, run_dir: Path, *, keep: bool = True) -> FeaturesReport:
+    """Write `features.parquet`: one row per (coin, day) of the whole panel, one float64 column per matrix of `scores`
+    (`<name>_<L>`, NaN written as null), `coin` (string) and `day` (int64, ms) first, one row group per coin, zstd. Then
+    read it back and require every value to equal `c1m_features.signal_matrix` exactly.
+
+    The scan does NOT read this file: it is a hashed artifact for a reader who wants the scores the weights came from.
+    The same partial-name, check and rename steps as the other files apply. With `keep` false the file is deleted.
+    """
+    keys = _feature_keys(scores)
+    shape = panel.open.shape
+    for key in keys:
+        matrix = scores.matrices[key]
+        if not isinstance(matrix, np.ndarray) or matrix.dtype != np.float64 or matrix.shape != shape:
+            raise ArtifactError(f"the score {key} must be a float64 array of shape {shape}")
+    _refuse_sealed_days(panel.days, "features")
+    run_dir.mkdir(parents=True, exist_ok=True)
+    _refuse_existing(run_dir, (FEATURES_FILE,))
+    schema = _feature_schema(keys)
+    partial = run_dir / f"{FEATURES_FILE}{PARTIAL_SUFFIX}"
+    final = run_dir / FEATURES_FILE
+    try:
+        started = time.perf_counter()
+        rows = 0
+        with pq.ParquetWriter(partial, _marked_schema(schema), compression=PARQUET_COMPRESSION) as writer:
+            for j, symbol in enumerate(panel.symbols):
+                data: dict[str, pa.Array] = {
+                    "coin": pa.array([symbol] * shape[0], pa.string()),
+                    "day": pa.array(panel.days, pa.int64()),
+                }
+                for name, length in keys:
+                    values = scores.matrices[(name, length)][:, j]
+                    data[f"{name}_{length}"] = pa.array(values, pa.float64(), mask=np.isnan(values))
+                writer.write_table(pa.table(data, schema=schema))
+                rows += shape[0]
+        write_seconds = time.perf_counter() - started
+        started = time.perf_counter()
+        checked = check_features(scores, panel, partial)
+        check_seconds = time.perf_counter() - started
+        report = FeaturesReport(
+            names=(FEATURES_FILE,),
+            rows={FEATURES_FILE: rows},
+            columns=len(schema),
+            matrices=len(keys),
+            file_bytes={FEATURES_FILE: partial.stat().st_size},
+            values_checked=checked,
+            write_seconds=write_seconds,
+            check_seconds=check_seconds,
+        )
+        if keep:
+            partial.rename(final)
+        else:
+            partial.unlink()
+        return report
+    except BaseException:
+        partial.unlink(missing_ok=True)
+        final.unlink(missing_ok=True)
+        raise
+
+
+def check_features(scores: feat.Scores, panel: book.Panel, path: Path) -> int:
+    """Read `features.parquet` back and refuse (ArtifactError) anything that is not `signal_matrix` exactly.
+
+    The schema, one row group per coin of the panel and no other, the `coin` and `day` columns, and for every matrix
+    and coin: a null exactly where the score is NaN, no stored NaN, and the same value everywhere else. Returns the
+    number of values compared.
+    """
+    keys = _feature_keys(scores)
+    schema = _feature_schema(keys)
+    file = pq.ParquetFile(path)
+    _check_schema(file, schema, path.name)
+    groups = _unique_groups(file, ("coin",), path.name)
+    symbols = tuple(panel.symbols)
+    if {key[0] for key in groups} != set(symbols):
+        raise ArtifactError(f"{path.name}: the row groups are not the coins of the panel")
+    t_len = panel.open.shape[0]
+    compared = 0
+    for j, symbol in enumerate(symbols):
+        table = file.read_row_group(groups[(symbol,)])
+        if table.num_rows != t_len:
+            raise ArtifactError(f"{path.name}: {symbol} has {table.num_rows} rows, the panel {t_len} days")
+        if table.column("coin").to_pylist() != [symbol] * t_len:
+            raise ArtifactError(f"{path.name}: a row of the group of {symbol} names another coin")
+        if not np.array_equal(table.column("day").to_numpy(), panel.days):
+            raise ArtifactError(f"{path.name}: the days of {symbol} are not the panel's")
+        _refuse_sealed_days(table.column("day").to_numpy(), f"{path.name} {symbol}")
+        for name, length in keys:
+            want = scores.matrices[(name, length)][:, j]
+            column = table.column(f"{name}_{length}").combine_chunks()
+            missing = np.isnan(want)
+            if column.null_count != int(missing.sum()) or not np.array_equal(
+                column.is_null().to_numpy(zero_copy_only=False), missing
+            ):
+                raise ArtifactError(f"{path.name}: {name}_{length} of {symbol} has nulls where the score is not NaN")
+            valid = column.drop_null().to_numpy(zero_copy_only=False)
+            if np.isnan(valid).any() or not np.array_equal(valid, want[~missing]):
+                raise ArtifactError(f"{path.name}: {name}_{length} of {symbol} differs from the score matrix")
+            compared += t_len
+    return compared
+
+
+# 6f. All six files
+
+
+def write_artifacts(
+    prep: c1m_cells.C1mPrepared,
+    market: C1mMarket,
+    cells: Sequence[decl.C1mCell],
+    control_list: Sequence[str],
+    scored: Sequence[CellResult | ControlResult],
+    single_lines: Sequence[c1m_single.SingleLine],
+    segment: c1m_single.Segment,
+    run_dir: Path,
+    *,
+    keep: bool = True,
+    observed: Mapping[str, float] | None = None,
+) -> ArtifactsReport:
+    """Write the six files, in the order daily, weights, funding, single-daily, single-trades, features, and check them.
+
+    Each group is written under partial names, checked and renamed by its own writer (`write_book_artifacts`,
+    `write_single_artifacts`, `write_features`). Any failure of any group, a SIGTERM (`Terminated`) included, removes
+    every partial and final file of the six, so a failed run leaves no artifact of this study: the file names are
+    checked first and a name that exists is refused before anything is written, and nothing already there is removed.
+    """
+    run_dir.mkdir(parents=True, exist_ok=True)
+    _refuse_existing(run_dir, ARTIFACT_FILES)
+    try:
+        book_report = write_book_artifacts(
+            prep, market.universe.funding, cells, control_list, scored, run_dir, keep=keep
+        )
+        single_report = write_single_artifacts(segment, single_lines, run_dir, keep=keep, observed=observed)
+        features_report = write_features(market.scores, market.universe.panel, run_dir, keep=keep)
+    except BaseException:
+        for name in ARTIFACT_FILES:
+            (run_dir / name).unlink(missing_ok=True)
+            (run_dir / f"{name}{PARTIAL_SUFFIX}").unlink(missing_ok=True)
+        raise
+    return ArtifactsReport(book=book_report, single=single_report, features=features_report)
 
 
 # 7. Report sections
@@ -1442,6 +2806,54 @@ def _zero_exposure_section(
     )
 
 
+def _artifact_section(report: ArtifactsReport) -> str:
+    """Built after the writes, from the values they return: it calls nothing on the market."""
+    book_check, single_check = report.book.check, report.single.check
+    if book_check.funding_stride <= 1:
+        funding = "every line with a figure"
+    else:
+        funding = (
+            f"{book_check.funding_cells_checked} of the {book_check.cells_rebuilt} lines with a figure, "
+            f"a seeded sample of one in {book_check.funding_stride} (seed {book_check.funding_seed})"
+        )
+    files = {**report.book.rows, **report.single.rows, **report.features.rows}
+    sizes = {**report.book.file_bytes, **report.single.file_bytes, **report.features.file_bytes}
+    rows = [(name, files[name], sizes[name]) for name in report.names]
+    book_text = (
+        f"Book lines (X1's schemas): {DAILY_FILE} holds one row per charged book line and day of its series "
+        "(cell, day, gross, cost, funding, netExFunding, net, testedGross, testedNet, held), the book controls "
+        f"included. {WEIGHTS_FILE} and {FUNDING_FILE} hold the books of every delay-0 and delay-1 book cell with a "
+        "figure, one row group per cell and book (`cell` for its own book, `twin-<lag>` for each twin book of a "
+        "delay-0 cell): the weight held after the day's open, the notional traded and its cost, and the funding "
+        "charged per coin and day. They were read back, and the series of every book cell with a figure, and its "
+        f"twins, was rebuilt from them through the series builder of the engine within 1e-12 of {DAILY_FILE}: gross, "
+        "cost, funding, netExFunding, net and the coins held, and for a delay-0 cell testedGross and testedNet. The "
+        f"twins of a delay-1 line are not stored, so its tested columns are not rebuilt. {book_check.cells_rebuilt} "
+        f"cells and {book_check.books_rebuilt} books were rebuilt. The funding rows were also re-derived from the "
+        f"raw settlements of the pull for {funding}."
+    )
+    single_text = (
+        f"Single-coin lines (M1's schemas): {SINGLE_DAILY_FILE} holds one row per line, coin and bar day "
+        "(recordId, era, timeframe, symbol, day, bars, gross, cost, net, longNet, shortNet) and "
+        f"{SINGLE_TRADES_FILE} one row per trade, with the fundingPaid, covered and atIntervalChange of "
+        f"`trade_funding`. They were read back and {single_check.lines} lines were checked: every row equals the "
+        "result, the trades equal the coin's bars at the fills, no run with no exposure is stored as a trade, the "
+        "daily rows were rebuilt from the stored trades (M1's consistency tolerances), "
+        f"{single_check.observed_checked} lines were held to their reported net per bar, and the funding of "
+        f"{single_check.funding_trades_rederived} trades was re-derived from the raw settlements."
+    )
+    features_text = (
+        f"{FEATURES_FILE}: one row per coin and day of the whole panel and one column per signal and window "
+        f"({report.features.matrices} matrices, {report.features.columns} columns with coin and day), a null where "
+        "the score is missing, one row group per coin. It was read back and "
+        f"{report.features.values_checked} values were compared with the score matrices exactly. The scan does not "
+        "read it."
+    )
+    return f"## Artifacts\n\n{book_text}\n\n{single_text}\n\n{features_text}\n\n" + _md_table(
+        ("file", "rows", "bytes"), rows
+    )
+
+
 def _header(declaration: decl.Declaration, digest: str) -> list[str]:
     fingerprints = ", ".join(f"{name} {sha}" for name, sha in sorted(declaration.fingerprints.items()))
     return [
@@ -1461,8 +2873,8 @@ def _sigterm_raises() -> Iterator[None]:
     old handler is restored on the way out. Outside the main thread signals cannot be set, and the block runs with them
     as they are.
 
-    # CHOICE: copy of `x1_cross_section._sigterm_raises` (an underscore name, and this module does not import X1's
-    # study). A test sends the same signal through both and compares what they raise and what they restore.
+    # CHOICE: copy of `x1_cross_section._sigterm_raises` (an underscore name is not imported). A test sends the same
+    # signal through both and compares what they raise and what they restore.
     """
     if threading.current_thread() is not threading.main_thread():
         yield
@@ -1488,11 +2900,14 @@ class Terminated(SystemExit):
 
 
 def run(context: Context, planned: list[Planned]) -> StudyOutput:
-    """Score every line, map the results and build the report.
+    """Score every line, map the results, build the report, then write the six artifacts and check them.
 
-    All of the real-data work (reading, scoring, mapping, validation of the results against the plan) happens in the
-    order the brief gives: the book part, then the single-coin part. A SIGTERM (while the run is in the main thread)
-    ends the run with `Terminated`. The artifacts are brief 31d2: `StudyOutput.artifacts` is empty here.
+    All of the real-data work (reading, scoring, mapping, validation of the results against the plan) and every section
+    of the report that does not describe the artifacts happen in the order the brief gives, the book part and then the
+    single-coin part, before the first file is written. The artifacts are the last step that can fail: each group is
+    written under a partial name, read back, checked and renamed, the artifact section is built from the values the
+    writes return, and `StudyOutput.artifacts` lists the six names in the order daily, weights, funding, single-daily,
+    single-trades, features. A failure, a SIGTERM (while the run is in the main thread) included, leaves no artifact.
     """
     with _sigterm_raises():
         return _run(context, planned)
@@ -1586,11 +3001,28 @@ def _run(context: Context, planned: list[Planned]) -> StudyOutput:
         _year_table(book_results, single_scored),
         _zero_exposure_section(single_scored, baseline),
     ]
-    # CHOICE: the artifacts (`trades.parquet`, `daily.parquet`, `weights.parquet`, `funding.parquet`,
-    # `features.parquet`) and their check are brief 31d2. They plug in here, after the report sections and before the
-    # return: write them under a partial name, read them back, check them, rename, and list the names.
-    artifacts: list[str] = []
-    return StudyOutput(results=results, sections=sections, artifacts=artifacts, header=_header(declaration, digest))
+    # The artifacts come last: nothing after them can fail. CHOICE: the book part's `C1mPrepared` is built a second time
+    # here, after the scoring (`score_book_part` keeps its signature and builds its own), which costs one more
+    # `prepare_panel` and no result.
+    prep = book_prepared(market)
+    single_lines_scored = [r.line for r in single_scored]
+    if baseline is not None:
+        single_lines_scored.append(baseline)
+    report = write_artifacts(
+        prep,
+        market,
+        book_lines,
+        book_controls,
+        book_scored,
+        single_lines_scored,
+        segment,
+        context.run_dir,
+        observed={r.line.line_id: r.observed for r in single_scored},
+    )
+    sections.append(_artifact_section(report))
+    return StudyOutput(
+        results=results, sections=sections, artifacts=list(report.names), header=_header(declaration, digest)
+    )
 
 
 # 9. Preflight command
