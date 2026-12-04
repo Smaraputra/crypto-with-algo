@@ -1108,6 +1108,13 @@ def merged_files(out: Path) -> tuple[bool, Path, Path, Path]:
     return registered, out / f"{prefix}merged.json", out / f"{prefix}merged.npz", out / f"{prefix}SHA256SUMS"
 
 
+def require_level_kinds(part: Part) -> None:
+    """A registered part carries panels of kinds 0 and 1, the two kinds that have lines. Without them `check` would
+    report ALL CHECKS HOLD over zero checks (review of 2026-12-04, note C)."""
+    if part.panels[0] < 1 or part.panels[1] < 1:
+        raise CalibrationError("a registered part needs panels of kind 0 and of kind 1, the kinds that carry lines")
+
+
 def load_merged(
     out: str | os.PathLike[str], allow_unregistered: bool = False
 ) -> tuple[dict[str, Any], dict[tuple[int, str], dict[str, np.ndarray]]]:
@@ -1132,6 +1139,8 @@ def load_merged(
     if not registered and seed == CALIBRATION_SEED:
         raise CalibrationError("a NOT REGISTERED result must not carry the registered seed")
     part = Part.from_mapping(record.get("part"))
+    if registered:
+        require_level_kinds(part)
     if record.get("designHash") != design_hash(part, seed, draws) or record.get("design") != design(part, seed, draws):
         raise CalibrationError("the design of this merged result is not the design of this code and part")
     if record["codeDigest"] != code_digest():

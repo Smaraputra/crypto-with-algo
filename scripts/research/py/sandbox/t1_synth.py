@@ -32,8 +32,9 @@ until E2's result is committed.
   to 0.6.
 - Jumps: `JUMP_PROB` 0.0005 per coin and hour (about one a month), sign-symmetric, size 5 `s_it` times a uniform(1, 2)
   draw. No source beyond "rare".
-- Kind 2 (printed only): GJR form (Glosten, Jagannathan and Runkle 1993), `h_t = (1 - P) + (a + g 1[e_{t-1} < 0])
-  e_{t-1}^2 + b h_{t-1}` with `a` 0.03, `g` 0.04 and `b = P - a - g / 2`, so the persistence of the setting is held.
+- Kind 2 (printed only): GJR form (Glosten, Jagannathan and Runkle 1993), `h_t = (1 - P) + ((a + g 1[e_{t-1} < 0])
+  e_{t-1}^2 + b) h_{t-1}` (the multiplier form, so that the mean of h stays 1) with `a` 0.03, `g` 0.04 and
+  `b = P - a - g / 2`, so the persistence of the setting is held.
   A leverage term of this size is found in equity indices. UNVERIFIED for crypto.
 - High and low excursions: see `EXCURSION_RATIO` below.
 
@@ -146,7 +147,7 @@ def panel_rng(seed: int, kind: int, panel: int) -> np.random.Generator:
 
 
 def variance_coefficients(kind: int, setting: int) -> tuple[float, float, float]:
-    """`(a, g, b)` of the recursion `h_t = (1 - P) + (a + g 1[e < 0]) e^2 + b h`, with `a + g / 2 + b = P`."""
+    """`(a, g, b)` of the recursion `h_t = (1 - P) + ((a + g 1[e < 0]) e^2 + b) h_{t-1}`, with `a + g / 2 + b = P`."""
     _check_kind(kind)
     p = persistence(setting)
     if kind == 2:
@@ -157,7 +158,7 @@ def variance_coefficients(kind: int, setting: int) -> tuple[float, float, float]
 def variance_path(e: np.ndarray, kind: int, setting: int) -> np.ndarray:
     """The variance of every bar from the innovations `e` (bars by coins).
 
-    `h[0] = 1` and `h[t] = (1 - P) + (a + g 1[e[t-1] < 0]) e[t-1]^2 + b h[t-1]`. A pure function of `e`.
+    `h[0] = 1` and `h[t] = (1 - P) + ((a + g 1[e[t-1] < 0]) e[t-1]^2 + b) h[t-1]`. A pure function of `e`.
     """
     e = np.asarray(e, dtype=np.float64)
     if e.ndim != 2:

@@ -756,3 +756,14 @@ def test_smoke_without_out_leaves_no_file_and_the_cell_set_is_removed_on_failure
     with pytest.raises(CalibrationError, match="boom"):
         calibrate_t1.run_smoke()
     assert "smoke" not in calibrate_t1.CELL_SETS
+
+
+def test_a_registered_part_without_level_kinds_is_refused() -> None:
+    """Review note C: a part with no kind 0 or kind 1 panel would report ALL CHECKS HOLD over zero checks."""
+    from sandbox import calibrate_t1 as c
+
+    for panels in ((0, 0, 300), (0, 1000, 300), (1000, 0, 300)):
+        part = c.Part(timeframes=("1d",), cell_set=next(iter(c.CELL_SETS)), panels=panels)
+        with pytest.raises(c.CalibrationError, match="kind 0 and of kind 1"):
+            c.require_level_kinds(part)
+    c.require_level_kinds(c.Part(timeframes=("1d",), cell_set=next(iter(c.CELL_SETS)), panels=(1, 1, 0)))
