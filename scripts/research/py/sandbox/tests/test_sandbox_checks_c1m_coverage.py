@@ -664,10 +664,10 @@ def test_8_monthly_and_start_tables_and_classes_filter(capsys: pytest.CaptureFix
     assert start["endsBefore"]["perp1d"] == 1
     assert start["firstYear"]["metrics"]["2022"] == 1
     assert start["core3"]["latestFirstYear"]["2022"] == 1
-    assert start["core3"]["missing"] == len(REQUIRED_COINS) - 1 + 2
+    assert start["core3"]["missing"] == 2  # AAA and BBB. The required coins without a file are not listed.
     fewer_start = fewer.doc()["startTable"]
     assert fewer_start["firstYear"]["perp1d"]["2022"] == 1
-    assert fewer_start["core3"]["missing"] == len(REQUIRED_COINS) - 1 + 1
+    assert fewer_start["core3"]["missing"] == 1
     # The per-symbol files do not depend on the classes file. The per-symbol JSON differs only in `included`.
     for name in ("coverage.csv", "monthly_by_symbol.csv", "pairs.csv"):
         assert both.outputs()[name] == fewer.outputs()[name]
@@ -869,7 +869,8 @@ def test_14_a_spot_symbol_with_only_a_2025_file_is_not_a_pair(
     everything = run.stdout + run.stderr + "".join(run.outputs().values())
     assert "SEAL" not in everything
     assert re.search(r"(?<![0-9A-Z])PEPEUSDT", everything) is None
-    assert set(run.doc()["symbols"]) == {*REQUIRED_COINS, "NEWUSDT", "1000PEPEUSDT"}
+    assert set(run.doc()["symbols"]) == {"NEWUSDT", "1000PEPEUSDT"}
+    assert run.doc()["includedSealedOnly"] == len(REQUIRED_COINS)
     counts = {pull: run.doc()["pulls"][pull]["symbolsSealedOnly"] for pull in PULL_IDS}
     assert counts == {
         "um-funding": 1,
@@ -879,6 +880,29 @@ def test_14_a_spot_symbol_with_only_a_2025_file_is_not_a_pair(
         "spot-1d": 3,
         "um-metrics": 1,
     }
+
+
+def test_14_an_included_symbol_with_only_sealed_files_is_counted_and_never_named(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    jan1 = ms(2024, 1, 1)
+    files = {
+        "um-1d": [
+            *(F(symbol, "2024-01", kline_text([jan1])) for symbol in REQUIRED_COINS),
+            F("NEWLISTUSDT", "2025-03", b"not a zip"),
+        ],
+        "um-1h": [F("NEWLISTUSDT", "2025-03", b"not a zip")],
+        "um-funding": [F("NEWLISTUSDT", "2025-03", b"not a zip")],
+    }
+    run = go(capsys, tmp_path, files, extra_kept=("NEWLISTUSDT",))
+    assert run.code == 0, run.stderr
+    everything = run.stdout + run.stderr + "".join(run.outputs().values())
+    assert "NEWLIST" not in everything
+    assert set(run.doc()["symbols"]) == set(REQUIRED_COINS)
+    assert all(run.doc()["symbols"][s]["inputs"]["perp1d"]["rows"] == 1 for s in REQUIRED_COINS)
+    assert run.doc()["includedSealedOnly"] == 1
+    assert run.doc()["pulls"]["um-1d"]["symbolsSealedOnly"] == 1
+    assert run.doc()["startTable"]["core3"]["missing"] == len(REQUIRED_COINS)
 
 
 # ---- 15. the threshold of 20 days ----

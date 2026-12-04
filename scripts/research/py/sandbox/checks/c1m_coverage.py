@@ -181,6 +181,8 @@ def unique_on_grid(
 # `duplicates` are counted before the grid test, so an off-grid time that repeats is one off-grid time and one
 # duplicate. An input with no on-grid row has `offGrid` and `duplicates` null, as the brief says (the review's
 # "keep the counts" is not followed).
+# An input whose every row is off-grid or repeated therefore reads like an absent input: only the pull-level counts
+# (`filesOpened`, `manifestRowsDiffer`) show that files were read.
 def grid_figures(times: np.ndarray, step_ms: int, duplicates: int = 0, off_grid: int = 0) -> dict[str, Any]:
     """The figures of one input of one symbol from its unique on-grid times in increasing order."""
     if times.size == 0:
@@ -1085,10 +1087,11 @@ def _setup(args: argparse.Namespace) -> tuple[dict[str, PullPlan], list[str], tu
     included = included_symbols(classes)
     pulls_dir = Path(args.pulls)
     plans = {spec.pull_id: plan_pull(pulls_dir, spec.pull_id) for spec in INPUTS}
-    # CHOICE: the symbols are the union of the symbols that have a file before the end of exploration in some pull and
-    # the included symbols. A symbol whose files all start at or after it is never named: each pull only counts them in
-    # `symbolsSealedOnly`.
-    symbols = sorted(set().union(*(p.early_symbols for p in plans.values())) | set(included))
+    # CHOICE: the symbols are those that have a file before the end of exploration in some pull, and no others. An
+    # included symbol of the classes file whose files all start at or after it gets no record and is never named: it
+    # is only counted, in `includedSealedOnly`. So the brief's "every included symbol has a row" does not hold for it
+    # (research lead's ruling, 2026-12-04, because a listing in the sealed span is itself a sealed fact).
+    symbols = sorted(set().union(*(p.early_symbols for p in plans.values())))
     return plans, symbols, included
 
 
@@ -1125,6 +1128,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 }
                 for r in records
             },
+            "includedSealedOnly": len(included_set - {r["symbol"] for r in records}),
             "monthly": monthly,
             "inputTables": input_tables,
             "fundingSummary": _funding_summary(in_scope),
