@@ -17,6 +17,7 @@ import pytest
 
 from sandbox import EXPLORE_END_MS, book, synth, x1_cells
 from sandbox import c1m_declaration as decl
+from sandbox import c1m_features as feat
 from sandbox.c1m_cells import (
     BOOK_CONTROL_IDS,
     N_MATRICES,
@@ -106,7 +107,9 @@ def to_scores(panel: book.Panel, matrices: dict[tuple[str, int], np.ndarray]) ->
 
 def make_prep(n_days: int = 150, n_coins: int = 40, *, seed: int = 1, gap_prob: float = 0.0) -> C1mPrepared:
     panel = make_market(n_days, n_coins, seed=seed, gap_prob=gap_prob)
-    return prepare_c1m(panel, funding_frames(panel), to_scores(panel, random_matrices(panel, seed + 100)))
+    return prepare_c1m(
+        panel, funding_frames(panel), to_scores(panel, random_matrices(panel, seed + 100)), scores_panel=panel
+    )
 
 
 def cell(
@@ -152,7 +155,7 @@ def test_prepare_c1m_holds_xone_prepared_and_the_scores() -> None:
     panel = make_market(120, 20)
     funding = funding_frames(panel)
     scores = to_scores(panel, random_matrices(panel))
-    prep = prepare_c1m(panel, funding, scores)
+    prep = prepare_c1m(panel, funding, scores, scores_panel=panel)
     direct = x1_cells.prepare_panel(panel, funding)
     assert prep.scores is scores
     assert prep.panel is panel
@@ -187,7 +190,7 @@ def test_prepare_refuses_a_constant_of_x1_that_differs(
     scores = to_scores(panel, random_matrices(panel))
     monkeypatch.setattr(x1_cells, name, value)
     with pytest.raises(ValueError, match=name):
-        prepare_c1m(panel, funding_frames(panel), scores)
+        prepare_c1m(panel, funding_frames(panel), scores, scores_panel=panel)
 
 
 def test_prepare_refuses_a_panel_that_reaches_the_sealed_span() -> None:
@@ -204,11 +207,13 @@ def test_prepare_refuses_a_panel_that_reaches_the_sealed_span() -> None:
         quote_volume=panel.quote_volume,
     )
     scores = to_scores(shifted_ok, random_matrices(shifted_ok))
-    assert prepare_c1m(shifted_ok, funding_frames(shifted_ok), scores).panel.days[-1] == last_ok
+    assert (
+        prepare_c1m(shifted_ok, funding_frames(shifted_ok), scores, scores_panel=shifted_ok).panel.days[-1] == last_ok
+    )
     sealed = dataclasses.replace(shifted_ok, days=shifted_ok.days + book.DAY_MS)
     assert int(sealed.days[-1]) == EXPLORE_END_MS
     with pytest.raises(ValueError, match="sealed"):
-        prepare_c1m(sealed, funding_frames(sealed), scores)
+        prepare_c1m(sealed, funding_frames(sealed), scores, scores_panel=sealed)
 
 
 def test_prepare_refuses_a_matrix_of_the_wrong_shape_or_dtype() -> None:
@@ -216,11 +221,11 @@ def test_prepare_refuses_a_matrix_of_the_wrong_shape_or_dtype() -> None:
     matrices = random_matrices(panel)
     matrices[("doi", 7)] = matrices[("doi", 7)][:-1]
     with pytest.raises(ValueError, match="doi"):
-        prepare_c1m(panel, funding_frames(panel), to_scores(panel, matrices))
+        prepare_c1m(panel, funding_frames(panel), to_scores(panel, matrices), scores_panel=panel)
     matrices = random_matrices(panel)
     matrices[("taker", 1)] = matrices[("taker", 1)].astype(np.float32)
     with pytest.raises(ValueError, match="taker"):
-        prepare_c1m(panel, funding_frames(panel), to_scores(panel, matrices))
+        prepare_c1m(panel, funding_frames(panel), to_scores(panel, matrices), scores_panel=panel)
 
 
 def test_prepared_is_picklable() -> None:
@@ -232,10 +237,55 @@ def test_prepared_is_picklable() -> None:
         assert np.array_equal(again.scores.matrices[key], matrix, equal_nan=True)
 
 
-def test_a_run_holds_24_matrices_and_its_bytes_follow_the_shape() -> None:
-    assert N_MATRICES == 24 == len(random_matrices(make_market(30, 12)))
-    # 1,827 days by 300 coins of float64 for each of the 24 matrices (the figure the study module plans workers with).
-    assert N_MATRICES * 1827 * 300 * 8 == 105_235_200
+def daily_inputs_for(panel: book.Panel) -> feat.DailyInputs:
+    """Daily inputs of a panel with every optional input missing or flat: enough for `scores_from_daily` to build every
+    matrix of its defaults (the values do not matter here, the number and the shape of the matrices do)."""
+    t_len, n = panel.open.shape
+    return feat.DailyInputs(
+        panel=panel,
+        spot_close=np.full((t_len, n), np.nan),
+        multiplier=np.full(n, np.nan),
+        oi=np.full((t_len, n), np.nan),
+        lnsum={c: np.zeros((t_len, n)) for c in feat.RATIO_COLUMNS},
+        lncount={c: np.full((t_len, n), 288, dtype=np.int64) for c in feat.RATIO_COLUMNS},
+        funding_sum=np.zeros((t_len, n)),
+        funding_ok=np.ones((t_len, n), dtype=bool),
+    )
+
+
+def test_a_run_holds_27_matrices_and_its_bytes_follow_the_shape() -> None:
+    """The count is that of a real `scores_from_daily` at its defaults (`fund` included, which the book never reads),
+    and every one of them goes to each worker."""
+    panel = make_market(60, 12)
+    inputs = daily_inputs_for(panel)
+    scores = feat.scores_from_daily(inputs)
+    assert N_MATRICES == 27 == len(scores.matrices) == len(feat.SIGNAL_NAMES) * 3
+    assert {name for name, _ in scores.matrices} == set(feat.SIGNAL_NAMES) and "fund" in {n for n, _ in scores.matrices}
+    prep = prepare_c1m(panel, funding_frames(panel), scores, scores_panel=inputs.panel)
+    shipped = prep.__reduce__()[1][1]
+    assert len(shipped) == N_MATRICES
+    assert sum(m.nbytes for m in shipped.values()) == N_MATRICES * 60 * 12 * 8
+    # 1,827 days by 300 coins of float64 for each of the 27 matrices (the figure the study module plans workers with).
+    assert N_MATRICES * 1827 * 300 * 8 == 118_389_600
+
+
+def test_prepare_refuses_scores_built_on_another_panel() -> None:
+    panel = make_market(120, 20)
+    funding = funding_frames(panel)
+    scores = to_scores(panel, random_matrices(panel))
+    assert prepare_c1m(panel, funding, scores, scores_panel=panel).scores is scores
+    renamed = dataclasses.replace(panel, symbols=(*panel.symbols[:-1], panel.symbols[-1] + "X"))
+    with pytest.raises(ValueError, match=r"symbols differ.*column 19"):
+        prepare_c1m(panel, funding, scores, scores_panel=renamed)
+    fewer = make_market(120, 19)
+    with pytest.raises(ValueError, match=r"symbols differ.*19 symbols against 20"):
+        prepare_c1m(panel, funding, scores, scores_panel=fewer)
+    shifted = dataclasses.replace(panel, days=panel.days + book.DAY_MS)
+    with pytest.raises(ValueError, match=r"days differ.*row 0"):
+        prepare_c1m(panel, funding, scores, scores_panel=shifted)
+    shorter = make_market(119, 20)
+    with pytest.raises(ValueError, match=r"days differ.*119 days against 120"):
+        prepare_c1m(panel, funding, scores, scores_panel=shorter)
 
 
 # 2. The tie to X1
@@ -270,7 +320,7 @@ def test_a_book_cell_equals_the_x1_cell_with_the_same_score(
     x1_prep = x1_cells.prepare_panel(panel, funding)
     matrices = random_matrices(panel)
     matrices[("doi", L)] = x1_prep.score("ret", L, 0)
-    prep = prepare_c1m(panel, funding, to_scores(panel, matrices))
+    prep = prepare_c1m(panel, funding, to_scores(panel, matrices), scores_panel=panel)
     line = cell("doi", L, direction, H, U, weights, delay)
     x1_cell = book.Cell("ret", L, 0, direction, H, U, weights, delay)
     signs, blocks = signs_for(prep)
@@ -298,7 +348,7 @@ def test_the_unpatched_x1_call_differs_in_its_null_only_and_p_is_the_c1m_key() -
     x1_prep = x1_cells.prepare_panel(panel, funding)
     matrices = random_matrices(panel)
     matrices[("doi", 7)] = x1_prep.score("ret", 7, 0)
-    prep = prepare_c1m(panel, funding, to_scores(panel, matrices))
+    prep = prepare_c1m(panel, funding, to_scores(panel, matrices), scores_panel=panel)
     line = cell("doi", 7, "mom", 7, 30, "q5", 0)
     signs, blocks = signs_for(prep)
     mine = score(prep, line)
@@ -321,6 +371,52 @@ def test_the_unpatched_x1_call_differs_in_its_null_only_and_p_is_the_c1m_key() -
     assert np.array_equal(mine.null_draws, book.t_stat_rows((mine.tested_net - mine.tested_net.mean())[indices]))
 
 
+DOUBLE_TIE_CASES = [
+    # (signal, L, direction, H, U, weights, delay)
+    ("fdelta", 1, "mom", 1, 30, "q5", 0),
+    ("fdelta", 7, "rev", 7, 100, "rk", 1),
+    ("fdelta", 30, "mom", 7, 30, "q5", 0),
+    ("bchg", 1, "rev", 28, 100, "rk", 0),
+    ("bchg", 7, "mom", 7, 30, "q5", 1),
+    ("bchg", 30, "rev", 1, 100, "rk", 1),
+]
+
+
+@pytest.mark.parametrize(("signal", "L", "direction", "H", "U", "weights", "delay"), DOUBLE_TIE_CASES)
+def test_a_double_window_book_cell_equals_the_x1_ret_cell_at_twice_the_window(
+    monkeypatch: pytest.MonkeyPatch, signal: str, L: int, direction: str, H: int, U: int, weights: str, delay: int
+) -> None:
+    """`fdelta` and `bchg` at L carry Lc = 2L, S = 0. Fed X1's `ret` score at 2L as the C1m matrix, the line must equal
+    X1's `ret` cell at L = 2L, S = 0 in every field, `p` and `null_draws` included (the rng matched as in the `doi`
+    tie), and the twin books are those of D14: three for L 1 and 7, one for L 30 (the one-lag branch)."""
+    panel = make_market(200, 40, seed=3, gap_prob=0.01)
+    funding = funding_frames(panel)
+    x1_prep = x1_cells.prepare_panel(panel, funding)
+    lc = 2 * L
+    matrices = random_matrices(panel)
+    matrices[(signal, L)] = x1_prep.score("ret", lc, 0)
+    prep = prepare_c1m(panel, funding, to_scores(panel, matrices), scores_panel=panel)
+    line = cell(signal, L, direction, H, U, weights, delay)
+    x1_cell = book.Cell("ret", lc, 0, direction, H, U, weights, delay)
+    assert decl.carrier(line).L == lc
+    assert book.stale_lags(decl.carrier(line)) == book.stale_lags(x1_cell) == decl.stale_lag_values(line)
+    signs, blocks = signs_for(prep)
+    mine = score_book_cell(
+        prep, line, module_seed=MODULE_SEED, sign_signs=signs, sign_blocks=blocks, draws=DRAWS, start=None
+    )
+    original = book.cell_rng
+    ids = {book.cell_id(x1_cell): decl.line_id(line)}
+    monkeypatch.setattr(book, "cell_rng", lambda seed, key: original(seed, ids.get(key, key)))
+    theirs = x1_cells.score_cell(
+        x1_prep, x1_cell, module_seed=MODULE_SEED, sign_signs=signs, sign_blocks=blocks, draws=DRAWS
+    )
+    assert mine.status == theirs.status == x1_cells.STATUS_OK
+    assert len(mine.twin_raw_t) == len(theirs.twin_raw_t) == (1 if L == 30 else 3)
+    assert mine.cell.signal == "placebo" and mine.cell.L == lc and mine.cell_id == decl.line_id(line)
+    assert_same_result(mine, theirs, skip=("cell_id", "cell"))
+    assert (mine.sign_t is None) == (delay == 1)
+
+
 # 3. Identity, the rng key and independence
 
 
@@ -328,7 +424,7 @@ def test_two_signals_with_equal_matrices_differ_in_their_null_only() -> None:
     panel = make_market(150, 40, seed=4)
     matrices = random_matrices(panel)
     matrices[("oipx", 7)] = matrices[("doi", 7)].copy()
-    prep = prepare_c1m(panel, funding_frames(panel), to_scores(panel, matrices))
+    prep = prepare_c1m(panel, funding_frames(panel), to_scores(panel, matrices), scores_panel=panel)
     a = score(prep, cell("doi"))
     b = score(prep, cell("oipx"))
     assert a.cell_id == "c1m-doi-L7-mom-H7-U30-q5-d0" and b.cell_id == "c1m-oipx-L7-mom-H7-U30-q5-d0"
@@ -338,12 +434,18 @@ def test_two_signals_with_equal_matrices_differ_in_their_null_only() -> None:
 
 
 def test_the_result_does_not_depend_on_the_other_cells_scored() -> None:
+    """One process, one `prep`: a line scored alone by `score_all` equals the same line scored among other lines, and
+    no score matrix of `prep` is changed by either run (the one state the runs share)."""
     prep = make_prep(150, 40, seed=5)
-    alone = score(prep, cell("lsrTop", 1, "rev", 7, 100, "rk"))
-    for other in (cell("taker"), cell("fdelta", 1, "mom", 1), cell("basis", 30, "mom", 28, 100, "rk", 1)):
-        score(prep, other)
-    again = score(prep, cell("lsrTop", 1, "rev", 7, 100, "rk"))
-    assert_same_result(alone, again)
+    snapshot = {key: matrix.copy() for key, matrix in prep.scores.matrices.items()}
+    line = cell("lsrTop", 1, "rev", 7, 100, "rk")
+    others = [cell("taker"), cell("fdelta", 1, "mom", 1), cell("basis", 30, "mom", 28, 100, "rk", 1), line]
+    (alone,) = run_all(prep, [line], (), 1)
+    crowd = run_all(prep, others, ("c1m-eqw-H7-U30",), 1)
+    assert_same_result(alone, crowd[3])
+    assert_same_result(alone, score(prep, line))
+    for key, matrix in snapshot.items():
+        assert np.array_equal(prep.scores.matrices[key], matrix, equal_nan=True), key
 
 
 def test_a_delay_one_line_can_start_on_the_day_of_its_delay_zero_line() -> None:
@@ -409,23 +511,33 @@ def test_rev_is_the_mirror_of_mom_as_x1_defines_it() -> None:
 
 
 def test_a_hand_made_score_gives_the_hand_made_book() -> None:
-    """A book with one planted long and one planted short on a hand panel: the sign of its gross follows the scores."""
-    panel = make_market(150, 40, seed=8)
+    """A hand panel: coin j has the constant daily log return `0.01 * z_j` with z rising from -1 to 1 along the
+    columns, and the score is z_j on every day. Momentum is then long the high-z coins, which rise, and short the
+    low-z coins, which fall, so its gross is positive on every invested day, both of its legs earn, and reversal is its
+    exact mirror. The score is constant in time, so the stale twin holds the same book and the tested gross is zero."""
+    base = make_market(150, 40, seed=8)
+    n_days, n_coins = base.open.shape
+    z = np.linspace(-1.0, 1.0, n_coins)
+    close = np.exp(0.01 * z[None, :] * (np.arange(n_days)[:, None] + 1.0))
+    opens = np.vstack([np.ones((1, n_coins)), close[:-1]])
+    panel = dataclasses.replace(
+        base, open=opens, high=np.maximum(opens, close), low=np.minimum(opens, close), close=close
+    )
     matrices = random_matrices(panel)
-    # A score that is constant in time (rising with the column): the stale twin then holds the same book as the cell.
-    top = np.full(panel.open.shape, np.nan)
-    top[:] = np.linspace(-1.0, 1.0, panel.open.shape[1])[None, :]
+    top = np.tile(z[None, :], (n_days, 1))
     top[:7] = np.nan
-    matrices[("doi", 7)] = np.where(book.has_bar(panel), top, np.nan)
-    prep = prepare_c1m(panel, funding_frames(panel), to_scores(panel, matrices))
+    matrices[("doi", 7)] = top
+    prep = prepare_c1m(panel, funding_frames(panel), to_scores(panel, matrices), scores_panel=panel)
     mom = score(prep, cell("doi", 7, "mom", 1, 100, "q5"))
     rev = score(prep, cell("doi", 7, "rev", 1, 100, "q5"))
-    assert mom.status == x1_cells.STATUS_OK
-    # Constant scores in time: the stale twin holds the same book, so the tested gross is zero and the tested series is
-    # the negative of the cost and the funding difference.
-    assert np.allclose(mom.tested_gross, 0.0, atol=1e-12)
-    assert np.allclose(rev.tested_gross, 0.0, atol=1e-12)
-    assert np.allclose(mom.gross, -rev.gross)
+    assert mom.status == rev.status == x1_cells.STATUS_OK
+    invested = mom.held_per_day > 0
+    assert invested.any() and (mom.gross[invested] > 0.0).all() and (rev.gross[invested] < 0.0).all()
+    assert mom.long_gross > 0.0 and mom.short_gross > 0.0
+    assert rev.long_gross < 0.0 and rev.short_gross < 0.0
+    assert np.array_equal(rev.gross, -mom.gross)
+    assert rev.long_gross == -mom.short_gross and rev.short_gross == -mom.long_gross
+    assert np.allclose(mom.tested_gross, 0.0, atol=1e-12) and np.allclose(rev.tested_gross, 0.0, atol=1e-12)
 
 
 # 6. No figure
@@ -445,7 +557,7 @@ def test_a_cell_with_every_score_missing_has_no_figure() -> None:
     panel = make_market(150, 40, seed=11)
     matrices = random_matrices(panel)
     matrices[("doi", 7)] = np.full(panel.open.shape, np.nan)
-    prep = prepare_c1m(panel, funding_frames(panel), to_scores(panel, matrices))
+    prep = prepare_c1m(panel, funding_frames(panel), to_scores(panel, matrices), scores_panel=panel)
     result = score(prep, cell("doi", 7))
     assert result.status == x1_cells.STATUS_NO_FIGURE
     assert result.n_days == 0 and result.start is None and result.net is None
@@ -682,6 +794,15 @@ def test_score_all_gives_the_same_results_for_one_and_two_workers_and_alone() ->
         assert_same_result(score(prep, lines[position]), one[position])
     assert_same_result(score_control(prep, controls[0]), one[6])
     assert_same_result(score_control(prep, controls[1]), one[7])
+
+
+def test_score_all_refuses_a_single_coin_line_before_any_worker_starts() -> None:
+    prep = make_prep(120, 20, seed=17)
+    lines, controls = eight_items()
+    single = decl.C1mSingleCell("doi", 7, decl.LEVELS[0], "follow", 0)
+    for workers in (1, 2):
+        with pytest.raises(ValueError, match=r"lines\[2\].*C1mSingleCell.*single-coin"):
+            run_all(prep, [*lines[:2], single, *lines[2:]], controls, workers)
 
 
 def test_score_all_refuses_bad_worker_counts_and_the_single_coin_baseline() -> None:

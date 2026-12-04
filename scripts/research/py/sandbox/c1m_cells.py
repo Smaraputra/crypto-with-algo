@@ -15,6 +15,14 @@ calibration are later briefs. Where X1's logic sits in an underscore helper of `
 with a `# CHOICE:` and tied to the original by a test (`tests/test_sandbox_c1m_cells.py`).
 
 Segment totals are simple sums of daily simple returns on capital 1. Nothing is compounded.
+
+`CellResult.cell` is the carrier (a `book.Cell` of signal `placebo`, L = Lc), not the C1m line. The C1m identity of a
+line is `CellResult.cell_id` (`c1m_declaration.line_id`). An artifact writer must read the id, not `cell`: for `fdelta`
+and `bchg` the carrier's `L` is 2L.
+
+Memory: a run holds every matrix of `c1m_features.scores_from_daily` at its defaults, which is 9 signal names (the
+funding level `fund` included, which only the single-coin part reads) at 3 lookbacks, `N_MATRICES` = 27. Each worker
+holds all 27: 27 x 1,827 days x 300 coins x 8 bytes = 118,389,600 bytes for a panel of 1,827 days by 300 coins.
 """
 
 from __future__ import annotations
@@ -35,7 +43,7 @@ import pandas as pd
 from r4.stats import p_value
 from sandbox import EXPLORE_END_MS, book, x1_cells
 from sandbox import c1m_declaration as decl
-from sandbox.c1m_features import Scores, signal_matrix
+from sandbox.c1m_features import SIGNAL_NAMES, Scores, signal_matrix
 from sandbox.x1_cells import (
     MAX_WORKERS,
     STATUS_NO_FIGURE,
@@ -50,8 +58,9 @@ from sandbox.x1_cells import (
 # The seven controls of the book part, in the order of `c1m_declaration.control_ids()` (the single-coin baseline is the
 # eighth and belongs to the single-coin part).
 BOOK_CONTROL_IDS = tuple(i for i in decl.control_ids() if i != decl.SINGLE_BASELINE_ID)
-# The signals, lookbacks of the declaration: the number of (name, L) matrices a run holds.
-N_MATRICES = len(decl.BOOK_SIGNALS) * len(decl.BOOK_LOOKBACKS)
+# The number of (name, L) matrices a run holds and ships to every worker: `scores_from_daily` at its defaults builds
+# every signal name (`fund` included, 9 in all) at every lookback of the book and single-coin grids (1, 7 and 30).
+N_MATRICES = len(SIGNAL_NAMES) * len({*decl.BOOK_LOOKBACKS, *decl.SINGLE_LOOKBACKS})
 
 _EQW_PREFIX = "c1m-eqw-"
 _X1_EQW_FORM = "x1-ew-H{H}-U{U}"
@@ -117,15 +126,44 @@ def _rebuild_prepared(
     return C1mPrepared(base=base, scores=Scores(MappingProxyType(matrices), bound_days))
 
 
-def prepare_c1m(panel: book.Panel, funding: Mapping[str, pd.DataFrame], scores: Scores) -> C1mPrepared:
+def _check_same_panel(panel: book.Panel, scores_panel: book.Panel) -> None:
+    """Refuse a `scores_panel` whose symbols or days are not those of `panel`, naming the first difference."""
+    if panel.symbols != scores_panel.symbols:
+        if len(panel.symbols) != len(scores_panel.symbols):
+            detail = f"{len(scores_panel.symbols)} symbols against {len(panel.symbols)}"
+        else:
+            at = next(i for i, (a, b) in enumerate(zip(panel.symbols, scores_panel.symbols, strict=True)) if a != b)
+            detail = f"column {at} is {scores_panel.symbols[at]!r} against {panel.symbols[at]!r}"
+        raise ValueError(f"the scores were built on another panel: the symbols differ ({detail})")
+    if not np.array_equal(panel.days, scores_panel.days):
+        if len(panel.days) != len(scores_panel.days):
+            detail = f"{len(scores_panel.days)} days against {len(panel.days)}"
+        else:
+            at = int(np.flatnonzero(panel.days != scores_panel.days)[0])
+            detail = f"row {at} is {int(scores_panel.days[at])} against {int(panel.days[at])}"
+        raise ValueError(f"the scores were built on another panel: the days differ ({detail})")
+
+
+def prepare_c1m(
+    panel: book.Panel, funding: Mapping[str, pd.DataFrame], scores: Scores, *, scores_panel: book.Panel
+) -> C1mPrepared:
     """`C1mPrepared` from a panel, one funding frame (`time`, `rate`) per symbol and the C1m scores.
 
-    Refused with a ValueError: a panel whose last day is at or after 2025-01-01 (the sealed span is not read), a score
-    matrix whose shape is not the panel's or whose dtype is not float64, and X1 constants that differ from the
-    declaration's (`check_shared_constants`).
+    `scores_panel` is the panel the scores were built on (`DailyInputs.panel` of the `scores_from_daily` call). A
+    `Scores` holds only its matrices and the bound counts, neither days nor symbols, so the caller names the panel and
+    it is compared with `panel`.
+
+    Refused with a ValueError: a `scores_panel` whose symbols or days differ from the panel's (the message names the
+    difference), a panel whose last day is at or after 2025-01-01 (the sealed span is not read), a score matrix whose
+    shape is not the panel's or whose dtype is not float64, and X1 constants that differ from the declaration's
+    (`check_shared_constants`).
+
+    # CHOICE: the build brief asked for the comparison against "the panel `Scores` carries", but `Scores` carries no
+    # panel (`c1m_features.py` stays as it is). So the panel the scores were built on is a required keyword.
     """
     if int(panel.days[-1]) >= EXPLORE_END_MS:
         raise ValueError("the panel reaches 2025-01-01 or later: the sealed span is not read")
+    _check_same_panel(panel, scores_panel)
     check_shared_constants()
     shape = panel.open.shape
     for key, matrix in scores.matrices.items():
@@ -509,10 +547,17 @@ def score_all(
 
     One worker runs in this process. More workers run in a spawned pool that receives `prep` once, through the
     initializer (with an empty score cache in `base`), with the numeric libraries set to one thread, and reads no file.
-    Each result goes back to the position of its line, so no result depends on the number of workers.
+    Each result goes back to the position of its line, so no result depends on the number of workers. A line that is not
+    a `C1mCell` (a `C1mSingleCell`, say) is refused with a ValueError before any worker starts.
     """
     if isinstance(workers, bool) or not isinstance(workers, int) or not 1 <= workers <= MAX_WORKERS:
         raise ValueError(f"workers must be an integer from 1 to {MAX_WORKERS}")
+    for position, line in enumerate(lines):
+        if not isinstance(line, decl.C1mCell):
+            raise ValueError(
+                f"lines[{position}] is a {type(line).__name__}: C1mSingleCell and the single-coin part belong to "
+                "`c1m_single.py`, not to the book part"
+            )
     signs, blocks = x1_cells.sign_matrix(prep.base.panel.days, sign_seed, sign_draws)
     tasks = plan_tasks(lines, controls)
     total = len(lines) + len(controls)
