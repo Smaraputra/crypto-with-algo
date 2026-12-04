@@ -141,7 +141,7 @@ def test_states_equal_an_independent_loop_for_q_80_and_90(q: int, direction: str
     signal[300, 2] = 9.0  # the coin has no bar on this day: flat, whatever the signal says
     scores = scores_of({("doi", 1): signal})
 
-    got = single.single_states(scores, panel, cell("doi", 1, q, direction))
+    got = single.single_states(scores, panel, cell("doi", 1, q, direction), scores_panel=panel)
 
     assert got.dtype == np.int8
     assert got.shape == panel.open.shape
@@ -155,8 +155,8 @@ def test_states_equal_an_independent_loop_for_q_80_and_90(q: int, direction: str
 def test_fade_is_the_mirror_of_follow() -> None:
     panel = make_panel(480)
     scores = scores_of({("taker", 7): noise(panel, 12)})
-    follow = single.single_states(scores, panel, cell("taker", 7, 90, "follow"))
-    fade = single.single_states(scores, panel, cell("taker", 7, 90, "fade"))
+    follow = single.single_states(scores, panel, cell("taker", 7, 90, "follow"), scores_panel=panel)
+    fade = single.single_states(scores, panel, cell("taker", 7, 90, "fade"), scores_panel=panel)
     np.testing.assert_array_equal(fade, -follow)
     assert np.abs(follow).sum() > 0
 
@@ -198,7 +198,7 @@ def test_exactly_249_finite_values_give_no_band_and_250_give_one() -> None:
     scores = scores_of({("oipx", 1): signal})
 
     high, _ = single.percentile_bands(signal, 80)
-    states = single.single_states(scores, panel, cell("oipx", 1, 80, "follow"))
+    states = single.single_states(scores, panel, cell("oipx", 1, 80, "follow"), scores_panel=panel)
 
     assert np.isnan(high[300, 0]) and np.isfinite(high[300, 1])
     assert np.isnan(high[380, 2]) and np.isfinite(high[380, 3])
@@ -214,7 +214,7 @@ def test_both_bands_true_gives_flat(q: int) -> None:
     scores = scores_of({("lsrTop", 1): signal})
 
     high, low = single.percentile_bands(signal, q)
-    states = single.single_states(scores, panel, cell("lsrTop", 1, q, "follow"))
+    states = single.single_states(scores, panel, cell("lsrTop", 1, q, "follow"), scores_panel=panel)
 
     assert np.all(high[260:, 0] == 1.0) and np.all(low[260:, 0] == 1.0)
     assert not states[:, 0].any()
@@ -229,7 +229,7 @@ def test_a_missing_signal_and_a_missing_bar_are_flat_and_the_old_state_is_not_ca
     signal[350, 1] = np.nan  # a missing signal between two extreme days
     scores = scores_of({("fund", 1): signal})
 
-    states = single.single_states(scores, panel, cell("fund", 1, 80, "follow"))
+    states = single.single_states(scores, panel, cell("fund", 1, 80, "follow"), scores_panel=panel)
 
     assert list(states[349:352, 0]) == [1, 0, 1]  # no bar on day 350
     assert list(states[349:352, 1]) == [1, 0, 1]
@@ -238,9 +238,9 @@ def test_a_missing_signal_and_a_missing_bar_are_flat_and_the_old_state_is_not_ca
 def test_a_signal_of_the_wrong_shape_a_missing_signal_name_and_a_sealed_panel_are_refused() -> None:
     panel = make_panel(300)
     with pytest.raises(ValueError, match="shape"):
-        single.single_states(scores_of({("fund", 1): np.zeros((10, 10))}), panel, cell("fund", 1))
+        single.single_states(scores_of({("fund", 1): np.zeros((10, 10))}), panel, cell("fund", 1), scores_panel=panel)
     with pytest.raises(ValueError, match="was not computed"):
-        single.single_states(scores_of({("fund", 7): noise(panel, 1)}), panel, cell("fund", 1))
+        single.single_states(scores_of({("fund", 7): noise(panel, 1)}), panel, cell("fund", 1), scores_panel=panel)
     last_day_ms = EXPLORE_END_MS  # one day, the first of the sealed span
     sealed = book.Panel(
         days=np.array([last_day_ms - DAY_MS, last_day_ms], dtype=np.int64),
@@ -255,7 +255,9 @@ def test_a_signal_of_the_wrong_shape_a_missing_signal_name_and_a_sealed_panel_ar
     with pytest.raises(ValueError, match="sealed"):
         single.prepare_segment(sealed, {}, {"BTCUSDT": COST})
     with pytest.raises(ValueError, match="sealed"):
-        single.single_states(scores_of({("fund", 1): np.zeros((2, 1))}, 1), sealed, cell("fund", 1))
+        single.single_states(
+            scores_of({("fund", 1): np.zeros((2, 1))}, 1), sealed, cell("fund", 1), scores_panel=sealed
+        )
 
 
 def test_a_coin_with_fewer_than_two_bars_is_refused() -> None:
@@ -297,24 +299,30 @@ def hand_states() -> np.ndarray:
     return states
 
 
-def test_episodes_are_the_maximal_runs_and_the_last_day_leaves_a_run_open() -> None:
+def test_episodes_are_the_maximal_runs_and_the_exit_signal_is_the_first_day_out_of_the_run() -> None:
     rows = np.arange(10, dtype=np.int64)
+    # Runs on days 1-2 (long), 4-6 (short) and 8-9 (long, on at the panel's last day). The exit signal of the first
+    # is day 3 and of the second day 7: `endIdx` is the row of that day, so `rule_trades` leaves at the open after it.
     expected = pd.DataFrame(
         {
             "sign": np.array([1, -1, 1], dtype=np.int64),
             "knownIdx": np.array([1, 4, 8], dtype=np.int64),
-            "endIdx": np.array([2, 6, 9], dtype=np.int64),
+            "endIdx": np.array([3, 7, 9], dtype=np.int64),
             "complete": np.array([True, True, False]),
         }
     )
-    pd.testing.assert_frame_equal(single.episodes_from_states(np.array(HAND_STATES, dtype=np.int8), rows), expected)
-    # Adjacent runs of opposite signs are two episodes, and a flat panel has none.
-    adjacent = single.episodes_from_states(np.array([1, 1, -1, 0], dtype=np.int8), np.arange(4, dtype=np.int64))
+    got, skipped = single.episodes_from_states(np.array(HAND_STATES, dtype=np.int8), rows)
+    pd.testing.assert_frame_equal(got, expected)
+    assert skipped == 0
+    # Adjacent runs of opposite signs are two episodes: the other sign's first day is the first run's exit signal.
+    adjacent, _ = single.episodes_from_states(np.array([1, 1, -1, 0], dtype=np.int8), np.arange(4, dtype=np.int64))
     assert adjacent["sign"].tolist() == [1, -1]
-    assert adjacent["endIdx"].tolist() == [1, 2]
+    assert adjacent["knownIdx"].tolist() == [0, 2]
+    assert adjacent["endIdx"].tolist() == [2, 3]
     assert adjacent["complete"].tolist() == [True, True]
-    none = single.episodes_from_states(np.zeros(5, dtype=np.int8), np.arange(5, dtype=np.int64))
-    assert len(none) == 0 and none.dtypes.astype(str).to_dict() == {
+    none, skipped_none = single.episodes_from_states(np.zeros(5, dtype=np.int8), np.arange(5, dtype=np.int64))
+    assert len(none) == 0 and skipped_none == 0
+    assert none.dtypes.astype(str).to_dict() == {
         "sign": "int64",
         "knownIdx": "int64",
         "endIdx": "int64",
@@ -322,25 +330,73 @@ def test_episodes_are_the_maximal_runs_and_the_last_day_leaves_a_run_open() -> N
     }
 
 
+def test_a_run_to_the_panels_end_is_open_and_an_exit_signal_on_the_last_day_is_complete() -> None:
+    rows = np.arange(4, dtype=np.int64)
+    # A run that reaches the last day has not seen its exit signal: complete False, endIdx the row of its last day.
+    open_run, _ = single.episodes_from_states(np.array([0, 1, 1, 1], dtype=np.int8), rows)
+    assert open_run["knownIdx"].tolist() == [1] and open_run["endIdx"].tolist() == [3]
+    assert open_run["complete"].tolist() == [False]
+    # The exit signal is the last day: complete True, as M1 does for an episode closed on its last bar.
+    closed, _ = single.episodes_from_states(np.array([0, 1, 1, 0], dtype=np.int8), rows)
+    assert closed["knownIdx"].tolist() == [1] and closed["endIdx"].tolist() == [3]
+    assert closed["complete"].tolist() == [True]
+    # The fill of that exit is beyond the data: the trade is marked open at the last close, as for the open run.
+    segment = segment_of(make_panel(4, seed=22))
+    states = np.zeros((4, 10), dtype=np.int8)
+    states[1:3, 0] = 1
+    trades = single.line_from_states(segment, "end", states, 0).trades["ADAUSDT"]
+    assert trades["entryIdx"].tolist() == [2] and trades["exitIdx"].tolist() == [3]
+    assert trades["markedOpen"].tolist() == [True]
+    frame = segment.frames["ADAUSDT"]
+    assert trades["entryPrice"].tolist() == [frame["open"].iloc[2]]
+    assert trades["exitPrice"].tolist() == [frame["close"].iloc[3]]
+
+
 def test_a_day_with_no_bar_splits_a_run_and_the_rows_skip_it() -> None:
     row_of_day = np.array([0, 1, -1, 2, 3, 4], dtype=np.int64)  # the coin has no bar on day 2
-    episodes = single.episodes_from_states(np.array([1, 1, 1, 1, 1, 0], dtype=np.int8), row_of_day)
+    episodes, skipped = single.episodes_from_states(np.array([1, 1, 1, 1, 1, 0], dtype=np.int8), row_of_day)
+    assert skipped == 0
     assert episodes["knownIdx"].tolist() == [0, 2]
-    assert episodes["endIdx"].tolist() == [1, 3]
-    assert episodes["complete"].tolist() == [True, True]  # the run ends before the panel's last day
+    # The first run's exit signal day (day 2) has no bar: endIdx is the row of its last day (row 1), so the exit is
+    # row 2, the first bar that exists. The second run's exit signal is day 5, row 4.
+    assert episodes["endIdx"].tolist() == [1, 4]
+    assert episodes["complete"].tolist() == [True, True]
+
+
+def test_a_one_day_run_followed_by_a_day_with_no_bar_has_zero_exposure_and_is_not_a_trade() -> None:
+    row_of_day = np.array([0, 1, -1, 2, 3], dtype=np.int64)
+    # Day 1 alone is a run and day 2 has no bar: entered and left at the open of row 2 (day 3). Day 3 is a real run.
+    episodes, skipped = single.episodes_from_states(np.array([0, 1, 0, 1, 0], dtype=np.int8), row_of_day)
+    assert skipped == 1
+    assert episodes["knownIdx"].tolist() == [2] and episodes["endIdx"].tolist() == [3]
+    # The same through a line: no trade, no cost and the counter on the line.
+    segment = segment_of(make_panel(12, seed=62, missing=((5, 0),)))
+    states = np.zeros((12, 10), dtype=np.int8)
+    states[4, 0] = 1  # day 4 only, and day 5 has no bar
+    line = single.line_from_states(segment, "zero", states, 0)
+    assert line.zero_exposure == 1 and line.n_trades == 0 and len(line.trades_frame) == 0
+    assert line.cost == 0.0 and not line.series.cost.any()
+    # A one-day run followed by a day with a bar is one row of exposure, not zero: entry row 7, exit row 8.
+    states[4, 0] = 0
+    states[7, 0] = 1
+    kept = single.line_from_states(segment, "one", states, 0)
+    assert kept.zero_exposure == 0 and kept.trades["ADAUSDT"]["entryIdx"].tolist() == [7]
+    assert kept.trades["ADAUSDT"]["exitIdx"].tolist() == [8]
 
 
 def expected_hand_trades(delay: int, cost: float) -> pd.DataFrame:
     """The trades of the hand states written out by hand, rows in the coin's own bar rows (one row a day)."""
     day = lambda k: (synth.PANEL_START_DAY + k) * DAY_MS  # noqa: E731
     if delay == 0:
-        rows = [  # sign, known, end, entry, exit, exit price, marked
-            (1, 1, 2, 2, 3, HAND_OPEN[3], False),
-            (-1, 4, 6, 5, 7, HAND_OPEN[7], False),
+        # The exit signal of the long on days 1-2 is day 3 (state 0), so it leaves at the open of day 4. The short on
+        # days 4-6 has its exit signal on day 7, so it leaves at the open of day 8. The last long is on at the end.
+        rows = [  # sign, known, end (the exit signal row), entry, exit, exit price, marked
+            (1, 1, 3, 2, 4, HAND_OPEN[4], False),
+            (-1, 4, 7, 5, 8, HAND_OPEN[8], False),
             (1, 8, 9, 9, 9, HAND_CLOSE[9], True),
         ]
     else:
-        rows = [(1, 1, 2, 3, 4, HAND_OPEN[4], False), (-1, 4, 6, 6, 8, HAND_OPEN[8], False)]
+        rows = [(1, 1, 3, 3, 5, HAND_OPEN[5], False), (-1, 4, 7, 6, 9, HAND_OPEN[9], False)]
     frame = pd.DataFrame(
         {
             "sign": np.array([r[0] for r in rows], dtype=np.int64),
@@ -372,7 +428,7 @@ def test_the_trades_of_the_hand_states_are_the_expected_ones_by_hand(delay: int)
         {
             "sign": np.array([1, -1, 1], dtype=np.int64),
             "knownIdx": np.array([1, 4, 8], dtype=np.int64),
-            "endIdx": np.array([2, 6, 9], dtype=np.int64),
+            "endIdx": np.array([3, 7, 9], dtype=np.int64),
             "complete": np.array([True, True, False]),
         }
     )
@@ -393,11 +449,14 @@ def hand_series(delay: int) -> np.ndarray:
     """The expected day series of the hand states without funding, written out by hand: 1/10 of coin 0's net."""
     simple = [HAND_OPEN[k + 1] / HAND_OPEN[k] - 1.0 for k in range(9)] + [HAND_CLOSE[9] / HAND_OPEN[9] - 1.0]
     if delay == 0:
-        position = [0, 0, 1, 0, 0, -1, -1, 0, 0, 1]
-        cost = [0.0, 0.0, COST, COST, 0.0, COST, 0.0, COST, 0.0, 2.0 * COST]
+        # long held rows 2-3 (fills at the opens of rows 2 and 4), short rows 5-7 (fills at rows 5 and 8), a long held
+        # at the last row and marked open there (entry and exit cost on row 9)
+        position = [0, 0, 1, 1, 0, -1, -1, -1, 0, 1]
+        cost = [0.0, 0.0, COST, 0.0, COST, COST, 0.0, 0.0, COST, 2.0 * COST]
     else:
-        position = [0, 0, 0, 1, 0, 0, -1, -1, 0, 0]
-        cost = [0.0, 0.0, 0.0, COST, COST, 0.0, COST, 0.0, COST, 0.0]
+        # long held rows 3-4 (fills at rows 3 and 5), short rows 6-8 (fills at rows 6 and 9)
+        position = [0, 0, 0, 1, 1, 0, -1, -1, -1, 0]
+        cost = [0.0, 0.0, 0.0, COST, 0.0, COST, COST, 0.0, 0.0, COST]
     return np.array([(p * s - c) / 10.0 for p, s, c in zip(position, simple, cost, strict=True)])
 
 
@@ -421,13 +480,15 @@ def test_one_coin_long_nine_flat_the_day_sums_are_a_tenth_of_that_coins_net(dela
 def test_funding_is_charged_by_the_settlements_utc_day_and_an_uncovered_trade_still_pays() -> None:
     panel = hand_panel()
     funding = funding_frames(panel, rate=1e-4)
-    # The trades of delay 0: long days 2 to 3, short days 5 to 7 and a long marked open at the last close.
+    # The trades of delay 0: long from the open of day 2 to the open of day 4, short from day 5 to day 8 and a long
+    # entered at the open of day 9 and marked open at the last close.
     line = single.line_from_states(segment_of(panel, funding), "hand", hand_states(), 0)
     day = lambda k: (synth.PANEL_START_DAY + k) * DAY_MS  # noqa: E731
 
-    # Settlements in (entry, exit]: 08:00 and 16:00 of day 2 and 00:00 of day 3 for the first trade, and so on.
+    # Settlements in (entry, exit]: the first trade takes 08:00 and 16:00 of day 2, the three of day 3 and 00:00 of
+    # day 4 (6 in all), the second 2 + 3 + 3 + 1 (9) and the last the 08:00 and 16:00 of day 9 (the file ends there).
     expected = np.zeros(10)
-    for k, sign, count in ((2, 1, 2), (3, 1, 1), (5, -1, 2), (6, -1, 3), (7, -1, 1), (9, 1, 2)):
+    for k, sign, count in ((2, 1, 2), (3, 1, 3), (4, 1, 1), (5, -1, 2), (6, -1, 3), (7, -1, 3), (8, -1, 1), (9, 1, 2)):
         expected[k] += sign * count * 1e-4
     assert line.series.days.tolist() == [day(k) for k in range(10)]
     np.testing.assert_allclose(line.series.funding, expected / 10.0, rtol=0, atol=1e-18)
@@ -435,10 +496,10 @@ def test_funding_is_charged_by_the_settlements_utc_day_and_an_uncovered_trade_st
     np.testing.assert_allclose(line.series.net_ex_funding, hand_series(0), rtol=0, atol=1e-15)
     settled = line.settled["ADAUSDT"]
     assert settled["covered"].tolist() == [True, True, False]  # the last trade ends a day past the last settlement
-    assert settled["fundingPaid"].iloc[:2].tolist() == pytest.approx([3e-4, -6e-4])
+    assert settled["fundingPaid"].iloc[:2].tolist() == pytest.approx([6e-4, -9e-4])
     assert np.isnan(settled["fundingPaid"].iloc[2])
     assert line.covered == 2 and line.uncovered == 1
-    assert line.funding_paid_per_trade == pytest.approx(-1.5e-4)
+    assert line.funding_paid_per_trade == pytest.approx(-1.5e-4)  # (6e-4 - 9e-4) / 2
     assert line.funding == pytest.approx(float(expected.sum() / 10.0))
 
 
@@ -452,7 +513,7 @@ def random_line(
     funding = funding_frames(panel) if with_funding else {}
     segment = segment_of(panel, funding)
     scores = scores_of({("doi", 1): noise(panel, seed + 1, 0.02)})
-    return segment, single.real_line(segment, scores, cell("doi", 1, 80, "follow"))
+    return segment, single.real_line(segment, scores, cell("doi", 1, 80, "follow"), scores_panel=panel)
 
 
 def pa_table(frame: pd.DataFrame, schema: pa.Schema) -> pa.Table:
@@ -595,7 +656,7 @@ def test_the_draws_are_the_surrogates_of_m1_for_the_same_stream(null: str, draw:
         ]
     )["net"]
     assert mine != real  # the surrogate is not the real series
-    # and a shuffle with a gap is shorter than the real series for some draw, a sign draw never is
+    # a sign draw keeps every coin's length (the shorter shuffle with a gap is asserted in another test)
     if null == single.SIGN_NULL_NAME:
         assert all(len(surrogate[s]) == len(segment.frames[s]) for s in surrogate)
 
@@ -617,9 +678,9 @@ def market_for_calls(seed: int = 51) -> tuple[single.Segment, Scores]:
 def test_the_result_of_a_cell_does_not_depend_on_the_other_cells_of_the_call_or_their_order() -> None:
     segment, scores = market_for_calls()
     cells = three_cells()
-    together = single.score_single_cells(segment, scores, cells, draws=FEW)
-    reverse = single.score_single_cells(segment, scores, cells[::-1], draws=FEW)[::-1]
-    alone = [single.score_single_cells(segment, scores, [c], draws=FEW)[0] for c in cells]
+    together = single.score_single_cells(segment, scores, cells, scores_panel=segment.panel, draws=FEW)
+    reverse = single.score_single_cells(segment, scores, cells[::-1], scores_panel=segment.panel, draws=FEW)[::-1]
+    alone = [single.score_single_cells(segment, scores, [c], scores_panel=segment.panel, draws=FEW)[0] for c in cells]
 
     for a, b, c in zip(together, reverse, alone, strict=True):
         for other in (b, c):
@@ -635,16 +696,19 @@ def test_the_result_of_a_cell_does_not_depend_on_the_other_cells_of_the_call_or_
 
 def test_p_is_the_p_value_of_the_observed_figure_and_the_draws() -> None:
     segment, scores = market_for_calls(52)
-    results = single.score_single_cells(segment, scores, three_cells(), draws=FEW)
+    results = single.score_single_cells(segment, scores, three_cells(), scores_panel=segment.panel, draws=FEW)
     for r in results:
         assert len(r.null_draws) == FEW and len(r.sign_draws) == FEW
-        assert r.p == p_value(r.observed, r.null_draws)
-        assert r.p_sign == p_value(r.observed, r.sign_draws)
+        # The p of r4.stats.p_value counted by hand: (1 + the draws at or above the observed figure) / (1 + draws).
+        for p, draws in ((r.p, r.null_draws), (r.p_sign, r.sign_draws)):
+            at_or_above = sum(1 for d in draws.tolist() if d >= r.observed)
+            assert p == (1 + at_or_above) / (1 + FEW)
+        assert r.p == p_value(r.observed, r.null_draws) and r.p_sign == p_value(r.observed, r.sign_draws)
         assert 1.0 / (FEW + 1) <= r.p <= 1.0
     # the draws are shared: two cells that hold the same positions (a cell and its delay arm differ, a cell and a
     # copy with another direction mirror) read the same bars, so the draws of different cells differ only through
     # their positions
-    again = single.score_single_cells(segment, scores, three_cells(), draws=FEW)
+    again = single.score_single_cells(segment, scores, three_cells(), scores_panel=segment.panel, draws=FEW)
     for a, b in zip(results, again, strict=True):
         np.testing.assert_array_equal(a.null_draws, b.null_draws)
         assert a.p == b.p
@@ -652,7 +716,7 @@ def test_p_is_the_p_value_of_the_observed_figure_and_the_draws() -> None:
 
 def test_observed_is_the_mean_net_log_return_per_bar_of_m1s_pooled_figure() -> None:
     segment, scores = market_for_calls(53)
-    for r in single.score_single_cells(segment, scores, three_cells(), draws=2):
+    for r in single.score_single_cells(segment, scores, three_cells(), scores_panel=segment.panel, draws=2):
         returns = [bar_returns(r.line.trades[s], segment.frames[s], segment.costs[s]) for s in segment.symbols]
         assert r.observed == pytest.approx(pooled_per_bar(returns)["net"], rel=1e-12, abs=1e-18)
         assert r.line.n_trades > 0
@@ -695,7 +759,7 @@ def test_the_figure_of_a_draw_keeps_the_real_positions_on_the_surrogate_bars_by_
     )
     segment = segment_of(panel, funding_frames(panel))
     scores = scores_of({("doi", 1): noise(panel, 55, 0.02)})
-    line = single.real_line(segment, scores, cell("doi", 1, 80, "follow"))
+    line = single.real_line(segment, scores, cell("doi", 1, 80, "follow"), scores_panel=panel)
     book_ = single.position_book([line])
     shorter = False
     for null in single.NULLS:
@@ -716,7 +780,10 @@ def test_the_states_do_not_depend_on_the_order_of_price_returns_the_positions_ar
     segment, scores = market_for_calls(56)
     cells = three_cells()
     real_positions = {
-        decl.line_id(c): {s: v.copy() for s, v in single.real_line(segment, scores, c).positions.items()} for c in cells
+        decl.line_id(c): {
+            s: v.copy() for s, v in single.real_line(segment, scores, c, scores_panel=segment.panel).positions.items()
+        }
+        for c in cells
     }
     calls = {"states": 0}
     for name in ("single_states", "states_from_bands", "percentile_bands", "episodes_from_states"):
@@ -736,7 +803,7 @@ def test_the_states_do_not_depend_on_the_order_of_price_returns_the_positions_ar
         return single.figures_on_bars(positions, bars)
 
     calls["states"] = 0
-    single.score_single_cells(segment, scores, cells, draws=FEW, draw_fn=spy)
+    single.score_single_cells(segment, scores, cells, scores_panel=segment.panel, draws=FEW, draw_fn=spy)
     after_real = seen[0][1]
 
     assert len(seen) == 1 + 2 * FEW  # the real bars, then FEW draws of each null
@@ -756,7 +823,7 @@ def test_a_cell_with_no_trade_has_figure_zero_and_p_one_as_in_m1() -> None:
     panel = make_panel(450, seed=57)
     segment = segment_of(panel, funding_frames(panel))
     scores = scores_of({("fund", 1): np.full(panel.open.shape, np.nan)})
-    (result,) = single.score_single_cells(segment, scores, [cell("fund", 1)], draws=FEW)
+    (result,) = single.score_single_cells(segment, scores, [cell("fund", 1)], scores_panel=segment.panel, draws=FEW)
     line = result.line
 
     assert line.n_trades == 0 and line.open_at_end == 0
@@ -775,7 +842,7 @@ def test_a_cell_with_no_trade_has_figure_zero_and_p_one_as_in_m1() -> None:
 def test_unknown_funding_leaves_trades_uncovered_and_charges_nothing() -> None:
     segment, scores = market_for_calls(58)
     bare = single.prepare_segment(segment.panel, {}, segment.costs)
-    line = single.real_line(bare, scores, cell("doi", 1))
+    line = single.real_line(bare, scores, cell("doi", 1), scores_panel=bare.panel)
     assert line.n_trades > 10
     assert line.covered == 0 and line.uncovered == line.n_trades
     assert line.funding == 0.0 and line.funding_paid_per_trade is None
@@ -787,7 +854,9 @@ def test_unknown_funding_leaves_trades_uncovered_and_charges_nothing() -> None:
 
 def test_the_delay_arm_fills_one_bar_later_on_the_same_bars() -> None:
     segment, scores = market_for_calls(59)
-    now, later = (single.real_line(segment, scores, cell("doi", 1, 80, "follow", d)) for d in (0, 1))
+    now, later = (
+        single.real_line(segment, scores, cell("doi", 1, 80, "follow", d), scores_panel=segment.panel) for d in (0, 1)
+    )
     assert now.n_trades > 10
     for symbol in SYMBOLS:
         a, b = now.trades[symbol], later.trades[symbol]
@@ -835,11 +904,134 @@ def test_a_missing_day_splits_a_run_into_two_trades_on_the_coins_own_rows() -> N
     line = single.line_from_states(segment, "gap", states, 0)
     trades = line.trades["ADAUSDT"]
     # The coin's rows skip day 5: days 3, 4 are rows 3, 4 and days 6, 7, 8 are rows 5, 6, 7.
+    # The first run (days 3, 4) has its exit signal on day 5, which has no bar: endIdx is the row of its last day (4),
+    # so it leaves at row 5, the first bar that exists. The second run (days 6, 7, 8 = rows 5, 6, 7) has its exit signal
+    # on day 9 (row 8) and leaves at row 9.
     assert trades["signalIdx"].tolist() == [3, 5]
-    assert trades["exitSignalIdx"].tolist() == [4, 7]
+    assert trades["exitSignalIdx"].tolist() == [4, 8]
     assert trades["entryIdx"].tolist() == [4, 6]
-    assert trades["exitIdx"].tolist() == [5, 8]
+    assert trades["exitIdx"].tolist() == [5, 9]
+    assert not trades["markedOpen"].any()
     assert len(segment.frames["ADAUSDT"]) == 11
+
+
+def test_a_funding_frame_with_a_row_in_the_sealed_span_is_refused() -> None:
+    panel = make_panel(30, seed=64)
+    last_allowed = pd.DataFrame(
+        {"time": [EXPLORE_END_MS - 8 * HOUR_MS, EXPLORE_END_MS - 1], "rate": [1e-4, 1e-4], "intervalHours": [8.0, 8.0]}
+    )
+    segment = single.prepare_segment(panel, {"BTCUSDT": last_allowed}, costs_of(panel))
+    assert len(segment.funding["BTCUSDT"]) == 2
+    at_the_end = pd.DataFrame(
+        {"time": [EXPLORE_END_MS - 8 * HOUR_MS, EXPLORE_END_MS], "rate": [1e-4, 1e-4], "intervalHours": [8.0, 8.0]}
+    )
+    with pytest.raises(ValueError, match="sealed span"):
+        single.prepare_segment(panel, {"BTCUSDT": at_the_end}, costs_of(panel))
+    later = at_the_end.assign(time=[EXPLORE_END_MS + DAY_MS, EXPLORE_END_MS + 2 * DAY_MS])
+    with pytest.raises(ValueError, match="BTCUSDT"):
+        single.prepare_segment(panel, {"ETHUSDT": last_allowed, "BTCUSDT": later}, costs_of(panel))
+    # an unknown (None) funding frame is still allowed
+    assert single.prepare_segment(panel, {"BTCUSDT": None}, costs_of(panel)).funding["BTCUSDT"] is None
+
+
+def with_panel(panel: book.Panel, **changes: Any) -> book.Panel:
+    fields = {name: getattr(panel, name) for name in ("days", "symbols", "open", "high", "low", "close", "volume")}
+    fields["quote_volume"] = panel.quote_volume
+    fields.update(changes)
+    return book.Panel(**fields)
+
+
+def test_the_scores_must_belong_to_the_panel_in_every_entry_point() -> None:
+    panel = make_panel(400, seed=65)
+    signal = noise(panel, 66)
+    scores = scores_of({("doi", 1): signal})
+    segment = segment_of(panel)
+    c = cell("doi", 1)
+
+    # The same panel (also an equal copy) passes everywhere.
+    single.single_states(scores, panel, c, scores_panel=panel)
+    single.real_line(segment, scores, c, scores_panel=with_panel(panel))
+    single.score_single_cells(segment, scores, [c], scores_panel=panel, draws=2)
+
+    shifted = with_panel(panel, days=panel.days + DAY_MS)
+    renamed = with_panel(panel, symbols=(*panel.symbols[:-1], "ZZZUSDT"))
+    fewer = book.Panel(
+        days=panel.days,
+        symbols=panel.symbols[:9],
+        open=panel.open[:, :9].copy(),
+        high=panel.high[:, :9].copy(),
+        low=panel.low[:, :9].copy(),
+        close=panel.close[:, :9].copy(),
+        volume=panel.volume[:, :9].copy(),
+        quote_volume=panel.quote_volume[:, :9].copy(),
+    )
+    shorter = make_panel(399, seed=65)
+    cases = [(shifted, "days differ.*row 0 is"), (renamed, "symbols differ.*column 9 is 'ZZZUSDT'")]
+    cases += [(fewer, "9 symbols against 10"), (shorter, "399 days against 400")]
+    for other, message in cases:
+        with pytest.raises(ValueError, match=message):
+            single.single_states(scores, panel, c, scores_panel=other)
+        with pytest.raises(ValueError, match=message):
+            single.real_line(segment, scores, c, scores_panel=other)
+        with pytest.raises(ValueError, match=message):
+            single.score_single_cells(segment, scores, [c], scores_panel=other, draws=2)
+    # a score matrix built on another start day with the same shape is exactly what the shape check alone let through
+    one_day_later = with_panel(panel, days=panel.days + DAY_MS)
+    with pytest.raises(ValueError, match="another panel"):
+        single.single_states(scores, one_day_later, c, scores_panel=panel)
+
+
+def test_causality_regression_a_signal_of_the_days_own_return_earns_nothing_at_delay_0() -> None:
+    """On iid returns with open(t + 1) = close(t) and no cost, a signal that is the day's OWN log return is known only
+    at the end of the day, so a rule that trades it from the next open cannot earn. The old exit timing (leaving at the
+    open of the day after the LAST day in state) held a position over day d only when the state of day d was still on,
+    which uses the return of day d itself: it earned about 28 bps a bar on such data."""
+    n_days, n_coins = 1500, 10
+    rng = np.random.default_rng(20261204)
+    log_ret = rng.standard_normal((n_days, n_coins)) * 0.02
+    close = 100.0 * np.exp(np.cumsum(log_ret, axis=0))
+    opens = np.vstack([np.full((1, n_coins), 100.0), close[:-1]])  # open(t + 1) = close(t)
+    volume = np.ones((n_days, n_coins))
+    panel = book.Panel(
+        days=(synth.PANEL_START_DAY + np.arange(n_days, dtype=np.int64)) * book.DAY_MS,
+        symbols=SYMBOLS,
+        open=opens,
+        high=np.maximum(opens, close) * 1.001,
+        low=np.minimum(opens, close) * 0.999,
+        close=close,
+        volume=volume,
+        quote_volume=volume * close,
+    )
+    scores = scores_of({("oipx", 1): np.log(close / opens)})  # the day's own return, known at the end of day t
+    segment = single.prepare_segment(panel, {}, {symbol: 0.0 for symbol in SYMBOLS})
+    c = cell("oipx", 1, 80, "follow", 0)
+    states = single.single_states(scores, panel, c, scores_panel=panel)
+    line = single.real_line(segment, scores, c, scores_panel=panel)
+
+    # The return of each row from its open to the next open (the last row from its open to its close).
+    r = np.vstack([np.log(opens[1:] / opens[:-1]), np.log(close[-1:] / opens[-1:])])
+    held = np.column_stack([line.positions[s] for s in SYMBOLS])
+
+    def mean_and_se(position: np.ndarray) -> tuple[float, float]:
+        x = position * r
+        return float(x.mean()), float(x.std(ddof=1) / math.sqrt(x.size))
+
+    figure = single.figures_on_bars(single.position_book([line]), segment.frames)[0]
+    mean, se = mean_and_se(held)
+    assert figure == pytest.approx(mean, rel=1e-9, abs=1e-15)
+    assert np.abs(held).sum() > 2000  # the rule trades, the test is not on an empty book
+    assert line.n_trades > 500
+    assert abs(figure) < 3.0 * se  # no edge: the delay-0 figure is within 3 standard errors of zero
+    # The position over day d is the state of day d - 1, a function of data up to the open of day d.
+    np.testing.assert_array_equal(held[1:-1], states[:-2].astype(np.float64))
+
+    # The old timing, built by hand: held over day d only when the state of day d is still the run's sign.
+    old = np.zeros_like(held)
+    old[1:] = np.where(states[:-1] == states[1:], states[:-1], 0)
+    old_mean, old_se = mean_and_se(old)
+    assert old_mean > 10.0 * old_se  # the regression bites: the look-ahead timing is far from zero on the same data
+    assert old_mean > 0.001
+    assert old_mean > 10.0 * abs(figure)
 
 
 def test_a_state_matrix_of_the_wrong_shape_a_repeated_cell_and_bad_draws_are_refused() -> None:
@@ -847,12 +1039,14 @@ def test_a_state_matrix_of_the_wrong_shape_a_repeated_cell_and_bad_draws_are_ref
     with pytest.raises(ValueError, match="panel's shape"):
         single.line_from_states(segment, "x", np.zeros((3, 3), dtype=np.int8), 0)
     with pytest.raises(ValueError, match="twice"):
-        single.score_single_cells(segment, scores, [cell("doi", 1), cell("doi", 1)], draws=2)
+        single.score_single_cells(
+            segment, scores, [cell("doi", 1), cell("doi", 1)], scores_panel=segment.panel, draws=2
+        )
     for bad in (0, -1, True, 2.0):
         with pytest.raises(ValueError, match="draws"):
-            single.score_single_cells(segment, scores, [cell("doi", 1)], draws=bad)  # type: ignore[arg-type]
+            single.score_single_cells(segment, scores, [cell("doi", 1)], scores_panel=segment.panel, draws=bad)  # type: ignore[arg-type]
     with pytest.raises(ValueError, match="cells"):
-        single.score_single_cells(segment, scores, [], draws=2)
+        single.score_single_cells(segment, scores, [], scores_panel=segment.panel, draws=2)
 
 
 def test_a_cost_is_taken_from_m1s_form_when_none_is_given() -> None:

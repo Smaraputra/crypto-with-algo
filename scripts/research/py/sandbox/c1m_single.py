@@ -10,14 +10,23 @@ columns and dtypes of M1's `daily.parquet` and `trades.parquet` and the scan's M
 
 Panel days and bar rows. A coin's bars are the rows of the panel on which the coin has a bar (`book.has_bar`), in day
 order. A day with no bar is flat whatever the signal says, so a run of one sign never spans one. `rule_trades` works on
-rows: a trade is entered at the open of the row after the first day of its run and left at the open of the row after the
-last, so on a coin with a missing day the fill is the next bar that exists, as M1 fills on its own rows. The held
-position of a bar is the position from its open to the next row's open.
+rows: the state of day d is known at the open of day d + 1, so a trade is entered at the open of the row after the first
+day of its run and left at the open of the row after the EXIT SIGNAL, the first day that is not in the run's sign (M1
+clarification 12 and M1's episodes: the exit signal is the first bar out of the state). On a coin with a missing day the
+fill is the next bar that exists, as M1 fills on its own rows. The held position of a bar is the position from its open
+to the next row's open, so the position held over day d depends on the states of days before d only.
 
 The nulls keep every position that the real inputs gave, each on its real bar, and change only the bars' returns
 (`surrogates.joint_surrogates` and `joint_sign_surrogates`, M1's seeds). The states are computed once, from the real
 signal, and never from a surrogate bar. The module reads no file, no pull and no network, and prints nothing. The study
 module, the writers of the two parquet files, the scan builder and the calibration are later briefs.
+
+The single-coin series has no start day (M1's rule, forced by `scan._check_daily`, which needs every bar day of the
+rebuilt coin): for the five metrics signals about half of the days are zero before the first state. The nulls are
+unaffected (the real figure and the draws share the zeros), and items 2 and 4 of the scan read a diluted series, which
+is conservative. The scan's builder of these lines must load the bars with the panel's missing-bar rule (a bar with zero
+volume and open = high = low = close is a missing day, `book.panel_from_frames`), because `entryIdx` and `exitIdx` of
+`trades.parquet` are rows of the coin's present days.
 
 Segment totals are simple sums of daily simple returns of the rule's series (the sum over the coins of 1 / N times the
 coin's net simple return that day, N the number of coins of the panel, a coin with no position or no bar contributing
@@ -127,6 +136,34 @@ def _check_panel(panel: book.Panel, shape_of: np.ndarray | None = None) -> None:
         raise ValueError(f"the signal must have the panel's shape {panel.open.shape}, got {shape_of.shape}")
 
 
+def _check_scores_panel(panel: book.Panel, scores_panel: book.Panel) -> None:
+    """Refuse a `scores_panel` whose symbols, days or shape differ from the panel's, naming the first difference.
+
+    `Scores` carries no panel, so the caller names the panel the scores were built on (`DailyInputs.panel` of the
+    `scores_from_daily` call) and it must be the panel of the call.
+    """
+    if not isinstance(scores_panel, book.Panel):
+        raise ValueError("scores_panel must be a book.Panel")
+    if panel.symbols != scores_panel.symbols:
+        if len(panel.symbols) != len(scores_panel.symbols):
+            detail = f"{len(scores_panel.symbols)} symbols against {len(panel.symbols)}"
+        else:
+            at = next(i for i, (a, b) in enumerate(zip(panel.symbols, scores_panel.symbols, strict=True)) if a != b)
+            detail = f"column {at} is {scores_panel.symbols[at]!r} against {panel.symbols[at]!r}"
+        raise ValueError(f"the scores were built on another panel: the symbols differ ({detail})")
+    if not np.array_equal(panel.days, scores_panel.days):
+        if len(panel.days) != len(scores_panel.days):
+            detail = f"{len(scores_panel.days)} days against {len(panel.days)}"
+        else:
+            at = int(np.flatnonzero(panel.days != scores_panel.days)[0])
+            detail = f"row {at} is {int(scores_panel.days[at])} against {int(panel.days[at])}"
+        raise ValueError(f"the scores were built on another panel: the days differ ({detail})")
+    if scores_panel.open.shape != panel.open.shape:
+        raise ValueError(
+            f"the scores were built on another panel: the shape is {scores_panel.open.shape} against {panel.open.shape}"
+        )
+
+
 def prepare_segment(
     panel: book.Panel,
     funding: Mapping[str, pd.DataFrame | None],
@@ -138,9 +175,14 @@ def prepare_segment(
     symbol with no entry or a None entry has unknown funding: its trades are not covered. `costs` defaults to M1's
     cost of each symbol (`costs.cost_per_side` with no rank, so a symbol outside the table of `r4/costs.py` is
     refused). A ValueError is raised for a panel whose last day is at or after 2025-01-01 (the sealed span is not
-    read), for a coin with fewer than two bars and for a bar with a price that is not finite and above zero.
+    read), for a funding frame holding a row dated at or after `EXPLORE_END_MS` (a settlement of the sealed span would
+    be charged to a trade marked open at the last close), for a coin with fewer than two bars and for a bar with a price
+    that is not finite and above zero.
     """
     _check_panel(panel)
+    for symbol, frame in funding.items():
+        if frame is not None and "time" in frame.columns and len(frame) and int(frame["time"].max()) >= EXPLORE_END_MS:
+            raise ValueError(f"{symbol}: the funding frame holds a row dated at or after 2025-01-01 (the sealed span)")
     frames: dict[str, pd.DataFrame] = {}
     rows: dict[str, np.ndarray] = {}
     for j, symbol in enumerate(panel.symbols):
@@ -242,12 +284,16 @@ def states_from_bands(
     return states if direction == "follow" else (-states).astype(np.int8)
 
 
-def single_states(scores: Scores, panel: book.Panel, cell: decl.C1mSingleCell) -> np.ndarray:
+def single_states(
+    scores: Scores, panel: book.Panel, cell: decl.C1mSingleCell, *, scores_panel: book.Panel
+) -> np.ndarray:
     """The int8 states (days x coins of the panel, +1, -1 or 0) of one single-coin cell, from the real signal only.
 
     The coin's signal series is `c1m_features.signal_matrix(scores, cell.signal, cell.L)`. The delay does not change a
-    state.
+    state. `scores_panel` is the panel the scores were built on and must have the symbols, days and shape of `panel`
+    (a ValueError names the first difference).
     """
+    _check_scores_panel(panel, scores_panel)
     signal = signal_matrix(scores, cell.signal, cell.L)
     _check_panel(panel, signal)
     high, low = percentile_bands(signal, cell.q)
@@ -257,14 +303,30 @@ def single_states(scores: Scores, panel: book.Panel, cell: decl.C1mSingleCell) -
 # 3. Episodes, trades and the series of one line
 
 
-def episodes_from_states(states: np.ndarray, row_of_day: np.ndarray) -> pd.DataFrame:
-    """The episodes frame `measures.rule_trades` needs from one coin's states over the panel's days.
+def episodes_from_states(states: np.ndarray, row_of_day: np.ndarray) -> tuple[pd.DataFrame, int]:
+    """The episodes frame `measures.rule_trades` needs from one coin's states over the panel's days, and a count.
 
     An episode is a maximal run of one sign over consecutive days. `row_of_day` maps each panel day to the coin's bar
     row, -1 where it has no bar, and a day with no bar is flat, so a run never spans one. `knownIdx` is the row of the
-    run's first day and `endIdx` the row of its last, so the trade is entered at the open of the row after the first
-    and left at the open of the row after the last (M1 clarification 12). A run that is still on at the panel's last
-    day has `complete` False and is marked open at the end by `rule_trades`.
+    run's first day (the state of a day is known at the open of the next, so the trade is entered at the open of the
+    row after it). The EXIT SIGNAL is the first day after the run, the first day that is not in the run's sign (a flat
+    day, a day of the other sign or a day with no bar), and `rule_trades` leaves at the open of the row after `endIdx`:
+    - the day after the run has a bar: `endIdx` is its row, so the exit is the open of the day after the exit signal
+      day (M1 clarification 12, as `episodes._d2_core` and `measures.baseline_episodes`), `complete` True;
+    - the day after the run has no bar: `endIdx` is the row of the run's last day, so the exit is the next bar that
+      exists, the first existing open at or after the open of the day after the exit signal day, `complete` True;
+    - the run reaches the panel's last day: the exit signal is not seen, `complete` False (`endIdx` is the last day's
+      row) and `rule_trades` marks the trade open at the last close;
+    - the exit signal day is the panel's last day: `complete` True, as M1 does for an episode that ends on the last bar,
+      and `rule_trades` marks the trade open at the last close because the fill would be beyond the data.
+
+    # CHOICE: when the day after the run has no bar, the exit is the next bar that exists (`endIdx` is the row of the
+    # run's last day), the first existing open at or after the open of the day after the exit signal day.
+    # CHOICE: an exit signal on the panel's last day is `complete` True (M1's `_d2_core` appends a closed episode when
+    # the exit is first seen on the last bar), and `rule_trades` marks the trade open at the last close.
+    # CHOICE: a complete run whose entry row and exit row coincide (a one-day run followed by a day with no bar: entered
+    # and left at the same open) has zero exposure and is not an episode, so it pays no cost. The second value returned
+    # is the number of such runs.
     """
     s = np.asarray(states, dtype=np.int64).copy()
     rows = np.asarray(row_of_day, dtype=np.int64)
@@ -275,14 +337,23 @@ def episodes_from_states(states: np.ndarray, row_of_day: np.ndarray) -> pd.DataF
     after = np.concatenate((s[1:], [0]))
     starts = np.flatnonzero((s != 0) & (before != s))
     ends = np.flatnonzero((s != 0) & (after != s))
-    return pd.DataFrame(
+    at_end = ends == len(s) - 1
+    exit_day = np.minimum(ends + 1, len(s) - 1)
+    exit_has_bar = ~at_end & (rows[exit_day] >= 0)
+    end_row = np.where(exit_has_bar, rows[exit_day], rows[ends]).astype(np.int64)
+    known_row = rows[starts].astype(np.int64)
+    complete = ~at_end
+    zero_exposure = complete & (end_row == known_row)
+    keep = ~zero_exposure
+    frame = pd.DataFrame(
         {
-            "sign": s[starts].astype(np.int64),
-            "knownIdx": rows[starts].astype(np.int64),
-            "endIdx": rows[ends].astype(np.int64),
-            "complete": ends != len(s) - 1,
+            "sign": s[starts][keep].astype(np.int64),
+            "knownIdx": known_row[keep],
+            "endIdx": end_row[keep],
+            "complete": complete[keep],
         }
     )
+    return frame, int(zero_exposure.sum())
 
 
 def _holding(n: int, trades: pd.DataFrame) -> np.ndarray:
@@ -450,6 +521,7 @@ class SingleLine:
     symbol order. The figures are over the whole segment: `gross`, `cost`, `funding`, `net` and `net_ex_funding` are the
     sums of `series`, `funding_paid_per_trade` is the mean `fundingPaid` of the covered trades and
     `mean_net_per_trade` the mean of gross less two costs over all trades (None where there is no trade).
+    `zero_exposure` counts the runs that were not made trades because the entry and the exit fall on the same open.
     """
 
     line_id: str
@@ -465,6 +537,7 @@ class SingleLine:
     trades_frame: pd.DataFrame
     n_trades: int
     open_at_end: int
+    zero_exposure: int
     covered: int
     uncovered: int
     uncovered_at_change: int
@@ -508,11 +581,12 @@ def line_from_states(
     """
     if not isinstance(states, np.ndarray) or states.shape != segment.panel.open.shape:
         raise ValueError(f"states must be an array of the panel's shape {segment.panel.open.shape}")
-    episodes = {
+    built = {
         symbol: episodes_from_states(states[:, j], segment.row_of_day[symbol])
         for j, symbol in enumerate(segment.symbols)
     }
-    return _line_from_episodes(segment, line_id, episodes, delay, cell)
+    episodes = {symbol: frame for symbol, (frame, _) in built.items()}
+    return _line_from_episodes(segment, line_id, episodes, delay, cell, sum(count for _, count in built.values()))
 
 
 def _line_from_episodes(
@@ -521,6 +595,7 @@ def _line_from_episodes(
     episodes: Mapping[str, pd.DataFrame],
     delay: int,
     cell: decl.C1mSingleCell | None,
+    zero_exposure: int = 0,
 ) -> SingleLine:
     parts: list[dict[str, np.ndarray]] = []
     daily_parts: list[pd.DataFrame] = []
@@ -570,6 +645,7 @@ def _line_from_episodes(
         trades_frame=trades_frame,
         n_trades=int(nets.size),
         open_at_end=int(sum(int(t["markedOpen"].sum()) for t in trades_of.values())),
+        zero_exposure=zero_exposure,
         covered=int(covered.sum()),
         uncovered=int((~covered).sum()),
         uncovered_at_change=int((~covered & changed).sum()),
@@ -588,10 +664,15 @@ def real_line(
     scores: Scores,
     cell: decl.C1mSingleCell,
     *,
+    scores_panel: book.Panel,
     _states: np.ndarray | None = None,
 ) -> SingleLine:
-    """One charged single-coin line on the real inputs. `_states` is for `score_single_cells`, which shares bands."""
-    states = single_states(scores, segment.panel, cell) if _states is None else _states
+    """One charged single-coin line on the real inputs. `_states` is for `score_single_cells`, which shares bands.
+
+    `scores_panel` is the panel the scores were built on, checked against the segment's panel as in `single_states`.
+    """
+    _check_scores_panel(segment.panel, scores_panel)
+    states = single_states(scores, segment.panel, cell, scores_panel=scores_panel) if _states is None else _states
     return line_from_states(segment, decl.line_id(cell), states, cell.delay, cell)
 
 
@@ -716,6 +797,7 @@ def score_single_cells(
     scores: Scores,
     cells: Sequence[decl.C1mSingleCell],
     *,
+    scores_panel: book.Panel,
     draws: int = DRAWS,
     module_seed: int = decl.MODULE_SEED,
     draw_fn: DrawFunction = figures_on_bars,
@@ -728,7 +810,8 @@ def score_single_cells(
     and is called on the real bars for `observed` and on each surrogate set: a test passes a recording wrapper to check
     that the same positions are read each time. A delay-1 line is scored on the same bars as its delay-0 line: a
     single-coin series has no start day (every bar of every coin counts, a flat bar as zero), so both arms already cover
-    the same days.
+    the same days. `scores_panel` is the panel the scores were built on and must have the symbols, days and shape of the
+    segment's panel (a ValueError names the first difference).
     """
     if isinstance(draws, bool) or not isinstance(draws, int) or draws < 1:
         raise ValueError("draws must be a positive integer")
@@ -738,6 +821,7 @@ def score_single_cells(
     if len(set(ids)) != len(ids):
         raise ValueError("a cell appears twice in a call")
     panel = segment.panel
+    _check_scores_panel(panel, scores_panel)
     has_bar = book.has_bar(panel)
     bands: dict[tuple[str, int, int], tuple[np.ndarray, np.ndarray]] = {}
     lines: list[SingleLine] = []
@@ -748,7 +832,7 @@ def score_single_cells(
         if key not in bands:
             bands[key] = percentile_bands(signal, cell.q)
         states = states_from_bands(signal, has_bar, *bands[key], cell.direction)
-        lines.append(real_line(segment, scores, cell, _states=states))
+        lines.append(real_line(segment, scores, cell, scores_panel=scores_panel, _states=states))
 
     positions = position_book(lines)
     observed = np.asarray(draw_fn(positions, segment.frames), dtype=np.float64)
