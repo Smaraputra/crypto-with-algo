@@ -5,6 +5,12 @@ and low as ratios to its own close, its volume and its taker buy volume. Two sur
 coin. The joint block shuffle takes ONE block order over the calendar the coins share and applies it to every
 coin. The joint sign surrogate takes ONE random sign per calendar position and gives it to every coin that has a
 bar there.
+
+Both draws take `from_idx`, a calendar position (position 0 is the earliest open time of any coin, one position per
+bar interval). The default 1 is the draw as it has always been. A larger value keeps every bar of a coin at a
+calendar position below `from_idx` exactly as given, and shuffles or signs only the returns at positions
+`from_idx` and later, chained from the coin's last real close before `from_idx`. A later study uses this to
+null-test a span of the history only (brief T1, "Built so that a sealed read can reuse it").
 """
 
 from __future__ import annotations
@@ -88,30 +94,74 @@ def _bar_arrays(symbol: str, frame: pd.DataFrame) -> tuple[np.ndarray, dict[str,
     return times.to_numpy(dtype=np.int64), values
 
 
-def _rebuild(open_time: np.ndarray, values: dict[str, np.ndarray], picked: np.ndarray) -> pd.DataFrame:
-    """Bar 0 unchanged, then one bar per picked row (a bar index >= 1), as `measures.surrogate_bars` does."""
+def _extra_columns(frame: pd.DataFrame) -> dict[str, np.ndarray]:
+    """The two columns no surrogate rebuilds, as floats, for the bars a surrogate with `from_idx` > 1 keeps."""
+    return {column: frame[column].to_numpy(dtype=np.float64, na_value=np.nan) for column in ("quoteVolume", "trades")}
+
+
+def _span_arguments(own: np.ndarray, frame: pd.DataFrame, from_idx: int) -> tuple[int, dict[str, np.ndarray] | None]:
+    """How many leading bars a coin keeps unchanged, and the values of its two unrebuilt columns for them.
+
+    The leading bars are those at a calendar position below `from_idx`, and at least the first bar: a coin with no
+    bar there (a late listing) keeps its first bar, as a coin does at its own position 0 in the default draw. At
+    `from_idx` 1 the unrebuilt columns are NaN, as they have always been (None); a larger value keeps them as given.
+    """
+    # CHOICE: from_idx == 1 keeps the present NaN in quoteVolume and trades of bar 0 (the default must be
+    # byte-identical to the present code), a larger from_idx keeps them as given so the prefix is the input.
+    # CHOICE: a coin with no bar below from_idx keeps its first bar, the present rule at its own position 0.
+    prefix = max(int(np.searchsorted(own, from_idx, side="left")), 1)
+    return prefix, (None if from_idx == 1 else _extra_columns(frame))
+
+
+def _unrebuilt(n: int, prefix: int, kept: dict[str, np.ndarray] | None, column: str) -> np.ndarray:
+    """A column no surrogate rebuilds: NaN, but the first `prefix` bars as given when `kept` is set."""
+    out = np.full(n, np.nan, dtype=np.float64)
+    if kept is not None:
+        out[:prefix] = kept[column][:prefix]
+    return out
+
+
+def _rebuild(
+    open_time: np.ndarray,
+    values: dict[str, np.ndarray],
+    picked: np.ndarray,
+    prefix: int = 1,
+    kept: dict[str, np.ndarray] | None = None,
+) -> pd.DataFrame:
+    """The first `prefix` bars unchanged, then one bar per picked row (a bar index >= prefix) chained from the last
+    unchanged close, as `measures.surrogate_bars` does for `prefix` 1."""
     closes = values["close"]
-    n = 1 + len(picked)
+    n = prefix + len(picked)
     log_returns = np.log(closes[1:] / closes[:-1])[picked - 1].tolist()
 
     out_close = np.empty(n, dtype=np.float64)
-    out_close[0] = closes[0]
-    previous = float(closes[0])
-    for t, log_return in enumerate(log_returns, start=1):
+    out_close[:prefix] = closes[:prefix]
+    previous = float(closes[prefix - 1])
+    for t, log_return in enumerate(log_returns, start=prefix):
         previous = previous * math.exp(log_return)
         out_close[t] = previous
 
     columns: dict[str, np.ndarray] = {"openTime": open_time[:n].copy(), "close": out_close}
     for column in ("open", "high", "low"):
         rebuilt = np.empty(n, dtype=np.float64)
-        rebuilt[0] = values[column][0]
-        rebuilt[1:] = out_close[1:] * (values[column][picked] / closes[picked])
+        rebuilt[:prefix] = values[column][:prefix]
+        rebuilt[prefix:] = out_close[prefix:] * (values[column][picked] / closes[picked])
         columns[column] = rebuilt
     for column in ("volume", "takerBuyVolume"):
-        columns[column] = np.concatenate((values[column][:1], values[column][picked]))
+        columns[column] = np.concatenate((values[column][:prefix], values[column][picked]))
     for column in ("quoteVolume", "trades"):
-        columns[column] = np.full(n, np.nan, dtype=np.float64)
+        columns[column] = _unrebuilt(n, prefix, kept, column)
     return pd.DataFrame({column: columns[column] for column in BAR_COLUMNS})
+
+
+def _check_from_idx(from_idx: object, size: int) -> int:
+    """`from_idx` as an int, refused unless it is an integer from 1 to size - 1 (no value of the data is named)."""
+    # CHOICE: a bool or a float is a TypeError (as a bad rng is), an integer outside 1 .. size - 1 a ValueError.
+    if isinstance(from_idx, bool) or not isinstance(from_idx, (int, np.integer)):
+        raise TypeError(f"from_idx must be an integer, got {type(from_idx).__name__}")
+    if not 1 <= int(from_idx) <= size - 1:
+        raise ValueError("from_idx must be at least 1 and at most the last position of the common calendar")
+    return int(from_idx)
 
 
 def joint_surrogates(
@@ -119,12 +169,20 @@ def joint_surrogates(
     interval_ms: int,
     block_len: int,
     rng: np.random.Generator,
+    from_idx: int = 1,
 ) -> tuple[dict[str, pd.DataFrame], dict[str, BlockUsage]]:
     """One surrogate draw for every symbol from one block order over their common calendar.
 
     A symbol uses a block only when it has a return (this bar and the one before it) at every position of the
     block, so a coin listed later, or one with a gap, comes out shorter than its real series. Returns the
     surrogate bars and the block usage, both by symbol, so that a study can report the share of blocks skipped.
+
+    `from_idx` is a calendar position from 1 to the last position of the common calendar. Only the returns at the
+    positions `from_idx` .. size - 1 are shuffled: the blocks lie over those positions only and `BlockUsage` counts
+    them. A bar at a position below `from_idx` is returned unchanged (a coin with none keeps its first bar, as a coin
+    does at its own position 0 today), and the rebuilt bars chain from the coin's last real close before it. The
+    default 1 is the draw as it was before the argument existed: the same bars, the same usage, the same two draws
+    (the offset, then the order of the blocks), the position 0 having no return.
     """
     if not isinstance(rng, np.random.Generator):
         raise TypeError(f"rng must be a numpy.random.Generator, got {type(rng).__name__}")
@@ -137,11 +195,13 @@ def joint_surrogates(
     positions = {symbol: calendar_positions(arrays[symbol][0], start_ms, interval_ms) for symbol in symbols}
     size = 1 + max(int(own[-1]) for own in positions.values())
 
-    # Calendar position 0 has no bar before it, so the blocks cover the return positions 1 .. size - 1. A block
-    # holding position 0 would be skipped by every coin. For one coin without gaps this is the draw of
-    # measures.surrogate_bars.
-    blocks = block_order(size - 1, block_len, rng)
-    order = np.concatenate(blocks) + 1
+    from_idx = _check_from_idx(from_idx, size)
+
+    # Calendar position 0 has no bar before it, so the blocks cover the return positions from_idx .. size - 1
+    # (1 .. size - 1 by default). A block holding position 0 would be skipped by every coin. For one coin without
+    # gaps and from_idx 1 this is the draw of measures.surrogate_bars.
+    blocks = block_order(size - from_idx, block_len, rng)
+    order = np.concatenate(blocks) + from_idx
     lengths = np.array([len(block) for block in blocks], dtype=np.int64)
     starts = np.concatenate((np.zeros(1, dtype=np.int64), np.cumsum(lengths)[:-1]))
 
@@ -155,22 +215,30 @@ def joint_surrogates(
         bar_at[own[follows]] = follows
         drawn = bar_at[order]
         covered = np.minimum.reduceat(drawn, starts) >= 0
-        out[symbol] = _rebuild(times, values, drawn[np.repeat(covered, lengths)])
+        prefix, kept = _span_arguments(own, frames[symbol], from_idx)
+        out[symbol] = _rebuild(times, values, drawn[np.repeat(covered, lengths)], prefix, kept)
         usage[symbol] = BlockUsage(blocks_total=len(blocks), blocks_used=int(covered.sum()))
     return out, usage
 
 
-def _signed(open_time: np.ndarray, values: dict[str, np.ndarray], signs: np.ndarray) -> pd.DataFrame:
-    """Bar 0 unchanged, then each bar with its return times its sign, a flipped bar mirrored about the last close."""
+def _signed(
+    open_time: np.ndarray,
+    values: dict[str, np.ndarray],
+    signs: np.ndarray,
+    prefix: int = 1,
+    kept: dict[str, np.ndarray] | None = None,
+) -> pd.DataFrame:
+    """The first `prefix` bars unchanged, then each bar with its return times its sign, a flipped bar mirrored about
+    the last close and the first of them chained from the last unchanged close."""
     closes = values["close"]
     n = len(closes)
-    flipped = signs[1:] < 0.0
-    log_returns = (np.log(closes[1:] / closes[:-1]) * signs[1:]).tolist()
+    flipped = signs[prefix:] < 0.0
+    log_returns = (np.log(closes[prefix:] / closes[prefix - 1 : -1]) * signs[prefix:]).tolist()
 
     out_close = np.empty(n, dtype=np.float64)
-    out_close[0] = closes[0]
-    previous = float(closes[0])
-    for t, log_return in enumerate(log_returns, start=1):
+    out_close[:prefix] = closes[:prefix]
+    previous = float(closes[prefix - 1])
+    for t, log_return in enumerate(log_returns, start=prefix):
         previous = previous * math.exp(log_return)
         out_close[t] = previous
 
@@ -178,16 +246,16 @@ def _signed(open_time: np.ndarray, values: dict[str, np.ndarray], signs: np.ndar
     # A mirrored bar swaps the roles of its low and its high: the new high ratio is close / low.
     for column, mirror in (("open", "open"), ("high", "low"), ("low", "high")):
         rebuilt = np.empty(n, dtype=np.float64)
-        rebuilt[0] = values[column][0]
-        ratio = np.where(flipped, closes[1:] / values[mirror][1:], values[column][1:] / closes[1:])
-        rebuilt[1:] = out_close[1:] * ratio
+        rebuilt[:prefix] = values[column][:prefix]
+        ratio = np.where(flipped, closes[prefix:] / values[mirror][prefix:], values[column][prefix:] / closes[prefix:])
+        rebuilt[prefix:] = out_close[prefix:] * ratio
         columns[column] = rebuilt
     taker = values["takerBuyVolume"].copy()
-    taker[1:] = np.where(flipped, values["volume"][1:] - taker[1:], taker[1:])
+    taker[prefix:] = np.where(flipped, values["volume"][prefix:] - taker[prefix:], taker[prefix:])
     columns["volume"] = values["volume"].copy()
     columns["takerBuyVolume"] = taker
     for column in ("quoteVolume", "trades"):
-        columns[column] = np.full(n, np.nan, dtype=np.float64)
+        columns[column] = _unrebuilt(n, prefix, kept, column)
     return pd.DataFrame({column: columns[column] for column in BAR_COLUMNS})
 
 
@@ -195,6 +263,7 @@ def joint_sign_surrogates(
     frames: dict[str, pd.DataFrame],
     interval_ms: int,
     rng: np.random.Generator,
+    from_idx: int = 1,
 ) -> dict[str, pd.DataFrame]:
     """One surrogate draw for every symbol from one random sign per calendar position.
 
@@ -202,6 +271,12 @@ def joint_sign_surrogates(
     close to close return (from the coin's previous bar, also across a gap), and the sign multiplies the return.
     No block is skipped and no bar is dropped, so each surrogate coin has the bars of its real series. The signs
     are drawn for the whole calendar in one call, so a draw does not depend on which coins are given.
+
+    `from_idx` is a calendar position from 1 to the last position of the common calendar. The signs are still drawn
+    for the whole calendar in that one call (so the draw does not depend on `from_idx`), and the positions below
+    `from_idx` get the sign +1: a bar there is returned exactly as given (a coin with none keeps its first bar, as a
+    coin does at its own position 0 today). From `from_idx` on a bar is signed as above, the first of them chained
+    from the coin's last real close before it. The default 1 is the draw as it was before the argument existed.
     """
     if not isinstance(rng, np.random.Generator):
         raise TypeError(f"rng must be a numpy.random.Generator, got {type(rng).__name__}")
@@ -214,6 +289,16 @@ def joint_sign_surrogates(
     positions = {symbol: calendar_positions(arrays[symbol][0], start_ms, interval_ms) for symbol in symbols}
     size = 1 + max(int(own[-1]) for own in positions.values())
 
-    # The sign at position 0 is drawn and never used: no coin has a return there.
+    from_idx = _check_from_idx(from_idx, size)
+
+    # The sign at position 0 is drawn and never used: no coin has a return there. The size of the draw does not
+    # depend on from_idx, so the stream of the default draw is unchanged.
     signs = np.where(rng.integers(0, 2, size=size) == 1, 1.0, -1.0)
-    return {symbol: _signed(arrays[symbol][0], arrays[symbol][1], signs[positions[symbol]]) for symbol in symbols}
+    # CHOICE: the sign +1 below from_idx is set here as the brief says, though the kept prefix of each coin already
+    # makes it unused (a bar below from_idx is copied, not chained), so it is a second guard and not the mechanism.
+    signs[:from_idx] = 1.0
+    out: dict[str, pd.DataFrame] = {}
+    for symbol in symbols:
+        prefix, kept = _span_arguments(positions[symbol], frames[symbol], from_idx)
+        out[symbol] = _signed(arrays[symbol][0], arrays[symbol][1], signs[positions[symbol]], prefix, kept)
+    return out

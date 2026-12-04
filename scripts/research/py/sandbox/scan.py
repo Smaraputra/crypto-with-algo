@@ -42,7 +42,7 @@ import pyarrow.parquet as pq
 
 from r4 import data as r4_data
 from r4 import stats as r4_stats
-from sandbox import EXPLORE_END_MS, HISTORY_END_MS, runlog, runner, x1_declaration
+from sandbox import EXPLORE_END_MS, HISTORY_END_MS, runlog, runner, t1_declaration, t1_signals, x1_declaration
 from sandbox import book as book_engine
 from sandbox.atlas import bar_returns
 from sandbox.bars import DAY_MS, INTERVAL_MS, MONDAY_OFFSET_MS, WEEK_MS
@@ -93,10 +93,10 @@ class ScanError(Exception):
 # `STUDIES` (a key in both raises at import). X1's moved on registering: 3,360 trials and 10 controls (study brief
 # `briefs/X1-cross-section.md`, section "Trials"), now `STUDIES["x1_cross_section"].planned_cells`.
 PLANNED_BRIEFS: dict[str, int] = {
-    # Module briefs written before X1's scan, counted in N by clause C1 ("written by the day of the scan"): T1's 336
-    # cells x 2 + 3 controls (brief `T1-time-series-exits-draft4.md`, "The count") and C1m's 632 cells x 2 + 8
-    # controls (brief `C1m-carry-positioning-draft4.md`). When a brief's study registers, its entry moves to `STUDIES`.
-    "t1_time_series": 675,
+    # Module briefs written before X1's scan, counted in N by clause C1 ("written by the day of the scan"): C1m's 632
+    # cells x 2 + 8 controls (brief `C1m-carry-positioning-draft4.md`). T1's 336 cells x 2 + 3 controls (brief
+    # `T1-time-series-exits-draft4.md`, "The count") moved to `STUDIES` on registering, 675 cells. When a brief's study
+    # registers, its entry moves to `STUDIES`.
     "c1m_carry_positioning": 1272,
 }
 
@@ -291,6 +291,40 @@ def _x1_cells() -> tuple[CellSpec, ...]:
     return tuple(cells)
 
 
+T1_READER = "sandbox.scan_t1"
+
+
+def _t1_load(config: dict[str, Any], row: Mapping[str, Any]) -> Market:
+    """The market of a T1 run, from `sandbox.scan_t1` (imported on use: that module imports this one)."""
+    return importlib.import_module(T1_READER).load(config, row)
+
+
+def _t1_config(run_dir: Path) -> dict[str, Any]:
+    """The config of a T1 run, from `sandbox.scan_t1`: its report prints none, see `scan_t1.config_of`."""
+    return importlib.import_module(T1_READER).config_of(run_dir)
+
+
+def _t1_cells() -> tuple[CellSpec, ...]:
+    """The 336 delay-0 cells of T1, each with its delay-1 partner and the baseline `t1-baseline-<tf>` of its timeframe.
+
+    # CHOICE: the family of a cell is its entry and exit rule and its parameter the first number of the entry id (the
+    # full id names the rest). Both are labels of the record only: no item reads them.
+    """
+    cells = []
+    for cell in t1_declaration.expand_cells():
+        cells.append(
+            CellSpec(
+                record_id=t1_declaration.cell_id(cell),
+                family=f"{cell.entry}-{cell.exit}",
+                parameter=t1_signals.parse_entry(cell.entry).params[0],
+                timeframe=cell.timeframe,
+                arm_id=t1_declaration.cell_id(replace(cell, delay=1)),
+                baseline_id=t1_declaration.BASELINE_ID_FORM.format(tf=cell.timeframe),
+            )
+        )
+    return tuple(cells)
+
+
 def _nominable(timeframes: Sequence[str]) -> tuple[str, ...]:
     return tuple(tf for tf in timeframes if complete_bars_in_sealed_span(tf) >= SEALED_BARS_FLOOR)
 
@@ -324,6 +358,20 @@ STUDIES: Mapping[str, StudySpec] = MappingProxyType(
             book=True,
             extra_charged_ids=x1_declaration.control_ids(),
             reader=X1_READER,
+        ),
+        "t1_time_series": StudySpec(
+            name="t1_time_series",
+            # The name the runner logs: the importable module of the study (`sandbox.studies.t1_time_series`).
+            logged_name="sandbox.studies.t1_time_series",
+            planned_cells=675,
+            fitted=False,
+            fitted_keys=(),
+            eras=("perp",),
+            timeframes=_nominable(t1_declaration.TIMEFRAMES),
+            cells=_t1_cells(),
+            config_of=_t1_config,
+            load=_t1_load,
+            reader=T1_READER,
         ),
     }
 )
