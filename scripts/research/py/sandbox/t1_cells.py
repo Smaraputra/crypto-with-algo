@@ -649,7 +649,13 @@ def run_cell(
     family's signal exit flips (`flips(entry_id)`). Weight is always 1.
 
     A trade open at `score_from` keeps its levels and time stop, is marked `carried`, is counted from the open of bar
-    `score_from` and is charged its entry cost there. Complexity: see the module docstring.
+    `score_from` and is charged its entry cost there. That is the first exception to the span part of a full run
+    equalling the run with `score_from` at the span start: the full run charged that entry at its own, earlier bar.
+
+    The second exception: a trade that exits at the open of bar `score_from` (or before it) is dropped together with
+    its exit cost, so the span part of a full run differs from the run with `score_from` at the span start by that exit
+    cost. The test `test_a_trade_that_exits_at_the_open_of_score_from_is_not_counted` is the proof. A sealed lock that
+    uses `score_from` must state both exceptions. Complexity: see the module docstring.
     """
     p = _prepare(
         open_, high, low, close, unit, state, fresh_long, fresh_short, rule, delay, cost_per_side, score_from, flip

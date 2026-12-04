@@ -246,6 +246,35 @@ def test_a_coin_with_too_few_bars_is_refused_at_the_real_floor(
         m.plan(context_of(config_of(world["paths"]), tmp_path / "run"))
 
 
+def torn_world(root: Path) -> dict[str, Path]:
+    """A world whose first coin holds two bars that the cell engine refuses (a low above the open and close, a high
+    under them), the other nine are the clean coins of the module's world."""
+    perp = {s: bt.hourly(30 + i, 10.0 * (i + 1), bt.COUNT) for i, s in enumerate(m.SIGNAL_COINS)}
+    perp[m.SIGNAL_COINS[0]] = bt.tear(perp[m.SIGNAL_COINS[0]], low_up=[40], high_down=[90])
+    return bt.make_world(root, perp)
+
+
+def test_a_coin_with_a_bar_the_engine_refuses_is_refused_by_the_plan_before_anything_is_charged(
+    tmp_path: Path, small_floor: None
+) -> None:
+    paths = torn_world(tmp_path / "world")
+
+    with pytest.raises(m.ConfigError, match="1h") as raised:
+        m.plan(context_of(config_of(paths), tmp_path / "run"))
+
+    assert m.SIGNAL_COINS[0] in str(raised.value)
+    assert all(symbol not in str(raised.value) for symbol in m.SIGNAL_COINS[1:])
+    assert re.search(r"\d\.\d", str(raised.value)) is None  # no value of a bar
+    assert not (tmp_path / "run").exists()  # nothing was written, so nothing was charged
+
+
+def test_a_clean_panel_is_not_refused_for_a_bad_bar(world: dict[str, Any], tmp_path: Path, small_floor: None) -> None:
+    market = m.load_market(world["paths"])
+
+    assert all(coin.bars[tf].bad_bars == 0 for coin in market.values() for tf in TIMEFRAMES)
+    assert len(m.plan(context_of(config_of(world["paths"]), tmp_path / "run"))) == 675
+
+
 def test_a_dataset_folder_of_another_dataset_is_refused(world: dict[str, Any], tmp_path: Path) -> None:
     swapped = {**world["paths"], "um-1h": world["paths"]["um-1d"], "um-1d": world["paths"]["um-1h"]}
 
@@ -321,6 +350,75 @@ def test_a_unit_that_reads_the_next_bar_fails_the_causal_check(monkeypatch: pyte
 
     with pytest.raises(causality.CausalityError, match="t1-unit-and-position"):
         causality.check_all(m.causal_cases())
+
+
+def _two_trades_on_one_bar(monkeypatch: pytest.MonkeyPatch, first_price: Any, second_price: float = 101.0) -> None:
+    """Make `run_cell` return, for the position case, two completed trades that share the exit bar 10: a flip at bar 10
+    (the first trade leaves at its open) and the new trade, stopped inside its own bar. `first_price` is a number or a
+    function of the close array of the frame given."""
+
+    def fake(open_: Any, high: Any, low: Any, close: Any, *args: Any, **kwargs: Any) -> Any:
+        n = len(open_)
+        price = first_price(close) if callable(first_price) else first_price
+        trades = pd.DataFrame(
+            {
+                "exitKind": [t1_cells.KIND_SIGNAL, t1_cells.KIND_STOP],
+                "exitIdx": [10, 10],
+                "exitPrice": [price, second_price],
+                "entryIdx": [3, 10],
+                "entryPrice": [99.0, 100.0],
+                "sign": [1, -1],
+            }
+        )
+        return type("FakeRun", (), {"trades": trades, "position_at_open": np.zeros(n, dtype=np.int8)})()
+
+    monkeypatch.setattr(t1_cells, "run_cell", fake)
+
+
+def test_two_trades_that_complete_on_one_bar_are_both_in_its_row(monkeypatch: pytest.MonkeyPatch) -> None:
+    frame = m.walk_frame(m.CASE_SEED, 60)
+    _two_trades_on_one_bar(monkeypatch, 100.0)
+    base = m._position_case_build(frame)
+    _two_trades_on_one_bar(monkeypatch, 100.5)
+    first_changed = m._position_case_build(frame)
+    _two_trades_on_one_bar(monkeypatch, 100.0, 101.5)
+    second_changed = m._position_case_build(frame)
+
+    assert base["exitCount"].tolist() == [0] * 10 + [2] + [0] * 49
+    assert base["exitCode"].iloc[10] != 0
+    assert base["exitPrice"].iloc[:10].isna().all()
+    # A change of either trade changes the row: no trade escapes the check.
+    assert not first_changed.iloc[10].equals(base.iloc[10])
+    assert not second_changed.iloc[10].equals(base.iloc[10])
+    pd.testing.assert_frame_equal(first_changed.drop(index=10), base.drop(index=10))
+
+
+def test_a_look_ahead_that_alters_only_the_first_of_two_trades_on_a_bar_is_caught(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    frame = m.walk_frame(m.CASE_SEED, 120)
+    case = causality.CausalCase(name="t1-two-trades", build=m._position_case_build, frame=frame)
+    _two_trades_on_one_bar(monkeypatch, 100.0)
+    assert causality.check_all([case]) == 1  # a causal first trade passes
+
+    # The first trade's exit price reads the LAST close of the frame given, which a shorter frame does not have.
+    _two_trades_on_one_bar(monkeypatch, lambda close: float(close[-1]))
+
+    with pytest.raises(causality.CausalityError, match="t1-two-trades"):
+        causality.check_all([case])
+
+
+def test_the_four_seeds_of_t1_are_distinct() -> None:
+    seeds = [t1_declaration.MODULE_SEED, t1_declaration.SIGN_SEED, t1_declaration.CALIBRATION_SEED, m.CASE_SEED]
+
+    assert len(set(seeds)) == 4
+    assert m.TIMING_SEED not in seeds
+    assert [t1_declaration.MODULE_SEED, t1_declaration.SIGN_SEED, t1_declaration.CALIBRATION_SEED] == [
+        20261220,
+        20261221,
+        20261222,
+    ]
+    assert m.CASE_SEED == 20261230
 
 
 # 6. The real pass, against a plain loop
@@ -924,6 +1022,27 @@ def test_the_preflight_prints_counts_and_the_hash_and_nothing_else(
     assert "last_open 2024-12-31T23:00:00Z" in first
     assert "dropped_flat 0 missing_steps 0 missing_days 0" in first
     assert f"bars {bt.BEFORE_END} " in first
+
+
+def test_the_preflight_counts_the_bars_the_engine_refuses_per_coin_and_timeframe(
+    world: dict[str, Any], tmp_path: Path, small_floor: None
+) -> None:
+    clean = tmp_path / "clean.json"
+    clean.write_text(json.dumps(config_of(world["paths"])), encoding="utf-8")
+    _, clean_lines = run_preflight_lines(clean)
+    paths = torn_world(tmp_path / "world")
+    torn = tmp_path / "torn.json"
+    torn.write_text(json.dumps(config_of(paths)), encoding="utf-8")
+
+    code, lines = run_preflight_lines(torn)
+
+    assert code == 0  # the preflight reports, only `plan` refuses
+    assert all(" bad_bars 0 " in line for line in clean_lines if " bars " in line)
+    first = next(line for line in lines if line.startswith(f"{m.SIGNAL_COINS[0]} 1h bars"))
+    assert " bad_bars 2 " in first
+    other = next(line for line in lines if line.startswith(f"{m.SIGNAL_COINS[1]} 1h bars"))
+    assert " bad_bars 0 " in other
+    assert len([line for line in lines if " bars " in line]) == 30
 
 
 def test_the_preflight_prints_the_end_of_each_warm_up_as_a_bar_index(

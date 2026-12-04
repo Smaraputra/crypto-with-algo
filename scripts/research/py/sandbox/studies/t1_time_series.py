@@ -96,6 +96,10 @@ STOP_PENALTY = 0.0005
 # CHOICE: the look-ahead cases use 1,000 synthetic bars from a fixed seed, with the exit and the delay below for the
 # position case: a stop, a signal exit, a flip and the delay arm in one run.
 CASE_BARS = 1_000
+# The seed register of T1: module 20261220 (`t1_declaration.MODULE_SEED`), sign 20261221 (`SIGN_SEED`), calibration
+# 20261222 (`CALIBRATION_SEED`), and this one, 20261230, the fourth: the synthetic frame of the
+# causal cases. The draw streams are not seeds of their own: they are `[module or sign seed, 0, timeframe, draw]`
+# (`draw_stream`). `TIMING_SEED` below is the timing run's, outside the register.
 CASE_SEED = 20261230
 CASE_COST = 0.0005
 POSITION_ENTRY = "ma10-50"
@@ -375,8 +379,11 @@ def plan(context: Context) -> list[Planned]:
 
     Refused: a config that `parse_config` refuses, a bad `T1_WORKERS`, a declaration hash that differs from the one
     rebuilt here from the fingerprints of the datasets and the code of `sandbox/`, and a coin with fewer than
-    `MIN_COIN_BARS` bars at a timeframe. The span of a record is the first open to the last close of the ten coins'
-    treated bars at its timeframe, which cannot pass the end of exploration.
+    `MIN_COIN_BARS` bars at a timeframe, and a coin and timeframe that hold a bar the cell engine would refuse (a range
+    that does not hold its open and close, or a price that is not finite and above 0): that is refused here, naming the
+    coin and the timeframe and no value, so that nothing is charged for a run that would stop at scoring. The span of a
+    record is the first open to the last close of the ten coins' treated bars at its timeframe, which cannot pass the
+    end of exploration.
     """
     settings = parse_config(context.config)
     worker_count()  # a bad value is refused here, before the runner writes the line that charges the run
@@ -392,6 +399,9 @@ def plan(context: Context) -> list[Planned]:
         short = {symbol: len(frame) for symbol, frame in frames.items() if len(frame) < MIN_COIN_BARS}
         if short:
             raise ValueError(f"at {timeframe} these coins have fewer than {MIN_COIN_BARS} bars: {short}")
+        torn = sorted(symbol for symbol, coin in market.items() if coin.bars[timeframe].bad_bars)
+        if torn:
+            raise ConfigError(f"at {timeframe} these coins hold a bar that the cell engine refuses: {torn}")
         spans[timeframe] = _span(list(frames.values()), INTERVAL_MS[timeframe])
     _MARKET.clear()
     _MARKET[_market_key(context)] = market
@@ -486,7 +496,8 @@ def _position_case_build(frame: pd.DataFrame) -> pd.DataFrame:
     """The unit `u` at every bar, the position at the open of every bar, and every completed trade on its exit bar.
 
     A trade marked open at the end of the frame is not completed: the end of the frame is not an exit of the rule, so
-    it is left out, and a frame cut shorter must reproduce every earlier row.
+    it is left out, and a frame cut shorter must reproduce every earlier row. Two trades that complete on one bar are
+    both in its row (`exitCount` and the columns summed over its trades, weighted by their place in the bar).
     """
     open_, high, low, close = _repaired(frame)
     unit = t1_signals.unit(high, low, close)
@@ -508,21 +519,35 @@ def _position_case_build(frame: pd.DataFrame) -> pd.DataFrame:
     )
     n = len(frame)
     done = run.trades[run.trades["exitKind"] != t1_cells.KIND_END]
+    done = done.iloc[np.argsort(done["exitIdx"].to_numpy(dtype=np.int64), kind="stable")]
     at = done["exitIdx"].to_numpy(dtype=np.int64)
+    # Two completed trades can share an exit bar (a flip whose new trade is stopped inside its own bar). Every trade is
+    # folded into its bar's row: the count of trades and, for each column, the sum over the trades of the bar of the
+    # value times its place in the bar (1 for the first, 2 for the second), so a change of either trade changes the row.
+    place = np.ones(len(at), dtype=np.int64)
+    for i in range(1, len(at)):
+        place[i] = place[i - 1] + 1 if at[i] == at[i - 1] else 1
+    count = np.zeros(n, dtype=np.int64)
     code = np.zeros(n, dtype=np.int64)
-    price = np.full(n, np.nan)
-    entry_idx = np.full(n, -1, dtype=np.int64)
-    entry_price = np.full(n, np.nan)
+    price = np.zeros(n)
+    entry_idx = np.zeros(n, dtype=np.int64)
+    entry_price = np.zeros(n)
     side = np.zeros(n, dtype=np.int64)
-    code[at] = [EXIT_CODES[kind] for kind in done["exitKind"]]
-    price[at] = done["exitPrice"].to_numpy(dtype=np.float64)
-    entry_idx[at] = done["entryIdx"].to_numpy(dtype=np.int64)
-    entry_price[at] = done["entryPrice"].to_numpy(dtype=np.float64)
-    side[at] = done["sign"].to_numpy(dtype=np.int64)
+    np.add.at(count, at, 1)
+    np.add.at(code, at, np.array([EXIT_CODES[kind] for kind in done["exitKind"]], dtype=np.int64) * place)
+    np.add.at(price, at, done["exitPrice"].to_numpy(dtype=np.float64) * place)
+    np.add.at(entry_idx, at, done["entryIdx"].to_numpy(dtype=np.int64) * place)
+    np.add.at(entry_price, at, done["entryPrice"].to_numpy(dtype=np.float64) * place)
+    np.add.at(side, at, done["sign"].to_numpy(dtype=np.int64) * place)
+    none = count == 0
+    price[none] = np.nan
+    entry_price[none] = np.nan
+    entry_idx[none] = -1
     return pd.DataFrame(
         {
             "unit": unit,
             "positionAtOpen": run.position_at_open.astype(np.int64),
+            "exitCount": count,
             "exitCode": code,
             "exitPrice": price,
             "tradeEntryIdx": entry_idx,
@@ -1907,7 +1932,8 @@ def _cell_table(rows: Sequence[Row]) -> str:
         "p under the block shuffle, `pSign` under the sign flip (not tested). The long and short figures are per bar "
         "of the whole segment and add up to `observed`. `netWithFundingPerBar` charges every settlement a trade held "
         "(trades the funding rows cover only). The 5 bps column takes 5 bps off every exit that fires inside a bar, a "
-        "view and not a cell. `baselinePerBar` is the baseline of the same timeframe. A mean over no trade is n/a.\n\n"
+        "view and not a cell. It penalises the target fills inside a bar too, not only the stops, so it is a "
+        "conservative view. `baselinePerBar` is the baseline of the same timeframe. A mean over no trade is n/a.\n\n"
         + _md_table(headers, body)
     )
 
@@ -2122,7 +2148,7 @@ def preflight_lines(market: Mapping[str, Coin], digest: str, matches: bool) -> l
             lines.append(
                 f"{symbol} {timeframe} bars {len(frame)} first_open {first} last_open {last} "
                 f"dropped_flat {found.dropped_flat} missing_steps {found.missing_steps} "
-                f"missing_days {found.missing_days} overlay_pulled {found.overlay.pulled} "
+                f"missing_days {found.missing_days} bad_bars {found.bad_bars} overlay_pulled {found.overlay.pulled} "
                 f"overlay_replaced {found.overlay.replaced} overlay_differ {found.overlay.differ}"
             )
             defined = first_defined(frame) if len(frame) else {}
@@ -2139,9 +2165,9 @@ def run_preflight(config_path: str, write: Callable[[str], None]) -> int:
 
     Prints the declaration hash and whether the config's hash matches, the four counts of the grid, then for every coin
     and timeframe the bar count, the first and last bar open, the flat zero-volume bars dropped, the missing steps and
-    the days they touch, the overlay counts, and for each entry rule the bar index at which its signal is first defined;
-    then per coin the funding rows and the settlements that do not fall on a 4h bar open. Returns 1 (after printing
-    everything) when the hash of the config differs from the rebuilt one.
+    the days they touch, the bars that the cell engine would refuse, the overlay counts, and for each entry rule the
+    bar index at which its signal is first defined; then per coin the funding rows and the settlements that do not fall
+    on a 4h bar open. Returns 1 (after printing everything) when the hash of the config differs from the rebuilt one.
     """
     emit = guarded_writer(write)
     with open(config_path, encoding="utf-8") as handle:

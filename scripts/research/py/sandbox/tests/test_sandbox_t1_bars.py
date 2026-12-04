@@ -20,7 +20,7 @@ import pandas as pd
 import pytest
 
 from r4 import data as r4_data
-from sandbox import EXPLORE_END_MS, HISTORY_END, bars, runner, t1_bars
+from sandbox import EXPLORE_END_MS, HISTORY_END, bars, runner, t1_bars, t1_cells, t1_signals
 from sandbox.bars import BAR_COLUMNS, resample
 from sandbox.costs import COIN_SLIPPAGE_BPS
 from sandbox.pulls import open_pull
@@ -610,3 +610,89 @@ def test_the_ten_signal_coins_are_the_coins_the_costs_price() -> None:
 
     assert set(t1_time_series.SIGNAL_COINS) == set(COIN_SLIPPAGE_BPS)
     assert len(t1_time_series.SIGNAL_COINS) == 10
+
+
+# 9. Bars that the cell engine refuses
+
+
+def tear(frame: pd.DataFrame, low_up: list[int], high_down: list[int]) -> pd.DataFrame:
+    """The frame with the low of the `low_up` bars above their open and close and the high of `high_down` under them."""
+    out = frame.copy()
+    for row in low_up:
+        out.loc[out.index[row], "low"] = max(out["open"].iloc[row], out["close"].iloc[row]) * 1.01
+    for row in high_down:
+        out.loc[out.index[row], "high"] = min(out["open"].iloc[row], out["close"].iloc[row]) * 0.99
+    return out
+
+
+def engine_refuses(open_: float, high: float, low: float, close: float) -> bool:
+    """True when `t1_cells.run_cell` raises a ValueError on a one-bar series with these prices."""
+    one = np.ones(1, dtype=bool)
+    zero = np.zeros(1, dtype=bool)
+    state = t1_signals.EntryState(one, zero, zero, zero, zero, 0)
+    try:
+        t1_cells.run_cell(
+            np.array([open_]),
+            np.array([high]),
+            np.array([low]),
+            np.array([close]),
+            np.array([1.0]),
+            state,
+            zero,
+            zero,
+            t1_cells.exit_rule("t10"),
+            0,
+            0.0005,
+            flip=False,
+        )
+    except ValueError:
+        return True
+    return False
+
+
+def test_g_the_bad_bar_mask_agrees_with_the_cell_engine_on_hand_built_bars() -> None:
+    nan = float("nan")
+    cases = [
+        (10.0, 11.0, 9.0, 10.5),  # a good bar
+        (10.0, 10.0, 10.0, 10.0),  # a flat bar is a good bar for the engine
+        (10.0, 10.5, 9.0, 10.5),  # the high equals the close
+        (10.0, 9.9, 9.0, 9.5),  # the high is below the open
+        (10.0, 11.0, 9.0, 11.5),  # the high is below the close
+        (10.0, 11.0, 10.2, 10.5),  # the low is above the open
+        (10.0, 11.0, 10.6, 10.5),  # the low is above the close
+        (10.0, 9.0, 11.0, 10.0),  # the high is below the low
+        (nan, 11.0, 9.0, 10.5),
+        (10.0, nan, 9.0, 10.5),
+        (10.0, 11.0, nan, 10.5),
+        (10.0, 11.0, 9.0, nan),
+        (10.0, float("inf"), 9.0, 10.5),
+        (0.0, 11.0, 9.0, 10.5),
+        (10.0, 11.0, -1.0, 10.5),
+    ]
+    frame = pd.DataFrame(cases, columns=["open", "high", "low", "close"])
+
+    mask = t1_bars.bad_range_mask(frame)
+
+    assert mask.dtype == np.bool_
+    assert mask.tolist() == [engine_refuses(*case) for case in cases]
+    assert mask.tolist() == [False, False, False] + [True] * 12
+
+
+def test_g_the_bad_bars_of_a_coin_are_counted_per_timeframe(tmp_path: Path) -> None:
+    clean = hourly(5, 100.0, 24 * 20)
+    torn = tear(hourly(6, 50.0, 24 * 20), low_up=[30], high_down=[75, 200])
+    paths = make_world(tmp_path, {"BTCUSDT": torn, "ETHUSDT": clean})
+
+    found = {(s, t): treated(paths, s, t) for s in SYMBOLS for t in ("1h", "4h", "1d")}
+
+    assert found[("BTCUSDT", "1h")].bad_bars == 3
+    for (symbol, timeframe), coin in found.items():
+        assert coin.bad_bars == int(t1_bars.bad_range_mask(coin.frame).sum()), (symbol, timeframe)
+        if symbol == "ETHUSDT":
+            assert coin.bad_bars == 0
+
+
+def test_g_a_clean_world_has_no_bad_bar(world: dict[str, Any]) -> None:
+    for symbol in SYMBOLS:
+        for timeframe in ("1h", "4h", "1d"):
+            assert treated(world["paths"], symbol, timeframe).bad_bars == 0

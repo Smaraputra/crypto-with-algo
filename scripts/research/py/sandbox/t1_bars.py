@@ -53,6 +53,7 @@ __all__ = [
     "TIMEFRAMES",
     "CoinBars",
     "OverlayCounts",
+    "bad_range_mask",
     "flat_zero_volume_mask",
     "load_coin_bars",
     "load_funding_rows",
@@ -84,7 +85,8 @@ class CoinBars:
     no flat zero-volume bar. `overlay` is for the series that was read from a pull and the export: the 1h series for 4h.
     `dropped_flat` is the number of flat zero-volume bars removed from the final frame of this timeframe.
     `missing_steps` is the number of bar times missing between the first and the last open of the final frame, and
-    `missing_days` the number of UTC days that hold at least one of them.
+    `missing_days` the number of UTC days that hold at least one of them. `bad_bars` is the number of bars of the final
+    frame that the cell engine would refuse (see `bad_range_mask`).
     """
 
     frame: pd.DataFrame
@@ -92,12 +94,29 @@ class CoinBars:
     dropped_flat: int
     missing_steps: int
     missing_days: int
+    bad_bars: int
 
 
 def flat_zero_volume_mask(frame: pd.DataFrame) -> np.ndarray:
     """True on every bar with volume 0 and open = high = low = close. A NaN volume is not 0."""
     flat = (frame["open"] == frame["high"]) & (frame["high"] == frame["low"]) & (frame["low"] == frame["close"])
     return ((frame["volume"] == 0) & flat).to_numpy(dtype=bool)
+
+
+def bad_range_mask(frame: pd.DataFrame) -> np.ndarray:
+    """True on every bar that the cell engine refuses: an open, high, low or close that is not finite or not above 0, a
+    high below the low, a high below the larger of open and close, or a low above the smaller of open and close.
+
+    # CHOICE: a copy of the tests of `t1_cells._prices` and `t1_cells._prepare` (private, so not imported), tied to the
+    # engine by a test on hand-built bars. The engine refuses a whole run on one such bar, so the study counts them
+    # before it charges anything.
+    """
+    o, h, lo, c = (frame[name].to_numpy(dtype=np.float64) for name in ("open", "high", "low", "close"))
+    with np.errstate(invalid="ignore"):
+        usable = np.isfinite(o) & np.isfinite(h) & np.isfinite(lo) & np.isfinite(c)
+        usable &= (o > 0.0) & (h > 0.0) & (lo > 0.0) & (c > 0.0)
+        torn = (h < lo) | (h < np.maximum(o, c)) | (lo > np.minimum(o, c))
+    return ~usable | torn
 
 
 def missing_step_times(frame: pd.DataFrame, step: int) -> np.ndarray:
@@ -196,6 +215,7 @@ def load_coin_bars(pull: Pull, export_dir: str | Path, symbol: str, timeframe: s
         dropped_flat=int(flat.sum()),
         missing_steps=len(missing),
         missing_days=len(np.unique(missing // DAY_MS)),
+        bad_bars=int(bad_range_mask(frame).sum()),
     )
 
 
