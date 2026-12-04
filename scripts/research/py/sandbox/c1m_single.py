@@ -175,13 +175,20 @@ def prepare_segment(
     symbol with no entry or a None entry has unknown funding: its trades are not covered. `costs` defaults to M1's
     cost of each symbol (`costs.cost_per_side` with no rank, so a symbol outside the table of `r4/costs.py` is
     refused). A ValueError is raised for a panel whose last day is at or after 2025-01-01 (the sealed span is not
-    read), for a funding frame holding a row dated at or after `EXPLORE_END_MS` (a settlement of the sealed span would
-    be charged to a trade marked open at the last close), for a coin with fewer than two bars and for a bar with a price
-    that is not finite and above zero.
+    read), for a funding frame holding a row that rounds to the hour at or after `EXPLORE_END_MS` (a settlement of the
+    sealed span would be charged to a trade marked open at the last close), for a coin with fewer than two bars and for
+    a bar with a price that is not finite and above zero.
     """
     _check_panel(panel)
     for symbol, frame in funding.items():
-        if frame is not None and "time" in frame.columns and len(frame) and int(frame["time"].max()) >= EXPLORE_END_MS:
+        if (
+            frame is not None
+            and "time" in frame.columns
+            and len(frame)
+            and int(frame["time"].max()) + HOUR_MS // 2 >= EXPLORE_END_MS
+        ):
+            # the settlement charge rounds a stamp to the hour (see `_settlement_charges`), so a stamp in the last half
+            # hour before the end would be charged on a day of the sealed span
             raise ValueError(f"{symbol}: the funding frame holds a row dated at or after 2025-01-01 (the sealed span)")
     frames: dict[str, pd.DataFrame] = {}
     rows: dict[str, np.ndarray] = {}

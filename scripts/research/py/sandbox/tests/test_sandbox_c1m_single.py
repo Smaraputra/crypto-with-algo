@@ -918,10 +918,19 @@ def test_a_missing_day_splits_a_run_into_two_trades_on_the_coins_own_rows() -> N
 def test_a_funding_frame_with_a_row_in_the_sealed_span_is_refused() -> None:
     panel = make_panel(30, seed=64)
     last_allowed = pd.DataFrame(
-        {"time": [EXPLORE_END_MS - 8 * HOUR_MS, EXPLORE_END_MS - 1], "rate": [1e-4, 1e-4], "intervalHours": [8.0, 8.0]}
+        {
+            "time": [EXPLORE_END_MS - 8 * HOUR_MS, EXPLORE_END_MS - HOUR_MS // 2 - 1],
+            "rate": [1e-4, 1e-4],
+            "intervalHours": [8.0, 8.0],
+        }
     )
     segment = single.prepare_segment(panel, {"BTCUSDT": last_allowed}, costs_of(panel))
     assert len(segment.funding["BTCUSDT"]) == 2
+    # a stamp in the last half hour rounds onto the boundary and is refused (the hourly rounding of the charge)
+    for stamp in (EXPLORE_END_MS - HOUR_MS // 2, EXPLORE_END_MS - 1):
+        rounding = last_allowed.assign(time=[EXPLORE_END_MS - 8 * HOUR_MS, stamp])
+        with pytest.raises(ValueError, match="sealed span"):
+            single.prepare_segment(panel, {"BTCUSDT": rounding}, costs_of(panel))
     at_the_end = pd.DataFrame(
         {"time": [EXPLORE_END_MS - 8 * HOUR_MS, EXPLORE_END_MS], "rate": [1e-4, 1e-4], "intervalHours": [8.0, 8.0]}
     )
