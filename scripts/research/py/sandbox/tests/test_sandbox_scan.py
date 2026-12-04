@@ -792,10 +792,10 @@ def test_e_n_is_the_larger_of_the_planned_and_the_logged_counts(tmp_path: Path) 
     runlog.append_jsonl(tmp_path / runlog.INTENTS_FILE, [_intent("r1", "2026-12-02T10:00:00Z", small)])
     assert scan.trials_of(tmp_path) == (5_369, 5_369, 30)
 
-    # 3,400 more in another month: the log counts 3,430 over both months, which is less than the planned 5,369.
-    more = [("u", "control", 3_400)]
+    # 5,400 more in another month: the log counts 5,430 over both months, which is more than the planned 5,369.
+    more = [("u", "control", 5_400)]
     runlog.append_jsonl(tmp_path / runlog.INTENTS_FILE, [_intent("r2", "2027-01-05T10:00:00Z", more)])
-    assert scan.trials_of(tmp_path) == (5_369, 5_369, 3_430)
+    assert scan.trials_of(tmp_path) == (5_430, 5_369, 5_430)
 
 
 def test_e_without_a_brief_beyond_the_registry_n_is_the_52_of_the_registry(
