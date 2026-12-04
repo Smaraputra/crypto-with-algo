@@ -9,7 +9,8 @@ ledger line. Build brief 29 (draft 4) and the C1m study brief (draft 4, Stage 0)
 
 Value discipline. The program reads the time column of every file (field 0), the stated interval of a funding row
 (field 1) and, for a metrics row, only whether each of its six value fields is non-empty. It never converts any other
-field to a number, never compares one and never prints one. A kline row is cut at its first comma.
+field to a number, never compares one and never prints one. A kline row is cut at its first comma. Funding counts are
+an upper bound, because the rate field is never read: a settlement whose rate is empty or not finite still counts.
 """
 
 from __future__ import annotations
@@ -26,6 +27,7 @@ import re
 import sys
 import time
 import zipfile
+import zlib
 from collections import Counter
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ProcessPoolExecutor
@@ -62,6 +64,7 @@ METRIC_COLUMNS = (
     "takerLongShortRatio",
 )
 METRICS_MIN_FIELDS = 8
+MAX_STATED_HOURS = 24
 FUNDING_MIN_FIELDS = 2
 
 # gate recollection, UNVERIFIED, fixed before any count
@@ -176,14 +179,15 @@ def unique_on_grid(
 
 # CHOICE: `longestGapSteps` is the number of missing steps in the longest stretch (diff / step minus 1), and
 # `duplicates` are counted before the grid test, so an off-grid time that repeats is one off-grid time and one
-# duplicate.
+# duplicate. An input with no on-grid row has `offGrid` and `duplicates` null, as the brief says (the review's
+# "keep the counts" is not followed).
 def grid_figures(times: np.ndarray, step_ms: int, duplicates: int = 0, off_grid: int = 0) -> dict[str, Any]:
     """The figures of one input of one symbol from its unique on-grid times in increasing order."""
     if times.size == 0:
         return {
             "rows": 0,
-            "offGrid": off_grid,
-            "duplicates": duplicates,
+            "offGrid": None,
+            "duplicates": None,
             "firstUtc": None,
             "lastUtc": None,
             "firstDate": None,
@@ -255,10 +259,14 @@ def funding_gap_counts(frame: pd.DataFrame, first_open_ms: int, last_close_ms: i
     return counts
 
 
+# CHOICE: the interval key is written only for a whole number of hours from 1 to 24 (the only intervals Binance
+# states). Any other finite value, a damaged field included, is counted under "other" and never echoed.
 def _hours_key(value: float) -> str:
     if math.isnan(value):
         return "null"
-    return str(int(value)) if value == int(value) else repr(value)
+    if 1 <= value <= MAX_STATED_HOURS and value == int(value):
+        return str(int(value))
+    return "other"
 
 
 def _interval_hours(text: str) -> float:
@@ -336,6 +344,11 @@ def read_archive_file(path: Path, label: str, kind: str) -> FileRead:
             first_line = False
             continue
         first_line = False
+        # A sealed row is counted and dropped before its shape is looked at, so it cannot stop the run.
+        if is_cut_row(kind, t_ms):
+            n_rows += 1
+            cut += 1
+            continue
         if kind == "funding" and len(fields) < FUNDING_MIN_FIELDS:
             raise ValueError(
                 f"{label} line {line_no}: expected at least {FUNDING_MIN_FIELDS} fields, got {len(fields)}"
@@ -345,9 +358,6 @@ def read_archive_file(path: Path, label: str, kind: str) -> FileRead:
                 f"{label} line {line_no}: expected at least {METRICS_MIN_FIELDS} fields, got {len(fields)}"
             )
         n_rows += 1
-        if is_cut_row(kind, t_ms):
-            cut += 1
-            continue
         times.append(t_ms)
         if kind == "funding":
             intervals.append(_interval_hours(fields[1]))
@@ -470,7 +480,7 @@ def build_funding(read: InputRead, perp1d: np.ndarray, perp1h: np.ndarray) -> tu
         figures: dict[str, Any] = {
             "rows": 0,
             "offGrid": None,
-            "duplicates": 0,
+            "duplicates": None,
             "firstUtc": None,
             "lastUtc": None,
             "firstDate": None,
@@ -734,6 +744,7 @@ def _pull_summary(plan: PullPlan, results: Sequence[dict[str, Any]]) -> dict[str
         "headerNotNameLine": sum(s["headerNotNameLine"] for _, s in stats),
         "filesWithHeader": with_header,
         "filesWithoutHeader": opened - with_header,
+        "symbolsSealedOnly": len(plan.symbols - plan.early_symbols),
     }
     if plan.pull_id == METRICS_PULL_ID:
         if stored is None:
@@ -796,6 +807,15 @@ def _core3_table(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     return {"latestFirstYear": _year_buckets(latest), "missing": missing}
 
 
+def _interval_key_order(key: str) -> tuple[int, int]:
+    """Whole hours in increasing order, then "other", then "null"."""
+    if key == "null":
+        return (2, 0)
+    if key == "other":
+        return (1, 0)
+    return (0, int(key))
+
+
 def _funding_summary(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
     sets: Counter[str] = Counter()
     gaps = {"a": 0, "b": 0, "c": 0}
@@ -805,7 +825,7 @@ def _funding_summary(records: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
         fig = rec["inputs"]["funding"]
         if fig["rows"] == 0:
             continue
-        keys = sorted(fig["intervalHoursSeen"], key=lambda k: (k == "null", float(k) if k != "null" else 0.0))
+        keys = sorted(fig["intervalHoursSeen"], key=_interval_key_order)
         sets["{" + ", ".join(keys) + "}"] += 1
         for target, source in ((gaps, fig["gaps"]), (gaps_1h, fig["gaps1h"])):
             if source is not None:
@@ -1065,9 +1085,10 @@ def _setup(args: argparse.Namespace) -> tuple[dict[str, PullPlan], list[str], tu
     included = included_symbols(classes)
     pulls_dir = Path(args.pulls)
     plans = {spec.pull_id: plan_pull(pulls_dir, spec.pull_id) for spec in INPUTS}
-    # CHOICE: the symbols are the union of every manifest's symbols and the included symbols, so a symbol with no file
-    # before 2025 in any pull still has its row of zeros.
-    symbols = sorted(set().union(*(p.symbols for p in plans.values())) | set(included))
+    # CHOICE: the symbols are the union of the symbols that have a file before the end of exploration in some pull and
+    # the included symbols. A symbol whose files all start at or after it is never named: each pull only counts them in
+    # `symbolsSealedOnly`.
+    symbols = sorted(set().union(*(p.early_symbols for p in plans.values())) | set(included))
     return plans, symbols, included
 
 
@@ -1134,6 +1155,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             hashes.append((str(out / name), hashlib.sha256(data).hexdigest()))
     except (ValueError, OSError, zipfile.BadZipFile) as exc:
         print(f"error: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 2
+    except (zlib.error, EOFError, ArithmeticError, RuntimeError) as exc:
+        # A corrupt or truncated stream, an unsupported compression, an encrypted entry (`NotImplementedError` and
+        # `RuntimeError`), a field that overflows, a crashed worker (`BrokenProcessPool` is a `RuntimeError`). Only the
+        # class is printed: the message of these may come from the data.
+        name = "zlib.error" if isinstance(exc, zlib.error) else type(exc).__name__
+        print(f"error: {name}", file=sys.stderr)
         return 2
     lines = _stdout_lines(doc, monthly, args.classes, len(included), hashes, time.monotonic() - started)
     print("\n".join(lines))

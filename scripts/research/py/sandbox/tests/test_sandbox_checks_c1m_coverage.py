@@ -6,12 +6,15 @@ Every tree here is synthetic and lives under `tmp_path`. No real pull, export or
 from __future__ import annotations
 
 import csv
+import io
 import json
 import os
 import re
 import shutil
 import zipfile
+import zlib
 from collections.abc import Sequence
+from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -256,6 +259,8 @@ def test_1_grid_gaps_exact_figures(capsys: pytest.CaptureFixture[str], tmp_path:
     assert single["firstUtc"] == single["lastUtc"] == "2024-01-01T07:00:00Z"
     empty = symbols["BBBUSDT"]["inputs"]["perp1h"]
     assert empty["rows"] == 0
+    assert empty["offGrid"] is None
+    assert empty["duplicates"] is None
     assert all(empty[k] is None for k in ("firstDate", "lastDate", "days", "fullDays", "missingSteps"))
 
 
@@ -473,6 +478,25 @@ def test_5_unreadable_file_is_a_hard_error(capsys: pytest.CaptureFixture[str], t
         path.chmod(0o600)
     assert run.code == 2
     assert run.stderr.startswith("error: PermissionError")
+
+
+def test_5_permission_error_without_file_modes(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base = tmp_path / "perm"
+    base.mkdir()
+    day = ms(2024, 3, 1)
+    pulls = build_tree(base, {"um-metrics": [F("ETHUSDT", "2024-03-01", metrics_text([day + STEP_5M]))]})
+    classes = write_classes(base / "c.json")
+
+    def refuse(*args: Any, **kwargs: Any) -> None:
+        raise PermissionError(13, "Permission denied", str(args[0]))
+
+    monkeypatch.setattr(zipfile, "ZipFile", refuse)
+    run = run_cli(capsys, pulls, base / "out", classes)
+    assert run.code == 2
+    assert run.stderr.startswith("error: PermissionError")
+    assert run.stdout == ""
 
 
 # ---- 6. funding gaps against two spans ----
@@ -712,27 +736,33 @@ def test_10_out_that_holds_a_file_is_refused(capsys: pytest.CaptureFixture[str],
 # ---- 11. stdout ----
 
 
+_NAME = r"[A-Za-z_][A-Za-z0-9_ ]*"
+_PULL = r"(um-funding|um-1h|um-1d|spot-1h|spot-1d|um-metrics)"
+_INTERVAL_SET = r"\{(\d{1,2}|other|null)(, (\d{1,2}|other|null))*\}=\d+"
+_KIND_COUNT = r"(same|stripped|none)=\d+"
+_MULT_COUNT = r"(\d+|none)=\d+"
 _ALLOWED_LINES = [
     r"metrics header check: (match|MISMATCH|NO HEADER), files with another header \d+",
-    r"(um-funding|um-1h|um-1d|spot-1h|spot-1d|um-metrics): files \d+, opened \d+, "
-    r"not opened \(named 2025-01 or later\) "
+    rf"{_PULL}: files \d+, opened \d+, not opened \(named 2025-01 or later\) "
     r"\d+, locked not read \d+, rows cut at the seal \d+, manifest rows differ \d+",
-    r"header (um-funding|um-1h|um-1d|spot-1h|spot-1d|um-metrics): .+, opened files with a header \d+, without \d+",
-    r"locked names: .+",
+    rf"header {_PULL}: (none|not printed|{_NAME}(,{_NAME})*), opened files with a header \d+, without \d+",
+    r"locked names: AERGOUSDT-metrics-2024-12-31\.zip, LITUSDT-metrics-2024-12-31\.zip, "
+    r"SXPUSDT-metrics-2024-12-31\.zip",
     r"",
-    r"inputs, counted over the included symbols .*",
-    r"funding interval sets: .*",
+    r"inputs, counted over the included symbols \(a spot input is that of the name-rule spot symbol\)",
+    rf"funding interval sets: ({_INTERVAL_SET}(, {_INTERVAL_SET})*)?",
     r"funding gaps \(perp 1[dh] span\): a \d+, b \d+, c \d+",
     r"funding no interval \d+, too close \d+",
-    r"spot mapping by (kind|multiplier): .*",
+    rf"spot mapping by kind: ({_KIND_COUNT}(, {_KIND_COUNT})*)?",
+    rf"spot mapping by multiplier: ({_MULT_COUNT}(, {_MULT_COUNT})*)?",
     r"monthly table, included symbols with at least 20 days in the month",
-    r"start table, first year .*",
+    r"start table, first year of each input and the latest first year of perp1d, funding and metrics",
     r"core3 missing one of the three inputs: \d+",
-    r"classes: .+",
+    r"classes: \S+",
     r"symbols counted \d+",
-    r".+/(coverage\.json|coverage\.csv|monthly\.csv|monthly_by_symbol\.csv|pairs\.csv) sha256 [0-9a-f]{64}",
+    r"\S+/(coverage\.json|coverage\.csv|monthly\.csv|monthly_by_symbol\.csv|pairs\.csv) sha256 [0-9a-f]{64}",
     r"elapsed \d+\.\d",
-    r"\| .+ \|",
+    r"(\| ([A-Za-z0-9_ -]+|n/a) )+\|",
 ]
 
 
@@ -740,6 +770,8 @@ def test_11_stdout_holds_only_the_listed_lines(capsys: pytest.CaptureFixture[str
     start = ms(2024, 1, 1)
     files = _discipline_files(PRICE_TEXT)
     files["um-1h"] = [*files["um-1h"], F("1000SHIBUSDT", "2024-01", kline_text(hours(start, 24), PRICE_TEXT))]
+    odd = [(start, "0.00012345"), (start + 8 * HOUR, "7.5"), (start + 16 * HOUR, "8")]
+    files["um-funding"] = [*files["um-funding"], F("ETHUSDT", "2024-01", funding_text(odd, rate=PRICE_TEXT))]
     run = go(capsys, tmp_path, files, extra_kept=("1000SHIBUSDT",))
     assert run.code == 0, run.stderr
     for line in run.stdout.splitlines():
@@ -752,6 +784,9 @@ def test_11_stdout_holds_only_the_listed_lines(capsys: pytest.CaptureFixture[str
     everything = run.stdout + "".join(run.outputs().values())
     assert PRICE_TEXT not in everything
     assert NUMBER_TEXT not in everything
+    assert "0.00012345" not in everything
+    assert "7.5" not in everything
+    assert "funding interval sets: {8, other}=1, {8}=1" in run.stdout
     assert len([ln for ln in run.stdout.splitlines() if ln.startswith("| 20")]) == 60
 
 
@@ -814,15 +849,36 @@ def test_14_a_spot_symbol_with_only_a_2025_file_is_not_a_pair(
             F("NEWUSDT", "2024-01", kline_text([jan1])),
             F("1000PEPEUSDT", "2024-01", kline_text([jan1])),
         ],
-        "spot-1d": [F("NEWUSDT", "2025-01", b"not a zip"), F("PEPEUSDT", "2025-01-01", b"not a zip")],
+        "spot-1d": [
+            F("NEWUSDT", "2025-01", b"not a zip"),
+            F("PEPEUSDT", "2025-01-01", b"not a zip"),
+            F("SEALSPOTUSDT", "2025-03", b"not a zip"),
+        ],
         "spot-1h": [F("NEWUSDT", "2025-02", b"not a zip")],
+        "um-1h": [F("SEALPERPUSDT", "2025-06", b"not a zip")],
+        "um-funding": [F("SEALFUNDUSDT", "2025-03", b"not a zip")],
+        "um-metrics": [F("SEALMETUSDT", "2025-01-01", b"not a zip")],
     }
     run = go(capsys, tmp_path, files)
     assert run.code == 0, run.stderr
     pairs = {r["perp"]: r for r in run.rows("pairs.csv")}
     assert (pairs["NEWUSDT"]["mapKind"], pairs["NEWUSDT"]["spotSymbol"]) == ("none", "")
     assert (pairs["1000PEPEUSDT"]["mapKind"], pairs["1000PEPEUSDT"]["spotSymbol"]) == ("none", "")
-    assert run.doc()["pulls"]["spot-1d"]["filesNotOpened"] == 2
+    assert run.doc()["pulls"]["spot-1d"]["filesNotOpened"] == 3
+    # A name that only the sealed span lists is counted per pull and written nowhere: not a record, not a row.
+    everything = run.stdout + run.stderr + "".join(run.outputs().values())
+    assert "SEAL" not in everything
+    assert re.search(r"(?<![0-9A-Z])PEPEUSDT", everything) is None
+    assert set(run.doc()["symbols"]) == {*REQUIRED_COINS, "NEWUSDT", "1000PEPEUSDT"}
+    counts = {pull: run.doc()["pulls"][pull]["symbolsSealedOnly"] for pull in PULL_IDS}
+    assert counts == {
+        "um-funding": 1,
+        "um-1h": 1,
+        "um-1d": 0,
+        "spot-1h": 1,
+        "spot-1d": 3,
+        "um-metrics": 1,
+    }
 
 
 # ---- 15. the threshold of 20 days ----
@@ -990,3 +1046,132 @@ def test_17_a_later_line_that_is_not_a_time_is_a_hard_error(capsys: pytest.Captu
     assert run.stderr.startswith("error: ValueError")
     assert "line 3" in run.stderr
     assert "417.31" not in run.stderr
+
+
+# ---- 18. review fixes: the interval field, the cut before the shape, read failures ----
+
+
+def test_18_the_interval_field_is_never_echoed(capsys: pytest.CaptureFixture[str], tmp_path: Path) -> None:
+    start = ms(2024, 1, 1)
+    fields = {
+        "BTCUSDT": "0.00012345",
+        "ETHUSDT": "7.5",
+        "BNBUSDT": "0",
+        "SOLUSDT": "-3",
+        "XRPUSDT": "25",
+        "ADAUSDT": "123456789012",
+        "DOGEUSDT": "24",
+        "AVAXUSDT": "1",
+        "LINKUSDT": "",
+    }
+    files = {
+        "um-funding": [
+            F(symbol, "2024-01", funding_text([(start + i * 8 * HOUR, field) for i in range(3)]))
+            for symbol, field in fields.items()
+        ]
+    }
+    run = go(capsys, tmp_path, files)
+    assert run.code == 0, run.stderr
+    everything = run.stdout + run.stderr + "".join(run.outputs().values())
+    for text in ("0.00012345", "7.5", "123456789012"):
+        assert text not in everything
+    seen = {s: run.doc()["symbols"][s]["inputs"]["funding"]["intervalHoursSeen"] for s in fields}
+    assert seen["BTCUSDT"] == seen["ETHUSDT"] == seen["BNBUSDT"] == seen["SOLUSDT"] == {"other": 3}
+    assert seen["XRPUSDT"] == seen["ADAUSDT"] == {"other": 3}
+    assert seen["DOGEUSDT"] == {"24": 3}
+    assert seen["AVAXUSDT"] == {"1": 3}
+    assert seen["LINKUSDT"] == {"null": 3}
+    assert "funding interval sets: {1}=1, {24}=1, {null}=1, {other}=6" in run.stdout
+
+
+def test_18_a_sealed_row_with_too_few_fields_cannot_stop_the_run(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    last = ms(2024, 12, 31)
+    times = [last + i * STEP_5M for i in range(1, 288)]
+    metrics = metrics_text(times) + "2025-01-01 00:00:00,SYM,1\n"
+    funding = funding_text([(ms(2024, 12, 31, 16), "8")]) + f"{ms(2024, 12, 31, 23, 59, 59) + 999}\n"
+    files = {
+        "um-metrics": [F("BTCUSDT", "2024-12-31", metrics)],
+        "um-funding": [F("BTCUSDT", "2024-12", funding)],
+    }
+    run = go(capsys, tmp_path, files)
+    assert run.code == 0, run.stderr
+    assert run.doc()["pulls"]["um-metrics"]["cutRows"] == 1
+    assert run.doc()["pulls"]["um-funding"]["cutRows"] == 1
+    assert run.doc()["pulls"]["um-metrics"]["manifestRowsDiffer"] == 0
+    assert run.doc()["pulls"]["um-funding"]["manifestRowsDiffer"] == 0
+    assert run.doc()["symbols"]["BTCUSDT"]["inputs"]["metrics"]["rows"] == 287
+    assert run.doc()["symbols"]["BTCUSDT"]["inputs"]["funding"]["rows"] == 1
+
+
+def test_18_a_short_row_before_the_seal_is_still_a_hard_error(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    text = metrics_text([ms(2024, 2, 1) + STEP_5M]) + "2024-02-01 00:10:00,SYM,1\n"
+    run = go(capsys, tmp_path, {"um-metrics": [F("BTCUSDT", "2024-02-01", text)]})
+    assert run.code == 2
+    assert run.stderr.startswith("error: ValueError")
+    assert "line 3" in run.stderr
+
+
+def _corrupt_deflate_zip() -> bytes:
+    text = "\n".join(f"{ms(2024, 1, 1) + i * HOUR},{i * 7919 % 1000},{i * 104729 % 997}" for i in range(2000))
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr("a.csv", text)
+    data = bytearray(buffer.getvalue())
+    for i in range(45, 53):
+        data[i] ^= 0xFF
+    return bytes(data)
+
+
+def test_18_a_corrupt_stream_exits_2_with_the_class_only(capsys: pytest.CaptureFixture[str], tmp_path: Path) -> None:
+    blob = _corrupt_deflate_zip()
+    with pytest.raises(zlib.error), zipfile.ZipFile(io.BytesIO(blob)) as zf:
+        zf.read("a.csv")
+    run = go(capsys, tmp_path, {"um-1d": [F("BTCUSDT", "2024-01", blob)]})
+    assert run.code == 2
+    assert run.stderr == "error: zlib.error\n"
+    assert run.stdout == ""
+
+
+def test_18_an_interval_field_that_overflows_exits_2(capsys: pytest.CaptureFixture[str], tmp_path: Path) -> None:
+    start = ms(2024, 1, 1)
+    files = {"um-funding": [F("BTCUSDT", "2024-01", funding_text([(start, "1e308"), (start + 8 * HOUR, "8")]))]}
+    run = go(capsys, tmp_path, files)
+    assert run.code == 2
+    assert run.stderr == "error: OverflowError\n"
+    assert "1e308" not in run.stderr
+
+
+@pytest.mark.parametrize(
+    ("make", "name"),
+    [
+        (lambda: EOFError("secret417.31"), "EOFError"),
+        (lambda: NotImplementedError("secret417.31"), "NotImplementedError"),
+        (lambda: RuntimeError("secret417.31"), "RuntimeError"),
+        (lambda: zlib.error("secret417.31"), "zlib.error"),
+        (lambda: ZeroDivisionError("secret417.31"), "ZeroDivisionError"),
+        (lambda: BrokenProcessPool("secret417.31"), "BrokenProcessPool"),
+    ],
+)
+def test_18_other_read_failures_print_only_their_class(
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    make: Any,
+    name: str,
+) -> None:
+    base = tmp_path / "fail"
+    base.mkdir()
+    pulls = build_tree(base, {"um-1d": [F("BTCUSDT", "2024-01", kline_text([ms(2024, 1, 1)]))]})
+    classes = write_classes(base / "c.json")
+
+    def fail(*args: Any, **kwargs: Any) -> None:
+        raise make()
+
+    monkeypatch.setattr(cov, "read_archive_file", fail)
+    run = run_cli(capsys, pulls, base / "out", classes)
+    assert run.code == 2
+    assert run.stderr == f"error: {name}\n"
