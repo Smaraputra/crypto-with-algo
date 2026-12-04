@@ -25,7 +25,11 @@ Artifacts (brief 31d2, spec correction 7). The book lines and the single-coin li
 Each group is written under a `.partial` name, read back and checked, then renamed. `write_artifacts` writes all six
 as the last step that can fail, and any failure (a SIGTERM included) removes every partial and final file. The two
 family-wide views of X1 (the family-wise share and the label permutation) are not part of this module: the
-specification decides later whether C1m has them. There is no `--timing` command.
+specification decides later whether C1m has them.
+
+The column `exitSignalIdx` of `single-trades.parquet` (M1's column, written as it comes from `measures.rule_trades`)
+is the bar row of the day the exit signal fired. When that day has no bar it holds the run's last in-state row instead
+(spec correction 6b). The scan builder does not read it: the scan reads the fills and the series only.
 
 `sandbox.runner` runs the study. Look at the inputs first, from `scripts/research/py`. `--preflight` prints the counts
 of the declaration, of the universe and of the data (per month and universe the coins with a rank and with each
@@ -38,6 +42,15 @@ about as long as `plan`), computes no position and no return, and prints no pric
 
 The environment variable C1M_WORKERS (default 1, at most 6) sets the number of worker processes of the book part. The
 config has no key for it, and it changes no result. The registered study itself is only run by the runner.
+
+`--timing` scores a sample of lines on a SYNTHETIC panel of the real panel's shape (it starts on 2017-01-01, so that
+2,900 days end before 2025-01-01), writes the six artifacts of the sample into an empty folder, prints the seconds of
+each part, the peak memory and the projected size of the six files of the whole run on 1,827 and on 3,000 days, and
+deletes the artifacts. It reads no pull and prints no figure of a cell. The daily inputs of layer 2 are built directly
+from arrays (open interest, log-ratio sums and counts, spot closes), so the 5-minute rows of layer 1 are not read or
+aggregated by it (see `timing_inputs`). Its last line is `PROJECTED_TOTAL_BYTES <n>`, the projection on the real span:
+
+    python -m sandbox.studies.c1m_carry_positioning --timing --out TEMP_DIR [--lines N] [--days D] [--coins C]
 """
 
 from __future__ import annotations
@@ -48,6 +61,7 @@ import json
 import math
 import os
 import re
+import resource
 import signal
 import sys
 import threading
@@ -205,9 +219,10 @@ PARQUET_COMPRESSION = "zstd"
 CONSISTENCY_TOL = 1e-12
 # CHOICE: copies of X1's constants of the artifact check (`x1_cross_section.PARTIAL_SUFFIX`, `PARQUET_COMPRESSION`,
 # `CONSISTENCY_TOL`, `FUNDING_CHECK_STRIDE`, `FUNDING_CHECK_SEED` and `FUNDING_CHECK_LIMIT_SECONDS`, `HOUR_MS`). The
-# stride is 1: every line with a figure is checked against the raw settlements of the pull. X1's timing command printed
-# the seconds of that check and moved to a seeded sample of one line in 10 above 300 s; C1m has no timing command, so
-# the stride stays 1 and the sample code (`_funding_sample`) is kept, and a test ties each constant to X1's.
+# stride is 1: every line with a figure is checked against the raw settlements of the pull. The timing command prints
+# the seconds of that check, scaled to the whole run, and notes it above 300 s (X1 moved to a seeded sample of one line
+# in 10 then): the stride stays 1 until the research lead decides, the sample code (`_funding_sample`) is kept, and a
+# test ties each constant to X1's.
 FUNDING_CHECK_STRIDE = 1
 FUNDING_CHECK_SEED = 5_150_707
 FUNDING_CHECK_LIMIT_SECONDS = 300
@@ -1803,6 +1818,12 @@ def check_book_artifacts(
     `_rebuild_line` (the delay-0 cells' tested columns from their twin books too), and a delay-1 line must start on the
     day of its delay-0 line. The funding rows of every book are re-derived from the raw settlements of the pull for
     every line (`FUNDING_CHECK_STRIDE` 1) or a seeded sample of one in the stride.
+
+    What this check does NOT do: it does not re-derive the stored weights from the scores (`run_book` of the restricted
+    `signal_matrix`). An error shared by the scorer and the writer, in `decl.carrier` or in `signal_matrix` say, is the
+    declaration tests' job (and `features.parquet` lets a reader re-derive the scores). A drift between the writer and
+    the scorer is caught another way: the series rebuilt from the stored books must equal the arrays of the result,
+    which the scorer made by a separate path (`c1m_cells.score_book_cell`).
     """
     ids = _line_ids(cells, control_list)
     if len(ids) != len(scored):
@@ -1967,11 +1988,13 @@ def _single_table(frame: pd.DataFrame, schema: pa.Schema, where: str) -> pa.Tabl
 def _refuse_sealed_single(line: c1m_single.SingleLine) -> None:
     """Refuse a line with a day, an entry or an exit in the sealed span. The exit of a trade marked open at the end is
     the close of the last bar, which is the end instant itself when the last bar is 2024-12-31, so an exit may equal
-    `EXPLORE_END_MS` and no entry or day may."""
+    `EXPLORE_END_MS` for a trade with `markedOpen` true and for no other trade, and no entry or day may."""
     _refuse_sealed_days(line.daily["day"].to_numpy(dtype=np.int64), f"{line.line_id} daily")
     if len(line.trades_frame):
         _refuse_sealed_days(line.trades_frame["entryTime"].to_numpy(dtype=np.int64), f"{line.line_id} trades")
-        if int(line.trades_frame["exitTime"].max()) > EXPLORE_END_MS:
+        exits = line.trades_frame["exitTime"].to_numpy(dtype=np.int64)
+        marked = line.trades_frame["markedOpen"].to_numpy(dtype=bool)
+        if ((exits > EXPLORE_END_MS) | ((exits == EXPLORE_END_MS) & ~marked)).any():
             raise ArtifactError(f"{line.line_id} trades: an exit lies after 2025-01-01, the sealed span is not written")
 
 
@@ -1996,9 +2019,11 @@ def write_single_artifacts(
 
     # CHOICE: `observed` is an optional keyword the brief's signature does not name: the baseline has no reported
     # figure, and the rows of a line are checked against the trades in any case.
-    The files are written under a `.partial` name, read back and checked with `check_single_artifacts`, and only then
-    renamed. On any failure (an interrupt or a SIGTERM included) every partial and final name of the two is removed.
-    With `keep` false the files are deleted after the check.
+    The trade column `exitSignalIdx` is written as `measures.rule_trades` gives it: the bar row of the day the exit
+    signal fired, and when that day has no bar the run's last in-state row (spec correction 6b). The scan builder does
+    not read it. The files are written under a `.partial` name, read back and checked with `check_single_artifacts`,
+    and only then renamed. On any failure (an interrupt or a SIGTERM included) every partial and final name of the two
+    is removed. With `keep` false the files are deleted after the check.
     """
     ids = [line.line_id for line in lines_scored]
     if len(set(ids)) != len(ids):
@@ -2097,6 +2122,26 @@ def _frame_equals(table: pa.Table, frame: pd.DataFrame, schema: pa.Schema, where
             raise ArtifactError(f"{where}: column {field_.name} differs from the result")
 
 
+def _agree(mine: np.ndarray, theirs: np.ndarray) -> bool:
+    """Every element pair passes `math.isclose` with M1's tolerances (`CONSISTENCY_REL_TOL`, `CONSISTENCY_ABS_TOL`), the
+    rule of M1's `_check_daily` and of the scan: `|a - b| <= max(rel * max(|a|, |b|), abs)` for finite values, or
+    `a == b` (two equal infinities are close, an infinity is not close to a finite value). A NaN is never close to
+    anything, and shapes that differ are not close.
+
+    # CHOICE: the elementwise vector form of `math.isclose` (the scan's `_agree`, which is private to the scan). A test
+    # ties it to `math.isclose` pair by pair. `np.allclose` is not used: it measures against `|b|` alone and adds the
+    # absolute tolerance, so it is not the same rule.
+    """
+    a = np.asarray(mine, dtype=np.float64)
+    b = np.asarray(theirs, dtype=np.float64)
+    if a.shape != b.shape:
+        return False
+    bound = np.maximum(CONSISTENCY_REL_TOL * np.maximum(np.abs(a), np.abs(b)), CONSISTENCY_ABS_TOL)
+    with np.errstate(invalid="ignore"):
+        close = np.isfinite(a) & np.isfinite(b) & (np.abs(a - b) <= bound)
+    return bool(np.all((a == b) | close))
+
+
 def _check_trades_on_bars(segment: c1m_single.Segment, symbol: str, rows: pd.DataFrame, where: str) -> None:
     """Rebuild what a coin's stored trades must say from its bars: the fills, the prices, the gross, and no run without
     exposure (an entry and an exit on the same open, spec correction 6c)."""
@@ -2133,9 +2178,7 @@ def _check_trades_on_bars(segment: c1m_single.Segment, symbol: str, rows: pd.Dat
     ):
         raise ArtifactError(f"{where}: the fills do not equal the coin's bars at the entry and exit rows")
     gross = rows["gross"].to_numpy(dtype=np.float64)
-    if not np.allclose(
-        gross, sign * np.log(exit_price / entry_price), rtol=CONSISTENCY_REL_TOL, atol=CONSISTENCY_ABS_TOL
-    ):
+    if not _agree(gross, sign * np.log(exit_price / entry_price)):
         raise ArtifactError(f"{where}: the gross of a trade is not its sign times the log of exit over entry price")
     _refuse_sealed_days(entry_time, where)
     if int(exit_time.max()) > EXPLORE_END_MS:
@@ -2241,12 +2284,7 @@ def check_single_artifacts(
             ) or not np.array_equal(rebuilt["bars"].to_numpy(), stored["bars"].to_numpy(dtype=np.int32)):
                 raise ArtifactError(f"{where}: the days or the bar counts of {daily_path.name} differ from the trades")
             for column in ("gross", "cost", "net", "longNet", "shortNet"):
-                if not np.allclose(
-                    rebuilt[column].to_numpy(),
-                    stored[column].to_numpy(dtype=np.float64),
-                    rtol=CONSISTENCY_REL_TOL,
-                    atol=CONSISTENCY_ABS_TOL,
-                ):
+                if not _agree(rebuilt[column].to_numpy(), stored[column].to_numpy(dtype=np.float64)):
                     raise ArtifactError(f"{where}: {column} of {daily_path.name} differs from the one the trades give")
             funding = segment.funding[symbol]
             core = trades[["sign", "entryTime", "exitTime"]]
@@ -2263,6 +2301,9 @@ def check_single_artifacts(
                 raise ArtifactError(f"{where}: the funding of a trade differs from the one the raw settlements give")
             if funding is not None and len(funding) and len(trades):
                 own = _settled_funding(trades, funding)
+                # CHOICE: not an M1 consistency comparison (`_agree`): the cumulative sum of the rounded settlements
+                # differs from `trade_funding` by rounding of the order of 1e-14, which M1's absolute tolerance
+                # (1e-15) would refuse.
                 if not np.allclose(own[covered], paid[covered], rtol=1e-9, atol=1e-12):
                     raise ArtifactError(f"{where}: fundingPaid is not the sum of the settlements of the trade")
             funding_trades += len(trades)
@@ -3090,22 +3131,707 @@ def run_preflight(config_path: str, write: Callable[[str], None]) -> int:
     return 0 if matches else 1
 
 
+# 10. Timing command (build brief 31d3, spec "Size and run time" and engine part 9)
+
+# CHOICE: copies of X1's constants (`x1_cross_section.SIZE_LIMIT_BYTES`, `REAL_DAYS`, `PROJECTED_DAYS`,
+# `TIMING_START_DAY`, `TIMING_DAYS`, `TIMING_COINS`), tied to the originals by a test. The limit is the size check of
+# build brief 28b2: above it the format goes back to the research lead.
+SIZE_LIMIT_BYTES = 40 * 10**9
+# The real panel, 2020-01-01 to 2024-12-31 inclusive, holds 1,827 days. The limit is judged on it, and the brief's
+# "about 3,000 days" is projected too, as a second figure.
+REAL_DAYS = 1_827
+PROJECTED_DAYS = (REAL_DAYS, 3_000)
+# A day number since 1970-01-01: 2017-01-01. 2,900 days from it end on 2024-12-09, before the end of exploration.
+TIMING_START_DAY = 17_167
+TIMING_DAYS = 2_900
+TIMING_COINS = 400
+# Not a registered seed (`decl.SEEDS_IN_USE`, the module and sign seeds, the calibration seed): the timing panel only
+# has to have the shape of the real one. A test refuses a collision.
+TIMING_SEED = 515_152
+# CHOICE: the shortest panel and the fewest coins the command accepts. The ten signal coins are always in the panel, so
+# 11 coins is the least that leaves a coin outside them, and 40 days is the least on which a one-day book can hold.
+TIMING_MIN_DAYS = 40
+TIMING_MIN_COINS = len(book.COIN_SLIPPAGE_BPS) + 1
+TIMING_MIN_LINES = 4
+# CHOICE: the lookbacks that size the book artifacts: the shortest (the fastest signal and so the largest turnover) and
+# the longest (the one where `fdelta` and `bchg` take the one-lag branch of D14 and so hold two books, not four). A
+# `rev` book is the mirror of the `mom` book with the same rows (a test shows it), so only `mom` is sampled.
+SIZE_SAMPLE_LOOKBACKS = (1, 30)
+# CHOICE: the single-coin cells that size its files: for each of the 7 signals one cell at L = 1, q = 80 following
+# and one at L = 7, q = 90 fading, each at both delays, so both levels, both directions and both lookbacks are in the
+# sample.
+SINGLE_SAMPLE_CELLS = ((1, 80, "follow"), (7, 90, "fade"))
+SINGLE_COINS = tuple(sorted(book.COIN_SLIPPAGE_BPS))
+
+BookKind = tuple[str, int, int, int]  # (weights, H, U, delay)
+GroupKind = tuple[str, int, int]  # (weights, H, U)
+SingleKind = tuple[int, int]  # (q, delay)
+
+
+def _peak_memory_mb() -> tuple[float, float]:
+    """The peak resident memory of this process and of its largest finished child, in MB.
+
+    # CHOICE: copy of `x1_cross_section._peak_memory_mb` (an underscore name is not imported). A test ties the two on
+    # a faked `getrusage`.
+    """
+    # Linux reports kilobytes, macOS bytes.
+    scale = 1.0 / (1024.0 * 1024.0) if sys.platform == "darwin" else 1.0 / 1024.0
+    return (
+        resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * scale,
+        resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss * scale,
+    )
+
+
+def timing_panel(
+    n_coins: int, n_days: int, seed: int = TIMING_SEED, start_day: int = TIMING_START_DAY
+) -> tuple[book.Panel, dict[str, pd.DataFrame]]:
+    """A synthetic panel of the real panel's shape and one funding frame per coin (`time`, `rate`, `intervalHours`).
+
+    The coins are the ten signal coins, which live the whole panel (as the real ones do), and `n_coins - 10` others
+    named `S0001USDT` and on, with ragged listing dates: a listing day drawn uniformly over the first four fifths of the
+    panel, and a third of them ending after a life of 150 days or more. The symbols are ascending. The first day is
+    `start_day`. Daily log returns are independent with a standard deviation of 0.03. Funding is three settlements a
+    day, with small rates. Timing only: nothing here is a market.
+
+    # CHOICE: `x1_cross_section.timing_panel` draws a panel whose only whole-life coin is BTC and names its coins
+    # `S0001USDT` and on, so the single-coin part (which needs the ten signal coins as columns) cannot run on it.
+    """
+    if n_coins < TIMING_MIN_COINS:
+        raise ValueError(f"the panel needs at least {TIMING_MIN_COINS} coins: the ten signal coins and one other")
+    rng = np.random.default_rng(seed)
+    others = tuple(f"S{i:04d}USDT" for i in range(1, n_coins - len(SINGLE_COINS) + 1))
+    symbols = tuple(sorted((*SINGLE_COINS, *others)))
+    is_signal = np.array([s in SINGLE_COINS for s in symbols])
+    z = rng.standard_normal((n_days, n_coins)) * 0.03
+    close = np.exp(np.cumsum(z, axis=0))
+    opens = np.vstack([np.ones((1, n_coins)), close[:-1]])
+    top = np.maximum(opens, close) * (1.0 + np.abs(rng.normal(0.0, 0.01, (n_days, n_coins))))
+    bottom = np.minimum(opens, close) * (1.0 - np.abs(rng.normal(0.0, 0.01, (n_days, n_coins))))
+    size = np.exp(1.5 * rng.standard_normal(n_coins))
+    quote = close * size[None, :] * np.exp(0.5 * rng.standard_normal((n_days, n_coins)))
+    first = rng.integers(0, max(1, int(0.8 * n_days)), n_coins)
+    last = np.full(n_coins, n_days)
+    ends = rng.random(n_coins) < 0.33
+    life = rng.integers(min(150, n_days // 2), n_days, n_coins)
+    first[is_signal] = 0
+    ends[is_signal] = False
+    last[ends] = np.minimum(first[ends] + life[ends], n_days)
+    day = np.arange(n_days)[:, None]
+    present = (day >= first[None, :]) & (day < last[None, :])
+
+    def keep(a: np.ndarray) -> np.ndarray:
+        return np.where(present, a, np.nan)
+
+    panel = book.Panel(
+        days=(start_day + np.arange(n_days, dtype=np.int64)) * DAY_MS,
+        symbols=symbols,
+        open=keep(opens),
+        high=keep(top),
+        low=keep(bottom),
+        close=keep(close),
+        volume=keep(quote / close),
+        quote_volume=keep(quote),
+    )
+    times = (panel.days[:, None] + np.array([0, 8, 16], dtype=np.int64)[None, :] * HOUR_MS).ravel()
+    funding = {
+        symbol: pd.DataFrame(
+            {
+                "time": times,
+                "rate": rng.normal(0.00005, 0.0002, len(times)),
+                "intervalHours": np.full(len(times), 8.0),
+            }
+        )
+        for symbol in panel.symbols
+    }
+    return panel, funding
+
+
+def timing_inputs(panel: book.Panel, funding: Mapping[str, pd.DataFrame], seed: int = TIMING_SEED) -> feat.DailyInputs:
+    """The daily inputs of layer 2 for a timing panel, built from arrays.
+
+    The spot close is the perp close times a small noise, the multiplier is 1, the open interest a positive random walk,
+    each ratio column has 288 rows a day with a log-ratio sum of noise, and the funding sums and coverage come from
+    `c1m_features.funding_daily` on the frames (so that function IS run). NOT run, and so not timed: the 5-minute
+    metrics rows and their reader (`pulls.load_metrics`, `feat.coin_daily_metrics`, which turn 288 rows a day and coin
+    into the arrays built here), the spot frames and `spot_close_matrix`, the pairs file, and the readers of the `um-1d`
+    and `um-funding` pulls with `load_universe`. Layer 1 is Stage 0's and the preflight's work, and the registered run
+    does it once before any scoring.
+    """
+    rng = np.random.default_rng(seed + 1)
+    t_len, n = panel.open.shape
+    spot = panel.close * np.exp(rng.normal(0.0, 0.003, (t_len, n)))
+    oi = 1_000.0 * np.exp(np.cumsum(rng.normal(0.0, 0.05, (t_len, n)), axis=0))
+    lnsum = {c: rng.normal(0.0, 0.3, (t_len, n)) * float(decl.METRICS_ROWS_PER_DAY) for c in feat.RATIO_COLUMNS}
+    lncount = {c: np.full((t_len, n), decl.METRICS_ROWS_PER_DAY, dtype=np.int64) for c in feat.RATIO_COLUMNS}
+    daily_funding = feat.funding_daily(funding, panel)
+    return feat.DailyInputs(
+        panel=panel,
+        spot_close=spot,
+        multiplier=np.ones(n, dtype=np.float64),
+        oi=oi,
+        lnsum=lnsum,
+        lncount=lncount,
+        funding_sum=daily_funding.sums,
+        funding_ok=daily_funding.ok,
+    )
+
+
+def timing_market(panel: book.Panel, funding: Mapping[str, pd.DataFrame]) -> tuple[C1mMarket, float, float]:
+    """The market of a timing panel through `assemble_market` (the scores of the whole panel and of the signal coins),
+    and the seconds of the inputs and of the scores. The universe is a stand-in with no classes and no reader counters
+    (`score_*`, `book_prepared`, `single_segment` and the writers read its panel and its funding only)."""
+    started = time.perf_counter()
+    inputs = timing_inputs(panel, funding)
+    inputs_seconds = time.perf_counter() - started
+    universe = UniverseData(
+        panel=panel,
+        funding=funding,
+        coins={},
+        missing_bars=(),
+        no_rows_count=0,
+        unclassified_sealed_only=0,
+        reader_totals={},
+        classes_sha256="0" * 64,
+        exchange_info_sha256="0" * 64,
+    )
+    started = time.perf_counter()
+    market = assemble_market(universe, {}, inputs, {"rows": 0, "offGridRows": 0, "lockedDays": 0}, {})
+    return market, inputs_seconds, time.perf_counter() - started
+
+
+def grid_groups() -> tuple[GroupKind, ...]:
+    """The groups `(weights, H, U)` of the book grid, in order."""
+    return tuple(sorted({(c.weights, c.H, c.U) for c in decl.expand_book_cells()}))
+
+
+def size_sample_cells() -> tuple[tuple[decl.C1mCell, ...], tuple[decl.C1mSingleCell, ...]]:
+    """The cells that size the artifacts, each at delay 0 followed by its delay-1 partner, in the order that makes any
+    prefix cover the most kinds: the book cells vary by group first, then by signal, then by lookback (the shortest
+    first), and the single-coin cells vary by signal, then by cell of `SINGLE_SAMPLE_CELLS`.
+
+    Book: every group `(weights, H, U)` x every signal x `SIZE_SAMPLE_LOOKBACKS` x `mom` x both delays, 12 x 8 x 2 x 2 =
+    384 lines. Single-coin: 7 signals x `SINGLE_SAMPLE_CELLS` x both delays, 28 lines. Every line is a line of the grid.
+    """
+    book_cells: list[decl.C1mCell] = []
+    for length in SIZE_SAMPLE_LOOKBACKS:
+        for signal_name in decl.BOOK_SIGNALS:
+            for weights, hold, universe in grid_groups():
+                for delay in decl.DELAYS:
+                    book_cells.append(decl.C1mCell(signal_name, length, "mom", hold, universe, weights, delay))
+    single_cells = [
+        decl.C1mSingleCell(signal_name, length, level, direction, delay)
+        for (length, level, direction) in SINGLE_SAMPLE_CELLS
+        for signal_name in decl.SINGLE_SIGNALS
+        for delay in decl.DELAYS
+    ]
+    return tuple(book_cells), tuple(single_cells)
+
+
+def timing_sample(n_lines: int) -> tuple[tuple[decl.C1mCell, ...], tuple[decl.C1mSingleCell, ...]]:
+    """The first `n_lines` lines of the sizing sample, delay pairs together: book pair, single-coin pair, book pair, ...
+    until the single-coin pairs are used up, then the book pairs. An odd `n_lines` is rounded down to a whole pair.
+
+    Raises ValueError when `n_lines` is below `TIMING_MIN_LINES` (a book pair and a single-coin pair).
+    """
+    if n_lines < TIMING_MIN_LINES:
+        raise ValueError(f"--lines must be at least {TIMING_MIN_LINES}: a book pair and a single-coin pair")
+    book_all, single_all = size_sample_cells()
+    book_pairs = [book_all[i : i + 2] for i in range(0, len(book_all), 2)]
+    single_pairs = [single_all[i : i + 2] for i in range(0, len(single_all), 2)]
+    order: list[tuple[str, int]] = []
+    for k in range(max(len(book_pairs), len(single_pairs))):
+        if k < len(book_pairs):
+            order.append(("book", k))
+        if k < len(single_pairs):
+            order.append(("single", k))
+    book_out: list[decl.C1mCell] = []
+    single_out: list[decl.C1mSingleCell] = []
+    for kind, k in order[: n_lines // 2]:
+        if kind == "book":
+            book_out.extend(book_pairs[k])  # type: ignore[arg-type]
+        else:
+            single_out.extend(single_pairs[k])  # type: ignore[arg-type]
+    return tuple(book_out), tuple(single_out)
+
+
+@dataclass(frozen=True)
+class GridCounts:
+    """What the grid holds, to scale a sample to the whole run.
+
+    - `book_lines`: lines per `(weights, H, U, delay)`.
+    - `book_twins`: twin books per `(weights, H, U)` over the delay-0 lines (a delay-1 line has none).
+    - `single_lines`: single-coin lines per `(q, delay)`.
+    - `daily_lines`: lines and controls with rows in `daily.parquet` (every book line and every book control).
+    - `single_daily_lines`: lines with rows in `single-daily.parquet` (every single-coin line and the baseline).
+    """
+
+    book_lines: Mapping[BookKind, int]
+    book_twins: Mapping[GroupKind, int]
+    single_lines: Mapping[SingleKind, int]
+    daily_lines: int
+    single_daily_lines: int
+
+
+def grid_counts() -> GridCounts:
+    """The `GridCounts` of the declaration (`decl.trial_lines` and `decl.control_ids`)."""
+    book_lines: dict[BookKind, int] = {}
+    book_twins: dict[GroupKind, int] = {}
+    single_lines: dict[SingleKind, int] = {}
+    n_book = n_single = 0
+    for line in decl.trial_lines():
+        if isinstance(line, decl.C1mCell):
+            n_book += 1
+            key = (line.weights, line.H, line.U, line.delay)
+            book_lines[key] = book_lines.get(key, 0) + 1
+            group = (line.weights, line.H, line.U)
+            book_twins[group] = book_twins.get(group, 0) + len(expected_books(line)) - 1
+        else:
+            n_single += 1
+            single_key = (line.q, line.delay)
+            single_lines[single_key] = single_lines.get(single_key, 0) + 1
+    n_controls = sum(1 for c in decl.control_ids() if c != decl.SINGLE_BASELINE_ID)
+    return GridCounts(book_lines, book_twins, single_lines, n_book + n_controls, n_single + 1)
+
+
+@dataclass(frozen=True)
+class BookSample:
+    """The compressed bytes written for one book line with a figure: its own book and its twins, in each of the two
+    files, and the days of its series. `n_twins` is 0 for a delay-1 line."""
+
+    line_id: str
+    group: GroupKind
+    delay: int
+    n_twins: int
+    days: int
+    own_weights: int
+    own_funding: int
+    twin_weights: int
+    twin_funding: int
+
+
+@dataclass(frozen=True)
+class SingleSample:
+    """The bytes written for one single-coin line: its rows (line, coin and bar day) and bytes in the daily file, and
+    its rows and bytes in the trades file (0 and 0 when the line has no trade)."""
+
+    line_id: str
+    kind: SingleKind
+    daily_rows: int
+    daily_bytes: int
+    trade_rows: int
+    trade_bytes: int
+
+
+@dataclass(frozen=True)
+class FileRates:
+    """The rates of the files that depend on the shape of the run and not on a kind of line, measured on the sample:
+    `daily.parquet` bytes per line-day (all book lines and controls), `single-daily.parquet` bytes per row,
+    `features.parquet` bytes per coin-day, the bytes of the baseline's trades (a constant) and the number of coins of
+    the timing panel."""
+
+    daily_per_line_day: float
+    single_daily_per_row: float
+    features_per_coin_day: float
+    baseline_trade_bytes: int
+    coins: int
+
+
+@dataclass(frozen=True)
+class Projection:
+    """The projected bytes of each of the six files for the whole run on some days, their total, the lines that show the
+    arithmetic and the kinds that had no sample (estimated with the largest figure of the same delay: not a bound)."""
+
+    days: int
+    files: Mapping[str, int]
+    total: int
+    lines: tuple[str, ...]
+    missing: tuple[str, ...]
+
+
+def _group_sizes(path: Path, names: Sequence[str]) -> dict[tuple[str, ...], tuple[int, int]]:
+    """Key of each row group of a file written here to its rows and compressed bytes (groups of one key are added)."""
+    file = pq.ParquetFile(path)
+    meta = file.metadata
+    out: dict[tuple[str, ...], tuple[int, int]] = {}
+    for g, key in enumerate(_group_keys(file, names)):
+        rg = meta.row_group(g)
+        size = sum(rg.column(c).total_compressed_size for c in range(rg.num_columns))
+        rows, have = out.get(key, (0, 0))
+        out[key] = (rows + rg.num_rows, have + size)
+    return out
+
+
+def book_samples(
+    cells: Sequence[decl.C1mCell],
+    scored: Sequence[CellResult | ControlResult],
+    weights_path: Path,
+    funding_path: Path,
+) -> list[BookSample]:
+    """One `BookSample` per book line with a figure, from the two files the writer wrote (own book `cell`, twins
+    `twin-<lag>`). `scored` starts with the results of `cells`, in order."""
+    weights = _group_sizes(weights_path, ("cell", "book"))
+    funding = _group_sizes(funding_path, ("cell", "book"))
+    out: list[BookSample] = []
+    for cell, result in zip(cells, scored, strict=False):
+        if not _is_written_cell(result):
+            continue
+        line_id = decl.line_id(cell)
+        twins = expected_books(cell)[1:]
+        out.append(
+            BookSample(
+                line_id=line_id,
+                group=(cell.weights, cell.H, cell.U),
+                delay=cell.delay,
+                n_twins=len(twins),
+                days=len(result.days),  # type: ignore[arg-type]
+                own_weights=weights.get((line_id, BOOK_CELL), (0, 0))[1],
+                own_funding=funding.get((line_id, BOOK_CELL), (0, 0))[1],
+                twin_weights=sum(weights.get((line_id, name), (0, 0))[1] for name in twins),
+                twin_funding=sum(funding.get((line_id, name), (0, 0))[1] for name in twins),
+            )
+        )
+    return out
+
+
+def single_samples(
+    lines_scored: Sequence[c1m_single.SingleLine],
+    cells: Sequence[decl.C1mSingleCell],
+    daily_path: Path,
+    trades_path: Path,
+) -> list[SingleSample]:
+    """One `SingleSample` per single-coin cell of the sample (the baseline is not a cell), from the two files written.
+    `lines_scored` holds the lines of `cells` in order, then the baseline."""
+    daily = _group_sizes(daily_path, ("recordId",))
+    trades = _group_sizes(trades_path, ("recordId",))
+    out: list[SingleSample] = []
+    for cell, line in zip(cells, lines_scored, strict=False):
+        rows, size = daily.get((line.line_id,), (0, 0))
+        t_rows, t_size = trades.get((line.line_id,), (0, 0))
+        out.append(SingleSample(line.line_id, (cell.q, cell.delay), rows, size, t_rows, t_size))
+    return out
+
+
+def _largest(values: Mapping[Any, float], key: Any, fallback: Sequence[float]) -> tuple[float, bool]:
+    """`values[key]` when there is one, else the largest of `fallback` (and False for "had a sample")."""
+    if key in values:
+        return values[key], True
+    if not fallback:
+        raise ValueError("no sample of the kind and none of the same delay to estimate it from")
+    return max(fallback), False
+
+
+def project_bytes(
+    book_sample: Sequence[BookSample],
+    single_sample: Sequence[SingleSample],
+    counts: GridCounts,
+    rates: FileRates,
+    *,
+    days: int,
+) -> Projection:
+    """The projected size in bytes of each of the six files of the whole run on `days` days, and the lines that show the
+    arithmetic. A bound by kind, not a mean: the sample with the MOST bytes per day of its kind sets the figure.
+
+    - `weights.parquet` and `funding.parquet`: for each kind `(weights, H, U, delay)` the largest own-book bytes per
+      line-day among the samples of the kind times the lines of the kind in the grid times `days`, plus, for each group,
+      the largest twin bytes per twin-book-day among its delay-0 samples times the twin books of the group in the grid
+      times `days`.
+    - `daily.parquet`: `rates.daily_per_line_day` x `counts.daily_lines` x `days`.
+    - `single-daily.parquet`: `rates.single_daily_per_row` x `counts.single_daily_lines` x the coins x `days`.
+    - `single-trades.parquet`: for each kind `(q, delay)` the largest trade bytes per row of the daily file among the
+      samples times the lines of the kind times the coins times `days`, plus the baseline's own bytes.
+    - `features.parquet`: `rates.features_per_coin_day` x the coins of the timing panel x `days`.
+
+    A kind with no sample is estimated with the largest figure of the same delay (the largest of all twin figures for a
+    group) and named in `Projection.missing`: then the total is NOT a bound. A run with no sample at all of a delay or
+    with no delay-0 book line is refused with a ValueError.
+    """
+    if not book_sample:
+        raise ValueError("no book line of the sample has a figure: use more days or more lines")
+    if not single_sample:
+        raise ValueError("no single-coin line in the sample")
+    missing: list[str] = []
+    text: list[str] = []
+    own: dict[str, dict[BookKind, float]] = {"w": {}, "f": {}}
+    twin: dict[str, dict[GroupKind, float]] = {"w": {}, "f": {}}
+    for s in book_sample:
+        key: BookKind = (*s.group, s.delay)
+        for part, bytes_ in (("w", s.own_weights), ("f", s.own_funding)):
+            own[part][key] = max(own[part].get(key, 0.0), bytes_ / s.days)
+        if s.delay == 0 and s.n_twins:
+            for part, bytes_ in (("w", s.twin_weights), ("f", s.twin_funding)):
+                twin[part][s.group] = max(twin[part].get(s.group, 0.0), bytes_ / (s.n_twins * s.days))
+    files = {name: 0.0 for name in ARTIFACT_FILES}
+    for part, name in (("w", WEIGHTS_FILE), ("f", FUNDING_FILE)):
+        for kind in sorted(counts.book_lines):
+            fallback = [v for k, v in own[part].items() if k[3] == kind[3]]
+            rate, sampled = _largest(own[part], kind, fallback)
+            if not sampled and f"book {kind}" not in missing:
+                missing.append(f"book {kind}")
+            files[name] += rate * counts.book_lines[kind] * days
+        for group in sorted(counts.book_twins):
+            rate, sampled = _largest(twin[part], group, list(twin[part].values()))
+            if not sampled and f"twin {group}" not in missing:
+                missing.append(f"twin {group}")
+            files[name] += rate * counts.book_twins[group] * days
+        text.append(
+            f"{name}: {sum(counts.book_lines.values())} book lines and {sum(counts.book_twins.values())} twin books, "
+            f"{days} days = {files[name] / 1e9:.3f} GB"
+        )
+    files[DAILY_FILE] = rates.daily_per_line_day * counts.daily_lines * days
+    text.append(
+        f"{DAILY_FILE}: {rates.daily_per_line_day:.1f} bytes per line-day x {counts.daily_lines} lines x {days} days "
+        f"= {files[DAILY_FILE] / 1e9:.3f} GB"
+    )
+    coins = len(SINGLE_COINS)
+    files[SINGLE_DAILY_FILE] = rates.single_daily_per_row * counts.single_daily_lines * coins * days
+    text.append(
+        f"{SINGLE_DAILY_FILE}: {rates.single_daily_per_row:.1f} bytes per row x {counts.single_daily_lines} lines x "
+        f"{coins} coins x {days} days = {files[SINGLE_DAILY_FILE] / 1e9:.3f} GB"
+    )
+    per_row: dict[SingleKind, float] = {}
+    for t in single_sample:
+        if t.daily_rows:
+            per_row[t.kind] = max(per_row.get(t.kind, 0.0), t.trade_bytes / t.daily_rows)
+    trades = float(rates.baseline_trade_bytes)
+    for kind in sorted(counts.single_lines):
+        fallback = [v for k, v in per_row.items() if k[1] == kind[1]]
+        rate, sampled = _largest(per_row, kind, fallback)
+        if not sampled:
+            missing.append(f"single {kind}")
+        trades += rate * counts.single_lines[kind] * coins * days
+    files[SINGLE_TRADES_FILE] = trades
+    text.append(
+        f"{SINGLE_TRADES_FILE}: {sum(counts.single_lines.values())} lines x {coins} coins x {days} days at the largest "
+        f"bytes per daily row of each kind, plus {rates.baseline_trade_bytes} bytes of the baseline = "
+        f"{trades / 1e9:.3f} GB"
+    )
+    files[FEATURES_FILE] = rates.features_per_coin_day * rates.coins * days
+    text.append(
+        f"{FEATURES_FILE}: {rates.features_per_coin_day:.1f} bytes per coin-day x {rates.coins} coins x {days} days "
+        f"= {files[FEATURES_FILE] / 1e9:.3f} GB"
+    )
+    rounded = {name: int(round(value)) for name, value in files.items()}
+    return Projection(days, rounded, sum(rounded.values()), tuple(text), tuple(missing))
+
+
+def run_timing(out: Path, n_lines: int, n_days: int, n_coins: int, workers: int, write: Callable[[str], None]) -> int:
+    """Time a sample of lines on a synthetic panel and project the size of the six artifacts. No figure of a cell.
+
+    The folder `out` must be empty or absent. The sample is scored through `score_book_part` and `score_single_part`
+    (the functions `run` calls, on the market `timing_market` builds), its artifacts are written into `out` by
+    `write_artifacts` and measured, and the six files are deleted before the command returns. The prints: the seconds
+    of the inputs, the scores, the book part, the single-coin part and the artifacts (written and checked), the check
+    scaled to the whole run, the peak memory, and the projection of every file on the real span and on 3,000 days.
+    The last line is `PROJECTED_TOTAL_BYTES <n>` (the real span).
+
+    Returns 1 when the projection on the real span exceeds `SIZE_LIMIT_BYTES`, else 0.
+    """
+    if out.exists() and (not out.is_dir() or any(out.iterdir())):
+        raise ValueError("--out must be an empty folder or one that does not exist")
+    most_days = EXPLORE_END_MS // DAY_MS - TIMING_START_DAY
+    if not TIMING_MIN_DAYS <= n_days <= most_days:
+        raise ValueError(f"--days must be from {TIMING_MIN_DAYS} to {most_days}: the panel starts on 2017-01-01")
+    if n_coins < TIMING_MIN_COINS:
+        raise ValueError(f"--coins must be at least {TIMING_MIN_COINS}: the ten signal coins and one other")
+    book_cells, single_cells = timing_sample(n_lines)
+    book_controls = [c for c in controls() if c != decl.SINGLE_BASELINE_ID]
+    panel, funding = timing_panel(n_coins, n_days)
+    market, inputs_seconds, scores_seconds = timing_market(panel, funding)
+    settings = {"module_seed": decl.MODULE_SEED, "sign_seed": decl.SIGN_SEED}
+
+    started = time.perf_counter()
+    book_scored = score_book_part(
+        market,
+        book_cells,
+        book_controls,
+        workers=workers,
+        draws=NULL_RESAMPLES,
+        sign_draws=SIGN_DRAWS,
+        **settings,
+    )
+    book_seconds = time.perf_counter() - started
+    started = time.perf_counter()
+    single_scored, baseline, segment = score_single_part(
+        market, single_cells, with_baseline=True, module_seed=decl.MODULE_SEED, draws=SINGLE_DRAWS
+    )
+    single_seconds = time.perf_counter() - started
+    assert baseline is not None
+    single_lines_scored = [r.line for r in single_scored] + [baseline]
+
+    started = time.perf_counter()
+    prep = book_prepared(market)
+    prepare_seconds = time.perf_counter() - started
+    out.mkdir(parents=True, exist_ok=True)
+    started = time.perf_counter()
+    try:
+        report = write_artifacts(
+            prep,
+            market,
+            book_cells,
+            book_controls,
+            book_scored,
+            single_lines_scored,
+            segment,
+            out,
+            keep=True,
+            observed={r.line.line_id: r.observed for r in single_scored},
+        )
+        artifacts_seconds = time.perf_counter() - started
+        book_sample = book_samples(book_cells, book_scored, out / WEIGHTS_FILE, out / FUNDING_FILE)
+        single_sample = single_samples(
+            single_lines_scored, single_cells, out / SINGLE_DAILY_FILE, out / SINGLE_TRADES_FILE
+        )
+        sizes = {name: (out / name).stat().st_size for name in ARTIFACT_FILES}
+        rows = {**report.book.rows, **report.single.rows, **report.features.rows}
+        baseline_trades = _group_sizes(out / SINGLE_TRADES_FILE, ("recordId",)).get((baseline.line_id,), (0, 0))[1]
+    finally:
+        for name in ARTIFACT_FILES:
+            (out / name).unlink(missing_ok=True)
+            (out / f"{name}{PARTIAL_SUFFIX}").unlink(missing_ok=True)
+    own_peak, children_peak = _peak_memory_mb()
+
+    with_figure = sum(1 for r in book_scored[: len(book_cells)] if r.status == STATUS_OK)
+    n_scored_lines = len(book_cells) + len(single_cells)
+    whole_lines = grid_counts().daily_lines  # every book line and every book control of the whole run
+    write(
+        f"timing panel: {n_coins} coins, {n_days} days (synthetic), {len(book_cells)} book lines ({with_figure} with a "
+        f"figure), {len(book_controls)} book controls, {len(single_cells)} single-coin lines and the baseline, "
+        f"{workers} worker(s)"
+    )
+    covered_groups = {s.group for s in book_sample}
+    covered_signals = {c.signal for c in book_cells}
+    write(
+        f"coverage: {len(covered_groups)} of {len(grid_groups())} groups (weights, H, U) with a figure, "
+        f"{len(covered_signals)} of {len(decl.BOOK_SIGNALS)} book signals, "
+        f"{len({c.signal for c in single_cells})} of {len(decl.SINGLE_SIGNALS)} single-coin signals, delays "
+        f"{sorted({c.delay for c in (*book_cells, *single_cells)})}"
+    )
+    write(f"inputs from arrays and funding_daily: {inputs_seconds:.1f} s (the 5-minute rows of layer 1 are not read)")
+    write(f"features, scores of the whole panel and of the signal coins: {scores_seconds:.1f} s")
+    book_total = len(book_cells) + len(book_controls)
+    per_line = book_seconds / max(book_total, 1)
+    write(
+        f"book scoring: {book_seconds:.1f} s for {len(book_cells)} lines and {len(book_controls)} controls on "
+        f"{workers} worker(s), {per_line:.2f} s a line (the whole run of {whole_lines} lines at this rate on the "
+        f"same workers: {per_line * whole_lines / 3600:.2f} hours)"
+    )
+    write(
+        f"single-coin scoring: {single_seconds:.1f} s for {len(single_cells)} lines and the baseline, "
+        f"{single_seconds / max(len(single_cells), 1):.2f} s a line"
+    )
+    parts = (report.book, report.single, report.features)
+    write(
+        f"artifacts: prepare {prepare_seconds:.1f} s, write {sum(r.write_seconds for r in parts):.1f} s, "
+        f"check {sum(r.check_seconds for r in parts):.1f} s, {artifacts_seconds:.1f} s in all"
+    )
+    check = report.book.check
+    per_cell_check = report.book.check_seconds / max(check.cells_rebuilt, 1)
+    whole_check = per_cell_check * whole_lines
+    write(
+        f"book check, funding re-derived from the settlements for {check.funding_cells_checked} of "
+        f"{check.cells_rebuilt} lines (stride {check.funding_stride}): {per_cell_check:.2f} s a line, "
+        f"{whole_check:.0f} s for the whole run at this rate"
+    )
+    if whole_check > FUNDING_CHECK_LIMIT_SECONDS and check.funding_stride <= 1:
+        write(
+            f"NOTE: the book check of the whole run is over {FUNDING_CHECK_LIMIT_SECONDS} s at this rate: the research "
+            "lead decides whether to set FUNDING_CHECK_STRIDE to 10"
+        )
+    write(f"peak memory: {own_peak:.0f} MB in this process, {children_peak:.0f} MB in the largest worker process")
+    write(f"lines scored: {n_scored_lines}")
+
+    counts = grid_counts()
+    delay_zero = [s for s in book_sample if s.delay == 0]
+    single_trade_rows = sum(t.trade_rows for t in single_sample)
+    write(
+        f"book own-book rows: {len(book_sample)} lines with a figure, {sum(s.own_weights for s in book_sample)} bytes "
+        f"of weights and {sum(s.own_funding for s in book_sample)} bytes of funding"
+    )
+    write(
+        f"book twin rows: {sum(s.n_twins for s in book_sample)} twin books of {len(delay_zero)} delay-0 lines, "
+        f"{sum(s.twin_weights for s in book_sample)} bytes of weights and "
+        f"{sum(s.twin_funding for s in book_sample)} bytes of funding"
+    )
+    write(
+        f"single-coin daily rows: {rows[SINGLE_DAILY_FILE]} rows, {sizes[SINGLE_DAILY_FILE]} bytes; "
+        f"single-coin trade rows: {single_trade_rows} trades, {sizes[SINGLE_TRADES_FILE]} bytes"
+    )
+    if single_trade_rows == 0:
+        write(
+            "NOTE: no single-coin trade in the sample (the percentile bands need 250 days of history): "
+            f"{SINGLE_TRADES_FILE} is projected at the baseline's bytes only, NOT a bound"
+        )
+    rates = FileRates(
+        daily_per_line_day=sizes[DAILY_FILE] / max(rows[DAILY_FILE], 1),
+        single_daily_per_row=sizes[SINGLE_DAILY_FILE] / max(rows[SINGLE_DAILY_FILE], 1),
+        features_per_coin_day=sizes[FEATURES_FILE] / max(rows[FEATURES_FILE], 1),
+        baseline_trade_bytes=baseline_trades,
+        coins=n_coins,
+    )
+    totals: dict[int, Projection] = {}
+    for days in PROJECTED_DAYS:
+        projection = project_bytes(book_sample, single_sample, counts, rates, days=days)
+        totals[days] = projection
+        write(f"artifact size projection on {days} days ({decl.N_BOOK_CELLS} book cells with their delay arms):")
+        for line in projection.lines:
+            write(f"  {line}")
+        for name in ARTIFACT_FILES:
+            write(f"  projected bytes of {name}: {projection.files[name]}")
+        write(f"  total on {days} days: {projection.total / 1e9:.3f} GB (limit {SIZE_LIMIT_BYTES / 1e9:.0f} GB)")
+        if projection.missing:
+            shown = ", ".join(projection.missing[:4])
+            write(
+                f"  NOT SAMPLED: {len(projection.missing)} kinds (first: {shown}), estimated with the largest figure "
+                "of the same delay"
+            )
+    real = totals[REAL_DAYS]
+    incomplete = bool(real.missing) or single_trade_rows == 0
+    over = real.total > SIZE_LIMIT_BYTES
+    verdict = "OVER" if over else "UNDER"
+    write(
+        f"projection on {REAL_DAYS} days is {verdict} the limit of {SIZE_LIMIT_BYTES} bytes "
+        f"({real.total / SIZE_LIMIT_BYTES:.1%} of it)"
+        + (": the sample is incomplete, so this is an estimate and not a bound" if incomplete else "")
+    )
+    if over:
+        write(f"STOP: the projection on {REAL_DAYS} days exceeds {SIZE_LIMIT_BYTES / 1e9:.0f} GB")
+    write(f"PROJECTED_TOTAL_BYTES {real.total}")
+    return 1 if over else 0
+
+
+# 11. Command line
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="python -m sandbox.studies.c1m_carry_positioning")
-    parser.add_argument("--preflight", action="store_true", required=True)
-    parser.add_argument("--config", required=True)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--preflight", action="store_true")
+    mode.add_argument("--timing", action="store_true")
+    parser.add_argument("--config")
+    parser.add_argument("--out")
+    parser.add_argument("--lines", type=int, default=len(sum(size_sample_cells(), ())))
+    parser.add_argument("--days", type=int, default=TIMING_DAYS)
+    parser.add_argument("--coins", type=int, default=TIMING_COINS)
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """`--preflight --config FILE`. It does not run the registered study and writes no log.
+    """`--preflight --config FILE` and `--timing --out DIR`. Neither runs the registered study or writes a log.
 
-    Exit 2 for a bad argument or config, 1 when the config's declaration hash differs from the rebuilt one (preflight
-    prints everything first).
+    Exit 2 for a bad argument or config (`--preflight` without `--config`, `--timing` without `--out`, a bad number of
+    lines, days or coins, a folder that is not empty), 1 when the config's declaration hash differs from the rebuilt one
+    (preflight prints everything first) or when the size projection on the real span exceeds 40 GB.
     """
-    args = build_parser().parse_args(argv)
+    parser = build_parser()
+    args = parser.parse_args(argv)
     try:
-        return run_preflight(args.config, print)
+        if args.preflight:
+            if not args.config:
+                parser.error("--preflight needs --config")
+            return run_preflight(args.config, print)
+        if not args.out:
+            parser.error("--timing needs --out")
+        return run_timing(Path(args.out), args.lines, args.days, args.coins, worker_count(), print)
     except (OSError, ValueError, runner.RunnerError) as exc:
         print(f"bad input: {exc}", file=sys.stderr)
         return 2

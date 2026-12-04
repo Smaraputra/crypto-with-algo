@@ -10,9 +10,12 @@ from __future__ import annotations
 
 import dataclasses
 import importlib
+import json
+import math
 import shutil
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -24,7 +27,7 @@ import pytest
 import test_sandbox_c1m_cells as ct
 import test_sandbox_c1m_study as st
 
-from sandbox import EXPLORE_END_MS, book, c1m_cells, c1m_single, x1_cells
+from sandbox import EXPLORE_END_MS, book, c1m_cells, c1m_single, runner, x1_cells
 from sandbox import c1m_declaration as decl
 from sandbox import c1m_features as feat
 from sandbox.atlas import bar_returns
@@ -601,12 +604,301 @@ def test_a_corrupted_value_in_a_book_file_is_refused(
         check_small(small, written)
 
 
-def test_a_corrupted_twin_book_is_refused_through_the_rebuilt_tested_series(small: Small, written: Path) -> None:
+def test_a_corrupted_twin_book_is_refused_by_the_funding_check(small: Small, written: Path) -> None:
+    """The stored funding rows of the twin no longer match its weights, so the settlements refuse it first (the rebuilt
+    tested series is reached only when the funding is consistent: the next tests)."""
     groups = groups_of(written / "weights.parquet", "cell", "book")
     twin = next(i for i, (_, book_name) in enumerate(groups) if book_name.startswith("twin-"))
     corrupt(written / "weights.parquet", twin, "weight", 2, lambda v: v + 0.02)
-    with pytest.raises(m.ArtifactError, match="funding differs from the funding of the settlements|rebuilt"):
+    with pytest.raises(m.ArtifactError, match="funding differs from the funding of the settlements"):
         check_small(small, written)
+
+
+# The rebuild of a line (`_rebuild_line`): its refusals are reached only when the stored funding rows are consistent
+# with the corrupted weights, so these tests regenerate them from the corrupted weights.
+
+WEIGHT_NAMES = ("day", "symbol", "weight", "traded", "cost")
+FUNDING_NAMES = ("day", "symbol", "funding")
+
+
+def daily_of(line: Any, result: Any) -> dict[str, np.ndarray]:
+    daily = {
+        "day": result.days,
+        "gross": result.gross,
+        "cost": result.cost,
+        "funding": result.funding,
+        "netExFunding": result.net_ex_funding,
+        "net": result.net,
+        "held": result.held_per_day,
+    }
+    if line.delay == 0:
+        daily["testedGross"] = result.tested_gross
+        daily["testedNet"] = result.tested_net
+    return daily
+
+
+def regenerated_funding(
+    module: Any, prep: Any, frames: Any, grid: Any, panel: book.Panel, w_cols: dict[str, np.ndarray], start: int
+) -> dict[str, np.ndarray]:
+    """The funding rows a book with these stored weights must have: the settlements of the pull charged on the weights
+    (the module's own `_settlement_funding`, which is what the check compares the stored rows with)."""
+    weight = module._dense(grid, w_cols, ("weight", "traded", "cost"), "w")["weight"]
+    fund = module._settlement_funding(prep, frames, weight, start)
+    f_day, f_coin = np.nonzero(fund != 0.0)
+    return {
+        "day": panel.days[f_day + start],
+        "symbol": np.asarray(panel.symbols)[f_coin],
+        "funding": fund[f_day, f_coin],
+    }
+
+
+def corrupt_book(
+    module: Any,
+    prep: Any,
+    frames: Any,
+    grid: Any,
+    panel: book.Panel,
+    parts: dict[str, Any],
+    name: str,
+    start: int,
+    bump: float = 0.02,
+) -> None:
+    """Add `bump` to one stored weight in the middle of a book's rows and regenerate that book's funding rows from the
+    corrupted weights, so that the funding re-derivation passes."""
+    w_cols, _ = parts[name]
+    w_cols["weight"][len(w_cols["day"]) // 2] += bump
+    parts[name] = (w_cols, regenerated_funding(module, prep, frames, grid, panel, w_cols, start))
+
+
+def small_rebuild_args(small: Small, k: int) -> dict[str, Any]:
+    line, result = small.lines[k], small.scored[k]
+    assert result.status == "ok"
+    panel = small.prep.panel
+    rows = m.book_line_rows(small.prep, line, result)
+    parts = {
+        r.book: ({n: v.copy() for n, v in r.weights.items()}, {n: v.copy() for n, v in r.funding.items()}) for r in rows
+    }
+    grid = m._Grid(day0=int(panel.days[0]), shape=panel.open.shape, coins=pd.Index(panel.symbols))
+    return {
+        "base": small.prep.base,
+        "frames": small.funding,
+        "grid": grid,
+        "line": line,
+        "result": result,
+        "daily": daily_of(line, result),
+        "parts": parts,
+    }
+
+
+def corrupt_small(small: Small, args: dict[str, Any], name: str) -> None:
+    corrupt_book(
+        m,
+        args["base"],
+        args["frames"],
+        args["grid"],
+        small.prep.panel,
+        args["parts"],
+        name,
+        int(args["result"].start),
+    )
+
+
+@pytest.mark.parametrize("k", [0, 4])
+def test_a_corrupted_cell_book_with_consistent_funding_is_refused_by_the_gross_rebuild(small: Small, k: int) -> None:
+    """A delay-0 cell (k 0) and a delay-1 cell (k 4) of the fixture. The accept path first, with the settlements on."""
+    clean = small_rebuild_args(small, k)
+    assert m._rebuild_line(**clean, settlements=True, daily_name="daily.parquet") == len(
+        m.expected_books(clean["line"])
+    )
+    bad = small_rebuild_args(small, k)
+    corrupt_small(small, bad, "cell")
+    # the funding of the corrupted weights passes the settlements, so the rebuild is what refuses
+    for settlements in (False, True):
+        with pytest.raises(m.ArtifactError, match="the gross rebuilt from the stored books differs from daily.parquet"):
+            m._rebuild_line(**bad, settlements=settlements, daily_name="daily.parquet")
+
+
+@pytest.mark.parametrize("twin_index", [0, 1, 2])
+def test_a_corrupted_twin_book_with_consistent_funding_is_refused_by_the_tested_series_rebuild(
+    small: Small, twin_index: int
+) -> None:
+    clean = small_rebuild_args(small, 0)
+    names = m.expected_books(clean["line"])
+    assert len(names) == 4
+    bad = small_rebuild_args(small, 0)
+    corrupt_small(small, bad, names[1 + twin_index])
+    for settlements in (False, True):
+        with pytest.raises(
+            m.ArtifactError, match="the testedGross rebuilt from the stored books differs from daily.parquet"
+        ):
+            m._rebuild_line(**bad, settlements=settlements, daily_name="daily.parquet")
+    # the own book and the other twins still rebuild: only the corrupted twin is refused, and not the cell's own series
+    assert m._rebuild_line(**clean, settlements=True, daily_name="daily.parquet") == 4
+
+
+def regenerate_stored_funding(small: Small, directory: Path, k: int, name: str) -> None:
+    """Rewrite the funding group of a line's book in a written folder from the (corrupted) weights stored there."""
+    line_id = decl.line_id(small.lines[k])
+    panel = small.prep.panel
+    grid = m._Grid(day0=int(panel.days[0]), shape=panel.open.shape, coins=pd.Index(panel.symbols))
+    w_groups = groups_of(directory / "weights.parquet", "cell", "book")
+    f_groups = groups_of(directory / "funding.parquet", "cell", "book")
+    w_cols = m._group_columns(
+        pq.ParquetFile(directory / "weights.parquet"), w_groups.index((line_id, name)), WEIGHT_NAMES
+    )
+    assert w_cols is not None
+    start = int(small.scored[k].start)
+    f_cols = regenerated_funding(m, small.prep.base, small.funding, grid, panel, w_cols, start)
+    table = m._book_table(m.BOOK_FUNDING_SCHEMA, line_id, name, f_cols)
+    at = f_groups.index((line_id, name))
+    rewrite(directory / "funding.parquet", lambda tables: [*tables[:at], table, *tables[at + 1 :]])
+
+
+@pytest.mark.parametrize(
+    ("k", "book_name", "match"),
+    [
+        (0, "cell", "the gross rebuilt from the stored books differs"),
+        (4, "cell", "the gross rebuilt from the stored books differs"),
+        (0, "twin", "the testedGross rebuilt from the stored books differs"),
+    ],
+)
+def test_the_whole_check_refuses_weights_whose_funding_rows_were_regenerated(
+    small: Small, written: Path, k: int, book_name: str, match: str
+) -> None:
+    """Through `check_book_artifacts` and the files: the weights are corrupted in the file and the funding group is
+    rewritten to match them, so the settlements agree and the rebuild is the check that refuses."""
+    line_id = decl.line_id(small.lines[k])
+    groups = groups_of(written / "weights.parquet", "cell", "book")
+    name = next(
+        b for c, b in groups if c == line_id and (b == "cell" if book_name == "cell" else b.startswith("twin-"))
+    )
+    at = groups.index((line_id, name))
+    rows = len(read_groups(written / "weights.parquet")[1][at])
+    corrupt(written / "weights.parquet", at, "weight", rows // 2, lambda v: v + 0.02)
+    # the funding rows no longer match: the settlements refuse first
+    with pytest.raises(m.ArtifactError, match="funding differs from the funding of the settlements"):
+        check_small(small, written)
+    regenerate_stored_funding(small, written, k, name)
+    with pytest.raises(m.ArtifactError, match=match):
+        check_small(small, written)
+
+
+def tie_rebuild_args(tie: Tie, index: int, which: str) -> dict[str, Any]:
+    """The arguments of the rebuild of line `index` of the tie fixture for C1m's engine (`which` "m") or X1's ("x1")."""
+    result = tie.scored[index] if which == "m" else tie.x1_scored[index]
+    panel = tie.panel
+    grid_class = m._Grid if which == "m" else x1s._Grid
+    grid = grid_class(day0=int(panel.days[0]), shape=panel.open.shape, coins=pd.Index(panel.symbols))
+    if which == "m":
+        line, prep = tie.lines[index], tie.prep.base
+        rows = m.book_line_rows(tie.prep, line, result)
+    else:
+        line, prep = tie.x1_lines[index], tie.x1_prep
+        rows = x1s.book_rows(prep, line, result)
+    parts = {
+        r.book: ({n: v.copy() for n, v in r.weights.items()}, {n: v.copy() for n, v in r.funding.items()}) for r in rows
+    }
+    return {
+        "prep": prep,
+        "frames": tie.funding,
+        "grid": grid,
+        "line": line,
+        "result": result,
+        "daily": daily_of(line, result),
+        "parts": parts,
+    }
+
+
+def outcome_of(call: Callable[[], Any]) -> str:
+    """The return value, or the refusal's message without the line id before its first colon."""
+    try:
+        return f"returned {call()}"
+    except (m.ArtifactError, x1s.ArtifactError) as exc:
+        return "refused " + str(exc).split(": ", 1)[1]
+
+
+def test_rebuild_line_is_called_beside_x1s_on_the_same_books(tie: Tie) -> None:
+    """On the panel where C1m's score is X1's `ret` score both rebuilds see the same books: the same return value on the
+    stored rows and the same refusal (without the line id) for a corrupted cell book and for a corrupted twin book, with
+    the funding regenerated from the corrupted weights in each module's own way."""
+    seen: set[str] = set()
+    for index, line in enumerate(tie.lines):
+        if tie.scored[index].status != x1_cells.STATUS_OK:
+            continue
+        names = m.expected_books(line)
+        for settlements in (False, True):
+            for corrupted in (None, *names[:2]):
+                outcomes = []
+                for which, module in (("m", m), ("x1", x1s)):
+                    args = tie_rebuild_args(tie, index, which)
+                    if corrupted is not None:
+                        corrupt_book(
+                            module,
+                            args["prep"],
+                            tie.funding,
+                            args["grid"],
+                            tie.panel,
+                            args["parts"],
+                            corrupted,
+                            int(args["result"].start),
+                        )
+                    outcomes.append(
+                        outcome_of(
+                            lambda a=args, mod=module, s=settlements: mod._rebuild_line(
+                                a["prep"],
+                                a["frames"],
+                                a["grid"],
+                                a["line"],
+                                a["result"],
+                                a["daily"],
+                                a["parts"],
+                                settlements=s,
+                                daily_name="daily.parquet",
+                            )
+                        )
+                    )
+                assert outcomes[0] == outcomes[1], (index, corrupted, settlements)
+                if outcomes[0].startswith("returned"):
+                    seen.add("returned")
+                elif "the gross rebuilt" in outcomes[0]:
+                    seen.add("gross")
+                elif "the testedGross rebuilt" in outcomes[0]:
+                    seen.add("testedGross")
+                else:
+                    seen.add(outcomes[0])
+    assert seen == {"returned", "gross", "testedGross"}
+
+
+def test_refuse_early_rows_and_the_group_columns_helper_equal_x1s(tie: Tie, tmp_path: Path) -> None:
+    panel = tie.panel
+    coins = pd.Index(panel.symbols)
+    day0 = int(panel.days[0])
+    grid, x1_grid = m._Grid(day0, panel.open.shape, coins), x1s._Grid(day0, panel.open.shape, coins)
+    columns = {"day": panel.days[5:9].copy(), "symbol": np.array([panel.symbols[0]] * 4), "weight": np.ones(4)}
+    empty = {"day": np.empty(0, dtype=np.int64)}
+    cases: list[tuple[Any, int]] = [(None, 5)]
+    cases += [(empty, 5)] + [(columns, first) for first in (-3, 0, 4, 5, 6, 8)]
+    refused_any = accepted_any = False
+    for cols, first in cases:
+        mine = outcome_of(lambda c=cols, f=first: m._refuse_early_rows(grid, c, f, "w", "weights"))
+        theirs = outcome_of(lambda c=cols, f=first: x1s._refuse_early_rows(x1_grid, c, f, "w", "weights"))
+        assert mine == theirs, (first, mine, theirs)
+        refused_any |= mine.startswith("refused")
+        accepted_any |= mine.startswith("returned")
+    assert refused_any and accepted_any
+    # the columns of a stored row group, beside X1's reader of the same file
+    m.write_book_artifacts(tie.prep, tie.funding, tie.lines, tie.controls, tie.scored, tmp_path)
+    for name, names in (("weights.parquet", WEIGHT_NAMES), ("funding.parquet", FUNDING_NAMES)):
+        file = pq.ParquetFile(tmp_path / name)
+        assert file.metadata.num_row_groups > 2
+        assert m._group_columns(file, None, names) is None and x1s._columns(file, None, names) is None
+        for group in range(file.metadata.num_row_groups):
+            mine_cols, theirs_cols = m._group_columns(file, group, names), x1s._columns(file, group, names)
+            assert mine_cols is not None and theirs_cols is not None
+            assert list(mine_cols) == list(theirs_cols)
+            for key in mine_cols:
+                assert mine_cols[key].dtype == theirs_cols[key].dtype, key
+                assert np.array_equal(mine_cols[key], theirs_cols[key]), key
 
 
 def test_the_group_rules_of_the_book_check(small: Small, written: Path) -> None:
@@ -889,6 +1181,26 @@ def test_the_group_rules_of_the_single_check(single: SingleCase, tmp_path: Path)
         check()
 
 
+def test_the_single_checks_use_m1s_isclose_rule_not_allclose() -> None:
+    """`_agree` is `math.isclose` with M1's tolerances, elementwise. `np.allclose` measures against `|b|` alone and adds
+    the absolute tolerance, so it accepts a pair that `math.isclose` refuses at these tolerances."""
+    rel, absolute = m1.CONSISTENCY_REL_TOL, m1.CONSISTENCY_ABS_TOL
+    stored = 1e-6
+    mine = stored - 1.5e-15  # 1.5e-15 apart: allclose bound 1e-15 + 1e-15, isclose bound max(1e-15, 1e-15)
+    assert np.allclose(mine, stored, rtol=rel, atol=absolute)
+    assert not math.isclose(mine, stored, rel_tol=rel, abs_tol=absolute)
+    assert not m._agree(np.array([mine]), np.array([stored]))
+    values = [0.0, 1e-300, 1e-15, 3e-15, 1e-6, 1.0, 1.0 + 1e-9, 1.0 + 3e-9, -2.5, np.nan, np.inf, -np.inf]
+    for a in values:
+        for b in values:
+            want = math.isclose(a, b, rel_tol=rel, abs_tol=absolute)
+            assert m._agree(np.array([a]), np.array([b])) == want, (a, b)
+    # elementwise: one bad pair refuses the array, and shapes that differ are refused
+    good = np.array([1.0, 2.0, 3.0])
+    assert m._agree(good, good.copy()) and not m._agree(good, good + np.array([0.0, 0.0, 1e-6]))
+    assert not m._agree(good, good[:2]) and m._agree(np.empty(0), np.empty(0))
+
+
 def test_the_single_writer_refuses_a_day_an_entry_or_an_exit_in_the_sealed_span(
     single: SingleCase, tmp_path: Path
 ) -> None:
@@ -904,9 +1216,20 @@ def test_the_single_writer_refuses_a_day_an_entry_or_an_exit_in_the_sealed_span(
         with pytest.raises(m.ArtifactError, match="sealed span"):
             m.write_single_artifacts(single.segment, [changed], tmp_path / case)
         assert list((tmp_path / case).iterdir()) == [], case
-    # the close of a trade marked open at the last bar is the end instant itself and is allowed
-    at_end = line.trades_frame.assign(exitTime=EXPLORE_END_MS)
-    m._refuse_sealed_single(dataclasses.replace(line, trades_frame=at_end))
+    # the close of a trade marked open at the last bar is the end instant itself and is allowed, for that trade only
+    marked = line.trades_frame["markedOpen"].to_numpy(dtype=bool)
+    assert marked.any() and not marked.all()
+    at_end_marked = line.trades_frame.assign(exitTime=np.where(marked, EXPLORE_END_MS, line.trades_frame["exitTime"]))
+    m._refuse_sealed_single(dataclasses.replace(line, trades_frame=at_end_marked))
+    first_unmarked = int(np.flatnonzero(~marked)[0])
+    at_end_unmarked = line.trades_frame.copy()
+    at_end_unmarked.loc[first_unmarked, "exitTime"] = EXPLORE_END_MS
+    with pytest.raises(m.ArtifactError, match="an exit lies after"):
+        m._refuse_sealed_single(dataclasses.replace(line, trades_frame=at_end_unmarked))
+    with pytest.raises(m.ArtifactError, match="an exit lies after"):
+        m._refuse_sealed_single(
+            dataclasses.replace(line, trades_frame=line.trades_frame.assign(exitTime=EXPLORE_END_MS))
+        )
     with pytest.raises(m.ArtifactError, match="an exit lies after"):
         m._refuse_sealed_single(
             dataclasses.replace(line, trades_frame=line.trades_frame.assign(exitTime=EXPLORE_END_MS + 1))
@@ -1221,9 +1544,12 @@ def test_the_whole_write_refuses_a_name_that_exists_and_removes_nothing(run_case
     assert (target / m.FEATURES_FILE).read_bytes() == b"keep me"
 
 
-def test_a_run_whose_artifacts_fail_logs_nothing_it_listed_and_leaves_no_file(
+def test_a_run_whose_artifacts_fail_through_the_runner_logs_no_ok_row_and_leaves_no_file(
     world: st.World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Driven by `runner.run_study` on the synthetic market with a revision file and an output folder: the intent is
+    charged, the artifacts fail at the last step (the features check), every row of the run log is `failed`, no `ok`
+    row, no `result.json` and no `report.md` exist, and the run folder holds no file."""
     monkeypatch.setattr(m, "lines", st.cut_lines)
     monkeypatch.setattr(m, "controls", lambda: st.CUT_CONTROLS)
     monkeypatch.setattr(m, "NULL_RESAMPLES", st.DRAWS)
@@ -1233,16 +1559,31 @@ def test_a_run_whose_artifacts_fail_logs_nothing_it_listed_and_leaves_no_file(
         m, "load_market", lambda paths: st.market_for(world, m.load_classes(paths[m.CLASSES_ID]).file_sha256)
     )
     config = st.make_config(tmp_path)
-    context = st.make_context(config, tmp_path / "run")
-    planned = m.plan(context)
+    revision = tmp_path / "REVISION"
+    revision.write_text(st.COMMIT + "\n", encoding="utf-8")
+    out = tmp_path / "out"
 
     def refuse(*args: Any, **kwargs: Any) -> Any:
         raise m.ArtifactError("the features differ")
 
     monkeypatch.setattr(m, "check_features", refuse)
     with pytest.raises(m.ArtifactError, match="the features differ"):
-        m.run(context, planned)
-    assert list((tmp_path / "run").iterdir()) == []
+        runner.run_study(
+            m,
+            "sandbox.studies.c1m_carry_positioning",
+            config,
+            out,
+            revision_file=revision,
+            now=lambda: datetime(2026, 12, 4, 12, 0, tzinfo=UTC),
+        )
+    intents = [json.loads(line) for line in (out / "intents.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert len(intents) == 1 and len(intents[0]["planned"]) == len(st.cut_lines()) + len(st.CUT_CONTROLS)
+    rows = [json.loads(line) for line in (out / "runs.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert len(rows) == len(intents[0]["planned"])
+    assert {row["status"] for row in rows} == {"failed"}
+    assert all("the features differ" in row["error"] for row in rows)
+    (run_dir,) = (out / "runs" / "sandbox.studies.c1m_carry_positioning").iterdir()
+    assert list(run_dir.iterdir()) == []  # no artifact, no result.json, no report.md
 
 
 def test_no_day_written_by_the_run_is_on_or_after_the_end_of_exploration(run_case: RunCase) -> None:
@@ -1258,3 +1599,30 @@ def test_no_day_written_by_the_run_is_on_or_after_the_end_of_exploration(run_cas
     trades = pq.read_table(run_case.run_dir / m.SINGLE_TRADES_FILE, columns=["entryTime", "exitTime"])
     assert int(trades.column("entryTime").to_numpy().max()) < EXPLORE_END_MS
     assert int(trades.column("exitTime").to_numpy().max()) <= EXPLORE_END_MS
+
+
+def test_a_rev_book_is_the_mom_book_with_the_weights_turned_over(small: Small, tmp_path: Path) -> None:
+    """The timing sample runs `mom` only: a `rev` line holds the same rows as its `mom` partner with every weight sign
+    flipped, so it adds no kind of row that the sample would miss."""
+    mom = decl.C1mCell("doi", 7, "mom", 7, 30, "q5", 0)
+    rev = dataclasses.replace(mom, direction="rev")
+    scored = c1m_cells.score_all(
+        small.prep,
+        [mom, rev],
+        (),
+        module_seed=decl.MODULE_SEED,
+        sign_seed=decl.SIGN_SEED,
+        workers=1,
+        draws=DRAWS,
+        sign_draws=DRAWS,
+    )
+    assert [r.status for r in scored[:2]] == ["ok", "ok"]
+    frames = []
+    for line, result in zip((mom, rev), scored[:2], strict=True):
+        run_dir = tmp_path / line.direction
+        m.write_book_artifacts(small.prep, small.funding, [line], (), [result], run_dir)
+        frames.append(frame_of(run_dir / "weights.parquet").query("book == 'cell'").reset_index(drop=True))
+    first, second = frames
+    assert len(first) == len(second) > 0
+    assert (first["day"] == second["day"]).all() and (first["symbol"] == second["symbol"]).all()
+    assert np.allclose(first["weight"].to_numpy(), -second["weight"].to_numpy(), rtol=0, atol=1e-12)

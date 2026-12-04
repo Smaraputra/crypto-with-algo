@@ -1970,3 +1970,356 @@ def test_the_datasets_name_the_one_hour_pull_and_no_input_reaches_2025(world: Wo
     assert m.DATASET_KINDS[m.HOURLY_ID] == "sums" and m.HOURLY_ID == "um-1h"
     assert int(world.universe.panel.days[-1]) < EXPLORE_END_MS
     assert hashlib.sha256(Path(decl.PAIRS_PATH).read_bytes()).hexdigest() == decl.PAIRS_SHA256
+
+
+# 12. The timing command (build brief 31d3)
+
+
+def small_timing(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The nulls cut to a few draws: the command times what it times, and a test only needs it to run."""
+    monkeypatch.setattr(m, "NULL_RESAMPLES", 40)
+    monkeypatch.setattr(m, "SIGN_DRAWS", 40)
+    monkeypatch.setattr(m, "SINGLE_DRAWS", 5)
+
+
+def test_the_timing_constants_are_x1s_and_the_seed_is_not_registered() -> None:
+    assert m.SIZE_LIMIT_BYTES == x1_study.SIZE_LIMIT_BYTES == 40 * 10**9
+    assert (m.REAL_DAYS, m.PROJECTED_DAYS) == (x1_study.REAL_DAYS, x1_study.PROJECTED_DAYS) == (1_827, (1_827, 3_000))
+    assert (m.TIMING_START_DAY, m.TIMING_DAYS, m.TIMING_COINS) == (
+        x1_study.TIMING_START_DAY,
+        x1_study.TIMING_DAYS,
+        x1_study.TIMING_COINS,
+    )
+    assert (m.TIMING_START_DAY + m.TIMING_DAYS - 1) * DAY_MS < EXPLORE_END_MS
+    registered = {decl.MODULE_SEED, decl.SIGN_SEED, decl.CALIBRATION_SEED, *decl.SEEDS_IN_USE}
+    assert m.TIMING_SEED not in registered and m.TIMING_SEED != x1_study.TIMING_SEED
+
+
+@pytest.mark.parametrize("platform", ["darwin", "linux"])
+def test_the_peak_memory_helper_equals_x1s(platform: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    import resource
+
+    def fake(who: int) -> Any:
+        return SimpleNamespace(ru_maxrss=2_000_000 if who == resource.RUSAGE_SELF else 3_000_000)
+
+    monkeypatch.setattr(resource, "getrusage", fake)
+    monkeypatch.setattr("sys.platform", platform)
+    assert m._peak_memory_mb() == x1_study._peak_memory_mb()
+    scale = 1.0 / (1024.0 * 1024.0) if platform == "darwin" else 1.0 / 1024.0
+    assert m._peak_memory_mb() == (2_000_000 * scale, 3_000_000 * scale)
+
+
+def test_the_parser_takes_one_mode_and_the_timing_options() -> None:
+    parser = m.build_parser()
+    args = parser.parse_args(["--timing", "--out", "x"])
+    assert args.timing and not args.preflight and args.out == "x"
+    assert (args.days, args.coins) == (2_900, 400) and args.lines == 384 + 28
+    args = parser.parse_args(["--timing", "--out", "x", "--lines", "6", "--days", "60", "--coins", "12"])
+    assert (args.lines, args.days, args.coins) == (6, 60, 12)
+    assert parser.parse_args(["--preflight", "--config", "c.json"]).preflight
+    for bad in ([], ["--preflight", "--timing"], ["--out", "x"], ["--timing", "--lines", "x"]):
+        with pytest.raises(SystemExit):
+            parser.parse_args(bad)
+    with pytest.raises(SystemExit):
+        m.main(["--timing"])  # no --out
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        (["--lines", "3"], "at least 4"),
+        (["--days", "39"], "--days must be from 40"),
+        (["--days", "5000"], "--days must be from 40"),
+        (["--coins", "10"], "--coins must be at least 11"),
+    ],
+)
+def test_the_timing_command_refuses_bad_numbers_with_exit_2(
+    options: list[str], message: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert m.main(["--timing", "--out", str(tmp_path / "out"), *options]) == 2
+    assert message in capsys.readouterr().err
+    assert not (tmp_path / "out").exists()
+
+
+def test_the_timing_command_refuses_a_folder_that_is_not_empty(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    full = tmp_path / "full"
+    full.mkdir()
+    (full / "keep.txt").write_text("mine", encoding="utf-8")
+    assert m.main(["--timing", "--out", str(full), "--days", "60", "--coins", "12", "--lines", "4"]) == 2
+    assert "empty folder" in capsys.readouterr().err
+    assert [p.name for p in full.iterdir()] == ["keep.txt"] and (full / "keep.txt").read_text() == "mine"
+    a_file = tmp_path / "file"
+    a_file.write_text("x", encoding="utf-8")
+    assert m.main(["--timing", "--out", str(a_file), "--days", "60", "--coins", "12", "--lines", "4"]) == 2
+    assert a_file.read_text() == "x"
+
+
+def test_the_timing_panel_has_the_signal_coins_whole_life_and_the_real_shape() -> None:
+    panel, funding = m.timing_panel(25, 120)
+    assert panel.open.shape == (120, 25) and list(panel.symbols) == sorted(panel.symbols)
+    assert set(SIGNAL_COINS) <= set(panel.symbols) and len(set(panel.symbols)) == 25
+    at = [panel.symbols.index(s) for s in SIGNAL_COINS]
+    assert book.has_bar(panel)[:, at].all()
+    assert (~book.has_bar(panel)).any()  # the other coins have ragged lives
+    assert int(panel.days[0]) == m.TIMING_START_DAY * DAY_MS and int(panel.days[-1]) < EXPLORE_END_MS
+    assert set(funding) == set(panel.symbols)
+    frame = funding[SIGNAL_COINS[0]]
+    assert list(frame.columns) == ["time", "rate", "intervalHours"] and len(frame) == 3 * 120
+    assert (frame["intervalHours"] == 8.0).all()
+    again, _ = m.timing_panel(25, 120)
+    assert np.array_equal(panel.close, again.close, equal_nan=True)  # the same seed gives the same panel
+    # the longest panel ends before the end of exploration
+    most = EXPLORE_END_MS // DAY_MS - m.TIMING_START_DAY
+    assert int(m.timing_panel(11, most)[0].days[-1]) < EXPLORE_END_MS
+    with pytest.raises(ValueError, match="at least 11 coins"):
+        m.timing_panel(10, 120)
+
+
+def test_the_timing_inputs_make_a_market_through_assemble_market() -> None:
+    panel, funding = m.timing_panel(14, 80)
+    inputs = m.timing_inputs(panel, funding)
+    assert inputs.panel is panel and inputs.lncount["takerLongShortRatio"].max() == 288
+    market, inputs_seconds, scores_seconds = m.timing_market(panel, funding)
+    assert len(market.scores.matrices) == c1m_cells.N_MATRICES == 27
+    assert market.universe.panel is panel and market.signal_inputs.panel.symbols == tuple(SIGNAL_COINS)
+    assert inputs_seconds >= 0.0 and scores_seconds >= 0.0
+    # the market feeds the same entry points `run` uses
+    prep = m.book_prepared(market)
+    assert prep.panel is panel and m.single_segment(market).symbols == tuple(SIGNAL_COINS)
+
+
+def test_the_sizing_sample_covers_every_group_signal_lookback_and_both_delays() -> None:
+    book_cells, single_cells = m.size_sample_cells()
+    assert len(book_cells) == 12 * 8 * 2 * 2 == 384 and len(single_cells) == 7 * 2 * 2 == 28
+    grid = set(decl.trial_lines())
+    assert set(book_cells) <= grid and set(single_cells) <= grid
+    assert len(set(book_cells)) == 384 and len(set(single_cells)) == 28
+    assert {(c.weights, c.H, c.U) for c in book_cells} == set(m.grid_groups()) and len(m.grid_groups()) == 12
+    assert {c.signal for c in book_cells} == set(decl.BOOK_SIGNALS)
+    assert {c.L for c in book_cells} == {1, 30} and {c.direction for c in book_cells} == {"mom"}
+    assert {c.delay for c in book_cells} == {c.delay for c in single_cells} == {0, 1}
+    assert {c.signal for c in single_cells} == set(decl.SINGLE_SIGNALS)
+    assert {(c.L, c.q, c.direction) for c in single_cells} == {(1, 80, "follow"), (7, 90, "fade")}
+    # each line is followed by its delay-1 partner, so a pair is one task of the engine
+    for lines_ in (book_cells, single_cells):
+        for first, second in zip(lines_[0::2], lines_[1::2], strict=True):
+            assert (first.delay, second.delay) == (0, 1) and dataclasses.replace(first, delay=1) == second
+    # the one-lag branch of D14 (a double-window signal at L = 30) and the three-lag branch are both sampled
+    counts = {len(m.expected_books(c)) for c in book_cells if c.delay == 0}
+    assert counts == {2, 4}
+
+
+def test_a_prefix_of_the_sample_covers_the_kinds_early_and_the_lines_asked_for_are_taken() -> None:
+    book_all, single_all = m.size_sample_cells()
+    book_cells, single_cells = m.timing_sample(6)
+    assert (len(book_cells), len(single_cells)) == (4, 2)  # book pair, single pair, book pair
+    assert book_cells == book_all[:4] and single_cells == single_all[:2]
+    assert m.timing_sample(7) == m.timing_sample(6)  # an odd number is rounded down to a whole pair
+    assert m.timing_sample(4) == (book_all[:2], single_all[:2])
+    full = m.timing_sample(384 + 28)
+    assert full == (book_all, single_all)
+    # the first pairs of a larger sample are the pairs of a smaller one
+    big_book, big_single = m.timing_sample(40)
+    assert big_book[:4] == book_cells and big_single[:2] == single_cells and len(big_book) + len(big_single) == 40
+    # the first 12 book pairs are the 12 groups, so a short sample still names several groups
+    groups = {(c.weights, c.H, c.U) for c in m.timing_sample(12 * 4 * 2)[0]}
+    assert len(groups) == 12
+    with pytest.raises(ValueError, match="at least 4"):
+        m.timing_sample(3)
+
+
+def test_the_grid_counts_are_those_of_the_declaration() -> None:
+    counts = m.grid_counts()
+    assert sum(counts.book_lines.values()) == 2 * decl.N_BOOK_CELLS == 1152
+    assert len(counts.book_lines) == 24 and set(counts.book_lines.values()) == {48}
+    assert sum(counts.single_lines.values()) == 2 * decl.N_SINGLE_CELLS == 112
+    assert set(counts.single_lines) == {(80, 0), (80, 1), (90, 0), (90, 1)} and set(counts.single_lines.values()) == {
+        28
+    }
+    assert counts.daily_lines == 1152 + 7 and counts.single_daily_lines == 112 + 1
+    # twins: three per delay-0 line, one for a double-window signal at L = 30 (written out, not derived from the code)
+    one_lag = 2 * 1 * 2 * 3 * 2 * 2  # fdelta and bchg, L 30, both directions, three holds, two universes, two weights
+    assert one_lag == 48 and sum(counts.book_twins.values()) == one_lag + (decl.N_BOOK_CELLS - one_lag) * 3 == 1632
+    assert len(counts.book_twins) == 12
+
+
+def project_fixture() -> tuple[list[m.BookSample], list[m.SingleSample], m.GridCounts, m.FileRates]:
+    group = ("q5", 1, 30)
+    book_sample = [
+        m.BookSample("a", group, 0, 2, 10, own_weights=100, own_funding=50, twin_weights=60, twin_funding=40),
+        m.BookSample("b", group, 0, 2, 20, own_weights=100, own_funding=80, twin_weights=100, twin_funding=40),
+        m.BookSample("c", group, 1, 0, 10, own_weights=70, own_funding=30, twin_weights=0, twin_funding=0),
+    ]
+    single_sample = [
+        m.SingleSample("s1", (80, 0), 1000, 999, 20, 500),
+        m.SingleSample("s2", (80, 0), 500, 999, 5, 400),
+        m.SingleSample("s3", (80, 1), 1000, 999, 10, 300),
+    ]
+    counts = m.GridCounts(
+        book_lines={("q5", 1, 30, 0): 2, ("q5", 1, 30, 1): 2},
+        book_twins={group: 4},
+        single_lines={(80, 0): 3, (80, 1): 3},
+        daily_lines=5,
+        single_daily_lines=7,
+    )
+    rates = m.FileRates(
+        daily_per_line_day=1.5,
+        single_daily_per_row=2.0,
+        features_per_coin_day=0.25,
+        baseline_trade_bytes=77,
+        coins=4,
+    )
+    return book_sample, single_sample, counts, rates
+
+
+def test_the_projection_arithmetic_equals_a_hand_count_on_a_tiny_sample() -> None:
+    book_sample, single_sample, counts, rates = project_fixture()
+    # By hand, on 100 days. Own book per line-day, the largest of the samples of the kind: weights delay 0 max(100 / 10,
+    # 100 / 20) = 10 and delay 1 70 / 10 = 7, funding delay 0 max(50 / 10, 80 / 20) = 5 and delay 1 3. Twin book per
+    # twin-day: weights max(60 / (2 x 10), 100 / (2 x 20)) = 3, funding max(40 / 20, 40 / 40) = 2.
+    weights = 10 * 2 * 100 + 7 * 2 * 100 + 3 * 4 * 100
+    funding = 5 * 2 * 100 + 3 * 2 * 100 + 2 * 4 * 100
+    # Trades per daily row: s1 500 / 1000 = 0.5, s2 400 / 500 = 0.8 (the largest of kind (80, 0)), s3 300 / 1000 = 0.3.
+    trades = 77 + 0.8 * 3 * 10 * 100 + 0.3 * 3 * 10 * 100
+    expected = {
+        m.DAILY_FILE: round(1.5 * 5 * 100),
+        m.WEIGHTS_FILE: weights,
+        m.FUNDING_FILE: funding,
+        m.SINGLE_DAILY_FILE: round(2.0 * 7 * 10 * 100),
+        m.SINGLE_TRADES_FILE: round(trades),
+        m.FEATURES_FILE: round(0.25 * 4 * 100),
+    }
+    assert (weights, funding, round(trades)) == (4600, 2400, 3377)
+    projection = m.project_bytes(book_sample, single_sample, counts, rates, days=100)
+    assert dict(projection.files) == expected and projection.days == 100 and projection.missing == ()
+    assert projection.total == sum(expected.values()) == 4600 + 2400 + 750 + 14000 + 3377 + 100 == 25227
+    assert set(projection.files) == set(m.ARTIFACT_FILES)
+    # on 50 days every per-day term halves and the baseline's trades stay: 77 + 1200 + 450
+    half = m.project_bytes(book_sample, single_sample, counts, rates, days=50)
+    assert half.files[m.WEIGHTS_FILE] == 2300 and half.files[m.FUNDING_FILE] == 1200
+    assert half.files[m.SINGLE_TRADES_FILE] == 77 + 1200 + 450 and half.files[m.DAILY_FILE] == 375
+
+
+def test_a_kind_with_no_sample_is_estimated_by_the_largest_figure_of_its_delay_and_named() -> None:
+    book_sample, single_sample, counts, rates = project_fixture()
+    wider = m.GridCounts(
+        book_lines={**counts.book_lines, ("q5", 7, 30, 0): 1, ("q5", 7, 30, 1): 1},
+        book_twins={**counts.book_twins, ("q5", 7, 30): 2},
+        single_lines={**counts.single_lines, (90, 0): 1},
+        daily_lines=counts.daily_lines,
+        single_daily_lines=counts.single_daily_lines,
+    )
+    projection = m.project_bytes(book_sample, single_sample, wider, rates, days=100)
+    assert set(projection.missing) == {
+        "book ('q5', 7, 30, 0)",
+        "book ('q5', 7, 30, 1)",
+        "twin ('q5', 7, 30)",
+        "single (90, 0)",
+    }
+    # the delay-0 kind takes 10 per line-day (the largest delay-0 figure), the delay-1 kind 7, the twins 3
+    assert projection.files[m.WEIGHTS_FILE] == 4600 + 10 * 1 * 100 + 7 * 1 * 100 + 3 * 2 * 100
+    assert projection.files[m.SINGLE_TRADES_FILE] == round(77 + 0.8 * 3000 + 0.3 * 3000 + 0.8 * 1 * 10 * 100)
+    with pytest.raises(ValueError, match="no book line"):
+        m.project_bytes([], single_sample, counts, rates, days=100)
+    with pytest.raises(ValueError, match="no single-coin line"):
+        m.project_bytes(book_sample, [], counts, rates, days=100)
+    only_delay_one = [s for s in book_sample if s.delay == 1]
+    with pytest.raises(ValueError, match="no sample"):
+        m.project_bytes(only_delay_one, single_sample, counts, rates, days=100)
+
+
+def test_a_small_timing_run_prints_each_line_kind_and_leaves_the_folder_empty(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    small_timing(monkeypatch)
+    calls: list[str] = []
+    for name in ("score_book_part", "score_single_part", "write_artifacts", "assemble_market", "book_prepared"):
+        real = getattr(m, name)
+        monkeypatch.setattr(m, name, lambda *a, _real=real, _name=name, **k: (calls.append(_name), _real(*a, **k))[1])
+    out_dir = tmp_path / "timing"
+    assert m.main(["--timing", "--out", str(out_dir), "--days", "90", "--coins", "12", "--lines", "6"]) == 0
+    printed = capsys.readouterr().out.splitlines()
+    text = "\n".join(printed)
+    # the functions `run` calls, each once
+    assert calls.count("score_book_part") == calls.count("score_single_part") == calls.count("write_artifacts") == 1
+    assert calls.count("assemble_market") == 1
+    assert out_dir.is_dir() and list(out_dir.iterdir()) == []
+    for line in (
+        "timing panel: 12 coins, 90 days (synthetic), 4 book lines (4 with a figure)",
+        "inputs from arrays and funding_daily:",
+        "features, scores of the whole panel and of the signal coins:",
+        "book scoring:",
+        "single-coin scoring:",
+        "artifacts: prepare",
+        "book check, funding re-derived",
+        "peak memory:",
+        "book own-book rows: 4 lines with a figure",
+        "book twin rows:",
+        "single-coin daily rows:",
+        "single-coin trade rows: 0 trades",
+        "artifact size projection on 1827 days",
+        "artifact size projection on 3000 days",
+    ):
+        assert line in text, line
+    for name in m.ARTIFACT_FILES:
+        assert sum(1 for p in printed if p.startswith(f"  projected bytes of {name}: ")) == 2  # one for each span
+    assert "NOTE: no single-coin trade in the sample" in text and "NOT SAMPLED" in text
+    assert "is UNDER the limit of 40000000000 bytes" in text and "the sample is incomplete" in text
+    # the last line is the total on the real span and the comparison with the limit is printed before it
+    assert printed[-1].startswith("PROJECTED_TOTAL_BYTES ") and int(printed[-1].split()[1]) > 0
+    total_1827 = next(p for p in printed if p.startswith("  total on 1827 days"))
+    assert f"{int(printed[-1].split()[1]) / 1e9:.3f} GB" in total_1827
+    # no figure of a cell: no line id of the grid is printed
+    assert "c1m-" not in text and "c1m1-" not in text and "sharpe" not in text.lower()
+
+
+def test_a_panel_too_short_for_any_book_figure_prints_the_kinds_then_refuses_the_projection(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On 60 days every book series is shorter than `book.MIN_STAT_DAYS` (the rank window takes the first 30 days),
+    so no book line has a figure: the command prints what it measured, exits 2 without a projection and leaves no
+    file."""
+    small_timing(monkeypatch)
+    out_dir = tmp_path / "short"
+    assert m.main(["--timing", "--out", str(out_dir), "--days", "60", "--coins", "12", "--lines", "6"]) == 2
+    captured = capsys.readouterr()
+    for line in (
+        "book own-book rows: 0 lines with a figure",
+        "book twin rows: 0 twin books",
+        "single-coin daily rows:",
+    ):
+        assert line in captured.out, line
+    assert "single-coin trade rows: 0 trades" in captured.out and "PROJECTED_TOTAL_BYTES" not in captured.out
+    assert "no book line of the sample has a figure" in captured.err
+    assert out_dir.is_dir() and list(out_dir.iterdir()) == []
+
+
+def test_the_timing_command_stops_when_the_projection_is_over_the_limit(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    small_timing(monkeypatch)
+    monkeypatch.setattr(m, "SIZE_LIMIT_BYTES", 1)
+    code = m.main(["--timing", "--out", str(tmp_path / "t"), "--days", "90", "--coins", "12", "--lines", "4"])
+    printed = capsys.readouterr().out.splitlines()
+    assert code == 1 and any(p.startswith("STOP: the projection on 1827 days exceeds") for p in printed)
+    assert any("is OVER the limit of 1 bytes" in p for p in printed)
+    assert printed[-1].startswith("PROJECTED_TOTAL_BYTES ") and list((tmp_path / "t").iterdir()) == []
+
+
+def test_a_failing_artifact_write_still_removes_every_file_of_the_timing_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    small_timing(monkeypatch)
+    real = m.book_samples
+
+    def fail(*args: Any, **kwargs: Any) -> Any:
+        raise RuntimeError("measuring failed after the files were written")
+
+    monkeypatch.setattr(m, "book_samples", fail)
+    out_dir = tmp_path / "t"
+    with pytest.raises(RuntimeError, match="after the files were written"):
+        m.run_timing(out_dir, 4, 60, 12, 1, lambda line: None)
+    assert list(out_dir.iterdir()) == []
+    monkeypatch.setattr(m, "book_samples", real)
