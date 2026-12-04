@@ -739,8 +739,8 @@ def test_a_cell_names_its_arm_its_baseline_and_a_family_that_is_its_rules() -> N
 def test_the_planned_count_is_5369_and_t1_is_counted_once(tmp_path: Path) -> None:
     registry, briefs = scan.planned_parts()
 
-    assert registry == {"m1_atlas": 52, "x1_cross_section": 3_370, STUDY: 675}
-    assert briefs == {"c1m_carry_positioning": 1_272}
+    assert registry == {"m1_atlas": 52, "x1_cross_section": 3_370, STUDY: 675, "c1m_carry_positioning": 1_272}
+    assert briefs == {}
     assert sum(registry.values()) + sum(briefs.values()) == 5_369
     assert scan.trials_of(tmp_path) == (5_369, 5_369, 0)
     assert scan.PLANNED_BRIEFS == briefs

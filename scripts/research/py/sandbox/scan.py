@@ -42,7 +42,16 @@ import pyarrow.parquet as pq
 
 from r4 import data as r4_data
 from r4 import stats as r4_stats
-from sandbox import EXPLORE_END_MS, HISTORY_END_MS, runlog, runner, t1_declaration, t1_signals, x1_declaration
+from sandbox import (
+    EXPLORE_END_MS,
+    HISTORY_END_MS,
+    c1m_declaration,
+    runlog,
+    runner,
+    t1_declaration,
+    t1_signals,
+    x1_declaration,
+)
 from sandbox import book as book_engine
 from sandbox.atlas import bar_returns
 from sandbox.bars import DAY_MS, INTERVAL_MS, MONDAY_OFFSET_MS, WEEK_MS
@@ -93,11 +102,10 @@ class ScanError(Exception):
 # `STUDIES` (a key in both raises at import). X1's moved on registering: 3,360 trials and 10 controls (study brief
 # `briefs/X1-cross-section.md`, section "Trials"), now `STUDIES["x1_cross_section"].planned_cells`.
 PLANNED_BRIEFS: dict[str, int] = {
-    # Module briefs written before X1's scan, counted in N by clause C1 ("written by the day of the scan"): C1m's 632
-    # cells x 2 + 8 controls (brief `C1m-carry-positioning-draft4.md`). T1's 336 cells x 2 + 3 controls (brief
-    # `T1-time-series-exits-draft4.md`, "The count") moved to `STUDIES` on registering, 675 cells. When a brief's study
-    # registers, its entry moves to `STUDIES`.
-    "c1m_carry_positioning": 1272,
+    # Module briefs written before X1's scan, counted in N by clause C1 ("written by the day of the scan"). None is
+    # left: T1's 336 cells x 2 + 3 controls (brief `T1-time-series-exits-draft4.md`, "The count") moved to `STUDIES` on
+    # registering, 675 cells, and C1m's 632 cells x 2 + 8 controls (brief `C1m-carry-positioning-draft5.md`) moved to
+    # `STUDIES` on registering, 1,272 charged records. When a brief's study registers, its entry moves to `STUDIES`.
 }
 
 
@@ -325,6 +333,58 @@ def _t1_cells() -> tuple[CellSpec, ...]:
     return tuple(cells)
 
 
+C1M_READER = "sandbox.scan_c1m"
+
+
+def _c1m_load(config: dict[str, Any], row: Mapping[str, Any]) -> Market:
+    """The market of a C1m run, from `sandbox.scan_c1m` (imported on use: that module imports this one)."""
+    return importlib.import_module(C1M_READER).load(config, row)
+
+
+def _c1m_config(run_dir: Path) -> dict[str, Any]:
+    """The config of a C1m run, from `sandbox.scan_c1m`: its report prints none, see `scan_c1m.config_of`."""
+    return importlib.import_module(C1M_READER).config_of(run_dir)
+
+
+def _c1m_cells() -> tuple[CellSpec, ...]:
+    """The 632 delay-0 cells of C1m, each with its delay-1 partner and its baseline: the 576 book cells with the flat
+    baseline `c1m-baseline-flat` and the 56 single-coin cells with `c1m1-baseline`.
+
+    One study holds both kinds, so it has one entry and the scan names at most one nominee for the module. `book` is set
+    on the entry: it only changes `item_5` for a cell that has a figure and no `pSign` (it fails instead of reading
+    n/a), A2.2 requires that for book cells, and the study computes the second null for every single-coin line too, so a
+    single-coin cell without `pSign` would be a defect of the run and failing it is the stricter reading. No code of
+    `item_5` or `evaluate_run` changes.
+
+    # CHOICE: the family of a cell is its signal and direction (a single-coin cell adds its level q) and its parameter
+    # the lookback L (the full id names the rest). Both are labels of the record only: no item reads them.
+    """
+    cells = []
+    for cell in c1m_declaration.expand_book_cells():
+        cells.append(
+            CellSpec(
+                record_id=c1m_declaration.line_id(cell),
+                family=f"{cell.signal}-{cell.direction}",
+                parameter=cell.L,
+                timeframe="1d",
+                arm_id=c1m_declaration.line_id(replace(cell, delay=1)),
+                baseline_id=c1m_declaration.BASELINE_FLAT_ID,
+            )
+        )
+    for single in c1m_declaration.expand_single_cells():
+        cells.append(
+            CellSpec(
+                record_id=c1m_declaration.line_id(single),
+                family=f"{single.signal}-{single.direction}-q{single.q}",
+                parameter=single.L,
+                timeframe="1d",
+                arm_id=c1m_declaration.line_id(replace(single, delay=1)),
+                baseline_id=c1m_declaration.SINGLE_BASELINE_ID,
+            )
+        )
+    return tuple(cells)
+
+
 def _nominable(timeframes: Sequence[str]) -> tuple[str, ...]:
     return tuple(tf for tf in timeframes if complete_bars_in_sealed_span(tf) >= SEALED_BARS_FLOOR)
 
@@ -372,6 +432,26 @@ STUDIES: Mapping[str, StudySpec] = MappingProxyType(
             config_of=_t1_config,
             load=_t1_load,
             reader=T1_READER,
+        ),
+        "c1m_carry_positioning": StudySpec(
+            name="c1m_carry_positioning",
+            # The name the runner logs: the importable module of the study (`sandbox.studies.c1m_carry_positioning`).
+            logged_name="sandbox.studies.c1m_carry_positioning",
+            planned_cells=1_272,
+            fitted=False,
+            fitted_keys=(),
+            eras=("perp",),
+            timeframes=_nominable(("1d",)),
+            cells=_c1m_cells(),
+            config_of=_c1m_config,
+            load=_c1m_load,
+            book=True,
+            extra_charged_ids=tuple(
+                control
+                for control in c1m_declaration.control_ids()
+                if control not in (c1m_declaration.BASELINE_FLAT_ID, c1m_declaration.SINGLE_BASELINE_ID)
+            ),
+            reader=C1M_READER,
         ),
     }
 )
