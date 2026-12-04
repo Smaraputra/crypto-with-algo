@@ -249,6 +249,40 @@ def test_the_worker_count_changes_no_draw_and_no_figure(
         assert (context_one.run_dir / name).read_bytes() == (context_two.run_dir / name).read_bytes()
 
 
+@pytest.mark.parametrize("null", [m.NULL_NAME, m.SIGN_NULL_NAME])
+@pytest.mark.parametrize("timeframe", TIMEFRAMES)
+def test_a_draw_scores_the_coins_in_the_order_of_the_real_pass_bit_for_bit(
+    basis: m.Basis, monkeypatch: pytest.MonkeyPatch, timeframe: str, null: str
+) -> None:
+    task = m.DrawTask(timeframe, null, 2)
+    inputs = m.draw_inputs(basis.frames, basis.costs, LINES)
+    assert list(basis.frames[timeframe]) == list(m.SIGNAL_COINS) != sorted(m.SIGNAL_COINS)
+    frames, _ = m.surrogate_frames(basis.frames[timeframe], task, 20261220, 20261221)
+    assert list(frames) == sorted(m.SIGNAL_COINS)
+    seen: list[list[str]] = []
+    original = m.score_real
+
+    def spy(bars: Any, *args: Any, **kwargs: Any) -> Any:
+        seen.append(list(bars))
+        return original(bars, *args, **kwargs)
+
+    monkeypatch.setattr(m, "score_real", spy)
+    drawn = m.surrogate_draw(inputs, 20261220, 20261221, task)
+
+    # The coins reach the scoring in the order of the bars, as in the real pass.
+    assert seen == [list(m.SIGNAL_COINS)]
+    in_real_order = {symbol: frames[symbol] for symbol in basis.frames[timeframe]}
+    expected = original(
+        in_real_order,
+        timeframe,
+        basis.costs,
+        None,
+        lines=[line for line in LINES if line.timeframe == timeframe],
+        baseline=False,
+    )
+    assert drawn.figures == {record_id: float(result.figure) for record_id, result in expected.items()}
+
+
 def test_draw_tasks_cover_every_timeframe_and_null_in_draw_order() -> None:
     tasks = m.draw_tasks()
 
@@ -857,7 +891,9 @@ def test_the_rolling_view_of_a_long_series_gives_its_window_statistics() -> None
     assert float(cells[5]) == pytest.approx(float((windows > 0).mean()), rel=1e-5)
 
 
-def fake_scored(net: np.ndarray) -> m.Scored:
+def fake_scored(
+    net: np.ndarray, daily: pa.Table | None = None, years: tuple[tuple[int, int, float, float], ...] = ()
+) -> m.Scored:
     return m.Scored(
         record_id="fake",
         kind="trial",
@@ -866,13 +902,137 @@ def fake_scored(net: np.ndarray) -> m.Scored:
         bars=len(net),
         figure=0.0,
         gross=0.0,
-        years=(),
+        years=years,
         extras={},
         first_day=0,
         net_by_day=net,
         trades_table=m.TRADES_SCHEMA.empty_table(),
-        daily_table=m.DAILY_SCHEMA.empty_table(),
+        daily_table=m.DAILY_SCHEMA.empty_table() if daily is None else daily,
     )
+
+
+def fake_daily(seed: int, starts: dict[str, int], days: int, first_day_ms: int) -> pa.Table:
+    """A daily table of coins, each from its own day offset (`starts`) to the last of `days` days, with random bars and
+    long and short nets. Nothing here is a market."""
+    rng = np.random.default_rng(seed)
+    rows: list[dict[str, Any]] = []
+    for symbol, start in starts.items():
+        for offset in range(start, days):
+            long_net = float(rng.normal(0.0, 0.01))
+            short_net = float(rng.normal(0.0, 0.01))
+            rows.append(
+                {
+                    "recordId": "fake",
+                    "era": m.ERA,
+                    "timeframe": "1d",
+                    "symbol": symbol,
+                    "day": first_day_ms + offset * DAY,
+                    "bars": int(rng.integers(1, 25)),
+                    "gross": 0.0,
+                    "cost": 0.0,
+                    "net": long_net + short_net,
+                    "longNet": long_net,
+                    "shortNet": short_net,
+                }
+            )
+    return pa.Table.from_pylist(rows, schema=m.DAILY_SCHEMA)
+
+
+def tables_of(text: str) -> list[dict[str, list[str]]]:
+    """Every markdown table of `text` as {first cell: the other cells}, in order."""
+    lines = text.splitlines()
+    tables: list[dict[str, list[str]]] = []
+    for at, line in enumerate(lines):
+        if not line.startswith("| line"):
+            continue
+        body: dict[str, list[str]] = {}
+        for row in lines[at + 2 :]:
+            if not row.startswith("|"):
+                break
+            cells = [c.strip() for c in row.strip("|").split("|")]
+            body[cells[0]] = cells[1:]
+        tables.append(body)
+    return tables
+
+
+def test_the_year_view_shows_the_long_and_the_short_net_apart_per_year() -> None:
+    first = 1_672_531_200_000 + 150 * DAY  # 2023-05-31: the run spans 2023, 2024 and 2025
+    daily = fake_daily(7, {"AAA": 0, "BBB": 100}, 700, first)
+    frame = daily.to_pandas()
+    frame["year"] = pd.to_datetime(frame["day"], unit="ms").dt.year
+    assert sorted(frame["year"].unique().tolist()) == [2023, 2024, 2025]
+    years = tuple((int(y), 1, 0.0, 0.0) for y in sorted(frame["year"].unique()))
+
+    text = m._year_table([m.Row(fake_scored(np.zeros(3), daily, years), None, None)])
+
+    net_table, long_table, short_table = tables_of(text)
+    assert list(net_table) == list(long_table) == list(short_table) == ["fake"]
+    for table, column in ((long_table, "longNet"), (short_table, "shortNet")):
+        assert len(table["fake"]) == 3
+        for cell, year in zip(table["fake"], (2023, 2024, 2025), strict=True):
+            # Brute force: the column summed over the coin days of the year, over their bars.
+            total = 0.0
+            bars = 0
+            for rec in frame.itertuples():
+                if rec.year == year:
+                    total += getattr(rec, column)
+                    bars += rec.bars
+            assert float(cell) == pytest.approx(total / bars, rel=1e-5)
+
+
+def test_the_year_view_of_a_run_adds_up_to_the_net_of_the_year(done: dict[str, Any]) -> None:
+    section = next(s for s in done["output"].sections if s.startswith("## Per calendar year"))
+    net_table, long_table, short_table = tables_of(section)
+    daily = pq.read_table(done["dir"] / m.DAILY_FILE).to_pandas()
+    daily["year"] = pd.to_datetime(daily["day"], unit="ms").dt.year
+    header = next(line for line in section.splitlines() if line.startswith("| line"))
+    years = [int(c) for c in header.strip("|").split("|")[1:]]
+
+    assert set(net_table) == set(long_table) == set(short_table) == {*LINE_IDS, *CONTROL_IDS}
+    checked = 0
+    for record_id in net_table:
+        of_line = daily[daily["recordId"] == record_id]
+        for position, year in enumerate(years):
+            inside = of_line[of_line["year"] == year]
+            if inside.empty:
+                assert long_table[record_id][position] == short_table[record_id][position] == "n/a"
+                continue
+            bars = inside["bars"].sum()
+            long_cell = float(long_table[record_id][position])
+            short_cell = float(short_table[record_id][position])
+            assert long_cell == pytest.approx(inside["longNet"].sum() / bars, rel=1e-5)
+            assert short_cell == pytest.approx(inside["shortNet"].sum() / bars, rel=1e-5)
+            assert long_cell + short_cell == pytest.approx(float(net_table[record_id][position]), rel=1e-4, abs=1e-9)
+            checked += 1
+    assert checked >= len(LINE_IDS)
+
+
+def test_the_rolling_view_shows_the_long_and_the_short_net_apart_per_window() -> None:
+    first = 1_672_531_200_000
+    days = 420
+    daily = fake_daily(11, {"AAA": 0, "BBB": 0, "CCC": 60}, days, first)
+    rows = daily.to_pylist()
+
+    text = m._rolling_table([m.Row(fake_scored(np.zeros(days), daily), None, None)])
+
+    _, long_table, short_table = tables_of(text)
+    for table, column in ((long_table, "longNet"), (short_table, "shortNet")):
+        # Brute force: the mean over the three coins of each day (a coin with no bar counts zero), then every window.
+        daily_mean = [sum(r[column] for r in rows if r["day"] == first + d * DAY) / 3.0 for d in range(days)]
+        windows = [sum(daily_mean[w : w + m.ROLLING_DAYS]) for w in range(days - m.ROLLING_DAYS + 1)]
+        cells = table["fake"]
+        assert int(cells[0]) == len(windows) == 56
+        assert float(cells[1]) == pytest.approx(min(windows), rel=1e-5)
+        assert float(cells[2]) == pytest.approx(float(np.median(windows)), rel=1e-5)
+        assert float(cells[3]) == pytest.approx(max(windows), rel=1e-5)
+        assert float(cells[4]) == pytest.approx(sum(w > 0 for w in windows) / len(windows), rel=1e-5)
+
+
+def test_the_side_views_of_a_line_with_no_daily_rows_are_n_a() -> None:
+    text = m._rolling_table([m.Row(fake_scored(np.zeros(10)), None, None)])
+
+    _, long_table, short_table = tables_of(text)
+    assert long_table == short_table == {"fake": ["0", "n/a", "n/a", "n/a", "n/a"]}
 
 
 def test_the_1d_view_counts_the_settlements_inside_the_exit_bars_that_are_not_charged(
@@ -1030,6 +1190,36 @@ def test_timing_refuses_a_folder_that_is_not_empty(tmp_path: Path, capsys: pytes
     assert m.main(["--timing", "--out", str(tmp_path), "--days", "30"]) == 2
     assert "empty folder" in capsys.readouterr().err
     assert (tmp_path / "keep").read_text() == "x"
+
+
+@pytest.mark.parametrize("arguments", [["--preflight", "--config", "x"], ["--timing", "--out", "x"]])
+def test_an_artifact_consistency_failure_has_its_own_message_without_a_value_and_exit_2(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, arguments: list[str]
+) -> None:
+    def fail(*args: Any, **kwargs: Any) -> int:
+        raise m.ArtifactError("the net of t1-x is 0.123456 and not 0.654321")
+
+    monkeypatch.setattr(m, "run_preflight", fail)
+    monkeypatch.setattr(m, "run_timing", fail)
+    arguments = [str(tmp_path / "x") if a == "x" else a for a in arguments]
+
+    assert m.main(arguments) == 2
+
+    err = capsys.readouterr().err
+    assert err.strip() == "artifact consistency check failed"
+    assert "0.123456" not in err and "bad input" not in err
+
+
+def test_a_config_error_is_still_a_bad_input(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail(*args: Any, **kwargs: Any) -> int:
+        raise m.ConfigError("config keys: missing")
+
+    monkeypatch.setattr(m, "run_preflight", fail)
+
+    assert m.main(["--preflight", "--config", str(tmp_path / "x")]) == 2
+    assert "bad input: config keys: missing" in capsys.readouterr().err
 
 
 def test_the_preflight_report_lines_are_the_ones_the_study_prints(world: dict[str, Any]) -> None:

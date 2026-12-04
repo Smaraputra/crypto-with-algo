@@ -1086,6 +1086,9 @@ def surrogate_draw(inputs: Mapping[str, DrawInput], seed: int, sign_seed: int, t
     """
     segment = inputs[task.timeframe]
     frames, skipped = surrogate_frames(segment.bars, task, seed, sign_seed)
+    # The surrogate functions return the coins sorted by name. The real pass sums the coins in the order of the bars
+    # (`SIGNAL_COINS`), so a draw uses that order too and pools in the same order as the real pass, bit for bit.
+    frames = {symbol: frames[symbol] for symbol in segment.bars}
     scored = score_real(frames, task.timeframe, segment.costs, None, lines=segment.lines, baseline=False)
     figures = {record_id: float(result.figure) for record_id, result in scored.items()}
     bad = sorted(record_id for record_id, value in figures.items() if not math.isfinite(value))
@@ -1974,42 +1977,84 @@ def _control_table(rows: Sequence[Row]) -> str:
     )
 
 
+def _side_by_year(table: pa.Table, column: str) -> dict[int, float]:
+    """One side's net per bar of each UTC year of the bar's open, from the `longNet` or `shortNet` column of a line's
+    daily rows: the column summed over the coins' days of the year, over their bars. A window sum, no new statistic."""
+    if table.num_rows == 0:
+        return {}
+    day = table.column("day").to_numpy()
+    bars = table.column("bars").to_numpy().astype(np.int64)
+    value = table.column(column).to_numpy()
+    years = day.astype("datetime64[ms]").astype("datetime64[Y]").astype(np.int64) + 1970
+    return {
+        int(year): float(value[years == year].sum()) / int(bars[years == year].sum())
+        for year in np.unique(years).tolist()
+    }
+
+
+def _side_daily_series(table: pa.Table, column: str) -> np.ndarray:
+    """One side's daily net, the mean over the coins of each coin's day (a coin with no bar counts zero), on every UTC
+    day from the first to the last with a bar: the series of `pooled_daily_net` for `longNet` or `shortNet`."""
+    if table.num_rows == 0:
+        return np.empty(0)
+    day = table.column("day").to_numpy().astype(np.int64)
+    coins = len(table.column("symbol").unique())
+    first = int(day.min())
+    total = np.zeros((int(day.max()) - first) // DAY_MS + 1)
+    np.add.at(total, (day - first) // DAY_MS, table.column(column).to_numpy())
+    return total / coins
+
+
 def _year_table(rows: Sequence[Row]) -> str:
     years = sorted({y for r in rows for y, _, _, _ in r.scored.years})
     body = []
     for r in rows:
         by_year = {y: v for y, _, _, v in r.scored.years}
         body.append((r.scored.record_id, *(by_year.get(y) for y in years)))
-    return (
+    parts = [
         "## Per calendar year\n\nThe net log return per bar of each UTC year of the bar's open, per line, trial lines "
-        "then controls.\n\n" + _md_table(("line", *(str(y) for y in years)), body)
-    )
+        "then controls. Below it the long net and the short net of the same years, apart (the `longNet` and "
+        "`shortNet` columns of the daily rows, over the bars of the year).\n\n"
+        + _md_table(("line", *(str(y) for y in years)), body)
+    ]
+    for label, column in (("Long net per bar", "longNet"), ("Short net per bar", "shortNet")):
+        side = []
+        for r in rows:
+            by_year = _side_by_year(r.scored.daily_table, column)
+            side.append((r.scored.record_id, *(by_year.get(y) for y in years)))
+        parts.append(f"{label}\n\n" + _md_table(("line", *(str(y) for y in years)), side))
+    return "\n\n".join(parts)
+
+
+def _window_row(record_id: str, net: np.ndarray) -> tuple[object, ...]:
+    windows = rolling_sums(net)
+    if len(windows):
+        return (
+            record_id,
+            len(windows),
+            float(windows.min()),
+            float(np.median(windows)),
+            float(windows.max()),
+            float((windows > 0).mean()),
+        )
+    return (record_id, 0, None, None, None, None)
 
 
 def _rolling_table(rows: Sequence[Row]) -> str:
-    body = []
-    for r in rows:
-        windows = rolling_sums(r.scored.net_by_day)
-        if len(windows):
-            body.append(
-                (
-                    r.scored.record_id,
-                    len(windows),
-                    float(windows.min()),
-                    float(np.median(windows)),
-                    float(windows.max()),
-                    float((windows > 0).mean()),
-                )
-            )
-        else:
-            body.append((r.scored.record_id, 0, None, None, None, None))
-    return (
+    headers = ("line", "windows", "lowest", "median", "highest", "shareAboveZero")
+    body = [_window_row(r.scored.record_id, r.scored.net_by_day) for r in rows]
+    parts = [
         f"## Rolling {ROLLING_DAYS}-day windows\n\nThe sum of the daily net over every window of {ROLLING_DAYS} "
         "consecutive UTC days, the daily net being the mean over the ten coins of each coin's net log return that day "
         "(a coin with no bar counts zero). Window sums of the series that the artifacts hold, no new statistic. "
         "Per line the number of windows and their lowest, middle and highest sum, and the share of windows above "
-        "zero.\n\n" + _md_table(("line", "windows", "lowest", "median", "highest", "shareAboveZero"), body)
-    )
+        "zero. Below it the same figures for the long net and the short net apart (the `longNet` and `shortNet` "
+        "columns of the daily rows).\n\n" + _md_table(headers, body)
+    ]
+    for label, column in (("Long net", "longNet"), ("Short net", "shortNet")):
+        side = [_window_row(r.scored.record_id, _side_daily_series(r.scored.daily_table, column)) for r in rows]
+        parts.append(f"{label}\n\n" + _md_table(headers, side))
+    return "\n\n".join(parts)
 
 
 def _usage_section(usage: pd.DataFrame) -> str:
@@ -2513,6 +2558,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not args.out:
             raise ValueError("--timing needs --out")
         return run_timing(Path(args.out), args.days, print)
+    except ArtifactError:
+        # An artifact consistency failure is not a bad argument: its own message, without the value of the failure
+        # (the message of the error can hold a figure of a line).
+        print("artifact consistency check failed", file=sys.stderr)
+        return 2
     except (OSError, ValueError, runner.RunnerError) as exc:
         print(f"bad input: {exc}", file=sys.stderr)
         return 2
