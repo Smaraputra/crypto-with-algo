@@ -897,7 +897,9 @@ def test_the_plan_is_the_1264_lines_then_the_8_controls_and_charges_1272(
     assert len(planned) == 1264 + 8 == 1272
     assert [p.kind for p in planned] == ["trial"] * 1264 + ["control"] * 8
     assert sum(p.configurations for p in planned) == decl.N_CHARGED == 1272
-    assert sum(p.configurations for p in planned) == scan.PLANNED_BRIEFS["c1m_carry_positioning"]
+    # The count the scan charges: the registry entry since the scan reader registered (it was the planned brief).
+    assert "c1m_carry_positioning" not in scan.PLANNED_BRIEFS
+    assert sum(p.configurations for p in planned) == scan.STUDIES["c1m_carry_positioning"].planned_cells
     assert sum(p.configurations for p in planned if p.kind == "trial") == decl.N_TRIAL_LINES
     assert len({p.record_id for p in planned}) == 1272
     panel = world.universe.panel
