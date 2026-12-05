@@ -808,7 +808,8 @@ def test_15_a_run_end_to_end(cut: W, tmp_path: Path) -> None:
     assert [p.record_id for p in planned] == ids
     assert [r.record_id for r in output.results] == ids
     runner.validate_results(planned, output.results)
-    assert output.artifacts == []
+    assert output.artifacts == ["daily.parquet", "weights.parquet", "funding.parquet", "features.parquet"]
+    assert sorted(path.name for path in tmp_path.iterdir()) == sorted(output.artifacts)
     declaration, _ = m.rebuild_declaration(context.paths, context.datasets)
     market = m.load_market(context.paths, declaration)
     direct = xs2_cells.score_all(
@@ -988,9 +989,16 @@ def test_18_the_scores_panel(main: W, main_built: Built, monkeypatch: pytest.Mon
 def test_19_the_report_sections(cut: W, tmp_path: Path, main_built: Built) -> None:
     context, planned, output = run_cut(cut, tmp_path)
     declaration, digest = main_built.declaration, main_built.digest
-    assert len(output.sections) == 5 and all(s.startswith("## ") for s in output.sections)
+    assert len(output.sections) == 6 and all(s.startswith("## ") for s in output.sections)
     headings = [s.splitlines()[0] for s in output.sections]
-    assert headings == ["## Declaration", "## Preflight (return free)", "## Cells", "## Controls", "## Calendar years"]
+    assert headings == [
+        "## Declaration",
+        "## Preflight (return free)",
+        "## Cells",
+        "## Controls",
+        "## Calendar years",
+        "## Artifacts",
+    ]
     declaration_section, preflight_section, cell_section = output.sections[:3]
     for text in (
         digest,
