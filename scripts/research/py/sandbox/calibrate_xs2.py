@@ -40,16 +40,37 @@ Rulings of build brief 32g: R1 a setting is not a grid cell (its book cell is bu
 own), R2 every key is the setting's own signal name, R3 the seeds are read from `xs2_declaration` and the trial mode
 refuses the reserved ones, R4 the view reads the plain synthetic panel, R5 the view's score, R6 the calibration is for
 both kept signals.
+
+The command (build brief 32g, Part 2). `run --mode registered --shard <i>/<n> --out DIR` computes the shard of the
+registered calibration (the registered seed, 3,000 panels per kind and shape, 500 view panels per shape, 500 draws; it
+has no seed, panel, draws or revision option), `run --mode trial --seed S --panels P [--draws D] [--shard i/n]
+[--revision-file F]` computes a trial that carries no verdict (R3 refuses the reserved seeds), `merge --out DIR` reads
+every shard of one run, recomputes every count from the data files and writes `calibration.json` and
+`calibration.md`, and `timing --panels N` prints seconds only, on the timing seed. A shard is a data file
+`shard-<i>-of-<n>.npz` (`panels` and `view_panels` as int64, `p_boot` and `p_sign` as float64 and `stat` as float32 of
+shape (4, panels, 36) with the combos in `calibrate_x1.combos()` order, `view_p_boot`, `view_p_sign` and `view_stat` of
+shape (2, view panels, 2) with the shapes in `synth.SHAPES` order and the sizes in `VIEW_SIZES` order) and the record
+`shard-<i>-of-<n>.json` that names it, written last. The code digest of a shard is `calibrate_x1.code_digest()`: every
+`*.py` file of the `sandbox` package folder except the `tests` folder, with the digest of the `r4` package. The record
+also holds the sha256 of the ten source files of `HASHED_FILES`, read from disk at the start of each shard and again at
+the merge. The code cannot vouch for the commit: the commit comes from the revision file.
 """
 
 from __future__ import annotations
 
+import argparse
 import dataclasses
 import hashlib
+import json
 import math
+import os
+import re
+import resource
+import sys
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from types import MappingProxyType
 from typing import Any, NamedTuple
 
@@ -58,6 +79,7 @@ import numpy as np
 from sandbox import book, calibrate_x1, synth, xs2_declaration, xs2_features
 from sandbox.calibrate_c1m import Ar1, ar1_matrix
 from sandbox.calibrate_x1 import (
+    ENVIRONMENT_KEYS,
     JOINT_NAME,
     LEVELS,
     LINES,
@@ -68,14 +90,26 @@ from sandbox.calibrate_x1 import (
     NO_FIGURE_NAME,
     NULL_NAMES,
     NULLS,
+    PRINTED_NO_LINE,
     REGISTERED_DRAWS,
     REGISTERED_PANELS,
+    SHARD_NPZ_RE,
+    SHARD_RE,
+    TRIAL_BANNER,
     VIEW_PANELS,
     CalibrationError,
+    code_digest,
+    combo_index,
     combos,
     count_at_most,
+    environment,
+    expected_panels,
+    parse_shard_spec,
     scaled_line,
+    shard_paths,
+    view_total,
 )
+from sandbox.runner import REVISION_FILE, RunnerError, read_commit
 
 CALIBRATION_SEED = xs2_declaration.CALIBRATION_SEED
 TIMING_SEED = xs2_declaration.TIMING_SEED
@@ -1019,3 +1053,963 @@ def verdict_of(failed: Sequence[dict[str, Any]]) -> str:
     # CHOICE: X1 has no such function (its merge writes the verdict inline), so it is written here.
     """
     return "PASS" if not failed else "FAIL"
+
+
+# 8. Files: shards, the merge and the result
+
+SHARD_FORMAT = 1
+ARRAY_NAMES = ("p_boot", "p_sign", "stat")
+VIEW_ARRAY_NAMES = ("view_p_boot", "view_p_sign", "view_stat")
+# CHOICE: the figures that are t statistics are stored as float32, like X1's and C1m's `stat`, the p values as float64.
+# A p value is of the form (1 + count) / (1 + draws) and must keep its exact form for the counts.
+FLOAT32_ARRAYS = frozenset({"stat", "view_stat"})
+VIEW_WIDTH = len(VIEW_SIZES)
+N_VIEW_COMBOS = len(SHAPES)
+# CHOICE: the brief names nine files, build brief 32g step 0 (ruling 3 of the review of Part 1) adds `costs.py`
+# because `book.decision_ranks` reads it.
+HASHED_FILES = (
+    "book.py",
+    "costs.py",
+    "synth.py",
+    "calibrate_x1.py",
+    "calibrate_c1m.py",
+    "x1_cells.py",
+    "xs2_features.py",
+    "xs2_cells.py",
+    "xs2_declaration.py",
+    "calibrate_xs2.py",
+)
+PACKAGE_DIR = Path(__file__).resolve().parent
+SOURCE_FILES_LABEL = (
+    "Source files that made the shards (sha256 read from disk at the start of each shard and again at the merge):"
+)
+PLACEBO_NOTE = (
+    "The 16 settings with the signal `placebo` are the placebo settings of XS2: scores independent of returns, so "
+    "their tested series has mean zero in every kind. The placebo settings keep no id of a grid cell, their ids are "
+    "this module's own (`xs2cal-placebo-...`)."
+)
+LEAN_SENTENCE = (
+    "The mean tested t of each `mom` real setting of the kind stressed, per shape, over the panels with a figure, and "
+    "the mean of those over the ten `mom` settings. Each `rev` setting is the mirror of its `mom` setting (minus the "
+    "same figure, panel by panel), so a mean over all twenty real settings is zero by construction and is not "
+    "printed. The synthetic flow is independent of returns apart from the same-day ties to the day's own move, so "
+    "this size shows the lean of the engine and of the scores on this panel, and it does not measure the lean of a "
+    "real score."
+)
+MOM_MEAN_LABEL = "mean over the ten `mom` settings (each `rev` setting is its mirror, with minus the same figure)"
+
+
+def file_hashes(package_dir: Path | None = None) -> dict[str, str]:
+    """The sha256 of each of the ten source files that the run's code is tied to, by file name."""
+    root = PACKAGE_DIR if package_dir is None else Path(package_dir)
+    return {name: hashlib.sha256((root / name).read_bytes()).hexdigest() for name in HASHED_FILES}
+
+
+def _publish(tmp: Path, final: Path) -> None:
+    """Move a finished temporary file to its final name, refusing to overwrite.
+
+    # CHOICE: a copy of `calibrate_x1._publish` (a private name). A test ties the two.
+    """
+    try:
+        os.link(tmp, final)
+    except FileExistsError as exc:
+        tmp.unlink(missing_ok=True)
+        raise CalibrationError(f"{final.name} already exists") from exc
+    tmp.unlink()
+
+
+def _write_bytes_atomic(final: Path, data: bytes) -> None:
+    """# CHOICE: a copy of `calibrate_x1._write_bytes_atomic` (a private name). A test ties the two."""
+    tmp = final.with_name(f".{final.name}.tmp")
+    with open(tmp, "wb") as handle:
+        handle.write(data)
+        handle.flush()
+        os.fsync(handle.fileno())
+    _publish(tmp, final)
+
+
+def _read_json(path: Path) -> dict[str, Any]:
+    """# CHOICE: a copy of `calibrate_x1._read_json` (a private name). A test ties the two."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise CalibrationError(f"cannot read {path.name}") from exc
+    if not isinstance(data, dict):
+        raise CalibrationError(f"{path.name} is not a shard record")
+    return data
+
+
+def _canonical_shard_jsons(out: Path) -> list[Path]:
+    """The canonical shard record files of a folder, in name order. A file that looks like a shard file but has a
+    non-canonical name is refused instead of ignored.
+
+    # CHOICE: a copy of `calibrate_x1._canonical_shard_jsons` (a private name). A test ties the two.
+    """
+    for path in sorted([*out.glob("shard-*-of-*.json"), *out.glob("shard-*-of-*.npz")]):
+        regex = SHARD_RE if path.suffix == ".json" else SHARD_NPZ_RE
+        if regex.fullmatch(path.name) is None:
+            raise CalibrationError(
+                f"{path.name} is not a canonical shard file name (shard-<i>-of-<n>, no leading zeros)"
+            )
+    return sorted(out.glob("shard-*-of-*.json"))
+
+
+def _check_p_and_figures(
+    name: str, arrays: Mapping[str, np.ndarray], names: Sequence[str], panel_ids: Sequence[int], draws: int
+) -> None:
+    """A figure is finite if and only if both p values are, and a finite p lies in [1 / (draws + 1), 1]. An infinity
+    is never a stored value.
+
+    # CHOICE: a copy of `calibrate_x1._check_p_and_figures` (a private name). A test ties the two.
+    """
+    p_boot, p_sign, stat = (np.asarray(arrays[n], dtype=np.float64) for n in names[:3])
+    low = 1.0 / (draws + 1)
+    fin_stat, fin_boot, fin_sign = np.isfinite(stat), np.isfinite(p_boot), np.isfinite(p_sign)
+    bad = (fin_stat != fin_boot) | (fin_stat != fin_sign)
+    bad |= np.isinf(stat) | np.isinf(p_boot) | np.isinf(p_sign)
+    bad |= fin_boot & ((p_boot < low) | (p_boot > 1.0))
+    bad |= fin_sign & ((p_sign < low) | (p_sign > 1.0))
+    if bad.any():
+        c, a, j = (int(x) for x in np.argwhere(bad)[0])
+        view = "view " if names[0].startswith("view_") else ""
+        raise CalibrationError(
+            f"{name} holds an inconsistent p value or figure at {view}combo {c}, panel {panel_ids[a]}, setting {j}"
+        )
+
+
+def _meta(mode: str, seed: int, index: int, count: int, total: int, draws: int, commit: str) -> dict[str, Any]:
+    return {
+        "format": SHARD_FORMAT,
+        "study": STUDY,
+        "mode": mode,
+        "banner": BANNER if mode == "registered" else f"{BANNER}. {TRIAL_BANNER}",
+        "seed": seed,
+        "shard": index,
+        "of": count,
+        "panelsTotal": total,
+        "viewPanelsTotal": view_total(total),
+        "draws": draws,
+        "designHash": design_hash(draws),
+        "commit": commit,
+        "codeDigest": code_digest(),
+        "fileSha256": file_hashes(),
+        "environment": environment(),
+    }
+
+
+META_COMPARED = (
+    "format",
+    "study",
+    "mode",
+    "of",
+    "designHash",
+    "commit",
+    "codeDigest",
+    "fileSha256",
+    "environment",
+    "seed",
+    "panelsTotal",
+    "viewPanelsTotal",
+    "draws",
+)
+
+
+def check_directory(out: Path, meta: dict[str, Any]) -> None:
+    """Refuse to start a shard when its files or a result exist, or when the shards present do not match."""
+    index, count = meta["shard"], meta["of"]
+    json_path, npz_path = shard_paths(out, index, count)
+    if (out / "calibration.json").exists() or (out / "calibration.md").exists():
+        raise CalibrationError("calibration.json exists, the calibration is done and is not rerun")
+    if json_path.exists() or npz_path.exists():
+        raise CalibrationError(f"{json_path.name} or its data file already exists, nothing is overwritten")
+    for other in _canonical_shard_jsons(out):
+        record = _read_json(other)
+        for key in META_COMPARED:
+            if record.get(key) != meta[key]:
+                raise CalibrationError(f"{other.name} has another {key}, this directory belongs to another run")
+
+
+def _array_shape(name: str, n_panels: int, n_views: int) -> tuple[int, int, int]:
+    if name in ARRAY_NAMES:
+        return (N_COMBOS, n_panels, N_SETTINGS)
+    return (N_VIEW_COMBOS, n_views, VIEW_WIDTH)
+
+
+def _array_dtype(name: str) -> type[np.floating]:
+    return np.float32 if name in FLOAT32_ARRAYS else np.float64
+
+
+def write_shard(
+    out: Path,
+    meta: dict[str, Any],
+    panels: Sequence[int],
+    view_panels: Sequence[int],
+    arrays: Mapping[str, np.ndarray],
+) -> Path:
+    """Write the data file, then the JSON that names it (the JSON is the marker of a complete shard)."""
+    json_path, npz_path = shard_paths(out, meta["shard"], meta["of"])
+    names = (*ARRAY_NAMES, *VIEW_ARRAY_NAMES)
+    if set(arrays) != set(names):
+        raise ValueError("the arrays of a shard are exactly " + ", ".join(names))
+    for name in names:
+        shape = _array_shape(name, len(panels), len(view_panels))
+        if arrays[name].shape != shape:
+            raise ValueError(f"{name} must have shape {shape}")
+    tmp = npz_path.with_name(f".{npz_path.name}.tmp")
+    stored = {name: arrays[name].astype(_array_dtype(name)) for name in names}
+    with open(tmp, "wb") as handle:
+        np.savez(
+            handle,
+            panels=np.asarray(panels, dtype=np.int64),
+            view_panels=np.asarray(view_panels, dtype=np.int64),
+            **stored,
+        )
+        handle.flush()
+        os.fsync(handle.fileno())
+    sha = hashlib.sha256(tmp.read_bytes()).hexdigest()
+    _publish(tmp, npz_path)
+    record = {
+        **meta,
+        "panels": [int(p) for p in panels],
+        "viewPanels": [int(p) for p in view_panels],
+        "npzSha256": sha,
+        "settings": N_SETTINGS,
+        "viewSizes": list(VIEW_SIZES),
+    }
+    _write_bytes_atomic(json_path, (json.dumps(record, sort_keys=True, indent=2) + "\n").encode("utf-8"))
+    return json_path
+
+
+def _run_shard(
+    out: Path,
+    mode: str,
+    seed: int,
+    total: int,
+    draws: int,
+    index: int,
+    count: int,
+    revision_file: str | os.PathLike[str],
+) -> Path:
+    registered = mode == "registered"
+    if registered and seed != CALIBRATION_SEED:
+        raise CalibrationError("the registered mode runs the registered seed only")
+    if not registered:
+        check_trial_seed(seed)
+    commit = read_commit(revision_file)
+    meta = _meta(mode, seed, index, count, total, draws, commit)
+    out.mkdir(parents=True, exist_ok=True)
+    check_directory(out, meta)
+    panels = expected_panels(index, count, total)
+    views = expected_panels(index, count, view_total(total))
+    arrays: dict[str, np.ndarray] = {
+        name: np.full(_array_shape(name, len(panels), len(views)), np.nan) for name in (*ARRAY_NAMES, *VIEW_ARRAY_NAMES)
+    }
+    for a, p in enumerate(panels):
+        for k, s in combos():
+            c = combo_index(k, s)
+            result = compute_combo(seed, k, s, p, draws, registered=registered)
+            arrays["p_boot"][c, a] = result.p_boot
+            arrays["p_sign"][c, a] = result.p_sign
+            arrays["stat"][c, a] = result.stat
+    for a, p in enumerate(views):
+        for s in range(len(SHAPES)):
+            view = compute_view(seed, s, p, draws, registered=registered)
+            arrays["view_p_boot"][s, a] = view.p_boot
+            arrays["view_p_sign"][s, a] = view.p_sign
+            arrays["view_stat"][s, a] = view.stat
+    return write_shard(out, meta, panels, views, arrays)
+
+
+def run_registered(
+    out: str | os.PathLike[str],
+    shard_index: int,
+    shard_count: int,
+    *,
+    revision_file: str | os.PathLike[str] = REVISION_FILE,
+) -> Path:
+    """The registered mode: the fixed seed, 3,000 panels per kind and shape and 500 view panels per shape, 500 draws.
+    No seed, no panel option. This is the one place that passes `registered=True` (through `_run_shard`)."""
+    if shard_count < 1 or not 0 <= shard_index < shard_count:
+        raise CalibrationError("--shard needs 0 <= i < n")
+    return _run_shard(
+        Path(out),
+        "registered",
+        CALIBRATION_SEED,
+        REGISTERED_PANELS,
+        REGISTERED_DRAWS,
+        shard_index,
+        shard_count,
+        revision_file,
+    )
+
+
+def run_trial(
+    out: str | os.PathLike[str],
+    seed: int,
+    panels: int,
+    shard_index: int = 0,
+    shard_count: int = 1,
+    *,
+    draws: int = REGISTERED_DRAWS,
+    revision_file: str | os.PathLike[str] = REVISION_FILE,
+) -> Path:
+    """The trial mode, for tests and trials: any seed that `check_trial_seed` allows (the trial seed among them)."""
+    check_trial_seed(seed)
+    if panels < 1:
+        raise CalibrationError("--panels must be positive")
+    if draws < 1:
+        raise CalibrationError("--draws must be positive")
+    if shard_count < 1 or not 0 <= shard_index < shard_count:
+        raise CalibrationError("--shard needs 0 <= i < n")
+    return _run_shard(Path(out), "trial", seed, panels, draws, shard_index, shard_count, revision_file)
+
+
+# 9. The merge
+
+SHARD_DTYPES = {"panels": np.dtype(np.int64), "view_panels": np.dtype(np.int64)} | {
+    name: np.dtype(_array_dtype(name)) for name in (*ARRAY_NAMES, *VIEW_ARRAY_NAMES)
+}
+
+
+def _check_provenance_fields(name: str, record: dict[str, Any]) -> None:
+    """A shard must carry the digest of the code, the sha256 of the ten files and the environment that made it, in the
+    stored form."""
+    digest, env, hashes = record.get("codeDigest"), record.get("environment"), record.get("fileSha256")
+    if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+        raise CalibrationError(f"{name} has no valid codeDigest, shards made before it was recorded are not merged")
+    if (
+        not isinstance(env, dict)
+        or sorted(env) != sorted(ENVIRONMENT_KEYS)
+        or not all(isinstance(v, str) and v for v in env.values())
+    ):
+        raise CalibrationError(f"{name} has no valid environment, shards made before it was recorded are not merged")
+    if (
+        not isinstance(hashes, dict)
+        or sorted(hashes) != sorted(HASHED_FILES)
+        or not all(isinstance(v, str) and re.fullmatch(r"[0-9a-f]{64}", v) for v in hashes.values())
+    ):
+        raise CalibrationError(f"{name} has no valid fileSha256, shards made before it was recorded are not merged")
+
+
+def load_shards(out: Path) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
+    """Read every shard of one run, check them against each other, and return (record, arrays by name).
+
+    The arrays have shape (combo, panel, setting) with the panels in ascending order of panel index. The view arrays
+    have the shapes (shape, view panel, size). A data file with another set of names, another shape or another dtype
+    than the layout of the module docstring is refused.
+    """
+    records: dict[int, dict[str, Any]] = {}
+    count = None
+    for path in _canonical_shard_jsons(out):
+        match = SHARD_RE.fullmatch(path.name)
+        assert match is not None
+        index, of = int(match.group(1)), int(match.group(2))
+        record = _read_json(path)
+        if record.get("format") != SHARD_FORMAT:
+            raise CalibrationError(
+                f"{path.name} has format {record.get('format')}, this code reads format {SHARD_FORMAT} only"
+            )
+        if record.get("study") != STUDY:
+            raise CalibrationError(f"{path.name} belongs to another study than {STUDY}")
+        _check_provenance_fields(path.name, record)
+        if record.get("shard") != index or record.get("of") != of:
+            raise CalibrationError(f"{path.name} names another shard than its file")
+        if count is None:
+            count = of
+        if of != count:
+            raise CalibrationError("the shards in the directory have different n")
+        records[index] = record
+    if count is None:
+        raise CalibrationError("no shard in the directory")
+    missing = [i for i in range(count) if i not in records]
+    if missing:
+        raise CalibrationError(f"missing shards {missing} of {count}")
+    first = records[0]
+    for index, record in records.items():
+        for key in META_COMPARED:
+            if record.get(key) != first.get(key):
+                raise CalibrationError(f"shard {index} differs from shard 0 in {key}")
+    mode, seed, total, draws = first["mode"], first["seed"], first["panelsTotal"], first["draws"]
+    if mode not in ("registered", "trial"):
+        raise CalibrationError("unknown mode")
+    if first["designHash"] != design_hash(draws):
+        raise CalibrationError("the design hash of the shards is not the design of this code")
+    if first["codeDigest"] != code_digest():
+        raise CalibrationError("the code that made the shards is not the code that merges them")
+    if first["fileSha256"] != file_hashes():
+        raise CalibrationError("the files that made the shards are not the files that merge them")
+    if first["viewPanelsTotal"] != view_total(total):
+        raise CalibrationError("the view panels of the shards are not those of this code")
+    if mode == "registered" and (seed != CALIBRATION_SEED or total != REGISTERED_PANELS or draws != REGISTERED_DRAWS):
+        raise CalibrationError("registered shards must carry the registered seed, panels and draws")
+    if mode == "trial":
+        check_trial_seed(seed)
+    names = (*ARRAY_NAMES, *VIEW_ARRAY_NAMES)
+    parts: dict[str, list[np.ndarray]] = {name: [] for name in names}
+    panels: list[np.ndarray] = []
+    view_panels: list[np.ndarray] = []
+    for index in range(count):
+        record = records[index]
+        _, npz_path = shard_paths(out, index, count)
+        try:
+            raw = npz_path.read_bytes()
+        except OSError as exc:
+            raise CalibrationError(f"cannot read {npz_path.name}") from exc
+        if hashlib.sha256(raw).hexdigest() != record.get("npzSha256"):
+            raise CalibrationError(f"{npz_path.name} does not match its record")
+        with np.load(npz_path) as data:
+            if sorted(data.files) != sorted(SHARD_DTYPES):
+                raise CalibrationError(f"{npz_path.name} does not hold exactly the arrays of a shard")
+            loaded = {name: np.asarray(data[name]) for name in SHARD_DTYPES}
+        for name, arr in loaded.items():
+            if arr.dtype != SHARD_DTYPES[name]:
+                raise CalibrationError(f"{name} of shard {index} has the wrong dtype")
+        shard_panels, shard_views = loaded["panels"], loaded["view_panels"]
+        arrays = {name: loaded[name] for name in names}
+        want = expected_panels(index, count, total)
+        want_views = expected_panels(index, count, view_total(total))
+        if shard_panels.tolist() != want or record.get("panels") != want:
+            raise CalibrationError(f"shard {index} does not hold exactly its panels")
+        if shard_views.tolist() != want_views or record.get("viewPanels") != want_views:
+            raise CalibrationError(f"shard {index} does not hold exactly its view panels")
+        for name, arr in arrays.items():
+            if arr.shape != _array_shape(name, len(want), len(want_views)):
+                raise CalibrationError(f"{name} of shard {index} has the wrong shape")
+            parts[name].append(arr)
+        _check_p_and_figures(npz_path.name, arrays, VIEW_ARRAY_NAMES, want_views, draws)
+        _check_p_and_figures(npz_path.name, arrays, ARRAY_NAMES, want, draws)
+        panels.append(shard_panels)
+        view_panels.append(shard_views)
+    merged: dict[str, np.ndarray] = {}
+    for label, found, group, wanted in (
+        ("panel", panels, ARRAY_NAMES, total),
+        ("view panel", view_panels, VIEW_ARRAY_NAMES, view_total(total)),
+    ):
+        every = np.concatenate(found)
+        if len(np.unique(every)) != len(every) or sorted(every.tolist()) != list(range(wanted)):
+            raise CalibrationError(f"every {label} index must be present exactly once")
+        order = np.argsort(every, kind="stable")
+        for name in group:
+            merged[name] = np.concatenate(parts[name], axis=1)[:, order, :]
+    return first, merged
+
+
+# 10. The result and the report
+
+
+def scope_of(kind: str, setting: Setting) -> str:
+    """ "level" or "gross" for a setting of a registered kind."""
+    return "level" if is_level_checked(kind, setting) else "gross"
+
+
+def _num(x: float) -> float | None:
+    """# CHOICE: a copy of `calibrate_x1._num` (a private name). A test ties the two."""
+    return None if not math.isfinite(x) else float(x)
+
+
+def _setting_rows(summary: dict[str, Any], c: int, kind: str) -> list[dict[str, Any]]:
+    # CHOICE: `bothNullsAt0.01` is recorded in every shape (X1 and C1m record it in the sealed shape only), so that the
+    # table shows the joint count beside each row. Only the sealed shape holds it to a line.
+    rows = []
+    for j, setting in enumerate(SETTINGS):
+        rows.append(
+            {
+                "id": setting.setting_id,
+                "noFigure": int(summary["noFigure"][c, j]),
+                "panelsWithFigure": int(summary["panels"] - summary["noFigure"][c, j]),
+                "counts": {
+                    NULL_NAMES[null]: {f"{level}": int(summary["counts"][null][level][c, j]) for level in LEVELS}
+                    for null in NULLS
+                },
+                "statMean": _num(summary["statMean"][c, j]),
+                "statSd": _num(summary["statSd"][c, j]),
+                "bothNullsAt0.01": int(summary["bothAt001"][c, j]),
+                "scope": scope_of(kind, setting),
+            }
+        )
+    return rows
+
+
+def _view_rows(summary: dict[str, Any]) -> list[dict[str, Any]]:
+    """One entry per shape, one row per size of `VIEW_SIZES`."""
+    out = []
+    for s, shape in enumerate(SHAPES):
+        sizes = []
+        for j, size in enumerate(VIEW_SIZES):
+            sizes.append(
+                {
+                    "size": size,
+                    "panelsWithFigure": int(summary["panels"] - summary["noFigure"][s, j]),
+                    "noFigure": int(summary["noFigure"][s, j]),
+                    "counts": {
+                        NULL_NAMES[null]: {f"{level}": int(summary["counts"][null][level][s, j]) for level in LEVELS}
+                        for null in NULLS
+                    },
+                    "bothNullsAt0.01": int(summary["bothAt001"][s, j]),
+                    "statMean": _num(summary["statMean"][s, j]),
+                }
+            )
+        out.append({"shape": shape, "sizes": sizes})
+    return out
+
+
+def _lean_rows(summary: dict[str, Any]) -> list[dict[str, Any]]:
+    """The mean tested t of each `mom` real setting of the kind stressed, per shape, and the mean of those. Each `rev`
+    setting is the mirror of its `mom` setting (minus the same figure, panel by panel), so a mean over all twenty real
+    settings is zero by construction and says nothing: it is not computed."""
+    out = []
+    for c, (k, s) in enumerate(combos()):
+        if KINDS[k] != "stressed":
+            continue
+        rows = [
+            {
+                "id": setting.setting_id,
+                "panelsWithFigure": int(summary["panels"] - summary["noFigure"][c, j]),
+                "statMean": _num(summary["statMean"][c, j]),
+            }
+            for j, setting in enumerate(SETTINGS)
+            if is_gross_checked("stressed", setting) and setting.direction == "mom"
+        ]
+        values = [row["statMean"] for row in rows if row["statMean"] is not None]
+        out.append(
+            {
+                "shape": SHAPES[s],
+                "settings": rows,
+                "meanOverMomSettings": _num(float(np.mean(values))) if values else None,
+                "momSettingsWithAMean": len(values),
+            }
+        )
+    return out
+
+
+def build_result(record: dict[str, Any], arrays: dict[str, np.ndarray]) -> dict[str, Any]:
+    """The content of `calibration.json` from the shard record and the merged arrays. Every count is computed here from
+    the data arrays, never read from a shard's own summary (a shard has none)."""
+    mode, draws, total = record["mode"], record["draws"], record["panelsTotal"]
+    summary = summarize(arrays["p_boot"], arrays["p_sign"], arrays["stat"], N_SETTINGS)
+    view_summary = summarize(arrays["view_p_boot"], arrays["view_p_sign"], arrays["view_stat"], VIEW_WIDTH)
+    result: dict[str, Any] = {
+        "banner": BANNER if mode == "registered" else f"{BANNER}. {TRIAL_BANNER}",
+        "study": STUDY,
+        "mode": mode,
+        "design": design(draws),
+        "designHash": record["designHash"],
+        "commit": record["commit"],
+        "codeDigest": record["codeDigest"],
+        "fileSha256": record["fileSha256"],
+        "environment": record["environment"],
+        "seed": record["seed"],
+        "panels": total,
+        "viewPanels": record["viewPanelsTotal"],
+        "draws": draws,
+        "checks": {
+            "level": N_LEVEL_CHECKS,
+            "joint": N_JOINT_CHECKS,
+            "grossJoint": N_GROSS_JOINT_CHECKS,
+            "meanT": N_MEAN_T_CHECKS,
+            "noFigure": N_NO_FIGURE_CHECKS,
+            "all": N_ALL_CHECKS,
+        },
+        "lines": {f"{level}": LINES[level] for level in LEVELS}
+        | {"joint": JOINT_LINE, "grossJoint": GROSS_JOINT_LINE, "meanT": MEAN_T_BOUND, "noFigure": NO_FIGURE_LINE},
+        "combos": [
+            {"kind": KINDS[k], "shape": SHAPES[s], "settings": _setting_rows(summary, c, KINDS[k])}
+            for c, (k, s) in enumerate(combos())
+        ],
+        "view": {
+            "title": VIEW_TITLE,
+            "note": "never part of the verdict",
+            "panels": record["viewPanelsTotal"],
+            "combos": _view_rows(view_summary),
+        },
+        "lean": _lean_rows(summary),
+        "leanNote": LEAN_SENTENCE,
+        "placeboNote": PLACEBO_NOTE,
+    }
+    if mode == "registered":
+        failed = failed_checks(summary)
+        result["failedChecks"] = failed
+        result["verdict"] = verdict_of(failed)
+    else:
+        result["scaledLines"] = {f"{level}": scaled_line(LINES[level], total) for level in LEVELS} | {
+            "joint": scaled_line(JOINT_LINE, total),
+            "grossJoint": scaled_line(GROSS_JOINT_LINE, total),
+            "noFigure": scaled_line(NO_FIGURE_LINE, total),
+        }
+        result["aboveScaledLine"] = checks_above_lines(summary, scaled=True)
+        result["verdict"] = "trial"
+    return result
+
+
+def _fmt(x: float | None, digits: int = 3) -> str:
+    """# CHOICE: a copy of `calibrate_x1._fmt` (a private name). A test ties the two."""
+    return "n/a" if x is None else f"{x:.{digits}f}"
+
+
+def _fmt_with_n(mean: float | None, n: int) -> str:
+    """# CHOICE: a copy of `calibrate_c1m._fmt_with_n` (a private name). A test ties the two."""
+    return f"{_fmt(mean)} (n {n})"
+
+
+def _fmt_check_value(x: float | int | None) -> str:
+    """# CHOICE: a copy of `calibrate_x1._fmt_check_value` (a private name). A test ties the two."""
+    if x is None:
+        return "n/a"
+    return f"{x:.3f}" if isinstance(x, float) else str(x)
+
+
+def _render_check_table(rows: Sequence[dict[str, Any]], line_name: str) -> list[str]:
+    """# CHOICE: a copy of `calibrate_x1._render_check_table` (a private name). A test ties the two."""
+    lines = [
+        f"| Kind | Shape | Setting | Check | Null | Level | Count | {line_name} | noFigure | Reason |",
+        "| :--- | :--- | :--- | :--- | :--- | ---: | ---: | ---: | ---: | :--- |",
+    ]
+    for f in rows:
+        level = "n/a" if f["level"] is None else f["level"]
+        lines.append(
+            f"| {f['kind']} | {f['shape']} | {f['setting']} | {f['check']} | {f['null']} | {level} "
+            f"| {_fmt_check_value(f['count'])} | {_fmt_check_value(f['line'])} | {f['noFigure']} "
+            f"| {', '.join(f['reasons'])} |"
+        )
+    lines.append("")
+    return lines
+
+
+def _family_table(result: dict[str, Any]) -> list[str]:
+    """The checks by family, with the number of checks, the line and the number of checks that fail (or, in a trial,
+    that are above the scaled line)."""
+    trial = result["mode"] == "trial"
+    marked = result["aboveScaledLine"] if trial else result["failedChecks"]
+    scaled = result["scaledLines"] if trial else None
+
+    def line(key: str) -> str:
+        return str(scaled[key]) if scaled is not None else str(result["lines"][key])
+
+    checks = result["checks"]
+    rows = [
+        (
+            "level",
+            checks["level"],
+            f"{line('0.01')} at 0.01 and {line('0.05')} at 0.05, per null, level-checked settings",
+        ),
+        ("joint", checks["joint"], f"{line('joint')}, both nulls at 0.01, sealed shape, level-checked settings"),
+        (
+            "grossJoint",
+            checks["grossJoint"],
+            f"{line('grossJoint')}, both nulls at 0.01, sealed shape, the real settings of kind stressed",
+        ),
+        (
+            "meanT",
+            checks["meanT"],
+            f"{MEAN_T_BOUND:.2f} in absolute value, the real settings of kind stressed",
+        ),
+        ("noFigure", checks["noFigure"], f"{line('noFigure')} panels without a figure, every setting"),
+    ]
+    head = "Above the scaled line" if trial else "Failing"
+    lines = [f"| Family | Checks | Line | {head} |", "| :--- | ---: | :--- | ---: |"]
+    for family, n_checks, text in rows:
+        failing = sum(1 for f in marked if f["check"] == family)
+        lines.append(f"| {family} | {n_checks:,} | {text} | {failing} |")
+    lines.append("")
+    return lines
+
+
+def _held_sentence(lines_of_run: Mapping[str, Any], stressed: bool) -> str:
+    """The sentence above the rows of a kind and shape: the lines the rows are held to, with the numbers of the run
+    (the registered lines, or the lines scaled to the panel count of a trial)."""
+    text = (
+        f"The level-checked rows are held to {lines_of_run['0.01']} at 0.01 and {lines_of_run['0.05']} at 0.05, per "
+        f"null, and to {lines_of_run['joint']} for both nulls at 0.01 in the sealed shape"
+        + (
+            f" (lines scaled to {lines_of_run['panels']} panels, a trial)."
+            if lines_of_run["scaled"]
+            else " (the registered lines)."
+        )
+    )
+    if stressed:
+        text += (
+            f" The gross-checked rows (the real settings of this kind) are held to {lines_of_run['grossJoint']} for "
+            f"both nulls at 0.01 in the sealed shape and to a mean tested t of at most {MEAN_T_BOUND:.2f} in absolute "
+            "value, and their per-null counts are printed with no line."
+        )
+    text += f" Every row is held to {lines_of_run['noFigure']} panels without a figure."
+    return text
+
+
+def _render_combo(combo: dict[str, Any], lines_of_run: Mapping[str, Any]) -> list[str]:
+    sealed = combo["shape"] == "sealed"
+    lines = [
+        f"### {combo['kind']}, {combo['shape']}",
+        "",
+        "Panels with a figure, panels without a figure, counts of panels per null and level, panels in which both "
+        "nulls give p at most 0.01, and mean and standard deviation of the tested t over the panels with a figure.",
+        "",
+        _held_sentence(lines_of_run, combo["kind"] == "stressed"),
+        "",
+        "| Setting | Panels with a figure | No figure | Bootstrap 0.01 | Bootstrap 0.05 | Sign 0.01 | Sign 0.05 "
+        "| Both at 0.01 | t mean | t sd | Per-null counts |",
+        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |",
+    ]
+    for row in combo["settings"]:
+        boot = row["counts"][NULL_NAMES["bootstrap"]]
+        sign = row["counts"][NULL_NAMES["sign"]]
+        gross = row["scope"] == "gross"
+        t_mean = _fmt(row["statMean"]) + (f" (bound {MEAN_T_BOUND:.2f})" if gross else "")
+        both = str(row["bothNullsAt0.01"])
+        if sealed:
+            both += f" (line {lines_of_run['grossJoint'] if gross else lines_of_run['joint']})"
+        lines.append(
+            f"| {row['id']} | {row['panelsWithFigure']} | {row['noFigure']} | {boot['0.01']} | {boot['0.05']} "
+            f"| {sign['0.01']} | {sign['0.05']} | {both} | {t_mean} | {_fmt(row['statSd'])} "
+            f"| {PRINTED_NO_LINE if gross else 'held'} |"
+        )
+    lines.append("")
+    return lines
+
+
+# CHOICE: the order of `calibration.md` is X1's and C1m's (the run's identity and the source files, then the verdict,
+# the checks by family, the settings tables, the view and the lean), where the brief lists the verdict right after the
+# banner and the family tables after the settings tables. No figure depends on the order.
+def render_markdown(result: dict[str, Any]) -> str:
+    """The tables and the verdict in plain words."""
+    trial = result["mode"] == "trial"
+    lines = [f"# {BANNER}", ""]
+    if trial:
+        lines += [
+            f"{TRIAL_BANNER}. The counts below come from {result['panels']} panels per kind and shape and are "
+            "tested against no registered line. A count above a line scaled to the panel count is marked "
+            '"above the scaled line", which is a mark and no verdict.',
+            "",
+        ]
+    lines += [
+        f"Commit: {result['commit']}",
+        "",
+        f"Code digest: {result['codeDigest']}",
+        "",
+        "Environment: " + ", ".join(f"{key} {result['environment'][key]}" for key in ENVIRONMENT_KEYS),
+        "",
+        f"Design hash: {result['designHash']}",
+        "",
+        f"Seed: {result['seed']}. Panels per kind and shape: {result['panels']}. View panels per shape: "
+        f"{result['viewPanels']}. Draws per null: {result['draws']}.",
+        "",
+        SOURCE_FILES_LABEL,
+        "",
+        "| File | sha256 |",
+        "| :--- | :--- |",
+        *(f"| {name} | {result['fileSha256'][name]} |" for name in HASHED_FILES),
+        "",
+    ]
+    checks = result["checks"]
+    if trial:
+        scaled = result["scaledLines"]
+        above = result["aboveScaledLine"]
+        lines += [
+            "Verdict: none, this is a trial.",
+            "",
+            f"Lines scaled to {result['panels']} panels: {scaled['0.01']} at 0.01 and {scaled['0.05']} at 0.05 for "
+            f"each null alone and {scaled['joint']} for both nulls at 0.01 in the sealed shape (settings held to the "
+            f"level of the nulls), {scaled['grossJoint']} for both nulls at 0.01 in the sealed shape in the "
+            f"gross-checked settings, {scaled['noFigure']} panels without a figure. The mean tested t of a "
+            f"gross-checked setting is held to {MEAN_T_BOUND:.2f} in absolute value at any panel count.",
+            "",
+            f"Checks above the scaled line: {len(above)} of {checks['all']:,}.",
+            "",
+        ]
+        lines_of_run = {**scaled, "panels": result["panels"], "scaled": True}
+    else:
+        above = result["failedChecks"]
+        lines_of_run = {**result["lines"], "panels": result["panels"], "scaled": False}
+        if not above:
+            lines += [
+                f"Verdict: PASS. All {checks['all']:,} checks keep their lines: {checks['level']:,} per-null checks, "
+                f"{checks['joint']:,} joint checks, {checks['grossJoint']:,} gross joint checks, "
+                f"{checks['meanT']:,} mean t checks and {checks['noFigure']:,} no figure checks.",
+                "",
+            ]
+        else:
+            lines += [f"Verdict: FAIL. {len(above)} of {checks['all']:,} checks fail their lines.", ""]
+    lines += ["## Checks by family", ""] + _family_table(result)
+    if above:
+        lines += ["## Checks that " + ("are above the scaled line" if trial else "fail"), ""]
+        lines += _render_check_table(above, "Scaled line" if trial else "Line")
+    lines += ["## Settings", "", PLACEBO_NOTE, ""]
+    for combo in result["combos"]:
+        lines += _render_combo(combo, lines_of_run)
+    view = result["view"]
+    lines += [
+        f"## {VIEW_TITLE}",
+        "",
+        "One setting (kind independent, the plain synthetic panel, `placebo` L 1, H 1, U 50, `q5`, `mom`, delay 0) "
+        "with a score that is a noisy copy of the next day's return, at the sizes c of the table, on "
+        f"{view['panels']} panels per shape. It has no line and never enters the verdict. The t mean is the mean of "
+        "the tested t over the panels with a figure.",
+        "",
+        "| Shape | Size c | Panels with a figure | Bootstrap 0.01 | Sign 0.01 | Both at 0.01 | t mean |",
+        "| :--- | ---: | ---: | ---: | ---: | ---: | ---: |",
+    ]
+    for entry in view["combos"]:
+        for row in entry["sizes"]:
+            boot = row["counts"][NULL_NAMES["bootstrap"]]
+            sign = row["counts"][NULL_NAMES["sign"]]
+            lines.append(
+                f"| {entry['shape']} | {row['size']:.2f} | {row['panelsWithFigure']} | {boot['0.01']} "
+                f"| {sign['0.01']} | {row['bothNullsAt0.01']} | {_fmt(row['statMean'])} |"
+            )
+    lines.append("")
+    lines += [
+        "## Size of the lean",
+        "",
+        result["leanNote"],
+        "",
+        "| Shape | Setting | t mean |",
+        "| :--- | :--- | ---: |",
+    ]
+    for entry in result["lean"]:
+        for row in entry["settings"]:
+            lines.append(
+                f"| {entry['shape']} | {row['id']} | {_fmt_with_n(row['statMean'], row['panelsWithFigure'])} |"
+            )
+        lines.append(
+            f"| {entry['shape']} | {MOM_MEAN_LABEL} "
+            f"| {_fmt(entry['meanOverMomSettings'])} (n {entry['momSettingsWithAMean']} settings) |"
+        )
+    lines.append("")
+    return "\n".join(lines)
+
+
+def merge(out: str | os.PathLike[str]) -> dict[str, Any]:
+    """Merge the shards of a directory into `calibration.json` and `calibration.md`. Refuses to overwrite."""
+    out_dir = Path(out)
+    json_path, md_path = out_dir / "calibration.json", out_dir / "calibration.md"
+    if json_path.exists() or md_path.exists():
+        raise CalibrationError("calibration.json or calibration.md exists, nothing is overwritten")
+    record, arrays = load_shards(out_dir)
+    result = build_result(record, arrays)
+    # Both texts are built before either file is written, so a failure leaves nothing that blocks the next merge.
+    md_bytes = render_markdown(result).encode("utf-8")
+    json_bytes = (json.dumps(result, indent=2, allow_nan=False) + "\n").encode("utf-8")
+    _write_bytes_atomic(md_path, md_bytes)
+    _write_bytes_atomic(json_path, json_bytes)
+    return result
+
+
+# 11. Timing
+
+
+def _peak_memory_mb() -> float:
+    """# CHOICE: a copy of `calibrate_c1m._peak_memory_mb`, the peak resident memory of this process in MB (bytes on
+    macOS, KB on Linux). A test ties the two."""
+    scale = 1.0 / (1024.0 * 1024.0) if sys.platform == "darwin" else 1.0 / 1024.0
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * scale
+
+
+TIMING_PROCESSES = 6
+TIMING_STAGES = ("flow_and_scores", "books", "nulls")
+
+
+def timing_lines(panels: int) -> list[str]:
+    """Run `panels` panels of each kind and shape and `panels` view panels per shape on `TIMING_SEED` and describe the
+    seconds only. The projection is for the registered design: 3,000 panels of each of the 4 kind and shape pairs and
+    500 view panels of each of the 2 shapes. It prints no count and no p value. A view panel is timed from outside the
+    call, `compute_view` returns no seconds."""
+    if panels < 1:
+        raise CalibrationError("--panels must be positive")
+    lines = [f"timing, panels per kind and shape: {panels}"]
+    core_seconds = 0.0
+    for k, s in combos():
+        totals = dict.fromkeys(TIMING_STAGES, 0.0)
+        began = time.perf_counter()
+        for p in range(panels):
+            result = compute_combo(TIMING_SEED, k, s, p, REGISTERED_DRAWS)
+            for name in TIMING_STAGES:
+                totals[name] += result.seconds[name]
+        per_panel = (time.perf_counter() - began) / panels
+        core_seconds += per_panel * REGISTERED_PANELS
+        lines.append(
+            f"{KINDS[k]} {SHAPES[s]}: {per_panel:.2f} s per panel, of which flow and scores "
+            f"{totals['flow_and_scores'] / panels:.2f}, books {totals['books'] / panels:.2f}, "
+            f"nulls {totals['nulls'] / panels:.2f}"
+        )
+    for s, shape in enumerate(SHAPES):
+        began = time.perf_counter()
+        for p in range(panels):
+            compute_view(TIMING_SEED, s, p, REGISTERED_DRAWS)
+        per_panel = (time.perf_counter() - began) / panels
+        core_seconds += per_panel * VIEW_PANELS
+        lines.append(f"view {shape}: {per_panel:.2f} s per panel")
+    lines.append(f"peak memory: {_peak_memory_mb():.0f} MB in this process")
+    core_hours = core_seconds / 3600.0
+    lines.append(f"projected core-hours of the registered design: {core_hours:.1f}")
+    # CHOICE: the hours on six processes are the core-hours divided by six, with no allowance for the slower cores of
+    # the research server or for processes that slow each other.
+    lines.append(f"projected hours on {TIMING_PROCESSES} processes: {core_hours / TIMING_PROCESSES:.1f}")
+    return lines
+
+
+# 12. Command line
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="python -m sandbox.calibrate_xs2")
+    sub = parser.add_subparsers(dest="command", required=True)
+    run = sub.add_parser("run", help="compute the panels of one shard")
+    run.add_argument("--mode", choices=("registered", "trial"), required=True)
+    run.add_argument("--out", required=True)
+    run.add_argument("--shard", default=None, help="<i>/<n>, required in the registered mode")
+    run.add_argument("--seed", type=int, default=None, help="trial mode only")
+    run.add_argument("--panels", type=int, default=None, help="trial mode only")
+    run.add_argument("--draws", type=int, default=None, help="trial mode only")
+    run.add_argument("--revision-file", default=None, help="trial mode only")
+    merge_parser = sub.add_parser("merge", help="merge the shards of a directory")
+    merge_parser.add_argument("--out", required=True)
+    timing = sub.add_parser("timing", help="print seconds per panel, no count")
+    timing.add_argument("--panels", type=int, required=True)
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_parser().parse_args(argv)
+    try:
+        if args.command == "run":
+            if args.mode == "registered":
+                extras = [n for n in ("seed", "panels", "draws", "revision_file") if getattr(args, n) is not None]
+                if extras:
+                    raise CalibrationError(
+                        "the registered mode has no "
+                        + ", no ".join(f"--{n.replace('_', '-')}" for n in extras)
+                        + " option"
+                    )
+                if args.shard is None:
+                    raise CalibrationError("--shard <i>/<n> is required in the registered mode")
+                index, count = parse_shard_spec(args.shard)
+                path = run_registered(args.out, index, count)
+            else:
+                if args.seed is None or args.panels is None:
+                    raise CalibrationError("the trial mode needs --seed and --panels")
+                index, count = parse_shard_spec(args.shard) if args.shard else (0, 1)
+                path = run_trial(
+                    args.out,
+                    args.seed,
+                    args.panels,
+                    index,
+                    count,
+                    draws=args.draws if args.draws is not None else REGISTERED_DRAWS,
+                    revision_file=args.revision_file if args.revision_file is not None else REVISION_FILE,
+                )
+            print(f"shard written: {path}")
+        elif args.command == "merge":
+            result = merge(args.out)
+            print(f"merged: {Path(args.out) / 'calibration.json'} (verdict {result['verdict']})")
+        else:
+            for line in timing_lines(args.panels):
+                print(line)
+    except (CalibrationError, RunnerError) as exc:
+        print(str(exc), file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    # `-m` runs this file as `__main__`. The module imported elsewhere is the same code, so call the entry point here.
+    raise SystemExit(main())
