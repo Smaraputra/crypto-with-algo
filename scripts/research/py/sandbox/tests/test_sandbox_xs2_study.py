@@ -966,7 +966,7 @@ def test_18_the_scores_panel(main: W, main_built: Built, monkeypatch: pytest.Mon
     short = short_market(market, len(market.panel.days) - 1)
     with pytest.raises(ValueError, match="another panel"):
         xs2_cells.prepare_xs2(market.panel, market.universe.funding, short.scores, scores_panel=short.panel)
-    # (c) an `XS2Market` is only built in `build_market`
+    # (c) an `XS2Market` is only built in `build_market` and in `timing_market` (the timing command has no declaration)
     tree = ast.parse(inspect.getsource(m))
     builders = {
         node.name: sum(
@@ -978,7 +978,8 @@ def test_18_the_scores_panel(main: W, main_built: Built, monkeypatch: pytest.Mon
         if isinstance(node, ast.FunctionDef)
     }
     assert builders["build_market"] == 1
-    assert {name for name, count in builders.items() if count} == {"build_market"}
+    assert builders["timing_market"] == 1
+    assert {name for name, count in builders.items() if count} == {"build_market", "timing_market"}
     for name in ("plan", "_run", "load_market", "run_preflight"):
         assert builders[name] == 0
 
@@ -1127,7 +1128,7 @@ def test_21_the_preflight_command(
     with pytest.raises(SystemExit):
         m.main(["--timing"])
     parser_options = {action.dest for action in m.build_parser()._actions}
-    assert parser_options == {"help", "preflight", "config"}
+    assert parser_options == {"help", "preflight", "timing", "config", "out", "lines", "days", "coins"}
 
 
 # 22. Ids are line ids
