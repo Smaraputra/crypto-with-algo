@@ -783,19 +783,19 @@ def _intent(run_id: str, time: str, records: list[tuple[str, str, int]]) -> dict
 
 
 def test_e_n_is_the_larger_of_the_planned_and_the_logged_counts(tmp_path: Path) -> None:
-    # An empty log: the planned cells decide, 52 of M1, 3,370 of X1, 675 of T1 and 1,272 of C1m, all registered, and no
-    # brief left over, 5,369 in all.
-    assert scan.PLANNED_BRIEFS == {}
-    assert scan.trials_of(tmp_path) == (5_369, 5_369, 0)
+    # An empty log: the planned cells decide, 52 of M1, 3,370 of X1, 675 of T1 and 1,272 of C1m, all registered, and
+    # the two briefs written and not registered, 61 of K1 and 329 of XS2, 5,759 in all.
+    assert scan.PLANNED_BRIEFS == {"k1_combinations": 61, "xs2_flow_activity": 329}
+    assert scan.trials_of(tmp_path) == (5_759, 5_759, 0)
 
     small = [(f"t{k}", "trial", 1) for k in range(30)]
     runlog.append_jsonl(tmp_path / runlog.INTENTS_FILE, [_intent("r1", "2026-12-02T10:00:00Z", small)])
-    assert scan.trials_of(tmp_path) == (5_369, 5_369, 30)
+    assert scan.trials_of(tmp_path) == (5_759, 5_759, 30)
 
-    # 5,400 more in another month: the log counts 5,430 over both months, which is more than the planned 5,369.
-    more = [("u", "control", 5_400)]
+    # 5,800 more in another month: the log counts 5,830 over both months, which is more than the planned 5,759.
+    more = [("u", "control", 5_800)]
     runlog.append_jsonl(tmp_path / runlog.INTENTS_FILE, [_intent("r2", "2027-01-05T10:00:00Z", more)])
-    assert scan.trials_of(tmp_path) == (5_430, 5_369, 5_430)
+    assert scan.trials_of(tmp_path) == (5_830, 5_759, 5_830)
 
 
 def test_e_without_a_brief_beyond_the_registry_n_is_the_52_of_the_registry(
@@ -811,7 +811,7 @@ def test_e_without_a_brief_beyond_the_registry_n_is_the_52_of_the_registry(
 def test_e_the_parts_of_the_planned_count_are_named() -> None:
     assert scan.planned_parts() == (
         {STUDY: 52, "x1_cross_section": 3_370, "t1_time_series": 675, "c1m_carry_positioning": 1_272},
-        {},
+        {"k1_combinations": 61, "xs2_flow_activity": 329},
     )
 
 

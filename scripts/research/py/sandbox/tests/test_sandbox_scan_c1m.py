@@ -261,13 +261,13 @@ def test_no_item_reads_the_family_or_the_parameter_of_a_cell() -> None:
     assert readers == {"_m1_cells", "_cell_json"}  # M1's cell builder and the record writer: labels only
 
 
-def test_the_planned_count_is_5369_and_c1m_is_counted_once(tmp_path: Path) -> None:
+def test_the_planned_count_is_5759_and_c1m_is_counted_once(tmp_path: Path) -> None:
     registry, briefs = scan.planned_parts()
 
     assert registry == {"m1_atlas": 52, "x1_cross_section": 3_370, "t1_time_series": 675, STUDY: 1_272}
-    assert briefs == {} and scan.PLANNED_BRIEFS == {}
-    assert sum(registry.values()) + sum(briefs.values()) == 5_369
-    assert scan.trials_of(tmp_path) == (5_369, 5_369, 0)
+    assert briefs == {"k1_combinations": 61, "xs2_flow_activity": 329} and scan.PLANNED_BRIEFS == briefs
+    assert sum(registry.values()) + sum(briefs.values()) == 5_759
+    assert scan.trials_of(tmp_path) == (5_759, 5_759, 0)
     with pytest.raises(scan.ScanError, match="both PLANNED_BRIEFS and STUDIES"):
         scan.check_briefs_not_registered({STUDY: 1_272}, scan.STUDIES)
     scan.check_briefs_not_registered({}, scan.STUDIES)

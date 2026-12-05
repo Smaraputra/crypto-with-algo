@@ -102,10 +102,15 @@ class ScanError(Exception):
 # `STUDIES` (a key in both raises at import). X1's moved on registering: 3,360 trials and 10 controls (study brief
 # `briefs/X1-cross-section.md`, section "Trials"), now `STUDIES["x1_cross_section"].planned_cells`.
 PLANNED_BRIEFS: dict[str, int] = {
-    # Module briefs written before X1's scan, counted in N by clause C1 ("written by the day of the scan"). None is
-    # left: T1's 336 cells x 2 + 3 controls (brief `T1-time-series-exits-draft4.md`, "The count") moved to `STUDIES` on
+    # Module briefs written and not yet registered, counted in N by clause C1 ("written by the day of the scan").
+    # T1's 336 cells x 2 + 3 controls (brief `T1-time-series-exits-draft4.md`, "The count") moved to `STUDIES` on
     # registering, 675 cells, and C1m's 632 cells x 2 + 8 controls (brief `C1m-carry-positioning-draft5.md`) moved to
     # `STUDIES` on registering, 1,272 charged records. When a brief's study registers, its entry moves to `STUDIES`.
+    # K1 (brief `K1-combinations-draft6.md`, "The count"): the largest charged count still possible on the day the
+    # brief was final for its count, held and never lowered (K1 rulings 84 and 127).
+    "k1_combinations": 61,
+    # XS2 (brief `XS2-flow-activity-draft4.md`): 160 cells x 2 + 9 controls, `xs2_declaration.PLANNED_CHARGED`.
+    "xs2_flow_activity": 329,
 }
 
 
