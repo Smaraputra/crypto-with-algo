@@ -336,6 +336,25 @@ def test_1_many_distinct_name_lines_are_limited_to_ten(capsys: pytest.CaptureFix
     assert "and 2 more distinct name lines not shown" in run.stdout
 
 
+def test_1_the_width_total_counts_every_kept_row_that_is_not_twelve_fields(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    january = kline_text(
+        [
+            krow(ms(2024, 1, 1), width=10),  # narrower than 12
+            krow(ms(2024, 1, 2)) + ",extra",  # wider than 12
+            krow(ms(2024, 1, 3)) + ",",  # a trailing comma makes a 13th, empty field
+            krow(ms(2024, 1, 4)),  # twelve fields, not counted
+        ]
+    )
+    december = kline_text([krow(ms(2024, 12, 31)), f"{EXPLORE_END_MS},1,2"])  # the cut row is not counted
+    run = go(capsys, tmp_path, [F(BTC, "2024-01", january), F(BTC, "2024-12", december)])
+    assert run.code == 0, run.stderr
+    (line,) = [x for x in run.stdout.splitlines() if x.startswith("um-1d: files")]
+    assert line.endswith("rows cut at the seal 1, manifest rows differ 0, rows with a field count other than 12 3")
+    assert run.coverage(BTC)["rows"] == 5
+
+
 # ---- 2. no bar, volume other ----
 
 
@@ -602,6 +621,60 @@ def test_8_a_corrupt_file_exits_2_with_the_class_only(capsys: pytest.CaptureFixt
     assert run.stderr.strip() == "error: BadZipFile"
 
 
+def _set_manifest_rows(pulls: Path, key: str, value: Any) -> None:
+    path = pulls / "um-1d" / "manifest.jsonl"
+    items = [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    assert any(item["key"] == key for item in items)
+    for item in items:
+        if item["key"] == key:
+            item["rows"] = value
+    path.write_text("".join(json.dumps(item) + "\n" for item in items), encoding="utf-8")
+
+
+def test_8_manifest_rows_differ_counts_a_changed_count_and_a_line_without_an_integer(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    base = tmp_path / "differ"
+    base.mkdir()
+    changed = F(BTC, "2024-01", kline_text([krow(ms(2024, 1, 1)), krow(ms(2024, 1, 2))]), rows=3)
+    # The manifest counts the data lines of the file, the cut row included, so this file does not differ.
+    with_cut = F(BTC, "2024-12", kline_text([krow(ms(2024, 12, 31)), f"{EXPLORE_END_MS},1,2"]), rows=2)
+    equal = F(BTC, "2024-02", kline_text([krow(ms(2024, 2, 1))]), rows=1)
+    no_integer = F(ETH, "2024-01", kline_text([krow(ms(2024, 1, 1))]))
+    pulls = build_tree(base, [changed, with_cut, equal, no_integer])
+    _set_manifest_rows(pulls, file_key(no_integer), "many")
+    run = run_count(capsys, pulls, base / "out", write_classes(base / "c.json"))
+    assert run.code == 0, run.stderr
+    (line,) = [x for x in run.stdout.splitlines() if x.startswith("um-1d: files")]
+    assert "rows cut at the seal 1, manifest rows differ 2, rows with" in line
+
+
+@pytest.mark.parametrize("kind", ["two_entries", "invalid_utf8"])
+def test_8_a_two_entry_zip_and_an_opened_file_that_is_not_utf8_stop_the_run_and_quote_nothing(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path, kind: str
+) -> None:
+    base = tmp_path / kind
+    base.mkdir()
+    f = F(BTC, "2024-01", kline_text([krow(ms(2024, 1, 1))]))
+    pulls = build_tree(base, [f])
+    path = pulls.joinpath("um-1d", "zips", *file_key(f).split("/"))
+    marker = "MARKERTEXT"
+    good = kline_text([krow(ms(2024, 1, 1), p=PRICE)])
+    with zipfile.ZipFile(path, "w") as zf:
+        if kind == "two_entries":
+            zf.writestr("first_entry.csv", good)
+            zf.writestr("second_entry.csv", good)
+        else:
+            zf.writestr("only_entry.csv", good.encode("utf-8") + b"\xff\xfe" + marker.encode("ascii") + b"\n")
+    run = run_count(capsys, pulls, base / "out", write_classes(base / "c.json"))
+    assert run.code == 2
+    assert run.stdout == ""
+    assert run.stderr.startswith("error: DataError:")
+    assert not run.out.exists()
+    for text in (marker, PRICE, "entry.csv", "\xff", "\ufffd", "0xff", "codec"):
+        assert text not in run.stderr
+
+
 # ---- 9. scope ----
 
 
@@ -696,6 +769,110 @@ def test_10_the_source_has_one_conversion_and_no_other_route() -> None:
         assert word not in source
 
 
+# `int(` may only cast counts (numpy sums and sizes in `classify_rows`, the digits of a CSV count in `_whole`).
+INT_CALL_FUNCTIONS = frozenset({"classify_rows", "_whole"})
+FORBIDDEN_CALL_NAMES = frozenset(
+    {"complex", "Decimal", "Fraction", "double", "float32", "float16", "float64", "longdouble", "loads"}
+)
+FLOAT_DTYPE = re.compile(r"float|double|complex|^[<>=|]?[fdeg]\d*$", re.IGNORECASE)
+
+
+def _call_name(node: ast.Call) -> str:
+    if isinstance(node.func, ast.Name):
+        return node.func.id
+    if isinstance(node.func, ast.Attribute):
+        return node.func.attr
+    return ""
+
+
+def _dtype_name(value: ast.expr) -> str:
+    if isinstance(value, ast.Name):
+        return value.id
+    if isinstance(value, ast.Attribute):
+        return value.attr
+    if isinstance(value, ast.Constant) and isinstance(value.value, str):
+        return value.value
+    return ""
+
+
+class _ConversionScan(ast.NodeVisitor):
+    """Collects every call that converts text or a count to a number outside the places that are allowed."""
+
+    def __init__(self) -> None:
+        self.stack: list[str] = []
+        self.violations: list[str] = []
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+        self.stack.append(node.name)
+        self.generic_visit(node)
+        self.stack.pop()
+
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+        self.stack.append(node.name)
+        self.generic_visit(node)
+        self.stack.pop()
+
+    def visit_Call(self, node: ast.Call) -> None:
+        name = _call_name(node)
+        where = self.stack[-1] if self.stack else "<module>"
+        if name == "float" and where != "parse_number":
+            self.violations.append(f"float( in {where}")
+        elif name == "int" and where not in INT_CALL_FUNCTIONS:
+            self.violations.append(f"int( in {where}")
+        elif name in FORBIDDEN_CALL_NAMES:
+            self.violations.append(f"{name}( in {where}")
+        for keyword in node.keywords:
+            if keyword.arg == "dtype" and FLOAT_DTYPE.search(_dtype_name(keyword.value)):
+                self.violations.append(f"dtype={_dtype_name(keyword.value)} in {where}")
+        self.generic_visit(node)
+
+
+def conversion_violations(source: str) -> list[str]:
+    scan = _ConversionScan()
+    scan.visit(ast.parse(source))
+    return scan.violations
+
+
+def test_10_no_second_conversion_route_in_the_module() -> None:
+    source = Path(xs2.__file__).read_text(encoding="utf-8")
+    assert conversion_violations(source) == []
+
+
+def test_10_the_conversion_scan_catches_a_second_route_and_allows_the_known_ones() -> None:
+    allowed = (
+        "def parse_number(text):\n    return float(text)\n"
+        "def classify_rows(a):\n    n = int(a.sum())\n    return np.array(a, dtype=bool), np.zeros(n, dtype=np.int64)\n"
+        "def _whole(text):\n    return int(text)\n"
+    )
+    assert conversion_violations(allowed) == []
+    second_routes = [
+        "def read_kline_file_counts(fields):\n    return int(fields[8])\n",
+        "def read_kline_file_counts(fields):\n    return float(fields[8])\n",
+        "def parse_number(text):\n    return float(text)\nTOTAL = float('1')\n",
+        "def f(x):\n    return np.double(x)\n",
+        "def f(x):\n    return np.float32(x)\n",
+        "def f(x):\n    return np.float16(x)\n",
+        "def f(x):\n    return np.float64(x)\n",
+        "def f(x):\n    return np.longdouble(x)\n",
+        "def f(x):\n    return complex(x)\n",
+        "def f(x):\n    return Decimal(x)\n",
+        "def f(x):\n    return decimal.Decimal(x)\n",
+        "def f(x):\n    return Fraction(x)\n",
+        "def f(x):\n    return json.loads(x)\n",
+        "def f(x):\n    return np.array(x, dtype=float)\n",
+        "def f(x):\n    return np.array(x, dtype='f8')\n",
+        "def f(x):\n    return np.array(x, dtype='float64')\n",
+        "def f(x):\n    return np.array(x, dtype=np.float32)\n",
+        "def f(x):\n    return np.array(x, dtype=np.double)\n",
+        "def f(x):\n    return np.zeros(3, dtype='<f4')\n",
+        "def classify_rows(x):\n    return float(x)\n",
+        "def _whole(x):\n    return float(x)\n",
+        "def classify_rows(x):\n    def inner(y):\n        return int(y)\n    return inner\n",
+    ]
+    for text in second_routes:
+        assert conversion_violations(text), text
+
+
 def test_10_parse_number_text_rules() -> None:
     assert parse_number(" 12.5 ") == 12.5
     for text in ("", "  ", "abc", "nan", "inf", "-inf", "1e999"):
@@ -746,6 +923,36 @@ def test_11_a_2019_row_is_in_the_row_counts_and_in_no_month(capsys: pytest.Captu
     assert len(months) == 60
     assert sum(v[0] for v in months.values()) == 1
     assert months["2020-01"] == (1, 1, 1)
+
+
+def test_11_blank_lines_a_bom_crlf_and_rows_wider_than_twelve_fields_read_by_position(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    lines = [
+        "\ufeff" + KLINE_HEADER,
+        "",
+        krow(ms(2024, 1, 1)),  # twelve fields, usable
+        "   ",
+        krow(ms(2024, 1, 2), v="200", b="80", q="2000", tq="800") + ",extra",  # usable, ratio 1
+        krow(ms(2024, 1, 3), v="300", b="300") + ",x",  # B equal to V
+        krow(ms(2024, 1, 4), v="0") + ",x",  # no bar
+        krow(ms(2024, 1, 5), tq="100") + ",x",  # field 10 outside the band
+        krow(ms(2024, 1, 6), q="0") + ",x",  # quote volume unusable
+    ]
+    text = "\r\n".join(lines) + "\r\n"
+    run = go(capsys, tmp_path, [F(BTC, "2024-01", text)])
+    assert run.code == 0, run.stderr
+    assert run.stdout.splitlines()[0] == (
+        "kline header check: match, files with another header 0, files with no name line 0"
+    )
+    (line,) = [x for x in run.stdout.splitlines() if x.startswith("um-1d: files")]
+    assert line.endswith("manifest rows differ 0, rows with a field count other than 12 5")
+    cov = run.coverage(BTC)
+    assert (cov["rows"], cov["volumeZero"], cov["volumeOther"], cov["barRows"]) == (6, 1, 0, 5)
+    assert (cov["tbiEqualVolume"], cov["tbiUsable"]) == (1, 4)
+    assert (cov["field10Absent"], cov["field10NotPositive"]) == (0, 0)
+    assert (cov["quoteVolumeUnusable"], cov["field10RatioOutside"], cov["field10NotConfirming"]) == (1, 1, 2)
+    assert run.months(BTC)["2024-01"] == (5, 4, 5)
 
 
 # ---- 12. month figures on a hand-built panel ----
@@ -879,26 +1086,32 @@ def test_14_no_network_and_a_new_out_folder_is_mode_700(
 
 # ---- 15. determinism, stdout shape, marking ----
 
-ALLOWED = [
-    r"kline header check: (match|differs|no name line), files with another header \d+, files with no name line \d+",
-    re.escape(MARKING),
-    r"um-1d: files \d+, in scope opened \d+, not opened \(named 2025-01 or later\) \d+, rows cut at the seal \d+, "
-    r"manifest rows differ \d+, rows with a field count other than 12 \d+",
-    r"name lines: \d+ distinct",
-    r"name line, files \d+: .*",
-    r"and \d+ more distinct name lines not shown",
-    r"rows over the included symbols: unique rows \d+, duplicates \d+, off grid \d+, volume zero \d+, "
-    r"volume other \d+, bars \d+",
-    r"taker-buy volume on bars: missing \d+, negative \d+, zero \d+, equal to volume \d+, above volume \d+, "
-    r"usable for tbi \d+",
-    r"field 10 check: ratio outside the band \d+, field 10 absent \d+, field 10 not finite or not above zero \d+, "
-    r"quote volume unusable \d+, not confirming in all \d+, rows with a bar \d+",
-    r"included symbols \d+, with a period before 2025 \d+, without \d+",
-    r"\| .* \|",
-    r"classes: .*",
-    r".* sha256 [0-9a-f]{64}",
-    r"elapsed \d+\.\d",
-]
+NAME_FIELD = r"[A-Za-z_][A-Za-z0-9_ ]*"
+TABLE_LINE = r"\| (?:month|:---|\d{4}-\d{2}) \|(?: (?:symbolsWithBars|tbiInput|clvInput|---:|\d+) \|){3}"
+
+
+def allowed_lines(classes: Path, out: Path) -> list[str]:
+    """Every shape a stdout line of `count` may have. The path lines name the exact paths of this run."""
+    return [
+        r"kline header check: (match|differs|no name line), files with another header \d+, files with no name line \d+",
+        re.escape(MARKING),
+        r"um-1d: files \d+, in scope opened \d+, not opened \(named 2025-01 or later\) \d+, rows cut at the seal \d+, "
+        r"manifest rows differ \d+, rows with a field count other than 12 \d+",
+        r"name lines: \d+ distinct",
+        rf"name line, files \d+: (?:not printed|{NAME_FIELD}(?:,{NAME_FIELD})*)",
+        r"and \d+ more distinct name lines not shown",
+        r"rows over the included symbols: unique rows \d+, duplicates \d+, off grid \d+, volume zero \d+, "
+        r"volume other \d+, bars \d+",
+        r"taker-buy volume on bars: missing \d+, negative \d+, zero \d+, equal to volume \d+, above volume \d+, "
+        r"usable for tbi \d+",
+        r"field 10 check: ratio outside the band \d+, field 10 absent \d+, field 10 not finite or not above zero \d+, "
+        r"quote volume unusable \d+, not confirming in all \d+, rows with a bar \d+",
+        r"included symbols \d+, with a period before 2025 \d+, without \d+",
+        TABLE_LINE,
+        re.escape(f"classes: {classes}"),
+        *(re.escape(str(out / name)) + r" sha256 [0-9a-f]{64}" for name in xs2.OUTPUT_NAMES),
+        r"elapsed \d+\.\d",
+    ]
 
 
 def _determinism_files() -> list[F]:
@@ -917,8 +1130,9 @@ def test_15_second_run_gives_equal_files_and_every_stdout_line_is_listed(
     second = run_count(capsys, pulls, base / "out2", classes)
     assert first.code == second.code == 0
     assert first.outputs() == second.outputs()
+    allowed = allowed_lines(classes, base / "out1")
     for line in first.stdout.splitlines():
-        assert any(re.fullmatch(pattern, line) for pattern in ALLOWED), line
+        assert any(re.fullmatch(pattern, line) for pattern in allowed), line
     for symbol in (BTC, ETH):
         assert symbol not in first.stdout
     assert first.stdout.splitlines()[1] == MARKING
@@ -928,6 +1142,40 @@ def test_15_second_run_gives_equal_files_and_every_stdout_line_is_listed(
     kept = [line for line in first.stdout.splitlines() if " sha256 " not in line and not line.startswith("elapsed ")]
     assert log == "\n".join(kept) + "\n"
     assert first.stdout.count(" sha256 ") == 4
+
+
+def test_15_the_allowed_shapes_refuse_a_line_that_carries_a_value(tmp_path: Path) -> None:
+    classes = tmp_path / "c.json"
+    out = tmp_path / "out"
+    allowed = allowed_lines(classes, out)
+    good = [
+        "| month | symbolsWithBars | tbiInput | clvInput |",
+        "| :--- | ---: | ---: | ---: |",
+        "| 2020-01 | 0 | 12 | 3 |",
+        f"name line, files 2: {KLINE_HEADER}",
+        "name line, files 1: not printed",
+        f"classes: {classes}",
+        f"{out / 'coverage.csv'} sha256 {HEX_A}",
+    ]
+    leaked = [
+        "| 2020-01 | 0 | 12.5 | 3 |",
+        "| 987.654 | 0 | 12 | 3 |",
+        "| 2020-01 | 0 | 12 | 3 | 4 |",
+        "| 2020-01 | 0 | 12 |",
+        "| month | symbolsWithBars | tbiInput | 987.654 |",
+        "name line, files 1: abc,987.654,876.543",
+        "name line, files 1: 1abc,def",
+        "name line, files 1: abc,",
+        f"classes: {classes} 987.654",
+        "classes: 987.654",
+        f"{tmp_path / 'other.csv'} sha256 {HEX_A}",
+        f"{out / 'coverage.csv'} sha256 {HEX_A} 987.654",
+        f"987.654 {out / 'coverage.csv'} sha256 {HEX_A}",
+    ]
+    for line in good:
+        assert any(re.fullmatch(pattern, line) for pattern in allowed), line
+    for line in leaked:
+        assert not any(re.fullmatch(pattern, line) for pattern in allowed), line
 
 
 def test_15_the_output_headers_are_the_documented_ones(capsys: pytest.CaptureFixture[str], tmp_path: Path) -> None:
