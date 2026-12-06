@@ -7,10 +7,12 @@ the rebuild of the K1 declaration, the plan, the look-ahead case, the scoring of
 results and `run`. It reads the component runs only through `sandbox.k1_components` (a loader that recomputes nothing)
 and it adds no statistic, no book rule and no signal.
 
-What it does NOT do (parts 33f2 and 33f3): it writes no artifact file, no report section and no check of artifacts, it
-has no preflight, no `--timing` command and no size projection, and it runs on no real data. Until the artifact writers
-exist `ARTIFACTS_BUILT` is False and `run` refuses before it reads anything. `plan` and `causal_cases` work, so a
-plan-only check is possible.
+Since build brief 33f2 it also writes the one artifact `daily.parquet` (one row group per line, arm and the
+baseline), reads it back and checks it, and builds the four report sections. `ARTIFACTS_BUILT` is True and stays
+the guard of `run`.
+
+What it does NOT do (part 33f3): it has no preflight, no `--timing` command and no size projection, and it runs on
+no real data.
 
 Import rule (rulings 216 and 162): at the top of this file only the standard library, numpy, pandas and the package
 modules that do not import the scan are imported. `sandbox.k1_components` (which imports `sandbox.scan`, the three scan
@@ -24,22 +26,28 @@ data.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import importlib
 import math
 import re
-from collections.abc import Mapping, Sequence
+import signal
+import threading
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
 
-from sandbox import book, k1_declaration, k1_rules, k1_seeds, x1_cells, x1_declaration
+from sandbox import EXPLORE_END_MS, book, k1_declaration, k1_rules, k1_seeds, x1_cells, x1_declaration
 from sandbox.bars import DAY_MS
 from sandbox.calibrate_x1 import code_digest
 from sandbox.causality import CausalCase
+from sandbox.runlog import MARK
 from sandbox.runner import Context, Planned, Result, Segment, StudyOutput, Year, validate_results
 
 if TYPE_CHECKING:
@@ -49,16 +57,25 @@ if TYPE_CHECKING:
 
 __all__ = [
     "ARTIFACTS_BUILT",
+    "ARTIFACT_FILES",
     "BASELINE_INPUT",
     "CONFIG_KEYS",
+    "DAILY_FILE",
+    "DAILY_SCHEMA",
     "HEADER_LINES",
     "K1_DECLARATION_ID",
     "LINE_INPUT",
     "LOGGED_NAME",
     "MODULE_DECLARATION_IDS",
     "NULL_NAME",
+    "PARQUET_COMPRESSION",
+    "PARTIAL_SUFFIX",
     "SEGMENT_LABEL",
     "STUDY_ID",
+    "TERMINATE_CODE",
+    "ArtifactError",
+    "ArtifactReport",
+    "CheckSummary",
     "ConfigError",
     "LineFigures",
     "Rebuilt",
@@ -67,9 +84,11 @@ __all__ = [
     "ScoredRun",
     "Settings",
     "StudyError",
+    "Terminated",
     "arm_components_of",
     "baseline_result",
     "causal_cases",
+    "check_artifacts",
     "components_of",
     "cost_text",
     "line_figures",
@@ -81,6 +100,7 @@ __all__ = [
     "score_family",
     "score_run",
     "to_result",
+    "write_artifacts",
 ]
 
 STUDY_ID = k1_declaration.STUDY_ID
@@ -98,8 +118,28 @@ HEADER_LINES = (
     "Every cell stays in its family's divisor, with or without a figure of its own.",
     "Nothing here is validated.",
 )
-# Part 33f2 flips this constant when the artifact writers exist. While it is False, `run` refuses first of all.
-ARTIFACTS_BUILT = False
+# Part 33f2 built the artifact writers. The guard stays as the first line of run (test T20 patches the constant to
+# False).
+ARTIFACTS_BUILT = True
+DAILY_FILE = "daily.parquet"
+ARTIFACT_FILES = (DAILY_FILE,)
+PARTIAL_SUFFIX = ".partial"
+PARQUET_COMPRESSION = "zstd"
+TERMINATE_CODE = 128 + int(signal.SIGTERM)
+DAILY_SCHEMA = pa.schema(
+    [
+        ("cell", pa.string()),
+        ("day", pa.int64()),
+        ("gross", pa.float64()),
+        ("cost", pa.float64()),
+        ("funding", pa.float64()),
+        ("netExFunding", pa.float64()),
+        ("net", pa.float64()),
+        ("testedGross", pa.float64()),
+        ("testedNet", pa.float64()),
+        ("held", pa.int32()),
+    ]
+)
 
 _HEX64 = re.compile(r"[0-9a-f]{64}", re.ASCII)
 # The look-ahead case: a family of five cells over 40 days, starts fixed (a start of None is a cell with no figure).
@@ -737,6 +777,8 @@ def cost_text() -> str:
     return (
         "Each K1 line charges the fixed-divisor average of its component cells' own costs and funding, as each "
         "component study charged them (the cost model of each module is in its own run log)."
+        " Trades of two cells in opposite directions in one coin are not netted, so the cost of the combined position "
+        "is overstated."
     )
 
 
@@ -786,13 +828,520 @@ def results_of(scored: ScoredRun) -> list[Result]:
     return [*(to_result(line, scored.grid) for line in scored.lines), baseline_result(scored.grid)]
 
 
+# 6b. The artifacts (part 33f2)
+
+
+class ArtifactError(StudyError):
+    """A refusal of the writer or of the check. One line, no value of the data."""
+
+
+class Terminated(SystemExit):
+    """The run was ended by SIGTERM. A `SystemExit` with code `TERMINATE_CODE`, so that the runner's own
+    `except BaseException` logs it and the process ends with that code."""
+
+
+@dataclass(frozen=True)
+class CheckSummary:
+    lines: int  # row groups checked: every line, every arm and the baseline
+    rows: int  # rows checked in all
+
+
+@dataclass(frozen=True)
+class ArtifactReport:
+    names: tuple[str, ...]  # ARTIFACT_FILES
+    rows: Mapping[str, int]  # {DAILY_FILE: rows written}
+    file_bytes: Mapping[str, int]  # {DAILY_FILE: size of the file as it was checked}
+    check: CheckSummary
+
+
+_SERIES_NAMES = ("gross", "cost", "funding", "netExFunding", "net", "testedGross", "testedNet")
+
+
+def _group_keys(file: pq.ParquetFile, names: Sequence[str]) -> list[tuple[str, ...]]:
+    """The values of the key columns of every row group of a file written here (each group holds one value of each)."""
+    meta = file.metadata
+    columns = [file.schema_arrow.get_field_index(name) for name in names]
+    out: list[tuple[str, ...]] = []
+    for g in range(meta.num_row_groups):
+        key: list[str] = []
+        for column in columns:
+            stats = meta.row_group(g).column(column).statistics
+            if stats is None or stats.min != stats.max:
+                raise ArtifactError("a row group must hold exactly one value of each key column")
+            key.append(stats.min)
+        out.append(tuple(key))
+    return out
+
+
+def _unique_groups(file: pq.ParquetFile, names: Sequence[str], label: str) -> dict[tuple[str, ...], int]:
+    """Key of each row group to its index. More than one group for a key is refused."""
+    out: dict[tuple[str, ...], int] = {}
+    for g, key in enumerate(_group_keys(file, names)):
+        if key in out:
+            raise ArtifactError(f"{label}: more than one row group for {key}")
+        out[key] = g
+    return out
+
+
+def _same(a: np.ndarray, b: np.ndarray) -> bool:
+    return bool(np.array_equal(a, b, equal_nan=True))
+
+
+def _expected(scored: ScoredRun) -> list[tuple[str, dict[str, np.ndarray | None]]]:
+    """The nine columns of every row group in file order, the baseline last. Nothing is copied and nothing is checked
+    here: `_validated` checks the scored run first."""
+    out: list[tuple[str, dict[str, np.ndarray | None]]] = []
+    grid = scored.grid
+    for one in scored.lines:
+        line = one.line
+        assert line is not None and one.held is not None
+        out.append(
+            (
+                one.line_id,
+                {
+                    "day": grid[line.start :],
+                    "gross": line.gross,
+                    "cost": line.cost,
+                    "funding": line.funding,
+                    "netExFunding": line.net_ex_funding,
+                    "net": line.net,
+                    "testedGross": line.tested_gross,
+                    "testedNet": line.tested_net,
+                    "held": one.held,
+                },
+            )
+        )
+    zeros = np.zeros(len(grid), dtype=np.float64)
+    out.append(
+        (
+            scored.baseline.line_id,
+            {
+                "day": grid,
+                "gross": zeros,
+                "cost": zeros,
+                "funding": zeros,
+                "netExFunding": zeros,
+                "net": zeros,
+                "testedGross": None,
+                "testedNet": None,
+                "held": np.zeros(len(grid), dtype=np.int64),
+            },
+        )
+    )
+    return out
+
+
+def _validated(scored: ScoredRun) -> list[tuple[str, dict[str, np.ndarray | None]]]:
+    """Refuse a scored run that cannot be written (the table R1 to R14 of the brief, in its order) and return the
+    columns of every row group. It never changes an input."""
+    if len(scored.lines) == 0:
+        raise ArtifactError("scored run holds no line")
+    grid = scored.grid
+    if (
+        not isinstance(grid, np.ndarray)
+        or grid.dtype != np.int64
+        or grid.ndim != 1
+        or grid.shape[0] < 1
+        or not bool(np.all(np.diff(grid) == DAY_MS))
+    ):
+        raise ArtifactError("the grid must be a non-empty one-dimensional int64 array of consecutive days")
+    if int(grid[-1]) + DAY_MS > EXPLORE_END_MS:
+        raise ArtifactError("the grid holds a day on or after the end of exploration, the sealed span is not written")
+    if scored.baseline.line_id != k1_seeds.BASELINE_ID:
+        raise ArtifactError("the baseline id differs from the declared baseline id")
+    if not np.array_equal(scored.baseline.days, grid):
+        raise ArtifactError("the baseline days differ from the grid")
+    seen: set[str] = set()
+    for line_id in (*(one.line_id for one in scored.lines), scored.baseline.line_id):
+        if line_id in seen:
+            raise ArtifactError(f"line id appears twice: {line_id}")
+        seen.add(line_id)
+    for one in scored.lines:
+        line = one.line
+        if line is None:
+            raise ArtifactError(f"{one.line_id}: the line has no series")
+        if one.held is None:
+            raise ArtifactError(f"{one.line_id}: the line has no held counts")
+        if line.tested_gross is None or line.tested_net is None:
+            raise ArtifactError(f"{one.line_id}: the line has no tested series")
+        if not _plain_int(line.start) or not 0 <= line.start < grid.shape[0]:
+            raise ArtifactError(f"{one.line_id}: the line start must be a plain int inside the grid")
+        length = grid.shape[0] - line.start
+        series = (
+            line.gross,
+            line.cost,
+            line.funding,
+            line.net_ex_funding,
+            line.net,
+            line.tested_gross,
+            line.tested_net,
+        )
+        for values in series:
+            if (
+                not isinstance(values, np.ndarray)
+                or values.dtype != np.float64
+                or values.ndim != 1
+                or values.shape[0] != length
+            ):
+                raise ArtifactError(f"{one.line_id}: a series must hold one value per day of the line")
+        held = one.held
+        if (
+            not isinstance(held, np.ndarray)
+            or held.ndim != 1
+            or not np.issubdtype(held.dtype, np.integer)
+            or held.shape[0] != length
+        ):
+            raise ArtifactError(f"{one.line_id}: held must be an integer array with one count per day of the line")
+        if int(held.min()) < 0 or int(held.max()) > 2**31 - 1:
+            raise ArtifactError(f"{one.line_id}: held holds a count that is negative or too large")
+        for name, values in zip(_SERIES_NAMES, series, strict=True):
+            if not bool(np.isfinite(values).all()):
+                raise ArtifactError(f"{one.line_id}: column {name} holds a value that is not finite")
+    return _expected(scored)
+
+
+def _daily_table(line_id: str, columns: Mapping[str, np.ndarray | None], n: int) -> pa.Table:
+    """One row group: the nine columns and the line id on every row. A column of None (the baseline's two tested
+    columns) holds nulls and not NaN, as X1's controls do."""
+    data: dict[str, Any] = {}
+    for field in DAILY_SCHEMA:
+        if field.name == "cell":
+            data["cell"] = pa.array([line_id] * n, pa.string())
+            continue
+        values = columns[field.name]
+        if values is None:
+            data[field.name] = pa.nulls(n, pa.float64())
+        elif field.name == "held":
+            data[field.name] = pa.array(values.astype(np.int32), field.type)
+        else:
+            data[field.name] = pa.array(values, field.type)
+    return pa.table(data, schema=DAILY_SCHEMA)
+
+
+def _refuse_existing(run_dir: Path) -> None:
+    for name in ARTIFACT_FILES:
+        for path in (run_dir / name, run_dir / f"{name}{PARTIAL_SUFFIX}"):
+            if path.exists():
+                raise ArtifactError(f"{path.name} exists already: the artifacts are written once")
+
+
+def check_artifacts(scored: ScoredRun, path: Path) -> CheckSummary:
+    """Read `daily.parquet` back and compare it with the in-memory run (the table C1 to C8 of the brief).
+
+    It proves that the file is the in-memory series and that the series tie to each other. It does not re-derive a line
+    from the component files, because the study did that when it scored, and it recomputes no tested t and no p.
+    """
+    expected = _validated(scored)
+    name = Path(path).name.removesuffix(PARTIAL_SUFFIX)
+    try:
+        file = pq.ParquetFile(path)
+    except (OSError, pa.ArrowException):
+        # CHOICE: a file that cannot be opened is an `ArtifactError` too (the brief lists no refusal for it).
+        raise ArtifactError(f"{name}: the file cannot be read") from None
+    schema = file.schema_arrow
+    if not schema.remove_metadata().equals(DAILY_SCHEMA):
+        raise ArtifactError(f"{name}: the schema differs from the declared one")
+    if schema.metadata is None or schema.metadata.get(b"mark") != MARK.encode("utf-8"):
+        raise ArtifactError(f"{name}: the mark is missing or differs")
+    _unique_groups(file, ("cell",), name)
+    if [key[0] for key in _group_keys(file, ("cell",))] != [line_id for line_id, _ in expected]:
+        raise ArtifactError(f"{name}: the row groups differ from the scored lines in number or order")
+    day_column = schema.get_field_index("day")
+    total = 0
+    for g, (line_id, columns) in enumerate(expected):
+        is_baseline = g == len(expected) - 1
+        days = columns["day"]
+        assert days is not None
+        table = file.read_row_group(g)
+        if table.num_rows != len(days):
+            raise ArtifactError(f"{name}: {line_id}: the row count differs")
+        for tested in ("testedGross", "testedNet"):
+            nulls = table.column(tested).null_count
+            if is_baseline and nulls != table.num_rows:
+                raise ArtifactError(f"{name}: {line_id}: the tested columns must hold only nulls")
+            if not is_baseline and nulls != 0:
+                raise ArtifactError(f"{name}: {line_id}: the tested columns hold nulls where they must not")
+        read: dict[str, np.ndarray] = {}
+        for field in DAILY_SCHEMA:
+            if field.name == "cell" or (is_baseline and field.name in ("testedGross", "testedNet")):
+                continue
+            wanted = columns[field.name]
+            assert wanted is not None
+            have = table.column(field.name).to_numpy()
+            read[field.name] = have
+            if not _same(have, wanted):
+                raise ArtifactError(f"{name}: {line_id}: column {field.name} differs from the scored value")
+        stats = file.metadata.row_group(g).column(day_column).statistics
+        if stats is None or not stats.has_min_max or int(stats.min) != int(days[0]) or int(stats.max) != int(days[-1]):
+            raise ArtifactError(f"{name}: {line_id}: the day statistics are missing or differ")
+        gross, cost, funding = read["gross"], read["cost"], read["funding"]
+        tie_ex = np.max(np.abs(read["netExFunding"] - (gross - cost)), initial=0.0)
+        tie_net = np.max(np.abs(read["net"] - (gross - cost - funding)), initial=0.0)
+        if not (tie_ex <= k1_rules.TOL and tie_net <= k1_rules.TOL):
+            raise ArtifactError(f"{name}: {line_id}: the series do not tie to each other within the tolerance")
+        total += table.num_rows
+    return CheckSummary(lines=len(expected), rows=total)
+
+
+def write_artifacts(scored: ScoredRun, run_dir: Path, *, keep: bool = True) -> ArtifactReport:
+    """Write `daily.parquet` once under a `.partial` name, read it back with `check_artifacts`, and only then rename it.
+
+    One row group per line and arm in plan order, then the baseline. A refusal of the scored run or of an existing file
+    creates no file. A failure of any kind (an interrupt and a SIGTERM included, while the run is in the main thread)
+    removes the partial and the final name and raises again. With `keep` false the file is deleted after the check (the
+    later timing command measures the size and leaves nothing behind).
+
+    The held count of a line is the loader's count of coins with a net weight over the family that is not zero, for
+    the cells with a stored row group. For a delay-1 arm it also counts a stored arm that has fewer than
+    `book.MIN_STAT_DAYS` days, which `arm_components_of` leaves out of the average. A real run cannot hold such an arm,
+    because the three component writers store a series only with a tested t, which needs at least that many days. The
+    difference is not refused in the core and a test pins it.
+    """
+    groups = _validated(scored)
+    run_dir.mkdir(parents=True, exist_ok=True)
+    _refuse_existing(run_dir)
+    partial = run_dir / f"{DAILY_FILE}{PARTIAL_SUFFIX}"
+    final = run_dir / DAILY_FILE
+    rows = 0
+    try:
+        schema = DAILY_SCHEMA.with_metadata({b"mark": MARK.encode("utf-8")})
+        with pq.ParquetWriter(partial, schema, compression=PARQUET_COMPRESSION) as writer:
+            for line_id, columns in groups:
+                days = columns["day"]
+                assert days is not None
+                table = _daily_table(line_id, columns, len(days))
+                writer.write_table(table)
+                rows += table.num_rows
+        summary = check_artifacts(scored, partial)
+        report = ArtifactReport(
+            names=ARTIFACT_FILES,
+            rows={DAILY_FILE: rows},
+            file_bytes={DAILY_FILE: partial.stat().st_size},
+            check=summary,
+        )
+        if keep:
+            partial.rename(final)
+        else:
+            partial.unlink()
+        return report
+    except BaseException:
+        # The folder is unique to this run and the names were absent at entry, so every file of these two names is
+        # this call's.
+        partial.unlink(missing_ok=True)
+        final.unlink(missing_ok=True)
+        raise
+
+
+# 6c. The report (part 33f2)
+
+# CHOICE: the sizes are a constant and not an import of `calibrate_k1`, which the study must not import at the top. A
+# test ties them to `calibrate_k1._EXPECTED_N`.
+_CALIBRATED_SIZES = {"x1": "13 and 8", "c1m": "5 and 8", "xs2": "4 and 8"}
+_LIMIT_SENTENCES = (
+    "Cost: each line charges the average of its cells' own costs and funding. Trades of two cells in opposite "
+    "directions in one coin are not netted, so the cost of the combined position is overstated.",
+    "Divisor: a cell with no figure stays in the divisor of its family and adds zero. A family with few figures is a "
+    "diluted line.",
+    "Dependence: a family line is an average of series that its component study already scored. It is not an "
+    "independent test of those cells.",
+    "Calibration: the calibration design of the K1 study brief (draft 8 and its addendum 1) builds, for each part, "
+    "family books of the sizes in the table below. The real families are larger, so the level of the nulls for them is "
+    "not calibrated and may be above nominal. This report does not say which parts of that design were registered, "
+    "run or passed.",
+    "Arms: the two p values of a delay-1 arm are not calibrated. The calibration design computes no null for an arm.",
+    "Held: the coins held are the coins whose net weight over the family is not zero. This is not the coverage count "
+    "that the scan judges.",
+    "Twin: the tested series of a line is the average of its cells' tested series. It is a mixture of stale-score "
+    "twins whose lags differ by cell, not one twin.",
+    "Funding: the calibration design holds no family book of a real signal to a level line with funding that is not "
+    "zero. A small p value of a line does not exclude that its tested mean comes from a persistent funding lean of its "
+    "cells.",
+)
+_REPORT_MODULES = ("x1", "c1m", "xs2")
+
+
+def _fmt(value: float | int | None) -> str:
+    if value is None:
+        return "n/a"
+    if isinstance(value, (int, np.integer)):
+        return str(int(value))
+    return f"{float(value):.6g}"
+
+
+def _md_table(headers: Sequence[str], rows: Sequence[Sequence[object]]) -> str:
+    out = ["| " + " | ".join(headers) + " |", "| " + " | ".join("---" for _ in headers) + " |"]
+    for row in rows:
+        out.append("| " + " | ".join(r if isinstance(r, str) else _fmt(r) for r in row) + " |")  # type: ignore[arg-type]
+    return "\n".join(out)
+
+
+def _day_text(ms: int | np.integer) -> str:
+    return str(np.datetime64(int(ms), "ms").astype("datetime64[D]"))
+
+
+def _series_of(one: ScoredLine) -> tuple[k1_rules.Line, np.ndarray]:
+    """The line and the held counts of a scored line, or a `StudyError` when it has none."""
+    if one.line is None or one.held is None:
+        raise StudyError(f"{one.line_id}: the line has no series")
+    return one.line, one.held
+
+
+def _module_rows(scored: ScoredRun) -> dict[str, list[k1_rules.Line]]:
+    """The delay-0 lines of each module that is in, in the order x1, c1m, xs2."""
+    out: dict[str, list[k1_rules.Line]] = {}
+    for module in _REPORT_MODULES:
+        lines = [_series_of(one)[0] for one in scored.lines if one.module == module and one.delay == 0]
+        if any(one.module == module for one in scored.lines):
+            out[module] = lines
+    return out
+
+
+def _declaration_section(rebuilt: Rebuilt, scored: ScoredRun) -> str:
+    try:
+        counts = rebuilt.document["counts"]
+        modules = {one.module for one in scored.lines}
+        rows: list[tuple[str, object]] = [
+            ("declaration hash", rebuilt.declaration_hash),
+            ("code digest", rebuilt.document["codeDigest"]),
+            ("modules in", ", ".join(module for module in _REPORT_MODULES if module in modules)),
+            ("kept XS2 signals", ", ".join(rebuilt.kept) if rebuilt.kept else "n/a"),
+            ("families", counts["f"]),
+            ("delay-0 lines", counts["delay0Lines"]),
+            ("delay-1 arms", counts["armLines"]),
+            ("baselines", counts["baselines"]),
+            ("charged", counts["charged"]),
+            ("held planned count", counts["planned"]),
+            ("module seed", k1_seeds.MODULE_SEED),
+            ("sign seed", k1_seeds.SIGN_SEED),
+            ("bootstrap resamples", x1_declaration.NULL_RESAMPLES),
+            ("sign draws", x1_declaration.SIGN_DRAWS),
+            ("null mean block", repr(x1_declaration.NULL_MEAN_BLOCK)),
+            ("days", len(rebuilt.grid)),
+            ("first day", _day_text(rebuilt.grid[0])),
+            ("last day", _day_text(rebuilt.grid[-1])),
+        ]
+    except (KeyError, TypeError):
+        raise _malformed() from None
+    runs = [
+        (module, len(lines), sum(line.n for line in lines), sum(line.with_figure for line in lines))
+        for module, lines in _module_rows(scored).items()
+    ]
+    return (
+        "## Declaration\n\n"
+        + _md_table(("field", "value"), rows)
+        + "\n\n"
+        + _md_table(("module", "delay-0 lines", "cells declared", "cells with a figure"), runs)
+    )
+
+
+def _lines_section(scored: ScoredRun) -> str:
+    headers = (
+        "line",
+        "delay",
+        "cells",
+        "with figure",
+        "start day",
+        "days",
+        "coins held first",
+        "coins held last",
+        "mean coins held",
+        "net without funding",
+    )
+    rows: list[tuple[object, ...]] = []
+    for one in scored.lines:
+        line, held = _series_of(one)
+        rows.append(
+            (
+                one.line_id,
+                one.delay,
+                line.n,
+                line.with_figure,
+                _day_text(scored.grid[line.start]),
+                len(line.net),
+                int(held[0]),
+                int(held[-1]),
+                float(np.mean(held)),
+                float(np.sum(line.net_ex_funding)),
+            )
+        )
+    rows.append(
+        (
+            k1_seeds.BASELINE_ID,
+            "n/a",
+            "n/a",
+            "n/a",
+            _day_text(scored.grid[0]),
+            len(scored.grid),
+            0,
+            0,
+            0.0,
+            0.0,
+        )
+    )
+    return "## Lines\n\n" + _md_table(headers, rows)
+
+
+def _limits_section(scored: ScoredRun) -> str:
+    rows = [
+        (module, _CALIBRATED_SIZES[module], len(lines), min(line.n for line in lines), max(line.n for line in lines))
+        for module, lines in _module_rows(scored).items()
+    ]
+    headers = ("module", "family sizes of the calibration design", "families", "smallest n", "largest n")
+    return "## Limits\n\n" + "\n\n".join(_LIMIT_SENTENCES) + "\n\n" + _md_table(headers, rows)
+
+
+def _artifact_section(report: ArtifactReport) -> str:
+    return (
+        "## Artifacts\n\n"
+        f"{DAILY_FILE}: one row group per line, arm and the baseline, in plan order, one row per day of its series "
+        "(cell, day, gross, cost, funding, netExFunding, net, testedGross, testedNet, held). The baseline's tested "
+        "columns are null. It was read back and every column was compared bit for bit with the scored series (the "
+        "baseline's two tested columns by their null count), the day statistics and the ties of the series to each "
+        "other were checked. It was not rebuilt from the component files here: the study did that when it scored, "
+        "and the K1 scan reader recomputes each line and arm from the component files before it judges them (the "
+        "two tested columns of an arm excepted).\n\n"
+        + _md_table(("file", "rows", "bytes"), [(DAILY_FILE, report.rows[DAILY_FILE], report.file_bytes[DAILY_FILE])])
+    )
+
+
+@contextlib.contextmanager
+def _sigterm_raises() -> Iterator[None]:
+    """Turn a SIGTERM into an exception (`Terminated`) for the life of the block, so that a terminated run unwinds
+    through `write_artifacts` and removes its files. The old handler is restored on the way out. Outside the main
+    thread signals cannot be set, and the block runs with them as they are."""
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    def handler(signum: int, frame: Any) -> None:
+        raise Terminated(TERMINATE_CODE)
+
+    previous = signal.getsignal(signal.SIGTERM)
+    signal.signal(signal.SIGTERM, handler)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, signal.SIG_DFL if previous is None else previous)
+
+
 # 7. Run
 
 
 def run(context: Context, planned: Sequence[Planned]) -> StudyOutput:
-    """Score every line and return the results. Refuses first while the artifact writers are not built (part 33f2)."""
+    """Score every line, return the results, the report sections and the one artifact file. Refuses first of all while
+    `ARTIFACTS_BUILT` is False. A SIGTERM during the run ends it as `Terminated` (code 143), and the writer removes its
+    files on the way out."""
     if not ARTIFACTS_BUILT:
         raise StudyError("artifact writers are not built")
+    with _sigterm_raises():
+        return _run(context, planned)
+
+
+def _run(context: Context, planned: Sequence[Planned]) -> StudyOutput:
+    """The order of work: every draw and figure first, then the report sections (no file is touched yet), then the
+    one write that can fail, the check inside it, and last the section that describes the file. A failure up to the
+    write leaves no file. A failure after it leaves `daily.parquet` in the run folder, because the runner never deletes
+    artifacts."""
     parse_config(context.config)
     rebuilt = _STATE.pop((context.config_hash, context.commit), None)
     if rebuilt is None:
@@ -802,4 +1351,7 @@ def run(context: Context, planned: Sequence[Planned]) -> StudyOutput:
     scored = score_run(context, rebuilt)
     results = results_of(scored)
     validate_results(list(planned), results)
-    return StudyOutput(results=results, sections=[], artifacts=[], header=list(HEADER_LINES))
+    sections = [_declaration_section(rebuilt, scored), _lines_section(scored), _limits_section(scored)]
+    report = write_artifacts(scored, context.run_dir)
+    sections.append(_artifact_section(report))
+    return StudyOutput(results=results, sections=sections, artifacts=list(report.names), header=list(HEADER_LINES))

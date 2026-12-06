@@ -170,16 +170,25 @@ HEX16 = re.compile(r"[0-9a-f]{16}")
 DIGITS4 = re.compile(r"\d{4,}")
 EXPECTED_ALL = [
     "ARTIFACTS_BUILT",
+    "ARTIFACT_FILES",
     "BASELINE_INPUT",
     "CONFIG_KEYS",
+    "DAILY_FILE",
+    "DAILY_SCHEMA",
     "HEADER_LINES",
     "K1_DECLARATION_ID",
     "LINE_INPUT",
     "LOGGED_NAME",
     "MODULE_DECLARATION_IDS",
     "NULL_NAME",
+    "PARQUET_COMPRESSION",
+    "PARTIAL_SUFFIX",
     "SEGMENT_LABEL",
     "STUDY_ID",
+    "TERMINATE_CODE",
+    "ArtifactError",
+    "ArtifactReport",
+    "CheckSummary",
     "ConfigError",
     "LineFigures",
     "Rebuilt",
@@ -188,9 +197,11 @@ EXPECTED_ALL = [
     "ScoredRun",
     "Settings",
     "StudyError",
+    "Terminated",
     "arm_components_of",
     "baseline_result",
     "causal_cases",
+    "check_artifacts",
     "components_of",
     "cost_text",
     "line_figures",
@@ -202,6 +213,7 @@ EXPECTED_ALL = [
     "score_family",
     "score_run",
     "to_result",
+    "write_artifacts",
 ]
 
 
@@ -233,6 +245,40 @@ def _columns(n: int, i: int, first: int = 0) -> dict[str, Any]:
         "held": np.ones(n, dtype=np.int32),
     }
     return {name: values[first:] for name, values in full.items()}
+
+
+def weight_rule(i: int, d: int, s: int) -> float:
+    """Section 15.1 of build brief 33f2: the weight of the cell with world index `i` on grid day `d` in coin `s`. Zero
+    on a quarter of the coin-days, else plus or minus 0.05 (consecutive cell indexes have opposite signs on one coin
+    and day, so a coin that two cells hold can cancel exactly)."""
+    if (i + d + s * s) % 4 == 0:
+        return 0.0
+    return 0.05 if (i + s) % 2 == 0 else -0.05
+
+
+def _weight_rows(line: str, i: int, first: int) -> dict[str, Any]:
+    """The weight rows of one row group of the own book of `line`: every day from `first - 1` (the row of the day before
+    the first day stays in the file on purpose, the loader must drop it) to the end, in every coin, zero weights
+    included (the loader must drop them too)."""
+    grid = _grid(N_DAYS)
+    days: list[int] = []
+    symbols: list[str] = []
+    weights: list[float] = []
+    for d in range(max(first - 1, 0), N_DAYS):
+        for s, symbol in enumerate(SYMBOLS):
+            days.append(int(grid[d]))
+            symbols.append(symbol)
+            weights.append(weight_rule(i, d, s))
+    n = len(days)
+    return {
+        "book": ["cell"] * n,
+        "cell": [line] * n,
+        "day": days,
+        "symbol": symbols,
+        "weight": weights,
+        "traded": [0.0] * n,
+        "cost": [0.0] * n,
+    }
 
 
 def _table(schema: pa.Schema, columns: dict[str, Any]) -> pa.Table:
@@ -303,10 +349,13 @@ def write_run(
     daily: list[tuple[str, dict[str, Any]]],
     finished: str,
     declaration: dict[str, Any],
+    weights: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """A hand-made run that the real functions accept: the run log lines, `config.json`, real parquet files with the
     module's schemas, the other artifacts as a few bytes, and `result.json`. K1's change 2: the daily row groups come
-    as a list of `(line id, columns)`, so that a delay-1 arm has its own row group."""
+    as a list of `(line id, columns)`, so that a delay-1 arm has its own row group. Build brief 33f2, section 15.1: with
+    `weights` given the weights file holds one row group per entry (the columns of the weights schema, one value of
+    `cell` and of `book` in each), and with None it is empty as before."""
     study = STUDIES[module]
     logged = LOGGED[module]
     data_file = tmp_path / f"data-{module}-{run_id}.bin"
@@ -333,7 +382,8 @@ def write_run(
         daily_schema,
         [_daily_table(daily_schema, line, columns) for line, columns in daily],
     )
-    _write(run_dir / study.WEIGHTS_FILE, WEIGHTS_SCHEMAS[module], [])
+    weight_tables = [] if weights is None else [_table(WEIGHTS_SCHEMAS[module], columns) for columns in weights]
+    _write(run_dir / study.WEIGHTS_FILE, WEIGHTS_SCHEMAS[module], weight_tables)
     for name in study.ARTIFACT_FILES:
         if name not in (study.DAILY_FILE, study.WEIGHTS_FILE):
             (run_dir / name).write_bytes(f"{module}/{run_id}/{name}".encode())
@@ -414,11 +464,13 @@ def make_world(
     arms: bool = True,
     statuses: dict[str, str] | None = None,
     declarations: dict[str, dict[str, Any]] | None = None,
+    weights: bool = False,
 ) -> World:
     """K1's changes 2 and 3 and the `kept` parameter: three cells per family at the given starts, a row group for the
     delay-0 cell and one for its arm (from one day later), `figureless` cells with no row group at all, `short_cells`
     whose row groups are shorter than `book.MIN_STAT_DAYS`, and `arms=False` for a world whose arms have no row
-    group."""
+    group. With `weights=True` every row group of a cell or an arm also has a weight row group of its own book by the
+    rule `weight_rule` (an arm uses the index of its cell)."""
     out = tmp_path / "out"
     out.mkdir(exist_ok=True)
     n = len(starts)
@@ -436,6 +488,7 @@ def make_world(
     counter = 0
     for module, module_families in families.items():
         daily: list[tuple[str, dict[str, Any]]] = []
+        weight_groups: list[dict[str, Any]] = []
         cells = [cell for family in module_families for cell in family.cells]
         for family in module_families:
             for position, (cell, arm) in enumerate(zip(family.cells, family.arms, strict=True)):
@@ -444,8 +497,12 @@ def make_world(
                 first_day[cell] = start
                 if cell not in figureless:
                     daily.append((cell, _columns(N_DAYS, counter, first=start)))
+                    if weights:
+                        weight_groups.append(_weight_rows(cell, counter, start))
                     if arms:
                         daily.append((arm, _columns(N_DAYS, counter, first=start + 1)))
+                        if weights:
+                            weight_groups.append(_weight_rows(arm, counter, start + 1))
                 counter += 1
         run_cells = sorted(scan.STUDIES[REGISTRY["xs2"]].charged_ids) if module == "xs2" else cells
         record = write_run(
@@ -457,6 +514,7 @@ def make_world(
             daily=daily,
             finished=FINISHED[module],
             declaration=(declarations or {}).get(module, default_declaration(module, kept)),
+            weights=weight_groups if weights else None,
         )
         record["scan_rows"] = [(cell, (statuses or {}).get(cell, "ineligible")) for cell in cells]
         record["scan_time"] = SCAN_TIME[module]
@@ -700,6 +758,28 @@ def hand_line(world: World, cells: Sequence[str], *, delay: int = 0, skip: Seque
     return line_start, {name: values / len(cells) for name, values in acc.items()}
 
 
+def hand_held(
+    world: World, cells: Sequence[str], *, delay: int, line_start: int, skip: Sequence[str] = ()
+) -> np.ndarray:
+    """Build brief 33f2, section 15.1: the held count of a family by hand, for the days from `line_start` on. A coin is
+    held on a day when the sum of the rule's weights of the present cells (in the declared order, those with no stored
+    entry in `skip` add nothing) divided by the number of declared cells is not zero. A cell contributes from its own
+    first day (`start + delay`). The sums are exact: the weights are 0.0 and plus or minus 0.05."""
+    out = np.zeros(N_DAYS - line_start, dtype=np.int64)
+    for d in range(line_start, N_DAYS):
+        count = 0
+        for s in range(len(SYMBOLS)):
+            total = 0.0
+            for cell in cells:
+                if cell in skip or d < world.starts[cell] + delay:
+                    continue
+                total += weight_rule(world.index[cell], d, s)
+            if total / len(cells) != 0.0:
+                count += 1
+        out[d - line_start] = count
+    return out
+
+
 def sign_pair(rebuilt: k1.Rebuilt) -> tuple[np.ndarray, np.ndarray]:
     return x1_cells.sign_matrix(rebuilt.grid, k1_seeds.SIGN_SEED, DRAWS)
 
@@ -762,7 +842,7 @@ def test_02_all_lists_exactly_the_public_names() -> None:
 def test_03_the_logged_name_is_the_module_s_own_and_the_study_id_is_the_declaration_s() -> None:
     assert k1.LOGGED_NAME == "sandbox.studies." + Path(k1.__file__).stem
     assert k1.STUDY_ID == k1_declaration.STUDY_ID
-    assert k1.ARTIFACTS_BUILT is False
+    assert k1.ARTIFACTS_BUILT is True
 
 
 FORBIDDEN = {"k1_components", "scan", "scan_x1", "scan_c1m", "scan_xs2"}
@@ -968,12 +1048,11 @@ def test_19_the_same_inputs_give_the_same_hash_and_the_world_s_grid(
     assert rebuilt.document == env.document
 
 
-def test_20_run_refuses_while_the_artifact_writers_are_not_built(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_20_run_refuses_first_when_the_guard_is_set(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     env = make_env(tmp_path, monkeypatch)
     monkeypatch.setattr(k1_components, "bind_run", boom)  # nothing may be bound before the guard
     env.context.run_dir.mkdir(parents=True)
+    monkeypatch.setattr(k1, "ARTIFACTS_BUILT", False)
     assert k1.ARTIFACTS_BUILT is False
     refused(k1.run, env.context, [], root=tmp_path, match="artifact writers are not built$")
     assert list(env.context.run_dir.iterdir()) == []
@@ -1138,7 +1217,6 @@ def test_27b_the_study_binds_each_run_twice_and_never_per_family(
         return real(out_root, module, run_id)
 
     monkeypatch.setattr(k1_components, "bind_run", counting)
-    monkeypatch.setattr(k1, "ARTIFACTS_BUILT", True)
     planned = k1.plan(env.context)
     k1.run(env.context, planned)
     assert sorted(calls) == ["c1m", "c1m", "x1", "x1"]
@@ -1586,7 +1664,6 @@ def run_end_to_end(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[run
     """`runner.run_study` on a small world. The module's `run` is wrapped to keep its `StudyOutput` (a run record holds
     only the count of the null draws)."""
     env = make_env(tmp_path, monkeypatch)
-    monkeypatch.setattr(k1, "ARTIFACTS_BUILT", True)
     kept_outputs: list[k1.StudyOutput] = []
     real_run = k1.run
 
@@ -1622,7 +1699,8 @@ def test_46_end_to_end_through_the_runner_twice_gives_equal_figures(
         assert len(output.results) == 2 * families + 1 or len(output.results) == 4 * families + 1
         assert len(record.rows) == len(output.results) == 4 * families + 1
         assert all(row["status"] == "ok" for row in record.rows)
-        assert output.header == list(k1.HEADER_LINES) and output.artifacts == [] and output.sections == []
+        assert output.header == list(k1.HEADER_LINES)
+        assert output.artifacts == [k1.DAILY_FILE] and len(output.sections) == 4
         kept.append(output)
     for left, right in zip(kept[0].results, kept[1].results, strict=True):
         assert left.record_id == right.record_id and left.cost == right.cost
@@ -1639,7 +1717,6 @@ def test_47_the_run_makes_no_process_and_no_function_takes_a_generator(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     env = make_env(tmp_path, monkeypatch)
-    monkeypatch.setattr(k1, "ARTIFACTS_BUILT", True)
     monkeypatch.setattr(multiprocessing, "Pool", boom)
     monkeypatch.setattr(concurrent.futures, "ProcessPoolExecutor", boom)
     planned = k1.plan(env.context)
@@ -1666,7 +1743,6 @@ def test_48_nothing_is_printed_and_every_refusal_is_plain(
 def test_53_a_bound_run_that_differs_from_the_document_is_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(k1, "ARTIFACTS_BUILT", True)
     for field, value in (("commit", "f" * 40), ("configHash", "f" * 64), ("runId", "run-other")):
         folder = tmp_path / field
         folder.mkdir()
@@ -1750,7 +1826,6 @@ def test_56_a_planned_list_that_differs_from_the_document_is_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     env = make_env(tmp_path, monkeypatch)
-    monkeypatch.setattr(k1, "ARTIFACTS_BUILT", True)
     planned = k1.plan(env.context)
     refused(k1.run, env.context, planned[:-1], root=tmp_path, match="planned rows differ from the declaration$")
     planned = k1.plan(env.context)
@@ -2040,3 +2115,76 @@ def test_52b_every_test_seed_is_outside_the_reserved_list() -> None:
         k1_seeds.refuse_reserved(seed)
     assert k1_seeds.MODULE_SEED == K1_MODULE_SEED and k1_seeds.SIGN_SEED == K1_SIGN_SEED
     assert x1_study.FUNDING_CHECK_STRIDE == c1m_study.FUNDING_CHECK_STRIDE == xs2_study.FUNDING_CHECK_STRIDE == 1
+
+
+# CHOICE: T83 of build brief 33f2 is here and not in `test_sandbox_k1_artifacts.py`, because it reuses the module scoped
+# real-run fixtures of Group F.
+@pytest.mark.parametrize("name", ["real_x1", "real_c1m", "real_xs2"])
+def test_83_the_written_held_and_series_of_a_family_of_one_cell_are_the_real_run_s(
+    name: str, request: pytest.FixtureRequest, tmp_path_factory: pytest.TempPathFactory
+) -> None:
+    # No seed is computed on: the scored lines are built by hand with `figures=None` and nothing is drawn. If this
+    # fails, report it and do not change the module (as T52 says). The expectation is equality, because adding onto
+    # zeros and dividing by 1 are exact.
+    real: RealRun = request.getfixturevalue(name)
+    _, store = open_real_store(real)
+    grid = np.asarray(real.panel.days, dtype=np.int64)
+    symbols = tuple(real.panel.symbols)
+    assert real.pairs
+    for cell, cell_id, arm_id in real.pairs:
+        family = real_family(real, cell, cell_id, arm_id)
+        dailies0 = k1_components.family_dailies(store, family, grid, delay=0)
+        dailies1 = k1_components.family_dailies(store, family, grid, delay=1)
+        assert dailies0[0] is not None and dailies1[0] is not None
+        line = k1_rules.family_line([dailies0[0].component], t_len=len(grid))
+        assert line is not None
+        arm = k1_rules.arm_line([dailies1[0].component], t_len=len(grid), line=line)
+        assert arm is not None and arm.start == line.start
+        held0 = k1_components.family_weights(
+            store, family, dailies0, grid, symbols, delay=0, line_start=line.start
+        ).held
+        held1 = k1_components.family_weights(
+            store, family, dailies1, grid, symbols, delay=1, line_start=line.start
+        ).held
+        scored = k1.ScoredRun(
+            lines=(
+                k1.ScoredLine(cell_id, real.module, cell.signal, cell.direction, 0, line, held0, None),
+                k1.ScoredLine(arm_id, real.module, cell.signal, cell.direction, 1, arm, held1, None),
+            ),
+            baseline=k1.ScoredBaseline(k1_seeds.BASELINE_ID, grid.copy()),
+            grid=grid,
+        )
+        run_dir = tmp_path_factory.mktemp("k1-real-write")
+        k1.write_artifacts(scored, run_dir)
+        file = pq.ParquetFile(run_dir / k1.DAILY_FILE)
+        assert file.metadata.num_row_groups == 3
+        line_table, arm_table = file.read_row_group(0), file.read_row_group(1)
+        result = real.results[cell_id]
+        for stored, attr in (
+            ("day", "days"),
+            ("gross", "gross"),
+            ("cost", "cost"),
+            ("funding", "funding"),
+            ("netExFunding", "net_ex_funding"),
+            ("net", "net"),
+            ("testedGross", "tested_gross"),
+            ("testedNet", "tested_net"),
+        ):
+            assert np.array_equal(line_table.column(stored).to_numpy(), getattr(result, attr)), (cell_id, stored)
+        assert np.array_equal(line_table.column("held").to_numpy(), result.held_per_day), cell_id
+        arm_result = real.results[arm_id]
+        offset = dailies1[0].component.start - line.start
+        assert offset >= 0
+        assert np.array_equal(arm_table.column("day").to_numpy(), grid[line.start :])
+        for stored, attr in (
+            ("gross", "gross"),
+            ("cost", "cost"),
+            ("funding", "funding"),
+            ("netExFunding", "net_ex_funding"),
+            ("net", "net"),
+        ):
+            expected = np.concatenate([np.zeros(offset), getattr(arm_result, attr)])
+            assert np.array_equal(arm_table.column(stored).to_numpy(), expected), (arm_id, stored)
+        assert arm_result.held_per_day is not None
+        expected_held = np.concatenate([np.zeros(offset, dtype=np.int64), arm_result.held_per_day])
+        assert np.array_equal(arm_table.column("held").to_numpy(), expected_held), arm_id
