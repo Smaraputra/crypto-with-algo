@@ -51,6 +51,7 @@ from sandbox import (
     t1_declaration,
     t1_signals,
     x1_declaration,
+    xs2_declaration,
 )
 from sandbox import book as book_engine
 from sandbox.atlas import bar_returns
@@ -102,10 +103,15 @@ class ScanError(Exception):
 # `STUDIES` (a key in both raises at import). X1's moved on registering: 3,360 trials and 10 controls (study brief
 # `briefs/X1-cross-section.md`, section "Trials"), now `STUDIES["x1_cross_section"].planned_cells`.
 PLANNED_BRIEFS: dict[str, int] = {
-    # Module briefs written before X1's scan, counted in N by clause C1 ("written by the day of the scan"). None is
-    # left: T1's 336 cells x 2 + 3 controls (brief `T1-time-series-exits-draft4.md`, "The count") moved to `STUDIES` on
+    # Module briefs written and not yet registered, counted in N by clause C1 ("written by the day of the scan").
+    # T1's 336 cells x 2 + 3 controls (brief `T1-time-series-exits-draft4.md`, "The count") moved to `STUDIES` on
     # registering, 675 cells, and C1m's 632 cells x 2 + 8 controls (brief `C1m-carry-positioning-draft5.md`) moved to
     # `STUDIES` on registering, 1,272 charged records. When a brief's study registers, its entry moves to `STUDIES`.
+    # K1 (brief `K1-combinations-draft6.md`, "The count"): the largest charged count still possible on the day the
+    # brief was final for its count, held and never lowered (K1 rulings 84 and 127).
+    "k1_combinations": 61,
+    # XS2's 329 (brief `XS2-flow-activity-draft4.md`: 160 cells x 2 + 9 controls, `xs2_declaration.PLANNED_CHARGED`)
+    # moved to `STUDIES` on registering, 329 charged records.
 }
 
 
@@ -385,6 +391,50 @@ def _c1m_cells() -> tuple[CellSpec, ...]:
     return tuple(cells)
 
 
+XS2_READER = "sandbox.scan_xs2"
+
+
+def _xs2_load(config: dict[str, Any], row: Mapping[str, Any]) -> Market:
+    """The market of an XS2 run, from `sandbox.scan_xs2` (imported on use: that module imports this one)."""
+    return importlib.import_module(XS2_READER).load(config, row)
+
+
+def _xs2_config(run_dir: Path) -> dict[str, Any]:
+    """The config of an XS2 run, from `sandbox.scan_xs2`: its report prints none, see `scan_xs2.config_of`."""
+    return importlib.import_module(XS2_READER).config_of(run_dir)
+
+
+def _xs2_cells() -> tuple[CellSpec, ...]:
+    """The 160 delay-0 cells of XS2, each with its delay-1 partner and the flat baseline `xs2-baseline-flat`.
+
+    Every XS2 cell is a book cell in the sense of Amendment 2, so `book` is set on the entry: it only changes `item_5`
+    for a cell that has a figure and no `pSign` (it fails instead of reading n/a), and the study writes `pSign` for
+    every line with a figure. No code of `item_5` or `evaluate_run` changes.
+
+    # CHOICE: the registry is fixed at import and holds the cells of both signals (`expand_cells()` with its default).
+    # The declaration at `45172a0c` kept both. A run whose declaration kept one signal plans fewer than 329 charged
+    # records, so the scan refuses it as a whole (`run_scan` compares the planned count and the planned ids with this
+    # entry, and `evaluate_run` refuses a run with no row for a cell of the registry). Such a run needs its own
+    # registry edit (the `xs2_flow_activity_unrun` key of the specification) before its scan, under the owner's leave.
+    # The count stays 329 either way (XS2 ruling A12: never lowered in a tree).
+    # CHOICE: the family of a cell is its signal and direction and its parameter the lookback L (the full id names the
+    # rest). Both are labels of the record only: no item reads them (a test reads the tree of `scan.py` for it).
+    """
+    cells = []
+    for cell in xs2_declaration.expand_cells():
+        cells.append(
+            CellSpec(
+                record_id=xs2_declaration.line_id(cell),
+                family=f"{cell.signal}-{cell.direction}",
+                parameter=cell.L,
+                timeframe="1d",
+                arm_id=xs2_declaration.line_id(replace(cell, delay=1)),
+                baseline_id=xs2_declaration.BASELINE_FLAT_ID,
+            )
+        )
+    return tuple(cells)
+
+
 def _nominable(timeframes: Sequence[str]) -> tuple[str, ...]:
     return tuple(tf for tf in timeframes if complete_bars_in_sealed_span(tf) >= SEALED_BARS_FLOOR)
 
@@ -452,6 +502,24 @@ STUDIES: Mapping[str, StudySpec] = MappingProxyType(
                 if control not in (c1m_declaration.BASELINE_FLAT_ID, c1m_declaration.SINGLE_BASELINE_ID)
             ),
             reader=C1M_READER,
+        ),
+        "xs2_flow_activity": StudySpec(
+            name="xs2_flow_activity",
+            # The name the runner logs: the importable module of the study (`sandbox.studies.xs2_flow_activity`).
+            logged_name="sandbox.studies.xs2_flow_activity",
+            planned_cells=329,
+            fitted=False,
+            fitted_keys=(),
+            eras=("perp",),
+            timeframes=_nominable(("1d",)),
+            cells=_xs2_cells(),
+            config_of=_xs2_config,
+            load=_xs2_load,
+            book=True,
+            extra_charged_ids=tuple(
+                control for control in xs2_declaration.control_ids() if control != xs2_declaration.BASELINE_FLAT_ID
+            ),
+            reader=XS2_READER,
         ),
     }
 )
