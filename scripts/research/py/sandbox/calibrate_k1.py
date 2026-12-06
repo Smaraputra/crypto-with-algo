@@ -1,5 +1,5 @@
 """The registered calibration of K1, the combinations module, on synthetic panels: the design, the shared machinery and
-the X1 block. SANDBOX, exploration, no claim.
+the blocks of the X1, C1m and XS2 parts. SANDBOX, exploration, no claim.
 
 A K1 line is a family book: the fixed-divisor average of the daily series of its member cells (`sandbox.k1_rules`). The
 calibration asks whether the two nulls of a family book hold their level on synthetic panels. It builds family books
@@ -90,6 +90,7 @@ __all__ = [
     "arm_components",
     "arm_sign_differs",
     "block_figures",
+    "c1m_block_series",
     "check_value",
     "checks_above_lines",
     "design",
@@ -97,13 +98,16 @@ __all__ = [
     "failed_checks",
     "family_components",
     "own_book",
+    "panel_c1m",
     "panel_x1",
+    "panel_xs2",
     "run_line_nulls",
     "scope_of",
     "seed_of",
     "summarize_block",
     "verdict_of",
     "x1_block_series",
+    "xs2_block_series",
 ]
 
 # 1. Constants and seeds
@@ -1043,6 +1047,177 @@ def panel_x1(purpose: Purpose, kind_index: int, shape_index: int, panel_index: i
     block = BLOCK_OF["x1"]
     _check_indices(kind_index, shape_index, panel_index, len(block.kinds))
     bs = x1_block_series(purpose, kind_index, shape_index, panel_index)
+    null_a, null_b = block.null_key
+    rng = _null_generator(seed, kind_index, shape_index, panel_index, null_a, null_b)
+    return block_figures(bs, draws, rng)
+
+
+# 9. The C1m part
+
+
+def _groups_by_key(settings: Sequence[Any]) -> dict[Any, tuple[int, ...]]:
+    """The indices of the settings of a block grouped by `setting.group_key`, in order of first appearance."""
+    out: dict[Any, list[int]] = {}
+    for j, setting in enumerate(settings):
+        out.setdefault(setting.group_key, []).append(j)
+    return {key: tuple(members) for key, members in out.items()}
+
+
+def _check_groups(name: str, groups: Mapping[Any, tuple[int, ...]], settings: Sequence[Any], n_keys: int) -> None:
+    mixed = [sorted(settings[j].direction for j in members) != ["mom", "rev"] for members in groups.values()]
+    if len(groups) != n_keys or any(mixed) or any(setting.delay != 0 for setting in settings):
+        raise RuntimeError(f"block {name} must hold {n_keys} book keys of one mom and one rev setting, all delay 0")
+
+
+# CHOICE: the groups of a block of the C1m and XS2 parts are built once at import over the block's delay-0 settings by
+# `setting.group_key` (the X1 block's `_groups_of` reads `book_key`, which these settings do not have). Block `c1m-A`
+# has 48 keys, block `xs2` 16, each of one `mom` and one `rev` setting.
+_C1M_BLOCKS = tuple(name for name in BLOCKS if BLOCK_OF[name].part == "c1m")
+_C1M_A_GROUPS = _groups_by_key(BLOCK_OF["c1m-A"].settings)
+_check_groups("c1m-A", _C1M_A_GROUPS, BLOCK_OF["c1m-A"].settings, 48)
+
+
+def c1m_block_series(purpose: Purpose, kind_index: int, shape_index: int, panel_index: int) -> dict[str, BlockSeries]:
+    """The series of the three C1m blocks on one panel, keyed `c1m-A`, `c1m-B0` and `c1m-B1`. The panel, the scores and
+    the charged funding are C1m's own (`calibrate_c1m.synthetic_inputs`, `score_set`, `funding_frames`). Block `c1m-A`
+    runs the 96 delay-0 settings with zero funding and has the delay-1 own books of the arm (ruling 144: the groups are
+    rebuilt over the 96 delay-0 settings before `part_series` is called, and every delay-1 own book of the arm is the
+    cell book on `restrict(score, stale_lags(carrier at delay 1))` with the twin books not run). The funded blocks
+    have no arm."""
+    seed = seed_of("c1m", purpose)
+    block_a = BLOCK_OF["c1m-A"]
+    _check_indices(kind_index, shape_index, panel_index, len(block_a.kinds))
+    kind = block_a.kinds[kind_index]
+    si = calibrate_c1m.synthetic_inputs(seed, kind_index, shape_index, panel_index)
+    scores = calibrate_c1m.score_set(si)
+    ctx = calibrate_c1m.panel_context(si.sp)
+    zero = book.zero_funding(ctx.panel)
+    matrices = calibrate_c1m.group_matrices(block_a.settings, _C1M_A_GROUPS, si, scores)
+    series_a = calibrate_c1m.part_series(ctx, block_a.settings, _C1M_A_GROUPS, matrices, {None: zero})
+    arm_a: list[book.Series | None] = [None] * len(block_a.settings)
+    for key, members in _C1M_A_GROUPS.items():
+        first = block_a.settings[members[0]]
+        own = own_book(
+            ctx.panel,
+            ctx.returns,
+            ctx.last_bar,
+            matrices[key],
+            ctx.rank,
+            ctx.cost,
+            *zero,
+            cell=dataclasses.replace(first.mom_cell, delay=1),
+        )
+        for j in members:
+            rev = block_a.settings[j].direction == "rev"
+            arm_a[j] = book.build_series(book.mirror(own) if rev else own, (), judge_from=ctx.judge_from)
+    if len(series_a) != len(block_a.settings) or any(one is None for one in arm_a):
+        raise CalibrationError("every setting of block c1m-A must have a series and a delay-1 own book")
+    out = {
+        "c1m-A": BlockSeries(
+            block="c1m-A", kind=kind, panel_days=ctx.panel.days, series=tuple(series_a), arm_series=tuple(arm_a)
+        )
+    }
+    settings_b = calibrate_c1m.SETTINGS_B
+    charged = {
+        fk: book.funding_arrays(ctx.panel, calibrate_c1m.funding_frames(ctx.panel, si.bar, si.f_daily[fk]))
+        for fk in range(len(calibrate_c1m.FUNDING_KINDS))
+    }
+    series_b = calibrate_c1m.part_series(
+        ctx,
+        settings_b,
+        calibrate_c1m.GROUPS_B,
+        calibrate_c1m.group_matrices(settings_b, calibrate_c1m.GROUPS_B, si, scores),
+        charged,
+    )
+    for name in _C1M_BLOCKS[1:]:
+        fk = BLOCK_OF[name].null_key[1]
+        members = [j for j, setting in enumerate(settings_b) if setting.funding_kind == fk]
+        if tuple(settings_b[j] for j in members) != BLOCK_OF[name].settings:
+            raise CalibrationError(f"the settings of funding kind {fk} must be the settings of block {name}")
+        out[name] = BlockSeries(
+            block=name,
+            kind=kind,
+            panel_days=ctx.panel.days,
+            series=tuple(series_b[j] for j in members),
+            arm_series=None,
+        )
+    return out
+
+
+def panel_c1m(
+    purpose: Purpose, kind_index: int, shape_index: int, panel_index: int, draws: int
+) -> dict[str, BlockResult]:
+    """The figures of the three C1m blocks on one panel: `block_figures` of each block, in the order `c1m-A`,
+    `c1m-B0`, `c1m-B1`, each with the null generator `[seed, k, s, p, 2, a, b]` of its own null key."""
+    _check_draws(draws)
+    seed = seed_of("c1m", purpose)
+    _check_indices(kind_index, shape_index, panel_index, len(BLOCK_OF["c1m-A"].kinds))
+    blocks = c1m_block_series(purpose, kind_index, shape_index, panel_index)
+    out: dict[str, BlockResult] = {}
+    for name in _C1M_BLOCKS:
+        null_a, null_b = BLOCK_OF[name].null_key
+        rng = _null_generator(seed, kind_index, shape_index, panel_index, null_a, null_b)
+        out[name] = block_figures(blocks[name], draws, rng)
+    return out
+
+
+# 10. The XS2 part
+
+_XS2_GROUPS = _groups_by_key(BLOCK_OF["xs2"].settings)
+_check_groups("xs2", _XS2_GROUPS, BLOCK_OF["xs2"].settings, 16)
+
+
+def xs2_block_series(purpose: Purpose, kind_index: int, shape_index: int, panel_index: int) -> BlockSeries:
+    """The 32 series of the XS2 block on one panel and the delay-1 own books of its arm. The panel, the flow and the
+    scores are XS2's own (`calibrate_xs2.synthetic_flow`, `flow_scores`). The arm is one delay-1 own book per book key
+    of the 16 groups: `book.run_book` of the key's `mom` carrier cell at delay 1 on `book.restrict(score,
+    book.stale_lags(that cell))`, with the key's own score matrix and the zero cost and zero funding of the panel
+    context, mirrored for a `rev` setting, the twin books not run."""
+    seed = seed_of("xs2", purpose)
+    block = BLOCK_OF["xs2"]
+    _check_indices(kind_index, shape_index, panel_index, len(block.kinds))
+    kind = block.kinds[kind_index]
+    flow = calibrate_xs2.synthetic_flow(seed, kind_index, shape_index, panel_index)
+    scores = calibrate_xs2.flow_scores(flow)
+    ctx = calibrate_xs2.panel_context(flow.panel, flow.sp.judge_from)
+    series: list[book.Series | None] = [None] * len(block.settings)
+    arm: list[book.Series | None] = [None] * len(block.settings)
+    for members in _XS2_GROUPS.values():
+        first = block.settings[members[0]]
+        score = calibrate_xs2.score_of(first, flow, scores)
+        cell_book, twins = calibrate_xs2.group_books(ctx, first, score)
+        own = own_book(
+            ctx.panel,
+            ctx.returns,
+            ctx.last_bar,
+            score,
+            ctx.rank,
+            ctx.cost,
+            ctx.rate_open,
+            ctx.rate_intraday,
+            cell=dataclasses.replace(first.mom_cell, delay=1),
+        )
+        for j in members:
+            rev = block.settings[j].direction == "rev"
+            if rev:
+                series[j] = book.build_series(
+                    book.mirror(cell_book), tuple(book.mirror(b) for b in twins), judge_from=ctx.judge_from
+                )
+            else:
+                series[j] = book.build_series(cell_book, twins, judge_from=ctx.judge_from)
+            arm[j] = book.build_series(book.mirror(own) if rev else own, (), judge_from=ctx.judge_from)
+    if any(one is None for one in series) or any(one is None for one in arm):
+        raise CalibrationError("every setting of block xs2 must have a series and a delay-1 own book")
+    return BlockSeries(block="xs2", kind=kind, panel_days=ctx.panel.days, series=tuple(series), arm_series=tuple(arm))
+
+
+def panel_xs2(purpose: Purpose, kind_index: int, shape_index: int, panel_index: int, draws: int) -> BlockResult:
+    """The figures of the XS2 block on one panel: `block_figures` with the null generator `[seed, k, s, p, 2, 0, 0]`."""
+    _check_draws(draws)
+    seed = seed_of("xs2", purpose)
+    block = BLOCK_OF["xs2"]
+    _check_indices(kind_index, shape_index, panel_index, len(block.kinds))
+    bs = xs2_block_series(purpose, kind_index, shape_index, panel_index)
     null_a, null_b = block.null_key
     rng = _null_generator(seed, kind_index, shape_index, panel_index, null_a, null_b)
     return block_figures(bs, draws, rng)
