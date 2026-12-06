@@ -1,0 +1,805 @@
+"""Study K1, the core: family books of the stored daily series of the book modules. SANDBOX, exploration, no claim.
+
+K1 scores no new signal. A K1 line is the fixed-divisor average of the stored daily series of the declared delay-0 book
+cells of one module, signal and direction (a family), its arm is the same average over the delay-1 cells, and its one
+control is the flat baseline `k1-baseline-flat`. This module is the core of the study (build brief 33f1): the config,
+the rebuild of the K1 declaration, the plan, the look-ahead case, the scoring of one family and of the whole run, the
+results and `run`. It reads the component runs only through `sandbox.k1_components` (a loader that recomputes nothing)
+and it adds no statistic, no book rule and no signal.
+
+What it does NOT do (parts 33f2 and 33f3): it writes no artifact file, no report section and no check of artifacts, it
+has no preflight, no `--timing` command and no size projection, and it runs on no real data. Until the artifact writers
+exist `ARTIFACTS_BUILT` is False and `run` refuses before it reads anything. `plan` and `causal_cases` work, so a
+plan-only check is possible.
+
+Import rule (rulings 216 and 162): at the top of this file only the standard library, numpy, pandas and the package
+modules that do not import the scan are imported. `sandbox.k1_components` (which imports `sandbox.scan`, the three scan
+readers and the three component studies) and `sandbox.scan` are imported on use through `_components` and `_scan`, so
+that the later registry entry of `scan.py` can import this module without a cycle.
+
+The words of the study brief (`briefs/K1-combinations-draft8.md`) and of build brief 33f1 govern. Every error text holds
+only a key name, a module name, a line id, a file name, a count or a rule, never a hash, a figure or a value of the
+data.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import importlib
+import math
+import re
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+import numpy as np
+import pandas as pd
+
+from sandbox import book, k1_declaration, k1_rules, k1_seeds, x1_cells, x1_declaration
+from sandbox.bars import DAY_MS
+from sandbox.calibrate_x1 import code_digest
+from sandbox.causality import CausalCase
+from sandbox.runner import Context, Planned, Result, Segment, StudyOutput, Year, validate_results
+
+if TYPE_CHECKING:
+    # CHOICE: `CellDaily` is named here as well as the four classes of the brief, because the signatures of
+    # `components_of` and `arm_components_of` use it. Nothing is imported at run time.
+    from sandbox.k1_components import BoundRun, CellDaily, ComponentStore, Family
+
+__all__ = [
+    "ARTIFACTS_BUILT",
+    "BASELINE_INPUT",
+    "CONFIG_KEYS",
+    "HEADER_LINES",
+    "K1_DECLARATION_ID",
+    "LINE_INPUT",
+    "LOGGED_NAME",
+    "MODULE_DECLARATION_IDS",
+    "NULL_NAME",
+    "SEGMENT_LABEL",
+    "STUDY_ID",
+    "ConfigError",
+    "LineFigures",
+    "Rebuilt",
+    "ScoredBaseline",
+    "ScoredLine",
+    "ScoredRun",
+    "Settings",
+    "StudyError",
+    "arm_components_of",
+    "baseline_result",
+    "causal_cases",
+    "components_of",
+    "cost_text",
+    "line_figures",
+    "parse_config",
+    "plan",
+    "rebuild_check",
+    "results_of",
+    "run",
+    "score_family",
+    "score_run",
+    "to_result",
+]
+
+STUDY_ID = k1_declaration.STUDY_ID
+LOGGED_NAME = "sandbox.studies.k1_combinations"
+CONFIG_KEYS = ("include_holdout_a", "include_lockbox", "seed", "datasets", "declarationHash")
+K1_DECLARATION_ID = "k1-declaration"
+MODULE_DECLARATION_IDS = {"x1": "x1-declaration", "c1m": "c1m-declaration", "xs2": "xs2-declaration"}
+NULL_NAME = "studentized-block-bootstrap"
+SEGMENT_LABEL = "book"
+LINE_INPUT = "composite"
+BASELINE_INPUT = "price-ohlcv"
+NO_UNIVERSE = "none"
+HEADER_LINES = (
+    "SANDBOX, exploration, no claim. K1 family books: fixed-divisor averages of the declared cells of each family.",
+    "Every cell stays in its family's divisor, with or without a figure of its own.",
+    "Nothing here is validated.",
+)
+# Part 33f2 flips this constant when the artifact writers exist. While it is False, `run` refuses first of all.
+ARTIFACTS_BUILT = False
+
+_HEX64 = re.compile(r"[0-9a-f]{64}", re.ASCII)
+# The look-ahead case: a family of five cells over 40 days, starts fixed (a start of None is a cell with no figure).
+_CAUSAL_DAYS = 40
+_CAUSAL_STARTS: tuple[int | None, ...] = (0, 3, 7, None, 0)
+_CAUSAL_DAY0 = 18_262  # 2020-01-01 as a day number since 1970-01-01
+_CAUSAL_NAME = "k1-family-line"
+_STATE: dict[tuple[str, str], Rebuilt] = {}
+
+
+class StudyError(ValueError):
+    """A refusal of the K1 study. The message is one line and shows no value of the data."""
+
+
+class ConfigError(StudyError):
+    """A config that the study refuses. The message names the key and the rule only."""
+
+
+def _plain_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _first_line(exc: BaseException) -> str:
+    text = str(exc)
+    return text.splitlines()[0] if text.splitlines() else type(exc).__name__
+
+
+def _components() -> Any:
+    """`sandbox.k1_components`, imported on use: it imports `sandbox.scan`, which will import this module."""
+    return importlib.import_module("sandbox.k1_components")
+
+
+def _scan() -> Any:
+    return importlib.import_module("sandbox.scan")
+
+
+@dataclass(frozen=True)
+class Settings:
+    declaration_hash: str  # 64 lowercase hex
+    include_holdout_a: bool
+    include_lockbox: bool
+
+
+# CHOICE: the dataclasses that hold arrays or the document are `eq=False`, as `CellDaily` is: the generated comparison
+# of a dataclass would compare arrays with `==` and raise.
+@dataclass(frozen=True, eq=False)
+class Rebuilt:
+    document: dict[str, Any]  # read from the declaration file, never printed
+    declaration_hash: str
+    grid: np.ndarray  # int64 ms, the common day grid
+    symbols: dict[str, tuple[str, ...]]  # per module, from the market view
+    kept: tuple[str, ...]  # kept XS2 signals, () when XS2 is out
+
+
+@dataclass(frozen=True, eq=False)
+class LineFigures:
+    observed: float  # tested t of the tested net
+    p: float  # bootstrap p
+    p_sign: float  # sign-flip p
+    null_draws: np.ndarray  # float64, finite, one entry per resample
+
+
+@dataclass(frozen=True, eq=False)
+class ScoredLine:
+    line_id: str
+    module: str
+    signal: str
+    direction: str
+    delay: int
+    line: k1_rules.Line | None  # None: no figure
+    held: np.ndarray | None  # int64 per day of the line, from `family_weights`
+    figures: LineFigures | None  # None when line is None
+
+
+@dataclass(frozen=True, eq=False)
+class ScoredBaseline:
+    line_id: str  # `k1_seeds.BASELINE_ID`
+    days: np.ndarray
+
+
+@dataclass(frozen=True, eq=False)
+class ScoredRun:
+    lines: tuple[ScoredLine, ...]  # plan order
+    baseline: ScoredBaseline
+    grid: np.ndarray
+
+
+# 1. Config
+
+
+def parse_config(config: Mapping[str, Any]) -> Settings:
+    """The settings of a config, or a `ConfigError` that names the key and the rule (section 6.2 of the brief)."""
+    if not isinstance(config, Mapping):
+        raise ConfigError("config must be a mapping")
+    for key in CONFIG_KEYS:
+        if key not in config:
+            raise ConfigError(f"config key missing: {key}")
+    unknown = sorted(str(key) for key in config if key not in CONFIG_KEYS)
+    if unknown:
+        # CHOICE: when several keys are unknown the message names all of them, sorted, joined by a comma.
+        raise ConfigError(f"unknown config key: {', '.join(unknown)}")
+    for flag in ("include_holdout_a", "include_lockbox"):
+        if config[flag] is not True:
+            raise ConfigError(f"{flag} must be true")
+    seed = config["seed"]
+    if not _plain_int(seed) or seed != k1_seeds.MODULE_SEED:
+        raise ConfigError("seed is not the declared module seed")
+    declaration_hash = config["declarationHash"]
+    if not isinstance(declaration_hash, str) or _HEX64.fullmatch(declaration_hash) is None:
+        raise ConfigError("declarationHash must be 64 lowercase hex characters")
+    datasets = config["datasets"]
+    shape = "datasets must be a list of id, path, kind entries"
+    if not isinstance(datasets, list):
+        raise ConfigError(shape)
+    for entry in datasets:
+        if (
+            not isinstance(entry, dict)
+            or set(entry) != {"id", "path", "kind"}
+            or any(not isinstance(entry[name], str) for name in ("id", "path", "kind"))
+        ):
+            raise ConfigError(shape)
+    for entry in datasets:
+        if entry["kind"] != "file":
+            raise ConfigError(f"dataset kind must be file: {entry['id']}")
+    ids = [entry["id"] for entry in datasets]
+    if len(set(ids)) != len(ids):
+        raise ConfigError("dataset ids must be unique")
+    allowed = {K1_DECLARATION_ID, *MODULE_DECLARATION_IDS.values()}
+    for dataset_id in ids:
+        if dataset_id not in allowed:
+            raise ConfigError(f"unknown dataset id: {dataset_id}")
+    for dataset_id in (K1_DECLARATION_ID, MODULE_DECLARATION_IDS["x1"], MODULE_DECLARATION_IDS["c1m"]):
+        if dataset_id not in ids:
+            raise ConfigError(f"dataset missing: {dataset_id}")
+    return Settings(
+        declaration_hash=declaration_hash,
+        include_holdout_a=True,
+        include_lockbox=True,
+    )
+
+
+# 2. The rebuild check and the binding
+
+
+def _market_view(module: str, config: dict[str, Any], row0: Mapping[str, Any]) -> tuple[np.ndarray, tuple[str, ...]]:
+    """The module's day grid and the symbols of its panel, from its scan reader's market (a copy of both, so that the
+    market is freed before the next module is bound, ruling 233). It is a module-level name so that tests patch it."""
+    reader = importlib.import_module(_components()._spec_of(module).reader.__name__)
+    try:
+        market = reader.load(config, row0)
+        days = np.asarray(market.prepared.panel.days, dtype=np.int64).copy()
+        symbols = tuple(str(symbol) for symbol in market.prepared.panel.symbols)
+    except Exception as exc:
+        raise StudyError(f"{module}: the market of the run cannot be loaded ({type(exc).__name__})") from exc
+    del market
+    return days, symbols
+
+
+def _foreign_errors() -> tuple[type[BaseException], ...]:
+    """The refusals of the other modules that the rebuild re-raises as `StudyError`."""
+    return (
+        k1_declaration.DeclarationError,
+        _components().ComponentError,
+        k1_rules.RuleError,
+        _scan().ScanError,
+    )
+
+
+def _malformed() -> StudyError:
+    return StudyError("declaration document is malformed")
+
+
+def _refused(module: str, exc: BaseException) -> StudyError:
+    """A refusal of another module as a one-line `StudyError` that names the module once (the loader's messages
+    already start with it, as `k1_declaration._refusal` assumes)."""
+    text = _first_line(exc)
+    return StudyError(text if text.startswith(f"{module}:") else f"{module}: {text}")
+
+
+def rebuild_check(context: Context) -> Rebuilt:
+    """Refuse to run unless the K1 declaration, rebuilt from the same files at this run, has the hash the config names.
+
+    The rebuild takes every value from the document and nothing from the world, except the code digest of this run
+    (ruling 244, computed here and compared with the document's before anything is bound) and the markets, whose day
+    grids and symbols it reads through `_market_view`.
+    """
+    settings = parse_config(context.config)
+    paths = {entry["id"]: Path(entry["path"]) for entry in context.config["datasets"]}
+    k1_path = paths[K1_DECLARATION_ID]
+    try:
+        raw = k1_path.read_bytes()
+    except OSError:
+        raise StudyError("declaration file cannot be read") from None
+    if hashlib.sha256(raw).hexdigest() != settings.declaration_hash:
+        raise StudyError("declaration file hash differs from declarationHash")
+    try:
+        document = k1_declaration.read_declaration(k1_path, settings.declaration_hash)
+    except k1_declaration.DeclarationError as exc:
+        raise StudyError(_first_line(exc)) from None
+    if document["study"] != STUDY_ID:
+        raise StudyError("declaration is not a K1 declaration")
+    try:
+        modules = [entry["module"] for entry in document["modules"]]
+        wanted = {MODULE_DECLARATION_IDS[module] for module in modules}
+        if wanted != {dataset_id for dataset_id in paths if dataset_id != K1_DECLARATION_ID}:
+            raise StudyError("module declaration datasets do not match the declaration")
+        runs = {entry["module"]: entry["runId"] for entry in document["modules"]}
+        scan_commits = {entry["module"]: entry["scan"]["commitGivenIn"] for entry in document["modules"]}
+        module_declarations = {module: paths[MODULE_DECLARATION_IDS[module]] for module in modules}
+        calibration_merge = document["calibration"]["mergeSha256GivenIn"]
+        reads_spent = document["declined"]["sealedReadsSpent"]
+        owner_declines = document["declined"]["ownerDeclines"]
+        kept = tuple(document["xs2"]["keptSignals"])
+        recorded_grid = document["dayGrid"]["sha256"]
+        recorded_digest = document["codeDigest"]
+    except (KeyError, TypeError):
+        raise _malformed() from None
+    try:
+        out_root = context.run_dir.parents[2]
+    except IndexError:
+        raise StudyError("the run folder is not below an out root") from None
+    digest = code_digest()
+    if digest != recorded_digest:
+        raise StudyError("code digest of the run differs from the declaration")
+    days_of: dict[str, np.ndarray] = {}
+    symbols_of: dict[str, tuple[str, ...]] = {}
+
+    def capture(module: str, config: dict[str, Any], row0: Mapping[str, Any]) -> np.ndarray:
+        days, symbols = _market_view(module, config, row0)
+        days_of[module] = days
+        symbols_of[module] = symbols
+        return days
+
+    try:
+        declaration = k1_declaration.build_declaration(
+            out_root,
+            runs,
+            scan_commits,
+            module_declarations,
+            code_digest=digest,
+            calibration_merge_sha256=calibration_merge,
+            sealed_reads_spent=reads_spent,
+            owner_declines=owner_declines,
+            grid_of=capture,
+        )
+        rebuilt_hash = k1_declaration.declaration_hash(declaration)
+        grid = k1_declaration.common_grid(days_of)
+    except _foreign_errors() as exc:
+        raise StudyError(_first_line(exc)) from None
+    if rebuilt_hash != settings.declaration_hash:
+        raise StudyError("rebuilt declaration hash differs from declarationHash")
+    # A guard that no test reaches: another grid changes the rebuilt hash (the document holds `dayGrid.sha256`), so the
+    # comparison of the step before has already stopped the run.
+    if hashlib.sha256(grid.astype("<i8").tobytes()).hexdigest() != recorded_grid:
+        raise StudyError("day grid differs from the declaration")
+    return Rebuilt(
+        document=document,
+        declaration_hash=rebuilt_hash,
+        grid=grid,
+        symbols=symbols_of,
+        kept=kept,
+    )
+
+
+# CHOICE: the helper takes the module's entry of the document and not the four values of the sketch of section 8.4
+# (module, run id, expected hashes and the out root), because it also holds the bound run to the entry's commit and
+# config hash, and those two values are in the entry.
+def _open_store(out_root: Path, entry: Mapping[str, Any]) -> tuple[BoundRun, ComponentStore]:
+    """Bind one component run and open its store. The only place a store is made (ruling 220): on the `BoundRun`
+    returned by `bind_run` in the same call, after `check_hashes`."""
+    components = _components()
+    try:
+        module = str(entry["module"])
+        run_id = entry["runId"]
+        expected = {artifact["path"]: artifact["sha256"] for artifact in entry["artifacts"]}
+        commit = entry["commit"]
+        config_hash = entry["configHash"]
+    except (KeyError, TypeError):
+        raise _malformed() from None
+    try:
+        bound = components.bind_run(out_root, module, run_id)
+        components.check_hashes(bound, expected)
+        store = components.ComponentStore(bound.module, bound.run_dir)
+    except components.ComponentError as exc:
+        raise _refused(module, exc) from None
+    if bound.run_id != run_id or bound.commit != commit or bound.config_hash != config_hash:
+        raise StudyError(f"bound run differs from the declaration: {module}")
+    return bound, store
+
+
+# 3. The plan
+
+
+def _planned_rows(rebuilt: Rebuilt) -> list[Planned]:
+    """The rows the document implies, with the count checks of section 9.3 of the brief in their order."""
+    document = rebuilt.document
+    grid = rebuilt.grid
+    try:
+        counts = document["counts"]
+        entries = document["families"]
+        if len(entries) != counts["delay0Lines"] or counts["delay0Lines"] != 2 * counts["f"]:
+            raise StudyError("family count differs from the declaration")
+        span = (int(grid[0]), int(grid[-1]) + DAY_MS)
+        rows: list[Planned] = []
+        for entry in entries:
+            for record_id in (entry["lineId"], entry["armId"]):
+                rows.append(
+                    Planned(
+                        record_id=record_id,
+                        kind="trial",
+                        universe=f"{entry['module']}-cells",
+                        span=span,
+                        input=LINE_INPUT,
+                        horizon="1d",
+                        target="relative-rank",
+                        configurations=1,
+                    )
+                )
+        rows.append(
+            Planned(
+                record_id=k1_seeds.BASELINE_ID,
+                kind="control",
+                universe=NO_UNIVERSE,
+                span=span,
+                input=BASELINE_INPUT,
+                horizon="1d",
+                target="control",
+                configurations=1,
+            )
+        )
+        if len(rows) - 1 != counts["delay0Lines"] + counts["armLines"] or counts["baselines"] != 1:
+            raise StudyError("planned line count differs from the declaration")
+        ids = [row.record_id for row in rows]
+        for entry in entries:
+            for delay, record_id in ((0, entry["lineId"]), (1, entry["armId"])):
+                try:
+                    declared = k1_seeds.line_id(entry["module"], entry["signal"], entry["direction"], delay)
+                except ValueError:
+                    declared = None
+                if record_id != declared:
+                    raise StudyError("planned id differs from the declared id")
+        if len(set(ids)) != len(ids):
+            raise StudyError("planned id differs from the declared id")
+        try:
+            expected = k1_declaration.counts_for(tuple(document["xs2"]["keptSignals"]))
+        except k1_declaration.DeclarationError as exc:
+            raise StudyError(_first_line(exc)) from None
+        if counts["charged"] != expected["charged"] or counts["charged"] != 4 * counts["f"] + 1:
+            raise StudyError("charged count differs from the declaration")
+        held = k1_declaration.PLANNED_HELD
+        if document["parameters"]["plannedHeld"] != held or counts["planned"] != held:
+            raise StudyError("held planned count differs from the declaration")
+    except (KeyError, TypeError, IndexError):
+        raise _malformed() from None
+    return rows
+
+
+def plan(context: Context) -> list[Planned]:
+    """Every line, every arm and the flat baseline, after the rebuild check. The rebuild is cached for `run`."""
+    _STATE.clear()
+    rebuilt = rebuild_check(context)
+    rows = _planned_rows(rebuilt)
+    _STATE[(context.config_hash, context.commit)] = rebuilt
+    return rows
+
+
+# 4. The look-ahead case
+
+
+def _causal_frame() -> pd.DataFrame:
+    """A deterministic frame of the daily columns of five cells over 40 days, with no generator: column `dayTime` (ms,
+    never altered by the check) and, for cell i, `c<i>_gross`, `c<i>_cost`, `c<i>_funding`, `c<i>_tested_gross` and
+    `c<i>_tested_net`."""
+    rows = np.arange(_CAUSAL_DAYS, dtype=np.float64)
+    columns: dict[str, np.ndarray] = {"dayTime": (_CAUSAL_DAY0 + np.arange(_CAUSAL_DAYS, dtype=np.int64)) * DAY_MS}
+    for i in range(len(_CAUSAL_STARTS)):
+        tested_gross = 0.008 * np.cos(0.5 * rows + i)
+        columns[f"c{i}_gross"] = 0.01 * np.sin(0.7 * rows + i)
+        columns[f"c{i}_cost"] = 0.0002 + 0.0001 * np.cos(0.3 * rows + i) ** 2
+        columns[f"c{i}_funding"] = 0.00005 * np.sin(0.11 * rows + i)
+        columns[f"c{i}_tested_gross"] = tested_gross
+        columns[f"c{i}_tested_net"] = tested_gross - 0.0002
+    return pd.DataFrame(columns)
+
+
+def _causal_components(frame: pd.DataFrame, delay: int) -> list[k1_rules.Component | None]:
+    """The components of the five cells at a delay: a delay-1 cell starts one day later and has one row less."""
+    out: list[k1_rules.Component | None] = []
+    for i, start in enumerate(_CAUSAL_STARTS):
+        if start is None:
+            out.append(None)
+            continue
+        first = start + delay
+
+        def column(name: str, first: int = first, i: int = i) -> np.ndarray:
+            return frame[f"c{i}_{name}"].to_numpy(dtype=np.float64)[first:]
+
+        gross, cost, funding = column("gross"), column("cost"), column("funding")
+        net_ex_funding = gross - cost
+        out.append(
+            k1_rules.Component(
+                start=first,
+                gross=gross,
+                cost=cost,
+                funding=funding,
+                net_ex_funding=net_ex_funding,
+                net=net_ex_funding - funding,
+                tested_gross=column("tested_gross"),
+                tested_net=column("tested_net"),
+            )
+        )
+    return out
+
+
+def _causal_build(frame: pd.DataFrame) -> pd.DataFrame:
+    """The line and its arm on the frame's days, padded with zeros before the line's start. Line arithmetic only: a
+    value at day t is a sum over the cells at day t divided by the fixed n, so it cannot depend on a later day."""
+    t_len = len(frame)
+    line = k1_rules.family_line(_causal_components(frame, 0), t_len=t_len)
+    arm = k1_rules.arm_line(_causal_components(frame, 1), t_len=t_len, line=line)
+    out = pd.DataFrame({"dayTime": frame["dayTime"].to_numpy()}, index=frame.index)
+    for label, one in (("line", line), ("arm", arm)):
+        if one is None:
+            raise StudyError("the look-ahead case has no figure")
+        for name in ("gross", "cost", "funding", "net", "tested_gross", "tested_funding", "tested_net"):
+            values = np.zeros(t_len, dtype=np.float64)
+            source = getattr(one, name)
+            if source is not None:
+                values[one.start :] = source
+            out[f"{label}_{name}"] = values
+    return out
+
+
+def causal_cases(context: Context | None = None) -> list[CausalCase]:
+    """The one look-ahead case of the registered run: the family line and its arm on a small deterministic frame.
+
+    A limit, stated once: the check alters the rows from each of three cuts on and compares the earlier rows, and the
+    case builds the line from the five cells' columns of the frame, so it proves that the fixed-divisor average at a day
+    does not read a later day. It does not exercise the loader or the stored files.
+    """
+    return [CausalCase(_CAUSAL_NAME, _causal_build, _causal_frame())]
+
+
+# 5. Scoring one family
+
+
+def components_of(dailies: Sequence[CellDaily | None]) -> list[k1_rules.Component | None]:
+    """The delay-0 components of a family, one entry per declared cell: a cell with no daily row group, or whose stored
+    tested net fails `k1_rules.figure_rule`, gives None and stays in the divisor (as `family_components` of the
+    calibration does)."""
+    out: list[k1_rules.Component | None] = []
+    for daily in dailies:
+        if daily is None:
+            out.append(None)
+            continue
+        component = daily.component
+        out.append(component if k1_rules.figure_rule(component.tested_net) else None)
+    return out
+
+
+def arm_components_of(dailies: Sequence[CellDaily | None]) -> list[k1_rules.Component | None]:
+    """The delay-1 components of a family: only the length rule (as `arm_components` of the calibration does)."""
+    out: list[k1_rules.Component | None] = []
+    for daily in dailies:
+        if daily is None:
+            out.append(None)
+            continue
+        component = daily.component
+        out.append(component if len(component.net) >= book.MIN_STAT_DAYS else None)
+    return out
+
+
+def line_figures(line: k1_rules.Line, *, indices: np.ndarray, signs: np.ndarray, blocks: np.ndarray) -> LineFigures:
+    """The two nulls of a line from the resample indices and the sign matrix it is handed. Pure: it draws nothing.
+
+    `blocks` is the block index of every day of the grid (the second value of `x1_cells.sign_matrix`), and the line
+    reads its own days from `line.start`. `null_draws` is formed as X1 forms it: the resampled statistics of the
+    bootstrap, with a NaN replaced by the largest float, so that `r4.stats.p_value(observed, null_draws)` equals `p`.
+    """
+    tested_net, tested_gross, tested_funding = line.tested_net, line.tested_gross, line.tested_funding
+    if tested_net is None or tested_gross is None or tested_funding is None:
+        raise StudyError("a line must hold its tested columns")
+    p_boot, observed = book.bootstrap_p(tested_net, indices)
+    p_sign, _ = book.sign_flip_p(tested_gross, line.cost, tested_funding, blocks[line.start :], signs)
+    null = book.t_stat_rows((tested_net - tested_net.mean())[indices])
+    null_draws = np.where(np.isnan(null), np.finfo(np.float64).max, null).astype(np.float64)
+    return LineFigures(observed=observed, p=p_boot, p_sign=p_sign, null_draws=null_draws)
+
+
+def _figures_of(line: k1_rules.Line, line_id: str, draws: int, signs: np.ndarray, blocks: np.ndarray) -> LineFigures:
+    """The bootstrap indices of one line from its own generator, keyed by its id, and then `line_figures`. The seed is
+    read here, at call time (section 7 of the brief). Nothing else is drawn from that generator."""
+    if line.tested_net is None:
+        raise StudyError(f"line has no figure: {line_id}")
+    stream = book.cell_rng(k1_seeds.MODULE_SEED, line_id)
+    indices = book.bootstrap_indices(len(line.tested_net), draws, stream, mean_block=x1_declaration.NULL_MEAN_BLOCK)
+    return line_figures(line, indices=indices, signs=signs, blocks=blocks)
+
+
+def _check_entry(family: Family, entry: Mapping[str, Any]) -> None:
+    try:
+        same = (
+            entry["module"] == family.module
+            and entry["signal"] == family.signal
+            and entry["direction"] == family.direction
+            and entry["lineId"] == family.line_id(0)
+            and entry["armId"] == family.line_id(1)
+            and [cell["id"] for cell in entry["cells"]] == list(family.cells)
+            and [cell["arm"] for cell in entry["cells"]] == list(family.arms)
+        )
+    except (KeyError, TypeError):
+        same = False
+    if not same:
+        raise StudyError(f"family differs from the declaration: {family.line_id(0)}")
+
+
+def score_family(
+    store: ComponentStore,
+    family: Family,
+    entry: Mapping[str, Any],
+    grid: np.ndarray,
+    symbols: Sequence[str],
+    signs: np.ndarray,
+    blocks: np.ndarray,
+    *,
+    draws: int,
+) -> tuple[ScoredLine, ScoredLine]:
+    """The delay-0 line and the delay-1 arm of one family of the document, scored. The only place that draws."""
+    components = _components()
+    line_id, arm_id = family.line_id(0), family.line_id(1)
+    _check_entry(family, entry)
+    t_len = int(len(grid))
+    try:
+        d0 = components.family_dailies(store, family, grid, delay=0)
+        line = k1_rules.family_line(components_of(d0), t_len=t_len)
+        if line is None or line.with_figure != entry["withFigure"]:
+            raise StudyError(f"family with-figure count differs from the declaration: {line_id}")
+        d1 = components.family_dailies(store, family, grid, delay=1)
+        arm = k1_rules.arm_line(arm_components_of(d1), t_len=t_len, line=line)
+        if arm is None:
+            raise StudyError(f"arm has no figure: {arm_id}")
+        if not k1_rules.figure_rule(line.tested_net):
+            raise StudyError(f"line has no figure: {line_id}")
+        if not k1_rules.figure_rule(arm.tested_net):
+            raise StudyError(f"line has no figure: {arm_id}")
+        if arm.n != line.n:
+            raise StudyError(f"arm divisor differs from its line: {line_id}")
+        weights0 = components.family_weights(store, family, d0, grid, symbols, delay=0, line_start=line.start)
+        weights1 = components.family_weights(store, family, d1, grid, symbols, delay=1, line_start=arm.start)
+        if not (weights1.line_start == arm.start == line.start):
+            raise StudyError(f"arm start differs from its line start: {line_id}")
+        held0, held1 = weights0.held, weights1.held
+        del weights0, weights1
+    except (components.ComponentError, k1_rules.RuleError) as exc:
+        raise _refused(family.module, exc) from None
+    figures0 = _figures_of(line, line_id, draws, signs, blocks)
+    figures1 = _figures_of(arm, arm_id, draws, signs, blocks)
+    scored0 = ScoredLine(line_id, family.module, family.signal, family.direction, 0, line, held0, figures0)
+    scored1 = ScoredLine(arm_id, family.module, family.signal, family.direction, 1, arm, held1, figures1)
+    return scored0, scored1
+
+
+def _check_parameters(document: Mapping[str, Any]) -> None:
+    """The draw counts and the mean block the study uses are the ones the declaration holds. The declaration stores the
+    mean block as the string `repr(block)`, so the comparison is made on that text."""
+    try:
+        parameters = document["parameters"]
+        same = (
+            parameters["nullResamples"] == x1_declaration.NULL_RESAMPLES
+            and parameters["signDraws"] == x1_declaration.SIGN_DRAWS
+            and parameters["nullMeanBlock"] == repr(x1_declaration.NULL_MEAN_BLOCK)
+        )
+    except (KeyError, TypeError):
+        same = False
+    if not same:
+        raise StudyError("draw parameters differ from the declaration")
+
+
+def score_run(context: Context, rebuilt: Rebuilt) -> ScoredRun:
+    """Every family of the document, scored one module at a time with one store open, and the baseline."""
+    document = rebuilt.document
+    _check_parameters(document)
+    draws = x1_declaration.NULL_RESAMPLES
+    sign_draws = x1_declaration.SIGN_DRAWS
+    signs, blocks = x1_cells.sign_matrix(rebuilt.grid, k1_seeds.SIGN_SEED, sign_draws)
+    try:
+        out_root = context.run_dir.parents[2]
+    except IndexError:
+        raise StudyError("the run folder is not below an out root") from None
+    components = _components()
+    done: dict[tuple[str, str, str], tuple[ScoredLine, ScoredLine]] = {}
+    try:
+        module_entries = list(document["modules"])
+        family_entries = list(document["families"])
+    except (KeyError, TypeError):
+        raise _malformed() from None
+    for module_entry in module_entries:
+        module = module_entry["module"]
+        _, store = _open_store(out_root, module_entry)
+        try:
+            families = components.families(module, xs2_signals=rebuilt.kept if module == "xs2" else None)
+        except components.ComponentError as exc:
+            raise _refused(module, exc) from None
+        by_key = {
+            (entry["module"], entry["signal"], entry["direction"]): entry
+            for entry in family_entries
+            if entry["module"] == module
+        }
+        for family in families:
+            key = (family.module, family.signal, family.direction)
+            if key not in by_key:
+                raise StudyError(f"family differs from the declaration: {family.line_id(0)}")
+            done[key] = score_family(
+                store, family, by_key[key], rebuilt.grid, rebuilt.symbols[module], signs, blocks, draws=draws
+            )
+        del store
+    lines: list[ScoredLine] = []
+    for entry in family_entries:
+        key = (entry["module"], entry["signal"], entry["direction"])
+        if key not in done:
+            raise StudyError(f"family differs from the declaration: {entry['lineId']}")
+        lines.extend(done[key])
+    return ScoredRun(
+        lines=tuple(lines),
+        baseline=ScoredBaseline(line_id=k1_seeds.BASELINE_ID, days=rebuilt.grid.copy()),
+        grid=rebuilt.grid,
+    )
+
+
+# 6. Results
+
+
+def cost_text() -> str:
+    """The cost model of every K1 line, the `cost` of every result. It holds no figure."""
+    return (
+        "Each K1 line charges the fixed-divisor average of its component cells' own costs and funding, as each "
+        "component study charged them (the cost model of each module is in its own run log)."
+    )
+
+
+def _finite_or_none(value: float | None) -> float | None:
+    return None if value is None or not math.isfinite(value) else float(value)
+
+
+def _years(days: np.ndarray, gross: np.ndarray, net: np.ndarray) -> tuple[Year, ...]:
+    """The calendar years of a series, as X1 cuts them (`x1_cells._year_figures`, one definition for X1, K1 and the
+    later K1 reader)."""
+    return tuple(Year(year=y.year, n=y.n, gross=y.gross, net=y.net) for y in x1_cells._year_figures(days, gross, net))
+
+
+def baseline_result(grid: np.ndarray) -> Result:
+    """The flat baseline: zero gross and zero net over the grid, years from the grid, no null (as X1's control)."""
+    zeros = np.zeros(len(grid), dtype=np.float64)
+    segment = Segment(label=SEGMENT_LABEL, years=_years(grid, zeros, zeros), gross=0.0, net=0.0)
+    return Result(record_id=k1_seeds.BASELINE_ID, cost=cost_text(), segments=(segment,))
+
+
+def to_result(scored: ScoredLine | ScoredBaseline, grid: np.ndarray) -> Result:
+    """The runner's `Result` of one scored line: one segment `book`. A line with no figure has a segment with no years
+    and every figure None. A line with a figure has its observed tested t, its bootstrap draws (finite, so that the
+    runner's p equals the study's) and the extra `pSign`."""
+    if isinstance(scored, ScoredBaseline):
+        return baseline_result(grid)
+    cost = cost_text()
+    line, figures = scored.line, scored.figures
+    if line is None or figures is None:
+        return Result(record_id=scored.line_id, cost=cost, segments=(Segment(label=SEGMENT_LABEL),))
+    segment = Segment(
+        label=SEGMENT_LABEL,
+        years=_years(grid[line.start :], line.gross, line.net),
+        gross=float(np.sum(line.gross)),
+        net=float(np.sum(line.net)),
+        observed=figures.observed,
+        null_draws=figures.null_draws,
+        null_name=NULL_NAME,
+        # CHOICE: a p value that is not finite is left out as None (the runner refuses an extra that is not finite).
+        extra={"pSign": _finite_or_none(figures.p_sign)},
+    )
+    return Result(record_id=scored.line_id, cost=cost, segments=(segment,))
+
+
+def results_of(scored: ScoredRun) -> list[Result]:
+    """One result per line in plan order, the baseline last."""
+    return [*(to_result(line, scored.grid) for line in scored.lines), baseline_result(scored.grid)]
+
+
+# 7. Run
+
+
+def run(context: Context, planned: Sequence[Planned]) -> StudyOutput:
+    """Score every line and return the results. Refuses first while the artifact writers are not built (part 33f2)."""
+    if not ARTIFACTS_BUILT:
+        raise StudyError("artifact writers are not built")
+    parse_config(context.config)
+    rebuilt = _STATE.pop((context.config_hash, context.commit), None)
+    if rebuilt is None:
+        rebuilt = rebuild_check(context)
+    if list(planned) != _planned_rows(rebuilt):
+        raise StudyError("planned rows differ from the declaration")
+    scored = score_run(context, rebuilt)
+    results = results_of(scored)
+    validate_results(list(planned), results)
+    return StudyOutput(results=results, sections=[], artifacts=[], header=list(HEADER_LINES))
