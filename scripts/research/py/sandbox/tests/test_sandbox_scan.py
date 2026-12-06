@@ -783,9 +783,9 @@ def _intent(run_id: str, time: str, records: list[tuple[str, str, int]]) -> dict
 
 
 def test_e_n_is_the_larger_of_the_planned_and_the_logged_counts(tmp_path: Path) -> None:
-    # An empty log: the planned cells decide, 52 of M1, 3,370 of X1, 675 of T1 and 1,272 of C1m, all registered, and
-    # the two briefs written and not registered, 61 of K1 and 329 of XS2, 5,759 in all.
-    assert scan.PLANNED_BRIEFS == {"k1_combinations": 61, "xs2_flow_activity": 329}
+    # An empty log: the planned cells decide, 52 of M1, 3,370 of X1, 675 of T1, 1,272 of C1m and 329 of XS2, all
+    # registered, and the one brief written and not registered, 61 of K1, 5,759 in all.
+    assert scan.PLANNED_BRIEFS == {"k1_combinations": 61}
     assert scan.trials_of(tmp_path) == (5_759, 5_759, 0)
 
     small = [(f"t{k}", "trial", 1) for k in range(30)]
@@ -810,8 +810,14 @@ def test_e_without_a_brief_beyond_the_registry_n_is_the_52_of_the_registry(
 
 def test_e_the_parts_of_the_planned_count_are_named() -> None:
     assert scan.planned_parts() == (
-        {STUDY: 52, "x1_cross_section": 3_370, "t1_time_series": 675, "c1m_carry_positioning": 1_272},
-        {"k1_combinations": 61, "xs2_flow_activity": 329},
+        {
+            STUDY: 52,
+            "x1_cross_section": 3_370,
+            "t1_time_series": 675,
+            "c1m_carry_positioning": 1_272,
+            "xs2_flow_activity": 329,
+        },
+        {"k1_combinations": 61},
     )
 
 

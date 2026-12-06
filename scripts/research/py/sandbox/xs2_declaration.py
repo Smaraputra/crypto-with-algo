@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib
 import json
 import re
 import sys
@@ -25,11 +26,24 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from sandbox import book
-from sandbox.checks import xs2_flow_coverage as stage0
 from sandbox.x1_universe import CONSTANTS_SOURCE, HAND_EXCLUDED, Classes, load_classes
+
+if TYPE_CHECKING:
+    from sandbox.checks import xs2_flow_coverage as stage0
+
+
+def _stage0() -> Any:
+    """Stage 0's module (`sandbox.checks.xs2_flow_coverage`), imported on use and not at the top of this module.
+
+    That module imports `sandbox.scan` (through `sandbox.checks.c1m_coverage`, for the gaps and flags of the funding
+    data), and the scan imports this module for the cells of its registry. Imported at the top, the three modules
+    form a cycle and none of them can be imported. Every use of Stage 0 here is inside a function.
+    """
+    return importlib.import_module("sandbox.checks.xs2_flow_coverage")
+
 
 # 1. The grid constants
 
@@ -568,7 +582,7 @@ def _count(value: object, what: str) -> int:
 
 
 def _month_name(value: object, what: str) -> str:
-    if not isinstance(value, str) or value not in stage0.MONTHS:
+    if not isinstance(value, str) or value not in _stage0().MONTHS:
         raise DeclarationError(f"{what} must be a month of the 60 months of Stage 0")
     return value
 
@@ -589,7 +603,7 @@ def _parse_verdict(value: object, what: str) -> SignalVerdict:
     if enters:
         if reason is not None:
             raise DeclarationError(f"{what}: an entering signal has a reason")
-        if first_month is None or first_month > stage0.LATEST_FIRST_MONTH:
+        if first_month is None or first_month > _stage0().LATEST_FIRST_MONTH:
             raise DeclarationError(f"{what}: an entering signal needs a first month at or before the latest allowed")
     elif reason is None:
         raise DeclarationError(f"{what}: a leaving signal needs a reason")
@@ -597,7 +611,7 @@ def _parse_verdict(value: object, what: str) -> SignalVerdict:
 
 
 def _parse_monthly(value: object, keys: Sequence[str], what: str) -> list[dict[str, Any]]:
-    months = stage0.MONTHS
+    months = _stage0().MONTHS
     if not isinstance(value, list) or len(value) != len(months):
         raise DeclarationError(f"{what}.monthly must be a list of {len(months)} rows")
     rows: list[dict[str, Any]] = []
@@ -630,9 +644,9 @@ def load_input_rule(path: str | Path, *, pins: Stage0Pins = STAGE0_PINS) -> Inpu
     what = "the input rule file"
     digest, data = _read_verified(path, pins.input_rule_file, what)
     body = _expect_keys(data, _INPUT_RULE_KEYS, what)
-    if body["marking"] != stage0.MARKING:
+    if body["marking"] != _stage0().MARKING:
         raise DeclarationError(f"{what}: marking is not the Stage 0 marking")
-    if body["schema"] != stage0.SCHEMA:
+    if body["schema"] != _stage0().SCHEMA:
         raise DeclarationError(f"{what}: schema is not the Stage 0 schema")
     inputs = _expect_keys(body["inputs"], _INPUT_RULE_INPUT_KEYS, f"{what}.inputs")
     for key in _INPUT_RULE_INPUT_KEYS:
@@ -653,17 +667,19 @@ def load_input_rule(path: str | Path, *, pins: Stage0Pins = STAGE0_PINS) -> Inpu
     for row in rows:
         if row["tbiInput"] > row["symbolsWithBars"] or row["clvInput"] > row["symbolsWithBars"]:
             raise DeclarationError(f"{what}: a monthly input count is above the symbols with bars")
-    signals_body = _expect_keys(body["signals"], stage0.SIGNALS, f"{what}.signals")
-    verdicts = {signal: _parse_verdict(signals_body[signal], f"{what}.signals.{signal}") for signal in stage0.SIGNALS}
+    signals_body = _expect_keys(body["signals"], _stage0().SIGNALS, f"{what}.signals")
+    verdicts = {
+        signal: _parse_verdict(signals_body[signal], f"{what}.signals.{signal}") for signal in _stage0().SIGNALS
+    }
     counts = [
-        stage0.MonthCounts(row["month"], row["symbolsWithBars"], {"tbi": row["tbiInput"], "clv": row["clvInput"]})
+        _stage0().MonthCounts(row["month"], row["symbolsWithBars"], {"tbi": row["tbiInput"], "clv": row["clvInput"]})
         for row in rows
     ]
-    derived = stage0.apply_input_rule(counts, not_confirming, bar_rows)
-    for signal in stage0.SIGNALS:
+    derived = _stage0().apply_input_rule(counts, not_confirming, bar_rows)
+    for signal in _stage0().SIGNALS:
         if not _matches(derived[signal], verdicts[signal]):
             raise DeclarationError(f"{what}: the verdict of {signal} differs from its own monthly table")
-    if field9["confirmed"] != stage0.field9_confirmed(not_confirming, bar_rows):
+    if field9["confirmed"] != _stage0().field9_confirmed(not_confirming, bar_rows):
         raise DeclarationError(f"{what}: field9.confirmed differs from its own counts")
     return InputRuleVerdict(
         file_sha256=digest,
@@ -687,7 +703,7 @@ def load_price_test(path: str | Path, expected_sha256: str) -> PriceTestVerdict:
     what = "the price test file"
     digest, data = _read_verified(path, expected_sha256, what)
     body = _expect_keys(data, _PRICE_KEYS, what)
-    if body["marking"] != stage0.MARKING:
+    if body["marking"] != _stage0().MARKING:
         raise DeclarationError(f"{what}: marking is not the Stage 0 marking")
     if body["schema"] != PRICE_TEST_SCHEMA:
         raise DeclarationError(f"{what}: schema is not the price test schema")
@@ -716,10 +732,10 @@ def load_price_test(path: str | Path, expected_sha256: str) -> PriceTestVerdict:
         raise DeclarationError(f"{what}: a monthly symbolsWithBars must not be above counts.symbolsWithAnyBar")
     verdict = _parse_verdict(body["verdict"], f"{what}.verdict")
     month_counts = [
-        stage0.MonthCounts(row["month"], row["symbolsWithBars"], {"tbi": row["clvInput"], "clv": row["clvInput"]})
+        _stage0().MonthCounts(row["month"], row["symbolsWithBars"], {"tbi": row["clvInput"], "clv": row["clvInput"]})
         for row in rows
     ]
-    if not _matches(stage0.apply_input_rule(month_counts, 0, 1)["clv"], verdict):
+    if not _matches(_stage0().apply_input_rule(month_counts, 0, 1)["clv"], verdict):
         raise DeclarationError(f"{what}: the verdict differs from its own monthly table")
     return PriceTestVerdict(
         file_sha256=digest,
@@ -792,11 +808,11 @@ def parameters() -> dict[str, Any]:
             "staleLagSteps": STALE_LAG_STEPS,
             "maxWarmupDays": _max_warmup(),
             "inputRule": {
-                "barDaysMin": stage0.BAR_DAYS_MIN,
-                "maxUnusableDays": stage0.MAX_UNUSABLE_DAYS,
-                "minSymbols": stage0.MIN_SYMBOLS,
-                "sharePercent": stage0.SHARE_PERCENT,
-                "latestFirstMonth": stage0.LATEST_FIRST_MONTH,
+                "barDaysMin": _stage0().BAR_DAYS_MIN,
+                "maxUnusableDays": _stage0().MAX_UNUSABLE_DAYS,
+                "minSymbols": _stage0().MIN_SYMBOLS,
+                "sharePercent": _stage0().SHARE_PERCENT,
+                "latestFirstMonth": _stage0().LATEST_FIRST_MONTH,
             },
             "plannedKey": PLANNED_KEY,
             "plannedCharged": PLANNED_CHARGED,
@@ -925,7 +941,7 @@ class Declaration:
                 "calibration": self.calibration_seed,
             },
             "inputRule": {
-                "schema": stage0.SCHEMA,
+                "schema": _stage0().SCHEMA,
                 "fileSha256": rule.file_sha256,
                 "coverageSha256": rule.coverage_sha256,
                 "monthlyBySymbolSha256": rule.monthly_by_symbol_sha256,
@@ -935,7 +951,7 @@ class Declaration:
                     "barRows": rule.bar_rows,
                     "confirmed": rule.confirmed,
                 },
-                "signals": {signal: _verdict_mapping(rule.signals[signal]) for signal in stage0.SIGNALS},
+                "signals": {signal: _verdict_mapping(rule.signals[signal]) for signal in _stage0().SIGNALS},
             },
             "priceTest": {
                 "schema": PRICE_TEST_SCHEMA,
@@ -1043,7 +1059,7 @@ def declared_windows(mapping: Mapping[str, Any]) -> dict[str, tuple[str, tuple[s
     for signal in kept:
         entry = _expect_keys(effective[signal], ("firstMonth", "masked"), f"effective.{signal}")
         first = _month_name(entry["firstMonth"], f"effective.{signal}.firstMonth")
-        if first > stage0.LATEST_FIRST_MONTH:
+        if first > _stage0().LATEST_FIRST_MONTH:
             raise DeclarationError(f"effective.{signal}.firstMonth is later than the latest allowed first month")
         masked = entry["masked"]
         if not isinstance(masked, list):
