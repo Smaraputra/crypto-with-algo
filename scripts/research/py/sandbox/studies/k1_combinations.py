@@ -11,8 +11,10 @@ Since build brief 33f2 it also writes the one artifact `daily.parquet` (one row 
 baseline), reads it back and checks it, and builds the four report sections. `ARTIFACTS_BUILT` is True and stays
 the guard of `run`.
 
-What it does NOT do (part 33f3): it has no preflight, no `--timing` command and no size projection, and it runs on
-no real data.
+Since build brief 33f3 it also holds two commands (section 7 of this file): a preflight, which reads the real component
+runs and prints counts, hashes, days and seconds, and a `--timing` command, which scores one synthetic family of real
+size and projects the hours and the artifact size of the whole run. Neither prints a figure of a line, and the
+study itself runs on no real data until the registered run.
 
 Import rule (rulings 216 and 162): at the top of this file only the standard library, numpy, pandas and the package
 modules that do not import the scan are imported. `sandbox.k1_components` (which imports `sandbox.scan`, the three scan
@@ -26,14 +28,19 @@ data.
 
 from __future__ import annotations
 
+import argparse
 import contextlib
 import hashlib
 import importlib
+import json
 import math
 import re
+import resource
 import signal
+import sys
 import threading
-from collections.abc import Iterator, Mapping, Sequence
+import time
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -43,7 +50,8 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from sandbox import EXPLORE_END_MS, book, k1_declaration, k1_rules, k1_seeds, x1_cells, x1_declaration
+from r4 import data as r4_data
+from sandbox import EXPLORE_END_MS, book, k1_declaration, k1_rules, k1_seeds, runner, x1_cells, x1_declaration
 from sandbox.bars import DAY_MS
 from sandbox.calibrate_x1 import code_digest
 from sandbox.causality import CausalCase
@@ -59,6 +67,8 @@ __all__ = [
     "ARTIFACTS_BUILT",
     "ARTIFACT_FILES",
     "BASELINE_INPUT",
+    "BINDS_PER_RUN",
+    "COMPONENT_BYTES",
     "CONFIG_KEYS",
     "DAILY_FILE",
     "DAILY_SCHEMA",
@@ -67,38 +77,57 @@ __all__ = [
     "LINE_INPUT",
     "LOGGED_NAME",
     "MODULE_DECLARATION_IDS",
+    "NOT_TIMED",
     "NULL_NAME",
     "PARQUET_COMPRESSION",
     "PARTIAL_SUFFIX",
+    "REAL_DAYS",
     "SEGMENT_LABEL",
+    "SIZE_LIMIT_BYTES",
     "STUDY_ID",
     "TERMINATE_CODE",
+    "TIMING_CELLS",
+    "TIMING_COINS",
+    "TIMING_MIN_CELLS",
+    "TIMING_MIN_COINS",
+    "TIMING_MIN_DAYS",
     "ArtifactError",
     "ArtifactReport",
     "CheckSummary",
     "ConfigError",
     "LineFigures",
+    "Projection",
     "Rebuilt",
+    "RunScale",
     "ScoredBaseline",
     "ScoredLine",
     "ScoredRun",
     "Settings",
     "StudyError",
     "Terminated",
+    "TimingWorld",
     "arm_components_of",
     "baseline_result",
+    "build_parser",
     "causal_cases",
     "check_artifacts",
     "components_of",
     "cost_text",
+    "largest_case",
     "line_figures",
+    "main",
     "parse_config",
     "plan",
+    "project_run",
     "rebuild_check",
     "results_of",
     "run",
+    "run_preflight",
+    "run_timing",
     "score_family",
     "score_run",
+    "timing_family",
+    "timing_world",
     "to_result",
     "write_artifacts",
 ]
@@ -148,6 +177,26 @@ _CAUSAL_STARTS: tuple[int | None, ...] = (0, 3, 7, None, 0)
 _CAUSAL_DAY0 = 18_262  # 2020-01-01 as a day number since 1970-01-01
 _CAUSAL_NAME = "k1-family-line"
 _STATE: dict[tuple[str, str], Rebuilt] = {}
+# Part 33f3: the preflight and the timing command. The size limit and the real panel are X1's values (a test ties them).
+SIZE_LIMIT_BYTES = 40 * 10**9
+REAL_DAYS = 1_827
+# The sum of the three component studies' size projections (X1 21.8 GB, C1m 8.11 GB, XS2 1.84 GB, each an estimate of
+# its own timing run and never a bound), rounded up. It is an assumed number, not read from any run.
+COMPONENT_BYTES = 32 * 10**9
+BINDS_PER_RUN = 2  # the rebuild and `score_run` each bind every component run once (ruling 245)
+TIMING_CELLS = 14  # one twentieth of the largest family
+TIMING_COINS = 400
+TIMING_MIN_CELLS = 2
+TIMING_MIN_DAYS = 40
+TIMING_MIN_COINS = 10
+NOT_TIMED = (
+    "the rebuild of the declaration from the real runs beyond its binding (the fingerprints of the datasets, the "
+    "market views, the code digest, its store open), the real size of the component files (the 32 GB is the sum of "
+    "three size projections, not read from any run), cold-disk reads (the timing files are hashed warm), the weight "
+    "files of C1m and XS2 (their row counts and twin books may differ from the X1 shape), weight rows that are zero, "
+    "to_result and runner.validate_results, the report tables, and the runner's own steps (dataset fingerprints, the "
+    "look-ahead check of causal_cases, the sha256 of the artifact, the log)"
+)
 
 
 class StudyError(ValueError):
@@ -408,8 +457,9 @@ def rebuild_check(context: Context) -> Rebuilt:
 # (module, run id, expected hashes and the out root), because it also holds the bound run to the entry's commit and
 # config hash, and those two values are in the entry.
 def _open_store(out_root: Path, entry: Mapping[str, Any]) -> tuple[BoundRun, ComponentStore]:
-    """Bind one component run and open its store. The only place a store is made (ruling 220): on the `BoundRun`
-    returned by `bind_run` in the same call, after `check_hashes`."""
+    """Bind one component run and open its store. The only place a store is made on a component run (ruling 220): on
+    the `BoundRun` returned by `bind_run` in the same call, after `check_hashes`. `run_timing` opens one on its own
+    synthetic files."""
     components = _components()
     try:
         module = str(entry["module"])
@@ -1355,3 +1405,637 @@ def _run(context: Context, planned: Sequence[Planned]) -> StudyOutput:
     report = write_artifacts(scored, context.run_dir)
     sections.append(_artifact_section(report))
     return StudyOutput(results=results, sections=sections, artifacts=list(report.names), header=list(HEADER_LINES))
+
+
+# 7. Preflight and timing (part 33f3)
+
+
+@dataclass(frozen=True, eq=False)
+class TimingWorld:
+    """One synthetic family of the X1 shape and the two files it was written to (build brief 33f3, section 6.1)."""
+
+    family: Family  # the sample family, a real `k1_components.Family`
+    entry: dict[str, Any]  # the declaration's entry for the family
+    grid: np.ndarray  # int64 ms, n_days entries
+    symbols: tuple[str, ...]  # n_coins names, "T0000USDT" and on
+    folder: Path  # holds daily.parquet and weights.parquet
+    files: tuple[Path, Path]  # (daily, weights)
+    rows: int  # rows written to the weights file
+    books: int  # row groups of the weights file
+    file_bytes: int  # size of the two files together
+    seconds: float  # wall seconds of the build
+
+
+@dataclass(frozen=True)
+class RunScale:
+    """The size of the largest case of the registered run, counted from the loader's families."""
+
+    families: int  # families of the largest case
+    cells: int  # delay-0 cells of the largest case (sum of Family.n)
+    books: int  # sum of len(books) over the cells, plus one own book per arm
+    lines: int  # 2 * families (delay-0 lines and delay-1 arms)
+    charged: int  # lines + 1
+
+
+@dataclass(frozen=True)
+class Projection:
+    # keys in this order: binding, store_open, dailies, weights, draws, sign_matrix, artifacts
+    seconds: Mapping[str, float]
+    hours: float  # sum of seconds / 3600
+    artifact_bytes: int
+    over: bool  # artifact_bytes > SIZE_LIMIT_BYTES
+
+
+def _peak_memory_mb() -> float:
+    """The peak resident memory of this process, in MB (the units rule of `xs2_flow_activity._peak_memory_mb`)."""
+    # Linux reports kilobytes, macOS bytes.
+    scale = 1.0 / (1024.0 * 1024.0) if sys.platform == "darwin" else 1.0 / 1024.0
+    return resource.getrusage(resource.RUSAGE_SELF).ru_maxrss * scale
+
+
+def _mb(value: float) -> str:
+    return f"{value / 10**6:.1f}"
+
+
+def _held_per_day(n_coins: int) -> int:
+    """The coins a book of the timing world holds on a day: the long and the short quintile, 40 percent of the coins
+    (K1 ruling 275, a reading and not a bound)."""
+    return min(n_coins, max(2, 2 * (n_coins // 5)))
+
+
+def _sample_cells(total: int, n_cells: int) -> list[int]:
+    """The positions of `n_cells` cells taken at an even step from the `total` cells of a family."""
+    step = total // n_cells
+    return list(range(0, total, step))[:n_cells]
+
+
+def _declared_families(rebuilt: Rebuilt) -> list[tuple[Family, Mapping[str, Any]]]:
+    """The pairing of the loader's families with the document's entries that `score_run` makes, without a store."""
+    components = _components()
+    document = rebuilt.document
+    try:
+        module_entries = list(document["modules"])
+        family_entries = list(document["families"])
+    except (KeyError, TypeError):
+        raise _malformed() from None
+    pairs: list[tuple[Family, Mapping[str, Any]]] = []
+    matched: set[tuple[str, str, str]] = set()
+    for module_entry in module_entries:
+        module = module_entry["module"]
+        try:
+            families = components.families(module, xs2_signals=rebuilt.kept if module == "xs2" else None)
+        except components.ComponentError as exc:
+            raise _refused(module, exc) from None
+        by_key = {
+            (entry["module"], entry["signal"], entry["direction"]): entry
+            for entry in family_entries
+            if entry["module"] == module
+        }
+        for family in families:
+            key = (family.module, family.signal, family.direction)
+            if key not in by_key:
+                raise StudyError(f"family differs from the declaration: {family.line_id(0)}")
+            _check_entry(family, by_key[key])
+            pairs.append((family, by_key[key]))
+            matched.add(key)
+    for entry in family_entries:
+        if (entry["module"], entry["signal"], entry["direction"]) not in matched:
+            raise StudyError(f"family differs from the declaration: {entry['lineId']}")
+    return pairs
+
+
+def _family_counts(
+    store: ComponentStore, family: Family, entry: Mapping[str, Any], grid: np.ndarray, symbols: Sequence[str]
+) -> tuple[int, int]:
+    """`(with_figure_declared, with_figure_stored)` of one family, after the checks and the weight reads of
+    `score_family` that come before its draws (`_check_entry` is made by `_declared_families`). When the two counts
+    differ the function returns them at the place where `score_family` raises, so that no later refusal replaces the
+    difference. It draws nothing, keeps nothing and calls neither `score_family` nor a generator."""
+    components = _components()
+    line_id, arm_id = family.line_id(0), family.line_id(1)
+    t_len = int(len(grid))
+    try:
+        d0 = components.family_dailies(store, family, grid, delay=0)
+        line = k1_rules.family_line(components_of(d0), t_len=t_len)
+        if line is None:
+            raise StudyError(f"family with-figure count differs from the declaration: {line_id}")
+        try:
+            declared = entry["withFigure"]
+        except (KeyError, TypeError):
+            raise _malformed() from None
+        stored = line.with_figure
+        if declared != stored:
+            return declared, stored
+        d1 = components.family_dailies(store, family, grid, delay=1)
+        arm = k1_rules.arm_line(arm_components_of(d1), t_len=t_len, line=line)
+        if arm is None:
+            raise StudyError(f"arm has no figure: {arm_id}")
+        if not k1_rules.figure_rule(line.tested_net):
+            raise StudyError(f"line has no figure: {line_id}")
+        if not k1_rules.figure_rule(arm.tested_net):
+            raise StudyError(f"line has no figure: {arm_id}")
+        if arm.n != line.n:
+            raise StudyError(f"arm divisor differs from its line: {line_id}")
+        weights0 = components.family_weights(store, family, d0, grid, symbols, delay=0, line_start=line.start)
+        weights1 = components.family_weights(store, family, d1, grid, symbols, delay=1, line_start=arm.start)
+        if not (weights1.line_start == arm.start == line.start):
+            raise StudyError(f"arm start differs from its line start: {line_id}")
+        del weights0, weights1
+    except (components.ComponentError, k1_rules.RuleError) as exc:
+        raise _refused(family.module, exc) from None
+    return declared, stored
+
+
+def _preflight_lines(rebuilt: Rebuilt) -> list[str]:
+    """The `module` lines and then the `artifact` lines of the document (counts, ids and hashes only)."""
+    try:
+        modules = list(rebuilt.document["modules"])
+        out = [
+            f"module {item['module']} run {item['runId']} commit {item['commit']} config {item['configHash']}"
+            for item in modules
+        ]
+        for item in modules:
+            out.extend(
+                f"artifact {item['module']} {artifact['path']} {artifact['sha256']}" for artifact in item["artifacts"]
+            )
+    except (KeyError, TypeError):
+        raise _malformed() from None
+    return out
+
+
+def run_preflight(config_path: str, out_root: str, write: Callable[[str], None]) -> int:
+    """Check, on the real component runs and the files as they are now, that the config and the K1 declaration hold.
+
+    It makes the rebuild and the count checks of the registered run, opens each module's store as the run does, compares
+    the with-figure count of every family with the declaration's and reads the stored weights of every family at both
+    delays, keeping nothing. It prints counts, hashes, days, sizes and seconds only, through `write`. It starts no
+    process, writes no file and draws nothing. Returns 1 when the rebuild refuses or a family is refused or differs.
+    """
+    with open(config_path, encoding="utf-8") as handle:
+        config = json.load(handle)
+    runner.validate_config(config)
+    settings = parse_config(config)
+    datasets = runner.fingerprint(config["datasets"])
+    commit = runner.read_commit()
+    root = Path(out_root)
+    context = Context(
+        config=config,
+        study=LOGGED_NAME,
+        commit=commit,
+        config_hash=runner.config_hash(config),
+        datasets=tuple(datasets),
+        paths={entry["id"]: Path(entry["path"]) for entry in config["datasets"]},
+        include_holdout_a=settings.include_holdout_a,
+        include_lockbox=settings.include_lockbox,
+        seed=int(config["seed"]),
+        run_dir=root / "runs" / LOGGED_NAME / "preflight",
+    )
+    started = time.perf_counter()
+    try:
+        rebuilt = rebuild_check(context)
+    except StudyError as exc:
+        write(f"refused: {exc}")
+        return 1
+    rebuild_seconds = time.perf_counter() - started
+    try:
+        rows = _planned_rows(rebuilt)
+        _check_parameters(rebuilt.document)
+    except StudyError as exc:
+        write(f"refused: {exc}")
+        return 1
+    try:
+        header = [
+            "SANDBOX, exploration, no claim. Preflight of the K1 study: counts, hashes, days and seconds, no return "
+            "and no figure of a line.",
+            "config declarationHash matches",
+            *k1_declaration._output_lines(rebuilt.document, rebuilt.declaration_hash),
+            f"kept xs2 signals {','.join(rebuilt.kept) if rebuilt.kept else 'none'}",
+            *_preflight_lines(rebuilt),
+            f"planned rows {len(rows)}",
+        ]
+        for line in header:
+            write(line)
+        pairs = _declared_families(rebuilt)
+    except (StudyError, KeyError, TypeError) as exc:
+        write(f"refused: {exc if isinstance(exc, StudyError) else _malformed()}")
+        return 1
+    write(f"families declared {len(pairs)}")
+    failed = False
+    for module_entry in rebuilt.document["modules"]:
+        module = module_entry["module"]
+        started = time.perf_counter()
+        try:
+            bound, store = _open_store(root, module_entry)
+        except StudyError as exc:
+            write(f"refused: {exc}")
+            return 1
+        opened = time.perf_counter() - started
+        total = sum((bound.run_dir / path).stat().st_size for path, _ in bound.artifacts)
+        write(f"bound {module} artifact_bytes {total} seconds {opened:.2f}")
+        write(f"symbols {module} {len(rebuilt.symbols[module])}")
+        started = time.perf_counter()
+        for family, entry in pairs:
+            if family.module != module:
+                continue
+            name = f"family {module} {family.signal} {family.direction}"
+            try:
+                declared, stored = _family_counts(store, family, entry, rebuilt.grid, rebuilt.symbols[module])
+            except StudyError as exc:
+                write(f"{name} refused: {exc}")
+                failed = True
+                continue
+            verdict = "equal" if declared == stored else "DIFFERS"
+            failed = failed or declared != stored
+            write(f"{name} cells {family.n} with_figure_declared {declared} with_figure_stored {stored} {verdict}")
+        write(f"families {module} seconds {time.perf_counter() - started:.2f}")
+        del store
+    write(
+        f"rebuild seconds {rebuild_seconds:.2f} (declaration rebuilt from the real runs: the first binding of every "
+        "artifact, the fingerprints, the market views, the code digest)"
+    )
+    return 1 if failed else 0
+
+
+def largest_case() -> RunScale:
+    """The families, cells, books and lines of the largest case of the registered run: the three modules with every
+    declared signal of XS2 in (K1 ruling 79, charged 53)."""
+    components = _components()
+    families: list[Family] = []
+    for module in k1_seeds.MODULES:
+        families.extend(components.families(module))
+    cells = sum(family.n for family in families)
+    books = sum(len(names) for family in families for names in family.books) + cells
+    return RunScale(
+        families=len(families), cells=cells, books=books, lines=2 * len(families), charged=2 * len(families) + 1
+    )
+
+
+def timing_world(out: Path, n_cells: int, n_days: int, n_coins: int) -> TimingWorld:
+    """Write one synthetic family of the X1 shape (a sample of the first real X1 family, its arms and its books) with
+    the real X1 schemas into the empty or absent folder `out`. Every column comes from a generator keyed by
+    `k1_seeds.STUDY_TIMING_SEED` and the id of the line, never from a declared seed. The weights hold no random
+    value."""
+    components = _components()
+    limit = components.EXPECTED_N["x1"]
+    if not _plain_int(n_cells) or not TIMING_MIN_CELLS <= n_cells <= limit:
+        raise ValueError(f"cells must be between {TIMING_MIN_CELLS} and {limit}")
+    if not _plain_int(n_days) or not TIMING_MIN_DAYS <= n_days <= REAL_DAYS:
+        raise ValueError(f"days must be between {TIMING_MIN_DAYS} and {REAL_DAYS}")
+    # CHOICE: the coin count is held to a plain int too (a bool or a float gives the same refusal as a small count).
+    if not _plain_int(n_coins) or n_coins < TIMING_MIN_COINS:
+        raise ValueError(f"coins must be at least {TIMING_MIN_COINS}")
+    folder = Path(out)
+    if folder.exists() and (not folder.is_dir() or any(folder.iterdir())):
+        raise ValueError("the folder is not empty")
+    started = time.perf_counter()
+    spec = components.x1
+    real = components.families("x1")[0]
+    picks = _sample_cells(len(real.cells), n_cells)
+    family = components.Family(
+        "x1",
+        real.signal,
+        real.direction,
+        tuple(real.cells[i] for i in picks),
+        tuple(real.arms[i] for i in picks),
+        tuple(real.books[i] for i in picks),
+    )
+    grid = np.arange(_CAUSAL_DAY0, _CAUSAL_DAY0 + n_days, dtype=np.int64) * DAY_MS
+    symbols = tuple(f"T{j:04d}USDT" for j in range(n_coins))
+    entry: dict[str, Any] = {
+        "module": family.module,
+        "signal": family.signal,
+        "direction": family.direction,
+        "lineId": family.line_id(0),
+        "armId": family.line_id(1),
+        "cells": [{"id": cell, "arm": arm} for cell, arm in zip(family.cells, family.arms, strict=True)],
+        "withFigure": family.n,
+    }
+    folder.mkdir(parents=True, exist_ok=True)
+    held_per_day = _held_per_day(n_coins)
+    daily_path = folder / spec.DAILY_FILE
+    weights_path = folder / spec.WEIGHTS_FILE
+    seed = k1_seeds.STUDY_TIMING_SEED
+    schema = spec.DAILY_SCHEMA
+    with pq.ParquetWriter(daily_path, schema, compression=PARQUET_COMPRESSION) as writer:
+        for position, ident in enumerate([*family.cells, *family.arms]):
+            first = 0 if position < family.n else 1
+            stream = book.cell_rng(seed, "world|" + ident)
+            gross = 0.01 * stream.standard_normal(n_days)
+            cost = 0.0002 + 0.0001 * stream.random(n_days)
+            funding = 0.00005 * stream.standard_normal(n_days)
+            net_ex_funding = gross - cost
+            full: dict[str, np.ndarray] = {
+                "day": grid,
+                "gross": gross,
+                "cost": cost,
+                "funding": funding,
+                "netExFunding": net_ex_funding,
+                "net": net_ex_funding - funding,
+                "testedGross": gross,
+                "testedNet": net_ex_funding,
+                "held": np.full(n_days, held_per_day, dtype=np.int32),
+            }
+            rows = n_days - first
+            data: dict[str, Any] = {}
+            for field in schema:
+                if field.name == "cell":
+                    data["cell"] = pa.array([ident] * rows, pa.string())
+                else:
+                    data[field.name] = pa.array(full[field.name][first:], field.type)
+            table = pa.table(data, schema=schema)
+            writer.write_table(table, row_group_size=max(table.num_rows, 1))
+    # One group per (cell, book) at delay 0, own book first, then one own-book group per arm.
+    groups: list[tuple[str, str, int, int, int]] = []
+    for i, cell in enumerate(family.cells):
+        for b, name in enumerate(family.books[i]):
+            groups.append((cell, name, b, i, 0))
+    for i, arm in enumerate(family.arms):
+        groups.append((arm, spec.BOOK_CELL, 0, i, 1))
+    names = np.array(symbols)
+    weights_schema = spec.WEIGHTS_SCHEMA
+    rows_total = 0
+    with pq.ParquetWriter(weights_path, weights_schema, compression=PARQUET_COMPRESSION) as writer:
+        for ident, name, b, i, first in groups:
+            day_index = np.repeat(np.arange(first, n_days, dtype=np.int64), held_per_day)
+            k = np.tile(np.arange(held_per_day, dtype=np.int64), n_days - first)
+            coin = (13 * i + 7 * day_index + 3 * b + k) % n_coins
+            rows = int(day_index.shape[0])
+            columns: dict[str, Any] = {
+                "book": pa.repeat(pa.scalar(name, type=pa.string()), rows),
+                "cell": pa.repeat(pa.scalar(ident, type=pa.string()), rows),
+                "day": pa.array(grid[day_index], pa.int64()),
+                "symbol": pa.array(names[coin], pa.string()),
+                "weight": pa.array(np.where(k % 2 == 0, 0.05, -0.05), pa.float64()),
+                "traded": pa.array(np.zeros(rows), pa.float64()),
+                "cost": pa.array(np.zeros(rows), pa.float64()),
+            }
+            table = pa.table(columns, schema=weights_schema)
+            writer.write_table(table, row_group_size=max(table.num_rows, 1))
+            rows_total += rows
+    return TimingWorld(
+        family=family,
+        entry=entry,
+        grid=grid,
+        symbols=symbols,
+        folder=folder,
+        files=(daily_path, weights_path),
+        rows=rows_total,
+        books=len(groups),
+        file_bytes=daily_path.stat().st_size + weights_path.stat().st_size,
+        seconds=time.perf_counter() - started,
+    )
+
+
+def timing_family(
+    world: TimingWorld, store: ComponentStore, signs: np.ndarray, blocks: np.ndarray, draws: int
+) -> tuple[tuple[ScoredLine, ScoredLine], dict[str, float]]:
+    """The steps of `score_family` on the timing world, with the wall seconds of each phase. It draws on
+    `k1_seeds.STUDY_TIMING_SEED`, read here, and never on a declared seed (XS2 ruling A120). It opens nothing and
+    writes nothing.
+
+    CHOICE (K1 ruling 274, choice 1): this repeats the steps of `score_family` and does not call it, because
+    `score_family` reads the module seed. A test ties the two on equal seeds.
+    """
+    components = _components()
+    family, entry, grid, symbols = world.family, world.entry, world.grid, world.symbols
+    line_id, arm_id = family.line_id(0), family.line_id(1)
+    _check_entry(family, entry)
+    t_len = int(len(grid))
+    phases: dict[str, float] = {}
+    try:
+        started = time.perf_counter()
+        d0 = components.family_dailies(store, family, grid, delay=0)
+        line = k1_rules.family_line(components_of(d0), t_len=t_len)
+        phases["dailies0"] = time.perf_counter() - started
+        if line is None or line.with_figure != entry["withFigure"]:
+            raise StudyError(f"family with-figure count differs from the declaration: {line_id}")
+        started = time.perf_counter()
+        d1 = components.family_dailies(store, family, grid, delay=1)
+        arm = k1_rules.arm_line(arm_components_of(d1), t_len=t_len, line=line)
+        phases["dailies1"] = time.perf_counter() - started
+        if arm is None:
+            raise StudyError(f"arm has no figure: {arm_id}")
+        if not k1_rules.figure_rule(line.tested_net):
+            raise StudyError(f"line has no figure: {line_id}")
+        if not k1_rules.figure_rule(arm.tested_net):
+            raise StudyError(f"line has no figure: {arm_id}")
+        if arm.n != line.n:
+            raise StudyError(f"arm divisor differs from its line: {line_id}")
+        started = time.perf_counter()
+        weights0 = components.family_weights(store, family, d0, grid, symbols, delay=0, line_start=line.start)
+        phases["weights0"] = time.perf_counter() - started
+        started = time.perf_counter()
+        weights1 = components.family_weights(store, family, d1, grid, symbols, delay=1, line_start=arm.start)
+        phases["weights1"] = time.perf_counter() - started
+        if not (weights1.line_start == arm.start == line.start):
+            raise StudyError(f"arm start differs from its line start: {line_id}")
+        held0, held1 = weights0.held, weights1.held
+        del weights0, weights1
+    except (components.ComponentError, k1_rules.RuleError) as exc:
+        raise _refused(family.module, exc) from None
+    started = time.perf_counter()
+    seed = k1_seeds.STUDY_TIMING_SEED
+    figures = []
+    for one, one_id in ((line, line_id), (arm, arm_id)):
+        stream = book.cell_rng(seed, one_id)
+        indices = book.bootstrap_indices(len(one.tested_net), draws, stream, mean_block=x1_declaration.NULL_MEAN_BLOCK)
+        figures.append(line_figures(one, indices=indices, signs=signs, blocks=blocks))
+    phases["draws"] = time.perf_counter() - started
+    scored0 = ScoredLine(line_id, family.module, family.signal, family.direction, 0, line, held0, figures[0])
+    scored1 = ScoredLine(arm_id, family.module, family.signal, family.direction, 1, arm, held1, figures[1])
+    return (scored0, scored1), phases
+
+
+def project_run(
+    *,
+    world: TimingWorld,
+    scale: RunScale,
+    phases: Mapping[str, float],
+    store_open: float,
+    sign_matrix: float,
+    artifacts: float,
+    artifact_bytes: int,
+    hash_rate: float,
+) -> Projection:
+    """The hours and the artifact bytes of the whole run, scaled from the timing sample. Pure: no clock, no file.
+
+    A smaller sample than the real panel never lowers a figure (`max(1.0, ...)` on days and coins), the fixed costs of
+    the sample are charged to every cell or book, and the draws are charged once per line. It is an ESTIMATE and never
+    a bound: the binding term rests on the assumed `COMPONENT_BYTES`, and `NOT_TIMED` lists what is not covered.
+    """
+    n_days = len(world.grid)
+    n_cells = world.family.n
+    n_coins = len(world.symbols)
+    days_scale = max(1.0, REAL_DAYS / n_days)
+    coin_scale = max(1.0, TIMING_COINS / n_coins)
+    cell_scale = scale.cells / n_cells
+    book_scale = scale.books / world.books
+    seconds = {
+        "binding": BINDS_PER_RUN * COMPONENT_BYTES / hash_rate,
+        "store_open": store_open * cell_scale,
+        "dailies": (phases["dailies0"] + phases["dailies1"]) * cell_scale * days_scale,
+        "weights": (phases["weights0"] + phases["weights1"]) * book_scale * days_scale * coin_scale,
+        "draws": phases["draws"] / 2 * scale.lines * days_scale,
+        "sign_matrix": sign_matrix * days_scale,
+        "artifacts": artifacts * (scale.charged / 3) * days_scale,
+    }
+    total_bytes = math.ceil(artifact_bytes * days_scale * scale.charged / 3)
+    return Projection(
+        seconds=seconds,
+        hours=sum(seconds.values()) / 3600,
+        artifact_bytes=total_bytes,
+        over=total_bytes > SIZE_LIMIT_BYTES,
+    )
+
+
+def run_timing(out: Path, n_cells: int, n_days: int, n_coins: int, write: Callable[[str], None]) -> int:
+    """Build the timing world in `out`, score it with the real loader and the real draw code on the timing seed, write
+    and check the artifacts of the two lines and the baseline, print the projection through `write`, and delete what it
+    wrote. It reads no component run and no market. Returns 1 when the projected artifacts pass the size limit, else 0.
+    A refusal of an argument is a `ValueError` (exit 2 of `main`)."""
+    draws = x1_declaration.NULL_RESAMPLES
+    sign_draws = x1_declaration.SIGN_DRAWS
+    scale = largest_case()
+    out = Path(out)
+    out.mkdir(parents=True, exist_ok=True)
+    if any(out.iterdir()):
+        raise ValueError("the folder is not empty")
+    spec = _components().x1
+    try:
+        world = timing_world(out / "world", n_cells, n_days, n_coins)
+        hashed_bytes, hashed_seconds = 0, 0.0
+        for path in world.files:
+            started = time.perf_counter()
+            r4_data.sha256_file(path)
+            hashed_seconds += time.perf_counter() - started
+            hashed_bytes += path.stat().st_size
+        hash_rate = hashed_bytes / max(hashed_seconds, 1e-9)
+        started = time.perf_counter()
+        store = _components().ComponentStore("x1", world.folder)
+        store_open = time.perf_counter() - started
+        started = time.perf_counter()
+        signs, blocks = x1_cells.sign_matrix(world.grid, k1_seeds.STUDY_TIMING_SEED, sign_draws)
+        sign_seconds = time.perf_counter() - started
+        (scored0, scored1), phases = timing_family(world, store, signs, blocks, draws)
+        del store
+        scored = ScoredRun(
+            lines=(scored0, scored1),
+            baseline=ScoredBaseline(line_id=k1_seeds.BASELINE_ID, days=world.grid.copy()),
+            grid=world.grid,
+        )
+        started = time.perf_counter()
+        report = write_artifacts(scored, out / "artifacts", keep=False)
+        artifact_seconds = time.perf_counter() - started
+        artifact_bytes = report.file_bytes[DAILY_FILE]
+        artifact_rows = report.rows[DAILY_FILE]
+        peak = _peak_memory_mb()
+        projection = project_run(
+            world=world,
+            scale=scale,
+            phases=phases,
+            store_open=store_open,
+            sign_matrix=sign_seconds,
+            artifacts=artifact_seconds,
+            artifact_bytes=artifact_bytes,
+            hash_rate=hash_rate,
+        )
+        terms = projection.seconds
+        write(
+            f"timing world: {world.family.n} cells and their arms of one family of the X1 shape, "
+            f"{len(world.grid)} days, {len(world.symbols)} coins, {world.rows} weight rows in {world.books} books, "
+            f"1 worker, seed {k1_seeds.STUDY_TIMING_SEED}, none of the declared seeds"
+        )
+        write(f"world build: {world.seconds:.2f} s, {_mb(world.file_bytes)} MB written (not part of the projection)")
+        write(
+            f"binding: {_mb(hashed_bytes)} MB hashed in {hashed_seconds:.2f} s, {_mb(hash_rate)} MB/s (the files were "
+            "just written, the cache is warm, so the real rate on a cold disk is lower)"
+        )
+        write(f"store open: {store_open:.2f} s for {2 * world.family.n + world.books} row groups")
+        write(f"sign matrix: {sign_seconds:.2f} s for {sign_draws} draws on {len(world.grid)} days")
+        write(
+            f"family dailies: {phases['dailies0']:.2f} s at delay 0, {phases['dailies1']:.2f} s at delay 1 "
+            f"for {world.family.n} cells"
+        )
+        write(
+            f"family weights: {phases['weights0']:.2f} s at delay 0, {phases['weights1']:.2f} s at delay 1 "
+            f"for {world.books} books"
+        )
+        write(f"draws: {phases['draws']:.2f} s for 2 lines, {phases['draws'] / 2:.2f} s a line, {draws} resamples")
+        write(
+            f"artifacts: {artifact_seconds:.2f} s to write and check {artifact_rows} rows for 2 lines and the "
+            f"baseline, {artifact_bytes / 10**6:.2f} MB"
+        )
+        write(f"peak memory: {peak:.0f} MB")
+        write(
+            f"largest case: {scale.families} families, {scale.cells} cells, {scale.books} books, {scale.lines} lines "
+            f"and arms, charged {scale.charged}"
+        )
+        write(
+            f"whole run terms: binding {terms['binding']:.0f} s, store open {terms['store_open']:.0f} s, "
+            f"dailies {terms['dailies']:.0f} s, weights {terms['weights']:.0f} s, draws {terms['draws']:.0f} s, "
+            f"sign matrix {terms['sign_matrix']:.0f} s, artifacts {terms['artifacts']:.0f} s"
+        )
+        write(
+            f"whole run at this rate: {projection.hours:.2f} hours (binding of {COMPONENT_BYTES / 10**9:.0f} GB "
+            f"assumed, {BINDS_PER_RUN} times, at the measured rate. Not timed: {NOT_TIMED}). "
+            "This is an estimate and not a bound."
+        )
+        write(
+            f"artifacts of the whole run at this rate: {projection.artifact_bytes / 10**6:.2f} MB on {REAL_DAYS} days"
+        )
+        verdict = "OVER" if projection.over else "UNDER"
+        write(f"{verdict} the limit of {SIZE_LIMIT_BYTES // 10**9} GB on {REAL_DAYS} days (an estimate, not a bound)")
+        if projection.over:
+            write("STOP: the projected artifacts pass the limit. Do not start the registered run.")
+        write(f"PROJECTED_TOTAL_BYTES {projection.artifact_bytes}")
+        return 1 if projection.over else 0
+    finally:
+        for name in (spec.DAILY_FILE, spec.WEIGHTS_FILE):
+            (out / "world" / name).unlink(missing_ok=True)
+        for folder in (out / "world", out / "artifacts"):
+            if folder.exists():
+                folder.rmdir()
+
+
+# 8. Command line
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(prog="python -m sandbox.studies.k1_combinations")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--preflight", action="store_true")
+    mode.add_argument("--timing", action="store_true")
+    parser.add_argument("--config")
+    parser.add_argument("--out-root")
+    parser.add_argument("--out")
+    parser.add_argument("--cells", type=int, default=TIMING_CELLS)
+    parser.add_argument("--days", type=int, default=REAL_DAYS)
+    parser.add_argument("--coins", type=int, default=TIMING_COINS)
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """`--preflight --config FILE --out-root DIR` and `--timing --out DIR`. Neither runs the registered study or writes
+    a log. Exit 2 for a bad argument or input, 1 for a refusal of the preflight or a projection over the size limit."""
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        if args.preflight:
+            if not args.config:
+                parser.error("--preflight needs --config")
+            if not args.out_root:
+                parser.error("--preflight needs --out-root")
+            return run_preflight(args.config, args.out_root, print)
+        if not args.out:
+            parser.error("--timing needs --out")
+        return run_timing(Path(args.out), args.cells, args.days, args.coins, print)
+    except (OSError, ValueError, runner.RunnerError) as exc:
+        print(f"bad input: {exc}", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    # `-m` runs this file as `__main__`: call the imported module so that one set of classes is in use.
+    from sandbox.studies import k1_combinations
+
+    raise SystemExit(k1_combinations.main())

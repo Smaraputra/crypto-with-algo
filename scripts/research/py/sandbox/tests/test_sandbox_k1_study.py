@@ -172,6 +172,8 @@ EXPECTED_ALL = [
     "ARTIFACTS_BUILT",
     "ARTIFACT_FILES",
     "BASELINE_INPUT",
+    "BINDS_PER_RUN",
+    "COMPONENT_BYTES",
     "CONFIG_KEYS",
     "DAILY_FILE",
     "DAILY_SCHEMA",
@@ -180,38 +182,57 @@ EXPECTED_ALL = [
     "LINE_INPUT",
     "LOGGED_NAME",
     "MODULE_DECLARATION_IDS",
+    "NOT_TIMED",
     "NULL_NAME",
     "PARQUET_COMPRESSION",
     "PARTIAL_SUFFIX",
+    "REAL_DAYS",
     "SEGMENT_LABEL",
+    "SIZE_LIMIT_BYTES",
     "STUDY_ID",
     "TERMINATE_CODE",
+    "TIMING_CELLS",
+    "TIMING_COINS",
+    "TIMING_MIN_CELLS",
+    "TIMING_MIN_COINS",
+    "TIMING_MIN_DAYS",
     "ArtifactError",
     "ArtifactReport",
     "CheckSummary",
     "ConfigError",
     "LineFigures",
+    "Projection",
     "Rebuilt",
+    "RunScale",
     "ScoredBaseline",
     "ScoredLine",
     "ScoredRun",
     "Settings",
     "StudyError",
     "Terminated",
+    "TimingWorld",
     "arm_components_of",
     "baseline_result",
+    "build_parser",
     "causal_cases",
     "check_artifacts",
     "components_of",
     "cost_text",
+    "largest_case",
     "line_figures",
+    "main",
     "parse_config",
     "plan",
+    "project_run",
     "rebuild_check",
     "results_of",
     "run",
+    "run_preflight",
+    "run_timing",
     "score_family",
     "score_run",
+    "timing_family",
+    "timing_world",
     "to_result",
     "write_artifacts",
 ]
@@ -1184,7 +1205,9 @@ def test_27_a_store_is_made_once_and_only_on_a_bound_run_that_passed_its_hashes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     source = Path(k1.__file__).read_text(encoding="utf-8")
-    assert source.count("ComponentStore(") == 1
+    # run_timing opens a store on its own synthetic files only (part 33f3). Every store on a component run is made in
+    # _open_store (ruling 220).
+    assert source.count("ComponentStore(") == 2
     tree = ast.parse(source)
     owners = {
         function.name
@@ -1193,7 +1216,7 @@ def test_27_a_store_is_made_once_and_only_on_a_bound_run_that_passed_its_hashes(
         for call in ast.walk(function)
         if isinstance(call, ast.Call) and isinstance(call.func, ast.Attribute) and call.func.attr == "ComponentStore"
     }
-    assert owners == {"_open_store"}
+    assert owners == {"_open_store", "run_timing"}
     env = make_env(tmp_path, monkeypatch)
     entry = copy.deepcopy(env.document["modules"][0])
     bound, store = k1._open_store(env.out, entry)
