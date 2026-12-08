@@ -98,6 +98,11 @@ PLANNED_BRIEFS: dict[str, int] = {
     # `T1-time-series-exits-draft4.md`, "The count") moved to `STUDIES` on registering, 675 cells. When a brief's study
     # registers, its entry moves to `STUDIES`.
     "c1m_carry_positioning": 1272,
+    # K1 (brief `K1-combinations-draft6.md`, "The count"): the largest charged count still possible on the day the
+    # brief was final for its count, held and never lowered (K1 rulings 84 and 127).
+    "k1_combinations": 61,
+    # XS2 (brief `XS2-flow-activity-draft4.md`): 160 cells x 2 + 9 controls.
+    "xs2_flow_activity": 329,
 }
 
 
