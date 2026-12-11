@@ -1,7 +1,8 @@
 // @vitest-environment node
-import { afterAll, afterEach, beforeAll, describe, expect, it } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import mongoose from 'mongoose';
 import { MongoMemoryServer } from 'mongodb-memory-server';
+import { HistoricalSnapshot } from '@/lib/models/historical-snapshot';
 
 let mongoServer: MongoMemoryServer;
 
@@ -416,5 +417,187 @@ describe('computeCadenceSeconds', () => {
     expect(computeCadenceSeconds('day_trading')).toBe(300);
     expect(computeCadenceSeconds('swing_trading')).toBe(900);
     expect(computeCadenceSeconds('position_trading')).toBe(3600);
+  });
+});
+
+describe('runPaperDesk: an idle run', () => {
+  it('returns the same report as the full path and reads no signals or snapshots', async () => {
+    const { runPaperDesk, PaperBook, Candle, GlobalSignal } = await modules();
+    await seedCandles(Candle, 30);
+    await seedSignals(GlobalSignal, 30, () => 5);
+
+    const first = await runPaperDesk(NOW, 'run-1');
+    const firstBook = first.books.find((b) => b.book === 'day_trading:1h')!;
+    expect(firstBook.cursor).toBe(T0 + 29 * HOUR);
+
+    const signalSpy = vi.spyOn(GlobalSignal, 'find');
+    const snapshotSpy = vi.spyOn(HistoricalSnapshot, 'find');
+    try {
+      const second = await runPaperDesk(NOW + 60_000, 'run-2');
+      const book = second.books.find((b) => b.book === 'day_trading:1h')!;
+
+      expect(book.bars).toBe(0);
+      expect(book.symbols).toBe(1);
+      expect(book.pendingBars).toBe(0);
+      expect(book.capped).toBe(false);
+      expect(book.opened).toBe(0);
+      expect(book.closed).toBe(0);
+      expect(book.cursor).toBe(firstBook.cursor);
+      expect(book.error).toBeUndefined();
+
+      expect(
+        signalSpy.mock.calls.some(([filter]) => (filter as { interval?: string })?.interval === '1h')
+      ).toBe(false);
+      expect(
+        snapshotSpy.mock.calls.some(([filter]) => (filter as { interval?: string })?.interval === '1h')
+      ).toBe(false);
+
+      const stored = await PaperBook.findOne({ tradingStyle: 'day_trading', interval: '1h' }).lean();
+      expect(stored?.leaseUntil).toBeNull();
+      expect(stored?.lastProcessedBarTime).toBe(firstBook.cursor);
+    } finally {
+      signalSpy.mockRestore();
+      snapshotSpy.mockRestore();
+    }
+  });
+
+  it('a candle after the cursor takes the full path', async () => {
+    const { runPaperDesk, Candle, GlobalSignal } = await modules();
+    await seedCandles(Candle, 30);
+    await seedSignals(GlobalSignal, 30, () => 5);
+    await runPaperDesk(NOW, 'run-1');
+
+    await Candle.create({
+      symbol: 'BTCUSDT',
+      interval: '1h',
+      timestamp: T0 + 30 * HOUR,
+      open: 100,
+      high: 100,
+      low: 100,
+      close: 100,
+      volume: 10,
+    });
+    await seedSignals(GlobalSignal, 31, () => 5, { from: 30 });
+
+    const signalSpy = vi.spyOn(GlobalSignal, 'find');
+    try {
+      const report = await runPaperDesk(NOW + 60_000, 'run-2');
+      const book = report.books.find((b) => b.book === 'day_trading:1h')!;
+      expect(book.bars).toBe(1);
+      expect(
+        signalSpy.mock.calls.some(([filter]) => (filter as { interval?: string })?.interval === '1h')
+      ).toBe(true);
+    } finally {
+      signalSpy.mockRestore();
+    }
+  });
+
+  it('idleSymbols', async () => {
+    const { idleSymbols, Candle } = await modules();
+    await seedCandles(Candle, 5);
+
+    expect(await idleSymbols({ tradingStyle: 'day_trading', interval: '1h' }, T0 + 3 * HOUR)).toBeNull();
+    expect(await idleSymbols({ tradingStyle: 'day_trading', interval: '1h' }, T0 + 4 * HOUR)).toBe(1);
+    expect(await idleSymbols({ tradingStyle: 'swing_trading', interval: '4h' }, T0)).toBe(0);
+  });
+
+  it('a book whose symbols have no candles reports symbols 0 on an idle run, as the full path does', async () => {
+    const { runPaperDesk, Candle, GlobalSignal } = await modules();
+    await seedCandles(Candle, 10);
+    await seedSignals(GlobalSignal, 10, () => 5);
+    await runPaperDesk(NOW, 'run-1');
+
+    await Candle.deleteMany({ interval: '1h' });
+
+    const report = await runPaperDesk(NOW + 60_000, 'run-2');
+    const book = report.books.find((b) => b.book === 'day_trading:1h')!;
+    expect(book.symbols).toBe(0);
+    expect(book.bars).toBe(0);
+    expect(book.error).toBeUndefined();
+  });
+
+  it('a newer candle of any signal symbol, not only the first, takes the full path', async () => {
+    const { idleSymbols, Candle } = await modules();
+    await seedCandles(Candle, 5);
+    const cursor = T0 + 4 * HOUR;
+
+    await Candle.create({
+      symbol: 'LINKUSDT',
+      interval: '1h',
+      timestamp: T0 + 5 * HOUR,
+      open: 100,
+      high: 100,
+      low: 100,
+      close: 100,
+      volume: 10,
+    });
+    expect(await idleSymbols({ tradingStyle: 'day_trading', interval: '1h' }, cursor)).toBeNull();
+
+    await Candle.deleteMany({ symbol: 'LINKUSDT', interval: '1h' });
+    await Candle.create({
+      symbol: 'LINKUSDT',
+      interval: '1h',
+      timestamp: cursor,
+      open: 100,
+      high: 100,
+      low: 100,
+      close: 100,
+      volume: 10,
+    });
+    expect(await idleSymbols({ tradingStyle: 'day_trading', interval: '1h' }, cursor)).toBe(2);
+  });
+
+  it("an idle run leaves the book's counters, the ledgers and the trades untouched", async () => {
+    const { Candle, GlobalSignal } = await modules();
+    await seedCandles(Candle, 30, signalExitShape);
+    await seedSignals(GlobalSignal, 30, signalExitScore);
+    const { runPaperDesk, PaperBook, PaperLedger, PaperTrade } = await rewindTo(20);
+    await runPaperDesk(NOW, 'run-1');
+
+    await PaperBook.updateOne(
+      { tradingStyle: 'day_trading', interval: '1h' },
+      { $set: { missingScoreBars: 7 } }
+    );
+
+    const strip = (doc: Record<string, unknown>) => {
+      const copy = { ...doc };
+      delete copy.updatedAt;
+      delete copy.leaseUntil;
+      delete copy.leaseOwner;
+      return copy;
+    };
+    const readSnapshot = async () => {
+      const bookDoc = await PaperBook.findOne({ tradingStyle: 'day_trading', interval: '1h' }).lean();
+      const ledgerDocs = await PaperLedger.find({ tradingStyle: 'day_trading', interval: '1h' })
+        .sort({ symbol: 1 })
+        .lean();
+      const tradeDocs = await PaperTrade.find({ tradingStyle: 'day_trading', interval: '1h' })
+        .sort({ _id: 1 })
+        .lean();
+      return {
+        book: bookDoc ? strip(bookDoc as unknown as Record<string, unknown>) : null,
+        ledgers: ledgerDocs.map((d) => strip(d as unknown as Record<string, unknown>)),
+        trades: tradeDocs.map((d) => strip(d as unknown as Record<string, unknown>)),
+      };
+    };
+
+    const before = await readSnapshot();
+    expect(before.book).not.toBeNull();
+    expect(before.book?.missingScoreBars).toBe(7);
+    expect(before.ledgers.length).toBeGreaterThanOrEqual(1);
+    expect(before.trades.length).toBeGreaterThanOrEqual(1);
+
+    const report = await runPaperDesk(NOW + 60_000, 'run-2');
+    const bookReport = report.books.find((b) => b.book === 'day_trading:1h')!;
+    expect(bookReport.bars).toBe(0);
+    expect(bookReport.error).toBeUndefined();
+
+    const after = await readSnapshot();
+    expect(after.book).toEqual(before.book);
+    expect(after.ledgers).toEqual(before.ledgers);
+    expect(after.trades).toEqual(before.trades);
+
+    const stored = await PaperBook.findOne({ tradingStyle: 'day_trading', interval: '1h' }).lean();
+    expect(stored?.leaseUntil).toBeNull();
   });
 });

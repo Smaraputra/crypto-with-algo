@@ -134,4 +134,144 @@ describe('btcAdjusted', () => {
     const out = await btcAdjusted([pos(0, { exitPrice: null, exitT: null, status: 'open' }), pos(1, { entryPrice: 0 })], { cache, fetchOpen, sleep: noSleep });
     expect(out.books[0]?.counted ?? 0).toBe(0);
   });
+
+  it('10. the cache is read for all minutes at once', async () => {
+    const trades = Array.from({ length: 20 }, (_, i) => pos(i));
+    for (let i = 0; i < 20; i++) {
+      cache.opens.set((1000 + i * 10) * M, 200);
+      cache.opens.set((1000 + i * 10 + 5) * M, 190);
+    }
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const baseGetOpen = cache.getOpen.bind(cache);
+    const slowCache: BtcMinuteCache = {
+      ...cache,
+      async getOpen(minute) {
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        try {
+          await new Promise<void>((r) => setTimeout(r, 1));
+          return await baseGetOpen(minute);
+        } finally {
+          inFlight -= 1;
+        }
+      },
+    };
+    const out = await btcAdjusted(trades, { cache: slowCache, fetchOpen, sleep: noSleep });
+    expect(maxInFlight).toBeGreaterThan(1);
+    expect(fetchOpen).not.toHaveBeenCalled();
+    expect(out.minutesFound).toBe(out.minutesAsked);
+  });
+
+  it('11. misses are still fetched in ascending minute order, 40 at most per read', async () => {
+    const trades = Array.from({ length: 30 }, (_, i) => pos(i)); // 60 distinct minutes
+    const recorded: number[] = [];
+    const recordingFetch = vi.fn(async (minute: number) => {
+      recorded.push(minute);
+      return (((minute / M) % 10) === 0 ? 200 : 190);
+    });
+    await btcAdjusted(trades, { cache, fetchOpen: recordingFetch, sleep: noSleep });
+    expect(recordingFetch).toHaveBeenCalledTimes(MAX_BTC_FETCH_PER_READ);
+    const expectedMinutes = Array.from({ length: 30 }, (_, i) => [(1000 + i * 10) * M, (1000 + i * 10 + 5) * M])
+      .flat()
+      .sort((a, b) => a - b)
+      .slice(0, MAX_BTC_FETCH_PER_READ);
+    expect(recorded).toEqual(expectedMinutes);
+    for (let i = 1; i < recorded.length; i++) {
+      expect(recorded[i]).toBeGreaterThan(recorded[i - 1]);
+    }
+  });
+
+  it('12. a minute cached by another read during the fetches is found', async () => {
+    const trades = Array.from({ length: 21 }, (_, i) => pos(i)); // 42 distinct minutes
+    const largestEntryMinute = (1000 + 20 * 10) * M;
+    const largestExitMinute = (1000 + 20 * 10 + 5) * M;
+    let calls = 0;
+    const racingFetch = vi.fn(async (minute: number) => {
+      calls += 1;
+      if (calls === 1) {
+        await cache.setOpen(largestEntryMinute, 200);
+        await cache.setOpen(largestExitMinute, 190);
+      }
+      return (((minute / M) % 10) === 0 ? 200 : 190);
+    });
+
+    const out = await btcAdjusted(trades, { cache, fetchOpen: racingFetch, sleep: noSleep });
+    expect(racingFetch).toHaveBeenCalledTimes(MAX_BTC_FETCH_PER_READ);
+    expect(out.minutesFound).toBe(42);
+  });
+
+  it('14. a minute cached by another read is not fetched again', async () => {
+    const trades = Array.from({ length: 21 }, (_, i) => pos(i)); // 42 distinct minutes
+    const allMinutes = trades.flatMap((_, i) => [(1000 + i * 10) * M, (1000 + i * 10 + 5) * M]).sort((a, b) => a - b);
+    const secondMinute = allMinutes[1];
+    let calls = 0;
+    const racingFetch = vi.fn(async (minute: number) => {
+      calls += 1;
+      if (calls === 1) await cache.setOpen(secondMinute, 190);
+      return (((minute / M) % 10) === 0 ? 200 : 190);
+    });
+
+    const out = await btcAdjusted(trades, { cache, fetchOpen: racingFetch, sleep: noSleep });
+    expect(racingFetch).not.toHaveBeenCalledWith(secondMinute);
+    expect(racingFetch).toHaveBeenCalledTimes(MAX_BTC_FETCH_PER_READ);
+    expect(out.minutesFound).toBe(41);
+  });
+
+  it('15. misses are fetched in ascending minute order whatever order the positions come in', async () => {
+    // Reversed input, and position 0 exits after positions 1 to 4 have entered.
+    const trades = Array.from({ length: 30 }, (_, i) => (i === 0 ? pos(i, { exitT: (1000 + 27) * M + 7_000 }) : pos(i))).reverse();
+    const allMinutes = [...new Set(trades.flatMap((t) => [Math.floor(t.entryT / M) * M, Math.floor((t.exitT as number) / M) * M]))].sort((a, b) => a - b);
+    const recorded: number[] = [];
+    const recordingFetch = vi.fn(async (minute: number) => {
+      recorded.push(minute);
+      return 200;
+    });
+    await btcAdjusted(trades, { cache, fetchOpen: recordingFetch, sleep: noSleep });
+    expect(recorded).toHaveLength(MAX_BTC_FETCH_PER_READ);
+    for (let i = 1; i < recorded.length; i++) {
+      expect(recorded[i]).toBeGreaterThan(recorded[i - 1]);
+    }
+    expect(recorded).toEqual(allMinutes.slice(0, MAX_BTC_FETCH_PER_READ));
+  });
+
+  it('16. the gap between fetches is kept', async () => {
+    const sleeps: number[] = [];
+    const recordingSleep = vi.fn(async (ms: number) => {
+      sleeps.push(ms);
+    });
+    await btcAdjusted(Array.from({ length: 5 }, (_, i) => pos(i)), { cache, fetchOpen, sleep: recordingSleep }); // 10 distinct minutes
+    expect(fetchOpen).toHaveBeenCalledTimes(10);
+    expect(recordingSleep).toHaveBeenCalledTimes(9);
+    expect(sleeps).toEqual(Array.from({ length: 9 }, () => 120));
+  });
+
+  it('13. cache reads are issued in chunks', async () => {
+    const trades = Array.from({ length: 150 }, (_, i) => pos(i)); // 300 distinct minutes
+    for (let i = 0; i < 150; i++) {
+      cache.opens.set((1000 + i * 10) * M, 200);
+      cache.opens.set((1000 + i * 10 + 5) * M, 190);
+    }
+    let inFlight = 0;
+    let maxInFlight = 0;
+    const baseGetOpen = cache.getOpen.bind(cache);
+    const slowCache: BtcMinuteCache = {
+      ...cache,
+      async getOpen(minute) {
+        inFlight += 1;
+        maxInFlight = Math.max(maxInFlight, inFlight);
+        try {
+          await new Promise<void>((r) => setTimeout(r, 1));
+          return await baseGetOpen(minute);
+        } finally {
+          inFlight -= 1;
+        }
+      },
+    };
+    const out = await btcAdjusted(trades, { cache: slowCache, fetchOpen, sleep: noSleep });
+    expect(maxInFlight).toBeGreaterThan(1);
+    expect(maxInFlight).toBeLessThanOrEqual(100);
+    expect(fetchOpen).not.toHaveBeenCalled();
+    expect(out.minutesFound).toBe(out.minutesAsked);
+  });
 });
