@@ -16,3 +16,6 @@ export type { VerifyEmailProps } from './VerifyEmail';
 
 export { ConsentForm } from './ConsentForm';
 export type { ConsentFormProps } from './ConsentForm';
+
+export { SessionScope } from './SessionScope';
+export type { SessionScopeProps } from './SessionScope';

@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed: signed-in pages get their session from the server render
+- **Why:** every signed-in page asked `/api/auth/session` from the browser before anything that depends on the session could start (the admin panels and the admin links of the shell). From the owner's connection that is one extra round trip of 0.56 to 1.1 s on every full page load (measured 2026-12-11), and until it answered an admin saw the non-admin shell.
+- **Change:** the dashboard layout already reads the session on the server for the consent gate. It now hands it to the session provider (`SessionScope`), which then starts as loaded, so nothing waits for a session request.
+- **Cookie lifetime kept:** the session cookie's expiry moves forward only when the browser asks the session endpoint, so `SessionScope` still sends one request after mount, in the background. Nothing waits for it and it changes no state. When the server finds no session behind an existing cookie, the provider asks the endpoint as before, which is the one place that clears a broken cookie.
+- **Structure:** the session provider moved out of the root `Providers` into the three route group layouts (`(dashboard)` with the server session, `(marketing)` and `(auth)` without one, so those stay static and fetch in the browser as before). next-auth keeps the client session in one module-level object, so two providers must never be mounted at once, which rules out a second provider inside the root one.
+- **Not changed:** `auth()`, the middleware, every server-side guard and every API route. `session.user.isAdmin` on the client stays a display hint, the server checks are the enforcement.
+- **Known and accepted:** the signed-in user's name and email are now part of the dashboard page's HTML (the same fields the session endpoint returns to that user). Moving between the public pages and the signed-in pages mounts a new provider, so the public navigation asks for the session once more.
+- **Tests:** `SessionScope.real.test.tsx` runs the real next-auth provider (first render signed in, one background request), and `session-scope-placement.test.ts` fails when a provider appears anywhere but the three group layouts.
+
 ### Changed: the trader pages read their data side by side
 - **Why:** `/trader` took 3.6 s to its first byte (measured on production 2026-12-11). The overview made about 45 database reads and 422 cache reads one after another, and none depends on another's result.
 - **Change (`src/lib/trader/web/views.ts`):** the independent reads of the overview, positions, book, signals and engine views run concurrently, at most 8 at once over all requests (`WEB_READ_LANES`), because they read the database the trader ticks on. The event list reads the newest 200 audit rows first and the full 1,000 only when those hold fewer than 20 events. Open positions are still read before closed ones, so a position that closes in between is never missing from both lists.
