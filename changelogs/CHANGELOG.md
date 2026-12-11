@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed: an idle paper desk run returns before it loads anything
+- **Why:** the `paper-desk` job runs every minute for six books and took 11 to 24 s each time in the web process (measured on production 2026-12-11). For every book it loaded the windows of ten coins (1,242 candles each, plus snapshots and signal rows) and only then found that there was no bar to step, which is the case on almost every run.
+- **Change:** `runBook` first asks whether any signal coin has a candle after the book's cursor (`idleSymbols`, index-only lookups). If none has, it returns the same report the full path gives (`bars 0`, the same `symbols` count) and writes nothing but the lease release. A book without a cursor, and any book with a newer candle, takes the full path as before.
+- **Not changed:** stepping, sizing, the lease, the epoch handling and every stored document. A test compares the book, its ledgers and its trades before and after an idle run.
+- **Measured:** on production the lookups for one book take tens of milliseconds and read no document, against 0.5 to 0.9 s for the candle load alone that they replace.
+- **Known limits:** a candle that arrives between the two lookups is stepped on the next run, one minute later. An idle run no longer reports a failure of a read it does not make.
+
 ### Fixed: local E2E runs without an admin address, and the Journal redirect test for an admin
 - **No `ADMIN_EMAIL`:** `playwright.config.ts` now sets an address no test user has, so a local run behaves like CI. `e2e/helpers/admin.ts` no longer reads a 5xx from the admin probe as "the test user is the admin": it fails the test and says why.
 - **Journal, as admin:** until the session has loaded, the top bar shows an admin the non-admin "Notes" link, so the test sometimes found two. It now looks for the link in the page itself.
