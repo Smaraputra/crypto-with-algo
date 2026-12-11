@@ -251,9 +251,10 @@ describe('trader web views parallel reads', () => {
     });
 
     await expect(buildView('overview', new URLSearchParams(), deps)).rejects.toThrow('positions read failed');
-    while (inFlight > 0) await delay(2);
+    // The reads that were queued behind the failed one still run: wait until none is in flight, twice.
+    await vi.waitFor(() => expect(inFlight).toBe(0));
     await delay(10);
-    while (inFlight > 0) await delay(2);
+    await vi.waitFor(() => expect(inFlight).toBe(0));
 
     maxInFlight = 0;
     setupMock(async (command) => {
