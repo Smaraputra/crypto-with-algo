@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed: the trader pages read their data side by side
+- **Why:** `/trader` took 3.6 s to its first byte (measured on production 2026-12-11). The overview made about 45 database reads and 422 cache reads one after another, and none depends on another's result.
+- **Change (`src/lib/trader/web/views.ts`):** the independent reads of the overview, positions, book, signals and engine views run concurrently, at most 8 at once over all requests (`WEB_READ_LANES`), because they read the database the trader ticks on. The event list reads the newest 200 audit rows first and the full 1,000 only when those hold fewer than 20 events. Open positions are still read before closed ones, so a position that closes in between is never missing from both lists.
+- **Change (`src/lib/trader/web/btc-adjusted.ts`):** the cached BTC minutes are read in chunks of 100 instead of one by one, and looked up once more after the fetches.
+- **Not changed:** every value, the order of rows and books, the withholding of entry-only books, the parameter errors, and the read-only rule (a web read writes nothing).
+- **Review:** a read-only Codex review found the open-before-closed order, the missing cap and the late cache lookup in the first version. All three are fixed and tested.
+- **Known limits:** the engine health and the event list are sampled about as early as the request starts, no longer a few seconds into it. Audit rows with the same timestamp have no fixed order at the edge of the event list, as before.
+
 ### Fixed: local E2E runs without an admin address, and the Journal redirect test for an admin
 - **No `ADMIN_EMAIL`:** `playwright.config.ts` now sets an address no test user has, so a local run behaves like CI. `e2e/helpers/admin.ts` no longer reads a 5xx from the admin probe as "the test user is the admin": it fails the test and says why.
 - **Journal, as admin:** until the session has loaded, the top bar shows an admin the non-admin "Notes" link, so the test sometimes found two. It now looks for the link in the page itself.
