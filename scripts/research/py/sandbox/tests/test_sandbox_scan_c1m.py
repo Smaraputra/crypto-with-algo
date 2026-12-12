@@ -270,8 +270,9 @@ def test_the_planned_count_is_5759_and_c1m_is_counted_once(tmp_path: Path) -> No
         "t1_time_series": 675,
         STUDY: 1_272,
         "xs2_flow_activity": 329,
+        "k1_combinations": 53,
     }
-    assert briefs == {"k1_combinations": 61} and scan.PLANNED_BRIEFS == briefs
+    assert briefs == {"k1_combinations_unrun": 8} and scan.PLANNED_BRIEFS == briefs
     assert sum(registry.values()) + sum(briefs.values()) == 5_759
     assert scan.trials_of(tmp_path) == (5_759, 5_759, 0)
     with pytest.raises(scan.ScanError, match="both PLANNED_BRIEFS and STUDIES"):
@@ -290,7 +291,14 @@ def test_the_other_entries_are_what_they_were() -> None:
     assert (x1.planned_cells, x1.book, x1.reader, len(x1.cells)) == (3_370, True, "sandbox.scan_x1", 1_680)
     t1 = scan.STUDIES["t1_time_series"]
     assert (t1.planned_cells, t1.book, t1.reader, len(t1.cells)) == (675, False, "sandbox.scan_t1", 336)
-    assert list(scan.STUDIES) == ["m1_atlas", "x1_cross_section", "t1_time_series", STUDY, "xs2_flow_activity"]
+    assert list(scan.STUDIES) == [
+        "m1_atlas",
+        "x1_cross_section",
+        "t1_time_series",
+        STUDY,
+        "xs2_flow_activity",
+        "k1_combinations",
+    ]
 
 
 def test_item_5_with_the_book_flag_fails_a_missing_p_sign_for_every_cell_of_the_entry() -> None:
