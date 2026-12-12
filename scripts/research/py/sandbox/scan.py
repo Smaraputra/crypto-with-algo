@@ -46,6 +46,7 @@ from sandbox import (
     EXPLORE_END_MS,
     HISTORY_END_MS,
     c1m_declaration,
+    k1_declaration,
     runlog,
     runner,
     t1_declaration,
@@ -107,11 +108,14 @@ PLANNED_BRIEFS: dict[str, int] = {
     # T1's 336 cells x 2 + 3 controls (brief `T1-time-series-exits-draft4.md`, "The count") moved to `STUDIES` on
     # registering, 675 cells, and C1m's 632 cells x 2 + 8 controls (brief `C1m-carry-positioning-draft5.md`) moved to
     # `STUDIES` on registering, 1,272 charged records. When a brief's study registers, its entry moves to `STUDIES`.
-    # K1 (brief `K1-combinations-draft6.md`, "The count"): the largest charged count still possible on the day the
-    # brief was final for its count, held and never lowered (K1 rulings 84 and 127).
-    "k1_combinations": 61,
     # XS2's 329 (brief `XS2-flow-activity-draft4.md`: 160 cells x 2 + 9 controls, `xs2_declaration.PLANNED_CHARGED`)
     # moved to `STUDIES` on registering, 329 charged records.
+    # K1's 61 (brief `K1-combinations-draft6.md`, "The count": the largest charged count still possible on the day the
+    # brief was final for its count, held and never lowered, K1 rulings 84 and 127) moved to `STUDIES` on registering,
+    # at its real charged count of 53 (`k1_declaration.counts_for`). By the owner's answer of 2026-12-07 (K1 ruling
+    # 319, "Keep N at 5,759") the difference to the held count stays here as `k1_combinations_unrun`: 61 - 53 = 8.
+    # It is not a study, it is counted in N until K1's own scan, and `STUDIES` holds no key of this name.
+    "k1_combinations_unrun": 8,
 }
 
 
@@ -435,6 +439,81 @@ def _xs2_cells() -> tuple[CellSpec, ...]:
     return tuple(cells)
 
 
+K1_READER = "sandbox.scan_k1"
+# Copied from K1's FIRST declaration (brief 33h, section 7 item 2). By ruling 316 the declaration of record is the only
+# source: the lead compares this entry with it before the run, and a difference means this edit is made again.
+K1_XS2_SIGNALS: tuple[str, ...] = ("tbi", "clv")
+K1_EXTRA_PAIRS: tuple[tuple[str, str], ...] = ()
+
+
+def _k1_load(config: dict[str, Any], row: Mapping[str, Any]) -> Market:
+    """The skeleton market of a K1 run, from `sandbox.scan_k1` (imported on use: that module imports this one)."""
+    return importlib.import_module(K1_READER).load(config, row)
+
+
+def _k1_config(run_dir: Path) -> dict[str, Any]:
+    """The config of a K1 run, from `sandbox.scan_k1`: its report prints none, see `scan_k1.config_of`."""
+    return importlib.import_module(K1_READER).config_of(run_dir)
+
+
+def _k1_cells() -> tuple[CellSpec, ...]:
+    """The delay-0 line of every family pair of K1 that is not extra, each with its delay-1 arm and the flat baseline.
+
+    The pairs are the (module, signal) pairs of `k1_declaration.family_keys(K1_XS2_SIGNALS)`, both directions of a pair
+    one after the other. A pair of `K1_EXTRA_PAIRS` has no cell: its line and arm ids are charged and scored but never
+    nominated, so they are in `extra_charged_ids` (see `_k1_extra_ids`).
+
+    # CHOICE: the registry is fixed at import for ONE case of kept XS2 signals and extra pairs (`K1_XS2_SIGNALS` and
+    # `K1_EXTRA_PAIRS`, copied from K1's first declaration). A run whose declaration differs plans other ids, and
+    # `run_scan` refuses it as a whole (it compares the run's planned ids with `charged_ids`). Such a run needs its own
+    # registry edit under the owner's leave. The held count of 61 is never lowered (K1 ruling 127).
+    # CHOICE: the family of a cell is `module-signal-direction` and its parameter is 0 for every K1 cell (K1 ruling
+    # 315): the number of cells of a family, which the declaration holds, is not known at import. Both are labels of
+    # the record only: no item reads them (a test reads the tree of `scan.py` for it).
+    """
+    extra = set(K1_EXTRA_PAIRS)
+    cells = []
+    for (module, signal, direction), line, arm in zip(
+        k1_declaration.family_keys(K1_XS2_SIGNALS), *k1_declaration.line_ids(K1_XS2_SIGNALS), strict=True
+    ):
+        if (module, signal) in extra:
+            continue
+        cells.append(
+            CellSpec(
+                record_id=line,
+                family=f"{module}-{signal}-{direction}",
+                parameter=0,
+                timeframe="1d",
+                arm_id=arm,
+                baseline_id=k1_declaration.BASELINE_ID,
+            )
+        )
+    return tuple(cells)
+
+
+def _k1_extra_ids() -> tuple[str, ...]:
+    """The charged ids of K1 that no cell names: the line id and then the arm id of each key of an extra pair, in the
+    order of `family_keys` (the order of step 7 of `k1_declaration.build_declaration`), and the baseline id last.
+
+    It iterates `family_keys`, not `K1_EXTRA_PAIRS`. It refuses an extra pair that is repeated or is not a
+    (module, signal) pair of `family_keys(K1_XS2_SIGNALS)`. The baseline id is also each cell's `baseline_id`, so it is
+    in `charged_ids` once, and `len(charged_ids)` is `4 * f + 1` in every case.
+    """
+    keys = k1_declaration.family_keys(K1_XS2_SIGNALS)
+    pairs = {(module, signal) for module, signal, _direction in keys}
+    extra = [tuple(pair) for pair in K1_EXTRA_PAIRS]
+    if len(set(extra)) != len(extra):
+        raise ScanError("K1_EXTRA_PAIRS repeats a (module, signal) pair")
+    if any(pair not in pairs for pair in extra):
+        raise ScanError("K1_EXTRA_PAIRS names a (module, signal) pair that K1's families do not hold")
+    ids: list[str] = []
+    for (module, signal, _direction), line, arm in zip(keys, *k1_declaration.line_ids(K1_XS2_SIGNALS), strict=True):
+        if (module, signal) in extra:
+            ids.extend((line, arm))
+    ids.append(k1_declaration.BASELINE_ID)
+    return tuple(ids)
+
+
 def _nominable(timeframes: Sequence[str]) -> tuple[str, ...]:
     return tuple(tf for tf in timeframes if complete_bars_in_sealed_span(tf) >= SEALED_BARS_FLOOR)
 
@@ -520,6 +599,22 @@ STUDIES: Mapping[str, StudySpec] = MappingProxyType(
                 control for control in xs2_declaration.control_ids() if control != xs2_declaration.BASELINE_FLAT_ID
             ),
             reader=XS2_READER,
+        ),
+        "k1_combinations": StudySpec(
+            name="k1_combinations",
+            # The name the runner logs: the importable module of the study (`sandbox.studies.k1_combinations`).
+            logged_name="sandbox.studies.k1_combinations",
+            planned_cells=53,
+            fitted=False,
+            fitted_keys=(),
+            eras=("perp",),
+            timeframes=_nominable(("1d",)),
+            cells=_k1_cells(),
+            config_of=_k1_config,
+            load=_k1_load,
+            book=True,
+            extra_charged_ids=_k1_extra_ids(),
+            reader=K1_READER,
         ),
     }
 )

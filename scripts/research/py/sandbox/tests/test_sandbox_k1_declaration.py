@@ -542,7 +542,11 @@ def test_02_the_constants_have_the_values_of_the_brief() -> None:
 
 def test_03_the_held_count_is_the_one_of_the_scan() -> None:
     assert k1_declaration.PLANNED_HELD == 61
-    assert scan.PLANNED_BRIEFS[k1_declaration.PLANNED_KEY] == k1_declaration.PLANNED_HELD
+    assert k1_declaration.PLANNED_KEY not in scan.PLANNED_BRIEFS
+    assert (
+        scan.STUDIES[k1_declaration.PLANNED_KEY].planned_cells + scan.PLANNED_BRIEFS[k1_declaration.UNRUN_KEY]
+        == k1_declaration.PLANNED_HELD
+    )
 
 
 @pytest.mark.parametrize("module", MODULES)

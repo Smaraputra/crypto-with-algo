@@ -438,7 +438,7 @@ def test_t121_the_surface_is_the_eight_names_and_the_reader_registers_nothing(
     ]
     for function in callables:
         assert not forbidden & set(inspect.signature(function).parameters), function
-    assert "k1_combinations" not in scan.STUDIES
+    assert "k1_combinations" in scan.STUDIES
 
     fx = make_fx(tmp_path, monkeypatch)
     capsys.readouterr()
@@ -488,8 +488,11 @@ def test_t123_no_module_imports_the_reader_and_the_scan_imports_no_k1_module_at_
             assert name.split(".")[-1] != "scan_k1", (path.name, name)
     top = imported_names(ast.parse((base / "scan.py").read_text(encoding="utf-8")), top_level_only=True)
     assert top
+    # `k1_declaration` is the one `k1_*` module that the scan imports at its top (K1 rulings 162, 216 and 328): it
+    # imports no reader, no loader and no study at its own top.
+    assert "k1_declaration" in top
     for name in top:
-        assert not any(piece.startswith("k1_") for piece in name.split(".")), name
+        assert name == "k1_declaration" or not any(piece.startswith("k1_") for piece in name.split(".")), name
 
 
 def test_t124_no_generator_and_no_reserved_seed_in_the_reader_or_this_file() -> None:
@@ -1501,7 +1504,7 @@ def test_t156_evaluate_run_on_the_real_small_k1_run(tmp_path: Path, monkeypatch:
     assert set(evaluation.funding_checks) == set(ks.SYMBOLS)
     for counts in evaluation.funding_checks.values():
         assert counts == {"noInterval": 0, "tooClose": 0}
-    assert "k1_combinations" not in scan.STUDIES
+    assert "k1_combinations" in scan.STUDIES
 
 
 def complete_run_logs(root: Path) -> None:

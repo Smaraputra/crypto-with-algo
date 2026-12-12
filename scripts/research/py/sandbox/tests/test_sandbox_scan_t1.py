@@ -745,8 +745,9 @@ def test_the_planned_count_is_5759_and_t1_is_counted_once(tmp_path: Path) -> Non
         STUDY: 675,
         "c1m_carry_positioning": 1_272,
         "xs2_flow_activity": 329,
+        "k1_combinations": 53,
     }
-    assert briefs == {"k1_combinations": 61}
+    assert briefs == {"k1_combinations_unrun": 8}
     assert sum(registry.values()) + sum(briefs.values()) == 5_759
     assert scan.trials_of(tmp_path) == (5_759, 5_759, 0)
     assert scan.PLANNED_BRIEFS == briefs
