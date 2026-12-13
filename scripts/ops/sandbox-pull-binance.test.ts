@@ -2829,8 +2829,11 @@ describe('14. CM1 datasets', () => {
     const symsFile = join(dir, 'floor-syms.json');
     writeFileSync(symsFile, JSON.stringify(['BTCUSDT']));
 
+    // The plan step downloads its probe file under the default floor of 60 GB, so the three plans are made with
+    // 100 GB free. The fetches then run with 40 GB free: under the default floor, above the CM1 floor of 35 GB.
+    let freeGb = 100;
     const { deps, fetchRequests } = makeFakeDeps(bucket, {
-      freeBytes: () => 40 * 1e9,
+      freeBytes: () => freeGb * 1e9,
     });
 
     expect(await main(['plan', '--dataset', 'um-bookticker', '--dir', qDir], deps)).toBe(0);
@@ -2854,9 +2857,13 @@ describe('14. CM1 datasets', () => {
       )
     ).toBe(0);
 
+    freeGb = 40;
     for (const subDir of [qDir, tDir, sDir]) {
       fetchRequests.length = 0;
       expect(await main(['fetch', '--dir', subDir, '--min-free-gb', '34'], deps)).toBe(64);
+      expect(fetchRequests).toEqual([]);
+      // Without the flag the default floor of 60 GB stops the fetch at 40 GB free, before any request.
+      expect(await main(['fetch', '--dir', subDir], deps)).toBe(2);
       expect(fetchRequests).toEqual([]);
       expect(await main(['fetch', '--dir', subDir, '--min-free-gb', '35'], deps)).toBe(0);
     }
