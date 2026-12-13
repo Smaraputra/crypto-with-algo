@@ -619,3 +619,86 @@ def test_20_quote_state() -> None:
     codes = quote_state(quote_time, bid, ask, at_ms)
     assert codes.dtype == np.int8
     assert list(codes) == [1, 2, 2, 0, 3]
+
+
+def test_32_sealed_guard_reads_both_time_columns(tmp_path: Path) -> None:
+    good = [_qline(*row) for row in ROWS_7]
+    before_the_end = {"lastTime": DAY_START + 5000}
+    inside = DAY_START + 2000
+
+    def csv_with(transaction: int, event: int) -> str:
+        row = f"9,100,2,101,3,{transaction},{event}"
+        return "\n".join([QUOTE_HEADER, *good[:2], row, *good[2:]]) + "\n"
+
+    # The stamp of a quote is its transaction time. The event time is guarded as well, so a row with either of the
+    # two at or after the end of exploration is refused. A row with both is counted once (test 16).
+    for name, transaction, event in (
+        ("transaction", EXPLORE_END_MS, inside),
+        ("event", inside, EXPLORE_END_MS),
+    ):
+        bars.reset_refused_rows()
+        file = _one_file(tmp_path, QUOTES, csv_with(transaction, event), name=name, line=before_the_end)
+        with pytest.raises(SealedRowsError):
+            read_quote_day(file)
+        assert bars.sealed_rows() == {str(file.path.resolve()): 1}
+        assert bars.refused_rows() == {}
+
+    # The same row with both times inside the day is read: five rows of ROWS_7 and this one.
+    bars.reset_refused_rows()
+    plain = _one_file(tmp_path, QUOTES, csv_with(inside, inside), name="plain", line=before_the_end)
+    assert read_quote_day(plain).rows == 6
+    assert bars.sealed_rows() == {}
+    assert bars.refused_rows() == {}
+
+
+def test_33_hash_gate_runs_before_any_row(tmp_path: Path) -> None:
+    good = [_qline(*row) for row in ROWS_7]
+    sealed_row = f"9,100,2,101,3,{EXPLORE_END_MS},{EXPLORE_END_MS}"
+    text = "\n".join([QUOTE_HEADER, *good[:2], sealed_row, *good[2:]]) + "\n"
+    bars.reset_refused_rows()
+    wrong = _one_file(
+        tmp_path,
+        QUOTES,
+        text,
+        name="wrong",
+        line={"lastTime": DAY_START + 5000, "sha256": _sha(b"other bytes")},
+    )
+    with pytest.raises(SampleError, match="differ from the manifest") as caught:
+        read_quote_day(wrong)
+    # The hash gate refuses the file before a row is read, so the sealed row inside it is never met.
+    assert type(caught.value) is SampleError
+    assert bars.sealed_rows() == {}
+    assert bars.refused_rows() == {}
+    assert bars.sealed_files() == {}
+
+
+def test_34_out_of_day_rows_answer_no_query(tmp_path: Path) -> None:
+    # The row one millisecond before the day is dropped, so it is not the quote before a query at the day's start.
+    rows = [(1, 100, 2, 101, 3, -1), (2, 99, 2, 100, 3, 10)]
+    queries = DAY_START + np.array([0, 10, 11], dtype=np.int64)
+    qd = read_quote_day(_quote_file(tmp_path, rows), queries)
+    assert qd.rows == 2
+    assert qd.out_of_day_rows == 1
+    # Strictly before: the query at 10 does not see the row at 10, the query at 11 does.
+    assert list(qd.q_time) == [-1, -1, DAY_START + 10]
+    np.testing.assert_array_equal(qd.q_bid, np.array([np.nan, np.nan, 99.0]))
+    np.testing.assert_array_equal(qd.q_ask, np.array([np.nan, np.nan, 100.0]))
+
+
+def test_35_quote_state_refuses_a_quote_from_the_future() -> None:
+    one = np.array([1.0])
+    two = np.array([2.0])
+    with pytest.raises(ValueError, match="after the instant"):
+        quote_state(np.array([2000], dtype=np.int64), one, two, np.array([1000], dtype=np.int64))
+    # A quote stamped at the instant itself is allowed: Part A reads the quote at or before the second.
+    codes = quote_state(np.array([1000], dtype=np.int64), one, two, np.array([1000], dtype=np.int64))
+    assert list(codes) == [0]
+
+
+@pytest.mark.parametrize("update_id", ["9223372036854775808", "99999999999999999999"])
+def test_36_a_whole_number_beyond_int64_is_refused(tmp_path: Path, update_id: str) -> None:
+    # 9,223,372,036,854,775,808 is one above the largest int64. The second value is beyond uint64 as well.
+    stamp = DAY_START + 2000
+    text = "\n".join([QUOTE_HEADER, _qline(1, 100, 2, 101, 3, 1000), f"{update_id},100,2,101,3,{stamp},{stamp}"]) + "\n"
+    with pytest.raises(SampleError):
+        read_quote_day(_one_file(tmp_path, QUOTES, text))

@@ -52,7 +52,11 @@ _DTYPES: dict[str, Any] = {
 
 @dataclass(frozen=True, eq=False)
 class TradeRows:
-    """The rows of one trade file in ascending order of aggregate trade id. `kept` marks the usable rows."""
+    """The rows of one trade file in ascending order of aggregate trade id. `kept` marks the usable rows.
+
+    `id_gaps` counts the places where an id is more than one above the id before it. A gap is counted and breaks
+    no order: rows on both sides of it are still neighbours.
+    """
 
     symbol: str
     day: str
@@ -62,6 +66,7 @@ class TradeRows:
     out_of_day_rows: int
     bad_rows: int
     unordered_rows: int
+    id_gaps: int
     agg_id: np.ndarray
     price: np.ndarray
     quantity: np.ndarray
@@ -99,6 +104,7 @@ def _empty_trade_rows(file: SampleFile, opened: bool) -> TradeRows:
         out_of_day_rows=0,
         bad_rows=0,
         unordered_rows=0,
+        id_gaps=0,
         agg_id=np.zeros(0, dtype=np.int64),
         price=np.zeros(0, dtype=np.float64),
         quantity=np.zeros(0, dtype=np.float64),
@@ -166,6 +172,7 @@ def read_trades(file: SampleFile, *, chunk_rows: int = quotes.CHUNK_ROWS) -> Tra
         out_of_day_rows=int(np.count_nonzero(~in_day)),
         bad_rows=int(np.count_nonzero(in_day & ~usable)),
         unordered_rows=unordered,
+        id_gaps=int(np.count_nonzero(agg_id[1:] - agg_id[:-1] > 1)),
         agg_id=agg_id,
         price=price,
         quantity=quantity,

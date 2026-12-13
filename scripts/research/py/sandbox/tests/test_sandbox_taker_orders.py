@@ -465,3 +465,60 @@ def test_31_wrong_dataset(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="chunk_rows") as info:
         read_trades(trade, chunk_rows=0)
     assert not isinstance(info.value, SampleError)
+
+
+def test_37_hash_gate_runs_before_any_row(tmp_path: Path) -> None:
+    sealed_row = f"9,100.0,1.0,9,9,{EXPLORE_END_MS},false"
+    text = "\n".join([FUTURES_HEADER, _fline(1, 100, 1, 10, False), sealed_row]) + "\n"
+    bars.reset_refused_rows()
+    wrong = _one_file(
+        tmp_path,
+        FUTURES_TRADES,
+        text,
+        name="wrong",
+        line={"lastTime": DAY_START + 100, "sha256": _sha(b"other bytes")},
+    )
+    with pytest.raises(SampleError, match="differ from the manifest") as caught:
+        read_trades(wrong)
+    # The hash gate refuses the file before a row is read, so the sealed row inside it is never met.
+    assert type(caught.value) is SampleError
+    assert bars.sealed_rows() == {}
+    assert bars.refused_rows() == {}
+    assert bars.sealed_files() == {}
+
+
+def test_38_chunks_do_not_matter_for_trades(tmp_path: Path) -> None:
+    by_id = {row[0]: row for row in ROWS_21}
+    # Ids in the file's order: 1, 2, 4, 3, 5, 6, 7, 8. Only the row with id 3 sits below the row before it. With
+    # chunks of three rows that pair lies across the first chunk boundary, with chunks of one row every pair does.
+    shuffled = [by_id[agg_id] for agg_id in (1, 2, 4, 3, 5, 6, 7, 8)]
+    file = _one_file(tmp_path, FUTURES_TRADES, _futures_csv(shuffled))
+    whole = read_trades(file)
+    assert whole.unordered_rows == 1
+    assert list(whole.agg_id) == [1, 2, 3, 4, 5, 6, 7, 8]
+    for chunk_rows in (1, 3):
+        part = read_trades(file, chunk_rows=chunk_rows)
+        assert part.unordered_rows == 1
+        assert part.rows == whole.rows
+        for name in ("agg_id", "price", "quantity", "time", "buy", "kept"):
+            assert np.array_equal(getattr(part, name), getattr(whole, name)), name
+    _assert_orders_of_test_21(taker_orders(read_trades(file, chunk_rows=3)))
+
+
+def test_39_gaps_in_ids_are_counted_and_break_no_order(tmp_path: Path) -> None:
+    # Ids 1, 2, 4, 5, 9: the steps from 2 to 4 and from 5 to 9 are gaps. All five rows are taker buys at one
+    # instant with rising prices, so they stay one order of five fills: a gap is counted and breaks nothing.
+    rows = [
+        (1, 100, 1, 10, False),
+        (2, 101, 1, 10, False),
+        (4, 102, 1, 10, False),
+        (5, 103, 1, 10, False),
+        (9, 104, 1, 10, False),
+    ]
+    trades = read_trades(_one_file(tmp_path, FUTURES_TRADES, _futures_csv(rows)))
+    assert trades.id_gaps == 2
+    orders = taker_orders(trades)
+    assert list(orders.fills) == [5]
+    assert (orders.cuts, orders.broken) == (0, 0)
+    plain = read_trades(_one_file(tmp_path, FUTURES_TRADES, _futures_csv(ROWS_21), name="plain"))
+    assert plain.id_gaps == 0

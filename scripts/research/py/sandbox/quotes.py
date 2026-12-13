@@ -312,12 +312,18 @@ def read_chunks(
     time_name: str,
     chunk_rows: int,
     required: tuple[str, ...] = (),
+    guarded: tuple[str, ...] = (),
 ) -> Iterator[dict[str, np.ndarray]]:
     """Yield the chunks of a file as dicts of numpy arrays, every field read, nothing skipped.
 
     `names` ends with the name "extra". A chunk with a value in "extra" is refused: the row had too many fields. A
     row with too few fields leaves a whole-number column missing, which the parser refuses. A column named in
-    `required` may hold no missing value.
+    `required` may hold no missing value. The sealed guard reads `time_name` and every column named in `guarded`,
+    and a row counts once whichever of them is sealed. A whole-number or decimal column that the parser returns in
+    another type is refused.
+
+    This function does not gate the file. `read_quote_day` and `sandbox.taker_orders.read_trades` call `gate_file`
+    first, and no other caller exists.
     """
     start = data_start(file)
     with open_member(file) as handle:
@@ -333,7 +339,14 @@ def read_chunks(
             ) as reader:
                 for chunk in reader:
                     arrays = {name: chunk[name].to_numpy() for name in names if name != "extra"}
-                    _guard_sealed(file, arrays[time_name])
+                    stamps = arrays[time_name]
+                    for name in guarded:
+                        stamps = np.maximum(stamps, arrays[name])
+                    _guard_sealed(file, stamps)
+                    for name, values in arrays.items():
+                        wanted = dtypes[name]
+                        if wanted in ("int64", "float64") and values.dtype != np.dtype(wanted):
+                            raise SampleError(f"{file.key}: column {name} was read as {values.dtype}, not {wanted}")
                     if not chunk["extra"].isna().to_numpy().all():
                         raise SampleError(f"{file.key}: a row has more fields than the layout")
                     for name in required:
@@ -344,7 +357,7 @@ def read_chunks(
             return
         except SampleError:
             raise
-        except ValueError as exc:
+        except (ValueError, OverflowError) as exc:
             raise SampleError(f"{file.key}: a row cannot be read: {exc}") from exc
 
 
@@ -467,7 +480,9 @@ def read_quote_day(
     by_query = _Best(queries.shape[0], ("bid", "ask"))
     rows = out_of_day = bad = late = 0
     next_position = 0
-    for arrays in read_chunks(file, _QUOTE_NAMES, _QUOTE_DTYPES, "transaction_time", chunk_rows):
+    for arrays in read_chunks(
+        file, _QUOTE_NAMES, _QUOTE_DTYPES, "transaction_time", chunk_rows, guarded=("event_time",)
+    ):
         t = arrays["transaction_time"]
         count = t.shape[0]
         position = np.arange(next_position, next_position + count, dtype=np.int64)
@@ -540,13 +555,18 @@ def read_quote_day(
 
 
 def quote_state(quote_time: np.ndarray, bid: np.ndarray, ask: np.ndarray, at_ms: np.ndarray) -> np.ndarray:
-    """Codes per quote: 0 in force, 1 no quote, 2 bid at or above ask, 3 older than `STALE_MS`. First reason wins."""
+    """Codes per quote: 0 in force, 1 no quote, 2 bid at or above ask, 3 older than `STALE_MS`. First reason wins.
+
+    A quote stamped after the instant it is asked for is refused: no caller may read ahead.
+    """
     quote_time = np.asarray(quote_time, dtype=np.int64)
     bid = np.asarray(bid, dtype=np.float64)
     ask = np.asarray(ask, dtype=np.float64)
     at_ms = np.asarray(at_ms, dtype=np.int64)
     if not quote_time.shape == bid.shape == ask.shape == at_ms.shape:
         raise ValueError("quote_time, bid, ask and at_ms must have one shape")
+    if (quote_time > at_ms).any():
+        raise ValueError("a quote is stamped after the instant it is asked for")
     codes = np.zeros(quote_time.shape, dtype=np.int8)
     codes[at_ms - quote_time > STALE_MS] = 3
     codes[bid >= ask] = 2
