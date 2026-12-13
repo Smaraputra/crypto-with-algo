@@ -17,6 +17,7 @@ replaces it first. The map:
     40,012  the command on synthetic cells
     40,013  the groups under a least number of entries
     40,014  the differences of exits that hold different days
+    40,015  an exit with figures of one cell alone
 """
 
 from __future__ import annotations
@@ -419,33 +420,75 @@ def test_incomplete_entries_are_left_out_and_counted_per_group_and_a_group_witho
     assert all(row["entries"] == 1 for row in groups["all"]["byExit"].values())
 
 
-def test_a_group_with_one_complete_entry_gets_no_tables_and_a_reading_with_one_in_all_is_refused() -> None:
+def test_a_timeframe_with_one_complete_entry_is_refused_and_so_is_a_reading_with_one_in_all() -> None:
     rng = np.random.default_rng(40_013)
-    cells = (
-        entry_cells("shared-entry", timeframe="1d", over=_random_over(rng, 5))
-        + entry_cells("other-entry", timeframe="1d", over=_random_over(rng, 5))
-        + entry_cells("shared-entry", timeframe="4h", over=_random_over(rng, 5))
+    two = entry_cells("shared-entry", timeframe="1d", over=_random_over(rng, 5)) + entry_cells(
+        "other-entry", timeframe="1d", over=_random_over(rng, 5)
     )
+    lone = entry_cells("shared-entry", timeframe="4h", over=_random_over(rng, 5))
     alone = entry_cells("alone", over=_random_over(rng, 5))
     skipped = dict.fromkeys(SKIPPED_KEYS, 0)
 
-    out = k13.reading(cells, seed=40_013, resamples=FAST, min_entries=2)
+    out = k13.reading(two, seed=40_013, resamples=FAST, min_entries=2)
 
     groups = out["groups"]
-    assert groups["4h"] == {"entries": 1, "incompleteEntries": 0, "byExit": {}, "pairs": {}}
-    assert groups["1h"] == {"entries": 0, "incompleteEntries": 0, "byExit": {}, "pairs": {}}
-    for group, entries in (("all", 3), ("1d", 2)):
-        assert groups[group]["entries"] == entries
+    for timeframe in ("1h", "4h"):
+        assert groups[timeframe] == {"entries": 0, "incompleteEntries": 0, "byExit": {}, "pairs": {}}
+    for group in ("all", "1d"):
+        assert groups[group]["entries"] == 2
         assert list(groups[group]["byExit"]) == EXIT_KEYS and list(groups[group]["pairs"]) == PAIR_KEYS
-        assert all(row["entries"] == entries for row in groups[group]["byExit"].values())
-    with pytest.raises(scan.ScanError, match="too few complete entries"):
+        assert all(row["entries"] == 2 for row in groups[group]["byExit"].values())
+    # The group `all` of three entries less the group `1d` of two would be the one 4h entry alone.
+    with pytest.raises(scan.ScanError, match="a timeframe has too few complete entries"):
+        k13.reading(two + lone, seed=40_013, resamples=FAST, min_entries=2)
+    with pytest.raises(scan.ScanError, match="a timeframe has too few complete entries"):
+        k13.build_report("some_study", "some-run", two + lone, skipped, seed=40_013)
+    assert k13.reading(two + lone, seed=40_013, resamples=FAST)["groups"]["4h"]["entries"] == 1
+    with pytest.raises(scan.ScanError, match="^too few complete entries"):
         k13.reading(alone, seed=40_013, resamples=FAST, min_entries=2)
-    with pytest.raises(scan.ScanError, match="too few complete entries"):
+    with pytest.raises(scan.ScanError, match="^too few complete entries"):
         k13.build_report("some_study", "some-run", alone, skipped, seed=40_013)
     assert k13.reading(alone, seed=40_013, resamples=FAST)["groups"]["all"]["entries"] == 1
     for bad in (0, -1, True, 1.5):
         with pytest.raises(scan.ScanError, match="least number of entries"):
-            k13.reading(cells, seed=40_013, resamples=FAST, min_entries=bad)
+            k13.reading(two, seed=40_013, resamples=FAST, min_entries=bad)
+
+
+def test_an_exit_with_figures_of_one_cell_alone_is_refused_whether_they_are_trades_or_daily_values() -> None:
+    rng = np.random.default_rng(40_015)
+    traded = {"tr2": {"holds": [3, 5], "reasons": ["trail", "time"], "coin_bars": 40}}
+    valued = {"tr4": {"f": rng.normal(0.0, 0.01, 5)}}
+    costed = {"s2tp4": {"c": rng.uniform(0.0, 0.001, 5)}}
+    quiet = entry_cells("quiet-entry")
+
+    for over in (traded, valued, costed):
+        one = entry_cells("busy-entry", over=over) + quiet
+        with pytest.raises(scan.ScanError, match="figures of too few cells"):
+            k13.reading(one, seed=40_015, resamples=FAST, min_entries=2)
+        # The same exit with figures of both entries is a pool of two, and with one entry allowed it is shown.
+        both = entry_cells("busy-entry", over=over) + entry_cells("second-busy-entry", over=over)
+        assert k13.reading(both, seed=40_015, resamples=FAST, min_entries=2)["groups"]["1d"]["entries"] == 2
+        assert k13.reading(one, seed=40_015, resamples=FAST)["groups"]["1d"]["entries"] == 2
+
+    row = k13.reading(
+        entry_cells("busy-entry", over=traded) + entry_cells("second-busy-entry", over=traded),
+        seed=40_015,
+        resamples=FAST,
+        min_entries=2,
+    )["groups"]["all"]["byExit"]["tr2"]
+    assert (row["trades"], row["meanBarsHeld"], row["heldShare"]) == (4, 4.0, 16 / 80)
+    # A lone cell in one timeframe is refused even when another timeframe would fill the row of `all`.
+    mixed = (
+        entry_cells("busy-entry", over=traded)
+        + quiet
+        + entry_cells("busy-entry", timeframe="4h", over=traded)
+        + entry_cells("second-busy-entry", timeframe="4h", over=traded)
+    )
+    with pytest.raises(scan.ScanError, match="figures of too few cells"):
+        k13.reading(mixed, seed=40_015, resamples=FAST, min_entries=2)
+    # Two entries with no figure at all are shown: every row is the pool of no cell.
+    flat = k13.reading(quiet + entry_cells("second-quiet-entry"), seed=40_015, resamples=FAST, min_entries=2)
+    assert all(row["trades"] == 0 for row in flat["groups"]["all"]["byExit"].values())
 
 
 def test_the_report_counts_the_declared_entries_and_the_intervals_it_holds(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -455,19 +498,35 @@ def test_the_report_counts_the_declared_entries_and_the_intervals_it_holds(monke
         entry_cells("shared-entry", timeframe="1d", over=_random_over(rng, 5))
         + entry_cells("other-entry", timeframe="1d", over=_random_over(rng, 5))
         + entry_cells("shared-entry", timeframe="4h", over=_random_over(rng, 5))
+        + entry_cells("other-entry", timeframe="4h", over=_random_over(rng, 5))
     )
+    skipped = dict.fromkeys(SKIPPED_KEYS, 0)
 
-    report = k13.build_report("some_study", "some-run", cells, dict.fromkeys(SKIPPED_KEYS, 0), seed=40_013)
+    report = k13.build_report("some_study", "some-run", cells, skipped, seed=40_013)
 
     assert list(report) == REPORT_KEYS
     assert report["declaredEntries"] == {"all": 42, "1h": 14, "4h": 14, "1d": 14}
-    assert report["minEntriesPerTable"] == 2 and report["keptCells"] == 24
+    assert report["minEntriesPerTable"] == 2 and report["keptCells"] == 32
+    # Three groups with tables (all, 4h, 1d), two pairs, three quantities: 18 intervals, not the 24 of a full run.
     assert report["notes"] == [
         "descriptive, no candidate named, no configuration charged",
-        "12 intervals at 95% each, not adjusted for their number",
+        "18 intervals at 95% each, not adjusted for their number",
+        "bars held are counted in each trade's own timeframe: in the group all they are not elapsed time",
     ]
-    assert report["groups"]["4h"] == {"entries": 1, "incompleteEntries": 0, "byExit": {}, "pairs": {}}
-    assert sum(len(pair) for group in report["groups"].values() for pair in group["pairs"].values()) == 12
+    assert report["groups"]["1h"] == {"entries": 0, "incompleteEntries": 0, "byExit": {}, "pairs": {}}
+    bounds = [
+        (row["lowBpsPerDay"], row["highBpsPerDay"])
+        for group in report["groups"].values()
+        for pair in group["pairs"].values()
+        for row in pair.values()
+    ]
+    assert len(bounds) == 18 and all(low is not None and high is not None and low <= high for low, high in bounds)
+
+    # A pair row on no day holds no interval, and the note counts the intervals that were computed.
+    empty = entry_cells("empty-entry", length=0) + entry_cells("second-empty-entry", length=0)
+    hollow = k13.build_report("some_study", "some-run", empty, skipped, seed=40_013)
+    assert hollow["notes"][1] == "0 intervals at 95% each, not adjusted for their number"
+    assert hollow["groups"]["all"]["pairs"]["sig-t40"]["gross"]["lowBpsPerDay"] is None
 
 
 def test_no_complete_entry_raises_and_so_does_a_duplicate_cell_and_a_cell_that_is_not_as_declared() -> None:
@@ -504,7 +563,7 @@ def test_an_exit_with_no_trade_gives_none_for_the_hold_figures_and_the_report_st
     cells = entry_cells("flat-entry", over={"sig": {"f": np.full(5, 0.001)}})
 
     out = k13.reading(cells, seed=40_006, resamples=FAST)
-    both = cells + entry_cells("second-flat-entry")
+    both = cells + entry_cells("second-flat-entry", over={"sig": {"f": np.full(5, 0.001)}})
     report = k13.build_report("some_study", "some-run", both, dict.fromkeys(SKIPPED_KEYS, 0), seed=40_006)
 
     row = out["groups"]["all"]["byExit"]["t10"]
@@ -704,6 +763,7 @@ def test_the_command_writes_a_report_with_mode_600_and_prints_the_path_and_one_l
     assert payload["notes"] == [
         "descriptive, no candidate named, no configuration charged",
         "12 intervals at 95% each, not adjusted for their number",
+        "bars held are counted in each trade's own timeframe: in the group all they are not elapsed time",
     ]
     assert list(payload["groups"]) == GROUP_KEYS and payload["groups"]["all"]["entries"] == 2
     for timeframe in ("1h", "4h"):
@@ -853,6 +913,8 @@ def command_seed_problems(source: str, low: int, high: int) -> list[str]:
             for call in calls
             if _call_name(call) == "setattr"
             and len(call.args) == 3
+            and isinstance(call.args[0], ast.Name)
+            and call.args[0].id == "k13"
             and isinstance(call.args[1], ast.Constant)
             and call.args[1].value == "BOOTSTRAP_SEED"
             and isinstance(call.args[2], ast.Constant)
