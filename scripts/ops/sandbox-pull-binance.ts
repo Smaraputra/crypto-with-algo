@@ -60,17 +60,19 @@ export type DatasetId =
   | 'um-1m'
   | 'um-premium-1h'
   | 'um-funding'
-  | 'um-metrics';
+  | 'um-metrics'
+  | 'um-bookdepth';
 
 export interface DatasetSpec {
   id: DatasetId;
   market: 'spot' | 'um';
   root: 'data/spot' | 'data/futures/um';
-  kind: 'klines' | 'funding' | 'metrics';
+  kind: 'klines' | 'funding' | 'metrics' | 'bookdepth';
   interval: string | null;
   intervalMs: number | null;
   monthlyFolder: string | null;
   dailyFolder: string | null;
+  dayRange: { first: string; last: string } | null;
 }
 
 export const DATASETS: Record<DatasetId, DatasetSpec> = {
@@ -83,6 +85,7 @@ export const DATASETS: Record<DatasetId, DatasetSpec> = {
     intervalMs: 86_400_000,
     monthlyFolder: 'monthly/klines/',
     dailyFolder: 'daily/klines/',
+    dayRange: null,
   },
   'spot-1h': {
     id: 'spot-1h',
@@ -93,6 +96,7 @@ export const DATASETS: Record<DatasetId, DatasetSpec> = {
     intervalMs: 3_600_000,
     monthlyFolder: 'monthly/klines/',
     dailyFolder: 'daily/klines/',
+    dayRange: null,
   },
   'um-1d': {
     id: 'um-1d',
@@ -103,6 +107,7 @@ export const DATASETS: Record<DatasetId, DatasetSpec> = {
     intervalMs: 86_400_000,
     monthlyFolder: 'monthly/klines/',
     dailyFolder: 'daily/klines/',
+    dayRange: null,
   },
   'um-1h': {
     id: 'um-1h',
@@ -113,6 +118,7 @@ export const DATASETS: Record<DatasetId, DatasetSpec> = {
     intervalMs: 3_600_000,
     monthlyFolder: 'monthly/klines/',
     dailyFolder: 'daily/klines/',
+    dayRange: null,
   },
   'um-5m': {
     id: 'um-5m',
@@ -123,6 +129,7 @@ export const DATASETS: Record<DatasetId, DatasetSpec> = {
     intervalMs: 300_000,
     monthlyFolder: 'monthly/klines/',
     dailyFolder: 'daily/klines/',
+    dayRange: null,
   },
   'um-1m': {
     id: 'um-1m',
@@ -133,6 +140,7 @@ export const DATASETS: Record<DatasetId, DatasetSpec> = {
     intervalMs: 60_000,
     monthlyFolder: 'monthly/klines/',
     dailyFolder: 'daily/klines/',
+    dayRange: null,
   },
   'um-premium-1h': {
     id: 'um-premium-1h',
@@ -143,6 +151,7 @@ export const DATASETS: Record<DatasetId, DatasetSpec> = {
     intervalMs: 3_600_000,
     monthlyFolder: 'monthly/premiumIndexKlines/',
     dailyFolder: 'daily/premiumIndexKlines/',
+    dayRange: null,
   },
   'um-funding': {
     id: 'um-funding',
@@ -153,6 +162,7 @@ export const DATASETS: Record<DatasetId, DatasetSpec> = {
     intervalMs: null,
     monthlyFolder: 'monthly/fundingRate/',
     dailyFolder: null,
+    dayRange: null,
   },
   'um-metrics': {
     id: 'um-metrics',
@@ -163,6 +173,18 @@ export const DATASETS: Record<DatasetId, DatasetSpec> = {
     intervalMs: 300_000,
     monthlyFolder: null,
     dailyFolder: 'daily/metrics/',
+    dayRange: null,
+  },
+  'um-bookdepth': {
+    id: 'um-bookdepth',
+    market: 'um',
+    root: 'data/futures/um',
+    kind: 'bookdepth',
+    interval: null,
+    intervalMs: 300_000, // Width of the gap report's slots, not the spacing of the rows
+    monthlyFolder: null,
+    dailyFolder: 'daily/bookDepth/',
+    dayRange: { first: '2023-01-01', last: '2024-12-30' },
   },
 };
 
@@ -193,6 +215,7 @@ export interface PullPlan {
   fromMonth: string | null;
   toMonth: string;
   historyEnd: '2026-11-01T00:00:00Z';
+  dayRange?: { first: string; last: string };
   createdAt: string;
   rev: string | null;
   symbols: PlanSymbol[];
@@ -306,6 +329,26 @@ export function assertPeriodAllowed(period: string): void {
   throw new Error(`Period must be YYYY-MM or YYYY-MM-DD, got "${period}"`);
 }
 
+function isPeriodOutsideDayRange(dataset: DatasetSpec, period: string): boolean {
+  if (dataset.dayRange === null) return false;
+  if (!DAY_RE.test(period)) return true;
+  return period < dataset.dayRange.first || period > dataset.dayRange.last;
+}
+
+/** `assertPeriodAllowed`, plus the dataset's own day range when it has one (daily files only, both ends inclusive). */
+export function assertDatasetPeriodAllowed(dataset: DatasetSpec, period: string): void {
+  assertPeriodAllowed(period);
+  if (dataset.dayRange === null) return;
+  if (MONTH_RE.test(period)) {
+    throw new Error(`Dataset ${dataset.id} takes daily files only, got "${period}"`);
+  }
+  if (period < dataset.dayRange.first || period > dataset.dayRange.last) {
+    throw new Error(
+      `Period ${period} is outside ${dataset.dayRange.first} to ${dataset.dayRange.last} for dataset ${dataset.id}`
+    );
+  }
+}
+
 function compareCodeUnits(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
@@ -364,10 +407,11 @@ function parseDatasetKey(dataset: DatasetSpec, key: string): ParsedKey | null {
         const re = new RegExp(`^${escapeRegExp(sym)}-${escapeRegExp(dataset.interval)}-(\\d{4}-\\d{2}-\\d{2})\\.zip$`);
         const m = re.exec(parts[2]);
         if (m && isRealCalendarDay(m[1])) return { cadence: 'daily', symbol: sym, period: m[1] };
-      } else if (dataset.kind === 'metrics' && parts.length === 2) {
+      } else if ((dataset.kind === 'metrics' || dataset.kind === 'bookdepth') && parts.length === 2) {
         const sym = parts[0];
         if (!isPullSymbol(sym)) return null;
-        const re = new RegExp(`^${escapeRegExp(sym)}-metrics-(\\d{4}-\\d{2}-\\d{2})\\.zip$`);
+        const suffix = dataset.kind === 'metrics' ? 'metrics' : 'bookDepth';
+        const re = new RegExp(`^${escapeRegExp(sym)}-${suffix}-(\\d{4}-\\d{2}-\\d{2})\\.zip$`);
         const m = re.exec(parts[1]);
         if (m && isRealCalendarDay(m[1])) return { cadence: 'daily', symbol: sym, period: m[1] };
       }
@@ -585,8 +629,9 @@ function selectZipsFromListing(
     const parsed = parseDatasetKey(dataset, obj.key);
     if (!parsed || parsed.symbol !== symbol || parsed.cadence !== expectedCadence) continue;
     if (isPeriodAfterEnd(parsed.period)) continue;
+    if (isPeriodOutsideDayRange(dataset, parsed.period)) continue;
     if (!keepPeriod(parsed.period)) continue;
-    assertPeriodAllowed(parsed.period);
+    assertDatasetPeriodAllowed(dataset, parsed.period);
     if (!sizeByKey.has(`${obj.key}.CHECKSUM`)) {
       throw makeTaggedError('missing-checksum', `Missing .CHECKSUM sibling for ${obj.key}`);
     }
@@ -750,6 +795,7 @@ async function runPlan(
     fromMonth: args.fromMonth,
     toMonth: args.toMonth,
     historyEnd: '2026-11-01T00:00:00Z',
+    ...(dataset.dayRange !== null ? { dayRange: { ...dataset.dayRange } } : {}),
     createdAt,
     rev: rawRev ? rawRev : null,
     symbols: planSymbols,
@@ -784,6 +830,20 @@ function readAndValidatePlan(dir: string): { plan: PullPlan; dataset: DatasetSpe
     throw new Error(`Invalid dataset in plan.json: ${String(rec.dataset)}`);
   }
   const dataset = DATASETS[rec.dataset as DatasetId];
+  if (dataset.dayRange !== null) {
+    const dr = rec.dayRange;
+    if (
+      typeof dr !== 'object' ||
+      dr === null ||
+      Array.isArray(dr) ||
+      (dr as Record<string, unknown>).first !== dataset.dayRange.first ||
+      (dr as Record<string, unknown>).last !== dataset.dayRange.last
+    ) {
+      throw new Error(`plan.json dayRange does not match dataset ${dataset.id}`);
+    }
+  } else if (Object.hasOwn(rec, 'dayRange')) {
+    throw new Error(`plan.json carries a dayRange that dataset ${dataset.id} does not have`);
+  }
   if (!Array.isArray(rec.symbols) || !Array.isArray(rec.files)) {
     throw new Error('plan.json must contain symbols and files arrays');
   }
@@ -802,7 +862,7 @@ function readAndValidatePlan(dir: string): { plan: PullPlan; dataset: DatasetSpe
     }
     const parsed = parseDatasetKey(dataset, f.key);
     if (!parsed) throw new Error(`Planned key does not match dataset ${dataset.id}: ${f.key}`);
-    assertPeriodAllowed(parsed.period);
+    assertDatasetPeriodAllowed(dataset, parsed.period);
   }
 
   return { plan: raw as PullPlan, dataset };
@@ -898,7 +958,7 @@ async function downloadVerifiedFile(
 ): Promise<'skipped' | 'downloaded'> {
   const parsed = parseDatasetKey(dataset, key);
   if (!parsed) throw new Error(`Invalid dataset key: ${key}`);
-  assertPeriodAllowed(parsed.period);
+  assertDatasetPeriodAllowed(dataset, parsed.period);
 
   const zipPath = join(dir, 'zips', ...key.split('/'));
   const checksumPath = `${zipPath}.CHECKSUM`;
@@ -1047,6 +1107,9 @@ function collectDiskZips(dir: string, dataset: DatasetSpec): ZipInfo[] {
     if (!rel.endsWith('.zip')) continue;
     const parsed = parseDatasetKey(dataset, rel);
     if (!parsed) throw new Error(`Unexpected zip under zips/: ${rel}`);
+    if (isPeriodOutsideDayRange(dataset, parsed.period)) {
+      throw new Error(`Zip outside the day range of dataset ${dataset.id} under zips/: ${rel}`);
+    }
     out.push({
       key: rel,
       zipPath: join(zipsRoot, ...rel.split('/')),
@@ -1189,12 +1252,14 @@ function buildReportsFromDisk(
         dailyFiles: dailyZips.map((z) => z.period),
         conflicts,
       });
-    } else if (dataset.kind === 'metrics') {
+    } else if (dataset.kind === 'metrics' || dataset.kind === 'bookdepth') {
+      const stepMs = dataset.intervalMs ?? METRICS_STEP_MS;
+      const slotFn = dataset.kind === 'bookdepth' ? Math.floor : Math.round;
       const positions = new Set<number>();
       for (const z of symZips) {
         manifestEntries.push(
           readZipForManifestAndRows(z, (time) => {
-            positions.add(Math.round(time / METRICS_STEP_MS));
+            positions.add(slotFn(time / stepMs));
           })
         );
       }
@@ -1206,15 +1271,15 @@ function buildReportsFromDisk(
         if (diff > 1) {
           missingSteps += diff - 1;
           if (gapRanges.length < MAX_GAP_RANGES) {
-            gapRanges.push([(sortedPos[i - 1] + 1) * METRICS_STEP_MS, (sortedPos[i] - 1) * METRICS_STEP_MS]);
+            gapRanges.push([(sortedPos[i - 1] + 1) * stepMs, (sortedPos[i] - 1) * stepMs]);
           }
         }
       }
       symbolGaps.push({
         symbol: sym,
         rows: sortedPos.length,
-        firstTime: sortedPos.length > 0 ? sortedPos[0] * METRICS_STEP_MS : null,
-        lastTime: sortedPos.length > 0 ? sortedPos[sortedPos.length - 1] * METRICS_STEP_MS : null,
+        firstTime: sortedPos.length > 0 ? sortedPos[0] * stepMs : null,
+        lastTime: sortedPos.length > 0 ? sortedPos[sortedPos.length - 1] * stepMs : null,
         missingSteps,
         gapRanges,
         dailyFiles: [],
@@ -1278,6 +1343,23 @@ function buildReportsFromDisk(
 // Subcommand: fetch
 // ---------------------------------------------------------------------------
 
+function logDayRangeSpillCount(
+  dataset: DatasetSpec,
+  manifestEntries: readonly ManifestEntry[],
+  deps: Required<MainDeps>
+): void {
+  if (dataset.dayRange === null) return;
+  const cutoffMs = Date.parse(`${dataset.dayRange.last}T00:00:00Z`) + 2 * DAY_MS;
+  const cutoffIso = new Date(cutoffMs).toISOString();
+  let count = 0;
+  for (const entry of manifestEntries) {
+    if (entry.lastTime !== null && entry.lastTime >= cutoffMs) {
+      count++;
+    }
+  }
+  deps.log(`${dataset.id}: files holding a row stamped at or after ${cutoffIso}: ${count}`);
+}
+
 async function runFetch(
   args: Extract<CliArgs, { command: 'fetch' }>,
   deps: Required<MainDeps>
@@ -1289,6 +1371,15 @@ async function runFetch(
   } catch (error) {
     deps.log(errorMessage(error));
     return 64;
+  }
+
+  if (dataset.dayRange !== null) {
+    try {
+      collectDiskZips(args.dir, dataset);
+    } catch (error) {
+      deps.log(errorMessage(error));
+      return 64;
+    }
   }
 
   removeLeftoverTmpsAndSums(args.dir);
@@ -1401,6 +1492,9 @@ async function runFetch(
   deps.log(
     `fetched ${dataset.id}: ${gapsReport.symbols.length} symbols, ${manifestEntries.length} files, ${totalRows} rows, ${firstStr} to ${lastStr}, ${totalMissing} missing steps, ${totalConflicts} conflicts`
   );
+  if (dataset.dayRange !== null) {
+    logDayRangeSpillCount(dataset, manifestEntries, deps);
+  }
   return 0;
 }
 
@@ -1470,6 +1564,7 @@ function runVerify(args: Extract<CliArgs, { command: 'verify' }>, deps: Required
 
   // 2. Check plan.json, every planned zip, and every zip's .CHECKSUM
   let planInfo: { plan: PullPlan; dataset: DatasetSpec } | null = null;
+  let rebuiltManifestEntries: ManifestEntry[] = [];
   try {
     planInfo = readAndValidatePlan(args.dir);
   } catch (error) {
@@ -1531,6 +1626,7 @@ function runVerify(args: Extract<CliArgs, { command: 'verify' }>, deps: Required
     // 3. Rebuild manifest.jsonl and gaps.json in memory and compare byte for byte
     try {
       const rebuilt = buildReportsFromDisk(args.dir, dataset);
+      rebuiltManifestEntries = rebuilt.manifestEntries;
       const manifestPath = join(args.dir, 'manifest.jsonl');
       if (!existsSync(manifestPath)) {
         problems.push('manifest.jsonl is missing');
@@ -1552,6 +1648,10 @@ function runVerify(args: Extract<CliArgs, { command: 'verify' }>, deps: Required
   if (problems.length > 0) {
     for (const p of problems) deps.log(p);
     return 1;
+  }
+
+  if (planInfo && planInfo.dataset.dayRange !== null) {
+    logDayRangeSpillCount(planInfo.dataset, rebuiltManifestEntries, deps);
   }
 
   deps.log('verified: identical');

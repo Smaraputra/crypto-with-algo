@@ -136,6 +136,10 @@ PLANNED_BRIEFS: dict[str, int] = {
     "k1_combinations_unrun": 8,
     # AB1's 195 (brief `AB1-absorption-and-retest-draft4.md`, final by the lead's ruling 28 of 2026-12-13 after Stage 0
     # removed nothing: 96 cells x 2 + 3 baselines) moved to `STUDIES` on registering, 195 charged records.
+    # DR1's 4 (brief `DR1-depth-rank-draft5.md`, "The count and N": four charged trial cells, approved by the owner on
+    # 2026-12-13). No scan reads that study, so its count never moves to `STUDIES`: it is a held count, as
+    # `k1_combinations_unrun` is, and `STUDIES` holds no key of this name.
+    "dr1_depth_rank": 4,
 }
 
 

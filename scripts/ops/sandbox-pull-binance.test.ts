@@ -17,6 +17,7 @@ import {
   MAX_CONCURRENCY,
   MAX_GAP_RANGES,
   PROGRESS_EVERY_FILES,
+  assertDatasetPeriodAllowed,
   assertPeriodAllowed,
   isPullSymbol,
   main,
@@ -183,7 +184,7 @@ afterEach(() => {
 });
 
 describe('constants and datasets', () => {
-  it('exports the pinned constants and all 9 datasets', () => {
+  it('exports the pinned constants and all 10 datasets', () => {
     expect(HISTORY_END_MS).toBe(1_793_491_200_000);
     expect(LAST_MONTH).toBe('2026-10');
     expect(LAST_DAY).toBe('2026-10-31');
@@ -198,6 +199,7 @@ describe('constants and datasets', () => {
       'um-1h',
       'um-1m',
       'um-5m',
+      'um-bookdepth',
       'um-funding',
       'um-metrics',
       'um-premium-1h',
@@ -825,5 +827,295 @@ describe('extra edge cases: 429 waits, path safety, --symbols, badRows, non-ASCI
     const manifest = JSON.parse(readFileSync(join(goodDir, 'manifest.jsonl'), 'utf8').trim());
     expect(manifest.badRows).toBe(1);
     expect(manifest.rows).toBe(1);
+  });
+});
+
+describe('11. um-bookdepth and its day range', () => {
+  const depthHeader = 'timestamp,percentage,depth,notional';
+  const depthKey = (sym: string, day: string): string =>
+    `data/futures/um/daily/bookDepth/${sym}/${sym}-bookDepth-${day}.zip`;
+  const depthCsv = (rows: string[]): string => `${[depthHeader, ...rows].join('\n')}\n`;
+  const makeRangeBucket = (): Map<string, Buffer> => {
+    const bucket = new Map<string, Buffer>();
+    const days = ['2022-12-31', '2023-01-01', '2024-06-15', '2024-12-30', '2024-12-31', '2025-01-01', '2026-11-01'];
+    for (const day of days) {
+      const key = depthKey('BTCUSDT', day);
+      putZip(bucket, key, `BTCUSDT-bookDepth-${day}.csv`, depthCsv([`${day} 00:00:00,-1,10,1000`]));
+    }
+    bucket.delete(`${depthKey('BTCUSDT', '2024-12-31')}.CHECKSUM`);
+    bucket.delete(`${depthKey('BTCUSDT', '2022-12-31')}.CHECKSUM`);
+    return bucket;
+  };
+
+  it('declares the dataset and leaves every other dataset without a day range', () => {
+    expect(DATASETS['um-bookdepth']).toEqual({
+      id: 'um-bookdepth',
+      market: 'um',
+      root: 'data/futures/um',
+      kind: 'bookdepth',
+      interval: null,
+      intervalMs: 300_000,
+      monthlyFolder: null,
+      dailyFolder: 'daily/bookDepth/',
+      dayRange: { first: '2023-01-01', last: '2024-12-30' },
+    });
+    for (const [id, spec] of Object.entries(DATASETS)) {
+      if (id !== 'um-bookdepth') {
+        expect(spec.dayRange).toBeNull();
+      }
+    }
+  });
+
+  it('assertDatasetPeriodAllowed applies the day range', () => {
+    const depth = DATASETS['um-bookdepth'];
+    expect(() => assertDatasetPeriodAllowed(depth, '2023-01-01')).not.toThrow();
+    expect(() => assertDatasetPeriodAllowed(depth, '2024-02-29')).not.toThrow();
+    expect(() => assertDatasetPeriodAllowed(depth, '2024-12-30')).not.toThrow();
+
+    expect(() => assertDatasetPeriodAllowed(depth, '2022-12-31')).toThrow();
+    expect(() => assertDatasetPeriodAllowed(depth, '2024-12-31')).toThrow();
+    expect(() => assertDatasetPeriodAllowed(depth, '2025-01-01')).toThrow();
+    expect(() => assertDatasetPeriodAllowed(depth, '2026-11-01')).toThrow();
+    expect(() => assertDatasetPeriodAllowed(depth, '2024-12')).toThrow(/daily files only/);
+    expect(() => assertDatasetPeriodAllowed(depth, '2023-02-30')).toThrow();
+    expect(() => assertDatasetPeriodAllowed(depth, 'garbage')).toThrow();
+
+    const metrics = DATASETS['um-metrics'];
+    expect(() => assertDatasetPeriodAllowed(metrics, '2026-10-31')).not.toThrow();
+    expect(() => assertDatasetPeriodAllowed(metrics, '2026-10')).not.toThrow();
+    expect(() => assertDatasetPeriodAllowed(metrics, '2026-11-01')).toThrow();
+  });
+
+  it('plans only files named inside the day range', async () => {
+    const bucket = makeRangeBucket();
+    const { deps } = makeFakeDeps(bucket);
+    expect(await main(['plan', '--dataset', 'um-bookdepth', '--dir', dir], deps)).toBe(0);
+
+    const plan = JSON.parse(readFileSync(join(dir, 'plan.json'), 'utf8'));
+    expect(plan.files.map((f: { key: string }) => f.key)).toEqual([
+      depthKey('BTCUSDT', '2023-01-01'),
+      depthKey('BTCUSDT', '2024-06-15'),
+      depthKey('BTCUSDT', '2024-12-30'),
+    ]);
+    expect(plan.symbols).toEqual([{ symbol: 'BTCUSDT', flags: [], files: 3 }]);
+    expect(plan.dayRange).toEqual({ first: '2023-01-01', last: '2024-12-30' });
+    const keys = Object.keys(plan);
+    expect(keys.indexOf('dayRange')).toBe(keys.indexOf('historyEnd') + 1);
+  });
+
+  it('applies --from-month and --to-month together with the day range', async () => {
+    const bucket = makeRangeBucket();
+    const { deps } = makeFakeDeps(bucket);
+    expect(
+      await main(
+        ['plan', '--dataset', 'um-bookdepth', '--dir', dir, '--from-month', '2024-01', '--to-month', '2024-11'],
+        deps
+      )
+    ).toBe(0);
+
+    const plan = JSON.parse(readFileSync(join(dir, 'plan.json'), 'utf8'));
+    expect(plan.files.map((f: { key: string }) => f.key)).toEqual([depthKey('BTCUSDT', '2024-06-15')]);
+  });
+
+  it('writes no dayRange key for a dataset without one', async () => {
+    const bucket = new Map<string, Buffer>();
+    const k = 'data/futures/um/daily/metrics/ETHUSDT/ETHUSDT-metrics-2026-10-30.zip';
+    putZip(bucket, k, 'ETHUSDT-metrics-2026-10-30.csv', '2026-10-30 00:00:00,ETHUSDT,1,1,1,1,1,1');
+
+    const { deps } = makeFakeDeps(bucket);
+    expect(await main(['plan', '--dataset', 'um-metrics', '--dir', dir], deps)).toBe(0);
+    const plan = JSON.parse(readFileSync(join(dir, 'plan.json'), 'utf8'));
+    expect('dayRange' in plan).toBe(false);
+  });
+
+  it('exits 2 when a file inside the range has no checksum sibling', async () => {
+    const bucket = makeRangeBucket();
+    bucket.delete(`${depthKey('BTCUSDT', '2024-06-15')}.CHECKSUM`);
+    const { deps } = makeFakeDeps(bucket);
+    expect(await main(['plan', '--dataset', 'um-bookdepth', '--dir', dir], deps)).toBe(2);
+    expect(existsSync(join(dir, 'plan.json'))).toBe(false);
+  });
+
+  it('fetch refuses a hand-edited key outside the day range', async () => {
+    const bucket = makeRangeBucket();
+    for (const badDay of ['2024-12-31', '2022-12-31']) {
+      const subDir = join(dir, badDay);
+      const { deps, fetchRequests } = makeFakeDeps(bucket);
+      expect(await main(['plan', '--dataset', 'um-bookdepth', '--dir', subDir], deps)).toBe(0);
+
+      const planPath = join(subDir, 'plan.json');
+      const plan = JSON.parse(readFileSync(planPath, 'utf8'));
+      plan.files[0].key = depthKey('BTCUSDT', badDay);
+      writeFileSync(planPath, `${JSON.stringify(plan, null, 2)}\n`);
+
+      expect(await main(['fetch', '--dir', subDir], deps)).toBe(64);
+      expect(fetchRequests).toEqual([]);
+    }
+  });
+
+  it('fetch refuses a plan whose dayRange was edited or removed', async () => {
+    const bucket = makeRangeBucket();
+
+    const editedDir = join(dir, 'edited');
+    {
+      const { deps, fetchRequests } = makeFakeDeps(bucket);
+      expect(await main(['plan', '--dataset', 'um-bookdepth', '--dir', editedDir], deps)).toBe(0);
+      const planPath = join(editedDir, 'plan.json');
+      const plan = JSON.parse(readFileSync(planPath, 'utf8'));
+      plan.dayRange.last = '2024-12-31';
+      writeFileSync(planPath, `${JSON.stringify(plan, null, 2)}\n`);
+      expect(await main(['fetch', '--dir', editedDir], deps)).toBe(64);
+      expect(fetchRequests).toEqual([]);
+    }
+
+    const removedDir = join(dir, 'removed');
+    {
+      const { deps, fetchRequests } = makeFakeDeps(bucket);
+      expect(await main(['plan', '--dataset', 'um-bookdepth', '--dir', removedDir], deps)).toBe(0);
+      const planPath = join(removedDir, 'plan.json');
+      const plan = JSON.parse(readFileSync(planPath, 'utf8'));
+      delete plan.dayRange;
+      writeFileSync(planPath, `${JSON.stringify(plan, null, 2)}\n`);
+      expect(await main(['fetch', '--dir', removedDir], deps)).toBe(64);
+      expect(fetchRequests).toEqual([]);
+    }
+
+    const metricsDir = join(dir, 'metrics');
+    {
+      const metricsBucket = new Map<string, Buffer>();
+      const k = 'data/futures/um/daily/metrics/ETHUSDT/ETHUSDT-metrics-2026-10-30.zip';
+      putZip(metricsBucket, k, 'ETHUSDT-metrics-2026-10-30.csv', '2026-10-30 00:00:00,ETHUSDT,1,1,1,1,1,1');
+      const { deps, fetchRequests } = makeFakeDeps(metricsBucket);
+      expect(await main(['plan', '--dataset', 'um-metrics', '--dir', metricsDir], deps)).toBe(0);
+      const planPath = join(metricsDir, 'plan.json');
+      const plan = JSON.parse(readFileSync(planPath, 'utf8'));
+      plan.dayRange = { first: '2023-01-01', last: '2024-12-30' };
+      writeFileSync(planPath, `${JSON.stringify(plan, null, 2)}\n`);
+      expect(await main(['fetch', '--dir', metricsDir], deps)).toBe(64);
+      expect(fetchRequests).toEqual([]);
+    }
+  });
+
+  it('fetches, reports 5-minute slots by floor, and verifies', async () => {
+    const bucket = new Map<string, Buffer>();
+    const t0 = Date.UTC(2023, 0, 1);
+
+    putZip(
+      bucket,
+      depthKey('BTCUSDT', '2023-01-01'),
+      'BTCUSDT-bookDepth-2023-01-01.csv',
+      depthCsv([
+        '2023-01-01 00:00:07,-1,10,1000',
+        '2023-01-01 00:00:07,1,10,1000',
+        '2023-01-01 00:04:59,-1,10,1000',
+        '2023-01-01 00:04:59,1,10,1000',
+        '2023-01-01 00:10:05,-1,10,1000',
+        '2023-01-01 00:10:05,1,10,1000',
+      ])
+    );
+    putZip(
+      bucket,
+      depthKey('BTCUSDT', '2023-01-02'),
+      'BTCUSDT-bookDepth-2023-01-02.csv',
+      depthCsv([
+        '2023-01-02 00:00:03,-1,10,1000',
+        '2023-01-02 00:00:03,1,10,1000',
+      ])
+    );
+
+    const { deps, logs } = makeFakeDeps(bucket);
+    expect(await main(['plan', '--dataset', 'um-bookdepth', '--dir', dir], deps)).toBe(0);
+    expect(await main(['fetch', '--dir', dir], deps)).toBe(0);
+
+    const manifestLines = readFileSync(join(dir, 'manifest.jsonl'), 'utf8')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l));
+    expect(manifestLines).toHaveLength(2);
+    expect(manifestLines[0]).toMatchObject({
+      rows: 6,
+      badRows: 0,
+      rowsAfterEnd: 0,
+      firstTime: t0 + 7_000,
+      lastTime: t0 + 10 * 60_000 + 5_000,
+      period: '2023-01-01',
+      symbol: 'BTCUSDT',
+    });
+    expect(manifestLines[1]).toMatchObject({ rows: 2 });
+
+    const gaps = JSON.parse(readFileSync(join(dir, 'gaps.json'), 'utf8'));
+    expect(gaps.symbols).toEqual([
+      {
+        symbol: 'BTCUSDT',
+        rows: 3,
+        firstTime: t0,
+        lastTime: t0 + DAY_MS,
+        missingSteps: 286,
+        gapRanges: [
+          [t0 + FIVE_MIN_MS, t0 + FIVE_MIN_MS],
+          [t0 + 3 * FIVE_MIN_MS, t0 + DAY_MS - FIVE_MIN_MS],
+        ],
+        dailyFiles: [],
+        conflicts: 0,
+      },
+    ]);
+
+    expect(logs).toContain('um-bookdepth: files holding a row stamped at or after 2025-01-01T00:00:00.000Z: 0');
+
+    const verifyLogs: string[] = [];
+    expect(await main(['verify', '--dir', dir], { ...deps, log: (m) => verifyLogs.push(m) })).toBe(0);
+    expect(verifyLogs).toEqual([
+      'um-bookdepth: files holding a row stamped at or after 2025-01-01T00:00:00.000Z: 0',
+      'verified: identical',
+    ]);
+  });
+
+  it('counts a file whose rows reach 2025 in the log line without changing the exit code', async () => {
+    const bucket = new Map<string, Buffer>();
+    putZip(
+      bucket,
+      depthKey('BTCUSDT', '2024-12-30'),
+      'BTCUSDT-bookDepth-2024-12-30.csv',
+      depthCsv([
+        '2024-12-30 23:59:40,-1,10,1000',
+        '2024-12-31 00:00:10,-1,10,1000',
+        '2025-01-01 00:00:00,-1,10,1000',
+      ])
+    );
+
+    const { deps, logs } = makeFakeDeps(bucket);
+    expect(await main(['plan', '--dataset', 'um-bookdepth', '--dir', dir], deps)).toBe(0);
+    expect(await main(['fetch', '--dir', dir], deps)).toBe(0);
+
+    expect(logs).toContain('um-bookdepth: files holding a row stamped at or after 2025-01-01T00:00:00.000Z: 1');
+    const manifest = JSON.parse(readFileSync(join(dir, 'manifest.jsonl'), 'utf8').trim());
+    expect(manifest.lastTime).toBe(Date.UTC(2025, 0, 1));
+  });
+
+  it('refuses a zip on disk named outside the day range, by name, before any request and in verify', async () => {
+    const bucket = new Map<string, Buffer>();
+    putZip(
+      bucket,
+      depthKey('BTCUSDT', '2024-12-30'),
+      'BTCUSDT-bookDepth-2024-12-30.csv',
+      depthCsv(['2024-12-30 00:00:00,-1,10,1000'])
+    );
+
+    const { deps, fetchRequests, logs } = makeFakeDeps(bucket);
+    expect(await main(['plan', '--dataset', 'um-bookdepth', '--dir', dir], deps)).toBe(0);
+    expect(await main(['fetch', '--dir', dir], deps)).toBe(0);
+
+    writeFileSync(join(dir, 'zips', depthKey('BTCUSDT', '2024-12-31')), 'not a zip');
+
+    const verifyLogs: string[] = [];
+    expect(await main(['verify', '--dir', dir], { ...deps, log: (m) => verifyLogs.push(m) })).toBe(1);
+    expect(verifyLogs.some((l) => /outside the day range/.test(l) && l.includes('2024-12-31'))).toBe(true);
+
+    const requestsBefore = fetchRequests.length;
+    const logsBefore = logs.length;
+    expect(await main(['fetch', '--dir', dir], deps)).toBe(64);
+    expect(fetchRequests.length).toBe(requestsBefore);
+    expect(logs.slice(logsBefore).some((l) => /outside the day range/.test(l))).toBe(true);
+    expect(existsSync(join(dir, 'SHA256SUMS'))).toBe(true);
   });
 });
