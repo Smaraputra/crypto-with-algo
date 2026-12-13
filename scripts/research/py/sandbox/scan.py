@@ -116,6 +116,10 @@ PLANNED_BRIEFS: dict[str, int] = {
     # 319, "Keep N at 5,759") the difference to the held count stays here as `k1_combinations_unrun`: 61 - 53 = 8.
     # It is not a study, it is counted in N until K1's own scan, and `STUDIES` holds no key of this name.
     "k1_combinations_unrun": 8,
+    # AB1's 195 (brief `AB1-absorption-and-retest-draft4.md`, final by the lead's ruling 28 of 2026-12-13 after Stage 0
+    # removed nothing: 96 cells x 2 + 3 baselines), written and not yet registered. It moves to `STUDIES` on
+    # registering.
+    "ab1_absorption_retest": 195,
 }
 
 

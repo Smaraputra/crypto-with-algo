@@ -785,18 +785,19 @@ def _intent(run_id: str, time: str, records: list[tuple[str, str, int]]) -> dict
 def test_e_n_is_the_larger_of_the_planned_and_the_logged_counts(tmp_path: Path) -> None:
     # An empty log: the planned cells decide, 52 of M1, 3,370 of X1, 675 of T1, 1,272 of C1m, 329 of XS2 and 53 of
     # K1, all registered, and the one count kept in the briefs, the 8 that K1's charged count of 53 leaves under its
-    # held 61 (`k1_combinations_unrun`, K1 ruling 319), 5,759 in all.
-    assert scan.PLANNED_BRIEFS == {"k1_combinations_unrun": 8}
-    assert scan.trials_of(tmp_path) == (5_759, 5_759, 0)
+    # held 61 (`k1_combinations_unrun`, K1 ruling 319), 5,759 so far, and the 195 of AB1's final brief, written and
+    # not yet registered (`ab1_absorption_retest`), 5,954 in all.
+    assert scan.PLANNED_BRIEFS == {"k1_combinations_unrun": 8, "ab1_absorption_retest": 195}
+    assert scan.trials_of(tmp_path) == (5_954, 5_954, 0)
 
     small = [(f"t{k}", "trial", 1) for k in range(30)]
     runlog.append_jsonl(tmp_path / runlog.INTENTS_FILE, [_intent("r1", "2026-12-02T10:00:00Z", small)])
-    assert scan.trials_of(tmp_path) == (5_759, 5_759, 30)
+    assert scan.trials_of(tmp_path) == (5_954, 5_954, 30)
 
-    # 5,800 more in another month: the log counts 5,830 over both months, which is more than the planned 5,759.
-    more = [("u", "control", 5_800)]
+    # 6,000 more in another month: the log counts 6,030 over both months, which is more than the planned 5,954.
+    more = [("u", "control", 6_000)]
     runlog.append_jsonl(tmp_path / runlog.INTENTS_FILE, [_intent("r2", "2027-01-05T10:00:00Z", more)])
-    assert scan.trials_of(tmp_path) == (5_830, 5_759, 5_830)
+    assert scan.trials_of(tmp_path) == (6_030, 5_954, 6_030)
 
 
 def test_e_without_a_brief_beyond_the_registry_n_is_the_52_of_the_registry(
@@ -819,7 +820,7 @@ def test_e_the_parts_of_the_planned_count_are_named() -> None:
             "xs2_flow_activity": 329,
             "k1_combinations": 53,
         },
-        {"k1_combinations_unrun": 8},
+        {"k1_combinations_unrun": 8, "ab1_absorption_retest": 195},
     )
 
 
