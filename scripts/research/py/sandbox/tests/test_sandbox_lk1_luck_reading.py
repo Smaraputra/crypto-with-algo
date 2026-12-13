@@ -1596,11 +1596,13 @@ def test_part_3_holds_the_day_counts_of_the_book_cells_and_the_report_those_of_t
     values[3, 3:9] = [2.0, 1.0, 4.0, 3.0, 6.0, 5.0]
     held[3, 3:9] = True
     books = dataclasses.replace(make_books(values, study=[0, 0, 0, 0]), held=held)
-    panel = make_panel(values, held=held, books=books)
+    # The cells of the panel are held on all 12 days, the book cells on 12, 10, 8 and 6 of them, so the two day counts
+    # differ and a Part 3 that counted the held days of the panel would be seen.
+    panel = make_panel(values, books=books)
 
     report = _report_of(panel)
 
-    # The held days of the four cells number 12, 10, 8 and 6, so sorted 6, 8, 10, 12. The linear rule puts the
+    # The held days of the four book cells number 12, 10, 8 and 6, so sorted 6, 8, 10, 12. The linear rule puts the
     # percentile p at position 3p: 0.15 gives 6 + 0.15 * 2 = 6.3, 0.75 gives 6 + 0.75 * 2 = 7.5, 1.5 gives
     # 8 + 0.5 * 2 = 9.0, 2.25 gives 10 + 0.25 * 2 = 10.5 and 2.85 gives 10 + 0.85 * 2 = 11.7.
     day = report["part3"]["dayCounts"]
@@ -1609,8 +1611,9 @@ def test_part_3_holds_the_day_counts_of_the_book_cells_and_the_report_those_of_t
     assert [day["p05"], day["p25"], day["p50"], day["p75"], day["p95"]] == pytest.approx(
         [6.3, 7.5, 9.0, 10.5, 11.7], abs=1e-12
     )
-    assert report["dayCounts"] == lk1.day_counts(panel.held)
-    assert report["dayCounts"] == day
+    # Every cell of the panel holds 12 days, so each figure of the report's own day counts is 12.
+    assert list(report["dayCounts"]) == DAY_COUNT_KEYS
+    assert list(report["dayCounts"].values()) == [12, 12.0, 12.0, 12.0, 12.0, 12.0, 12]
 
 
 def drift_panel(rng: np.random.Generator) -> lk1.Panel:
