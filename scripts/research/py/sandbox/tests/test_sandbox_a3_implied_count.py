@@ -21,6 +21,7 @@ and no seed of `sandbox/k1_seeds.py` or `sandbox/ab1_declaration.py`. The map:
 from __future__ import annotations
 
 import ast
+import dataclasses
 import importlib
 import json
 import stat
@@ -374,6 +375,33 @@ def test_load_series_returns_one_entry_per_trial_cell_with_a_series(root: Path) 
         assert kept[record_id]["timeframe"] == "1d"
         assert np.array_equal(kept[record_id]["days"], built.days)
         assert np.array_equal(kept[record_id]["drift_free"], built.drift_free)
+
+
+def test_load_series_keeps_the_cells_the_scan_calls_eligible_with_the_day_counts_of_the_scan_record(root: Path) -> None:
+    kept, _ = a3.load_series(root, STUDY, _run_id(root))
+
+    paths = scan.run_scan(root, STUDY, 4_500, now=lambda: sx.SCAN_NOW)
+
+    record = json.loads(paths[0].read_text(encoding="utf-8"))
+    eligible = {one["recordId"]: one for one in record["cells"] if one["status"] == "eligible"}
+    assert a3.read_scan_record(paths[0]) == (STUDY, _run_id(root))
+    assert eligible and list(kept) == list(eligible)
+    for record_id, entry in kept.items():
+        assert len(entry["days"]) == eligible[record_id]["series"]["days"]
+        assert entry["timeframe"] == eligible[record_id]["timeframe"]
+
+
+def test_a_run_that_did_not_plan_the_charged_records_of_the_registry_is_refused(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (pick,) = scan.complete_runs(root, LOGGED)
+    more = dataclasses.replace(pick, planned_configurations=pick.planned_configurations + 1)
+    other = dataclasses.replace(pick, planned_ids=frozenset({*pick.planned_ids, "x1-not-in-the-registry"}))
+
+    for changed in (more, other):
+        monkeypatch.setattr(scan, "complete_runs", lambda *args, changed=changed: [changed])
+        with pytest.raises(scan.ScanError, match="did not plan"):
+            a3.load_series(root, STUDY, _run_id(root))
 
 
 # 9. The command end to end

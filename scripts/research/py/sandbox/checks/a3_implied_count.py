@@ -10,15 +10,18 @@ the command refuses a path inside `--out-root` and an existing file, and writes 
 temporary file in the same folder and a rename.
 
 Two parts. `load_series` does what the first half of the scan's run evaluation does, call for call and in the same
-order, with the same refusals: it verifies the run, reloads what the run read and builds the daily series of every
-cell that has one. It judges no cell. `implied_count` is pure arithmetic on those series: the average pairwise
+order, with the same refusals, after the two checks the scan makes on the run it picks (the run planned the charged
+records of the registry): it verifies the run, reloads what the run read and builds the daily series of every cell
+that has one. It judges no cell. `implied_count` is pure arithmetic on those series: the average pairwise
 correlation `r` of the drift-free daily series of the cells on the days both hold, and the count
 `n_hat = r + (1 - r) * M` of Bailey and Lopez de Prado (2014), section A.3.
 
 Value discipline. No figure goes to the terminal: the command prints the path of the report and the line
 "count written", nothing else. A refusal prints one line "count refused: <reason>" to stderr and exits 2. Any other
 error prints "count failed: <type of the error>" with no message and no traceback, because the message of an error can
-hold a figure of the run, and exits 2. The report holds no record id and no value of a series.
+hold a figure of the run, and exits 2. The report holds no record id and no value of a series. A refusal line is
+the refusal of this command or of the study's reader, in the reader's own words: it can name a record id or a count
+of lines of the run, and it holds no value of a series.
 """
 
 from __future__ import annotations
@@ -64,6 +67,8 @@ def load_series(out_root: Path, study: str, run_id: str) -> tuple[dict[str, dict
     if len(picked) != 1:
         raise scan.ScanError("the run id is not the id of exactly one complete run of the study")
     run = picked[0]
+    if run.planned_configurations != spec.planned_cells or run.planned_ids != spec.charged_ids:
+        raise scan.ScanError("the run did not plan the charged records of the registry, so the scan would refuse it")
 
     run_dir = out_root / "runs" / spec.logged_name / run.run_id
     reader = importlib.import_module(spec.reader)
