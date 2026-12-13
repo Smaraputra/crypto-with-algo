@@ -31,9 +31,11 @@
  *                 read back out of FuturesMetric, so it can run on its own
  *                 after a metrics pass
  *
- * `bookTicker` is not supported: the bucket lists the prefix but serves no
- * files for UM futures (404 across 2022 to 2025, daily and monthly, checked
- * 2026-09-20). `aggTrades` is not supported here, at about 408 MB per
+ * `bookTicker` serves UM futures files only from 2023-05-16 to 2024-03-30
+ * (bucket listed 2026-10-07; the 404s of 2026-09-20 were probes outside that
+ * window, and no file exists from 2024-04 on). It is not supported here.
+ * Order-book work over other dates goes through `bookDepth`.
+ * `aggTrades` is not supported here, at about 408 MB per
  * symbol-month: it is streamed and folded into 5-minute taker flow buckets by
  * `scripts/ops/ingest-agg-flow.ts` instead.
  *
