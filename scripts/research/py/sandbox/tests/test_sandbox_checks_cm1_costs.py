@@ -329,6 +329,7 @@ def build_world(
     highs: dict[str, float] | None = None,
     quote_lines: dict[tuple[str, str], dict[str, Any]] | None = None,
     trade_lines: dict[tuple[str, str], dict[str, Any]] | None = None,
+    spot_lines: dict[tuple[str, str], dict[str, Any]] | None = None,
 ) -> Path:
     """The five pulls under `root`, by their ids. The standard world unless an argument changes a part of it."""
     days_of_quotes = STANDARD_QUOTE_DAYS if quote_days is None else quote_days
@@ -354,6 +355,7 @@ def build_world(
         root / quotes.SPOT_TRADES,
         quotes.SPOT_TRADES,
         {(coin, day): _trade_text(day, _spot_rows(), spot=True) for coin in spot_coins for day in DAYS},
+        lines=spot_lines,
     )
     assert spot_text  # the spot text of one day, kept so that the helper's output is read once in a failure
     _write_kline_pull(root / "um-1h", "um-1h", "1h", {("BTCUSDT", "2023-05"): _hour_text(skip_hour)})
@@ -452,6 +454,13 @@ def test_01_setup_files(std: Std) -> None:
     setup = _load(std.out, "setup.json")
     assert setup["commit"] == COMMIT
     assert len(setup["commit"]) == 40
+    # setup.json names the manifest of each of the five pulls by the sha256 of its bytes, so that a resume against a
+    # changed pull no longer matches it.
+    pull_ids = (quotes.QUOTES, quotes.FUTURES_TRADES, quotes.SPOT_TRADES, "um-1d", "um-1h")
+    assert sorted(setup["manifests"]) == sorted(pull_ids)
+    for pull_id in pull_ids:
+        manifest_bytes = (std.pulls / pull_id / "manifest.jsonl").read_bytes()
+        assert setup["manifests"][pull_id] == hashlib.sha256(manifest_bytes).hexdigest()
     assert setup["days"] == list(DAYS)
     assert len(setup["days"]) == 15
     assert setup["calendarDays"] == list(quotes.CALENDAR_DAYS)
@@ -572,6 +581,14 @@ def _case_revision_short(tmp_path: Path, patch: pytest.MonkeyPatch) -> tuple[Pat
     return build_world(tmp_path / "pulls"), []
 
 
+def _case_daily_zip_broken(tmp_path: Path, _patch: pytest.MonkeyPatch) -> tuple[Path, list[str]]:
+    # Every zip of the daily pull holds bytes that are no zip: the reader raises BadZipFile, which is no ValueError.
+    pulls_dir = build_world(tmp_path / "pulls")
+    for path in sorted((pulls_dir / "um-1d" / "zips").rglob("*.zip")):
+        path.write_bytes(b"not a zip")
+    return pulls_dir, []
+
+
 REFUSALS: dict[str, Callable[[Path, pytest.MonkeyPatch], tuple[Path, list[str]]]] = {
     "other_day_list": _case_other_day_list,
     "quote_without_trade": _case_quote_without_trade,
@@ -585,6 +602,7 @@ REFUSALS: dict[str, Callable[[Path, pytest.MonkeyPatch], tuple[Path, list[str]]]
     "quote_pull_missing": _case_quote_pull_missing,
     "revision_missing": _case_revision_missing,
     "revision_short": _case_revision_short,
+    "daily_zip_broken": _case_daily_zip_broken,
 }
 
 
@@ -857,6 +875,14 @@ def test_04_tables_by_bucket_and_hour_set(std: Std) -> None:
     assert counts["broken"] == 0
     assert counts["quoteOutOfDayRows"] == counts["quoteBadRows"] == counts["quoteLateRows"] == 0
     assert tables["partBCounts"]["unranked"]["tradeRows"] == 160
+    # The orders in no group over all 24 hours: each data hour holds one order of 300 USD per block, and every
+    # symbol-day has four blocks. Bucket 1-10 holds 10 symbol-days (10 x 4 = 40), the unranked row holds the five of
+    # NEWUSDT (5 x 4 = 20). The calm hours of the stressed days count here although they enter no hour set.
+    assert counts["otherOrders"] == 40
+    assert tables["partBCounts"]["unranked"]["otherOrders"] == 20
+    markdown = (std.out / "tables.md").read_text(encoding="utf-8")
+    counts_block = next(block for block in _blocks(markdown) if block[0] == "### Part B counts, Ranks 1-10")
+    assert [line for line in counts_block if line.startswith("|")][-1] == "| otherOrders | 40 |"
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -1130,21 +1156,29 @@ def test_09_the_check_is_written_before_the_first_spot_file_is_opened(
 
 QUOTE_KEY = "data/futures/um/daily/bookTicker/BTCUSDT/BTCUSDT-bookTicker-2023-06-15.zip"
 TRADE_KEY = "data/futures/um/daily/aggTrades/BTCUSDT/BTCUSDT-aggTrades-2023-06-15.zip"
+SPOT_KEY = "data/spot/daily/aggTrades/BTCUSDT/BTCUSDT-aggTrades-2023-06-15.zip"
 SEALED_ROW_OFFSET = EXPLORE_END_MS + 5_000 - quotes.day_start_ms("2023-06-15")
+SEALED_ROW_STAMP = EXPLORE_END_MS + 5_000
 
 
-@pytest.mark.parametrize("kind", ["quote_manifest", "trade_manifest", "trade_row"])
+@pytest.mark.parametrize("kind", ["quote_manifest", "trade_manifest", "trade_row", "quote_row", "spot_manifest"])
 def test_10_a_sealed_file_or_row_is_exit_3(kind: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     day = "2023-06-15"
     one = {"BTCUSDT": (day,)}
     sealed_line = {("BTCUSDT", day): {"lastTime": EXPLORE_END_MS}}
+    # The closing progress line before the stop. A futures world of one symbol-day stops its only task: 0 of 1 files.
+    # In the standard world BTCUSDT is the fourth of the ten sorted coins on the first of 15 days, so three spot tasks
+    # finished before it (ADAUSDT, AVAXUSDT, BNBUSDT) and the stage holds 15 x 10 = 150 tasks.
+    progress = r"stage futures: 0 of 1 files, \d+ s"
+    stage_lines = r"stage \w+: \d+ of \d+ files, \d+ s"
+    futures_stop = True
     if kind == "quote_manifest":
         pulls_dir = build_world(tmp_path / "pulls", quote_days=one, quote_lines=sealed_line)
         key = QUOTE_KEY
     elif kind == "trade_manifest":
         pulls_dir = build_world(tmp_path / "pulls", quote_days=one, trade_lines=sealed_line)
         key = TRADE_KEY
-    else:
+    elif kind == "trade_row":
         # The file holds a row stamped 5 s after the end of exploration while its manifest line claims a last time
         # inside the day: the row guard stops it.
         rows = [*_standard_rows(), (99, 100.0, 1.0, SEALED_ROW_OFFSET, False)]
@@ -1155,16 +1189,40 @@ def test_10_a_sealed_file_or_row_is_exit_3(kind: str, tmp_path: Path, capsys: py
             trade_lines={("BTCUSDT", day): {"lastTime": quotes.day_start_ms(day) + 1000}},
         )
         key = TRADE_KEY
+    elif kind == "quote_row":
+        # The quote file holds a row whose transaction time and event time are 5 s after the end of exploration while
+        # its manifest line claims a last time inside the day: the row guard stops it.
+        sealed_row = f"9,99.99,20.0,100.01,20.0,{SEALED_ROW_STAMP},{SEALED_ROW_STAMP}\n"
+        pulls_dir = build_world(
+            tmp_path / "pulls",
+            quote_days=one,
+            quote_text=lambda symbol, d: _quote_text(symbol, d) + sealed_row,
+            quote_lines={("BTCUSDT", day): {"lastTime": quotes.day_start_ms(day) + 1000}},
+        )
+        key = QUOTE_KEY
+    else:
+        # One spot file whose manifest line states a last time at the end of exploration. Every futures day and the
+        # check of Part D run first, so check.json exists and the tables do not.
+        pulls_dir = build_world(tmp_path / "pulls", spot_lines={("BTCUSDT", day): {"lastTime": EXPLORE_END_MS}})
+        key = SPOT_KEY
+        futures_stop = False
+        progress = rf"stage spot: {COINS.index('BTCUSDT')} of {len(DAYS) * len(COINS)} files, \d+ s"
+        stage_lines = r"stage \w+: (done|\d+ of \d+ files), \d+ s"
     out = tmp_path / "out"
     assert _run(pulls_dir, out) == 3
     captured = capsys.readouterr()
     assert captured.out == ""
-    # Progress lines of counts and seconds may come first. The stop is the last line and names the key.
+    # Progress lines of counts and seconds may come first. The stop is the last line and names the key. The line
+    # before it is the closing progress line of the stage that stopped, which does not count the failed task.
     err_lines = captured.err.splitlines()
     assert err_lines[-1] == f"sealed stop: {key}"
-    assert all(re.fullmatch(r"stage \w+: \d+ of \d+ files, \d+ s", line) for line in err_lines[:-1])
+    assert all(re.fullmatch(stage_lines, line) for line in err_lines[:-1])
+    assert re.fullmatch(progress, err_lines[-2])
     assert not (out / "tables.json").exists()
-    assert not (out / "check.json").exists()
+    if futures_stop:
+        assert not (out / "check.json").exists()
+    else:
+        assert (out / "check.json").exists()
 
 
 def test_10_b_an_error_that_is_not_a_sealed_stop_is_exit_4(
@@ -1184,6 +1242,8 @@ def test_10_b_an_error_that_is_not_a_sealed_stop_is_exit_4(
     err_lines = captured.err.splitlines()
     assert err_lines[-1] == f"error: {QUOTE_KEY}: ValueError"
     assert all(re.fullmatch(r"stage \w+: \d+ of \d+ files, \d+ s", line) for line in err_lines[:-1])
+    # The failed task is not counted as done.
+    assert re.fullmatch(r"stage futures: 0 of 1 files, \d+ s", err_lines[-2])
     assert not (out / "tables.json").exists()
 
 
@@ -1229,6 +1289,22 @@ def test_11_resume_gives_the_outputs_of_a_full_run(std: Std, tmp_path: Path, mon
     other.write_text("f" * 40 + "\n", encoding="utf-8")
     monkeypatch.setattr(cm1_costs, "REVISION_FILE", other)
     assert _run(std.pulls, partial, "--resume") == 2
+
+
+def test_11_b_resume_refuses_a_changed_manifest(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    pulls_dir = build_world(tmp_path / "pulls")
+    out = tmp_path / "out"
+    assert _run(pulls_dir, out) == 0
+    capsys.readouterr()
+    # One blank line is added to the manifest of the hourly pull. The pull still opens (a blank line is skipped), but
+    # setup.json names the sha256 of the manifest, so the setup of the resume differs from the stored one.
+    with (pulls_dir / "um-1h" / "manifest.jsonl").open("ab") as handle:
+        handle.write(b"\n")
+    assert _run(pulls_dir, out, "--resume") == 2
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert captured.err.startswith("bad input:")
+    assert "setup.json" in captured.err
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -1278,7 +1354,6 @@ def test_13_statement_has_the_lines_of_the_form_and_no_other(std: Std) -> None:
     by_day = _load(std.out, "setup.json")["stressedHoursByDay"]
     assert sum(by_day[day] for day in quotes.STRESSED_DAYS) == 3
     assert sum(by_day[day] for day in quotes.CALENDAR_DAYS) == 1
-    assert "all days in force" not in text
     # Bucket 1-10, calm: 3 symbols and 22 orders in the 1,000 USD group (22 calm blocks, one such order each), 3
     # symbols is below 5 so the per-order figures read too few. The hourly view enters 22 symbol-hours: 11 at 1.0 +
     # 50 = 51.0 (BTCUSDT), 7 at 52.0 (ADAUSDT), 4 at 53.0 (AAAUSDT). Position 0.5 x 21 = 10.5 lies between the
@@ -1382,7 +1457,6 @@ def test_15_every_table_has_its_heading_and_its_notes(std: Std) -> None:
     assert seen == {"Part A": 17, "Part B2": 17, "Part B counts": 17, "Part B": 17, "Hourly view": 16, "Part D": 11}
     # A value that is not a number reads n/a and a figure has three decimals.
     assert "| Half-spread p50 (bp) | 1.000 | 1.000 | 1.000 |" in text.splitlines()
-    assert "| 26-50" not in text
     block = next(block for block in blocks if block[0] == "### Part A, Ranks 26-50")
     assert "| Half-spread p50 (bp) | n/a | n/a | n/a |" in block
 
@@ -1421,3 +1495,50 @@ def test_16_median_notional_is_in_usd_not_a_tenth_of_it(std: Std) -> None:
     assert cost["symbols"] == 3
     assert cost["medianOfMedians"] == 2.0
     assert cost["tooFew"] is True  # three symbols
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# 17. counts.json
+# ---------------------------------------------------------------------------------------------------------------------
+
+
+def test_17_counts_json_layout_and_values(std: Std) -> None:
+    text = (std.out / "counts.json").read_text(encoding="utf-8")
+    counts = json.loads(text)
+    # The keys stand in sorted order at every level, as the file writes them.
+    assert list(counts) == ["partD", "rows", "schema"]
+    assert counts["schema"] == cm1_costs.SCHEMA
+    assert list(counts["partD"]) == list(COINS)
+    # 6 rank rows and 10 coin rows, and no row for the unranked symbols.
+    expected_rows = sorted([*(f"rank:{name}" for name in cm1_stats.BUCKET_NAMES), *(f"coin:{coin}" for coin in COINS)])
+    assert len(expected_rows) == 16
+    assert list(counts["rows"]) == expected_rows
+    assert "unranked" not in counts["rows"]
+    sets = ["calm", "stressed", "stressedCalendar"]
+    for leaves in (*counts["rows"].values(), *counts["partD"].values()):
+        assert list(leaves) == sets
+    # One leaf per line: (10 coins + 16 rows) x 3 hour sets = 78 lines that open with a set name.
+    leaf_lines = [line for line in text.splitlines() if line.startswith(tuple(f'"{name}":' for name in sets))]
+    assert len(leaf_lines) == 78
+    assert not list(std.out.rglob("*.tmp"))
+
+    calm = counts["rows"]["rank:1-10"]["calm"]
+    assert list(calm) == ["b2", "partA", "partB"]
+    # The figures of test 4: half-spreads of 1,000, 2,000 and 3,000 thousandths in force 3,311, 2,107 and 1,204 times.
+    assert calm["partA"]["halfSpread"] == {"values": [1000, 2000, 3000], "counts": [3311, 2107, 1204]}
+    # Group 100, per calm block the orders F 99.98, A 100.00, E 100.02 and B 150.00 USD (9,998, 10,000, 10,002 and
+    # 15,000 cents), 22 calm blocks. Costs as in test 16: A 0, E and F 2,000, B 2,500,000 thousandths, so 22, 44 and 22.
+    assert calm["partB"]["100"]["notionalCents"] == {
+        "values": [9998, 10000, 10002, 15000],
+        "counts": [22, 22, 22, 22],
+    }
+    assert calm["b2"]["100"]["cost"] == {"values": [0, 2000, 2500000], "counts": [22, 44, 22]}
+
+
+def test_18_compaction_does_not_change_a_figure(std: Std, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Merging value counts is exact, so compacting the pools after every second part gives the same bytes.
+    monkeypatch.setattr(cm1_costs, "_COMPACT_AT", 2)
+    out = tmp_path / "compact"
+    assert _run(std.pulls, out) == 0
+    for name in ("tables.json", "counts.json", "hourly.csv", "tables.md", "statement.md"):
+        assert (out / name).read_bytes() == (std.out / name).read_bytes(), name

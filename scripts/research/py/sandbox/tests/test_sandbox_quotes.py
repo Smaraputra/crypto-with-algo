@@ -13,7 +13,7 @@ from typing import Any
 import numpy as np
 import pytest
 
-from sandbox import EXPLORE_END_MS, HISTORY_END, HISTORY_END_MS, bars
+from sandbox import EXPLORE_END_MS, HISTORY_END, HISTORY_END_MS, bars, quotes
 from sandbox.quotes import (
     FUTURES_TRADES,
     LAYOUTS,
@@ -702,3 +702,42 @@ def test_36_a_whole_number_beyond_int64_is_refused(tmp_path: Path, update_id: st
     text = "\n".join([QUOTE_HEADER, _qline(1, 100, 2, 101, 3, 1000), f"{update_id},100,2,101,3,{stamp},{stamp}"]) + "\n"
     with pytest.raises(SampleError):
         read_quote_day(_one_file(tmp_path, QUOTES, text))
+
+
+def test_40_guard_refuses_a_time_column_that_is_not_int64(tmp_path: Path) -> None:
+    file = _quote_file(tmp_path, [(1, 100, 2, 101, 3, 1000), (2, 100, 2, 101, 3, 2000)])
+    assert gate_file(file)
+    # The bid is read as float64. A guarded column of that type could hold a NaN that hides a sealed time, so the
+    # file is refused before the guard reads it.
+    with pytest.raises(SampleError, match="time column bid"):
+        list(
+            quotes.read_chunks(
+                file, quotes._QUOTE_NAMES, quotes._QUOTE_DTYPES, "transaction_time", 1000, guarded=("bid",)
+            )
+        )
+
+
+def test_41_a_quote_is_stamped_by_its_transaction_time(tmp_path: Path) -> None:
+    def line(uid: int, bid: int, ask: int, transaction: int, event: int) -> str:
+        return f"{uid},{bid},2,{ask},3,{DAY_START + transaction},{DAY_START + event}"
+
+    # Each event time is its transaction time plus 700 ms.
+    text = "\n".join([QUOTE_HEADER, line(1, 99, 101, 1500, 2200), line(2, 98, 102, 4000, 4700)]) + "\n"
+    queries = DAY_START + np.array([2000, 4500], dtype=np.int64)
+    qd = read_quote_day(_one_file(tmp_path, QUOTES, text), queries)
+    assert qd.rows == 2
+    assert (qd.out_of_day_rows, qd.bad_rows, qd.late_rows) == (0, 0, 0)
+    # The quote before each query, by transaction time: 1,500 is before 2,000 and 4,000 is before 4,500. By event
+    # time the first query (2,000 before 2,200) would find no quote and the second (4,500 before 4,700) would find
+    # row 1.
+    assert qd.q_time.tolist() == [DAY_START + 1500, DAY_START + 4000]
+    assert qd.q_bid.tolist() == [99.0, 98.0]
+    assert qd.q_ask.tolist() == [101.0, 102.0]
+    # A row stamped at 1,500 ms is in force from second 2 on (1,500 ms is at or before 2,000 ms), and a row stamped at
+    # 4,000 ms from second 4 on. Seconds 0 and 1 hold no quote. By event time second 2 would hold none.
+    assert qd.sec_time[:2].tolist() == [-1, -1]
+    assert qd.sec_time[2] == DAY_START + 1500
+    assert qd.sec_time[3] == DAY_START + 1500
+    assert qd.sec_time[4] == DAY_START + 4000
+    assert qd.sec_bid[2] == 99.0
+    assert qd.sec_bid[4] == 98.0

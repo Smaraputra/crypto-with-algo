@@ -394,10 +394,12 @@ def _part_a_arrays() -> tuple[np.ndarray, ...]:
     sec_bid[10], sec_ask[10] = 100.0, 100.0
     sec_bid_qty[10], sec_ask_qty[10] = 1.0, 1.0
     # Second 3,611 (hour 1): a quote stamped 300,001 ms before it, older than 300 seconds. Hour 1 is used so that
-    # the stamp stays inside the day and is not read as "no quote" (a negative stamp).
+    # the stamp stays inside the day and is not read as "no quote" (a negative stamp). Its sizes are 20 and 20, so
+    # 99.9 x 20 = 1,998 USD and 100.1 x 20 = 2,002 USD would fit the 100 and the 1,000 USD sizes if a stale second
+    # counted as in force.
     sec_time[3611] = times[3611] - 300_001
     sec_bid[3611], sec_ask[3611] = 99.9, 100.1
-    sec_bid_qty[3611], sec_ask_qty[3611] = 1.0, 1.0
+    sec_bid_qty[3611], sec_ask_qty[3611] = 20.0, 20.0
     # Second 7,200 (hour 2): bid 100 and ask 100.5, sizes 0.4 and 0.4 (40 USD and 40.2 USD).
     sec_time[7200] = times[7200]
     sec_bid[7200], sec_ask[7200] = 100.0, 100.5
@@ -422,6 +424,9 @@ def test_part_a_hours() -> None:
     expected_room[0] = [10, 10, 0]  # 1,999.8 and 2,000.2 USD fit 100 and 1,000, not 10,000. Hour 2 holds 40 USD.
     assert result.room_counts.dtype == np.int64
     assert np.array_equal(result.room_counts, expected_room)
+    # Hour 1 holds only the stale second, which has room for 100 and 1,000 USD but is not in force, so it is not
+    # counted at any size.
+    assert result.room_counts[1].tolist() == [0, 0, 0]
 
     assert len(result.spread_counts) == 24
     # Hour 0: (100.01 - 99.99) / 200 x 10,000 = 1.0 basis point, 1,000 thousandths, ten times.
@@ -557,6 +562,75 @@ def test_part_b_hours() -> None:
     assert result.quote_state_counts[2:].sum() == 0
 
 
+def test_part_b_hours_crossed_quote_gives_no_cost() -> None:
+    start = day_start_ms(DAY)
+    time = start + np.array([10, 20, 30], dtype=np.int64)
+    # Three buy orders in hour 0, all in group 0 (50 to 200 USD), each with its quote stamped 5 ms before it.
+    # (a) 1 fill, 100.0 USD, quote 99.9 and 100.1, in force. (g) 2 fills, 100.2 USD, vwap 100.2, quote 100.0 and 100.0,
+    # bid equal to ask. (h) 2 fills, 100.2 USD, vwap 100.2, quote 100.1 and 99.9, bid above ask.
+    result = part_b_hours(
+        time=time,
+        side=np.array([1, 1, 1], dtype=np.int64),
+        fills=np.array([1, 2, 2], dtype=np.int64),
+        notional=np.array([100.0, 100.2, 100.2]),
+        first_price=np.full(3, 100.0),
+        vwap=np.array([100.0, 100.2, 100.2]),
+        q_time=time - 5,
+        q_bid=np.array([99.9, 100.0, 100.1]),
+        q_ask=np.array([100.1, 100.0, 99.9]),
+        day_start_ms=start,
+    )
+    # Three orders in hour 0 group 0, two of them with two or more fills.
+    assert result.orders[0].tolist() == [3, 0, 0]
+    assert result.walked[0].tolist() == [2, 0, 0]
+    # (a) is code 0, (g) and (h) are code 2: one in force, none without a quote, two crossed, none stale.
+    assert result.quote_state_counts[0, 0].tolist() == [1, 0, 2, 0]
+    # Walks: (a) has one fill, so 0. (g) and (h) are |100.2 - 100| / 100 x 10,000 = 0.2 / 100 x 10,000 = 20.0 basis
+    # points, 20,000 thousandths each: the value 0 once and the value 20,000 twice.
+    assert result.walk_counts[0][0][0].tolist() == [0, 20000]
+    assert result.walk_counts[0][0][1].tolist() == [1, 2]
+    # Costs: only (a) has one, mid (99.9 + 100.1) / 2 = 100, so +1 x (100 - 100) / 100 x 10,000 = 0. A cost mask that
+    # kept the crossed quotes would add 20,000 twice (mid 100 for both (g) and (h), +1 x (100.2 - 100) / 100 x 10,000).
+    assert result.cost_counts[0][0][0].tolist() == [0]
+    assert result.cost_counts[0][0][1].tolist() == [1]
+
+
+def test_part_a_hours_refuses_a_quote_stamped_after_its_second() -> None:
+    arrays = list(_part_a_arrays())
+    sec_time = arrays[0].copy()
+    times = arrays[5]
+    # Second 5 carries a quote stamped 1 ms after that second.
+    sec_time[5] = times[5] + 1
+    arrays[0] = sec_time
+    with pytest.raises(ValueError):
+        part_a_hours(*arrays)
+
+
+def test_part_b_hours_refuses_a_quote_stamped_after_its_order() -> None:
+    arrays = _part_b_arrays()
+    q_time = arrays["q_time"].copy()  # type: ignore[attr-defined]
+    q_time[0] = arrays["time"][0] + 1  # type: ignore[index]
+    arrays["q_time"] = q_time
+    with pytest.raises(ValueError):
+        part_b_hours(**arrays)  # type: ignore[arg-type]
+
+
+def test_part_b_hours_refuses_a_quote_stamped_at_its_order() -> None:
+    arrays = _part_b_arrays()
+    q_time = arrays["q_time"].copy()  # type: ignore[attr-defined]
+    q_time[0] = arrays["time"][0]  # type: ignore[index]
+    arrays["q_time"] = q_time
+    with pytest.raises(ValueError):
+        part_b_hours(**arrays)  # type: ignore[arg-type]
+    # One millisecond before the order is strictly before it: order (a) is in force, as is (b), so hour 0 group 0
+    # holds two orders with code 0.
+    q_time = q_time.copy()
+    q_time[0] = arrays["time"][0] - 1  # type: ignore[index]
+    arrays["q_time"] = q_time
+    result = part_b_hours(**arrays)  # type: ignore[arg-type]
+    assert result.quote_state_counts[0, 0].tolist() == [2, 0, 0, 0]
+
+
 def test_part_b_hours_order_at_the_end_of_the_day_raises() -> None:
     arrays = _part_b_arrays()
     time = arrays["time"].copy()  # type: ignore[attr-defined]
@@ -671,6 +745,9 @@ def test_median_of_medians() -> None:
     # The finite entries 1.0, 3.0 and 2.0 have the median 2.0.
     assert median_of_medians(np.array([1.0, math.nan, 3.0, 2.0])) == pytest.approx(2.0, abs=1e-12)
     assert math.isnan(median_of_medians(np.array([math.nan, math.nan])))
+    # The finite entries 1, 2, 3 and 4 have the linear median (2 + 3) / 2 = 2.5. The lower-value rule of the pooled
+    # quantiles would give 2.0.
+    assert median_of_medians(np.array([1.0, math.nan, 2.0, 3.0, 4.0])) == pytest.approx(2.5, abs=1e-12)
 
 
 # 19. median_notional_usd

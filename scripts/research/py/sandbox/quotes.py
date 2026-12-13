@@ -319,7 +319,8 @@ def read_chunks(
     `names` ends with the name "extra". A chunk with a value in "extra" is refused: the row had too many fields. A
     row with too few fields leaves a whole-number column missing, which the parser refuses. A column named in
     `required` may hold no missing value. The sealed guard reads `time_name` and every column named in `guarded`,
-    and a row counts once whichever of them is sealed. A whole-number or decimal column that the parser returns in
+    and a row counts once whichever of them is sealed. The time column and every guarded column must be read as
+    int64, else the file is refused before the guard. A whole-number or decimal column that the parser returns in
     another type is refused.
 
     This function does not gate the file. `read_quote_day` and `sandbox.taker_orders.read_trades` call `gate_file`
@@ -339,6 +340,11 @@ def read_chunks(
             ) as reader:
                 for chunk in reader:
                     arrays = {name: chunk[name].to_numpy() for name in names if name != "extra"}
+                    for name in (time_name, *guarded):
+                        if arrays[name].dtype != np.dtype("int64"):
+                            raise SampleError(
+                                f"{file.key}: time column {name} was read as {arrays[name].dtype}, not int64"
+                            )
                     stamps = arrays[time_name]
                     for name in guarded:
                         stamps = np.maximum(stamps, arrays[name])

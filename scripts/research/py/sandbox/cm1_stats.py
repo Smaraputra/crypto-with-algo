@@ -469,7 +469,10 @@ def part_b_hours(
     q_ask: object,
     day_start_ms: int,
 ) -> PartBHours:
-    """Parts B and B2 of one symbol-day from the arrays of an `Orders` and the quote before each order."""
+    """Parts B and B2 of one symbol-day from the arrays of an `Orders` and the quote before each order.
+
+    The quote of an order must be stamped strictly before it, and one stamped at or after it raises `ValueError`.
+    """
     t = _int64_array("time", time)
     sides = _int64_array("side", side)
     fill_counts = _int64_array("fills", fills)
@@ -496,6 +499,8 @@ def part_b_hours(
     hour = (t - int(day_start_ms)) // HOUR_MS
     if ((hour < 0) | (hour >= HOURS)).any():
         raise ValueError("an order is stamped outside the day")
+    if (quote_times >= t).any():
+        raise ValueError("a quote is stamped at or after its order")
     state_all = quote_state(quote_times, bids, asks, t)
     group_all = size_group(amounts)
     in_group = group_all >= 0

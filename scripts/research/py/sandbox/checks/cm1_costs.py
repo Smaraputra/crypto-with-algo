@@ -2,7 +2,7 @@
 
 The command opens the five pulls, runs every symbol-day of the quote pull and every spot day of the ten signal
 coins, keeps what CM1 says is kept, and writes the tables and the statement in CM1's fixed form. It scores no rule,
-computes no return, states no count of trials and counts nothing toward N. Build brief 42f (draft 2) governs.
+computes no return, states no count of trials and counts nothing toward N. Build briefs 42f (draft 2) and 42g govern.
 
     python -m sandbox.checks.cm1_costs --pulls DIR --out DIR [--workers N] [--resume]
 
@@ -23,7 +23,9 @@ import math
 import os
 import sys
 import time
-from collections.abc import Callable, Mapping, Sequence
+import zipfile
+import zlib
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ProcessPoolExecutor, wait
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -107,8 +109,9 @@ SENTENCE = (
 )
 STATEMENT_LAST_LINE = "The full tables are in tables.md."
 
-_COMPACT_AT = 512
+_COMPACT_AT = 16
 _PROGRESS_EVERY = 100
+OTHER_ORDERS = "otherOrders"  # the orders in no size group over all 24 hours, kept beside the reader counts
 
 ValueCounts = cm1_stats.ValueCounts
 
@@ -576,7 +579,7 @@ def _rank_rows(
 
 
 def _build_setup(args: argparse.Namespace) -> tuple[Setup, str]:
-    """Stage 1: the setup and the commit. A refusal is a `BadInput`, `ValueError`, `OSError` or `KeyError`."""
+    """Stage 1: the setup and the commit. A refusal is a `BadInput` or an error of reading a pull (see `main`)."""
     if args.workers < 1:
         raise BadInput("--workers must be at least 1")
     out = Path(args.out)
@@ -656,9 +659,15 @@ def _build_setup(args: argparse.Namespace) -> tuple[Setup, str]:
     for day in days:
         start = (quotes.day_start_ms(day) - first_ms) // cm1_stats.HOUR_MS
         stressed_by_day[day] = int(flags[start : start + cm1_stats.HOURS].sum())
+    # The sha256 of each pull's manifest, so that a resume against a changed pull no longer matches setup.json.
+    manifests = {
+        pull_id: quotes.file_sha256(root / pull_id / "manifest.jsonl")
+        for pull_id in (QUOTE_PULL, FUTURES_PULL, SPOT_PULL, DAILY_PULL, HOURLY_PULL)
+    }
     document = {
         "schema": SCHEMA,
         "commit": commit,
+        "manifests": manifests,
         "days": list(days),
         "calendarDays": [day for day in days if day in quotes.CALENDAR_DAYS],
         "droppedStressed": dropped,
@@ -720,7 +729,10 @@ def _run_stage(
     workers: int,
     started: float,
 ) -> list[dict[str, Any]]:
-    """Run the tasks whose output does not exist yet. Returns the failures: after the first one no task starts."""
+    """Run the tasks whose output does not exist yet. Returns the failures: after the first one no task starts.
+
+    A task that failed is not counted as done. A worker process that dies is a failure of its own.
+    """
     total = len(tasks)
     todo = [task for task in tasks if not Path(task["path"]).exists()]
     done = total - len(todo)
@@ -728,10 +740,10 @@ def _run_stage(
     if workers == 1:
         for task in todo:
             result = function(task)
-            done += 1
             if result["status"] != "ok":
                 failures.append(result)
                 break
+            done += 1
             if done % _PROGRESS_EVERY == 0:
                 _progress(stage, done, total, started)
     else:
@@ -749,13 +761,17 @@ def _run_stage(
                     break
                 finished, running = wait(running, return_when=FIRST_COMPLETED)
                 for future in finished:
-                    result = future.result()
-                    done += 1
+                    try:
+                        result = future.result()
+                    except Exception as exc:
+                        result = _result("error", "a worker process", type(exc).__name__)
                     if result["status"] != "ok":
                         failures.append(result)
                         stopped = True
-                if done % _PROGRESS_EVERY == 0:
-                    _progress(stage, done, total, started)
+                        continue
+                    done += 1
+                    if done % _PROGRESS_EVERY == 0:
+                        _progress(stage, done, total, started)
     _progress(stage, done, total, started)
     return failures
 
@@ -1112,6 +1128,83 @@ def _spot_tables(acc: _SpotAcc, usable: bool) -> tuple[dict[str, Any], dict[str,
     return table, counts
 
 
+def _count_leaves(
+    tables: dict[str, Any],
+    cells: dict[tuple[str, str], _CellAcc],
+    spot_cells: dict[tuple[str, str], _SpotAcc],
+    check: Mapping[str, Mapping[str, Any]],
+    coins: Sequence[str],
+    rows: Sequence[str],
+) -> Iterator[tuple[str, str, str, dict[str, Any]]]:
+    """Fill the tables cell by cell and yield each counts leaf as (section, name, set, leaf), in sorted key order.
+
+    A cell is taken out of its dict before its tables are built, so that its pools are freed once its leaf is written.
+    The unranked row keeps no counts and yields no leaf.
+    """
+    for coin in sorted(coins):
+        tables["partD"][coin] = {}
+        for name in sorted(SET_NAMES):
+            table, leaf = _spot_tables(spot_cells.pop((coin, name)), bool(check[coin]["usable"]))
+            tables["partD"][coin][name] = table
+            yield "partD", coin, name, leaf
+            del leaf
+    for row in sorted(rows):
+        for section in ("partA", "partB", "b2"):
+            tables[section][row] = {}
+        if row != UNRANKED:
+            tables["hourly"][row] = {}
+        for name in sorted(SET_NAMES):
+            part_a, part_b, b2, hourly, leaf = _cell_tables(cells.pop((row, name)))
+            tables["partA"][row][name] = part_a
+            tables["partB"][row][name] = part_b
+            tables["b2"][row][name] = b2
+            if row != UNRANKED:
+                tables["hourly"][row][name] = hourly
+                yield "rows", row, name, leaf
+            del leaf
+
+
+def _write_counts(path: Path, leaves: Iterable[tuple[str, str, str, dict[str, Any]]]) -> None:
+    """Write counts.json one leaf at a time under a temporary name and rename it when complete.
+
+    The layout is `{"partD": {coin: {set: leaf}}, "rows": {row: {set: leaf}}, "schema": ...}`. The keys are sorted at
+    every level and each leaf is one line, so the file parses with `json.loads` and its text does not depend on the
+    order of work. The leaves must arrive in sorted order of (section, name, set).
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + ".tmp")
+    section: str | None = None
+    name: str | None = None
+    last: tuple[str, str, str] | None = None
+    with temporary.open("w", encoding="utf-8", newline="\n") as handle:
+        handle.write("{")
+        for next_section, next_name, set_name, leaf in leaves:
+            key = (next_section, next_name, set_name)
+            if last is not None and key <= last:
+                raise ValueError("the counts leaves are not in sorted order")
+            last = key
+            if (next_section, next_name) == (section, name):
+                handle.write(",")
+            else:
+                if name is not None:
+                    handle.write("\n}")
+                if next_section != section:
+                    if section is not None:
+                        handle.write("\n},")
+                    handle.write("\n" + json.dumps(next_section) + ":{")
+                else:
+                    handle.write(",")
+                handle.write("\n" + json.dumps(next_name) + ":{")
+            handle.write("\n" + json.dumps(set_name) + ":")
+            handle.write(json.dumps(leaf, sort_keys=True, separators=(",", ":")))
+            section, name = next_section, next_name
+            del leaf
+        if name is not None:
+            handle.write("\n}\n},")
+        handle.write("\n" + json.dumps("schema") + ":" + json.dumps(SCHEMA) + "\n}\n")
+    os.replace(temporary, path)
+
+
 def _stage_tables(out: Path, setup: Setup, check: Mapping[str, Mapping[str, Any]], started: float) -> None:
     """Stage 5: the tables and the statement, built from the stored files only."""
     flags = _read_hour_flags(out / "hours.csv")
@@ -1120,7 +1213,7 @@ def _stage_tables(out: Path, setup: Setup, check: Mapping[str, Mapping[str, Any]
     coin_set = frozenset(setup.coins)
     rows = _row_keys(setup.coins)
     cells = {(row, name): _CellAcc(counts_only=row == UNRANKED) for row in rows for name in SET_NAMES}
-    row_counts = {row: dict.fromkeys(COUNT_NAMES, 0) for row in rows}
+    row_counts = {row: dict.fromkeys((*COUNT_NAMES, OTHER_ORDERS), 0) for row in rows}
     hourly_lines = ["symbol,day,hour,bucket,set,group,spreadMedian,walkMedian,orders,secondsInForce"]
 
     for day, symbol in setup.symbol_days:
@@ -1132,6 +1225,7 @@ def _stage_tables(out: Path, setup: Setup, check: Mapping[str, Mapping[str, Any]
         for row in members:
             for name in COUNT_NAMES:
                 row_counts[row][name] += record.counts[name]
+            row_counts[row][OTHER_ORDERS] += int(record.part_b.other_orders.sum())
         for name in SET_NAMES:
             view = _view(record, masks[day][name])
             if view is None:
@@ -1182,33 +1276,10 @@ def _stage_tables(out: Path, setup: Setup, check: Mapping[str, Mapping[str, Any]
         "partD": {},
         "partDCheck": check,
     }
-    counts_doc: dict[str, Any] = {"partA": {}, "partB": {}, "b2": {}, "partD": {}}
-    for row in rows:
-        for section in ("partA", "partB", "b2"):
-            tables[section][row] = {}
-            counts_doc[section][row] = {}
-        if row != UNRANKED:
-            tables["hourly"][row] = {}
-        for name in SET_NAMES:
-            part_a, part_b, b2, hourly, counts = _cell_tables(cells[(row, name)])
-            tables["partA"][row][name] = part_a
-            tables["partB"][row][name] = part_b
-            tables["b2"][row][name] = b2
-            if row != UNRANKED:
-                tables["hourly"][row][name] = hourly
-                counts_doc["partA"][row][name] = counts["partA"]
-                counts_doc["partB"][row][name] = counts["partB"]
-                counts_doc["b2"][row][name] = counts["b2"]
-    for coin in setup.coins:
-        tables["partD"][coin] = {}
-        counts_doc["partD"][coin] = {}
-        for name in SET_NAMES:
-            table, counts = _spot_tables(spot_cells[(coin, name)], bool(check[coin]["usable"]))
-            tables["partD"][coin][name] = table
-            counts_doc["partD"][coin][name] = counts
-
+    # Each cell is turned into its tables and its counts leaf one at a time. The leaf goes to counts.json at once and
+    # the cell is dropped, so that no more than one leaf exists as Python lists at any time.
+    _write_counts(out / "counts.json", _count_leaves(tables, cells, spot_cells, check, setup.coins, rows))
     _write_text(out / "tables.json", _json_text(tables))
-    _write_text(out / "counts.json", _json_text(counts_doc))
     _write_text(out / "hourly.csv", "\n".join(hourly_lines) + "\n")
     _write_text(out / "tables.md", _tables_md(tables, setup.coins))
     _write_text(out / "statement.md", _statement_text(tables, setup.coins))
@@ -1325,7 +1396,7 @@ def _tables_md(tables: Mapping[str, Any], coins: Sequence[str]) -> str:
                 rows_b += [_row(f"{name} USD: walk {lv} (bp)", part_b, _get(key, "walk", lv)) for lv in LEVEL_KEYS]
             rows_b.append(_row("Orders in no group", part_b, _get("otherOrders")))
         _table(lines, f"Part B, {label}", set_header, rows_b, [NOTE_BIAS, NOTE_STRESSED])
-        count_rows = [[name, _fmt(tables["partBCounts"][row][name])] for name in COUNT_NAMES]
+        count_rows = [[name, _fmt(tables["partBCounts"][row][name])] for name in (*COUNT_NAMES, OTHER_ORDERS)]
         _table(lines, f"Part B counts, {label}", ["Count over all hours", "Value"], count_rows, [NOTE_BIAS])
 
         rows_c = []
@@ -1485,7 +1556,16 @@ def main(argv: Sequence[str] | None = None) -> int:
     except BadInput as exc:
         print(f"bad input: {_one_line(exc)}", file=sys.stderr)
         return EXIT_BAD_INPUT
-    except (ValueError, OSError, KeyError) as exc:
+    except (
+        ValueError,
+        OSError,
+        KeyError,
+        zipfile.BadZipFile,
+        zlib.error,
+        EOFError,
+        ArithmeticError,
+        RuntimeError,
+    ) as exc:
         print(f"bad input: {type(exc).__name__}: {_one_line(exc)}", file=sys.stderr)
         return EXIT_BAD_INPUT
     try:
