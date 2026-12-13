@@ -23,11 +23,17 @@ Value discipline. No figure goes to the terminal: the command prints the path of
 error prints "reading failed: <type of the error>" with no message and no traceback, because the message of an error
 can hold a figure of the run, and exits 2. A refusal line is the refusal of this command or of the study's reader, in
 the reader's own words: it can name a record id or a count of lines of the run, and it holds no value of a series. The
-report holds no entry id, no record id and no value of a single cell or a single entry. Every row of a table is the
-pool of at least `MIN_ENTRIES` cells that put a figure into it, or of none. The command refuses a run with fewer
-complete entries than that in all, a run where a timeframe has some complete entries but fewer than that (the group
-`all` less the other timeframes would show them alone), and a run where an exit of a timeframe has figures of some
-cells but of fewer than that. A timeframe with no complete entry gets its counts and no tables.
+report holds no entry id, no record id and no row of a single cell or a single entry.
+
+What that means, and what it does not. The command refuses a run with fewer than `MIN_ENTRIES` complete entries in
+all, and a run where a timeframe has some complete entries but fewer than that (the group `all` less the other
+timeframes would show them alone). It also refuses a run where, in a timeframe, the trades of an exit, or one of its
+three daily series, or one of the three difference series of a pair, come from some cells or entries but from fewer
+than `MIN_ENTRIES`. So the trade count, the bars held, the held share and every mean and interval is the pool of at
+least `MIN_ENTRIES` contributors, or of none, in each timeframe and so in `all`. A timeframe with no complete entry
+gets its counts and no tables. This is a rule about the form of the report, not a guard against inference: the cells
+of the run are open to every seat. A pooled count can be small (one trade of an exit kind is one trade of one cell),
+and `entriesAboveZero` of zero or of all entries tells the sign of each entry, as the reading plan prescribes it.
 """
 
 from __future__ import annotations
@@ -242,9 +248,25 @@ def _bps(value: float | None) -> float | None:
     return None if value is None else _number(value * BPS)
 
 
-def _shows(cell: Mapping[str, Any]) -> bool:
-    """Whether a cell puts a figure into a table: it has a trade, or a day whose value is not zero."""
-    return len(cell["holds"]) > 0 or bool(np.any(cell["f"])) or bool(np.any(cell["c"]))
+def _alone(entries: Sequence[Mapping[str, Mapping[str, Any]]], least: int) -> str | None:
+    """What the tables of these entries would take from fewer than `least` contributors, or None.
+
+    Counted per figure: the cells of an exit that have a trade, the cells of an exit whose daily series of one
+    quantity holds a value that is not zero, and the entries whose difference series of a pair does. A count of zero
+    is a row of no contributor and is allowed.
+    """
+    for exit_id in EXITS:
+        cells = [entry[exit_id] for entry in entries]
+        counts = [sum(1 for cell in cells if len(cell["holds"]) > 0)]
+        counts += [sum(1 for cell in cells if bool(np.any(cell[key]))) for _, key in QUANTITIES]
+        if any(0 < count < least for count in counts):
+            return "an exit of a timeframe has figures of too few cells to show no cell alone"
+    for first, second in PAIRS:
+        for _, key in QUANTITIES:
+            count = sum(1 for entry in entries if bool(np.any(_difference(entry[first], entry[second], key)[1])))
+            if 0 < count < least:
+                return "a pair of a timeframe has differences of too few entries to show no entry alone"
+    return None
 
 
 def _exit_row(cells: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
@@ -316,9 +338,10 @@ def reading(
 
     Pure: no file is read. Raises `scan.ScanError` on a cell that is not as `load_cells` returns it, on two cells with
     the same entry, timeframe and exit, when no entry has a cell for every exit, and when fewer than `min_entries`
-    entries do. It also raises when a timeframe has complete entries but fewer than `min_entries`, and when an exit of
-    a timeframe has cells that put a figure into its row but fewer than `min_entries` of them: a row is the pool of at
-    least `min_entries` such cells or of none, in every timeframe and so in `all`, and no group less the others shows
+    entries do. It also raises when a timeframe has complete entries but fewer than `min_entries`, and when a figure
+    of a timeframe would come from some contributors but from fewer than `min_entries` (`_alone`): the trades of an
+    exit, one of its daily series, or a difference series of a pair. Each such figure is then the pool of at least
+    `min_entries` contributors or of none, in every timeframe and so in `all`, and no group less the others shows
     fewer. A timeframe with no complete entry gets its counts and no tables. The command reads with `MIN_ENTRIES`. The
     default of 1 is for the arithmetic tests of one entry.
     """
@@ -343,9 +366,9 @@ def reading(
         of_timeframe = [exits for key, exits in complete.items() if key[1] == timeframe]
         if 0 < len(of_timeframe) < min_entries:
             raise _fail("a timeframe has too few complete entries for a reading that shows no entry alone")
-        for exit_id in EXITS:
-            if 0 < sum(1 for entry in of_timeframe if _shows(entry[exit_id])) < min_entries:
-                raise _fail("an exit of a timeframe has figures of too few cells to show no cell alone")
+        alone = _alone(of_timeframe, min_entries)
+        if alone is not None:
+            raise _fail(alone)
 
     groups: dict[str, Any] = {}
     for group in GROUPS:

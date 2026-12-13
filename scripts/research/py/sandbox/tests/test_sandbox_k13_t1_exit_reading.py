@@ -18,6 +18,7 @@ replaces it first. The map:
     40,013  the groups under a least number of entries
     40,014  the differences of exits that hold different days
     40,015  an exit with figures of one cell alone
+    40,016  a pair with the difference of one entry alone
 """
 
 from __future__ import annotations
@@ -489,6 +490,41 @@ def test_an_exit_with_figures_of_one_cell_alone_is_refused_whether_they_are_trad
     # Two entries with no figure at all are shown: every row is the pool of no cell.
     flat = k13.reading(quiet + entry_cells("second-quiet-entry"), seed=40_015, resamples=FAST, min_entries=2)
     assert all(row["trades"] == 0 for row in flat["groups"]["all"]["byExit"].values())
+    # One cell with trades only and one with daily values only: each figure of the row would come from one cell.
+    split = entry_cells("busy-entry", over=traded) + entry_cells("second-busy-entry", over={"tr2": valued["tr4"]})
+    with pytest.raises(scan.ScanError, match="figures of too few cells"):
+        k13.reading(split, seed=40_015, resamples=FAST, min_entries=2)
+    # A cost in one cell only is refused although both cells of the exit have an after-cost series.
+    net_a, net_b = rng.normal(0.0, 0.01, 5), rng.normal(0.0, 0.01, 5)
+    lone_cost = entry_cells("busy-entry", over={"tr4": {"f": net_a, "c": np.full(5, 0.0002)}}) + entry_cells(
+        "second-busy-entry", over={"tr4": {"f": net_b}}
+    )
+    with pytest.raises(scan.ScanError, match="figures of too few cells"):
+        k13.reading(lone_cost, seed=40_015, resamples=FAST, min_entries=2)
+
+
+def test_a_pair_whose_difference_comes_from_one_entry_alone_is_refused() -> None:
+    rng = np.random.default_rng(40_016)
+    first, second, same = rng.normal(0.0, 0.01, 5), rng.normal(0.0, 0.01, 5), rng.normal(0.0, 0.01, 5)
+    differs = {"sig": {"f": first}, "t40": {"f": second}}
+    cancels = {"sig": {"f": same}, "t40": {"f": same}}
+
+    # Every exit row has two cells with values, but the second entry's two exits are the same series.
+    one = entry_cells("moving-entry", over=differs) + entry_cells("still-entry", over=cancels)
+    with pytest.raises(scan.ScanError, match="differences of too few entries"):
+        k13.reading(one, seed=40_016, resamples=FAST, min_entries=2)
+    with pytest.raises(scan.ScanError, match="differences of too few entries"):
+        k13.build_report("some_study", "some-run", one, dict.fromkeys(SKIPPED_KEYS, 0), seed=40_016)
+    assert k13.reading(one, seed=40_016, resamples=FAST)["groups"]["all"]["pairs"]["sig-t40"]["net"]["entries"] == 2
+    # With a difference in both entries the pair is a pool of two, and with none in either it is a pool of none.
+    both = entry_cells("moving-entry", over=differs) + entry_cells("second-moving-entry", over=differs)
+    pair = k13.reading(both, seed=40_016, resamples=FAST, min_entries=2)["groups"]["all"]["pairs"]["sig-t40"]
+    assert pair["net"]["entries"] == 2 and pair["net"]["meanBpsPerDay"] == pytest.approx(
+        float(np.mean(first - second)) * 10_000.0, rel=1e-12
+    )
+    none = entry_cells("still-entry", over=cancels) + entry_cells("second-still-entry", over=cancels)
+    flat = k13.reading(none, seed=40_016, resamples=FAST, min_entries=2)["groups"]["all"]["pairs"]["sig-t40"]
+    assert flat["net"]["meanBpsPerDay"] == 0.0 and flat["net"]["entriesAboveZero"] == 0
 
 
 def test_the_report_counts_the_declared_entries_and_the_intervals_it_holds(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -962,7 +998,9 @@ def test_the_command_seed_is_asserted_once_and_this_file_draws_on_its_own_seeds_
     assert command_seed_problems(bare, 40_000, 40_999) != []
     assert command_seed_problems(late, 40_000, 40_999) != []
     assert command_seed_problems(named, 40_000, 40_999) != []
+    other = "def test_x(m):\n    m.setattr(a3, 'BOOTSTRAP_SEED', 40_001)\n    _command(a, b, c)\n"
     assert command_seed_problems(fine, 40_000, 40_999) == []
+    assert command_seed_problems(other, 40_000, 40_999) != []
 
 
 def test_the_module_holds_its_seed_once_and_reads_it_in_main_only() -> None:
