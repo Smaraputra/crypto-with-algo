@@ -1042,7 +1042,7 @@ def test_this_file_draws_on_its_own_seeds_only() -> None:
     source = Path(__file__).read_text(encoding="utf-8")
     assert part1.seed_problems(source, SEED_LOW, SEED_HIGH, part1.TEST_DRAWING_CALLS) == []
     assert part1.seed_arithmetic(source) == []
-    forbidden = set(ab1_declaration.OWN_SEEDS) | set(ab1_declaration.SEEDS_OF_OTHERS)
+    forbidden = {*ab1_declaration.OWN_SEEDS, *ab1_declaration.SEEDS_OF_OTHERS}
     literals = {
         node.value for node in ast.walk(ast.parse(source)) if isinstance(node, ast.Constant) and type(node.value) is int
     }
