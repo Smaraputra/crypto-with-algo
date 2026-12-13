@@ -23,9 +23,11 @@ stored `net` column of the run's daily file (Part 3, description only). `reading
 - Part 3: Part 1 again on the books' own net return, with no world, no line and no verdict.
 
 Value discipline. No figure goes to the terminal: the command prints the path of the report and the line
-"reading written", nothing else. A refusal prints one line "reading refused: <reason>" to stderr and exits 2. Any other
-error prints "reading failed: <type of the error>" with no message and no traceback, because the message of an error
-can hold a figure of the run, and exits 2. The report holds no record id, no family name and no parameter.
+"reading written", nothing else. A refusal prints one line "reading refused: <reason>" to stderr and exits 2. A refusal
+that comes from a reader or from a study's own check is that reader's line: it can name a record id, a run id, a
+dataset or a path, and holds no figure of a series. Any other error prints "reading failed: <type of the error>" with
+no message and no traceback, because the message of an error can hold a figure of the run, and exits 2. The report
+holds no record id, no family name and no parameter.
 """
 
 from __future__ import annotations
@@ -101,8 +103,11 @@ NOTES = (
     "every per-module figure: description, about one in twenty such shares falls under 5 percent by luck",
     "part 3 is description: no world, no line and no verdict is formed on the books' own net return",
     "no cell, family or group is named, no configuration is charged",
+    "cleared lines: the mean is over the resamples that hold at least one present edge-carrying cell, the count of the "
+    "others is beside it",
 )
 PART3_LABEL = "description, about one in twenty such shares falls under 5 percent by luck"
+TABLE_LABEL = PART3_LABEL
 PART3_MISSING_NOTE = "part 3 not computed: fewer than two book cells"
 DAY_COUNT_POINTS = (0.05, 0.25, 0.5, 0.75, 0.95)
 
@@ -265,6 +270,8 @@ def _net_on_days(days: np.ndarray, stored_days: np.ndarray, stored_net: np.ndarr
     value, otherwise the run is refused."""
     if stored_days.ndim != 1 or stored_net.shape != stored_days.shape:
         raise scan.ScanError("a stored row group has days and net of different shape")
+    if len(stored_days) and int(stored_days.max()) >= EXPLORE_END_MS:
+        raise scan.ScanError("a day at or after the end of exploration")
     if len(stored_days) > 1 and not bool(np.all(np.diff(stored_days) > 0)):
         raise scan.ScanError("the stored days of a cell are not increasing and unique")
     if len(days) == 0:
@@ -503,10 +510,13 @@ def luck_pass(
     return sims, counts, KeptMoments(mean=kept_mean, se=kept_se, present=kept_present)
 
 
-def luck_table(actual: np.ndarray, sims: np.ndarray, counts: np.ndarray, *, threshold: bool) -> dict[str, Any]:
+def luck_table(
+    actual: np.ndarray, sims: np.ndarray, counts: np.ndarray, *, threshold: bool, label: str | None = None
+) -> dict[str, Any]:
     """Per summary: the actual value, the mean and the 5th and 95th percentile over the resamples, and the luck share
     `(1 + the count of resamples at or above actual) / (1 + resamples)`. With `threshold`, the judged summary also
-    holds the value that the actual one must exceed for a luck share under `LEVEL`."""
+    holds the value that the actual one must exceed for a luck share under `LEVEL`. With a `label`, the table holds it
+    as its first key."""
     resamples = len(sims)
     summaries: dict[str, Any] = {}
     for k, name in enumerate(SUMMARIES):
@@ -522,10 +532,10 @@ def luck_table(actual: np.ndarray, sims: np.ndarray, counts: np.ndarray, *, thre
         if threshold and name == JUDGED:
             entry["threshold"] = float(np.sort(column)[::-1][threshold_index(resamples)])
         summaries[name] = entry
-    return {
-        "presentCells": {"min": int(counts.min()), "median": float(np.median(counts)), "max": int(counts.max())},
-        "summaries": summaries,
-    }
+    table: dict[str, Any] = {} if label is None else {"label": label}
+    table["presentCells"] = {"min": int(counts.min()), "median": float(np.median(counts)), "max": int(counts.max())}
+    table["summaries"] = summaries
+    return table
 
 
 # 3. Part 2 of the reading: the edge sets and the worlds
@@ -624,6 +634,13 @@ def q_values(sims: np.ndarray, actual: np.ndarray) -> np.ndarray:
     return (1.0 + np.count_nonzero(sims <= actual[None, :], axis=0)) / (1.0 + len(sims))
 
 
+def q_entry(name: str, q: np.ndarray) -> dict[str, Any]:
+    """The twelve q-values of a set by summary, with the label of the per-module tables first for every set but
+    "all"."""
+    summaries = dict(zip(SUMMARIES, q.tolist(), strict=True))
+    return summaries if name == SET_ALL else {"label": TABLE_LABEL, **summaries}
+
+
 def power_share(values: np.ndarray, thresholds: Sequence[float]) -> float:
     """The share of the resamples whose judged summary is above every threshold."""
     above = np.ones(len(values), dtype=bool)
@@ -665,6 +682,21 @@ def rule_out(group_q: Sequence[float], family_q: Sequence[float] | None) -> bool
 # 4. Part 3, the books' own net return
 
 
+def day_counts(held: np.ndarray) -> dict[str, Any]:
+    """The smallest and largest count of held days per cell, and its 5th, 25th, 50th, 75th and 95th percentile."""
+    counts = held.sum(axis=1)
+    points = np.quantile(counts, DAY_COUNT_POINTS, method="linear")
+    return {
+        "min": int(counts.min()),
+        "p05": float(points[0]),
+        "p25": float(points[1]),
+        "p50": float(points[2]),
+        "p75": float(points[3]),
+        "p95": float(points[4]),
+        "max": int(counts.max()),
+    }
+
+
 def part3_reading(
     panel: Panel, *, day_seed: int, part1_resamples: int, blocks: Sequence[float]
 ) -> tuple[dict[str, Any] | None, list[str]]:
@@ -680,15 +712,17 @@ def part3_reading(
     for block in blocks:
         sims, counts, _ = luck_pass(arrays, masks, block=block, day_seed=day_seed, resamples=part1_resamples, keep=0)
         tables[block_key(block)] = {
-            name: luck_table(actual[name], sims[name], counts[name], threshold=False) for name in masks
+            name: luck_table(actual[name], sims[name], counts[name], threshold=False, label=TABLE_LABEL)
+            for name in masks
         }
     total = len(books.values)
     per_study = {study: int(np.count_nonzero(books.study == index)) for index, study in enumerate(panel.studies)}
-    share_of_x1 = per_study[X1_STUDY] / total if X1_STUDY in per_study else 0.0
+    share_of_x1 = per_study[X1_STUDY] / total if X1_STUDY in per_study else None
     part3 = {
         "label": PART3_LABEL,
         "cells": {**per_study, "all": total},
         "shareOfX1": share_of_x1,
+        "dayCounts": day_counts(books.held),
         "dropped": {study: dict(counts) for study, counts in books.dropped.items()},
         "outsideTable": dict(books.outside_table),
         "blocks": tables,
@@ -777,7 +811,16 @@ def reading(
         sims, counts, moments[key] = luck_pass(
             arrays, masks, block=block, day_seed=day_seed, resamples=part1_resamples, keep=part2_resamples
         )
-        part1[key] = {name: luck_table(actual[name], sims[name], counts[name], threshold=True) for name in masks}
+        part1[key] = {
+            name: luck_table(
+                actual[name],
+                sims[name],
+                counts[name],
+                threshold=True,
+                label=None if name == SET_ALL else TABLE_LABEL,
+            )
+            for name in masks
+        }
     thresholds = [part1[key][SET_ALL]["summaries"][JUDGED]["threshold"] for key in keys]
 
     units = {"group": panel.group, "cell": np.arange(n_cells), "family": panel.family}
@@ -823,10 +866,7 @@ def reading(
                             raise scan.ScanError("the judged summary under restAsSeen exceeds the one under restAtZero")
                     for version in VERSIONS:
                         by_version[version][key] = {
-                            name: dict(
-                                zip(SUMMARIES, q_values(sims[version][name], actual[name]).tolist(), strict=True)
-                            )
-                            for name in masks
+                            name: q_entry(name, q_values(sims[version][name], actual[name])) for name in masks
                         }
                         judged_values[version][key] = sims[version][SET_ALL][:, judged_index]
                 share_key, sharpe_key = number_key(share), number_key(sharpe)
@@ -893,8 +933,6 @@ def build_report(panel: Panel, result: Mapping[str, Any], *, seeds: Mapping[str,
     """The report: the settings, the cells and days of the panel, and the result of `reading`. No record id is held."""
     total = len(panel.values)
     per_study = {study: int(np.count_nonzero(panel.study == index)) for index, study in enumerate(panel.studies)}
-    counts = panel.held.sum(axis=1)
-    day_points = np.quantile(counts, DAY_COUNT_POINTS, method="linear")
     used = result["used"]
     report: dict[str, Any] = {
         "mark": MARK,
@@ -905,16 +943,9 @@ def build_report(panel: Panel, result: Mapping[str, Any], *, seeds: Mapping[str,
         "droppedCells": {study: dict(panel.dropped[study]) for study in panel.studies},
         "cells": {**per_study, "all": total},
         "shareOfLargestStudy": max(per_study.values()) / total,
+        "shareOfX1": per_study[X1_STUDY] / total if X1_STUDY in per_study else None,
         "days": len(panel.days),
-        "dayCounts": {
-            "min": int(counts.min()),
-            "p05": float(day_points[0]),
-            "p25": float(day_points[1]),
-            "p50": float(day_points[2]),
-            "p75": float(day_points[3]),
-            "p95": float(day_points[4]),
-            "max": int(counts.max()),
-        },
+        "dayCounts": day_counts(panel.held),
         "parameters": {
             "minDays": MIN_DAYS,
             "minValues": MIN_VALUES,

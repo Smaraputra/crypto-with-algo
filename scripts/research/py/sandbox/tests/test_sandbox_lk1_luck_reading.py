@@ -17,8 +17,9 @@ plain comparison and never used by a test: every test that reaches `main` replac
     43,006  the units of the nesting of edge sets
     43,061  the permutations of that test
     43,007  restAsSeen against restAtZero on random t
-    43,008  the pure noise panel
-    43,009  the planted edge
+    43,081 to 43,090  the ten pure noise panels
+    43,009  the planted edge, one seed
+    43,091 to 43,100  the ten panels with a planted edge
     43,010  the worlds on noise, and the family draw
     43,011  power and cleared lines on a noise panel
     43,012  the panel of the determinism test
@@ -27,10 +28,12 @@ plain comparison and never used by a test: every test that reaches `main` replac
     43,017  the series of the two refusals of the loader
     43,018  the synthetic panel of the command
     43,023  the book cells
-    43,026  the planted common drift
+    43,026, 43,261 and 43,262  the planted common drift
     43,028  the book cells outside the table
     43,030  the series of the hand registry
     43,031  the threshold against the luck share
+    43,062  the panel of the count of edge masks
+    43,111  the panel of the power test with planted thresholds
     43,141 to 43,146  determinism
     43,181 to 43,184  the seeds of the command in the success path
     43,900 to 43,903  the seeds of `small_reading`, 43,910 to 43,913 those of `fix_seeds`
@@ -77,7 +80,7 @@ PRESENT_KEYS = ["min", "median", "max"]
 SUMMARY_FIELDS = ["actual", "mean", "p05", "p95", "luckShare"]
 PART2_KEYS = ["reached", "q"]
 VERDICT_KEYS = ["aboveLuck", "ruledOut"]
-PART3_KEYS = ["label", "cells", "shareOfX1", "dropped", "outsideTable", "blocks"]
+PART3_KEYS = ["label", "cells", "shareOfX1", "dayCounts", "dropped", "outsideTable", "blocks"]
 REPORT_KEYS = [
     "mark",
     "what",
@@ -87,6 +90,7 @@ REPORT_KEYS = [
     "droppedCells",
     "cells",
     "shareOfLargestStudy",
+    "shareOfX1",
     "days",
     "dayCounts",
     "parameters",
@@ -128,6 +132,8 @@ NOTES = [
     "every per-module figure: description, about one in twenty such shares falls under 5 percent by luck",
     "part 3 is description: no world, no line and no verdict is formed on the books' own net return",
     "no cell, family or group is named, no configuration is charged",
+    "cleared lines: the mean is over the resamples that hold at least one present edge-carrying cell, the count of the "
+    "others is beside it",
 ]
 PART3_NOTE = "part 3 not computed: fewer than two book cells"
 PART3_LABEL = "description, about one in twenty such shares falls under 5 percent by luck"
@@ -153,6 +159,8 @@ FORBIDDEN_NAMES = frozenset(
     }
 )
 SEED_NAMES = ("DAY_SEED", "GROUP_SEED", "CELL_SEED", "FAMILY_SEED")
+# The one place of this file that reads the four seeds of the command (the seed tests count the attribute reads).
+COMMAND_SEEDS = (lk1.DAY_SEED, lk1.GROUP_SEED, lk1.CELL_SEED, lk1.FAMILY_SEED)
 
 
 # Builders
@@ -525,21 +533,31 @@ def test_the_judged_summary_under_rest_as_seen_never_exceeds_the_one_under_rest_
 # 8 and 9. Noise and a planted edge
 
 
-def test_on_pure_noise_no_summary_sits_in_the_tail_of_its_luck_distribution_and_the_panel_is_not_above_luck() -> None:
-    rng = np.random.default_rng(43_008)
-    panel = make_panel(rng.standard_normal((200, 600)))
+def test_on_ten_pure_noise_panels_the_luck_shares_sit_near_one_half_and_few_panels_are_above_luck() -> None:
+    panels = [
+        make_panel(np.random.default_rng(43_081).standard_normal((200, 600))),
+        make_panel(np.random.default_rng(43_082).standard_normal((200, 600))),
+        make_panel(np.random.default_rng(43_083).standard_normal((200, 600))),
+        make_panel(np.random.default_rng(43_084).standard_normal((200, 600))),
+        make_panel(np.random.default_rng(43_085).standard_normal((200, 600))),
+        make_panel(np.random.default_rng(43_086).standard_normal((200, 600))),
+        make_panel(np.random.default_rng(43_087).standard_normal((200, 600))),
+        make_panel(np.random.default_rng(43_088).standard_normal((200, 600))),
+        make_panel(np.random.default_rng(43_089).standard_normal((200, 600))),
+        make_panel(np.random.default_rng(43_090).standard_normal((200, 600))),
+    ]
 
-    result = small_reading(panel, part1=200, part2=40)
+    results = [small_reading(panel, part1=200, part2=2) for panel in panels]
 
+    # Under luck a luck share is about uniform, so the mean of ten has a standard deviation of about 0.09 (0.29 over the
+    # square root of ten) and the band 0.2 to 0.8 is about 3.3 of them wide on each side. The panel is above luck when
+    # the luck share of p99 is under 0.05 at both block lengths: about one panel in twenty or fewer.
+    assert len(results) == 10
     for key in ("20", "60"):
-        summaries = result["part1"][key]["all"]["summaries"]
-        for name in CONTINUOUS:
-            assert 0.02 <= summaries[name]["luckShare"] <= 0.98, (key, name)
-        # A share of cells above 2 or 3 is often exactly zero on noise, which ties with the resamples and gives a luck
-        # share of 1, so the two shares are held to the range of a luck share and not to the band.
-        for name in ("shareAbove2", "shareAbove3"):
-            assert 0.0 < summaries[name]["luckShare"] <= 1.0
-    assert result["verdicts"]["aboveLuck"] is False
+        for name in ("p50", "p99"):
+            shares = [result["part1"][key]["all"]["summaries"][name]["luckShare"] for result in results]
+            assert 0.2 <= sum(shares) / 10 <= 0.8, (key, name)
+    assert sum(1 for result in results if result["verdicts"]["aboveLuck"]) <= 2
 
 
 def test_a_planted_edge_in_twenty_cells_is_noticed_by_the_99th_percentile_and_the_maximum() -> None:
@@ -554,6 +572,34 @@ def test_a_planted_edge_in_twenty_cells_is_noticed_by_the_99th_percentile_and_th
         assert summaries["p99"]["luckShare"] <= 0.02
         assert summaries["max"]["luckShare"] <= 0.02
     assert result["verdicts"]["aboveLuck"] is True
+
+
+def with_planted_edge(values: np.ndarray) -> np.ndarray:
+    """The values with 0.15 added to the first twenty cells."""
+    values[:20] += 0.15
+    return values
+
+
+def test_a_planted_edge_is_noticed_in_at_least_nine_of_ten_panels() -> None:
+    panels = [
+        make_panel(with_planted_edge(np.random.default_rng(43_091).standard_normal((200, 600)))),
+        make_panel(with_planted_edge(np.random.default_rng(43_092).standard_normal((200, 600)))),
+        make_panel(with_planted_edge(np.random.default_rng(43_093).standard_normal((200, 600)))),
+        make_panel(with_planted_edge(np.random.default_rng(43_094).standard_normal((200, 600)))),
+        make_panel(with_planted_edge(np.random.default_rng(43_095).standard_normal((200, 600)))),
+        make_panel(with_planted_edge(np.random.default_rng(43_096).standard_normal((200, 600)))),
+        make_panel(with_planted_edge(np.random.default_rng(43_097).standard_normal((200, 600)))),
+        make_panel(with_planted_edge(np.random.default_rng(43_098).standard_normal((200, 600)))),
+        make_panel(with_planted_edge(np.random.default_rng(43_099).standard_normal((200, 600)))),
+        make_panel(with_planted_edge(np.random.default_rng(43_100).standard_normal((200, 600)))),
+    ]
+
+    results = [small_reading(panel, part1=200, part2=2) for panel in panels]
+
+    # An edge of 0.15 standard deviations a day over 600 days is a t of about 3.7 in each of 20 cells, far above the
+    # 99th percentile of 200 luck cells, so the expected rate is near one.
+    assert len(results) == 10
+    assert sum(1 for result in results if result["verdicts"]["aboveLuck"]) >= 9
 
 
 # 10. Worlds against noise
@@ -617,6 +663,56 @@ def test_power_in_a_reading_is_the_smaller_of_the_block_lengths_and_restasseen_d
                 assert 0.0 <= version["powerStated"] <= 1.0
             for key in ("20", "60"):
                 assert world["restAsSeen"][key] <= world["restAtZero"][key]
+
+
+@pytest.mark.parametrize(
+    ("planted", "expected"),
+    [([-1e9, 1e9], 0.0), ([1e9, -1e9], 0.0), ([-1e9, -1e9], 1.0)],
+)
+def test_power_needs_the_judged_summary_above_both_thresholds_in_a_reading(
+    planted: list[float], expected: float, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    panel = make_panel(np.random.default_rng(43_111).standard_normal((60, 150)))
+    original = lk1.luck_table
+    values = iter(planted)
+    threshold_calls: list[dict[str, Any]] = []
+
+    def wrapper(*args: Any, **kwargs: Any) -> Any:
+        table = original(*args, **kwargs)
+        if kwargs["threshold"] is True:
+            threshold_calls.append(kwargs)
+            table["summaries"]["p99"]["threshold"] = next(values)
+        return table
+
+    monkeypatch.setattr(lk1, "luck_table", wrapper)
+
+    result = small_reading(panel)
+
+    # The thresholds are planted in order: the one of block 20, then the one of block 60. A threshold of 1e9 is out of
+    # reach of a judged summary and one of -1e9 is always passed, so every figure is 0.0 unless both are low.
+    assert len(threshold_calls) == 2
+    figures = leaves(result["power"])
+    assert len(figures) == 54
+    assert all(figure == expected for figure in figures)
+
+
+def test_the_edge_masks_are_built_once_per_draw_and_serve_both_block_lengths_and_versions(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    panel = make_panel(np.random.default_rng(43_062).standard_normal((40, 120)))
+    original = lk1.edge_masks
+    cells_of_calls: list[int] = []
+
+    def counting(*args: Any, **kwargs: Any) -> Any:
+        cells_of_calls.append(len(args[0]))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(lk1, "edge_masks", counting)
+
+    small_reading(panel)
+
+    assert len(cells_of_calls) == len(lk1.DRAWS) == 3
+    assert cells_of_calls == [40, 40, 40]
 
 
 # 12. Cleared lines
@@ -822,6 +918,8 @@ def test_the_report_has_its_keys_in_order_serialises_and_holds_no_record_id_fami
     assert list(report["cells"]) == [*panel.studies, "all"]
     assert report["cells"] == {"zz_study_a": 3, "zz_study_b": 2, "all": 5}
     assert report["shareOfLargestStudy"] == pytest.approx(3 / 5, abs=1e-12)
+    # The hand registry has no study named for X1, so the share of X1 is no value, in the report and in Part 3.
+    assert report["shareOfX1"] is None and report["part3"]["shareOfX1"] is None
     assert report["days"] == 310
     assert json.dumps(report, allow_nan=False)
     for text in strings_of(report):
@@ -946,6 +1044,17 @@ def test_days_that_do_not_increase_and_a_series_of_another_length_are_refused(
             lk1.load_panel(Path("unused"), {"zz_study": "zz-run"})
 
 
+def test_a_stored_day_at_the_end_of_exploration_is_refused_and_the_earlier_days_give_their_net() -> None:
+    days = calendar(5)
+    stored_days = np.concatenate([days, np.array([EXPLORE_END_MS], dtype=np.int64)])
+    stored_net = np.array([0.1, 0.2, 0.3, 0.4, 0.5, 0.6])
+
+    with pytest.raises(scan.ScanError, match="end of exploration"):
+        lk1._net_on_days(days, stored_days, stored_net)
+
+    assert lk1._net_on_days(days, stored_days[:5], stored_net[:5]).tolist() == [0.1, 0.2, 0.3, 0.4, 0.5]
+
+
 # 18. The command, success path
 
 
@@ -993,6 +1102,7 @@ def test_the_command_writes_a_report_with_mode_600_and_prints_the_path_and_one_l
         "c1m_carry_positioning": 7,
         "all": 30,
     }
+    assert payload["shareOfX1"] == pytest.approx(8 / 30, abs=1e-12)
     assert payload["part3"] is None and payload["notes"] == [*NOTES, PART3_NOTE]
     assert list(payload["parameters"]["lines"]) == ["signedItem2", "moduleLineM200"]
     for number in (leaf for leaf in leaves(payload["part1"]) if isinstance(leaf, float) and not leaf.is_integer()):
@@ -1080,17 +1190,36 @@ def _call_name(call: ast.Call) -> str:
     return str(getattr(call.func, "attr", getattr(call.func, "id", "")))
 
 
+def _is_seed_literal(node: ast.expr, low: int, high: int) -> bool:
+    return isinstance(node, ast.Constant) and type(node.value) is int and low <= node.value <= high
+
+
 def seed_problems(source: str, low: int, high: int) -> list[str]:
     """Every seed argument of a call that draws must be an integer literal from `low` to `high`: no name, no sum.
 
     A call of `reading` must carry the four seed keywords as such literals. A call of `permutation` draws from a
-    Generator that an earlier scanned call made and has no seed argument of its own.
+    Generator that an earlier scanned call made and has no seed argument of its own. Every keyword whose name ends in
+    `_seed` is such a literal, in any call. A call of `day_indices` has four positional arguments and no keyword, and
+    its fourth is such a literal. A call of `stationary_bootstrap_indices` has a call of `default_rng` as its third
+    argument.
     """
     problems = []
     for call in ast.walk(ast.parse(source)):
         if not isinstance(call, ast.Call):
             continue
         name = _call_name(call)
+        for keyword in call.keywords:
+            if keyword.arg is not None and keyword.arg.endswith("_seed"):
+                if not _is_seed_literal(keyword.value, low, high):
+                    problems.append(f"line {keyword.value.lineno}: the keyword {keyword.arg} is not a literal seed")
+        if name == "day_indices":
+            fourth_is_literal = len(call.args) == 4 and _is_seed_literal(call.args[3], low, high)
+            if call.keywords or not fourth_is_literal:
+                problems.append(f"line {call.lineno}: day_indices needs four positional arguments and a literal seed")
+        if name == "stationary_bootstrap_indices":
+            third = call.args[2] if len(call.args) >= 3 else None
+            if not (isinstance(third, ast.Call) and _call_name(third) == "default_rng"):
+                problems.append(f"line {call.lineno}: the bootstrap needs a call of default_rng as its third argument")
         if name in DRAWING_CALLS:
             arguments = [*call.args, *(keyword.value for keyword in call.keywords)]
         elif name == "reading":
@@ -1154,18 +1283,59 @@ def int_literals(source: str) -> list[int]:
     ]
 
 
+def seed_attribute_reads(source: str) -> int:
+    """The number of attribute reads of one of the four names of the command's seeds."""
+    return sum(1 for node in ast.walk(ast.parse(source)) if isinstance(node, ast.Attribute) and node.attr in SEED_NAMES)
+
+
+def seed_tuple_problems(source: str) -> list[str]:
+    """`COMMAND_SEEDS` may be compared or iterated over, never handed to a call, whole or by subscript or starred."""
+    problems = []
+    for call in (node for node in ast.walk(ast.parse(source)) if isinstance(node, ast.Call)):
+        for argument in [*call.args, *(keyword.value for keyword in call.keywords)]:
+            held = argument.value if isinstance(argument, ast.Starred) else argument
+            held = held.value if isinstance(held, ast.Subscript) else held
+            if isinstance(held, ast.Name) and held.id == "COMMAND_SEEDS":
+                problems.append(f"line {call.lineno}: COMMAND_SEEDS is an argument of a call")
+    return problems
+
+
 def test_the_four_seeds_of_the_command_are_asserted_here_once_and_this_file_draws_on_its_own_seeds_only() -> None:
     forbidden = set(ab1_declaration.OWN_SEEDS) | set(ab1_declaration.SEEDS_OF_OTHERS)
     source = Path(__file__).read_text(encoding="utf-8")
-    command_seeds = (lk1.DAY_SEED, lk1.GROUP_SEED, lk1.CELL_SEED, lk1.FAMILY_SEED)
 
-    assert command_seeds == (20270241, 20270242, 20270243, 20270244)
-    for seed in command_seeds:
+    assert COMMAND_SEEDS == (20270241, 20270242, 20270243, 20270244)
+    for seed in COMMAND_SEEDS:
         assert int_literals(source).count(seed) == 1
     assert seed_problems(source, 43_000, 43_999) == []
     assert {n for n in int_literals(source) if 43_000 <= n <= 43_999}.isdisjoint(forbidden)
     assert "default_rng" in source and "reading(" in source
-    # The scan itself sees a planted breach.
+    # The four seeds of the command are read as attributes in one place only, and that tuple is never an argument.
+    assert seed_attribute_reads(source) == 4
+    assert seed_tuple_problems(source) == []
+    assert seed_attribute_reads("a = (lk1.DAY_SEED, lk1.GROUP_SEED)") == 2
+    assert seed_attribute_reads("m.setattr(lk1, 'DAY_SEED', 43_001)") == 0
+    for breach in ("f(COMMAND_SEEDS)", "f(COMMAND_SEEDS[0])", "f(x=COMMAND_SEEDS[1])", "f(*COMMAND_SEEDS)"):
+        assert seed_tuple_problems(breach) != [], breach
+    assert seed_tuple_problems("for s in COMMAND_SEEDS:\n    pass\nassert COMMAND_SEEDS == (1,)\n") == []
+    # The scan itself sees a planted breach of the seed keywords, of `day_indices` and of the bootstrap.
+    breaches = (
+        "lk1.day_indices(80, 20.0, 1, lk1.DAY_SEED)",
+        "lk1.day_indices(80, 20.0, 1, day_seed=43_002)",
+        "lk1.luck_pass(a, m, block=20.0, day_seed=lk1.DAY_SEED, resamples=4, keep=2)",
+        "f(p, day_seed=seed)",
+        "stats.stationary_bootstrap_indices(80, 20.0, 43_002)",
+        "stats.stationary_bootstrap_indices(80, 20.0, generator)",
+    )
+    for breach in breaches:
+        assert seed_problems(breach, 43_000, 43_999) != [], breach
+    clean = (
+        "lk1.day_indices(80, 20.0, 1, 43_002)",
+        "lk1.luck_pass(a, m, block=20.0, day_seed=43_002, resamples=4, keep=2)",
+        "stats.stationary_bootstrap_indices(80, 20.0, np.random.default_rng(43_002))",
+    )
+    for text in clean:
+        assert seed_problems(text, 43_000, 43_999) == [], text
     assert seed_problems("np.random.default_rng(12345)", 43_000, 43_999) != []
     assert seed_problems("np.random.default_rng(seed)", 43_000, 43_999) != []
     assert seed_problems("np.random.default_rng(43_000 + 1)", 43_000, 43_999) != []
@@ -1197,7 +1367,7 @@ def test_the_module_holds_each_seed_once_and_reads_them_in_main_only() -> None:
     source = Path(lk1.__file__).read_text(encoding="utf-8")
     tree = ast.parse(source)
 
-    for seed in (lk1.DAY_SEED, lk1.GROUP_SEED, lk1.CELL_SEED, lk1.FAMILY_SEED):
+    for seed in COMMAND_SEEDS:
         assert int_literals(source).count(seed) == 1
     readers = set()
     for function in (node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)):
@@ -1374,17 +1544,98 @@ def test_part_3_forms_no_threshold_verdict_world_power_or_line_and_carries_its_l
     assert {"aboveLuck", "ruledOut"} <= keys_at_any_depth(result["verdicts"])
 
 
-def test_a_common_positive_drift_in_the_books_is_seen_in_part_3_and_not_in_the_series_less_their_common_twin() -> None:
-    rng = np.random.default_rng(43_026)
+def test_every_per_module_table_carries_the_label_first_and_the_tables_of_all_carry_none(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(lk1, "MODULE_MIN_CELLS", 10)
+    panel, _ = books_panel(np.random.default_rng(43_023))
+    modules = ["x1_cross_section", "xs2_flow_activity"]
+
+    result = small_reading(panel)
+
+    assert lk1.TABLE_LABEL == PART3_LABEL
+    for key in ("20", "60"):
+        tables = result["part1"][key]
+        assert list(tables) == ["all", *modules]
+        assert list(tables["all"]) == SET_KEYS
+        for name in modules:
+            assert list(tables[name]) == ["label", *SET_KEYS]
+            assert tables[name]["label"] == PART3_LABEL
+    for draw in lk1.DRAWS:
+        world = result["part2"]["q"][draw]["0.2"]["1.5"]["restAsSeen"]
+        for key in ("20", "60"):
+            assert list(world[key]) == ["all", *modules]
+            assert list(world[key]["all"]) == SUMMARY_KEYS
+            for name in modules:
+                assert list(world[key][name]) == ["label", *SUMMARY_KEYS]
+                assert world[key][name]["label"] == PART3_LABEL
+    part3 = result["part3"]
+    assert part3["label"] == PART3_LABEL
+    for key in ("20", "60"):
+        tables = part3["blocks"][key]
+        assert list(tables) == ["books", "x1_cross_section"]
+        for name in tables:
+            assert list(tables[name]) == ["label", *SET_KEYS]
+            assert tables[name]["label"] == PART3_LABEL
+    for part in ("power", "cleared", "verdicts"):
+        assert "label" not in keys_at_any_depth(result[part])
+
+
+def test_part_3_holds_the_day_counts_of_the_book_cells_and_the_report_those_of_the_panel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(lk1, "MIN_VALUES", 2)
+    values = np.zeros((4, 12))
+    held = np.zeros((4, 12), dtype=bool)
+    values[0, :] = [1.0, 3.0, 2.0, 5.0, 4.0, 6.0, 5.0, 8.0, 7.0, 9.0, 8.0, 11.0]
+    held[0, :] = True
+    values[1, 0:10] = [2.0, 1.0, 4.0, 3.0, 6.0, 5.0, 8.0, 7.0, 9.0, 10.0]
+    held[1, 0:10] = True
+    values[2, 2:10] = [1.0, 4.0, 2.0, 6.0, 3.0, 7.0, 5.0, 9.0]
+    held[2, 2:10] = True
+    values[3, 3:9] = [2.0, 1.0, 4.0, 3.0, 6.0, 5.0]
+    held[3, 3:9] = True
+    books = dataclasses.replace(make_books(values, study=[0, 0, 0, 0]), held=held)
+    panel = make_panel(values, held=held, books=books)
+
+    report = _report_of(panel)
+
+    # The held days of the four cells number 12, 10, 8 and 6, so sorted 6, 8, 10, 12. The linear rule puts the
+    # percentile p at position 3p: 0.15 gives 6 + 0.15 * 2 = 6.3, 0.75 gives 6 + 0.75 * 2 = 7.5, 1.5 gives
+    # 8 + 0.5 * 2 = 9.0, 2.25 gives 10 + 0.25 * 2 = 10.5 and 2.85 gives 10 + 0.85 * 2 = 11.7.
+    day = report["part3"]["dayCounts"]
+    assert list(day) == DAY_COUNT_KEYS
+    assert day["min"] == 6 and day["max"] == 12
+    assert [day["p05"], day["p25"], day["p50"], day["p75"], day["p95"]] == pytest.approx(
+        [6.3, 7.5, 9.0, 10.5, 11.7], abs=1e-12
+    )
+    assert report["dayCounts"] == lk1.day_counts(panel.held)
+    assert report["dayCounts"] == day
+
+
+def drift_panel(rng: np.random.Generator) -> lk1.Panel:
+    """150 book cells on 400 days with a common drift of 0.2, and the judged series less their common twin."""
     net = 0.2 + rng.standard_normal((150, 400))
     judged = net - net.mean(axis=0)
-    panel = make_panel(judged, books=make_books(net, study=np.zeros(150)))
+    return make_panel(judged, books=make_books(net, study=np.zeros(150)))
 
-    result = small_reading(panel, part1=100, part2=20)
 
-    for key in ("20", "60"):
-        assert result["part3"]["blocks"][key]["books"]["summaries"]["p99"]["luckShare"] <= 0.02
-    assert result["verdicts"]["aboveLuck"] is False
+def test_a_common_positive_drift_in_the_books_is_seen_in_part_3_and_not_in_the_series_less_their_common_twin() -> None:
+    panels = [
+        drift_panel(np.random.default_rng(43_026)),
+        drift_panel(np.random.default_rng(43_261)),
+        drift_panel(np.random.default_rng(43_262)),
+    ]
+
+    results = [small_reading(panel, part1=100, part2=20) for panel in panels]
+
+    # Part 3 sees the drift in all three panels. The series less their common twin are a luck event for the verdict,
+    # with a chance of about one in twenty in each panel, so it is false in at least two of the three.
+    assert len(results) == 3
+    for result in results:
+        for key in ("20", "60"):
+            assert result["part3"]["blocks"][key]["books"]["summaries"]["p99"]["luckShare"] <= 0.02
+    assert sum(1 for result in results if result["verdicts"]["aboveLuck"] is False) >= 2
 
 
 def test_a_book_cell_with_a_day_outside_the_table_is_left_out_and_counted_and_the_floors_come_first() -> None:
