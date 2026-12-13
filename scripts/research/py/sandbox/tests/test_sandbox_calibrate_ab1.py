@@ -854,6 +854,10 @@ def test_the_import_guard_refuses_a_clash(monkeypatch: pytest.MonkeyPatch) -> No
         ("SMOKE_SEED", 37_899),
         ("CALIBRATION_SEED", 37_865),  # the same as the timing seed
         ("CALIBRATION_SEED", 37_899),
+        ("CALIBRATION_SEED", 37_860),  # a seed of the study run is no calibration seed either
+        ("CALIBRATION_SEED", 37_861),
+        ("CALIBRATION_SEED", 37_863),
+        ("CALIBRATION_SEED", 37_864),
     )
     for name, value in clashes:
         with monkeypatch.context() as patch:
@@ -1217,8 +1221,12 @@ def test_the_copies_of_the_atomic_writes_behave_as_calibrate_x1s(tmp_path: Path)
 
 # 6. The command line and the registered mode
 
+# The smallest part the registered mode takes: panels of kinds 0, 1 and 3, the kinds that carry lines.
+REG_PANELS = (2, 1, 0, 1)
+REG_ARG = "2,1,0,1"
 
-def _argv(out: Path, *extra: str, shard: str = "0/1") -> list[str]:
+
+def _argv(out: Path, *extra: str, shard: str = "0/1", panels: str = "2,0,0,0") -> list[str]:
     return [
         "compute",
         "--timeframes",
@@ -1226,7 +1234,7 @@ def _argv(out: Path, *extra: str, shard: str = "0/1") -> list[str]:
         "--cells",
         "8",
         "--kind-panels",
-        "2,0,0,0",
+        panels,
         "--shard",
         shard,
         "--out",
@@ -1243,7 +1251,7 @@ def test_the_registered_mode_refuses_without_the_exact_arguments(
 ) -> None:
     revision = _revision(tmp_path)
     monkeypatch.setattr(calibrate_ab1, "REVISION_FILE", revision)
-    part = _part(panels=(2, 0, 0, 0))
+    part = _part(panels=REG_PANELS)
     # The module's registered seed is a test seed in this test, so the registered mode runs on it and nothing else.
     good_hash = calibrate_ab1.design_hash(part, REG_TEST_SEED, 100)
     called: list[Any] = []
@@ -1262,19 +1270,29 @@ def test_the_registered_mode_refuses_without_the_exact_arguments(
         (["--seed", str(REG_TEST_SEED), "--commit", COMMIT], "--commit and --design-hash"),
     ]
     for extra, message in cases:
-        assert calibrate_ab1.main(_argv(out, *extra)) == 2, extra
+        assert calibrate_ab1.main(_argv(out, *extra, panels=REG_ARG)) == 2, extra
         assert message in capsys.readouterr().err, extra
     # A design hash of another part is refused too.
-    other_hash = calibrate_ab1.design_hash(_part(panels=(3, 0, 0, 0)), REG_TEST_SEED, 100)
-    assert calibrate_ab1.main(_argv(out, "--commit", COMMIT, "--design-hash", other_hash)) == 2
+    other_hash = calibrate_ab1.design_hash(_part(panels=(3, 1, 0, 1)), REG_TEST_SEED, 100)
+    assert calibrate_ab1.main(_argv(out, "--commit", COMMIT, "--design-hash", other_hash, panels=REG_ARG)) == 2
+    # A part without kind 0, 1 or 3 is refused although its own design hash and the commit are exact: `check` could
+    # never judge it, and the registered seed would be spent on it.
+    for panels in ((2, 0, 0, 0), (2, 1, 0, 0), (2, 0, 0, 1), (0, 1, 0, 1), (2, 1, 3, 0)):
+        own_hash = calibrate_ab1.design_hash(_part(panels=panels), REG_TEST_SEED, 100)
+        arg = ",".join(str(count) for count in panels)
+        assert calibrate_ab1.main(_argv(out, "--commit", COMMIT, "--design-hash", own_hash, panels=arg)) == 2, panels
+        assert "kinds 0, 1 and 3" in capsys.readouterr().err, panels
+        with pytest.raises(CalibrationError, match="kinds 0, 1 and 3"):
+            calibrate_ab1.run_registered(_part(panels=panels), out, 0, 1, commit=COMMIT, design_hash_=own_hash)
     # Without a REVISION file the registered mode cannot name a commit.
     monkeypatch.setattr(calibrate_ab1, "REVISION_FILE", tmp_path / "absent")
-    assert calibrate_ab1.main(_argv(out, "--commit", COMMIT, "--design-hash", good_hash)) == 2
+    assert calibrate_ab1.main(_argv(out, "--commit", COMMIT, "--design-hash", good_hash, panels=REG_ARG)) == 2
     assert "not named" in capsys.readouterr().err.splitlines()[-1]
     assert called == [] and not out.exists()
     # The exact arguments pass the checks. The shard itself is a stub here: no test computes a registered panel.
     monkeypatch.setattr(calibrate_ab1, "REVISION_FILE", revision)
-    assert calibrate_ab1.main(_argv(out, "--commit", COMMIT, "--design-hash", good_hash, shard="1/3")) == 0
+    exact = _argv(out, "--commit", COMMIT, "--design-hash", good_hash, shard="1/3", panels=REG_ARG)
+    assert calibrate_ab1.main(exact) == 0
     assert len(called) == 1
     path, registered, seed, got_part, draws, index, count, commit = called[0]
     assert (path, registered, seed, got_part, draws, index, count, commit) == (
@@ -1302,6 +1320,36 @@ def test_a_trial_seed_marks_the_run_and_refuses_the_registered_arguments(
     assert called[0][1:] == (False, TEST_SEED, _part(panels=(2, 0, 0, 0)), 7, 0, 1, COMMIT)
     assert calibrate_ab1.main([*argv, "--commit", COMMIT]) == 2
     assert "belong to the registered mode" in capsys.readouterr().err
+
+
+def test_the_trial_mode_refuses_a_seed_of_ab1_and_a_seed_reserved_elsewhere(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # A world of test seeds stands for the declaration's two tables, so that no declared seed is passed to anything.
+    own, others = (37_860, 37_861, 37_862), (37_867, 37_868)
+    monkeypatch.setattr(ab1_declaration, "OWN_SEEDS", own)
+    monkeypatch.setattr(ab1_declaration, "SEEDS_OF_OTHERS", others)
+    called: list[Any] = []
+    monkeypatch.setattr(calibrate_ab1, "_run_shard", lambda *a, **k: called.append(a) or tmp_path / "stub.json")
+    revision = _revision(tmp_path)
+    out = tmp_path / "trial"
+    for seed in (*own, *others):
+        with pytest.raises(CalibrationError, match="not a trial seed"):
+            calibrate_ab1.check_trial_seed(seed)
+        with pytest.raises(CalibrationError, match="not a trial seed"):
+            calibrate_ab1.run_trial(_part(), out, seed, revision_file=revision)
+        assert calibrate_ab1.main(_argv(out, "--seed", str(seed), "--revision-file", str(revision))) == 2
+        assert "not a trial seed" in capsys.readouterr().err
+    assert called == [] and not out.exists()
+    # A seed that is in neither table passes, and the smoke run's own entry does not ask.
+    calibrate_ab1.check_trial_seed(TEST_SEED)
+    calibrate_ab1.run_trial(_part(), out, TEST_SEED, revision_file=revision)
+    calibrate_ab1._run_unregistered(_part(), out, own[0], 0, 1, DRAWS, revision)
+    assert [args[2] for args in called] == [TEST_SEED, own[0]]
+    # The real tables are the ones the refusal reads.
+    monkeypatch.undo()
+    reserved = {*ab1_declaration.OWN_SEEDS, *ab1_declaration.SEEDS_OF_OTHERS}
+    assert len(reserved) > 40 and not any(SEED_LOW <= seed <= SEED_HIGH for seed in reserved)
 
 
 def test_the_design_command_prints_the_hash_and_computes_nothing(

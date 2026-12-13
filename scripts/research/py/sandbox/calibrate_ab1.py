@@ -748,11 +748,42 @@ def run_registered(
     design_hash_: str | None,
     revision_file: str | os.PathLike[str] | None = None,
 ) -> Path:
-    """The registered mode: the fixed seed and 100 draws, only with the exact commit and design hash."""
+    """The registered mode: the fixed seed and 100 draws, only with the exact commit and design hash, and only for a
+    part that `check` can judge (kinds 0, 1 and 3 present). The part is refused here, before any draw, because a
+    registered shard of a part that `check` refuses would spend the seed on a result nothing can read (review of
+    2026-12-13, finding 1)."""
+    require_level_kinds(part)
     if shard_count < 1 or not 0 <= shard_index < shard_count:
         raise CalibrationError("--shard needs 0 <= i < n")
     named = check_registered_arguments(part, commit, design_hash_, revision_file)
     return _run_shard(Path(out), True, CALIBRATION_SEED, part, REGISTERED_DRAWS, shard_index, shard_count, named)
+
+
+def check_trial_seed(seed: int) -> None:
+    """Refuse a trial seed that is the registered seed, another seed of AB1 or a seed reserved by another study
+    (`ab1_declaration.refuse_reserved`, review of 2026-12-13, finding 2). Nobody computes on a registered or reserved
+    seed outside its own run. The timing and the smoke run do not come here: they have their own seeds and entries."""
+    if seed == CALIBRATION_SEED:
+        raise CalibrationError("the registered seed is not a trial seed")
+    try:
+        ab1_declaration.refuse_reserved(seed)
+    except ValueError as exc:
+        raise CalibrationError(f"not a trial seed: {exc}") from exc
+
+
+def _run_unregistered(
+    part: Part,
+    out: str | os.PathLike[str],
+    seed: int,
+    shard_index: int,
+    shard_count: int,
+    draws: int,
+    revision_file: str | os.PathLike[str] | None,
+) -> Path:
+    if shard_count < 1 or not 0 <= shard_index < shard_count:
+        raise CalibrationError("--shard needs 0 <= i < n")
+    commit = read_commit(REVISION_FILE if revision_file is None else revision_file)
+    return _run_shard(Path(out), False, seed, part, draws, shard_index, shard_count, commit)
 
 
 def run_trial(
@@ -765,13 +796,10 @@ def run_trial(
     draws: int = REGISTERED_DRAWS,
     revision_file: str | os.PathLike[str] | None = None,
 ) -> Path:
-    """A run with another seed: marked NOT REGISTERED in its provenance and its file names."""
-    if seed == CALIBRATION_SEED:
-        raise CalibrationError("the registered seed is not a trial seed")
-    if shard_count < 1 or not 0 <= shard_index < shard_count:
-        raise CalibrationError("--shard needs 0 <= i < n")
-    commit = read_commit(REVISION_FILE if revision_file is None else revision_file)
-    return _run_shard(Path(out), False, seed, part, draws, shard_index, shard_count, commit)
+    """A run with another seed: marked NOT REGISTERED in its provenance and its file names. The seed must pass
+    `check_trial_seed`, and the refusal comes before any file or draw."""
+    check_trial_seed(seed)
+    return _run_unregistered(part, out, seed, shard_index, shard_count, draws, revision_file)
 
 
 # 4. Merge
@@ -1528,9 +1556,9 @@ SMOKE_SENTENCE = "SMOKE, 2 panels per kind, 3 draws, not a calibration"
 
 
 def _check_own_seeds() -> None:
-    """Refuse the three seeds of this command unless they are three different seeds of the declaration, and the timing
-    and the smoke seed are none of the four seeds of the study run and its causal cases and timing. Raises RuntimeError.
-    Called at import. It reads the module's seed names and the declaration's at the time of the call."""
+    """Refuse the three seeds of this command unless they are three different seeds of the declaration and none of
+    them is one of the four seeds of the study run and its causal cases and timing. Raises RuntimeError. Called at
+    import. It reads the module's seed names and the declaration's at the time of the call."""
     chosen = (CALIBRATION_SEED, TIMING_SEED, SMOKE_SEED)
     if len(set(chosen)) != len(chosen) or any(seed not in ab1_declaration.OWN_SEEDS for seed in chosen):
         raise RuntimeError("the calibration, timing and smoke seeds must be three different seeds of the declaration")
@@ -1540,8 +1568,8 @@ def _check_own_seeds() -> None:
         ab1_declaration.CASE_SEED,
         ab1_declaration.STUDY_TIMING_SEED,
     )
-    if TIMING_SEED in others or SMOKE_SEED in others:
-        raise RuntimeError("the timing and smoke seeds must be none of the seeds of the study run")
+    if any(seed in others for seed in chosen):
+        raise RuntimeError("the calibration, timing and smoke seeds must be none of the seeds of the study run")
 
 
 _check_own_seeds()
@@ -1729,7 +1757,8 @@ def run_smoke(out: str | os.PathLike[str] | None = None) -> dict[str, Any]:
         revision.write_text(SMOKE_COMMIT + "\n", encoding="utf-8")
         stack.enter_context(_smoke_cell_set())
         part = Part(("1d",), SMOKE_CELL_SET, SMOKE_PANELS)
-        run_trial(part, folder, SMOKE_SEED, 0, 1, draws=SMOKE_DRAWS, revision_file=revision)
+        # The smoke seed is a seed of the declaration, so it does not pass `check_trial_seed` and has this entry.
+        _run_unregistered(part, folder, SMOKE_SEED, 0, 1, SMOKE_DRAWS, revision)
         merge(folder)
         return check_folder(folder, smoke=True)
 
