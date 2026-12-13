@@ -1197,7 +1197,14 @@ def test_the_run_refuses_a_plan_that_is_not_the_declared_lines(
     assert not context.run_dir.exists() or not any(context.run_dir.glob("*"))
 
 
-def test_every_planned_line_has_a_result_that_the_runner_accepts(done: dict[str, Any]) -> None:
+def test_every_planned_line_has_a_result_that_the_runner_accepts(
+    done: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The run of the fixture drew 3 of each null under a lowered floor that ended with the fixture: lower it again for
+    # this second validation, and show that the runner's real floor refuses a result with so few draws.
+    with pytest.raises(runner.RunnerError, match="at least"):
+        runner.validate_results(done["planned"], done["output"].results)
+    monkeypatch.setattr(runner, "MIN_NULL_DRAWS", SMALL_DRAWS)
     runner.validate_results(done["planned"], done["output"].results)
 
     results = results_by_id(done["output"])
