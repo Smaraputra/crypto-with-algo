@@ -123,6 +123,22 @@ PLANNED_BRIEFS: dict[str, int] = {
     # 2026-12-13). No scan reads that study, so its count never moves to `STUDIES`: it is a held count, as
     # `k1_combinations_unrun` is, and `STUDIES` holds no key of this name.
     "dr1_depth_rank": 4,
+    # Counts of older drafts that were never run (owner 2026-12-13, "Count all of them": the brief-count rule of that
+    # day reaches back to drafts written before it, the largest count over a module's drafts, once). A `_drafts` key
+    # holds the largest count a draft of the module stated, less what this file already holds for the module. They are
+    # held counts, as `k1_combinations_unrun` is: no scan reads them and `STUDIES` holds no key of these names.
+    # T1: `T1-time-series-exits-draft1.md` planned 1,542 (675 registered, 867 for a held run that never ran).
+    # C1m: `C1m-carry-positioning-draft1.md` planned 1,416 (1,272 registered). XS2: drafts 1 and 2 planned 745 (329
+    # registered). K1: drafts 1 and 2 named up to 93 (53 registered and 8 held above, which stay as they are).
+    "t1_time_series_drafts": 867,
+    "c1m_carry_positioning_drafts": 144,
+    "xs2_flow_activity_drafts": 416,
+    "k1_combinations_drafts": 32,
+    # Three drafts of 2026-12-01 that were never gated and never run: `M2-formation.md` 78 cells, `M3-reaction.md`
+    # "about 380" and `M4-models.md` "about 260". No registered study bears their names.
+    "m2_formation": 78,
+    "m3_reaction": 380,
+    "m4_models": 260,
 }
 
 

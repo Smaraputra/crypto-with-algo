@@ -786,18 +786,30 @@ def test_e_n_is_the_larger_of_the_planned_and_the_logged_counts(tmp_path: Path) 
     # An empty log: the planned cells decide, 52 of M1, 3,370 of X1, 675 of T1, 1,272 of C1m, 329 of XS2 and 53 of
     # K1, all registered, and the one count kept in the briefs, the 8 that K1's charged count of 53 leaves under its
     # held 61 (`k1_combinations_unrun`, K1 ruling 319), 5,759 so far, and the 195 of AB1, registered since
-    # (`ab1_absorption_retest`), 5,954, and the held 4 of DR1 (`dr1_depth_rank`, no scan reads it), 5,958 in all.
-    assert scan.PLANNED_BRIEFS == {"k1_combinations_unrun": 8, "dr1_depth_rank": 4}
-    assert scan.trials_of(tmp_path) == (5_958, 5_958, 0)
+    # (`ab1_absorption_retest`), 5,954, and the held 4 of DR1 (`dr1_depth_rank`, no scan reads it), 5,958, and the
+    # 2,177 that older drafts planned and never ran (owner 2026-12-13, "Count all of them"), 8,135 in all.
+    assert scan.PLANNED_BRIEFS == {
+        "k1_combinations_unrun": 8,
+        "dr1_depth_rank": 4,
+        "t1_time_series_drafts": 867,
+        "c1m_carry_positioning_drafts": 144,
+        "xs2_flow_activity_drafts": 416,
+        "k1_combinations_drafts": 32,
+        "m2_formation": 78,
+        "m3_reaction": 380,
+        "m4_models": 260,
+    }
+    assert 867 + 144 + 416 + 32 + 78 + 380 + 260 == 2_177
+    assert scan.trials_of(tmp_path) == (8_135, 8_135, 0)
 
     small = [(f"t{k}", "trial", 1) for k in range(30)]
     runlog.append_jsonl(tmp_path / runlog.INTENTS_FILE, [_intent("r1", "2026-12-02T10:00:00Z", small)])
-    assert scan.trials_of(tmp_path) == (5_958, 5_958, 30)
+    assert scan.trials_of(tmp_path) == (8_135, 8_135, 30)
 
-    # 6,000 more in another month: the log counts 6,030 over both months, which is more than the planned 5,958.
-    more = [("u", "control", 6_000)]
+    # 9,000 more in another month: the log counts 9,030 over both months, which is more than the planned 8,135.
+    more = [("u", "control", 9_000)]
     runlog.append_jsonl(tmp_path / runlog.INTENTS_FILE, [_intent("r2", "2027-01-05T10:00:00Z", more)])
-    assert scan.trials_of(tmp_path) == (6_030, 5_958, 6_030)
+    assert scan.trials_of(tmp_path) == (9_030, 8_135, 9_030)
 
 
 def test_e_without_a_brief_beyond_the_registry_n_is_the_52_of_the_registry(
@@ -821,7 +833,17 @@ def test_e_the_parts_of_the_planned_count_are_named() -> None:
             "k1_combinations": 53,
             "ab1_absorption_retest": 195,
         },
-        {"k1_combinations_unrun": 8, "dr1_depth_rank": 4},
+        {
+            "k1_combinations_unrun": 8,
+            "dr1_depth_rank": 4,
+            "t1_time_series_drafts": 867,
+            "c1m_carry_positioning_drafts": 144,
+            "xs2_flow_activity_drafts": 416,
+            "k1_combinations_drafts": 32,
+            "m2_formation": 78,
+            "m3_reaction": 380,
+            "m4_models": 260,
+        },
     )
 
 

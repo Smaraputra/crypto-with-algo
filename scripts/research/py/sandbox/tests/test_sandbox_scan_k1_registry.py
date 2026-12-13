@@ -230,7 +230,7 @@ def test_05_no_charged_id_of_k1_is_an_id_of_another_study() -> None:
 # 6. The planned partition
 
 
-def test_06_the_planned_partition_keeps_k1_at_61_in_an_n_of_5958(tmp_path: Path) -> None:
+def test_06_the_planned_partition_keeps_k1_at_61_in_an_n_of_8135(tmp_path: Path) -> None:
     registry, briefs = scan.planned_parts()
     counts = k1_declaration.counts_for(scan.K1_XS2_SIGNALS)
 
@@ -245,13 +245,25 @@ def test_06_the_planned_partition_keeps_k1_at_61_in_an_n_of_5958(tmp_path: Path)
     }
     # K1 keeps its held 61 (ruling 319). AB1's 195, written after K1's scan, is in the registry since its registering.
     # DR1's 4 is a held count that no scan reads (brief DR1 draft 5).
-    assert briefs == {UNRUN: 61 - counts["charged"], "dr1_depth_rank": 4}
+    # The counts of older drafts that never ran are held under their own keys (owner 2026-12-13, "Count all of them").
+    # K1's own held key keeps its value: the 32 that K1's first drafts named beyond 61 are in `k1_combinations_drafts`.
+    assert briefs == {
+        UNRUN: 61 - counts["charged"],
+        "dr1_depth_rank": 4,
+        "t1_time_series_drafts": 867,
+        "c1m_carry_positioning_drafts": 144,
+        "xs2_flow_activity_drafts": 416,
+        "k1_combinations_drafts": 32,
+        "m2_formation": 78,
+        "m3_reaction": 380,
+        "m4_models": 260,
+    }
     assert {UNRUN: briefs[UNRUN]} == {k1_declaration.UNRUN_KEY: counts["unrun"]}
     assert scan.PLANNED_BRIEFS == briefs and STUDY not in scan.PLANNED_BRIEFS
     assert registry[STUDY] + briefs[UNRUN] == k1_declaration.PLANNED_HELD == 61
     assert sum(registry.values()) - registry["ab1_absorption_retest"] + briefs[UNRUN] == 5_759
-    assert sum(registry.values()) + sum(briefs.values()) == 5_958
-    assert scan.trials_of(tmp_path) == (5_958, 5_958, 0)
+    assert sum(registry.values()) + sum(briefs.values()) == 8_135
+    assert scan.trials_of(tmp_path) == (8_135, 8_135, 0)
     with pytest.raises(scan.ScanError, match="both PLANNED_BRIEFS and STUDIES"):
         scan.check_briefs_not_registered({STUDY: 61}, scan.STUDIES)
     scan.check_briefs_not_registered({UNRUN: 8}, scan.STUDIES)

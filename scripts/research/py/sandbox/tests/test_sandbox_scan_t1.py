@@ -736,7 +736,7 @@ def test_a_cell_names_its_arm_its_baseline_and_a_family_that_is_its_rules() -> N
     assert by_id["t1-tsm30-t10-4h-f-d0"].baseline_id == "t1-baseline-4h"
 
 
-def test_the_planned_count_is_5958_and_t1_is_counted_once(tmp_path: Path) -> None:
+def test_the_planned_count_is_8135_and_t1_is_counted_once(tmp_path: Path) -> None:
     registry, briefs = scan.planned_parts()
 
     assert registry == {
@@ -748,9 +748,19 @@ def test_the_planned_count_is_5958_and_t1_is_counted_once(tmp_path: Path) -> Non
         "k1_combinations": 53,
         "ab1_absorption_retest": 195,
     }
-    assert briefs == {"k1_combinations_unrun": 8, "dr1_depth_rank": 4}
-    assert sum(registry.values()) + sum(briefs.values()) == 5_958
-    assert scan.trials_of(tmp_path) == (5_958, 5_958, 0)
+    assert briefs == {
+        "k1_combinations_unrun": 8,
+        "dr1_depth_rank": 4,
+        "t1_time_series_drafts": 867,
+        "c1m_carry_positioning_drafts": 144,
+        "xs2_flow_activity_drafts": 416,
+        "k1_combinations_drafts": 32,
+        "m2_formation": 78,
+        "m3_reaction": 380,
+        "m4_models": 260,
+    }
+    assert sum(registry.values()) + sum(briefs.values()) == 8_135
+    assert scan.trials_of(tmp_path) == (8_135, 8_135, 0)
     assert scan.PLANNED_BRIEFS == briefs
     with pytest.raises(scan.ScanError, match="both PLANNED_BRIEFS and STUDIES"):
         scan.check_briefs_not_registered({STUDY: 675}, scan.STUDIES)

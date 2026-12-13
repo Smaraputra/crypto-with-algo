@@ -261,7 +261,7 @@ def test_no_item_reads_the_family_or_the_parameter_of_a_cell() -> None:
     assert readers == {"_m1_cells", "_cell_json"}  # M1's cell builder and the record writer: labels only
 
 
-def test_the_planned_count_is_5958_and_c1m_is_counted_once(tmp_path: Path) -> None:
+def test_the_planned_count_is_8135_and_c1m_is_counted_once(tmp_path: Path) -> None:
     registry, briefs = scan.planned_parts()
 
     assert registry == {
@@ -273,10 +273,20 @@ def test_the_planned_count_is_5958_and_c1m_is_counted_once(tmp_path: Path) -> No
         "k1_combinations": 53,
         "ab1_absorption_retest": 195,
     }
-    assert briefs == {"k1_combinations_unrun": 8, "dr1_depth_rank": 4}
+    assert briefs == {
+        "k1_combinations_unrun": 8,
+        "dr1_depth_rank": 4,
+        "t1_time_series_drafts": 867,
+        "c1m_carry_positioning_drafts": 144,
+        "xs2_flow_activity_drafts": 416,
+        "k1_combinations_drafts": 32,
+        "m2_formation": 78,
+        "m3_reaction": 380,
+        "m4_models": 260,
+    }
     assert scan.PLANNED_BRIEFS == briefs
-    assert sum(registry.values()) + sum(briefs.values()) == 5_958
-    assert scan.trials_of(tmp_path) == (5_958, 5_958, 0)
+    assert sum(registry.values()) + sum(briefs.values()) == 8_135
+    assert scan.trials_of(tmp_path) == (8_135, 8_135, 0)
     with pytest.raises(scan.ScanError, match="both PLANNED_BRIEFS and STUDIES"):
         scan.check_briefs_not_registered({STUDY: 1_272}, scan.STUDIES)
     scan.check_briefs_not_registered({}, scan.STUDIES)
