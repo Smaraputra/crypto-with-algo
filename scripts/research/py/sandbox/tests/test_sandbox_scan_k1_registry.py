@@ -131,8 +131,9 @@ def check_helpers(signals: Sequence[str], pairs: Sequence[tuple[str, str]]) -> N
 def test_01_the_entry_is_the_last_one_and_has_the_fields_of_the_brief() -> None:
     spec = scan.STUDIES[STUDY]
 
-    assert list(scan.STUDIES)[-1] == STUDY
-    assert list(scan.STUDIES)[:-1] == list(OTHER_STUDIES)
+    # K1 was the last entry until AB1 registered after K1's scan.
+    assert list(scan.STUDIES)[-2:] == [STUDY, "ab1_absorption_retest"]
+    assert list(scan.STUDIES)[:-2] == list(OTHER_STUDIES)
     assert spec.name == STUDY
     assert spec.logged_name == "sandbox.studies.k1_combinations"
     assert spec.fitted is False and spec.fitted_keys == ()
@@ -240,13 +241,14 @@ def test_06_the_planned_partition_keeps_k1_at_61_in_an_n_of_5954(tmp_path: Path)
         "c1m_carry_positioning": 1_272,
         "xs2_flow_activity": 329,
         STUDY: counts["charged"],
+        "ab1_absorption_retest": 195,
     }
-    # K1 keeps its held 61 (ruling 319). The one other brief counted is AB1's 195, written after K1's scan.
-    assert briefs == {UNRUN: 61 - counts["charged"], "ab1_absorption_retest": 195}
+    # K1 keeps its held 61 (ruling 319). AB1's 195, written after K1's scan, is in the registry since its registering.
+    assert briefs == {UNRUN: 61 - counts["charged"]}
     assert {UNRUN: briefs[UNRUN]} == {k1_declaration.UNRUN_KEY: counts["unrun"]}
     assert scan.PLANNED_BRIEFS == briefs and STUDY not in scan.PLANNED_BRIEFS
     assert registry[STUDY] + briefs[UNRUN] == k1_declaration.PLANNED_HELD == 61
-    assert sum(registry.values()) + briefs[UNRUN] == 5_759
+    assert sum(registry.values()) - registry["ab1_absorption_retest"] + briefs[UNRUN] == 5_759
     assert sum(registry.values()) + sum(briefs.values()) == 5_954
     assert scan.trials_of(tmp_path) == (5_954, 5_954, 0)
     with pytest.raises(scan.ScanError, match="both PLANNED_BRIEFS and STUDIES"):

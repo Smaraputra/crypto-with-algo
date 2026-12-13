@@ -785,9 +785,9 @@ def _intent(run_id: str, time: str, records: list[tuple[str, str, int]]) -> dict
 def test_e_n_is_the_larger_of_the_planned_and_the_logged_counts(tmp_path: Path) -> None:
     # An empty log: the planned cells decide, 52 of M1, 3,370 of X1, 675 of T1, 1,272 of C1m, 329 of XS2 and 53 of
     # K1, all registered, and the one count kept in the briefs, the 8 that K1's charged count of 53 leaves under its
-    # held 61 (`k1_combinations_unrun`, K1 ruling 319), 5,759 so far, and the 195 of AB1's final brief, written and
-    # not yet registered (`ab1_absorption_retest`), 5,954 in all.
-    assert scan.PLANNED_BRIEFS == {"k1_combinations_unrun": 8, "ab1_absorption_retest": 195}
+    # held 61 (`k1_combinations_unrun`, K1 ruling 319), 5,759 so far, and the 195 of AB1, registered since
+    # (`ab1_absorption_retest`), 5,954 in all.
+    assert scan.PLANNED_BRIEFS == {"k1_combinations_unrun": 8}
     assert scan.trials_of(tmp_path) == (5_954, 5_954, 0)
 
     small = [(f"t{k}", "trial", 1) for k in range(30)]
@@ -819,8 +819,9 @@ def test_e_the_parts_of_the_planned_count_are_named() -> None:
             "c1m_carry_positioning": 1_272,
             "xs2_flow_activity": 329,
             "k1_combinations": 53,
+            "ab1_absorption_retest": 195,
         },
-        {"k1_combinations_unrun": 8, "ab1_absorption_retest": 195},
+        {"k1_combinations_unrun": 8},
     )
 
 

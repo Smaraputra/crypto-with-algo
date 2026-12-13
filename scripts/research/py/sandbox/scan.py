@@ -45,6 +45,7 @@ from r4 import stats as r4_stats
 from sandbox import (
     EXPLORE_END_MS,
     HISTORY_END_MS,
+    ab1_declaration,
     c1m_declaration,
     k1_declaration,
     runlog,
@@ -117,9 +118,7 @@ PLANNED_BRIEFS: dict[str, int] = {
     # It is not a study, it is counted in N until K1's own scan, and `STUDIES` holds no key of this name.
     "k1_combinations_unrun": 8,
     # AB1's 195 (brief `AB1-absorption-and-retest-draft4.md`, final by the lead's ruling 28 of 2026-12-13 after Stage 0
-    # removed nothing: 96 cells x 2 + 3 baselines), written and not yet registered. It moves to `STUDIES` on
-    # registering.
-    "ab1_absorption_retest": 195,
+    # removed nothing: 96 cells x 2 + 3 baselines) moved to `STUDIES` on registering, 195 charged records.
 }
 
 
@@ -518,6 +517,40 @@ def _k1_extra_ids() -> tuple[str, ...]:
     return tuple(ids)
 
 
+AB1_READER = "sandbox.scan_ab1"
+
+
+def _ab1_load(config: dict[str, Any], row: Mapping[str, Any]) -> Market:
+    """The market of an AB1 run, from `sandbox.scan_ab1` (imported on use: that module imports this one)."""
+    return importlib.import_module(AB1_READER).load(config, row)
+
+
+def _ab1_config(run_dir: Path) -> dict[str, Any]:
+    """The config of an AB1 run, from `sandbox.scan_ab1`: its report prints none, see `scan_t1.config_of`."""
+    return importlib.import_module(AB1_READER).config_of(run_dir)
+
+
+def _ab1_cells() -> tuple[CellSpec, ...]:
+    """The 96 delay-0 cells of AB1, each with its delay-1 partner and the baseline `ab1-baseline-<tf>` of its timeframe.
+
+    # CHOICE: as for T1, the family of a cell is its entry and exit rule and its parameter the number of the entry id
+    # (the lookback n). Both are labels of the record only: no item reads them.
+    """
+    cells = []
+    for cell in ab1_declaration.expand_cells():
+        cells.append(
+            CellSpec(
+                record_id=ab1_declaration.cell_id(cell),
+                family=f"{cell.entry}-{cell.exit}",
+                parameter=int(cell.entry.lstrip("abcdefghijklmnopqrstuvwxyz")),
+                timeframe=cell.timeframe,
+                arm_id=ab1_declaration.cell_id(replace(cell, delay=1)),
+                baseline_id=ab1_declaration.BASELINE_ID_FORM.format(tf=cell.timeframe),
+            )
+        )
+    return tuple(cells)
+
+
 def _nominable(timeframes: Sequence[str]) -> tuple[str, ...]:
     return tuple(tf for tf in timeframes if complete_bars_in_sealed_span(tf) >= SEALED_BARS_FLOOR)
 
@@ -619,6 +652,20 @@ STUDIES: Mapping[str, StudySpec] = MappingProxyType(
             book=True,
             extra_charged_ids=_k1_extra_ids(),
             reader=K1_READER,
+        ),
+        "ab1_absorption_retest": StudySpec(
+            name="ab1_absorption_retest",
+            # The name the runner logs: the importable module of the study (`sandbox.studies.ab1_absorption_retest`).
+            logged_name="sandbox.studies.ab1_absorption_retest",
+            planned_cells=195,
+            fitted=False,
+            fitted_keys=(),
+            eras=("perp",),
+            timeframes=_nominable(ab1_declaration.TIMEFRAMES),
+            cells=_ab1_cells(),
+            config_of=_ab1_config,
+            load=_ab1_load,
+            reader=AB1_READER,
         ),
     }
 )
