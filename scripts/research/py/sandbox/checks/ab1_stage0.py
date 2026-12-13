@@ -46,7 +46,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from sandbox import ab1_profile, ab1_signals, pulls, runner, t1_bars, t1_signals
+from sandbox import HISTORY_END_MS, ab1_profile, ab1_signals, pulls, runner, t1_bars, t1_signals
 from sandbox.bars import BAR_COLUMNS, DAY_MS, INTERVAL_MS
 from sandbox.checks import xs2_flow_coverage
 from sandbox.checks.c1m_coverage import unique_on_grid
@@ -73,6 +73,9 @@ LINES_PER_CELL = 2
 REASON_FIELD9 = "field 9 not confirmed"
 REASON_FLOOR = "under 50% of events flow-usable"
 REASON_SPARSE = "under 100 triggers"
+
+# The relative tolerance of the `rangeUnequalNear` count. No rule reads that count.
+NEAR_REL_TOL = 1e-9
 
 TOP_KEYS = frozenset(
     {
@@ -345,10 +348,62 @@ def profiles_of(frame: pd.DataFrame, timeframe: str, minutes: pd.DataFrame) -> a
     )
 
 
-def bar_counts(coin_bars: t1_bars.CoinBars, profiles: ab1_profile.Profiles) -> dict[str, Any]:
-    """Bars, flow-usable bars, bars per reason of `ab1_profile.REASONS`, and the loader's own counts."""
+def minute_window_counts(
+    frame: pd.DataFrame, profiles: ab1_profile.Profiles, minutes: pd.DataFrame, step_ms: int
+) -> dict[str, Any]:
+    """Where the cell bars lie against the coin's minutes, and how near the `range_unequal` bars are to equal.
+
+    `firstOpen` and `lastOpen` are the open times of the first and last cell bar as decimal text of the integer
+    (milliseconds), or "n/a" with no bar. `beforeFirstMinute` counts the bars that open before the first minute row
+    (every bar when the minutes have no row), `afterLastMinute` those that open after the last minute row (0 with no
+    row). `rangeUnequalNear` counts, among the bars whose reason is `range_unequal`, those whose largest minute high and
+    smallest minute low are each within `NEAR_REL_TOL` of the bar's high and low, relative to that high and low. The
+    minutes of a bar are found as `ab1_profile.build_profiles` finds them (`searchsorted` on `openTime`, from the
+    bar's open time up to but not including its open time plus one step). A bar reaches `range_unequal` only with a
+    complete window, so the window is never empty there.
+
+    # CHOICE: the brief gives `firstOpen` and `lastOpen` as strings "in the same text form that `minute_facts` uses",
+    # but `minute_facts` writes the open time as an integer or "n/a". The decimal text of the integer is used here, so
+    # that it reads the same as that integer.
+    """
+    times = frame["openTime"].to_numpy(dtype=np.int64)
+    minute_time = minutes["openTime"].to_numpy(dtype=np.int64)
+    if minute_time.size:
+        before = int((times < minute_time[0]).sum())
+        after = int((times > minute_time[-1]).sum())
+    else:
+        before = int(times.size)
+        after = 0
+    near = 0
+    candidates = np.flatnonzero(profiles.reason == ab1_profile.REASONS.index("range_unequal"))
+    if candidates.size:
+        bar_high = frame["high"].to_numpy(dtype=np.float64)
+        bar_low = frame["low"].to_numpy(dtype=np.float64)
+        minute_high = minutes["high"].to_numpy(dtype=np.float64)
+        minute_low = minutes["low"].to_numpy(dtype=np.float64)
+        starts = np.searchsorted(minute_time, times[candidates], side="left")
+        ends = np.searchsorted(minute_time, times[candidates] + step_ms, side="left")
+        for j, s, e in zip(candidates.tolist(), starts.tolist(), ends.tolist(), strict=True):
+            high_near = abs(float(minute_high[s:e].max()) - bar_high[j]) <= NEAR_REL_TOL * bar_high[j]
+            low_near = abs(float(minute_low[s:e].min()) - bar_low[j]) <= NEAR_REL_TOL * bar_low[j]
+            near += int(high_near and low_near)
+    return {
+        "firstOpen": str(int(times[0])) if times.size else NOT_AVAILABLE,
+        "lastOpen": str(int(times[-1])) if times.size else NOT_AVAILABLE,
+        "beforeFirstMinute": before,
+        "afterLastMinute": after,
+        "rangeUnequalNear": near,
+    }
+
+
+def bar_counts(
+    coin_bars: t1_bars.CoinBars, profiles: ab1_profile.Profiles, minutes: pd.DataFrame, timeframe: str
+) -> dict[str, Any]:
+    """Bars, flow-usable bars, bars per reason of `ab1_profile.REASONS`, the loader's own counts, and the five counts
+    of `minute_window_counts`."""
     reasons = {name: int((profiles.reason == index).sum()) for index, name in enumerate(ab1_profile.REASONS)}
     return {
+        **minute_window_counts(coin_bars.frame, profiles, minutes, INTERVAL_MS[timeframe]),
         "bars": int(profiles.usable.size),
         "usable": int(profiles.usable.sum()),
         "reasons": reasons,
@@ -455,6 +510,19 @@ def _is_empty_folder(path: Path) -> bool:
         return next(entries, None) is None
 
 
+def _refuse_late_periods(pull: pulls.Pull, option: str) -> None:
+    """Refuse a pull whose manifest lists, for a coin of `SIGNAL_COINS`, a period that starts at or after the end of
+    the sandbox's history. `pulls._is_sealed_period` drops only the span from the end of the exploration to that end,
+    so a later period would not be dropped by name and a reader would open its file. The message holds no path and no
+    period. A symbol outside `SIGNAL_COINS` is not looked at, because Stage 0 reads no file of it."""
+    for symbol in SIGNAL_COINS:
+        for period, _key in pull.files.get(symbol, ()):
+            if pulls._period_start_ms(period) >= HISTORY_END_MS:
+                raise RefusedInput(
+                    f"{option}: the manifest lists a period at or after the end of the sandbox's history"
+                )
+
+
 def _setup(args: argparse.Namespace) -> Inputs:
     """Every refusal of `count`, before anything is created."""
     out = Path(args.out)
@@ -466,6 +534,9 @@ def _setup(args: argparse.Namespace) -> Inputs:
         pull_1m=_open_expected(args.um_1m, PULL_DATASETS["um-1m"], "--um-1m"),
         export=Path(args.export),
     )
+    # Before anything is created and before any data file is opened: `open_pull` stats the keys and opens none.
+    for option, pull in (("--um-1h", inputs.pull_1h), ("--um-1d", inputs.pull_1d), ("--um-1m", inputs.pull_1m)):
+        _refuse_late_periods(pull, option)
     if not (inputs.export / "manifest.json").is_file():
         raise RefusedInput("--export: the folder holds no manifest")
     return inputs
@@ -514,6 +585,9 @@ def _pooled_bars(per_coin: Mapping[str, Mapping[str, Any]], timeframe: str) -> d
         "bars": sum(row["bars"] for row in rows),
         "usable": sum(row["usable"] for row in rows),
         "reasons": _sum_dicts([row["reasons"] for row in rows]),
+        "beforeFirstMinute": sum(row["beforeFirstMinute"] for row in rows),
+        "afterLastMinute": sum(row["afterLastMinute"] for row in rows),
+        "rangeUnequalNear": sum(row["rangeUnequalNear"] for row in rows),
     }
 
 
@@ -564,7 +638,7 @@ def count_all(args: argparse.Namespace, inputs: Inputs, log: _Log) -> dict[str, 
                 coin_bars = t1_bars.load_coin_bars(inputs.bars_pull(timeframe), inputs.export, symbol, timeframe)
             with _step(log, f"profiles-{timeframe}", symbol):
                 profiles = profiles_of(coin_bars.frame, timeframe, minutes)
-                entry["bars"][timeframe] = bar_counts(coin_bars, profiles)
+                entry["bars"][timeframe] = bar_counts(coin_bars, profiles, minutes, timeframe)
                 signal_bars[timeframe][symbol] = signal_bars_of(coin_bars.frame, profiles)
         per_coin[symbol] = entry
         # The minutes of this coin are released before the next coin is read.
@@ -607,6 +681,11 @@ def _utc(open_time: Any) -> str:
     if not isinstance(open_time, int):
         return NOT_AVAILABLE
     return (datetime(1970, 1, 1, tzinfo=UTC) + timedelta(milliseconds=open_time)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _utc_text(open_time_text: str) -> str:
+    """`_utc` of an open time kept as decimal text, or "n/a"."""
+    return _utc(int(open_time_text)) if open_time_text != NOT_AVAILABLE else NOT_AVAILABLE
 
 
 def _md_table(header: Sequence[str], rows: Sequence[Sequence[Any]]) -> list[str]:
@@ -697,8 +776,21 @@ def render_markdown(doc: Mapping[str, Any]) -> str:
     rows = []
     for timeframe in doc["timeframes"]:
         pooled = doc["barsPooled"][timeframe]
-        rows.append([timeframe, pooled["bars"], pooled["usable"], *(pooled["reasons"][name] for name in reasons)])
-    lines += _md_table(["timeframe", "bars", "usable", *reasons], rows)
+        rows.append(
+            [
+                timeframe,
+                pooled["bars"],
+                pooled["usable"],
+                *(pooled["reasons"][name] for name in reasons),
+                pooled["beforeFirstMinute"],
+                pooled["afterLastMinute"],
+                pooled["rangeUnequalNear"],
+            ]
+        )
+    lines += _md_table(
+        ["timeframe", "bars", "usable", *reasons, "before first minute", "after last minute", "range unequal near"],
+        rows,
+    )
     lines += ["", "## Flow-usable bars, per coin", ""]
     rows = []
     for symbol in coins:
@@ -717,6 +809,11 @@ def render_markdown(doc: Mapping[str, Any]) -> str:
                     b["missingSteps"],
                     b["missingDays"],
                     b["badBars"],
+                    _utc_text(b["firstOpen"]),
+                    _utc_text(b["lastOpen"]),
+                    b["beforeFirstMinute"],
+                    b["afterLastMinute"],
+                    b["rangeUnequalNear"],
                 ]
             )
     lines += _md_table(
@@ -732,6 +829,11 @@ def render_markdown(doc: Mapping[str, Any]) -> str:
             "missing steps",
             "missing days",
             "bad bars",
+            "first bar open (UTC)",
+            "last bar open (UTC)",
+            "before first minute",
+            "after last minute",
+            "range unequal near",
         ],
         rows,
     )

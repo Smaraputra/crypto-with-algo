@@ -605,12 +605,29 @@ def bars_of(counted: Counted, symbol: str, timeframe: str) -> dict[str, Any]:
 
 
 NO_REASON = {"missing_minutes": 0, "bad_minute": 0, "range_unequal": 0, "volume_unequal": 0, "flat": 0}
+# The open time of the last cell bar of each timeframe: the first bar opens at START_MS, there are 528 hourly bars (last
+# index 527), 132 bars of 4 hours (last index 131) and 22 daily bars (last index 21).
+LAST_BAR_OPEN = {"1h": START_MS + 527 * HOUR_MS, "4h": START_MS + 131 * 4 * HOUR_MS, "1d": START_MS + 21 * DAY_MS}
+
+
+def window_counts(timeframe: str, *, near: int = 0) -> dict[str, Any]:
+    """The five window keys of a coin in the world. Both coins have a minute row at START_MS (minute 0 is dropped by
+    neither) and at the last minute (index 31,679), so no bar lies before the first or after the last minute row: 0 and
+    0. The one changed high (BTC, 1h, hour 190) is 0.25 under 101, far outside 1e-9 relative: `near` stays 0."""
+    return {
+        "firstOpen": str(START_MS),
+        "lastOpen": str(LAST_BAR_OPEN[timeframe]),
+        "beforeFirstMinute": 0,
+        "afterLastMinute": 0,
+        "rangeUnequalNear": near,
+    }
 
 
 def test_4_btc_bars_a_missing_minute_a_changed_high_and_clean_bars(counted: Counted) -> None:
     # 1h: 528 bars. Hours 7, 50 and 241 lose a minute (missing_minutes 3). Hour 190's export high is 100.75 where the
     # minutes reach 101 (range_unequal 1). Usable: 528 - 4 = 524. The export replaces every pulled bar, one differs.
     assert bars_of(counted, BTC, "1h") == {
+        **window_counts("1h"),
         "bars": 528,
         "usable": 524,
         "reasons": {**NO_REASON, "missing_minutes": 3, "range_unequal": 1},
@@ -626,6 +643,7 @@ def test_4_btc_bars_a_missing_minute_a_changed_high_and_clean_bars(counted: Coun
     # sits in bar 47 beside three hours that reach 101, so the 4h high is 101 and the bar is clean. Usable 129. The
     # overlay counts are those of the hourly series.
     assert bars_of(counted, BTC, "4h") == {
+        **window_counts("4h"),
         "bars": 132,
         "usable": 129,
         "reasons": {**NO_REASON, "missing_minutes": 3},
@@ -640,6 +658,7 @@ def test_4_btc_bars_a_missing_minute_a_changed_high_and_clean_bars(counted: Coun
     # 1d: 22 bars. The missing minutes fall on days 0, 2 and 10. The export's daily bar of day 7 still has the high 101
     # (the day's other hours reach it), so nothing differs. Usable 19.
     assert bars_of(counted, BTC, "1d") == {
+        **window_counts("1d"),
         "bars": 22,
         "usable": 19,
         "reasons": {**NO_REASON, "missing_minutes": 3},
@@ -657,6 +676,7 @@ def test_4_eth_bars_one_missing_minute_in_a_spike_hour(counted: Counted) -> None
     # ETH loses minute 6090: hour 101, 4h bar 25, day 4. One unusable bar at each timeframe, no overlay difference.
     for timeframe, bars, usable, replaced in (("1h", 528, 527, 528), ("4h", 132, 131, 528), ("1d", 22, 21, 22)):
         assert bars_of(counted, ETH, timeframe) == {
+            **window_counts(timeframe),
             "bars": bars,
             "usable": usable,
             "reasons": {**NO_REASON, "missing_minutes": 1},
@@ -672,11 +692,141 @@ def test_4_eth_bars_one_missing_minute_in_a_spike_hour(counted: Counted) -> None
 
 def test_4_pooled_bars(counted: Counted) -> None:
     # bars: 2 x 528, 2 x 132, 2 x 22. Usable: 524 + 527, 129 + 131, 19 + 21. Missing minutes: 3 + 1 at each
-    # timeframe, and the one range_unequal bar of BTC at 1h.
+    # timeframe, and the one range_unequal bar of BTC at 1h. The three window counts are the sums of two coins that each
+    # have 0, 0 and 0 (no bar before the first or after the last minute row, the changed high is not near): 0, 0, 0. The
+    # two open-time strings are not pooled.
+    window = {"beforeFirstMinute": 0, "afterLastMinute": 0, "rangeUnequalNear": 0}
     assert counted.doc["barsPooled"] == {
-        "1h": {"bars": 1056, "usable": 1051, "reasons": {**NO_REASON, "missing_minutes": 4, "range_unequal": 1}},
-        "4h": {"bars": 264, "usable": 260, "reasons": {**NO_REASON, "missing_minutes": 4}},
-        "1d": {"bars": 44, "usable": 40, "reasons": {**NO_REASON, "missing_minutes": 4}},
+        "1h": {
+            "bars": 1056,
+            "usable": 1051,
+            "reasons": {**NO_REASON, "missing_minutes": 4, "range_unequal": 1},
+            **window,
+        },
+        "4h": {"bars": 264, "usable": 260, "reasons": {**NO_REASON, "missing_minutes": 4}, **window},
+        "1d": {"bars": 44, "usable": 40, "reasons": {**NO_REASON, "missing_minutes": 4}, **window},
+    }
+
+
+# Hand-built frames for the window counts. A bar here is three minutes long, which `ab1_profile.build_profiles` allows
+# (any positive multiple of one minute). Every minute has open and close 100, volume 1 and taker-buy volume 0.5. The
+# highs of the minutes of one bar are 100.5, 101, 100.5 and the lows 99.5, 99, 99.5, so the largest high is 101 and the
+# smallest low is 99 in every complete bar.
+SMALL_STEP = 3 * MINUTE_MS
+MINUTE_HIGHS = (100.5, 101.0, 100.5)
+MINUTE_LOWS = (99.5, 99.0, 99.5)
+SMALL_MAX, SMALL_MIN = 101.0, 99.0
+RANGE_UNEQUAL = ab1_profile.REASONS.index("range_unequal")
+MISSING = ab1_profile.REASONS.index("missing_minutes")
+
+
+def small_minutes(first_open: int, rows: int) -> pd.DataFrame:
+    """`rows` consecutive minutes from `first_open` with the repeating high and low pattern above."""
+    return pd.DataFrame(
+        {
+            "openTime": first_open + np.arange(rows, dtype=np.int64) * MINUTE_MS,
+            "open": np.full(rows, 100.0),
+            "high": np.resize(np.array(MINUTE_HIGHS), rows),
+            "low": np.resize(np.array(MINUTE_LOWS), rows),
+            "close": np.full(rows, 100.0),
+            "volume": np.full(rows, 1.0),
+            "quoteVolume": np.full(rows, 100.0),
+            "trades": np.full(rows, 1.0),
+            "takerBuyVolume": np.full(rows, 0.5),
+        }
+    )
+
+
+def small_bars(first_open: int, highs: Sequence[float], lows: Sequence[float]) -> pd.DataFrame:
+    """Bars of three minutes from `first_open` with the given highs and lows and the volume 3 (the sum of three)."""
+    return pd.DataFrame(
+        {
+            "openTime": first_open + np.arange(len(highs), dtype=np.int64) * SMALL_STEP,
+            "high": np.array(highs, dtype=np.float64),
+            "low": np.array(lows, dtype=np.float64),
+            "volume": np.full(len(highs), 3.0),
+        }
+    )
+
+
+def small_profiles(bars: pd.DataFrame, minutes: pd.DataFrame) -> ab1_profile.Profiles:
+    return ab1_profile.build_profiles(
+        bars["openTime"].to_numpy(),
+        bars["high"].to_numpy(),
+        bars["low"].to_numpy(),
+        bars["volume"].to_numpy(),
+        SMALL_STEP,
+        minutes,
+    )
+
+
+def test_4_a_high_one_ulp_off_is_range_unequal_and_near() -> None:
+    # Nine minutes (three bars of three), all complete and good. Bar 0: high one ulp above the largest minute high,
+    # low equal. Bar 1: low one ulp below the smallest minute low, high equal. Bar 2: high 1% above the largest minute
+    # high (102.01), low equal. None of the three equals the minutes' range exactly, so each is `range_unequal`. One ulp
+    # is about 1.4e-14 relative, under 1e-9: bars 0 and 1 are near. 1% is 1e-2, over 1e-9: bar 2 is not. Count 2.
+    minutes = small_minutes(START_MS, 9)
+    bars = small_bars(
+        START_MS,
+        [float(np.nextafter(SMALL_MAX, np.inf)), SMALL_MAX, SMALL_MAX * 1.01],
+        [SMALL_MIN, float(np.nextafter(SMALL_MIN, -np.inf)), SMALL_MIN],
+    )
+    profiles = small_profiles(bars, minutes)
+    assert profiles.reason.tolist() == [RANGE_UNEQUAL] * 3
+    assert not profiles.usable.any()
+    counts = stage0.minute_window_counts(bars, profiles, minutes, SMALL_STEP)
+    assert counts == {
+        "firstOpen": str(START_MS),
+        "lastOpen": str(START_MS + 2 * SMALL_STEP),
+        "beforeFirstMinute": 0,
+        "afterLastMinute": 0,
+        "rangeUnequalNear": 2,
+    }
+    assert stage0.NEAR_REL_TOL == 1e-9
+
+
+def test_4_bars_before_and_after_the_minutes() -> None:
+    # Five bars of three minutes open at START_MS + k * 3 minutes, k = 0..4 (minutes 0, 3, 6, 9, 12). The minutes start
+    # at minute 6 (the open of bar 2) and run six rows to minute 11 (bar 3 is complete, bar 4 opens at minute 12, after
+    # the last minute row). Before the first minute row (open below minute 6): bars 0 and 1, so 2. After the last minute
+    # row (open above minute 11): bar 4, so 1. A bar that opens exactly at the first minute row is not before it, bar 3
+    # opens at minute 9, below the last row. Bars 2 and 3 equal the minutes' range and volume (101, 99, 3): usable.
+    # The reasons are missing_minutes for bars 0, 1 and 4. No bar is range_unequal: near 0.
+    minutes = small_minutes(START_MS + 6 * MINUTE_MS, 6)
+    bars = small_bars(START_MS, [SMALL_MAX] * 5, [SMALL_MIN] * 5)
+    profiles = small_profiles(bars, minutes)
+    assert profiles.reason.tolist() == [MISSING, MISSING, -1, -1, MISSING]
+    assert profiles.usable.tolist() == [False, False, True, True, False]
+    counts = stage0.minute_window_counts(bars, profiles, minutes, SMALL_STEP)
+    assert counts == {
+        "firstOpen": str(START_MS),
+        "lastOpen": str(START_MS + 4 * SMALL_STEP),
+        "beforeFirstMinute": 2,
+        "afterLastMinute": 1,
+        "rangeUnequalNear": 0,
+    }
+    # No minute row at all: every bar is before the first minute, none is after the last, and no bar is range_unequal.
+    no_minutes = pd.DataFrame(
+        {name: np.empty(0, dtype=np.int64 if name == "openTime" else np.float64) for name in BAR_COLUMNS}
+    )
+    profiles = small_profiles(bars, no_minutes)
+    assert profiles.reason.tolist() == [MISSING] * 5
+    assert stage0.minute_window_counts(bars, profiles, no_minutes, SMALL_STEP) == {
+        "firstOpen": str(START_MS),
+        "lastOpen": str(START_MS + 4 * SMALL_STEP),
+        "beforeFirstMinute": 5,
+        "afterLastMinute": 0,
+        "rangeUnequalNear": 0,
+    }
+    # No bar at all: both open times are "n/a" and every count is 0.
+    none = small_bars(START_MS, [], [])
+    profiles = small_profiles(none, minutes)
+    assert stage0.minute_window_counts(none, profiles, minutes, SMALL_STEP) == {
+        "firstOpen": "n/a",
+        "lastOpen": "n/a",
+        "beforeFirstMinute": 0,
+        "afterLastMinute": 0,
+        "rangeUnequalNear": 0,
     }
 
 
@@ -781,6 +931,206 @@ def test_5_the_module_has_no_copy_of_a_signal_rule_and_calls_ab1_signals() -> No
         assert call in source
     for word in ("sliding_window_view", "RETEST_WINDOW", "insort", "bisect"):
         assert word not in source
+
+
+# ---- 5b. the pooled counts on bars built without a tree, every trigger kind above 0 ----
+#
+# The bars below are built so that every count is known before any code runs. Price bars (high, low, close), all with
+# a lookback of 5 (the window of a bar is the 5 bars before it):
+#
+#     flat F       (101, 99, 100)      so a window of flat bars has HH = 101 and LL = 99
+#     up push      (103, 99.5, 100)    high above HH, close under HH, low above LL: a failed push up, no break
+#     down push    (100.5, 97, 100)    low under LL, close over LL, high under HH: a failed push down, no break
+#     break up     (103, 100, 102.5)   close over HH: a fresh Donchian break up (and no failed push, the close is over)
+#     retest up    (103, 100.5, 102)   the window holds the break bar (HH = 103), so no event; low 100.5 touches the
+#                                      level 101 and the close 102 is back above it: the retest trigger, long side
+#     break down   (99.5, 96, 97.5)    close under LL: a fresh break down
+#     retest down  (99.5, 97, 98)      high 99.5 touches the level 99, close 98 is under it: the retest trigger, short
+#
+# Every block is 6 flat bars and then its body (one bar for a push, two for a break and its retest), so the window of
+# every body bar starts with flat bars only and a flat bar is never an event (its window has HH at least 101 and LL at
+# most 99, because a window of 5 bars holds at least 3 flat bars). The blocks, in order, are
+# (up push, down push, break and retest up, up push, down push, break and retest down), four times: per coin 8 up
+# pushes, 8 down pushes, 4 retests long and 4 retests short. Each of the three coins starts with 24 flat bars plus its
+# own number (0, 1, 2) of extra flat bars, so that no two events of two coins share a bar and the order of all events
+# in time is fixed. The unit (Wilder ATR over 20 bars, from bar 19) is finite from bar 19 and the first body bar is
+# bar 30.
+#
+# The profile of an event bar has volume in the lowest and the highest bucket only. Bucket 47 lies wholly above and
+# bucket 0 wholly below the level (the level is 40 to 60 percent up the log range of the bar, far from both ends).
+# With volume `P` in the bucket beyond the level and 1 in the other, taker-buy share `a` in bucket 47 and 0.5 in bucket
+# 0, both measures follow from the code of `ab1_profile.beyond_many` and `ab1_signals._measures`:
+#
+#     r = a - 0.5 on both sides (up: 47 is beyond, a - 0.5. down: 0 is beyond, (1 - 0.5) - (1 - a) = a - 0.5)
+#     s = P / (P + 1) on both sides
+#
+# The k-th event that is flow-usable, in time order over the three coins (k = 0, 1, ...), gets a = 0.1 + 0.8 k / U and
+# P = U - k + 1 (U the number of flow-usable events), so r rises and s falls strictly from event to event. Every earlier
+# value is then below the own r (top third of the reference set) and above the own s (bottom third), so the flow
+# condition holds for every flow-usable event that has M or more earlier flow-usable events: k >= M. The events in time
+# order are numbered g = 0, 1, ...; the events with g % 6 == 5 sit on bars that are not flow-usable (a NaN profile).
+#
+#     events: 3 coins x 16 = 48, up 24, down 24. Flow-usable: 48 - 8 (g = 5, 11, ..., 47) = 40 = U.
+#     defined (each measure) = U = 40. n_ref of the k-th is k, so under M = 3 are k = 0, 1, 2: 3.
+#     triggers: fp 48 (every event), abs = exh = U - M = 37, rt = 3 coins x (4 + 4) = 24.
+
+LOOKBACK = 5
+ENTRY_KINDS = ("fp", "abs", "exh", "rt")
+SHAPED_COINS = ("AAAUSDT", "BBBUSDT", "CCCUSDT")
+BAR_FLAT = (101.0, 99.0, 100.0)
+BLOCK_BARS = {
+    "up": ((103.0, 99.5, 100.0),),
+    "down": ((100.5, 97.0, 100.0),),
+    "break_up": ((103.0, 100.0, 102.5), (103.0, 100.5, 102.0)),
+    "break_down": ((99.5, 96.0, 97.5), (99.5, 97.0, 98.0)),
+}
+BLOCK_ORDER = ("up", "down", "break_up", "up", "down", "break_down") * 4
+FLAT_BEFORE = 6
+WARMUP = 24
+BUCKETS = ab1_profile.K
+
+
+def shaped_prices(extra: int) -> tuple[np.ndarray, list[tuple[int, str]]]:
+    """The (high, low, close) rows of one coin as an array of shape (m, 3), and its events as (bar index, side)."""
+    rows = [BAR_FLAT] * (WARMUP + extra)
+    events: list[tuple[int, str]] = []
+    for block in BLOCK_ORDER:
+        rows += [BAR_FLAT] * FLAT_BEFORE
+        if block in ("up", "down"):
+            events.append((len(rows), block))
+        rows += list(BLOCK_BARS[block])
+    rows += [BAR_FLAT] * FLAT_BEFORE
+    return np.array(rows, dtype=np.float64), events
+
+
+def shaped_coins() -> tuple[dict[str, ab1_signals.SignalBars], int]:
+    """The three coins with their profiles as derived above, and U, the number of flow-usable events."""
+    prices = {symbol: shaped_prices(extra) for extra, symbol in enumerate(SHAPED_COINS)}
+    order = sorted((bar, symbol, side) for symbol, (_rows, events) in prices.items() for bar, side in events)
+    usable_events = len(order) - len(order) // 6  # g % 6 == 5 is not flow-usable
+    rank_of: dict[tuple[str, int], tuple[int, str]] = {}
+    rank = 0
+    for g, (bar, symbol, side) in enumerate(order):
+        if g % 6 != 5:
+            rank_of[(symbol, bar)] = (rank, side)
+            rank += 1
+    assert rank == usable_events
+    coins: dict[str, ab1_signals.SignalBars] = {}
+    for index, (symbol, (rows, events)) in enumerate(prices.items()):
+        m = rows.shape[0]
+        # The profile of a bar that carries no event is never read by a measure. It is seeded noise, to show that.
+        rng = np.random.default_rng(37_220 + index)
+        volume = rng.uniform(0.5, 1.5, size=(m, BUCKETS))
+        taker = volume * 0.5
+        usable = np.ones(m, dtype=bool)
+        for bar, _side in events:
+            if (symbol, bar) not in rank_of:
+                usable[bar] = False
+                volume[bar] = np.nan
+                taker[bar] = np.nan
+        for (name, bar), (k, side) in rank_of.items():
+            if name != symbol:
+                continue
+            share = 0.1 + 0.8 * k / usable_events
+            beyond = float(usable_events - k + 1)
+            high_bucket, low_bucket = (beyond, 1.0) if side == "up" else (1.0, beyond)
+            volume[bar] = 0.0
+            taker[bar] = 0.0
+            volume[bar, BUCKETS - 1], volume[bar, 0] = high_bucket, low_bucket
+            taker[bar, BUCKETS - 1], taker[bar, 0] = share * high_bucket, 0.5 * low_bucket
+        high, low, close = rows[:, 0], rows[:, 1], rows[:, 2]
+        coins[symbol] = ab1_signals.SignalBars(
+            open_time=START_MS + np.arange(m, dtype=np.int64) * HOUR_MS,
+            high=high,
+            low=low,
+            close=close,
+            unit=t1_signals.unit(high, low, close),
+            volume=volume,
+            taker=taker,
+            usable=usable,
+        )
+    return coins, usable_events
+
+
+def direct_counts(coins: dict[str, ab1_signals.SignalBars], step_ms: int, n: int) -> dict[str, Any]:
+    """The pooled counts from `ab1_signals` called directly. Triggers are taken per coin and per side, then added."""
+    found = {symbol: ab1_signals.events(bars, n) for symbol, bars in coins.items()}
+    times = {symbol: bars.open_time for symbol, bars in coins.items()}
+    counts: dict[str, Any] = {
+        "up": sum(int(ev.up.sum()) for ev in found.values()),
+        "down": sum(int(ev.down.sum()) for ev in found.values()),
+        "flowUsable": sum(int(((found[s].up | found[s].down) & coins[s].usable).sum()) for s in coins),
+    }
+    counts["events"] = counts["up"] + counts["down"]
+    for measure in ("abs", "exh"):
+        flags = ab1_signals.flow_flags(found, times, step_ms, measure)
+        n_ref = np.concatenate([flags[s].n_ref for s in coins])
+        counts[measure] = {
+            "defined": int((n_ref >= 0).sum()),
+            "underM": int(((n_ref >= 0) & (n_ref < ab1_signals.M_REFERENCE)).sum()),
+        }
+    counts["triggers"] = {}
+    for kind in ENTRY_KINDS:
+        states = ab1_signals.entry_states(f"{kind}{n}", coins, step_ms)
+        counts["triggers"][kind] = sum(int(s.long.sum()) + int(s.short.sum()) for s in states.values())
+    return counts
+
+
+def test_5_pooled_counts_with_every_trigger_kind_above_zero(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(ab1_signals, "M_REFERENCE", TEST_M)
+    coins, usable_events = shaped_coins()
+    assert usable_events == 40
+    counts = stage0.pooled_event_counts(coins, HOUR_MS, LOOKBACK)
+    # every kind of trigger is above 0, and both measures are defined on more events than have fewer than M references
+    assert all(counts["triggers"][kind] > 0 for kind in ENTRY_KINDS)
+    assert counts["abs"]["defined"] > counts["abs"]["underM"]
+    assert counts["exh"]["defined"] > counts["exh"]["underM"]
+    # equal to the libraries called directly, with the triggers taken per coin and per side and added
+    assert counts == direct_counts(coins, HOUR_MS, LOOKBACK)
+    # and to the counts worked out above
+    assert (counts["events"], counts["up"], counts["down"], counts["flowUsable"]) == (48, 24, 24, 40)
+    assert counts["abs"] == {"defined": 40, "underM": 3}
+    assert counts["exh"] == {"defined": 40, "underM": 3}
+    assert counts["triggers"] == {"fp": 48, "abs": 37, "exh": 37, "rt": 24}
+    # the same dictionary whatever the order of the coins
+    reversed_coins = dict(reversed(list(coins.items())))
+    assert list(reversed_coins) != list(coins)
+    assert stage0.pooled_event_counts(reversed_coins, HOUR_MS, LOOKBACK) == counts
+
+
+def random_walk_coin(seed: int, bars: int = 400) -> ab1_signals.SignalBars:
+    """Seeded random-walk bars with a random profile on about nine bars in ten (a NaN row on the others)."""
+    rng = np.random.default_rng(seed)
+    close = 100.0 * np.exp(np.cumsum(rng.normal(0.0, 0.01, size=bars)))
+    previous = np.concatenate(([100.0], close[:-1]))
+    high = np.maximum(previous, close) * np.exp(np.abs(rng.normal(0.0, 0.006, size=bars)))
+    low = np.minimum(previous, close) * np.exp(-np.abs(rng.normal(0.0, 0.006, size=bars)))
+    volume = rng.uniform(0.5, 1.5, size=(bars, BUCKETS))
+    taker = volume * rng.uniform(0.2, 0.8, size=(bars, BUCKETS))
+    usable = rng.uniform(size=bars) < 0.9
+    volume[~usable] = np.nan
+    taker[~usable] = np.nan
+    return ab1_signals.SignalBars(
+        open_time=START_MS + np.arange(bars, dtype=np.int64) * HOUR_MS,
+        high=high,
+        low=low,
+        close=close,
+        unit=t1_signals.unit(high, low, close),
+        volume=volume,
+        taker=taker,
+        usable=usable,
+    )
+
+
+@pytest.mark.parametrize("n", [3, 5])
+def test_5_pooled_counts_equal_ab1_signals_on_seeded_random_walks(monkeypatch: pytest.MonkeyPatch, n: int) -> None:
+    # Three coins of 400 bars from the seeds 37,210 to 37,212. The counts are whatever the series give: the claim is
+    # that the pooled counts equal the libraries called directly and do not depend on the order of the coins.
+    monkeypatch.setattr(ab1_signals, "M_REFERENCE", TEST_M)
+    coins = {f"COIN{i}USDT": random_walk_coin(37_210 + i) for i in range(3)}
+    counts = stage0.pooled_event_counts(coins, HOUR_MS, n)
+    assert counts == direct_counts(coins, HOUR_MS, n)
+    assert stage0.pooled_event_counts(dict(reversed(list(coins.items()))), HOUR_MS, n) == counts
 
 
 # ---- 6. value discipline ----
@@ -1111,6 +1461,77 @@ def test_9_count_refuses_an_unreadable_pull_and_an_export_without_a_manifest(
     assert run_main(count_argv({**world, "um-1m": tmp_path / "nowhere"}, out)).code == 2
     assert run_main(count_argv({**world, "export": tmp_path}, out)).code == 2
     assert not out.exists()
+
+
+def late_tree(world: dict[str, Path], tmp_path: Path, dataset: str, symbol: str, period: str) -> dict[str, Path]:
+    """The world with the pull of `dataset` replaced by one whose manifest lists a file of `symbol` for `period` beside
+    a December file of BTCUSDT. Both zip files exist and hold bytes that are not an archive, so any read fails."""
+    files = [PullFile(BTC, "2024-12", GARBAGE), PullFile(symbol, period, GARBAGE)]
+    return {**world, dataset: write_pull(tmp_path / f"late-{dataset}", dataset, files)}
+
+
+@pytest.mark.parametrize("period", ["2026-11", "2026-12-05"])
+@pytest.mark.parametrize("dataset", ["um-1h", "um-1d", "um-1m"])
+def test_9_count_refuses_a_period_at_or_after_the_end_of_history(
+    world: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dataset: str, period: str
+) -> None:
+    # 2026-11 starts exactly at the end of the sandbox's history (2026-11-01 00:00 UTC), 2026-12-05 after it. Neither is
+    # dropped by name as sealed, so the refusal is the only guard. A coin of the study lists it, in one pull at a time.
+    apply_study_patches(monkeypatch)
+    paths = late_tree(world, tmp_path, dataset, BTC, period)
+    opened: list[str] = []
+    called: list[str] = []
+    SpyZip.recorded = opened
+    real_open = builtins.open
+
+    def spy_open(file: Any, *args: Any, **kwargs: Any) -> Any:
+        if isinstance(file, str | bytes | os.PathLike):
+            opened.append(os.fsdecode(file))
+        return real_open(file, *args, **kwargs)
+
+    def spy_reader(name: str) -> Any:
+        def reader(*args: Any, **kwargs: Any) -> Any:
+            called.append(name)
+            raise AssertionError(name)
+
+        return reader
+
+    monkeypatch.setattr(zipfile, "ZipFile", SpyZip)
+    monkeypatch.setattr(builtins, "open", spy_open)
+    monkeypatch.setattr(io, "open", spy_open)
+    monkeypatch.setattr(ab1_profile, "load_minutes", spy_reader("load_minutes"))
+    monkeypatch.setattr(t1_bars, "load_coin_bars", spy_reader("load_coin_bars"))
+    monkeypatch.setattr(xs2, "read_kline_file_counts", spy_reader("read_kline_file_counts"))
+    out = tmp_path / "out"
+    run = run_main(count_argv(paths, out))
+    monkeypatch.undo()
+    assert run.code == 2
+    assert run.stderr.startswith("bad input:")
+    option = "--" + dataset
+    assert option in run.stderr
+    assert "end of the sandbox's history" in run.stderr
+    assert period not in run.stderr and str(tmp_path) not in run.stderr
+    assert not out.exists()
+    assert called == []
+    # `opened` holds the paths given to `open` and to `zipfile.ZipFile`: no zip file of the tree was opened.
+    assert [p for p in opened if p.endswith(".zip")] == []
+
+
+@pytest.mark.parametrize("dataset", ["um-1h", "um-1d", "um-1m"])
+def test_9_a_late_period_of_a_coin_outside_the_ten_does_not_refuse(
+    world: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dataset: str
+) -> None:
+    # XRPUSDT is not one of the two coins of the test study, so Stage 0 reads no file of it and the late period is not
+    # looked at. `_setup` opens nothing but the plan and the manifest and returns the inputs. The period just under the
+    # end (2026-10) of a coin of the study is sealed by name, not refused here.
+    apply_study_patches(monkeypatch)
+    out = tmp_path / "out"
+    paths = late_tree(world, tmp_path, dataset, "XRPUSDT", "2026-12-05")
+    inputs = stage0._setup(stage0.build_parser().parse_args(count_argv(paths, out)))
+    assert (inputs.pull_1h.dataset, inputs.pull_1d.dataset, inputs.pull_1m.dataset) == ("um-1h", "um-1d", "um-1m")
+    assert not out.exists()
+    inside = late_tree(world, tmp_path / "inside", dataset, BTC, "2026-10")
+    stage0._setup(stage0.build_parser().parse_args(count_argv(inside, out)))
 
 
 # ---- 10. determinism ----
