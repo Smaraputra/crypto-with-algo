@@ -11,12 +11,19 @@ bar interval). The default 1 is the draw as it has always been. A larger value k
 calendar position below `from_idx` exactly as given, and shuffles or signs only the returns at positions
 `from_idx` and later, chained from the coin's last real close before `from_idx`. A later study uses this to
 null-test a span of the history only (brief T1, "Built so that a sealed read can reuse it").
+
+Both draws also take the keyword-only argument `with_source` (brief AB1, "The profile travels with its bar"). The
+default False is the draw as it was before the argument existed: the same return value, byte for byte, and the same
+draws from the generator. With True each draw also returns a `BarSource` by symbol: for every bar of that symbol's
+surrogate, the row of the input frame it was rebuilt from and whether the sign surrogate mirrored it. The frames, the
+block usage and the draws from the generator are the same with True as with False.
 """
 
 from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from typing import Literal, overload
 
 import numpy as np
 import pandas as pd
@@ -35,6 +42,14 @@ class BlockUsage:
 
     blocks_total: int
     blocks_used: int
+
+
+@dataclass(frozen=True)
+class BarSource:
+    """Where each bar of one symbol's surrogate came from."""
+
+    index: np.ndarray  # (n_out,) int64: row of the input frame the surrogate bar was rebuilt from
+    flipped: np.ndarray  # (n_out,) bool: True where the sign surrogate mirrored the bar
 
 
 def block_order(n: int, block_len: int, rng: np.random.Generator) -> list[np.ndarray]:
@@ -164,13 +179,42 @@ def _check_from_idx(from_idx: object, size: int) -> int:
     return int(from_idx)
 
 
+@overload
 def joint_surrogates(
     frames: dict[str, pd.DataFrame],
     interval_ms: int,
     block_len: int,
     rng: np.random.Generator,
     from_idx: int = 1,
-) -> tuple[dict[str, pd.DataFrame], dict[str, BlockUsage]]:
+    *,
+    with_source: Literal[False] = False,
+) -> tuple[dict[str, pd.DataFrame], dict[str, BlockUsage]]: ...
+
+
+@overload
+def joint_surrogates(
+    frames: dict[str, pd.DataFrame],
+    interval_ms: int,
+    block_len: int,
+    rng: np.random.Generator,
+    from_idx: int = 1,
+    *,
+    with_source: Literal[True],
+) -> tuple[dict[str, pd.DataFrame], dict[str, BlockUsage], dict[str, BarSource]]: ...
+
+
+def joint_surrogates(
+    frames: dict[str, pd.DataFrame],
+    interval_ms: int,
+    block_len: int,
+    rng: np.random.Generator,
+    from_idx: int = 1,
+    *,
+    with_source: bool = False,
+) -> (
+    tuple[dict[str, pd.DataFrame], dict[str, BlockUsage]]
+    | tuple[dict[str, pd.DataFrame], dict[str, BlockUsage], dict[str, BarSource]]
+):
     """One surrogate draw for every symbol from one block order over their common calendar.
 
     A symbol uses a block only when it has a return (this bar and the one before it) at every position of the
@@ -183,9 +227,18 @@ def joint_surrogates(
     does at its own position 0 today), and the rebuilt bars chain from the coin's last real close before it. The
     default 1 is the draw as it was before the argument existed: the same bars, the same usage, the same two draws
     (the offset, then the order of the blocks), the position 0 having no return.
+
+    `with_source` True returns a third value, `sources`: by symbol a `BarSource` whose `index` is, for each bar of the
+    symbol's surrogate, the row of its input frame the bar was rebuilt from (the bar's own row for the first
+    `prefix` bars, the picked row after them), and whose `flipped` is all False. The frames and the usage are the
+    same as with False.
     """
     if not isinstance(rng, np.random.Generator):
         raise TypeError(f"rng must be a numpy.random.Generator, got {type(rng).__name__}")
+    # CHOICE: with_source must be a Python bool (np.True_, 1, 0, None and strings are a TypeError), refused here
+    # before the generator is touched, as a bad rng is.
+    if not isinstance(with_source, bool):
+        raise TypeError(f"with_source must be a Python bool, got {type(with_source).__name__}")
     if not frames:
         raise ValueError("frames must not be empty")
 
@@ -207,6 +260,7 @@ def joint_surrogates(
 
     out: dict[str, pd.DataFrame] = {}
     usage: dict[str, BlockUsage] = {}
+    sources: dict[str, BarSource] = {}
     for symbol in symbols:
         times, values = arrays[symbol]
         own = positions[symbol]
@@ -218,6 +272,13 @@ def joint_surrogates(
         prefix, kept = _span_arguments(own, frames[symbol], from_idx)
         out[symbol] = _rebuild(times, values, drawn[np.repeat(covered, lengths)], prefix, kept)
         usage[symbol] = BlockUsage(blocks_total=len(blocks), blocks_used=int(covered.sum()))
+        if with_source:
+            # The rows `_rebuild` was given as `picked`, again from the same arrays (no draw is made here).
+            picked = drawn[np.repeat(covered, lengths)]
+            index = np.concatenate((np.arange(prefix, dtype=np.int64), picked))
+            sources[symbol] = BarSource(index=index, flipped=np.zeros(len(index), dtype=np.bool_))
+    if with_source:
+        return out, usage, sources
     return out, usage
 
 
@@ -259,12 +320,36 @@ def _signed(
     return pd.DataFrame({column: columns[column] for column in BAR_COLUMNS})
 
 
+@overload
 def joint_sign_surrogates(
     frames: dict[str, pd.DataFrame],
     interval_ms: int,
     rng: np.random.Generator,
     from_idx: int = 1,
-) -> dict[str, pd.DataFrame]:
+    *,
+    with_source: Literal[False] = False,
+) -> dict[str, pd.DataFrame]: ...
+
+
+@overload
+def joint_sign_surrogates(
+    frames: dict[str, pd.DataFrame],
+    interval_ms: int,
+    rng: np.random.Generator,
+    from_idx: int = 1,
+    *,
+    with_source: Literal[True],
+) -> tuple[dict[str, pd.DataFrame], dict[str, BarSource]]: ...
+
+
+def joint_sign_surrogates(
+    frames: dict[str, pd.DataFrame],
+    interval_ms: int,
+    rng: np.random.Generator,
+    from_idx: int = 1,
+    *,
+    with_source: bool = False,
+) -> dict[str, pd.DataFrame] | tuple[dict[str, pd.DataFrame], dict[str, BarSource]]:
     """One surrogate draw for every symbol from one random sign per calendar position.
 
     Every coin with a bar at a position gets that position's sign. A bar keeps its open time and the size of its
@@ -277,9 +362,17 @@ def joint_sign_surrogates(
     `from_idx` get the sign +1: a bar there is returned exactly as given (a coin with none keeps its first bar, as a
     coin does at its own position 0 today). From `from_idx` on a bar is signed as above, the first of them chained
     from the coin's last real close before it. The default 1 is the draw as it was before the argument existed.
+
+    `with_source` True returns the pair (bars, sources), `sources` being by symbol a `BarSource` whose `index` is
+    `arange(n)` (each bar keeps its own row) and whose `flipped` is True for the bars from the symbol's `prefix` on
+    that were mirrored (their sign is negative) and False before. The frames are the same as with False.
     """
     if not isinstance(rng, np.random.Generator):
         raise TypeError(f"rng must be a numpy.random.Generator, got {type(rng).__name__}")
+    # CHOICE: with_source must be a Python bool (np.True_, 1, 0, None and strings are a TypeError), refused here
+    # before the generator is touched, as a bad rng is.
+    if not isinstance(with_source, bool):
+        raise TypeError(f"with_source must be a Python bool, got {type(with_source).__name__}")
     if not frames:
         raise ValueError("frames must not be empty")
 
@@ -298,7 +391,17 @@ def joint_sign_surrogates(
     # makes it unused (a bar below from_idx is copied, not chained), so it is a second guard and not the mechanism.
     signs[:from_idx] = 1.0
     out: dict[str, pd.DataFrame] = {}
+    sources: dict[str, BarSource] = {}
     for symbol in symbols:
         prefix, kept = _span_arguments(positions[symbol], frames[symbol], from_idx)
         out[symbol] = _signed(arrays[symbol][0], arrays[symbol][1], signs[positions[symbol]], prefix, kept)
+        if with_source:
+            # The boolean `_signed` computes as `signs[prefix:] < 0.0`, from the same signs, for the bars after the
+            # prefix.
+            n_bars = len(arrays[symbol][0])
+            flipped = np.zeros(n_bars, dtype=np.bool_)
+            flipped[prefix:] = signs[positions[symbol]][prefix:] < 0.0
+            sources[symbol] = BarSource(index=np.arange(n_bars, dtype=np.int64), flipped=flipped)
+    if with_source:
+        return out, sources
     return out
