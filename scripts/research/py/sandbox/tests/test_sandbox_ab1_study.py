@@ -557,13 +557,15 @@ def test_a_profile_without_one_row_per_bar_is_refused_by_the_plan_naming_the_coi
         return market
 
     monkeypatch.setattr(m, "load_market", short)
+    # An earlier test's plan of the same config left its market under the same key: start from an empty cache.
+    monkeypatch.setattr(m, "_MARKET", {})
 
     with pytest.raises(m.ConfigError, match="4h") as raised:
         m.plan(context_of(config_of(world["paths"]), tmp_path / "run"))
 
     assert ETH in str(raised.value)
     assert all(symbol not in str(raised.value) for symbol in m.SIGNAL_COINS if symbol != ETH)
-    assert not m._MARKET or m._market_key(context_of(config_of(world["paths"]), tmp_path / "run")) not in m._MARKET
+    assert m._MARKET == {}  # a refused plan keeps no market for `run`
 
 
 # 7. Prepared: profiles, signals and states
