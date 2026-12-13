@@ -1159,8 +1159,10 @@ def test_10_a_sealed_file_or_row_is_exit_3(kind: str, tmp_path: Path, capsys: py
     assert _run(pulls_dir, out) == 3
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert captured.err.startswith("sealed stop:")
-    assert key in captured.err
+    # Progress lines of counts and seconds may come first. The stop is the last line and names the key.
+    err_lines = captured.err.splitlines()
+    assert err_lines[-1] == f"sealed stop: {key}"
+    assert all(re.fullmatch(r"stage \w+: \d+ of \d+ files, \d+ s", line) for line in err_lines[:-1])
     assert not (out / "tables.json").exists()
     assert not (out / "check.json").exists()
 
@@ -1178,9 +1180,10 @@ def test_10_b_an_error_that_is_not_a_sealed_stop_is_exit_4(
     out = tmp_path / "out"
     assert _run(pulls_dir, out) == 4
     captured = capsys.readouterr()
-    assert captured.err.startswith("error:")
-    assert "ValueError" in captured.err
-    assert QUOTE_KEY in captured.err
+    # Progress lines of counts and seconds may come first. The error is the last line: the key and the error's type.
+    err_lines = captured.err.splitlines()
+    assert err_lines[-1] == f"error: {QUOTE_KEY}: ValueError"
+    assert all(re.fullmatch(r"stage \w+: \d+ of \d+ files, \d+ s", line) for line in err_lines[:-1])
     assert not (out / "tables.json").exists()
 
 
