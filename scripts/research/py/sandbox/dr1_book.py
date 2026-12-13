@@ -202,10 +202,13 @@ def _events(
 
 
 def _bar_returns(opens: np.ndarray, closes: np.ndarray, has: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Return per bar, bars spanned, and the mean return m per coin.
+    """Return per bar, bars spanned, and the drift constant m per coin.
 
     A coin's bar return is its next available open over this open, minus one, spanning the bars up to that open. The
     coin's own last bar takes its own close in place of a next open and spans 1. Both are 0 where the coin has no bar.
+    The drift constant m is the sum of the coin's bar returns over the bars they span (RULING 4b of build brief 41f), so
+    a position without a bar counts in the divisor and the reduced returns of the coin, each less its span times m, sum
+    to zero. For a coin with no missing bar every span is 1 and m is the mean of its bar returns.
     """
     n_bars, n_coins = opens.shape
     ret = np.zeros((n_bars, n_coins), dtype=np.float64)
@@ -223,7 +226,7 @@ def _bar_returns(opens: np.ndarray, closes: np.ndarray, has: np.ndarray) -> tupl
         r[-1] = closes[idx[-1], i] / o[-1] - 1.0
         ret[idx, i] = r
         span[idx, i] = k
-        m[i] = math.fsum(r.tolist()) / idx.size
+        m[i] = math.fsum(r.tolist()) / math.fsum(k.tolist())
     return ret, span, m
 
 

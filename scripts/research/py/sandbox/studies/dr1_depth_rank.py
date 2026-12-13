@@ -116,6 +116,17 @@ POWER_TABLE = "\n".join(
     ]
 )
 
+FIGURE_HEADER = "Side figures of the four cells (they decide nothing):"
+LISTING_HEADER = "Depth listing and reader counts per coin:"
+BARS_HEADER = "Bars per coin:"
+POWER_HEADER = "Power of the outcome rule, as DR1 states it:"
+BARS_NOTE = (
+    "The drift constant of a coin is the sum of its bar returns over the bars they span (ruling 4b), so a position "
+    "without a bar counts in the divisor. A fill waits when a coin has no bar at its open, and whether a bar is flat "
+    "or torn is known only at its close."
+)
+BARS_COLUMNS = ("timeframe", "symbol", "grid", "bars", "torn", "without", "spanned", "droppedFlatWholeFrame")
+
 __all__ = [
     "ALPHA",
     "BOOT_SEED",
@@ -132,6 +143,7 @@ __all__ = [
     "Market",
     "Panel",
     "Scored",
+    "bar_counts",
     "build_book",
     "build_panel",
     "build_readings",
@@ -781,7 +793,7 @@ def _figure_section(cells: Mapping[str, CellResult]) -> str:
         rows.append([name, *(render(cells[i].figures[name]) for i in ids)])
     return "\n".join(
         [
-            "Side figures of the four cells (they decide nothing):",
+            FIGURE_HEADER,
             "",
             _table(["Figure", *ids], [":---", *["---:"] * 4], rows),
         ]
@@ -834,10 +846,53 @@ def _listing_section(market: Market) -> str:
         if listed["missingDays"]:
             missing_lines.append(f"{symbol} missing: {', '.join(listed['missingDays'])}")
     align = [":---", *["---:"] * (len(headers) - 1)]
-    parts = ["Depth listing and reader counts per coin:", "", _table(headers, align, rows)]
+    parts = [LISTING_HEADER, "", _table(headers, align, rows)]
     if missing_lines:
         parts.extend(["", *missing_lines])
     return "\n".join(parts)
+
+
+def bar_counts(panel: Panel, timeframe: str, dropped_flat: Mapping[str, int]) -> list[dict[str, Any]]:
+    """One record per coin of the panel, in the panel's order (`COINS` order in the run), with the bars it had.
+
+    `grid` is the number of grid positions, `bars` the positions where the coin has a bar (a bar that `bad_range_mask`
+    marks is no bar, `torn` counts them, as `build_panel` does), `without` is `grid - bars`, and `spanned` the bars that
+    the coin's returns span, the divisor of its drift constant: the last position with a bar less the first, plus one,
+    0 for a coin with no bar. `droppedFlatWholeFrame` is the loader's count over its whole frame, not only this span.
+    No figure of a return is in a record.
+    """
+    grid = int(panel.open_ms.size)
+    records: list[dict[str, Any]] = []
+    for column, symbol in enumerate(panel.symbols):
+        present = np.flatnonzero(np.isfinite(panel.opens[:, column]))
+        bars = int(present.size)
+        records.append(
+            {
+                "timeframe": timeframe,
+                "symbol": symbol,
+                "grid": grid,
+                "bars": bars,
+                "torn": int(panel.bad_bars[symbol]),
+                "without": grid - bars,
+                "spanned": int(present[-1] - present[0]) + 1 if bars else 0,
+                "droppedFlatWholeFrame": int(dropped_flat[symbol]),
+            }
+        )
+    return records
+
+
+def _all_bar_counts(panels: Mapping[str, Panel], market: Market) -> list[dict[str, Any]]:
+    records: list[dict[str, Any]] = []
+    for timeframe in TIMEFRAMES:
+        dropped = {symbol: market.coins[symbol].bars[timeframe].dropped_flat for symbol in COINS}
+        records.extend(bar_counts(panels[timeframe], timeframe, dropped))
+    return records
+
+
+def _bars_section(records: Sequence[Mapping[str, Any]]) -> str:
+    align = [":---", ":---", *["---:"] * (len(BARS_COLUMNS) - 2)]
+    rows = [[str(record[name]) for name in BARS_COLUMNS] for record in records]
+    return "\n".join([BARS_HEADER, "", _table(BARS_COLUMNS, align, rows), "", BARS_NOTE])
 
 
 def _result_json(cells: Mapping[str, CellResult], panels: Mapping[str, Panel], market: Market) -> dict[str, Any]:
@@ -862,6 +917,7 @@ def _result_json(cells: Mapping[str, CellResult], panels: Mapping[str, Panel], m
         "listing": market.listing,
         "readerReports": {symbol: market.coins[symbol].report for symbol in COINS},
         "gaps": gaps,
+        "bars": _all_bar_counts(panels, market),
     }
 
 
@@ -908,7 +964,8 @@ def run(context: Context, planned: list[Planned]) -> StudyOutput:
     sections = [
         _figure_section(cells),
         _listing_section(market),
-        "Power of the outcome rule, as DR1 states it:\n\n" + POWER_TABLE,
+        _bars_section(_all_bar_counts(panels, market)),
+        f"{POWER_HEADER}\n\n{POWER_TABLE}",
     ]
     return StudyOutput(
         results=[to_result(cells[cell_id]) for cell_id in ids], sections=sections, artifacts=artifacts, header=header

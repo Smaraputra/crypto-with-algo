@@ -294,6 +294,33 @@ def test_build_panel_on_the_registered_span_has_the_expected_grid() -> None:
     assert panel_1h.missing == {"A": 730 * 24 - 2}
 
 
+def test_bar_counts_spanned_is_the_divisor_of_m_in_the_book() -> None:
+    first = m.FIRST_OPEN_MS
+    torn = bar_frame(first, list(range(10)))
+    torn.loc[3, "high"] = 50.0  # a high below the low: treated as missing
+    torn.loc[9, "high"] = 50.0  # the last bar is torn too, so the coin's last bar is hour 8
+    frames = {
+        "A": bar_frame(first, list(range(10))),  # every bar
+        "B": bar_frame(first, [1, 2, 4, 5, 8]),  # starts late, a gap of one, a gap of two, ends early
+        "C": torn,
+        "D": bar_frame(first, [-3]),  # no bar in the span
+    }
+    panel = m.build_panel(frames, HOUR, first, first + 10 * HOUR)
+    records = m.bar_counts(panel, "1h", {"A": 0, "B": 1, "C": 2, "D": 3})
+    base = {"timeframe": "1h", "grid": 10}
+    assert records == [
+        {**base, "symbol": "A", "bars": 10, "torn": 0, "without": 0, "spanned": 10, "droppedFlatWholeFrame": 0},
+        {**base, "symbol": "B", "bars": 5, "torn": 0, "without": 5, "spanned": 8, "droppedFlatWholeFrame": 1},
+        {**base, "symbol": "C", "bars": 8, "torn": 2, "without": 2, "spanned": 9, "droppedFlatWholeFrame": 2},
+        {**base, "symbol": "D", "bars": 0, "torn": 0, "without": 10, "spanned": 0, "droppedFlatWholeFrame": 3},
+    ]
+    # Each coin's spanned figure is the sum of the bars its returns span in the book's own bar returns.
+    _, span, _ = dr1_book._bar_returns(panel.opens, panel.closes, np.isfinite(panel.opens))
+    for column, record in enumerate(records):
+        assert record["spanned"] == math.fsum(span[:, column].tolist()), record["symbol"]
+        assert record["without"] == record["grid"] - record["bars"]
+
+
 # 4. Coverage by funding data
 
 
@@ -615,6 +642,23 @@ def test_to_result_of_a_scored_cell(tmp_path: Path) -> None:
     assert set(EXTRA_NAMES) <= set(segment.extra)
     assert segment.extra["outcome"] == 0.0
     assert all(value is None or math.isfinite(value) for value in segment.extra.values())
+    # The values of the figures that the cell carries, copied exactly, and the side figures against `side_figures`.
+    assert segment.extra["netLow"] == cell.net.low
+    assert segment.extra["netHigh"] == cell.net.high
+    assert segment.extra["netFreeLow"] == cell.net_free.low
+    assert segment.extra["netFreeHigh"] == cell.net_free.high
+    assert segment.extra["uncoveredShare"] == cell.uncovered_share
+    assert segment.extra["heldShare"] == cell.held_share
+    held_bars = int(np.count_nonzero(cell.series.book.ranked[1:] < dr1_book.MIN_RANKED))
+    assert float(held_bars) == cell.figures["heldBars"]
+    side = m.side_figures(panel, cell.series, held_bars)
+    assert set(side) == set(m.FIGURE_NAMES)
+    for name in m.FIGURE_NAMES:
+        want = side[name]
+        if want is None:
+            assert segment.extra[name] is None, name
+        else:
+            assert segment.extra[name] == pytest.approx(want, abs=1e-12), name
 
 
 def test_to_result_years_split_at_the_new_year() -> None:
@@ -913,6 +957,33 @@ def test_run_study_end_to_end_on_small_folders(tmp_path: Path, monkeypatch: pyte
     assert m.HEADER_LINE in report
     assert "(4 not readable)" in report
     assert P_SENTENCE in report
+    for header in (m.FIGURE_HEADER, m.LISTING_HEADER, m.BARS_HEADER, m.POWER_HEADER):
+        assert header in report, header
+    assert m.POWER_TABLE in report
+    assert report.index(m.LISTING_HEADER) < report.index(m.BARS_HEADER) < report.index(m.POWER_HEADER)
+    assert m.BARS_NOTE in report
+    # Every coin has 72 hourly bars from the first open, so 18 bars of 4 hours, and no flat or torn bar.
+    grids = {"1h": 730 * 24, "4h": 730 * 6}
+    held = {"1h": 72, "4h": 18}
+    expected_bars = [
+        {
+            "timeframe": timeframe,
+            "symbol": symbol,
+            "grid": grids[timeframe],
+            "bars": held[timeframe],
+            "torn": 0,
+            "without": grids[timeframe] - held[timeframe],
+            "spanned": held[timeframe],
+            "droppedFlatWholeFrame": 0,
+        }
+        for timeframe in ("1h", "4h")
+        for symbol in m.COINS
+    ]
+    assert len(payload["bars"]) == 20
+    assert payload["bars"] == expected_bars
+    for timeframe in ("1h", "4h"):
+        row = next(item for item in expected_bars if item["timeframe"] == timeframe)
+        assert "| " + " | ".join(str(row[name]) for name in m.BARS_COLUMNS) + " |" in report
     daily_lines = (record.run_dir / "dr1-daily-dr1-b1-1h.csv").read_text(encoding="utf-8").splitlines()
     assert daily_lines[0] == "day,gross,free,cost,funding,net,netFree"
     assert daily_lines[1].startswith("2023-01-0")

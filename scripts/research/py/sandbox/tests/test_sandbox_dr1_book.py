@@ -22,8 +22,9 @@ H = 3_600_000
 DAY0 = 1_672_531_200_000  # 2023-01-01 00:00 UTC, epoch day 19358
 NAN = float("nan")
 
-# The reference loop of build brief 41c, character for character. The format guard keeps its text as given, and the
-# noqa on the first line is the only addition (the signature line is longer than the line limit).
+# The reference loop of build brief 41c, character for character, except for the line of m and the `spans` list that
+# feeds it (RULING 4b of build brief 41f). The format guard keeps its text as given, and the noqa on the first line is
+# the only other addition (the signature line is longer than the line limit).
 # fmt: off
 
 
@@ -36,6 +37,7 @@ def _reference_book(open_ms, opens, closes, readings, symbols, slip_bps, funding
     for i in range(N):
         nxt = None
         vals = []
+        spans = []
         for t in range(T - 1, -1, -1):
             if fin(opens[t][i]):
                 if nxt is None:
@@ -45,9 +47,10 @@ def _reference_book(open_ms, opens, closes, readings, symbols, slip_bps, funding
                     ret[t][i] = opens[nxt][i] / opens[t][i] - 1.0
                     span[t][i] = nxt - t
                 vals.append(ret[t][i])
+                spans.append(span[t][i])
                 nxt = t
         vals.reverse()
-        m[i] = math.fsum(vals) / len(vals) if vals else 0.0
+        m[i] = math.fsum(vals) / math.fsum(spans) if vals else 0.0  # 41f, RULING 4b: over the bars the returns span
     order = sorted(range(N), key=lambda i: symbols[i])
     q = [0.0] * N
     latest = [0.0] * N
@@ -210,7 +213,37 @@ PINNED_GROSS = [
     0.0007427213309566527,
     -0.013815473741944327,
 ]
-PINNED_FREE = [
+# 41f, RULING 4b (the drift constant is the sum of a coin's bar returns over the bars they span). CCC, index 2, is the
+# only coin of the example with a missing bar (none at bar 3), so only its m moves. Its six bar returns are 0 at bar 0,
+# 10.5 / 10 - 1 = 1/20 at bar 1, 11 / 10.5 - 1 = 1/21 at bar 2 (the next open is at bar 4, so it spans 2), 0 at bar 4,
+# 11.5 / 11 - 1 = 1/22 at bar 5 and 12 / 11.5 - 1 = 1/23 at bar 6 (its own close). Their sum is
+# S = 1/20 + 1/21 + 1/22 + 1/23 = 0.18655185394. They span 1 + 1 + 2 + 1 + 1 + 1 = 7 bars, so the new m is
+# S / 7 = 0.02665026485 (the old rule gave S / 6 = 0.03109197566, the pinned figure of before 41f) and the move of m is
+# S / 7 - S / 6 = -S / 42 = -0.00444171082.
+_CCC_RETURN_SUM = 1 / 20 + 1 / 21 + 1 / 22 + 1 / 23
+_CCC_M_MOVE = _CCC_RETURN_SUM / 7 - _CCC_RETURN_SUM / 6
+
+
+def _ccc_free_move(weight: float, span: int) -> float:
+    """The move of a bar's free figure: the weight of CCC times its span times minus the move of m."""
+    return -weight * span * _CCC_M_MOVE
+
+
+# CCC's weight at the open and its span, bar by bar. Bar 1: -2.5 / 9 = -5/18, spans 1. Bar 2: no trade, so the contracts
+# stay and the weight is -5/18 * 10.5 / 10 = -7/24, spans 2. Bar 3: no bar. Bar 4: the fill to the target of the
+# rebalance at bar 3, (3 - 5) / 6 = -1/3, spans 1. Bar 5: the rebalance of bar 5, (3.5 - 4) / 9 = -1/18, spans 1. Bar 6:
+# no trade, -1/18 * 11.5 / 11 = -23/396 (the pinned weight -0.058080808), its last bar, spans 1.
+_FREE_MOVE = [
+    0.0,
+    _ccc_free_move(-5 / 18, 1),
+    _ccc_free_move(-7 / 24, 2),
+    0.0,
+    _ccc_free_move(-1 / 3, 1),
+    _ccc_free_move(-1 / 18, 1),
+    _ccc_free_move(-23 / 396, 1),
+]
+# Before 41f, from the reference loop of build brief 41c. The new figures are these plus the move of the same bar.
+_FREE_BEFORE_41F = [
     0.0,
     -0.0010930942632653344,
     0.0019699975481620637,
@@ -219,10 +252,11 @@ PINNED_FREE = [
     0.0031801647572156284,
     -0.011300050381886431,
 ]
+PINNED_FREE = [before + move for before, move in zip(_FREE_BEFORE_41F, _FREE_MOVE, strict=True)]
 PINNED_M = [
     0.00700414773529994,
     0.00840551605257486,
-    0.031091975657193054,
+    _CCC_RETURN_SUM / 7,  # 0.02665026485, was 0.031091975657193054 before 41f
     -0.01466165413533836,
     0.00016375781081664646,
     0.0018728222996515617,
@@ -281,13 +315,17 @@ PINNED_SHORT = [
     -0.007279526029526011,
 ]
 PINNED_DAYS = [19358, 19359]
+# 41f: bars 0 to 2 (21:00 to 23:00) fall on the first day and bars 3 to 6 on the second, so the free figure and the net
+# free figure of each day move by the sum of the moves of its bars (`_FREE_MOVE`): bars 1 and 2 on day one, bars 4, 5
+# and 6 on day two (bar 3 has no CCC bar and moves nothing). The figures before 41f are 0.0008769032848967293 and
+# 0.005407073581357925 for free, 6.529162373061281e-05 and 0.004651522518333071 for net free.
 PINNED_DAILY = {
     "gross": [-0.02416116611661169, -0.006597136523607095],
-    "free": [0.0008769032848967293, 0.005407073581357925],
+    "free": [0.0008769032848967293 + sum(_FREE_MOVE[:3]), 0.005407073581357925 + sum(_FREE_MOVE[3:])],
     "cost": [0.0007888888888888888, 0.000799140806614598],
     "funding": [2.2722772277227726e-05, -4.358974358974359e-05],
     "net": [-0.024972777777777806, -0.00735268758663195],
-    "net_free": [6.529162373061281e-05, 0.004651522518333071],
+    "net_free": [6.529162373061281e-05 + sum(_FREE_MOVE[:3]), 0.004651522518333071 + sum(_FREE_MOVE[3:])],
 }
 
 # Seeds of the random panels, literals from 41,100 to 41,199 and no arithmetic on them.
@@ -822,7 +860,8 @@ def test_missing_bar_makes_the_earlier_return_span_two_bars():
     assert res.gross[1] == pytest.approx(float(w1 @ ret1), abs=1e-12)
     assert res.free[1] == pytest.approx(float(w1 @ (ret1 - span1 * res.m)), abs=1e-12)
     aaa = [11.0 / 10.0 - 1.0, 12.1 / 11.0 - 1.0, 13.31 / 12.1 - 1.0, 0.05]  # bars 0, 1, 3 and 4 of AAA
-    assert res.m[0] == pytest.approx(sum(aaa) / 4.0, abs=1e-12)  # one value per existing bar, bar 2 does not count
+    # 41f, RULING 4b: the four returns span 1 + 2 + 1 + 1 = 5 bars (bar 2 counts in the divisor), the old divisor was 4.
+    assert res.m[0] == pytest.approx(sum(aaa) / 5.0, abs=1e-12)
 
 
 def test_without_missing_bars_the_returns_less_m_sum_to_zero():
@@ -832,6 +871,49 @@ def test_without_missing_bars_the_returns_less_m_sum_to_zero():
     ret[:-1] = panel.opens[1:] / panel.opens[:-1] - 1.0
     ret[-1] = panel.closes[-1] / panel.opens[-1] - 1.0
     np.testing.assert_allclose((ret - res.m).sum(axis=0), 0.0, rtol=0, atol=1e-12)
+
+
+def _drift_grid(missing: dict[int, list[int]]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Opens, closes and the mask of existing bars for three coins on a 40-bar grid, with the given bars left out.
+
+    Every coin trends up by about one percent a bar with a sine on top, so the sum of its bar returns is far from zero.
+    """
+    t = np.arange(40, dtype=np.float64)
+    opens = np.column_stack(
+        [(10.0 + 5.0 * i) * (1.0 + 0.01 * t) * (1.0 + 0.004 * np.sin(t * (i + 2))) for i in range(3)]
+    )
+    for coin, bars in missing.items():
+        opens[bars, coin] = np.nan
+    return opens, _closes_from(opens, last_factor=1.02), ~np.isnan(opens)
+
+
+def test_reduced_returns_of_a_coin_sum_to_zero():
+    # The second coin has no bar at bar 7, none at bars 19 and 20 (a run of two) and none at bar 33. The first and the
+    # third coin have every bar.
+    opens, closes, has = _drift_grid({1: [7, 19, 20, 33]})
+    ret, span, m = dr1_book._bar_returns(opens, closes, has)
+    for coin in range(3):
+        idx = np.flatnonzero(has[:, coin])
+        reduced = [float(ret[b, coin] - span[b, coin] * m[coin]) for b in idx]
+        assert abs(math.fsum(reduced)) < 1e-12, coin
+    # The bars of every coin span the whole grid, the 36 bars of the second coin included, which is the new divisor.
+    for coin in range(3):
+        assert float(span[:, coin].sum()) == 40.0, coin
+    idx = np.flatnonzero(has[:, 1])
+    assert idx.size == 36
+    old_rule = math.fsum(ret[idx, 1].tolist()) / idx.size
+    assert abs(float(m[1]) - old_rule) > 1e-9
+
+
+def test_m_is_unchanged_without_missing_bars():
+    opens, closes, has = _drift_grid({})
+    assert bool(has.all())
+    _, span, m = dr1_book._bar_returns(opens, closes, has)
+    assert np.all(span == 1.0)
+    for coin in range(3):
+        r = opens[1:, coin] / opens[:-1, coin] - 1.0
+        returns = [*r.tolist(), float(closes[-1, coin] / opens[-1, coin] - 1.0)]
+        assert abs(float(m[coin]) - math.fsum(returns) / 40) < 1e-15, coin
 
 
 # 11. No later data
