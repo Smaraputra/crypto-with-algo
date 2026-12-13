@@ -7,6 +7,13 @@ import { crc32, deflateRawSync } from 'node:zlib';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import {
+  CM1_CALENDAR_DAYS,
+  CM1_CAP_BYTES,
+  CM1_MAX_DROPPED,
+  CM1_MIN_FREE_GB,
+  CM1_PROBE_DAY,
+  CM1_PROBE_SYMBOL,
+  CM1_STRESSED_DAYS,
   DATASETS,
   DEFAULT_CONCURRENCY,
   DEFAULT_MIN_FREE_GB,
@@ -20,6 +27,7 @@ import {
   STREAM_IDLE_MS,
   assertDatasetPeriodAllowed,
   assertPeriodAllowed,
+  cm1Days,
   downloadZipStreamed,
   isPullSymbol,
   main,
@@ -206,11 +214,14 @@ describe('constants and datasets', () => {
     expect(Object.keys(DATASETS).sort()).toEqual([
       'spot-1d',
       'spot-1h',
+      'spot-aggtrades',
       'um-1d',
       'um-1h',
       'um-1m',
       'um-5m',
+      'um-aggtrades',
       'um-bookdepth',
+      'um-bookticker',
       'um-funding',
       'um-metrics',
       'um-premium-1h',
@@ -872,6 +883,8 @@ describe('11. um-bookdepth and its day range', () => {
       monthlyFolder: null,
       dailyFolder: 'daily/bookDepth/',
       dayRange: { first: '2023-01-01', last: '2024-12-30' },
+      dayList: null,
+      rows: null,
     });
     for (const [id, spec] of Object.entries(DATASETS)) {
       if (id !== 'um-bookdepth') {
@@ -1818,5 +1831,1074 @@ describe('13. streamed parts', () => {
     await expect(downloadZipStreamed('https://example.test/existing.zip', zipPath, 'a'.repeat(64), deps)).rejects.toThrow();
     expect(readFileSync(zipPath).equals(oldBytes)).toBe(true);
     expect(existsSync(`${zipPath}.tmp`)).toBe(false);
+  });
+});
+
+describe('14. CM1 datasets', () => {
+  const quotesHeader = 'update_id,best_bid_price,best_bid_qty,best_ask_price,best_ask_qty,transaction_time,event_time';
+  const umTradesHeader = 'agg_trade_id,price,quantity,first_trade_id,last_trade_id,transact_time,is_buyer_maker';
+  const quotesKey = (sym: string, day: string): string =>
+    `data/futures/um/daily/bookTicker/${sym}/${sym}-bookTicker-${day}.zip`;
+  const umTradesKey = (sym: string, day: string): string =>
+    `data/futures/um/daily/aggTrades/${sym}/${sym}-aggTrades-${day}.zip`;
+  const spotTradesKey = (sym: string, day: string): string =>
+    `data/spot/daily/aggTrades/${sym}/${sym}-aggTrades-${day}.zip`;
+  const quoteRow = (id: number, txTime: number): string =>
+    `${id},25000.1,0.5,25000.2,0.4,${txTime},${txTime}`;
+  const umTradeRow = (id: number, txTime: number): string =>
+    `${id},25000.1,0.5,${id},${id},${txTime},true`;
+  const spotTradeRow = (id: number, txTime: number): string =>
+    `${id},25000.1,0.5,${id},${id + 1},${txTime},true,true`;
+
+  const putRealZip = (bucket: Map<string, Buffer>, key: string, csvName: string, csvText: string): Buffer => {
+    const zip = buildRealZip(csvName, csvText);
+    bucket.set(key, zip);
+    bucket.set(`${key}.CHECKSUM`, Buffer.from(checksumText(key, zip), 'utf8'));
+    return zip;
+  };
+
+  const dayMs = (day: string): number => Date.parse(`${day}T00:00:00Z`);
+
+  const seedQuotesAndUmTrades = (
+    bucket: Map<string, Buffer>,
+    symbols: readonly string[],
+    days: readonly string[]
+  ): void => {
+    for (const sym of symbols) {
+      for (const day of days) {
+        const t = dayMs(day);
+        putRealZip(
+          bucket,
+          quotesKey(sym, day),
+          `${sym}-bookTicker-${day}.csv`,
+          `${quotesHeader}\n${quoteRow(1, t + 100)}\n`
+        );
+        putRealZip(
+          bucket,
+          umTradesKey(sym, day),
+          `${sym}-aggTrades-${day}.csv`,
+          `${umTradesHeader}\n${umTradeRow(1, t + 200)}\n`
+        );
+      }
+    }
+  };
+
+  it('1. declares all 13 datasets, CM1 constants, and cm1Days behavior', () => {
+    expect(Object.keys(DATASETS)).toHaveLength(13);
+    const all15 = [...CM1_CALENDAR_DAYS, ...CM1_STRESSED_DAYS].sort();
+
+    expect(DATASETS['um-bookticker']).toEqual({
+      id: 'um-bookticker',
+      market: 'um',
+      root: 'data/futures/um',
+      kind: 'quotes',
+      interval: null,
+      intervalMs: null,
+      monthlyFolder: null,
+      dailyFolder: 'daily/bookTicker/',
+      dayRange: null,
+      dayList: all15,
+      rows: { timeName: 'transaction_time', timeIndex: 5, fieldCount: 7 },
+    });
+    expect(DATASETS['um-aggtrades']).toEqual({
+      id: 'um-aggtrades',
+      market: 'um',
+      root: 'data/futures/um',
+      kind: 'trades',
+      interval: null,
+      intervalMs: null,
+      monthlyFolder: null,
+      dailyFolder: 'daily/aggTrades/',
+      dayRange: null,
+      dayList: all15,
+      rows: { timeName: 'transact_time', timeIndex: 5, fieldCount: 7 },
+    });
+    expect(DATASETS['spot-aggtrades']).toEqual({
+      id: 'spot-aggtrades',
+      market: 'spot',
+      root: 'data/spot',
+      kind: 'trades',
+      interval: null,
+      intervalMs: null,
+      monthlyFolder: null,
+      dailyFolder: 'daily/aggTrades/',
+      dayRange: null,
+      dayList: all15,
+      rows: { timeName: 'transact_time', timeIndex: 5, fieldCount: 8 },
+    });
+
+    expect(CM1_MAX_DROPPED).toBe(3);
+    expect(CM1_CAP_BYTES).toBe(75_000_000_000);
+    expect(CM1_MIN_FREE_GB).toBe(35);
+    expect(CM1_PROBE_SYMBOL).toBe('BTCUSDT');
+    expect(CM1_PROBE_DAY).toBe('2023-06-15');
+
+    const d0 = cm1Days(0);
+    expect(d0).toHaveLength(15);
+    expect(d0).toEqual(all15);
+    for (const day of CM1_CALENDAR_DAYS) expect(d0).toContain(day);
+    for (const day of CM1_STRESSED_DAYS) expect(d0).toContain(day);
+
+    const d1 = cm1Days(1);
+    expect(d1).toHaveLength(14);
+    expect(d1).not.toContain('2024-02-28');
+
+    const d3 = cm1Days(3);
+    expect(d3).toHaveLength(12);
+    expect(d3).not.toContain('2024-02-28');
+    expect(d3).not.toContain('2023-10-16');
+    expect(d3).not.toContain('2023-08-17');
+
+    expect(() => cm1Days(4)).toThrow();
+    expect(() => cm1Days(-1)).toThrow();
+    expect(() => cm1Days(1.5)).toThrow();
+  });
+
+  it('2. assertDatasetPeriodAllowed permits only the 15 sample days for the three CM1 datasets', () => {
+    for (const id of ['um-bookticker', 'um-aggtrades', 'spot-aggtrades'] as const) {
+      const spec = DATASETS[id];
+      expect(() => assertDatasetPeriodAllowed(spec, '2023-06-15')).not.toThrow();
+      expect(() => assertDatasetPeriodAllowed(spec, '2024-02-28')).not.toThrow();
+
+      expect(() => assertDatasetPeriodAllowed(spec, '2023-06-16')).toThrow(/sample day/);
+      expect(() => assertDatasetPeriodAllowed(spec, '2024-03-30')).toThrow(/sample day/);
+      expect(() => assertDatasetPeriodAllowed(spec, '2025-01-15')).toThrow(/sample day/);
+      expect(() => assertDatasetPeriodAllowed(spec, '2023-06')).toThrow(/daily files only/);
+    }
+  });
+
+  it('3. plans um-bookticker for sample days only, drops empty symbols, and logs day/probe/cap lines', async () => {
+    const bucket = new Map<string, Buffer>();
+    const days = cm1Days(0);
+    for (const day of days) {
+      putRealZip(
+        bucket,
+        quotesKey('BTCUSDT', day),
+        `BTCUSDT-bookTicker-${day}.csv`,
+        `${quotesHeader}\n${quoteRow(1, dayMs(day) + 100)}\n`
+      );
+    }
+    putRealZip(
+      bucket,
+      quotesKey('ETHUSDT', '2023-06-15'),
+      'ETHUSDT-bookTicker-2023-06-15.csv',
+      `${quotesHeader}\n${quoteRow(1, dayMs('2023-06-15') + 100)}\n`
+    );
+    // Non-sample days and a symbol with no sample day at all
+    for (const extraDay of ['2023-05-15', '2023-06-16', '2024-03-30', '2025-01-15']) {
+      putRealZip(
+        bucket,
+        quotesKey('BTCUSDT', extraDay),
+        `BTCUSDT-bookTicker-${extraDay}.csv`,
+        `${quotesHeader}\n${quoteRow(1, dayMs(extraDay) + 100)}\n`
+      );
+    }
+    putRealZip(
+      bucket,
+      quotesKey('XRPUSDT', '2023-06-16'),
+      'XRPUSDT-bookTicker-2023-06-16.csv',
+      `${quotesHeader}\n${quoteRow(1, dayMs('2023-06-16') + 100)}\n`
+    );
+
+    const { deps, logs } = makeFakeDeps(bucket);
+    expect(await main(['plan', '--dataset', 'um-bookticker', '--dir', dir], deps)).toBe(0);
+
+    const plan = JSON.parse(readFileSync(join(dir, 'plan.json'), 'utf8'));
+    expect(plan.fromMonth).toBeNull();
+    expect(plan.toMonth).toBe(LAST_MONTH);
+    expect(plan.dayList).toEqual(days);
+    expect(plan.droppedStressed).toBe(0);
+    expect(plan.symbols).toEqual([
+      { symbol: 'BTCUSDT', flags: [], files: 15 },
+      { symbol: 'ETHUSDT', flags: [], files: 1 },
+    ]);
+    expect(plan.files).toHaveLength(16);
+    expect(plan.files.every((f: { key: string }) => days.some((d) => f.key.endsWith(`-${d}.zip`)))).toBe(true);
+
+    const btcSize = bucket.get(quotesKey('BTCUSDT', '2023-06-15'))!.length;
+    const ethSize = bucket.get(quotesKey('ETHUSDT', '2023-06-15'))!.length;
+    expect(logs[0]).toBe(`day 2023-06-15: 2 files, ${btcSize + ethSize} bytes`);
+    expect(logs[14]).toBe(`day 2024-03-15: 1 files, ${bucket.get(quotesKey('BTCUSDT', '2024-03-15'))!.length} bytes`);
+    expect(logs[15]).toMatch(/^probe um-bookticker: /);
+    expect(logs[16]).toMatch(/^probe um-bookticker: header=/);
+    expect(logs[17]).toMatch(/^plan um-bookticker: 2 symbols, 16 files,/);
+    expect(logs[18]).toBe(`cap: ${plan.totals.bytes} of ${CM1_CAP_BYTES} bytes in 1 plans`);
+  });
+
+  it('4. enforces CM1 plan CLI flag rules with exit 64', async () => {
+    const bucket = new Map<string, Buffer>();
+    const symsFile = join(dir, 'syms.json');
+    writeFileSync(symsFile, JSON.stringify(['BTCUSDT']));
+    const qDir = join(dir, 'q-dummy');
+    const tDir = join(dir, 't-dummy');
+    const { deps } = makeFakeDeps(bucket);
+
+    for (const id of ['um-bookticker', 'um-aggtrades', 'spot-aggtrades'] as const) {
+      expect(await main(['plan', '--dataset', id, '--dir', join(dir, `${id}-fm`), '--from-month', '2023-06'], deps)).toBe(64);
+      expect(await main(['plan', '--dataset', id, '--dir', join(dir, `${id}-tm`), '--to-month', '2024-03'], deps)).toBe(64);
+    }
+
+    expect(await main(['plan', '--dataset', 'um-1h', '--dir', join(dir, 'um1h-ds'), '--drop-stressed', '0'], deps)).toBe(64);
+    for (const bad of ['4', '-1', 'x']) {
+      expect(
+        await main(['plan', '--dataset', 'um-bookticker', '--dir', join(dir, `ds-${bad}`), '--drop-stressed', bad], deps)
+      ).toBe(64);
+    }
+
+    expect(
+      await main(['plan', '--dataset', 'um-bookticker', '--dir', join(dir, 'bt-qp'), '--quotes-plan', qDir], deps)
+    ).toBe(64);
+
+    expect(await main(['plan', '--dataset', 'um-aggtrades', '--dir', join(dir, 'ua-noqp')], deps)).toBe(64);
+    expect(
+      await main(['plan', '--dataset', 'um-aggtrades', '--dir', join(dir, 'ua-syms'), '--quotes-plan', qDir, '--symbols', symsFile], deps)
+    ).toBe(64);
+
+    expect(
+      await main(['plan', '--dataset', 'spot-aggtrades', '--dir', join(dir, 'sa-nosyms'), '--quotes-plan', qDir, '--trades-plan', tDir], deps)
+    ).toBe(64);
+    expect(
+      await main(['plan', '--dataset', 'spot-aggtrades', '--dir', join(dir, 'sa-noqp'), '--symbols', symsFile, '--trades-plan', tDir], deps)
+    ).toBe(64);
+    expect(
+      await main(['plan', '--dataset', 'spot-aggtrades', '--dir', join(dir, 'sa-notp'), '--symbols', symsFile, '--quotes-plan', qDir], deps)
+    ).toBe(64);
+  });
+
+  it('5. excludes dropped stressed days when --drop-stressed 2 is passed', async () => {
+    const bucket = new Map<string, Buffer>();
+    seedQuotesAndUmTrades(bucket, ['BTCUSDT'], cm1Days(0));
+
+    const { deps } = makeFakeDeps(bucket);
+    expect(await main(['plan', '--dataset', 'um-bookticker', '--dir', dir, '--drop-stressed', '2'], deps)).toBe(0);
+
+    const plan = JSON.parse(readFileSync(join(dir, 'plan.json'), 'utf8'));
+    expect(plan.droppedStressed).toBe(2);
+    expect(plan.dayList).toHaveLength(13);
+    expect(plan.dayList).toEqual(cm1Days(2));
+    expect(plan.files).toHaveLength(13);
+    expect(plan.files.some((f: { key: string }) => f.key.includes('2024-02-28') || f.key.includes('2023-10-16'))).toBe(false);
+  });
+
+  it('6. plans um-aggtrades with exact pairs from quotes plan and records pairsFrom.planSha256', async () => {
+    const bucket = new Map<string, Buffer>();
+    const days = cm1Days(0);
+    for (const day of days) {
+      putRealZip(
+        bucket,
+        quotesKey('BTCUSDT', day),
+        `BTCUSDT-bookTicker-${day}.csv`,
+        `${quotesHeader}\n${quoteRow(1, dayMs(day) + 100)}\n`
+      );
+      putRealZip(
+        bucket,
+        umTradesKey('BTCUSDT', day),
+        `BTCUSDT-aggTrades-${day}.csv`,
+        `${umTradesHeader}\n${umTradeRow(1, dayMs(day) + 200)}\n`
+      );
+    }
+    // ETHUSDT only has 2023-06-15 in quotes, but both 2023-06-15 and 2023-07-15 in trades, plus SOLUSDT in trades only
+    putRealZip(
+      bucket,
+      quotesKey('ETHUSDT', '2023-06-15'),
+      'ETHUSDT-bookTicker-2023-06-15.csv',
+      `${quotesHeader}\n${quoteRow(1, dayMs('2023-06-15') + 100)}\n`
+    );
+    putRealZip(
+      bucket,
+      umTradesKey('ETHUSDT', '2023-06-15'),
+      'ETHUSDT-aggTrades-2023-06-15.csv',
+      `${umTradesHeader}\n${umTradeRow(1, dayMs('2023-06-15') + 200)}\n`
+    );
+    putRealZip(
+      bucket,
+      umTradesKey('ETHUSDT', '2023-07-15'),
+      'ETHUSDT-aggTrades-2023-07-15.csv',
+      `${umTradesHeader}\n${umTradeRow(1, dayMs('2023-07-15') + 200)}\n`
+    );
+    putRealZip(
+      bucket,
+      umTradesKey('SOLUSDT', '2023-06-15'),
+      'SOLUSDT-aggTrades-2023-06-15.csv',
+      `${umTradesHeader}\n${umTradeRow(1, dayMs('2023-06-15') + 200)}\n`
+    );
+
+    const qDir = join(dir, 'quotes');
+    const tDir = join(dir, 'trades');
+    const { deps } = makeFakeDeps(bucket);
+    expect(await main(['plan', '--dataset', 'um-bookticker', '--dir', qDir], deps)).toBe(0);
+    expect(await main(['plan', '--dataset', 'um-aggtrades', '--dir', tDir, '--quotes-plan', qDir], deps)).toBe(0);
+
+    const quotesPlanBytes = readFileSync(join(qDir, 'plan.json'));
+    const quotesPlan = JSON.parse(quotesPlanBytes.toString('utf8'));
+    const tradesPlan = JSON.parse(readFileSync(join(tDir, 'plan.json'), 'utf8'));
+
+    expect(tradesPlan.pairsFrom).toEqual({
+      planSha256: sha256(quotesPlanBytes),
+      files: quotesPlan.files.length,
+    });
+    expect(tradesPlan.files.map((f: { key: string }) => f.key)).toEqual(
+      [...days.map((d) => umTradesKey('BTCUSDT', d)), umTradesKey('ETHUSDT', '2023-06-15')].sort()
+    );
+  });
+
+  it('7. exits 2 and writes no plan when um-aggtrades or spot-aggtrades has missing pairs', async () => {
+    const bucket = new Map<string, Buffer>();
+    const days = cm1Days(0);
+    seedQuotesAndUmTrades(bucket, ['BTCUSDT', 'ETHUSDT'], days);
+    // Remove 2 um-aggtrades zips and 1 .CHECKSUM
+    bucket.delete(umTradesKey('BTCUSDT', '2023-08-15'));
+    bucket.delete(`${umTradesKey('BTCUSDT', '2023-08-15')}.CHECKSUM`);
+    bucket.delete(umTradesKey('ETHUSDT', '2023-07-15'));
+    bucket.delete(`${umTradesKey('ETHUSDT', '2023-07-15')}.CHECKSUM`);
+    bucket.delete(`${umTradesKey('ETHUSDT', '2023-06-15')}.CHECKSUM`);
+
+    const qDir = join(dir, 'quotes');
+    const tDir = join(dir, 'um-trades');
+    const { deps } = makeFakeDeps(bucket);
+    expect(await main(['plan', '--dataset', 'um-bookticker', '--dir', qDir], deps)).toBe(0);
+
+    const umLogs: string[] = [];
+    expect(
+      await main(['plan', '--dataset', 'um-aggtrades', '--dir', tDir, '--quotes-plan', qDir], {
+        ...deps,
+        log: (m) => umLogs.push(m),
+      })
+    ).toBe(2);
+    expect(existsSync(join(tDir, 'plan.json'))).toBe(false);
+    expect(umLogs).toEqual([
+      'missing pair: BTCUSDT 2023-08-15',
+      'missing pair: ETHUSDT 2023-06-15',
+      'missing pair: ETHUSDT 2023-07-15',
+      'um-aggtrades: 3 of 30 pairs missing, no plan written',
+    ]);
+
+    // Now fix um-aggtrades and test spot-aggtrades with 1 missing pair
+    const bucket2 = new Map<string, Buffer>();
+    seedQuotesAndUmTrades(bucket2, ['BTCUSDT'], days);
+    for (const day of days) {
+      putRealZip(
+        bucket2,
+        spotTradesKey('BTCUSDT', day),
+        `BTCUSDT-aggTrades-${day}.csv`,
+        `${spotTradeRow(1, dayMs(day) + 300)}\n`
+      );
+    }
+    bucket2.delete(spotTradesKey('BTCUSDT', '2023-09-15'));
+    bucket2.delete(`${spotTradesKey('BTCUSDT', '2023-09-15')}.CHECKSUM`);
+
+    const qDir2 = join(dir, 'quotes2');
+    const tDir2 = join(dir, 'um-trades2');
+    const sDir = join(dir, 'spot-trades');
+    const symsFile = join(dir, 'spot-syms.json');
+    writeFileSync(symsFile, JSON.stringify(['BTCUSDT']));
+    const { deps: deps2 } = makeFakeDeps(bucket2);
+    expect(await main(['plan', '--dataset', 'um-bookticker', '--dir', qDir2], deps2)).toBe(0);
+    expect(await main(['plan', '--dataset', 'um-aggtrades', '--dir', tDir2, '--quotes-plan', qDir2], deps2)).toBe(0);
+
+    const spotLogs: string[] = [];
+    expect(
+      await main(
+        [
+          'plan',
+          '--dataset',
+          'spot-aggtrades',
+          '--dir',
+          sDir,
+          '--symbols',
+          symsFile,
+          '--quotes-plan',
+          qDir2,
+          '--trades-plan',
+          tDir2,
+        ],
+        { ...deps2, log: (m) => spotLogs.push(m) }
+      )
+    ).toBe(2);
+    expect(existsSync(join(sDir, 'plan.json'))).toBe(false);
+    expect(spotLogs).toEqual([
+      'missing pair: BTCUSDT 2023-09-15',
+      'spot-aggtrades: 1 of 15 pairs missing, no plan written',
+    ]);
+  });
+
+  it('8. refuses exit 64 when --quotes-plan dayList does not match --drop-stressed', async () => {
+    const bucket = new Map<string, Buffer>();
+    seedQuotesAndUmTrades(bucket, ['BTCUSDT'], cm1Days(0));
+
+    const qDir = join(dir, 'quotes-ds1');
+    const tDir = join(dir, 'trades-ds0');
+    const { deps } = makeFakeDeps(bucket);
+    expect(await main(['plan', '--dataset', 'um-bookticker', '--dir', qDir, '--drop-stressed', '1'], deps)).toBe(0);
+    expect(await main(['plan', '--dataset', 'um-aggtrades', '--dir', tDir, '--quotes-plan', qDir], deps)).toBe(64);
+    expect(existsSync(join(tDir, 'plan.json'))).toBe(false);
+  });
+
+  it('9. enforces CM1_CAP_BYTES across all three plans without probing when over cap', async () => {
+    const bucket = new Map<string, Buffer>();
+    const days = cm1Days(0);
+    seedQuotesAndUmTrades(bucket, ['BTCUSDT'], days);
+    for (const day of days) {
+      putRealZip(
+        bucket,
+        spotTradesKey('BTCUSDT', day),
+        `BTCUSDT-aggTrades-${day}.csv`,
+        `${spotTradeRow(1, dayMs(day) + 300)}\n`
+      );
+    }
+
+    const symsFile = join(dir, 'syms.json');
+    writeFileSync(symsFile, JSON.stringify(['BTCUSDT']));
+
+    let bumpOneByte = false;
+    const base = makeFakeDeps(bucket);
+    const listObjectsWithSizes = async (prefix: string): Promise<{ key: string; size: number }[]> => {
+      const objs = await base.deps.listObjects!(prefix);
+      return objs.map((o) => {
+        if (!o.key.endsWith('.zip')) return o;
+        if (o.key.includes('/bookTicker/')) return { key: o.key, size: 3_000_000_000 };
+        if (o.key.includes('/futures/um/daily/aggTrades/')) return { key: o.key, size: 1_000_000_000 };
+        if (bumpOneByte && o.key === spotTradesKey('BTCUSDT', '2023-07-15')) {
+          return { key: o.key, size: 1_000_000_001 };
+        }
+        return { key: o.key, size: 1_000_000_000 };
+      });
+    };
+
+    const qDir = join(dir, 'cap-q');
+    const tDir = join(dir, 'cap-t');
+    const sOkDir = join(dir, 'cap-s-ok');
+    const sOverDir = join(dir, 'cap-s-over');
+    const capDeps: MainDeps = { ...base.deps, listObjects: listObjectsWithSizes };
+
+    expect(await main(['plan', '--dataset', 'um-bookticker', '--dir', qDir], capDeps)).toBe(0);
+    expect(await main(['plan', '--dataset', 'um-aggtrades', '--dir', tDir, '--quotes-plan', qDir], capDeps)).toBe(0);
+    expect(
+      await main(
+        [
+          'plan',
+          '--dataset',
+          'spot-aggtrades',
+          '--dir',
+          sOkDir,
+          '--symbols',
+          symsFile,
+          '--quotes-plan',
+          qDir,
+          '--trades-plan',
+          tDir,
+        ],
+        capDeps
+      )
+    ).toBe(0);
+    expect(existsSync(join(sOkDir, 'plan.json'))).toBe(true);
+
+    bumpOneByte = true;
+    base.fetchRequests.length = 0;
+    base.logs.length = 0;
+    expect(
+      await main(
+        [
+          'plan',
+          '--dataset',
+          'spot-aggtrades',
+          '--dir',
+          sOverDir,
+          '--symbols',
+          symsFile,
+          '--quotes-plan',
+          qDir,
+          '--trades-plan',
+          tDir,
+        ],
+        capDeps
+      )
+    ).toBe(2);
+    expect(existsSync(join(sOverDir, 'plan.json'))).toBe(false);
+    expect(base.fetchRequests).toEqual([]);
+    expect(base.logs).toContain(`cap: ${CM1_CAP_BYTES + 1} bytes over ${CM1_CAP_BYTES} with 0 stressed days dropped, no plan written`);
+  });
+
+  it('10. logs probe counts, keeps verified probe zip for fetch, and fails on bad header, 404, or missing probe key', async () => {
+    const D = dayMs(CM1_PROBE_DAY);
+
+    // Good probe with header, 1 bad row, 1 row outside day, 1 row inside day
+    {
+      const bucket = new Map<string, Buffer>();
+      const probeKey = quotesKey(CM1_PROBE_SYMBOL, CM1_PROBE_DAY);
+      const probeZip = putRealZip(
+        bucket,
+        probeKey,
+        `${CM1_PROBE_SYMBOL}-bookTicker-${CM1_PROBE_DAY}.csv`,
+        [
+          quotesHeader,
+          quoteRow(1, D + 1000),
+          quoteRow(2, D - 1),
+          '3,25000.1,0.5,25000.2,0.4,bad_time,1686787200000',
+        ].join('\n')
+      );
+
+      const subDir = join(dir, 'probe-ok');
+      const { deps, fetchRequests, logs } = makeFakeDeps(bucket);
+      expect(await main(['plan', '--dataset', 'um-bookticker', '--dir', subDir], deps)).toBe(0);
+      expect(logs).toContain(`probe um-bookticker: ${probeKey} bytes=${probeZip.length} sha256=${sha256(probeZip)} matches CHECKSUM`);
+      expect(logs).toContain(
+        `probe um-bookticker: header=${quotesHeader} fields=7 rows=2 badRows=1 rowsOutsideDay=1`
+      );
+      expect(existsSync(join(subDir, 'zips', probeKey))).toBe(true);
+
+      fetchRequests.length = 0;
+      expect(await main(['fetch', '--dir', subDir], deps)).toBe(0);
+      expect(fetchRequests).toEqual([]);
+    }
+
+    // Wrong header column index
+    {
+      const bucket = new Map<string, Buffer>();
+      const badHeader = 'update_id,best_bid_price,best_bid_qty,best_ask_price,best_ask_qty,event_time,transaction_time';
+      putRealZip(
+        bucket,
+        quotesKey(CM1_PROBE_SYMBOL, CM1_PROBE_DAY),
+        `${CM1_PROBE_SYMBOL}-bookTicker-${CM1_PROBE_DAY}.csv`,
+        `${badHeader}\n${quoteRow(1, D + 100)}\n`
+      );
+      const subDir = join(dir, 'probe-bad-header');
+      const { deps, logs } = makeFakeDeps(bucket);
+      expect(await main(['plan', '--dataset', 'um-bookticker', '--dir', subDir], deps)).toBe(2);
+      expect(existsSync(join(subDir, 'plan.json'))).toBe(false);
+      expect(logs.some((l) => l.startsWith('probe failed:'))).toBe(true);
+    }
+
+    // Probe 404
+    {
+      const bucket = new Map<string, Buffer>();
+      const probeKey = quotesKey(CM1_PROBE_SYMBOL, CM1_PROBE_DAY);
+      putRealZip(
+        bucket,
+        probeKey,
+        `${CM1_PROBE_SYMBOL}-bookTicker-${CM1_PROBE_DAY}.csv`,
+        `${quotesHeader}\n${quoteRow(1, D + 100)}\n`
+      );
+      const subDir = join(dir, 'probe-404');
+      const { deps, logs } = makeFakeDeps(bucket, {
+        fetchFn: (async () => new Response('Not Found', { status: 404 })) as typeof fetch,
+      });
+      expect(await main(['plan', '--dataset', 'um-bookticker', '--dir', subDir], deps)).toBe(2);
+      expect(existsSync(join(subDir, 'plan.json'))).toBe(false);
+      expect(logs.some((l) => l.startsWith('probe failed:'))).toBe(true);
+    }
+
+    // Bucket without the probe key
+    {
+      const bucket = new Map<string, Buffer>();
+      putRealZip(
+        bucket,
+        quotesKey('ETHUSDT', CM1_PROBE_DAY),
+        `ETHUSDT-bookTicker-${CM1_PROBE_DAY}.csv`,
+        `${quotesHeader}\n${quoteRow(1, D + 100)}\n`
+      );
+      const subDir = join(dir, 'probe-missing');
+      const { deps, logs } = makeFakeDeps(bucket);
+      expect(await main(['plan', '--dataset', 'um-bookticker', '--dir', subDir], deps)).toBe(2);
+      expect(existsSync(join(subDir, 'plan.json'))).toBe(false);
+      expect(logs.some((l) => l.startsWith('probe file is not in the plan:'))).toBe(true);
+    }
+  });
+
+  it('11. fetches and verifies um-bookticker and spot-aggtrades (no header, 8 fields) with streamed reports', async () => {
+    const D1 = dayMs('2023-06-15');
+    const D2 = dayMs('2023-07-15');
+
+    // Part A: um-bookticker
+    {
+      const bucket = new Map<string, Buffer>();
+      const kBtc = quotesKey('BTCUSDT', '2023-06-15');
+      const kEth1 = quotesKey('ETHUSDT', '2023-06-15');
+      const kEth2 = quotesKey('ETHUSDT', '2023-07-15');
+
+      const zBtc = putRealZip(
+        bucket,
+        kBtc,
+        'BTCUSDT-bookTicker-2023-06-15.csv',
+        `${quotesHeader}\n${quoteRow(1, D1 + 100)}\n`
+      );
+      const zEth1 = putRealZip(
+        bucket,
+        kEth1,
+        'ETHUSDT-bookTicker-2023-06-15.csv',
+        `${quotesHeader}\n${quoteRow(1, D1 + 200)}\n${quoteRow(2, D1 - 500)}\n`
+      );
+      const zEth2 = putRealZip(
+        bucket,
+        kEth2,
+        'ETHUSDT-bookTicker-2023-07-15.csv',
+        `${quotesHeader}\n${quoteRow(1, D2 + 300)}\n1,25000.1,0.5,25000.2,0.4,bad_ts,1\n`
+      );
+
+      const subDir = join(dir, 'bt-fv');
+      const inner = makeFakeDeps(bucket);
+      const zipRedirects: (RequestRedirect | undefined)[] = [];
+      const deps: MainDeps = {
+        ...inner.deps,
+        fetchFn: ((input: string | URL, init?: RequestInit) => {
+          if (String(input).endsWith('.zip')) zipRedirects.push(init?.redirect);
+          return inner.deps.fetchFn!(input, init);
+        }) as typeof fetch,
+      };
+
+      expect(await main(['plan', '--dataset', 'um-bookticker', '--dir', subDir], deps)).toBe(0);
+      expect(await main(['fetch', '--dir', subDir], deps)).toBe(0);
+
+      for (const k of [kBtc, kEth1, kEth2]) {
+        expect(existsSync(join(subDir, 'zips', k))).toBe(true);
+        expect(existsSync(join(subDir, 'zips', `${k}.CHECKSUM`))).toBe(true);
+      }
+      expect(zipRedirects.length).toBeGreaterThan(0);
+      expect(zipRedirects.every((r) => r === 'manual')).toBe(true);
+
+      const manifestLines = readFileSync(join(subDir, 'manifest.jsonl'), 'utf8')
+        .trim()
+        .split('\n')
+        .map((l) => JSON.parse(l));
+      expect(manifestLines.map((e) => e.key)).toEqual([kBtc, kEth1, kEth2].sort());
+      for (const entry of manifestLines) {
+        expect(Object.keys(entry).at(-1)).toBe('rowsOutsideDay');
+      }
+      expect(manifestLines.find((e) => e.key === kBtc)).toEqual({
+        key: kBtc,
+        symbol: 'BTCUSDT',
+        period: '2023-06-15',
+        bytes: zBtc.length,
+        sha256: sha256(zBtc),
+        rows: 1,
+        badRows: 0,
+        firstTime: D1 + 100,
+        lastTime: D1 + 100,
+        rowsAfterEnd: 0,
+        rowsOutsideDay: 0,
+      });
+      expect(manifestLines.find((e) => e.key === kEth1)).toEqual({
+        key: kEth1,
+        symbol: 'ETHUSDT',
+        period: '2023-06-15',
+        bytes: zEth1.length,
+        sha256: sha256(zEth1),
+        rows: 2,
+        badRows: 0,
+        firstTime: D1 - 500,
+        lastTime: D1 + 200,
+        rowsAfterEnd: 0,
+        rowsOutsideDay: 1,
+      });
+      expect(manifestLines.find((e) => e.key === kEth2)).toEqual({
+        key: kEth2,
+        symbol: 'ETHUSDT',
+        period: '2023-07-15',
+        bytes: zEth2.length,
+        sha256: sha256(zEth2),
+        rows: 1,
+        badRows: 1,
+        firstTime: D2 + 300,
+        lastTime: D2 + 300,
+        rowsAfterEnd: 0,
+        rowsOutsideDay: 0,
+      });
+
+      expect(JSON.parse(readFileSync(join(subDir, 'gaps.json'), 'utf8'))).toEqual({
+        dataset: 'um-bookticker',
+        symbols: [
+          {
+            symbol: 'BTCUSDT',
+            rows: 1,
+            firstTime: D1 + 100,
+            lastTime: D1 + 100,
+            missingSteps: 0,
+            gapRanges: [],
+            dailyFiles: ['2023-06-15'],
+            conflicts: 0,
+          },
+          {
+            symbol: 'ETHUSDT',
+            rows: 3,
+            firstTime: D1 - 500,
+            lastTime: D2 + 300,
+            missingSteps: 0,
+            gapRanges: [],
+            dailyFiles: ['2023-06-15', '2023-07-15'],
+            conflicts: 0,
+          },
+        ],
+      });
+
+      const fetchedIdx = inner.logs.findIndex((l) => l.startsWith('fetched um-bookticker:'));
+      expect(fetchedIdx).toBeGreaterThanOrEqual(0);
+      expect(inner.logs.slice(fetchedIdx + 1, fetchedIdx + 3)).toEqual([
+        "um-bookticker: rows outside their file's day: 1 in 1 files",
+        'um-bookticker: bad rows: 1 in 1 files',
+      ]);
+
+      inner.fetchRequests.length = 0;
+      expect(await main(['fetch', '--dir', subDir], deps)).toBe(0);
+      expect(inner.fetchRequests).toEqual([]);
+
+      const verifyLogs: string[] = [];
+      expect(await main(['verify', '--dir', subDir], { ...deps, log: (m) => verifyLogs.push(m) })).toBe(0);
+      expect(verifyLogs).toEqual([
+        "um-bookticker: rows outside their file's day: 1 in 1 files",
+        'um-bookticker: bad rows: 1 in 1 files',
+        'verified: identical',
+      ]);
+    }
+
+    // Part B: spot-aggtrades (no header, 8 fields)
+    {
+      const bucket = new Map<string, Buffer>();
+      const twoDays = ['2023-06-15', '2023-07-15'];
+      seedQuotesAndUmTrades(bucket, ['BTCUSDT'], twoDays);
+
+      const spotDays = cm1Days(0);
+      for (const day of spotDays) {
+        const t = dayMs(day);
+        const csv =
+          day === '2023-07-15'
+            ? `${spotTradeRow(1, t + 400)}\n${spotTradeRow(2, t + DAY_MS + 1)}\n1,25000.1,0.5,1,2,${t},true\n`
+            : `${spotTradeRow(1, t + 300)}\n`;
+        putRealZip(bucket, spotTradesKey('BTCUSDT', day), `BTCUSDT-aggTrades-${day}.csv`, csv);
+      }
+
+      const qDir = join(dir, 'sa-q');
+      const tDir = join(dir, 'sa-t');
+      const sDir = join(dir, 'sa-s');
+      const symsFile = join(dir, 'sa-syms.json');
+      writeFileSync(symsFile, JSON.stringify(['BTCUSDT']));
+
+      const inner = makeFakeDeps(bucket);
+      const zipRedirects: (RequestRedirect | undefined)[] = [];
+      const deps: MainDeps = {
+        ...inner.deps,
+        fetchFn: ((input: string | URL, init?: RequestInit) => {
+          if (String(input).endsWith('.zip')) zipRedirects.push(init?.redirect);
+          return inner.deps.fetchFn!(input, init);
+        }) as typeof fetch,
+      };
+
+      expect(await main(['plan', '--dataset', 'um-bookticker', '--dir', qDir], deps)).toBe(0);
+      expect(await main(['plan', '--dataset', 'um-aggtrades', '--dir', tDir, '--quotes-plan', qDir], deps)).toBe(0);
+      expect(
+        await main(
+          [
+            'plan',
+            '--dataset',
+            'spot-aggtrades',
+            '--dir',
+            sDir,
+            '--symbols',
+            symsFile,
+            '--quotes-plan',
+            qDir,
+            '--trades-plan',
+            tDir,
+          ],
+          deps
+        )
+      ).toBe(0);
+      expect(await main(['fetch', '--dir', sDir], deps)).toBe(0);
+
+      for (const day of spotDays) {
+        const k = spotTradesKey('BTCUSDT', day);
+        expect(existsSync(join(sDir, 'zips', k))).toBe(true);
+        expect(existsSync(join(sDir, 'zips', `${k}.CHECKSUM`))).toBe(true);
+      }
+      expect(zipRedirects.length).toBeGreaterThan(0);
+      expect(zipRedirects.every((r) => r === 'manual')).toBe(true);
+
+      const manifestLines = readFileSync(join(sDir, 'manifest.jsonl'), 'utf8')
+        .trim()
+        .split('\n')
+        .map((l) => JSON.parse(l));
+      expect(manifestLines).toHaveLength(15);
+      for (const entry of manifestLines) {
+        expect(Object.keys(entry).at(-1)).toBe('rowsOutsideDay');
+      }
+      const julyEntry = manifestLines.find((e) => e.key === spotTradesKey('BTCUSDT', '2023-07-15'));
+      expect(julyEntry).toMatchObject({
+        rows: 2,
+        badRows: 1,
+        firstTime: D2 + 400,
+        lastTime: D2 + DAY_MS + 1,
+        rowsOutsideDay: 1,
+      });
+
+      const gaps = JSON.parse(readFileSync(join(sDir, 'gaps.json'), 'utf8'));
+      expect(gaps).toEqual({
+        dataset: 'spot-aggtrades',
+        symbols: [
+          {
+            symbol: 'BTCUSDT',
+            rows: 16,
+            firstTime: D1 + 300,
+            lastTime: dayMs('2024-03-15') + 300,
+            missingSteps: 0,
+            gapRanges: [],
+            dailyFiles: spotDays,
+            conflicts: 0,
+          },
+        ],
+      });
+
+      const fetchedIdx = inner.logs.findIndex((l) => l.startsWith('fetched spot-aggtrades:'));
+      expect(fetchedIdx).toBeGreaterThanOrEqual(0);
+      expect(inner.logs.slice(fetchedIdx + 1, fetchedIdx + 3)).toEqual([
+        "spot-aggtrades: rows outside their file's day: 1 in 1 files",
+        'spot-aggtrades: bad rows: 1 in 1 files',
+      ]);
+
+      inner.fetchRequests.length = 0;
+      expect(await main(['fetch', '--dir', sDir], deps)).toBe(0);
+      expect(inner.fetchRequests).toEqual([]);
+
+      const verifyLogs: string[] = [];
+      expect(await main(['verify', '--dir', sDir], { ...deps, log: (m) => verifyLogs.push(m) })).toBe(0);
+      expect(verifyLogs).toEqual([
+        "spot-aggtrades: rows outside their file's day: 1 in 1 files",
+        'spot-aggtrades: bad rows: 1 in 1 files',
+        'verified: identical',
+      ]);
+    }
+  });
+
+  it('12. leaves no zip, .tmp, .CHECKSUM, or SHA256SUMS when checksum never matches for a streamed file', async () => {
+    const bucket = new Map<string, Buffer>();
+    const kProbe = quotesKey('BTCUSDT', CM1_PROBE_DAY);
+    const kBad = quotesKey('ETHUSDT', CM1_PROBE_DAY);
+    putRealZip(
+      bucket,
+      kProbe,
+      'BTCUSDT-bookTicker-2023-06-15.csv',
+      `${quotesHeader}\n${quoteRow(1, dayMs(CM1_PROBE_DAY) + 100)}\n`
+    );
+    putRealZip(
+      bucket,
+      kBad,
+      'ETHUSDT-bookTicker-2023-06-15.csv',
+      `${quotesHeader}\n${quoteRow(1, dayMs(CM1_PROBE_DAY) + 100)}\n`
+    );
+
+    const { deps } = makeFakeDeps(bucket);
+    expect(await main(['plan', '--dataset', 'um-bookticker', '--dir', dir], deps)).toBe(0);
+
+    // Corrupt ETHUSDT's checksum after plan so fetch fails checksum twice
+    bucket.set(`${kBad}.CHECKSUM`, Buffer.from(`${'0'.repeat(64)}  ETHUSDT-bookTicker-2023-06-15.zip\n`, 'utf8'));
+    expect(await main(['fetch', '--dir', dir], deps)).toBe(2);
+
+    expect(existsSync(join(dir, 'zips', kBad))).toBe(false);
+    expect(existsSync(join(dir, 'zips', `${kBad}.tmp`))).toBe(false);
+    expect(existsSync(join(dir, 'zips', `${kBad}.CHECKSUM`))).toBe(false);
+    expect(existsSync(join(dir, 'zips', `${kBad}.CHECKSUM.tmp`))).toBe(false);
+    expect(existsSync(join(dir, 'SHA256SUMS'))).toBe(false);
+  });
+
+  it('13. exits 2 with Unexpected header line and writes no manifest.jsonl when a file has a wrong header', async () => {
+    const bucket = new Map<string, Buffer>();
+    const kProbe = quotesKey('BTCUSDT', CM1_PROBE_DAY);
+    const kBad = quotesKey('ETHUSDT', CM1_PROBE_DAY);
+    putRealZip(
+      bucket,
+      kProbe,
+      'BTCUSDT-bookTicker-2023-06-15.csv',
+      `${quotesHeader}\n${quoteRow(1, dayMs(CM1_PROBE_DAY) + 100)}\n`
+    );
+    const wrongHeader = 'update_id,best_bid_price,best_bid_qty,best_ask_price,best_ask_qty,event_time,transaction_time';
+    putRealZip(
+      bucket,
+      kBad,
+      'ETHUSDT-bookTicker-2023-06-15.csv',
+      `${wrongHeader}\n${quoteRow(1, dayMs(CM1_PROBE_DAY) + 100)}\n`
+    );
+
+    const { deps, logs } = makeFakeDeps(bucket);
+    expect(await main(['plan', '--dataset', 'um-bookticker', '--dir', dir], deps)).toBe(0);
+    expect(await main(['fetch', '--dir', dir], deps)).toBe(2);
+    expect(logs.some((l) => l.includes('Unexpected header in'))).toBe(true);
+    expect(existsSync(join(dir, 'manifest.jsonl'))).toBe(false);
+    expect(existsSync(join(dir, 'SHA256SUMS'))).toBe(false);
+  });
+
+  it('14. refuses tampered dayList, non-sample key, droppedStressed 4, forbidden zip on disk, and dayList on um-1h', async () => {
+    const bucket = new Map<string, Buffer>();
+    const twoDays = ['2023-06-15', '2023-07-15'];
+    for (const day of twoDays) {
+      putRealZip(
+        bucket,
+        quotesKey('BTCUSDT', day),
+        `BTCUSDT-bookTicker-${day}.csv`,
+        `${quotesHeader}\n${quoteRow(1, dayMs(day) + 100)}\n`
+      );
+    }
+
+    const setupCm1Plan = async (name: string): Promise<{ subDir: string; deps: MainDeps; fetchRequests: string[] }> => {
+      const subDir = join(dir, name);
+      const { deps, fetchRequests } = makeFakeDeps(bucket);
+      expect(await main(['plan', '--dataset', 'um-bookticker', '--dir', subDir], deps)).toBe(0);
+      expect(existsSync(join(subDir, 'zips', quotesKey('BTCUSDT', '2023-07-15')))).toBe(false);
+      fetchRequests.length = 0;
+      return { subDir, deps, fetchRequests };
+    };
+
+    // Case 1: dayList has one day replaced
+    {
+      const { subDir, deps, fetchRequests } = await setupCm1Plan('bad-daylist');
+      const planPath = join(subDir, 'plan.json');
+      const plan = JSON.parse(readFileSync(planPath, 'utf8'));
+      plan.dayList[0] = '2023-06-16';
+      writeFileSync(planPath, `${JSON.stringify(plan, null, 2)}\n`);
+      expect(await main(['fetch', '--dir', subDir], deps)).toBe(64);
+      expect(fetchRequests).toEqual([]);
+      expect(await main(['verify', '--dir', subDir], deps)).toBe(1);
+    }
+
+    // Case 2: planned key of 2023-06-16
+    {
+      const { subDir, deps, fetchRequests } = await setupCm1Plan('bad-key');
+      const planPath = join(subDir, 'plan.json');
+      const plan = JSON.parse(readFileSync(planPath, 'utf8'));
+      plan.files[1].key = quotesKey('BTCUSDT', '2023-06-16');
+      writeFileSync(planPath, `${JSON.stringify(plan, null, 2)}\n`);
+      expect(await main(['fetch', '--dir', subDir], deps)).toBe(64);
+      expect(fetchRequests).toEqual([]);
+      expect(await main(['verify', '--dir', subDir], deps)).toBe(1);
+    }
+
+    // Case 3: droppedStressed: 4
+    {
+      const { subDir, deps, fetchRequests } = await setupCm1Plan('bad-dropped');
+      const planPath = join(subDir, 'plan.json');
+      const plan = JSON.parse(readFileSync(planPath, 'utf8'));
+      plan.droppedStressed = 4;
+      writeFileSync(planPath, `${JSON.stringify(plan, null, 2)}\n`);
+      expect(await main(['fetch', '--dir', subDir], deps)).toBe(64);
+      expect(fetchRequests).toEqual([]);
+      expect(await main(['verify', '--dir', subDir], deps)).toBe(1);
+    }
+
+    // Case 4: zip of 2023-06-16 put under zips/
+    {
+      const { subDir, deps, fetchRequests } = await setupCm1Plan('bad-disk-zip');
+      const badZipPath = join(subDir, 'zips', quotesKey('BTCUSDT', '2023-06-16'));
+      mkdirSync(dirname(badZipPath), { recursive: true });
+      writeFileSync(badZipPath, 'not a zip');
+      expect(await main(['fetch', '--dir', subDir], deps)).toBe(64);
+      expect(fetchRequests).toEqual([]);
+      expect(await main(['verify', '--dir', subDir], deps)).toBe(1);
+    }
+
+    // Case 5: plan of um-1h that carries a dayList key
+    {
+      const um1hBucket = new Map<string, Buffer>();
+      const k = 'data/futures/um/monthly/klines/BTCUSDT/1h/BTCUSDT-1h-2026-10.zip';
+      putZip(um1hBucket, k, 'BTCUSDT-1h-2026-10.csv', klineRow(Date.UTC(2026, 9, 1)));
+      const subDir = join(dir, 'um1h-daylist');
+      const { deps, fetchRequests } = makeFakeDeps(um1hBucket);
+      expect(await main(['plan', '--dataset', 'um-1h', '--dir', subDir], deps)).toBe(0);
+      const planPath = join(subDir, 'plan.json');
+      const plan = JSON.parse(readFileSync(planPath, 'utf8'));
+      plan.dayList = cm1Days(0);
+      writeFileSync(planPath, `${JSON.stringify(plan, null, 2)}\n`);
+      expect(await main(['fetch', '--dir', subDir], deps)).toBe(64);
+      expect(fetchRequests).toEqual([]);
+    }
+  });
+
+  it('15. refuses --min-free-gb 34 with exit 64 and zero requests, and accepts --min-free-gb 35', async () => {
+    const bucket = new Map<string, Buffer>();
+    const twoDays = ['2023-06-15', '2023-07-15'];
+    seedQuotesAndUmTrades(bucket, ['BTCUSDT'], twoDays);
+    const spotDays = cm1Days(0);
+    for (const day of spotDays) {
+      putRealZip(
+        bucket,
+        spotTradesKey('BTCUSDT', day),
+        `BTCUSDT-aggTrades-${day}.csv`,
+        `${spotTradeRow(1, dayMs(day) + 300)}\n`
+      );
+    }
+
+    const qDir = join(dir, 'floor-q');
+    const tDir = join(dir, 'floor-t');
+    const sDir = join(dir, 'floor-s');
+    const symsFile = join(dir, 'floor-syms.json');
+    writeFileSync(symsFile, JSON.stringify(['BTCUSDT']));
+
+    const { deps, fetchRequests } = makeFakeDeps(bucket, {
+      freeBytes: () => 40 * 1e9,
+    });
+
+    expect(await main(['plan', '--dataset', 'um-bookticker', '--dir', qDir], deps)).toBe(0);
+    expect(await main(['plan', '--dataset', 'um-aggtrades', '--dir', tDir, '--quotes-plan', qDir], deps)).toBe(0);
+    expect(
+      await main(
+        [
+          'plan',
+          '--dataset',
+          'spot-aggtrades',
+          '--dir',
+          sDir,
+          '--symbols',
+          symsFile,
+          '--quotes-plan',
+          qDir,
+          '--trades-plan',
+          tDir,
+        ],
+        deps
+      )
+    ).toBe(0);
+
+    for (const subDir of [qDir, tDir, sDir]) {
+      fetchRequests.length = 0;
+      expect(await main(['fetch', '--dir', subDir, '--min-free-gb', '34'], deps)).toBe(64);
+      expect(fetchRequests).toEqual([]);
+      expect(await main(['fetch', '--dir', subDir, '--min-free-gb', '35'], deps)).toBe(0);
+    }
+  });
+
+  it('16. verify catches a 1-byte zip mutation and a tampered manifest even with rehashed SHA256SUMS', async () => {
+    const bucket = new Map<string, Buffer>();
+    const k = quotesKey('BTCUSDT', CM1_PROBE_DAY);
+    putRealZip(
+      bucket,
+      k,
+      'BTCUSDT-bookTicker-2023-06-15.csv',
+      `${quotesHeader}\n${quoteRow(1, dayMs(CM1_PROBE_DAY) + 100)}\n`
+    );
+
+    const { deps } = makeFakeDeps(bucket);
+    expect(await main(['plan', '--dataset', 'um-bookticker', '--dir', dir], deps)).toBe(0);
+    expect(await main(['fetch', '--dir', dir], deps)).toBe(0);
+
+    const sumsPath = join(dir, 'SHA256SUMS');
+    const origSums = readFileSync(sumsPath);
+    const zipPath = join(dir, 'zips', k);
+    const origZip = readFileSync(zipPath);
+    const manifestPath = join(dir, 'manifest.jsonl');
+    const origManifest = readFileSync(manifestPath);
+
+    // 1. Mutate 1 byte of the zip
+    const mutatedZip = Buffer.from(origZip);
+    mutatedZip[mutatedZip.length - 1] ^= 0xff;
+    writeFileSync(zipPath, mutatedZip);
+    const mutLogs: string[] = [];
+    expect(await main(['verify', '--dir', dir], { ...deps, log: (m) => mutLogs.push(m) })).toBe(1);
+    expect(mutLogs.some((l) => l.includes('mismatch'))).toBe(true);
+    writeFileSync(zipPath, origZip);
+
+    // 2. Edit a manifest line and rehash SHA256SUMS
+    const tampered = origManifest.toString('utf8').replace('"rows":1', '"rows":99');
+    writeFileSync(manifestPath, tampered);
+    writeFileSync(
+      sumsPath,
+      origSums.toString('utf8').replace(`${sha256(origManifest)}  manifest.jsonl`, `${sha256(tampered)}  manifest.jsonl`)
+    );
+    expect(await main(['verify', '--dir', dir], deps)).toBe(1);
   });
 });
