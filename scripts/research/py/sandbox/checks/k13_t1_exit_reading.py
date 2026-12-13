@@ -21,8 +21,10 @@ mean difference with a stationary block bootstrap interval. Nothing in it judges
 Value discipline. No figure goes to the terminal: the command prints the path of the report and the line
 "reading written", nothing else. A refusal prints one line "reading refused: <reason>" to stderr and exits 2. Any other
 error prints "reading failed: <type of the error>" with no message and no traceback, because the message of an error
-can hold a figure of the run, and exits 2. The report holds no entry id, no record id and no value of a single cell or
-a single entry.
+can hold a figure of the run, and exits 2. A refusal line is the refusal of this command or of the study's reader, in
+the reader's own words: it can name a record id or a count of lines of the run, and it holds no value of a series. The
+report holds no entry id, no record id and no value of a single cell or a single entry: a group with fewer than
+`MIN_ENTRIES` complete entries gets no tables, and the command refuses a run with fewer than that in all.
 """
 
 from __future__ import annotations
@@ -52,6 +54,8 @@ BOOTSTRAP_SEED = 20270221
 RESAMPLES = 2000
 MEAN_BLOCK_DAYS = 20.0
 ALPHA = 0.05
+# A table is the pool of at least this many complete entries, so that it never shows one entry alone.
+MIN_ENTRIES = 2
 EXITS = ("t10", "t40", "sig", "tr2", "tr4", "s2sig", "s2tp4", "s2t40")
 PAIRS = (("sig", "t40"), ("s2sig", "s2t40"))
 REASONS = ("time", "signal", "stop", "target", "trail", "end")
@@ -60,13 +64,13 @@ BPS = 10_000.0
 KIND_END = "end"
 # The quantities of Table 2: the key of the report and the key of the prepared cell.
 QUANTITIES = (("gross", "g"), ("cost", "c"), ("net", "f"))
-INTERVAL_NOTES = (
-    "descriptive, no candidate named, no configuration charged",
-    "24 intervals at 95% each, not adjusted for their number",
-)
+DESCRIPTIVE_NOTE = "descriptive, no candidate named, no configuration charged"
+INTERVALS_NOTE = "{count} intervals at 95% each, not adjusted for their number"
 
 if set(EXITS) != set(t1_declaration.EXITS):
     raise RuntimeError("the exits of the reading are not the exits of the T1 declaration")
+if GROUPS[1:] != tuple(t1_declaration.TIMEFRAMES):
+    raise RuntimeError("the timeframe groups of the reading are not the timeframes of the T1 declaration")
 
 
 def _fail(reason: str) -> scan.ScanError:
@@ -297,11 +301,14 @@ def reading(
     resamples: int = RESAMPLES,
     mean_block: float = MEAN_BLOCK_DAYS,
     alpha: float = ALPHA,
+    min_entries: int = 1,
 ) -> dict[str, Any]:
     """The reading of the cells of a T1 run by exit kind: Table 1 and Table 2 for `all` and for each timeframe.
 
     Pure: no file is read. Raises `scan.ScanError` on a cell that is not as `load_cells` returns it, on two cells with
-    the same entry, timeframe and exit, and when no entry has a cell for every exit.
+    the same entry, timeframe and exit, when no entry has a cell for every exit, and when fewer than `min_entries`
+    entries do. A group with fewer than `min_entries` complete entries gets its counts and no tables. The command
+    reads with `MIN_ENTRIES`. The default of 1 is for the arithmetic tests of one entry.
     """
     if isinstance(seed, bool) or not isinstance(seed, int):
         raise _fail("the seed must be a whole number")
@@ -309,6 +316,8 @@ def reading(
         raise _fail("the number of resamples must be a whole number of at least 1")
     if not mean_block >= 1.0 or not 0.0 < alpha < 1.0:
         raise _fail("the mean block must be at least 1 and alpha between 0 and 1")
+    if isinstance(min_entries, bool) or not isinstance(min_entries, int) or min_entries < 1:
+        raise _fail("the least number of entries of a table must be a whole number of at least 1")
     prepared = _prepare(cells)
     by_entry: dict[tuple[str, str], dict[str, dict[str, Any]]] = {}
     for cell in prepared:
@@ -316,14 +325,16 @@ def reading(
     complete = {key: exits for key, exits in by_entry.items() if all(exit_id in exits for exit_id in EXITS)}
     if not complete:
         raise _fail("no complete entry")
+    if len(complete) < min_entries:
+        raise _fail("too few complete entries for a reading that shows no entry alone")
 
     groups: dict[str, Any] = {}
     for group in GROUPS:
         wanted = [key for key in by_entry if group == "all" or key[1] == group]
         entries = [complete[key] for key in wanted if key in complete]
         incomplete = len(wanted) - len(entries)
-        if not entries:
-            groups[group] = {"entries": 0, "incompleteEntries": incomplete, "byExit": {}, "pairs": {}}
+        if len(entries) < min_entries:
+            groups[group] = {"entries": len(entries), "incompleteEntries": incomplete, "byExit": {}, "pairs": {}}
             continue
         groups[group] = {
             "entries": len(entries),
@@ -347,8 +358,17 @@ def build_report(
     *,
     seed: int,
 ) -> dict[str, Any]:
-    """The report of one run: the reading of its cells and the settings of the bootstrap."""
-    result = reading(cells, seed=seed, resamples=RESAMPLES, mean_block=MEAN_BLOCK_DAYS, alpha=ALPHA)
+    """The report of one run: the reading of its cells and the settings of the bootstrap.
+
+    `declaredEntries` is the number of entries the T1 declaration holds per group, so that an entry with no kept cell
+    at all, which `incompleteEntries` cannot see, shows as the difference.
+    """
+    result = reading(
+        cells, seed=seed, resamples=RESAMPLES, mean_block=MEAN_BLOCK_DAYS, alpha=ALPHA, min_entries=MIN_ENTRIES
+    )
+    per_timeframe = len(t1_declaration.ENTRIES)
+    declared = {group: per_timeframe * (len(GROUPS) - 1 if group == "all" else 1) for group in GROUPS}
+    intervals = sum(len(pair) for group in result["groups"].values() for pair in group["pairs"].values())
     return {
         "mark": MARK,
         "what": WHAT,
@@ -357,6 +377,8 @@ def build_report(
         "readingPlanSha256": READING_PLAN_SHA256,
         "skippedCells": {reason: int(count) for reason, count in skipped.items()},
         "keptCells": len(cells),
+        "declaredEntries": declared,
+        "minEntriesPerTable": MIN_ENTRIES,
         "bootstrap": {
             "resamples": RESAMPLES,
             "meanBlockDays": MEAN_BLOCK_DAYS,
@@ -365,7 +387,7 @@ def build_report(
             "statistic": "mean",
         },
         "gross": "drift-free series before fee and slippage, funding left inside (f + c)",
-        "notes": list(INTERVAL_NOTES),
+        "notes": [DESCRIPTIVE_NOTE, INTERVALS_NOTE.format(count=intervals)],
         "groups": result["groups"],
     }
 

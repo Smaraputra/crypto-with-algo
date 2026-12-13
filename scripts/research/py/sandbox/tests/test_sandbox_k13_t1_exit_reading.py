@@ -15,6 +15,8 @@ replaces it first. The map:
     40,005  the interval of another seed
     40,006  the keys of the result
     40,012  the command on synthetic cells
+    40,013  the groups under a least number of entries
+    40,014  the differences of exits that hold different days
 """
 
 from __future__ import annotations
@@ -72,6 +74,8 @@ REPORT_KEYS = [
     "readingPlanSha256",
     "skippedCells",
     "keptCells",
+    "declaredEntries",
+    "minEntriesPerTable",
     "bootstrap",
     "gross",
     "notes",
@@ -311,6 +315,31 @@ def test_table_2_means_are_the_pooled_differences_and_the_interval_is_the_bootst
         )
 
 
+def test_table_2_takes_the_union_of_the_days_of_the_two_exits_of_an_entry_with_zero_on_a_missing_day() -> None:
+    rng = np.random.default_rng(40_014)
+    over = _random_over(rng, 30)
+    short = {"f": rng.normal(0.0, 0.01, 20), "c": rng.uniform(0.0, 0.001, 20)}
+    late = {"f": rng.normal(0.0, 0.01, 30), "c": rng.uniform(0.0, 0.001, 30)}
+    cells = [cell for cell in entry_cells("entry-a", length=30, over=over) if cell["exit"] not in ("t40", "s2t40")]
+    cells.append(make_cell("entry-a", "t40", short["f"], short["c"], first=5))
+    cells.append(make_cell("entry-a", "s2t40", late["f"], late["c"], first=12))
+
+    out = k13.reading(cells, seed=40_014, resamples=FAST)
+
+    pairs = out["groups"]["all"]["pairs"]
+    for pair, first, other, start, total in (("sig-t40", "sig", short, 5, 30), ("s2sig-s2t40", "s2sig", late, 12, 42)):
+        for name, key in (("gross", "g"), ("cost", "c"), ("net", "f")):
+            second = {"g": other["f"] + other["c"], "c": other["c"], "f": other["f"]}[key]
+            expected = padded(_quantity(over, first, key), 0, total) - padded(second, start, total)
+            point, low, high = stats.bootstrap_ci(expected, mean_statistic, FAST, 20.0, 40_014, 0.05)
+            row = pairs[pair][name]
+            assert row["days"] == total
+            assert row["meanBpsPerDay"] == pytest.approx(float(np.mean(expected)) * 10_000.0, abs=1e-9)
+            assert row["meanBpsPerDay"] == pytest.approx(point * 10_000.0, abs=1e-9)
+            assert row["lowBpsPerDay"] == pytest.approx(low * 10_000.0, abs=1e-9)
+            assert row["highBpsPerDay"] == pytest.approx(high * 10_000.0, abs=1e-9)
+
+
 # 4. The seed
 
 
@@ -390,6 +419,57 @@ def test_incomplete_entries_are_left_out_and_counted_per_group_and_a_group_witho
     assert all(row["entries"] == 1 for row in groups["all"]["byExit"].values())
 
 
+def test_a_group_with_one_complete_entry_gets_no_tables_and_a_reading_with_one_in_all_is_refused() -> None:
+    rng = np.random.default_rng(40_013)
+    cells = (
+        entry_cells("shared-entry", timeframe="1d", over=_random_over(rng, 5))
+        + entry_cells("other-entry", timeframe="1d", over=_random_over(rng, 5))
+        + entry_cells("shared-entry", timeframe="4h", over=_random_over(rng, 5))
+    )
+    alone = entry_cells("alone", over=_random_over(rng, 5))
+    skipped = dict.fromkeys(SKIPPED_KEYS, 0)
+
+    out = k13.reading(cells, seed=40_013, resamples=FAST, min_entries=2)
+
+    groups = out["groups"]
+    assert groups["4h"] == {"entries": 1, "incompleteEntries": 0, "byExit": {}, "pairs": {}}
+    assert groups["1h"] == {"entries": 0, "incompleteEntries": 0, "byExit": {}, "pairs": {}}
+    for group, entries in (("all", 3), ("1d", 2)):
+        assert groups[group]["entries"] == entries
+        assert list(groups[group]["byExit"]) == EXIT_KEYS and list(groups[group]["pairs"]) == PAIR_KEYS
+        assert all(row["entries"] == entries for row in groups[group]["byExit"].values())
+    with pytest.raises(scan.ScanError, match="too few complete entries"):
+        k13.reading(alone, seed=40_013, resamples=FAST, min_entries=2)
+    with pytest.raises(scan.ScanError, match="too few complete entries"):
+        k13.build_report("some_study", "some-run", alone, skipped, seed=40_013)
+    assert k13.reading(alone, seed=40_013, resamples=FAST)["groups"]["all"]["entries"] == 1
+    for bad in (0, -1, True, 1.5):
+        with pytest.raises(scan.ScanError, match="least number of entries"):
+            k13.reading(cells, seed=40_013, resamples=FAST, min_entries=bad)
+
+
+def test_the_report_counts_the_declared_entries_and_the_intervals_it_holds(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(k13, "RESAMPLES", FAST)
+    rng = np.random.default_rng(40_013)
+    cells = (
+        entry_cells("shared-entry", timeframe="1d", over=_random_over(rng, 5))
+        + entry_cells("other-entry", timeframe="1d", over=_random_over(rng, 5))
+        + entry_cells("shared-entry", timeframe="4h", over=_random_over(rng, 5))
+    )
+
+    report = k13.build_report("some_study", "some-run", cells, dict.fromkeys(SKIPPED_KEYS, 0), seed=40_013)
+
+    assert list(report) == REPORT_KEYS
+    assert report["declaredEntries"] == {"all": 42, "1h": 14, "4h": 14, "1d": 14}
+    assert report["minEntriesPerTable"] == 2 and report["keptCells"] == 24
+    assert report["notes"] == [
+        "descriptive, no candidate named, no configuration charged",
+        "12 intervals at 95% each, not adjusted for their number",
+    ]
+    assert report["groups"]["4h"] == {"entries": 1, "incompleteEntries": 0, "byExit": {}, "pairs": {}}
+    assert sum(len(pair) for group in report["groups"].values() for pair in group["pairs"].values()) == 12
+
+
 def test_no_complete_entry_raises_and_so_does_a_duplicate_cell_and_a_cell_that_is_not_as_declared() -> None:
     whole = entry_cells("whole")
 
@@ -424,7 +504,8 @@ def test_an_exit_with_no_trade_gives_none_for_the_hold_figures_and_the_report_st
     cells = entry_cells("flat-entry", over={"sig": {"f": np.full(5, 0.001)}})
 
     out = k13.reading(cells, seed=40_006, resamples=FAST)
-    report = k13.build_report("some_study", "some-run", cells, dict.fromkeys(SKIPPED_KEYS, 0), seed=40_006)
+    both = cells + entry_cells("second-flat-entry")
+    report = k13.build_report("some_study", "some-run", both, dict.fromkeys(SKIPPED_KEYS, 0), seed=40_006)
 
     row = out["groups"]["all"]["byExit"]["t10"]
     assert row["trades"] == 0 and row["entries"] == 1
@@ -434,6 +515,7 @@ def test_an_exit_with_no_trade_gives_none_for_the_hold_figures_and_the_report_st
     assert row["netBpsPerDay"] == 0.0
     assert json.dumps(out, allow_nan=False)
     assert json.dumps(report, allow_nan=False)
+    assert report["groups"]["all"]["byExit"]["t10"]["meanBarsHeld"] is None
     assert not any(isinstance(leaf, np.generic) for leaf in leaves(out))
     assert not any(isinstance(leaf, np.generic) for leaf in leaves(report))
 
@@ -486,6 +568,7 @@ def test_the_constants_of_the_reading_are_the_declared_ones() -> None:
     assert k13.PAIRS == (("sig", "t40"), ("s2sig", "s2t40"))
     assert list(k13.REASONS) == REASON_KEYS and list(k13.GROUPS) == GROUP_KEYS
     assert (k13.RESAMPLES, k13.MEAN_BLOCK_DAYS, k13.ALPHA, k13.BPS) == (2000, 20.0, 0.05, 10_000.0)
+    assert k13.MIN_ENTRIES == 2 and len(t1_declaration.ENTRIES) == 14
     assert k13.MARK == "SANDBOX, exploration, no claim"
     assert k13.READING_PLAN_SHA256 == "1bd56054a4633b29fc4db5793280ab4d2578cffde79edbf2117408d10380570c"
 
@@ -587,7 +670,9 @@ def test_the_command_writes_a_report_with_mode_600_and_prints_the_path_and_one_l
     tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     rng = np.random.default_rng(40_012)
-    cells = entry_cells("synthetic-entry", length=30, over=_random_over(rng, 30))
+    cells = entry_cells("synthetic-entry", length=30, over=_random_over(rng, 30)) + entry_cells(
+        "second-entry", length=30, over=_random_over(rng, 30)
+    )
     skipped = dict.fromkeys(SKIPPED_KEYS, 0)
     monkeypatch.setattr(k13, "load_cells", lambda *args, **kwargs: (cells, skipped))
     monkeypatch.setattr(k13, "BOOTSTRAP_SEED", 40_012)
@@ -604,7 +689,9 @@ def test_the_command_writes_a_report_with_mode_600_and_prints_the_path_and_one_l
     payload = json.loads(text)
     assert text.startswith('{\n  "mark": "SANDBOX, exploration, no claim"') and text.endswith("}\n")
     assert list(payload) == REPORT_KEYS
-    assert payload["study"] == STUDY and payload["runId"] == "some-run" and payload["keptCells"] == 8
+    assert payload["study"] == STUDY and payload["runId"] == "some-run" and payload["keptCells"] == 16
+    assert payload["declaredEntries"] == {"all": 42, "1h": 14, "4h": 14, "1d": 14}
+    assert payload["minEntriesPerTable"] == 2
     assert payload["readingPlanSha256"] == k13.READING_PLAN_SHA256
     assert list(payload["skippedCells"]) == SKIPPED_KEYS
     assert payload["bootstrap"] == {
@@ -616,12 +703,52 @@ def test_the_command_writes_a_report_with_mode_600_and_prints_the_path_and_one_l
     }
     assert payload["notes"] == [
         "descriptive, no candidate named, no configuration charged",
-        "24 intervals at 95% each, not adjusted for their number",
+        "12 intervals at 95% each, not adjusted for their number",
     ]
-    assert list(payload["groups"]) == GROUP_KEYS and payload["groups"]["all"]["entries"] == 1
+    assert list(payload["groups"]) == GROUP_KEYS and payload["groups"]["all"]["entries"] == 2
+    for timeframe in ("1h", "4h"):
+        assert payload["groups"][timeframe] == {"entries": 0, "incompleteEntries": 0, "byExit": {}, "pairs": {}}
     for number in (leaf for leaf in leaves(payload["groups"]) if isinstance(leaf, float) and not leaf.is_integer()):
         assert repr(number) not in out and repr(number) not in err
     assert sorted(path.name for path in tmp_path.iterdir()) == ["out", "reading.json", "scan.json"]
+
+
+def test_the_command_refuses_a_run_with_one_complete_entry_and_writes_nothing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rng = np.random.default_rng(40_012)
+    cells = entry_cells("synthetic-entry", length=30, over=_random_over(rng, 30))
+    monkeypatch.setattr(k13, "load_cells", lambda *args, **kwargs: (cells, dict.fromkeys(SKIPPED_KEYS, 0)))
+    monkeypatch.setattr(k13, "BOOTSTRAP_SEED", 40_012)
+    monkeypatch.setattr(k13, "RESAMPLES", FAST)
+    out_root = tmp_path / "out"
+    out_root.mkdir()
+
+    code, out, err, report = _command(out_root, tmp_path, capsys)
+
+    _refused(code, out, err)
+    assert err == "reading refused: too few complete entries for a reading that shows no entry alone\n"
+    assert not report.exists()
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["out", "scan.json"]
+
+
+def test_a_refusal_of_the_reader_is_printed_in_its_own_words_on_one_line_and_nothing_is_written(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refuse(*args: Any, **kwargs: Any) -> Any:
+        raise scan.ScanError("the stored lines\n  do not agree")
+
+    monkeypatch.setattr(k13, "load_cells", refuse)
+    monkeypatch.setattr(k13, "BOOTSTRAP_SEED", 40_012)
+    out_root = tmp_path / "out"
+    out_root.mkdir()
+
+    code, out, err, report = _command(out_root, tmp_path, capsys)
+
+    _refused(code, out, err)
+    assert err == "reading refused: the stored lines do not agree\n"
+    assert not report.exists()
+    assert sorted(path.name for path in tmp_path.iterdir()) == ["out", "scan.json"]
 
 
 def _must_not_load(*args: Any, **kwargs: Any) -> Any:
@@ -711,6 +838,32 @@ def seed_problems(source: str, low: int, high: int) -> list[str]:
     return problems
 
 
+def command_seed_problems(source: str, low: int, high: int) -> list[str]:
+    """Every test that reaches the command (`_command` or `main`) first replaces the command's seed by a literal."""
+    problems = []
+    for function in ast.parse(source).body:
+        if not isinstance(function, ast.FunctionDef) or not function.name.startswith("test_"):
+            continue
+        calls = [node for node in ast.walk(function) if isinstance(node, ast.Call)]
+        reached = [call.lineno for call in calls if _call_name(call) in ("_command", "main")]
+        if not reached:
+            continue
+        replaced = [
+            call.lineno
+            for call in calls
+            if _call_name(call) == "setattr"
+            and len(call.args) == 3
+            and isinstance(call.args[1], ast.Constant)
+            and call.args[1].value == "BOOTSTRAP_SEED"
+            and isinstance(call.args[2], ast.Constant)
+            and type(call.args[2].value) is int
+            and low <= call.args[2].value <= high
+        ]
+        if not replaced or min(replaced) > min(reached):
+            problems.append(f"{function.name} reaches the command before it replaces the command's seed")
+    return problems
+
+
 def int_literals(source: str) -> list[int]:
     return [
         node.value for node in ast.walk(ast.parse(source)) if isinstance(node, ast.Constant) and type(node.value) is int
@@ -738,6 +891,16 @@ def test_the_command_seed_is_asserted_once_and_this_file_draws_on_its_own_seeds_
     assert seed_problems("k13.reading(cells, seed=BOOT)", 40_000, 40_999) != []
     assert seed_problems("k13.reading(cells)", 40_000, 40_999) != []
     assert seed_problems("k13.build_report(a, b, c, d, seed=40_900)", 40_000, 40_999) == []
+    # No test reaches the command with the command's own seed.
+    assert command_seed_problems(source, 40_000, 40_999) == []
+    bare = "def test_x():\n    _command(a, b, c)\n"
+    late = "def test_x(m):\n    k13.main([])\n    m.setattr(k13, 'BOOTSTRAP_SEED', 40_001)\n"
+    named = "def test_x(m):\n    m.setattr(k13, 'BOOTSTRAP_SEED', SEED)\n    _command(a, b, c)\n"
+    fine = "def test_x(m):\n    m.setattr(k13, 'BOOTSTRAP_SEED', 40_001)\n    _command(a, b, c)\n"
+    assert command_seed_problems(bare, 40_000, 40_999) != []
+    assert command_seed_problems(late, 40_000, 40_999) != []
+    assert command_seed_problems(named, 40_000, 40_999) != []
+    assert command_seed_problems(fine, 40_000, 40_999) == []
 
 
 def test_the_module_holds_its_seed_once_and_reads_it_in_main_only() -> None:
