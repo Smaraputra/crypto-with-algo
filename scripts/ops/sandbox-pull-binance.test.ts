@@ -1,8 +1,8 @@
 // @vitest-environment node
 import { createHash } from 'node:crypto';
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { deflateRawSync } from 'node:zlib';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
@@ -573,9 +573,11 @@ describe('7. disk guard', () => {
       freeBytes: () => 60 * 1e9 + zip.length - 1,
     });
     expect(await main(['plan', '--dataset', 'um-funding', '--dir', dir], deps)).toBe(0);
+    expect(existsSync(join(dir, 'zips', k))).toBe(false);
     expect(await main(['fetch', '--dir', dir, '--min-free-gb', '60'], deps)).toBe(2);
     expect(fetchRequests).toEqual([]);
     expect(logs.some((l) => l.includes(String(zip.length)))).toBe(true);
+    expect(existsSync(join(dir, 'zips'))).toBe(false);
   });
 });
 
@@ -703,8 +705,9 @@ describe('10. funding and metrics gap rules and HISTORY_END_MS boundary', () => 
     const csv = [
       'create_time,symbol,sum_open_interest,sum_open_interest_value,count_toptrader_long_short_ratio,sum_toptrader_long_short_ratio,count_long_short_ratio,sum_taker_long_short_vol_ratio',
       '2026-10-31 23:40:00,ETHUSDT,1,1,1,1,1,1',
-      // skip 23:45 and 23:50 (2 missing steps)
-      `${t0 + 3 * FIVE_MIN_MS},ETHUSDT,1,1,1,1,1,1`,
+      // skip 23:45 and 23:50 (2 missing steps), and 23:54:59 rounds to 23:55:00.
+      // With Math.floor, 23:54:59 would land in 23:50:00 (lastTime: t0 + 2 * FIVE_MIN_MS, missingSteps: 1, gapRanges: [[t0 + FIVE_MIN_MS, t0 + FIVE_MIN_MS]]).
+      '2026-10-31 23:54:59,ETHUSDT,1,1,1,1,1,1',
       '2026-11-01 00:00:00,ETHUSDT,1,1,1,1,1,1',
     ].join('\n');
     putZip(bucket, k, 'ETHUSDT-metrics-2026-10-31.csv', csv);
@@ -1061,6 +1064,11 @@ describe('11. um-bookdepth and its day range', () => {
     ]);
 
     expect(logs).toContain('um-bookdepth: files holding a row stamped at or after 2025-01-01T00:00:00.000Z: 0');
+    const fetchedIdx = logs.findIndex((l) => l.startsWith('fetched um-bookdepth:'));
+    expect(fetchedIdx).toBeGreaterThanOrEqual(0);
+    expect(logs[fetchedIdx + 1]).toBe(
+      'um-bookdepth: files holding a row stamped at or after 2025-01-01T00:00:00.000Z: 0'
+    );
 
     const verifyLogs: string[] = [];
     expect(await main(['verify', '--dir', dir], { ...deps, log: (m) => verifyLogs.push(m) })).toBe(0);
@@ -1080,6 +1088,7 @@ describe('11. um-bookdepth and its day range', () => {
         '2024-12-30 23:59:40,-1,10,1000',
         '2024-12-31 00:00:10,-1,10,1000',
         '2025-01-01 00:00:00,-1,10,1000',
+        '2025-01-01 00:00:00,1,10,1000',
       ])
     );
 
@@ -1088,8 +1097,20 @@ describe('11. um-bookdepth and its day range', () => {
     expect(await main(['fetch', '--dir', dir], deps)).toBe(0);
 
     expect(logs).toContain('um-bookdepth: files holding a row stamped at or after 2025-01-01T00:00:00.000Z: 1');
+    const fetchedIdx = logs.findIndex((l) => l.startsWith('fetched um-bookdepth:'));
+    expect(fetchedIdx).toBeGreaterThanOrEqual(0);
+    expect(logs[fetchedIdx + 1]).toBe(
+      'um-bookdepth: files holding a row stamped at or after 2025-01-01T00:00:00.000Z: 1'
+    );
     const manifest = JSON.parse(readFileSync(join(dir, 'manifest.jsonl'), 'utf8').trim());
     expect(manifest.lastTime).toBe(Date.UTC(2025, 0, 1));
+
+    const verifyLogs: string[] = [];
+    expect(await main(['verify', '--dir', dir], { ...deps, log: (m) => verifyLogs.push(m) })).toBe(0);
+    expect(verifyLogs).toEqual([
+      'um-bookdepth: files holding a row stamped at or after 2025-01-01T00:00:00.000Z: 1',
+      'verified: identical',
+    ]);
   });
 
   it('refuses a zip on disk named outside the day range, by name, before any request and in verify', async () => {
@@ -1117,5 +1138,301 @@ describe('11. um-bookdepth and its day range', () => {
     expect(fetchRequests.length).toBe(requestsBefore);
     expect(logs.slice(logsBefore).some((l) => /outside the day range/.test(l))).toBe(true);
     expect(existsSync(join(dir, 'SHA256SUMS'))).toBe(true);
+  });
+});
+
+describe('12. hardening', () => {
+  const depthCsv = (rows: string[]): string => `${['timestamp,percentage,depth,notional', ...rows].join('\n')}\n`;
+  const depthKey = (sym: string, day: string): string =>
+    `data/futures/um/daily/bookDepth/${sym}/${sym}-bookDepth-${day}.zip`;
+
+  it('fetch refuses a symbolic link under zips and leaves SHA256SUMS intact', async () => {
+    const bucket = new Map<string, Buffer>();
+    putZip(
+      bucket,
+      depthKey('BTCUSDT', '2024-12-30'),
+      'BTCUSDT-bookDepth-2024-12-30.csv',
+      depthCsv(['2024-12-30 00:00:00,-1,10,1000'])
+    );
+
+    const { deps, fetchRequests, logs } = makeFakeDeps(bucket);
+    expect(await main(['plan', '--dataset', 'um-bookdepth', '--dir', dir], deps)).toBe(0);
+    expect(existsSync(join(dir, 'zips', depthKey('BTCUSDT', '2024-12-30')))).toBe(false);
+
+    const sumsPath = join(dir, 'SHA256SUMS');
+    const sentinelSums = 'sentinel-sums\n';
+    writeFileSync(sumsPath, sentinelSums, 'utf8');
+
+    const linkRel = 'zips/BTCUSDT/BTCUSDT-bookDepth-2024-12-31.zip';
+    const linkPath = join(dir, linkRel);
+    mkdirSync(dirname(linkPath), { recursive: true });
+    symlinkSync(join(dir, 'plan.json'), linkPath);
+
+    expect(await main(['fetch', '--dir', dir], deps)).toBe(64);
+    expect(fetchRequests).toEqual([]);
+    expect(logs).toContain(`Not a regular file or folder under the pull folder: ${linkRel}`);
+    expect(readFileSync(sumsPath, 'utf8')).toBe(sentinelSums);
+  });
+
+  it('verify refuses a symbolic link added after fetch and does not log verified', async () => {
+    const bucket = new Map<string, Buffer>();
+    putZip(
+      bucket,
+      depthKey('BTCUSDT', '2024-12-30'),
+      'BTCUSDT-bookDepth-2024-12-30.csv',
+      depthCsv(['2024-12-30 00:00:00,-1,10,1000'])
+    );
+
+    const { deps } = makeFakeDeps(bucket);
+    expect(await main(['plan', '--dataset', 'um-bookdepth', '--dir', dir], deps)).toBe(0);
+    expect(await main(['fetch', '--dir', dir], deps)).toBe(0);
+
+    const linkRel = 'zips/BTCUSDT/BTCUSDT-bookDepth-2024-12-31.zip';
+    const linkPath = join(dir, linkRel);
+    mkdirSync(dirname(linkPath), { recursive: true });
+    symlinkSync(join(dir, 'plan.json'), linkPath);
+
+    const verifyLogs: string[] = [];
+    expect(await main(['verify', '--dir', dir], { ...deps, log: (m) => verifyLogs.push(m) })).toBe(1);
+    expect(verifyLogs).toContain(`Not a regular file or folder under the pull folder: ${linkRel}`);
+    expect(verifyLogs).not.toContain('verified: identical');
+  });
+
+  it('fetch refuses a symbolic link for a dataset without a day range (um-metrics)', async () => {
+    const bucket = new Map<string, Buffer>();
+    const k = 'data/futures/um/daily/metrics/ETHUSDT/ETHUSDT-metrics-2026-10-30.zip';
+    putZip(bucket, k, 'ETHUSDT-metrics-2026-10-30.csv', '2026-10-30 00:00:00,ETHUSDT,1,1,1,1,1,1');
+
+    const { deps, fetchRequests, logs } = makeFakeDeps(bucket);
+    expect(await main(['plan', '--dataset', 'um-metrics', '--dir', dir], deps)).toBe(0);
+    expect(existsSync(join(dir, 'zips', k))).toBe(false);
+
+    const linkRel = 'zips/ETHUSDT/ETHUSDT-metrics-2026-10-31.zip';
+    const linkPath = join(dir, linkRel);
+    mkdirSync(dirname(linkPath), { recursive: true });
+    symlinkSync(join(dir, 'plan.json'), linkPath);
+
+    expect(await main(['fetch', '--dir', dir], deps)).toBe(64);
+    expect(fetchRequests).toEqual([]);
+    expect(logs).toContain(`Not a regular file or folder under the pull folder: ${linkRel}`);
+  });
+
+  it('verify refuses a listed forbidden zip by name', async () => {
+    const bucket = new Map<string, Buffer>();
+    putZip(
+      bucket,
+      depthKey('BTCUSDT', '2024-12-30'),
+      'BTCUSDT-bookDepth-2024-12-30.csv',
+      depthCsv(['2024-12-30 00:00:00,-1,10,1000'])
+    );
+
+    const { deps } = makeFakeDeps(bucket);
+    expect(await main(['plan', '--dataset', 'um-bookdepth', '--dir', dir], deps)).toBe(0);
+    expect(await main(['fetch', '--dir', dir], deps)).toBe(0);
+
+    const badZipRel = `zips/${depthKey('BTCUSDT', '2024-12-31')}`;
+    const badZipPath = join(dir, badZipRel);
+    writeFileSync(badZipPath, 'not a zip');
+    const sumsPath = join(dir, 'SHA256SUMS');
+    writeFileSync(sumsPath, `${readFileSync(sumsPath, 'utf8')}${'a'.repeat(64)}  ${badZipRel}\n`);
+
+    const verifyLogs: string[] = [];
+    expect(await main(['verify', '--dir', dir], { ...deps, log: (m) => verifyLogs.push(m) })).toBe(1);
+    expect(verifyLogs.some((l) => /outside the day range/.test(l) && l.includes('2024-12-31'))).toBe(true);
+  });
+
+  it.skipIf(process.getuid?.() === 0)(
+    'verify refuses a listed mode-000 forbidden zip without opening it',
+    async () => {
+      const bucket = new Map<string, Buffer>();
+      putZip(
+        bucket,
+        depthKey('BTCUSDT', '2024-12-30'),
+        'BTCUSDT-bookDepth-2024-12-30.csv',
+        depthCsv(['2024-12-30 00:00:00,-1,10,1000'])
+      );
+
+      const { deps } = makeFakeDeps(bucket);
+      expect(await main(['plan', '--dataset', 'um-bookdepth', '--dir', dir], deps)).toBe(0);
+      expect(await main(['fetch', '--dir', dir], deps)).toBe(0);
+
+      const badZipRel = `zips/${depthKey('BTCUSDT', '2024-12-31')}`;
+      const badZipPath = join(dir, badZipRel);
+      writeFileSync(badZipPath, 'not a zip');
+      chmodSync(badZipPath, 0o000);
+      try {
+        const sumsPath = join(dir, 'SHA256SUMS');
+        writeFileSync(sumsPath, `${readFileSync(sumsPath, 'utf8')}${'a'.repeat(64)}  ${badZipRel}\n`);
+
+        const verifyLogs: string[] = [];
+        expect(await main(['verify', '--dir', dir], { ...deps, log: (m) => verifyLogs.push(m) })).toBe(1);
+        expect(verifyLogs.some((l) => /outside the day range/.test(l) && l.includes('2024-12-31'))).toBe(true);
+        expect(verifyLogs.some((l) => l.includes('EACCES'))).toBe(false);
+        expect(verifyLogs.some((l) => l.includes(`Hash mismatch for ${badZipRel}`))).toBe(false);
+      } finally {
+        chmodSync(badZipPath, 0o644);
+      }
+    }
+  );
+
+  it('fetch refuses HTTP redirects with redirect manual and no retry or wait', async () => {
+    const bucket = new Map<string, Buffer>();
+    const okKey = depthKey('BTCUSDT', '2024-12-30');
+    const forbiddenKey = depthKey('BTCUSDT', '2024-12-31');
+    putZip(bucket, okKey, 'BTCUSDT-bookDepth-2024-12-30.csv', depthCsv(['2024-12-30 00:00:00,-1,10,1000']));
+
+    const { deps: planDeps } = makeFakeDeps(bucket);
+    expect(await main(['plan', '--dataset', 'um-bookdepth', '--dir', dir], planDeps)).toBe(0);
+
+    const okZipUrl = `https://data.binance.vision/${okKey}`;
+    const forbiddenUrl = `https://data.binance.vision/${forbiddenKey}`;
+    const seenRedirectOptions: (RequestRedirect | undefined)[] = [];
+    const { deps: fetchDeps, fetchRequests, waits, logs } = makeFakeDeps(bucket, {
+      fetchFn: (async (input: string | URL, init?: RequestInit) => {
+        const url = String(input);
+        fetchRequests.push(url);
+        seenRedirectOptions.push(init?.redirect);
+        if (url === okZipUrl) {
+          return new Response(null, { status: 302, headers: { location: forbiddenUrl } });
+        }
+        const key = decodeURIComponent(new URL(url).pathname.replace(/^\/+/, ''));
+        const data = bucket.get(key);
+        return data ? new Response(new Uint8Array(data), { status: 200 }) : new Response('Not Found', { status: 404 });
+      }) as typeof fetch,
+    });
+
+    expect(await main(['fetch', '--dir', dir], fetchDeps)).toBe(2);
+    expect(logs.some((l) => l.includes('redirect refused'))).toBe(true);
+    expect(fetchRequests.filter((u) => u === okZipUrl)).toHaveLength(1);
+    expect(fetchRequests).not.toContain(forbiddenUrl);
+    expect(waits).toEqual([]);
+    expect(existsSync(join(dir, 'zips', okKey))).toBe(false);
+    expect(existsSync(join(dir, 'zips'))).toBe(false);
+    expect(seenRedirectOptions.length).toBeGreaterThan(0);
+    expect(seenRedirectOptions.every((r) => r === 'manual')).toBe(true);
+  });
+
+  it('refuses a planned key outside the plan month window in fetch and verify', async () => {
+    const bucket = new Map<string, Buffer>();
+    const juneKey = depthKey('BTCUSDT', '2024-06-15');
+    const decKey = depthKey('BTCUSDT', '2024-12-30');
+    putZip(bucket, juneKey, 'BTCUSDT-bookDepth-2024-06-15.csv', depthCsv(['2024-06-15 00:00:00,-1,10,1000']));
+    const decZip = putZip(
+      bucket,
+      decKey,
+      'BTCUSDT-bookDepth-2024-12-30.csv',
+      depthCsv(['2024-12-30 00:00:00,-1,10,1000'])
+    );
+
+    const { deps, fetchRequests, logs } = makeFakeDeps(bucket);
+    expect(
+      await main(['plan', '--dataset', 'um-bookdepth', '--dir', dir, '--from-month', '2024-06', '--to-month', '2024-06'], deps)
+    ).toBe(0);
+
+    const planPath = join(dir, 'plan.json');
+    const plan = JSON.parse(readFileSync(planPath, 'utf8'));
+    plan.files = [{ key: decKey, size: decZip.length }];
+    plan.totals = { symbols: 1, files: 1, bytes: decZip.length };
+    writeFileSync(planPath, `${JSON.stringify(plan, null, 2)}\n`);
+
+    expect(existsSync(join(dir, 'zips', decKey))).toBe(false);
+    expect(await main(['fetch', '--dir', dir], deps)).toBe(64);
+    expect(fetchRequests).toEqual([]);
+    expect(logs.some((l) => l.includes("Planned key is outside the plan's month window"))).toBe(true);
+
+    const verifyLogs: string[] = [];
+    expect(await main(['verify', '--dir', dir], { ...deps, log: (m) => verifyLogs.push(m) })).toBe(1);
+    expect(verifyLogs.some((l) => l.includes("Planned key is outside the plan's month window"))).toBe(true);
+  });
+
+  it('fetch refuses a zip on disk outside the plan month window before any request', async () => {
+    const bucket = new Map<string, Buffer>();
+    const juneKey = depthKey('BTCUSDT', '2024-06-15');
+    const decKey = depthKey('BTCUSDT', '2024-12-30');
+    putZip(bucket, juneKey, 'BTCUSDT-bookDepth-2024-06-15.csv', depthCsv(['2024-06-15 00:00:00,-1,10,1000']));
+    const decZip = putZip(
+      bucket,
+      decKey,
+      'BTCUSDT-bookDepth-2024-12-30.csv',
+      depthCsv(['2024-12-30 00:00:00,-1,10,1000'])
+    );
+
+    const { deps, fetchRequests, logs } = makeFakeDeps(bucket);
+    expect(
+      await main(['plan', '--dataset', 'um-bookdepth', '--dir', dir, '--from-month', '2024-06', '--to-month', '2024-06'], deps)
+    ).toBe(0);
+    expect(existsSync(join(dir, 'zips', juneKey))).toBe(false);
+
+    const decZipPath = join(dir, 'zips', decKey);
+    mkdirSync(dirname(decZipPath), { recursive: true });
+    writeFileSync(decZipPath, decZip);
+    writeFileSync(`${decZipPath}.CHECKSUM`, bucket.get(`${decKey}.CHECKSUM`)!);
+
+    expect(await main(['fetch', '--dir', dir], deps)).toBe(64);
+    expect(fetchRequests).toEqual([]);
+    expect(logs.some((l) => l.includes("Zip outside the plan's month window under zips/"))).toBe(true);
+  });
+
+  it('refuses a planned key outside the plan month window for a dataset without a day range (um-funding)', async () => {
+    const bucket = new Map<string, Buffer>();
+    const febKey = 'data/futures/um/monthly/fundingRate/BTCUSDT/BTCUSDT-fundingRate-2024-02.zip';
+    const junKey = 'data/futures/um/monthly/fundingRate/BTCUSDT/BTCUSDT-fundingRate-2024-06.zip';
+    putZip(bucket, febKey, 'BTCUSDT-fundingRate-2024-02.csv', `${Date.UTC(2024, 1, 1)},8,0.0001\n`);
+    const junZip = putZip(bucket, junKey, 'BTCUSDT-fundingRate-2024-06.csv', `${Date.UTC(2024, 5, 1)},8,0.0001\n`);
+
+    const { deps, fetchRequests, logs } = makeFakeDeps(bucket);
+    expect(
+      await main(['plan', '--dataset', 'um-funding', '--dir', dir, '--from-month', '2024-01', '--to-month', '2024-03'], deps)
+    ).toBe(0);
+
+    const planPath = join(dir, 'plan.json');
+    const plan = JSON.parse(readFileSync(planPath, 'utf8'));
+    plan.files = [{ key: junKey, size: junZip.length }];
+    plan.totals = { symbols: 1, files: 1, bytes: junZip.length };
+    writeFileSync(planPath, `${JSON.stringify(plan, null, 2)}\n`);
+
+    expect(existsSync(join(dir, 'zips', junKey))).toBe(false);
+    expect(await main(['fetch', '--dir', dir], deps)).toBe(64);
+    expect(fetchRequests).toEqual([]);
+    expect(logs.some((l) => l.includes("Planned key is outside the plan's month window"))).toBe(true);
+  });
+
+  it('fetch refuses an invalid month window in plan.json', async () => {
+    const bucket = new Map<string, Buffer>();
+    const k = 'data/futures/um/monthly/fundingRate/BTCUSDT/BTCUSDT-fundingRate-2026-10.zip';
+    putZip(bucket, k, 'BTCUSDT-fundingRate-2026-10.csv', `${Date.UTC(2026, 9, 1)},8,0.0001\n`);
+
+    // Case 1: toMonth set to 2026-11
+    {
+      const subDir = join(dir, 'nov');
+      const { deps, fetchRequests, logs } = makeFakeDeps(bucket);
+      expect(await main(['plan', '--dataset', 'um-funding', '--dir', subDir], deps)).toBe(0);
+      const planPath = join(subDir, 'plan.json');
+      const plan = JSON.parse(readFileSync(planPath, 'utf8'));
+      plan.toMonth = '2026-11';
+      writeFileSync(planPath, `${JSON.stringify(plan, null, 2)}\n`);
+
+      expect(existsSync(join(subDir, 'zips', k))).toBe(false);
+      expect(await main(['fetch', '--dir', subDir], deps)).toBe(64);
+      expect(fetchRequests).toEqual([]);
+      expect(logs).toContain('plan.json has an invalid month window');
+    }
+
+    // Case 2: fromMonth after toMonth
+    {
+      const subDir = join(dir, 'reversed');
+      const { deps, fetchRequests, logs } = makeFakeDeps(bucket);
+      expect(await main(['plan', '--dataset', 'um-funding', '--dir', subDir], deps)).toBe(0);
+      const planPath = join(subDir, 'plan.json');
+      const plan = JSON.parse(readFileSync(planPath, 'utf8'));
+      plan.fromMonth = '2026-10';
+      plan.toMonth = '2026-09';
+      writeFileSync(planPath, `${JSON.stringify(plan, null, 2)}\n`);
+
+      expect(existsSync(join(subDir, 'zips', k))).toBe(false);
+      expect(await main(['fetch', '--dir', subDir], deps)).toBe(64);
+      expect(fetchRequests).toEqual([]);
+      expect(logs).toContain('plan.json has an invalid month window');
+    }
   });
 });

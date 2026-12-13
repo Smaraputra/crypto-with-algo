@@ -329,6 +329,27 @@ export function assertPeriodAllowed(period: string): void {
   throw new Error(`Period must be YYYY-MM or YYYY-MM-DD, got "${period}"`);
 }
 
+export interface PlanWindow {
+  fromMonth: string | null;
+  toMonth: string;
+}
+
+/** True when `period`'s month (YYYY-MM, or YYYY-MM from YYYY-MM-DD) lies inside the plan's window. */
+export function isPeriodInPlanWindow(plan: { fromMonth: string | null; toMonth: string }, period: string): boolean {
+  const month = period.length === 7 ? period : period.slice(0, 7);
+  return month <= plan.toMonth && (plan.fromMonth === null || month >= plan.fromMonth);
+}
+
+function isAllowedMonthString(value: unknown): value is string {
+  if (typeof value !== 'string' || !MONTH_RE.test(value)) return false;
+  try {
+    assertPeriodAllowed(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function isPeriodOutsideDayRange(dataset: DatasetSpec, period: string): boolean {
   if (dataset.dayRange === null) return false;
   if (!DAY_RE.test(period)) return true;
@@ -844,6 +865,15 @@ function readAndValidatePlan(dir: string): { plan: PullPlan; dataset: DatasetSpe
   } else if (Object.hasOwn(rec, 'dayRange')) {
     throw new Error(`plan.json carries a dayRange that dataset ${dataset.id} does not have`);
   }
+  const rawToMonth = rec.toMonth;
+  const rawFromMonth = rec.fromMonth;
+  if (!isAllowedMonthString(rawToMonth)) {
+    throw new Error('plan.json has an invalid month window');
+  }
+  if (rawFromMonth !== null && (!isAllowedMonthString(rawFromMonth) || rawFromMonth > rawToMonth)) {
+    throw new Error('plan.json has an invalid month window');
+  }
+  const planWindow: PlanWindow = { fromMonth: rawFromMonth, toMonth: rawToMonth };
   if (!Array.isArray(rec.symbols) || !Array.isArray(rec.files)) {
     throw new Error('plan.json must contain symbols and files arrays');
   }
@@ -863,6 +893,9 @@ function readAndValidatePlan(dir: string): { plan: PullPlan; dataset: DatasetSpe
     const parsed = parseDatasetKey(dataset, f.key);
     if (!parsed) throw new Error(`Planned key does not match dataset ${dataset.id}: ${f.key}`);
     assertDatasetPeriodAllowed(dataset, parsed.period);
+    if (!isPeriodInPlanWindow(planWindow, parsed.period)) {
+      throw new Error(`Planned key is outside the plan's month window: ${f.key}`);
+    }
   }
 
   return { plan: raw as PullPlan, dataset };
@@ -872,22 +905,26 @@ function walkFilesRelative(rootDir: string): string[] {
   const out: string[] = [];
   if (!existsSync(rootDir)) return out;
   const visit = (currentDir: string, relPrefix: string): void => {
-    const entries = readdirSync(currentDir, { withFileTypes: true });
+    const entries = readdirSync(currentDir, { withFileTypes: true }).sort((a, b) =>
+      compareCodeUnits(a.name, b.name)
+    );
     for (const entry of entries) {
       const rel = relPrefix === '' ? entry.name : `${relPrefix}/${entry.name}`;
       const full = join(currentDir, entry.name);
       if (entry.isDirectory()) visit(full, rel);
       else if (entry.isFile()) out.push(rel);
+      else throw new Error(`Not a regular file or folder under the pull folder: ${rel}`);
     }
   };
   visit(rootDir, '');
   return out.sort(compareCodeUnits);
 }
 
-function removeLeftoverTmpsAndSums(dir: string): void {
+function removeLeftoverTmpsAndSums(dir: string, allRelFiles?: readonly string[]): void {
   const sumsPath = join(dir, 'SHA256SUMS');
   if (existsSync(sumsPath)) unlinkSync(sumsPath);
-  for (const rel of walkFilesRelative(dir)) {
+  const files = allRelFiles ?? walkFilesRelative(dir);
+  for (const rel of files) {
     if (rel.endsWith('.tmp')) unlinkSync(join(dir, ...rel.split('/')));
   }
 }
@@ -910,9 +947,12 @@ async function fetchBufferWithRetry(url: string, deps: Required<MainDeps>): Prom
   // One attempt per wait, then a last one with nothing after it.
   for (const waitMs of [...RETRY_WAITS_MS, null]) {
     try {
-      const res = await deps.fetchFn(url, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+      const res = await deps.fetchFn(url, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS), redirect: 'manual' });
       if (res.ok) return Buffer.from(await res.arrayBuffer());
       await res.body?.cancel().catch(() => undefined);
+      if (res.status >= 300 && res.status < 400) {
+        throw makeTaggedError('non-retryable-http', `HTTP ${res.status} redirect refused for ${url}`);
+      }
       if (res.status !== 429 && res.status < 500) {
         throw makeTaggedError('non-retryable-http', `HTTP ${res.status} for ${url}`);
       }
@@ -1100,15 +1140,27 @@ interface ZipInfo {
   period: string;
 }
 
-function collectDiskZips(dir: string, dataset: DatasetSpec): ZipInfo[] {
+function collectDiskZips(
+  dir: string,
+  dataset: DatasetSpec,
+  window: PlanWindow,
+  allRelFiles?: readonly string[]
+): ZipInfo[] {
   const zipsRoot = join(dir, 'zips');
+  const relFiles =
+    allRelFiles !== undefined
+      ? allRelFiles.filter((rel) => rel.startsWith('zips/')).map((rel) => rel.slice('zips/'.length))
+      : walkFilesRelative(zipsRoot);
   const out: ZipInfo[] = [];
-  for (const rel of walkFilesRelative(zipsRoot)) {
+  for (const rel of relFiles) {
     if (!rel.endsWith('.zip')) continue;
     const parsed = parseDatasetKey(dataset, rel);
     if (!parsed) throw new Error(`Unexpected zip under zips/: ${rel}`);
     if (isPeriodOutsideDayRange(dataset, parsed.period)) {
       throw new Error(`Zip outside the day range of dataset ${dataset.id} under zips/: ${rel}`);
+    }
+    if (!isPeriodInPlanWindow(window, parsed.period)) {
+      throw new Error(`Zip outside the plan's month window under zips/: ${rel}`);
     }
     out.push({
       key: rel,
@@ -1175,14 +1227,16 @@ function readZipForManifestAndRows(
 
 function buildReportsFromDisk(
   dir: string,
-  dataset: DatasetSpec
+  dataset: DatasetSpec,
+  window: PlanWindow,
+  allRelFiles?: readonly string[]
 ): {
   manifestText: string;
   gapsText: string;
   manifestEntries: ManifestEntry[];
   gapsReport: GapsReport;
 } {
-  const allZips = collectDiskZips(dir, dataset);
+  const allZips = collectDiskZips(dir, dataset, window, allRelFiles);
   const bySymbol = new Map<string, ZipInfo[]>();
   for (const z of allZips) {
     const list = bySymbol.get(z.symbol);
@@ -1366,23 +1420,17 @@ async function runFetch(
 ): Promise<number> {
   let plan: PullPlan;
   let dataset: DatasetSpec;
+  let diskFiles: string[];
   try {
     ({ plan, dataset } = readAndValidatePlan(args.dir));
+    diskFiles = walkFilesRelative(args.dir);
+    collectDiskZips(args.dir, dataset, plan, diskFiles);
   } catch (error) {
     deps.log(errorMessage(error));
     return 64;
   }
 
-  if (dataset.dayRange !== null) {
-    try {
-      collectDiskZips(args.dir, dataset);
-    } catch (error) {
-      deps.log(errorMessage(error));
-      return 64;
-    }
-  }
-
-  removeLeftoverTmpsAndSums(args.dir);
+  removeLeftoverTmpsAndSums(args.dir, diskFiles);
 
   const minFreeBytes = args.minFreeGb * 1e9;
   const remaining = plan.files.reduce((sum, file) => {
@@ -1462,7 +1510,7 @@ async function runFetch(
     return 2;
   }
 
-  const { manifestText, gapsText, manifestEntries, gapsReport } = buildReportsFromDisk(args.dir, dataset);
+  const { manifestText, gapsText, manifestEntries, gapsReport } = buildReportsFromDisk(args.dir, dataset, plan);
   writeFileSync(join(args.dir, 'manifest.jsonl'), manifestText, 'utf8');
   writeFileSync(join(args.dir, 'gaps.json'), gapsText, 'utf8');
 
@@ -1512,14 +1560,65 @@ function isSafeRelativePath(relPath: string): boolean {
   return !parts.some((p) => p === '' || p === '.' || p === '..');
 }
 
+function isAllowedZipRelPath(dataset: DatasetSpec, relPath: string): boolean {
+  if (!relPath.startsWith('zips/')) return true;
+  let zipKey: string;
+  if (relPath.endsWith('.zip')) {
+    zipKey = relPath.slice('zips/'.length);
+  } else if (relPath.endsWith('.zip.CHECKSUM')) {
+    zipKey = relPath.slice('zips/'.length, -'.CHECKSUM'.length);
+  } else {
+    return true;
+  }
+  const parsed = parseDatasetKey(dataset, zipKey);
+  if (!parsed) return false;
+  try {
+    assertDatasetPeriodAllowed(dataset, parsed.period);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 function runVerify(args: Extract<CliArgs, { command: 'verify' }>, deps: Required<MainDeps>): number {
   const problems: string[] = [];
   const sumsPath = join(args.dir, 'SHA256SUMS');
+
+  // Validate plan.json and disk names before opening any other file content.
+  let planInfo: { plan: PullPlan; dataset: DatasetSpec } | null = null;
+  try {
+    planInfo = readAndValidatePlan(args.dir);
+  } catch (error) {
+    problems.push(`Invalid plan.json: ${errorMessage(error)}`);
+  }
+
+  let diskFiles: string[] | null = null;
+  try {
+    diskFiles = walkFilesRelative(args.dir);
+  } catch (error) {
+    problems.push(errorMessage(error));
+  }
+
+  let diskZips: ZipInfo[] = [];
+  if (planInfo && diskFiles !== null) {
+    try {
+      diskZips = collectDiskZips(args.dir, planInfo.dataset, planInfo.plan, diskFiles);
+    } catch (error) {
+      problems.push(errorMessage(error));
+    }
+  }
+
+  if (planInfo && problems.length > 0) {
+    for (const p of problems) deps.log(p);
+    return 1;
+  }
 
   // 1. Check SHA256SUMS
   const listedPaths = new Set<string>();
   if (!existsSync(sumsPath)) {
     problems.push('SHA256SUMS is missing');
+  } else if (!lstatSync(sumsPath).isFile()) {
+    problems.push('SHA256SUMS is not a regular file');
   } else {
     const rawSums = readFileSync(sumsPath, 'utf8');
     const lines = rawSums.endsWith('\n') ? rawSums.slice(0, -1).split('\n') : rawSums.split('\n');
@@ -1543,34 +1642,36 @@ function runVerify(args: Extract<CliArgs, { command: 'verify' }>, deps: Required
       }
       listedPaths.add(relPath);
 
+      if (planInfo && !isAllowedZipRelPath(planInfo.dataset, relPath)) {
+        problems.push(`Forbidden path in SHA256SUMS: ${relPath}`);
+        continue;
+      }
+
       const fullPath = join(args.dir, ...relPath.split('/'));
       if (!existsSync(fullPath) || !lstatSync(fullPath).isFile()) {
         problems.push(`Listed file missing: ${relPath}`);
         continue;
       }
-      const actualSha = sha256Hex(readFileSync(fullPath));
-      if (actualSha !== expectedSha) {
-        problems.push(`Hash mismatch for ${relPath}: expected ${expectedSha}, got ${actualSha}`);
+      if (planInfo) {
+        const actualSha = sha256Hex(readFileSync(fullPath));
+        if (actualSha !== expectedSha) {
+          problems.push(`Hash mismatch for ${relPath}: expected ${expectedSha}, got ${actualSha}`);
+        }
       }
     }
 
-    for (const diskRel of walkFilesRelative(args.dir)) {
-      if (diskRel === 'SHA256SUMS') continue;
-      if (!listedPaths.has(diskRel)) {
-        problems.push(`Unlisted file on disk: ${diskRel}`);
+    if (diskFiles !== null) {
+      for (const diskRel of diskFiles) {
+        if (diskRel === 'SHA256SUMS') continue;
+        if (!listedPaths.has(diskRel)) {
+          problems.push(`Unlisted file on disk: ${diskRel}`);
+        }
       }
     }
   }
 
-  // 2. Check plan.json, every planned zip, and every zip's .CHECKSUM
-  let planInfo: { plan: PullPlan; dataset: DatasetSpec } | null = null;
+  // 2. Check every planned zip and every zip's .CHECKSUM
   let rebuiltManifestEntries: ManifestEntry[] = [];
-  try {
-    planInfo = readAndValidatePlan(args.dir);
-  } catch (error) {
-    problems.push(`Invalid plan.json: ${errorMessage(error)}`);
-  }
-
   if (planInfo) {
     const { plan, dataset } = planInfo;
     const checkedZips = new Set<string>();
@@ -1598,13 +1699,6 @@ function runVerify(args: Extract<CliArgs, { command: 'verify' }>, deps: Required
       }
     }
 
-    let diskZips: ZipInfo[] = [];
-    try {
-      diskZips = collectDiskZips(args.dir, dataset);
-    } catch (error) {
-      problems.push(errorMessage(error));
-    }
-
     for (const z of diskZips) {
       if (checkedZips.has(z.key)) continue;
       const checksumPath = `${z.zipPath}.CHECKSUM`;
@@ -1625,7 +1719,7 @@ function runVerify(args: Extract<CliArgs, { command: 'verify' }>, deps: Required
 
     // 3. Rebuild manifest.jsonl and gaps.json in memory and compare byte for byte
     try {
-      const rebuilt = buildReportsFromDisk(args.dir, dataset);
+      const rebuilt = buildReportsFromDisk(args.dir, dataset, plan, diskFiles ?? undefined);
       rebuiltManifestEntries = rebuilt.manifestEntries;
       const manifestPath = join(args.dir, 'manifest.jsonl');
       if (!existsSync(manifestPath)) {
