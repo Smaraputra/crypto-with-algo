@@ -51,7 +51,7 @@ SOURCE_PINS = {
     "check_registry_counts": "e38fdf99839b0a6428d48a4afb718a62f9d9fd517573437f18f99647c560ac5e",
     "planned_parts": "fc30a5f985d780e58d52b3d8523a8b2a54b554b7378e820497289eb54ccc2c80",
     "trials_of": "37ef23ed887817876a281c895b9cb118ca6ca198e2f1e581540d03c82a5a5dee",
-    "run_scan": "6a81015446037f6b1eb6a764f887605ed9a332b69c7bba774e072fea1e7ebcb7",
+    "run_scan": "02432593479b5d66c0af9d28d453aa662868a7b14b493f803c5e8cf46372e268",
     "_listed_before": "81e138ae861f6d453133fbaccf338c15c01b2bcfec74372cf485c8c8c10a8249",
     "_closed_patterns": "843ac791a7f9e76cbe45d1e5acdcdc0eb94bc6f4737dd4889c707b322caa1624",
     "probability_qualifies": "1d1ac77d74900113e0e570d0d2a41e1fe267286b858a1cab09234472e8f6f71c",

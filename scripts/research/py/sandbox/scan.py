@@ -1524,12 +1524,15 @@ def check_selection(studies: Mapping[str, StudySpec]) -> None:
     Raises `ScanError`, naming the study, when: `selection` is neither of the two values, a name of `SIGNED_ONLY` is
     missing or opts into the module line, a signed study lists neighbours or holds a place, a module study has no place
     or a place that is not a whole number from 1 to `MODULE_CAP` (a bool is refused) or a place that another entry
-    holds, or a module study's neighbours name itself, name a study that is not registered, repeat a name or are not
-    sorted.
+    holds, a module study's neighbours name itself, name a study that is not registered, repeat a name or are not
+    sorted, or a module study reads the runs of another entry (the same logged name) or holds a charged record id of
+    another entry. The last rule keeps a closed module from being scanned again under a new registry name.
 
-    Not coded, because the registry cannot know it: that the component studies of a combination study are on the list
-    of neighbours, and that no cell of a module re-runs a closed cell under a new id. The gate of the module's brief
-    checks both (A5.1).
+    Not coded, because the registry cannot know it: that the registry entry is committed after the approval and the run
+    starts after that commit (A5.1 item 1), that the module's brief states the line it runs under (A5.1 item 4), that
+    the component studies of a combination study and the studies in doubt are on the list of neighbours, and that no
+    cell of a module re-runs a closed cell under a new id. The gate of the module's brief checks these (A5.1). The code
+    sees one tree only: between trees the order of entry in the scan edit log decides the places (A5.1 item 3).
     """
     for name in sorted(SIGNED_ONLY):
         if name not in studies:
@@ -1567,6 +1570,13 @@ def check_selection(studies: Mapping[str, StudySpec]) -> None:
             raise ScanError(f"the study {name} lists a neighbour twice")
         if list(neighbours) != sorted(neighbours):
             raise ScanError(f"the study {name} lists its neighbours out of order")
+        for other, entry in studies.items():
+            if other == name:
+                continue
+            if entry.logged_name == spec.logged_name:
+                raise ScanError(f"the study {name} uses the module line and reads the runs of {other}")
+            if entry.charged_ids & spec.charged_ids:
+                raise ScanError(f"the study {name} uses the module line and holds a charged record id of {other}")
 
 
 def module_count(spec: StudySpec, studies: Mapping[str, StudySpec]) -> int:
@@ -2021,29 +2031,18 @@ def render_markdown(
         rows = []
         for rank, outcome in enumerate(order, start=1):
             two = outcome.items[2].figure
-            rows.append(
-                [
-                    rank,
-                    outcome.spec.record_id,
-                    outcome.excess,
-                    two["probability"],
-                    two["probabilityAtProgramCount"],
-                    outcome.items[6].figure["p"],
-                ]
-            )
-        lines.extend(
-            _table(
-                [
-                    "Rank",
-                    "Record",
-                    "Sharpe minus benchmark",
-                    "Probability",
-                    f"Probability at the program count ({DOES_NOT_DECIDE})",
-                    "Baseline p",
-                ],
-                rows,
-            )
-        )
+            row = [rank, outcome.spec.record_id, outcome.excess]
+            if module is not None:
+                row.append(two["z"])
+            row.extend([two["probability"], two["probabilityAtProgramCount"], outcome.items[6].figure["p"]])
+            rows.append(row)
+        heads = ["Rank", "Record", "Sharpe minus benchmark"]
+        if module is None:
+            heads.append("Probability")
+        else:
+            heads.extend(["z", f"Probability ({DOES_NOT_DECIDE})"])
+        heads.extend([f"Probability at the program count ({DOES_NOT_DECIDE})", "Baseline p"])
+        lines.extend(_table(heads, rows))
     else:
         lines.append("None.")
     others = [o for o in outcomes.values() if o.status == "eligible" and not o.qualifies]
@@ -2282,7 +2281,7 @@ def run_scan(
     if line is not None:
         # Only a module study carries the block: the record of a signed study keeps the keys it always had.
         record["selection"] = {
-            "line": SELECTION_MODULE,
+            "kind": SELECTION_MODULE,
             "level": line.level,
             "count": line.count,
             "floor": MODULE_FLOOR,

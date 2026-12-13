@@ -11,7 +11,7 @@ those inputs, and compares `probability`, `benchmark`, `sharpeMinusBenchmark`,
 `math.isclose(rel_tol=1e-12, abs_tol=0.0)`. A stored null is the record's form of a number that is not finite, so it
 equals a recomputed NaN or infinity and differs from a recomputed finite number.
 
-It opens only the files it is given. It reads no parquet file and no bar, and it imports nothing that reads data. Per
+It opens only the files it is given. It reads no parquet file and no bar, and it calls nothing that reads data. Per
 file it prints the study, the number of cells compared, the number equal, the number of cells it skipped (no item 2,
 and item 2 without the seven inputs), the largest relative difference between a stored and a recomputed figure, and
 the record ids of at most 20 cells that differ with the keys that differ. It prints no figure. Exit 0 when every cell

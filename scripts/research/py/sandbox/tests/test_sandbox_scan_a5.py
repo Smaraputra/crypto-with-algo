@@ -18,6 +18,7 @@ from __future__ import annotations
 import ast
 import copy
 import dataclasses
+import hashlib
 import inspect
 import json
 import math
@@ -126,8 +127,20 @@ def expected_z(sharpe: float, length: int, skewness: float, kurtosis: float, lam
 
 
 def replaced(name: str, **changes: Any) -> scan.StudySpec:
-    """A copy of M1's entry with new fields, under a name. Its cells and counts are not meant to be scanned."""
-    return dataclasses.replace(scan.STUDIES["m1_atlas"], name=name, **changes)
+    """A copy of M1's entry with new fields, under a name, a logged name and record ids of its own. Its cells and
+    counts are not meant to be scanned."""
+    m1 = scan.STUDIES["m1_atlas"]
+    cells = tuple(
+        dataclasses.replace(
+            cell,
+            record_id=f"{name}-{cell.record_id}",
+            arm_id=f"{name}-{cell.arm_id}",
+            baseline_id=f"{name}-{cell.baseline_id}",
+        )
+        for cell in m1.cells
+    )
+    fields = {"name": name, "logged_name": f"sandbox.studies.{name}", "cells": cells, **changes}
+    return dataclasses.replace(m1, **fields)
 
 
 def registry_with(**entries: scan.StudySpec) -> dict[str, scan.StudySpec]:
@@ -195,6 +208,12 @@ def test_item_2_from_moments_returns_the_item_that_item_2_computes_from_the_prin
             continue
         direct, direct_order = scan.item_2(series, TRIALS, PROGRAM_COUNT)
         printed = direct.figure
+        # The moments that `item_2` hands on are the ones `r4_stats` gives for the series, each in its own place.
+        assert printed["days"] == len(series), name
+        assert same_number(printed["observedSharpe"], r4_stats.per_period_sharpe(series)), name
+        assert same_number(printed["skewness"], r4_stats.sample_skewness(series)), name
+        assert same_number(printed["kurtosis"], r4_stats.sample_kurtosis(series)), name
+        assert same_number(printed["lam"], r4_stats.long_run_variance_factor(series)), name
 
         moments, moments_order = scan.item_2_from_moments(
             printed["observedSharpe"],
@@ -464,6 +483,43 @@ def test_a_signed_study_with_a_neighbour_or_a_place_is_refused() -> None:
     _refused(registry_with(z9_new=replaced("z9_new", place=3)), "z9_new", "place")
 
 
+def test_a_module_study_that_reads_another_entry_under_a_new_name_is_refused() -> None:
+    """A closed module cannot be scanned again under the module line by a registry entry with a new name."""
+    own = replaced("z9_rescan", selection="module", place=1)
+    assert scan.check_selection(registry_with(z9_rescan=own)) is None
+
+    same_runs = dataclasses.replace(own, logged_name=scan.STUDIES["xs2_flow_activity"].logged_name)
+    _refused(registry_with(z9_rescan=same_runs), "z9_rescan", "reads the runs of xs2_flow_activity")
+
+    same_cells = dataclasses.replace(own, cells=scan.STUDIES["m1_atlas"].cells)
+    _refused(registry_with(z9_rescan=same_cells), "z9_rescan", "charged record id of m1_atlas")
+
+    one_shared = dataclasses.replace(own, cells=(*own.cells[1:], scan.STUDIES["m1_atlas"].cells[0]))
+    _refused(registry_with(z9_rescan=one_shared), "z9_rescan", "charged record id of m1_atlas")
+
+    two_modules = replaced("z9_twin", selection="module", place=2, logged_name=own.logged_name)
+    _refused(registry_with(z9_rescan=own, z9_twin=two_modules), "z9_", "reads the runs of z9_")
+
+
+# The text of the functions that hold the signed item 2 after the cut and that decide the module line, at the commit
+# of Amendment 5's code: `hashlib.sha256(inspect.getsource(obj).encode()).hexdigest()`. `item_2`, `_judge_cell` and
+# `run_scan` are pinned in `test_sandbox_scan_t1.py` and `test_sandbox_scan_k1_registry.py`. An edit that changes a
+# digest here touches selection logic and needs the owner.
+A5_PINS = {
+    "item_2_from_moments": "30a08932089d17fa4bb001543b277800dd6b0bdebd53c91f980f25e789eda672",
+    "module_z": "c35c064197643c3bf13646f79ba153abeea68c734b5223652e1c1e25dc43b830",
+    "item_2_module": "de1cd2116cf0940c59edd1d7c929f1ccbee87999253261d26f420add90322603",
+    "check_selection": "f162d9f58fdcb5500edf3791822e667d2063636102e0814068762ece2936224c",
+    "module_count": "e27e4ae3f882110cac08c1364906f61d5502f60fe44784aacbf0f850c4b3d50e",
+    "module_line": "0073abe0d105db4f9a644ae83e7651c1cf3663d32842f712740198d764245d22",
+}
+
+
+@pytest.mark.parametrize("name", sorted(A5_PINS))
+def test_the_code_of_amendment_5_is_the_text_it_was_at_its_commit(name: str) -> None:
+    assert hashlib.sha256(inspect.getsource(getattr(scan, name)).encode()).hexdigest() == A5_PINS[name]
+
+
 def test_a_later_study_may_opt_in_or_stay_signed_and_places_one_to_ten_are_open() -> None:
     first = replaced("z9_first", selection="module", place=1)
     last = replaced("z9_last", selection="module", place=10, neighbours=("ab1_absorption_retest", "k1_combinations"))
@@ -548,10 +604,10 @@ def test_a_module_scan_prints_its_line_lists_a_cell_below_the_signed_bar_and_mar
     record = json.loads(paths[0].read_text(encoding="utf-8"))
     text = paths[1].read_text(encoding="utf-8")
     block = record["selection"]
-    assert list(block) == ["line", "level", "count", "floor", "quantile", "neighbours", "place", "cap"]
+    assert list(block) == ["kind", "level", "count", "floor", "quantile", "neighbours", "place", "cap"]
     assert block["quantile"] == pytest.approx(low_line, abs=1e-9)
     assert {key: value for key, value in block.items() if key != "quantile"} == {
-        "line": "module",
+        "kind": "module",
         "level": 199.0,
         "count": 200,
         "floor": 200,
@@ -588,6 +644,7 @@ def test_a_module_scan_prints_its_line_lists_a_cell_below_the_signed_bar_and_mar
         assert figure["probability"] is None or figure["probability"] < scan.DEFLATED_MIN
         assert by_id[record_id]["items"]["2"]["outcome"] == "pass"
     assert "Selection line (Amendment 5)" in text
+    assert "| Rank | Record | Sharpe minus benchmark | z | Probability (does not decide) |" in text
     assert "place 1 of 10" in text and "listed studies none" in text and "floor 200" in text
     assert "The deflated Sharpe probability at N is printed beside it and does not decide (Amendment 5)." in text
     base._assert_clean(root)
@@ -609,6 +666,7 @@ def test_the_same_run_scanned_as_a_signed_study_lists_no_cell_and_writes_no_sele
     assert record["qualifying"] == [] and record["nominee"] is None
     assert "selection" not in record and scan.NO_CANDIDATE in text
     assert "Amendment 5" not in text and "Selection line" not in text
+    assert "| z |" not in text and "Probability (does not decide)" not in text
     eligible = [cell for cell in record["cells"] if cell["status"] == "eligible"]
     assert eligible
     for cell in eligible:
