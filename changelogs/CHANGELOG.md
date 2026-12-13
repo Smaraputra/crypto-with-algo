@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed: three closing sentences scoped and two audit notes added (verdict audit, cases B7 and B8)
+- **Why:** the verdict audit of 2026-12-13 found that three status sentences closed an idea more broadly than their one-shot reads showed (`lighter-l1`, `horizon-e1`, the Binance against Hyperliquid funding spread), and that two closing sentences in `scripts/research/exposure-gates.ts` overstated the September closing. No verdict changes: every fail stands. Owner 2026-12-13: "Yes, apply both (Recommended)".
+- **Change:** `.claude/rules/research-lighter.md` (the status line of `lighter-l1`) and `.claude/rules/research-horizon.md` (the `horizon-e1` result and the venue spread result) carry the audit's scoped texts in place of "The exploration is closed", "The event short is closed for tier 2" and "The idea is closed". `scripts/research/exposure-gates.ts` gets one audit note under the Phase 5 closing paragraph and one under the rank container's verdict paragraph, both originals kept as written.
+- **Not changed:** no code path, no figure of any record, no ledger count. The file `scripts/research/exposure-gates.ts` differs in comments only.
+- **Follow-on:** the two prose line references of the research catalog into `exposure-gates.ts` move by the seven added comment lines (26 to 33, 37 to 44).
+
 ### Changed: signed-in pages get their session from the server render
 - **Why:** every signed-in page asked `/api/auth/session` from the browser before anything that depends on the session could start (the admin panels and the admin links of the shell). From the owner's connection that is one extra round trip of 0.56 to 1.1 s on every full page load (measured 2026-12-11), and until it answered an admin saw the non-admin shell.
 - **Change:** the dashboard layout already reads the session on the server for the consent gate. It now hands it to the session provider (`SessionScope`), which then starts as loaded, so nothing waits for a session request.

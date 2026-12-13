@@ -23,6 +23,13 @@
  * `positioningZ720` are mildly positive there, but the interval is what decides
  * and neither clears it.
  *
+ * Audit note (B8, verdict audit of 2026-12-13, the paragraph above is kept as
+ * written): the criterion fired for positioningZ only, and was fixed as 'or',
+ * not 'and'. band = 0 was chosen in 11 of 12 windows by a metric this file
+ * calls biased against bands, and the 1d rows undercharge funding (M8). The 4h
+ * depth imbalance fade, named next by Phase 4c, never ran in this container.
+ * The track-wide closing is unsafe. The positioningZ fail stands.
+ *
  * REVIEW M8, 2026-10-01: the three 1d rows above were computed while
  * `simulateExposure` charged ONE funding settlement per bar from the per-8h
  * rate, a two-thirds undercharge on every 1d bar (it spans three settlements).
@@ -215,6 +222,13 @@
  * the book harder, so the null draws pay at least as much cost, the same
  * caveat Phase 5 recorded at 1d. The conclusion rests on the expectancy
  * gate.
+ *
+ * Audit note (B8, verdict audit of 2026-12-13, the paragraph above is kept as
+ * written): this closes realizedVol20 in an equal-dollar rank book at 1h and
+ * 4h only. fundingRate, topTraderPositionRatio, a volatility-scaled weighting
+ * and the robustness reads never ran. depthImbalance1 was left out of the lock
+ * without a reason (case D2: unsafe). Read as 'the equal-dollar realizedVol20
+ * book fails', not 'the axis closes'.
  *
  * THE FINDING WORTH KEEPING (observation, not a change to the
  * pre-registration). A rank IC of -0.0745 (1h) and -0.0788 (4h) with quarter
