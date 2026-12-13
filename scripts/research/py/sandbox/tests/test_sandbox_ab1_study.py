@@ -821,7 +821,7 @@ def test_changing_another_coins_rows_from_a_bar_on_never_changes_this_coins_trig
             np.testing.assert_array_equal(before[symbol].short[: cut + 1], after[symbol].short[: cut + 1])
         np.testing.assert_array_equal(before[ETH].long[:cut], after[ETH].long[:cut])
         np.testing.assert_array_equal(before[ETH].short[:cut], after[ETH].short[:cut])
-        assert int(before[ETH].long[: cut].sum() + before[ETH].short[:cut].sum()) > 0
+        assert int(before[ETH].long[:cut].sum() + before[ETH].short[:cut].sum()) > 0
         assert not (
             np.array_equal(before[ETH].long, after[ETH].long) and np.array_equal(before[ETH].short, after[ETH].short)
         )
@@ -1247,9 +1247,7 @@ def planted_flow_build(shift_steps: int) -> Any:
     def build(frame: pd.DataFrame) -> pd.DataFrame:
         coins, _ = m._panel_bars(frame)
         found = {name: ab1_signals.events(bars, m.CASE_LOOKBACK) for name, bars in coins.items()}
-        times = {
-            name: bars.open_time - (0 if name == "c0" else shift_steps * HOUR) for name, bars in coins.items()
-        }
+        times = {name: bars.open_time - (0 if name == "c0" else shift_steps * HOUR) for name, bars in coins.items()}
         flags = ab1_signals.flow_flags(found, times, HOUR, "abs")
         columns: dict[str, np.ndarray] = {}
         for i in range(m.CASE_COINS):
@@ -1637,9 +1635,7 @@ def test_main_exits_2_when_a_pull_lists_a_period_after_the_end_of_history(
 
 def integer_literals(source: str) -> set[int]:
     return {
-        node.value
-        for node in ast.walk(ast.parse(source))
-        if isinstance(node, ast.Constant) and type(node.value) is int
+        node.value for node in ast.walk(ast.parse(source)) if isinstance(node, ast.Constant) and type(node.value) is int
     }
 
 
@@ -1657,9 +1653,7 @@ def test_the_source_of_the_module_holds_no_seed_and_the_tests_draw_on_their_own_
         if name != "default_rng":
             continue
         generators += 1
-        used = {
-            sub.value for sub in ast.walk(node) if isinstance(sub, ast.Constant) and type(sub.value) is int
-        }
+        used = {sub.value for sub in ast.walk(node) if isinstance(sub, ast.Constant) and type(sub.value) is int}
         assert used.isdisjoint(forbidden)
         assert all(37_600 <= value <= 37_699 for value in used if value >= 1_000)
     assert generators >= 2
