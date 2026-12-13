@@ -46,6 +46,7 @@ from sandbox import (
     EXPLORE_END_MS,
     HISTORY_END_MS,
     ab1_declaration,
+    briefcount,
     c1m_declaration,
     k1_declaration,
     runlog,
@@ -2120,15 +2121,23 @@ def run_scan(
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Run the scan. Prints the two paths and one line, and nothing else: no figure goes to the terminal."""
+    """Run the scan. Prints the two paths, the path of the brief-count log and one line, and nothing else: no figure
+    goes to the terminal. The brief-count check runs first, and its log is written beside the scan record once the scan
+    is written."""
     parser = argparse.ArgumentParser(prog="python -m sandbox.scan")
     parser.add_argument("--out-root", required=True)
     parser.add_argument("--study", required=True)
     parser.add_argument("--program-count", required=True, type=int)
+    parser.add_argument("--briefs-dir", required=True)
     parser.add_argument("--replacement")
     parser.add_argument("--defect-note")
     args = parser.parse_args(argv)
     try:
+        registered = {name: spec.planned_cells for name, spec in STUDIES.items()}
+        try:
+            log_record = briefcount.check(Path(args.briefs_dir), registered, PLANNED_BRIEFS)
+        except briefcount.BriefCountError as exc:
+            raise ScanError(str(exc)) from exc
         paths = run_scan(
             args.out_root,
             args.study,
@@ -2136,6 +2145,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             replacement=args.replacement,
             defect_note=args.defect_note,
         )
+        # The log of the check made above is written only beside a scan record that was just written. A scan that is
+        # refused or fails leaves no file, and a second scan is refused by run_scan, so the first scan's log stays.
+        log_path = briefcount.write_log(paths[0].parent, log_record)
     except ScanError as exc:
         print(f"scan refused: {exc}".splitlines()[0], file=sys.stderr)
         return 2
@@ -2146,6 +2158,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     for path in paths:
         print(path)
+    print(log_path)
     print("scan written")
     return 0
 

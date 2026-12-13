@@ -612,15 +612,28 @@ def test_a_run_that_plans_other_records_than_the_registry_is_refused(
 
 @pytest.mark.filterwarnings("ignore::RuntimeWarning")
 def test_run_as_a_module_the_scan_catches_the_errors_of_the_ab1_reader(
-    root: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+    root: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """`python -m sandbox.scan` runs the file as `__main__` and the reader imports it again as `sandbox.scan`: the
     error of the reader must still be the one `main` catches."""
     run_dir = _run_dir(root)
     with open(run_dir / m.TRADES_FILE, "ab") as handle:
         handle.write(b"x")
+    briefs = tmp_path / "briefs"
+    briefs.mkdir()
     monkeypatch.setattr(
-        "sys.argv", ["sandbox.scan", "--out-root", str(root), "--study", STUDY, "--program-count", "4500"]
+        "sys.argv",
+        [
+            "sandbox.scan",
+            "--out-root",
+            str(root),
+            "--study",
+            STUDY,
+            "--program-count",
+            "4500",
+            "--briefs-dir",
+            str(briefs),
+        ],
     )
 
     with pytest.raises(SystemExit) as caught:
@@ -646,12 +659,18 @@ def test_the_config_is_checked_against_the_run_hash_whatever_the_file_says(root:
         scan.run_scan(root, STUDY, 4_500, now=lambda: SCAN_NOW)
 
 
-def test_the_cli_of_the_scan_names_a_reader_error_in_one_line(root: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_the_cli_of_the_scan_names_a_reader_error_in_one_line(
+    root: Path, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
     run_dir = _run_dir(root)
     with open(run_dir / m.TRADES_FILE, "ab") as handle:
         handle.write(b"x")
+    briefs = tmp_path / "briefs"
+    briefs.mkdir()
 
-    code = scan.main(["--out-root", str(root), "--study", STUDY, "--program-count", "4500"])
+    code = scan.main(
+        ["--out-root", str(root), "--study", STUDY, "--program-count", "4500", "--briefs-dir", str(briefs)]
+    )
 
     captured = capsys.readouterr()
     assert code == 2 and captured.out == ""

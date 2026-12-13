@@ -1433,15 +1433,17 @@ def _tree_hashes(root: Path) -> dict[str, str]:
 
 
 def test_j_a_second_scan_of_the_same_study_is_refused_and_changes_no_file(
-    root: Path, fast: None, capsys: pytest.CaptureFixture[str]
+    root: Path, fast: None, capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
     scan.run_scan(root, STUDY, 0, now=lambda: SCAN_NOW)
     before = _tree_hashes(root)
+    briefs = tmp_path / "briefs"
+    briefs.mkdir()
 
     with pytest.raises(scan.ScanError, match="runs once per module"):
         scan.run_scan(root, STUDY, 7, now=lambda: SCAN_NOW)
     capsys.readouterr()
-    code = scan.main(["--out-root", str(root), "--study", STUDY, "--program-count", "7"])
+    code = scan.main(["--out-root", str(root), "--study", STUDY, "--program-count", "7", "--briefs-dir", str(briefs)])
 
     assert code == 2 and _tree_hashes(root) == before
     captured = capsys.readouterr()
@@ -1557,30 +1559,44 @@ def test_l_the_records_of_a_nominee_case_use_no_forbidden_word(root: Path, fast:
     assert "Nominated for a sealed read" in text and "does not decide" in text and scan.NO_CANDIDATE not in text
 
 
-def test_l_the_terminal_shows_only_the_two_paths_and_one_line(
-    root: Path, fast: None, capsys: pytest.CaptureFixture[str]
+def test_l_the_terminal_shows_only_the_three_paths_and_one_line(
+    root: Path, fast: None, capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
-    code = scan.main(["--out-root", str(root), "--study", STUDY, "--program-count", "4500"])
+    briefs = tmp_path / "briefs"
+    briefs.mkdir()
+
+    code = scan.main(
+        ["--out-root", str(root), "--study", STUDY, "--program-count", "4500", "--briefs-dir", str(briefs)]
+    )
 
     out = capsys.readouterr()
     lines = out.out.splitlines()
     folder = root / "scans" / STUDY
     assert code == 0 and out.err == ""
-    assert lines == [str(folder / scan.SCAN_JSON), str(folder / scan.SCAN_MD), "scan written"]
-    remainder = out.out.replace(str(folder / scan.SCAN_JSON), "").replace(str(folder / scan.SCAN_MD), "")
+    assert lines == [
+        str(folder / scan.SCAN_JSON),
+        str(folder / scan.SCAN_MD),
+        str(folder / "brief-count.json"),
+        "scan written",
+    ]
+    remainder = out.out
+    for name in (scan.SCAN_JSON, scan.SCAN_MD, "brief-count.json"):
+        remainder = remainder.replace(str(folder / name), "")
     assert not any(char.isdigit() for char in remainder)
 
 
 @pytest.mark.parametrize("target", ["run_scan", "trials_of"])
 def test_l_an_unexpected_exception_shows_only_its_class_name_and_no_traceback(
-    root: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], target: str
+    root: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], target: str, tmp_path: Path
 ) -> None:
     def failing(*args: Any, **kwargs: Any) -> Any:
         raise ValueError("0.123456")
 
     monkeypatch.setattr(scan, target, failing)
+    briefs = tmp_path / "briefs"
+    briefs.mkdir()
 
-    code = scan.main(["--out-root", str(root), "--study", STUDY, "--program-count", "0"])
+    code = scan.main(["--out-root", str(root), "--study", STUDY, "--program-count", "0", "--briefs-dir", str(briefs)])
 
     out = capsys.readouterr()
     assert code == 2
@@ -1590,8 +1606,15 @@ def test_l_an_unexpected_exception_shows_only_its_class_name_and_no_traceback(
     assert not (root / "scans").exists()
 
 
-def test_l_a_scan_error_still_prints_its_message(root: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    code = scan.main(["--out-root", str(root / "elsewhere"), "--study", STUDY, "--program-count", "0"])
+def test_l_a_scan_error_still_prints_its_message(
+    root: Path, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    briefs = tmp_path / "briefs"
+    briefs.mkdir()
+
+    code = scan.main(
+        ["--out-root", str(root / "elsewhere"), "--study", STUDY, "--program-count", "0", "--briefs-dir", str(briefs)]
+    )
 
     out = capsys.readouterr()
     assert code == 2 and out.out == ""
