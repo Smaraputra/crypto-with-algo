@@ -3,7 +3,7 @@ import { createHash } from 'node:crypto';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { deflateRawSync } from 'node:zlib';
+import { crc32, deflateRawSync } from 'node:zlib';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 
 import {
@@ -17,12 +17,17 @@ import {
   MAX_CONCURRENCY,
   MAX_GAP_RANGES,
   PROGRESS_EVERY_FILES,
+  STREAM_IDLE_MS,
   assertDatasetPeriodAllowed,
   assertPeriodAllowed,
+  downloadZipStreamed,
   isPullSymbol,
   main,
+  scanZipRows,
+  sha256File,
   symbolFlags,
   type MainDeps,
+  type RowLayout,
 } from './sandbox-pull-binance';
 
 const HOUR_MS = 3_600_000;
@@ -33,12 +38,9 @@ function sha256(data: Buffer | string): string {
   return createHash('sha256').update(data).digest('hex');
 }
 
-function buildZip(name: string, contents: string, opts: { method?: 0 | 8 } = {}): Buffer {
-  const method = opts.method ?? 8;
-  const raw = Buffer.from(contents, 'utf8');
+function buildZipWithCrc(name: string, raw: Buffer, method: 0 | 8, crc: number): Buffer {
   const body = method === 8 ? deflateRawSync(raw) : raw;
   const nameBuf = Buffer.from(name, 'utf8');
-  const crc = 0x12345678;
 
   const local = Buffer.alloc(30);
   local.writeUInt32LE(0x04034b50, 0);
@@ -74,6 +76,15 @@ function buildZip(name: string, contents: string, opts: { method?: 0 | 8 } = {})
   eocd.writeUInt32LE(centralStart, 16);
 
   return Buffer.concat([local, nameBuf, body, central, nameBuf, eocd]);
+}
+
+function buildZip(name: string, contents: string, opts: { method?: 0 | 8 } = {}): Buffer {
+  return buildZipWithCrc(name, Buffer.from(contents, 'utf8'), opts.method ?? 8, 0x12345678);
+}
+
+function buildRealZip(name: string, contents: string): Buffer {
+  const raw = Buffer.from(contents, 'utf8');
+  return buildZipWithCrc(name, raw, 8, crc32(raw));
 }
 
 function checksumText(zipKey: string, zipBuf: Buffer): string {
@@ -1434,5 +1445,378 @@ describe('12. hardening', () => {
       expect(fetchRequests).toEqual([]);
       expect(logs).toContain('plan.json has an invalid month window');
     }
+  });
+});
+
+describe('13. streamed parts', () => {
+  const quotesLayout: RowLayout = {
+    timeName: 'transaction_time',
+    timeIndex: 5,
+    fieldCount: 7,
+  };
+  const quotesHeader = 'update_id,best_bid_price,best_bid_qty,best_ask_price,best_ask_qty,transaction_time,event_time';
+  const spotTradesLayout: RowLayout = {
+    timeName: 'transact_time',
+    timeIndex: 5,
+    fieldCount: 8,
+  };
+  const D = Date.UTC(2023, 5, 15);
+
+  const quoteRow = (id: number, txTime: number | string): string =>
+    `${id},25000.1,0.5,25000.2,0.4,${txTime},${txTime}`;
+  const spotTradeRow = (id: number, txTime: number): string =>
+    `${id},25000.1,0.5,${id},${id + 1},${txTime},true,true`;
+
+  function makeStreamDeps(fetchImpl: typeof fetch): {
+    deps: Required<MainDeps>;
+    waits: number[];
+  } {
+    const waits: number[] = [];
+    const deps: Required<MainDeps> = {
+      fetchFn: fetchImpl,
+      listPrefixes: async () => [],
+      listObjects: async () => [],
+      freeBytes: () => 500 * 1e9,
+      now: () => Date.UTC(2026, 10, 1, 0, 0, 0),
+      sleep: async (ms: number) => {
+        waits.push(ms);
+      },
+      log: () => undefined,
+    };
+    return { deps, waits };
+  }
+
+  it('sha256File matches createHash for a 3 MiB + 17 B file and an empty file', () => {
+    const large = Buffer.alloc(3 * 1024 * 1024 + 17);
+    for (let i = 0; i < large.length; i++) large[i] = i % 251;
+    const largePath = join(dir, 'large.bin');
+    writeFileSync(largePath, large);
+    expect(sha256File(largePath)).toBe(sha256(large));
+
+    const emptyPath = join(dir, 'empty.bin');
+    writeFileSync(emptyPath, Buffer.alloc(0));
+    expect(sha256File(emptyPath)).toBe(sha256(Buffer.alloc(0)));
+  });
+
+  it('scanZipRows scans quotes with a header and counts day boundary rows', async () => {
+    const csv = [
+      quotesHeader,
+      quoteRow(1, D),
+      quoteRow(2, D + 1000),
+      quoteRow(3, D + DAY_MS - 1),
+      quoteRow(4, D - 1),
+      quoteRow(5, D + DAY_MS),
+    ].join('\n');
+    const zipPath = join(dir, 'BTCUSDT-bookTicker-2023-06-15.zip');
+    writeFileSync(zipPath, buildRealZip('BTCUSDT-bookTicker-2023-06-15.csv', csv));
+
+    const scan = await scanZipRows(zipPath, quotesLayout, D);
+    expect(scan).toEqual({
+      header: quotesHeader,
+      firstRowFields: 7,
+      rows: 5,
+      badRows: 0,
+      firstTime: D - 1,
+      lastTime: D + DAY_MS,
+      rowsAfterEnd: 0,
+      rowsOutsideDay: 2,
+    });
+  });
+
+  it('scanZipRows scans spot trades without a header', async () => {
+    const csv = [
+      spotTradeRow(101, D + 100),
+      spotTradeRow(102, D + 200),
+      spotTradeRow(103, D + 300),
+    ].join('\n');
+    const zipPath = join(dir, 'BTCUSDT-aggTrades-2023-06-15.zip');
+    writeFileSync(zipPath, buildRealZip('BTCUSDT-aggTrades-2023-06-15.csv', csv));
+
+    const scan = await scanZipRows(zipPath, spotTradesLayout, D);
+    expect(scan).toEqual({
+      header: null,
+      firstRowFields: 8,
+      rows: 3,
+      badRows: 0,
+      firstTime: D + 100,
+      lastTime: D + 300,
+      rowsAfterEnd: 0,
+      rowsOutsideDay: 0,
+    });
+  });
+
+  it('scanZipRows counts malformed rows in badRows without moving firstTime or lastTime', async () => {
+    const csv = [
+      quotesHeader,
+      quoteRow(1, D + 10),
+      '2,25000.1,0.5,25000.2,0.4,1686787200000', // 6 fields
+      `3,25000.1,0.5,25000.2,0.4,${D + 1},${D + 1},extra`, // 8 fields
+      quoteRow(4, `${D}000`), // 16 digits
+      quoteRow(5, ''), // empty time
+      quoteRow(6, '-123456789012'), // minus sign (13 chars)
+      quoteRow(7, '168678720000a'), // letters (13 chars)
+      quoteRow(8, '168678720000'), // 12 digits
+      quoteRow(9, D + 20),
+    ].join('\n');
+    const zipPath = join(dir, 'bad-rows.zip');
+    writeFileSync(zipPath, buildRealZip('bad-rows.csv', csv));
+
+    const scan = await scanZipRows(zipPath, quotesLayout, D);
+    expect(scan).toEqual({
+      header: quotesHeader,
+      firstRowFields: 7,
+      rows: 2,
+      badRows: 7,
+      firstTime: D + 10,
+      lastTime: D + 20,
+      rowsAfterEnd: 0,
+      rowsOutsideDay: 0,
+    });
+  });
+
+  it('scanZipRows rejects an unexpected header column index or field count', async () => {
+    const wrongIndexHeader =
+      'update_id,transaction_time,best_bid_price,best_bid_qty,best_ask_price,best_ask_qty,event_time';
+    const wrongIndexPath = join(dir, 'wrong-index.zip');
+    writeFileSync(wrongIndexPath, buildRealZip('wrong-index.csv', `${wrongIndexHeader}\n${quoteRow(1, D)}\n`));
+
+    const wrongIndexErr = await scanZipRows(wrongIndexPath, quotesLayout, D).catch((e: unknown) => e);
+    expect(wrongIndexErr).toBeInstanceOf(Error);
+    expect((wrongIndexErr as Error).message.startsWith('Unexpected header in ')).toBe(true);
+
+    const wrongCountHeader = `${quotesHeader},extra`;
+    const wrongCountPath = join(dir, 'wrong-count.zip');
+    writeFileSync(wrongCountPath, buildRealZip('wrong-count.csv', `${wrongCountHeader}\n${quoteRow(1, D)}\n`));
+
+    const wrongCountErr = await scanZipRows(wrongCountPath, quotesLayout, D).catch((e: unknown) => e);
+    expect(wrongCountErr).toBeInstanceOf(Error);
+    expect((wrongCountErr as Error).message.startsWith('Unexpected header in ')).toBe(true);
+  });
+
+  it('scanZipRows treats a header-like line after the first line as a bad row', async () => {
+    const csv = [quotesHeader, quoteRow(1, D + 1), quotesHeader, quoteRow(2, D + 2)].join('\n');
+    const zipPath = join(dir, 'repeated-header.zip');
+    writeFileSync(zipPath, buildRealZip('repeated-header.csv', csv));
+
+    const scan = await scanZipRows(zipPath, quotesLayout, D);
+    expect(scan).toEqual({
+      header: quotesHeader,
+      firstRowFields: 7,
+      rows: 2,
+      badRows: 1,
+      firstTime: D + 1,
+      lastTime: D + 2,
+      rowsAfterEnd: 0,
+      rowsOutsideDay: 0,
+    });
+  });
+
+  it('scanZipRows rejects a zip with a wrong crc32', async () => {
+    const zipPath = join(dir, 'wrong-crc.zip');
+    writeFileSync(zipPath, buildZip('wrong-crc.csv', `${quotesHeader}\n${quoteRow(1, D)}\n`));
+    await expect(scanZipRows(zipPath, quotesLayout, D)).rejects.toThrow();
+  });
+
+  it('scanZipRows counts a row at HISTORY_END_MS in both rowsAfterEnd and rowsOutsideDay', async () => {
+    const csv = [quotesHeader, quoteRow(1, D + 100), quoteRow(2, HISTORY_END_MS)].join('\n');
+    const zipPath = join(dir, 'history-end.zip');
+    writeFileSync(zipPath, buildRealZip('history-end.csv', csv));
+
+    const scan = await scanZipRows(zipPath, quotesLayout, D);
+    expect(scan).toEqual({
+      header: quotesHeader,
+      firstRowFields: 7,
+      rows: 2,
+      badRows: 0,
+      firstTime: D + 100,
+      lastTime: HISTORY_END_MS,
+      rowsAfterEnd: 1,
+      rowsOutsideDay: 1,
+    });
+  });
+
+  it('scanZipRows scans 200,000 rows across inflate chunk boundaries', async () => {
+    const lines: string[] = [quotesHeader];
+    for (let i = 0; i < 200_000; i++) {
+      lines.push(quoteRow(i + 1, D + i));
+    }
+    const zipPath = join(dir, 'many-rows.zip');
+    writeFileSync(zipPath, buildRealZip('many-rows.csv', lines.join('\n')));
+
+    const scan = await scanZipRows(zipPath, quotesLayout, D);
+    expect(scan).toEqual({
+      header: quotesHeader,
+      firstRowFields: 7,
+      rows: 200_000,
+      badRows: 0,
+      firstTime: D,
+      lastTime: D + 199_999,
+      rowsAfterEnd: 0,
+      rowsOutsideDay: 0,
+    });
+  });
+
+  it('downloadZipStreamed writes exact bytes, leaves no .tmp, and sends redirect manual with a signal', async () => {
+    expect(STREAM_IDLE_MS).toBe(60_000);
+    const payload = buildRealZip('ok.csv', `${quotesHeader}\n${quoteRow(1, D)}\n`);
+    const seen: { redirect: RequestRedirect | undefined; signal: AbortSignal | null | undefined }[] = [];
+    const { deps } = makeStreamDeps((async (_input: string | URL, init?: RequestInit) => {
+      seen.push({ redirect: init?.redirect, signal: init?.signal });
+      return new Response(new Uint8Array(payload), { status: 200 });
+    }) as typeof fetch);
+
+    const zipPath = join(dir, 'nested', 'ok.zip');
+    const result = await downloadZipStreamed('https://example.test/ok.zip', zipPath, sha256(payload).toUpperCase(), deps);
+    expect(result).toBe('ok');
+    expect(readFileSync(zipPath).equals(payload)).toBe(true);
+    expect(existsSync(`${zipPath}.tmp`)).toBe(false);
+    expect(seen).toHaveLength(1);
+    expect(seen[0].redirect).toBe('manual');
+    expect(seen[0].signal).toBeInstanceOf(AbortSignal);
+  });
+
+  it('downloadZipStreamed returns mismatch and leaves neither zipPath nor .tmp', async () => {
+    const payload = buildRealZip('bad-sum.csv', `${quotesHeader}\n${quoteRow(1, D)}\n`);
+    const { deps } = makeStreamDeps((async () => new Response(new Uint8Array(payload), { status: 200 })) as typeof fetch);
+
+    const zipPath = join(dir, 'mismatch.zip');
+    const result = await downloadZipStreamed('https://example.test/mismatch.zip', zipPath, '0'.repeat(64), deps);
+    expect(result).toBe('mismatch');
+    expect(existsSync(zipPath)).toBe(false);
+    expect(existsSync(`${zipPath}.tmp`)).toBe(false);
+  });
+
+  it('downloadZipStreamed retries 503 and 429 on schedule and rejects 403 and 302 immediately', async () => {
+    const payload = buildRealZip('retry.csv', `${quotesHeader}\n${quoteRow(1, D)}\n`);
+    const expected = sha256(payload);
+
+    // 503 then 200
+    {
+      let calls = 0;
+      const { deps, waits } = makeStreamDeps((async () => {
+        calls++;
+        if (calls === 1) return new Response('busy', { status: 503 });
+        return new Response(new Uint8Array(payload), { status: 200 });
+      }) as typeof fetch);
+      const zipPath = join(dir, 'retry-503.zip');
+      const result = await downloadZipStreamed('https://example.test/503.zip', zipPath, expected, deps);
+      expect(result).toBe('ok');
+      expect(waits).toEqual([1000]);
+      expect(readFileSync(zipPath).equals(payload)).toBe(true);
+    }
+
+    // 429 five times
+    {
+      let calls = 0;
+      const { deps, waits } = makeStreamDeps((async () => {
+        calls++;
+        return new Response('rate limit', { status: 429 });
+      }) as typeof fetch);
+      const zipPath = join(dir, 'fail-429.zip');
+      await expect(downloadZipStreamed('https://example.test/429.zip', zipPath, expected, deps)).rejects.toThrow();
+      expect(calls).toBe(5);
+      expect(waits).toEqual([1000, 2000, 4000, 8000]);
+      expect(existsSync(zipPath)).toBe(false);
+      expect(existsSync(`${zipPath}.tmp`)).toBe(false);
+    }
+
+    // 403
+    {
+      let calls = 0;
+      const { deps, waits } = makeStreamDeps((async () => {
+        calls++;
+        return new Response('forbidden', { status: 403 });
+      }) as typeof fetch);
+      const zipPath = join(dir, 'fail-403.zip');
+      await expect(downloadZipStreamed('https://example.test/403.zip', zipPath, expected, deps)).rejects.toThrow();
+      expect(calls).toBe(1);
+      expect(waits).toEqual([]);
+      expect(existsSync(zipPath)).toBe(false);
+      expect(existsSync(`${zipPath}.tmp`)).toBe(false);
+    }
+
+    // 302
+    {
+      let calls = 0;
+      const { deps, waits } = makeStreamDeps((async () => {
+        calls++;
+        return new Response(null, { status: 302, headers: { location: 'https://other.test/a.zip' } });
+      }) as typeof fetch);
+      const zipPath = join(dir, 'fail-302.zip');
+      await expect(downloadZipStreamed('https://example.test/302.zip', zipPath, expected, deps)).rejects.toThrow(
+        /redirect refused/
+      );
+      expect(calls).toBe(1);
+      expect(waits).toEqual([]);
+      expect(existsSync(zipPath)).toBe(false);
+      expect(existsSync(`${zipPath}.tmp`)).toBe(false);
+    }
+  });
+
+  it('downloadZipStreamed retries cleanly when a body errors midway without appending', async () => {
+    const payload = buildRealZip('midway.csv', `${quotesHeader}\n${quoteRow(1, D)}\n${quoteRow(2, D + 1)}\n`);
+    const firstHalf = payload.subarray(0, Math.floor(payload.length / 2));
+    let calls = 0;
+    const { deps, waits } = makeStreamDeps((async () => {
+      calls++;
+      if (calls === 1) {
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new Uint8Array(firstHalf));
+            controller.error(new Error('stream dropped'));
+          },
+        });
+        return new Response(stream, { status: 200 });
+      }
+      return new Response(new Uint8Array(payload), { status: 200 });
+    }) as typeof fetch);
+
+    const zipPath = join(dir, 'midway.zip');
+    const result = await downloadZipStreamed('https://example.test/midway.zip', zipPath, sha256(payload), deps);
+    expect(result).toBe('ok');
+    expect(calls).toBe(2);
+    expect(waits).toEqual([1000]);
+    expect(readFileSync(zipPath).equals(payload)).toBe(true);
+    expect(existsSync(`${zipPath}.tmp`)).toBe(false);
+  });
+
+  it('downloadZipStreamed aborts and retries a stalled body stream using idleMs', async () => {
+    const payload = buildRealZip('stall.csv', `${quotesHeader}\n${quoteRow(1, D)}\n`);
+    const firstChunk = payload.subarray(0, Math.floor(payload.length / 2));
+    let calls = 0;
+    let firstSignal: AbortSignal | null | undefined;
+    const { deps, waits } = makeStreamDeps((async (_input: string | URL, init?: RequestInit) => {
+      calls++;
+      if (calls === 1) {
+        firstSignal = init?.signal;
+        const stalled = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(new Uint8Array(firstChunk));
+          },
+        });
+        return new Response(stalled, { status: 200 });
+      }
+      return new Response(new Uint8Array(payload), { status: 200 });
+    }) as typeof fetch);
+
+    const zipPath = join(dir, 'stalled.zip');
+    const result = await downloadZipStreamed('https://example.test/stalled.zip', zipPath, sha256(payload), deps, 30);
+    expect(result).toBe('ok');
+    expect(calls).toBe(2);
+    expect(firstSignal?.aborted).toBe(true);
+    expect(waits).toEqual([1000]);
+    expect(readFileSync(zipPath).equals(payload)).toBe(true);
+    expect(existsSync(`${zipPath}.tmp`)).toBe(false);
+  }, 2_000);
+
+  it('downloadZipStreamed preserves an existing zipPath when a call fails', async () => {
+    const zipPath = join(dir, 'existing.zip');
+    const oldBytes = Buffer.from('previous-zip-bytes');
+    writeFileSync(zipPath, oldBytes);
+
+    const { deps } = makeStreamDeps((async () => new Response('forbidden', { status: 403 })) as typeof fetch);
+    await expect(downloadZipStreamed('https://example.test/existing.zip', zipPath, 'a'.repeat(64), deps)).rejects.toThrow();
+    expect(readFileSync(zipPath).equals(oldBytes)).toBe(true);
+    expect(existsSync(`${zipPath}.tmp`)).toBe(false);
   });
 });

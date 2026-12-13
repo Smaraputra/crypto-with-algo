@@ -18,19 +18,28 @@
  */
 import { createHash } from 'node:crypto';
 import {
+  closeSync,
   existsSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
+  readSync,
   renameSync,
   statfsSync,
   unlinkSync,
   writeFileSync,
+  writeSync,
 } from 'node:fs';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 
-import { looksLikeHeader, parseArchiveTimestamp, readSingleZipEntry } from '@/lib/external/binance-archive';
+import {
+  looksLikeHeader,
+  parseArchiveTimestamp,
+  readSingleZipEntry,
+  streamZipFileCsvLines,
+} from '@/lib/external/binance-archive';
 import { listObjects, listPrefixes, type S3Object } from '@/lib/external/binance-archive-listing';
 
 import { STABLE_OR_GOLD_ASSETS } from '../research/universe-source';
@@ -380,6 +389,25 @@ function escapeRegExp(text: string): string {
 
 function sha256Hex(data: Buffer | string): string {
   return createHash('sha256').update(data).digest('hex');
+}
+
+const HASH_CHUNK_BYTES = 1024 * 1024;
+
+/** Computes the lowercase SHA-256 hex digest of a file on disk using one reused 1 MiB chunk buffer. */
+export function sha256File(filePath: string): string {
+  const hash = createHash('sha256');
+  const buf = Buffer.alloc(HASH_CHUNK_BYTES);
+  const fd = openSync(filePath, 'r');
+  try {
+    for (;;) {
+      const bytesRead = readSync(fd, buf, 0, buf.length, null);
+      if (bytesRead === 0) break;
+      hash.update(bytesRead === buf.length ? buf : buf.subarray(0, bytesRead));
+    }
+  } finally {
+    closeSync(fd);
+  }
+  return hash.digest('hex');
 }
 
 function errorMessage(error: unknown): string {
@@ -942,21 +970,22 @@ function archiveObjectUrl(key: string): string {
   return `${baseUrl}/${encodedKey}`;
 }
 
-async function fetchBufferWithRetry(url: string, deps: Required<MainDeps>): Promise<Buffer> {
+function httpStatusError(status: number, url: string): Error {
+  if (status >= 300 && status < 400) {
+    return makeTaggedError('non-retryable-http', `HTTP ${status} redirect refused for ${url}`);
+  }
+  if (status !== 429 && status < 500) {
+    return makeTaggedError('non-retryable-http', `HTTP ${status} for ${url}`);
+  }
+  return new Error(`HTTP ${status} for ${url}`);
+}
+
+async function withHttpRetry<T>(url: string, deps: Required<MainDeps>, attemptFn: () => Promise<T>): Promise<T> {
   let lastError: unknown = null;
   // One attempt per wait, then a last one with nothing after it.
   for (const waitMs of [...RETRY_WAITS_MS, null]) {
     try {
-      const res = await deps.fetchFn(url, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS), redirect: 'manual' });
-      if (res.ok) return Buffer.from(await res.arrayBuffer());
-      await res.body?.cancel().catch(() => undefined);
-      if (res.status >= 300 && res.status < 400) {
-        throw makeTaggedError('non-retryable-http', `HTTP ${res.status} redirect refused for ${url}`);
-      }
-      if (res.status !== 429 && res.status < 500) {
-        throw makeTaggedError('non-retryable-http', `HTTP ${res.status} for ${url}`);
-      }
-      lastError = new Error(`HTTP ${res.status} for ${url}`);
+      return await attemptFn();
     } catch (error) {
       if (hasErrorTag(error, 'non-retryable-http')) throw error;
       lastError = error;
@@ -966,11 +995,128 @@ async function fetchBufferWithRetry(url: string, deps: Required<MainDeps>): Prom
   throw lastError instanceof Error ? lastError : new Error(`Failed to fetch ${url}`);
 }
 
+async function fetchBufferWithRetry(url: string, deps: Required<MainDeps>): Promise<Buffer> {
+  return withHttpRetry(url, deps, async () => {
+    const res = await deps.fetchFn(url, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS), redirect: 'manual' });
+    if (res.ok) return Buffer.from(await res.arrayBuffer());
+    await res.body?.cancel().catch(() => undefined);
+    throw httpStatusError(res.status, url);
+  });
+}
+
+export const STREAM_IDLE_MS = 60_000;
+
+function writeAllSync(fd: number, chunk: Uint8Array): void {
+  let offset = 0;
+  while (offset < chunk.byteLength) {
+    offset += writeSync(fd, chunk, offset, chunk.byteLength - offset);
+  }
+}
+
+/** Streams `zipUrl` directly to `zipPath` via `.tmp`, verifying SHA-256 and aborting stalled attempts. */
+export async function downloadZipStreamed(
+  zipUrl: string,
+  zipPath: string,
+  expectedSha256: string,
+  deps: Required<MainDeps>,
+  idleMs: number = STREAM_IDLE_MS
+): Promise<'ok' | 'mismatch'> {
+  const tmpPath = `${zipPath}.tmp`;
+  const expected = expectedSha256.toLowerCase();
+
+  try {
+    return await withHttpRetry(zipUrl, deps, async () => {
+      const controller = new AbortController();
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const abortError = (): Error => {
+        const err = new Error(`Stream idle timeout after ${idleMs}ms for ${zipUrl}`);
+        err.name = 'AbortError';
+        return err;
+      };
+      let onAbort: (() => void) | null = null;
+      const abortPromise = new Promise<never>((_resolve, reject) => {
+        onAbort = (): void => reject(abortError());
+        controller.signal.addEventListener('abort', onAbort, { once: true });
+      });
+      // Prevent unhandled rejection if abort fires during cleanup.
+      abortPromise.catch(() => undefined);
+
+      const arm = (): void => {
+        if (timer !== undefined) clearTimeout(timer);
+        timer = setTimeout(() => controller.abort(), idleMs);
+      };
+
+      let reader: ReadableStreamDefaultReader<Uint8Array> | null = null;
+      let fd: number | null = null;
+
+      try {
+        arm();
+        const res = await Promise.race([
+          deps.fetchFn(zipUrl, { signal: controller.signal, redirect: 'manual' }),
+          abortPromise,
+        ]);
+        if (!res.ok) {
+          await res.body?.cancel().catch(() => undefined);
+          throw httpStatusError(res.status, zipUrl);
+        }
+        if (!res.body) {
+          throw new Error(`Response returned no body for ${zipUrl}`);
+        }
+
+        mkdirSync(dirname(zipPath), { recursive: true });
+        fd = openSync(tmpPath, 'w');
+        const hash = createHash('sha256');
+        reader = res.body.getReader();
+
+        for (;;) {
+          const { done, value } = await Promise.race([reader.read(), abortPromise]);
+          if (controller.signal.aborted) throw abortError();
+          if (done) break;
+          if (value.byteLength > 0) {
+            writeAllSync(fd, value);
+            hash.update(value);
+          }
+          arm();
+        }
+
+        closeSync(fd);
+        fd = null;
+
+        const actual = hash.digest('hex');
+        if (actual !== expected) {
+          unlinkIfExists(tmpPath);
+          return 'mismatch';
+        }
+        renameSync(tmpPath, zipPath);
+        return 'ok';
+      } catch (error) {
+        if (reader) reader.cancel().catch(() => undefined);
+        if (fd !== null) {
+          try {
+            closeSync(fd);
+          } catch {
+            // Ignore close errors while cleaning up a failed attempt.
+          }
+          fd = null;
+        }
+        unlinkIfExists(tmpPath);
+        throw error;
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+        if (onAbort !== null) controller.signal.removeEventListener('abort', onAbort);
+      }
+    });
+  } catch (error) {
+    unlinkIfExists(tmpPath);
+    throw error;
+  }
+}
+
 function isZipVerifiedOnDisk(zipPath: string, checksumPath: string): boolean {
   if (!existsSync(zipPath) || !existsSync(checksumPath)) return false;
   const expected = parseChecksumText(readFileSync(checksumPath, 'utf8'), basename(zipPath));
   if (expected === null) return false;
-  return sha256Hex(readFileSync(zipPath)) === expected;
+  return sha256File(zipPath) === expected;
 }
 
 function writeAtomic(targetPath: string, data: Buffer): void {
@@ -1056,6 +1202,103 @@ async function downloadVerifiedFile(
 // ---------------------------------------------------------------------------
 // CSV reading & report generation (manifest.jsonl + gaps.json)
 // ---------------------------------------------------------------------------
+
+export interface RowLayout {
+  timeName: string; // the header name of the time column
+  timeIndex: number; // its 0-based position
+  fieldCount: number; // the number of fields of every row
+}
+
+export interface RowScan {
+  header: string | null; // the header row as it stands in the file, or null when the file has none
+  firstRowFields: number | null; // the field count of the first data row, good or bad, or null when there is none
+  rows: number; // data rows with the right field count and a valid time
+  badRows: number; // every other data row
+  firstTime: number | null; // the smallest and the largest valid time, in epoch ms
+  lastTime: number | null;
+  rowsAfterEnd: number; // valid rows at or after HISTORY_END_MS
+  rowsOutsideDay: number; // valid rows before dayStartMs or at or after dayStartMs + 86,400,000
+}
+
+function parse13DigitMs(line: string, start: number, end: number): number | null {
+  if (end - start !== 13) return null;
+  let value = 0;
+  for (let i = start; i < end; i++) {
+    const code = line.charCodeAt(i);
+    if (code < 48 || code > 57) return null;
+    value = value * 10 + (code - 48);
+  }
+  return value;
+}
+
+/** Streams a zip CSV line-by-line and scans rows for field count, time bounds, and out-of-range counts. */
+export async function scanZipRows(zipPath: string, layout: RowLayout, dayStartMs: number): Promise<RowScan> {
+  const dayEndMs = dayStartMs + DAY_MS;
+  let firstLine = true;
+  let header: string | null = null;
+  let firstRowFields: number | null = null;
+  let rows = 0;
+  let badRows = 0;
+  let firstTime: number | null = null;
+  let lastTime: number | null = null;
+  let rowsAfterEnd = 0;
+  let rowsOutsideDay = 0;
+
+  await streamZipFileCsvLines(zipPath, (line: string): void => {
+    if (firstLine) {
+      firstLine = false;
+      if (looksLikeHeader(line)) {
+        const headerFields = line.split(',').map((f) => f.trim());
+        if (headerFields.length !== layout.fieldCount || headerFields[layout.timeIndex] !== layout.timeName) {
+          throw new Error(`Unexpected header in ${basename(zipPath)}: ${line}`);
+        }
+        header = line;
+        return;
+      }
+    }
+
+    let fieldCount = 0;
+    let timeStart = -1;
+    let timeEnd = -1;
+    let from = 0;
+    for (;;) {
+      const comma = line.indexOf(',', from);
+      const end = comma === -1 ? line.length : comma;
+      if (fieldCount === layout.timeIndex) {
+        timeStart = from;
+        timeEnd = end;
+      }
+      fieldCount++;
+      if (comma === -1) break;
+      from = comma + 1;
+    }
+
+    if (firstRowFields === null) firstRowFields = fieldCount;
+
+    const time = fieldCount === layout.fieldCount ? parse13DigitMs(line, timeStart, timeEnd) : null;
+    if (time === null) {
+      badRows++;
+      return;
+    }
+
+    rows++;
+    if (firstTime === null || time < firstTime) firstTime = time;
+    if (lastTime === null || time > lastTime) lastTime = time;
+    if (time >= HISTORY_END_MS) rowsAfterEnd++;
+    if (time < dayStartMs || time >= dayEndMs) rowsOutsideDay++;
+  });
+
+  return {
+    header,
+    firstRowFields,
+    rows,
+    badRows,
+    firstTime,
+    lastTime,
+    rowsAfterEnd,
+    rowsOutsideDay,
+  };
+}
 
 function iterateZipCsvRows(
   zipPath: string,
@@ -1517,7 +1760,7 @@ async function runFetch(
   // Write SHA256SUMS covering every file under <dir> except SHA256SUMS itself
   const allRelPaths = walkFilesRelative(args.dir).filter((rel) => rel !== 'SHA256SUMS');
   const sumLines = allRelPaths.map((rel) => {
-    const hash = sha256Hex(readFileSync(join(args.dir, ...rel.split('/'))));
+    const hash = sha256File(join(args.dir, ...rel.split('/')));
     return `${hash}  ${rel}`;
   });
   writeFileSync(join(args.dir, 'SHA256SUMS'), sumLines.join('\n') + (sumLines.length > 0 ? '\n' : ''), 'utf8');
@@ -1580,7 +1823,7 @@ function isAllowedZipRelPath(dataset: DatasetSpec, relPath: string): boolean {
   }
 }
 
-function runVerify(args: Extract<CliArgs, { command: 'verify' }>, deps: Required<MainDeps>): number {
+async function runVerify(args: Extract<CliArgs, { command: 'verify' }>, deps: Required<MainDeps>): Promise<number> {
   const problems: string[] = [];
   const sumsPath = join(args.dir, 'SHA256SUMS');
 
@@ -1653,7 +1896,7 @@ function runVerify(args: Extract<CliArgs, { command: 'verify' }>, deps: Required
         continue;
       }
       if (planInfo) {
-        const actualSha = sha256Hex(readFileSync(fullPath));
+        const actualSha = sha256File(fullPath);
         if (actualSha !== expectedSha) {
           problems.push(`Hash mismatch for ${relPath}: expected ${expectedSha}, got ${actualSha}`);
         }
@@ -1693,7 +1936,7 @@ function runVerify(args: Extract<CliArgs, { command: 'verify' }>, deps: Required
         problems.push(`Malformed checksum file: ${file.key}.CHECKSUM`);
         continue;
       }
-      const actualSha = sha256Hex(readFileSync(zipPath));
+      const actualSha = sha256File(zipPath);
       if (actualSha !== expectedSha) {
         problems.push(`Checksum mismatch for ${file.key}: expected ${expectedSha}, got ${actualSha}`);
       }
@@ -1711,7 +1954,7 @@ function runVerify(args: Extract<CliArgs, { command: 'verify' }>, deps: Required
         problems.push(`Malformed checksum file: ${z.key}.CHECKSUM`);
         continue;
       }
-      const actualSha = sha256Hex(readFileSync(z.zipPath));
+      const actualSha = sha256File(z.zipPath);
       if (actualSha !== expectedSha) {
         problems.push(`Checksum mismatch for ${z.key}: expected ${expectedSha}, got ${actualSha}`);
       }

@@ -42,8 +42,10 @@
 import { createHash } from 'node:crypto';
 import { createInflateRaw, crc32 as zlibCrc32, inflateRawSync } from 'node:zlib';
 import { StringDecoder } from 'node:string_decoder';
+import { createReadStream } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
+import { Readable } from 'node:stream';
 
 const DEFAULT_ARCHIVE_URL = 'https://data.binance.vision';
 
@@ -710,6 +712,19 @@ export async function streamArchiveCsvLines(
   throw lastError instanceof Error
     ? lastError
     : new Error(`Archive stream failed after ${MAX_ATTEMPTS} attempts for ${url}`);
+}
+
+/**
+ * Streams the CSV lines of one single-entry zip file on disk to `onLine`, with the same inflate, line splitting and
+ * crc32 and size check as `streamArchiveCsvLines`. The file is never held in memory.
+ */
+export async function streamZipFileCsvLines(
+  zipPath: string,
+  onLine: (line: string) => void | Promise<void>
+): Promise<{ lines: number; uncompressedBytes: number }> {
+  const body = Readable.toWeb(createReadStream(zipPath)) as unknown as ReadableStream<Uint8Array>;
+  const idle = { arm: (): void => undefined, pause: (): void => undefined };
+  return streamZipBody(body, onLine, basename(zipPath), idle, { delivered: false });
 }
 
 /** sha256 of a decompressed CSV, for recording what an ingest actually read. */
