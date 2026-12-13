@@ -2,10 +2,15 @@
 SANDBOX, exploration, no claim.
 
 Part 1 holds the config, the market with the intrabar profile of every bar, the plan, the real pass of every line
-(`score_real`), the look-ahead cases and the preflight. The words of the study brief (`briefs/AB1-absorption-and-retest-
-draft4.md`, final) and of the build brief 37g1 govern. The cells are T1's cell engine (`t1_cells.run_cell`, unchanged)
-fed by AB1's own triggers (`ab1_signals`), and everything that is not specific to AB1's grid is T1's own code, imported
-from `sandbox.studies.t1_time_series` and not copied.
+(`score_real`), the look-ahead cases and the preflight. Part 2 holds the two nulls (200 draws each of the block shuffle
+and the sign flip, every line re-scored on every surrogate, each surrogate bar with the profile of the real bar it was
+rebuilt from, mirrored on a flipped bar), the results for the runner, the artifacts (`trades.parquet`, `daily.parquet`)
+and their consistency check, the two views of the flow entries, the report, `run` and the timing command. The words of
+the study brief (`briefs/AB1-absorption-and-retest-draft4.md`, final) and of the build briefs 37g1 and 37g2 govern. The
+cells are T1's cell engine (`t1_cells.run_cell`, unchanged) fed by AB1's own triggers (`ab1_signals`), and everything
+that is not specific to AB1's grid is T1's own code, imported from `sandbox.studies.t1_time_series` and not copied. The
+four functions that call `traits_of` or each other (`check_line`, `check_files`, `write_artifacts`,
+`scored_from_results`) are copied from T1's study without a change of their text, and a test compares the two.
 
 The data are the `um-1h`, `um-1d`, `um-1m` and `um-funding` pulls and the export `research-p3c`. The bars are read as
 T1 reads them (`sandbox.t1_bars`) and the minutes through `sandbox.ab1_profile`, which builds the 48-bucket profile of
@@ -19,56 +24,141 @@ is another. It prints no price, no return and no figure of a line, and no date f
     python -m sandbox.studies.ab1_absorption_retest --preflight --config CONFIG.json
 
 The environment variable AB1_WORKERS (default 1, at most 6) sets the number of worker processes that draw the nulls.
-The config has no key for it, and it changes no result.
+The config has no key for it, and it changes no result. The registered study has no way to change the grid or the draw
+counts: `DRAWS` and `SIGN_DRAWS` are module constants that only a test replaces.
+
+`--timing --out DIR [--days N]` times one pass of every line and one draw of each null on a synthetic ten-coin panel
+with profiles, of the real panel's shape, with one worker, and prints the projection of the whole run and of the
+artifact size. It reads no real data, writes no figure of a line and deletes its files. It draws on the study timing
+seed of the declaration:
+
+    python -m sandbox.studies.ab1_absorption_retest --timing --out DIR
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import math
+import multiprocessing
 import os
 import re
 import sys
+import time
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import NoReturn
+from typing import Any, NoReturn
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
 
-from sandbox import ab1_declaration, ab1_profile, ab1_signals, runner, t1_bars, t1_cells, t1_signals
-from sandbox.bars import BAR_COLUMNS, INTERVAL_MS
+from sandbox import (
+    EXPLORE_END,
+    EXPLORE_END_MS,
+    ab1_declaration,
+    ab1_profile,
+    ab1_signals,
+    ab1_synth,
+    runner,
+    t1_bars,
+    t1_cells,
+    t1_signals,
+    t1_synth,
+)
+from sandbox.bars import BAR_COLUMNS, DAY_MS, INTERVAL_MS
 from sandbox.calibrate_x1 import code_digest
 from sandbox.causality import CausalCase
 from sandbox.checks import ab1_stage0
-from sandbox.runner import Context, Planned
+from sandbox.measures import trade_funding
+from sandbox.runlog import MARK
+from sandbox.runner import Context, Planned, Result, StudyOutput
 from sandbox.studies import t1_time_series as t1_study
 
 # The same code path as T1, on the lead's instruction, brief 37g1: its private names are imported on purpose.
 from sandbox.studies.t1_time_series import (
     _HEX64,
+    _RETURN_FLOATS,
     _WORKERS_RE,
+    ARTIFACT_FILES,
     CASE_BARS,
     CASE_COST,
+    CONSISTENCY_ABS_TOL,
+    CONSISTENCY_REL_TOL,
+    DAILY_FILE,
+    DAILY_SCHEMA,
+    ERA,
+    ERA_CODE_PERP,
     EXIT_CODES,
     EXPORT_ID,
+    HEADER_LINES,
     HORIZONS,
+    HOURS_LIMIT,
     MAX_WORKERS,
     MIN_COIN_BARS,
+    NULL_NAME,
+    PARQUET_COMPRESSION,
+    PARTIAL_SUFFIX,
+    REAL_BARS,
+    REAL_DAYS,
+    SIGN_NULL_NAME,
     SIGNAL_COINS,
+    SIZE_LIMIT_BYTES,
+    SKIPPED_BLOCKS_FLAG,
+    TIMEFRAME_CODES,
+    TIMING_MIN_DAYS,
+    TIMING_WORKERS,
+    TRADES_FILE,
+    TRADES_SCHEMA,
+    ArtifactError,
+    ArtifactReport,
+    Basis,
+    DrawResult,
+    DrawTask,
     LineResult,
+    LineTraits,
+    Row,
+    Scored,
+    Terminated,
+    _artifact_section,
+    _cell_table,
+    _control_table,
+    _daily_view_section,
     _engine_returns,
+    _expect,
     _finish,
+    _group_ids,
     _iso,
+    _md_table,
     _open_expected,
+    _peak_memory_mb,
     _plain_int,
+    _preflight_section,
     _repaired,
+    _rolling_table,
+    _sigterm_raises,
     _span,
+    _usage_section,
+    _year_table,
+    bytes_by_record,
     cost_of,
+    cost_text,
     daily_of,
+    daily_table,
+    draw_stream,
+    exit_bar_funding,
     guarded_writer,
+    pooled_daily_net,
+    project_artifact_bytes,
+    rebuild_returns,
+    skipped_shares,
+    to_result,
+    trades_table,
 )
+from sandbox.surrogates import BLOCK_BARS, BarSource, joint_sign_surrogates, joint_surrogates
 
 STUDY_ID = "ab1-absorption-retest"
 CONFIG_KEYS = ("include_holdout_a", "include_lockbox", "seed", "sign_seed", "datasets", "declarationHash")
@@ -151,6 +241,53 @@ __all__ = [
     "score_prepared",
     "score_real",
     "worker_count",
+]
+# CHOICE: part 2 adds its names to `__all__` here and leaves part 1's list as committed. The names that are T1's own and
+# only re-exported (the constants and classes below that this module does not use itself) are listed too, so that they
+# count as used.
+__all__ += [
+    "ARTIFACT_FILES",
+    "DAILY_FILE",
+    "DAILY_SCHEMA",
+    "DRAWS",
+    "ERA_CODE_PERP",
+    "NULL_NAME",
+    "SIGN_DRAWS",
+    "SIGN_NULL_NAME",
+    "SKIPPED_BLOCKS_FLAG",
+    "TIMEFRAME_CODES",
+    "TRADES_FILE",
+    "TRADES_SCHEMA",
+    "ArtifactError",
+    "ArtifactReport",
+    "Basis",
+    "DrawInput",
+    "DrawResult",
+    "DrawTask",
+    "LineTraits",
+    "Row",
+    "Scored",
+    "Terminated",
+    "carry_profiles",
+    "check_files",
+    "check_line",
+    "draw_inputs",
+    "draw_stream",
+    "draw_tasks",
+    "event_view",
+    "flow_view",
+    "run",
+    "run_draws",
+    "run_timing",
+    "score_timeframe",
+    "scored_from_results",
+    "skipped_shares",
+    "surrogate_draw",
+    "surrogate_frames",
+    "timing_market",
+    "trade_net",
+    "traits_of",
+    "write_artifacts",
 ]
 
 
@@ -1079,7 +1216,987 @@ def run_preflight(config_path: str, write: Callable[[str], None]) -> int:
     return 0 if matches else 1
 
 
-# 7. Command line
+# 7. The nulls: surrogate draws. Every line of the timeframe is scored again on every surrogate: the signals, the flow
+# measures and the reference ranks are recomputed from the surrogate's own bars and the profiles they carry. Nothing of
+# the real pass is reused in a draw.
+
+# The number of draws of each null for every trial line (study brief, "Figures and nulls"). The registered run never
+# changes them: no config key reaches them, and a test replaces them to run a few draws on a tiny panel.
+DRAWS = 200
+SIGN_DRAWS = 200
+# What one row of a view holds: text, whole numbers, floats, or None for a value that does not exist.
+ViewRow = tuple[str | int | float | None, ...]
+_WORKER_STATE: dict[str, Any] = {}
+
+
+def carry_profiles(profiles: ab1_profile.Profiles, source: BarSource) -> ab1_profile.Profiles:
+    """The profiles of a surrogate series: each surrogate bar takes the profile of the real bar it was rebuilt from.
+
+    `source.index` names, for every surrogate bar, the row of the real bars it comes from, and `source.flipped` is True
+    where the sign surrogate mirrored the bar. `volume`, `taker`, `usable` and `reason` are taken at `source.index`, as
+    new arrays, and the inputs are not changed. On a flipped bar `volume` and `taker` are the mirror of that real row
+    (`ab1_profile.mirror`), and a NaN row stays a NaN row. `usable` and `reason` are carried as they are: mirroring a
+    bar does not change whether its minutes were sound. A ValueError, quoting no value, when `source.index` and
+    `source.flipped` do not have one length or an index lies outside the rows of the profile.
+
+    # CHOICE: `source.index` must hold integers and `source.flipped` booleans, else a ValueError: a mask of another type
+    # would be read as a list of row numbers.
+    """
+    index = np.asarray(source.index)
+    flipped = np.asarray(source.flipped)
+    if index.ndim != 1 or flipped.shape != index.shape:
+        raise ValueError("source.index and source.flipped must be 1-D arrays of one length")
+    if index.dtype.kind not in "iu" or flipped.dtype != np.bool_:
+        raise ValueError("source.index must hold integers and source.flipped booleans")
+    rows = len(profiles.usable)
+    if index.size and (int(index.min()) < 0 or int(index.max()) >= rows):
+        raise ValueError("source.index holds a row outside the profile")
+    volume = profiles.volume[index]
+    taker = profiles.taker[index]
+    if flipped.any():
+        volume[flipped], taker[flipped] = ab1_profile.mirror(volume[flipped], taker[flipped])
+    return ab1_profile.Profiles(
+        volume=volume, taker=taker, usable=profiles.usable[index], reason=profiles.reason[index]
+    )
+
+
+@dataclass(frozen=True)
+class DrawInput:
+    """One timeframe's inputs to a draw: the treated bars of the ten coins, the profile of every bar, their cost per
+    side and the trial lines."""
+
+    bars: dict[str, pd.DataFrame]
+    profiles: dict[str, ab1_profile.Profiles]
+    costs: dict[str, float]
+    lines: tuple[ab1_declaration.Cell, ...]
+
+
+def surrogate_frames(
+    bars: Mapping[str, pd.DataFrame],
+    profiles: Mapping[str, ab1_profile.Profiles],
+    task: DrawTask,
+    seed: int,
+    sign_seed: int,
+) -> tuple[dict[str, pd.DataFrame], dict[str, ab1_profile.Profiles], dict[str, float]]:
+    """The surrogate bars of one draw, the profile carried by each surrogate bar, and the share of blocks each coin
+    skipped (block shuffle only, empty for a sign draw).
+
+    The block shuffle is `joint_surrogates` with `BLOCK_BARS` of the timeframe and the sign flip is
+    `joint_sign_surrogates`, both with the default `from_idx` (1) and with `with_source` on, so that the bars are T1's
+    bars for the same stream. The block shuffle draws on the stream `draw_stream(seed, ...)` and the sign flip on
+    `draw_stream(sign_seed, ...)`. The frames and the profiles are returned in the order of `bars`, where the surrogate
+    functions return the coins sorted by name.
+    """
+    step = INTERVAL_MS[task.timeframe]
+    if task.null == NULL_NAME:
+        rng = np.random.default_rng(draw_stream(seed, task.timeframe, task.draw))
+        frames, usage, sources = joint_surrogates(dict(bars), step, BLOCK_BARS[task.timeframe], rng, with_source=True)
+        skipped = {symbol: 1.0 - used.blocks_used / used.blocks_total for symbol, used in usage.items()}
+    elif task.null == SIGN_NULL_NAME:
+        rng = np.random.default_rng(draw_stream(sign_seed, task.timeframe, task.draw))
+        frames, sources = joint_sign_surrogates(dict(bars), step, rng, with_source=True)
+        skipped = {}
+    else:
+        raise ValueError(f"unknown null {task.null!r}, AB1 runs {[NULL_NAME, SIGN_NULL_NAME]}")
+    order = list(bars)
+    carried = {symbol: carry_profiles(profiles[symbol], sources[symbol]) for symbol in order}
+    return {symbol: frames[symbol] for symbol in order}, carried, skipped
+
+
+def surrogate_draw(inputs: Mapping[str, DrawInput], seed: int, sign_seed: int, task: DrawTask) -> DrawResult:
+    """One draw: the surrogate bars with their carried profiles, then the real pass `score_real` on them for every line
+    of the timeframe.
+
+    The figure of a line is the tested figure of the real pass (the mean net log return per bar, no funding). A line
+    that makes no trade on a draw has a figure of 0.0, as on the real bars, so no draw is left out of a p, and a figure
+    that is not finite is an error and not a missing value. The coins reach the scoring in the order of the real pass,
+    so that the pooling adds in the same order, bit for bit.
+
+    # CHOICE: T1's treatment, which is M1's: every line has a figure on every draw (a flat bar counts as zero), so
+    # nothing is left out of the p, and the runner's validation, which refuses a non-finite draw, is never reached by a
+    # missing one.
+    """
+    segment = inputs[task.timeframe]
+    frames, carried, skipped = surrogate_frames(segment.bars, segment.profiles, task, seed, sign_seed)
+    scored = score_real(
+        frames,
+        task.timeframe,
+        segment.costs,
+        None,
+        profiles_by_symbol=carried,
+        lines=segment.lines,
+        baseline=False,
+    )
+    figures = {record_id: float(result.figure) for record_id, result in scored.items()}
+    bad = sorted(record_id for record_id, value in figures.items() if not math.isfinite(value))
+    if bad:
+        raise ValueError(f"draw {task} gave a figure that is not finite for {bad[:3]}")
+    return DrawResult(figures=figures, skipped=skipped)
+
+
+def _init_worker(inputs: Mapping[str, DrawInput], seed: int, sign_seed: int) -> None:
+    _WORKER_STATE.update(inputs=inputs, seed=seed, sign_seed=sign_seed)
+
+
+def _worker_draw(task: DrawTask) -> DrawResult:
+    return surrogate_draw(_WORKER_STATE["inputs"], _WORKER_STATE["seed"], _WORKER_STATE["sign_seed"], task)
+
+
+def draw_tasks() -> list[DrawTask]:
+    """Every draw, in the order timeframe (1h first, the slowest), null, draw number."""
+    return [
+        DrawTask(timeframe, null, draw)
+        for timeframe in ab1_declaration.TIMEFRAMES
+        for null, count in ((NULL_NAME, DRAWS), (SIGN_NULL_NAME, SIGN_DRAWS))
+        for draw in range(count)
+    ]
+
+
+def run_draws(
+    inputs: Mapping[str, DrawInput], seed: int, sign_seed: int, workers: int
+) -> dict[tuple[str, str], list[DrawResult]]:
+    """Every draw of both nulls on every timeframe, split by draw number over `workers` processes.
+
+    A draw depends on its seed stream, the bars and their profiles only, so the number of workers changes no figure.
+    The result is keyed by (timeframe, null) and holds the draws in draw order.
+    """
+    tasks = draw_tasks()
+    if workers == 1:
+        results = [surrogate_draw(inputs, seed, sign_seed, task) for task in tasks]
+    else:
+        # Spawn, not fork: this process may already hold numeric library threads. Each worker receives the bars and the
+        # profiles once, when it starts, and reads no file.
+        with ProcessPoolExecutor(
+            max_workers=workers,
+            mp_context=multiprocessing.get_context("spawn"),
+            initializer=_init_worker,
+            initargs=(inputs, seed, sign_seed),
+        ) as pool:
+            results = list(pool.map(_worker_draw, tasks))
+    out: dict[tuple[str, str], list[DrawResult]] = {}
+    for task, result in zip(tasks, results, strict=True):
+        out.setdefault((task.timeframe, task.null), []).append(result)
+    return out
+
+
+def draw_inputs(
+    frames_by_timeframe: Mapping[str, Mapping[str, pd.DataFrame]],
+    profiles_by_timeframe: Mapping[str, Mapping[str, ab1_profile.Profiles]],
+    costs_by_symbol: Mapping[str, float],
+    lines: Sequence[ab1_declaration.Cell],
+) -> dict[str, DrawInput]:
+    """The draw inputs of the three timeframes: their bars, their profiles, the cost of a side and the trial lines of
+    each."""
+    return {
+        timeframe: DrawInput(
+            bars=dict(frames_by_timeframe[timeframe]),
+            profiles=dict(profiles_by_timeframe[timeframe]),
+            costs=dict(costs_by_symbol),
+            lines=tuple(line for line in lines if line.timeframe == timeframe),
+        )
+        for timeframe in ab1_declaration.TIMEFRAMES
+    }
+
+
+# 8. The artifacts: `trades.parquet` and `daily.parquet`, and the check that rebuilds one from the other. The schemas,
+# the tables and the rebuild are T1's own objects (imported). The four functions below that call `traits_of` or each
+# other are T1's text, character for character, so that inside this module the same text resolves `traits_of`,
+# `check_line` and `check_files` to AB1's own. A test compares their source with T1's.
+
+
+def traits_of(record_id: str) -> LineTraits:
+    """The traits of a trial line's id (`ab1-<entry>-<exit>-<tf>-f-d<delay>`) or a baseline's (`ab1-baseline-<tf>`).
+    Any other id, a T1 id included, is refused with a ValueError."""
+    for timeframe in ab1_declaration.TIMEFRAMES:
+        if record_id == ab1_declaration.BASELINE_ID_FORM.format(tf=timeframe):
+            return LineTraits(timeframe, 0, True)
+    cell = ab1_declaration.parse_cell_id(record_id)
+    return LineTraits(cell.timeframe, cell.delay, False)
+
+
+def check_line(basis: Basis, record_id: str, trades: pa.Table, daily: pa.Table) -> None:
+    """Refuse the tables of a line that do not reproduce each other, the treated bars and the funding of the pull.
+
+    Per coin: the daily rows are rebuilt from the trades and the bars (`rebuild_returns`, then `daily_of`) and must
+    equal the stored `day` and `bars` and, within `CONSISTENCY_REL_TOL` and `CONSISTENCY_ABS_TOL`, `gross`, `cost`,
+    `net`, `longNet` and `shortNet`. The entry and exit times must be the open times of the bars the indices name, and
+    the funding columns must equal `trade_funding` of the stored times and the funding rows of the pull. A coin that the
+    daily rows hold and the bars do not, or the reverse, is refused, and so is every other schema or record id.
+    """
+    traits = traits_of(record_id)
+    step = INTERVAL_MS[traits.timeframe]
+    _expect(trades.schema.names == TRADES_SCHEMA.names, "trades.parquet holds other columns than TRADES_SCHEMA")
+    _expect(daily.schema.names == DAILY_SCHEMA.names, "daily.parquet holds other columns than DAILY_SCHEMA")
+    stored_trades = trades.to_pandas()
+    stored_daily = daily.to_pandas()
+    for name, frame in (("trades", stored_trades), ("daily", stored_daily)):
+        _expect(bool((frame["recordId"] == record_id).all()), f"{record_id}: a {name} row belongs to another line")
+        _expect(
+            bool((frame["timeframe"] == traits.timeframe).all()), f"{record_id}: a {name} row has another timeframe"
+        )
+        _expect(bool((frame["era"] == ERA).all()), f"{record_id}: a {name} row has another era")
+    frames = basis.frames[traits.timeframe]
+    _expect(
+        sorted(stored_daily["symbol"].unique().tolist()) == sorted(frames),
+        f"{record_id}: the daily rows do not hold exactly the coins of the bars",
+    )
+    _expect(set(stored_trades["symbol"]) <= set(frames), f"{record_id}: a trade belongs to a coin that has no bars")
+    for symbol in sorted(frames):
+        bars = frames[symbol]
+        open_time = bars["openTime"].to_numpy(dtype=np.int64)
+        mine = stored_trades[stored_trades["symbol"] == symbol].reset_index(drop=True)
+        rebuilt = daily_of(rebuild_returns(mine, bars, basis.costs[symbol], traits.control))
+        stored = stored_daily[stored_daily["symbol"] == symbol].reset_index(drop=True)
+        where = f"{record_id} {symbol}"
+        _expect(
+            len(stored) == len(rebuilt),
+            f"{where}: {len(stored)} daily rows, the bars and trades rebuild {len(rebuilt)}",
+        )
+        _expect(np.array_equal(stored["day"].to_numpy(), rebuilt["day"].to_numpy()), f"{where}: the days differ")
+        _expect(
+            np.array_equal(stored["bars"].to_numpy(), rebuilt["bars"].to_numpy()),
+            f"{where}: the bars of a day differ from the treated bars",
+        )
+        for name in _RETURN_FLOATS:
+            close = np.allclose(
+                stored[name].to_numpy(dtype=np.float64),
+                rebuilt[name].to_numpy(dtype=np.float64),
+                rtol=CONSISTENCY_REL_TOL,
+                atol=CONSISTENCY_ABS_TOL,
+            )
+            _expect(bool(close), f"{where}: the daily {name} is not what the trades and the bars rebuild")
+        if len(mine) == 0:
+            continue
+        entry = mine["entryIdx"].to_numpy(dtype=np.int64)
+        leave = mine["exitIdx"].to_numpy(dtype=np.int64)
+        ended = mine["exitKind"].to_numpy(dtype=object) == t1_cells.KIND_END
+        _expect(
+            np.array_equal(mine["entryTime"].to_numpy(dtype=np.int64), open_time[entry]),
+            f"{where}: an entryTime is not the open of its entry bar",
+        )
+        _expect(
+            np.array_equal(
+                mine["exitTime"].to_numpy(dtype=np.int64), np.where(ended, open_time[leave] + step, open_time[leave])
+            ),
+            f"{where}: an exitTime is not the open of its exit bar (the close of the last bar for a trade marked open)",
+        )
+        settled = trade_funding(mine[["sign", "entryTime", "exitTime"]], basis.funding[symbol])
+        same = (
+            np.array_equal(
+                mine["fundingPaid"].to_numpy(dtype=np.float64),
+                settled["fundingPaid"].to_numpy(dtype=np.float64),
+                equal_nan=True,
+            )
+            and np.array_equal(mine["covered"].to_numpy(dtype=bool), settled["covered"].to_numpy(dtype=bool))
+            and np.array_equal(
+                mine["atIntervalChange"].to_numpy(dtype=bool), settled["atIntervalChange"].to_numpy(dtype=bool)
+            )
+        )
+        _expect(same, f"{where}: the funding of a trade is not what the settlements of the pull give")
+
+
+def check_files(basis: Basis, record_ids: Sequence[str], trades_path: Path, daily_path: Path) -> int:
+    """Read both files back and run `check_line` on every record id, in the order given. Returns the lines checked.
+
+    `daily.parquet` holds one row group for every line and `trades.parquet` one for every line that has a trade. A
+    record id twice in a file, a line missing from `daily.parquet`, a line that is not in `record_ids`, and a file
+    whose order is not the order of `record_ids` are refused.
+    """
+    trades_file = pq.ParquetFile(trades_path)
+    daily_file = pq.ParquetFile(daily_path)
+    daily_ids = _group_ids(daily_file)
+    trade_ids = _group_ids(trades_file)
+    planned = list(record_ids)
+    _expect(daily_ids == planned, "daily.parquet does not hold one row group for every line, in the order planned")
+    _expect(len(set(trade_ids)) == len(trade_ids), "trades.parquet holds a line in more than one row group")
+    _expect(set(trade_ids) <= set(planned), "trades.parquet holds a line that is not planned")
+    with_trades = set(trade_ids)
+    _expect(trade_ids == [r for r in planned if r in with_trades], "trades.parquet is not in the order planned")
+    group_of = {record_id: g for g, record_id in enumerate(trade_ids)}
+    for g, record_id in enumerate(planned):
+        daily = daily_file.read_row_group(g)
+        trades = (
+            trades_file.read_row_group(group_of[record_id]) if record_id in group_of else TRADES_SCHEMA.empty_table()
+        )
+        check_line(basis, record_id, trades, daily)
+    return len(planned)
+
+
+def write_artifacts(scored: Sequence[Scored], basis: Basis, run_dir: Path, *, keep: bool = True) -> ArtifactReport:
+    """Write `trades.parquet` and `daily.parquet` once, one row group per line, then read them back and check them.
+
+    The files are written under a `.partial` name, read back and rebuilt line by line with `check_files`, and only
+    then renamed. On any failure (an interrupt or a SIGTERM included) every partial file and every final name is
+    removed and the error is raised again, so a failed run leaves no artifact. A name that exists is refused: the
+    artifacts are written once. With `keep` false the files are deleted after the check (the timing command measures
+    their size and leaves nothing behind).
+    """
+    run_dir.mkdir(parents=True, exist_ok=True)
+    partial = {name: run_dir / f"{name}{PARTIAL_SUFFIX}" for name in ARTIFACT_FILES}
+    final = {name: run_dir / name for name in ARTIFACT_FILES}
+    for path in (*partial.values(), *final.values()):
+        if path.exists():
+            raise ArtifactError(f"{path.name} exists already: the artifacts are written once")
+    mark = {b"mark": MARK.encode("utf-8")}
+    rows = dict.fromkeys(ARTIFACT_FILES, 0)
+    try:
+        started = time.perf_counter()
+        with (
+            pq.ParquetWriter(
+                partial[TRADES_FILE], TRADES_SCHEMA.with_metadata(mark), compression=PARQUET_COMPRESSION
+            ) as trades,
+            pq.ParquetWriter(
+                partial[DAILY_FILE], DAILY_SCHEMA.with_metadata(mark), compression=PARQUET_COMPRESSION
+            ) as daily,
+        ):
+            for line in scored:
+                if line.trades_table.num_rows:
+                    trades.write_table(line.trades_table)
+                    rows[TRADES_FILE] += line.trades_table.num_rows
+                daily.write_table(line.daily_table)
+                rows[DAILY_FILE] += line.daily_table.num_rows
+        write_seconds = time.perf_counter() - started
+        started = time.perf_counter()
+        checked = check_files(basis, [line.record_id for line in scored], partial[TRADES_FILE], partial[DAILY_FILE])
+        check_seconds = time.perf_counter() - started
+        report = ArtifactReport(
+            names=ARTIFACT_FILES,
+            rows=rows,
+            file_bytes={name: partial[name].stat().st_size for name in ARTIFACT_FILES},
+            trades_bytes=bytes_by_record(partial[TRADES_FILE]) if rows[TRADES_FILE] else {},
+            daily_bytes=bytes_by_record(partial[DAILY_FILE]),
+            lines_checked=checked,
+            write_seconds=write_seconds,
+            check_seconds=check_seconds,
+        )
+        if keep:
+            # CHOICE: the two renames cannot be one step of the operating system. Any failure from here on removes
+            # both final names, whether or not the rename of each had happened: their absence was checked at entry and
+            # the run folder is unique to this run, so every final file that exists then is this call's.
+            for name in ARTIFACT_FILES:
+                partial[name].rename(final[name])
+        else:
+            for name in ARTIFACT_FILES:
+                partial[name].unlink()
+        return report
+    except BaseException:
+        for path in (*partial.values(), *final.values()):
+            path.unlink(missing_ok=True)
+        raise
+
+
+def scored_from_results(
+    basis: Basis, timeframe: str, results: Mapping[str, LineResult], *, check: bool = True
+) -> list[Scored]:
+    """The `Scored` of every line of a real pass, in the order of `results`.
+
+    Each line's tables are built here and, with `check`, run through `check_line` at once, so that a line that its own
+    trades do not reproduce stops the run before a draw is made. A 1d trial line has the two extra figures of the 1d
+    view (`exit_bar_funding`).
+    """
+    scored: list[Scored] = []
+    for record_id, result in results.items():
+        traits = traits_of(record_id)
+        trades = trades_table(result, traits.delay, basis, traits.control)
+        daily = daily_table(result)
+        if check:
+            check_line(basis, record_id, trades, daily)
+        extras = dict(result.extras)
+        if timeframe == "1d" and not traits.control:
+            count, paid = exit_bar_funding(result, basis)
+            extras["exitBarSettlements"] = float(count)
+            extras["netWithAllExitBarFundingPerBar"] = float(extras["netWithCoveredFundingPerBar"]) - paid / result.bars
+        first_day, net_by_day = pooled_daily_net(result)
+        scored.append(
+            Scored(
+                record_id=record_id,
+                kind=result.kind,
+                timeframe=timeframe,
+                delay=traits.delay,
+                bars=result.bars,
+                figure=result.figure,
+                gross=result.gross,
+                years=result.years,
+                extras=extras,
+                first_day=first_day,
+                net_by_day=net_by_day,
+                trades_table=trades,
+                daily_table=daily,
+            )
+        )
+    return scored
+
+
+# 9. The scored lines of a timeframe, and the two views of the flow entries. The views read the real pass only, none of
+# them decides anything and none is a cell.
+
+
+def score_timeframe(
+    basis: Basis,
+    profiles: Mapping[str, ab1_profile.Profiles],
+    timeframe: str,
+    lines: Sequence[ab1_declaration.Cell],
+    *,
+    check: bool = True,
+) -> tuple[list[Scored], Prepared, dict[str, LineResult]]:
+    """The real pass of the trial `lines` of one timeframe and its baseline, each as a `Scored`: the trial lines first
+    in the order given, then the baseline. `profiles` are the timeframe's profiles by coin.
+
+    The prepared bars and the line results are returned as well, because the views read them.
+    """
+    prep = prepare(basis.frames[timeframe], timeframe, basis.costs, basis.funding, profiles_by_symbol=profiles)
+    results = score_prepared(prep, lines=lines)
+    return scored_from_results(basis, timeframe, results, check=check), prep, results
+
+
+def trade_net(trades: pd.DataFrame, cost_of_side: float) -> np.ndarray:
+    """The net log return of every trade of one coin: `sign * ln(exitPrice / entryPrice)` less the cost of a side once
+    for the entry and once more for the exit, unless the trade is marked open at the end (`exitKind` `end`), which pays
+    its entry only. The arithmetic of the engine's own extras (`t1_study._extras`)."""
+    sign = trades["sign"].to_numpy(dtype=np.float64)
+    entry_price = trades["entryPrice"].to_numpy(dtype=np.float64)
+    exit_price = trades["exitPrice"].to_numpy(dtype=np.float64)
+    ended = trades["exitKind"].to_numpy(dtype=object) == t1_cells.KIND_END
+    fills = 2.0 - ended.astype(np.float64)
+    return sign * np.log(exit_price / entry_price) - fills * cost_of_side
+
+
+def _trade_count(result: LineResult) -> int:
+    return sum(len(frame) for frame in result.trades.values())
+
+
+def event_view(prep: Prepared) -> list[ViewRow]:
+    """The events and the flow coverage of one timeframe on the real bars, one row per lookback of
+    `ab1_signals.LOOKBACKS`. Plain rows, a value that does not exist is None.
+
+    A row holds the timeframe, n, the events (up plus down, pooled over the coins), the events on a flow-usable bar and
+    their share, the text `under 90%` when the share is below the floor of Stage 0 and an empty text otherwise, then for
+    each of `fp`, `abs` and `exh` the number of bars with a long or a short trigger (pooled) and the mean poke share
+    `g` over those trigger bars that have a finite `g` (None when none has), then the number of `rt` trigger bars. The
+    share is None when there is no event. Everything is read from `prep.events(n)`, `prep.states(...)` and the profile
+    flags.
+    """
+    if prep.profiles is None:
+        raise ValueError("the events view needs the profiles, and this Prepared was given none")
+    bars = prep.signal_bars()
+    rows: list[ViewRow] = []
+    for n in ab1_signals.LOOKBACKS:
+        found = prep.events(n)
+        events = sum(int(ev.up.sum()) + int(ev.down.sum()) for ev in found.values())
+        usable = sum(int(((ev.up | ev.down) & bars[symbol].usable).sum()) for symbol, ev in found.items())
+        share = usable / events if events else None
+        under = share is not None and usable * 100 < ab1_stage0.FLOOR_FLAG_PERCENT * events
+        row: list[str | int | float | None] = [
+            prep.timeframe,
+            n,
+            events,
+            usable,
+            share,
+            f"under {ab1_stage0.FLOOR_FLAG_PERCENT}%" if under else "",
+        ]
+        for kind in ("fp", "abs", "exh"):
+            count = 0
+            pokes: list[np.ndarray] = []
+            for symbol, state in prep.states(f"{kind}{n}").items():
+                hit = state.long | state.short
+                count += int(hit.sum())
+                poke = found[symbol].g[hit]
+                pokes.append(poke[np.isfinite(poke)])
+            joined = np.concatenate(pokes)
+            row.extend((count, float(joined.mean()) if joined.size else None))
+        row.append(sum(int((state.long | state.short).sum()) for state in prep.states(f"rt{n}").values()))
+        rows.append(tuple(row))
+    return rows
+
+
+def _result_of(results: Mapping[str, LineResult], kind: str, n: int, exit_id: str, timeframe: str) -> LineResult:
+    """The real-pass result of the line of entry `<kind><n>` at one exit, delay 0, on one timeframe."""
+    cell = ab1_declaration.Cell(f"{kind}{n}", exit_id, timeframe, "f", 0)
+    record_id = ab1_declaration.cell_id(cell)
+    if record_id not in results:
+        raise ValueError(f"the flow view needs the line {record_id}, and the results hold none")
+    return results[record_id]
+
+
+def _subset_of_failed_pushes(prep: Prepared, failed_push: LineResult, n: int, measure: str) -> tuple[int, float]:
+    """The trades of the `fp` line whose signal bar has at least `ab1_signals.M_REFERENCE` reference values for
+    `measure` ("abs" reads r, "exh" reads s): their count, and the sum of their net log returns over the bars of the
+    `fp` line. The signal bar of a trade is its `signalIdx`, a bar index of its coin."""
+    flags = prep.flow(n, measure)
+    count = 0
+    nets: list[float] = []
+    for symbol in prep.symbols:
+        trades = failed_push.trades[symbol]
+        if len(trades) == 0:
+            continue
+        signal_bar = trades["signalIdx"].to_numpy(dtype=np.int64)
+        keep = flags[symbol].n_ref[signal_bar] >= ab1_signals.M_REFERENCE
+        count += int(keep.sum())
+        nets.extend(trade_net(trades, prep.costs[symbol])[keep].tolist())
+    return count, math.fsum(nets) / failed_push.bars
+
+
+def flow_view(prep: Prepared, results: Mapping[str, LineResult]) -> list[ViewRow]:
+    """The flow entries against the price-only failed push on one timeframe, one row per lookback n of
+    `ab1_signals.LOOKBACKS` and exit of `ab1_declaration.EXITS`, delay 0 only. Plain rows.
+
+    With F, A and E the results of `fp<n>`, `abs<n>` and `exh<n>` at that exit, a row holds the timeframe, n, the exit,
+    the tested figure and the trade count (the rows of the line's trades, pooled over the coins) of F, A and E, `A - F`
+    and `E - F` in the figure and in the count, then for each measure (`abs` reads r, `exh` reads s) the SUBSET of F's
+    own trades whose signal bar has at least `ab1_signals.M_REFERENCE` reference values for it: its count, its figure
+    (the sum over the subset of the net log return of each trade, divided by the bars of F), and A less the subset
+    (E less the subset for `exh`) in the figure and in the count. The subset is a view of F's own trades and not a
+    cell.
+    """
+    rows: list[ViewRow] = []
+    for n in ab1_signals.LOOKBACKS:
+        for exit_id in ab1_declaration.EXITS:
+            f = _result_of(results, "fp", n, exit_id, prep.timeframe)
+            a = _result_of(results, "abs", n, exit_id, prep.timeframe)
+            e = _result_of(results, "exh", n, exit_id, prep.timeframe)
+            f_count, a_count, e_count = _trade_count(f), _trade_count(a), _trade_count(e)
+            a_sub_count, a_sub_figure = _subset_of_failed_pushes(prep, f, n, "abs")
+            e_sub_count, e_sub_figure = _subset_of_failed_pushes(prep, f, n, "exh")
+            rows.append(
+                (
+                    prep.timeframe,
+                    n,
+                    exit_id,
+                    f.figure,
+                    f_count,
+                    a.figure,
+                    a_count,
+                    e.figure,
+                    e_count,
+                    a.figure - f.figure,
+                    a_count - f_count,
+                    e.figure - f.figure,
+                    e_count - f_count,
+                    a_sub_count,
+                    a_sub_figure,
+                    a.figure - a_sub_figure,
+                    a_count - a_sub_count,
+                    e_sub_count,
+                    e_sub_figure,
+                    e.figure - e_sub_figure,
+                    e_count - e_sub_count,
+                )
+            )
+    return rows
+
+
+# 10. The report and the run. Every table lists the lines in the order of the declaration. Nothing here ranks lines, and
+# no view decides anything.
+
+_EVENT_VIEW_HEADERS = (
+    "timeframe",
+    "n",
+    "events",
+    "flowUsableEvents",
+    "flowUsableShare",
+    "flag",
+    "fpTriggerBars",
+    "fpMeanPoke",
+    "absTriggerBars",
+    "absMeanPoke",
+    "exhTriggerBars",
+    "exhMeanPoke",
+    "rtTriggerBars",
+)
+_FLOW_VIEW_HEADERS = (
+    "timeframe",
+    "n",
+    "exit",
+    "fpFigure",
+    "fpTrades",
+    "absFigure",
+    "absTrades",
+    "exhFigure",
+    "exhTrades",
+    "absLessFpFigure",
+    "absLessFpTrades",
+    "exhLessFpFigure",
+    "exhLessFpTrades",
+    "absSubsetTrades",
+    "absSubsetFigure",
+    "absLessSubsetFigure",
+    "absLessSubsetTrades",
+    "exhSubsetTrades",
+    "exhSubsetFigure",
+    "exhLessSubsetFigure",
+    "exhLessSubsetTrades",
+)
+
+
+def _declaration_section(declaration: ab1_declaration.Declaration, digest: str) -> str:
+    fingerprints = ", ".join(f"{name} {sha}" for name, sha in sorted(declaration.fingerprints.items()))
+    codes = ", ".join(f"{timeframe} {code}" for timeframe, code in TIMEFRAME_CODES.items())
+    counts = declaration.counts
+    return (
+        "## Declaration\n\n"
+        f"Declaration hash {digest}. Code digest {declaration.code_digest}. Fingerprints: {fingerprints}.\n\n"
+        f"Counts: {counts['cells']} cells, {counts['trialLines']} trial lines (every cell at delay 0 and at delay 1), "
+        f"{counts['controls']} controls, {counts['charged']} charged.\n\n"
+        f"Seeds: module {declaration.module_seed} (the block shuffle), sign {declaration.sign_seed} (the sign flip), "
+        f"calibration {declaration.calibration_seed} (not used by the study), case {declaration.case_seed} (the "
+        f"synthetic frames of the look-ahead cases), study timing {declaration.study_timing_seed} (the timing run), "
+        f"calibration timing {declaration.calibration_timing_seed} (the calibration's timing run), calibration smoke "
+        f"{declaration.calibration_smoke_seed} (the calibration's smoke run). Draws: {DRAWS} of the block shuffle "
+        f"(`p`, the tested null) and {SIGN_DRAWS} of the sign flip (`pSign`, not tested) for every trial line, on "
+        "every timeframe, the signals and the exit logic re-run on every surrogate, each surrogate bar with the "
+        "profile of the real bar it was rebuilt from (mirrored on a flipped bar). The seed streams are "
+        f"`[seed, 0, timeframe code, draw]` with the timeframe codes {codes}.\n\n"
+        "Stage 0 removed no entry, so the grid is the whole grid of the final brief. The hash of the brief "
+        f"({ab1_declaration.BRIEF_SHA256}), of the Stage 0 record ({ab1_declaration.STAGE0_SHA256}) and of its verdict "
+        f"({ab1_declaration.STAGE0_VERDICT_SHA256}) are in the declaration."
+    )
+
+
+def _notes_section() -> str:
+    return (
+        "## Notes\n\n"
+        "- Every figure here is on history before 2025-01-01 and none is a sealed read. A cell is a nomination at "
+        "most, and only the scan of the confirmation rule can name one.\n"
+        "- The lines are listed in the order of the declaration in every table. No table is ordered by a figure.\n"
+        "- The surrogates rebuild open, high and low from their ratios to the close, so a stop fires on a rebuilt "
+        "bar's own high and low. The block shuffle keeps the drift and the volatility inside a block, the sign flip "
+        "keeps every absolute size and removes the direction.\n"
+        "- The profile travels with its bar through a surrogate and is mirrored on a bar that the sign flip flips.\n"
+        "- The retest entry is a market order at the next open after the bounce close, so it measures selection and "
+        "not a better price.\n"
+        '- "Absorption" here is aggressive volume that did not move price, from 1m bars, not an order book.\n'
+        "- A low beyond share is partly a small poke, and the poke share is printed.\n"
+        "- Nothing here is a claim."
+    )
+
+
+def _header(declaration: ab1_declaration.Declaration, digest: str) -> list[str]:
+    fingerprints = ", ".join(f"{name} {sha}" for name, sha in sorted(declaration.fingerprints.items()))
+    return [
+        *HEADER_LINES,
+        f"Cost model: {cost_text()}",
+        f"Data fingerprints: {fingerprints}. Declaration {digest}.",
+        f"Two nulls, {DRAWS} and {SIGN_DRAWS} draws for every trial line: {NULL_NAME} is the tested null (`p`), "
+        f"{SIGN_NULL_NAME} is the second null (`pSign`, not tested).",
+    ]
+
+
+def _event_view_section(rows: Sequence[ViewRow]) -> str:
+    return (
+        "## Events and flow coverage\n\n"
+        "Per timeframe and lookback n, the failed pushes of the ten coins pooled, how many of them sit on a "
+        "flow-usable bar and that share (flagged `under 90%` where it is below 90 percent), then for each entry "
+        "family the bars "
+        "with a long or a short trigger and the mean poke share `g` over the trigger bars that have one, n/a where "
+        "there is none. It is a view of the real bars and not a cell, and no view here decides anything.\n\n"
+        + _md_table(_EVENT_VIEW_HEADERS, rows)
+    )
+
+
+def _flow_view_section(rows: Sequence[ViewRow]) -> str:
+    return (
+        "## Flow entries against the price-only failed push\n\n"
+        "Per timeframe, lookback n and exit at delay 0, the tested figure and the trade count of the `fp` line, of the "
+        "`abs` line and of the `exh` line, their differences from the `fp` line, and for each flow measure the subset "
+        "of the `fp` line's own trades whose signal bar has at least "
+        f"{ab1_signals.M_REFERENCE} reference values for it: the subset's count, its figure (its net log returns "
+        "summed over the bars of the `fp` line) and the line less the subset. The subset is a view of `fp`'s own "
+        "trades and not a cell, and no view here decides anything.\n\n" + _md_table(_FLOW_VIEW_HEADERS, rows)
+    )
+
+
+# 11. Run
+
+
+def run(context: Context, planned: list[Planned]) -> StudyOutput:
+    """Score every line, draw the nulls, map the results, build the report, then write the artifacts and check them.
+
+    All of the real-data work happens before the first file is written: the load, the real pass of every line with
+    its tables and their consistency check, the two views, the draws of both nulls, the results, their validation
+    against the plan and every section of the report that does not describe the artifacts. The artifacts are the last
+    step that can fail: they are written under a partial name, read back, rebuilt and checked, and only then renamed. A
+    failure, a SIGTERM included (`docker stop -t 300`), leaves no artifact. There is no shard, no done marker and no
+    resume: a crash reruns the whole study.
+    """
+    with _sigterm_raises():
+        return _run(context, planned)
+
+
+def _run(context: Context, planned: list[Planned]) -> StudyOutput:
+    settings = parse_config(context.config)
+    workers = worker_count()
+    declaration, digest = rebuild_declaration(context.datasets)
+    if digest != settings.declaration_hash:
+        raise ConfigError("the declaration hash of the config differs from the rebuilt one")
+    trial = TRIAL_LINES
+    expected = [ab1_declaration.cell_id(line) for line in trial] + list(ab1_declaration.control_ids())
+    if [item.record_id for item in planned] != expected:
+        raise ValueError("the planned records are not the lines of the declaration")
+    market = _MARKET.pop(_market_key(context), None) or load_market(context.paths)
+    basis = Basis(
+        frames={timeframe: bars_of(market, timeframe) for timeframe in t1_bars.TIMEFRAMES},
+        funding={symbol: coin.funding for symbol, coin in market.items()},
+        costs={symbol: cost_of(symbol) for symbol in market},
+    )
+    profiles = {timeframe: profiles_of_market(market, timeframe) for timeframe in t1_bars.TIMEFRAMES}
+
+    # The real pass first, with the tables and their check, so that a line that its own trades do not reproduce does
+    # not cost the draws. The two views are read from each timeframe's prepared bars and results at once, and those are
+    # let go before the next timeframe.
+    #
+    # CHOICE: the views are computed right after the real pass of their timeframe and the `Prepared` and the line
+    # results are released, so that one timeframe's trades and profile flags are not held through the draws.
+    scored: dict[str, Scored] = {}
+    event_rows: list[ViewRow] = []
+    flow_rows: list[ViewRow] = []
+    for timeframe in t1_bars.TIMEFRAMES:
+        lines = [line for line in trial if line.timeframe == timeframe]
+        found, prep, results = score_timeframe(basis, profiles[timeframe], timeframe, lines)
+        for line in found:
+            scored[line.record_id] = line
+        event_rows.extend(event_view(prep))
+        flow_rows.extend(flow_view(prep, results))
+        del prep, results
+    outcomes = run_draws(
+        draw_inputs(basis.frames, profiles, basis.costs, trial), settings.module_seed, settings.sign_seed, workers
+    )
+    usage = skipped_shares(outcomes)
+
+    cost = cost_text(list(basis.costs))
+    results_out: list[Result] = []
+    rows: list[Row] = []
+    for item in planned:
+        line = scored[item.record_id]
+        block = sign = None
+        notes = ""
+        if item.kind == "trial":
+            block = np.array([draw.figures[item.record_id] for draw in outcomes[(line.timeframe, NULL_NAME)]])
+            sign = np.array([draw.figures[item.record_id] for draw in outcomes[(line.timeframe, SIGN_NULL_NAME)]])
+            flagged = usage[usage["flagged"] & (usage["timeframe"] == line.timeframe)]["symbol"].tolist()
+            if flagged:
+                notes = f"More than 25% of the surrogate blocks are skipped for {', '.join(flagged)}."
+        result, p, p_sign = to_result(item, line, block, sign, notes, cost)
+        results_out.append(result)
+        rows.append(Row(line, p, p_sign))
+    runner.validate_results(planned, results_out)
+
+    preflight: list[str] = []
+    preflight_lines_out = guarded_writer(preflight.append)
+    for text in preflight_lines(market, digest, True):
+        preflight_lines_out(text)
+    sections = [
+        _declaration_section(declaration, digest),
+        _preflight_section(preflight),
+        _cell_table(rows),
+        _control_table(rows),
+        _year_table(rows),
+        _rolling_table(rows),
+        _usage_section(usage),
+        _daily_view_section(rows),
+        _event_view_section(event_rows),
+        _flow_view_section(flow_rows),
+        _notes_section(),
+    ]
+    report = write_artifacts([scored[item.record_id] for item in planned], basis, context.run_dir)
+    sections.append(_artifact_section(report))
+    return StudyOutput(
+        results=results_out, sections=sections, artifacts=list(report.names), header=_header(declaration, digest)
+    )
+
+
+# 12. Timing and size
+
+
+def timing_market(
+    n_days: int, seed: int
+) -> tuple[dict[str, dict[str, pd.DataFrame]], dict[str, dict[str, ab1_profile.Profiles]], dict[str, pd.DataFrame]]:
+    """A synthetic market of the ten signal coins in the shape of the real panel, for timing only: the treated bars of
+    the three timeframes, the profile of every bar, and the funding rows. Nothing here is a market and no real value is
+    read. Returns the frames by timeframe, the profiles by timeframe and the funding by coin.
+
+    The 1h panel is `t1_synth.make_panel` on `t1_synth.panel_rng(seed, 0, 0)` (kind 0, setting 1), its symbols renamed
+    to `SIGNAL_COINS` in order if they differ. The profiles are `ab1_synth.draw_profiles_1h` ("plain" law) on
+    `ab1_synth.profile_rng(seed, 0, 0)`, and the 4h and 1d panels are `t1_synth.panels_for` of the panel that call
+    returns. The 4h and 1d profiles are `ab1_synth.coarse_profiles`, and the not-usable flags of each timeframe are
+    `ab1_synth.draw_flags` on `ab1_synth.flag_rng(seed, 0, 0, TIMEFRAME_CODES[tf])`. Funding is three settlements a day
+    at 8-hour steps from the panel's first bar, with rates `normal(0.00005, 0.0002)` on
+    `default_rng([seed, 3, i])` for coin number i. A ValueError when a bar of the panel would open at or after
+    `EXPLORE_END`.
+    """
+    if n_days < 1:
+        raise ValueError("n_days must be at least 1")
+    last_open = t1_synth.PANEL_START_MS + (n_days * t1_synth.BARS_PER_DAY - 1) * HOUR_MS
+    if last_open >= EXPLORE_END_MS:
+        raise ValueError(f"the panel would hold a bar that opens at or after {EXPLORE_END}")
+    panel = t1_synth.make_panel(t1_synth.panel_rng(seed, 0, 0), 0, 1, days=n_days, coins=len(SIGNAL_COINS))
+    if list(panel) != list(SIGNAL_COINS):
+        panel = dict(zip(SIGNAL_COINS, panel.values(), strict=True))
+    panel, buckets = ab1_synth.draw_profiles_1h(ab1_synth.profile_rng(seed, 0, 0), panel, "plain")
+    panels = t1_synth.panels_for(panel)
+    frames = {timeframe: dict(panels[timeframe]) for timeframe in t1_bars.TIMEFRAMES}
+    profiles: dict[str, dict[str, ab1_profile.Profiles]] = {}
+    for timeframe in t1_bars.TIMEFRAMES:
+        symbols = list(frames[timeframe])
+        n_bars = len(frames[timeframe][symbols[0]])
+        flags = ab1_synth.draw_flags(ab1_synth.flag_rng(seed, 0, 0, TIMEFRAME_CODES[timeframe]), n_bars, len(symbols))
+        by_coin: dict[str, ab1_profile.Profiles] = {}
+        for j, symbol in enumerate(symbols):
+            volume, taker = buckets[symbol]
+            if timeframe != "1h":
+                volume, taker = ab1_synth.coarse_profiles(
+                    panel[symbol], volume, taker, frames[timeframe][symbol], INTERVAL_MS[timeframe]
+                )
+            by_coin[symbol] = ab1_synth.as_profiles(volume, taker, flags[:, j])
+        profiles[timeframe] = by_coin
+    settlements = 3 * n_days
+    times = t1_synth.PANEL_START_MS + np.arange(settlements, dtype=np.int64) * 8 * HOUR_MS
+    funding: dict[str, pd.DataFrame] = {}
+    for i, symbol in enumerate(SIGNAL_COINS):
+        rng = np.random.default_rng([seed, 3, i])
+        funding[symbol] = pd.DataFrame(
+            {
+                "time": times,
+                "rate": rng.normal(0.00005, 0.0002, settlements),
+                "intervalHours": np.full(settlements, 8.0),
+            }
+        )[list(t1_bars.FUNDING_COLUMNS)]
+    return frames, profiles, funding
+
+
+def run_timing(
+    out: Path, n_days: int, write: Callable[[str], None], *, seed: int = ab1_declaration.STUDY_TIMING_SEED
+) -> int:
+    """Time one pass of every line and one draw of each null on a synthetic panel, and project the whole run.
+
+    One worker, whatever `AB1_WORKERS` says. No real data is read and no figure of a line is printed: only seconds,
+    counts of lines, bytes and projections. The artifacts are written under `out`, read back and checked, measured and
+    deleted. Both nulls draw on `seed`, which by default is the study timing seed of the declaration, none of the seeds
+    of the registered run. The next number is never used: it is the calibration's timing seed. Everything is scaled
+    to the real panel by the ratio of its bars to the panel's, per timeframe. Returns 1 when the projection exceeds
+    `HOURS_LIMIT` hours on `TIMING_WORKERS` workers or the artifacts exceed `SIZE_LIMIT_BYTES`: the study does not
+    decide what happens then, the research lead does.
+
+    # CHOICE: `seed` is an argument so that a test can pass its own. The registered call (`main`) passes none.
+    """
+    if out.exists() and (not out.is_dir() or any(out.iterdir())):
+        raise ValueError("--out must be an empty folder or one that does not exist")
+    if n_days < TIMING_MIN_DAYS:
+        raise ValueError(f"--days must be at least {TIMING_MIN_DAYS}")
+    if t1_synth.PANEL_START_MS + n_days * DAY_MS > EXPLORE_END_MS:
+        most = (EXPLORE_END_MS - t1_synth.PANEL_START_MS) // DAY_MS
+        raise ValueError(f"--days must be at most {most}: the panel ends before {EXPLORE_END}")
+    frames, profiles, funding = timing_market(n_days, seed)
+    basis = Basis(frames=frames, funding=funding, costs={symbol: cost_of(symbol) for symbol in SIGNAL_COINS})
+    trial = TRIAL_LINES
+    inputs = draw_inputs(frames, profiles, basis.costs, trial)
+    panel_bars = {
+        timeframe: sum(len(frame) for frame in frames[timeframe].values()) for timeframe in t1_bars.TIMEFRAMES
+    }
+    factor = {timeframe: REAL_BARS[timeframe] / panel_bars[timeframe] for timeframe in t1_bars.TIMEFRAMES}
+    write(
+        f"timing panel: {len(SIGNAL_COINS)} synthetic coins, {n_days} days, bars {panel_bars} "
+        f"(the real panel: {REAL_BARS}), 1 worker. Draws use the seed {seed}, none of the "
+        f"registered seeds {ab1_declaration.MODULE_SEED}, {ab1_declaration.SIGN_SEED}, "
+        f"{ab1_declaration.CALIBRATION_SEED}, {ab1_declaration.CASE_SEED}."
+    )
+    held = {
+        timeframe: sum(int(p.volume.nbytes + p.taker.nbytes) for p in profiles[timeframe].values())
+        for timeframe in t1_bars.TIMEFRAMES
+    }
+    write(
+        "profile arrays held per timeframe (volume and taker, each worker holds a copy): "
+        + ", ".join(
+            f"{timeframe} {held[timeframe] / 1e6:.0f} MB on this panel, "
+            f"{held[timeframe] * factor[timeframe] / 1e6:.0f} MB on the real panel"
+            for timeframe in t1_bars.TIMEFRAMES
+        )
+    )
+
+    pass_seconds: dict[str, float] = {}
+    lines_of: dict[str, int] = {}
+    scored: list[Scored] = []
+    build_seconds = 0.0
+    for timeframe in t1_bars.TIMEFRAMES:
+        lines = [line for line in trial if line.timeframe == timeframe]
+        started = time.perf_counter()
+        prep = prepare(frames[timeframe], timeframe, basis.costs, funding, profiles_by_symbol=profiles[timeframe])
+        results = score_prepared(prep, lines=lines)
+        pass_seconds[timeframe] = time.perf_counter() - started
+        lines_of[timeframe] = len(results)
+        started = time.perf_counter()
+        scored.extend(scored_from_results(basis, timeframe, results))
+        event_view(prep)
+        flow_view(prep, results)
+        build_seconds += time.perf_counter() - started
+        del prep, results
+        write(
+            f"real pass {timeframe}: {pass_seconds[timeframe]:.1f} s for {lines_of[timeframe]} lines "
+            f"({pass_seconds[timeframe] / lines_of[timeframe]:.3f} s a line pass)"
+        )
+    write(f"tables, their check and the two views, serial: {build_seconds:.1f} s")
+
+    draw_seconds: dict[tuple[str, str], float] = {}
+    for timeframe in t1_bars.TIMEFRAMES:
+        for null in (NULL_NAME, SIGN_NULL_NAME):
+            started = time.perf_counter()
+            surrogate_draw(inputs, seed, seed, DrawTask(timeframe, null, 0))
+            draw_seconds[(timeframe, null)] = time.perf_counter() - started
+        write(
+            f"one draw {timeframe}: {draw_seconds[(timeframe, NULL_NAME)]:.2f} s {NULL_NAME}, "
+            f"{draw_seconds[(timeframe, SIGN_NULL_NAME)]:.2f} s {SIGN_NULL_NAME}"
+        )
+
+    report = write_artifacts(scored, basis, out, keep=False)
+    write(
+        f"artifact writing, serial: {report.write_seconds:.1f} s; read-back check, serial: "
+        f"{report.check_seconds:.1f} s ({report.lines_checked} lines rebuilt)"
+    )
+    own, children = _peak_memory_mb()
+    write(f"peak memory: {own:.0f} MB in this process, {children:.0f} MB in the largest child process")
+
+    draws_core = sum(
+        factor[tf] * (DRAWS * draw_seconds[(tf, NULL_NAME)] + SIGN_DRAWS * draw_seconds[(tf, SIGN_NULL_NAME)])
+        for tf in t1_bars.TIMEFRAMES
+    )
+    serial = sum(factor[tf] * pass_seconds[tf] for tf in t1_bars.TIMEFRAMES)
+    serial += (
+        (build_seconds + report.write_seconds + report.check_seconds)
+        * sum(REAL_BARS.values())
+        / sum(panel_bars.values())
+    )
+    hours = (draws_core / TIMING_WORKERS + serial) / 3600.0
+    write(
+        f"projection of {DRAWS} + {SIGN_DRAWS} draws of every timeframe: {draws_core / 3600:.2f} core-hours, "
+        f"{draws_core / TIMING_WORKERS / 3600:.2f} hours on {TIMING_WORKERS} workers; real pass, tables, artifacts "
+        f"and their check, one process: {serial / 3600:.2f} hours; the whole run: {hours:.2f} hours "
+        "(assuming that the workers do not slow each other)"
+    )
+    by_timeframe = dict.fromkeys(t1_bars.TIMEFRAMES, 0)
+    for record_id in {**report.trades_bytes, **report.daily_bytes}:
+        by_timeframe[traits_of(record_id).timeframe] += report.trades_bytes.get(record_id, 0) + report.daily_bytes.get(
+            record_id, 0
+        )
+    total, arithmetic = project_artifact_bytes(by_timeframe, panel_bars)
+    write(f"artifact size projection ({TRADES_FILE} and {DAILY_FILE}, {len(scored)} records):")
+    for line in arithmetic:
+        write(f"  {line}")
+    stop = False
+    if hours > HOURS_LIMIT:
+        write(
+            f"STOP: the projection exceeds {HOURS_LIMIT:g} hours on {TIMING_WORKERS} cores. Nothing starts until the "
+            "research lead decides."
+        )
+        stop = True
+    if total > SIZE_LIMIT_BYTES:
+        write(
+            f"STOP: the projection exceeds {SIZE_LIMIT_BYTES / 1e9:.0f} GB. Nothing starts until the research lead "
+            "decides."
+        )
+        stop = True
+    return 1 if stop else 0
+
+
+# 13. Command line
 
 
 class _OneLineParser(argparse.ArgumentParser):
@@ -1096,26 +2213,46 @@ class _OneLineParser(argparse.ArgumentParser):
 def build_parser() -> argparse.ArgumentParser:
     parser = _OneLineParser(prog="python -m sandbox.studies.ab1_absorption_retest")
     parser.add_argument("--preflight", action="store_true")
+    parser.add_argument("--timing", action="store_true")
     parser.add_argument("--config")
+    parser.add_argument("--out")
+    parser.add_argument("--days", type=int, default=REAL_DAYS)
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """`--preflight --config FILE`, the only command of part 1. It does not run the registered study or write a log.
+    """`--preflight --config FILE` and `--timing --out DIR [--days N]`. Neither runs the registered study or writes a
+    log, and the timing reads no real data.
 
-    Exit 2 for any other argument, a bad config or a refused pull (one line on stderr), 1 when the config's declaration
-    hash differs from the rebuilt one (the preflight prints everything first).
+    Exit 2 for any other call, a bad argument or config or a refused pull (one line on stderr), 1 when the config's
+    declaration hash differs from the rebuilt one (the preflight prints everything first) or when the timing projects
+    more than 12 hours on six cores or more than 20 GB of artifacts (it prints everything first and says that nothing
+    starts until the research lead decides).
 
     # CHOICE: a pull that lists a period at or after the end of the sandbox's history (`ab1_stage0.RefusedInput`) is a
     # bad input like the others: exit 2 and one line.
+    # CHOICE: exactly one of `--preflight` and `--timing` is the command, `--config` belongs to the preflight and
+    # `--out` and `--days` to the timing, and a call that mixes them is refused. An artifact consistency failure prints
+    # its own message without the failure's text, which can hold a figure of a line.
     """
     try:
         args = build_parser().parse_args(argv)
-        if not args.preflight:
-            raise ValueError("--preflight with --config is the only command")
-        if not args.config:
-            raise ValueError("--preflight needs --config")
-        return run_preflight(args.config, print)
+        if args.preflight == args.timing:
+            raise ValueError("exactly one of --preflight and --timing is the command")
+        if args.preflight:
+            if not args.config:
+                raise ValueError("--preflight needs --config")
+            if args.out:
+                raise ValueError("--out belongs to --timing")
+            return run_preflight(args.config, print)
+        if not args.out:
+            raise ValueError("--timing needs --out")
+        if args.config:
+            raise ValueError("--config belongs to --preflight")
+        return run_timing(Path(args.out), args.days, print)
+    except ArtifactError:
+        print("artifact consistency check failed", file=sys.stderr)
+        return 2
     except (OSError, ValueError, runner.RunnerError, ab1_stage0.RefusedInput) as exc:
         print(f"bad input: {exc}", file=sys.stderr)
         return 2

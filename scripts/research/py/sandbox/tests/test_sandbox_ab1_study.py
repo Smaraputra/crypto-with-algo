@@ -1591,7 +1591,7 @@ def test_a_line_with_a_date_from_2025_is_refused_by_the_preflight_and_never_writ
     assert written == ["ok 2024-12-31"]
 
 
-def test_main_runs_the_preflight_only_and_exits_2_with_one_line_for_anything_else(
+def test_main_runs_the_preflight_and_exits_2_with_one_line_for_any_bad_call(
     world: dict[str, Any], tmp_path: Path, capsys: pytest.CaptureFixture[str], asked_seeds: list[int]
 ) -> None:
     path = tmp_path / "config.json"
@@ -1608,7 +1608,8 @@ def test_main_runs_the_preflight_only_and_exits_2_with_one_line_for_anything_els
         ["--preflight", "--config", str(bad)],
         ["--preflight"],
         [],
-        ["--timing", "--out", str(tmp_path / "x")],
+        ["--timing"],
+        ["--preflight", "--timing", "--out", str(tmp_path / "x")],
         ["--preflight", "--config", str(path), "--nonsense"],
     ):
         assert m.main(argv) == 2, argv
