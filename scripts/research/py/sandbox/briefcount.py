@@ -24,7 +24,15 @@ from typing import Any
 
 HEADER_LINES = 12  # the header zone: the first 12 lines of a file
 PREFIX = "Charged count:"
-LINE_RE = re.compile(r"^Charged count: (0|[1-9][0-9]*), study key ([a-z][a-z0-9_]*)$")
+LINE_RE = re.compile(r"^Charged count: (0|[1-9][0-9]{0,8}), study key ([a-z][a-z0-9_]*)$")  # at most nine digits
+# A line of the header zone that is meant as a count line but would be read as none: indented, in a list (numbered or
+# not), a quote, a table row, a bracket or a comment, in bold, italic or code marks wherever they close, in other
+# letter case, with a doubled or unusual space, with "counts", or with a character that does not print before it. The
+# rule looks at the letters alone: a header line that is not a count line and whose letters a to z, in lower case and
+# with every other character removed, begin with these twelve is refused, never skipped.
+NEAR_LETTERS = "chargedcount"
+NOT_A_LETTER_RE = re.compile(r"[^a-z]")
+BOM = "\ufeff"  # a byte order mark before line 1 is dropped, so that it cannot hide a count line
 UNRUN_SUFFIX = "_unrun"
 DRAFTS_SUFFIX = "_drafts"
 LOG_FILE = "brief-count.json"
@@ -48,6 +56,11 @@ class BriefLine:
     count: int | None
 
 
+def _letters(line: str) -> str:
+    """The letters a to z of a line, in lower case, with every other character removed."""
+    return NOT_A_LETTER_RE.sub("", line.lower())
+
+
 def _read_file(path: Path) -> BriefLine:
     if path.is_symlink() or not path.is_file():
         raise BriefCountError(f"{path.name} is a symbolic link or not a regular file")
@@ -57,8 +70,12 @@ def _read_file(path: Path) -> BriefLine:
         text = data.decode("utf-8")
     except UnicodeDecodeError as exc:
         raise BriefCountError(f"{path.name} is not valid UTF-8") from exc
-    header = [line.removesuffix("\r") for line in text.split("\n")[:HEADER_LINES]]
+    header = [line.removesuffix("\r") for line in text.removeprefix(BOM).split("\n")[:HEADER_LINES]]
+    if any("\r" in line for line in header):
+        raise BriefCountError(f"{path.name} has a carriage return inside a line of its header zone")
     count_lines = [line for line in header if line.startswith(PREFIX)]
+    if any(_letters(line).startswith(NEAR_LETTERS) for line in header if not line.startswith(PREFIX)):
+        raise BriefCountError(f"{path.name} has a header line that begins like a count line and is not one")
     if not count_lines:
         return BriefLine(path.name, digest, None, None)
     if len(count_lines) > 1:
@@ -119,6 +136,7 @@ def check(briefs_dir: Path, registered: Mapping[str, int], briefs: Mapping[str, 
         raise BriefCountError(f"brief count: folder total {folder_total} exceeds code total {code_total}")
     return {
         "rule": RULE,
+        "folder": str(Path(briefs_dir)),
         "headerLines": HEADER_LINES,
         "files": [{"name": ln.name, "sha256": ln.sha256, "key": ln.key, "count": ln.count} for ln in lines],
         "keys": keys,
@@ -149,19 +167,30 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     For the helper that starts a scan: it runs this first and keeps the output with the run, so the check is on record
     even when the scan that follows ends without a record. The text printed is the text the scan writes as
-    `brief-count.json` after a scan of the same folder with the same code. Exit 0 with the record on stdout, exit 2
-    with one line on stderr when the check refuses.
+    `brief-count.json` after a scan of the same folder, named by the same path, with the same code. The record holds
+    the folder's path as it was given, so the helper gives this command and the scan the same `--briefs-dir` text, an
+    absolute path: two spellings of one folder give two records that differ. Exit 0 with the record on stdout. Exit 2
+    with one line on stderr when the check refuses, when a file of the folder cannot be read or when the scan code or
+    one of its two tables does not load: in each of these the helper starts no scan.
     """
-    from sandbox import scan  # here and not at the top: the scan imports this module
-
     parser = argparse.ArgumentParser(prog="python -m sandbox.briefcount")
     parser.add_argument("--briefs-dir", required=True)
     args = parser.parse_args(argv)
-    registered = {name: spec.planned_cells for name, spec in scan.STUDIES.items()}
     try:
-        record = check(Path(args.briefs_dir), registered, scan.PLANNED_BRIEFS)
+        from sandbox import scan  # here and not at the top: the scan imports this module
+
+        registered = {name: spec.planned_cells for name, spec in scan.STUDIES.items()}
+        planned = dict(scan.PLANNED_BRIEFS)
+    except Exception as exc:
+        print(f"brief count refused: the scan code does not load ({type(exc).__name__})", file=sys.stderr)
+        return 2
+    try:
+        record = check(Path(args.briefs_dir), registered, planned)
     except BriefCountError as exc:
         print(f"brief count refused: {exc}".splitlines()[0], file=sys.stderr)
+        return 2
+    except OSError as exc:
+        print(f"brief count refused: the briefs folder cannot be read ({type(exc).__name__})", file=sys.stderr)
         return 2
     sys.stdout.write(record_text(record))
     return 0

@@ -72,8 +72,10 @@ def test_1_three_drafts_and_one_other_brief_pass_and_the_record_is_written_out_i
 
     record = briefcount.check(folder, {"a_study": 12}, {"b_study": 4})
 
+    assert list(record)[:3] == ["rule", "folder", "headerLines"]
     assert record == {
         "rule": RULE,
+        "folder": str(folder),
         "headerLines": 12,
         "files": [
             {"name": "a1.md", "sha256": _sha(raw["a1.md"]), "key": "a_study", "count": 10},
@@ -223,6 +225,8 @@ def test_7_a_late_second_count_line_does_not_make_a_second_count_line(tmp_path: 
         "Charged count: 12",
         "Charged count: 12, study key a_study ",
         "Charged count: 12, study key a_study.",
+        "Charged count: 1234567890, study key a_study",
+        "Charged count: " + "9" * 5000 + ", study key a_study",
     ],
 )
 def test_8_a_malformed_count_line_is_refused_and_names_the_file(tmp_path: Path, line: str) -> None:
@@ -554,3 +558,134 @@ def test_22_the_command_reads_the_tables_of_the_scan_code_and_needs_its_argument
     with pytest.raises(SystemExit) as caught:
         briefcount.main([])
     assert caught.value.code == 2 and "--briefs-dir" in capsys.readouterr().err
+
+
+# Brief 44b: a count line that would be read as none is refused, the record names its folder, the command keeps to
+# one line and exit 2.
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "  Charged count: 5, study key a_study",
+        "\tCharged count: 5, study key a_study",
+        "- Charged count: 5, study key a_study",
+        "* Charged count: 5, study key a_study",
+        "> Charged count: 5, study key a_study",
+        "## Charged count: 5, study key a_study",
+        "**Charged count:** 5, study key a_study",
+        "`Charged count: 5, study key a_study`",
+        "charged count: 5, study key a_study",
+        "CHARGED COUNT: 5, study key a_study",
+        "Charged count : 5, study key a_study",
+        "**Charged count**: 5, study key a_study",
+        "`Charged count`: 5, study key a_study",
+        "_Charged count_: 5, study key a_study",
+        "**Charged** count: 5, study key a_study",
+        "1. Charged count: 5, study key a_study",
+        "12) Charged count: 5, study key a_study",
+        "| Charged count: 5, study key a_study |",
+        "<!-- Charged count: 5, study key a_study -->",
+        "[Charged count: 5, study key a_study]",
+        "(Charged count: 5, study key a_study)",
+        "Charged  count: 5, study key a_study",
+        "Charged\u00a0count: 5, study key a_study",
+        "\u00a0Charged count: 5, study key a_study",
+        "\u200bCharged count: 5, study key a_study",
+        "\ufeffCharged count: 5, study key a_study",
+        "Charged counts: 5, study key a_study",
+        "Charged count 5, study key a_study",
+        "Charged-count: 5, study key a_study",
+    ],
+)
+def test_23_a_count_line_that_does_not_start_its_line_exactly_is_refused_and_not_skipped(
+    tmp_path: Path, line: str
+) -> None:
+    folder = tmp_path / "briefs"
+    _write(folder, "near.md", ["# A brief", "", line, FILLER])
+
+    with pytest.raises(briefcount.BriefCountError, match=r"near\.md.*begins like a count line and is not one"):
+        briefcount.read_folder(folder)
+
+
+def test_23_such_a_line_beside_a_good_count_line_is_refused_too(tmp_path: Path) -> None:
+    folder = tmp_path / "briefs"
+    _write(folder, "both.md", ["# A brief", _count(5, "a_study"), "- Charged count: 9, study key a_study"])
+
+    with pytest.raises(briefcount.BriefCountError, match=r"both\.md.*begins like a count line and is not one"):
+        briefcount.read_folder(folder)
+
+
+def test_23_prose_that_names_the_words_inside_a_line_and_a_late_line_are_not_refused(tmp_path: Path) -> None:
+    folder = tmp_path / "briefs"
+    prose = "This card carries the line `Charged count: 5, study key a_study` once."
+    _write(folder, "card.md", ["# A card", "", _count(5, "a_study"), "", prose])
+    _write(folder, "late.md", [FILLER] * 12 + ["- Charged count: 9, study key a_study"])
+    other = ["# A note", "Uncharged count: 5, study key a_study", "The charged count: 5", "Count charged: 5"]
+    _write(folder, "other.md", other)
+
+    assert [(ln.name, ln.key, ln.count) for ln in briefcount.read_folder(folder)] == [
+        ("card.md", "a_study", 5),
+        ("late.md", None, None),
+        ("other.md", None, None),
+    ]
+
+
+def test_23_the_letters_rule_reads_letters_only() -> None:
+    assert briefcount._letters("  1. **Charged\u00a0Count**: 5, study key a_study") == "chargedcountstudykeyastudy"
+    assert briefcount._letters("12 > # | 3") == ""
+    assert briefcount.NEAR_LETTERS == "chargedcount"
+
+
+def test_23_a_count_of_nine_digits_is_read(tmp_path: Path) -> None:
+    folder = tmp_path / "briefs"
+    _brief(folder, "big.md", 999999999, "a_study")
+
+    (line,) = briefcount.read_folder(folder)
+
+    assert (line.key, line.count) == ("a_study", 999999999)
+
+
+def test_23_a_byte_order_mark_before_line_1_does_not_hide_a_count_line(tmp_path: Path) -> None:
+    folder = tmp_path / "briefs"
+    folder.mkdir()
+    data = b"\xef\xbb\xbf" + (_count(7, "a_study") + "\n" + FILLER + "\n").encode("utf-8")
+    (folder / "bom.md").write_bytes(data)
+
+    (line,) = briefcount.read_folder(folder)
+
+    assert (line.key, line.count, line.sha256) == ("a_study", 7, _sha(data))
+    assert briefcount.check(folder, {}, {"a_study": 7})["folderTotal"] == 7
+    assert _refusal(folder, {}, {"a_study": 6}) == "brief count: a_study folder 7 code 6"
+
+
+def test_23_a_carriage_return_inside_a_header_line_is_refused(tmp_path: Path) -> None:
+    folder = tmp_path / "briefs"
+    folder.mkdir()
+    (folder / "cr.md").write_bytes(b"# A brief\rCharged count: 5, study key a_study\r" + FILLER.encode("utf-8"))
+
+    with pytest.raises(briefcount.BriefCountError, match=r"cr\.md.*carriage return"):
+        briefcount.read_folder(folder)
+
+
+def test_24_the_record_names_the_folder_as_it_was_given(tmp_path: Path) -> None:
+    folder = tmp_path / "briefs"
+    _brief(folder, "a.md", 3, "a_study")
+
+    assert briefcount.check(folder, {"a_study": 3}, {})["folder"] == str(folder)
+    assert briefcount.check(Path(f"{folder}/"), {"a_study": 3}, {})["folder"] == str(folder)
+
+
+def test_25_the_command_keeps_to_one_line_and_exit_2_when_a_file_cannot_be_read(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    def failing(*args: Any, **kwargs: Any) -> Any:
+        raise PermissionError("/a/path/that/must/not/be/printed")
+
+    monkeypatch.setattr(briefcount, "check", failing)
+
+    code = briefcount.main(["--briefs-dir", str(tmp_path)])
+
+    printed = capsys.readouterr()
+    assert code == 2 and printed.out == ""
+    assert printed.err == "brief count refused: the briefs folder cannot be read (PermissionError)\n"
