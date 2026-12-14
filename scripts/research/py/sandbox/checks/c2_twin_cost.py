@@ -62,6 +62,9 @@ REPORT_MODE = 0o600
 SKIP_REASONS = ("not a trial", "no row", "timeframe not loaded", "no twin books", "no series")
 QUANTILE_POINTS = (0.1, 0.25, 0.5, 0.75, 0.9)
 QUANTILE_KEYS = ("q10", "q25", "median", "q75", "q90")
+# A list of fewer values than this has no summary (None): with numpy's linear method the five points give back every
+# value of a list of up to five cells.
+SUMMARY_FLOOR = 11
 # The readers that have book cells with twin books, each with the study module whose `expected_books` names the books
 # of a line, the declaration module that holds the lines and the function of that module that gives a line its record
 # id: the three things the scan's own reader uses (`scan_x1`, `scan_xs2`, `scan_c1m`).
@@ -86,8 +89,10 @@ NOTES = (
     "A twin's cost here is its stored traded notional times the cost of a side of the day before the fill, the rate "
     "the cell's own book paid. The run's own rebuild checks a twin's weights and that its cost column is zero. "
     "A twin's stored traded notional is checked by the bound and by the exact count under checks, the exact count "
-    "only on coin-days with no missing-bar exit.",
+    "on every coin-day except the day of a missing-bar exit that is not on the last day of the panel.",
     "Both pay: the tested series plus the mean twin cost. Neither pays: the tested series plus the cell's cost.",
+    "A summary over fewer than 11 cells is not written (None), so that no single cell's figure can be read back from "
+    "it.",
 )
 NOTE_LINE_COUNTS = (
     "The counts at the line are the deflated Sharpe arithmetic on a changed series at the stored trial count. A cell "
@@ -287,25 +292,43 @@ def below_bound(weight: np.ndarray, traded: np.ndarray, growth: np.ndarray) -> i
     return int(np.count_nonzero(change > bound))
 
 
-def exact_mismatch(weight: np.ndarray, traded: np.ndarray, growth: np.ndarray, last_bar: np.ndarray) -> int:
-    """The number of (day, coin) pairs from day 1 on with no missing-bar exit on the day before or the day itself,
-    whose traded notional differs from |weight[d] - weight[d - 1] * growth[d - 1]| by more than TOLERANCE.
+def exact_mismatch(
+    weight: np.ndarray, traded: np.ndarray, growth: np.ndarray, last_bar: np.ndarray, *, ends_panel: bool
+) -> int:
+    """The number of (day, coin) pairs from day 1 on whose traded notional is not what the book's rules give.
 
     In `book.run_book` only one tranche rebuilds on a fill day and every other tranche moves by the growth of the day
-    before, so on such a pair the traded notional is exactly the weight change that the growth does not explain.
-    `last_bar[d, j]` marks the day whose booking holds the missing-bar exit of coin j: that exit is traded on day d and
-    the weight is gone from day d + 1, so a pair with `last_bar` on d - 1 or d is left out.
+    before, so the traded notional is exactly the weight change that the growth does not explain. `last_bar[d, j]`
+    marks the day whose booking holds the missing-bar exit of coin j: that exit is traded on day d and the weight is
+    gone from day d + 1. Three cases, by pair (d, j):
+
+    - `last_bar[d - 1, j]`: the coin has no bar on day d and nothing is booked for it, so the pair is a mismatch when
+      |traded[d, j]| is more than TOLERANCE.
+    - else `last_bar[d, j]` and day d is not the last row of the panel: the exit is booked on day d, and the pair is
+      left out.
+    - else: a mismatch when traded[d, j] differs from |weight[d, j] - weight[d - 1, j] * growth[d - 1, j]| by more
+      than TOLERANCE. On the last row of the panel no exit is booked, so this holds there too.
+
+    `ends_panel` is True when the slice runs to the last row of the full panel (it always does in `cell_terms`). When
+    it is False the last row of the slice is not the last row of the panel and its exit is left out.
     """
-    change = np.abs(weight[1:] - weight[:-1] * growth[:-1])
     flagged = np.asarray(last_bar, dtype=bool)
-    clear = ~(flagged[1:] | flagged[:-1])
-    differs = np.abs(traded[1:] - change) > TOLERANCE
-    return int(np.count_nonzero(differs & clear))
+    after_exit = flagged[:-1]
+    exit_day = flagged[1:].copy()
+    if ends_panel and exit_day.shape[0] > 0:
+        exit_day[-1] = False
+    change = np.abs(weight[1:] - weight[:-1] * growth[:-1])
+    differs_from_zero = np.abs(traded[1:]) > TOLERANCE
+    differs_from_change = np.abs(traded[1:] - change) > TOLERANCE
+    counted = np.where(after_exit, differs_from_zero, np.where(exit_day, False, differs_from_change))
+    return int(np.count_nonzero(counted))
 
 
 def quantiles(values: Sequence[float]) -> dict[str, float] | None:
     """The five points of `QUANTILE_POINTS` (the 10th, 25th, 50th, 75th and 90th percentile) of the values, as plain
-    floats. An empty list gives None. No minimum and no maximum is written, so no single cell's figure shows."""
+    floats. An empty list gives None. The summary of a list under `SUMMARY_FLOOR` values is None (see `summarise`),
+    because with fewer than 11 values a point from q10 to q90 can equal one cell's figure exactly. The median of an
+    odd list of 11 or more is still one unnamed cell's figure, the middle one."""
     if len(values) == 0:
         return None
     points = np.quantile(np.asarray(values, dtype=np.float64), QUANTILE_POINTS)
@@ -364,7 +387,8 @@ def cell_terms(
 
     low = max(first - 1, 0)
     own_below = below_bound(o["weight"][low:], o["traded"][low:], growth[low:])
-    own_exact = exact_mismatch(o["weight"][low:], o["traded"][low:], growth[low:], last_bar[low:])
+    # The slice always runs to the last row of the panel, where no exit is booked.
+    own_exact = exact_mismatch(o["weight"][low:], o["traded"][low:], growth[low:], last_bar[low:], ends_panel=True)
     twin_costs: list[np.ndarray] = []
     twin_traded: list[float] = []
     twin_below = 0
@@ -374,7 +398,9 @@ def cell_terms(
         twin_costs.append(cost_had_it_paid(t["traded"], cost_of_side)[index])
         twin_traded.append(float(np.mean(t["traded"][index].sum(axis=1))))
         twin_below += below_bound(t["weight"][low:], t["traded"][low:], growth[low:])
-        twin_exact += exact_mismatch(t["weight"][low:], t["traded"][low:], growth[low:], last_bar[low:])
+        twin_exact += exact_mismatch(
+            t["weight"][low:], t["traded"][low:], growth[low:], last_bar[low:], ends_panel=True
+        )
     twin_cost = np.mean(np.vstack(twin_costs), axis=0)
 
     tested = np.asarray(daily["testedNet"], dtype=np.float64)
@@ -457,6 +483,8 @@ def collect(
         if not names:
             skipped["no twin books"] += 1
             continue
+        # The study treats a missing twin group as an empty book, which cannot occur for a twin of a cell whose own book
+        # is not empty, because a twin is invested exactly when the cell is (`book.twin_books`).
         if names != twins_expected(cell.record_id):
             raise scan.ScanError("the twin books of a cell are not the ones its study expects")
         series = series_of(cell.record_id, cell.timeframe)
@@ -512,7 +540,10 @@ def stored_figures(scan_json: Path) -> dict[str, dict[str, float]]:
 
 
 def summarise(group: Sequence[CellTerms]) -> dict[str, Any]:
-    """The distribution over the cells of a group of the terms of the report, as the points of `QUANTILE_POINTS`."""
+    """The distribution over the cells of a group of the terms of the report, as the points of `QUANTILE_POINTS`.
+
+    An entry whose list of values is shorter than `SUMMARY_FLOOR` is None, whatever the number of cells of the group:
+    `cells` is written for every group."""
     own = [float(np.mean(one.own_cost)) for one in group]
     twin = [float(np.mean(one.twin_cost)) for one in group]
     entries: dict[str, list[float]] = {
@@ -526,7 +557,10 @@ def summarise(group: Sequence[CellTerms]) -> dict[str, Any]:
         "shiftBothPayAnnual": [(one.sharpe_both - one.sharpe_stored) * ANNUAL for one in group],
         "shiftNeitherPaysAnnual": [(one.sharpe_neither - one.sharpe_stored) * ANNUAL for one in group],
     }
-    return {"cells": len(group), **{key: quantiles(values) for key, values in entries.items()}}
+    return {
+        "cells": len(group),
+        **{key: quantiles(values) if len(values) >= SUMMARY_FLOOR else None for key, values in entries.items()},
+    }
 
 
 # 6. The counts at the line

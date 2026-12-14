@@ -25,7 +25,7 @@ from test_sandbox_a3_implied_count import FORBIDDEN_NAMES, names_used
 from test_sandbox_scan_x1 import cut_registry, planted_run, root
 
 from r4 import stats as r4_stats
-from sandbox import book, scan, x1_cells
+from sandbox import book, scan, synth, x1_cells
 from sandbox.checks import c2_twin_cost as c2
 
 # The fixtures of the cut X1 run, imported by name so that pytest finds them here (`root` is a fresh copy of the run's
@@ -213,32 +213,45 @@ def test_below_bound_counts_a_weight_move_that_no_trade_explains() -> None:
     assert unexplained == 1
 
 
-def test_exact_mismatch_counts_a_traded_notional_that_differs_from_the_weight_change_except_around_an_exit() -> None:
+def test_exact_mismatch_counts_a_traded_notional_that_differs_from_the_weight_change_by_the_three_cases() -> None:
     ones = np.ones((3, 1))
     flat = np.array([[0.5], [0.5], [0.5]])
+    none = np.zeros((3, 1), bool)
     # Day 1 trades 0.3 while the weight stays at 0.5: the change is 0, the traded notional is too large by 0.3.
     too_large = np.array([[0.0], [0.3], [0.0]])
+    quiet = np.zeros((3, 1))
+    # Day 2 (the last row of the panel) trades 0.3 while the weight stays at 0.5.
+    large_on_last = np.array([[0.0], [0.0], [0.3]])
     bar_on_day_1 = np.array([[False], [True], [False]])
     bar_on_day_0 = np.array([[True], [False], [False]])
+    bar_on_day_2 = np.array([[False], [False], [True]])
     # Growth of 1.1 on day 0: 0.5 becomes 0.55 on day 1, so the unexplained change is |0.55 - 0.55| = 0.
     grown = c2.exact_mismatch(
-        np.array([[0.5], [0.55], [0.55]]), np.zeros((3, 1)), np.array([[1.1], [1.0], [1.0]]), np.zeros((3, 1), bool)
+        np.array([[0.5], [0.55], [0.55]]), quiet, np.array([[1.1], [1.0], [1.0]]), none, ends_panel=True
     )
     # The same book with 0.1 traded on day 1: |0.1 - 0| = 0.1 is more than the tolerance.
     traded_for_nothing = c2.exact_mismatch(
         np.array([[0.5], [0.55], [0.55]]),
         np.array([[0.0], [0.1], [0.0]]),
         np.array([[1.1], [1.0], [1.0]]),
-        np.zeros((3, 1), bool),
+        none,
+        ends_panel=True,
     )
 
-    assert c2.exact_mismatch(flat, too_large, ones, np.zeros((3, 1), bool)) == 1
+    # No exit: day 1 differs by 0.3 (one pair), day 2 trades 0 against a change of 0.
+    assert c2.exact_mismatch(flat, too_large, ones, none, ends_panel=True) == 1
     # The bound cannot see it: 0.3 traded is above the zero change.
     assert c2.below_bound(flat, too_large, ones) == 0
-    # A missing-bar exit on day 1 leaves out day 1 (the day itself) and day 2 (the day after it). One on day 0 leaves
-    # out day 1.
-    assert c2.exact_mismatch(flat, too_large, ones, bar_on_day_1) == 0
-    assert c2.exact_mismatch(flat, too_large, ones, bar_on_day_0) == 0
+    # Case 2, an exit on day 1 (not the last row): day 1 is left out. Case 1 on day 2 (last_bar on day 1): 0 traded.
+    assert c2.exact_mismatch(flat, too_large, ones, bar_on_day_1, ends_panel=True) == 0
+    # Case 1, last_bar on day 0: the coin has no bar on day 1, so the 0.3 traded on it is a mismatch. With nothing
+    # traded the same pair is clear, and day 2 passes the identity (0 against |0.5 - 0.5| = 0).
+    assert c2.exact_mismatch(flat, too_large, ones, bar_on_day_0, ends_panel=True) == 1
+    assert c2.exact_mismatch(flat, quiet, ones, bar_on_day_0, ends_panel=True) == 0
+    # The last row: last_bar on day 2 is no exit when the slice ends the panel, so the identity applies there (0.3
+    # against 0 is one mismatch), and it is an exit that is left out when the slice does not end the panel.
+    assert c2.exact_mismatch(flat, large_on_last, ones, bar_on_day_2, ends_panel=True) == 1
+    assert c2.exact_mismatch(flat, large_on_last, ones, bar_on_day_2, ends_panel=False) == 0
     assert grown == 0
     assert traded_for_nothing == 1
 
@@ -409,53 +422,76 @@ def _terms(
     )
 
 
+def _twelve_cells() -> list[c2.CellTerms]:
+    """Cell i (0 to 11) has an own cost of i basis points a day and, for i from 1, a twin cost of 2 i basis points, own
+    traded 0.5 and twin traded 1.0, a stored Sharpe of 0.01 i, both-pay 0.01 more and neither-pays 0.01 less. Cell 0 is
+    free: no own cost, no own traded, a twin cost of 10 basis points and twin traded 0.2."""
+    cells = []
+    for i in range(12):
+        free = i == 0
+        cells.append(
+            _terms(
+                own_cost=[i * 1e-4, i * 1e-4],
+                twin_cost=[1e-3, 1e-3] if free else [2 * i * 1e-4, 2 * i * 1e-4],
+                own_traded=0.0 if free else 0.5,
+                twin_traded=0.2 if free else 1.0,
+                stored=0.01 * i,
+                both=0.01 * i + 0.01,
+                neither=0.01 * i - 0.01,
+            )
+        )
+    return cells
+
+
 def test_summarise_leaves_a_cell_with_zero_own_cost_out_of_the_ratio_and_keeps_it_elsewhere() -> None:
-    paying = _terms(
-        own_cost=[0.001, 0.001],
-        twin_cost=[0.002, 0.002],
-        own_traded=0.5,
-        twin_traded=1.0,
-        stored=0.05,
-        both=0.06,
-        neither=0.04,
-    )
-    free = _terms(
-        own_cost=[0.0, 0.0],
-        twin_cost=[0.001, 0.001],
-        own_traded=0.0,
-        twin_traded=0.2,
-        stored=0.02,
-        both=0.03,
-        neither=0.01,
-    )
+    cells = _twelve_cells()
 
-    out = c2.summarise([paying, free])
+    out = c2.summarise(cells)
 
-    assert list(out) == SUMMARY_KEYS and out["cells"] == 2
-    # Two values a, b with a < b: the point p is a + p (b - a), at position p * (n - 1) = p.
-    # Own cost a day in basis points: 0.001 * 1e4 = 10 and 0, so a = 0 and b = 10: 1.0, 2.5, 5.0, 7.5 and 9.0.
-    # Twin: 0.002 * 1e4 = 20 and 0.001 * 1e4 = 10, so a = 10 and b = 20: 11.0, 12.5, 15.0, 17.5 and 19.0.
-    assert out["ownCostADayBp"] == pytest.approx({"q10": 1.0, "q25": 2.5, "median": 5.0, "q75": 7.5, "q90": 9.0})
-    assert out["twinCostADayBp"] == pytest.approx({"q10": 11.0, "q25": 12.5, "median": 15.0, "q75": 17.5, "q90": 19.0})
+    assert list(out) == SUMMARY_KEYS and out["cells"] == 12
+    # 12 values a_0 < ... < a_11: the point p is read at position p * 11, so q10 at 1.1, q25 at 2.75, the median at 5.5,
+    # q75 at 8.25 and q90 at 9.9, interpolated linearly between the two values around it.
+    # Own cost a day in basis points: i * 1e-4 * 1e4 = i, so the value at position x is x: 1.1, 2.75, 5.5, 8.25, 9.9.
+    assert out["ownCostADayBp"] == pytest.approx({"q10": 1.1, "q25": 2.75, "median": 5.5, "q75": 8.25, "q90": 9.9})
+    # Twin: 2 i for i from 1 and 10 for cell 0, sorted 2, 4, 6, 8, 10, 10, 12, 14, 16, 18, 20, 22 (values at positions 0
+    # to 11). Position 1.1: 4 + 0.1 * 2 = 4.2. Position 2.75: 6 + 0.75 * 2 = 7.5. Position 5.5: 10 + 0.5 * 2 = 11.0.
+    # Position 8.25: 16 + 0.25 * 2 = 16.5. Position 9.9: 18 + 0.9 * 2 = 19.8.
+    assert out["twinCostADayBp"] == pytest.approx({"q10": 4.2, "q25": 7.5, "median": 11.0, "q75": 16.5, "q90": 19.8})
     assert not {"min", "max"} & set(out["ownCostADayBp"])
-    # The free cell has no own cost and no own traded: its ratios are left out, only the paying cell's 2 remains.
+    # The free cell has no own cost and no own traded: its ratios are left out, the other 11 are all 2 (twin 2 i over
+    # own i, and 1.0 over 0.5), so 11 values are enough for a summary.
     assert out["twinOverOwnCost"] == pytest.approx(dict.fromkeys(c2.QUANTILE_KEYS, 2.0))
     assert out["twinOverOwnTraded"] == pytest.approx(dict.fromkeys(c2.QUANTILE_KEYS, 2.0))
-    # Sharpe figures keep both cells, annual factor sqrt(365).
-    # The points of two values a < b are a + 0.1 (b - a) and a + 0.9 (b - a). Stored: a = 0.02 and b = 0.05, so q10 is
-    # 0.02 + 0.1 * 0.03 = 0.023 and q90 is 0.02 + 0.9 * 0.03 = 0.047. Both pay: a = 0.03 and b = 0.06, so q10 is
-    # 0.03 + 0.003 = 0.033. Neither pays: a = 0.01 and b = 0.04, so q90 is 0.01 + 0.027 = 0.037.
-    assert out["sharpeStoredAnnual"]["q10"] == pytest.approx(0.023 * ANNUAL)
-    assert out["sharpeStoredAnnual"]["q90"] == pytest.approx(0.047 * ANNUAL)
-    assert out["sharpeBothPayAnnual"]["q10"] == pytest.approx(0.033 * ANNUAL)
-    assert out["sharpeNeitherPaysAnnual"]["q90"] == pytest.approx(0.037 * ANNUAL)
-    # Shifts: 0.06 - 0.05 and 0.03 - 0.02 are both 0.01, 0.04 - 0.05 and 0.01 - 0.02 are both -0.01.
+    # Sharpe figures keep all 12 cells, annual factor sqrt(365). Stored: 0.01 i, so the value at position x is 0.01 x:
+    # q10 at 1.1 is 0.011 and q90 at 9.9 is 0.099. Both pay: 0.01 i + 0.01, so q10 is 0.021. Neither pays:
+    # 0.01 i - 0.01, so q90 is 0.089.
+    assert out["sharpeStoredAnnual"]["q10"] == pytest.approx(0.011 * ANNUAL)
+    assert out["sharpeStoredAnnual"]["q90"] == pytest.approx(0.099 * ANNUAL)
+    assert out["sharpeBothPayAnnual"]["q10"] == pytest.approx(0.021 * ANNUAL)
+    assert out["sharpeNeitherPaysAnnual"]["q90"] == pytest.approx(0.089 * ANNUAL)
+    # Shifts: (0.01 i + 0.01) - 0.01 i is 0.01 and (0.01 i - 0.01) - 0.01 i is -0.01 for every cell.
     assert out["shiftBothPayAnnual"] == pytest.approx(dict.fromkeys(c2.QUANTILE_KEYS, 0.01 * ANNUAL))
     assert out["shiftNeitherPaysAnnual"] == pytest.approx(dict.fromkeys(c2.QUANTILE_KEYS, -0.01 * ANNUAL))
 
-    alone = c2.summarise([free])
-    assert alone["cells"] == 1 and alone["twinOverOwnCost"] is None and alone["twinOverOwnTraded"] is None
-    assert alone["ownCostADayBp"] is not None
+
+def test_summarise_writes_none_for_a_list_of_fewer_than_eleven_values_and_the_cells_all_the_same() -> None:
+    cells = _twelve_cells()
+
+    # Eleven cells (1 to 11) give eleven values everywhere: a summary of each. Eleven cells (0 to 10) give eleven
+    # values everywhere but the two ratios, whose list leaves out the free cell 0 (10 own-cost ratios) and cell 0's
+    # own traded of 0 (10 traded ratios): those two are None, the rest are written.
+    eleven = c2.summarise(cells[1:])
+    assert eleven["cells"] == 11 and all(eleven[key] is not None for key in SUMMARY_KEYS[1:])
+    with_free = c2.summarise(cells[:11])
+    assert with_free["cells"] == 11
+    assert with_free["twinOverOwnCost"] is None and with_free["twinOverOwnTraded"] is None
+    assert all(with_free[key] is not None for key in SUMMARY_KEYS[1:] if not key.startswith("twinOverOwn"))
+    # Ten cells: every summary is None and the number of cells is still written. So are one cell and none.
+    ten = c2.summarise(cells[1:11])
+    assert ten["cells"] == 10 and all(ten[key] is None for key in SUMMARY_KEYS[1:])
+    assert list(ten) == SUMMARY_KEYS
+    alone = c2.summarise([cells[0]])
+    assert alone["cells"] == 1 and all(alone[key] is None for key in SUMMARY_KEYS[1:])
     empty = c2.summarise([])
     assert empty["cells"] == 0 and all(empty[key] is None for key in SUMMARY_KEYS[1:])
 
@@ -572,7 +608,11 @@ def test_build_report_with_no_cell_has_the_keys_in_order_and_empty_checks() -> N
     }
     assert list(report["checks"]) == CHECK_KEYS
     assert report["all"] == c2.summarise([]) == report["positiveNet"]
-    assert len(report["notes"]) == 3
+    assert len(report["notes"]) == 4 and report["notes"] == list(c2.NOTES)
+    assert report["notes"][3] == (
+        "A summary over fewer than 11 cells is not written (None), so that no single cell's figure can be read back "
+        "from it."
+    )
 
 
 # On the planted X1 run
@@ -637,8 +677,11 @@ def test_the_command_writes_a_report_with_mode_600_and_prints_the_path_and_one_l
     assert payload["twinBooks"] == sum(len(book.stale_lags(cell)) for cell in (sx.CELL_UP, sx.CELL_DOWN))
     assert payload["skippedCells"] == dict.fromkeys(c2.SKIP_REASONS, 0)
     assert list(payload["skippedCells"]) == list(c2.SKIP_REASONS)
+    # Two cells are fewer than the floor of 11, so no entry has a summary, and the number of cells is still written.
     assert list(payload["all"]) == SUMMARY_KEYS and payload["all"]["cells"] == 2
+    assert all(payload["all"][key] is None for key in SUMMARY_KEYS[1:])
     assert list(payload["positiveNet"]) == SUMMARY_KEYS
+    assert all(payload["positiveNet"][key] is None for key in SUMMARY_KEYS[1:])
     assert sorted(path.name for path in tmp_path.iterdir()) == ["out", "scan.json", "twin.json"]
 
 
@@ -719,8 +762,108 @@ def test_the_twin_cost_and_traded_notional_equal_what_the_engine_gives_a_twin_th
         assert len(twins_built) == len(lags)
         for engine_book in (own_built, *twins_built):
             assert (
-                c2.exact_mismatch(engine_book.W[low:], engine_book.traded[low:], growth[low:], prep.last_bar[low:]) == 0
+                c2.exact_mismatch(
+                    engine_book.W[low:],
+                    engine_book.traded[low:],
+                    growth[low:],
+                    prep.last_bar[low:],
+                    ends_panel=True,
+                )
+                == 0
             )
+
+
+# A hand-made panel of 14 coins over 300 days from 2023-01-01 (day number 19,358), with no random number. Coin j has a
+# daily log return of 0.002 (j - 6) + 0.01 sin(0.9 t + 1.3 j) from day t, open = the close of the day before, except
+# that three coins are made extreme so that the `ret` score of L = 1 puts them in the first and last quintile of the
+# book whenever they have a bar: the delisted coin (drift +0.06, the top), the late coin (+0.04, the second) and the
+# gapped coin (-0.06, the bottom). The others reach at most 0.014 + 0.01 and at least -0.012 - 0.01, so no other coin
+# is above 0.024 or below -0.022. Bars: the delisted coin has its last bar on day 199 (2023-07-19), the late coin its
+# first on day 90 (2023-04-01, so it is ranked from 2023-05-01), the gapped coin has no bar on day 125 (2023-05-06).
+HOLEY_DAYS = 300
+HOLEY_COINS = 14
+HOLEY_FIRST_DAY = 19_358
+HOLEY_DELISTED, HOLEY_LAST_BAR = 3, 199
+HOLEY_LATE, HOLEY_LISTED = 10, 90
+HOLEY_GAPPED, HOLEY_GAP = 7, 125
+
+
+def _holey_panel() -> book.Panel:
+    shape = (HOLEY_DAYS, HOLEY_COINS)
+    t = np.arange(HOLEY_DAYS, dtype=np.float64)[:, None]
+    j = np.arange(HOLEY_COINS, dtype=np.float64)[None, :]
+    drift = np.broadcast_to(0.002 * (j - 6.0), shape).copy()
+    drift[:, HOLEY_DELISTED] = 0.06
+    drift[:, HOLEY_LATE] = 0.04
+    drift[:, HOLEY_GAPPED] = -0.06
+    close = np.exp(np.cumsum(drift + 0.01 * np.sin(0.9 * t + 1.3 * j), axis=0))
+    opens = np.vstack([np.ones((1, HOLEY_COINS)), close[:-1]])
+    has = np.ones(shape, dtype=bool)
+    has[HOLEY_LAST_BAR + 1 :, HOLEY_DELISTED] = False
+    has[:HOLEY_LISTED, HOLEY_LATE] = False
+    has[HOLEY_GAP, HOLEY_GAPPED] = False
+    quote = np.tile(1000.0 * (1.0 + np.arange(HOLEY_COINS)), (HOLEY_DAYS, 1))
+
+    def present(values: np.ndarray) -> np.ndarray:
+        return np.where(has, values, np.nan)
+
+    return book.Panel(
+        days=(HOLEY_FIRST_DAY + np.arange(HOLEY_DAYS, dtype=np.int64)) * DAY_MS,
+        symbols=synth.symbol_names(HOLEY_COINS),
+        open=present(opens),
+        high=present(np.maximum(opens, close) * 1.001),
+        low=present(np.minimum(opens, close) * 0.999),
+        close=present(close),
+        volume=present(quote / close),
+        quote_volume=present(quote),
+    )
+
+
+def test_the_exact_count_is_zero_on_engine_books_with_tranches_a_delisting_a_late_listing_and_a_gap() -> None:
+    panel = _holey_panel()
+    prep = x1_cells.prepare_panel(panel, {})
+    cell = book.Cell("ret", 1, 0, "mom", 7, 30, "q5", 0)
+    own, twins = book.twin_books(
+        panel,
+        prep.R,
+        prep.last_bar,
+        prep.score(cell.signal, cell.L, cell.S),
+        prep.rank,
+        prep.cost50,
+        prep.rate_open,
+        prep.rate_intraday,
+        cell=cell,
+    )
+    growth = 1.0 + np.where(np.isfinite(prep.R), prep.R, 0.0)
+    # The slice the command uses: from the day before the series starts, to the last row of the panel.
+    low = max(book.build_series(own, twins).start - 1, 0)
+    last_bar = prep.last_bar[low:]
+    rows = len(panel.days) - low
+
+    # More than one tranche (H = 7), three twin books, and a book that trades and pays a cost.
+    assert cell.H == 7 and len(twins) == 3 and own.cost[low:].sum() > 0 and own.traded[low:].sum() > 0
+    # The late coin has no bar before its day and is held after it. The delisted coin has its last bar on day 199, is
+    # held on it (a long, weight above 0) and has no weight and nothing traded on day 200. The gapped coin is the same
+    # on day 124 and day 125 (a short, weight below 0).
+    assert not np.isfinite(panel.open[:HOLEY_LISTED, HOLEY_LATE]).any() and (own.W[:, HOLEY_LATE] != 0.0).any()
+    assert own.W[HOLEY_LAST_BAR, HOLEY_DELISTED] > 0.0
+    assert own.W[HOLEY_LAST_BAR + 1, HOLEY_DELISTED] == 0.0 and own.traded[HOLEY_LAST_BAR + 1, HOLEY_DELISTED] == 0.0
+    assert own.W[HOLEY_GAP - 1, HOLEY_GAPPED] < 0.0
+    assert own.W[HOLEY_GAP, HOLEY_GAPPED] == 0.0 and own.traded[HOLEY_GAP, HOLEY_GAPPED] == 0.0
+    # Of the coin-days of the slice with `last_bar` that are not on the last row of the panel, the coins are exactly the
+    # delisted one and the gapped one, and a later coin-day of each is in the slice (the rows after the day).
+    marked = [(int(d), int(c)) for d, c in np.argwhere(last_bar) if d < rows - 1]
+    assert {c for _, c in marked} == {HOLEY_DELISTED, HOLEY_GAPPED}
+    assert (HOLEY_LAST_BAR - low, HOLEY_DELISTED) in marked and (HOLEY_GAP - 1 - low, HOLEY_GAPPED) in marked
+    assert all(d + 1 < rows for d, _ in marked)
+
+    for one in (own, *twins):
+        # The engine booked a missing-bar exit inside the slice, which the identity alone cannot explain.
+        assert one.exits[low:].sum() > 0
+        args = (one.W[low:], one.traded[low:], growth[low:])
+        assert c2.exact_mismatch(*args, last_bar, ends_panel=True) == 0
+        # With no exit marked the same books do not satisfy the identity, so the exclusion is needed.
+        assert c2.exact_mismatch(*args, np.zeros_like(last_bar), ends_panel=True) > 0
 
 
 def test_with_line_counts_the_report_holds_the_counts_and_the_fourth_note_and_without_it_neither(
@@ -736,13 +879,13 @@ def test_with_line_counts_the_report_holds_the_counts_and_the_fourth_note_and_wi
     assert plain_code == 0 and code == 0 and err == "" and out == f"{other}\ntwin cost written\n"
     without = json.loads(plain.read_text(encoding="utf-8"))
     payload = json.loads(with_counts.read_text(encoding="utf-8"))
-    assert "lineCounts" not in without and len(without["notes"]) == 3 and NOTE_4 not in without["notes"]
+    assert "lineCounts" not in without and len(without["notes"]) == 4 and NOTE_4 not in without["notes"]
     assert list(payload) == [*REPORT_KEYS[:-1], "lineCounts", "notes"]
     counts = payload["lineCounts"]
     assert list(counts) == LINE_KEYS
     assert counts["line"] == 0.95 and counts["cellsRead"] == 2
     assert counts["probabilityMaxAbsDiff"] is not None and counts["probabilityMaxAbsDiff"] <= 1e-12
-    assert payload["notes"][3] == NOTE_4 and payload["notes"][:3] == without["notes"]
+    assert payload["notes"][4] == NOTE_4 and payload["notes"][:4] == without["notes"]
     # The stored count: the cells of the record with a positive mean net and a stored probability at the line or above.
     expected = 0
     for cell in record["cells"]:
@@ -785,6 +928,8 @@ def test_a_twin_row_with_a_cost_makes_the_command_refuse_and_write_no_report(
     assert code == 2 and out == ""
     assert err.startswith("twin cost refused: ") and err.count("\n") == 1
     assert "the cost column of a twin book" in err
+    # The study's own message, not the command's ("is not zero"): this pins which check fired.
+    assert "must be zero" in err
     assert "does not match its hash" not in err
     assert not report.exists()
 
@@ -814,9 +959,9 @@ def test_a_twin_with_a_doubled_traded_notional_is_seen_by_the_exact_count_and_no
     start = len(panel.days) - before[sx.ID_UP].days
     rows = c2.Stored(run_dir).book(sx.ID_UP, twin)
     grid = c2.dense(panel.days, panel.symbols, rows, ("traded",))["traded"]
-    # A coin-day of the twin that the command checks (from the day `start` on), that traded, with no missing-bar exit on
-    # it or on the day before. `clear[i]` is the pair of day i + 1.
-    clear = (grid[1:] > 0.0) & ~last_bar[1:] & ~last_bar[:-1]
+    # A coin-day of the twin that the command checks (from the day `start` on), that traded a clear amount, with no
+    # missing-bar exit on it or on the day before. `clear[i]` is the pair of day i + 1.
+    clear = (grid[1:] > 1e-6) & ~last_bar[1:] & ~last_bar[:-1]
     clear[: max(start - 1, 0)] = False
     assert clear.any()
     pick_day, pick_coin = (int(value) for value in np.argwhere(clear)[0])
@@ -844,23 +989,29 @@ def test_a_twin_with_a_doubled_traded_notional_is_seen_by_the_exact_count_and_no
 
 
 def test_a_cell_whose_twin_books_are_not_the_ones_its_study_expects_is_refused(
-    root: Path, monkeypatch: pytest.MonkeyPatch
+    root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    real = c2.Stored.twin_names
+    record = _scan_record(root)
+    lags = book.stale_lags(sx.CELL_UP)
+    twin = f"twin-{lags[0]}"
+    assert c2.Stored(sx._run_dir(root)).twin_names(sx.ID_UP) == tuple(f"twin-{lag}" for lag in lags) and len(lags) > 1
 
-    def one_twin_short(self: c2.Stored, record_id: str) -> tuple[str, ...]:
-        names = real(self, record_id)
-        return names[:-1] if record_id == sx.ID_UP else names
+    def other_name(table: pa.Table) -> pa.Table:
+        return sx._set_column(table, "book", np.full(len(table), "twin-9999", dtype=object))
 
-    market, run_dir, series_of, cells, judged = c2.load_run(root, STUDY, _run_id(root))
-    assert len(real(c2.Stored(run_dir), sx.ID_UP)) > 1
-    # The study's own rebuild of a line reads no rows for a missing group and compares them with the rebuilt book, so
-    # a file that lacks a twin group is refused there before the command's check is reached. The stored file is kept
-    # whole here and the command's reading of the twin names is the one that comes up short.
-    monkeypatch.setattr(c2.Stored, "twin_names", one_twin_short)
+    # One twin group of the cell is stored under `twin-9999`, a whole-number lag that the study does not expect. The
+    # artifact hash is kept in step, so the run still verifies and loads: the study's reader does not check the weights
+    # groups against the expected books on load. The command's own check runs before `series_of`, so it is the one that
+    # refuses.
+    _rewrite_group(root, sx.ID_UP, twin, other_name)
+    names = c2.Stored(sx._run_dir(root)).twin_names(sx.ID_UP)
+    assert "twin-9999" in names and twin not in names
 
-    with pytest.raises(scan.ScanError, match="the twin books of a cell are not the ones its study expects"):
-        c2.collect(market, run_dir, series_of, cells, judged, STUDY)
+    code, out, err, report = _command(root, tmp_path, capsys, record=record)
+
+    assert code == 2 and out == ""
+    assert err == "twin cost refused: the twin books of a cell are not the ones its study expects\n"
+    assert not report.exists()
 
 
 def test_the_expected_twin_names_are_the_lags_of_the_cell_and_a_study_without_a_list_is_refused() -> None:
@@ -869,8 +1020,10 @@ def test_the_expected_twin_names_are_the_lags_of_the_cell_and_a_study_without_a_
     assert expected(sx.ID_UP) == tuple(f"twin-{lag}" for lag in book.stale_lags(sx.CELL_UP))
     with pytest.raises(scan.ScanError, match="is not a line of its study"):
         expected("no-such-line")
-    with pytest.raises(scan.ScanError, match="the study has no list of expected books"):
-        c2.expected_twin_names("m1_atlas")
+    # `m1_atlas` has no reader, `t1_time_series` has one but no entry in `STUDY_MODULES`: both are refused the same way.
+    for study in ("m1_atlas", "t1_time_series"):
+        with pytest.raises(scan.ScanError, match="the study has no list of expected books"):
+            c2.expected_twin_names(study)
 
 
 def _refused(code: int, out: str, err: str) -> None:
