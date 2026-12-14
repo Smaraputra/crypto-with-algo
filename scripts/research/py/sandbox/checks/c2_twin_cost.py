@@ -91,8 +91,8 @@ NOTES = (
     "A twin's stored traded notional is checked by the bound and by the exact count under checks, the exact count "
     "on every coin-day except the day of a missing-bar exit that is not on the last day of the panel.",
     "Both pay: the tested series plus the mean twin cost. Neither pays: the tested series plus the cell's cost.",
-    "A summary over fewer than 11 cells is not written (None), so that no single cell's figure can be read back from "
-    "it.",
+    "A summary over fewer than 11 cells is not written (None). A point whose position p(n - 1) is a whole number "
+    "(for 11 values q10, the median and q90) is still one unnamed cell's figure, and no cell is named.",
 )
 NOTE_LINE_COUNTS = (
     "The counts at the line are the deflated Sharpe arithmetic on a changed series at the stored trial count. A cell "
@@ -327,8 +327,9 @@ def exact_mismatch(
 def quantiles(values: Sequence[float]) -> dict[str, float] | None:
     """The five points of `QUANTILE_POINTS` (the 10th, 25th, 50th, 75th and 90th percentile) of the values, as plain
     floats. An empty list gives None. The summary of a list under `SUMMARY_FLOOR` values is None (see `summarise`),
-    because with fewer than 11 values a point from q10 to q90 can equal one cell's figure exactly. The median of an
-    odd list of 11 or more is still one unnamed cell's figure, the middle one."""
+    because with fewer than 11 values a point from q10 to q90 can equal one cell's figure exactly. At 11 values or
+    more, a point whose position p(n - 1) is a whole number (for 11 values q10, the median and q90, for 21 all five)
+    is still one unnamed cell's figure."""
     if len(values) == 0:
         return None
     points = np.quantile(np.asarray(values, dtype=np.float64), QUANTILE_POINTS)

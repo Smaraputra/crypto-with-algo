@@ -609,9 +609,12 @@ def test_build_report_with_no_cell_has_the_keys_in_order_and_empty_checks() -> N
     assert list(report["checks"]) == CHECK_KEYS
     assert report["all"] == c2.summarise([]) == report["positiveNet"]
     assert len(report["notes"]) == 4 and report["notes"] == list(c2.NOTES)
+    assert report["notes"][1].endswith(
+        "on every coin-day except the day of a missing-bar exit that is not on the last day of the panel."
+    )
     assert report["notes"][3] == (
-        "A summary over fewer than 11 cells is not written (None), so that no single cell's figure can be read back "
-        "from it."
+        "A summary over fewer than 11 cells is not written (None). A point whose position p(n - 1) is a whole number "
+        "(for 11 values q10, the median and q90) is still one unnamed cell's figure, and no cell is named."
     )
 
 
