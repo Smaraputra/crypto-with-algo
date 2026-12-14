@@ -35,12 +35,13 @@ import math
 import os
 import sys
 import tempfile
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import numpy as np
+import pandas as pd
 import pyarrow.parquet as pq
 
 from r4 import stats as r4_stats
@@ -59,19 +60,39 @@ LINE = 0.95
 ANNUAL = math.sqrt(365)
 REPORT_MODE = 0o600
 SKIP_REASONS = ("not a trial", "no row", "timeframe not loaded", "no twin books", "no series")
-QUANTILE_POINTS = (0.0, 0.25, 0.5, 0.75, 1.0)
-QUANTILE_KEYS = ("min", "q25", "median", "q75", "max")
+QUANTILE_POINTS = (0.1, 0.25, 0.5, 0.75, 0.9)
+QUANTILE_KEYS = ("q10", "q25", "median", "q75", "q90")
+# The readers that have book cells with twin books, each with the study module whose `expected_books` names the books
+# of a line, the declaration module that holds the lines and the function of that module that gives a line its record
+# id: the three things the scan's own reader uses (`scan_x1`, `scan_xs2`, `scan_c1m`).
+STUDY_MODULES = {
+    scan.X1_READER: ("sandbox.studies.x1_cross_section", "sandbox.x1_declaration", "sandbox.book", "cell_id"),
+    scan.XS2_READER: (
+        "sandbox.studies.xs2_flow_activity",
+        "sandbox.xs2_declaration",
+        "sandbox.xs2_declaration",
+        "line_id",
+    ),
+    scan.C1M_READER: (
+        "sandbox.studies.c1m_carry_positioning",
+        "sandbox.c1m_declaration",
+        "sandbox.c1m_declaration",
+        "line_id",
+    ),
+}
 NOTES = (
     "Description of a closed run. It scores no cell again as a verdict, charges no trial, names no cell and cannot "
     "revive or nominate one.",
     "A twin's cost here is its stored traded notional times the cost of a side of the day before the fill, the rate "
     "the cell's own book paid. The run's own rebuild checks a twin's weights and that its cost column is zero. "
-    "Nothing checks a twin's stored traded notional except the bound counted under checks.",
+    "A twin's stored traded notional is checked by the bound and by the exact count under checks, the exact count "
+    "only on coin-days with no missing-bar exit.",
     "Both pay: the tested series plus the mean twin cost. Neither pays: the tested series plus the cell's cost.",
 )
 NOTE_LINE_COUNTS = (
-    "The counts at the line are the deflated Sharpe arithmetic on a changed series at the stored trial count. They "
-    "decide nothing: the closed verdicts stand."
+    "The counts at the line are the deflated Sharpe arithmetic on a changed series at the stored trial count. A cell "
+    "is counted only when the mean of its stored net, after its own costs, is above zero, in every view. They decide "
+    "nothing: the closed verdicts stand."
 )
 
 
@@ -202,7 +223,7 @@ class Stored:
         table = self._weights_file.read_row_group(group, columns=["day", "symbol", "weight", "traded", "cost"])
         out: dict[str, np.ndarray] = {
             "day": np.asarray(table.column("day").to_numpy(), dtype=np.int64),
-            "symbol": np.array(table.column("symbol").to_pylist(), dtype=object),
+            "symbol": np.asarray(table.column("symbol").to_numpy(zero_copy_only=False), dtype=object),
         }
         for column in ("weight", "traded", "cost"):
             out[column] = np.asarray(table.column(column).to_numpy(), dtype=np.float64)
@@ -224,8 +245,7 @@ def dense(
     offset = days - int(panel_days[0])
     if bool(np.any(offset % DAY_MS != 0)) or bool(np.any(offset < 0)) or bool(np.any(offset >= t_len * DAY_MS)):
         raise scan.ScanError("a stored row names a day outside the panel")
-    position = {str(symbol): index for index, symbol in enumerate(symbols)}
-    coin = np.array([position.get(str(symbol), -1) for symbol in columns["symbol"]], dtype=np.int64)
+    coin = np.asarray(pd.Index(list(symbols)).get_indexer(columns["symbol"]), dtype=np.int64)
     if bool(np.any(coin < 0)):
         raise scan.ScanError("a stored row names a coin outside the panel")
     day = offset // DAY_MS
@@ -267,8 +287,25 @@ def below_bound(weight: np.ndarray, traded: np.ndarray, growth: np.ndarray) -> i
     return int(np.count_nonzero(change > bound))
 
 
+def exact_mismatch(weight: np.ndarray, traded: np.ndarray, growth: np.ndarray, last_bar: np.ndarray) -> int:
+    """The number of (day, coin) pairs from day 1 on with no missing-bar exit on the day before or the day itself,
+    whose traded notional differs from |weight[d] - weight[d - 1] * growth[d - 1]| by more than TOLERANCE.
+
+    In `book.run_book` only one tranche rebuilds on a fill day and every other tranche moves by the growth of the day
+    before, so on such a pair the traded notional is exactly the weight change that the growth does not explain.
+    `last_bar[d, j]` marks the day whose booking holds the missing-bar exit of coin j: that exit is traded on day d and
+    the weight is gone from day d + 1, so a pair with `last_bar` on d - 1 or d is left out.
+    """
+    change = np.abs(weight[1:] - weight[:-1] * growth[:-1])
+    flagged = np.asarray(last_bar, dtype=bool)
+    clear = ~(flagged[1:] | flagged[:-1])
+    differs = np.abs(traded[1:] - change) > TOLERANCE
+    return int(np.count_nonzero(differs & clear))
+
+
 def quantiles(values: Sequence[float]) -> dict[str, float] | None:
-    """The five points of `QUANTILE_POINTS` of the values, as plain floats. An empty list gives None."""
+    """The five points of `QUANTILE_POINTS` (the 10th, 25th, 50th, 75th and 90th percentile) of the values, as plain
+    floats. An empty list gives None. No minimum and no maximum is written, so no single cell's figure shows."""
     if len(values) == 0:
         return None
     points = np.quantile(np.asarray(values, dtype=np.float64), QUANTILE_POINTS)
@@ -286,6 +323,8 @@ class CellTerms:
     twin_traded: float
     own_below_bound: int
     twin_below_bound: int
+    own_exact_mismatch: int
+    twin_exact_mismatch: int
     twins: int
     sharpe_stored: float
     sharpe_both: float
@@ -299,6 +338,7 @@ def cell_terms(
     symbols: Sequence[str],
     cost_of_side: np.ndarray,
     growth: np.ndarray,
+    last_bar: np.ndarray,
     daily: Mapping[str, np.ndarray],
     own: Mapping[str, np.ndarray],
     twins: Sequence[Mapping[str, np.ndarray]],
@@ -324,14 +364,17 @@ def cell_terms(
 
     low = max(first - 1, 0)
     own_below = below_bound(o["weight"][low:], o["traded"][low:], growth[low:])
+    own_exact = exact_mismatch(o["weight"][low:], o["traded"][low:], growth[low:], last_bar[low:])
     twin_costs: list[np.ndarray] = []
     twin_traded: list[float] = []
     twin_below = 0
+    twin_exact = 0
     for twin in twins:
         t = dense(panel_days, symbols, twin, ("weight", "traded"))
         twin_costs.append(cost_had_it_paid(t["traded"], cost_of_side)[index])
         twin_traded.append(float(np.mean(t["traded"][index].sum(axis=1))))
         twin_below += below_bound(t["weight"][low:], t["traded"][low:], growth[low:])
+        twin_exact += exact_mismatch(t["weight"][low:], t["traded"][low:], growth[low:], last_bar[low:])
     twin_cost = np.mean(np.vstack(twin_costs), axis=0)
 
     tested = np.asarray(daily["testedNet"], dtype=np.float64)
@@ -345,6 +388,8 @@ def cell_terms(
         twin_traded=float(np.mean(twin_traded)),
         own_below_bound=own_below,
         twin_below_bound=twin_below,
+        own_exact_mismatch=own_exact,
+        twin_exact_mismatch=twin_exact,
         twins=len(twins),
         sharpe_stored=r4_stats.per_period_sharpe(tested),
         sharpe_both=r4_stats.per_period_sharpe(tested + twin_cost),
@@ -356,18 +401,45 @@ def cell_terms(
 # 4. The loop
 
 
+def expected_twin_names(study: str) -> Callable[[str], tuple[str, ...]]:
+    """A function from the record id of a line to the twin books that its study expects, sorted by lag.
+
+    It calls `expected_books` of the study module that goes with the reader of the registered study, on the line that
+    the declaration of the study gives the record id: the function and the lines the scan's own reader uses.
+    """
+    spec = scan.STUDIES.get(study)
+    entry = STUDY_MODULES.get(spec.reader) if spec is not None and spec.reader else None
+    if entry is None:
+        raise scan.ScanError("the study has no list of expected books, and this command reads only the studies that do")
+    study_module, declaration_module, id_module, id_name = entry
+    expected_books = importlib.import_module(study_module).expected_books
+    id_of = getattr(importlib.import_module(id_module), id_name)
+    lines = {id_of(line): line for line in importlib.import_module(declaration_module).trial_lines()}
+
+    def twins_of(record_id: str) -> tuple[str, ...]:
+        line = lines.get(record_id)
+        if line is None:
+            raise scan.ScanError("a cell with twin books is not a line of its study")
+        names = [name for name in expected_books(line) if name.startswith(TWIN_PREFIX)]
+        return tuple(sorted(names, key=lambda name: int(name[len(TWIN_PREFIX) :])))
+
+    return twins_of
+
+
 def collect(
     market: Any,
     run_dir: Path,
     series_of: Any,
     cells: Sequence[Any],
     judged: Mapping[str, Mapping[str, Any]],
+    study: str,
 ) -> tuple[dict[str, CellTerms], dict[str, int]]:
     """The terms of every delay-0 cell that has twin books, by record id, and the counts of the skipped cells."""
     prepared = market.prepared
     panel = prepared.panel
     growth = 1.0 + np.where(np.isfinite(prepared.R), prepared.R, 0.0)
     stored = Stored(run_dir)
+    twins_expected = expected_twin_names(study)
     terms: dict[str, CellTerms] = {}
     skipped = dict.fromkeys(SKIP_REASONS, 0)
     for cell in cells:
@@ -385,6 +457,8 @@ def collect(
         if not names:
             skipped["no twin books"] += 1
             continue
+        if names != twins_expected(cell.record_id):
+            raise scan.ScanError("the twin books of a cell are not the ones its study expects")
         series = series_of(cell.record_id, cell.timeframe)
         if not series.has_series:
             skipped["no series"] += 1
@@ -398,6 +472,7 @@ def collect(
             panel.symbols,
             prepared.cost50,
             growth,
+            prepared.last_bar,
             daily,
             stored.book(cell.record_id, BOOK_CELL),
             [stored.book(cell.record_id, name) for name in names],
@@ -437,7 +512,7 @@ def stored_figures(scan_json: Path) -> dict[str, dict[str, float]]:
 
 
 def summarise(group: Sequence[CellTerms]) -> dict[str, Any]:
-    """The distribution over the cells of a group of the terms of the report."""
+    """The distribution over the cells of a group of the terms of the report, as the points of `QUANTILE_POINTS`."""
     own = [float(np.mean(one.own_cost)) for one in group]
     twin = [float(np.mean(one.twin_cost)) for one in group]
     entries: dict[str, list[float]] = {
@@ -476,13 +551,20 @@ def _probability(series: np.ndarray, trials: int) -> float:
 
 
 def line_counts(terms: Mapping[str, CellTerms], figures: Mapping[str, Mapping[str, float]]) -> dict[str, Any]:
-    """Counts of the cells with a positive net that reach the line under the stored series and the two changed ones."""
+    """Counts of the cells with a positive net that reach the line under the stored series and the two changed ones.
+
+    A cell has a positive net when the mean of its stored `net`, after its own costs, is above zero. That holds in all
+    three views, because item 6 of the signed rule needs a positive mean after costs: a cell that loses after its own
+    costs is no candidate in any view. A cell with no entry in `figures` is counted apart.
+    """
     reached = {"stored": 0, "bothPay": 0, "neitherPays": 0}
     read = 0
+    without = 0
     worst: float | None = None
     for record_id, one in terms.items():
         figure = figures.get(record_id)
         if figure is None:
+            without += 1
             continue
         read += 1
         trials = int(figure["numTrials"])
@@ -500,7 +582,13 @@ def line_counts(terms: Mapping[str, CellTerms], figures: Mapping[str, Mapping[st
                 worst = gap if worst is None else max(worst, gap)
             if one.positive_net and not math.isnan(probability) and probability >= LINE:
                 reached[key] += 1
-    return {"line": LINE, "cellsRead": read, "probabilityMaxAbsDiff": worst, **reached}
+    return {
+        "line": LINE,
+        "cellsRead": read,
+        "cellsWithoutStoredFigure": without,
+        "probabilityMaxAbsDiff": worst,
+        **reached,
+    }
 
 
 # `build_report` has a parameter of the same name as the function above.
@@ -531,6 +619,8 @@ def build_report(
             "ownCostMaxAbsDiff": max((one.own_cost_diff for one in cells), default=0.0),
             "ownTradedBelowBound": sum(one.own_below_bound for one in cells),
             "twinTradedBelowBound": sum(one.twin_below_bound for one in cells),
+            "ownTradedExactMismatch": sum(one.own_exact_mismatch for one in cells),
+            "twinTradedExactMismatch": sum(one.twin_exact_mismatch for one in cells),
             "cellsInScanRecord": len(in_record),
             "observedSharpeMaxAbsDiff": max(gaps) if gaps else None,
         },
@@ -577,7 +667,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         study, run_id = read_scan_record(scan_json)
         check_report_path(out_root, report)
         market, run_dir, series_of, cells, judged = load_run(out_root, study, run_id)
-        terms, skipped = collect(market, run_dir, series_of, cells, judged)
+        terms, skipped = collect(market, run_dir, series_of, cells, judged, study)
         figures = stored_figures(scan_json)
         payload = build_report(study, run_id, terms, skipped, figures, args.line_counts)
         write_report(report, payload)

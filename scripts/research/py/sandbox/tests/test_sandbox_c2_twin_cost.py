@@ -1,9 +1,9 @@
 """Tests for `sandbox.checks.c2_twin_cost`, the twin cost of the book cells of a closed run (build brief 47, draft 2).
 
 SANDBOX, exploration, no claim. Two kinds of test. The arithmetic (`dense`, `cost_had_it_paid`, `below_bound`,
-`cell_terms`, `quantiles`, `summarise`, `line_counts`) runs on fixed arrays written out here, with the expected values
-as literals and the arithmetic in a comment. The loader and the command run on the synthetic X1 run of
-`test_sandbox_scan_x1.py`, whose fixtures are imported. No test draws a random number and none uses a seed.
+`exact_mismatch`, `cell_terms`, `quantiles`, `summarise`, `line_counts`) runs on fixed arrays written out here, with
+the expected values as literals and the arithmetic in a comment. The loader and the command run on the synthetic X1
+run of `test_sandbox_scan_x1.py`, whose fixtures are imported. No test draws a random number and none uses a seed.
 """
 
 from __future__ import annotations
@@ -55,6 +55,8 @@ CHECK_KEYS = [
     "ownCostMaxAbsDiff",
     "ownTradedBelowBound",
     "twinTradedBelowBound",
+    "ownTradedExactMismatch",
+    "twinTradedExactMismatch",
     "cellsInScanRecord",
     "observedSharpeMaxAbsDiff",
 ]
@@ -70,10 +72,19 @@ SUMMARY_KEYS = [
     "shiftBothPayAnnual",
     "shiftNeitherPaysAnnual",
 ]
-LINE_KEYS = ["line", "cellsRead", "probabilityMaxAbsDiff", "stored", "bothPay", "neitherPays"]
+LINE_KEYS = [
+    "line",
+    "cellsRead",
+    "cellsWithoutStoredFigure",
+    "probabilityMaxAbsDiff",
+    "stored",
+    "bothPay",
+    "neitherPays",
+]
 NOTE_4 = (
-    "The counts at the line are the deflated Sharpe arithmetic on a changed series at the stored trial count. They "
-    "decide nothing: the closed verdicts stand."
+    "The counts at the line are the deflated Sharpe arithmetic on a changed series at the stored trial count. A cell "
+    "is counted only when the mean of its stored net, after its own costs, is above zero, in every view. They decide "
+    "nothing: the closed verdicts stand."
 )
 DRAWING_CALLS = {"default_rng", "RandomState", "seed", "SeedSequence", "Generator"}
 
@@ -202,6 +213,36 @@ def test_below_bound_counts_a_weight_move_that_no_trade_explains() -> None:
     assert unexplained == 1
 
 
+def test_exact_mismatch_counts_a_traded_notional_that_differs_from_the_weight_change_except_around_an_exit() -> None:
+    ones = np.ones((3, 1))
+    flat = np.array([[0.5], [0.5], [0.5]])
+    # Day 1 trades 0.3 while the weight stays at 0.5: the change is 0, the traded notional is too large by 0.3.
+    too_large = np.array([[0.0], [0.3], [0.0]])
+    bar_on_day_1 = np.array([[False], [True], [False]])
+    bar_on_day_0 = np.array([[True], [False], [False]])
+    # Growth of 1.1 on day 0: 0.5 becomes 0.55 on day 1, so the unexplained change is |0.55 - 0.55| = 0.
+    grown = c2.exact_mismatch(
+        np.array([[0.5], [0.55], [0.55]]), np.zeros((3, 1)), np.array([[1.1], [1.0], [1.0]]), np.zeros((3, 1), bool)
+    )
+    # The same book with 0.1 traded on day 1: |0.1 - 0| = 0.1 is more than the tolerance.
+    traded_for_nothing = c2.exact_mismatch(
+        np.array([[0.5], [0.55], [0.55]]),
+        np.array([[0.0], [0.1], [0.0]]),
+        np.array([[1.1], [1.0], [1.0]]),
+        np.zeros((3, 1), bool),
+    )
+
+    assert c2.exact_mismatch(flat, too_large, ones, np.zeros((3, 1), bool)) == 1
+    # The bound cannot see it: 0.3 traded is above the zero change.
+    assert c2.below_bound(flat, too_large, ones) == 0
+    # A missing-bar exit on day 1 leaves out day 1 (the day itself) and day 2 (the day after it). One on day 0 leaves
+    # out day 1.
+    assert c2.exact_mismatch(flat, too_large, ones, bar_on_day_1) == 0
+    assert c2.exact_mismatch(flat, too_large, ones, bar_on_day_0) == 0
+    assert grown == 0
+    assert traded_for_nothing == 1
+
+
 # 6. cell_terms on a hand case
 
 # Four panel days, two coins. The series is the last three days (indices 1 to 3), so the books are stored from day 0.
@@ -210,6 +251,7 @@ PANEL_DAYS = _days(4)
 SERIES_DAYS = _days(3, 1)
 COST_OF_SIDE = np.array([[0.001, 0.002], [0.0015, 0.0025], [0.002, 0.003], [0.0025, 0.0035]])
 GROWTH = np.ones((4, 2))
+LAST_BAR = np.zeros((4, 2), dtype=bool)
 OWN = _rows(
     [
         (0, "AAA", 0.5, 0.5),
@@ -269,7 +311,9 @@ def _daily(net: list[float]) -> dict[str, np.ndarray]:
 
 
 def _terms_of_hand_case(net: list[float]) -> c2.CellTerms:
-    return c2.cell_terms(SERIES_DAYS, PANEL_DAYS, SYMBOLS, COST_OF_SIDE, GROWTH, _daily(net), OWN, [TWIN_A, TWIN_B])
+    return c2.cell_terms(
+        SERIES_DAYS, PANEL_DAYS, SYMBOLS, COST_OF_SIDE, GROWTH, LAST_BAR, _daily(net), OWN, [TWIN_A, TWIN_B]
+    )
 
 
 def test_cell_terms_on_a_hand_case_gives_the_cost_the_cell_paid_the_twin_cost_and_the_three_sharpes() -> None:
@@ -285,6 +329,10 @@ def test_cell_terms_on_a_hand_case_gives_the_cost_the_cell_paid_the_twin_cost_an
     assert out.twin_traded == pytest.approx(0.075, abs=1e-15)
     # Every weight move is explained by a trade booked that day or the day before.
     assert out.own_below_bound == 0 and out.twin_below_bound == 0
+    # With growth 1 the weight change of each coin-day equals its traded notional, for the cell and for both twins
+    # (day 1 to 3: cell AAA 0.1, 0.3, 0 and BBB 0, 0.25, 0.2 against the weights 0.5, 0.6, 0.3, 0.3 and -0.5, -0.5,
+    # -0.25, -0.05, and likewise for the twins).
+    assert out.own_exact_mismatch == 0 and out.twin_exact_mismatch == 0
     # The series: the stored tested series, plus the twin cost, plus the cell's own cost.
     assert out.tested == pytest.approx(TESTED, abs=1e-15, rel=0)
     assert out.sharpe_stored == pytest.approx(r4_stats.per_period_sharpe([0.004, -0.002, 0.003]), abs=1e-12)
@@ -303,11 +351,13 @@ def test_cell_terms_refuses_a_twin_with_a_cost_other_days_and_an_empty_list_of_t
     good = _daily([0.002, -0.001, 0.003])
 
     with pytest.raises(scan.ScanError, match="the cost column of a twin book is not zero"):
-        c2.cell_terms(SERIES_DAYS, PANEL_DAYS, SYMBOLS, COST_OF_SIDE, GROWTH, good, OWN, [TWIN_A, paying])
+        c2.cell_terms(SERIES_DAYS, PANEL_DAYS, SYMBOLS, COST_OF_SIDE, GROWTH, LAST_BAR, good, OWN, [TWIN_A, paying])
     with pytest.raises(scan.ScanError, match="hold other days"):
-        c2.cell_terms(SERIES_DAYS, PANEL_DAYS, SYMBOLS, COST_OF_SIDE, GROWTH, other_days, OWN, [TWIN_A, TWIN_B])
+        c2.cell_terms(
+            SERIES_DAYS, PANEL_DAYS, SYMBOLS, COST_OF_SIDE, GROWTH, LAST_BAR, other_days, OWN, [TWIN_A, TWIN_B]
+        )
     with pytest.raises(scan.ScanError, match="a cell with twin books has none"):
-        c2.cell_terms(SERIES_DAYS, PANEL_DAYS, SYMBOLS, COST_OF_SIDE, GROWTH, good, OWN, [])
+        c2.cell_terms(SERIES_DAYS, PANEL_DAYS, SYMBOLS, COST_OF_SIDE, GROWTH, LAST_BAR, good, OWN, [])
 
 
 # 8. quantiles
@@ -315,7 +365,12 @@ def test_cell_terms_refuses_a_twin_with_a_cost_other_days_and_an_empty_list_of_t
 
 def test_quantiles_of_an_empty_list_is_none_and_of_one_to_five_the_five_points() -> None:
     assert c2.quantiles([]) is None
-    assert c2.quantiles([1, 2, 3, 4, 5]) == {"min": 1.0, "q25": 2.0, "median": 3.0, "q75": 4.0, "max": 5.0}
+    # Linear interpolation at position p * (n - 1) = 4 p of the sorted values 1 to 5, whose value at position i is
+    # i + 1: p = 0.1 gives position 0.4 and 1.4, 0.25 gives position 1 and 2, 0.5 gives 3, 0.75 gives position 3 and
+    # 4, 0.9 gives position 3.6 and 4.6. No minimum and no maximum is among the keys.
+    points = c2.quantiles([1, 2, 3, 4, 5])
+    assert list(points or {}) == ["q10", "q25", "median", "q75", "q90"] == list(c2.QUANTILE_KEYS)
+    assert points == pytest.approx({"q10": 1.4, "q25": 2.0, "median": 3.0, "q75": 4.0, "q90": 4.6})
     assert all(type(value) is float for value in c2.quantiles([1, 2, 3, 4, 5]).values())  # type: ignore[union-attr]
 
 
@@ -344,6 +399,8 @@ def _terms(
         twin_traded=twin_traded,
         own_below_bound=0,
         twin_below_bound=0,
+        own_exact_mismatch=0,
+        twin_exact_mismatch=0,
         twins=3,
         sharpe_stored=stored,
         sharpe_both=both,
@@ -375,17 +432,23 @@ def test_summarise_leaves_a_cell_with_zero_own_cost_out_of_the_ratio_and_keeps_i
     out = c2.summarise([paying, free])
 
     assert list(out) == SUMMARY_KEYS and out["cells"] == 2
-    # Own cost a day in basis points: 0.001 * 1e4 = 10 and 0. Twin: 0.002 * 1e4 = 20 and 10.
-    assert out["ownCostADayBp"] == pytest.approx({"min": 0.0, "q25": 2.5, "median": 5.0, "q75": 7.5, "max": 10.0})
-    assert out["twinCostADayBp"] == pytest.approx({"min": 10.0, "q25": 12.5, "median": 15.0, "q75": 17.5, "max": 20.0})
+    # Two values a, b with a < b: the point p is a + p (b - a), at position p * (n - 1) = p.
+    # Own cost a day in basis points: 0.001 * 1e4 = 10 and 0, so a = 0 and b = 10: 1.0, 2.5, 5.0, 7.5 and 9.0.
+    # Twin: 0.002 * 1e4 = 20 and 0.001 * 1e4 = 10, so a = 10 and b = 20: 11.0, 12.5, 15.0, 17.5 and 19.0.
+    assert out["ownCostADayBp"] == pytest.approx({"q10": 1.0, "q25": 2.5, "median": 5.0, "q75": 7.5, "q90": 9.0})
+    assert out["twinCostADayBp"] == pytest.approx({"q10": 11.0, "q25": 12.5, "median": 15.0, "q75": 17.5, "q90": 19.0})
+    assert not {"min", "max"} & set(out["ownCostADayBp"])
     # The free cell has no own cost and no own traded: its ratios are left out, only the paying cell's 2 remains.
     assert out["twinOverOwnCost"] == pytest.approx(dict.fromkeys(c2.QUANTILE_KEYS, 2.0))
     assert out["twinOverOwnTraded"] == pytest.approx(dict.fromkeys(c2.QUANTILE_KEYS, 2.0))
     # Sharpe figures keep both cells, annual factor sqrt(365).
-    assert out["sharpeStoredAnnual"]["min"] == pytest.approx(0.02 * ANNUAL)
-    assert out["sharpeStoredAnnual"]["max"] == pytest.approx(0.05 * ANNUAL)
-    assert out["sharpeBothPayAnnual"]["min"] == pytest.approx(0.03 * ANNUAL)
-    assert out["sharpeNeitherPaysAnnual"]["max"] == pytest.approx(0.04 * ANNUAL)
+    # The points of two values a < b are a + 0.1 (b - a) and a + 0.9 (b - a). Stored: a = 0.02 and b = 0.05, so q10 is
+    # 0.02 + 0.1 * 0.03 = 0.023 and q90 is 0.02 + 0.9 * 0.03 = 0.047. Both pay: a = 0.03 and b = 0.06, so q10 is
+    # 0.03 + 0.003 = 0.033. Neither pays: a = 0.01 and b = 0.04, so q90 is 0.01 + 0.027 = 0.037.
+    assert out["sharpeStoredAnnual"]["q10"] == pytest.approx(0.023 * ANNUAL)
+    assert out["sharpeStoredAnnual"]["q90"] == pytest.approx(0.047 * ANNUAL)
+    assert out["sharpeBothPayAnnual"]["q10"] == pytest.approx(0.033 * ANNUAL)
+    assert out["sharpeNeitherPaysAnnual"]["q90"] == pytest.approx(0.037 * ANNUAL)
     # Shifts: 0.06 - 0.05 and 0.03 - 0.02 are both 0.01, 0.04 - 0.05 and 0.01 - 0.02 are both -0.01.
     assert out["shiftBothPayAnnual"] == pytest.approx(dict.fromkeys(c2.QUANTILE_KEYS, 0.01 * ANNUAL))
     assert out["shiftNeitherPaysAnnual"] == pytest.approx(dict.fromkeys(c2.QUANTILE_KEYS, -0.01 * ANNUAL))
@@ -446,6 +509,8 @@ def test_line_counts_counts_the_positive_net_cells_that_reach_the_line_under_eac
     assert list(out) == LINE_KEYS
     assert out["line"] == 0.95 == c2.LINE
     assert out["cellsRead"] == 4
+    # Cell "e" has no entry in the figures: it is counted apart and read nowhere else.
+    assert out["cellsWithoutStoredFigure"] == 1
     assert out["probabilityMaxAbsDiff"] is not None and out["probabilityMaxAbsDiff"] <= 1e-12
     assert figures["a"]["probability"] >= 0.95 > figures["c"]["probability"]
     # stored: a. bothPay: a and b. neitherPays: a and c.
@@ -453,6 +518,7 @@ def test_line_counts_counts_the_positive_net_cells_that_reach_the_line_under_eac
     assert c2.line_counts(cells, {}) == {
         "line": 0.95,
         "cellsRead": 0,
+        "cellsWithoutStoredFigure": 5,
         "probabilityMaxAbsDiff": None,
         "stored": 0,
         "bothPay": 0,
@@ -499,6 +565,8 @@ def test_build_report_with_no_cell_has_the_keys_in_order_and_empty_checks() -> N
         "ownCostMaxAbsDiff": 0.0,
         "ownTradedBelowBound": 0,
         "twinTradedBelowBound": 0,
+        "ownTradedExactMismatch": 0,
+        "twinTradedExactMismatch": 0,
         "cellsInScanRecord": 0,
         "observedSharpeMaxAbsDiff": None,
     }
@@ -583,6 +651,7 @@ def test_the_checks_of_the_report_hold_on_the_planted_run(
     assert code == 0 and list(checks) == CHECK_KEYS
     assert checks["ownCostMaxAbsDiff"] <= 1e-12
     assert checks["ownTradedBelowBound"] == 0 and checks["twinTradedBelowBound"] == 0
+    assert checks["ownTradedExactMismatch"] == 0 and checks["twinTradedExactMismatch"] == 0
     assert checks["cellsInScanRecord"] == 2
     assert checks["observedSharpeMaxAbsDiff"] is not None and checks["observedSharpeMaxAbsDiff"] <= 1e-12
 
@@ -591,9 +660,10 @@ def test_the_twin_cost_and_traded_notional_equal_what_the_engine_gives_a_twin_th
     root: Path, prep: x1_cells.Prepared
 ) -> None:
     market, run_dir, series_of, cells, judged = c2.load_run(root, STUDY, _run_id(root))
-    terms, skipped = c2.collect(market, run_dir, series_of, cells, judged)
+    terms, skipped = c2.collect(market, run_dir, series_of, cells, judged, STUDY)
     stored = c2.Stored(run_dir)
     panel = prep.panel
+    growth = 1.0 + np.where(np.isfinite(prep.R), prep.R, 0.0)
 
     assert sorted(terms) == sorted(IDS) and skipped == dict.fromkeys(c2.SKIP_REASONS, 0)
     for cell in (sx.CELL_UP, sx.CELL_DOWN):
@@ -631,6 +701,26 @@ def test_the_twin_cost_and_traded_notional_equal_what_the_engine_gives_a_twin_th
         for name, one in zip(names, built, strict=True):
             traded = c2.dense(panel.days, panel.symbols, stored.book(record_id, name), ("traded",))["traded"]
             np.testing.assert_allclose(traded[start - 1 :], one.traded[start - 1 :], rtol=0, atol=1e-12)
+
+        # The exact check holds on the engine's own books, the cell's and each twin's, on the slice the command uses
+        # (from the day before the series on).
+        low = max(start - 1, 0)
+        own_built, twins_built = book.twin_books(
+            panel,
+            prep.R,
+            prep.last_bar,
+            score,
+            prep.rank,
+            prep.cost50,
+            prep.rate_open,
+            prep.rate_intraday,
+            cell=cell,
+        )
+        assert len(twins_built) == len(lags)
+        for engine_book in (own_built, *twins_built):
+            assert (
+                c2.exact_mismatch(engine_book.W[low:], engine_book.traded[low:], growth[low:], prep.last_bar[low:]) == 0
+            )
 
 
 def test_with_line_counts_the_report_holds_the_counts_and_the_fourth_note_and_without_it_neither(
@@ -679,21 +769,34 @@ def test_a_twin_row_with_a_cost_makes_the_command_refuse_and_write_no_report(
     root: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
     record = _scan_record(root)
-    run_dir = sx._run_dir(root)
-    path = run_dir / "weights.parquet"
     twin = f"twin-{book.stale_lags(sx.CELL_UP)[0]}"
-    group = sx._group_of(path, sx.ID_UP, twin)
 
-    def edit(g: int, table: pa.Table) -> pa.Table:
-        if g != group:
-            return table
+    def change(table: pa.Table) -> pa.Table:
         values = table.column("cost").to_numpy().copy()
         values[len(values) // 2] += 0.01
         return sx._set_column(table, "cost", values)
 
-    sx._rewrite(path, edit)
-    # The artifact hash of the file is listed in the result file of the run: keep it in step with the new bytes, so
-    # that the run still verifies and the refusal is the command's own.
+    _rewrite_group(root, sx.ID_UP, twin, change)
+
+    code, out, err, report = _command(root, tmp_path, capsys, record=record)
+
+    # The study's own rebuild refuses first, through `_check_cost_column`, so the command's own check of the cost
+    # column of a twin is not reached through `main` in this case.
+    assert code == 2 and out == ""
+    assert err.startswith("twin cost refused: ") and err.count("\n") == 1
+    assert "the cost column of a twin book" in err
+    assert "does not match its hash" not in err
+    assert not report.exists()
+
+
+def _rewrite_group(root: Path, record_id: str, name: str, change: Any) -> None:
+    """Rewrite one (cell, book) group of `weights.parquet` with `change(table)` and keep the artifact hash of the file
+    in the result file of the run in step with the new bytes, so that the run still verifies."""
+    run_dir = sx._run_dir(root)
+    path = run_dir / "weights.parquet"
+    group = sx._group_of(path, record_id, name)
+
+    sx._rewrite(path, lambda g, table: change(table) if g == group else table)
     result_path = run_dir / scan.RESULT_FILE
     result = json.loads(result_path.read_text(encoding="utf-8"))
     (entry,) = [one for one in result["artifacts"] if one["path"] == "weights.parquet"]
@@ -701,12 +804,73 @@ def test_a_twin_row_with_a_cost_makes_the_command_refuse_and_write_no_report(
     entry["bytes"] = path.stat().st_size
     result_path.write_text(json.dumps(result), encoding="utf-8")
 
-    code, out, err, report = _command(root, tmp_path, capsys, record=record)
 
-    assert code == 2 and out == ""
-    assert err.startswith("twin cost refused: ") and err.count("\n") == 1
-    assert "does not match its hash" not in err
-    assert not report.exists()
+def test_a_twin_with_a_doubled_traded_notional_is_seen_by_the_exact_count_and_not_by_the_bound(root: Path) -> None:
+    market, run_dir, series_of, cells, judged = c2.load_run(root, STUDY, _run_id(root))
+    twin = f"twin-{book.stale_lags(sx.CELL_UP)[0]}"
+    panel, last_bar = market.prepared.panel, market.prepared.last_bar
+    before, _ = c2.collect(market, run_dir, series_of, cells, judged, STUDY)
+    assert before[sx.ID_UP].twin_exact_mismatch == 0
+    start = len(panel.days) - before[sx.ID_UP].days
+    rows = c2.Stored(run_dir).book(sx.ID_UP, twin)
+    grid = c2.dense(panel.days, panel.symbols, rows, ("traded",))["traded"]
+    # A coin-day of the twin that the command checks (from the day `start` on), that traded, with no missing-bar exit on
+    # it or on the day before. `clear[i]` is the pair of day i + 1.
+    clear = (grid[1:] > 0.0) & ~last_bar[1:] & ~last_bar[:-1]
+    clear[: max(start - 1, 0)] = False
+    assert clear.any()
+    pick_day, pick_coin = (int(value) for value in np.argwhere(clear)[0])
+    target_day = int(panel.days[pick_day + 1])
+    target_symbol = str(panel.symbols[pick_coin])
+
+    def change(table: pa.Table) -> pa.Table:
+        hit = (np.asarray(table.column("day").to_numpy()) == target_day) & (
+            np.asarray(table.column("symbol").to_numpy(zero_copy_only=False), dtype=object) == target_symbol
+        )
+        assert int(hit.sum()) == 1
+        values = table.column("traded").to_numpy().copy()
+        values[hit] *= 2.0
+        return sx._set_column(table, "traded", values)
+
+    _rewrite_group(root, sx.ID_UP, twin, change)
+    market, run_dir, series_of, cells, judged = c2.load_run(root, STUDY, _run_id(root))
+
+    after, _ = c2.collect(market, run_dir, series_of, cells, judged, STUDY)
+
+    # The doubled notional is above the weight change, which the bound (a lower bound on the notional) cannot see.
+    assert after[sx.ID_UP].twin_exact_mismatch >= 1
+    assert after[sx.ID_UP].twin_below_bound == 0
+    assert after[sx.ID_UP].own_exact_mismatch == 0
+
+
+def test_a_cell_whose_twin_books_are_not_the_ones_its_study_expects_is_refused(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = c2.Stored.twin_names
+
+    def one_twin_short(self: c2.Stored, record_id: str) -> tuple[str, ...]:
+        names = real(self, record_id)
+        return names[:-1] if record_id == sx.ID_UP else names
+
+    market, run_dir, series_of, cells, judged = c2.load_run(root, STUDY, _run_id(root))
+    assert len(real(c2.Stored(run_dir), sx.ID_UP)) > 1
+    # The study's own rebuild of a line reads no rows for a missing group and compares them with the rebuilt book, so
+    # a file that lacks a twin group is refused there before the command's check is reached. The stored file is kept
+    # whole here and the command's reading of the twin names is the one that comes up short.
+    monkeypatch.setattr(c2.Stored, "twin_names", one_twin_short)
+
+    with pytest.raises(scan.ScanError, match="the twin books of a cell are not the ones its study expects"):
+        c2.collect(market, run_dir, series_of, cells, judged, STUDY)
+
+
+def test_the_expected_twin_names_are_the_lags_of_the_cell_and_a_study_without_a_list_is_refused() -> None:
+    expected = c2.expected_twin_names(STUDY)
+
+    assert expected(sx.ID_UP) == tuple(f"twin-{lag}" for lag in book.stale_lags(sx.CELL_UP))
+    with pytest.raises(scan.ScanError, match="is not a line of its study"):
+        expected("no-such-line")
+    with pytest.raises(scan.ScanError, match="the study has no list of expected books"):
+        c2.expected_twin_names("m1_atlas")
 
 
 def _refused(code: int, out: str, err: str) -> None:
@@ -764,7 +928,7 @@ def test_a_cell_without_twin_groups_is_counted_apart_and_its_series_is_not_built
         built.append(record_id)
         return series_of(record_id, timeframe)
 
-    terms, skipped = c2.collect(market, run_dir, spy, cells, judged)
+    terms, skipped = c2.collect(market, run_dir, spy, cells, judged, STUDY)
 
     assert built == [sx.ID_UP] and list(terms) == [sx.ID_UP]
     assert skipped == {**dict.fromkeys(c2.SKIP_REASONS, 0), "no twin books": 1}
