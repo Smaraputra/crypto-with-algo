@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Docs: trader-ops notes for the verdict audit's case B9
+- The skill states that the paper books and the demo follower are a check of the engine and the order path and produce no evidence for or against any rule, and that any unhalt of `trader-live` waits for a rule that passes a registered test (owner rulings of 2026-12-14).
+
 ### Changed: signed-in pages get their session from the server render
 - **Why:** every signed-in page asked `/api/auth/session` from the browser before anything that depends on the session could start (the admin panels and the admin links of the shell). From the owner's connection that is one extra round trip of 0.56 to 1.1 s on every full page load (measured 2026-12-11), and until it answered an admin saw the non-admin shell.
 - **Change:** the dashboard layout already reads the session on the server for the consent gate. It now hands it to the session provider (`SessionScope`), which then starts as loaded, so nothing waits for a session request.
