@@ -2153,8 +2153,9 @@ export const RESEARCH_CATALOG: readonly ResearchEntry[] = [
     research: [
       'Discovered that selection metrics based on per-period Sharpe ratio inherently penalize banded rebalancing in favor of smooth continuous rebalancing.',
       'Closed the backtest track on this dataset by the pre-registered verdict.',
-      'The 1d rows were computed while one funding settlement per bar was charged, a two-thirds undercharge, fixed in code but not re-run, while the 4h rows are unaffected (scripts/research/exposure-gates.ts near line 33).',
-      'band = 0 won at 4h 6 of 6 and at 1d 5 of 6, so the grid effectively tested no band (scripts/research/exposure-gates.ts line 44).',
+      'The 1d rows were computed while one funding settlement per bar was charged, a two-thirds undercharge, fixed in code but not re-run, while the 4h rows are unaffected (scripts/research/exposure-gates.ts near line 36).',
+      'band = 0 won at 4h 6 of 6 and at 1d 5 of 6, so the grid effectively tested no band (scripts/research/exposure-gates.ts line 47).',
+      'Audit B8 (2026-12-14) corrects the cause: on ten coins each tanh target is divided by 10 and every book starts flat, so the cells with band 0.1, 0.25 or 0.5 could never open a position or be selected. Band 0 was forced, not preferred by a biased metric. The track-wide closing is unsafe, and the positioningZ fail stands for the bandless tanh book only (scripts/research/exposure-gates.ts line 26).',
     ],
     references: [
       {
@@ -2178,7 +2179,7 @@ export const RESEARCH_CATALOG: readonly ResearchEntry[] = [
       label: '36 grid cells per run, six runs',
       source: {
         path: 'scripts/research/exposure-walk-forward.ts',
-        line: 82,
+        line: 88,
         match: 'EXPOSURE_GRID_CELL_COUNT',
       },
     },
