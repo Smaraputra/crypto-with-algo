@@ -140,6 +140,11 @@ PLANNED_BRIEFS: dict[str, int] = {
     "m2_formation": 78,
     "m3_reaction": 380,
     "m4_models": 260,
+    # DR2's 4 (brief `DR2-depth-fade-banded-draft1.md`, "Charged count: 4, study key dr2_depth_fade_banded": four
+    # charged trial cells of a banded 4h depth fade, drafted on the owner's "Yes, draft it" of 2026-12-14). Counted
+    # from the day its draft is in the briefs folder, approved or not (the brief-count rule). No scan reads it, so it
+    # is a held count, as `dr1_depth_rank` is, and `STUDIES` holds no key of this name.
+    "dr2_depth_fade_banded": 4,
 }
 
 
