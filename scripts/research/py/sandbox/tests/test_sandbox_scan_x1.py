@@ -213,7 +213,7 @@ def test_the_registry_entry_validates_and_names_the_study() -> None:
     assert spec.charged_ids == trial_ids | set(decl.control_ids()) and len(spec.charged_ids) == 3_370
 
 
-def test_the_planned_count_is_8139_and_x1_is_not_counted_twice(tmp_path: Path) -> None:
+def test_the_planned_count_is_8426_and_x1_is_not_counted_twice(tmp_path: Path) -> None:
     registry, briefs = scan.planned_parts()
 
     assert registry == {
@@ -236,9 +236,10 @@ def test_the_planned_count_is_8139_and_x1_is_not_counted_twice(tmp_path: Path) -
         "m3_reaction": 380,
         "m4_models": 260,
         "dr2_depth_fade_banded": 4,
+        "sh1_short_holds": 287,
     }
-    assert sum(registry.values()) + sum(briefs.values()) == 8_139
-    assert scan.trials_of(tmp_path) == (8_139, 8_139, 0)
+    assert sum(registry.values()) + sum(briefs.values()) == 8_426
+    assert scan.trials_of(tmp_path) == (8_426, 8_426, 0)
     assert scan.PLANNED_BRIEFS == briefs
     with pytest.raises(scan.ScanError, match="both PLANNED_BRIEFS and STUDIES"):
         scan.check_briefs_not_registered({STUDY: 3_370}, scan.STUDIES)

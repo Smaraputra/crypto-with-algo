@@ -145,6 +145,11 @@ PLANNED_BRIEFS: dict[str, int] = {
     # from the day its draft is in the briefs folder, approved or not (the brief-count rule). No scan reads it, so it
     # is a held count, as `dr1_depth_rank` is, and `STUDIES` holds no key of this name.
     "dr2_depth_fade_banded": 4,
+    # SH1's 287 (brief `SH1-short-holds-draft8.md`, "Charged count: 287, study key sh1_short_holds": 286 lines and
+    # one baseline on 5-minute bars of the ten signal coins). Counted from the owner's approval of 2026-12-15
+    # ("Approve (Recommended)", and before it "Count at approval (Recommended)"). No scan reads it yet and `STUDIES`
+    # holds no key of this name, so it is a held count until the module's own build registers the study.
+    "sh1_short_holds": 287,
 }
 
 
