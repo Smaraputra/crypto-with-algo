@@ -85,6 +85,26 @@ SIGNED_ONLY = frozenset(
         "ab1_absorption_retest",
     }
 )
+# Amendment 6 (A6.6 item 2). The studies of `SIGNED_ONLY` exist at the approval and the owner decided none of them for
+# coverage, so each reads as not covered: the registry holds no value of `centered` for them. A study of
+# `NEVER_CENTERED` is refused the corrected value by name: those seven, DR1 and DR2 (A6.6 item 2).
+NOT_COVERED_AT_APPROVAL = frozenset(
+    {
+        "m1_atlas",
+        "x1_cross_section",
+        "t1_time_series",
+        "c1m_carry_positioning",
+        "xs2_flow_activity",
+        "k1_combinations",
+        "ab1_absorption_retest",
+    }
+)
+NEVER_CENTERED = NOT_COVERED_AT_APPROVAL | frozenset({"dr1_depth_rank", "dr2_depth_fade_banded"})
+IDENTITY_TOLERANCE = 1e-12  # Amendment 6, A6.2: the largest gap between the means of the two series
+# CHOICE: the residual of the printed regression of A6.3 counts as zero when its sum of squares is at most this share
+# of the sum of squares of the cell's values about their mean. A fit that is exact in the algebra leaves a residual of
+# about 1e-32 of that sum in floating point, so a test of exactly 0.0 would never hold.
+REGRESSION_FIT_TOLERANCE = 1e-20
 SIGN_P_MAX = 0.05
 BASELINE_P_MAX = 0.05
 MIN_YEAR_DAYS = 180
@@ -210,6 +230,10 @@ class StudySpec:
     rule, and `SELECTION_MODULE` is the module-wide line, which a module of A5.1 opts into. A module study lists in
     `neighbours` the registered studies of its brief (A5.1, sorted) and holds its `place` among the first ten.
     `check_selection` refuses a registry that breaks these rules.
+
+    `centered` names the corrected item 2 of Amendment 6 (A6.6 item 2): None for a study that existed at the approval
+    (`NOT_COVERED_AT_APPROVAL`), True for a covered study, False for a later study that is not covered. A later entry
+    carries an explicit True or False, and `check_centered` refuses a registry that breaks the rules of its name.
     """
 
     name: str
@@ -228,6 +252,7 @@ class StudySpec:
     selection: str = SELECTION_SIGNED
     neighbours: tuple[str, ...] = ()
     place: int | None = None
+    centered: bool | None = None
 
     @property
     def charged_ids(self) -> frozenset[str]:
@@ -734,6 +759,9 @@ class SeriesBuild:
     coin-day once however many gaps meet it, `uncovered_by_kind` counts it once per kind of gap ("a", "b", "c").
     `funding_flags` lists the coins of the series whose funding rows lack a stated interval or lie closer than their
     stated interval to the previous row, with both counts.
+
+    `centered` is the centered series of Amendment 6 (A6.2) on the same days, None unless the reader of a covered study
+    forms it with `centered_series`. `build_series` and the readers of the closed studies leave it at None.
     """
 
     coins: tuple[str, ...]
@@ -744,6 +772,7 @@ class SeriesBuild:
     uncovered_coin_days: int
     uncovered_by_kind: Mapping[str, int] = field(default_factory=dict)
     funding_flags: Mapping[str, Mapping[str, int]] = field(default_factory=dict)
+    centered: np.ndarray | None = None
 
     @property
     def n_coins(self) -> int:
@@ -1159,6 +1188,58 @@ def build_series(
     )
 
 
+# The centered series of Amendment 6.
+
+
+@dataclass(frozen=True)
+class CoinTerms:
+    """One coin's inputs of the centered series of Amendment 6 (A6.2), each array on `days`.
+
+    `days` are the coin's UTC day starts in ms, strictly increasing. `net` is the coin's term of the series of clause
+    C1 on each of those days, after fee, slippage and funding, before the division by N. `simple` is the sum of
+    exp(r) - 1 over the coin's bars that open on that day, 0.0 on a day with a funding charge and no bar. `pbar` is
+    the mean of w over the bars over which the coin's m is taken (A6.2).
+    """
+
+    days: np.ndarray
+    net: np.ndarray
+    simple: np.ndarray
+    pbar: float
+
+
+def centered_series(days: np.ndarray, coins: Mapping[str, CoinTerms], n_coins: int) -> np.ndarray:
+    """The centered series of Amendment 6 (A6.2) on `days`: the one place where it is formed.
+
+    Its entry on a day is the sum over the coins of `net - pbar * simple` on that day, divided by `n_coins` (the N of
+    the cell: a coin of the N with no bar in `coins` adds nothing). A builder of a covered study supplies the
+    `CoinTerms` and calls this function. The errors name a coin and never hold a figure.
+    """
+    if isinstance(n_coins, bool) or not isinstance(n_coins, (int, np.integer)) or n_coins < max(1, len(coins)):
+        raise ScanError("centered series: n_coins must be a whole number of at least 1 and at least the coins given")
+    base = np.asarray(days)
+    if base.ndim != 1 or (len(base) > 1 and not bool(np.all(np.diff(base) > 0))):
+        raise ScanError("centered series: the days are not strictly increasing")
+    total = np.zeros(len(base), dtype=np.float64)
+    for symbol in sorted(coins):
+        terms = coins[symbol]
+        coin_days = np.asarray(terms.days)
+        net = np.asarray(terms.net, dtype=np.float64)
+        simple = np.asarray(terms.simple, dtype=np.float64)
+        if not (coin_days.ndim == net.ndim == simple.ndim == 1 and len(coin_days) == len(net) == len(simple)):
+            raise ScanError(f"centered series: the days, net and simple arrays of {symbol} differ in length")
+        if len(coin_days) > 1 and not bool(np.all(np.diff(coin_days) > 0)):
+            raise ScanError(f"centered series: the days of {symbol} are not strictly increasing")
+        at = np.searchsorted(base, coin_days)
+        if len(coin_days) and (int(at.max()) >= len(base) or not bool(np.all(base[at] == coin_days))):
+            raise ScanError(f"centered series: {symbol} holds a day that is not one of the days of the series")
+        if not (
+            math.isfinite(float(terms.pbar)) and bool(np.all(np.isfinite(net))) and bool(np.all(np.isfinite(simple)))
+        ):
+            raise ScanError(f"centered series: a pbar or an entry of {symbol} is not finite")
+        total[at] += net - float(terms.pbar) * simple
+    return total / int(n_coins)
+
+
 # The conditions of C1.
 
 
@@ -1339,6 +1420,68 @@ def item_2_module(
     return Item(outcome, figure, note), order
 
 
+def _item_2_call(
+    series: np.ndarray, trials: int, program_count: int, line: ModuleLine | None
+) -> tuple[Item, float | None]:
+    """`item_2` on a series, or `item_2_module` under a module line."""
+    if line is None:
+        return item_2(series, trials, program_count)
+    return item_2_module(series, trials, program_count, line)
+
+
+def _standard_error(figure: Mapping[str, Any], values: np.ndarray) -> float | None:
+    """The standard error of the mean that an item 2 figure implies for its series (Amendment 6, A6.2).
+
+    The sample standard deviation of the series (ddof 1, as `per_period_sharpe` takes it) times
+    sqrt(radicand * lam / (days - 1)), with the radicand and lam of the figure's own printed moments. It is the
+    figure's Sharpe over its z turned into the units of the mean, so the ratio of two of them on series of one mean is
+    the ratio of the two spreads of the mean. None when it cannot be formed: fewer than 2 days, or a radicand, a lam
+    or a standard deviation that is not above zero.
+    """
+    if "observedSharpe" not in figure or int(figure["days"]) < 2 or len(values) < 2:
+        return None
+    radicand = r4_stats.psr_radicand(figure["observedSharpe"], figure["skewness"], figure["kurtosis"])
+    lam = figure["lam"]
+    spread = float(np.std(values, ddof=1))
+    if not radicand > 0 or not lam > 0 or not spread > 0:
+        return None
+    return spread * math.sqrt(radicand * lam / (int(figure["days"]) - 1))
+
+
+def item_2_of(
+    spec: StudySpec, series: SeriesBuild, trials: int, program_count: int, line: ModuleLine | None
+) -> tuple[Item, float | None]:
+    """The item 2 of a cell, for every study (Amendment 6, A6.2 and A6.6 items 3 and 5).
+
+    `line` is `module_line(spec, STUDIES)`. A study that is not covered gets today's call on the drift-free series,
+    untouched. For a covered study the deciding call is on the centered series, and its second return is the order
+    key. A second call on the drift-free series gives the printed figure, and the ratio of the two standard errors
+    of the mean (centered over drift-free, each with its own radicand and lam) is printed beside it. Both are marked
+    as not deciding. The spec is read through `is_covered` and its name only, never looked up in `STUDIES`, so a spec
+    that is not registered is accepted.
+    """
+    if not is_covered(spec):
+        return _item_2_call(series.drift_free, trials, program_count, line)
+    if series.centered is None:
+        raise ScanError(f"the reader of {spec.name} returns no centered series for a covered cell")
+    deciding, order = _item_2_call(series.centered, trials, program_count, line)
+    printed, _ = _item_2_call(series.drift_free, trials, program_count, line)
+    centered_error = _standard_error(deciding.figure, series.centered)
+    free_error = _standard_error(printed.figure, series.drift_free)
+    ratio = None if centered_error is None or free_error is None else centered_error / free_error
+    on_drift_free = dict(printed.figure)
+    on_drift_free["note"] = f"item 2 on the drift-free series {DOES_NOT_DECIDE}"
+    # CHOICE: the new keys follow the deciding figure in the order series, ratio, ratio note, onDriftFree, and the ratio
+    # gets a note of its own (`standardErrorRatioNote`), because A6.2 marks both printed figures as not deciding and
+    # the brief names a note for `onDriftFree` only.
+    figure = dict(deciding.figure)
+    figure["series"] = "centered"
+    figure["standardErrorRatio"] = ratio
+    figure["standardErrorRatioNote"] = f"the ratio of the standard errors, centered over drift-free {DOES_NOT_DECIDE}"
+    figure["onDriftFree"] = on_drift_free
+    return Item(deciding.outcome, figure, deciding.note), order
+
+
 def item_3(values: np.ndarray, arm: SeriesBuild | None) -> Item:
     """The mean of the series has the same sign as the mean of the series of the one-bar delay arm."""
     if arm is None:
@@ -1410,6 +1553,36 @@ def bootstrap_p(difference: np.ndarray, resamples: int | None = None) -> tuple[f
     return (1 + at_or_above) / (count_draws + 1), observed
 
 
+def sharpe_difference_p(
+    cell: np.ndarray, baseline: np.ndarray, resamples: int | None = None, seed: int = SEED
+) -> tuple[float, float, float, float]:
+    """One-sided p of the difference of two Sharpe ratios on paired days (Amendment 6, A6.3 part (a)).
+
+    The two arrays have one length n of at least 2. D is the Sharpe of `cell` less the Sharpe of `baseline`
+    (`r4_stats.per_period_sharpe`). One generator is made from `seed` on every call and passed to every call of
+    `stationary_bootstrap_indices` in order. Each resample picks the same days from both series and D* is the
+    difference of the two Sharpes on them. p is (1 + the count of resamples with D* less D at or above D) /
+    (resamples + 1). Returns (p, D, Sharpe of the cell, Sharpe of the baseline). `bootstrap_p` is not edited.
+    """
+    cell_values = np.asarray(cell, dtype=np.float64)
+    base_values = np.asarray(baseline, dtype=np.float64)
+    n = len(cell_values)
+    if cell_values.ndim != 1 or base_values.ndim != 1 or len(base_values) != n or n < 2:
+        raise ScanError("the Sharpe comparison needs two series of one length of at least 2 days")
+    count_draws = RESAMPLES if resamples is None else resamples
+    s_cell = r4_stats.per_period_sharpe(cell_values)
+    s_base = r4_stats.per_period_sharpe(base_values)
+    observed = s_cell - s_base
+    rng = np.random.default_rng(seed)
+    at_or_above = 0
+    for _ in range(count_draws):
+        indices = r4_stats.stationary_bootstrap_indices(n, MEAN_BLOCK_DAYS, rng)
+        resampled = r4_stats.per_period_sharpe(cell_values[indices]) - r4_stats.per_period_sharpe(base_values[indices])
+        if resampled - observed >= observed:
+            at_or_above += 1
+    return (1 + at_or_above) / (count_draws + 1), observed, s_cell, s_base
+
+
 def item_6(cell: SeriesBuild, baseline: SeriesBuild | None) -> Item:
     """The daily difference from the baseline of the same timeframe and era has a one-sided p of at most 0.05."""
     if baseline is None:
@@ -1430,6 +1603,74 @@ def item_6(cell: SeriesBuild, baseline: SeriesBuild | None) -> Item:
         "seed": SEED,
     }
     return Item("pass" if p <= BASELINE_P_MAX else "fail", figure)
+
+
+def _regression(cell: np.ndarray, baseline: np.ndarray) -> dict[str, float | None]:
+    """Ordinary least squares of the cell's values on the baseline's values with an intercept (A6.3, printed only).
+
+    The t is the plain one: the intercept over its standard error, the residual variance on n - 2. The slope and
+    the intercept are None when n is under 3 or the baseline's values have no spread. The t is also None when the
+    residual variance is zero.
+    """
+    n = len(cell)
+    if n < 3 or float(np.ptp(baseline)) == 0.0:
+        return {"slope": None, "intercept": None, "interceptT": None}
+    mean_x, mean_y = float(np.mean(baseline)), float(np.mean(cell))
+    spread_x = float(np.sum((baseline - mean_x) ** 2))
+    slope = float(np.sum((baseline - mean_x) * (cell - mean_y))) / spread_x
+    intercept = mean_y - slope * mean_x
+    residual = cell - intercept - slope * baseline
+    residual_sum = float(np.sum(residual**2))
+    # CHOICE: "the residual variance is zero" is read with REGRESSION_FIT_TOLERANCE (floating point never gives an
+    # exact 0.0), and the brief's "each None" is read as: slope and intercept None for n under 3 or a baseline with no
+    # spread, the t also None for a zero residual variance (the brief's own test of a cell equal to 2 * baseline +
+    # 0.001 wants slope 2 and intercept 0.001 beside a t of None).
+    if residual_sum <= REGRESSION_FIT_TOLERANCE * float(np.sum((cell - mean_y) ** 2)):
+        return {"slope": slope, "intercept": intercept, "interceptT": None}
+    error = math.sqrt(residual_sum / (n - 2) * (1.0 / n + mean_x**2 / spread_x))
+    return {"slope": slope, "intercept": intercept, "interceptT": intercept / error}
+
+
+def item_6_sharpe(cell: SeriesBuild, baseline: SeriesBuild | None) -> Item:
+    """Item 6 of a covered study (Amendment 6, A6.3): the Sharpe comparison and made money, both must hold.
+
+    (a) On the common days with the baseline of the same timeframe and era, the one-sided p of the difference of the
+    two Sharpe ratios is at most 0.05. (b) The mean of the cell's series is above zero. The signed item 6 and the
+    regression of the cell's values on the baseline's are printed beside, marked as not deciding.
+    """
+    if baseline is None:
+        return Item("fail", {}, "the run holds no baseline of this timeframe")
+    if not baseline.has_series:
+        return Item("fail", {"uncoveredShare": baseline.uncovered_share}, _no_series(baseline, "the baseline"))
+    _, mine, theirs = np.intersect1d(cell.days, baseline.days, return_indices=True)
+    if len(mine) < 2:
+        return Item("fail", {"commonDays": len(mine)}, "fewer than 2 common days with the baseline")
+    own, other = cell.values[mine], baseline.values[theirs]
+    p, difference, s_cell, s_base = sharpe_difference_p(own, other)
+    mean_of_series = float(np.mean(cell.values))
+    part_a = bool(p <= BASELINE_P_MAX)
+    part_b = bool(mean_of_series > 0.0)
+    figure = {
+        "form": "sharpe",
+        "p": p,
+        "max": BASELINE_P_MAX,
+        "sharpeDifference": difference,
+        "cellSharpe": s_cell,
+        "baselineSharpe": s_base,
+        "commonDays": len(mine),
+        "resamples": RESAMPLES,
+        "meanBlockDays": MEAN_BLOCK_DAYS,
+        "seed": SEED,
+        "partA": part_a,
+        "partB": part_b,
+        "meanOfSeries": mean_of_series,
+        "printed": {
+            "note": DOES_NOT_DECIDE,
+            "signed": item_6(cell, baseline).figure,
+            "regression": _regression(own, other),
+        },
+    }
+    return Item("pass" if part_a and part_b else "fail", figure)
 
 
 def item_7(spec: StudySpec, config: Mapping[str, Any]) -> Item:
@@ -1624,9 +1865,42 @@ def module_line(spec: StudySpec, studies: Mapping[str, StudySpec]) -> ModuleLine
     return ModuleLine(module_count(spec, studies), MODULE_LEVEL, spec.neighbours, spec.place)
 
 
+def is_covered(spec: StudySpec) -> bool:
+    """A study is covered by Amendment 6 when its registry entry carries `centered` True (A6.6 item 2)."""
+    return spec.centered is True
+
+
+def check_centered(studies: Mapping[str, StudySpec]) -> None:
+    """The `centered` field of every registry entry (Amendment 6, A6.6 item 2) must be one the code can run.
+
+    Raises `ScanError`, naming the study, when: a name of `NOT_COVERED_AT_APPROVAL` carries a value other than None, a
+    name outside it carries a value that is not exactly True or False (None is refused, and so is any value that is
+    not a bool), `centered` is True for a name of `NEVER_CENTERED`, or `centered` is True and `book` is set (a book
+    study's item 2 reads a tested series, A6.1 item 3).
+
+    Not coded, because the registry cannot know it: that a combination study that is not flagged `book` still reads
+    a tested series. The gate of its brief checks that (A6.1 item 3).
+    """
+    for name, spec in studies.items():
+        value = spec.centered
+        if name in NOT_COVERED_AT_APPROVAL:
+            if value is not None:
+                raise ScanError(
+                    f"the study {name} existed at the approval of Amendment 6 and carries a `centered` value"
+                )
+            continue
+        if value is not True and value is not False:
+            raise ScanError(f"the study {name} carries no explicit `centered` value of True or False")
+        if value is True and name in NEVER_CENTERED:
+            raise ScanError(f"the study {name} may not carry the corrected item 2 of Amendment 6")
+        if value is True and spec.book:
+            raise ScanError(f"the study {name} is a book study and may not carry the corrected item 2 of Amendment 6")
+
+
 check_briefs_not_registered(PLANNED_BRIEFS, STUDIES)
 check_registry_counts(STUDIES)
 check_selection(STUDIES)
+check_centered(STUDIES)
 
 
 def planned_parts() -> tuple[dict[str, int], dict[str, int]]:
@@ -1734,17 +2008,26 @@ def _series_figures(series: SeriesBuild) -> dict[str, Any]:
     }
 
 
-def evaluate_run(
-    out_root: Path,
-    spec: StudySpec,
-    run: RunPick,
-    *,
-    trials: int,
-    program_count: int,
-    listed_before: set[str],
-    closed: Sequence[str],
-) -> RunEvaluation:
-    """Verify one run, reload what it read, rebuild every series and judge every cell."""
+@dataclass(frozen=True)
+class _OpenRun:
+    """A run that is verified and reloaded, before any cell is judged: what `_open_run` returns.
+
+    `rows` are the rows of the run by record id, `judged` the rows the cells are judged on (the reader's, when the
+    study has one), and `series_of` builds the series of a record (and caches it).
+    """
+
+    run: RunPick
+    artifacts: list[dict[str, Any]]
+    config: dict[str, Any]
+    datasets: list[dict[str, str]]
+    market: Market
+    rows: dict[str, dict[str, Any]]
+    judged: Mapping[str, Mapping[str, Any]]
+    series_of: Callable[[str, str], SeriesBuild]
+
+
+def _open_run(out_root: Path, spec: StudySpec, run: RunPick) -> _OpenRun:
+    """Verify one run, reload what it read and set up the series of every record. No cell is judged."""
     run_dir = out_root / "runs" / spec.logged_name / run.run_id
     reader = importlib.import_module(spec.reader) if spec.reader else None
     artifacts = verify_artifacts(run_dir, run) if reader is None else reader.verify_artifacts(run_dir, run)
@@ -1799,31 +2082,60 @@ def evaluate_run(
             f"the first: {', '.join(missing[:3])}"
         )
     judged = rows if reader is None else reader.judged_rows(rows)
+    return _OpenRun(run, artifacts, config, datasets, market, rows, judged, series_of)
+
+
+def _judge_run(
+    spec: StudySpec,
+    opened: _OpenRun,
+    *,
+    trials: int,
+    program_count: int,
+    listed_before: set[str],
+    closed: Sequence[str],
+) -> RunEvaluation:
+    """Judge every cell of a run that `_open_run` has opened."""
+    judged, market = opened.judged, opened.market
     outcomes: dict[str, CellOutcome] = {}
     for cell in spec.cells:
         outcome = _judge_cell(
-            cell, spec, judged, config, series_of, market, trials, program_count, listed_before, closed
+            cell, spec, judged, opened.config, opened.series_of, market, trials, program_count, listed_before, closed
         )
         if spec.book and outcome.status == "eligible":
             figure = _figure_of(judged[cell.record_id]) or {}
             outcome.items[5] = item_5(figure.get("extra", {}).get("pSign"), book=True)
         outcomes[cell.record_id] = outcome
     checks = {symbol: funding_flags(frame) for symbol, frame in sorted(market.funding.items())}
-    return RunEvaluation(run, artifacts, datasets, outcomes, checks)
+    return RunEvaluation(opened.run, opened.artifacts, opened.datasets, outcomes, checks)
 
 
-def _judge_cell(
-    cell: CellSpec,
+def evaluate_run(
+    out_root: Path,
     spec: StudySpec,
-    rows: Mapping[str, Mapping[str, Any]],
-    config: Mapping[str, Any],
-    series_of: Callable[[str, str], SeriesBuild],
-    market: Market,
+    run: RunPick,
+    *,
     trials: int,
     program_count: int,
     listed_before: set[str],
     closed: Sequence[str],
-) -> CellOutcome:
+) -> RunEvaluation:
+    """Verify one run, reload what it read, rebuild every series and judge every cell."""
+    opened = _open_run(out_root, spec, run)
+    return _judge_run(
+        spec, opened, trials=trials, program_count=program_count, listed_before=listed_before, closed=closed
+    )
+
+
+def _not_judged(
+    cell: CellSpec,
+    spec: StudySpec,
+    rows: Mapping[str, Mapping[str, Any]],
+    market: Market,
+    listed_before: set[str],
+    closed: Sequence[str],
+) -> CellOutcome | None:
+    """The outcome of a cell that is never judged, or None when it is: not a trial, a timeframe that cannot be
+    nominated, listed before, closed, or a run with no perp segment for it. `_judge_cell` returns it as it is."""
     row = rows[cell.record_id]
     if row.get("kind") != "trial":
         return CellOutcome(cell, "excluded", "not a record of kind trial")
@@ -1839,9 +2151,67 @@ def _judge_cell(
         return CellOutcome(cell, "excluded", "listed by an earlier scan record")
     if any(fnmatch.fnmatchcase(cell.record_id, pattern) for pattern in closed):
         return CellOutcome(cell, "excluded", "in a neighbour set that a sealed read closed (closed.json)")
-    figure = _figure_of(row)
-    if figure is None or cell.timeframe not in market.bars:
+    if _figure_of(row) is None or cell.timeframe not in market.bars:
         return CellOutcome(cell, "ineligible", "the run holds no perp segment for this cell")
+    return None
+
+
+def check_identity(spec: StudySpec, opened: _OpenRun, listed_before: set[str], closed: Sequence[str]) -> None:
+    """The identity of Amendment 6 (A6.2) on every cell that the scan would judge, before any item is computed.
+
+    For a covered study only. For every cell for which `_not_judged` returns None and whose series has a series, the
+    reader must return a centered series on the days of the series with finite entries, and its mean must equal the
+    mean of the drift-free series to `IDENTITY_TOLERANCE`. A miss refuses the module as a whole. The errors name the
+    study and the cell and hold no figure of the run.
+    """
+    if not is_covered(spec):
+        raise ScanError(f"the identity check of Amendment 6 is for a covered study, and {spec.name} is not one")
+    for cell in spec.cells:
+        if _not_judged(cell, spec, opened.judged, opened.market, listed_before, closed) is not None:
+            continue
+        series = opened.series_of(cell.record_id, cell.timeframe)
+        if not series.has_series:
+            continue
+        centered = series.centered
+        if centered is None:
+            raise ScanError(
+                f"the reader of {spec.name} returns no centered series for {cell.record_id}: "
+                "the module is refused as a whole"
+            )
+        if len(centered) != len(series.days) or len(series.drift_free) != len(series.days):
+            raise ScanError(
+                f"the centered series of {cell.record_id} of {spec.name} does not have the days of its series: "
+                "the module is refused as a whole"
+            )
+        if not bool(np.all(np.isfinite(centered))):
+            raise ScanError(
+                f"the centered series of {cell.record_id} of {spec.name} holds a value that is not finite: "
+                "the module is refused as a whole"
+            )
+        # A series of no day has no mean: it counts as a miss, and so does a gap that is not a number.
+        if (
+            len(centered) == 0
+            or not abs(float(np.mean(centered)) - float(np.mean(series.drift_free))) <= IDENTITY_TOLERANCE
+        ):
+            raise ScanError(f"the identity of Amendment 6 fails for {cell.record_id} of {spec.name}")
+
+
+def _judge_cell(
+    cell: CellSpec,
+    spec: StudySpec,
+    rows: Mapping[str, Mapping[str, Any]],
+    config: Mapping[str, Any],
+    series_of: Callable[[str, str], SeriesBuild],
+    market: Market,
+    trials: int,
+    program_count: int,
+    listed_before: set[str],
+    closed: Sequence[str],
+) -> CellOutcome:
+    skipped = _not_judged(cell, spec, rows, market, listed_before, closed)
+    if skipped is not None:
+        return skipped
+    figure = _figure_of(rows[cell.record_id]) or {}
     series = series_of(cell.record_id, cell.timeframe)
     figures = _series_figures(series)
     arm = series_of(cell.arm_id, cell.timeframe) if cell.arm_id in rows else None
@@ -1859,10 +2229,7 @@ def _judge_cell(
         )
 
     line = module_line(spec, STUDIES)
-    if line is None:
-        two, excess = item_2(series.drift_free, trials, program_count)
-    else:
-        two, excess = item_2_module(series.drift_free, trials, program_count, line)
+    two, excess = item_2_of(spec, series, trials, program_count, line)
     outcome = CellOutcome(cell, "eligible", series=figures, excess=excess, sharpe=figures["dailySharpe"])
     outcome.arm_series = arm_figures
     outcome.baseline_series = baseline_figures
@@ -1872,7 +2239,7 @@ def _judge_cell(
         3: item_3(series.values, arm),
         4: item_4(series.days, series.values),
         5: item_5(figure.get("extra", {}).get("pSign")),
-        6: item_6(series, baseline),
+        6: item_6_sharpe(series, baseline) if is_covered(spec) else item_6(series, baseline),
         7: item_7(spec, config),
     }
     return outcome
@@ -1980,10 +2347,54 @@ def _first_failure(outcome: CellOutcome) -> list[Any]:
     return [number, item.note or figure]
 
 
+# CHOICE: `render_markdown` gets a keyword `covered` (default False) that `run_scan` passes from `is_covered`. The
+# record and the outcomes do not say whether a study is covered when it has no eligible cell, and `scan.json` may hold
+# nothing beyond the item figures (A6.6 item 5), so the flag is the one input added. The existing three-argument calls
+# keep today's text byte for byte.
+COVERED_SECTION = "Item 2 on the drift-free series and item 6 as signed (they do not decide)"
+
+
+def _covered_section(module: Mapping[str, Any] | None, outcomes: Mapping[str, CellOutcome]) -> list[str]:
+    """The section of a covered study (Amendment 6, A6.6 item 5): per eligible cell, what is printed beside the
+    deciding item 2 and item 6 and decides nothing. It starts with its heading, after the blank line that ends the
+    counts."""
+    heads = ["Record", "Probability on the drift-free series"]
+    if module is not None:
+        heads.extend(["z on the drift-free series", "Line"])
+    heads.extend(["Standard error ratio", "Item 6 as signed, p", "Slope", "Intercept", "Intercept t"])
+    rows = []
+    for outcome in sorted(outcomes.values(), key=lambda o: o.spec.record_id):
+        if outcome.status != "eligible":
+            continue
+        two = outcome.items[2].figure
+        free = two.get("onDriftFree") or {}
+        printed = outcome.items[6].figure.get("printed") or {}
+        regression = printed.get("regression") or {}
+        row = [outcome.spec.record_id, free.get("probability")]
+        if module is not None:
+            row.extend([free.get("z"), free.get("line")])
+        row.extend(
+            [
+                two.get("standardErrorRatio"),
+                (printed.get("signed") or {}).get("p"),
+                regression.get("slope"),
+                regression.get("intercept"),
+                regression.get("interceptT"),
+            ]
+        )
+        rows.append(row)
+    return [f"## {COVERED_SECTION}", "", *(_table(heads, rows) if rows else ["None."]), ""]
+
+
 def render_markdown(
-    record: Mapping[str, Any], outcomes: Mapping[str, CellOutcome], order: Sequence[CellOutcome]
+    record: Mapping[str, Any],
+    outcomes: Mapping[str, CellOutcome],
+    order: Sequence[CellOutcome],
+    covered: bool = False,
 ) -> str:
-    """The same record as `scan.json`, for a reader. Its first line is the mark."""
+    """The same record as `scan.json`, for a reader. Its first line is the mark.
+
+    For a covered study (`covered`) one section follows the tables. Without it the text is the text it always was."""
     lines = [runlog.MARK, "", f"# Scan of {record['study']}", ""]
     nominee = record["nominee"]
     if nominee is None:
@@ -2161,6 +2572,8 @@ def render_markdown(
             "",
         ]
     )
+    if covered:
+        lines.extend(_covered_section(module, outcomes))
     return "\n".join(lines)
 
 
@@ -2177,6 +2590,51 @@ def _read_replacement(
     if ids.index(replacement) <= ids.index(first.run_id):
         raise ScanError(f"{replacement} is not a later complete run than {first.run_id}")
     return picks[ids.index(replacement)]
+
+
+def _picked_runs(
+    root: Path, spec: StudySpec, study: str, replacement: str | None, defect_note: str | None
+) -> tuple[RunPick, RunPick | None]:
+    """The first complete run of a study and the later one that a replacement names, each checked against the
+    registry's planned count and planned ids."""
+    picks = complete_runs(root, spec.logged_name)
+    if not picks:
+        raise ScanError(f"no run of {study} in {root / runlog.RUNS_FILE} scored every charged cell at one commit")
+    first = picks[0]
+    later = _read_replacement(picks, first, replacement, defect_note)
+    for pick in (first, later) if later is not None else (first,):
+        if pick.planned_configurations != spec.planned_cells:
+            raise ScanError(
+                f"run {pick.run_id} planned {pick.planned_configurations} charged configurations, "
+                f"the registry says {spec.planned_cells} for {study}"
+            )
+        if pick.planned_ids != spec.charged_ids:
+            extra = sorted(pick.planned_ids - spec.charged_ids)
+            absent = sorted(spec.charged_ids - pick.planned_ids)
+            raise ScanError(
+                f"run {pick.run_id} planned {len(extra)} charged record(s) the registry does not hold "
+                f"(first: {', '.join(extra[:3]) or 'none'}) and did not plan {len(absent)} the registry holds "
+                f"(first: {', '.join(absent[:3]) or 'none'}) for {study}"
+            )
+    return first, later
+
+
+def check_only(
+    out_root: str | Path, study: str, *, replacement: str | None = None, defect_note: str | None = None
+) -> None:
+    """The identity check of Amendment 6 (A6.2) alone: the same picks and the same check as `run_scan`, for a covered
+    study. It computes no item, writes no file and returns nothing. A miss raises `ScanError`."""
+    root = Path(out_root)
+    if study not in STUDIES:
+        raise ScanError(f"the study {study!r} is not in the registry of the scan {sorted(STUDIES)}")
+    spec = STUDIES[study]
+    if not is_covered(spec):
+        raise ScanError(f"the study {study} is not covered by Amendment 6: there is no identity to check")
+    first, later = _picked_runs(root, spec, study, replacement, defect_note)
+    listed = _listed_before(root, study)
+    closed = _closed_patterns(root / SCANS_DIR / study)
+    for pick in (first, later) if later is not None else (first,):
+        check_identity(spec, _open_run(root, spec, pick), listed, closed)
 
 
 def run_scan(
@@ -2199,38 +2657,31 @@ def run_scan(
     if (folder / SCAN_JSON).exists() or (folder / SCAN_MD).exists():
         raise ScanError(f"a scan record of {study} already exists in {folder}: the scan runs once per module")
 
-    picks = complete_runs(root, spec.logged_name)
-    if not picks:
-        raise ScanError(f"no run of {study} in {root / runlog.RUNS_FILE} scored every charged cell at one commit")
-    first = picks[0]
-    later = _read_replacement(picks, first, replacement, defect_note)
-    for pick in (first, later) if later is not None else (first,):
-        if pick.planned_configurations != spec.planned_cells:
-            raise ScanError(
-                f"run {pick.run_id} planned {pick.planned_configurations} charged configurations, "
-                f"the registry says {spec.planned_cells} for {study}"
-            )
-        if pick.planned_ids != spec.charged_ids:
-            extra = sorted(pick.planned_ids - spec.charged_ids)
-            absent = sorted(spec.charged_ids - pick.planned_ids)
-            raise ScanError(
-                f"run {pick.run_id} planned {len(extra)} charged record(s) the registry does not hold "
-                f"(first: {', '.join(extra[:3]) or 'none'}) and did not plan {len(absent)} the registry holds "
-                f"(first: {', '.join(absent[:3]) or 'none'}) for {study}"
-            )
+    first, later = _picked_runs(root, spec, study, replacement, defect_note)
 
     trials, planned, logged = trials_of(root)
     registry_cells, brief_cells = planned_parts()
     listed = _listed_before(root, study)
     closed = _closed_patterns(folder)
     options = {"trials": trials, "program_count": program_count, "listed_before": listed, "closed": closed}
-    evaluated_first = evaluate_run(root, spec, first, **options)
-    if later is None:
-        outcomes = evaluated_first.outcomes
-        read = evaluated_first
+    if is_covered(spec):
+        # Amendment 6, A6.2: every run the scan reads is opened and checked before any cell is judged.
+        opened_first = _open_run(root, spec, first)
+        opened_later = None if later is None else _open_run(root, spec, later)
+        for opened in (opened_first, opened_later):
+            if opened is not None:
+                check_identity(spec, opened, listed, closed)
+        evaluated_first = _judge_run(spec, opened_first, **options)
+        read = evaluated_first if opened_later is None else _judge_run(spec, opened_later, **options)
+        outcomes = evaluated_first.outcomes if opened_later is None else combine(evaluated_first, read)
     else:
-        read = evaluate_run(root, spec, later, **options)
-        outcomes = combine(evaluated_first, read)
+        evaluated_first = evaluate_run(root, spec, first, **options)
+        if later is None:
+            outcomes = evaluated_first.outcomes
+            read = evaluated_first
+        else:
+            read = evaluate_run(root, spec, later, **options)
+            outcomes = combine(evaluated_first, read)
 
     order = ordered_qualifying(outcomes)
     nominee = order[0] if order else None
@@ -2317,7 +2768,7 @@ def run_scan(
             "cap": MODULE_CAP,
         }
     text_json = json.dumps(record, indent=2, allow_nan=False) + "\n"
-    text_md = render_markdown(record, outcomes, order)
+    text_md = render_markdown(record, outcomes, order, covered=is_covered(spec))
     folder.mkdir(parents=True, exist_ok=True)
     paths = (folder / SCAN_JSON, folder / SCAN_MD)
     for path, text in zip(paths, (text_json, text_md), strict=True):

@@ -166,9 +166,11 @@ def test_the_seven_registered_studies_run_under_the_signed_line() -> None:
 def test_the_new_fields_of_a_study_have_signed_defaults_and_come_last() -> None:
     fields = dataclasses.fields(scan.StudySpec)
 
-    assert [f.name for f in fields[-3:]] == ["selection", "neighbours", "place"]
-    assert [f.default for f in fields[-3:]] == ["signed", (), None]
-    assert [f.name for f in fields[-4:-3]] == ["reader"]
+    # Amendment 6 (A6.6 item 2) added `centered` after the three fields of Amendment 5.
+    assert [f.name for f in fields[-4:-1]] == ["selection", "neighbours", "place"]
+    assert [f.default for f in fields[-4:-1]] == ["signed", (), None]
+    assert [f.name for f in fields[-5:-4]] == ["reader"]
+    assert fields[-1].name == "centered" and fields[-1].default is None
 
 
 # 2. item_2 keeps its figures
