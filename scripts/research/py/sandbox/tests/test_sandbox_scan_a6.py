@@ -153,6 +153,7 @@ def make_series(
         values if drift_free is None else drift_free,
         held,
         uncovered,
+        uncovered_by_kind={kind: (uncovered if kind == scan.GAP_KINDS[0] else 0) for kind in scan.GAP_KINDS},
         centered=centered,
     )
 
