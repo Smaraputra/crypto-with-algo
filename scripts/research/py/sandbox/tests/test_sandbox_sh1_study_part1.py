@@ -248,7 +248,7 @@ def test_the_constants_of_the_study() -> None:
     assert m.CASE_SEED == sh1_declaration.CAUSAL_CASES_SEED
     assert m.CASE_BARS == 6_000
     assert m.STEP_MS == 300_000
-    assert not hasattr(m, "run")  # the run is brief 57d2's
+    assert callable(m.run)  # the run is brief 57d2's (the lead changed this line when 57d2 added it)
 
 
 def test_the_cost_of_a_side_is_the_one_of_t1() -> None:
@@ -1241,6 +1241,17 @@ def test_the_module_names_no_reserved_seed_and_draws_only_in_walk_frame() -> Non
         }
         if node.name == "walk_frame":
             in_walk = "default_rng" in names
+            continue
+        if node.name == "_run":
+            # Step 3 of the run (the shift offsets) draws here: one `default_rng` call, no other draw (brief 57d2).
+            calls = [
+                call.func.attr if isinstance(call.func, ast.Attribute) else getattr(call.func, "id", "")
+                for call in ast.walk(node)
+                if isinstance(call, ast.Call)
+            ]
+            assert names & drawing == {"default_rng"}, node.name
+            assert calls.count("default_rng") == 1, node.name
+            assert not (names & draws), node.name
             continue
         assert not (names & drawing), node.name
         assert not (names & draws), node.name

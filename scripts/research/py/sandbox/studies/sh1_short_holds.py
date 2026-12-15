@@ -1,11 +1,15 @@
 """Study SH1: short holds and dynamic exits on 5-minute bars of the ten signal coins. SANDBOX, exploration, no claim.
 
-Part 1 (brief 57d1, this file as it stands) holds the config and its refusals, the declaration with its canonical
-JSON and sha256, the market (the ten coins' 5-minute frames, their funding rows and settlements, and the `Prepared` of
-`sandbox.sh1_scoring` built from them), `plan`, the look-ahead cases (`causal_cases`) and the preflight. Part 2
-(brief 57d2) adds the results for the runner, the artifacts and their check, the report and `run`. Nothing in this part
-draws a null or scores a line. The words of the study brief (`briefs/SH1-short-holds-draft8.md`, draft 8) and of brief
-57d1 govern.
+Part 1 (brief 57d1) holds the config and its refusals, the declaration with its canonical JSON and sha256, the market
+(the ten coins' 5-minute frames, their funding rows and settlements, and the `Prepared` of `sandbox.sh1_scoring` built
+from them), `plan`, the look-ahead cases (`causal_cases`) and the preflight. Part 2 (brief 57d2) holds the real pass
+written line by line (`_run`), the draws, the results for the runner, the artifacts and their check, the report and
+`run`. The words of the study brief (`briefs/SH1-short-holds-draft8.md`, draft 8) and of briefs 57d1 and 57d2 govern.
+
+`run` scores one line at a time (`sh1_scoring.score_real`), builds the line's two tables, checks them at once, appends
+them to `trades.parquet.partial` and `daily.parquet.partial`, keeps a small `Summary` and drops the line. Both files are
+closed and read back and checked whole before any draw, and renamed only at the very end. A failure of any kind (a
+SIGTERM included) removes both partial files and both final names. There is no shard, no resume and no done marker.
 
 The data are the `um-5m` and `um-funding` pulls and the list of bars that Stage 0 treated as missing, read through
 `sandbox.sh1_frames` and `sandbox.t1_bars`. Every bar and every funding row ends before the end of exploration: the span
@@ -22,22 +26,29 @@ The config has no key for it and it changes no result.
 
 Seed record. Every seed of the study is a constant of `sandbox.sh1_declaration`, and this file types none of them. The
 registered null seed and the sign null seed are the config's `seed` and `sign_seed` (`parse_config` compares them to
-the constants, and the draws of part 2 use them). The shift view seed is used by part 2 only. The causal cases seed
-(`CASE_SEED`) is the one seed drawn from here: `walk_frame` is the only function of this module that draws, from the
-seed it is given, and `causal_cases` hands it `CASE_SEED`. The timing seed belongs to the timing command (brief 57f).
-The runner draws the tail changes of `causality.check_causal` from the config seed, which is the registered null seed,
-in its own stream (existing runner behaviour, as for T1). The tests of this part use the seeds 45,400 to 45,499 only.
+the constants, and the draws of part 2 use them). The shift view seed is read at call time from `sh1_declaration` by
+`_run`, which makes the one generator of the shift offsets from it (step 3 of the run, the one call of `default_rng` in
+that function). The causal cases seed (`CASE_SEED`) is the other seed drawn from here: `walk_frame` and that one step of
+`_run` are the only places of this module that draw, `walk_frame` from the seed it is given, and `causal_cases` hands it
+`CASE_SEED`. The timing seed belongs to the timing command (brief 57f). The runner draws the tail changes of
+`causality.check_causal` from the config seed, which is the registered null seed, in its own stream (existing runner
+behaviour, as for T1). The tests of part 1 use the seeds 45,400 to 45,499 only, those of part 2 the seeds 45,500 to
+45,599.
 """
 
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
+import math
 import os
 import re
+import signal
 import sys
-from collections.abc import Callable, Mapping, Sequence
+import threading
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -46,7 +57,10 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
 
+from r4 import stats as r4_stats
 from sandbox import (
     EXPLORE_END_MS,
     HISTORY_END_MS,
@@ -60,9 +74,10 @@ from sandbox import (
     t1_bars,
     t1_cells,
 )
+from sandbox import costs as cost_model
 from sandbox.bars import BAR_COLUMNS
 from sandbox.causality import CausalCase
-from sandbox.runner import Context, Planned
+from sandbox.runner import Context, Planned, Result, Segment, StudyOutput, Year
 from sandbox.studies import t1_time_series
 
 STUDY_ID = "sh1-short-holds"
@@ -107,6 +122,34 @@ CASE_START_MS = 1_577_836_800_000  # 2020-01-01 00:00 UTC
 POSITION_CASES = (("tsm12", "t3", 1), ("don12", "s2sig", 1), ("tb1c", "sig", 0))
 EXIT_CODES = {kind: code for code, kind in enumerate(t1_cells.EXIT_KINDS, start=1)}
 
+# Part 2. The number of draws of each null and of shift offsets: the declared counts, read from `sh1_declaration` and
+# passed explicitly (the defaults of `run_draws` and `shift_offsets` are bound when `sh1_scoring` is imported, so a
+# replaced default would not reach them). No config key reaches them, and a test replaces them to run a tiny panel.
+DRAWS = sh1_declaration.N_NULL_DRAWS
+SHIFT_COUNT = sh1_declaration.N_SHIFT_OFFSETS
+# Part 2. The artifacts.
+ERA = "perp"
+SEGMENT_LABEL = "perp"
+TRADES_FILE = "trades.parquet"
+DAILY_FILE = "daily.parquet"
+ARTIFACT_FILES = (TRADES_FILE, DAILY_FILE)
+PARTIAL_SUFFIX = ".partial"
+PARQUET_COMPRESSION = "zstd"
+# The rows of a row group of both files. None leaves pyarrow's own default, so a line may span several consecutive row
+# groups when the writer caps their length; a test makes it small.
+ROW_GROUP_ROWS: int | None = None
+HASH_CHUNK_BYTES = 1_048_576
+# CHOICE: the values of T1's tolerances (`t1_time_series.CONSISTENCY_REL_TOL` and `CONSISTENCY_ABS_TOL`), copied.
+CONSISTENCY_REL_TOL = 1e-9
+CONSISTENCY_ABS_TOL = 1e-15
+TERMINATE_CODE = 128 + int(signal.SIGTERM)
+# The header names the end of exploration by its constant and never writes the date.
+HEADER_LINES = (
+    f"{sh1_scoring.MARKING}.",
+    f"Study {STUDY_ID}: 5-minute bars of the ten signal coins. History ends at the end of exploration "
+    "(`EXPLORE_END`, exclusive). No figure here is a sealed read.",
+)
+
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 _WORKERS_RE = re.compile(r"[1-9][0-9]*")
 _DATE = re.compile(r"\b(\d{4})-(\d{2})-(\d{2})")
@@ -114,6 +157,7 @@ _EPOCH_UTC = datetime(1970, 1, 1, tzinfo=UTC)
 _FIRST_SEALED_YEAR = 2025
 
 __all__ = [
+    "ARTIFACT_FILES",
     "BARS_ID",
     "CASE_BARS",
     "CASE_COIN",
@@ -122,7 +166,10 @@ __all__ = [
     "COINS",
     "CONFIG_KEYS",
     "CONTROL_IDS",
+    "DAILY_FILE",
+    "DAILY_SCHEMA",
     "DATASET_KINDS",
+    "DRAWS",
     "FINGERPRINT_NAMES",
     "FLOW_RUN",
     "FUNDING_ID",
@@ -130,18 +177,33 @@ __all__ = [
     "MIN_COIN_BARS",
     "MISSING_ID",
     "POSITION_CASES",
+    "ROW_GROUP_ROWS",
+    "SHIFT_COUNT",
     "STUDY_ID",
+    "TRADES_FILE",
+    "TRADES_SCHEMA",
     "TRIAL_LINES",
     "WORKERS_ENV",
+    "ArtifactError",
+    "ArtifactReport",
+    "Basis",
     "ConfigError",
     "Coin",
     "Declaration",
     "Loaded",
+    "Row",
     "Settings",
+    "Summary",
+    "Terminated",
+    "basis_of",
     "build_declaration",
     "build_parser",
     "causal_cases",
+    "check_files",
+    "check_line",
     "cost_of",
+    "cost_text",
+    "daily_table",
     "declaration_hash",
     "declaration_json",
     "first_defined",
@@ -155,7 +217,11 @@ __all__ = [
     "prepare",
     "preflight_lines",
     "rebuild_declaration",
+    "run",
     "run_preflight",
+    "summary_of",
+    "to_result",
+    "trades_table",
     "walk_frame",
     "worker_count",
 ]
@@ -930,13 +996,890 @@ def run_preflight(config_path: str, write: Callable[[str], None]) -> int:
     return 0 if matches else 1
 
 
-# 7. Command line
+# 7. The artifacts: `trades.parquet` and `daily.parquet`, and the check that rebuilds one from the other.
+
+# CHOICE: T1's `TRADES_SCHEMA` without `covered` and `atIntervalChange`. SH1 judges the coverage of the funding per
+# coin-day in the scan (Amendment 1), and `sh1_scoring.trade_charges` gives the charge of a trade only.
+TRADES_SCHEMA = pa.schema(
+    [
+        ("recordId", pa.string()),
+        ("era", pa.string()),
+        ("timeframe", pa.string()),
+        ("symbol", pa.string()),
+        ("sign", pa.int64()),
+        ("signalIdx", pa.int64()),
+        ("exitSignalIdx", pa.int64()),
+        ("entryIdx", pa.int64()),
+        ("exitIdx", pa.int64()),
+        ("entryTime", pa.int64()),
+        ("exitTime", pa.int64()),
+        ("entryPrice", pa.float64()),
+        ("exitPrice", pa.float64()),
+        ("gross", pa.float64()),
+        ("markedOpen", pa.bool_()),
+        ("year", pa.int64()),
+        ("net", pa.float64()),
+        ("fundingPaid", pa.float64()),
+        ("unit", pa.float64()),
+        ("exitKind", pa.string()),
+        ("intrabar", pa.bool_()),
+        ("stopLevel", pa.float64()),
+        ("targetLevel", pa.float64()),
+    ]
+)
+# T1's `DAILY_SCHEMA`, unchanged.
+DAILY_SCHEMA = pa.schema(
+    [
+        ("recordId", pa.string()),
+        ("era", pa.string()),
+        ("timeframe", pa.string()),
+        ("symbol", pa.string()),
+        ("day", pa.int64()),
+        ("bars", pa.int32()),
+        ("gross", pa.float64()),
+        ("cost", pa.float64()),
+        ("net", pa.float64()),
+        ("longNet", pa.float64()),
+        ("shortNet", pa.float64()),
+    ]
+)
+_RETURN_FLOATS = ("gross", "cost", "net", "longNet", "shortNet")
+
+
+class ArtifactError(ValueError):
+    """An artifact does not reproduce the figures of the run, or a file of the run folder is not as expected.
+
+    # CHOICE: SH1's own class (T1's is not imported), a subclass of ValueError as T1's is.
+    """
+
+
+@dataclass(frozen=True)
+class Basis:
+    """What a line is rebuilt from: the treated bars of each coin, the cost of a side of each coin and its settlements
+    (the `settleTime` and `rate` arrays of `t1_bars.settlements`), all in `COINS` order."""
+
+    frames: Mapping[str, pd.DataFrame]
+    costs: Mapping[str, float]
+    settlements: Mapping[str, tuple[np.ndarray, np.ndarray]]
+
+
+def basis_of(market: Mapping[str, Coin]) -> Basis:
+    """The `Basis` of a market, in `COINS` order. The settlements are those of `t1_bars.settlements(coin.funding)`."""
+    found = {symbol: t1_bars.settlements(market[symbol].funding) for symbol in COINS}
+    return Basis(
+        frames={symbol: market[symbol].frame.frame for symbol in COINS},
+        costs={symbol: cost_of(symbol) for symbol in COINS},
+        settlements={
+            symbol: (frame["settleTime"].to_numpy(dtype=np.int64), frame["rate"].to_numpy(dtype=np.float64))
+            for symbol, frame in found.items()
+        },
+    )
+
+
+def _repeat(value: str, count: int) -> pa.Array:
+    return pa.repeat(pa.scalar(value, type=pa.string()), count)
+
+
+def _nullable(values: np.ndarray, type_: pa.DataType) -> pa.Array:
+    """A float column where NaN is a null (a stop level that an exit does not have)."""
+    return pa.array(values, type=type_, mask=np.isnan(values))
+
+
+def trades_table(result: sh1_scoring.LineResult, basis: Basis) -> pa.Table:
+    """The trades of one line: every coin in `COINS` order, each coin's trades in the order of its trade frame, in
+    `TRADES_SCHEMA`.
+
+    `entryTime` is the open of the entry bar. `exitTime` is the open of the exit bar, and for a trade marked open at the
+    end (`exitKind` `end`) the close of its last bar, `open_time[exitIdx] + STEP_MS`, the time that
+    `sh1_scoring.trade_charges` charges to. `gross`, `net` and `year` are T1's: the gross is `sign * ln(exitPrice /
+    entryPrice)`, the net is the gross less the cost of the trade's fills, and a trade marked open at the end pays its
+    entry only, in every line, the baseline included. `fundingPaid` is the line's charge of each trade
+    (`LineResult.funding`). There is no weight column and no coverage flag.
+
+    # CHOICE: copied from T1's `trades_table`, adapted. `exitSignalIdx` is the engine's column and is not refused when
+    # it differs from `exitIdx - 1 - delay` (T1 refuses it), because the brief names no such rule for SH1.
+    """
+    parts: list[pa.Table] = []
+    for symbol in basis.frames:
+        frame = result.trades[symbol]
+        count = len(frame)
+        if count == 0:
+            continue
+        if list(frame.columns) != list(t1_cells.TRADE_COLUMNS):
+            raise ValueError(f"the trades of {symbol} have columns {list(frame.columns)}")
+        charges = result.funding.get(symbol)
+        if charges is None or len(charges) != count:
+            raise ValueError(f"{result.record_id} {symbol}: the funding of the trades was not computed")
+        open_time = basis.frames[symbol]["openTime"].to_numpy(dtype=np.int64)
+        sign = frame["sign"].to_numpy(dtype=np.int64)
+        entry = frame["entryIdx"].to_numpy(dtype=np.int64)
+        leave = frame["exitIdx"].to_numpy(dtype=np.int64)
+        kind = frame["exitKind"].to_numpy(dtype=object)
+        ended = kind == t1_cells.KIND_END
+        entry_price = frame["entryPrice"].to_numpy(dtype=np.float64)
+        exit_price = frame["exitPrice"].to_numpy(dtype=np.float64)
+        entry_time = open_time[entry]
+        exit_time = np.where(ended, open_time[leave] + STEP_MS, open_time[leave])
+        gross = sign * np.log(exit_price / entry_price)
+        fills = 2.0 - ended.astype(np.float64)
+        net = gross - fills * basis.costs[symbol]
+        year = entry_time.astype("datetime64[ms]").astype("datetime64[Y]").astype(np.int64) + 1970
+        columns: dict[str, pa.Array] = {
+            "recordId": _repeat(result.record_id, count),
+            "era": _repeat(ERA, count),
+            "timeframe": _repeat(sh1_declaration.TIMEFRAME, count),
+            "symbol": _repeat(symbol, count),
+            "sign": pa.array(sign, type=pa.int64()),
+            "signalIdx": pa.array(frame["signalIdx"].to_numpy(dtype=np.int64), type=pa.int64()),
+            "exitSignalIdx": pa.array(frame["exitSignalIdx"].to_numpy(dtype=np.int64), type=pa.int64()),
+            "entryIdx": pa.array(entry, type=pa.int64()),
+            "exitIdx": pa.array(leave, type=pa.int64()),
+            "entryTime": pa.array(entry_time, type=pa.int64()),
+            "exitTime": pa.array(exit_time, type=pa.int64()),
+            "entryPrice": pa.array(entry_price, type=pa.float64()),
+            "exitPrice": pa.array(exit_price, type=pa.float64()),
+            "gross": pa.array(gross, type=pa.float64()),
+            "markedOpen": pa.array(frame["markedOpen"].to_numpy(dtype=bool), type=pa.bool_()),
+            "year": pa.array(year, type=pa.int64()),
+            "net": pa.array(net, type=pa.float64()),
+            "fundingPaid": pa.array(np.asarray(charges, dtype=np.float64), type=pa.float64()),
+            "unit": _nullable(frame["unit"].to_numpy(dtype=np.float64), pa.float64()),
+            "exitKind": pa.array(kind.tolist(), type=pa.string()),
+            "intrabar": pa.array(frame["intrabar"].to_numpy(dtype=bool), type=pa.bool_()),
+            "stopLevel": _nullable(frame["stopLevel"].to_numpy(dtype=np.float64), pa.float64()),
+            "targetLevel": _nullable(frame["targetLevel"].to_numpy(dtype=np.float64), pa.float64()),
+        }
+        parts.append(pa.table(columns, schema=TRADES_SCHEMA))
+    return pa.concat_tables(parts) if parts else TRADES_SCHEMA.empty_table()
+
+
+def daily_table(result: sh1_scoring.LineResult) -> pa.Table:
+    """The daily rows of one line: every coin in `COINS` order, each coin's days in order, flat days included.
+
+    # CHOICE: copied from T1's `daily_table`, with the timeframe of SH1 and the coins in `COINS` order.
+    """
+    frames = [result.daily[symbol].assign(symbol=symbol) for symbol in COINS]
+    frame = pd.concat(frames, ignore_index=True)
+    count = len(frame)
+    columns: dict[str, pa.Array] = {
+        "recordId": _repeat(result.record_id, count),
+        "era": _repeat(ERA, count),
+        "timeframe": _repeat(sh1_declaration.TIMEFRAME, count),
+    }
+    for field_ in DAILY_SCHEMA:
+        if field_.name not in columns:
+            columns[field_.name] = pa.array(frame[field_.name].to_numpy(), type=field_.type)
+    return pa.table(columns, schema=DAILY_SCHEMA)
+
+
+def _expect(ok: bool, message: str) -> None:
+    if not ok:
+        raise ArtifactError(message)
+
+
+def check_line(basis: Basis, record_id: str, trades: pa.Table, daily: pa.Table, figure: float | None = None) -> None:
+    """Refuse the tables of a line that do not reproduce each other, the treated bars and the funding of the pull.
+
+    Per coin: the daily rows are rebuilt from the trades and the bars (`t1_time_series.rebuild_returns` with a trade
+    marked open at the end paying its entry only, in every line, then `daily_of`) and must equal the stored `day` and
+    `bars` and, within `CONSISTENCY_REL_TOL` and `CONSISTENCY_ABS_TOL`, `gross`, `cost`, `net`, `longNet` and
+    `shortNet`. The entry and exit times must be the open times that the indices name (the close of the last bar for a
+    trade marked open), and `fundingPaid` must equal `sh1_scoring.trade_charges` of the stored trades and the
+    settlements, bit for bit. With a `figure` the pooled sum of the daily `gross` over all coins, divided by the bars,
+    must equal it within the same tolerances. A coin that the daily rows hold and the bars do not, or the reverse, is
+    refused, and so is every other schema or record id.
+
+    # CHOICE: the `figure` is an optional argument, so that `check_files` can run the same check from the files with
+    # the figures that `run` kept.
+    """
+    _expect(trades.schema.names == TRADES_SCHEMA.names, "trades.parquet holds other columns than TRADES_SCHEMA")
+    _expect(daily.schema.names == DAILY_SCHEMA.names, "daily.parquet holds other columns than DAILY_SCHEMA")
+    stored_trades = trades.to_pandas()
+    stored_daily = daily.to_pandas()
+    for name, frame in (("trades", stored_trades), ("daily", stored_daily)):
+        _expect(bool((frame["recordId"] == record_id).all()), f"{record_id}: a {name} row belongs to another line")
+        _expect(
+            bool((frame["timeframe"] == sh1_declaration.TIMEFRAME).all()),
+            f"{record_id}: a {name} row has another timeframe",
+        )
+        _expect(bool((frame["era"] == ERA).all()), f"{record_id}: a {name} row has another era")
+    frames = basis.frames
+    _expect(
+        sorted(stored_daily["symbol"].unique().tolist()) == sorted(frames),
+        f"{record_id}: the daily rows do not hold exactly the coins of the bars",
+    )
+    _expect(set(stored_trades["symbol"]) <= set(frames), f"{record_id}: a trade belongs to a coin that has no bars")
+    for symbol, bars in frames.items():
+        open_time = bars["openTime"].to_numpy(dtype=np.int64)
+        mine = stored_trades[stored_trades["symbol"] == symbol].reset_index(drop=True)
+        rebuilt = t1_time_series.daily_of(
+            t1_time_series.rebuild_returns(mine, bars, basis.costs[symbol], end_pays_exit=False)
+        )
+        stored = stored_daily[stored_daily["symbol"] == symbol].reset_index(drop=True)
+        where = f"{record_id} {symbol}"
+        _expect(
+            len(stored) == len(rebuilt),
+            f"{where}: {len(stored)} daily rows, the bars and trades rebuild {len(rebuilt)}",
+        )
+        _expect(np.array_equal(stored["day"].to_numpy(), rebuilt["day"].to_numpy()), f"{where}: the days differ")
+        _expect(
+            np.array_equal(stored["bars"].to_numpy(), rebuilt["bars"].to_numpy()),
+            f"{where}: the bars of a day differ from the treated bars",
+        )
+        for name in _RETURN_FLOATS:
+            close = np.allclose(
+                stored[name].to_numpy(dtype=np.float64),
+                rebuilt[name].to_numpy(dtype=np.float64),
+                rtol=CONSISTENCY_REL_TOL,
+                atol=CONSISTENCY_ABS_TOL,
+            )
+            _expect(bool(close), f"{where}: the daily {name} is not what the trades and the bars rebuild")
+        if len(mine) == 0:
+            continue
+        entry = mine["entryIdx"].to_numpy(dtype=np.int64)
+        leave = mine["exitIdx"].to_numpy(dtype=np.int64)
+        ended = mine["exitKind"].to_numpy(dtype=object) == t1_cells.KIND_END
+        _expect(
+            np.array_equal(mine["entryTime"].to_numpy(dtype=np.int64), open_time[entry]),
+            f"{where}: an entryTime is not the open of its entry bar",
+        )
+        _expect(
+            np.array_equal(
+                mine["exitTime"].to_numpy(dtype=np.int64), np.where(ended, open_time[leave] + STEP_MS, open_time[leave])
+            ),
+            f"{where}: an exitTime is not the open of its exit bar (the close of the last bar for a trade marked open)",
+        )
+        settle_time, rate = basis.settlements[symbol]
+        charges = sh1_scoring.trade_charges(mine, open_time, settle_time, rate)
+        _expect(
+            np.array_equal(mine["fundingPaid"].to_numpy(dtype=np.float64), charges),
+            f"{where}: the funding of a trade is not what the settlements of the pull give",
+        )
+    if figure is not None:
+        bars_total = int(stored_daily["bars"].to_numpy(dtype=np.int64).sum())
+        _expect(
+            bars_total == sum(len(coin_bars) for coin_bars in frames.values()),
+            f"{record_id}: the daily rows do not hold every bar of the coins",
+        )
+        pooled = float(stored_daily["gross"].to_numpy(dtype=np.float64).sum()) / bars_total
+        _expect(
+            math.isclose(pooled, figure, rel_tol=CONSISTENCY_REL_TOL, abs_tol=CONSISTENCY_ABS_TOL),
+            f"{record_id}: the daily gross over the bars is not the figure of the line",
+        )
+
+
+def _runs(file: pq.ParquetFile) -> list[tuple[str, list[int]]]:
+    """The record ids of the row groups of a file written here, as runs of consecutive row groups that hold one id.
+
+    A row group must hold exactly one record id (its statistics have equal minimum and maximum). A line may span several
+    consecutive row groups, so that a writer may cap their length.
+    """
+    meta = file.metadata
+    column = file.schema_arrow.get_field_index("recordId")
+    runs: list[tuple[str, list[int]]] = []
+    for group in range(meta.num_row_groups):
+        stats = meta.row_group(group).column(column).statistics
+        if stats is None or not stats.has_min_max or stats.min != stats.max:
+            raise ArtifactError("a row group must hold exactly one record id")
+        if runs and runs[-1][0] == stats.min:
+            runs[-1][1].append(group)
+        else:
+            runs.append((stats.min, [group]))
+    return runs
+
+
+def check_files(
+    basis: Basis,
+    record_ids: Sequence[str],
+    trades_path: Path,
+    daily_path: Path,
+    figures: Mapping[str, float] | None = None,
+) -> int:
+    """Read both files back, one line at a time, and run `check_line` on every record id, in the order given. Returns
+    the lines checked.
+
+    A line is the run of consecutive row groups that hold its record id. `daily.parquet` holds every planned line and
+    `trades.parquet` only those with a trade, each in the order of `record_ids`. A record id in two runs that are not
+    adjacent, a line missing from `daily.parquet`, a line that is not in `record_ids` and a file out of that order are
+    refused. Neither file is read whole: each line's row groups are read, checked and dropped in turn. With `figures`
+    (by record id) every line is also checked against its figure.
+    """
+    planned = list(record_ids)
+    with pq.ParquetFile(trades_path) as trades_file, pq.ParquetFile(daily_path) as daily_file:
+        daily_runs = _runs(daily_file)
+        trade_runs = _runs(trades_file)
+        for label, runs in (("daily", daily_runs), ("trades", trade_runs)):
+            names = [name for name, _ in runs]
+            _expect(len(set(names)) == len(names), f"{label}.parquet holds a line in more than one run of row groups")
+        daily_ids = [name for name, _ in daily_runs]
+        trade_ids = [name for name, _ in trade_runs]
+        _expect(daily_ids == planned, "daily.parquet does not hold every line, in the order planned")
+        _expect(set(trade_ids) <= set(planned), "trades.parquet holds a line that is not planned")
+        with_trades = set(trade_ids)
+        in_order = [name for name in planned if name in with_trades]
+        _expect(trade_ids == in_order, "trades.parquet is not in the order planned")
+        daily_groups = dict(daily_runs)
+        trade_groups = dict(trade_runs)
+        for record_id in planned:
+            daily = daily_file.read_row_groups(daily_groups[record_id])
+            groups = trade_groups.get(record_id)
+            trades = trades_file.read_row_groups(groups) if groups else TRADES_SCHEMA.empty_table()
+            check_line(basis, record_id, trades, daily, None if figures is None else figures[record_id])
+            del trades, daily
+    return len(planned)
+
+
+@dataclass(frozen=True)
+class ArtifactReport:
+    """What the run wrote: the names, rows, bytes and sha256 of each file and the lines that the read-back rebuilt."""
+
+    names: tuple[str, ...]
+    rows: Mapping[str, int]
+    file_bytes: Mapping[str, int]
+    sha256: Mapping[str, str]
+    lines_checked: int
+
+
+def file_sha256(path: Path) -> str:
+    """The sha256 of a file, hashed in chunks of `HASH_CHUNK_BYTES` (1 MiB)."""
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        while chunk := handle.read(HASH_CHUNK_BYTES):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _artifact_report(final: Mapping[str, Path], rows: Mapping[str, int], lines_checked: int) -> ArtifactReport:
+    """The report of the renamed files. The rows that each file holds must be those that were written to it."""
+    for name in ARTIFACT_FILES:
+        with pq.ParquetFile(final[name]) as handle:
+            found = handle.metadata.num_rows
+        _expect(found == rows[name], f"{name} holds {found} rows, and {rows[name]} were written")
+    return ArtifactReport(
+        names=ARTIFACT_FILES,
+        rows=dict(rows),
+        file_bytes={name: final[name].stat().st_size for name in ARTIFACT_FILES},
+        sha256={name: file_sha256(final[name]) for name in ARTIFACT_FILES},
+        lines_checked=lines_checked,
+    )
+
+
+# 8. What is kept of a line, and the results for the runner
+
+
+@dataclass(frozen=True, eq=False)
+class Summary:
+    """All that is kept of a line after its iteration of the real pass (the lead's rule, E6): no trade frame, no daily
+    frame and no array of bar length."""
+
+    record_id: str
+    kind: str
+    bars: int
+    figure: float
+    net: float
+    net_funding: float | None
+    trades_count: int
+    years: tuple[tuple[Any, ...], ...]
+    extras: dict[str, float | None]
+    views: dict[str, float]
+
+
+def summary_of(result: sh1_scoring.LineResult) -> Summary:
+    """The `Summary` of a line: plain numbers and small dicts only."""
+    return Summary(
+        record_id=result.record_id,
+        kind=result.kind,
+        bars=result.bars,
+        figure=result.figure,
+        net=result.net,
+        net_funding=result.net_funding,
+        trades_count=result.trades_count,
+        years=result.years,
+        extras=dict(result.extras),
+        views=dict(result.views),
+    )
+
+
+def cost_text(symbols: Sequence[str] | None = None) -> str:
+    """The cost model in words: T1's wording, changed to say that neither the cost nor the funding is in the tested
+    figure, which is gross, and that a trade marked open at the end pays its entry only in every line, the baseline
+    included."""
+    names = COINS if symbols is None else symbols
+    slippage = ", ".join(f"{s} {cost_model.slippage_bps(s, None, tail_bps=None):g} bps" for s in sorted(names))
+    fee_bps = cost_model.BINANCE_FUTURES_TAKER_FEE * 10_000
+    return (
+        f"Per side: taker fee {fee_bps:g} bps plus slippage ({slippage}), charged "
+        "at every fill. The tested figure is gross: neither the cost nor the funding is in it, and they enter the net "
+        "figures beside it only. A trade marked open at the end pays its entry only, in every line, the baseline "
+        "included."
+    )
+
+
+def to_result(
+    item: Planned,
+    summary: Summary,
+    outcomes: Mapping[str, Sequence[sh1_scoring.DrawResult]] | None,
+    cost: str,
+) -> tuple[Result, float | None, float | None]:
+    """The runner's result of one planned line, and its p under the registered null and under the sign flip.
+
+    A trial line has one segment: `gross` and `observed` are the tested figure (the GROSS figure), `net` the net per
+    bar, `null_draws` the figures of the registered null in draw order and `null_name` its name. `p` (returned beside
+    the result, not put into `extra`, which the runner recomputes) and `pSign` use `r4.stats.p_value`. `extra` holds
+    every key of the line's `extras` and `views`, `pSign`, the mean trade count of the draws of each null beside
+    `trades`, and `netFundingPerBar` as None when `extras` has none. The control has its figures, no null and no p.
+
+    # CHOICE: the draws come in as `outcomes`, the dict that `sh1_scoring.run_draws` returns, keyed by null name.
+    """
+    extra: dict[str, float | None] = dict(summary.extras)
+    extra.update(summary.views)
+    extra.setdefault("netFundingPerBar", None)
+    p: float | None = None
+    p_sign: float | None = None
+    draws: np.ndarray | None = None
+    trial = item.kind == "trial"
+    if trial:
+        if outcomes is None:
+            raise ValueError(f"{item.record_id}: a trial line needs both nulls")
+        registered = outcomes[sh1_scoring.REGISTERED_NULL]
+        signed = outcomes[sh1_scoring.SIGN_NULL]
+        draws = np.array([draw.figures[item.record_id] for draw in registered], dtype=np.float64)
+        sign_draws = np.array([draw.figures[item.record_id] for draw in signed], dtype=np.float64)
+        p = float(r4_stats.p_value(summary.figure, draws))
+        p_sign = float(r4_stats.p_value(summary.figure, sign_draws))
+        extra["pSign"] = p_sign
+        extra["meanDrawTradesRegistered"] = sh1_scoring.mean_draw_trades(registered, item.record_id)
+        extra["meanDrawTradesSign"] = sh1_scoring.mean_draw_trades(signed, item.record_id)
+    segment = Segment(
+        label=SEGMENT_LABEL,
+        years=tuple(Year(year=int(row[0]), n=int(row[1]), gross=row[2], net=row[3]) for row in summary.years),
+        gross=summary.figure,
+        net=summary.net,
+        observed=summary.figure if trial else None,
+        null_draws=draws,
+        null_name=sh1_scoring.REGISTERED_NULL if trial else None,
+        extra=extra,
+    )
+    return Result(record_id=item.record_id, cost=cost, segments=(segment,), notes=""), p, p_sign
+
+
+# 9. The report. Every table lists the lines in the order of the declaration. Nothing here ranks lines, and no view
+# decides anything.
+
+# The two paragraphs of the study brief on the tested figure (section "Figures and nulls"), quoted and not reworded.
+_TESTED_FIGURE_TEXT = (
+    "**Tested figure of a line (gate B2, the lead's choice, third question for the owner):** the mean GROSS log "
+    "return per bar of the segment, pooled over the ten coins' bars, flat bars counted as zero, with no fee, "
+    "no slippage and no funding. Costs and funding enter the series that checks 2 to 6 read, unchanged. Why "
+    "not the net figure that T1 tested: every draw re-runs the signals, and on sign-flipped data a rule "
+    "triggers at another rate than on real data, because real 5-minute returns and real taker flow depend "
+    "on their own past. A round trip costs about as much as many of these holds move, so with costs inside "
+    "the figure check 1 would compare trade counts and not direction: a rule that only trades less often on "
+    "real data would pass, and its mirror with it. T1 and AB1 answered the same mechanism with a recorded "
+    "calibration on synthetic panels. At 5 minutes such a calibration is out of reach (T1's own 1h part was "
+    "estimated at 80 to 1,600 core-hours, and a 5-minute panel holds twelve times the bars). Each line prints "
+    "its trade count beside the mean trade count of the draws of each null, so the size of the difference is "
+    "on the page. The stops add a second way for real data and draws to differ, the rate at which a level is "
+    "touched inside a bar, which T1's calibration also looked for. A gross figure does not remove that one. "
+    "Under the null the sign flip tests, a flipped bar with its mirrored high and low is as likely as the "
+    "real one, so `pSign` stays exact there. For the registered null, which flips around the drift, that holds "
+    "approximately, to the size of the drift of a bar."
+)
+_SEALED_READ_TEXT = (
+    "**What that choice means for a sealed read (clause C4).** C4's judged figure is the cell's tested figure, "
+    "so a sealed read of an SH1 nominee would judge the gross figure against the nulls, and the costs would "
+    "decide through C4's first condition (the mean of the series after fee, slippage and funding above zero) "
+    "and through checks 2 to 6 before it. For a rule whose cost is the same on the real data and on every draw, "
+    "the net figure's p equals the gross figure's p, because the same cost is taken from both sides. Where the "
+    "costs differ the two part: a rule that trades less often on real data than on its draws passes a net figure "
+    "by paying fewer fees, which the gross figure removes, and a rule that trades more often on real data fails "
+    "a net figure for its extra fees, which the gross figure no longer asks. So the choice removes one bias and "
+    "drops one hurdle: at check 1 and at a sealed read costs enter only through the other conditions, and at a "
+    "sealed read only through C4's condition that the mean after costs is above zero. The third owner question "
+    "says so."
+)
+
+
+@dataclass(frozen=True, eq=False)
+class Row:
+    """A line of the report: its summary, its two p values (None for the control) and the mean trade counts of the
+    draws of each null (None for the control)."""
+
+    summary: Summary
+    p: float | None
+    p_sign: float | None
+    mean_registered: float | None
+    mean_sign: float | None
+
+
+def _fmt(value: float | int | None) -> str:
+    if value is None:
+        return "n/a"
+    if isinstance(value, (int, np.integer)):
+        return str(int(value))
+    return f"{float(value):.6g}"
+
+
+def _md_table(headers: Sequence[str], rows: Sequence[Sequence[object]]) -> str:
+    out = ["| " + " | ".join(headers) + " |", "| " + " | ".join("---" for _ in headers) + " |"]
+    for row in rows:
+        out.append("| " + " | ".join(r if isinstance(r, str) else _fmt(r) for r in row) + " |")  # type: ignore[arg-type]
+    return "\n".join(out)
+
+
+def _mix(extras: Mapping[str, float | None]) -> str:
+    return " ".join(f"{kind} {_fmt(extras.get(f'exitShare_{kind}'))}" for kind in t1_cells.EXIT_KINDS)
+
+
+def _declaration_section(declaration: Declaration, digest: str) -> str:
+    fingerprints = ", ".join(f"{name} {sha}" for name, sha in sorted(declaration.fingerprints.items()))
+    counts = declaration.counts
+    seeds = declaration.seeds
+    return (
+        "## Declaration\n\n"
+        f"Declaration hash {digest}. Code digest {declaration.code_digest}. Fingerprints: {fingerprints}.\n\n"
+        f"Counts: {sh1_declaration.cell_count(declaration.flow_run)} cells, {counts['trialLines']} trial lines (every "
+        f"cell at delay 0 and at delay 1), {counts['controls']} control, {counts['charged']} charged.\n\n"
+        f"Seeds: registered null {seeds['registeredNull']}, sign null {seeds['signNull']}, shift view "
+        f"{seeds['shiftView']}, causal cases {seeds['causalCases']}. Draws: {DRAWS} of each null for every trial "
+        f"line, the exit logic re-run on every surrogate, and {SHIFT_COUNT} offsets of the shift view. Draw d of the "
+        "registered null comes from the stream [registered seed, d], draw d of the sign null from [sign seed, d], "
+        "and the offsets from one generator on [shift view seed]."
+    )
+
+
+def _preflight_section(lines: Sequence[str]) -> str:
+    return "## Preflight\n\nCounts of the inputs, as the preflight prints them (no price, no return).\n\n```text\n" + (
+        "\n".join(lines) + "\n```"
+    )
+
+
+def _line_table(rows: Sequence[Row]) -> str:
+    headers = (
+        "line",
+        "trades",
+        "meanDrawTradesRegistered",
+        "meanDrawTradesSign",
+        "figure",
+        "net",
+        "netFunding",
+        "p",
+        "pSign",
+        "pShift",
+        "clockFigure",
+        "grossMinusClock",
+    )
+    ordered = [r for r in rows if r.summary.kind == "trial"] + [r for r in rows if r.summary.kind != "trial"]
+    body = [
+        (
+            r.summary.record_id,
+            r.summary.trades_count,
+            r.mean_registered,
+            r.mean_sign,
+            r.summary.figure,
+            r.summary.net,
+            r.summary.net_funding,
+            r.p,
+            r.p_sign,
+            r.summary.views["pShift"],
+            r.summary.views["clockFigure"],
+            r.summary.views["grossMinusClock"],
+        )
+        for r in ordered
+    ]
+    return (
+        "## Lines\n\nOne row per line in the order of the declaration, no row ordered by a figure, the baseline "
+        "`sh1-baseline-5m` in the last row. `figure` is the tested figure (the mean GROSS log return per bar, flat "
+        "bars counted as zero, no cost and no funding), `net` the same with the cost of every fill, `netFunding` also "
+        "with the funding. `p` is the one-sided p of the figure under the registered null, `pSign` under the sign "
+        "flip, `pShift` the share of moved paths at or above the real one, and `clockFigure` and `grossMinusClock` "
+        "the clock view. `meanDrawTradesRegistered` and `meanDrawTradesSign` are the mean trade counts of the draws "
+        "of each null, beside `trades`. `pShift` and the clock view decide nothing. A value that is not there reads "
+        "n/a.\n\n" + _md_table(headers, body)
+    )
+
+
+def _year_table(rows: Sequence[Row]) -> str:
+    body = [(r.summary.record_id, *year_row) for r in rows for year_row in r.summary.years]
+    return (
+        "## Per calendar year\n\nOne row per line and UTC calendar year of the bar's open, each figure a mean per bar "
+        "of that year: the gross figure, the net figure with costs, and with costs and funding, and the long and the "
+        "short side apart (the `YEAR_COLUMNS` rows).\n\n" + _md_table(("line", *sh1_scoring.YEAR_COLUMNS), body)
+    )
+
+
+def _holding_table(rows: Sequence[Row]) -> str:
+    headers = (
+        "line",
+        "trades",
+        "meanGrossPerTrade",
+        "meanRoundTripCost",
+        "meanNetPerTrade",
+        "holdMedian",
+        "holdP90",
+        "holdShareAbove48",
+        "exitMix",
+    )
+    body = [
+        (
+            r.summary.record_id,
+            r.summary.trades_count,
+            r.summary.extras["meanGrossPerTrade"],
+            r.summary.extras["meanRoundTripCost"],
+            r.summary.extras["meanNetPerTrade"],
+            r.summary.extras["holdMedian"],
+            r.summary.extras["holdP90"],
+            r.summary.extras["holdShareAbove48"],
+            _mix(r.summary.extras),
+        )
+        for r in rows
+    ]
+    return (
+        "## Holding\n\nPer line, the mean gross return per trade beside the mean cost of a round trip, the mean net "
+        "return per trade, the median and the 90th percentile of the holding time in 5-minute bars, the share of "
+        "trades held longer than 48 bars and the share of each exit kind. A mean over no trade is n/a.\n\n"
+        + _md_table(headers, body)
+    )
+
+
+def _notes_section() -> str:
+    return (
+        "## Notes\n\n"
+        f"- {sh1_scoring.MARKING}. Every figure here is on history before the end of exploration (`EXPLORE_END`, "
+        "exclusive) and none is a sealed read. A cell is a nomination at most, and only the scan of the confirmation "
+        "rule can name one.\n"
+        "- The tested figure of every line is gross. The two paragraphs of the study brief on it, quoted:\n\n"
+        f"> {_TESTED_FIGURE_TEXT}\n\n"
+        f"> {_SEALED_READ_TEXT}\n\n"
+        "- `pShift` (the same holds on other days) and the clock view (`clockFigure`, `grossMinusClock`) decide "
+        "nothing.\n"
+        "- The lines are listed in the order of the declaration in every table. No table is ordered by a figure.\n"
+        "- The baseline `sh1-baseline-5m` is a control, and has no p. A trade marked open at the end pays its entry "
+        "only, in every line, the baseline included.\n"
+        "- Nothing here is a claim."
+    )
+
+
+def _artifact_section(report: ArtifactReport) -> str:
+    """Built after the rename, from the values of the files: it calls nothing on the market."""
+    rows = [(name, report.rows[name], report.file_bytes[name], report.sha256[name]) for name in report.names]
+    return (
+        "## Artifacts\n\n"
+        f"{TRADES_FILE}: one row per trade of every line and coin (the engine's columns, `unit`, `exitKind`, "
+        "`intrabar`, `stopLevel`, `targetLevel`, `exitSignalIdx`, the funding paid by `sh1_scoring.trade_charges`, no "
+        "weight column and no coverage flag), one run of row groups for every line that has a trade. "
+        f"{DAILY_FILE}: one row per line, coin and UTC day with a bar, flat days included, with the day's bars, gross, "
+        "cost, net, long net and short net, one run of row groups for every line. Both files were read back one line "
+        "at a time, and every line's daily rows were rebuilt from its trades and the treated bars, and its funding "
+        f"from the settlements of the pull, within {CONSISTENCY_REL_TOL:g} relative and {CONSISTENCY_ABS_TOL:g} "
+        f"absolute. {report.lines_checked} lines were rebuilt. The files were renamed after that check and before "
+        "this section was written. A trade marked open at the end pays its entry only, in every line, the baseline "
+        "included.\n\n" + _md_table(("file", "rows", "bytes", "sha256"), rows)
+    )
+
+
+def _header(declaration: Declaration, digest: str) -> list[str]:
+    fingerprints = ", ".join(f"{name} {sha}" for name, sha in sorted(declaration.fingerprints.items()))
+    return [
+        *HEADER_LINES,
+        f"Cost model: {cost_text()}",
+        f"Data fingerprints: {fingerprints}. Declaration {digest}.",
+        f"Two nulls, {DRAWS} draws each for every trial line: {sh1_scoring.REGISTERED_NULL} is the tested null (`p`), "
+        f"{sh1_scoring.SIGN_NULL} is the second null (`pSign`).",
+    ]
+
+
+# 10. Run
+
+
+class Terminated(SystemExit):
+    """The run was ended by SIGTERM. A `SystemExit` with code 143, so that the runner's own `except BaseException` logs
+    it and the process ends with that code."""
+
+
+@contextlib.contextmanager
+def _sigterm_raises() -> Iterator[None]:
+    """Turn a SIGTERM into an exception (`Terminated`) for the life of the block, so that a terminated run unwinds
+    through `_run` and removes its files. The old handler is restored on the way out. Outside the main thread signals
+    cannot be set, and the block runs with them as they are.
+
+    # CHOICE: a copy of `studies.t1_time_series._sigterm_raises` (a private name).
+    """
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    def handler(signum: int, frame: Any) -> None:
+        raise Terminated(TERMINATE_CODE)
+
+    previous = signal.getsignal(signal.SIGTERM)
+    signal.signal(signal.SIGTERM, handler)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, signal.SIG_DFL if previous is None else previous)
+
+
+def run(context: Context, planned: list[Planned]) -> StudyOutput:
+    """Score every line one at a time and write its rows, check both files, draw the nulls, map the results, build the
+    report and rename the files.
+
+    The order is the lead's (brief 57d2, E1): the refusals, the market, the shift offsets, the real pass written line
+    by line, both files closed and checked whole, the draws, the results, the sections that do not describe the
+    artifacts, and last the rename of the two checked files and the artifact section. A failure, a SIGTERM included
+    (`docker stop`), removes both partial files and both final names. A SIGKILL, an out-of-memory kill or a reboot can
+    leave `.partial` files: they mark a failed run, the runner never lists them and the run folder is never reused.
+    """
+    with _sigterm_raises():
+        return _run(context, planned)
+
+
+def _market_and_prepared(context: Context) -> tuple[dict[str, Coin], sh1_scoring.Prepared]:
+    """The market and the `Prepared` that `plan` kept for this context (taken out of `_MARKET`), or the market loaded
+    again, its coins refused as `plan` refuses them, and prepared.
+
+    # CHOICE: the order of the coins is checked on a reload too, as `plan` checks it.
+    """
+    loaded = _MARKET.pop(_market_key(context), None)
+    if loaded is not None:
+        return loaded.market, loaded.prepared
+    market = load_market(context.paths)
+    if tuple(market) != tuple(COINS):
+        raise ConfigError("the market does not hold the signal coins in order")
+    for symbol in COINS:
+        _check_coin(symbol, market[symbol])
+    return market, prepare(market)
+
+
+def _run(context: Context, planned: list[Planned]) -> StudyOutput:
+    settings = parse_config(context.config)
+    workers = worker_count()
+    declaration, digest = rebuild_declaration(context.datasets)
+    if digest != settings.declaration_hash:
+        raise ConfigError("the declaration hash of the config differs from the rebuilt one")
+    expected = [*TRIAL_LINES, sh1_declaration.BASELINE_ID]
+    if [item.record_id for item in planned] != expected:
+        raise ValueError("the planned records are not the lines of the declaration")
+    # The run folder must hold neither a final file nor a partial one. This is checked before the cleanup below is
+    # armed, so that a refused run removes nothing that it did not create.
+    partial = {name: context.run_dir / f"{name}{PARTIAL_SUFFIX}" for name in ARTIFACT_FILES}
+    final = {name: context.run_dir / name for name in ARTIFACT_FILES}
+    for path in (*partial.values(), *final.values()):
+        if path.exists():
+            raise ArtifactError(f"{path.name} exists already: the artifacts are written once")
+    context.run_dir.mkdir(parents=True, exist_ok=True)
+
+    market, prep = _market_and_prepared(context)
+    basis = basis_of(market)
+    # Step 3, the one draw of this function: the shift offsets, from one generator on the shift view seed (read at call
+    # time through the declaration), `SHIFT_COUNT` of them.
+    offsets = sh1_scoring.shift_offsets(
+        prep.calendar_length, np.random.default_rng([sh1_declaration.SHIFT_VIEW_SEED]), count=SHIFT_COUNT
+    )
+    mark = {b"mark": sh1_scoring.MARKING.encode("utf-8")}
+    summaries: list[Summary] = []
+    rows = dict.fromkeys(ARTIFACT_FILES, 0)
+    try:
+        with contextlib.ExitStack() as writers:
+            trades_writer = writers.enter_context(
+                pq.ParquetWriter(
+                    partial[TRADES_FILE], TRADES_SCHEMA.with_metadata(mark), compression=PARQUET_COMPRESSION
+                )
+            )
+            daily_writer = writers.enter_context(
+                pq.ParquetWriter(partial[DAILY_FILE], DAILY_SCHEMA.with_metadata(mark), compression=PARQUET_COMPRESSION)
+            )
+            # CHOICE: no `enumerate` here. Its result tuple is reused and keeps the previous item (the line's result)
+            # until the next item has been scored, which would break the memory rule (E9).
+            position = 0
+            for record_id, result in sh1_scoring.score_real(prep, TRIAL_LINES, offsets=offsets):
+                if position >= len(expected) or record_id != expected[position]:
+                    raise ArtifactError("the real pass gave a line that is not the next one of the declaration")
+                position += 1
+                trades = trades_table(result, basis)
+                daily = daily_table(result)
+                check_line(basis, record_id, trades, daily, result.figure)
+                if trades.num_rows:
+                    trades_writer.write_table(trades, row_group_size=ROW_GROUP_ROWS)
+                    rows[TRADES_FILE] += trades.num_rows
+                daily_writer.write_table(daily, row_group_size=ROW_GROUP_ROWS)
+                rows[DAILY_FILE] += daily.num_rows
+                summaries.append(summary_of(result))
+                # Only the summary survives the iteration: nothing of the line's tables or frames is kept.
+                del trades, daily, result
+        # Both writers are closed. Both files are read back and checked whole before anything else is computed.
+        checked = check_files(
+            basis,
+            expected,
+            partial[TRADES_FILE],
+            partial[DAILY_FILE],
+            {summary.record_id: summary.figure for summary in summaries},
+        )
+        # The `Prepared` and everything built on it are dropped before the draws.
+        del prep, basis
+        outcomes = sh1_scoring.run_draws(
+            sh1_scoring.DrawInput(
+                bars={coin: market[coin].frame.frame for coin in COINS},
+                costs={coin: cost_of(coin) for coin in COINS},
+                lines=tuple(TRIAL_LINES),
+            ),
+            settings.seed,
+            settings.sign_seed,
+            workers,
+            draws=DRAWS,
+        )
+        cost = cost_text()
+        by_id = {summary.record_id: summary for summary in summaries}
+        results: list[Result] = []
+        report_rows: list[Row] = []
+        for item in planned:
+            summary = by_id[item.record_id]
+            built, p, p_sign = to_result(item, summary, outcomes if item.kind == "trial" else None, cost)
+            results.append(built)
+            extra = built.segments[0].extra
+            report_rows.append(
+                Row(summary, p, p_sign, extra.get("meanDrawTradesRegistered"), extra.get("meanDrawTradesSign"))
+            )
+        runner.validate_results(planned, results)
+
+        preflight: list[str] = []
+        emit = guarded_writer(preflight.append)
+        for text in preflight_lines(market, digest, True):
+            emit(text)
+        sections = [
+            _declaration_section(declaration, digest),
+            _preflight_section(preflight),
+            _line_table(report_rows),
+            _year_table(report_rows),
+            _holding_table(report_rows),
+            _notes_section(),
+        ]
+        # CHOICE: any failure from here on removes both final names, whether or not the rename of each had happened:
+        # their absence was checked at entry, and the run folder is unique to this run.
+        for name in ARTIFACT_FILES:
+            partial[name].rename(final[name])
+        report = _artifact_report(final, rows, checked)
+        sections.append(_artifact_section(report))
+        # Gate 101 (rule A hunt), finding 1: the output is built inside the cleanup, so that a SIGTERM while it is
+        # built still removes both final names.
+        return StudyOutput(
+            results=results, sections=sections, artifacts=list(report.names), header=_header(declaration, digest)
+        )
+    except BaseException:
+        for path in (*partial.values(), *final.values()):
+            path.unlink(missing_ok=True)
+        raise
+
+
+# 11. Command line
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """The command line of this part: `--preflight --config FILE`. Part 2 adds the rest.
+    """The command line: `--preflight --config FILE`. Part 2 adds no flag. The registered run is
+    `run(context, planned)`, called by `sandbox.runner`, and the timing command is a module of its own (brief 57f).
 
-    # CHOICE: `--preflight` is a required flag, as the one mode of this part.
+    # CHOICE: `--preflight` is a required flag, as the one mode of this command line. Brief 57d2 names no flag to add
+    # to it, and the tests of part 1 pin its flags.
     """
     parser = argparse.ArgumentParser(prog="python -m sandbox.studies.sh1_short_holds")
     parser.add_argument("--preflight", action="store_true", required=True)
