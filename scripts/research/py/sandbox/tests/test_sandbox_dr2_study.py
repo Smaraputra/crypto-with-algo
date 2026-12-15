@@ -1387,9 +1387,25 @@ def test_run_study_end_to_end_on_small_folders(tmp_path: Path, test_seed: int, m
     payload = json.loads((record.run_dir / "dr2-result.json").read_text(encoding="utf-8"))
     assert set(payload) == {"study", "statement", "cells", "panel", "listing", "readerReports", "gaps", "bars"}
     assert payload["study"] == "dr2-depth-fade-banded"
-    all_unreadable = {cell_id: "NOT READABLE" for cell_id in CELL_IDS}
-    assert payload["statement"] == m.statement(all_unreadable) == FORM_3
     assert list(payload["cells"]) == CELL_IDS
+    # The daily series runs from the first day with a position to the last day of the grid, so seven days of bars
+    # inside the two-year grid give more than 600 days and the cells are read. The outcome of each cell is formed here
+    # again from the written figures by the words of the outcome table.
+    outcomes: dict[str, str] = {}
+    for cell_id in CELL_IDS:
+        written = payload["cells"][cell_id]
+        days = written["figures"]["days"]
+        assert 600 <= days <= 731
+        assert written["uncoveredShare"] is not None and written["noZShare"] is not None
+        if written["uncoveredShare"] > 0.01 or written["noZShare"] > 0.05:
+            outcomes[cell_id] = "NOT READABLE"
+        elif written["net"]["low"] > 0.0 and written["netFree"]["low"] > 0.0:
+            outcomes[cell_id] = "PASS"
+        elif written["net"]["high"] < 0.0:
+            outcomes[cell_id] = "AGAINST"
+        else:
+            outcomes[cell_id] = "UNRESOLVED"
+    assert payload["statement"] == m.statement(outcomes)
     cell_keys = {
         "outcome",
         "net",
@@ -1405,7 +1421,7 @@ def test_run_study_end_to_end_on_small_folders(tmp_path: Path, test_seed: int, m
     for cell_id in CELL_IDS:
         cell = payload["cells"][cell_id]
         assert set(cell) == cell_keys
-        assert cell["outcome"] == "NOT READABLE"  # 7 days are fewer than 600
+        assert cell["outcome"] == outcomes[cell_id]
         assert set(cell["net"]) == {"mean", "low", "high"} == set(cell["netFree"])
         assert set(cell["figures"]) == set(m.FIGURE_NAMES)
     assert payload["cells"]["dr2-l1-b25"]["figures"]["days"] >= 1.0
@@ -1432,10 +1448,10 @@ def test_run_study_end_to_end_on_small_folders(tmp_path: Path, test_seed: int, m
 
     report = (record.run_dir / "report.md").read_text(encoding="utf-8")
     assert m.HEADER_LINE in report
-    assert FORM_3 in report
+    assert payload["statement"] in report
     assert P_SENTENCE in report  # the first cell holds a series
     for cell_id in CELL_IDS:
-        assert f"{cell_id}: NOT READABLE. Mean of net " in report
+        assert f"{cell_id}: {outcomes[cell_id]}. Mean of net " in report
     for header in (m.FIGURE_HEADER, dr1.LISTING_HEADER, m.LISTING_NOTE, dr1.BARS_HEADER, m.POWER_HEADER):
         assert header in report, header
     assert m.POWER_TABLE in report
