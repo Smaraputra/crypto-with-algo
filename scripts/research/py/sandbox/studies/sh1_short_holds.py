@@ -3,8 +3,9 @@
 Part 1 (brief 57d1) holds the config and its refusals, the declaration with its canonical JSON and sha256, the market
 (the ten coins' 5-minute frames, their funding rows and settlements, and the `Prepared` of `sandbox.sh1_scoring` built
 from them), `plan`, the look-ahead cases (`causal_cases`) and the preflight. Part 2 (brief 57d2) holds the real pass
-written line by line (`_run`), the draws, the results for the runner, the artifacts and their check, the report and
-`run`. The words of the study brief (`briefs/SH1-short-holds-draft8.md`, draft 8) and of briefs 57d1 and 57d2 govern.
+written line by line (`_real_pass`, called by `_run`, and by the timing command of brief 57f), the draws, the results
+for the runner, the artifacts and their check, the report and `run`. The words of the study brief
+(`briefs/SH1-short-holds-draft8.md`, draft 8) and of briefs 57d1 and 57d2 govern.
 
 `run` scores one line at a time (`sh1_scoring.score_real`), builds the line's two tables, checks them at once, appends
 them to `trades.parquet.partial` and `daily.parquet.partial`, keeps a small `Summary` and drops the line. Both files are
@@ -48,6 +49,7 @@ import re
 import signal
 import sys
 import threading
+import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -1751,6 +1753,63 @@ def _market_and_prepared(context: Context) -> tuple[dict[str, Coin], sh1_scoring
     return market, prepare(market)
 
 
+def _real_pass(
+    prep: sh1_scoring.Prepared,
+    basis: Basis,
+    offsets: np.ndarray,
+    expected: Sequence[str],
+    trades_writer: pq.ParquetWriter,
+    daily_writer: pq.ParquetWriter,
+    rows: dict[str, int],
+    summaries: list[Summary],
+    on_line: Callable[[str, float, float, Summary, int, int], None] | None,
+) -> None:
+    """The real pass written line by line (steps 4 and 5 of the run, brief 57d2 E1), shared by `run` and by the timing
+    command (brief 57f, ruling T2).
+
+    Every line of `sh1_scoring.score_real` is checked against the next planned id, turned into its two tables, checked
+    (`check_line`), appended to the two open writers, summarised and dropped. `rows` counts the rows written to each
+    file and `summaries` takes one `Summary` a line. With `on_line` not None it is called after each line, before the
+    line's tables are dropped, with the record id, the seconds of scoring (from the request of the line to its yield),
+    the seconds of its tables, check and writing, its `Summary` and its row counts in `trades.parquet` and
+    `daily.parquet`. `run` passes None.
+
+    # CHOICE (brief 57f, T2): the loop is the loop that `_run` held, moved unchanged. The two `time.perf_counter` calls
+    # around each line and the call of `on_line` are the one addition. The request clock restarts after the call of
+    # `on_line` and after the drop, so the timing command's own bookkeeping is in no line's seconds.
+    """
+    requested = time.perf_counter()
+    # CHOICE: no `enumerate` here. Its result tuple is reused and keeps the previous item (the line's result)
+    # until the next item has been scored, which would break the memory rule (E9).
+    position = 0
+    for record_id, result in sh1_scoring.score_real(prep, TRIAL_LINES, offsets=offsets):
+        scored = time.perf_counter()
+        if position >= len(expected) or record_id != expected[position]:
+            raise ArtifactError("the real pass gave a line that is not the next one of the declaration")
+        position += 1
+        trades = trades_table(result, basis)
+        daily = daily_table(result)
+        check_line(basis, record_id, trades, daily, result.figure)
+        if trades.num_rows:
+            trades_writer.write_table(trades, row_group_size=ROW_GROUP_ROWS)
+            rows[TRADES_FILE] += trades.num_rows
+        daily_writer.write_table(daily, row_group_size=ROW_GROUP_ROWS)
+        rows[DAILY_FILE] += daily.num_rows
+        summaries.append(summary_of(result))
+        if on_line is not None:
+            on_line(
+                record_id,
+                scored - requested,
+                time.perf_counter() - scored,
+                summaries[-1],
+                trades.num_rows,
+                daily.num_rows,
+            )
+        # Only the summary survives the iteration: nothing of the line's tables or frames is kept.
+        del trades, daily, result
+        requested = time.perf_counter()
+
+
 def _run(context: Context, planned: list[Planned]) -> StudyOutput:
     settings = parse_config(context.config)
     workers = worker_count()
@@ -1789,24 +1848,7 @@ def _run(context: Context, planned: list[Planned]) -> StudyOutput:
             daily_writer = writers.enter_context(
                 pq.ParquetWriter(partial[DAILY_FILE], DAILY_SCHEMA.with_metadata(mark), compression=PARQUET_COMPRESSION)
             )
-            # CHOICE: no `enumerate` here. Its result tuple is reused and keeps the previous item (the line's result)
-            # until the next item has been scored, which would break the memory rule (E9).
-            position = 0
-            for record_id, result in sh1_scoring.score_real(prep, TRIAL_LINES, offsets=offsets):
-                if position >= len(expected) or record_id != expected[position]:
-                    raise ArtifactError("the real pass gave a line that is not the next one of the declaration")
-                position += 1
-                trades = trades_table(result, basis)
-                daily = daily_table(result)
-                check_line(basis, record_id, trades, daily, result.figure)
-                if trades.num_rows:
-                    trades_writer.write_table(trades, row_group_size=ROW_GROUP_ROWS)
-                    rows[TRADES_FILE] += trades.num_rows
-                daily_writer.write_table(daily, row_group_size=ROW_GROUP_ROWS)
-                rows[DAILY_FILE] += daily.num_rows
-                summaries.append(summary_of(result))
-                # Only the summary survives the iteration: nothing of the line's tables or frames is kept.
-                del trades, daily, result
+            _real_pass(prep, basis, offsets, expected, trades_writer, daily_writer, rows, summaries, None)
         # Both writers are closed. Both files are read back and checked whole before anything else is computed.
         checked = check_files(
             basis,
