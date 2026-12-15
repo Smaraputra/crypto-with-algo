@@ -140,6 +140,11 @@ PLANNED_BRIEFS: dict[str, int] = {
     # 2026-12-13). No scan reads that study, so its count never moves to `STUDIES`: it is a held count, as
     # `k1_combinations_unrun` is, and `STUDIES` holds no key of this name.
     "dr1_depth_rank": 4,
+    # DR2's 4 (brief `DR2-depth-fade-banded-draft4.md`, "Charged count: 4, study key dr2_depth_fade_banded": four
+    # charged trial cells of a banded 4h depth fade, approved by the owner on 2026-12-15). No scan reads that study,
+    # so its count never moves to `STUDIES`: it is a held count, as `dr1_depth_rank` is, and `STUDIES` holds no key
+    # of this name.
+    "dr2_depth_fade_banded": 4,
 }
 
 

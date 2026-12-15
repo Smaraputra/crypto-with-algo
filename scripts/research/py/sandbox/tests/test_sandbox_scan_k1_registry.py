@@ -231,7 +231,7 @@ def test_05_no_charged_id_of_k1_is_an_id_of_another_study() -> None:
 # 6. The planned partition
 
 
-def test_06_the_planned_partition_keeps_k1_at_61_in_an_n_of_5958(tmp_path: Path) -> None:
+def test_06_the_planned_partition_keeps_k1_at_61_in_an_n_of_5962(tmp_path: Path) -> None:
     registry, briefs = scan.planned_parts()
     counts = k1_declaration.counts_for(scan.K1_XS2_SIGNALS)
 
@@ -246,13 +246,13 @@ def test_06_the_planned_partition_keeps_k1_at_61_in_an_n_of_5958(tmp_path: Path)
     }
     # K1 keeps its held 61 (ruling 319). AB1's 195, written after K1's scan, is in the registry since its registering.
     # DR1's 4 is a held count that no scan reads (brief DR1 draft 5).
-    assert briefs == {UNRUN: 61 - counts["charged"], "dr1_depth_rank": 4}
+    assert briefs == {UNRUN: 61 - counts["charged"], "dr1_depth_rank": 4, "dr2_depth_fade_banded": 4}
     assert {UNRUN: briefs[UNRUN]} == {k1_declaration.UNRUN_KEY: counts["unrun"]}
     assert scan.PLANNED_BRIEFS == briefs and STUDY not in scan.PLANNED_BRIEFS
     assert registry[STUDY] + briefs[UNRUN] == k1_declaration.PLANNED_HELD == 61
     assert sum(registry.values()) - registry["ab1_absorption_retest"] + briefs[UNRUN] == 5_759
-    assert sum(registry.values()) + sum(briefs.values()) == 5_958
-    assert scan.trials_of(tmp_path) == (5_958, 5_958, 0)
+    assert sum(registry.values()) + sum(briefs.values()) == 5_962
+    assert scan.trials_of(tmp_path) == (5_962, 5_962, 0)
     with pytest.raises(scan.ScanError, match="both PLANNED_BRIEFS and STUDIES"):
         scan.check_briefs_not_registered({STUDY: 61}, scan.STUDIES)
     scan.check_briefs_not_registered({UNRUN: 8}, scan.STUDIES)
