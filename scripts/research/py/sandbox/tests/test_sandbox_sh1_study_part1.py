@@ -148,7 +148,8 @@ def hand_coin(symbol: str, frame: pd.DataFrame, funding: pd.DataFrame | None = N
     return m.Coin(frame=coin_frame, funding=good_funding() if funding is None else funding)
 
 
-def hand_market(btc: pd.DataFrame, eth: pd.DataFrame, **funding: pd.DataFrame) -> dict[str, Any]:
+def hand_market(btc: pd.DataFrame, eth: pd.DataFrame, /, **funding: pd.DataFrame) -> dict[str, Any]:
+    # The two frames are positional only, so that `btc=` and `eth=` name the funding of a coin.
     return {
         "BTCUSDT": hand_coin("BTCUSDT", btc, funding.get("btc")),
         "ETHUSDT": hand_coin("ETHUSDT", eth, funding.get("eth")),
@@ -332,8 +333,11 @@ def test_the_datasets_must_be_the_three_of_the_study_each_once_with_a_path() -> 
         "not a list",
         None,
     ):
+        # Set after `config_of`, whose `datasets=None` means the good list.
+        config = config_of()
+        config["datasets"] = bad
         with pytest.raises(m.ConfigError, match="datasets"):
-            m.parse_config(config_of(datasets=bad))
+            m.parse_config(config)
 
 
 def test_the_worker_count_comes_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
