@@ -789,7 +789,8 @@ def test_e_n_is_the_larger_of_the_planned_and_the_logged_counts(tmp_path: Path) 
     # (`ab1_absorption_retest`), 5,954, and the held 4 of DR1 (`dr1_depth_rank`, no scan reads it), 5,958, and the
     # 2,177 that older drafts planned and never ran (owner 2026-12-13, "Count all of them"), 8,135, and the held 4
     # of DR2 (`dr2_depth_fade_banded`, owner 2026-12-14, "Yes, draft it", no scan reads it), 8,139, and the held 287
-    # of SH1 (`sh1_short_holds`, owner 2026-12-15, "Approve (Recommended)", counted at approval), 8,426 in all.
+    # of SH1 (`sh1_short_holds`, owner 2026-12-15, "Approve (Recommended)", counted at approval), 8,426, and the held
+    # 6 of PZ1 (`pz1_positioning_fade_banded`, owner 2026-12-15, "Approve draft 5 (Recommended)"), 8,432 in all.
     assert scan.PLANNED_BRIEFS == {
         "k1_combinations_unrun": 8,
         "dr1_depth_rank": 4,
@@ -802,18 +803,19 @@ def test_e_n_is_the_larger_of_the_planned_and_the_logged_counts(tmp_path: Path) 
         "m4_models": 260,
         "dr2_depth_fade_banded": 4,
         "sh1_short_holds": 287,
+        "pz1_positioning_fade_banded": 6,
     }
     assert 867 + 144 + 416 + 32 + 78 + 380 + 260 == 2_177
-    assert scan.trials_of(tmp_path) == (8_426, 8_426, 0)
+    assert scan.trials_of(tmp_path) == (8_432, 8_432, 0)
 
     small = [(f"t{k}", "trial", 1) for k in range(30)]
     runlog.append_jsonl(tmp_path / runlog.INTENTS_FILE, [_intent("r1", "2026-12-02T10:00:00Z", small)])
-    assert scan.trials_of(tmp_path) == (8_426, 8_426, 30)
+    assert scan.trials_of(tmp_path) == (8_432, 8_432, 30)
 
-    # 9,000 more in another month: the log counts 9,030 over both months, which is more than the planned 8,426.
+    # 9,000 more in another month: the log counts 9,030 over both months, which is more than the planned 8,432.
     more = [("u", "control", 9_000)]
     runlog.append_jsonl(tmp_path / runlog.INTENTS_FILE, [_intent("r2", "2027-01-05T10:00:00Z", more)])
-    assert scan.trials_of(tmp_path) == (9_030, 8_426, 9_030)
+    assert scan.trials_of(tmp_path) == (9_030, 8_432, 9_030)
 
 
 def test_e_without_a_brief_beyond_the_registry_n_is_the_52_of_the_registry(
@@ -849,6 +851,7 @@ def test_e_the_parts_of_the_planned_count_are_named() -> None:
             "m4_models": 260,
             "dr2_depth_fade_banded": 4,
             "sh1_short_holds": 287,
+            "pz1_positioning_fade_banded": 6,
         },
     )
 
