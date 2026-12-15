@@ -22,11 +22,11 @@ from sandbox import sh1_declaration, t1_signals
 
 # CHOICE: the default number of rows `flow_quantiles` handles at a time. The bound of the temporaries, for a frame of
 # 600,000 rows and the declared window of 2,016: one chunk holds at most 2,048 windows of 2,016 float64 values, which is
-# 2,048 * 2,016 * 8 B = 33,030,144 B (about 33 MB) per array. At most three such arrays are alive at once (the copy made
-# by the fancy index that picks the NaN-free rows, `numpy.quantile`'s own working copy, and nothing else of that size,
-# because the sliding view allocates nothing and its result has `len(levels)` values a row), so about 99 MB, below the
-# bound of 128 MB. What does grow with the frame is the output (600,000 * 3 * 8 B = 14.4 MB) and the running count of
-# NaN (600,001 * 8 B = 4.8 MB), which are not temporaries of a chunk.
+# 2,048 * 2,016 * 8 B = 33,030,144 B (about 33 MB) per array. Two such arrays are alive at once (the copy made by the
+# fancy index that picks the NaN-free rows, and `numpy.quantile`'s own working copy; the sliding view allocates nothing
+# and its result has `len(levels)` values a row), so about 66 MB. Three such arrays, 99 MB, are kept as a safe upper
+# bound, and it is below the bound of 128 MB. What does grow with the frame is the output (600,000 * 3 * 8 B = 14.4 MB)
+# and the running count of NaN (600,001 * 8 B = 4.8 MB), which are not temporaries of a chunk.
 QUANTILE_CHUNK_ROWS = 2_048
 # Ruling S5: 16,384 windows of 288 float64 values are two temporaries of 16,384 * 288 * 8 B = 37,748,736 B (38 MB).
 ZSCORE_CHUNK_ROWS = 16_384
@@ -139,6 +139,8 @@ def _quantile_args(
         raise ValueError("levels must be a sequence of numbers") from exc
     if not lv or not all(0.0 <= x <= 1.0 for x in lv):
         raise ValueError("levels must be a non-empty sequence of numbers from 0 to 1")
+    if any(lv[i] >= lv[i + 1] for i in range(len(lv) - 1)):
+        raise ValueError("levels must be strictly increasing")
     return arr, w, m, lv
 
 
@@ -241,7 +243,8 @@ def zscore_chunked(close: object, window: int, chunk_rows: int = ZSCORE_CHUNK_RO
     """
     c = _series(close, "close")
     # CHOICE: the same refusals as `t1_signals.zscore` (a non-finite close, a window below 2), checked here as well so
-    # that a series shorter than the window is refused or accepted exactly as T1's function would.
+    # that a series shorter than the window is refused or accepted exactly as T1's function would. One difference: this
+    # function also accepts a `numpy.integer` window, which T1's function refuses (it takes a Python int only).
     if not np.isfinite(c).all():
         raise ValueError("close must hold finite values only")
     if isinstance(window, bool) or not isinstance(window, (int, np.integer)) or window < 2:

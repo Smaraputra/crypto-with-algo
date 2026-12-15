@@ -242,11 +242,28 @@ def test_07c_the_reference_refuses_bad_arguments() -> None:
         sh1_signals.flow_quantiles_reference(b.reshape(2, 5), 4, 2, LEVELS)
 
 
+def test_07d_levels_that_are_not_strictly_increasing_are_refused() -> None:
+    # (0.9, 0.5, 0.1) would swap the long and the short side of a flow entry without an error, and (0.1, 0.1, 0.9)
+    # repeats a level.
+    b = np.arange(40, dtype=np.float64)
+    frame = drawn_frame(np.random.default_rng(45112), 100)
+    for levels in ((0.9, 0.5, 0.1), (0.1, 0.1, 0.9), (0.5, 0.1)):
+        with pytest.raises(ValueError, match="strictly increasing"):
+            sh1_signals.flow_quantiles(b, 16, 8, levels)
+        with pytest.raises(ValueError, match="strictly increasing"):
+            sh1_signals.flow_quantiles_reference(b, 16, 8, levels)
+        with pytest.raises(ValueError, match="strictly increasing"):
+            sh1_signals.entry_state("tb1c", step_ms=STEP, window=16, min_defined=8, levels=levels, **frame)
+    # The declared levels and a single level are still accepted.
+    assert sh1_signals.flow_quantiles(b, 16, 8, LEVELS).shape == (40, 3)
+    assert sh1_signals.flow_quantiles(b, 16, 8, (0.5,)).shape == (40, 1)
+
+
 # 8. flow_quantiles against the reference, bit for bit
 
 
 def drawn_share(rng: np.random.Generator, n: int) -> np.ndarray:
-    """A share in (0, 1) with about 5 percent NaN, in runs of 2 to 9 rows and in single rows, and two fixed blocks."""
+    """A share in (0, 1) with about 7 to 8 percent NaN, in runs of 2 to 9 rows and in single rows, and two blocks."""
     b = rng.uniform(0.0, 1.0, n)
     starts = rng.integers(0, n - 10, size=25)
     lengths = rng.integers(2, 10, size=25)
@@ -268,10 +285,13 @@ def drawn_share(rng: np.random.Generator, n: int) -> np.ndarray:
         (16, 16),  # equal to the window
         (16, 17),  # not a divisor of the 2,984 rows
         (16, 1000),
+        (16, 1),  # every row is its own chunk
+        (16, 2983),  # 2,984 rows: the last chunk holds one row
         (64, 7),
         (64, 33),
         (64, 64),  # equal to the window
         (64, 100),
+        (64, 2935),  # 2,936 rows: the last chunk holds one row
         (64, 5000),  # larger than the frame
     ],
 )
@@ -534,7 +554,7 @@ def test_11c_defaults_of_the_entry_point_are_the_declaration() -> None:
     # The chunk of the quantiles: 2,048 windows of 2,016 float64 values are 2,048 * 2,016 * 8 = 33,030,144 bytes, and
     # three such arrays are 99,090,432 bytes, below 128 MB = 134,217,728 bytes.
     assert sh1_signals.QUANTILE_CHUNK_ROWS * sh1_declaration.FLOW_WINDOW * 8 * 3 == 99_090_432
-    assert 99_090_432 < 128 * 1024 * 1024
+    assert sh1_signals.QUANTILE_CHUNK_ROWS * sh1_declaration.FLOW_WINDOW * 8 * 3 < 128 * 1024 * 1024
 
 
 def test_11d_entry_point_refuses_other_ids_and_unequal_arrays() -> None:
