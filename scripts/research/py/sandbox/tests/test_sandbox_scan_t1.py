@@ -690,15 +690,16 @@ def test_a_side_an_interval_and_an_intrabar_flag_that_do_not_fit_are_refused() -
 
 # 3. The registry entry
 
+# `item_2` and `_judge_cell` were re-pinned for the code of Amendment 5 (A5.6, approved by the owner 2026-12-13).
 FROZEN = {
     "item_1": "bccbe68bcceae462f3b967d2bc03a3177a3c132935b0607fd454eb749a353a6e",
-    "item_2": "b93919b35499505179082bd253f9aee112c00539ebda8088edc96b4faef9f888",
+    "item_2": "0d522d7cc8c14183bc31e472d2180e2f6827af7f5414bd830836042181967a03",
     "item_3": "da034adde3cf16ff20ef4c5213f2f243cab9716e0e0f96eeecf7d6a99e261c82",
     "item_4": "3c819c521fe51518badaca084f8dd2b73e80bca16a30b527d3c28942c6a75636",
     "item_5": "92f276bc0a23f1d39fb7425d48fbd4840e7e6c2b7fea41bd8731de7a014328d8",
     "item_6": "9835994dd8766da5225754d6654fed29e38d054f0c9917e18d627e307f747aff",
     "item_7": "9d0c4a5d1c4bebb5990fa2d115e012510a3ca91f90a3eaf91c14e41213ce3485",
-    "_judge_cell": "996b7eab3a59b3a50e128267813bb93c6aa5eece69e86c06948953fcd91782be",
+    "_judge_cell": "f98c4f7243353b5dbca6d9b5cf061302a1e91309b25a9cf9fb43defe237ebb5f",
     "combine": "834ff91e14895dd73a0189e542238e047844d24f2ff054c5dfaf376f4c0da483",
     "ordered_qualifying": "19c919991ee61f30d6f2a6b0d2ef444063cd83151fb3691dd38cd745a07f60be",
     "complete_runs": "6ef098bd8eb10e4846fcfcb2b464250c59f95d9aee1e3364910b843806b1b3bf",

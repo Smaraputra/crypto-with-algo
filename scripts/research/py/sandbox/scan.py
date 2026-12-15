@@ -68,6 +68,23 @@ MEAN_BLOCK_DAYS = 20
 UNCOVERED_MAX_PERCENT = 1
 NULL_P_MAX = 0.01
 DEFLATED_MIN = 0.95
+SELECTION_SIGNED = "signed"
+SELECTION_MODULE = "module"
+MODULE_LEVEL = 0.05  # Amendment 5, the owner's choice of 2026-12-13
+MODULE_FLOOR = 200  # Amendment 5 A5.2
+MODULE_CAP = 10  # Amendment 5 A5.1 item 3
+# The studies that were registered before Amendment 5: the code refuses the module line for each of them by name.
+SIGNED_ONLY = frozenset(
+    {
+        "m1_atlas",
+        "x1_cross_section",
+        "t1_time_series",
+        "c1m_carry_positioning",
+        "xs2_flow_activity",
+        "k1_combinations",
+        "ab1_absorption_retest",
+    }
+)
 SIGN_P_MAX = 0.05
 BASELINE_P_MAX = 0.05
 MIN_YEAR_DAYS = 180
@@ -188,6 +205,11 @@ class StudySpec:
     study that writes no `trades.parquet`: it holds `verify_artifacts(run_dir, run)`, `judged_rows(rows)` and
     `series_reader(run_dir, market, rows)`, and is imported on use because it imports this module. A study with no
     `reader` is read as M1 is.
+
+    `selection` names the line of item 2 (Amendment 5): `SELECTION_SIGNED`, the default, is the line of the signed
+    rule, and `SELECTION_MODULE` is the module-wide line, which a module of A5.1 opts into. A module study lists in
+    `neighbours` the registered studies of its brief (A5.1, sorted) and holds its `place` among the first ten.
+    `check_selection` refuses a registry that breaks these rules.
     """
 
     name: str
@@ -203,6 +225,9 @@ class StudySpec:
     book: bool = False
     extra_charged_ids: tuple[str, ...] = ()
     reader: str | None = None
+    selection: str = SELECTION_SIGNED
+    neighbours: tuple[str, ...] = ()
+    place: int | None = None
 
     @property
     def charged_ids(self) -> frozenset[str]:
@@ -1189,6 +1214,17 @@ def probability_qualifies(probability: float) -> bool:
     return not math.isnan(probability) and probability >= DEFLATED_MIN
 
 
+@dataclass(frozen=True)
+class ModuleLine:
+    """The module-wide line of item 2 for one study (Amendment 5, A5.2): `count` is m, `level` is the scan level a_s,
+    `neighbours` and `place` are the study's registry entries. Built by `module_line`, None for a signed study."""
+
+    count: int
+    level: float
+    neighbours: tuple[str, ...]
+    place: int
+
+
 def item_2(drift_free: np.ndarray, trials: int, program_count: int) -> tuple[Item, float | None]:
     """Selection: the deflated Sharpe probability of the drift-free series, and the Sharpe minus the benchmark.
 
@@ -1202,6 +1238,25 @@ def item_2(drift_free: np.ndarray, trials: int, program_count: int) -> tuple[Ite
     skewness = r4_stats.sample_skewness(drift_free)
     kurtosis = r4_stats.sample_kurtosis(drift_free)
     lam = r4_stats.long_run_variance_factor(drift_free)
+    return item_2_from_moments(sharpe, length, skewness, kurtosis, lam, trials, program_count)
+
+
+def item_2_from_moments(
+    sharpe: float,
+    length: int,
+    skewness: float,
+    kurtosis: float,
+    lam: float,
+    trials: int,
+    program_count: int,
+) -> tuple[Item, float | None]:
+    """The signed item 2 from the moments of the drift-free series: its daily Sharpe, length, skewness, kurtosis, lam.
+
+    The rest of `item_2`, unchanged: the deflated Sharpe probability at N decides, and the second figure is the order
+    key of the qualifying cells. It is split out so that the check of Amendment 5 can recompute a stored item.
+    """
+    if length < 2:
+        raise ScanError("item 2 needs a series of at least 2 days")
     variance = lam / (length - 1)
 
     def call(num_trials: int) -> tuple[float, float]:
@@ -1237,6 +1292,51 @@ def item_2(drift_free: np.ndarray, trials: int, program_count: int) -> tuple[Ite
     note = "" if not math.isnan(probability) else "the probability is not a number, so the cell does not qualify"
     outcome = "pass" if probability_qualifies(probability) else "fail"
     return Item(outcome, figure, note), sharpe - benchmark
+
+
+def module_z(sharpe: float, length: int, skewness: float, kurtosis: float, lam: float) -> float:
+    """z of Amendment 5 (A5.2): the daily Sharpe in null standard errors, NaN when it cannot be formed."""
+    radicand = r4_stats.psr_radicand(sharpe, skewness, kurtosis)
+    if length < 2 or not radicand > 0 or not lam > 0:
+        return math.nan
+    return sharpe * math.sqrt(length - 1) / math.sqrt(radicand * lam)
+
+
+def item_2_module(
+    drift_free: np.ndarray, trials: int, program_count: int, module: ModuleLine
+) -> tuple[Item, float | None]:
+    """Item 2 of a module study (Amendment 5, A5.2): z against the one-sided normal quantile at 1 - level / count.
+
+    The signed item is computed first and its figure is kept whole, with the moments it printed, so that the
+    probability at N stays beside the deciding figure. `z`, `line`, `radicand` and the module's fields follow it. The
+    order key is the signed one (A5.5). A series under 2 days returns the signed result unchanged.
+    """
+    signed, order = item_2(drift_free, trials, program_count)
+    if order is None:
+        return signed, order
+    printed = signed.figure
+    sharpe, length = printed["observedSharpe"], printed["days"]
+    skewness, kurtosis, lam = printed["skewness"], printed["kurtosis"], printed["lam"]
+    z = module_z(sharpe, length, skewness, kurtosis, lam)
+    line = r4_stats.normal_quantile(1.0 - module.level / module.count)
+    figure = dict(printed)
+    figure.update(
+        {
+            "selection": SELECTION_MODULE,
+            "z": z,
+            "line": line,
+            "moduleCount": module.count,
+            "moduleLevel": module.level,
+            "moduleFloor": MODULE_FLOOR,
+            "neighbours": list(module.neighbours),
+            "place": module.place,
+            "radicand": r4_stats.psr_radicand(sharpe, skewness, kurtosis),
+            "signedNote": f"the deflated Sharpe probability at N {DOES_NOT_DECIDE}",
+        }
+    )
+    note = "z is not a number, so the cell does not qualify" if math.isnan(z) else ""
+    outcome = "pass" if not math.isnan(z) and z >= line else "fail"
+    return Item(outcome, figure, note), order
 
 
 def item_3(values: np.ndarray, arm: SeriesBuild | None) -> Item:
@@ -1444,8 +1544,89 @@ def check_registry_counts(studies: Mapping[str, StudySpec]) -> None:
             )
 
 
+def check_selection(studies: Mapping[str, StudySpec]) -> None:
+    """The line of item 2 of every registry entry (Amendment 5, A5.1 and A5.6) must be one the code can run.
+
+    Raises `ScanError`, naming the study, when: `selection` is neither of the two values, a name of `SIGNED_ONLY` is
+    missing or opts into the module line, a signed study lists neighbours or holds a place, a module study has no place
+    or a place that is not a whole number from 1 to `MODULE_CAP` (a bool is refused) or a place that another entry
+    holds, a module study's neighbours name itself, name a study that is not registered, repeat a name or are not
+    sorted, or a module study reads the runs of another entry (the same logged name) or holds a charged record id of
+    another entry. The last rule keeps a closed module from being scanned again under a new registry name.
+
+    Not coded, because the registry cannot know it: that the registry entry is committed after the approval and the run
+    starts after that commit (A5.1 item 1), that the module's brief states the line it runs under (A5.1 item 4), that
+    the component studies of a combination study and the studies in doubt are on the list of neighbours, and that no
+    cell of a module re-runs a closed cell under a new id. The gate of the module's brief checks these (A5.1). The code
+    sees one tree only: between trees the order of entry in the scan edit log decides the places (A5.1 item 3).
+    """
+    for name in sorted(SIGNED_ONLY):
+        if name not in studies:
+            raise ScanError(f"the study {name} is in SIGNED_ONLY and is missing from the registry")
+        if studies[name].selection != SELECTION_SIGNED:
+            raise ScanError(f"the study {name} is in SIGNED_ONLY and may not use the module line of Amendment 5")
+    holders: dict[int, str] = {}
+    for name, spec in studies.items():
+        if spec.selection not in (SELECTION_SIGNED, SELECTION_MODULE):
+            raise ScanError(
+                f"the study {name} has selection {spec.selection!r}, which is neither {SELECTION_SIGNED!r} "
+                f"nor {SELECTION_MODULE!r}"
+            )
+        if spec.selection == SELECTION_SIGNED:
+            if spec.neighbours:
+                raise ScanError(f"the study {name} runs under the signed line and lists neighbours")
+            if spec.place is not None:
+                raise ScanError(f"the study {name} runs under the signed line and holds a place")
+            continue
+        place = spec.place
+        if place is None:
+            raise ScanError(f"the study {name} uses the module line and holds no place")
+        if isinstance(place, bool) or not isinstance(place, int) or not 1 <= place <= MODULE_CAP:
+            raise ScanError(f"the study {name} holds a place that is not a whole number from 1 to {MODULE_CAP}")
+        if place in holders:
+            raise ScanError(f"the study {name} holds place {place}, which {holders[place]} holds already")
+        holders[place] = name
+        neighbours = spec.neighbours
+        if name in neighbours:
+            raise ScanError(f"the study {name} lists itself as a neighbour")
+        unknown = [other for other in neighbours if other not in studies]
+        if unknown:
+            raise ScanError(f"the study {name} lists a neighbour that is not registered: {unknown[0]}")
+        if len(set(neighbours)) != len(neighbours):
+            raise ScanError(f"the study {name} lists a neighbour twice")
+        if list(neighbours) != sorted(neighbours):
+            raise ScanError(f"the study {name} lists its neighbours out of order")
+        for other, entry in studies.items():
+            if other == name:
+                continue
+            if entry.logged_name == spec.logged_name:
+                raise ScanError(f"the study {name} uses the module line and reads the runs of {other}")
+            if entry.charged_ids & spec.charged_ids:
+                raise ScanError(f"the study {name} uses the module line and holds a charged record id of {other}")
+
+
+def module_count(spec: StudySpec, studies: Mapping[str, StudySpec]) -> int:
+    """m of Amendment 5 (A5.2): the larger of the floor and the planned cells of the study and of its neighbours."""
+    if spec.selection != SELECTION_MODULE:
+        raise ScanError(f"the study {spec.name} runs under the signed line and has no module count")
+    missing = [other for other in spec.neighbours if other not in studies]
+    if missing:
+        raise ScanError(f"the study {spec.name} lists a neighbour that is not registered: {missing[0]}")
+    return max(MODULE_FLOOR, spec.planned_cells + sum(studies[other].planned_cells for other in spec.neighbours))
+
+
+def module_line(spec: StudySpec, studies: Mapping[str, StudySpec]) -> ModuleLine | None:
+    """The line that item 2 judges a study's cells on: None for a signed study, else its `ModuleLine`."""
+    if spec.selection == SELECTION_SIGNED:
+        return None
+    if spec.place is None:
+        raise ScanError(f"the study {spec.name} uses the module line and holds no place")
+    return ModuleLine(module_count(spec, studies), MODULE_LEVEL, spec.neighbours, spec.place)
+
+
 check_briefs_not_registered(PLANNED_BRIEFS, STUDIES)
 check_registry_counts(STUDIES)
+check_selection(STUDIES)
 
 
 def planned_parts() -> tuple[dict[str, int], dict[str, int]]:
@@ -1677,7 +1858,11 @@ def _judge_cell(
             baseline_series=baseline_figures,
         )
 
-    two, excess = item_2(series.drift_free, trials, program_count)
+    line = module_line(spec, STUDIES)
+    if line is None:
+        two, excess = item_2(series.drift_free, trials, program_count)
+    else:
+        two, excess = item_2_module(series.drift_free, trials, program_count, line)
     outcome = CellOutcome(cell, "eligible", series=figures, excess=excess, sharpe=figures["dailySharpe"])
     outcome.arm_series = arm_figures
     outcome.baseline_series = baseline_figures
@@ -1850,37 +2035,40 @@ def render_markdown(
                 ],
             ),
             "",
-            "## Qualifying cells, in order",
-            "",
         ]
     )
+    module = record.get("selection")
+    if module is not None:
+        quantile = module["quantile"]
+        listed = ", ".join(module["neighbours"]) or "none"
+        lines.extend(
+            [
+                f"Selection line (Amendment 5): item 2 qualifies a cell when z is at least {_fmt(quantile)}, the "
+                f"one-sided normal quantile at 1 - {_fmt(module['level'])} / {module['count']}. Level "
+                f"{_fmt(module['level'])}, m {module['count']} (the larger of the floor {module['floor']} and the "
+                f"planned cells of this study and of the listed studies), listed studies {listed}, place "
+                f"{module['place']} of {module['cap']}. The deflated Sharpe probability at N is printed beside it and "
+                "does not decide (Amendment 5).",
+                "",
+            ]
+        )
+    lines.extend(["## Qualifying cells, in order", ""])
     if order:
         rows = []
         for rank, outcome in enumerate(order, start=1):
             two = outcome.items[2].figure
-            rows.append(
-                [
-                    rank,
-                    outcome.spec.record_id,
-                    outcome.excess,
-                    two["probability"],
-                    two["probabilityAtProgramCount"],
-                    outcome.items[6].figure["p"],
-                ]
-            )
-        lines.extend(
-            _table(
-                [
-                    "Rank",
-                    "Record",
-                    "Sharpe minus benchmark",
-                    "Probability",
-                    f"Probability at the program count ({DOES_NOT_DECIDE})",
-                    "Baseline p",
-                ],
-                rows,
-            )
-        )
+            row = [rank, outcome.spec.record_id, outcome.excess]
+            if module is not None:
+                row.append(two["z"])
+            row.extend([two["probability"], two["probabilityAtProgramCount"], outcome.items[6].figure["p"]])
+            rows.append(row)
+        heads = ["Rank", "Record", "Sharpe minus benchmark"]
+        if module is None:
+            heads.append("Probability")
+        else:
+            heads.extend(["z", f"Probability ({DOES_NOT_DECIDE})"])
+        heads.extend([f"Probability at the program count ({DOES_NOT_DECIDE})", "Baseline p"])
+        lines.extend(_table(heads, rows))
     else:
         lines.append("None.")
     others = [o for o in outcomes.values() if o.status == "eligible" and not o.qualifies]
@@ -2115,6 +2303,19 @@ def run_scan(
         "fitted": spec.fitted,
         "statement": NO_CANDIDATE if nominee is None else "A nominee is nominated for a sealed read, nothing more.",
     }
+    line = module_line(spec, STUDIES)
+    if line is not None:
+        # Only a module study carries the block: the record of a signed study keeps the keys it always had.
+        record["selection"] = {
+            "kind": SELECTION_MODULE,
+            "level": line.level,
+            "count": line.count,
+            "floor": MODULE_FLOOR,
+            "quantile": r4_stats.normal_quantile(1.0 - line.level / line.count),
+            "neighbours": list(line.neighbours),
+            "place": line.place,
+            "cap": MODULE_CAP,
+        }
     text_json = json.dumps(record, indent=2, allow_nan=False) + "\n"
     text_md = render_markdown(record, outcomes, order)
     folder.mkdir(parents=True, exist_ok=True)
