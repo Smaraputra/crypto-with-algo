@@ -395,7 +395,11 @@ def test_9_a_no_reserved_seed_in_the_null_or_the_test_files() -> None:
 def test_9_b_every_generator_in_the_test_files_has_a_seed_from_45200_to_45299() -> None:
     calls = 0
     for path in TEST_FILES:
-        for match in RNG_CALL.finditer(path.read_text(encoding="utf-8")):
+        source = path.read_text(encoding="utf-8")
+        # Gate 87, note 4: a call whose argument holds a parenthesis would escape the pattern, so every opening of a
+        # generator call must be one the pattern matched.
+        assert source.count("default" + "_rng" + "(") == len(RNG_CALL.findall(source)), path.name
+        for match in RNG_CALL.finditer(source):
             argument = match.group(1).strip()
             assert re.fullmatch(r"[0-9]+", argument), (path.name, argument)
             assert 45200 <= int(argument) <= 45299, (path.name, argument)

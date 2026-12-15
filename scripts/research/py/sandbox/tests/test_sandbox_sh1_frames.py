@@ -12,6 +12,7 @@ import hashlib
 import json
 import re
 import types
+import zipfile
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -491,10 +492,10 @@ def test_8_load_coin_frame_refuses_before_it_reads_and_loads_the_ten(
     calls = _patch_load_bars(monkeypatch)
     missing = listing(tmp_path, monkeypatch, {coin: {"flatZeroVolume": [t(4)]} for coin in TYPED_COINS})
 
-    # A symbol outside the ten is refused first, also on a pull of another dataset.
-    with pytest.raises(FramesError):
+    # A symbol outside the ten is refused first, also on a pull of another dataset (the message shows which check).
+    with pytest.raises(FramesError, match="not one of the ten"):
         load_coin_frame(_stub_pull(_all_files()), missing, "XYZUSDT")
-    with pytest.raises(FramesError):
+    with pytest.raises(FramesError, match="not one of the ten"):
         load_coin_frame(_stub_pull(_all_files(), dataset="um-1h"), missing, "XYZUSDT")
     # A pull of another dataset is refused before load_bars is called.
     with pytest.raises(FramesError):
@@ -510,6 +511,14 @@ def test_8_load_coin_frame_refuses_before_it_reads_and_loads_the_ten(
     assert "2026" not in str(info.value)
     assert "2024" not in str(info.value)
     assert HISTORY_END_MS == 1_793_491_200_000
+    # Gate 87, note 2: a pull without a file list, an entry that is not a pair and a period that is not text.
+    with pytest.raises(FramesError, match="no file list"):
+        load_coin_frame(types.SimpleNamespace(dataset="um-5m"), missing, "BTCUSDT")
+    for bad_entry in (("2024-12",), ("2024-12", "a", "b"), 7):
+        with pytest.raises(FramesError, match="wrong shape"):
+            load_coin_frame(_stub_pull({**_all_files(), "BTCUSDT": (bad_entry,)}), missing, "BTCUSDT")
+    with pytest.raises(FramesError, match="wrong shape"):
+        load_coin_frame(_stub_pull({**_all_files(), "BTCUSDT": ((202412, "a"),)}), missing, "BTCUSDT")
     assert calls == []
 
     # A period inside the sealed span (2025-03) is not a late period: load_bars leaves its file unopened itself.
@@ -523,6 +532,14 @@ def test_8_load_coin_frame_refuses_before_it_reads_and_loads_the_ten(
     assert dict(got.dropped) == dict(expected.dropped)
     assert got.dropped_rows == expected.dropped_rows == 1
     assert (got.first_open, got.last_open) == (expected.first_open, expected.last_open)
+
+    def broken(pull: Any, symbol: str) -> pd.DataFrame:
+        raise zipfile.BadZipFile("not a zip")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(sh1_frames.pulls, "load_bars", broken)
+        with pytest.raises(FramesError, match="cannot be loaded"):
+            load_coin_frame(_stub_pull(_all_files()), missing, "BTCUSDT")
 
     calls.clear()
     frames = load_frames(_stub_pull(_all_files()), missing)

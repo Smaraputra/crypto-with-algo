@@ -15,6 +15,7 @@ from __future__ import annotations
 import hashlib
 import json
 import types
+import zipfile
 from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -300,24 +301,31 @@ def load_coin_frame(pull: pulls.Pull, missing: TreatedMissing, symbol: str) -> C
     message names no path and no period. It opens nothing itself: the bars come from `pulls.load_bars`.
 
     # CHOICE: a copy of the late-period test of `checks/sh1_stage0._refuse_late_periods` for the one symbol.
-    # CHOICE: an `OSError`, `ValueError` or `KeyError` of `pulls.load_bars` is a `FramesError` that names the coin.
+    # CHOICE: an `OSError`, `ValueError`, `KeyError` or `zipfile.BadZipFile` of `pulls.load_bars` is a
+    # `FramesError` that names the coin. A pull without a file list, an entry that is not a (period, key) pair and a
+    # period that is not text are refused as a `FramesError` too (gate 87, note 2).
     """
     _check_symbol(symbol)
     if getattr(pull, "dataset", None) != DATASET_5M:
         raise FramesError("the pull is not the 5-minute pull")
-    entries = pull.files[symbol] if symbol in pull.files else ()
+    try:
+        files = pull.files
+        entries = tuple(files[symbol]) if symbol in files else ()
+    except (AttributeError, TypeError, KeyError):
+        raise FramesError("the pull holds no file list") from None
     if not entries:
         raise FramesError(f"{symbol}: the pull holds no file of the coin")
-    for period, _key in entries:
+    for entry in entries:
         try:
+            period, _key = entry
             late = pulls._period_start_ms(period) >= HISTORY_END_MS
-        except ValueError:
+        except (TypeError, ValueError):
             raise FramesError(f"{symbol}: the manifest lists a period of a wrong shape") from None
         if late:
             raise FramesError(f"{symbol}: the manifest lists a period at or after the end of the sandbox's history")
     try:
         raw = pulls.load_bars(pull, symbol)
-    except (OSError, ValueError, KeyError):
+    except (OSError, ValueError, KeyError, zipfile.BadZipFile):
         raise FramesError(f"{symbol}: the bars of the coin cannot be loaded from the pull") from None
     return prepare_frame(symbol, raw, missing)
 
