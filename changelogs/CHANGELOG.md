@@ -11,6 +11,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Why:** three code comments and one test comment said the `bookTicker` archive serves no files for UM futures. It serves daily files from 2023-05-16 to 2024-03-30 (bucket listed 2026-10-07 and again 2026-12-13, first and last BTCUSDT file checked). The 404s of 2026-09-20 were probes outside that window.
 - **Change:** the comments in `scripts/research/factors.ts`, `scripts/ops/ingest-archive.ts`, `src/lib/external/binance-archive.ts` and `scripts/ops/ingest-archive.test.ts` state the window. No logic changed: `bookTicker` stays unsupported and order-book work over other dates goes through `bookDepth`.
 
+### Docs: trader-ops notes for the verdict audit's case B9
+- The skill states that the paper books and the demo follower are a check of the engine and the order path and produce no evidence for or against any rule, and that any unhalt of `trader-live` waits for a rule that passes a registered test (owner rulings of 2026-12-14).
+
 ### Changed: signed-in pages get their session from the server render
 - **Why:** every signed-in page asked `/api/auth/session` from the browser before anything that depends on the session could start (the admin panels and the admin links of the shell). From the owner's connection that is one extra round trip of 0.56 to 1.1 s on every full page load (measured 2026-12-11), and until it answered an admin saw the non-admin shell.
 - **Change:** the dashboard layout already reads the session on the server for the consent gate. It now hands it to the session provider (`SessionScope`), which then starts as loaded, so nothing waits for a session request.
