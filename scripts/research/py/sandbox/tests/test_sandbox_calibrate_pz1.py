@@ -751,6 +751,34 @@ def test_pooled_sharpe_pools_all_days_and_rises_with_beta(boot_seed):
     assert math.isnan(calibrate_pz1.pooled_sharpe(0.0, 0, 0, seed=46218, days=40))
 
 
+def test_pooled_sharpe_reads_the_metrics_frames_through_the_studys_reader(boot_seed, monkeypatch):
+    seed = 46224
+    real_reader = pz1_reading.frame_readings
+    recorded: list[pd.DataFrame] = []
+
+    def recorder(frame: pd.DataFrame, *args: Any, **kwargs: Any) -> np.ndarray:
+        recorded.append(frame)
+        return real_reader(frame, *args, **kwargs)
+
+    monkeypatch.setattr(pz1_reading, "frame_readings", recorder)
+    calibrate_pz1.pooled_sharpe(0.0, 0, 1, seed=seed, days=40)
+    # One call per coin, in the order of the coins, each on the metrics frame of that coin of the same panel.
+    assert len(recorded) == 10 == len(dr1.COINS)
+    synth = make(seed, 0, 0, 0.0, 40)
+    for symbol, frame in zip(dr1.COINS, recorded, strict=True):
+        pd.testing.assert_frame_equal(frame, synth.metrics[symbol])
+
+    # With every metrics row constant no coin-bar has a z, so the book holds nothing and the Sharpe is NaN. A path that
+    # read `synth.reading` and not the metrics frames would give a finite Sharpe here.
+    guarded_make = calibrate_pz1.make_panel
+
+    def constant_make(seed: int, stream: int, panel: int, beta: float, days: int = calibrate_pz1.DAYS):
+        return constant_readings(guarded_make(seed, stream, panel, beta, days))
+
+    monkeypatch.setattr(calibrate_pz1, "make_panel", constant_make)
+    assert math.isnan(calibrate_pz1.pooled_sharpe(0.02, 0, 1, seed=seed, days=40))
+
+
 # 9. The verdict
 
 
@@ -816,6 +844,7 @@ def test_read_panel_gives_the_six_cells_and_the_zero_cost_reading_is_the_gross_o
     readings = readings_of(synth, panel)
     cells = calibrate_pz1.read_panel(synth, zero_cost=True, resamples=200)
     assert list(cells) == CELL_IDS
+    bounds_checked = 0
     for cell_id, window, band in pz1.CELLS:
         entry = cells[cell_id]
         assert set(entry) == BASE_KEYS | {"zeroCost"}
@@ -864,15 +893,32 @@ def test_read_panel_gives_the_six_cells_and_the_zero_cost_reading_is_the_gross_o
             assert entry["zeroCost"]["net"]["point"] == float(np.mean(costed.daily.gross))
             assert entry["zeroCost"]["netFree"]["point"] == float(np.mean(costed.daily.free))
             assert entry["net"]["point"] == float(np.mean(costed.daily.net))
+            # The bounds too: both reading-B series are rescored with the same seed fixture and resamples.
+            gross_scored = pz1.score_series(costed.daily.gross, resamples=200, verify_r4=False)
+            free_scored = pz1.score_series(costed.daily.free, resamples=200, verify_r4=False)
+            assert entry["zeroCost"]["net"] == calibrate_pz1._scored(gross_scored), cell_id
+            assert entry["zeroCost"]["netFree"] == calibrate_pz1._scored(free_scored), cell_id
+            net_scored = pz1.score_series(costed.daily.net, resamples=200, verify_r4=False)
+            assert entry["net"] == calibrate_pz1._scored(net_scored), cell_id
+            bounds_checked += 1
         assert entry["heldCoinBars"] == int(np.count_nonzero(costed.book.weights))
         assert entry["fills"] == int(np.count_nonzero(costed.book.fills))
         assert entry["days"] == int(costed.daily.days.size)
+    assert bounds_checked > 0
 
     plain = calibrate_pz1.read_panel(synth, resamples=200)
     assert all(set(entry) == BASE_KEYS for entry in plain.values())
     assert {cell_id: entry["net"] for cell_id, entry in plain.items()} == {
         cell_id: entry["net"] for cell_id, entry in cells.items()
     }
+
+
+def test_zero_cost_bounds_differ_from_the_costed_bounds(boot_seed):
+    synth = make(46225, 0, 0, 0.003, 120)
+    entry = calibrate_pz1.read_panel(synth, zero_cost=True, resamples=200)["pz1-w180-b25"]
+    # The costs are above zero on the narrow band, so reading B is not a copy of reading A.
+    assert entry["zeroCost"]["net"]["low"] != entry["net"]["low"]
+    assert entry["zeroCost"]["net"]["high"] != entry["net"]["high"]
 
 
 def test_the_wider_band_trades_less_than_the_narrower_one(boot_seed):
