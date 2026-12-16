@@ -131,8 +131,9 @@ def check_helpers(signals: Sequence[str], pairs: Sequence[tuple[str, str]]) -> N
 def test_01_the_entry_is_the_last_one_and_has_the_fields_of_the_brief() -> None:
     spec = scan.STUDIES[STUDY]
 
-    assert list(scan.STUDIES)[-1] == STUDY
-    assert list(scan.STUDIES)[:-1] == list(OTHER_STUDIES)
+    # K1 was the last entry until AB1 registered after K1's scan.
+    assert list(scan.STUDIES)[-2:] == [STUDY, "ab1_absorption_retest"]
+    assert list(scan.STUDIES)[:-2] == list(OTHER_STUDIES)
     assert spec.name == STUDY
     assert spec.logged_name == "sandbox.studies.k1_combinations"
     assert spec.fitted is False and spec.fitted_keys == ()
@@ -229,7 +230,7 @@ def test_05_no_charged_id_of_k1_is_an_id_of_another_study() -> None:
 # 6. The planned partition
 
 
-def test_06_the_planned_partition_keeps_n_at_5759(tmp_path: Path) -> None:
+def test_06_the_planned_partition_keeps_k1_at_61_in_an_n_of_8457(tmp_path: Path) -> None:
     registry, briefs = scan.planned_parts()
     counts = k1_declaration.counts_for(scan.K1_XS2_SIGNALS)
 
@@ -240,12 +241,34 @@ def test_06_the_planned_partition_keeps_n_at_5759(tmp_path: Path) -> None:
         "c1m_carry_positioning": 1_272,
         "xs2_flow_activity": 329,
         STUDY: counts["charged"],
+        "ab1_absorption_retest": 195,
     }
-    assert briefs == {UNRUN: 61 - counts["charged"]} == {k1_declaration.UNRUN_KEY: counts["unrun"]}
+    # K1 keeps its held 61 (ruling 319). AB1's 195, written after K1's scan, is in the registry since its registering.
+    # DR1's 4 is a held count that no scan reads (brief DR1 draft 5).
+    # The counts of older drafts that never ran are held under their own keys (owner 2026-12-13, "Count all of them").
+    # K1's own held key keeps its value: the 32 that K1's first drafts named beyond 61 are in `k1_combinations_drafts`.
+    assert briefs == {
+        UNRUN: 61 - counts["charged"],
+        "dr1_depth_rank": 4,
+        "t1_time_series_drafts": 867,
+        "c1m_carry_positioning_drafts": 144,
+        "xs2_flow_activity_drafts": 416,
+        "k1_combinations_drafts": 32,
+        "m2_formation": 78,
+        "m3_reaction": 380,
+        "m4_models": 260,
+        "dr2_depth_fade_banded": 4,
+        "sh1_short_holds": 287,
+        "pz1_positioning_fade_banded": 6,
+        "pm1_positioning_module": 13,
+        "pm1_positioning_module_unrun": 12,
+    }
+    assert {UNRUN: briefs[UNRUN]} == {k1_declaration.UNRUN_KEY: counts["unrun"]}
     assert scan.PLANNED_BRIEFS == briefs and STUDY not in scan.PLANNED_BRIEFS
     assert registry[STUDY] + briefs[UNRUN] == k1_declaration.PLANNED_HELD == 61
-    assert sum(registry.values()) + sum(briefs.values()) == 5_759
-    assert scan.trials_of(tmp_path) == (5_759, 5_759, 0)
+    assert sum(registry.values()) - registry["ab1_absorption_retest"] + briefs[UNRUN] == 5_759
+    assert sum(registry.values()) + sum(briefs.values()) == 8_457
+    assert scan.trials_of(tmp_path) == (8_457, 8_457, 0)
     with pytest.raises(scan.ScanError, match="both PLANNED_BRIEFS and STUDIES"):
         scan.check_briefs_not_registered({STUDY: 61}, scan.STUDIES)
     scan.check_briefs_not_registered({UNRUN: 8}, scan.STUDIES)

@@ -785,18 +785,41 @@ def _intent(run_id: str, time: str, records: list[tuple[str, str, int]]) -> dict
 def test_e_n_is_the_larger_of_the_planned_and_the_logged_counts(tmp_path: Path) -> None:
     # An empty log: the planned cells decide, 52 of M1, 3,370 of X1, 675 of T1, 1,272 of C1m, 329 of XS2 and 53 of
     # K1, all registered, and the one count kept in the briefs, the 8 that K1's charged count of 53 leaves under its
-    # held 61 (`k1_combinations_unrun`, K1 ruling 319), 5,759 in all.
-    assert scan.PLANNED_BRIEFS == {"k1_combinations_unrun": 8}
-    assert scan.trials_of(tmp_path) == (5_759, 5_759, 0)
+    # held 61 (`k1_combinations_unrun`, K1 ruling 319), 5,759 so far, and the 195 of AB1, registered since
+    # (`ab1_absorption_retest`), 5,954, and the held 4 of DR1 (`dr1_depth_rank`, no scan reads it), 5,958, and the
+    # 2,177 that older drafts planned and never ran (owner 2026-12-13, "Count all of them"), 8,135, and the held 4
+    # of DR2 (`dr2_depth_fade_banded`, owner 2026-12-14, "Yes, draft it", no scan reads it), 8,139, and the held 287
+    # of SH1 (`sh1_short_holds`, owner 2026-12-15, "Approve (Recommended)", counted at approval), 8,426, and the held
+    # 6 of PZ1 (`pz1_positioning_fade_banded`, owner 2026-12-15, "Approve draft 5 (Recommended)"), 8,432, and the held
+    # 25 of PM1 (`pm1_positioning_module` 13 and `pm1_positioning_module_unrun` 12, owner 2026-12-16, "Run
+    # all-accounts half as diagnostic"), 8,457 in all.
+    assert scan.PLANNED_BRIEFS == {
+        "k1_combinations_unrun": 8,
+        "dr1_depth_rank": 4,
+        "t1_time_series_drafts": 867,
+        "c1m_carry_positioning_drafts": 144,
+        "xs2_flow_activity_drafts": 416,
+        "k1_combinations_drafts": 32,
+        "m2_formation": 78,
+        "m3_reaction": 380,
+        "m4_models": 260,
+        "dr2_depth_fade_banded": 4,
+        "sh1_short_holds": 287,
+        "pz1_positioning_fade_banded": 6,
+        "pm1_positioning_module": 13,
+        "pm1_positioning_module_unrun": 12,
+    }
+    assert 867 + 144 + 416 + 32 + 78 + 380 + 260 == 2_177
+    assert scan.trials_of(tmp_path) == (8_457, 8_457, 0)
 
     small = [(f"t{k}", "trial", 1) for k in range(30)]
     runlog.append_jsonl(tmp_path / runlog.INTENTS_FILE, [_intent("r1", "2026-12-02T10:00:00Z", small)])
-    assert scan.trials_of(tmp_path) == (5_759, 5_759, 30)
+    assert scan.trials_of(tmp_path) == (8_457, 8_457, 30)
 
-    # 5,800 more in another month: the log counts 5,830 over both months, which is more than the planned 5,759.
-    more = [("u", "control", 5_800)]
+    # 9,000 more in another month: the log counts 9,030 over both months, which is more than the planned 8,457.
+    more = [("u", "control", 9_000)]
     runlog.append_jsonl(tmp_path / runlog.INTENTS_FILE, [_intent("r2", "2027-01-05T10:00:00Z", more)])
-    assert scan.trials_of(tmp_path) == (5_830, 5_759, 5_830)
+    assert scan.trials_of(tmp_path) == (9_030, 8_457, 9_030)
 
 
 def test_e_without_a_brief_beyond_the_registry_n_is_the_52_of_the_registry(
@@ -818,8 +841,24 @@ def test_e_the_parts_of_the_planned_count_are_named() -> None:
             "c1m_carry_positioning": 1_272,
             "xs2_flow_activity": 329,
             "k1_combinations": 53,
+            "ab1_absorption_retest": 195,
         },
-        {"k1_combinations_unrun": 8},
+        {
+            "k1_combinations_unrun": 8,
+            "dr1_depth_rank": 4,
+            "t1_time_series_drafts": 867,
+            "c1m_carry_positioning_drafts": 144,
+            "xs2_flow_activity_drafts": 416,
+            "k1_combinations_drafts": 32,
+            "m2_formation": 78,
+            "m3_reaction": 380,
+            "m4_models": 260,
+            "dr2_depth_fade_banded": 4,
+            "sh1_short_holds": 287,
+            "pz1_positioning_fade_banded": 6,
+            "pm1_positioning_module": 13,
+            "pm1_positioning_module_unrun": 12,
+        },
     )
 
 
@@ -1409,15 +1448,17 @@ def _tree_hashes(root: Path) -> dict[str, str]:
 
 
 def test_j_a_second_scan_of_the_same_study_is_refused_and_changes_no_file(
-    root: Path, fast: None, capsys: pytest.CaptureFixture[str]
+    root: Path, fast: None, capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
     scan.run_scan(root, STUDY, 0, now=lambda: SCAN_NOW)
     before = _tree_hashes(root)
+    briefs = tmp_path / "briefs"
+    briefs.mkdir()
 
     with pytest.raises(scan.ScanError, match="runs once per module"):
         scan.run_scan(root, STUDY, 7, now=lambda: SCAN_NOW)
     capsys.readouterr()
-    code = scan.main(["--out-root", str(root), "--study", STUDY, "--program-count", "7"])
+    code = scan.main(["--out-root", str(root), "--study", STUDY, "--program-count", "7", "--briefs-dir", str(briefs)])
 
     assert code == 2 and _tree_hashes(root) == before
     captured = capsys.readouterr()
@@ -1533,30 +1574,44 @@ def test_l_the_records_of_a_nominee_case_use_no_forbidden_word(root: Path, fast:
     assert "Nominated for a sealed read" in text and "does not decide" in text and scan.NO_CANDIDATE not in text
 
 
-def test_l_the_terminal_shows_only_the_two_paths_and_one_line(
-    root: Path, fast: None, capsys: pytest.CaptureFixture[str]
+def test_l_the_terminal_shows_only_the_three_paths_and_one_line(
+    root: Path, fast: None, capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
-    code = scan.main(["--out-root", str(root), "--study", STUDY, "--program-count", "4500"])
+    briefs = tmp_path / "briefs"
+    briefs.mkdir()
+
+    code = scan.main(
+        ["--out-root", str(root), "--study", STUDY, "--program-count", "4500", "--briefs-dir", str(briefs)]
+    )
 
     out = capsys.readouterr()
     lines = out.out.splitlines()
     folder = root / "scans" / STUDY
     assert code == 0 and out.err == ""
-    assert lines == [str(folder / scan.SCAN_JSON), str(folder / scan.SCAN_MD), "scan written"]
-    remainder = out.out.replace(str(folder / scan.SCAN_JSON), "").replace(str(folder / scan.SCAN_MD), "")
+    assert lines == [
+        str(folder / scan.SCAN_JSON),
+        str(folder / scan.SCAN_MD),
+        str(folder / "brief-count.json"),
+        "scan written",
+    ]
+    remainder = out.out
+    for name in (scan.SCAN_JSON, scan.SCAN_MD, "brief-count.json"):
+        remainder = remainder.replace(str(folder / name), "")
     assert not any(char.isdigit() for char in remainder)
 
 
 @pytest.mark.parametrize("target", ["run_scan", "trials_of"])
 def test_l_an_unexpected_exception_shows_only_its_class_name_and_no_traceback(
-    root: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], target: str
+    root: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], target: str, tmp_path: Path
 ) -> None:
     def failing(*args: Any, **kwargs: Any) -> Any:
         raise ValueError("0.123456")
 
     monkeypatch.setattr(scan, target, failing)
+    briefs = tmp_path / "briefs"
+    briefs.mkdir()
 
-    code = scan.main(["--out-root", str(root), "--study", STUDY, "--program-count", "0"])
+    code = scan.main(["--out-root", str(root), "--study", STUDY, "--program-count", "0", "--briefs-dir", str(briefs)])
 
     out = capsys.readouterr()
     assert code == 2
@@ -1566,8 +1621,15 @@ def test_l_an_unexpected_exception_shows_only_its_class_name_and_no_traceback(
     assert not (root / "scans").exists()
 
 
-def test_l_a_scan_error_still_prints_its_message(root: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    code = scan.main(["--out-root", str(root / "elsewhere"), "--study", STUDY, "--program-count", "0"])
+def test_l_a_scan_error_still_prints_its_message(
+    root: Path, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    briefs = tmp_path / "briefs"
+    briefs.mkdir()
+
+    code = scan.main(
+        ["--out-root", str(root / "elsewhere"), "--study", STUDY, "--program-count", "0", "--briefs-dir", str(briefs)]
+    )
 
     out = capsys.readouterr()
     assert code == 2 and out.out == ""

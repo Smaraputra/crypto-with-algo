@@ -736,7 +736,7 @@ def test_a_cell_names_its_arm_its_baseline_and_a_family_that_is_its_rules() -> N
     assert by_id["t1-tsm30-t10-4h-f-d0"].baseline_id == "t1-baseline-4h"
 
 
-def test_the_planned_count_is_5759_and_t1_is_counted_once(tmp_path: Path) -> None:
+def test_the_planned_count_is_8457_and_t1_is_counted_once(tmp_path: Path) -> None:
     registry, briefs = scan.planned_parts()
 
     assert registry == {
@@ -746,10 +746,26 @@ def test_the_planned_count_is_5759_and_t1_is_counted_once(tmp_path: Path) -> Non
         "c1m_carry_positioning": 1_272,
         "xs2_flow_activity": 329,
         "k1_combinations": 53,
+        "ab1_absorption_retest": 195,
     }
-    assert briefs == {"k1_combinations_unrun": 8}
-    assert sum(registry.values()) + sum(briefs.values()) == 5_759
-    assert scan.trials_of(tmp_path) == (5_759, 5_759, 0)
+    assert briefs == {
+        "k1_combinations_unrun": 8,
+        "dr1_depth_rank": 4,
+        "t1_time_series_drafts": 867,
+        "c1m_carry_positioning_drafts": 144,
+        "xs2_flow_activity_drafts": 416,
+        "k1_combinations_drafts": 32,
+        "m2_formation": 78,
+        "m3_reaction": 380,
+        "m4_models": 260,
+        "dr2_depth_fade_banded": 4,
+        "sh1_short_holds": 287,
+        "pz1_positioning_fade_banded": 6,
+        "pm1_positioning_module": 13,
+        "pm1_positioning_module_unrun": 12,
+    }
+    assert sum(registry.values()) + sum(briefs.values()) == 8_457
+    assert scan.trials_of(tmp_path) == (8_457, 8_457, 0)
     assert scan.PLANNED_BRIEFS == briefs
     with pytest.raises(scan.ScanError, match="both PLANNED_BRIEFS and STUDIES"):
         scan.check_briefs_not_registered({STUDY: 675}, scan.STUDIES)
@@ -1442,15 +1458,28 @@ def test_a_run_that_plans_other_records_than_the_registry_is_refused(
 
 @pytest.mark.filterwarnings("ignore::RuntimeWarning")
 def test_run_as_a_module_the_scan_catches_the_errors_of_the_t1_reader(
-    root: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+    root: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """`python -m sandbox.scan` runs the file as `__main__` and the reader imports it again as `sandbox.scan`: the
     error of the reader must still be the one `main` catches."""
     run_dir = _run_dir(root)
     with open(run_dir / m.TRADES_FILE, "ab") as handle:
         handle.write(b"x")
+    briefs = tmp_path / "briefs"
+    briefs.mkdir()
     monkeypatch.setattr(
-        "sys.argv", ["sandbox.scan", "--out-root", str(root), "--study", STUDY, "--program-count", "4500"]
+        "sys.argv",
+        [
+            "sandbox.scan",
+            "--out-root",
+            str(root),
+            "--study",
+            STUDY,
+            "--program-count",
+            "4500",
+            "--briefs-dir",
+            str(briefs),
+        ],
     )
 
     with pytest.raises(SystemExit) as caught:
@@ -1476,12 +1505,18 @@ def test_the_config_is_checked_against_the_run_hash_whatever_the_file_says(root:
         scan.run_scan(root, STUDY, 4_500, now=lambda: SCAN_NOW)
 
 
-def test_the_cli_of_the_scan_names_a_reader_error_in_one_line(root: Path, capsys: pytest.CaptureFixture[str]) -> None:
+def test_the_cli_of_the_scan_names_a_reader_error_in_one_line(
+    root: Path, capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
     run_dir = _run_dir(root)
     with open(run_dir / m.TRADES_FILE, "ab") as handle:
         handle.write(b"x")
+    briefs = tmp_path / "briefs"
+    briefs.mkdir()
 
-    code = scan.main(["--out-root", str(root), "--study", STUDY, "--program-count", "4500"])
+    code = scan.main(
+        ["--out-root", str(root), "--study", STUDY, "--program-count", "4500", "--briefs-dir", str(briefs)]
+    )
 
     captured = capsys.readouterr()
     assert code == 2 and captured.out == ""

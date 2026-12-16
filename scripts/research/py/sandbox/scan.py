@@ -45,6 +45,8 @@ from r4 import stats as r4_stats
 from sandbox import (
     EXPLORE_END_MS,
     HISTORY_END_MS,
+    ab1_declaration,
+    briefcount,
     c1m_declaration,
     k1_declaration,
     runlog,
@@ -116,6 +118,51 @@ PLANNED_BRIEFS: dict[str, int] = {
     # 319, "Keep N at 5,759") the difference to the held count stays here as `k1_combinations_unrun`: 61 - 53 = 8.
     # It is not a study, it is counted in N until K1's own scan, and `STUDIES` holds no key of this name.
     "k1_combinations_unrun": 8,
+    # AB1's 195 (brief `AB1-absorption-and-retest-draft4.md`, final by the lead's ruling 28 of 2026-12-13 after Stage 0
+    # removed nothing: 96 cells x 2 + 3 baselines) moved to `STUDIES` on registering, 195 charged records.
+    # DR1's 4 (brief `DR1-depth-rank-draft5.md`, "The count and N": four charged trial cells, approved by the owner on
+    # 2026-12-13). No scan reads that study, so its count never moves to `STUDIES`: it is a held count, as
+    # `k1_combinations_unrun` is, and `STUDIES` holds no key of this name.
+    "dr1_depth_rank": 4,
+    # Counts of older drafts that were never run (owner 2026-12-13, "Count all of them": the brief-count rule of that
+    # day reaches back to drafts written before it, the largest count over a module's drafts, once). A `_drafts` key
+    # holds the largest count a draft of the module stated, less what this file already holds for the module. They are
+    # held counts, as `k1_combinations_unrun` is: no scan reads them and `STUDIES` holds no key of these names.
+    # T1: `T1-time-series-exits-draft1.md` planned 1,542 (675 registered, 867 for a held run that never ran).
+    # C1m: `C1m-carry-positioning-draft1.md` planned 1,416 (1,272 registered). XS2: drafts 1 and 2 planned 745 (329
+    # registered). K1: drafts 1 and 2 named up to 93 (53 registered and 8 held above, which stay as they are).
+    "t1_time_series_drafts": 867,
+    "c1m_carry_positioning_drafts": 144,
+    "xs2_flow_activity_drafts": 416,
+    "k1_combinations_drafts": 32,
+    # Three drafts of 2026-12-01 that were never gated and never run: `M2-formation.md` 78 cells, `M3-reaction.md`
+    # "about 380" and `M4-models.md` "about 260". No registered study bears their names.
+    "m2_formation": 78,
+    "m3_reaction": 380,
+    "m4_models": 260,
+    # DR2's 4 (brief `DR2-depth-fade-banded-draft1.md`, "Charged count: 4, study key dr2_depth_fade_banded": four
+    # charged trial cells of a banded 4h depth fade, drafted on the owner's "Yes, draft it" of 2026-12-14). Counted
+    # from the day its draft is in the briefs folder, approved or not (the brief-count rule). No scan reads it, so it
+    # is a held count, as `dr1_depth_rank` is, and `STUDIES` holds no key of this name.
+    "dr2_depth_fade_banded": 4,
+    # SH1's 287 (brief `SH1-short-holds-draft8.md`, "Charged count: 287, study key sh1_short_holds": 286 lines and
+    # one baseline on 5-minute bars of the ten signal coins). Counted from the owner's approval of 2026-12-15
+    # ("Approve (Recommended)", and before it "Count at approval (Recommended)"). No scan reads it yet and `STUDIES`
+    # holds no key of this name, so it is a held count until the module's own build registers the study.
+    "sh1_short_holds": 287,
+    # PZ1's 6 (brief `PZ1-positioning-fade-banded-draft5.md`, "Charged count: 6, study key
+    # pz1_positioning_fade_banded": three z windows times two bands of a banded 4h fade of the account long/short
+    # ratio on the ten signal coins). Counted from the owner's approval of 2026-12-15 ("Approve draft 5
+    # (Recommended)"). A diagnostic that never nominates: no scan reads it and `STUDIES` holds no key of this name,
+    # so it is a held count, as `dr1_depth_rank` and `dr2_depth_fade_banded` are.
+    "pz1_positioning_fade_banded": 6,
+    # PM1's 25 (brief `PM1-positioning-module-draft11.md`, "Charged count: 25, study key pm1_positioning_module": a
+    # banded 4h fade of two long/short ratios on the ten signal coins, 24 trial lines and one baseline). The archive
+    # holds no top-trader ratio for most of 2022, so its 12 top-trader lines are dropped and never run (the held
+    # `_unrun` key). The owner chose on 2026-12-16 "Run all-accounts half as diagnostic": 13 lines that never
+    # nominate. No scan reads them and `STUDIES` holds no key of this name, so they are a held count.
+    "pm1_positioning_module": 13,
+    "pm1_positioning_module_unrun": 12,
 }
 
 
@@ -514,6 +561,40 @@ def _k1_extra_ids() -> tuple[str, ...]:
     return tuple(ids)
 
 
+AB1_READER = "sandbox.scan_ab1"
+
+
+def _ab1_load(config: dict[str, Any], row: Mapping[str, Any]) -> Market:
+    """The market of an AB1 run, from `sandbox.scan_ab1` (imported on use: that module imports this one)."""
+    return importlib.import_module(AB1_READER).load(config, row)
+
+
+def _ab1_config(run_dir: Path) -> dict[str, Any]:
+    """The config of an AB1 run, from `sandbox.scan_ab1`: its report prints none, see `scan_t1.config_of`."""
+    return importlib.import_module(AB1_READER).config_of(run_dir)
+
+
+def _ab1_cells() -> tuple[CellSpec, ...]:
+    """The 96 delay-0 cells of AB1, each with its delay-1 partner and the baseline `ab1-baseline-<tf>` of its timeframe.
+
+    # CHOICE: as for T1, the family of a cell is its entry and exit rule and its parameter the number of the entry id
+    # (the lookback n). Both are labels of the record only: no item reads them.
+    """
+    cells = []
+    for cell in ab1_declaration.expand_cells():
+        cells.append(
+            CellSpec(
+                record_id=ab1_declaration.cell_id(cell),
+                family=f"{cell.entry}-{cell.exit}",
+                parameter=int(cell.entry.lstrip("abcdefghijklmnopqrstuvwxyz")),
+                timeframe=cell.timeframe,
+                arm_id=ab1_declaration.cell_id(replace(cell, delay=1)),
+                baseline_id=ab1_declaration.BASELINE_ID_FORM.format(tf=cell.timeframe),
+            )
+        )
+    return tuple(cells)
+
+
 def _nominable(timeframes: Sequence[str]) -> tuple[str, ...]:
     return tuple(tf for tf in timeframes if complete_bars_in_sealed_span(tf) >= SEALED_BARS_FLOOR)
 
@@ -615,6 +696,20 @@ STUDIES: Mapping[str, StudySpec] = MappingProxyType(
             book=True,
             extra_charged_ids=_k1_extra_ids(),
             reader=K1_READER,
+        ),
+        "ab1_absorption_retest": StudySpec(
+            name="ab1_absorption_retest",
+            # The name the runner logs: the importable module of the study (`sandbox.studies.ab1_absorption_retest`).
+            logged_name="sandbox.studies.ab1_absorption_retest",
+            planned_cells=195,
+            fitted=False,
+            fitted_keys=(),
+            eras=("perp",),
+            timeframes=_nominable(ab1_declaration.TIMEFRAMES),
+            cells=_ab1_cells(),
+            config_of=_ab1_config,
+            load=_ab1_load,
+            reader=AB1_READER,
         ),
     }
 )
@@ -2049,15 +2144,23 @@ def run_scan(
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Run the scan. Prints the two paths and one line, and nothing else: no figure goes to the terminal."""
+    """Run the scan. Prints the two paths, the path of the brief-count log and one line, and nothing else: no figure
+    goes to the terminal. The brief-count check runs first, and its log is written beside the scan record once the scan
+    is written."""
     parser = argparse.ArgumentParser(prog="python -m sandbox.scan")
     parser.add_argument("--out-root", required=True)
     parser.add_argument("--study", required=True)
     parser.add_argument("--program-count", required=True, type=int)
+    parser.add_argument("--briefs-dir", required=True)
     parser.add_argument("--replacement")
     parser.add_argument("--defect-note")
     args = parser.parse_args(argv)
     try:
+        registered = {name: spec.planned_cells for name, spec in STUDIES.items()}
+        try:
+            log_record = briefcount.check(Path(args.briefs_dir), registered, PLANNED_BRIEFS)
+        except briefcount.BriefCountError as exc:
+            raise ScanError(str(exc)) from exc
         paths = run_scan(
             args.out_root,
             args.study,
@@ -2065,6 +2168,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             replacement=args.replacement,
             defect_note=args.defect_note,
         )
+        # The log of the check made above is written only beside a scan record that was just written. A scan that is
+        # refused or fails leaves no file, and a second scan is refused by run_scan, so the first scan's log stays.
+        log_path = briefcount.write_log(paths[0].parent, log_record)
     except ScanError as exc:
         print(f"scan refused: {exc}".splitlines()[0], file=sys.stderr)
         return 2
@@ -2075,6 +2181,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     for path in paths:
         print(path)
+    print(log_path)
     print("scan written")
     return 0
 
