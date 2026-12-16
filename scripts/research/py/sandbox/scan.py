@@ -187,6 +187,12 @@ PLANNED_BRIEFS: dict[str, int] = {
     # ("Approve (Recommended)", and before it "Count at approval (Recommended)"). No scan reads it yet and `STUDIES`
     # holds no key of this name, so it is a held count until the module's own build registers the study.
     "sh1_short_holds": 287,
+    # PZ1's 6 (brief `PZ1-positioning-fade-banded-draft5.md`, "Charged count: 6, study key
+    # pz1_positioning_fade_banded": three z windows times two bands of a banded 4h fade of the account long/short
+    # ratio on the ten signal coins). Counted from the owner's approval of 2026-12-15 ("Approve draft 5
+    # (Recommended)"). A diagnostic that never nominates: no scan reads it and `STUDIES` holds no key of this name,
+    # so it is a held count, as `dr1_depth_rank` and `dr2_depth_fade_banded` are.
+    "pz1_positioning_fade_banded": 6,
 }
 
 
