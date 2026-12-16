@@ -146,15 +146,17 @@ def make_series(
     uncovered: int = 0,
     days: np.ndarray | None = None,
 ) -> scan.SeriesBuild:
+    series_days = days_of(len(values)) if days is None else days
     return scan.SeriesBuild(
         ("A", "B"),
-        days_of(len(values)) if days is None else days,
+        series_days,
         values,
         values if drift_free is None else drift_free,
         held,
         uncovered,
         uncovered_by_kind={kind: (uncovered if kind == scan.GAP_KINDS[0] else 0) for kind in scan.GAP_KINDS},
         centered=centered,
+        centered_days=None if centered is None else series_days.copy(),
     )
 
 
@@ -301,7 +303,8 @@ def test_the_registry_at_the_merge_commit_passes_the_check() -> None:
 def test_the_field_is_the_last_one_of_the_spec_and_of_the_series_and_defaults_to_none() -> None:
     assert [f.name for f in dataclasses.fields(scan.StudySpec)][-1] == "centered"
     assert dataclasses.fields(scan.StudySpec)[-1].default is None
-    assert [f.name for f in dataclasses.fields(scan.SeriesBuild)][-1] == "centered"
+    assert [f.name for f in dataclasses.fields(scan.SeriesBuild)][-2:] == ["centered", "centered_days"]
+    assert dataclasses.fields(scan.SeriesBuild)[-2].default is None
     assert dataclasses.fields(scan.SeriesBuild)[-1].default is None
 
 
@@ -671,9 +674,109 @@ def test_check_identity_refuses_a_centered_series_of_another_length_or_with_a_va
         assert_no_figure(message)
 
 
+def test_check_identity_refuses_a_centered_series_without_a_day_list_as_a_whole(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    broken = dataclasses.replace(default_series()["cell-beta"], centered_days=None)
+    world = build_world(monkeypatch, changes={"cell-beta": broken})
+
+    with pytest.raises(scan.ScanError) as caught:
+        scan.check_identity(world.spec, world.opened["run-one"], set(), [])
+
+    assert str(caught.value) == (
+        f"the reader of {STUDY} gives no day list for the centered series of cell-beta: "
+        "the module is refused as a whole"
+    )
+    assert_no_figure(str(caught.value))
+
+
+def test_check_identity_refuses_a_centered_series_formed_on_other_days_of_the_same_length(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    series = default_series()["cell-beta"]
+    cases = {
+        "shifted by a day": series.days + DAY_MS,
+        "reversed": series.days[::-1].copy(),
+    }
+    for name, other_days in cases.items():
+        assert len(other_days) == len(series.days) and not np.array_equal(other_days, series.days), name
+        broken = dataclasses.replace(series, centered_days=other_days)
+        world = build_world(monkeypatch, changes={"cell-beta": broken})
+
+        with pytest.raises(scan.ScanError) as caught:
+            scan.check_identity(world.spec, world.opened["run-one"], set(), [])
+
+        assert str(caught.value) == (
+            f"the centered series of cell-beta of {STUDY} was not formed on the days of its series: "
+            "the module is refused as a whole"
+        ), name
+        assert_no_figure(str(caught.value))
+
+
+class _EqualToAll:
+    """An object that calls itself equal to anything, so an array of them passes `np.array_equal` against any days."""
+
+    def __eq__(self, other: object) -> bool:
+        return True
+
+    __hash__ = object.__hash__
+
+
+def test_check_identity_refuses_a_day_list_that_is_not_a_plain_int64_array(monkeypatch: pytest.MonkeyPatch) -> None:
+    series = default_series()["cell-beta"]
+    fooling = np.empty(len(series.days), dtype=object)
+    fooling[:] = [_EqualToAll() for _ in range(len(series.days))]
+    cases = {
+        "objects equal to every day": fooling,
+        "the same days as floats": series.days.astype(np.float64),
+        "the same days as unsigned integers": series.days.astype(np.uint64),
+        "the same days in a masked array with one day masked": np.ma.MaskedArray(
+            series.days, mask=np.arange(len(series.days)) == 3
+        ),
+    }
+    for name, other_days in cases.items():
+        assert np.array_equal(other_days, series.days), name
+        broken = dataclasses.replace(series, centered_days=other_days)
+        world = build_world(monkeypatch, changes={"cell-beta": broken})
+
+        with pytest.raises(scan.ScanError) as caught:
+            scan.check_identity(world.spec, world.opened["run-one"], set(), [])
+
+        assert str(caught.value) == (
+            f"the centered series of cell-beta of {STUDY} was not formed on the days of its series: "
+            "the module is refused as a whole"
+        ), name
+        assert_no_figure(str(caught.value))
+
+
+def test_check_identity_accepts_a_day_list_equal_to_the_days_in_another_array(monkeypatch: pytest.MonkeyPatch) -> None:
+    series = default_series()["cell-beta"]
+    same = dataclasses.replace(series, centered_days=series.days.copy())
+    assert same.centered_days is not same.days
+    world = build_world(monkeypatch, changes={"cell-beta": same})
+
+    assert scan.check_identity(world.spec, world.opened["run-one"], set(), []) is None
+
+
+def test_check_centered_docstring_names_the_rank_case() -> None:
+    doc = scan.check_centered.__doc__ or ""
+
+    assert "chosen by rank" in doc
+    assert "states by name" in doc
+
+
 def test_check_identity_counts_a_series_of_no_day_and_a_mean_that_is_not_a_number_as_a_miss() -> None:
     spec = make_spec()
-    empty = scan.SeriesBuild(("A",), np.empty(0, np.int64), np.empty(0), np.empty(0), 0, 0, centered=np.empty(0))
+    empty = scan.SeriesBuild(
+        ("A",),
+        np.empty(0, np.int64),
+        np.empty(0),
+        np.empty(0),
+        0,
+        0,
+        centered=np.empty(0),
+        centered_days=np.empty(0, np.int64),
+    )
     series = default_series()["cell-alpha"]
     free_nan = dataclasses.replace(series, drift_free=np.where(np.arange(N_DAYS) == 3, np.nan, series.drift_free))
 
@@ -1485,9 +1588,9 @@ A6_PINS = {
     "sharpe_difference_p": "e76c8280aea390f99475c7f7eee1946420fb0e1887abd4a8f422092a8dee0aa0",
     "item_6_sharpe": "7645c61209c777296562d478a2648496565bf1be059e446f50c67336fa1b00b3",
     "centered_series": "bd0d902b7627afbd54c1fa1ceb5a27385a1239e6643ce23473ae086a86c77b97",
-    "check_identity": "2b703f2d4333b299e7bc90e622f6f05679061666390f2cdf25651a9b2cd8fb25",
+    "check_identity": "183fa237c8af89d52f46b7c97289e5fc846f9b33b646927684aa812cb368f7d3",
     "is_covered": "e0dd54611ffc4c6851f8ffb572a1be683264d0a6ef62c5f3e01212390e92ff2c",
-    "check_centered": "fb776bffb8cd0079215620ddae480b035d25e3a5a9f9d57cc8755e8d7b9b66f0",
+    "check_centered": "69d69fd770039c3175563febea6b41da7b1dd976e879f1c3223148febf8d61c7",
     "check_only": "7d4df9e72636f0315c4378f1f39b65df84ceb407d163cdf44c8b9eb99754c42d",
 }
 

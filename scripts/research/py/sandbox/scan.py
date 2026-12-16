@@ -773,6 +773,9 @@ class SeriesBuild:
 
     `centered` is the centered series of Amendment 6 (A6.2) on the same days, None unless the reader of a covered study
     forms it with `centered_series`. `build_series` and the readers of the closed studies leave it at None.
+    `centered_days` is the day list the reader passed to `centered_series` when it formed `centered`, set together
+    with it, and None when `centered` is None. `check_identity` refuses a covered study whose centered series was not
+    formed on the days of its series.
     """
 
     coins: tuple[str, ...]
@@ -784,6 +787,7 @@ class SeriesBuild:
     uncovered_by_kind: Mapping[str, int] = field(default_factory=dict)
     funding_flags: Mapping[str, Mapping[str, int]] = field(default_factory=dict)
     centered: np.ndarray | None = None
+    centered_days: np.ndarray | None = None
 
     @property
     def n_coins(self) -> int:
@@ -1891,6 +1895,10 @@ def check_centered(studies: Mapping[str, StudySpec]) -> None:
 
     Not coded, because the registry cannot know it: that a combination study that is not flagged `book` still reads
     a tested series. The gate of its brief checks that (A6.1 item 3).
+
+    Not coded either, for the same reason: whether a module's universe is chosen by rank. A6.1 item 3 admits only a
+    module whose every cell trades only coins of the ten signal coins, each at weight 1 / N. The review text of every
+    registry commit that sets `centered` True states by name that the module's universe is not chosen by rank.
     """
     for name, spec in studies.items():
         value = spec.centered
@@ -2171,9 +2179,10 @@ def check_identity(spec: StudySpec, opened: _OpenRun, listed_before: set[str], c
     """The identity of Amendment 6 (A6.2) on every cell that the scan would judge, before any item is computed.
 
     For a covered study only. For every cell for which `_not_judged` returns None and whose series has a series, the
-    reader must return a centered series on the days of the series with finite entries, and its mean must equal the
-    mean of the drift-free series to `IDENTITY_TOLERANCE`. A miss refuses the module as a whole. The errors name the
-    study and the cell and hold no figure of the run.
+    reader must return a centered series formed by `centered_series` on exactly the days of the series (its
+    `centered_days` and the series' `days` both plain int64 arrays, equal day by day), with finite entries, and
+    its mean must equal the mean of the drift-free series to `IDENTITY_TOLERANCE`. A miss refuses the module as a
+    whole. The errors name the study and the cell and hold no figure of the run.
     """
     if not is_covered(spec):
         raise ScanError(f"the identity check of Amendment 6 is for a covered study, and {spec.name} is not one")
@@ -2187,6 +2196,26 @@ def check_identity(spec: StudySpec, opened: _OpenRun, listed_before: set[str], c
         if centered is None:
             raise ScanError(
                 f"the reader of {spec.name} returns no centered series for {cell.record_id}: "
+                "the module is refused as a whole"
+            )
+        formed_on = series.centered_days
+        if formed_on is None:
+            raise ScanError(
+                f"the reader of {spec.name} gives no day list for the centered series of {cell.record_id}: "
+                "the module is refused as a whole"
+            )
+        # Both day lists must be plain int64 arrays: an array of objects compares by its own equality, `np.asarray`
+        # drops the mask of a masked array, and int64 against uint64 may compare through float64.
+        series_days = series.days
+        if (
+            type(formed_on) is not np.ndarray
+            or type(series_days) is not np.ndarray
+            or formed_on.dtype != np.int64
+            or series_days.dtype != np.int64
+            or not np.array_equal(formed_on, series_days)
+        ):
+            raise ScanError(
+                f"the centered series of {cell.record_id} of {spec.name} was not formed on the days of its series: "
                 "the module is refused as a whole"
             )
         if len(centered) != len(series.days) or len(series.drift_free) != len(series.days):
