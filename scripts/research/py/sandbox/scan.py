@@ -156,6 +156,13 @@ PLANNED_BRIEFS: dict[str, int] = {
     # (Recommended)"). A diagnostic that never nominates: no scan reads it and `STUDIES` holds no key of this name,
     # so it is a held count, as `dr1_depth_rank` and `dr2_depth_fade_banded` are.
     "pz1_positioning_fade_banded": 6,
+    # PM1's 25 (brief `PM1-positioning-module-draft11.md`, "Charged count: 25, study key pm1_positioning_module": a
+    # banded 4h fade of two long/short ratios on the ten signal coins, 24 trial lines and one baseline). The archive
+    # holds no top-trader ratio for most of 2022, so its 12 top-trader lines are dropped and never run (the held
+    # `_unrun` key). The owner chose on 2026-12-16 "Run all-accounts half as diagnostic": 13 lines that never
+    # nominate. No scan reads them and `STUDIES` holds no key of this name, so they are a held count.
+    "pm1_positioning_module": 13,
+    "pm1_positioning_module_unrun": 12,
 }
 
 
