@@ -445,8 +445,9 @@ def trade_charges(
 def booked_funding(trades: pd.DataFrame, charges: np.ndarray, n_bars: int) -> tuple[np.ndarray, np.ndarray]:
     """The charges of a coin's trades booked on the bar `exitIdx` of each, long and short apart, one value per bar.
 
-    This booking is the lead's ruling: T1 books no funding per bar, and the scan reader (brief 57e) books it the same
-    way. A positive value is a charge paid.
+    This booking serves the study's own funding views only. The scan reader (`scan_sh1`, brief 57e1) books each charge
+    on the UTC day of its settlement, as `scan.build_series` and `scan_t1` do (Amendment 1). A positive value is a
+    charge paid.
     """
     if len(charges) != len(trades):
         raise ScoringError("charges must hold one value per trade")
