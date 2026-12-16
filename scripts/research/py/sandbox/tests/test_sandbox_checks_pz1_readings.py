@@ -39,7 +39,7 @@ import os
 import re
 import stat
 import zipfile
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -69,6 +69,7 @@ VALUE_ETH = "0.8761"
 VALUE_EARLY = "2.7183"
 VALUE_CONFLICT = "0.5555"
 RATIO_TEXTS = (VALUE_BTC, VALUE_ETH, VALUE_EARLY, VALUE_CONFLICT)
+OTHER_DEFAULT = "2.5"  # the value of the other ratio column in every row of the default world
 OUTPUT_NAMES = ("pz1-readings.json", "pz1-readings.md", "pz1-readings.log")
 LOG_LINE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z seconds \d+ peak \d+ MB step [\w-]+( coin [A-Z]+)?$")
 FAILED_LINE = re.compile(r"^failed: step (\S+) coin (\S+) \((\w+) at (.+)\)$")
@@ -92,9 +93,10 @@ def day_of(t_ms: int) -> str:
     return datetime.fromtimestamp(t_ms // 1000, UTC).strftime("%Y-%m-%d")
 
 
-def metrics_line(t_ms: int, value: str) -> str:
-    """A metrics row of eight fields: the ratio read by PZ1 is the seventh (count_long_short_ratio)."""
-    return f"{stamp(t_ms)},SYM,1000.5,5000000.5,1.5,2.5,{value},0.9"
+def metrics_line(t_ms: int, value: str, other: str = OTHER_DEFAULT) -> str:
+    """A metrics row of eight fields: the ratio read by PZ1 is the seventh (count_long_short_ratio) and the other ratio
+    column of build brief 59a is the sixth (sum_toptrader_long_short_ratio), 2.5 unless `other` is given."""
+    return f"{stamp(t_ms)},SYM,1000.5,5000000.5,1.5,{other},{value},0.9"
 
 
 def metrics_text(lines: Sequence[str]) -> str:
@@ -116,19 +118,25 @@ def first_coin_rows() -> dict[int, str]:
     return rows
 
 
-def first_coin_metrics(symbol: str, *, conflict: bool) -> list[tuple[str, str, str | bytes]]:
+def first_coin_metrics(
+    symbol: str, *, conflict: bool, other_of: Callable[[int], str] | None = None
+) -> list[tuple[str, str, str | bytes]]:
+    """`other_of` gives the value of the other ratio column at a time, 2.5 in every row when it is not given."""
     rows = first_coin_rows()
+
+    def other(t_ms: int) -> str:
+        return OTHER_DEFAULT if other_of is None else other_of(t_ms)
+
     by_day: dict[str, list[int]] = {}
     for t in sorted(rows):
         by_day.setdefault(day_of(t), []).append(t)
     entries: list[tuple[str, str, str | bytes]] = [
-        (symbol, period, metrics_text([metrics_line(t, rows[t]) for t in times]))
+        (symbol, period, metrics_text([metrics_line(t, rows[t], other(t)) for t in times]))
         for period, times in sorted(by_day.items())
     ]
     held_twice = T0 + DAY + 2 * H1
-    entries.append(
-        (symbol, "2024-06", metrics_text([metrics_line(held_twice, VALUE_CONFLICT if conflict else rows[held_twice])]))
-    )
+    held_value = VALUE_CONFLICT if conflict else rows[held_twice]
+    entries.append((symbol, "2024-06", metrics_text([metrics_line(held_twice, held_value, other(held_twice))])))
     entries.append((symbol, "2025-01-01", GARBAGE))
     return entries
 
@@ -227,11 +235,12 @@ def build_world(
     conflict: bool = False,
     extra: Mapping[str, Sequence[tuple[str, str, str | bytes]]] | None = None,
     without: frozenset[tuple[str, str]] = frozenset(),
+    other_of: Callable[[int], str] | None = None,
 ) -> dict[str, Path]:
-    """The three pulls. The folders are named differently from their datasets. `extra` adds manifest entries to a pull
-    and `without` leaves a (dataset, symbol) pair out of it."""
+    """The three pulls. The folders are named differently from their datasets. `extra` adds manifest entries to a pull,
+    `without` leaves a (dataset, symbol) pair out of it and `other_of` sets the other ratio column of the first coin."""
     entries = {
-        "um-metrics": [*first_coin_metrics(first, conflict=conflict), *second_coin_metrics(ETH)],
+        "um-metrics": [*first_coin_metrics(first, conflict=conflict, other_of=other_of), *second_coin_metrics(ETH)],
         "um-1h": [*first_coin_hours(first), *second_coin_hours(ETH)],
         "um-funding": [*first_coin_funding(first), *second_coin_funding(ETH)],
     }
@@ -983,3 +992,113 @@ def test_12_first_month_counts_up_to_31_days_after_the_first_open_and_not_at_it(
     funding = check.funding_block(pd.DataFrame({"time": times}))
     assert funding["firstMonth"] == 2
     assert funding["inSpan"] == 3
+
+
+# ---- 59a. the column parameter (build brief 59a) ----
+
+OTHER_COLUMN = "topTraderPositionRatio"
+# The two literals below were computed by the research lead at HEAD 5985e26a, before the column parameter was added, on
+# the unchanged `counted` run. They pin the default output. `sources` (the hashes of the two edited source files) and
+# `pulls` (the hashes of the synthetic zips, which carry write times) cannot be pinned, so the JSON is hashed without
+# those two keys and the markdown without the lines that hold a hash of the pulls.
+DEFAULT_JSON_SHA256 = "8259eb2f44c004f047c9d73564d9f26ce233c270cdf6145fbe66b869dff1ca66"
+DEFAULT_MARKDOWN_SHA256 = "f6bd06a389fde4aa892b3c81c9a1ada2c7a3da3fc12cfb160c9c5e4965f85ed5"
+# The other ratio column of the first coin differs from the default column in these rows (a time: the text written).
+# Bar k lasts from T0 + k * H4 (not included) to T0 + (k + 1) * H4 (included).
+OTHER_OVERRIDES = {
+    T0 + H4: "",  # last row of bar 0: not finite
+    T0 + 3 * H4: "",  # last row of bar 2: not finite, bar 3 has no row, so bars 2 and 3 are a run of two
+    T0 + H4 + 3 * M5: "",  # a row of bar 1 that is not its last: not finite, the bar keeps its reading
+    T0 + 11 * H4: "-1",  # last row of bar 10: finite, not above zero
+    T0 + 14 * H4: "0",  # last row of bar 13: finite, not above zero
+}
+
+
+def other_of(t_ms: int) -> str:
+    return OTHER_OVERRIDES.get(t_ms, OTHER_DEFAULT)
+
+
+def test_6_the_default_output_is_the_present_output(counted: Counted) -> None:
+    doc = json.loads(counted.json_text)
+    pull_hashes = [value for block in doc["pulls"].values() for value in block.values()]
+    assert len(pull_hashes) == 6
+    doc.pop("sources")
+    doc.pop("pulls")
+    assert hashlib.sha256(check._json_text(doc).encode("utf-8")).hexdigest() == DEFAULT_JSON_SHA256
+    kept = [line for line in counted.markdown.split("\n") if not any(h in line for h in pull_hashes)]
+    assert hashlib.sha256("\n".join(kept).encode("utf-8")).hexdigest() == DEFAULT_MARKDOWN_SHA256
+    # the default adds no key and no line
+    assert "column" not in counted.doc
+    assert "Ratio column" not in counted.markdown
+
+
+def test_7_the_default_column_given_explicitly_writes_the_same_json_and_markdown(
+    counted: Counted, world: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The module's `world` is used again, so that the fingerprints and the hashes of the sources equal those of the
+    # `counted` run and the whole files can be compared.
+    apply_patches(monkeypatch)
+    out = tmp_path / "explicit"
+    run = run_main([*argv_of(world, out), "--column", "globalAccountRatio"])
+    assert run.code == 0, run.stderr
+    assert (out / OUTPUT_NAMES[0]).read_bytes() == counted.json_text.encode("utf-8")
+    assert (out / OUTPUT_NAMES[1]).read_bytes() == counted.markdown.encode("utf-8")
+
+
+def test_8_the_other_column_is_counted_and_named_and_nothing_else_moves(
+    counted: Counted, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = build_world(tmp_path / "world", other_of=other_of)
+    apply_patches(monkeypatch)
+    out = tmp_path / "other"
+    run = run_main([*argv_of(paths, out), "--column", OTHER_COLUMN])
+    assert run.code == 0, run.stderr
+    doc = json.loads((out / OUTPUT_NAMES[0]).read_text(encoding="utf-8"))
+    markdown = (out / OUTPUT_NAMES[1]).read_text(encoding="utf-8")
+    assert doc["column"] == OTHER_COLUMN
+    assert set(doc) == {*counted.doc, "column"}
+    lines = markdown.split("\n")
+    marked = next(i for i, line in enumerate(lines) if line.startswith("Locked metrics entries removed"))
+    assert lines[marked + 1] == f"Ratio column: {OTHER_COLUMN}."
+    assert sum(line.startswith("Ratio column") for line in lines) == 1
+    # By hand, the first coin, other column. Rows in the span 817 as before. Not finite: the three empty values (the
+    # last rows of bars 0 and 2 and the middle row of bar 1) = 3. Not above zero: the -1 of bar 10 and the 0 of bar 13
+    # = 2. Valid 817 - 5 = 812. The empty value of bar 5 and the 0 of bar 8 of the default column are 2.5 here. Bars:
+    # no row 1 (bar 3), last row not valid 4 (bars 0, 2, 10, 13), with a reading 18 - 1 - 4 = 13, each of the four has
+    # valid rows before it: earlier valid 4. Bar 0 has no reading, so the first reading is bar 1 (06-01 04:00). The
+    # last is bar 17.
+    # Bars 2 and 3 are a run of two. Rows, bars with a row, at the close and full bars do not depend on a value.
+    expected = {
+        **BTC_METRICS,
+        "rowsValid": 812,
+        "rowsNotFinite": 3,
+        "rowsNotPositive": 2,
+        "barsWithReading": 13,
+        "barsLastRowInvalid": 4,
+        "barsEarlierRowValid": 4,
+        "firstBarWithReading": "2024-06-01T04:00:00Z",
+        "longestRunWithoutReading": 2,
+    }
+    assert doc["perCoin"][BTC]["metrics"] == expected
+    assert doc["perCoin"][BTC]["metrics"] != counted.doc["perCoin"][BTC]["metrics"]
+    # the second coin holds 2.5 in every row of the other column, so its counts are those of a full clean coin
+    assert doc["perCoin"][ETH]["metrics"] == ETH_METRICS
+    for coin in (BTC, ETH):
+        assert doc["perCoin"][coin]["hours"] == counted.doc["perCoin"][coin]["hours"]
+        assert doc["perCoin"][coin]["funding"] == counted.doc["perCoin"][coin]["funding"]
+    # test 13 holds: no value of either ratio is written
+    text = json.dumps(doc) + markdown + (out / OUTPUT_NAMES[2]).read_text(encoding="utf-8")
+    for ratio in (*RATIO_TEXTS, OTHER_DEFAULT):
+        assert ratio not in text, ratio
+    assert re.search(r"\d+\.\d+", markdown) is None
+
+
+def test_9_a_column_outside_the_two_exits_2_at_parsing_and_writes_nothing(
+    world: dict[str, Path], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    apply_patches(monkeypatch)
+    out = tmp_path / "refused"
+    with pytest.raises(SystemExit) as info:
+        run_main([*argv_of(world, out), "--column", "openInterest"])
+    assert info.value.code == 2
+    assert not out.exists()

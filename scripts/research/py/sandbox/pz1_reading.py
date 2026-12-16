@@ -10,6 +10,8 @@ row of an earlier bar stands in for it.
 
 This module computes no return, no price figure, no z, no score and no rank. It reads no file and holds no generator.
 `reading_counts` writes counts only: no value of the ratio leaves it.
+
+The reading is taken from `COLUMN` unless a caller names the other column of `COLUMNS` (build brief 59a).
 """
 
 from __future__ import annotations
@@ -22,6 +24,8 @@ from sandbox import bars
 
 MARKING = "SANDBOX, exploration, no claim"
 COLUMN = "globalAccountRatio"
+# The ratio columns a reading may be taken from, the first is PZ1's, the second is read by PM1's Stage 0 (brief 59a).
+COLUMNS = ("globalAccountRatio", "topTraderPositionRatio")
 ROW_STEP_MS = bars.INTERVAL_MS["5m"]
 LENGTH_MS = bars.INTERVAL_MS["4h"]
 FIRST_OPEN_MS = 1_638_316_800_000  # 2021-12-01 00:00 UTC, the first bar of the study brief
@@ -104,11 +108,13 @@ def _is_valid(values: np.ndarray) -> np.ndarray:
         return np.isfinite(values) & (values > 0)
 
 
-def _frame_columns(frame: object) -> tuple[np.ndarray, np.ndarray]:
-    """The columns `time` and `COLUMN` of a metrics frame as arrays. No other column is read."""
-    if not isinstance(frame, pd.DataFrame) or "time" not in frame.columns or COLUMN not in frame.columns:
+def _frame_columns(frame: object, column: str = COLUMN) -> tuple[np.ndarray, np.ndarray]:
+    """The columns `time` and `column` (default `COLUMN`) of a metrics frame as arrays. No other column is read."""
+    if column not in COLUMNS:
+        raise ReadingError(f"the ratio column must be one of {COLUMNS}, not {column!r}")
+    if not isinstance(frame, pd.DataFrame) or "time" not in frame.columns or column not in frame.columns:
         raise ReadingError("the frame must be a metrics frame with the time column and the ratio column")
-    return frame["time"].to_numpy(), frame[COLUMN].to_numpy()
+    return frame["time"].to_numpy(), frame[column].to_numpy()
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -183,9 +189,9 @@ def bar_readings(time: np.ndarray, values: np.ndarray, open_ms: np.ndarray, leng
     return _readings(times, series, opens, length)
 
 
-def frame_readings(frame: pd.DataFrame, open_ms: np.ndarray, length_ms: int) -> np.ndarray:
-    """`bar_readings` on the columns `time` and `COLUMN` of a metrics frame. It reads no other column."""
-    time, values = _frame_columns(frame)
+def frame_readings(frame: pd.DataFrame, open_ms: np.ndarray, length_ms: int, *, column: str = COLUMN) -> np.ndarray:
+    """`bar_readings` on the columns `time` and `column` (default `COLUMN`) of a metrics frame. No other is read."""
+    time, values = _frame_columns(frame, column)
     return bar_readings(time, values, open_ms, length_ms)
 
 
@@ -267,8 +273,11 @@ def reading_counts(
 
 
 def frame_counts(
-    frame: pd.DataFrame, open_ms: np.ndarray, length_ms: int, row_step_ms: int = ROW_STEP_MS
+    frame: pd.DataFrame, open_ms: np.ndarray, length_ms: int, row_step_ms: int = ROW_STEP_MS, *, column: str = COLUMN
 ) -> dict[str, int]:
-    """`reading_counts` on the columns `time` and `COLUMN` of a metrics frame. A frame without them is refused."""
-    time, values = _frame_columns(frame)
+    """`reading_counts` on the columns `time` and `column` (default `COLUMN`) of a metrics frame.
+
+    A frame without them is refused.
+    """
+    time, values = _frame_columns(frame, column)
     return reading_counts(time, values, open_ms, length_ms, row_step_ms)

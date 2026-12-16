@@ -285,18 +285,18 @@ def _first_last(times: np.ndarray) -> tuple[str, str]:
     return _utc(int(times[0])), _utc(int(times[-1]))
 
 
-def metrics_block(frame: pd.DataFrame, opens: np.ndarray) -> dict[str, Any]:
+def metrics_block(frame: pd.DataFrame, opens: np.ndarray, column: str = pz1_reading.COLUMNS[0]) -> dict[str, Any]:
     """Rows, first and last time, the loader's counts and the keys of `pz1_reading.frame_counts` of one coin's metrics
     frame. The frame is read through `read_metrics_frames`, which cuts every row at or after the end of exploration, and
     a row at or after it fails the step all the same. `firstBarWithReading` and `lastBarWithReading` are written as the
-    UTC open time of that bar, or "none"."""
+    UTC open time of that bar, or "none". The ratio column counted is `column`, PZ1's by default (build brief 59a)."""
     times = frame["time"].to_numpy(dtype=np.int64)
     if times.size and int(times.max()) >= EXPLORE_END_MS:
         raise SealedRowFound
     first, last = _first_last(times)
     block: dict[str, Any] = {"rows": int(times.size), "firstTime": first, "lastTime": last}
     block.update(_attr_counts(frame, _METRICS_ATTRS))
-    counts = pz1_reading.frame_counts(frame, opens, pz1_reading.LENGTH_MS)
+    counts = pz1_reading.frame_counts(frame, opens, pz1_reading.LENGTH_MS, column=column)
     for key, value in counts.items():
         block[key] = _utc(int(opens[value]) if value >= 0 else None) if key in BAR_TIME_KEYS else value
     return block
@@ -355,10 +355,12 @@ def funding_block(frame: pd.DataFrame) -> dict[str, Any]:
     return block
 
 
-def _metrics_of(frames: Mapping[str, pd.DataFrame], symbol: str, opens: np.ndarray) -> dict[str, Any]:
+def _metrics_of(
+    frames: Mapping[str, pd.DataFrame], symbol: str, opens: np.ndarray, column: str = pz1_reading.COLUMNS[0]
+) -> dict[str, Any]:
     """One coin's metrics block. The frame is taken once and goes out of scope here, so one coin's rows are in memory at
     a time."""
-    return metrics_block(frames[symbol], opens)
+    return metrics_block(frames[symbol], opens, column)
 
 
 def _hours_of(pull: pulls.Pull, symbol: str) -> dict[str, Any]:
@@ -369,8 +371,12 @@ def _funding_of(pull: pulls.Pull, symbol: str) -> dict[str, Any]:
     return funding_block(pulls.load_funding(pull, symbol))
 
 
-def count_all(inputs: Inputs, log: _Log) -> dict[str, Any]:
-    """The document of `pz1-readings.json`. Raises `StepFailed`."""
+def count_all(inputs: Inputs, log: _Log, column: str = pz1_reading.COLUMNS[0]) -> dict[str, Any]:
+    """The document of `pz1-readings.json`. Raises `StepFailed`.
+
+    With the default column the document is what it was before build brief 59a. With the other column it holds one more
+    top-level key, `column`.
+    """
     with _step(log, "fingerprints"):
         prints = fingerprints(inputs)
     with _step(log, "grid"):
@@ -388,7 +394,7 @@ def count_all(inputs: Inputs, log: _Log) -> dict[str, Any]:
     for symbol in coins:
         entry: dict[str, Any] = {}
         with _step(log, "metrics", symbol):
-            entry["metrics"] = _metrics_of(frames, symbol, opens)
+            entry["metrics"] = _metrics_of(frames, symbol, opens, column)
         with _step(log, "hours", symbol):
             entry["hours"] = _hours_of(inputs.hours, symbol)
         with _step(log, "funding", symbol):
@@ -408,6 +414,8 @@ def count_all(inputs: Inputs, log: _Log) -> dict[str, Any]:
             },
             "span": span,
         }
+        if column != pz1_reading.COLUMNS[0]:
+            document["column"] = column
     return document
 
 
@@ -441,10 +449,10 @@ def render_markdown(doc: Mapping[str, Any]) -> str:
     lines += [
         f"Span: from {span['firstOpen']} to {span['lastClose']}, {span['bars']} bars of {span['lengthMs']} ms.",
         f"Locked metrics entries removed from the file list: {doc['lockedEntriesRemoved']}.",
-        "",
-        "## Fingerprints",
-        "",
     ]
+    if "column" in doc:
+        lines.append(f"Ratio column: {doc['column']}.")
+    lines += ["", "## Fingerprints", ""]
     prints = doc["pulls"]
     lines += _md_table(
         ["pull", "manifest sha256", "SHA256SUMS sha256"],
@@ -482,7 +490,7 @@ def run_count(args: argparse.Namespace) -> int:
     log.add("setup")
     json_name, markdown_name, log_name = OUTPUT_NAMES
     try:
-        document = count_all(inputs, log)
+        document = count_all(inputs, log, args.column)
         with _step(log, "write"):
             json_data = _json_text(document).encode("utf-8")
             markdown_data = render_markdown(document).encode("utf-8")
@@ -518,6 +526,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--um-1h", required=True, help="a folder that holds the um-1h pull")
     parser.add_argument("--um-funding", required=True, help="a folder that holds the um-funding pull")
     parser.add_argument("--out", required=True, help="a folder that does not exist or is empty")
+    parser.add_argument(
+        "--column",
+        choices=pz1_reading.COLUMNS,
+        default=pz1_reading.COLUMNS[0],
+        help="the ratio column of the metrics rows to count, PZ1's by default",
+    )
     return parser
 
 

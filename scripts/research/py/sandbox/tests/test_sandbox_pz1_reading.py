@@ -338,6 +338,83 @@ def test_8_a_frame_without_the_time_or_the_ratio_column_is_refused() -> None:
         pz1_reading.frame_counts({"time": ints(1)}, opens, 20 * MINUTE)  # type: ignore[arg-type]
 
 
+# ---- 8b. the column parameter (build brief 59a) ----
+
+OTHER = "topTraderPositionRatio"
+
+
+def two_column_frame() -> tuple[pd.DataFrame, np.ndarray, np.ndarray, np.ndarray]:
+    """Eight 5-minute rows over two bars of 20 minutes (opens 0 and 20 minutes), the two ratio columns differ.
+
+    Rows at minutes 5, 10, 15, 20 fill bar 0 and 25, 30, 35, 40 fill bar 1. The default column ends bar 0 on 1.4 (a
+    reading) and bar 1 on NaN (no reading). The other column ends bar 0 on 0.0 (no reading) and bar 1 on 2.4 (a
+    reading).
+    """
+    time = ints(*[m * MINUTE for m in (5, 10, 15, 20, 25, 30, 35, 40)])
+    default = floats(1.1, 1.2, 1.3, 1.4, 1.5, 1.6, 1.7, math.nan)
+    other = floats(2.1, math.nan, 2.2, 0.0, 2.3, math.inf, -1.0, 2.4)
+    frame = pd.DataFrame({"time": time, pz1_reading.COLUMN: default, OTHER: other})
+    return frame, time, default, other
+
+
+def test_8b_the_columns_are_the_two_ratio_columns_of_the_metrics_rows() -> None:
+    assert pz1_reading.COLUMNS == ("globalAccountRatio", "topTraderPositionRatio")
+    assert pz1_reading.COLUMNS[0] == pz1_reading.COLUMN
+    for name in pz1_reading.COLUMNS:
+        assert name in pulls._METRICS_COLUMNS
+
+
+def test_8b_the_other_column_is_counted_and_read_like_the_arrays_of_that_column() -> None:
+    frame, time, default, other = two_column_frame()
+    opens = ints(0, 20 * MINUTE)
+    length = 20 * MINUTE
+    counts = pz1_reading.frame_counts(frame, opens, length, STEP, column=OTHER)
+    assert counts == pz1_reading.reading_counts(time, other, opens, length, STEP)
+    assert counts != pz1_reading.frame_counts(frame, opens, length, STEP)
+    assert counts == pz1_reading.frame_counts(frame, opens, length, column=OTHER)
+    readings = pz1_reading.frame_readings(frame, opens, length, column=OTHER)
+    assert same_bits(readings, pz1_reading.bar_readings(time, other, opens, length))
+    assert not same_bits(readings, pz1_reading.frame_readings(frame, opens, length))
+    # by hand: the other column's last rows are 0.0 (bar 0, not above zero) and 2.4 (bar 1)
+    assert math.isnan(readings[0]) and readings[1] == 2.4
+    assert pz1_reading.frame_readings(frame, opens, length)[0] == 1.4
+
+
+def test_8b_a_frame_without_the_default_column_is_counted_for_the_other_and_refused_by_default() -> None:
+    frame, _, _, _ = two_column_frame()
+    narrow = frame.drop(columns=[pz1_reading.COLUMN])
+    opens = ints(0, 20 * MINUTE)
+    assert pz1_reading.frame_counts(narrow, opens, 20 * MINUTE, column=OTHER)["bars"] == 2
+    assert pz1_reading.frame_readings(narrow, opens, 20 * MINUTE, column=OTHER).size == 2
+    with pytest.raises(pz1_reading.ReadingError):
+        pz1_reading.frame_counts(narrow, opens, 20 * MINUTE)
+    with pytest.raises(pz1_reading.ReadingError):
+        pz1_reading.frame_readings(narrow, opens, 20 * MINUTE)
+
+
+def test_8b_a_column_outside_the_two_is_refused() -> None:
+    frame, _, _, _ = two_column_frame()
+    frame["openInterest"] = 1.0
+    opens = ints(0, 20 * MINUTE)
+    with pytest.raises(pz1_reading.ReadingError):
+        pz1_reading.frame_counts(frame, opens, 20 * MINUTE, column="openInterest")
+    with pytest.raises(pz1_reading.ReadingError):
+        pz1_reading.frame_readings(frame, opens, 20 * MINUTE, column="openInterest")
+
+
+def test_8b_the_default_call_equals_the_call_with_the_column_given() -> None:
+    frame, _, _, _ = two_column_frame()
+    opens = ints(0, 20 * MINUTE)
+    given = pz1_reading.COLUMN
+    assert pz1_reading.frame_counts(frame, opens, 20 * MINUTE) == pz1_reading.frame_counts(
+        frame, opens, 20 * MINUTE, column=given
+    )
+    assert same_bits(
+        pz1_reading.frame_readings(frame, opens, 20 * MINUTE),
+        pz1_reading.frame_readings(frame, opens, 20 * MINUTE, column=given),
+    )
+
+
 # ---- 9. the counts by hand ----
 
 # Six bars of 20 minutes from minute 0, so bar k covers minutes (20k to 20k + 20], four 5-minute rows fill a bar. Rows
