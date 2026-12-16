@@ -1884,6 +1884,80 @@ def test_15_run_study_end_to_end_on_small_folders(
     assert all(line.startswith("2021-12-") for line in daily_lines[1:])
 
 
+def test_15_run_gives_each_cell_its_window_and_band(
+    tmp_path: Path, test_seed: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # On the short span every cell is NOT READABLE, so the outcomes cannot show a swap of windows or bands between
+    # the cells inside `run`. This test records the calls instead and passes each one to the real function unchanged.
+    monkeypatch.setattr(m, "RESAMPLES", 200)
+    n_bars = 42
+    short_span(monkeypatch, n_bars)
+    rng = np.random.default_rng(46152)
+    paths = make_bar_world(tmp_path / "world", rng, dr1.COINS, n_bars)
+    entries: list[tuple[str, str, str | bytes]] = []
+    for symbol in dr1.COINS:
+        entries.extend(random_metrics(symbol, rng, n_bars))
+    paths["um-metrics"] = write_pull(tmp_path / "world" / "um-metrics", "um-metrics", entries)
+    config = {
+        "include_holdout_a": False,
+        "include_lockbox": False,
+        "seed": m.BOOT_SEED,
+        "datasets": [
+            {"id": "um-1h", "path": str(paths["um-1h"]), "kind": "sums"},
+            {"id": "um-funding", "path": str(paths["um-funding"]), "kind": "sums"},
+            {"id": "research-p3c", "path": str(paths["research-p3c"]), "kind": "export"},
+            {"id": "um-metrics", "path": str(paths["um-metrics"]), "kind": "sums"},
+        ],
+    }
+    revision = tmp_path / "REVISION"
+    revision.write_text(f"{COMMIT}\n", encoding="utf-8")
+
+    real_window_z = m.window_z
+    real_run_cell = m.run_cell
+    window_calls: list[tuple[int, np.ndarray]] = []
+    cell_calls: list[tuple[str, np.ndarray, float, dict[str, Any]]] = []
+
+    def recording_window_z(window: int, panel: Any, readings: Any) -> np.ndarray:
+        result = real_window_z(window, panel, readings)
+        window_calls.append((window, result))
+        return result
+
+    def recording_run_cell(cell_id: str, z: np.ndarray, band: float, *args: Any, **kwargs: Any) -> Any:
+        cell_calls.append((cell_id, z, band, dict(kwargs)))
+        return real_run_cell(cell_id, z, band, *args, **kwargs)
+
+    monkeypatch.setattr(m, "window_z", recording_window_z)
+    monkeypatch.setattr(m, "run_cell", recording_run_cell)
+    runner.run_study(
+        m,
+        "sandbox.studies.pz1_positioning_fade_banded",
+        config,
+        tmp_path / "out",
+        revision_file=revision,
+        now=lambda: FIXED_NOW,
+    )
+
+    # One z array per window, for 180, 360 and 720 and no other window.
+    assert sorted(window for window, _z in window_calls) == [180, 360, 720]
+    z_of_window = {window: z for window, z in window_calls}
+    # The six rows, typed out here and not read from `m.CELLS`.
+    expected = [
+        ("pz1-w180-b25", 180, 0.25),
+        ("pz1-w180-b50", 180, 0.5),
+        ("pz1-w360-b25", 360, 0.25),
+        ("pz1-w360-b50", 360, 0.5),
+        ("pz1-w720-b25", 720, 0.25),
+        ("pz1-w720-b50", 720, 0.5),
+    ]
+    assert len(cell_calls) == 6
+    for (cell_id, z, band, kwargs), (want_id, want_window, want_band) in zip(cell_calls, expected, strict=True):
+        assert cell_id == want_id
+        assert band == want_band
+        assert z is z_of_window[want_window], cell_id
+        assert kwargs["verify_r4"] is True, cell_id
+        assert kwargs["resamples"] == 200, cell_id
+
+
 # 15. Look-ahead cases
 
 
