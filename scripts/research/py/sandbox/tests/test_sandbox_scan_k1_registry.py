@@ -134,9 +134,9 @@ def check_helpers(signals: Sequence[str], pairs: Sequence[tuple[str, str]]) -> N
 def test_01_the_entry_is_the_last_one_and_has_the_fields_of_the_brief() -> None:
     spec = scan.STUDIES[STUDY]
 
-    # K1 was the last entry until AB1 registered after K1's scan.
-    assert list(scan.STUDIES)[-2:] == [STUDY, "ab1_absorption_retest"]
-    assert list(scan.STUDIES)[:-2] == list(OTHER_STUDIES)
+    # K1 was the last entry until AB1 registered after K1's scan, and SH1 after AB1.
+    assert list(scan.STUDIES)[-3:] == [STUDY, "ab1_absorption_retest", "sh1_short_holds"]
+    assert list(scan.STUDIES)[:-3] == list(OTHER_STUDIES)
     assert spec.name == STUDY
     assert spec.logged_name == "sandbox.studies.k1_combinations"
     assert spec.fitted is False and spec.fitted_keys == ()
@@ -245,6 +245,7 @@ def test_06_the_planned_partition_keeps_k1_at_61_in_an_n_of_8432(tmp_path: Path)
         "xs2_flow_activity": 329,
         STUDY: counts["charged"],
         "ab1_absorption_retest": 195,
+        "sh1_short_holds": 287,
     }
     # K1 keeps its held 61 (ruling 319). AB1's 195, written after K1's scan, is in the registry since its registering.
     # DR1's 4 is a held count that no scan reads (brief DR1 draft 5).
@@ -261,13 +262,15 @@ def test_06_the_planned_partition_keeps_k1_at_61_in_an_n_of_8432(tmp_path: Path)
         "m3_reaction": 380,
         "m4_models": 260,
         "dr2_depth_fade_banded": 4,
-        "sh1_short_holds": 287,
         "pz1_positioning_fade_banded": 6,
     }
     assert {UNRUN: briefs[UNRUN]} == {k1_declaration.UNRUN_KEY: counts["unrun"]}
     assert scan.PLANNED_BRIEFS == briefs and STUDY not in scan.PLANNED_BRIEFS
     assert registry[STUDY] + briefs[UNRUN] == k1_declaration.PLANNED_HELD == 61
-    assert sum(registry.values()) - registry["ab1_absorption_retest"] + briefs[UNRUN] == 5_759
+    assert (
+        sum(registry.values()) - registry["ab1_absorption_retest"] - registry["sh1_short_holds"] + briefs[UNRUN]
+        == 5_759
+    )
     assert sum(registry.values()) + sum(briefs.values()) == 8_432
     assert scan.trials_of(tmp_path) == (8_432, 8_432, 0)
     with pytest.raises(scan.ScanError, match="both PLANNED_BRIEFS and STUDIES"):

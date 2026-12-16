@@ -790,7 +790,8 @@ def test_e_n_is_the_larger_of_the_planned_and_the_logged_counts(tmp_path: Path) 
     # 2,177 that older drafts planned and never ran (owner 2026-12-13, "Count all of them"), 8,135, and the held 4
     # of DR2 (`dr2_depth_fade_banded`, owner 2026-12-14, "Yes, draft it", no scan reads it), 8,139, and the held 287
     # of SH1 (`sh1_short_holds`, owner 2026-12-15, "Approve (Recommended)", counted at approval), 8,426, and the held
-    # 6 of PZ1 (`pz1_positioning_fade_banded`, owner 2026-12-15, "Approve draft 5 (Recommended)"), 8,432 in all.
+    # 6 of PZ1 (`pz1_positioning_fade_banded`, owner 2026-12-15, "Approve draft 5 (Recommended)"), 8,432 in all. SH1's
+    # 287 moved to the registry by brief 57e2 (2026-12-16), so the briefs hold 2,199 and the registry 6,233.
     assert scan.PLANNED_BRIEFS == {
         "k1_combinations_unrun": 8,
         "dr1_depth_rank": 4,
@@ -802,7 +803,6 @@ def test_e_n_is_the_larger_of_the_planned_and_the_logged_counts(tmp_path: Path) 
         "m3_reaction": 380,
         "m4_models": 260,
         "dr2_depth_fade_banded": 4,
-        "sh1_short_holds": 287,
         "pz1_positioning_fade_banded": 6,
     }
     assert 867 + 144 + 416 + 32 + 78 + 380 + 260 == 2_177
@@ -838,6 +838,7 @@ def test_e_the_parts_of_the_planned_count_are_named() -> None:
             "xs2_flow_activity": 329,
             "k1_combinations": 53,
             "ab1_absorption_retest": 195,
+            "sh1_short_holds": 287,
         },
         {
             "k1_combinations_unrun": 8,
@@ -850,7 +851,6 @@ def test_e_the_parts_of_the_planned_count_are_named() -> None:
             "m3_reaction": 380,
             "m4_models": 260,
             "dr2_depth_fade_banded": 4,
-            "sh1_short_holds": 287,
             "pz1_positioning_fade_banded": 6,
         },
     )

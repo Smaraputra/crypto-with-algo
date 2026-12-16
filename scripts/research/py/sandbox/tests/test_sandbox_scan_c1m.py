@@ -272,6 +272,7 @@ def test_the_planned_count_is_8432_and_c1m_is_counted_once(tmp_path: Path) -> No
         "xs2_flow_activity": 329,
         "k1_combinations": 53,
         "ab1_absorption_retest": 195,
+        "sh1_short_holds": 287,
     }
     assert briefs == {
         "k1_combinations_unrun": 8,
@@ -284,7 +285,6 @@ def test_the_planned_count_is_8432_and_c1m_is_counted_once(tmp_path: Path) -> No
         "m3_reaction": 380,
         "m4_models": 260,
         "dr2_depth_fade_banded": 4,
-        "sh1_short_holds": 287,
         "pz1_positioning_fade_banded": 6,
     }
     assert scan.PLANNED_BRIEFS == briefs
@@ -314,6 +314,7 @@ def test_the_other_entries_are_what_they_were() -> None:
         "xs2_flow_activity",
         "k1_combinations",
         "ab1_absorption_retest",
+        "sh1_short_holds",
     ]
 
 

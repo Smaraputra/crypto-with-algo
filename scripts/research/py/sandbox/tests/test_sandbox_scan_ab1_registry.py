@@ -115,6 +115,7 @@ def test_the_planned_count_is_8432_and_ab1_is_counted_once(tmp_path: Path) -> No
         "xs2_flow_activity": 329,
         "k1_combinations": 53,
         STUDY: 195,
+        "sh1_short_holds": 287,
     }
     assert briefs == {
         "k1_combinations_unrun": 8,
@@ -127,7 +128,6 @@ def test_the_planned_count_is_8432_and_ab1_is_counted_once(tmp_path: Path) -> No
         "m3_reaction": 380,
         "m4_models": 260,
         "dr2_depth_fade_banded": 4,
-        "sh1_short_holds": 287,
         "pz1_positioning_fade_banded": 6,
     }
     assert sum(registry.values()) + sum(briefs.values()) == 8_432

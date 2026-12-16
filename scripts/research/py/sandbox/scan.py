@@ -51,6 +51,7 @@ from sandbox import (
     k1_declaration,
     runlog,
     runner,
+    sh1_declaration,
     t1_declaration,
     t1_signals,
     x1_declaration,
@@ -182,11 +183,7 @@ PLANNED_BRIEFS: dict[str, int] = {
     # from the day its draft is in the briefs folder, approved or not (the brief-count rule). No scan reads it, so it
     # is a held count, as `dr1_depth_rank` is, and `STUDIES` holds no key of this name.
     "dr2_depth_fade_banded": 4,
-    # SH1's 287 (brief `SH1-short-holds-draft8.md`, "Charged count: 287, study key sh1_short_holds": 286 lines and
-    # one baseline on 5-minute bars of the ten signal coins). Counted from the owner's approval of 2026-12-15
-    # ("Approve (Recommended)", and before it "Count at approval (Recommended)"). No scan reads it yet and `STUDIES`
-    # holds no key of this name, so it is a held count until the module's own build registers the study.
-    "sh1_short_holds": 287,
+    # SH1's 287 moved to `STUDIES` by brief 57e2 (2026-12-16).
     # PZ1's 6 (brief `PZ1-positioning-fade-banded-draft5.md`, "Charged count: 6, study key
     # pz1_positioning_fade_banded": three z windows times two bands of a banded 4h fade of the account long/short
     # ratio on the ten signal coins). Counted from the owner's approval of 2026-12-15 ("Approve draft 5
@@ -638,6 +635,39 @@ def _ab1_cells() -> tuple[CellSpec, ...]:
     return tuple(cells)
 
 
+SH1_READER = "sandbox.scan_sh1"
+
+
+def _sh1_load(config: dict[str, Any], row: Mapping[str, Any]) -> Market:
+    """The market of an SH1 run, from `sandbox.scan_sh1` (imported on use: that module imports this one)."""
+    return importlib.import_module(SH1_READER).load(config, row)
+
+
+def _sh1_config(run_dir: Path) -> dict[str, Any]:
+    """The config of an SH1 run, from `sandbox.scan_sh1`: its report prints none, see `scan_t1.config_of`."""
+    return importlib.import_module(SH1_READER).config_of(run_dir)
+
+
+def _sh1_cells() -> tuple[CellSpec, ...]:
+    """The 143 delay-0 cells of SH1, each with its delay-1 partner and the baseline `sh1-baseline-5m`.
+
+    # CHOICE: the family of a cell is its entry and exit rule and its parameter is 0. Both are labels of the record
+    # only: no item reads them.
+    """
+    return tuple(
+        CellSpec(
+            record_id=sh1_declaration.cell_id(entry, exit_id, 0),
+            family=f"{entry}-{exit_id}",
+            parameter=0,
+            timeframe=sh1_declaration.TIMEFRAME,
+            arm_id=sh1_declaration.cell_id(entry, exit_id, 1),
+            baseline_id=sh1_declaration.BASELINE_ID,
+        )
+        for entry in sh1_declaration.ENTRIES
+        for exit_id in sh1_declaration.EXITS
+    )
+
+
 def _nominable(timeframes: Sequence[str]) -> tuple[str, ...]:
     return tuple(tf for tf in timeframes if complete_bars_in_sealed_span(tf) >= SEALED_BARS_FLOOR)
 
@@ -753,6 +783,39 @@ STUDIES: Mapping[str, StudySpec] = MappingProxyType(
             config_of=_ab1_config,
             load=_ab1_load,
             reader=AB1_READER,
+        ),
+        # SH1 (brief `SH1-short-holds-draft8.md`, sha256 `4f63b309...071065`, approved by the owner on 2026-12-15).
+        # It holds place 1, the first of Amendment 5's ten, by the order of entry in the scan edit log, and m is 6,233
+        # (its 287 and the 5,946 of the seven studies below). Every registered study is a neighbour (draft 8,
+        # "Neighbour list": every study in `STUDIES`, a study in doubt listed). Its universe is the ten signal coins at
+        # weight 1 / N, not chosen by rank, so it is covered by Amendment 6 (`centered`).
+        "sh1_short_holds": StudySpec(
+            name="sh1_short_holds",
+            # The name the runner logs: the importable module of the study (`sandbox.studies.sh1_short_holds`).
+            logged_name="sandbox.studies.sh1_short_holds",
+            planned_cells=287,
+            fitted=False,
+            fitted_keys=(),
+            eras=("perp",),
+            timeframes=_nominable((sh1_declaration.TIMEFRAME,)),
+            cells=_sh1_cells(),
+            config_of=_sh1_config,
+            load=_sh1_load,
+            reader=SH1_READER,
+            book=False,
+            extra_charged_ids=(),
+            selection=SELECTION_MODULE,
+            neighbours=(
+                "ab1_absorption_retest",
+                "c1m_carry_positioning",
+                "k1_combinations",
+                "m1_atlas",
+                "t1_time_series",
+                "x1_cross_section",
+                "xs2_flow_activity",
+            ),
+            place=1,
+            centered=True,
         ),
     }
 )
