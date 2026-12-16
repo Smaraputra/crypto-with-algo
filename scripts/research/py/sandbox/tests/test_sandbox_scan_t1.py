@@ -738,7 +738,7 @@ def test_a_cell_names_its_arm_its_baseline_and_a_family_that_is_its_rules() -> N
     assert by_id["t1-tsm30-t10-4h-f-d0"].baseline_id == "t1-baseline-4h"
 
 
-def test_the_planned_count_is_8432_and_t1_is_counted_once(tmp_path: Path) -> None:
+def test_the_planned_count_is_8457_and_t1_is_counted_once(tmp_path: Path) -> None:
     registry, briefs = scan.planned_parts()
 
     assert registry == {
@@ -763,9 +763,11 @@ def test_the_planned_count_is_8432_and_t1_is_counted_once(tmp_path: Path) -> Non
         "m4_models": 260,
         "dr2_depth_fade_banded": 4,
         "pz1_positioning_fade_banded": 6,
+        "pm1_positioning_module": 13,
+        "pm1_positioning_module_unrun": 12,
     }
-    assert sum(registry.values()) + sum(briefs.values()) == 8_432
-    assert scan.trials_of(tmp_path) == (8_432, 8_432, 0)
+    assert sum(registry.values()) + sum(briefs.values()) == 8_457
+    assert scan.trials_of(tmp_path) == (8_457, 8_457, 0)
     assert scan.PLANNED_BRIEFS == briefs
     with pytest.raises(scan.ScanError, match="both PLANNED_BRIEFS and STUDIES"):
         scan.check_briefs_not_registered({STUDY: 675}, scan.STUDIES)

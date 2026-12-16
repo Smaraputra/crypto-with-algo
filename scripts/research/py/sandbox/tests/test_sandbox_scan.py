@@ -790,8 +790,10 @@ def test_e_n_is_the_larger_of_the_planned_and_the_logged_counts(tmp_path: Path) 
     # 2,177 that older drafts planned and never ran (owner 2026-12-13, "Count all of them"), 8,135, and the held 4
     # of DR2 (`dr2_depth_fade_banded`, owner 2026-12-14, "Yes, draft it", no scan reads it), 8,139, and the held 287
     # of SH1 (`sh1_short_holds`, owner 2026-12-15, "Approve (Recommended)", counted at approval), 8,426, and the held
-    # 6 of PZ1 (`pz1_positioning_fade_banded`, owner 2026-12-15, "Approve draft 5 (Recommended)"), 8,432 in all. SH1's
-    # 287 moved to the registry by brief 57e2 (2026-12-16), so the briefs hold 2,199 and the registry 6,233.
+    # 6 of PZ1 (`pz1_positioning_fade_banded`, owner 2026-12-15, "Approve draft 5 (Recommended)"), 8,432, and the held
+    # 25 of PM1 (`pm1_positioning_module` 13 and `pm1_positioning_module_unrun` 12, owner 2026-12-16, "Run
+    # all-accounts half as diagnostic"), 8,457 in all. SH1's 287 moved to the registry by brief 57e2 (2026-12-16), so
+    # the briefs hold 2,224 and the registry 6,233.
     assert scan.PLANNED_BRIEFS == {
         "k1_combinations_unrun": 8,
         "dr1_depth_rank": 4,
@@ -804,18 +806,20 @@ def test_e_n_is_the_larger_of_the_planned_and_the_logged_counts(tmp_path: Path) 
         "m4_models": 260,
         "dr2_depth_fade_banded": 4,
         "pz1_positioning_fade_banded": 6,
+        "pm1_positioning_module": 13,
+        "pm1_positioning_module_unrun": 12,
     }
     assert 867 + 144 + 416 + 32 + 78 + 380 + 260 == 2_177
-    assert scan.trials_of(tmp_path) == (8_432, 8_432, 0)
+    assert scan.trials_of(tmp_path) == (8_457, 8_457, 0)
 
     small = [(f"t{k}", "trial", 1) for k in range(30)]
     runlog.append_jsonl(tmp_path / runlog.INTENTS_FILE, [_intent("r1", "2026-12-02T10:00:00Z", small)])
-    assert scan.trials_of(tmp_path) == (8_432, 8_432, 30)
+    assert scan.trials_of(tmp_path) == (8_457, 8_457, 30)
 
-    # 9,000 more in another month: the log counts 9,030 over both months, which is more than the planned 8,432.
+    # 9,000 more in another month: the log counts 9,030 over both months, which is more than the planned 8,457.
     more = [("u", "control", 9_000)]
     runlog.append_jsonl(tmp_path / runlog.INTENTS_FILE, [_intent("r2", "2027-01-05T10:00:00Z", more)])
-    assert scan.trials_of(tmp_path) == (9_030, 8_432, 9_030)
+    assert scan.trials_of(tmp_path) == (9_030, 8_457, 9_030)
 
 
 def test_e_without_a_brief_beyond_the_registry_n_is_the_52_of_the_registry(
@@ -852,6 +856,8 @@ def test_e_the_parts_of_the_planned_count_are_named() -> None:
             "m4_models": 260,
             "dr2_depth_fade_banded": 4,
             "pz1_positioning_fade_banded": 6,
+            "pm1_positioning_module": 13,
+            "pm1_positioning_module_unrun": 12,
         },
     )
 
