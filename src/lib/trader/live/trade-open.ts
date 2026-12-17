@@ -262,6 +262,12 @@ export async function protectTrade(
     if (snapshot.t - trade.updatedAt < deps.config.flatSettleMs) {
       return trade;
     }
+    let firstFlat = deps.flatSeenAt.get(trade.tradeId);
+    if (firstFlat === undefined) {
+      firstFlat = deps.now();
+      deps.flatSeenAt.set(trade.tradeId, firstFlat);
+      deps.log('live_flat_seen', { tradeId: trade.tradeId, symbol: trade.symbol });
+    }
     let forced;
     try {
       forced = await deps.venue.forceOrders({
@@ -272,10 +278,19 @@ export async function protectTrade(
       return trade;
     }
     if (forced.length > 0) {
+      deps.flatSeenAt.delete(trade.tradeId);
       return beginClose(deps, trade, 'liquidated', 'liquidated');
     }
+    // The position is called gone only after the coin has read flat for mismatchConfirmMs: the
+    // venue can show it flat a few seconds before it reports the stop that closed it as finished.
+    if (deps.now() - firstFlat < deps.config.mismatchConfirmMs) {
+      return trade;
+    }
+    deps.flatSeenAt.delete(trade.tradeId);
     return beginClose(deps, trade, 'flatten', 'position_mismatch');
   }
+  // The coin is not flat: whatever wait ran is over.
+  deps.flatSeenAt.delete(trade.tradeId);
 
   // 6. Wrong side position check
   if ((trade.side === 'long' && qty < 0) || (trade.side === 'short' && qty > 0)) {

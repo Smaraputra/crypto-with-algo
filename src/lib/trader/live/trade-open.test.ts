@@ -64,6 +64,7 @@ function createHarness(): Harness {
       logs.push({ event, data });
     },
     stepOf: () => 0.01,
+    flatSeenAt: new Map(),
   };
 
   const plannedTrade = (over: Partial<LiveTradeRecord> = {}): LiveTradeRecord => {
@@ -864,10 +865,24 @@ describe('trade-open', () => {
       h.clock.set(1_003_000);
       const snap = h.venue.snapshot();
 
+      // The first flat read is recorded and waited through; the position is called gone only
+      // after it has read flat for mismatchConfirmMs.
       const res = await protectTrade(h.deps, trade, snap, false);
-      expect(res.phase).toBe('closing');
-      expect(res.closeCause).toBe('flatten');
+      expect(res).toBe(trade);
+      expect(h.store.halted).toBeNull();
+      expect(h.deps.flatSeenAt.get(trade.tradeId)).toBeTypeOf('number');
+
+      h.clock.set(1_006_999);
+      const stillWaiting = await protectTrade(h.deps, trade, h.venue.snapshot(), false);
+      expect(stillWaiting).toBe(trade);
+      expect(h.store.halted).toBeNull();
+
+      h.clock.set(1_007_000);
+      const res2 = await protectTrade(h.deps, trade, h.venue.snapshot(), false);
+      expect(res2.phase).toBe('closing');
+      expect(res2.closeCause).toBe('flatten');
       expect(h.store.halted).toBe('position_mismatch');
+      expect(h.deps.flatSeenAt.has(trade.tradeId)).toBe(false);
     }
 
     // Case C: forceOrders throws
@@ -1266,11 +1281,26 @@ describe('trade-open', () => {
     expect(res).toBe(trade);
     expect(h.store.halted).toBeNull();
     expect(h.venue.callCount('forceOrders')).toBe(0);
-    // From flatSettleMs on, a flat coin is taken at its word.
+    // From flatSettleMs on the flat read counts, but the position is called gone only after it
+    // has read flat for mismatchConfirmMs.
     h.clock.set(1_003_000);
+    const first = await protectTrade(h.deps, trade, h.venue.snapshot(), false);
+    expect(first).toBe(trade);
+    expect(h.store.halted).toBeNull();
+    expect(h.deps.flatSeenAt.get(trade.tradeId)).toBeTypeOf('number');
+    expect(h.logs.filter((l) => l.event === 'live_flat_seen')).toHaveLength(1);
+
+    h.clock.set(1_006_999);
+    const waiting = await protectTrade(h.deps, trade, h.venue.snapshot(), false);
+    expect(waiting).toBe(trade);
+    expect(h.store.halted).toBeNull();
+    expect(h.logs.filter((l) => l.event === 'live_flat_seen')).toHaveLength(1);
+
+    h.clock.set(1_007_000);
     const late = await protectTrade(h.deps, trade, h.venue.snapshot(), false);
     expect(late).toMatchObject({ phase: 'closing', closeCause: 'flatten' });
     expect(h.store.halted).toBe('position_mismatch');
+    expect(h.deps.flatSeenAt.has(trade.tradeId)).toBe(false);
   });
 
   it('42. review: settleEntry opens the trade on the position the venue shows only for a sent entry, on a snapshot newer than the send, and on the right side', async () => {

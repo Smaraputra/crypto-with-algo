@@ -1,7 +1,7 @@
 /**
  * The operator's flatten: close everything the account holds and leave nothing resting.
  */
-import type { FollowerDeps, FollowerMemory } from './follower-common';
+import type { FollowerMemory, FollowerStepDeps } from './follower-common';
 import type { PortPosition, VenueSnapshot } from './ports';
 import { beginClose, endUnopened, isFinalOrder, newOrderRow, orderDepsOf } from './trade-common';
 import { resolveMarketOrder, sendMarketOrder } from './orders';
@@ -35,7 +35,7 @@ export function flattenRequestId(requestedAt: number): string {
  * One pass of a pending flatten request. The follower calls it only while a request is pending.
  */
 export async function flattenStep(
-  deps: FollowerDeps,
+  deps: FollowerStepDeps,
   memory: FollowerMemory,
   state: LiveState,
   snapshot: VenueSnapshot,

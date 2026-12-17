@@ -7,7 +7,7 @@ import type { LiveSizingConfig } from './sizing';
 import type { TradeDeps } from './trade-common';
 import type { LiveConfig } from './types';
 
-export interface FollowerDeps extends TradeDeps {
+export interface FollowerDeps extends Omit<TradeDeps, 'flatSeenAt'> {
   venue: FollowerVenuePort;
   store: FollowerStorePort;
   /** The paper trader, read only. */
@@ -24,6 +24,9 @@ export interface FollowerDeps extends TradeDeps {
   audit(kind: string, symbol: string | null, detail: Record<string, unknown>): Promise<void>;
 }
 
+/** The dependencies every step of a pass gets: the follower's plus its flat memory. */
+export type FollowerStepDeps = FollowerDeps & Pick<TradeDeps, 'flatSeenAt'>;
+
 /** What a follower remembers between passes. Lost on a restart, and nothing rests on it surviving one. */
 export interface FollowerMemory {
   /** When each reconcile finding was first seen, by `${kind}|${symbol}`. */
@@ -35,6 +38,8 @@ export interface FollowerMemory {
   /** When the reconcile outcome was last stored, and what was stored (the finding keys, joined). */
   reconcileAt: number | null;
   reconcileKey: string | null;
+  /** When each open or protected trade's coin was first read flat, by trade id. The flat-confirm wait of the steps. */
+  flatSeenAt: Map<string, number>;
   /** Finished trades whose result was given up, each logged and audited once. */
   resultGivenUp: Set<string>;
   /** When the account was first read clean during the pending flatten, by its request time. */
@@ -48,6 +53,7 @@ export function newFollowerMemory(): FollowerMemory {
     nakedKey: null,
     reconcileAt: null,
     reconcileKey: null,
+    flatSeenAt: new Map(),
     resultGivenUp: new Set(),
     flattenCleanAt: null,
   };

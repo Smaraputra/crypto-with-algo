@@ -6,7 +6,7 @@
 import type { VenueSnapshot } from './ports';
 import type { FlattenProgress } from './flatten';
 import { flattenStep } from './flatten';
-import type { FollowerDeps, FollowerMemory } from './follower-common';
+import type { FollowerDeps, FollowerMemory, FollowerStepDeps } from './follower-common';
 import { abandonOrder } from './orders';
 import {
   coinHasOrders,
@@ -79,7 +79,7 @@ async function isPaperClosed(deps: FollowerDeps, trade: LiveTradeRecord): Promis
  * after the fill and before anything else of the pass: a position waits for its stop no longer
  * than these few calls, however many other entries the pass still has to make.
  */
-async function protectNow(deps: FollowerDeps, memory: FollowerMemory, trade: LiveTradeRecord): Promise<void> {
+async function protectNow(deps: FollowerStepDeps, memory: FollowerMemory, trade: LiveTradeRecord): Promise<void> {
   let fresh: VenueSnapshot;
   try {
     fresh = await deps.venue.readSnapshot();
@@ -99,8 +99,9 @@ export async function followerTick(given: FollowerDeps, memory: FollowerMemory):
   const venue = given.venue.venue;
   // Every step of this pass asks this right before an ENTRY order leaves: the state as it is THEN,
   // not as it was when the pass began. A state that cannot be read allows nothing.
-  const deps: FollowerDeps = {
+  const deps: FollowerStepDeps = {
     ...given,
+    flatSeenAt: memory.flatSeenAt,
     entryAllowed: async () => {
       if (given.enabled !== true) return false;
       try {
@@ -154,6 +155,7 @@ export async function followerTick(given: FollowerDeps, memory: FollowerMemory):
 
   // 4. Step every active trade
   const sortedActive = [...active].sort((a, b) => a.createdAt - b.createdAt);
+  const steppedPhases = new Map<string, LiveTradeRecord['phase']>();
 
   for (const trade of sortedActive) {
     const phaseBefore = trade.phase;
@@ -195,8 +197,17 @@ export async function followerTick(given: FollowerDeps, memory: FollowerMemory):
       if (stepped.phase === 'open' && phaseBefore !== 'open') {
         await protectNow(deps, memory, stepped);
       }
+      steppedPhases.set(trade.tradeId, stepped.phase);
     } catch (err) {
       logStepFailed(deps, trade.tradeId, err);
+    }
+  }
+
+  // The flat-confirm wait of a trade that left open or protected (or that no pass stepped) is over.
+  for (const id of memory.flatSeenAt.keys()) {
+    const phase = steppedPhases.get(id);
+    if (phase !== 'open' && phase !== 'protected') {
+      memory.flatSeenAt.delete(id);
     }
   }
 

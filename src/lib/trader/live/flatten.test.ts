@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { describe, expect, it } from 'vitest';
-import { newFollowerMemory, type FollowerDeps, type FollowerMemory } from './follower-common';
+import { newFollowerMemory, type FollowerStepDeps, type FollowerMemory } from './follower-common';
 import { FakePaper, FakeTradeStore, FakeTradeVenue, FakeVenueError } from './test-support';
 import { TRADE_CONFIG_DEFAULTS, newOrderRow } from './trade-common';
 import { LIVE_CONFIG_DEFAULTS, type LiveOrderRecord, type LiveTradeRecord } from './types';
@@ -55,7 +55,7 @@ function setupHarness(overrides?: { enabled?: boolean }) {
 
   const paper = new FakePaper();
   const logs: Array<{ event: string; data?: Record<string, unknown> }> = [];
-  const deps: FollowerDeps = {
+  const deps: FollowerStepDeps = {
     venue,
     store,
     paper,
@@ -73,6 +73,7 @@ function setupHarness(overrides?: { enabled?: boolean }) {
     config: { ...TRADE_CONFIG_DEFAULTS },
     log: (event, data) => logs.push({ event, data }),
     stepOf: () => 0.01,
+    flatSeenAt: new Map(),
     audit: async () => {},
   };
 

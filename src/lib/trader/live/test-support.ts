@@ -404,6 +404,8 @@ export class FakeTradeVenue implements FollowerVenuePort {
   private readonly forced: Array<{ orderId: number; symbol: string; time: number; autoCloseType: string; executedQty: number }> = [];
   private readonly funding: Array<{ symbol: string; income: number; time: number }> = [];
   private readonly failures = new Map<string, unknown[]>();
+  private readonly algoLag = new Set<string>();
+  private readonly laggedTriggered = new Set<number>();
   private nextOrderId = 3547374562;
   private nextAlgoId = 1000000296245676;
   private nextFillId = 189228088;
@@ -422,7 +424,7 @@ export class FakeTradeVenue implements FollowerVenuePort {
   setQuote(symbol: string, bid: number, ask: number): void {
     this.quotes.set(symbol, { bid, ask });
     for (const algo of this.algos) {
-      if (algo.symbol !== symbol || algo.algoStatus !== 'NEW') continue;
+      if (algo.symbol !== symbol || algo.algoStatus !== 'NEW' || this.laggedTriggered.has(algo.algoId)) continue;
       const hit = algo.side === 'SELL' ? bid <= algo.triggerPrice : ask >= algo.triggerPrice;
       if (hit) this.trigger(algo);
     }
@@ -432,6 +434,18 @@ export class FakeTradeVenue implements FollowerVenuePort {
     const queue = this.failures.get(method) ?? [];
     queue.push(error);
     this.failures.set(method, queue);
+  }
+  /** Marks an algo so its next trigger fills as usual but the venue keeps reporting it NEW until `endAlgoLag` (the lag of 2026-11-27: the position read flat about 2 s before the fired stop read FINISHED). */
+  lagAlgoFinish(clientAlgoId: string): void {
+    this.algoLag.add(clientAlgoId);
+  }
+  /** Lets an algo marked by `lagAlgoFinish` report the status it really reached. */
+  endAlgoLag(clientAlgoId: string): void {
+    this.algoLag.delete(clientAlgoId);
+    const algo = this.algos.find((a) => a.clientAlgoId === clientAlgoId);
+    if (algo && this.laggedTriggered.delete(algo.algoId)) {
+      algo.algoStatus = 'FINISHED';
+    }
   }
   /** Adds a funding payment of a coin (signed: above 0 was received). */
   addFunding(symbol: string, income: number, time: number): void {
@@ -555,7 +569,11 @@ export class FakeTradeVenue implements FollowerVenuePort {
   private trigger(algo: PortAlgoOrder): void {
     const held = Math.abs(this.positionOf(algo.symbol));
     const closing = algo.side === 'SELL' ? this.positionOf(algo.symbol) > 0 : this.positionOf(algo.symbol) < 0;
-    algo.algoStatus = 'FINISHED';
+    if (this.algoLag.has(algo.clientAlgoId)) {
+      this.laggedTriggered.add(algo.algoId);
+    } else {
+      algo.algoStatus = 'FINISHED';
+    }
     if (held > 0 && closing) {
       const q = this.quote(algo.symbol);
       const price = algo.side === 'SELL' ? q.bid : q.ask;

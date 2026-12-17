@@ -968,6 +968,57 @@ describe('followerTick', () => {
     expect(h.store.trade('demo', id).phase).toBe('protected');
   }
 
+  it('24b. the false halt of 2026-11-27: a stop the venue reports late does not halt, and the trade closes stop_fired when the report lands', async () => {
+    const h = createHarness();
+    const id = '24242424-2424-4242-8424-242424242424';
+    await protectedLong(h, id);
+    const stop = h.store.trade('demo', id).stop!;
+    h.venue.lagAlgoFinish(stop.clientAlgoId);
+    // The stop fires: the position reads flat while the venue still reports the algo NEW.
+    h.venue.setQuote('BNBUSDT', 97.9, 97.91);
+
+    await h.tick(1000);
+    expect(h.store.trade('demo', id).phase).toBe('protected');
+    expect(h.store.halted).toBeNull();
+    expect(h.memory.flatSeenAt.has(id)).toBe(true);
+
+    // About 2.5 s later the venue still reports NEW: neither the step nor the reconcile halts.
+    await h.tick(2500);
+    expect(h.store.trade('demo', id).phase).toBe('protected');
+    expect(h.store.halted).toBeNull();
+
+    // The report lands: the trade closes for stop_fired and the follower is not halted.
+    h.venue.endAlgoLag(stop.clientAlgoId);
+    await h.tick(1000);
+    const trade = h.store.trade('demo', id);
+    expect(trade.phase).toBe('closing');
+    expect(trade.closeCause).toBe('stop_fired');
+    expect(h.store.halted).toBeNull();
+    expect(h.memory.flatSeenAt.has(id)).toBe(false);
+  });
+
+  it('24c. a trade that leaves open or protected is forgotten from the flat memory, and a stale key is dropped', async () => {
+    const h = createHarness();
+    const id = '24242424-2424-4242-8424-242424242425';
+    await protectedLong(h, id);
+    await h.venue.marketOrder({ symbol: 'BNBUSDT', side: 'SELL', quantity: 2.8, reduceOnly: true, clientOrderId: 'someone-else' });
+    await h.tick(1000);
+    expect(h.memory.flatSeenAt.has(id)).toBe(true);
+    expect(h.store.halted).toBeNull();
+
+    // A key of a trade no pass knows is dropped on the next pass.
+    h.memory.flatSeenAt.set('ghost-trade', h.clock.now);
+    await h.tick(1000);
+    expect(h.memory.flatSeenAt.has('ghost-trade')).toBe(false);
+
+    // Once the coin has read flat for mismatchConfirmMs the trade closes; its key is gone with it.
+    await h.tick(3000);
+    expect(h.store.trade('demo', id).phase).toBe('closing');
+    expect(h.store.trade('demo', id).closeCause).toBe('flatten');
+    expect(h.store.halted).toBe('position_mismatch');
+    expect(h.memory.flatSeenAt.has(id)).toBe(false);
+  });
+
   it('25. only the boolean false of the halt and the boolean true of the switch let an entry through', async () => {
     for (const set of [
       (h: Harness) => {

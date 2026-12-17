@@ -19,7 +19,7 @@ import {
   qtyTolerance,
   type TradeDeps,
 } from './trade-common';
-import type { LivePhase, LiveTradeRecord } from './types';
+import { LIVE_CONFIG_DEFAULTS, type LivePhase, type LiveTradeRecord } from './types';
 
 const TRADE_ID = '0f8fad5b-d9cb-469f-a165-70867728950e';
 
@@ -67,6 +67,7 @@ function harness() {
     config: { ...TRADE_CONFIG_DEFAULTS },
     log: (event, data) => logs.push({ event, data }),
     stepOf: (symbol) => (symbol === 'BNBUSDT' ? 0.01 : undefined),
+    flatSeenAt: new Map(),
   };
   return { store, venue, deps, logs, setNow: (t: number) => (now = t) };
 }
@@ -80,6 +81,10 @@ const snapshotOf = (over: Partial<VenueSnapshot> = {}): VenueSnapshot => ({
 });
 
 describe('trade common helpers', () => {
+
+  it('the flat-confirm window sits below the reconcile settle window', () => {
+    expect(TRADE_CONFIG_DEFAULTS.mismatchConfirmMs).toBeLessThan(LIVE_CONFIG_DEFAULTS.settleMs);
+  });
   it('1. positionQty: nothing is 0, one row is its signed quantity, and what cannot be read as one position is NaN, never flat', () => {
     expect(positionQty(snapshotOf(), 'BNBUSDT')).toBe(0);
     expect(positionQty(snapshotOf({ positions: [{ symbol: 'BNBUSDT', positionAmt: -2.8, entryPrice: 100, liquidationPrice: 103 }] }), 'BNBUSDT')).toBe(-2.8);

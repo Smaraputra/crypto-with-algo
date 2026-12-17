@@ -58,6 +58,8 @@ export async function watchTrade(
   }
 
   if (isHeld(deps, snapshot, trade.symbol)) {
+    // A coin that reads held again restarts the flat wait.
+    deps.flatSeenAt.delete(trade.tradeId);
     if (snapshot.algoOrders.some((a) => a.clientAlgoId === trade.stop!.clientAlgoId)) {
       return trade;
     }
@@ -111,6 +113,13 @@ export async function watchTrade(
   }
 
   if (isFlat(deps, snapshot, trade.symbol)) {
+    let firstFlat = deps.flatSeenAt.get(trade.tradeId);
+    if (firstFlat === undefined) {
+      firstFlat = deps.now();
+      deps.flatSeenAt.set(trade.tradeId, firstFlat);
+      deps.log('live_flat_seen', { tradeId: trade.tradeId, symbol: trade.symbol });
+    }
+
     const stopRow = await deps.store.getLiveOrder(trade.venue, trade.stop.clientAlgoId);
     const resolved =
       stopRow === null || isFinalOrder(stopRow)
@@ -118,6 +127,7 @@ export async function watchTrade(
         : await resolveStopOrder(orderDepsOf(deps), stopRow);
 
     if (resolved?.status === 'filled') {
+      deps.flatSeenAt.delete(trade.tradeId);
       return beginClose(deps, trade, 'stop_fired');
     }
 
@@ -147,8 +157,16 @@ export async function watchTrade(
     }
 
     if (forced.length > 0) {
+      deps.flatSeenAt.delete(trade.tradeId);
       return beginClose(deps, trade, 'liquidated', 'liquidated');
     }
+
+    // The position is called gone only after the coin has read flat for mismatchConfirmMs: the
+    // venue can show it flat a few seconds before it reports the fired stop as finished.
+    if (deps.now() - firstFlat < deps.config.mismatchConfirmMs) {
+      return trade;
+    }
+    deps.flatSeenAt.delete(trade.tradeId);
     return beginClose(deps, trade, 'flatten', 'position_mismatch');
   }
 
