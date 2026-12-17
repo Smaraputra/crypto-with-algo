@@ -475,6 +475,7 @@ export async function buildOverview(deps: ViewDeps, params: URLSearchParams): Pr
         venue: v.venue,
         halted: v.state.halted,
         haltReason: v.state.haltReason,
+        haltedAt: v.state.haltedAt,
         enabled: v.state.enabled,
         heartbeatAt: v.state.heartbeatAt,
         lastReconcileOk: v.state.lastReconcileOk,

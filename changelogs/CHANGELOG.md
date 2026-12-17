@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed: the owner-held live halt reads as held on the trader pages
+- `src/lib/trader/web/health.ts` matches the halt the owner keeps on purpose (demo `position_mismatch` of 2026-11-27 17:46:21 UTC, held until a registered pass) and reports it as a warn line "halted on demo, held" with a muted note instead of down; any other halt still reads as down. `StatusLine` shows the note and heads the line "Nothing needs you" when nothing is down, and `/trader/live` shows "held by the owner" for that halt and drops the stale dry-run description.
+
 ### Changed: three closing sentences scoped and two audit notes added (verdict audit, cases B7 and B8)
 - **Why:** the verdict audit of 2026-12-13 found that three status sentences closed an idea more broadly than their one-shot reads showed (`lighter-l1`, `horizon-e1`, the Binance against Hyperliquid funding spread), and that two closing sentences in `scripts/research/exposure-gates.ts` overstated the September closing. No verdict changes: every fail stands. Owner 2026-12-13: "Yes, apply both (Recommended)".
 - **Change:** `.claude/rules/research-lighter.md` (the status line of `lighter-l1`) and `.claude/rules/research-horizon.md` (the `horizon-e1` result and the venue spread result) carry the audit's scoped texts in place of "The exploration is closed", "The event short is closed for tier 2" and "The idea is closed". `scripts/research/exposure-gates.ts` gets one audit note under the Phase 5 closing paragraph and one under the rank container's verdict paragraph, both originals kept as written.
