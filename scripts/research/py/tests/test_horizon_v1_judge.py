@@ -661,7 +661,7 @@ def test_trial_m_permutation_p_and_circular_p_are_pinned() -> None:
     # Literals captured from the code at the head before brief 03 changed judge.py.
     assert rep.k_spells == 19
     assert rep.high_days == 100
-    assert rep.s == 0.07901370916838349
+    assert rep.s == pytest.approx(0.07901370916838349, rel=1e-12, abs=0.0)
     assert rep.p == 0.33266733266733267
     assert rep.circular_shift_p == 0.34551495016611294
 

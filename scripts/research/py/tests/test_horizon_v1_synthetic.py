@@ -6,6 +6,7 @@ import dataclasses
 import hashlib
 import json
 import math
+from collections.abc import Callable
 from pathlib import Path
 
 import numpy as np
@@ -212,6 +213,27 @@ def test_regime_lengths_average_about_120_days() -> None:
     assert 105 <= float(np.mean(lengths)) <= 135
 
 
+def _regime_series_over_200_seeds() -> list[np.ndarray]:
+    cs = syn.draw_set(np.random.default_rng(2), n_coins=10, n_days=60, first_index=None)
+    scn = syn.Scenario(syn.STATE_INDEPENDENT, drift=syn.DRIFT_REGIMES, sharpe=1.0)
+    return [syn.drift_series(scn, cs, syn.START_DAY, 6_000, np.random.default_rng(seed)) for seed in range(200)]
+
+
+def test_regime_lengths_are_geometric_not_fixed() -> None:
+    lengths: list[int] = []
+    for d in _regime_series_over_200_seeds():
+        change = np.flatnonzero(np.diff(np.sign(d)) != 0)
+        lengths.extend(np.diff(np.concatenate(([-1], change))).tolist()[1:])
+    # A geometric law with flip chance 1/120 has a standard deviation of 119.5, a fixed length has 0.
+    assert 95.0 <= float(np.std(lengths, ddof=1)) <= 140.0
+
+
+def test_regime_first_sign_is_drawn() -> None:
+    first_positive = [float(d[0]) > 0.0 for d in _regime_series_over_200_seeds()]
+    share = sum(first_positive) / len(first_positive)
+    assert 0.38 <= share <= 0.62
+
+
 def test_proportional_drifts_have_the_average_of_sharpe_half(one_set: syn.CoinSet, pair: syn.StatePair) -> None:
     rng = np.random.default_rng(1)
     n = len(pair.states_m)
@@ -280,6 +302,31 @@ def test_replicate_fields_and_no_cost_statistic() -> None:
     assert _small(scn, 0, j=2) != res
 
 
+def test_trial_read_passes_no_cost_to_all_three_statistics(monkeypatch: pytest.MonkeyPatch) -> None:
+    recorded: dict[str, list[object]] = {"filtered_stream": [], "null_sharpes": [], "circular_shift_p": []}
+
+    def spy(name: str) -> Callable[..., object]:
+        real = getattr(syn, name)
+
+        def wrapper(*args: object, **kwargs: object) -> object:
+            recorded[name].append(kwargs["cost"])
+            return real(*args, **kwargs)
+
+        return wrapper
+
+    for name in recorded:
+        monkeypatch.setattr(syn, name, spy(name))
+
+    _small(syn.Scenario(syn.STATE_OWN, sharpe=0.5), 0)
+    assert len(recorded["filtered_stream"]) == 2
+    assert len(recorded["null_sharpes"]) == 2
+    assert len(recorded["circular_shift_p"]) == 2
+    for name, costs in recorded.items():
+        for cost in costs:
+            assert cost == 0.0, name
+            assert cost is syn.NO_COST, name
+
+
 def test_pass_needs_p_k_and_share() -> None:
     read = syn._read_trial(
         "M", np.zeros(1521) + 1e-3 * np.sin(np.arange(1521)), np.zeros(1521, dtype=np.int64), 1, 1, 1, 0, 20, 20
@@ -318,9 +365,39 @@ def test_trial_m_does_not_depend_on_trial_f(monkeypatch: pytest.MonkeyPatch) -> 
     assert stubbed.f != full.f
 
 
-def test_independent_state_is_a_second_set_and_own_state_is_the_stream_set() -> None:
+def test_independent_state_is_a_second_set_and_own_state_is_the_stream_set(monkeypatch: pytest.MonkeyPatch) -> None:
+    real_draw_set = syn.draw_set
+    real_build_states = syn.build_states
+    drawn: list[syn.CoinSet] = []
+    received: list[dict[str, dict[int, float]]] = []
+
+    def draw_spy(*args: object, **kwargs: object) -> syn.CoinSet:
+        out = real_draw_set(*args, **kwargs)  # type: ignore[arg-type]
+        drawn.append(out)
+        return out
+
+    def build_spy(rv_by_coin: dict[str, dict[int, float]]) -> syn.StatePair:
+        received.append(rv_by_coin)
+        return real_build_states(rv_by_coin)
+
+    monkeypatch.setattr(syn, "draw_set", draw_spy)
+    monkeypatch.setattr(syn, "build_states", build_spy)
+
     own = syn.Scenario(syn.STATE_OWN)
+    _small(own, 2)
+    assert len(drawn) == 1
+    assert len(received) == 1
+    assert received[0] == syn.rv_dicts(drawn[0])
+
+    drawn.clear()
+    received.clear()
     indep = syn.Scenario(syn.STATE_INDEPENDENT)
+    _small(indep, 2)
+    assert len(drawn) == 2
+    assert len(received) == 1
+    assert received[0] == syn.rv_dicts(drawn[1])
+    assert received[0] != syn.rv_dicts(drawn[0])
+
     assert _small(own, 2) != _small(indep, 2)
 
 

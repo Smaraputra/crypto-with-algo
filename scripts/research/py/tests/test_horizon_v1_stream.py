@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 
 from horizon.v1 import data as data_mod
+from horizon.v1 import null as null_mod
 from horizon.v1 import state as state_mod
 from horizon.v1 import stream as stream_mod
 
@@ -234,3 +235,40 @@ def test_exact_signal_coins_guard_nine_ten_eleven() -> None:
         stream_mod.require_signal_coins(coins[:9])
     with pytest.raises(ValueError):
         stream_mod.require_signal_coins([*coins, "XYZUSDT"])
+
+
+def test_constant_filtered_stream_never_gives_a_small_p() -> None:
+    """Ruling E2-04d-2: with at least one HIGH run the only constant filtered streams are 0 and -COST, no small p."""
+    cost = stream_mod.COST
+    n = 60
+
+    # Case 0: one HIGH run on days 0 to 4, so X is 0 on every day, the exit day included (basket COST less COST).
+    states0 = np.zeros(n, dtype=np.int64)
+    states0[0:5] = 1
+    basket0 = np.zeros(n)
+    basket0[0:5] = 0.01
+    basket0[5] = cost
+    x0 = stream_mod.filtered_stream(basket0, states0, cost=cost)
+    assert np.all(x0 == 0.0)
+    s0 = stream_mod.sharpe(x0)
+    assert math.isnan(s0)
+    nulls0 = null_mod.null_sharpes(basket0, states0, np.random.default_rng(7), draws=50)
+    assert null_mod.p_value(s0, nulls0) == 1.0
+
+    # Case 1: five HIGH runs of length one, every day of X equals -COST.
+    high_days = [10, 20, 30, 40, 50]
+    states1 = np.zeros(n, dtype=np.int64)
+    states1[high_days] = 1
+    basket1 = np.full(n, -cost)
+    basket1[high_days] = 0.01
+    basket1[[d + 1 for d in high_days]] = 0.0
+    x1 = stream_mod.filtered_stream(basket1, states1, cost=cost)
+    assert np.all(x1 == -cost)
+    s1 = stream_mod.sharpe(x1)
+    assert math.isnan(s1) or s1 < 0.0
+    nulls1 = null_mod.null_sharpes(basket1, states1, np.random.default_rng(7), draws=50)
+    assert null_mod.p_value(s1, nulls1) == 1.0
+
+    # The documented float edge: the rounded mean of a constant 0.1 differs from 0.1, so sd is a tiny positive
+    # number and S is finite and huge. A later change of `sharpe` has to be seen here.
+    assert math.isfinite(stream_mod.sharpe(np.full(3, 0.1)))
