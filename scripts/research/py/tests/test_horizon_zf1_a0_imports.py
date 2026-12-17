@@ -7,6 +7,12 @@ RULES (brief zf1-03 Part A0)
 - `fields.py` imports only the standard library, numpy and `horizon.zf1.data`.
 - The graph of `horizon.zf1` imports has no cycle.
 
+RULES (brief zf1-03 Part B)
+- `lock.py` imports, of `horizon.zf1`, only `spread`.
+- `estimate.py` imports, of `horizon.zf1`, only `lock`, and from outside only the standard library, numpy and scipy.
+- `data.py`, `checks.py`, `spread.py` and `fields.py` import neither `lock` nor `estimate`, directly.
+- `estimate.py` holds no number but 0, 1, 2, 0.0, 0.5, 1.0 and 2.0 as a literal.
+
 WHAT IS COUNTED: every `import` and `from ... import` statement of every `horizon/zf1/*.py` file, those inside
 functions included. `import horizon.zf1.X` and `from horizon.zf1.X import ...` are an edge to `X`. `from horizon.zf1
 import X` is an edge to `X` when `X.py` exists, else an edge to the package `__init__`. Relative imports are resolved
@@ -30,6 +36,9 @@ THIRD_PARTY = {"numpy", "pandas", "scipy", "pyarrow"}
 STDLIB = set(sys.stdlib_module_names)
 CORE = {"data", "checks", "fields"}
 GUARDED = ("data", "checks", "spread", "fields")
+PART_B = {"lock", "estimate"}
+# 0.0, 1.0 and 2.0 equal 0, 1 and 2 as set members (and `bool` counts as an int), so four members name all seven values.
+PERMITTED_NUMBERS = {0, 1, 2, 0.5}
 
 
 def imported(source: str) -> list[tuple[str, tuple[str, ...]]]:
@@ -104,6 +113,15 @@ def rule_violations(name: str, edges: set[str], outside: set[str]) -> list[str]:
             out.append(f"fields imports {sorted(edges - {'data'})} of horizon.zf1")
         if outside - STDLIB - {"numpy"}:
             out.append(f"fields imports {sorted(outside - STDLIB - {'numpy'})} from outside")
+    if name in GUARDED and edges & PART_B:
+        out.append(f"{name} imports {sorted(edges & PART_B)} of horizon.zf1")
+    if name == "lock" and edges - {"spread"}:
+        out.append(f"lock imports {sorted(edges - {'spread'})} of horizon.zf1")
+    if name == "estimate":
+        if edges - {"lock"}:
+            out.append(f"estimate imports {sorted(edges - {'lock'})} of horizon.zf1")
+        if outside - STDLIB - {"numpy", "scipy"}:
+            out.append(f"estimate imports {sorted(outside - STDLIB - {'numpy', 'scipy'})} from outside")
     return out
 
 
@@ -124,7 +142,7 @@ def package_graph() -> tuple[dict[str, set[str]], dict[str, set[str]]]:
 
 def test_the_package_obeys_the_import_rules() -> None:
     edges, outside = package_graph()
-    assert {"data", "checks", "fields", "spread", "run", INIT} <= set(edges)
+    assert {"data", "checks", "fields", "spread", "run", "lock", "estimate", INIT} <= set(edges)
     for name in sorted(edges):
         assert rule_violations(name, edges[name], outside[name]) == [], name
 
@@ -141,9 +159,53 @@ def test_fields_reaches_data_and_nothing_else_of_the_package() -> None:
     assert "checks" in edges["run"] and "fields" in edges["checks"] and "data" in edges["checks"]
 
 
+# ---------------------------------------------------------------- Part B: lock and estimate
+
+
+def test_lock_reaches_spread_and_nothing_else_of_the_package() -> None:
+    edges, _ = package_graph()
+    assert edges["lock"] == {"spread"}
+
+
+def test_estimate_reaches_lock_and_nothing_else_of_the_package() -> None:
+    edges, _ = package_graph()
+    assert edges["estimate"] == {"lock"}
+
+
+def test_estimate_imports_only_the_standard_library_numpy_and_scipy_from_outside() -> None:
+    _, outside = package_graph()
+    assert outside["estimate"] <= STDLIB | {"numpy", "scipy"}
+    assert {"numpy", "scipy"} <= outside["estimate"]
+
+
+def test_the_stage_a_modules_import_neither_lock_nor_estimate() -> None:
+    edges, _ = package_graph()
+    for name in GUARDED:
+        assert not edges[name] & PART_B, name
+
+
+def test_estimate_holds_no_number_of_its_own() -> None:
+    tree = ast.parse((PACKAGE_DIR / "estimate.py").read_text(encoding="utf-8"))
+    numbers = [
+        node.value for node in ast.walk(tree) if isinstance(node, ast.Constant) and isinstance(node.value, int | float)
+    ]
+    assert numbers, "the literal test must see some numbers"
+    assert [value for value in numbers if value not in PERMITTED_NUMBERS] == []
+
+
+def test_the_literal_test_rejects_what_it_names() -> None:
+    for source, bad in (("x = 10", True), ("x = 0.05", True), ("x = -1", False), ("x = 2.0 + 0.5 + True", False)):
+        found = [
+            node.value
+            for node in ast.walk(ast.parse(source))
+            if isinstance(node, ast.Constant) and isinstance(node.value, int | float)
+        ]
+        assert bool([v for v in found if v not in PERMITTED_NUMBERS]) is bad, source
+
+
 # ---------------------------------------------------------------- the analysis itself, on small texts
 
-MODULES = {"data", "checks", "fields", "spread", "run", INIT}
+MODULES = {"data", "checks", "fields", "spread", "run", "lock", "estimate", INIT}
 
 
 def edges_of(source: str) -> set[str]:
@@ -186,6 +248,18 @@ def test_the_rules_reject_what_they_name() -> None:
     assert rule_violations("fields", {"data", "checks"}, set())
     assert rule_violations("fields", {"data"}, {"pandas"})
     assert rule_violations("run", {"checks", "data", "fields", "spread"}, set()) == []
+    assert rule_violations("run", {"checks", "lock", "estimate"}, set()) == []
+    assert rule_violations("data", {"lock"}, set())
+    assert rule_violations("checks", {"data", "estimate"}, set())
+    assert rule_violations("fields", {"data", "lock"}, set())
+    assert rule_violations("spread", {"data", "lock"}, set())
+    assert rule_violations("lock", {"spread"}, {"fractions"}) == []
+    assert rule_violations("lock", {"spread", "data"}, set())
+    assert rule_violations("lock", {"estimate"}, set())
+    assert rule_violations("estimate", {"lock"}, {"math", "numpy", "scipy"}) == []
+    assert rule_violations("estimate", {"lock", "spread"}, {"numpy"})
+    assert rule_violations("estimate", {"lock"}, {"pandas"})
+    assert rule_violations("estimate", {"lock"}, {"pyarrow"})
 
 
 def test_a_cycle_is_found_and_a_chain_is_not() -> None:
