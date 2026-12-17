@@ -16,6 +16,7 @@ import pytest
 
 from horizon.zf1 import data, run, spread
 from horizon.zf1.data import DataError
+from tests.test_horizon_zf1_a0_support import field_argv
 from tests.test_horizon_zf1_checks import SCHEMA, write_day
 
 MONTH_TEXT = re.compile(r"^\d{4}-\d{2}$")
@@ -392,9 +393,11 @@ def test_cli_checks_print_only_a_path_and_a_hash(tmp_path: Path, capsys: pytest.
     days = "2025-01-20:2025-01-20"
     for name in ("fees", "clock", "accounts"):
         out = tmp_path / f"{name}.json"
+        required = field_argv(tmp_path) if name == "accounts" else []
         code, stdout, stderr = run_cli(
             capsys,
-            [name, "--archive-root", str(archive), "--markets", str(markets), "--days", days, "--out", str(out)],
+            [name, "--archive-root", str(archive), "--markets", str(markets), "--days", days, *required]
+            + ["--out", str(out)],
         )
         assert code == 0 and stderr == ""
         assert_path_and_hash_only(stdout, out)
@@ -457,7 +460,7 @@ def test_cli_refuses_a_day_after_the_hard_last_and_an_absent_column(
 def test_the_command_set_is_stage_a_only() -> None:
     parser = run.build_parser()
     sub = next(a for a in parser._actions if getattr(a, "choices", None))
-    assert set(sub.choices) == {"schema", "fees", "clock", "accounts", "copy", "spread"}
+    assert set(sub.choices) == {"schema", "fees", "clock", "types", "clocknull", "accounts", "copy", "spread"}
     for banned in ("run", "density", "pattern", "dry-run"):
         with pytest.raises(SystemExit):
             parser.parse_args([banned])

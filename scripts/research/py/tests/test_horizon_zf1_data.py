@@ -16,6 +16,7 @@ import pytest
 
 from horizon.zf1 import checks, data, run
 from horizon.zf1.data import DataError, ReaderError
+from tests.test_horizon_zf1_a0_support import field_argv, field_kwargs
 
 D1 = dt.date(2025, 1, 20)
 D2 = dt.date(2025, 1, 21)
@@ -143,7 +144,7 @@ def test_every_entry_point_refuses_a_day_after_the_hard_last(tmp_path: Path, mar
     with pytest.raises(DataError):
         checks.check_clock(tmp_path, [late], markets)
     with pytest.raises(DataError):
-        checks.check_accounts(tmp_path, [late], markets)
+        checks.check_accounts(tmp_path, [late], markets, **field_kwargs(tmp_path))
     listing = tmp_path / "listing.tsv"
     listing.write_text("date\tbytes\n")
     with pytest.raises(DataError):
@@ -288,6 +289,8 @@ def test_print_filter_drops_by_reason_and_counts_market_types(tmp_path: Path, ma
         "rows_equal_accounts": 1,
         "rows_dropped_null_account": {"2025-01": 1},
         "rows_dropped_null_account_total": 1,
+        "rows_dropped_zero_account": {},
+        "rows_dropped_zero_account_total": 0,
         "rows_kept": 2,
     }
     keep_all, counts_all = data.filter_prints(table, types, perp_only=False)
@@ -469,8 +472,11 @@ def test_the_cli_refuses_a_column_outside_the_allow_list_and_writes_no_record(
     write_day(archive, D1, [{}])
     markets = write_markets(tmp_path / "m.json", MARKETS)
     out = tmp_path / "rec" / "x.json"
+    # the arguments that `accounts` requires come BEFORE the pair under test, so the pair still wins (and is refused)
+    required = field_argv(tmp_path) if command == "accounts" else []
     code = run.main(
         [command, "--archive-root", str(archive), "--markets", str(markets), "--days", "2025-01-20:2025-01-20"]
+        + required
         + [flag, name, "--out", str(out)]
     )
     captured = capsys.readouterr()
@@ -684,7 +690,8 @@ def test_one_month_definition_in_every_check(tmp_path: Path, markets: dict[str, 
     assert fees["c3_stability"]["maker"]["by_month"]["2025-02"]["fills"] == 2
     assert fees["c2_fee_values"]["by_month"]["2025-02"]["maker"]["rows"] == 2
     assert set(checks.check_clock(tmp_path, [jan31, feb1], markets)["by_month"]) == {"2025-01", "2025-02"}
-    assert set(checks.check_accounts(tmp_path, [jan31, feb1], markets)["by_month"]) == {"2025-01", "2025-02"}
+    accounts = checks.check_accounts(tmp_path, [jan31, feb1], markets, **field_kwargs(tmp_path))
+    assert set(accounts["by_month"]) == {"2025-01", "2025-02"}
 
 
 # ---------------------------------------------------------------- missing account ids drop the row (A4)
@@ -711,7 +718,7 @@ def test_a_missing_account_id_drops_the_row_and_is_counted_per_month(tmp_path: P
     assert out["perp_prints"] == 3
     clock = checks.check_clock(tmp_path, [jan31, feb1], markets)
     assert clock["by_month"]["2025-01"]["prints"] == 1 and clock["by_month"]["2025-02"]["prints"] == 2
-    accounts = checks.check_accounts(tmp_path, [jan31, feb1], markets)
+    accounts = checks.check_accounts(tmp_path, [jan31, feb1], markets, **field_kwargs(tmp_path))
     assert accounts["by_month"]["2025-01"]["rows_dropped_null_account"] == 3
     assert accounts["by_month"]["2025-02"]["rows_dropped_null_account"] == 1
     assert accounts["by_month"]["2025-01"]["ask_account_id"]["null_share"] == pytest.approx(2 / 4)
@@ -761,7 +768,7 @@ def test_an_arrow_error_that_carries_a_value_never_reaches_the_output(
     monkeypatch.setattr(pc, "equal", boom_equal)
     for command in ("fees", "clock", "accounts"):
         argv[0] = command
-        code = run.main(argv)
+        code = run.main([*argv, *field_argv(tmp_path)] if command == "accounts" else argv)
         captured = capsys.readouterr()
         assert code == 2 and SECRET not in captured.out + captured.err and not out.exists()
         assert "ArrowInvalid" in captured.err and "date=2025-01-20" in captured.err
@@ -801,8 +808,10 @@ def test_a_real_unsigned_64_bit_id_above_the_signed_range_gives_no_value_in_any_
     markets = write_markets(tmp_path / "m.json", MARKETS)
     out = tmp_path / "x.json"
     for command in ("fees", "clock", "accounts"):
+        required = field_argv(tmp_path) if command == "accounts" else []
         code = run.main(
             [command, "--archive-root", str(archive), "--markets", str(markets), "--days", "2025-01-20:2025-01-20"]
+            + required
             + ["--out", str(out)]
         )
         captured = capsys.readouterr()

@@ -16,6 +16,7 @@ import pytest
 
 from horizon.zf1 import checks, data
 from horizon.zf1.data import DataError
+from tests.test_horizon_zf1_a0_support import field_kwargs
 
 D1 = dt.date(2025, 1, 20)
 D2 = dt.date(2025, 1, 21)
@@ -348,26 +349,30 @@ def test_account_shares_and_no_account_id_in_the_output(tmp_path: Path, markets:
     rows.append({"ask_account_id": ask + 4, "bid_account_id": 0})
     rows.append({"ask_account_id": 5, "bid_account_id": 5})
     write_day(tmp_path, D1, rows)
-    out = checks.check_accounts(tmp_path, [D1], markets)
+    out = checks.check_accounts(tmp_path, [D1], markets, **field_kwargs(tmp_path))
     month = out["by_month"]["2025-01"]
     assert month["perp_trade_rows"] == 12
     assert month["rows_with_equal_account_ids"] == 1
+    # a 0 id is a missing id: the row with `bid_account_id` 0 is counted under its own key, not as null
+    assert month["rows_dropped_null_account"] == 1 and month["rows_dropped_zero_account"] == 1
+    assert month["coverage_rows"] == 9 and month["coverage"] == pytest.approx(9 / 12)
     assert month["ask_account_id"]["null_share"] == pytest.approx(1 / 12)
     assert month["ask_account_id"]["zero_share"] == 0.0
     assert month["bid_account_id"]["zero_share"] == pytest.approx(1 / 12)
     assert month["ask_account_id"]["most_repeated_value_share"] == 0.5
     assert month["bid_account_id"]["most_repeated_value_share"] == pytest.approx(1 / 12)
     maker = month["fee_value_concentration"]["maker"]
+    # the 0-id row left the per-value concentration: 8 fills of the value 0 (it was 9 when 0 counted as an id)
     assert maker["0"] == {
-        "fills": 9,
-        "accounts": 3,
-        "largest_account_share": pytest.approx(6 / 9),
+        "fills": 8,
+        "accounts": 2,
+        "largest_account_share": pytest.approx(6 / 8),
         "top_ten_accounts_share": 1.0,
     }
     assert maker["2"]["fills"] == 1 and maker["2"]["largest_account_share"] == 1.0
     taker = month["fee_value_concentration"]["taker"]["0"]
-    assert taker["fills"] == 10 and taker["accounts"] == 10
-    assert taker["largest_account_share"] == pytest.approx(0.1) and taker["top_ten_accounts_share"] == pytest.approx(
+    assert taker["fills"] == 9 and taker["accounts"] == 9
+    assert taker["largest_account_share"] == pytest.approx(1 / 9) and taker["top_ten_accounts_share"] == pytest.approx(
         1.0
     )
     text = json.dumps(out)
@@ -378,7 +383,8 @@ def test_account_shares_and_no_account_id_in_the_output(tmp_path: Path, markets:
 
 def test_account_shares_keep_null_fee_apart(tmp_path: Path, markets: dict[str, Any]) -> None:
     write_day(tmp_path, D1, [{"maker_fee": None}, {"maker_fee": None}, {"maker_fee": 0}])
-    maker = checks.check_accounts(tmp_path, [D1], markets)["by_month"]["2025-01"]["fee_value_concentration"]["maker"]
+    out = checks.check_accounts(tmp_path, [D1], markets, **field_kwargs(tmp_path))
+    maker = out["by_month"]["2025-01"]["fee_value_concentration"]["maker"]
     assert maker["(null)"]["fills"] == 2 and maker["0"]["fills"] == 1
 
 
@@ -401,7 +407,7 @@ def test_the_checks_never_ask_for_a_price_column(
     days = [D1, D2]
     checks.check_fees(tmp_path, days, markets)
     checks.check_clock(tmp_path, days, markets)
-    checks.check_accounts(tmp_path, days, markets)
+    checks.check_accounts(tmp_path, days, markets, **field_kwargs(tmp_path))
     assert calls
     assert all(c is not None and not set(c) & set(data.PRICE_COLUMNS) for c in calls)
 
@@ -412,7 +418,7 @@ def test_the_pass_lists_missing_days_and_rejects_an_empty_range(tmp_path: Path, 
     assert out["days_missing"] == ["2025-01-20", "2025-01-22"]
     assert out["days_read"] == 1 and out["first_day_read"] == out["last_day_read"] == "2025-01-21"
     with pytest.raises(DataError, match="no day file"):
-        checks.check_accounts(tmp_path, [D1], markets)
+        checks.check_accounts(tmp_path, [D1], markets, **field_kwargs(tmp_path))
 
 
 # ---------------------------------------------------------------- C9
@@ -668,7 +674,8 @@ def test_a_null_string_fee_does_not_collide_with_a_null_fee(tmp_path: Path, mark
     write_day(tmp_path, D1, [{"maker_fee": f} for f in fees], schema=schema)
     fee_cell = checks.check_fees(tmp_path, [D1], markets)["c2_fee_values"]["by_month"]["2025-01"]["maker"]
     assert fee_cell["null"] == 1 and fee_cell["values"] == {"(null)": 2, "other": 1, "(other)": 1}
-    maker = checks.check_accounts(tmp_path, [D1], markets)["by_month"]["2025-01"]["fee_value_concentration"]["maker"]
+    out = checks.check_accounts(tmp_path, [D1], markets, **field_kwargs(tmp_path))
+    maker = out["by_month"]["2025-01"]["fee_value_concentration"]["maker"]
     assert {k: v["fills"] for k, v in maker.items()} == {'"(null)"': 2, "(null)": 1, "other": 1, '"(other)"': 1}
 
 

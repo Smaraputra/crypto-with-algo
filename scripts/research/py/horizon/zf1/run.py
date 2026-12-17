@@ -1,13 +1,19 @@
 """Command line of horizon-zf1, stage A: the return-free checks and the spread record.
 
-Subcommands: `schema` (C1), `fees` (C2 and C3), `clock` (C4 and C6), `accounts` (C7), `copy` (C9), `spread` (C11).
+Subcommands: `schema` (C1), `fees` (C2 and C3's descriptive figures), `clock` (C4 and C6), `types` (the trigger of C3),
+`clocknull` (the population part of C4), `accounts` (C7), `copy` (C9), `spread` (C11).
 Each writes its JSON record to `--out` and prints one line, the path and the sha256 of what it wrote, separated by a
 tab, and nothing else. Errors go to stderr with exit code 2. `copy` exits 1 after writing its record when the copy
 differs from the listing. No subcommand reads a price from the archive, and none of the later stage exists here.
 
+`types`, `clocknull` and `accounts` need the sets file (`--sets`), the first judged Monday (`--span-first`) and the
+declared unit of the event clock (`--clock-column` and `--clock-unit`, both read by the lead from the `clock` record).
+Their records hold the three in `arguments`, with the sha256 of the sets file.
+
 The fee and clock column names are allow-listed (`maker_fee`, `taker_fee`, `transaction_time` or `timestamp`): any other
 name, an account or id column among them, is refused with exit code 2 before a file is opened. A message never holds a
-data value: an Arrow, value or overflow error is reported by its class name only.
+data value: an Arrow, value or overflow error is reported by its class name only, and so is any other error that is not
+one of this package's own (a `DataError` text is built to hold no value). Account ids stay in memory.
 
 Run: python -m horizon.zf1.run fees --archive-root ARCHIVE --markets markets.json --days 2025-01-17:2025-01-31 --out OUT
 """
@@ -15,6 +21,7 @@ Run: python -m horizon.zf1.run fees --archive-root ARCHIVE --markets markets.jso
 from __future__ import annotations
 
 import argparse
+import datetime as dt
 import sys
 from collections.abc import Sequence
 from pathlib import Path
@@ -22,11 +29,12 @@ from typing import Any
 
 import pyarrow as pa
 
-from horizon.zf1 import checks, data, spread
+from horizon.zf1 import checks, data, fields, spread
 from horizon.zf1.data import DataError
 
 STUDY = "horizon-zf1"
 STAGE = "A"
+FIELD_COMMANDS = {"types": "C3", "clocknull": "C4", "accounts": "C7"}
 
 
 def _envelope(check: str, arguments: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
@@ -45,15 +53,35 @@ def _columns(args: argparse.Namespace) -> checks.Columns:
 def _common(sub: argparse.ArgumentParser, *, archive: bool = True) -> None:
     if archive:
         sub.add_argument("--archive-root", required=True, type=Path)
-    sub.add_argument("--days", default=None, help="FIRST:LAST inclusive ISO dates, default 2025-01-17:2026-06-30")
+    sub.add_argument(
+        "--days",
+        default=None,
+        help=(
+            "FIRST:LAST inclusive ISO dates. Default: 2025-01-17:2026-06-30, and for types the day before "
+            "--span-first through 2026-06-30"
+        ),
+    )
     sub.add_argument("--out", required=True, type=Path)
 
 
-def _column_args(sub: argparse.ArgumentParser) -> None:
+def _column_args(sub: argparse.ArgumentParser, *, clock_required: bool = False) -> None:
+    # CHOICE: the commands that judge the event clock (types, clocknull, accounts) have no default clock column, the
+    # lead names the column it read from the `clock` record. The older commands keep the stage A default.
     sub.add_argument("--markets", required=True, type=Path)
     sub.add_argument("--maker-fee-column", default=data.DEFAULT_MAKER_FEE)
     sub.add_argument("--taker-fee-column", default=data.DEFAULT_TAKER_FEE)
-    sub.add_argument("--clock-column", default=data.DEFAULT_CLOCK)
+    if clock_required:
+        sub.add_argument("--clock-column", required=True)
+    else:
+        sub.add_argument("--clock-column", default=data.DEFAULT_CLOCK)
+
+
+def _field_args(sub: argparse.ArgumentParser) -> None:
+    # CHOICE: the sets file, SPAN_FIRST and the clock unit are required arguments with no default, so a record always
+    # says which values produced it.
+    sub.add_argument("--sets", required=True, type=Path, help="the sets file: fee values of the classes P, PLUS, ADV")
+    sub.add_argument("--span-first", required=True, help="the first judged Monday (ISO date)")
+    sub.add_argument("--clock-unit", required=True, help="the unit of the event clock column, us or ms")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -61,13 +89,21 @@ def build_parser() -> argparse.ArgumentParser:
     subs = parser.add_subparsers(dest="command", required=True)
     _common(subs.add_parser("schema", help="C1: footer schema and null counts"))
     for name, text in (
-        ("fees", "C2 and C3: fee values and class stability"),
+        ("fees", "C2 and C3: fee values and class stability (descriptive)"),
         ("clock", "C4 and C6: clock and taker orders"),
-        ("accounts", "C7: account ids"),
     ):
         sub = subs.add_parser(name, help=text)
         _common(sub)
         _column_args(sub)
+    for name, text in (
+        ("types", "C3: the share of account-days that carry more than one account type"),
+        ("clocknull", "C4: the null and zero share of the event clock"),
+        ("accounts", "C7: account ids"),
+    ):
+        sub = subs.add_parser(name, help=text)
+        _common(sub)
+        _column_args(sub, clock_required=True)
+        _field_args(sub)
     copy = subs.add_parser("copy", help="C9: day files against the production listing")
     _common(copy)
     copy.add_argument("--listing", required=True, type=Path)
@@ -81,15 +117,58 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _field_days(args: argparse.Namespace, span_first: dt.date) -> list[dt.date]:
+    """The days of `types`, `clocknull` and `accounts`. `types` defaults to the day before `--span-first` through the
+    hard last day and refuses a day before that, the others default to every archive day."""
+    if args.command != "types":
+        return data.parse_days(args.days)
+    first = span_first - dt.timedelta(days=1)
+    if args.days is None:
+        return data.day_range(first, data.HARD_LAST)
+    days = data.parse_days(args.days)
+    if days[0] < first:
+        raise DataError("--days starts before the day before --span-first, refused")
+    return days
+
+
+def _run_field_command(args: argparse.Namespace) -> int:
+    span_first = fields.parse_span_first(args.span_first)
+    unit = fields.check_clock_unit(args.clock_unit)
+    days = _field_days(args, span_first)
+    cols = _columns(args)
+    markets, markets_sha = data.read_markets(args.markets)
+    given = {"sets_path": args.sets, "span_first": span_first, "clock_unit": unit}
+    if args.command == "types":
+        result = checks.check_types(args.archive_root, days, markets, cols, **given)
+    elif args.command == "clocknull":
+        result = checks.check_clocknull(args.archive_root, days, markets, cols, **given)
+    else:
+        result = checks.check_accounts(args.archive_root, days, markets, cols, **given)
+    arguments = {
+        "days": f"{days[0].isoformat()}:{days[-1].isoformat()}",
+        "markets_sha256": markets_sha,
+        "maker_fee_column": cols.maker_fee,
+        "taker_fee_column": cols.taker_fee,
+        "clock_column": cols.clock,
+        "clock_unit": unit,
+        "span_first": span_first.isoformat(),
+        "sets_sha256": result["sets_sha256"],
+    }
+    _emit(args.out, _envelope(FIELD_COMMANDS[args.command], arguments, result))
+    return 0
+
+
 def run(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.command in FIELD_COMMANDS:
+        return _run_field_command(args)
     days = data.parse_days(args.days)
     arguments = {"days": f"{days[0].isoformat()}:{days[-1].isoformat()}"}
     if args.command == "schema":
         result = checks.check_schema(args.archive_root, days)
         _emit(args.out, _envelope("C1", arguments, result))
         return 0
-    if args.command in ("fees", "clock", "accounts"):
+    if args.command in ("fees", "clock"):
         cols = _columns(args)
         markets, markets_sha = data.read_markets(args.markets)
         arguments.update(
@@ -100,12 +179,10 @@ def run(argv: Sequence[str] | None = None) -> int:
             _emit(
                 args.out, _envelope("C2 and C3", arguments, checks.check_fees(args.archive_root, days, markets, cols))
             )
-        elif args.command == "clock":
+        else:
             _emit(
                 args.out, _envelope("C4 and C6", arguments, checks.check_clock(args.archive_root, days, markets, cols))
             )
-        else:
-            _emit(args.out, _envelope("C7", arguments, checks.check_accounts(args.archive_root, days, markets, cols)))
         return 0
     if args.command == "copy":
         result = checks.check_copy(args.archive_root, args.listing, days)
@@ -136,6 +213,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     except (ValueError, OverflowError, pa.ArrowException) as exc:
         # never `str(exc)`: an Arrow or value error can carry a value of the data
+        sys.stderr.write(f"horizon-zf1: {type(exc).__name__}\n")
+        return 2
+    except Exception as exc:
+        # the last net, for every command: an error of any other class (a KeyError holds the key it missed, which in
+        # account-keyed code is an account id) is reported by its class name only
         sys.stderr.write(f"horizon-zf1: {type(exc).__name__}\n")
         return 2
 

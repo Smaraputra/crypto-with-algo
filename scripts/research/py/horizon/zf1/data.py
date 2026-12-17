@@ -1,4 +1,5 @@
-"""Guarded readers for horizon-zf1 (lock draft 4, rule 2 and the data rules of section 3). Every read goes through here.
+"""Guarded readers for horizon-zf1 (rule 2 and the data rules of section 3, written for lock draft 4 in stage A, the
+print filter and the value-key functions as lock draft 12 reads them in Part A0). Every read goes through here.
 
 LAYOUT (as the pull stores it)
 - Archive day files: <archive root>/date=YYYY-MM-DD/trades.parquet, one file per UTC day, first day 2025-01-17.
@@ -36,6 +37,7 @@ from __future__ import annotations
 import datetime as dt
 import hashlib
 import json
+import math
 import os
 import re
 import tempfile
@@ -43,6 +45,7 @@ from collections import Counter
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from decimal import Context, Decimal
 from pathlib import Path
 from typing import Any
 
@@ -121,6 +124,42 @@ def check_clock_column(name: str) -> str:
     if not isinstance(name, str) or name not in CLOCK_COLUMN_ALLOWED:
         raise DataError(f"the clock column name is refused: only {', '.join(CLOCK_COLUMN_ALLOWED)} are accepted")
     return name
+
+
+# ---------------------------------------------------------------- fee value keys (one definition for the whole package)
+
+
+def value_key(value: Any) -> str | None:
+    """A plain string key for a fee or id value. None stays None."""
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return str(value)
+    if isinstance(value, int):
+        return str(value)
+    if isinstance(value, float):
+        if math.isfinite(value) and value.is_integer():
+            return str(int(value))
+        return repr(value)
+    if isinstance(value, Decimal):
+        # exact: the default context rounds to 28 digits, a decimal128 holds 38
+        return format(value.normalize(Context(prec=max(len(value.as_tuple().digits), 1) + 2)), "f")
+    return str(value)
+
+
+def key_is_positive(key: str) -> bool:
+    try:
+        return float(key) > 0
+    except ValueError:
+        return False
+
+
+def key_is_zero(key: str) -> bool:
+    """True for every key that reads as the number zero: `0`, a string column's `0.0000` and a decimal `-0`."""
+    try:
+        return float(key) == 0
+    except ValueError:
+        return False
 
 
 # ---------------------------------------------------------------- dates and paths
@@ -502,6 +541,7 @@ class PrintCounts:
     rows_not_trade: int = 0
     rows_equal_accounts: int = 0
     rows_dropped_null_account: Counter = field(default_factory=Counter)
+    rows_dropped_zero_account: Counter = field(default_factory=Counter)
     rows_kept: int = 0
 
     def add(self, other: PrintCounts) -> None:
@@ -511,6 +551,7 @@ class PrintCounts:
         self.rows_not_trade += other.rows_not_trade
         self.rows_equal_accounts += other.rows_equal_accounts
         self.rows_dropped_null_account.update(other.rows_dropped_null_account)
+        self.rows_dropped_zero_account.update(other.rows_dropped_zero_account)
         self.rows_kept += other.rows_kept
 
     def as_dict(self) -> dict[str, Any]:
@@ -522,6 +563,8 @@ class PrintCounts:
             "rows_equal_accounts": self.rows_equal_accounts,
             "rows_dropped_null_account": dict(sorted(self.rows_dropped_null_account.items())),
             "rows_dropped_null_account_total": sum(self.rows_dropped_null_account.values()),
+            "rows_dropped_zero_account": dict(sorted(self.rows_dropped_zero_account.items())),
+            "rows_dropped_zero_account_total": sum(self.rows_dropped_zero_account.values()),
             "rows_kept": self.rows_kept,
         }
 
@@ -542,9 +585,11 @@ def filter_prints(
     Reasons apply in this order, each row counted once: a market that is not a perp (a listed spot or other type, or an
     id the file does not list, only when `perp_only`), a `trade_type` other than `trade`, then, only when
     `drop_equal_accounts` (rule 2 item 5: "rows whose two account ids are equal or of which either account id is
-    missing are dropped"), a row of which either account id is missing (counted per month of the block time in
-    `rows_dropped_null_account`) and a row whose two ids are equal. `rows_by_market_type` counts every row read by its
-    market's type, `unlisted` for an id the file does not list and `null_market_id` for a null one. With
+    missing (null or 0) are dropped"), a row of which either account id is null (counted per month of the block time in
+    `rows_dropped_null_account`), a row of which either account id is 0 and none is null (counted per month in
+    `rows_dropped_zero_account`, a row whose two ids are 0 included, so it is never an equal-ids row) and a row whose
+    two ids are equal and not 0. A row with one null id and one 0 id counts as null. `rows_by_market_type` counts every
+    row read by its market's type, `unlisted` for an id the file does not list and `null_market_id` for a null one. With
     `drop_equal_accounts` False (check C7, which counts missing and equal ids itself) neither account rule applies.
     """
     n = table.num_rows
@@ -581,13 +626,24 @@ def filter_prints(
         bid = table.column("bid_account_id").combine_chunks()
         any_null = np.asarray(pc.or_(pc.is_null(ask), pc.is_null(bid)).to_numpy(zero_copy_only=False), dtype=bool)
         equal = np.asarray(pc.fill_null(pc.equal(ask, bid), False).to_numpy(zero_copy_only=False), dtype=bool)
+        ask_zero = np.asarray(
+            pc.fill_null(pc.equal(ask, pa.scalar(0, ask.type)), False).to_numpy(zero_copy_only=False), dtype=bool
+        )
+        bid_zero = np.asarray(
+            pc.fill_null(pc.equal(bid, pa.scalar(0, bid.type)), False).to_numpy(zero_copy_only=False), dtype=bool
+        )
     if drop_equal_accounts:
+        any_zero = ask_zero | bid_zero
         null_drop = after_trade & any_null
-        if null_drop.any():
+        zero_drop = after_trade & ~any_null & any_zero
+        if null_drop.any() or zero_drop.any():
             ts, _ = int_column(table, BLOCK_TIME, where)
-            counts.rows_dropped_null_account.update(Counter(month_labels(ts[null_drop]).tolist()))
-        counts.rows_equal_accounts = int((after_trade & ~any_null & equal).sum())
-        keep = after_trade & ~any_null & ~equal
+            if null_drop.any():
+                counts.rows_dropped_null_account.update(Counter(month_labels(ts[null_drop]).tolist()))
+            if zero_drop.any():
+                counts.rows_dropped_zero_account.update(Counter(month_labels(ts[zero_drop]).tolist()))
+        counts.rows_equal_accounts = int((after_trade & ~any_null & ~any_zero & equal).sum())
+        keep = after_trade & ~any_null & ~any_zero & ~equal
     else:
         keep = after_trade
     counts.rows_kept = int(keep.sum())
