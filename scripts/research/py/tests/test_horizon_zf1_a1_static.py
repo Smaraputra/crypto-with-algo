@@ -61,7 +61,10 @@ LITERAL_HOMES = {
 }
 PRICES = "prices"
 PRICES_IMPORTER = "run_study"
-SPREAD_RECORD_NAMES = frozenset({"read_fold_day", "read_fold_manifest", "build_spread_record", "run_spread"})
+# Part A2 adds `read_spread_minutes`, the one reader of the spread record that `density` uses (in `run.py` alone).
+SPREAD_RECORD_NAMES = frozenset(
+    {"read_fold_day", "read_fold_manifest", "build_spread_record", "run_spread", "read_spread_minutes"}
+)
 SPREAD_RECORD_FREE_MODULES = ("dryrun", "run_pattern")
 
 

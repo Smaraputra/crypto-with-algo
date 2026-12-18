@@ -76,7 +76,7 @@ MEMORY (bytes, `P` the prints of the three files of the window, `n` the prints o
   of the largest market segment of a leg) are not in it.
   READ PHASE: the cache of the other files plus the transient of one file read, which is the sink parts plus the
   `np.concatenate` of `Prints`, 2 x 67 x n_file, plus two Arrow row groups (the one `_read_file` holds while
-  `data.read_day` reads the next) and the per-row-group arrays of `_read_group`, which have no figure here.
+  `data.read_day` reads the next) and the per-row-group arrays of `_read_group`, which the READ GROUP paragraph counts.
   BUILD PHASE: the cache 67 x P, the sorted copy 67 x P, the sort and duplicate-check orders 16 x P, one field transient
   8 x P (these two groups are alive one after the other), then the lookup at its peak of 21 x P, the units, their
   queries and members, the window index that `_build_window` keeps while the units are built (8 x n) and the copy of
@@ -88,6 +88,32 @@ MEMORY (bytes, `P` the prints of the three files of the window, `n` the prints o
   function `window_bytes` states it and a test equals it to the bytes of the arrays), while the cache holds a further
   67 x P. The lead checks the estimate against the largest per-file row count of check C1 and `MEMORY_CAP` before Part
   A2's first server pass, and compares it with the peak that pass measures.
+- READ GROUP, the arrays that `_read_group` holds for one row group (traced from the code, not a measurement). `N` is
+  the rows of the row group, `K` its rows of the scope (`N` in the scope `"perp"`), `T` its trade rows of the scope, `n`
+  the prints it keeps and `R` the bytes of one row of the 12 columns of the table (8 for an int64 column, 4 plus the
+  string length for `trade_type`, a fee column at its own width). The numpy arrays stay alive until the function
+  returns, so its fixed bytes are, with `T` and `n` at most `K`:
+  `14 x N + 111 x T + 76 x n` in the scope `"perp"` (the `14 x N` is market 8 and the null, trade, perp, other,
+  trade-row and keep masks; the `111 x T` is the arrays of the trade rows: the market, block time, id, the two account
+  ids, the two order ids and the taker order 8 each and their null masks, the flag and the kept mask, the event clock
+  11, the two class arrays 16, the last fee index 8 and four masks; the `76 x n` is the kept market 8, the maker and
+  taker accounts 16, the `outside` mask 1 and the 51 new bytes per print of the arrays handed to `sink`, of which
+  67 x n stay there), and
+  `12 x N + 13 x K + 111 x T + 76 x n` in the scope `"other"` (the cut mask, then the scope's own copies of the market,
+  trade, in-scope, other, trade-row and keep arrays). With `T` and `n` equal to `N` this is about 201 x N bytes.
+  The transients of single statements are below that end value: `data.filter_prints`, called twice one after the other,
+  needs about 60 x K inside `np.unique` and the object label arrays, and `fields.fee_class_encoded` about 40 x T.
+  The variable-width Arrow terms, per scope, that come on top:
+  - in the scope `"other"` only, the whole-table filter copy `table.filter` of the rows of the scope, `R x K` bytes
+    (`trade_type` strings included, 4 bytes of offset and the string per row), alive until the function returns;
+  - in both scopes, the trade-row filter copy `t`, `R x T` bytes, of which the variable-width columns are `trade_type`
+    (4 bytes of offset plus the 5 bytes of `trade` per row) and the two fee columns of the type that check C1 settles
+    (the width of that type per row), plus the transient copy of the `trade_type` strings of the rows that are not
+    trades, `(4 + L) x (K - T)` with `L` their mean length;
+  - per fee column, one at a time: the dictionary encoding `4 x T` bytes of indices and `D x w` bytes of dictionary, and
+    the Python key list of the fee keys, `D x (8 + 49 + L)` bytes (`D` the distinct fee values of the row group, `w`
+    their width, `L` the length of a key), from which the class of each distinct key is found once;
+  - a `combine_chunks` copy of a column only when the read left it in more than one chunk, at most that column's bytes.
 
 SETTLED BOUNDS, one definition for every later part. `units_settled_us` is the start of day D+1 in microseconds minus
 `CLOCK_SLACK_US`: no unit of a later window has a smaller `x`. `prints_settled_us` is the start of day D+2 minus
