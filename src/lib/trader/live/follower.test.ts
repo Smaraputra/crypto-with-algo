@@ -823,6 +823,35 @@ describe('followerTick', () => {
     expect(haltAudits[0].detail.set).toBe(true);
   });
 
+  it('18b. a slow first read cannot shorten the settle window: the first sighting is stamped at the read\'s end', async () => {
+    const h = createHarness();
+    h.venue.seedPosition('ETHUSDT', 0.05, 3000);
+    // Pass 1's snapshot reads are slow: they started at t and finished 3 s later.
+    const realRead = h.venue.readSnapshot;
+    h.venue.readSnapshot = async () => {
+      const s = await realRead();
+      return { ...s, readT: s.t + 3_000 };
+    };
+    const rep1 = await h.tick();
+    expect(rep1.findings).toHaveLength(1);
+    expect(rep1.findings[0].kind).toBe('unknown_position');
+    expect(h.store.halted).toBeNull();
+    h.venue.readSnapshot = realRead;
+
+    // Passes that start 4,999 and 5,000 ms after the first read STARTED are only 1,999 and 2,000 ms
+    // after it ENDED: less than settleMs, so no halt.
+    await h.tick(4999);
+    expect(h.store.halted).toBeNull();
+    await h.tick(1);
+    expect(h.store.halted).toBeNull();
+
+    // 8,000 ms after the first read started is 5,000 ms after it ended: the finding halts.
+    await h.tick(2999);
+    expect(h.store.halted).toBeNull();
+    await h.tick(1);
+    expect(h.store.halted).toBe('position_mismatch');
+  });
+
   it('19. an order the follower does not know halts as open_order_on_venue, and a finding that goes away is forgotten', async () => {
     // Part 1: Halts after settleMs
     const h1 = createHarness();
@@ -967,6 +996,183 @@ describe('followerTick', () => {
     await h.tick();
     expect(h.store.trade('demo', id).phase).toBe('protected');
   }
+
+  it('24b. the false halt of 2026-11-27: a stop the venue reports late does not halt, and the trade closes stop_fired when the report lands', async () => {
+    const h = createHarness();
+    const id = '24242424-2424-4242-8424-242424242424';
+    await protectedLong(h, id);
+    const stop = h.store.trade('demo', id).stop!;
+    h.venue.lagAlgoFinish(stop.clientAlgoId);
+    // The stop fires: the position reads flat while the venue still reports the algo NEW.
+    h.venue.setQuote('BNBUSDT', 97.9, 97.91);
+
+    await h.tick(1000);
+    expect(h.store.trade('demo', id).phase).toBe('protected');
+    expect(h.store.halted).toBeNull();
+    expect(h.memory.flatSeenAt.has(id)).toBe(true);
+
+    // About 2.5 s later the venue still reports NEW: neither the step nor the reconcile halts.
+    await h.tick(2500);
+    expect(h.store.trade('demo', id).phase).toBe('protected');
+    expect(h.store.halted).toBeNull();
+
+    // The report lands: the trade closes for stop_fired and the follower is not halted.
+    h.venue.endAlgoLag(stop.clientAlgoId);
+    await h.tick(1000);
+    const trade = h.store.trade('demo', id);
+    expect(trade.phase).toBe('closing');
+    expect(trade.closeCause).toBe('stop_fired');
+    expect(h.store.halted).toBeNull();
+    expect(h.memory.flatSeenAt.has(id)).toBe(false);
+  });
+
+  it('24c. a trade that leaves open or protected is forgotten from the flat memory, and a stale key is dropped', async () => {
+    const h = createHarness();
+    const id = '24242424-2424-4242-8424-242424242425';
+    await protectedLong(h, id);
+    await h.venue.marketOrder({ symbol: 'BNBUSDT', side: 'SELL', quantity: 2.8, reduceOnly: true, clientOrderId: 'someone-else' });
+    await h.tick(1000);
+    expect(h.memory.flatSeenAt.has(id)).toBe(true);
+    expect(h.store.halted).toBeNull();
+
+    // A key of a trade no pass knows is dropped on the next pass.
+    h.memory.flatSeenAt.set('ghost-trade', h.clock.now);
+    await h.tick(1000);
+    expect(h.memory.flatSeenAt.has('ghost-trade')).toBe(false);
+
+    // Once the coin has read flat for mismatchConfirmMs the trade closes; its key is gone with it.
+    await h.tick(3000);
+    expect(h.store.trade('demo', id).phase).toBe('closing');
+    expect(h.store.trade('demo', id).closeCause).toBe('flatten');
+    expect(h.store.halted).toBe('position_mismatch');
+    expect(h.memory.flatSeenAt.has(id)).toBe(false);
+  });
+
+  it('24d. a slow pass cannot let the reconcile halt while the step still waits: both windows run on snapshot times', async () => {
+    const h = createHarness();
+    const id = '24242424-2424-4242-8424-24242424242d';
+    await protectedLong(h, id);
+    const stop = h.store.trade('demo', id).stop!;
+    h.venue.lagAlgoFinish(stop.clientAlgoId);
+    h.venue.setQuote('BNBUSDT', 97.9, 97.91);
+    await h.tick(1000);
+    expect(h.memory.flatSeenAt.has(id)).toBe(true);
+    expect(h.store.halted).toBeNull();
+
+    // The next pass's snapshot is only 1 s newer, but 6 s of wall clock pass between the step and
+    // the reconcile of the same pass (a slow entries stage). The step is still inside its 4 s
+    // window and the reconcile must not decide ahead of it.
+    const realList = h.deps.paper.listPositionsEnteredSince.bind(h.deps.paper);
+    h.deps.paper.listPositionsEnteredSince = async (...args) => {
+      h.clock.now += 6_000;
+      return realList(...args);
+    };
+    await h.tick(1000);
+    expect(h.store.trade('demo', id).phase).toBe('protected');
+    expect(h.store.halted).toBeNull();
+
+    h.deps.paper.listPositionsEnteredSince = realList;
+    h.venue.endAlgoLag(stop.clientAlgoId);
+    await h.tick(1000);
+    expect(h.store.trade('demo', id)).toMatchObject({ phase: 'closing', closeCause: 'stop_fired' });
+    expect(h.store.halted).toBeNull();
+  });
+
+  it("24e. paper_exit during the flat wait drops the trade's flat key after the pass", async () => {
+    const h = createHarness();
+    const id = '24242424-2424-4242-8424-24242424242e';
+    await protectedLong(h, id);
+    await h.venue.marketOrder({ symbol: 'BNBUSDT', side: 'SELL', quantity: 2.8, reduceOnly: true, clientOrderId: 'someone-else' });
+    await h.tick(1000);
+    expect(h.memory.flatSeenAt.has(id)).toBe(true);
+
+    h.paper.close(id, h.clock.now, 97.9);
+    await h.tick(1000);
+    expect(h.store.trade('demo', id)).toMatchObject({ phase: 'closing', closeCause: 'paper_exit' });
+    expect(h.memory.flatSeenAt.has(id)).toBe(false);
+    expect(h.store.halted).toBeNull();
+  });
+
+  it('24f. a step that throws during the flat wait keeps the key, and the wait still ends at the first flat read', async () => {
+    const h = createHarness();
+    const id = '24242424-2424-4242-8424-24242424242f';
+    await protectedLong(h, id);
+    await h.venue.marketOrder({ symbol: 'BNBUSDT', side: 'SELL', quantity: 2.8, reduceOnly: true, clientOrderId: 'someone-else' });
+    await h.tick(1000);
+    const firstSeen = h.memory.flatSeenAt.get(id);
+    expect(firstSeen).toBeTypeOf('number');
+
+    const realGet = h.store.getLiveOrder.bind(h.store);
+    h.store.getLiveOrder = async (venue, clientId) => {
+      if (clientId.startsWith('ls')) throw new Error('store down for this row');
+      return realGet(venue, clientId);
+    };
+    await h.tick(1000);
+    expect(h.logs.some((l) => l.event === 'live_step_failed' && (l.data as { tradeId?: string })?.tradeId === id)).toBe(true);
+    // The throw did not drop the key: dropping it would let the reconcile's older first sighting
+    // of the flat coin halt before the step's restarted wait ended.
+    expect(h.memory.flatSeenAt.get(id)).toBe(firstSeen);
+
+    h.store.getLiveOrder = realGet;
+    await h.tick(1000);
+    expect(h.store.halted).toBeNull();
+    expect(h.memory.flatSeenAt.get(id)).toBe(firstSeen);
+
+    await h.tick(1000);
+    expect(h.store.halted).toBeNull();
+    // 4,000 ms after the original first flat read the step decides, ahead of the reconcile.
+    await h.tick(1000);
+    const trade = h.store.trade('demo', id);
+    expect(trade).toMatchObject({ phase: 'closing', closeCause: 'flatten' });
+    expect(h.store.halted).toBe('position_mismatch');
+    expect(h.memory.flatSeenAt.has(id)).toBe(false);
+  });
+
+  it('24g. a step that throws on a HELD read drops the key, and a later flat read restarts the wait', async () => {
+    const h = createHarness();
+    const id = '24242424-2424-4242-8424-242424242430';
+    await protectedLong(h, id);
+    // Pass A: a flat read records the first sighting.
+    await h.venue.marketOrder({ symbol: 'BNBUSDT', side: 'SELL', quantity: 2.8, reduceOnly: true, clientOrderId: 'someone-else' });
+    await h.tick(1000);
+    const firstSeen = h.memory.flatSeenAt.get(id);
+    expect(firstSeen).toBeTypeOf('number');
+
+    // Pass B: the coin reads held, the paper position is closed, and the close write throws. The
+    // held read drops the wait anyway, so the catch must not keep the old stamp.
+    h.venue.seedPosition('BNBUSDT', 2.8, 100);
+    h.paper.close(id, h.clock.now, 99);
+    const realTransition = h.store.transitionLiveTrade.bind(h.store);
+    h.store.transitionLiveTrade = async (args) => {
+      if (args.patch?.phase === 'closing') throw new Error('store down on the close write');
+      return realTransition(args);
+    };
+    await h.tick(1000);
+    expect(h.logs.some((l) => l.event === 'live_step_failed' && (l.data as { tradeId?: string })?.tradeId === id)).toBe(true);
+    expect(h.memory.flatSeenAt.has(id)).toBe(false);
+
+    // Pass C: flat again while the paper read fails, so the step waits on this read, not on A's.
+    h.store.transitionLiveTrade = realTransition;
+    await h.venue.marketOrder({ symbol: 'BNBUSDT', side: 'SELL', quantity: 2.8, reduceOnly: true, clientOrderId: 'someone-else-2' });
+    const realGetPosition = h.deps.paper.getPosition.bind(h.deps.paper);
+    h.deps.paper.getPosition = async () => {
+      throw new Error('paper down');
+    };
+    await h.tick(1000);
+    expect(h.store.halted).toBeNull();
+    expect(h.memory.flatSeenAt.get(id)).toBe(h.clock.now);
+
+    // The wait runs from C's flat read (the paper read keeps failing, so paper_exit cannot win):
+    // nothing at +3,999, the call at +4,000.
+    await h.tick(3999);
+    expect(h.store.halted).toBeNull();
+    await h.tick(1);
+    const trade = h.store.trade('demo', id);
+    expect(trade).toMatchObject({ phase: 'closing', closeCause: 'flatten' });
+    expect(h.store.halted).toBe('position_mismatch');
+    expect(h.memory.flatSeenAt.has(id)).toBe(false);
+    h.deps.paper.getPosition = realGetPosition;
+  });
 
   it('25. only the boolean false of the halt and the boolean true of the switch let an entry through', async () => {
     for (const set of [

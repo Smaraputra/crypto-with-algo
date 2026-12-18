@@ -162,8 +162,12 @@ export interface OrderStorePort {
 
 /** What the venue holds, read once at the start of a tick and handed to every step of that tick. */
 export interface VenueSnapshot {
-  /** When the reads were made. */
+  /** When the reads started. Steps compare venue row times against this, so it stays the read's
+   * start even when the read is slow. */
   t: number;
+  /** When the reads finished, on the same clock as `t`. First-seen times are stamped with this, so
+   * a slow first read cannot shorten a wait that runs from it. */
+  readT: number;
   /** Positions that are not flat. */
   positions: readonly PortPosition[];
   /** Regular orders resting on the venue. */

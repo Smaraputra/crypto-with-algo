@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { describe, expect, it } from 'vitest';
-import { newFollowerMemory, type FollowerDeps, type FollowerMemory } from './follower-common';
+import { newFollowerMemory, type FollowerStepDeps, type FollowerMemory } from './follower-common';
 import { FakePaper, FakeTradeStore, FakeTradeVenue, FakeVenueError } from './test-support';
 import { TRADE_CONFIG_DEFAULTS, newOrderRow } from './trade-common';
 import { LIVE_CONFIG_DEFAULTS, type LiveOrderRecord, type LiveTradeRecord } from './types';
@@ -55,7 +55,7 @@ function setupHarness(overrides?: { enabled?: boolean }) {
 
   const paper = new FakePaper();
   const logs: Array<{ event: string; data?: Record<string, unknown> }> = [];
-  const deps: FollowerDeps = {
+  const deps: FollowerStepDeps = {
     venue,
     store,
     paper,
@@ -73,6 +73,7 @@ function setupHarness(overrides?: { enabled?: boolean }) {
     config: { ...TRADE_CONFIG_DEFAULTS },
     log: (event, data) => logs.push({ event, data }),
     stepOf: () => 0.01,
+    flatSeenAt: new Map(),
     audit: async () => {},
   };
 
@@ -375,6 +376,7 @@ describe('live flatten', () => {
     const h = setupHarness();
     const snapshot: VenueSnapshot = {
       t: h.clock,
+      readT: h.clock,
       positions: [
         { symbol: 'ETHUSDT', positionAmt: 0.05, entryPrice: 3000, liquidationPrice: 2000 },
         { symbol: 'ETHUSDT', positionAmt: 0.05, entryPrice: 3000, liquidationPrice: 2000 },
@@ -441,6 +443,32 @@ describe('live flatten', () => {
     const snap5 = await h.venue.readSnapshot();
     const res5 = await flattenStep(h.deps, h.memory, h.store.state, snap5, []);
     expect(res5).toBe('done');
+  });
+
+  it('13b. a slow first clean read does not shorten the settle window: the stamp is its end', async () => {
+    const h = setupHarness();
+
+    // The first clean read started at t and finished 3 s later.
+    const raw = await h.venue.readSnapshot();
+    const snap1: VenueSnapshot = { ...raw, readT: raw.t + 3000 };
+    const res1 = await flattenStep(h.deps, h.memory, h.store.state, snap1, []);
+    expect(res1).toBe('working');
+    expect(h.memory.flattenCleanAt).toEqual({ requestedAt: 1_000_000, t: snap1.readT });
+
+    // 5,000 ms after the read STARTED is only 2,000 after it ENDED: still working.
+    h.setClock(raw.t + 5000);
+    const snap2 = await h.venue.readSnapshot();
+    const res2 = await flattenStep(h.deps, h.memory, h.store.state, snap2, []);
+    expect(res2).toBe('working');
+    expect(h.memory.flattenCleanAt).toEqual({ requestedAt: 1_000_000, t: snap1.readT });
+
+    // 8,000 ms after the read started is 5,000 after it ended: done.
+    h.setClock(raw.t + 8000);
+    const snap3 = await h.venue.readSnapshot();
+    const res3 = await flattenStep(h.deps, h.memory, h.store.state, snap3, []);
+    expect(res3).toBe('done');
+    expect(h.store.state.flattenResult).toBe('done');
+    expect(h.memory.flattenCleanAt).toBeNull();
   });
 
   it('14. an active trade keeps the flatten working however clean the account reads', async () => {

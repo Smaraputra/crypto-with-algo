@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed: a flat coin is confirmed before the follower calls it position gone
+- The venue can show a trade's position flat a few seconds before it reports the fired stop as finished; on 2026-11-27 that order of reads halted `trader-live` for `position_mismatch` on a trade whose stop had fired. `watchTrade` and `protectTrade` now call a flat coin "position gone" only after it has read flat for `mismatchConfirmMs` (4 s, below the reconcile's `settleMs`), kept per trade in the follower's memory; a liquidation still closes at once and a coin held again restarts the wait. The step's wait and the reconcile's both run from the end of the first read to the start of the deciding read on the same passes, so the step decides first unless its venue reads fail or it returns early, in which case the reconcile halts.
+
 ### Fixed: the owner-held live halt reads as held on the trader pages
 - `src/lib/trader/web/health.ts` matches the halt the owner keeps on purpose (demo `position_mismatch` of 2026-11-27 17:46:21 UTC, held until a registered pass) and reports it as a warn line "halted on demo, held" with a muted note instead of down; any other halt still reads as down. `StatusLine` shows the note and heads the line "Nothing needs you" when nothing is down, and `/trader/live` shows "held by the owner" for that halt and drops the stale dry-run description.
 

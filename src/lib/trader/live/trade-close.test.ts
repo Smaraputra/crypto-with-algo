@@ -26,6 +26,7 @@ async function held() {
     config: { ...TRADE_CONFIG_DEFAULTS },
     log: (event, data) => logs.push({ event, data }),
     stepOf: () => 0.01,
+    flatSeenAt: new Map(),
   };
 
   const entryOrder = await venue.marketOrder({
@@ -273,7 +274,7 @@ describe('trade-close', () => {
     expect(store.halted).toBe('liquidated');
   });
 
-  it('7. watchTrade: a position that someone else closed halts as position_mismatch', async () => {
+  it('7. watchTrade: a position that someone else closed halts as position_mismatch only after the coin read flat for mismatchConfirmMs', async () => {
     const { venue, store, deps, trade, tick } = await held();
     await venue.marketOrder({
       symbol: 'BNBUSDT',
@@ -282,10 +283,26 @@ describe('trade-close', () => {
       reduceOnly: true,
       clientOrderId: 'someone-else-order',
     });
+    // +1000 ms: the first flat read is recorded and waited through.
     const snap = tick(1000);
     const res = await watchTrade(deps, trade, snap, false);
-    expect(res.closeCause).toBe('flatten');
+    expect(res).toBe(trade);
+    expect(store.halted).toBeNull();
+    expect(deps.flatSeenAt.get(trade.tradeId)).toBeTypeOf('number');
+
+    // +1000 ms after the first flat read: still waiting, nothing decided.
+    const snapMid = tick(1000);
+    const resMid = await watchTrade(deps, trade, snapMid, false);
+    expect(resMid).toBe(trade);
+    expect(store.halted).toBeNull();
+
+    // +4000 ms after the first flat read: the position is called gone.
+    const snapLate = tick(3000);
+    const resLate = await watchTrade(deps, trade, snapLate, false);
+    expect(resLate.phase).toBe('closing');
+    expect(resLate.closeCause).toBe('flatten');
     expect(store.halted).toBe('position_mismatch');
+    expect(deps.flatSeenAt.has(trade.tradeId)).toBe(false);
 
     const { venue: venue2, store: store2, deps: deps2, trade: trade2, tick: tick2 } = await held();
     await venue2.marketOrder({
@@ -300,6 +317,143 @@ describe('trade-close', () => {
     const res2 = await watchTrade(deps2, trade2, snap2, false);
     expect(res2).toBe(trade2);
     expect(store2.halted).toBeNull();
+  });
+
+  it('7b. watchTrade: a stop that fired but still reports NEW does not halt, and closes stop_fired when the report lands (the false halt of 2026-11-27)', async () => {
+    const { venue, store, deps, trade, tick } = await held();
+    // The venue fills the stop but keeps reporting the algo NEW for a while.
+    venue.lagAlgoFinish(STOP_CLIENT_ALGO_ID);
+    venue.setQuote('BNBUSDT', 97.9, 97.91);
+    const snap = tick(1000);
+    const res = await watchTrade(deps, trade, snap, false);
+    expect(res).toBe(trade);
+    expect(res.phase).toBe('protected');
+    expect(store.halted).toBeNull();
+    expect(deps.flatSeenAt.get(trade.tradeId)).toBeTypeOf('number');
+    expect(venue.callCount('algoOrderByClientId')).toBeGreaterThan(0);
+
+    // The report lands: the next read closes for stop_fired.
+    venue.endAlgoLag(STOP_CLIENT_ALGO_ID);
+    const snap2 = tick(1000);
+    const res2 = await watchTrade(deps, trade, snap2, false);
+    expect(res2.phase).toBe('closing');
+    expect(res2.closeCause).toBe('stop_fired');
+    expect(store.halted).toBeNull();
+    expect(deps.flatSeenAt.has(trade.tradeId)).toBe(false);
+  });
+
+  it('7c. watchTrade: a coin held again restarts the flat wait', async () => {
+    const { venue, store, deps, trade, tick } = await held();
+    await venue.marketOrder({
+      symbol: 'BNBUSDT',
+      side: 'SELL',
+      quantity: 2.8,
+      reduceOnly: true,
+      clientOrderId: 'first-close',
+    });
+    await watchTrade(deps, trade, tick(1000), false);
+    expect(deps.flatSeenAt.has(trade.tradeId)).toBe(true);
+
+    // The position reads held again (the stop still rests, so nothing is decided for it).
+    venue.seedPosition('BNBUSDT', 2.8, 99.5, 28);
+    const resHeld = await watchTrade(deps, trade, tick(1000), false);
+    expect(resHeld).toBe(trade);
+    expect(deps.flatSeenAt.has(trade.tradeId)).toBe(false);
+
+    // Flat again 4000 ms after the first flat read: the wait runs from THIS read, not from the
+    // first one, so this read decides nothing.
+    await venue.marketOrder({
+      symbol: 'BNBUSDT',
+      side: 'SELL',
+      quantity: 2.8,
+      reduceOnly: true,
+      clientOrderId: 'second-close',
+    });
+    const resWait = await watchTrade(deps, trade, tick(3000), false);
+    expect(resWait).toBe(trade);
+    expect(store.halted).toBeNull();
+
+    const resLate = await watchTrade(deps, trade, tick(4000), false);
+    expect(resLate.closeCause).toBe('flatten');
+    expect(store.halted).toBe('position_mismatch');
+  });
+
+  it('7d. watchTrade: an empty flat memory (a restart) restarts the wait', async () => {
+    const { venue, store, deps, trade, tick } = await held();
+    await venue.marketOrder({
+      symbol: 'BNBUSDT',
+      side: 'SELL',
+      quantity: 2.8,
+      reduceOnly: true,
+      clientOrderId: 'someone-else-order',
+    });
+    await watchTrade(deps, trade, tick(1000), false);
+    expect(deps.flatSeenAt.has(trade.tradeId)).toBe(true);
+
+    deps.flatSeenAt = new Map();
+    // 4500 ms after the ORIGINAL first flat read, but the memory is empty: the wait restarts here.
+    const resWait = await watchTrade(deps, trade, tick(4500), false);
+    expect(resWait).toBe(trade);
+    expect(store.halted).toBeNull();
+
+    const resLate = await watchTrade(deps, trade, tick(4000), false);
+    expect(resLate.closeCause).toBe('flatten');
+    expect(store.halted).toBe('position_mismatch');
+  });
+
+  it('7e. watchTrade: the flat wait ends at exactly mismatchConfirmMs', async () => {
+    const { venue, store, deps, trade, tick } = await held();
+    await venue.marketOrder({
+      symbol: 'BNBUSDT',
+      side: 'SELL',
+      quantity: 2.8,
+      reduceOnly: true,
+      clientOrderId: 'someone-else-order',
+    });
+    await watchTrade(deps, trade, tick(1000), false);
+
+    // 3,999 ms after the first flat read: still waiting.
+    const res3999 = await watchTrade(deps, trade, tick(3999), false);
+    expect(res3999).toBe(trade);
+    expect(store.halted).toBeNull();
+
+    // 4,000 ms: the position is called gone.
+    const res4000 = await watchTrade(deps, trade, tick(1), false);
+    expect(res4000.closeCause).toBe('flatten');
+    expect(store.halted).toBe('position_mismatch');
+    expect(deps.flatSeenAt.has(trade.tradeId)).toBe(false);
+  });
+
+  it('7f. watchTrade: the flat wait runs on snapshot times: stamped at the first read\'s end, ended at a deciding read\'s start', async () => {
+    const { venue, store, deps, trade, tick, setClock } = await held();
+    await venue.marketOrder({
+      symbol: 'BNBUSDT',
+      side: 'SELL',
+      quantity: 2.8,
+      reduceOnly: true,
+      clientOrderId: 'someone-else-order',
+    });
+    // A slow first flat read: it started at t and ended 3 s later. The stamp is its end, and
+    // deps.now() running far ahead (the rest of a slow pass) must not move it.
+    const snapFirst = tick(1000);
+    const first: VenueSnapshot = { ...snapFirst, readT: snapFirst.t + 3000 };
+    setClock(snapFirst.t + 60_000);
+    const res = await watchTrade(deps, trade, first, false);
+    expect(res).toBe(trade);
+    expect(deps.flatSeenAt.get(trade.tradeId)).toBe(snapFirst.t + 3000);
+
+    // The deciding reads are measured on their own start times: 3,999 ms after the first read
+    // ended still waits, 4,000 ms decides.
+    const snapMid: VenueSnapshot = { ...venue.snapshot(), t: first.readT + 3999, readT: first.readT + 3999 };
+    const resMid = await watchTrade(deps, trade, snapMid, false);
+    expect(resMid).toBe(trade);
+    expect(store.halted).toBeNull();
+
+    const snapLate: VenueSnapshot = { ...venue.snapshot(), t: first.readT + 4000, readT: first.readT + 4000 };
+    const resLate = await watchTrade(deps, trade, snapLate, false);
+    expect(resLate.closeCause).toBe('flatten');
+    expect(store.halted).toBe('position_mismatch');
+    expect(deps.flatSeenAt.has(trade.tradeId)).toBe(false);
   });
 
   it('8. watchTrade: a stop that was cancelled while the position is held sends the trade back to open, so that the next stop is placed', async () => {
@@ -326,6 +480,7 @@ describe('trade-close', () => {
     tick(1000);
     const snapTwoPositions: VenueSnapshot = {
       t: venue.time,
+      readT: venue.time,
       positions: [
         { symbol: 'BNBUSDT', positionAmt: 2.8, entryPrice: 100, liquidationPrice: 50 },
         { symbol: 'BNBUSDT', positionAmt: -2.8, entryPrice: 100, liquidationPrice: 150 },
@@ -620,6 +775,7 @@ describe('trade-close', () => {
 
     const snapTwoRows: VenueSnapshot = {
       t: venue.time + 1000,
+      readT: venue.time + 1000,
       positions: [
         { symbol: 'BNBUSDT', positionAmt: 2.8, entryPrice: 100, liquidationPrice: 50 },
         { symbol: 'BNBUSDT', positionAmt: -2.8, entryPrice: 100, liquidationPrice: 150 },
@@ -959,6 +1115,7 @@ describe('trade-close', () => {
       config: { ...TRADE_CONFIG_DEFAULTS },
       log: (event, data) => logs.push({ event, data }),
       stepOf: () => 0.01,
+      flatSeenAt: new Map(),
     };
     const long = side === 'long';
     const stopPrice = long ? 98 : 102;

@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { describe, expect, it } from 'vitest';
+import type { VenueSnapshot } from './ports';
 import {
   entrySideOf,
   exitSideOf,
@@ -64,6 +65,7 @@ function createHarness(): Harness {
       logs.push({ event, data });
     },
     stepOf: () => 0.01,
+    flatSeenAt: new Map(),
   };
 
   const plannedTrade = (over: Partial<LiveTradeRecord> = {}): LiveTradeRecord => {
@@ -864,10 +866,24 @@ describe('trade-open', () => {
       h.clock.set(1_003_000);
       const snap = h.venue.snapshot();
 
+      // The first flat read is recorded and waited through; the position is called gone only
+      // after it has read flat for mismatchConfirmMs.
       const res = await protectTrade(h.deps, trade, snap, false);
-      expect(res.phase).toBe('closing');
-      expect(res.closeCause).toBe('flatten');
+      expect(res).toBe(trade);
+      expect(h.store.halted).toBeNull();
+      expect(h.deps.flatSeenAt.get(trade.tradeId)).toBeTypeOf('number');
+
+      h.clock.set(1_006_999);
+      const stillWaiting = await protectTrade(h.deps, trade, h.venue.snapshot(), false);
+      expect(stillWaiting).toBe(trade);
+      expect(h.store.halted).toBeNull();
+
+      h.clock.set(1_007_000);
+      const res2 = await protectTrade(h.deps, trade, h.venue.snapshot(), false);
+      expect(res2.phase).toBe('closing');
+      expect(res2.closeCause).toBe('flatten');
       expect(h.store.halted).toBe('position_mismatch');
+      expect(h.deps.flatSeenAt.has(trade.tradeId)).toBe(false);
     }
 
     // Case C: forceOrders throws
@@ -1257,7 +1273,7 @@ describe('trade-open', () => {
 
   // ---- After the Opus review of 2026-11-21. ----
 
-  it('41. review: a flat read younger than flatSettleMs after the trade opened says nothing: no halt, no forced-order read', async () => {
+  it('41. review: a flat read younger than flatSettleMs starts the wait but never decides', async () => {
     const h = createHarness();
     const trade = h.plannedTrade({ phase: 'open', updatedAt: 1_000_000, entry: { qty: 2.8, avgPrice: 100, t: 1_000_000 } });
     // The venue's position read lags the fill: it still shows nothing.
@@ -1266,11 +1282,54 @@ describe('trade-open', () => {
     expect(res).toBe(trade);
     expect(h.store.halted).toBeNull();
     expect(h.venue.callCount('forceOrders')).toBe(0);
-    // From flatSettleMs on, a flat coin is taken at its word.
+    // The window starts at the first flat read, young or not; the position is called gone once
+    // the coin has read flat for mismatchConfirmMs after it.
+    expect(h.deps.flatSeenAt.get(trade.tradeId)).toBe(1_002_999);
+    expect(h.logs.filter((l) => l.event === 'live_flat_seen')).toHaveLength(1);
+
     h.clock.set(1_003_000);
+    const first = await protectTrade(h.deps, trade, h.venue.snapshot(), false);
+    expect(first).toBe(trade);
+    expect(h.store.halted).toBeNull();
+
+    h.clock.set(1_006_998);
+    const waiting = await protectTrade(h.deps, trade, h.venue.snapshot(), false);
+    expect(waiting).toBe(trade);
+    expect(h.store.halted).toBeNull();
+    expect(h.logs.filter((l) => l.event === 'live_flat_seen')).toHaveLength(1);
+
+    h.clock.set(1_006_999);
     const late = await protectTrade(h.deps, trade, h.venue.snapshot(), false);
     expect(late).toMatchObject({ phase: 'closing', closeCause: 'flatten' });
     expect(h.store.halted).toBe('position_mismatch');
+    expect(h.deps.flatSeenAt.has(trade.tradeId)).toBe(false);
+  });
+
+  it('41b. review: the flat wait runs on snapshot times: stamped at the first read\'s end, ended at a deciding read\'s start', async () => {
+    const h = createHarness();
+    const trade = h.plannedTrade({ phase: 'open', updatedAt: 1_000_000, entry: { qty: 2.8, avgPrice: 100, t: 1_000_000 } });
+    // A slow first flat read: it started at 1_002_999 and ended 3 s later. The stamp is its end,
+    // and deps.now() running far ahead (the rest of a slow pass) must not move it.
+    h.clock.set(1_002_999);
+    const first: VenueSnapshot = { ...h.venue.snapshot(), readT: 1_005_999 };
+    h.clock.set(1_060_000);
+    const res = await protectTrade(h.deps, trade, first, false);
+    expect(res).toBe(trade);
+    expect(h.store.halted).toBeNull();
+    expect(h.deps.flatSeenAt.get(trade.tradeId)).toBe(1_005_999);
+
+    // The deciding reads are measured on their own start times: 3,999 ms after the first read
+    // ended still waits, 4,000 ms decides.
+    const snapMid: VenueSnapshot = { ...h.venue.snapshot(), t: 1_009_998, readT: 1_009_998 };
+    const waiting = await protectTrade(h.deps, trade, snapMid, false);
+    expect(waiting).toBe(trade);
+    expect(h.store.halted).toBeNull();
+
+    const snapLate: VenueSnapshot = { ...h.venue.snapshot(), t: 1_009_999, readT: 1_009_999 };
+    const late = await protectTrade(h.deps, trade, snapLate, false);
+    expect(late).toMatchObject({ phase: 'closing', closeCause: 'flatten' });
+    expect(h.store.halted).toBe('position_mismatch');
+    expect(h.deps.flatSeenAt.has(trade.tradeId)).toBe(false);
   });
 
   it('42. review: settleEntry opens the trade on the position the venue shows only for a sent entry, on a snapshot newer than the send, and on the right side', async () => {

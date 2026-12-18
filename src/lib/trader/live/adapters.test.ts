@@ -366,7 +366,11 @@ describe('adapters unit tests', () => {
 
     const port = venuePort({ venue: 'demo', reads, writes, now });
 
-    (reads.openPositions as ReturnType<typeof vi.fn>).mockResolvedValueOnce([
+    // The position read is slow: the clock moves 1,000 ms while it runs, so `readT` can only be
+    // stamped after the `Promise.all`, not with `t`.
+    (reads.openPositions as ReturnType<typeof vi.fn>).mockImplementationOnce(async () => {
+      tickCount += 10;
+      return [
       {
         symbol: 'BTCUSDT',
         positionSide: 'BOTH',
@@ -403,7 +407,8 @@ describe('adapters unit tests', () => {
         unrealizedProfit: 50,
         notional: 1500,
       },
-    ]);
+    ];
+    });
 
     (reads.openOrders as ReturnType<typeof vi.fn>).mockResolvedValueOnce([
       {
@@ -441,6 +446,8 @@ describe('adapters unit tests', () => {
     const snapshot = await port.readSnapshot();
 
     expect(snapshot.t).toBe(5_000);
+    expect(snapshot.readT).toBe(6_100);
+    expect(snapshot.readT).toBeGreaterThan(snapshot.t);
     expect(reads.openPositions).toHaveBeenCalledTimes(1);
     expect(reads.openPositions).toHaveBeenCalledWith();
     expect(reads.openOrders).toHaveBeenCalledTimes(1);
