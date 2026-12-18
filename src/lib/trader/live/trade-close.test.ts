@@ -290,7 +290,7 @@ describe('trade-close', () => {
     expect(store.halted).toBeNull();
     expect(deps.flatSeenAt.get(trade.tradeId)).toBeTypeOf('number');
 
-    // +2000 ms after the first flat read: still waiting, nothing decided.
+    // +1000 ms after the first flat read: still waiting, nothing decided.
     const snapMid = tick(1000);
     const resMid = await watchTrade(deps, trade, snapMid, false);
     expect(resMid).toBe(trade);
@@ -360,7 +360,8 @@ describe('trade-close', () => {
     expect(resHeld).toBe(trade);
     expect(deps.flatSeenAt.has(trade.tradeId)).toBe(false);
 
-    // Flat again: the wait runs from THIS read, not from the first one 4000 ms ago.
+    // Flat again 4000 ms after the first flat read: the wait runs from THIS read, not from the
+    // first one, so this read decides nothing.
     await venue.marketOrder({
       symbol: 'BNBUSDT',
       side: 'SELL',
@@ -368,7 +369,7 @@ describe('trade-close', () => {
       reduceOnly: true,
       clientOrderId: 'second-close',
     });
-    const resWait = await watchTrade(deps, trade, tick(2000), false);
+    const resWait = await watchTrade(deps, trade, tick(3000), false);
     expect(resWait).toBe(trade);
     expect(store.halted).toBeNull();
 
@@ -390,13 +391,37 @@ describe('trade-close', () => {
     expect(deps.flatSeenAt.has(trade.tradeId)).toBe(true);
 
     deps.flatSeenAt = new Map();
-    const resWait = await watchTrade(deps, trade, tick(3999), false);
+    // 4500 ms after the ORIGINAL first flat read, but the memory is empty: the wait restarts here.
+    const resWait = await watchTrade(deps, trade, tick(4500), false);
     expect(resWait).toBe(trade);
     expect(store.halted).toBeNull();
 
     const resLate = await watchTrade(deps, trade, tick(4000), false);
     expect(resLate.closeCause).toBe('flatten');
     expect(store.halted).toBe('position_mismatch');
+  });
+
+  it('7e. watchTrade: the flat wait ends at exactly mismatchConfirmMs', async () => {
+    const { venue, store, deps, trade, tick } = await held();
+    await venue.marketOrder({
+      symbol: 'BNBUSDT',
+      side: 'SELL',
+      quantity: 2.8,
+      reduceOnly: true,
+      clientOrderId: 'someone-else-order',
+    });
+    await watchTrade(deps, trade, tick(1000), false);
+
+    // 3,999 ms after the first flat read: still waiting.
+    const res3999 = await watchTrade(deps, trade, tick(3999), false);
+    expect(res3999).toBe(trade);
+    expect(store.halted).toBeNull();
+
+    // 4,000 ms: the position is called gone.
+    const res4000 = await watchTrade(deps, trade, tick(1), false);
+    expect(res4000.closeCause).toBe('flatten');
+    expect(store.halted).toBe('position_mismatch');
+    expect(deps.flatSeenAt.has(trade.tradeId)).toBe(false);
   });
 
   it('8. watchTrade: a stop that was cancelled while the position is held sends the trade back to open, so that the next stop is placed', async () => {

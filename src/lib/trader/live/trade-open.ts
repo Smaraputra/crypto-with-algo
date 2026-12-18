@@ -258,15 +258,15 @@ export async function protectTrade(
 
   // 5. Coin is flat
   if (isFlat(deps, snapshot, trade.symbol)) {
+    let firstFlat = deps.flatSeenAt.get(trade.tradeId);
+    if (firstFlat === undefined) {
+      firstFlat = snapshot.t;
+      deps.flatSeenAt.set(trade.tradeId, firstFlat);
+      deps.log('live_flat_seen', { tradeId: trade.tradeId, symbol: trade.symbol });
+    }
     // Right after the fill the venue's position read can lag: a flat read that young says nothing.
     if (snapshot.t - trade.updatedAt < deps.config.flatSettleMs) {
       return trade;
-    }
-    let firstFlat = deps.flatSeenAt.get(trade.tradeId);
-    if (firstFlat === undefined) {
-      firstFlat = deps.now();
-      deps.flatSeenAt.set(trade.tradeId, firstFlat);
-      deps.log('live_flat_seen', { tradeId: trade.tradeId, symbol: trade.symbol });
     }
     let forced;
     try {
@@ -283,7 +283,7 @@ export async function protectTrade(
     }
     // The position is called gone only after the coin has read flat for mismatchConfirmMs: the
     // venue can show it flat a few seconds before it reports the stop that closed it as finished.
-    if (deps.now() - firstFlat < deps.config.mismatchConfirmMs) {
+    if (snapshot.t - firstFlat < deps.config.mismatchConfirmMs) {
       return trade;
     }
     deps.flatSeenAt.delete(trade.tradeId);

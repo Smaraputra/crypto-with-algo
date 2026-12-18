@@ -1281,22 +1281,23 @@ describe('trade-open', () => {
     expect(res).toBe(trade);
     expect(h.store.halted).toBeNull();
     expect(h.venue.callCount('forceOrders')).toBe(0);
-    // From flatSettleMs on the flat read counts, but the position is called gone only after it
-    // has read flat for mismatchConfirmMs.
+    // The window starts at the first flat read, young or not; the position is called gone once
+    // the coin has read flat for mismatchConfirmMs after it.
+    expect(h.deps.flatSeenAt.get(trade.tradeId)).toBe(1_002_999);
+    expect(h.logs.filter((l) => l.event === 'live_flat_seen')).toHaveLength(1);
+
     h.clock.set(1_003_000);
     const first = await protectTrade(h.deps, trade, h.venue.snapshot(), false);
     expect(first).toBe(trade);
     expect(h.store.halted).toBeNull();
-    expect(h.deps.flatSeenAt.get(trade.tradeId)).toBeTypeOf('number');
-    expect(h.logs.filter((l) => l.event === 'live_flat_seen')).toHaveLength(1);
 
-    h.clock.set(1_006_999);
+    h.clock.set(1_006_998);
     const waiting = await protectTrade(h.deps, trade, h.venue.snapshot(), false);
     expect(waiting).toBe(trade);
     expect(h.store.halted).toBeNull();
     expect(h.logs.filter((l) => l.event === 'live_flat_seen')).toHaveLength(1);
 
-    h.clock.set(1_007_000);
+    h.clock.set(1_006_999);
     const late = await protectTrade(h.deps, trade, h.venue.snapshot(), false);
     expect(late).toMatchObject({ phase: 'closing', closeCause: 'flatten' });
     expect(h.store.halted).toBe('position_mismatch');

@@ -115,7 +115,7 @@ export async function watchTrade(
   if (isFlat(deps, snapshot, trade.symbol)) {
     let firstFlat = deps.flatSeenAt.get(trade.tradeId);
     if (firstFlat === undefined) {
-      firstFlat = deps.now();
+      firstFlat = snapshot.t;
       deps.flatSeenAt.set(trade.tradeId, firstFlat);
       deps.log('live_flat_seen', { tradeId: trade.tradeId, symbol: trade.symbol });
     }
@@ -163,7 +163,7 @@ export async function watchTrade(
 
     // The position is called gone only after the coin has read flat for mismatchConfirmMs: the
     // venue can show it flat a few seconds before it reports the fired stop as finished.
-    if (deps.now() - firstFlat < deps.config.mismatchConfirmMs) {
+    if (snapshot.t - firstFlat < deps.config.mismatchConfirmMs) {
       return trade;
     }
     deps.flatSeenAt.delete(trade.tradeId);

@@ -7,7 +7,7 @@ import { describe, expect, it } from 'vitest';
 import type { ParsedVenueFilter } from '@/lib/venue-filters';
 import type { TraderPositionRecord } from '../types';
 import { followerTick } from './follower';
-import { newFollowerMemory, type FollowerStepDeps } from './follower-common';
+import { newFollowerMemory, type FollowerDeps } from './follower-common';
 import { FakePaper, FakeTradeStore, FakeTradeVenue } from './test-support';
 import { TRADE_CONFIG_DEFAULTS } from './trade-common';
 import { LIVE_CONFIG_DEFAULTS } from './types';
@@ -39,7 +39,7 @@ function harness() {
     symbol === 'BNBUSDT' || symbol === 'ETHUSDT'
       ? { symbol, status: 'TRADING', stepSize: 0.01, minQty: 0.01, minNotional: 5, tickSize: 0.01 }
       : undefined;
-  const deps: FollowerStepDeps = {
+  const deps: FollowerDeps = {
     venue,
     store,
     paper,
@@ -50,7 +50,6 @@ function harness() {
     owner: 'instance-a1',
     now: () => clock,
     stepOf: () => 0.01,
-    flatSeenAt: new Map(),
     audit: async () => {},
     log: (event, data) => {
       logs.push({ event, data });

@@ -405,7 +405,7 @@ export class FakeTradeVenue implements FollowerVenuePort {
   private readonly funding: Array<{ symbol: string; income: number; time: number }> = [];
   private readonly failures = new Map<string, unknown[]>();
   private readonly algoLag = new Set<string>();
-  private readonly laggedTriggered = new Set<number>();
+  private readonly laggedTriggered = new Map<number, number>();
   private nextOrderId = 3547374562;
   private nextAlgoId = 1000000296245676;
   private nextFillId = 189228088;
@@ -443,8 +443,10 @@ export class FakeTradeVenue implements FollowerVenuePort {
   endAlgoLag(clientAlgoId: string): void {
     this.algoLag.delete(clientAlgoId);
     const algo = this.algos.find((a) => a.clientAlgoId === clientAlgoId);
-    if (algo && this.laggedTriggered.delete(algo.algoId)) {
+    if (algo && this.laggedTriggered.has(algo.algoId)) {
       algo.algoStatus = 'FINISHED';
+      algo.actualOrderId = this.laggedTriggered.get(algo.algoId) ?? null;
+      this.laggedTriggered.delete(algo.algoId);
     }
   }
   /** Adds a funding payment of a coin (signed: above 0 was received). */
@@ -569,18 +571,21 @@ export class FakeTradeVenue implements FollowerVenuePort {
   private trigger(algo: PortAlgoOrder): void {
     const held = Math.abs(this.positionOf(algo.symbol));
     const closing = algo.side === 'SELL' ? this.positionOf(algo.symbol) > 0 : this.positionOf(algo.symbol) < 0;
-    if (this.algoLag.has(algo.clientAlgoId)) {
-      this.laggedTriggered.add(algo.algoId);
-    } else {
-      algo.algoStatus = 'FINISHED';
-    }
+    let actualOrderId: number;
     if (held > 0 && closing) {
       const q = this.quote(algo.symbol);
       const price = algo.side === 'SELL' ? q.bid : q.ask;
-      algo.actualOrderId = this.fill(algo.symbol, algo.side as 'BUY' | 'SELL', Math.min(held, algo.quantity), price, `algo-${algo.algoId}`, true);
+      actualOrderId = this.fill(algo.symbol, algo.side as 'BUY' | 'SELL', Math.min(held, algo.quantity), price, `algo-${algo.algoId}`, true);
     } else {
       // A reduce-only stop that triggers on a flat coin creates an order that fills nothing.
-      algo.actualOrderId = this.nextOrderId++;
+      actualOrderId = this.nextOrderId++;
+    }
+    if (this.algoLag.has(algo.clientAlgoId)) {
+      // Still reports NEW, so it carries no actualOrderId yet; `endAlgoLag` fills it in.
+      this.laggedTriggered.set(algo.algoId, actualOrderId);
+    } else {
+      algo.algoStatus = 'FINISHED';
+      algo.actualOrderId = actualOrderId;
     }
   }
 

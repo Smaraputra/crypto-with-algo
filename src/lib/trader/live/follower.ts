@@ -509,7 +509,7 @@ export async function followerTick(given: FollowerDeps, memory: FollowerMemory):
   const countedKeys = new Set(counted.map((f) => `${f.kind}|${f.symbol}`));
   for (const key of countedKeys) {
     if (!memory.findings.has(key)) {
-      memory.findings.set(key, deps.now());
+      memory.findings.set(key, snapshot.t);
     }
   }
   for (const key of memory.findings.keys()) {
@@ -521,7 +521,7 @@ export async function followerTick(given: FollowerDeps, memory: FollowerMemory):
   if (state.halted === false) {
     for (const f of counted) {
       const firstSeen = memory.findings.get(`${f.kind}|${f.symbol}`);
-      if (firstSeen !== undefined && deps.now() - firstSeen >= deps.live.settleMs) {
+      if (firstSeen !== undefined && snapshot.t - firstSeen >= deps.live.settleMs) {
         let reason: LiveHaltReason | null = null;
         if (
           f.kind === 'unknown_position' ||
