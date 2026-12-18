@@ -1373,6 +1373,452 @@ export const RESEARCH_CATALOG: readonly ResearchEntry[] = [
   // research-program (newest first)
   // =========================================================================
   {
+    id: 'fast-state-v1',
+    name: 'Fast-state test on the paper rules',
+    family: 'research-program',
+    status: 'rejected',
+    period: 'Run 2026-11-24',
+    summary: 'Pre-registered test of fast 1h readings (F1 sign of 24h return, F2 SuperTrend 10,3 on perp 1h) acting on paper rules T80D, PC90D, and STFD.',
+    steps: [
+      'Tested four variants on T80D and PC90D (V1 entry veto, V2 early exit, V3 both, V4 rebound entry) and V2 early exit on STFD across F1 and F2 (18 trials).',
+      'Evaluated daily net return difference (variant minus base rule) over 2022-07-01 to 2026-06-30 across 10 coins at 14 bps per round trip.',
+      'Required a circular block bootstrap lower bound at level 1 - 0.05/18 above zero and positive mean daily difference in each of the three equal calendar thirds.',
+    ],
+    result: 'NO TRIAL PASSES. Every variant had a lower bound (at 1 - 0.05/18) below zero.',
+    figures: [
+      {
+        label: 'Trials passing',
+        value: 'NO TRIAL PASSES',
+        source: { path: 'scripts/research/fast-state-v1.ts', line: 123 },
+      },
+      {
+        label: 'T80D-V1-F1 mean / lower bound (bps/day)',
+        value: 'mean -1.38, bound -5.11',
+        source: {
+          path: 'scripts/research/fast-state-v1.ts',
+          line: 125,
+          match: 'T80D-V1-F1   mean  -1.38  bound  -5.11',
+        },
+      },
+      {
+        label: 'PC90D-V1-F2 mean / lower bound (bps/day)',
+        value: 'mean +2.87, bound -2.22',
+        source: {
+          path: 'scripts/research/fast-state-v1.ts',
+          line: 134,
+          match: 'PC90D-V1-F2  mean  +2.87  bound  -2.22',
+        },
+      },
+      {
+        label: 'T80D-V2-F1 mean / lower bound (bps/day)',
+        value: 'mean -12.26, bound -17.94',
+        source: {
+          path: 'scripts/research/fast-state-v1.ts',
+          line: 127,
+          match: 'T80D-V2-F1   mean -12.26  bound -17.94',
+        },
+      },
+    ],
+    research: [
+      'Signed by the owner on 2026-11-24 before the run (commit f2769be0).',
+      'Completed in one run with no crash and no rerun.',
+      'The layer is closed for these rules and nothing is promoted to a paper book.',
+    ],
+    references: [
+      {
+        label: 'Fast-state v1 lock and result',
+        path: 'scripts/research/fast-state-v1.ts',
+        date: '2026-11-24',
+      },
+      {
+        label: 'Research trial ledger (fast-state-v1)',
+        path: 'scripts/research/ledger.ts',
+        date: '2026-11-24',
+      },
+    ],
+    runs: [
+      {
+        date: '2026-11-24',
+        label: 'Locked test of 18 fast-state variants across T80D, PC90D, and STFD',
+        commit: 'e725bc86',
+        dataset: 'b4c1a0461ca5',
+        outcome: 'No trial passes.',
+        source: { path: 'scripts/research/fast-state-v1.ts', line: 120 },
+      },
+    ],
+    trials: {
+      count: 18,
+      label: '18 fast-state variants (F1 and F2 across V1 to V4 on T80D and PC90D, plus V2 on STFD)',
+      ledgerAfter: 4535,
+      source: { path: 'scripts/research/ledger.ts', line: 187 },
+    },
+  },
+  {
+    id: 'venue-spread-locked-read',
+    name: 'Binance against Hyperliquid funding spread',
+    family: 'research-program',
+    status: 'rejected',
+    period: 'Run 2026-11-11',
+    summary: 'One locked read of a funding spread rule trading Binance USDT-M perpetuals against Hyperliquid over 2024-07-01 to 2026-07-01.',
+    steps: [
+      'Matched 213 Hyperliquid coins to Binance USDT-M perpetuals and simulated 209 coins across 10 concurrent slots on an 8h decision grid.',
+      'Entered when the 24h trailing funding spread reached 0.0020 (short higher-funding venue, long the other), with locked costs of 0.00185 a side and a 5% maintenance margin on each leg.',
+      'Required annual return on capital of at least 5.0% and a 95% cluster bootstrap lower bound above zero.',
+    ],
+    result: 'FAIL. Annual return on capital was -5.23% (95% cluster interval [-19.21%, +10.18%]) across 909 positions on 160 coins, missing the 5.0% hurdle and positive lower end.',
+    figures: [
+      {
+        label: 'Annual return on capital',
+        value: '-5.23%',
+        source: { path: 'scripts/research/venue-spread-locked.ts', line: 34 },
+      },
+      {
+        label: '95% cluster interval',
+        value: '[-19.21%, +10.18%]',
+        source: { path: 'scripts/research/venue-spread-locked.ts', line: 35 },
+      },
+      {
+        label: 'Positions on coins',
+        value: '909 positions on 160 coins',
+        source: { path: 'scripts/research/venue-spread-locked.ts', line: 35 },
+      },
+      {
+        label: 'Pass threshold',
+        value: '>= 5.0%',
+        source: { path: 'scripts/research/venue-spread-locked.ts', line: 36 },
+      },
+    ],
+    research: [
+      'The lock file `scripts/research/venue-spread-lock.txt` still carries the header "UNSIGNED until the owner signs this exact file". It was NOT edited after approval, because its sha256 (`6baba23f...`) is cited in the ledger and the RESULT block. The owner\'s approval is recorded in the RESULT block of `scripts/research/venue-spread-locked.ts`.',
+      'The 14 scouted cells before the lock were descriptive and added no trials.',
+    ],
+    references: [
+      {
+        label: 'Venue spread forward book simulator and result',
+        path: 'scripts/research/venue-spread-locked.ts',
+        date: '2026-11-11',
+      },
+      {
+        label: 'Venue spread lock v3',
+        path: 'scripts/research/venue-spread-lock.txt',
+        date: '2026-11-11',
+      },
+      {
+        label: 'Research trial ledger (venue-spread-locked-read)',
+        path: 'scripts/research/ledger.ts',
+        date: '2026-11-11',
+      },
+    ],
+    runs: [
+      {
+        date: '2026-11-11',
+        label: 'Locked out-of-sample read of Binance against Hyperliquid funding spread',
+        commit: '42d731b6',
+        outcome: 'FAIL: annual return on capital -5.23%, 95% cluster interval [-19.21%, +10.18%].',
+        source: { path: 'scripts/research/venue-spread-locked.ts', line: 28 },
+      },
+    ],
+    trials: {
+      count: 1,
+      label: 'One frozen rule tested once on 2024-07-01 to 2026-07-01 (14 prior scouted cells descriptive)',
+      ledgerAfter: 2423,
+      source: { path: 'scripts/research/ledger.ts', line: 131 },
+    },
+  },
+  {
+    id: 'round-4',
+    name: 'Round 4: direction models and a volatility forecast',
+    family: 'research-program',
+    status: 'rejected',
+    period: 'Closed 2026-11-06',
+    summary: 'Multi-family evaluation of directional configurations across families A (45), D (9), and B (15 run, 3 withdrawn) plus 9 volatility forecast models in family C on 10 coins.',
+    steps: [
+      'Evaluated 45 family A, 9 family D, and 15 of 18 declared family B directional configurations on development data.',
+      'Evaluated 9 family C volatility forecast models on development data, promoting C_LHAR-X_1h as the single finalist for a holdout H read.',
+      'Ran the one locked holdout H read (02a386b0) for C_LHAR-X_1h, requiring at least 8 of 10 coins to pass all six criteria plus pooled stay-out flags.',
+    ],
+    result: 'None of the directional configurations of families A (45), D (9), and B (15) was promoted (0 of 45 + 9 + 15). The one volatility forecast finalist C_LHAR-X_1h failed its single holdout read: 4 of 10 coins passed every criterion when 8 were needed.',
+    figures: [
+      {
+        label: 'Family A configurations tested',
+        value: '45',
+        source: {
+          path: 'scripts/research/py/records/family_a_result_b011ea1e.json',
+          line: 18,
+          match: '"n_configurations": 45',
+        },
+      },
+      {
+        label: 'Family A reaching items 1 to 3',
+        value: '0',
+        source: {
+          path: 'scripts/research/py/records/family_a_result_b011ea1e.json',
+          line: 20,
+          match: '"reached_items_1_to_3": 0',
+        },
+      },
+      {
+        label: 'Family D configurations tested',
+        value: '9',
+        source: {
+          path: 'scripts/research/py/records/family_d_result_56276796.json',
+          line: 32,
+          match: '"n_configurations": 9',
+        },
+      },
+      {
+        label: 'Family D reaching items 1 to 3',
+        value: '0',
+        source: {
+          path: 'scripts/research/py/records/family_d_result_56276796.json',
+          line: 34,
+          match: '"reached_items_1_to_3": 0',
+        },
+      },
+      {
+        label: 'Family B configurations run (18 declared)',
+        value: '15',
+        source: {
+          path: 'scripts/research/py/records/family_b_result_fefeaf38.json',
+          line: 51,
+          match: '"n_run": 15',
+        },
+      },
+      {
+        label: 'Family B finalists',
+        value: '0 (empty list)',
+        source: {
+          path: 'scripts/research/py/records/family_b_result_fefeaf38.json',
+          line: 128,
+          match: '"finalists": []',
+        },
+      },
+      {
+        label: 'Family C finalist',
+        value: 'C_LHAR-X_1h',
+        source: {
+          path: 'scripts/research/py/records/family_c_result_c8f5849f.json',
+          line: 37,
+        },
+      },
+      {
+        label: 'Holdout H coins passing',
+        value: '4',
+        source: {
+          path: 'scripts/research/py/records/c_holdout_result_02a386b0.json',
+          line: 49,
+          match: '"coins_pass": 4',
+        },
+      },
+      {
+        label: 'Holdout H coins needed',
+        value: '8',
+        source: {
+          path: 'scripts/research/py/records/c_holdout_result_02a386b0.json',
+          line: 50,
+          match: '"coins_needed": 8',
+        },
+      },
+      {
+        label: 'Holdout H pass',
+        value: 'false',
+        source: {
+          path: 'scripts/research/py/records/c_holdout_result_02a386b0.json',
+          line: 47,
+          match: '"h_pass": false',
+        },
+      },
+    ],
+    research: [
+      'Holdout H 5m klines and premium index of the 10 coins are now spent for any later study.',
+      'Observed directional gross means were small against costs: family A CPCV gross -0.737 to 2.14 bps/day against cell mean costs of 5.09 to 30.21 bps/day, family D CPCV gross 0.756 to 2.021 bps/day against cell mean costs of 6.94 to 21.1 bps/day, and family B walk-forward gross -0.199 to 1.665 bps/day for its rules against costs of 0.152 to 15.139 bps/day.',
+      'C_LHAR-X_1h is not promoted, gets no Focus risk panel and no forward record, and Family E did not open.',
+    ],
+    references: [
+      {
+        label: 'Round 4 family A result record',
+        path: 'scripts/research/py/records/family_a_result_b011ea1e.json',
+        date: '2026-11-04',
+      },
+      {
+        label: 'Round 4 family C result record',
+        path: 'scripts/research/py/records/family_c_result_c8f5849f.json',
+        date: '2026-11-04',
+      },
+      {
+        label: 'Round 4 family D result record',
+        path: 'scripts/research/py/records/family_d_result_56276796.json',
+        date: '2026-11-05',
+      },
+      {
+        label: 'Round 4 family B result record',
+        path: 'scripts/research/py/records/family_b_result_fefeaf38.json',
+        date: '2026-11-06',
+      },
+      {
+        label: 'Round 4 family C finalist lock (C_LHAR-X_1h)',
+        path: 'scripts/research/py/records/c_lhar_x_1h_finalist_lock.json',
+        date: '2026-11-06',
+      },
+      {
+        label: 'Round 4 family C holdout H result record',
+        path: 'scripts/research/py/records/c_holdout_result_02a386b0.json',
+        date: '2026-11-06',
+      },
+      {
+        label: 'Research trial ledger (round4-* entries)',
+        path: 'scripts/research/ledger.ts',
+        date: '2026-11-06',
+      },
+    ],
+    runs: [
+      {
+        date: '2026-10-29',
+        label: 'Phase 4 calibration controls (52 control runs)',
+        outcome: 'Recorded control suite outside alpha-bearing trials.',
+        source: { path: 'scripts/research/ledger.ts', line: 61 },
+      },
+      {
+        date: '2026-10-29',
+        label: 'Phase 4 native re-tests (6 rules)',
+        outcome: 'Recorded 6 alpha-bearing native re-tests.',
+        source: { path: 'scripts/research/ledger.ts', line: 68 },
+      },
+      {
+        date: '2026-11-02',
+        label: 'Phase 4 calibration controls re-run at C4 (52 control runs)',
+        outcome: 'Re-ran control suite after a code fix under method lock M.',
+        source: { path: 'scripts/research/ledger.ts', line: 75 },
+      },
+      {
+        date: '2026-11-02',
+        label: 'Phase 4 native re-tests at C4 (6 rules)',
+        outcome: 'Completed remaining re-test budget.',
+        source: { path: 'scripts/research/ledger.ts', line: 82 },
+      },
+      {
+        date: '2026-11-04',
+        label: 'Phase 5 family A directional run (45 configurations)',
+        outcome: '0 of 45 configurations reached items 1 to 3.',
+        source: { path: 'scripts/research/ledger.ts', line: 89 },
+      },
+      {
+        date: '2026-11-04',
+        label: 'Phase 5 family C volatility forecast run (9 configurations)',
+        outcome: 'Selected C_LHAR-X_1h as the single family C finalist.',
+        source: { path: 'scripts/research/ledger.ts', line: 96 },
+      },
+      {
+        date: '2026-11-04',
+        label: 'Phase 5 family C no-refit twin run for C_LHAR-X_1h',
+        outcome: 'Descriptive refit comparison run on development data.',
+        source: { path: 'scripts/research/ledger.ts', line: 103 },
+      },
+      {
+        date: '2026-11-05',
+        label: 'Phase 5 family D directional run (9 configurations)',
+        outcome: '0 of 9 configurations reached items 1 to 3.',
+        source: { path: 'scripts/research/ledger.ts', line: 110 },
+      },
+      {
+        date: '2026-11-06',
+        label: 'Phase 5 family B directional run (15 of 18 declared configurations)',
+        outcome: '0 of 15 configurations reached items 1 to 3; 0 finalists.',
+        source: { path: 'scripts/research/ledger.ts', line: 116 },
+      },
+      {
+        date: '2026-11-06',
+        label: 'Phase 5 family B Tier B noise mini-control (8 controls)',
+        outcome: 'Recorded Tier B control runs outside alpha-bearing trials.',
+        source: { path: 'scripts/research/ledger.ts', line: 123 },
+      },
+      {
+        date: '2026-11-06',
+        label: 'Holdout H read 02a386b0 for finalist C_LHAR-X_1h',
+        image: 'crypto-ops:round4-py-02a386b0',
+        outcome: 'Failed: 4 of 10 coins passed all criteria when 8 were needed.',
+        source: { path: 'scripts/research/py/records/c_holdout_result_02a386b0.json', line: 16 },
+      },
+    ],
+  },
+  {
+    id: 'scalp-s1-r',
+    name: 'Scalping study S1',
+    family: 'research-program',
+    status: 'rejected',
+    period: 'Run 2026-10-29',
+    summary: 'Pre-registered test of 12 1h-context 5m scalping configurations (3 rules x 2 holds x 2 executions) on 10 Binance USDT-M perpetuals over span R.',
+    steps: [
+      'Tested three rules (P1 trend pullback, P2 short-term reversal, P3 flow with trend) at 15m and 60m holds under taker and maker_entry execution over 117 trading days (34,272 5m bars per coin).',
+      'Required a positive net mean per trade, daily-net t of at least 3.0, and at least 3 of 4 monthly net sums positive.',
+      'Reported $100 account simulations at 10x and 50x leverage and break-even forecast correlations per coin (not gated).',
+    ],
+    result: '0 of 12 configurations pass. Every taker configuration had a gross mean below its cost, and every month of every configuration lost.',
+    figures: [
+      {
+        label: 'Configurations passing',
+        value: '0 of 12 pass',
+        source: { path: 'scripts/research/py/scalp/lock.py', line: 92 },
+      },
+      {
+        label: 'P2_15m_taker trades per day',
+        value: '425.3',
+        source: { path: 'scripts/research/py/scalp/lock.py', line: 99 },
+      },
+      {
+        label: 'P2_15m_taker net (bps/trade)',
+        value: '-13.55',
+        source: { path: 'scripts/research/py/scalp/lock.py', line: 99 },
+      },
+      {
+        label: 'P2_15m_taker daily-net t',
+        value: '-36.4',
+        source: { path: 'scripts/research/py/scalp/lock.py', line: 99 },
+      },
+      {
+        label: 'P1_60m_taker net (bps/trade)',
+        value: '-12.63',
+        source: { path: 'scripts/research/py/scalp/lock.py', line: 97 },
+      },
+      {
+        label: 'Break-even correlation (15m taker)',
+        value: '0.46 (DOT) to 0.91 (BNB)',
+        source: { path: 'scripts/research/py/scalp/lock.py', line: 120 },
+      },
+    ],
+    research: [
+      'The study found no support for a scalping paper desk at these trade rates because costs exceeded available edge by an order of magnitude at every hold tested.',
+      'Maker entries filled 91% of the time with negative gross edge (-0.4 to -1.2 bps) due to adverse selection.',
+    ],
+    references: [
+      {
+        label: 'Scalp study S1 lock and result',
+        path: 'scripts/research/py/scalp/lock.py',
+        date: '2026-10-29',
+      },
+      {
+        label: 'Research trial ledger (scalp-s1-r)',
+        path: 'scripts/research/ledger.ts',
+        date: '2026-10-29',
+      },
+    ],
+    runs: [
+      {
+        date: '2026-10-29',
+        label: 'Locked evaluation of 12 scalping configurations on span R',
+        image: 'crypto-ops:round4-py-4d1a819a',
+        outcome: '0 of 12 configurations passed; every month of every configuration lost.',
+        source: { path: 'scripts/research/py/scalp/lock.py', line: 90 },
+      },
+    ],
+    trials: {
+      count: 12,
+      label: '12 scalping configurations (3 rules x 2 holds x 2 executions) on span R',
+      ledgerAfter: 2216,
+      source: { path: 'scripts/research/py/scalp/lock.py', line: 125 },
+    },
+  },
+  {
     id: 'research-snipe',
     name: 'Snipe phase extreme conditions',
     family: 'research-program',
