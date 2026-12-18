@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed: housekeeping from the gap audit of 2026-11-28 (no behaviour change)
+- **Removed `vercel.json`.** Its only content scheduled `/api/cron/monthly-optimization` once a month. The container crontab (`docker/crontab.template`) does not schedule that route, the monthly optimizer is stopped, and no test or document cites the file. The route itself stays.
+- **`.env.example`:** names `BINANCE_ARCHIVE_URL` and `BINANCE_ARCHIVE_LIST_URL` with their code defaults (the app loads this file, so they work). It also says that the `TAPE_*` and the `TRADER_*_TICK_MS` and `TRADER_BINANCE_WS_URL` variables cannot be set from this file, because `docker-compose.server.yml` does not pass them through and those services load no env file.
+- **`openInterest.sumValue` unit documented, not changed.** The live ingest route stores contracts there (the endpoint returns no notional), the archive ingest and the backfill store a notional value. No scorer and no lab reads the field. A code fix would make the field optional in the schema and in `scripts/research/dataset-format.ts`, which the research dataset format and its pinned datasets depend on, so it waits for the owner's decision.
+
 ### Added: four finished studies on the research page (fast-state v1, Round 4, scalp S1, venue spread)
 - **Why:** the gap audit of 2026-11-28 found that the page listed 31 studies and none of these four, all of which failed. A reader would not see that Round 4, the scalping study, the funding spread read and the fast-state test were run and rejected.
 - **What:** four `rejected` entries at the top of the research program group in `src/content/research/catalog.ts` (`fast-state-v1`, `round-4`, `scalp-s1-r`, `venue-spread-locked-read`), each figure traced to its source line. The venue spread entry says why its lock file still reads "UNSIGNED": the file is pinned by a sha256 that the ledger and the result block cite, and the owner's approval is recorded in the result block.
