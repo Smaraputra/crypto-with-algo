@@ -170,7 +170,7 @@ export async function flattenStep(
 
   if (clean) {
     if (memory.flattenCleanAt === null || memory.flattenCleanAt.requestedAt !== R) {
-      memory.flattenCleanAt = { requestedAt: R, t: snapshot.t };
+      memory.flattenCleanAt = { requestedAt: R, t: snapshot.readT };
       return 'working';
     }
     if (snapshot.t - memory.flattenCleanAt.t >= deps.live.settleMs) {

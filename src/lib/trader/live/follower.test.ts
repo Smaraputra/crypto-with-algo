@@ -1128,6 +1128,52 @@ describe('followerTick', () => {
     expect(h.memory.flatSeenAt.has(id)).toBe(false);
   });
 
+  it('24g. a step that throws on a HELD read drops the key, and a later flat read restarts the wait', async () => {
+    const h = createHarness();
+    const id = '24242424-2424-4242-8424-242424242430';
+    await protectedLong(h, id);
+    // Pass A: a flat read records the first sighting.
+    await h.venue.marketOrder({ symbol: 'BNBUSDT', side: 'SELL', quantity: 2.8, reduceOnly: true, clientOrderId: 'someone-else' });
+    await h.tick(1000);
+    const firstSeen = h.memory.flatSeenAt.get(id);
+    expect(firstSeen).toBeTypeOf('number');
+
+    // Pass B: the coin reads held, the paper position is closed, and the close write throws. The
+    // held read drops the wait anyway, so the catch must not keep the old stamp.
+    h.venue.seedPosition('BNBUSDT', 2.8, 100);
+    h.paper.close(id, h.clock.now, 99);
+    const realTransition = h.store.transitionLiveTrade.bind(h.store);
+    h.store.transitionLiveTrade = async (args) => {
+      if (args.patch?.phase === 'closing') throw new Error('store down on the close write');
+      return realTransition(args);
+    };
+    await h.tick(1000);
+    expect(h.logs.some((l) => l.event === 'live_step_failed' && (l.data as { tradeId?: string })?.tradeId === id)).toBe(true);
+    expect(h.memory.flatSeenAt.has(id)).toBe(false);
+
+    // Pass C: flat again while the paper read fails, so the step waits on this read, not on A's.
+    h.store.transitionLiveTrade = realTransition;
+    await h.venue.marketOrder({ symbol: 'BNBUSDT', side: 'SELL', quantity: 2.8, reduceOnly: true, clientOrderId: 'someone-else-2' });
+    const realGetPosition = h.deps.paper.getPosition.bind(h.deps.paper);
+    h.deps.paper.getPosition = async () => {
+      throw new Error('paper down');
+    };
+    await h.tick(1000);
+    expect(h.store.halted).toBeNull();
+    expect(h.memory.flatSeenAt.get(id)).toBe(h.clock.now);
+
+    // The wait runs from C's flat read (the paper read keeps failing, so paper_exit cannot win):
+    // nothing at +3,999, the call at +4,000.
+    await h.tick(3999);
+    expect(h.store.halted).toBeNull();
+    await h.tick(1);
+    const trade = h.store.trade('demo', id);
+    expect(trade).toMatchObject({ phase: 'closing', closeCause: 'flatten' });
+    expect(h.store.halted).toBe('position_mismatch');
+    expect(h.memory.flatSeenAt.has(id)).toBe(false);
+    h.deps.paper.getPosition = realGetPosition;
+  });
+
   it('25. only the boolean false of the halt and the boolean true of the switch let an entry through', async () => {
     for (const set of [
       (h: Harness) => {

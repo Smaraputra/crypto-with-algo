@@ -445,6 +445,32 @@ describe('live flatten', () => {
     expect(res5).toBe('done');
   });
 
+  it('13b. a slow first clean read does not shorten the settle window: the stamp is its end', async () => {
+    const h = setupHarness();
+
+    // The first clean read started at t and finished 3 s later.
+    const raw = await h.venue.readSnapshot();
+    const snap1: VenueSnapshot = { ...raw, readT: raw.t + 3000 };
+    const res1 = await flattenStep(h.deps, h.memory, h.store.state, snap1, []);
+    expect(res1).toBe('working');
+    expect(h.memory.flattenCleanAt).toEqual({ requestedAt: 1_000_000, t: snap1.readT });
+
+    // 5,000 ms after the read STARTED is only 2,000 after it ENDED: still working.
+    h.setClock(raw.t + 5000);
+    const snap2 = await h.venue.readSnapshot();
+    const res2 = await flattenStep(h.deps, h.memory, h.store.state, snap2, []);
+    expect(res2).toBe('working');
+    expect(h.memory.flattenCleanAt).toEqual({ requestedAt: 1_000_000, t: snap1.readT });
+
+    // 8,000 ms after the read started is 5,000 after it ended: done.
+    h.setClock(raw.t + 8000);
+    const snap3 = await h.venue.readSnapshot();
+    const res3 = await flattenStep(h.deps, h.memory, h.store.state, snap3, []);
+    expect(res3).toBe('done');
+    expect(h.store.state.flattenResult).toBe('done');
+    expect(h.memory.flattenCleanAt).toBeNull();
+  });
+
   it('14. an active trade keeps the flatten working however clean the account reads', async () => {
     const h = setupHarness();
     const trade = makeTrade({ phase: 'closing', symbol: 'BNBUSDT' });

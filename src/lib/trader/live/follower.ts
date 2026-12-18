@@ -200,9 +200,12 @@ export async function followerTick(given: FollowerDeps, memory: FollowerMemory):
       steppedPhases.set(trade.tradeId, stepped.phase);
     } catch (err) {
       logStepFailed(deps, trade.tradeId, err);
-      // Its step failed, so its flat-confirm wait keeps running; dropping the key here would let
-      // the reconcile's older first sighting halt first.
-      steppedPhases.set(trade.tradeId, trade.phase);
+      // Its step failed on a flat read, so its flat-confirm wait keeps running; dropping the key
+      // here would let the reconcile's older first sighting halt first. A coin that read held this
+      // pass restarts the wait, so its key drops like it does on any held read.
+      if (isFlat(deps, snapshot, trade.symbol)) {
+        steppedPhases.set(trade.tradeId, trade.phase);
+      }
     }
   }
 
