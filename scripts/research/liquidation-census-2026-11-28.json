@@ -1,0 +1,1540 @@
+{
+  "schema": 1,
+  "input": {
+    "files": [
+      "events-2026-10-08.jsonl.gz",
+      "events-2026-10-09.jsonl.gz",
+      "events-2026-10-10.jsonl.gz",
+      "events-2026-10-11.jsonl.gz",
+      "events-2026-10-12.jsonl.gz",
+      "events-2026-10-13.jsonl.gz",
+      "events-2026-10-14.jsonl.gz",
+      "events-2026-10-15.jsonl.gz",
+      "events-2026-10-16.jsonl.gz",
+      "events-2026-10-17.jsonl.gz",
+      "events-2026-10-18.jsonl.gz",
+      "events-2026-10-19.jsonl.gz",
+      "events-2026-10-20.jsonl.gz",
+      "events-2026-10-21.jsonl.gz",
+      "events-2026-10-22.jsonl.gz",
+      "events-2026-10-23.jsonl.gz",
+      "events-2026-10-24.jsonl.gz",
+      "events-2026-10-25.jsonl.gz",
+      "events-2026-10-26.jsonl.gz",
+      "events-2026-10-27.jsonl.gz",
+      "events-2026-10-28.jsonl.gz",
+      "events-2026-10-29.jsonl.gz",
+      "events-2026-10-30.jsonl.gz",
+      "events-2026-10-31.jsonl.gz",
+      "events-2026-11-01.jsonl.gz",
+      "events-2026-11-02.jsonl.gz",
+      "events-2026-11-03.jsonl.gz",
+      "events-2026-11-04.jsonl.gz",
+      "events-2026-11-05.jsonl.gz",
+      "events-2026-11-06.jsonl.gz",
+      "events-2026-11-07.jsonl.gz",
+      "events-2026-11-08.jsonl.gz",
+      "events-2026-11-09.jsonl.gz",
+      "events-2026-11-10.jsonl.gz",
+      "events-2026-11-11.jsonl.gz",
+      "events-2026-11-12.jsonl.gz",
+      "events-2026-11-13.jsonl.gz",
+      "events-2026-11-14.jsonl.gz",
+      "events-2026-11-15.jsonl.gz",
+      "events-2026-11-16.jsonl.gz",
+      "events-2026-11-17.jsonl.gz",
+      "events-2026-11-18.jsonl.gz",
+      "events-2026-11-19.jsonl.gz",
+      "events-2026-11-20.jsonl.gz",
+      "events-2026-11-21.jsonl.gz",
+      "events-2026-11-22.jsonl.gz",
+      "events-2026-11-23.jsonl.gz",
+      "events-2026-11-24.jsonl.gz",
+      "events-2026-11-25.jsonl.gz",
+      "events-2026-11-26.jsonl.gz",
+      "events-2026-11-27.jsonl.gz",
+      "events-2026-11-28.jsonl.gz"
+    ],
+    "rows": 2269834,
+    "invalidRows": 0,
+    "duplicateRows": 0,
+    "firstTradeTime": "2026-10-08T01:07:51.197Z",
+    "lastTradeTime": "2026-11-28T23:59:02.230Z",
+    "spanDays": 51.95
+  },
+  "classes": {
+    "coin_m": 18829,
+    "other": 3808,
+    "usdc": 49722,
+    "usdt": 2197475
+  },
+  "statuses": {
+    "FILLED": 2269834
+  },
+  "orderTypes": {
+    "LIMIT/IOC": 2269834
+  },
+  "judged": {
+    "rows": 2197475,
+    "usd": 10058105038.76,
+    "sellRows": 1494135,
+    "sellUsd": 7348653991.41,
+    "buyRows": 703340,
+    "buyUsd": 2709451047.35,
+    "symbols": 774
+  },
+  "coverage": {
+    "gapFile": true,
+    "gaps": 276,
+    "invalidGapRows": 0,
+    "openGaps": 0,
+    "byReason": {
+      "closed": {
+        "gaps": 134,
+        "ms": 317354
+      },
+      "process-start": {
+        "gaps": 8,
+        "ms": 2170720
+      },
+      "shutdown": {
+        "gaps": 128,
+        "ms": 1599088
+      },
+      "stale": {
+        "gaps": 6,
+        "ms": 749078
+      }
+    },
+    "gapMs": 4836240,
+    "spanMs": 4488671033,
+    "coveredShare": 0.998923,
+    "longest": [
+      {
+        "start": "2026-10-18T17:31:52.415Z",
+        "minutes": 26.86,
+        "reason": "process-start",
+        "open": false
+      },
+      {
+        "start": "2026-10-14T15:42:20.336Z",
+        "minutes": 4.05,
+        "reason": "stale: no message for 68 s",
+        "open": false
+      },
+      {
+        "start": "2026-10-24T15:32:17.195Z",
+        "minutes": 3.16,
+        "reason": "stale: no message for 106 s",
+        "open": false
+      },
+      {
+        "start": "2026-11-14T02:59:26.302Z",
+        "minutes": 2.03,
+        "reason": "process-start",
+        "open": false
+      },
+      {
+        "start": "2026-10-11T01:59:28.414Z",
+        "minutes": 1.91,
+        "reason": "process-start",
+        "open": false
+      },
+      {
+        "start": "2026-11-15T02:59:49.166Z",
+        "minutes": 1.72,
+        "reason": "process-start",
+        "open": false
+      },
+      {
+        "start": "2026-11-26T02:59:46.779Z",
+        "minutes": 1.55,
+        "reason": "process-start",
+        "open": false
+      },
+      {
+        "start": "2026-10-24T15:38:35.453Z",
+        "minutes": 1.54,
+        "reason": "stale: no message for 91 s",
+        "open": false
+      },
+      {
+        "start": "2026-10-15T01:59:40.343Z",
+        "minutes": 1.38,
+        "reason": "process-start",
+        "open": false
+      },
+      {
+        "start": "2026-10-18T14:19:54.126Z",
+        "minutes": 1.34,
+        "reason": "stale: no message for 60 s",
+        "open": false
+      }
+    ]
+  },
+  "daily": [
+    {
+      "day": "2026-10-08",
+      "rows": 65555,
+      "usd": 479047086.35,
+      "sellUsd": 420478129.43,
+      "buyUsd": 58568956.92,
+      "symbols": 741
+    },
+    {
+      "day": "2026-10-09",
+      "rows": 30210,
+      "usd": 69954166.19,
+      "sellUsd": 29604273.13,
+      "buyUsd": 40349893.06,
+      "symbols": 657
+    },
+    {
+      "day": "2026-10-10",
+      "rows": 25179,
+      "usd": 35263458.94,
+      "sellUsd": 12991440.62,
+      "buyUsd": 22272018.32,
+      "symbols": 544
+    },
+    {
+      "day": "2026-10-11",
+      "rows": 27454,
+      "usd": 74596369.79,
+      "sellUsd": 27553963.21,
+      "buyUsd": 47042406.58,
+      "symbols": 556
+    },
+    {
+      "day": "2026-10-12",
+      "rows": 52753,
+      "usd": 257507362.39,
+      "sellUsd": 218041278.23,
+      "buyUsd": 39466084.16,
+      "symbols": 725
+    },
+    {
+      "day": "2026-10-13",
+      "rows": 49925,
+      "usd": 212059801.95,
+      "sellUsd": 154579080.62,
+      "buyUsd": 57480721.33,
+      "symbols": 735
+    },
+    {
+      "day": "2026-10-14",
+      "rows": 45592,
+      "usd": 179991078.99,
+      "sellUsd": 148614763.79,
+      "buyUsd": 31376315.2,
+      "symbols": 742
+    },
+    {
+      "day": "2026-10-15",
+      "rows": 65161,
+      "usd": 411432736.79,
+      "sellUsd": 342243653.8,
+      "buyUsd": 69189082.99,
+      "symbols": 745
+    },
+    {
+      "day": "2026-10-16",
+      "rows": 35780,
+      "usd": 147805622.01,
+      "sellUsd": 90772551.66,
+      "buyUsd": 57033070.34,
+      "symbols": 709
+    },
+    {
+      "day": "2026-10-17",
+      "rows": 43879,
+      "usd": 153570189.74,
+      "sellUsd": 112310766.45,
+      "buyUsd": 41259423.29,
+      "symbols": 737
+    },
+    {
+      "day": "2026-10-18",
+      "rows": 43926,
+      "usd": 135079811.61,
+      "sellUsd": 90043519.99,
+      "buyUsd": 45036291.62,
+      "symbols": 741
+    },
+    {
+      "day": "2026-10-19",
+      "rows": 26211,
+      "usd": 81110163.2,
+      "sellUsd": 29072537.11,
+      "buyUsd": 52037626.09,
+      "symbols": 669
+    },
+    {
+      "day": "2026-10-20",
+      "rows": 33043,
+      "usd": 164676159.23,
+      "sellUsd": 74250771.45,
+      "buyUsd": 90425387.78,
+      "symbols": 658
+    },
+    {
+      "day": "2026-10-21",
+      "rows": 36249,
+      "usd": 117624025.66,
+      "sellUsd": 36138914.84,
+      "buyUsd": 81485110.82,
+      "symbols": 677
+    },
+    {
+      "day": "2026-10-22",
+      "rows": 42272,
+      "usd": 181011605.02,
+      "sellUsd": 163714844.23,
+      "buyUsd": 17296760.79,
+      "symbols": 723
+    },
+    {
+      "day": "2026-10-23",
+      "rows": 72957,
+      "usd": 239981880.25,
+      "sellUsd": 169294349.96,
+      "buyUsd": 70687530.29,
+      "symbols": 748
+    },
+    {
+      "day": "2026-10-24",
+      "rows": 48995,
+      "usd": 242605752.94,
+      "sellUsd": 208648752.95,
+      "buyUsd": 33956999.98,
+      "symbols": 724
+    },
+    {
+      "day": "2026-10-25",
+      "rows": 29683,
+      "usd": 60089320.42,
+      "sellUsd": 40281023.88,
+      "buyUsd": 19808296.53,
+      "symbols": 570
+    },
+    {
+      "day": "2026-10-26",
+      "rows": 33957,
+      "usd": 80038109,
+      "sellUsd": 47822546.37,
+      "buyUsd": 32215562.64,
+      "symbols": 670
+    },
+    {
+      "day": "2026-10-27",
+      "rows": 28523,
+      "usd": 69168921.09,
+      "sellUsd": 22743787.67,
+      "buyUsd": 46425133.42,
+      "symbols": 632
+    },
+    {
+      "day": "2026-10-28",
+      "rows": 29491,
+      "usd": 103328219.18,
+      "sellUsd": 36191289.52,
+      "buyUsd": 67136929.66,
+      "symbols": 664
+    },
+    {
+      "day": "2026-10-29",
+      "rows": 67715,
+      "usd": 470337694.56,
+      "sellUsd": 403665178.95,
+      "buyUsd": 66672515.62,
+      "symbols": 739
+    },
+    {
+      "day": "2026-10-30",
+      "rows": 59256,
+      "usd": 386735743.08,
+      "sellUsd": 313719236.6,
+      "buyUsd": 73016506.48,
+      "symbols": 752
+    },
+    {
+      "day": "2026-10-31",
+      "rows": 21303,
+      "usd": 26588011.53,
+      "sellUsd": 13037828.95,
+      "buyUsd": 13550182.58,
+      "symbols": 572
+    },
+    {
+      "day": "2026-11-01",
+      "rows": 23283,
+      "usd": 46007117.71,
+      "sellUsd": 26031403.06,
+      "buyUsd": 19975714.65,
+      "symbols": 569
+    },
+    {
+      "day": "2026-11-02",
+      "rows": 40751,
+      "usd": 170381386.12,
+      "sellUsd": 135971929,
+      "buyUsd": 34409457.11,
+      "symbols": 740
+    },
+    {
+      "day": "2026-11-03",
+      "rows": 25382,
+      "usd": 80703700.68,
+      "sellUsd": 45946299.9,
+      "buyUsd": 34757400.78,
+      "symbols": 670
+    },
+    {
+      "day": "2026-11-04",
+      "rows": 51616,
+      "usd": 341180598.56,
+      "sellUsd": 161193232.84,
+      "buyUsd": 179987365.72,
+      "symbols": 756
+    },
+    {
+      "day": "2026-11-05",
+      "rows": 92798,
+      "usd": 545247433.99,
+      "sellUsd": 493532328.35,
+      "buyUsd": 51715105.64,
+      "symbols": 756
+    },
+    {
+      "day": "2026-11-06",
+      "rows": 33292,
+      "usd": 91155331.94,
+      "sellUsd": 55453865.39,
+      "buyUsd": 35701466.55,
+      "symbols": 659
+    },
+    {
+      "day": "2026-11-07",
+      "rows": 21035,
+      "usd": 34477177.46,
+      "sellUsd": 25970707.24,
+      "buyUsd": 8506470.22,
+      "symbols": 568
+    },
+    {
+      "day": "2026-11-08",
+      "rows": 49406,
+      "usd": 231800824.59,
+      "sellUsd": 198471354.03,
+      "buyUsd": 33329470.56,
+      "symbols": 692
+    },
+    {
+      "day": "2026-11-09",
+      "rows": 35631,
+      "usd": 119070724.42,
+      "sellUsd": 75316210.58,
+      "buyUsd": 43754513.84,
+      "symbols": 663
+    },
+    {
+      "day": "2026-11-10",
+      "rows": 39005,
+      "usd": 177988564.89,
+      "sellUsd": 139471030.95,
+      "buyUsd": 38517533.95,
+      "symbols": 712
+    },
+    {
+      "day": "2026-11-11",
+      "rows": 36571,
+      "usd": 128496303.62,
+      "sellUsd": 76496464.18,
+      "buyUsd": 51999839.44,
+      "symbols": 688
+    },
+    {
+      "day": "2026-11-12",
+      "rows": 36456,
+      "usd": 149492325.66,
+      "sellUsd": 123890108.97,
+      "buyUsd": 25602216.69,
+      "symbols": 694
+    },
+    {
+      "day": "2026-11-13",
+      "rows": 48155,
+      "usd": 382273443.06,
+      "sellUsd": 312743871.37,
+      "buyUsd": 69529571.69,
+      "symbols": 732
+    },
+    {
+      "day": "2026-11-14",
+      "rows": 87389,
+      "usd": 498538589.8,
+      "sellUsd": 460408920.89,
+      "buyUsd": 38129668.91,
+      "symbols": 756
+    },
+    {
+      "day": "2026-11-15",
+      "rows": 32307,
+      "usd": 160367241.31,
+      "sellUsd": 90467513.9,
+      "buyUsd": 69899727.41,
+      "symbols": 651
+    },
+    {
+      "day": "2026-11-16",
+      "rows": 34977,
+      "usd": 107091388.33,
+      "sellUsd": 61269208.52,
+      "buyUsd": 45822179.81,
+      "symbols": 673
+    },
+    {
+      "day": "2026-11-17",
+      "rows": 39380,
+      "usd": 154946201.23,
+      "sellUsd": 98015784.58,
+      "buyUsd": 56930416.65,
+      "symbols": 718
+    },
+    {
+      "day": "2026-11-18",
+      "rows": 35696,
+      "usd": 134831797.49,
+      "sellUsd": 106248994.21,
+      "buyUsd": 28582803.28,
+      "symbols": 749
+    },
+    {
+      "day": "2026-11-19",
+      "rows": 42539,
+      "usd": 216544512.42,
+      "sellUsd": 173152785.1,
+      "buyUsd": 43391727.32,
+      "symbols": 725
+    },
+    {
+      "day": "2026-11-20",
+      "rows": 88507,
+      "usd": 609667158.23,
+      "sellUsd": 553519280.55,
+      "buyUsd": 56147877.68,
+      "symbols": 767
+    },
+    {
+      "day": "2026-11-21",
+      "rows": 38864,
+      "usd": 267942855.27,
+      "sellUsd": 127252020.94,
+      "buyUsd": 140690834.33,
+      "symbols": 763
+    },
+    {
+      "day": "2026-11-22",
+      "rows": 28663,
+      "usd": 96246755.21,
+      "sellUsd": 30344218.84,
+      "buyUsd": 65902536.38,
+      "symbols": 597
+    },
+    {
+      "day": "2026-11-23",
+      "rows": 36360,
+      "usd": 182855742.44,
+      "sellUsd": 91900178.54,
+      "buyUsd": 90955563.9,
+      "symbols": 672
+    },
+    {
+      "day": "2026-11-24",
+      "rows": 38492,
+      "usd": 149929202.16,
+      "sellUsd": 112200852.08,
+      "buyUsd": 37728350.08,
+      "symbols": 697
+    },
+    {
+      "day": "2026-11-25",
+      "rows": 52089,
+      "usd": 253348204.58,
+      "sellUsd": 166472063.93,
+      "buyUsd": 86876140.65,
+      "symbols": 737
+    },
+    {
+      "day": "2026-11-26",
+      "rows": 26293,
+      "usd": 79594201.57,
+      "sellUsd": 29409238.42,
+      "buyUsd": 50184963.16,
+      "symbols": 562
+    },
+    {
+      "day": "2026-11-27",
+      "rows": 36770,
+      "usd": 192696322.83,
+      "sellUsd": 110504956.13,
+      "buyUsd": 82191366.69,
+      "symbols": 678
+    },
+    {
+      "day": "2026-11-28",
+      "rows": 30699,
+      "usd": 75626643.3,
+      "sellUsd": 61184685.53,
+      "buyUsd": 14441957.77,
+      "symbols": 643
+    }
+  ],
+  "dailySummary": {
+    "rows": {
+      "n": 52,
+      "min": 21035,
+      "max": 92798,
+      "q": {
+        "p10": 26219.2,
+        "p25": 30576.75,
+        "p50": 36670.5,
+        "p75": 49097.75,
+        "p90": 65515.6,
+        "p99": 90609.59000000001
+      }
+    },
+    "usd": {
+      "n": 52,
+      "min": 26588011.53,
+      "max": 609667158.23,
+      "q": {
+        "p10": 69247445.6,
+        "p25": 88644039.75,
+        "p50": 154258195.48,
+        "p75": 240637848.43,
+        "p90": 408963037.42,
+        "p99": 576813098.87
+      }
+    }
+  },
+  "sizes": {
+    "usd": {
+      "n": 2197475,
+      "min": 0,
+      "max": 51708030.84,
+      "q": {
+        "p10": 10.64,
+        "p25": 47.08,
+        "p50": 254.3,
+        "p75": 1281.52,
+        "p90": 4843.83,
+        "p99": 65490.48
+      }
+    },
+    "atLeast10k": 113189,
+    "atLeast100k": 14173,
+    "atLeast1m": 593
+  },
+  "topSymbols": [
+    {
+      "symbol": "BTCUSDT",
+      "rows": 62467,
+      "usd": 2660774160.38,
+      "sellShareUsd": 0.6981
+    },
+    {
+      "symbol": "ETHUSDT",
+      "rows": 59942,
+      "usd": 2242805870.26,
+      "sellShareUsd": 0.7
+    },
+    {
+      "symbol": "SOLUSDT",
+      "rows": 30241,
+      "usd": 384954733.58,
+      "sellShareUsd": 0.7765
+    },
+    {
+      "symbol": "ZECUSDT",
+      "rows": 45349,
+      "usd": 301611438.59,
+      "sellShareUsd": 0.6018
+    },
+    {
+      "symbol": "SOXLUSDT",
+      "rows": 32744,
+      "usd": 296057118.88,
+      "sellShareUsd": 0.7623
+    },
+    {
+      "symbol": "SNDKUSDT",
+      "rows": 27672,
+      "usd": 239354015.32,
+      "sellShareUsd": 0.8057
+    },
+    {
+      "symbol": "XAUUSDT",
+      "rows": 21068,
+      "usd": 224735121.93,
+      "sellShareUsd": 0.8751
+    },
+    {
+      "symbol": "XAGUSDT",
+      "rows": 10628,
+      "usd": 165834588.49,
+      "sellShareUsd": 0.9349
+    },
+    {
+      "symbol": "XRPUSDT",
+      "rows": 25105,
+      "usd": 165719932.8,
+      "sellShareUsd": 0.8357
+    },
+    {
+      "symbol": "NEARUSDT",
+      "rows": 20368,
+      "usd": 124047194.91,
+      "sellShareUsd": 0.7351
+    },
+    {
+      "symbol": "HYPEUSDT",
+      "rows": 14599,
+      "usd": 120506522,
+      "sellShareUsd": 0.8498
+    },
+    {
+      "symbol": "KORUUSDT",
+      "rows": 14738,
+      "usd": 95896743.81,
+      "sellShareUsd": 0.8377
+    },
+    {
+      "symbol": "DOGEUSDT",
+      "rows": 12225,
+      "usd": 89394725.15,
+      "sellShareUsd": 0.8596
+    },
+    {
+      "symbol": "1000PEPEUSDT",
+      "rows": 20139,
+      "usd": 86988764.47,
+      "sellShareUsd": 0.6617
+    },
+    {
+      "symbol": "NVDAUSDT",
+      "rows": 13018,
+      "usd": 81719226.35,
+      "sellShareUsd": 0.8667
+    },
+    {
+      "symbol": "BNBUSDT",
+      "rows": 11823,
+      "usd": 80342657.55,
+      "sellShareUsd": 0.877
+    },
+    {
+      "symbol": "CLUSDT",
+      "rows": 6948,
+      "usd": 67391069.93,
+      "sellShareUsd": 0.4007
+    },
+    {
+      "symbol": "SKHYNIXUSDT",
+      "rows": 9606,
+      "usd": 65724968.83,
+      "sellShareUsd": 0.8729
+    },
+    {
+      "symbol": "MUUSDT",
+      "rows": 9094,
+      "usd": 64592159.44,
+      "sellShareUsd": 0.9042
+    },
+    {
+      "symbol": "SPCXUSDT",
+      "rows": 8945,
+      "usd": 60158050.11,
+      "sellShareUsd": 0.8663
+    },
+    {
+      "symbol": "WLDUSDT",
+      "rows": 12107,
+      "usd": 49916689.27,
+      "sellShareUsd": 0.8228
+    },
+    {
+      "symbol": "ENAUSDT",
+      "rows": 11367,
+      "usd": 49243436.24,
+      "sellShareUsd": 0.798
+    },
+    {
+      "symbol": "JCTUSDT",
+      "rows": 66330,
+      "usd": 48715916.8,
+      "sellShareUsd": 0.4831
+    },
+    {
+      "symbol": "SUIUSDT",
+      "rows": 11029,
+      "usd": 47682873.33,
+      "sellShareUsd": 0.8615
+    },
+    {
+      "symbol": "SOXSUSDT",
+      "rows": 8090,
+      "usd": 46331842.04,
+      "sellShareUsd": 0.3001
+    },
+    {
+      "symbol": "SNXXUSDT",
+      "rows": 9009,
+      "usd": 45792855.12,
+      "sellShareUsd": 0.855
+    },
+    {
+      "symbol": "UNIUSDT",
+      "rows": 8801,
+      "usd": 44482585.95,
+      "sellShareUsd": 0.8578
+    },
+    {
+      "symbol": "BZUSDT",
+      "rows": 4103,
+      "usd": 41478525.21,
+      "sellShareUsd": 0.3406
+    },
+    {
+      "symbol": "SKHYUSDT",
+      "rows": 3807,
+      "usd": 38744573.21,
+      "sellShareUsd": 0.8646
+    },
+    {
+      "symbol": "PUMPUSDT",
+      "rows": 9618,
+      "usd": 37593112.48,
+      "sellShareUsd": 0.7812
+    }
+  ],
+  "top10UsdShare": 0.6767,
+  "signalCoins": [
+    {
+      "symbol": "BTCUSDT",
+      "rows": 62467,
+      "usd": 2660774160.38,
+      "medianUsd": 2905.3,
+      "p90Usd": 67963.47,
+      "maxUsd": 51708030.84
+    },
+    {
+      "symbol": "ETHUSDT",
+      "rows": 59942,
+      "usd": 2242805870.26,
+      "medianUsd": 1942.61,
+      "p90Usd": 51956.51,
+      "maxUsd": 17812890
+    },
+    {
+      "symbol": "BNBUSDT",
+      "rows": 11823,
+      "usd": 80342657.55,
+      "medianUsd": 465.61,
+      "p90Usd": 9933.16,
+      "maxUsd": 786211.78
+    },
+    {
+      "symbol": "SOLUSDT",
+      "rows": 30241,
+      "usd": 384954733.58,
+      "medianUsd": 959.86,
+      "p90Usd": 21653.46,
+      "maxUsd": 2748128.7
+    },
+    {
+      "symbol": "XRPUSDT",
+      "rows": 25105,
+      "usd": 165719932.8,
+      "medianUsd": 492.12,
+      "p90Usd": 13909.28,
+      "maxUsd": 661300
+    },
+    {
+      "symbol": "ADAUSDT",
+      "rows": 8932,
+      "usd": 33060480.82,
+      "medianUsd": 465.66,
+      "p90Usd": 9261.18,
+      "maxUsd": 309944.28
+    },
+    {
+      "symbol": "DOGEUSDT",
+      "rows": 12225,
+      "usd": 89394725.15,
+      "medianUsd": 493.02,
+      "p90Usd": 14051.11,
+      "maxUsd": 750448.9
+    },
+    {
+      "symbol": "AVAXUSDT",
+      "rows": 6459,
+      "usd": 35455438.54,
+      "medianUsd": 736.23,
+      "p90Usd": 12829.24,
+      "maxUsd": 358478.36
+    },
+    {
+      "symbol": "DOTUSDT",
+      "rows": 5372,
+      "usd": 14820007.56,
+      "medianUsd": 356.03,
+      "p90Usd": 6839.97,
+      "maxUsd": 289422.34
+    },
+    {
+      "symbol": "LINKUSDT",
+      "rows": 6369,
+      "usd": 29284592.9,
+      "medianUsd": 519.74,
+      "p90Usd": 8794.22,
+      "maxUsd": 203896.98
+    }
+  ],
+  "hours": [
+    {
+      "hour": 0,
+      "rows": 98813,
+      "usd": 418159079.26
+    },
+    {
+      "hour": 1,
+      "rows": 88461,
+      "usd": 431879030.59
+    },
+    {
+      "hour": 2,
+      "rows": 112412,
+      "usd": 609444289.22
+    },
+    {
+      "hour": 3,
+      "rows": 89524,
+      "usd": 469842114.54
+    },
+    {
+      "hour": 4,
+      "rows": 59974,
+      "usd": 174153541.01
+    },
+    {
+      "hour": 5,
+      "rows": 70175,
+      "usd": 232705234.1
+    },
+    {
+      "hour": 6,
+      "rows": 68998,
+      "usd": 185966644.67
+    },
+    {
+      "hour": 7,
+      "rows": 67298,
+      "usd": 185392261.6
+    },
+    {
+      "hour": 8,
+      "rows": 66879,
+      "usd": 178986837.49
+    },
+    {
+      "hour": 9,
+      "rows": 72217,
+      "usd": 199453835.81
+    },
+    {
+      "hour": 10,
+      "rows": 65342,
+      "usd": 136603215.31
+    },
+    {
+      "hour": 11,
+      "rows": 68593,
+      "usd": 211828810.41
+    },
+    {
+      "hour": 12,
+      "rows": 80044,
+      "usd": 300097581.15
+    },
+    {
+      "hour": 13,
+      "rows": 104693,
+      "usd": 506290150.58
+    },
+    {
+      "hour": 14,
+      "rows": 162965,
+      "usd": 1059534461.24
+    },
+    {
+      "hour": 15,
+      "rows": 219885,
+      "usd": 1413758727
+    },
+    {
+      "hour": 16,
+      "rows": 127376,
+      "usd": 503953165.83
+    },
+    {
+      "hour": 17,
+      "rows": 101428,
+      "usd": 444049539.68
+    },
+    {
+      "hour": 18,
+      "rows": 67371,
+      "usd": 209695602.04
+    },
+    {
+      "hour": 19,
+      "rows": 97893,
+      "usd": 388375156.42
+    },
+    {
+      "hour": 20,
+      "rows": 99397,
+      "usd": 601495208.65
+    },
+    {
+      "hour": 21,
+      "rows": 88955,
+      "usd": 582049525.71
+    },
+    {
+      "hour": 22,
+      "rows": 59242,
+      "usd": 294907168.95
+    },
+    {
+      "hour": 23,
+      "rows": 59540,
+      "usd": 319483857.5
+    }
+  ],
+  "weekdays": [
+    {
+      "weekday": 0,
+      "rows": 260640,
+      "usd": 998054875.89
+    },
+    {
+      "weekday": 1,
+      "rows": 253750,
+      "usd": 1009472551.23
+    },
+    {
+      "weekday": 2,
+      "rows": 287304,
+      "usd": 1258800228.08
+    },
+    {
+      "weekday": 3,
+      "rows": 438789,
+      "usd": 2532707596.37
+    },
+    {
+      "weekday": 4,
+      "rows": 404927,
+      "usd": 2120269667.58
+    },
+    {
+      "weekday": 5,
+      "rows": 317343,
+      "usd": 1334612678.98
+    },
+    {
+      "weekday": 6,
+      "rows": 234722,
+      "usd": 804187440.63
+    }
+  ],
+  "latency": {
+    "receivedMinusEvent": {
+      "n": 2269834,
+      "min": 32,
+      "max": 151799,
+      "q": {
+        "p10": 111,
+        "p25": 114,
+        "p50": 128,
+        "p75": 384.75,
+        "p90": 4282,
+        "p99": 42241.33999999985
+      }
+    },
+    "eventMinusTrade": {
+      "n": 2269834,
+      "min": 2,
+      "max": 77298,
+      "q": {
+        "p10": 928,
+        "p25": 1003,
+        "p50": 1005,
+        "p75": 1007,
+        "p90": 1009,
+        "p99": 2114
+      }
+    },
+    "negativeReceived": 0,
+    "over1s": 418995,
+    "over10s": 139676,
+    "byDay": [
+      {
+        "day": "2026-10-08",
+        "rows": 68820,
+        "over1s": 24678,
+        "over10s": 8921
+      },
+      {
+        "day": "2026-10-09",
+        "rows": 30628,
+        "over1s": 3206,
+        "over10s": 582
+      },
+      {
+        "day": "2026-10-10",
+        "rows": 25478,
+        "over1s": 1548,
+        "over10s": 284
+      },
+      {
+        "day": "2026-10-11",
+        "rows": 28044,
+        "over1s": 3930,
+        "over10s": 465
+      },
+      {
+        "day": "2026-10-12",
+        "rows": 54488,
+        "over1s": 12734,
+        "over10s": 2635
+      },
+      {
+        "day": "2026-10-13",
+        "rows": 51273,
+        "over1s": 14503,
+        "over10s": 1204
+      },
+      {
+        "day": "2026-10-14",
+        "rows": 46561,
+        "over1s": 12556,
+        "over10s": 5441
+      },
+      {
+        "day": "2026-10-15",
+        "rows": 67440,
+        "over1s": 5715,
+        "over10s": 69
+      },
+      {
+        "day": "2026-10-16",
+        "rows": 36693,
+        "over1s": 1516,
+        "over10s": 87
+      },
+      {
+        "day": "2026-10-17",
+        "rows": 44733,
+        "over1s": 6145,
+        "over10s": 176
+      },
+      {
+        "day": "2026-10-18",
+        "rows": 45028,
+        "over1s": 1161,
+        "over10s": 79
+      },
+      {
+        "day": "2026-10-19",
+        "rows": 26711,
+        "over1s": 1582,
+        "over10s": 28
+      },
+      {
+        "day": "2026-10-20",
+        "rows": 33821,
+        "over1s": 1501,
+        "over10s": 45
+      },
+      {
+        "day": "2026-10-21",
+        "rows": 36995,
+        "over1s": 1301,
+        "over10s": 17
+      },
+      {
+        "day": "2026-10-22",
+        "rows": 43465,
+        "over1s": 970,
+        "over10s": 12
+      },
+      {
+        "day": "2026-10-23",
+        "rows": 74387,
+        "over1s": 23023,
+        "over10s": 3519
+      },
+      {
+        "day": "2026-10-24",
+        "rows": 50565,
+        "over1s": 5955,
+        "over10s": 0
+      },
+      {
+        "day": "2026-10-25",
+        "rows": 30133,
+        "over1s": 219,
+        "over10s": 0
+      },
+      {
+        "day": "2026-10-26",
+        "rows": 34512,
+        "over1s": 950,
+        "over10s": 0
+      },
+      {
+        "day": "2026-10-27",
+        "rows": 28973,
+        "over1s": 1911,
+        "over10s": 122
+      },
+      {
+        "day": "2026-10-28",
+        "rows": 30074,
+        "over1s": 2106,
+        "over10s": 107
+      },
+      {
+        "day": "2026-10-29",
+        "rows": 70838,
+        "over1s": 19341,
+        "over10s": 9351
+      },
+      {
+        "day": "2026-10-30",
+        "rows": 61321,
+        "over1s": 11597,
+        "over10s": 7857
+      },
+      {
+        "day": "2026-10-31",
+        "rows": 21582,
+        "over1s": 204,
+        "over10s": 0
+      },
+      {
+        "day": "2026-11-01",
+        "rows": 23635,
+        "over1s": 569,
+        "over10s": 1
+      },
+      {
+        "day": "2026-11-02",
+        "rows": 41828,
+        "over1s": 1316,
+        "over10s": 0
+      },
+      {
+        "day": "2026-11-03",
+        "rows": 25912,
+        "over1s": 467,
+        "over10s": 0
+      },
+      {
+        "day": "2026-11-04",
+        "rows": 53461,
+        "over1s": 4805,
+        "over10s": 2241
+      },
+      {
+        "day": "2026-11-05",
+        "rows": 95496,
+        "over1s": 20223,
+        "over10s": 6806
+      },
+      {
+        "day": "2026-11-06",
+        "rows": 33959,
+        "over1s": 1958,
+        "over10s": 109
+      },
+      {
+        "day": "2026-11-07",
+        "rows": 21459,
+        "over1s": 2010,
+        "over10s": 241
+      },
+      {
+        "day": "2026-11-08",
+        "rows": 50946,
+        "over1s": 11865,
+        "over10s": 2721
+      },
+      {
+        "day": "2026-11-09",
+        "rows": 36551,
+        "over1s": 4361,
+        "over10s": 298
+      },
+      {
+        "day": "2026-11-10",
+        "rows": 40557,
+        "over1s": 13398,
+        "over10s": 7088
+      },
+      {
+        "day": "2026-11-11",
+        "rows": 37482,
+        "over1s": 8998,
+        "over10s": 1813
+      },
+      {
+        "day": "2026-11-12",
+        "rows": 37829,
+        "over1s": 6204,
+        "over10s": 819
+      },
+      {
+        "day": "2026-11-13",
+        "rows": 51036,
+        "over1s": 20657,
+        "over10s": 7495
+      },
+      {
+        "day": "2026-11-14",
+        "rows": 93487,
+        "over1s": 45916,
+        "over10s": 23072
+      },
+      {
+        "day": "2026-11-15",
+        "rows": 33973,
+        "over1s": 8175,
+        "over10s": 3481
+      },
+      {
+        "day": "2026-11-16",
+        "rows": 35784,
+        "over1s": 5276,
+        "over10s": 1521
+      },
+      {
+        "day": "2026-11-17",
+        "rows": 40401,
+        "over1s": 5546,
+        "over10s": 897
+      },
+      {
+        "day": "2026-11-18",
+        "rows": 36754,
+        "over1s": 469,
+        "over10s": 0
+      },
+      {
+        "day": "2026-11-19",
+        "rows": 43687,
+        "over1s": 4842,
+        "over10s": 867
+      },
+      {
+        "day": "2026-11-20",
+        "rows": 93391,
+        "over1s": 36737,
+        "over10s": 18487
+      },
+      {
+        "day": "2026-11-21",
+        "rows": 41111,
+        "over1s": 12315,
+        "over10s": 2215
+      },
+      {
+        "day": "2026-11-22",
+        "rows": 29375,
+        "over1s": 2752,
+        "over10s": 432
+      },
+      {
+        "day": "2026-11-23",
+        "rows": 37878,
+        "over1s": 12680,
+        "over10s": 7079
+      },
+      {
+        "day": "2026-11-24",
+        "rows": 39695,
+        "over1s": 4964,
+        "over10s": 2111
+      },
+      {
+        "day": "2026-11-25",
+        "rows": 53893,
+        "over1s": 6819,
+        "over10s": 953
+      },
+      {
+        "day": "2026-11-26",
+        "rows": 26853,
+        "over1s": 4514,
+        "over10s": 1834
+      },
+      {
+        "day": "2026-11-27",
+        "rows": 38115,
+        "over1s": 10999,
+        "over10s": 6092
+      },
+      {
+        "day": "2026-11-28",
+        "rows": 32723,
+        "over1s": 1808,
+        "over10s": 2
+      }
+    ]
+  },
+  "saturation": {
+    "events": 2197475,
+    "capSpaced": 205051,
+    "faster": 0,
+    "capSpacedShare": 0.0933,
+    "fasterShare": 0,
+    "tradeGapsUnderCap": 92838,
+    "tradeGapsUnderCapShare": 0.0423,
+    "longestRuns": [
+      {
+        "symbol": "SNDKUSDT",
+        "longestRun": 28
+      },
+      {
+        "symbol": "SOLUSDT",
+        "longestRun": 18
+      },
+      {
+        "symbol": "ETHUSDT",
+        "longestRun": 17
+      },
+      {
+        "symbol": "XAUUSDT",
+        "longestRun": 17
+      },
+      {
+        "symbol": "DOSUSDT",
+        "longestRun": 15
+      }
+    ]
+  },
+  "bursts": [
+    {
+      "thresholdUsd": 100000,
+      "bursts": 10510,
+      "sell": 7154,
+      "buy": 3356,
+      "symbols": 312,
+      "days": 52,
+      "symbolDays": 2636,
+      "signalCoinBursts": 4112,
+      "minutes": {
+        "n": 10510,
+        "min": 1,
+        "max": 609,
+        "q": {
+          "p10": 3,
+          "p25": 6,
+          "p50": 11,
+          "p75": 19,
+          "p90": 33,
+          "p99": 122.90999999999985
+        }
+      },
+      "byMonth": {
+        "2026-10": 4666,
+        "2026-11": 5844
+      }
+    },
+    {
+      "thresholdUsd": 1000000,
+      "bursts": 1238,
+      "sell": 888,
+      "buy": 350,
+      "symbols": 67,
+      "days": 51,
+      "symbolDays": 463,
+      "signalCoinBursts": 800,
+      "minutes": {
+        "n": 1238,
+        "min": 1,
+        "max": 609,
+        "q": {
+          "p10": 6,
+          "p25": 11,
+          "p50": 19,
+          "p75": 31,
+          "p90": 47,
+          "p99": 281.4499999999982
+        }
+      },
+      "byMonth": {
+        "2026-10": 541,
+        "2026-11": 697
+      }
+    },
+    {
+      "thresholdUsd": 10000000,
+      "bursts": 101,
+      "sell": 77,
+      "buy": 24,
+      "symbols": 10,
+      "days": 35,
+      "symbolDays": 64,
+      "signalCoinBursts": 93,
+      "minutes": {
+        "n": 101,
+        "min": 1,
+        "max": 117,
+        "q": {
+          "p10": 9,
+          "p25": 16,
+          "p50": 30,
+          "p75": 46,
+          "p90": 72,
+          "p99": 107
+        }
+      },
+      "byMonth": {
+        "2026-10": 42,
+        "2026-11": 59
+      }
+    }
+  ],
+  "marketMinutes": {
+    "activeMinutes": 74246,
+    "usd": {
+      "n": 74246,
+      "min": 0.04,
+      "max": 88785572.98,
+      "q": {
+        "p10": 1309.53,
+        "p25": 4398.43,
+        "p50": 12989.9,
+        "p75": 40493.05,
+        "p90": 149663.47,
+        "p99": 2022293.35
+      }
+    },
+    "atLeast1m": 1460,
+    "atLeast10m": 139
+  }
+}
