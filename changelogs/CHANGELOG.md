@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed: the calibration E2E test passes for an admin on an empty database
+- **Why:** the local E2E pass of 2026-11-29 ran as the admin for the first time since the admin tier (PR #218). `e2e/calibration.spec.ts` expected the coverage header, which the page renders only when resolved outcomes exist. CI never ran the test because its user is not the admin.
+- **What:** the test now accepts the coverage header or the empty state. No application code changed.
+
 ### Fixed: two silent failures of the paper engine are now recorded (the funding stall in the log, stray books in the flatten audit row)
 - **Why:** the gap audit of 2026-11-28 read the engine against its own records and found two states that looked fine and were not. A funding pass that never settles keeps `fundingInFlight` true for good, so funding stops being charged with no log line. A global flatten wrote `flatten_done` with an empty detail while a book outside the running image's configuration (a rollback) still held open positions.
 - **What:** `accrueFunding_stuck` (error, with `ageMs`) when a pass has been in flight for ten minutes, at most once a minute. The `flatten_done` audit row now carries `detail.strayBooks` (books outside the configuration that still hold open positions, with a `flatten_done_with_strays` warning logged after the row is written) or `detail.strayCheck: 'failed'` when the store read fails or takes longer than 5 seconds, so it cannot outlast the 180 second lease. With nothing found the detail stays `{}`, which does not prove that nothing is open (a configured book can still be open after a failed close, and an older image writes `{}` unchecked).
