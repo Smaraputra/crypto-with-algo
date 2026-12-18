@@ -56,6 +56,9 @@ jobs:
       NEXTAUTH_URL: http://localhost:3000
       BINANCE_API_URL: https://api.binance.com/api/v3
       CRON_SECRET: ci-cron-secret
+      # An address no test user has, so the E2E user is never the admin and admin-only routes answer 401. Unset, they
+      # answer 500, which e2e/helpers/admin.ts reads as "admin": the admin specs then run instead of skipping.
+      ADMIN_EMAIL: ci-admin@example.invalid
       # Cloudflare's always-pass Turnstile test key. NEXT_PUBLIC_ values are built into the client bundle, so the
       # production build below needs it, not only the server.
       NEXT_PUBLIC_TURNSTILE_SITE_KEY: 1x00000000000000000000AA

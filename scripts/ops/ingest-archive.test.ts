@@ -173,7 +173,7 @@ describe('parseArgs', () => {
 
   it('rejects an unknown dataset, naming the valid ones', () => {
     expect(() => parseArgs(['--datasets', 'bookTicker'], NOW)).toThrow(/unknown dataset "bookTicker"/);
-    // bookTicker serves no files for UM futures, so it must not be accepted.
+    // bookTicker has UM futures files only for 2023-05-16 to 2024-03-30: not supported here.
     expect(DATASET_KINDS).not.toContain('bookTicker');
     expect(DATASET_KINDS).not.toContain('aggTrades');
   });

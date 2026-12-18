@@ -31,9 +31,10 @@
  * month does not exist until that month ends. `ArchiveFileSpec.cadence` selects
  * between them; see its doc comment.
  *
- * `bookTicker` is listed as a prefix by the bucket but serves no files for UM
- * futures (404 across 2022 to 2025, daily and monthly, checked 2026-09-20), so
- * order-book work goes through `bookDepth`.
+ * `bookTicker` serves UM futures files only from 2023-05-16 to 2024-03-30
+ * (bucket listed 2026-10-07; the 404s of 2026-09-20 were probes outside that
+ * window, and no file exists from 2024-04 on). It is not supported here.
+ * Order-book work over other dates goes through `bookDepth`.
  *
  * `aggTrades` is supported only through `streamArchiveCsvLines`: one monthly
  * file is about 0.7 GB compressed and several GB inflated, past what

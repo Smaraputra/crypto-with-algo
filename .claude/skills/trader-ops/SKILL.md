@@ -7,6 +7,8 @@ description: "Runbook for the paper futures trader and its followers in this rep
 
 The paper trader places no order on any venue and validates nothing. Every rule it trades is unvalidated, most by the owner's override. Read the topic file that matches the task before acting.
 
+Owner rulings of 2026-12-14 (verdict audit, case B9). The 16 paper books and the demo follower of `control` run as a check of the engine and the order path, and produce no evidence for or against any rule (taken under the owner's standing word of 16:15 UTC, "pick all the recommended options", the owner may rule otherwise). The leveraged follower `trader-live` stays halted, and any unhalt, on the demo venue or with a live key, waits for a rule that passes a registered test, not only for the fix of its stop-status check ("Wait for a registered pass (Recommended)").
+
 ## Hard rules (also kept in CLAUDE.md section 10)
 
 - Never read a return of P1-A. Never edit `scripts/research/pilot-p1.ts` or `call-sim.ts`.
