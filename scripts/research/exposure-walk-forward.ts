@@ -72,6 +72,12 @@ import { minBarsHeldFor, type ExposureCellRun } from './exposure-gates';
  * nothing to keep the position) and scores badly on a series that mostly
  * repeats itself.
  *
+ * Audit note (B8, with K10, verdict audit of 2026-12-14, the paragraphs above
+ * are kept as written), on Phase 5 as run: on ten coins each tanh target is
+ * divided by 10 and every book starts flat, so the cells with band 0.1, 0.25
+ * or 0.5 could never open a position or be selected. Band 0 was forced, not
+ * preferred by a biased metric. The full note is in `exposure-gates.ts`.
+ *
  * `zScale` now spans the range where `tanh` is nearly linear for this column
  * (its trailing z runs to about +/-3), which puts the median per-bar move at
  * 0.02 or below and makes the band a filter rather than a lag.

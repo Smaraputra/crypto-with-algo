@@ -127,6 +127,17 @@ export const redisMinuteCache: BtcMinuteCache = {
 
 const defaultSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
 
+/** Cache reads issued at once; the minutes of one read can be thousands and they share one Redis connection. */
+const CACHE_READ_CHUNK = 100;
+
+async function readCached(cache: BtcMinuteCache, minutes: readonly number[]): Promise<(number | null)[]> {
+  const out: (number | null)[] = [];
+  for (let i = 0; i < minutes.length; i += CACHE_READ_CHUNK) {
+    out.push(...(await Promise.all(minutes.slice(i, i + CACHE_READ_CHUNK).map((m) => cache.getOpen(m)))));
+  }
+  return out;
+}
+
 export async function btcAdjusted(
   positions: readonly TraderPositionRecord[],
   opts: BtcAdjustedOptions = {}
@@ -149,14 +160,25 @@ export async function btcAdjusted(
   const btcOpen = new Map<number, number>();
   let fetched = 0;
   let paused = await cache.isPaused();
-  for (const m of [...minutes].sort((a, b) => a - b)) {
-    const cached = await cache.getOpen(m);
+  const sorted = [...minutes].sort((a, b) => a - b);
+  const cachedOpens = await readCached(cache, sorted);
+  for (let i = 0; i < sorted.length; i++) {
+    const m = sorted[i];
+    const cached = cachedOpens[i];
     if (cached !== null) {
       btcOpen.set(m, cached);
       continue;
     }
     if (paused || fetched >= MAX_BTC_FETCH_PER_READ) continue;
-    if (fetched > 0) await sleep(FETCH_GAP_MS);
+    if (fetched > 0) {
+      // Time has passed since the cache was read: another read may have stored this minute meanwhile.
+      const again = await cache.getOpen(m);
+      if (again !== null) {
+        btcOpen.set(m, again);
+        continue;
+      }
+      await sleep(FETCH_GAP_MS);
+    }
     fetched += 1;
     try {
       const open = await fetchOpen(m);
@@ -171,6 +193,14 @@ export async function btcAdjusted(
         await cache.pause();
       }
     }
+  }
+  if (fetched > 0) {
+    const missing = sorted.filter((m) => !btcOpen.has(m));
+    const late = await readCached(cache, missing);
+    missing.forEach((m, i) => {
+      const open = late[i];
+      if (open !== null) btcOpen.set(m, open);
+    });
   }
 
   const byBook = new Map<TraderBook, BtcAdjustedRow[]>();
