@@ -601,11 +601,11 @@ def test_the_cli_refuses_a_day_file_as_manifest_markets_or_listing(
         ["fees", "--archive-root", str(archive), "--markets", str(day_file), *base],
         [
             "spread", "--fold-root", str(tmp_path), "--manifest", str(day_file), "--manifest-sha256", "0" * 64,
-            "--markets", str(markets), "--span-first", "2025-01-20", *base,
+            "--markets", str(markets), "--span-first", "2025-01-20", "--excluded-months", "NONE", *base,
         ],
         [
             "spread", "--fold-root", str(tmp_path / "fold"), "--manifest", str(manifest), "--manifest-sha256", pinned,
-            "--markets", str(day_file), "--span-first", "2025-01-20", *base,
+            "--markets", str(day_file), "--span-first", "2025-01-20", "--excluded-months", "NONE", *base,
         ],
     ]  # fmt: skip
     for argv in cases:
@@ -628,7 +628,7 @@ def test_span_first_goes_through_the_date_guard(
         [
             "spread", "--fold-root", str(tmp_path), "--manifest", str(tmp_path / "m.jsonl"),
             "--manifest-sha256", "0" * 64, "--markets", str(tmp_path / "k.json"), "--span-first", span_first,
-            "--days", "2025-01-20:2025-01-26", "--out", str(out),
+            "--days", "2025-01-20:2025-01-26", "--out", str(out), "--excluded-months", "NONE",
         ]
     )  # fmt: skip
     captured = capsys.readouterr()

@@ -12,10 +12,13 @@ over the market-weeks of the perp markets with symbol exactly BTC, ETH or SOL in
 to the last week that ends on or before the last judged Sunday, 2026-06-28 for the full span). `SHARE = 0.10 / S_ref`
 and `S*_kv = min(max(S_kv, 0.5 S_ref), 10 S_ref)`.
 
-A week with a day in a month of EXCLUDED_MONTHS (rule 2 item 2, filled from checks C4 and C7 by stage B, EMPTY here) is
-not a judged week, so `S_ref`, the floor and cap counts and `judged_week` use the other weeks only. The 500-minute
-threshold counts DISTINCT minutes of a market-week: a fold row repeating a (market, minute) pair counts once, and two
-rows of one pair with different spreads stop the command.
+A week with a day in one of the months given as the argument `excluded_months` (rule 2 item 2, the months of checks C4
+and C7, `NONE` being the empty tuple) is not a judged week, so `S_ref`, the floor and cap counts and `judged_week` use
+the other weeks only. The months are a required keyword argument of `build_spread_record` and `run_spread` with no
+default, and this module holds no module constant of them: the caller passes `()` or the months, and `None` (an unfilled
+`lock.EXCLUDED_MONTHS`) is refused with a DataError. The 500-minute threshold counts DISTINCT minutes of a market-week:
+a fold row repeating a (market, minute) pair counts once, and two rows of one pair with different spreads stop the
+command.
 
 STOPS (no record is written): the fold manifest hash differs from the pinned one, a fold day file differs from its
 manifest line, a fold day of the range is missing, a price at or below zero in a fold row, a minute outside its file's
@@ -46,9 +49,6 @@ SIZE_LINE_BPS = 0.10
 FLOOR_FACTOR = 0.5
 CAP_FACTOR = 10.0
 REFERENCE_SYMBOLS = ("BTC", "ETH", "SOL")
-# Months (`YYYY-MM`) that checks C4 and C7 exclude. Stage B fills it from those checks. A week that has a day in one of
-# them is not a judged week (rule 2 item 2).
-EXCLUDED_MONTHS: tuple[str, ...] = ()
 _MONTH_TEXT = re.compile(r"^\d{4}-(0[1-9]|1[0-2])$")
 
 
@@ -123,7 +123,9 @@ def _check_days(days: Sequence[dt.date], span_first: dt.date, judged_end: dt.dat
         monday += dt.timedelta(days=7)
 
 
-def _excluded(months: Sequence[str]) -> tuple[str, ...]:
+def _excluded(months: Sequence[str] | None) -> tuple[str, ...]:
+    if months is None:
+        raise DataError("EXCLUDED_MONTHS is not filled (None), the command stops")
     out = tuple(months)
     if any(not isinstance(m, str) or not _MONTH_TEXT.match(m) for m in out):
         raise DataError("EXCLUDED_MONTHS holds a value that is not a YYYY-MM month")
@@ -146,15 +148,16 @@ def build_spread_record(
     manifest_sha256: str,
     span_first: dt.date,
     days: Sequence[dt.date],
-    excluded_months: Sequence[str] | None = None,
+    excluded_months: Sequence[str],
 ) -> dict[str, Any]:
-    """Compute the spread record. Raises DataError on every stop listed in the module docstring."""
+    """Compute the spread record. Raises DataError on every stop listed in the module docstring, and on
+    `excluded_months=None`. `excluded_months` has no default: the caller names the months or passes `()`."""
     data.check_date(span_first)
     if span_first.weekday() != 0:
         raise DataError(f"--span-first {span_first.isoformat()} is not a Monday")
     if not days:
         raise DataError("no fold days requested")
-    excluded = _excluded(EXCLUDED_MONTHS if excluded_months is None else excluded_months)
+    excluded = _excluded(excluded_months)
     _check_days(days, span_first, last_judged_sunday(days[-1]))
     manifest = data.read_fold_manifest(manifest_path)
     if manifest.sha256 != manifest_sha256.strip().lower():
@@ -270,9 +273,10 @@ def run_spread(
     manifest_sha256: str,
     span_first: dt.date,
     days: Sequence[dt.date],
-    excluded_months: Sequence[str] | None = None,
+    excluded_months: Sequence[str],
 ) -> tuple[Path, str]:
-    """Build the record and write it atomically. Returns its path and sha256. Nothing is written on a stop."""
+    """Build the record and write it atomically. Returns its path and sha256. Nothing is written on a stop.
+    `excluded_months` is required, as for `build_spread_record`."""
     record = build_spread_record(
         fold_root,
         manifest_path,

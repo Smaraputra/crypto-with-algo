@@ -14,7 +14,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from horizon.zf1 import data, run, spread
+from horizon.zf1 import data, lock, run, spread
 from horizon.zf1.data import DataError
 from tests.test_horizon_zf1_a0_support import field_argv
 from tests.test_horizon_zf1_checks import SCHEMA, write_day
@@ -174,7 +174,7 @@ def week_of(root: Path, monday: dict[int, Minutes], sell: int = SELL) -> tuple[l
 
 def build(root: Path, out: Path, **override: Any) -> tuple[Path, str]:
     days, manifest, sha, markets = standard_week(root)
-    args: dict[str, Any] = {"manifest_sha256": sha, "span_first": W2_MON, "days": days}
+    args: dict[str, Any] = {"manifest_sha256": sha, "span_first": W2_MON, "days": days, "excluded_months": ()}
     args.update(override)
     return spread.run_spread(root, manifest, markets, out, **args)
 
@@ -259,10 +259,14 @@ def test_stop_on_a_manifest_hash_that_differs(tmp_path: Path) -> None:
     out = tmp_path / "s.json"
     days, manifest, sha, markets = standard_week(tmp_path)
     with pytest.raises(DataError, match="manifest's sha256 differs"):
-        spread.run_spread(tmp_path, manifest, markets, out, manifest_sha256="0" * 64, span_first=W2_MON, days=days)
+        spread.run_spread(
+            tmp_path, manifest, markets, out, manifest_sha256="0" * 64, span_first=W2_MON, days=days, excluded_months=()
+        )
     assert not out.exists()
     # the pinned hash is compared case-insensitively
-    spread.run_spread(tmp_path, manifest, markets, out, manifest_sha256=sha.upper(), span_first=W2_MON, days=days)
+    spread.run_spread(
+        tmp_path, manifest, markets, out, manifest_sha256=sha.upper(), span_first=W2_MON, days=days, excluded_months=()
+    )
     assert out.exists()
 
 
@@ -272,7 +276,9 @@ def test_stop_on_a_fold_day_file_that_differs_from_its_manifest_line(tmp_path: P
     victim = tmp_path / "v1" / f"date={W3_MON.isoformat()}.parquet"
     victim.write_bytes(victim.read_bytes() + b"0")
     with pytest.raises(DataError, match="differs from its manifest line"):
-        spread.run_spread(tmp_path, manifest, markets, out, manifest_sha256=sha, span_first=W2_MON, days=days)
+        spread.run_spread(
+            tmp_path, manifest, markets, out, manifest_sha256=sha, span_first=W2_MON, days=days, excluded_months=()
+        )
     assert not out.exists()
 
 
@@ -288,11 +294,14 @@ def test_stop_on_a_missing_fold_day(tmp_path: Path) -> None:
             manifest_sha256=sha,
             span_first=W2_MON,
             days=[*days, days[-1] + dt.timedelta(days=1)],
+            excluded_months=(),
         )
     assert not out.exists()
     (tmp_path / "v1" / f"date={W2_MON.isoformat()}.parquet").unlink()
     with pytest.raises(DataError, match="missing"):
-        spread.run_spread(tmp_path, manifest, markets, out, manifest_sha256=sha, span_first=W2_MON, days=days)
+        spread.run_spread(
+            tmp_path, manifest, markets, out, manifest_sha256=sha, span_first=W2_MON, days=days, excluded_months=()
+        )
     assert not out.exists()
 
 
@@ -301,7 +310,14 @@ def test_stop_on_a_day_after_the_hard_last(tmp_path: Path) -> None:
     days, manifest, sha, markets = standard_week(tmp_path)
     with pytest.raises(DataError, match="after the hard last day"):
         spread.run_spread(
-            tmp_path, manifest, markets, out, manifest_sha256=sha, span_first=W2_MON, days=[*days, dt.date(2026, 7, 1)]
+            tmp_path,
+            manifest,
+            markets,
+            out,
+            manifest_sha256=sha,
+            span_first=W2_MON,
+            days=[*days, dt.date(2026, 7, 1)],
+            excluded_months=(),
         )
     assert not out.exists()
 
@@ -311,7 +327,9 @@ def test_stop_when_s_ref_is_at_or_below_zero(tmp_path: Path, d: int) -> None:
     out = tmp_path / "s.json"
     days, manifest, sha, markets = week_of(tmp_path, {1: blocks((1440, d, 0)), 2: blocks((1440, d, 0))})
     with pytest.raises(DataError, match="S_ref is not finite or at or below zero"):
-        spread.run_spread(tmp_path, manifest, markets, out, manifest_sha256=sha, span_first=W2_MON, days=days)
+        spread.run_spread(
+            tmp_path, manifest, markets, out, manifest_sha256=sha, span_first=W2_MON, days=days, excluded_months=()
+        )
     assert not out.exists()
 
 
@@ -319,7 +337,9 @@ def test_stop_when_the_reference_markets_have_no_measured_spread(tmp_path: Path)
     out = tmp_path / "s.json"
     days, manifest, sha, markets = week_of(tmp_path, {1: sol_minutes(), 4: foo_minutes()})
     with pytest.raises(DataError, match="S_ref is undefined"):
-        spread.run_spread(tmp_path, manifest, markets, out, manifest_sha256=sha, span_first=W2_MON, days=days)
+        spread.run_spread(
+            tmp_path, manifest, markets, out, manifest_sha256=sha, span_first=W2_MON, days=days, excluded_months=()
+        )
     assert not out.exists()
 
 
@@ -327,10 +347,19 @@ def test_stop_on_a_price_at_or_below_zero_and_on_a_span_first_that_is_not_a_mond
     out = tmp_path / "s.json"
     days, manifest, sha, markets = week_of(tmp_path, {1: btc_minutes()}, sell=0)
     with pytest.raises(DataError, match="price at or below zero"):
-        spread.run_spread(tmp_path, manifest, markets, out, manifest_sha256=sha, span_first=W2_MON, days=days)
+        spread.run_spread(
+            tmp_path, manifest, markets, out, manifest_sha256=sha, span_first=W2_MON, days=days, excluded_months=()
+        )
     with pytest.raises(DataError, match="not a Monday"):
         spread.run_spread(
-            tmp_path, manifest, markets, out, manifest_sha256=sha, span_first=dt.date(2025, 1, 21), days=days
+            tmp_path,
+            manifest,
+            markets,
+            out,
+            manifest_sha256=sha,
+            span_first=dt.date(2025, 1, 21),
+            days=days,
+            excluded_months=(),
         )
     assert not out.exists()
 
@@ -363,6 +392,7 @@ def spread_argv(root: Path, manifest: Path, sha: str, markets: Path, out: Path) 
     return [
         "spread", "--fold-root", str(root), "--manifest", str(manifest), "--manifest-sha256", sha,
         "--markets", str(markets), "--span-first", "2025-01-20", "--days", "2025-01-20:2025-01-26", "--out", str(out),
+        "--excluded-months", "NONE",
     ]  # fmt: skip
 
 
@@ -483,10 +513,14 @@ def three_weeks(root: Path) -> tuple[list[dt.date], Path, str, Path]:
     return days, manifest, sha, write_markets(root)
 
 
-def test_excluded_months_is_a_tuple_of_month_strings_and_empty_in_stage_a() -> None:
-    assert isinstance(spread.EXCLUDED_MONTHS, tuple)
-    assert all(isinstance(m, str) and MONTH_TEXT.match(m) for m in spread.EXCLUDED_MONTHS)
-    assert spread.EXCLUDED_MONTHS == ()
+def test_excluded_months_is_an_argument_and_the_lock_bracket_is_not_filled_yet() -> None:
+    # the module constant is gone, the months are the argument, and the bracket of the lock is still unfilled
+    assert not hasattr(spread, "EXCLUDED_MONTHS")
+    assert lock.EXCLUDED_MONTHS is None
+    for months in ((), ("2025-02",), ("2025-01", "2025-02")):
+        assert isinstance(spread._excluded(months), tuple)
+        assert all(MONTH_TEXT.match(m) for m in spread._excluded(months))
+    assert spread._excluded(["2025-02"]) == ("2025-02",)
 
 
 def test_a_week_with_a_day_in_an_excluded_month_is_not_judged_and_leaves_s_ref(tmp_path: Path) -> None:
@@ -499,7 +533,7 @@ def test_a_week_with_a_day_in_an_excluded_month_is_not_judged_and_leaves_s_ref(t
         )
         return json.loads(out.read_text())
 
-    free = record(None)
+    free = record(())
     assert free["S_ref"] == pytest.approx(y_of(200)) and free["S_ref_market_weeks"] == 3
     assert [w["judged_week"] for w in free["market_weeks"]] == [True, True, True]
     assert free["arguments"]["excluded_months"] == []
@@ -520,14 +554,19 @@ def test_a_week_with_a_day_in_an_excluded_month_is_not_judged_and_leaves_s_ref(t
             record(bad)
 
 
-def test_the_module_constant_is_what_a_call_without_an_argument_uses(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_a_call_without_the_months_is_a_type_error_and_none_is_a_data_error(tmp_path: Path) -> None:
     days, manifest, sha, markets = three_weeks(tmp_path)
-    monkeypatch.setattr(spread, "EXCLUDED_MONTHS", ("2025-02",))
     out = tmp_path / "s.json"
-    spread.run_spread(tmp_path, manifest, markets, out, manifest_sha256=sha, span_first=W_A, days=days)
-    assert json.loads(out.read_text())["S_ref"] == pytest.approx(y_of(100))
+    base: dict[str, Any] = {"manifest_sha256": sha, "span_first": W_A, "days": days}
+    with pytest.raises(TypeError, match="excluded_months"):
+        spread.run_spread(tmp_path, manifest, markets, out, **base)
+    with pytest.raises(TypeError, match="excluded_months"):
+        spread.build_spread_record(tmp_path, manifest, markets, **base)
+    with pytest.raises(DataError, match="not filled"):
+        spread.run_spread(tmp_path, manifest, markets, out, excluded_months=None, **base)
+    with pytest.raises(DataError, match="not filled"):
+        spread.build_spread_record(tmp_path, manifest, markets, excluded_months=None, **base)
+    assert not out.exists()
 
 
 def test_week_has_excluded_month_looks_at_all_seven_days() -> None:
@@ -548,6 +587,7 @@ def _refuse(tmp_path: Path, days: list[dt.date], span_first: dt.date = W2_MON) -
             manifest_sha256="0" * 64,
             span_first=span_first,
             days=days,
+            excluded_months=(),
         )
     return info.value
 
@@ -591,7 +631,9 @@ def test_the_500_minute_threshold_counts_distinct_minutes_not_rows(tmp_path: Pat
         write_fold_day(tmp_path, day, {1: [None]})
     manifest, sha = write_manifest(tmp_path, days)
     markets = write_markets(tmp_path)
-    spread.run_spread(tmp_path, manifest, markets, out, manifest_sha256=sha, span_first=W2_MON, days=days)
+    spread.run_spread(
+        tmp_path, manifest, markets, out, manifest_sha256=sha, span_first=W2_MON, days=days, excluded_months=()
+    )
     weeks = by_week(json.loads(out.read_text()))
     assert weeks[(4, "2025-01-20")]["minutes"] == 250 and weeks[(4, "2025-01-20")]["S_kv"] is None
     assert weeks[(3, "2025-01-20")]["minutes"] == 499 and weeks[(3, "2025-01-20")]["S_kv"] is None
@@ -627,6 +669,13 @@ def test_a_fold_minute_outside_its_files_utc_day_stops_the_command(tmp_path: Pat
     out = tmp_path / "s.json"
     with pytest.raises(DataError, match="minute outside its file's UTC day"):
         spread.run_spread(
-            tmp_path, manifest, write_markets(tmp_path), out, manifest_sha256=sha, span_first=W2_MON, days=days
+            tmp_path,
+            manifest,
+            write_markets(tmp_path),
+            out,
+            manifest_sha256=sha,
+            span_first=W2_MON,
+            days=days,
+            excluded_months=(),
         )
     assert not out.exists()

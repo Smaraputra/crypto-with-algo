@@ -19,6 +19,16 @@ THE FEE CLASS (text rule 3 item 5)
   file's date when `x` is null or zero.
 - The sets file lists fee values by their canonical key (`data.value_key`). It is read by `read_sets`, and its sha256
   goes into every record that uses it.
+
+SIDE, ACCOUNTS, ORDER IDS AND BPS (text rule 3 items 2 to 4, Part A1a), pure numpy on arrays of equal length (else a
+ValueError with no value in its text)
+- `side_sign`: int8, +1 where `is_maker_ask` is true (the taker bought), -1 otherwise.
+- `maker_taker`: the (maker account, taker account) pair as int64. The maker is the ask account where `is_maker_ask` is
+  true, else the bid account.
+- `taker_order`: the (taker order id as int64, null mask) pair. The taker order is the bid order where `is_maker_ask` is
+  true, else the ask order, and it is null where the column it is taken from is null.
+- `bps(a, b)`: `10,000 x ln(a / b)` as float64. A value that is not finite or is at or below zero is a ValueError with
+  no value in its text. Part A1a calls it nowhere: Parts A1b and C do, and this is its one definition.
 """
 
 from __future__ import annotations
@@ -254,3 +264,61 @@ def fee_class(
             distinct.append(key)
         index[i] = known
     return fee_class_encoded(distinct, index, role, sets, x_us, x_missing, file_date, span_first)
+
+
+# ---------------------------------------------------------------- side, accounts, order ids, bps (rule 3 items 2-4)
+
+
+def _same_length(*arrays: np.ndarray) -> None:
+    """ValueError, with no value in the text, unless every array has the same shape."""
+    if len({a.shape for a in arrays}) > 1:
+        raise ValueError("the arrays must have the same length")
+
+
+def side_sign(is_maker_ask: np.ndarray) -> np.ndarray:
+    """The side `s` of rule 3 item 2 as int8: +1 where `is_maker_ask` is true (the taker bought), -1 otherwise."""
+    ask = np.asarray(is_maker_ask, dtype=bool)
+    return np.where(ask, 1, -1).astype(np.int8)
+
+
+def maker_taker(
+    is_maker_ask: np.ndarray, ask_account: np.ndarray, bid_account: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """The (maker account, taker account) pair of rule 3 item 3 as int64. The maker is the ask account where
+    `is_maker_ask` is true, else the bid account, and the taker is the other one."""
+    ask = np.asarray(is_maker_ask, dtype=bool)
+    ask_acct = np.asarray(ask_account, dtype=np.int64)
+    bid_acct = np.asarray(bid_account, dtype=np.int64)
+    _same_length(ask, ask_acct, bid_acct)
+    return np.where(ask, ask_acct, bid_acct), np.where(ask, bid_acct, ask_acct)
+
+
+def taker_order(
+    is_maker_ask: np.ndarray,
+    ask_id: np.ndarray,
+    bid_id: np.ndarray,
+    ask_null: np.ndarray,
+    bid_null: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """The (taker order id as int64, null mask) of rule 3 item 3. The taker order is the bid order where `is_maker_ask`
+    is true, else the ask order, and it is null where the column it is taken from is null on that row. The value under
+    a null is whatever the caller passed (a column read with `data.int_column` holds 0 there)."""
+    ask = np.asarray(is_maker_ask, dtype=bool)
+    ask_order = np.asarray(ask_id, dtype=np.int64)
+    bid_order = np.asarray(bid_id, dtype=np.int64)
+    ask_gone = np.asarray(ask_null, dtype=bool)
+    bid_gone = np.asarray(bid_null, dtype=bool)
+    _same_length(ask, ask_order, bid_order, ask_gone, bid_gone)
+    return np.where(ask, bid_order, ask_order), np.where(ask, bid_gone, ask_gone)
+
+
+def bps(a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """`10,000 x ln(a / b)` as float64 (rule 3 item 4). A value of `a` or `b` that is not finite or is at or below zero
+    is a ValueError whose text holds no value. Part A1a does not call it: Parts A1b and C do, and this is its one
+    definition."""
+    num = np.asarray(a, dtype=np.float64)
+    den = np.asarray(b, dtype=np.float64)
+    _same_length(num, den)
+    if not (np.isfinite(num).all() and np.isfinite(den).all()) or (num <= 0).any() or (den <= 0).any():
+        raise ValueError("bps needs values that are finite and above zero")
+    return 10_000.0 * np.log(num / den)

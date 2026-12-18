@@ -2,6 +2,9 @@
 
 Subcommands: `schema` (C1), `fees` (C2 and C3's descriptive figures), `clock` (C4 and C6), `types` (the trigger of C3),
 `clocknull` (the population part of C4), `accounts` (C7), `copy` (C9), `spread` (C11).
+`spread` requires `--excluded-months`: the text `NONE` for no month, otherwise `YYYY-MM` months separated by commas
+(the months of checks C4 and C7). An empty item, a repeated month, `NONE` mixed with months or a malformed month is a
+DataError (exit code 2), and a missing option is argparse's usage error (exit code 2).
 Each writes its JSON record to `--out` and prints one line, the path and the sha256 of what it wrote, separated by a
 tab, and nothing else. Errors go to stderr with exit code 2. `copy` exits 1 after writing its record when the copy
 differs from the listing. No subcommand reads a price from the archive, and none of the later stage exists here.
@@ -114,7 +117,34 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--manifest-sha256", required=True)
     sp.add_argument("--markets", required=True, type=Path)
     sp.add_argument("--span-first", required=True, help="the first judged Monday (ISO date)")
+    sp.add_argument(
+        "--excluded-months",
+        required=True,
+        help="NONE, or the months of checks C4 and C7 as YYYY-MM separated by commas (rule 2 item 2)",
+    )
     return parser
+
+
+NO_MONTHS = "NONE"
+
+
+def parse_excluded_months(text: str) -> tuple[str, ...]:
+    """The `--excluded-months` text as a tuple of months: exactly `NONE` gives `()`, otherwise the text is split on
+    commas and each item is checked by `spread._excluded`. An empty item, a repeated month and `NONE` mixed with months
+    are a DataError. No text of an error holds more than the option's name."""
+    # CHOICE: the text is not stripped of spaces and NONE is case sensitive, so `none` and ` 2025-02` are refused as a
+    # malformed month rather than guessed at.
+    if text == NO_MONTHS:
+        return ()
+    items = text.split(",")
+    if NO_MONTHS in items:
+        raise DataError(f"--excluded-months: {NO_MONTHS} cannot be mixed with months")
+    if any(item == "" for item in items):
+        raise DataError("--excluded-months holds an empty item")
+    months = spread._excluded(items)
+    if len(set(months)) != len(months):
+        raise DataError("--excluded-months names a month more than once")
+    return months
 
 
 def _field_days(args: argparse.Namespace, span_first: dt.date) -> list[dt.date]:
@@ -191,6 +221,7 @@ def run(argv: Sequence[str] | None = None) -> int:
         return 0 if result["ok"] else 1
     if args.command == "spread":
         span_first = data.parse_day(args.span_first)
+        excluded_months = parse_excluded_months(args.excluded_months)
         path, digest = spread.run_spread(
             args.fold_root,
             args.manifest,
@@ -199,6 +230,7 @@ def run(argv: Sequence[str] | None = None) -> int:
             manifest_sha256=args.manifest_sha256,
             span_first=span_first,
             days=days,
+            excluded_months=excluded_months,
         )
         sys.stdout.write(f"{path}\t{digest}\n")
         return 0
