@@ -7,11 +7,13 @@ import math
 from fractions import Fraction
 from typing import Any
 
+import numpy as np
 import pytest
 
 from horizon.zf1 import estimate as est
 from horizon.zf1 import lock
-from tests.test_horizon_zf1_b_support import make_sums, row, uniform_weeks, week
+from tests.test_horizon_zf1_b_support import loop_week_values, make_sums, row, uniform_weeks, week
+from tests.test_horizon_zf1_b_weeks import three_markets_eight_weeks
 
 LINE = lock.LINE
 
@@ -171,6 +173,13 @@ def test_verdict_refuses_a_value_that_is_not_finite_and_an_interval_that_does_no
         est.verdict(est.Harm("T", 0.5, 0.0, 0.4), passing_clauses())
 
 
+def test_verdict_takes_its_harm_by_the_keyword_harm() -> None:
+    by_keyword = est.verdict(harm=est.Harm("T", 0.03, 0.01, 0.05), clause_result=passing_clauses())
+    by_position = est.verdict(est.Harm("T", 0.03, 0.01, 0.05), passing_clauses())
+    assert by_keyword == by_position
+    assert (by_keyword.outcome, by_keyword.form) == ("PASS", "with a measured cost")
+
+
 def test_the_cases_are_exhaustive_and_exclusive_on_a_grid_around_zero_and_the_line() -> None:
     grid = [-0.05, 0.0, 0.05, LINE, 0.15]
     seen = set()
@@ -259,6 +268,28 @@ def test_the_stop_is_raised_before_the_clauses_and_the_verdict(monkeypatch: pyte
     monkeypatch.setattr(est, "verdict", refuse)
     with pytest.raises(est.NonFiniteStop):
         est.judge_leg("T", make_sums(uniform_weeks([0.5] * 3)), 1.0, 1.0, ["T"])
+
+
+def test_judge_leg_on_three_markets_over_eight_weeks_matches_a_loop_at_a_s_ref_of_one_and_a_half() -> None:
+    rows = three_markets_eight_weeks()
+    result = est.judge_leg("T", make_sums(rows), 1.5, None, ["M", "T"])
+    assert result.registered is True
+    assert result.series is not None
+    expected = loop_week_values(rows, 1.5)
+    assert len(expected) == 8
+    assert result.series.weeks.tolist() == [week(k) for k in range(8)]
+    assert result.series.u.tolist() == pytest.approx(expected, rel=1e-12)
+    assert result.estimate is not None
+    assert result.estimate.theta == pytest.approx(sum(expected) / 8, rel=1e-12)
+
+
+def test_an_infinite_week_value_stops_on_u_v_and_not_on_theta() -> None:
+    rows = [row(week(0), 1, sum_wd=1e300, sum_w=1.0, cells=lock.MIN_CELLS_WEEK, s_star=1.0)]
+    with np.errstate(over="ignore"), pytest.raises(est.NonFiniteStop) as caught:
+        est.judge_leg("T", make_sums(rows), 1e10, None, ["T"])
+    assert_stop(caught, "U_v")
+    assert str(caught.value).endswith(": U_v")
+    assert not str(caught.value).endswith(": theta")
 
 
 def cyclic_weeks(count: int) -> list[dict[str, Any]]:

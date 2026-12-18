@@ -219,7 +219,18 @@ def package_problems(folder: Path) -> list[str]:
 
 def test_the_walk_sees_every_module_of_the_package() -> None:
     stems = {p.stem for p in PACKAGE_DIR.glob("*.py")}
-    assert {"data", "checks", "spread", "fields", "lock", "estimate", "run", "skeleton", "__init__"} <= stems
+    assert {
+        "data",
+        "checks",
+        "spread",
+        "fields",
+        "lock",
+        "estimate",
+        "run",
+        "skeleton",
+        "accumulate",
+        "__init__",
+    } <= stems
 
 
 def test_the_package_keeps_every_price_out_of_the_files_that_may_not_hold_one() -> None:

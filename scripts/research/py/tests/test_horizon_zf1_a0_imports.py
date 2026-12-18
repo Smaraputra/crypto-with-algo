@@ -20,6 +20,12 @@ RULES (brief zf1-03 Part A1a)
   top-level package, so `outside_dotted` keeps them (`from pyarrow import parquet` is `pyarrow.parquet`).
 - `data.py`, `checks.py`, `spread.py` and `fields.py` import none of `lock`, `estimate` and `skeleton`, directly.
 
+RULES (brief zf1-03 Part A1b)
+- `accumulate.py` imports, of `horizon.zf1`, only `fields`, `lock`, `skeleton` and `estimate`, and from outside only
+  the standard library and numpy (no pyarrow, pandas or scipy, and so no `data`, `checks`, `spread` or `prices`).
+- `data.py`, `checks.py`, `spread.py` and `fields.py` import none of `lock`, `estimate`, `skeleton` and `accumulate`,
+  directly. `skeleton.py`, `lock.py` and `estimate.py` are kept from `accumulate` by their own allow-sets.
+
 WHAT IS COUNTED: every `import` and `from ... import` statement of every `horizon/zf1/*.py` file, those inside
 functions included. `import horizon.zf1.X` and `from horizon.zf1.X import ...` are an edge to `X`. `from horizon.zf1
 import X` is an edge to `X` when `X.py` exists, else an edge to the package `__init__`. Relative imports are resolved
@@ -44,10 +50,12 @@ STDLIB = set(sys.stdlib_module_names)
 CORE = {"data", "checks", "fields"}
 GUARDED = ("data", "checks", "spread", "fields")
 PART_B = {"lock", "estimate"}
-# The modules that the guarded modules never import: Part B's two and Part A1a's skeleton.
-LATER = PART_B | {"skeleton"}
+# The modules that the guarded modules never import: Part B's two, Part A1a's skeleton and Part A1b's accumulator.
+LATER = PART_B | {"skeleton", "accumulate"}
 SKELETON_EDGES = {"data", "fields", "checks", "spread", "lock"}
 SKELETON_OUTSIDE = {"numpy", "pyarrow"}
+ACCUMULATE_EDGES = {"fields", "lock", "skeleton", "estimate"}
+ACCUMULATE_OUTSIDE = {"numpy"}
 # The readers of Parquet files: only `data.py` (and a later `prices.py`) may reach them.
 BANNED_READERS = ("pyarrow.parquet", "pyarrow.dataset", "pandas")
 # The brief lets the skeleton take only these two names from pyarrow: any other module of it (ipc, feather, csv, fs,
@@ -163,6 +171,11 @@ def rule_violations(name: str, edges: set[str], outside: set[str]) -> list[str]:
             out.append(f"skeleton imports {sorted(edges - SKELETON_EDGES)} of horizon.zf1")
         if outside - STDLIB - SKELETON_OUTSIDE:
             out.append(f"skeleton imports {sorted(outside - STDLIB - SKELETON_OUTSIDE)} from outside")
+    if name == "accumulate":
+        if edges - ACCUMULATE_EDGES:
+            out.append(f"accumulate imports {sorted(edges - ACCUMULATE_EDGES)} of horizon.zf1")
+        if outside - STDLIB - ACCUMULATE_OUTSIDE:
+            out.append(f"accumulate imports {sorted(outside - STDLIB - ACCUMULATE_OUTSIDE)} from outside")
     if name == "estimate":
         if edges - {"lock"}:
             out.append(f"estimate imports {sorted(edges - {'lock'})} of horizon.zf1")
@@ -297,6 +310,42 @@ def test_the_pyarrow_allow_list_refuses_every_other_module_of_pyarrow() -> None:
     assert dotted_violations("data", outside_dotted(imported("import pyarrow.ipc"))) == []
 
 
+# ---------------------------------------------------------------- Part A1b: accumulate
+
+
+def test_accumulate_reaches_only_fields_lock_skeleton_and_estimate_of_the_package() -> None:
+    edges, _ = package_graph()
+    assert edges["accumulate"] <= ACCUMULATE_EDGES
+    assert ACCUMULATE_EDGES == edges["accumulate"]
+    assert not edges["accumulate"] & {"data", "checks", "spread", "run", "prices", INIT}
+
+
+def test_accumulate_imports_only_the_standard_library_and_numpy_from_outside() -> None:
+    _, outside = package_graph()
+    assert outside["accumulate"] <= STDLIB | ACCUMULATE_OUTSIDE
+    assert "numpy" in outside["accumulate"]
+    dotted = package_dotted()["accumulate"]
+    assert not {d for d in dotted if d.split(".")[0] in {"pyarrow", "pandas", "scipy"}}
+
+
+def test_the_accumulate_rules_reject_what_they_name() -> None:
+    allowed = {"fields", "lock", "skeleton", "estimate"}
+    assert rule_violations("accumulate", allowed, {"numpy", "dataclasses", "datetime", "math"}) == []
+    assert rule_violations("accumulate", {"fields", "lock"}, set()) == []
+    for refused in ("data", "checks", "spread", "run", "prices", INIT):
+        assert rule_violations("accumulate", {*allowed, refused}, {"numpy"}), refused
+    for refused in ("pyarrow", "scipy", "pandas", "requests"):
+        assert rule_violations("accumulate", allowed, {"numpy", refused}), refused
+    # no other module is held to the accumulator's rules, and the guarded modules may not reach it
+    assert rule_violations("run", {"checks", "accumulate"}, {"pandas"}) == []
+    for name in GUARDED:
+        assert rule_violations(name, {"data", "accumulate"}, set()), name
+    # the three modules below it are kept from it by their own allow-sets
+    assert rule_violations("skeleton", {"data", "accumulate"}, set())
+    assert rule_violations("lock", {"spread", "accumulate"}, set())
+    assert rule_violations("estimate", {"lock", "accumulate"}, {"numpy"})
+
+
 def test_lock_imports_only_the_standard_library_from_outside() -> None:
     _, outside = package_graph()
     assert outside["lock"] <= STDLIB
@@ -323,7 +372,7 @@ def test_the_literal_test_rejects_what_it_names() -> None:
 
 # ---------------------------------------------------------------- the analysis itself, on small texts
 
-MODULES = {"data", "checks", "fields", "spread", "run", "lock", "estimate", "skeleton", INIT}
+MODULES = {"data", "checks", "fields", "spread", "run", "lock", "estimate", "skeleton", "accumulate", INIT}
 
 
 def edges_of(source: str) -> set[str]:

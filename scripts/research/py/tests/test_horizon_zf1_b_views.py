@@ -279,6 +279,18 @@ def test_most_weight_orders_by_share_with_the_smaller_market_id_first_on_a_tie()
     assert est.most_weight(make_sums(ROWS_A), KEPT_A, 0) == ()
 
 
+def test_most_weight_tie_goes_to_the_smaller_id_when_the_markets_are_given_in_descending_id_order() -> None:
+    """Gate 180 found that `most_weight` orders the markets through `_ordered` and `numpy.unique` before its sort, so
+    this test cannot fail on a sort with no tie key today: it guards a refactor that drops that ordering. The rows are
+    given with the markets in descending id order (markets 2 and 3 tie at 7/30)."""
+    descending = ROWS_A[::-1]
+    assert [r["market"] for r in descending[:3]] == [3, 2, 1]
+    result = est.most_weight(make_sums(descending), KEPT_A, 3)
+    assert [m for m, _ in result] == [1, 2, 3]
+    assert [s for _, s in result] == pytest.approx([16 / 30, 7 / 30, 7 / 30], rel=1e-12)
+    assert [m for m, _ in est.most_weight(make_sums(descending), KEPT_A, 2)] == [1, 2]
+
+
 def test_most_weight_counts_only_the_kept_weeks() -> None:
     result = est.most_weight(make_sums(ROWS_A), [week(0), week(1)], 3)
     assert [s for _, s in result] == pytest.approx([9 / 17, 5 / 17, 3 / 17], rel=1e-12)

@@ -471,21 +471,22 @@ def clauses(sums: Sums, kept_weeks: Iterable[int], recovery: float | None) -> Cl
     return ClauseResult(x=x, y=y, z=z, failed=failed)
 
 
-def verdict(h: Harm, clause_result: ClauseResult) -> Verdict:
-    """Rule 8 items 1 to 5."""
-    if not all(math.isfinite(v) for v in (h.h, h.h_lo, h.h_hi)):
+def verdict(harm: Harm, clause_result: ClauseResult) -> Verdict:
+    """Rule 8 items 1 to 5. `harm` is the leg's `Harm` (the parameter shadows the function `harm` inside this body,
+    which does not call it)."""
+    if not all(math.isfinite(v) for v in (harm.h, harm.h_lo, harm.h_hi)):
         raise ValueError("the harm and its interval must be finite")
-    if not h.h_lo <= h.h <= h.h_hi:
+    if not harm.h_lo <= harm.h <= harm.h_hi:
         raise ValueError("the harm must lie inside its interval")
-    contains_zero = h.h_lo <= 0 <= h.h_hi
+    contains_zero = harm.h_lo <= 0 <= harm.h_hi
     failed = clause_result.failed
     if failed:
         return Verdict(contains_zero, OUTCOME_UNDECIDED, FORM_DATA_CLAUSE, failed)
-    if h.h_hi < lock.LINE:
-        return Verdict(contains_zero, OUTCOME_PASS, FORM_MEASURED_COST if h.h_lo > 0 else None, failed)
-    if h.h_lo > 0 and h.h >= lock.LINE:
+    if harm.h_hi < lock.LINE:
+        return Verdict(contains_zero, OUTCOME_PASS, FORM_MEASURED_COST if harm.h_lo > 0 else None, failed)
+    if harm.h_lo > 0 and harm.h >= lock.LINE:
         return Verdict(contains_zero, OUTCOME_FAIL, None, failed)
-    if h.h_lo <= 0:
+    if harm.h_lo <= 0:
         return Verdict(contains_zero, OUTCOME_UNDECIDED, FORM_TOO_WIDE, failed)
     return Verdict(contains_zero, OUTCOME_UNDECIDED, FORM_SIZE_UNRESOLVED, failed)
 
