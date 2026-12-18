@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed: the owner-held live halt reads as held on the trader pages
+- `src/lib/trader/web/health.ts` matches the halt the owner keeps on purpose (demo `position_mismatch` of 2026-11-27 17:46:21 UTC, held until a registered pass) and reports it as a warn line "halted on demo, held" with a muted note instead of down; any other halt still reads as down. `StatusLine` shows the note and heads the line "Nothing needs you" when nothing is down, and `/trader/live` shows "held by the owner" for that halt and drops the stale dry-run description.
+
 ### Security: dependency fixes for the open Dependabot alerts
 - **Runtime:** `mongoose` 9.11.1 to 9.13.1 and the `mongodb` driver 7.7.0 to 7.9.1, which close the critical SRV redirect, the timeout reply leak, the OIDC host check, and the mongoose filter and projection bypasses. `fast-xml-parser` 5.11.1 to 5.12.1 (two denial of service alerts).
 - **Development only:** `vite` 8.3.3 to 8.3.8 (network-exposed dev server) and `cross-spawn` 7.0.6 to 7.1.1 (Windows command injection) through `overrides` in `package.json`, `minimatch` 11.0.9 under `typescript-eslint`.

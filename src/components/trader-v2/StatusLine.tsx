@@ -36,6 +36,8 @@ export function StatusLine({
     headingText = '1 needs you';
   } else if (downItems.length > 1) {
     headingText = `${downItems.length} need you`;
+  } else if (health.some((h) => h.note)) {
+    headingText = 'Nothing needs you';
   }
 
   // Preserve order: Engine, Demo follower, Signals, Live follower
@@ -92,6 +94,9 @@ export function StatusLine({
               <span className={cn('text-[14px]', labelClass)}>{item.label}</span>
               {isDown && item.cause ? (
                 <span className="text-[13px] text-down">Needs you: {item.cause}</span>
+              ) : null}
+              {!isDown && item.note ? (
+                <span className="text-[13px] text-ink-2">{item.note}</span>
               ) : null}
             </div>
           );

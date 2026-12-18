@@ -351,6 +351,93 @@ describe('TraderLiveScreen', () => {
     }
   });
 
+  it('describes the page as the leveraged follower on the Binance demo venue', () => {
+    vi.mocked(useTraderView).mockReturnValue({
+      data: mockData,
+      isLoading: false,
+      isFetching: false,
+      isError: false,
+      error: null,
+      dataUpdatedAt: mockData.nowMs,
+      refetch: vi.fn(),
+    } as unknown as ReturnType<typeof useTraderView<LiveData>>);
+
+    render(<TraderLiveScreen initialData={mockData} />);
+
+    expect(
+      screen.getByText(
+        'The leveraged follower of the four dynamic books, on the Binance demo venue. No live key is on the server. Mode and halt state are shown per venue below.'
+      )
+    ).toBeInTheDocument();
+  });
+
+  it('shows the owner-held halt as held, not red', () => {
+    const heldData: LiveData = {
+      ...mockData,
+      venues: [
+        {
+          ...mockData.venues[0],
+          state: {
+            ...mockData.venues[0].state,
+            halted: true,
+            haltReason: 'position_mismatch',
+            haltedAt: 1_795_801_581_861,
+          },
+        },
+        mockData.venues[1],
+      ],
+    };
+    vi.mocked(useTraderView).mockReturnValue({
+      data: heldData,
+      isLoading: false,
+      isFetching: false,
+      isError: false,
+      error: null,
+      dataUpdatedAt: heldData.nowMs,
+      refetch: vi.fn(),
+    } as unknown as ReturnType<typeof useTraderView<LiveData>>);
+
+    render(<TraderLiveScreen initialData={heldData} />);
+
+    const el = screen.getByText('Halted: position_mismatch, held by the owner until a registered pass');
+    expect(el).toBeInTheDocument();
+    expect(el).not.toHaveClass('text-down');
+    expect(el).toHaveClass('text-foreground', 'font-medium');
+  });
+
+  it('shows any other halt in red, exactly as before', () => {
+    const haltedData: LiveData = {
+      ...mockData,
+      venues: [
+        {
+          ...mockData.venues[0],
+          state: {
+            ...mockData.venues[0].state,
+            halted: true,
+            haltReason: 'position_mismatch',
+            haltedAt: 1_795_801_581_862,
+          },
+        },
+        mockData.venues[1],
+      ],
+    };
+    vi.mocked(useTraderView).mockReturnValue({
+      data: haltedData,
+      isLoading: false,
+      isFetching: false,
+      isError: false,
+      error: null,
+      dataUpdatedAt: haltedData.nowMs,
+      refetch: vi.fn(),
+    } as unknown as ReturnType<typeof useTraderView<LiveData>>);
+
+    render(<TraderLiveScreen initialData={haltedData} />);
+
+    const el = screen.getByText('Halted: position_mismatch');
+    expect(el).toBeInTheDocument();
+    expect(el).toHaveClass('text-down');
+  });
+
   describe('follower figures', () => {
     const baseFigures: LiveTradeFigures = {
       leverage: null,
