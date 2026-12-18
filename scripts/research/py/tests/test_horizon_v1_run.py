@@ -232,7 +232,7 @@ def register_lock(monkeypatch: pytest.MonkeyPatch, data_sha256: str | None) -> N
     monkeypatch.setattr(lock, "DATA_SHA256", data_sha256)
 
 
-def write_trust(folder: Path, sha: str, *, name: str = "T2.json", export: str = "E2X") -> Path:
+def write_trust(folder: Path, sha: str, *, name: str = "T2.json", export: str = lock.TRUST_EXPORT_NAME) -> Path:
     folder.mkdir(parents=True, exist_ok=True)
     (folder / name).write_text(json.dumps({"check": "T2", lock.TRUST_MANIFEST_KEY: {export: sha}}), encoding="utf-8")
     return folder
@@ -252,6 +252,7 @@ def write_anchor(
         "lock_digest": signed,
         "data_sha256": data_sha,
         "manifest_sha256": manifest,
+        "repair_log_sha256": "0" * 64,
         "judge_first": counts["judge_first"],
         "judge_last": counts["judge_last"],
         "n": counts["n"],
@@ -613,7 +614,7 @@ def test_data_check_refuses_trust_outputs_that_do_not_name_e2x_or_disagree(tiny_
     sha = manifest_sha(tiny_export)
     empty = tmp_path / "empty"
     empty.mkdir()
-    with pytest.raises(run.Refusal, match="no trust output names a manifest sha256 for E2X"):
+    with pytest.raises(run.Refusal, match=f"no trust output names a manifest sha256 for {lock.TRUST_EXPORT_NAME}"):
         run.data_check(tiny_export, anchor=None, trust_dir=empty)
     only_h = write_trust(tmp_path / "only_h", sha, export="H")
     with pytest.raises(run.Refusal, match="no trust output names"):

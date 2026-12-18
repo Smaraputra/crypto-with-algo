@@ -1,16 +1,18 @@
 """Tests for horizon/v1/trust.py: the trust checks T1 to T10 and T6b, on hand-made exports only.
 
 The world is four small exports in the exporter's format (gzip JSON lines and a manifest.json by the exporter's hash
-rule): E2X (ten coins, 40 files), H (5m and settlements), D (5m, 1h, 1d and settlements) and research-p3c (1h and 1d).
-Every coin holds 5 days of 288 five-minute bars from a seeded random walk, starting 2021-12-30 00:00 UTC. E2X ends
-after 2022-01-02, H holds the days before 2022-01-01, D the days from 2022-01-01 to 2022-01-03 (one day past E2X),
-research-p3c holds the 1h and 1d bars. The text's dates and counts are module constants of trust.py and lock.py: the
-tests move them onto this world with monkeypatch (every constant stays at the text's value in the module itself, and a
-test holds the text's values). Built once per module (about a second), copied for every test.
+rule): E2Xr (ten coins, 40 files, a manifest with a repair object), H (5m and settlements), D (5m, 1h, 1d and
+settlements) and research-p3c (1h and 1d). Every coin holds 5 days of 288 five-minute bars from a seeded random walk,
+starting 2021-12-30 00:00 UTC. E2Xr ends after 2022-01-02, H holds the days before 2022-01-01, D the days from
+2022-01-01 to 2022-01-03 (one day past E2Xr), research-p3c holds the 1h and 1d bars. The text's dates and counts are
+module constants of trust.py and lock.py: the tests move them onto this world with monkeypatch (every constant stays
+at the text's value in the module itself, and a test holds the text's values). Built once per module (about a
+second), copied for every test.
 """
 
 from __future__ import annotations
 
+import dataclasses
 import datetime as dt
 import gzip
 import hashlib
@@ -40,6 +42,13 @@ def ms(year: int, month: int, day: int, hour: int = 0, minute: int = 0) -> int:
 
 
 T1_VALUES = (lock.EXPORTER_SHA256, lock.DATASET_FORMAT_SHA256)
+REPAIR_COMMIT = "89abcdef0123456789abcdef0123456789abcdef"
+# The repair object that repair.py writes into E2Xr's manifest.json (T1 reads "of" and "script", records "commit").
+REPAIR_OBJECT = {"of": lock.E2X_DATASET_HASH, "script": lock.REPAIR_SCRIPT, "commit": REPAIR_COMMIT}
+# The repaired rows moved onto the small world: a 5m row, a 1h row and the 1d row, all inside D's overlap with E2Xr.
+REPAIRED_5M = T_FIRST + 600 * MS_5M
+REPAIRED_1H = T_FIRST + 60 * MS_1H
+REPAIRED_1D = T_FIRST + 3 * MS_1D
 FIXED_GIT = {"head": "0123456789abcdef0123456789abcdef01234567", "clean": True, "how": "git"}
 
 
@@ -148,7 +157,7 @@ def entry_of(relative: str, rows: list[dict[str, Any]], payload: bytes) -> dict[
     }
 
 
-def write_manifest(folder: Path, entries: list[dict[str, Any]]) -> None:
+def write_manifest(folder: Path, entries: list[dict[str, Any]], repair: object = None) -> None:
     manifest = {
         "version": 1,
         "generatedAt": "2026-12-05T00:00:00.000Z",
@@ -157,10 +166,12 @@ def write_manifest(folder: Path, entries: list[dict[str, Any]]) -> None:
         "files": entries,
         "datasetHash": exporter_dataset_hash([entry["sha256"] for entry in entries]),
     }
+    if repair is not None:
+        manifest["repair"] = repair
     (folder / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
 
-def write_export(folder: Path, files: dict[str, list[dict[str, Any]]]) -> None:
+def write_export(folder: Path, files: dict[str, list[dict[str, Any]]], repair: object = None) -> None:
     entries = []
     for relative, rows in files.items():
         payload = gz_bytes(rows)
@@ -168,7 +179,7 @@ def write_export(folder: Path, files: dict[str, list[dict[str, Any]]]) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(payload)
         entries.append(entry_of(relative, rows, payload))
-    write_manifest(folder, entries)
+    write_manifest(folder, entries, repair)
 
 
 def build_base(root: Path) -> None:
@@ -193,7 +204,8 @@ def build_base(root: Path) -> None:
         p3c[lock.perp_path(coin, "1h")] = hour
         p3c[lock.perp_path(coin, "1d")] = day
     for name, files in (("e2x", e2x), ("h", h), ("d", d), ("p3c", p3c)):
-        write_export(root / name, files)
+        # only E2Xr's manifest.json holds a repair object (the folder keeps the name e2x)
+        write_export(root / name, files, dict(REPAIR_OBJECT) if name == "e2x" else None)
 
 
 @pytest.fixture(scope="module")
@@ -255,17 +267,30 @@ class World:
         manifest["files"] = [
             entry_of(relative, rows, payload) if e["path"] == relative else e for e in manifest["files"]
         ]
-        write_manifest(folder, manifest["files"])
+        write_manifest(folder, manifest["files"], manifest.get("repair"))
         self.refresh()
 
     def edit_manifest(self, which: str, change: Callable[[list[dict[str, Any]]], object]) -> None:
-        """Change the manifest's entries only (the files stay), keeping datasetHash true to them."""
+        """Change the manifest's entries only (the files stay), keeping datasetHash and the repair object true."""
         folder = self.folder(which)
         manifest = json.loads((folder / "manifest.json").read_text())
         entries = manifest["files"]
         result = change(entries)
-        write_manifest(folder, entries if result is None else result)  # type: ignore[arg-type]
+        write_manifest(folder, entries if result is None else result, manifest.get("repair"))  # type: ignore[arg-type]
         self.refresh()
+
+    def edit_manifest_object(self, change: Callable[[dict[str, Any]], object]) -> None:
+        """Change E2Xr's manifest.json as a whole object (its repair object, say). The files and hashes stay."""
+        path = self.e2x / "manifest.json"
+        manifest = json.loads(path.read_text())
+        change(manifest)
+        path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+
+    def move_repair(self) -> None:
+        """Move the repaired rows of rule 1 onto the world: one 5m row, one 1h row and the 1d row, for every coin."""
+        self.mp.setattr(lock, "REPAIR_5M_MS", (REPAIRED_5M,))
+        self.mp.setattr(lock, "REPAIR_1H_MS", (REPAIRED_1H,))
+        self.mp.setattr(lock, "REPAIR_1D_MS", (REPAIRED_1D,))
 
     def check(self, name: str) -> dict[str, Any]:
         return trust.run_check(name, self.inputs(), T1_VALUES)
@@ -347,7 +372,8 @@ def test_the_text_values_are_the_modules_values() -> None:
         dt.date(2022, 4, 2),
     )
     assert trust.T9_HOUR_STARTS_MS == (ms(2024, 10, 28, 20), ms(2024, 10, 28, 21))
-    assert (trust.ZERO_VOLUME_PER_COIN, trust.ZERO_VOLUME_BTC) == (36, 55)
+    # draft 14: the family C record (36 per coin, BTCUSDT 55) less the 14 bars of 2024-10-28 that the repair fills
+    assert (trust.ZERO_VOLUME_PER_COIN, trust.ZERO_VOLUME_BTC) == (22, 41) == (36 - 14, 55 - 14)
     assert (trust.VOID_DAYS_PER_COIN, trust.VOID_DAYS_BTC) == (6, 7)
     assert trust.CHECK_ORDER == ("T1", "T2", "T3", "T4", "T5", "T6", "T6b", "T7", "T8", "T9", "T10")
     assert lock.H_FUNDING_COUNTS == {
@@ -383,9 +409,12 @@ def test_the_outputs_carry_the_manifest_shape_that_run_reads(world: World, tmp_p
     assert checked["manifest_sha256"] == e2x_sha
     # the other exports' manifests are recorded too, by name
     t6 = json.loads((out / "T6.json").read_text())[lock.TRUST_MANIFEST_KEY]
-    assert set(t6) == {"E2X", "H", "D"}
+    assert set(t6) == {lock.TRUST_EXPORT_NAME, "H", "D"}
     assert t6["H"] == hashlib.sha256((world.h / "manifest.json").read_bytes()).hexdigest()
-    assert set(json.loads((out / "T6b.json").read_text())[lock.TRUST_MANIFEST_KEY]) == {"E2X", "research-p3c"}
+    assert set(json.loads((out / "T6b.json").read_text())[lock.TRUST_MANIFEST_KEY]) == {
+        lock.TRUST_EXPORT_NAME,
+        "research-p3c",
+    }
 
 
 def test_every_output_carries_the_git_commit_and_the_library_versions(
@@ -439,7 +468,8 @@ def test_a_git_state_that_cannot_be_read_is_a_refusal(
 def test_a_t1_output_without_the_export_is_skipped_by_run_not_refused(world: World, tmp_path: Path) -> None:
     out = tmp_path / "trust"
     out.mkdir()
-    assert trust.main(["t1", "--values", *T1_VALUES, "--out", str(out / "T1.json")]) == 0
+    # draft 14: the command line needs --export for t1, so an output without one comes from check_t1 itself
+    run.write_json_atomic(out / "T1.json", trust.check_t1(*T1_VALUES))
     assert json.loads((out / "T1.json").read_text())[lock.TRUST_MANIFEST_KEY] == {}
     assert trust.main(["t2", "--export", str(world.e2x), "--out", str(out / "T2.json")]) == 0
     assert run.trust_manifest_sha(out) == hashlib.sha256((world.e2x / "manifest.json").read_bytes()).hexdigest()
@@ -603,7 +633,9 @@ def test_a_reference_that_lacks_a_file_the_check_reads_is_refused(world: World) 
     with pytest.raises(trust.TrustRefusal, match="ETHUSDT: a manifest does not list the 5m, 1h and 1d files"):
         world.check("T3")
     world.edit_manifest("e2x", lambda entries: [e for e in entries if e["path"] != EF])
-    with pytest.raises(trust.TrustRefusal, match="E2X: the manifest does not list funding/ETHUSDT/settlements"):
+    with pytest.raises(
+        trust.TrustRefusal, match=f"{lock.TRUST_EXPORT_NAME}: the manifest does not list funding/ETHUSDT/settlements"
+    ):
         world.check("T7")
 
 
@@ -633,6 +665,7 @@ def test_the_command_line_refuses_with_a_reason_on_stderr_and_writes_nothing(
 def test_t1_compares_the_two_values_with_the_text() -> None:
     ok = trust.check_t1(lock.EXPORTER_SHA256, lock.DATASET_FORMAT_SHA256)
     assert ok["passed"] is True and ok["counts"]["exporter_matches"] and ok["counts"]["format_matches"]
+    assert ok["counts"]["repair_object_read"] is False
     assert lock.EXPORTER_SHA256 == "7876eb368741c6a5417e36c3a70ac003c51079204dc044b5d3f8a2d3b76f91f7"
     assert lock.DATASET_FORMAT_SHA256 == "744a48003a02967e5b81adb85b7e2d3b133b4871fecdb919600a7829a15c6e39"
     bad_exporter = trust.check_t1("0" * 64, lock.DATASET_FORMAT_SHA256)
@@ -665,14 +698,115 @@ def test_t1_on_the_command_line(world: World, tmp_path: Path) -> None:
     record = tmp_path / "t1.txt"
     record.write_text(f"{lock.EXPORTER_SHA256}  export-dataset.ts\n{lock.DATASET_FORMAT_SHA256}  dataset-format.ts\n")
     out = tmp_path / "T1.json"
-    assert trust.main(["t1", "--record", str(record), "--out", str(out)]) == 0
+    export = ["--export", str(world.e2x)]
+    assert trust.main(["t1", "--record", str(record), *export, "--out", str(out)]) == 0
     assert json.loads(out.read_text())["passed"] is True
-    assert trust.main(["t1", "--values", "0" * 64, lock.DATASET_FORMAT_SHA256, "--out", str(out)]) == 1
+    assert trust.main(["t1", "--values", "0" * 64, lock.DATASET_FORMAT_SHA256, *export, "--out", str(out)]) == 1
     assert json.loads(out.read_text())["passed"] is False
-    assert trust.main(["t1", "--out", str(out)]) == 2
+    assert trust.main(["t1", *export, "--out", str(out)]) == 2
     # gate 151 N6: both sources at once are refused, and nothing is written
     out.unlink()
-    assert trust.main(["t1", "--values", "0" * 64, "1" * 64, "--record", str(record), "--out", str(out)]) == 2
+    assert trust.main(["t1", "--values", "0" * 64, "1" * 64, "--record", str(record), *export, "--out", str(out)]) == 2
+    assert not out.exists()
+
+
+def test_t1_on_the_command_line_needs_the_export(
+    world: World, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Draft 14: T1 reads E2Xr's repair object, so --export is required (argparse refuses, nothing is written)."""
+    record = write_t1_record(tmp_path)
+    out = tmp_path / "T1.json"
+    assert trust.main(["t1", "--record", str(record), "--out", str(out)]) == trust.EXIT_REFUSED
+    assert "--export" in capsys.readouterr().err
+    assert trust.main(["t1", "--values", *T1_VALUES, "--out", str(out)]) == trust.EXIT_REFUSED
+    assert not out.exists()
+
+
+def test_t1_through_the_runner_refuses_without_an_export() -> None:
+    """Gate 197: run_check("T1") never returns a pass without reading E2Xr's repair object."""
+    with pytest.raises(trust.TrustRefusal, match="--export is needed"):
+        trust.run_check("T1", trust.Inputs(None), T1_VALUES)
+
+
+def test_t1_reads_the_repair_object_of_the_manifest_and_records_it(world: World) -> None:
+    record = world.check("T1")
+    assert record["passed"] is True and record["problems"] == []
+    counts = record["counts"]
+    assert counts["repair_object_read"] is True
+    assert counts["repair_present"] is True
+    assert (counts["repair_of"], counts["repair_script"], counts["repair_commit"]) == (
+        lock.E2X_DATASET_HASH,
+        lock.REPAIR_SCRIPT,
+        REPAIR_COMMIT,
+    )
+    assert counts["repair_of_matches"] is True and counts["repair_script_matches"] is True
+    assert counts["exporter_matches"] is True and counts["format_matches"] is True
+    # the commit is recorded and not judged: any text, or none, passes
+    world.edit_manifest_object(lambda m: m["repair"].update(commit="anything"))
+    assert world.check("T1")["counts"]["repair_commit"] == "anything"
+    world.edit_manifest_object(lambda m: m["repair"].pop("commit"))
+    record = world.check("T1")
+    assert record["passed"] is True and record["counts"]["repair_commit"] is None
+
+
+@pytest.mark.parametrize("bad", [None, "a repair", ["of", "script"], 7])
+def test_t1_fails_without_a_repair_object(world: World, bad: object) -> None:
+    def change(manifest: dict[str, Any]) -> None:
+        if bad is None:
+            del manifest["repair"]
+        else:
+            manifest["repair"] = bad
+
+    world.edit_manifest_object(change)
+    record = world.check("T1")
+    assert record["passed"] is False
+    assert record["problems"] == [f"{lock.TRUST_EXPORT_NAME}: manifest.json holds no repair object"]
+    counts = record["counts"]
+    assert counts["repair_present"] is False
+    assert (counts["repair_of"], counts["repair_script"], counts["repair_commit"]) == (None, None, None)
+    assert counts["repair_of_matches"] is False and counts["repair_script_matches"] is False
+
+
+@pytest.mark.parametrize("value", ["0" * 64, "", None, 5])
+def test_t1_fails_when_the_repair_object_is_not_of_e2x(world: World, value: object) -> None:
+    world.edit_manifest_object(lambda m: m["repair"].update(of=value))
+    record = world.check("T1")
+    assert record["passed"] is False
+    assert record["problems"] == [f"{lock.TRUST_EXPORT_NAME}: the repair object's of is not E2X's datasetHash (rule 1)"]
+    assert record["counts"]["repair_of_matches"] is False and record["counts"]["repair_script_matches"] is True
+    assert record["counts"]["repair_of"] == (value if isinstance(value, str) else None)
+    world.edit_manifest_object(lambda m: m["repair"].pop("of"))
+    assert world.check("T1")["passed"] is False
+
+
+@pytest.mark.parametrize("value", ["horizon/v1/run.py", "", None, ["horizon/v1/repair.py"]])
+def test_t1_fails_when_the_repair_object_names_another_script(world: World, value: object) -> None:
+    world.edit_manifest_object(lambda m: m["repair"].update(script=value))
+    record = world.check("T1")
+    assert record["passed"] is False
+    assert record["problems"] == [f"{lock.TRUST_EXPORT_NAME}: the repair object's script is not horizon/v1/repair.py"]
+    assert record["counts"]["repair_script_matches"] is False and record["counts"]["repair_of_matches"] is True
+
+
+def test_t1_refuses_a_manifest_that_is_not_the_one_the_export_was_loaded_from(world: World) -> None:
+    export = trust.load_export(world.e2x, lock.TRUST_EXPORT_NAME)
+    read = trust.check_t1(*T1_VALUES, export)
+    assert read["passed"] is True and read["counts"]["repair_object_read"] is True
+    # a recorded sha256 that is not the file's
+    stale = dataclasses.replace(export, manifest_sha256="0" * 64)
+    with pytest.raises(trust.TrustRefusal, match="manifest.json is not the file that was loaded"):
+        trust.check_t1(*T1_VALUES, stale)
+    # the file changes after the export was loaded (the bytes differ, the JSON is still valid)
+    path = world.e2x / "manifest.json"
+    path.write_bytes(path.read_bytes() + b"\n")
+    with pytest.raises(trust.TrustRefusal, match="manifest.json is not the file that was loaded"):
+        trust.check_t1(*T1_VALUES, export)
+    # and the same refusal reaches the command line, with nothing written
+    out = world.root / "T1.json"
+    record = write_t1_record(world.root)
+    stale_export = dataclasses.replace(export, manifest_sha256="1" * 64)
+    world.mp.setattr(trust, "load_export", lambda *args, **kwargs: stale_export)
+    assert trust.main(["t1", "--record", str(record), "--export", str(world.e2x), "--out", str(out)]) == 2
     assert not out.exists()
 
 
@@ -1046,6 +1180,9 @@ def test_t6_counts_what_it_compared(world: World) -> None:
     assert counts["ETHUSDT/funding vs H"]["rows_compared"] == 6
     assert counts["ETHUSDT/funding vs D"]["rows_compared"] == 6
     assert counts["total_differences"] == 0
+    # the real repaired rows (2024-10-28) lie outside this world, so nothing is split off and nothing is listed
+    assert counts["differences_in_repaired_rows"] == counts["differences_outside_repaired_rows"] == 0
+    assert counts["repaired_rows_without_difference"] == 0
 
 
 @pytest.mark.parametrize("field", ["o", "h", "l", "c", "v", "qv", "n", "tbv"])
@@ -1080,7 +1217,7 @@ def test_t6_a_null_equals_a_null_and_differs_from_a_number(world: World) -> None
 
 
 def test_t6_a_row_on_one_side_only(world: World) -> None:
-    world.edit("d", E5, remove_at(20))  # E2X has a row that D lacks
+    world.edit("d", E5, remove_at(20))  # E2Xr has a row that D lacks
     record = world.check("T6")
     report = record["counts"]["ETHUSDT/5m vs D"]
     assert report["rows_only_export"] == 1 and report["rows_only_reference"] == 0
@@ -1158,6 +1295,225 @@ def test_t6b_a_difference_and_a_one_sided_row_need_an_explanation(world: World) 
     assert record["counts"]["ETHUSDT/1h vs research-p3c"]["rows_differing"] == 1
     assert record["counts"]["ETHUSDT/1d vs research-p3c"]["rows_only_export"] == 1
     assert record["counts"]["total_differences"] == 2
+    # no repaired row lies in this world: both differences are outside the repaired rows
+    assert record["counts"]["differences_in_repaired_rows"] == 0
+    assert record["counts"]["differences_outside_repaired_rows"] == 2
+
+
+def _differing_rows(record: dict[str, Any], key: str) -> set[tuple[str, str, int]]:
+    return {(row["coin"], row["file"], row["t"]) for row in record["times"][key]}
+
+
+def test_t6_a_difference_only_in_the_repaired_rows_is_listed_and_all_goes_on(
+    world: World, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Draft 14: the repaired rows go into the list of expected differences without a stop."""
+    world.move_repair()
+    world.edit("e2x", E5, scale_field(600, "qv", 2.0))
+    world.edit("e2x", E1H, scale_field(60, "n", 2))
+    world.edit("e2x", E1D, scale_field(3, "n", 2))
+    record = world.check("T6")
+    assert record["passed"] == trust.NEEDS_EXPLANATION
+    counts = record["counts"]
+    assert counts["total_differences"] == 3
+    assert counts["differences_in_repaired_rows"] == 3 and counts["differences_outside_repaired_rows"] == 0
+    for key in ("ETHUSDT/5m vs D", "ETHUSDT/1h vs D", "ETHUSDT/1d vs D"):
+        assert counts[key]["differences_in_repaired_rows"] == 1
+        assert counts[key]["differences_outside_repaired_rows"] == 0
+        assert counts[key]["repaired_rows_without_difference"] == 0
+    assert counts["ETHUSDT/5m vs H"]["differences_in_repaired_rows"] == 0
+    assert record["times"]["ETHUSDT/5m vs D"]["differing_times_in_repaired_rows"] == [REPAIRED_5M]
+    assert record["times"]["ETHUSDT/1h vs D"]["differing_times_in_repaired_rows"] == [REPAIRED_1H]
+    assert record["times"]["ETHUSDT/1d vs D"]["differing_times_in_repaired_rows"] == [REPAIRED_1D]
+    assert record["times"]["ETHUSDT/5m vs D"]["differing_times_outside_repaired_rows"] == []
+    assert _differing_rows(record, "differing_rows_in_repaired_rows") == {
+        ("ETHUSDT", E5, REPAIRED_5M),
+        ("ETHUSDT", E1H, REPAIRED_1H),
+        ("ETHUSDT", E1D, REPAIRED_1D),
+    }
+    assert record["times"]["differing_rows_outside_repaired_rows"] == []
+    # the nine other coins have the three repaired rows too, and none of them differs: they are listed
+    listed = _differing_rows(record, "repaired_rows_without_difference")
+    assert counts["repaired_rows_without_difference"] == len(listed) == 27
+    assert {coin for coin, _file, _t in listed} == set(COINS) - {"ETHUSDT"}
+    assert {t for _coin, _file, t in listed} == {REPAIRED_5M, REPAIRED_1H, REPAIRED_1D}
+    # `all` goes on past T6, and past T6b (the same three rows differ from research-p3c): it ends at T10
+    out = tmp_path / "out"
+    assert run_all(world, out) == trust.EXIT_NEEDS_EXPLANATION
+    assert sorted(path.stem for path in out.glob("*.json")) == sorted(trust.CHECK_ORDER)
+    shown = capsys.readouterr().out
+    assert "stopped" not in shown and "T6: needs explanation" in shown and "T10: True" in shown
+
+
+def test_t6_a_5m_row_at_the_1d_repaired_t_is_outside_the_repaired_rows_and_all_stops(
+    world: World, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A repaired row is (coin, file and t): the 1d repaired t is not a repaired t of the 5m file."""
+    world.move_repair()
+    index = 3 * 288
+    assert T_FIRST + index * MS_5M == REPAIRED_1D and REPAIRED_1D not in lock.REPAIR_5M_MS
+    world.edit("e2x", E5, scale_field(index, "qv", 2.0))
+    record = world.check("T6")
+    assert record["passed"] == trust.NEEDS_EXPLANATION
+    counts = record["counts"]
+    assert counts["differences_in_repaired_rows"] == 0 and counts["differences_outside_repaired_rows"] == 1
+    assert counts["ETHUSDT/5m vs D"]["differences_outside_repaired_rows"] == 1
+    assert record["times"]["ETHUSDT/5m vs D"]["differing_times_outside_repaired_rows"] == [REPAIRED_1D]
+    assert record["times"]["ETHUSDT/5m vs D"]["differing_times_in_repaired_rows"] == []
+    assert _differing_rows(record, "differing_rows_outside_repaired_rows") == {("ETHUSDT", E5, REPAIRED_1D)}
+    # no repaired row of any coin differs: all 30 are listed as rows that do not differ
+    assert counts["repaired_rows_without_difference"] == 30
+    out = tmp_path / "out"
+    assert run_all(world, out) == trust.EXIT_NEEDS_EXPLANATION
+    assert sorted(path.stem for path in out.glob("*.json")) == ["T1", "T2", "T3", "T4", "T5", "T6"]
+    assert "stopped at T6" in capsys.readouterr().out
+
+
+def test_t6_a_funding_row_at_a_repaired_t_is_outside_the_repaired_rows_and_all_stops(
+    world: World, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The funding files have no repaired row, even at the t of the repaired 1d bar."""
+    world.move_repair()
+    assert T_FIRST + 9 * 8 * MS_1H == REPAIRED_1D
+    world.edit("e2x", EF, set_field(9, "rate", 0.5))
+    record = world.check("T6")
+    counts = record["counts"]
+    assert counts["ETHUSDT/funding vs D"]["rows_differing"] == 1
+    assert counts["ETHUSDT/funding vs D"]["differences_in_repaired_rows"] == 0
+    assert counts["ETHUSDT/funding vs D"]["differences_outside_repaired_rows"] == 1
+    assert counts["differences_in_repaired_rows"] == 0 and counts["differences_outside_repaired_rows"] == 1
+    assert _differing_rows(record, "differing_rows_outside_repaired_rows") == {("ETHUSDT", EF, REPAIRED_1D)}
+    assert all(file != EF for _coin, file, _t in _differing_rows(record, "repaired_rows_without_difference"))
+    assert run_all(world, tmp_path / "out") == trust.EXIT_NEEDS_EXPLANATION
+    assert "stopped at T6" in capsys.readouterr().out
+
+
+def test_t6_a_row_on_one_side_only_is_never_a_repaired_row_difference(world: World) -> None:
+    t = H_END + 20 * MS_5M
+    world.mp.setattr(lock, "REPAIR_5M_MS", (t,))
+    world.edit("d", E5, remove_at(20))
+    record = world.check("T6")
+    report = record["counts"]["ETHUSDT/5m vs D"]
+    assert report["rows_only_export"] == 1 and report["rows_differing"] == 0
+    assert report["differences_in_repaired_rows"] == 0 and report["differences_outside_repaired_rows"] == 1
+    assert record["counts"]["differences_in_repaired_rows"] == 0
+    assert record["counts"]["differences_outside_repaired_rows"] == 1
+    # the repaired time's row is missing on one side, so it is not a row without difference (only the nine other
+    # coins' repaired rows are)
+    assert report["repaired_rows_without_difference"] == 0
+    assert record["counts"]["repaired_rows_without_difference"] == 9
+    assert ("ETHUSDT", E5, t) not in _differing_rows(record, "repaired_rows_without_difference")
+    # D is the reference and lacks the row, so the row is on the export's side only
+    assert record["times"]["differing_rows_outside_repaired_rows"] == [
+        {"coin": "ETHUSDT", "file": E5, "t": t, "side": "only_export"}
+    ]
+    assert record["times"]["ETHUSDT/5m vs D"]["one_sided_times_outside_repaired_rows"] == [
+        {"t": t, "side": "only_export"}
+    ]
+
+
+def test_t6_a_row_missing_from_e2xr_is_listed_outside_with_its_side_and_all_stops(
+    world: World, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """A row on one side only is in the outside rows, so the list agrees with `differences_outside_repaired_rows`."""
+    t = H_END + 100 * MS_5M
+    assert t not in lock.REPAIR_5M_MS
+    world.edit("e2x", E5, remove_at(576 + 100))
+    record = world.check("T6")
+    assert record["passed"] == trust.NEEDS_EXPLANATION
+    counts = record["counts"]
+    assert counts["ETHUSDT/5m vs D"]["rows_only_reference"] == 1
+    assert counts["ETHUSDT/5m vs D"]["differences_outside_repaired_rows"] == 1
+    assert counts["differences_outside_repaired_rows"] == 1
+    assert record["times"]["differing_rows_outside_repaired_rows"] == [
+        {"coin": "ETHUSDT", "file": E5, "t": t, "side": "only_reference"}
+    ]
+    assert record["times"]["ETHUSDT/5m vs D"]["differing_times_outside_repaired_rows"] == []
+    assert record["times"]["ETHUSDT/5m vs D"]["one_sided_times_outside_repaired_rows"] == [
+        {"t": t, "side": "only_reference"}
+    ]
+    assert run_all(world, tmp_path / "out") == trust.EXIT_NEEDS_EXPLANATION
+    assert "stopped at T6" in capsys.readouterr().out
+
+
+def test_t6_a_duplicate_time_at_a_repaired_time_counts_outside_and_not_in_the_repaired_rows(world: World) -> None:
+    world.move_repair()
+    assert read_rows(world.d / E5)[24]["t"] == REPAIRED_5M
+    world.edit("d", E5, lambda rows: rows.insert(25, dict(rows[24])))
+    record = world.check("T6")
+    report = record["counts"]["ETHUSDT/5m vs D"]
+    assert report["duplicate_t_reference"] == 1 and report["rows_differing"] == 0
+    assert report["differences_in_repaired_rows"] == 0
+    assert report["differences_outside_repaired_rows"] >= 1
+    assert record["counts"]["differences_in_repaired_rows"] == 0
+    assert record["counts"]["differences_outside_repaired_rows"] >= 1
+    assert ("ETHUSDT", E5, REPAIRED_5M) not in _differing_rows(record, "differing_rows_in_repaired_rows")
+    assert record["times"]["ETHUSDT/5m vs D"]["differing_times_in_repaired_rows"] == []
+    assert record["passed"] == trust.NEEDS_EXPLANATION
+
+
+def test_t6_a_difference_and_a_repaired_row_together_count_in_their_own_groups(world: World) -> None:
+    world.move_repair()
+    world.edit("e2x", E1H, scale_field(60, "n", 2))  # the repaired 1h row
+    world.edit("e2x", E1H, scale_field(70, "n", 2))  # another 1h row
+    record = world.check("T6")
+    report = record["counts"]["ETHUSDT/1h vs D"]
+    assert (report["rows_differing"], report["differences_in_repaired_rows"]) == (2, 1)
+    assert report["differences_outside_repaired_rows"] == 1
+    assert record["times"]["ETHUSDT/1h vs D"]["differing_times_in_repaired_rows"] == [REPAIRED_1H]
+    assert record["times"]["ETHUSDT/1h vs D"]["differing_times_outside_repaired_rows"] == [T_FIRST + 70 * MS_1H]
+    assert record["counts"]["total_differences"] == 2
+
+
+def test_t6b_the_repaired_1h_and_1d_rows_are_listed_and_the_5m_row_is_not_asked_for(world: World) -> None:
+    world.move_repair()
+    world.edit("e2x", E1H, scale_field(60, "n", 2))
+    world.edit("e2x", E1D, scale_field(3, "n", 2))
+    record = world.check("T6b")
+    assert record["passed"] == trust.NEEDS_EXPLANATION
+    counts = record["counts"]
+    assert counts["total_differences"] == 2
+    assert counts["differences_in_repaired_rows"] == 2 and counts["differences_outside_repaired_rows"] == 0
+    assert counts["ETHUSDT/1h vs research-p3c"]["differences_in_repaired_rows"] == 1
+    assert counts["ETHUSDT/1d vs research-p3c"]["differences_in_repaired_rows"] == 1
+    assert _differing_rows(record, "differing_rows_in_repaired_rows") == {
+        ("ETHUSDT", E1H, REPAIRED_1H),
+        ("ETHUSDT", E1D, REPAIRED_1D),
+    }
+    # nine coins, a 1h and a 1d row each; T6b does not compare the 5m files
+    listed = _differing_rows(record, "repaired_rows_without_difference")
+    assert counts["repaired_rows_without_difference"] == len(listed) == 18
+    assert all(file != lock.perp_path(coin, "5m") for coin, file, _t in listed)
+    # a difference of research-p3c in another 1h row is outside the repaired rows
+    world.edit("p3c", E1H, scale_field(9, "h", 1.001))
+    record = world.check("T6b")
+    assert record["counts"]["differences_in_repaired_rows"] == 2
+    assert record["counts"]["differences_outside_repaired_rows"] == 1
+    assert _differing_rows(record, "differing_rows_outside_repaired_rows") == {("ETHUSDT", E1H, T_FIRST + 9 * MS_1H)}
+
+
+def test_all_goes_on_past_t6b_when_only_the_repaired_rows_differ_and_stops_when_another_row_does(
+    world: World, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """E2Xr and research-p3c differ in a 1h row before D's span, so only T6b sees it: repaired, `all` goes on."""
+    world.move_repair()
+    world.mp.setattr(lock, "REPAIR_1H_MS", (T_FIRST + 10 * MS_1H,))  # before D's 1h span: only T6b sees the row
+    world.edit("e2x", E1H, scale_field(10, "n", 2))
+    out = tmp_path / "out"
+    assert run_all(world, out) == trust.EXIT_NEEDS_EXPLANATION
+    assert json.loads((out / "T6.json").read_text())["passed"] is True
+    t6b = json.loads((out / "T6b.json").read_text())
+    assert t6b["passed"] == trust.NEEDS_EXPLANATION
+    assert t6b["counts"]["differences_in_repaired_rows"] == 1
+    assert t6b["counts"]["differences_outside_repaired_rows"] == 0
+    assert sorted(path.stem for path in out.glob("*.json")) == sorted(trust.CHECK_ORDER)
+    assert "stopped" not in capsys.readouterr().out
+    # the same row, when it is not a repaired row: T6b stops the work
+    world.mp.setattr(lock, "REPAIR_1H_MS", (REPAIRED_1H,))
+    out = tmp_path / "again"
+    assert run_all(world, out) == trust.EXIT_NEEDS_EXPLANATION
+    assert sorted(path.stem for path in out.glob("*.json")) == ["T1", "T2", "T3", "T4", "T5", "T6", "T6b"]
+    assert "stopped at T6b" in capsys.readouterr().out
 
 
 # ---------------------------------------------------------------------------
@@ -1542,7 +1898,7 @@ def test_all_goes_on_after_t4_needs_an_explanation_and_stops_at_t6(
 
 
 def test_all_ends_with_the_exit_code_of_the_last_explanation_when_nothing_failed(world: World, tmp_path: Path) -> None:
-    # The same wrong 1h bar in E2X and research-p3c (before D's span): only T8 sees it.
+    # The same wrong 1h bar in E2Xr and research-p3c (before D's span): only T8 sees it.
     world.edit("e2x", E1H, scale_field(5, "h", 1.01))
     world.edit("p3c", E1H, scale_field(5, "h", 1.01))
     out = tmp_path / "out"
@@ -1591,10 +1947,11 @@ def test_t1_records_its_source_and_the_sha256_of_the_record_file(world: World, t
     assert counts["source"] == "record"
     assert counts["record_sha256"] == hashlib.sha256((tmp_path / "t1-record.txt").read_bytes()).hexdigest()
     single = tmp_path / "single.json"
-    assert trust.main(["t1", "--values", *T1_VALUES, "--out", str(single)]) == 0
+    export = ["--export", str(world.e2x)]
+    assert trust.main(["t1", "--values", *T1_VALUES, *export, "--out", str(single)]) == 0
     typed = json.loads(single.read_text())["counts"]
     assert (typed["source"], typed["record_sha256"]) == ("values", None)
-    assert trust.main(["t1", "--record", str(tmp_path / "t1-record.txt"), "--out", str(single)]) == 0
+    assert trust.main(["t1", "--record", str(tmp_path / "t1-record.txt"), *export, "--out", str(single)]) == 0
     assert json.loads(single.read_text())["counts"] == counts
     assert trust.check_t1(*T1_VALUES)["counts"]["source"] == "values"
 

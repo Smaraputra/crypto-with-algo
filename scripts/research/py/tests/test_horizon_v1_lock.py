@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import datetime as dt
 import hashlib
+import inspect
 import json
 import os
 import shutil
@@ -13,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from horizon.v1 import judge, lock, null, state, stream
+from horizon.v1 import judge, lock, null, repair, state, stream
 
 PACKAGE_DIR = Path(lock.__file__).resolve().parent
 DRAFT_RELATIVE = Path(".superpowers/research/reports/2026-12-01 E2 lock draft.md")
@@ -76,7 +77,7 @@ def test_signed_span_helper_takes_the_lines_between_the_fences() -> None:
     assert _signed_span(sample) == "line one\n  line two"
 
 
-def test_docstring_shape_of_draft_11() -> None:
+def test_docstring_shape_of_draft_14() -> None:
     doc = lock.__doc__
     assert doc is not None
     assert doc.startswith("HORIZON V1 LOCK (ledger ids horizon-v1 and horizon-v1-flag).")
@@ -91,11 +92,15 @@ def test_docstring_shape_of_draft_11() -> None:
         "PREDICTION (registered before any run)",
     ):
         assert marker in doc
-    # Draft 11: DATA_SHA256 is the only `<TO BE FILLED`, P3C_SHA256 is filled, the PREDICTION is written in.
+    # Draft 14: DATA_SHA256 is the only `<TO BE FILLED`, P3C_SHA256 is filled, the PREDICTION is written in.
     assert doc.count("<TO BE FILLED") == 1
     assert "<THE LEAD'S TEXT" not in doc
     assert f"P3C_SHA256 = {lock.P3C_SHA256}." in doc
     assert "DATA_SHA256 = <TO BE FILLED AFTER THE TRUST CHECKS PASS." in doc
+    # Draft 14: the data is E2Xr, E2X repaired by horizon/v1/repair.py, and the repair log is named.
+    assert "E2Xr" in doc
+    assert lock.E2X_DATASET_HASH in doc
+    assert "repair log" in doc
 
 
 def test_prediction_constant_is_the_prediction_paragraph() -> None:
@@ -346,6 +351,7 @@ def _anchor(digest: str = HEX_A) -> dict[str, object]:
         "lock_digest": digest,
         "data_sha256": HEX_B,
         "manifest_sha256": HEX_C,
+        "repair_log_sha256": HEX_D,
         "judge_first": "2026-05-01",
         "judge_last": "2026-06-29",
         "n": 60,
@@ -412,6 +418,35 @@ def test_anchor_problem_a_wrong_manifest_hash() -> None:
         "the anchor's manifest_sha256 differs from the sha256 of manifest.json"
     ]
     assert _problems(_anchor(), manifest_sha256=None) == []
+
+
+def test_anchor_problem_the_repair_log_sha256_is_a_64_hex_record_and_is_never_compared() -> None:
+    """Draft 14, REGISTRATION ANCHOR: the repair log's sha256 is a record, not recreated by run."""
+    line = "the anchor's repair_log_sha256 is not a sha256"
+    for bad in ("", "abc", "A" * 64, "g" * 64, HEX_A + "a", HEX_A[:-1], None, 5, [HEX_A]):
+        anchor = _anchor()
+        anchor["repair_log_sha256"] = bad
+        assert _problems(anchor) == [line], bad
+    for good in (HEX_A, HEX_B, HEX_C, HEX_D, "0123456789abcdef" * 4):
+        anchor = _anchor()
+        anchor["repair_log_sha256"] = good
+        assert _problems(anchor) == []
+    # nothing found is handed to anchor_problems for it, so no value of it can differ from anything
+    parameters = inspect.signature(lock.anchor_problems).parameters
+    assert not [name for name in parameters if "repair" in name]
+    assert _problems(_anchor(), manifest_sha256=None, counts=None) == []
+
+
+def test_the_repair_constants_are_repair_pys() -> None:
+    """Draft 14, rule 1 and CHECKS A: trust.py takes the repaired rows from lock, and lock holds repair.py's values."""
+    assert lock.E2X_DATASET_HASH == repair.E2X_DATASET_HASH
+    assert lock.E2X_DATASET_HASH == "281ddad23113b5b196443e2479be8042adf113b696b5ecc221b013223f68975e"
+    assert lock.REPAIR_5M_MS == repair.GAP_5M_MS
+    assert lock.REPAIR_1H_MS == repair.HOURS_MS
+    assert lock.REPAIR_1D_MS == (repair.DAY_MS,)
+    assert len(lock.REPAIR_5M_MS) == 16 and len(lock.REPAIR_1H_MS) == 3 and len(lock.REPAIR_1D_MS) == 1
+    assert lock.REPAIR_SCRIPT == "horizon/v1/repair.py"
+    assert lock.TRUST_EXPORT_NAME == "E2Xr"
 
 
 def test_anchor_problem_ledger_ids() -> None:

@@ -71,29 +71,38 @@ only in the research image, on the research server, with --network none, a memor
 
 REGISTRATION ANCHOR. scripts/research/py/records/horizon_v1_registration.json holds the lock digest, DATA_SHA256
 (rule 1), JUDGE_FIRST and N as the count printed them, per trial K, the number of HIGH days, the number of position
-changes and the number of days without a reading as the count printed them, the two ledger ids, the sha256 of the
-export's manifest.json (the manifest the trust checks read),
+changes and the number of days without a reading as the count printed them, the two ledger ids, the sha256 of
+E2Xr's manifest.json (the manifest the trust checks read), the sha256 of the repair log of rule 1,
 the sha256 of the outputs of the trust checks and of the return-free checks 1 to 3 (CHECKS below, for data-check the
 output of the standalone run before the count), and the owner's signature (date and the digest signed). run refuses
 to start when the file is absent, when the lock digest run finds differs from the digest named by the owner's
 signature in the anchor (after a signed amendment: from the digest named by the owner's signature on the newest
 amendment), when DATA_SHA256, the sha256 of manifest.json or the two ledger ids differ from what run finds, or when
-the owner's signature is missing. The sha256 of the outputs of the checks are a record and are not recreated by run. run builds both states
+the owner's signature is missing. The sha256 of the outputs of the checks and of the repair log are a record and
+are not recreated by run. run builds both states
 before any return is computed and stops unless each
 trial's four counts equal the anchor's. The anchor, this lock and the ledger entry are added in one commit. Every
 difference that a trust check reports as explained is written into the anchor with its explanation, and the owner
 approves that list before DATA_SHA256 is filled. The result is written to
 scripts/research/py/records/horizon_v1_result.json.
 
-1. DATA. One export, E2X, written by scripts/research/export-dataset.ts (file sha256
+1. DATA. One dataset, E2Xr, made from one export, E2X, written by scripts/research/export-dataset.ts (file sha256
    7876eb368741c6a5417e36c3a70ac003c51079204dc044b5d3f8a2d3b76f91f7) from the production database after the f1 dry
    run on that server has ended and the deploy step that follows it is finished: datasets perp and funding, perp
    series klines, intervals 5m, 1h and 1d, the ten
    signal coins (BTCUSDT, ETHUSDT, BNBUSDT, SOLUSDT, XRPUSDT, ADAUSDT, DOGEUSDT, AVAXUSDT, DOTUSDT, LINKUSDT),
    2020-01-01T00:00:00.000Z to 2026-06-30T23:59:59.999Z, into an empty folder. 40 files: perp/<SYMBOL>/5m.jsonl.gz,
    1h.jsonl.gz and 1d.jsonl.gz, and funding/<SYMBOL>/settlements.jsonl.gz. Kline rows carry t (open time, epoch ms
-   UTC), o, h, l, c, v, qv, n, tbv. Settlement rows carry t, rate, intervalHours.
-   DATA_SHA256 is the export's datasetHash (the sha256 of its 40 file sha256 values, sorted, joined by newlines).
+   UTC), o, h, l, c, v, qv, n, tbv. Settlement rows carry t, rate, intervalHours. E2X's datasetHash is
+   281ddad23113b5b196443e2479be8042adf113b696b5ecc221b013223f68975e. Binance's archive klines lack the trades of
+   2024-10-28 from about 19:59 to about 21:13 UTC for all ten coins, and E2X's 5m bars 19:55 to 21:10, its 1h bars
+   19:00, 20:00 and 21:00 and its 1d bar of that day are short of them. E2Xr is E2X repaired by horizon/v1/repair.py:
+   per coin those 16 5m bars are rebuilt from Binance's archive aggregate trades of 2024-10-28 (ten files, sha256
+   pinned in repair.py), and the three 1h bars and the 1d bar from the repaired 5m bars, 20 rows per coin, 200 in all.
+   Every other row and every funding file is E2X's, byte for byte. The repair writes a log of every changed row, and
+   E2Xr's manifest.json names the repair. 2024-10-28 stays void under rule 4a: its 5m bars 16:25 and 16:30 have
+   zero volume on all ten coins, a pause that every source shows.
+   DATA_SHA256 is E2Xr's datasetHash (the sha256 of its 40 file sha256 values, sorted, joined by newlines).
    DATA_SHA256 = <TO BE FILLED AFTER THE TRUST CHECKS PASS. THE OWNER SIGNS ONLY A DIGEST IN WHICH IT IS FILLED>.
    The study reads the 20 files 5m.jsonl.gz and settlements.jsonl.gz. The 1h and 1d files are opened only by the
    trust checks. Nothing with t at or after 2026-07-01 00:00 UTC is read. No other dataset is read.
@@ -340,21 +349,26 @@ scripts/research/py/records/horizon_v1_result.json.
 
 CHECKS, before the signature. No check computes a return of the stream of rule 6, a statistic or a p. Each prints
 counts, hashes and the times of structural problems only. The sha256 of the output of every trust check and of the
-return-free checks 1 to 3 is written into the anchor.
+return-free checks 1 to 3 is written into the anchor. The trust outputs written into the anchor are those of the
+last run of each of T1 to T10 and T6b on E2Xr. Each of them, and the repair log, records the lock digest it ran
+with. That digest differs from the signed digest because horizon/v1 changes after them (at least lock.py:
+DATA_SHA256 and what CHECKS B lets change before the signature). Outputs of checks run on E2X are not trust
+outputs of this text.
 A. TRUST CHECKS ON THE EXPORT, before DATA_SHA256 is filled. They run on the research server with --network none
-   (T1 reads its two hashes on production, see T1), on copies of E2X, of the Round 4 exports H (2020 to 2021,
+   (T1 reads its two hashes on production, see T1), on copies of E2Xr, of the Round 4 exports H (2020 to 2021,
    datasetHash 346e4747c566214d67c9246f164d7e3a551c091928be74511e0526a3b12e067e) and D (2022-01-01 to 2026-06-30,
    datasetHash 11c87b9c8a97c367b6cd7c0c983f4d2bd9e940f62856a85c6e76537ac18a9a62) and of the repaired copy research-p3c
    (datasetHash P3C_SHA256, below), each copy checked against its manifest's sha256 values and its datasetHash (for
-   H, D and research-p3c the value named here, for E2X the manifest's own, recomputed from its 40 values). The H
+   H, D and research-p3c the value named here, for E2Xr the manifest's own, recomputed from its 40 values). The H
    manifest that T3, T5 and T7 read has sha256 56f3e7157813faba35442fbb0393bce725e3e1e948d26be76cae26f3e0093fb3. A
    comparison is for equality of rows. Every trust output records the sha256 of the manifest.json of each export it
    read.
    P3C_SHA256 = b4c1a0461ca518f802ef0001a8d0c535fc1b8544ddcf95c0ee28120e4c302d18.
    T1  Exporter identity. The sha256 of export-dataset.ts and of dataset-format.ts are read inside the image that
-       made the export, on production, beside the export. They equal the value of rule 1 and
+       made E2X, on production, beside E2X. They equal the value of rule 1 and
        744a48003a02967e5b81adb85b7e2d3b133b4871fecdb919600a7829a15c6e39. The comparison is part of the trust checks
-       on the research server.
+       on the research server. E2Xr's manifest.json holds a repair object whose "of" is E2X's datasetHash (rule 1)
+       and whose "script" is horizon/v1/repair.py.
    T2  Manifest. 40 files, none with 0 rows, every startMs at or after 2020-01-01 00:00, every kline endMs the last
        bar of 2026-06-30 (23:55, 23:00, 00:00), nothing at or after 2026-07-01.
    T3  Each coin's first 5m bar equals the H manifest's. Its 1h and 1d files start within one bar of it.
@@ -366,9 +380,14 @@ A. TRUST CHECKS ON THE EXPORT, before DATA_SHA256 is filled. They run on the res
    T6  Equality with the Round 4 exports, row by row on t: 5m klines and funding against H for 2020 to 2021, and 5m,
        1h and 1d klines and funding against D on their overlap from 2022-01-01. Per file: rows compared, rows on one
        side only, rows with a differing field, the first and the last differing t. Passes with 0 differences. Any
-       difference stops the work and goes to the owner with its list.
-   T6b The export's 1h and 1d klines against research-p3c (P3C_SHA256) on their overlap. Passes with 0
-       differences.
+       difference in a row (coin, file and t) that the repair log does not name stops the work and goes to the owner
+       with its list. The 200 rows of the repair (rule 1) differ from D by construction and are listed as expected
+       differences, each with its row in the repair log. A difference in any other row, or a listed row that does not
+       differ, is not explained by the repair.
+   T6b E2Xr's 1h and 1d klines against research-p3c (P3C_SHA256) on their overlap. Passes with 0
+       differences. The 40 repaired 1h and 1d rows (rule 1) differ by construction, because research-p3c holds the
+       same short bars as E2X there, and are listed as expected differences. A difference in any other row, or a
+       listed row that does not differ, is not explained by the repair.
    T7  Funding. Settlements per coin, gaps over 8 h 1 min, the intervalHours values, stamps off the hour, duplicated
        t. For 2020 to 2021 the counts equal the H manifest's. Gaps and changes of interval after 2021 are listed.
    T8  Aggregation. Every 1h bar equals its twelve 5m bars and every 1d bar its 288 (open of the first, highest high,
@@ -376,11 +395,14 @@ A. TRUST CHECKS ON THE EXPORT, before DATA_SHA256 is filled. They run on the res
    T9  The recorded defects of research-p3b are absent. SOLUSDT and XRPUSDT have full days on 2022-02-26 to 02-28 and
        on 2022-04-01 to 04-02 at all three intervals, and for all ten coins the 1h bars of 2024-10-28 20:00 and 21:00
        UTC have volume above zero and pass T8.
-   T10 Zero-volume 5m bars per coin. On 2022-01-01 to 2026-06-30 the count equals the family C record: 36 per coin,
-       BTCUSDT 55, voiding 6 days per coin, BTCUSDT 7. The counts of 2020 to 2021 are listed.
+   T10 Zero-volume 5m bars per coin. On 2022-01-01 to 2026-06-30 the count equals the family C record (36 per coin,
+       BTCUSDT 55, voiding 6 days per coin, BTCUSDT 7) less the 14 bars 20:00 to 21:05 of 2024-10-28 that the repair
+       fills: 22 per coin, BTCUSDT 41, voiding 6 days per coin, BTCUSDT 7. The counts of 2020 to 2021 are listed.
    Every difference that T4, T6, T6b or T8 reports as explained is written into the anchor with its explanation, and
-   the owner approves that list before DATA_SHA256 is filled (REGISTRATION ANCHOR). For T6 and T6b a difference stops
-   the work first, and the check counts as passed only once the owner has approved its explanation in that list.
+   the owner approves that list before DATA_SHA256 is filled (REGISTRATION ANCHOR). For T6 and T6b a difference in
+   a row (coin, file and t) that the repair log does not name stops the work first, and the check counts as passed
+   only once the owner has approved its explanation in that list. The rows the repair log names go into that list
+   without a stop.
 B. RETURN-FREE CHECKS ON THE STUDY, on the frozen text, after DATA_SHA256 is filled, with the commands of horizon/v1.
    The frozen text is this text with rules 1 to 14, CHECKS and the PREDICTION final and DATA_SHA256 and P3C_SHA256
    filled. After it only the four pass probabilities of the PREDICTION, the lists of rule 2 and a strike of trial F
@@ -519,6 +541,7 @@ __all__ = [
     "DRAWS",
     "DRY_RUN_PACKAGE_SHA256",
     "D_DATASET_SHA256",
+    "E2X_DATASET_HASH",
     "EXPORTER_SHA256",
     "FLAG_THRESHOLD",
     "FROZEN_TEXT_PATTERNS",
@@ -549,6 +572,10 @@ __all__ = [
     "PREDICTION_DRAFT_5",
     "PREDICTION_DRAFT_6",
     "REGISTERED_TRIALS",
+    "REPAIR_1D_MS",
+    "REPAIR_1H_MS",
+    "REPAIR_5M_MS",
+    "REPAIR_SCRIPT",
     "RESULT_PATH",
     "SEED",
     "SEED_F",
@@ -623,8 +650,18 @@ EXPORTER_SHA256 = "7876eb368741c6a5417e36c3a70ac003c51079204dc044b5d3f8a2d3b76f9
 DATASET_FORMAT_SHA256 = (
     "744a48003a02967e5b81adb85b7e2d3b133b4871fecdb919600a7829a15c6e39"  # dataset-format.ts, CHECKS T1
 )
-# The lead fills DATA_SHA256 (the export's datasetHash) after the trust checks pass. None means "not registered".
+# The lead fills DATA_SHA256 (E2Xr's datasetHash) after the trust checks pass. None means "not registered".
 DATA_SHA256: str | None = None
+
+# Draft 14 rule 1 and CHECKS A (T1, T6, T6b): E2Xr is E2X repaired by horizon/v1/repair.py. E2X_DATASET_HASH is E2X's
+# datasetHash, which the repair object of E2Xr's manifest.json names as "of" (T1). REPAIR_SCRIPT is the repair object's
+# "script". The repaired rows (T6, T6b), per coin: the 16 5m bars 2024-10-28 19:55 to 21:10 UTC, the three 1h bars 19:00,
+# 20:00 and 21:00, and the 1d bar of 2024-10-28 (open times in milliseconds).
+E2X_DATASET_HASH = "281ddad23113b5b196443e2479be8042adf113b696b5ecc221b013223f68975e"
+REPAIR_SCRIPT = "horizon/v1/repair.py"
+REPAIR_5M_MS: tuple[int, ...] = tuple(1_730_145_300_000 + 300_000 * k for k in range(16))
+REPAIR_1H_MS: tuple[int, ...] = (1_730_142_000_000, 1_730_145_600_000, 1_730_149_200_000)
+REPAIR_1D_MS: tuple[int, ...] = (1_730_073_600_000,)
 
 # CHECKS A: the reference exports and the repaired copy, named by their full datasetHash.
 H_DATASET_SHA256 = "346e4747c566214d67c9246f164d7e3a551c091928be74511e0526a3b12e067e"
@@ -636,9 +673,9 @@ POWER_RESULT_SHA256 = "297f89247b69905237e7db61ff53d065782319dba82baca437ee69a08
 
 # CHOICE: how `run data-check` reads the sha256 of manifest.json that the trust checks recorded (draft 8, CHECKS B.1).
 # Every trust output is a JSON object whose "manifest_sha256" member maps the name of each export it read to the
-# sha256 of that export's manifest.json, and E2X is the name of the export under test.
+# sha256 of that export's manifest.json, and E2Xr is the name of the export under test.
 TRUST_MANIFEST_KEY = "manifest_sha256"
-TRUST_EXPORT_NAME = "E2X"
+TRUST_EXPORT_NAME = "E2Xr"
 
 # Section 8.1 of the lock draft (T7, not part of the text to sign): the settlement counts of the H manifest, 2020 to 2021.
 H_FUNDING_COUNTS = {
@@ -763,6 +800,7 @@ ANCHOR_FIELDS = (
     "trials",
     "ledger_ids",
     "manifest_sha256",
+    "repair_log_sha256",
     "check_output_sha256",
     "explained_differences",
     "signature",
@@ -1049,6 +1087,9 @@ def anchor_problems(
         problems.append("the anchor's data_sha256 differs from DATA_SHA256")
     if manifest_sha256 is not None and anchor.get("manifest_sha256") != manifest_sha256:
         problems.append("the anchor's manifest_sha256 differs from the sha256 of manifest.json")
+    # Draft 14, REGISTRATION ANCHOR: the repair log's sha256 is a record, not recreated by run, so it is never compared.
+    if "repair_log_sha256" in anchor and not _is_hex64(anchor["repair_log_sha256"]):
+        problems.append("the anchor's repair_log_sha256 is not a sha256")
     ids = registered_ledger_ids()
     if anchor.get("ledger_ids") != ids:
         problems.append("the anchor's ledger_ids are not " + " and ".join(ids.values()))
