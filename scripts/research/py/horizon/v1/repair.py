@@ -995,6 +995,8 @@ def _build_log(
 ) -> dict[str, Any]:
     return {
         "script": SCRIPT_NAME,
+        "banner": run.make_banner("repair", git),
+        "package_sha256": lock.package_sha256(),
         "commit": commit,
         "git_how": git["how"],
         "tree_clean": git["clean"],
@@ -1011,6 +1013,7 @@ def _build_log(
             "price": PRICE_BOUND,
             "percentile": PERCENTILE,
             "calibration_bars": pins.calibration_bars,
+            "relative_difference": "(rest - new) / new, per field, signed",
             "note": "n, qv and tbv are logged under unjudged and are not judged",
         },
         "changed_rows_per_coin": CHANGED_ROWS_PER_COIN,

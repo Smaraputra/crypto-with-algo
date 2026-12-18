@@ -24,6 +24,8 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+import pandas as pd
 import pytest
 
 from horizon.v1 import lock, repair, run, trust
@@ -551,6 +553,24 @@ def test_bar_building_goes_by_time_then_id_with_exact_decimal_sums() -> None:
     assert third.v == Decimal("1.3") and third.qv == Decimal("65.05") and third.n == 2 and third.tbv == Decimal("0.7")
 
 
+def test_a_later_transact_time_with_a_smaller_id_closes_the_bar() -> None:
+    base = DAY + 20 * MS_1H  # 20:00
+    rows = [
+        ["31", "10.0", "0.1", "310", "310", str(base + 1000), "false"],  # the earliest time, the largest id
+        ["30", "20.0", "0.2", "300", "300", str(base + 2000), "true"],
+        ["29", "15.0", "0.3", "290", "290", str(base + 3000), "false"],  # the latest time, the smallest id
+    ]
+    built = repair.build_bars(zip_of(rows))
+    assert sorted(built.bars) == [base]
+    bar = built.bars[base]
+    # time first: o is the price of the earliest time and c the price of the latest time, whatever the ids say
+    assert (bar.o, bar.c) == (Decimal("10.0"), Decimal("15.0"))
+    assert (bar.h, bar.l) == (Decimal("20.0"), Decimal("10.0"))
+    assert bar.v == Decimal("0.6") and bar.n == 3
+    reversed_built = repair.build_bars(zip_of(rows[::-1]))
+    assert reversed_built.bars == built.bars
+
+
 def test_an_equal_duplicate_row_counts_once() -> None:
     rows = make_trades(0)
     single = repair.build_bars(zip_of(rows))
@@ -565,6 +585,8 @@ def test_the_agg_trade_id_must_be_contiguous_over_the_window() -> None:
     assert repair.build_bars(zip_of(make_trades(0)), window=window).window_trades > 0
     with pytest.raises(repair.RepairRefusal, match="not contiguous"):
         repair.build_bars(zip_of(make_trades(0, jump=(245, 5))), window=window)
+    with pytest.raises(repair.RepairRefusal, match="not contiguous"):  # the hole at 21:10, the last bar of the window
+        repair.build_bars(zip_of(make_trades(0, jump=(254, 5))), window=window)
     with pytest.raises(repair.RepairRefusal, match="outside the day"):
         repair.build_bars(zip_of(make_trades(0)), day_ms=DAY + MS_1D)
 
@@ -687,6 +709,15 @@ def test_the_log_holds_the_inputs_the_rows_and_the_comparisons(
     for path in [out, *out.rglob("*")]:
         assert not stat.S_IMODE(path.stat().st_mode) & 0o222, path
     assert record["commit"] == COMMIT and record["git_how"] == "git" and record["tree_clean"] is True
+    banner = record["banner"]
+    assert banner == run.make_banner("repair", FIXED_GIT)
+    assert banner["command"] == "repair"
+    assert banner["lock_digest"] == lock.lock_digest()
+    assert banner["git_commit"] == COMMIT and banner["git_how"] == "git" and banner["tree_clean"] is True
+    assert banner["numpy"] == np.__version__ and banner["pandas"] == pd.__version__
+    assert record["package_sha256"] == lock.package_sha256()
+    assert "repair.py" in record["package_sha256"]
+    assert record["bounds"]["relative_difference"] == "(rest - new) / new, per field, signed"
     started = dt.datetime.fromisoformat(record["started_utc"])
     assert started.tzinfo is not None and started <= dt.datetime.fromisoformat(record["ended_utc"])
     assert record["inputs"]["e2x_dataset_hash"] == world.dataset_hash
@@ -740,6 +771,18 @@ def test_two_runs_give_identical_folder_bytes(world: World, tmp_path: Path, unlo
         assert left.is_dir() == right.is_dir()
         if left.is_file():
             assert left.read_bytes() == right.read_bytes(), name
+
+
+def test_every_gzip_file_written_has_a_zero_mtime_field(world: World, tmp_path: Path, unlock: list[Path]) -> None:
+    out = tmp_path / "e2xr"
+    call(world, out, tmp_path / "repair-log.json")
+    unlock.append(out)
+    written = sorted(out.rglob("*.gz"))
+    assert len(written) == 4 * len(COINS)  # 5m, 1h, 1d and funding of each coin
+    for path in written:
+        raw = path.read_bytes()
+        assert raw[:2] == b"\x1f\x8b", path
+        assert raw[4:8] == b"\x00\x00\x00\x00", path  # the gzip MTIME field
 
 
 # ---------------------------------------------------------------------------
@@ -849,6 +892,13 @@ def test_an_empty_gap_bar_is_refused(world: World, tmp_path: Path) -> None:
 
 def test_a_gap_in_the_agg_trade_id_is_refused(world: World, tmp_path: Path) -> None:
     world.trades["ETHUSDT"] = make_trades(1, jump=(245, 5))
+    world.write()
+    refuse(world, tmp_path, "not contiguous")
+
+
+def test_a_gap_in_the_agg_trade_id_at_the_21_10_bar_is_refused(world: World, tmp_path: Path) -> None:
+    assert DAY + 254 * MS_5M == GAP[-1]  # bar 254 of the day is 21:10, the last bar of the gap
+    world.trades["BTCUSDT"] = make_trades(0, jump=(254, 5))
     world.write()
     refuse(world, tmp_path, "not contiguous")
 
