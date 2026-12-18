@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added: a test gate on the research server, a pre-check before CI
+- `scripts/ops/gate-send.sh` (Mac) sends `git archive` of one commit or tree over one ssh call and starts `scripts/ops/gate-run.sh` on the research server, which runs the stages of `.github/workflows/ci.yml` (install, lint, typecheck, unit, build, E2E against `mongo:7` on a private network) in containers pinned to cores 0 to 5, never as root, with only its work and cache folders mounted. It refuses while the recorders read a null `lagMsP99`, under 80 GiB free, beside a container on cores 0 to 5, or past the memory rule, and its last line is `GATE_EXIT <code>`. A pre-check only: CI on a ready PR stays the merge gate. Tested by `scripts/ops/gate-run.test.ts` against a stub docker.
+
 ### Fixed: a flat coin is confirmed before the follower calls it position gone
 - The venue can show a trade's position flat a few seconds before it reports the fired stop as finished; on 2026-11-27 that order of reads halted `trader-live` for `position_mismatch` on a trade whose stop had fired. `watchTrade` and `protectTrade` now call a flat coin "position gone" only after it has read flat for `mismatchConfirmMs` (4 s, below the reconcile's `settleMs`), kept per trade in the follower's memory; a liquidation still closes at once and a coin held again restarts the wait. The step's wait and the reconcile's both run from the end of the first read to the start of the deciding read on the same passes, so the step decides first unless its venue reads fail or it returns early, in which case the reconcile halts.
 
