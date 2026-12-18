@@ -23,6 +23,16 @@
  * `positioningZ720` are mildly positive there, but the interval is what decides
  * and neither clears it.
  *
+ * Audit note (B8, with K10): the criterion fired for positioningZ only, and was
+ * fixed as 'or', not 'and'. On ten coins each tanh target is divided by 10 and
+ * every book starts flat, so the cells with band 0.1, 0.25 or 0.5 could never
+ * open a position or be selected. Band 0 was forced, not preferred by a biased
+ * metric, and Phase 5 tested a book with no band (proved in the code as run,
+ * seen in the one surviving report, five reports are missing). The 1d rows
+ * undercharge funding (M8). The 4h depth imbalance fade never ran in this
+ * container. The track-wide closing is unsafe. The positioningZ fail stands for
+ * the bandless tanh book only.
+ *
  * REVIEW M8, 2026-10-01: the three 1d rows above were computed while
  * `simulateExposure` charged ONE funding settlement per bar from the per-8h
  * rate, a two-thirds undercharge on every 1d bar (it spans three settlements).
@@ -48,6 +58,11 @@
  * iid returns, which a continuously rebalanced book has and a wide band does
  * not, so the selection metric is biased against exactly the container this
  * phase was built to test.
+ *
+ * Audit note (B8, with K10) on the first caveat and on the paragraph above,
+ * both kept as written: band 0 was forced, not preferred by a biased metric.
+ * The cells with a band could never open a position (see the audit note under
+ * the closing paragraph).
  *
  * WHAT IS THE SAME AS THE DISCRETE PATH, AND WHAT IS NOT
  *
@@ -215,6 +230,13 @@
  * the book harder, so the null draws pay at least as much cost, the same
  * caveat Phase 5 recorded at 1d. The conclusion rests on the expectancy
  * gate.
+ *
+ * Audit note (B8, verdict audit of 2026-12-13, the paragraph above is kept as
+ * written): this closes realizedVol20 in an equal-dollar rank book at 1h and
+ * 4h only. fundingRate, topTraderPositionRatio, a volatility-scaled weighting
+ * and the robustness reads never ran. depthImbalance1 was left out of the lock
+ * without a reason (case D2: unsafe). Read as 'the equal-dollar realizedVol20
+ * book fails', not 'the axis closes'.
  *
  * THE FINDING WORTH KEEPING (observation, not a change to the
  * pre-registration). A rank IC of -0.0745 (1h) and -0.0788 (4h) with quarter

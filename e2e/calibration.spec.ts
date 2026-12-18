@@ -3,12 +3,11 @@ import { test, expect } from '@playwright/test';
 /**
  * The admin signal calibration page.
  *
- * ADMIN_EMAIL is not set in the E2E environment, so the Playwright user is
- * never an admin and the admin-branch tests here skip, the same arrangement
- * optimization.spec.ts uses and for the same reason. The first test runs
+ * The E2E ADMIN_EMAIL matches no test user, so the Playwright user is never an
+ * admin and the admin-branch tests here skip. The first test runs
  * unconditionally and asserts whichever branch is actually taken, so a gate
- * regression on this route cannot pass unnoticed just because the environment
- * has no admin configured. To run the rest, point ADMIN_EMAIL at the test user.
+ * regression on this route cannot pass unnoticed just because the run has no
+ * admin user. To run the rest, point ADMIN_EMAIL at the test user.
  *
  * Nothing here asserts a number. The page reads the live SignalOutcome record,
  * which in a fresh E2E database is empty and in a synced one is whatever the

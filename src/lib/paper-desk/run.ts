@@ -2,6 +2,7 @@ import type { OHLCV } from '@/types/market';
 import type { TradingStyle } from '@/lib/models/signal-template';
 import { SIGNAL_SYMBOLS } from '@/lib/signals/signal-symbols';
 import { getCandles } from '@/lib/candle-ingestion';
+import { Candle } from '@/lib/models/candle';
 import { GlobalSignal } from '@/lib/models/global-signal';
 import { HistoricalSnapshot } from '@/lib/models/historical-snapshot';
 import { PaperBook, type IPaperBook } from '@/lib/models/paper-book';
@@ -304,6 +305,24 @@ export function planBars(
   return { bars, pending, capped };
 }
 
+/**
+ * The cheap look before the load. When NO signal symbol has a candle after the cursor, returns how many
+ * symbols have candles at all (what the full load reports as `symbols`); otherwise null.
+ *
+ * With no candle after the cursor the bar list is empty whatever the scores say, so the run steps nothing.
+ * The desk runs every minute and a book gets a new bar once per interval, so this is the common case, and
+ * loading ten symbols' windows to find it out was the whole cost of an idle run.
+ */
+export async function idleSymbols(key: BookKey, cursor: number): Promise<number | null> {
+  const { interval } = key;
+  const newer = await Promise.all(
+    SIGNAL_SYMBOLS.map((symbol) => Candle.exists({ symbol, interval, timestamp: { $gt: cursor } }))
+  );
+  if (newer.some((hit) => hit !== null)) return null;
+  const any = await Promise.all(SIGNAL_SYMBOLS.map((symbol) => Candle.exists({ symbol, interval })));
+  return any.filter((hit) => hit !== null).length;
+}
+
 async function runBook(key: BookKey, now: number, owner: string): Promise<BookRunReport> {
   const { tradingStyle, interval } = key;
   const intervalMs = intervalToMs(interval);
@@ -345,8 +364,17 @@ async function runBook(key: BookKey, now: number, owner: string): Promise<BookRu
 
   let leaseHeld = true;
   try {
+    // Read first, as the full path does: a style with no registered cadence is an error on an idle run too.
     const cadenceSeconds = computeCadenceSeconds(tradingStyle);
     const windowBars = STOP_WINDOW_BARS + MAX_CATCHUP_BARS + 2;
+
+    if (leased.lastProcessedBarTime !== null) {
+      const idle = await idleSymbols(key, leased.lastProcessedBarTime);
+      if (idle !== null) {
+        report.symbols = idle;
+        return report;
+      }
+    }
 
     const perSymbol = new Map<string, SymbolRun>();
     for (const symbol of SIGNAL_SYMBOLS) {
