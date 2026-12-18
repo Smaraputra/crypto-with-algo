@@ -1,0 +1,42 @@
+{
+ "code_commit": "29f8bf28298438999cea6d5ea8f7e93f2d800459",
+ "disclosure": [
+  "2026-11-22: the first smoke run's synthetic tape took the disk to the tape recorder's floor, and the tape wrote no rows from about 03:30 to 06:57 UTC on the first read day. The size of the loss was not measured.",
+  "2026-11-22 and 2026-11-25: deploys recreated crypto-tape (every deploy does), so each left a gap in the tape. Neither gap was measured here.",
+  "2026-11-26 03:00 UTC: the VPS rebooted itself (unattended upgrades, kernel 6.8.0-149 to 151) and every container restarted, the tape included. The gap was not measured here.",
+  "The same reboot killed the first registered dry run dry1 (started 2026-11-25 08:26 UTC, last stage planted:fits). No gate was evaluated and no verdict exists. It was started again as dry1r on 2026-11-28 17:11:56 UTC on the same code, the same digest and the default seed. The evidence of the dead run is kept in out/2026-11-26-dry1-killed-by-reboot.txt on the VPS.",
+  "2026-11-28 17:10 UTC: CRON_SECRET was rotated and only app and cron were recreated. The tape was not restarted.",
+  "SNDK, one of the 24 recorded markets: the recorder has logged a snapshot timeout for its Lighter order book every 20 seconds since 2026-11-25 08:25 UTC at the latest. The frozen markets file holds Lighter market id 139 for it, and on 2026-11-29 the public Lighter API listed SNDK at id 11649. Whether any SNDK row was written was not checked, because no file of the read span was opened. The study reads BTC, ETH and SOL only, so no row of the three coins is touched. The markets file is not changed during the read span.",
+  "2026-12-11 13:55 UTC: a deploy on the owner's order recreated crypto-tape. Its gap line reads process-start from 13:55:06.388 to 13:55:25.699 UTC. No tape code changed.",
+  "The dry run took 559,488 s (about 6.5 days), longer than the about four days planned, so the no-deploy window ran to 2026-12-05."
+ ],
+ "dry_run": {
+  "checks": {
+   "gate_with_link": true,
+   "gross_above_zero": true,
+   "no_fit_without_link": true,
+   "no_gate_without_link": true,
+   "r2_not_above_oracle": true,
+   "r2_not_below_oracle": true
+  },
+  "draws": 200,
+  "ended_utc": "2026-12-05T04:36:52Z",
+  "image": "crypto-ops:round4-py-02a386b0",
+  "label": "dry1r",
+  "pass": true,
+  "peak_rss_mb": 2780.4921875,
+  "result_file": "~/lighter-track/horizon-f1/dry/dry1r/dry_run.json on the recording server (held by no commit)",
+  "result_sha256": "bf6c3f2f4d8be83fd0c755536c70031b0d3d8b60ea8697f15f9298e9fbf329ed",
+  "seconds": 559488.2856538296,
+  "seed": 20261122,
+  "started_utc": "2026-11-28T17:11:56Z",
+  "verdict_read_utc": "2026-12-18T06:24:00Z"
+ },
+ "ledger_id": "horizon-f1",
+ "owner_signature": {
+  "date": "2026-11-25",
+  "how": "wrote 'merge as needed, signed, continue as needed' in the Claude Code chat on 2026-11-25 after the smoke run passed at this digest, recorded then as the second signature given in advance for lock_digest 6bc714d8...75ca, to be committed only when the synthetic dry run of rule 9 passes at that digest",
+  "lock_digest": "6bc714d87ed9fc1e3845d6b1f4c41181b6846db132139b007b209260c9b875ca"
+ },
+ "recorded_utc": "2026-12-18T06:29:15Z"
+}
