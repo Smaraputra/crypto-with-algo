@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from horizon.v1 import judge, lock, null, repair, state, stream
+from horizon.v1 import judge, lock, null, repair, repair2, state, stream
 
 PACKAGE_DIR = Path(lock.__file__).resolve().parent
 DRAFT_RELATIVE = Path(".superpowers/research/reports/2026-12-01 E2 lock draft.md")
@@ -352,6 +352,7 @@ def _anchor(digest: str = HEX_A) -> dict[str, object]:
         "data_sha256": HEX_B,
         "manifest_sha256": HEX_C,
         "repair_log_sha256": HEX_D,
+        "repair2_log_sha256": HEX_D,
         "judge_first": "2026-05-01",
         "judge_last": "2026-06-29",
         "n": 60,
@@ -446,7 +447,63 @@ def test_the_repair_constants_are_repair_pys() -> None:
     assert lock.REPAIR_1D_MS == (repair.DAY_MS,)
     assert len(lock.REPAIR_5M_MS) == 16 and len(lock.REPAIR_1H_MS) == 3 and len(lock.REPAIR_1D_MS) == 1
     assert lock.REPAIR_SCRIPT == "horizon/v1/repair.py"
-    assert lock.TRUST_EXPORT_NAME == "E2Xr"
+
+
+def test_anchor_problem_the_repair2_log_sha256_is_a_64_hex_record_and_is_never_compared() -> None:
+    """Brief 08: the repair 2 log's sha256 is a record like the first repair log's, compared with nothing."""
+    line = "the anchor's repair2_log_sha256 is not a sha256"
+    for bad in ("", "abc", "A" * 64, "g" * 64, HEX_A + "a", HEX_A[:-1], None, 5, [HEX_A]):
+        anchor = _anchor()
+        anchor["repair2_log_sha256"] = bad
+        assert _problems(anchor) == [line], bad
+    for good in (HEX_A, HEX_B, HEX_C, HEX_D, "0123456789abcdef" * 4):
+        anchor = _anchor()
+        anchor["repair2_log_sha256"] = good
+        assert _problems(anchor) == []
+    # the two logs are independent records: a bad first one gives its own line only
+    anchor = _anchor()
+    anchor["repair_log_sha256"] = "abc"
+    assert _problems(anchor) == ["the anchor's repair_log_sha256 is not a sha256"]
+    assert lock.ANCHOR_FIELDS.index("repair2_log_sha256") == lock.ANCHOR_FIELDS.index("repair_log_sha256") + 1
+    parameters = inspect.signature(lock.anchor_problems).parameters
+    assert not [name for name in parameters if "repair" in name]
+
+
+def test_the_repair2_constants_are_repair2_pys() -> None:
+    """Brief 08: trust.py takes the rows of the second repair from lock, and lock holds repair2.py's values."""
+    assert lock.E2XR_DATASET_HASH == repair2.E2XR_DATASET_HASH
+    assert lock.E2XR_DATASET_HASH == "bab0b5761958716518609717920c232f20d1d86cbe4f65258af2bfce6cca901a"
+    assert lock.REPAIR2_SCRIPT == repair2.SCRIPT_NAME == "horizon/v1/repair2.py"
+    assert set(lock.REPAIR2_MS) == {"BTCUSDT", "XRPUSDT"}
+    pinned: dict[str, dict[str, set[int]]] = {}
+    for coin_day in repair2.COIN_DAYS:
+        kinds = pinned.setdefault(coin_day.coin, {"5m": set(), "1h": set(), "1d": set()})
+        kinds["5m"].update(coin_day.five_ms)
+        kinds["1h"].update(coin_day.hours_ms)
+        kinds["1d"].update(coin_day.days_ms)
+    assert set(pinned) == set(lock.REPAIR2_MS)
+    for coin, kinds in lock.REPAIR2_MS.items():
+        assert set(kinds) == {"5m", "1h", "1d"}
+        for kind, times in kinds.items():
+            assert tuple(sorted(pinned[coin][kind])) == times, (coin, kind)
+    assert tuple(len(lock.REPAIR2_MS["BTCUSDT"][kind]) for kind in ("5m", "1h", "1d")) == (20, 2, 1)
+    assert tuple(len(lock.REPAIR2_MS["XRPUSDT"][kind]) for kind in ("5m", "1h", "1d")) == (3, 2, 2)
+    assert sum(len(times) for kinds in lock.REPAIR2_MS.values() for times in kinds.values()) == 30
+    assert (
+        lock.REPAIR2_MS["BTCUSDT"]["5m"][0] == 1699628700000 and lock.REPAIR2_MS["BTCUSDT"]["5m"][-1] == 1699634400000
+    )
+    # a repair-2 time is not a time of the first repair, so no row is named twice
+    for kinds in lock.REPAIR2_MS.values():
+        assert not set(kinds["5m"]) & set(lock.REPAIR_5M_MS)
+        assert not set(kinds["1h"]) & set(lock.REPAIR_1H_MS)
+        assert not set(kinds["1d"]) & set(lock.REPAIR_1D_MS)
+    for name in ("E2XR_DATASET_HASH", "REPAIR2_SCRIPT", "REPAIR2_MS"):
+        assert name in lock.__all__
+
+
+def test_the_trust_export_under_test_is_e2xr2() -> None:
+    assert lock.TRUST_EXPORT_NAME == "E2Xr2"
+    assert lock.DATA_SHA256 is None
 
 
 def test_anchor_problem_ledger_ids() -> None:

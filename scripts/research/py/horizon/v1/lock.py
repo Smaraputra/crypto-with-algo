@@ -541,6 +541,7 @@ __all__ = [
     "DRAWS",
     "DRY_RUN_PACKAGE_SHA256",
     "D_DATASET_SHA256",
+    "E2XR_DATASET_HASH",
     "E2X_DATASET_HASH",
     "EXPORTER_SHA256",
     "FLAG_THRESHOLD",
@@ -572,6 +573,8 @@ __all__ = [
     "PREDICTION_DRAFT_5",
     "PREDICTION_DRAFT_6",
     "REGISTERED_TRIALS",
+    "REPAIR2_MS",
+    "REPAIR2_SCRIPT",
     "REPAIR_1D_MS",
     "REPAIR_1H_MS",
     "REPAIR_5M_MS",
@@ -663,6 +666,27 @@ REPAIR_5M_MS: tuple[int, ...] = tuple(1_730_145_300_000 + 300_000 * k for k in r
 REPAIR_1H_MS: tuple[int, ...] = (1_730_142_000_000, 1_730_145_600_000, 1_730_149_200_000)
 REPAIR_1D_MS: tuple[int, ...] = (1_730_073_600_000,)
 
+# Brief 08 (the owner's ruling of 2026-12-18 17:50:00Z, "Repair both from trades"): E2Xr2 is E2Xr repaired a second time
+# by horizon/v1/repair2.py. E2XR_DATASET_HASH is E2Xr's datasetHash, which the repair2 object of E2Xr2's manifest.json
+# names as "of" (T1). REPAIR2_SCRIPT is the repair2 object's "script". REPAIR2_MS holds the repaired rows of the second
+# repair, per coin and file kind (open times in milliseconds, BTCUSDT and XRPUSDT only): BTCUSDT 2023-11-10 5m 15:05 to
+# 16:40 (20 bars), 1h 15:00 and 16:00, 1d 2023-11-10; XRPUSDT 5m 2020-01-16 23:45, 2020-01-17 00:15 and 00:25, 1h
+# 2020-01-16 23:00 and 2020-01-17 00:00, 1d 2020-01-16 and 2020-01-17.
+E2XR_DATASET_HASH = "bab0b5761958716518609717920c232f20d1d86cbe4f65258af2bfce6cca901a"
+REPAIR2_SCRIPT = "horizon/v1/repair2.py"
+REPAIR2_MS: dict[str, dict[str, tuple[int, ...]]] = {
+    "BTCUSDT": {
+        "5m": tuple(1_699_628_700_000 + 300_000 * k for k in range(20)),
+        "1h": (1_699_628_400_000, 1_699_632_000_000),
+        "1d": (1_699_574_400_000,),
+    },
+    "XRPUSDT": {
+        "5m": (1_579_218_300_000, 1_579_220_100_000, 1_579_220_700_000),
+        "1h": (1_579_215_600_000, 1_579_219_200_000),
+        "1d": (1_579_132_800_000, 1_579_219_200_000),
+    },
+}
+
 # CHECKS A: the reference exports and the repaired copy, named by their full datasetHash.
 H_DATASET_SHA256 = "346e4747c566214d67c9246f164d7e3a551c091928be74511e0526a3b12e067e"
 D_DATASET_SHA256 = "11c87b9c8a97c367b6cd7c0c983f4d2bd9e940f62856a85c6e76537ac18a9a62"
@@ -673,9 +697,10 @@ POWER_RESULT_SHA256 = "297f89247b69905237e7db61ff53d065782319dba82baca437ee69a08
 
 # CHOICE: how `run data-check` reads the sha256 of manifest.json that the trust checks recorded (draft 8, CHECKS B.1).
 # Every trust output is a JSON object whose "manifest_sha256" member maps the name of each export it read to the
-# sha256 of that export's manifest.json, and E2Xr is the name of the export under test.
+# sha256 of that export's manifest.json, and E2Xr2 is the name of the export under test (brief 08: E2Xr, the first
+# repair, is no longer the export under test, so the outputs of trust run 2, keyed "E2Xr", no longer count).
 TRUST_MANIFEST_KEY = "manifest_sha256"
-TRUST_EXPORT_NAME = "E2Xr"
+TRUST_EXPORT_NAME = "E2Xr2"
 
 # Section 8.1 of the lock draft (T7, not part of the text to sign): the settlement counts of the H manifest, 2020 to 2021.
 H_FUNDING_COUNTS = {
@@ -801,6 +826,7 @@ ANCHOR_FIELDS = (
     "ledger_ids",
     "manifest_sha256",
     "repair_log_sha256",
+    "repair2_log_sha256",
     "check_output_sha256",
     "explained_differences",
     "signature",
@@ -1090,6 +1116,9 @@ def anchor_problems(
     # Draft 14, REGISTRATION ANCHOR: the repair log's sha256 is a record, not recreated by run, so it is never compared.
     if "repair_log_sha256" in anchor and not _is_hex64(anchor["repair_log_sha256"]):
         problems.append("the anchor's repair_log_sha256 is not a sha256")
+    # Brief 08: the same for the repair 2 log, a record that is compared with nothing.
+    if "repair2_log_sha256" in anchor and not _is_hex64(anchor["repair2_log_sha256"]):
+        problems.append("the anchor's repair2_log_sha256 is not a sha256")
     ids = registered_ledger_ids()
     if anchor.get("ledger_ids") != ids:
         problems.append("the anchor's ledger_ids are not " + " and ".join(ids.values()))

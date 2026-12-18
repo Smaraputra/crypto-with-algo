@@ -12,11 +12,11 @@ printed record, never typed values) and an --out folder that does not exist or i
 No check computes a return of the stream, a statistic or a p. Each output is a JSON object with the fields of
 run.make_banner (the command, the lock digest, the git commit and how it was attested, whether the tree is clean, the
 numpy and pandas versions: the text's "Every output records the digest, the git commit and the numpy and pandas
-versions"), the check's name, the sha256 of the manifest.json of each export read (under `manifest_sha256`, E2Xr for the
-export under test, the shape run.py reads), `passed` (true, false, or "needs explanation" where the text lets a listed
-item be explained), counts, the times (t, epoch ms) of structural problems and one-line problems. Every list the text
-asks for is written in full. An output holds no price, no volume value and no rate, and no float at all: counts,
-times, hashes and names only. T8 may name the field that disagrees.
+versions"), the check's name, the sha256 of the manifest.json of each export read (under `manifest_sha256`, E2Xr2
+for the export under test, the shape run.py reads), `passed` (true, false, or "needs explanation" where the text lets
+a listed item be explained), counts, the times (t, epoch ms) of structural problems and one-line problems. Every list
+the text asks for is written in full. An output holds no price, no volume value and no rate, and no float at all:
+counts, times, hashes and names only. T8 may name the field that disagrees.
 
 Exit code: 0 passed, 1 failed, 2 refusal (a reason on stderr, nothing on stdout, no output file), 3 "needs
 explanation". A refusal is a failed precondition and not a check result: a file whose sha256 is not its manifest's, a
@@ -116,13 +116,14 @@ T9_FULL_DAYS = (
 )
 T9_HOUR_STARTS_MS = (_ms(2024, 10, 28, 20), _ms(2024, 10, 28, 21))
 
-# T10 (draft 14): "the count equals the family C record (36 per coin, BTCUSDT 55, voiding 6 days per coin, BTCUSDT 7)
-# less the 14 bars 20:00 to 21:05 of 2024-10-28 that the repair fills: 22 per coin, BTCUSDT 41, voiding 6 days per
-# coin, BTCUSDT 7."
+# T10 (draft 14 text, quoted as it stands until draft 15): "the count equals the family C record (36 per coin, BTCUSDT
+# 55, voiding 6 days per coin, BTCUSDT 7) less the 14 bars 20:00 to 21:05 of 2024-10-28 that the repair fills: 22 per
+# coin, BTCUSDT 41, voiding 6 days per coin, BTCUSDT 7." Brief 08: the second repair (E2Xr2) also fills BTCUSDT's 19
+# zero-volume bars of 2023-11-10 15:10 to 16:40, so BTCUSDT has 41 - 19 = 22 zero-volume bars and 7 - 1 = 6 void days.
 ZERO_VOLUME_PER_COIN = 22
-ZERO_VOLUME_BTC = 41
+ZERO_VOLUME_BTC = 22
 VOID_DAYS_PER_COIN = 6
-VOID_DAYS_BTC = 7
+VOID_DAYS_BTC = 6
 
 # CHOICE: T8's tolerance. open, high, low and close must be exactly equal, the summed volume equal to a relative 1e-9.
 VOLUME_REL_TOL = 1e-9
@@ -168,7 +169,7 @@ def load_export(
 
     The sha256 of the manifest's file sha256 values, sorted and joined by newlines (the exporter's rule, as
     run.dataset_hash has it), must equal the manifest's own `datasetHash`. `dataset_hash` is the value on record for
-    H, D and research-p3c (for E2Xr the manifest's own recomputed value, and DATA_SHA256 once it is filled).
+    H, D and research-p3c (for E2Xr2 the manifest's own recomputed value, and DATA_SHA256 once it is filled).
     `manifest_sha256` is the value on record for the sha256 of the manifest.json file (H). Any difference is a
     TrustRefusal.
     """
@@ -590,12 +591,14 @@ def _recorded_text(value: object) -> str | None:
 
 
 def _t1_repair(export: Export) -> tuple[dict[str, Any], list[str]]:
-    """T1's reading of the repair object of the export's manifest.json: (the counts to record, the problems).
+    """T1's reading of the repair objects of the export's manifest.json: (the counts to record, the problems).
 
     The manifest.json at the export's root is read again and its sha256 must equal the one `load_export` recorded for
     that export, else it is a TrustRefusal (the bytes T1 reads are the bytes the other checks hash). The repair object
-    must exist and be an object, its "of" must be lock.E2X_DATASET_HASH and its "script" lock.REPAIR_SCRIPT. The
-    "commit" is recorded and not judged.
+    (the first repair, E2X to E2Xr) must exist and be an object, its "of" must be lock.E2X_DATASET_HASH and its
+    "script" lock.REPAIR_SCRIPT. The repair2 object (the second repair, E2Xr to E2Xr2, brief 08) must exist and be an
+    object, its "of" must be lock.E2XR_DATASET_HASH and its "script" lock.REPAIR2_SCRIPT. The "commit" of each is
+    recorded and not judged.
     """
     path = export.root / "manifest.json"
     try:
@@ -609,6 +612,7 @@ def _t1_repair(export: Export) -> tuple[dict[str, Any], list[str]]:
     except ValueError as exc:
         raise TrustRefusal(f"{export.name}: manifest.json is not valid JSON") from exc
     repair = manifest.get("repair") if isinstance(manifest, dict) else None
+    repair2 = manifest.get("repair2") if isinstance(manifest, dict) else None
     problems: list[str] = []
     if not isinstance(repair, dict):
         problems.append(f"{export.name}: manifest.json holds no repair object")
@@ -620,6 +624,16 @@ def _t1_repair(export: Export) -> tuple[dict[str, Any], list[str]]:
             problems.append(f"{export.name}: the repair object's of is not E2X's datasetHash (rule 1)")
         if repair.get("script") != lock.REPAIR_SCRIPT:
             problems.append(f"{export.name}: the repair object's script is not {lock.REPAIR_SCRIPT}")
+    if not isinstance(repair2, dict):
+        problems.append(f"{export.name}: manifest.json holds no repair2 object")
+        repair2 = {}
+        present2 = False
+    else:
+        present2 = True
+        if repair2.get("of") != lock.E2XR_DATASET_HASH:
+            problems.append(f"{export.name}: the repair2 object's of is not E2Xr's datasetHash (brief 08)")
+        if repair2.get("script") != lock.REPAIR2_SCRIPT:
+            problems.append(f"{export.name}: the repair2 object's script is not {lock.REPAIR2_SCRIPT}")
     counts = {
         "repair_present": present,
         "repair_of": _recorded_text(repair.get("of")),
@@ -629,6 +643,14 @@ def _t1_repair(export: Export) -> tuple[dict[str, Any], list[str]]:
         "repair_script_expected": lock.REPAIR_SCRIPT,
         "repair_script_matches": present and repair.get("script") == lock.REPAIR_SCRIPT,
         "repair_commit": _recorded_text(repair.get("commit")),
+        "repair2_present": present2,
+        "repair2_of": _recorded_text(repair2.get("of")),
+        "repair2_of_expected": lock.E2XR_DATASET_HASH,
+        "repair2_of_matches": present2 and repair2.get("of") == lock.E2XR_DATASET_HASH,
+        "repair2_script": _recorded_text(repair2.get("script")),
+        "repair2_script_expected": lock.REPAIR2_SCRIPT,
+        "repair2_script_matches": present2 and repair2.get("script") == lock.REPAIR2_SCRIPT,
+        "repair2_commit": _recorded_text(repair2.get("commit")),
     }
     return counts, problems
 
@@ -641,17 +663,19 @@ def check_t1(
 ) -> dict[str, Any]:
     """T1: the sha256 of export-dataset.ts and of dataset-format.ts equal the two values of the text.
 
-    Text (draft 14): "Exporter identity. The sha256 of export-dataset.ts and of dataset-format.ts are read inside the
+    Text (draft 14, quoted as it stands until draft 15, which names E2Xr2 and adds the repair2 object of brief 08):
+    "Exporter identity. The sha256 of export-dataset.ts and of dataset-format.ts are read inside the
     image that made E2X, on production, beside E2X. They equal the value of rule 1 and 744a4800...6e39. The comparison
     is part of the trust checks on the research server. E2Xr's manifest.json holds a repair object whose "of" is E2X's
     datasetHash (rule 1) and whose "script" is horizon/v1/repair.py." The reading is a shell step on production. This
     function compares the two printed values with lock.EXPORTER_SHA256 and lock.DATASET_FORMAT_SHA256, and, when the
-    export is given, reads its repair object (`_t1_repair`: of, script, and the recorded commit).
+    export (E2Xr2) is given, reads its two repair objects, `repair` and `repair2` (`_t1_repair`: of, script, and the
+    recorded commit of each).
 
     The output records where the two values came from (K5, gate 150 N3): `source` is "record" with `record_sha256`, the
     sha256 of the printed record file, or "values" (typed on the command line) with `record_sha256` null.
 
-    Without an export the repair sentence of the text is not checked and `repair_object_read` is false. The trust
+    Without an export the repair sentences of the text are not checked and `repair_object_read` is false. The trust
     runner (`run_check`, the command line, `all`) always passes one.
     """
     problems = []
@@ -729,8 +753,8 @@ def check_t3(inputs: Inputs) -> dict[str, Any]:
     """T3 First bars. Text: "Each coin's first 5m bar equals the H manifest's. Its 1h and 1d files start within one bar
     of it."
 
-    Coded: per coin, the E2Xr manifest's startMs of the 5m file equals the H manifest's startMs of its 5m file, and the
-    startMs of the E2Xr 1h file differs from it by at most one hour, of the 1d file by at most one day (before or
+    Coded: per coin, the E2Xr2 manifest's startMs of the 5m file equals the H manifest's startMs of its 5m file, and the
+    startMs of the E2Xr2 1h file differs from it by at most one hour, of the 1d file by at most one day (before or
     after).
     Manifest values only (the files are opened by T4 and later, which refuse a manifest unlike its file).
     """
@@ -915,23 +939,28 @@ def check_t5(inputs: Inputs) -> dict[str, Any]:
     return _record("T5", _verdict(problems), [export, h], counts, times, problems)
 
 
-def _repaired_ms(kind: str) -> frozenset[int]:
-    """The open times of the repaired rows of one file kind, per coin (draft 14, rule 1), read from lock at call time.
+def _repaired_ms(kind: str, coin: str) -> frozenset[int]:
+    """The open times of the repaired rows of one file kind of one coin, read from lock at call time.
 
-    Funding has no repaired row. trust.py never imports horizon.v1.repair (repair imports trust): the times are the
-    lock constants, and a test holds that they equal repair.py's.
+    The first repair (draft 14, rule 1) repairs the same times for every coin (lock.REPAIR_5M_MS, REPAIR_1H_MS,
+    REPAIR_1D_MS). The second repair (brief 08) repairs the times that lock.REPAIR2_MS names for its coins only (BTCUSDT
+    and XRPUSDT). Funding has no repaired row. trust.py never imports horizon.v1.repair or horizon.v1.repair2 (they
+    import trust): the times are the lock constants, and tests hold that they equal the scripts'.
     """
     if kind == "5m":
-        return frozenset(lock.REPAIR_5M_MS)
-    if kind == "1h":
-        return frozenset(lock.REPAIR_1H_MS)
-    if kind == "1d":
-        return frozenset(lock.REPAIR_1D_MS)
-    return frozenset()
+        first = lock.REPAIR_5M_MS
+    elif kind == "1h":
+        first = lock.REPAIR_1H_MS
+    elif kind == "1d":
+        first = lock.REPAIR_1D_MS
+    else:
+        return frozenset()
+    return frozenset(first) | frozenset(lock.REPAIR2_MS.get(coin, {}).get(kind, ()))
 
 
-def _repair_split(kind: str, report: Mapping[str, Any]) -> dict[str, Any]:
-    """Split one file's `compare_tables` report by the repaired rows (a row is (coin, file, t), the file fixes kind).
+def _repair_split(kind: str, coin: str, report: Mapping[str, Any]) -> dict[str, Any]:
+    """Split one file's `compare_tables` report by the repaired rows (a row is (coin, file, t), the file fixes kind
+    and the coin).
 
     `in_repaired` are the differing times that are repaired rows, `outside` the other differing times, `one_sided` the
     rows on one side only as {"t", "side"} ("only_export" or "only_reference"), and `unchanged` the repaired times
@@ -940,7 +969,7 @@ def _repair_split(kind: str, report: Mapping[str, Any]) -> dict[str, Any]:
     as without difference. A duplicate t counts outside without a time (`compare_tables` records no times for
     duplicates).
     """
-    repaired = _repaired_ms(kind)
+    repaired = _repaired_ms(kind, coin)
     differing: list[int] = report["differing_times"]
     in_repaired = [t for t in differing if t in repaired]
     outside = [t for t in differing if t not in repaired]
@@ -970,7 +999,8 @@ def _compare_all(
     export file is read once and compared with every reference, then freed.
 
     Draft 14: the repaired rows (lock.REPAIR_5M_MS, REPAIR_1H_MS, REPAIR_1D_MS, for every coin of lock.SIGNAL_COINS)
-    differ from D and research-p3c by construction and are listed as expected differences. Per key and in total the
+    differ from D and research-p3c by construction and are listed as expected differences. Brief 08 adds the rows of
+    the second repair (lock.REPAIR2_MS, BTCUSDT and XRPUSDT only: the coin of the row decides). Per key and in total the
     output holds `differences_in_repaired_rows`, `differences_outside_repaired_rows` (every other difference: a
     differing row, a row on one side only, a duplicate t) and `repaired_rows_without_difference` (the count, and the
     rows as {coin, file, t} in `times`), with the times of each group. A row on one side only counts outside and is
@@ -1007,7 +1037,7 @@ def _compare_all(
                     report["bad_fields_reference"] = theirs.bad_fields
                     del theirs
                     key = f"{coin}/{pair} vs {label}"
-                    split = _repair_split(kind, report)
+                    split = _repair_split(kind, coin, report)
                     differences = _differences(report)
                     outside = differences - len(split["in_repaired"])
                     counts[key] = {k: v for k, v in report.items() if not isinstance(v, list)}
@@ -1050,7 +1080,8 @@ def check_t6(inputs: Inputs) -> dict[str, Any]:
     difference in a row (coin, file and t) that the repair log does not name stops the work and goes to the owner with
     its list. The 200 rows of the repair (rule 1) differ from D by construction and are listed as expected differences,
     each with its row in the repair log. A difference in any other row, or a listed row that does not differ, is not
-    explained by the repair."
+    explained by the repair." (Draft 14, quoted as it stands until draft 15, which adds the at most 30 rows of the
+    second repair of brief 08 to the rows the repair logs name.)
 
     Coded with compare_tables: H over t before 2022-01-01, D from 2022-01-01, each cut to the span both files cover.
     Every field is compared (o, h, l, c, v, qv, n, tbv for a kline, rate and intervalHours for a settlement). A
@@ -1075,12 +1106,15 @@ def check_t6(inputs: Inputs) -> dict[str, Any]:
 
 
 def check_t6b(inputs: Inputs) -> dict[str, Any]:
-    """T6b Against research-p3c. Text: "E2Xr's 1h and 1d klines against research-p3c (P3C_SHA256) on their overlap.
-    Passes with 0 differences. The 40 repaired 1h and 1d rows (rule 1) differ by construction, because research-p3c
-    holds the same short bars as E2X there, and are listed as expected differences. A difference in any other row, or a
-    listed row that does not differ, is not explained by the repair."
+    """T6b Against research-p3c. Text (draft 14, quoted as it stands until draft 15): "E2Xr's 1h and 1d klines against
+    research-p3c (P3C_SHA256) on their overlap. Passes with 0 differences. The 40 repaired 1h and 1d rows (rule 1)
+    differ by construction, because research-p3c holds the same short bars as E2X there, and are listed as expected
+    differences. A difference in any other row, or a listed row that does not differ, is not explained by the
+    repair."
 
-    Coded as T6 with the window left open (the overlap is the span both files cover), and split as T6 is.
+    Coded as T6 with the window left open (the overlap is the span both files cover), and split as T6 is. The 1h and 1d
+    rows of the second repair (brief 08) are repaired rows of their coin too, and a repair-2 row whose bytes did not
+    change is listed under `repaired_rows_without_difference` and does not stop `all` (the repair 2 log says so).
     """
     export, p3c = _e2x(inputs), _p3c(inputs)
     references = {"research-p3c": (p3c, [("1h", "1h", (None, None)), ("1d", "1d", (None, None))])}
@@ -1245,10 +1279,13 @@ def check_t9(inputs: Inputs) -> dict[str, Any]:
 
 
 def check_t10(inputs: Inputs) -> dict[str, Any]:
-    """T10 Zero-volume 5m bars. Text (draft 14): "Zero-volume 5m bars per coin. On 2022-01-01 to 2026-06-30 the count
-    equals the family C record (36 per coin, BTCUSDT 55, voiding 6 days per coin, BTCUSDT 7) less the 14 bars 20:00 to
-    21:05 of 2024-10-28 that the repair fills: 22 per coin, BTCUSDT 41, voiding 6 days per coin, BTCUSDT 7. The counts
-    of 2020 to 2021 are listed."
+    """T10 Zero-volume 5m bars. Text (draft 14, quoted as it stands until draft 15): "Zero-volume 5m bars per coin. On
+    2022-01-01 to 2026-06-30 the count equals the family C record (36 per coin, BTCUSDT 55, voiding 6 days per coin,
+    BTCUSDT 7) less the 14 bars 20:00 to 21:05 of 2024-10-28 that the repair fills: 22 per coin, BTCUSDT 41, voiding 6
+    days per coin, BTCUSDT 7. The counts of 2020 to 2021 are listed."
+
+    Brief 08: the second repair also fills BTCUSDT's 19 zero-volume bars of 2023-11-10 15:10 to 16:40, so the coded
+    counts for BTCUSDT are 22 zero-volume bars and 6 voided days (from 41 and 7). The other coins are unchanged.
 
     Coded: per coin, in the file after duplicates are dropped (the first row of a t kept), the 5m bars with t from
     2022-01-01 and before CUTOFF_MS whose volume is exactly zero, and the number of distinct UTC days that hold one
@@ -1375,7 +1412,7 @@ def build_parser() -> argparse.ArgumentParser:
     one = commands.add_parser("t1", help="T1: compare the two printed sha256 values with the expected ones")
     one.add_argument("--values", nargs=2, metavar=("EXPORTER_SHA", "FORMAT_SHA"))
     one.add_argument("--record", type=Path, help="the printed record (sha256sum lines of the two files)")
-    one.add_argument("--export", type=Path, required=True, help="E2Xr: its manifest sha256 and its repair object")
+    one.add_argument("--export", type=Path, required=True, help="E2Xr2: its manifest sha256 and its repair objects")
     one.add_argument("--out", type=Path, required=True)
     for name in CHECKS:
         sub = commands.add_parser(name.lower(), help=f"{name} of CHECKS A")

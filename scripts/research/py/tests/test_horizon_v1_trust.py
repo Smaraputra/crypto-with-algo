@@ -1,9 +1,10 @@
 """Tests for horizon/v1/trust.py: the trust checks T1 to T10 and T6b, on hand-made exports only.
 
 The world is four small exports in the exporter's format (gzip JSON lines and a manifest.json by the exporter's hash
-rule): E2Xr (ten coins, 40 files, a manifest with a repair object), H (5m and settlements), D (5m, 1h, 1d and
-settlements) and research-p3c (1h and 1d). Every coin holds 5 days of 288 five-minute bars from a seeded random walk,
-starting 2021-12-30 00:00 UTC. E2Xr ends after 2022-01-02, H holds the days before 2022-01-01, D the days from
+rule): E2Xr2 (ten coins, 40 files, a manifest with a repair object and a repair2 object; the folder is named e2x), H
+(5m and settlements), D (5m, 1h, 1d and settlements) and research-p3c (1h and 1d). Every coin holds 5 days of 288
+five-minute bars from a seeded random walk,
+starting 2021-12-30 00:00 UTC. E2Xr2 ends after 2022-01-02, H holds the days before 2022-01-01, D the days from
 2022-01-01 to 2022-01-03 (one day past E2Xr), research-p3c holds the 1h and 1d bars. The text's dates and counts are
 module constants of trust.py and lock.py: the tests move them onto this world with monkeypatch (every constant stays
 at the text's value in the module itself, and a test holds the text's values). Built once per module (about a
@@ -45,10 +46,19 @@ T1_VALUES = (lock.EXPORTER_SHA256, lock.DATASET_FORMAT_SHA256)
 REPAIR_COMMIT = "89abcdef0123456789abcdef0123456789abcdef"
 # The repair object that repair.py writes into E2Xr's manifest.json (T1 reads "of" and "script", records "commit").
 REPAIR_OBJECT = {"of": lock.E2X_DATASET_HASH, "script": lock.REPAIR_SCRIPT, "commit": REPAIR_COMMIT}
+# The repair2 object that repair2.py writes into E2Xr2's manifest.json (brief 08: T1 reads "of" and "script", records
+# "commit"). The manifest of every world holds both objects.
+REPAIR2_COMMIT = "fedcba9876543210fedcba9876543210fedcba98"
+REPAIR2_OBJECT = {"of": lock.E2XR_DATASET_HASH, "script": lock.REPAIR2_SCRIPT, "commit": REPAIR2_COMMIT}
 # The repaired rows moved onto the small world: a 5m row, a 1h row and the 1d row, all inside D's overlap with E2Xr.
 REPAIRED_5M = T_FIRST + 600 * MS_5M
 REPAIRED_1H = T_FIRST + 60 * MS_1H
 REPAIRED_1D = T_FIRST + 3 * MS_1D
+# The rows of the second repair moved onto the small world, for one coin (ETHUSDT): a 5m row, a 1h row and a 1d row,
+# inside D's overlap with E2Xr2 and apart from the rows of the first repair.
+REPAIRED2_5M = T_FIRST + 700 * MS_5M
+REPAIRED2_1H = T_FIRST + 80 * MS_1H
+REPAIRED2_1D = T_FIRST + 2 * MS_1D
 FIXED_GIT = {"head": "0123456789abcdef0123456789abcdef01234567", "clean": True, "how": "git"}
 
 
@@ -157,7 +167,7 @@ def entry_of(relative: str, rows: list[dict[str, Any]], payload: bytes) -> dict[
     }
 
 
-def write_manifest(folder: Path, entries: list[dict[str, Any]], repair: object = None) -> None:
+def write_manifest(folder: Path, entries: list[dict[str, Any]], repair: object = None, repair2: object = None) -> None:
     manifest = {
         "version": 1,
         "generatedAt": "2026-12-05T00:00:00.000Z",
@@ -168,10 +178,14 @@ def write_manifest(folder: Path, entries: list[dict[str, Any]], repair: object =
     }
     if repair is not None:
         manifest["repair"] = repair
+    if repair2 is not None:
+        manifest["repair2"] = repair2
     (folder / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
 
-def write_export(folder: Path, files: dict[str, list[dict[str, Any]]], repair: object = None) -> None:
+def write_export(
+    folder: Path, files: dict[str, list[dict[str, Any]]], repair: object = None, repair2: object = None
+) -> None:
     entries = []
     for relative, rows in files.items():
         payload = gz_bytes(rows)
@@ -179,7 +193,7 @@ def write_export(folder: Path, files: dict[str, list[dict[str, Any]]], repair: o
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(payload)
         entries.append(entry_of(relative, rows, payload))
-    write_manifest(folder, entries, repair)
+    write_manifest(folder, entries, repair, repair2)
 
 
 def build_base(root: Path) -> None:
@@ -204,8 +218,13 @@ def build_base(root: Path) -> None:
         p3c[lock.perp_path(coin, "1h")] = hour
         p3c[lock.perp_path(coin, "1d")] = day
     for name, files in (("e2x", e2x), ("h", h), ("d", d), ("p3c", p3c)):
-        # only E2Xr's manifest.json holds a repair object (the folder keeps the name e2x)
-        write_export(root / name, files, dict(REPAIR_OBJECT) if name == "e2x" else None)
+        # only E2Xr2's manifest.json holds the two repair objects (the folder keeps the name e2x)
+        write_export(
+            root / name,
+            files,
+            dict(REPAIR_OBJECT) if name == "e2x" else None,
+            dict(REPAIR2_OBJECT) if name == "e2x" else None,
+        )
 
 
 @pytest.fixture(scope="module")
@@ -235,6 +254,8 @@ class World:
         monkeypatch.setattr(trust, "ZERO_VOLUME_BTC", 3)
         monkeypatch.setattr(trust, "VOID_DAYS_PER_COIN", 1)
         monkeypatch.setattr(trust, "VOID_DAYS_BTC", 2)
+        # brief 08: no row of the second repair lies in this world until a test moves some onto it (`move_repair2`)
+        monkeypatch.setattr(lock, "REPAIR2_MS", {})
         self.refresh()
 
     def folder(self, which: str) -> Path:
@@ -267,7 +288,7 @@ class World:
         manifest["files"] = [
             entry_of(relative, rows, payload) if e["path"] == relative else e for e in manifest["files"]
         ]
-        write_manifest(folder, manifest["files"], manifest.get("repair"))
+        write_manifest(folder, manifest["files"], manifest.get("repair"), manifest.get("repair2"))
         self.refresh()
 
     def edit_manifest(self, which: str, change: Callable[[list[dict[str, Any]]], object]) -> None:
@@ -276,11 +297,16 @@ class World:
         manifest = json.loads((folder / "manifest.json").read_text())
         entries = manifest["files"]
         result = change(entries)
-        write_manifest(folder, entries if result is None else result, manifest.get("repair"))  # type: ignore[arg-type]
+        write_manifest(
+            folder,
+            entries if result is None else result,  # type: ignore[arg-type]
+            manifest.get("repair"),
+            manifest.get("repair2"),
+        )
         self.refresh()
 
     def edit_manifest_object(self, change: Callable[[dict[str, Any]], object]) -> None:
-        """Change E2Xr's manifest.json as a whole object (its repair object, say). The files and hashes stay."""
+        """Change E2Xr2's manifest.json as a whole object (a repair object, say). The files and hashes stay."""
         path = self.e2x / "manifest.json"
         manifest = json.loads(path.read_text())
         change(manifest)
@@ -291,6 +317,14 @@ class World:
         self.mp.setattr(lock, "REPAIR_5M_MS", (REPAIRED_5M,))
         self.mp.setattr(lock, "REPAIR_1H_MS", (REPAIRED_1H,))
         self.mp.setattr(lock, "REPAIR_1D_MS", (REPAIRED_1D,))
+
+    def move_repair2(self) -> None:
+        """Move the rows of the second repair onto the world: a 5m row, a 1h row and a 1d row of ETHUSDT only."""
+        self.mp.setattr(
+            lock,
+            "REPAIR2_MS",
+            {"ETHUSDT": {"5m": (REPAIRED2_5M,), "1h": (REPAIRED2_1H,), "1d": (REPAIRED2_1D,)}},
+        )
 
     def check(self, name: str) -> dict[str, Any]:
         return trust.run_check(name, self.inputs(), T1_VALUES)
@@ -372,9 +406,11 @@ def test_the_text_values_are_the_modules_values() -> None:
         dt.date(2022, 4, 2),
     )
     assert trust.T9_HOUR_STARTS_MS == (ms(2024, 10, 28, 20), ms(2024, 10, 28, 21))
-    # draft 14: the family C record (36 per coin, BTCUSDT 55) less the 14 bars of 2024-10-28 that the repair fills
-    assert (trust.ZERO_VOLUME_PER_COIN, trust.ZERO_VOLUME_BTC) == (22, 41) == (36 - 14, 55 - 14)
-    assert (trust.VOID_DAYS_PER_COIN, trust.VOID_DAYS_BTC) == (6, 7)
+    # draft 14: the family C record (36 per coin, BTCUSDT 55) less the 14 bars of 2024-10-28 that the first repair
+    # fills. Brief 08: the second repair also fills BTCUSDT's 19 zero-volume bars of 2023-11-10 15:10 to 16:40, which
+    # voids one day less (BTCUSDT 22 zero-volume bars and 6 void days, from 41 and 7).
+    assert (trust.ZERO_VOLUME_PER_COIN, trust.ZERO_VOLUME_BTC) == (22, 22) == (36 - 14, 55 - 14 - 19)
+    assert (trust.VOID_DAYS_PER_COIN, trust.VOID_DAYS_BTC) == (6, 6) == (6, 7 - 1)
     assert trust.CHECK_ORDER == ("T1", "T2", "T3", "T4", "T5", "T6", "T6b", "T7", "T8", "T9", "T10")
     assert lock.H_FUNDING_COUNTS == {
         "BTCUSDT": 2193,
@@ -713,7 +749,7 @@ def test_t1_on_the_command_line(world: World, tmp_path: Path) -> None:
 def test_t1_on_the_command_line_needs_the_export(
     world: World, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Draft 14: T1 reads E2Xr's repair object, so --export is required (argparse refuses, nothing is written)."""
+    """Draft 14: T1 reads E2Xr2's repair objects, so --export is required (argparse refuses, nothing is written)."""
     record = write_t1_record(tmp_path)
     out = tmp_path / "T1.json"
     assert trust.main(["t1", "--record", str(record), "--out", str(out)]) == trust.EXIT_REFUSED
@@ -723,7 +759,7 @@ def test_t1_on_the_command_line_needs_the_export(
 
 
 def test_t1_through_the_runner_refuses_without_an_export() -> None:
-    """Gate 197: run_check("T1") never returns a pass without reading E2Xr's repair object."""
+    """Gate 197: run_check("T1") never returns a pass without reading E2Xr2's repair objects."""
     with pytest.raises(trust.TrustRefusal, match="--export is needed"):
         trust.run_check("T1", trust.Inputs(None), T1_VALUES)
 
@@ -786,6 +822,91 @@ def test_t1_fails_when_the_repair_object_names_another_script(world: World, valu
     assert record["passed"] is False
     assert record["problems"] == [f"{lock.TRUST_EXPORT_NAME}: the repair object's script is not horizon/v1/repair.py"]
     assert record["counts"]["repair_script_matches"] is False and record["counts"]["repair_of_matches"] is True
+
+
+def test_t1_reads_the_repair2_object_of_the_manifest_and_records_it(world: World) -> None:
+    """Brief 08: E2Xr2's manifest.json holds the first repair object unchanged and a second one, `repair2`."""
+    record = world.check("T1")
+    assert record["passed"] is True and record["problems"] == []
+    counts = record["counts"]
+    assert counts["repair2_present"] is True
+    assert (counts["repair2_of"], counts["repair2_script"], counts["repair2_commit"]) == (
+        lock.E2XR_DATASET_HASH,
+        lock.REPAIR2_SCRIPT,
+        REPAIR2_COMMIT,
+    )
+    assert counts["repair2_of_expected"] == lock.E2XR_DATASET_HASH
+    assert counts["repair2_script_expected"] == lock.REPAIR2_SCRIPT == "horizon/v1/repair2.py"
+    assert counts["repair2_of_matches"] is True and counts["repair2_script_matches"] is True
+    # the first repair is read as before, beside it
+    assert counts["repair_present"] is True and counts["repair_of_matches"] is True
+    assert counts["repair_script_matches"] is True and counts["repair_commit"] == REPAIR_COMMIT
+    # the commit is recorded and not judged: any text, or none, passes
+    world.edit_manifest_object(lambda m: m["repair2"].update(commit="anything"))
+    assert world.check("T1")["counts"]["repair2_commit"] == "anything"
+    world.edit_manifest_object(lambda m: m["repair2"].pop("commit"))
+    record = world.check("T1")
+    assert record["passed"] is True and record["counts"]["repair2_commit"] is None
+    # the T1 record of the export without the object read says nothing about it
+    assert "repair2_present" not in trust.check_t1(*T1_VALUES)["counts"]
+
+
+@pytest.mark.parametrize("bad", [None, "a repair", ["of", "script"], 7])
+def test_t1_fails_without_a_repair2_object(world: World, bad: object) -> None:
+    def change(manifest: dict[str, Any]) -> None:
+        if bad is None:
+            del manifest["repair2"]
+        else:
+            manifest["repair2"] = bad
+
+    world.edit_manifest_object(change)
+    record = world.check("T1")
+    assert record["passed"] is False
+    assert record["problems"] == [f"{lock.TRUST_EXPORT_NAME}: manifest.json holds no repair2 object"]
+    counts = record["counts"]
+    assert counts["repair2_present"] is False
+    assert (counts["repair2_of"], counts["repair2_script"], counts["repair2_commit"]) == (None, None, None)
+    assert counts["repair2_of_matches"] is False and counts["repair2_script_matches"] is False
+    # the first repair object is still read and still good
+    assert counts["repair_present"] is True and counts["repair_of_matches"] is True
+
+
+@pytest.mark.parametrize("value", ["0" * 64, "", None, 5, lock.E2X_DATASET_HASH])
+def test_t1_fails_when_the_repair2_object_is_not_of_e2xr(world: World, value: object) -> None:
+    world.edit_manifest_object(lambda m: m["repair2"].update(of=value))
+    record = world.check("T1")
+    assert record["passed"] is False
+    assert record["problems"] == [
+        f"{lock.TRUST_EXPORT_NAME}: the repair2 object's of is not E2Xr's datasetHash (brief 08)"
+    ]
+    assert record["counts"]["repair2_of_matches"] is False and record["counts"]["repair2_script_matches"] is True
+    assert record["counts"]["repair2_of"] == (value if isinstance(value, str) else None)
+    assert record["counts"]["repair_of_matches"] is True
+    world.edit_manifest_object(lambda m: m["repair2"].pop("of"))
+    assert world.check("T1")["passed"] is False
+
+
+@pytest.mark.parametrize("value", ["horizon/v1/repair.py", "", None, ["horizon/v1/repair2.py"]])
+def test_t1_fails_when_the_repair2_object_names_another_script(world: World, value: object) -> None:
+    world.edit_manifest_object(lambda m: m["repair2"].update(script=value))
+    record = world.check("T1")
+    assert record["passed"] is False
+    assert record["problems"] == [f"{lock.TRUST_EXPORT_NAME}: the repair2 object's script is not horizon/v1/repair2.py"]
+    assert record["counts"]["repair2_script_matches"] is False and record["counts"]["repair2_of_matches"] is True
+
+
+def test_t1_fails_on_a_wrong_first_repair_object_beside_a_good_repair2_object(world: World) -> None:
+    world.edit_manifest_object(lambda m: m["repair"].update(of="0" * 64))
+    record = world.check("T1")
+    assert record["passed"] is False
+    assert record["problems"] == [f"{lock.TRUST_EXPORT_NAME}: the repair object's of is not E2X's datasetHash (rule 1)"]
+    assert record["counts"]["repair_of_matches"] is False
+    assert record["counts"]["repair2_present"] is True
+    assert record["counts"]["repair2_of_matches"] is True and record["counts"]["repair2_script_matches"] is True
+    world.edit_manifest_object(lambda m: m["repair"].update(of=lock.E2X_DATASET_HASH, script="horizon/v1/run.py"))
+    record = world.check("T1")
+    assert record["problems"] == [f"{lock.TRUST_EXPORT_NAME}: the repair object's script is not horizon/v1/repair.py"]
+    assert record["counts"]["repair2_of_matches"] is True
 
 
 def test_t1_refuses_a_manifest_that_is_not_the_one_the_export_was_loaded_from(world: World) -> None:
@@ -1490,6 +1611,99 @@ def test_t6b_the_repaired_1h_and_1d_rows_are_listed_and_the_5m_row_is_not_asked_
     assert record["counts"]["differences_in_repaired_rows"] == 2
     assert record["counts"]["differences_outside_repaired_rows"] == 1
     assert _differing_rows(record, "differing_rows_outside_repaired_rows") == {("ETHUSDT", E1H, T_FIRST + 9 * MS_1H)}
+
+
+def test_t6_a_difference_in_a_repair2_row_is_a_repaired_row_of_its_coin_only(
+    world: World, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Brief 08: the rows of the second repair are repaired rows of their coin (the coin is part of the row)."""
+    world.move_repair2()
+    assert not {REPAIRED2_5M} & set(lock.REPAIR_5M_MS) and REPAIRED2_1H not in lock.REPAIR_1H_MS
+    world.edit("e2x", E5, scale_field(700, "qv", 2.0))
+    record = world.check("T6")
+    assert record["passed"] == trust.NEEDS_EXPLANATION
+    counts = record["counts"]
+    assert counts["total_differences"] == 1
+    assert counts["differences_in_repaired_rows"] == 1 and counts["differences_outside_repaired_rows"] == 0
+    assert counts["ETHUSDT/5m vs D"]["differences_in_repaired_rows"] == 1
+    assert record["times"]["ETHUSDT/5m vs D"]["differing_times_in_repaired_rows"] == [REPAIRED2_5M]
+    assert _differing_rows(record, "differing_rows_in_repaired_rows") == {("ETHUSDT", E5, REPAIRED2_5M)}
+    assert record["times"]["differing_rows_outside_repaired_rows"] == []
+    # the repair-2 1h and 1d rows of ETHUSDT do not differ here: they are listed as rows without a difference, and
+    # the other nine coins have no repair-2 row
+    listed = _differing_rows(record, "repaired_rows_without_difference")
+    assert listed == {("ETHUSDT", E1H, REPAIRED2_1H), ("ETHUSDT", E1D, REPAIRED2_1D)}
+    assert counts["repaired_rows_without_difference"] == 2
+    # `all` goes on past T6 and T6b: a repair-2 row that does not differ stops nothing
+    out = tmp_path / "out"
+    assert run_all(world, out) == trust.EXIT_NEEDS_EXPLANATION
+    assert sorted(path.stem for path in out.glob("*.json")) == sorted(trust.CHECK_ORDER)
+    assert "stopped" not in capsys.readouterr().out
+    # the same t on another coin is not a repaired row of that coin: it is outside, and `all` stops at T6
+    other = lock.perp_path("BNBUSDT", "5m")
+    world.edit("e2x", other, scale_field(700, "qv", 2.0))
+    record = world.check("T6")
+    counts = record["counts"]
+    assert counts["differences_in_repaired_rows"] == 1 and counts["differences_outside_repaired_rows"] == 1
+    assert counts["BNBUSDT/5m vs D"]["differences_in_repaired_rows"] == 0
+    assert counts["BNBUSDT/5m vs D"]["differences_outside_repaired_rows"] == 1
+    assert _differing_rows(record, "differing_rows_in_repaired_rows") == {("ETHUSDT", E5, REPAIRED2_5M)}
+    assert _differing_rows(record, "differing_rows_outside_repaired_rows") == {("BNBUSDT", other, REPAIRED2_5M)}
+    out = tmp_path / "again"
+    assert run_all(world, out) == trust.EXIT_NEEDS_EXPLANATION
+    assert sorted(path.stem for path in out.glob("*.json")) == ["T1", "T2", "T3", "T4", "T5", "T6"]
+    assert "stopped at T6" in capsys.readouterr().out
+
+
+def test_t6_the_repair2_times_of_one_kind_are_not_repaired_times_of_another_kind(world: World) -> None:
+    """A repaired row is (coin, file and t): a 5m difference at the repair-2 1h time is outside the repaired rows."""
+    world.move_repair2()
+    index = 80 * 12
+    assert T_FIRST + index * MS_5M == REPAIRED2_1H and REPAIRED2_1H != REPAIRED2_5M
+    world.edit("e2x", E5, scale_field(index, "qv", 2.0))
+    record = world.check("T6")
+    counts = record["counts"]
+    assert counts["differences_in_repaired_rows"] == 0 and counts["differences_outside_repaired_rows"] == 1
+    assert _differing_rows(record, "differing_rows_outside_repaired_rows") == {("ETHUSDT", E5, REPAIRED2_1H)}
+    # all three repair-2 rows of ETHUSDT are listed as rows that do not differ
+    assert _differing_rows(record, "repaired_rows_without_difference") == {
+        ("ETHUSDT", E5, REPAIRED2_5M),
+        ("ETHUSDT", E1H, REPAIRED2_1H),
+        ("ETHUSDT", E1D, REPAIRED2_1D),
+    }
+
+
+def test_t6b_the_repair2_1h_and_1d_rows_are_listed_for_their_coin_only(world: World) -> None:
+    world.move_repair2()
+    world.edit("e2x", E1H, scale_field(80, "n", 2))
+    record = world.check("T6b")
+    assert record["passed"] == trust.NEEDS_EXPLANATION
+    counts = record["counts"]
+    assert counts["total_differences"] == 1
+    assert counts["differences_in_repaired_rows"] == 1 and counts["differences_outside_repaired_rows"] == 0
+    assert _differing_rows(record, "differing_rows_in_repaired_rows") == {("ETHUSDT", E1H, REPAIRED2_1H)}
+    # the 1d row of the second repair does not differ: listed, not a stop (the repair 2 log marks such a row)
+    assert _differing_rows(record, "repaired_rows_without_difference") == {("ETHUSDT", E1D, REPAIRED2_1D)}
+    assert counts["repaired_rows_without_difference"] == 1
+    # the same row of another coin is outside the repaired rows
+    other = lock.perp_path("BNBUSDT", "1h")
+    world.edit("e2x", other, scale_field(80, "n", 2))
+    record = world.check("T6b")
+    assert record["counts"]["differences_in_repaired_rows"] == 1
+    assert record["counts"]["differences_outside_repaired_rows"] == 1
+    assert _differing_rows(record, "differing_rows_outside_repaired_rows") == {("BNBUSDT", other, REPAIRED2_1H)}
+
+
+def test_the_first_and_the_second_repair_rows_of_one_coin_are_both_repaired_rows(world: World) -> None:
+    world.move_repair()
+    world.move_repair2()
+    world.edit("e2x", E1H, scale_field(60, "n", 2))  # a first-repair row
+    world.edit("e2x", E1H, scale_field(80, "n", 2))  # a second-repair row
+    world.edit("e2x", E1H, scale_field(75, "n", 2))  # neither
+    record = world.check("T6")
+    assert record["counts"]["ETHUSDT/1h vs D"]["rows_differing"] == 3
+    assert record["times"]["ETHUSDT/1h vs D"]["differing_times_in_repaired_rows"] == [REPAIRED_1H, REPAIRED2_1H]
+    assert record["times"]["ETHUSDT/1h vs D"]["differing_times_outside_repaired_rows"] == [T_FIRST + 75 * MS_1H]
 
 
 def test_all_goes_on_past_t6b_when_only_the_repaired_rows_differ_and_stops_when_another_row_does(

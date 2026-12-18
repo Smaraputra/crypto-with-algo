@@ -253,6 +253,7 @@ def write_anchor(
         "data_sha256": data_sha,
         "manifest_sha256": manifest,
         "repair_log_sha256": "0" * 64,
+        "repair2_log_sha256": "0" * 64,
         "judge_first": counts["judge_first"],
         "judge_last": counts["judge_last"],
         "n": counts["n"],
@@ -619,6 +620,13 @@ def test_data_check_refuses_trust_outputs_that_do_not_name_e2x_or_disagree(tiny_
     only_h = write_trust(tmp_path / "only_h", sha, export="H")
     with pytest.raises(run.Refusal, match="no trust output names"):
         run.data_check(tiny_export, anchor=None, trust_dir=only_h)
+    # brief 08: the export under test is E2Xr2, so the outputs of the trust run on E2Xr (the first repair) no longer
+    # count, however well their sha256 matches
+    assert lock.TRUST_EXPORT_NAME == "E2Xr2"
+    only_first_repair = write_trust(tmp_path / "only_e2xr", sha, export="E2Xr")
+    with pytest.raises(run.Refusal, match="no trust output names a manifest sha256 for E2Xr2"):
+        run.data_check(tiny_export, anchor=None, trust_dir=only_first_repair)
+    assert run.trust_manifest_sha(write_trust(tmp_path / "e2xr2", sha, export="E2Xr2")) == sha
     disagree = write_trust(tmp_path / "disagree", sha, name="T2.json")
     write_trust(disagree, "5" * 64, name="T3.json")
     with pytest.raises(run.Refusal, match="trust outputs disagree"):
