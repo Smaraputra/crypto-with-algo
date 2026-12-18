@@ -487,13 +487,13 @@ def test_cli_refuses_a_day_after_the_hard_last_and_an_absent_column(
     assert code == 2 and stdout == "" and "maker_fee" in stderr and "transaction_time" in stderr and not out.exists()
 
 
-def test_the_command_set_is_stage_a_and_part_a2_only() -> None:
+def test_the_command_set_is_stage_a_part_a2_and_part_c_only() -> None:
     parser = run.build_parser()
     sub = next(a for a in parser._actions if getattr(a, "choices", None))
     assert set(sub.choices) == {
-        "schema", "fees", "clock", "types", "clocknull", "accounts", "copy", "spread", "density", "share",
+        "schema", "fees", "clock", "types", "clocknull", "accounts", "copy", "spread", "density", "share", "pattern",
     }  # fmt: skip
-    for banned in ("run", "pattern", "dry-run"):
+    for banned in ("run", "dry-run"):
         with pytest.raises(SystemExit):
             parser.parse_args([banned])
 

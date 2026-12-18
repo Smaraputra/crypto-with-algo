@@ -32,6 +32,12 @@ STAGE B (Part A2), two subcommands whose envelope says `"stage": "B"`.
   perp markets that the lead names `NON_CRYPTO` (`--non-crypto`, `{}` allowed).
 Both print `path<TAB>sha256` of what they wrote and nothing else.
 
+STAGE C (Part C), one subcommand whose envelope says `"stage": "C"`: `pattern` (rule 11), the dry run on the real print
+pattern with synthetic prices (`run_pattern.command`). It reads the real density record, takes every bracket and every
+seed from `lock`, writes `horizon_zf1_dryrun.json` (`--amendment 0`) or `horizon_zf1_dryrun_a<n>.json` into `--out`, a
+folder, never over an existing file, and prints `path<TAB>sha256` and nothing else. The envelope holds a `run` block
+beside `result`.
+
 THE SPREAD RECORD IS READ ONCE AND RELEASED (the text's paragraph after the C11 row: "No step before the run holds
 both"). `read_spread_minutes` reads the file's bytes once, hashes those bytes against the given sha256, parses the same
 bytes, and keeps from each market-week only its market id, its week, its count of minutes, whether it is a judged week
@@ -59,12 +65,14 @@ from typing import Any
 
 import pyarrow as pa
 
-from horizon.zf1 import accumulate, checks, data, density, fields, lock, skeleton, spread
+from horizon.zf1 import accumulate, checks, data, density, fields, lock, run_pattern, skeleton, spread
 from horizon.zf1.data import DataError
 
 STUDY = "horizon-zf1"
 STAGE = "A"
 STAGE_B = "B"
+STAGE_C = "C"
+DRYRUN_CHECK = "rule 11"
 FIELD_COMMANDS = {"types": "C3", "clocknull": "C4", "accounts": "C7"}
 DENSITY_CHECK = "C5 and rule 2 item 6"
 SHARE_CHECK = "C8"
@@ -153,6 +161,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="NONE, or the months of checks C4 and C7 as YYYY-MM separated by commas (rule 2 item 2)",
     )
     _add_stage_b(subs)
+    _add_stage_c(subs)
     return parser
 
 
@@ -189,6 +198,21 @@ def _add_stage_b(subs: Any) -> None:
         help="a JSON file mapping market id strings to symbols, the perps that NON_CRYPTO names ({} for none)",
     )
     share.add_argument("--out", required=True, type=Path)
+
+
+def _add_stage_c(subs: Any) -> None:
+    """The subcommand of Part C, the dry run of rule 11. Every argument is required and none has a default. Its seeds,
+    its settings and every bracket come from `lock`, never from the command line."""
+    pattern = subs.add_parser("pattern", help="rule 11: the dry run on the real print pattern")
+    pattern.add_argument("--archive-root", required=True, type=Path)
+    pattern.add_argument("--markets", required=True, type=Path)
+    pattern.add_argument("--density-record", required=True, type=Path)
+    pattern.add_argument("--density-record-sha256", required=True)
+    pattern.add_argument("--out", required=True, type=Path, help="the folder the record is written into")
+    pattern.add_argument("--workers", required=True, type=int, choices=range(1, 7), metavar="1-6")
+    pattern.add_argument(
+        "--amendment", required=True, type=int, help="0 for the first dry run, n for the repeat of the n-th amendment"
+    )
 
 
 NO_MONTHS = "NONE"
@@ -550,12 +574,33 @@ def _run_share(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_pattern(args: argparse.Namespace) -> int:
+    out_path, arguments, result, run_block = run_pattern.command(
+        args,
+        study=STUDY,
+        package_digest=package_digest(),
+        density_stage=STAGE_B,
+        density_check=DENSITY_CHECK,
+        rss_unit=_rss_unit(),
+    )
+    envelope = _envelope(DRYRUN_CHECK, arguments, result, stage=STAGE_C)
+    envelope["run"] = run_block
+    # The name was refused at the start if it existed. Checked again here, because the run takes hours and `_emit`
+    # replaces a file (gate 188 finding 7).
+    if out_path.exists():
+        raise DataError("the dry run record exists already, a record is never overwritten")
+    _emit(out_path, envelope)
+    return 0
+
+
 def run(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.command in FIELD_COMMANDS:
         return _run_field_command(args)
     if args.command == "density":
         return _run_density(args)
+    if args.command == "pattern":
+        return _run_pattern(args)
     if args.command == "share":
         return _run_share(args)
     days = data.parse_days(args.days)

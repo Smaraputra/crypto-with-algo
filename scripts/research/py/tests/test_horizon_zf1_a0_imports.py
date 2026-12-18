@@ -26,6 +26,13 @@ RULES (brief zf1-03 Part A1b)
 - `data.py`, `checks.py`, `spread.py` and `fields.py` import none of `lock`, `estimate`, `skeleton` and `accumulate`,
   directly. `skeleton.py`, `lock.py` and `estimate.py` are kept from `accumulate` by their own allow-sets.
 
+RULES (brief zf1-03 Part C)
+- `dryrun.py` imports, of `horizon.zf1`, only `accumulate`, `density`, `estimate`, `fields`, `lock`, `skeleton` and
+  `spread`, and from outside only the standard library and numpy (no pyarrow, pandas or scipy).
+- `run_pattern.py` imports, of `horizon.zf1`, only `checks`, `data`, `density`, `dryrun`, `fields`, `lock` and
+  `skeleton`, and from outside only the standard library.
+- The graph still has no cycle (`run` imports `run_pattern`, which imports `dryrun`, which imports none of them).
+
 WHAT IS COUNTED: every `import` and `from ... import` statement of every `horizon/zf1/*.py` file, those inside
 functions included. `import horizon.zf1.X` and `from horizon.zf1.X import ...` are an edge to `X`. `from horizon.zf1
 import X` is an edge to `X` when `X.py` exists, else an edge to the package `__init__`. Relative imports are resolved
@@ -56,6 +63,10 @@ SKELETON_EDGES = {"data", "fields", "checks", "spread", "lock"}
 SKELETON_OUTSIDE = {"numpy", "pyarrow"}
 ACCUMULATE_EDGES = {"fields", "lock", "skeleton", "estimate"}
 ACCUMULATE_OUTSIDE = {"numpy"}
+DRYRUN_EDGES = {"accumulate", "density", "estimate", "fields", "lock", "skeleton", "spread"}
+DRYRUN_OUTSIDE = {"numpy"}
+RUN_PATTERN_EDGES = {"checks", "data", "density", "dryrun", "fields", "lock", "skeleton"}
+RUN_PATTERN_OUTSIDE: set[str] = set()
 # The readers of Parquet files: only `data.py` (and a later `prices.py`) may reach them.
 BANNED_READERS = ("pyarrow.parquet", "pyarrow.dataset", "pandas")
 # The brief lets the skeleton take only these two names from pyarrow: any other module of it (ipc, feather, csv, fs,
@@ -176,6 +187,16 @@ def rule_violations(name: str, edges: set[str], outside: set[str]) -> list[str]:
             out.append(f"accumulate imports {sorted(edges - ACCUMULATE_EDGES)} of horizon.zf1")
         if outside - STDLIB - ACCUMULATE_OUTSIDE:
             out.append(f"accumulate imports {sorted(outside - STDLIB - ACCUMULATE_OUTSIDE)} from outside")
+    if name == "dryrun":
+        if edges - DRYRUN_EDGES:
+            out.append(f"dryrun imports {sorted(edges - DRYRUN_EDGES)} of horizon.zf1")
+        if outside - STDLIB - DRYRUN_OUTSIDE:
+            out.append(f"dryrun imports {sorted(outside - STDLIB - DRYRUN_OUTSIDE)} from outside")
+    if name == "run_pattern":
+        if edges - RUN_PATTERN_EDGES:
+            out.append(f"run_pattern imports {sorted(edges - RUN_PATTERN_EDGES)} of horizon.zf1")
+        if outside - STDLIB - RUN_PATTERN_OUTSIDE:
+            out.append(f"run_pattern imports {sorted(outside - STDLIB - RUN_PATTERN_OUTSIDE)} from outside")
     if name == "estimate":
         if edges - {"lock"}:
             out.append(f"estimate imports {sorted(edges - {'lock'})} of horizon.zf1")
@@ -344,6 +365,51 @@ def test_the_accumulate_rules_reject_what_they_name() -> None:
     assert rule_violations("skeleton", {"data", "accumulate"}, set())
     assert rule_violations("lock", {"spread", "accumulate"}, set())
     assert rule_violations("estimate", {"lock", "accumulate"}, {"numpy"})
+
+
+# ---------------------------------------------------------------- Part C: dryrun and run_pattern
+
+
+def test_dryrun_reaches_only_its_seven_modules_of_the_package_and_numpy_from_outside() -> None:
+    edges, outside = package_graph()
+    assert edges["dryrun"] <= DRYRUN_EDGES
+    assert {"accumulate", "density", "lock", "skeleton", "spread"} <= edges["dryrun"]
+    assert not edges["dryrun"] & {"data", "checks", "run", "run_pattern", INIT}
+    assert outside["dryrun"] <= STDLIB | DRYRUN_OUTSIDE
+    assert "numpy" in outside["dryrun"]
+    dotted = package_dotted()["dryrun"]
+    assert not {d for d in dotted if d.split(".")[0] in {"pyarrow", "pandas", "scipy"}}
+
+
+def test_run_pattern_reaches_only_its_seven_modules_of_the_package_and_the_standard_library() -> None:
+    edges, outside = package_graph()
+    assert edges["run_pattern"] <= RUN_PATTERN_EDGES
+    assert {"checks", "data", "density", "dryrun", "skeleton"} <= edges["run_pattern"]
+    assert not edges["run_pattern"] & {"accumulate", "estimate", "spread", "run", INIT}
+    assert outside["run_pattern"] <= STDLIB
+
+
+def test_run_reaches_run_pattern_and_no_other_module_does() -> None:
+    edges, _ = package_graph()
+    assert "run_pattern" in edges["run"]
+    assert sorted(name for name, targets in edges.items() if "run_pattern" in targets) == ["run"]
+    assert sorted(name for name, targets in edges.items() if "dryrun" in targets) == ["run_pattern"]
+
+
+def test_the_part_c_rules_reject_what_they_name() -> None:
+    assert rule_violations("dryrun", set(DRYRUN_EDGES), {"numpy", "json", "queue", "threading"}) == []
+    assert rule_violations("dryrun", {"lock"}, set()) == []
+    for refused in ("data", "checks", "run", "run_pattern", INIT):
+        assert rule_violations("dryrun", {*DRYRUN_EDGES, refused}, {"numpy"}), refused
+    for refused in ("pyarrow", "pandas", "scipy", "requests"):
+        assert rule_violations("dryrun", set(DRYRUN_EDGES), {"numpy", refused}), refused
+    assert rule_violations("run_pattern", set(RUN_PATTERN_EDGES), {"json", "multiprocessing", "resource"}) == []
+    for refused in ("accumulate", "estimate", "spread", "run", INIT):
+        assert rule_violations("run_pattern", {*RUN_PATTERN_EDGES, refused}, set()), refused
+    for refused in ("numpy", "pyarrow", "pandas", "scipy"):
+        assert rule_violations("run_pattern", set(RUN_PATTERN_EDGES), {refused}), refused
+    # no other module is held to these two allow-sets
+    assert rule_violations("run", {"run_pattern", "dryrun"}, set()) == []
 
 
 def test_lock_imports_only_the_standard_library_from_outside() -> None:

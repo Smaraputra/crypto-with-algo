@@ -110,10 +110,10 @@ def test_density_reaches_only_the_five_modules_of_the_package_it_may_use() -> No
     assert not {d for d in dotted if d.split(".")[0] in {"json", "pyarrow", "pandas", "scipy"}}
 
 
-def test_no_module_of_the_package_imports_density_but_run() -> None:
+def test_only_run_dryrun_and_run_pattern_import_density() -> None:
     edges, _ = package_edges()
     assert "density" in edges["run"]
-    assert sorted(name for name, targets in edges.items() if "density" in targets) == ["run"]
+    assert sorted(name for name, targets in edges.items() if "density" in targets) == ["dryrun", "run", "run_pattern"]
 
 
 def test_the_import_rule_sees_the_forms_it_names() -> None:

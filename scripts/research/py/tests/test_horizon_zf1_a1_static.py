@@ -232,6 +232,8 @@ def test_the_walk_sees_every_module_of_the_package() -> None:
         "run",
         "skeleton",
         "accumulate",
+        "dryrun",
+        "run_pattern",
         "__init__",
     } <= stems
 

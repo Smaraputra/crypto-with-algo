@@ -34,7 +34,7 @@ from __future__ import annotations
 import datetime as dt
 import math
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -140,61 +140,37 @@ def week_has_excluded_month(monday: dt.date, excluded: Sequence[str]) -> bool:
     )
 
 
-def build_spread_record(
-    fold_root: Path | str,
-    manifest_path: Path | str,
-    markets_path: Path | str,
+def week_rows(
+    monday: dt.date, bucket: Mapping[int, Sequence[np.ndarray]], symbols: Mapping[int, str]
+) -> dict[tuple[int, dt.date], dict[str, Any]]:
+    """The rows of one ISO week: per market of `bucket` (its arrays of `y`, one per day, in the bucket's order) the row
+    `{market_id, symbol, week_start, minutes, S_kv}`, keyed `(market id, Monday)`. `S_kv` is the median of `y` with at
+    least SPREAD_MIN_MINUTES minutes, else None. No `y` array is kept. This is the body of the per-week step of
+    `build_spread_record`, and Part C's synthetic spread record calls it too."""
+    rows: dict[tuple[int, dt.date], dict[str, Any]] = {}
+    for market, parts in bucket.items():
+        y = np.concatenate(parts)
+        measured = len(y) >= SPREAD_MIN_MINUTES
+        rows[(market, monday)] = {
+            "market_id": market,
+            "symbol": symbols.get(market, ""),
+            "week_start": monday.isoformat(),
+            "minutes": int(len(y)),
+            "S_kv": float(np.median(y)) if measured else None,
+        }
+    return rows
+
+
+def finish_record(
+    weeks: Mapping[tuple[int, dt.date], Mapping[str, Any]],
     *,
-    manifest_sha256: str,
     span_first: dt.date,
-    days: Sequence[dt.date],
-    excluded_months: Sequence[str],
+    judged_end: dt.date,
+    excluded: Sequence[str],
 ) -> dict[str, Any]:
-    """Compute the spread record. Raises DataError on every stop listed in the module docstring, and on
-    `excluded_months=None`. `excluded_months` has no default: the caller names the months or passes `()`."""
-    data.check_date(span_first)
-    if span_first.weekday() != 0:
-        raise DataError(f"--span-first {span_first.isoformat()} is not a Monday")
-    if not days:
-        raise DataError("no fold days requested")
-    excluded = _excluded(excluded_months)
-    _check_days(days, span_first, last_judged_sunday(days[-1]))
-    manifest = data.read_fold_manifest(manifest_path)
-    if manifest.sha256 != manifest_sha256.strip().lower():
-        raise DataError("the fold manifest's sha256 differs from the pinned --manifest-sha256")
-    markets, markets_sha = data.read_markets(markets_path)
-    types = data.market_types(markets)
-    symbols = data.market_symbols(markets)
-    perp_ids = np.array(sorted(i for i, kind in types.items() if kind == data.PERP), dtype=np.int64)
-    first_day, last_day = days[0], days[-1]
-    judged_end = last_judged_sunday(last_day)
-    weeks: dict[tuple[int, dt.date], dict[str, Any]] = {}
-    current: dt.date | None = None
-    bucket: dict[int, list[np.ndarray]] = {}
-
-    def flush() -> None:
-        if current is None:
-            return
-        for market, parts in bucket.items():
-            y = np.concatenate(parts)
-            measured = len(y) >= SPREAD_MIN_MINUTES
-            weeks[(market, current)] = {
-                "market_id": market,
-                "symbol": symbols.get(market, ""),
-                "week_start": current.isoformat(),
-                "minutes": int(len(y)),
-                "S_kv": float(np.median(y)) if measured else None,
-            }
-
-    for day in days:
-        table = data.read_fold_day(fold_root, manifest, day)
-        monday = week_start(day)
-        if monday != current:
-            flush()
-            current, bucket = monday, {}
-        for market, y in _minute_spreads(table, perp_ids, day).items():
-            bucket.setdefault(market, []).append(y)
-    flush()
+    """The part of the spread record that follows the weeks: `S_ref`, `SHARE`, `S_ref_market_weeks`, the four floor and
+    cap counts and the `market_weeks` rows (sorted by market and week, each with `judged_week` and `S_star_kv`). Raises
+    DataError when `S_ref` is undefined, not finite or at or below zero. `excluded` is the checked tuple of months."""
 
     def judged(monday: dt.date) -> bool:
         return (
@@ -233,6 +209,61 @@ def build_spread_record(
                 at_cap += int(high)
         rows.append(w)
     return {
+        "S_ref": s_ref,
+        "SHARE": share,
+        "S_ref_market_weeks": len(reference),
+        "market_weeks_at_floor_judged": at_floor,
+        "market_weeks_at_cap_judged": at_cap,
+        "market_weeks_at_floor_all": at_floor_all,
+        "market_weeks_at_cap_all": at_cap_all,
+        "market_weeks": rows,
+    }
+
+
+def build_spread_record(
+    fold_root: Path | str,
+    manifest_path: Path | str,
+    markets_path: Path | str,
+    *,
+    manifest_sha256: str,
+    span_first: dt.date,
+    days: Sequence[dt.date],
+    excluded_months: Sequence[str],
+) -> dict[str, Any]:
+    """Compute the spread record. Raises DataError on every stop listed in the module docstring, and on
+    `excluded_months=None`. `excluded_months` has no default: the caller names the months or passes `()`."""
+    data.check_date(span_first)
+    if span_first.weekday() != 0:
+        raise DataError(f"--span-first {span_first.isoformat()} is not a Monday")
+    if not days:
+        raise DataError("no fold days requested")
+    excluded = _excluded(excluded_months)
+    _check_days(days, span_first, last_judged_sunday(days[-1]))
+    manifest = data.read_fold_manifest(manifest_path)
+    if manifest.sha256 != manifest_sha256.strip().lower():
+        raise DataError("the fold manifest's sha256 differs from the pinned --manifest-sha256")
+    markets, markets_sha = data.read_markets(markets_path)
+    types = data.market_types(markets)
+    symbols = data.market_symbols(markets)
+    perp_ids = np.array(sorted(i for i, kind in types.items() if kind == data.PERP), dtype=np.int64)
+    first_day, last_day = days[0], days[-1]
+    judged_end = last_judged_sunday(last_day)
+    weeks: dict[tuple[int, dt.date], dict[str, Any]] = {}
+    current: dt.date | None = None
+    bucket: dict[int, list[np.ndarray]] = {}
+    for day in days:
+        table = data.read_fold_day(fold_root, manifest, day)
+        monday = week_start(day)
+        if monday != current:
+            if current is not None:
+                weeks.update(week_rows(current, bucket, symbols))
+            current, bucket = monday, {}
+        for market, y in _minute_spreads(table, perp_ids, day).items():
+            bucket.setdefault(market, []).append(y)
+    if current is not None:
+        weeks.update(week_rows(current, bucket, symbols))
+    tail = finish_record(weeks, span_first=span_first, judged_end=judged_end, excluded=excluded)
+    return {
         "record": "horizon-zf1 spread record",
         "arguments": {
             "span_first": span_first.isoformat(),
@@ -253,14 +284,7 @@ def build_spread_record(
         },
         "fold_manifest_sha256": manifest.sha256,
         "markets_sha256": markets_sha,
-        "S_ref": s_ref,
-        "SHARE": share,
-        "S_ref_market_weeks": len(reference),
-        "market_weeks_at_floor_judged": at_floor,
-        "market_weeks_at_cap_judged": at_cap,
-        "market_weeks_at_floor_all": at_floor_all,
-        "market_weeks_at_cap_all": at_cap_all,
-        "market_weeks": rows,
+        **tail,
     }
 
 
