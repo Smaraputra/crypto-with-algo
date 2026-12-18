@@ -15,12 +15,15 @@ export interface HealthItem {
   level: HealthLevel;
   label: string;
   cause: string | null;
+  /** A muted line under the label for a non-down item (for a held halt, why it is kept). */
+  note?: string;
 }
 
 export interface LiveVenueHealth {
   venue: 'demo' | 'live';
   halted: boolean;
   haltReason: string | null;
+  haltedAt: number | null;
   enabled: boolean | null;
   heartbeatAt: number | null;
   lastReconcileOk: boolean | null;
@@ -76,6 +79,27 @@ function signalsItem(s: HealthInput['signals'], nowMs: number): HealthItem {
   return { service: 'signals', level: 'ok', label: 'live', cause: null };
 }
 
+/**
+ * Halts the owner keeps on purpose. Matched on venue, reason and the exact halt time, so any later halt
+ * reads as down again. Remove an entry when the follower is unhalted.
+ */
+export const HELD_LIVE_HALTS: readonly { venue: 'demo' | 'live'; haltReason: string; haltedAt: number; until: string }[] = [
+  // Owner 2026-11-28 and 2026-12-14: stays halted until a rule passes a registered test.
+  { venue: 'demo', haltReason: 'position_mismatch', haltedAt: 1_795_801_581_861, until: 'a registered pass' },
+];
+
+export function heldLiveHalt(v: {
+  venue: 'demo' | 'live';
+  halted: boolean;
+  haltReason: string | null;
+  haltedAt: number | null;
+}): (typeof HELD_LIVE_HALTS)[number] | null {
+  if (!v.halted) return null;
+  return (
+    HELD_LIVE_HALTS.find((h) => h.venue === v.venue && h.haltReason === v.haltReason && h.haltedAt === v.haltedAt) ?? null
+  );
+}
+
 function liveItem(venues: LiveVenueHealth[], nowMs: number): HealthItem {
   const started = venues.filter((v) => v.heartbeatAt !== null || v.enabled !== null);
   if (started.length === 0) return { service: 'live', level: 'off', label: 'not running', cause: null };
@@ -85,12 +109,26 @@ function liveItem(venues: LiveVenueHealth[], nowMs: number): HealthItem {
   for (const v of started) {
     if (v.nakedSymbols.length > 0) return { service: 'live', level: 'down', label: 'live', cause: `${v.venue}: coins without a stop: ${v.nakedSymbols.join(', ')}` };
   }
+  let held: { venue: LiveVenueHealth; entry: (typeof HELD_LIVE_HALTS)[number] } | null = null;
   for (const v of started) {
-    if (v.halted) return { service: 'live', level: 'down', label: 'live', cause: `${v.venue}: halted: ${v.haltReason ?? 'no reason recorded'}` };
+    if (!v.halted) continue;
+    const entry = heldLiveHalt(v);
+    if (!entry) return { service: 'live', level: 'down', label: 'live', cause: `${v.venue}: halted: ${v.haltReason ?? 'no reason recorded'}` };
+    held = { venue: v, entry };
   }
   const running = [...started].sort((a, b) => (b.heartbeatAt ?? -Infinity) - (a.heartbeatAt ?? -Infinity))[0];
   const cause = running.lastReconcileOk === false ? 'last reconcile failed' : staleCause(running.heartbeatAt, nowMs, SERVICE_STALE_MS);
   if (cause) return { service: 'live', level: 'down', label: 'live', cause: `${running.venue}: ${cause}` };
+  if (held) {
+    const since = new Date(held.entry.haltedAt).toISOString().slice(0, 16).replace('T', ' ');
+    return {
+      service: 'live',
+      level: 'warn',
+      label: `halted on ${held.venue.venue}, held`,
+      cause: null,
+      note: `Held by the owner until ${held.entry.until}: ${held.venue.haltReason} since ${since} UTC`,
+    };
+  }
   if (running.enabled === true) return { service: 'live', level: 'ok', label: `sending on ${running.venue}`, cause: null };
   return { service: 'live', level: 'warn', label: `dry run on ${running.venue}`, cause: null };
 }
