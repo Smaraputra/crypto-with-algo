@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added: four finished studies on the research page (fast-state v1, Round 4, scalp S1, venue spread)
+- **Why:** the gap audit of 2026-11-28 found that the page listed 31 studies and none of these four, all of which failed. A reader would not see that Round 4, the scalping study, the funding spread read and the fast-state test were run and rejected.
+- **What:** four `rejected` entries at the top of the research program group in `src/content/research/catalog.ts` (`fast-state-v1`, `round-4`, `scalp-s1-r`, `venue-spread-locked-read`), each figure traced to its source line. The venue spread entry says why its lock file still reads "UNSIGNED": the file is pinned by a sha256 that the ledger and the result block cite, and the owner's approval is recorded in the result block.
+- **Not added:** entries for `lighter-l1`, `horizon-e1`, `horizon-l1`, `horizon-l1c`, `pilot-p1` and the v9 historical run. They are listed in the session 61 handover.
+- **Checks:** `catalog.test.ts` (13 tests), `npm run typecheck` and lint pass. Every sentence that no test covers (fast-state costs and decision rule, the venue lock parameters, Round 4 counts and ranges, the scalp gate) was read against its source.
+
+### Changed: the trader runbook records the halted follower and the frozen rule set
+- **Why:** the leveraged demo follower has been halted since 2026-11-27 17:46 UTC with `position_mismatch`, and no record said why or what must change before it runs again.
+- **What:** `live-follower.md` holds the diagnosis (a flat position read about 2 seconds before the venue marked its stop `FINISHED`, and the code asks the venue once) and the precondition of any unhalt or live key (a second venue read before it halts). `SKILL.md` shows the follower as halted and adds the owner's rule that no new book or engine version is made until a registered test passes. No code changed and the follower stays halted.
+
 ### Added: horizon-f1 study code (the whole package; no run, nothing read from the span)
 - **Why:** the `horizon-f1` lock was registered on 2026-11-21 with the owner's first signature. Its text says the code beside it is written afterwards, that every decision the text leaves open is listed in `horizon/f1/readings.py`, and that the owner signs `lock_digest()` (every `*.py` of the folder) after the synthetic dry run. This change is that code. `scripts/research/py/horizon/f1/lock.py` is untouched: a test pins its sha256 to the signed spec digest `e39bc32f51b4...9be8`. The ledger does not move (the 3 trials are counted).
 - **`readings.py`:** 79 readings (R1.1 to R9.7), each with its rule and the phrase it reads. The rule of reading: the most literal one, and where the text does not decide, the one worse for a trade. Opus gate before any other module (no blocker, 10 findings, all applied).
