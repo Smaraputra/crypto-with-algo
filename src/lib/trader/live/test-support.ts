@@ -502,6 +502,7 @@ export class FakeTradeVenue implements FollowerVenuePort {
     }
     return {
       t: this.time,
+      readT: this.time,
       positions,
       openOrders: [],
       algoOrders: this.algos.filter((a) => a.algoStatus === 'NEW').map((a) => ({ ...a })),

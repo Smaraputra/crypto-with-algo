@@ -376,6 +376,7 @@ describe('live flatten', () => {
     const h = setupHarness();
     const snapshot: VenueSnapshot = {
       t: h.clock,
+      readT: h.clock,
       positions: [
         { symbol: 'ETHUSDT', positionAmt: 0.05, entryPrice: 3000, liquidationPrice: 2000 },
         { symbol: 'ETHUSDT', positionAmt: 0.05, entryPrice: 3000, liquidationPrice: 2000 },

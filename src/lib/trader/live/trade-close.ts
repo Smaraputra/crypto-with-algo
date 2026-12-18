@@ -115,7 +115,7 @@ export async function watchTrade(
   if (isFlat(deps, snapshot, trade.symbol)) {
     let firstFlat = deps.flatSeenAt.get(trade.tradeId);
     if (firstFlat === undefined) {
-      firstFlat = snapshot.t;
+      firstFlat = snapshot.readT;
       deps.flatSeenAt.set(trade.tradeId, firstFlat);
       deps.log('live_flat_seen', { tradeId: trade.tradeId, symbol: trade.symbol });
     }

@@ -823,6 +823,35 @@ describe('followerTick', () => {
     expect(haltAudits[0].detail.set).toBe(true);
   });
 
+  it('18b. a slow first read cannot shorten the settle window: the first sighting is stamped at the read\'s end', async () => {
+    const h = createHarness();
+    h.venue.seedPosition('ETHUSDT', 0.05, 3000);
+    // Pass 1's snapshot reads are slow: they started at t and finished 3 s later.
+    const realRead = h.venue.readSnapshot;
+    h.venue.readSnapshot = async () => {
+      const s = await realRead();
+      return { ...s, readT: s.t + 3_000 };
+    };
+    const rep1 = await h.tick();
+    expect(rep1.findings).toHaveLength(1);
+    expect(rep1.findings[0].kind).toBe('unknown_position');
+    expect(h.store.halted).toBeNull();
+    h.venue.readSnapshot = realRead;
+
+    // Passes that start 4,999 and 5,000 ms after the first read STARTED are only 1,999 and 2,000 ms
+    // after it ENDED: less than settleMs, so no halt.
+    await h.tick(4999);
+    expect(h.store.halted).toBeNull();
+    await h.tick(1);
+    expect(h.store.halted).toBeNull();
+
+    // 8,000 ms after the first read started is 5,000 ms after it ended: the finding halts.
+    await h.tick(2999);
+    expect(h.store.halted).toBeNull();
+    await h.tick(1);
+    expect(h.store.halted).toBe('position_mismatch');
+  });
+
   it('19. an order the follower does not know halts as open_order_on_venue, and a finding that goes away is forgotten', async () => {
     // Part 1: Halts after settleMs
     const h1 = createHarness();
@@ -1064,7 +1093,7 @@ describe('followerTick', () => {
     expect(h.store.halted).toBeNull();
   });
 
-  it('24f. a step that throws during the flat wait drops the key, and the wait restarts on the next pass', async () => {
+  it('24f. a step that throws during the flat wait keeps the key, and the wait still ends at the first flat read', async () => {
     const h = createHarness();
     const id = '24242424-2424-4242-8424-24242424242f';
     await protectedLong(h, id);
@@ -1080,13 +1109,23 @@ describe('followerTick', () => {
     };
     await h.tick(1000);
     expect(h.logs.some((l) => l.event === 'live_step_failed' && (l.data as { tradeId?: string })?.tradeId === id)).toBe(true);
-    expect(h.memory.flatSeenAt.has(id)).toBe(false);
+    // The throw did not drop the key: dropping it would let the reconcile's older first sighting
+    // of the flat coin halt before the step's restarted wait ended.
+    expect(h.memory.flatSeenAt.get(id)).toBe(firstSeen);
 
     h.store.getLiveOrder = realGet;
     await h.tick(1000);
     expect(h.store.halted).toBeNull();
-    // The wait restarted at THIS pass's flat read, two passes after the first one.
-    expect(h.memory.flatSeenAt.get(id)).toBe(firstSeen! + 2000);
+    expect(h.memory.flatSeenAt.get(id)).toBe(firstSeen);
+
+    await h.tick(1000);
+    expect(h.store.halted).toBeNull();
+    // 4,000 ms after the original first flat read the step decides, ahead of the reconcile.
+    await h.tick(1000);
+    const trade = h.store.trade('demo', id);
+    expect(trade).toMatchObject({ phase: 'closing', closeCause: 'flatten' });
+    expect(h.store.halted).toBe('position_mismatch');
+    expect(h.memory.flatSeenAt.has(id)).toBe(false);
   });
 
   it('25. only the boolean false of the halt and the boolean true of the switch let an entry through', async () => {

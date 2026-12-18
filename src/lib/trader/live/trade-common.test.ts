@@ -74,6 +74,7 @@ function harness() {
 
 const snapshotOf = (over: Partial<VenueSnapshot> = {}): VenueSnapshot => ({
   t: 1_000_000,
+  readT: 1_000_000,
   positions: [],
   openOrders: [],
   algoOrders: [],

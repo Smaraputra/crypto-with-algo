@@ -260,11 +260,12 @@ export async function protectTrade(
   if (isFlat(deps, snapshot, trade.symbol)) {
     let firstFlat = deps.flatSeenAt.get(trade.tradeId);
     if (firstFlat === undefined) {
-      firstFlat = snapshot.t;
+      firstFlat = snapshot.readT;
       deps.flatSeenAt.set(trade.tradeId, firstFlat);
       deps.log('live_flat_seen', { tradeId: trade.tradeId, symbol: trade.symbol });
     }
-    // Right after the fill the venue's position read can lag: a flat read that young says nothing.
+    // Right after the fill the venue's position read can lag: a flat read that young starts the wait
+    // but never decides.
     if (snapshot.t - trade.updatedAt < deps.config.flatSettleMs) {
       return trade;
     }

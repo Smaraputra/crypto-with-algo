@@ -424,6 +424,38 @@ describe('trade-close', () => {
     expect(deps.flatSeenAt.has(trade.tradeId)).toBe(false);
   });
 
+  it('7f. watchTrade: the flat wait runs on snapshot times: stamped at the first read\'s end, ended at a deciding read\'s start', async () => {
+    const { venue, store, deps, trade, tick, setClock } = await held();
+    await venue.marketOrder({
+      symbol: 'BNBUSDT',
+      side: 'SELL',
+      quantity: 2.8,
+      reduceOnly: true,
+      clientOrderId: 'someone-else-order',
+    });
+    // A slow first flat read: it started at t and ended 3 s later. The stamp is its end, and
+    // deps.now() running far ahead (the rest of a slow pass) must not move it.
+    const snapFirst = tick(1000);
+    const first: VenueSnapshot = { ...snapFirst, readT: snapFirst.t + 3000 };
+    setClock(snapFirst.t + 60_000);
+    const res = await watchTrade(deps, trade, first, false);
+    expect(res).toBe(trade);
+    expect(deps.flatSeenAt.get(trade.tradeId)).toBe(snapFirst.t + 3000);
+
+    // The deciding reads are measured on their own start times: 3,999 ms after the first read
+    // ended still waits, 4,000 ms decides.
+    const snapMid: VenueSnapshot = { ...venue.snapshot(), t: first.readT + 3999, readT: first.readT + 3999 };
+    const resMid = await watchTrade(deps, trade, snapMid, false);
+    expect(resMid).toBe(trade);
+    expect(store.halted).toBeNull();
+
+    const snapLate: VenueSnapshot = { ...venue.snapshot(), t: first.readT + 4000, readT: first.readT + 4000 };
+    const resLate = await watchTrade(deps, trade, snapLate, false);
+    expect(resLate.closeCause).toBe('flatten');
+    expect(store.halted).toBe('position_mismatch');
+    expect(deps.flatSeenAt.has(trade.tradeId)).toBe(false);
+  });
+
   it('8. watchTrade: a stop that was cancelled while the position is held sends the trade back to open, so that the next stop is placed', async () => {
     const { venue, store, deps, trade, tick, logs } = await held();
     const stopOrder = venue.algosOf('BNBUSDT')[0];
@@ -448,6 +480,7 @@ describe('trade-close', () => {
     tick(1000);
     const snapTwoPositions: VenueSnapshot = {
       t: venue.time,
+      readT: venue.time,
       positions: [
         { symbol: 'BNBUSDT', positionAmt: 2.8, entryPrice: 100, liquidationPrice: 50 },
         { symbol: 'BNBUSDT', positionAmt: -2.8, entryPrice: 100, liquidationPrice: 150 },
@@ -742,6 +775,7 @@ describe('trade-close', () => {
 
     const snapTwoRows: VenueSnapshot = {
       t: venue.time + 1000,
+      readT: venue.time + 1000,
       positions: [
         { symbol: 'BNBUSDT', positionAmt: 2.8, entryPrice: 100, liquidationPrice: 50 },
         { symbol: 'BNBUSDT', positionAmt: -2.8, entryPrice: 100, liquidationPrice: 150 },

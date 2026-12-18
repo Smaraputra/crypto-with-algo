@@ -200,6 +200,9 @@ export async function followerTick(given: FollowerDeps, memory: FollowerMemory):
       steppedPhases.set(trade.tradeId, stepped.phase);
     } catch (err) {
       logStepFailed(deps, trade.tradeId, err);
+      // Its step failed, so its flat-confirm wait keeps running; dropping the key here would let
+      // the reconcile's older first sighting halt first.
+      steppedPhases.set(trade.tradeId, trade.phase);
     }
   }
 
@@ -509,7 +512,7 @@ export async function followerTick(given: FollowerDeps, memory: FollowerMemory):
   const countedKeys = new Set(counted.map((f) => `${f.kind}|${f.symbol}`));
   for (const key of countedKeys) {
     if (!memory.findings.has(key)) {
-      memory.findings.set(key, snapshot.t);
+      memory.findings.set(key, snapshot.readT);
     }
   }
   for (const key of memory.findings.keys()) {

@@ -33,8 +33,9 @@ export interface TradeConfig extends OrderConfig {
    * after the coin has read flat for at least this long: the venue can show the position flat a
    * few seconds before it reports the stop that closed it as finished (about 2 s on 2026-11-27,
    * AVAXUSDT). It must stay below `LiveConfig.settleMs`, or the reconcile's missing_position halts
-   * before the step decides. Both windows are measured on the snapshot times of the same passes,
-   * so the step always decides first, however long a pass takes.
+   * before the step decides. Both windows run from the end of the first read to the start of the
+   * deciding read on the same passes, so the step decides first unless its venue reads fail or it
+   * returns early, in which case the reconcile halts (the safe direction).
    */
   mismatchConfirmMs: number;
   /** A held coin without a working stop for this long is closed. */
