@@ -207,7 +207,7 @@ export const ResearchEntryCard: React.FC<ResearchEntryCardProps> = ({
           {/* Open full page */}
           <div className="pt-2">
             <Link
-              href={`/signals/${entry.id}`}
+              href={`/research/${entry.id}`}
               className="inline-flex items-center min-h-[44px] px-3.5 py-2 text-[13px] font-semibold text-foreground rounded-[8px] bg-muted/60 hover:bg-muted hover:border-foreground border border-edge transition-colors duration-120 focus-visible:outline-3 focus-visible:outline-ring focus-visible:outline-offset-[2px] focus-visible:outline"
             >
               Open the full page
@@ -221,7 +221,7 @@ export const ResearchEntryCard: React.FC<ResearchEntryCardProps> = ({
               {entry.symbols.map((sym) => (
                 <Link
                   key={sym}
-                  href={`/focus?symbol=${encodeURIComponent(sym)}`}
+                  href={`/market/${encodeURIComponent(sym)}`}
                   className="inline-flex items-center min-h-[44px] px-3 py-1 text-[13px] font-semibold text-foreground rounded-[8px] bg-muted/60 hover:bg-muted hover:border-foreground border border-edge transition-colors duration-120 focus-visible:outline-3 focus-visible:outline-ring focus-visible:outline-offset-[2px] focus-visible:outline"
                 >
                   {getBaseAsset(sym)}

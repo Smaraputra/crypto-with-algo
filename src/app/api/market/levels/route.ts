@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
-import { auth } from '@/lib/auth';
+import { adminApiGuard } from '@/lib/access/api-guard';
 import { fetchKlines } from '@/lib/binance';
 import { cachedFetch } from '@/lib/redis';
 import { createRateLimiter, rateLimit } from '@/lib/rate-limit';
@@ -30,10 +30,8 @@ const querySchema = z.object({
 const limiter = createRateLimiter(30, 60);
 
 export async function GET(req: NextRequest) {
-  const session = await auth();
-  if (!session?.user?.id) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-  }
+  const denied = await adminApiGuard();
+  if (denied) return denied;
 
   const limited = await rateLimit(req, limiter);
   if (limited) return limited;

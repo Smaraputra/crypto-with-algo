@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 
-import { auth } from '@/lib/auth';
+import { adminApiGuard } from '@/lib/access/api-guard';
 import { GlobalSignal } from '@/lib/models/global-signal';
 import { TRADING_STYLES } from '@/lib/indicators/style-configs';
 import { connectDB } from '@/lib/mongodb';
@@ -13,10 +13,8 @@ function isValidTradingStyle(style: string): style is TradingStyle {
 }
 
 export async function GET(req: NextRequest) {
-  const session = await auth();
-  if (!session?.user?.id) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-  }
+  const denied = await adminApiGuard();
+  if (denied) return denied;
 
   const symbol = req.nextUrl.searchParams.get('symbol');
   if (!symbol) {

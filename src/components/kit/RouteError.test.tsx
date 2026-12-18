@@ -18,12 +18,12 @@ describe('RouteError', () => {
     expect(reset).toHaveBeenCalledOnce();
   });
 
-  it('points the Go to Market link to /dashboard', () => {
+  it('points the Go to Market link to /market', () => {
     render(<RouteError title="Something went wrong." reset={vi.fn()} />);
 
     const link = screen.getByRole('link', { name: 'Go to Market' });
     expect(link).toBeInTheDocument();
-    expect(link).toHaveAttribute('href', '/dashboard');
+    expect(link).toHaveAttribute('href', '/market');
   });
 
   it('renders the digest as Reference: ... only when given', () => {

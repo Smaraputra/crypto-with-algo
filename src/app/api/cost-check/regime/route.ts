@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 
 import { auth } from '@/lib/auth';
+import { adminApiGuard } from '@/lib/access/api-guard';
 import { getVolatilityRegime, venueErrorResponse } from '@/lib/cost-check-server';
 import { authenticatedLimiter, rateLimitUser } from '@/lib/rate-limit';
 
@@ -12,6 +13,9 @@ import { authenticatedLimiter, rateLimitUser } from '@/lib/rate-limit';
  * symbol and user; cached per day.
  */
 export async function GET() {
+  const denied = await adminApiGuard();
+  if (denied) return denied;
+
   const session = await auth();
   if (!session?.user?.id) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });

@@ -183,7 +183,7 @@ describe('MarketHome', () => {
     } as unknown as ReturnType<typeof useLatestNews>);
   });
 
-  it('renders the visible h1 Market, welcome line with first name, and each section landmark text', () => {
+  it('renders the visible h1 Market, welcome line with first name, and each open section landmark text', () => {
     render(<MarketHome />);
 
     const heading = screen.getByRole('heading', { level: 1, name: 'Market' });
@@ -194,9 +194,25 @@ describe('MarketHome', () => {
     expect(screen.getByRole('tablist', { name: 'Watchlist' })).toBeInTheDocument();
     expect(screen.getByRole('region', { name: 'Price hero' })).toBeInTheDocument();
     expect(screen.getByRole('region', { name: 'Market chart' })).toBeInTheDocument();
+    expect(screen.queryByRole('heading', { level: 2, name: 'Lab' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('heading', { level: 2, name: 'Price score' })).not.toBeInTheDocument();
+    expect(screen.getByRole('contentinfo', { name: 'Market footer' })).toBeInTheDocument();
+  });
+
+  it('renders the Lab and Price score glances only for the admin', () => {
+    vi.mocked(useSession).mockReturnValue({
+      data: {
+        user: { id: 'admin1', name: 'Admin', email: 'admin@example.com', tosAccepted: true, isAdmin: true },
+        expires: '1',
+      },
+      status: 'authenticated',
+      update: vi.fn(),
+    });
+
+    render(<MarketHome />);
+
     expect(screen.getByRole('heading', { level: 2, name: 'Lab' })).toBeInTheDocument();
     expect(screen.getByRole('heading', { level: 2, name: 'Price score' })).toBeInTheDocument();
-    expect(screen.getByRole('contentinfo', { name: 'Market footer' })).toBeInTheDocument();
   });
 
   it('renders no welcome line when session has no user name', () => {

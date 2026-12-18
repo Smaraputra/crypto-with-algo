@@ -62,7 +62,7 @@ describe('HomePage', () => {
     );
   });
 
-  it('the signed-in hero shows Open dashboard', () => {
+  it('the signed-in hero shows Open the app', () => {
     vi.mocked(useSession).mockReturnValue({
       data: { user: { id: 'u1', name: 'Alice', tosAccepted: true, isAdmin: false }, expires: '1' },
       status: 'authenticated',
@@ -71,10 +71,10 @@ describe('HomePage', () => {
 
     render(<HomePage />);
 
-    const dashboardLinks = screen.getAllByRole('link', { name: 'Open dashboard' });
+    const dashboardLinks = screen.getAllByRole('link', { name: 'Open the app' });
     expect(dashboardLinks.length).toBe(2);
-    expect(dashboardLinks[0]).toHaveAttribute('href', '/dashboard');
-    expect(dashboardLinks[1]).toHaveAttribute('href', '/dashboard');
+    expect(dashboardLinks[0]).toHaveAttribute('href', '/market');
+    expect(dashboardLinks[1]).toHaveAttribute('href', '/market');
     expect(screen.queryByRole('link', { name: 'Create a free account' })).not.toBeInTheDocument();
     expect(screen.getByRole('link', { name: 'See how it works' })).toBeInTheDocument();
   });

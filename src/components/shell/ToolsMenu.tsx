@@ -9,10 +9,14 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
-import { isNavActive, TOOLS_NAV_ITEMS } from './nav-items';
+import { isNavActive, TOOLS_NAV_ITEMS, type NavItem } from './nav-items';
 import { cn } from '@/lib/utils';
 
-export function ToolsMenu() {
+export interface ToolsMenuProps {
+  items?: NavItem[];
+}
+
+export function ToolsMenu({ items = TOOLS_NAV_ITEMS }: ToolsMenuProps) {
   const pathname = usePathname();
   const active = isNavActive(pathname, 'Tools');
 
@@ -39,7 +43,7 @@ export function ToolsMenu() {
         </button>
       </DropdownMenuTrigger>
       <DropdownMenuContent align="start" className="w-48 p-1.5">
-        {TOOLS_NAV_ITEMS.map((item) => {
+        {items.map((item) => {
           const itemActive = isNavActive(pathname, item);
           return (
             <DropdownMenuItem key={item.href} asChild>

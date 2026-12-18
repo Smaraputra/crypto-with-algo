@@ -232,6 +232,21 @@ describe('DERIVED_JOBS', () => {
     expect(SERVICE_JOBS.some((j) => j.job === 'trader-signals')).toBe(false);
   });
 
+  it('10. trader-live is a derived job with a one minute interval', () => {
+    const job = DERIVED_JOBS.find((j) => j.job === 'trader-live');
+    expect(job).toBeDefined();
+    expect(job?.expectedEverySeconds).toBe(60);
+    expect(job?.schedule).toBe('continuous, heartbeat every 30 seconds');
+    expect(job?.derivedFrom).toContain('traderlivestate.heartbeatAt');
+    expect(job?.derivedFrom).toContain('scripts/ops/trader-live.ts');
+
+    expect(CRON_JOBS.some((j) => j.job === 'trader-live')).toBe(false);
+    expect(SERVICE_JOBS.some((j) => j.job === 'trader-live')).toBe(false);
+    expect(HEARTBEAT_JOB_NAMES).not.toContain('trader-live');
+    expect(CRON_JOB_NAMES).not.toContain('trader-live');
+    expect(TEMPLATE).not.toContain('trader-live');
+  });
+
   it('no longer expects the retired LLM panel anywhere', () => {
     // Retired 2026-10-16 with its VPS host crontab line. Kept as a derived job,
     // it read the newest stored call, went overdue and held /api/health/cron at 503.

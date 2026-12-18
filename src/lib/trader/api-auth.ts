@@ -2,13 +2,14 @@ import { timingSafeEqual } from 'node:crypto';
 import { verifyBearerSecret } from '@/lib/cron-auth';
 import type { NextRequest } from 'next/server';
 import { SIGNAL_CALLER } from '@/lib/trader/signals/types';
+import { LIVE_CALLER } from '@/lib/trader/live/types';
 
 const MIN_SECRET_LENGTH = 32;
 const CALLER_REGEX = /^[A-Za-z0-9._:-]{1,64}$/;
 
 export const DEFAULT_CALLER = 'api';
-/** Labels the engine, the interface, the CLI, the demo follower and the signal notifier write themselves. A caller cannot claim them. */
-export const RESERVED_CALLERS: readonly string[] = ['engine', 'api', 'cli', 'demo', SIGNAL_CALLER];
+/** Labels the engine, the interface, the CLI, the followers and the signal notifier write themselves. A caller cannot claim them. */
+export const RESERVED_CALLERS: readonly string[] = ['engine', 'api', 'cli', 'demo', LIVE_CALLER, SIGNAL_CALLER];
 
 /** True only when TRADER_API_SECRET is set (at least 32 characters) and the request carries it as a bearer token. */
 export function verifyTraderSecret(req: NextRequest): boolean {

@@ -302,14 +302,14 @@ export function RegisterForm() {
       <div className="grid grid-cols-2 gap-3">
         <button
           type="button"
-          onClick={() => signIn('google', { callbackUrl: '/dashboard' })}
+          onClick={() => signIn('google', { callbackUrl: '/market' })}
           className="min-h-[44px] rounded-[12px] border border-edge bg-background hover:bg-card text-foreground font-medium px-4 text-[14px] transition-colors cursor-pointer"
         >
           Google
         </button>
         <button
           type="button"
-          onClick={() => signIn('github', { callbackUrl: '/dashboard' })}
+          onClick={() => signIn('github', { callbackUrl: '/market' })}
           className="min-h-[44px] rounded-[12px] border border-edge bg-background hover:bg-card text-foreground font-medium px-4 text-[14px] transition-colors cursor-pointer"
         >
           GitHub

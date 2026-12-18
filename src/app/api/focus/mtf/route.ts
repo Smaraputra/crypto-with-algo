@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { auth } from '@/lib/auth';
+import { adminApiGuard } from '@/lib/access/api-guard';
 import { cachedFetch } from '@/lib/redis';
 import { createRateLimiter, rateLimit } from '@/lib/rate-limit';
 import { fetchPerpKlinesOhlcv } from '@/lib/binance-futures';
@@ -39,10 +39,8 @@ export interface FocusMtfResponse {
 }
 
 export async function GET(req: NextRequest) {
-  const session = await auth();
-  if (!session?.user?.id) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-  }
+  const denied = await adminApiGuard();
+  if (denied) return denied;
 
   const limited = await rateLimit(req, limiter);
   if (limited) return limited;

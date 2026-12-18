@@ -180,10 +180,14 @@ export interface VenueTransportOptions {
  * A value that does not survive that rounding (more than 15 significant digits, or so small that it
  * would be written as zero) throws: it cannot be a number on a venue's grid, and sending a rounded
  * neighbour of it would be a different order.
+ *
+ * A whole number is written digit for digit up to Number.MAX_SAFE_INTEGER. The venue's ids of
+ * conditional orders are whole numbers of 16 digits (1000000296245676 on the demo venue, seen
+ * 2026-11-21), so no smaller bound may apply to them: with a bound of 1e15 no stop could be cancelled.
  */
 export function formatVenueNumber(value: number): string {
-  if (!Number.isFinite(value) || Math.abs(value) >= 1e15) {
-    throw new RangeError('formatVenueNumber requires a finite number with Math.abs(value) < 1e15');
+  if (!Number.isFinite(value)) {
+    throw new RangeError('formatVenueNumber requires a finite number');
   }
   if (value === 0) {
     return '0';
@@ -191,6 +195,10 @@ export function formatVenueNumber(value: number): string {
   // A whole number (a leverage, an order id, a time in ms) is written digit for digit.
   if (Number.isSafeInteger(value)) {
     return String(value);
+  }
+  // A whole number beyond the safe range has lost digits already: it is not the id the venue sent.
+  if (Number.isInteger(value)) {
+    throw new RangeError('formatVenueNumber: a whole number beyond Number.MAX_SAFE_INTEGER has lost digits');
   }
   // A fraction needs room for its decimals inside 15 significant digits.
   if (Math.abs(value) >= 1e9) {

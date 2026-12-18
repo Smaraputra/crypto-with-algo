@@ -155,8 +155,9 @@ function assertClose(closed: unknown): SignalClose {
   if (c.exitReason !== null && typeof c.exitReason !== 'string') {
     throw new RangeError('closed.exitReason must be a string or null');
   }
-  assertFiniteNumber('closed.realisedPnl', c.realisedPnl);
-  assertFinitePercentage('closed.grossPct', c.grossPct);
+  // Null means not measured; any other value must be a finite number.
+  if (c.realisedPnl !== null) assertFiniteNumber('closed.realisedPnl', c.realisedPnl);
+  if (c.grossPct !== null) assertFinitePercentage('closed.grossPct', c.grossPct);
   if (c.exitKind !== undefined && c.exitKind !== null && c.exitKind !== 'limit' && c.exitKind !== 'market') {
     throw new RangeError("closed.exitKind must be 'limit', 'market' or null");
   }
@@ -176,6 +177,9 @@ function assertManaged(managed: unknown): SignalManaged | null {
   const m = managed as Record<string, unknown>;
   if (m.stopPrice !== null && m.stopPrice !== undefined && (typeof m.stopPrice !== 'number' || !Number.isFinite(m.stopPrice) || m.stopPrice <= 0)) {
     throw new RangeError('managed.stopPrice must be null or a finite number above 0');
+  }
+  if (m.targetPrice !== null && m.targetPrice !== undefined && (typeof m.targetPrice !== 'number' || !Number.isFinite(m.targetPrice) || m.targetPrice <= 0)) {
+    throw new RangeError('managed.targetPrice must be absent, null or a finite number above 0');
   }
   if (typeof m.entryKind !== 'string' || !(ENTRY_KINDS as readonly string[]).includes(m.entryKind)) {
     throw new RangeError(`managed.entryKind must be one of ${ENTRY_KINDS.join(', ')}`);
@@ -221,6 +225,7 @@ function mapSignal(doc: TraderSignalRecord): TraderSignalRecord {
     managed: doc.managed
       ? {
           stopPrice: doc.managed.stopPrice ?? null,
+          ...(typeof doc.managed.targetPrice === 'number' ? { targetPrice: doc.managed.targetPrice } : {}),
           entryKind: doc.managed.entryKind,
         }
       : null,

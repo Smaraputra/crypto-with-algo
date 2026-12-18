@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 
-import { auth } from '@/lib/auth';
+import { adminApiGuard } from '@/lib/access/api-guard';
 import { connectDB } from '@/lib/mongodb';
 import {
   DRAWDOWN_ALERT,
@@ -99,10 +99,8 @@ function bookView(doc: BookDoc): RvBookView {
  * archived pre-rv-v1 book. Read-only.
  */
 export async function GET() {
-  const session = await auth();
-  if (!session?.user?.id) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-  }
+  const denied = await adminApiGuard();
+  if (denied) return denied;
 
   try {
     await connectDB();

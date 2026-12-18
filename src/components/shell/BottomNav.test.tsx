@@ -21,38 +21,83 @@ vi.mock('@/components/theme/ThemeToggle', () => ({
 describe('BottomNav', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    mockUsePathname.mockReturnValue('/dashboard');
+    mockUsePathname.mockReturnValue('/market');
     mockUseSession.mockReturnValue({
       data: { user: { email: 'user@example.com', isAdmin: false } },
     });
   });
 
-  it('renders five items: Market, Lab, Portfolio, Journal, More', () => {
+  it('renders four items: Market, Portfolio, Notes, More for non-admin', () => {
     render(<BottomNav />);
 
     const nav = screen.getByRole('navigation', { name: 'Main' });
     expect(nav).toBeInTheDocument();
 
-    expect(screen.getByRole('link', { name: 'Market' })).toHaveAttribute('href', '/dashboard');
-    expect(screen.getByRole('link', { name: 'Lab' })).toHaveAttribute('href', '/lab');
+    expect(screen.getByRole('link', { name: 'Market' })).toHaveAttribute('href', '/market');
+    expect(screen.queryByRole('link', { name: 'Research' })).not.toBeInTheDocument();
     expect(screen.getByRole('link', { name: 'Portfolio' })).toHaveAttribute('href', '/portfolio');
-    expect(screen.getByRole('link', { name: 'Journal' })).toHaveAttribute('href', '/journal');
+    expect(screen.getByRole('link', { name: 'Notes' })).toHaveAttribute('href', '/journal/notes');
+    expect(screen.queryByRole('link', { name: 'Journal' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: 'Trader' })).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'More' })).toBeInTheDocument();
   });
 
+  it('admin gets Market, Research, Trader, Portfolio and no Journal link in the bar', () => {
+    mockUseSession.mockReturnValue({
+      data: { user: { email: 'admin@example.com', isAdmin: true } },
+    });
+    render(<BottomNav />);
+
+    expect(screen.getByRole('link', { name: 'Market' })).toHaveAttribute('href', '/market');
+    expect(screen.getByRole('link', { name: 'Research' })).toHaveAttribute('href', '/research');
+    expect(screen.getByRole('link', { name: 'Trader' })).toHaveAttribute('href', '/trader');
+    expect(screen.getByRole('link', { name: 'Portfolio' })).toHaveAttribute('href', '/portfolio');
+    expect(screen.queryByRole('link', { name: 'Journal' })).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'More' })).toBeInTheDocument();
+  });
+
+  it('on /trader (admin) Trader link has aria-current="page" and More is not active', () => {
+    mockUseSession.mockReturnValue({
+      data: { user: { email: 'admin@example.com', isAdmin: true } },
+    });
+    mockUsePathname.mockReturnValue('/trader');
+    render(<BottomNav />);
+
+    const traderLink = screen.getByRole('link', { name: 'Trader' });
+    expect(traderLink).toHaveAttribute('aria-current', 'page');
+
+    const moreButton = screen.getByRole('button', { name: 'More' });
+    expect(moreButton).not.toHaveAttribute('data-active');
+  });
+
+  it('on /journal (admin) More is active (data-active="true")', () => {
+    mockUseSession.mockReturnValue({
+      data: { user: { email: 'admin@example.com', isAdmin: true } },
+    });
+    mockUsePathname.mockReturnValue('/journal');
+    render(<BottomNav />);
+
+    const moreButton = screen.getByRole('button', { name: 'More' });
+    expect(moreButton).toHaveAttribute('data-active', 'true');
+    expect(screen.queryByRole('link', { name: 'Journal' })).not.toBeInTheDocument();
+  });
+
   it('sets aria-current on active item according to pathname', () => {
-    mockUsePathname.mockReturnValue('/dashboard');
+    mockUseSession.mockReturnValue({
+      data: { user: { email: 'admin@example.com', isAdmin: true } },
+    });
+    mockUsePathname.mockReturnValue('/market');
     const { rerender } = render(<BottomNav />);
     expect(screen.getByRole('link', { name: 'Market' })).toHaveAttribute('aria-current', 'page');
-    expect(screen.getByRole('link', { name: 'Lab' })).not.toHaveAttribute('aria-current');
+    expect(screen.getByRole('link', { name: 'Research' })).not.toHaveAttribute('aria-current');
 
-    mockUsePathname.mockReturnValue('/lab');
+    mockUsePathname.mockReturnValue('/research');
     rerender(<BottomNav />);
-    expect(screen.getByRole('link', { name: 'Lab' })).toHaveAttribute('aria-current', 'page');
+    expect(screen.getByRole('link', { name: 'Research' })).toHaveAttribute('aria-current', 'page');
     expect(screen.getByRole('link', { name: 'Market' })).not.toHaveAttribute('aria-current');
   });
 
-  it('clicking More opens the sheet listing its items, with Notes linking to /notes', () => {
+  it('clicking More opens the sheet listing the non-admin items: Alerts, no Cost Check and no Backtest, no Notes and no Signals', () => {
     render(<BottomNav />);
 
     const moreButton = screen.getByRole('button', { name: 'More' });
@@ -60,26 +105,12 @@ describe('BottomNav', () => {
 
     expect(screen.getByRole('heading', { name: 'More' })).toBeInTheDocument();
 
-    const notesLink = screen.getByRole('link', { name: 'Notes' });
-    expect(notesLink).toBeInTheDocument();
-    expect(notesLink).toHaveAttribute('href', '/notes');
-
     expect(screen.getByRole('link', { name: 'Alerts' })).toHaveAttribute('href', '/alerts');
-    expect(screen.getByRole('link', { name: 'Cost Check' })).toHaveAttribute('href', '/cost-check');
-    expect(screen.getByRole('link', { name: 'Backtest' })).toHaveAttribute('href', '/backtest');
-    expect(screen.getByRole('link', { name: 'Signals' })).toHaveAttribute('href', '/signals');
-  });
+    expect(screen.queryByRole('link', { name: 'Cost Check' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: 'Backtest' })).not.toBeInTheDocument();
 
-  it('handles active state on /signals: More has data-active, no bottom link has aria-current, and More never has aria-current', () => {
-    mockUsePathname.mockReturnValue('/signals');
-    render(<BottomNav />);
-
-    const market = screen.getByRole('link', { name: 'Market' });
-    const more = screen.getByRole('button', { name: 'More' });
-
-    expect(market).not.toHaveAttribute('aria-current');
-    expect(more).toHaveAttribute('data-active');
-    expect(more).not.toHaveAttribute('aria-current');
+    expect(screen.queryByRole('link', { name: 'Notes' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: 'Signals' })).not.toBeInTheDocument();
   });
 
   it('handles active state on /alerts: More has data-active, no bottom link has aria-current, and More never has aria-current', () => {
@@ -98,11 +129,10 @@ describe('BottomNav', () => {
 
   it('More button never has aria-current across various routes', () => {
     const routes = [
-      '/dashboard',
-      '/lab',
+      '/market',
+      '/research',
       '/portfolio',
       '/journal',
-      '/signals',
       '/alerts',
       '/cost-check',
       '/admin/calibration',

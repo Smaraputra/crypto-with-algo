@@ -192,7 +192,7 @@ export const HoldingsTable: React.FC<HoldingsTableProps> = ({
                 <tr key={h.symbol} className="hover:bg-muted/40 transition-colors">
                   <td className="py-3.5 px-4 font-semibold">
                     <Link
-                      href={`/focus?symbol=${h.symbol}`}
+                      href={`/market/${encodeURIComponent(h.symbol)}`}
                       className="text-foreground hover:underline focus-visible:outline-3 focus-visible:outline-ring rounded-xs"
                     >
                       {h.baseAsset}
@@ -263,7 +263,7 @@ export const HoldingsTable: React.FC<HoldingsTableProps> = ({
             >
               <div className="flex items-center justify-between">
                 <Link
-                  href={`/focus?symbol=${h.symbol}`}
+                  href={`/market/${encodeURIComponent(h.symbol)}`}
                   className="text-[16px] font-semibold text-foreground hover:underline focus-visible:outline-3 focus-visible:outline-ring rounded-xs"
                 >
                   {h.baseAsset}

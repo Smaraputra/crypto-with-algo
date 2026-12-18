@@ -170,7 +170,8 @@ export function interpretIndicatorsAtBar(
       ema26Val,
       close,
       raw.emaSpreadPct.values,
-      barIndex - (n - raw.emaSpreadPct.values.length)
+      barIndex - (n - raw.emaSpreadPct.values.length),
+      raw.emaPeriods
     ),
     interpretSMATrend(close, sma50Val, sma200Val),
   ];

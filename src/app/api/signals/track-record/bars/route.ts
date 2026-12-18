@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 
 import { auth } from '@/lib/auth';
+import { adminApiGuard } from '@/lib/access/api-guard';
 import { intervalToMs } from '@/lib/intervals';
 import { connectDB } from '@/lib/mongodb';
 import { createRateLimiter, rateLimitUser } from '@/lib/rate-limit';
@@ -32,6 +33,9 @@ const rangeSchema = z
   .refine((r) => r.to >= r.from, { message: 'to must not be before from.' });
 
 export async function GET(req: NextRequest) {
+  const denied = await adminApiGuard();
+  if (denied) return denied;
+
   const session = await auth();
   if (!session?.user?.id) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });

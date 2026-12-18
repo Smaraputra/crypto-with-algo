@@ -10,6 +10,7 @@ import {
   executeEntry,
   executeExit,
   stopPriceOf,
+  targetPriceOf,
   writeEntryFill,
   writeExitFill,
 } from './execution';
@@ -1101,5 +1102,107 @@ describe('execution shared fill writers and stopPriceOf', () => {
     expect(audit.kind).toBe('position_closed');
     expect(audit.detail.replacesOrderId).toBe('limit-9');
     expect('liquidity' in audit.detail).toBe(false);
+  });
+
+  it('11. targetPriceOf: long 100 with 0.02 and tick 0.1 gives 102, short gives 98, null stop gives null. It throws a RangeError for a stop of 0, a stop of 1, a price of 0 and a tick of NaN', () => {
+    // Long 100 with 0.02: 100 * 1.02 = 102. Short: 100 * 0.98 = 98.
+    expect(targetPriceOf('long', 100, 0.02, 0.1)).toBe(102);
+    expect(targetPriceOf('short', 100, 0.02, 0.1)).toBe(98);
+    expect(targetPriceOf('long', 100, null, 0.1)).toBeNull();
+    expect(() => targetPriceOf('long', 100, 0, 0.1)).toThrow(RangeError);
+    expect(() => targetPriceOf('long', 100, 1, 0.1)).toThrow(RangeError);
+    expect(() => targetPriceOf('long', 0, 0.02, 0.1)).toThrow(RangeError);
+    expect(() => targetPriceOf('long', 100, 0.02, Number.NaN)).toThrow(RangeError);
+  });
+
+  async function entryPlanWithTargetIds(targetRuleIds: ReadonlySet<string> | undefined) {
+    const fake = makeFakeStore();
+    const deps: ExecDeps = {
+      store: fake.store,
+      broker: new PaperBroker(defaultBrokerConfig),
+      newId: makeIdGen('pos'),
+      engineVersion: 1,
+      ...(targetRuleIds ? { targetRuleIds } : {}),
+    };
+    const seededOrder: TraderOrderRecord = {
+      orderId: 'limit-ord-t',
+      book: 'p1a',
+      engineVersion: 1,
+      ruleId: 'trend-pullback',
+      symbol: 'BTCUSDT',
+      side: 'buy',
+      type: 'limit',
+      role: 'entry',
+      limitPrice: 99.9,
+      qty: 1,
+      status: 'resting',
+      positionId: null,
+      signalBarT: 900,
+      replacesOrderId: null,
+      reason: 'limit entry',
+      createdAt: 500,
+      expiresAt: null,
+      closedAt: null,
+      closeReason: null,
+    };
+    fake.orders.push(seededOrder);
+    const fill: BrokerFill = {
+      kind: 'fill',
+      orderId: 'limit-ord-t',
+      symbol: 'BTCUSDT',
+      side: 'buy',
+      price: 99.9,
+      qty: 1,
+      fee: 0.01998,
+      liquidity: 'maker',
+      t: 1000,
+      bid: 99.9,
+      ask: 100.0,
+    };
+    const intent: EnterIntent = {
+      kind: 'enter',
+      ruleId: 'trend-pullback',
+      symbol: 'BTCUSDT',
+      side: 'long',
+      orderType: 'market',
+      signalBarT: 900,
+      score: 80,
+      timeStopAt: 5000,
+      reason: 'limit entry',
+    };
+    const result = await writeEntryFill(
+      {
+        book: 'p1a',
+        intent,
+        orderId: 'limit-ord-t',
+        fill,
+        margin: defaultMargin,
+        placedAt: 500,
+        now: 1000,
+        caller: 'engine',
+        stopPct: 0.02,
+        tickSize: 0.1,
+        order: { kind: 'close' },
+      },
+      deps
+    );
+    expect(result.status).toBe('filled');
+    return fake;
+  }
+
+  it('12. writeEntryFill with deps.targetRuleIds holding the intent ruleId, stopPct 0.02 and a long maker fill at 99.9 (tick 0.1): exitPlan is { timeStopAt, stopPrice: 97.9, targetPrice: 101.9 } (99.9 times 1.02 is 101.898), and the order_filled audit detail carries targetPrice 101.9', async () => {
+    const fake = await entryPlanWithTargetIds(new Set(['trend-pullback']));
+    expect(fake.positions[0].exitPlan).toEqual({ timeStopAt: 5000, stopPrice: 97.9, targetPrice: 101.9 });
+    expect(fake.audits[0].detail.stopPrice).toBe(97.9);
+    expect(fake.audits[0].detail.targetPrice).toBe(101.9);
+  });
+
+  it('13. writeEntryFill with a targetRuleIds set that lacks the ruleId, or none: exitPlan has no targetPrice key and the audit detail has none', async () => {
+    for (const ids of [new Set(['other-rule']), undefined]) {
+      const fake = await entryPlanWithTargetIds(ids);
+      const plan = fake.positions[0].exitPlan;
+      expect(Object.keys(plan)).toEqual(['timeStopAt', 'stopPrice']);
+      expect('targetPrice' in fake.audits[0].detail).toBe(false);
+    }
   });
 });

@@ -34,7 +34,7 @@ afterAll(async () => {
 
 beforeEach(async () => {
   vi.clearAllMocks();
-  mocks.auth.mockResolvedValue({ user: { id: 'user1' } });
+  mocks.auth.mockResolvedValue({ user: { id: 'user1', email: 'admin@example.com' } });
   mocks.connectDB.mockResolvedValue(undefined);
   await mongoose.connection.db?.dropDatabase();
   await Promise.all([RvBook, RvStep, RvSignal, CrossSectionalBook].map((m) => m.createIndexes()));
@@ -129,6 +129,8 @@ async function get(): Promise<{ status: number; body: RvLatestResponse }> {
   const res = await GET();
   return { status: res.status, body: await res.json() };
 }
+
+process.env.ADMIN_EMAIL = 'admin@example.com';
 
 describe('GET /api/signals/cross-sectional/latest', () => {
   it('returns 401 without a session and reads nothing', async () => {

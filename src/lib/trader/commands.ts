@@ -10,6 +10,21 @@ import {
   unhaltDemo,
 } from '@/lib/trader/demo/store';
 import { summariseDemo } from '@/lib/trader/demo/plan';
+import {
+  getLiveState,
+  haltLive,
+  requestLiveFlatten,
+  unhaltLive,
+} from '@/lib/trader/live/state-store';
+import {
+  getLiveTrade,
+  listActiveLiveTrades,
+  listFinishedLiveTrades,
+} from '@/lib/trader/live/trade-store';
+import { listLiveOrdersOfTrade, listOpenLiveOrders } from '@/lib/trader/live/order-store';
+import { liveTradeFigures, type LiveTradeFigures } from '@/lib/trader/live/figures';
+import { LIVE_VENUES } from '@/lib/trader/live/types';
+import { summariseLive } from '@/lib/trader/live/summary';
 import { viewBook, type MarkQuote } from '@/lib/trader/engine-account';
 import { scorePerpBars } from '@/lib/trader/perp-score';
 import { explainOrder, getPerformance, getStatus } from '@/lib/trader/queries';
@@ -30,7 +45,7 @@ import {
 import { summariseSignals } from '@/lib/trader/signals/record';
 import { SIGNAL_RULES } from '@/lib/trader/signals/types';
 import { trendOfComponents } from '@/lib/trader/trend-readings';
-import { PAIR_EXIT_GRACE_MS, PAIR_SIGNALS, pairReport } from '@/lib/trader/pairs';
+import { PAIR_EXIT_GRACE_MS, PAIR_SIGNALS, pairFollower, pairReport } from '@/lib/trader/pairs';
 
 import {
   appendAudit,
@@ -48,7 +63,37 @@ import {
 } from '@/lib/trader/store';
 import { ENGINE_CHANGES, ENGINE_VERSION } from '@/lib/trader/version';
 
-export type TraderCallVia = 'cli' | 'api';
+/** The follower summary and the pair report's follower block read at most this many finished trades per venue. */
+const LIVE_SUMMARY_CAP = 200;
+/** A trade id is the paper position id, a UUID; the store refuses anything else. */
+const LIVE_TRADE_ID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/** 'web' is the admin pages' read path: read commands only, never a control, and no audit row. */
+export type TraderCallVia = 'cli' | 'api' | 'web';
+
+/**
+ * The commands the web pages may run (owner 2026-11-21: "no trade actions should happen in the website").
+ * Pinned on its own, not derived from READ_COMMANDS: evaluate scores bars and calls outside services, and
+ * account asks the venue for a quote per open coin and returns a book's equity, and performance selects positions
+ * by exit time across engine versions and returns a book's net P&L (Opus reviews 2026-11-21).
+ */
+export const WEB_READ_COMMANDS = [
+  'status',
+  'positions',
+  'orders',
+  'fills',
+  'funding',
+  'scores',
+  'explain',
+  'audit',
+  'changes',
+  'demo',
+  'signals',
+  'pairs',
+  'live',
+] as const;
+
+const WEB_READ_SET: ReadonlySet<string> = new Set(WEB_READ_COMMANDS);
 
 export interface TraderCliDeps {
   now: () => number;
@@ -77,18 +122,29 @@ const CONTROL_COMMANDS = new Set([
   'demo-halt',
   'demo-flatten',
   'demo-unhalt',
+  'live-halt',
+  'live-flatten',
+  'live-unhalt',
   'signals-mute',
   'signals-unmute',
 ]);
 
 /** Commands only the CLI may run. The HTTP parser never produces them; this is the second wall. */
-const CLI_ONLY_COMMANDS: ReadonlySet<string> = new Set(['unkill', 'demo-unhalt', 'signals-unmute']);
+const CLI_ONLY_COMMANDS: ReadonlySet<string> = new Set(['unkill', 'demo-unhalt', 'live-unhalt', 'signals-unmute']);
 
 /** Thrown before any read or write when an HTTP caller reaches a command that is CLI only. */
 export class CliOnlyCommandError extends Error {
   constructor() {
     super('This command is available from the CLI only');
     this.name = 'CliOnlyCommandError';
+  }
+}
+
+/** Thrown before any read or write when the web path reaches a command outside WEB_READ_COMMANDS. */
+export class WebReadOnlyError extends Error {
+  constructor(name: string) {
+    super(`The web pages may only read: ${name} is refused`);
+    this.name = 'WebReadOnlyError';
   }
 }
 
@@ -99,8 +155,11 @@ export async function runTraderCommand(
   /** Required on purpose: 'cli' is the privileged side (it may undo a kill), so it is never a default. */
   via: TraderCallVia
 ): Promise<unknown> {
-  if (via !== 'cli' && via !== 'api') {
+  if (via !== 'cli' && via !== 'api' && via !== 'web') {
     throw new RangeError(`Unsupported via: ${via}`);
+  }
+  if (via === 'web' && !WEB_READ_SET.has(parsed.command.name)) {
+    throw new WebReadOnlyError(parsed.command.name);
   }
   if (via !== 'cli' && CLI_ONLY_COMMANDS.has(parsed.command.name)) {
     throw new CliOnlyCommandError();
@@ -339,11 +398,24 @@ export async function runTraderCommand(
         toMs,
         exitGraceMs: PAIR_EXIT_GRACE_MS,
       });
+      // With a venue the report gains the follower's own result on the dynamic book. Without one it is unchanged.
+      // The store lists the venue's newest finished trades of every book (it has no book filter), so the block says what it covered.
+      const followerPart = command.venue
+        ? pairFollower({
+            venue: command.venue,
+            dynamicBook: twins.dynamicBook,
+            finished: await listFinishedLiveTrades(command.venue, LIVE_SUMMARY_CAP),
+            cap: LIVE_SUMMARY_CAP,
+            fromMs: command.fromMs,
+            toMs: command.toMs,
+          })
+        : {};
       result = {
         signal: command.signal,
         fromMs,
         toMs,
         ...pairReport({ staticBook: twins.staticBook, dynamicBook: twins.dynamicBook, ...rows }),
+        ...followerPart,
       };
       break;
     }
@@ -624,6 +696,81 @@ export async function runTraderCommand(
       result = await unhaltDemo({ caller: parsed.caller, now });
       break;
     }
+    // The three live controls send NO index command, on purpose, like the demo controls.
+    case 'live': {
+      const venuesToQuery = command.venue ? [command.venue] : LIVE_VENUES;
+      if (command.tradeId !== undefined) {
+        // One trade by its id (the paper position id), per venue: its row, its figures with the exit price read from
+        // its orders. A malformed id has no row.
+        const tradeId = command.tradeId;
+        const venues = await Promise.all(
+          venuesToQuery.map(async (venue) => {
+            const trade = LIVE_TRADE_ID_REGEX.test(tradeId) ? await getLiveTrade(venue, tradeId) : null;
+            const orders = trade ? await listLiveOrdersOfTrade(venue, tradeId) : [];
+            return { venue, trade, figures: trade ? liveTradeFigures(trade, orders) : null };
+          })
+        );
+        result = { tradeId, venues };
+        break;
+      }
+      const venues = await Promise.all(
+        venuesToQuery.map(async (venue) => {
+          const [state, active, finished, openOrders] = await Promise.all([
+            getLiveState(venue),
+            listActiveLiveTrades(venue),
+            listFinishedLiveTrades(venue, LIVE_SUMMARY_CAP),
+            listOpenLiveOrders(venue),
+          ]);
+          const shown = finished.slice(0, command.limit ?? 20);
+          // One indexed order read per shown finished trade: at most `limit` (the web asks for 100) per call.
+          const shownOrders = await Promise.all(shown.map((t) => listLiveOrdersOfTrade(venue, t.tradeId)));
+          const activeFigures: Record<string, LiveTradeFigures> = {};
+          for (const t of active) activeFigures[t.tradeId] = liveTradeFigures(t);
+          const finishedFigures: Record<string, LiveTradeFigures> = {};
+          shown.forEach((t, i) => {
+            finishedFigures[t.tradeId] = liveTradeFigures(t, shownOrders[i]);
+          });
+          return {
+            venue,
+            state,
+            active,
+            summary: summariseLive(finished),
+            finished: shown,
+            openOrders,
+            activeFigures,
+            finishedFigures,
+            /** The summary covers at most the last `cap` finished trades. */
+            summaryWindow: { finishedRead: finished.length, cap: LIVE_SUMMARY_CAP },
+          };
+        })
+      );
+      result = {
+        venues,
+        note: 'the venue demo is the DEMO venue, whose order book is not the live one. Nothing here validates a rule.',
+      };
+      break;
+    }
+    case 'live-halt': {
+      const venuesToHalt = command.venue ? [command.venue] : LIVE_VENUES;
+      const venues = [];
+      for (const venue of venuesToHalt) {
+        const changed = await haltLive({ venue, reason: 'operator', now });
+        const state = await getLiveState(venue);
+        venues.push({ venue, changed, state });
+      }
+      result = { venues };
+      break;
+    }
+    case 'live-flatten': {
+      const haltChanged = await haltLive({ venue: command.venue, reason: 'flatten', now });
+      const state = await requestLiveFlatten({ venue: command.venue, caller: parsed.caller, now });
+      result = { venue: command.venue, haltChanged, state };
+      break;
+    }
+    case 'live-unhalt': {
+      result = await unhaltLive({ venue: command.venue, caller: parsed.caller, now });
+      break;
+    }
     case 'signals': {
       const [state, posts, latest] = await Promise.all([
         getSignalState(),
@@ -667,6 +814,11 @@ export async function runTraderCommand(
       result = await setSignalMuted({ muted: false, caller: parsed.caller, now });
       break;
     }
+  }
+
+  // A web read changes nothing and the pages poll it every 30 s, so it leaves no audit row.
+  if (via === 'web') {
+    return result;
   }
 
   const commandBook = 'book' in command && command.book ? command.book : null;

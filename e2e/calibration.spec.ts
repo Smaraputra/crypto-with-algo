@@ -3,12 +3,11 @@ import { test, expect } from '@playwright/test';
 /**
  * The admin signal calibration page.
  *
- * ADMIN_EMAIL is not set in the E2E environment, so the Playwright user is
- * never an admin and the admin-branch tests here skip, the same arrangement
- * optimization.spec.ts uses and for the same reason. The first test runs
+ * The E2E ADMIN_EMAIL matches no test user, so the Playwright user is never an
+ * admin and the admin-branch tests here skip. The first test runs
  * unconditionally and asserts whichever branch is actually taken, so a gate
- * regression on this route cannot pass unnoticed just because the environment
- * has no admin configured. To run the rest, point ADMIN_EMAIL at the test user.
+ * regression on this route cannot pass unnoticed just because the run has no
+ * admin user. To run the rest, point ADMIN_EMAIL at the test user.
  *
  * Nothing here asserts a number. The page reads the live SignalOutcome record,
  * which in a fresh E2E database is empty and in a synced one is whatever the
@@ -22,16 +21,16 @@ test.describe('Signal Calibration', () => {
 
   test.beforeEach(async ({ page }) => {
     await page.goto('/admin/calibration', { waitUntil: 'domcontentloaded' });
-    await page.waitForURL(/\/(admin\/calibration|dashboard)/, { timeout: 30000 });
+    await page.waitForURL(/\/(admin\/calibration|market)/, { timeout: 30000 });
   });
 
   test('redirects a non-admin away, or renders the page for an admin', async ({ page }) => {
-    await page.waitForURL(/\/(dashboard|admin\/calibration)/);
+    await page.waitForURL(/\/(market|admin\/calibration)/);
 
     if (page.url().includes('/admin/calibration')) {
       await expect(page.getByRole('heading', { name: 'Calibration', exact: true })).toBeVisible();
     } else {
-      expect(page.url()).toContain('/dashboard');
+      expect(page.url()).toContain('/market');
       await expect(page.getByRole('heading', { name: 'Calibration', exact: true })).toHaveCount(0);
     }
   });
@@ -85,4 +84,3 @@ test.describe('Admin Optimization redirect', () => {
     expect(response.headers()['location']).toBe('/admin/calibration');
   });
 });
-

@@ -21,6 +21,8 @@ import { fetchPerpKlinesOhlcv } from '@/lib/binance-futures';
 import { ENGINE_VERSION } from '@/lib/trader/version';
 import * as traderStore from '@/lib/trader/store';
 import * as demoStore from '@/lib/trader/demo/store';
+import { getLiveTrade } from '@/lib/trader/live/trade-store';
+import { listLiveOrdersOfTrade } from '@/lib/trader/live/order-store';
 import * as signalsStore from '@/lib/trader/signals/store';
 import {
   CREDENTIALS_RETRY_MS,
@@ -30,6 +32,7 @@ import {
   type SignalSender,
 } from '@/lib/trader/signals/notifier';
 import {
+  POSTING_RULES,
   SIGNAL_RULES,
   SIGNAL_CALLER,
   SIGNAL_CONFIG_DEFAULTS,
@@ -103,13 +106,15 @@ export function buildReasonsFor(input: Parameters<NotifierDeps['reasons']>[0]): 
   return compositeReasons.buildSignalReasons(args);
 }
 
-/** The paper reads, the demo read and the signal store bound into the notifier store interface. */
+/** The paper reads, the demo read, the follower's two read-only reads and the signal store bound into the notifier store interface. */
 export function buildNotifierStore(): NotifierStore {
   return {
     listPaperPositions: async (q) => {
-      // One read per rule book, in the order of SIGNAL_RULES, then oldest entry first.
+      // One read per POSTING book (owner 2026-11-24: the other rules post no new signal), in the order of
+      // SIGNAL_RULES, then oldest entry first. Signals already posted for the other books keep their replies:
+      // they are tracked from the stored signal rows, not from this read.
       const positions: TraderPositionRecord[] = [];
-      for (const rule of SIGNAL_RULES) {
+      for (const rule of POSTING_RULES) {
         positions.push(
           ...(await traderStore.listPositions({
             book: rule.book,
@@ -137,6 +142,8 @@ export function buildNotifierStore(): NotifierStore {
     },
     getScore: traderStore.getScore,
     getDemoOrder: demoStore.getDemoOrder,
+    getLiveTrade,
+    listLiveOrdersOfTrade,
     insertSignal: signalsStore.insertSignal,
     getSignalsByPositionIds: signalsStore.getSignalsByPositionIds,
     listUnfinishedSignals: signalsStore.listUnfinishedSignals,

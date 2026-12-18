@@ -69,9 +69,10 @@ export function useTrackRecordBars(
   symbol: string,
   interval: string,
   style: TradingStyle | null,
-  range: { from: number; to: number } | null
+  range: { from: number; to: number } | null,
+  enabled = true
 ): TrackBarsState {
-  const eligible = isTrackRecordEligible(symbol, interval, style) && range !== null;
+  const eligible = enabled && isTrackRecordEligible(symbol, interval, style) && range !== null;
   const intervalMs = eligible ? intervalToMs(interval) : 0;
   const starts = eligible && range ? chunkStarts(range.from, range.to, intervalMs) : [];
   const newest = starts[starts.length - 1];

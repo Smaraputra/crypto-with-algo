@@ -20,6 +20,7 @@
  *   node_modules/.bin/tsx scripts/ops/venue-probe.ts                       (reads only)
  *   node_modules/.bin/tsx scripts/ops/venue-probe.ts --execute             (reads, then the order steps)
  *   node_modules/.bin/tsx scripts/ops/venue-probe.ts --execute --symbol XRPUSDT --other ADAUSDT
+ *   node_modules/.bin/tsx scripts/ops/venue-probe.ts --execute --trigger-only   (only the stop that triggers)
  *
  * Exit codes: 0 finished, 1 a step failed in a way that left the account to be checked by hand
  * (the last lines say what it holds), 2 usage or missing key, 3 the account was not clean.
@@ -45,21 +46,25 @@ export const PROBE_NOTIONAL = 8;
 /** The probe never sends an order above this notional, whatever the venue's filters say. */
 export const PROBE_MAX_NOTIONAL = 60;
 /** How long the probe waits for a stop placed just under the market to trigger. */
-export const PROBE_TRIGGER_WAIT_MS = 120_000;
+export const PROBE_TRIGGER_WAIT_MS = 300_000;
 
 export interface ProbeArgs {
   execute: boolean;
+  /** With --execute: only the steps that wait for a stop to trigger. */
+  triggerOnly: boolean;
   symbol: string;
   other: string;
 }
 
 /** Parses the arguments. Throws RangeError on anything it does not know. */
 export function parseProbeArgs(argv: readonly string[]): ProbeArgs {
-  const args: ProbeArgs = { execute: false, symbol: 'XRPUSDT', other: 'ADAUSDT' };
+  const args: ProbeArgs = { execute: false, triggerOnly: false, symbol: 'XRPUSDT', other: 'ADAUSDT' };
   for (let i = 0; i < argv.length; i++) {
     const word = argv[i];
     if (word === '--execute') {
       args.execute = true;
+    } else if (word === '--trigger-only') {
+      args.triggerOnly = true;
     } else if (word === '--symbol' || word === '--other') {
       const value = argv[i + 1];
       if (typeof value !== 'string' || !VENUE_SYMBOL_PATTERN.test(value)) {
@@ -268,6 +273,7 @@ export async function runProbe(deps: ProbeDeps): Promise<number> {
       return 1;
     }
 
+    if (!args.triggerOnly) {
     // ---- Entry ----
     const entry = await step('marketOrder entry', () =>
       writes.marketOrder({ symbol, side: 'BUY', quantity: qty, reduceOnly: false, clientOrderId: id('entry') })
@@ -348,6 +354,7 @@ export async function runProbe(deps: ProbeDeps): Promise<number> {
     await step('reduce-only market order on a flat coin (expected -2022)', () =>
       writes.marketOrder({ symbol, side: 'SELL', quantity: qty, reduceOnly: true, clientOrderId: id('flat') })
     );
+    }
 
     // ---- A stop that triggers ----
     const entry2 = await step('second entry, for the trigger test', () =>
@@ -359,10 +366,10 @@ export async function runProbe(deps: ProbeDeps): Promise<number> {
     const heldQty2 = held2.ok ? Math.abs(held2.value.find((p) => p.symbol === symbol)?.positionAmt ?? 0) : 0;
     if (entry2.ok && heldQty2 > 0) {
       const near = await step('bookTicker before the near stop', () => reads.bookTicker(symbol));
-      const nearBid = near.ok ? near.value.bid : bid;
-      // Three ticks under the bid: close enough to trigger on ordinary movement.
-      const nearTrigger = roundToTick(nearBid - 3 * filter.tickSize, filter.tickSize);
-      const nearStop = await step('stopMarketOrder three ticks under the bid', () =>
+      const nearBid = near.ok ? near.value.bid : quote.value.bid;
+      // One tick under the bid: close enough to trigger on ordinary movement.
+      const nearTrigger = roundToTick(nearBid - filter.tickSize, filter.tickSize);
+      const nearStop = await step('stopMarketOrder one tick under the bid', () =>
         writes.stopMarketOrder({ symbol, side: 'SELL', triggerPrice: nearTrigger, quantity: heldQty2, clientAlgoId: id('near') })
       );
       let triggered = false;
@@ -380,7 +387,13 @@ export async function runProbe(deps: ProbeDeps): Promise<number> {
       if (triggered && nearStop.ok) {
         holding = false;
         await step('openAlgoOrders after the trigger', () => reads.openAlgoOrders(symbol));
-        await step('algoOrderByClientId after the trigger', () => reads.algoOrderByClientId(id('near')));
+        const after = await step('algoOrderByClientId after the trigger', () => reads.algoOrderByClientId(id('near')));
+        await sleep(3000);
+        await step('algoOrderByClientId 3 s after the trigger', () => reads.algoOrderByClientId(id('near')));
+        if (after.ok && after.value !== null && after.value.actualOrderId !== null) {
+          const triggeredOrderId = after.value.actualOrderId;
+          await step('userTrades of the order the stop created', () => reads.userTrades({ symbol, orderId: triggeredOrderId }));
+        }
         await step('cancelAlgoOrder after the trigger (the code of "already triggered")', () =>
           writes.cancelAlgoOrder({ symbol, algoId: nearStop.value.algoId })
         );

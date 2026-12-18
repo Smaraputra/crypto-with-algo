@@ -11,11 +11,11 @@ vi.mock('next/navigation', () => ({
 describe('ToolsMenu', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    mockUsePathname.mockReturnValue('/dashboard');
+    mockUsePathname.mockReturnValue('/market');
   });
 
   it('renders Tools trigger button with idle state on non-tools paths', () => {
-    mockUsePathname.mockReturnValue('/dashboard');
+    mockUsePathname.mockReturnValue('/market');
     render(<ToolsMenu />);
     const trigger = screen.getByRole('button', { name: /tools/i });
     expect(trigger).toBeInTheDocument();

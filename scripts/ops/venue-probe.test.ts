@@ -92,10 +92,12 @@ describe('venue probe', () => {
   });
 
   it('2. arguments: defaults, --execute, symbols, and everything else is refused', () => {
-    expect(parseProbeArgs([])).toEqual({ execute: false, symbol: 'XRPUSDT', other: 'ADAUSDT' });
-    expect(parseProbeArgs(['--execute'])).toEqual({ execute: true, symbol: 'XRPUSDT', other: 'ADAUSDT' });
+    expect(parseProbeArgs([])).toEqual({ execute: false, triggerOnly: false, symbol: 'XRPUSDT', other: 'ADAUSDT' });
+    expect(parseProbeArgs(['--execute'])).toEqual({ execute: true, triggerOnly: false, symbol: 'XRPUSDT', other: 'ADAUSDT' });
+    expect(parseProbeArgs(['--execute', '--trigger-only'])).toEqual({ execute: true, triggerOnly: true, symbol: 'XRPUSDT', other: 'ADAUSDT' });
     expect(parseProbeArgs(['--symbol', 'DOGEUSDT', '--other', 'XRPUSDT'])).toEqual({
       execute: false,
+      triggerOnly: false,
       symbol: 'DOGEUSDT',
       other: 'XRPUSDT',
     });

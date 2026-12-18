@@ -31,7 +31,10 @@ const mocks = vi.hoisted(() => ({
   createPendingOutcomes: vi.fn(),
 }));
 
-vi.mock('@/lib/auth', () => ({ auth: async () => ({ user: { id: 'u1' } }) }));
+process.env.ADMIN_EMAIL = 'admin@example.com';
+vi.mock('@/lib/auth', () => ({
+  auth: async () => ({ user: { id: 'u1', email: 'admin@example.com' } }),
+}));
 vi.mock('@/lib/rate-limit', () => ({
   createRateLimiter: () => null,
   rateLimitUser: async () => null,

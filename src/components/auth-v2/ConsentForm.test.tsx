@@ -59,7 +59,7 @@ describe('ConsentForm', () => {
     await waitFor(() => {
       expect(mockRecordConsent).toHaveBeenCalledTimes(1);
       expect(mockUpdate).toHaveBeenCalledWith({ tosAccepted: true });
-      expect(mockPush).toHaveBeenCalledWith('/dashboard');
+      expect(mockPush).toHaveBeenCalledWith('/market');
     });
   });
 

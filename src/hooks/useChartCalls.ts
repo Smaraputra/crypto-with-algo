@@ -24,7 +24,7 @@ export interface ChartCalls {
   error: boolean;
 }
 
-export function useChartCalls(symbol: string, interval: string): ChartCalls {
+export function useChartCalls(symbol: string, interval: string, enabled = true): ChartCalls {
   const style = resolveStyle(interval);
   const inSymbols = (SIGNAL_SYMBOLS as readonly string[]).includes(symbol);
   const eligibleForTrackRecord = isTrackRecordEligible(symbol, interval, style);
@@ -58,17 +58,17 @@ export function useChartCalls(symbol: string, interval: string): ChartCalls {
     [key]
   );
 
-  const track = useTrackRecordBars(symbol, interval, style, loadedRange);
+  const track = useTrackRecordBars(symbol, interval, style, loadedRange, enabled);
 
   const callsOverlay: CallsOverlay = useMemo(
     () => ({
-      visible: eligible && show,
+      visible: eligible && enabled && show,
       calls: track.calls,
       boundary: track.boundary,
       horizonBars: track.horizonBars,
       costPercent: track.costPercent,
     }),
-    [eligible, show, track.calls, track.boundary, track.horizonBars, track.costPercent]
+    [eligible, enabled, show, track.calls, track.boundary, track.horizonBars, track.costPercent]
   );
 
   const tally = useMemo(() => {
@@ -77,7 +77,7 @@ export function useChartCalls(symbol: string, interval: string): ChartCalls {
   }, [visibleRange, track.loading, track.error, track.calls]);
 
   return {
-    eligible,
+    eligible: eligible && enabled,
     ineligibleReason,
     show,
     setShow,

@@ -13,6 +13,7 @@ const mocks = vi.hoisted(() => ({
   getEngineState: vi.fn(),
   getDemoState: vi.fn(),
   getSignalState: vi.fn(),
+  getLiveState: vi.fn(),
 }));
 
 vi.mock('@/lib/models/job-heartbeat', () => ({
@@ -29,6 +30,9 @@ vi.mock('@/lib/trader/demo/store', () => ({
 }));
 vi.mock('@/lib/trader/signals/store', () => ({
   getSignalState: mocks.getSignalState,
+}));
+vi.mock('@/lib/trader/live/state-store', () => ({
+  getLiveState: mocks.getLiveState,
 }));
 
 const SECRET = 'test-secret';
@@ -112,6 +116,14 @@ beforeEach(() => {
     lastSendOkAt: null,
     lastError: null,
   });
+  mocks.getLiveState.mockImplementation(async (venue: string) => ({
+    key: `live-${venue}`,
+    venue,
+    heartbeatAt: now,
+    instanceId: `live-${venue}-aaaaaaaa`,
+    enabled: true,
+    halted: false,
+  }));
 });
 
 describe('GET /api/health/cron', () => {
@@ -511,5 +523,135 @@ describe('GET /api/health/cron', () => {
       muted: true,
     });
     expect(JSON.stringify(body)).not.toContain('Unauthorized');
+  });
+
+  it('11. the health route reads trader-live from the newest heartbeat of the two venues', async () => {
+    // Demo heartbeat fresh and live null: healthy
+    mocks.getLiveState.mockImplementation(async (venue: string) => {
+      if (venue === 'demo') {
+        return {
+          key: 'live-demo',
+          venue: 'demo',
+          heartbeatAt: now - 20 * 1000,
+          instanceId: 'live-demo-1',
+          enabled: true,
+          halted: false,
+        };
+      }
+      return {
+        key: 'live-live',
+        venue: 'live',
+        heartbeatAt: null,
+        instanceId: null,
+        enabled: null,
+        halted: false,
+      };
+    });
+    const resHealthy1 = await GET(request());
+    const bodyHealthy1 = await resHealthy1.json();
+    expect(resHealthy1.status).toBe(200);
+    const liveJobHealthy1 = bodyHealthy1.jobs.find((j: { job: string }) => j.job === 'trader-live');
+    expect(liveJobHealthy1).toBeDefined();
+    expect(liveJobHealthy1.state).toBe('healthy');
+
+    // Demo stale and live fresh: healthy
+    mocks.getLiveState.mockImplementation(async (venue: string) => {
+      if (venue === 'demo') {
+        return {
+          key: 'live-demo',
+          venue: 'demo',
+          heartbeatAt: now - 10 * 60 * 1000,
+          instanceId: 'live-demo-1',
+          enabled: true,
+          halted: false,
+        };
+      }
+      return {
+        key: 'live-live',
+        venue: 'live',
+        heartbeatAt: now - 15 * 1000,
+        instanceId: 'live-live-1',
+        enabled: true,
+        halted: false,
+      };
+    });
+    const resHealthy2 = await GET(request());
+    const bodyHealthy2 = await resHealthy2.json();
+    expect(resHealthy2.status).toBe(200);
+    const liveJobHealthy2 = bodyHealthy2.jobs.find((j: { job: string }) => j.job === 'trader-live');
+    expect(liveJobHealthy2).toBeDefined();
+    expect(liveJobHealthy2.state).toBe('healthy');
+
+    // Both stale: overdue
+    mocks.getLiveState.mockImplementation(async (venue: string) => {
+      if (venue === 'demo') {
+        return {
+          key: 'live-demo',
+          venue: 'demo',
+          heartbeatAt: now - 10 * 60 * 1000,
+          instanceId: 'live-demo-1',
+          enabled: true,
+          halted: false,
+        };
+      }
+      return {
+        key: 'live-live',
+        venue: 'live',
+        heartbeatAt: now - 12 * 60 * 1000,
+        instanceId: 'live-live-1',
+        enabled: true,
+        halted: false,
+      };
+    });
+    const resOverdue = await GET(request());
+    const bodyOverdue = await resOverdue.json();
+    expect(resOverdue.status).toBe(503);
+    const liveJobOverdue = bodyOverdue.jobs.find((j: { job: string }) => j.job === 'trader-live');
+    expect(liveJobOverdue).toBeDefined();
+    expect(liveJobOverdue.state).toBe('overdue');
+
+    // Both null: the never-ran answer
+    mocks.getLiveState.mockImplementation(async (venue: string) => ({
+      key: `live-${venue}`,
+      venue,
+      heartbeatAt: null,
+      instanceId: null,
+      enabled: null,
+      halted: false,
+    }));
+    const resNull = await GET(request());
+    const bodyNull = await resNull.json();
+    expect(resNull.status).toBe(503);
+    const liveJobNull = bodyNull.jobs.find((j: { job: string }) => j.job === 'trader-live');
+    expect(liveJobNull).toBeDefined();
+    expect(liveJobNull.state).toBe('never_ran');
+
+    // A halted venue with a fresh heartbeat: healthy
+    mocks.getLiveState.mockImplementation(async (venue: string) => {
+      if (venue === 'demo') {
+        return {
+          key: 'live-demo',
+          venue: 'demo',
+          heartbeatAt: now - 5 * 1000,
+          instanceId: 'live-demo-1',
+          enabled: true,
+          halted: true,
+        };
+      }
+      return {
+        key: 'live-live',
+        venue: 'live',
+        heartbeatAt: null,
+        instanceId: null,
+        enabled: null,
+        halted: false,
+      };
+    });
+    const resHalted = await GET(request());
+    const bodyHalted = await resHalted.json();
+    expect(resHalted.status).toBe(200);
+    const liveJobHalted = bodyHalted.jobs.find((j: { job: string }) => j.job === 'trader-live');
+    expect(liveJobHalted).toBeDefined();
+    expect(liveJobHalted.state).toBe('healthy');
   });
 });

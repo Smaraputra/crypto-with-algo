@@ -7,7 +7,7 @@ import { NextRequest } from 'next/server';
 import { JournalEntry } from '@/lib/models/journal-entry';
 
 const mocks = vi.hoisted(() => ({
-  session: { user: { id: 'user-1' } } as { user: { id: string } } | null,
+  session: { user: { id: 'user-1', email: 'admin@example.com' } } as { user: { id: string; email?: string } } | null,
 }));
 
 vi.mock('@/lib/auth', () => ({ auth: async () => mocks.session }));
@@ -32,8 +32,10 @@ afterAll(async () => {
   await mongoServer.stop();
 });
 
+process.env.ADMIN_EMAIL = 'admin@example.com';
+
 beforeEach(() => {
-  mocks.session = { user: { id: 'user-1' } };
+  mocks.session = { user: { id: 'user-1', email: 'admin@example.com' } };
 });
 
 function makeGetRequest(params?: string): NextRequest {

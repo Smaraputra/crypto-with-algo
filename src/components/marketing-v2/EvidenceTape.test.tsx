@@ -58,7 +58,7 @@ describe('EvidenceTape', () => {
 
     expect(screen.getByRole('link', { name: 'Open the lab' })).toHaveAttribute(
       'href',
-      '/lab'
+      '/research/record'
     );
   });
 

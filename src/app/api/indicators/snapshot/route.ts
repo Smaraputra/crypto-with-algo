@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 
-import { auth } from '@/lib/auth';
+import { adminApiGuard } from '@/lib/access/api-guard';
 import { fetchKlines } from '@/lib/binance';
 import { getCandles, dropOpenBars } from '@/lib/candle-ingestion';
 import { fetchFearAndGreed } from '@/lib/external/fear-greed';
@@ -32,10 +32,8 @@ const querySchema = z.object({
  * so a snapshot can be checked against the chart later.
  */
 export async function GET(req: NextRequest) {
-  const session = await auth();
-  if (!session?.user?.id) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-  }
+  const denied = await adminApiGuard();
+  if (denied) return denied;
 
   const parsed = querySchema.safeParse(Object.fromEntries(req.nextUrl.searchParams));
   if (!parsed.success) {

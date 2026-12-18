@@ -45,10 +45,12 @@ function stubExchangeInfo(status = 200) {
 
 beforeEach(() => {
   store.clear();
-  mockAuth.mockReset().mockResolvedValue({ user: { id: 'u1' } });
+  mockAuth.mockReset().mockResolvedValue({ user: { id: 'u1', email: 'admin@example.com' } });
   mockRateLimitUser.mockReset().mockResolvedValue(null);
   stubExchangeInfo();
 });
+
+process.env.ADMIN_EMAIL = 'admin@example.com';
 
 describe('GET /api/cost-check/symbols', () => {
   it('401s without a session', async () => {

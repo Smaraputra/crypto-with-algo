@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 
 import { auth } from '@/lib/auth';
+import { adminApiGuard } from '@/lib/access/api-guard';
 import { connectDB } from '@/lib/mongodb';
 import { createRateLimiter, rateLimitUser } from '@/lib/rate-limit';
 import { cachedFetch } from '@/lib/redis';
@@ -26,6 +27,9 @@ const limiter = createRateLimiter(30, 60);
 const LIVE_TTL_SECONDS = 120;
 
 export async function GET(req: NextRequest) {
+  const denied = await adminApiGuard();
+  if (denied) return denied;
+
   const session = await auth();
   if (!session?.user?.id) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });

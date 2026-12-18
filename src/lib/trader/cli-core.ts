@@ -8,6 +8,7 @@ import {
   type TraderBook,
 } from './types';
 import { SIGNAL_CALLER } from './signals/types';
+import { LIVE_CALLER, LIVE_VENUES, type LiveVenue } from './live/types';
 
 export type TraderCommand =
   | { name: 'status' }
@@ -24,7 +25,11 @@ export type TraderCommand =
   | { name: 'evaluate'; symbol: string }
   | { name: 'demo'; fromMs?: number; toMs?: number; limit?: number }
   | { name: 'signals'; limit?: number }
-  | { name: 'pairs'; signal: PairSignal; fromMs?: number; toMs?: number }
+  | { name: 'pairs'; signal: PairSignal; fromMs?: number; toMs?: number; venue?: LiveVenue }
+  | { name: 'live'; venue?: LiveVenue; limit?: number; tradeId?: string }
+  | { name: 'live-halt'; venue?: LiveVenue }
+  | { name: 'live-flatten'; venue: LiveVenue }
+  | { name: 'live-unhalt'; venue: LiveVenue }
   | { name: 'pause' | 'resume' | 'kill' | 'unkill' | 'flatten' | 'demo-halt' | 'demo-unhalt' | 'demo-flatten' | 'signals-mute' | 'signals-unmute' };
 
 export interface ParsedCli {
@@ -37,14 +42,14 @@ export const DEFAULT_CLI_CALLER = 'cli';
 
 export const TRADER_USAGE = [
   'trader.ts status [--caller <caller>]',
-  'trader.ts account --book <p1a|control|manual|t80|t80d|pc90|pc90d|mt90|mt90d|stf|stfd> [--caller <caller>]',
-  'trader.ts positions [--book <p1a|control|manual|t80|t80d|pc90|pc90d|mt90|mt90d|stf|stfd>] [--status <open|closed>] [--limit <1..1000>] [--caller <caller>]',
-  'trader.ts orders [--book <p1a|control|manual|t80|t80d|pc90|pc90d|mt90|mt90d|stf|stfd>] [--status <resting|filled|cancelled|expired|rejected>] [--from <time>] [--to <time>] [--limit <1..1000>] [--caller <caller>]',
-  'trader.ts fills [--book <p1a|control|manual|t80|t80d|pc90|pc90d|mt90|mt90d|stf|stfd>] [--from <time>] [--to <time>] [--limit <1..1000>] [--caller <caller>]',
-  'trader.ts funding [--book <p1a|control|manual|t80|t80d|pc90|pc90d|mt90|mt90d|stf|stfd>] [--from <time>] [--to <time>] [--limit <1..1000>] [--caller <caller>]',
+  'trader.ts account --book <p1a|control|manual|t80|t80d|pc90|pc90d|mt90|mt90d|stf|stfd|t80t|t80e|t80x|pc90p|t80ep> [--caller <caller>]',
+  'trader.ts positions [--book <p1a|control|manual|t80|t80d|pc90|pc90d|mt90|mt90d|stf|stfd|t80t|t80e|t80x|pc90p|t80ep>] [--status <open|closed>] [--limit <1..1000>] [--caller <caller>]',
+  'trader.ts orders [--book <p1a|control|manual|t80|t80d|pc90|pc90d|mt90|mt90d|stf|stfd|t80t|t80e|t80x|pc90p|t80ep>] [--status <resting|filled|cancelled|expired|rejected>] [--from <time>] [--to <time>] [--limit <1..1000>] [--caller <caller>]',
+  'trader.ts fills [--book <p1a|control|manual|t80|t80d|pc90|pc90d|mt90|mt90d|stf|stfd|t80t|t80e|t80x|pc90p|t80ep>] [--from <time>] [--to <time>] [--limit <1..1000>] [--caller <caller>]',
+  'trader.ts funding [--book <p1a|control|manual|t80|t80d|pc90|pc90d|mt90|mt90d|stf|stfd|t80t|t80e|t80x|pc90p|t80ep>] [--from <time>] [--to <time>] [--limit <1..1000>] [--caller <caller>]',
   'trader.ts scores [--symbol <symbol>] [--from <time>] [--to <time>] [--limit <1..1000>] [--caller <caller>]',
   'trader.ts explain <orderId> [--caller <caller>]',
-  'trader.ts performance --book <p1a|control|manual|t80|t80d|pc90|pc90d|mt90|mt90d|stf|stfd> --from <time> [--to <time>] [--caller <caller>]',
+  'trader.ts performance --book <p1a|control|manual|t80|t80d|pc90|pc90d|mt90|mt90d|stf|stfd|t80t|t80e|t80x|pc90p|t80ep> --from <time> [--to <time>] [--caller <caller>]',
   'trader.ts audit [--kind <kind>] [--from <time>] [--to <time>] [--limit <1..1000>] [--caller <caller>]',
   'trader.ts changes [--caller <caller>]',
   'trader.ts evaluate <symbol> [--caller <caller>]',
@@ -57,8 +62,12 @@ export const TRADER_USAGE = [
   'trader.ts demo-halt [--caller <caller>]',
   'trader.ts demo-flatten [--caller <caller>]',
   'trader.ts demo-unhalt [--caller <caller>]',
+  'trader.ts live [--venue demo|live] [--limit <1..1000>] [--trade <tradeId>] [--caller <caller>]',
+  'trader.ts live-halt [--venue demo|live] [--caller <caller>]',
+  'trader.ts live-flatten --venue demo|live [--caller <caller>]',
+  'trader.ts live-unhalt --venue demo|live [--caller <caller>]',
   'trader.ts signals [--limit <1..1000>] [--caller <caller>]',
-  'trader.ts pairs --signal <t80|pc90|mt90|stf> [--from <time>] [--to <time>] [--caller <caller>]',
+  'trader.ts pairs --signal <t80|pc90|mt90|stf|t80t|t80e|t80x|pc90p|t80ep> [--from <time>] [--to <time>] [--venue demo|live] [--caller <caller>]',
   'trader.ts signals-mute [--caller <caller>]',
   'trader.ts signals-unmute [--caller <caller>]',
 ].join('\n');
@@ -85,6 +94,10 @@ const COMMAND_NAMES = new Set<string>([
   'demo-halt',
   'demo-flatten',
   'demo-unhalt',
+  'live',
+  'live-halt',
+  'live-flatten',
+  'live-unhalt',
   'signals',
   'signals-mute',
   'signals-unmute',
@@ -113,10 +126,14 @@ const ALLOWED_FLAGS: Record<string, ReadonlySet<string>> = {
   'demo-halt': new Set(['--caller']),
   'demo-flatten': new Set(['--caller']),
   'demo-unhalt': new Set(['--caller']),
+  live: new Set(['--caller', '--venue', '--limit', '--trade']),
+  'live-halt': new Set(['--caller', '--venue']),
+  'live-flatten': new Set(['--caller', '--venue']),
+  'live-unhalt': new Set(['--caller', '--venue']),
   signals: new Set(['--caller', '--limit']),
   'signals-mute': new Set(['--caller']),
   'signals-unmute': new Set(['--caller']),
-  pairs: new Set(['--caller', '--signal', '--from', '--to']),
+  pairs: new Set(['--caller', '--signal', '--from', '--to', '--venue']),
 };
 
 const CALLER_REGEX = /^[A-Za-z0-9._:-]{1,64}$/;
@@ -128,8 +145,24 @@ function parseCaller(raw: string): string {
     throw new RangeError(`--caller must match /^[A-Za-z0-9._:-]{1,64}$/, got ${JSON.stringify(raw)}\n\n${TRADER_USAGE}`);
   }
   const lower = raw.toLowerCase();
-  if (lower === 'engine' || lower === 'api' || lower === 'demo' || lower === SIGNAL_CALLER) {
+  if (lower === 'engine' || lower === 'api' || lower === 'demo' || lower === LIVE_CALLER || lower === SIGNAL_CALLER) {
     throw new RangeError(`--caller must not be reserved label ${JSON.stringify(raw)}\n\n${TRADER_USAGE}`);
+  }
+  return raw;
+}
+
+function parseVenue(raw: string): LiveVenue {
+  if (!(LIVE_VENUES as readonly string[]).includes(raw)) {
+    throw new RangeError(`--venue must be one of ${LIVE_VENUES.join(', ')}, got ${JSON.stringify(raw)}\n\n${TRADER_USAGE}`);
+  }
+  return raw as LiveVenue;
+}
+
+const TRADE_ID_REGEX = /^[A-Za-z0-9-]{1,64}$/;
+
+function parseTradeId(raw: string): string {
+  if (!TRADE_ID_REGEX.test(raw)) {
+    throw new RangeError(`--trade must match /^[A-Za-z0-9-]{1,64}$/, got ${JSON.stringify(raw)}\n\n${TRADER_USAGE}`);
   }
   return raw;
 }
@@ -431,11 +464,13 @@ export function parseTraderArgs(argv: readonly string[], nowMs: number): ParsedC
       if (fromMs !== undefined && toMs !== undefined && toMs <= fromMs) {
         throw new RangeError(`--to (${toMs}) must be strictly after --from (${fromMs})\n\n${TRADER_USAGE}`);
       }
+      const venue = flags.has('--venue') ? parseVenue(flags.get('--venue')!) : undefined;
       command = {
         name: 'pairs',
         signal: raw as PairSignal,
         ...(fromMs !== undefined && { fromMs }),
         ...(toMs !== undefined && { toMs }),
+        ...(venue && { venue }),
       };
       break;
     }
@@ -460,6 +495,42 @@ export function parseTraderArgs(argv: readonly string[], nowMs: number): ParsedC
         ...(toMs !== undefined && { toMs }),
         ...(limit !== undefined && { limit }),
       };
+      break;
+    }
+    case 'live': {
+      const venue = flags.has('--venue') ? parseVenue(flags.get('--venue')!) : undefined;
+      const limit = flags.has('--limit') ? parseLimit(flags.get('--limit')!) : undefined;
+      const tradeId = flags.has('--trade') ? parseTradeId(flags.get('--trade')!) : undefined;
+      command = {
+        name: 'live',
+        ...(venue && { venue }),
+        ...(limit !== undefined && { limit }),
+        ...(tradeId !== undefined && { tradeId }),
+      };
+      break;
+    }
+    case 'live-halt': {
+      const venue = flags.has('--venue') ? parseVenue(flags.get('--venue')!) : undefined;
+      command = {
+        name: 'live-halt',
+        ...(venue && { venue }),
+      };
+      break;
+    }
+    case 'live-flatten': {
+      if (!flags.has('--venue')) {
+        throw new RangeError(`live-flatten command requires --venue\n\n${TRADER_USAGE}`);
+      }
+      const venue = parseVenue(flags.get('--venue')!);
+      command = { name: 'live-flatten', venue };
+      break;
+    }
+    case 'live-unhalt': {
+      if (!flags.has('--venue')) {
+        throw new RangeError(`live-unhalt command requires --venue\n\n${TRADER_USAGE}`);
+      }
+      const venue = parseVenue(flags.get('--venue')!);
+      command = { name: 'live-unhalt', venue };
       break;
     }
     case 'signals': {

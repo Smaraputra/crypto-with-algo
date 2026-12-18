@@ -16,7 +16,7 @@ import {
   stopEngine,
 } from './trader-engine';
 import { CONTROL_RULE } from '@/lib/trader/rules';
-import { MT90D_RULE, MT90_RULE, P1A_RULE, PC90D_RULE, PC90_RULE, T80D_RULE, T80_RULE } from '@/lib/trader/rules-tail';
+import { MT90D_RULE, MT90_RULE, P1A_RULE, PC90D_RULE, PC90P_RULE, PC90_RULE, T80D_RULE, T80E_RULE, T80EP_RULE, T80T_RULE, T80X_RULE, T80_RULE } from '@/lib/trader/rules-tail';
 import { STFD_RULE, STF_RULE } from '@/lib/trader/rules-flip';
 import { ENGINE_VERSION } from '@/lib/trader/version';
 import { SIGNAL_SYMBOLS } from '@/lib/signals/signal-symbols';
@@ -127,9 +127,26 @@ describe('traderMarkets', () => {
 });
 
 describe('traderEngineConfig and TRADER_BROKER_CONFIG', () => {
-  it('has eleven books in the order control, p1a, t80, t80d, pc90, pc90d, mt90, mt90d, stf, stfd, manual: each rule trades its own book with the control`s balance, margin and caps', () => {
+  it('has sixteen books in the order control, p1a, t80, t80d, pc90, pc90d, mt90, mt90d, stf, stfd, t80t, t80e, t80x, pc90p, t80ep, manual: each rule trades its own book with the control`s balance, margin and caps', () => {
     const config = traderEngineConfig();
-    expect(config.books.map((b) => b.book)).toEqual(['control', 'p1a', 't80', 't80d', 'pc90', 'pc90d', 'mt90', 'mt90d', 'stf', 'stfd', 'manual']);
+    expect(config.books.map((b) => b.book)).toEqual([
+      'control',
+      'p1a',
+      't80',
+      't80d',
+      'pc90',
+      'pc90d',
+      'mt90',
+      'mt90d',
+      'stf',
+      'stfd',
+      't80t',
+      't80e',
+      't80x',
+      'pc90p',
+      't80ep',
+      'manual',
+    ]);
 
     expect(config.books[0].startBalance).toBe(1000);
     expect(config.books[0].margin.leverage).toBe(1);
@@ -153,7 +170,14 @@ describe('traderEngineConfig and TRADER_BROKER_CONFIG', () => {
     // The STF twins (engine version 6): the static before the dynamic, after the MT90 twins.
     expect(config.books[8].rule).toEqual(STF_RULE);
     expect(config.books[9].rule).toEqual(STFD_RULE);
-    for (const i of [2, 3, 4, 5, 6, 7, 8, 9]) {
+    // Engine version 8: t80t (trailing), t80e (episode), t80x (both).
+    expect(config.books[10].rule).toEqual(T80T_RULE);
+    expect(config.books[11].rule).toEqual(T80E_RULE);
+    expect(config.books[12].rule).toEqual(T80X_RULE);
+    // Engine version 9: pc90p (pc90d plus a target), t80ep (t80e plus a target).
+    expect(config.books[13].rule).toEqual(PC90P_RULE);
+    expect(config.books[14].rule).toEqual(T80EP_RULE);
+    for (const i of [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]) {
       expect(config.books[i].rule?.book).toBe(config.books[i].book);
       expect(config.books[i].startBalance).toBe(config.books[0].startBalance);
       expect(config.books[i].margin).toEqual(config.books[0].margin);
@@ -161,10 +185,10 @@ describe('traderEngineConfig and TRADER_BROKER_CONFIG', () => {
     }
 
     // The manual book comes last and has no rule.
-    expect(config.books[10].book).toBe('manual');
-    expect(config.books[10].startBalance).toBe(1000);
-    expect(config.books[10].margin.leverage).toBe(1);
-    expect(config.books[10].rule).toBeNull();
+    expect(config.books[15].book).toBe('manual');
+    expect(config.books[15].startBalance).toBe(1000);
+    expect(config.books[15].margin.leverage).toBe(1);
+    expect(config.books[15].rule).toBeNull();
 
     expect(config.engineVersion).toBe(ENGINE_VERSION);
     expect(config.symbols).toEqual([...SIGNAL_SYMBOLS]);

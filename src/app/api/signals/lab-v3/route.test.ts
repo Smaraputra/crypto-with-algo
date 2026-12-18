@@ -34,10 +34,12 @@ vi.mock('@/lib/models/lab-signal', () => ({
   },
 }));
 
+process.env.ADMIN_EMAIL = 'admin@example.com';
+
 describe('GET /api/signals/lab-v3', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    mocks.auth.mockResolvedValue({ user: { id: 'user-1' } });
+    mocks.auth.mockResolvedValue({ user: { id: 'user-1', email: 'admin@example.com' } });
     mocks.connectDB.mockResolvedValue(undefined);
     mocks.labScoreFindOne.mockImplementation(() => ({
       sort: () => ({

@@ -56,6 +56,69 @@ export async function authorizeCredentials(
   };
 }
 
+const GITHUB_EMAILS_URL = 'https://api.github.com/user/emails';
+
+/**
+ * Whether the OAuth provider itself verified the email this sign-in presents.
+ * The admin is the session whose email equals ADMIN_EMAIL, so an OAuth email
+ * the provider never verified must not sign in: otherwise the first OAuth
+ * identity that merely claims ADMIN_EMAIL could become the admin. Google puts
+ * `email_verified` in its profile. Auth.js's GitHub provider takes the public
+ * email, or else the primary (or first) entry of /user/emails without looking
+ * at `verified`, so GitHub is asked with the sign-in's own token whether that
+ * exact address is verified (5 s timeout). Any other provider, a missing email
+ * or a failed check is a refusal.
+ */
+export async function oauthEmailVerified(
+  provider: string,
+  email: string | null | undefined,
+  profile: Record<string, unknown> | undefined,
+  accessToken: string | undefined,
+  fetchImpl: typeof fetch = fetch
+): Promise<boolean> {
+  if (!email) return false;
+  if (provider === 'google') {
+    // For a returning identity `email` is the address stored at the first
+    // sign-in, which becomes the session email, so Google's verified address
+    // must be that same address, not merely some verified one.
+    const googleEmail = profile?.email;
+    return (
+      profile?.email_verified === true &&
+      typeof googleEmail === 'string' &&
+      googleEmail.toLowerCase() === email.toLowerCase()
+    );
+  }
+  if (provider === 'github') {
+    if (!accessToken) return false;
+    try {
+      const res = await fetchImpl(GITHUB_EMAILS_URL, {
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          Accept: 'application/vnd.github+json',
+          'User-Agent': 'cryptowithalgo',
+        },
+        signal: AbortSignal.timeout(5000),
+      });
+      if (!res.ok) return false;
+      const emails: unknown = await res.json();
+      if (!Array.isArray(emails)) return false;
+      const wanted = email.toLowerCase();
+      return emails.some(
+        (e) =>
+          typeof e === 'object' &&
+          e !== null &&
+          typeof (e as { email?: unknown }).email === 'string' &&
+          (e as { email: string }).email.toLowerCase() === wanted &&
+          (e as { verified?: unknown }).verified === true
+      );
+    } catch (err) {
+      console.error('GitHub email verification check failed:', err);
+      return false;
+    }
+  }
+  return false;
+}
+
 export const { handlers, auth, signIn, signOut } = NextAuth({
   trustHost: true,
   adapter: MongoDBAdapter(getMongoClient),
@@ -82,9 +145,23 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
     }),
   ],
   callbacks: {
-    async signIn({ user, account }) {
+    async signIn({ user, account, profile }) {
+      if (account && account.provider !== 'credentials') {
+        // Refuse before anything is stored: no account is linked or created
+        // for an OAuth email its provider has not verified.
+        const verified = await oauthEmailVerified(
+          account.provider,
+          user?.email,
+          profile as Record<string, unknown> | undefined,
+          account.access_token
+        );
+        if (!verified) {
+          console.warn(`OAuth sign-in refused: ${account.provider} did not verify the email`);
+          return false;
+        }
+      }
       if (account && account.provider !== 'credentials' && user?.id) {
-        // Auto-verify OAuth users (the provider already confirmed the email).
+        // Auto-verify OAuth users (the provider confirmed the email above).
         // Non-essential: never block an otherwise-valid OAuth login on a DB hiccup.
         try {
           await connectDB();

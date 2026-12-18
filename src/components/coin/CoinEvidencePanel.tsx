@@ -70,7 +70,7 @@ export const CoinEvidencePanel: React.FC<CoinEvidencePanelProps> = ({ symbol, cl
   return (
     <Panel
       title={`Best evidence for ${baseAsset}`}
-      action={<EvidenceChip kind={chipKind} href="/lab" />}
+      action={<EvidenceChip kind={chipKind} href="/research/record" />}
       className={className}
     >
       <div className="divide-y divide-line">
@@ -114,7 +114,7 @@ export const CoinEvidencePanel: React.FC<CoinEvidencePanelProps> = ({ symbol, cl
 
       <div className="mt-4 pt-3 border-t border-line flex flex-col gap-2">
         <Link
-          href="/lab"
+          href="/research/record"
           className="text-[14px] font-semibold text-foreground hover:underline inline-flex items-center min-h-[44px] py-1 focus-visible:outline-3 focus-visible:outline-ring focus-visible:outline-offset-[2px]"
         >
           Open the lab record

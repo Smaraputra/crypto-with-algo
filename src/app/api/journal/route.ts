@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { adminApiGuard } from '@/lib/access/api-guard';
 import { auth } from '@/lib/auth';
 import { connectDB } from '@/lib/mongodb';
 import { JournalEntry, MAX_JOURNAL_ENTRIES_PER_USER, POSITION_ACTIONS } from '@/lib/models/journal-entry';
@@ -8,6 +9,8 @@ import { EFFECTIVE_ENTERED_AT, serializeJournalEntry } from '@/lib/journal/times
 import type { PipelineStage } from 'mongoose';
 
 export async function GET(req: NextRequest) {
+  const denied = await adminApiGuard();
+  if (denied) return denied;
   const session = await auth();
   if (!session?.user?.id) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
@@ -129,6 +132,8 @@ export async function GET(req: NextRequest) {
 }
 
 export async function POST(req: NextRequest) {
+  const denied = await adminApiGuard();
+  if (denied) return denied;
   const session = await auth();
   if (!session?.user?.id) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });

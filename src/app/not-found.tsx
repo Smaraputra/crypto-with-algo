@@ -25,7 +25,7 @@ export default function NotFound() {
             Go to the home page
           </Link>
           <Link
-            href="/dashboard"
+            href="/market"
             className="inline-flex items-center justify-center rounded-[12px] border border-border bg-card px-6 min-h-[44px] text-[15px] font-semibold text-foreground hover:bg-muted transition-colors w-full sm:w-auto"
           >
             Open the app

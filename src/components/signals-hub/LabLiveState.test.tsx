@@ -106,7 +106,7 @@ describe('LabLiveState', () => {
     expect(screen.getByText('Evidence 12.35 of 100, 42 bets, since 2026-10-18')).toBeInTheDocument();
 
     const link = screen.getByRole('link', { name: 'Open the lab record' });
-    expect(link).toHaveAttribute('href', '/lab');
+    expect(link).toHaveAttribute('href', '/research/record');
   });
 
   it('says "1 bet" for a single bet', () => {

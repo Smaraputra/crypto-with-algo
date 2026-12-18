@@ -2,7 +2,7 @@
 
 import React from 'react';
 import { useSession } from 'next-auth/react';
-import { PageHeader } from '@/components/kit';
+import { AdminOnly, PageHeader } from '@/components/kit';
 import { CoinTabs } from './CoinTabs';
 import { StreamHealth } from './StreamHealth';
 import { PriceHero } from './PriceHero';
@@ -40,10 +40,12 @@ export const MarketHome: React.FC<MarketHomeProps> = ({ className }) => {
 
       <MarketChart />
 
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-        <LabGlance />
-        <PriceScoreGlance />
-      </div>
+      <AdminOnly>
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <LabGlance />
+          <PriceScoreGlance />
+        </div>
+      </AdminOnly>
 
       <MarketFoot />
     </div>

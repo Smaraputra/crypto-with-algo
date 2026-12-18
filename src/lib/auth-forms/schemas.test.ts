@@ -12,15 +12,30 @@ describe('safeCallbackUrl', () => {
     expect(safeCallbackUrl('/dashboard')).toBe('/dashboard');
   });
 
-  it('rejects off-site and malformed urls returning /dashboard', () => {
-    expect(safeCallbackUrl('https://evil.example')).toBe('/dashboard');
-    expect(safeCallbackUrl('//evil.example')).toBe('/dashboard');
-    expect(safeCallbackUrl('/\\evil.example')).toBe('/dashboard');
-    expect(safeCallbackUrl('javascript:alert(1)')).toBe('/dashboard');
-    expect(safeCallbackUrl(null)).toBe('/dashboard');
-    expect(safeCallbackUrl('')).toBe('/dashboard');
-    expect(safeCallbackUrl(undefined)).toBe('/dashboard');
-    expect(safeCallbackUrl('/path\\with\\backslash')).toBe('/dashboard');
+  it('rejects off-site and malformed urls returning /market', () => {
+    expect(safeCallbackUrl('https://evil.example')).toBe('/market');
+    expect(safeCallbackUrl('//evil.example')).toBe('/market');
+    expect(safeCallbackUrl('/\\evil.example')).toBe('/market');
+    expect(safeCallbackUrl('javascript:alert(1)')).toBe('/market');
+    expect(safeCallbackUrl(null)).toBe('/market');
+    expect(safeCallbackUrl('')).toBe('/market');
+    expect(safeCallbackUrl(undefined)).toBe('/market');
+    expect(safeCallbackUrl('/path\\with\\backslash')).toBe('/market');
+  });
+
+  it('rejects a control character or space that a browser strips before resolving (an open redirect after login)', () => {
+    // searchParams.get decodes %09 and %0A, and new URL('/\t/evil.com', origin) resolves to https://evil.com/.
+    expect(safeCallbackUrl('/\t/evil.com')).toBe('/market');
+    expect(safeCallbackUrl('/\n/evil.com')).toBe('/market');
+    expect(safeCallbackUrl('/\r/evil.com')).toBe('/market');
+    expect(safeCallbackUrl('/ /evil.com')).toBe('/market');
+    expect(safeCallbackUrl('/\u0000/evil.com')).toBe('/market');
+    expect(safeCallbackUrl('/\u007f/evil.com')).toBe('/market');
+  });
+
+  it('keeps an encoded path that stays on the site', () => {
+    expect(safeCallbackUrl('/%2F%2Fevil.com')).toBe('/%2F%2Fevil.com');
+    expect(safeCallbackUrl('/research?status=rejected')).toBe('/research?status=rejected');
   });
 });
 

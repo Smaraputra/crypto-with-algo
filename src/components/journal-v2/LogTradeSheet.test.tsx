@@ -29,6 +29,11 @@ vi.mock('sonner', () => ({
   },
 }));
 
+const mockUseSession = vi.fn();
+vi.mock('next-auth/react', () => ({
+  useSession: () => mockUseSession(),
+}));
+
 class MockResizeObserver {
   observe() {}
   unobserve() {}
@@ -47,6 +52,9 @@ describe('LogTradeSheet', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    mockUseSession.mockReturnValue({
+      data: { user: { email: 'admin@example.com', isAdmin: true } },
+    });
     useUIStore.setState({ selectedSymbol: 'BTCUSDT' });
 
     vi.mocked(disciplineHooks.useDiscipline).mockReturnValue({
@@ -219,7 +227,8 @@ describe('LogTradeSheet', () => {
     expect(signalsHooks.useLatestSignalForStyle).toHaveBeenCalledWith(
       'BTCUSDT',
       'day_trading',
-      '1h'
+      '1h',
+      true
     );
 
     const radio4h = screen.getByRole('radio', { name: '4h' });
@@ -228,7 +237,8 @@ describe('LogTradeSheet', () => {
     expect(signalsHooks.useLatestSignalForStyle).toHaveBeenCalledWith(
       'BTCUSDT',
       'swing_trading',
-      '4h'
+      '4h',
+      true
     );
   });
 

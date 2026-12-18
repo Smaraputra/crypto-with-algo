@@ -358,6 +358,71 @@ services:
         max-size: "10m"
         max-file: "3"
 
+  # The leveraged follower of the paper trader (scripts/ops/trader-live.ts). It repeats the entries
+  # and exits of the four dynamic paper books (t80d, pc90d, mt90d, stfd) on ONE Binance USDT-M
+  # futures account, with leverage and a real stop order on the venue. It writes only
+  # traderlivetrades, traderliveorders and traderlivestate (and audit rows with the caller "live").
+  #
+  # Its switches and its keys live in ONE file of their own, .env.trader-live (mode 600), which no
+  # other service loads. NEVER put a key of this follower in .env: app and recorder load that file
+  # whole. The file is optional here so that a host without it still starts everything else.
+  #   TRADER_LIVE_VENUE    demo or live. No default: without it the service idles and touches nothing.
+  #   TRADER_LIVE_ENABLED  only the exact word true sends orders. Anything else is a dry run that
+  #                        records what it would have sent. Compose strips quotes and trailing
+  #                        spaces from an env file value, so "true" in quotes turns it on as well.
+  #   BINANCE_TRIAL_API_KEY, BINANCE_TRIAL_API_SECRET  the key of the SECOND demo account (venue demo)
+  #   BINANCE_LIVE_API_KEY, BINANCE_LIVE_API_SECRET    the key of the live account (venue live)
+  #   TRADER_LIVE_BALANCE_CAP (100), TRADER_LIVE_MAX_WALLET_USDT (150), TRADER_LIVE_TICK_MS (2000)
+  # The client is pinned to the host of its venue and refuses to start when BOTH key pairs are
+  # present. The live pair goes in only on the owner's go, after the demo trial.
+  #
+  # To turn it off: live-flatten first while the account holds a position (wait for "done"), then
+  # remove TRADER_LIVE_ENABLED and recreate this container. A halt (live-halt) stops new entries
+  # only: stops, exits and results keep running. Only the CLI clears a halt:
+  #   docker exec crypto-trader-live node_modules/.bin/tsx scripts/ops/trader.ts live-unhalt --venue demo --caller <name>
+  trader-live:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: seeder
+    container_name: crypto-trader-live
+    restart: unless-stopped
+    user: "1000:1000"
+    read_only: true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m,uid=1000,gid=1000,mode=1777
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 128
+    cpus: 1
+    env_file:
+      - path: .env.trader-live
+        required: false
+    environment:
+      MONGODB_URI: ${MONGODB_URI:?Set MONGODB_URI}
+      NODE_OPTIONS: --max-old-space-size=256
+      HOME: /tmp
+      TMPDIR: /tmp
+      XDG_CACHE_HOME: /tmp
+    command: ["node_modules/.bin/tsx", "scripts/ops/trader-live.ts"]
+    init: true
+    # Time for the pass in flight to finish. A position is protected by its stop on the venue while
+    # the follower is down.
+    stop_grace_period: 30s
+    mem_limit: 384m
+    depends_on:
+      mongodb:
+        condition: service_healthy
+    networks:
+      - crypto-internal
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
 volumes:
   mongodb_data:
   redis_data:

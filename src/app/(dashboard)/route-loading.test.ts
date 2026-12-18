@@ -3,22 +3,22 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 const NON_ADMIN_ROUTES = [
-  'dashboard',
-  'focus',
+  'market',
+  'market/[symbol]',
   'portfolio',
   'alerts',
   'journal',
-  'signals',
+  'journal/notes',
+  'research',
+  'research/record',
   'backtest',
   'cost-check',
-  'lab',
-  'notes',
 ] as const;
 
 describe('route loading guards', () => {
   it('every non-admin dashboard route has a loading fallback', () => {
     for (const route of NON_ADMIN_ROUTES) {
-      expect(existsSync(join(__dirname, route, 'loading.tsx'))).toBe(true);
+      expect(existsSync(join(__dirname, ...route.split('/'), 'loading.tsx'))).toBe(true);
     }
   });
 
@@ -33,5 +33,16 @@ describe('route loading guards', () => {
         expect(existsSync(join(__dirname, 'admin', entry.name, 'loading.tsx'))).toBe(false);
       }
     }
+  });
+
+  // The /trader pages redirect a non-admin on the server too, so no folder under trader/ may hold a loading boundary.
+  it('the admin-only trader routes have no loading boundary at any depth', () => {
+    const walk = (dir: string) => {
+      expect(existsSync(join(dir, 'loading.tsx'))).toBe(false);
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        if (entry.isDirectory()) walk(join(dir, entry.name));
+      }
+    };
+    walk(join(__dirname, 'trader'));
   });
 });

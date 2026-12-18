@@ -23,7 +23,7 @@ describe('ResearchDetail', () => {
     // Back link
     const backLink = screen.getByRole('link', { name: 'All signals and research' });
     expect(backLink).toBeInTheDocument();
-    expect(backLink).toHaveAttribute('href', '/signals');
+    expect(backLink).toHaveAttribute('href', '/research');
 
     // Page header title and description
     expect(

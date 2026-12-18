@@ -39,10 +39,11 @@ export interface PendingExit {
   placedAt: number;
   restMs: number;
   /**
-   * Why the engine asked the broker to cancel, or null. 'stop', 'flatten' and 'signal' (the coin signalled
-   * again while this exit rested) hand the position to a market order.
+   * Why the engine asked the broker to cancel, or null. 'stop', 'target' (engine version 9: the take-profit
+   * was reached), 'flatten' and 'signal' (the coin signalled again while this exit rested) hand the
+   * position to a market order.
    */
-  cancelCause: 'stop' | 'flatten' | 'signal' | 'kill' | 'liquidation' | null;
+  cancelCause: 'stop' | 'target' | 'flatten' | 'signal' | 'kill' | 'liquidation' | null;
 }
 
 export type FollowUp =
@@ -50,8 +51,8 @@ export type FollowUp =
   | { kind: 'entry_fallback'; pending: PendingEntry; replacesOrderId: string; why: string }
   /** Place a market exit for this pending exit (it rested unfilled or was rejected). */
   | { kind: 'exit_fallback'; pending: PendingExit; replacesOrderId: string; why: string }
-  /** The exit's order is gone after a cancel asked for a stop, a flatten or a new signal: that market close may go now. */
-  | { kind: 'exit_after_cancel'; pending: PendingExit; cause: 'stop' | 'flatten' | 'signal' };
+  /** The exit's order is gone after a cancel asked for a stop, a target, a flatten or a new signal: that market close may go now. */
+  | { kind: 'exit_after_cancel'; pending: PendingExit; cause: 'stop' | 'target' | 'flatten' | 'signal' };
 
 export interface SettleContext {
   now: number;
@@ -268,7 +269,7 @@ async function handlePendingExit(
       closeReason: `cancelled: ${cause ?? 'unknown'}`,
     });
 
-    if (cause === 'stop' || cause === 'flatten' || cause === 'signal') {
+    if (cause === 'stop' || cause === 'target' || cause === 'flatten' || cause === 'signal') {
       followUps.push({
         kind: 'exit_after_cancel',
         pending: x,
@@ -333,7 +334,7 @@ async function handlePendingExit(
       },
     });
 
-    if (x.cancelCause === 'stop' || x.cancelCause === 'flatten' || x.cancelCause === 'signal') {
+    if (x.cancelCause === 'stop' || x.cancelCause === 'target' || x.cancelCause === 'flatten' || x.cancelCause === 'signal') {
       followUps.push({
         kind: 'exit_after_cancel',
         pending: x,

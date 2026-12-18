@@ -1,6 +1,7 @@
 'use client';
 
 import React, { useEffect, useRef, useState } from 'react';
+import { useSession } from 'next-auth/react';
 import { toast } from 'sonner';
 import { ChevronsUpDown } from 'lucide-react';
 import {
@@ -160,12 +161,18 @@ const LogTradeFormContent: React.FC<LogTradeFormContentProps> = ({
     SCORED_PAIRS.find((p) => p.interval === selectedInterval) ??
     SCORED_PAIRS.find((p) => p.interval === '1h')!;
   const currentStyle = currentPair.style;
+  const isAdmin = useSession().data?.user?.isAdmin === true;
 
   const {
     data: signalData,
     isLoading: isSignalLoading,
     isError: isSignalError,
-  } = useLatestSignalForStyle(selectedSymbol, currentStyle, selectedInterval);
+  } = useLatestSignalForStyle(
+    selectedSymbol,
+    currentStyle,
+    selectedInterval,
+    isAdmin
+  );
   const signal = signalData?.signal;
 
   const isSaveDisabled =

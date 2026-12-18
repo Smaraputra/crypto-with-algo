@@ -44,10 +44,10 @@ describe('PriceHero', () => {
     expect(pairLabel).not.toHaveClass('tracking-wider');
 
     const link = screen.getByRole('link', { name: 'Study this coin' });
-    expect(link).toHaveAttribute('href', '/focus?symbol=ETHUSDT');
+    expect(link).toHaveAttribute('href', '/market/ETHUSDT');
   });
 
-  it('renders the price from the ticker and links to /focus?symbol=ETHUSDT', () => {
+  it('renders the price from the ticker and links to /market/ETHUSDT', () => {
     vi.mocked(useBinanceTicker).mockReturnValue({
       tickers: {
         ETHUSDT: {
@@ -77,6 +77,6 @@ describe('PriceHero', () => {
     expect(screen.getByText('ETH / USDT')).toBeInTheDocument();
 
     const link = screen.getByRole('link', { name: 'Study this coin' });
-    expect(link).toHaveAttribute('href', '/focus?symbol=ETHUSDT');
+    expect(link).toHaveAttribute('href', '/market/ETHUSDT');
   });
 });

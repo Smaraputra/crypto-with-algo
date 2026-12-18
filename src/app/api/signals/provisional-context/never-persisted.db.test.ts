@@ -31,7 +31,7 @@ const mocks = vi.hoisted(() => ({
   cacheKeys: [] as string[],
 }));
 
-vi.mock('@/lib/auth', () => ({ auth: async () => ({ user: { id: 'user-1' } }) }));
+vi.mock('@/lib/auth', () => ({ auth: async () => ({ user: { id: 'user-1', email: 'admin@example.com' } }) }));
 vi.mock('@/lib/rate-limit', () => ({
   createRateLimiter: () => null,
   rateLimitUser: async () => null,
@@ -212,6 +212,8 @@ async function callRoute(now: number): Promise<ProvisionalContext> {
   expect(res.status).toBe(200);
   return (await res.json()) as ProvisionalContext;
 }
+
+process.env.ADMIN_EMAIL = 'admin@example.com';
 
 describe('provisional context never reaches Mongo', () => {
   it('leaves every collection byte-identical and stores no provisional score', async () => {

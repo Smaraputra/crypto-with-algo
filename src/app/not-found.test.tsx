@@ -24,7 +24,7 @@ describe('NotFound', () => {
 
     const appLink = screen.getByRole('link', { name: 'Open the app' });
     expect(appLink).toBeInTheDocument();
-    expect(appLink).toHaveAttribute('href', '/dashboard');
+    expect(appLink).toHaveAttribute('href', '/market');
   });
 
   it('renders the product name linking to /', () => {

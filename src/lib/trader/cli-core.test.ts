@@ -334,6 +334,54 @@ describe('parseTraderArgs', () => {
       expect(() => parseTraderArgs(['signals-unmute', '--limit', '5'], fixedNow)).toThrow(RangeError);
       expect(() => parseTraderArgs(['signals-unmute', 'positional'], fixedNow)).toThrow(RangeError);
     });
+
+    it('3. the four live commands parse, with their venue rule', () => {
+      expect(parseTraderArgs(['live'], fixedNow)).toEqual<ParsedCli>({
+        command: { name: 'live' },
+        caller: DEFAULT_CLI_CALLER,
+      });
+      expect(parseTraderArgs(['live', '--venue', 'demo', '--limit', '5'], fixedNow)).toEqual<ParsedCli>({
+        command: { name: 'live', venue: 'demo', limit: 5 },
+        caller: DEFAULT_CLI_CALLER,
+      });
+      expect(parseTraderArgs(['live', '--venue', 'demo', '--trade', 'abc-123'], fixedNow)).toEqual<ParsedCli>({
+        command: { name: 'live', venue: 'demo', tradeId: 'abc-123' },
+        caller: DEFAULT_CLI_CALLER,
+      });
+      expect(() => parseTraderArgs(['live', '--trade', 'bad id!'], fixedNow)).toThrow(RangeError);
+      expect(() => parseTraderArgs(['live-halt', '--trade', 'abc'], fixedNow)).toThrow(RangeError);
+      expect(parseTraderArgs(['live-halt'], fixedNow)).toEqual<ParsedCli>({
+        command: { name: 'live-halt' },
+        caller: DEFAULT_CLI_CALLER,
+      });
+      expect(parseTraderArgs(['live-halt', '--venue', 'live'], fixedNow)).toEqual<ParsedCli>({
+        command: { name: 'live-halt', venue: 'live' },
+        caller: DEFAULT_CLI_CALLER,
+      });
+      expect(parseTraderArgs(['live-flatten', '--venue', 'demo'], fixedNow)).toEqual<ParsedCli>({
+        command: { name: 'live-flatten', venue: 'demo' },
+        caller: DEFAULT_CLI_CALLER,
+      });
+      expect(parseTraderArgs(['live-unhalt', '--venue', 'live'], fixedNow)).toEqual<ParsedCli>({
+        command: { name: 'live-unhalt', venue: 'live' },
+        caller: DEFAULT_CLI_CALLER,
+      });
+
+      // live-flatten and live-unhalt without --venue throw RangeError
+      expect(() => parseTraderArgs(['live-flatten'], fixedNow)).toThrow(RangeError);
+      expect(() => parseTraderArgs(['live-unhalt'], fixedNow)).toThrow(RangeError);
+
+      // --venue paper on any of the four throws RangeError
+      expect(() => parseTraderArgs(['live', '--venue', 'paper'], fixedNow)).toThrow(RangeError);
+      expect(() => parseTraderArgs(['live-halt', '--venue', 'paper'], fixedNow)).toThrow(RangeError);
+      expect(() => parseTraderArgs(['live-flatten', '--venue', 'paper'], fixedNow)).toThrow(RangeError);
+      expect(() => parseTraderArgs(['live-unhalt', '--venue', 'paper'], fixedNow)).toThrow(RangeError);
+
+      // --caller live throws RangeError
+      expect(() => parseTraderArgs(['status', '--caller', 'live'], fixedNow)).toThrow(RangeError);
+      expect(() => parseTraderArgs(['live', '--caller', 'live'], fixedNow)).toThrow(RangeError);
+      expect(() => parseTraderArgs(['live-halt', '--caller', 'LIVE'], fixedNow)).toThrow(RangeError);
+    });
   });
 
   describe('date forms and caller', () => {
@@ -528,7 +576,7 @@ describe('parseTraderArgs', () => {
   describe('TRADER_USAGE', () => {
     it('lists every command with its flags, one line each', () => {
       const lines = TRADER_USAGE.trim().split('\n');
-      expect(lines).toHaveLength(25);
+      expect(lines).toHaveLength(29);
       for (const line of lines) {
         expect(line.startsWith('trader.ts ')).toBe(true);
       }
@@ -542,10 +590,14 @@ describe('parseTraderArgs', () => {
       expect(parseTraderArgs(['account', '--book', 'pc90d'], fixedNow)).toEqual({ command: { name: 'account', book: 'pc90d' }, caller: 'cli' });
       expect(parseTraderArgs(['pairs', '--signal', 'mt90'], fixedNow)).toEqual({ command: { name: 'pairs', signal: 'mt90' }, caller: 'cli' });
       expect(parseTraderArgs(['pairs', '--signal', 'stf'], fixedNow)).toEqual({ command: { name: 'pairs', signal: 'stf' }, caller: 'cli' });
+      expect(parseTraderArgs(['pairs', '--signal', 't80x'], fixedNow)).toEqual({ command: { name: 'pairs', signal: 't80x' }, caller: 'cli' });
+      expect(parseTraderArgs(['pairs', '--signal', 'pc90p'], fixedNow)).toEqual({ command: { name: 'pairs', signal: 'pc90p' }, caller: 'cli' });
+      expect(parseTraderArgs(['pairs', '--signal', 't80ep'], fixedNow)).toEqual({ command: { name: 'pairs', signal: 't80ep' }, caller: 'cli' });
       expect(parseTraderArgs(['account', '--book', 'stfd'], fixedNow)).toEqual({ command: { name: 'account', book: 'stfd' }, caller: 'cli' });
       expect(parseTraderArgs(['positions', '--book', 'stf'], fixedNow)).toMatchObject({ command: { name: 'positions', book: 'stf' } });
       // The usage names every signal and every book the parser takes.
       expect(TRADER_USAGE).toContain(`pairs --signal <${Object.keys(PAIR_SIGNALS).join('|')}>`);
+      expect(TRADER_USAGE).toContain('--book <p1a|control|manual|t80|t80d|pc90|pc90d|mt90|mt90d|stf|stfd|t80t|t80e|t80x|pc90p|t80ep>');
       expect(TRADER_USAGE).toContain(`--book <${TRADER_BOOKS.join('|')}>`);
       expect(parseTraderArgs(['account', '--book', 'mt90d'], fixedNow)).toEqual({ command: { name: 'account', book: 'mt90d' }, caller: 'cli' });
       expect(parseTraderArgs(['pairs', '--signal', 't80', '--from', '2026-11-18', '--to', '2026-11-25'], fixedNow).command).toEqual({
@@ -555,10 +607,17 @@ describe('parseTraderArgs', () => {
         toMs: Date.UTC(2026, 10, 25),
       });
       expect(() => parseTraderArgs(['pairs'], fixedNow)).toThrow('pairs command requires --signal');
-      expect(() => parseTraderArgs(['pairs', '--signal', 'p1a'], fixedNow)).toThrow('--signal must be one of t80');
-      expect(() => parseTraderArgs(['pairs', '--signal', 'constructor'], fixedNow)).toThrow('--signal must be one of t80');
+      expect(() => parseTraderArgs(['pairs', '--signal', 'p1a'], fixedNow)).toThrow('--signal must be one of t80, pc90, mt90, stf, t80t, t80e, t80x, pc90p, t80ep');
+      expect(() => parseTraderArgs(['pairs', '--signal', 'constructor'], fixedNow)).toThrow('--signal must be one of t80, pc90, mt90, stf, t80t, t80e, t80x, pc90p, t80ep');
       expect(() => parseTraderArgs(['pairs', '--signal', 't80', '--from', '2026-11-25', '--to', '2026-11-18'], fixedNow)).toThrow('must be strictly after');
       expect(() => parseTraderArgs(['pairs', '--signal', 't80', '--book', 't80'], fixedNow)).toThrow();
+    });
+
+    it('--venue is optional, validated, and leaves the command unchanged without it', () => {
+      expect(parseTraderArgs(['pairs', '--signal', 't80x', '--venue', 'demo'], fixedNow).command).toEqual({ name: 'pairs', signal: 't80x', venue: 'demo' });
+      expect(parseTraderArgs(['pairs', '--signal', 't80x'], fixedNow).command).toEqual({ name: 'pairs', signal: 't80x' });
+      expect(() => parseTraderArgs(['pairs', '--signal', 't80x', '--venue', 'paper'], fixedNow)).toThrow(RangeError);
+      expect(TRADER_USAGE).toContain('[--to <time>] [--venue demo|live]');
     });
   });
 });

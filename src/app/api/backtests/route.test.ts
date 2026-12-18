@@ -28,7 +28,7 @@ import { GET, POST } from './route';
 import { auth } from '@/lib/auth';
 import { BacktestResultV2 } from '@/lib/models/backtest-result-v2';
 
-const mockSession = { user: { id: 'user-1' } };
+const mockSession = { user: { id: 'user-1', email: 'admin@example.com' } };
 
 const mockSaveInput = {
   symbol: 'BTCUSDT',
@@ -60,6 +60,8 @@ function makePostRequest(body: unknown): NextRequest {
 beforeEach(() => {
   vi.clearAllMocks();
 });
+
+process.env.ADMIN_EMAIL = 'admin@example.com';
 
 describe('GET /api/backtests', () => {
   it('returns 401 when unauthenticated', async () => {

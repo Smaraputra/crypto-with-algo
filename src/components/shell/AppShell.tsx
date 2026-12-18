@@ -15,7 +15,7 @@ export function AppShell() {
 
       {/* Phone Top Strip */}
       <header className="sticky top-[env(safe-area-inset-top,0px)] z-40 flex h-14 w-full items-center justify-between border-b border-line bg-background px-4 lg:hidden">
-        <BrandMark size="sm" href="/dashboard" />
+        <BrandMark size="sm" href="/market" />
         <div className="flex items-center gap-1">
           <CoinSearch variant="icon" />
           <AlertsBell />

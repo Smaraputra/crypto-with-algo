@@ -14,7 +14,7 @@ describe('PriceScoreGlance', () => {
     useUIStore.setState({ selectedSymbol: 'BTCUSDT' });
   });
 
-  it('renders tier sentence, "No edge (measured)", and the /signals/score link', () => {
+  it('renders tier sentence, "No edge (measured)", and the /research/score link', () => {
     vi.mocked(useLatestSignalForStyle).mockReturnValue({
       data: {
         signal: {
@@ -49,7 +49,7 @@ describe('PriceScoreGlance', () => {
     expect(screen.getByText('No edge (measured)')).toBeInTheDocument();
 
     const link = screen.getByRole('link', { name: 'Score detail' });
-    expect(link).toHaveAttribute('href', '/signals/score');
+    expect(link).toHaveAttribute('href', '/research/score');
 
     expect(container.textContent).not.toMatch(/stop|target|size|leverage/i);
   });
@@ -81,7 +81,7 @@ describe('PriceScoreGlance', () => {
     expect(screen.getByText('No edge (measured)')).toBeInTheDocument();
     expect(screen.getByRole('link', { name: 'Score detail' })).toHaveAttribute(
       'href',
-      '/signals/score'
+      '/research/score'
     );
     expect(container.textContent).not.toMatch(/stop|target|size|leverage/i);
   });

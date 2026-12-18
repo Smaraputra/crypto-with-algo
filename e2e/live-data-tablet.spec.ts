@@ -14,7 +14,7 @@ test.describe('Live data tablet layout and interactions', () => {
     await mockSymbols(page);
     await mockStream(page);
 
-    await page.goto('/dashboard');
+    await page.goto('/market');
     await expect(page.getByRole('heading', { name: 'Market' })).toBeVisible({ timeout: 15000 });
 
     const viewport = page.viewportSize();
@@ -63,7 +63,7 @@ test.describe('Live data tablet layout and interactions', () => {
     await mockHistory(page);
     await installFakeEventSource(page);
 
-    await page.goto('/dashboard');
+    await page.goto('/market');
     await expect(page.getByRole('heading', { name: 'Market' })).toBeVisible({ timeout: 15000 });
 
     await expect(page.getByText('Reconnecting to live prices.')).not.toBeVisible();
@@ -95,7 +95,7 @@ test.describe('Live data tablet layout and interactions', () => {
     await mockHistory(page);
     const streamUrls = await mockStream(page);
 
-    await page.goto('/dashboard');
+    await page.goto('/market');
     await expect(page.getByRole('heading', { name: 'Market' })).toBeVisible({ timeout: 15000 });
 
     const radio4h = page.getByRole('radio', { name: '4H' });
@@ -114,7 +114,7 @@ test.describe('Live data tablet layout and interactions', () => {
     await mockSymbols(page);
     const streamUrls = await mockStream(page);
 
-    await page.goto('/dashboard');
+    await page.goto('/market');
     await expect(page.getByRole('heading', { name: 'Market' })).toBeVisible({ timeout: 15000 });
 
     const ethTab = page.getByRole('tablist', { name: 'Watchlist' }).getByRole('tab', { name: /ETH/ });

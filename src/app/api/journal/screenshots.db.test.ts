@@ -5,7 +5,7 @@ import { MongoMemoryServer } from 'mongodb-memory-server';
 import { NextRequest } from 'next/server';
 
 const mocks = vi.hoisted(() => ({
-  session: { user: { id: 'user-1' } } as { user: { id: string } } | null,
+  session: { user: { id: 'user-1', email: 'admin@example.com' } } as { user: { id: string; email?: string } } | null,
 }));
 
 vi.mock('@/lib/auth', () => ({ auth: async () => mocks.session }));
@@ -34,8 +34,10 @@ afterAll(async () => {
   await mongoServer.stop();
 });
 
+process.env.ADMIN_EMAIL = 'admin@example.com';
+
 beforeEach(async () => {
-  mocks.session = { user: { id: 'user-1' } };
+  mocks.session = { user: { id: 'user-1', email: 'admin@example.com' } };
   await JournalEntry.deleteMany({});
   const db = mongoose.connection.db;
   if (db) {
@@ -216,7 +218,7 @@ describe('Journal screenshots API with real MongoDB', () => {
     expect(new Uint8Array(downloadedBuffer)).toEqual(pngBytes);
 
     // Another user gets 404
-    mocks.session = { user: { id: 'user-2' } };
+    mocks.session = { user: { id: 'user-2', email: 'admin@example.com' } };
     const otherGetRes = await getScreenshot(getReq, {
       params: Promise.resolve({ fileId }),
     });

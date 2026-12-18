@@ -4,7 +4,15 @@ import { CONTROL_RULE, type ControlRuleConfig, type EntrySkipReason, type RuleOp
 import { STF_RULE, STFD_RULE, type FlipRuleConfig } from './rules-flip';
 import { gateMedian, medianGate } from './median-gate';
 import { tailCutoffs, tailSignal } from './tail';
+import type { TrailPlan } from './trail';
+import { signalFreshness } from './episode';
 import type { TraderBook } from './types';
+
+/** Engine version 9: a full take-profit at the stop's distance on the other side of the fill, closed at market when touched. */
+export interface TargetPlan {
+  /** The target sits this many units from the fill, the same units as the stop. Only 2 exists (the stop distance). */
+  units: 2;
+}
 
 /**
  * How a managed book executes its rule: a post-only limit entry at the signal bar's close and a
@@ -32,6 +40,10 @@ export interface ManagedPlan {
    * direction turning against the position, which takes no exitShift.
    */
   exit?: 'reading' | 'direction';
+  /** Engine version 8: the stop trails the best price. Absent: the stop stays where the fill put it. */
+  trail?: TrailPlan;
+  /** Engine version 9: a take-profit at the stop's distance. Absent: no target. Needs stopUnits, refused together with trail. */
+  target?: TargetPlan;
 }
 
 /** The longest rest of a managed limit order. */
@@ -77,6 +89,15 @@ export interface TailRuleConfig {
    * never an exit. Absent: no gate.
    */
   gate?: { reading: TailReadingKind };
+  /** Engine version 8: a signal is entered only when it is the first of its episode. The re-arm lines are the entry quantiles moved this far toward the centre. Absent: every signal bar can enter, as before. */
+  episode?: {
+    rearmShift: number;
+    /**
+     * How many bars back the episode is looked for. The engine reads this many bars of readings more
+     * than the rule's window, so that every earlier bar is judged on its own cutoffs.
+     */
+    maxBars: number;
+  };
 }
 
 export type BookRuleConfig = ControlRuleConfig | TailRuleConfig | FlipRuleConfig;
@@ -129,6 +150,57 @@ export const T80D_RULE: TailRuleConfig = {
 };
 
 /**
+ * Engine version 8, unvalidated, run by the owner's override of 2026-11-21 as a forward record paired with t80d:
+ * the t80d signal and managed plan with a trailing stop of 2 median true ranges.
+ */
+/**
+ * How many 4h bars back an episode book looks for the bar that ended the last episode: 180 bars, 30
+ * days. A signal with no such bar in 30 days is not fresh.
+ */
+export const EPISODE_MAX_BARS = 180;
+
+export const T80T_RULE: TailRuleConfig = {
+  ...T80D_RULE,
+  ruleId: 't80t-trend-tail-trail-perp-4h',
+  book: 't80t',
+  managed: { ...T80D_RULE.managed!, trail: { activateUnits: 2, distanceUnits: 2 } },
+};
+
+/**
+ * Engine version 8, unvalidated, run by the owner's override of 2026-11-21 as a forward record paired with t80d:
+ * the t80d signal with an episode re-arm shift of 0.2.
+ */
+export const T80E_RULE: TailRuleConfig = {
+  ...T80D_RULE,
+  ruleId: 't80e-trend-tail-episode-perp-4h',
+  book: 't80e',
+  episode: { rearmShift: 0.2, maxBars: EPISODE_MAX_BARS },
+};
+
+/**
+ * Engine version 8, unvalidated, run by the owner's override of 2026-11-21 as a forward record paired with t80d:
+ * the t80d signal and managed plan with both trailing stop and episode re-arm.
+ */
+export const T80X_RULE: TailRuleConfig = {
+  ...T80D_RULE,
+  ruleId: 't80x-trend-tail-trail-episode-perp-4h',
+  book: 't80x',
+  managed: { ...T80D_RULE.managed!, trail: { activateUnits: 2, distanceUnits: 2 } },
+  episode: { rearmShift: 0.2, maxBars: EPISODE_MAX_BARS },
+};
+
+/**
+ * Engine version 9, unvalidated, run by the owner's decision of 2026-11-22 as a forward record paired with t80e:
+ * the t80e signal, episode filter and managed plan plus a full take-profit at the stop's distance, closed at market.
+ */
+export const T80EP_RULE: TailRuleConfig = {
+  ...T80E_RULE,
+  ruleId: 't80ep-trend-tail-episode-target-perp-4h',
+  book: 't80ep',
+  managed: { ...T80E_RULE.managed!, target: { units: 2 } },
+};
+
+/**
  * Engine version 4, the static twin of PC90: the price composite `price4` (the four price categories
  * of the v8 score with fixed weights: 3/7 trend, 2/7 momentum, 1/7 volume, 1/7 volatility) of the
  * closed 4h perpetual bar above its own 90th percentile of the 1,080 bars before and above 0 is long,
@@ -161,6 +233,17 @@ export const PC90D_RULE: TailRuleConfig = {
   ruleId: 'pc90d-price4-tail-managed-perp-4h',
   book: 'pc90d',
   managed: { restMs: 900_000, stopUnits: 2, exitShift: 0.2, maxHoldBars: 6 },
+};
+
+/**
+ * Engine version 9, unvalidated, run by the owner's decision of 2026-11-22 as a forward record paired with pc90d:
+ * the pc90d signal and managed plan plus a full take-profit at the stop's distance, closed at market.
+ */
+export const PC90P_RULE: TailRuleConfig = {
+  ...PC90D_RULE,
+  ruleId: 'pc90p-price4-tail-managed-target-perp-4h',
+  book: 'pc90p',
+  managed: { ...PC90D_RULE.managed!, target: { units: 2 } },
 };
 
 /**
@@ -243,6 +326,7 @@ export interface TailDetail {
    * empty history.
    */
   gate?: { reading: number | null; median: number | null; readingsUsed: number; windowRead?: false };
+  fresh?: { fresh: boolean; why: string; decidedAtBarT: number | null };
 }
 
 export interface TailEntryDecision {
@@ -358,6 +442,19 @@ export function tailEntries(args: {
   ) {
     throw new RangeError('Invalid tail rule window parameters');
   }
+  if (config.episode !== undefined) {
+    if (
+      !Number.isInteger(config.episode.maxBars) ||
+      config.episode.maxBars < 1 ||
+      !Number.isFinite(config.episode.rearmShift) ||
+      config.episode.rearmShift <= 0 ||
+      !(config.upperQ - config.episode.rearmShift > config.lowerQ + config.episode.rearmShift)
+    ) {
+      throw new RangeError(
+        'config episode.rearmShift must be a finite number > 0 and upperQ - rearmShift > lowerQ + rearmShift'
+      );
+    }
+  }
 
   const barMs = intervalToMs(config.interval);
   if (args.barT % barMs !== 0) {
@@ -439,7 +536,7 @@ export function tailEntries(args: {
       };
     }
 
-    detail.push({
+    const detailRow: TailDetail = {
       symbol: row.symbol,
       reading: isFiniteReading ? (row.reading as number) : null,
       upper: c.upper,
@@ -448,7 +545,8 @@ export function tailEntries(args: {
       fromBarT: c.fromBarT,
       toBarT: c.toBarT,
       ...(gateDetail !== undefined ? { gate: gateDetail } : {}),
-    });
+    };
+    detail.push(detailRow);
 
     if (!isFiniteReading) {
       skips.push({
@@ -507,6 +605,58 @@ export function tailEntries(args: {
         median: g.median as number,
       });
     }
+
+    if (s !== 0 && config.episode !== undefined) {
+      const side = s === 1 ? 'long' : 'short';
+      const rearmCutoffs = tailCutoffs(row.history, {
+        barT: args.barT,
+        barMs,
+        lookbackBars: config.lookbackBars,
+        minReadings: config.minReadings,
+        upperQ: config.upperQ - config.episode.rearmShift,
+        lowerQ: config.lowerQ + config.episode.rearmShift,
+      });
+
+      let f: { fresh: boolean; why: string; decidedAtBarT: number | null };
+      if (rearmCutoffs.upper === null || rearmCutoffs.lower === null || c.upper === null || c.lower === null) {
+        f = { fresh: false, why: 'no_rearm_in_window', decidedAtBarT: null };
+      } else {
+        f = signalFreshness({
+          side,
+          barT: args.barT,
+          barMs,
+          maxBars: config.episode.maxBars,
+          history: row.history,
+          upper: c.upper,
+          lower: c.lower,
+          rearmUpper: rearmCutoffs.upper,
+          rearmLower: rearmCutoffs.lower,
+          // Each earlier bar on its own window, as the engine judged it on that bar. The engine reads
+          // maxBars bars of readings more than the window, so these windows are complete.
+          cutoffsAt: (earlierBarT) => {
+            const ep = config.episode!;
+            const own = tailCutoffs(row.history, { barT: earlierBarT, barMs, lookbackBars: config.lookbackBars, minReadings: config.minReadings, upperQ: config.upperQ, lowerQ: config.lowerQ });
+            const ownRearm = tailCutoffs(row.history, { barT: earlierBarT, barMs, lookbackBars: config.lookbackBars, minReadings: config.minReadings, upperQ: config.upperQ - ep.rearmShift, lowerQ: config.lowerQ + ep.rearmShift });
+            if (own.upper === null || own.lower === null || ownRearm.upper === null || ownRearm.lower === null) return null;
+            return { upper: own.upper, lower: own.lower, rearmUpper: ownRearm.upper, rearmLower: ownRearm.lower };
+          },
+        });
+      }
+
+      detailRow.fresh = { fresh: f.fresh, why: f.why, decidedAtBarT: f.decidedAtBarT };
+
+      if (!f.fresh) {
+        skips.push({
+          symbol: row.symbol,
+          reason: 'not_fresh',
+          score: row.reading,
+        });
+        continue;
+      }
+    }
+
+    const episodeText = config.episode !== undefined ? ', first signal of its episode' : '';
+
     if (s === 1) {
       intents.push({
         kind: 'enter',
@@ -523,7 +673,7 @@ export function tailEntries(args: {
             side: 'long',
             reading: row.reading as number,
             cutoff: c.upper!,
-          }) + gateText,
+          }) + gateText + episodeText,
       });
     } else if (s === -1) {
       intents.push({
@@ -541,7 +691,7 @@ export function tailEntries(args: {
             side: 'short',
             reading: row.reading as number,
             cutoff: c.lower!,
-          }) + gateText,
+          }) + gateText + episodeText,
       });
     } else {
       skips.push({

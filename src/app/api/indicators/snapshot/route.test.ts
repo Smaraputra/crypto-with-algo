@@ -63,13 +63,15 @@ const candles = generateCandles(RECOMMENDED_CANDLES, closedEnd);
 
 beforeEach(() => {
   vi.clearAllMocks();
-  vi.mocked(auth).mockResolvedValue({ user: { id: 'user-1' } } as never);
+  vi.mocked(auth).mockResolvedValue({ user: { id: 'user-1', email: 'admin@example.com' } } as never);
   vi.mocked(cachedFetch).mockImplementation(
     async (_key: string, producer: () => Promise<unknown>) => producer() as never
   );
   mockGetCandles.mockResolvedValue(candles);
   vi.mocked(fetchFearAndGreed).mockResolvedValue({ fearGreedIndex: 61, label: 'Greed' });
 });
+
+process.env.ADMIN_EMAIL = 'admin@example.com';
 
 describe('GET /api/indicators/snapshot', () => {
   it('rejects an unauthenticated request before touching market data', async () => {

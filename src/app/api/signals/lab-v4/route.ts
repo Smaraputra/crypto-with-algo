@@ -1,6 +1,6 @@
 import { NextResponse } from 'next/server';
 
-import { auth } from '@/lib/auth';
+import { adminApiGuard } from '@/lib/access/api-guard';
 import { connectDB } from '@/lib/mongodb';
 import { LabScore } from '@/lib/models/lab-score';
 import { LabSignal } from '@/lib/models/lab-signal';
@@ -28,10 +28,8 @@ const FOURTEEN_DAYS_MS = 14 * 86_400_000;
 const THIRTY_DAYS_MS = 30 * 86_400_000;
 
 export async function GET(request?: Request) {
-  const session = await auth();
-  if (!session?.user?.id) {
-    return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-  }
+  const denied = await adminApiGuard();
+  if (denied) return denied;
 
   const url = request ? new URL(request.url) : null;
   const symbolParam = url?.searchParams.get('symbol');

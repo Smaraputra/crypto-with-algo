@@ -181,6 +181,13 @@ export const LEDGER: readonly LedgerEntry[] = [
     source:
       'scripts/research/py/horizon/f1/lock.py (LEDGER_ID horizon-f1, TRIAL_IDS F-5, F-10 and F-30, first signature by the owner 2026-11-21 on spec digest e39bc32f51b4...9be8): a prospective forecast of the Lighter mid price over the next 5, 10 and 30 seconds from the Lighter and Binance order books of the quote tape, traded on BTC, ETH and SOL by a taker order that fills after the venue delay (FILL_DELAY_MS 600). Read span 2026-11-22 to 2026-12-26, judged on 2026-11-29 to 2026-12-26, one read, three trials at level 0.05 / 3. Charged at registration, before any row of the read span exists. Registration anchor: scripts/research/py/records/horizon_f1_registration.json.',
   },
+  {
+    id: 'fast-state-v1',
+    date: '2026-11-24',
+    trials: 18,
+    source:
+      'scripts/research/fast-state-v1.ts FAST_STATE_LOCK (signed by the owner 2026-11-24 for the text at f2769be0): a fast 1h reading (F1 sign of the 24h return, F2 SuperTrend 10,3 on perp 1h) acting on the paper rules T80D and PC90D (V1 entry veto, V2 early exit, V3 both, V4 rebound entry) and STFD (V2), one run on research-p3c (b4c1a0461ca5) and funding 11c87b9c8a97 for 2022-07-01 to 2026-06-30, judged on the daily return of each variant minus its base rule at 1 - 0.05/18 and in each third. The event study of 2026-11-24 read state-conditional drift on 2026-05-27 to 2026-11-23 first (disclosed). Proves no edge.',
+  },
 ];
 
 /** Sum of trials over the ledger, or over the entries up to and including `throughId`. */

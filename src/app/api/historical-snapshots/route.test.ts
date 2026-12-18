@@ -13,6 +13,8 @@ vi.mock('@/lib/historical-snapshots', () => ({
   getHistoricalSnapshots: vi.fn(),
 }));
 
+process.env.ADMIN_EMAIL = 'test@example.com';
+
 describe('GET /api/historical-snapshots', () => {
   beforeEach(() => {
     vi.clearAllMocks();

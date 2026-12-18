@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { auth } from '@/lib/auth';
+import { adminApiGuard } from '@/lib/access/api-guard';
 import { connectDB } from '@/lib/mongodb';
 import { getHistoricalSnapshots } from '@/lib/historical-snapshots';
 import { z } from 'zod';
@@ -12,13 +12,10 @@ const querySchema = z.object({
 });
 
 export async function GET(request: Request) {
-  try {
-    // Auth check
-    const session = await auth();
-    if (!session?.user?.email) {
-      return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
-    }
+  const denied = await adminApiGuard();
+  if (denied) return denied;
 
+  try {
     // Parse query params
     const { searchParams } = new URL(request.url);
     const params = {

@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 
 import { auth } from '@/lib/auth';
+import { adminApiGuard } from '@/lib/access/api-guard';
 import { costCheckSymbols } from '@/lib/costs/market-facts';
 import { pickMeasurementInterval } from '@/lib/costs/move';
 import {
@@ -33,6 +34,9 @@ function invalid(message: string): NextResponse<CostCheckError> {
  * No cost arithmetic happens here: the client computes it from these facts.
  */
 export async function GET(req: NextRequest) {
+  const denied = await adminApiGuard();
+  if (denied) return denied;
+
   const session = await auth();
   if (!session?.user?.id) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });

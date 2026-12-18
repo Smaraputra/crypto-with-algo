@@ -7,7 +7,7 @@ export interface SignalRecord {
   firstStop: number;
   firstNeither: number;
   touched: { tp1: number; tp2: number; sl1: number; sl2: number };
-  /** Mean of closed.grossPct over closed signals, or null when none. */
+  /** Mean of closed.grossPct over the closed signals whose move was measured, or null when none was. */
   meanGrossPct: number | null;
 }
 
@@ -21,6 +21,7 @@ export function summariseSignals(
   let firstNeither = 0;
   const touched = { tp1: 0, tp2: 0, sl1: 0, sl2: 0 };
   let grossPctSum = 0;
+  let grossPctCount = 0;
 
   for (const signal of signals) {
     if (signal.closed === null) {
@@ -28,7 +29,10 @@ export function summariseSignals(
     }
 
     closed++;
-    grossPctSum += signal.closed.grossPct;
+    if (typeof signal.closed.grossPct === 'number') {
+      grossPctSum += signal.closed.grossPct;
+      grossPctCount++;
+    }
 
     if (signal.levels === null) {
       firstNeither++;
@@ -57,7 +61,8 @@ export function summariseSignals(
     }
   }
 
-  const meanGrossPct = closed > 0 ? grossPctSum / closed : null;
+  // The mean is over the closes whose move was measured; an unmeasured close counts in `closed` only.
+  const meanGrossPct = grossPctCount > 0 ? grossPctSum / grossPctCount : null;
 
   return {
     closed,

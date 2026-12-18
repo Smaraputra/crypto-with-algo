@@ -195,7 +195,7 @@ export function EvidenceTape({ className }: { className?: string }) {
           </p>
           <div className="mt-6">
             <Link
-              href="/lab"
+              href="/research/record"
               className="inline-flex items-center min-h-[44px] text-sm font-semibold text-foreground hover:text-foreground/80 underline underline-offset-4"
             >
               Open the lab

@@ -230,7 +230,7 @@ export const AlertList: React.FC<AlertListProps> = ({
                   <td className="py-3.5 px-4">
                     {alert.symbol ? (
                       <Link
-                        href={`/focus?symbol=${encodeURIComponent(alert.symbol)}`}
+                        href={`/market/${encodeURIComponent(alert.symbol)}`}
                         className="font-semibold text-foreground hover:underline focus-visible:outline-3 focus-visible:outline-ring rounded-[4px]"
                       >
                         {baseAsset}
@@ -357,7 +357,7 @@ export const AlertList: React.FC<AlertListProps> = ({
                 <div>
                   {alert.symbol ? (
                     <Link
-                      href={`/focus?symbol=${encodeURIComponent(alert.symbol)}`}
+                      href={`/market/${encodeURIComponent(alert.symbol)}`}
                       className="font-semibold text-[16px] text-foreground hover:underline focus-visible:outline-3 focus-visible:outline-ring rounded-[4px]"
                     >
                       {baseAsset}

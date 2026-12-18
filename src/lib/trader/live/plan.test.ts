@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { describe, expect, it } from 'vitest';
+import { LIVE_BOOKS } from './types';
 import type { ParsedVenueFilter } from '@/lib/venue-filters';
 import type { TraderPositionRecord } from '../types';
 import type { LiveConfig } from './types';
@@ -27,7 +28,7 @@ import {
 
 const basePosition: TraderPositionRecord = {
   positionId: '0f8fad5b-d9cb-469f-a165-70867728950e',
-  book: 't80d',
+  book: 't80x',
   engineVersion: 1,
   ruleId: 'test-rule',
   symbol: 'BNBUSDT',
@@ -1076,12 +1077,28 @@ describe('plan live module', () => {
     });
     expect(unmatchedRes).not.toBeNull();
     if (unmatchedRes) {
-      expect(unmatchedRes.fills).toBe(2);
+      // A fill of an order the trade does not know is another trade's on the same coin (a re-entry
+      // moments after this one went flat): it is counted, and neither its price result nor its
+      // commission is this trade's.
+      expect(unmatchedRes.fills).toBe(1);
       expect(unmatchedRes.unmatchedFills).toBe(1);
-      expect(unmatchedRes.pnl).toBeCloseTo(3, 9);
-      expect(unmatchedRes.commission).toBeCloseTo(0.03, 9);
-      expect(unmatchedRes.net).toBeCloseTo(2.97, 9);
+      expect(unmatchedRes.pnl).toBeCloseTo(1, 9);
+      expect(unmatchedRes.commission).toBeCloseTo(0.01, 9);
+      expect(unmatchedRes.net).toBeCloseTo(0.99, 9);
     }
+    // An unknown fill paid in another asset, or with a number that cannot be read, does not make
+    // the trade's own result unreadable.
+    const foreign = liveTradeResult({
+      fills: [
+        { orderId: 1, realizedPnl: 1, commission: 0.01, commissionAsset: 'USDT' },
+        { orderId: 9, realizedPnl: Number.NaN, commission: 0.02, commissionAsset: 'BNB' },
+      ],
+      knownOrderIds: [1],
+      funding: [0],
+      fundingMissing: false,
+      readAt: 1234567,
+    });
+    expect(foreign).toMatchObject({ fills: 1, unmatchedFills: 1, pnl: 1, commission: 0.01 });
   });
 
   it('21. liveTradeResult: funding missing counts as 0 and is marked, and unreadable money gives null', () => {
@@ -1427,5 +1444,17 @@ describe('plan live module', () => {
         plan: null,
       });
     }
+  });
+
+  it('27. engine version 8: the follower follows t80x in place of t80d, and an entry of t80d is not followed', () => {
+    expect(LIVE_BOOKS).toEqual(['t80x', 'pc90d', 'mt90d', 'stfd']);
+  });
+
+  it('28. engine version 8 review: a paper position whose stop was already trailed is sized on, and stopped at, its ENTRY stop', () => {
+    const position = { ...basePosition, side: 'short' as const, entryPrice: 100, exitPlan: { timeStopAt: null, stopPrice: 100, trail: { unit: 1, best: 98 } } };
+    const withTrail = planLiveEntry({ ...baseInput(), position } as never);
+    const entryStop = planLiveEntry({ ...baseInput(), position: { ...position, exitPlan: { timeStopAt: null, stopPrice: 102 } } } as never);
+    expect(withTrail).toEqual(entryStop);
+    expect(withTrail.action === 'enter' && withTrail.plan.stopPrice).toBe(102);
   });
 });

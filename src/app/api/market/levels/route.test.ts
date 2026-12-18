@@ -33,7 +33,7 @@ function makeRequest(params: Record<string, string>): NextRequest {
   return new NextRequest(url);
 }
 
-const mockSession = { user: { id: 'user-1' } };
+const mockSession = { user: { id: 'user-1', email: 'admin@example.com' } };
 
 function generateValidDailyCandles(nowMs: number): OHLCV[] {
   const todayStart = Math.floor(nowMs / DAY_MS) * DAY_MS;
@@ -56,6 +56,8 @@ beforeEach(() => {
   vi.clearAllMocks();
   vi.mocked(auth).mockResolvedValue(mockSession as never);
 });
+
+process.env.ADMIN_EMAIL = 'admin@example.com';
 
 describe('GET /api/market/levels', () => {
   it('returns 401 when unauthenticated', async () => {

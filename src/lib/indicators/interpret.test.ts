@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import type { OHLCV } from '@/types/market';
 
 import { computeAllIndicators } from './compute';
+import { getStyleConfig } from './style-configs';
 import { interpretIndicators, interpretVolume, interpretTakerFlow, interpretOBV } from './interpret';
 
 // Generate realistic OHLCV data
@@ -107,6 +108,18 @@ describe('interpretIndicators', () => {
     const emaCross = result.signals.trend.find((s) => s.name === 'EMA Cross');
     expect(emaCross).toBeDefined();
     expect(emaCross!.direction).toBe('bearish');
+  });
+
+  it('the EMA cross description names the configured periods, not the field names', () => {
+    const candles = generateCandles(600, 40000, 'down');
+    const swing = computeAllIndicators(candles, 'BTCUSDT', '4h', getStyleConfig('swing_trading').config);
+    const day = computeAllIndicators(candles, 'BTCUSDT', '1h', getStyleConfig('day_trading').config);
+
+    const swingCross = interpretIndicators(swing).signals.trend.find((s) => s.name === 'EMA Cross');
+    const dayCross = interpretIndicators(day).signals.trend.find((s) => s.name === 'EMA Cross');
+
+    expect(swingCross!.description).toMatch(/^EMA21 (above|below) EMA55 by /);
+    expect(dayCross!.description).toMatch(/^EMA12 (above|below) EMA26 by /);
   });
 
   it('RSI interpretation follows overbought/oversold thresholds', () => {

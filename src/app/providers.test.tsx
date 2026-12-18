@@ -1,7 +1,6 @@
 import { render, screen } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { useQueryClient } from '@tanstack/react-query';
-import { useSession } from 'next-auth/react';
 
 vi.mock('next-auth/react', () => ({
   SessionProvider: ({ children }: { children: React.ReactNode }) => (
@@ -11,11 +10,6 @@ vi.mock('next-auth/react', () => ({
 }));
 
 import { Providers } from './providers';
-
-function SessionConsumer() {
-  const session = useSession();
-  return <div data-testid="session-status">{session.status}</div>;
-}
 
 function QueryConsumer() {
   const queryClient = useQueryClient();
@@ -36,16 +30,13 @@ describe('Providers', () => {
     expect(screen.getByTestId('child')).toHaveTextContent('Hello');
   });
 
-  it('provides session context via SessionProvider', () => {
+  it('does not render SessionProvider', () => {
     render(
       <Providers>
-        <SessionConsumer />
+        <div data-testid="child">Hello</div>
       </Providers>
     );
-    expect(screen.getByTestId('session-provider')).toBeInTheDocument();
-    expect(screen.getByTestId('session-status')).toHaveTextContent(
-      'unauthenticated'
-    );
+    expect(screen.queryByTestId('session-provider')).not.toBeInTheDocument();
   });
 
   it('provides query client context via QueryClientProvider', () => {

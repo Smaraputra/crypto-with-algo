@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { TopBar } from './TopBar';
 
 const mockUsePathname = vi.fn();
+const mockUseSession = vi.fn();
 
 vi.mock('next/navigation', () => ({
   usePathname: () => mockUsePathname(),
@@ -10,7 +11,7 @@ vi.mock('next/navigation', () => ({
 }));
 
 vi.mock('next-auth/react', () => ({
-  useSession: () => ({ data: { user: { email: 'user@example.com', isAdmin: false } } }),
+  useSession: () => mockUseSession(),
   signOut: vi.fn(),
 }));
 
@@ -35,55 +36,87 @@ vi.mock('@/components/theme/ThemeToggle', () => ({
 describe('TopBar', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    mockUsePathname.mockReturnValue('/dashboard');
+    mockUsePathname.mockReturnValue('/market');
+    mockUseSession.mockReturnValue({
+      data: { user: { email: 'user@example.com', isAdmin: false } },
+    });
   });
 
-  it('renders the six links with the right hrefs plus Tools, Search and Account buttons', () => {
+  it('renders the open links with the right hrefs plus Search and Account buttons for a non-admin', () => {
     render(<TopBar />);
 
     expect(screen.getByRole('link', { name: /CryptoWithAlgo/ })).toHaveAttribute(
       'href',
-      '/dashboard'
+      '/market'
     );
 
     const market = screen.getByRole('link', { name: 'Market' });
-    expect(market).toHaveAttribute('href', '/dashboard');
-
-    const signals = screen.getByRole('link', { name: 'Signals' });
-    expect(signals).toHaveAttribute('href', '/signals');
-
-    const lab = screen.getByRole('link', { name: 'Lab' });
-    expect(lab).toHaveAttribute('href', '/lab');
+    expect(market).toHaveAttribute('href', '/market');
 
     const portfolio = screen.getByRole('link', { name: 'Portfolio' });
     expect(portfolio).toHaveAttribute('href', '/portfolio');
 
-    const journal = screen.getByRole('link', { name: 'Journal' });
-    expect(journal).toHaveAttribute('href', '/journal');
+    const notes = screen.getByRole('link', { name: 'Notes' });
+    expect(notes).toHaveAttribute('href', '/journal/notes');
+    expect(screen.queryByRole('link', { name: 'Journal' })).not.toBeInTheDocument();
 
     const alerts = screen.getByRole('link', { name: 'Alerts' });
     expect(alerts).toHaveAttribute('href', '/alerts');
 
-    expect(screen.getByRole('button', { name: /tools/i })).toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: 'Research' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: 'Signals' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('link', { name: 'Lab' })).not.toBeInTheDocument();
+
+    expect(screen.queryByRole('button', { name: /tools/i })).not.toBeInTheDocument();
     expect(screen.getByRole('button', { name: /search coins/i })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /account/i })).toBeInTheDocument();
   });
 
+  it('shows the admin links (Research and the Tools menu) only for the admin', () => {
+    const { rerender } = render(<TopBar />);
+    expect(screen.queryByRole('link', { name: 'Research' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /tools/i })).not.toBeInTheDocument();
+
+    mockUseSession.mockReturnValue({
+      data: { user: { email: 'admin@example.com', isAdmin: true } },
+    });
+    rerender(<TopBar />);
+
+    expect(screen.getByRole('link', { name: 'Research' })).toHaveAttribute(
+      'href',
+      '/research'
+    );
+    expect(screen.getByRole('button', { name: /tools/i })).toBeInTheDocument();
+  });
+
+  it('with isAdmin: false there is no link named Trader; with isAdmin: true a link Trader has href="/trader"', () => {
+    mockUseSession.mockReturnValue({
+      data: { user: { email: 'user@example.com', isAdmin: false } },
+    });
+    const { rerender } = render(<TopBar />);
+    expect(screen.queryByRole('link', { name: 'Trader' })).not.toBeInTheDocument();
+
+    mockUseSession.mockReturnValue({
+      data: { user: { email: 'admin@example.com', isAdmin: true } },
+    });
+    rerender(<TopBar />);
+    const traderLink = screen.getByRole('link', { name: 'Trader' });
+    expect(traderLink).toBeInTheDocument();
+    expect(traderLink).toHaveAttribute('href', '/trader');
+  });
+
   it('sets aria-current on the active link according to usePathname', () => {
-    mockUsePathname.mockReturnValue('/dashboard');
+    mockUseSession.mockReturnValue({
+      data: { user: { email: 'admin@example.com', isAdmin: true } },
+    });
+    mockUsePathname.mockReturnValue('/market');
     const { rerender } = render(<TopBar />);
     expect(screen.getByRole('link', { name: 'Market' })).toHaveAttribute('aria-current', 'page');
-    expect(screen.getByRole('link', { name: 'Signals' })).not.toHaveAttribute('aria-current');
-    expect(screen.getByRole('link', { name: 'Lab' })).not.toHaveAttribute('aria-current');
+    expect(screen.getByRole('link', { name: 'Research' })).not.toHaveAttribute('aria-current');
 
-    mockUsePathname.mockReturnValue('/signals');
+    mockUsePathname.mockReturnValue('/research');
     rerender(<TopBar />);
-    expect(screen.getByRole('link', { name: 'Signals' })).toHaveAttribute('aria-current', 'page');
-    expect(screen.getByRole('link', { name: 'Market' })).not.toHaveAttribute('aria-current');
-
-    mockUsePathname.mockReturnValue('/lab');
-    rerender(<TopBar />);
-    expect(screen.getByRole('link', { name: 'Lab' })).toHaveAttribute('aria-current', 'page');
+    expect(screen.getByRole('link', { name: 'Research' })).toHaveAttribute('aria-current', 'page');
     expect(screen.getByRole('link', { name: 'Market' })).not.toHaveAttribute('aria-current');
 
     mockUsePathname.mockReturnValue('/portfolio');

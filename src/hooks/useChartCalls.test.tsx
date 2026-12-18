@@ -79,7 +79,8 @@ describe('useChartCalls', () => {
       'BTCUSDT',
       '1h',
       'day_trading',
-      { from: 1_000_000, to: 2_000_000 }
+      { from: 1_000_000, to: 2_000_000 },
+      true
     );
 
     rerender({ symbol: 'ETHUSDT', interval: '1h' });
@@ -88,7 +89,8 @@ describe('useChartCalls', () => {
       'ETHUSDT',
       '1h',
       'day_trading',
-      null
+      null,
+      true
     );
   });
 

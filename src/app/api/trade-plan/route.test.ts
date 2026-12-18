@@ -65,10 +65,12 @@ function makeRequest(params: Record<string, string>): NextRequest {
 
 const VALID = { symbol: 'SOLUSDT', tradingStyle: 'day_trading', interval: '1h' };
 
+process.env.ADMIN_EMAIL = 'admin@example.com';
+
 describe('GET /api/trade-plan', () => {
   beforeEach(() => {
     vi.clearAllMocks();
-    mockAuth.mockResolvedValue({ user: { id: 'user1' } });
+    mockAuth.mockResolvedValue({ user: { id: 'user1', email: 'admin@example.com' } });
     mockConnectDB.mockResolvedValue(undefined);
     mockGetLiveTierExpectancy.mockResolvedValue([
       { tier: 'buy', count: 40, expectancyPercent: -0.05, winRate: 0.48, avgMfePercent: 1, avgMaePercent: -1 },

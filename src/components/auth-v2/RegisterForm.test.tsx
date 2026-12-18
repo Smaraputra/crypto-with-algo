@@ -88,14 +88,14 @@ describe('RegisterForm', () => {
     ).toBeInTheDocument();
   });
 
-  it('passes /dashboard to OAuth buttons', async () => {
+  it('passes /market to OAuth buttons', async () => {
     const user = userEvent.setup();
     render(<RegisterForm />);
 
     await user.click(screen.getByRole('button', { name: 'Google' }));
-    expect(mockSignIn).toHaveBeenCalledWith('google', { callbackUrl: '/dashboard' });
+    expect(mockSignIn).toHaveBeenCalledWith('google', { callbackUrl: '/market' });
 
     await user.click(screen.getByRole('button', { name: 'GitHub' }));
-    expect(mockSignIn).toHaveBeenCalledWith('github', { callbackUrl: '/dashboard' });
+    expect(mockSignIn).toHaveBeenCalledWith('github', { callbackUrl: '/market' });
   });
 });

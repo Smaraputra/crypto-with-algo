@@ -29,7 +29,7 @@ import { auth } from '@/lib/auth';
 import { JournalEntry } from '@/lib/models/journal-entry';
 import { deleteScreenshotFile } from '@/lib/journal/screenshots';
 
-const mockSession = { user: { id: 'user-1' } };
+const mockSession = { user: { id: 'user-1', email: 'admin@example.com' } };
 const params = Promise.resolve({ id: 'journal-1' });
 const defaultCreatedAt = new Date('2026-01-01T00:00:00.000Z');
 
@@ -43,6 +43,8 @@ function makeRequest(method: string, body?: unknown): NextRequest {
   }
   return new NextRequest('http://localhost/api/journal/journal-1', { method });
 }
+
+process.env.ADMIN_EMAIL = 'admin@example.com';
 
 beforeEach(() => {
   vi.clearAllMocks();

@@ -1,17 +1,20 @@
 import { test, expect } from '@playwright/test';
 
 test.describe('Notes page (authenticated)', () => {
-  test('visiting /research ends on /notes with Notes heading', async ({ page }) => {
-    await page.goto('/research');
-    await expect(page).toHaveURL(/\/notes/, { timeout: 15000 });
+  test('visiting /notes ends on /journal/notes with Notes heading', async ({ page }) => {
+    await page.goto('/notes');
+    await expect(page).toHaveURL(/\/journal\/notes/, { timeout: 15000 });
     await expect(page.getByRole('heading', { name: 'Notes', exact: true })).toBeVisible({
       timeout: 10000,
     });
   });
 
-  test('visiting /signal ends on /signals', async ({ page }) => {
-    await page.goto('/signal');
-    await expect(page).toHaveURL(/\/signals/, { timeout: 15000 });
+  test('visiting /signal ends on /research for the admin, or /market for a non-admin', async ({
+    page,
+  }) => {
+    await page.goto('/signal', { waitUntil: 'domcontentloaded' });
+    await page.waitForURL(/\/(research|market)/, { timeout: 30000 });
+    expect(page.url()).toMatch(/\/(research|market)/);
   });
 
   test('creates a note with unique title, opens it in detail, edits it, and deletes it with confirmation', async ({
@@ -21,7 +24,7 @@ test.describe('Notes page (authenticated)', () => {
     const initialTitle = `E2E Note ${timestamp}`;
     const updatedTitle = `E2E Note ${timestamp} (Updated)`;
 
-    await page.goto('/notes');
+    await page.goto('/journal/notes');
     await expect(page.getByRole('heading', { name: 'Notes', exact: true })).toBeVisible({
       timeout: 15000,
     });

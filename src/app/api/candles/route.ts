@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 
+import { requireAdmin } from '@/lib/admin-auth';
 import { auth } from '@/lib/auth';
 import { getCandles, backfillCandles } from '@/lib/candle-ingestion';
 import { VALID_INTERVALS } from '@/lib/models/candle';
@@ -34,8 +35,10 @@ export async function GET(req: NextRequest) {
     // Check if we have data in the requested range
     let candles = await getCandles(symbol, interval, startTime, endTime, limit);
 
-    // If insufficient data and a startTime was requested, trigger backfill
-    if (candles.length < 10 && startTime) {
+    // If insufficient data and a startTime was requested, trigger backfill.
+    // The backfill is heavy compute (up to 60 months from Binance), so only
+    // the admin may trigger it; anyone else gets what is stored.
+    if (candles.length < 10 && startTime && (await requireAdmin()).ok) {
       const monthsNeeded = Math.ceil(
         (Date.now() - startTime) / (30 * 24 * 60 * 60 * 1000)
       );
