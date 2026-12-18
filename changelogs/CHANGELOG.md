@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security: dependency fixes for the open Dependabot alerts
+- **Runtime:** `mongoose` 9.11.1 to 9.13.1 and the `mongodb` driver 7.7.0 to 7.9.1, which close the critical SRV redirect, the timeout reply leak, the OIDC host check, and the mongoose filter and projection bypasses. `fast-xml-parser` 5.11.1 to 5.12.1 (two denial of service alerts).
+- **Development only:** `vite` 8.3.3 to 8.3.8 (network-exposed dev server) and `cross-spawn` 7.0.6 to 7.1.1 (Windows command injection) through `overrides` in `package.json`, `minimatch` 11.0.9 under `typescript-eslint`.
+- Versions chosen at least about two weeks old where a fixed one existed. Dependabot PRs #170 and #172 are closed, #187 overlaps.
+
 ### Fixed: the calibration E2E test passes for an admin on an empty database
 - **Why:** the local E2E pass of 2026-11-29 ran as the admin for the first time since the admin tier (PR #218). `e2e/calibration.spec.ts` expected the coverage header, which the page renders only when resolved outcomes exist. CI never ran the test because its user is not the admin.
 - **What:** the test now accepts the coverage header or the empty state. No application code changed.
