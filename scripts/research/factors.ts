@@ -858,8 +858,10 @@ function varianceRatioSeries(candles: CandleRow[], window: number, q: number): F
  *
  * The banded analogue of order-flow imbalance (Cont, Kukanov and Stoikov 2014),
  * whose result is that price changes are approximately linear in flow scaled by
- * depth. True OFI needs best-quote updates, which do not exist for UM futures
- * (`bookTicker` serves no files), so this is explicitly a banded proxy.
+ * depth. True OFI needs best-quote updates. UM futures publish them as
+ * `bookTicker` files only from 2023-05-16 to 2024-03-30 (bucket listed
+ * 2026-10-07; the 404s of 2026-09-20 were probes outside that window), not
+ * over this dataset's span, so this is explicitly a banded proxy.
  *
  * No reconstruction of each side is needed. With `N` the notional on both sides
  * and `I` the imbalance, `bid - ask = N * I` identically, so
