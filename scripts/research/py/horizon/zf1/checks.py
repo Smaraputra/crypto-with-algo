@@ -1,5 +1,14 @@
-"""The return-free checks of horizon-zf1 (stage A on lock draft 4, section 3; Part A0 on lock draft 12): C1, C2, C3, C4,
-C6, C7 and C9.
+"""The return-free checks of horizon-zf1 (stage A on lock draft 4, section 3; Part A0 on lock draft 12): C1, C1 (fold
+manifest and markets.json), C2, C3, C4, C6, C7 and C9.
+
+C1 (fold manifest and markets.json), command `foldmarkets` (lock draft 21, section 3, row C1): the
+`rows_size_price_mismatch` of every day of the fold manifest and `supported_price_decimals + supported_size_decimals`
+of every perp market of `markets.json`. It reads no day file. It has its own manifest reader,
+`read_manifest_as_fold_does`, because the C1 text asks for what the fold's own reader does
+(`lighter/fold_trades.read_manifest`): the last line per date wins, and a blank or malformed line is skipped and
+counted. `data.read_fold_manifest` stops on a malformed line, which is right for C11 and the run and is not what C1
+says. This reader also differs from both of those readers in two ways: it is strict about the form of `date` (an ISO
+date as `dt.date.isoformat()` writes it), and it reads no field of a line outside FIRST_DAY to HARD_LAST.
 
 Part A0 (lock draft 12) adds three checks that read the event clock and the fee class of `fields.py`: `types` (the
 trigger of C3), `clocknull` (the population part of C4) and the rewritten `accounts` (C7). They need the sets file,
@@ -1712,4 +1721,201 @@ def check_copy(
         "bytes_differ": bytes_diff,
         "sha256_differ": sha_diff,
         "manifest": manifest,
+    }
+
+
+# ---------------------------------------------------------------- C1, the fold manifest and markets.json
+
+DECIMAL_SUM_EXPECTED = 6
+
+
+@dataclass(frozen=True)
+class ManifestRead:
+    """What `read_manifest_as_fold_does` found: the counts of the lines it skipped or dropped, the number of lines that
+    replaced an earlier line of the same date, and the kept line of every date from FIRST_DAY to HARD_LAST."""
+
+    blank_lines: int
+    malformed_lines: int
+    lines_before_first_day: int
+    lines_after_hard_last: int
+    repeated_dates: int
+    entries: dict[dt.date, Mapping[str, Any]]
+
+
+def _manifest_line(line: str) -> tuple[Mapping[str, Any], dt.date] | None:
+    """The parsed line and its date, or None for a line that is not a JSON object with a `date` written as an ISO date
+    (`dt.date.isoformat()` form). No field other than `date` is read."""
+    try:
+        record = json.loads(line)
+    except (ValueError, RecursionError):
+        # CHOICE: any ValueError (a JSON error and the integer-digit limit alike) and a RecursionError (a deeply nested
+        # line) make a line malformed, as the brief says: nothing that a line holds stops the check.
+        return None
+    if not isinstance(record, dict):
+        return None
+    text = record.get("date")
+    if not isinstance(text, str):
+        return None
+    try:
+        day = dt.date.fromisoformat(text)
+    except ValueError:
+        return None
+    if day.isoformat() != text:
+        # `fromisoformat` takes `20250117` and week dates: only the plain `YYYY-MM-DD` form is a date here
+        return None
+    return record, day
+
+
+def read_manifest_as_fold_does(raw: bytes, name: str) -> ManifestRead:
+    """Read the bytes of the fold manifest as the fold's own reader (`lighter/fold_trades.read_manifest`) does: a blank
+    line or a line that is not JSON, not an object or has no usable `date` is skipped, and the last line of a date wins.
+    Differences from that reader, both stated by the research lead beside the record (runbook step S14): a `date` must
+    be a string in the exact `YYYY-MM-DD` form (the fold's reader takes any date it can parse), and a line before
+    FIRST_DAY or after HARD_LAST is counted and dropped with none of its other fields read.
+
+    `data.read_fold_manifest` is not used because it refuses a malformed line, which is right for C11 and the run (a
+    stop) and is not what check C1 says. A UTF-8 decode error is a DataError that names the file `name` and nothing of
+    its bytes."""
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise DataError(f"fold manifest {name} is not UTF-8 text") from None
+    blank = malformed = before = after = repeated = 0
+    entries: dict[dt.date, Mapping[str, Any]] = {}
+    for line in text.splitlines():
+        if not line.strip():
+            blank += 1
+            continue
+        parsed = _manifest_line(line)
+        if parsed is None:
+            malformed += 1
+            continue
+        record, day = parsed
+        if day < data.FIRST_DAY:
+            before += 1
+            continue
+        if day > data.HARD_LAST:
+            after += 1
+            continue
+        if day in entries:
+            repeated += 1
+        entries[day] = record
+    return ManifestRead(
+        blank_lines=blank,
+        malformed_lines=malformed,
+        lines_before_first_day=before,
+        lines_after_hard_last=after,
+        repeated_dates=repeated,
+        entries=entries,
+    )
+
+
+def _plain_count(value: object) -> int | None:
+    """The value when it is an int that is not a bool and is at least 0, else None. `3.0` and `"3"` are not counts."""
+    # CHOICE: `type(value) is int` is the test for "an int and not a bool" (as `run._plain_int`), so a float such as
+    # `3.0`, a string, a bool and any int subclass are bad, and a huge int is good.
+    return value if type(value) is int and value >= 0 else None
+
+
+def check_fold_manifest_and_markets(
+    manifest_path: Path | str, manifest_sha256: str, markets_path: Path | str, markets_sha256: str
+) -> dict[str, Any]:
+    """Check C1, the fold manifest and markets.json (lock draft 21, section 3, row C1). Reads no day file.
+
+    From the fold manifest (hashed whole against `manifest_sha256`): per day of FIRST_DAY to HARD_LAST, the kept line
+    (the last line of the date) and its `rows_size_price_mismatch`, which must be an int that is not a bool and is at
+    least 0. A day with no line goes in `days_without_line`, a day with a bad value in `days_bad_value` (the value is
+    never written), and a day with a value above 0 in `days_mismatch_above_zero` as `{"date", "rows"}`. From
+    `markets.json` (hashed against `markets_sha256`, read twice): per perp market in market id order, the sum of
+    `supported_price_decimals` and `supported_size_decimals`, counted in `decimal_sums` when both are good ints. A perp
+    market with a field that is missing or bad, or with a sum other than DECIMAL_SUM_EXPECTED, goes in
+    `perp_markets_off` (a bad field is written as null, never its value).
+
+    `fold_and_markets_clean` is true exactly when `days_without_line`, `days_bad_value`, `days_mismatch_above_zero` and
+    `perp_markets_off` are all empty and `malformed_lines` is 0. It does not judge the type of `usdc_amount` or the
+    footer null counts of `size`, `price` and `usdc_amount` (the record of `schema`): the research lead reads those
+    beside it and states the three triggers together in the lock draft of runbook step S14.
+
+    A DataError text holds file names and fixed words only."""
+    manifest_given = manifest_sha256.strip().lower()
+    markets_given = markets_sha256.strip().lower()
+    manifest_file = data.resolve_metadata_file(manifest_path, "fold manifest")
+    manifest_raw = manifest_file.read_bytes()
+    if data.sha256_bytes(manifest_raw) != manifest_given:
+        raise DataError("the fold manifest differs from the given sha256")
+    markets_file = data.resolve_metadata_file(markets_path, "markets file")
+    if data.sha256_bytes(markets_file.read_bytes()) != markets_given:
+        raise DataError("markets.json differs from the given sha256")
+    # CHOICE: both files are hashed against their given sha256 before either is parsed (the brief orders each hash
+    # before its own parse and leaves the order between the two files open), the manifest first.
+    manifest = read_manifest_as_fold_does(manifest_raw, manifest_file.name)
+    del manifest_raw
+    markets, markets_read_sha = data.read_markets(markets_path)
+    if markets_read_sha != markets_given:
+        raise DataError("markets.json changed between reads")
+
+    days = data.day_range(data.FIRST_DAY, data.HARD_LAST)
+    days_without_line: list[str] = []
+    days_bad_value: list[str] = []
+    days_mismatch_above_zero: list[dict[str, Any]] = []
+    mismatch_total = 0
+    for day in days:
+        record = manifest.entries.get(day)
+        if record is None:
+            days_without_line.append(day.isoformat())
+            continue
+        value = _plain_count(record.get("rows_size_price_mismatch"))
+        if value is None:
+            days_bad_value.append(day.isoformat())
+            continue
+        mismatch_total += value
+        if value > 0:
+            days_mismatch_above_zero.append({"date": day.isoformat(), "rows": value})
+
+    # `perp_market_ids` first: it refuses an entry without a market id, a non-integer id and a repeated id, so the entry
+    # map below is built from entries that are known to be sound
+    perp_ids = sorted(data.perp_market_ids(markets))
+    by_id = {int(entry["market_id"]): entry for entry in markets["order_books"]}
+    sums: Counter[int] = Counter()
+    perp_markets_off: list[dict[str, Any]] = []
+    for market_id in perp_ids:
+        entry = by_id[market_id]
+        price_decimals = _plain_count(entry.get("supported_price_decimals"))
+        size_decimals = _plain_count(entry.get("supported_size_decimals"))
+        decimal_sum = None if price_decimals is None or size_decimals is None else price_decimals + size_decimals
+        if decimal_sum is not None:
+            sums[decimal_sum] += 1
+        if decimal_sum != DECIMAL_SUM_EXPECTED:
+            symbol = entry.get("symbol")
+            perp_markets_off.append(
+                {
+                    "market_id": market_id,
+                    "symbol": symbol if isinstance(symbol, str) else None,
+                    "price_decimals": price_decimals,
+                    "size_decimals": size_decimals,
+                }
+            )
+
+    # CHOICE: a day with no line and a malformed line make the flag false although the lock's failure column names
+    # neither: a missing or unreadable line cannot show that rule 10 (a) holds.
+    clean = not (days_without_line or days_bad_value or days_mismatch_above_zero or perp_markets_off) and (
+        manifest.malformed_lines == 0
+    )
+    return {
+        "manifest_sha256": manifest_given,
+        "blank_lines": manifest.blank_lines,
+        "malformed_lines": manifest.malformed_lines,
+        "lines_before_first_day": manifest.lines_before_first_day,
+        "lines_after_hard_last": manifest.lines_after_hard_last,
+        "repeated_dates": manifest.repeated_dates,
+        "days_in_range": len(days),
+        "days_without_line": days_without_line,
+        "days_bad_value": days_bad_value,
+        "mismatch_total": mismatch_total,
+        "days_mismatch_above_zero": days_mismatch_above_zero,
+        "markets_sha256": markets_given,
+        "perp_markets": len(perp_ids),
+        "decimal_sums": {str(total): sums[total] for total in sorted(sums)},
+        "perp_markets_off": perp_markets_off,
+        "fold_and_markets_clean": clean,
     }

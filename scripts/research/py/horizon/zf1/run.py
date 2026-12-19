@@ -1,7 +1,11 @@
 """Command line of horizon-zf1: stage A (checks, spread record) and stage B (density record, share table).
 
-Subcommands of stage A: `schema` (C1), `fees` (C2 and C3's descriptive figures), `clock` (C4 and C6), `types` (the
-trigger of C3), `clocknull` (the population part of C4), `accounts` (C7), `copy` (C9), `spread` (C11).
+Subcommands of stage A: `schema` (C1), `foldmarkets` (C1, the fold manifest and markets.json), `fees` (C2 and C3's
+descriptive figures), `clock` (C4 and C6), `types` (the trigger of C3), `clocknull` (the population part of C4),
+`accounts` (C7), `copy` (C9), `spread` (C11).
+`foldmarkets` takes `--manifest`, `--manifest-sha256`, `--markets`, `--markets-sha256` and `--out`, all required. It has
+no `--days` and no `--archive-root`: it reads no day file, and it exits 0 whatever its `fold_and_markets_clean` reads
+(the research lead reads the flag).
 `spread` requires `--excluded-months`: the text `NONE` for no month, otherwise `YYYY-MM` months separated by commas
 (the months of checks C4 and C7). An empty item, a repeated month, `NONE` mixed with months or a malformed month is a
 DataError (exit code 2), and a missing option is argparse's usage error (exit code 2).
@@ -130,6 +134,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="horizon.zf1.run", description=__doc__.splitlines()[0])
     subs = parser.add_subparsers(dest="command", required=True)
     _common(subs.add_parser("schema", help="C1: footer schema and null counts"))
+    fm = subs.add_parser("foldmarkets", help="C1: the fold manifest and markets.json")
+    fm.add_argument("--manifest", required=True, type=Path)
+    fm.add_argument("--manifest-sha256", required=True)
+    fm.add_argument("--markets", required=True, type=Path)
+    fm.add_argument("--markets-sha256", required=True)
+    fm.add_argument("--out", required=True, type=Path)
     for name, text in (
         ("fees", "C2 and C3: fee values and class stability (descriptive)"),
         ("clock", "C4 and C6: clock and taker orders"),
@@ -609,6 +619,24 @@ def _run_pattern(args: argparse.Namespace) -> int:
     return 0
 
 
+def _run_foldmarkets(args: argparse.Namespace) -> int:
+    """C1, the fold manifest and markets.json. It reads no day file and exits 0 whatever the flag
+    `fold_and_markets_clean` reads: the research lead reads it."""
+    manifest_sha = args.manifest_sha256.strip().lower()
+    markets_sha = args.markets_sha256.strip().lower()
+    result = checks.check_fold_manifest_and_markets(args.manifest, manifest_sha, args.markets, markets_sha)
+    # CHOICE: the two file names are written under `manifest_file` and `markets_file`, the keys that `spread.py` uses in
+    # its record's arguments, as base names only. The brief leaves the two keys open.
+    arguments = {
+        "manifest_file": args.manifest.name,
+        "manifest_sha256": manifest_sha,
+        "markets_file": args.markets.name,
+        "markets_sha256": markets_sha,
+    }
+    _emit(args.out, _envelope("C1", arguments, result))
+    return 0
+
+
 def run(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.command in FIELD_COMMANDS:
@@ -619,6 +647,8 @@ def run(argv: Sequence[str] | None = None) -> int:
         return _run_pattern(args)
     if args.command == "share":
         return _run_share(args)
+    if args.command == "foldmarkets":
+        return _run_foldmarkets(args)
     days = data.parse_days(args.days)
     arguments = {"days": f"{days[0].isoformat()}:{days[-1].isoformat()}"}
     if args.command == "schema":

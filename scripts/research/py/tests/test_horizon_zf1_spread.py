@@ -491,7 +491,8 @@ def test_the_command_set_is_stage_a_part_a2_and_part_c_only() -> None:
     parser = run.build_parser()
     sub = next(a for a in parser._actions if getattr(a, "choices", None))
     assert set(sub.choices) == {
-        "schema", "fees", "clock", "types", "clocknull", "accounts", "copy", "spread", "density", "share", "pattern",
+        "schema", "foldmarkets", "fees", "clock", "types", "clocknull", "accounts", "copy", "spread", "density",
+        "share", "pattern",
     }  # fmt: skip
     for banned in ("run", "dry-run"):
         with pytest.raises(SystemExit):
