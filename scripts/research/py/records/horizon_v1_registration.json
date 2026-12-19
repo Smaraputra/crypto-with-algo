@@ -1,0 +1,88 @@
+{
+  "lock_digest": "b76975d4a038de11cceead4683a7ac0ae6af04aeeb2a784bbe8dd290c14809d5",
+  "data_sha256": "4cd21ea2343e956f6b85de2f08d4dcb63ff194e2a5498ebcbebff4136ecda7ad",
+  "judge_first": "2022-05-01",
+  "judge_last": "2026-06-29",
+  "n": 1521,
+  "trials": {
+    "M": {
+      "k_spells": 30,
+      "high_days": 328,
+      "position_changes": 60,
+      "days_without_reading": 6
+    },
+    "F": {
+      "k_spells": 97,
+      "high_days": 204,
+      "position_changes": 194,
+      "days_without_reading": 6
+    }
+  },
+  "ledger_ids": {
+    "M": "horizon-v1",
+    "F": "horizon-v1-flag"
+  },
+  "manifest_sha256": "c3ffcd5937edb06fae0bb1b762fd7e0967def12a0e3cb7fa516ecd461ad73249",
+  "repair_log_sha256": "e1b963f21ebf784433425dfcdeb608ea9339e9a8890079d62ea0dcbe205be7cc",
+  "repair2_log_sha256": "4094468af3897a501584f8a400457e45c9a3f324a86a0f27a3d9214b08d208ad",
+  "check_output_sha256": {
+    "trust_run_3": {
+      "run": "e2-trust-runs-3/65116cbfaba5dd4f398b01d71facb34f2f4cd2f1/runs/20261218T193119Z-1864901",
+      "files": {
+        "out/T1.json": "023c18d2088356104b6d4fd492be2298e9e61d0759f8aa115964bd488b701237",
+        "out/T10.json": "a972839db9970953f0432b103a0f17df4d3017d6d572171055eba0afa4f2ac57",
+        "out/T2.json": "a3adb19e63abcbfeb13f840ef8ceaf6cc6d00bbe93cf0bb9058b8f4fbb83fc35",
+        "out/T3.json": "3467500cafe9dae07078a63d75624cb801980bd491ab000fdfded2532593c3db",
+        "out/T4.json": "7cbe34c2100277916cf6937547a7d057f06e9841d4b2acb917b998510d630707",
+        "out/T5.json": "64b0c817142a80eac4a39209803485b4899ff357d02f6338b768e4260c63e960",
+        "out/T6.json": "1e338dc5f05a608be5d88a7a64e4ce6fa3f2eb894154945e7e6c24129636ec29",
+        "out/T6b.json": "05795b08de7acd8c798a85932505d84f8c178914f11c888b053f20be05ea8708",
+        "out/T7.json": "efa69c6c130edbdcf545a410b250c5da2462c3de20605933672626c0a160d119",
+        "out/T8.json": "e0ff9bb28e4bf7088dbd8a14ca634a4e778b328216db20db3ddadd77d14072ba",
+        "out/T9.json": "d503723565ec28478f22c9acbf85b80b7940741c223a41bd7fa18964eea40150",
+        "trust.out": "75d466dec65860f6d21eba74f8988e296a42b40d959f35a74597ebbd83760051"
+      }
+    },
+    "t8_trades_check": {
+      "run": "20261218T174541Z-1853712",
+      "rule_sha256": "9605acec16df28e475f096dd151430d30ffc2cf8a39be33cc5b34de43b67d6f9",
+      "files": {
+        "out/t8-trades-check.json": "2dbee4da10d7f09c7a2c5419576f1b5582a8eb54ec0c483da93b155d3f680b9b"
+      }
+    },
+    "checks_b": {
+      "commit": "6159587de74281d6811e4b84c0d397838ecdcbf8",
+      "lock_digest": "bfe2a6199fd376bd894341e05af5d6d528c47f7269f8959a8ca8a3bb43b3e9ef",
+      "files": {
+        "data-check.json": "69527f138aeeec216a1deb46be3ce20f41c7a73c66d137dfba91acfc96e5413c",
+        "count.json": "462c878f6ba20175f3ce2c44ae602d8013dfb0c7db71c4a4e70ad495b4bab7b2",
+        "coverage.json": "07a2f09c934152ff100fa1ca8cdb8b532a3e8660ce8291149af1deb5251b649b"
+      }
+    }
+  },
+  "explained_differences": [
+    {
+      "list": ".superpowers/research/reports/2026-12-18 E2 trust differences for the owner.md",
+      "sha256": "31049157d1cf7d5a7f868a9a852ea2edbcd6728a80c7c4ce8bbf2680c8c0d151",
+      "owner": "Approve 371, check 7 first (Recommended)",
+      "relayed": "2026-12-18T17:35Z",
+      "rows": "240 repair rows (T6 200, T6b 40, all named in repair-log.json) and 131 T8 bars that cannot reach the result. The 7 bars of XRPUSDT 2020-01-16 and 17 and BTCUSDT 2023-11-10 were checked against archive trades (rule 9605acec, output 2dbee4da) and repaired by repair 2"
+    },
+    {
+      "list": ".superpowers/research/reports/2026-12-18 E2 trust run 3 differences for the owner.md",
+      "sha256": "99cf24ca079961da105946bdb9291bb5476e9c695a12570a20025720e6a7a6a8",
+      "owner": "Approve 23 plus 4 (Recommended)",
+      "relayed": "2026-12-19T04:31:09Z",
+      "rows": "23 5m rows explained by repair 2 (T6), and 4 XRPUSDT 1h and 1d rows of 2020 that no check compares with a reference (gate 202 note 10). The 3 BTCUSDT 1h and 1d rows of repair 2 are unchanged and not listed"
+    }
+  ],
+  "signature": {
+    "date": "2026-12-19",
+    "digest": "b76975d4a038de11cceead4683a7ac0ae6af04aeeb2a784bbe8dd290c14809d5",
+    "answer": "Sign draft 20 (Recommended)",
+    "recorded": "the owner's answer to the question relayed by the coordinator, recorded in its seat between 2026-12-19T07:27:09Z and 07:27:43Z",
+    "draft_sha256": "1903a942253e194e423fab8aabd617d0684ee6a4a36686976e491f17c55dd436",
+    "code_commit": "237e2a38644b1ecb5bf0aa85a0b394380748e0d4"
+  },
+  "amendments": []
+}
