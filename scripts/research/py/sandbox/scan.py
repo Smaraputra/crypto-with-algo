@@ -197,6 +197,11 @@ PLANNED_BRIEFS: dict[str, int] = {
     # nominate. No scan reads them and `STUDIES` holds no key of this name, so they are a held count.
     "pm1_positioning_module": 13,
     "pm1_positioning_module_unrun": 12,
+    # AS1's 425 (brief `AS1-activity-states-draft7.md`, "Charged count: 425, study key as1_activity_states": a
+    # cross-sectional book study on XS2's engine with the activity signals `avol`, `ats` and `vret`, all three kept by
+    # its Stage 0 rule). Counted from the owner's approval of 2026-12-19 ("Approve draft 7 (Recommended)"). When its
+    # study registers, this entry moves to `STUDIES`.
+    "as1_activity_states": 425,
 }
 
 
