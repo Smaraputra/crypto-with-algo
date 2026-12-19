@@ -41,6 +41,7 @@ from typing import Any
 
 import numpy as np
 
+from sandbox import EXPLORE_END_MS
 from sandbox.bars import parse_archive_time
 from sandbox.checks.c1m_coverage import (
     DAY_MS,
@@ -49,6 +50,7 @@ from sandbox.checks.c1m_coverage import (
     is_cut_row,
     is_name_line,
     month_day_counts,
+    period_start_ms,
     plan_pull,
     unique_on_grid,
 )
@@ -522,12 +524,30 @@ def _refuse_repeated_keys(plan: PullPlan) -> None:
     `plan_pull` judges each `(period, key)` on its own, so a key listed under 2024-12 and again under 2025-01 would be
     counted as not opened for the second listing and still be opened for the first. Every such key is a key that
     appears twice in the whole manifest, so one count over the manifest covers a key of an opened entry that is also
-    listed under a sealed period, and a key listed under two symbols. The text names no key, symbol or period.
+    listed under a sealed period, and a key listed under two symbols.
+
+    This check reads the manifest a second time, so a manifest changed between `plan_pull` and here could list a key
+    once under a sealed period while the plan, built from the first read, still opens it. Each `(symbol, key)` the plan
+    opens must therefore be listed in this read under the same symbol and under a period that starts before the end of
+    exploration, and under no period at or after it. The texts name no key, symbol or period.
     """
     pull = open_pull(plan.directory)
     listed = Counter(key for pairs in pull.files.values() for _period, key in pairs)
     if any(times > 1 for times in listed.values()):
         raise BadInput("the manifest lists a key more than once")
+    planned = {(symbol, key) for symbol, pairs in plan.entries.items() for key, _rows in pairs}
+    early: set[tuple[str, str]] = set()
+    sealed: set[str] = set()
+    for symbol, pairs in pull.files.items():
+        for period, key in pairs:
+            if period_start_ms(period) >= EXPLORE_END_MS:
+                sealed.add(key)
+            else:
+                early.add((symbol, key))
+    if any(key in sealed for _symbol, key in planned):
+        raise BadInput("a key the plan opens is listed under a sealed period")
+    if not planned <= early:
+        raise BadInput("a key the plan opens is not listed under an earlier period of its symbol")
 
 
 def _report_setup_error(exc: Exception) -> None:

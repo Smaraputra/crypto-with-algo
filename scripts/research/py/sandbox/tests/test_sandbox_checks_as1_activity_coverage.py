@@ -18,7 +18,7 @@ import stat
 import zipfile
 from collections import Counter
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -702,6 +702,51 @@ def test_9_a_key_listed_twice_in_the_manifest_is_refused_before_any_archive_is_o
     run = run_count(capsys, pulls, base / "out", write_classes(base / "c.json"))
     assert (run.code, run.stdout) == (2, "")
     assert run.stderr.strip() == "bad input: the manifest lists a key more than once"
+    assert _Recorder.opened == []
+    assert not run.out.exists()
+    for text in (BTC, ETH, "2024", "2025", "data/"):  # no key, symbol or period is named
+        assert text not in run.stderr
+
+
+@pytest.mark.parametrize(
+    ("kind", "refusal"),
+    [
+        ("moved_to_a_sealed_period", "a key the plan opens is listed under a sealed period"),
+        ("moved_to_another_symbol", "a key the plan opens is not listed under an earlier period of its symbol"),
+        ("dropped", "a key the plan opens is not listed under an earlier period of its symbol"),
+    ],
+)
+def test_9_a_manifest_changed_after_the_plan_is_refused_before_any_archive_is_opened(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str, refusal: str
+) -> None:
+    """The check of repeated keys reads the manifest a second time, and a key the plan opens must be listed there too.
+
+    The second read is replaced by one where the key of the 2024-12 file is listed once only: under 2025-01, under
+    another symbol, or not at all. No key is listed twice, so only the comparison with the plan can refuse it.
+    """
+    base = tmp_path / kind
+    base.mkdir()
+    december = F(BTC, "2024-12", kline_text([krow(ms(2024, 12, 31))]))
+    january = F(BTC, "2024-01", kline_text([krow(ms(2024, 1, 1))]))
+    pulls = build_tree(base, [december, january])
+    moved = file_key(december)
+    first_read = as1.open_pull
+
+    def second_read(directory: str | Path) -> Any:
+        pull = first_read(directory)
+        files = {symbol: tuple(p for p in pairs if p[1] != moved) for symbol, pairs in pull.files.items()}
+        if kind == "moved_to_a_sealed_period":
+            files[BTC] += (("2025-01", moved),)
+        elif kind == "moved_to_another_symbol":
+            files[ETH] = (("2024-12", moved),)
+        return replace(pull, files=files)
+
+    monkeypatch.setattr(as1, "open_pull", second_read)
+    _Recorder.opened = []
+    monkeypatch.setattr(zipfile, "ZipFile", _Recorder)
+    run = run_count(capsys, pulls, base / "out", write_classes(base / "c.json"))
+    assert (run.code, run.stdout) == (2, "")
+    assert run.stderr.strip() == f"bad input: {refusal}"
     assert _Recorder.opened == []
     assert not run.out.exists()
     for text in (BTC, ETH, "2024", "2025", "data/"):  # no key, symbol or period is named
@@ -1640,28 +1685,41 @@ def test_17_each_input_is_read_once_and_hashed_from_the_bytes_that_were_parsed(
 def test_17_two_zero_trade_days_cost_one_symbol_its_ats_input_through_count_and_rule(
     capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
-    """A swap of the ats column with the avol or the vret column in the loader would change every verdict below."""
+    """A swap of the ats column with the avol or the vret column in the loader would change every verdict below.
+
+    Every symbol has 25 bar days in each month from 2021-10 to 2024-12, so avol and vret meet the rule from the latest
+    first month allowed and enter Stage 1. The two zero-trade days of BTCUSDT in 2024-12 take one symbol from the ats
+    input of the last month only, and that alone leaves ats with no first usable month.
+    """
     extras = [f"X{i:02d}USDT" for i in range(40)]
     symbols = [*REQUIRED_COINS, *extras]
     assert len(symbols) == 50
+    months = [f"{year}-{number:02d}" for year in range(2021, 2025) for number in range(1, 13)]
+    months = [month for month in months if month >= "2021-10"]
+    assert (months[0], months[-1], len(months)) == ("2021-10", "2024-12", 39)
     files: list[F] = []
     for symbol in symbols:
         rows = {}
-        for day in range(1, 26):
-            t = ms(2024, 12, day)
-            two_zero_trade_days = symbol == BTC and day in (3, 4)
-            rows[t] = krow(t, n="0" if two_zero_trade_days else "7")
+        for month in months:
+            for day in range(1, 26):
+                t = ms(int(month[:4]), int(month[5:]), day)
+                two_zero_trade_days = symbol == BTC and month == "2024-12" and day in (3, 4)
+                rows[t] = krow(t, n="0" if two_zero_trade_days else "7")
         files += monthly_files(symbol, rows)
     counted = go(capsys, tmp_path, files, extra_kept=extras, name="ats_input")
     assert counted.code == 0, counted.stderr
-    assert counted.months(BTC)["2024-12"] == (25, 25, 23, 25)  # bar, avol, ats, vret days
+    btc = counted.months(BTC)
+    assert btc["2024-12"] == (25, 25, 23, 25)  # bar, avol, ats, vret days
+    assert all(btc[month] == (25, 25, 25, 25) for month in months[:-1])
     assert counted.months(ETH)["2024-12"] == (25, 25, 25, 25)
     monthly = {
         r["month"]: (int(r["symbolsWithBars"]), int(r["avolInput"]), int(r["atsInput"]), int(r["vretInput"]))
         for r in counted.table("monthly.csv")
     }
     assert monthly["2024-12"] == (50, 50, 49, 50)  # 23 usable days of 25 leave two unusable, the rule allows one
-    assert all(v == (0, 0, 0, 0) for m, v in monthly.items() if m != "2024-12")
+    assert all(monthly[month] == (50, 50, 50, 50) for month in months[:-1])
+    assert all(v == (0, 0, 0, 0) for m, v in monthly.items() if m not in months)
+    assert any(m < "2021-10" for m in monthly)  # the months before the first file are in the table, empty
     verdict_file = tmp_path / "ats_input_verdict.json"
     run = run_rule(capsys, counted.out, tmp_path / "ats_input" / "classes.json", verdict_file)
     assert run.code == 0, run.stderr
@@ -1673,24 +1731,20 @@ def test_17_two_zero_trade_days_cost_one_symbol_its_ats_input_through_count_and_
         "atsInput": 49,
         "vretInput": 50,
     }
-    # avol and vret meet the rule in 2024-12 only (a month with no symbol has no input, so the floor fails before it),
-    # and ats misses the floor of 50 by one symbol in the last month, so it has no first usable month at all.
+    # avol and vret meet the rule in every month from 2021-10 (a month with no symbol has no input, so the floor fails
+    # before it) and enter with no month made unusable. ats misses the floor of 50 by one symbol in the last month, so
+    # it has no first usable month at all and leaves alone.
     for signal in ("avol", "vret"):
-        assert document["signals"][signal] == {
-            "enters": False,
-            "reason": REASON_LATE,
-            "firstMonth": "2024-12",
-            "masked": [],
-        }
+        assert document["signals"][signal] == {"enters": True, "reason": None, "firstMonth": "2021-10", "masked": []}
     ats = document["signals"]["ats"]
     assert ats == {"enters": False, "reason": REASON_NO_MONTH, "firstMonth": None, "masked": []}
-    assert run.stdout.splitlines()[:5] == [
-        f"avol: leaves Stage 1 ({REASON_LATE}), F_s 2024-12",
+    assert run.stdout.splitlines()[:4] == [
+        "avol: enters Stage 1, F_s 2021-10, months made unusable 0: none",
         f"ats: leaves Stage 1 ({REASON_NO_MONTH}), F_s none",
-        f"vret: leaves Stage 1 ({REASON_LATE}), F_s 2024-12",
-        "signals entering: none",
-        CLOSED,
+        "vret: enters Stage 1, F_s 2021-10, months made unusable 0: none",
+        "signals entering: avol, vret",
     ]
+    assert CLOSED not in run.stdout
 
 
 def test_17_rule_ignores_symbols_outside_the_classes_file(capsys: pytest.CaptureFixture[str], tmp_path: Path) -> None:
