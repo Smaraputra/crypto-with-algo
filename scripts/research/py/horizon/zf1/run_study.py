@@ -1,4 +1,4 @@
-"""The command `run` of horizon-zf1 (Part D2b, lock draft 16, rules 2, 7, 8, 9 and 12), run as
+"""The command `run` of horizon-zf1 (Part D2b, lock draft 21, rules 2, 7, 8, 9 and 12), run as
 `python -m horizon.zf1.run_study`. It is the one real run of the study: it checks the registration anchor, makes the
 return-free pass and the priced passes, judges the registered legs, builds the reported views, renders the result record
 in memory, writes the mark and then the result record, once.
@@ -406,8 +406,8 @@ def _read_spread(
     """`(S_star_kv, S_kv)` of the rows with a measured spread, from the bytes read once and hashed."""
     raw = data.resolve_metadata_file(args.spread_record, "spread record").read_bytes()
     if data.sha256_bytes(raw) != sha:
-        # CHOICE: rule 9 item 3 lists a differing spread sha256 as a stop. Here it is a refusal (exit 2, stage
-        # `anchor`): it is found before any statistic either way.
+        # Rule 9 item 3 of lock draft 21: a spread record whose sha256 differs from the anchor is found by a refusal
+        # of rule 12 (exit 2, stage `anchor`), so the command refuses instead of stopping.
         raise StudyStop("the spread record differs from the anchor")
     record = _load_bytes(raw, "spread record")
     del raw
@@ -976,9 +976,8 @@ def attempt_summary(folder: str | os.PathLike[str]) -> dict[str, int]:
 def _execute(args: argparse.Namespace, state: _State) -> int:
     _open_attempts(state, Path(args.output))
     assert state.fd is not None
-    # CHOICE: a refusal for the lock or for a torn last line (above) writes no start line, a difference from rule 12
-    # ("Every invocation of the command run, a refused one included, writes a start line"): a start line written
-    # beside a running first run would fall between its start and its mark.
+    # Rule 12 of lock draft 21: the four refusals of `_open_attempts` (the file cannot be opened, its last byte
+    # cannot be checked, the lock is held, the last line is torn) come before the start line and write nothing.
     _append(state.fd, {"kind": "start", "utc": _utc_now(), "study": STUDY})
     state.started = True
     frozen = _refusals(args, state)

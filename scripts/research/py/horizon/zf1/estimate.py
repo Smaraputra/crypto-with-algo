@@ -688,8 +688,8 @@ def market_estimates(sums: Sums, s_ref: float, kept_weeks: Iterable[int], leg: s
 def at_or_above_line(market_results: Iterable[MarketEstimate]) -> LineCount:
     """Rule 10: the markets whose view used at least two weeks and whose scaled `h` is at or above `LINE`, and beside
     it the markets whose scaled `h` is n/a."""
-    # CHOICE: the n/a count is the markets whose scaled `h` is n/a (fewer than two weeks, or not finite), as the text
-    # says "the n/a markets are given as a count beside it". The brief names only the fewer-than-two-weeks markets.
+    # Rule 10 of lock draft 21: the n/a count is the markets of the judged sums whose scaled `h` is n/a (fewer than
+    # two weeks, or not finite). An eligible market with no judged `Z` or `P` unit is in neither count.
     at_or_above = 0
     na_count = 0
     for m in market_results:

@@ -17,9 +17,8 @@ a full ref name starting with `refs/heads/` or `refs/remotes/`, for example `ref
   the file and a NUL byte, then sha256), from the blobs of the commit and not from the working tree.
 - `code_signature_record_exists`: whether `scripts/research/py/records/horizon_f1_code_signature.json` is a blob of
   that commit.
-The text of rule 12 and of rule 13 item 3 (second bullet) says "two" f1 facts, while the anchor of rule 13 item 3 first
-bullet holds three (the digest, the head and whether the record exists). This command records all three, and the lead
-carries the difference of the text to the next lock errata draft.
+Rule 12 and rule 13 item 3 of lock draft 21 name three f1 facts (the digest, the head and whether the record exists),
+and this command records all three.
 
 MODES, exactly one:
 - `--anchor`: prints one JSON object on stdout, `{"code_signature_record_exists": ..., "head": ..., "lock_digest":
