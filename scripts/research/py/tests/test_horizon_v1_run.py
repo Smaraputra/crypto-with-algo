@@ -1097,8 +1097,10 @@ def test_register_check_refuses_every_placeholder_left_in_the_text(
     for pattern in lock.PLACEHOLDER_PATTERNS:
         monkeypatch.setattr(lock, "__doc__", FILLED_DOC + f"\n{pattern} left open>")
         assert _only_refusal(capsys, root) == [f"the lock text still holds the placeholder {pattern}"]
+    # Draft 18 filled the two signature placeholders of rule 2, the real text holds none and the ready root registers.
     monkeypatch.setattr(lock, "__doc__", ORIGINAL_DOC)
-    assert len(_only_refusal(capsys, root)) == 2
+    code, stdout, stderr = invoke(capsys, ["register-check"], root)
+    assert (code, stderr) == (0, "") and stdout.rstrip().endswith("REGISTERED: ok")
 
 
 def test_register_check_refuses_an_unfilled_data_sha256(

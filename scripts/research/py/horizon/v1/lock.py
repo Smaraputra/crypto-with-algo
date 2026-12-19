@@ -142,9 +142,23 @@ scripts/research/py/records/horizon_v1_result.json.
    - No record was found of a long stream's return conditioned on a daily volatility state with hysteresis. That is a
      search result, not a proof.
    - Sandbox output on these ten coins that splits price behaviour by a volatility state, in existence when this
-     text was signed: <LIST EACH OUTPUT BY RUN ID AND FILE, OR NONE>. Read before signing by: <SESSIONS AND THE OWNER
-     BY NAME, OR NOBODY>. By the owner's ruling of 2026-12-02 the sandbox atlas (M1 run A) withholds its split by
-     volatility tercile until this lock's result is committed.
+     text was signed: none that splits returns, trade results or episodes. One output splits a cost: CM1 run
+     cm1-20261214T001810Z (statement.md, tables.json, tables.md, hourly.csv, hours.csv and setup.json of the Mac
+     copy, counts.json on the research server, unopened, and the per-coin addendum
+     cm1-20261214T001810Z-per-coin-addendum.md beside them) gives the order-book execution cost of the ten coins,
+     and of rank groups, separately for calm hours and stressed hours (BTCUSDT's 1h range above its 95th
+     percentile over every hour from 2023-05-16 to 2024-03-30, 384 of 7,680 hours, of which 57 fall on the 15
+     sampled days on which the cost was measured). Handover 64 quotes the calm and stressed figures by rank group
+     and by coin in its entries of 2026-12-14 at 02:01Z and 07:01Z. Read before signing by: the research lead
+     (first read, alone, on 2026-12-14 from about 01:58 UTC), the coordinator (statement.md, whose twenty coin
+     lines carry each coin's hourly calm and stressed figures, checked at 02:02 UTC, and the addendum's hash at
+     07:13 UTC, when by its word it opened no coin row) and the owner, to whom the statement and the addendum
+     were sent through the coordinator that day. The eight files of the Mac copy (the six named above, check.json
+     and ranks.csv) went read-only to the coordinator and the audit seat on 2026-12-14. Handover 64, which every
+     seat reads, quotes the figures, so every seat is counted as exposed. By the owner's ruling of 2026-12-02 the
+     sandbox atlas (M1 run A, config
+     vol_split false) withholds its split by volatility tercile until this lock's result is committed. avol, ats
+     and vret were never computed.
    - 2025-01-01 to 2026-06-29, 545 judged days, lies in the span the owner sealed for the research sandbox on
      2026-12-02 (2025-01-01 to 2026-10-31). This lock reads those days under its own registration. Its result and its
      by-year view show something of 2025 and 2026 to the people who design sandbox studies. Every sealed read of the

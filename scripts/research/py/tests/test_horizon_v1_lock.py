@@ -714,8 +714,8 @@ def test_placeholder_problems_name_each_pattern() -> None:
         problems = lock.placeholder_problems(f"text {pattern} more text")
         assert problems == [f"the lock text still holds the placeholder {pattern}"]
     assert len(lock.placeholder_problems(" ".join(lock.PLACEHOLDER_PATTERNS))) == 4
-    # The real text of draft 17 holds two of the four (the two signature placeholders, filled at the signature).
-    assert len(lock.placeholder_problems()) == 2
+    # The real text of draft 18 holds none of the four (draft 18 filled the two signature placeholders of rule 2).
+    assert lock.placeholder_problems() == []
 
 
 def test_frozen_text_problems_look_at_two_patterns_and_two_constants() -> None:
