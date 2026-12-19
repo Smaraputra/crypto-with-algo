@@ -219,6 +219,14 @@ def cached_bars() -> Iterator[None]:
     patch.undo()
 
 
+@pytest.fixture(autouse=True)
+def data_sha256_unfilled(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Draft 17 fills lock.DATA_SHA256 with E2Xr2's datasetHash. The small exports here are not E2Xr2, so every test
+    runs under the condition it was written for (no value on record). `register_lock` and the tests of a filled value
+    set it themselves."""
+    monkeypatch.setattr(lock, "DATA_SHA256", None)
+
+
 @pytest.fixture
 def tiny_export(tmp_path: Path) -> Path:
     root = tmp_path / "tiny_export"
@@ -797,6 +805,9 @@ def test_count_refuses_on_the_unfrozen_text(
 ) -> None:
     out = tmp_path / "count.json"
     argv = ["count", "--data", big_export, "--out", out, "--trust", count_run.trust]
+    # Draft 17's text holds no `<TO BE FILLED`: the refusal is tested with the placeholder put back, and with the
+    # constant unfilled (the autouse fixture).
+    monkeypatch.setattr(lock, "__doc__", ORIGINAL_DOC + "\nDATA_SHA256 = <TO BE FILLED AFTER THE TRUST CHECKS PASS.")
     code, stdout, stderr = invoke(capsys, argv, tmp_path)
     assert (code, stdout) == (2, "") and not out.exists()
     assert "the lock text still holds the placeholder <TO BE FILLED" in stderr and "DATA_SHA256 is not filled" in stderr
@@ -1087,7 +1098,7 @@ def test_register_check_refuses_every_placeholder_left_in_the_text(
         monkeypatch.setattr(lock, "__doc__", FILLED_DOC + f"\n{pattern} left open>")
         assert _only_refusal(capsys, root) == [f"the lock text still holds the placeholder {pattern}"]
     monkeypatch.setattr(lock, "__doc__", ORIGINAL_DOC)
-    assert len(_only_refusal(capsys, root)) == 3
+    assert len(_only_refusal(capsys, root)) == 2
 
 
 def test_register_check_refuses_an_unfilled_data_sha256(
@@ -1261,7 +1272,7 @@ def test_run_refuses_an_unfilled_placeholder(
     registered_root: tuple[Path, Path], capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     root, export = registered_root
-    monkeypatch.setattr(lock, "__doc__", ORIGINAL_DOC)
+    monkeypatch.setattr(lock, "__doc__", FILLED_DOC + "\nDATA_SHA256 = <TO BE FILLED AFTER THE TRUST CHECKS PASS.")
     code, stdout, stderr = _run(capsys, root, export)
     assert (code, stdout) == (2, "") and "the lock text still holds the placeholder <TO BE FILLED" in stderr
     assert not (root / lock.ATTEMPTS_PATH).exists() and not (root / lock.RESULT_PATH).exists()

@@ -5,7 +5,7 @@ rule): E2Xr2 (ten coins, 40 files, a manifest with a repair object and a repair2
 (5m and settlements), D (5m, 1h, 1d and settlements) and research-p3c (1h and 1d). Every coin holds 5 days of 288
 five-minute bars from a seeded random walk,
 starting 2021-12-30 00:00 UTC. E2Xr2 ends after 2022-01-02, H holds the days before 2022-01-01, D the days from
-2022-01-01 to 2022-01-03 (one day past E2Xr), research-p3c holds the 1h and 1d bars. The text's dates and counts are
+2022-01-01 to 2022-01-03 (one day past E2Xr2), research-p3c holds the 1h and 1d bars. The text's dates and counts are
 module constants of trust.py and lock.py: the tests move them onto this world with monkeypatch (every constant stays
 at the text's value in the module itself, and a test holds the text's values). Built once per module (about a
 second), copied for every test.
@@ -333,6 +333,10 @@ class World:
 @pytest.fixture
 def world(base: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> World:
     shutil.copytree(base, tmp_path / "w")
+    # Draft 17 fills lock.DATA_SHA256 with E2Xr2's datasetHash. The small world is not E2Xr2 and `World.edit` rewrites
+    # its datasetHash, so every test runs under the condition it was written for (no value on record). The tests of a
+    # filled value set it themselves.
+    monkeypatch.setattr(lock, "DATA_SHA256", None)
     return World(tmp_path / "w", monkeypatch)
 
 
@@ -406,9 +410,9 @@ def test_the_text_values_are_the_modules_values() -> None:
         dt.date(2022, 4, 2),
     )
     assert trust.T9_HOUR_STARTS_MS == (ms(2024, 10, 28, 20), ms(2024, 10, 28, 21))
-    # draft 14: the family C record (36 per coin, BTCUSDT 55) less the 14 bars of 2024-10-28 that the first repair
-    # fills. Brief 08: the second repair also fills BTCUSDT's 19 zero-volume bars of 2023-11-10 15:10 to 16:40, which
-    # voids one day less (BTCUSDT 22 zero-volume bars and 6 void days, from 41 and 7).
+    # draft 17: the family C record (36 per coin, BTCUSDT 55) less the 14 bars of 2024-10-28 that the first repair
+    # fills and, for BTCUSDT, the 19 bars of 2023-11-10 15:10 to 16:40 that repair 2 fills, which voids one day less
+    # (22 per coin, BTCUSDT included, and 6 void days per coin, BTCUSDT included; from 41 and 7 after the first repair).
     assert (trust.ZERO_VOLUME_PER_COIN, trust.ZERO_VOLUME_BTC) == (22, 22) == (36 - 14, 55 - 14 - 19)
     assert (trust.VOID_DAYS_PER_COIN, trust.VOID_DAYS_BTC) == (6, 6) == (6, 7 - 1)
     assert trust.CHECK_ORDER == ("T1", "T2", "T3", "T4", "T5", "T6", "T6b", "T7", "T8", "T9", "T10")
@@ -504,7 +508,7 @@ def test_a_git_state_that_cannot_be_read_is_a_refusal(
 def test_a_t1_output_without_the_export_is_skipped_by_run_not_refused(world: World, tmp_path: Path) -> None:
     out = tmp_path / "trust"
     out.mkdir()
-    # draft 14: the command line needs --export for t1, so an output without one comes from check_t1 itself
+    # draft 17: the command line needs --export for t1, so an output without one comes from check_t1 itself
     run.write_json_atomic(out / "T1.json", trust.check_t1(*T1_VALUES))
     assert json.loads((out / "T1.json").read_text())[lock.TRUST_MANIFEST_KEY] == {}
     assert trust.main(["t2", "--export", str(world.e2x), "--out", str(out / "T2.json")]) == 0
@@ -749,7 +753,7 @@ def test_t1_on_the_command_line(world: World, tmp_path: Path) -> None:
 def test_t1_on_the_command_line_needs_the_export(
     world: World, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Draft 14: T1 reads E2Xr2's repair objects, so --export is required (argparse refuses, nothing is written)."""
+    """Draft 17: T1 reads E2Xr2's repair objects, so --export is required (argparse refuses, nothing is written)."""
     record = write_t1_record(tmp_path)
     out = tmp_path / "T1.json"
     assert trust.main(["t1", "--record", str(record), "--out", str(out)]) == trust.EXIT_REFUSED
@@ -1338,7 +1342,7 @@ def test_t6_a_null_equals_a_null_and_differs_from_a_number(world: World) -> None
 
 
 def test_t6_a_row_on_one_side_only(world: World) -> None:
-    world.edit("d", E5, remove_at(20))  # E2Xr has a row that D lacks
+    world.edit("d", E5, remove_at(20))  # E2Xr2 has a row that D lacks
     record = world.check("T6")
     report = record["counts"]["ETHUSDT/5m vs D"]
     assert report["rows_only_export"] == 1 and report["rows_only_reference"] == 0
@@ -1428,7 +1432,7 @@ def _differing_rows(record: dict[str, Any], key: str) -> set[tuple[str, str, int
 def test_t6_a_difference_only_in_the_repaired_rows_is_listed_and_all_goes_on(
     world: World, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """Draft 14: the repaired rows go into the list of expected differences without a stop."""
+    """Draft 17: the repaired rows go into the list of expected differences without a stop."""
     world.move_repair()
     world.edit("e2x", E5, scale_field(600, "qv", 2.0))
     world.edit("e2x", E1H, scale_field(60, "n", 2))
@@ -1709,7 +1713,7 @@ def test_the_first_and_the_second_repair_rows_of_one_coin_are_both_repaired_rows
 def test_all_goes_on_past_t6b_when_only_the_repaired_rows_differ_and_stops_when_another_row_does(
     world: World, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """E2Xr and research-p3c differ in a 1h row before D's span, so only T6b sees it: repaired, `all` goes on."""
+    """E2Xr2 and research-p3c differ in a 1h row before D's span, so only T6b sees it: repaired, `all` goes on."""
     world.move_repair()
     world.mp.setattr(lock, "REPAIR_1H_MS", (T_FIRST + 10 * MS_1H,))  # before D's 1h span: only T6b sees the row
     world.edit("e2x", E1H, scale_field(10, "n", 2))
@@ -2112,7 +2116,7 @@ def test_all_goes_on_after_t4_needs_an_explanation_and_stops_at_t6(
 
 
 def test_all_ends_with_the_exit_code_of_the_last_explanation_when_nothing_failed(world: World, tmp_path: Path) -> None:
-    # The same wrong 1h bar in E2Xr and research-p3c (before D's span): only T8 sees it.
+    # The same wrong 1h bar in E2Xr2 and research-p3c (before D's span): only T8 sees it.
     world.edit("e2x", E1H, scale_field(5, "h", 1.01))
     world.edit("p3c", E1H, scale_field(5, "h", 1.01))
     out = tmp_path / "out"

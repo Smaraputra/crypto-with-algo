@@ -73,9 +73,10 @@ EXIT_NEEDS_EXPLANATION = 3
 
 CHECK_ORDER = ("T1", "T2", "T3", "T4", "T5", "T6", "T6b", "T7", "T8", "T9", "T10")
 # `all` goes on after T4 and T8 when they need an explanation (missing slots and disagreements are "listed and
-# explained" later). Draft 14, CHECKS A: "For T6 and T6b a difference in a row (coin, file and t) that the repair log
-# does not name stops the work first ... The rows the repair log names go into that list without a stop." So `all`
-# stops after T6 or T6b only when that check has a difference outside the repaired rows
+# explained" later). Draft 17, CHECKS A: "For T6 and T6b a difference in a row (coin, file and t) that neither repair
+# log names stops the work first ... Differences in the rows the repair logs name go into that list without a stop,
+# and so do the 1h and 1d rows of repair 2 that no check compares with a reference." So `all` stops after T6 or T6b
+# only when that check has a difference outside the repaired rows
 # (`differences_outside_repaired_rows` above 0).
 _STOP_ON_EXPLANATION = ("T6", "T6b")
 
@@ -116,10 +117,10 @@ T9_FULL_DAYS = (
 )
 T9_HOUR_STARTS_MS = (_ms(2024, 10, 28, 20), _ms(2024, 10, 28, 21))
 
-# T10 (draft 14 text, quoted as it stands until draft 15): "the count equals the family C record (36 per coin, BTCUSDT
-# 55, voiding 6 days per coin, BTCUSDT 7) less the 14 bars 20:00 to 21:05 of 2024-10-28 that the repair fills: 22 per
-# coin, BTCUSDT 41, voiding 6 days per coin, BTCUSDT 7." Brief 08: the second repair (E2Xr2) also fills BTCUSDT's 19
-# zero-volume bars of 2023-11-10 15:10 to 16:40, so BTCUSDT has 41 - 19 = 22 zero-volume bars and 7 - 1 = 6 void days.
+# T10 (draft 17 text): "the count equals the family C record (36 per coin, BTCUSDT 55, voiding 6 days per coin,
+# BTCUSDT 7) less the 14 bars 20:00 to 21:05 of 2024-10-28 that the first repair fills and, for BTCUSDT, the 19 bars
+# 15:10 to 16:40 of 2023-11-10 that repair 2 fills: 22 per coin, voiding 6 days per coin, BTCUSDT included." So
+# BTCUSDT has 41 - 19 = 22 zero-volume bars and 7 - 1 = 6 void days.
 ZERO_VOLUME_PER_COIN = 22
 ZERO_VOLUME_BTC = 22
 VOID_DAYS_PER_COIN = 6
@@ -663,14 +664,14 @@ def check_t1(
 ) -> dict[str, Any]:
     """T1: the sha256 of export-dataset.ts and of dataset-format.ts equal the two values of the text.
 
-    Text (draft 14, quoted as it stands until draft 15, which names E2Xr2 and adds the repair2 object of brief 08):
-    "Exporter identity. The sha256 of export-dataset.ts and of dataset-format.ts are read inside the
+    Text (draft 17): "Exporter identity. The sha256 of export-dataset.ts and of dataset-format.ts are read inside the
     image that made E2X, on production, beside E2X. They equal the value of rule 1 and 744a4800...6e39. The comparison
-    is part of the trust checks on the research server. E2Xr's manifest.json holds a repair object whose "of" is E2X's
-    datasetHash (rule 1) and whose "script" is horizon/v1/repair.py." The reading is a shell step on production. This
-    function compares the two printed values with lock.EXPORTER_SHA256 and lock.DATASET_FORMAT_SHA256, and, when the
-    export (E2Xr2) is given, reads its two repair objects, `repair` and `repair2` (`_t1_repair`: of, script, and the
-    recorded commit of each).
+    is part of the trust checks on the research server. E2Xr2's manifest.json holds a repair object whose "of" is E2X's
+    datasetHash (rule 1) and whose "script" is horizon/v1/repair.py, and a repair2 object whose "of" is E2Xr's
+    datasetHash bab0b576...901a and whose "script" is horizon/v1/repair2.py." The reading is a shell step on
+    production. This function compares the two printed values with lock.EXPORTER_SHA256 and
+    lock.DATASET_FORMAT_SHA256, and, when the export (E2Xr2) is given, reads its two repair objects, `repair` and
+    `repair2` (`_t1_repair`: of, script, and the recorded commit of each).
 
     The output records where the two values came from (K5, gate 150 N3): `source` is "record" with `record_sha256`, the
     sha256 of the printed record file, or "values" (typed on the command line) with `record_sha256` null.
@@ -942,7 +943,7 @@ def check_t5(inputs: Inputs) -> dict[str, Any]:
 def _repaired_ms(kind: str, coin: str) -> frozenset[int]:
     """The open times of the repaired rows of one file kind of one coin, read from lock at call time.
 
-    The first repair (draft 14, rule 1) repairs the same times for every coin (lock.REPAIR_5M_MS, REPAIR_1H_MS,
+    The first repair (draft 17, rule 1) repairs the same times for every coin (lock.REPAIR_5M_MS, REPAIR_1H_MS,
     REPAIR_1D_MS). The second repair (brief 08) repairs the times that lock.REPAIR2_MS names for its coins only (BTCUSDT
     and XRPUSDT). Funding has no repaired row. trust.py never imports horizon.v1.repair or horizon.v1.repair2 (they
     import trust): the times are the lock constants, and tests hold that they equal the scripts'.
@@ -998,7 +999,7 @@ def _compare_all(
     `references` maps a label to (the reference export, [(file kind, label of the pair, window), ...]). One coin's
     export file is read once and compared with every reference, then freed.
 
-    Draft 14: the repaired rows (lock.REPAIR_5M_MS, REPAIR_1H_MS, REPAIR_1D_MS, for every coin of lock.SIGNAL_COINS)
+    Draft 17: the repaired rows (lock.REPAIR_5M_MS, REPAIR_1H_MS, REPAIR_1D_MS, for every coin of lock.SIGNAL_COINS)
     differ from D and research-p3c by construction and are listed as expected differences. Brief 08 adds the rows of
     the second repair (lock.REPAIR2_MS, BTCUSDT and XRPUSDT only: the coin of the row decides). Per key and in total the
     output holds `differences_in_repaired_rows`, `differences_outside_repaired_rows` (every other difference: a
@@ -1074,14 +1075,15 @@ def _compare_all(
 
 
 def check_t6(inputs: Inputs) -> dict[str, Any]:
-    """T6 Equality with the Round 4 exports. Text: "row by row on t: 5m klines and funding against H for 2020 to 2021,
-    and 5m, 1h and 1d klines and funding against D on their overlap from 2022-01-01. Per file: rows compared, rows on
-    one side only, rows with a differing field, the first and the last differing t. Passes with 0 differences. Any
-    difference in a row (coin, file and t) that the repair log does not name stops the work and goes to the owner with
-    its list. The 200 rows of the repair (rule 1) differ from D by construction and are listed as expected differences,
-    each with its row in the repair log. A difference in any other row, or a listed row that does not differ, is not
-    explained by the repair." (Draft 14, quoted as it stands until draft 15, which adds the at most 30 rows of the
-    second repair of brief 08 to the rows the repair logs name.)
+    """T6 Equality with the Round 4 exports. Text (draft 17): "row by row on t: 5m klines and funding against H for
+    2020 to 2021, and 5m, 1h and 1d klines and funding against D on their overlap from 2022-01-01. Per file: rows
+    compared, rows on one side only, rows with a differing field, the first and the last differing t. Passes with 0
+    differences. Any difference in a row (coin, file and t) that neither repair log names stops the work and goes to
+    the owner with its list. The 200 rows of the first repair (rule 1) and the 20 BTCUSDT 5m rows of repair 2 differ
+    from D by construction, and the 3 XRPUSDT 5m rows of repair 2 from H. Each is listed as an expected difference with
+    its row in its repair log. A 1h or 1d row of repair 2 that its log marks as unchanged in its bytes is explained by
+    that log line and is not a defect. A difference in any other row, or any other listed row that does not differ, is
+    not explained by the repairs."
 
     Coded with compare_tables: H over t before 2022-01-01, D from 2022-01-01, each cut to the span both files cover.
     Every field is compared (o, h, l, c, v, qv, n, tbv for a kline, rate and intervalHours for a settlement). A
@@ -1106,15 +1108,16 @@ def check_t6(inputs: Inputs) -> dict[str, Any]:
 
 
 def check_t6b(inputs: Inputs) -> dict[str, Any]:
-    """T6b Against research-p3c. Text (draft 14, quoted as it stands until draft 15): "E2Xr's 1h and 1d klines against
-    research-p3c (P3C_SHA256) on their overlap. Passes with 0 differences. The 40 repaired 1h and 1d rows (rule 1)
-    differ by construction, because research-p3c holds the same short bars as E2X there, and are listed as expected
-    differences. A difference in any other row, or a listed row that does not differ, is not explained by the
-    repair."
+    """T6b Against research-p3c. Text (draft 17): "E2Xr2's 1h and 1d klines against research-p3c (P3C_SHA256) on their
+    overlap. Passes with 0 differences. The 40 1h and 1d rows of the first repair (rule 1) differ by construction,
+    because research-p3c holds the same short bars as E2X there, and are listed as expected differences. The BTCUSDT
+    1h and 1d rows of repair 2 are explained as in T6. Its XRPUSDT 1h and 1d rows of 2020 lie before the overlap, which
+    starts 2022-01-01, and no check compares them with a reference. A difference in any other row, or any other listed
+    row that does not differ, is not explained by the repairs."
 
     Coded as T6 with the window left open (the overlap is the span both files cover), and split as T6 is. The 1h and 1d
-    rows of the second repair (brief 08) are repaired rows of their coin too, and a repair-2 row whose bytes did not
-    change is listed under `repaired_rows_without_difference` and does not stop `all` (the repair 2 log says so).
+    rows of the second repair are repaired rows of their coin too, and a repair-2 row whose bytes did not change is
+    listed under `repaired_rows_without_difference` and does not stop `all` (the repair 2 log says so).
     """
     export, p3c = _e2x(inputs), _p3c(inputs)
     references = {"research-p3c": (p3c, [("1h", "1h", (None, None)), ("1d", "1d", (None, None))])}
@@ -1279,13 +1282,13 @@ def check_t9(inputs: Inputs) -> dict[str, Any]:
 
 
 def check_t10(inputs: Inputs) -> dict[str, Any]:
-    """T10 Zero-volume 5m bars. Text (draft 14, quoted as it stands until draft 15): "Zero-volume 5m bars per coin. On
-    2022-01-01 to 2026-06-30 the count equals the family C record (36 per coin, BTCUSDT 55, voiding 6 days per coin,
-    BTCUSDT 7) less the 14 bars 20:00 to 21:05 of 2024-10-28 that the repair fills: 22 per coin, BTCUSDT 41, voiding 6
-    days per coin, BTCUSDT 7. The counts of 2020 to 2021 are listed."
+    """T10 Zero-volume 5m bars. Text (draft 17): "Zero-volume 5m bars per coin. On 2022-01-01 to 2026-06-30 the count
+    equals the family C record (36 per coin, BTCUSDT 55, voiding 6 days per coin, BTCUSDT 7) less the 14 bars 20:00 to
+    21:05 of 2024-10-28 that the first repair fills and, for BTCUSDT, the 19 bars 15:10 to 16:40 of 2023-11-10 that
+    repair 2 fills: 22 per coin, voiding 6 days per coin, BTCUSDT included. The counts of 2020 to 2021 are listed."
 
-    Brief 08: the second repair also fills BTCUSDT's 19 zero-volume bars of 2023-11-10 15:10 to 16:40, so the coded
-    counts for BTCUSDT are 22 zero-volume bars and 6 voided days (from 41 and 7). The other coins are unchanged.
+    So the coded counts for BTCUSDT are 22 zero-volume bars and 6 voided days (41 and 7 after the first repair alone).
+    The other coins are unchanged.
 
     Coded: per coin, in the file after duplicates are dropped (the first row of a t kept), the 5m bars with t from
     2022-01-01 and before CUTOFF_MS whose volume is exactly zero, and the number of distinct UTC days that hold one
@@ -1458,7 +1461,7 @@ def _run_all(args: argparse.Namespace) -> int:
         if record["passed"] is True:
             continue
         final = _exit_code(record["passed"])
-        # A "False" verdict stops. After T6 or T6b only a difference outside the repaired rows stops (draft 14), a
+        # A "False" verdict stops. After T6 or T6b only a difference outside the repaired rows stops (draft 17), a
         # record without the count is taken as such a difference.
         outside = record["counts"].get("differences_outside_repaired_rows", 1)
         if record["passed"] is False or (name in _STOP_ON_EXPLANATION and outside > 0):

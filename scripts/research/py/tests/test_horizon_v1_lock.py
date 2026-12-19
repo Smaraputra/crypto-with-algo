@@ -77,7 +77,7 @@ def test_signed_span_helper_takes_the_lines_between_the_fences() -> None:
     assert _signed_span(sample) == "line one\n  line two"
 
 
-def test_docstring_shape_of_draft_14() -> None:
+def test_docstring_shape_of_draft_17() -> None:
     doc = lock.__doc__
     assert doc is not None
     assert doc.startswith("HORIZON V1 LOCK (ledger ids horizon-v1 and horizon-v1-flag).")
@@ -92,15 +92,22 @@ def test_docstring_shape_of_draft_14() -> None:
         "PREDICTION (registered before any run)",
     ):
         assert marker in doc
-    # Draft 14: DATA_SHA256 is the only `<TO BE FILLED`, P3C_SHA256 is filled, the PREDICTION is written in.
-    assert doc.count("<TO BE FILLED") == 1
+    # Draft 17: no `<TO BE FILLED` is left, DATA_SHA256 and P3C_SHA256 are filled, the PREDICTION is written in.
+    assert doc.count("<TO BE FILLED") == 0
     assert "<THE LEAD'S TEXT" not in doc
     assert f"P3C_SHA256 = {lock.P3C_SHA256}." in doc
-    assert "DATA_SHA256 = <TO BE FILLED AFTER THE TRUST CHECKS PASS." in doc
-    # Draft 14: the data is E2Xr, E2X repaired by horizon/v1/repair.py, and the repair log is named.
-    assert "E2Xr" in doc
+    assert f"DATA_SHA256 = {lock.DATA_SHA256}." in doc
+    # Draft 17: the data is E2Xr2, E2Xr repaired by horizon/v1/repair2.py (E2Xr is E2X repaired by repair.py), and the
+    # two repair logs are named.
+    assert "E2Xr2" in doc
     assert lock.E2X_DATASET_HASH in doc
-    assert "repair log" in doc
+    assert lock.E2XR_DATASET_HASH in doc
+    assert "repair logs" in doc
+    assert "horizon/v1/repair2.py" in doc
+
+
+def test_data_sha256_is_the_datasethash_of_e2xr2() -> None:
+    assert lock.DATA_SHA256 == "4cd21ea2343e956f6b85de2f08d4dcb63ff194e2a5498ebcbebff4136ecda7ad"
 
 
 def test_prediction_constant_is_the_prediction_paragraph() -> None:
@@ -178,7 +185,7 @@ def test_values_come_from_the_frozen_modules() -> None:
     assert (lock.HIGH_ENTER_THRESHOLD, lock.HIGH_EXIT_THRESHOLD, lock.FLAG_THRESHOLD) == (0.80, 0.60, 0.80)
     assert (lock.MIN_DWELL_DAYS, lock.RANK_LOOKBACK_DAYS) == (5, 365)
     assert (lock.LEDGER_ID, lock.LEDGER_ID_F, lock.TRIALS) == ("horizon-v1", "horizon-v1-flag", 1)
-    assert lock.DATA_SHA256 is None
+    assert lock.DATA_SHA256 == "4cd21ea2343e956f6b85de2f08d4dcb63ff194e2a5498ebcbebff4136ecda7ad"
 
 
 def test_constants_appear_in_the_text() -> None:
@@ -422,7 +429,7 @@ def test_anchor_problem_a_wrong_manifest_hash() -> None:
 
 
 def test_anchor_problem_the_repair_log_sha256_is_a_64_hex_record_and_is_never_compared() -> None:
-    """Draft 14, REGISTRATION ANCHOR: the repair log's sha256 is a record, not recreated by run."""
+    """Draft 17, REGISTRATION ANCHOR: the sha256 of each of the two repair logs is a record, not recreated by run."""
     line = "the anchor's repair_log_sha256 is not a sha256"
     for bad in ("", "abc", "A" * 64, "g" * 64, HEX_A + "a", HEX_A[:-1], None, 5, [HEX_A]):
         anchor = _anchor()
@@ -439,7 +446,7 @@ def test_anchor_problem_the_repair_log_sha256_is_a_64_hex_record_and_is_never_co
 
 
 def test_the_repair_constants_are_repair_pys() -> None:
-    """Draft 14, rule 1 and CHECKS A: trust.py takes the repaired rows from lock, and lock holds repair.py's values."""
+    """Draft 17, rule 1 and CHECKS A: trust.py takes the repaired rows from lock, and lock holds repair.py's values."""
     assert lock.E2X_DATASET_HASH == repair.E2X_DATASET_HASH
     assert lock.E2X_DATASET_HASH == "281ddad23113b5b196443e2479be8042adf113b696b5ecc221b013223f68975e"
     assert lock.REPAIR_5M_MS == repair.GAP_5M_MS
@@ -503,7 +510,7 @@ def test_the_repair2_constants_are_repair2_pys() -> None:
 
 def test_the_trust_export_under_test_is_e2xr2() -> None:
     assert lock.TRUST_EXPORT_NAME == "E2Xr2"
-    assert lock.DATA_SHA256 is None
+    assert lock.DATA_SHA256 == "4cd21ea2343e956f6b85de2f08d4dcb63ff194e2a5498ebcbebff4136ecda7ad"
 
 
 def test_anchor_problem_ledger_ids() -> None:
@@ -707,8 +714,8 @@ def test_placeholder_problems_name_each_pattern() -> None:
         problems = lock.placeholder_problems(f"text {pattern} more text")
         assert problems == [f"the lock text still holds the placeholder {pattern}"]
     assert len(lock.placeholder_problems(" ".join(lock.PLACEHOLDER_PATTERNS))) == 4
-    # The real text of draft 11 holds three of the four.
-    assert len(lock.placeholder_problems()) == 3
+    # The real text of draft 17 holds two of the four (the two signature placeholders, filled at the signature).
+    assert len(lock.placeholder_problems()) == 2
 
 
 def test_frozen_text_problems_look_at_two_patterns_and_two_constants() -> None:
@@ -741,7 +748,13 @@ def test_a_filled_p3c_value_passes() -> None:
     assert lock.frozen_text_problems("filled text", data_sha256=HEX_B) == []
 
 
-def test_the_real_text_is_not_frozen_until_data_sha256_is_filled() -> None:
+def test_the_real_text_is_frozen_once_data_sha256_is_filled() -> None:
+    assert lock.frozen_text_problems() == []
+
+
+def test_the_text_is_not_frozen_while_data_sha256_is_unfilled(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(lock, "DATA_SHA256", None)
+    monkeypatch.setattr(lock, "__doc__", f"{lock.__doc__}\nDATA_SHA256 = <TO BE FILLED AFTER THE TRUST CHECKS PASS.")
     problems = lock.frozen_text_problems()
     assert "DATA_SHA256 is not filled" in problems
     assert "the lock text still holds the placeholder <TO BE FILLED" in problems

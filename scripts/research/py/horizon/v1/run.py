@@ -353,7 +353,10 @@ def dataset_hash(sha256_values: Sequence[str]) -> str:
 
 
 def trust_manifest_sha(trust_dir: Path) -> str:
-    """The manifest sha256 of E2X that the trust outputs recorded. They must name one and must agree."""
+    """The manifest sha256 of the export under test (lock.TRUST_EXPORT_NAME, E2Xr2) that the trust outputs recorded.
+
+    They must name one and must agree.
+    """
     found: dict[str, str] = {}
     for path in sorted(Path(trust_dir).glob("*.json")):
         try:
