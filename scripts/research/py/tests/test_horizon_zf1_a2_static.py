@@ -8,8 +8,8 @@ WHAT IS CHECKED
 - `density.py` holds no numeric literal but 0, 1, 2 and 100, and exactly one 5, the value of `C8_TOP_MARKETS`.
 - `density.py` holds none of the exact string literals `price`, `size`, `usdc_amount`, `S_kv`, `S_star_kv`, `S_ref` and
   `SHARE`, no Parquet reader, no `open_day_file`, and calls no function that opens, reads or parses a file.
-- `read_spread_minutes` is named only in `run.py`, and it is one of the names the Part A1 spread-record rule bans from
-  `dryrun.py` and `run_pattern.py`.
+- `read_spread_minutes` is named only in `run.py` and `run_study.py` (Part D2b, the command `run`), and it is one of
+  the names the Part A1 spread-record rule bans from `dryrun.py` and `run_pattern.py`.
 - `run.py` holds the exact literal `S_kv` once (the null test of the spread reader) and none of `S_star_kv`, `S_ref` and
   `SHARE`, and its docstring quotes the sentence of the text that no step before the run holds both.
 """
@@ -110,10 +110,15 @@ def test_density_reaches_only_the_five_modules_of_the_package_it_may_use() -> No
     assert not {d for d in dotted if d.split(".")[0] in {"json", "pyarrow", "pandas", "scipy"}}
 
 
-def test_only_run_dryrun_and_run_pattern_import_density() -> None:
+def test_only_run_dryrun_run_pattern_and_run_study_import_density() -> None:
     edges, _ = package_edges()
     assert "density" in edges["run"]
-    assert sorted(name for name, targets in edges.items() if "density" in targets) == ["dryrun", "run", "run_pattern"]
+    assert sorted(name for name, targets in edges.items() if "density" in targets) == [
+        "dryrun",
+        "run",
+        "run_pattern",
+        "run_study",
+    ]
 
 
 def test_the_import_rule_sees_the_forms_it_names() -> None:
@@ -211,7 +216,7 @@ def test_the_spread_reader_is_a_name_the_spread_record_rule_bans_and_only_run_na
         for path in PACKAGE_DIR.glob("*.py")
         if any(name == READER_NAME for _, name in _names_used(ast.parse(path.read_text(encoding="utf-8"))))
     )
-    assert holders == ["run"]
+    assert holders == ["run", "run_study"]
 
 
 def test_run_holds_the_exact_literal_s_kv_once_and_no_other_spread_literal() -> None:
