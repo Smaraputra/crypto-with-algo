@@ -2,7 +2,8 @@
 print filter and the value-key functions as lock draft 12 reads them in Part A0). Every read goes through here.
 
 LAYOUT (as the pull stores it)
-- Archive day files: <archive root>/date=YYYY-MM-DD/trades.parquet, one file per UTC day, first day 2025-01-17.
+- Archive day files: <archive root>/date=YYYY-MM-DD.trades.parquet (flat, no day folder), one file per UTC day.
+  First day 2025-01-17.
   `archive_day_path` is the one function that knows this layout.
 - Fold day files: <fold root>/v1/date=YYYY-MM-DD.parquet with the manifest written by `lighter/fold_trades.py` (one JSON
   line per day, the last line of a date wins, `output_sha256` is the hash of the day file).
@@ -11,7 +12,7 @@ LAYOUT (as the pull stores it)
 GUARDS
 - `HARD_LAST` is 2026-06-30 and `FIRST_DAY` is 2025-01-17. A date outside them is refused, with no override, in every
   function that turns a date into a path. The root folders are never listed: a file is opened only through a path built
-  from a date that passed the guard, so a folder of a later date is never opened or listed for content.
+  from a date that passed the guard, so a file of a later date is never opened, and no folder is listed.
 - The return-free reader refuses a column list that holds `price`, `size` or `usdc_amount`, reads one row group at a
   time with column projection, and checks the block time `timestamp` (milliseconds) of the WHOLE day file before it
   yields one row: a first pass reads the `timestamp` column only (no price, size, amount, account or fee column), row
@@ -20,7 +21,7 @@ GUARDS
   day file is one UTC day, so the month of a row and the month of its file name always agree). The error names the
   file and the counts and prints no value of any row.
 - Every path is resolved (symlinks followed, the target must exist) BEFORE it is checked. A day file is a regular file
-  whose resolved path is exactly `<resolved root>/date=<its day>/trades.parquet` (fold: `<root>/v1/date=<day>.parquet`),
+  whose resolved path is exactly `<resolved root>/date=<its day>.trades.parquet` (fold: `<root>/v1/date=<day>.parquet`),
   so a link to another day or to a file outside the root is refused before it is opened or hashed. The metadata files
   (markets, fold manifest, listing, and `sha256_file`) accept only files that are NOT day files.
 - The fold reader checks each day file against the `output_sha256` of its manifest line before reading it, and reads
@@ -205,12 +206,12 @@ def parse_days(text: str | None) -> list[dt.date]:
 def archive_day_path(archive_root: Path | str, day: dt.date) -> Path:
     """The archive file of one day. The only place that knows the layout."""
     check_date(day)
-    return Path(archive_root) / f"date={day.isoformat()}" / "trades.parquet"
+    return Path(archive_root) / f"date={day.isoformat()}.trades.parquet"
 
 
 def archive_day_name(day: dt.date) -> str:
     check_date(day)
-    return f"date={day.isoformat()}/trades.parquet"
+    return f"date={day.isoformat()}.trades.parquet"
 
 
 def fold_day_path(fold_root: Path | str, day: dt.date) -> Path:
@@ -245,13 +246,13 @@ def _resolve_exact(built: Path, expected: Path, label: str) -> Path | None:
 
 def resolve_day_file(archive_root: Path | str, day: dt.date) -> Path | None:
     """The resolved path of the archive file of one day, None when the file is absent, DataError when the path is a link
-    (or anything) that does not resolve to `<resolved root>/date=<day>/trades.parquet`."""
+    (or anything) that does not resolve to `<resolved root>/date=<day>.trades.parquet`."""
     built = archive_day_path(archive_root, day)
     label = archive_day_name(day)
     if not os.path.lexists(built):
         return None
     root = _resolve_root(archive_root, "archive")
-    return _resolve_exact(built, root / f"date={day.isoformat()}" / "trades.parquet", label)
+    return _resolve_exact(built, root / f"date={day.isoformat()}.trades.parquet", label)
 
 
 def resolve_fold_file(fold_root: Path | str, day: dt.date) -> Path | None:
@@ -264,12 +265,13 @@ def resolve_fold_file(fold_root: Path | str, day: dt.date) -> Path | None:
 
 
 _DAY_DIR_NAME = re.compile(r"^date=\d{4}-\d{2}-\d{2}$")
-_DAY_FILE_NAME = re.compile(r"^date=\d{4}-\d{2}-\d{2}(\.parquet)?$")
+_DAY_FILE_NAME = re.compile(r"^date=\d{4}-\d{2}-\d{2}(\..*)?$")
 
 
 def resolve_metadata_file(path: Path | str, what: str) -> Path:
     """Resolve a markets, manifest or listing path and refuse a day file (or a Parquet file at all, or a file inside a
-    `date=...` folder). The check runs on the RESOLVED path, so a link named like a metadata file is caught."""
+    `date=...` folder, or a name that is a day name followed by a dot and anything (the pull's sibling files)). The
+    check runs on the RESOLVED path, so a link named like a metadata file is caught."""
     p = Path(path)
     try:
         resolved = p.resolve(strict=True)
@@ -396,7 +398,7 @@ def _return_free_columns(columns: Sequence[str]) -> list[str]:
 
 
 def open_day_file(archive_root: Path | str, day: dt.date) -> tuple[pq.ParquetFile, str]:
-    """Open the footer of one day file. Returns the file and its label (`date=YYYY-MM-DD/trades.parquet`)."""
+    """Open the footer of one day file. Returns the file and its label (`date=YYYY-MM-DD.trades.parquet`)."""
     label = archive_day_name(day)
     path = resolve_day_file(archive_root, day)
     if path is None:

@@ -79,9 +79,8 @@ def write_day(
     group: int | None = None,
     schema: pa.Schema = SCHEMA,
 ) -> Path:
-    folder = root / f"date={day.isoformat()}"
-    folder.mkdir(parents=True, exist_ok=True)
-    path = folder / "trades.parquet"
+    root.mkdir(parents=True, exist_ok=True)
+    path = root / f"date={day.isoformat()}.trades.parquet"
     pq.write_table(pa.Table.from_pylist(make_rows(day, overrides), schema=schema), path, row_group_size=group)
     return path
 
@@ -175,7 +174,7 @@ def test_a_later_folder_is_never_opened_or_listed(
     checks.check_fees(tmp_path, days, markets)
     assert opened
     assert all("2026-07" not in p for p in opened)
-    base = str((tmp_path / "date=2025-01-20").resolve())
+    base = str(data.archive_day_path(tmp_path, D1).resolve())
     assert all(base in p for p in opened)
 
 
@@ -218,7 +217,7 @@ def test_a_late_row_stops_the_read_and_names_file_and_count(tmp_path: Path) -> N
     with pytest.raises(DataError) as info:
         list(data.read_day(tmp_path, dt.date(2026, 6, 30), ["id"]))
     text = str(info.value)
-    assert "date=2026-06-30/trades.parquet" in text
+    assert "date=2026-06-30.trades.parquet" in text
     assert "2 row(s)" in text
     assert str(late_ts) not in text and str(late_ts + 1) not in text
 
@@ -236,13 +235,77 @@ def test_a_missing_column_names_the_real_columns(tmp_path: Path) -> None:
         list(data.read_day(tmp_path, D1, ["id", "taker_fee_amount"]))
     text = str(info.value)
     assert "taker_fee_amount" in text
-    assert "transaction_time" in text and "maker_fee" in text and "date=2025-01-20/trades.parquet" in text
+    assert "transaction_time" in text and "maker_fee" in text and "date=2025-01-20.trades.parquet" in text
 
 
 def test_a_missing_day_file_is_an_error_for_the_reader(tmp_path: Path) -> None:
     with pytest.raises(DataError, match="missing"):
         list(data.read_day(tmp_path, D1, ["id"]))
     assert data.day_file_exists(tmp_path, D1) is False
+
+
+def test_the_archive_day_path_and_name_are_flat_for_one_day(tmp_path: Path) -> None:
+    assert data.archive_day_path(tmp_path, D1) == tmp_path / "date=2025-01-20.trades.parquet"
+    assert data.archive_day_path(str(tmp_path), D1).parent == tmp_path
+    assert data.archive_day_name(D1) == "date=2025-01-20.trades.parquet"
+
+
+def test_resolve_day_file_finds_a_flat_file_and_never_looks_at_the_old_shape(tmp_path: Path) -> None:
+    root = tmp_path / "archive"
+    written = write_day(root, D1, [{}])
+    assert data.resolve_day_file(root, D1) == written.resolve()
+    assert data.resolve_day_file(root, D2) is None
+    old = root / f"date={D2.isoformat()}"
+    old.mkdir()
+    (old / "trades.parquet").write_bytes(written.read_bytes())
+    assert data.resolve_day_file(root, D2) is None
+    assert data.day_file_exists(root, D2) is False
+
+
+def test_resolve_day_file_refuses_a_link_named_like_the_flat_file_that_points_to_another_file(tmp_path: Path) -> None:
+    root = tmp_path / "archive"
+    write_day(root, D1, [{}])
+    other = write_day(tmp_path / "other", D1, [{}])
+    data.archive_day_path(root, D2).symlink_to(other)
+    with pytest.raises(DataError, match="not a regular file at its own day name"):
+        data.resolve_day_file(root, D2)
+
+
+def test_resolve_metadata_file_refuses_a_day_name_and_its_dotted_siblings_and_accepts_the_other_files(
+    tmp_path: Path,
+) -> None:
+    archive = tmp_path / "archive"
+    archive.mkdir()
+    refused = [
+        archive / "date=2025-01-17.trades.parquet",
+        archive / "date=2025-01-17.trades.parquet.bad",
+        archive / "date=2025-01-17.trades.parquet.part",
+    ]
+    accepted = [archive / "markets.json", archive / "manifest.jsonl", archive / "c9_listing.tsv"]
+    for p in (*refused, *accepted):
+        p.write_bytes(b"x")
+    for p in refused:
+        with pytest.raises(DataError, match="is a day file or lies inside a day-file folder"):
+            data.resolve_metadata_file(p, "x")
+    link = tmp_path / "markets.json"
+    link.symlink_to(refused[1])
+    with pytest.raises(DataError, match="is a day file or lies inside a day-file folder"):
+        data.resolve_metadata_file(link, "x")
+    for p in accepted:
+        assert data.resolve_metadata_file(p, "x") == p.resolve()
+
+
+def test_check_copy_reads_a_flat_archive_and_names_its_manifest_in_the_flat_form(tmp_path: Path) -> None:
+    days = [D1, D2, dt.date(2025, 1, 22)]
+    lines = ["date\tbytes\tsha256"]
+    for day in days:
+        raw = write_day(tmp_path, day, [{}]).read_bytes()
+        lines.append(f"{day.isoformat()}\t{len(raw)}\t{hashlib.sha256(raw).hexdigest()}")
+    listing = tmp_path / "l.tsv"
+    listing.write_text("\n".join(lines) + "\n")
+    out = checks.check_copy(tmp_path, listing, days)
+    assert out["ok"] is True and out["files"] == 3
+    assert [m["name"] for m in out["manifest"]] == [f"date={day.isoformat()}.trades.parquet" for day in days]
 
 
 def test_markets_file_is_hashed_and_perp_ids_are_exact(tmp_path: Path) -> None:
@@ -508,8 +571,8 @@ def test_a_symlink_to_a_later_day_is_refused_before_it_is_opened_or_hashed(
 ) -> None:
     root = tmp_path / "archive"
     target = write_day(tmp_path / "elsewhere", dt.date(2026, 7, 1), [{}])
-    (root / f"date={D2.isoformat()}").mkdir(parents=True)
-    (root / f"date={D2.isoformat()}" / "trades.parquet").symlink_to(target)
+    root.mkdir(parents=True)
+    data.archive_day_path(root, D2).symlink_to(target)
     opened = _spy_on_opens(monkeypatch)
     for call in (
         lambda: checks.check_schema(root, [D2]),
@@ -532,23 +595,21 @@ def test_a_symlink_named_like_an_early_day_but_pointing_elsewhere_is_refused(
     root = tmp_path / "archive"
     write_day(root, D1, [{}])
     elsewhere = write_day(tmp_path / "other", D1, [{}])
-    (root / f"date={D2.isoformat()}").mkdir()
     # a link to another day inside the root, a link to a same-named file outside the root, a link to a folder
-    (root / f"date={D2.isoformat()}" / "trades.parquet").symlink_to(root / f"date={D1.isoformat()}" / "trades.parquet")
+    data.archive_day_path(root, D2).symlink_to(data.archive_day_path(root, D1))
     with pytest.raises(DataError, match="own day name"):
         checks.check_fees(root, [D2], markets)
     d3 = dt.date(2025, 1, 22)
-    (root / f"date={d3.isoformat()}").mkdir()
-    (root / f"date={d3.isoformat()}" / "trades.parquet").symlink_to(elsewhere)
+    data.archive_day_path(root, d3).symlink_to(elsewhere)
     with pytest.raises(DataError, match="own day name"):
         checks.check_fees(root, [d3], markets)
     d4 = dt.date(2025, 1, 23)
-    (root / f"date={d4.isoformat()}").symlink_to(root / f"date={D1.isoformat()}", target_is_directory=True)
+    (root / "somedir").mkdir()
+    data.archive_day_path(root, d4).symlink_to(root / "somedir", target_is_directory=True)
     with pytest.raises(DataError, match="own day name"):
         checks.check_fees(root, [d4], markets)
     d5 = dt.date(2025, 1, 24)
-    (root / f"date={d5.isoformat()}").mkdir()
-    (root / f"date={d5.isoformat()}" / "trades.parquet").symlink_to(root / "nothing.parquet")
+    data.archive_day_path(root, d5).symlink_to(root / "nothing.parquet")
     with pytest.raises(DataError, match="cannot be resolved"):
         checks.check_fees(root, [d5], markets)
 
@@ -577,7 +638,9 @@ def test_metadata_files_refuse_a_day_file_even_through_a_link(tmp_path: Path) ->
     link.symlink_to(day_file)
     with pytest.raises(DataError, match="day file or lies inside a day-file folder"):
         data.read_markets(link)
-    hidden = day_file.parent / "markets.json"
+    hidden_folder = tmp_path / "archive" / f"date={D1.isoformat()}"
+    hidden_folder.mkdir()
+    hidden = hidden_folder / "markets.json"
     hidden.write_text(json.dumps({"order_books": []}))
     with pytest.raises(DataError, match="day file or lies inside a day-file folder"):
         data.read_markets(hidden)

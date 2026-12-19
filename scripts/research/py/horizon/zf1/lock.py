@@ -523,7 +523,7 @@ def load_anchor(path: str | Path) -> dict[str, Any]:
       `/`, ending in `.json`) to its sha256 (64 lowercase hex) (rule 12).
     - `density_record_sha256`, `spread_record_sha256`, `fold_manifest_sha256`, `markets_sha256`: 64 lowercase hex each.
     - `file_manifest`: a list of `{"name", "bytes", "sha256"}`, one per day file read: `name` is
-      `data.archive_day_name(d)` (`date=YYYY-MM-DD/trades.parquet`), `bytes` an integer above 0 (not a bool), `sha256`
+      `data.archive_day_name(d)` (`date=YYYY-MM-DD.trades.parquet`), `bytes` an integer above 0 (not a bool), `sha256`
       64 lowercase hex, the names unique.
     - `f1`: `{"lock_digest": 64 hex, "head": 40 lowercase hex, "code_signature_record_exists": bool}` (rule 13 item 3).
     - `dry_runs`: a list, at least one, of `{"record", "sha256", "seeds", "outcome"}`: `record` is

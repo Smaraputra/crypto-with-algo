@@ -88,9 +88,9 @@ def test_event_clock_us_refuses_a_millisecond_value_that_would_wrap_and_names_no
     assert x.tolist() == [limit * 1_000, -limit * 1_000] and not missing.any()
     for bad in (limit + 1, -limit - 1):
         with pytest.raises(DataError) as info:
-            fields.event_clock_us(np.array([5, bad], dtype=np.int64), "ms", label="date=2025-01-20/trades.parquet")
+            fields.event_clock_us(np.array([5, bad], dtype=np.int64), "ms", label="date=2025-01-20.trades.parquet")
         text = str(info.value)
-        assert "date=2025-01-20/trades.parquet" in text and "1 row(s)" in text and str(abs(bad)) not in text
+        assert "date=2025-01-20.trades.parquet" in text and "1 row(s)" in text and str(abs(bad)) not in text
     # the same value in microseconds is not converted and so passes
     x_us, _ = fields.event_clock_us(np.array([limit + 1], dtype=np.int64), "us")
     assert x_us.tolist() == [limit + 1]
@@ -111,7 +111,7 @@ def test_event_clock_us_refuses_any_other_unit() -> None:
 def test_the_clock_unit_assertion_passes_a_clock_two_hours_after_its_block_time() -> None:
     block = np.array([1_737_331_200_000, 1_737_331_201_000], dtype=np.int64)  # 2025-01-20 00:00:00 and :01
     two_hours = (block + 2 * 3_600_000) * 1_000
-    fields.assert_clock_unit(two_hours, block, "date=2025-01-20/trades.parquet")
+    fields.assert_clock_unit(two_hours, block, "date=2025-01-20.trades.parquet")
     fields.assert_clock_unit(block * 1_000 + 22_000, block, "label")
 
 
@@ -128,7 +128,7 @@ def test_the_clock_unit_assertion_window_is_exactly_one_day_and_skips_a_missing_
 def test_rows_in_the_wrong_declared_unit_stop_and_the_message_holds_the_label_and_a_count_only() -> None:
     block = np.array([1_737_331_200_000 + 1_000 * i for i in range(3)], dtype=np.int64)
     clock_us = block * 1_000 + 5_000  # the clock really is in microseconds
-    label = "date=2025-01-20/trades.parquet"
+    label = "date=2025-01-20.trades.parquet"
     declared_us, _ = fields.event_clock_us(clock_us, "us")
     fields.assert_clock_unit(declared_us, block, label)
     wrongly_ms, _ = fields.event_clock_us(clock_us, "ms")  # microseconds declared as milliseconds

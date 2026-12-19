@@ -101,9 +101,8 @@ def priced_table(table: pa.Table, day: dt.date) -> pa.Table:
 
 
 def write_day(archive: Path, day: dt.date, table: pa.Table) -> None:
-    folder = archive / f"date={day.isoformat()}"
-    folder.mkdir(parents=True, exist_ok=True)
-    pq.write_table(table, folder / "trades.parquet")
+    archive.mkdir(parents=True, exist_ok=True)
+    pq.write_table(table, archive / f"date={day.isoformat()}.trades.parquet")
 
 
 @cache
@@ -112,7 +111,7 @@ def priced_archive(pattern: Pattern) -> Path:
     root = scratch("zf1-d2b-priced-")
     archive = root / "archive"
     for day in pattern.days:
-        source = pq.read_table(pattern.archive / f"date={day.isoformat()}" / "trades.parquet")
+        source = pq.read_table(pattern.archive / f"date={day.isoformat()}.trades.parquet")
         write_day(archive, day, priced_table(source, day))
     return archive
 
@@ -125,7 +124,7 @@ def copy_archive(archive: Path) -> Path:
 
 
 def edit_day(archive: Path, day: dt.date, edit: Callable[[pa.Table], pa.Table]) -> None:
-    path = archive / f"date={day.isoformat()}" / "trades.parquet"
+    path = archive / f"date={day.isoformat()}.trades.parquet"
     pq.write_table(edit(pq.read_table(path)), path)
 
 
@@ -154,7 +153,7 @@ def variant(pattern: Pattern, day: dt.date, edit: Callable[[pa.Table], pa.Table]
 def manifest_of(pattern: Pattern, archive: Path) -> list[dict[str, Any]]:
     out = []
     for day in pattern.days:
-        path = archive / f"date={day.isoformat()}" / "trades.parquet"
+        path = archive / f"date={day.isoformat()}.trades.parquet"
         raw = path.read_bytes()
         out.append({"name": data.archive_day_name(day), "bytes": len(raw), "sha256": sha_of(raw)})
     return out

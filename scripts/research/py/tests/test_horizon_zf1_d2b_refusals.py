@@ -385,11 +385,11 @@ def test_a_day_file_that_is_missing_or_changed_is_refused_by_the_anchor(
 ) -> None:
     archive = copy_archive(priced_archive(small()))
     world = make_world(tmp_path / "w", monkeypatch, archive=archive)
-    path = archive / "date=2026-06-20" / "trades.parquet"
+    path = archive / "date=2026-06-20.trades.parquet"
     original = path.read_bytes()
     path.unlink()
     err = assert_refused(world, capsys, "anchor", "AnchorError")
-    assert "file=date=2026-06-20/trades.parquet" in err
+    assert "file=date=2026-06-20.trades.parquet" in err
     path.write_bytes(original[: len(original) // 2])
     assert_refused(world, capsys, "anchor", "AnchorError")
     assert world.kinds() == ["start", "end", "start", "end"]

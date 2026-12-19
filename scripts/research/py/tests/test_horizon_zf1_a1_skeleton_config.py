@@ -267,7 +267,7 @@ def test_a_missing_file_stops_the_pass_at_the_window_that_needs_it_after_the_ear
     root = tmp_path / "archive"
     one_print_per_day(root, [D0, D1])
     visited: list[dt.date] = []
-    with pytest.raises(DataError, match="archive day file missing: date=2025-01-21/trades.parquet"):
+    with pytest.raises(DataError, match=r"archive day file missing: date=2025-01-21\.trades\.parquet"):
         run_walk(root, [D0, D1, D2], make_config(tmp_path), visit=lambda w: visited.append(w.centre))
     assert visited == [D0]
 

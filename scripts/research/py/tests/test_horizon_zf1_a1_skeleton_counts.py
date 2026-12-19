@@ -289,7 +289,7 @@ def test_an_arrow_error_on_a_fee_column_surfaces_as_a_reader_error_with_no_value
     )
     write_files(tmp_path / "archive", {D1: [pr(D1, 1, B, maker_fee=[7_777_777])]}, schema=schema)
     with pytest.raises(
-        ReaderError, match=r"date=2025-01-20/trades\.parquet: \w+ while reading the maker fee column"
+        ReaderError, match=r"date=2025-01-20\.trades\.parquet: \w+ while reading the maker fee column"
     ) as caught:
         run_walk(tmp_path / "archive", [D1], make_config(tmp_path))
     assert "7777777" not in str(caught.value)

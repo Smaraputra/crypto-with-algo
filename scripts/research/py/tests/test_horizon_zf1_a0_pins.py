@@ -141,9 +141,8 @@ def make_row(day: dt.date, second: float, row_id: int, over: dict[str, Any]) -> 
 
 def write_day(root: Path, day: dt.date, groups: list[list[Spec]], ids: Any) -> None:
     """One day file, one Parquet row group per entry of `groups`."""
-    folder = root / f"date={day.isoformat()}"
-    folder.mkdir(parents=True, exist_ok=True)
-    with pq.ParquetWriter(folder / "trades.parquet", SCHEMA) as writer:
+    root.mkdir(parents=True, exist_ok=True)
+    with pq.ParquetWriter(root / f"date={day.isoformat()}.trades.parquet", SCHEMA) as writer:
         for group in groups:
             rows = [make_row(day, second, next(ids), over) for second, over in group]
             writer.write_table(pa.Table.from_pylist(rows, schema=SCHEMA))
@@ -309,7 +308,7 @@ def test_the_pin_fixture_holds_no_zero_account_id_and_reaches_its_branches(
     archive, markets = build_archive(tmp_path)
     for day in (J30, J31, F01):
         table = pq.read_table(
-            archive / f"date={day.isoformat()}" / "trades.parquet", columns=["ask_account_id", "bid_account_id"]
+            archive / f"date={day.isoformat()}.trades.parquet", columns=["ask_account_id", "bid_account_id"]
         )
         for name in ("ask_account_id", "bid_account_id"):
             assert 0 not in table.column(name).to_pylist(), name

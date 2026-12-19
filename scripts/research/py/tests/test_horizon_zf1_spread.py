@@ -447,7 +447,7 @@ def test_cli_copy_exits_non_zero_but_still_writes_its_record(
 ) -> None:
     archive = tmp_path / "archive"
     write_day(archive, W2_MON, [{}])
-    path = archive / f"date={W2_MON.isoformat()}" / "trades.parquet"
+    path = archive / f"date={W2_MON.isoformat()}.trades.parquet"
     listing = tmp_path / "l.tsv"
     listing.write_text(
         "date\tbytes\tsha256\n"

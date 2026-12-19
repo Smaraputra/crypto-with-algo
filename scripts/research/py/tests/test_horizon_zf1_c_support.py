@@ -114,9 +114,8 @@ def write_pattern_day(root: Path, day: dt.date, seed: int = 7) -> int:
         {name: _column(np.concatenate(parts[name]), name) for name in SCHEMA.names},
         schema=SCHEMA,
     )
-    folder = root / f"date={day.isoformat()}"
-    folder.mkdir(parents=True, exist_ok=True)
-    pq.write_table(table, folder / "trades.parquet")
+    root.mkdir(parents=True, exist_ok=True)
+    pq.write_table(table, root / f"date={day.isoformat()}.trades.parquet")
     return table.num_rows
 
 

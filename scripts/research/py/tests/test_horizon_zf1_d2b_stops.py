@@ -88,7 +88,7 @@ def world(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, memo: list[Call]) -> 
 def stop_line(stage: str, error: str) -> str:
     return (
         rf"horizon-zf1 run: stage={re.escape(stage)} error={error}"
-        r"( file=date=\d{4}-\d{2}-\d{2}/trades\.parquet)?( column=[a-z_]+)?\n"
+        r"( file=date=\d{4}-\d{2}-\d{2}\.trades\.parquet)?( column=[a-z_]+)?\n"
     )
 
 
@@ -148,14 +148,23 @@ def test_a_dataerror_of_the_account_pass_names_the_file_and_the_column_and_nothi
 ) -> None:
     def failing(*args: Any, **kwargs: Any) -> Any:
         raise data.DataError(
-            "date=2026-06-15/trades.parquet: column(s) ['maker_fee'] absent, the file's columns are [123456, 7777]"
+            "date=2026-06-15.trades.parquet: column(s) ['maker_fee'] absent, the file's columns are [123456, 7777]"
         )
 
     monkeypatch.setattr(skeleton, "collect_accounts", failing)
     err = assert_stop(world, capsys, "accounts", "DataError")
-    expected = "horizon-zf1 run: stage=accounts error=DataError file=date=2026-06-15/trades.parquet column=maker_fee\n"
+    expected = "horizon-zf1 run: stage=accounts error=DataError file=date=2026-06-15.trades.parquet column=maker_fee\n"
     assert err == expected
     assert "123456" not in err + all_file_texts(world.output)
+
+
+def test_the_detail_of_a_stop_line_names_a_flat_day_file_and_nothing_else() -> None:
+    flat = data.DataError("date=2026-06-15.trades.parquet: missing")
+    assert run_study._detail(flat, run_study.ARCHIVE) == " file=date=2026-06-15.trades.parquet"
+    fold = data.DataError("date=2026-06-15.parquet: missing")
+    assert run_study._detail(fold, run_study.ARCHIVE) == ""
+    old_shape = data.DataError("date=2026-06-15/trades.parquet: missing")
+    assert run_study._detail(old_shape, run_study.ARCHIVE) == ""
 
 
 def test_an_error_that_is_not_a_dataerror_prints_its_class_only(
@@ -165,7 +174,7 @@ def test_an_error_that_is_not_a_dataerror_prints_its_class_only(
 
     def failing(root: Any, types: Any, days: Any, config: Any, **kwargs: Any) -> Any:
         if kwargs.get("source") is None:
-            raise ValueError("a value 777 and date=2026-06-15/trades.parquet column(s) ['price']")
+            raise ValueError("a value 777 and date=2026-06-15.trades.parquet column(s) ['price']")
         return real(root, types, days, config, **kwargs)
 
     monkeypatch.setattr(accumulate, "run_pass", failing)
@@ -179,7 +188,7 @@ def test_the_cause_and_the_context_of_an_error_are_never_read(
 ) -> None:
     def failing(*args: Any, **kwargs: Any) -> Any:
         try:
-            raise data.DataError("date=2026-06-15/trades.parquet: column(s) ['price'] absent")
+            raise data.DataError("date=2026-06-15.trades.parquet: column(s) ['price'] absent")
         except data.DataError as inner:
             raise ValueError("secret 424242") from inner
 
@@ -692,7 +701,7 @@ def test_a_defect_of_a_day_file_is_a_stop_that_names_at_most_a_file_and_a_column
     err = assert_stop(world, capsys, stage, "DataError")
     assert err.count(" ") <= 8
     if name == "column absent in a day file":
-        assert err.endswith("file=date=2026-06-20/trades.parquet column=maker_fee\n")
+        assert err.endswith("file=date=2026-06-20.trades.parquet column=maker_fee\n")
     if name == "price column absent":
         assert err.endswith("column=price\n")
     assert os.path.getsize(world.attempts_path) < 1000

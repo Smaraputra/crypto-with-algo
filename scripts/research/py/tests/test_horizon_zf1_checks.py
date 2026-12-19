@@ -81,9 +81,8 @@ def write_day(
     group: int | None = None,
     schema: pa.Schema = SCHEMA,
 ) -> Path:
-    folder = root / f"date={day.isoformat()}"
-    folder.mkdir(parents=True, exist_ok=True)
-    path = folder / "trades.parquet"
+    root.mkdir(parents=True, exist_ok=True)
+    path = root / f"date={day.isoformat()}.trades.parquet"
     rows = make_rows(day, overrides)
     for row in rows:
         for name in list(row):
@@ -433,7 +432,7 @@ def _listing(path: Path, rows: list[tuple[str, int, str | None]], header: str = 
 
 
 def _row(root: Path, day: dt.date) -> tuple[str, int, str]:
-    p = root / f"date={day.isoformat()}" / "trades.parquet"
+    p = root / f"date={day.isoformat()}.trades.parquet"
     return day.isoformat(), p.stat().st_size, hashlib.sha256(p.read_bytes()).hexdigest()
 
 
@@ -445,7 +444,7 @@ def test_copy_matches_the_listing_and_writes_the_manifest(tmp_path: Path) -> Non
     assert out["ok"] is True and out["files"] == 2
     assert out["listing_rows_outside_span"] == 1 and out["listing_rows_in_range"] == 2
     names = [m["name"] for m in out["manifest"]]
-    assert names == ["date=2025-01-20/trades.parquet", "date=2025-01-21/trades.parquet"]
+    assert names == ["date=2025-01-20.trades.parquet", "date=2025-01-21.trades.parquet"]
     assert out["manifest"][0]["sha256"] == _row(tmp_path, D1)[2]
     assert out["total_bytes"] == sum(m["bytes"] for m in out["manifest"])
 
@@ -457,7 +456,7 @@ def test_copy_lists_a_missing_day_an_extra_day_and_a_changed_byte(tmp_path: Path
     rows = [_row(tmp_path, D1), _row(tmp_path, D2), ("2025-01-23", 100, "cd")]
     listing = _listing(tmp_path / "l.tsv", rows)
     # a changed byte with the same size, and an extra day
-    victim = tmp_path / f"date={D1.isoformat()}" / "trades.parquet"
+    victim = tmp_path / f"date={D1.isoformat()}.trades.parquet"
     raw = bytearray(victim.read_bytes())
     raw[len(raw) // 2] ^= 0xFF
     victim.write_bytes(bytes(raw))

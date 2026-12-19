@@ -123,7 +123,7 @@ REFUSAL_STAGES = frozenset({ARGUMENTS, OUTPUT, LEGS, BRACKETS, TREE, FIRST_RUN, 
 # The stages where rule 9 item 3 places its stops before any statistic: a DataError there may name a file or a column.
 DETAIL_STAGES = frozenset({ARCHIVE, ANCHOR, SETS, PARAMETERS, ACCOUNTS, PASS_1, RECOUNT, PASS_2})
 
-_DAY_NAME = re.compile(r"date=\d{4}-\d{2}-\d{2}/trades\.parquet")
+_DAY_NAME = re.compile(r"date=\d{4}-\d{2}-\d{2}\.trades\.parquet")
 _COLUMN_NAME = re.compile(r"column(?:\(s\))?[ :]*\[?['\"]?([a-z_]+)")
 _MONTH = re.compile(r"\d{4}-(?:0[1-9]|1[0-2])")
 _HEX40 = re.compile(r"[0-9a-f]{40}")

@@ -194,7 +194,7 @@ def test_no_account_id_and_no_price_reaches_a_printed_line_a_log_line_or_the_res
     texts = outcome.out + outcome.err + outcome.attempts + outcome.result.decode("utf-8")
     for account in (ACCOUNT + 1, ACCOUNT + 2):
         assert str(account) not in texts
-    table = pq.read_table(priced_archive(small()) / "date=2026-06-15" / "trades.parquet", columns=["price"])
+    table = pq.read_table(priced_archive(small()) / "date=2026-06-15.trades.parquet", columns=["price"])
     for price in table.column("price").to_pylist()[:50]:
         assert str(price) not in texts
 

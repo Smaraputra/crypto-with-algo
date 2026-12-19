@@ -1,5 +1,5 @@
 """Tests of `horizon/zf1/prices.py` (Part D1b item 1), on fixture Parquet files written under `tmp_path`. No real price
-is read. The archive layout is the pull's: `<root>/date=YYYY-MM-DD/trades.parquet`.
+is read. The archive layout is the pull's: `<root>/date=YYYY-MM-DD.trades.parquet`.
 
 The anchor of each test is a `lock.AnchorChecked` built by the helper `anchor_for` with `lock._TOKEN`. The static test
 of Part D1a scans `horizon/zf1/*.py` only, so a test file may name the token.
@@ -65,9 +65,8 @@ def make_row(index: int, **over: Any) -> dict[str, Any]:
 def write_day(
     root: Path, rows: list[dict[str, Any]], *, day: dt.date = DAY, group: int = 2, schema: pa.Schema = SCHEMA
 ) -> Path:
-    folder = root / f"date={day.isoformat()}"
-    folder.mkdir(parents=True, exist_ok=True)
-    path = folder / "trades.parquet"
+    root.mkdir(parents=True, exist_ok=True)
+    path = root / f"date={day.isoformat()}.trades.parquet"
     kept = [{name: row[name] for name in schema.names} for row in rows]
     pq.write_table(pa.Table.from_pylist(kept, schema=schema), path, row_group_size=group)
     return path
@@ -271,7 +270,7 @@ def test_a_null_block_time_stops_with_a_count(tmp_path: Path) -> None:
 def test_a_file_that_is_not_in_the_manifest_stops_naming_it(tmp_path: Path) -> None:
     source = make_source(tmp_path, MIXED)
     other = DAY + dt.timedelta(days=1)
-    named = f"date={other.isoformat()}/trades.parquet: the day file is not"
+    named = f"date={other.isoformat()}.trades.parquet: the day file is not"
     with pytest.raises(data.DataError, match=re.escape(named)):
         source(other)
 
@@ -279,13 +278,13 @@ def test_a_file_that_is_not_in_the_manifest_stops_naming_it(tmp_path: Path) -> N
 def test_a_missing_file_stops_naming_it(tmp_path: Path) -> None:
     source = make_source(tmp_path, MIXED)
     data.archive_day_path(tmp_path / "archive", DAY).unlink()
-    with pytest.raises(data.DataError, match=re.escape("archive day file missing: date=2025-03-03/trades.parquet")):
+    with pytest.raises(data.DataError, match=re.escape("archive day file missing: date=2025-03-03.trades.parquet")):
         source(DAY)
 
 
 def test_a_file_whose_size_differs_from_the_manifest_stops_naming_it(tmp_path: Path) -> None:
     source = make_source(tmp_path, MIXED, size_delta=1)
-    with pytest.raises(data.DataError, match=re.escape("date=2025-03-03/trades.parquet: the size of the day file")):
+    with pytest.raises(data.DataError, match=re.escape("date=2025-03-03.trades.parquet: the size of the day file")):
         source(DAY)
 
 

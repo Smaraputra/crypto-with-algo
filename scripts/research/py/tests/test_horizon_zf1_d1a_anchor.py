@@ -136,10 +136,9 @@ def build(
     sizes: dict[str, int] = {}
     shas: dict[str, str] = {}
     for index, day in enumerate(DAYS):
-        folder = archive / f"date={day.isoformat()}"
-        folder.mkdir(parents=True)
+        archive.mkdir(parents=True, exist_ok=True)
         content = bytes([index + 1]) * SIZES[index]
-        (folder / "trades.parquet").write_bytes(content)
+        (archive / f"date={day.isoformat()}.trades.parquet").write_bytes(content)
         name = data.archive_day_name(day)
         names.append(name)
         sizes[name] = len(content)
@@ -308,7 +307,7 @@ def test_the_manifest_days_are_the_days_of_the_skeleton_study_days(
     assert env.day_names == expected
     assert [entry["name"] for entry in env.anchor["file_manifest"]] == expected
     assert list(run_check(env).file_manifest) == expected
-    assert len(expected) == 10 and expected[0] == "date=2026-06-21/trades.parquet"
+    assert len(expected) == 10 and expected[0] == "date=2026-06-21.trades.parquet"
 
 
 def test_the_record_names_are_the_ones_of_the_dry_run_command() -> None:
@@ -605,14 +604,14 @@ def test_a_found_manifest_is_compared_name_by_name_both_ways(tmp_path: Path, mon
     manifest[second] = (env.day_sizes[second] + 1, env.day_shas[second])
     manifest[third] = (env.day_sizes[third], OTHER_HEX)
     del manifest[env.day_names[3]]
-    manifest["date=2026-07-01/trades.parquet"] = (1, OTHER_HEX)
+    manifest["date=2026-07-01.trades.parquet"] = (1, OTHER_HEX)
     found = {"file_manifest": manifest}
     assert lock.anchor_problems(env.anchor, digest=env.digest, found=found, spread_values=None) == [
         f"day file {first} is missing",
         f"day file {second}: the size differs from the anchor manifest",
         f"day file {third}: the sha256 differs from the anchor manifest",
         f"day file {env.day_names[3]} is in the anchor manifest and was not read",
-        "day file date=2026-07-01/trades.parquet is read and is not in the anchor manifest",
+        "day file date=2026-07-01.trades.parquet is read and is not in the anchor manifest",
     ]
 
 
@@ -889,8 +888,8 @@ def test_the_last_dry_run_must_have_passed(tmp_path: Path, monkeypatch: pytest.M
 
 def test_a_day_file_that_is_missing_is_a_problem_by_its_name(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     env = build(tmp_path, monkeypatch)
-    (env.archive / "date=2026-06-25" / "trades.parquet").unlink()
-    assert refused(env) == ["day file date=2026-06-25/trades.parquet is missing"]
+    (env.archive / "date=2026-06-25.trades.parquet").unlink()
+    assert refused(env) == ["day file date=2026-06-25.trades.parquet is missing"]
 
 
 def test_a_day_file_whose_size_differs_from_the_manifest_is_a_problem_by_its_name(
@@ -915,7 +914,7 @@ def test_a_day_file_with_the_same_size_and_other_bytes_differs_by_its_sha256_alo
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     env = build(tmp_path, monkeypatch)
-    path = env.archive / "date=2026-06-25" / "trades.parquet"
+    path = env.archive / "date=2026-06-25.trades.parquet"
     path.write_bytes(b"\xff" * path.stat().st_size)
     assert refused(env) == [f"day file {env.day_names[4]}: the sha256 differs from the anchor manifest"]
 
@@ -928,9 +927,9 @@ def test_a_day_that_the_manifest_lacks_and_a_name_that_is_not_a_day_of_the_span_
     removed = short["file_manifest"].pop(7)
     assert refused(env, short) == [f"day file {removed['name']} is read and is not in the anchor manifest"]
     longer = copy.deepcopy(env.anchor)
-    longer["file_manifest"].insert(0, {"name": "date=2026-06-20/trades.parquet", "bytes": 5, "sha256": OTHER_HEX})
+    longer["file_manifest"].insert(0, {"name": "date=2026-06-20.trades.parquet", "bytes": 5, "sha256": OTHER_HEX})
     assert refused(env, longer) == [
-        "day file date=2026-06-20/trades.parquet is in the anchor manifest and was not read"
+        "day file date=2026-06-20.trades.parquet is in the anchor manifest and was not read"
     ]
 
 
@@ -1137,8 +1136,8 @@ def test_a_day_file_that_is_a_link_to_another_day_is_a_data_error_that_propagate
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     env = build(tmp_path, monkeypatch)
-    path = env.archive / "date=2026-06-25" / "trades.parquet"
-    other = env.archive / "date=2026-06-26" / "trades.parquet"
+    path = env.archive / "date=2026-06-25.trades.parquet"
+    other = env.archive / "date=2026-06-26.trades.parquet"
     path.unlink()
     os.symlink(other, path)
     with pytest.raises(data.DataError) as caught:
@@ -1199,7 +1198,7 @@ def test_the_token_is_not_stored_and_the_object_is_frozen(tmp_path: Path, monkey
     with pytest.raises(AttributeError):
         del checked.named_digest
     with pytest.raises(TypeError):
-        checked.file_manifest["date=2026-06-21/trades.parquet"] = (1, "x")  # type: ignore[index]
+        checked.file_manifest["date=2026-06-21.trades.parquet"] = (1, "x")  # type: ignore[index]
 
 
 def test_replace_copy_deepcopy_and_pickle_cannot_build_a_new_one(
