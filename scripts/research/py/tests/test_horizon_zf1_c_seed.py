@@ -245,6 +245,23 @@ def test_a_file_more_than_the_pass_asked_for_is_out_of_step(tmp_path: Path, monk
     no_producer_left()
 
 
+def test_a_failure_the_producer_reports_after_a_clean_pass_stops_the_seed_and_names_its_class(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Gate 189 finding 2 (a): the pass ends without asking for a file, and the item after it is a `_FailItem`, which
+    # must not read as "out of step".
+    task = stub_task(tmp_path)
+
+    def failing(task_: dryrun.SeedTask, plants: Any, feed: Any) -> None:
+        feed.put(dryrun._FailItem("DataError"))
+
+    monkeypatch.setattr(dryrun, "_produce", failing)
+    monkeypatch.setattr(accumulate, "run_pass", fake_pass(stub_pass_result(task.shared.tally, COUNTS)))
+    with pytest.raises(DataError, match="^generation stopped: DataError$"):
+        dryrun.priced_pass(task, {}, None)
+    no_producer_left()
+
+
 def test_an_error_of_the_producer_stops_the_seed_and_names_its_class_only(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -363,6 +380,38 @@ def test_a_planted_seed_records_the_unplanted_spread_it_took_its_size_from() -> 
         assert spread["unplanted_S_ref"] == float(unplanted.record["S_ref"])
         assert spread["star_ratio_median"] is not None and spread["star_ratio_median"] > 0
         assert set(spread["min_price"]) == {"spread", "spread_unplanted", "priced"}
+
+
+def test_the_star_ratio_runs_over_every_market_week_measured_in_both_records_and_the_ratios_over_judged_weeks(
+    tmp_path: Path,
+) -> None:
+    # Gate 189 finding 2 (c). Two measured market-weeks, the second of a week that is not judged. The star ratios are
+    # 0.9 / 0.45 = 2 and 1.5 / 0.375 = 4, so their median is 3 when both rows count and 2 when only the judged one does.
+    task = stub_task(tmp_path)
+
+    def row(market: int, star: float, judged: bool) -> dict[str, Any]:
+        return {
+            "market_id": market,
+            "week_start": "2025-01-20",
+            "S_kv": 0.6,
+            "S_star_kv": star,
+            "judged_week": judged,
+            "minutes": 10,
+        }
+
+    planted = dryrun._SpreadPass({"S_ref": 1.0, "market_weeks": [row(1, 0.9, True), row(2, 1.5, False)]}, "a" * 64, 1.0)
+    unplanted = dryrun._SpreadPass(
+        {"S_ref": 1.0, "market_weeks": [row(1, 0.45, True), row(2, 0.375, False)]}, "b" * 64, 1.0
+    )
+    summary = dryrun._spread_summary(task, planted, unplanted)
+    assert summary["market_weeks_measured"] == 2 and summary["market_weeks_measured_judged"] == 1
+    assert len(summary["ratios"]) == 1
+    assert summary["ratio_reason"] is None
+    assert summary["star_ratio_median"] == pytest.approx(3.0)
+    assert summary["star_ratio_reason"] is None
+    # on the small fixture of the support module the ratios of the judged weeks and the star ratio both exist
+    for part in small_parts():
+        assert part["spread"]["ratio_reason"] is None
 
 
 def test_the_small_fixture_has_the_size_the_support_module_states() -> None:

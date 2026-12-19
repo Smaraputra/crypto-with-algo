@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import pyarrow.parquet as pq
 import pytest
 
 from horizon.zf1 import checks, data, density, dryrun, lock, run, run_pattern, skeleton
@@ -126,6 +127,28 @@ def test_every_walk_reads_exactly_the_return_free_columns_and_no_price_column(
         assert not set(columns) & {"price", "size", "usdc_amount"}
     # data.read_day reads `wanted`: the argument plus the block time, once (brief item 1, gate 188 finding 3).
     assert list(dict.fromkeys([*RETURN_FREE_COLUMNS, data.BLOCK_TIME])) == [*RETURN_FREE_COLUMNS, "timestamp"]
+
+
+def test_the_parquet_reader_is_asked_for_the_timestamp_alone_or_the_return_free_columns_and_the_timestamp(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Gate 189 finding 1: the assertion above rebuilds the expression of `data.read_day`, so it would still pass if
+    # `read_day` asked for another column. This one records what reaches the reader of the Parquet file itself.
+    asked: list[list[str]] = []
+    real = pq.ParquetFile.read_row_group
+
+    def recording(self: pq.ParquetFile, i: int, columns: Any = None, *args: Any, **kwargs: Any) -> Any:
+        asked.append(list(columns))
+        return real(self, i, columns, *args, **kwargs)
+
+    monkeypatch.setattr(pq.ParquetFile, "read_row_group", recording)
+    root = tmp_path / "archive"
+    write_hand(root, [fill(D1, 1, micros(D1, 12), None, market=1), fill(D2, 2, micros(D2, 12), None, market=2)])
+    run_hand(root, tmp_path)
+    assert asked
+    allowed = ([data.BLOCK_TIME], [*RETURN_FREE_COLUMNS, data.BLOCK_TIME])
+    assert [columns for columns in asked if columns not in allowed] == []
+    assert allowed[0] in asked and allowed[1] in asked
 
 
 def test_a_planted_seed_reads_no_price_column_in_any_of_its_four_walks(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -388,6 +411,29 @@ def test_amendment_2_writes_the_a2_name_and_the_envelope_has_the_stage_the_check
         assert block["cgroup_memory_peak"] is None or isinstance(block["cgroup_memory_peak"], int)
         assert block["omp_num_threads"] is None or isinstance(block["omp_num_threads"], str)
         assert "run" not in envelope["result"]
+
+
+def test_a_record_that_appears_during_the_run_is_never_overwritten(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Gate 189 finding 2 (b): every refusal above is caught at the start of the command. The second check of `run.py`
+    # runs after the hours of the pass, so the command is wrapped: it runs, then a record appears under the name.
+    fixture = small()
+    apply_brackets(monkeypatch, fixture.brackets)
+    patch_seeds(monkeypatch)
+    real = run_pattern.command
+
+    def appearing(*args: Any, **kwargs: Any) -> Any:
+        outcome = real(*args, **kwargs)
+        outcome[0].write_text("kept")
+        return outcome
+
+    monkeypatch.setattr(run_pattern, "command", appearing)
+    code, stdout, stderr = run_cli(capsys, pattern_argv(fixture, tmp_path, workers="1", amendment="0"))
+    assert code == 2, stderr
+    assert stdout == ""
+    assert "exists already, a record is never overwritten" in stderr, stderr
+    assert (tmp_path / "horizon_zf1_dryrun.json").read_text() == "kept"
 
 
 def test_a_second_run_with_the_same_amendment_refuses_and_leaves_the_record_as_it_was(

@@ -197,7 +197,8 @@ class Generator:
 
     FILES. A day file is complete when all its prints have a price. A complete file is handed to
     `sink(day, prints, values)` only after every earlier file of the day list has been handed (an empty file included),
-    so files go out strictly in day order. `finish()` raises when a file was left. `hexdigest()` is a sha256 over
+    so files go out strictly in day order. `finish()` raises when a file was left or the last window of the day list
+    (`units_settled_us` = INT64_MAX) was not visited. `hexdigest()` is a sha256 over
     `(day ISO date, values.tobytes())` of every file handed, in order, and `min_price` the smallest price made."""
 
     def __init__(
