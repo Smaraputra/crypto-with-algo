@@ -1,10 +1,10 @@
 """Tests of the command `pattern` (`run.py` and `run_pattern.py`), tests 18 to 23 of the brief.
 
-The two runs of the command (`--workers 1 --amendment 0` and `--workers 2 --amendment 2`) are made once per module on
-the small print-pattern fixture, with the brackets and the seed lists of `lock` replaced by `monkeypatch` in the parent
-(never by an edit of `lock.py`) and the seed lists cut to one N null, one W null, one M plant and one T plant. The
-refusals are tested without a pass: a walk would fail the test, since each refusal comes before any archive file is
-opened."""
+The three runs of the command (`--workers 1 --amendment 0 --repeat 0`, `--workers 2 --amendment 2 --repeat 0` and
+`--workers 1 --amendment 0 --repeat 1`) are made once per module on the small print-pattern fixture, with the
+brackets and the seed lists of `lock` replaced by `monkeypatch` in the parent (never by an edit of `lock.py`) and the
+seed lists cut to one N null, one W null, one M plant and one T plant. The refusals are tested without a pass: a walk
+would fail the test, since each refusal comes before any archive file is opened."""
 
 from __future__ import annotations
 
@@ -51,15 +51,26 @@ RETURN_FREE_COLUMNS = [
 ]
 
 
+def records_folder_of(out: Path) -> Path:
+    """The empty folder that `pattern_argv` passes as `--records` when none is given: a sibling of `--out`, so no
+    listing of `--out` holds it."""
+    return out.parent / f"{out.name}-records"
+
+
 def pattern_argv(
     fixture: Pattern,
     out: Path,
     *,
     workers: str = "1",
     amendment: str = "0",
+    repeat: str = "0",
     record: Path | None = None,
     sha: str | None = None,
+    records: Path | None = None,
 ) -> list[str]:
+    if records is None:
+        records = records_folder_of(out)
+        records.mkdir(exist_ok=True)
     options = {
         "--archive-root": str(fixture.archive),
         "--markets": str(fixture.markets),
@@ -68,6 +79,8 @@ def pattern_argv(
         "--out": str(out),
         "--workers": workers,
         "--amendment": amendment,
+        "--repeat": repeat,
+        "--records": str(records),
     }
     return argv_of("pattern", options)
 
@@ -89,8 +102,10 @@ class Runs:
     brackets: dict[str, Any]
     folder_a: Path
     folder_b: Path
+    folder_c: Path
     a: tuple[int, str, str]
     b: tuple[int, str, str]
+    c: tuple[int, str, str]
 
 
 @pytest.fixture(scope="module")
@@ -98,13 +113,15 @@ def runs(tmp_path_factory: pytest.TempPathFactory) -> Runs:
     fixture = small()
     folder_a = tmp_path_factory.mktemp("pattern-a")
     folder_b = tmp_path_factory.mktemp("pattern-b")
+    folder_c = tmp_path_factory.mktemp("pattern-c")
     with pytest.MonkeyPatch.context() as patch:
         apply_brackets(patch, fixture.brackets)
         patch_seeds(patch)
         brackets = run_pattern.check_brackets()
-        a = invoke(pattern_argv(fixture, folder_a, workers="1", amendment="0"))
-        b = invoke(pattern_argv(fixture, folder_b, workers="2", amendment="2"))
-    return Runs(brackets, folder_a, folder_b, a, b)
+        a = invoke(pattern_argv(fixture, folder_a, workers="1", amendment="0", repeat="0"))
+        b = invoke(pattern_argv(fixture, folder_b, workers="2", amendment="2", repeat="0"))
+        c = invoke(pattern_argv(fixture, folder_c, workers="1", amendment="0", repeat="1"))
+    return Runs(brackets, folder_a, folder_b, folder_c, a, b, c)
 
 
 def envelope_of(path: Path) -> dict[str, Any]:
@@ -390,6 +407,8 @@ def test_amendment_2_writes_the_a2_name_and_the_envelope_has_the_stage_the_check
             "out": folder.name,
             "workers": workers,
             "amendment": amendment,
+            "repeat": 0,
+            "records": records_folder_of(folder).name,
             "record": name,
         }
         block = envelope["run"]
@@ -451,3 +470,193 @@ def test_a_second_run_with_the_same_amendment_refuses_and_leaves_the_record_as_i
         monkeypatch,
     )
     assert path.read_bytes() == before
+
+
+# ---------------------------------------------------------------- Part D1a: the record names, --records, legs, plant
+
+
+@pytest.mark.parametrize(
+    ("amendment", "repeat", "name"),
+    [
+        (0, 0, "horizon_zf1_dryrun.json"),
+        (0, 1, "horizon_zf1_dryrun_r1.json"),
+        (0, 12, "horizon_zf1_dryrun_r12.json"),
+        (2, 0, "horizon_zf1_dryrun_a2.json"),
+    ],
+)
+def test_record_name_builds_the_three_forms(amendment: int, repeat: int, name: str) -> None:
+    assert run_pattern.record_name(amendment, repeat) == name
+
+
+@pytest.mark.parametrize(
+    ("amendment", "repeat", "text"),
+    [
+        (1, 1, "--amendment and --repeat are not both above 0"),
+        (2, 3, "--amendment and --repeat are not both above 0"),
+        (-1, 0, "--amendment and --repeat are not below 0"),
+        (0, -1, "--amendment and --repeat are not below 0"),
+        (-1, -1, "--amendment and --repeat are not below 0"),
+    ],
+)
+def test_record_name_refuses_both_above_zero_and_a_negative_with_a_fixed_text(
+    amendment: int, repeat: int, text: str
+) -> None:
+    with pytest.raises(run_pattern.DataError) as caught:
+        run_pattern.record_name(amendment, repeat)
+    assert str(caught.value) == text
+
+
+def test_repeat_1_writes_the_r1_name_and_records_the_repeat_and_the_records_folder(runs: Runs) -> None:
+    code, stdout, stderr = runs.c
+    assert (code, stderr) == (0, "")
+    name = "horizon_zf1_dryrun_r1.json"
+    assert sorted(p.name for p in runs.folder_c.iterdir()) == [name]
+    assert_path_and_hash_only(stdout, runs.folder_c / name)
+    envelope = envelope_of(runs.folder_c / name)
+    arguments = envelope["arguments"]
+    assert (arguments["amendment"], arguments["repeat"], arguments["record"]) == (0, 1, name)
+    assert arguments["records"] == records_folder_of(runs.folder_c).name
+    # the name carries no part of the result, and the command writes nothing into `--records`
+    plain = envelope_of(runs.folder_a / "horizon_zf1_dryrun.json")
+    assert json.dumps(plain["result"], sort_keys=True) == json.dumps(envelope["result"], sort_keys=True)
+    for folder in (runs.folder_a, runs.folder_b, runs.folder_c):
+        assert list(records_folder_of(folder).iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    ("amendment", "repeat", "name"),
+    [
+        ("0", "0", "horizon_zf1_dryrun.json"),
+        ("0", "2", "horizon_zf1_dryrun_r2.json"),
+        ("3", "0", "horizon_zf1_dryrun_a3.json"),
+    ],
+)
+def test_a_record_name_that_exists_in_records_is_refused_with_no_archive_file_opened(
+    amendment: str,
+    repeat: str,
+    name: str,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fixture = small()
+    apply_brackets(monkeypatch, fixture.brackets)
+    records = tmp_path / "records"
+    records.mkdir()
+    (records / name).write_text("kept")
+    out = tmp_path / "out"
+    out.mkdir()
+    refused(
+        capsys,
+        pattern_argv(fixture, out, amendment=amendment, repeat=repeat, records=records),
+        "exists already in --records, a record is never overwritten",
+        monkeypatch,
+    )
+    assert (records / name).read_text() == "kept"
+    assert list(out.iterdir()) == []
+
+
+def test_a_repeat_record_that_exists_in_out_is_refused(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fixture = small()
+    apply_brackets(monkeypatch, fixture.brackets)
+    (tmp_path / "horizon_zf1_dryrun_r2.json").write_text("kept")
+    refused(
+        capsys,
+        pattern_argv(fixture, tmp_path, repeat="2"),
+        "the dry run record exists already, a record is never overwritten",
+        monkeypatch,
+    )
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["horizon_zf1_dryrun_r2.json"]
+
+
+@pytest.mark.parametrize("kind", ["missing", "file"])
+def test_a_records_that_is_not_a_folder_is_refused(
+    kind: str, tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fixture = small()
+    apply_brackets(monkeypatch, fixture.brackets)
+    records = tmp_path / "records"
+    if kind == "file":
+        records.write_text("not a folder")
+    out = tmp_path / "out"
+    out.mkdir()
+    refused(
+        capsys,
+        pattern_argv(fixture, out, records=records),
+        "--records is not an existing folder",
+        monkeypatch,
+    )
+
+
+def test_both_an_amendment_and_a_repeat_above_zero_are_refused(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fixture = small()
+    apply_brackets(monkeypatch, fixture.brackets)
+    refused(
+        capsys,
+        pattern_argv(fixture, tmp_path, amendment="1", repeat="1"),
+        "--amendment and --repeat are not both above 0",
+        monkeypatch,
+    )
+
+
+def test_a_repeat_below_zero_is_refused(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fixture = small()
+    apply_brackets(monkeypatch, fixture.brackets)
+    refused(capsys, pattern_argv(fixture, tmp_path, repeat="-1"), "--repeat is below 0", monkeypatch)
+
+
+def test_a_disagreement_of_the_legs_is_refused_with_its_text(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fixture = small()
+    apply_brackets(monkeypatch, fixture.brackets, REGISTERED_LEGS=("M",))
+    monkeypatch.setattr(lock, "STRUCK_LEGS", {"M": "C4"})
+    refused(
+        capsys,
+        pattern_argv(fixture, tmp_path),
+        "the legs of the lock disagree (leg M is both registered and struck; leg T is neither registered nor struck), "
+        "the dry run cannot start",
+        monkeypatch,
+    )
+
+
+def test_both_legs_struck_keep_the_text_of_the_empty_registration(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fixture = small()
+    apply_brackets(monkeypatch, fixture.brackets, REGISTERED_LEGS=())
+    monkeypatch.setattr(lock, "STRUCK_LEGS", {"M": "C4", "T": "C8"})
+    refused(capsys, pattern_argv(fixture, tmp_path), "no leg is registered, the dry run cannot start", monkeypatch)
+
+
+def test_a_struck_leg_that_agrees_with_the_registered_leg_does_not_stop_the_dry_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    apply_brackets(monkeypatch, small().brackets, REGISTERED_LEGS=("M",))
+    monkeypatch.setattr(lock, "STRUCK_LEGS", {"T": "C8"})
+    assert run_pattern.check_brackets()["REGISTERED_LEGS"] == ["M"]
+
+
+def test_a_standard_hold_inside_the_taker_plant_is_refused_with_the_plant_text(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fixture = small()
+    apply_brackets(monkeypatch, fixture.brackets, D_Z=150_000)
+    refused(
+        capsys,
+        pattern_argv(fixture, tmp_path),
+        "the taker plant would fall inside the reference (PLANT_T_LEAD_US >= D_Z), the dry run cannot start",
+        monkeypatch,
+    )
+
+
+def test_a_view_hold_that_disagrees_does_not_stop_the_dry_run(monkeypatch: pytest.MonkeyPatch) -> None:
+    apply_brackets(monkeypatch, small().brackets, D_P=100_000)
+    assert lock.hold_problems() == ("VIEW_T_HOLDS_US",)
+    assert run_pattern.check_brackets()["D_P"] == 100_000

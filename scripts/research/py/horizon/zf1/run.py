@@ -34,9 +34,10 @@ Both print `path<TAB>sha256` of what they wrote and nothing else.
 
 STAGE C (Part C), one subcommand whose envelope says `"stage": "C"`: `pattern` (rule 11), the dry run on the real print
 pattern with synthetic prices (`run_pattern.command`). It reads the real density record, takes every bracket and every
-seed from `lock`, writes `horizon_zf1_dryrun.json` (`--amendment 0`) or `horizon_zf1_dryrun_a<n>.json` into `--out`, a
-folder, never over an existing file, and prints `path<TAB>sha256` and nothing else. The envelope holds a `run` block
-beside `result`.
+seed from `lock`, writes `horizon_zf1_dryrun.json` (`--amendment 0 --repeat 0`), `horizon_zf1_dryrun_r<n>.json`
+(`--repeat n`) or `horizon_zf1_dryrun_a<n>.json` (`--amendment n`) into `--out`, a folder, never over an existing file
+and never under a name that exists in the folder `--records`, and prints `path<TAB>sha256` and nothing else. The
+envelope holds a `run` block beside `result`.
 
 THE SPREAD RECORD IS READ ONCE AND RELEASED (the text's paragraph after the C11 row: "No step before the run holds
 both"). `read_spread_minutes` reads the file's bytes once, hashes those bytes against the given sha256, parses the same
@@ -211,7 +212,22 @@ def _add_stage_c(subs: Any) -> None:
     pattern.add_argument("--out", required=True, type=Path, help="the folder the record is written into")
     pattern.add_argument("--workers", required=True, type=int, choices=range(1, 7), metavar="1-6")
     pattern.add_argument(
-        "--amendment", required=True, type=int, help="0 for the first dry run, n for the repeat of the n-th amendment"
+        "--amendment",
+        required=True,
+        type=int,
+        help="0 for the first dry run and its repeats before the signature, n for the repeat of the n-th amendment",
+    )
+    pattern.add_argument(
+        "--repeat",
+        required=True,
+        type=int,
+        help="0 for the first dry run, n for the n-th repeat before the signature (rule 11 item 8)",
+    )
+    pattern.add_argument(
+        "--records",
+        required=True,
+        type=Path,
+        help="the folder of the committed records, which must hold no file of the record's name",
     )
 
 

@@ -55,11 +55,11 @@ float64 with `a` and `b` the window indices of the unit's query: leg M `m_j = -s
 `g_e = s_e x bps(value_e, mid)`, both clipped to `[-CLIP, CLIP]` by `clip_values`, a value above `CLIP` in absolute
 value being counted as clipped.
 
-# CHOICE: the null and value stops apply rule 9 item 3 to the rows the source returns. For Part D1's source those are
+# CHOICE: the null and value stops apply rule 9 item 3 to the rows the source returns. For Part D1b's source those are
 the prints of rule 2 item 5's definition (the population of A1a's required-field stop), dropped ones included, and for
-Part C's source the prints after the drops. The duplicate `(market, id)` check on a `FilePrices` is a stop the text does
-not name. It covers every row returned, so it is wider than A1a's window duplicate stop, which sees the prints after the
-drops. Carried to the next lock errata draft by the lead.
+Part C's source the prints after the drops. The duplicate `(market, id)` check on a `FilePrices` is the stop of rule 9
+item 3 of lock draft 13 and later on a pair that appears twice among the rows of one day file whose price is read. It
+covers every row returned, so it is wider than A1a's window duplicate stop, which sees the prints after the drops.
 
 THE SUMS (Part B's input), one per leg, one row per (week, market) in `eligible` that has any judged unit of class `Z`
 or `P` of the leg, defined or not, rows in `(week, market)` order. `cells` and `sum_w` are the tally's values of the
@@ -103,8 +103,8 @@ judged path byte for byte as a pass without.
   read or summed) or when the amount (the print's, or the event's sum) is not finite. A unit whose amount is not
   defined or not above zero weighs 0 in a USD spec, falls in no size band and is counted in `no_usd`, whatever the
   spec's weight, and in `usd_not_finite` too when none of its prints is null and the amount is not finite. No amount
-  ever stops the pass (rule 9 item 3 names no stop on it, and rule 10 cannot rescue or sink a leg). The one place where
-  this differs from the text is an amount of +inf, which clause (a) would weigh as positive (its `# CHOICE:` is at
+  ever stops the pass (rule 9 item 3 names no stop on it, and rule 10 cannot rescue or sink a leg). This is rule 10 (a)
+  of lock draft 13 and later: an amount that is not finite weighs 0 and is counted (its `# CHOICE:` is at
   `_Pass._usd`).
 - The cells and the sums. A spec keeps its own pending units and its own rows, flushed at the same moments and in the
   same `(week, market, minute, slot, x, id)` order as the judged leg, so a spec's sums are a function of its inputs
@@ -892,7 +892,8 @@ class _UsdLeg(_Leg):
         # whose `w` is not above zero (two finite amounts whose sum overflows give a `w` of 0) or whose `w x d` is not
         # finite, so that the `Sums` contract (`sum_w` above zero where cells are usable) holds and a USD spec never
         # raises on an amount. A row whose partial sums are not finite (or whose running totals would not be) takes none
-        # of that flush's cells. Carried to the next lock errata draft with the +inf amount CHOICE, for the lead.
+        # of that flush's cells. Section 19 of the lock draft file (draft 14 and later) states this as a rule of the
+        # code, not of the text.
         finite = np.isfinite(u_a) & np.isfinite(t_a) & np.isfinite(u_b) & np.isfinite(t_b)
         entered = finite & (u_a > 0) & (u_b > 0)
         d, w = usd_cell_values(u_a[entered], t_a[entered], u_b[entered], t_b[entered])
@@ -1250,12 +1251,11 @@ class _Pass:
         finite. Leg M: the `amount` of the print. Leg T: the sum of the `amount` of the prints of its event (`members`
         cut by `member_offsets`), in member (id) order. The amount of a print with `amount_null` true is never read: it
         is replaced by 0 before any sum, so a NaN under a null flag reaches nothing."""
-        # CHOICE: the one stated exception to the text, carried to the next lock errata draft. An amount that is not
-        # finite is NOT DEFINED, +inf included, which clause (a) would weigh as positive. A unit whose amount is not
-        # defined or not above zero weighs 0, falls in no size band and is counted in `no_usd`, and, when none of its
-        # prints is null, in `usd_not_finite` too if the amount is not finite. No amount ever stops the pass (rule 9
-        # item 3 names no stop on this field), and because a non-finite amount is never summed, no cell of a USD spec
-        # takes one.
+        # CHOICE: rule 10 (a) of lock draft 13 and later (an amount that is not finite weighs 0 and is counted). An
+        # amount that is not finite is NOT DEFINED, +inf included. A unit whose amount is not defined or not above zero
+        # weighs 0, falls in no size band and is counted in `no_usd`, and, when none of its prints is null, in
+        # `usd_not_finite` too if the amount is not finite. No amount ever stops the pass (rule 9 item 3 names no stop
+        # on this field), and because a non-finite amount is never summed, no cell of a USD spec takes one.
         with np.errstate(all="ignore"):
             if name == "M":
                 index = units.print_index[judged]

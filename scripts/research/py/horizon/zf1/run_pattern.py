@@ -10,13 +10,19 @@ IMPORTS: the standard library and, of the package, `checks`, `data`, `density`, 
 `ru_maxrss` into `command`), no `accumulate`, no `estimate`, no `spread`.
 
 REFUSALS, each a `DataError` with a fixed text that holds no value of the data, before any archive file is opened: a
-bracket the dry run needs is None (the text names the bracket), no leg is registered, the density record's sha256
-differs from the argument, its study, stage or check differs from the ones passed, its `parameters` differ from the dry
-run's own `density.build_parameters(...)` in a key outside `density.IGNORED_PARAMETERS` (the key `markets_sha256` is one
-of those compared), and the record's name exists already (a record is never overwritten, rule 12).
+bracket the dry run needs is None (the text names the bracket), no leg is registered, the legs of the lock disagree
+(`lock.leg_problems()`, the text names legs and checks only), the taker plant would fall inside the reference
+(`lock.hold_problems()` names `PLANT_T_LEAD_US`, that is `PLANT_T_LEAD_US >= D_Z`), the density record's sha256 differs
+from the argument, its study, stage or check differs from the ones passed, its `parameters` differ from the dry run's
+own `density.build_parameters(...)` in a key outside `density.IGNORED_PARAMETERS` (the key `markets_sha256` is one of
+those compared), `--records` is not an existing folder, and the record's name exists already in `--out` or in
+`--records` (a record is never overwritten, rule 12 and rule 11 item 8).
 
-THE RECORD NAME is `horizon_zf1_dryrun.json` for `--amendment 0` and `horizon_zf1_dryrun_a<n>.json` otherwise, in the
-folder `--out`.
+THE RECORD NAME (`record_name(amendment, repeat)`) is `horizon_zf1_dryrun.json` when `--amendment` and `--repeat` are
+both 0, `horizon_zf1_dryrun_r<n>.json` for `--repeat n` with `--amendment 0` (the n-th repeat before the signature),
+and `horizon_zf1_dryrun_a<n>.json` for `--amendment n` with `--repeat 0`, in the folder `--out`. Both above 0, or either
+below 0, is refused. The same name must not exist in the folder `--records` either (the folder of the committed
+`records/`, read, never written).
 
 THE POOL runs one task per seed in `ProcessPoolExecutor(max_workers=workers, mp_context=spawn)`. All the walks of a
 planted seed run in its one task. The parent assembles the parts in seed order: the null seeds of each setting in the
@@ -69,22 +75,44 @@ CGROUP_PEAK = Path("/sys/fs/cgroup/memory.peak")
 RECORD_NAME = "horizon_zf1_dryrun"
 
 
-def record_name(amendment: int) -> str:
-    """`horizon_zf1_dryrun.json` for amendment 0, else `horizon_zf1_dryrun_a<n>.json`."""
-    return f"{RECORD_NAME}.json" if amendment == 0 else f"{RECORD_NAME}_a{amendment}.json"
+def record_name(amendment: int, repeat: int) -> str:
+    """The one place that builds the record name (rule 11 item 8, rule 12): `horizon_zf1_dryrun.json` when both are 0,
+    `horizon_zf1_dryrun_r<n>.json` for `repeat` n above 0 with `amendment` 0 (the n-th repeat before the signature) and
+    `horizon_zf1_dryrun_a<n>.json` for `amendment` n above 0 with `repeat` 0 (the repeat of the n-th amendment). Both
+    above 0, or either below 0, is a DataError with a fixed text."""
+    if amendment < 0 or repeat < 0:
+        raise DataError("--amendment and --repeat are not below 0")
+    if amendment > 0 and repeat > 0:
+        raise DataError("--amendment and --repeat are not both above 0")
+    if amendment > 0:
+        return f"{RECORD_NAME}_a{amendment}.json"
+    if repeat > 0:
+        return f"{RECORD_NAME}_r{repeat}.json"
+    return f"{RECORD_NAME}.json"
 
 
 def check_brackets() -> dict[str, Any]:
-    """The values of the needed brackets as plain JSON. A bracket that is None is a DataError that names it, an empty
-    `REGISTERED_LEGS` is a DataError (rule 8 item 6)."""
+    """The values of the needed brackets as plain JSON. A bracket that is None is a DataError that names it. An empty
+    `REGISTERED_LEGS` is a DataError (rule 8 item 6), and so is any other disagreement of the legs that
+    `lock.leg_problems()` names (the text lists those problems, which hold legs and checks only). A taker plant that
+    would fall inside the reference (`lock.hold_problems()` names `PLANT_T_LEAD_US`, `PLANT_T_LEAD_US >= D_Z`) is a
+    DataError too, so the dry run does not spend hours on a plant that the anchor check refuses anyway. Any other hold
+    problem does not stop the dry run."""
     values: dict[str, Any] = {}
     for name in NEEDED_BRACKETS:
         value = getattr(lock, name)
         if value is None:
             raise DataError(f"the bracket {name} is not filled, the dry run cannot start")
         values[name] = value
-    if len(values["REGISTERED_LEGS"]) == 0:
+    legs = lock.leg_problems()
+    if "REGISTERED_LEGS is empty" in legs:
         raise DataError("no leg is registered, the dry run cannot start")
+    if legs:
+        raise DataError(f"the legs of the lock disagree ({'; '.join(legs)}), the dry run cannot start")
+    if "PLANT_T_LEAD_US" in lock.hold_problems():
+        raise DataError(
+            "the taker plant would fall inside the reference (PLANT_T_LEAD_US >= D_Z), the dry run cannot start"
+        )
     return {
         "SPAN_FIRST": values["SPAN_FIRST"].isoformat(),
         "EXCLUDED_MONTHS": list(values["EXCLUDED_MONTHS"]),
@@ -271,11 +299,16 @@ def command(
     rss_unit: str,
 ) -> tuple[Path, dict[str, Any], dict[str, Any], dict[str, Any]]:
     """The dry run. `args` holds `archive_root`, `markets`, `density_record`, `density_record_sha256`, `out` (a folder),
-    `workers` (1 to 6) and `amendment` (0 or more). Returns `(record path, arguments, result, run block)`."""
+    `workers` (1 to 6), `amendment` (0 or more), `repeat` (0 or more, never above 0 together with `amendment`) and
+    `records` (the folder of the committed `records/`, which must hold no file of the record's name). Returns
+    `(record path, arguments, result, run block)`."""
     if not MIN_WORKERS <= args.workers <= MAX_WORKERS:
         raise DataError("--workers is not between 1 and 6")
     if args.amendment < 0:
         raise DataError("--amendment is below 0")
+    if args.repeat < 0:
+        raise DataError("--repeat is below 0")
+    name = record_name(args.amendment, args.repeat)
     brackets = check_brackets()
     config = build_config(brackets)
     days = skeleton.study_days(config.setup.span_first)
@@ -296,9 +329,14 @@ def command(
     folder = Path(args.out)
     if not folder.is_dir():
         raise DataError("--out is not an existing folder")
-    out_path = folder / record_name(args.amendment)
-    if out_path.exists():
+    records = Path(args.records)
+    if not records.is_dir():
+        raise DataError("--records is not an existing folder")
+    out_path = folder / name
+    if os.path.lexists(out_path):
         raise DataError("the dry run record exists already, a record is never overwritten")
+    if os.path.lexists(records / name):
+        raise DataError("the dry run record name exists already in --records, a record is never overwritten")
     null_seeds = {setting: tuple(seeds) for setting, seeds in lock.NULL_SEEDS.items()}
     plant_m_seeds, plant_t_seeds = tuple(lock.PLANT_M_SEEDS), tuple(lock.PLANT_T_SEEDS)
     started = time.perf_counter()
@@ -340,6 +378,8 @@ def command(
         "out": folder.name,
         "workers": int(args.workers),
         "amendment": int(args.amendment),
+        "repeat": int(args.repeat),
+        "records": records.name,
         "record": out_path.name,
     }
     run_block = {
