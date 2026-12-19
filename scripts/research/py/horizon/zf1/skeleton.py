@@ -1,4 +1,4 @@
-"""The return-free skeleton of horizon-zf1 (lock draft 12, rules 2 to 7 and 9, Part A1a): day files in, prints, units of
+"""The return-free skeleton of horizon-zf1 (lock draft 16, rules 2 to 7 and 9, Part A1a): day files in, prints, units of
 both legs and reference queries out, with no price, no size and no amount anywhere.
 
 This is the ONE shared driver for density (Part A2), the dry run (Part C) and the run (Part D2). It reads each day file

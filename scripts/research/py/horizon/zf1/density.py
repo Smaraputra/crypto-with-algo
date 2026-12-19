@@ -1,4 +1,4 @@
-"""The density record of rule 2 item 6, check C5's row counts and the share table of check C8 (lock draft 12, Part A2):
+"""The density record of rule 2 item 6, check C5's row counts and the share table of check C8 (lock draft 16, Part A2):
 pure functions from the return-free tally of Part A1b to records of plain JSON types.
 
 This module reads no file and opens no path. It reads no price, size or amount: every number it sees is a count of the

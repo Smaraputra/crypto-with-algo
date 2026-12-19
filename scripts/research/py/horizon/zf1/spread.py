@@ -1,8 +1,8 @@
 """The command `spread` of horizon-zf1 (lock draft 4, rule 4 items 2 to 6, check C11).
 
-This is the one module of the package that reads prices, and it reads them only from the per-minute fold, whose columns
-are the six of `data.FOLD_COLUMNS` (no account id, no fee column), so nothing it computes can be a difference between
-fee classes.
+This module reads prices only from the per-minute fold, whose columns are the six of `data.FOLD_COLUMNS` (no account
+id, no fee column), so nothing it computes can be a difference between fee classes. The trade archive's prices are read
+by `prices.py` alone.
 
 For every perp market and ISO week (Monday 00:00 UTC to the next Monday) of the fold days: over the minutes whose fold
 row has both `last_buy_px` and `last_sell_px` and `|last_buy_ts - last_sell_ts| <= 2,000` ms,

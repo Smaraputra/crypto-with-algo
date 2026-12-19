@@ -1,4 +1,4 @@
-"""Field rules of horizon-zf1 (lock draft 12, rule 3 items 1 and 5, rule 2 items 2 and 3): the event clock and the fee
+"""Field rules of horizon-zf1 (lock draft 16, rule 3 items 1 and 5, rule 2 items 2 and 3): the event clock and the fee
 class.
 
 This module holds the one definition of both. Later parts reuse it and never define a second clock or class rule.

@@ -1,4 +1,4 @@
-"""The accumulator of horizon-zf1 (lock draft 12, rules 2 item 6, 4 to 7, 9 and 10, Parts A1b and A1c): one pass over
+"""The accumulator of horizon-zf1 (lock draft 16, rules 2 item 6, 4 to 7, 9 and 10, Parts A1b and A1c): one pass over
 the skeleton's windows that gives, with no price, the per (market, week) tally of the density record (Part A2) and,
 when a price source is given, the judged `estimate.Sums` of the two legs (Part B), the clipped counts and the jump
 count. Part A1c adds, beside the judged path and without touching it, the sums and histograms of the VIEW SPECS of rule
@@ -6,7 +6,7 @@ count. Part A1c adds, beside the judged path and without touching it, the sums a
 verdict.
 
 This module reads no file and opens no path. Every print, unit and reference query reaches it through `skeleton.walk`,
-every price and USD amount through the `PriceSource` argument, which is Part D1's `prices.py` in a run and Part C's
+every price and USD amount through the `PriceSource` argument, which is Part D1b's `prices.py` in a run and Part C's
 generator in the dry run. It computes no estimate, no ranking of accounts and no verdict (Part D2 and later).
 
 IMPORTS: the standard library, numpy and, of the package, `fields`, `lock`, `skeleton` and `estimate`. No pyarrow, no
@@ -265,10 +265,10 @@ class FilePrices:
 
 
 class PriceSource(Protocol):
-    """What the priced pass asks for the prices of a day file. Part D1's source returns EXACTLY the rows of the file
-    with `trade_type == "trade"` and a market id that is perp by the `types` mapping the pass is given (the prints of
-    rule 2 item 5's definition), and stops on a null `id` among them (the skeleton stops first in a pass). Part C's
-    returns exactly the rows `walk` keeps (the prints after the drops)."""
+    """What the priced pass asks for the prices of a day file. Part D1b's source (`prices.ArchivePrices`) returns
+    EXACTLY the rows of the file with `trade_type == "trade"` and a market id that is perp by the `types` mapping the
+    pass is given (the prints of rule 2 item 5's definition), and stops on a null `id` among them (the skeleton stops
+    first in a pass). Part C's returns exactly the rows `walk` keeps (the prints after the drops)."""
 
     def __call__(self, day: dt.date) -> FilePrices: ...
 

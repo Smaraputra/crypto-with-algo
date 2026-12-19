@@ -1,4 +1,4 @@
-"""The estimator, the data clauses, the verdict and the view helpers of horizon-zf1 (lock draft 12, rules 7 to 10), as
+"""The estimator, the data clauses, the verdict and the view helpers of horizon-zf1 (lock draft 16, rules 7 to 10), as
 functions on numbers and numpy arrays.
 
 This module reads no file, no price and no account id. Its inputs are the sums that a later part (the accumulator of

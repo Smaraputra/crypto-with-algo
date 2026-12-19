@@ -1,4 +1,4 @@
-"""The dry run of horizon-zf1 (lock draft 12, rule 11, Part C): the whole judged pipeline (rules 3 to 9) on the real
+"""The dry run of horizon-zf1 (lock draft 16, rule 11, Part C): the whole judged pipeline (rules 3 to 9) on the real
 print pattern of the span with synthetic prices, before the signature.
 
 It shows three things. The null runs: with no planted harm, the intervals exclude zero about as often as they should.
