@@ -6,7 +6,7 @@ SANDBOX, exploration, no claim.
 `count` in the header) and of the bars of the included symbols before 2025-01-01. `rule` applies the input rule of the
 XS2 study brief (draft 3, "The input rule"), restricted to the three signals of the AS1 study brief (draft 3, "Stage
 0"), to those counts. Neither command computes a return, a score or a ranking of results, and neither charges a ledger
-line. Build brief 62a (draft 2), build brief 32a and the study briefs govern.
+line. Build brief 62a (draft 2) with its fixes of 62b (draft 1), build brief 32a and the study briefs govern.
 
     python -m sandbox.checks.as1_activity_coverage count --pulls DIR --out DIR --classes FILE
     python -m sandbox.checks.as1_activity_coverage rule --stage0 DIR --classes FILE --out FILE
@@ -21,6 +21,7 @@ at or after the end of exploration is cut and counted before any field of it is 
 from __future__ import annotations
 
 import argparse
+import calendar
 import csv
 import hashlib
 import io
@@ -51,6 +52,7 @@ from sandbox.checks.c1m_coverage import (
     plan_pull,
     unique_on_grid,
 )
+from sandbox.pulls import open_pull
 from sandbox.x1_universe import UniverseError, included_symbols, load_classes
 
 SCHEMA = "as1-input-rule-1"
@@ -81,6 +83,10 @@ SHARE_PERCENT = 95
 LATEST_FIRST_MONTH = "2021-10"
 SIGNALS = ("avol", "ats", "vret")
 MONTHS = tuple(f"{year}-{month:02d}" for year in range(2020, 2025) for month in range(1, 13))
+# The number of UTC days of each month of `MONTHS`, the most days a symbol can have a bar on in that month.
+DAYS_IN_MONTH = {
+    f"{year}-{month:02d}": calendar.monthrange(year, month)[1] for year in range(2020, 2025) for month in range(1, 13)
+}
 
 # Field positions of an archive kline row and the shortest row that is read.
 F_VOLUME = 5
@@ -502,7 +508,26 @@ def _setup(args: argparse.Namespace) -> tuple[PullPlan, tuple[str, ...]]:
         raise BadInput(f"--out already holds {', '.join(taken)}")
     included = included_symbols(load_classes(args.classes))
     plan = plan_pull(Path(args.pulls), PULL_ID)
+    _refuse_repeated_keys(plan)
+    # The text names no symbol. `rule` drops every line of a table that starts with `#`, so such a symbol would vanish
+    # from its input while `count` had written it, and the two commands would disagree.
+    if any(symbol.startswith("#") and symbol in plan.entries for symbol in included):
+        raise BadInput("an included symbol in scope starts with the comment character")
     return plan, included
+
+
+def _refuse_repeated_keys(plan: PullPlan) -> None:
+    """Refuse a manifest that lists one key more than once, before any archive is opened.
+
+    `plan_pull` judges each `(period, key)` on its own, so a key listed under 2024-12 and again under 2025-01 would be
+    counted as not opened for the second listing and still be opened for the first. Every such key is a key that
+    appears twice in the whole manifest, so one count over the manifest covers a key of an opened entry that is also
+    listed under a sealed period, and a key listed under two symbols. The text names no key, symbol or period.
+    """
+    pull = open_pull(plan.directory)
+    listed = Counter(key for pairs in pull.files.values() for _period, key in pairs)
+    if any(times > 1 for times in listed.values()):
+        raise BadInput("the manifest lists a key more than once")
 
 
 def _report_setup_error(exc: Exception) -> None:
@@ -622,15 +647,21 @@ def run_count(args: argparse.Namespace) -> int:
 # ---------------------------------------------------------------------------------------------------------------------
 
 
-def _read_table(path: Path, header: Sequence[str]) -> list[list[str]]:
+def _read_once(path: Path) -> tuple[str, str]:
+    """The text of a file and the sha256 of the very bytes that were decoded, from one read of the file."""
+    data = path.read_bytes()
+    return data.decode("utf-8"), hashlib.sha256(data).hexdigest()
+
+
+def _read_table(name: str, text: str, header: Sequence[str]) -> list[list[str]]:
     """The rows of a CSV of `count` (lines starting with `#` skipped), refused when its header differs."""
-    lines = [line for line in path.read_text(encoding="utf-8").splitlines() if not line.startswith("#")]
+    lines = [line for line in text.splitlines() if not line.startswith("#")]
     rows = [row for row in csv.reader(lines) if row]
     if not rows or rows[0] != list(header):
-        raise BadInput(f"{path.name}: the header differs from the one count writes")
+        raise BadInput(f"{name}: the header differs from the one count writes")
     body = rows[1:]
     if any(len(row) != len(header) for row in body):
-        raise BadInput(f"{path.name}: a row has the wrong number of fields")
+        raise BadInput(f"{name}: a row has the wrong number of fields")
     return body
 
 
@@ -640,23 +671,40 @@ def _whole(text: str, where: str) -> int:
     return int(text)
 
 
-def load_stage0(stage0: Path) -> tuple[list[MonthRow], dict[str, dict[str, int]]]:
+@dataclass(frozen=True)
+class Stage0:
+    """The validated output of `count` and the sha256 of the bytes of each table that was parsed."""
+
+    month_rows: list[MonthRow]
+    coverage: dict[str, dict[str, int]]
+    monthly_sha256: str
+    coverage_sha256: str
+
+
+def load_stage0(stage0: Path) -> Stage0:
     """The month rows of `monthly_by_symbol.csv` and the counts of `coverage.csv` by symbol, both validated.
 
     No count of `coverage.csv` enters the rule. The file is read for its header, its symbol set and its counts being
-    whole numbers, and it is hashed by the caller, so that the verdict is tied to the run.
+    whole numbers. Each file is read once, and its sha256 is the one of the bytes that were parsed, so that the verdict
+    is tied to the run.
+
+    A row of `monthly_by_symbol.csv` is refused when it has more days with a bar than the month has days, when its
+    `avolUsableDays` and `vretUsableDays` differ (both are the days with a usable quote volume), or when its
+    `atsUsableDays` is above its `avolUsableDays` (every day usable for `ats` is usable for `avol`).
     """
+    coverage_text, coverage_sha256 = _read_once(stage0 / "coverage.csv")
     coverage: dict[str, dict[str, int]] = {}
-    for row in _read_table(stage0 / "coverage.csv", COVERAGE_COLUMNS):
+    for row in _read_table("coverage.csv", coverage_text, COVERAGE_COLUMNS):
         # CHOICE: a repeated symbol in coverage.csv is refused too (the brief lists it for coverage.csv in part 2).
         if row[0] in coverage:
             raise BadInput("coverage.csv: a symbol is repeated")
         coverage[row[0]] = {
             name: _whole(text, "coverage.csv") for name, text in zip(COVERAGE_COLUMNS[1:], row[1:], strict=True)
         }
+    monthly_text, monthly_sha256 = _read_once(stage0 / "monthly_by_symbol.csv")
     month_rows: list[MonthRow] = []
     seen: set[tuple[str, str]] = set()
-    for row in _read_table(stage0 / "monthly_by_symbol.csv", MONTHLY_BY_SYMBOL_COLUMNS):
+    for row in _read_table("monthly_by_symbol.csv", monthly_text, MONTHLY_BY_SYMBOL_COLUMNS):
         symbol, month = row[0], row[1]
         if month not in MONTHS:
             raise BadInput("monthly_by_symbol.csv: a month is outside 2020-01 to 2024-12")
@@ -665,24 +713,18 @@ def load_stage0(stage0: Path) -> tuple[list[MonthRow], dict[str, dict[str, int]]
         if (symbol, month) in seen:
             raise BadInput("monthly_by_symbol.csv: a symbol and month are repeated")
         seen.add((symbol, month))
-        month_rows.append(
-            MonthRow(
-                symbol,
-                month,
-                _whole(row[2], "monthly_by_symbol.csv"),
-                _whole(row[3], "monthly_by_symbol.csv"),
-                _whole(row[4], "monthly_by_symbol.csv"),
-                _whole(row[5], "monthly_by_symbol.csv"),
-            )
-        )
+        bar_days, avol_days, ats_days, vret_days = (_whole(text, "monthly_by_symbol.csv") for text in row[2:])
+        if bar_days > DAYS_IN_MONTH[month]:
+            raise BadInput("monthly_by_symbol.csv: a month row has more days with a bar than the month has days")
+        if avol_days != vret_days:
+            raise BadInput("monthly_by_symbol.csv: a month row has avolUsableDays and vretUsableDays that differ")
+        if ats_days > avol_days:
+            raise BadInput("monthly_by_symbol.csv: a month row has atsUsableDays above avolUsableDays")
+        month_rows.append(MonthRow(symbol, month, bar_days, avol_days, ats_days, vret_days))
     for symbol in coverage:
         if any((symbol, month) not in seen for month in MONTHS):
             raise BadInput("monthly_by_symbol.csv: a symbol lacks one of the 60 months")
-    return month_rows, coverage
-
-
-def _sha256_of(path: Path) -> str:
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    return Stage0(month_rows, coverage, monthly_sha256, coverage_sha256)
 
 
 def verdict_lines(verdicts: Mapping[str, SignalRule]) -> list[str]:
@@ -709,10 +751,11 @@ def run_rule(args: argparse.Namespace) -> int:
         if out.exists():
             raise BadInput("--out already exists")
         stage0 = Path(args.stage0)
-        included = frozenset(included_symbols(load_classes(args.classes)))
-        month_rows, _coverage = load_stage0(stage0)
+        classes = load_classes(args.classes)
+        included = frozenset(included_symbols(classes))
+        loaded = load_stage0(stage0)
         try:
-            counts = monthly_counts(month_rows, included)
+            counts = monthly_counts(loaded.month_rows, included)
         except ValueError:
             raise BadInput("monthly_by_symbol.csv: a month row has more usable days than days with a bar") from None
         verdicts = apply_input_rule(counts)
@@ -721,9 +764,9 @@ def run_rule(args: argparse.Namespace) -> int:
             "schema": SCHEMA,
             # CHOICE: the three key names of `inputs` (the brief fixes the keys of the file, not the names inside).
             "inputs": {
-                "monthlyBySymbolSha256": _sha256_of(stage0 / "monthly_by_symbol.csv"),
-                "coverageSha256": _sha256_of(stage0 / "coverage.csv"),
-                "classesSha256": _sha256_of(Path(args.classes)),
+                "monthlyBySymbolSha256": loaded.monthly_sha256,
+                "coverageSha256": loaded.coverage_sha256,
+                "classesSha256": classes.file_sha256,
             },
             "monthly": [
                 {
@@ -748,9 +791,9 @@ def run_rule(args: argparse.Namespace) -> int:
         lines = [
             *verdict_lines(verdicts),
             f"{out} sha256 {hashlib.sha256(data).hexdigest()}",
-            f"{stage0 / 'monthly_by_symbol.csv'} sha256 {document['inputs']['monthlyBySymbolSha256']}",
-            f"{stage0 / 'coverage.csv'} sha256 {document['inputs']['coverageSha256']}",
-            f"{args.classes} sha256 {document['inputs']['classesSha256']}",
+            f"{stage0 / 'monthly_by_symbol.csv'} sha256 {loaded.monthly_sha256}",
+            f"{stage0 / 'coverage.csv'} sha256 {loaded.coverage_sha256}",
+            f"{args.classes} sha256 {classes.file_sha256}",
         ]
     except (BadInput, ValueError, OSError, KeyError) as exc:
         _report_setup_error(exc)

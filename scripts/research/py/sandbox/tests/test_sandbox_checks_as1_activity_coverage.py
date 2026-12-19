@@ -1,4 +1,5 @@
-"""Tests for sandbox.checks.as1_activity_coverage: the AS1 Stage 0 data check and input rule (build brief 62a, draft 2).
+"""Tests for sandbox.checks.as1_activity_coverage: the AS1 Stage 0 data check and input rule (build brief 62a, draft 2,
+and its review fixes of build brief 62b, draft 1).
 
 Every tree here is synthetic and lives under `tmp_path`. No real pull, export or data folder is read.
 
@@ -51,7 +52,23 @@ DAY = 86_400_000
 HEX_A = "a" * 64
 HEX_B = "b" * 64
 PERP_REASON = "exchange:perpetual-coin-usdt"
-KLINE_HEADER = ",".join(EXPECTED_KLINE_HEADER)
+# The twelve names of brief 32a, written out here and not taken from the module, so that a change of the module's
+# constant is seen by `test_1_the_expected_header_is_the_twelve_names_of_brief_32a` and by every fixture below.
+KLINE_HEADER_NAMES = (
+    "open_time",
+    "open",
+    "high",
+    "low",
+    "close",
+    "volume",
+    "close_time",
+    "quote_volume",
+    "count",
+    "taker_buy_volume",
+    "taker_buy_quote_volume",
+    "ignore",
+)
+KLINE_HEADER = ",".join(KLINE_HEADER_NAMES)
 MARKING = "SANDBOX, exploration, no claim"
 BAD_TEXT = "NOTANUMBER"
 PRICE = "987.654"
@@ -207,8 +224,17 @@ class Run:
         return self.stdout + self.stderr + files
 
     def visible(self) -> str:
-        """`everything` without the lines that carry a sha256 digest (a digest is hex and may hold any digits)."""
-        return "\n".join(line for line in self.everything().splitlines() if " sha256 " not in line)
+        """`everything` with the 64 hexadecimal characters of each sha256 line of `count` taken out of stdout.
+
+        A digest is hex and may hold any digits, so it is the one thing removed. Only a stdout line in the exact form
+        the program prints (`<out folder>/<output name> sha256 <64 hex>`) is touched, and the rest of that line stays.
+        Stderr and every output file are kept whole, and so is any other stdout line, whatever it holds.
+        """
+        prefixes = "|".join(re.escape(f"{self.out / name} sha256 ") for name in as1.OUTPUT_NAMES)
+        digest_line = re.compile(f"(?:{prefixes})[0-9a-f]{{64}}")
+        shown = [line[:-64] if digest_line.fullmatch(line) else line for line in self.stdout.splitlines()]
+        files = "".join(data.decode("utf-8") for data in self.outputs().values()) if self.out.exists() else ""
+        return "\n".join(shown) + "\n" + self.stderr + files
 
 
 def run_count(
@@ -288,10 +314,16 @@ def test_1_header_match_with_some_files_without_a_name_line(capsys: pytest.Captu
     assert f"name line, files 2: {KLINE_HEADER}" in run.stdout
 
 
+def test_1_the_expected_header_is_the_twelve_names_of_brief_32a() -> None:
+    assert len(KLINE_HEADER_NAMES) == 12
+    assert tuple(EXPECTED_KLINE_HEADER) == KLINE_HEADER_NAMES
+    assert as1.ROW_WIDTH == 12
+
+
 def test_1_header_with_fields_four_and_five_swapped_differs_and_is_printed(
     capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
-    names = list(EXPECTED_KLINE_HEADER)
+    names = list(KLINE_HEADER_NAMES)
     names[4], names[5] = names[5], names[4]
     swapped = ",".join(names)
     run = go(capsys, tmp_path, _btc_three([KLINE_HEADER, swapped, None]))
@@ -326,8 +358,8 @@ def test_1_no_file_with_a_name_line_gives_the_third_word(capsys: pytest.CaptureF
 
 
 def test_1_names_of_eleven_and_of_thirteen_differ(capsys: pytest.CaptureFixture[str], tmp_path: Path) -> None:
-    eleven = ",".join(EXPECTED_KLINE_HEADER[:-1])
-    thirteen = ",".join((*EXPECTED_KLINE_HEADER, "extra"))
+    eleven = ",".join(KLINE_HEADER_NAMES[:-1])
+    thirteen = ",".join((*KLINE_HEADER_NAMES, "extra"))
     for name, header in (("eleven", eleven), ("thirteen", thirteen)):
         run = go(capsys, tmp_path, _btc_three([KLINE_HEADER, header, None]), name=name)
         assert run.code == 0, run.stderr
@@ -438,27 +470,29 @@ def test_3b_trades_classes_one_row_each(capsys: pytest.CaptureFixture[str], tmp_
         krow(0, n="abc"),  # text
         krow(0, n="inf"),  # not finite
         krow(0, n='""'),  # the quoted empty text
-        krow(0, n="-1"),  # negative
-        krow(0, n="0"),  # zero
+        krow(0, n="-1"),  # negative: one row
+        krow(0, n="0"),  # zero: two rows, so the counts of `tradesZero` and `tradesNegative` are not equal
+        krow(0, n="0.0"),  # zero
         krow(0, n="7"),  # positive whole
         krow(0, n="2.5"),  # positive, not whole
     ]
     run = go(capsys, tmp_path, _one_row_each(rows))
     assert run.code == 0, run.stderr
     cov = run.coverage(BTC)
-    assert cov["barRows"] == 9
-    assert [cov[name] for name in TRADES_CLASSES] == [5, 1, 1, 2]
+    assert cov["barRows"] == 10
+    assert [cov[name] for name in TRADES_CLASSES] == [5, 1, 2, 2]
+    assert cov["tradesNegative"] != cov["tradesZero"]
     assert sum(cov[name] for name in TRADES_CLASSES) == cov["barRows"]
     assert cov["tradesNotWhole"] == 1
     # Every row has quote volume above zero.
-    assert [cov[name] for name in QUOTE_CLASSES] == [0, 0, 0, 9]
+    assert [cov[name] for name in QUOTE_CLASSES] == [0, 0, 0, 10]
     assert sum(cov[name] for name in QUOTE_CLASSES) == cov["barRows"]
     # The row with a trade count of 2.5 still counts for ats: the whole-number count is in no rule.
     assert cov["atsUsable"] == 2
-    assert run.months(BTC)["2024-01"] == (9, 9, 2, 9)
-    assert "quote volume on bars: missing 0, negative 0, zero 0, usable 9" in run.stdout
+    assert run.months(BTC)["2024-01"] == (10, 10, 2, 10)
+    assert "quote volume on bars: missing 0, negative 0, zero 0, usable 10" in run.stdout
     assert (
-        "trades on bars: missing 5, negative 1, zero 1, above zero 2, not a whole number 1, usable for ats 2"
+        "trades on bars: missing 5, negative 1, zero 2, above zero 2, not a whole number 1, usable for ats 2"
         in run.stdout
     )
 
@@ -642,6 +676,63 @@ def test_9_excluded_unlisted_and_sealed_only_symbols(
     assert "files 3," in run.stdout
 
 
+def _append_manifest_line(pulls: Path, key: str, symbol: str, period: str) -> None:
+    path = pulls / "um-1d" / "manifest.jsonl"
+    line = json.dumps({"key": key, "symbol": symbol, "period": period, "rows": 1})
+    path.write_text(path.read_text(encoding="utf-8") + line + "\n", encoding="utf-8")
+
+
+@pytest.mark.parametrize("kind", ["same_symbol_under_a_sealed_period", "one_key_under_two_symbols"])
+def test_9_a_key_listed_twice_in_the_manifest_is_refused_before_any_archive_is_opened(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    base = tmp_path / kind
+    base.mkdir()
+    december = F(BTC, "2024-12", kline_text([krow(ms(2024, 12, 31))]))
+    january = F(BTC, "2024-01", kline_text([krow(ms(2024, 1, 1))]))
+    pulls = build_tree(base, [december, january])
+    if kind == "same_symbol_under_a_sealed_period":
+        # One key listed under 2024-12 and again under 2025-01 for the same symbol: the planner would open the file for
+        # its first listing and only count the second as not opened.
+        _append_manifest_line(pulls, file_key(december), BTC, "2025-01")
+    else:
+        _append_manifest_line(pulls, file_key(january), ETH, "2024-01")
+    _Recorder.opened = []
+    monkeypatch.setattr(zipfile, "ZipFile", _Recorder)
+    run = run_count(capsys, pulls, base / "out", write_classes(base / "c.json"))
+    assert (run.code, run.stdout) == (2, "")
+    assert run.stderr.strip() == "bad input: the manifest lists a key more than once"
+    assert _Recorder.opened == []
+    assert not run.out.exists()
+    for text in (BTC, ETH, "2024", "2025", "data/"):  # no key, symbol or period is named
+        assert text not in run.stderr
+
+
+def test_9_an_included_symbol_in_scope_that_starts_with_a_hash_is_refused_before_any_file_is_opened(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    hash_symbol = "#ABCUSDT"
+    good = kline_text([krow(ms(2024, 1, 1))])
+    _Recorder.opened = []
+    monkeypatch.setattr(zipfile, "ZipFile", _Recorder)
+    run = go(capsys, tmp_path, [F(BTC, "2024-01", good), F(hash_symbol, "2024-01", good)], extra_kept=[hash_symbol])
+    assert (run.code, run.stdout) == (2, "")
+    assert run.stderr.strip() == "bad input: an included symbol in scope starts with the comment character"
+    assert _Recorder.opened == []
+    assert not run.out.exists()
+    assert hash_symbol not in run.stderr
+    # The same symbol with only a sealed file is not in scope (it is only counted as without a period before 2025).
+    sealed = go(
+        capsys,
+        tmp_path,
+        [F(BTC, "2024-01", good), F(hash_symbol, "2025-01", b"not a zip", rows=1)],
+        extra_kept=[hash_symbol],
+        name="sealed_only",
+    )
+    assert sealed.code == 0, sealed.stderr
+    assert [r["symbol"] for r in sealed.table("coverage.csv")] == [BTC]
+
+
 # ---- 10. value discipline ----
 
 # Distinctive values of fields 5, 7 and 8 of the kept rows: none of them may reach stdout, stderr or an output file.
@@ -736,6 +827,29 @@ def test_10_only_three_fields_of_each_kept_row_are_converted(
     assert cov["rows"] == 5
     assert (cov["barRows"], cov["quoteVolumeMissing"], cov["quoteVolumeUsable"]) == (5, 2, 3)
     assert (cov["tradesMissing"], cov["tradesPositive"], cov["atsUsable"]) == (2, 3, 2)
+
+
+def test_10_the_leak_view_removes_only_the_digest_of_a_sha256_line_and_scans_the_rest_whole(tmp_path: Path) -> None:
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "coverage.csv").write_text("987124 in an output file with sha256 on its line\n", encoding="utf-8")
+    digest = "0123456789" * 6 + "abcd"
+    stdout = "\n".join(
+        [
+            f"{out / 'coverage.csv'} sha256 {digest}",  # the exact form the program prints: only the digest goes
+            f"{out / 'coverage.csv'} sha256 {digest} 987125",  # the same form with a trailing value: kept whole
+            f"{out / 'other.csv'} sha256 {digest}",  # another path: kept whole
+            "diagnostic sha256 987123",  # the marker with a value: kept whole
+        ]
+    )
+    visible = Run(0, stdout, "stderr sha256 987126", out).visible()
+    lines = visible.splitlines()
+    assert lines[0] == f"{out / 'coverage.csv'} sha256 "
+    assert lines[1] == f"{out / 'coverage.csv'} sha256 {digest} 987125"
+    assert lines[2] == f"{out / 'other.csv'} sha256 {digest}"
+    assert lines[3] == "diagnostic sha256 987123"
+    assert "stderr sha256 987126" in visible
+    assert "987124 in an output file with sha256 on its line" in visible
 
 
 def test_10_the_source_has_one_conversion_and_no_other_route() -> None:
@@ -988,7 +1102,7 @@ def test_12_month_figures_on_a_hand_built_panel(capsys: pytest.CaptureFixture[st
 
 
 def test_13_bar_and_usable_days_equal_those_of_the_sandbox_reader(
-    capsys: pytest.CaptureFixture[str], tmp_path: Path
+    capsys: pytest.CaptureFixture[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     overrides: dict[int, dict[str, Any]] = {
         3: {"v": "0"},
@@ -1011,6 +1125,16 @@ def test_13_bar_and_usable_days_equal_those_of_the_sandbox_reader(
     base = tmp_path / "tie"
     base.mkdir()
     pulls = build_tree(base, files)
+    # The module hands the dates of each mask to `month_day_counts`, in the order bar days, then the days usable for
+    # avol (which vret shares, so there is no call of its own), then the days usable for ats.
+    received: list[set[int]] = []
+    real_month_day_counts = as1.month_day_counts
+
+    def record_dates(times: Any) -> Any:
+        received.append({int(t) for t in times})
+        return real_month_day_counts(times)
+
+    monkeypatch.setattr(as1, "month_day_counts", record_dates)
     run = run_count(capsys, pulls, base / "out", write_classes(base / "c.json"))
     assert run.code == 0, run.stderr
     bars: dict[str, set[int]] = {}
@@ -1026,6 +1150,12 @@ def test_13_bar_and_usable_days_equal_those_of_the_sandbox_reader(
                     avol.setdefault(month, set()).add(int(t))
                     if n > 0:
                         ats.setdefault(month, set()).add(int(t))
+    bar_dates = set().union(*bars.values())
+    avol_dates = set().union(*avol.values())
+    ats_dates = set().union(*ats.values())
+    # The three sets differ, so a mask given to the wrong dates inside a month cannot pass by keeping the counts.
+    assert ats_dates < avol_dates < bar_dates
+    assert received == [bar_dates, avol_dates, ats_dates]
     for month, (bar_days, avol_days, ats_days, vret_days) in run.months(BTC).items():
         assert bar_days == len(bars.get(month, set()))
         assert avol_days == len(avol.get(month, set()))
@@ -1246,6 +1376,26 @@ def test_16b_share_and_floor_edges() -> None:
     assert meets_share(49, 49)  # the floor fails alone
     assert meets_share(0, 0)
     assert not meets_share(94, 100)
+    # The floor counts the symbols with the input, not the symbols with bars: 49 of 50 pass the share part (98%) and
+    # still fail the month, which a floor applied to the symbols with bars (50) would not see.
+    assert meets_share(49, 50)
+    assert not meets_rule(49, 50)
+
+
+def test_16b_a_final_month_with_49_symbols_with_input_out_of_50_with_bars_gives_no_first_usable_month() -> None:
+    verdict = apply_input_rule(_counts({"2024-12": (50, 49, 49, 49)}))
+    for signal in as1.SIGNALS:
+        got = verdict[signal]
+        assert (got.enters, got.first_month, got.reason) == (False, None, REASON_NO_MONTH)
+        assert got.masked == []
+    rule, share = _flags(_counts({"2024-12": (50, 49, 49, 49)}))
+    assert share[-1]
+    assert not rule[-1]
+    assert first_usable_month(rule) is None
+    # With 50 of 50 in the same month every signal has a first usable month: the month is the whole difference.
+    passing = apply_input_rule(_counts({"2024-12": (50, 50, 50, 50)}))
+    for signal in as1.SIGNALS:
+        assert passing[signal].first_month == "2020-01"
 
 
 def _counts(
@@ -1392,6 +1542,10 @@ def _sixty_symbols() -> list[str]:
     return [*REQUIRED_COINS, *(f"X{i:02d}USDT" for i in range(50))]
 
 
+def _sha256(path: Path) -> str:
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
 def test_17_rule_through_the_cli(capsys: pytest.CaptureFixture[str], tmp_path: Path) -> None:
     symbols = _sixty_symbols()
     stage0 = tmp_path / "stage0"
@@ -1407,11 +1561,22 @@ def test_17_rule_through_the_cli(capsys: pytest.CaptureFixture[str], tmp_path: P
         "signals entering: avol, ats, vret",
     ]
     assert len(lines) == 8
-    assert all(re.fullmatch(r".* sha256 [0-9a-f]{64}", line) for line in lines[4:])
-    assert lines[4].startswith(str(tmp_path / "v1.json"))
-    assert lines[5].startswith(str(stage0 / "monthly_by_symbol.csv"))
-    assert lines[6].startswith(str(stage0 / "coverage.csv"))
-    assert lines[7].startswith(str(classes))
+    # Each digest is computed here from the bytes of the file, never taken from the program, and each is checked in
+    # the verdict file and on its own stdout line.
+    verdict_file = tmp_path / "v1.json"
+    digests = {
+        "verdict": _sha256(verdict_file),
+        "monthly": _sha256(stage0 / "monthly_by_symbol.csv"),
+        "coverage": _sha256(stage0 / "coverage.csv"),
+        "classes": _sha256(classes),
+    }
+    assert len(set(digests.values())) == 4
+    assert lines[4:] == [
+        f"{verdict_file} sha256 {digests['verdict']}",
+        f"{stage0 / 'monthly_by_symbol.csv'} sha256 {digests['monthly']}",
+        f"{stage0 / 'coverage.csv'} sha256 {digests['coverage']}",
+        f"{classes} sha256 {digests['classes']}",
+    ]
     second = run_rule(capsys, stage0, classes, tmp_path / "v2.json")
     assert second.code == 0
     assert (tmp_path / "v1.json").read_bytes() == (tmp_path / "v2.json").read_bytes()
@@ -1421,8 +1586,11 @@ def test_17_rule_through_the_cli(capsys: pytest.CaptureFixture[str], tmp_path: P
     assert document["marking"] == MARKING
     assert document["schema"] == "as1-input-rule-1"
     assert sorted(document["inputs"]) == ["classesSha256", "coverageSha256", "monthlyBySymbolSha256"]
-    assert document["inputs"]["coverageSha256"] == hashlib.sha256((stage0 / "coverage.csv").read_bytes()).hexdigest()
-    assert document["inputs"]["classesSha256"] == hashlib.sha256(classes.read_bytes()).hexdigest()
+    assert document["inputs"] == {
+        "classesSha256": digests["classes"],
+        "coverageSha256": digests["coverage"],
+        "monthlyBySymbolSha256": digests["monthly"],
+    }
     assert len(document["monthly"]) == 60
     assert document["monthly"][0] == {
         "month": "2020-01",
@@ -1437,6 +1605,92 @@ def test_17_rule_through_the_cli(capsys: pytest.CaptureFixture[str], tmp_path: P
     refused = run_rule(capsys, stage0, classes, tmp_path / "v1.json")
     assert (refused.code, refused.stdout) == (2, "")
     assert refused.stderr.startswith("bad input:")
+
+
+def test_17_each_input_is_read_once_and_hashed_from_the_bytes_that_were_parsed(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    symbols = _sixty_symbols()
+    stage0 = tmp_path / "stage0"
+    _write_stage0(stage0, symbols)
+    classes = write_classes(tmp_path / "c.json", extra_kept=symbols[len(REQUIRED_COINS) :])
+    byte_reads: Counter[str] = Counter()
+    text_reads: Counter[str] = Counter()
+    real_read_bytes = Path.read_bytes
+    real_read_text = Path.read_text
+
+    def counting_read_bytes(self: Path) -> bytes:
+        byte_reads[str(self)] += 1
+        return real_read_bytes(self)
+
+    def counting_read_text(self: Path, *args: Any, **kwargs: Any) -> str:
+        text_reads[str(self)] += 1
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_bytes", counting_read_bytes)
+    monkeypatch.setattr(Path, "read_text", counting_read_text)
+    run = run_rule(capsys, stage0, classes, tmp_path / "v.json")
+    assert run.code == 0, run.stderr
+    assert byte_reads == Counter(
+        {str(stage0 / "monthly_by_symbol.csv"): 1, str(stage0 / "coverage.csv"): 1, str(classes): 1}
+    )
+    assert not text_reads
+
+
+def test_17_two_zero_trade_days_cost_one_symbol_its_ats_input_through_count_and_rule(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    """A swap of the ats column with the avol or the vret column in the loader would change every verdict below."""
+    extras = [f"X{i:02d}USDT" for i in range(40)]
+    symbols = [*REQUIRED_COINS, *extras]
+    assert len(symbols) == 50
+    files: list[F] = []
+    for symbol in symbols:
+        rows = {}
+        for day in range(1, 26):
+            t = ms(2024, 12, day)
+            two_zero_trade_days = symbol == BTC and day in (3, 4)
+            rows[t] = krow(t, n="0" if two_zero_trade_days else "7")
+        files += monthly_files(symbol, rows)
+    counted = go(capsys, tmp_path, files, extra_kept=extras, name="ats_input")
+    assert counted.code == 0, counted.stderr
+    assert counted.months(BTC)["2024-12"] == (25, 25, 23, 25)  # bar, avol, ats, vret days
+    assert counted.months(ETH)["2024-12"] == (25, 25, 25, 25)
+    monthly = {
+        r["month"]: (int(r["symbolsWithBars"]), int(r["avolInput"]), int(r["atsInput"]), int(r["vretInput"]))
+        for r in counted.table("monthly.csv")
+    }
+    assert monthly["2024-12"] == (50, 50, 49, 50)  # 23 usable days of 25 leave two unusable, the rule allows one
+    assert all(v == (0, 0, 0, 0) for m, v in monthly.items() if m != "2024-12")
+    verdict_file = tmp_path / "ats_input_verdict.json"
+    run = run_rule(capsys, counted.out, tmp_path / "ats_input" / "classes.json", verdict_file)
+    assert run.code == 0, run.stderr
+    document = json.loads(verdict_file.read_text(encoding="utf-8"))
+    assert document["monthly"][-1] == {
+        "month": "2024-12",
+        "symbolsWithBars": 50,
+        "avolInput": 50,
+        "atsInput": 49,
+        "vretInput": 50,
+    }
+    # avol and vret meet the rule in 2024-12 only (a month with no symbol has no input, so the floor fails before it),
+    # and ats misses the floor of 50 by one symbol in the last month, so it has no first usable month at all.
+    for signal in ("avol", "vret"):
+        assert document["signals"][signal] == {
+            "enters": False,
+            "reason": REASON_LATE,
+            "firstMonth": "2024-12",
+            "masked": [],
+        }
+    ats = document["signals"]["ats"]
+    assert ats == {"enters": False, "reason": REASON_NO_MONTH, "firstMonth": None, "masked": []}
+    assert run.stdout.splitlines()[:5] == [
+        f"avol: leaves Stage 1 ({REASON_LATE}), F_s 2024-12",
+        f"ats: leaves Stage 1 ({REASON_NO_MONTH}), F_s none",
+        f"vret: leaves Stage 1 ({REASON_LATE}), F_s 2024-12",
+        "signals entering: none",
+        CLOSED,
+    ]
 
 
 def test_17_rule_ignores_symbols_outside_the_classes_file(capsys: pytest.CaptureFixture[str], tmp_path: Path) -> None:
@@ -1490,17 +1744,17 @@ def _break_monthly_header(folder: Path) -> None:
 
 
 def _repeat_a_row(folder: Path) -> None:
+    """Append a copy of one row to the complete table, so that nothing else is missing."""
     path = folder / "monthly_by_symbol.csv"
     lines = _text(path).splitlines()
-    lines[3] = lines[2]
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    path.write_text("\n".join([*lines, lines[2]]) + "\n", encoding="utf-8")
 
 
 def _repeat_a_coverage_symbol(folder: Path) -> None:
+    """Append a copy of one row to the complete table, so that every symbol of the monthly table is still there."""
     path = folder / "coverage.csv"
     lines = _text(path).splitlines()
-    lines[3] = lines[2]
-    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    path.write_text("\n".join([*lines, lines[2]]) + "\n", encoding="utf-8")
 
 
 def _drop_a_month(folder: Path) -> None:
@@ -1541,41 +1795,84 @@ def _blank(folder: Path) -> None:
 
 
 def _usable_above_bar(folder: Path) -> None:
+    """Avol and vret agree at 26 and ats is below them, so only the days with a bar are exceeded."""
     path = folder / "monthly_by_symbol.csv"
-    path.write_text(_text(path).replace(",25,25,25,25", ",25,26,25,25", 1), encoding="utf-8")
+    path.write_text(_text(path).replace(",25,25,25,25", ",25,26,25,26", 1), encoding="utf-8")
 
 
-def _ats_above_bar(folder: Path) -> None:
+def _february_with_29_bar_days_in_a_year_without_one(folder: Path) -> None:
+    path = folder / "monthly_by_symbol.csv"
+    path.write_text(_text(path).replace(",2021-02,25,25,25,25", ",2021-02,29,29,29,29", 1), encoding="utf-8")
+
+
+def _avol_and_vret_differ(folder: Path) -> None:
+    path = folder / "monthly_by_symbol.csv"
+    path.write_text(_text(path).replace(",25,25,25,25", ",25,25,25,24", 1), encoding="utf-8")
+
+
+def _ats_above_avol(folder: Path) -> None:
     path = folder / "monthly_by_symbol.csv"
     path.write_text(_text(path).replace(",25,25,25,25", ",25,25,26,25", 1), encoding="utf-8")
 
 
+WHOLE_COUNT = "a count is not a whole number at or above 0"
+HEADER_DIFFERS = "the header differs from the one count writes"
+
+
 @pytest.mark.parametrize(
-    "damage",
+    ("damage", "refusal"),
     [
-        _break_header,
-        _break_monthly_header,
-        _repeat_a_row,
-        _repeat_a_coverage_symbol,
-        _drop_a_month,
-        _month_outside,
-        _unknown_symbol,
-        _fraction,
-        _coverage_fraction,
-        _negative,
-        _blank,
-        _usable_above_bar,
-        _ats_above_bar,
+        (_break_header, f"coverage.csv: {HEADER_DIFFERS}"),
+        (_break_monthly_header, f"monthly_by_symbol.csv: {HEADER_DIFFERS}"),
+        (_repeat_a_row, "monthly_by_symbol.csv: a symbol and month are repeated"),
+        (_repeat_a_coverage_symbol, "coverage.csv: a symbol is repeated"),
+        (_drop_a_month, "monthly_by_symbol.csv: a symbol lacks one of the 60 months"),
+        (_month_outside, "monthly_by_symbol.csv: a month is outside 2020-01 to 2024-12"),
+        (_unknown_symbol, "monthly_by_symbol.csv: a symbol is absent from coverage.csv"),
+        (_fraction, f"monthly_by_symbol.csv: {WHOLE_COUNT}"),
+        (_coverage_fraction, f"coverage.csv: {WHOLE_COUNT}"),
+        (_negative, f"coverage.csv: {WHOLE_COUNT}"),
+        (_blank, f"monthly_by_symbol.csv: {WHOLE_COUNT}"),
+        (_usable_above_bar, "monthly_by_symbol.csv: a month row has more usable days than days with a bar"),
+        (
+            _february_with_29_bar_days_in_a_year_without_one,
+            "monthly_by_symbol.csv: a month row has more days with a bar than the month has days",
+        ),
+        (
+            _avol_and_vret_differ,
+            "monthly_by_symbol.csv: a month row has avolUsableDays and vretUsableDays that differ",
+        ),
+        (_ats_above_avol, "monthly_by_symbol.csv: a month row has atsUsableDays above avolUsableDays"),
     ],
 )
-def test_17_rule_refuses_damaged_input(capsys: pytest.CaptureFixture[str], tmp_path: Path, damage: Any) -> None:
+def test_17_rule_refuses_damaged_input(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path, damage: Any, refusal: str
+) -> None:
     stage0 = tmp_path / "stage0"
     _write_stage0(stage0, list(REQUIRED_COINS))
     damage(stage0)
     run = run_rule(capsys, stage0, write_classes(tmp_path / "c.json"), tmp_path / "v.json")
     assert (run.code, run.stdout) == (2, "")
-    assert run.stderr.startswith("bad input:")
+    assert run.stderr.strip() == f"bad input: {refusal}"
     assert not (tmp_path / "v.json").exists()
+
+
+def test_17_a_february_with_29_bar_days_is_accepted_in_a_leap_year_and_30_is_not(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    leap = tmp_path / "leap"
+    _write_stage0(leap, list(REQUIRED_COINS))
+    path = leap / "monthly_by_symbol.csv"
+    path.write_text(_text(path).replace(",2024-02,25,25,25,25", ",2024-02,29,29,29,29", 1), encoding="utf-8")
+    classes = write_classes(tmp_path / "c.json")
+    accepted = run_rule(capsys, leap, classes, tmp_path / "v1.json")
+    assert accepted.code == 0, accepted.stderr
+    path.write_text(_text(path).replace(",2024-02,29,29,29,29", ",2024-02,30,30,30,30", 1), encoding="utf-8")
+    refused = run_rule(capsys, leap, classes, tmp_path / "v2.json")
+    assert (refused.code, refused.stdout) == (2, "")
+    assert refused.stderr.strip() == (
+        "bad input: monthly_by_symbol.csv: a month row has more days with a bar than the month has days"
+    )
 
 
 def test_17_end_to_end_on_a_tiny_tree_all_three_signals_leave_on_the_floor(
