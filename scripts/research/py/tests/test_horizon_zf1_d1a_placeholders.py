@@ -1,5 +1,5 @@
 """Tests of `lock.placeholder_problems` (Part D1a): the square brackets of the text to sign that are placeholders still
-to fill, against the text as it stands (draft 27, the brackets of S1 to S13 filled)."""
+to fill, against the text as it stands (draft 29, no placeholder left)."""
 
 from __future__ import annotations
 
@@ -11,12 +11,11 @@ from horizon.zf1 import lock
 
 PLAIN_WORDS = "plain words"
 
-# The 9 placeholders of lock draft 27, in order of position (17 brackets in all and 8 exceptions), the ones that the dry
-# run S15 and the registration S16 fill.
-FLAGGED = (
-    "[from the dry run]",
-    "[from the dry run]",
-    "[from the dry run]",
+# Lock draft 29 holds no placeholder: the dry run S15 and the registration S16 filled the last nine. Its 8 brackets are
+# all exceptions.
+FLAGGED: tuple[str, ...] = ()
+# A sample with every flagged form of lock draft 27 (the nine that S15 and S16 filled), for the replacement test.
+DRAFT_27_FORMS = (
     "[from the dry run]",
     "[tag and image id]",
     "[cap]",
@@ -39,16 +38,17 @@ def filled(doc: str) -> str:
     return doc
 
 
-def test_the_text_as_it_stands_holds_exactly_the_9_placeholders_in_order() -> None:
-    assert lock.placeholder_problems() == FLAGGED
-    assert lock.placeholder_problems(text()) == FLAGGED
-    assert len(FLAGGED) == 9
+def test_the_text_as_it_stands_holds_no_placeholder() -> None:
+    assert lock.placeholder_problems() == FLAGGED == ()
+    assert lock.placeholder_problems(text()) == ()
+    for form in DRAFT_27_FORMS:
+        assert form not in text(), form
 
 
-def test_the_text_holds_17_brackets_and_eight_of_them_are_the_exceptions() -> None:
+def test_the_text_holds_8_brackets_and_all_of_them_are_the_exceptions() -> None:
     every = re.findall(r"\[[^\[\]]*\]", text())
-    assert len(every) == 17
-    assert [form for form in every if form not in FLAGGED] == [
+    assert len(every) == 8
+    assert every == [
         "[-CLIP, CLIP]",
         "[-CLIP, CLIP]",
         "[U_v]",
@@ -68,10 +68,16 @@ def test_the_default_reads_the_docstring_of_the_module_at_call_time(monkeypatch:
 
 
 def test_a_text_with_every_flagged_placeholder_replaced_by_plain_words_has_no_problem() -> None:
-    replaced = filled(text())
-    assert replaced != text()
+    # the committed text has nothing to replace, so it stays as it is and keeps the exceptions
+    assert filled(text()) == text()
+    for form in EXCEPTIONS:
+        assert form in text(), form
+    # a sample with the forms of lock draft 27 and the exceptions: only the forms are replaced
+    sample = " and ".join(DRAFT_27_FORMS + EXCEPTIONS).replace("[U_v]", "E[U_v]")
+    assert lock.placeholder_problems(sample) == DRAFT_27_FORMS
+    replaced = filled(sample)
+    assert replaced != sample
     assert lock.placeholder_problems(replaced) == ()
-    # the exceptions are still in it
     for form in EXCEPTIONS:
         assert form in replaced, form
 

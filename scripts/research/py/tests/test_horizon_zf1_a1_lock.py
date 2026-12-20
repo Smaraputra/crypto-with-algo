@@ -135,9 +135,9 @@ def test_an_unfilled_module_names_every_bracket(monkeypatch: pytest.MonkeyPatch)
     assert lock.bracket_problems() == BRACKET_NAMES
 
 
-# The brackets that the dry run S15 and the registration S16 fill, in `BRACKETS` order. Every other bracket is filled
-# from the checks S1 to S13 (step S14).
-OPEN_AFTER_S14 = (
+# The brackets that the dry run S15 and the registration S16 filled (lock draft 29), in `BRACKETS` order. Every other
+# bracket was filled from the checks S1 to S13 (step S14).
+FILLED_AT_S16 = (
     "RECOVERY_M",
     "RECOVERY_T",
     "RECOVERY_M_BES",
@@ -150,8 +150,24 @@ OPEN_AFTER_S14 = (
 )
 
 
-def test_the_committed_module_leaves_open_only_the_brackets_of_the_dry_run_and_the_registration() -> None:
-    assert lock.bracket_problems() == OPEN_AFTER_S14
+def test_the_committed_module_leaves_no_bracket_open() -> None:
+    assert lock.bracket_problems() == ()
+    assert all(name in lock.BRACKETS for name in FILLED_AT_S16)
+
+
+def test_the_brackets_filled_at_s16_hold_the_values_of_the_text_and_the_dry_run() -> None:
+    # rule 9 item 1 (z): the recovery factors of the dry run S15 (record 8f187c71), the BES values equal to the pooled
+    assert lock.RECOVERY_M == lock.RECOVERY_M_BES == 7.010901992931987
+    assert lock.RECOVERY_T == lock.RECOVERY_T_BES == 4.038514176111263
+    assert all(
+        type(value) is float and value >= lock.RECOVERY_MIN
+        for value in (lock.RECOVERY_M, lock.RECOVERY_T, lock.RECOVERY_M_BES, lock.RECOVERY_T_BES)
+    )
+    # rule 12: the research image, the cap of the dry run and the run, and the folders inside the container
+    assert lock.IMAGE_TAG == "crypto-ops:round4-py-740e6a14"
+    assert lock.IMAGE_ID == "sha256:27bb2923c98398eeb136133e1ac2984bfe953c463c445158f59381ee0b384a04"
+    assert lock.MEMORY_CAP == "19g"
+    assert (lock.ARCHIVE_PATH, lock.OUTPUT_PATH) == ("/archive", "/out")
 
 
 def test_the_brackets_filled_at_s14_hold_the_values_of_the_text_and_the_checks() -> None:

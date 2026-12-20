@@ -635,11 +635,15 @@ def test_one_archive_root_and_one_types_mapping_reach_every_pass_and_the_price_s
     monkeypatch.setattr(prices, "ArchivePrices", Spy)
     code, out, err = invoke(world, capsys)
     assert code == 0, err
-    assert [call.name for call in memo] == ["collect_accounts", "run_pass", "run_pass"]
+    # pass 1 (no price source), then one priced pass per `SPEC_PASSES` (2 since step S16), each with the price source
+    assert run_study.SPEC_PASSES == 2
+    assert [call.name for call in memo] == ["collect_accounts", "run_pass"] + ["run_pass"] * run_study.SPEC_PASSES
     root, types = seen["prices"]
     assert root is seen["check"]
     assert all(call.root is root and call.types is types for call in memo)
-    assert isinstance(memo[2].source, Spy) and memo[1].source is None
+    assert memo[1].source is None
+    assert all(isinstance(call.source, Spy) for call in memo[2:])
+    assert len({id(call.source) for call in memo[2:]}) == 1
 
 
 def test_a_study_with_the_archive_in_another_folder_reads_only_that_folder(

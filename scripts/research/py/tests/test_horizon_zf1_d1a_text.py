@@ -12,7 +12,7 @@ from pathlib import Path
 import horizon.zf1 as package
 from horizon.zf1 import lock
 
-TEXT_SHA256 = "b3e47a4d16d57733a570f46fa4a3ca69865baf697ff71d4c38b1fc24f93525ee"
+TEXT_SHA256 = "0ed38b8254e2a49d7351c9356d196ffec5239f052ad8d2942913ddf6c59c0a30"
 DRAFT_RELATIVE = Path(".superpowers/research/reports/2026-12-01 E1 lock draft.md")
 BEGIN_MARK = "## 1. Text to sign (begin)"
 END_MARK = "## Text to sign (end)"
@@ -114,11 +114,16 @@ def test_the_usd_amount_scale_is_one_million() -> None:
     assert type(lock.USD_AMOUNT_SCALE) is int
 
 
-def test_the_package_docstring_names_lock_draft_25_and_the_part_that_reads_prices() -> None:
+def test_the_package_docstring_names_lock_draft_29_and_the_part_that_reads_prices() -> None:
     doc = package.__doc__
     assert doc is not None
     flat = " ".join(doc.split())
-    assert "lock draft 25" in flat and "lock draft 21" not in flat and "lock draft 12" not in flat
+    assert (
+        "lock draft 29" in flat
+        and "lock draft 25" not in flat
+        and "lock draft 21" not in flat
+        and "lock draft 12" not in flat
+    )
     assert "joins a fee class to a price through a price source" in flat
     assert "holds the text to sign as its docstring and checks the registration anchor" in flat
     assert "Part D1b's `prices.py`" in flat

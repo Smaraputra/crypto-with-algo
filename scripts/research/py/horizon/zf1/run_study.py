@@ -74,8 +74,9 @@ RESULT_NAME = "horizon_zf1_result.json"
 MISMATCH_NAME = "horizon_zf1_result_mismatch.json"
 
 # The number of priced passes the specs are dealt over. It is in the signed digest. The lead sets it from the MEMORY
-# section of `accumulate.py`, check C1's largest file and `lock.MEMORY_CAP` before signing: 1 until then.
-SPEC_PASSES = 1
+# section of `accumulate.py`, check C1's largest file and `lock.MEMORY_CAP` before signing. Set at S16 to 2 on gate
+# 285's advice: about 10 to 13 GiB in one pass against 19g, with the margin worth one more walk (lock draft 29).
+SPEC_PASSES = 2
 
 # The stage words (fixed). A test lists them and the exit code of each.
 ARGUMENTS = "arguments"

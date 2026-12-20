@@ -85,6 +85,11 @@ def small_run() -> Outcome:
 
 
 @cache
+def two_pass_run() -> Outcome:
+    return execute("zf1-d2b-run2-", spec_passes=2)
+
+
+@cache
 def three_pass_run() -> Outcome:
     return execute("zf1-d2b-run3-", spec_passes=3)
 
@@ -203,6 +208,15 @@ def test_a_run_makes_the_same_record_over_one_priced_pass_and_over_three() -> No
     assert small_run().result is not None
     assert three_pass_run().code == 0
     assert three_pass_run().result == small_run().result
+
+
+def test_a_run_makes_the_same_record_over_one_priced_pass_and_over_two_the_committed_count() -> None:
+    # `run_study.SPEC_PASSES` is 2 since step S16 (lock draft 29, gate 285 note 6): the split of the specs by
+    # `specs[i::2]` gives the same result bytes as one pass
+    assert run_study.SPEC_PASSES == 2
+    assert small_run().result is not None
+    assert two_pass_run().code == 0
+    assert two_pass_run().result == small_run().result
 
 
 # ---------------------------------------------------------------- a struck leg, excluded months, the spec list
