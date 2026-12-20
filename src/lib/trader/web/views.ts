@@ -5,7 +5,7 @@
  */
 import { runTraderCommand, defaultTraderDeps, type TraderCliDeps } from '@/lib/trader/commands';
 import type { TraderCommand } from '@/lib/trader/cli-core';
-import { PAIR_MIN_N, PAIR_SIGNALS, exitCategory as pairExitCategory, type PairReport, type PairSignal } from '@/lib/trader/pairs';
+import { PAIR_EXIT_GRACE_MS, PAIR_MIN_N, PAIR_SIGNALS, exitCategory as pairExitCategory, type PairReport, type PairSignal } from '@/lib/trader/pairs';
 import { BOOK_RULES, type BookRuleConfig } from '@/lib/trader/rules-tail';
 import { describeControlRule, describeFlipRule, describeTailRule } from '@/lib/trader/signals/types';
 import type { SignalRecord } from '@/lib/trader/signals/record';
@@ -29,6 +29,7 @@ import { deployWindow, type DeployWindow } from './deploy-window';
 import { buildHealth, type HealthItem } from './health';
 import { getMarketContext, type MarketContext } from './market-context';
 import { getMarks } from './marks';
+import { createPairReportCache, type PairReportCache } from './pair-cache';
 import { versionSegments, versionWindow, type VersionWindow } from './version-window';
 import {
   FULL_ACCESS_BOOKS,
@@ -69,17 +70,24 @@ export interface ViewDeps {
   marketContext: (nowMs: number) => Promise<MarketContext | null>;
   marks: (symbols: readonly string[]) => Promise<Record<string, number | null>>;
   btc: BtcAdjustedOptions;
+  /** Shared pair-report cache; without it every segment report is read fresh. */
+  pairCache?: PairReportCache;
 }
 
+/** The one cache every request of this process shares, so a report read once serves every open tab. */
+const sharedPairCache = createPairReportCache();
+
 export function defaultViewDeps(): ViewDeps {
-  return { now: Date.now, trader: defaultTraderDeps(), marketContext: getMarketContext, marks: getMarks, btc: {} };
+  return { now: Date.now, trader: defaultTraderDeps(), marketContext: getMarketContext, marks: getMarks, btc: {}, pairCache: sharedPairCache };
 }
 
 /** The most rows one read returns; a view that hits it says so (`truncated`). */
 const ROW_CAP = 1000;
 const NOISE_AUDIT_KINDS: ReadonlySet<string> = new Set(['evaluate', 'api_call', 'cli_call']);
-/** Events shown on the overview, and the size of the first audit read that usually holds them. */
+/** Events shown on the overview at first paint, and the size of the first audit read that usually holds them. */
 const EVENTS_SHOWN = 20;
+/** The most events one overview build returns; the screen pages them in without another read. */
+export const EVENTS_MAX = 100;
 const EVENTS_FIRST_READ = 200;
 
 /**
@@ -258,11 +266,22 @@ export function closedPairsOf(pairs: Record<PairSignal, Pick<PairReport, 'closed
  * share a pair) and summed into the closed-pair count. The report shown is the newest segment's, with the
  * summed closed count. No segment means no pair, so every static twin stays entry-only.
  */
-async function accessContext(deps: ViewDeps, sel: VersionSelection): Promise<AccessContext> {
+async function accessContext(deps: ViewDeps, sel: VersionSelection, nowMs: number): Promise<AccessContext> {
   const signalNames = Object.keys(PAIR_SIGNALS) as PairSignal[];
   const perSignal = await Promise.all(
     signalNames.map((signal) =>
-      Promise.all(sel.accessSegments.map((seg) => read<PairRead>(deps, { name: 'pairs', signal, fromMs: seg.fromMs, toMs: seg.toMs })))
+      Promise.all(
+        sel.accessSegments.map((seg) => {
+          const open = seg.toMs >= nowMs;
+          // A closed segment's report is settled only once every pair in it had its exit grace to close.
+          const settled = !open && seg.toMs + PAIR_EXIT_GRACE_MS <= nowMs;
+          const command: TraderCommand = { name: 'pairs', signal, fromMs: seg.fromMs, toMs: seg.toMs };
+          const key = `${signal}:${seg.fromMs}:${open ? 'open' : seg.toMs}`;
+          return deps.pairCache
+            ? deps.pairCache.get<PairRead>(key, { settled, nowMs }, () => read<PairRead>(deps, command))
+            : read<PairRead>(deps, command);
+        })
+      )
     )
   );
   const pairs = {} as Record<PairSignal, PairRead | null>;
@@ -279,7 +298,7 @@ async function accessContext(deps: ViewDeps, sel: VersionSelection): Promise<Acc
 /** The version selection and the access context that depends on it, as one unit a builder can run beside its other reads. */
 async function selectAndAccess(deps: ViewDeps, version: number | 'all', nowMs: number): Promise<{ sel: VersionSelection; ctx: AccessContext }> {
   const sel = await selectVersion(deps, version, nowMs);
-  return { sel, ctx: await accessContext(deps, sel) };
+  return { sel, ctx: await accessContext(deps, sel, nowMs) };
 }
 
 function inVersion(row: { engineVersion: number }, version: number | 'all'): boolean {
@@ -537,7 +556,7 @@ export async function buildOverview(deps: ViewDeps, params: URLSearchParams): Pr
     openPositions,
     books,
     btc: { minutesAsked: btc.minutesAsked, minutesFound: btc.minutesFound },
-    events: recentEvents(audit, ctx.detailAccess, EVENTS_SHOWN),
+    events: recentEvents(audit, ctx.detailAccess, EVENTS_MAX),
     truncated: openRead.truncated || closedRead.truncated,
     truncatedBooks: [...new Set([...openRead.truncatedBooks, ...closedRead.truncatedBooks])],
   };
@@ -550,14 +569,43 @@ export interface PositionsData {
   selection: VersionSelection;
   open: OpenPositionRow[];
   closed: { position: ReturnType<typeof projectPosition>; access: BookAccess }[];
+  /** Closed rows of the filter across every page (open rows are never paged). */
+  closedTotal: number;
+  page: number;
+  pageCount: number;
   truncated: boolean;
 }
 
-function parseBook(raw: string | null): TraderBook | undefined {
+export function parseBook(raw: string | null): TraderBook | undefined {
   if (raw === null || raw === '') return undefined;
   if (!(TRADER_BOOKS as readonly string[]).includes(raw)) throw new ViewParamError('unknown book');
   return raw as TraderBook;
 }
+
+export function parsePage(raw: string | null): number {
+  if (raw === null || raw === '') return 1;
+  const n = Number(raw);
+  if (!Number.isInteger(n) || n < 1) throw new ViewParamError('page must be a positive integer');
+  return n;
+}
+
+/** Closed positions, newest exit first; a row without an exit time sorts last. */
+function byExitDesc(a: TraderPositionRecord, b: TraderPositionRecord): number {
+  if (a.exitT === null && b.exitT === null) return 0;
+  if (a.exitT === null) return 1;
+  if (b.exitT === null) return -1;
+  return b.exitT - a.exitT;
+}
+
+/** The one-based slice of `page`, clamped to the last page, with the total page count (at least 1). */
+function pageSlice<T>(rows: readonly T[], page: number, size: number): { slice: T[]; page: number; pageCount: number } {
+  const pageCount = Math.max(1, Math.ceil(rows.length / size));
+  const clamped = Math.min(page, pageCount);
+  return { slice: rows.slice((clamped - 1) * size, clamped * size), page: clamped, pageCount };
+}
+
+/** Closed rows per page on the positions view. */
+export const CLOSED_PAGE_SIZE = 50;
 
 export async function buildPositions(deps: ViewDeps, params: URLSearchParams): Promise<PositionsData> {
   const nowMs = deps.now();
@@ -566,6 +614,7 @@ export async function buildPositions(deps: ViewDeps, params: URLSearchParams): P
   const symbol = params.get('symbol') || null;
   const status = params.get('status');
   if (status !== null && status !== '' && status !== 'open' && status !== 'closed') throw new ViewParamError('status must be open or closed');
+  const page = parsePage(params.get('page'));
 
   const none = { rows: [] as TraderPositionRecord[], truncated: false, truncatedBooks: [] as TraderBook[] };
   const readSide = (side: 'open' | 'closed') => (book ? readPositions(deps, { book, status: side }) : readPositionsAllBooks(deps, side));
@@ -575,14 +624,19 @@ export async function buildPositions(deps: ViewDeps, params: URLSearchParams): P
   ]);
 
   const keep = (p: TraderPositionRecord) => inVersion(p, sel.version) && (symbol === null || p.symbol === symbol);
+  const closedSorted = closedRead.rows.filter(keep).sort(byExitDesc);
+  const closedPage = pageSlice(closedSorted, page, CLOSED_PAGE_SIZE);
   return {
     nowMs,
     selection: sel,
     open: await openPositionRows(deps, openRead.rows.filter(keep), ctx.rowAccess),
-    closed: closedRead.rows.filter(keep).map((p) => {
+    closed: closedPage.slice.map((p) => {
       const access = ctx.rowAccess(p.book, p.engineVersion);
       return { position: projectPosition(p, access), access };
     }),
+    closedTotal: closedSorted.length,
+    page: closedPage.page,
+    pageCount: closedPage.pageCount,
     truncated: openRead.truncated || closedRead.truncated,
   };
 }
@@ -595,7 +649,7 @@ export async function buildExplain(deps: ViewDeps, params: URLSearchParams) {
   if (!/^[A-Za-z0-9-]{1,64}$/.test(orderId)) throw new ViewParamError('orderId is malformed');
   const nowMs = deps.now();
   const sel = await selectVersion(deps, ENGINE_VERSION, nowMs);
-  const ctx = await accessContext(deps, sel);
+  const ctx = await accessContext(deps, sel, nowMs);
   const result = await read<ExplainResult | null>(deps, { name: 'explain', orderId });
   return { nowMs, explain: result ? projectExplain(result, ctx.detailAccess) : null };
 }
@@ -632,7 +686,7 @@ export async function buildTrail(deps: ViewDeps, params: URLSearchParams): Promi
   if (!/^[A-Za-z0-9-]{1,64}$/.test(positionId)) throw new ViewParamError('positionId is malformed');
   const nowMs = deps.now();
   const sel = await selectVersion(deps, ENGINE_VERSION, nowMs);
-  const ctx = await accessContext(deps, sel);
+  const ctx = await accessContext(deps, sel, nowMs);
 
   const openRead = await readPositions(deps, { book, status: 'open' });
   const closedRead = await readPositions(deps, { book, status: 'closed' });
@@ -694,7 +748,12 @@ export interface BookData {
   btc: ReturnType<typeof projectBtcBook> | null;
   pair: (PairRead & { min: number }) | null;
   performance: BookFigures | null;
+  /** All open rows of the version plus the selected page of closed rows, newest exit first. */
   positions: { position: ReturnType<typeof projectPosition>; access: BookAccess }[];
+  /** Closed rows of the book across every page. */
+  closedTotal: number;
+  page: number;
+  pageCount: number;
   truncated: boolean;
 }
 
@@ -710,11 +769,15 @@ function exitCategory(reason: string | null): string {
   return pairExitCategory(reason);
 }
 
+/** Closed rows per page on a book's view. */
+export const BOOK_CLOSED_PAGE_SIZE = 25;
+
 export async function buildBook(deps: ViewDeps, params: URLSearchParams): Promise<BookData> {
   const book = parseBook(params.get('book'));
   if (!book) throw new ViewParamError('book is required');
   const nowMs = deps.now();
   const version = parseVersion(params.get('version'));
+  const page = parsePage(params.get('page'));
 
   const [{ sel, ctx }, [openRead, closedRead], allOrders] = await Promise.all([
     selectAndAccess(deps, version, nowMs),
@@ -754,6 +817,7 @@ export async function buildBook(deps: ViewDeps, params: URLSearchParams): Promis
   }
 
   const performance = access === 'full' ? bookFigures(closed, orders) : null;
+  const closedPage = pageSlice([...closed].sort(byExitDesc), page, BOOK_CLOSED_PAGE_SIZE);
 
   return {
     nowMs,
@@ -777,10 +841,13 @@ export async function buildBook(deps: ViewDeps, params: URLSearchParams): Promis
     btc: btcBook,
     pair,
     performance,
-    positions: all.slice(0, 200).map((p) => {
+    positions: [...open, ...closedPage.slice].map((p) => {
       const rowAccess = ctx.rowAccess(p.book, p.engineVersion);
       return { position: projectPosition(p, rowAccess), access: rowAccess };
     }),
+    closedTotal: closed.length,
+    page: closedPage.page,
+    pageCount: closedPage.pageCount,
     truncated: openRead.truncated || closedRead.truncated,
   };
 }

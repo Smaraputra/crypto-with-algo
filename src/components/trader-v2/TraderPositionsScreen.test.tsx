@@ -26,12 +26,17 @@ const mockData: PositionsData = {
   },
   open: [],
   closed: [],
+  closedTotal: 0,
+  page: 1,
+  pageCount: 1,
   truncated: false,
 };
 
 describe('TraderPositionsScreen', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    // jsdom has no scrollIntoView; a page change asks the closed panel to scroll into view.
+    window.HTMLElement.prototype.scrollIntoView = vi.fn();
   });
 
   it('renders headings Positions, Open, Closed when data is present', () => {
@@ -48,7 +53,7 @@ describe('TraderPositionsScreen', () => {
     render(
       <TraderPositionsScreen
         initialData={mockData}
-        initialFilters={{ book: '', status: '', symbol: '', version: '1' }}
+        initialFilters={{ book: '', status: '', symbol: '', version: '1', page: '1' }}
       />
     );
 
@@ -71,7 +76,7 @@ describe('TraderPositionsScreen', () => {
     render(
       <TraderPositionsScreen
         initialData={mockData}
-        initialFilters={{ book: '', status: '', symbol: '', version: '1' }}
+        initialFilters={{ book: '', status: '', symbol: '', version: '1', page: '1' }}
       />
     );
 
@@ -104,7 +109,7 @@ describe('TraderPositionsScreen', () => {
     render(
       <TraderPositionsScreen
         initialData={mockData}
-        initialFilters={{ book: '', status: '', symbol: '', version: '1' }}
+        initialFilters={{ book: '', status: '', symbol: '', version: '1', page: '1' }}
       />
     );
 
@@ -126,7 +131,7 @@ describe('TraderPositionsScreen', () => {
     render(
       <TraderPositionsScreen
         initialData={mockData}
-        initialFilters={{ book: '', status: '', symbol: '', version: '1' }}
+        initialFilters={{ book: '', status: '', symbol: '', version: '1', page: '1' }}
       />
     );
 
@@ -138,5 +143,61 @@ describe('TraderPositionsScreen', () => {
 
     fireEvent.click(buttons[0]);
     expect(refetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('a filter change on page 2 goes back to page 1: the replace URL carries no page', () => {
+    const pageTwo: PositionsData = { ...mockData, closedTotal: 60, page: 2, pageCount: 2 };
+    vi.mocked(useTraderView).mockReturnValue({
+      data: pageTwo,
+      isLoading: false,
+      isFetching: false,
+      isError: false,
+      error: null,
+      dataUpdatedAt: pageTwo.nowMs,
+      refetch: vi.fn(),
+    } as unknown as ReturnType<typeof useTraderView<PositionsData>>);
+
+    render(
+      <TraderPositionsScreen
+        initialData={pageTwo}
+        initialFilters={{ book: '', status: '', symbol: '', version: '1', page: '2' }}
+      />
+    );
+
+    fireEvent.click(screen.getByLabelText('Open'));
+
+    expect(mockReplace).toHaveBeenCalledTimes(1);
+    expect(mockReplace).toHaveBeenCalledWith(
+      expect.not.stringContaining('page='),
+      { scroll: false }
+    );
+  });
+
+  it('the Pager asks for the next page and the URL gains page=3', () => {
+    const pageTwo: PositionsData = { ...mockData, closedTotal: 60, page: 2, pageCount: 3 };
+    vi.mocked(useTraderView).mockReturnValue({
+      data: pageTwo,
+      isLoading: false,
+      isFetching: false,
+      isError: false,
+      error: null,
+      dataUpdatedAt: pageTwo.nowMs,
+      refetch: vi.fn(),
+    } as unknown as ReturnType<typeof useTraderView<PositionsData>>);
+
+    render(
+      <TraderPositionsScreen
+        initialData={pageTwo}
+        initialFilters={{ book: '', status: '', symbol: '', version: '1', page: '2' }}
+      />
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: 'Next' }));
+
+    expect(mockReplace).toHaveBeenCalledTimes(1);
+    expect(mockReplace).toHaveBeenCalledWith(
+      expect.stringContaining('page=3'),
+      { scroll: false }
+    );
   });
 });

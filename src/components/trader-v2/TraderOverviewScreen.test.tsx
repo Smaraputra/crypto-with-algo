@@ -1,4 +1,4 @@
-import { render, screen, fireEvent } from '@testing-library/react';
+import { render, screen, fireEvent, within } from '@testing-library/react';
 import React from 'react';
 import { describe, expect, it, vi, beforeEach } from 'vitest';
 import type { OverviewData } from '@/lib/trader/web/views';
@@ -163,5 +163,25 @@ describe('TraderOverviewScreen', () => {
         'BTC prices found for 28 of 40 minutes. Beat-BTC counts fill in on later refreshes.'
       )
     ).toBeInTheDocument();
+  });
+
+  it('marks the old rows busy while the version just clicked still loads', () => {
+    vi.mocked(useTraderView).mockReturnValue({
+      data: mockData,
+      isLoading: false,
+      isFetching: true,
+      isPlaceholderData: true,
+      isError: false,
+      error: null,
+      dataUpdatedAt: mockData.nowMs,
+      refetch: vi.fn(),
+    } as unknown as ReturnType<typeof useTraderView<OverviewData>>);
+
+    const { container } = render(<TraderOverviewScreen initialData={mockData} />);
+
+    const busy = container.querySelector('[aria-busy="true"]') as HTMLElement;
+    expect(busy).not.toBeNull();
+    expect(busy).toHaveClass('opacity-60');
+    expect(within(busy).getByRole('heading', { level: 2, name: 'Open positions' })).toBeInTheDocument();
   });
 });

@@ -34,9 +34,11 @@ vi.mock('@/lib/trader/web/views', async (importOriginal) => {
 
 vi.mock('@/components/trader-v2', () => ({
   TraderPositionsScreen: () => <div data-testid="trader-positions-screen" />,
+  TraderScreenSkeleton: () => <div data-testid="trader-screen-skeleton" />,
 }));
 
 import PositionsPage from './page';
+import { PositionsSection } from '../_sections';
 
 describe('/trader/positions page', () => {
   beforeEach(() => {
@@ -72,10 +74,9 @@ describe('/trader/positions page', () => {
     expect(mockBuildView).not.toHaveBeenCalled();
   });
 
-  it('does not redirect admin and calls buildView with positions and searchParams', async () => {
+  it('does not redirect admin and streams the section without calling buildView itself', async () => {
     process.env.ADMIN_EMAIL = 'admin@example.com';
     mockAuth.mockResolvedValue({ user: { email: 'admin@example.com' } });
-    mockBuildView.mockResolvedValue({ selection: { version: 1 }, open: [], closed: [] });
 
     const result = await PositionsPage({
       searchParams: Promise.resolve({
@@ -87,40 +88,60 @@ describe('/trader/positions page', () => {
     });
 
     expect(mockRedirect).not.toHaveBeenCalled();
-    expect(mockBuildView).toHaveBeenCalledWith(
-      'positions',
-      expect.any(URLSearchParams)
-    );
-    const searchParamsArg = mockBuildView.mock.calls[0][1] as URLSearchParams;
-    expect(searchParamsArg.get('book')).toBe('control');
-    expect(searchParamsArg.get('status')).toBe('open');
-    expect(searchParamsArg.get('symbol')).toBe('BTCUSDT');
-    expect(searchParamsArg.get('version')).toBe('1');
+    expect(mockBuildView).not.toHaveBeenCalled();
     expect(result).toBeTruthy();
   });
 
-  it('without a version in the URL it hands the screen the version the server used, so the server data is reused', async () => {
+  it('calls notFound on a bad status, book, version or page before any build', async () => {
     process.env.ADMIN_EMAIL = 'admin@example.com';
     mockAuth.mockResolvedValue({ user: { email: 'admin@example.com' } });
-    mockBuildView.mockResolvedValue({ selection: { version: 7 }, open: [], closed: [] });
 
-    const result = (await PositionsPage({ searchParams: Promise.resolve({}) })) as React.ReactElement<{
-      initialFilters: { book: string; status: string; symbol: string; version: string };
+    for (const sp of [
+      { status: 'invalid' },
+      { book: 'nope' },
+      { version: '999' },
+      { page: '0' },
+      { page: 'x' },
+    ]) {
+      await expect(PositionsPage({ searchParams: Promise.resolve(sp) })).rejects.toThrow('NEXT_NOT_FOUND');
+    }
+
+    expect(mockNotFound).toHaveBeenCalledTimes(5);
+    expect(mockBuildView).not.toHaveBeenCalled();
+  });
+
+  it('the positions section calls buildView with positions and the search params', async () => {
+    mockBuildView.mockResolvedValue({ selection: { version: 1 }, open: [], closed: [], page: 1 });
+
+    const result = await PositionsSection({ book: 'control', status: 'open', symbol: 'BTCUSDT', version: '1', page: '2' });
+
+    expect(mockConnectDB).toHaveBeenCalled();
+    expect(mockBuildView).toHaveBeenCalledWith('positions', expect.any(URLSearchParams));
+    const params = mockBuildView.mock.calls[0][1] as URLSearchParams;
+    expect(params.get('book')).toBe('control');
+    expect(params.get('status')).toBe('open');
+    expect(params.get('symbol')).toBe('BTCUSDT');
+    expect(params.get('version')).toBe('1');
+    expect(params.get('page')).toBe('2');
+    expect(result).toBeTruthy();
+  });
+
+  it('without a version in the URL the screen gets the version the server used, so the server data is reused', async () => {
+    mockBuildView.mockResolvedValue({ selection: { version: 7 }, open: [], closed: [], page: 1 });
+
+    const result = (await PositionsSection({ book: '', status: '', symbol: '', version: '', page: '' })) as React.ReactElement<{
+      initialFilters: { book: string; status: string; symbol: string; version: string; page: string };
     }>;
 
     expect((mockBuildView.mock.calls[0][1] as URLSearchParams).get('version')).toBeNull();
-    expect(result.props.initialFilters).toEqual({ book: '', status: '', symbol: '', version: '7' });
+    expect(result.props.initialFilters).toEqual({ book: '', status: '', symbol: '', version: '7', page: '1' });
   });
 
-  it('calls notFound when buildView throws ViewParamError', async () => {
-    process.env.ADMIN_EMAIL = 'admin@example.com';
-    mockAuth.mockResolvedValue({ user: { email: 'admin@example.com' } });
+  it('the positions section calls notFound when buildView throws ViewParamError', async () => {
     mockBuildView.mockRejectedValue(new ViewParamError('status must be open or closed'));
 
     await expect(
-      PositionsPage({
-        searchParams: Promise.resolve({ status: 'invalid' }),
-      })
+      PositionsSection({ book: '', status: 'invalid', symbol: '', version: '', page: '' })
     ).rejects.toThrow('NEXT_NOT_FOUND');
 
     expect(mockNotFound).toHaveBeenCalledTimes(1);

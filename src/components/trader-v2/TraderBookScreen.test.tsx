@@ -9,6 +9,13 @@ vi.mock('@/hooks/useTraderView', () => ({
   useTraderView: vi.fn(),
 }));
 
+const mockReplace = vi.fn();
+vi.mock('next/navigation', () => ({
+  useRouter: () => ({
+    replace: mockReplace,
+  }),
+}));
+
 const baseMockBook: BookData = {
   nowMs: 1700000000000,
   book: 'control',
@@ -71,12 +78,16 @@ const baseMockBook: BookData = {
     },
   },
   positions: [],
+  closedTotal: 8,
+  page: 1,
+  pageCount: 1,
   truncated: false,
 };
 
 describe('TraderBookScreen', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    window.HTMLElement.prototype.scrollIntoView = vi.fn();
   });
 
   it('a full control book with performance shows Result, the net figure and the hit rate', () => {

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed: the trader pages stream, cache pair reports, and page closed rows
+- The overview, book and positions pages return their header and nav at once and stream the data section behind a skeleton, so first byte no longer waits on the whole view; a non-admin still gets the server redirect before any Suspense. Pair reports are cached for 60 s in a per-process cache (settled segments for good, keyed by signal and segment, so a stale count can only withhold longer), and row links no longer prefetch.
+- Closed positions are paged on the server (50 a page on /trader/positions, 25 on a book page), the overview's open positions group by book with a single withheld cell per entry-only row, the events list returns up to 100 rows with a "Show 20 more" button, server-rendered trader data is stamped at the server's `nowMs`, so `UpdatedAt` prints the same time on server and client (the suspected cause of the React #418 hydration error, to be confirmed on production), and the pair rail no longer fills in brand green.
+
 ### Fixed: a flat coin is confirmed before the follower calls it position gone
 - The venue can show a trade's position flat a few seconds before it reports the fired stop as finished; on 2026-11-27 that order of reads halted `trader-live` for `position_mismatch` on a trade whose stop had fired. `watchTrade` and `protectTrade` now call a flat coin "position gone" only after it has read flat for `mismatchConfirmMs` (4 s, below the reconcile's `settleMs`), kept per trade in the follower's memory; a liquidation still closes at once and a coin held again restarts the wait. The step's wait and the reconcile's both run from the end of the first read to the start of the deciding read on the same passes, so the step decides first unless its venue reads fail or it returns early, in which case the reconcile halts.
 

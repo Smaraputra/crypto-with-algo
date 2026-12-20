@@ -22,7 +22,7 @@ export function PairRail({ closed, min, label, className }: PairRailProps) {
     >
       <div className="h-1.5 w-full rounded-full bg-muted">
         <div
-          className="h-full rounded-full bg-brand-line"
+          className="h-full rounded-full bg-ink-2"
           style={{ width: widthPct }}
         />
       </div>
