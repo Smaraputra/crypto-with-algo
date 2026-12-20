@@ -14,7 +14,7 @@ import pytest
 
 from horizon.zf1 import accumulate, estimate, fields, lock, report
 from tests.test_horizon_zf1_a1_skeleton_support import make_config
-from tests.test_horizon_zf1_d2a_support import SPAN_FIRST, make_counts
+from tests.test_horizon_zf1_d2a_support import D_P_BY_FEE, D_P_KEY, SPAN_FIRST, make_counts
 
 LABELS = ("Z", "P", "PLUS", "ADV", "OTHER")
 MONTHS = [f"2025-{m:02d}" for m in range(1, 13)] + [f"2026-{m:02d}" for m in range(1, 7)]
@@ -23,6 +23,8 @@ LEVEL = estimate.KIND_LEVEL
 OWN = accumulate.VALUE_OWN
 TWO_REF = accumulate.VALUE_TWO_REF
 HOLD_PAIRS = ((300_000, 140_000), (250_000, 120_000))
+# the class P offsets of leg T are the hold of each unit's own taker fee value (rule 6 of lock draft 25)
+OWN_P, TWICE_P = accumulate.OWN_P_HOLD, accumulate.OWN_P_HOLD_TWICE
 
 
 def build(legs: tuple[str, ...] = ("M", "T"), d_z: int = 300_000, d_p: int = 140_000) -> tuple[Any, ...]:
@@ -30,7 +32,7 @@ def build(legs: tuple[str, ...] = ("M", "T"), d_z: int = 300_000, d_p: int = 140
     return report.build_specs(
         registered_legs=legs,
         d_z_us=d_z,
-        d_p_us=d_p,
+        d_p_by_fee=((D_P_KEY, d_p),),
         span_first=SPAN_FIRST,
         excluded_codes={leg: report.largest_codes(counts, leg) for leg in legs},
     )
@@ -58,7 +60,7 @@ def expected_fields(d_z: int, d_p: int) -> dict[str, tuple[str, tuple[int, ...],
     for code, label in enumerate(LABELS):
         out[f"M.level.{label}"] = (LEVEL, (code,), OWN, "fill", True, (h,))
     out["T.level.Z"] = (LEVEL, (0,), OWN, "fill", True, (-d_z,))
-    out["T.level.P"] = (LEVEL, (1,), OWN, "fill", True, (-d_p,))
+    out["T.level.P"] = (LEVEL, (1,), OWN, "fill", True, (OWN_P,))
     for code, label in ((2, "PLUS"), (3, "ADV"), (4, "OTHER")):
         out[f"T.level.{label}"] = (LEVEL, (code,), OWN, "fill", True, (-300_000,))
     out["M.plus_against_z"] = (DIFF, (2, 0), OWN, "fill", False, (h, h))
@@ -66,13 +68,13 @@ def expected_fields(d_z: int, d_p: int) -> dict[str, tuple[str, tuple[int, ...],
     out["T.both.300"] = (DIFF, (0, 1), OWN, "fill", False, (-300_000, -300_000))
     out["T.both.140"] = (DIFF, (0, 1), OWN, "fill", False, (-140_000, -140_000))
     out["T.z_600"] = (LEVEL, (0,), OWN, "fill", False, (-600_000,))
-    out["T.drift"] = (DIFF, (0, 1), TWO_REF, "fill", False, ((-1, -d_z), (-1, -d_p)))
-    out["T.before_hold"] = (DIFF, (0, 1), TWO_REF, "fill", False, ((-d_z, -2 * d_z), (-d_p, -2 * d_p)))
+    out["T.drift"] = (DIFF, (0, 1), TWO_REF, "fill", False, ((-1, -d_z), (-1, OWN_P)))
+    out["T.before_hold"] = (DIFF, (0, 1), TWO_REF, "fill", False, ((-d_z, -2 * d_z), (OWN_P, TWICE_P)))
     for horizon in (100_000, 5_000_000, 30_000_000):
         out[f"M.horizon.{horizon}"] = (DIFF, (0, 1), OWN, "fill", False, (horizon, horizon))
     out["M.taker.Z"] = (DIFF, (0, 1), OWN, "fill", False, (h, h))
     out["M.taker.P"] = (DIFF, (0, 1), OWN, "fill", False, (h, h))
-    judged = {"M": (h, h), "T": (-d_z, -d_p)}
+    judged = {"M": (h, h), "T": (-d_z, OWN_P)}
     for leg in ("M", "T"):
         for month in MONTHS:
             out[f"{leg}.month.{month}"] = (DIFF, (0, 1), OWN, "fill", False, judged[leg])
@@ -120,8 +122,21 @@ def test_no_registered_leg_a_leg_named_twice_and_an_unknown_leg_are_refused() ->
     for legs in ((), ("M", "M"), ("X",), ("M", "X")):
         with pytest.raises(ValueError):
             report.build_specs(
-                registered_legs=legs, d_z_us=300_000, d_p_us=140_000, span_first=SPAN_FIRST, excluded_codes=held
+                registered_legs=legs,
+                d_z_us=300_000,
+                d_p_by_fee=D_P_BY_FEE,
+                span_first=SPAN_FIRST,
+                excluded_codes=held,
             )
+
+
+def test_an_empty_hold_map_is_refused() -> None:
+    counts = make_counts()
+    held = {"M": report.largest_codes(counts, "M")}
+    with pytest.raises(ValueError, match="holds no premium hold"):
+        report.build_specs(
+            registered_legs=("M",), d_z_us=300_000, d_p_by_fee=(), span_first=SPAN_FIRST, excluded_codes=held
+        )
 
 
 def test_the_codes_of_a_registered_leg_are_required_for_both_judged_classes() -> None:
@@ -129,20 +144,24 @@ def test_the_codes_of_a_registered_leg_are_required_for_both_judged_classes() ->
     held = {"M": report.largest_codes(counts, "M")}
     with pytest.raises(ValueError):
         report.build_specs(
-            registered_legs=("M", "T"), d_z_us=300_000, d_p_us=140_000, span_first=SPAN_FIRST, excluded_codes=held
+            registered_legs=("M", "T"),
+            d_z_us=300_000,
+            d_p_by_fee=D_P_BY_FEE,
+            span_first=SPAN_FIRST,
+            excluded_codes=held,
         )
     with pytest.raises(ValueError):
         report.build_specs(
             registered_legs=("M",),
             d_z_us=300_000,
-            d_p_us=140_000,
+            d_p_by_fee=D_P_BY_FEE,
             span_first=SPAN_FIRST,
             excluded_codes={"M": {0: frozenset()}},
         )
     # a plain mapping of the two classes is accepted
     plain = {"M": {0: frozenset({5}), 1: frozenset()}}
     specs = report.build_specs(
-        registered_legs=("M",), d_z_us=300_000, d_p_us=140_000, span_first=SPAN_FIRST, excluded_codes=plain
+        registered_legs=("M",), d_z_us=300_000, d_p_by_fee=D_P_BY_FEE, span_first=SPAN_FIRST, excluded_codes=plain
     )
     largest = next(spec for spec in specs if spec.name == "M.without_largest")
     assert largest.mask.excluded_codes is plain["M"]
@@ -201,7 +220,7 @@ def test_the_month_list_follows_span_first_and_the_hard_last_day() -> None:
     specs = report.build_specs(
         registered_legs=("M",),
         d_z_us=300_000,
-        d_p_us=140_000,
+        d_p_by_fee=D_P_BY_FEE,
         span_first=dt.date(2026, 5, 4),
         excluded_codes={"M": report.largest_codes(counts, "M")},
     )
@@ -228,7 +247,11 @@ def test_the_without_largest_specs_carry_the_mapping_of_their_own_leg() -> None:
     counts = make_counts()
     held = {leg: report.largest_codes(counts, leg) for leg in ("M", "T")}
     specs = report.build_specs(
-        registered_legs=("M", "T"), d_z_us=300_000, d_p_us=140_000, span_first=SPAN_FIRST, excluded_codes=held
+        registered_legs=("M", "T"),
+        d_z_us=300_000,
+        d_p_by_fee=D_P_BY_FEE,
+        span_first=SPAN_FIRST,
+        excluded_codes=held,
     )
     by_name = {spec.name: spec for spec in specs}
     for leg in ("M", "T"):
@@ -251,24 +274,54 @@ def test_a_class_without_a_unit_gets_an_empty_set() -> None:
 
 
 def test_view_offsets_of_the_documented_holds() -> None:
-    extra_m, extra_t = report.view_offsets(build(), d_z_us=300_000, d_p_us=140_000)
+    extra_m, extra_t = report.view_offsets(build(), d_z_us=300_000, d_p_by_fee=D_P_BY_FEE)
     assert extra_m == (100_000, 5_000_000, 30_000_000)
     # -600,000 serves the Z-long level and the end of 2 x D_Z, -280,000 is 2 x D_P, -1 is the drift edge
     assert extra_t == (-600_000, -280_000, -1)
 
 
 def test_view_offsets_of_other_holds_adds_the_documented_other_class_hold_and_the_140_ms_view() -> None:
-    extra_m, extra_t = report.view_offsets(build(("M", "T"), 250_000, 120_000), d_z_us=250_000, d_p_us=120_000)
+    extra_m, extra_t = report.view_offsets(
+        build(("M", "T"), 250_000, 120_000), d_z_us=250_000, d_p_by_fee=((D_P_KEY, 120_000),)
+    )
     assert extra_m == (100_000, 5_000_000, 30_000_000)
     assert extra_t == (-600_000, -500_000, -300_000, -240_000, -140_000, -1)
+
+
+def test_view_offsets_of_the_eight_holds_of_rule_6_give_nine_extras_and_18_offsets_in_a_run_pass() -> None:
+    """Rule 6 of lock draft 25 has eight distinct holds ("200" and "210" share 150 ms). The skeleton builds -D_Z and the
+    minus of each hold (nine offsets), and the specs add nine more, so a run pass holds 18 offsets for leg T in all."""
+    pairs = tuple(sorted((key, hold) for key, hold in lock.D_P_RULE6_US.items()))
+    assert len(pairs) == 9 and len({hold for _key, hold in pairs}) == 8
+    specs = build(("M", "T"), 300_000, 140_000)
+    # the specs hold the class P offsets as HoldOffsets, so the pairs given to `view_offsets` decide what they reach
+    _extra_m, extra_t = report.view_offsets(specs, d_z_us=300_000, d_p_by_fee=pairs)
+    assert report.default_offsets("T", d_z_us=300_000, d_p_by_fee=pairs) == (
+        -300_000,
+        *sorted({-hold for _key, hold in pairs}),
+    )
+    assert len(report.default_offsets("T", d_z_us=300_000, d_p_by_fee=pairs)) == 9
+    assert set(extra_t) == {
+        -600_000,
+        -400_000,
+        -390_000,
+        -380_000,
+        -360_000,
+        -340_000,
+        -320_000,
+        -280_000,
+        -1,
+    }
+    assert len(extra_t) + len(report.default_offsets("T", d_z_us=300_000, d_p_by_fee=pairs)) == 18
 
 
 @pytest.mark.parametrize(("d_z", "d_p"), HOLD_PAIRS)
 def test_view_offsets_are_not_built_not_repeated_ascending_and_hold_both_ends_of_a_pair(d_z: int, d_p: int) -> None:
     specs = build(("M", "T"), d_z, d_p)
-    extra_m, extra_t = report.view_offsets(specs, d_z_us=d_z, d_p_us=d_p)
+    pairs = ((D_P_KEY, d_p),)
+    extra_m, extra_t = report.view_offsets(specs, d_z_us=d_z, d_p_by_fee=pairs)
     for leg, extra in (("M", extra_m), ("T", extra_t)):
-        built = set(report.default_offsets(leg, d_z_us=d_z, d_p_us=d_p))
+        built = set(report.default_offsets(leg, d_z_us=d_z, d_p_by_fee=pairs))
         assert not set(extra) & built
         assert list(extra) == sorted(set(extra))
         named: set[int] = set()
@@ -276,7 +329,8 @@ def test_view_offsets_are_not_built_not_repeated_ascending_and_hold_both_ends_of
             if spec.leg != leg:
                 continue
             for entry in spec.offsets:
-                named.update(entry if isinstance(entry, tuple) else (entry,))
+                for offset in entry if isinstance(entry, tuple) else (entry,):
+                    named.update(accumulate.reachable_offsets(offset, pairs))
         assert set(extra) | built == named | built
         assert named - built == set(extra)
     # both ends of a pair: -1 and -2 x D_P belong to the two-reference specs of leg T
@@ -285,7 +339,7 @@ def test_view_offsets_are_not_built_not_repeated_ascending_and_hold_both_ends_of
 
 
 def test_view_offsets_of_no_spec_is_empty_and_an_unknown_leg_is_refused() -> None:
-    assert report.view_offsets((), d_z_us=300_000, d_p_us=140_000) == ((), ())
+    assert report.view_offsets((), d_z_us=300_000, d_p_by_fee=D_P_BY_FEE) == ((), ())
     odd = accumulate.ViewSpec(
         name="X.level.Z",
         leg="X",
@@ -296,14 +350,17 @@ def test_view_offsets_of_no_spec_is_empty_and_an_unknown_leg_is_refused() -> Non
         weight="fill",
     )
     with pytest.raises(ValueError):
-        report.view_offsets((odd,), d_z_us=300_000, d_p_us=140_000)
+        report.view_offsets((odd,), d_z_us=300_000, d_p_by_fee=D_P_BY_FEE)
 
 
 @pytest.mark.parametrize(("d_z", "d_p"), HOLD_PAIRS)
 def test_the_built_offsets_equal_those_of_a_real_config_with_empty_extras(tmp_path: Path, d_z: int, d_p: int) -> None:
-    config = make_config(tmp_path, d_z_us=d_z, d_p_us=d_p, account_index=np.arange(8, dtype=np.int64))
+    # the config's own taker P key is "20" (the sets file of the tests), the report reads the pairs it is given
+    config = make_config(tmp_path, d_z_us=d_z, d_p_by_fee=(("20", d_p),), account_index=np.arange(8, dtype=np.int64))
     for leg in ("M", "T"):
-        assert report.default_offsets(leg, d_z_us=d_z, d_p_us=d_p) == accumulate.built_offsets(config, leg)
+        assert report.default_offsets(leg, d_z_us=d_z, d_p_by_fee=config.d_p_by_fee) == accumulate.built_offsets(
+            config, leg
+        )
 
 
 @pytest.mark.parametrize(("d_z", "d_p"), HOLD_PAIRS)
@@ -311,19 +368,20 @@ def test_the_checks_of_the_accumulator_accept_the_specs_with_the_extras_of_view_
     tmp_path: Path, d_z: int, d_p: int
 ) -> None:
     specs = build(("M", "T"), d_z, d_p)
-    extra_m, extra_t = report.view_offsets(specs, d_z_us=d_z, d_p_us=d_p)
+    pairs = (("20", d_p),)
+    extra_m, extra_t = report.view_offsets(specs, d_z_us=d_z, d_p_by_fee=pairs)
     index = np.arange(8, dtype=np.int64)
     config = make_config(
         tmp_path,
         d_z_us=d_z,
-        d_p_us=d_p,
+        d_p_by_fee=pairs,
         extra_m_offsets_us=extra_m,
         extra_t_offsets_us=extra_t,
         account_index=index,
     )
     assert accumulate._check_specs(specs, config) == specs
     # the check is not vacuous: without the extras the accumulator refuses the list
-    bare = make_config(tmp_path, d_z_us=d_z, d_p_us=d_p, account_index=index)
+    bare = make_config(tmp_path, d_z_us=d_z, d_p_by_fee=pairs, account_index=index)
     with pytest.raises(ValueError):
         accumulate._check_specs(specs, bare)
 
@@ -331,7 +389,7 @@ def test_the_checks_of_the_accumulator_accept_the_specs_with_the_extras_of_view_
 def test_the_repr_of_a_spec_holds_no_account_code() -> None:
     mapping = {"M": {0: frozenset({987_651}), 1: frozenset({987_652})}}
     specs = report.build_specs(
-        registered_legs=("M",), d_z_us=300_000, d_p_us=140_000, span_first=SPAN_FIRST, excluded_codes=mapping
+        registered_legs=("M",), d_z_us=300_000, d_p_by_fee=D_P_BY_FEE, span_first=SPAN_FIRST, excluded_codes=mapping
     )
     largest = next(spec for spec in specs if spec.name == "M.without_largest")
     assert largest.mask.excluded_codes == mapping["M"]

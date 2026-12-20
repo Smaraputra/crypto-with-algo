@@ -163,8 +163,9 @@ def spec(
     mask: accumulate.UnitMask | None = None,
     hist: bool = False,
 ) -> accumulate.ViewSpec:
-    """A `ViewSpec` with the judged offsets of the leg as the default `offsets` (leg M `(H, H)`, leg T `(-d_z, -d_p)`
-    for a difference), and the offset of the first slot alone for a level."""
+    """A `ViewSpec` with the judged offsets of the leg as the default `offsets` (leg M `(H, H)`, leg T `-d_z` and the
+    hold of `T_OWN`, the one hold of this fixture's default config, for a difference), and the offset of the first slot
+    alone for a level. The offsets of leg T in a run are `-d_z` and each distinct hold of `d_p_by_fee`."""
     chosen = offsets
     if chosen is None:
         chosen = M_OWN if leg == "M" else T_OWN

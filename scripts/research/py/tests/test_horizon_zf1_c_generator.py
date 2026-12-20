@@ -208,12 +208,12 @@ def test_a_maker_plant_moves_the_prints_from_the_unit_plus_100_ms_on_by_its_shif
     assert lock.PLANT_M_DELAY_US == 100_000
 
 
-def test_a_taker_plant_moves_the_prints_from_the_event_minus_150_ms_on_by_its_shift(tmp_path: Path) -> None:
+def test_a_taker_plant_moves_the_prints_from_the_event_minus_250_ms_on_by_its_shift(tmp_path: Path) -> None:
     root = tmp_path / "archive"
     x_e = micros(D1, 12)
     fills = [
-        fill(D1, 200, x_e - 200_000, None, market=1, side=1),
-        fill(D1, 201, x_e - 150_000, None, market=1, side=-1),
+        fill(D1, 200, x_e - 300_000, None, market=1, side=1),
+        fill(D1, 201, x_e - 250_000, None, market=1, side=-1),
         fill(D1, 202, x_e - 100_000, None, market=1, side=1),
         fill(D1, 203, x_e, None, market=1, side=-1, taker_fee=FEE_Z),
         fill(D1, 204, x_e + 1_000_000, None, market=1, side=1),
@@ -224,13 +224,13 @@ def test_a_taker_plant_moves_the_prints_from_the_event_minus_150_ms_on_by_its_sh
     planted = run_hand(root, tmp_path, seed=SEED, plants=spec)
     side = unit_side(planted, "t", x_e)
     shift = side * lock.PLANT_SIZE * 2.0 / 1.0
-    xs = [x_e - 200_000, x_e - 150_000, x_e - 100_000, x_e, x_e + 1_000_000]
+    xs = [x_e - 300_000, x_e - 250_000, x_e - 100_000, x_e, x_e + 1_000_000]
     expected = reference_prices(SEED, "N", 1, xs, [1, -1, 1, -1, 1], [0.0, shift, shift, shift, shift]).tolist()
     assert [planted.prices()[(1, i)] for i in range(200, 205)] == expected
     assert planted.prices()[(1, 200)] == plain.prices()[(1, 200)]
     for i in range(201, 205):
         assert planted.prices()[(1, i)] != plain.prices()[(1, i)]
-    assert lock.PLANT_T_LEAD_US == 150_000
+    assert lock.PLANT_T_LEAD_US == 250_000
 
 
 def test_a_plant_on_an_unjudged_unit_or_a_market_week_with_no_spread_moves_nothing(tmp_path: Path) -> None:

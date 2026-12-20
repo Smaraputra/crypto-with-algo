@@ -26,7 +26,11 @@ STAGE B (Part A2), two subcommands whose envelope says `"stage": "B"`.
 - `density` (check C5 and rule 2 item 6): the density record of every market-week of the perp markets (the counts of
   the return-free tally, clause (a) coverage, clause (b) a measured spread, per leg the usable cells and the weight
   `W`), with check C5's row counts by market type and clause (a) for the other markets. It makes two passes over the
-  study's day files, scope `"perp"` and then scope `"other"`, one after the other. There is no `--days`: the day list is
+  study's day files, scope `"perp"` and then scope `"other"`, one after the other, after a separate pass over the 15
+  launch days of row C5 that counts the fee keys by day (`checks.FeeDayCheck`, written as `c5.fee_rows_by_day`). There
+  is no `--d-p-us`: the premium holds are `lock.D_P_RULE6_US` restricted to the taker `P` keys of `--sets` (rule 6 of
+  lock draft 25), a key with no hold stops the command before any archive file is opened, and the record states the
+  map (`d_p_by_fee`). There is no `--days`: the day list is
   `skeleton.study_days(--span-first)`, so the `W` of the record and the `W` of the run are bit-equal. Every argument is
   required, the fee columns included (a frozen record never takes a default). A DataError of the second pass is written
   into the record (`"stopped": true`), a DataError of the first stops the command, as every stop does. The envelope
@@ -190,7 +194,6 @@ def _add_stage_b(subs: Any) -> None:
     dense.add_argument("--taker-fee-column", required=True)
     dense.add_argument("--event-rule", required=True, choices=lock.EVENT_RULES)
     dense.add_argument("--d-z-us", required=True, type=int, help="the hold of class Z in microseconds")
-    dense.add_argument("--d-p-us", required=True, type=int, help="the hold of class P in microseconds")
     dense.add_argument(
         "--excluded-months",
         required=True,
@@ -433,6 +436,18 @@ def _pass_block(started: float, files_read: int | None) -> dict[str, Any]:
     return {"wall_seconds": time.perf_counter() - started, "max_rss": _max_rss(), "files_read": files_read}
 
 
+def hold_map(sets: fields.FeeSets) -> dict[str, int]:
+    """Rule 6 of lock draft 25: the premium taker hold of each taker fee key of class `P` in `sets`, from
+    `lock.D_P_RULE6_US` and no other source (there is no `--d-p-us`). A taker `P` key that rule 6 gives no hold is a
+    DataError whose text names the key, raised before any archive file is opened."""
+    holds: dict[str, int] = {}
+    for key in sorted(sets.members["taker"].get("P", ())):
+        if key not in lock.D_P_RULE6_US:
+            raise DataError(f"the taker fee key {key} of class P has no hold in rule 6 of the lock, refused")
+        holds[key] = int(lock.D_P_RULE6_US[key])
+    return holds
+
+
 def _run_density(args: argparse.Namespace) -> int:
     span_first = fields.parse_span_first(args.span_first)
     unit = fields.check_clock_unit(args.clock_unit)
@@ -444,13 +459,14 @@ def _run_density(args: argparse.Namespace) -> int:
     symbols = data.market_symbols(markets)
     perp_ids = sorted(i for i, kind in types.items() if kind == data.PERP)
     setup = checks.field_setup(args.sets, span_first, unit)
+    holds = hold_map(setup.sets)
     config = skeleton.SkeletonConfig(
         columns=columns,
         setup=setup,
         excluded_months=excluded,
         event_rule=args.event_rule,
         d_z_us=args.d_z_us,
-        d_p_us=args.d_p_us,
+        d_p_by_fee=skeleton.d_p_pairs(holds),
         extra_m_offsets_us=(),
         extra_t_offsets_us=(),
         account_index=None,
@@ -466,6 +482,17 @@ def _run_density(args: argparse.Namespace) -> int:
         excluded_months=excluded,
         last_judged_sunday=spread.last_judged_sunday(days[-1]),
     )
+    # The launch counts of row C5 (lock draft 25): a separate pass over the 15 launch days, before the main walk. These
+    # days do not enter the walk, the recount of rule 2 item 6 or rule 9 item 3, and the walk's day list is unchanged.
+    launch = checks.check_fee_days(args.archive_root, checks.launch_days(), markets, setup.sets, columns)
+    # CHOICE: the launch days are read when their files exist, and a range with no file is a record of `days_missing`
+    # (`checks.check_fee_days`), never a stop of the command.
+    fee_rows_by_day = {
+        "days_read": launch["days_read"],
+        "days_missing": launch["days_missing"],
+        "flat_fee_keys": launch["flat_fee_keys"],
+        "days": launch["days"],
+    }
     started = time.perf_counter()
     first = accumulate.run_pass(args.archive_root, types, days, config)
     perp_run = _pass_block(started, first.skeleton_counts.files_read)
@@ -490,7 +517,7 @@ def _run_density(args: argparse.Namespace) -> int:
         days=days,
         event_rule=args.event_rule,
         d_z_us=args.d_z_us,
-        d_p_us=args.d_p_us,
+        d_p_by_fee=holds,
         clock_column=columns.clock,
         clock_unit=unit,
         maker_fee_column=columns.maker_fee,
@@ -508,7 +535,7 @@ def _run_density(args: argparse.Namespace) -> int:
         parameters=parameters,
         counts=first.skeleton_counts.as_dict(),
     )
-    record["c5"] = density.c5_counts(first.skeleton_counts.as_dict(), other, types)
+    record["c5"] = density.c5_counts(first.skeleton_counts.as_dict(), other, types, fee_rows_by_day)
     arguments = {
         "archive_root": args.archive_root.name,
         "markets": args.markets.name,
@@ -520,7 +547,7 @@ def _run_density(args: argparse.Namespace) -> int:
         "taker_fee_column": columns.taker_fee,
         "event_rule": args.event_rule,
         "d_z_us": args.d_z_us,
-        "d_p_us": args.d_p_us,
+        "d_p_by_fee": dict(holds),
         "excluded_months": args.excluded_months,
         "spread_record": args.spread_record.name,
         "spread_record_sha256": spread_sha,

@@ -63,7 +63,10 @@ from tests.test_horizon_zf1_a1b_support import (
     tally_arrays,
 )
 
-PINNED_DIGEST: str | None = "c2cb1ef60c1e13faddcde8a43cf9c4f18183f298a4b69976bf3b25577b0af1a5"
+# Re-pinned for brief 07 (lock draft 25): the skeleton counts now hold `events_p_by_fee` and `events_p_fee_mixed`. With
+# those two keys left out of the counts the digest is the earlier pin c2cb1ef60c1e13faddcde8a43cf9c4f18183f298a4b69976
+# bf3b25577b0af1a5 (research lead, 2026-12-20, on the Mac, where the earlier pin also held), so nothing else changed.
+PINNED_DIGEST: str | None = "b399298c21c99d4d170f726ccb3b37ab9cbd96d2d56c13891c27ec1fcb861b5b"
 
 W2 = W1 + 7
 D8 = D1 + dt.timedelta(days=7)  # a Monday: the first day of the week W2, which is not in `eligible`

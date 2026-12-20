@@ -39,7 +39,21 @@ BRACKET_NAMES = (
 
 GOOD_SETS: dict[str, Any] = {
     "maker": {"P": ["20"], "PLUS": ["50"], "ADV": ["7"]},
-    "taker": {"P": ["20"], "PLUS": ["50"], "ADV": ["7"]},
+    "taker": {"P": ["200"], "PLUS": ["50"], "ADV": ["7"]},
+}
+
+# Rule 6 of lock draft 25, written out again here (the test does not read it from the lock): the hold of each taker fee
+# value of class P in microseconds. 200 is the flat fee of before the tiers.
+RULE6_HOLDS: dict[str, int] = {
+    "280": 200_000,
+    "273": 195_000,
+    "266": 190_000,
+    "252": 180_000,
+    "238": 170_000,
+    "224": 160_000,
+    "210": 150_000,
+    "196": 140_000,
+    "200": 150_000,
 }
 
 
@@ -70,13 +84,13 @@ def test_every_constant_of_part_a1a_has_the_value_of_the_brief() -> None:
         "TOP_ACCOUNTS": 10,
         "DRY_SETTINGS": {"N": (1.0, 0.3), "W": (3.0, 2.5)},
         "DRY_MARKET_MOD": 4,
-        "DRY_PRICE_SCALE": 1_000_000_000,
+        "DRY_PRICE_SCALE": 10**11,
         "NULL_MAX_EXCLUDING": {"N": 2, "W": 1},
         "PLANT_M_SEEDS": (21, 22, 23),
         "PLANT_T_SEEDS": (24, 25, 26),
         "PLANT_SIZE": 0.20,
         "PLANT_M_DELAY_US": 100_000,
-        "PLANT_T_LEAD_US": 150_000,
+        "PLANT_T_LEAD_US": 250_000,
     }
     for name, value in expected.items():
         assert getattr(lock, name) == value, name
@@ -138,68 +152,160 @@ def test_a_bracket_that_is_set_drops_out_of_the_problems(monkeypatch: pytest.Mon
     assert lock.bracket_problems() == ()
 
 
+def test_rule_6_names_nine_taker_fee_values_in_a_read_only_map() -> None:
+    assert dict(lock.D_P_RULE6_US) == RULE6_HOLDS
+    assert len(lock.D_P_RULE6_US) == 9
+    # eight distinct holds: the flat fee 200 of before the tiers and the tier value 210 share 150 ms
+    assert len(set(lock.D_P_RULE6_US.values())) == 8
+    assert lock.D_P_RULE6_US["200"] == lock.D_P_RULE6_US["210"] == 150_000
+    assert min(lock.D_P_RULE6_US.values()) == 140_000 == lock.VIEW_T_HOLDS_US[1]
+    assert max(lock.D_P_RULE6_US.values()) == 200_000 < lock.PLANT_T_LEAD_US < 300_000
+    mutable: Any = lock.D_P_RULE6_US
+    with pytest.raises(TypeError):
+        mutable["999"] = 1
+    with pytest.raises(TypeError):
+        del mutable["200"]
+    assert dict(lock.D_P_RULE6_US) == RULE6_HOLDS
+
+
 def test_the_view_holds_are_checked_only_when_both_holds_are_filled(monkeypatch: pytest.MonkeyPatch) -> None:
     clear_brackets(monkeypatch)
     assert lock.hold_problems() == ()
-    # D_Z alone is checked for the plant only (123 is inside the 150 ms of the taker plant), never for the view holds
+    # D_Z alone is checked for the plant only (123 is before the 250 ms of the taker plant), never for the view holds
     monkeypatch.setattr(lock, "D_Z", 123)
     assert lock.hold_problems() == ("PLANT_T_LEAD_US",)
     monkeypatch.setattr(lock, "D_Z", None)
+    # a hold map that is not a map of rule 6 is the problem D_P, whatever D_Z
     monkeypatch.setattr(lock, "D_P", 456)
-    assert lock.hold_problems() == ()
+    assert lock.hold_problems() == ("D_P",)
 
 
 def test_hold_problems_names_each_constant_that_disagrees(monkeypatch: pytest.MonkeyPatch) -> None:
     clear_brackets(monkeypatch)
     monkeypatch.setattr(lock, "D_Z", 300_000)
-    monkeypatch.setattr(lock, "D_P", 140_000)
+    monkeypatch.setattr(lock, "D_P", {"196": 140_000})
     assert lock.hold_problems() == ()
     # the standard hold moves: the pair of rule 10 differs (rule 10 (e) is no longer compared with D_Z)
-    monkeypatch.setattr(lock, "D_Z", 200_000)
+    monkeypatch.setattr(lock, "D_Z", 260_000)
     assert lock.hold_problems() == ("VIEW_T_HOLDS_US",)
-    # the premium hold alone moves: only the pair differs
+    # the premium hold alone moves, to another value of rule 6: the map is right, only the pair differs
     monkeypatch.setattr(lock, "D_Z", 300_000)
-    monkeypatch.setattr(lock, "D_P", 100_000)
+    monkeypatch.setattr(lock, "D_P", {"200": 150_000})
     assert lock.hold_problems() == ("VIEW_T_HOLDS_US",)
-    # the holds agree again and rule 10 (e) was edited alone: no problem, it is taken at the hold C10 finds for it
-    monkeypatch.setattr(lock, "D_P", 140_000)
+    monkeypatch.setattr(lock, "VIEW_T_HOLDS_US", (300_000, 150_000))
+    assert lock.hold_problems() == ()
+    # rule 10 (e) was edited alone: no problem, it is taken at the hold C10 finds for it
     monkeypatch.setattr(lock, "OTHER_CLASS_HOLD_US", 250_000)
     assert lock.hold_problems() == ()
     # a pair written in the other order is a disagreement too
     monkeypatch.setattr(lock, "OTHER_CLASS_HOLD_US", 300_000)
-    monkeypatch.setattr(lock, "VIEW_T_HOLDS_US", (140_000, 300_000))
+    monkeypatch.setattr(lock, "VIEW_T_HOLDS_US", (150_000, 300_000))
     assert lock.hold_problems() == ("VIEW_T_HOLDS_US",)
+
+
+def test_the_view_pair_takes_the_shortest_hold_of_the_map(monkeypatch: pytest.MonkeyPatch) -> None:
+    clear_brackets(monkeypatch)
+    monkeypatch.setattr(lock, "D_Z", 300_000)
+    monkeypatch.setattr(lock, "D_P", dict(RULE6_HOLDS))
+    assert lock.hold_problems() == ()  # VIEW_T_HOLDS_US is (300_000, 140_000), the minimum over the nine values
+    monkeypatch.setattr(lock, "D_P", {"280": 200_000, "200": 150_000})
+    assert lock.hold_problems() == ("VIEW_T_HOLDS_US",)
+    monkeypatch.setattr(lock, "VIEW_T_HOLDS_US", (300_000, 150_000))
+    assert lock.hold_problems() == ()
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        {},  # empty
+        {"200": 140_000},  # a value that differs from rule 6
+        {"200": 150_001},  # off by one
+        {"200": True},  # a bool is not a hold
+        {"200": 150_000.0},  # not an int
+        {"200": "150000"},
+        {"999": 150_000},  # a key that rule 6 does not name
+        {200: 150_000},  # a key that is not a string
+        [("200", 150_000)],  # not a dict
+        150_000,
+    ],
+)
+def test_a_hold_map_that_disagrees_with_rule_6_is_the_problem_d_p(value: Any, monkeypatch: pytest.MonkeyPatch) -> None:
+    clear_brackets(monkeypatch)
+    monkeypatch.setattr(lock, "D_P", value)
+    assert lock.hold_problems() == ("D_P",)
+    # a map with the problem D_P is not used for the view or the plant
+    monkeypatch.setattr(lock, "D_Z", 300_000)
+    assert lock.hold_problems() == ("D_P",)
+
+
+def test_the_keys_of_the_hold_map_are_the_taker_p_keys_of_the_fee_sets(monkeypatch: pytest.MonkeyPatch) -> None:
+    clear_brackets(monkeypatch)
+    monkeypatch.setattr(lock, "D_P", {"200": 150_000})
+    monkeypatch.setattr(lock, "FEE_SETS", {"maker": {"P": ["20"]}, "taker": {"P": ["200"]}})
+    assert lock.hold_problems() == ()
+    # a taker P key with no hold, and a hold with no taker P key, are both a disagreement
+    monkeypatch.setattr(lock, "FEE_SETS", {"maker": {"P": ["20"]}, "taker": {"P": ["200", "196"]}})
+    assert lock.hold_problems() == ("D_P",)
+    monkeypatch.setattr(lock, "FEE_SETS", {"maker": {"P": ["20"]}, "taker": {"P": ["196"]}})
+    assert lock.hold_problems() == ("D_P",)
+    # no taker P class at all counts as no keys
+    monkeypatch.setattr(lock, "FEE_SETS", {"maker": {"P": ["20"]}, "taker": {"PLUS": ["50"]}})
+    assert lock.hold_problems() == ("D_P",)
+    # a FEE_SETS with no taker mapping is not compared here: `fields.parse_sets` refuses it at its own stage (refusal 9)
+    monkeypatch.setattr(lock, "FEE_SETS", {"maker": {"P": ["20"]}})
+    assert lock.hold_problems() == ()
+    # a taker P value that is not a list of strings is not compared either (a list of lists would make `set()` raise a
+    # TypeError): `fields.parse_sets` refuses it at its own stage (refusal 9)
+    monkeypatch.setattr(lock, "FEE_SETS", {"maker": {"P": ["20"]}, "taker": {"P": [["200"]]}})
+    assert lock.hold_problems() == ()
+    monkeypatch.setattr(lock, "FEE_SETS", {"maker": {"P": ["20"]}, "taker": {"P": "200"}})
+    assert lock.hold_problems() == ()
 
 
 def test_the_hold_of_rule_10_e_differing_from_the_standard_hold_is_no_problem(monkeypatch: pytest.MonkeyPatch) -> None:
     clear_brackets(monkeypatch)
-    monkeypatch.setattr(lock, "D_Z", 250_000)
-    monkeypatch.setattr(lock, "D_P", 140_000)
-    monkeypatch.setattr(lock, "VIEW_T_HOLDS_US", (250_000, 140_000))
+    monkeypatch.setattr(lock, "D_Z", 260_000)
+    monkeypatch.setattr(lock, "D_P", {"196": 140_000})
+    monkeypatch.setattr(lock, "VIEW_T_HOLDS_US", (260_000, 140_000))
     assert lock.OTHER_CLASS_HOLD_US == 300_000 != lock.D_Z
     assert lock.hold_problems() == ()
 
 
-def test_the_taker_plant_must_start_before_the_standard_hold_ends(monkeypatch: pytest.MonkeyPatch) -> None:
-    # rule 11 item 5: the plant starts 150 ms before the event, so a D_Z of 150 ms or less puts it inside the reference
+def test_the_taker_plant_must_lie_strictly_between_the_longest_premium_hold_and_the_zero_fee_hold(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # rule 11 item 5: the plant starts 250 ms before the event, so a D_Z of 250 ms or less puts it inside the reference
     clear_brackets(monkeypatch)
-    assert lock.PLANT_T_LEAD_US == 150_000
-    monkeypatch.setattr(lock, "D_Z", 150_000)
+    assert lock.PLANT_T_LEAD_US == 250_000
+    monkeypatch.setattr(lock, "D_Z", 250_000)
     assert lock.hold_problems() == ("PLANT_T_LEAD_US",)  # D_P is None and the plant is still flagged
-    monkeypatch.setattr(lock, "D_Z", 150_001)
+    monkeypatch.setattr(lock, "D_Z", 250_001)
     assert lock.hold_problems() == ()
     # with both holds filled the problems come in the order VIEW_T_HOLDS_US, then PLANT_T_LEAD_US
-    monkeypatch.setattr(lock, "D_Z", 150_000)
-    monkeypatch.setattr(lock, "D_P", 140_000)
+    monkeypatch.setattr(lock, "D_Z", 250_000)
+    monkeypatch.setattr(lock, "D_P", {"196": 140_000})
     assert lock.hold_problems() == ("VIEW_T_HOLDS_US", "PLANT_T_LEAD_US")
-    monkeypatch.setattr(lock, "VIEW_T_HOLDS_US", (150_000, 140_000))
+    monkeypatch.setattr(lock, "VIEW_T_HOLDS_US", (250_000, 140_000))
+    assert lock.hold_problems() == ("PLANT_T_LEAD_US",)
+    # the plant must also be after the longest hold of the map: 200 ms for "280", so 200_000 is flagged and 200_001 not
+    monkeypatch.setattr(lock, "D_Z", 300_000)
+    monkeypatch.setattr(lock, "VIEW_T_HOLDS_US", (300_000, 200_000))
+    monkeypatch.setattr(lock, "D_P", {"280": 200_000})
+    monkeypatch.setattr(lock, "PLANT_T_LEAD_US", 200_000)
+    assert lock.hold_problems() == ("PLANT_T_LEAD_US",)
+    monkeypatch.setattr(lock, "PLANT_T_LEAD_US", 200_001)
+    assert lock.hold_problems() == ()
+    # the two bounds from the lock's own values: 250 ms is after 200 ms and before 300 ms
+    monkeypatch.setattr(lock, "PLANT_T_LEAD_US", 250_000)
+    assert lock.hold_problems() == ()
+    monkeypatch.setattr(lock, "PLANT_T_LEAD_US", 300_000)
     assert lock.hold_problems() == ("PLANT_T_LEAD_US",)
 
 
 def test_the_long_hold_of_rule_10_c_names_no_hold_and_is_not_checked(monkeypatch: pytest.MonkeyPatch) -> None:
     clear_brackets(monkeypatch)
     monkeypatch.setattr(lock, "D_Z", 300_000)
-    monkeypatch.setattr(lock, "D_P", 140_000)
+    monkeypatch.setattr(lock, "D_P", {"196": 140_000})
     monkeypatch.setattr(lock, "Z_LONG_HOLD_US", 1)
     assert lock.hold_problems() == ()
 

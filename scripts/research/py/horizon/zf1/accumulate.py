@@ -1,4 +1,4 @@
-"""The accumulator of horizon-zf1 (lock draft 16, rules 2 item 6, 4 to 7, 9 and 10, Parts A1b and A1c): one pass over
+"""The accumulator of horizon-zf1 (lock draft 25, rules 2 item 6, 4 to 7, 9 and 10, Parts A1b and A1c): one pass over
 the skeleton's windows that gives, with no price, the per (market, week) tally of the density record (Part A2) and,
 when a price source is given, the judged `estimate.Sums` of the two legs (Part B), the clipped counts and the jump
 count. Part A1c adds, beside the judged path and without touching it, the sums and histograms of the VIEW SPECS of rule
@@ -26,8 +26,11 @@ accounts=None)` calls `skeleton.walk` once and does all its work inside `visit` 
   the scope must be `"perp"`.
 
 JUDGED UNITS AND THEIR OFFSET. Only a unit with `judged` true enters a count. Its judged offset: leg M `+lock.H_US`
-(rule 5), leg T `-config.d_z_us` for class `Z` and `-config.d_p_us` for class `P` (rule 6). The reference is defined
-when `queries[offset].defined` is true. A unit of a class other than `Z` and `P` enters the coverage counts and
+(rule 5), leg T `-config.d_z_us` for class `Z` and, for class `P`, `-hold_p` of the unit (`OWN_P_HOLD`, a `HoldOffset`:
+the hold of the unit's own first-match taker fee value, rule 6 of lock draft 25). The reference is defined when
+`queries[offset].defined` is true, where the offset of a `HoldOffset` is resolved per unit by `_resolve`, which
+gathers the query at `-times x hold_p` of each unit from the queries that the skeleton built once for the window (a
+unit whose `hold_p` is 0 is undefined). A unit of a class other than `Z` and `P` enters the coverage counts and
 `units_by_class` only.
 
 THE TALLY (per leg and per (market, week), return-free): coverage (leg M, every class: `judged_prints`, and `covered`
@@ -87,8 +90,12 @@ THE VIEWS (Part A1c, rule 10; a priced pass, `specs` needs `source`). A `ViewSpe
 `estimate.view(..., kind=KIND_EQUAL_WEIGHT)`, so `KIND_EQUAL_WEIGHT` is refused here), its classes, a value form, a
 query offset (or a near and a far one) per class slot, a weight and a `UnitMask`. This module defines none of the
 holds, classes, masks or bands of rule 10: they come from the caller's specs, and an offset that the skeleton does not
-build for the leg (`built_offsets`) is refused before the walk, with every other malformed spec. A spec's slot is the
-position of its class in `classes` (slot 0 is `Sums`' `a`, slot 1 its `b`). The judged path of Part A1b is not edited:
+build for the leg (`built_offsets`) is refused before the walk, with every other malformed spec. An offset may be a
+`HoldOffset` (`OWN_P_HOLD`, `OWN_P_HOLD_TWICE`): in leg T, in a class `P` slot only, with `times` 1 or 2, else the spec
+is refused. Each concrete offset it can reach (`reachable_offsets`, `-times x hold` of every distinct hold of the
+config) must be built (`built_offsets`), and the near end of a pair must be later than the far end for every hold, as
+it is for two integers. A spec's slot is the position of its class in `classes` (slot 0 is `Sums`' `a`, slot 1 its
+`b`). The judged path of Part A1b is not edited:
 the views are a separate state beside it, fed from the same windows, and a pass with specs returns every field of the
 judged path byte for byte as a pass without.
 - The units. Only JUDGED units of the spec's leg and of a class of `classes`, in a market-week of `eligible`, that pass
@@ -150,6 +157,14 @@ of the cached files.
   a row and a further 42 for the sort), the per-unit arrays of the values (`mid`, own value, side, raw, clipped,
   indices, about `90 x U`) and the jump step (about `60 x P`).
 - the rows are small (at most markets x weeks, each a few hundred bytes).
+- the resolution of a query at an own hold (`_resolve` of a `HoldOffset`, rule 6 of lock draft 25) holds 17 bytes per
+  resolved unit (defined 1, `a` index 8, `b` index 8) plus its masks while the hold of the unit (4 bytes), one equality
+  mask (1 byte) and one position array (8 bytes per unit of the hold being filled) are alive, and, for one statement at
+  a time, the gather `index[at]` (8 bytes per unit of the hold being filled) and its gathered result (8 bytes, 1 for
+  `defined`). In `_count` it is `17 x n_j` for each of the two slots (the class `Z` slot gathers its `int` offset the
+  same way, it replaces the gather of `defined` alone), kept until the values of the slots are built, and in each spec
+  feed it is `17 x U_s` for each slot (twice that for a two-reference pair), whether its offsets are `int` or
+  `HoldOffset`.
 - THE SPECS (Part A1c), on top of the judged figures above, which do not change. A pass with specs keeps the amounts of
   each cached file beside its values (`33 x R`: market, id, value, amount and its null flag; a further 51 for the sort
   while a file is prepared, `42 + 9`) and the joined amounts of the window (`9 x P`). Let `Q_s` be the pending units of
@@ -311,6 +326,22 @@ class JumpRecord:
     by_market_day: tuple[tuple[int, str, int], ...]
 
 
+@dataclass(frozen=True)
+class HoldOffset:
+    """A query offset of leg T that is `-times x hold_p` of each unit, the hold being that of the unit's own first-match
+    taker fee value (rule 6 of lock draft 25: the premium hold depends on the fee value). It may stand where an `int`
+    offset stood in a `ViewSpec`, in a class `P` slot of a leg T spec, with `times` 1 (the hold) or 2 (twice the hold,
+    for the window before the hold). A unit whose `hold_p` is 0 has no such offset: its query is undefined."""
+
+    times: int
+
+
+# `-hold_p` and `-2 x hold_p`: the offset of the premium class at its own hold, and the far end of the window before it
+OWN_P_HOLD = HoldOffset(1)
+OWN_P_HOLD_TWICE = HoldOffset(2)
+HOLD_TIMES = (1, 2)
+
+
 @dataclass(frozen=True, eq=False)
 class UnitMask:
     """Which units of a spec's leg and classes a view keeps. Every field is optional and an empty mask keeps every unit.
@@ -342,15 +373,16 @@ class ViewSpec:
     codes `(a, b)` for a difference (slot `a` is the class whose harm is shown, so `PLUS` against `Z` is `(PLUS, Z)`)
     and one code for a level. `value` is `VALUE_OWN` (one query offset per slot in `offsets`, in microseconds:
     `+lock.H_US` for judged leg M, `-d` for leg T at hold `d`) or `VALUE_TWO_REF` (leg T only, one pair `(near, far)`
-    per slot, the spread-free drift `s x bps(mid(near), mid(far))`). `weight` is `WEIGHT_FILL` or `WEIGHT_USD` (a
-    difference only). `hist` keeps a histogram of each slot's clipped values."""
+    per slot, the spread-free drift `s x bps(mid(near), mid(far))`). An offset, or either end of a pair, may be a
+    `HoldOffset` in a class `P` slot of leg T: the premium class at the hold of each unit's own fee value. `weight` is
+    `WEIGHT_FILL` or `WEIGHT_USD` (a difference only). `hist` keeps a histogram of each slot's clipped values."""
 
     name: str
     leg: str
     kind: str
     classes: tuple[int, ...]
     value: str
-    offsets: tuple[int, ...] | tuple[tuple[int, int], ...]
+    offsets: tuple[int | HoldOffset, ...] | tuple[tuple[int | HoldOffset, int | HoldOffset], ...]
     weight: str
     mask: UnitMask = field(default_factory=UnitMask)
     hist: bool = False
@@ -487,10 +519,50 @@ def _check_arguments(
 def built_offsets(config: skeleton.SkeletonConfig, leg: str) -> tuple[int, ...]:
     """The query offsets that the skeleton builds for a leg, in microseconds: the expressions of
     `skeleton._build_window`, copied (a test equals them to the keys of a real window's `queries`). Leg M: the judged
-    `+H`, the coverage hold `-d_z` and the extras. Leg T: the two holds and the extras."""
+    `+H`, the coverage hold `-d_z` and the extras. Leg T: `-d_z`, the minus of every distinct premium hold of
+    `config.d_p_by_fee` (rule 6 of lock draft 25), and the extras."""
     if leg == "M":
         return (lock.H_US, -config.d_z_us, *config.extra_m_offsets_us)
-    return (-config.d_z_us, -config.d_p_us, *config.extra_t_offsets_us)
+    return (-config.d_z_us, *sorted({-hold for _key, hold in config.d_p_by_fee}), *config.extra_t_offsets_us)
+
+
+def reachable_offsets(offset: int | HoldOffset, d_p_by_fee: Sequence[tuple[str, int]]) -> tuple[int, ...]:
+    """The concrete query offsets a spec offset can reach: an `int` is itself, a `HoldOffset` is `-times x hold` for
+    every distinct hold of `d_p_by_fee` (the pairs of `SkeletonConfig.d_p_by_fee`), in ascending order."""
+    if isinstance(offset, HoldOffset):
+        return tuple(sorted({-offset.times * hold for _key, hold in d_p_by_fee}))
+    return (offset,)
+
+
+def _resolve(units: skeleton.MUnits | skeleton.TUnits, offset: int | HoldOffset, index: np.ndarray) -> skeleton.Query:
+    """The reference query at `offset` of the units `index` (positions in the leg's unit arrays), as a `Query` aligned
+    to `index`. An `int` offset takes the skeleton's query at that offset. A `HoldOffset` takes, for each unit, the
+    skeleton's query at `-times x hold_p` of that unit (the query of the unit's own premium hold, or twice it), and a
+    unit whose `hold_p` is 0 is undefined. The skeleton built every query once for the window, none is built here.
+
+    MEMORY: a resolved `HoldOffset` holds 17 bytes a unit (defined 1, `a` index 8, `b` index 8) beside the skeleton's
+    queries, and while it is built the hold of each unit (4 bytes) and one equality mask (1 byte) and one position array
+    (8 bytes per unit of the hold being filled) are alive, and so are, for the statement being run, the gather
+    `index[at]` (8 bytes per unit of the hold being filled) and its gathered result (8 bytes per unit of the hold, 1 for
+    `defined`); these two are transients of one statement and are freed before the next. An `int` offset gathers the
+    same 17 bytes a unit."""
+    if not isinstance(offset, HoldOffset):
+        query = units.queries[offset]
+        return skeleton.Query(defined=query.defined[index], a_index=query.a_index[index], b_index=query.b_index[index])
+    assert isinstance(units, skeleton.TUnits)
+    hold = units.hold_p[index]
+    defined = np.zeros(len(index), dtype=bool)
+    a_index = np.full(len(index), -1, dtype=np.int64)
+    b_index = np.full(len(index), -1, dtype=np.int64)
+    for value in np.unique(hold).tolist():
+        if value == 0:
+            continue
+        at = np.flatnonzero(hold == value)
+        query = units.queries[-offset.times * value]
+        defined[at] = query.defined[index[at]]
+        a_index[at] = query.a_index[index[at]]
+        b_index[at] = query.b_index[index[at]]
+    return skeleton.Query(defined=defined, a_index=a_index, b_index=b_index)
 
 
 def _is_class_code(code: object) -> bool:
@@ -559,20 +631,55 @@ def _check_offsets(spec: ViewSpec, label: str, config: skeleton.SkeletonConfig) 
     built = set(built_offsets(config, spec.leg))
     if not isinstance(spec.offsets, tuple) or len(spec.offsets) != len(spec.classes):
         raise ValueError(f"spec {label}: offsets must be a tuple with one entry per class")
-    for entry in spec.offsets:
+    for entry, code in zip(spec.offsets, spec.classes, strict=True):
         if spec.value == VALUE_OWN:
-            if not _is_int(entry):
-                raise ValueError(f"spec {label}: a VALUE_OWN offset must be an integer")
+            if not (_is_int(entry) or isinstance(entry, HoldOffset)):
+                raise ValueError(f"spec {label}: a VALUE_OWN offset must be an integer or a HoldOffset")
             named = [entry]
         else:
-            if not (isinstance(entry, tuple) and len(entry) == 2 and all(_is_int(offset) for offset in entry)):
-                raise ValueError(f"spec {label}: a VALUE_TWO_REF offset must be a (near, far) pair of integers")
+            if not (
+                isinstance(entry, tuple)
+                and len(entry) == 2
+                and all(_is_int(offset) or isinstance(offset, HoldOffset) for offset in entry)
+            ):
+                raise ValueError(
+                    f"spec {label}: a VALUE_TWO_REF offset must be a (near, far) pair of integers or HoldOffsets"
+                )
+            named = list(entry)
+        for offset in named:
+            if isinstance(offset, HoldOffset):
+                if spec.leg != "T":
+                    raise ValueError(f"spec {label}: a HoldOffset applies to leg T only")
+                if code != fields.P:
+                    raise ValueError(f"spec {label}: a HoldOffset applies to a class P slot only")
+                # a plain Python int only: `_is_int` would let a numpy integer through, whose arithmetic with the int32
+                # holds can wrap or change the dtype of the offset (Codex 7)
+                if not (type(offset.times) is int and offset.times in HOLD_TIMES):
+                    raise ValueError(f"spec {label}: a HoldOffset must take the hold once or twice")
+        if spec.value == VALUE_TWO_REF:
+            # the near reference is the later clock: checked for every hold a HoldOffset can take (per unit, after
+            # expansion), and for two integers as before
             near, far = entry
-            if not near > far:
-                raise ValueError(f"spec {label}: the near reference must be the later clock (near above far)")
-            named = [near, far]
-        if any(offset not in built for offset in named):
+            for near_us, far_us in _expanded_pairs(near, far, config):
+                if not near_us > far_us:
+                    raise ValueError(f"spec {label}: the near reference must be the later clock (near above far)")
+        if any(reached not in built for offset in named for reached in reachable_offsets(offset, config.d_p_by_fee)):
             raise ValueError(f"spec {label}: an offset that the skeleton does not build for the leg")
+
+
+def _expanded_pairs(
+    near: int | HoldOffset, far: int | HoldOffset, config: skeleton.SkeletonConfig
+) -> list[tuple[int, int]]:
+    """The `(near, far)` offsets of a pair as one unit of each hold sees them: for a pair with no `HoldOffset` the one
+    pair, else one pair per distinct hold of `config.d_p_by_fee`."""
+    if not (isinstance(near, HoldOffset) or isinstance(far, HoldOffset)):
+        return [(near, far)]
+    pairs = []
+    for _key, hold in config.d_p_by_fee:
+        near_us = -near.times * hold if isinstance(near, HoldOffset) else near
+        far_us = -far.times * hold if isinstance(far, HoldOffset) else far
+        pairs.append((near_us, far_us))
+    return pairs
 
 
 def _check_spec(spec: object, config: skeleton.SkeletonConfig, seen: set[str]) -> None:
@@ -1116,11 +1223,12 @@ class _Pass:
         files = {fields.day_number(self.days[j]): self.cache[j] for j in needed}
         return _join(window.prints, files, bool(self.states))
 
-    def _offsets(self, name: str) -> tuple[int, int]:
-        """The judged offsets of the class slots a and b of a leg."""
+    def _offsets(self, name: str) -> tuple[int | HoldOffset, int | HoldOffset]:
+        """The judged offsets of the class slots a and b of a leg. Leg T's class `P` is at the hold of each unit's own
+        first-match taker fee value (rule 6 of lock draft 25), a `HoldOffset`."""
         if name == "M":
             return lock.H_US, lock.H_US
-        return -self.config.d_z_us, -self.config.d_p_us
+        return -self.config.d_z_us, OWN_P_HOLD
 
     def _count(
         self,
@@ -1144,9 +1252,12 @@ class _Pass:
 
         offsets = self._offsets(name)
         chosen, defined, ok = [], [], []
+        resolved = []
         for slot, code in enumerate(SLOT_CLASSES):
             of_class = cls == code
-            ref = units.queries[offsets[slot]].defined[judged]
+            query = _resolve(units, offsets[slot], judged)
+            ref = query.defined
+            resolved.append(query)
             chosen.append(of_class)
             defined.append(ref)
             ok.append(of_class & ref)
@@ -1181,8 +1292,9 @@ class _Pass:
                 continue
             value = np.zeros(len(index), dtype=np.float64)
             if values is not None and eligible_unit is not None:
-                query = units.queries[offsets[slot]]
-                mid = (values[query.a_index[index]] + values[query.b_index[index]]) / 2
+                # `resolved[slot]` is aligned to `judged`, so the mask of the slot picks the units of `index`
+                query = resolved[slot]
+                mid = (values[query.a_index[ok[slot]]] + values[query.b_index[ok[slot]]]) / 2
                 own = values[units.print_index[index]]
                 side = units.side[index].astype(np.float64)
                 raw = -side * fields.bps(mid, own) if name == "M" else side * fields.bps(own, mid)
@@ -1347,20 +1459,20 @@ class _Pass:
         of those. The expressions are those of the judged path (`_count`), with the offsets of the spec."""
         units, values = seen.units, seen.values
         if spec.value == VALUE_OWN:
-            query = units.queries[spec.offsets[slot]]
-            defined = query.defined[index]
+            query = _resolve(units, spec.offsets[slot], index)
+            defined = query.defined
             use = index[defined]
-            mid = (values[query.a_index[use]] + values[query.b_index[use]]) / 2
+            mid = (values[query.a_index[defined]] + values[query.b_index[defined]]) / 2
             own = values[units.print_index[use]]
             side = units.side[use].astype(np.float64)
             raw = -side * fields.bps(mid, own) if spec.leg == "M" else side * fields.bps(own, mid)
             return defined, raw
         near, far = spec.offsets[slot]
-        near_query, far_query = units.queries[near], units.queries[far]
-        defined = near_query.defined[index] & far_query.defined[index]
+        near_query, far_query = _resolve(units, near, index), _resolve(units, far, index)
+        defined = near_query.defined & far_query.defined
         use = index[defined]
-        mid_near = (values[near_query.a_index[use]] + values[near_query.b_index[use]]) / 2
-        mid_far = (values[far_query.a_index[use]] + values[far_query.b_index[use]]) / 2
+        mid_near = (values[near_query.a_index[defined]] + values[near_query.b_index[defined]]) / 2
+        mid_far = (values[far_query.a_index[defined]] + values[far_query.b_index[defined]]) / 2
         return defined, units.side[use].astype(np.float64) * fields.bps(mid_near, mid_far)
 
     def _feed_one(self, state: _SpecState, seen: _LegWindow) -> None:

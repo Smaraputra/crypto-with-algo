@@ -207,7 +207,6 @@ def density_with_months(excluded: tuple[str, ...]) -> tuple[Path, str]:
         "--taker-fee-column": "taker_fee",
         "--event-rule": "order",
         "--d-z-us": "300000",
-        "--d-p-us": "140000",
         "--excluded-months": ",".join(excluded),
         "--spread-record": str(spread_path),
         "--spread-record-sha256": sha_of(raw),
@@ -294,6 +293,8 @@ def fill_lock(
         REGISTERED_LEGS=registered,
     )
     values: dict[str, Any] = {
+        # the fixture's hold map holds the one key "200" at 150 ms, so the view of leg T takes 150 ms (rule 10)
+        "VIEW_T_HOLDS_US": (pattern.brackets["D_Z"], min(pattern.brackets["D_P"].values())),
         "STRUCK_LEGS": {} if struck is None else struck,
         "NON_CRYPTO": {},
         "S_REF": world.spread_content["S_ref"],
@@ -449,7 +450,7 @@ def _config_key(config: skeleton.SkeletonConfig) -> tuple[Any, ...]:
         config.excluded_months,
         config.event_rule,
         config.d_z_us,
-        config.d_p_us,
+        config.d_p_by_fee,
         config.extra_m_offsets_us,
         config.extra_t_offsets_us,
         config.account_index is not None,

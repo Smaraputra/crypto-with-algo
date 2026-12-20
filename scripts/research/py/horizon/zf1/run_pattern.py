@@ -12,7 +12,9 @@ IMPORTS: the standard library and, of the package, `checks`, `data`, `density`, 
 REFUSALS, each a `DataError` with a fixed text that holds no value of the data, before any archive file is opened: a
 bracket the dry run needs is None (the text names the bracket), no leg is registered, the legs of the lock disagree
 (`lock.leg_problems()`, the text names legs and checks only), the taker plant would fall inside the reference
-(`lock.hold_problems()` names `PLANT_T_LEAD_US`, that is `PLANT_T_LEAD_US >= D_Z`), the density record's sha256 differs
+(`lock.hold_problems()` names `PLANT_T_LEAD_US`: the plant is not between the longest premium hold and `D_Z`, rule 11
+item 5) or the hold map `D_P` disagrees with rule 6 (`lock.hold_problems()` names `D_P`), each with its own text, the
+density record's sha256 differs
 from the argument, its study, stage or check differs from the ones passed, its `parameters` differ from the dry run's
 own `density.build_parameters(...)` in a key outside `density.IGNORED_PARAMETERS` (the key `markets_sha256` is one of
 those compared), `--records` is not an existing folder, and the record's name exists already in `--out` or in
@@ -94,10 +96,11 @@ def record_name(amendment: int, repeat: int) -> str:
 def check_brackets() -> dict[str, Any]:
     """The values of the needed brackets as plain JSON. A bracket that is None is a DataError that names it. An empty
     `REGISTERED_LEGS` is a DataError (rule 8 item 6), and so is any other disagreement of the legs that
-    `lock.leg_problems()` names (the text lists those problems, which hold legs and checks only). A taker plant that
-    would fall inside the reference (`lock.hold_problems()` names `PLANT_T_LEAD_US`, `PLANT_T_LEAD_US >= D_Z`) is a
-    DataError too, so the dry run does not spend hours on a plant that the anchor check refuses anyway. Any other hold
-    problem does not stop the dry run."""
+    `lock.leg_problems()` names (the text lists those problems, which hold legs and checks only). A hold map `D_P` that
+    disagrees with rule 6 or with the taker `P` set (`lock.hold_problems()` names `D_P`) is a DataError, and so is a
+    taker plant that is not between the longest premium hold and `D_Z` (it names `PLANT_T_LEAD_US`), each with its own
+    text, so the dry run does not spend hours on a plant that the anchor check refuses anyway. Any other hold problem
+    does not stop the dry run. `D_P` is written as the map of fee key to hold."""
     values: dict[str, Any] = {}
     for name in NEEDED_BRACKETS:
         value = getattr(lock, name)
@@ -109,9 +112,12 @@ def check_brackets() -> dict[str, Any]:
         raise DataError("no leg is registered, the dry run cannot start")
     if legs:
         raise DataError(f"the legs of the lock disagree ({'; '.join(legs)}), the dry run cannot start")
-    if "PLANT_T_LEAD_US" in lock.hold_problems():
+    problems = lock.hold_problems()
+    if "D_P" in problems:
+        raise DataError("the hold map D_P disagrees with rule 6 of the lock, the dry run cannot start")
+    if "PLANT_T_LEAD_US" in problems:
         raise DataError(
-            "the taker plant would fall inside the reference (PLANT_T_LEAD_US >= D_Z), the dry run cannot start"
+            "the taker plant is not between the longest premium hold and the zero-fee hold, the dry run cannot start"
         )
     return {
         "SPAN_FIRST": values["SPAN_FIRST"].isoformat(),
@@ -123,7 +129,7 @@ def check_brackets() -> dict[str, Any]:
         "FEE_SETS": json.loads(json.dumps(values["FEE_SETS"])),
         "TAKER_EVENT_RULE": values["TAKER_EVENT_RULE"],
         "D_Z": int(values["D_Z"]),
-        "D_P": int(values["D_P"]),
+        "D_P": {str(key): int(hold) for key, hold in sorted(values["D_P"].items())},
         "REGISTERED_LEGS": list(values["REGISTERED_LEGS"]),
     }
 
@@ -150,7 +156,7 @@ def build_config(brackets: Mapping[str, Any]) -> skeleton.SkeletonConfig:
         excluded_months=tuple(brackets["EXCLUDED_MONTHS"]),
         event_rule=brackets["TAKER_EVENT_RULE"],
         d_z_us=brackets["D_Z"],
-        d_p_us=brackets["D_P"],
+        d_p_by_fee=skeleton.d_p_pairs(brackets["D_P"]),
         extra_m_offsets_us=(),
         extra_t_offsets_us=(),
         account_index=None,
@@ -201,7 +207,7 @@ def read_real_record(
         days=days,
         event_rule=config.event_rule,
         d_z_us=config.d_z_us,
-        d_p_us=config.d_p_us,
+        d_p_by_fee=dict(config.d_p_by_fee),
         clock_column=config.columns.clock,
         clock_unit=config.setup.clock_unit,
         maker_fee_column=config.columns.maker_fee,

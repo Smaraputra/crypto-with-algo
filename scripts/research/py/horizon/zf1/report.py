@@ -1,4 +1,4 @@
-"""The views of rule 10 of horizon-zf1 (lock draft 16, rule 10 "Reported, not judged", Part D2a): the list of view specs
+"""The views of rule 10 of horizon-zf1 (lock draft 25, rule 10 "Reported, not judged", Part D2a): the list of view specs
 that the priced pass computes, and the JSON-ready record that is built from their sums. Pure functions on numbers,
 arrays, the `estimate` and `accumulate` result objects and plain mappings.
 
@@ -50,18 +50,37 @@ BTC_ETH_SYMBOLS = ("BTC", "ETH")
 HOLD_Z = "D_Z"
 HOLD_P = "D_P"
 HOLD_OTHER = "OTHER"
+# the sentence beside `hold_us_by_fee` in the record of class P (rule 6 of lock draft 25)
+HOLD_P_NOTE = "class P is taken at the hold of its first-match taker fee value"
 
-# The sentences that the result must say (rule 10, "What the result must say beside every number", (i) to (v), copied
+# The sentences that the result must say (rule 10, "What the result must say beside every number", (i) to (vi), copied
 # word for word from the text of `lock.py` with their numerals, and the closing sentence).
 CAVEATS = (
-    "(i) the reference is a proxy from prints and understates fast moves, by the factor the dry run measured, and more "
-    "so on thinner markets",
-    "(ii) the classes are different traders, so a difference is a fact about fills and not proof of what the hold "
-    "alone costs",
-    "(iii) the holds on the dates of the span are taken from the documentation of 2026-12-01",
-    "(iv) the verdict is a fill-weighted average, mostly of the largest markets, and no market's own verdict",
-    "(v) the spread is a proxy from trades whose level against a quoted spread was never checked",
+    "(i) the reference is a proxy from prints. The dry run measures how much of a planted move it recovers under "
+    "synthetic prices, so a line read with that factor is a plant-equivalent size under setting N and not a true size, "
+    "and real stale-print error can differ by class and move a difference either way, more so on thinner markets",
+    "(ii) the classes are fills labelled by their fee value and are different traders, so a difference is a fact about "
+    "those fills and not proof of what the hold alone costs",
+    "(iii) the holds on the dates of the span are taken from copies of the venue's documentation in the Internet "
+    "Archive, dated by the pages' edit stamps, the launch time the page announced and the archive's capture times, "
+    "not by a record of the venue's deployment (section 5)",
+    "(iv) inside a week the verdict weights two-class minutes by fills, mostly of the largest markets, the weeks count "
+    "equally, and it is no market's own verdict",
+    "(v) the spread is a proxy from trades whose level against a quoted spread was never checked, and the line is a "
+    "share of that proxy bounded by the floor and the cap",
+    "(vi) the verdict covers the clipped units in usable two-class minutes. A unit with no defined reference is left "
+    "out, and if missing or stale references relate to harm differently in the two classes, the sign of a difference "
+    "can change, even with every week complete.",
     "No figure here is the return of a trading rule.",
+)
+
+# Rule 10 (a) of lock draft 25: what the result says beside the views weighted by USD and the size bands (the clause
+# "view (a) and the size bands use `usdc_amount` as recorded", with the sentence before it, word for word).
+USD_NOTE = (
+    "C1 found rows whose `usdc_amount` differs from size times price: 30,672 rows on 155 days to 2026-06-30, 23,779 of "
+    "them on 2025-10-10 (0.38% of that day), and 1,885 rows on 70 days inside the judged weeks (fold manifest "
+    "`rows_size_price_mismatch`). The run reads no size and cannot tell those rows apart, so view (a) and the size "
+    "bands use `usdc_amount` as recorded"
 )
 
 
@@ -163,14 +182,17 @@ def _check_legs(registered_legs: Sequence[str]) -> tuple[str, ...]:
     return tuple(leg for leg in lock.LEGS if leg in legs)
 
 
-def _judged_offsets(leg: str, d_z_us: int, d_p_us: int) -> tuple[int, int]:
-    """The judged offsets of a leg for the classes `(Z, P)`: leg M at `+H`, leg T at `-D_Z` and `-D_P`."""
+def _judged_offsets(leg: str, d_z_us: int) -> tuple[int | accumulate.HoldOffset, int | accumulate.HoldOffset]:
+    """The judged offsets of a leg for the classes `(Z, P)`: leg M at `+H`, leg T at `-D_Z` and, for `P`, at the hold of
+    each unit's own taker fee value (rule 6 of lock draft 25)."""
     if leg == LEG_M:
         return (lock.H_US, lock.H_US)
-    return (-d_z_us, -d_p_us)
+    return (-d_z_us, accumulate.OWN_P_HOLD)
 
 
-def _level_spec(leg: str, code: int, offset: int, *, hist: bool, name: str | None = None) -> accumulate.ViewSpec:
+def _level_spec(
+    leg: str, code: int, offset: int | accumulate.HoldOffset, *, hist: bool, name: str | None = None
+) -> accumulate.ViewSpec:
     return accumulate.ViewSpec(
         name=name if name is not None else f"{leg}.level.{fields.CLASS_LABELS[code]}",
         leg=leg,
@@ -187,7 +209,8 @@ def _difference_spec(
     name: str,
     leg: str,
     classes: tuple[int, int],
-    offsets: tuple[int, int] | tuple[tuple[int, int], tuple[int, int]],
+    offsets: tuple[int | accumulate.HoldOffset, int | accumulate.HoldOffset]
+    | tuple[tuple[int | accumulate.HoldOffset, int | accumulate.HoldOffset], ...],
     *,
     value: str = accumulate.VALUE_OWN,
     weight: str = accumulate.WEIGHT_FILL,
@@ -209,11 +232,13 @@ def _difference_spec(
 def _leg_specs(
     leg: str,
     d_z_us: int,
-    d_p_us: int,
+    d_p_by_fee: Sequence[tuple[str, int]],
     span_first: dt.date,
     codes: Mapping[int, frozenset[int]],
 ) -> list[accumulate.ViewSpec]:
-    judged = _judged_offsets(leg, d_z_us, d_p_us)
+    if len(d_p_by_fee) == 0:
+        raise ValueError("d_p_by_fee holds no premium hold")
+    judged = _judged_offsets(leg, d_z_us)
     out: list[accumulate.ViewSpec] = []
     if leg == LEG_M:
         # CHOICE: Levels of `m` for PLUS, ADV and OTHER: rule 10 lists "the level of `m` and `g` by class (mean and
@@ -225,9 +250,10 @@ def _leg_specs(
         # CHOICE: "Class `Z` alone against zero" is the level view `T.level.Z` (rule 10: "A level view (one class, or
         # class `Z` against zero)"). No second spec: the record shows it under its own name from the same sums (item
         # 2).
-        holds = {fields.Z: d_z_us, fields.P: d_p_us}
+        # Rule 6 of lock draft 25: class `P` is taken at the hold of each unit's own first-match taker fee value.
+        holds: dict[int, int | accumulate.HoldOffset] = {fields.Z: -d_z_us, fields.P: accumulate.OWN_P_HOLD}
         out.extend(
-            _level_spec(leg, code, -holds.get(code, lock.OTHER_CLASS_HOLD_US), hist=True) for code in COUNTED_CLASSES
+            _level_spec(leg, code, holds.get(code, -lock.OTHER_CLASS_HOLD_US), hist=True) for code in COUNTED_CLASSES
         )
     # CHOICE: `L.plus_against_z`: rule 10 says "(same hold, different fee ...)" and names no leg. Both legs are
     # computed. In leg T each class is taken at its own hold (PLUS at `OTHER_CLASS_HOLD_US`, item (e), Z at `D_Z`),
@@ -245,7 +271,7 @@ def _leg_specs(
                 f"{leg}.drift",
                 leg,
                 (fields.Z, fields.P),
-                ((-edge, -d_z_us), (-edge, -d_p_us)),
+                ((-edge, -d_z_us), (-edge, accumulate.OWN_P_HOLD)),
                 value=accumulate.VALUE_TWO_REF,
             )
         )
@@ -254,7 +280,7 @@ def _leg_specs(
                 f"{leg}.before_hold",
                 leg,
                 (fields.Z, fields.P),
-                ((-d_z_us, -2 * d_z_us), (-d_p_us, -2 * d_p_us)),
+                ((-d_z_us, -2 * d_z_us), (accumulate.OWN_P_HOLD, accumulate.OWN_P_HOLD_TWICE)),
                 value=accumulate.VALUE_TWO_REF,
             )
         )
@@ -311,11 +337,14 @@ def build_specs(
     *,
     registered_legs: Sequence[str],
     d_z_us: int,
-    d_p_us: int,
+    d_p_by_fee: Sequence[tuple[str, int]],
     span_first: dt.date,
     excluded_codes: Mapping[str, Mapping[int, frozenset[int]]],
 ) -> tuple[accumulate.ViewSpec, ...]:
     """The view specs of rule 10 for the registered legs (rule 8 item 6: a leg that is not registered gets none).
+
+    `d_p_by_fee` is the pairs `(fee key, hold in microseconds)` of `SkeletonConfig.d_p_by_fee`: leg T's class `P` is a
+    `HoldOffset` of each unit's own hold, and the pairs say which holds the offsets of the specs can reach.
 
     `excluded_codes` maps each registered leg to the mapping of `largest_codes` (class `Z` and class `P` each to the
     set of the one account code to leave out, empty when the class has no unit). The specs are listed leg by leg in the
@@ -327,39 +356,41 @@ def build_specs(
         codes = excluded_codes.get(leg) if isinstance(excluded_codes, Mapping) else None
         if not isinstance(codes, Mapping) or fields.Z not in codes or fields.P not in codes:
             raise ValueError("excluded_codes must map each registered leg to the codes of class Z and class P")
-        specs.extend(_leg_specs(leg, d_z_us, d_p_us, span_first, codes))
+        specs.extend(_leg_specs(leg, d_z_us, d_p_by_fee, span_first, codes))
     return tuple(specs)
 
 
-def _spec_offsets(spec: accumulate.ViewSpec) -> Iterator[int]:
+def _spec_offsets(spec: accumulate.ViewSpec, d_p_by_fee: Sequence[tuple[str, int]]) -> Iterator[int]:
+    """Every concrete offset that a spec can reach: both ends of a pair, and a `HoldOffset` expanded into the offset of
+    each distinct hold of `d_p_by_fee` (`accumulate.reachable_offsets`)."""
     for entry in spec.offsets:
-        if isinstance(entry, tuple):
-            yield from entry
-        else:
-            yield entry
+        for offset in entry if isinstance(entry, tuple) else (entry,):
+            yield from accumulate.reachable_offsets(offset, d_p_by_fee)
 
 
-def default_offsets(leg: str, *, d_z_us: int, d_p_us: int) -> tuple[int, ...]:
+def default_offsets(leg: str, *, d_z_us: int, d_p_by_fee: Sequence[tuple[str, int]]) -> tuple[int, ...]:
     """The offsets that the skeleton builds for a leg with empty extras, as `accumulate.built_offsets` writes them for
-    such a config (a test equals the two): leg M the judged `+H` and the coverage hold `-D_Z`, leg T the two holds."""
+    such a config (a test equals the two): leg M the judged `+H` and the coverage hold `-D_Z`, leg T `-D_Z` and the
+    minus of every distinct premium hold of `d_p_by_fee`."""
     if leg == LEG_M:
         return (lock.H_US, -d_z_us)
-    return (-d_z_us, -d_p_us)
+    return (-d_z_us, *sorted({-hold for _key, hold in d_p_by_fee}))
 
 
 def view_offsets(
-    specs: Sequence[accumulate.ViewSpec], *, d_z_us: int, d_p_us: int
+    specs: Sequence[accumulate.ViewSpec], *, d_z_us: int, d_p_by_fee: Sequence[tuple[str, int]]
 ) -> tuple[tuple[int, ...], tuple[int, ...]]:
     """`(extra_m_offsets_us, extra_t_offsets_us)` for the `SkeletonConfig` of the pass that computes `specs`: every
-    offset that a spec names (both ends of a two-reference pair) and that the skeleton does not already build for the
-    leg, without repeats, ascending."""
+    offset that a spec names (both ends of a two-reference pair, a `HoldOffset` expanded into the offset of every
+    distinct hold, so the extras of the pass hold every `-2 x hold` that `T.before_hold` needs) and that the skeleton
+    does not already build for the leg, without repeats, ascending."""
     wanted: dict[str, set[int]] = {LEG_M: set(), LEG_T: set()}
     for spec in specs:
         if spec.leg not in wanted:
             raise ValueError("a spec names a leg that is not one of the legs of the lock")
-        wanted[spec.leg].update(_spec_offsets(spec))
-    built_m = set(default_offsets(LEG_M, d_z_us=d_z_us, d_p_us=d_p_us))
-    built_t = set(default_offsets(LEG_T, d_z_us=d_z_us, d_p_us=d_p_us))
+        wanted[spec.leg].update(_spec_offsets(spec, d_p_by_fee))
+    built_m = set(default_offsets(LEG_M, d_z_us=d_z_us, d_p_by_fee=d_p_by_fee))
+    built_t = set(default_offsets(LEG_T, d_z_us=d_z_us, d_p_by_fee=d_p_by_fee))
     return tuple(sorted(wanted[LEG_M] - built_m)), tuple(sorted(wanted[LEG_T] - built_t))
 
 
@@ -453,7 +484,7 @@ class _Inputs:
         non_crypto: Mapping[int, Any],
         eligible: Mapping[tuple[int, int], float],
         s_kv: Mapping[tuple[int, int], float],
-        holds: Mapping[str, int],
+        holds: Mapping[str, Any],
         excluded_months: frozenset[str],
         view_sums: Mapping[str, accumulate.SpecSums],
         specs: Sequence[accumulate.ViewSpec],
@@ -588,6 +619,10 @@ def _markets(inputs: _Inputs, leg: str, kept: np.ndarray, sums: estimate.Sums) -
             {"market_id": int(market), "symbol": inputs.symbol(market), "share": float(weight_share)}
             for market, weight_share in estimate.most_weight(sums, kept, len(ids))
         ],
+        "mean share of the week weight by market": [
+            {"market_id": int(market), "symbol": inputs.symbol(market), "share": float(mean_share)}
+            for market, mean_share in estimate.mean_week_shares(sums, kept)
+        ],
         "share of BTC and ETH together by week": [
             {"week_start": _week_start(week), "share": float(value)}
             for week, value in zip(weekly.weeks.tolist(), weekly.share.tolist(), strict=True)
@@ -658,7 +693,14 @@ def _windows(inputs: _Inputs, leg: str, kept: np.ndarray) -> dict[str, Any]:
             "units": int((spec.sums.n_def_a[rows] + spec.sums.n_undef_a[rows]).sum()),
             "reasons": {} if median.reason is None else {"median": median.reason},
         }
-        if leg == LEG_T:
+        if leg == LEG_T and code == fields.P:
+            # Rule 6 of lock draft 25: class P is read at the hold of each unit's first-match taker fee value, so the
+            # record states the map of fee key to hold and no single hold.
+            if inputs.spec_of(f"{leg}.level.{label}").offsets != (accumulate.OWN_P_HOLD,):
+                raise ValueError(f"holds differs from the hold of the spec {leg}.level.{label}")
+            entry["hold_us_by_fee"] = {str(key): int(value) for key, value in inputs.holds[HOLD_P].items()}
+            entry["hold_note"] = HOLD_P_NOTE
+        elif leg == LEG_T:
             hold = int(inputs.holds[_hold_key(code)])
             if inputs.spec_of(f"{leg}.level.{label}").offsets != (-hold,):
                 raise ValueError(f"holds differs from the hold of the spec {leg}.level.{label}")
@@ -734,6 +776,7 @@ def _cuts(inputs: _Inputs, leg: str, kept: np.ndarray) -> dict[str, Any]:
         "by month": months,
         "by size band": by_band,
         "weighted by USD": usd,
+        "usd_note": USD_NOTE,
         f"without {lock.VIEW_DROPPED_DAY.isoformat()}": inputs.view(
             f"{leg}.without_day", leg, kept, estimate.KIND_DIFFERENCE
         ),
@@ -753,7 +796,7 @@ def _check_inputs(
     judged: Mapping[str, estimate.LegResult],
     judged_sums: Mapping[str, estimate.Sums],
     view_sums: Mapping[str, accumulate.SpecSums],
-    holds: Mapping[str, int],
+    holds: Mapping[str, Any],
 ) -> None:
     for leg in legs:
         result = judged.get(leg)
@@ -776,6 +819,17 @@ def _check_inputs(
     for key in (HOLD_Z, HOLD_P, HOLD_OTHER):
         if key not in holds:
             raise ValueError(f"holds lacks the key {key}")
+    by_fee = holds[HOLD_P]
+    # An empty map passes `all` vacuously and would write `"hold_us_by_fee": {}`, so it is refused (gate 275 EDIT 1).
+    if (
+        not isinstance(by_fee, Mapping)
+        or not by_fee
+        or not all(
+            isinstance(key, str) and isinstance(value, int) and not isinstance(value, bool) and value > 0
+            for key, value in by_fee.items()
+        )
+    ):
+        raise ValueError(f"holds[{HOLD_P}] must be a mapping of fee key to a positive whole number of microseconds")
 
 
 def build_views(
@@ -792,7 +846,8 @@ def build_views(
     symbols: Mapping[int, str],
     non_crypto: Mapping[int, Any],
     account_counts: accumulate.AccountCounts,
-    holds: Mapping[str, int],
+    holds: Mapping[str, Any],
+    d_p_by_fee: Sequence[tuple[str, int]],
     excluded_months: Sequence[str],
 ) -> dict[str, Any]:
     """The record of rule 10: `{"legs": {leg: {...}}, "caveats": [...], "not_registered": [...]}`.
@@ -800,10 +855,13 @@ def build_views(
     One block per registered leg, with the keys of the text's own words. A figure is a JSON number or the string "n/a"
     with its reason word in a sibling `reasons` object. Every view is read with `estimate.view` over the kept weeks of
     its leg (`judged[leg].series.weeks`), clause (x) of rule 9 reported and not applied. The refusals (ValueError) hold
-    no value of the data.
+    no value of the data. `d_p_by_fee` is the pairs of `SkeletonConfig.d_p_by_fee` the sums were accumulated with:
+    `holds[HOLD_P]`, which the record states, must equal them (gate 275 note 4).
     """
     legs = _check_legs(registered_legs)
     _check_inputs(legs, specs, judged, judged_sums, view_sums, holds)
+    if dict(d_p_by_fee) != dict(holds[HOLD_P]):
+        raise ValueError("holds[D_P] differs from the premium holds the sums were accumulated with")
     # The months of `lock.EXCLUDED_MONTHS` come in as an argument (gate 236 note 4): D2b passes the filled bracket of
     # the lock, checked equal to the config's, and an unfilled bracket (None) is refused here, never read as no month.
     if excluded_months is None or isinstance(excluded_months, str):

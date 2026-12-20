@@ -619,6 +619,117 @@ def check_fees(
     return {**header, **acc.result()}
 
 
+# ---------------------------------------------------------------- the launch counts (row C5 of lock draft 25)
+
+FLAT_FEE_KEYS = {"maker": "20", "taker": "200"}
+LAUNCH_DAYS = (dt.date(2026, 2, 1), dt.date(2026, 2, 15))
+NULL_KEY = "null"
+
+
+def launch_days() -> tuple[dt.date, ...]:
+    """Every day from the first to the last of `LAUNCH_DAYS`, both included (15 days)."""
+    first, last = LAUNCH_DAYS
+    return tuple(first + dt.timedelta(days=step) for step in range((last - first).days + 1))
+
+
+class FeeDayCheck:
+    """The launch counts of row C5 (lock draft 25, gate 273 note 6): per file day, per role and per fee key, the trade
+    rows of perp markets, with exactly the row selection of `FeeCheck` (the print filter of rule 2 item 5 with equal and
+    missing accounts dropped, perp markets only), restricted to the keys of the `P` set of the role in `sets` and the
+    null key. A row of any other key is not counted. The result also holds, per day and role, `flat` (the rows of the
+    flat key of `FLAT_FEE_KEYS`, the fee of before the tiers) and `tier` (the rows of every other `P` key, summed).
+
+    CHOICE: every `P` key of a role and the null key are written for every day read, with a zero where no row has the
+    key, so a reader never has to tell a key with no row from a key that was not asked for. A day without a file is not
+    listed (`run_pass` names it in `days_missing`).
+
+    MEMORY: the counts of one day, about (keys of `P` and 1) x 2 integers, and the one fee column of a row group.
+    """
+
+    def __init__(self, types: Mapping[int, str], sets: fields.FeeSets, cols: Columns | None = None) -> None:
+        self.types = dict(types)
+        self.cols = cols or Columns()
+        self.keys: dict[str, tuple[str, ...]] = {role: tuple(sets.members[role].get("P", ())) for role in FLAT_FEE_KEYS}
+        for role, flat in FLAT_FEE_KEYS.items():
+            if flat not in self.keys[role]:
+                raise DataError(f"the flat fee key {flat} of the role {role} is not in the P set of that role")
+        self.columns = (*data.PRINT_FILTER_COLUMNS, self.cols.maker_fee, self.cols.taker_fee)
+        self.perp = np.array(sorted(i for i, k in self.types.items() if k == data.PERP), dtype=np.int64)
+        self._day: dict[str, Counter] = {role: Counter() for role in FLAT_FEE_KEYS}
+        self.days: dict[str, dict[str, Any]] = {}
+        self.counts = data.PrintCounts()
+
+    def update(self, day: dt.date, table: pa.Table) -> None:
+        label = data.archive_day_name(day)
+        keep, counts = data.filter_prints(table, self.types, perp_only=False, label=label)
+        self.counts.add(counts)
+        if not keep.any():
+            return
+        t = table.filter(pa.array(keep))
+        mid, mid_null = data.int_column(t, "market_id", label)
+        # A null market id is never a perp, whatever the market list holds (a list with the id -1 would otherwise take
+        # the null rows through the stand-in -1 of the `where`; Codex 5).
+        is_perp = ~mid_null & np.isin(np.where(mid_null, -1, mid), self.perp)
+        if not is_perp.any():
+            return
+        for role, name in (("maker", self.cols.maker_fee), ("taker", self.cols.taker_fee)):
+            keys, index = fee_keys(t.column(name))
+            index = index[is_perp]
+            self._day[role][NULL_KEY] += int((index < 0).sum())
+            counted = np.bincount(index[index >= 0], minlength=len(keys))
+            for position, key in enumerate(keys):
+                if key is None:
+                    self._day[role][NULL_KEY] += int(counted[position])
+                elif key in self.keys[role]:
+                    self._day[role][key] += int(counted[position])
+
+    def end_day(self, day: dt.date) -> None:
+        entry: dict[str, Any] = {}
+        flat: dict[str, int] = {}
+        tier: dict[str, int] = {}
+        for role in FLAT_FEE_KEYS:
+            counted = self._day[role]
+            entry[role] = {key: int(counted.get(key, 0)) for key in (*self.keys[role], NULL_KEY)}
+            flat[role] = int(counted.get(FLAT_FEE_KEYS[role], 0))
+            tier[role] = int(sum(counted.get(key, 0) for key in self.keys[role] if key != FLAT_FEE_KEYS[role]))
+        entry["flat"] = flat
+        entry["tier"] = tier
+        self.days[day.isoformat()] = entry
+        self._day = {role: Counter() for role in FLAT_FEE_KEYS}
+
+    def finish(self) -> None:
+        return None
+
+    def result(self) -> dict[str, Any]:
+        return {"flat_fee_keys": dict(FLAT_FEE_KEYS), "days": self.days}
+
+
+def check_fee_days(
+    archive_root: Path | str,
+    days: Sequence[dt.date],
+    markets: Mapping[str, Any],
+    sets: fields.FeeSets,
+    cols: Columns | None = None,
+) -> dict[str, Any]:
+    """The launch counts of `FeeDayCheck` over `days`, with the header of `run_pass` (`days_read`, `days_missing`).
+
+    CHOICE: unlike `run_pass`, a range of which no day file exists is not an error here. The launch days are a count of
+    the record and not an input of the walk, so the result then holds `days_read` 0, every day under `days_missing` and
+    no day entry, and the lead reads that. (A fixture archive that ends before the launch days is such a range.)"""
+    acc = FeeDayCheck(data.market_types(markets), sets, cols)
+    if not any(data.day_file_exists(archive_root, day) for day in days):
+        header = {
+            "days_requested": len(days),
+            "days_read": 0,
+            "first_day_read": None,
+            "last_day_read": None,
+            "days_missing": [day.isoformat() for day in days],
+        }
+        return {**header, **acc.result()}
+    header = run_pass(archive_root, days, [acc])
+    return {**header, **acc.result()}
+
+
 # ---------------------------------------------------------------- C4 and C6
 
 

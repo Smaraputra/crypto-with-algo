@@ -66,6 +66,17 @@ DEFAULT_SETS: dict[str, dict[str, list[str]]] = {
 }
 
 
+# The sets of the tests that go through rule 6 of lock draft 25 (the `density` command, the lock's hold map): the taker
+# `P` key must be one that `lock.D_P_RULE6_US` names, so it is "200" (the flat fee of before the tiers, 150 ms). The
+# maker sets and every other class do not change. The tests that read prints with a `SkeletonConfig` of their own keep
+# `DEFAULT_SETS`, because a config checks only that its hold map has the taker `P` keys of its sets.
+FEE_P_TAKER = 200
+RULE6_SETS: dict[str, dict[str, list[str]]] = {
+    "maker": {"P": ["20"], "PLUS": ["50"], "ADV": ["7"]},
+    "taker": {"P": ["200"], "PLUS": ["50"], "ADV": ["7"]},
+}
+
+
 def write_sets(folder: Path, content: Any = None, name: str = "sets.json") -> Path:
     """Write a sets file under `folder` (the default content, or `content` as given) and return its path."""
     path = folder / name

@@ -226,4 +226,5 @@ def test_built_offsets_are_the_query_offsets_the_skeleton_builds(
         assert set(accumulate.built_offsets(scenario.config, "M")) == set(window.m_units.queries)
         assert set(accumulate.built_offsets(scenario.config, "T")) == set(window.t_units.queries)
     assert accumulate.built_offsets(scenario.config, "M")[:2] == (lock.H_US, -scenario.config.d_z_us)
-    assert accumulate.built_offsets(scenario.config, "T")[:2] == (-scenario.config.d_z_us, -scenario.config.d_p_us)
+    hold = scenario.config.d_p_by_fee[0][1]  # one premium hold in this config: -D_Z, then the minus of each hold
+    assert accumulate.built_offsets(scenario.config, "T")[:2] == (-scenario.config.d_z_us, -hold)

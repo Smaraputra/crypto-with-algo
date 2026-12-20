@@ -223,9 +223,9 @@ def test_the_offsets_of_the_final_specs_must_equal_the_provisional_extras(
     real = report.view_offsets
     calls = {"n": 0}
 
-    def second_differs(specs: Any, *, d_z_us: int, d_p_us: int) -> Any:
+    def second_differs(specs: Any, *, d_z_us: int, d_p_by_fee: Any) -> Any:
         calls["n"] += 1
-        found = real(specs, d_z_us=d_z_us, d_p_us=d_p_us)
+        found = real(specs, d_z_us=d_z_us, d_p_by_fee=d_p_by_fee)
         return found if calls["n"] == 1 else ((), ())
 
     monkeypatch.setattr(report, "view_offsets", second_differs)

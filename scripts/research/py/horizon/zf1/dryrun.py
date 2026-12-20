@@ -37,6 +37,13 @@ MEMORY AND TIME (estimates traced from the code, not measurements).
   passed, plus a few hundred bytes per market), plus the queue (at most `QUEUE_DAYS` files of 34 bytes a print).
 - Container peak: about the parent's (the shared pass and the shared tally, which every task also holds) plus workers x
   the worker peak.
+- Lock draft 25 (rule 6 per-fee holds, rule 11 items 2 and 5) changes the figures of `skeleton`'s docstring that the
+  worker peak is built from: a print is 68 bytes (+1, the taker fee position), a taker event 48 bytes (+5, the fee
+  position and the hold) and leg T asks for the reference at `-D_Z` and at the minus of each of the 8 distinct
+  premium holds, so 9 query offsets with no extras instead of 2 (+119 bytes per event, 17 bytes a query; a run pass
+  with views asks for 18 instead of 5, +221 bytes per event). These increases (+1 byte per print, +124 bytes per taker
+  event) reach every worker: up to 6 workers hold them at once, so the container peak grows by 6 times the worker's
+  increase, on top of the parent's.
 - Wall time: about `T_walk x (1 + (30 x 2 + 6 x 3) / workers)` when the producer and priced walks overlap fully, and up
   to `T_walk x (1 + 114 / workers)` when they do not (the shared pass runs alone in the parent before the pool).
   `T_walk` is the wall time of Part A2's perp pass.
@@ -916,7 +923,7 @@ def run_seed(task: SeedTask) -> dict[str, Any]:
         days=task.days,
         event_rule=config.event_rule,
         d_z_us=config.d_z_us,
-        d_p_us=config.d_p_us,
+        d_p_by_fee=dict(config.d_p_by_fee),
         clock_column=config.columns.clock,
         clock_unit=config.setup.clock_unit,
         maker_fee_column=config.columns.maker_fee,

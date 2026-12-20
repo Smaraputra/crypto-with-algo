@@ -29,7 +29,7 @@ import numpy as np
 import pytest
 
 from horizon.zf1 import accumulate, data, density, fields, run
-from tests.test_horizon_zf1_a0_support import DEFAULT_SETS, write_sets
+from tests.test_horizon_zf1_a0_support import DEFAULT_SETS, FEE_P_TAKER, RULE6_SETS, write_sets
 from tests.test_horizon_zf1_a1_skeleton_support import day_number, micros, pr, write_files
 from tests.test_horizon_zf1_a1b_support import FEE_P, FEE_Z, Fill, fill, split
 from tests.test_horizon_zf1_data import write_markets
@@ -51,7 +51,7 @@ def make_parameters(**override: Any) -> dict[str, Any]:
         "days": [SPAN - dt.timedelta(days=1), dt.date(2026, 6, 30)],
         "event_rule": "order",
         "d_z_us": 300_000,
-        "d_p_us": 140_000,
+        "d_p_by_fee": {"20": 140_000},
         "clock_column": "transaction_time",
         "clock_unit": "us",
         "maker_fee_column": "maker_fee",
@@ -199,6 +199,11 @@ def taker_pattern(k: int) -> int:
     return 99 if k < 4 else FEE_Z if k < 10 else FEE_P if k < 16 else FEE_Z
 
 
+def rule6_taker_pattern(k: int) -> int:
+    """`taker_pattern` of the command fixture, whose sets are `RULE6_SETS`: class P is the taker fee value 200."""
+    return FEE_P_TAKER if taker_pattern(k) == FEE_P else taker_pattern(k)
+
+
 def chain(
     day: dt.date,
     market: int,
@@ -235,7 +240,7 @@ def command_fills() -> list[Fill]:
     print of spot market 4, so no day file is empty and no perp market has a print there."""
     t0 = micros(CMD_DAY, 12)
     fills = [
-        *chain(CMD_DAY, 1, 1_000, 20, t0, maker=maker_pattern, taker=taker_pattern),
+        *chain(CMD_DAY, 1, 1_000, 20, t0, maker=maker_pattern, taker=rule6_taker_pattern),
         *chain(CMD_DAY, 2, 2_000, 16, t0),
         *chain(CMD_DAY, 3, 3_000, 20, t0),
         *chain(CMD_DAY, 77, 7_000, 20, t0),
@@ -264,7 +269,7 @@ def command_fixture(tmp_path: Path, *, null_id_in_spot: bool = False) -> Fixture
         rows[CMD_DAY].append(pr(CMD_DAY, 123, micros(CMD_DAY, 13), market=3, id=None))
     write_files(archive, rows)
     markets = write_markets(tmp_path / "markets.json", MARKET_ENTRIES)
-    return Fixture(tmp_path, archive, markets, data.sha256_file(markets), write_sets(tmp_path))
+    return Fixture(tmp_path, archive, markets, data.sha256_file(markets), write_sets(tmp_path, RULE6_SETS))
 
 
 # ---------------------------------------------------------------- the spread record
@@ -386,7 +391,6 @@ def density_options(fix: Fixture, spread_path: Path, spread_sha: str, out: Path)
         "--taker-fee-column": "taker_fee",
         "--event-rule": "order",
         "--d-z-us": "300000",
-        "--d-p-us": "140000",
         "--excluded-months": "NONE",
         "--spread-record": str(spread_path),
         "--spread-record-sha256": spread_sha,

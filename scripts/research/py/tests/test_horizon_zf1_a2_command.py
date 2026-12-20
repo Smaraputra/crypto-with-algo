@@ -5,6 +5,7 @@ is a small archive written under `tmp_path` (see the support module for its chai
 
 from __future__ import annotations
 
+import datetime as dt
 import hashlib
 import json
 import sys
@@ -13,8 +14,9 @@ from typing import Any
 
 import pytest
 
-from horizon.zf1 import density, run, skeleton
-from tests.test_horizon_zf1_a1_skeleton_support import ACCOUNT, assert_no_account_id
+from horizon.zf1 import data, density, fields, run, skeleton
+from tests.test_horizon_zf1_a0_support import RULE6_SETS, write_sets
+from tests.test_horizon_zf1_a1_skeleton_support import ACCOUNT, assert_no_account_id, micros, pr, write_files
 from tests.test_horizon_zf1_a2_support import (
     CMD_WEEK,
     Fixture,
@@ -55,7 +57,7 @@ ARGUMENT_KEYS = {
     "taker_fee_column",
     "event_rule",
     "d_z_us",
-    "d_p_us",
+    "d_p_by_fee",
     "excluded_months",
     "spread_record",
     "spread_record_sha256",
@@ -73,7 +75,16 @@ ENTRY_KEYS = {
     "legs",
 }
 LEG_KEYS = {"n_def_z", "n_def_p", "n_undef_z", "n_undef_p", "cells", "units_by_class", "W"}
-C5_KEYS = {"trade_rows", "perp", "other_types", "unlisted", "null_rows", "other_pass", "clause_b"}
+C5_KEYS = {
+    "trade_rows",
+    "perp",
+    "other_types",
+    "unlisted",
+    "null_rows",
+    "other_pass",
+    "clause_b",
+    "fee_rows_by_day",
+}
 SHARE_ENVELOPE_KEYS = {"study", "stage", "check", "arguments", "result"}
 SHARE_ARGUMENT_KEYS = {"density_record", "density_record_sha256", "non_crypto", "non_crypto_sha256", "out"}
 SHARE_RESULT_KEYS = {"non_crypto", "non_crypto_source", "lock_non_crypto", "min_cells_week", "min_weeks", "legs"}
@@ -90,6 +101,7 @@ SHARE_LEG_KEYS = {
     "share_eth",
     "share_non_crypto",
     "largest_markets",
+    "mean_week_share",
 }
 WEEK_START = "2026-06-22"
 
@@ -182,12 +194,15 @@ def test_the_parameters_of_the_record_hold_the_values_of_the_run(
     assert parameters["span_first"] == "2026-06-22"
     assert (parameters["first_day"], parameters["last_day"]) == ("2026-06-21", "2026-06-30")
     assert parameters["excluded_months"] == []
-    assert (parameters["event_rule"], parameters["d_z_us"], parameters["d_p_us"]) == ("order", 300_000, 140_000)
+    assert (parameters["event_rule"], parameters["d_z_us"]) == ("order", 300_000)
+    # the hold map comes from rule 6 of the lock (the taker P key "200"), no option names a hold
+    assert parameters["d_p_by_fee"] == {"200": 150_000}
     assert (parameters["clock_column"], parameters["clock_unit"]) == ("transaction_time", "us")
     assert (parameters["maker_fee_column"], parameters["taker_fee_column"]) == ("maker_fee", "taker_fee")
     assert parameters["spread_record_sha256"] == spread_sha
     assert parameters["markets_sha256"] == fix.markets_sha
     assert parameters["fee_sets"]["maker"] == {"P": ["20"], "PLUS": ["50"], "ADV": ["7"]}
+    assert parameters["fee_sets"]["taker"] == {"P": ["200"], "PLUS": ["50"], "ADV": ["7"]}
     assert parameters["spread_min_minutes"] == 500
     assert parameters["cover_min"] == "4/5"
     for name in ("sets_sha256", "package_digest"):
@@ -209,7 +224,7 @@ def test_the_arguments_hold_file_names_and_values_and_no_folder(
     assert (arguments["markets"], arguments["sets"]) == ("markets.json", "sets.json")
     assert arguments["spread_record"] == "spread_a.json" and arguments["out"] == "density_a.json"
     assert arguments["excluded_months"] == "NONE"
-    assert (arguments["d_z_us"], arguments["d_p_us"]) == (300_000, 140_000)
+    assert (arguments["d_z_us"], arguments["d_p_by_fee"]) == (300_000, {"200": 150_000})
     assert not any("/" in v for v in arguments.values() if isinstance(v, str))
     assert str(fix.root) not in json.dumps(envelope)
 
@@ -228,6 +243,58 @@ def test_the_run_block_names_the_platform_the_unit_and_the_two_passes(
         assert isinstance(part["wall_seconds"], float) and part["wall_seconds"] >= 0.0
         assert type(part["max_rss"]) is int and part["max_rss"] > 0
         assert part["files_read"] == 10
+
+
+def test_check_c5_holds_the_launch_counts_of_the_days_that_have_no_file_as_missing(
+    capsys: pytest.CaptureFixture[str], fix: Fixture
+) -> None:
+    envelope, _, _, _ = run_density(capsys, fix, "a")
+    launch = envelope["result"]["c5"]["fee_rows_by_day"]
+    assert set(launch) == {"days_read", "days_missing", "flat_fee_keys", "days"}
+    assert launch["flat_fee_keys"] == {"maker": "20", "taker": "200"}
+    # the fixture's archive ends before the launch days, so none is read and the record says so
+    assert launch["days_read"] == 0 and launch["days"] == {}
+    assert launch["days_missing"] == [f"2026-02-{day:02d}" for day in range(1, 16)]
+
+
+def test_check_c5_counts_the_launch_days_by_fee_key_and_does_not_change_the_walk(
+    capsys: pytest.CaptureFixture[str], fix: Fixture
+) -> None:
+    plain, _, _, _ = run_density(capsys, fix, "plain")
+    first, last = dt.date(2026, 2, 1), dt.date(2026, 2, 15)
+    write_files(
+        fix.archive,
+        {
+            first: [
+                pr(first, 1, micros(first, 12), market=1, maker_fee=20, taker_fee=200),
+                pr(first, 2, micros(first, 12, 1), market=1, maker_fee=20, taker_fee=200),
+                pr(first, 3, micros(first, 12, 2), market=1, maker_fee=0, taker_fee=0),
+                pr(first, 4, micros(first, 12, 3), market=3, maker_fee=20, taker_fee=200),  # a spot market: not counted
+            ],
+            last: [pr(last, 5, micros(last, 12), market=2, maker_fee=0, taker_fee=None)],
+        },
+    )
+    record, _, _, _ = run_density(capsys, fix, "launch")
+    launch = record["result"]["c5"]["fee_rows_by_day"]
+    assert launch["days_read"] == 2
+    assert launch["days_missing"] == [f"2026-02-{day:02d}" for day in range(2, 15)]
+    assert launch["days"]["2026-02-01"] == {
+        "maker": {"20": 2, "null": 0},
+        "taker": {"200": 2, "null": 0},
+        "flat": {"maker": 2, "taker": 2},
+        "tier": {"maker": 0, "taker": 0},
+    }
+    assert launch["days"]["2026-02-15"] == {
+        "maker": {"20": 0, "null": 0},
+        "taker": {"200": 0, "null": 1},
+        "flat": {"maker": 0, "taker": 0},
+        "tier": {"maker": 0, "taker": 0},
+    }
+    # the launch days are a count of the record and no input of the walk: the rest of the record does not change, and
+    # the density comparison of Part D2 ignores the whole section
+    for name in ("entries", "skeleton_counts", "parameters", "eligible_count"):
+        assert record["result"][name] == plain["result"][name], name
+    assert density.density_problems(record["result"], plain["result"]) == ()
 
 
 def test_check_c5_counts_the_trade_rows_and_the_clause_a_of_the_other_markets(
@@ -394,7 +461,8 @@ def test_every_option_of_density_is_required_and_there_is_no_days_option(fix: Fi
     path = fix.root / "spread.json"
     sha = write_json(path, spread)
     options = density_options(fix, path, sha, fix.root / "out.json")
-    assert len(options) == 15
+    assert len(options) == 14
+    assert "--d-p-us" not in options
     for name in options:
         fewer = {k: v for k, v in options.items() if k != name}
         with pytest.raises(SystemExit):
@@ -404,8 +472,38 @@ def test_every_option_of_density_is_required_and_there_is_no_days_option(fix: Fi
     with pytest.raises(SystemExit):
         run.build_parser().parse_args(argv_of("density", {**options, "--event-rule": "other"}))
     parsed = run.build_parser().parse_args(argv_of("density", options))
-    assert (parsed.command, parsed.d_z_us, parsed.d_p_us) == ("density", 300_000, 140_000)
-    assert not hasattr(parsed, "days")
+    assert (parsed.command, parsed.d_z_us) == ("density", 300_000)
+    assert not hasattr(parsed, "days") and not hasattr(parsed, "d_p_us")
+    with pytest.raises(SystemExit):
+        run.build_parser().parse_args(argv_of("density", {**options, "--d-p-us": "140000"}))
+
+
+def test_the_hold_map_is_rule_6_restricted_to_the_taker_p_keys_of_the_sets() -> None:
+    sets = fields.parse_sets(
+        {"maker": {"P": ["20"]}, "taker": {"P": ["280", "196", "200"], "PLUS": ["50"], "ADV": ["7"]}}
+    )
+    assert run.hold_map(sets) == {"196": 140_000, "200": 150_000, "280": 200_000}
+    assert type(run.hold_map(sets)) is dict
+    # a taker P class with no key holds no hold, and so does a role with no P class
+    assert run.hold_map(fields.parse_sets({"maker": {"P": ["20"]}, "taker": {"PLUS": ["50"]}})) == {}
+
+
+def test_a_taker_p_key_that_rule_6_gives_no_hold_stops_the_command_before_any_archive_file_is_opened(
+    capsys: pytest.CaptureFixture[str], fix: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def opened(*args: Any, **kwargs: Any) -> Any:
+        raise AssertionError("an archive file was opened")
+
+    monkeypatch.setattr(data, "read_day", opened)
+    write_sets(fix.root, {"maker": RULE6_SETS["maker"], "taker": {"P": ["200", "555"], "PLUS": ["50"], "ADV": ["7"]}})
+    spread = make_spread_record(fix.markets_sha, command_spread_rows())
+    path = fix.root / "spread.json"
+    sha = write_json(path, spread)
+    out = fix.root / "out.json"
+    code, stdout, stderr = run_cli(capsys, argv_of("density", density_options(fix, path, sha, out)))
+    assert (code, stdout) == (2, "")
+    assert stderr == "horizon-zf1: the taker fee key 555 of class P has no hold in rule 6 of the lock, refused\n"
+    assert not out.exists()
 
 
 def test_every_option_of_share_is_required() -> None:
@@ -514,6 +612,7 @@ def test_the_share_command_writes_the_table_of_the_density_record(
         assert part["kept_weight"] == 0.0 and part["share_reason"] == "no weight"
         assert (part["share_btc"], part["share_eth"], part["share_non_crypto"]) == (None, None, None)
         assert part["largest_markets"] == []
+        assert part["mean_week_share"] is None
     assert_native(written)
     assert not set(floats_of(written)) & spread_values(
         make_spread_record(fix.markets_sha, command_spread_rows(), scale=1.0)

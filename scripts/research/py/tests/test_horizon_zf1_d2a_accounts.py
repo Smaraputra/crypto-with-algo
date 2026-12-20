@@ -84,7 +84,11 @@ def test_the_specs_built_from_sentinel_codes_hold_none_in_a_repr() -> None:
     counts = sentinel_counts()
     held = {leg: report.largest_codes(counts, leg) for leg in ("M", "T")}
     specs = report.build_specs(
-        registered_legs=("M", "T"), d_z_us=300_000, d_p_us=140_000, span_first=SPAN_FIRST, excluded_codes=held
+        registered_legs=("M", "T"),
+        d_z_us=300_000,
+        d_p_by_fee=(("200", 140_000),),
+        span_first=SPAN_FIRST,
+        excluded_codes=held,
     )
     largest = [spec for spec in specs if spec.name.endswith(".without_largest")]
     assert len(largest) == 2

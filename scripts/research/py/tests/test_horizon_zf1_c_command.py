@@ -249,7 +249,7 @@ def test_a_density_record_of_another_study_stage_or_check_is_refused(
     ("key", "value"),
     [
         ("d_z_us", 300_001),
-        ("d_p_us", 1),
+        ("d_p_by_fee", {"200": 1}),
         ("event_rule", "market"),
         ("span_first", "2026-06-22"),
         ("excluded_months", ["2025-02"]),
@@ -643,20 +643,47 @@ def test_a_struck_leg_that_agrees_with_the_registered_leg_does_not_stop_the_dry_
     assert run_pattern.check_brackets()["REGISTERED_LEGS"] == ["M"]
 
 
-def test_a_standard_hold_inside_the_taker_plant_is_refused_with_the_plant_text(
-    tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"D_Z": 150_000},  # the plant is not before the zero-fee hold
+        {"PLANT_T_LEAD_US": 300_000},  # the same, from the plant's side
+        {"PLANT_T_LEAD_US": 150_000},  # the plant is not after the longest premium hold
+    ],
+)
+def test_a_taker_plant_outside_the_holds_is_refused_with_the_plant_text(
+    override: dict[str, Any], tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     fixture = small()
-    apply_brackets(monkeypatch, fixture.brackets, D_Z=150_000)
+    apply_brackets(monkeypatch, fixture.brackets, **override)
+    assert "PLANT_T_LEAD_US" in lock.hold_problems()
     refused(
         capsys,
         pattern_argv(fixture, tmp_path),
-        "the taker plant would fall inside the reference (PLANT_T_LEAD_US >= D_Z), the dry run cannot start",
+        "the taker plant is not between the longest premium hold and the zero-fee hold, the dry run cannot start",
+        monkeypatch,
+    )
+
+
+@pytest.mark.parametrize("hold_map", [{"200": 140_000}, {"196": 140_000}, {"200": 150_000, "196": 140_000}])
+def test_a_hold_map_that_disagrees_with_rule_6_is_refused_with_its_own_text(
+    hold_map: dict[str, int], tmp_path: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fixture = small()
+    apply_brackets(monkeypatch, fixture.brackets, D_P=hold_map)
+    assert "D_P" in lock.hold_problems()
+    refused(
+        capsys,
+        pattern_argv(fixture, tmp_path),
+        "the hold map D_P disagrees with rule 6 of the lock, the dry run cannot start",
         monkeypatch,
     )
 
 
 def test_a_view_hold_that_disagrees_does_not_stop_the_dry_run(monkeypatch: pytest.MonkeyPatch) -> None:
-    apply_brackets(monkeypatch, small().brackets, D_P=100_000)
+    # the map of the fixture holds 150 ms for "200", while the view of the lock reads the shortest hold of rule 6
+    apply_brackets(monkeypatch, small().brackets)
     assert lock.hold_problems() == ("VIEW_T_HOLDS_US",)
-    assert run_pattern.check_brackets()["D_P"] == 100_000
+    assert run_pattern.check_brackets()["D_P"] == {"200": 150_000}
+    monkeypatch.setattr(lock, "VIEW_T_HOLDS_US", (300_000, 150_000))
+    assert lock.hold_problems() == ()

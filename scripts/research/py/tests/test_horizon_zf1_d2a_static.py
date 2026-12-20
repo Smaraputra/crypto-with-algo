@@ -133,11 +133,12 @@ def test_report_reads_no_file_no_clock_no_environment_and_prints_nothing() -> No
 
 def test_the_caveats_are_the_sentences_of_the_text_word_for_word() -> None:
     text = flatten(lock.__doc__ or "")
-    assert len(report.CAVEATS) == 6
+    assert len(report.CAVEATS) == 7
     for caveat in report.CAVEATS:
         assert flatten(caveat) in text, caveat
-    assert [caveat.split(" ")[0] for caveat in report.CAVEATS[:5]] == ["(i)", "(ii)", "(iii)", "(iv)", "(v)"]
-    assert report.CAVEATS[5] == "No figure here is the return of a trading rule."
+    assert [caveat.split(" ")[0] for caveat in report.CAVEATS[:6]] == ["(i)", "(ii)", "(iii)", "(iv)", "(v)", "(vi)"]
+    assert report.CAVEATS[6] == "No figure here is the return of a trading rule."
+    assert flatten(report.USD_NOTE) in text
 
 
 # ---------------------------------------------------------------- self-tests

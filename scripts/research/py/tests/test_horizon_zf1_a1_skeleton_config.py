@@ -14,6 +14,7 @@ import pytest
 
 from horizon.zf1 import checks, data, lock, skeleton
 from horizon.zf1.data import DataError, DayListError
+from tests.test_horizon_zf1_a0_support import DEFAULT_SETS, SPAN_FIRST, write_sets
 from tests.test_horizon_zf1_a1_skeleton_support import (
     consecutive,
     day_number,
@@ -57,7 +58,11 @@ def test_a_valid_config_is_accepted_at_the_edges(tmp_path: Path) -> None:
     assert lock.CLOCK_SLACK_US == 21_600_000_000 and lock.STALE_US == 5_000_000
     assert 86_400_000_000 - 2 * 21_600_000_000 - 5_000_000 == ROOM_US
     make_config(
-        tmp_path, d_z_us=ROOM_US, d_p_us=1, extra_m_offsets_us=(ROOM_US, -ROOM_US), extra_t_offsets_us=(-ROOM_US,)
+        tmp_path,
+        d_z_us=ROOM_US,
+        d_p_by_fee=(("20", 1),),
+        extra_m_offsets_us=(ROOM_US, -ROOM_US),
+        extra_t_offsets_us=(-ROOM_US,),
     )
     make_config(tmp_path, event_rule="side")
     make_config(tmp_path, market_scope="other")
@@ -72,14 +77,26 @@ REFUSALS = [
     ("d_z negative", {"d_z_us": -300_000}, "d_z_us must be a positive int"),
     ("d_z float", {"d_z_us": 300_000.0}, "d_z_us must be a positive int"),
     ("d_z bool", {"d_z_us": True}, "d_z_us must be a positive int"),
-    ("d_p zero", {"d_p_us": 0}, "d_p_us must be a positive int"),
-    ("d_p none", {"d_p_us": None}, "d_p_us must be a positive int"),
+    ("d_p zero", {"d_p_by_fee": (("20", 0),)}, "d_p_by_fee must hold positive int values"),
+    ("d_p negative", {"d_p_by_fee": (("20", -1),)}, "d_p_by_fee must hold positive int values"),
+    ("d_p none", {"d_p_by_fee": None}, r"d_p_by_fee must be a tuple of \(str, int\) pairs"),
+    ("d_p list", {"d_p_by_fee": [("20", 140_000)]}, r"d_p_by_fee must be a tuple of \(str, int\) pairs"),
+    ("d_p bool", {"d_p_by_fee": (("20", True),)}, r"d_p_by_fee must be a tuple of \(str, int\) pairs"),
+    ("d_p key not a str", {"d_p_by_fee": ((20, 140_000),)}, r"d_p_by_fee must be a tuple of \(str, int\) pairs"),
+    ("d_p empty", {"d_p_by_fee": ()}, "d_p_by_fee must not be empty"),
+    ("d_p wrong key", {"d_p_by_fee": (("21", 140_000),)}, "d_p_by_fee must hold exactly the taker P keys"),
+    (
+        "d_p missing a key",
+        {"d_p_by_fee": (("20", 140_000), ("21", 1))},
+        "d_p_by_fee must hold exactly the taker P keys",
+    ),
+    ("d_p above int32", {"d_p_by_fee": (("20", 2**31),)}, "d_p_by_fee holds a value above the int32 range"),
     ("m offsets list", {"extra_m_offsets_us": [1]}, "extra_m_offsets_us must be a tuple of ints"),
     ("m offsets float", {"extra_m_offsets_us": (1.5,)}, "extra_m_offsets_us must be a tuple of ints"),
     ("t offsets list", {"extra_t_offsets_us": [1]}, "extra_t_offsets_us must be a tuple of ints"),
     ("t offsets bool", {"extra_t_offsets_us": (True,)}, "extra_t_offsets_us must be a tuple of ints"),
     ("d_z too large", {"d_z_us": ROOM_US + 1}, "d_z_us holds an offset too large"),
-    ("d_p too large", {"d_p_us": ROOM_US + 1}, "d_p_us holds an offset too large"),
+    ("d_p too large", {"d_p_by_fee": (("20", ROOM_US + 1),)}, "d_p_by_fee holds an offset too large"),
     ("m offset too large", {"extra_m_offsets_us": (ROOM_US + 1,)}, "extra_m_offsets_us holds an offset too large"),
     ("m offset too negative", {"extra_m_offsets_us": (-ROOM_US - 1,)}, "extra_m_offsets_us holds an offset too large"),
     ("t offset too negative", {"extra_t_offsets_us": (-ROOM_US - 1,)}, "extra_t_offsets_us holds an offset too large"),
@@ -116,6 +133,25 @@ REFUSALS = [
 def test_a_config_refuses_each_bad_field_and_names_it(tmp_path: Path, override: dict[str, Any], message: str) -> None:
     with pytest.raises(ValueError, match=message):
         make_config(tmp_path, **override)
+
+
+def test_a_hold_map_of_two_keys_is_accepted_sorted_and_refused_unsorted_repeated_or_with_a_wrong_key(
+    tmp_path: Path,
+) -> None:
+    content = {**DEFAULT_SETS, "taker": {"P": ["20", "21"], "PLUS": ["50"], "ADV": ["7"]}}
+    setup = checks.field_setup(write_sets(tmp_path, content), SPAN_FIRST, "us")
+    base = make_config(tmp_path)
+    good = (("20", 140_000), ("21", 150_000))
+    assert dataclasses.replace(base, setup=setup, d_p_by_fee=good).d_p_by_fee == good
+    assert skeleton.d_p_pairs({"21": 150_000, "20": 140_000}) == good
+    for bad, message in (
+        ((("21", 150_000), ("20", 140_000)), "d_p_by_fee must hold distinct keys sorted by key"),
+        ((("20", 140_000), ("20", 150_000), ("21", 1)), "d_p_by_fee must hold distinct keys sorted by key"),
+        ((("20", 140_000), ("22", 150_000)), "d_p_by_fee must hold exactly the taker P keys"),
+        ((("20", 140_000),), "d_p_by_fee must hold exactly the taker P keys"),
+    ):
+        with pytest.raises(ValueError, match=message):
+            dataclasses.replace(base, setup=setup, d_p_by_fee=bad)
 
 
 def test_an_account_index_of_two_to_the_31_ids_is_refused_before_it_is_sorted_or_copied(tmp_path: Path) -> None:
@@ -392,9 +428,9 @@ def test_a_print_of_the_file_two_days_on_at_exactly_the_slack_before_its_day_equ
 
 
 def test_the_byte_sizes_are_written_out() -> None:
-    assert skeleton.BYTES_PER_PRINT == 67
+    assert skeleton.BYTES_PER_PRINT == 68  # lock draft 25 adds the taker fee position (int8)
     assert skeleton.BYTES_PER_M_UNIT == 44
-    assert skeleton.BYTES_PER_T_UNIT == 43
+    assert skeleton.BYTES_PER_T_UNIT == 48  # lock draft 25 adds the fee position (int8) and the hold (int32)
     assert skeleton.BYTES_PER_QUERY == 17
     assert skeleton.BYTES_PER_MEMBER == 8
     assert skeleton.BYTES_PER_OFFSET == 8
@@ -433,7 +469,7 @@ def test_window_bytes_equals_the_bytes_of_the_arrays_and_the_formula(tmp_path: P
     window = windows[1]
     assert (len(window.prints), len(window.m_units), len(window.t_units), len(window.t_units.members)) == (4, 3, 2, 3)
     assert len(window.m_units.queries) == 3 and len(window.t_units.queries) == 3
-    # 67 x 4 prints, 3 x (44 + 17 x 3) M units, 2 x (51 + 17 x 3) events, 8 for the last offset, 8 x 3 members
-    assert 67 * 4 + 3 * (44 + 17 * 3) + 2 * (51 + 17 * 3) + 8 + 8 * 3 == 789
-    assert skeleton.window_bytes(window) == 789
-    assert array_bytes(window) == 789
+    # 68 x 4 prints, 3 x (44 + 17 x 3) M units, 2 x (56 + 17 x 3) events, 8 for the last offset, 8 x 3 members
+    assert 68 * 4 + 3 * (44 + 17 * 3) + 2 * (56 + 17 * 3) + 8 + 8 * 3 == 803
+    assert skeleton.window_bytes(window) == 803
+    assert array_bytes(window) == 803

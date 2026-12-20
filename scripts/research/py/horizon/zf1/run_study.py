@@ -332,7 +332,13 @@ def _refuse_brackets() -> None:
         raise StudyStop("SPAN_FIRST is not a Monday")
     if not all(_is_number(v) for v in (lock.S_REF, lock.SHARE, lock.RECOVERY_M, lock.RECOVERY_T)):
         raise StudyStop("a figure of the lock is not a finite number")
-    if not all(isinstance(v, int) and not isinstance(v, bool) and v > 0 for v in (lock.D_Z, lock.D_P)):
+    # Rule 6 of lock draft 25: `D_P` is a filled map of taker fee key to hold (`lock.hold_problems()` above names no
+    # disagreement of it with rule 6 or with the taker `P` set), and `D_Z` a positive integer.
+    if not (isinstance(lock.D_Z, int) and not isinstance(lock.D_Z, bool) and lock.D_Z > 0):
+        raise StudyStop("a hold of the lock is not a positive integer")
+    if not isinstance(lock.D_P, dict) or not lock.D_P:
+        raise StudyStop("the hold map D_P of the lock is not a filled map")
+    if not all(isinstance(v, int) and not isinstance(v, bool) and v > 0 for v in lock.D_P.values()):
         raise StudyStop("a hold of the lock is not a positive integer")
 
 
@@ -500,7 +506,7 @@ def _refusals(args: argparse.Namespace, state: _State) -> _Frozen:
         days=days,
         event_rule=lock.TAKER_EVENT_RULE,
         d_z_us=lock.D_Z,
-        d_p_us=lock.D_P,
+        d_p_by_fee=lock.D_P,
         clock_column=lock.CLOCK_COLUMN,
         clock_unit=lock.CLOCK_UNIT,
         maker_fee_column=lock.MAKER_FEE_COLUMN,
@@ -798,22 +804,24 @@ def _write_once(target: Path, raw: bytes) -> None:
 def _study(args: argparse.Namespace, state: _State, frozen: _Frozen) -> int:
     inner = frozen.inner
     registered = tuple(lock.REGISTERED_LEGS)
+    assert lock.D_P is not None
+    d_p_pairs = skeleton.d_p_pairs(lock.D_P)
     state.stage = ACCOUNTS
     provisional = report.build_specs(
         registered_legs=registered,
         d_z_us=lock.D_Z,
-        d_p_us=lock.D_P,
+        d_p_by_fee=d_p_pairs,
         span_first=lock.SPAN_FIRST,
         excluded_codes={leg: {fields.Z: frozenset(), fields.P: frozenset()} for leg in registered},
     )
-    extra_m, extra_t = report.view_offsets(provisional, d_z_us=lock.D_Z, d_p_us=lock.D_P)
+    extra_m, extra_t = report.view_offsets(provisional, d_z_us=lock.D_Z, d_p_by_fee=d_p_pairs)
     base = skeleton.SkeletonConfig(
         columns=frozen.columns,
         setup=frozen.setup,
         excluded_months=tuple(lock.EXCLUDED_MONTHS),
         event_rule=lock.TAKER_EVENT_RULE,
         d_z_us=lock.D_Z,
-        d_p_us=lock.D_P,
+        d_p_by_fee=d_p_pairs,
         extra_m_offsets_us=extra_m,
         extra_t_offsets_us=extra_t,
         account_index=None,
@@ -854,11 +862,11 @@ def _study(args: argparse.Namespace, state: _State, frozen: _Frozen) -> int:
     specs = report.build_specs(
         registered_legs=registered,
         d_z_us=lock.D_Z,
-        d_p_us=lock.D_P,
+        d_p_by_fee=d_p_pairs,
         span_first=lock.SPAN_FIRST,
         excluded_codes=codes,
     )
-    if report.view_offsets(specs, d_z_us=lock.D_Z, d_p_us=lock.D_P) != (extra_m, extra_t):
+    if report.view_offsets(specs, d_z_us=lock.D_Z, d_p_by_fee=d_p_pairs) != (extra_m, extra_t):
         raise StudyStop("the offsets of the final specs differ from the provisional ones")
     priced = _priced_passes(frozen, config, pass1, specs, eligible)
     assert priced.first.sums is not None
@@ -891,7 +899,8 @@ def _study(args: argparse.Namespace, state: _State, frozen: _Frozen) -> int:
         symbols={i: frozen.symbols[i] for i in frozen.perp_ids},
         non_crypto=lock.NON_CRYPTO,
         account_counts=pass1.accounts,
-        holds={report.HOLD_Z: lock.D_Z, report.HOLD_P: lock.D_P, report.HOLD_OTHER: lock.OTHER_CLASS_HOLD_US},
+        holds={report.HOLD_Z: lock.D_Z, report.HOLD_P: dict(lock.D_P), report.HOLD_OTHER: lock.OTHER_CLASS_HOLD_US},
+        d_p_by_fee=d_p_pairs,
         excluded_months=config.excluded_months,
     )
     state.stage = RENDER

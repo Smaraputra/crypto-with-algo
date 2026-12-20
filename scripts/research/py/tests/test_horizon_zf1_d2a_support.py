@@ -19,6 +19,8 @@ from tests.test_horizon_zf1_b_support import make_sums, row
 
 D_Z = 300_000
 D_P = 140_000
+D_P_KEY = "200"  # the one taker fee key of class P of these tests (the report reads the hold map, not the sets file)
+D_P_BY_FEE = ((D_P_KEY, D_P),)
 SPAN_FIRST = dt.date(2025, 1, 20)  # a Monday
 S_REF = 1.5
 SHARE = 0.10 / S_REF
@@ -147,7 +149,8 @@ class Setup:
     view_sums: dict[str, accumulate.SpecSums]
     eligible: dict[tuple[int, int], float]
     s_kv: dict[tuple[int, int], float]
-    holds: dict[str, int]
+    holds: dict[str, Any]
+    d_p_by_fee: tuple[tuple[str, int], ...]
 
     @property
     def kept(self) -> np.ndarray:
@@ -170,6 +173,7 @@ class Setup:
             "non_crypto": NON_CRYPTO,
             "account_counts": self.counts,
             "holds": self.holds,
+            "d_p_by_fee": self.d_p_by_fee,
             "excluded_months": (),
         }
         args.update(override)
@@ -190,7 +194,7 @@ def make_setup(
     specs = report.build_specs(
         registered_legs=legs,
         d_z_us=d_z,
-        d_p_us=d_p,
+        d_p_by_fee=((D_P_KEY, d_p),),
         span_first=SPAN_FIRST,
         excluded_codes={leg: report.largest_codes(held, leg) for leg in legs},
     )
@@ -204,7 +208,8 @@ def make_setup(
         view_sums=make_view_sums(specs),
         eligible=eligible,
         s_kv=s_kv,
-        holds={"D_Z": d_z, "D_P": d_p, "OTHER": lock.OTHER_CLASS_HOLD_US},
+        holds={"D_Z": d_z, "D_P": {D_P_KEY: d_p}, "OTHER": lock.OTHER_CLASS_HOLD_US},
+        d_p_by_fee=((D_P_KEY, d_p),),
     )
 
 

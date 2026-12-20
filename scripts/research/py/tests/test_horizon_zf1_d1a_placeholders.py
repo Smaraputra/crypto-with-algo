@@ -1,5 +1,5 @@
 """Tests of `lock.placeholder_problems` (Part D1a): the square brackets of the text to sign that are placeholders still
-to fill, against the text as it stands (draft 16)."""
+to fill, against the text as it stands (draft 25)."""
 
 from __future__ import annotations
 
@@ -11,36 +11,23 @@ from horizon.zf1 import lock
 
 PLAIN_WORDS = "plain words"
 
-# The 26 placeholders of lock draft 16, in order of position (gate 222 counted 33 brackets in all and 7 exceptions).
+# The 13 placeholders of lock draft 25, in order of position (gate 274 counted 21 brackets in all and 8 exceptions).
 FLAGGED = (
-    "[a Monday, from C2]",
-    "[months from C4 and C7, or NONE]",
-    "[market ids with their symbols, from C5]",
-    "[transaction_time in integer microseconds, from C4]",
-    "[unit, from C4]",
-    "[maker fee column name, C1]",
-    "[taker fee column name, C1]",
-    "[PREMIUM_MAKER set, C2]",
-    "[PREMIUM_TAKER set, C2]",
-    "[PLUS set, C2]",
-    "[ADV set, C2]",
-    "[bps, from C11]",
-    "[number, from C11]",
-    "[C6: kept as written, or market, taker account, side and x]",
-    "[C10: kept as documented, or the dated values C10 finds]",
-    "[M and T, or M alone, or T alone, from C4 and C8]",
+    "[from the rerun of C11 on the judged weeks of this draft]",
+    "[from the rerun of C11]",
+    "[M and T, or M alone, or T alone, from C8]",
     "[from the dry run]",
     "[from the dry run]",
     "[from the dry run]",
     "[from the dry run]",
     "[tag and image id]",
     "[cap]",
+    "[from their logs]",
     "[path]",
     "[output path]",
-    "[from C8]",
-    "[the lead's own, see section 6 of the draft for a proposal]",
+    "[from the rerun of C8]",
 )
-EXCEPTIONS = ("[-CLIP, CLIP]", "[x_e - 2D, x_e - D]", "[seed, market_id]", "[U_v]")
+EXCEPTIONS = ("[-CLIP, CLIP]", "[x_e - 2D, x_e - D]", "[seed, market_id]", "[U_v]", "[-0.02, 0.08]")
 
 
 def text() -> str:
@@ -55,19 +42,20 @@ def filled(doc: str) -> str:
     return doc
 
 
-def test_the_text_as_it_stands_holds_exactly_the_26_placeholders_in_order() -> None:
+def test_the_text_as_it_stands_holds_exactly_the_13_placeholders_in_order() -> None:
     assert lock.placeholder_problems() == FLAGGED
     assert lock.placeholder_problems(text()) == FLAGGED
-    assert len(FLAGGED) == 26
+    assert len(FLAGGED) == 13
 
 
-def test_the_text_holds_33_brackets_and_seven_of_them_are_the_exceptions() -> None:
+def test_the_text_holds_21_brackets_and_eight_of_them_are_the_exceptions() -> None:
     every = re.findall(r"\[[^\[\]]*\]", text())
-    assert len(every) == 33
+    assert len(every) == 21
     assert [form for form in every if form not in FLAGGED] == [
         "[-CLIP, CLIP]",
         "[-CLIP, CLIP]",
         "[U_v]",
+        "[-0.02, 0.08]",
         "[x_e - 2D, x_e - D]",
         "[-CLIP, CLIP]",
         "[-CLIP, CLIP]",
@@ -91,8 +79,8 @@ def test_a_text_with_every_flagged_placeholder_replaced_by_plain_words_has_no_pr
         assert form in replaced, form
 
 
-def test_the_four_forms_of_the_text_that_are_not_placeholders_are_kept() -> None:
-    sample = "`[-CLIP, CLIP]` and [x_e - 2D, x_e - D] and ([seed, market_id]) and E[U_v] = 0"
+def test_the_five_forms_of_the_text_that_are_not_placeholders_are_kept() -> None:
+    sample = "`[-CLIP, CLIP]` and [x_e - 2D, x_e - D] and ([seed, market_id]) and E[U_v] = 0 and `[-0.02, 0.08]`"
     assert lock.placeholder_problems(sample) == ()
 
 

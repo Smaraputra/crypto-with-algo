@@ -1,4 +1,4 @@
-"""The return-free skeleton of horizon-zf1 (lock draft 16, rules 2 to 7 and 9, Part A1a): day files in, prints, units of
+"""The return-free skeleton of horizon-zf1 (lock draft 25, rules 2 to 7 and 9, Part A1a): day files in, prints, units of
 both legs and reference queries out, with no price, no size and no amount anywhere.
 
 This is the ONE shared driver for density (Part A2), the dry run (Part C) and the run (Part D2). It reads each day file
@@ -44,11 +44,16 @@ PER ROW GROUP, in this order. Each later count and drop takes a row under the fi
 8. Per remaining print the arrays of `Prints`: market int32 (a market id outside the int32 range stops the pass before
    any cast, # CHOICE: only the remaining prints are judged), id int64, x int64 microseconds, side int8, maker and taker
    class int8, maker and taker account int64, maker and taker code int32, taker order id int64 (0 where null under the
-   rule `"side"`), file day int32 and block time int64 milliseconds.
+   rule `"side"`), file day int32, block time int64 milliseconds and the taker fee position int8 (rule 6 of lock draft
+   25: the position of the print's taker fee key in `SkeletonConfig.d_p_by_fee`, -1 for a key that has no hold). A print
+   of class `P` must have a position and no other print may (else a DataError with a count).
 A keyed count of zero is not written: a month or a key that nothing hit is absent from `SkeletonCounts` and from
 `as_dict`. Two exceptions: `as_dict` writes all three kinds of `events_mixed` (`both`, `class`, `side`), zeros included,
 for every month that has a mixed event, and it writes the scalars `files_read` and the `print_filter` counts
-(`rows_read`, `rows_dropped_market`, `rows_not_trade`, `rows_equal_accounts`) whatever their value.
+(`rows_read`, `rows_dropped_market`, `rows_not_trade`, `rows_equal_accounts`) whatever their value. Rule 6 adds two
+counts of the owned judged events of a centre file, by month: `events_p_by_fee` (the events of class `P` by the fee key
+of their first-match print) and `events_p_fee_mixed` (the events whose prints carry two or more distinct taker fee keys
+of class `P`, taking the hold of the first match).
 
 WINDOWS. `walk` reads the files of the day list in date order. At the window of day D it holds the prints of D-1, D and
 D+1 (the files of the list only, so the first and last windows hold two, and no day outside the list is opened). A file
@@ -60,49 +65,64 @@ twice stops the pass.
 
 MEMORY (bytes, `P` the prints of the three files of the window, `n` the prints of the centre file, `E` its taker events,
 `M` the prints of those events, `K_m` and `K_t` the numbers of distinct query offsets of leg M and leg T):
-- a print of a file holds 67 bytes: market 4, id 8, x 8, side 1, two classes 2, two accounts 16, two codes 8, taker
-  order 8, file day 4, block time 8. The cache holds 67 x P at most.
-- the window holds a sorted copy of the prints, 67 x P, built field by field (one transient field of 8 x P), plus the
+- a print of a file holds 68 bytes: market 4, id 8, x 8, side 1, two classes 2, two accounts 16, two codes 8, taker
+  order 8, file day 4, block time 8, taker fee position 1 (draft 25: it was 67). The cache holds 68 x P at most.
+- the window holds a sorted copy of the prints, 68 x P, built field by field (one transient field of 8 x P), plus the
   sort order and the duplicate-check order (16 x P while building). The side lookup of the queries holds the full
   lexsort order (8 x P) and the gathered x copies (8 x P), and while it is built its local market and side copies
   (5 x P) are alive too, so its peak is 21 x P, and it keeps 16 x P until the window is built.
 - a unit of leg M holds 44 bytes (print index 8, market 4, x 8, side 1, class 1, code 4, file day 4, minute 8, week 4,
-  judged 1, counter class 1) and 17 bytes per query offset (defined 1, `a` index 8, `b` index 8). A taker event holds 43
-  bytes, 8 bytes of offset into `members`, 8 bytes per member and 17 bytes per query offset, and `member_offsets` holds
+  judged 1, counter class 1) and 17 bytes per query offset (defined 1, `a` index 8, `b` index 8). A taker event holds 48
+  bytes (the 43 of a leg M unit without the counter class, the fee position `fee_p` 1 and the hold `hold_p` 4: it was
+  43), 8 bytes of offset into `members`, 8 bytes per member and 17 bytes per query offset, and `member_offsets` holds
   one more entry than there are events (a constant 8).
+- rule 6 of draft 25 asks leg T for one query per distinct premium hold (eight, since the flat fee 200 and the tier 210
+  share 150 ms) beside `-D_Z`: the query count `K_t` of the density pass and the dry run grows from 2 plus the extras
+  to 9 plus the extras. In the passes of the run the extras of leg T grow from `{-600 ms, -280 ms, -1 us}` to
+  `{-600, -400, -390, -380, -360, -340, -320, -280 ms, -1 us}` (the `-2 x hold` that `T.before_hold` needs, of which
+  `-300 ms` is `-D_Z`), so `K_t` goes from 5 to 18 and the window holds `13 x 17 = 221` bytes more per event. Together
+  with the 5 bytes per event of `fee_p` and `hold_p` and the 1 byte per print of the fee position, in the cache and in
+  the window, that is the whole of the change (the transient of the resolution of a query at an own hold is in
+  `accumulate.py`).
 - the peak is the larger of two phases, and it holds when `visit` keeps no reference to the window (`walk` itself does
   not bind it, so the previous window is freed before the next file is read). It is an estimate traced from the code,
   not a measurement: the workspace of numpy's sorts and the transient of `_query_offset` (about 42 to 50 bytes per unit
   of the largest market segment of a leg) are not in it.
   READ PHASE: the cache of the other files plus the transient of one file read, which is the sink parts plus the
-  `np.concatenate` of `Prints`, 2 x 67 x n_file, plus two Arrow row groups (the one `_read_file` holds while
+  `np.concatenate` of `Prints`, 2 x 68 x n_file, plus two Arrow row groups (the one `_read_file` holds while
   `data.read_day` reads the next) and the per-row-group arrays of `_read_group`, which the READ GROUP paragraph counts.
-  BUILD PHASE: the cache 67 x P, the sorted copy 67 x P, the sort and duplicate-check orders 16 x P, one field transient
+  BUILD PHASE: the cache 68 x P, the sorted copy 68 x P, the sort and duplicate-check orders 16 x P, one field transient
   8 x P (these two groups are alive one after the other), then the lookup at its peak of 21 x P, the units, their
   queries and members, the window index that `_build_window` keeps while the units are built (8 x n) and the copy of
-  the event representatives during the leg T queries (8 x E): `134 x P + 21 x P + n x (52 + 17 x K_m) + E x (59 + 17 x
-  K_t) + 8 x M`, plus the transient of the taker-event grouping, `47 x P + 25 x E_w + 66 x E + 24 x M`, `E_w` being the
-  taker events of the three files of the window (at most P, so at most `72 x P + 66 x E + 24 x M`). The 47 x P is that
-  of the rule `"side"` (39 x P under `"order"`), and up to 3 x P of boolean temporaries come on top of it.
-- the part the window keeps for `visit` is `67 x P + n x (44 + 17 x K_m) + E x (51 + 17 x K_t) + 8 x M + 8` (the
+  the event representatives during the leg T queries (8 x E): `136 x P + 21 x P + n x (52 + 17 x K_m) + E x (64 + 17 x
+  K_t) + 8 x M` (it was 134 x P and 59 x E), plus the transient of the taker-event grouping, `49 x P + 31 x E_w + 66 x E
+  + 24 x M`, `E_w` being the taker events of the three files of the window (at most P, so at most `80 x P + 66 x E + 24
+  x M`). The 49 x P is that of the rule `"side"` (41 x P under `"order"`) and counts the fee-position array of the
+  window and its masked copy (2 x P, new), the 31 x E_w counts the two `reduceat` results and the boolean temporaries
+  of the fee-mixed flag (6 x E_w, new), and up to 3 x P of boolean temporaries come on top of it. The expression of
+  `hold_p` in `_build_window` (the clamped position, the gathered holds, the mask and the `where` result) is a
+  transient of about 10 x E, freed before the leg T queries are built, and below the stated peak.
+- the part the window keeps for `visit` is `68 x P + n x (44 + 17 x K_m) + E x (56 + 17 x K_t) + 8 x M + 8` (the
   function `window_bytes` states it and a test equals it to the bytes of the arrays), while the cache holds a further
-  67 x P. The lead checks the estimate against the largest per-file row count of check C1 and `MEMORY_CAP` before Part
+  68 x P. The lead checks the estimate against the largest per-file row count of check C1 and `MEMORY_CAP` before Part
   A2's first server pass, and compares it with the peak that pass measures.
 - READ GROUP, the arrays that `_read_group` holds for one row group (traced from the code, not a measurement). `N` is
   the rows of the row group, `K` its rows of the scope (`N` in the scope `"perp"`), `T` its trade rows of the scope, `n`
   the prints it keeps and `R` the bytes of one row of the 12 columns of the table (8 for an int64 column, 4 plus the
   string length for `trade_type`, a fee column at its own width). The numpy arrays stay alive until the function
   returns, so its fixed bytes are, with `T` and `n` at most `K`:
-  `14 x N + 111 x T + 76 x n` in the scope `"perp"` (the `14 x N` is market 8 and the null, trade, perp, other,
-  trade-row and keep masks; the `111 x T` is the arrays of the trade rows: the market, block time, id, the two account
+  `14 x N + 112 x T + 77 x n` in the scope `"perp"` (the `14 x N` is market 8 and the null, trade, perp, other,
+  trade-row and keep masks; the `112 x T` is the arrays of the trade rows: the market, block time, id, the two account
   ids, the two order ids and the taker order 8 each and their null masks, the flag and the kept mask, the event clock
-  11, the two class arrays 16, the last fee index 8 and four masks; the `76 x n` is the kept market 8, the maker and
-  taker accounts 16, the `outside` mask 1 and the 51 new bytes per print of the arrays handed to `sink`, of which
-  67 x n stay there), and
-  `12 x N + 13 x K + 111 x T + 76 x n` in the scope `"other"` (the cut mask, then the scope's own copies of the market,
-  trade, in-scope, other, trade-row and keep arrays). With `T` and `n` equal to `N` this is about 201 x N bytes.
+  11, the two class arrays 16, the last fee index 8, the taker fee position 1 (new, it was 111) and four masks; the
+  `77 x n` is the kept market 8, the maker and taker accounts 16, the `outside` mask 1 and the 52 new bytes per print of
+  the arrays handed to `sink` (51 and the fee position), of which 68 x n stay there), and
+  `12 x N + 13 x K + 112 x T + 77 x n` in the scope `"other"` (the cut mask, then the scope's own copies of the market,
+  trade, in-scope, other, trade-row and keep arrays). With `T` and `n` equal to `N` this is about 203 x N bytes.
   The transients of single statements are below that end value: `data.filter_prints`, called twice one after the other,
-  needs about 60 x K inside `np.unique` and the object label arrays, and `fields.fee_class_encoded` about 40 x T.
+  needs about 60 x K inside `np.unique` and the object label arrays, `fields.fee_class_encoded` about 40 x T and
+  `_fee_positions` about 16 x T, and the class agreement check of rule 6 gathers `classes["taker"][remaining]` (int64)
+  and `taker_fee_p[remaining]` with their two comparison masks, about 12 x n while it runs (gate 275 note 7).
   The variable-width Arrow terms, per scope, that come on top:
   - in the scope `"other"` only, the whole-table filter copy `table.filter` of the rows of the scope, `R x K` bytes
     (`trade_type` strings included, 4 bytes of offset and the string per row), alive until the function returns;
@@ -178,6 +198,9 @@ PRINT_DTYPES = {
     "taker_order": np.dtype(np.int64),
     "file_day": np.dtype(np.int32),
     "block_ms": np.dtype(np.int64),
+    # rule 6 of lock draft 25: the position of the print's taker fee key in `SkeletonConfig.d_p_by_fee` (its stored
+    # order), -1 when the key is null or not a key of that map (so for PLUS, ADV, OTHER and zero keys)
+    "taker_fee_p": np.dtype(np.int8),
 }
 UNIT_DTYPES = {
     "print_index": np.dtype(np.int64),
@@ -192,10 +215,16 @@ UNIT_DTYPES = {
     "week": np.dtype(np.int32),
     "judged": np.dtype(np.bool_),
 }
+# The two arrays that leg T's units hold beyond leg M's: the fee position of the first-match print and its hold.
+T_FEE_P_DTYPE = np.dtype(np.int8)
+T_HOLD_P_DTYPE = np.dtype(np.int32)
 QUERY_DTYPES = {"defined": np.dtype(np.bool_), "a_index": np.dtype(np.int64), "b_index": np.dtype(np.int64)}
 BYTES_PER_PRINT = sum(d.itemsize for d in PRINT_DTYPES.values())
 BYTES_PER_M_UNIT = sum(d.itemsize for d in UNIT_DTYPES.values())
-BYTES_PER_T_UNIT = BYTES_PER_M_UNIT - UNIT_DTYPES["counter_cls"].itemsize
+# A taker event holds the unit arrays of leg M but the counter class, plus `fee_p` (int8) and `hold_p` (int32).
+BYTES_PER_T_UNIT = (
+    BYTES_PER_M_UNIT - UNIT_DTYPES["counter_cls"].itemsize + T_FEE_P_DTYPE.itemsize + T_HOLD_P_DTYPE.itemsize
+)
 BYTES_PER_QUERY = sum(d.itemsize for d in QUERY_DTYPES.values())
 BYTES_PER_MEMBER = np.dtype(np.int64).itemsize
 BYTES_PER_OFFSET = np.dtype(np.int64).itemsize
@@ -210,14 +239,18 @@ def _is_int(value: Any) -> bool:
 
 @dataclass(frozen=True, eq=False)
 class SkeletonConfig:
-    """The arguments of a pass, every one required. `__post_init__` refuses with a ValueError that names the field."""
+    """The arguments of a pass, every one required. `__post_init__` refuses with a ValueError that names the field.
+
+    `d_p_by_fee` is rule 6 of lock draft 25: the premium taker hold in microseconds of each taker fee key of class `P`,
+    as pairs `(key, hold)` sorted by key (`d_p_pairs` builds them from a mapping), and its keys are exactly the taker
+    `P` keys of `setup.sets`."""
 
     columns: checks.Columns
     setup: checks.FieldSetup
     excluded_months: tuple[str, ...]
     event_rule: str
     d_z_us: int
-    d_p_us: int
+    d_p_by_fee: tuple[tuple[str, int], ...]
     extra_m_offsets_us: tuple[int, ...]
     extra_t_offsets_us: tuple[int, ...]
     account_index: np.ndarray | None
@@ -226,10 +259,30 @@ class SkeletonConfig:
     def __post_init__(self) -> None:
         if self.event_rule not in lock.EVENT_RULES:
             raise ValueError(f"event_rule must be one of {', '.join(lock.EVENT_RULES)}")
-        for name in ("d_z_us", "d_p_us"):
-            value = getattr(self, name)
-            if not _is_int(value) or value <= 0:
-                raise ValueError(f"{name} must be a positive int")
+        if not _is_int(self.d_z_us) or self.d_z_us <= 0:
+            raise ValueError("d_z_us must be a positive int")
+        pairs = self.d_p_by_fee
+        if not (
+            isinstance(pairs, tuple)
+            and all(isinstance(p, tuple) and len(p) == 2 and isinstance(p[0], str) and _is_int(p[1]) for p in pairs)
+        ):
+            raise ValueError("d_p_by_fee must be a tuple of (str, int) pairs")
+        if len(pairs) == 0:
+            raise ValueError("d_p_by_fee must not be empty")
+        # The position is an int8: the values 0 to the maximum name a pair and -1 names none, so the maximum plus one
+        # pairs fit (Codex 8).
+        if len(pairs) > np.iinfo(PRINT_DTYPES["taker_fee_p"]).max + 1:
+            raise ValueError("d_p_by_fee holds more pairs than the positions 0 to 127 of an int8 can name")
+        keys = [key for key, _hold in pairs]
+        if any(later <= earlier for earlier, later in zip(keys, keys[1:], strict=False)):
+            raise ValueError("d_p_by_fee must hold distinct keys sorted by key")
+        if any(hold <= 0 for _key, hold in pairs):
+            raise ValueError("d_p_by_fee must hold positive int values")
+        # CHOICE: the keys are those of the taker class `P` of the sets the config holds (rule 6: "every value of the
+        # taker set of class P has a hold, and no other value has one"), read from `FeeSets.members` as the class code
+        # of a print is read from `FeeSets.lookup`.
+        if set(keys) != set(self.setup.sets.members["taker"].get("P", ())):
+            raise ValueError("d_p_by_fee must hold exactly the taker P keys of the sets")
         for name in ("extra_m_offsets_us", "extra_t_offsets_us"):
             offsets = getattr(self, name)
             if not isinstance(offsets, tuple) or not all(_is_int(o) for o in offsets):
@@ -239,12 +292,16 @@ class SkeletonConfig:
         room = fields.US_PER_DAY - 2 * lock.CLOCK_SLACK_US - lock.STALE_US
         for name, size in (
             ("d_z_us", self.d_z_us),
-            ("d_p_us", self.d_p_us),
+            *(("d_p_by_fee", hold) for _key, hold in pairs),
             *(("extra_m_offsets_us", abs(o)) for o in self.extra_m_offsets_us),
             *(("extra_t_offsets_us", abs(o)) for o in self.extra_t_offsets_us),
         ):
             if size > room:
                 raise ValueError(f"{name} holds an offset too large for the three-file window")
+        # CHOICE: `TUnits.hold_p` is int32, so a hold above the int32 range is refused here although the window room
+        # (about 43 x 10^9 microseconds) would allow it. The documented holds are at most 200,000.
+        if any(hold > INT32_MAX for _key, hold in pairs):
+            raise ValueError("d_p_by_fee holds a value above the int32 range")
         # CHOICE: the months are a tuple (a frozen config cannot normalise a list), each checked as `spread._excluded`
         # checks it, which is a DataError.
         if not isinstance(self.excluded_months, tuple):
@@ -277,6 +334,18 @@ def read_columns(columns: checks.Columns) -> list[str]:
     return [*FIELD_COLUMNS, columns.clock, columns.maker_fee, columns.taker_fee]
 
 
+def d_p_pairs(mapping: Mapping[str, int]) -> tuple[tuple[str, int], ...]:
+    """A mapping from taker fee key to premium hold in microseconds, as the sorted pairs that
+    `SkeletonConfig.d_p_by_fee` holds."""
+    return tuple(sorted((key, hold) for key, hold in mapping.items()))
+
+
+def p_holds_us(config: SkeletonConfig) -> np.ndarray:
+    """The holds of `config.d_p_by_fee`, in pair order, as int32: the entry at position `taker_fee_p` of a print is the
+    hold of its taker fee key."""
+    return np.array([hold for _key, hold in config.d_p_by_fee], dtype=T_HOLD_P_DTYPE)
+
+
 # ---------------------------------------------------------------- the arrays
 
 
@@ -297,6 +366,7 @@ class Prints:
     taker_order: np.ndarray
     file_day: np.ndarray
     block_ms: np.ndarray
+    taker_fee_p: np.ndarray
 
     def __len__(self) -> int:
         return len(self.id)
@@ -341,7 +411,12 @@ class TUnits:
     print). `print_index` is that print, `cls` the taker class and `code` the taker's account code. `members` holds the
     window indices of the prints of every event, one flat array in event order and, within an event, in id order, and
     `member_offsets` (one more entry than there are events) cuts it: event k owns `members[member_offsets[k]:
-    member_offsets[k + 1]]`. # CHOICE: one flat array with offsets, so no per-event array is allocated."""
+    member_offsets[k + 1]]`. # CHOICE: one flat array with offsets, so no per-event array is allocated.
+
+    `fee_p` is the position, in `SkeletonConfig.d_p_by_fee`, of the taker fee key of the event's first-match print (the
+    print of `print_index`), -1 when that print is not of class `P`. `hold_p` is the hold in microseconds of that key
+    (`p_holds_us`), 0 where `fee_p` is -1, so an event whose first-match print is of class `Z` has `hold_p == 0`
+    whatever its later prints carry (rule 6 of lock draft 25)."""
 
     print_index: np.ndarray
     market: np.ndarray
@@ -353,6 +428,8 @@ class TUnits:
     minute: np.ndarray
     week: np.ndarray
     judged: np.ndarray
+    fee_p: np.ndarray
+    hold_p: np.ndarray
     members: np.ndarray
     member_offsets: np.ndarray
     queries: Mapping[int, Query]
@@ -413,6 +490,19 @@ class SkeletonCounts:
     x_after_hard_last: dict[str, Counter[str]] = field(default_factory=dict)
     prints_kept: Counter[str] = field(default_factory=Counter)
     events_mixed: dict[str, Counter[str]] = field(default_factory=dict)
+    # Rule 6 of lock draft 25. CHOICE: both counts are over the OWNED events whose unit is JUDGED (rule 2 item 2),
+    # keyed by the month of the centre file, while rule 6 says "events": a count of every owned event would put
+    # reference-only files and excluded months in a record whose other figures are judged. The lead reads
+    # `events_p_by_fee[month]["200"] > 0` for a judged month as row C10's "a flat value on a judged day". A key or a
+    # month that nothing hit is absent (a zero count is never written), so the keys of `events_p_by_fee` are the fee
+    # keys that were seen, not every key of the hold map. An absent "200" shows no flat value on a judged day only when
+    # that month's `events_p_fee_mixed` is 0: each event's prints then carry one class P key, so the first-match key is
+    # every key of the event. With mixed events in the month, a "200" on a later print of such an event is not counted
+    # here, the question stays open for those events and is reported to the owner (gate 275, Codex 1).
+    # month, then fee key of the first-match print, then the owned judged events whose first-match print is of class P
+    events_p_by_fee: dict[str, Counter[str]] = field(default_factory=dict)
+    # month, then the owned judged events whose prints carry two or more distinct taker fee keys of class P
+    events_p_fee_mixed: Counter[str] = field(default_factory=Counter)
 
     def as_dict(self) -> dict[str, Any]:
         """JSON-ready: every key a string, every count a Python int, keys sorted."""
@@ -434,6 +524,8 @@ class SkeletonCounts:
                 month: {kind: int(self.events_mixed[month][kind]) for kind in MIXED_KINDS}
                 for month in sorted(self.events_mixed)
             },
+            "events_p_by_fee": _sorted_nested(self.events_p_by_fee),
+            "events_p_fee_mixed": _sorted_flat(self.events_p_fee_mixed),
         }
 
 
@@ -524,6 +616,16 @@ def _codes(ids: np.ndarray, index: np.ndarray | None, label: str) -> np.ndarray:
     return position.astype(np.int32)
 
 
+def _fee_positions(keys: Sequence[str | None], index: np.ndarray, pairs: tuple[tuple[str, int], ...]) -> np.ndarray:
+    """`taker_fee_p` of each row of a fee column given as its distinct value keys and, per row, the index of its key (-1
+    for a null): the position of the row's key in `pairs` (the stored order of `SkeletonConfig.d_p_by_fee`), -1 when
+    the key is null or not a key of the map. The position of each distinct key is found once."""
+    position = {key: i for i, (key, _hold) in enumerate(pairs)}
+    lookup = np.array([position.get(k, -1) if k is not None else -1 for k in keys] + [-1], dtype=np.int64)
+    safe = np.where(index < 0, len(lookup) - 1, index)
+    return lookup[safe].astype(PRINT_DTYPES["taker_fee_p"])
+
+
 def _read_group(table: pa.Table, ctx: _Context, counts: SkeletonCounts, sink: dict[str, list[np.ndarray]]) -> None:
     """Steps 1 to 8 on one row group."""
     config, label, month = ctx.config, ctx.label, ctx.month
@@ -569,12 +671,15 @@ def _read_group(table: pa.Table, ctx: _Context, counts: SkeletonCounts, sink: di
     _required_stop(ctx, id_null, flag_null, order_null)
     clock = checks.read_event_clock(t, config.columns.clock, config.setup.clock_unit, block_ms, label)
     classes: dict[str, np.ndarray] = {}
+    taker_fee_p = np.zeros(0, dtype=PRINT_DTYPES["taker_fee_p"])
     for role, column in (("maker", config.columns.maker_fee), ("taker", config.columns.taker_fee)):
         with data.arrow_guard(label, f"reading the {role} fee column"):
             keys, index = checks.fee_keys(t.column(column))
         classes[role] = fields.fee_class_encoded(
             keys, index, role, config.setup.sets, clock.x_us, clock.missing, ctx.day, config.setup.span_first
         )
+        if role == "taker":
+            taker_fee_p = _fee_positions(keys, index, config.d_p_by_fee)
     missing = kept & clock.missing
     late = kept & ~clock.missing & (clock.x_us >= fields.NOTHING_FROM_US)
     remaining = kept & ~clock.missing & ~late
@@ -602,6 +707,14 @@ def _read_group(table: pa.Table, ctx: _Context, counts: SkeletonCounts, sink: di
         raise DataError(
             f"{label}: {int(outside.sum())} print(s) with a market id outside the int32 range, the read stops"
         )
+    # Rule 6 of lock draft 25: a print is of class P exactly when its taker fee key has a hold. Both come from the same
+    # sets, so this is a guard against a config and a sets file that disagree. MEMORY: the gather of
+    # `classes["taker"][remaining]` (int64) and the two masks are a transient of about 12 x n (the MEMORY section).
+    disagree = (classes["taker"][remaining] == fields.P) != (taker_fee_p[remaining] >= 0)
+    if disagree.any():
+        raise DataError(
+            f"{label}: {int(disagree.sum())} print(s) whose taker fee class and taker fee hold disagree, the read stops"
+        )
     ask_account, _ = data.int_column(t, "ask_account_id", label)
     bid_account, _ = data.int_column(t, "bid_account_id", label)
     maker_account, taker_account = fields.maker_taker(is_ask[remaining], ask_account[remaining], bid_account[remaining])
@@ -620,6 +733,7 @@ def _read_group(table: pa.Table, ctx: _Context, counts: SkeletonCounts, sink: di
         "taker_order": np.where(order_null, 0, taker_order)[remaining],
         "file_day": np.full(n, fields.day_number(ctx.day), dtype=np.int32),
         "block_ms": block_ms[remaining],
+        "taker_fee_p": taker_fee_p[remaining],
     }
     for name, values in arrays.items():
         sink[name].append(values.astype(PRINT_DTYPES[name], copy=False))
@@ -761,14 +875,16 @@ def _unit_arrays(prints: Prints, index: np.ndarray, day: dt.date, config: Skelet
 
 def _taker_events(
     prints: Prints, centre: int, rule: str, counts: SkeletonCounts, month: str
-) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
     """The taker events of the centre file: (window index of the smallest-id print of each, in `(market, x, id)` order
-    of that print, the flat members, the offsets into it). Events whose smallest-id print lies in another file belong
-    to that file's window and are left out. The mixed events of the file are added to `counts`."""
+    of that print, the flat members, the offsets into it, and per event whether its prints carry two or more distinct
+    taker fee keys of class `P`). Events whose smallest-id print lies in another file belong to that file's window and
+    are left out. The mixed events of the file are added to `counts`."""
     empty = np.zeros(0, dtype=np.int64)
+    no_flags = np.zeros(0, dtype=bool)
     n = len(prints)
     if n == 0:
-        return empty, empty, np.zeros(1, dtype=np.int64)
+        return empty, empty, np.zeros(1, dtype=np.int64), no_flags
     third = prints.taker_order if rule == "order" else prints.side.astype(np.int64)
     order = np.lexsort((prints.id, third, prints.taker_account, prints.x, prints.market))
     market, x, taker, key = prints.market[order], prints.x[order], prints.taker_account[order], third[order]
@@ -789,14 +905,41 @@ def _taker_events(
         if hit.any():
             _bump(_nested(counts.events_mixed, month), kind, int(hit.sum()))
     if not owned.any():
-        return empty, empty, np.zeros(1, dtype=np.int64)
+        return empty, empty, np.zeros(1, dtype=np.int64), no_flags
+    # Rule 6 of lock draft 25: two or more distinct non-negative `taker_fee_p` values among the prints of an event. The
+    # smallest of the non-negative values is taken with the absent ones lifted to the largest int8.
+    fee = prints.taker_fee_p[order]
+    fee_high = np.maximum.reduceat(fee, starts)
+    fee_low = np.minimum.reduceat(np.where(fee >= 0, fee, np.int8(np.iinfo(np.int8).max)), starts)
+    fee_mixed = ((fee_high >= 0) & (fee_low != fee_high))[owned]
     first_owned, starts_owned, ends_owned = first[owned], starts[owned], ends[owned]
     by_first = np.argsort(first_owned, kind="stable")
     rep = first_owned[by_first]
     lengths = (ends_owned - starts_owned)[by_first]
     offsets = np.concatenate([[0], np.cumsum(lengths)]).astype(np.int64)
     source = np.repeat(starts_owned[by_first] - offsets[:-1], lengths) + np.arange(int(offsets[-1]))
-    return rep.astype(np.int64), order[source].astype(np.int64), offsets
+    return rep.astype(np.int64), order[source].astype(np.int64), offsets, fee_mixed[by_first]
+
+
+def _count_p_events(
+    counts: SkeletonCounts,
+    month: str,
+    config: SkeletonConfig,
+    taker_class: np.ndarray,
+    fee_p: np.ndarray,
+    judged: np.ndarray,
+    fee_mixed: np.ndarray,
+) -> None:
+    """Rule 6 of lock draft 25: the owned judged events of class `P` by the fee key of their first-match print, and the
+    owned judged events whose prints carry two or more distinct taker fee keys of class `P`. Both go to `counts` under
+    the month of the centre file (the population is the CHOICE on `SkeletonCounts.events_p_by_fee`)."""
+    is_p = judged & (taker_class == fields.P)
+    if is_p.any():
+        positions, per_position = np.unique(fee_p[is_p], return_counts=True)
+        target = _nested(counts.events_p_by_fee, month)
+        for position, count in zip(positions.tolist(), per_position.tolist(), strict=True):
+            target[config.d_p_by_fee[position][0]] += count
+    _bump(counts.events_p_fee_mixed, month, int((judged & fee_mixed).sum()))
 
 
 def _build_window(
@@ -818,11 +961,11 @@ def _build_window(
         )
     order = np.lexsort((ids, x, market))
     del market, ids, x
-    # CHOICE: `prints` is a sorted full copy of the files of the window (67 x P bytes) and not a set of index arrays
+    # CHOICE: `prints` is a sorted full copy of the files of the window (68 x P bytes) and not a set of index arrays
     # into the cache. The brief asked for index arrays "where you can", but every array would have to be gathered
     # through an index at each use (the lookups, the units and the members all address one array in `(market, x, id)`
     # order), the order of the window differs from the read order of every file, and a later part joins prices to a
-    # window by position in one array and by `(market, id)`. The cost is the 67 x P bytes of the copy, which the
+    # window by position in one array and by `(market, id)`. The cost is the 68 x P bytes of the copy, which the
     # MEMORY section counts.
     prints = Prints(
         **{
@@ -844,13 +987,21 @@ def _build_window(
         queries=_queries(lookup, base["market"], base["x"], m_offsets),
     )
     # leg T: the taker events of the centre file
-    rep, members, member_offsets = _taker_events(prints, centre, config.event_rule, counts, month)
+    rep, members, member_offsets, fee_mixed = _taker_events(prints, centre, config.event_rule, counts, month)
     t_base = _unit_arrays(prints, rep, day, config)
-    t_offsets = (-config.d_z_us, -config.d_p_us, *config.extra_t_offsets_us)
+    # rule 6 of lock draft 25: leg T asks for the reference at `-d_z`, at the minus of every distinct premium hold, and
+    # at the extras (the query of an event at its own hold is one of these offsets)
+    t_offsets = (-config.d_z_us, *sorted({-hold for _key, hold in config.d_p_by_fee}), *config.extra_t_offsets_us)
+    fee_p = prints.taker_fee_p[rep]
+    # MEMORY: this expression is a transient of about 10 x E, below the stated peak (the MEMORY section).
+    hold_p = np.where(fee_p >= 0, p_holds_us(config)[np.maximum(fee_p, 0)], 0).astype(T_HOLD_P_DTYPE)
+    _count_p_events(counts, month, config, prints.taker_class[rep], fee_p, t_base["judged"], fee_mixed)
     t_units = TUnits(
         **t_base,
         cls=prints.taker_class[rep],
         code=prints.taker_code[rep],
+        fee_p=fee_p,
+        hold_p=hold_p,
         members=members,
         member_offsets=member_offsets,
         queries=_queries(lookup, t_base["market"], t_base["x"], t_offsets),
@@ -942,7 +1093,7 @@ def collect_accounts(
 
 def window_bytes(window: Window) -> int:
     """The bytes of the arrays that a window holds, by the formula of the module docstring (not by a sum of `nbytes`):
-    `67 x P + n x (44 + 17 x K_m) + E x (51 + 17 x K_t) + 8 x M + 8`, the last 8 being the final entry of
+    `68 x P + n x (44 + 17 x K_m) + E x (56 + 17 x K_t) + 8 x M + 8`, the last 8 being the final entry of
     `member_offsets`."""
     prints = len(window.prints)
     n, events = len(window.m_units), len(window.t_units)

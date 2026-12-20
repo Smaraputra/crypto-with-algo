@@ -89,10 +89,11 @@ def fill_lock(patch: pytest.MonkeyPatch) -> None:
         "CLOCK_UNIT": "us",
         "MAKER_FEE_COLUMN": "maker_fee",
         "TAKER_FEE_COLUMN": "taker_fee",
-        "FEE_SETS": {"maker": {"P": ["20"]}, "taker": {"P": ["20"]}},
+        # the taker P key "196" is the one whose hold in rule 6 is the shortest (140 ms), so the view of the lock agrees
+        "FEE_SETS": {"maker": {"P": ["20"]}, "taker": {"P": ["196"]}},
         "TAKER_EVENT_RULE": "order",
         "D_Z": 300_000,
-        "D_P": 140_000,
+        "D_P": {"196": 140_000},
         "REGISTERED_LEGS": ("M", "T"),
         "STRUCK_LEGS": {},
         "NON_CRYPTO": {},

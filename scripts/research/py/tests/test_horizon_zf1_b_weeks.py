@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from fractions import Fraction
+from typing import Any
 
 import numpy as np
 import pytest
@@ -273,3 +274,66 @@ def test_harm_of_leg_m_swaps_and_negates_the_ends() -> None:
 def test_harm_refuses_an_unknown_leg() -> None:
     with pytest.raises(ValueError):
         est.harm("X", fixed_estimate())
+
+
+# ---------------------------------------------------------------- the mean share of the week weight (rule 10, draft 25)
+
+
+def test_the_mean_week_share_counts_a_kept_week_without_a_row_of_the_market_as_zero() -> None:
+    sums = make_sums(
+        [
+            row(week(0), 1, sum_w=3.0, cells=1),
+            row(week(0), 2, sum_w=1.0, cells=1),  # week 0 total 4: shares 0.75 and 0.25
+            row(week(1), 1, sum_w=1.0, cells=1),
+            row(week(1), 3, sum_w=1.0, cells=1),  # week 1 total 2: shares 0.5 and 0.5
+            row(week(2), 4, sum_w=5.0, cells=1),  # not a kept week
+        ]
+    )
+    # market 1: (0.75 + 0.5) / 2, market 2: (0.25 + 0) / 2, market 3: (0 + 0.5) / 2, market 4 is in no kept week
+    assert est.mean_week_shares(sums, [week(0), week(1)]) == ((1, 0.625), (3, 0.25), (2, 0.125))
+    # the order of the kept weeks and a repeated week do not matter
+    assert est.mean_week_shares(sums, [week(1), week(0), week(1)]) == ((1, 0.625), (3, 0.25), (2, 0.125))
+
+
+def test_the_mean_week_share_breaks_a_tie_by_the_market_id_ascending() -> None:
+    sums = make_sums(
+        [row(week(0), 7, sum_w=1.0, cells=1), row(week(0), 2, sum_w=1.0, cells=1), row(week(0), 5, sum_w=2.0, cells=1)]
+    )
+    assert est.mean_week_shares(sums, [week(0)]) == ((5, 0.5), (2, 0.25), (7, 0.25))
+
+
+def test_shares_that_are_equal_in_mathematics_and_differ_in_the_last_bits_are_a_tie() -> None:
+    # Codex 4: market 1 holds 3000, 2000, 1000 and market 2 holds 1000, 2000, 3000 of the weekly weight 10,000 (market 3
+    # holds 6000), so both mean shares are 0.2 in mathematics, but the float sums 0.3 + 0.2 + 0.1 and 0.1 + 0.2 + 0.3
+    # need not give the same bits. The tie falls to the market id: 3, then 1, then 2.
+    weekly = {1: (3000.0, 2000.0, 1000.0), 2: (1000.0, 2000.0, 3000.0), 3: (6000.0, 6000.0, 6000.0)}
+    sums = make_sums(
+        [row(week(k), market, sum_w=weights[k], cells=1) for market, weights in weekly.items() for k in range(3)]
+    )
+    pairs = est.mean_week_shares(sums, [week(0), week(1), week(2)])
+    assert [market for market, _share in pairs] == [3, 1, 2]
+    assert dict(pairs)[3] == pytest.approx(0.6, rel=1e-12)
+    assert dict(pairs)[1] == pytest.approx(0.2, rel=1e-12)
+    assert dict(pairs)[2] == pytest.approx(0.2, rel=1e-12)
+
+
+def test_a_market_with_no_weight_in_any_kept_week_has_no_share() -> None:
+    sums = make_sums([row(week(0), 1, sum_w=1.0, cells=1), row(week(0), 2, sum_w=0.0)])
+    assert est.mean_week_shares(sums, [week(0)]) == ((1, 1.0),)
+
+
+def test_no_kept_week_gives_no_share() -> None:
+    sums = make_sums([row(week(0), 1, sum_w=1.0, cells=1)])
+    assert est.mean_week_shares(sums, []) == ()
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        [row(week(0), 1, sum_w=1.0, cells=1)],  # week 1 has no row at all
+        [row(week(0), 1, sum_w=1.0, cells=1), row(week(1), 1, sum_w=0.0)],  # week 1 holds rows of no weight
+    ],
+)
+def test_a_kept_week_with_no_weight_is_refused_because_its_shares_are_not_defined(rows: list[dict[str, Any]]) -> None:
+    with pytest.raises(ValueError, match="holds no weight"):
+        est.mean_week_shares(make_sums(rows), [week(0), week(1)])

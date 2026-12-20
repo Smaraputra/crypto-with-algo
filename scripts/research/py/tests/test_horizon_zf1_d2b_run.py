@@ -20,7 +20,7 @@ from typing import Any
 import pyarrow.parquet as pq
 import pytest
 
-from horizon.zf1 import density, fields, lock, report, run_study
+from horizon.zf1 import density, fields, lock, report, run_study, skeleton
 from tests.test_horizon_zf1_a1_skeleton_support import ACCOUNT
 from tests.test_horizon_zf1_c_support import dense, small
 from tests.test_horizon_zf1_d2b_support import (
@@ -231,7 +231,7 @@ def test_the_final_spec_list_at_span_first_2025_01_20_holds_18_month_specs_per_l
     specs = report.build_specs(
         registered_legs=("M", "T"),
         d_z_us=300_000,
-        d_p_us=140_000,
+        d_p_by_fee=(("200", 150_000),),
         span_first=dt.date(2025, 1, 20),
         excluded_codes=codes,
     )
@@ -257,7 +257,8 @@ def test_run_study_gives_build_specs_the_values_of_the_lock(
     assert code == 0 and len(seen) == 2
     for kwargs in seen:
         assert kwargs["span_first"] == lock.SPAN_FIRST
-        assert (kwargs["d_z_us"], kwargs["d_p_us"]) == (lock.D_Z, lock.D_P)
+        assert kwargs["d_z_us"] == lock.D_Z
+        assert kwargs["d_p_by_fee"] == skeleton.d_p_pairs(lock.D_P)
         assert tuple(kwargs["registered_legs"]) == lock.REGISTERED_LEGS
     assert all(codes == frozenset() for codes in seen[0]["excluded_codes"]["M"].values())
 

@@ -455,7 +455,7 @@ def test_a_density_record_that_is_not_a_stage_b_envelope_is_refused(
 def test_sets_that_differ_from_the_fee_sets_of_the_lock_are_refusal_9(
     world: World, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setattr(lock, "FEE_SETS", {"maker": {"P": ["21"]}, "taker": {"P": ["20"]}})
+    monkeypatch.setattr(lock, "FEE_SETS", {"maker": {"P": ["21"]}, "taker": {"P": ["200"]}})
     assert_refused(world, capsys, "sets")
 
 

@@ -737,6 +737,35 @@ def weight_shares_by_week(sums: Sums, kept_weeks: Iterable[int], markets: Iterab
     return WeekShares(weeks=weeks[positive], share=held[positive] / total[positive])
 
 
+def mean_week_shares(sums: Sums, kept_weeks: Iterable[int]) -> tuple[tuple[int, float], ...]:
+    """Rule 10 of lock draft 25: for every market whose weight `W` is above 0 in at least one kept week, the mean over
+    the kept weeks of `W_kv / sum_k W_kv` (its share of that week's weight), with zero in a kept week where it has no
+    row, as `(market, share)` pairs sorted by share descending and then by market id ascending. The sort key is the
+    exact sum of the market's week shares, each the `Fraction` of its float weight over the float week total, so two
+    markets whose shares are equal in mathematics on the stored weights are a tie and fall to the market id, whatever
+    the order of the float sum (Codex 4). The share that is returned is the float mean. A kept
+    week whose total weight is not above zero (no row of it, or rows of no weight) is a ValueError, since its shares are
+    not defined. No kept week gives no pair."""
+    ordered = _ordered(sums)
+    kept = _week_set(kept_weeks)
+    if kept.size == 0:
+        return ()
+    rows = np.isin(ordered.week, kept)
+    in_week = np.searchsorted(kept, ordered.week[rows])
+    weight = ordered.sum_w[rows]
+    total = np.bincount(in_week, weights=weight, minlength=kept.size)
+    if not bool((total > 0).all()):
+        raise ValueError("a kept week holds no weight, its shares of the week weight are not defined")
+    markets, in_market = np.unique(ordered.market[rows], return_inverse=True)
+    in_market = in_market.reshape(-1)
+    mean = np.bincount(in_market, weights=weight / total[in_week], minlength=markets.size) / kept.size
+    exact = [Fraction(0)] * markets.size
+    for position, w, t in zip(in_market.tolist(), weight.tolist(), total[in_week].tolist(), strict=True):
+        exact[position] += Fraction(w) / Fraction(t)
+    pairs = [(int(m), float(s), e) for m, s, e in zip(markets.tolist(), mean.tolist(), exact, strict=True) if s > 0]
+    return tuple((m, s) for m, s, _e in sorted(pairs, key=lambda p: (-p[2], p[0])))
+
+
 def market_line_bps(s_star_values: Sequence[float] | np.ndarray, share: float) -> float:
     """Rule 10 (g): `share x` the median of the market's `S*_kv` over its eligible market-weeks of kept weeks."""
     values = np.asarray(s_star_values, dtype=np.float64)

@@ -211,7 +211,7 @@ def test_the_parameters_hold_every_value_the_record_used() -> None:
         "last_day": "2026-06-30",
         "event_rule": "order",
         "d_z_us": 300_000,
-        "d_p_us": 140_000,
+        "d_p_by_fee": {"20": 140_000},
         "stale_us": lock.STALE_US,
         "h_us": lock.H_US,
         "minute_us": lock.MINUTE_US,

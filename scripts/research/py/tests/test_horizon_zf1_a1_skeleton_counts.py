@@ -307,6 +307,8 @@ def test_counts_as_dict_is_json_ready_sorted_and_holds_no_account_id(tmp_path: P
     assert list(result["rows_by_market"]) == ["1", "2", "3", "7", "null"]
     assert result["market_scope"] == "perp" and result["complete"] is False and result["files_read"] == 1
     assert result["events_mixed"] == {}
+    # rule 6 of lock draft 25: both counts are present and empty while no judged event is of class P
+    assert result["events_p_by_fee"] == {} and result["events_p_fee_mixed"] == {}
 
 
 def test_a_zero_count_is_absent_and_a_mixed_month_lists_every_kind(tmp_path: Path) -> None:
@@ -314,6 +316,8 @@ def test_a_zero_count_is_absent_and_a_mixed_month_lists_every_kind(tmp_path: Pat
     _, counts = run_walk(tmp_path / "archive", [D1], make_config(tmp_path))
     result = counts.as_dict()
     assert result["events_mixed"] == {"2025-01": {"both": 0, "class": 1, "side": 0}}
+    # the event starts with a print of class Z, so it is no event of class P, and it carries one key of P only
+    assert result["events_p_by_fee"] == {} and result["events_p_fee_mixed"] == {}
     assert result["clock_missing_by_market"] == {} and result["x_after_hard_last"] == {}
     assert result["rows_other_type"] == {} and result["rows_equal_accounts_by_month"] == {}
 

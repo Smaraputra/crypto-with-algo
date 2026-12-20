@@ -43,6 +43,7 @@ LEG_KEYS = {
     "share_eth",
     "share_non_crypto",
     "largest_markets",
+    "mean_week_share",
 }
 WEEK_KEYS = {
     "week_start",
@@ -96,6 +97,7 @@ def test_a_week_is_kept_from_exactly_the_minimum_of_cells(cells: int, kept: bool
         assert part["share_eth"] == (0.0 if kept else None)
         assert part["share_non_crypto"] == (0.0 if kept else None)
         assert part["largest_markets"] == ([[1, 1.0]] if kept else [])
+        assert part["mean_week_share"] == ([[1, 1.0]] if kept else None)
 
 
 def test_the_cells_of_a_week_are_summed_over_its_eligible_markets() -> None:
@@ -179,10 +181,25 @@ def test_the_span_shares_are_the_exact_fractions_of_the_total_weight_of_the_kept
     assert m["kept_weight"] == 16.0
     assert (m["share_btc"], m["share_eth"], m["share_non_crypto"]) == (0.3125, 0.125, 0.5625)
     assert m["largest_markets"] == [[3, 0.5625], [1, 0.3125], [2, 0.125]]
+    # the mean of the weekly shares: SOL (0.5 + 0.625) / 2, BTC (0.375 + 0.25) / 2, ETH (0.125 + 0.125) / 2
+    assert m["mean_week_share"] == [[3, 0.5625], [1, 0.3125], [2, 0.125]]
     # leg T: BTC 2 of 8, ETH 2 of 8, SOL 4 of 8, and the tie of BTC and ETH goes to the smaller id
     assert t["kept_weight"] == 8.0
     assert (t["share_btc"], t["share_eth"], t["share_non_crypto"]) == (0.25, 0.25, 0.5)
     assert t["largest_markets"] == [[3, 0.5], [1, 0.25], [2, 0.25]]
+    assert t["mean_week_share"] == [[3, 0.5], [1, 0.25], [2, 0.25]]
+
+
+def test_the_mean_week_share_counts_a_kept_week_where_a_market_has_no_row_as_zero() -> None:
+    # BTC alone in week 0 and ETH alone in week 1, both weeks kept: each market holds the whole of one week
+    table = table_of(
+        [
+            make_entry(1, "BTC", 0, **both(5_000, 1.0)),
+            make_entry(2, "ETH", 1, **both(5_000, 3.0)),
+        ]
+    )
+    for leg in ("M", "T"):
+        assert table["legs"][leg]["mean_week_share"] == [[1, 0.5], [2, 0.5]]
 
 
 def test_the_weeks_hold_the_exact_shares_of_each_market_in_the_order_of_the_market_ids() -> None:
@@ -294,6 +311,7 @@ def test_a_share_of_no_weight_is_null_with_the_reason_and_never_zero() -> None:
     assert empty["kept_weight"] == 0.0 and empty["share_reason"] == "no weight"
     assert (empty["share_btc"], empty["share_eth"], empty["share_non_crypto"]) == (None, None, None)
     assert empty["largest_markets"] == []
+    assert empty["mean_week_share"] is None
 
 
 @pytest.mark.parametrize(("weeks", "meets"), [(11, False), (12, True)])

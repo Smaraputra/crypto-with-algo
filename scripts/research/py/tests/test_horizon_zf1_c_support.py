@@ -21,7 +21,8 @@ prints. 450 x 7 = 3,150 active minutes per market per week.
 
 BOTH FIXTURES are built once per process (`small` and `dense`, cached) in a temporary folder that is removed at exit.
 The real density record of a fixture is the one `run density` writes on the same archive, with a spread record whose
-every judged market-week holds 3,100 minutes, and a sets file equal to `DEFAULT_SETS`.
+every judged market-week holds 3,100 minutes, and a sets file equal to `RULE6_SETS` (taker `P` "200", whose hold in
+rule 6 is 150 ms).
 """
 
 from __future__ import annotations
@@ -46,7 +47,7 @@ import pyarrow.parquet as pq
 import pytest
 
 from horizon.zf1 import accumulate, data, density, dryrun, lock, run, run_pattern, skeleton
-from tests.test_horizon_zf1_a0_support import DEFAULT_SETS, write_sets
+from tests.test_horizon_zf1_a0_support import FEE_P_TAKER, RULE6_SETS, write_sets
 from tests.test_horizon_zf1_a1_skeleton_support import ACCOUNT, TYPES, make_config, micros, pr, write_files
 from tests.test_horizon_zf1_a1b_support import D0, D1, D2, D3, FEE_P, FEE_Z, Fill, split
 from tests.test_horizon_zf1_a2_support import argv_of, make_spread_record, spread_week, write_json
@@ -93,7 +94,7 @@ def write_pattern_day(root: Path, day: dt.date, seed: int = 7) -> int:
         rng = np.random.default_rng([seed, number, k])
         side = np.where(rng.random(per_market) < 0.5, 1, -1).astype(np.int64)
         maker_fee = np.where(rng.random(per_market) < 0.5, FEE_Z, FEE_P).astype(np.int64)
-        taker_fee = np.where(rng.random(per_market) < 0.5, FEE_Z, FEE_P).astype(np.int64)
+        taker_fee = np.where(rng.random(per_market) < 0.5, FEE_Z, FEE_P_TAKER).astype(np.int64)
         ids = number * 10_000_000 + k * 1_000_000 + np.arange(per_market, dtype=np.int64)
         maker_ask = side > 0
         parts["id"].append(ids)
@@ -150,10 +151,10 @@ def pattern_brackets(span_first: dt.date) -> dict[str, Any]:
         "CLOCK_UNIT": "us",
         "MAKER_FEE_COLUMN": "maker_fee",
         "TAKER_FEE_COLUMN": "taker_fee",
-        "FEE_SETS": copy.deepcopy(DEFAULT_SETS),
+        "FEE_SETS": copy.deepcopy(RULE6_SETS),
         "TAKER_EVENT_RULE": "order",
         "D_Z": 300_000,
-        "D_P": 140_000,
+        "D_P": {"200": 150_000},
         "REGISTERED_LEGS": ["M", "T"],
     }
 
@@ -200,7 +201,7 @@ def _build(span_first: dt.date) -> Pattern:
     prints = sum(write_pattern_day(archive, day) for day in days)
     markets = write_markets(root / "markets.json", MARKETS)
     markets_sha = data.sha256_file(markets)
-    sets = write_sets(root)
+    sets = write_sets(root, RULE6_SETS)
     brackets = pattern_brackets(span_first)
     config = run_pattern.build_config(brackets)
     rows = [
@@ -225,7 +226,6 @@ def _build(span_first: dt.date) -> Pattern:
         "--taker-fee-column": "taker_fee",
         "--event-rule": "order",
         "--d-z-us": "300000",
-        "--d-p-us": "140000",
         "--excluded-months": "NONE",
         "--spread-record": str(spread_path),
         "--spread-record-sha256": spread_sha,

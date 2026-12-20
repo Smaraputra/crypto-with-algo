@@ -15,6 +15,7 @@ import pytest
 from horizon.zf1 import estimate, lock, report
 from tests.test_horizon_zf1_d2a_support import (
     D_P,
+    D_P_KEY,
     D_Z,
     S_KV_OF_MARKET,
     S_REF,
@@ -37,6 +38,7 @@ LABELS = ("Z", "P", "PLUS", "ADV", "OTHER")
 MARKET_KEYS = (
     "eligible markets by week",
     "share of the pooled weight by market",
+    "mean share of the week weight by market",
     "share of BTC and ETH together by week",
     "in plain basis points",
     "BTC, ETH and SOL alone",
@@ -64,6 +66,7 @@ CUT_KEYS = (
     "by month",
     "by size band",
     "weighted by USD",
+    "usd_note",
     "without 2025-10-10",
     "without the largest account of each class",
     "share of units held by the ten largest accounts",
@@ -329,9 +332,43 @@ def test_level_by_class_holds_the_mean_the_median_and_the_units_of_each_class(
 
 
 def test_level_by_class_names_the_hold_of_each_class_in_leg_t_only(result: dict[str, Any]) -> None:
-    holds = {label: entry["hold_us"] for label, entry in result["legs"]["T"]["level by class"].items()}
-    assert holds == {"Z": D_Z, "P": D_P, "PLUS": 300_000, "ADV": 300_000, "OTHER": 300_000}
+    levels = result["legs"]["T"]["level by class"]
+    holds = {label: entry["hold_us"] for label, entry in levels.items() if label != "P"}
+    assert holds == {"Z": D_Z, "PLUS": 300_000, "ADV": 300_000, "OTHER": 300_000}
+    # rule 6 of lock draft 25: class P is read at the hold of each unit's first-match taker fee value
+    assert "hold_us" not in levels["P"]
+    assert levels["P"]["hold_us_by_fee"] == {D_P_KEY: D_P}
+    assert levels["P"]["hold_note"] == "class P is taken at the hold of its first-match taker fee value"
     assert all("hold_us" not in entry for entry in result["legs"]["M"]["level by class"].values())
+    assert all("hold_us_by_fee" not in entry for entry in result["legs"]["M"]["level by class"].values())
+
+
+def test_the_record_holds_seven_caveats_and_the_usd_note_beside_the_usd_views(result: dict[str, Any]) -> None:
+    assert len(result["caveats"]) == 7
+    assert result["caveats"][-1] == "No figure here is the return of a trading rule."
+    for leg in ("M", "T"):
+        block = result["legs"][leg]
+        assert block["usd_note"] == report.USD_NOTE
+        assert "view (a) and the size bands use `usdc_amount` as recorded" in block["usd_note"]
+
+
+def test_the_mean_share_of_the_week_weight_is_written_for_every_market_with_weight(
+    setup: Setup, result: dict[str, Any]
+) -> None:
+    sums = setup.judged_sums["M"]
+    expected = dict(estimate.mean_week_shares(sums, setup.kept))
+    rows = result["legs"]["M"]["mean share of the week weight by market"]
+    assert {row["market_id"]: row["share"] for row in rows} == expected
+    assert [row["symbol"] for row in rows] == [SYMBOLS[row["market_id"]] for row in rows]
+    shares = [row["share"] for row in rows]
+    assert shares == sorted(shares, reverse=True)
+    assert sum(shares) == pytest.approx(1.0, rel=1e-12)
+
+
+def test_a_hold_map_that_is_not_a_mapping_of_positive_whole_numbers_is_refused(setup: Setup) -> None:
+    for bad in (140_000, None, "200", {}, {"200": 0}, {"200": True}, {"200": 1.5}, {200: 140_000}):
+        with pytest.raises(ValueError, match="must be a mapping of fee key"):
+            setup.views(holds={"D_Z": D_Z, "D_P": bad, "OTHER": 300_000})
 
 
 def test_a_level_with_no_defined_unit_has_an_na_median_with_the_empty_reason(setup: Setup) -> None:
@@ -361,20 +398,21 @@ def test_plus_against_z_states_both_holds_and_whether_they_are_equal_in_leg_t(se
     unequal = make_setup(d_z=250_000, d_p=120_000).views()
     assert unequal["legs"]["T"]["PLUS against Z"]["holds_us"] == {"PLUS": 300_000, "Z": 250_000}
     assert unequal["legs"]["T"]["PLUS against Z"]["same_hold"] is False
-    assert unequal["legs"]["T"]["level by class"]["P"]["hold_us"] == 120_000
+    assert unequal["legs"]["T"]["level by class"]["P"]["hold_us_by_fee"] == {D_P_KEY: 120_000}
     assert unequal["legs"]["T"]["level by class"]["Z"]["hold_us"] == 250_000
 
 
 @pytest.mark.parametrize(
     "holds",
     [
-        {"D_Z": 250_000, "D_P": D_P, "OTHER": 300_000},
-        {"D_Z": D_Z, "D_P": 120_000, "OTHER": 300_000},
-        {"D_Z": D_Z, "D_P": D_P, "OTHER": 250_000},
+        {"D_Z": 250_000, "D_P": {D_P_KEY: D_P}, "OTHER": 300_000},
+        {"D_Z": D_Z, "D_P": {D_P_KEY: D_P}, "OTHER": 250_000},
+        # a hold map that differs from the pairs the sums were accumulated with (gate 275 note 4)
+        {"D_Z": D_Z, "D_P": {D_P_KEY: 120_000}, "OTHER": 300_000},
     ],
 )
-def test_holds_that_differ_from_the_holds_of_the_specs_are_refused(setup: Setup, holds: dict[str, int]) -> None:
-    with pytest.raises(ValueError, match="holds differs"):
+def test_holds_that_differ_from_the_holds_of_the_specs_are_refused(setup: Setup, holds: dict[str, Any]) -> None:
+    with pytest.raises(ValueError, match=r"holds(\[D_P\])? differs"):
         setup.views(holds=holds)
 
 
@@ -543,7 +581,7 @@ def test_no_registered_leg_an_unknown_leg_and_a_missing_hold_are_refused(setup: 
         with pytest.raises(ValueError):
             setup.views(registered_legs=legs)
     with pytest.raises(ValueError, match="holds lacks"):
-        setup.views(holds={"D_Z": D_Z, "D_P": D_P})
+        setup.views(holds={"D_Z": D_Z, "D_P": {D_P_KEY: D_P}})
 
 
 def test_a_view_that_the_spec_list_does_not_hold_is_refused(setup: Setup) -> None:

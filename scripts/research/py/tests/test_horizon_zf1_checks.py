@@ -14,7 +14,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 
-from horizon.zf1 import checks, data
+from horizon.zf1 import checks, data, fields
 from horizon.zf1.data import DataError
 from tests.test_horizon_zf1_a0_support import field_kwargs
 
@@ -696,3 +696,121 @@ def test_decimal_fees_are_written_exactly_past_28_digits(tmp_path: Path, markets
     write_day(tmp_path, D1, [{"maker_fee": a}, {"maker_fee": b}, {"maker_fee": a}], schema=schema)
     cell = checks.check_fees(tmp_path, [D1], markets)["c2_fee_values"]["by_month"]["2025-01"]["maker"]
     assert cell["values"] == {str(a): 2, str(b): 1}
+
+
+# ---------------------------------------------------------------- the launch counts of row C5 (lock draft 25)
+
+LAUNCH_SETS = {
+    "maker": {"P": ["20", "21"], "PLUS": ["50"]},
+    "taker": {"P": ["200", "196", "280"], "ADV": ["7"]},
+}
+FEB1, FEB2, FEB3 = dt.date(2026, 2, 1), dt.date(2026, 2, 2), dt.date(2026, 2, 3)
+
+
+def test_the_launch_days_are_the_fifteen_days_of_the_first_two_weeks_of_february_2026() -> None:
+    days = checks.launch_days()
+    assert len(days) == 15 and days[0] == dt.date(2026, 2, 1) and days[-1] == dt.date(2026, 2, 15)
+    assert all(later - earlier == dt.timedelta(days=1) for earlier, later in zip(days, days[1:], strict=False))
+    assert checks.FLAT_FEE_KEYS == {"maker": "20", "taker": "200"}
+
+
+def test_fee_days_count_the_trade_rows_of_perp_markets_by_fee_key_and_day(
+    tmp_path: Path, markets: dict[str, Any]
+) -> None:
+    write_day(
+        tmp_path,
+        FEB1,
+        [
+            {"maker_fee": 20, "taker_fee": 200},
+            {"maker_fee": 20, "taker_fee": 200},
+            {"maker_fee": 21, "taker_fee": 196, "market_id": 2},
+            {"maker_fee": None, "taker_fee": None},
+            {"maker_fee": 20, "taker_fee": 200, "market_id": 3},  # a spot market
+            {"maker_fee": 7, "taker_fee": 999},  # a key that is in no P set: not counted, not null
+            {"maker_fee": 20, "taker_fee": 200, "trade_type": "liquidation"},  # not a trade
+            {"maker_fee": 20, "taker_fee": 200, "ask_account_id": 7, "bid_account_id": 7},  # equal accounts
+        ],
+    )
+    write_day(tmp_path, FEB2, [{"maker_fee": 20, "taker_fee": 280}], group=1)
+    sets = fields.parse_sets(LAUNCH_SETS)
+    out = checks.check_fee_days(tmp_path, [FEB1, FEB2, FEB3], markets, sets)
+    assert (out["days_requested"], out["days_read"], out["days_missing"]) == (3, 2, ["2026-02-03"])
+    assert (out["first_day_read"], out["last_day_read"]) == ("2026-02-01", "2026-02-02")
+    assert out["flat_fee_keys"] == {"maker": "20", "taker": "200"}
+    assert set(out["days"]) == {"2026-02-01", "2026-02-02"}
+    assert out["days"]["2026-02-01"] == {
+        "maker": {"20": 2, "21": 1, "null": 1},
+        "taker": {"200": 2, "196": 1, "280": 0, "null": 1},
+        "flat": {"maker": 2, "taker": 2},
+        "tier": {"maker": 1, "taker": 1},
+    }
+    # a day starts from zero: nothing of the day before is carried over, and every key is written with its zero
+    assert out["days"]["2026-02-02"] == {
+        "maker": {"20": 1, "21": 0, "null": 0},
+        "taker": {"200": 0, "196": 0, "280": 1, "null": 0},
+        "flat": {"maker": 1, "taker": 0},
+        "tier": {"maker": 0, "taker": 1},
+    }
+    assert json.loads(json.dumps(out)) == out
+
+
+def test_a_launch_day_row_with_a_null_market_id_is_never_counted_even_when_the_market_list_holds_the_id_minus_one(
+    tmp_path: Path,
+) -> None:
+    # Codex 5: the stand-in -1 of a null market id must not match a listed perp with the id -1
+    listed = {
+        "order_books": [
+            {"market_id": -1, "symbol": "ODD", "market_type": "perp"},
+            {"market_id": 1, "symbol": "BTC", "market_type": "perp"},
+        ]
+    }
+    write_day(
+        tmp_path,
+        FEB1,
+        [
+            {"maker_fee": 20, "taker_fee": 200, "market_id": None},
+            {"maker_fee": 20, "taker_fee": 200, "market_id": 1},
+        ],
+    )
+    out = checks.check_fee_days(tmp_path, [FEB1], listed, fields.parse_sets(LAUNCH_SETS))
+    assert out["days"]["2026-02-01"] == {
+        "maker": {"20": 1, "21": 0, "null": 0},
+        "taker": {"200": 1, "196": 0, "280": 0, "null": 0},
+        "flat": {"maker": 1, "taker": 1},
+        "tier": {"maker": 0, "taker": 0},
+    }
+
+
+def test_fee_days_count_a_day_that_a_file_holds_in_several_row_groups_once(
+    tmp_path: Path, markets: dict[str, Any]
+) -> None:
+    write_day(tmp_path, FEB1, [{"maker_fee": 20, "taker_fee": 200}] * 5, group=2)
+    out = checks.check_fee_days(tmp_path, [FEB1], markets, fields.parse_sets(LAUNCH_SETS))
+    day = out["days"]["2026-02-01"]
+    assert day["maker"]["20"] == 5 and day["taker"]["200"] == 5
+    assert day["flat"] == {"maker": 5, "taker": 5}
+
+
+def test_fee_days_over_a_range_with_no_file_hold_no_day_and_name_every_day_as_missing(
+    tmp_path: Path, markets: dict[str, Any]
+) -> None:
+    out = checks.check_fee_days(tmp_path, checks.launch_days(), markets, fields.parse_sets(LAUNCH_SETS))
+    assert (out["days_requested"], out["days_read"], out["days"]) == (15, 0, {})
+    assert out["first_day_read"] is None and out["last_day_read"] is None
+    assert out["days_missing"] == [day.isoformat() for day in checks.launch_days()]
+
+
+@pytest.mark.parametrize(
+    ("sets", "role"),
+    [
+        ({"maker": {"P": ["21"]}, "taker": {"P": ["200"]}}, "maker"),
+        ({"maker": {"P": ["20"]}, "taker": {"P": ["196"]}}, "taker"),
+        ({"maker": {"P": ["20"]}, "taker": {"PLUS": ["200"]}}, "taker"),
+    ],
+)
+def test_a_flat_fee_key_that_is_not_in_the_p_set_of_its_role_is_refused(
+    sets: dict[str, Any], role: str, tmp_path: Path, markets: dict[str, Any]
+) -> None:
+    write_day(tmp_path, FEB1, [{"maker_fee": 20, "taker_fee": 200}])
+    with pytest.raises(DataError, match=f"the flat fee key .* of the role {role} is not in the P set"):
+        checks.check_fee_days(tmp_path, [FEB1], markets, fields.parse_sets(sets))

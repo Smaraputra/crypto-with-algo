@@ -25,6 +25,11 @@ TYPES = {1: "perp", 2: "perp", 3: "spot", 4: "spot"}
 WIDE_SCHEMA = pa.schema([pa.field(f.name, pa.int64()) if f.name == "market_id" else f for f in SCHEMA])
 US_PER_DAY = 86_400_000_000
 SECOND = 1_000_000
+# The hold of each taker `P` key of the sets file of the tests (`DEFAULT_SETS`), as `SkeletonConfig.d_p_by_fee` holds
+# it. A config checks only that its keys are the taker `P` keys of its sets, not that they are the keys of rule 6, so
+# the tests that read prints directly keep the key "20" and the 140 ms hold of their expected values. The tests that
+# go through the lock or a command use `RULE6_SETS` (taker key "200") and the hold of rule 6 instead.
+D_P_BY_FEE = (("20", 140_000),)
 
 
 def micros(day: dt.date, hours: int = 0, minutes: int = 0, seconds: int = 0, micro: int = 0) -> int:
@@ -106,7 +111,7 @@ def make_config(
         "excluded_months": (),
         "event_rule": "order",
         "d_z_us": 300_000,
-        "d_p_us": 140_000,
+        "d_p_by_fee": D_P_BY_FEE,
         "extra_m_offsets_us": (),
         "extra_t_offsets_us": (),
         "account_index": None,

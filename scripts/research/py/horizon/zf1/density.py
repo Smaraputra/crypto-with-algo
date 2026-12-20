@@ -24,7 +24,9 @@ THE RECORDS
   envelope that `run.py density` writes, with the C5 section added after it as `result["c5"]`.
 - `eligible_market_weeks(record)`: the pairs of the eligible entries. Parts C and D2 build the priced pass's `eligible`
   mapping from it, so the definition lives in one place.
-- `build_share_table(record, non_crypto=...)`: check C8 from the density record alone.
+- `build_share_table(record, non_crypto=...)`: check C8 from the density record alone. Each leg also holds
+  `mean_week_share` (lock draft 25, rule 10): `[market id, share]` pairs, each market's mean over the kept weeks of its
+  share of the week's `W` (`estimate.mean_week_shares`), null when the leg has no kept week.
 - `c5_counts(perp_counts, other_result, types)`: check C5's row counts by market type and clause (a) for the other
   markets. Clause (b) is not testable for them: the spread record holds perp markets only.
 - `density_problems(frozen, recomputed)`: what Part D2 calls to compare a frozen record with a recount. It ignores the
@@ -154,7 +156,7 @@ def build_parameters(
     days: Sequence[dt.date],
     event_rule: str,
     d_z_us: int,
-    d_p_us: int,
+    d_p_by_fee: Mapping[str, int],
     clock_column: str,
     clock_unit: str,
     maker_fee_column: str,
@@ -175,7 +177,7 @@ def build_parameters(
         "last_day": days[-1].isoformat(),
         "event_rule": event_rule,
         "d_z_us": int(d_z_us),
-        "d_p_us": int(d_p_us),
+        "d_p_by_fee": {str(key): int(hold) for key, hold in sorted(d_p_by_fee.items())},
         "stale_us": lock.STALE_US,
         "h_us": lock.H_US,
         "minute_us": lock.MINUTE_US,
@@ -377,7 +379,15 @@ def _leg_table(
     def held(wanted: Any) -> float | None:
         return _share(math.fsum(_leg_of(e, leg)["W"] for e in kept if wanted(e)), total)
 
-    largest = estimate.most_weight(_sums(kept, leg), [_week_number(w) for w in kept_weeks], C8_TOP_MARKETS)
+    kept_numbers = [_week_number(w) for w in kept_weeks]
+    largest = estimate.most_weight(_sums(kept, leg), kept_numbers, C8_TOP_MARKETS)
+    # Rule 10 of lock draft 25: each market's mean share of the week weight over the kept weeks (section 4), null when
+    # the leg has no kept week.
+    mean_share = (
+        [[market, share] for market, share in estimate.mean_week_shares(_sums(kept, leg), kept_numbers)]
+        if kept_numbers
+        else None
+    )
     return {
         "weeks": weeks,
         "kept_weeks": kept_weeks,
@@ -394,6 +404,7 @@ def _leg_table(
         "share_eth": held(lambda e: e["symbol"] == ETH_SYMBOL),
         "share_non_crypto": held(lambda e: e["market_id"] in non_crypto),
         "largest_markets": [[market, share] for market, share in largest],
+        "mean_week_share": mean_share,
     }
 
 
@@ -490,8 +501,11 @@ def c5_counts(
     perp_counts: Mapping[str, Any],
     other_result: accumulate.Tally | skeleton.DataError,
     types: Mapping[int, str],
+    fee_rows_by_day: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Check C5's row counts and clause (a) for the other markets.
+    """Check C5's row counts and clause (a) for the other markets, and the launch counts of lock draft 25
+    (`fee_rows_by_day`, the result of `checks.check_fee_days` over the 15 launch days, written as given under that key
+    and left out when it is None). `density_problems` ignores the whole section.
 
     `perp_counts` is the perp pass's `SkeletonCounts.as_dict()`, whose `trade_rows_by_market` counts the trade rows of
     every market id (and of the null key) in the files dated on or after `span_first`, in both scopes. `types` is
@@ -528,7 +542,7 @@ def c5_counts(
         kind: _type_block(sorted(market for market, k in listed.items() if k == kind), per_id, total)
         for kind in sorted({kind for kind in listed.values() if kind != PERP})
     }
-    return {
+    section: dict[str, Any] = {
         "trade_rows": total,
         "perp": {"rows": sum(per_id[i] for i in perp_ids), "markets": {str(i): per_id[i] for i in perp_ids}},
         "other_types": other_types,
@@ -537,6 +551,9 @@ def c5_counts(
         "other_pass": _other_pass(other_result, listed),
         "clause_b": CLAUSE_B_TEXT,
     }
+    if fee_rows_by_day is not None:
+        section["fee_rows_by_day"] = copy.deepcopy(dict(fee_rows_by_day))
+    return section
 
 
 # ---------------------------------------------------------------- the comparison Part D2 makes
