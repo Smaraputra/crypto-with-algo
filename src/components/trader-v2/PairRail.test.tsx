@@ -9,7 +9,7 @@ describe('PairRail', () => {
     const root = screen.getByRole('img', { name: 'T80: 3 of 100 closed pairs' });
     expect(root).toBeInTheDocument();
 
-    const fill = container.querySelector('.bg-brand-line') as HTMLElement;
+    const fill = container.querySelector('.bg-ink-2') as HTMLElement;
     expect(fill).toHaveStyle({ width: '3%' });
 
     expect(screen.getByText('3 of 100 pairs')).toBeInTheDocument();
@@ -20,7 +20,7 @@ describe('PairRail', () => {
     const root = screen.getByRole('img', { name: 'T80: 140 of 100 closed pairs' });
     expect(root).toBeInTheDocument();
 
-    const fill = container.querySelector('.bg-brand-line') as HTMLElement;
+    const fill = container.querySelector('.bg-ink-2') as HTMLElement;
     expect(fill).toHaveStyle({ width: '100%' });
 
     expect(screen.getByText('140 of 100 pairs, results open')).toBeInTheDocument();

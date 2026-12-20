@@ -16,7 +16,7 @@ import { ensureLiveTradeIndexes, insertLiveTrade } from '@/lib/trader/live/trade
 import { TRADER_BOOKS, type TraderBook } from '@/lib/trader/types';
 import { ENGINE_VERSION } from '@/lib/trader/version';
 import type { BtcMinuteCache } from './btc-adjusted';
-import { TRADER_VIEWS, buildView, liveRowKind, type OverviewData, type PositionsData, type TrailData, type ViewDeps } from './views';
+import { BOOK_CLOSED_PAGE_SIZE, CLOSED_PAGE_SIZE, TRADER_VIEWS, buildView, liveRowKind, parsePage, type BookData, type OverviewData, type PositionsData, type TrailData, type ViewDeps } from './views';
 
 let mongoServer: MongoMemoryServer;
 
@@ -317,8 +317,10 @@ describe('trader web views', () => {
     expect(t80.access).toBe('full');
     expect(t80.result.basis).toBe('gross-pct');
 
-    const closed = (await buildView('positions', new URLSearchParams('status=closed&book=t80&version=all'), deps)) as PositionsData;
-    const byId = new Map(closed.closed.map((r) => [r.position.positionId, r]));
+    // Closed rows page at 50, so the oldest of the 103 rows sit on the last pages.
+    const mid = (await buildView('positions', new URLSearchParams('status=closed&book=t80&version=all&page=2'), deps)) as PositionsData;
+    const last = (await buildView('positions', new URLSearchParams('status=closed&book=t80&version=all&page=99'), deps)) as PositionsData;
+    const byId = new Map([...mid.closed, ...last.closed].map((r) => [r.position.positionId, r]));
     expect(byId.get(`pair-${CUR}-t80-0`)!.access).toBe('full');
     expect('exitPrice' in byId.get(`pair-${CUR}-t80-0`)!.position).toBe(true);
     expect(byId.get(`pair-${PREV}-t80-0`)!.access).toBe('entry-only');
@@ -427,6 +429,75 @@ describe('trader web views', () => {
     expect(missing.orders).toEqual([]);
     await expect(buildView('trail', new URLSearchParams('book=control&positionId=bad id!'), deps)).rejects.toThrow('positionId is malformed');
     await expect(buildView('trail', new URLSearchParams('positionId=x'), deps)).rejects.toThrow('book is required');
+  });
+
+  it('15. closed rows page on the server: newest exit first, page clamps to the last, withheld rows stay entry-only', async () => {
+    const base = { ruleId: 'r', leverage: 1, liquidationPrice: null, exitPlan: { timeStopAt: null, stopPrice: null }, status: 'closed', fees: 0.1, funding: 0, exitReason: 'time stop' };
+    const rows: Record<string, unknown>[] = [];
+    for (const book of ['control', 't80'] as const) {
+      for (let i = 0; i < 55; i++) {
+        rows.push({
+          ...base, positionId: `page-${book}-${i}`, book, engineVersion: CUR, symbol: 'ADAUSDT', side: 'short', qty: 1, entryPrice: 1,
+          entryT: V7_START + (400 + i) * M, exitPrice: 0.9, exitT: V7_START + (400 + i) * M + 1000, realisedPnl: 0.1,
+        });
+      }
+    }
+    await TraderPosition.collection.insertMany(rows);
+
+    const p1 = (await buildView('positions', new URLSearchParams('status=closed&book=control'), deps)) as PositionsData;
+    expect(p1.closed).toHaveLength(CLOSED_PAGE_SIZE);
+    expect(p1.closedTotal).toBe(56);
+    expect(p1.page).toBe(1);
+    expect(p1.pageCount).toBe(2);
+    // Newest exit first, and the seeded row (exitT before the 55 new ones) is last.
+    expect(p1.closed[0].position.positionId).toBe('page-control-54');
+    expect(p1.closed[CLOSED_PAGE_SIZE - 1].position.positionId).toBe('page-control-5');
+
+    const p2 = (await buildView('positions', new URLSearchParams('status=closed&book=control&page=2'), deps)) as PositionsData;
+    expect(p2.closed).toHaveLength(6);
+    expect(p2.page).toBe(2);
+    expect(p2.closed[5].position.positionId).toBe('pos-control-closed');
+
+    // A page above the last clamps to the last page.
+    const p9 = (await buildView('positions', new URLSearchParams('status=closed&book=control&page=9'), deps)) as PositionsData;
+    expect(p9.page).toBe(2);
+    expect(p9.closed).toHaveLength(6);
+
+    // Entry-only rows on page 2 stay projected entry-only.
+    const t2 = (await buildView('positions', new URLSearchParams('status=closed&book=t80&page=2'), deps)) as PositionsData;
+    expect(t2.closed).toHaveLength(6);
+    for (const r of t2.closed) {
+      expect(r.access).toBe('entry-only');
+      expect('exitPrice' in r.position).toBe(false);
+    }
+
+    // The book view holds every open row plus one page of closed rows.
+    const b1 = (await buildView('book', new URLSearchParams('book=control'), deps)) as BookData;
+    expect(b1.closedTotal).toBe(56);
+    expect(b1.page).toBe(1);
+    expect(b1.pageCount).toBe(3);
+    const b1closed = b1.positions.filter((p) => p.position.status === 'closed');
+    const b1open = b1.positions.filter((p) => p.position.status === 'open');
+    expect(b1closed).toHaveLength(BOOK_CLOSED_PAGE_SIZE);
+    expect(b1closed[0].position.positionId).toBe('page-control-54');
+    const b2 = (await buildView('book', new URLSearchParams('book=control&page=2'), deps)) as BookData;
+    const b2closed = b2.positions.filter((p) => p.position.status === 'closed');
+    expect(b2closed).toHaveLength(BOOK_CLOSED_PAGE_SIZE);
+    expect(b2.page).toBe(2);
+    expect(b2closed[0].position.positionId).toBe('page-control-29');
+    // Counts and the result still cover every closed row, paged or not.
+    expect(b1.counts.closed).toBe(56);
+    expect(b1.result.n).toBe(56);
+    void b1open;
+  });
+
+  it('16. parsePage: empty is 1, and 0, -1, 1.5 and "x" are parameter errors', async () => {
+    expect(parsePage(null)).toBe(1);
+    expect(parsePage('')).toBe(1);
+    expect(parsePage('3')).toBe(3);
+    for (const bad of ['0', '-1', '1.5', 'x']) {
+      await expect(buildView('positions', new URLSearchParams(`page=${bad}`), deps)).rejects.toThrow('page must be');
+    }
   });
 
   it('7. live rows: a disabled end is "would have sent", any other end is "skipped", anything else is a trade', () => {

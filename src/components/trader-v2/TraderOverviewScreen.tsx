@@ -4,7 +4,9 @@ import React, { useState } from 'react';
 import { PageHeader, Panel, StateNotice } from '@/components/kit';
 import { Button } from '@/components/ui/button';
 import { useTraderView } from '@/hooks/useTraderView';
+import type { TraderBook } from '@/lib/trader/types';
 import type { OverviewData } from '@/lib/trader/web/views';
+import { cn } from '@/lib/utils';
 import { BooksTable } from './BooksTable';
 import { bookTag } from './labels';
 import { ContextStrip } from './ContextStrip';
@@ -29,6 +31,12 @@ export function TraderOverviewScreen({ initialData }: TraderOverviewScreenProps)
   );
 
   const data = query.data;
+
+  const pairsByBook: Partial<Record<TraderBook, { closed: number; min: number }>> = data
+    ? Object.fromEntries(
+        data.books.filter((b) => b.pairs !== null).map((b) => [b.book, { closed: b.pairs!.closed, min: b.pairs!.min }])
+      )
+    : {};
 
   if (!data) {
     return (
@@ -81,20 +89,27 @@ export function TraderOverviewScreen({ initialData }: TraderOverviewScreenProps)
         />
       </Panel>
       <ContextStrip market={data.market} directions={data.directions} version={data.selection.version} />
-      <VersionSelect selection={data.selection} onChange={setVersion} />
-      <Panel title="Open positions" level={2}>
-        <PositionsTable
-          rows={data.openPositions}
-          nowMs={data.nowMs}
-          caption="Open positions of every book"
-        />
-      </Panel>
-      <Panel title="Books" level={2}>
-        <BooksTable books={data.books} />
-      </Panel>
-      <Panel title="Recent events" level={2}>
-        <RecentEvents events={data.events} />
-      </Panel>
+      <VersionSelect selection={data.selection} value={version} onChange={setVersion} />
+      <div
+        aria-busy={query.isPlaceholderData}
+        className={cn('space-y-6 transition-opacity motion-reduce:transition-none', query.isPlaceholderData && 'opacity-60')}
+      >
+        <Panel title="Open positions" level={2}>
+          <PositionsTable
+            rows={data.openPositions}
+            nowMs={data.nowMs}
+            caption="Open positions of every book"
+            groupByBook
+            pairsByBook={pairsByBook}
+          />
+        </Panel>
+        <Panel title="Books" level={2}>
+          <BooksTable books={data.books} />
+        </Panel>
+        <Panel title="Recent events" level={2}>
+          <RecentEvents events={data.events} />
+        </Panel>
+      </div>
       <UpdatedAt
         dataUpdatedAt={query.dataUpdatedAt}
         isFetching={query.isFetching}

@@ -91,4 +91,19 @@ describe('useTraderView', () => {
     });
     expect(vi.mocked(globalThis.fetch)).toHaveBeenCalledTimes(2);
   });
+
+  it('stamps server-rendered data at its nowMs, so server and client print the same update time', () => {
+    vi.spyOn(globalThis, 'fetch').mockImplementation(() =>
+      Promise.resolve(
+        new Response(JSON.stringify({ data: { nowMs: 1700000060000 } }), { status: 200 })
+      )
+    );
+
+    const { result } = renderHook(
+      () => useTraderView('overview', { version: '7' }, { nowMs: 1700000000000 }),
+      { wrapper: createWrapper() }
+    );
+
+    expect(result.current.dataUpdatedAt).toBe(1700000000000);
+  });
 });

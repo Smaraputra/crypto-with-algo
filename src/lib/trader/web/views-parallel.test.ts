@@ -12,7 +12,8 @@ import { PAIR_SIGNALS, type PairReport, type PairSignal } from '@/lib/trader/pai
 import { TRADER_BOOKS, type TraderAuditRecord, type TraderBook, type TraderPositionRecord } from '@/lib/trader/types';
 import { ENGINE_VERSION } from '@/lib/trader/version';
 import type { BtcMinuteCache } from './btc-adjusted';
-import { ViewParamError, WEB_READ_LANES, buildView, type BookData, type OverviewData, type ViewDeps } from './views';
+import { createPairReportCache } from './pair-cache';
+import { EVENTS_MAX, ViewParamError, WEB_READ_LANES, buildView, type BookData, type OverviewData, type ViewDeps } from './views';
 
 const NOW = 1_795_265_000_000;
 const delay = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -389,8 +390,8 @@ describe('trader web views parallel reads', () => {
     const auditCalls = recordedCommands.filter((c): c is Extract<TraderCommand, { name: 'audit' }> => c.name === 'audit' && !c.kind);
     expect(auditCalls).toHaveLength(1);
     expect(auditCalls[0].limit).toBe(200);
-    const expected = rows.filter((r) => !noiseSet.has(r.kind)).slice(0, 20);
-    expect(out.events).toHaveLength(20);
+    const expected = rows.filter((r) => !noiseSet.has(r.kind)).slice(0, EVENTS_MAX);
+    expect(out.events).toHaveLength(100);
     expect(out.events.map((e) => e.t)).toEqual(expected.map((e) => e.t));
     expect(out.events.map((e) => e.detail)).toEqual(expected.map((e) => e.detail));
   });
@@ -424,8 +425,8 @@ describe('trader web views parallel reads', () => {
     const out = (await buildView('overview', new URLSearchParams(), deps)) as OverviewData;
     const auditCalls = recordedCommands.filter((c): c is Extract<TraderCommand, { name: 'audit' }> => c.name === 'audit' && !c.kind);
     expect(auditCalls.map((c) => c.limit)).toEqual([200, 1000]);
-    const expected = fullWindow.filter((r) => !noiseSet.has(r.kind)).slice(0, 20);
-    expect(out.events).toHaveLength(20);
+    const expected = fullWindow.filter((r) => !noiseSet.has(r.kind)).slice(0, EVENTS_MAX);
+    expect(out.events).toHaveLength(25);
     expect(out.events.map((e) => e.t)).toEqual(expected.map((e) => e.t));
     expect(out.events.map((e) => e.detail)).toEqual(expected.map((e) => e.detail));
   });
@@ -490,5 +491,53 @@ describe('trader web views parallel reads', () => {
       expect(closedStarts.length).toBeGreaterThan(0);
       expect(Math.min(...closedStarts)).toBeGreaterThanOrEqual(Math.max(...openEnds));
     }
+  });
+
+  it('with pairCache, two overview builds 30 s apart issue each (signal, segment) pairs read once', async () => {
+    let nowMs = NOW;
+    deps.now = () => nowMs;
+    deps.pairCache = createPairReportCache();
+    setupMock(async (command) => defaultAnswer(command));
+
+    await buildView('overview', new URLSearchParams(), deps);
+    const firstPairs = recordedCommands.filter((c) => c.name === 'pairs').length;
+    expect(firstPairs).toBeGreaterThan(0);
+
+    nowMs = NOW + 30_000;
+    recordedCommands.length = 0;
+    await buildView('overview', new URLSearchParams(), deps);
+    expect(recordedCommands.filter((c) => c.name === 'pairs')).toHaveLength(0);
+  });
+
+  it('with pairCache, a rollback gives two segments two distinct keys, each read once', async () => {
+    deps.pairCache = createPairReportCache();
+    setupMock(async (command) => {
+      if (command.name === 'audit' && command.kind === 'engine_start') {
+        return [
+          makeAudit({ t: 100, kind: 'engine_start', engineVersion: ENGINE_VERSION, book: null, symbol: null }),
+          makeAudit({ t: 200, kind: 'engine_start', engineVersion: ENGINE_VERSION - 1, book: null, symbol: null }),
+          makeAudit({ t: 300, kind: 'engine_start', engineVersion: ENGINE_VERSION, book: null, symbol: null }),
+        ];
+      }
+      return defaultAnswer(command);
+    });
+
+    await buildView('overview', new URLSearchParams(), deps);
+    const signalCount = Object.keys(PAIR_SIGNALS).length;
+    expect(recordedCommands.filter((c) => c.name === 'pairs')).toHaveLength(2 * signalCount);
+
+    recordedCommands.length = 0;
+    await buildView('overview', new URLSearchParams(), deps);
+    expect(recordedCommands.filter((c) => c.name === 'pairs')).toHaveLength(0);
+  });
+
+  it('without pairCache both builds issue all reads', async () => {
+    setupMock(async (command) => defaultAnswer(command));
+
+    await buildView('overview', new URLSearchParams(), deps);
+    const firstPairs = recordedCommands.filter((c) => c.name === 'pairs').length;
+    recordedCommands.length = 0;
+    await buildView('overview', new URLSearchParams(), deps);
+    expect(recordedCommands.filter((c) => c.name === 'pairs')).toHaveLength(firstPairs);
   });
 });

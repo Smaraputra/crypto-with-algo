@@ -6,10 +6,12 @@ import type { VersionSelection } from '@/lib/trader/web/views';
 export interface VersionSelectProps {
   selection: VersionSelection;
   onChange: (v: string) => void;
+  /** Shows the version just clicked while its data still loads; defaults to the data's version. */
+  value?: string;
   className?: string;
 }
 
-export function VersionSelect({ selection, onChange, className }: VersionSelectProps) {
+export function VersionSelect({ selection, onChange, value, className }: VersionSelectProps) {
   const options: SegmentedControlOption[] = [
     ...selection.versions.map((v) => ({
       value: String(v),
@@ -25,7 +27,7 @@ export function VersionSelect({ selection, onChange, className }: VersionSelectP
     <div className={cn('flex flex-col gap-2', className)}>
       <SegmentedControl
         options={options}
-        value={String(selection.version)}
+        value={value ?? String(selection.version)}
         onChange={onChange}
         legend="Engine version"
       />
