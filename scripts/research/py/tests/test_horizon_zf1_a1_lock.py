@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
+import json
 from fractions import Fraction
 from typing import Any
 
@@ -133,9 +135,60 @@ def test_an_unfilled_module_names_every_bracket(monkeypatch: pytest.MonkeyPatch)
     assert lock.bracket_problems() == BRACKET_NAMES
 
 
-def test_the_committed_module_has_no_bracket_filled_yet() -> None:
-    # The lead fills the brackets from the checks before the signature, and removes this test with the first one.
-    assert lock.bracket_problems() == BRACKET_NAMES
+# The brackets that the dry run S15 and the registration S16 fill, in `BRACKETS` order. Every other bracket is filled
+# from the checks S1 to S13 (step S14).
+OPEN_AFTER_S14 = (
+    "RECOVERY_M",
+    "RECOVERY_T",
+    "RECOVERY_M_BES",
+    "RECOVERY_T_BES",
+    "IMAGE_TAG",
+    "IMAGE_ID",
+    "MEMORY_CAP",
+    "ARCHIVE_PATH",
+    "OUTPUT_PATH",
+)
+
+
+def test_the_committed_module_leaves_open_only_the_brackets_of_the_dry_run_and_the_registration() -> None:
+    assert lock.bracket_problems() == OPEN_AFTER_S14
+
+
+def test_the_brackets_filled_at_s14_hold_the_values_of_the_text_and_the_checks() -> None:
+    assert lock.SPAN_FIRST == dt.date(2026, 2, 9) and lock.SPAN_FIRST.weekday() == 0
+    assert lock.EXCLUDED_MONTHS == tuple(f"2025-{month:02d}" for month in range(1, 13))
+    assert (lock.CLOCK_COLUMN, lock.CLOCK_UNIT) == ("transaction_time", "us")
+    assert (lock.MAKER_FEE_COLUMN, lock.TAKER_FEE_COLUMN) == ("maker_fee", "taker_fee")
+    assert lock.TAKER_EVENT_RULE == "side" and lock.TAKER_EVENT_RULE in lock.EVENT_RULES
+    assert lock.D_Z == 300_000
+    assert lock.FEE_SETS is not None
+    assert sorted(lock.FEE_SETS["taker"]["P"]) == sorted(RULE6_HOLDS)
+    assert lock.FEE_SETS["maker"]["P"] == ["20", "28", "30", "32", "34", "36", "38", "39", "40"]
+    assert lock.FEE_SETS["maker"]["PLUS"] == lock.FEE_SETS["taker"]["PLUS"] == ["50"]
+    assert lock.FEE_SETS["maker"]["ADV"] == lock.FEE_SETS["taker"]["ADV"] == ["100"]
+    assert lock.D_P == RULE6_HOLDS and type(lock.D_P) is dict
+    assert lock.REGISTERED_LEGS == ("M", "T") and lock.STRUCK_LEGS == {}
+    assert lock.NON_CRYPTO is not None and len(lock.NON_CRYPTO) == 109
+    assert all(type(key) is int and isinstance(value, str) for key, value in lock.NON_CRYPTO.items())
+    assert lock.S_REF == 0.5715069191350133
+    # rule 4 item 4: SHARE is 0.10 / S_ref, in floating point exactly
+    assert lock.SHARE == 0.10 / lock.S_REF == 0.17497600930423018
+    # byte pins: the two source files of S7 and S10b, rebuilt from the lock's values
+    assert (
+        hashlib.sha256(
+            (json.dumps({str(k): v for k, v in lock.NON_CRYPTO.items()}, separators=(",", ":")) + "\n").encode()
+        ).hexdigest()
+        == "f1a04507749c9bf6c7f838b4199720e1bf38dc19a0f741522f4db1559c32027a"
+    )
+    assert (
+        hashlib.sha256((json.dumps(lock.FEE_SETS, sort_keys=True) + "\n").encode()).hexdigest()
+        == "1323c89b16e457bcab9f1d6469b75626c5620474d0ed1c70d64730b90d3cb923"
+    )
+
+
+def test_the_committed_module_has_no_hold_or_leg_problem() -> None:
+    assert lock.hold_problems() == ()
+    assert lock.leg_problems() == ()
 
 
 def test_a_bracket_that_is_set_drops_out_of_the_problems(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -311,7 +364,8 @@ def test_the_long_hold_of_rule_10_c_names_no_hold_and_is_not_checked(monkeypatch
 
 
 def test_the_fee_sets_bracket_is_accepted_by_parse_sets_once_it_is_filled() -> None:
-    # a runtime condition, not a skip mark: the committed module is unfilled, a filled one must parse
+    # a runtime condition, not a skip mark: the committed module has FEE_SETS filled since S14, and a filled one must
+    # parse
     if lock.FEE_SETS is None:
         assert "FEE_SETS" in lock.bracket_problems()
     else:

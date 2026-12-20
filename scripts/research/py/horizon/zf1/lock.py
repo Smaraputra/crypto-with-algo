@@ -1,7 +1,7 @@
 # ruff: noqa: E501
 """**HORIZON ZF1 LOCK (study id `horizon-zf1`, 0 trials, a measurement).** This text is the specification. The code beside it is part of the lock: `lock_digest()` is the sha256 of the bytes of every `horizon/zf1/*.py` file, sorted by name: for each file in name order the hash is fed the file name in UTF-8, a NUL byte, the file's bytes and a NUL byte, as `horizon-f1` builds its own. The owner signs `lock_digest()` after the checks of rule 12, the dry run of rule 11 and an Opus gate. Nothing is changed after the first real run.
 
-**Rule 1. The question.** Lighter's standard account pays no fee. On the judged weeks (2026-02-09 to 2026-06-28, venue documentation dated in section 5) its taker orders were held 300 ms, its resting orders were placed after 200 ms and its cancels were held 200 ms. A premium account paid a fee by staking tier, its taker orders were held 200 ms at no stake down to 140 ms at 500,000 staked LIT, and its cancels and post-only orders were not held. The venue changed these values after the span (today a standard account's resting orders are not delayed and its cancels are held 300 ms, and every premium tier is held 140 ms). This study uses the values in force on its dates. The Lighter track, the plan of record from 2026-11-11 to 2026-12-02 and parked as a venue idea since 2026-12-02 (owner: "Sandbox (Recommended)"), rests on the premise that an account of the zero-fee class is not systematically picked off by the faster class. Two measurements on real fills of the past test that premise. This study is a backtest measurement. It proposes no forward test, no forward lab and no live order.
+**Rule 1. The question.** Lighter's standard account pays no fee. On the judged weeks (2026-02-09 to 2026-06-28, venue documentation dated in section 5) its taker orders were held 300 ms, its resting orders were placed after 200 ms and its cancels were held 200 ms. A premium account paid a fee by staking tier, its taker orders were held 200 ms at no stake down to 140 ms at 500,000 staked LIT, and its cancels and post-only orders were not held. The venue changed these values after the span (today a standard account's resting orders are not delayed and its cancels are held 300 ms, and every premium tier is held 140 ms). This study uses the values in force on its dates. The Lighter track, the plan of record from 2026-11-11 to 2026-12-02 and parked as a venue idea since 2026-12-02 (owner: "Sandbox (Recommended)"), rests on the premise that an account of the zero-fee class is not systematically picked off by the faster class. Two measurements on real fills of the past test that premise. This study is a backtest measurement. It proposes no forward test, no forward lab and no live order. Check C8 found that only three markets are ever eligible on the judged weeks (ETH, BTC and SOL) and that BTC and ETH hold 0.977 of the pooled weight `W` in leg M and 0.965 in leg T, so the verdict of each leg over these 20 weeks is in effect a statement about BTC and ETH on Lighter, SOL holding the rest (0.023 and 0.035), and says nothing measured about any market that was never eligible.
 
 - M, the maker leg: is the one-second markout of a fill worse when the resting order belonged to a zero-fee account than when it belonged to a premium account?
 - T, the taker leg: does a zero-fee taker pay more price drift, from the print-mid proxy one documented hold before its execution to its first match, than a premium taker over its own hold?
@@ -13,7 +13,7 @@ What each answer leads to. Lighter is parked (owner, 2026-12-02). Every outcome 
 | T | On file: over the dense perp markets of the span, zero-fee taker events did not show more drift over their 300 ms hold than premium events over their own tier hold (140 to 200 ms): the interval of the extra drift lay wholly below the line. It does not show what the hold costs an order sent on fast information, because the two classes are different traders | On file: the estimated extra drift reached the line and its interval excluded zero, with both interval ends, in scaled bps and as a part of the reference spread. Any later proposal to trade on Lighter as a standard-account taker, an f1 pass included, quotes it | On file as not decided, in its named form. No rerun on this span |
 | M | On file: the interval of the maker cost of zero-fee resting orders lay wholly below the line. Resting orders at a standard account stay unbuilt and untested | On file: the estimated maker cost of zero-fee resting orders reached the line and its interval excluded zero, with both interval ends. Any later proposal of resting orders at a standard account on Lighter quotes it | As for leg T |
 
-WHAT A VERDICT IS ABOUT. Every perp market that passes the density rule carries the verdict, the stock, currency and commodity perps included (owner decisions 3 and 10). Within each kept week the estimate weights the two-class market-minutes by `n_Z x n_P / (n_Z + n_P)` with no market cap (owner decision 9), and then averages the kept weeks with equal weight (rule 7). Each market's difference is read against its own spread proxy, held between the floor and the cap of rule 4 item 5 (owner decision 8). A PASS therefore says: on the dense perp markets of Lighter, for fills labelled by their fee value, the zero-fee class is not picked off by the stated share of the bounded spread proxy or more, in the week-equal mean of fill-weighted week values. Inside a week the markets with the most two-class fills decide, and a busy week counts no more than a quiet kept week. Check C8, in its first run on the 25 weeks of draft 22, found five markets ever eligible (ETH, BTC, SOL, market 24 and LIT) and BTC and ETH holding 0.968 of the pooled weight `W` in leg M and 0.830 in leg T, so the verdict is in effect theirs. C8 runs again on the judged weeks of this draft, and the result also reports each market's mean share of the week weight across the kept weeks, which is its share of the verdict. It is no market's own verdict, and a material cost on a small market can sit inside a pooled PASS. The measurement describes the accounts that traded. It is not a forecast of what one new 10 USD account would pay.
+WHAT A VERDICT IS ABOUT. Every perp market that passes the density rule carries the verdict, the stock, currency and commodity perps included (owner decisions 3 and 10). Within each kept week the estimate weights the two-class market-minutes by `n_Z x n_P / (n_Z + n_P)` with no market cap (owner decision 9), and then averages the kept weeks with equal weight (rule 7). Each market's difference is read against its own spread proxy, held between the floor and the cap of rule 4 item 5 (owner decision 8). A PASS therefore says: on the dense perp markets of Lighter, for fills labelled by their fee value, the zero-fee class is not picked off by the stated share of the bounded spread proxy or more, in the week-equal mean of fill-weighted week values. Inside a week the markets with the most two-class fills decide, and a busy week counts no more than a quiet kept week. Check C8, rerun on the 20 judged weeks, found three markets ever eligible (ETH, BTC and SOL) and BTC and ETH holding 0.977 of the pooled weight `W` in leg M and 0.965 in leg T, so the verdict is in effect theirs (rule 1). Its first run, on the 25 weeks of draft 22, found five markets and 0.968 and 0.830, and is superseded. The result also reports each market's mean share of the week weight across the kept weeks, which is its share of the verdict. It is no market's own verdict, and a material cost on a small market can sit inside a pooled PASS. The measurement describes the accounts that traded. It is not a forecast of what one new 10 USD account would pay.
 
 **Rule 2. Data, span, markets and population.**
 
@@ -50,8 +50,8 @@ WHAT A VERDICT IS ABOUT. Every perp market that passes the density rule carries 
 
 1. THE REFERENCE. The archive holds trades, not quotes, so the reference is a mid proxy built from prints. For a market and a clock `u`: `a(u)` is the price of the last print with `s = +1` and `x <= u`, `b(u)` the price of the last print with `s = -1` and `x <= u`. `M(u) = (a(u) + b(u)) / 2` when both exist with `x > u - STALE`, `STALE = 5,000,000` microseconds. Otherwise `M(u)` is undefined. "Last" is by `(x, id)`.
 2. THE SPREAD OF A MARKET-WEEK (owner decision 8, owner decision 13, choice A). No quoted spread exists for the span. The spread is the trade-based proxy the program already uses, taken from the per-minute fold of this archive (`lighter/fold_trades.py`, version v1, read as files): for every minute of the week in which the fold row has both `last_buy_px` and `last_sell_px` and `|last_buy_ts - last_sell_ts| <= 2,000` ms, `y = 10,000 x (last_buy_px - last_sell_px) / ((last_buy_px + last_sell_px) / 2)`. With at least `SPREAD_MIN_MINUTES = 500` such minutes in the week, `S_kv` is the median of `y`. With fewer, the market-week has no measured spread and is not eligible. The fold holds no account id and no fee field, so nothing computed from it can be a difference between classes.
-3. THE REFERENCE SPREAD: `S_ref = [from the rerun of C11 on the judged weeks of this draft]` bps is the median of `S_kv` over the market-weeks of the perp markets with symbol exactly `BTC`, `ETH` or `SOL` in the judged weeks. The first run of C11, on the 25 weeks of draft 22, read 0.5478915957342726 bps over 75 market-weeks (spread record sha256 0c292ecdea52e02d821eafccc8b15d63002db57551b05c47c1652f16e9f605d6) and is superseded.
-4. THE SHARE: `SHARE = 0.10 / S_ref = [from the rerun of C11]` (the first run read 0.18251785714285715). The owner's line of 0.10 bps a fill was set against the cheapest markets. `SHARE` is that line expressed as a part of their spread, in the same proxy that is then applied to every market, so no figure from a live order book is mixed with the proxy.
+3. THE REFERENCE SPREAD: `S_ref = 0.5715069191350133` bps is the median of `S_kv` over the market-weeks of the perp markets with symbol exactly `BTC`, `ETH` or `SOL` in the judged weeks (the rerun of C11 on the judged weeks of this draft, 60 market-weeks, spread record sha256 72124d6d0240294323dde96daefc6b8c9b6a4829f7d58b92e0ce2d44dd2f9470). The first run of C11, on the 25 weeks of draft 22, read 0.5478915957342726 bps over 75 market-weeks (spread record sha256 0c292ecdea52e02d821eafccc8b15d63002db57551b05c47c1652f16e9f605d6) and is superseded.
+4. THE SHARE: `SHARE = 0.10 / S_ref = 0.17497600930423018` (the rerun of C11. The first run read 0.18251785714285715). The owner's line of 0.10 bps a fill was set against the cheapest markets. `SHARE` is that line expressed as a part of their spread, in the same proxy that is then applied to every market, so no figure from a live order book is mixed with the proxy.
 5. FLOOR AND CAP: `S*_kv = min(max(S_kv, 0.5 x S_ref), 10 x S_ref)`. A market's line is `SHARE x S*_kv` bps a fill, which is 0.10 bps where `S*_kv = S_ref`, never below 0.05 bps and never above 1.00 bps.
 6. FROZEN BEFORE ANY OUTCOME: the command `spread` reads only the four fold columns named above and `market_id` and `minute`, for fold days up to 2026-06-30, and writes every `S_kv` with its count of minutes, `S*_kv`, `S_ref` and `SHARE` into a record whose sha256 is in the registration anchor. Each fold day file must match the `output_sha256` of its manifest line, and the fold manifest must have the sha256 that the registration anchors of `lighter-l1` and `horizon-l1` hold (`f95f46b0...2f9924`), so the source was pinned before this study existed. The run recomputes nothing of it and reads the record.
 
@@ -76,7 +76,7 @@ WHAT A VERDICT IS ABOUT. Every perp market that passes the density rule carries 
 3. PASS: the data clauses of rule 9 hold and `h_hi < LINE`. When the interval also lies above zero the leg reads "PASS, with a measured cost of `h` scaled bps a fill, `h / S_ref` of the spread".
 4. FAIL: the data clauses hold, `h_lo > 0` and `h >= LINE`. A FAIL shows that the estimated cost reached the line and that the cost is above zero. It does not show that the cost is at or above the line, which would need `h_lo >= LINE`. The interval ends are reported with it.
 5. CANNOT BE DECIDED: every other case, and every case in which a data clause fails. Its two forms are named in the result: "too wide" (`h_lo <= 0` and `h_hi >= LINE`) and "shown, size unresolved" (`h_lo > 0`, `h < LINE <= h_hi`).
-6. REGISTERED LEGS: `[M and T, or M alone, or T alone, from C8]`. C4 strikes no leg: the clock is present on every judged month. A leg that C4 or C8 strikes before the signature is not registered and not judged: no estimate, verdict or view of rule 10 is computed for it, and the result names it with the check that struck it and holds nothing else of it. The passes may form its counts and sums in memory beside those of the registered leg, the stops of rule 9 item 3 (the recount of the density rule included) apply to them, and nothing of them is written or printed. If both are struck the study is not registered.
+6. REGISTERED LEGS: `M and T` (the rerun of C8: each leg keeps all 20 judged weeks, the floor being 12). C4 strikes no leg: the clock is present on every judged month. A leg that C4 or C8 strikes before the signature is not registered and not judged: no estimate, verdict or view of rule 10 is computed for it, and the result names it with the check that struck it and holds nothing else of it. The passes may form its counts and sums in memory beside those of the registered leg, the stops of rule 9 item 3 (the recount of the density rule included) apply to them, and nothing of them is written or printed. If both are struck the study is not registered.
 
 **Rule 9. Data clauses, exclusions and stop rules.**
 
@@ -123,11 +123,11 @@ No figure here is the return of a trading rule. A later study of resting orders 
 
 **Rule 14. Recording** (owner decision 7). 0 trials: no rule is traded and no return of a rule is computed. The study is entered in `scripts/research/ledger.ts` as a measurement entry (`kind: 'measurement'`, `trials: 0`) in the commit that registers it. A measurement entry changes no total. The two verdicts are charged to neither the forward ceiling of 0.10 nor the sealed budget of 0.05, because no claim about a trading rule follows from them. It is also recorded by its registration anchor, its result record `scripts/research/py/records/horizon_zf1_result.json`, the records bound to it by rule 12 and rule 13 item 3, and the changelog.
 
-**Power, with its assumptions.** The number of kept weeks `n` is `[from the rerun of C8]`: a week needs both classes and 5,000 usable cells, and the judged weeks are at most 20 (rule 2 item 2). Rule 11 item 6 recomputes this paragraph at the kept weeks with the dry run's week SD before signing, labelled synthetic. The standard deviation `s` of a week value, in scaled basis points, cannot be known without the outcome and is assumed. Fill weights pull it toward what the largest markets alone would give. I take 0.10 to 0.40 as the range to plan for and show 0.80 as the bad case. Figures at 12 weeks (the floor of clause (x)) and at 20 weeks (the bound), with no autocorrelation: at `s = 0.10` a true zero reads PASS with probability 0.81 and 0.98, and a true cost of 0.15 reads FAIL with 0.96 and 0.99. At `s = 0.20`: PASS at zero 0.19 and 0.42, FAIL at a true 0.20 0.81 and 0.98. At `s = 0.40`: PASS at zero 0.04 and 0.09, FAIL at a true 0.30 0.50 and 0.82. At `s = 0.80`: PASS at zero 0.02 and 0.03, FAIL at a true 0.50 0.33 and 0.64. An autocorrelation of 0.3 between weeks widens the interval by 1.36: at `s = 0.20` PASS at zero falls to 0.09 and 0.21. A true cost exactly at the line reads FAIL with probability 0.19 at 12 weeks and 0.42 at 20 weeks when `s = 0.20`, because FAIL also needs the interval above zero and its half-width exceeds the line at these counts. Earlier drafts showed 26, 39 and 75 weeks, which cannot occur. What limits this study is validity (rule 10), the spread proxy and the spread of week values, not the number of fills. The figures are a normal approximation with a known week SD and the t quantile of the interval: `.superpowers/research/tools/sandbox-checks/e1gate_power.py` (kept in the notes repository, commit `a09ae088aea5b61f7cfdff34549a16aa1285fe90`) gives the 12-week figures, and the research lead computed the 20-week figures on 2026-12-20 with the same formula.
+**Power, with its assumptions.** The number of kept weeks `n` is 20 in each leg (the rerun of C8): a week needs both classes and 5,000 usable cells, and the judged weeks are at most 20 (rule 2 item 2). Rule 11 item 6 recomputes this paragraph at the kept weeks with the dry run's week SD before signing, labelled synthetic. The standard deviation `s` of a week value, in scaled basis points, cannot be known without the outcome and is assumed. Fill weights pull it toward what the largest markets alone would give. I take 0.10 to 0.40 as the range to plan for and show 0.80 as the bad case. Figures at 12 weeks (the floor of clause (x)) and at 20 weeks (the bound), with no autocorrelation: at `s = 0.10` a true zero reads PASS with probability 0.81 and 0.98, and a true cost of 0.15 reads FAIL with 0.96 and 0.99. At `s = 0.20`: PASS at zero 0.19 and 0.42, FAIL at a true 0.20 0.81 and 0.98. At `s = 0.40`: PASS at zero 0.04 and 0.09, FAIL at a true 0.30 0.50 and 0.82. At `s = 0.80`: PASS at zero 0.02 and 0.03, FAIL at a true 0.50 0.33 and 0.64. An autocorrelation of 0.3 between weeks widens the interval by 1.36: at `s = 0.20` PASS at zero falls to 0.09 and 0.21. A true cost exactly at the line reads FAIL with probability 0.19 at 12 weeks and 0.42 at 20 weeks when `s = 0.20`, because FAIL also needs the interval above zero and its half-width exceeds the line at these counts. Earlier drafts showed 26, 39 and 75 weeks, which cannot occur. What limits this study is validity (rule 10), the spread proxy and the spread of week values, not the number of fills. The figures are a normal approximation with a known week SD and the t quantile of the interval: `.superpowers/research/tools/sandbox-checks/e1gate_power.py` (kept in the notes repository, commit `a09ae088aea5b61f7cfdff34549a16aa1285fe90`) gives the 12-week figures, and the research lead computed the 20-week figures on 2026-12-20 with the same formula.
 
-**Prediction** (registered before any run, written by the research lead on 2026-12-20 after S11 was read and before 05:07:22Z, before S12 ended (about 05:19:52Z) and before S13 started, before either record was read and before any outcome was computed, so C8 tests its first three figures. The verdict and kill line probabilities are conditional on the leg being registered and producing a result. The probabilities were set for draft 22's design (25 weeks, one 140 ms premium hold) and were not revised): BTC and ETH together hold more than half of the pooled weight `W` in each registered leg with probability 0.60, and more than 70% with 0.35. C8 strikes no leg (both keep at least 12 weeks) with probability 0.95. Leg M reads FAIL with probability 0.45, PASS 0.15, CANNOT BE DECIDED 0.40: a zero-fee resting order cannot cancel for 200 ms and a premium one can, so its fills should be the worse ones, and at most 20 weeks makes a PASS hard to reach. Leg T reads FAIL with probability 0.30, PASS 0.15, CANNOT BE DECIDED 0.55: a longer hold costs more whenever takers trade on fast information, and the composition of the classes or a low recovery factor can blur it. The approved kill line (the interval contains zero) holds in leg M with probability 0.15 and in leg T with 0.25. The dry run gives a recovery factor below 0.5 to leg M with probability 0.10 and to leg T with 0.25. No figure of S1 to S11 is predicted here, since all of them were read before this was written. Scored by the first run of C8 (on the 25 weeks of draft 22, read after this was written): BTC and ETH held more than 70% of `W` in both legs (0.968 in leg M, 0.830 in leg T), and no leg was struck. The rerun on the judged weeks of draft 23 is the score of record. Draft 23 corrected two words of this paragraph (the cancel hold of 200 ms documented for the span, in place of 300 ms, and 20 weeks in place of 25) and changed no probability."""
+**Prediction** (registered before any run, written by the research lead on 2026-12-20 after S11 was read and before 05:07:22Z, before S12 ended (about 05:19:52Z) and before S13 started, before either record was read and before any outcome was computed, so C8 tests its first three figures. The verdict and kill line probabilities are conditional on the leg being registered and producing a result. The probabilities were set for draft 22's design (25 weeks, one 140 ms premium hold) and were not revised): BTC and ETH together hold more than half of the pooled weight `W` in each registered leg with probability 0.60, and more than 70% with 0.35. C8 strikes no leg (both keep at least 12 weeks) with probability 0.95. Leg M reads FAIL with probability 0.45, PASS 0.15, CANNOT BE DECIDED 0.40: a zero-fee resting order cannot cancel for 200 ms and a premium one can, so its fills should be the worse ones, and at most 20 weeks makes a PASS hard to reach. Leg T reads FAIL with probability 0.30, PASS 0.15, CANNOT BE DECIDED 0.55: a longer hold costs more whenever takers trade on fast information, and the composition of the classes or a low recovery factor can blur it. The approved kill line (the interval contains zero) holds in leg M with probability 0.15 and in leg T with 0.25. The dry run gives a recovery factor below 0.5 to leg M with probability 0.10 and to leg T with 0.25. No figure of S1 to S11 is predicted here, since all of them were read before this was written. Scored by the first run of C8 (on the 25 weeks of draft 22, read after this was written): BTC and ETH held more than 70% of `W` in both legs (0.968 in leg M, 0.830 in leg T), and no leg was struck. The rerun on the judged weeks of draft 23 is the score of record. Scored by the rerun of C8 (on the 20 judged weeks from 2026-02-09, read by the research lead on 2026-12-20 before 11:25:45Z, three markets ever eligible): BTC and ETH held more than half and more than 70% of `W` in both legs (0.977 in leg M, 0.965 in leg T), and no leg was struck. The first read (on the 25 weeks of draft 22, five markets ever eligible, read on 2026-12-20 before 06:15:17Z) is kept above for comparison. The prediction was written before either read. Draft 23 corrected two words of this paragraph (the cancel hold of 200 ms documented for the span, in place of 300 ms, and 20 weeks in place of 25) and changed no probability."""
 
-# The constants of rules 2 to 11 of horizon-zf1 (lock draft 25, whose text to sign is the docstring above) and the
+# The constants of rules 2 to 11 of horizon-zf1 (lock draft 27, whose text to sign is the docstring above) and the
 # brackets of its text, in one place.
 #
 # `estimate.py` and `skeleton.py` define no number of these rules themselves: every one comes from here. The floor, the
@@ -265,26 +265,42 @@ PLANT_T_LEAD_US = 250_000
 # ---------------------------------------------------------------- the brackets (the lead fills them before signing)
 
 # Rule 2 item 2, `SPAN_FIRST = [a Monday, from C2]`, moved later where C10 says so (checks C2, C10).
-SPAN_FIRST: dt.date | None = None
+SPAN_FIRST: dt.date | None = dt.date(2026, 2, 9)
 # Rule 2 item 2, `EXCLUDED_MONTHS = [months from C4 and C7, or NONE]` (checks C4, C7). `()` is the answer NONE.
-EXCLUDED_MONTHS: tuple[str, ...] | None = None
+EXCLUDED_MONTHS: tuple[str, ...] | None = (
+    "2025-01",
+    "2025-02",
+    "2025-03",
+    "2025-04",
+    "2025-05",
+    "2025-06",
+    "2025-07",
+    "2025-08",
+    "2025-09",
+    "2025-10",
+    "2025-11",
+    "2025-12",
+)
 # Rule 3 item 1, `[transaction_time ..., from C4]`, the name of the event clock column (check C4).
-CLOCK_COLUMN: str | None = None
+CLOCK_COLUMN: str | None = "transaction_time"
 # Rule 3 item 1, `[unit, from C4]`, the unit of the event clock, `us` or `ms` (check C4).
-CLOCK_UNIT: str | None = None
+CLOCK_UNIT: str | None = "us"
 # Rule 3 item 5, `[maker fee column name, C1]` (check C1).
-MAKER_FEE_COLUMN: str | None = None
+MAKER_FEE_COLUMN: str | None = "maker_fee"
 # Rule 3 item 5, `[taker fee column name, C1]` (check C1).
-TAKER_FEE_COLUMN: str | None = None
+TAKER_FEE_COLUMN: str | None = "taker_fee"
 # Rule 3 item 5, the four sets `[PREMIUM_MAKER set, C2]`, `[PREMIUM_TAKER set, C2]`, `[PLUS set, C2]` and
 # `[ADV set, C2]` (check C2), as a mapping in the form of the sets file: {"maker": {"P": [...], "PLUS": [...], "ADV":
 # [...]}, "taker": {...}}.
-FEE_SETS: dict[str, dict[str, list[str]]] | None = None
+FEE_SETS: dict[str, dict[str, list[str]]] | None = {
+    "maker": {"P": ["20", "28", "30", "32", "34", "36", "38", "39", "40"], "PLUS": ["50"], "ADV": ["100"]},
+    "taker": {"P": ["196", "200", "210", "224", "238", "252", "266", "273", "280"], "PLUS": ["50"], "ADV": ["100"]},
+}
 # Rule 6, `[C6: kept as written, or market, taker account, side and x]`, one of EVENT_RULES (check C6).
-TAKER_EVENT_RULE: str | None = None
+TAKER_EVENT_RULE: str | None = "side"
 # Rule 6, `D_Z = 300,000` microseconds as documented, `[C10: kept as documented, or the dated values C10 finds]`. Filled
 # from check C10 and never defaulted: the documented value is 300_000.
-D_Z: int | None = None
+D_Z: int | None = 300_000
 # Rule 6 of lock draft 25, the documented taker hold in microseconds of each premium fee value, keyed by the fee key
 # string of the sets file (`checks.fee_keys`): 280 -> 200 ms down to 196 -> 140 ms, and the flat fee 200 of before the
 # tiers -> 150 ms. Read-only: the study never edits this map.
@@ -303,18 +319,138 @@ D_P_RULE6_US: Mapping[str, int] = MappingProxyType(
 )
 # Rule 6 of lock draft 25, the hold of each taker fee value of `FEE_SETS["taker"]["P"]`. Filled before signing as a
 # plain dict equal to `D_P_RULE6_US` restricted to those keys, never defaulted (check C10).
-D_P: dict[str, int] | None = None
+D_P: dict[str, int] | None = {
+    "196": 140_000,
+    "200": 150_000,
+    "210": 150_000,
+    "224": 160_000,
+    "238": 170_000,
+    "252": 180_000,
+    "266": 190_000,
+    "273": 195_000,
+    "280": 200_000,
+}
 # Rule 8 item 6, `[M and T, or M alone, or T alone, from C4 and C8]` (checks C4, C8).
-REGISTERED_LEGS: tuple[str, ...] | None = None
+REGISTERED_LEGS: tuple[str, ...] | None = ("M", "T")
 # Rule 8 item 6, the legs that check C4 or C8 struck before the signature, each mapped to the check that struck it,
 # `"C4"` or `"C8"` (checks C4, C8). Filled together with REGISTERED_LEGS: an empty mapping when no leg is struck.
-STRUCK_LEGS: dict[str, str] | None = None
+STRUCK_LEGS: dict[str, str] | None = {}
 # Rule 2 item 4, `NON_CRYPTO = [market ids with their symbols, from C5]` (check C5).
-NON_CRYPTO: dict[int, str] | None = None
+NON_CRYPTO: dict[int, str] | None = {
+    48: "PAXG",
+    92: "XAU",
+    93: "XAG",
+    96: "EURUSD",
+    97: "GBPUSD",
+    98: "USDJPY",
+    99: "USDCHF",
+    100: "USDCAD",
+    105: "USDKRW",
+    106: "AUDUSD",
+    107: "NZDUSD",
+    108: "HOOD",
+    109: "COIN",
+    110: "NVDA",
+    111: "PLTR",
+    112: "TSLA",
+    113: "AAPL",
+    114: "AMZN",
+    115: "MSFT",
+    116: "GOOGL",
+    117: "META",
+    121: "CRCL",
+    122: "MSTR",
+    123: "BMNR",
+    128: "SPY",
+    129: "QQQ",
+    136: "XCU",
+    137: "INTC",
+    138: "AMD",
+    139: "SNDK",
+    140: "SAMSUNG",
+    141: "HYUNDAI",
+    142: "KRCOMP",
+    143: "SKHYNIX",
+    145: "WTI",
+    146: "XPD",
+    147: "XPT",
+    148: "HANMI",
+    150: "URA",
+    151: "ASML",
+    152: "DIA",
+    153: "IWM",
+    154: "BOTZ",
+    155: "MAGS",
+    156: "STRC",
+    158: "NATGAS",
+    159: "BRENTOIL",
+    160: "HYUNDAIUSD",
+    161: "SKHYNIXUSD",
+    162: "SAMSUNGUSD",
+    164: "MU",
+    165: "ORCL",
+    166: "EWY",
+    167: "CRWV",
+    168: "TSM",
+    169: "SOXX",
+    170: "WHEAT",
+    173: "SPACEX",
+    174: "MRVL",
+    175: "CBRS",
+    176: "GME",
+    177: "BABA",
+    178: "LITE",
+    179: "TTWO",
+    180: "US500",
+    181: "US100",
+    182: "H100",
+    186: "RKLB",
+    187: "DELL",
+    188: "IBM",
+    189: "NBIS",
+    191: "NOW",
+    192: "OPENAI",
+    193: "ANTHROPIC",
+    194: "SPCX",
+    195: "DRAM",
+    196: "BE",
+    197: "SOXL",
+    198: "USDHKD",
+    199: "MINIMAX",
+    200: "BYD",
+    201: "TENCENT",
+    202: "SMIC",
+    203: "XIAOMI",
+    204: "POPMART",
+    205: "ZHIPU",
+    206: "ARM",
+    207: "AAOI",
+    208: "NOK",
+    209: "QCOM",
+    210: "AVGO",
+    211: "BB",
+    216: "SKHY",
+    217: "CXMT",
+    218: "GEV",
+    220: "UNITREE",
+    222: "SOXS",
+    223: "WDC",
+    224: "AXTI",
+    225: "KIOXIA",
+    226: "KORU",
+    227: "US10Y",
+    228: "MRNA",
+    229: "STABLECOINX",
+    230: "SHEIN",
+    4096: "OURA",
+    4647: "TUR30",
+    7829: "IREN",
+    8286: "ASELS",
+}
 # Rule 4 item 3, `S_REF = [bps, from C11]` (check C11).
-S_REF: float | None = None
+S_REF: float | None = 0.5715069191350133
 # Rule 4 item 4, `SHARE = 0.10 / S_ref = [number, from C11]` (check C11).
-SHARE: float | None = None
+SHARE: float | None = 0.17497600930423018
 # Rule 9 item 1 (z), `RECOVERY_M = [from the dry run]` (rule 11).
 RECOVERY_M: float | None = None
 # Rule 9 item 1 (z), `RECOVERY_T = [from the dry run]` (rule 11).

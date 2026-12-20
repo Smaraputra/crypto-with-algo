@@ -157,7 +157,10 @@ def three_markets() -> list[dict[str, Any]]:
     return list(reversed(entries))
 
 
-def test_the_span_shares_are_the_exact_fractions_of_the_total_weight_of_the_kept_weeks() -> None:
+def test_the_span_shares_are_the_exact_fractions_of_the_total_weight_of_the_kept_weeks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(lock, "NON_CRYPTO", None)
     table = table_of(three_markets(), {3: "SOL"})
     assert set(table) == TABLE_KEYS
     assert table["non_crypto"] == {"3": "SOL"}
@@ -405,7 +408,7 @@ def test_the_non_crypto_markets_must_be_perps_of_the_record_with_their_symbols()
 
 def test_the_table_says_whether_the_lock_names_the_same_non_crypto_markets(monkeypatch: pytest.MonkeyPatch) -> None:
     entries = [make_entry(1, "BTC", 0, **both(5_000, 1.0)), make_entry(3, "SOL", 0, **both(5_000, 1.0))]
-    assert lock.NON_CRYPTO is None
+    monkeypatch.setattr(lock, "NON_CRYPTO", None)
     assert table_of(entries, {3: "SOL"})["lock_non_crypto"] == "unfilled"
     monkeypatch.setattr(lock, "NON_CRYPTO", {3: "SOL"})
     assert table_of(entries, {3: "SOL"})["lock_non_crypto"] == "equal"

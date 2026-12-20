@@ -16,12 +16,12 @@ def legs(monkeypatch: pytest.MonkeyPatch, registered: Any, struck: Any) -> tuple
     return lock.leg_problems()
 
 
-def test_struck_legs_is_a_bracket_after_registered_legs_and_unfilled_in_the_committed_module() -> None:
-    assert lock.STRUCK_LEGS is None
+def test_struck_legs_is_a_bracket_after_registered_legs_and_empty_in_the_committed_module() -> None:
+    assert lock.STRUCK_LEGS == {}
     assert lock.BRACKETS.index("STRUCK_LEGS") == lock.BRACKETS.index("REGISTERED_LEGS") + 1
     assert len(lock.BRACKETS) == 24
     assert lock.STRUCK_BY_CHECKS == ("C4", "C8")
-    assert "STRUCK_LEGS" in lock.bracket_problems()
+    assert "STRUCK_LEGS" not in lock.bracket_problems()
 
 
 def test_an_empty_mapping_is_a_filled_struck_legs(monkeypatch: pytest.MonkeyPatch) -> None:

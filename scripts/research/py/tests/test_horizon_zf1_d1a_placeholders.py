@@ -1,5 +1,5 @@
 """Tests of `lock.placeholder_problems` (Part D1a): the square brackets of the text to sign that are placeholders still
-to fill, against the text as it stands (draft 25)."""
+to fill, against the text as it stands (draft 27, the brackets of S1 to S13 filled)."""
 
 from __future__ import annotations
 
@@ -11,11 +11,9 @@ from horizon.zf1 import lock
 
 PLAIN_WORDS = "plain words"
 
-# The 13 placeholders of lock draft 25, in order of position (gate 274 counted 21 brackets in all and 8 exceptions).
+# The 9 placeholders of lock draft 27, in order of position (17 brackets in all and 8 exceptions), the ones that the dry
+# run S15 and the registration S16 fill.
 FLAGGED = (
-    "[from the rerun of C11 on the judged weeks of this draft]",
-    "[from the rerun of C11]",
-    "[M and T, or M alone, or T alone, from C8]",
     "[from the dry run]",
     "[from the dry run]",
     "[from the dry run]",
@@ -25,7 +23,6 @@ FLAGGED = (
     "[from their logs]",
     "[path]",
     "[output path]",
-    "[from the rerun of C8]",
 )
 EXCEPTIONS = ("[-CLIP, CLIP]", "[x_e - 2D, x_e - D]", "[seed, market_id]", "[U_v]", "[-0.02, 0.08]")
 
@@ -42,15 +39,15 @@ def filled(doc: str) -> str:
     return doc
 
 
-def test_the_text_as_it_stands_holds_exactly_the_13_placeholders_in_order() -> None:
+def test_the_text_as_it_stands_holds_exactly_the_9_placeholders_in_order() -> None:
     assert lock.placeholder_problems() == FLAGGED
     assert lock.placeholder_problems(text()) == FLAGGED
-    assert len(FLAGGED) == 13
+    assert len(FLAGGED) == 9
 
 
-def test_the_text_holds_21_brackets_and_eight_of_them_are_the_exceptions() -> None:
+def test_the_text_holds_17_brackets_and_eight_of_them_are_the_exceptions() -> None:
     every = re.findall(r"\[[^\[\]]*\]", text())
-    assert len(every) == 21
+    assert len(every) == 17
     assert [form for form in every if form not in FLAGGED] == [
         "[-CLIP, CLIP]",
         "[-CLIP, CLIP]",

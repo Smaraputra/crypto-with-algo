@@ -12,7 +12,7 @@ from pathlib import Path
 import horizon.zf1 as package
 from horizon.zf1 import lock
 
-TEXT_SHA256 = "467a7f595f421ef87b560f0b4dc1bdf5c6f2a2fa9cd1ec47bcef1bc0f3b1acca"
+TEXT_SHA256 = "b3e47a4d16d57733a570f46fa4a3ca69865baf697ff71d4c38b1fc24f93525ee"
 DRAFT_RELATIVE = Path(".superpowers/research/reports/2026-12-01 E1 lock draft.md")
 BEGIN_MARK = "## 1. Text to sign (begin)"
 END_MARK = "## Text to sign (end)"

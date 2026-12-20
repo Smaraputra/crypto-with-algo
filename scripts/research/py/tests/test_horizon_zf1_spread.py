@@ -516,10 +516,10 @@ def three_weeks(root: Path) -> tuple[list[dt.date], Path, str, Path]:
     return days, manifest, sha, write_markets(root)
 
 
-def test_excluded_months_is_an_argument_and_the_lock_bracket_is_not_filled_yet() -> None:
-    # the module constant is gone, the months are the argument, and the bracket of the lock is still unfilled
+def test_excluded_months_is_an_argument_of_spread() -> None:
+    # the module constant is gone, the months are the argument, and the bracket of the lock is filled at S14
     assert not hasattr(spread, "EXCLUDED_MONTHS")
-    assert lock.EXCLUDED_MONTHS is None
+    assert lock.EXCLUDED_MONTHS == tuple(f"2025-{m:02d}" for m in range(1, 13))
     for months in ((), ("2025-02",), ("2025-01", "2025-02")):
         assert isinstance(spread._excluded(months), tuple)
         assert all(MONTH_TEXT.match(m) for m in spread._excluded(months))

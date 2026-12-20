@@ -14,7 +14,7 @@ from typing import Any
 
 import pytest
 
-from horizon.zf1 import data, density, fields, run, skeleton
+from horizon.zf1 import data, density, fields, lock, run, skeleton
 from tests.test_horizon_zf1_a0_support import RULE6_SETS, write_sets
 from tests.test_horizon_zf1_a1_skeleton_support import ACCOUNT, assert_no_account_id, micros, pr, write_files
 from tests.test_horizon_zf1_a2_support import (
@@ -566,11 +566,12 @@ def run_share(
 
 
 def test_the_share_command_writes_the_table_of_the_density_record(
-    capsys: pytest.CaptureFixture[str], fix: Fixture
+    capsys: pytest.CaptureFixture[str], fix: Fixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     envelope, density_path, density_sha, _ = run_density(capsys, fix, "a")
     non_crypto, non_crypto_sha = write_non_crypto(fix.root, {"2": "ETH"})
     out = fix.root / "share.json"
+    monkeypatch.setattr(lock, "NON_CRYPTO", None)
     code, stdout, stderr = run_share(capsys, density_path, density_sha, non_crypto, out)
     assert (code, stderr) == (0, "")
     assert_path_and_hash_only(stdout, out)
@@ -620,11 +621,12 @@ def test_the_share_command_writes_the_table_of_the_density_record(
 
 
 def test_the_share_command_reads_a_density_record_whose_bytes_are_hashed(
-    capsys: pytest.CaptureFixture[str], fix: Fixture
+    capsys: pytest.CaptureFixture[str], fix: Fixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _, density_path, density_sha, _ = run_density(capsys, fix, "a")
     non_crypto, _ = write_non_crypto(fix.root, {})
     out = fix.root / "share.json"
+    monkeypatch.setattr(lock, "NON_CRYPTO", None)
     code, stdout, stderr = run_share(capsys, density_path, "0" * 64, non_crypto, out)
     assert (code, stdout, out.exists()) == (2, "", False)
     assert stderr == "horizon-zf1: the density record's sha256 differs from --density-record-sha256\n"
