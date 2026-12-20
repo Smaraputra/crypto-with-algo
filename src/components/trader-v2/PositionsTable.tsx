@@ -1,3 +1,5 @@
+'use client';
+
 import React, { useState } from 'react';
 import { StateNotice } from '@/components/kit';
 import { cn } from '@/lib/utils';
