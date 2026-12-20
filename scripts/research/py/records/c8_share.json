@@ -1,0 +1,1329 @@
+{
+ "arguments": {
+  "density_record": "c5_density.json",
+  "density_record_sha256": "6d6cf71405e60e3ab28cb23466e3650e6c6b8ef5e3d5f75edff21b83d7d3adde",
+  "non_crypto": "non_crypto.json",
+  "non_crypto_sha256": "f1a04507749c9bf6c7f838b4199720e1bf38dc19a0f741522f4db1559c32027a",
+  "out": "c8_share.json"
+ },
+ "check": "C8",
+ "result": {
+  "legs": {
+   "M": {
+    "kept_week_count": 20,
+    "kept_weeks": [
+     "2026-02-09",
+     "2026-02-16",
+     "2026-02-23",
+     "2026-03-02",
+     "2026-03-09",
+     "2026-03-16",
+     "2026-03-23",
+     "2026-03-30",
+     "2026-04-06",
+     "2026-04-13",
+     "2026-04-20",
+     "2026-04-27",
+     "2026-05-04",
+     "2026-05-11",
+     "2026-05-18",
+     "2026-05-25",
+     "2026-06-01",
+     "2026-06-08",
+     "2026-06-15",
+     "2026-06-22"
+    ],
+    "kept_weight": 8436171.244719796,
+    "largest_markets": [
+     [
+      1,
+      0.611836884460813
+     ],
+     [
+      0,
+      0.364852084304058
+     ],
+     [
+      2,
+      0.023311031235128996
+     ]
+    ],
+    "markets_ever_eligible": [
+     0,
+     1,
+     2
+    ],
+    "mean_week_share": [
+     [
+      1,
+      0.6270171836557293
+     ],
+     [
+      0,
+      0.3499793352447104
+     ],
+     [
+      2,
+      0.023003481099560193
+     ]
+    ],
+    "meets_min_weeks": true,
+    "share_btc": 0.611836884460813,
+    "share_eth": 0.3648520843040579,
+    "share_non_crypto": 0.0,
+    "share_reason": null,
+    "units_by_class": {
+     "all_eligible": {
+      "ADV": 0,
+      "NULL_BEFORE_SPAN": 0,
+      "OTHER": 0,
+      "P": 134619955,
+      "PLUS": 1131463,
+      "Z": 10137113
+     },
+     "kept_weeks": {
+      "ADV": 0,
+      "NULL_BEFORE_SPAN": 0,
+      "OTHER": 0,
+      "P": 134619955,
+      "PLUS": 1131463,
+      "Z": 10137113
+     }
+    },
+    "weeks": [
+     {
+      "btc_eth_share": 0.9474890564191313,
+      "eligible_markets": {
+       "count": 3,
+       "ids": [
+        0,
+        1,
+        2
+       ]
+      },
+      "kept": true,
+      "market_shares": [
+       [
+        0,
+        0.20011663703729643
+       ],
+       [
+        1,
+        0.7473724193818349
+       ],
+       [
+        2,
+        0.052510943580868746
+       ]
+      ],
+      "share_reason": null,
+      "usable_cells": 23253,
+      "week_start": "2026-02-09",
+      "weight": 403449.1838677607
+     },
+     {
+      "btc_eth_share": 1.0,
+      "eligible_markets": {
+       "count": 2,
+       "ids": [
+        0,
+        1
+       ]
+      },
+      "kept": true,
+      "market_shares": [
+       [
+        0,
+        0.1879915894786198
+       ],
+       [
+        1,
+        0.8120084105213802
+       ]
+      ],
+      "share_reason": null,
+      "usable_cells": 17307,
+      "week_start": "2026-02-16",
+      "weight": 449750.21724267956
+     },
+     {
+      "btc_eth_share": 1.0,
+      "eligible_markets": {
+       "count": 2,
+       "ids": [
+        0,
+        1
+       ]
+      },
+      "kept": true,
+      "market_shares": [
+       [
+        0,
+        0.22619299139530202
+       ],
+       [
+        1,
+        0.773807008604698
+       ]
+      ],
+      "share_reason": null,
+      "usable_cells": 18674,
+      "week_start": "2026-02-23",
+      "weight": 541790.3731378575
+     },
+     {
+      "btc_eth_share": 1.0,
+      "eligible_markets": {
+       "count": 2,
+       "ids": [
+        0,
+        1
+       ]
+      },
+      "kept": true,
+      "market_shares": [
+       [
+        0,
+        0.25166120410153614
+       ],
+       [
+        1,
+        0.7483387958984639
+       ]
+      ],
+      "share_reason": null,
+      "usable_cells": 19440,
+      "week_start": "2026-03-02",
+      "weight": 420818.7287783373
+     },
+     {
+      "btc_eth_share": 0.8667849976661597,
+      "eligible_markets": {
+       "count": 3,
+       "ids": [
+        0,
+        1,
+        2
+       ]
+      },
+      "kept": true,
+      "market_shares": [
+       [
+        0,
+        0.1977058706882212
+       ],
+       [
+        1,
+        0.6690791269779386
+       ],
+       [
+        2,
+        0.13321500233384026
+       ]
+      ],
+      "share_reason": null,
+      "usable_cells": 28263,
+      "week_start": "2026-03-09",
+      "weight": 428175.8778568815
+     },
+     {
+      "btc_eth_share": 0.866313263379147,
+      "eligible_markets": {
+       "count": 3,
+       "ids": [
+        0,
+        1,
+        2
+       ]
+      },
+      "kept": true,
+      "market_shares": [
+       [
+        0,
+        0.1878648027734248
+       ],
+       [
+        1,
+        0.6784484606057223
+       ],
+       [
+        2,
+        0.13368673662085287
+       ]
+      ],
+      "share_reason": null,
+      "usable_cells": 27150,
+      "week_start": "2026-03-16",
+      "weight": 409390.89008386305
+     },
+     {
+      "btc_eth_share": 0.859343060544358,
+      "eligible_markets": {
+       "count": 3,
+       "ids": [
+        0,
+        1,
+        2
+       ]
+      },
+      "kept": true,
+      "market_shares": [
+       [
+        0,
+        0.2760040484302841
+       ],
+       [
+        1,
+        0.583339012114074
+       ],
+       [
+        2,
+        0.14065693945564192
+       ]
+      ],
+      "share_reason": null,
+      "usable_cells": 28493,
+      "week_start": "2026-03-23",
+      "weight": 452880.4027703525
+     },
+     {
+      "btc_eth_share": 1.0,
+      "eligible_markets": {
+       "count": 2,
+       "ids": [
+        0,
+        1
+       ]
+      },
+      "kept": true,
+      "market_shares": [
+       [
+        0,
+        0.5177699887719261
+       ],
+       [
+        1,
+        0.4822300112280739
+       ]
+      ],
+      "share_reason": null,
+      "usable_cells": 19426,
+      "week_start": "2026-03-30",
+      "weight": 460907.9022526662
+     },
+     {
+      "btc_eth_share": 1.0,
+      "eligible_markets": {
+       "count": 2,
+       "ids": [
+        0,
+        1
+       ]
+      },
+      "kept": true,
+      "market_shares": [
+       [
+        0,
+        0.45811652631042027
+       ],
+       [
+        1,
+        0.5418834736895798
+       ]
+      ],
+      "share_reason": null,
+      "usable_cells": 19705,
+      "week_start": "2026-04-06",
+      "weight": 509760.1549248907
+     },
+     {
+      "btc_eth_share": 1.0,
+      "eligible_markets": {
+       "count": 2,
+       "ids": [
+        0,
+        1
+       ]
+      },
+      "kept": true,
+      "market_shares": [
+       [
+        0,
+        0.4371528106491431
+       ],
+       [
+        1,
+        0.5628471893508569
+       ]
+      ],
+      "share_reason": null,
+      "usable_cells": 19599,
+      "week_start": "2026-04-13",
+      "weight": 476433.6531652196
+     },
+     {
+      "btc_eth_share": 1.0,
+      "eligible_markets": {
+       "count": 2,
+       "ids": [
+        0,
+        1
+       ]
+      },
+      "kept": true,
+      "market_shares": [
+       [
+        0,
+        0.5417636051217709
+       ],
+       [
+        1,
+        0.458236394878229
+       ]
+      ],
+      "share_reason": null,
+      "usable_cells": 19614,
+      "week_start": "2026-04-20",
+      "weight": 542838.6395512435
+     },
+     {
+      "btc_eth_share": 1.0,
+      "eligible_markets": {
+       "count": 2,
+       "ids": [
+        0,
+        1
+       ]
+      },
+      "kept": true,
+      "market_shares": [
+       [
+        0,
+        0.5781190515048499
+       ],
+       [
+        1,
+        0.4218809484951501
+       ]
+      ],
+      "share_reason": null,
+      "usable_cells": 19629,
+      "week_start": "2026-04-27",
+      "weight": 601085.2164298828
+     },
+     {
+      "btc_eth_share": 1.0,
+      "eligible_markets": {
+       "count": 2,
+       "ids": [
+        0,
+        1
+       ]
+      },
+      "kept": true,
+      "market_shares": [
+       [
+        0,
+        0.532017771353898
+       ],
+       [
+        1,
+        0.4679822286461019
+       ]
+      ],
+      "share_reason": null,
+      "usable_cells": 19186,
+      "week_start": "2026-05-04",
+      "weight": 426143.7429736293
+     },
+     {
+      "btc_eth_share": 1.0,
+      "eligible_markets": {
+       "count": 2,
+       "ids": [
+        0,
+        1
+       ]
+      },
+      "kept": true,
+      "market_shares": [
+       [
+        0,
+        0.5642595786872296
+       ],
+       [
+        1,
+        0.4357404213127704
+       ]
+      ],
+      "share_reason": null,
+      "usable_cells": 19153,
+      "week_start": "2026-05-11",
+      "weight": 403917.99533785717
+     },
+     {
+      "btc_eth_share": 1.0,
+      "eligible_markets": {
+       "count": 2,
+       "ids": [
+        0,
+        1
+       ]
+      },
+      "kept": true,
+      "market_shares": [
+       [
+        0,
+        0.5865628549838382
+       ],
+       [
+        1,
+        0.41343714501616174
+       ]
+      ],
+      "share_reason": null,
+      "usable_cells": 18952,
+      "week_start": "2026-05-18",
+      "weight": 353658.17729884933
+     },
+     {
+      "btc_eth_share": 1.0,
+      "eligible_markets": {
+       "count": 2,
+       "ids": [
+        0,
+        1
+       ]
+      },
+      "kept": true,
+      "market_shares": [
+       [
+        0,
+        0.40368354072366597
+       ],
+       [
+        1,
+        0.5963164592763339
+       ]
+      ],
+      "share_reason": null,
+      "usable_cells": 17982,
+      "week_start": "2026-05-25",
+      "weight": 265066.4475339163
+     },
+     {
+      "btc_eth_share": 1.0,
+      "eligible_markets": {
+       "count": 2,
+       "ids": [
+        0,
+        1
+       ]
+      },
+      "kept": true,
+      "market_shares": [
+       [
+        0,
+        0.32942810229774777
+       ],
+       [
+        1,
+        0.6705718977022523
+       ]
+      ],
+      "share_reason": null,
+      "usable_cells": 19471,
+      "week_start": "2026-06-01",
+      "weight": 442509.31730738434
+     },
+     {
+      "btc_eth_share": 1.0,
+      "eligible_markets": {
+       "count": 2,
+       "ids": [
+        0,
+        1
+       ]
+      },
+      "kept": true,
+      "market_shares": [
+       [
+        0,
+        0.2100735095054758
+       ],
+       [
+        1,
+        0.7899264904945242
+       ]
+      ],
+      "share_reason": null,
+      "usable_cells": 18650,
+      "week_start": "2026-06-08",
+      "weight": 355319.3435494841
+     },
+     {
+      "btc_eth_share": 1.0,
+      "eligible_markets": {
+       "count": 1,
+       "ids": [
+        1
+       ]
+      },
+      "kept": true,
+      "market_shares": [
+       [
+        1,
+        1.0
+       ]
+      ],
+      "share_reason": null,
+      "usable_cells": 9938,
+      "week_start": "2026-06-15",
+      "weight": 217208.22191122707
+     },
+     {
+      "btc_eth_share": 1.0,
+      "eligible_markets": {
+       "count": 2,
+       "ids": [
+        0,
+        1
+       ]
+      },
+      "kept": true,
+      "market_shares": [
+       [
+        0,
+        0.3131022210795589
+       ],
+       [
+        1,
+        0.6868977789204411
+       ]
+      ],
+      "share_reason": null,
+      "usable_cells": 18461,
+      "week_start": "2026-06-22",
+      "weight": 275066.75874581287
+     }
+    ]
+   },
+   "T": {
+    "kept_week_count": 20,
+    "kept_weeks": [
+     "2026-02-09",
+     "2026-02-16",
+     "2026-02-23",
+     "2026-03-02",
+     "2026-03-09",
+     "2026-03-16",
+     "2026-03-23",
+     "2026-03-30",
+     "2026-04-06",
+     "2026-04-13",
+     "2026-04-20",
+     "2026-04-27",
+     "2026-05-04",
+     "2026-05-11",
+     "2026-05-18",
+     "2026-05-25",
+     "2026-06-01",
+     "2026-06-08",
+     "2026-06-15",
+     "2026-06-22"
+    ],
+    "kept_weight": 5970105.429148545,
+    "largest_markets": [
+     [
+      1,
+      0.6330179951728913
+     ],
+     [
+      0,
+      0.33182107072106015
+     ],
+     [
+      2,
+      0.035160934106048744
+     ]
+    ],
+    "markets_ever_eligible": [
+     0,
+     1,
+     2
+    ],
+    "mean_week_share": [
+     [
+      1,
+      0.6288726327174006
+     ],
+     [
+      0,
+      0.34888838290278584
+     ],
+     [
+      2,
+      0.022238984379813528
+     ]
+    ],
+    "meets_min_weeks": true,
+    "share_btc": 0.6330179951728911,
+    "share_eth": 0.3318210707210601,
+    "share_non_crypto": 0.0,
+    "share_reason": null,
+    "units_by_class": {
+     "all_eligible": {
+      "ADV": 0,
+      "NULL_BEFORE_SPAN": 0,
+      "OTHER": 0,
+      "P": 6915830,
+      "PLUS": 3809564,
+      "Z": 135163137
+     },
+     "kept_weeks": {
+      "ADV": 0,
+      "NULL_BEFORE_SPAN": 0,
+      "OTHER": 0,
+      "P": 6915830,
+      "PLUS": 3809564,
+      "Z": 135163137
+     }
+    },
+    "weeks": [
+     {
+      "btc_eth_share": 0.8924976434441212,
+      "eligible_markets": {
+       "count": 3,
+       "ids": [
+        0,
+        1,
+        2
+       ]
+      },
+      "kept": true,
+      "market_shares": [
+       [
+        0,
+        0.2656148425824198
+       ],
+       [
+        1,
+        0.6268828008617015
+       ],
+       [
+        2,
+        0.10750235655587877
+       ]
+      ],
+      "share_reason": null,
+      "usable_cells": 28169,
+      "week_start": "2026-02-09",
+      "weight": 688537.6828102903
+     },
+     {
+      "btc_eth_share": 1.0,
+      "eligible_markets": {
+       "count": 2,
+       "ids": [
+        0,
+        1
+       ]
+      },
+      "kept": true,
+      "market_shares": [
+       [
+        0,
+        0.3069350996843164
+       ],
+       [
+        1,
+        0.6930649003156836
+       ]
+      ],
+      "share_reason": null,
+      "usable_cells": 18882,
+      "week_start": "2026-02-16",
+      "weight": 499770.4035147412
+     },
+     {
+      "btc_eth_share": 1.0,
+      "eligible_markets": {
+       "count": 2,
+       "ids": [
+        0,
+        1
+       ]
+      },
+      "kept": true,
+      "market_shares": [
+       [
+        0,
+        0.3216989383331112
+       ],
+       [
+        1,
+        0.6783010616668887
+       ]
+      ],
+      "share_reason": null,
+      "usable_cells": 19554,
+      "week_start": "2026-02-23",
+      "weight": 566060.3294754744
+     },
+     {
+      "btc_eth_share": 1.0,
+      "eligible_markets": {
+       "count": 2,
+       "ids": [
+        0,
+        1
+       ]
+      },
+      "kept": true,
+      "market_shares": [
+       [
+        0,
+        0.34293962376273607
+       ],
+       [
+        1,
+        0.657060376237264
+       ]
+      ],
+      "share_reason": null,
+      "usable_cells": 18646,
+      "week_start": "2026-03-02",
+      "weight": 421775.57295955066
+     },
+     {
+      "btc_eth_share": 0.8824264164620371,
+      "eligible_markets": {
+       "count": 3,
+       "ids": [
+        0,
+        1,
+        2
+       ]
+      },
+      "kept": true,
+      "market_shares": [
+       [
+        0,
+        0.24688921142550624
+       ],
+       [
+        1,
+        0.635537205036531
+       ],
+       [
+        2,
+        0.1175735835379628
+       ]
+      ],
+      "share_reason": null,
+      "usable_cells": 28040,
+      "week_start": "2026-03-09",
+      "weight": 446082.8897560959
+     },
+     {
+      "btc_eth_share": 0.8938325730498616,
+      "eligible_markets": {
+       "count": 3,
+       "ids": [
+        0,
+        1,
+        2
+       ]
+      },
+      "kept": true,
+      "market_shares": [
+       [
+        0,
+        0.28774467408872945
+       ],
+       [
+        1,
+        0.6060878989611322
+       ],
+       [
+        2,
+        0.10616742695013827
+       ]
+      ],
+      "share_reason": null,
+      "usable_cells": 27369,
+      "week_start": "2026-03-16",
+      "weight": 406921.2880294111
+     },
+     {
+      "btc_eth_share": 0.8864636794477092,
+      "eligible_markets": {
+       "count": 3,
+       "ids": [
+        0,
+        1,
+        2
+       ]
+      },
+      "kept": true,
+      "market_shares": [
+       [
+        0,
+        0.3305036255740057
+       ],
+       [
+        1,
+        0.5559600538737036
+       ],
+       [
+        2,
+        0.11353632055229072
+       ]
+      ],
+      "share_reason": null,
+      "usable_cells": 26587,
+      "week_start": "2026-03-23",
+      "weight": 354474.3206415329
+     },
+     {
+      "btc_eth_share": 1.0,
+      "eligible_markets": {
+       "count": 2,
+       "ids": [
+        0,
+        1
+       ]
+      },
+      "kept": true,
+      "market_shares": [
+       [
+        0,
+        0.4401738986380484
+       ],
+       [
+        1,
+        0.5598261013619517
+       ]
+      ],
+      "share_reason": null,
+      "usable_cells": 17535,
+      "week_start": "2026-03-30",
+      "weight": 276441.5160530653
+     },
+     {
+      "btc_eth_share": 1.0,
+      "eligible_markets": {
+       "count": 2,
+       "ids": [
+        0,
+        1
+       ]
+      },
+      "kept": true,
+      "market_shares": [
+       [
+        0,
+        0.43901520996520293
+       ],
+       [
+        1,
+        0.5609847900347971
+       ]
+      ],
+      "share_reason": null,
+      "usable_cells": 17510,
+      "week_start": "2026-04-06",
+      "weight": 260753.2874537345
+     },
+     {
+      "btc_eth_share": 1.0,
+      "eligible_markets": {
+       "count": 2,
+       "ids": [
+        0,
+        1
+       ]
+      },
+      "kept": true,
+      "market_shares": [
+       [
+        0,
+        0.377271613925897
+       ],
+       [
+        1,
+        0.6227283860741031
+       ]
+      ],
+      "share_reason": null,
+      "usable_cells": 17540,
+      "week_start": "2026-04-13",
+      "weight": 271796.50031702797
+     },
+     {
+      "btc_eth_share": 1.0,
+      "eligible_markets": {
+       "count": 2,
+       "ids": [
+        0,
+        1
+       ]
+      },
+      "kept": true,
+      "market_shares": [
+       [
+        0,
+        0.4865493594933488
+       ],
+       [
+        1,
+        0.5134506405066511
+       ]
+      ],
+      "share_reason": null,
+      "usable_cells": 16525,
+      "week_start": "2026-04-20",
+      "weight": 225312.99000167212
+     },
+     {
+      "btc_eth_share": 1.0,
+      "eligible_markets": {
+       "count": 2,
+       "ids": [
+        0,
+        1
+       ]
+      },
+      "kept": true,
+      "market_shares": [
+       [
+        0,
+        0.5306077757402076
+       ],
+       [
+        1,
+        0.46939222425979255
+       ]
+      ],
+      "share_reason": null,
+      "usable_cells": 14430,
+      "week_start": "2026-04-27",
+      "weight": 184602.13588812354
+     },
+     {
+      "btc_eth_share": 1.0,
+      "eligible_markets": {
+       "count": 2,
+       "ids": [
+        0,
+        1
+       ]
+      },
+      "kept": true,
+      "market_shares": [
+       [
+        0,
+        0.44452628680490175
+       ],
+       [
+        1,
+        0.5554737131950983
+       ]
+      ],
+      "share_reason": null,
+      "usable_cells": 13559,
+      "week_start": "2026-05-04",
+      "weight": 140904.42690181892
+     },
+     {
+      "btc_eth_share": 1.0,
+      "eligible_markets": {
+       "count": 2,
+       "ids": [
+        0,
+        1
+       ]
+      },
+      "kept": true,
+      "market_shares": [
+       [
+        0,
+        0.5055777600068828
+       ],
+       [
+        1,
+        0.4944222399931172
+       ]
+      ],
+      "share_reason": null,
+      "usable_cells": 14574,
+      "week_start": "2026-05-11",
+      "weight": 114764.11406872032
+     },
+     {
+      "btc_eth_share": 1.0,
+      "eligible_markets": {
+       "count": 2,
+       "ids": [
+        0,
+        1
+       ]
+      },
+      "kept": true,
+      "market_shares": [
+       [
+        0,
+        0.4287071706111109
+       ],
+       [
+        1,
+        0.571292829388889
+       ]
+      ],
+      "share_reason": null,
+      "usable_cells": 14397,
+      "week_start": "2026-05-18",
+      "weight": 120769.46102044298
+     },
+     {
+      "btc_eth_share": 1.0,
+      "eligible_markets": {
+       "count": 2,
+       "ids": [
+        0,
+        1
+       ]
+      },
+      "kept": true,
+      "market_shares": [
+       [
+        0,
+        0.37530602695038634
+       ],
+       [
+        1,
+        0.6246939730496137
+       ]
+      ],
+      "share_reason": null,
+      "usable_cells": 12801,
+      "week_start": "2026-05-25",
+      "weight": 128796.01921696684
+     },
+     {
+      "btc_eth_share": 1.0,
+      "eligible_markets": {
+       "count": 2,
+       "ids": [
+        0,
+        1
+       ]
+      },
+      "kept": true,
+      "market_shares": [
+       [
+        0,
+        0.2737681999136623
+       ],
+       [
+        1,
+        0.7262318000863377
+       ]
+      ],
+      "share_reason": null,
+      "usable_cells": 18578,
+      "week_start": "2026-06-01",
+      "weight": 385797.5043674681
+     },
+     {
+      "btc_eth_share": 1.0,
+      "eligible_markets": {
+       "count": 2,
+       "ids": [
+        0,
+        1
+       ]
+      },
+      "kept": true,
+      "market_shares": [
+       [
+        0,
+        0.2191253184848555
+       ],
+       [
+        1,
+        0.7808746815151446
+       ]
+      ],
+      "share_reason": null,
+      "usable_cells": 15827,
+      "week_start": "2026-06-08",
+      "weight": 197995.7383385792
+     },
+     {
+      "btc_eth_share": 1.0,
+      "eligible_markets": {
+       "count": 1,
+       "ids": [
+        1
+       ]
+      },
+      "kept": true,
+      "market_shares": [
+       [
+        1,
+        1.0
+       ]
+      ],
+      "share_reason": null,
+      "usable_cells": 8727,
+      "week_start": "2026-06-15",
+      "weight": 116348.55282907536
+     },
+     {
+      "btc_eth_share": 1.0,
+      "eligible_markets": {
+       "count": 2,
+       "ids": [
+        0,
+        1
+       ]
+      },
+      "kept": true,
+      "market_shares": [
+       [
+        0,
+        0.35481302207038773
+       ],
+       [
+        1,
+        0.6451869779296123
+       ]
+      ],
+      "share_reason": null,
+      "usable_cells": 17092,
+      "week_start": "2026-06-22",
+      "weight": 162200.695504753
+     }
+    ]
+   }
+  },
+  "lock_non_crypto": "unfilled",
+  "min_cells_week": 5000,
+  "min_weeks": 12,
+  "non_crypto": {
+   "100": "USDCAD",
+   "105": "USDKRW",
+   "106": "AUDUSD",
+   "107": "NZDUSD",
+   "108": "HOOD",
+   "109": "COIN",
+   "110": "NVDA",
+   "111": "PLTR",
+   "112": "TSLA",
+   "113": "AAPL",
+   "114": "AMZN",
+   "115": "MSFT",
+   "116": "GOOGL",
+   "117": "META",
+   "121": "CRCL",
+   "122": "MSTR",
+   "123": "BMNR",
+   "128": "SPY",
+   "129": "QQQ",
+   "136": "XCU",
+   "137": "INTC",
+   "138": "AMD",
+   "139": "SNDK",
+   "140": "SAMSUNG",
+   "141": "HYUNDAI",
+   "142": "KRCOMP",
+   "143": "SKHYNIX",
+   "145": "WTI",
+   "146": "XPD",
+   "147": "XPT",
+   "148": "HANMI",
+   "150": "URA",
+   "151": "ASML",
+   "152": "DIA",
+   "153": "IWM",
+   "154": "BOTZ",
+   "155": "MAGS",
+   "156": "STRC",
+   "158": "NATGAS",
+   "159": "BRENTOIL",
+   "160": "HYUNDAIUSD",
+   "161": "SKHYNIXUSD",
+   "162": "SAMSUNGUSD",
+   "164": "MU",
+   "165": "ORCL",
+   "166": "EWY",
+   "167": "CRWV",
+   "168": "TSM",
+   "169": "SOXX",
+   "170": "WHEAT",
+   "173": "SPACEX",
+   "174": "MRVL",
+   "175": "CBRS",
+   "176": "GME",
+   "177": "BABA",
+   "178": "LITE",
+   "179": "TTWO",
+   "180": "US500",
+   "181": "US100",
+   "182": "H100",
+   "186": "RKLB",
+   "187": "DELL",
+   "188": "IBM",
+   "189": "NBIS",
+   "191": "NOW",
+   "192": "OPENAI",
+   "193": "ANTHROPIC",
+   "194": "SPCX",
+   "195": "DRAM",
+   "196": "BE",
+   "197": "SOXL",
+   "198": "USDHKD",
+   "199": "MINIMAX",
+   "200": "BYD",
+   "201": "TENCENT",
+   "202": "SMIC",
+   "203": "XIAOMI",
+   "204": "POPMART",
+   "205": "ZHIPU",
+   "206": "ARM",
+   "207": "AAOI",
+   "208": "NOK",
+   "209": "QCOM",
+   "210": "AVGO",
+   "211": "BB",
+   "216": "SKHY",
+   "217": "CXMT",
+   "218": "GEV",
+   "220": "UNITREE",
+   "222": "SOXS",
+   "223": "WDC",
+   "224": "AXTI",
+   "225": "KIOXIA",
+   "226": "KORU",
+   "227": "US10Y",
+   "228": "MRNA",
+   "229": "STABLECOINX",
+   "230": "SHEIN",
+   "4096": "OURA",
+   "4647": "TUR30",
+   "48": "PAXG",
+   "7829": "IREN",
+   "8286": "ASELS",
+   "92": "XAU",
+   "93": "XAG",
+   "96": "EURUSD",
+   "97": "GBPUSD",
+   "98": "USDJPY",
+   "99": "USDCHF"
+  },
+  "non_crypto_source": "argument"
+ },
+ "stage": "B",
+ "study": "horizon-zf1"
+}

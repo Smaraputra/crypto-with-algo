@@ -1,0 +1,284 @@
+{
+ "arguments": {
+  "clock_column": "transaction_time",
+  "clock_unit": "us",
+  "days": "2025-06-29:2026-06-30",
+  "maker_fee_column": "maker_fee",
+  "markets_sha256": "554d7a4d357a9d030734f1925d95857d95ced4604a8a331ade10e5f405fb1faa",
+  "sets_sha256": "1323c89b16e457bcab9f1d6469b75626c5620474d0ed1c70d64730b90d3cb923",
+  "span_first": "2025-06-30",
+  "taker_fee_column": "taker_fee"
+ },
+ "check": "C3",
+ "result": {
+  "c3_trigger": {
+   "maker": {
+    "account_days": 1381595,
+    "account_days_before_span_first": 0,
+    "account_days_with_more_than_one_type": 1304,
+    "accounts": 71108,
+    "accounts_by_type_changes": {
+     "0": 65724,
+     "1": 1628,
+     "101+": 204,
+     "11-100": 1429,
+     "2": 841,
+     "3-5": 596,
+     "6-10": 686
+    },
+    "by_month": {
+     "2025-12": {
+      "account_days": 190391,
+      "fills": 34153231,
+      "multi_account_days": 170,
+      "multi_fills": 30213,
+      "share": 0.0008846307981812907
+     },
+     "2026-01": {
+      "account_days": 267955,
+      "fills": 87132881,
+      "multi_account_days": 252,
+      "multi_fills": 167435,
+      "share": 0.0019216052318986217
+     },
+     "2026-02": {
+      "account_days": 267332,
+      "fills": 72410630,
+      "multi_account_days": 127,
+      "multi_fills": 76180,
+      "share": 0.0010520554785947865
+     },
+     "2026-03": {
+      "account_days": 227403,
+      "fills": 58482526,
+      "multi_account_days": 236,
+      "multi_fills": 219750,
+      "share": 0.003757532634619784
+     },
+     "2026-04": {
+      "account_days": 132572,
+      "fills": 47843554,
+      "multi_account_days": 317,
+      "multi_fills": 215249,
+      "share": 0.004499017777818095
+     },
+     "2026-05": {
+      "account_days": 147678,
+      "fills": 43290228,
+      "multi_account_days": 112,
+      "multi_fills": 18377,
+      "share": 0.00042450688871400723
+     },
+     "2026-06": {
+      "account_days": 148264,
+      "fills": 47909281,
+      "multi_account_days": 90,
+      "multi_fills": 49188,
+      "share": 0.001026690423511052
+     }
+    },
+    "fills": 391222331,
+    "fills_in_such_days": 776392,
+    "share_of_fills_in_such_days": 0.001984528843267896,
+    "total_type_changes": 7939744
+   },
+   "taker": {
+    "account_days": 4643856,
+    "account_days_before_span_first": 0,
+    "account_days_with_more_than_one_type": 4093,
+    "accounts": 296533,
+    "accounts_by_type_changes": {
+     "0": 289283,
+     "1": 5054,
+     "101+": 94,
+     "11-100": 224,
+     "2": 1201,
+     "3-5": 503,
+     "6-10": 174
+    },
+    "by_month": {
+     "2025-12": {
+      "account_days": 865685,
+      "fills": 34153231,
+      "multi_account_days": 975,
+      "multi_fills": 68466,
+      "share": 0.002004671241792614
+     },
+     "2026-01": {
+      "account_days": 963281,
+      "fills": 87132881,
+      "multi_account_days": 994,
+      "multi_fills": 205757,
+      "share": 0.0023614162373444304
+     },
+     "2026-02": {
+      "account_days": 602672,
+      "fills": 72410630,
+      "multi_account_days": 477,
+      "multi_fills": 183731,
+      "share": 0.002537348452844562
+     },
+     "2026-03": {
+      "account_days": 484884,
+      "fills": 58482526,
+      "multi_account_days": 458,
+      "multi_fills": 137347,
+      "share": 0.0023485134687923704
+     },
+     "2026-04": {
+      "account_days": 596385,
+      "fills": 47843554,
+      "multi_account_days": 535,
+      "multi_fills": 156994,
+      "share": 0.0032814033840379
+     },
+     "2026-05": {
+      "account_days": 578703,
+      "fills": 43290228,
+      "multi_account_days": 314,
+      "multi_fills": 28089,
+      "share": 0.0006488531314734587
+     },
+     "2026-06": {
+      "account_days": 552246,
+      "fills": 47909281,
+      "multi_account_days": 340,
+      "multi_fills": 49038,
+      "share": 0.0010235595061424529
+     }
+    },
+    "fills": 391222331,
+    "fills_in_such_days": 829422,
+    "share_of_fills_in_such_days": 0.0021200783653630446,
+    "total_type_changes": 518161
+   }
+  },
+  "clock_column": "transaction_time",
+  "clock_unit": "us",
+  "days_missing": [],
+  "days_read": 367,
+  "days_requested": 367,
+  "first_day_read": "2025-06-29",
+  "last_day_read": "2026-06-30",
+  "prints_before_span_first_by_month": {},
+  "prints_by_month": {
+   "2025-12": 34153231,
+   "2026-01": 87132881,
+   "2026-02": 72410630,
+   "2026-03": 58482526,
+   "2026-04": 47843554,
+   "2026-05": 43290228,
+   "2026-06": 47909281
+  },
+  "reading_note": "C3's trigger is read from the `types` record and C4's null and zero trigger from the `clocknull` record. The value stability of the `fees` record and the print-population null shares of the `clock` record are descriptive only. C4's unit, the clock minus block time and the (x, id) order are still read from the `clock` record, on prints.",
+  "rows_not_prints_by_reason_and_month": {
+   "account_null": {},
+   "account_zero": {},
+   "accounts_equal": {},
+   "clock_from_2026_07_01": {},
+   "clock_null": {},
+   "clock_zero": {
+    "2025-06": 1564669,
+    "2025-07": 22094544,
+    "2025-08": 33619029,
+    "2025-09": 69050160,
+    "2025-10": 184126539,
+    "2025-11": 247666003,
+    "2025-12": 117952523
+   },
+   "market_not_perp": {
+    "2025-12": 10210082,
+    "2026-01": 7999377,
+    "2026-02": 2130120,
+    "2026-03": 1591550,
+    "2026-04": 1175422,
+    "2026-05": 1263621,
+    "2026-06": 1779008
+   },
+   "not_trade": {
+    "2025-06": 1568,
+    "2025-07": 85523,
+    "2025-08": 67875,
+    "2025-09": 209754,
+    "2025-10": 355306,
+    "2025-11": 125257,
+    "2025-12": 51191,
+    "2026-01": 52508,
+    "2026-02": 35691,
+    "2026-03": 18558,
+    "2026-04": 49455,
+    "2026-05": 62024,
+    "2026-06": 59935
+   },
+   "side_null": {}
+  },
+  "rows_read": 1094619623,
+  "set_keys_matched_rows": {
+   "maker": {
+    "ADV": {
+     "100": 0
+    },
+    "P": {
+     "20": 134432905,
+     "28": 144921816,
+     "30": 1156094,
+     "32": 7381505,
+     "34": 6551646,
+     "36": 4319377,
+     "38": 26312134,
+     "39": 1128217,
+     "40": 21186894
+    },
+    "PLUS": {
+     "50": 1765305
+    }
+   },
+   "taker": {
+    "ADV": {
+     "100": 0
+    },
+    "P": {
+     "196": 12611294,
+     "200": 18420771,
+     "210": 542200,
+     "224": 2206015,
+     "238": 745149,
+     "252": 565481,
+     "266": 518797,
+     "273": 375539,
+     "280": 6676610
+    },
+    "PLUS": {
+     "50": 4082801
+    }
+   }
+  },
+  "set_keys_without_a_match": {
+   "maker": {
+    "ADV": [
+     "100"
+    ],
+    "P": [],
+    "PLUS": []
+   },
+   "taker": {
+    "ADV": [
+     "100"
+    ],
+    "P": [],
+    "PLUS": []
+   }
+  },
+  "sets_sha256": "1323c89b16e457bcab9f1d6469b75626c5620474d0ed1c70d64730b90d3cb923",
+  "span_first": "2025-06-30",
+  "types": [
+   "standard",
+   "P",
+   "PLUS",
+   "OTHER",
+   "NULL_BEFORE_SPAN"
+  ]
+ },
+ "stage": "A",
+ "study": "horizon-zf1"
+}
