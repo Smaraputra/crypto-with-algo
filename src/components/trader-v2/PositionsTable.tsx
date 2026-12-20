@@ -389,11 +389,9 @@ export function PositionsTable({ rows, nowMs, caption, groupByBook = false, pair
                   onToggle={() => toggleGroup(group)}
                 />
               </div>
-              {expanded && (
-                <div id={listId} className="space-y-3">
-                  {group.rows.map((row) => <RowCard key={row.position.positionId} row={row} nowMs={nowMs} />)}
-                </div>
-              )}
+              <div id={listId} className="space-y-3">
+                {expanded && group.rows.map((row) => <RowCard key={row.position.positionId} row={row} nowMs={nowMs} />)}
+              </div>
             </div>
           );
         })}

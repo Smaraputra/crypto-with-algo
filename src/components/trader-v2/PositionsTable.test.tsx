@@ -183,6 +183,12 @@ describe('PositionsTable', () => {
     expect(withinTable.getByText('not shown (P1-A rule)')).toBeInTheDocument();
     expect(withinTable.getByText('withheld, 40 of 100 pairs')).toBeInTheDocument();
 
+    // Every group toggle, desktop and phone, controls an element that exists while collapsed.
+    for (const button of screen.getAllByRole('button', { hidden: true })) {
+      const controls = button.getAttribute('aria-controls');
+      if (controls) expect(document.getElementById(controls)).not.toBeNull();
+    }
+
     // The collapsed book's row is hidden until its header is toggled.
     expect(withinTable.queryByText('SOL')).toBeNull();
     fireEvent.click(headers[2]);
