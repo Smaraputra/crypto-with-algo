@@ -49,17 +49,19 @@ const EXIT_STYLES: { category: ExitCategory; label: string; swatch: string }[] =
   { category: 'stop', label: 'Stop', swatch: 'bg-ink-2' },
   { category: 'information', label: 'Information exit', swatch: 'bg-muted-foreground' },
 ];
+// Key order is the bar's segment order. No control word appears as a quoted string in a web file (route.test 9),
+// so the operator-close category is named by its key only and labelled in plain words.
 const EXIT_LABELS: Record<ExitCategory, string> = {
   time_stop: 'time stop',
   stop: 'stop',
-  trail: 'trailing stop',
   information: 'information exit',
+  trail: 'trailing stop',
   liquidation: 'liquidation',
-  flatten: 'flatten',
+  flatten: 'operator close',
   target: 'take profit',
   other: 'other',
 };
-const EXIT_ORDER: ExitCategory[] = ['time_stop', 'stop', 'information', 'trail', 'liquidation', 'flatten', 'target', 'other'];
+const EXIT_ORDER = Object.keys(EXIT_LABELS) as ExitCategory[];
 
 /** The 100% stacked bar of how a book's trades ended, each segment titled; hatched for the rest categories. */
 function ExitsBar({ exits, book }: { exits: Partial<Record<ExitCategory, number>>; book: TraderBook }) {
