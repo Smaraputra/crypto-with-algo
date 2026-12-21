@@ -170,6 +170,7 @@ const paramsFor: Record<string, string[]> = {
   live: [''],
   explain: TRADER_BOOKS.map((b) => `orderId=ord-${b}-exit`),
   trail: TRADER_BOOKS.map((b) => `book=${b}&positionId=pos-${b}-closed`),
+  versions: [''],
 };
 
 describe('trader web views', () => {

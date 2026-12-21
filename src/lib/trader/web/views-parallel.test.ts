@@ -308,6 +308,7 @@ describe('trader web views parallel reads', () => {
     const olderMeans = {
       n: 40,
       diff: 0.01,
+      diffSd: 0.005,
       entryPrice: 0.001,
       exitPrice: 0.002,
       costs: 0.003,
@@ -318,6 +319,7 @@ describe('trader web views parallel reads', () => {
     const newerMeans = {
       n: 70,
       diff: 0.05,
+      diffSd: 0.02,
       entryPrice: 0.01,
       exitPrice: 0.02,
       costs: 0.01,

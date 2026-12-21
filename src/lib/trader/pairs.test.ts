@@ -571,6 +571,31 @@ describe('engine version 3 task 53 pairs report', () => {
     expect(means.costs).toBeCloseTo(costsExpected, 12);
     expect(means.residual).toBeCloseTo(residualExpected, 12);
     expect(means.holdHours).toBeCloseTo(holdHoursExpected, 12);
+    // Identical pairs have identical diffs: their sd is 0.
+    expect(means.diffSd).toBeCloseTo(0, 12);
+  });
+
+  it('8b. diffSd is the sample sd of the per-pair diffs: 100 pairs whose diffs are 0.001, 0.002, ..., 0.1 give sd 0.001 * sd(1..100).', () => {
+    const orders: TraderOrderRecord[] = [];
+    const positions: TraderPositionRecord[] = [];
+    // diff = pnlDynamic / notionalDynamic - pnlStatic / notionalStatic = (1 + i * 0.1) / 100 - 1 / 100 = i * 0.001
+    for (let i = 1; i <= 100; i++) {
+      const signalBarT = 1_000_000 + i * 1000;
+      const symbol = `COIN${i}`;
+      orders.push(
+        makeOrder({ orderId: `s-${i}`, book: 'control', signalBarT, symbol, positionId: `pos-s-${i}` }),
+        makeOrder({ orderId: `d-${i}`, book: 'p1a', signalBarT, symbol, positionId: `pos-d-${i}` })
+      );
+      const closed = { status: 'closed' as const, side: 'long' as const, qty: 1, entryPrice: 100, entryT: 1_000_000, exitPrice: 101, exitT: 2_000_000, fees: 0, funding: 0 };
+      positions.push(
+        makePosition({ positionId: `pos-s-${i}`, book: 'control', symbol, ...closed, realisedPnl: 1 }),
+        makePosition({ positionId: `pos-d-${i}`, book: 'p1a', symbol, ...closed, realisedPnl: 1 + i * 0.1 })
+      );
+    }
+    const report = pairReport({ staticBook: 'control', dynamicBook: 'p1a', orders, positions, audit: [] });
+    expect(report.means).not.toBeNull();
+    expect(report.means!.diff).toBeCloseTo(0.0505, 12);
+    expect(report.means!.diffSd).toBeCloseTo(0.001 * Math.sqrt((100 * 101) / 12), 12);
   });
 
   it('9. Means on 100 short pairs mirrored (static entry 100 exit 98, dynamic entry 100.1 exit 97.8): entryPrice = -(100 - 100.1) / 100 = 0.001, exitPrice = -(97.8 - 98) / 100 = 0.002.', () => {
