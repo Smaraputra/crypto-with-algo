@@ -264,11 +264,12 @@ export function PairDiffsTable({ diffs }: { diffs: PairDiff[] }) {
                   {d.diff !== undefined ? (
                     <div className="flex flex-col items-end">
                       <span className={cn('font-medium', directionClass(d.diff.mean))}>
-                        {formatPct(d.diff.mean, { signed: true })}
+                        {/* The pair report's diff is a fraction of entry notional (as on the book page): x100 for percent. */}
+                        {formatPct(d.diff.mean * 100, { signed: true })}
                       </span>
                       {d.diff.interval !== null ? (
                         <span className="text-[12px] text-muted-foreground">
-                          95%: {formatPct(d.diff.interval[0], { signed: true })} to {formatPct(d.diff.interval[1], { signed: true })}
+                          95%: {formatPct(d.diff.interval[0] * 100, { signed: true })} to {formatPct(d.diff.interval[1] * 100, { signed: true })}
                         </span>
                       ) : null}
                     </div>

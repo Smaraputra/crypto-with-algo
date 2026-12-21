@@ -1032,7 +1032,10 @@ export interface PairDiff {
   dynamicBook: TraderBook;
   closedPairs: number;
   min: number;
-  /** The dynamic-minus-static mean diff and its interval, only when the version's report has means (>= min pairs). */
+  /**
+   * The dynamic-minus-static mean diff and its interval, only when the version's report has means (>= min pairs).
+   * A FRACTION of entry notional, net of fees and funding (PairMeans.diff): multiply by 100 for percent.
+   */
   diff?: { mean: number; interval: [number, number] | null };
 }
 

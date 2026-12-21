@@ -45,9 +45,10 @@ const versionsData: VersionsData = {
     cell({ book: 't80d', version: 4, closed: 40, result: { basis: 'gross-pct', value: 0.1, n: 40, withheld: null }, stats: { ...stats, n: 40, interval: null } }),
   ],
   pairDiffs: [
-    { signal: 't80', version: 9, staticBook: 't80', dynamicBook: 't80d', closedPairs: 104, min: 100, diff: { mean: 0.11, interval: [-0.08, 0.3] } },
+    // diff is a fraction of entry notional, as the pair report computes it (0.0011 = +0.11%).
+    { signal: 't80', version: 9, staticBook: 't80', dynamicBook: 't80d', closedPairs: 104, min: 100, diff: { mean: 0.0011, interval: [-0.0008, 0.003] } },
     { signal: 'pc90', version: 9, staticBook: 'pc90', dynamicBook: 'pc90d', closedPairs: 57, min: 100 },
-    { signal: 't80', version: 4, staticBook: 't80', dynamicBook: 't80d', closedPairs: 118, min: 100, diff: { mean: 0.18, interval: null } },
+    { signal: 't80', version: 4, staticBook: 't80', dynamicBook: 't80d', closedPairs: 118, min: 100, diff: { mean: 0.0018, interval: null } },
   ],
   ruleSettings: {
     engineVersion: 9,
