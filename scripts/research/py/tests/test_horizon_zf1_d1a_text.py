@@ -12,7 +12,7 @@ from pathlib import Path
 import horizon.zf1 as package
 from horizon.zf1 import lock
 
-TEXT_SHA256 = "0ed38b8254e2a49d7351c9356d196ffec5239f052ad8d2942913ddf6c59c0a30"
+TEXT_SHA256 = "d5ee6e13f013613a4e9ad4ed616dbd4d45dbe5845c7a23f0ec3754b93586a896"
 DRAFT_RELATIVE = Path(".superpowers/research/reports/2026-12-01 E1 lock draft.md")
 BEGIN_MARK = "## 1. Text to sign (begin)"
 END_MARK = "## Text to sign (end)"
@@ -114,12 +114,13 @@ def test_the_usd_amount_scale_is_one_million() -> None:
     assert type(lock.USD_AMOUNT_SCALE) is int
 
 
-def test_the_package_docstring_names_lock_draft_29_and_the_part_that_reads_prices() -> None:
+def test_the_package_docstring_names_lock_draft_30_and_the_part_that_reads_prices() -> None:
     doc = package.__doc__
     assert doc is not None
     flat = " ".join(doc.split())
     assert (
-        "lock draft 29" in flat
+        "lock draft 30" in flat
+        and "lock draft 29" not in flat
         and "lock draft 25" not in flat
         and "lock draft 21" not in flat
         and "lock draft 12" not in flat

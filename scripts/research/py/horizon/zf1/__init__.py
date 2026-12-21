@@ -1,4 +1,4 @@
-"""horizon-zf1: the zero-fee premise study on Lighter's public trade archive (lock draft 29).
+"""horizon-zf1: the zero-fee premise study on Lighter's public trade archive (lock draft 30).
 
 Stage A holds the guarded readers, the return-free checks C1 to C4, C6, C7 and C9, and the spread record of check C11.
 `lock.py` holds the constants that `estimate.py` uses, and re-exports the floor, the cap and the line of rule 4 from

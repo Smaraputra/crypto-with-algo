@@ -343,8 +343,9 @@ def test_level_by_class_names_the_hold_of_each_class_in_leg_t_only(result: dict[
     assert all("hold_us_by_fee" not in entry for entry in result["legs"]["M"]["level by class"].values())
 
 
-def test_the_record_holds_seven_caveats_and_the_usd_note_beside_the_usd_views(result: dict[str, Any]) -> None:
-    assert len(result["caveats"]) == 7
+def test_the_record_holds_eight_caveats_and_the_usd_note_beside_the_usd_views(result: dict[str, Any]) -> None:
+    assert len(result["caveats"]) == 8
+    assert result["caveats"][6].startswith("(vii) one leg's cost moves the other leg's estimate.")
     assert result["caveats"][-1] == "No figure here is the return of a trading rule."
     for leg in ("M", "T"):
         block = result["legs"][leg]

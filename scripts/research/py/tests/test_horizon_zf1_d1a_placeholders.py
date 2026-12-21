@@ -1,5 +1,5 @@
 """Tests of `lock.placeholder_problems` (Part D1a): the square brackets of the text to sign that are placeholders still
-to fill, against the text as it stands (draft 29, no placeholder left)."""
+to fill, against the text as it stands (draft 30, no placeholder left)."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from horizon.zf1 import lock
 
 PLAIN_WORDS = "plain words"
 
-# Lock draft 29 holds no placeholder: the dry run S15 and the registration S16 filled the last nine. Its 8 brackets are
+# Lock draft 30 holds no placeholder: the dry run S15 and the registration S16 filled the last nine. Its 8 brackets are
 # all exceptions.
 FLAGGED: tuple[str, ...] = ()
 # A sample with every flagged form of lock draft 27 (the nine that S15 and S16 filled), for the replacement test.

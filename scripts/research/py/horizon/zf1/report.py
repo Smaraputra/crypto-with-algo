@@ -53,8 +53,9 @@ HOLD_OTHER = "OTHER"
 # the sentence beside `hold_us_by_fee` in the record of class P (rule 6 of lock draft 25)
 HOLD_P_NOTE = "class P is taken at the hold of its first-match taker fee value"
 
-# The sentences that the result must say (rule 10, "What the result must say beside every number", (i) to (vi), copied
-# word for word from the text of `lock.py` with their numerals, and the closing sentence).
+# The sentences that the result must say (rule 10, "What the result must say beside every number", (i) to (vii),
+# copied word for word from the text of `lock.py` with their numerals, and the closing sentence). Caveat (vii) was
+# added in lock draft 30 on the owner's answer "Hold, add point B to text" of 2026-12-21.
 CAVEATS = (
     "(i) the reference is a proxy from prints. The dry run measures how much of a planted move it recovers under "
     "synthetic prices, so a line read with that factor is a plant-equivalent size under setting N and not a true size, "
@@ -71,6 +72,11 @@ CAVEATS = (
     "(vi) the verdict covers the clipped units in usable two-class minutes. A unit with no defined reference is left "
     "out, and if missing or stale references relate to harm differently in the two classes, the sign of a difference "
     "can change, even with every week complete.",
+    "(vii) one leg's cost moves the other leg's estimate. On synthetic prices in the dry run a taker-side plant "
+    "moved leg M by about 0.56 of its effect on leg T, and a maker-side plant moved leg T by about -0.07 of its "
+    "effect on leg M. A FAIL in both legs does not tell maker-side from taker-side cost, and a maker cost pulls leg T "
+    "toward PASS. On that ratio an M FAIL beside a T PASS is not explained by this leak, which would need `h_T` of "
+    "about 0.18 or more.",
     "No figure here is the return of a trading rule.",
 )
 
