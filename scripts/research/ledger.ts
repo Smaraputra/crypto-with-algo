@@ -194,6 +194,20 @@ export const LEDGER: readonly LedgerEntry[] = [
       'scripts/research/fast-state-v1.ts FAST_STATE_LOCK (signed by the owner 2026-11-24 for the text at f2769be0): a fast 1h reading (F1 sign of the 24h return, F2 SuperTrend 10,3 on perp 1h) acting on the paper rules T80D and PC90D (V1 entry veto, V2 early exit, V3 both, V4 rebound entry) and STFD (V2), one run on research-p3c (b4c1a0461ca5) and funding 11c87b9c8a97 for 2022-07-01 to 2026-06-30, judged on the daily return of each variant minus its base rule at 1 - 0.05/18 and in each third. The event study of 2026-11-24 read state-conditional drift on 2026-05-27 to 2026-11-23 first (disclosed). Proves no edge.',
   },
   {
+    id: 'horizon-v1',
+    date: '2026-12-19',
+    trials: 1,
+    source:
+      'scripts/research/py/horizon/v1/lock.py (LEDGER_ID horizon-v1, TRIALS = 1, signed by the owner 2026-12-19 on digest b76975d4a038de11cceead4683a7ac0ae6af04aeeb2a784bbe8dd290c14809d5): one daily volatility state (per coin a log-HAR forecast ranked against its previous 365 days, the median rank of the ten signal coins, HIGH from 0.80, NORMAL below 0.60, five days minimum) used as a stay-out filter on an equal-weight long of the ten signal perps, judged by the Sharpe ratio of the filtered stream against 10,000 run-length permutations of the state, one read of export 4cd21ea2343e956f6b85de2f08d4dcb63ff194e2a5498ebcbebff4136ecda7ad (2020-01-01 to 2026-06-30, judged from 2022-05-01). The span includes the spent holdout H (2020 to 2021), read as fit and rank history. The permutation draws, the return-free count, the price-neutralised dry run and the reported views of rule 12 add no trial. Registration anchor: scripts/research/py/records/horizon_v1_registration.json.',
+  },
+  {
+    id: 'horizon-v1-flag',
+    date: '2026-12-19',
+    trials: 1,
+    source:
+      'scripts/research/py/horizon/v1/lock.py (trial F of the horizon-v1 lock, TRIALS = 1, signed by the owner 2026-12-19 on digest b76975d4a038de11cceead4683a7ac0ae6af04aeeb2a784bbe8dd290c14809d5): the simple flag "yesterday was in the top fifth" (per coin the previous day RV ranked against its previous 365 days, the median rank of the ten signal coins, HIGH at 0.80 or above, no hysteresis, no dwell) used as a stay-out filter on the same stream, days and export as horizon-v1, judged by the Sharpe ratio of the filtered stream against 10,000 run-length permutations of the flag from its own generator, at p <= 0.10 with its own verdict (owner 2026-12-03: "Yes, test both", "0.10 each"). Registration anchor: scripts/research/py/records/horizon_v1_registration.json.',
+  },
+  {
     id: 'horizon-zf1',
     date: '2026-12-21',
     trials: 0,
