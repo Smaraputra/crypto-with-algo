@@ -351,6 +351,24 @@ describe('versions view', () => {
     expect(c.stats?.n).toBe(2);
   });
 
+  it('pairDiffs: populated means under an entry-only static summary still give no diff', async () => {
+    runTraderCommand.mockImplementation(async ({ command }: { command: TraderCommand }) => {
+      recordedCommands.push(command);
+      if (command.name === 'pairs' && command.signal === 't80' && command.fromMs === T4) {
+        // Deliberately inconsistent: means present while the static twin is below the minimum.
+        return makePairReport('t80', { closedPairs: 57, pairs: 60, means: V4_T80_MEANS, meansWithheld: null });
+      }
+      return defaultAnswer(command);
+    });
+    positions.set('t80|closed', [makePos('t80', V4, { entryT: T4 })]);
+    positions.set('t80d|closed', [makePos('t80d', V4, { entryT: T4 })]);
+
+    const data = (await buildView('versions', new URLSearchParams(), deps)) as VersionsData;
+    const v4 = data.pairDiffs.find((d) => d.signal === 't80' && d.version === V4)!;
+    expect(v4.closedPairs).toBe(57);
+    expect('diff' in v4).toBe(false);
+  });
+
   it('a version with two segments carries no diff: the means of the newest segment cover only part', async () => {
     runTraderCommand.mockImplementation(async ({ command }: { command: TraderCommand }) => {
       recordedCommands.push(command);
@@ -564,6 +582,24 @@ describe('book view series and result filter', () => {
     expect(stat.pair?.signal).toBe('pc90');
     expect(stat.pair?.means).toBeNull();
     expect(stat.pair?.meansWithheld).toBe(`fewer than ${PAIR_MIN_N} closed pairs`);
+  });
+
+  it('under all versions a populated pair report still withholds its means: the static summary is entry-only', async () => {
+    runTraderCommand.mockImplementation(async ({ command }: { command: TraderCommand }) => {
+      recordedCommands.push(command);
+      if (command.name === 'pairs' && command.signal === 't80') {
+        return makePairReport('t80', { closedPairs: 104, pairs: 110, means: V4_T80_MEANS, meansWithheld: null });
+      }
+      return defaultAnswer(command);
+    });
+    positions.set('t80|closed', [makePos('t80', CUR)]);
+    positions.set('t80d|closed', [makePos('t80d', CUR)]);
+
+    // t80d is always full, but under 'all' the t80 summary is entry-only, so the means stay withheld.
+    const data = (await buildView('book', new URLSearchParams('book=t80d&version=all'), deps)) as BookData;
+    expect(data.pair?.closedPairs).toBe(104);
+    expect(data.pair?.means).toBeNull();
+    expect(data.pair?.meansWithheld).toBe('one book of the pair is never shown');
   });
 
   it('the both-books rule still withholds pair means while a static twin is below 100', async () => {

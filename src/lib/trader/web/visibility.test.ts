@@ -214,7 +214,7 @@ describe('accessFor and withheldReason', () => {
     expect(Object.keys(STATIC_TWIN_SIGNAL).sort()).toEqual(['mt90', 'pc90', 'stf', 't80']);
   });
 
-  it('5. access fails closed: the full books are exactly the six named ones, and a book the module does not know is entry-only', () => {
+  it('5. access fails closed: the full books are exactly the named ones, and a book the module does not know is entry-only', () => {
     expect([...FULL_ACCESS_BOOKS].sort()).toEqual(['control', 'manual', 'mt90d', 'pc90d', 'pc90p', 'stfd', 't80d', 't80e', 't80ep', 't80t', 't80x']);
     expect(TRADER_BOOKS.filter((b) => accessFor(b, {}) === 'full').sort()).toEqual([...FULL_ACCESS_BOOKS].sort());
     expect(accessFor('xyz90' as TraderBook, { t80: 1000, pc90: 1000, mt90: 1000, stf: 1000 })).toBe('entry-only');
