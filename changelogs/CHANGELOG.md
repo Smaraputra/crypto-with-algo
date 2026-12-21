@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed: the Compare tab fits a phone screen
+- The "How trades ended" legend sat in the panel's non-wrapping action slot and ran 654 px wide at 390 px. It now sits in the panel body and wraps.
+
 ### Fixed: the Compare tab shows the pair difference in percent
 - The pair difference is a fraction of entry notional (as the book page already shows it, times 100). The new pair table printed the fraction as if it were percent, so -0.49% a trade read as 0.00%.
 - The compare dot plot's hover tooltips are `display: none` until hover or focus and open leftwards from the track's right edge: hidden by opacity they still stuck out past a phone screen.
