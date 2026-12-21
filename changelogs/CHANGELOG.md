@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed: the trader overview reads as a dashboard, with books by version and a book comparison
+- `/trader` opens with a sticky row (health sentence, version switch, update time), four status chips and a KPI line in place of the long status panel. A two-column grid from 1280 px holds the new books-by-version table beside a compact open-positions list, and a compact comparison chart (mean result a trade with its 95% interval, rows grouped by family, never ranked) beside the recent events in a fixed-height scroll region. The full books table and the full open-positions table sit behind buttons. The versions data loads after the page paints and refreshes every 5 minutes. Withheld cells show counts and pair progress only; nothing is computed in the browser.
+
 ### Changed: PC90-TP and T80-EP-TP show their results on the trader pages, like the other Telegram books
 - `pc90p` and `t80ep` join the full-access set: the set holds every book with a Telegram rule in `SIGNAL_RULES`, and both engine version 9 take-profit books have one (they posted from 2026-11-22 until the channel was quieted on 2026-11-24, like t80d, t80t and t80e, which were already full; P1-A has a Telegram rule too and is never full). Until now they were entry-only at every count. The both-books rule for pair differences is unchanged and still guards the static twins t80, pc90, mt90 and stf.
 

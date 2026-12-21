@@ -11,6 +11,7 @@ describe('buildChartStyles', () => {
     volume: '#556677',
     text: '#ffffff',
     mutedText: '#8899aa',
+    ink2: '#555555',
     line: '#223344',
     accentLine: '#ffbb00',
   };

@@ -18,6 +18,7 @@ describe('chart-theme', () => {
     '--muted-foreground': '#777777',
     '--line': '#888888',
     '--brand-line': '#999999',
+    '--ink-2': '#101010',
   };
 
   beforeEach(() => {
@@ -53,6 +54,7 @@ describe('chart-theme', () => {
     expect(theme.mutedText).toBe('#777777');
     expect(theme.line).toBe('#888888');
     expect(theme.accentLine).toBe('#999999');
+    expect(theme.ink2).toBe('#101010');
   });
 
   it('fires subscribeChartTheme when the dark class toggles', async () => {
