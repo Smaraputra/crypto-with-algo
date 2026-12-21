@@ -268,11 +268,11 @@ describe('versions view', () => {
     expect(data.pairDiffs.every((d) => d.signal === 't80')).toBe(true);
   });
 
-  it('pairDiffs: a pair with an entry-only side never shows a diff even at 100 closed pairs', async () => {
+  it('pairDiffs: the take-profit pair shows a diff once both books are full at 100 closed pairs', async () => {
     runTraderCommand.mockImplementation(async ({ command }: { command: TraderCommand }) => {
       recordedCommands.push(command);
       if (command.name === 'pairs' && command.signal === 'pc90p') {
-        // pc90d (static) is a full-access book; pc90p is entry-only in every version.
+        // pc90d (static) and pc90p are both full-access books.
         return makePairReport('pc90p', { closedPairs: 104, pairs: 110, means: V4_T80_MEANS, meansWithheld: null });
       }
       return defaultAnswer(command);
@@ -283,7 +283,10 @@ describe('versions view', () => {
     const data = (await buildView('versions', new URLSearchParams(), deps)) as VersionsData;
     const diff = data.pairDiffs.find((d) => d.signal === 'pc90p')!;
     expect(diff.closedPairs).toBe(104);
-    expect('diff' in diff).toBe(false);
+    expect(diff.diff?.mean).toBe(0.01);
+    const half = (1.96 * 0.05) / Math.sqrt(104);
+    expect(diff.diff?.interval?.[0]).toBeCloseTo(0.01 - half, 9);
+    expect(diff.diff?.interval?.[1]).toBeCloseTo(0.01 + half, 9);
   });
 
   it('pairDiffs: an interval is published only from STATS_MIN_N means', async () => {
@@ -537,11 +540,10 @@ describe('book view series and result filter', () => {
     expect(excluded.closedTotal).toBe(0);
   });
 
-  it('a pair with an entry-only side shows no means on either book\'s page', async () => {
+  it('a pair shows its means on the take-profit book page once both books are full', async () => {
     runTraderCommand.mockImplementation(async ({ command }: { command: TraderCommand }) => {
       recordedCommands.push(command);
       if (command.name === 'pairs' && command.signal === 'pc90p') {
-        // pc90d's side is full, pc90p is entry-only in every version: the diff must not leak the withheld mean.
         return makePairReport('pc90p', { closedPairs: 104, pairs: 110, means: V4_T80_MEANS, meansWithheld: null });
       }
       if (command.name === 'pairs' && command.signal === 'pc90') {
@@ -555,13 +557,31 @@ describe('book view series and result filter', () => {
 
     const dynamic = (await buildView('book', new URLSearchParams('book=pc90p'), deps)) as BookData;
     expect(dynamic.pair?.closedPairs).toBe(104);
-    expect(dynamic.pair?.means).toBeNull();
-    expect(dynamic.pair?.meansWithheld).toBe('one book of the pair is never shown');
+    expect(dynamic.pair?.means).toEqual(V4_T80_MEANS);
 
+    // The static pc90 twin below 100 pairs still withholds the pair's means on the pc90d page.
     const stat = (await buildView('book', new URLSearchParams('book=pc90d'), deps)) as BookData;
     expect(stat.pair?.signal).toBe('pc90');
     expect(stat.pair?.means).toBeNull();
     expect(stat.pair?.meansWithheld).toBe(`fewer than ${PAIR_MIN_N} closed pairs`);
+  });
+
+  it('the both-books rule still withholds pair means while a static twin is below 100', async () => {
+    runTraderCommand.mockImplementation(async ({ command }: { command: TraderCommand }) => {
+      recordedCommands.push(command);
+      if (command.name === 'pairs' && command.signal === 't80') {
+        return makePairReport('t80', { closedPairs: 57, pairs: 60 });
+      }
+      return defaultAnswer(command);
+    });
+    positions.set('t80|closed', [makePos('t80', CUR)]);
+    positions.set('t80d|closed', [makePos('t80d', CUR)]);
+
+    // t80d is always full, but its pair's means stay withheld while the static side has not reached 100.
+    const data = (await buildView('book', new URLSearchParams('book=t80d'), deps)) as BookData;
+    expect(data.pair?.closedPairs).toBe(57);
+    expect(data.pair?.means).toBeNull();
+    expect(data.pair?.meansWithheld).toBe(`fewer than ${PAIR_MIN_N} closed pairs`);
   });
 
   it('a position in both the open and closed reads counts once, closed winning', async () => {

@@ -215,7 +215,7 @@ describe('accessFor and withheldReason', () => {
   });
 
   it('5. access fails closed: the full books are exactly the six named ones, and a book the module does not know is entry-only', () => {
-    expect([...FULL_ACCESS_BOOKS].sort()).toEqual(['control', 'manual', 'mt90d', 'pc90d', 'stfd', 't80d', 't80e', 't80t', 't80x']);
+    expect([...FULL_ACCESS_BOOKS].sort()).toEqual(['control', 'manual', 'mt90d', 'pc90d', 'pc90p', 'stfd', 't80d', 't80e', 't80ep', 't80t', 't80x']);
     expect(TRADER_BOOKS.filter((b) => accessFor(b, {}) === 'full').sort()).toEqual([...FULL_ACCESS_BOOKS].sort());
     expect(accessFor('xyz90' as TraderBook, { t80: 1000, pc90: 1000, mt90: 1000, stf: 1000 })).toBe('entry-only');
     expect(withheldReason('xyz90' as TraderBook)).toBe('pairs');
@@ -225,8 +225,8 @@ describe('accessFor and withheldReason', () => {
 describe('projections of an entry-only book leak no withheld value', () => {
   const entryOnly = TRADER_BOOKS.filter((b) => accessOf(b) === 'entry-only');
 
-  it('6. the entry-only books by default are p1a, the four static twins and the two engine version 9 books (access fails closed for a book added later)', () => {
-    expect([...entryOnly].sort()).toEqual(['mt90', 'p1a', 'pc90', 'pc90p', 'stf', 't80', 't80ep']);
+  it('6. the entry-only books by default are p1a and the four static twins (access fails closed for a book added later)', () => {
+    expect([...entryOnly].sort()).toEqual(['mt90', 'p1a', 'pc90', 'stf', 't80']);
   });
 
   it.each(entryOnly.map((b) => [b]))('7. %s: position, order, fill, funding, audit, signal and record carry no sentinel', (book) => {

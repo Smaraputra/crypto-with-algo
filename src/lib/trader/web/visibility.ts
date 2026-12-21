@@ -23,8 +23,10 @@ export type BookAccess = 'full' | 'entry-only';
 
 /**
  * The books whose own record the owner already sees in full: the control's account, the operator book, and
- * every book that posts on Telegram (the dynamic books, and since engine version 8 the T80 variants t80t, t80e
- * and t80x). Every other book, including one added later, is entry-only by default: access fails closed.
+ * every book with a Telegram rule in SIGNAL_RULES (the dynamic books, since engine version 8 the T80 variants
+ * t80t, t80e and t80x, and since engine version 9 the take-profit books pc90p and t80ep, owner 2026-12-21),
+ * whether or not it is still in POSTING_BOOKS since the channel was quieted on 2026-11-24. Every other book,
+ * including one added later, is entry-only by default: access fails closed.
  */
 export const FULL_ACCESS_BOOKS: ReadonlySet<TraderBook> = new Set<TraderBook>([
   'control',
@@ -36,6 +38,8 @@ export const FULL_ACCESS_BOOKS: ReadonlySet<TraderBook> = new Set<TraderBook>([
   't80t',
   't80e',
   't80x',
+  'pc90p',
+  't80ep',
 ]);
 
 /**
