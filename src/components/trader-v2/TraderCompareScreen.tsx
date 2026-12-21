@@ -368,25 +368,21 @@ export function TraderCompareScreen({ initialData, initialVersion }: TraderCompa
           <CompareDotPlot data={data} version={version} />
         </Panel>
 
-        <Panel
-          title="Other statistics"
-          level={2}
-          action={
-            <span className="text-[13px] text-muted-foreground flex flex-wrap items-center gap-x-4 gap-y-1">
-              How trades ended:
-              {EXIT_STYLES.map((s) => (
-                <span key={s.category} className="inline-flex items-center gap-1.5">
-                  <span className={cn('inline-block w-3 h-3 rounded-[2px]', s.swatch)} aria-hidden="true" />
-                  {s.label}
-                </span>
-              ))}
-              <span className="inline-flex items-center gap-1.5">
-                <span className="inline-block w-3 h-3 rounded-[2px] cell-absent" aria-hidden="true" />
-                Take profit and other
+        <Panel title="Other statistics" level={2}>
+          {/* The legend sits in the body, not the Panel's shrink-0 action slot, so it wraps on a phone. */}
+          <p className="mb-3 text-[13px] text-muted-foreground flex flex-wrap items-center gap-x-4 gap-y-1">
+            How trades ended:
+            {EXIT_STYLES.map((s) => (
+              <span key={s.category} className="inline-flex items-center gap-1.5">
+                <span className={cn('inline-block w-3 h-3 rounded-[2px]', s.swatch)} aria-hidden="true" />
+                {s.label}
               </span>
+            ))}
+            <span className="inline-flex items-center gap-1.5">
+              <span className="inline-block w-3 h-3 rounded-[2px] cell-absent" aria-hidden="true" />
+              Take profit and other
             </span>
-          }
-        >
+          </p>
           <OtherStatsTable cells={versionCells} />
         </Panel>
 
