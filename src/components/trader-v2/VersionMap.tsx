@@ -63,6 +63,15 @@ function Cell({ book, version, cell, current }: { book: TraderBook; version: num
 
   const closedText = cell.truncated ? `at least ${cell.closed}` : String(cell.closed);
 
+  if (cell.result !== undefined && cell.result.basis === 'none') {
+    return (
+      <td className={tdClass}>
+        <span className="block font-semibold text-foreground tabular-nums">{closedText}</span>
+        <span className="block text-[13px] text-muted-foreground">no closed trades</span>
+      </td>
+    );
+  }
+
   if (cell.result !== undefined) {
     const r = resultText(cell.result);
     const label = `${bookTag(book)} in v${version}: ${cell.closed} closed${cell.truncated ? ' (read cap reached)' : ''}, result ${r.text}`;

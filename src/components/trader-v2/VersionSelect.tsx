@@ -25,12 +25,14 @@ export function VersionSelect({ selection, onChange, value, className }: Version
 
   return (
     <div className={cn('flex flex-col gap-2', className)}>
-      <SegmentedControl
+      <div className="max-w-full overflow-x-auto">
+        <SegmentedControl
         options={options}
         value={value ?? String(selection.version)}
         onChange={onChange}
         legend="Engine version"
-      />
+        />
+      </div>
 
       {selection.window === null ? (
         <p className="text-[13px] text-muted-foreground">

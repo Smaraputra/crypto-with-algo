@@ -6,7 +6,6 @@ export * from './StatusChips';
 export * from './KpiLine';
 export * from './VersionMap';
 export * from './CompareDotPlot';
-export * from './CompareDotPlotLazy';
 export * from './ContextStrip';
 export * from './VersionSelect';
 export * from './UpdatedAt';

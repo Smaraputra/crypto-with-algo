@@ -9,10 +9,6 @@ vi.mock('@/hooks/useTraderView', () => ({
   useTraderView: vi.fn(),
 }));
 
-vi.mock('next/dynamic', () => ({
-  default: () => () => <div data-testid="compare-dot-plot" />,
-}));
-
 const mockData: OverviewData = {
   nowMs: 1700000000000,
   health: [
@@ -280,9 +276,9 @@ describe('TraderOverviewScreen', () => {
 
     render(<TraderOverviewScreen initialData={mockData} />);
 
-    // version=all: the muted line and the lazily loaded plot for data.current.
+    // version=all: the muted line and the compare plot for data.current.
     fireEvent.click(screen.getByRole('radio', { name: 'All versions' }));
     expect(screen.getByText('Showing the current version.')).toBeInTheDocument();
-    expect(screen.getByTestId('compare-dot-plot')).toBeInTheDocument();
+    expect(screen.getByText('Control, net USDT a trade')).toBeInTheDocument();
   });
 });

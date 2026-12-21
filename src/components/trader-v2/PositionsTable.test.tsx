@@ -218,7 +218,7 @@ describe('timeLeft', () => {
 });
 
 describe('PositionsTable compact variant', () => {
-  it('groups by book, shows four columns only, and sums unrealised on a full-access group', () => {
+  it('sits in a scrollable region with every group collapsed to one header line', () => {
     render(
       <PositionsTable
         rows={[
@@ -233,6 +233,10 @@ describe('PositionsTable compact variant', () => {
       />
     );
 
+    const region = screen.getByRole('region', { name: 'Open positions' });
+    expect(region).toHaveClass('max-h-[640px]', 'overflow-y-auto');
+    expect(region).toHaveAttribute('tabindex', '0');
+
     const table = screen.getByRole('table');
     // Four columns only: no Rule, Entry, Mark or Stop header.
     for (const name of ['Coin', 'Side', 'Unrealised', 'Time left']) {
@@ -242,22 +246,22 @@ describe('PositionsTable compact variant', () => {
       expect(within(table).queryByRole('columnheader', { name })).not.toBeInTheDocument();
     }
 
-    // Full group starts expanded: two control rows, the group line carries the summed unrealised.
-    expect(within(table).getByRole('button', { name: /CONTROL, 2 open, 1 long, 1 short/ })).toBeInTheDocument();
-    expect(within(table).getByText('+150.00 USDT')).toBeInTheDocument();
-    expect(within(table).getByText('BTC')).toBeInTheDocument();
-    expect(within(table).getByText('ETH')).toBeInTheDocument();
-    expect(within(table).getAllByText(/\+?-?\d+\.\d{2} USDT|\+?-?\d+\.\d{2}%/).length).toBeGreaterThan(0);
+    // Every group starts collapsed: header lines only, the sum on the full-access group.
+    const controlBtn = within(table).getByRole('button', { name: /CONTROL, 2 open, 1 long, 1 short/ });
+    expect(controlBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(controlBtn).toHaveTextContent('+150.00 USDT');
+    const p1aBtn = within(table).getByRole('button', { name: /P1-A, 1 open, 0 long, 1 short/ });
+    expect(p1aBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(within(table).queryByText('BTC')).not.toBeInTheDocument();
 
-    // Withheld group starts collapsed; expanding shows the withheld cell, never a figure.
-    expect(within(table).getByRole('button', { name: /P1-A, 1 open, 0 long, 1 short/ })).toHaveAttribute('aria-expanded', 'false');
-    fireEvent.click(within(table).getByRole('button', { name: /P1-A, 1 open, 0 long, 1 short/ }));
-    // The group header repeats the withheld reason; the row's is the span inside a 4-cell tr.
+    // Expanding a group shows its rows; the withheld group shows the withheld cell, never a figure.
+    fireEvent.click(controlBtn);
+    expect(controlBtn).toHaveAttribute('aria-expanded', 'true');
+    expect(within(table).getByText('BTC')).toBeInTheDocument();
+    fireEvent.click(p1aBtn);
     const withheldCell = within(table)
       .getAllByText('not shown (P1-A rule)')
       .find((el) => el.closest('tr')?.querySelectorAll('td').length === 4)!;
     expect(withheldCell).toBeInTheDocument();
-    // Four cells per row in the compact form.
-    expect(withheldCell.closest('tr')!.querySelectorAll('td')).toHaveLength(4);
   });
 });

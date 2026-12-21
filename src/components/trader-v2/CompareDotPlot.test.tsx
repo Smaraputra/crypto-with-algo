@@ -1,27 +1,17 @@
 import { render, screen, within } from '@testing-library/react';
 import React from 'react';
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, vi, beforeEach } from 'vitest';
 import type { VersionCell, VersionsData } from '@/lib/trader/web/views';
 import { CompareDotPlot, pairPlotRows } from './CompareDotPlot';
 
-vi.mock('@/lib/chart-theme', () => ({
-  useChartTheme: () => ({
-    grid: '#E2E5E9',
-    crosshair: '#7C8490',
-    up: '#067346',
-    down: '#C21F36',
-    volume: '#E4E7EB',
-    text: '#0F1114',
-    mutedText: '#59606B',
-    line: '#E2E5E9',
-    accentLine: '#067346',
-    ink2: '#454B55',
-  }),
-}));
-
-vi.mock('recharts', async (importOriginal) => {
-  const { rechartsWithSizedContainer } = await import('@/test/recharts');
-  return rechartsWithSizedContainer(await importOriginal<Record<string, unknown>>());
+vi.mock('@/lib/chart-theme', async (importOriginal) => {
+  const mod = await importOriginal<typeof import('@/lib/chart-theme')>();
+  return {
+    ...mod,
+    useChartTheme: () => ({
+      ...mod.LIGHT_CHART_THEME_FALLBACK,
+    }),
+  };
 });
 
 const CUR = 9;
@@ -45,7 +35,72 @@ function data(cells: VersionCell[]): VersionsData {
 const stats = { mean: 0.42, sd: 1.2, n: 118, interval: [0.2, 0.64] as [number, number], hitRate: 0.5, avgHoldMs: 1, feesPerTrade: 0.1, exits: {} };
 
 describe('CompareDotPlot', () => {
-  it('the hidden table reads the same numbers as the chart: mean, interval, trades, and the label rows', () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it('every row renders its label: dotted, withheld, never-shown and no-trades', () => {
+    render(
+      <CompareDotPlot
+        data={data([
+          cell({ book: 't80d', closed: 118, result: { basis: 'gross-pct', value: 0.42, n: 118, withheld: null }, stats }),
+          cell({ book: 't80', withheld: 'pairs', pairs: { signal: 't80', closed: 57, min: 100 }, closed: 2 }),
+          cell({ book: 'p1a', withheld: 'p1a-rule', closed: 4 }),
+          cell({ book: 'stf', withheld: 'pairs', closed: 1 }),
+        ])}
+        version={CUR}
+      />
+    );
+
+    // Book tags render as DOM text for every row, dotted or not.
+    expect(screen.getAllByText('T80-DYN').length).toBeGreaterThanOrEqual(1);
+    // The note renders on the row label and again in the hidden table.
+    expect(screen.getAllByText(/withheld, 57 of 100 pairs/).length).toBeGreaterThanOrEqual(2);
+    expect(screen.getAllByText(/result never shown \(P1-A rule\)/).length).toBeGreaterThanOrEqual(1);
+    // Withheld without a pair count reads as unknown, never "0 pairs".
+    expect(screen.getAllByText(/^STF$/)[0].parentElement).toHaveTextContent('withheld');
+    // Books absent from the version still name themselves.
+    expect(screen.getAllByText('no closed trades').length).toBeGreaterThan(0);
+    // Family headings render for the multi-book families.
+    for (const name of ['T80 family', 'PC90 family', 'MT90 family', 'STF family']) {
+      expect(screen.getByText(name)).toBeInTheDocument();
+    }
+  });
+
+  it('dots land left to right in the order of their means, with intervals only where stats.interval exists', () => {
+    const { container } = render(
+      <CompareDotPlot
+        data={data([
+          cell({ book: 't80d', closed: 118, result: { basis: 'gross-pct', value: 0.42, n: 118, withheld: null }, stats }),
+          cell({ book: 'pc90d', closed: 50, result: { basis: 'gross-pct', value: -0.3, n: 50, withheld: null }, stats: { ...stats, mean: -0.3, n: 50, interval: null } }),
+          cell({ book: 'stf', closed: 90, result: { basis: 'gross-pct', value: 0.9, n: 90, withheld: null }, stats: { ...stats, mean: 0.9, n: 90 } }),
+        ])}
+        version={CUR}
+      />
+    );
+
+    const dots = [...container.querySelectorAll<HTMLElement>('[data-dot]')].map((el) => ({
+      book: el.dataset.book,
+      value: Number(el.dataset.value),
+      left: parseFloat(el.style.left),
+    }));
+    // The DOM order stays the book order (never sorted by value); positions follow the means.
+    expect(dots.map((d) => d.book)).toEqual(['t80d', 'pc90d', 'stf']);
+    const byBook = new Map(dots.map((d) => [d.book, d]));
+    expect(byBook.get('pc90d')!.left).toBeLessThan(byBook.get('t80d')!.left);
+    expect(byBook.get('t80d')!.left).toBeLessThan(byBook.get('stf')!.left);
+
+    // Intervals only where stats.interval is non-null.
+    const intervals = [...container.querySelectorAll<HTMLElement>('[data-interval]')].map((el) => el.dataset.book);
+    expect(intervals).toEqual(['t80d', 'stf']);
+
+    // Dotted rows are focusable and carry the tooltip facts for assistive tech.
+    const track = container.querySelector('[aria-label*="T80-DYN: mean a trade +0.42%"]');
+    expect(track).not.toBeNull();
+    expect(track).toHaveAttribute('tabindex', '0');
+  });
+
+  it('the hidden table reads the same numbers: per-trade mean, exact interval, trades, and the label rows', () => {
     render(
       <CompareDotPlot
         data={data([
@@ -60,7 +115,6 @@ describe('CompareDotPlot', () => {
     );
 
     const table = screen.getByRole('table');
-    expect(within(table).getByRole('rowheader', { name: 'T80-DYN' })).toBeInTheDocument();
     const t80dRow = within(table).getByRole('rowheader', { name: 'T80-DYN' }).closest('tr')!;
     expect(t80dRow).toHaveTextContent('+0.42%');
     expect(t80dRow).toHaveTextContent('+0.20% to +0.64%');
@@ -85,49 +139,8 @@ describe('CompareDotPlot', () => {
     expect(mt90Row).toHaveTextContent('no closed trades');
   });
 
-  it('a row with no stats draws no dot; its axis label reads the withheld note', () => {
-    render(
-      <CompareDotPlot
-        data={data([
-          cell({ book: 't80d', closed: 118, result: { basis: 'gross-pct', value: 0.42, n: 118, withheld: null }, stats }),
-          cell({ book: 't80', withheld: 'pairs', pairs: { signal: 't80', closed: 57, min: 100 }, closed: 2 }),
-        ])}
-        version={CUR}
-      />
-    );
-
-    // The withheld row's label renders on the axis tick (tspan) and in the hidden table.
-    expect(screen.getAllByText(/withheld, 57 of 100 pairs/).length).toBeGreaterThanOrEqual(1);
-    // One dot only (t80d has an interval -> one scatter series with an error bar).
-    const { container } = render(
-      <CompareDotPlot
-        data={data([cell({ book: 't80d', closed: 118, result: { basis: 'gross-pct', value: 0.42, n: 118, withheld: null }, stats })])}
-        version={CUR}
-      />
-    );
-    expect(container.querySelectorAll('.recharts-errorBar').length).toBeGreaterThan(0);
-  });
-
-  it('a cell with statistics but no interval draws a dot without a bar', () => {
-    const { container } = render(
-      <CompareDotPlot
-        data={data([
-          cell({ book: 't80d', closed: 10, result: { basis: 'gross-pct', value: 0.42, n: 10, withheld: null }, stats: { ...stats, n: 10, interval: null } }),
-        ])}
-        version={CUR}
-      />
-    );
-    expect(container.querySelectorAll('.recharts-errorBar')).toHaveLength(0);
-  });
-
-  it('compact adds the full-compare link and the noise note is always present', () => {
-    render(<CompareDotPlot data={data([])} version={CUR} compact />);
-    expect(screen.getByRole('link', { name: 'Open full compare' })).toHaveAttribute('href', '/trader/compare');
-    expect(screen.getByText(/the order of the dots is not a ranking/)).toBeInTheDocument();
-  });
-
   it('the control dot reads the per-trade mean, never the version total', () => {
-    render(
+    const { container } = render(
       <CompareDotPlot
         data={data([
           cell({
@@ -141,6 +154,10 @@ describe('CompareDotPlot', () => {
       />
     );
 
+    const dot = container.querySelector<HTMLElement>('[data-dot][data-book="control"]')!;
+    expect(dot.dataset.value).toBe('2.5');
+    expect(container.querySelector('[data-interval][data-book="control"]')).not.toBeNull();
+
     const table = screen.getByRole('table');
     const controlRow = within(table).getByRole('rowheader', { name: 'CONTROL' }).closest('tr')!;
     expect(controlRow).toHaveTextContent('+2.50 USDT');
@@ -148,16 +165,13 @@ describe('CompareDotPlot', () => {
     expect(controlRow).not.toHaveTextContent('120.00');
   });
 
-  it('a muted family heading row leads every multi-book group on the axis, and never reaches the hidden table', () => {
-    // Recharts renders no YAxis ticks in jsdom, so the labels are asserted on the rows the axis reads.
+  it('a family heading row leads every multi-book group on the axis, and never reaches the hidden table', () => {
     const cells = [
       cell({ book: 't80d', closed: 118, result: { basis: 'gross-pct', value: 0.42, n: 118, withheld: null }, stats }),
     ];
     const rows = pairPlotRows(new Map(cells.map((c) => [`${c.book}|${c.version}`, c])), CUR);
 
-    const familyTags = ['T80 family', 'PC90 family', 'MT90 family', 'STF family'];
-    expect(rows.filter((r) => r.label).map((r) => r.tag)).toEqual(familyTags);
-    // Each heading sits immediately before its family's first book row.
+    expect(rows.filter((r) => r.label).map((r) => r.tag)).toEqual(['T80 family', 'PC90 family', 'MT90 family', 'STF family']);
     expect(rows[0].tag).toBe('P1-A'); // single-book family: no heading
     expect(rows[1].tag).toBe('T80 family');
     expect(rows[2].tag).toBe('T80');
@@ -166,5 +180,11 @@ describe('CompareDotPlot', () => {
     render(<CompareDotPlot data={data(cells)} version={CUR} />);
     const table = screen.getByRole('table');
     expect(within(table).queryByText(/family/)).not.toBeInTheDocument();
+  });
+
+  it('compact adds the full-compare link and the noise note is always present', () => {
+    render(<CompareDotPlot data={data([])} version={CUR} compact />);
+    expect(screen.getByRole('link', { name: 'Open full compare' })).toHaveAttribute('href', '/trader/compare');
+    expect(screen.getByText(/the order of the dots is not a ranking/)).toBeInTheDocument();
   });
 });
