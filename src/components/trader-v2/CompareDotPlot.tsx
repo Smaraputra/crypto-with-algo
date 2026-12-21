@@ -287,8 +287,10 @@ export function CompareDotPlot({ data, version, compact = false, className }: Co
         </Link>
       ) : null}
 
-      <table className="sr-only">
-        <caption className="sr-only">Mean result per trade of every book in v{version}</caption>
+      {/* sr-only on a wrapper: a table ignores the 1px box and would widen the page on phones. */}
+      <div className="sr-only">
+      <table>
+        <caption>Mean result per trade of every book in v{version}</caption>
         <thead>
           <tr>
             <th scope="col">Book</th>
@@ -312,6 +314,7 @@ export function CompareDotPlot({ data, version, compact = false, className }: Co
           ))}
         </tbody>
       </table>
+      </div>
     </div>
   );
 }
