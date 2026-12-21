@@ -4,7 +4,8 @@
  *
  * A step never talks to the venue or the database except through `TradeDeps`, and it never keeps
  * state of its own: everything it decides comes from the trade row, its order rows and the
- * snapshot of the venue taken at the start of the tick.
+ * snapshot of the venue taken at the start of the tick. The one exception is `flatSeenAt`, the
+ * follower's memory of when each trade's coin was first read flat, which a step reads and writes.
  */
 import type { OrderSide } from '../types';
 import type { OrderConfig, OrderDeps } from './orders';
@@ -27,6 +28,16 @@ export interface TradeConfig extends OrderConfig {
    * venue's position read can lag the fill for a moment.
    */
   flatSettleMs: number;
+  /**
+   * A flat coin of an open or protected trade is called "position gone" (position_mismatch) only
+   * after the coin has read flat for at least this long: the venue can show the position flat a
+   * few seconds before it reports the stop that closed it as finished (about 2 s on 2026-11-27,
+   * AVAXUSDT). It must stay below `LiveConfig.settleMs`, or the reconcile's missing_position halts
+   * before the step decides. Both windows run from the end of the first read to the start of the
+   * deciding read on the same passes, so the step decides first unless its venue reads fail or it
+   * returns early, in which case the reconcile halts (the safe direction).
+   */
+  mismatchConfirmMs: number;
   /** A held coin without a working stop for this long is closed. */
   maxNakedMs: number;
   /** An order whose outcome stays unknown this long halts the follower. */
@@ -51,6 +62,7 @@ export const TRADE_CONFIG_DEFAULTS: TradeConfig = {
   retryBackoffMs: 30_000,
   maxSendDelayMs: 5_000,
   flatSettleMs: 3_000,
+  mismatchConfirmMs: 4_000,
   maxEntryLagMs: 30_000,
   maxNakedMs: 15_000,
   unresolvedHaltMs: 120_000,
@@ -82,6 +94,11 @@ export interface TradeDeps {
   log: (event: string, data?: Record<string, unknown>) => void;
   /** The venue's quantity step of a coin, or undefined when unknown. */
   stepOf: (symbol: string) => number | undefined;
+  /**
+   * When each open or protected trade's coin was first read flat, by trade id. Owned by the
+   * follower's memory and lost on a restart, which only restarts the wait.
+   */
+  flatSeenAt: Map<string, number>;
   /**
    * Asked right before an ENTRY order is sent: false when the follower is halted, in a dry run or
    * flattening NOW (not as it was when the pass began). An entry that is not allowed is given up.

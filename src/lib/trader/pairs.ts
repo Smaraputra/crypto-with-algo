@@ -38,6 +38,8 @@ export interface PairMeans {
   n: number;
   /** Mean of (dynamic minus static) realised PnL over entry notional (qty times entry price), net of fees and funding. */
   diff: number;
+  /** Sample standard deviation of the per-pair diff values, for the interval around diff. Null when n < 2. */
+  diffSd: number | null;
   /** Mean of side * (static entry - dynamic entry) / static entry. */
   entryPrice: number;
   /** Mean of side * (dynamic exit - static exit) / static entry. */
@@ -418,6 +420,7 @@ export function pairReport(input: {
       let sumCosts = 0;
       let sumResidual = 0;
       let sumHoldHours = 0;
+      const diffs: number[] = [];
 
       const kindSums = new Map<EntryKind, { n: number; sumDiff: number }>();
 
@@ -444,6 +447,7 @@ export function pairReport(input: {
           (cp.posDynamic.exitT! - cp.posDynamic.entryT - (cp.posStatic.exitT! - cp.posStatic.entryT)) / 3_600_000;
 
         sumDiff += diff;
+        diffs.push(diff);
         sumEntryPrice += entryPrice;
         sumExitPrice += exitPrice;
         sumCosts += costs;
@@ -467,9 +471,14 @@ export function pairReport(input: {
         }
       }
 
+      const meanDiff = sumDiff / n;
+      const diffSd =
+        n < 2 ? null : Math.sqrt(diffs.reduce((s, d) => s + (d - meanDiff) * (d - meanDiff), 0) / (n - 1));
+
       means = {
         n,
-        diff: sumDiff / n,
+        diff: meanDiff,
+        diffSd,
         entryPrice: sumEntryPrice / n,
         exitPrice: sumExitPrice / n,
         costs: sumCosts / n,

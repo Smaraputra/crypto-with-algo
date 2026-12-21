@@ -1,10 +1,11 @@
 import type { Metadata } from 'next';
 import { notFound, redirect } from 'next/navigation';
+import React, { Suspense } from 'react';
 import { requireAdmin } from '@/lib/admin-auth';
-import { connectDB } from '@/lib/mongodb';
 import { TRADER_BOOKS } from '@/lib/trader/types';
-import { buildView, ViewParamError, type BookData } from '@/lib/trader/web/views';
-import { TraderBookScreen } from '@/components/trader-v2';
+import { parsePage, parseVersion, ViewParamError } from '@/lib/trader/web/views';
+import { bookTag, TraderScreenSkeleton } from '@/components/trader-v2';
+import { BookSection } from '../../_sections';
 
 export const dynamic = 'force-dynamic';
 
@@ -36,23 +37,24 @@ export default async function BookPage(props: BookPageProps) {
 
   const sp = await props.searchParams;
   const version = firstParam(sp?.version);
+  const page = firstParam(sp?.page);
+  const rmin = firstParam(sp?.rmin);
+  const rmax = firstParam(sp?.rmax);
 
-  await connectDB();
-
-  const params = new URLSearchParams({ book });
-  if (version) {
-    params.set('version', version);
-  }
-
-  let data: BookData;
   try {
-    data = (await buildView('book', params)) as BookData;
-  } catch (err) {
-    if (err instanceof ViewParamError) {
-      notFound();
+    parseVersion(version || null);
+    parsePage(page || null);
+    for (const [name, raw] of [['rmin', rmin], ['rmax', rmax]] as const) {
+      if (raw !== '' && !Number.isFinite(Number(raw))) throw new ViewParamError(`${name} must be a number`);
     }
+  } catch (err) {
+    if (err instanceof ViewParamError) notFound();
     throw err;
   }
 
-  return <TraderBookScreen initialData={data} />;
+  return (
+    <Suspense fallback={<TraderScreenSkeleton title={bookTag(book)} />}>
+      <BookSection book={book} version={version} page={page} rmin={rmin} rmax={rmax} />
+    </Suspense>
+  );
 }

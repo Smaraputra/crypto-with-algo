@@ -32,10 +32,17 @@ describe('makeAccess: the owner counts 100 closed pairs within ONE engine versio
     const access = makeAccess({ t80: 1000, pc90: 1000, mt90: 1000, stf: 1000 }, 7, 'all');
     expect(access.rowAccess('p1a', 7)).toBe('entry-only');
     expect(access.bookAccess('p1a')).toBe('entry-only');
-    for (const book of ['control', 'manual', 't80d', 'pc90d', 'mt90d', 'stfd', 't80t', 't80e', 't80x'] as const) {
+    for (const book of ['control', 'manual', 't80d', 'pc90d', 'mt90d', 'stfd', 't80t', 't80e', 't80x', 'pc90p', 't80ep'] as const) {
       expect(access.rowAccess(book, 3)).toBe('full');
       expect(access.bookAccess(book)).toBe('full');
     }
+    // Below 100 pairs only the static twins stay entry-only; the take-profit books are full at any count.
+    const below = makeAccess({ t80: PAIR_MIN_N - 1, pc90: PAIR_MIN_N - 1, mt90: PAIR_MIN_N - 1, stf: PAIR_MIN_N - 1 }, 7, 7);
+    for (const book of ['t80', 'pc90', 'mt90', 'stf'] as const) {
+      expect(below.bookAccess(book)).toBe('entry-only');
+    }
+    expect(below.bookAccess('pc90p')).toBe('full');
+    expect(below.bookAccess('t80ep')).toBe('full');
   });
 });
 

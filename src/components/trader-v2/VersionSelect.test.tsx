@@ -49,4 +49,16 @@ describe('VersionSelect', () => {
       )
     ).toBeInTheDocument();
   });
+  it('wraps the segmented control in a horizontally scrollable box', () => {
+    const selection = {
+      version: 9,
+      window: null,
+      accessSegments: [],
+      versions: [9, 8, 7, 6, 5, 4, 3, 2, 1],
+    };
+    const { container } = render(<VersionSelect selection={selection} onChange={() => {}} />);
+    const scrollBox = container.querySelector('.max-w-full.overflow-x-auto');
+    expect(scrollBox).not.toBeNull();
+    expect(scrollBox!.querySelector('fieldset')).not.toBeNull();
+  });
 });

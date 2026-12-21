@@ -1,4 +1,4 @@
-import { render, screen, within } from '@testing-library/react';
+import { fireEvent, render, screen, within } from '@testing-library/react';
 import React from 'react';
 import { describe, expect, it } from 'vitest';
 import type { OpenPositionRow } from '@/lib/trader/web/views';
@@ -109,7 +109,7 @@ describe('PositionsTable', () => {
     expect(withinTable.getByText('2h 58m')).toBeInTheDocument();
   });
 
-  it('renders an entry-only p1a row with withheld text in Mark, Unrealised and Stop cells, and no 0.00', () => {
+  it('renders an entry-only p1a row with one withheld cell over Mark, Unrealised and Stop, and no 0.00', () => {
     render(<PositionsTable rows={[p1aRow]} nowMs={nowMs} caption="Open positions" />);
 
     const table = screen.getByRole('table');
@@ -120,7 +120,7 @@ describe('PositionsTable', () => {
     expect(withinTable.getByText('Short')).toBeInTheDocument();
 
     const withheldEls = withinTable.getAllByText('not shown (P1-A rule)');
-    expect(withheldEls).toHaveLength(3); // Mark, Unrealised, Stop
+    expect(withheldEls).toHaveLength(1); // one cell spans Mark, Unrealised and Stop
 
     // Check that 0.00 is not in the row
     const rowEl = withinTable.getByText('P1-A').closest('tr');
@@ -137,7 +137,7 @@ describe('PositionsTable', () => {
     expect(withinTable.getByText('SOL')).toBeInTheDocument();
 
     const withheldEls = withinTable.getAllByText('withheld until 100 pairs');
-    expect(withheldEls).toHaveLength(3);
+    expect(withheldEls).toHaveLength(1);
   });
 
   it('renders empty notice when rows are empty', () => {
@@ -147,6 +147,53 @@ describe('PositionsTable', () => {
     expect(
       screen.getByText('The engine enters at a 4h close when a rule signals.')
     ).toBeInTheDocument();
+  });
+
+  it('grouped: one body per book in book order, full access open, entry-only closed until toggled', () => {
+    render(
+      <PositionsTable
+        rows={[t80Row, fullRow, p1aRow]}
+        nowMs={nowMs}
+        caption="Open positions of every book"
+        groupByBook
+        pairsByBook={{ t80: { closed: 40, min: 100 } }}
+      />
+    );
+
+    const table = screen.getByRole('table');
+    const withinTable = within(table);
+
+    const headers = [
+      withinTable.getByRole('button', { name: 'CONTROL, 1 open, 1 long, 0 short' }),
+      withinTable.getByRole('button', { name: 'P1-A, 1 open, 0 long, 1 short' }),
+      withinTable.getByRole('button', { name: 'T80, 1 open, 1 long, 0 short' }),
+    ];
+
+    // Book order in the table follows BOOK_ORDER, not the order the rows came in.
+    expect(headers.map((h) => h.textContent)).toEqual([
+      'CONTROL, 1 open, 1 long, 0 short',
+      'P1-A, 1 open, 0 long, 1 short',
+      'T80, 1 open, 1 long, 0 short',
+    ]);
+
+    // Full access starts expanded, entry-only starts collapsed; the withheld book names its pair progress.
+    expect(headers[0]).toHaveAttribute('aria-expanded', 'true');
+    expect(headers[1]).toHaveAttribute('aria-expanded', 'false');
+    expect(headers[2]).toHaveAttribute('aria-expanded', 'false');
+    expect(withinTable.getByText('not shown (P1-A rule)')).toBeInTheDocument();
+    expect(withinTable.getByText('withheld, 40 of 100 pairs')).toBeInTheDocument();
+
+    // Every group toggle, desktop and phone, controls an element that exists while collapsed.
+    for (const button of screen.getAllByRole('button', { hidden: true })) {
+      const controls = button.getAttribute('aria-controls');
+      if (controls) expect(document.getElementById(controls)).not.toBeNull();
+    }
+
+    // The collapsed book's row is hidden until its header is toggled.
+    expect(withinTable.queryByText('SOL')).toBeNull();
+    fireEvent.click(headers[2]);
+    expect(headers[2]).toHaveAttribute('aria-expanded', 'true');
+    expect(withinTable.getByText('SOL')).toBeInTheDocument();
   });
 
   it('renders phone card list with one card per row', () => {
@@ -167,5 +214,54 @@ describe('timeLeft', () => {
     expect(timeLeft(1_000 + 10_680_000, 1_000)).toBe('2h 58m');
     expect(timeLeft(5_000, 5_000)).toBe('due');
     expect(timeLeft(5_000, 9_000)).toBe('due');
+  });
+});
+
+describe('PositionsTable compact variant', () => {
+  it('sits in a scrollable region with every group collapsed to one header line', () => {
+    render(
+      <PositionsTable
+        rows={[
+          fullRow,
+          { ...fullRow, position: { ...fullRow.position, positionId: 'pos-9', symbol: 'ETHUSDT', side: 'short' }, unrealisedUsdt: -50 },
+          p1aRow,
+        ]}
+        nowMs={nowMs}
+        caption="Open positions of every book"
+        variant="compact"
+        pairsByBook={{ p1a: { closed: 4, min: 100 } }}
+      />
+    );
+
+    const region = screen.getByRole('region', { name: 'Open positions' });
+    expect(region).toHaveClass('max-h-[640px]', 'overflow-y-auto');
+    expect(region).toHaveAttribute('tabindex', '0');
+
+    const table = screen.getByRole('table');
+    // Four columns only: no Rule, Entry, Mark or Stop header.
+    for (const name of ['Coin', 'Side', 'Unrealised', 'Time left']) {
+      expect(within(table).getByRole('columnheader', { name })).toBeInTheDocument();
+    }
+    for (const name of ['Rule', 'Entry', 'Mark', 'Stop']) {
+      expect(within(table).queryByRole('columnheader', { name })).not.toBeInTheDocument();
+    }
+
+    // Every group starts collapsed: header lines only, the sum on the full-access group.
+    const controlBtn = within(table).getByRole('button', { name: /CONTROL, 2 open, 1 long, 1 short/ });
+    expect(controlBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(controlBtn).toHaveTextContent('+150.00 USDT');
+    const p1aBtn = within(table).getByRole('button', { name: /P1-A, 1 open, 0 long, 1 short/ });
+    expect(p1aBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(within(table).queryByText('BTC')).not.toBeInTheDocument();
+
+    // Expanding a group shows its rows; the withheld group shows the withheld cell, never a figure.
+    fireEvent.click(controlBtn);
+    expect(controlBtn).toHaveAttribute('aria-expanded', 'true');
+    expect(within(table).getByText('BTC')).toBeInTheDocument();
+    fireEvent.click(p1aBtn);
+    const withheldCell = within(table)
+      .getAllByText('not shown (P1-A rule)')
+      .find((el) => el.closest('tr')?.querySelectorAll('td').length === 4)!;
+    expect(withheldCell).toBeInTheDocument();
   });
 });

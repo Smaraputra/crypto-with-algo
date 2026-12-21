@@ -34,9 +34,12 @@ vi.mock('@/lib/trader/web/views', async (importOriginal) => {
 
 vi.mock('@/components/trader-v2', () => ({
   TraderBookScreen: () => <div data-testid="trader-book-screen" />,
+  TraderScreenSkeleton: () => <div data-testid="trader-screen-skeleton" />,
+  bookTag: (book: string) => book,
 }));
 
 import BookPage, { generateMetadata } from './page';
+import { BookSection } from '../../_sections';
 
 describe('/trader/books/[book] page', () => {
   beforeEach(() => {
@@ -77,36 +80,23 @@ describe('/trader/books/[book] page', () => {
     expect(mockBuildView).not.toHaveBeenCalled();
   });
 
-  it('does not redirect admin and passes book and version to buildView', async () => {
+  it('does not redirect admin and streams the section without calling buildView itself', async () => {
     process.env.ADMIN_EMAIL = 'admin@example.com';
     mockAuth.mockResolvedValue({ user: { email: 'admin@example.com' } });
-    mockBuildView.mockResolvedValue({
-      book: 'control',
-      selection: { version: 2 },
-      positions: [],
-      counts: {},
-    });
 
     const result = await BookPage({
       params: Promise.resolve({ book: 'control' }),
-      searchParams: Promise.resolve({ version: '2' }),
+      searchParams: Promise.resolve({ version: '2', page: '2' }),
     });
 
     expect(mockRedirect).not.toHaveBeenCalled();
-    expect(mockBuildView).toHaveBeenCalledWith(
-      'book',
-      expect.any(URLSearchParams)
-    );
-    const searchParamsArg = mockBuildView.mock.calls[0][1] as URLSearchParams;
-    expect(searchParamsArg.get('book')).toBe('control');
-    expect(searchParamsArg.get('version')).toBe('2');
+    expect(mockBuildView).not.toHaveBeenCalled();
     expect(result).toBeTruthy();
   });
 
-  it('calls notFound when buildView throws ViewParamError', async () => {
+  it('calls notFound on a bad version or page before any build', async () => {
     process.env.ADMIN_EMAIL = 'admin@example.com';
     mockAuth.mockResolvedValue({ user: { email: 'admin@example.com' } });
-    mockBuildView.mockRejectedValue(new ViewParamError('version must be 1 to 6 or all'));
 
     await expect(
       BookPage({
@@ -114,6 +104,76 @@ describe('/trader/books/[book] page', () => {
         searchParams: Promise.resolve({ version: '999' }),
       })
     ).rejects.toThrow('NEXT_NOT_FOUND');
+    await expect(
+      BookPage({
+        params: Promise.resolve({ book: 'control' }),
+        searchParams: Promise.resolve({ page: '0' }),
+      })
+    ).rejects.toThrow('NEXT_NOT_FOUND');
+
+    expect(mockNotFound).toHaveBeenCalledTimes(2);
+    expect(mockBuildView).not.toHaveBeenCalled();
+  });
+
+  it('the book section passes book, version and page to buildView', async () => {
+    mockBuildView.mockResolvedValue({
+      book: 'control',
+      selection: { version: 2 },
+      positions: [],
+      counts: {},
+    });
+
+    const result = await BookSection({ book: 'control', version: '2', page: '2', rmin: '', rmax: '' });
+
+    expect(mockConnectDB).toHaveBeenCalled();
+    expect(mockBuildView).toHaveBeenCalledWith('book', expect.any(URLSearchParams));
+    const params = mockBuildView.mock.calls[0][1] as URLSearchParams;
+    expect(params.get('book')).toBe('control');
+    expect(params.get('version')).toBe('2');
+    expect(params.get('page')).toBe('2');
+    expect(result).toBeTruthy();
+  });
+
+  it('calls notFound on a malformed rmin or rmax before any build', async () => {
+    process.env.ADMIN_EMAIL = 'admin@example.com';
+    mockAuth.mockResolvedValue({ user: { email: 'admin@example.com' } });
+
+    await expect(
+      BookPage({
+        params: Promise.resolve({ book: 't80d' }),
+        searchParams: Promise.resolve({ rmin: 'abc' }),
+      })
+    ).rejects.toThrow('NEXT_NOT_FOUND');
+    await expect(
+      BookPage({
+        params: Promise.resolve({ book: 't80d' }),
+        searchParams: Promise.resolve({ rmax: 'Infinity' }),
+      })
+    ).rejects.toThrow('NEXT_NOT_FOUND');
+
+    expect(mockNotFound).toHaveBeenCalledTimes(2);
+    expect(mockBuildView).not.toHaveBeenCalled();
+  });
+
+  it('the book section forwards rmin and rmax to buildView', async () => {
+    mockBuildView.mockResolvedValue({
+      book: 't80d',
+      selection: { version: 8 },
+      positions: [],
+      counts: {},
+    });
+
+    await BookSection({ book: 't80d', version: '8', page: '', rmin: '-1', rmax: '2.5' });
+
+    const params = mockBuildView.mock.calls[0][1] as URLSearchParams;
+    expect(params.get('rmin')).toBe('-1');
+    expect(params.get('rmax')).toBe('2.5');
+  });
+
+  it('the book section calls notFound when buildView throws ViewParamError', async () => {
+    mockBuildView.mockRejectedValue(new ViewParamError('version must be 1 to 6 or all'));
+
+    await expect(BookSection({ book: 'control', version: '999', page: '', rmin: '', rmax: '' })).rejects.toThrow('NEXT_NOT_FOUND');
 
     expect(mockNotFound).toHaveBeenCalledTimes(1);
   });

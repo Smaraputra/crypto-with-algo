@@ -1,4 +1,4 @@
-import { render, screen } from '@testing-library/react';
+import { fireEvent, render, screen } from '@testing-library/react';
 import React from 'react';
 import { describe, expect, it } from 'vitest';
 import type { TraderAuditRecord } from '@/lib/trader/types';
@@ -59,5 +59,26 @@ describe('RecentEvents', () => {
     render(<RecentEvents events={mockEvents} />);
 
     expect(screen.queryByText('ord-1')).toBeNull();
+  });
+
+  it('shows 20 events, then a "Show 20 more" button reveals 20 more and disappears at the end', () => {
+    const many: TraderAuditRecord[] = Array.from({ length: 45 }, (_, i) => ({
+      t: 1700000000000 + i * 1000,
+      kind: 'position_opened',
+      caller: 'engine',
+      engineVersion: 1,
+      book: 'control',
+      symbol: 'BTCUSDT',
+      detail: { n: i },
+    }));
+    render(<RecentEvents events={many} />);
+
+    expect(screen.getAllByText('Position opened')).toHaveLength(20);
+    const more = screen.getByRole('button', { name: 'Show 20 more' });
+    fireEvent.click(more);
+    expect(screen.getAllByText('Position opened')).toHaveLength(40);
+    fireEvent.click(screen.getByRole('button', { name: 'Show 20 more' }));
+    expect(screen.getAllByText('Position opened')).toHaveLength(45);
+    expect(screen.queryByRole('button', { name: 'Show 20 more' })).toBeNull();
   });
 });
