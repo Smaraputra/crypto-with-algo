@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed: the compare chart's hidden data table no longer widens the trader overview on phones
+- The visually hidden table carried `sr-only` itself, and a table ignores the 1 px box, so it laid out 468 px wide and widened the page at 390 px. The class now sits on a wrapping element.
+
 ### Fixed: the trader overview's compact lists start collapsed, every compare row is labelled, and the version switch no longer widens the page on phones
 - The compact open-positions list opens with every book collapsed to one header line and scrolls in a 640 px region. The comparison chart draws plain DOM rows, so every book label renders (recharts dropped unplotted labels); each chart shares one x axis with a zero line and round ticks. A cell with no result basis shows the count and a muted no-trades line. The version switch scrolls horizontally instead of widening the page, and the sticky row is sticky only on desktop.
 
