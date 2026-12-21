@@ -879,7 +879,16 @@ export async function buildBook(deps: ViewDeps, params: URLSearchParams): Promis
       ? 'full'
       : 'entry-only'
     : 'full';
-  const pair = pairRead ? { ...projectPairReport(pairRead, pairAccess), min: PAIR_MIN_N } : null;
+  const pair = pairRead
+    ? {
+        ...projectPairReport(
+          pairRead,
+          pairAccess,
+          pairRead.closedPairs >= PAIR_MIN_N ? 'one book of the pair is never shown' : undefined
+        ),
+        min: PAIR_MIN_N,
+      }
+    : null;
 
   let btcBook: ReturnType<typeof projectBtcBook> | null = null;
   let btcAdjustedBook: BookBtcAdjusted | null = null;
@@ -1150,7 +1159,8 @@ export async function buildVersions(deps: ViewDeps): Promise<VersionsData> {
   const contexts = await Promise.all(
     base.versions.map(async (v) => {
       const sel = selectionFromStarts(points, v, nowMs);
-      return { version: v, sel, ctx: await accessContext(deps, sel, nowMs, signalsFor(v)) };
+      const signals = signalsFor(v);
+      return { version: v, sel, signals, ctx: await accessContext(deps, sel, nowMs, signals) };
     }),
   );
 
@@ -1176,8 +1186,10 @@ export async function buildVersions(deps: ViewDeps): Promise<VersionsData> {
         closed: rows.closed.length,
         entriesPerDay: entriesPerDayOf([...rows.open, ...rows.closed]),
       };
+      // The pair count is reported only when the pair was actually read for the version: a signal filtered
+      // out (a book of the pair has no row in it) is unknown, not zero.
       const signal = isStaticTwin(book) ? (STATIC_TWIN_SIGNAL[book] ?? null) : null;
-      if (signal !== null) {
+      if (signal !== null && entry.signals.includes(signal)) {
         cell.pairs = { signal, closed: entry.ctx.pairs[signal]?.closedPairs ?? 0, min: PAIR_MIN_N };
       }
       const access = entry.ctx.bookAccess(book);

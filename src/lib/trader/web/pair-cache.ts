@@ -34,7 +34,9 @@ export function createPairReportCache(opts?: { ttlMs?: number; maxEntries?: numb
     get<T>(key: string, { settled, nowMs }: { settled: boolean; nowMs: number }, load: () => Promise<T>): Promise<T> {
       const existing = entries.get(key);
       const maxAge = existing?.settled ? PAIR_SETTLED_TTL_MS : ttlMs;
-      if (existing && nowMs - existing.storedAt < maxAge) {
+      // A hit needs a non-negative age: an entry stored by a later request must not serve an earlier nowMs.
+      const age = existing ? nowMs - existing.storedAt : -1;
+      if (existing && age >= 0 && age < maxAge) {
         return existing.promise as Promise<T>;
       }
       // Delete before set so the reloaded entry takes the newest insertion spot for eviction.

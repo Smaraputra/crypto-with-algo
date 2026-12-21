@@ -320,6 +320,19 @@ describe('versions view', () => {
     expect(pairSignals).not.toContain('t80ep');
   });
 
+  it('a static twin whose pair was not read for the version carries no pairs key, and stays withheld', async () => {
+    // t80 has rows in v9 but t80d has none anywhere: the t80 signal is filtered out, the count is unknown.
+    positions.set('t80|closed', [makePos('t80', CUR)]);
+
+    const data = (await buildView('versions', new URLSearchParams(), deps)) as VersionsData;
+    const c = cell(data, 't80', CUR);
+    expect('pairs' in c).toBe(false);
+    expect('result' in c).toBe(false);
+    expect('stats' in c).toBe(false);
+    expect(c.withheld).toBe('pairs');
+    expect(recordedCommands.filter((cm) => cm.name === 'pairs')).toHaveLength(0);
+  });
+
   it('a position in both the open and closed reads counts once, closed winning', async () => {
     const dup = makePos('t80d', CUR, { positionId: 'dup-1' });
     positions.set('t80d|open', [{ ...dup, status: 'open', exitPrice: null, exitT: null, realisedPnl: null }]);
@@ -543,7 +556,7 @@ describe('book view series and result filter', () => {
     const dynamic = (await buildView('book', new URLSearchParams('book=pc90p'), deps)) as BookData;
     expect(dynamic.pair?.closedPairs).toBe(104);
     expect(dynamic.pair?.means).toBeNull();
-    expect(dynamic.pair?.meansWithheld).toBe(`fewer than ${PAIR_MIN_N} closed pairs`);
+    expect(dynamic.pair?.meansWithheld).toBe('one book of the pair is never shown');
 
     const stat = (await buildView('book', new URLSearchParams('book=pc90d'), deps)) as BookData;
     expect(stat.pair?.signal).toBe('pc90');

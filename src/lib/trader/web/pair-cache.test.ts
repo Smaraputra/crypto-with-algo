@@ -17,6 +17,15 @@ describe('pair report cache', () => {
     expect(load).toHaveBeenCalledTimes(2);
   });
 
+  it('a get with a nowMs earlier than the store time reloads', async () => {
+    const cache = createPairReportCache();
+    const load = vi.fn(async () => 'report');
+
+    await cache.get('k', { settled: false, nowMs: T + 1000 }, load);
+    await cache.get('k', { settled: false, nowMs: T + 999 }, load);
+    expect(load).toHaveBeenCalledTimes(2);
+  });
+
   it('a settled entry is a hit at +5 h and reloads at +6 h', async () => {
     const cache = createPairReportCache();
     const load = vi.fn(async () => 'report');
