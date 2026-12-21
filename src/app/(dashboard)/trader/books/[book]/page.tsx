@@ -38,10 +38,15 @@ export default async function BookPage(props: BookPageProps) {
   const sp = await props.searchParams;
   const version = firstParam(sp?.version);
   const page = firstParam(sp?.page);
+  const rmin = firstParam(sp?.rmin);
+  const rmax = firstParam(sp?.rmax);
 
   try {
     parseVersion(version || null);
     parsePage(page || null);
+    for (const [name, raw] of [['rmin', rmin], ['rmax', rmax]] as const) {
+      if (raw !== '' && !Number.isFinite(Number(raw))) throw new ViewParamError(`${name} must be a number`);
+    }
   } catch (err) {
     if (err instanceof ViewParamError) notFound();
     throw err;
@@ -49,7 +54,7 @@ export default async function BookPage(props: BookPageProps) {
 
   return (
     <Suspense fallback={<TraderScreenSkeleton title={bookTag(book)} />}>
-      <BookSection book={book} version={version} page={page} />
+      <BookSection book={book} version={version} page={page} rmin={rmin} rmax={rmax} />
     </Suspense>
   );
 }
