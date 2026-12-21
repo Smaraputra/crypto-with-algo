@@ -92,6 +92,31 @@ describe('useTraderView', () => {
     expect(vi.mocked(globalThis.fetch)).toHaveBeenCalledTimes(2);
   });
 
+  it('options override the defaults: a custom refetchInterval refreshes on it, not on 30 s', async () => {
+    vi.useFakeTimers();
+
+    vi.spyOn(globalThis, 'fetch').mockImplementation(() =>
+      Promise.resolve(
+        new Response(JSON.stringify({ data: { count: 1 } }), { status: 200 })
+      )
+    );
+
+    renderHook(
+      () => useTraderView('versions', {}, { count: 0 }, { staleTime: 60_000, refetchInterval: 300_000 }),
+      { wrapper: createWrapper() }
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30_000);
+    });
+    expect(vi.mocked(globalThis.fetch)).toHaveBeenCalledTimes(0);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(270_000);
+    });
+    expect(vi.mocked(globalThis.fetch)).toHaveBeenCalledTimes(1);
+  });
+
   it('stamps server-rendered data at its nowMs, so server and client print the same update time', () => {
     vi.spyOn(globalThis, 'fetch').mockImplementation(() =>
       Promise.resolve(

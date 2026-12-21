@@ -11,6 +11,7 @@ export interface ChartTheme {
   mutedText: string;
   line: string;
   accentLine: string;
+  ink2: string;
 }
 
 export const LIGHT_CHART_THEME_FALLBACK: ChartTheme = {
@@ -23,6 +24,7 @@ export const LIGHT_CHART_THEME_FALLBACK: ChartTheme = {
   mutedText: '#59606B',
   line: '#E2E5E9',
   accentLine: '#067346',
+  ink2: '#454B55',
 };
 
 export function getChartTheme(): ChartTheme {
@@ -46,6 +48,7 @@ export function getChartTheme(): ChartTheme {
     mutedText: readVar('--muted-foreground', LIGHT_CHART_THEME_FALLBACK.mutedText),
     line: readVar('--line', LIGHT_CHART_THEME_FALLBACK.line),
     accentLine: readVar('--brand-line', LIGHT_CHART_THEME_FALLBACK.accentLine),
+    ink2: readVar('--ink-2', LIGHT_CHART_THEME_FALLBACK.ink2),
   };
 }
 
@@ -65,7 +68,8 @@ function areThemesEqual(a: ChartTheme, b: ChartTheme): boolean {
     a.text === b.text &&
     a.mutedText === b.mutedText &&
     a.line === b.line &&
-    a.accentLine === b.accentLine
+    a.accentLine === b.accentLine &&
+    a.ink2 === b.ink2
   );
 }
 

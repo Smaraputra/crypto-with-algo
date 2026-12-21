@@ -216,3 +216,48 @@ describe('timeLeft', () => {
     expect(timeLeft(5_000, 9_000)).toBe('due');
   });
 });
+
+describe('PositionsTable compact variant', () => {
+  it('groups by book, shows four columns only, and sums unrealised on a full-access group', () => {
+    render(
+      <PositionsTable
+        rows={[
+          fullRow,
+          { ...fullRow, position: { ...fullRow.position, positionId: 'pos-9', symbol: 'ETHUSDT', side: 'short' }, unrealisedUsdt: -50 },
+          p1aRow,
+        ]}
+        nowMs={nowMs}
+        caption="Open positions of every book"
+        variant="compact"
+        pairsByBook={{ p1a: { closed: 4, min: 100 } }}
+      />
+    );
+
+    const table = screen.getByRole('table');
+    // Four columns only: no Rule, Entry, Mark or Stop header.
+    for (const name of ['Coin', 'Side', 'Unrealised', 'Time left']) {
+      expect(within(table).getByRole('columnheader', { name })).toBeInTheDocument();
+    }
+    for (const name of ['Rule', 'Entry', 'Mark', 'Stop']) {
+      expect(within(table).queryByRole('columnheader', { name })).not.toBeInTheDocument();
+    }
+
+    // Full group starts expanded: two control rows, the group line carries the summed unrealised.
+    expect(within(table).getByRole('button', { name: /CONTROL, 2 open, 1 long, 1 short/ })).toBeInTheDocument();
+    expect(within(table).getByText('+150.00 USDT')).toBeInTheDocument();
+    expect(within(table).getByText('BTC')).toBeInTheDocument();
+    expect(within(table).getByText('ETH')).toBeInTheDocument();
+    expect(within(table).getAllByText(/\+?-?\d+\.\d{2} USDT|\+?-?\d+\.\d{2}%/).length).toBeGreaterThan(0);
+
+    // Withheld group starts collapsed; expanding shows the withheld cell, never a figure.
+    expect(within(table).getByRole('button', { name: /P1-A, 1 open, 0 long, 1 short/ })).toHaveAttribute('aria-expanded', 'false');
+    fireEvent.click(within(table).getByRole('button', { name: /P1-A, 1 open, 0 long, 1 short/ }));
+    // The group header repeats the withheld reason; the row's is the span inside a 4-cell tr.
+    const withheldCell = within(table)
+      .getAllByText('not shown (P1-A rule)')
+      .find((el) => el.closest('tr')?.querySelectorAll('td').length === 4)!;
+    expect(withheldCell).toBeInTheDocument();
+    // Four cells per row in the compact form.
+    expect(withheldCell.closest('tr')!.querySelectorAll('td')).toHaveLength(4);
+  });
+});

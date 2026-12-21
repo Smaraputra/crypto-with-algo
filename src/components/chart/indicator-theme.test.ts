@@ -20,6 +20,7 @@ describe('indicator-theme', () => {
       volume: '#555555',
       text: '#666666',
       mutedText: '#777777',
+      ink2: '#555555',
       line: '#888888',
       accentLine: '#999999',
     };

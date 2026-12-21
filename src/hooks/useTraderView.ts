@@ -12,7 +12,8 @@ import type { TraderView } from '@/lib/trader/web/views';
 export function useTraderView<T>(
   view: TraderView,
   params: Record<string, string>,
-  initialData?: T
+  initialData?: T,
+  options?: { staleTime?: number; refetchInterval?: number }
 ): UseQueryResult<T> {
   return useQuery<T>({
     queryKey: ['traderView', view, params],
@@ -30,8 +31,8 @@ export function useTraderView<T>(
         : undefined,
     // A parameter change (another version, another page) keeps the old rows up until the new data arrives.
     placeholderData: keepPreviousData,
-    refetchInterval: 30_000,
+    refetchInterval: options?.refetchInterval ?? 30_000,
     refetchIntervalInBackground: false,
-    staleTime: 15_000,
+    staleTime: options?.staleTime ?? 15_000,
   });
 }

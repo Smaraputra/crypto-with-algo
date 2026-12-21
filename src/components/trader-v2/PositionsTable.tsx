@@ -21,6 +21,11 @@ export interface PositionsTableProps {
   caption: string;
   /** Groups the rows under one collapsible body per book (the overview); unset keeps the flat table. */
   groupByBook?: boolean;
+  /**
+   * 'compact' is the overview panel form: always grouped, four columns (Coin, Side, Unrealised, Time left),
+   * the group header also reads the book's summed unrealised for a full-access group.
+   */
+  variant?: 'full' | 'compact';
   /** Pair progress of each withheld book, from the overview's book rows, for the group header's note. */
   pairsByBook?: Partial<Record<TraderBook, { closed: number; min: number }>>;
   className?: string;
@@ -130,6 +135,45 @@ function RowCells({ row, nowMs }: { row: OpenPositionRow; nowMs: number }) {
   );
 }
 
+function CompactRowCells({ row, nowMs }: { row: OpenPositionRow; nowMs: number }) {
+  const pos = row.position;
+  const isEntryOnly = row.access === 'entry-only';
+  const timeStopAt = timeStopOf(row);
+  return (
+    <tr key={pos.positionId} className="hover:bg-muted/40 transition-colors">
+      <td className="py-3.5 px-4 text-foreground font-medium">
+        <TrailLink book={pos.book} positionId={pos.positionId} symbol={pos.symbol} />
+      </td>
+      <td className="py-3.5 px-4 text-foreground">
+        {pos.side === 'long' ? 'Long' : 'Short'}
+      </td>
+      {isEntryOnly ? (
+        <td className="py-3.5 px-4 text-right font-sans tabular-nums">
+          <Withheld reason={withheldReasonOf(pos.book)} />
+        </td>
+      ) : (
+        <td className="py-3.5 px-4 text-right font-sans tabular-nums">
+          <div className="flex flex-col items-end">
+            <span className={cn('font-sans tabular-nums font-medium', directionClass(row.unrealisedUsdt))}>
+              {formatUsdt(row.unrealisedUsdt, { signed: true })}
+            </span>
+            <span className={cn('font-sans tabular-nums text-[12px]', directionClass(row.unrealisedPct))}>
+              {formatPct(row.unrealisedPct, { signed: true })}
+            </span>
+          </div>
+        </td>
+      )}
+      <td className="py-3.5 px-4 text-right font-sans tabular-nums text-foreground">
+        {timeStopAt !== null ? (
+          timeLeft(timeStopAt, nowMs)
+        ) : (
+          <span className="text-muted-foreground">n/a</span>
+        )}
+      </td>
+    </tr>
+  );
+}
+
 function RowCard({ row, nowMs }: { row: OpenPositionRow; nowMs: number }) {
   const pos = row.position;
   const isEntryOnly = row.access === 'entry-only';
@@ -222,17 +266,21 @@ interface BookGroup {
   rows: OpenPositionRow[];
 }
 
-function GroupHeader({ group, pairsByBook, expanded, controlsId, onToggle }: {
+function GroupHeader({ group, pairsByBook, expanded, controlsId, showSum = false, onToggle }: {
   group: BookGroup;
   pairsByBook?: Partial<Record<TraderBook, { closed: number; min: number }>>;
   expanded: boolean;
   controlsId: string;
+  showSum?: boolean;
   onToggle: () => void;
 }) {
   const book = group.book as TraderBook;
   const entryOnly = group.rows.every((r) => r.access === 'entry-only');
   const long = group.rows.filter((r) => r.position.side === 'long').length;
   const short = group.rows.length - long;
+  const unrealisedSum = !showSum || entryOnly
+    ? null
+    : group.rows.reduce((s, r) => s + (typeof r.unrealisedUsdt === 'number' ? r.unrealisedUsdt : 0), 0);
   return (
     <>
       <button
@@ -243,6 +291,11 @@ function GroupHeader({ group, pairsByBook, expanded, controlsId, onToggle }: {
         className="min-h-[44px] text-left font-semibold text-foreground focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring rounded-[4px]"
       >
         {bookTag(group.book)}, {group.rows.length} open, {long} long, {short} short
+        {unrealisedSum !== null ? (
+          <span className={cn('ml-2 font-sans tabular-nums font-medium', directionClass(unrealisedSum))}>
+            {formatUsdt(unrealisedSum, { signed: true })}
+          </span>
+        ) : null}
       </button>
       {entryOnly && (
         <Withheld
@@ -255,7 +308,9 @@ function GroupHeader({ group, pairsByBook, expanded, controlsId, onToggle }: {
   );
 }
 
-export function PositionsTable({ rows, nowMs, caption, groupByBook = false, pairsByBook, className }: PositionsTableProps) {
+export function PositionsTable({ rows, nowMs, caption, groupByBook = false, variant = 'full', pairsByBook, className }: PositionsTableProps) {
+  const compact = variant === 'compact';
+  const grouped = groupByBook || compact;
   // The books the user toggled; a full-access book starts open, an entry-only one starts closed.
   const [toggled, setToggled] = useState<ReadonlySet<string>>(new Set());
 
@@ -273,7 +328,7 @@ export function PositionsTable({ rows, nowMs, caption, groupByBook = false, pair
   const sorted = [...rows].sort(compareRows);
 
   const groups: BookGroup[] = [];
-  if (groupByBook) {
+  if (grouped) {
     const byBook = new Map<string, OpenPositionRow[]>();
     for (const row of sorted) {
       const list = byBook.get(row.position.book) ?? [];
@@ -301,7 +356,7 @@ export function PositionsTable({ rows, nowMs, caption, groupByBook = false, pair
     });
   };
 
-  if (!groupByBook) {
+  if (!grouped) {
     return (
       <div className={cn('space-y-4', className)}>
         {/* Desktop real table */}
@@ -336,19 +391,19 @@ export function PositionsTable({ rows, nowMs, caption, groupByBook = false, pair
 
   return (
     <div className={cn('space-y-4', className)}>
-      {/* Desktop real table, one body per book */}
-      <div className="hidden md:block overflow-x-auto rounded-[14px] border border-line bg-card">
+      {/* Desktop real table, one body per book (the compact form shows it at every width) */}
+      <div className={cn('overflow-x-auto rounded-[14px] border border-line bg-card', !compact && 'hidden md:block')}>
         <table className="w-full text-left border-collapse">
           <caption className="sr-only">{caption}</caption>
           <thead>
             <tr className="border-b border-line text-[13px] font-semibold text-muted-foreground">
-              <th scope="col" className="py-3.5 px-4">Rule</th>
+              {compact ? null : <th scope="col" className="py-3.5 px-4">Rule</th>}
               <th scope="col" className="py-3.5 px-4">Coin</th>
               <th scope="col" className="py-3.5 px-4">Side</th>
-              <th scope="col" className="py-3.5 px-4 text-right">Entry</th>
-              <th scope="col" className="py-3.5 px-4 text-right">Mark</th>
+              {compact ? null : <th scope="col" className="py-3.5 px-4 text-right">Entry</th>}
+              {compact ? null : <th scope="col" className="py-3.5 px-4 text-right">Mark</th>}
               <th scope="col" className="py-3.5 px-4 text-right">Unrealised</th>
-              <th scope="col" className="py-3.5 px-4 text-right">Stop</th>
+              {compact ? null : <th scope="col" className="py-3.5 px-4 text-right">Stop</th>}
               <th scope="col" className="py-3.5 px-4 text-right">Time left</th>
             </tr>
           </thead>
@@ -358,25 +413,32 @@ export function PositionsTable({ rows, nowMs, caption, groupByBook = false, pair
             return (
               <tbody key={group.book} id={bodyId} className="divide-y divide-line text-[14px] border-t border-line">
                 <tr>
-                  <th colSpan={8} scope="rowgroup" className="py-1.5 px-4 text-left align-middle">
+                  <th colSpan={compact ? 4 : 8} scope="rowgroup" className="py-1.5 px-4 text-left align-middle">
                     <GroupHeader
                       group={group}
                       pairsByBook={pairsByBook}
                       expanded={expanded}
                       controlsId={bodyId}
+                      showSum={compact}
                       onToggle={() => toggleGroup(group)}
                     />
                   </th>
                 </tr>
-                {expanded && group.rows.map((row) => <RowCells key={row.position.positionId} row={row} nowMs={nowMs} />)}
+                {expanded && group.rows.map((row) =>
+                  compact ? (
+                    <CompactRowCells key={row.position.positionId} row={row} nowMs={nowMs} />
+                  ) : (
+                    <RowCells key={row.position.positionId} row={row} nowMs={nowMs} />
+                  )
+                )}
               </tbody>
             );
           })}
         </table>
       </div>
 
-      {/* Phone stacked cards, one section per book */}
-      <div className="md:hidden space-y-3">
+      {/* Phone stacked cards, one section per book (the compact table scrolls inside its panel instead) */}
+      <div className={cn('space-y-3', compact ? 'hidden' : 'md:hidden')}>
         {groups.map((group) => {
           const expanded = isExpanded(group);
           const listId = `positions-cards-${group.book}`;

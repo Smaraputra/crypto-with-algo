@@ -394,6 +394,11 @@ html {
   background: linear-gradient(90deg, transparent, oklch(0.72 0.18 160 / 0.3), transparent);
 }
 
+/* Version map: a book in a version before it existed reads as hatched, never as a zero. */
+.cell-absent {
+  background: repeating-linear-gradient(-45deg, transparent 0 6px, var(--line) 6px 7px);
+}
+
 /* Reduced motion */
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
