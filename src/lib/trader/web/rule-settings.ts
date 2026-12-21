@@ -37,8 +37,8 @@ interface SettingValue {
 const NA: SettingValue = { short: 'n/a', full: 'n/a' };
 const NONE: SettingValue = { short: 'none', full: 'none' };
 
-/** BOOK_RULES ends at engine version 6; the version 8 and 9 rules are their own exported objects. */
-const RULE_CONFIGS: readonly BookRuleConfig[] = [
+/** Every book's rule config: BOOK_RULES (which ends at engine version 6) plus the v8/v9 rule objects and the control. */
+export const RULE_CONFIGS: readonly BookRuleConfig[] = [
   CONTROL_RULE,
   P1A_RULE,
   T80_RULE,

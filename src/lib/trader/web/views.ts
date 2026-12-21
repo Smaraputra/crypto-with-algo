@@ -6,7 +6,8 @@
 import { runTraderCommand, defaultTraderDeps, type TraderCliDeps } from '@/lib/trader/commands';
 import type { TraderCommand } from '@/lib/trader/cli-core';
 import { PAIR_EXIT_GRACE_MS, PAIR_MIN_N, PAIR_SIGNALS, exitCategory as pairExitCategory, type ExitCategory, type PairReport, type PairSignal } from '@/lib/trader/pairs';
-import { BOOK_RULES, type BookRuleConfig } from '@/lib/trader/rules-tail';
+import type { BookRuleConfig } from '@/lib/trader/rules-tail';
+import { RULE_CONFIGS } from './rule-settings';
 import { describeControlRule, describeFlipRule, describeTailRule } from '@/lib/trader/signals/types';
 import type { SignalRecord } from '@/lib/trader/signals/record';
 import type { TraderSignalRecord, TraderSignalState } from '@/lib/trader/signals/types';
@@ -276,8 +277,15 @@ export function closedPairsOf(pairs: Record<PairSignal, Pick<PairReport, 'closed
  * share a pair) and summed into the closed-pair count. The report shown is the newest segment's, with the
  * summed closed count. No segment means no pair, so every static twin stays entry-only.
  */
-async function accessContext(deps: ViewDeps, sel: VersionSelection, nowMs: number): Promise<AccessContext> {
-  const signalNames = Object.keys(PAIR_SIGNALS) as PairSignal[];
+async function accessContext(
+  deps: ViewDeps,
+  sel: VersionSelection,
+  nowMs: number,
+  signals?: readonly PairSignal[],
+): Promise<AccessContext> {
+  // signals limits the pair reads to the signals that can matter for the caller; a signal not read counts as
+  // no report (closedPairs 0, so its static twin stays entry-only: fail closed). Default reads every signal.
+  const signalNames = signals ?? (Object.keys(PAIR_SIGNALS) as PairSignal[]);
   const perSignal = await Promise.all(
     signalNames.map((signal) =>
       Promise.all(
@@ -295,8 +303,9 @@ async function accessContext(deps: ViewDeps, sel: VersionSelection, nowMs: numbe
     )
   );
   const pairs = {} as Record<PairSignal, PairRead | null>;
-  signalNames.forEach((signal, i) => {
-    const reports = perSignal[i];
+  (Object.keys(PAIR_SIGNALS) as PairSignal[]).forEach((signal) => {
+    const i = signalNames.indexOf(signal);
+    const reports = i < 0 ? [] : perSignal[i];
     const newest = reports.length > 0 ? reports[reports.length - 1] : null;
     pairs[signal] = newest ? { ...newest, closedPairs: reports.reduce((s, r) => s + r.closedPairs, 0) } : null;
   });
@@ -801,6 +810,15 @@ function exitCategory(reason: string | null): string {
 /** Closed rows per page on a book's view. */
 export const BOOK_CLOSED_PAGE_SIZE = 25;
 
+/**
+ * The trade's gross % per trade as resultOf computes it, rounded to 6 decimals: the series and the result
+ * filter use it for boundary comparisons, so a float of 13.000000000000002 does not miss rmin=13.
+ */
+function grossPctOf(p: TraderPositionRecord): number | null {
+  if (typeof p.exitPrice !== 'number' || p.entryPrice <= 0) return null;
+  return Math.round(sideSign(p.side) * ((p.exitPrice / p.entryPrice - 1) * 100) * 1e6) / 1e6;
+}
+
 /** A gross-% bound of the result filter (rmin inclusive, rmax exclusive). */
 function parseResultBound(raw: string | null, name: 'rmin' | 'rmax'): number | undefined {
   if (raw === null || raw === '') return undefined;
@@ -826,7 +844,7 @@ export async function buildBook(deps: ViewDeps, params: URLSearchParams): Promis
   ]);
 
   const access = ctx.bookAccess(book);
-  const rule = BOOK_RULES.find((r) => r.book === book);
+  const rule = RULE_CONFIGS.find((r) => r.book === book);
 
   // Membership in a result range would reveal results: refused for an entry-only book, a net-usdt basis and 'all'.
   const filterActive = rmin !== undefined || rmax !== undefined;
@@ -834,15 +852,11 @@ export async function buildBook(deps: ViewDeps, params: URLSearchParams): Promis
     throw new ViewParamError('result filter is not available for this book');
   }
 
-  const open = openRead.rows.filter((p) => inVersion(p, sel.version));
+  // A position that closes between the open and closed reads shows in both; the closed record wins.
+  const closedIds = new Set(closedRead.rows.map((p) => p.positionId));
+  const open = openRead.rows.filter((p) => !closedIds.has(p.positionId) && inVersion(p, sel.version));
   const closed = closedRead.rows.filter((p) => inVersion(p, sel.version));
   const all = [...open, ...closed];
-
-  /** The trade's gross % per trade, the result filter's basis (as resultOf computes it). */
-  const grossPctOf = (p: TraderPositionRecord): number | null =>
-    typeof p.exitPrice === 'number' && p.entryPrice > 0
-      ? sideSign(p.side) * ((p.exitPrice as number) / p.entryPrice - 1) * 100
-      : null;
 
   const orders = allOrders.filter((o) => inVersion(o, sel.version));
   const orderCounts: Record<string, number> = {};
@@ -858,8 +872,14 @@ export async function buildBook(deps: ViewDeps, params: URLSearchParams): Promis
 
   const signal = staticSignalOf(book);
   const pairRead = signal ? ctx.pairs[signal] : null;
-  const staticAccess = signal ? ctx.bookAccess(PAIR_SIGNALS[signal].staticBook) : 'full';
-  const pair = pairRead ? { ...projectPairReport(pairRead, staticAccess), min: PAIR_MIN_N } : null;
+  // Comparative values publish only where BOTH books of the pair have full access: a visible mean plus a diff
+  // would hand the withheld side's mean out (e.g. pc90d's mean plus the pc90p pair's diff gives pc90p's).
+  const pairAccess: BookAccess = signal
+    ? ctx.bookAccess(PAIR_SIGNALS[signal].staticBook) === 'full' && ctx.bookAccess(PAIR_SIGNALS[signal].dynamicBook) === 'full'
+      ? 'full'
+      : 'entry-only'
+    : 'full';
+  const pair = pairRead ? { ...projectPairReport(pairRead, pairAccess), min: PAIR_MIN_N } : null;
 
   let btcBook: ReturnType<typeof projectBtcBook> | null = null;
   let btcAdjustedBook: BookBtcAdjusted | null = null;
@@ -1092,21 +1112,19 @@ export async function buildVersions(deps: ViewDeps): Promise<VersionsData> {
   const points = starts.map((s) => ({ t: s.t, engineVersion: s.engineVersion }));
   const base = selectionFromStarts(points, ENGINE_VERSION, nowMs);
 
-  // Open rows are read before closed rows (openThenClosed), beside the per-version access contexts.
-  const [[openRead, closedRead], contexts] = await Promise.all([
-    openThenClosed(() => readPositionsAllBooks(deps, 'open'), () => readPositionsAllBooks(deps, 'closed')),
-    Promise.all(
-      base.versions.map(async (v) => {
-        const sel = selectionFromStarts(points, v, nowMs);
-        return { version: v, sel, ctx: await accessContext(deps, sel, nowMs) };
-      })
-    ),
-  ]);
+  // Open rows are read before closed rows (openThenClosed). A position that closes between the two reads
+  // shows in both; the closed record wins.
+  const [openRead, closedRead] = await openThenClosed(
+    () => readPositionsAllBooks(deps, 'open'),
+    () => readPositionsAllBooks(deps, 'closed'),
+  );
+  const closedIds = new Set(closedRead.rows.map((p) => p.positionId));
+  const openRows = openRead.rows.filter((p) => !closedIds.has(p.positionId));
 
   const books = TRADER_BOOKS.filter((b) => b !== 'manual');
   const byBookVersion = new Map<string, { open: TraderPositionRecord[]; closed: TraderPositionRecord[] }>();
   for (const [list, status] of [
-    [openRead.rows, 'open'],
+    [openRows, 'open'],
     [closedRead.rows, 'closed'],
   ] as const) {
     for (const p of list) {
@@ -1117,6 +1135,25 @@ export async function buildVersions(deps: ViewDeps): Promise<VersionsData> {
     }
   }
 
+  // A pair is read only where it can matter: for a version, the signals whose both books have a position in
+  // it. A signal not read counts as no report (closedPairs 0), so its static twin stays entry-only.
+  const hasRows = (book: TraderBook, v: number) => {
+    const rows = byBookVersion.get(`${book}|${v}`);
+    return (rows?.open.length ?? 0) + (rows?.closed.length ?? 0) > 0;
+  };
+  const signalsFor = (v: number): PairSignal[] =>
+    (Object.keys(PAIR_SIGNALS) as PairSignal[]).filter(
+      (signal) => hasRows(PAIR_SIGNALS[signal].staticBook, v) && hasRows(PAIR_SIGNALS[signal].dynamicBook, v),
+    );
+
+  // The versions are few: run their access contexts in parallel; the pair cache keeps repeated reads cheap.
+  const contexts = await Promise.all(
+    base.versions.map(async (v) => {
+      const sel = selectionFromStarts(points, v, nowMs);
+      return { version: v, sel, ctx: await accessContext(deps, sel, nowMs, signalsFor(v)) };
+    }),
+  );
+
   const truncatedSet = new Set([...openRead.truncatedBooks, ...closedRead.truncatedBooks]);
   const ctxByVersion = new Map(contexts.map((c) => [c.version, c]));
 
@@ -1124,7 +1161,7 @@ export async function buildVersions(deps: ViewDeps): Promise<VersionsData> {
   for (const book of books) {
     // The book existed from the first version in which it has any position.
     let firstVersion: number | null = null;
-    for (const p of [...openRead.rows, ...closedRead.rows]) {
+    for (const p of [...openRows, ...closedRead.rows]) {
       if (p.book === book && (firstVersion === null || p.engineVersion < firstVersion)) firstVersion = p.engineVersion;
     }
     if (firstVersion === null) continue;
@@ -1170,11 +1207,15 @@ export async function buildVersions(deps: ViewDeps): Promise<VersionsData> {
         closedPairs: report?.closedPairs ?? 0,
         min: PAIR_MIN_N,
       };
-      // means is the newest segment's report: with more than one segment it covers only part of the version,
-      // so a diff is given only when the version ran in one segment.
+      // Comparative values publish only where BOTH books have full access in the version: a visible static
+      // mean plus a diff would hand the withheld dynamic's mean out. means is the newest segment's report:
+      // with more than one segment it covers only part of the version, so a diff is given only when the
+      // version ran in one segment.
       const means = report?.means ?? null;
-      if (means !== null && sel.accessSegments.length === 1) {
-        const half = means.n >= 2 ? (1.96 * means.diffSd) / Math.sqrt(means.n) : null;
+      const bothFull = ctx.bookAccess(pair.staticBook) === 'full' && ctx.bookAccess(pair.dynamicBook) === 'full';
+      if (means !== null && bothFull && sel.accessSegments.length === 1) {
+        const half =
+          means.n >= STATS_MIN_N && means.diffSd !== null ? (1.96 * means.diffSd) / Math.sqrt(means.n) : null;
         diff.diff = { mean: means.diff, interval: half === null ? null : [means.diff - half, means.diff + half] };
       }
       pairDiffs.push(diff);

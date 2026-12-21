@@ -170,6 +170,8 @@ describe('versions view', () => {
       makePos('t80', CUR, { entryT: T9 + 2 * DAY, side: 'short' }),
     ]);
     positions.set('t80|open', [makePos('t80', CUR, { entryT: T9 + DAY, status: 'open', exitPrice: null, exitT: null, realisedPnl: null })]);
+    // The pair is read only where both books have rows: the dynamic twin needs a row in each version.
+    positions.set('t80d|closed', [makePos('t80d', V4, { entryT: T4 }), makePos('t80d', CUR)]);
 
     const data = (await buildView('versions', new URLSearchParams(), deps)) as VersionsData;
     expect(data.versions).toEqual([CUR, V4]);
@@ -266,6 +268,73 @@ describe('versions view', () => {
     expect(data.pairDiffs.every((d) => d.signal === 't80')).toBe(true);
   });
 
+  it('pairDiffs: a pair with an entry-only side never shows a diff even at 100 closed pairs', async () => {
+    runTraderCommand.mockImplementation(async ({ command }: { command: TraderCommand }) => {
+      recordedCommands.push(command);
+      if (command.name === 'pairs' && command.signal === 'pc90p') {
+        // pc90d (static) is a full-access book; pc90p is entry-only in every version.
+        return makePairReport('pc90p', { closedPairs: 104, pairs: 110, means: V4_T80_MEANS, meansWithheld: null });
+      }
+      return defaultAnswer(command);
+    });
+    positions.set('pc90d|closed', [makePos('pc90d', CUR)]);
+    positions.set('pc90p|closed', [makePos('pc90p', CUR)]);
+
+    const data = (await buildView('versions', new URLSearchParams(), deps)) as VersionsData;
+    const diff = data.pairDiffs.find((d) => d.signal === 'pc90p')!;
+    expect(diff.closedPairs).toBe(104);
+    expect('diff' in diff).toBe(false);
+  });
+
+  it('pairDiffs: an interval is published only from STATS_MIN_N means', async () => {
+    runTraderCommand.mockImplementation(async ({ command }: { command: TraderCommand }) => {
+      recordedCommands.push(command);
+      if (command.name === 'pairs' && command.signal === 't80' && command.fromMs === T4) {
+        // 100 closed pairs but only 20 of them have matching sides: means exist, the interval does not.
+        return makePairReport('t80', {
+          closedPairs: 104,
+          pairs: 110,
+          means: { ...V4_T80_MEANS, n: 20 },
+          meansWithheld: null,
+        });
+      }
+      return defaultAnswer(command);
+    });
+    positions.set('t80|closed', [makePos('t80', V4, { entryT: T4 })]);
+    positions.set('t80d|closed', [makePos('t80d', V4, { entryT: T4 })]);
+
+    const data = (await buildView('versions', new URLSearchParams(), deps)) as VersionsData;
+    const v4 = data.pairDiffs.find((d) => d.signal === 't80' && d.version === V4)!;
+    expect(v4.diff?.mean).toBe(0.01);
+    expect(v4.diff?.interval).toBeNull();
+  });
+
+  it('a pair is read only where both its books have rows in the version', async () => {
+    positions.set('t80|closed', [makePos('t80', CUR)]);
+    positions.set('t80d|closed', [makePos('t80d', CUR)]);
+
+    await buildView('versions', new URLSearchParams(), deps);
+    const pairSignals = recordedCommands.filter((c) => c.name === 'pairs').map((c) => c.signal);
+    // t80 has rows in both books in v9; nothing else does.
+    expect(pairSignals).toEqual(['t80']);
+    expect(pairSignals).not.toContain('t80ep');
+  });
+
+  it('a position in both the open and closed reads counts once, closed winning', async () => {
+    const dup = makePos('t80d', CUR, { positionId: 'dup-1' });
+    positions.set('t80d|open', [{ ...dup, status: 'open', exitPrice: null, exitT: null, realisedPnl: null }]);
+    positions.set('t80d|closed', [dup, makePos('t80d', CUR, { entryT: T9 + DAY, side: 'short' })]);
+
+    const data = (await buildView('versions', new URLSearchParams(), deps)) as VersionsData;
+    const c = cell(data, 't80d', CUR);
+    expect(c.closed).toBe(2);
+    expect(c.entriesPerDay).toEqual([
+      { day: Math.floor(dup.entryT / DAY) * DAY, long: 1, short: 0 },
+      { day: Math.floor((T9 + DAY) / DAY) * DAY, long: 0, short: 1 },
+    ]);
+    expect(c.stats?.n).toBe(2);
+  });
+
   it('a version with two segments carries no diff: the means of the newest segment cover only part', async () => {
     runTraderCommand.mockImplementation(async ({ command }: { command: TraderCommand }) => {
       recordedCommands.push(command);
@@ -307,6 +376,7 @@ describe('versions view', () => {
     deps.now = () => nowMs;
     deps.pairCache = createPairReportCache();
     positions.set('t80|closed', [makePos('t80', CUR)]);
+    positions.set('t80d|closed', [makePos('t80d', CUR)]);
 
     await buildView('versions', new URLSearchParams(), deps);
     expect(recordedCommands.filter((c) => c.name === 'pairs').length).toBeGreaterThan(0);
@@ -441,5 +511,63 @@ describe('book view series and result filter', () => {
     );
     await expect(buildView('book', new URLSearchParams('book=t80d&rmin=abc'), deps)).rejects.toBeInstanceOf(ViewParamError);
     await expect(buildView('book', new URLSearchParams('book=t80d&rmin=5&rmax=2'), deps)).rejects.toThrow('rmin must be below rmax');
+  });
+
+  it('the filter boundary is the rounded gross %: long 100 -> 113 passes rmin=13 and fails rmax=13', async () => {
+    positions.set('t80d|closed', [makePos('t80d', CUR, { entryPrice: 100, exitPrice: 113 })]);
+
+    const included = (await buildView('book', new URLSearchParams('book=t80d&rmin=13'), deps)) as BookData;
+    expect(included.closedTotal).toBe(1);
+    expect(included.series?.[0].points[0].grossPct).toBe(13);
+
+    const excluded = (await buildView('book', new URLSearchParams('book=t80d&rmax=13'), deps)) as BookData;
+    expect(excluded.closedTotal).toBe(0);
+  });
+
+  it('a pair with an entry-only side shows no means on either book\'s page', async () => {
+    runTraderCommand.mockImplementation(async ({ command }: { command: TraderCommand }) => {
+      recordedCommands.push(command);
+      if (command.name === 'pairs' && command.signal === 'pc90p') {
+        // pc90d's side is full, pc90p is entry-only in every version: the diff must not leak the withheld mean.
+        return makePairReport('pc90p', { closedPairs: 104, pairs: 110, means: V4_T80_MEANS, meansWithheld: null });
+      }
+      if (command.name === 'pairs' && command.signal === 'pc90') {
+        return makePairReport('pc90', { closedPairs: 57, pairs: 60 });
+      }
+      return defaultAnswer(command);
+    });
+    positions.set('pc90d|closed', [makePos('pc90d', CUR)]);
+    positions.set('pc90p|closed', [makePos('pc90p', CUR)]);
+    positions.set('pc90|closed', [makePos('pc90', CUR)]);
+
+    const dynamic = (await buildView('book', new URLSearchParams('book=pc90p'), deps)) as BookData;
+    expect(dynamic.pair?.closedPairs).toBe(104);
+    expect(dynamic.pair?.means).toBeNull();
+    expect(dynamic.pair?.meansWithheld).toBe(`fewer than ${PAIR_MIN_N} closed pairs`);
+
+    const stat = (await buildView('book', new URLSearchParams('book=pc90d'), deps)) as BookData;
+    expect(stat.pair?.signal).toBe('pc90');
+    expect(stat.pair?.means).toBeNull();
+    expect(stat.pair?.meansWithheld).toBe(`fewer than ${PAIR_MIN_N} closed pairs`);
+  });
+
+  it('a position in both the open and closed reads counts once, closed winning', async () => {
+    const dup = makePos('t80d', CUR, { positionId: 'dup-1' });
+    positions.set('t80d|open', [{ ...dup, status: 'open', exitPrice: null, exitT: null, realisedPnl: null }]);
+    positions.set('t80d|closed', [dup]);
+
+    const data = (await buildView('book', new URLSearchParams('book=t80d'), deps)) as BookData;
+    expect(data.counts.open).toBe(0);
+    expect(data.counts.closed).toBe(1);
+    expect(data.counts.entries).toBe(1);
+  });
+
+  it('a v9 book without a BOOK_RULES entry still resolves its rule', async () => {
+    positions.set('t80ep|closed', [makePos('t80ep', CUR)]);
+
+    const data = (await buildView('book', new URLSearchParams('book=t80ep'), deps)) as BookData;
+    expect(data.ruleId).toBe('t80ep-trend-tail-episode-target-perp-4h');
+    expect(data.description).not.toBe('No rule.');
+    expect(data.description.length).toBeGreaterThan(0);
   });
 });

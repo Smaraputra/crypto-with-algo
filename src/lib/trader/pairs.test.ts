@@ -598,6 +598,29 @@ describe('engine version 3 task 53 pairs report', () => {
     expect(report.means!.diffSd).toBeCloseTo(0.001 * Math.sqrt((100 * 101) / 12), 12);
   });
 
+  it('8c. diffSd is null when the means are over a single pair: 99 mismatched-side pairs plus 1 matching.', () => {
+    const orders: TraderOrderRecord[] = [];
+    const positions: TraderPositionRecord[] = [];
+    for (let i = 1; i <= 100; i++) {
+      const signalBarT = 3_000_000 + i * 1000;
+      const symbol = `COIN${i}`;
+      orders.push(
+        makeOrder({ orderId: `s-${i}`, book: 'control', signalBarT, symbol, positionId: `pos-s-${i}` }),
+        makeOrder({ orderId: `d-${i}`, book: 'p1a', signalBarT, symbol, positionId: `pos-d-${i}` })
+      );
+      const closed = { status: 'closed' as const, qty: 1, entryPrice: 100, entryT: 1_000_000, exitPrice: 101, exitT: 2_000_000, fees: 0, funding: 0, realisedPnl: 1 };
+      positions.push(
+        makePosition({ positionId: `pos-s-${i}`, book: 'control', symbol, side: 'long', ...closed }),
+        // Only the first pair matches sides; the rest count in closedPairs but not in the means.
+        makePosition({ positionId: `pos-d-${i}`, book: 'p1a', symbol, side: i === 1 ? 'long' : 'short', ...closed })
+      );
+    }
+    const report = pairReport({ staticBook: 'control', dynamicBook: 'p1a', orders, positions, audit: [] });
+    expect(report.closedPairs).toBe(100);
+    expect(report.means!.n).toBe(1);
+    expect(report.means!.diffSd).toBeNull();
+  });
+
   it('9. Means on 100 short pairs mirrored (static entry 100 exit 98, dynamic entry 100.1 exit 97.8): entryPrice = -(100 - 100.1) / 100 = 0.001, exitPrice = -(97.8 - 98) / 100 = 0.002.', () => {
     const orders: TraderOrderRecord[] = [];
     const positions: TraderPositionRecord[] = [];

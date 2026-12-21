@@ -38,8 +38,8 @@ export interface PairMeans {
   n: number;
   /** Mean of (dynamic minus static) realised PnL over entry notional (qty times entry price), net of fees and funding. */
   diff: number;
-  /** Sample standard deviation of the per-pair diff values (0 when n === 1), for the interval around diff. */
-  diffSd: number;
+  /** Sample standard deviation of the per-pair diff values, for the interval around diff. Null when n < 2. */
+  diffSd: number | null;
   /** Mean of side * (static entry - dynamic entry) / static entry. */
   entryPrice: number;
   /** Mean of side * (dynamic exit - static exit) / static entry. */
@@ -473,7 +473,7 @@ export function pairReport(input: {
 
       const meanDiff = sumDiff / n;
       const diffSd =
-        n < 2 ? 0 : Math.sqrt(diffs.reduce((s, d) => s + (d - meanDiff) * (d - meanDiff), 0) / (n - 1));
+        n < 2 ? null : Math.sqrt(diffs.reduce((s, d) => s + (d - meanDiff) * (d - meanDiff), 0) / (n - 1));
 
       means = {
         n,
