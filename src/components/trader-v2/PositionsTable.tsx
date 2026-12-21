@@ -343,6 +343,8 @@ export function PositionsTable({ rows, nowMs, caption, groupByBook = false, vari
   }
 
   const isExpanded = (group: BookGroup): boolean => {
+    // Compact starts everything collapsed (one header line per group); the full form opens full-access books.
+    if (compact) return toggled.has(group.book);
     const startsOpen = group.rows.some((r) => r.access === 'full');
     return startsOpen !== toggled.has(group.book);
   };
@@ -391,8 +393,16 @@ export function PositionsTable({ rows, nowMs, caption, groupByBook = false, vari
 
   return (
     <div className={cn('space-y-4', className)}>
-      {/* Desktop real table, one body per book (the compact form shows it at every width) */}
-      <div className={cn('overflow-x-auto rounded-[14px] border border-line bg-card', !compact && 'hidden md:block')}>
+      {/* Desktop real table, one body per book (the compact form shows it at every width, scrolled in a region) */}
+      <div
+        role={compact ? 'region' : undefined}
+        aria-label={compact ? 'Open positions' : undefined}
+        tabIndex={compact ? 0 : undefined}
+        className={cn(
+          'overflow-x-auto rounded-[14px] border border-line bg-card focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring',
+          compact ? 'max-h-[640px] overflow-y-auto' : 'hidden md:block'
+        )}
+      >
         <table className="w-full text-left border-collapse">
           <caption className="sr-only">{caption}</caption>
           <thead>

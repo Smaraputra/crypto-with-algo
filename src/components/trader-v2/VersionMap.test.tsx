@@ -111,7 +111,8 @@ describe('VersionMap', () => {
     expect(absent.length).toBe(14);
     expect(within(absent[0] as HTMLElement).getByText(/was not in v9/)).toBeInTheDocument();
     // Control got a result with basis none: the figure reads n/a, never a fabricated zero.
-    expect(screen.getByText('n/a')).toBeInTheDocument();
+    // The control cell exists with no basis: its count stays visible as 'no closed trades'.
+    expect(screen.getByText('no closed trades')).toBeInTheDocument();
   });
 
   it('shows the newest columns and reveals the rest behind the toggle', () => {
@@ -129,5 +130,22 @@ describe('VersionMap', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Show v1 and v2' }));
     expect(screen.getByRole('columnheader', { name: 'v2' })).toBeInTheDocument();
     expect(screen.getByRole('columnheader', { name: 'v1' })).toBeInTheDocument();
+  });
+
+  it('a cell whose result has no basis shows the count and a muted no-trades line, never a link', () => {
+    render(
+      <VersionMap
+        data={data([
+          cell({ book: 't80d', version: 9, closed: 0, result: { basis: 'none', value: null, n: 0, withheld: null } }),
+        ])}
+        current={9}
+      />
+    );
+
+    const row = screen.getByRole('rowheader', { name: 'T80-DYN' }).closest('tr')!;
+    expect(row).toHaveTextContent('0');
+    expect(row).toHaveTextContent('no closed trades');
+    expect(row.querySelector('a')).toBeNull();
+    expect(row).not.toHaveTextContent('n/a');
   });
 });

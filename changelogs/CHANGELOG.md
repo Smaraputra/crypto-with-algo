@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed: the trader overview's compact lists start collapsed, every compare row is labelled, and the version switch no longer widens the page on phones
+- The compact open-positions list opens with every book collapsed to one header line and scrolls in a 640 px region. The comparison chart draws plain DOM rows, so every book label renders (recharts dropped unplotted labels); each chart shares one x axis with a zero line and round ticks. A cell with no result basis shows the count and a muted no-trades line. The version switch scrolls horizontally instead of widening the page, and the sticky row is sticky only on desktop.
+
 ### Changed: the trader overview reads as a dashboard, with books by version and a book comparison
 - `/trader` opens with a sticky row (health sentence, version switch, update time), four status chips and a KPI line in place of the long status panel. A two-column grid from 1280 px holds the new books-by-version table beside a compact open-positions list, and a compact comparison chart (mean result a trade with its 95% interval, rows grouped by family, never ranked) beside the recent events in a fixed-height scroll region. The full books table and the full open-positions table sit behind buttons. The versions data loads after the page paints and refreshes every 5 minutes. Withheld cells show counts and pair progress only; nothing is computed in the browser.
 

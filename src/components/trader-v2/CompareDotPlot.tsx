@@ -2,16 +2,6 @@
 
 import React from 'react';
 import Link from 'next/link';
-import {
-  ErrorBar,
-  ReferenceLine,
-  ResponsiveContainer,
-  Scatter,
-  ScatterChart,
-  Tooltip,
-  XAxis,
-  YAxis,
-} from 'recharts';
 import { cn } from '@/lib/utils';
 import { useChartTheme } from '@/lib/chart-theme';
 import type { TraderBook } from '@/lib/trader/types';
@@ -48,31 +38,27 @@ interface PlotRow {
   tag: string;
   /** The mean a trade, or null when the row carries only a label. */
   value: number | null;
-  /** Half the 95% interval (the ErrorBar offset), or null when the cell has no interval. */
-  err: number | null;
-  /** The interval ends, for the tooltip and the hidden table. */
+  /** The 95% interval ends, or null when the cell has no interval. */
   lo: number | null;
   hi: number | null;
   n: number;
   /** The label when there is no dot. */
   note: string | null;
-  /** A family heading row on the category axis; never plotted and never in the table. */
+  /** A family heading row; never plotted and never in the hidden table. */
   label?: boolean;
 }
 
 function rowOf(cell: VersionCell | undefined, book: TraderBook): PlotRow {
   const tag = bookTag(book);
   if (cell === undefined) {
-    return { book, tag, value: null, err: null, lo: null, hi: null, n: 0, note: 'no closed trades' };
+    return { book, tag, value: null, lo: null, hi: null, n: 0, note: 'no closed trades' };
   }
   if (cell.stats !== undefined) {
-    const half =
-      cell.stats.interval !== null ? (cell.stats.interval[1] - cell.stats.interval[0]) / 2 : null;
     return {
       book,
       tag,
+      // stats.mean is per trade in both bases; result.value is the version total for net-usdt.
       value: cell.stats.mean,
-      err: half,
       lo: cell.stats.interval !== null ? cell.stats.interval[0] : null,
       hi: cell.stats.interval !== null ? cell.stats.interval[1] : null,
       n: cell.stats.n,
@@ -80,135 +66,14 @@ function rowOf(cell: VersionCell | undefined, book: TraderBook): PlotRow {
     };
   }
   if (cell.withheld === 'p1a-rule') {
-    return { book, tag, value: null, err: null, lo: null, hi: null, n: cell.closed, note: 'result never shown (P1-A rule)' };
+    return { book, tag, value: null, lo: null, hi: null, n: cell.closed, note: 'result never shown (P1-A rule)' };
   }
   if (cell.withheld !== undefined) {
     const note =
       cell.pairs !== undefined ? `withheld, ${cell.pairs.closed} of ${cell.pairs.min} pairs` : 'withheld';
-    return { book, tag, value: null, err: null, lo: null, hi: null, n: cell.closed, note };
+    return { book, tag, value: null, lo: null, hi: null, n: cell.closed, note };
   }
-  return { book, tag, value: null, err: null, lo: null, hi: null, n: cell.closed, note: 'no closed trades' };
-}
-
-const ROW_H = 34;
-
-function valueText(v: number | null, basis: 'usdt' | 'pct'): string {
-  if (v === null) return 'n/a';
-  return basis === 'usdt' ? formatUsdt(v, { signed: true }) : formatPct(v, { signed: true });
-}
-
-interface DotPayload extends PlotRow {
-  x: number;
-  y: string;
-}
-
-interface TickProps {
-  x?: number | string;
-  y?: number | string;
-  payload?: { value: string };
-  rows: Map<string, PlotRow>;
-  mutedText: string;
-  text: string;
-}
-
-/** The axis tick: the book tag, plus the withheld/empty label for a row with no dot. */
-function FamilyTick({ x, y, payload, rows, mutedText, text }: TickProps) {
-  const tag = payload?.value ?? '';
-  const row = rows.get(tag);
-  if (row?.label) {
-    return (
-      <text x={Number(x)} y={Number(y)} textAnchor="end" dy={3} fontSize={11} fontWeight={600} fill={mutedText}>
-        {tag}
-      </text>
-    );
-  }
-  return (
-    <text x={Number(x)} y={Number(y)} textAnchor="end" dy={4} fontSize={12} fill={text}>
-      {tag}
-      {row?.note ? <tspan fill={mutedText}>{`, ${row.note}`}</tspan> : null}
-    </text>
-  );
-}
-
-function DotChart({
-  rows,
-  basis,
-  height,
-  theme,
-  tickWidth,
-}: {
-  rows: PlotRow[];
-  basis: 'usdt' | 'pct';
-  height: number;
-  theme: ReturnType<typeof useChartTheme>;
-  tickWidth: number;
-}) {
-  const byTag = new Map(rows.map((r) => [r.tag, r]));
-  const dotted = rows.filter((r): r is PlotRow & { value: number } => r.value !== null);
-  const points: DotPayload[] = dotted.map((r) => ({ ...r, x: r.value, y: r.tag }));
-  const withInterval = points.filter((p) => p.err !== null);
-  const withoutInterval = points.filter((p) => p.err === null);
-
-  return (
-    <div className="w-full" style={{ height }}>
-      <ResponsiveContainer width="100%" height="100%">
-        <ScatterChart margin={{ top: 8, right: 24, bottom: 4, left: 4 }}>
-          <XAxis
-            type="number"
-            dataKey="x"
-            domain={[(dataMin: number) => Math.min(0, dataMin * 1.2 - 0.001), (dataMax: number) => Math.max(0, dataMax * 1.2 + 0.001)]}
-            stroke={theme.grid}
-            tick={{ fill: theme.mutedText, fontSize: 12 }}
-            tickFormatter={(v: number) => (basis === 'usdt' ? formatUsdt(v) : formatPct(v))}
-          />
-          <YAxis
-            type="category"
-            dataKey="y"
-            domain={rows.map((r) => r.tag)}
-            ticks={rows.map((r) => r.tag)}
-            width={tickWidth}
-            stroke={theme.grid}
-            tickLine={false}
-            interval={0}
-            tick={(props: { x?: number | string; y?: number | string; payload?: { value: string } }) => (
-              <FamilyTick {...props} rows={byTag} mutedText={theme.mutedText} text={theme.text} />
-            )}
-          />
-          <ReferenceLine x={0} stroke={theme.line} />
-          <Tooltip
-            content={({ active, payload }) => {
-              if (!active || !payload || payload.length === 0) return null;
-              const pt = payload[0].payload as DotPayload;
-              return (
-                <div className="bg-card border border-line rounded-[8px] p-2.5 text-[13px] shadow-none">
-                  <p className="font-semibold text-foreground">{pt.tag}</p>
-                  <p className="font-sans tabular-nums text-foreground mt-0.5">
-                    Mean a trade: {valueText(pt.value, basis)}
-                  </p>
-                  <p className="font-sans tabular-nums text-muted-foreground text-[12px] mt-0.5">
-                    {pt.lo !== null && pt.hi !== null
-                      ? `95% interval: ${valueText(pt.lo, basis)} to ${valueText(pt.hi, basis)}`
-                      : 'No interval'}
-                  </p>
-                  <p className="font-sans tabular-nums text-muted-foreground text-[12px] mt-0.5">
-                    Trades: {pt.n}
-                  </p>
-                </div>
-              );
-            }}
-          />
-          {withInterval.length > 0 && (
-            <Scatter name="With interval" data={withInterval} fill={theme.text} shape="circle" isAnimationActive={false}>
-              <ErrorBar dataKey="err" width={4} strokeWidth={1.5} stroke={theme.ink2} direction="x" />
-            </Scatter>
-          )}
-          {withoutInterval.length > 0 && (
-            <Scatter name="No interval" data={withoutInterval} fill={theme.text} shape="circle" isAnimationActive={false} />
-          )}
-        </ScatterChart>
-      </ResponsiveContainer>
-    </div>
-  );
+  return { book, tag, value: null, lo: null, hi: null, n: cell.closed, note: 'no closed trades' };
 }
 
 /**
@@ -221,10 +86,167 @@ export function pairPlotRows(cellsByKey: Map<string, VersionCell>, version: numb
     const rows = f.books.map((b) => rowOf(cellsByKey.get(`${b}|${version}`), b));
     if (rows.length <= 1) return rows;
     return [
-      { book: rows[0].book, tag: f.label, value: null, err: null, lo: null, hi: null, n: 0, note: null, label: true },
+      { book: rows[0].book, tag: f.label, value: null, lo: null, hi: null, n: 0, note: null, label: true },
       ...rows,
     ];
   });
+}
+
+const ROW_H = 34;
+
+function valueText(v: number | null, basis: 'usdt' | 'pct'): string {
+  if (v === null) return 'n/a';
+  return basis === 'usdt' ? formatUsdt(v, { signed: true }) : formatPct(v, { signed: true });
+}
+
+/** Three to five round tick values covering the domain. */
+function niceTicks(min: number, max: number, target = 4): number[] {
+  const span = max - min;
+  if (!(span > 0)) return [min];
+  const rough = span / target;
+  const mag = Math.pow(10, Math.floor(Math.log10(rough)));
+  const step = [1, 2, 2.5, 5, 10].map((m) => m * mag).find((s) => span / s <= target + 0.5) ?? 10 * mag;
+  const ticks: number[] = [];
+  for (let v = Math.ceil(min / step - 1e-9) * step; v <= max + 1e-9; v += step) {
+    ticks.push(Number(v.toFixed(6)));
+  }
+  return ticks.length > 0 ? ticks : [min, max];
+}
+
+type ChartTheme = ReturnType<typeof useChartTheme>;
+
+/**
+ * One chart: every row renders, dotted or not. The track is a relative div whose dot and interval are
+ * percentage-positioned, so every label is plain DOM text and never depends on canvas measurement.
+ */
+function DotChart({
+  rows,
+  basis,
+  theme,
+  tickWidth,
+}: {
+  rows: PlotRow[];
+  basis: 'usdt' | 'pct';
+  theme: ChartTheme;
+  tickWidth: number;
+}) {
+  const dotted = rows.filter((r) => r.value !== null);
+  const loEnd = Math.min(0, ...dotted.flatMap((r) => [r.value as number, r.lo ?? (r.value as number)]));
+  const hiEnd = Math.max(0, ...dotted.flatMap((r) => [r.value as number, r.hi ?? (r.value as number)]));
+  const span = hiEnd - loEnd;
+  const d0 = span > 0 ? loEnd - span * 0.04 : -1;
+  const d1 = span > 0 ? hiEnd + span * 0.04 : 1;
+  const scale = (v: number) => ((v - d0) / (d1 - d0)) * 100;
+  const ticks = niceTicks(d0, d1);
+
+  const grid = { gridTemplateColumns: `${tickWidth}px minmax(0, 1fr)` } as const;
+
+  return (
+    <div>
+      {rows.map((r) => {
+        if (r.label) {
+          return (
+            <div
+              key={`label-${r.tag}`}
+              className="text-[11px] font-semibold text-muted-foreground pt-1"
+              style={{ height: ROW_H * 0.8 }}
+            >
+              {r.tag}
+            </div>
+          );
+        }
+        const summary =
+          r.value !== null
+            ? `${r.tag}: mean a trade ${valueText(r.value, basis)}` +
+              (r.lo !== null && r.hi !== null
+                ? `, 95% interval ${valueText(r.lo, basis)} to ${valueText(r.hi, basis)}`
+                : '') +
+              `, ${r.n} trades`
+            : `${r.tag}: ${r.note}, ${r.n} trades`;
+        return (
+          <div key={r.book} className="grid items-center group" style={{ ...grid, height: ROW_H }}>
+            <div className="text-right pr-3 text-[12px] leading-tight truncate">
+              <span className="text-foreground">{r.tag}</span>
+              {r.note ? <span className="text-muted-foreground">, {r.note}</span> : null}
+            </div>
+            <div
+              className="relative h-full"
+              tabIndex={r.value !== null ? 0 : undefined}
+              role={r.value !== null ? 'img' : undefined}
+              aria-label={r.value !== null ? summary : undefined}
+            >
+              {/* Zero line */}
+              <div
+                aria-hidden="true"
+                className="absolute top-0 bottom-0 w-px"
+                style={{ left: `${scale(0)}%`, backgroundColor: theme.line }}
+              />
+              {r.value !== null ? (
+                <>
+                  {r.lo !== null && r.hi !== null ? (
+                    <div
+                      data-interval
+                      data-book={r.book}
+                      aria-hidden="true"
+                      className="absolute top-1/2 -translate-y-1/2"
+                      style={{
+                        left: `${scale(r.lo)}%`,
+                        width: `${Math.max(scale(r.hi) - scale(r.lo), 0.4)}%`,
+                        height: 2,
+                        backgroundColor: theme.ink2,
+                      }}
+                    />
+                  ) : null}
+                  <div
+                    data-dot
+                    data-book={r.book}
+                    data-value={r.value}
+                    aria-hidden="true"
+                    className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 rounded-full"
+                    style={{ left: `${scale(r.value)}%`, width: 9, height: 9, backgroundColor: theme.text }}
+                  />
+                  {/* Tooltip on hover/focus */}
+                  <div
+                    role="tooltip"
+                    className="pointer-events-none absolute z-10 left-1/2 -translate-x-1/2 top-full mt-1 w-max max-w-[240px] bg-card border border-line rounded-[8px] p-2.5 text-[13px] shadow-none invisible opacity-0 group-hover:visible group-hover:opacity-100 group-focus-within:visible group-focus-within:opacity-100 transition-opacity motion-reduce:transition-none"
+                  >
+                    <p className="font-semibold text-foreground">{r.tag}</p>
+                    <p className="font-sans tabular-nums text-foreground mt-0.5">
+                      Mean a trade: {valueText(r.value, basis)}
+                    </p>
+                    <p className="font-sans tabular-nums text-muted-foreground text-[12px] mt-0.5">
+                      {r.lo !== null && r.hi !== null
+                        ? `95% interval: ${valueText(r.lo, basis)} to ${valueText(r.hi, basis)}`
+                        : 'No interval'}
+                    </p>
+                    <p className="font-sans tabular-nums text-muted-foreground text-[12px] mt-0.5">
+                      Trades: {r.n}
+                    </p>
+                  </div>
+                </>
+              ) : null}
+            </div>
+          </div>
+        );
+      })}
+      {/* Shared x axis: the ticks sit under the track column. */}
+      <div className="grid" style={grid}>
+        <div />
+        <div className="relative h-6 mt-1" aria-hidden="true">
+          <div className="absolute top-0 left-0 right-0 border-t" style={{ borderColor: theme.line }} />
+          {ticks.map((t) => (
+            <span
+              key={t}
+              className="absolute top-1 -translate-x-1/2 text-[12px] font-sans tabular-nums whitespace-nowrap"
+              style={{ left: `${scale(t)}%`, color: theme.mutedText }}
+            >
+              {basis === 'usdt' ? formatUsdt(t) : formatPct(t)}
+            </span>
+          ))}
+        </div>
+      </div>
+    </div>
+  );
 }
 
 /**
@@ -239,12 +261,8 @@ export function CompareDotPlot({ data, version, compact = false, className }: Co
   const allPairRows = pairPlotRows(cellsByKey, version);
   const tickWidth = compact ? 190 : 230;
 
-  const controlChart = (
-    <DotChart rows={controlRows} basis="usdt" height={ROW_H + 44} theme={theme} tickWidth={tickWidth} />
-  );
-  const pairsChart = (
-    <DotChart rows={allPairRows} basis="pct" height={allPairRows.length * ROW_H + 48} theme={theme} tickWidth={tickWidth} />
-  );
+  const controlChart = <DotChart rows={controlRows} basis="usdt" theme={theme} tickWidth={tickWidth} />;
+  const pairsChart = <DotChart rows={allPairRows} basis="pct" theme={theme} tickWidth={tickWidth} />;
 
   const altRows = [...controlRows, ...allPairRows.filter((r) => !r.label)];
 
@@ -295,16 +313,5 @@ export function CompareDotPlot({ data, version, compact = false, className }: Co
         </tbody>
       </table>
     </div>
-  );
-}
-
-/** The grey block shown while the dynamically loaded chart chunk loads. */
-export function CompareDotPlotPlaceholder() {
-  return (
-    <div
-      aria-hidden="true"
-      className="bg-muted rounded-[14px] motion-safe:animate-pulse"
-      style={{ height: 240 }}
-    />
   );
 }

@@ -10,7 +10,7 @@ import { cn } from '@/lib/utils';
 import { BooksTable } from './BooksTable';
 import { bookTag } from './labels';
 import { KpiLine } from './KpiLine';
-import { LazyCompareDotPlot } from './CompareDotPlotLazy';
+import { CompareDotPlot } from './CompareDotPlot';
 import { PositionsTable } from './PositionsTable';
 import { RecentEvents } from './RecentEvents';
 import { StatusChips, statusHeadline } from './StatusChips';
@@ -126,7 +126,7 @@ export function TraderOverviewScreen({ initialData }: TraderOverviewScreenProps)
       <TraderNav current="overview" />
 
       {/* Sticky status row: the health sentence, the version switch, the update time. */}
-      <div className="sticky top-14 lg:top-16 z-30 -mx-1 px-1 bg-background">
+      <div className="lg:sticky lg:top-16 z-30 -mx-1 px-1 bg-background">
         <div className="flex flex-wrap items-center gap-x-6 gap-y-2 py-2">
           <h2 className="text-[20px] font-semibold text-foreground tracking-tight">
             {statusHeadline(data.health)}
@@ -157,7 +157,7 @@ export function TraderOverviewScreen({ initialData }: TraderOverviewScreenProps)
         aria-busy={query.isPlaceholderData}
         className={cn('space-y-6 transition-opacity motion-reduce:transition-none', query.isPlaceholderData && 'opacity-60')}
       >
-        <div className="grid grid-cols-1 xl:grid-cols-12 gap-6">
+        <div className="grid grid-cols-1 xl:grid-cols-12 gap-6 items-start">
           <Panel title="Books by version" level={2} className="xl:col-span-8">
             {versionsPanel('Loading the books by version') ?? (versionsData ? <VersionMap data={versionsData} current={versionsData.current} /> : null)}
           </Panel>
@@ -186,7 +186,7 @@ export function TraderOverviewScreen({ initialData }: TraderOverviewScreenProps)
                     <p className="text-[13px] text-muted-foreground">Showing the current version.</p>
                   ) : null}
                   {compareVersion !== undefined ? (
-                    <LazyCompareDotPlot data={versionsData} version={compareVersion} compact />
+                    <CompareDotPlot data={versionsData} version={compareVersion} compact />
                   ) : null}
                 </>
               ) : null)}
