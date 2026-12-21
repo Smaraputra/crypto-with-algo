@@ -90,6 +90,14 @@ describe('GET /api/trader-view/[view]', () => {
     expect((await res.json()).error).toBe('unknown book');
   });
 
+  it('6b. a refused result filter: 400 with its message', async () => {
+    mockAuth.mockResolvedValue({ user: { email: ADMIN } });
+    mockBuildView.mockRejectedValue(new ViewParamError('result filter is not available for this book'));
+    const res = await call('book', '?book=t80&rmin=0&rmax=1');
+    expect(res.status).toBe(400);
+    expect((await res.json()).error).toBe('result filter is not available for this book');
+  });
+
   it('7. any other failure: 500 without its message', async () => {
     mockAuth.mockResolvedValue({ user: { email: ADMIN } });
     vi.spyOn(console, 'error').mockImplementation(() => {});

@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { describe, expect, it, vi } from 'vitest';
-import { createPairReportCache, PAIR_REPORT_TTL_MS } from './pair-cache';
+import { createPairReportCache, PAIR_REPORT_TTL_MS, PAIR_SETTLED_TTL_MS } from './pair-cache';
 
 const T = 1_795_265_000_000;
 
@@ -17,13 +17,25 @@ describe('pair report cache', () => {
     expect(load).toHaveBeenCalledTimes(2);
   });
 
-  it('a settled entry never reloads', async () => {
+  it('a get with a nowMs earlier than the store time reloads', async () => {
+    const cache = createPairReportCache();
+    const load = vi.fn(async () => 'report');
+
+    await cache.get('k', { settled: false, nowMs: T + 1000 }, load);
+    await cache.get('k', { settled: false, nowMs: T + 999 }, load);
+    expect(load).toHaveBeenCalledTimes(2);
+  });
+
+  it('a settled entry is a hit at +5 h and reloads at +6 h', async () => {
     const cache = createPairReportCache();
     const load = vi.fn(async () => 'report');
 
     await cache.get('k', { settled: true, nowMs: T }, load);
-    await cache.get('k', { settled: false, nowMs: T + 10 * 86_400_000 }, load);
+    await cache.get('k', { settled: true, nowMs: T + 5 * 3_600_000 }, load);
     expect(load).toHaveBeenCalledTimes(1);
+
+    await cache.get('k', { settled: true, nowMs: T + PAIR_SETTLED_TTL_MS }, load);
+    expect(load).toHaveBeenCalledTimes(2);
   });
 
   it('two concurrent gets share one load', async () => {

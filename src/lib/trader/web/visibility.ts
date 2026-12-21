@@ -230,13 +230,18 @@ export function projectSignalRecord(record: SignalRecord, access: BookAccess): S
   return access === 'full' ? record : { closed: record.closed };
 }
 
-/** A pair report: its means are a return of the static twin, so they go while that twin is entry-only. */
+/**
+ * A pair report: its means are a return of the pair's books, so they go while either side is entry-only.
+ * `reason` overrides the withheld text for the case where the count is not the cause (a side is entry-only
+ * at any count).
+ */
 export function projectPairReport<T extends Pick<PairReport, 'means' | 'meansWithheld'>>(
   report: T,
-  staticAccess: BookAccess
+  staticAccess: BookAccess,
+  reason?: string
 ): T {
   if (staticAccess === 'full') return report;
-  return { ...report, means: null, meansWithheld: report.meansWithheld ?? `fewer than ${PAIR_MIN_N} closed pairs` };
+  return { ...report, means: null, meansWithheld: report.meansWithheld ?? reason ?? `fewer than ${PAIR_MIN_N} closed pairs` };
 }
 
 export interface ExplainResult {
