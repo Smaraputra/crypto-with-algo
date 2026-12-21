@@ -302,7 +302,7 @@ export const RESEARCH_CATALOG: readonly ResearchEntry[] = [
     trials: {
       count: 0,
       label: 'No trials added because F1-1d is the fund7 h7 cell from Round 2',
-      source: { path: 'scripts/research/ledger.ts', line: 44, match: 'adds none' },
+      source: { path: 'scripts/research/ledger.ts', line: 49, match: 'adds none' },
     },
     labHypotheses: ['F1-1d'],
     symbols: [
@@ -660,7 +660,7 @@ export const RESEARCH_CATALOG: readonly ResearchEntry[] = [
     trials: {
       count: 10,
       label: 'Ten candidate preview configurations (5 signals x 2 holds)',
-      source: { path: 'scripts/research/ledger.ts', line: 42, match: 'trials: 10' },
+      source: { path: 'scripts/research/ledger.ts', line: 47, match: 'trials: 10' },
     },
   },
   {

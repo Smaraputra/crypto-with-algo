@@ -19,6 +19,11 @@ export interface LedgerEntry {
   date: string;
   /** Trials this entry adds. The baseline carries the whole prior count. */
   trials: number;
+  /**
+   * 'measurement': a registered study that evaluates no trading rule and computes no return of one, so it adds
+   * no trial (trials 0) and changes no total. Absent on every entry that adds trials.
+   */
+  kind?: 'measurement';
   /** Where the trials are declared (file and constant or line). */
   source: string;
 }
@@ -187,6 +192,14 @@ export const LEDGER: readonly LedgerEntry[] = [
     trials: 18,
     source:
       'scripts/research/fast-state-v1.ts FAST_STATE_LOCK (signed by the owner 2026-11-24 for the text at f2769be0): a fast 1h reading (F1 sign of the 24h return, F2 SuperTrend 10,3 on perp 1h) acting on the paper rules T80D and PC90D (V1 entry veto, V2 early exit, V3 both, V4 rebound entry) and STFD (V2), one run on research-p3c (b4c1a0461ca5) and funding 11c87b9c8a97 for 2022-07-01 to 2026-06-30, judged on the daily return of each variant minus its base rule at 1 - 0.05/18 and in each third. The event study of 2026-11-24 read state-conditional drift on 2026-05-27 to 2026-11-23 first (disclosed). Proves no edge.',
+  },
+  {
+    id: 'horizon-zf1',
+    date: '2026-12-21',
+    trials: 0,
+    kind: 'measurement',
+    source:
+      'scripts/research/py/horizon/zf1/lock.py (study id horizon-zf1, 0 trials, a measurement, rule 14, signed by the owner 2026-12-21 on digest e852d1d9dc79de5c27485fb056bfec051706307c11c0743a76348bd055dced34, lock draft 30): whether the zero-fee account class on Lighter perpetuals is picked off by the faster premium class, measured on real fills of the public trade archive in two legs (M resting orders, T taker orders) over the 20 judged weeks 2026-02-09 to 2026-06-28, one read, PASS, FAIL or CANNOT BE DECIDED per leg against a line of 0.10 scaled bps a fill. No rule is traded, no return of a rule is computed, and the two verdicts are charged to neither the forward ceiling nor the sealed budget. No outcome unparks Lighter, starts a forward test or changes horizon-f1: each verdict is on file for a later owner decision. Registration anchor: scripts/research/py/records/horizon_zf1_registration.json.',
   },
 ];
 
