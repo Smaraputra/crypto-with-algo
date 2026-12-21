@@ -1,0 +1,3121 @@
+{
+ "arguments": {
+  "clock_column": "transaction_time",
+  "clock_unit": "us",
+  "days": "2025-01-17:2026-06-30",
+  "maker_fee_column": "maker_fee",
+  "markets_sha256": "554d7a4d357a9d030734f1925d95857d95ced4604a8a331ade10e5f405fb1faa",
+  "sets_sha256": "1323c89b16e457bcab9f1d6469b75626c5620474d0ed1c70d64730b90d3cb923",
+  "span_first": "2025-06-30",
+  "taker_fee_column": "taker_fee"
+ },
+ "check": "C7",
+ "result": {
+  "by_month": {
+   "2025-01": {
+    "ask_account_id": {
+     "most_repeated_value_share": 0.5023300086709263,
+     "null_share": 0.0,
+     "zero_share": 0.0
+    },
+    "bid_account_id": {
+     "most_repeated_value_share": 0.4974907598928487,
+     "null_share": 0.0,
+     "zero_share": 0.0
+    },
+    "class_concentration": {},
+    "coverage": 1.0,
+    "coverage_rows": 825748,
+    "fee_value_concentration": {
+     "maker": {
+      "(null)": {
+       "accounts": 45,
+       "fills": 825748,
+       "largest_account_share": 0.9993157718819785,
+       "top_ten_accounts_share": 0.9997965480994202
+      }
+     },
+     "taker": {
+      "(null)": {
+       "accounts": 140,
+       "fills": 825748,
+       "largest_account_share": 0.037241385991852234,
+       "top_ten_accounts_share": 0.3620571893604344
+      }
+     }
+    },
+    "perp_trade_rows": 825748,
+    "rows_dropped_null_account": 0,
+    "rows_dropped_zero_account": 0,
+    "rows_with_equal_account_ids": 0,
+    "sentinels": {
+     "ask_account_id": {
+      "list": [
+       {
+        "rank": 1,
+        "share": 0.5023300086709263
+       },
+       {
+        "rank": 2,
+        "share": 0.018540765463555466
+       },
+       {
+        "rank": 3,
+        "share": 0.01850080169737014
+       },
+       {
+        "rank": 4,
+        "share": 0.018407552909604382
+       },
+       {
+        "rank": 5,
+        "share": 0.01833368049332242
+       },
+       {
+        "rank": 6,
+        "share": 0.018234376589467974
+       },
+       {
+        "rank": 7,
+        "share": 0.01815081598744411
+       },
+       {
+        "rank": 8,
+        "share": 0.01796189636547712
+       },
+       {
+        "rank": 9,
+        "share": 0.017959474319041643
+       },
+       {
+        "rank": 10,
+        "share": 0.01790618929746121
+       },
+       {
+        "rank": 11,
+        "share": 0.017874702693800044
+       },
+       {
+        "rank": 12,
+        "share": 0.017752389348808597
+       },
+       {
+        "rank": 13,
+        "share": 0.017748756279155384
+       },
+       {
+        "rank": 14,
+        "share": 0.017579213028672186
+       },
+       {
+        "rank": 15,
+        "share": 0.01746779889264037
+       },
+       {
+        "rank": 16,
+        "share": 0.01732368712972965
+       },
+       {
+        "rank": 17,
+        "share": 0.017144455693504555
+       },
+       {
+        "rank": 18,
+        "share": 0.017023353371730842
+       },
+       {
+        "rank": 19,
+        "share": 0.01678841486748984
+       },
+       {
+        "rank": 20,
+        "share": 0.016515934643498986
+       },
+       {
+        "rank": 21,
+        "share": 0.01634518036979805
+       },
+       {
+        "rank": 22,
+        "share": 0.015832917548695244
+       },
+       {
+        "rank": 23,
+        "share": 0.015499886163817533
+       },
+       {
+        "rank": 24,
+        "share": 0.015013054830287207
+       },
+       {
+        "rank": 25,
+        "share": 0.014698188793675552
+       },
+       {
+        "rank": 26,
+        "share": 0.01392313393432379
+       },
+       {
+        "rank": 27,
+        "share": 0.0136821403139941
+       }
+      ],
+      "repeated_sentinel_share": 0.9445387696972927
+     },
+     "bid_account_id": {
+      "list": [
+       {
+        "rank": 1,
+        "share": 0.4974907598928487
+       },
+       {
+        "rank": 2,
+        "share": 0.018735740201611145
+       },
+       {
+        "rank": 3,
+        "share": 0.01870062052829677
+       },
+       {
+        "rank": 4,
+        "share": 0.018546820579644154
+       },
+       {
+        "rank": 5,
+        "share": 0.01853955444033773
+       },
+       {
+        "rank": 6,
+        "share": 0.017878335763453258
+       },
+       {
+        "rank": 7,
+        "share": 0.017772976743510128
+       },
+       {
+        "rank": 8,
+        "share": 0.01775360037202633
+       },
+       {
+        "rank": 9,
+        "share": 0.01775117832559086
+       },
+       {
+        "rank": 10,
+        "share": 0.017562258703623865
+       },
+       {
+        "rank": 11,
+        "share": 0.017393926476358405
+       },
+       {
+        "rank": 12,
+        "share": 0.01732489815294739
+       },
+       {
+        "rank": 13,
+        "share": 0.01726919108493148
+       },
+       {
+        "rank": 14,
+        "share": 0.017224383225875207
+       },
+       {
+        "rank": 15,
+        "share": 0.01719289662221404
+       },
+       {
+        "rank": 16,
+        "share": 0.0171262903452385
+       },
+       {
+        "rank": 17,
+        "share": 0.017069372254004855
+       },
+       {
+        "rank": 18,
+        "share": 0.01684775500515896
+       },
+       {
+        "rank": 19,
+        "share": 0.016673367661804814
+       },
+       {
+        "rank": 20,
+        "share": 0.016244665442725868
+       },
+       {
+        "rank": 21,
+        "share": 0.01601578205457355
+       },
+       {
+        "rank": 22,
+        "share": 0.015761467178848753
+       },
+       {
+        "rank": 23,
+        "share": 0.015686383739349052
+       },
+       {
+        "rank": 24,
+        "share": 0.014843511579804009
+       },
+       {
+        "rank": 25,
+        "share": 0.014785382465352626
+       },
+       {
+        "rank": 26,
+        "share": 0.014217412576233912
+       },
+       {
+        "rank": 27,
+        "share": 0.013756012730276065
+       }
+      ],
+      "repeated_sentinel_share": 0.9361645441466404
+     }
+    }
+   },
+   "2025-02": {
+    "ask_account_id": {
+     "most_repeated_value_share": 0.49996335256089647,
+     "null_share": 0.0,
+     "zero_share": 0.0
+    },
+    "bid_account_id": {
+     "most_repeated_value_share": 0.4998858802543978,
+     "null_share": 0.0,
+     "zero_share": 0.0
+    },
+    "class_concentration": {},
+    "coverage": 1.0,
+    "coverage_rows": 2633199,
+    "fee_value_concentration": {
+     "maker": {
+      "(null)": {
+       "accounts": 130,
+       "fills": 2633199,
+       "largest_account_share": 0.9991876800803889,
+       "top_ten_accounts_share": 0.9995814976384239
+      }
+     },
+     "taker": {
+      "(null)": {
+       "accounts": 394,
+       "fills": 2633199,
+       "largest_account_share": 0.02402818776704685,
+       "top_ten_accounts_share": 0.23626736908224558
+      }
+     }
+    },
+    "perp_trade_rows": 2633199,
+    "rows_dropped_null_account": 0,
+    "rows_dropped_zero_account": 0,
+    "rows_with_equal_account_ids": 0,
+    "sentinels": {
+     "ask_account_id": {
+      "list": [
+       {
+        "rank": 1,
+        "share": 0.49996335256089647
+       },
+       {
+        "rank": 2,
+        "share": 0.012201508507332716
+       },
+       {
+        "rank": 3,
+        "share": 0.012152898432666882
+       },
+       {
+        "rank": 4,
+        "share": 0.012037449505335526
+       },
+       {
+        "rank": 5,
+        "share": 0.011927317304920745
+       },
+       {
+        "rank": 6,
+        "share": 0.01189921460550456
+       },
+       {
+        "rank": 7,
+        "share": 0.01188592278821312
+       },
+       {
+        "rank": 8,
+        "share": 0.011859718919838568
+       },
+       {
+        "rank": 9,
+        "share": 0.011805412352047833
+       },
+       {
+        "rank": 10,
+        "share": 0.011756802277381998
+       },
+       {
+        "rank": 11,
+        "share": 0.011741991395257253
+       },
+       {
+        "rank": 12,
+        "share": 0.011705913605466203
+       },
+       {
+        "rank": 13,
+        "share": 0.011703255242007915
+       },
+       {
+        "rank": 14,
+        "share": 0.011659961894258657
+       },
+       {
+        "rank": 15,
+        "share": 0.011647049843175545
+       },
+       {
+        "rank": 16,
+        "share": 0.011549829693843876
+       },
+       {
+        "rank": 17,
+        "share": 0.011549070161427222
+       },
+       {
+        "rank": 18,
+        "share": 0.011537677175177417
+       },
+       {
+        "rank": 19,
+        "share": 0.01153615811034411
+       },
+       {
+        "rank": 20,
+        "share": 0.011403999469846373
+       },
+       {
+        "rank": 21,
+        "share": 0.011394505314638202
+       },
+       {
+        "rank": 22,
+        "share": 0.011282474283181788
+       },
+       {
+        "rank": 23,
+        "share": 0.011274119426598598
+       },
+       {
+        "rank": 24,
+        "share": 0.01123918093543253
+       },
+       {
+        "rank": 25,
+        "share": 0.011193229224224983
+       },
+       {
+        "rank": 26,
+        "share": 0.011190570860766694
+       },
+       {
+        "rank": 27,
+        "share": 0.011140061955059226
+       },
+       {
+        "rank": 28,
+        "share": 0.011121453410851212
+       },
+       {
+        "rank": 29,
+        "share": 0.011117275982559616
+       },
+       {
+        "rank": 30,
+        "share": 0.011116136683934637
+       },
+       {
+        "rank": 31,
+        "share": 0.010924354748729588
+       },
+       {
+        "rank": 32,
+        "share": 0.010879922102355348
+       }
+      ],
+      "repeated_sentinel_share": 0.8573977887732754
+     },
+     "bid_account_id": {
+      "list": [
+       {
+        "rank": 1,
+        "share": 0.4998858802543978
+       },
+       {
+        "rank": 2,
+        "share": 0.011875289334379969
+       },
+       {
+        "rank": 3,
+        "share": 0.011782626379548222
+       },
+       {
+        "rank": 4,
+        "share": 0.011774271522965032
+       },
+       {
+        "rank": 5,
+        "share": 0.011745409291132193
+       },
+       {
+        "rank": 6,
+        "share": 0.011741611629048925
+       },
+       {
+        "rank": 7,
+        "share": 0.011710850566174451
+       },
+       {
+        "rank": 8,
+        "share": 0.01165844282942535
+       },
+       {
+        "rank": 9,
+        "share": 0.011633378259675779
+       },
+       {
+        "rank": 10,
+        "share": 0.011631859194842472
+       },
+       {
+        "rank": 11,
+        "share": 0.011612111352009477
+       },
+       {
+        "rank": 12,
+        "share": 0.011601477898176324
+       },
+       {
+        "rank": 13,
+        "share": 0.011599958833343017
+       },
+       {
+        "rank": 14,
+        "share": 0.01150501728126131
+       },
+       {
+        "rank": 15,
+        "share": 0.011475775283220144
+       },
+       {
+        "rank": 16,
+        "share": 0.011448811882428939
+       },
+       {
+        "rank": 17,
+        "share": 0.011369060978680305
+       },
+       {
+        "rank": 18,
+        "share": 0.011351211966888944
+       },
+       {
+        "rank": 19,
+        "share": 0.011332223656472603
+       },
+       {
+        "rank": 20,
+        "share": 0.011290449373556652
+       },
+       {
+        "rank": 21,
+        "share": 0.011273359894181944
+       },
+       {
+        "rank": 22,
+        "share": 0.011257789479640543
+       },
+       {
+        "rank": 23,
+        "share": 0.011238421403015876
+       },
+       {
+        "rank": 24,
+        "share": 0.011176519511058603
+       },
+       {
+        "rank": 25,
+        "share": 0.011133226163309343
+       },
+       {
+        "rank": 26,
+        "share": 0.011111199723226387
+       },
+       {
+        "rank": 27,
+        "share": 0.011072463569977051
+       },
+       {
+        "rank": 28,
+        "share": 0.011036385780186002
+       },
+       {
+        "rank": 29,
+        "share": 0.011030689287061099
+       },
+       {
+        "rank": 30,
+        "share": 0.010918278489396359
+       },
+       {
+        "rank": 31,
+        "share": 0.010780423355773719
+       },
+       {
+        "rank": 32,
+        "share": 0.010690798530608586
+       }
+      ],
+      "repeated_sentinel_share": 0.8527452729550634
+     }
+    }
+   },
+   "2025-03": {
+    "ask_account_id": {
+     "most_repeated_value_share": 0.4930970299761407,
+     "null_share": 0.0,
+     "zero_share": 0.0
+    },
+    "bid_account_id": {
+     "most_repeated_value_share": 0.5004806785126814,
+     "null_share": 0.0,
+     "zero_share": 0.0
+    },
+    "class_concentration": {},
+    "coverage": 1.0,
+    "coverage_rows": 5813657,
+    "fee_value_concentration": {
+     "maker": {
+      "(null)": {
+       "accounts": 105,
+       "fills": 876399,
+       "largest_account_share": 0.9988076207298274,
+       "top_ten_accounts_share": 0.9994511632258822
+      },
+      "0": {
+       "accounts": 1015,
+       "fills": 4937258,
+       "largest_account_share": 0.986329254011032,
+       "top_ten_accounts_share": 0.9943654959898794
+      }
+     },
+     "taker": {
+      "(null)": {
+       "accounts": 397,
+       "fills": 876399,
+       "largest_account_share": 0.01706072234222084,
+       "top_ten_accounts_share": 0.17043720953583927
+      },
+      "0": {
+       "accounts": 2504,
+       "fills": 4937258,
+       "largest_account_share": 0.022162503964751286,
+       "top_ten_accounts_share": 0.12792728271441356
+      }
+     }
+    },
+    "perp_trade_rows": 5813657,
+    "rows_dropped_null_account": 0,
+    "rows_dropped_zero_account": 0,
+    "rows_with_equal_account_ids": 0,
+    "sentinels": {
+     "ask_account_id": {
+      "list": [
+       {
+        "rank": 1,
+        "share": 0.4930970299761407
+       },
+       {
+        "rank": 2,
+        "share": 0.01162934104987618
+       }
+      ],
+      "repeated_sentinel_share": 0.5047263710260168
+     },
+     "bid_account_id": {
+      "list": [
+       {
+        "rank": 1,
+        "share": 0.5004806785126814
+       },
+       {
+        "rank": 2,
+        "share": 0.0003923520083830195
+       }
+      ],
+      "repeated_sentinel_share": 0.5008730305210645
+     }
+    }
+   },
+   "2025-04": {
+    "ask_account_id": {
+     "most_repeated_value_share": 0.45307874425747985,
+     "null_share": 0.0,
+     "zero_share": 0.0
+    },
+    "bid_account_id": {
+     "most_repeated_value_share": 0.4544001091824738,
+     "null_share": 0.0,
+     "zero_share": 0.0
+    },
+    "class_concentration": {},
+    "coverage": 1.0,
+    "coverage_rows": 10272711,
+    "fee_value_concentration": {
+     "maker": {
+      "0": {
+       "accounts": 4960,
+       "fills": 10272711,
+       "largest_account_share": 0.84736015643777,
+       "top_ten_accounts_share": 0.9279886292917225
+      }
+     },
+     "taker": {
+      "0": {
+       "accounts": 9472,
+       "fills": 10272711,
+       "largest_account_share": 0.060118697002183745,
+       "top_ten_accounts_share": 0.13718481908037714
+      }
+     }
+    },
+    "perp_trade_rows": 10272711,
+    "rows_dropped_null_account": 0,
+    "rows_dropped_zero_account": 0,
+    "rows_with_equal_account_ids": 0,
+    "sentinels": {
+     "ask_account_id": {
+      "list": [
+       {
+        "rank": 1,
+        "share": 0.45307874425747985
+       },
+       {
+        "rank": 2,
+        "share": 0.01834793171929007
+       },
+       {
+        "rank": 3,
+        "share": 0.01127706211145237
+       }
+      ],
+      "repeated_sentinel_share": 0.48270373808822226
+     },
+     "bid_account_id": {
+      "list": [
+       {
+        "rank": 1,
+        "share": 0.4544001091824738
+       },
+       {
+        "rank": 2,
+        "share": 0.017270124702232936
+       },
+       {
+        "rank": 3,
+        "share": 0.010407574008457942
+       }
+      ],
+      "repeated_sentinel_share": 0.48207780789316473
+     }
+    }
+   },
+   "2025-05": {
+    "ask_account_id": {
+     "most_repeated_value_share": 0.47071229240687,
+     "null_share": 0.0,
+     "zero_share": 0.0
+    },
+    "bid_account_id": {
+     "most_repeated_value_share": 0.43025479843437814,
+     "null_share": 0.0,
+     "zero_share": 0.0
+    },
+    "class_concentration": {},
+    "coverage": 1.0,
+    "coverage_rows": 9704259,
+    "fee_value_concentration": {
+     "maker": {
+      "0": {
+       "accounts": 10010,
+       "fills": 9704259,
+       "largest_account_share": 0.8393804204937234,
+       "top_ten_accounts_share": 0.9344453811465667
+      }
+     },
+     "taker": {
+      "0": {
+       "accounts": 17515,
+       "fills": 9704259,
+       "largest_account_share": 0.061586670347524734,
+       "top_ten_accounts_share": 0.1323905307968388
+      }
+     }
+    },
+    "perp_trade_rows": 9704259,
+    "rows_dropped_null_account": 0,
+    "rows_dropped_zero_account": 0,
+    "rows_with_equal_account_ids": 0,
+    "sentinels": {
+     "ask_account_id": {
+      "list": [
+       {
+        "rank": 1,
+        "share": 0.47071229240687
+       },
+       {
+        "rank": 2,
+        "share": 0.027600870916573848
+       }
+      ],
+      "repeated_sentinel_share": 0.4983131633234439
+     },
+     "bid_account_id": {
+      "list": [
+       {
+        "rank": 1,
+        "share": 0.43025479843437814
+       },
+       {
+        "rank": 2,
+        "share": 0.02378192915090168
+       }
+      ],
+      "repeated_sentinel_share": 0.4540367275852798
+     }
+    }
+   },
+   "2025-06": {
+    "ask_account_id": {
+     "most_repeated_value_share": 0.4224259948793781,
+     "null_share": 0.0,
+     "zero_share": 0.0
+    },
+    "bid_account_id": {
+     "most_repeated_value_share": 0.4039535413218429,
+     "null_share": 0.0,
+     "zero_share": 0.0
+    },
+    "class_concentration": {},
+    "coverage": 1.0,
+    "coverage_rows": 14340055,
+    "fee_value_concentration": {
+     "maker": {
+      "0": {
+       "accounts": 15675,
+       "fills": 14129381,
+       "largest_account_share": 0.7844302591882829,
+       "top_ten_accounts_share": 0.9093367926025917
+      },
+      "20": {
+       "accounts": 6,
+       "fills": 210674,
+       "largest_account_share": 0.8434405764356304,
+       "top_ten_accounts_share": 1.0
+      }
+     },
+     "taker": {
+      "0": {
+       "accounts": 28775,
+       "fills": 14336504,
+       "largest_account_share": 0.05348681938079186,
+       "top_ten_accounts_share": 0.17949815380374462
+      },
+      "200": {
+       "accounts": 8,
+       "fills": 3551,
+       "largest_account_share": 0.7127569698676429,
+       "top_ten_accounts_share": 1.0
+      }
+     }
+    },
+    "perp_trade_rows": 14340055,
+    "rows_dropped_null_account": 0,
+    "rows_dropped_zero_account": 0,
+    "rows_with_equal_account_ids": 0,
+    "sentinels": {
+     "ask_account_id": {
+      "list": [
+       {
+        "rank": 1,
+        "share": 0.4224259948793781
+       },
+       {
+        "rank": 2,
+        "share": 0.03269778253988566
+       },
+       {
+        "rank": 3,
+        "share": 0.01617957532240985
+       },
+       {
+        "rank": 4,
+        "share": 0.015602869026652966
+       },
+       {
+        "rank": 5,
+        "share": 0.011535520609927926
+       },
+       {
+        "rank": 6,
+        "share": 0.01066802045040971
+       }
+      ],
+      "repeated_sentinel_share": 0.5091097628286642
+     },
+     "bid_account_id": {
+      "list": [
+       {
+        "rank": 1,
+        "share": 0.4039535413218429
+       },
+       {
+        "rank": 2,
+        "share": 0.030667664803238202
+       },
+       {
+        "rank": 3,
+        "share": 0.015785992452609143
+       },
+       {
+        "rank": 4,
+        "share": 0.01564903342420932
+       },
+       {
+        "rank": 5,
+        "share": 0.011691865895911835
+       },
+       {
+        "rank": 6,
+        "share": 0.010451982227404288
+       }
+      ],
+      "repeated_sentinel_share": 0.4882000801252157
+     }
+    }
+   },
+   "2025-07": {
+    "ask_account_id": {
+     "most_repeated_value_share": 0.2735462202795405,
+     "null_share": 0.0,
+     "zero_share": 0.0
+    },
+    "bid_account_id": {
+     "most_repeated_value_share": 0.24676137240035367,
+     "null_share": 0.0,
+     "zero_share": 0.0
+    },
+    "class_concentration": {},
+    "coverage": 1.0,
+    "coverage_rows": 22094544,
+    "fee_value_concentration": {
+     "maker": {
+      "0": {
+       "accounts": 27729,
+       "fills": 10519465,
+       "largest_account_share": 0.5766128790770253,
+       "top_ten_accounts_share": 0.7282780065336022
+      },
+      "20": {
+       "accounts": 70,
+       "fills": 11575079,
+       "largest_account_share": 0.4966703898953951,
+       "top_ten_accounts_share": 0.9797106352362692
+      }
+     },
+     "taker": {
+      "0": {
+       "accounts": 50136,
+       "fills": 21256639,
+       "largest_account_share": 0.03175031574841159,
+       "top_ten_accounts_share": 0.1334294664363449
+      },
+      "200": {
+       "accounts": 85,
+       "fills": 837905,
+       "largest_account_share": 0.632815175944767,
+       "top_ten_accounts_share": 0.9476826131840722
+      }
+     }
+    },
+    "perp_trade_rows": 22094544,
+    "rows_dropped_null_account": 0,
+    "rows_dropped_zero_account": 0,
+    "rows_with_equal_account_ids": 0,
+    "sentinels": {
+     "ask_account_id": {
+      "list": [
+       {
+        "rank": 1,
+        "share": 0.2735462202795405
+       },
+       {
+        "rank": 2,
+        "share": 0.1374783747517034
+       },
+       {
+        "rank": 3,
+        "share": 0.013668759128950568
+       },
+       {
+        "rank": 4,
+        "share": 0.013225934873333435
+       }
+      ],
+      "repeated_sentinel_share": 0.4379192890335279
+     },
+     "bid_account_id": {
+      "list": [
+       {
+        "rank": 1,
+        "share": 0.24676137240035367
+       },
+       {
+        "rank": 2,
+        "share": 0.12824270100346946
+       },
+       {
+        "rank": 3,
+        "share": 0.013219779507556255
+       },
+       {
+        "rank": 4,
+        "share": 0.012467150261168548
+       }
+      ],
+      "repeated_sentinel_share": 0.4006910031725479
+     }
+    }
+   },
+   "2025-08": {
+    "ask_account_id": {
+     "most_repeated_value_share": 0.22536822821384878,
+     "null_share": 0.0,
+     "zero_share": 0.0
+    },
+    "bid_account_id": {
+     "most_repeated_value_share": 0.20698961888518552,
+     "null_share": 0.0,
+     "zero_share": 0.0
+    },
+    "class_concentration": {},
+    "coverage": 1.0,
+    "coverage_rows": 33619029,
+    "fee_value_concentration": {
+     "maker": {
+      "0": {
+       "accounts": 28552,
+       "fills": 7002263,
+       "largest_account_share": 0.06906995638410039,
+       "top_ten_accounts_share": 0.20854600862606845
+      },
+      "20": {
+       "accounts": 125,
+       "fills": 26616766,
+       "largest_account_share": 0.4813308649142424,
+       "top_ten_accounts_share": 0.9229720094469779
+      }
+     },
+     "taker": {
+      "0": {
+       "accounts": 53883,
+       "fills": 31061951,
+       "largest_account_share": 0.03871585529189715,
+       "top_ten_accounts_share": 0.12352218313653254
+      },
+      "200": {
+       "accounts": 148,
+       "fills": 2557078,
+       "largest_account_share": 0.6741992227065424,
+       "top_ten_accounts_share": 0.9085342723217673
+      }
+     }
+    },
+    "perp_trade_rows": 33619029,
+    "rows_dropped_null_account": 0,
+    "rows_dropped_zero_account": 0,
+    "rows_with_equal_account_ids": 0,
+    "sentinels": {
+     "ask_account_id": {
+      "list": [
+       {
+        "rank": 1,
+        "share": 0.22536822821384878
+       },
+       {
+        "rank": 2,
+        "share": 0.08272788009433586
+       },
+       {
+        "rank": 3,
+        "share": 0.021094868623362083
+       },
+       {
+        "rank": 4,
+        "share": 0.018758780927313517
+       },
+       {
+        "rank": 5,
+        "share": 0.01788775636559878
+       },
+       {
+        "rank": 6,
+        "share": 0.016378908504466324
+       },
+       {
+        "rank": 7,
+        "share": 0.014985947393067182
+       },
+       {
+        "rank": 8,
+        "share": 0.010998295042965102
+       },
+       {
+        "rank": 9,
+        "share": 0.010158502793165144
+       }
+      ],
+      "repeated_sentinel_share": 0.4183591679581228
+     },
+     "bid_account_id": {
+      "list": [
+       {
+        "rank": 1,
+        "share": 0.20698961888518552
+       },
+       {
+        "rank": 2,
+        "share": 0.07594749390293218
+       },
+       {
+        "rank": 3,
+        "share": 0.020307963088404487
+       },
+       {
+        "rank": 4,
+        "share": 0.017883532567225545
+       },
+       {
+        "rank": 5,
+        "share": 0.01687089177977151
+       },
+       {
+        "rank": 6,
+        "share": 0.016577575753303285
+       },
+       {
+        "rank": 7,
+        "share": 0.013077742370251087
+       },
+       {
+        "rank": 8,
+        "share": 0.009483825365687986
+       },
+       {
+        "rank": 9,
+        "share": 0.008442064165505792
+       }
+      ],
+      "repeated_sentinel_share": 0.38558070787826737
+     }
+    }
+   },
+   "2025-09": {
+    "ask_account_id": {
+     "most_repeated_value_share": 0.09691434458660197,
+     "null_share": 0.0,
+     "zero_share": 0.0
+    },
+    "bid_account_id": {
+     "most_repeated_value_share": 0.08443894988802343,
+     "null_share": 0.0,
+     "zero_share": 0.0
+    },
+    "class_concentration": {},
+    "coverage": 1.0,
+    "coverage_rows": 69050160,
+    "fee_value_concentration": {
+     "maker": {
+      "0": {
+       "accounts": 64972,
+       "fills": 23609035,
+       "largest_account_share": 0.02766030038923658,
+       "top_ten_accounts_share": 0.15837034423473895
+      },
+      "20": {
+       "accounts": 293,
+       "fills": 45441125,
+       "largest_account_share": 0.24097015643868852,
+       "top_ten_accounts_share": 0.6923576605992919
+      }
+     },
+     "taker": {
+      "0": {
+       "accounts": 157912,
+       "fills": 65473674,
+       "largest_account_share": 0.01528301283352451,
+       "top_ten_accounts_share": 0.08249315595150503
+      },
+      "200": {
+       "accounts": 443,
+       "fills": 3576486,
+       "largest_account_share": 0.4396826941304957,
+       "top_ten_accounts_share": 0.7726774269492457
+      }
+     }
+    },
+    "perp_trade_rows": 69050160,
+    "rows_dropped_null_account": 0,
+    "rows_dropped_zero_account": 0,
+    "rows_with_equal_account_ids": 0,
+    "sentinels": {
+     "ask_account_id": {
+      "list": [
+       {
+        "rank": 1,
+        "share": 0.09691434458660197
+       },
+       {
+        "rank": 2,
+        "share": 0.031490267365057514
+       },
+       {
+        "rank": 3,
+        "share": 0.02887584909289131
+       },
+       {
+        "rank": 4,
+        "share": 0.024746894141881786
+       },
+       {
+        "rank": 5,
+        "share": 0.015891954486419727
+       },
+       {
+        "rank": 6,
+        "share": 0.015670666078109016
+       },
+       {
+        "rank": 7,
+        "share": 0.013567673123422162
+       }
+      ],
+      "repeated_sentinel_share": 0.2271576488743835
+     },
+     "bid_account_id": {
+      "list": [
+       {
+        "rank": 1,
+        "share": 0.08443894988802343
+       },
+       {
+        "rank": 2,
+        "share": 0.029827591999786823
+       },
+       {
+        "rank": 3,
+        "share": 0.025496986538481592
+       },
+       {
+        "rank": 4,
+        "share": 0.02413490424931673
+       },
+       {
+        "rank": 5,
+        "share": 0.015574576510756818
+       },
+       {
+        "rank": 6,
+        "share": 0.015161731703445726
+       },
+       {
+        "rank": 7,
+        "share": 0.012987790325178102
+       }
+      ],
+      "repeated_sentinel_share": 0.20762253121498922
+     }
+    }
+   },
+   "2025-10": {
+    "ask_account_id": {
+     "most_repeated_value_share": 0.02884585801072381,
+     "null_share": 0.0,
+     "zero_share": 0.0
+    },
+    "bid_account_id": {
+     "most_repeated_value_share": 0.027805768944584353,
+     "null_share": 0.0,
+     "zero_share": 0.0
+    },
+    "class_concentration": {},
+    "coverage": 1.0,
+    "coverage_rows": 184126539,
+    "fee_value_concentration": {
+     "maker": {
+      "0": {
+       "accounts": 105851,
+       "fills": 46730088,
+       "largest_account_share": 0.01134005996307989,
+       "top_ten_accounts_share": 0.076680617421478
+      },
+      "20": {
+       "accounts": 37008,
+       "fills": 137396451,
+       "largest_account_share": 0.06738000095795779,
+       "top_ten_accounts_share": 0.3103000382448015
+      }
+     },
+     "taker": {
+      "0": {
+       "accounts": 255526,
+       "fills": 166151135,
+       "largest_account_share": 0.00702444193354442,
+       "top_ten_accounts_share": 0.04477014857587341
+      },
+      "200": {
+       "accounts": 53455,
+       "fills": 17975404,
+       "largest_account_share": 0.06527224645409917,
+       "top_ten_accounts_share": 0.2522755538623777
+      }
+     }
+    },
+    "perp_trade_rows": 184126539,
+    "rows_dropped_null_account": 0,
+    "rows_dropped_zero_account": 0,
+    "rows_with_equal_account_ids": 0,
+    "sentinels": {
+     "ask_account_id": {
+      "list": [
+       {
+        "rank": 1,
+        "share": 0.02884585801072381
+       },
+       {
+        "rank": 2,
+        "share": 0.019007553278346256
+       },
+       {
+        "rank": 3,
+        "share": 0.015234267777118213
+       },
+       {
+        "rank": 4,
+        "share": 0.012879224325179978
+       },
+       {
+        "rank": 5,
+        "share": 0.011064456058667349
+       }
+      ],
+      "repeated_sentinel_share": 0.08703135945003561
+     },
+     "bid_account_id": {
+      "list": [
+       {
+        "rank": 1,
+        "share": 0.027805768944584353
+       },
+       {
+        "rank": 2,
+        "share": 0.018218552405419405
+       },
+       {
+        "rank": 3,
+        "share": 0.015010014390158064
+       },
+       {
+        "rank": 4,
+        "share": 0.012687432309798644
+       },
+       {
+        "rank": 5,
+        "share": 0.010635115451770915
+       }
+      ],
+      "repeated_sentinel_share": 0.08435688350173139
+     }
+    }
+   },
+   "2025-11": {
+    "ask_account_id": {
+     "most_repeated_value_share": 0.02076003947945976,
+     "null_share": 0.0,
+     "zero_share": 0.0
+    },
+    "bid_account_id": {
+     "most_repeated_value_share": 0.020318860639100312,
+     "null_share": 0.0,
+     "zero_share": 0.0
+    },
+    "class_concentration": {},
+    "coverage": 1.0,
+    "coverage_rows": 247666003,
+    "fee_value_concentration": {
+     "maker": {
+      "0": {
+       "accounts": 79793,
+       "fills": 32367138,
+       "largest_account_share": 0.014502703328295508,
+       "top_ten_accounts_share": 0.08283908203437697
+      },
+      "20": {
+       "accounts": 101661,
+       "fills": 215298865,
+       "largest_account_share": 0.034650103705841644,
+       "top_ten_accounts_share": 0.22137685677070337
+      }
+     },
+     "taker": {
+      "0": {
+       "accounts": 341725,
+       "fills": 194832838,
+       "largest_account_share": 0.006309172584141078,
+       "top_ten_accounts_share": 0.05044479719584026
+      },
+      "200": {
+       "accounts": 132677,
+       "fills": 52833165,
+       "largest_account_share": 0.051363930213153046,
+       "top_ten_accounts_share": 0.14534940316371356
+      }
+     }
+    },
+    "perp_trade_rows": 247666003,
+    "rows_dropped_null_account": 0,
+    "rows_dropped_zero_account": 0,
+    "rows_with_equal_account_ids": 0,
+    "sentinels": {
+     "ask_account_id": {
+      "list": [
+       {
+        "rank": 1,
+        "share": 0.02076003947945976
+       },
+       {
+        "rank": 2,
+        "share": 0.014732312694528365
+       },
+       {
+        "rank": 3,
+        "share": 0.011676834789472498
+       },
+       {
+        "rank": 4,
+        "share": 0.010859952385148317
+       },
+       {
+        "rank": 5,
+        "share": 0.010102541203444866
+       },
+       {
+        "rank": 6,
+        "share": 0.010036173596260606
+       }
+      ],
+      "repeated_sentinel_share": 0.07816785414831441
+     },
+     "bid_account_id": {
+      "list": [
+       {
+        "rank": 1,
+        "share": 0.020318860639100312
+       },
+       {
+        "rank": 2,
+        "share": 0.013099355425056058
+       },
+       {
+        "rank": 3,
+        "share": 0.010544422602887486
+       },
+       {
+        "rank": 4,
+        "share": 0.010411550106859034
+       },
+       {
+        "rank": 5,
+        "share": 0.009628039258985416
+       },
+       {
+        "rank": 6,
+        "share": 0.009267267094385983
+       }
+      ],
+      "repeated_sentinel_share": 0.07326949512727429
+     }
+    }
+   },
+   "2025-12": {
+    "ask_account_id": {
+     "most_repeated_value_share": 0.030063714749410466,
+     "null_share": 0.0,
+     "zero_share": 0.0
+    },
+    "bid_account_id": {
+     "most_repeated_value_share": 0.03020948832744355,
+     "null_share": 0.0,
+     "zero_share": 0.0
+    },
+    "class_concentration": {
+     "maker": {
+      "P": {
+       "accounts": 20272,
+       "fills": 32472835,
+       "largest_account_share": 0.06148954964973031,
+       "top_ten_accounts_share": 0.3273295663898763
+      },
+      "Z": {
+       "accounts": 19015,
+       "fills": 1680396,
+       "largest_account_share": 0.10550310760082743,
+       "top_ten_accounts_share": 0.20298786714560138
+      }
+     },
+     "taker": {
+      "P": {
+       "accounts": 54391,
+       "fills": 4229984,
+       "largest_account_share": 0.04784509823205005,
+       "top_ten_accounts_share": 0.2632492226920953
+      },
+      "Z": {
+       "accounts": 104725,
+       "fills": 29923247,
+       "largest_account_share": 0.0076467303163991526,
+       "top_ten_accounts_share": 0.0698628394171261
+      }
+     }
+    },
+    "coverage": 1.0,
+    "coverage_rows": 152105754,
+    "fee_value_concentration": {
+     "maker": {
+      "0": {
+       "accounts": 61855,
+       "fills": 8672980,
+       "largest_account_share": 0.05526220514748103,
+       "top_ten_accounts_share": 0.14225225931571386
+      },
+      "20": {
+       "accounts": 82523,
+       "fills": 143432774,
+       "largest_account_share": 0.05423420870323543,
+       "top_ten_accounts_share": 0.2909422500606451
+      }
+     },
+     "taker": {
+      "0": {
+       "accounts": 303644,
+       "fills": 129702465,
+       "largest_account_share": 0.006044064004489044,
+       "top_ten_accounts_share": 0.05554781090706333
+      },
+      "200": {
+       "accounts": 131991,
+       "fills": 22403289,
+       "largest_account_share": 0.06263946333951234,
+       "top_ten_accounts_share": 0.23809004115422516
+      }
+     }
+    },
+    "perp_trade_rows": 152105754,
+    "rows_dropped_null_account": 0,
+    "rows_dropped_zero_account": 0,
+    "rows_with_equal_account_ids": 0,
+    "sentinels": {
+     "ask_account_id": {
+      "list": [
+       {
+        "rank": 1,
+        "share": 0.030063714749410466
+       },
+       {
+        "rank": 2,
+        "share": 0.026084733125875042
+       },
+       {
+        "rank": 3,
+        "share": 0.01632183487286089
+       },
+       {
+        "rank": 4,
+        "share": 0.01533550137754815
+       },
+       {
+        "rank": 5,
+        "share": 0.012567966363718232
+       },
+       {
+        "rank": 6,
+        "share": 0.011190050048994201
+       },
+       {
+        "rank": 7,
+        "share": 0.008593941817611975
+       }
+      ],
+      "repeated_sentinel_share": 0.12015774235601896
+     },
+     "bid_account_id": {
+      "list": [
+       {
+        "rank": 1,
+        "share": 0.03020948832744355
+       },
+       {
+        "rank": 2,
+        "share": 0.025150409497329076
+       },
+       {
+        "rank": 3,
+        "share": 0.01673943248721544
+       },
+       {
+        "rank": 4,
+        "share": 0.015016170920134948
+       },
+       {
+        "rank": 5,
+        "share": 0.012570398881820079
+       },
+       {
+        "rank": 6,
+        "share": 0.0117384776909886
+       },
+       {
+        "rank": 7,
+        "share": 0.010652141404196977
+       }
+      ],
+      "repeated_sentinel_share": 0.12207651920912867
+     }
+    }
+   },
+   "2026-01": {
+    "ask_account_id": {
+     "most_repeated_value_share": 0.020912989207828442,
+     "null_share": 0.0,
+     "zero_share": 0.0
+    },
+    "bid_account_id": {
+     "most_repeated_value_share": 0.0194900361437607,
+     "null_share": 0.0,
+     "zero_share": 0.0
+    },
+    "class_concentration": {
+     "maker": {
+      "P": {
+       "accounts": 6426,
+       "fills": 76502416,
+       "largest_account_share": 0.04545176717033355,
+       "top_ten_accounts_share": 0.2939668467463825
+      },
+      "Z": {
+       "accounts": 18932,
+       "fills": 10630465,
+       "largest_account_share": 0.06692755208732638,
+       "top_ten_accounts_share": 0.3228384647331984
+      }
+     },
+     "taker": {
+      "P": {
+       "accounts": 17384,
+       "fills": 11071065,
+       "largest_account_share": 0.13518843941391365,
+       "top_ten_accounts_share": 0.33280890320849893
+      },
+      "Z": {
+       "accounts": 56391,
+       "fills": 76061816,
+       "largest_account_share": 0.015104595977566457,
+       "top_ten_accounts_share": 0.09232819263742006
+      }
+     }
+    },
+    "coverage": 1.0,
+    "coverage_rows": 87132881,
+    "fee_value_concentration": {
+     "maker": {
+      "0": {
+       "accounts": 18932,
+       "fills": 10630465,
+       "largest_account_share": 0.06692755208732638,
+       "top_ten_accounts_share": 0.3228384647331984
+      },
+      "20": {
+       "accounts": 6426,
+       "fills": 76502416,
+       "largest_account_share": 0.04545176717033355,
+       "top_ten_accounts_share": 0.2939668467463825
+      }
+     },
+     "taker": {
+      "0": {
+       "accounts": 56391,
+       "fills": 76061816,
+       "largest_account_share": 0.015104595977566457,
+       "top_ten_accounts_share": 0.09232819263742006
+      },
+      "200": {
+       "accounts": 17384,
+       "fills": 11071065,
+       "largest_account_share": 0.13518843941391365,
+       "top_ten_accounts_share": 0.33280890320849893
+      }
+     }
+    },
+    "perp_trade_rows": 87132881,
+    "rows_dropped_null_account": 0,
+    "rows_dropped_zero_account": 0,
+    "rows_with_equal_account_ids": 0,
+    "sentinels": {
+     "ask_account_id": {
+      "list": [
+       {
+        "rank": 1,
+        "share": 0.020912989207828442
+       },
+       {
+        "rank": 2,
+        "share": 0.01694034425419722
+       },
+       {
+        "rank": 3,
+        "share": 0.01522139500930768
+       },
+       {
+        "rank": 4,
+        "share": 0.015102105943220218
+       },
+       {
+        "rank": 5,
+        "share": 0.014960138871111126
+       },
+       {
+        "rank": 6,
+        "share": 0.014628013964096975
+       },
+       {
+        "rank": 7,
+        "share": 0.014538288938248238
+       },
+       {
+        "rank": 8,
+        "share": 0.014395805413572863
+       }
+      ],
+      "repeated_sentinel_share": 0.12669908160158275
+     },
+     "bid_account_id": {
+      "list": [
+       {
+        "rank": 1,
+        "share": 0.0194900361437607
+       },
+       {
+        "rank": 2,
+        "share": 0.016412173953022396
+       },
+       {
+        "rank": 3,
+        "share": 0.016368447635743848
+       },
+       {
+        "rank": 4,
+        "share": 0.015285848289579683
+       },
+       {
+        "rank": 5,
+        "share": 0.015220293243832944
+       },
+       {
+        "rank": 6,
+        "share": 0.014505660612782906
+       },
+       {
+        "rank": 7,
+        "share": 0.014330709436773932
+       },
+       {
+        "rank": 8,
+        "share": 0.013844165212441443
+       }
+      ],
+      "repeated_sentinel_share": 0.12545733452793786
+     }
+    }
+   },
+   "2026-02": {
+    "ask_account_id": {
+     "most_repeated_value_share": 0.041213810734694614,
+     "null_share": 0.0,
+     "zero_share": 0.0
+    },
+    "bid_account_id": {
+     "most_repeated_value_share": 0.034873332824199986,
+     "null_share": 0.0,
+     "zero_share": 0.0
+    },
+    "class_concentration": {
+     "maker": {
+      "P": {
+       "accounts": 4796,
+       "fills": 67144726,
+       "largest_account_share": 0.07361401698176563,
+       "top_ten_accounts_share": 0.3313779402420973
+      },
+      "Z": {
+       "accounts": 11266,
+       "fills": 5265904,
+       "largest_account_share": 0.05430254710302353,
+       "top_ten_accounts_share": 0.301025806775057
+      }
+     },
+     "taker": {
+      "P": {
+       "accounts": 7301,
+       "fills": 8148457,
+       "largest_account_share": 0.06332806321491295,
+       "top_ten_accounts_share": 0.3261939039501589
+      },
+      "Z": {
+       "accounts": 20271,
+       "fills": 64262173,
+       "largest_account_share": 0.012330473169651452,
+       "top_ten_accounts_share": 0.102354413069723
+      }
+     }
+    },
+    "coverage": 1.0,
+    "coverage_rows": 72410630,
+    "fee_value_concentration": {
+     "maker": {
+      "0": {
+       "accounts": 11266,
+       "fills": 5265904,
+       "largest_account_share": 0.05430254710302353,
+       "top_ten_accounts_share": 0.301025806775057
+      },
+      "20": {
+       "accounts": 3935,
+       "fills": 25457654,
+       "largest_account_share": 0.07574421429405867,
+       "top_ten_accounts_share": 0.29948065913693384
+      },
+      "28": {
+       "accounts": 246,
+       "fills": 30879129,
+       "largest_account_share": 0.10305164371702323,
+       "top_ten_accounts_share": 0.47540123298166864
+      },
+      "30": {
+       "accounts": 7,
+       "fills": 172801,
+       "largest_account_share": 0.976180693398765,
+       "top_ten_accounts_share": 1.0
+      },
+      "32": {
+       "accounts": 34,
+       "fills": 657160,
+       "largest_account_share": 0.32296700955627244,
+       "top_ten_accounts_share": 0.885875585854282
+      },
+      "34": {
+       "accounts": 78,
+       "fills": 386515,
+       "largest_account_share": 0.41459451767719235,
+       "top_ten_accounts_share": 0.9161248593198195
+      },
+      "36": {
+       "accounts": 68,
+       "fills": 143145,
+       "largest_account_share": 0.20410772293827936,
+       "top_ten_accounts_share": 0.8931992036047365
+      },
+      "38": {
+       "accounts": 103,
+       "fills": 620189,
+       "largest_account_share": 0.5256429894757888,
+       "top_ten_accounts_share": 0.9599751043633473
+      },
+      "39": {
+       "accounts": 109,
+       "fills": 169772,
+       "largest_account_share": 0.1882348090380039,
+       "top_ten_accounts_share": 0.9254941922107297
+      },
+      "40": {
+       "accounts": 3857,
+       "fills": 8658361,
+       "largest_account_share": 0.05589083199464656,
+       "top_ten_accounts_share": 0.4178498678907013
+      }
+     },
+     "taker": {
+      "0": {
+       "accounts": 20271,
+       "fills": 64262173,
+       "largest_account_share": 0.012330473169651452,
+       "top_ten_accounts_share": 0.102354413069723
+      },
+      "196": {
+       "accounts": 219,
+       "fills": 2387905,
+       "largest_account_share": 0.15037700411029753,
+       "top_ten_accounts_share": 0.6401192677263124
+      },
+      "200": {
+       "accounts": 5263,
+       "fills": 3119722,
+       "largest_account_share": 0.08384849675708285,
+       "top_ten_accounts_share": 0.37015477661150575
+      },
+      "210": {
+       "accounts": 9,
+       "fills": 125642,
+       "largest_account_share": 0.4800146447843874,
+       "top_ten_accounts_share": 1.0
+      },
+      "224": {
+       "accounts": 47,
+       "fills": 324172,
+       "largest_account_share": 0.1650358451686142,
+       "top_ten_accounts_share": 0.6889645003269869
+      },
+      "238": {
+       "accounts": 101,
+       "fills": 227136,
+       "largest_account_share": 0.20325267681036913,
+       "top_ten_accounts_share": 0.8363139264581573
+      },
+      "252": {
+       "accounts": 86,
+       "fills": 98142,
+       "largest_account_share": 0.30148152676733714,
+       "top_ten_accounts_share": 0.8454586211815532
+      },
+      "266": {
+       "accounts": 130,
+       "fills": 104518,
+       "largest_account_share": 0.15604967565395433,
+       "top_ten_accounts_share": 0.8369371782850801
+      },
+      "273": {
+       "accounts": 187,
+       "fills": 56290,
+       "largest_account_share": 0.138070705276248,
+       "top_ten_accounts_share": 0.680955764789483
+      },
+      "280": {
+       "accounts": 5185,
+       "fills": 1704930,
+       "largest_account_share": 0.08795082496055556,
+       "top_ten_accounts_share": 0.32374760254086676
+      }
+     }
+    },
+    "perp_trade_rows": 72410630,
+    "rows_dropped_null_account": 0,
+    "rows_dropped_zero_account": 0,
+    "rows_with_equal_account_ids": 0,
+    "sentinels": {
+     "ask_account_id": {
+      "list": [
+       {
+        "rank": 1,
+        "share": 0.041213810734694614
+       },
+       {
+        "rank": 2,
+        "share": 0.035806966463349375
+       },
+       {
+        "rank": 3,
+        "share": 0.02458705303351179
+       },
+       {
+        "rank": 4,
+        "share": 0.015946885146559283
+       },
+       {
+        "rank": 5,
+        "share": 0.011602481569349694
+       },
+       {
+        "rank": 6,
+        "share": 0.009456884990504847
+       }
+      ],
+      "repeated_sentinel_share": 0.1386140819379696
+     },
+     "bid_account_id": {
+      "list": [
+       {
+        "rank": 1,
+        "share": 0.034873332824199986
+       },
+       {
+        "rank": 2,
+        "share": 0.027121818992598187
+       },
+       {
+        "rank": 3,
+        "share": 0.025404101580113306
+       },
+       {
+        "rank": 4,
+        "share": 0.01626714199282619
+       },
+       {
+        "rank": 5,
+        "share": 0.011672678445139893
+       },
+       {
+        "rank": 6,
+        "share": 0.010272953018085881
+       }
+      ],
+      "repeated_sentinel_share": 0.12561202685296344
+     }
+    }
+   },
+   "2026-03": {
+    "ask_account_id": {
+     "most_repeated_value_share": 0.07887691102809068,
+     "null_share": 0.0,
+     "zero_share": 0.0
+    },
+    "bid_account_id": {
+     "most_repeated_value_share": 0.04441465130969206,
+     "null_share": 0.0,
+     "zero_share": 0.0
+    },
+    "class_concentration": {
+     "maker": {
+      "P": {
+       "accounts": 4049,
+       "fills": 50618006,
+       "largest_account_share": 0.14244737337144414,
+       "top_ten_accounts_share": 0.4617560596914861
+      },
+      "Z": {
+       "accounts": 10269,
+       "fills": 7864520,
+       "largest_account_share": 0.13728237705543378,
+       "top_ten_accounts_share": 0.3806458626845631
+      }
+     },
+     "taker": {
+      "P": {
+       "accounts": 5288,
+       "fills": 5493001,
+       "largest_account_share": 0.07959638092183126,
+       "top_ten_accounts_share": 0.4132702688384728
+      },
+      "Z": {
+       "accounts": 19192,
+       "fills": 52989525,
+       "largest_account_share": 0.017006814082594628,
+       "top_ten_accounts_share": 0.11435190256942292
+      }
+     }
+    },
+    "coverage": 1.0,
+    "coverage_rows": 58482526,
+    "fee_value_concentration": {
+     "maker": {
+      "0": {
+       "accounts": 10269,
+       "fills": 7864520,
+       "largest_account_share": 0.13728237705543378,
+       "top_ten_accounts_share": 0.3806458626845631
+      },
+      "28": {
+       "accounts": 242,
+       "fills": 31423181,
+       "largest_account_share": 0.09990322112837653,
+       "top_ten_accounts_share": 0.5340299252325854
+      },
+      "30": {
+       "accounts": 27,
+       "fills": 421057,
+       "largest_account_share": 0.4645903048755869,
+       "top_ten_accounts_share": 0.8792657526178166
+      },
+      "32": {
+       "accounts": 37,
+       "fills": 1124763,
+       "largest_account_share": 0.30793776111056287,
+       "top_ten_accounts_share": 0.9118329817037011
+      },
+      "34": {
+       "accounts": 86,
+       "fills": 1427338,
+       "largest_account_share": 0.2911531816570427,
+       "top_ten_accounts_share": 0.9013856563757148
+      },
+      "36": {
+       "accounts": 83,
+       "fills": 1268771,
+       "largest_account_share": 0.8534597653950161,
+       "top_ten_accounts_share": 0.9600061792080683
+      },
+      "38": {
+       "accounts": 130,
+       "fills": 8256770,
+       "largest_account_share": 0.8360052417591867,
+       "top_ten_accounts_share": 0.942242547630611
+      },
+      "39": {
+       "accounts": 177,
+       "fills": 361821,
+       "largest_account_share": 0.06876604729963158,
+       "top_ten_accounts_share": 0.33769460589628575
+      },
+      "40": {
+       "accounts": 3573,
+       "fills": 6334305,
+       "largest_account_share": 0.07175435979164249,
+       "top_ten_accounts_share": 0.41029631506534653
+      }
+     },
+     "taker": {
+      "0": {
+       "accounts": 19192,
+       "fills": 52989525,
+       "largest_account_share": 0.017006814082594628,
+       "top_ten_accounts_share": 0.11435190256942292
+      },
+      "196": {
+       "accounts": 161,
+       "fills": 2562650,
+       "largest_account_share": 0.17061362261721266,
+       "top_ten_accounts_share": 0.7829387548045968
+      },
+      "210": {
+       "accounts": 26,
+       "fills": 140027,
+       "largest_account_share": 0.37719154163125684,
+       "top_ten_accounts_share": 0.9798681682818313
+      },
+      "224": {
+       "accounts": 59,
+       "fills": 637518,
+       "largest_account_share": 0.14815267961061493,
+       "top_ten_accounts_share": 0.7370740904570537
+      },
+      "238": {
+       "accounts": 95,
+       "fills": 154598,
+       "largest_account_share": 0.21880619412929017,
+       "top_ten_accounts_share": 0.8136133714537057
+      },
+      "252": {
+       "accounts": 96,
+       "fills": 158823,
+       "largest_account_share": 0.6646833267222002,
+       "top_ten_accounts_share": 0.8786384843505034
+      },
+      "266": {
+       "accounts": 140,
+       "fills": 76117,
+       "largest_account_share": 0.3367841612254818,
+       "top_ten_accounts_share": 0.8226808728667709
+      },
+      "273": {
+       "accounts": 234,
+       "fills": 113326,
+       "largest_account_share": 0.31956479536911214,
+       "top_ten_accounts_share": 0.7773502991370029
+      },
+      "280": {
+       "accounts": 4700,
+       "fills": 1649942,
+       "largest_account_share": 0.09637005422008774,
+       "top_ten_accounts_share": 0.40113591871714277
+      }
+     }
+    },
+    "perp_trade_rows": 58482526,
+    "rows_dropped_null_account": 0,
+    "rows_dropped_zero_account": 0,
+    "rows_with_equal_account_ids": 0,
+    "sentinels": {
+     "ask_account_id": {
+      "list": [
+       {
+        "rank": 1,
+        "share": 0.07887691102809068
+       },
+       {
+        "rank": 2,
+        "share": 0.0340652351439129
+       },
+       {
+        "rank": 3,
+        "share": 0.031374756281902054
+       },
+       {
+        "rank": 4,
+        "share": 0.031245093619930164
+       },
+       {
+        "rank": 5,
+        "share": 0.022400520114332956
+       },
+       {
+        "rank": 6,
+        "share": 0.016939863370470695
+       },
+       {
+        "rank": 7,
+        "share": 0.014183108301443752
+       },
+       {
+        "rank": 8,
+        "share": 0.013241408211403181
+       },
+       {
+        "rank": 9,
+        "share": 0.010511327776779
+       },
+       {
+        "rank": 10,
+        "share": 0.010021403658248277
+       }
+      ],
+      "repeated_sentinel_share": 0.26285962750651365
+     },
+     "bid_account_id": {
+      "list": [
+       {
+        "rank": 1,
+        "share": 0.04441465130969206
+       },
+       {
+        "rank": 2,
+        "share": 0.03248696884262489
+       },
+       {
+        "rank": 3,
+        "share": 0.030978142086407142
+       },
+       {
+        "rank": 4,
+        "share": 0.029585520981087583
+       },
+       {
+        "rank": 5,
+        "share": 0.02332765175019971
+       },
+       {
+        "rank": 6,
+        "share": 0.016718446805803155
+       },
+       {
+        "rank": 7,
+        "share": 0.013442579412524008
+       },
+       {
+        "rank": 8,
+        "share": 0.013200951682558993
+       },
+       {
+        "rank": 9,
+        "share": 0.01036287317685286
+       },
+       {
+        "rank": 10,
+        "share": 0.010301948995841937
+       }
+      ],
+      "repeated_sentinel_share": 0.22481973504359234
+     }
+    }
+   },
+   "2026-04": {
+    "ask_account_id": {
+     "most_repeated_value_share": 0.07702013525165793,
+     "null_share": 0.0,
+     "zero_share": 0.0
+    },
+    "bid_account_id": {
+     "most_repeated_value_share": 0.08453412553758026,
+     "null_share": 0.0,
+     "zero_share": 0.0
+    },
+    "class_concentration": {
+     "maker": {
+      "P": {
+       "accounts": 1685,
+       "fills": 40473364,
+       "largest_account_share": 0.19097228982498218,
+       "top_ten_accounts_share": 0.5171001105813691
+      },
+      "Z": {
+       "accounts": 7330,
+       "fills": 7370190,
+       "largest_account_share": 0.08789936216026996,
+       "top_ten_accounts_share": 0.3466222716103655
+      }
+     },
+     "taker": {
+      "P": {
+       "accounts": 3111,
+       "fills": 4208479,
+       "largest_account_share": 0.11157784083038076,
+       "top_ten_accounts_share": 0.4862326745600964
+      },
+      "Z": {
+       "accounts": 49396,
+       "fills": 43635075,
+       "largest_account_share": 0.021580070619793824,
+       "top_ten_accounts_share": 0.1264014098749687
+      }
+     }
+    },
+    "coverage": 1.0,
+    "coverage_rows": 47843554,
+    "fee_value_concentration": {
+     "maker": {
+      "0": {
+       "accounts": 7330,
+       "fills": 7370190,
+       "largest_account_share": 0.08789936216026996,
+       "top_ten_accounts_share": 0.3466222716103655
+      },
+      "28": {
+       "accounts": 130,
+       "fills": 25741669,
+       "largest_account_share": 0.12278430742000451,
+       "top_ten_accounts_share": 0.5435494489498719
+      },
+      "30": {
+       "accounts": 9,
+       "fills": 194682,
+       "largest_account_share": 0.5626046578522924,
+       "top_ten_accounts_share": 1.0
+      },
+      "32": {
+       "accounts": 41,
+       "fills": 1471420,
+       "largest_account_share": 0.5417161653368855,
+       "top_ten_accounts_share": 0.9835376710932296
+      },
+      "34": {
+       "accounts": 99,
+       "fills": 1866101,
+       "largest_account_share": 0.18569305734255542,
+       "top_ten_accounts_share": 0.8203446651601387
+      },
+      "36": {
+       "accounts": 63,
+       "fills": 837556,
+       "largest_account_share": 0.6659506946401196,
+       "top_ten_accounts_share": 0.9747455692514888
+      },
+      "38": {
+       "accounts": 81,
+       "fills": 7834654,
+       "largest_account_share": 0.9865516715862628,
+       "top_ten_accounts_share": 0.998261697325753
+      },
+      "39": {
+       "accounts": 144,
+       "fills": 187930,
+       "largest_account_share": 0.10944500611929973,
+       "top_ten_accounts_share": 0.6769382216782844
+      },
+      "40": {
+       "accounts": 1217,
+       "fills": 2339352,
+       "largest_account_share": 0.07890860375009832,
+       "top_ten_accounts_share": 0.4107658873055444
+      }
+     },
+     "taker": {
+      "0": {
+       "accounts": 49396,
+       "fills": 43635075,
+       "largest_account_share": 0.021580070619793824,
+       "top_ten_accounts_share": 0.1264014098749687
+      },
+      "196": {
+       "accounts": 126,
+       "fills": 2440709,
+       "largest_account_share": 0.19239204673723906,
+       "top_ten_accounts_share": 0.8014339276005455
+      },
+      "210": {
+       "accounts": 11,
+       "fills": 64012,
+       "largest_account_share": 0.8190026869961882,
+       "top_ten_accounts_share": 0.9992501405986377
+      },
+      "224": {
+       "accounts": 60,
+       "fills": 454930,
+       "largest_account_share": 0.07600509968566593,
+       "top_ten_accounts_share": 0.5688193788055306
+      },
+      "238": {
+       "accounts": 96,
+       "fills": 111881,
+       "largest_account_share": 0.27701754542773127,
+       "top_ten_accounts_share": 0.8403124748616834
+      },
+      "252": {
+       "accounts": 80,
+       "fills": 97413,
+       "largest_account_share": 0.4347058400829458,
+       "top_ten_accounts_share": 0.919199696139119
+      },
+      "266": {
+       "accounts": 91,
+       "fills": 58352,
+       "largest_account_share": 0.3351384699753222,
+       "top_ten_accounts_share": 0.8273581025500412
+      },
+      "273": {
+       "accounts": 198,
+       "fills": 60611,
+       "largest_account_share": 0.2963983435350019,
+       "top_ten_accounts_share": 0.7639207404596525
+      },
+      "280": {
+       "accounts": 2570,
+       "fills": 920571,
+       "largest_account_share": 0.17003142614746716,
+       "top_ten_accounts_share": 0.44627845109176806
+      }
+     }
+    },
+    "perp_trade_rows": 47843554,
+    "rows_dropped_null_account": 0,
+    "rows_dropped_zero_account": 0,
+    "rows_with_equal_account_ids": 0,
+    "sentinels": {
+     "ask_account_id": {
+      "list": [
+       {
+        "rank": 1,
+        "share": 0.07702013525165793
+       },
+       {
+        "rank": 2,
+        "share": 0.039567399194466196
+       },
+       {
+        "rank": 3,
+        "share": 0.03665204303175303
+       },
+       {
+        "rank": 4,
+        "share": 0.0280160834205586
+       },
+       {
+        "rank": 5,
+        "share": 0.01752390719134285
+       },
+       {
+        "rank": 6,
+        "share": 0.013123084459820857
+       },
+       {
+        "rank": 7,
+        "share": 0.012212972305527302
+       },
+       {
+        "rank": 8,
+        "share": 0.011218355559455303
+       },
+       {
+        "rank": 9,
+        "share": 0.01111819577617499
+       },
+       {
+        "rank": 10,
+        "share": 0.01054399094181005
+       },
+       {
+        "rank": 11,
+        "share": 0.00973736190250415
+       }
+      ],
+      "repeated_sentinel_share": 0.26673352903507125
+     },
+     "bid_account_id": {
+      "list": [
+       {
+        "rank": 1,
+        "share": 0.08453412553758026
+       },
+       {
+        "rank": 2,
+        "share": 0.039008222507884764
+       },
+       {
+        "rank": 3,
+        "share": 0.035163671160382444
+       },
+       {
+        "rank": 4,
+        "share": 0.02684932227233788
+       },
+       {
+        "rank": 5,
+        "share": 0.017431689961828506
+       },
+       {
+        "rank": 6,
+        "share": 0.01337371383405171
+       },
+       {
+        "rank": 7,
+        "share": 0.012439941230118481
+       },
+       {
+        "rank": 8,
+        "share": 0.011180377611579608
+       },
+       {
+        "rank": 9,
+        "share": 0.01081140418623583
+       },
+       {
+        "rank": 10,
+        "share": 0.010483376715701346
+       },
+       {
+        "rank": 11,
+        "share": 0.009803264197304406
+       }
+      ],
+      "repeated_sentinel_share": 0.2710791092150052
+     }
+    }
+   },
+   "2026-05": {
+    "ask_account_id": {
+     "most_repeated_value_share": 0.06143021468955996,
+     "null_share": 0.0,
+     "zero_share": 0.0
+    },
+    "bid_account_id": {
+     "most_repeated_value_share": 0.041334640233357055,
+     "null_share": 0.0,
+     "zero_share": 0.0
+    },
+    "class_concentration": {
+     "maker": {
+      "P": {
+       "accounts": 1657,
+       "fills": 38745373,
+       "largest_account_share": 0.10736562014772706,
+       "top_ten_accounts_share": 0.4688645273849861
+      },
+      "PLUS": {
+       "accounts": 86,
+       "fills": 258939,
+       "largest_account_share": 0.7583484913435211,
+       "top_ten_accounts_share": 0.9866493652945288
+      },
+      "Z": {
+       "accounts": 7119,
+       "fills": 4285916,
+       "largest_account_share": 0.05061111790338402,
+       "top_ten_accounts_share": 0.25548517516442226
+      }
+     },
+     "taker": {
+      "P": {
+       "accounts": 2728,
+       "fills": 3989689,
+       "largest_account_share": 0.08979622221180648,
+       "top_ten_accounts_share": 0.4213318381457803
+      },
+      "PLUS": {
+       "accounts": 215,
+       "fills": 411528,
+       "largest_account_share": 0.023638731750937968,
+       "top_ten_accounts_share": 0.13027546120798586
+      },
+      "Z": {
+       "accounts": 42299,
+       "fills": 38889011,
+       "largest_account_share": 0.044954678842308436,
+       "top_ten_accounts_share": 0.1634696752766482
+      }
+     }
+    },
+    "coverage": 1.0,
+    "coverage_rows": 43290228,
+    "fee_value_concentration": {
+     "maker": {
+      "0": {
+       "accounts": 7119,
+       "fills": 4285916,
+       "largest_account_share": 0.05061111790338402,
+       "top_ten_accounts_share": 0.25548517516442226
+      },
+      "28": {
+       "accounts": 142,
+       "fills": 27370632,
+       "largest_account_share": 0.10822044591443851,
+       "top_ten_accounts_share": 0.5410965665681376
+      },
+      "30": {
+       "accounts": 4,
+       "fills": 168343,
+       "largest_account_share": 0.7842915951361209,
+       "top_ten_accounts_share": 1.0
+      },
+      "32": {
+       "accounts": 51,
+       "fills": 2034431,
+       "largest_account_share": 0.18096067155877982,
+       "top_ten_accounts_share": 0.8899957776891917
+      },
+      "34": {
+       "accounts": 81,
+       "fills": 1875010,
+       "largest_account_share": 0.21914869787361135,
+       "top_ten_accounts_share": 0.9238910725809463
+      },
+      "36": {
+       "accounts": 42,
+       "fills": 1048484,
+       "largest_account_share": 0.7555041374021921,
+       "top_ten_accounts_share": 0.9930881157938509
+      },
+      "38": {
+       "accounts": 69,
+       "fills": 4311614,
+       "largest_account_share": 0.9648175833922054,
+       "top_ten_accounts_share": 0.9982041527836212
+      },
+      "39": {
+       "accounts": 110,
+       "fills": 250858,
+       "largest_account_share": 0.16141402705913305,
+       "top_ten_accounts_share": 0.8388291383970214
+      },
+      "40": {
+       "accounts": 1267,
+       "fills": 1686001,
+       "largest_account_share": 0.10915592576754106,
+       "top_ten_accounts_share": 0.5292849766993021
+      },
+      "50": {
+       "accounts": 86,
+       "fills": 258939,
+       "largest_account_share": 0.7583484913435211,
+       "top_ten_accounts_share": 0.9866493652945288
+      }
+     },
+     "taker": {
+      "0": {
+       "accounts": 42299,
+       "fills": 38889011,
+       "largest_account_share": 0.044954678842308436,
+       "top_ten_accounts_share": 0.1634696752766482
+      },
+      "196": {
+       "accounts": 147,
+       "fills": 1943713,
+       "largest_account_share": 0.18431682043593883,
+       "top_ten_accounts_share": 0.748852325420471
+      },
+      "210": {
+       "accounts": 6,
+       "fills": 85602,
+       "largest_account_share": 0.9406322282189669,
+       "top_ten_accounts_share": 1.0
+      },
+      "224": {
+       "accounts": 58,
+       "fills": 352233,
+       "largest_account_share": 0.09523809523809523,
+       "top_ten_accounts_share": 0.7281515360570986
+      },
+      "238": {
+       "accounts": 80,
+       "fills": 131999,
+       "largest_account_share": 0.3399798483321843,
+       "top_ten_accounts_share": 0.907105356858764
+      },
+      "252": {
+       "accounts": 48,
+       "fills": 107037,
+       "largest_account_share": 0.545045171295907,
+       "top_ten_accounts_share": 0.9714678101964741
+      },
+      "266": {
+       "accounts": 83,
+       "fills": 140160,
+       "largest_account_share": 0.6832548515981736,
+       "top_ten_accounts_share": 0.9410316780821918
+      },
+      "273": {
+       "accounts": 160,
+       "fills": 68534,
+       "largest_account_share": 0.24738086205387108,
+       "top_ten_accounts_share": 0.7270260016925906
+      },
+      "280": {
+       "accounts": 2262,
+       "fills": 1160411,
+       "largest_account_share": 0.2034710115640062,
+       "top_ten_accounts_share": 0.5030777888179274
+      },
+      "50": {
+       "accounts": 215,
+       "fills": 411528,
+       "largest_account_share": 0.023638731750937968,
+       "top_ten_accounts_share": 0.13027546120798586
+      }
+     }
+    },
+    "perp_trade_rows": 43290228,
+    "rows_dropped_null_account": 0,
+    "rows_dropped_zero_account": 0,
+    "rows_with_equal_account_ids": 0,
+    "sentinels": {
+     "ask_account_id": {
+      "list": [
+       {
+        "rank": 1,
+        "share": 0.06143021468955996
+       },
+       {
+        "rank": 2,
+        "share": 0.04037516272725568
+       },
+       {
+        "rank": 3,
+        "share": 0.027610896389827284
+       },
+       {
+        "rank": 4,
+        "share": 0.02161212918536719
+       },
+       {
+        "rank": 5,
+        "share": 0.021085844130920264
+       },
+       {
+        "rank": 6,
+        "share": 0.02029622020008765
+       },
+       {
+        "rank": 7,
+        "share": 0.020191577646576496
+       },
+       {
+        "rank": 8,
+        "share": 0.01414483194683105
+       },
+       {
+        "rank": 9,
+        "share": 0.011935973171589672
+       },
+       {
+        "rank": 10,
+        "share": 0.011762631511203868
+       },
+       {
+        "rank": 11,
+        "share": 0.009070799996710574
+       }
+      ],
+      "repeated_sentinel_share": 0.2595162815959297
+     },
+     "bid_account_id": {
+      "list": [
+       {
+        "rank": 1,
+        "share": 0.041334640233357055
+       },
+       {
+        "rank": 2,
+        "share": 0.034663550397563164
+       },
+       {
+        "rank": 3,
+        "share": 0.025510560951538534
+       },
+       {
+        "rank": 4,
+        "share": 0.022487661649645274
+       },
+       {
+        "rank": 5,
+        "share": 0.021244863852414916
+       },
+       {
+        "rank": 6,
+        "share": 0.02102194980354458
+       },
+       {
+        "rank": 7,
+        "share": 0.020192663341944053
+       },
+       {
+        "rank": 8,
+        "share": 0.014149983224851576
+       },
+       {
+        "rank": 9,
+        "share": 0.011963392754595795
+       },
+       {
+        "rank": 10,
+        "share": 0.01129201721922093
+       },
+       {
+        "rank": 11,
+        "share": 0.01010680747627386
+       }
+      ],
+      "repeated_sentinel_share": 0.23396809090494972
+     }
+    }
+   },
+   "2026-06": {
+    "ask_account_id": {
+     "most_repeated_value_share": 0.05508266759419746,
+     "null_share": 0.0,
+     "zero_share": 0.0
+    },
+    "bid_account_id": {
+     "most_repeated_value_share": 0.04887752333415315,
+     "null_share": 0.0,
+     "zero_share": 0.0
+    },
+    "class_concentration": {
+     "maker": {
+      "P": {
+       "accounts": 1774,
+       "fills": 41433868,
+       "largest_account_share": 0.12020741100010263,
+       "top_ten_accounts_share": 0.5214437860351343
+      },
+      "PLUS": {
+       "accounts": 306,
+       "fills": 1506366,
+       "largest_account_share": 0.1381038871031343,
+       "top_ten_accounts_share": 0.2222766578640251
+      },
+      "Z": {
+       "accounts": 8123,
+       "fills": 4969047,
+       "largest_account_share": 0.08961376296098628,
+       "top_ten_accounts_share": 0.29716261488369905
+      }
+     },
+     "taker": {
+      "P": {
+       "accounts": 2959,
+       "fills": 5521181,
+       "largest_account_share": 0.09560834901083663,
+       "top_ten_accounts_share": 0.4924576825139404
+      },
+      "PLUS": {
+       "accounts": 379,
+       "fills": 3671273,
+       "largest_account_share": 0.010532041610634785,
+       "top_ten_accounts_share": 0.10134250435748036
+      },
+      "Z": {
+       "accounts": 39455,
+       "fills": 38716827,
+       "largest_account_share": 0.06590793196973502,
+       "top_ten_accounts_share": 0.20203181939470402
+      }
+     }
+    },
+    "coverage": 1.0,
+    "coverage_rows": 47909281,
+    "fee_value_concentration": {
+     "maker": {
+      "0": {
+       "accounts": 8123,
+       "fills": 4969047,
+       "largest_account_share": 0.08961376296098628,
+       "top_ten_accounts_share": 0.29716261488369905
+      },
+      "28": {
+       "accounts": 104,
+       "fills": 29507205,
+       "largest_account_share": 0.11460905904168152,
+       "top_ten_accounts_share": 0.58530674118406
+      },
+      "30": {
+       "accounts": 7,
+       "fills": 199211,
+       "largest_account_share": 0.8360582497954431,
+       "top_ten_accounts_share": 1.0
+      },
+      "32": {
+       "accounts": 25,
+       "fills": 2093731,
+       "largest_account_share": 0.171744125678036,
+       "top_ten_accounts_share": 0.9936897337814647
+      },
+      "34": {
+       "accounts": 67,
+       "fills": 996682,
+       "largest_account_share": 0.20738309711623165,
+       "top_ten_accounts_share": 0.914124063643168
+      },
+      "36": {
+       "accounts": 55,
+       "fills": 1021421,
+       "largest_account_share": 0.723532216392653,
+       "top_ten_accounts_share": 0.9883622913568451
+      },
+      "38": {
+       "accounts": 78,
+       "fills": 5288907,
+       "largest_account_share": 0.941717825630135,
+       "top_ten_accounts_share": 0.9895675987496093
+      },
+      "39": {
+       "accounts": 90,
+       "fills": 157836,
+       "largest_account_share": 0.24250487848146177,
+       "top_ten_accounts_share": 0.9059403431409818
+      },
+      "40": {
+       "accounts": 1414,
+       "fills": 2168875,
+       "largest_account_share": 0.07804276410581523,
+       "top_ten_accounts_share": 0.44354607803584806
+      },
+      "50": {
+       "accounts": 306,
+       "fills": 1506366,
+       "largest_account_share": 0.1381038871031343,
+       "top_ten_accounts_share": 0.2222766578640251
+      }
+     },
+     "taker": {
+      "0": {
+       "accounts": 39455,
+       "fills": 38716827,
+       "largest_account_share": 0.06590793196973502,
+       "top_ten_accounts_share": 0.20203181939470402
+      },
+      "196": {
+       "accounts": 100,
+       "fills": 3276317,
+       "largest_account_share": 0.161117193482804,
+       "top_ten_accounts_share": 0.7963161073852133
+      },
+      "210": {
+       "accounts": 10,
+       "fills": 126917,
+       "largest_account_share": 0.8768959241078815,
+       "top_ten_accounts_share": 1.0
+      },
+      "224": {
+       "accounts": 39,
+       "fills": 437162,
+       "largest_account_share": 0.0940635279370119,
+       "top_ten_accounts_share": 0.754386245831065
+      },
+      "238": {
+       "accounts": 74,
+       "fills": 119535,
+       "largest_account_share": 0.38464048186723554,
+       "top_ten_accounts_share": 0.8812565357426695
+      },
+      "252": {
+       "accounts": 61,
+       "fills": 104066,
+       "largest_account_share": 0.6023773374589203,
+       "top_ten_accounts_share": 0.949186093440701
+      },
+      "266": {
+       "accounts": 99,
+       "fills": 139650,
+       "largest_account_share": 0.4485284640171858,
+       "top_ten_accounts_share": 0.9330970282849982
+      },
+      "273": {
+       "accounts": 130,
+       "fills": 76778,
+       "largest_account_share": 0.2633306415900388,
+       "top_ten_accounts_share": 0.8008804605485946
+      },
+      "280": {
+       "accounts": 2522,
+       "fills": 1240756,
+       "largest_account_share": 0.16082533552124673,
+       "top_ten_accounts_share": 0.40830267997898056
+      },
+      "50": {
+       "accounts": 379,
+       "fills": 3671273,
+       "largest_account_share": 0.010532041610634785,
+       "top_ten_accounts_share": 0.10134250435748036
+      }
+     }
+    },
+    "perp_trade_rows": 47909281,
+    "rows_dropped_null_account": 0,
+    "rows_dropped_zero_account": 0,
+    "rows_with_equal_account_ids": 0,
+    "sentinels": {
+     "ask_account_id": {
+      "list": [
+       {
+        "rank": 1,
+        "share": 0.05508266759419746
+       },
+       {
+        "rank": 2,
+        "share": 0.042707299239159946
+       },
+       {
+        "rank": 3,
+        "share": 0.03336931731453035
+       },
+       {
+        "rank": 4,
+        "share": 0.032004487815210585
+       },
+       {
+        "rank": 5,
+        "share": 0.026631040444960966
+       },
+       {
+        "rank": 6,
+        "share": 0.0234449771851095
+       },
+       {
+        "rank": 7,
+        "share": 0.022007719130662805
+       },
+       {
+        "rank": 8,
+        "share": 0.020779835957045568
+       },
+       {
+        "rank": 9,
+        "share": 0.014708841069854503
+       },
+       {
+        "rank": 10,
+        "share": 0.013468162880590924
+       },
+       {
+        "rank": 11,
+        "share": 0.011018825350353307
+       },
+       {
+        "rank": 12,
+        "share": 0.010107519668266363
+       }
+      ],
+      "repeated_sentinel_share": 0.30533069364994225
+     },
+     "bid_account_id": {
+      "list": [
+       {
+        "rank": 1,
+        "share": 0.04887752333415315
+       },
+       {
+        "rank": 2,
+        "share": 0.038898266914087064
+       },
+       {
+        "rank": 3,
+        "share": 0.031017935752364976
+       },
+       {
+        "rank": 4,
+        "share": 0.02930165034202872
+       },
+       {
+        "rank": 5,
+        "share": 0.02663099869939605
+       },
+       {
+        "rank": 6,
+        "share": 0.022339700735646607
+       },
+       {
+        "rank": 7,
+        "share": 0.019230929389234624
+       },
+       {
+        "rank": 8,
+        "share": 0.01898068560035372
+       },
+       {
+        "rank": 9,
+        "share": 0.013612873881367579
+       },
+       {
+        "rank": 10,
+        "share": 0.013467995898331265
+       },
+       {
+        "rank": 11,
+        "share": 0.00971147949392102
+       },
+       {
+        "rank": 12,
+        "share": 0.00909162047328575
+       }
+      ],
+      "repeated_sentinel_share": 0.2811616605141705
+     }
+    }
+   }
+  },
+  "clock_column": "transaction_time",
+  "clock_unit": "us",
+  "days_missing": [],
+  "days_read": 530,
+  "days_requested": 530,
+  "first_day_read": "2025-01-17",
+  "last_day_read": "2026-06-30",
+  "print_filter": {
+   "rows_by_market_type": {
+    "perp": 1110532023,
+    "spot": 26149180
+   },
+   "rows_dropped_market": 26149180,
+   "rows_dropped_null_account": {},
+   "rows_dropped_null_account_total": 0,
+   "rows_dropped_zero_account": {},
+   "rows_dropped_zero_account_total": 0,
+   "rows_equal_accounts": 0,
+   "rows_kept": 1109320758,
+   "rows_not_trade": 1211265,
+   "rows_read": 1136681203
+  },
+  "prints_without_side": 0,
+  "sets_sha256": "1323c89b16e457bcab9f1d6469b75626c5620474d0ed1c70d64730b90d3cb923",
+  "span_first": "2025-06-30"
+ },
+ "stage": "A",
+ "study": "horizon-zf1"
+}

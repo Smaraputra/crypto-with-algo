@@ -302,7 +302,7 @@ export const RESEARCH_CATALOG: readonly ResearchEntry[] = [
     trials: {
       count: 0,
       label: 'No trials added because F1-1d is the fund7 h7 cell from Round 2',
-      source: { path: 'scripts/research/ledger.ts', line: 44, match: 'adds none' },
+      source: { path: 'scripts/research/ledger.ts', line: 49, match: 'adds none' },
     },
     labHypotheses: ['F1-1d'],
     symbols: [
@@ -660,7 +660,7 @@ export const RESEARCH_CATALOG: readonly ResearchEntry[] = [
     trials: {
       count: 10,
       label: 'Ten candidate preview configurations (5 signals x 2 holds)',
-      source: { path: 'scripts/research/ledger.ts', line: 42, match: 'trials: 10' },
+      source: { path: 'scripts/research/ledger.ts', line: 47, match: 'trials: 10' },
     },
   },
   {
@@ -1450,7 +1450,7 @@ export const RESEARCH_CATALOG: readonly ResearchEntry[] = [
       count: 18,
       label: '18 fast-state variants (F1 and F2 across V1 to V4 on T80D and PC90D, plus V2 on STFD)',
       ledgerAfter: 4535,
-      source: { path: 'scripts/research/ledger.ts', line: 187 },
+      source: { path: 'scripts/research/ledger.ts', line: 192 },
     },
   },
   {
@@ -1522,7 +1522,7 @@ export const RESEARCH_CATALOG: readonly ResearchEntry[] = [
       count: 1,
       label: 'One frozen rule tested once on 2024-07-01 to 2026-07-01 (14 prior scouted cells descriptive)',
       ledgerAfter: 2423,
-      source: { path: 'scripts/research/ledger.ts', line: 131 },
+      source: { path: 'scripts/research/ledger.ts', line: 136 },
     },
   },
   {
@@ -1676,61 +1676,61 @@ export const RESEARCH_CATALOG: readonly ResearchEntry[] = [
         date: '2026-10-29',
         label: 'Phase 4 calibration controls (52 control runs)',
         outcome: 'Recorded control suite outside alpha-bearing trials.',
-        source: { path: 'scripts/research/ledger.ts', line: 61 },
+        source: { path: 'scripts/research/ledger.ts', line: 66 },
       },
       {
         date: '2026-10-29',
         label: 'Phase 4 native re-tests (6 rules)',
         outcome: 'Recorded 6 alpha-bearing native re-tests.',
-        source: { path: 'scripts/research/ledger.ts', line: 68 },
+        source: { path: 'scripts/research/ledger.ts', line: 73 },
       },
       {
         date: '2026-11-02',
         label: 'Phase 4 calibration controls re-run at C4 (52 control runs)',
         outcome: 'Re-ran control suite after a code fix under method lock M.',
-        source: { path: 'scripts/research/ledger.ts', line: 75 },
+        source: { path: 'scripts/research/ledger.ts', line: 80 },
       },
       {
         date: '2026-11-02',
         label: 'Phase 4 native re-tests at C4 (6 rules)',
         outcome: 'Completed remaining re-test budget.',
-        source: { path: 'scripts/research/ledger.ts', line: 82 },
+        source: { path: 'scripts/research/ledger.ts', line: 87 },
       },
       {
         date: '2026-11-04',
         label: 'Phase 5 family A directional run (45 configurations)',
         outcome: '0 of 45 configurations reached items 1 to 3.',
-        source: { path: 'scripts/research/ledger.ts', line: 89 },
+        source: { path: 'scripts/research/ledger.ts', line: 94 },
       },
       {
         date: '2026-11-04',
         label: 'Phase 5 family C volatility forecast run (9 configurations)',
         outcome: 'Selected C_LHAR-X_1h as the single family C finalist.',
-        source: { path: 'scripts/research/ledger.ts', line: 96 },
+        source: { path: 'scripts/research/ledger.ts', line: 101 },
       },
       {
         date: '2026-11-04',
         label: 'Phase 5 family C no-refit twin run for C_LHAR-X_1h',
         outcome: 'Descriptive refit comparison run on development data.',
-        source: { path: 'scripts/research/ledger.ts', line: 103 },
+        source: { path: 'scripts/research/ledger.ts', line: 108 },
       },
       {
         date: '2026-11-05',
         label: 'Phase 5 family D directional run (9 configurations)',
         outcome: '0 of 9 configurations reached items 1 to 3.',
-        source: { path: 'scripts/research/ledger.ts', line: 110 },
+        source: { path: 'scripts/research/ledger.ts', line: 115 },
       },
       {
         date: '2026-11-06',
         label: 'Phase 5 family B directional run (15 of 18 declared configurations)',
         outcome: '0 of 15 configurations reached items 1 to 3; 0 finalists.',
-        source: { path: 'scripts/research/ledger.ts', line: 116 },
+        source: { path: 'scripts/research/ledger.ts', line: 121 },
       },
       {
         date: '2026-11-06',
         label: 'Phase 5 family B Tier B noise mini-control (8 controls)',
         outcome: 'Recorded Tier B control runs outside alpha-bearing trials.',
-        source: { path: 'scripts/research/ledger.ts', line: 123 },
+        source: { path: 'scripts/research/ledger.ts', line: 128 },
       },
       {
         date: '2026-11-06',
