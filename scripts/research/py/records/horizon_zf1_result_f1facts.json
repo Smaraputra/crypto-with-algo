@@ -1,0 +1,12 @@
+{
+ "f1": {
+  "code_signature_record_exists": true,
+  "head": "4ead6ceedf7d528c631961e1da621659b7ffef73",
+  "lock_digest": "6bc714d87ed9fc1e3845d6b1f4c41181b6846db132139b007b209260c9b875ca"
+ },
+ "mark_sha256": "5251ed424026c054379ce928e9d3d8863495c2dedfc2212d2db1b94bd7da96ca",
+ "mark_utc": "2026-12-21T04:33:21Z",
+ "read_utc": "2026-12-21T04:37:18Z",
+ "ref": "refs/remotes/origin/main",
+ "study": "horizon-zf1"
+}

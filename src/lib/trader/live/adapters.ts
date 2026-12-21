@@ -278,6 +278,7 @@ export function venuePort(args: {
 
       return {
         t,
+        readT: args.now(),
         positions: activePositions,
         openOrders: openOrders.map((o) => ({
           symbol: o.symbol,

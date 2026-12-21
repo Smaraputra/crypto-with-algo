@@ -35,6 +35,7 @@ const testTheme: ChartTheme = {
   volume: '#555555',
   text: '#ffffff',
   mutedText: '#778899',
+  ink2: '#555555',
   line: '#334455',
   accentLine: '#ffbb00',
 };

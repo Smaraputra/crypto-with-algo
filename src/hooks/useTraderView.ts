@@ -1,6 +1,6 @@
 'use client';
 
-import { useQuery, type UseQueryResult } from '@tanstack/react-query';
+import { keepPreviousData, useQuery, type UseQueryResult } from '@tanstack/react-query';
 import { fetchJson } from '@/lib/fetch-json';
 import type { TraderView } from '@/lib/trader/web/views';
 
@@ -12,7 +12,8 @@ import type { TraderView } from '@/lib/trader/web/views';
 export function useTraderView<T>(
   view: TraderView,
   params: Record<string, string>,
-  initialData?: T
+  initialData?: T,
+  options?: { staleTime?: number; refetchInterval?: number }
 ): UseQueryResult<T> {
   return useQuery<T>({
     queryKey: ['traderView', view, params],
@@ -23,8 +24,15 @@ export function useTraderView<T>(
       return body.data;
     },
     initialData,
-    refetchInterval: 30_000,
+    // Server-rendered data stamps its update at the server's nowMs, so server and client print the same time.
+    initialDataUpdatedAt:
+      typeof (initialData as { nowMs?: unknown } | undefined)?.nowMs === 'number'
+        ? (initialData as { nowMs?: unknown }).nowMs as number
+        : undefined,
+    // A parameter change (another version, another page) keeps the old rows up until the new data arrives.
+    placeholderData: keepPreviousData,
+    refetchInterval: options?.refetchInterval ?? 30_000,
     refetchIntervalInBackground: false,
-    staleTime: 15_000,
+    staleTime: options?.staleTime ?? 15_000,
   });
 }

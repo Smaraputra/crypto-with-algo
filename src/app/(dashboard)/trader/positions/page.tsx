@@ -1,9 +1,10 @@
 import type { Metadata } from 'next';
 import { notFound, redirect } from 'next/navigation';
+import React, { Suspense } from 'react';
 import { requireAdmin } from '@/lib/admin-auth';
-import { connectDB } from '@/lib/mongodb';
-import { buildView, ViewParamError, type PositionsData } from '@/lib/trader/web/views';
-import { TraderPositionsScreen } from '@/components/trader-v2';
+import { parseBook, parsePage, parseVersion, ViewParamError } from '@/lib/trader/web/views';
+import { TraderScreenSkeleton } from '@/components/trader-v2';
+import { PositionsSection } from '../_sections';
 
 export const dynamic = 'force-dynamic';
 export const metadata: Metadata = { title: 'Positions | Trader | CryptoWithAlgo' };
@@ -26,28 +27,21 @@ export default async function PositionsPage(props: PositionsPageProps) {
   const status = firstParam(sp.status);
   const symbol = firstParam(sp.symbol);
   const version = firstParam(sp.version);
+  const page = firstParam(sp.page);
 
-  const initialFilters = { book, status, symbol, version };
-
-  const params = new URLSearchParams();
-  if (book) params.set('book', book);
-  if (status) params.set('status', status);
-  if (symbol) params.set('symbol', symbol);
-  if (version) params.set('version', version);
-
-  await connectDB();
-
-  let data: PositionsData;
   try {
-    data = (await buildView('positions', params)) as PositionsData;
+    parseBook(book || null);
+    if (status !== '' && status !== 'open' && status !== 'closed') throw new ViewParamError('status must be open or closed');
+    parseVersion(version || null);
+    parsePage(page || null);
   } catch (err) {
-    if (err instanceof ViewParamError) {
-      notFound();
-    }
+    if (err instanceof ViewParamError) notFound();
     throw err;
   }
 
-  // The screen compares its version with this one to reuse the server data, so give it the effective version.
-  const effectiveFilters = { ...initialFilters, version: initialFilters.version || String(data.selection.version) };
-  return <TraderPositionsScreen initialData={data} initialFilters={effectiveFilters} />;
+  return (
+    <Suspense fallback={<TraderScreenSkeleton title="Positions" nav="positions" />}>
+      <PositionsSection book={book} status={status} symbol={symbol} version={version} page={page} />
+    </Suspense>
+  );
 }

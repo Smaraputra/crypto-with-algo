@@ -4,7 +4,7 @@ import { LAB_FORWARD_V1_LOCK } from './lab-forward-v1';
 import { LEDGER, ledgerTotal } from './ledger';
 
 describe('ledger', () => {
-  it('returns the running total, 4537 after the horizon-v1 lock', () => {
+  it('returns the running total, 4537 after the horizon-zf1 measurement (0 trials)', () => {
     expect(ledgerTotal()).toBe(4537);
   });
 
@@ -34,6 +34,7 @@ describe('ledger', () => {
     expect(ledgerTotal('fast-state-v1')).toBe(4535);
     expect(ledgerTotal('horizon-v1')).toBe(4536);
     expect(ledgerTotal('horizon-v1-flag')).toBe(4537);
+    expect(ledgerTotal('horizon-zf1')).toBe(4537);
   });
 
   it('matches baseline trials to LAB_FORWARD_V1_LOCK.ledgerAfter', () => {
@@ -50,7 +51,12 @@ describe('ledger', () => {
       expect(entry.id.trim().length).toBeGreaterThan(0);
       expect(entry.date).toMatch(/^\d{4}-\d{2}-\d{2}$/);
       expect(Number.isInteger(entry.trials)).toBe(true);
-      expect(entry.trials).toBeGreaterThan(0);
+      if (entry.kind === 'measurement') {
+        expect(entry.trials).toBe(0);
+      } else {
+        expect(entry.kind).toBeUndefined();
+        expect(entry.trials).toBeGreaterThan(0);
+      }
       expect(entry.source.trim().length).toBeGreaterThan(0);
     }
   });

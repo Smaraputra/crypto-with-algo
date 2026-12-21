@@ -1,0 +1,2481 @@
+{
+ "LINE": 0.1,
+ "SHARE": 0.17497600930423018,
+ "S_ref": 0.5715069191350133,
+ "anchor_sha256": "08b59157345437b4fe29a8ccbeac1bbf9c652b138b313e0f9a7b37cea81a438b",
+ "clipped": {
+  "M": {
+   "P": 1359,
+   "Z": 1755
+  },
+  "T": {
+   "P": 146,
+   "Z": 2237
+  }
+ },
+ "excluded_months": [
+  "2025-01",
+  "2025-02",
+  "2025-03",
+  "2025-04",
+  "2025-05",
+  "2025-06",
+  "2025-07",
+  "2025-08",
+  "2025-09",
+  "2025-10",
+  "2025-11",
+  "2025-12"
+ ],
+ "git_head": "e64fa54ee557d4b6ea396e8e46c028da1ee98bdd",
+ "git_head_note": "HORIZON_GIT_HEAD is attested by the environment, not verified here: the lock digest is the check of the code",
+ "git_head_source": "attested by environment",
+ "jumps": {
+  "count": 0,
+  "list": []
+ },
+ "legs": {
+  "M": {
+   "clauses": {
+    "failed": [],
+    "x": {
+     "applied": true,
+     "figure": 20,
+     "held": true
+    },
+    "y": {
+     "applied": true,
+     "figure": [
+      {
+       "float": 0.0172639882775303,
+       "n/d": "25001/1448159"
+      },
+      {
+       "float": 0.015962990033684087,
+       "n/d": "2148937/134619955"
+      },
+      {
+       "float": 0.0013009982438462139,
+       "n/d": "253631037972/194951099412845"
+      }
+     ],
+     "held": true
+    },
+    "z": {
+     "applied": true,
+     "figure": 7.010901992931987,
+     "held": true
+    }
+   },
+   "estimate": {
+    "hi": -0.5832084213680617,
+    "lo": -0.8596905314959995,
+    "n": 20,
+    "r": 0.5174981298530493,
+    "r_plus": 0.5174981298530493,
+    "sd": 0.1432573045625894,
+    "se": 0.05680889730422358,
+    "t": 2.433440211374971,
+    "theta": -0.7214494764320306
+   },
+   "harm": {
+    "h": 0.7214494764320306,
+    "h_hi": 0.8596905314959995,
+    "h_hi_over_s_ref": 1.5042521843780259,
+    "h_lo": 0.5832084213680617,
+    "h_lo_over_s_ref": 1.0204748216360335,
+    "h_over_s_ref": 1.2623635030070297
+   },
+   "recovery_applied": 7.010901992931987,
+   "verdict": {
+    "failed_clauses": [],
+    "form": null,
+    "kill_line_contains_zero": false,
+    "outcome": "FAIL"
+   }
+  },
+  "T": {
+   "clauses": {
+    "failed": [],
+    "x": {
+     "applied": true,
+     "figure": 20,
+     "held": true
+    },
+    "y": {
+     "applied": true,
+     "figure": [
+      {
+       "float": 0.027920112567378485,
+       "n/d": "3773770/135163137"
+      },
+      {
+       "float": 0.02336566977499447,
+       "n/d": "161593/6915830"
+      },
+      {
+       "float": 0.004554442792384017,
+       "n/d": "4257334981859/934765277758710"
+      }
+     ],
+     "held": true
+    },
+    "z": {
+     "applied": true,
+     "figure": 4.038514176111263,
+     "held": true
+    }
+   },
+   "estimate": {
+    "hi": -0.0352621593127293,
+    "lo": -0.5824338387042742,
+    "n": 20,
+    "r": 0.6646241021653964,
+    "r_plus": 0.6646241021653964,
+    "sd": 0.22568140027740022,
+    "se": 0.11242759876199622,
+    "t": 2.433440211374971,
+    "theta": -0.3088479990085018
+   },
+   "harm": {
+    "h": -0.3088479990085018,
+    "h_hi": -0.0352621593127293,
+    "h_hi_over_s_ref": -0.06170031915991369,
+    "h_lo": -0.5824338387042742,
+    "h_lo_over_s_ref": -1.0191194878021759,
+    "h_over_s_ref": -0.5404099034810448
+   },
+   "recovery_applied": 4.038514176111263,
+   "verdict": {
+    "failed_clauses": [],
+    "form": null,
+    "kill_line_contains_zero": false,
+    "outcome": "PASS"
+   }
+  }
+ },
+ "lock_digest": "e852d1d9dc79de5c27485fb056bfec051706307c11c0743a76348bd055dced34",
+ "outside_eligible": {
+  "M": 92401291,
+  "T": 92781928
+ },
+ "recovery": {
+  "RECOVERY_M": 7.010901992931987,
+  "RECOVERY_M_BES": 7.010901992931987,
+  "RECOVERY_T": 4.038514176111263,
+  "RECOVERY_T_BES": 4.038514176111263
+ },
+ "registered_legs": [
+  "M",
+  "T"
+ ],
+ "reported": {
+  "caveats": [
+   "(i) the reference is a proxy from prints. The dry run measures how much of a planted move it recovers under synthetic prices, so a line read with that factor is a plant-equivalent size under setting N and not a true size, and real stale-print error can differ by class and move a difference either way, more so on thinner markets",
+   "(ii) the classes are fills labelled by their fee value and are different traders, so a difference is a fact about those fills and not proof of what the hold alone costs",
+   "(iii) the holds on the dates of the span are taken from copies of the venue's documentation in the Internet Archive, dated by the pages' edit stamps, the launch time the page announced and the archive's capture times, not by a record of the venue's deployment (section 5)",
+   "(iv) inside a week the verdict weights two-class minutes by fills, mostly of the largest markets, the weeks count equally, and it is no market's own verdict",
+   "(v) the spread is a proxy from trades whose level against a quoted spread was never checked, and the line is a share of that proxy bounded by the floor and the cap",
+   "(vi) the verdict covers the clipped units in usable two-class minutes. A unit with no defined reference is left out, and if missing or stale references relate to harm differently in the two classes, the sign of a difference can change, even with every week complete.",
+   "(vii) one leg's cost moves the other leg's estimate. On synthetic prices in the dry run a taker-side plant moved leg M by about 0.56 of its effect on leg T, and a maker-side plant moved leg T by about -0.07 of its effect on leg M. A FAIL in both legs does not tell maker-side from taker-side cost, and a maker cost pulls leg T toward PASS. On that ratio an M FAIL beside a T PASS is not explained by this leak, which would need `h_T` of about 0.18 or more.",
+   "No figure here is the return of a trading rule."
+  ],
+  "legs": {
+   "M": {
+    "BTC, ETH and SOL alone": {
+     "bps": {
+      "h": 0.5716423551569895,
+      "h_hi": 0.6254079698763699,
+      "h_lo": 0.517876740437609,
+      "hi": -0.517876740437609,
+      "left_out": 0,
+      "lo": -0.6254079698763699,
+      "r": -0.12554059606110876,
+      "r_plus": 0.0,
+      "reasons": {},
+      "sd": 0.09880955266755273,
+      "se": 0.022094487659099358,
+      "theta": -0.5716423551569895,
+      "weeks_used": 20,
+      "x_held": true
+     },
+     "scaled bps": {
+      "h": 0.7214494764320306,
+      "h_hi": 0.8596905314959995,
+      "h_lo": 0.5832084213680617,
+      "hi": -0.5832084213680617,
+      "left_out": 0,
+      "lo": -0.8596905314959995,
+      "r": 0.5174981298530493,
+      "r_plus": 0.5174981298530493,
+      "reasons": {},
+      "sd": 0.1432573045625894,
+      "se": 0.05680889730422358,
+      "theta": -0.7214494764320306,
+      "weeks_used": 20,
+      "x_held": true
+     }
+    },
+    "PLUS against Z": {
+     "h": 0.2485079061456586,
+     "h_hi": 0.9117702281236575,
+     "h_lo": -0.41475441583234024,
+     "hi": 0.41475441583234024,
+     "left_out": 11,
+     "lo": -0.9117702281236575,
+     "r": 0.006881426544043183,
+     "r_plus": 0.006881426544043183,
+     "reasons": {},
+     "sd": 0.7181988864630331,
+     "se": 0.24105274725864986,
+     "theta": -0.2485079061456586,
+     "weeks_used": 9,
+     "x_held": false
+    },
+    "all other eligible markets alone": {
+     "h": "n/a",
+     "h_hi": "n/a",
+     "h_lo": "n/a",
+     "hi": "n/a",
+     "left_out": 20,
+     "lo": "n/a",
+     "r": "n/a",
+     "r_plus": "n/a",
+     "reasons": {
+      "h": "too few weeks",
+      "h_hi": "too few weeks",
+      "h_lo": "too few weeks",
+      "hi": "too few weeks",
+      "lo": "too few weeks",
+      "r": "too few weeks",
+      "r_plus": "too few weeks",
+      "sd": "too few weeks",
+      "se": "too few weeks",
+      "theta": "too few weeks"
+     },
+     "sd": "n/a",
+     "se": "n/a",
+     "theta": "n/a",
+     "weeks_used": 0,
+     "x_held": false
+    },
+    "all other perps": {
+     "h": "n/a",
+     "h_hi": "n/a",
+     "h_lo": "n/a",
+     "hi": "n/a",
+     "left_out": 20,
+     "lo": "n/a",
+     "r": "n/a",
+     "r_plus": "n/a",
+     "reasons": {
+      "h": "too few weeks",
+      "h_hi": "too few weeks",
+      "h_lo": "too few weeks",
+      "hi": "too few weeks",
+      "lo": "too few weeks",
+      "r": "too few weeks",
+      "r_plus": "too few weeks",
+      "sd": "too few weeks",
+      "se": "too few weeks",
+      "theta": "too few weeks"
+     },
+     "sd": "n/a",
+     "se": "n/a",
+     "theta": "n/a",
+     "weeks_used": 0,
+     "x_held": false
+    },
+    "by maker class crossed with taker class": {
+     "taker class P": {
+      "h": 1.4347073499854892,
+      "h_hi": 1.7451490847467634,
+      "h_lo": 1.124265615224215,
+      "hi": -1.124265615224215,
+      "left_out": 0,
+      "lo": -1.7451490847467634,
+      "r": 0.6374267886254495,
+      "r_plus": 0.6374267886254495,
+      "reasons": {},
+      "sd": 0.2684672598678393,
+      "se": 0.12757319177604318,
+      "theta": -1.4347073499854892,
+      "weeks_used": 20,
+      "x_held": true
+     },
+     "taker class Z": {
+      "h": 0.5263200238266437,
+      "h_hi": 0.5891503937127829,
+      "h_lo": 0.4634896539405045,
+      "hi": -0.4634896539405045,
+      "left_out": 0,
+      "lo": -0.5891503937127829,
+      "r": 0.3861858843449099,
+      "r_plus": 0.3861858843449099,
+      "reasons": {},
+      "sd": 0.07683721826409531,
+      "se": 0.025819565893767327,
+      "theta": -0.5263200238266437,
+      "weeks_used": 20,
+      "x_held": true
+     }
+    },
+    "by month": {
+     "2026-02": {
+      "h": 0.7734156953420829,
+      "h_hi": 1.3856512449309526,
+      "h_lo": 0.16118014575321304,
+      "hi": -0.16118014575321304,
+      "left_out": 17,
+      "lo": -1.3856512449309526,
+      "r": -0.45423550796004203,
+      "r_plus": 0.0,
+      "reasons": {},
+      "sd": 0.1708886077496962,
+      "se": 0.09866258368572747,
+      "theta": -0.7734156953420829,
+      "weeks_used": 3,
+      "x_held": false
+     },
+     "2026-03": {
+      "h": 0.8683010521545528,
+      "h_hi": 0.9612292820507403,
+      "h_lo": 0.7753728222583652,
+      "hi": -0.7753728222583652,
+      "left_out": 14,
+      "lo": -0.9612292820507403,
+      "r": -0.23620110538907418,
+      "r_plus": 0.0,
+      "reasons": {},
+      "sd": 0.07195678091992283,
+      "se": 0.029376232797841215,
+      "theta": -0.8683010521545528,
+      "weeks_used": 6,
+      "x_held": false
+     },
+     "2026-04": {
+      "h": 0.7962026811679492,
+      "h_hi": 0.8305786345125084,
+      "h_lo": 0.7618267278233901,
+      "hi": -0.7618267278233901,
+      "left_out": 15,
+      "lo": -0.8305786345125084,
+      "r": -0.7202177415624544,
+      "r_plus": 0.0,
+      "reasons": {},
+      "sd": 0.02199085598463142,
+      "se": 0.009834609773008785,
+      "theta": -0.7962026811679492,
+      "weeks_used": 5,
+      "x_held": false
+     },
+     "2026-05": {
+      "h": 0.6077481801210903,
+      "h_hi": 0.7926080680550265,
+      "h_lo": 0.4228882921871541,
+      "hi": -0.4228882921871541,
+      "left_out": 15,
+      "lo": -0.7926080680550265,
+      "r": 0.19410042191515436,
+      "r_plus": 0.19410042191515436,
+      "reasons": {},
+      "sd": 0.09715163343430183,
+      "se": 0.05288652920516455,
+      "theta": -0.6077481801210903,
+      "weeks_used": 5,
+      "x_held": false
+     },
+     "2026-06": {
+      "h": 0.5939757429287957,
+      "h_hi": 0.8287704726711205,
+      "h_lo": 0.359181013186471,
+      "hi": -0.359181013186471,
+      "left_out": 16,
+      "lo": -0.8287704726711205,
+      "r": -0.29523892555112025,
+      "r_plus": 0.0,
+      "reasons": {},
+      "sd": 0.11243518294182087,
+      "se": 0.05621759147091043,
+      "theta": -0.5939757429287957,
+      "weeks_used": 4,
+      "x_held": false
+     }
+    },
+    "by size band": {
+     "1,000 to 10,000 USD": {
+      "h": 1.4324955188244304,
+      "h_hi": 1.8415737580431064,
+      "h_lo": 1.0234172796057543,
+      "hi": -1.0234172796057543,
+      "left_out": 0,
+      "lo": -1.8415737580431064,
+      "r": 0.572246181598356,
+      "r_plus": 0.572246181598356,
+      "reasons": {},
+      "sd": 0.39213659070677354,
+      "se": 0.16810696120926424,
+      "theta": -1.4324955188244304,
+      "weeks_used": 20,
+      "x_held": true
+     },
+     "10,000 to 100,000 USD": {
+      "h": 1.9554256142373638,
+      "h_hi": 2.7334219958184107,
+      "h_lo": 1.1774292326563172,
+      "hi": -1.1774292326563172,
+      "left_out": 0,
+      "lo": -2.7334219958184107,
+      "r": 0.6600022037831162,
+      "r_plus": 0.6600022037831162,
+      "reasons": {},
+      "sd": 0.6470764786174111,
+      "se": 0.31971049789690703,
+      "theta": -1.9554256142373638,
+      "weeks_used": 20,
+      "x_held": true
+     },
+     "100,000 USD and above": {
+      "h": 3.4602347789062677,
+      "h_hi": 4.3436947348347905,
+      "h_lo": 2.576774822977745,
+      "hi": -2.576774822977745,
+      "left_out": 0,
+      "lo": -4.3436947348347905,
+      "r": 0.4088922805500337,
+      "r_plus": 0.4088922805500337,
+      "reasons": {},
+      "sd": 1.0516606095598855,
+      "se": 0.3630497892649436,
+      "theta": -3.4602347789062677,
+      "weeks_used": 20,
+      "x_held": true
+     },
+     "no_usd": 0,
+     "under 1,000 USD": {
+      "h": 0.6026780636617362,
+      "h_hi": 0.6972226290336606,
+      "h_lo": 0.5081334982898117,
+      "hi": -0.5081334982898117,
+      "left_out": 0,
+      "lo": -0.6972226290336606,
+      "r": 0.4476658891061777,
+      "r_plus": 0.4476658891061777,
+      "reasons": {},
+      "sd": 0.10732419733258397,
+      "se": 0.03885222448859912,
+      "theta": -0.6026780636617362,
+      "weeks_used": 20,
+      "x_held": true
+     }
+    },
+    "crypto perps": {
+     "h": 0.7214494764320306,
+     "h_hi": 0.8596905314959995,
+     "h_lo": 0.5832084213680617,
+     "hi": -0.5832084213680617,
+     "left_out": 0,
+     "lo": -0.8596905314959995,
+     "r": 0.5174981298530493,
+     "r_plus": 0.5174981298530493,
+     "reasons": {},
+     "sd": 0.1432573045625894,
+     "se": 0.05680889730422358,
+     "theta": -0.7214494764320306,
+     "weeks_used": 20,
+     "x_held": true
+    },
+    "eligible markets by week": [
+     {
+      "markets": 3,
+      "week_start": "2026-02-09"
+     },
+     {
+      "markets": 2,
+      "week_start": "2026-02-16"
+     },
+     {
+      "markets": 2,
+      "week_start": "2026-02-23"
+     },
+     {
+      "markets": 2,
+      "week_start": "2026-03-02"
+     },
+     {
+      "markets": 3,
+      "week_start": "2026-03-09"
+     },
+     {
+      "markets": 3,
+      "week_start": "2026-03-16"
+     },
+     {
+      "markets": 3,
+      "week_start": "2026-03-23"
+     },
+     {
+      "markets": 2,
+      "week_start": "2026-03-30"
+     },
+     {
+      "markets": 2,
+      "week_start": "2026-04-06"
+     },
+     {
+      "markets": 2,
+      "week_start": "2026-04-13"
+     },
+     {
+      "markets": 2,
+      "week_start": "2026-04-20"
+     },
+     {
+      "markets": 2,
+      "week_start": "2026-04-27"
+     },
+     {
+      "markets": 2,
+      "week_start": "2026-05-04"
+     },
+     {
+      "markets": 2,
+      "week_start": "2026-05-11"
+     },
+     {
+      "markets": 2,
+      "week_start": "2026-05-18"
+     },
+     {
+      "markets": 2,
+      "week_start": "2026-05-25"
+     },
+     {
+      "markets": 2,
+      "week_start": "2026-06-01"
+     },
+     {
+      "markets": 2,
+      "week_start": "2026-06-08"
+     },
+     {
+      "markets": 1,
+      "week_start": "2026-06-15"
+     },
+     {
+      "markets": 2,
+      "week_start": "2026-06-22"
+     }
+    ],
+    "equal weight per market": {
+     "h": 0.7001849483412379,
+     "h_hi": 0.8170741983356702,
+     "h_lo": 0.5832956983468056,
+     "hi": -0.5832956983468056,
+     "left_out": 0,
+     "lo": -0.8170741983356702,
+     "r": 0.5347974494063072,
+     "r_plus": 0.5347974494063072,
+     "reasons": {},
+     "sd": 0.1182672228420622,
+     "se": 0.04803456828240138,
+     "theta": -0.7001849483412379,
+     "weeks_used": 20,
+     "x_held": true
+    },
+    "in plain basis points": {
+     "h": 0.5716423551569895,
+     "h_hi": 0.6254079698763699,
+     "h_lo": 0.517876740437609,
+     "hi": -0.517876740437609,
+     "left_out": 0,
+     "lo": -0.6254079698763699,
+     "r": -0.12554059606110876,
+     "r_plus": 0.0,
+     "reasons": {},
+     "sd": 0.09880955266755273,
+     "se": 0.022094487659099358,
+     "theta": -0.5716423551569895,
+     "weeks_used": 20,
+     "x_held": true
+    },
+    "leg M at 100 ms": {
+     "h": 0.07880950827064352,
+     "h_hi": 0.14848579368743714,
+     "h_lo": 0.009133222853849918,
+     "hi": -0.009133222853849918,
+     "left_out": 0,
+     "lo": -0.14848579368743714,
+     "r": 0.5632795577764382,
+     "r_plus": 0.5632795577764382,
+     "reasons": {},
+     "sd": 0.06768037294333748,
+     "se": 0.02863283227222759,
+     "theta": -0.07880950827064352,
+     "weeks_used": 20,
+     "x_held": true
+    },
+    "leg M at 30 s": {
+     "h": 0.914395723314583,
+     "h_hi": 1.1059564691548036,
+     "h_lo": 0.7228349774743623,
+     "hi": -0.7228349774743623,
+     "left_out": 0,
+     "lo": -1.1059564691548036,
+     "r": 0.39472529843804327,
+     "r_plus": 0.39472529843804327,
+     "reasons": {},
+     "sd": 0.23191709304397673,
+     "se": 0.07872013659706183,
+     "theta": -0.914395723314583,
+     "weeks_used": 20,
+     "x_held": true
+    },
+    "leg M at 5 s": {
+     "h": 0.9476634221905542,
+     "h_hi": 1.200282517982655,
+     "h_lo": 0.6950443263984533,
+     "hi": -0.6950443263984533,
+     "left_out": 0,
+     "lo": -1.200282517982655,
+     "r": 0.6461256142423651,
+     "r_plus": 0.6461256142423651,
+     "reasons": {},
+     "sd": 0.21525516040750095,
+     "se": 0.10381150710473513,
+     "theta": -0.9476634221905542,
+     "weeks_used": 20,
+     "x_held": true
+    },
+    "level by class": {
+     "ADV": {
+      "mean": {
+       "h": "n/a",
+       "h_hi": "n/a",
+       "h_lo": "n/a",
+       "hi": "n/a",
+       "left_out": 20,
+       "lo": "n/a",
+       "r": "n/a",
+       "r_plus": "n/a",
+       "reasons": {
+        "h": "too few weeks",
+        "h_hi": "too few weeks",
+        "h_lo": "too few weeks",
+        "hi": "too few weeks",
+        "lo": "too few weeks",
+        "r": "too few weeks",
+        "r_plus": "too few weeks",
+        "sd": "too few weeks",
+        "se": "too few weeks",
+        "theta": "too few weeks"
+       },
+       "sd": "n/a",
+       "se": "n/a",
+       "theta": "n/a",
+       "weeks_used": 0,
+       "x_held": false
+      },
+      "median": "n/a",
+      "reasons": {
+       "median": "empty"
+      },
+      "units": 0
+     },
+     "OTHER": {
+      "mean": {
+       "h": "n/a",
+       "h_hi": "n/a",
+       "h_lo": "n/a",
+       "hi": "n/a",
+       "left_out": 20,
+       "lo": "n/a",
+       "r": "n/a",
+       "r_plus": "n/a",
+       "reasons": {
+        "h": "too few weeks",
+        "h_hi": "too few weeks",
+        "h_lo": "too few weeks",
+        "hi": "too few weeks",
+        "lo": "too few weeks",
+        "r": "too few weeks",
+        "r_plus": "too few weeks",
+        "sd": "too few weeks",
+        "se": "too few weeks",
+        "theta": "too few weeks"
+       },
+       "sd": "n/a",
+       "se": "n/a",
+       "theta": "n/a",
+       "weeks_used": 0,
+       "x_held": false
+      },
+      "median": "n/a",
+      "reasons": {
+       "median": "empty"
+      },
+      "units": 0
+     },
+     "P": {
+      "mean": {
+       "h": 0.16896179437921996,
+       "h_hi": 0.20533960313014554,
+       "h_lo": 0.13258398562829438,
+       "hi": 0.20533960313014554,
+       "left_out": 0,
+       "lo": 0.13258398562829438,
+       "r": 0.08854150004457413,
+       "r_plus": 0.08854150004457413,
+       "reasons": {},
+       "sd": 0.061175398519268225,
+       "se": 0.01494912781537828,
+       "theta": 0.16896179437921996,
+       "weeks_used": 20,
+       "x_held": true
+      },
+      "median": 0.16499999999999915,
+      "reasons": {},
+      "units": 134619955
+     },
+     "PLUS": {
+      "mean": {
+       "h": -0.6693837370773009,
+       "h_hi": 0.5560548795193477,
+       "h_lo": -1.8948223536739497,
+       "hi": 0.5560548795193477,
+       "left_out": 11,
+       "lo": -1.8948223536739497,
+       "r": -0.011526567869201969,
+       "r_plus": 0.0,
+       "reasons": {},
+       "sd": 1.3361018800820414,
+       "se": 0.4453672933606805,
+       "theta": -0.6693837370773009,
+       "weeks_used": 9,
+       "x_held": false
+      },
+      "median": 0.005000000000002558,
+      "reasons": {},
+      "units": 1131463
+     },
+     "Z": {
+      "mean": {
+       "h": -0.38490552872412,
+       "h_hi": -0.3313444014620269,
+       "h_lo": -0.43846665598621304,
+       "hi": -0.3313444014620269,
+       "left_out": 0,
+       "lo": -0.43846665598621304,
+       "r": 0.08533502354053123,
+       "r_plus": 0.08533502354053123,
+       "reasons": {},
+       "sd": 0.09036352047123432,
+       "se": 0.02201045540865347,
+       "theta": -0.38490552872412,
+       "weeks_used": 20,
+       "x_held": true
+      },
+      "median": 0.005000000000002558,
+      "reasons": {},
+      "units": 10137113
+     }
+    },
+    "line in bps of the twenty markets with the most weight": [
+     {
+      "line_bps": 0.06887287515161634,
+      "market_id": 1,
+      "reasons": {},
+      "share": 0.611836884460813,
+      "symbol": "BTC"
+     },
+     {
+      "line_bps": 0.09915246600732706,
+      "market_id": 0,
+      "reasons": {},
+      "share": 0.364852084304058,
+      "symbol": "ETH"
+     },
+     {
+      "line_bps": 0.14336161153428728,
+      "market_id": 2,
+      "reasons": {},
+      "share": 0.023311031235128996,
+      "symbol": "SOL"
+     }
+    ],
+    "market-weeks at the floor and at the cap": {
+     "at_cap": 0,
+     "at_floor": 6,
+     "reasons": {},
+     "share_cap": 0.0,
+     "share_floor": 0.1829531540354207,
+     "weight_cap": 0.0,
+     "weight_floor": 1543424.1372044077
+    },
+    "markets at or above their own line": {
+     "at_or_above": 3,
+     "na_count": 0
+    },
+    "mean share of the week weight by market": [
+     {
+      "market_id": 1,
+      "share": 0.6270171836557293,
+      "symbol": "BTC"
+     },
+     {
+      "market_id": 0,
+      "share": 0.3499793352447104,
+      "symbol": "ETH"
+     },
+     {
+      "market_id": 2,
+      "share": 0.023003481099560193,
+      "symbol": "SOL"
+     }
+    ],
+    "one market left out": {
+     "highest": 0.7483461803101787,
+     "lowest": 0.6825656451236661,
+     "markets": 3,
+     "na_count": 0,
+     "reasons": {}
+    },
+    "share of BTC and ETH together by week": [
+     {
+      "share": 0.9474890564191313,
+      "week_start": "2026-02-09"
+     },
+     {
+      "share": 1.0,
+      "week_start": "2026-02-16"
+     },
+     {
+      "share": 1.0,
+      "week_start": "2026-02-23"
+     },
+     {
+      "share": 1.0,
+      "week_start": "2026-03-02"
+     },
+     {
+      "share": 0.8667849976661597,
+      "week_start": "2026-03-09"
+     },
+     {
+      "share": 0.866313263379147,
+      "week_start": "2026-03-16"
+     },
+     {
+      "share": 0.859343060544358,
+      "week_start": "2026-03-23"
+     },
+     {
+      "share": 1.0,
+      "week_start": "2026-03-30"
+     },
+     {
+      "share": 1.0,
+      "week_start": "2026-04-06"
+     },
+     {
+      "share": 1.0,
+      "week_start": "2026-04-13"
+     },
+     {
+      "share": 1.0,
+      "week_start": "2026-04-20"
+     },
+     {
+      "share": 1.0,
+      "week_start": "2026-04-27"
+     },
+     {
+      "share": 1.0,
+      "week_start": "2026-05-04"
+     },
+     {
+      "share": 1.0,
+      "week_start": "2026-05-11"
+     },
+     {
+      "share": 1.0,
+      "week_start": "2026-05-18"
+     },
+     {
+      "share": 1.0,
+      "week_start": "2026-05-25"
+     },
+     {
+      "share": 1.0,
+      "week_start": "2026-06-01"
+     },
+     {
+      "share": 1.0,
+      "week_start": "2026-06-08"
+     },
+     {
+      "share": 1.0,
+      "week_start": "2026-06-15"
+     },
+     {
+      "share": 1.0,
+      "week_start": "2026-06-22"
+     }
+    ],
+    "share of the pooled weight by market": [
+     {
+      "market_id": 1,
+      "share": 0.611836884460813,
+      "symbol": "BTC"
+     },
+     {
+      "market_id": 0,
+      "share": 0.364852084304058,
+      "symbol": "ETH"
+     },
+     {
+      "market_id": 2,
+      "share": 0.023311031235128996,
+      "symbol": "SOL"
+     }
+    ],
+    "share of units held by the ten largest accounts": {
+     "ADV": "n/a",
+     "OTHER": "n/a",
+     "P": 0.520972979080256,
+     "PLUS": 0.12764359064326453,
+     "Z": 0.24469511191204044,
+     "reasons": {
+      "ADV": "empty",
+      "OTHER": "empty"
+     }
+    },
+    "ten markets with the most weight": [
+     {
+      "at_or_above_line": true,
+      "h": 0.6983862025153645,
+      "h_bps": 0.4626526901731875,
+      "h_hi": 0.9081876778183602,
+      "h_hi_part": 1.5891105556393257,
+      "h_lo": 0.48858472721236884,
+      "h_lo_part": 0.854906057746162,
+      "h_part": 1.222008306692744,
+      "line_bps": 0.06887287515161634,
+      "market_id": 1,
+      "reasons": {},
+      "share": 0.611836884460813,
+      "symbol": "BTC"
+     },
+     {
+      "at_or_above_line": true,
+      "h": 0.7962075962360149,
+      "h_bps": 0.8009436110800522,
+      "h_hi": 0.9702606403281977,
+      "h_hi_part": 1.6977233482959504,
+      "h_lo": 0.6221545521438321,
+      "h_lo_part": 1.0886212070458832,
+      "h_part": 1.3931722776709168,
+      "line_bps": 0.09915246600732706,
+      "market_id": 0,
+      "reasons": {},
+      "share": 0.364852084304058,
+      "symbol": "ETH"
+     },
+     {
+      "at_or_above_line": true,
+      "h": 0.3878379037785116,
+      "h_bps": 0.5520325172422212,
+      "h_hi": 0.5515309905684117,
+      "h_hi_part": 0.9650469173726969,
+      "h_lo": 0.22414481698861147,
+      "h_lo_part": 0.39219965582894245,
+      "h_part": 0.6786232866008196,
+      "line_bps": 0.14336161153428728,
+      "market_id": 2,
+      "reasons": {},
+      "share": 0.023311031235128996,
+      "symbol": "SOL"
+     }
+    ],
+    "usd_note": "C1 found rows whose `usdc_amount` differs from size times price: 30,672 rows on 155 days to 2026-06-30, 23,779 of them on 2025-10-10 (0.38% of that day), and 1,885 rows on 70 days inside the judged weeks (fold manifest `rows_size_price_mismatch`). The run reads no size and cannot tell those rows apart, so view (a) and the size bands use `usdc_amount` as recorded",
+    "weighted by USD": {
+     "h": 1.867217126416341,
+     "h_hi": 2.5670821123505823,
+     "h_lo": 1.1673521404821,
+     "hi": -1.1673521404821,
+     "left_out": 0,
+     "lo": -2.5670821123505823,
+     "no_usd": 0,
+     "r": 0.6479358656883907,
+     "r_plus": 0.6479358656883907,
+     "reasons": {},
+     "sd": 0.5944965290753103,
+     "se": 0.2876031154013006,
+     "theta": -1.867217126416341,
+     "usd_not_finite": 0,
+     "weeks_used": 20,
+     "x_held": true
+    },
+    "without 2025-10-10": {
+     "h": 0.7214494764320306,
+     "h_hi": 0.8596905314959995,
+     "h_lo": 0.5832084213680617,
+     "hi": -0.5832084213680617,
+     "left_out": 0,
+     "lo": -0.8596905314959995,
+     "r": 0.5174981298530493,
+     "r_plus": 0.5174981298530493,
+     "reasons": {},
+     "sd": 0.1432573045625894,
+     "se": 0.05680889730422358,
+     "theta": -0.7214494764320306,
+     "weeks_used": 20,
+     "x_held": true
+    },
+    "without the largest account of each class": {
+     "h": 0.8652718471450663,
+     "h_hi": 1.0443504119000613,
+     "h_lo": 0.6861932823900715,
+     "hi": -0.6861932823900715,
+     "left_out": 0,
+     "lo": -1.0443504119000613,
+     "r": 0.5272119194803128,
+     "r_plus": 0.5272119194803128,
+     "reasons": {},
+     "sd": 0.18311399156855632,
+     "se": 0.07359069843503975,
+     "theta": -0.8652718471450663,
+     "weeks_used": 20,
+     "x_held": true
+    }
+   },
+   "T": {
+    "BTC, ETH and SOL alone": {
+     "bps": {
+      "h": -0.2818176380560573,
+      "h_hi": -0.08466234546492318,
+      "h_lo": -0.47897293064719143,
+      "hi": -0.08466234546492318,
+      "left_out": 0,
+      "lo": -0.47897293064719143,
+      "r": 0.6465920384520443,
+      "r_plus": 0.6465920384520443,
+      "reasons": {},
+      "sd": 0.16786026971143017,
+      "se": 0.08101916441979691,
+      "theta": -0.2818176380560573,
+      "weeks_used": 20,
+      "x_held": true
+     },
+     "scaled bps": {
+      "h": -0.3088479990085018,
+      "h_hi": -0.0352621593127293,
+      "h_lo": -0.5824338387042742,
+      "hi": -0.0352621593127293,
+      "left_out": 0,
+      "lo": -0.5824338387042742,
+      "r": 0.6646241021653964,
+      "r_plus": 0.6646241021653964,
+      "reasons": {},
+      "sd": 0.22568140027740022,
+      "se": 0.11242759876199622,
+      "theta": -0.3088479990085018,
+      "weeks_used": 20,
+      "x_held": true
+     }
+    },
+    "PLUS against Z": {
+     "h": 0.07649042316945838,
+     "h_hi": 1.0839130826215495,
+     "h_lo": -0.9309322362826328,
+     "hi": 1.0839130826215495,
+     "holds_us": {
+      "PLUS": 300000,
+      "Z": 300000
+     },
+     "left_out": 11,
+     "lo": -0.9309322362826328,
+     "r": 0.060106291074603455,
+     "r_plus": 0.060106291074603455,
+     "reasons": {},
+     "same_hold": true,
+     "sd": 1.034247294912351,
+     "se": 0.3661326622433969,
+     "theta": 0.07649042316945838,
+     "weeks_used": 9,
+     "x_held": false
+    },
+    "all other eligible markets alone": {
+     "h": "n/a",
+     "h_hi": "n/a",
+     "h_lo": "n/a",
+     "hi": "n/a",
+     "left_out": 20,
+     "lo": "n/a",
+     "r": "n/a",
+     "r_plus": "n/a",
+     "reasons": {
+      "h": "too few weeks",
+      "h_hi": "too few weeks",
+      "h_lo": "too few weeks",
+      "hi": "too few weeks",
+      "lo": "too few weeks",
+      "r": "too few weeks",
+      "r_plus": "too few weeks",
+      "sd": "too few weeks",
+      "se": "too few weeks",
+      "theta": "too few weeks"
+     },
+     "sd": "n/a",
+     "se": "n/a",
+     "theta": "n/a",
+     "weeks_used": 0,
+     "x_held": false
+    },
+    "all other perps": {
+     "h": "n/a",
+     "h_hi": "n/a",
+     "h_lo": "n/a",
+     "hi": "n/a",
+     "left_out": 20,
+     "lo": "n/a",
+     "r": "n/a",
+     "r_plus": "n/a",
+     "reasons": {
+      "h": "too few weeks",
+      "h_hi": "too few weeks",
+      "h_lo": "too few weeks",
+      "hi": "too few weeks",
+      "lo": "too few weeks",
+      "r": "too few weeks",
+      "r_plus": "too few weeks",
+      "sd": "too few weeks",
+      "se": "too few weeks",
+      "theta": "too few weeks"
+     },
+     "sd": "n/a",
+     "se": "n/a",
+     "theta": "n/a",
+     "weeks_used": 0,
+     "x_held": false
+    },
+    "both classes at 140 ms": {
+     "h": -0.40862217116661104,
+     "h_hi": -0.11530546099241601,
+     "h_lo": -0.7019388813408061,
+     "hi": -0.11530546099241601,
+     "left_out": 0,
+     "lo": -0.7019388813408061,
+     "r": 0.6689017032673009,
+     "r_plus": 0.6689017032673009,
+     "reasons": {},
+     "sd": 0.24010113731985525,
+     "se": 0.12053581953774889,
+     "theta": -0.40862217116661104,
+     "weeks_used": 20,
+     "x_held": true
+    },
+    "both classes at 300 ms": {
+     "h": -0.4482669967887863,
+     "h_hi": -0.12952481851854453,
+     "h_lo": -0.767009175059028,
+     "hi": -0.12952481851854453,
+     "left_out": 0,
+     "lo": -0.767009175059028,
+     "r": 0.6619999981472441,
+     "r_plus": 0.6619999981472441,
+     "reasons": {},
+     "sd": 0.2641658634513398,
+     "se": 0.13098418312490295,
+     "theta": -0.4482669967887863,
+     "weeks_used": 20,
+     "x_held": true
+    },
+    "by month": {
+     "2026-02": {
+      "h": -0.1962604991646623,
+      "h_hi": 0.1527383809353491,
+      "h_lo": -0.5452593792646737,
+      "hi": 0.1527383809353491,
+      "left_out": 17,
+      "lo": -0.5452593792646737,
+      "r": -0.6664850933221163,
+      "r_plus": 0.0,
+      "reasons": {},
+      "sd": 0.09741337752527386,
+      "se": 0.056241639736887505,
+      "theta": -0.1962604991646623,
+      "weeks_used": 3,
+      "x_held": false
+     },
+     "2026-03": {
+      "h": -0.4278265529911874,
+      "h_hi": -0.08027103782827522,
+      "h_lo": -0.7753820681540995,
+      "hi": -0.08027103782827522,
+      "left_out": 14,
+      "lo": -0.7753820681540995,
+      "r": 0.2944308072640516,
+      "r_plus": 0.2944308072640516,
+      "reasons": {},
+      "sd": 0.19869119912892794,
+      "se": 0.10986835469700693,
+      "theta": -0.4278265529911874,
+      "weeks_used": 6,
+      "x_held": false
+     },
+     "2026-04": {
+      "h": -0.5097879961110634,
+      "h_hi": -0.11725125201245029,
+      "h_lo": -0.9023247402096766,
+      "hi": -0.11725125201245029,
+      "left_out": 15,
+      "lo": -0.9023247402096766,
+      "r": 0.2865067821672143,
+      "r_plus": 0.2865067821672143,
+      "reasons": {},
+      "sd": 0.18700644901101934,
+      "se": 0.11230076039151618,
+      "theta": -0.5097879961110634,
+      "weeks_used": 5,
+      "x_held": false
+     },
+     "2026-05": {
+      "h": -0.4840015256710342,
+      "h_hi": 0.36527926044885967,
+      "h_lo": -1.333282311790928,
+      "hi": 0.36527926044885967,
+      "left_out": 15,
+      "lo": -1.333282311790928,
+      "r": 0.2005576613723994,
+      "r_plus": 0.2005576613723994,
+      "reasons": {},
+      "sd": 0.4433439054259661,
+      "se": 0.2429705740953734,
+      "theta": -0.4840015256710342,
+      "weeks_used": 5,
+      "x_held": false
+     },
+     "2026-06": {
+      "h": -0.036278650586327635,
+      "h_hi": 0.13316859387727537,
+      "h_lo": -0.2057258950499306,
+      "hi": 0.13316859387727537,
+      "left_out": 16,
+      "lo": -0.2057258950499306,
+      "r": -0.07961900386732478,
+      "r_plus": 0.0,
+      "reasons": {},
+      "sd": 0.08114250243675002,
+      "se": 0.04057125121837501,
+      "theta": -0.036278650586327635,
+      "weeks_used": 4,
+      "x_held": false
+     }
+    },
+    "by size band": {
+     "1,000 to 10,000 USD": {
+      "h": -0.7607305444564155,
+      "h_hi": -0.5421592486161266,
+      "h_lo": -0.9793018402967044,
+      "hi": -0.5421592486161266,
+      "left_out": 0,
+      "lo": -0.9793018402967044,
+      "r": 0.4114872235153375,
+      "r_plus": 0.4114872235153375,
+      "reasons": {},
+      "sd": 0.25937428496600023,
+      "se": 0.08981987509641305,
+      "theta": -0.7607305444564155,
+      "weeks_used": 20,
+      "x_held": true
+     },
+     "10,000 to 100,000 USD": {
+      "h": -0.25343081654761207,
+      "h_hi": 0.10057377306173082,
+      "h_lo": -0.6074354061569549,
+      "hi": 0.10057377306173082,
+      "left_out": 0,
+      "lo": -0.6074354061569549,
+      "r": 0.5915461026927062,
+      "r_plus": 0.5915461026927062,
+      "reasons": {},
+      "sd": 0.32958324135931255,
+      "se": 0.14547494857468435,
+      "theta": -0.25343081654761207,
+      "weeks_used": 20,
+      "x_held": true
+     },
+     "100,000 USD and above": {
+      "h": 0.5361451228437139,
+      "h_hi": 1.1488163187123486,
+      "h_lo": -0.07652607302492087,
+      "hi": 1.1488163187123486,
+      "left_out": 0,
+      "lo": -0.07652607302492087,
+      "r": 0.1991639856733553,
+      "r_plus": 0.1991639856733553,
+      "reasons": {},
+      "sd": 0.9201408032748515,
+      "se": 0.25177162479880943,
+      "theta": 0.5361451228437139,
+      "weeks_used": 20,
+      "x_held": true
+     },
+     "no_usd": 0,
+     "under 1,000 USD": {
+      "h": -0.20088292994053042,
+      "h_hi": 0.10856258587096557,
+      "h_lo": -0.5103284457520264,
+      "hi": 0.10856258587096557,
+      "left_out": 0,
+      "lo": -0.5103284457520264,
+      "r": 0.6868262162918497,
+      "r_plus": 0.6868262162918497,
+      "reasons": {},
+      "sd": 0.24503946742914423,
+      "se": 0.12716380470948552,
+      "theta": -0.20088292994053042,
+      "weeks_used": 20,
+      "x_held": true
+     }
+    },
+    "class Z alone against zero": {
+     "h": 0.5717992406962353,
+     "h_hi": 0.6416476474545002,
+     "h_lo": 0.5019508339379705,
+     "hi": 0.6416476474545002,
+     "left_out": 0,
+     "lo": 0.5019508339379705,
+     "r": 0.1877021328031788,
+     "r_plus": 0.1877021328031788,
+     "reasons": {},
+     "sd": 0.10615848454141552,
+     "se": 0.02870356396338102,
+     "theta": 0.5717992406962353,
+     "weeks_used": 20,
+     "x_held": true
+    },
+    "class Z at 600 ms": {
+     "h": 0.6057072733540606,
+     "h_hi": 0.6817016440647946,
+     "h_lo": 0.5297129026433266,
+     "hi": 0.6817016440647946,
+     "left_out": 0,
+     "lo": 0.5297129026433266,
+     "r": 0.18741060629264758,
+     "r_plus": 0.18741060629264758,
+     "reasons": {},
+     "sd": 0.11553427766191887,
+     "se": 0.031229191642146326,
+     "theta": 0.6057072733540606,
+     "weeks_used": 20,
+     "x_held": true
+    },
+    "crypto perps": {
+     "h": -0.3088479990085018,
+     "h_hi": -0.0352621593127293,
+     "h_lo": -0.5824338387042742,
+     "hi": -0.0352621593127293,
+     "left_out": 0,
+     "lo": -0.5824338387042742,
+     "r": 0.6646241021653964,
+     "r_plus": 0.6646241021653964,
+     "reasons": {},
+     "sd": 0.22568140027740022,
+     "se": 0.11242759876199622,
+     "theta": -0.3088479990085018,
+     "weeks_used": 20,
+     "x_held": true
+    },
+    "eligible markets by week": [
+     {
+      "markets": 3,
+      "week_start": "2026-02-09"
+     },
+     {
+      "markets": 2,
+      "week_start": "2026-02-16"
+     },
+     {
+      "markets": 2,
+      "week_start": "2026-02-23"
+     },
+     {
+      "markets": 2,
+      "week_start": "2026-03-02"
+     },
+     {
+      "markets": 3,
+      "week_start": "2026-03-09"
+     },
+     {
+      "markets": 3,
+      "week_start": "2026-03-16"
+     },
+     {
+      "markets": 3,
+      "week_start": "2026-03-23"
+     },
+     {
+      "markets": 2,
+      "week_start": "2026-03-30"
+     },
+     {
+      "markets": 2,
+      "week_start": "2026-04-06"
+     },
+     {
+      "markets": 2,
+      "week_start": "2026-04-13"
+     },
+     {
+      "markets": 2,
+      "week_start": "2026-04-20"
+     },
+     {
+      "markets": 2,
+      "week_start": "2026-04-27"
+     },
+     {
+      "markets": 2,
+      "week_start": "2026-05-04"
+     },
+     {
+      "markets": 2,
+      "week_start": "2026-05-11"
+     },
+     {
+      "markets": 2,
+      "week_start": "2026-05-18"
+     },
+     {
+      "markets": 2,
+      "week_start": "2026-05-25"
+     },
+     {
+      "markets": 2,
+      "week_start": "2026-06-01"
+     },
+     {
+      "markets": 2,
+      "week_start": "2026-06-08"
+     },
+     {
+      "markets": 1,
+      "week_start": "2026-06-15"
+     },
+     {
+      "markets": 2,
+      "week_start": "2026-06-22"
+     }
+    ],
+    "equal weight per market": {
+     "h": -0.3707930924085006,
+     "h_hi": -0.0804923251598334,
+     "h_lo": -0.6610938596571678,
+     "hi": -0.0804923251598334,
+     "left_out": 0,
+     "lo": -0.6610938596571678,
+     "r": 0.6638688983136922,
+     "r_plus": 0.6638688983136922,
+     "reasons": {},
+     "sd": 0.23979344042781534,
+     "se": 0.11929644537460736,
+     "theta": -0.3707930924085006,
+     "weeks_used": 20,
+     "x_held": true
+    },
+    "in plain basis points": {
+     "h": -0.2818176380560573,
+     "h_hi": -0.08466234546492318,
+     "h_lo": -0.47897293064719143,
+     "hi": -0.08466234546492318,
+     "left_out": 0,
+     "lo": -0.47897293064719143,
+     "r": 0.6465920384520443,
+     "r_plus": 0.6465920384520443,
+     "reasons": {},
+     "sd": 0.16786026971143017,
+     "se": 0.08101916441979691,
+     "theta": -0.2818176380560573,
+     "weeks_used": 20,
+     "x_held": true
+    },
+    "level by class": {
+     "ADV": {
+      "hold_us": 300000,
+      "mean": {
+       "h": "n/a",
+       "h_hi": "n/a",
+       "h_lo": "n/a",
+       "hi": "n/a",
+       "left_out": 20,
+       "lo": "n/a",
+       "r": "n/a",
+       "r_plus": "n/a",
+       "reasons": {
+        "h": "too few weeks",
+        "h_hi": "too few weeks",
+        "h_lo": "too few weeks",
+        "hi": "too few weeks",
+        "lo": "too few weeks",
+        "r": "too few weeks",
+        "r_plus": "too few weeks",
+        "sd": "too few weeks",
+        "se": "too few weeks",
+        "theta": "too few weeks"
+       },
+       "sd": "n/a",
+       "se": "n/a",
+       "theta": "n/a",
+       "weeks_used": 0,
+       "x_held": false
+      },
+      "median": "n/a",
+      "reasons": {
+       "median": "empty"
+      },
+      "units": 0
+     },
+     "OTHER": {
+      "hold_us": 300000,
+      "mean": {
+       "h": "n/a",
+       "h_hi": "n/a",
+       "h_lo": "n/a",
+       "hi": "n/a",
+       "left_out": 20,
+       "lo": "n/a",
+       "r": "n/a",
+       "r_plus": "n/a",
+       "reasons": {
+        "h": "too few weeks",
+        "h_hi": "too few weeks",
+        "h_lo": "too few weeks",
+        "hi": "too few weeks",
+        "lo": "too few weeks",
+        "r": "too few weeks",
+        "r_plus": "too few weeks",
+        "sd": "too few weeks",
+        "se": "too few weeks",
+        "theta": "too few weeks"
+       },
+       "sd": "n/a",
+       "se": "n/a",
+       "theta": "n/a",
+       "weeks_used": 0,
+       "x_held": false
+      },
+      "median": "n/a",
+      "reasons": {
+       "median": "empty"
+      },
+      "units": 0
+     },
+     "P": {
+      "hold_note": "class P is taken at the hold of its first-match taker fee value",
+      "hold_us_by_fee": {
+       "196": 140000,
+       "200": 150000,
+       "210": 150000,
+       "224": 160000,
+       "238": 170000,
+       "252": 180000,
+       "266": 190000,
+       "273": 195000,
+       "280": 200000
+      },
+      "mean": {
+       "h": 1.067936414137488,
+       "h_hi": 1.242640300165062,
+       "h_lo": 0.893232528109914,
+       "hi": 1.242640300165062,
+       "left_out": 0,
+       "lo": 0.893232528109914,
+       "r": 0.3479111719909459,
+       "r_plus": 0.3479111719909459,
+       "reasons": {},
+       "sd": 0.22331588997027876,
+       "se": 0.07179296422033757,
+       "theta": 1.067936414137488,
+       "weeks_used": 20,
+       "x_held": true
+      },
+      "median": 0.34499999999999886,
+      "reasons": {},
+      "units": 6915830
+     },
+     "PLUS": {
+      "hold_us": 300000,
+      "mean": {
+       "h": 0.42506659040861144,
+       "h_hi": 1.040099346212108,
+       "h_lo": -0.18996616539488503,
+       "hi": 1.040099346212108,
+       "left_out": 11,
+       "lo": -0.18996616539488503,
+       "r": 0.14722652687390672,
+       "r_plus": 0.14722652687390672,
+       "reasons": {},
+       "sd": 0.5781473116384946,
+       "se": 0.22352443449276616,
+       "theta": 0.42506659040861144,
+       "weeks_used": 9,
+       "x_held": false
+      },
+      "median": 0.2049999999999983,
+      "reasons": {},
+      "units": 3809564
+     },
+     "Z": {
+      "hold_us": 300000,
+      "mean": {
+       "h": 0.5717992406962353,
+       "h_hi": 0.6416476474545002,
+       "h_lo": 0.5019508339379705,
+       "hi": 0.6416476474545002,
+       "left_out": 0,
+       "lo": 0.5019508339379705,
+       "r": 0.1877021328031788,
+       "r_plus": 0.1877021328031788,
+       "reasons": {},
+       "sd": 0.10615848454141552,
+       "se": 0.02870356396338102,
+       "theta": 0.5717992406962353,
+       "weeks_used": 20,
+       "x_held": true
+      },
+      "median": 0.32500000000000284,
+      "reasons": {},
+      "units": 135163137
+     }
+    },
+    "line in bps of the twenty markets with the most weight": [
+     {
+      "line_bps": 0.06887287515161634,
+      "market_id": 1,
+      "reasons": {},
+      "share": 0.6330179951728913,
+      "symbol": "BTC"
+     },
+     {
+      "line_bps": 0.09915246600732706,
+      "market_id": 0,
+      "reasons": {},
+      "share": 0.33182107072106015,
+      "symbol": "ETH"
+     },
+     {
+      "line_bps": 0.14336161153428728,
+      "market_id": 2,
+      "reasons": {},
+      "share": 0.035160934106048744,
+      "symbol": "SOL"
+     }
+    ],
+    "market-weeks at the floor and at the cap": {
+     "at_cap": 0,
+     "at_floor": 6,
+     "reasons": {},
+     "share_cap": 0.0,
+     "share_floor": 0.16866173063254872,
+     "weight_cap": 0.0,
+     "weight_floor": 1006928.3137389685
+    },
+    "markets at or above their own line": {
+     "at_or_above": 0,
+     "na_count": 0
+    },
+    "mean share of the week weight by market": [
+     {
+      "market_id": 1,
+      "share": 0.6288726327174006,
+      "symbol": "BTC"
+     },
+     {
+      "market_id": 0,
+      "share": 0.34888838290278584,
+      "symbol": "ETH"
+     },
+     {
+      "market_id": 2,
+      "share": 0.022238984379813528,
+      "symbol": "SOL"
+     }
+    ],
+    "one market left out": {
+     "highest": -0.12660032086960843,
+     "lowest": -0.6367211492233426,
+     "markets": 3,
+     "na_count": 0,
+     "reasons": {}
+    },
+    "share of BTC and ETH together by week": [
+     {
+      "share": 0.8924976434441212,
+      "week_start": "2026-02-09"
+     },
+     {
+      "share": 1.0,
+      "week_start": "2026-02-16"
+     },
+     {
+      "share": 1.0,
+      "week_start": "2026-02-23"
+     },
+     {
+      "share": 1.0,
+      "week_start": "2026-03-02"
+     },
+     {
+      "share": 0.8824264164620372,
+      "week_start": "2026-03-09"
+     },
+     {
+      "share": 0.8938325730498616,
+      "week_start": "2026-03-16"
+     },
+     {
+      "share": 0.8864636794477092,
+      "week_start": "2026-03-23"
+     },
+     {
+      "share": 1.0,
+      "week_start": "2026-03-30"
+     },
+     {
+      "share": 1.0,
+      "week_start": "2026-04-06"
+     },
+     {
+      "share": 1.0,
+      "week_start": "2026-04-13"
+     },
+     {
+      "share": 1.0,
+      "week_start": "2026-04-20"
+     },
+     {
+      "share": 1.0,
+      "week_start": "2026-04-27"
+     },
+     {
+      "share": 1.0,
+      "week_start": "2026-05-04"
+     },
+     {
+      "share": 1.0,
+      "week_start": "2026-05-11"
+     },
+     {
+      "share": 1.0,
+      "week_start": "2026-05-18"
+     },
+     {
+      "share": 1.0,
+      "week_start": "2026-05-25"
+     },
+     {
+      "share": 1.0,
+      "week_start": "2026-06-01"
+     },
+     {
+      "share": 1.0,
+      "week_start": "2026-06-08"
+     },
+     {
+      "share": 1.0,
+      "week_start": "2026-06-15"
+     },
+     {
+      "share": 1.0,
+      "week_start": "2026-06-22"
+     }
+    ],
+    "share of the pooled weight by market": [
+     {
+      "market_id": 1,
+      "share": 0.6330179951728913,
+      "symbol": "BTC"
+     },
+     {
+      "market_id": 0,
+      "share": 0.33182107072106015,
+      "symbol": "ETH"
+     },
+     {
+      "market_id": 2,
+      "share": 0.035160934106048744,
+      "symbol": "SOL"
+     }
+    ],
+    "share of units held by the ten largest accounts": {
+     "ADV": "n/a",
+     "OTHER": "n/a",
+     "P": 0.4419550509483316,
+     "PLUS": 0.1019184872599594,
+     "Z": 0.13708338243140952,
+     "reasons": {
+      "ADV": "empty",
+      "OTHER": "empty"
+     }
+    },
+    "spread-free drift": {
+     "h": -0.09130909252516342,
+     "h_hi": 0.02513141477160924,
+     "h_lo": -0.20774959982193608,
+     "hi": 0.02513141477160924,
+     "left_out": 0,
+     "lo": -0.20774959982193608,
+     "r": 0.6387998116333764,
+     "r_plus": 0.6387998116333764,
+     "reasons": {},
+     "sd": 0.10046376221688331,
+     "se": 0.047850161574744456,
+     "theta": -0.09130909252516342,
+     "weeks_used": 20,
+     "x_held": true
+    },
+    "ten markets with the most weight": [
+     {
+      "at_or_above_line": false,
+      "h": -0.11048422373065217,
+      "h_bps": -0.074543264894957,
+      "h_hi": 0.11608339005111776,
+      "h_hi_part": 0.2031180833765096,
+      "h_lo": -0.33705183751242207,
+      "h_lo_part": -0.5897598545658144,
+      "h_part": -0.1933208855946524,
+      "line_bps": 0.06887287515161634,
+      "market_id": 1,
+      "reasons": {},
+      "share": 0.6330179951728913,
+      "symbol": "BTC"
+     },
+     {
+      "at_or_above_line": false,
+      "h": -0.6659845352718111,
+      "h_bps": -0.6444664315080167,
+      "h_hi": -0.18901404392299315,
+      "h_hi_part": -0.33072923108099817,
+      "h_lo": -1.142955026620629,
+      "h_lo_part": -1.9998970937228782,
+      "h_part": -1.1653131624019382,
+      "line_bps": 0.09915246600732706,
+      "market_id": 0,
+      "reasons": {},
+      "share": 0.33182107072106015,
+      "symbol": "ETH"
+     },
+     {
+      "at_or_above_line": false,
+      "h": -0.5161458169108288,
+      "h_bps": -0.7403181776301005,
+      "h_hi": -0.3203466652921041,
+      "h_hi_part": -0.5605298108673031,
+      "h_lo": -0.7119449685295536,
+      "h_lo_part": -1.2457328943752701,
+      "h_part": -0.9031313526212866,
+      "line_bps": 0.14336161153428728,
+      "market_id": 2,
+      "reasons": {},
+      "share": 0.035160934106048744,
+      "symbol": "SOL"
+     }
+    ],
+    "usd_note": "C1 found rows whose `usdc_amount` differs from size times price: 30,672 rows on 155 days to 2026-06-30, 23,779 of them on 2025-10-10 (0.38% of that day), and 1,885 rows on 70 days inside the judged weeks (fold manifest `rows_size_price_mismatch`). The run reads no size and cannot tell those rows apart, so view (a) and the size bands use `usdc_amount` as recorded",
+    "weighted by USD": {
+     "h": -0.27401560626971794,
+     "h_hi": 0.06984365940024684,
+     "h_lo": -0.6178748719396827,
+     "hi": 0.06984365940024684,
+     "left_out": 0,
+     "lo": -0.6178748719396827,
+     "no_usd": 0,
+     "r": 0.4219069053674657,
+     "r_plus": 0.4219069053674657,
+     "reasons": {},
+     "sd": 0.4029381221635821,
+     "se": 0.1413058204851778,
+     "theta": -0.27401560626971794,
+     "usd_not_finite": 0,
+     "weeks_used": 20,
+     "x_held": true
+    },
+    "window before the hold": {
+     "h": -0.05621074547272771,
+     "h_hi": -0.032059609533416925,
+     "h_lo": -0.0803618814120385,
+     "hi": -0.032059609533416925,
+     "left_out": 0,
+     "lo": -0.0803618814120385,
+     "r": 0.3788203647632217,
+     "r_plus": 0.3788203647632217,
+     "reasons": {},
+     "sd": 0.029791106913773527,
+     "se": 0.009924688441662855,
+     "theta": -0.05621074547272771,
+     "weeks_used": 20,
+     "x_held": true
+    },
+    "without 2025-10-10": {
+     "h": -0.3088479990085018,
+     "h_hi": -0.0352621593127293,
+     "h_lo": -0.5824338387042742,
+     "hi": -0.0352621593127293,
+     "left_out": 0,
+     "lo": -0.5824338387042742,
+     "r": 0.6646241021653964,
+     "r_plus": 0.6646241021653964,
+     "reasons": {},
+     "sd": 0.22568140027740022,
+     "se": 0.11242759876199622,
+     "theta": -0.3088479990085018,
+     "weeks_used": 20,
+     "x_held": true
+    },
+    "without the largest account of each class": {
+     "h": -0.3717680016869054,
+     "h_hi": -0.053594285043677026,
+     "h_lo": -0.6899417183301337,
+     "hi": -0.053594285043677026,
+     "left_out": 0,
+     "lo": -0.6899417183301337,
+     "r": 0.6675112368096668,
+     "r_plus": 0.6675112368096668,
+     "reasons": {},
+     "sd": 0.26110351612850746,
+     "se": 0.13075057901810955,
+     "theta": -0.3717680016869054,
+     "weeks_used": 20,
+     "x_held": true
+    }
+   }
+  },
+  "not_registered": []
+ },
+ "skeleton_counts": {
+  "clock_missing_by_maker_class": {},
+  "clock_missing_by_market": {},
+  "clock_missing_by_taker_class": {},
+  "complete": true,
+  "events_mixed": {},
+  "events_p_by_fee": {
+   "2026-02": {
+    "196": 2326914,
+    "210": 124219,
+    "224": 323636,
+    "238": 225137,
+    "252": 95056,
+    "266": 101151,
+    "273": 55442,
+    "280": 1652807
+   },
+   "2026-03": {
+    "196": 2562650,
+    "210": 140027,
+    "224": 637518,
+    "238": 154598,
+    "252": 158823,
+    "266": 76117,
+    "273": 113326,
+    "280": 1649942
+   },
+   "2026-04": {
+    "196": 2440709,
+    "210": 64012,
+    "224": 454930,
+    "238": 111881,
+    "252": 97413,
+    "266": 58352,
+    "273": 60611,
+    "280": 920571
+   },
+   "2026-05": {
+    "196": 1943713,
+    "210": 85602,
+    "224": 352233,
+    "238": 131999,
+    "252": 107037,
+    "266": 140160,
+    "273": 68534,
+    "280": 1160411
+   },
+   "2026-06": {
+    "196": 3083742,
+    "210": 123069,
+    "224": 418926,
+    "238": 114943,
+    "252": 92530,
+    "266": 125477,
+    "273": 72075,
+    "280": 1170313
+   }
+  },
+  "events_p_fee_mixed": {},
+  "files_read": 143,
+  "market_scope": "perp",
+  "print_filter": {
+   "rows_by_market_type": {
+    "perp": 243994884,
+    "spot": 6980790
+   },
+   "rows_dropped_market": 6980790,
+   "rows_dropped_null_account": {},
+   "rows_dropped_null_account_total": 0,
+   "rows_dropped_zero_account": {},
+   "rows_dropped_zero_account_total": 0,
+   "rows_equal_accounts": 0,
+   "rows_kept": 243791432,
+   "rows_not_trade": 203452,
+   "rows_read": 250975674
+  },
+  "prints_kept": {
+   "2026-02": 46265843,
+   "2026-03": 58482526,
+   "2026-04": 47843554,
+   "2026-05": 43290228,
+   "2026-06": 47909281
+  },
+  "rows_by_market": {
+   "0": 43056278,
+   "1": 104241727,
+   "10": 1095816,
+   "100": 121556,
+   "101": 170684,
+   "102": 494720,
+   "103": 251256,
+   "104": 396701,
+   "105": 94554,
+   "106": 61348,
+   "107": 56422,
+   "108": 256865,
+   "109": 215060,
+   "11": 138207,
+   "110": 370789,
+   "111": 155626,
+   "112": 286191,
+   "113": 130919,
+   "114": 139860,
+   "115": 144527,
+   "116": 209193,
+   "117": 149873,
+   "118": 207419,
+   "119": 203312,
+   "12": 1277387,
+   "120": 7005661,
+   "121": 375542,
+   "122": 358677,
+   "123": 126798,
+   "124": 105633,
+   "125": 95349,
+   "126": 288097,
+   "127": 111159,
+   "128": 417905,
+   "129": 368168,
+   "13": 554658,
+   "130": 148461,
+   "131": 210217,
+   "132": 515936,
+   "133": 168340,
+   "134": 266340,
+   "135": 406389,
+   "136": 435025,
+   "137": 241734,
+   "138": 187179,
+   "139": 559416,
+   "14": 380653,
+   "140": 83847,
+   "141": 38607,
+   "142": 36880,
+   "143": 84791,
+   "144": 273697,
+   "145": 4302627,
+   "146": 200774,
+   "147": 508758,
+   "148": 23695,
+   "149": 178969,
+   "15": 482611,
+   "150": 161996,
+   "151": 56189,
+   "152": 43062,
+   "153": 71171,
+   "154": 44893,
+   "155": 45150,
+   "156": 345628,
+   "157": 276245,
+   "158": 143218,
+   "159": 1196305,
+   "16": 702704,
+   "160": 109429,
+   "161": 316067,
+   "162": 144018,
+   "163": 149697,
+   "164": 495839,
+   "165": 107577,
+   "166": 101263,
+   "167": 112089,
+   "168": 64890,
+   "169": 105016,
+   "17": 582251,
+   "170": 18691,
+   "171": 47926,
+   "172": 40826,
+   "173": 86112,
+   "174": 113214,
+   "175": 89057,
+   "177": 110387,
+   "178": 47326,
+   "18": 380188,
+   "180": 137447,
+   "181": 153710,
+   "182": 129159,
+   "183": 54592,
+   "184": 40073,
+   "185": 22009,
+   "186": 55163,
+   "187": 53382,
+   "188": 45429,
+   "189": 34362,
+   "19": 66360,
+   "191": 46930,
+   "192": 20583,
+   "193": 6805,
+   "194": 426972,
+   "195": 67948,
+   "197": 22098,
+   "199": 7338,
+   "2": 14811536,
+   "20": 171563,
+   "2048": 852037,
+   "2049": 5941845,
+   "205": 8938,
+   "2050": 29809,
+   "2051": 45548,
+   "2052": 42119,
+   "2053": 25651,
+   "2054": 35115,
+   "2055": 8666,
+   "21": 338318,
+   "211": 3454,
+   "212": 18662,
+   "23": 287802,
+   "24": 10184963,
+   "25": 696187,
+   "26": 294939,
+   "27": 575670,
+   "29": 695510,
+   "3": 974347,
+   "30": 688479,
+   "31": 707157,
+   "32": 622322,
+   "33": 273380,
+   "34": 101656,
+   "35": 405588,
+   "36": 403197,
+   "37": 580331,
+   "38": 459090,
+   "39": 457774,
+   "4": 420449,
+   "40": 323680,
+   "41": 144121,
+   "42": 106481,
+   "43": 649962,
+   "44": 458829,
+   "45": 890223,
+   "46": 142766,
+   "47": 331964,
+   "48": 1282677,
+   "49": 371259,
+   "5": 135320,
+   "50": 581040,
+   "51": 214936,
+   "52": 149074,
+   "53": 67475,
+   "55": 383312,
+   "56": 74823,
+   "57": 173412,
+   "58": 246724,
+   "59": 576499,
+   "6": 843425,
+   "60": 496199,
+   "61": 68080,
+   "62": 326058,
+   "63": 98992,
+   "64": 116602,
+   "65": 158180,
+   "66": 245843,
+   "67": 133529,
+   "68": 230111,
+   "69": 716829,
+   "7": 932075,
+   "70": 258898,
+   "71": 785467,
+   "72": 698755,
+   "73": 433588,
+   "74": 159312,
+   "75": 306105,
+   "76": 237195,
+   "77": 771103,
+   "78": 456851,
+   "79": 509623,
+   "8": 426614,
+   "80": 142432,
+   "81": 166724,
+   "82": 85122,
+   "83": 523059,
+   "84": 606595,
+   "85": 294028,
+   "86": 105047,
+   "87": 327297,
+   "88": 303944,
+   "89": 322501,
+   "9": 565223,
+   "90": 1880439,
+   "91": 379699,
+   "92": 3567771,
+   "93": 1592720,
+   "94": 222914,
+   "95": 129939,
+   "96": 234404,
+   "97": 128767,
+   "98": 234400,
+   "99": 118869
+  },
+  "rows_equal_accounts_by_month": {},
+  "rows_other_type": {
+   "2026-02": {
+    "deleverage": 985,
+    "liquidation": 12495
+   },
+   "2026-03": {
+    "deleverage": 108,
+    "liquidation": 18450
+   },
+   "2026-04": {
+    "deleverage": 378,
+    "liquidation": 48941,
+    "market-settlement": 136
+   },
+   "2026-05": {
+    "deleverage": 65,
+    "liquidation": 61888,
+    "market-settlement": 71
+   },
+   "2026-06": {
+    "deleverage": 252,
+    "liquidation": 59333,
+    "market-settlement": 350
+   }
+  },
+  "trade_rows_by_market": {
+   "0": 42452369,
+   "1": 102987936,
+   "10": 1091828,
+   "100": 121457,
+   "101": 169651,
+   "102": 489784,
+   "103": 246336,
+   "104": 392036,
+   "105": 94490,
+   "106": 61296,
+   "107": 56388,
+   "108": 256232,
+   "109": 214793,
+   "11": 137716,
+   "110": 369620,
+   "111": 155344,
+   "112": 285154,
+   "113": 130795,
+   "114": 139470,
+   "115": 144447,
+   "116": 208692,
+   "117": 149761,
+   "118": 205735,
+   "119": 201729,
+   "12": 1242578,
+   "120": 6934275,
+   "121": 374655,
+   "122": 358074,
+   "123": 126627,
+   "124": 104797,
+   "125": 92002,
+   "126": 286414,
+   "127": 110500,
+   "128": 417370,
+   "129": 366999,
+   "13": 550603,
+   "130": 146880,
+   "131": 209027,
+   "132": 511933,
+   "133": 165852,
+   "134": 264448,
+   "135": 401495,
+   "136": 434543,
+   "137": 241456,
+   "138": 187055,
+   "139": 558714,
+   "14": 377260,
+   "140": 83514,
+   "141": 38488,
+   "142": 36746,
+   "143": 84496,
+   "144": 273627,
+   "145": 4292827,
+   "146": 200422,
+   "147": 508380,
+   "148": 23620,
+   "149": 178958,
+   "15": 477556,
+   "150": 161951,
+   "151": 56180,
+   "152": 43053,
+   "153": 71162,
+   "154": 44881,
+   "155": 45135,
+   "156": 345574,
+   "157": 275876,
+   "158": 142712,
+   "159": 1193370,
+   "16": 697258,
+   "160": 109320,
+   "161": 315810,
+   "162": 143748,
+   "163": 149435,
+   "164": 495253,
+   "165": 107553,
+   "166": 101219,
+   "167": 112067,
+   "168": 64872,
+   "169": 104952,
+   "17": 577472,
+   "170": 18651,
+   "171": 47908,
+   "172": 40785,
+   "173": 85730,
+   "174": 113128,
+   "175": 89028,
+   "177": 110367,
+   "178": 47314,
+   "18": 377386,
+   "180": 137415,
+   "181": 153689,
+   "182": 129034,
+   "183": 54485,
+   "184": 40015,
+   "185": 21971,
+   "186": 55160,
+   "187": 53378,
+   "188": 45423,
+   "189": 34316,
+   "19": 65820,
+   "191": 46928,
+   "192": 20575,
+   "193": 6753,
+   "194": 420477,
+   "195": 67908,
+   "197": 22066,
+   "199": 7337,
+   "2": 14701575,
+   "20": 166415,
+   "2048": 836137,
+   "2049": 5892850,
+   "205": 8923,
+   "2050": 23161,
+   "2051": 39023,
+   "2052": 35379,
+   "2053": 20001,
+   "2054": 28911,
+   "2055": 8666,
+   "21": 335888,
+   "211": 3438,
+   "212": 18601,
+   "23": 274975,
+   "24": 10109619,
+   "25": 691668,
+   "26": 290520,
+   "27": 572582,
+   "29": 689537,
+   "3": 967017,
+   "30": 683098,
+   "31": 702030,
+   "32": 617410,
+   "33": 268058,
+   "34": 100948,
+   "35": 398853,
+   "36": 400021,
+   "37": 572644,
+   "38": 453256,
+   "39": 454961,
+   "4": 416375,
+   "40": 320970,
+   "41": 142860,
+   "42": 104618,
+   "43": 644773,
+   "44": 451113,
+   "45": 880986,
+   "46": 142235,
+   "47": 329114,
+   "48": 1266720,
+   "49": 367955,
+   "5": 134494,
+   "50": 575721,
+   "51": 194545,
+   "52": 148923,
+   "53": 67233,
+   "55": 380593,
+   "56": 74057,
+   "57": 170972,
+   "58": 244537,
+   "59": 570392,
+   "6": 835512,
+   "60": 494239,
+   "61": 67908,
+   "62": 324899,
+   "63": 98871,
+   "64": 115568,
+   "65": 157872,
+   "66": 242737,
+   "67": 132842,
+   "68": 229248,
+   "69": 711207,
+   "7": 921600,
+   "70": 257881,
+   "71": 777512,
+   "72": 690361,
+   "73": 429049,
+   "74": 154280,
+   "75": 301281,
+   "76": 230050,
+   "77": 762785,
+   "78": 450522,
+   "79": 504526,
+   "8": 422524,
+   "80": 139350,
+   "81": 164462,
+   "82": 84447,
+   "83": 505833,
+   "84": 596993,
+   "85": 291604,
+   "86": 103984,
+   "87": 322610,
+   "88": 299030,
+   "89": 320044,
+   "9": 561270,
+   "90": 1872870,
+   "91": 372032,
+   "92": 3554920,
+   "93": 1586071,
+   "94": 220535,
+   "95": 129032,
+   "96": 233994,
+   "97": 128572,
+   "98": 233669,
+   "99": 118832
+  },
+  "x_after_hard_last": {}
+ },
+ "struck_legs": {},
+ "study": "horizon-zf1"
+}

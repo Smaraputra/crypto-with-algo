@@ -1,0 +1,801 @@
+{
+  "study_id": "horizon-zf1",
+  "lock_digest": "e852d1d9dc79de5c27485fb056bfec051706307c11c0743a76348bd055dced34",
+  "check_records": {
+    "c9_copy_attempt1_be8fba3c.json": "f9f89f7d03cea1b5ee67718eeffbe525a73a010550fbb2ac8853e772e4605eea",
+    "c9_copy.json": "1cbf390095cc0199980c8b76d9eb2f5c8161154dcb8c8dad13b85e2d1b0a3dd4",
+    "c1_schema.json": "b248ae236ee44bbd11d58007662c70ba1f788e3b6fbe3c4306f6f5ac614d493e",
+    "c1_foldmarkets.json": "cb85a1b7a30b010dd72b5d9260bd51ed2689dada0b1855ddf2c501fb6c01ff29",
+    "c2_fees.json": "d365fbdb2f6e4fec58c8ceeae3a1dea0cbfc41d0e9e4ebe17305d3875270f835",
+    "c4c6_clock.json": "d98c18a7eb1a7cbc5fa98d201da8d12024c7856bdfbe64d2b4b98f17f94a309f",
+    "sets.json": "1323c89b16e457bcab9f1d6469b75626c5620474d0ed1c70d64730b90d3cb923",
+    "c3_types.json": "158739c523a057bc41dde1bb4de3a160828ca74e21778edaea6f7b2093282786",
+    "c4_clocknull.json": "dc6721c45bb2c7d8bce93ba7dfa14a489c31cce87b60349b2ce855a7aa21f322",
+    "c7_accounts.json": "3460a37e7ed8639e0b3d04c3b1b7f7f85a331fe6d1d0a49e773f4d9b83b6ddaf",
+    "non_crypto.json": "f1a04507749c9bf6c7f838b4199720e1bf38dc19a0f741522f4db1559c32027a",
+    "perp_symbols.json": "118440fa0ab2c7dc016047f0f40b1a80f7ebbcb60ccce1bdc1b03e1e25e62212",
+    "c11_spread_attempt1_c36ffc2d.json": "0c292ecdea52e02d821eafccc8b15d63002db57551b05c47c1652f16e9f605d6",
+    "c11_spread.json": "72124d6d0240294323dde96daefc6b8c9b6a4829f7d58b92e0ce2d44dd2f9470",
+    "c5_density_attempt1_c36ffc2d.json": "fe78c5bcd15da1227539fd5e6e399d8ded113d8a719b8a738bd8b88ab87bff98",
+    "c5_density.json": "6d6cf71405e60e3ab28cb23466e3650e6c6b8ef5e3d5f75edff21b83d7d3adde",
+    "c8_share_attempt1_c36ffc2d.json": "10d0caa71c01277f0da7ce9aaf667f0316d28b88381cb6980e38c68de51c911a",
+    "c8_share.json": "a3a7a2f408165b5fcfab4da360b82aa385692141eec7e248b5ad7f710ffe1846"
+  },
+  "density_record_sha256": "6d6cf71405e60e3ab28cb23466e3650e6c6b8ef5e3d5f75edff21b83d7d3adde",
+  "spread_record_sha256": "72124d6d0240294323dde96daefc6b8c9b6a4829f7d58b92e0ce2d44dd2f9470",
+  "fold_manifest_sha256": "f95f46b0d73ccbef2c4a6a48adb125a180dadf321f13ac4b73f27b707f2f9924",
+  "markets_sha256": "554d7a4d357a9d030734f1925d95857d95ced4604a8a331ade10e5f405fb1faa",
+  "file_manifest": [
+    {
+      "name": "date=2026-02-08.trades.parquet",
+      "bytes": 203494883,
+      "sha256": "dfd2a7cdaabda4428d0face6a7b1c8d1928c3e0da7e4dd061a6c5e3d3f25a5aa"
+    },
+    {
+      "name": "date=2026-02-09.trades.parquet",
+      "bytes": 226439231,
+      "sha256": "17c43e866bd76ceb12800a4c7c2e2e14bdd455573727acf6fee327d4128854db"
+    },
+    {
+      "name": "date=2026-02-10.trades.parquet",
+      "bytes": 198616055,
+      "sha256": "56fd27aece224b00a054250158cb88c170f8b5aa91cb25dc3d22ae38420b1656"
+    },
+    {
+      "name": "date=2026-02-11.trades.parquet",
+      "bytes": 217905647,
+      "sha256": "f4166f1e83dc0288e0df6cbb800d7e6405d9e335320dc9f251c616dbbe19eae9"
+    },
+    {
+      "name": "date=2026-02-12.trades.parquet",
+      "bytes": 200701247,
+      "sha256": "446e607a813c52c5041f8ab78c7a7dd25eb1fb212df1e33d90909cf9af31f028"
+    },
+    {
+      "name": "date=2026-02-13.trades.parquet",
+      "bytes": 171350194,
+      "sha256": "99c733a6daa81015c5d6171ea42ffe151e0e106adcc0440b85271ba763fe57e7"
+    },
+    {
+      "name": "date=2026-02-14.trades.parquet",
+      "bytes": 150096289,
+      "sha256": "0186252c0ec7aac68db367c59b5199b5be3bf4ba50ae40d40e86ef9ea2c71281"
+    },
+    {
+      "name": "date=2026-02-15.trades.parquet",
+      "bytes": 180947537,
+      "sha256": "beb2b36200757fdf7ca4421e009e390ff954455fb12c221f7658888c09ea6bca"
+    },
+    {
+      "name": "date=2026-02-16.trades.parquet",
+      "bytes": 175056858,
+      "sha256": "a096fc6ce83000bdc0801d5a1a3baa04b53041b57510435778dca64cc188d42a"
+    },
+    {
+      "name": "date=2026-02-17.trades.parquet",
+      "bytes": 193352380,
+      "sha256": "9cb86af43ab40265cf651b2c734a7f6ec2926de5d4aaa289700afa84052f1926"
+    },
+    {
+      "name": "date=2026-02-18.trades.parquet",
+      "bytes": 178871012,
+      "sha256": "8454c6403a71de4585737218ac7c2f0307cc96caafa5a2d875eed909f32726e9"
+    },
+    {
+      "name": "date=2026-02-19.trades.parquet",
+      "bytes": 171298174,
+      "sha256": "6dcd9b8ac77298bd578a8b1524c570fb5b6678d6ac67f65db6543b501777b931"
+    },
+    {
+      "name": "date=2026-02-20.trades.parquet",
+      "bytes": 180408508,
+      "sha256": "7b2338b728395291f1d6c965ca8fdf98e94b8e3576c4f86f3a964c4e99605260"
+    },
+    {
+      "name": "date=2026-02-21.trades.parquet",
+      "bytes": 112066987,
+      "sha256": "992a4a6191f8ff12b35050146be89c80fee21862d163271f41dc9a9e52bbaae1"
+    },
+    {
+      "name": "date=2026-02-22.trades.parquet",
+      "bytes": 107682187,
+      "sha256": "77f3e52f64fc3925b8172c13b55db2ba9072cbbc039b48c028025dbc93bc70c5"
+    },
+    {
+      "name": "date=2026-02-23.trades.parquet",
+      "bytes": 197111797,
+      "sha256": "b4f122712df821242722227d090a73e100ea4322401ff11e6ade4a886c73b12d"
+    },
+    {
+      "name": "date=2026-02-24.trades.parquet",
+      "bytes": 202727742,
+      "sha256": "763649b0a7cef85fa891ad5381da4fa2e96cb53905a011c1dc0eb71f0220c3c9"
+    },
+    {
+      "name": "date=2026-02-25.trades.parquet",
+      "bytes": 225987987,
+      "sha256": "c904c5f25c13d8aff39a2005ee2395783ba4c7611420fe7abfd900730b749e0a"
+    },
+    {
+      "name": "date=2026-02-26.trades.parquet",
+      "bytes": 186055274,
+      "sha256": "ff3ec546df8f32d28773c7458ff5b4fe6b6aa7ceed211c67dd0f32fec7ca6f60"
+    },
+    {
+      "name": "date=2026-02-27.trades.parquet",
+      "bytes": 170690517,
+      "sha256": "17930c8fae3e2a8fb803d92a6aa748a7f8a4e9b3769b58398e6b5829dd3f522f"
+    },
+    {
+      "name": "date=2026-02-28.trades.parquet",
+      "bytes": 186720596,
+      "sha256": "2e1c66ed0f85f70b972fac7f15733a4947690e3afa9a9706f72b1f56256e2436"
+    },
+    {
+      "name": "date=2026-03-01.trades.parquet",
+      "bytes": 178191588,
+      "sha256": "eff76d26350af8f3fbbbc099e362e2a69e814ea427a4d4ddef178e3eacf7d33d"
+    },
+    {
+      "name": "date=2026-03-02.trades.parquet",
+      "bytes": 187752760,
+      "sha256": "5cc0538278bffa1e81a6bf02c26778c8623025fa770d4be17e4183a6e98fb2b6"
+    },
+    {
+      "name": "date=2026-03-03.trades.parquet",
+      "bytes": 188295804,
+      "sha256": "d0267902431566b1c1a4d4af5d3514fd70513d632c2878e5ab71dd9aa35c8584"
+    },
+    {
+      "name": "date=2026-03-04.trades.parquet",
+      "bytes": 200099435,
+      "sha256": "22cbbfc9b6fe6bdec55cbf76428f83751f40326e556dfad7a0cac28db1c26c1a"
+    },
+    {
+      "name": "date=2026-03-05.trades.parquet",
+      "bytes": 178891631,
+      "sha256": "a4c166ed7257273e91024e6737ff282abd7fd931585039ffa25ec18ceed94544"
+    },
+    {
+      "name": "date=2026-03-06.trades.parquet",
+      "bytes": 164570136,
+      "sha256": "91ab69273fc1bf0d35c83ed30846d5a8340dc344992b774a9818b2b01b0026c9"
+    },
+    {
+      "name": "date=2026-03-07.trades.parquet",
+      "bytes": 113754495,
+      "sha256": "7c609ece741b33d57d14a61af14ae2c1b9f556fc6ac83d7c7dbe5633f81c14bc"
+    },
+    {
+      "name": "date=2026-03-08.trades.parquet",
+      "bytes": 126658401,
+      "sha256": "67ecbf19183462fc80a393f6809f0144ed3c8b5427673a704584cbf73a7da7b2"
+    },
+    {
+      "name": "date=2026-03-09.trades.parquet",
+      "bytes": 174015904,
+      "sha256": "907a863d9172a905c3d664d999646d930060c55a718479fe16fe24743bf1eef0"
+    },
+    {
+      "name": "date=2026-03-10.trades.parquet",
+      "bytes": 173240050,
+      "sha256": "261d3474627c2d791c8d7a561a52d19b8728c0ea1caa70d0b9162fff67601ffe"
+    },
+    {
+      "name": "date=2026-03-11.trades.parquet",
+      "bytes": 163006765,
+      "sha256": "766d4a74b37bbab9e2101162d22e242e638f59a37b29b4d1090368f092ea4367"
+    },
+    {
+      "name": "date=2026-03-12.trades.parquet",
+      "bytes": 154176499,
+      "sha256": "962193d312c88875857f692b9701cb1c8290f0bea71534c5e4181296838658ef"
+    },
+    {
+      "name": "date=2026-03-13.trades.parquet",
+      "bytes": 186677685,
+      "sha256": "787a781880be1ddbdb07784ee164ec33bfe2a654d68a35dd77c7e94e002a72a7"
+    },
+    {
+      "name": "date=2026-03-14.trades.parquet",
+      "bytes": 111622794,
+      "sha256": "3793abc90a1a8c3ecd59b1b407f1b459bf298a7dbb4766c225878275fa90c08c"
+    },
+    {
+      "name": "date=2026-03-15.trades.parquet",
+      "bytes": 126787534,
+      "sha256": "6f1b7edc7af866b649f2161c206630fddfab96e660fbdd14ebb688d1ad36c6d1"
+    },
+    {
+      "name": "date=2026-03-16.trades.parquet",
+      "bytes": 178073203,
+      "sha256": "cce15f51d2a3f5791bd6ac50f6c68f1a6c8c23e7614c517de6c2f78fbbd25e56"
+    },
+    {
+      "name": "date=2026-03-17.trades.parquet",
+      "bytes": 170229383,
+      "sha256": "9ca03e37dfc09b26d22176dfeac6f6cbd0b745e0cf3e5d72111df43840b3c2a1"
+    },
+    {
+      "name": "date=2026-03-18.trades.parquet",
+      "bytes": 176831031,
+      "sha256": "aa9846ec2fa8b04701939ef9ab0f07e8e03c680de8e0f149d8995127efdcb4a2"
+    },
+    {
+      "name": "date=2026-03-19.trades.parquet",
+      "bytes": 170577926,
+      "sha256": "8f255448b163370c6865eac4a5077cc8827b19ead4436bee22dc6e7fe2adf6a7"
+    },
+    {
+      "name": "date=2026-03-20.trades.parquet",
+      "bytes": 159042818,
+      "sha256": "213c95c1fff810b77b304a1f6307f566271f1fb8fa15269ece27032b20c137a4"
+    },
+    {
+      "name": "date=2026-03-21.trades.parquet",
+      "bytes": 116613811,
+      "sha256": "113fecf430a42bb43f6aa6a029e339dea1f6f1f1b13e8e97940dd3dc42817e27"
+    },
+    {
+      "name": "date=2026-03-22.trades.parquet",
+      "bytes": 151563641,
+      "sha256": "474fc2b50eba88f34b2c270d1af158c584f51735e0031ccde466efc66cafc215"
+    },
+    {
+      "name": "date=2026-03-23.trades.parquet",
+      "bytes": 216157159,
+      "sha256": "d0ac59417248d445a1b3bb25cf473f2c19bf44b1a324d346134b24c3617ff8eb"
+    },
+    {
+      "name": "date=2026-03-24.trades.parquet",
+      "bytes": 196125122,
+      "sha256": "101204558780660afbf4ffb7033ae2f8089583b25879eb71c880a76f80c21cd5"
+    },
+    {
+      "name": "date=2026-03-25.trades.parquet",
+      "bytes": 180474828,
+      "sha256": "9caf8e510e335d73d5f0ee924fe5f4d2637cde64a0b01d526d2e018f8bd50d06"
+    },
+    {
+      "name": "date=2026-03-26.trades.parquet",
+      "bytes": 169821605,
+      "sha256": "00efe2f2070c1598e40b0798175ae74507900a6459907804c9d58bf4baf84b43"
+    },
+    {
+      "name": "date=2026-03-27.trades.parquet",
+      "bytes": 171673666,
+      "sha256": "466c8da43c621cd83d945f1259c2987b5f6348a79825e43162df8f356e6be938"
+    },
+    {
+      "name": "date=2026-03-28.trades.parquet",
+      "bytes": 103445756,
+      "sha256": "3a1337090217231c4cedb3409ca3fde54e63f83d1d357d2d61acf8a9c062517f"
+    },
+    {
+      "name": "date=2026-03-29.trades.parquet",
+      "bytes": 106832545,
+      "sha256": "e7e069ba0dd9d58daac47258bb95b3a519f437165713dda6971d8fa7aafca50f"
+    },
+    {
+      "name": "date=2026-03-30.trades.parquet",
+      "bytes": 158826326,
+      "sha256": "095f3abf6eda69f42dce881d3322f4ee8ceb5f97725ed3ec1646b7ab1bb46c25"
+    },
+    {
+      "name": "date=2026-03-31.trades.parquet",
+      "bytes": 188887833,
+      "sha256": "6955193779659d7c5868d456926edd6ef4856549364164802144236d77a6d4da"
+    },
+    {
+      "name": "date=2026-04-01.trades.parquet",
+      "bytes": 150257839,
+      "sha256": "543df52ce5562d12102e3ff0ccf507912fa2a16ecc7b252ebb12234508d332fe"
+    },
+    {
+      "name": "date=2026-04-02.trades.parquet",
+      "bytes": 174047439,
+      "sha256": "5cdf38eae94a292bfb3d0786c310a1323fe743b9c1139df2d19f8abe5cd387ea"
+    },
+    {
+      "name": "date=2026-04-03.trades.parquet",
+      "bytes": 114951072,
+      "sha256": "7a5f77f900f71d1c1180d6dc9028e1264f828856a8b960f3845c56747ad0c519"
+    },
+    {
+      "name": "date=2026-04-04.trades.parquet",
+      "bytes": 88066626,
+      "sha256": "8517cb82f877a2bda4fd3cd816fc616ca2eb8e84e744b56a9ed331e0d0f9e7de"
+    },
+    {
+      "name": "date=2026-04-05.trades.parquet",
+      "bytes": 104111846,
+      "sha256": "1ed2b49b71fb029860272291a9724afa2286d87910cf379aa0f98f45189d1caf"
+    },
+    {
+      "name": "date=2026-04-06.trades.parquet",
+      "bytes": 147016729,
+      "sha256": "65219e735ba6f21637d9205ef2b611bc21ea71c01e7f2decb0604164068b0df2"
+    },
+    {
+      "name": "date=2026-04-07.trades.parquet",
+      "bytes": 177039076,
+      "sha256": "3a30829040d2c73f808222e88718a9f7c04ad3d5ac7ab4fa80a85ca187941332"
+    },
+    {
+      "name": "date=2026-04-08.trades.parquet",
+      "bytes": 166215447,
+      "sha256": "79fcd9e61c14114c5ff03dfd8f4cfbe9722827164b2d8da2bb674c72356c31c3"
+    },
+    {
+      "name": "date=2026-04-09.trades.parquet",
+      "bytes": 147971736,
+      "sha256": "444a8e1e84741fdc7f3c97aef41477ee550c77030efb87638f8b955c30d58442"
+    },
+    {
+      "name": "date=2026-04-10.trades.parquet",
+      "bytes": 137869434,
+      "sha256": "3bed8e2d635703d36f8adb3c91dd741a8726cfc2abcf9ca9ae71470d16f50dc6"
+    },
+    {
+      "name": "date=2026-04-11.trades.parquet",
+      "bytes": 100668779,
+      "sha256": "a7d05c7d5451e188ee5a8830ecdaf932f1d68bd40ee3610baf0512085f251dc0"
+    },
+    {
+      "name": "date=2026-04-12.trades.parquet",
+      "bytes": 119155320,
+      "sha256": "59bf64db93b0972bf316952031745c770a6b9714cc1d96577998d736775c2e13"
+    },
+    {
+      "name": "date=2026-04-13.trades.parquet",
+      "bytes": 154046999,
+      "sha256": "116bc96162e0d1a2fd00e1a782c35beaa4180daedc3d35dc9de1849d1c0599d9"
+    },
+    {
+      "name": "date=2026-04-14.trades.parquet",
+      "bytes": 150335479,
+      "sha256": "af60c95c6ae68a1f927ee47119914c22293bb74b6316399740441602fadbe5a0"
+    },
+    {
+      "name": "date=2026-04-15.trades.parquet",
+      "bytes": 141606380,
+      "sha256": "16d580856d39b6638027b47cdb5c6b05c510769aa102657fedc909c77bc309dd"
+    },
+    {
+      "name": "date=2026-04-16.trades.parquet",
+      "bytes": 150492555,
+      "sha256": "541928bb202a4b7dcba6e9e295967e2f7618e336bc56438306f8cca1dcaa6cbb"
+    },
+    {
+      "name": "date=2026-04-17.trades.parquet",
+      "bytes": 157880094,
+      "sha256": "45d3c4320f477af26405a995f4cd5843824ce894a61b76280e53aa00428ecbb7"
+    },
+    {
+      "name": "date=2026-04-18.trades.parquet",
+      "bytes": 109221996,
+      "sha256": "7efa5cac63a7a1713a9dec29714c9b74c1bfda2d2fca237ad65011728672dac0"
+    },
+    {
+      "name": "date=2026-04-19.trades.parquet",
+      "bytes": 142400009,
+      "sha256": "87a76117255fecc3776037757d298fb97b1aa72ad40dda78a7153b299e469718"
+    },
+    {
+      "name": "date=2026-04-20.trades.parquet",
+      "bytes": 147609688,
+      "sha256": "8f87f2075da0992c54474fffdf383d8392c29143ee055c4df57e2a19e1a4816f"
+    },
+    {
+      "name": "date=2026-04-21.trades.parquet",
+      "bytes": 140610379,
+      "sha256": "a55b4abd5f51660b8c813823b0230e9fc7d2435826c9d0d347bf99550d83d372"
+    },
+    {
+      "name": "date=2026-04-22.trades.parquet",
+      "bytes": 143611285,
+      "sha256": "e90507ab00610d883fafe036143f8758b85fdacfa99a58c942a9ebfa07d232e3"
+    },
+    {
+      "name": "date=2026-04-23.trades.parquet",
+      "bytes": 145584151,
+      "sha256": "1327653c102b68d00473bd35dce145f730c817dacd5da38439864c378aac5e7b"
+    },
+    {
+      "name": "date=2026-04-24.trades.parquet",
+      "bytes": 123641449,
+      "sha256": "65e297c8390a26ef9e7d8334daa9a917e2334d68ac8ba5ff69df864c2f241f57"
+    },
+    {
+      "name": "date=2026-04-25.trades.parquet",
+      "bytes": 80546625,
+      "sha256": "6e903bafe3df9f5ab702293735bdc84f2511a64fe99cc47c24f49b2ecc867ba9"
+    },
+    {
+      "name": "date=2026-04-26.trades.parquet",
+      "bytes": 103149667,
+      "sha256": "d23278675efb4f7e171aa4cf50a4059e6cbd67f9ee8b85d31d12e6765ed09210"
+    },
+    {
+      "name": "date=2026-04-27.trades.parquet",
+      "bytes": 146197909,
+      "sha256": "36bab7c536e47fb26d0ab8ce63f3013aaf972fe1b7f6c38f14f08057fd6582f0"
+    },
+    {
+      "name": "date=2026-04-28.trades.parquet",
+      "bytes": 135726483,
+      "sha256": "827999e49056a2b6e68d7f0484306bc30708229d0983cb5958ab0742c26720a3"
+    },
+    {
+      "name": "date=2026-04-29.trades.parquet",
+      "bytes": 150439234,
+      "sha256": "b13f97d7010508581ac9f41812ec3fdec17a55d2d9bc352aa4018e30f2118672"
+    },
+    {
+      "name": "date=2026-04-30.trades.parquet",
+      "bytes": 129502087,
+      "sha256": "568c83ad1bb2faf127d92ad1b58fd32f37df4c6c0a76d78f137a5cd2bb27688d"
+    },
+    {
+      "name": "date=2026-05-01.trades.parquet",
+      "bytes": 122283409,
+      "sha256": "0e43a0f06715abad912d624f595399cb25817e3de7e4242d674781b5357fe9c3"
+    },
+    {
+      "name": "date=2026-05-02.trades.parquet",
+      "bytes": 91065408,
+      "sha256": "2117e231e61f8292a207a592899b8a295e4c087c2e6bc9f70a802451ba731f48"
+    },
+    {
+      "name": "date=2026-05-03.trades.parquet",
+      "bytes": 99644665,
+      "sha256": "b44d47f3cc15da97dffaba1dc0ed5319af6815afe2161e7d5840a922af3be47c"
+    },
+    {
+      "name": "date=2026-05-04.trades.parquet",
+      "bytes": 149043235,
+      "sha256": "de6ecd43a9d601d993be7f9bdaf45c60e9f1fd54b2ee025b2695841d60e4402b"
+    },
+    {
+      "name": "date=2026-05-05.trades.parquet",
+      "bytes": 132401974,
+      "sha256": "74cec8173650ff2ce4886817d047fb1bbb6e2c193f8adced28d828d1f553efa3"
+    },
+    {
+      "name": "date=2026-05-06.trades.parquet",
+      "bytes": 150517863,
+      "sha256": "1e32c0c8558d4bbd816cbd078787ad84c07163268183b87b62ab0275a6406a38"
+    },
+    {
+      "name": "date=2026-05-07.trades.parquet",
+      "bytes": 139290602,
+      "sha256": "d86858e393b22c78333989506a9738bfbd183b96e0030d32b479474369d4e291"
+    },
+    {
+      "name": "date=2026-05-08.trades.parquet",
+      "bytes": 125368406,
+      "sha256": "9be2fb1b2a49a0317ab8f1c831165ad9d83d6f558c12f013a1437360973d0b92"
+    },
+    {
+      "name": "date=2026-05-09.trades.parquet",
+      "bytes": 99563646,
+      "sha256": "8ae9e91981872dd606ce5ebd6babfbbf2dc9294052d1576f6d1a884727338358"
+    },
+    {
+      "name": "date=2026-05-10.trades.parquet",
+      "bytes": 103398042,
+      "sha256": "9a99226c5eeebbdcb82a7b47e562dd4bb62538ea2cd968acbacee654a9ca1fa8"
+    },
+    {
+      "name": "date=2026-05-11.trades.parquet",
+      "bytes": 124344940,
+      "sha256": "a99f53fc5292d74ae2062938c0a92d428762b1b62d19b71f3097ba4895e6727d"
+    },
+    {
+      "name": "date=2026-05-12.trades.parquet",
+      "bytes": 117128173,
+      "sha256": "524efc5b3c4e1ae69f8ab1eb9e4b847beeca0b44e5c1aad857c9caa0414e1f25"
+    },
+    {
+      "name": "date=2026-05-13.trades.parquet",
+      "bytes": 110979250,
+      "sha256": "7acc92e1343b62809b5d15fc15366e809ebee9758dc2faa44dcf9b38e633445f"
+    },
+    {
+      "name": "date=2026-05-14.trades.parquet",
+      "bytes": 120463665,
+      "sha256": "63d705c7813a45923e1bb150999f4aa2a7fdcd2646e1817fe9a132fe8cf84e04"
+    },
+    {
+      "name": "date=2026-05-15.trades.parquet",
+      "bytes": 126115415,
+      "sha256": "ea2399bbcd27dd782fac7ccff46aa5cdd2f4a99800c300e836743b6c2e1a2a3e"
+    },
+    {
+      "name": "date=2026-05-16.trades.parquet",
+      "bytes": 85246293,
+      "sha256": "a7ecb7842b7f06f558c131d04a622d055aa40003f407050f3516c9e476854d78"
+    },
+    {
+      "name": "date=2026-05-17.trades.parquet",
+      "bytes": 99959724,
+      "sha256": "36d583568c9bc47c12578a581de14bed81e3f6e85e38b1ba878d519371425b66"
+    },
+    {
+      "name": "date=2026-05-18.trades.parquet",
+      "bytes": 140212120,
+      "sha256": "968d50e07e3ac12d6051665d0595c0a022a85004f37acd0d980f9402903fa4a4"
+    },
+    {
+      "name": "date=2026-05-19.trades.parquet",
+      "bytes": 124637836,
+      "sha256": "08075d69ee764b0f6547a4098d03e7a10629adb82b8a7a67badfe9d3e824a22c"
+    },
+    {
+      "name": "date=2026-05-20.trades.parquet",
+      "bytes": 139470772,
+      "sha256": "7fc3fe98c6eb9e00ac364a6e12265490b7f448e0f8dacb73a2474925fd127abd"
+    },
+    {
+      "name": "date=2026-05-21.trades.parquet",
+      "bytes": 144265878,
+      "sha256": "928d0755749b830c98ed81e605806b5807153ea49e0fabd2295d67e74822e830"
+    },
+    {
+      "name": "date=2026-05-22.trades.parquet",
+      "bytes": 136229977,
+      "sha256": "5c13ba7bf03af2d4779ff73e6d3c5b8942ea9749a2871cc1e714dc2c5ef4cd22"
+    },
+    {
+      "name": "date=2026-05-23.trades.parquet",
+      "bytes": 130098427,
+      "sha256": "e7aafa84d3f4ce376d5e2b375ad5a1f17e384b98279461547c289904f949ff70"
+    },
+    {
+      "name": "date=2026-05-24.trades.parquet",
+      "bytes": 117050013,
+      "sha256": "b4eb96fd74ea26896e2215461b209fd192519798b189f4967a46e6790f00f7cd"
+    },
+    {
+      "name": "date=2026-05-25.trades.parquet",
+      "bytes": 119467416,
+      "sha256": "79d77b97d561987bea1ba7c7bdeca6e414e09f0e3b82634600dffc977567a11b"
+    },
+    {
+      "name": "date=2026-05-26.trades.parquet",
+      "bytes": 150586071,
+      "sha256": "ab05fd188a6e430aae6c75593b250e967959e4da4471a778cc90114d6ab70bcc"
+    },
+    {
+      "name": "date=2026-05-27.trades.parquet",
+      "bytes": 144299958,
+      "sha256": "a5cc4e57eb4dac5e1500159312ae650238e9fea664e1fc1d6329fe3746c722f3"
+    },
+    {
+      "name": "date=2026-05-28.trades.parquet",
+      "bytes": 158465785,
+      "sha256": "e08a40acba7e06148e69597ce8c7a72c7cb6cc5e4306805504ba953b38079438"
+    },
+    {
+      "name": "date=2026-05-29.trades.parquet",
+      "bytes": 139166335,
+      "sha256": "f7cd07135b5cfe0e228ea0795e70dabaa431e28e2cbe0d9d70c7e720ac67b63f"
+    },
+    {
+      "name": "date=2026-05-30.trades.parquet",
+      "bytes": 93480453,
+      "sha256": "547f912d75b7c97fbbc8a1dbca2392a9a97a1f5946bfe4d475aac1a24eb2ff51"
+    },
+    {
+      "name": "date=2026-05-31.trades.parquet",
+      "bytes": 93494733,
+      "sha256": "8b3c60da8117fe8089e6119111f70336684b472452950b861befdee3adf85a90"
+    },
+    {
+      "name": "date=2026-06-01.trades.parquet",
+      "bytes": 152854337,
+      "sha256": "f762a0b8839960cf97a1033cbfb6438e16728ac1aa36f9aae463729cd1f25b01"
+    },
+    {
+      "name": "date=2026-06-02.trades.parquet",
+      "bytes": 182244460,
+      "sha256": "3bb6aa01361e8df7674a7ec3e0d9ef2cb756ee921ec5e68010a27a151665a0ac"
+    },
+    {
+      "name": "date=2026-06-03.trades.parquet",
+      "bytes": 162397280,
+      "sha256": "af7e1d2f560f2c1476bc8445da2092db9a46a503b05e252fae6e5470fc034fba"
+    },
+    {
+      "name": "date=2026-06-04.trades.parquet",
+      "bytes": 214758784,
+      "sha256": "b7eafdc373e9b297553c33bce675cf44bb59034937501226ebf5a641f87628bf"
+    },
+    {
+      "name": "date=2026-06-05.trades.parquet",
+      "bytes": 242207626,
+      "sha256": "60aa34a7015eddd71d860817ac6cdcb63a5d34d722617d4da27e63b39c061424"
+    },
+    {
+      "name": "date=2026-06-06.trades.parquet",
+      "bytes": 166110470,
+      "sha256": "a11460571a4f948b7257bbc843d6d2c00161bcda81350d26f4e3fc95f2b042e3"
+    },
+    {
+      "name": "date=2026-06-07.trades.parquet",
+      "bytes": 172544881,
+      "sha256": "daa279addc3146b442d1c4b8ed4192df86e0b07337408f6d6036e340e8ff800f"
+    },
+    {
+      "name": "date=2026-06-08.trades.parquet",
+      "bytes": 186219238,
+      "sha256": "493566471edcfbf4fcba0806637ee40bf5a9d35e73a5e3ac029a9326fbeae1ee"
+    },
+    {
+      "name": "date=2026-06-09.trades.parquet",
+      "bytes": 170761696,
+      "sha256": "de02a708cd5c9fe498e75dfca83989c1a16ebf2d63a43ef685bd4380d63bae88"
+    },
+    {
+      "name": "date=2026-06-10.trades.parquet",
+      "bytes": 178515123,
+      "sha256": "74c7b6ba3cab0492ae8de54c7d4d3de1442659bb9f0c1ea7df821a17908e4d4b"
+    },
+    {
+      "name": "date=2026-06-11.trades.parquet",
+      "bytes": 148073912,
+      "sha256": "d357fabcb416bee197a567c8dd3c961376855104372eb22c15d65760795eba79"
+    },
+    {
+      "name": "date=2026-06-12.trades.parquet",
+      "bytes": 123899036,
+      "sha256": "e2a0b911d45c0316b37c123e22f291d06b39d7cf06f72e3412ef78fc6f7f41fa"
+    },
+    {
+      "name": "date=2026-06-13.trades.parquet",
+      "bytes": 81621741,
+      "sha256": "bac0fdf3afe22100fba2464f83dbdcd897a3a5140ea993afa9640408e161f914"
+    },
+    {
+      "name": "date=2026-06-14.trades.parquet",
+      "bytes": 90052045,
+      "sha256": "859da13472435eab44956eca434539a3f88888d1398c84ecb711739aa7a33375"
+    },
+    {
+      "name": "date=2026-06-15.trades.parquet",
+      "bytes": 134101637,
+      "sha256": "b972ca18b40c6922624b97bdf77729e9c0103f0faf249f7b21480d50d484d165"
+    },
+    {
+      "name": "date=2026-06-16.trades.parquet",
+      "bytes": 153140581,
+      "sha256": "660d14f4df79e272f042023b826f3d60840171a517e90de741ec776ea9b113b3"
+    },
+    {
+      "name": "date=2026-06-17.trades.parquet",
+      "bytes": 162783346,
+      "sha256": "59bc312de76d1cf8cdd00bc00732d1c0a2ddaaf9f8639fd2ca35086e6fb3a7e9"
+    },
+    {
+      "name": "date=2026-06-18.trades.parquet",
+      "bytes": 152299906,
+      "sha256": "ed0e4a7643d9ef60784dc1ca48fb5b1016d80d63d645d3e846263bcce993648d"
+    },
+    {
+      "name": "date=2026-06-19.trades.parquet",
+      "bytes": 117112384,
+      "sha256": "04885117ed498cde9e24a10780e7c719e9813ab10015251c674175430327ba17"
+    },
+    {
+      "name": "date=2026-06-20.trades.parquet",
+      "bytes": 90233838,
+      "sha256": "b7818a5d26db716057ceae2910afa3af0fb604913c972f506c7c789d928dd1d7"
+    },
+    {
+      "name": "date=2026-06-21.trades.parquet",
+      "bytes": 92001485,
+      "sha256": "157f59223436d3ae0d0dc4fa45c3852523e2b4243121c4a8d774082b015e3741"
+    },
+    {
+      "name": "date=2026-06-22.trades.parquet",
+      "bytes": 128373854,
+      "sha256": "f7b137a3be1859ae47f3993a05fce6050c07bafe764e92e5708e378a7252a20b"
+    },
+    {
+      "name": "date=2026-06-23.trades.parquet",
+      "bytes": 142225359,
+      "sha256": "9d7fd39dc07145a615051381e76d6a4f1fb8aee86be3cbfb12f5cef3a3481db8"
+    },
+    {
+      "name": "date=2026-06-24.trades.parquet",
+      "bytes": 166654936,
+      "sha256": "f6d3895c6a6c5cf25764aca9530f3c298379f830dbad44ab27d4f706d8c3b5d3"
+    },
+    {
+      "name": "date=2026-06-25.trades.parquet",
+      "bytes": 149117535,
+      "sha256": "44868d25df017dae07921fb58c6161fedba2c13b52fed4cb926ef71f3ef59235"
+    },
+    {
+      "name": "date=2026-06-26.trades.parquet",
+      "bytes": 141434499,
+      "sha256": "260fd2ffba62115212d7140a30bf09f114f6cffcec9315582aa8d0de2165975a"
+    },
+    {
+      "name": "date=2026-06-27.trades.parquet",
+      "bytes": 81013664,
+      "sha256": "177dc8360c27db596ebfa57b99566a8d5606d2df0ca2fc27d86192f4cd035a37"
+    },
+    {
+      "name": "date=2026-06-28.trades.parquet",
+      "bytes": 87078482,
+      "sha256": "1890d81d041664c9e66a22146345b4e143aaa5c161fb3ab09a2e1b788b0c7f48"
+    },
+    {
+      "name": "date=2026-06-29.trades.parquet",
+      "bytes": 127232654,
+      "sha256": "38eca68a56ba4682e301d5742f7e24b5f0603c83d280cf731ee59e28b00d6c0d"
+    },
+    {
+      "name": "date=2026-06-30.trades.parquet",
+      "bytes": 115483194,
+      "sha256": "20d2783a09c610a9a169ead6550cb94a7ca19b84d10e3443b4fef2a08e2fa239"
+    }
+  ],
+  "f1": {
+    "lock_digest": "6bc714d87ed9fc1e3845d6b1f4c41181b6846db132139b007b209260c9b875ca",
+    "head": "3cffbb93c5bf683751bde0490ba20dd16489d459",
+    "code_signature_record_exists": true
+  },
+  "dry_runs": [
+    {
+      "record": "horizon_zf1_dryrun.json",
+      "sha256": "8f187c7108bb59595d8cc8b0b87f4e58c259ba14c9b71aecc02d8140267fde9a",
+      "seeds": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16,
+        17,
+        18,
+        19,
+        20,
+        27,
+        28,
+        29,
+        30,
+        31,
+        32,
+        33,
+        34,
+        35,
+        36,
+        21,
+        22,
+        23,
+        24,
+        25,
+        26
+      ],
+      "outcome": "pass"
+    }
+  ],
+  "signature": {
+    "date": "2026-12-21",
+    "digest": "e852d1d9dc79de5c27485fb056bfec051706307c11c0743a76348bd055dced34",
+    "how": "The owner answered \"Sign draft 30 (Recommended)\" in the coordinator seat cross-session-audit-reconnect-tracks between its clock reads 2026-12-21T01:46:53Z and 2026-12-21T01:51:33Z, for the lock draft file .superpowers/research/reports/2026-12-01 E1 lock draft.md (sha256 af68f1fb53a4e934411b97c9eaa1fcf623d9b6de1e3146c28c9f2a27d33af03c, text to sign cut d5ee6e13f013613a4e9ad4ed616dbd4d45dbe5845c7a23f0ec3754b93586a896) and the code at commit 896ff34e7ecaa712886ff2c3076ee8886b7b9d25. The options not chosen were \"Hold again\" and \"Do not register E1\"."
+  },
+  "amendments": []
+}

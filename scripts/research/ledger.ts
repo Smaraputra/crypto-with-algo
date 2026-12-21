@@ -19,6 +19,11 @@ export interface LedgerEntry {
   date: string;
   /** Trials this entry adds. The baseline carries the whole prior count. */
   trials: number;
+  /**
+   * 'measurement': a registered study that evaluates no trading rule and computes no return of one, so it adds
+   * no trial (trials 0) and changes no total. Absent on every entry that adds trials.
+   */
+  kind?: 'measurement';
   /** Where the trials are declared (file and constant or line). */
   source: string;
 }
@@ -201,6 +206,14 @@ export const LEDGER: readonly LedgerEntry[] = [
     trials: 1,
     source:
       'scripts/research/py/horizon/v1/lock.py (trial F of the horizon-v1 lock, TRIALS = 1, signed by the owner 2026-12-19 on digest b76975d4a038de11cceead4683a7ac0ae6af04aeeb2a784bbe8dd290c14809d5): the simple flag "yesterday was in the top fifth" (per coin the previous day RV ranked against its previous 365 days, the median rank of the ten signal coins, HIGH at 0.80 or above, no hysteresis, no dwell) used as a stay-out filter on the same stream, days and export as horizon-v1, judged by the Sharpe ratio of the filtered stream against 10,000 run-length permutations of the flag from its own generator, at p <= 0.10 with its own verdict (owner 2026-12-03: "Yes, test both", "0.10 each"). Registration anchor: scripts/research/py/records/horizon_v1_registration.json.',
+  },
+  {
+    id: 'horizon-zf1',
+    date: '2026-12-21',
+    trials: 0,
+    kind: 'measurement',
+    source:
+      'scripts/research/py/horizon/zf1/lock.py (study id horizon-zf1, 0 trials, a measurement, rule 14, signed by the owner 2026-12-21 on digest e852d1d9dc79de5c27485fb056bfec051706307c11c0743a76348bd055dced34, lock draft 30): whether the zero-fee account class on Lighter perpetuals is picked off by the faster premium class, measured on real fills of the public trade archive in two legs (M resting orders, T taker orders) over the 20 judged weeks 2026-02-09 to 2026-06-28, one read, PASS, FAIL or CANNOT BE DECIDED per leg against a line of 0.10 scaled bps a fill. No rule is traded, no return of a rule is computed, and the two verdicts are charged to neither the forward ceiling nor the sealed budget. No outcome unparks Lighter, starts a forward test or changes horizon-f1: each verdict is on file for a later owner decision. Registration anchor: scripts/research/py/records/horizon_zf1_registration.json.',
   },
 ];
 

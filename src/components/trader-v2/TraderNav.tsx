@@ -2,7 +2,7 @@ import React from 'react';
 import Link from 'next/link';
 import { cn } from '@/lib/utils';
 
-export type TraderNavTab = 'overview' | 'positions' | 'demo' | 'signals' | 'engine' | 'live';
+export type TraderNavTab = 'overview' | 'compare' | 'positions' | 'demo' | 'signals' | 'engine' | 'live';
 
 export interface TraderNavProps {
   current?: TraderNavTab;
@@ -17,6 +17,7 @@ interface NavItem {
 
 const NAV_ITEMS: readonly NavItem[] = [
   { id: 'overview', label: 'Overview', href: '/trader' },
+  { id: 'compare', label: 'Compare', href: '/trader/compare' },
   { id: 'positions', label: 'Positions', href: '/trader/positions' },
   { id: 'demo', label: 'Demo follower', href: '/trader/demo' },
   { id: 'signals', label: 'Signals', href: '/trader/signals' },

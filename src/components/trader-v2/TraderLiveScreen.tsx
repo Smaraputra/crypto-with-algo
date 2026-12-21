@@ -7,6 +7,7 @@ import { useTraderView } from '@/hooks/useTraderView';
 import type { LiveTradeFigures } from '@/lib/trader/live/figures';
 import type { LiveData } from '@/lib/trader/web/views';
 import { cn } from '@/lib/utils';
+import { heldLiveHalt } from '@/lib/trader/web/health';
 import { directionClass, formatDuration, formatPct, formatPrice, formatUsdt, formatUtcDateTime } from './format';
 import { bookTag, coinOf } from './labels';
 import { TraderNav } from './TraderNav';
@@ -58,6 +59,9 @@ function FinishedNotes({ figures, muted }: { figures: LiveTradeFigures | null; m
 
 const NA = <span className="text-muted-foreground">n/a</span>;
 
+const LIVE_DESCRIPTION =
+  'The leveraged follower of the four dynamic books, on the Binance demo venue. No live key is on the server. Mode and halt state are shown per venue below.';
+
 function marginBasisNote(basis: 'entry' | 'sized' | null | undefined): string | null {
   return basis === 'entry' ? 'at entry' : basis === 'sized' ? 'sized' : null;
 }
@@ -75,7 +79,7 @@ export function TraderLiveScreen({ initialData }: TraderLiveScreenProps) {
       <div className="space-y-6">
         <PageHeader
           title="Live follower"
-          description="The leveraged follower of the four dynamic books. It runs as a dry run on the Binance demo venue until the owner switches it on."
+          description={LIVE_DESCRIPTION}
         />
         <TraderNav current="live" />
         {query.isError ? (
@@ -107,7 +111,7 @@ export function TraderLiveScreen({ initialData }: TraderLiveScreenProps) {
     <div className="space-y-6">
       <PageHeader
         title="Live follower"
-        description="The leveraged follower of the four dynamic books. It runs as a dry run on the Binance demo venue until the owner switches it on."
+        description={LIVE_DESCRIPTION}
       />
       <TraderNav current="live" />
 
@@ -145,9 +149,15 @@ export function TraderLiveScreen({ initialData }: TraderLiveScreenProps) {
 
                   {state.halted && (
                     <div>
-                      <span className="text-down font-medium">
-                        Halted: {state.haltReason ?? 'unknown'}
-                      </span>
+                      {heldLiveHalt(state) ? (
+                        <span className="text-foreground font-medium">
+                          Halted: {state.haltReason ?? 'unknown'}, held by the owner until {heldLiveHalt(state)!.until}
+                        </span>
+                      ) : (
+                        <span className="text-down font-medium">
+                          Halted: {state.haltReason ?? 'unknown'}
+                        </span>
+                      )}
                     </div>
                   )}
 

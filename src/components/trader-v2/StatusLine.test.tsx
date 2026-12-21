@@ -37,6 +37,38 @@ describe('StatusLine', () => {
     expect(screen.getByText('0 resting orders')).toBeInTheDocument();
   });
 
+  it('renders a warn item\'s note without red and the heading "Nothing needs you"', () => {
+    const healthWithNote: HealthItem[] = [
+      { service: 'engine', level: 'ok', label: 'v7', cause: null },
+      { service: 'demo', level: 'ok', label: 'sending', cause: null },
+      { service: 'signals', level: 'ok', label: 'live', cause: null },
+      {
+        service: 'live',
+        level: 'warn',
+        label: 'halted on demo, held',
+        cause: null,
+        note: 'Held by the owner until a registered pass: position_mismatch since 2026-11-27 17:46 UTC',
+      },
+    ];
+
+    render(
+      <StatusLine
+        health={healthWithNote}
+        deploy={BASE_DEPLOY_OPEN}
+        restingOrders={0}
+        lastEvaluatedBarT={1795248000000}
+        nowMs={1795266120000}
+      />
+    );
+
+    expect(screen.getByRole('heading', { level: 2 })).toHaveTextContent('Nothing needs you');
+    const note = screen.getByText('Held by the owner until a registered pass: position_mismatch since 2026-11-27 17:46 UTC');
+    expect(note).toBeInTheDocument();
+    expect(note).not.toHaveClass('text-down');
+    expect(note).toHaveClass('text-ink-2');
+    expect(screen.queryByText(/^Needs you:/)).not.toBeInTheDocument();
+  });
+
   it('renders "1 needs you" and cause text with Needs you: marker for one down item', () => {
     const healthWithDown: HealthItem[] = [
       { service: 'engine', level: 'down', label: 'v7', cause: 'killed' },
