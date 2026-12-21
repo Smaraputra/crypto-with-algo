@@ -208,7 +208,9 @@ function DotChart({
                   {/* Tooltip on hover/focus */}
                   <div
                     role="tooltip"
-                    className="pointer-events-none absolute z-10 left-1/2 -translate-x-1/2 top-full mt-1 w-max max-w-[240px] bg-card border border-line rounded-[8px] p-2.5 text-[13px] shadow-none invisible opacity-0 group-hover:visible group-hover:opacity-100 group-focus-within:visible group-focus-within:opacity-100 transition-opacity motion-reduce:transition-none"
+                    // display:none while hidden (an invisible box still widens a phone page) and anchored to the
+                    // track's right edge, so a shown tooltip opens leftwards inside the panel.
+                    className="pointer-events-none absolute z-10 right-0 top-full mt-1 w-max max-w-[240px] bg-card border border-line rounded-[8px] p-2.5 text-[13px] shadow-none hidden group-hover:block group-focus-within:block"
                   >
                     <p className="font-semibold text-foreground">{r.tag}</p>
                     <p className="font-sans tabular-nums text-foreground mt-0.5">
