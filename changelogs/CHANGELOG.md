@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added: the book page charts the result over time, per trade, and per day
+- A full-access book page gains three charts for the selected version: the cumulative result over the closed trades (each engine version an unjoined segment on a numeric time axis, a minus-BTC line on demand, a drawdown strip underneath), a result-per-trade histogram that writes the `rmin`/`rmax` closed-list filter (plain bars for net-USDT books), and an entries-per-day chart from the shared versions query. Exit reasons moved out of the orders panel into "How trades ended" bars. The filter line sits above the closed table with a Clear button, and a version change clears it.
+
 ### Fixed: the Compare tab fits a phone screen
 - The "How trades ended" legend sat in the panel's non-wrapping action slot and ran 654 px wide at 390 px. It now sits in the panel body and wraps.
 

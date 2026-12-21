@@ -15,13 +15,17 @@ export interface BookSectionProps {
   book: string;
   version: string;
   page: string;
+  rmin: string;
+  rmax: string;
 }
 
-export async function BookSection({ book, version, page }: BookSectionProps) {
+export async function BookSection({ book, version, page, rmin, rmax }: BookSectionProps) {
   await connectDB();
   const params = new URLSearchParams({ book });
   if (version) params.set('version', version);
   if (page) params.set('page', page);
+  if (rmin) params.set('rmin', rmin);
+  if (rmax) params.set('rmax', rmax);
 
   let data: BookData;
   try {

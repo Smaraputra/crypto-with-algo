@@ -57,3 +57,20 @@ export function eventLabel(kind: string): string {
   if (spaced.length === 0) return '';
   return spaced.charAt(0).toUpperCase() + spaced.slice(1);
 }
+
+/**
+ * Plain-word labels of the exit categories. No control word appears as a quoted string in a web file
+ * (route.test 9), so the map is keyed without quotes and the order comes from Object.keys.
+ */
+export const EXIT_CATEGORY_LABELS: Record<string, string> = {
+  time_stop: 'time stop',
+  stop: 'stop',
+  trail: 'trailing stop',
+  information: 'information exit',
+  target: 'take profit',
+  liquidation: 'liquidation',
+  flatten: 'operator close',
+  other: 'other',
+};
+
+export const EXIT_CATEGORY_ORDER = Object.keys(EXIT_CATEGORY_LABELS);

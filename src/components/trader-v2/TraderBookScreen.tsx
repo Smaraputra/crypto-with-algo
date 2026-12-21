@@ -6,9 +6,13 @@ import { useRouter } from 'next/navigation';
 import { PageHeader, Panel, StateNotice } from '@/components/kit';
 import { Button } from '@/components/ui/button';
 import { useTraderView } from '@/hooks/useTraderView';
-import type { BookData } from '@/lib/trader/web/views';
+import type { BookData, VersionsData } from '@/lib/trader/web/views';
 import { cn } from '@/lib/utils';
 import { ResultFigure } from './BooksTable';
+import { EntriesPerDay } from './EntriesPerDay';
+import { ExitReasonBars } from './ExitReasonBars';
+import { ResultHistogram } from './ResultHistogram';
+import { ResultOverTime } from './ResultOverTime';
 import { ClosedPositionsTable } from './ClosedPositionsTable';
 import {
   directionClass,
@@ -38,33 +42,66 @@ export function TraderBookScreen({ initialData }: TraderBookScreenProps) {
     String(initialData.selection.version)
   );
   const [page, setPage] = useState<number>(initialData.page);
+  const [resultFilter, setResultFilter] = useState<BookData['resultFilter'] | null>(
+    initialData.resultFilter ?? null
+  );
 
   const params: Record<string, string> = { book: initialData.book, version };
   if (page > 1) params.page = String(page);
+  if (resultFilter?.min != null) params.rmin = String(resultFilter.min);
+  if (resultFilter?.max != null) params.rmax = String(resultFilter.max);
+
+  const initialParams = (d: BookData) =>
+    version === String(d.selection.version) && page === d.page &&
+    resultFilter?.min === (d.resultFilter?.min ?? null) &&
+    resultFilter?.max === (d.resultFilter?.max ?? null);
 
   const query = useTraderView<BookData>(
     'book',
     params,
-    version === String(initialData.selection.version) && page === initialData.page ? initialData : undefined
+    initialParams(initialData) ? initialData : undefined
   );
 
-  const updateUrl = (nextVersion: string, nextPage: number) => {
+  // Entries per day reads the shared versions query, the same key the overview uses.
+  const versionsQuery = useTraderView<VersionsData>(
+    'versions',
+    {},
+    undefined,
+    { staleTime: 60_000, refetchInterval: 300_000 }
+  );
+  const entryDays =
+    version === 'all'
+      ? null
+      : versionsQuery.data?.cells?.find(
+          (c) => c.book === initialData.book && c.version === Number(version)
+        )?.entriesPerDay ?? null;
+
+  const updateUrl = (nextVersion: string, nextPage: number, nextFilter: BookData['resultFilter'] | null) => {
     const q = new URLSearchParams({ version: nextVersion });
     if (nextPage > 1) q.set('page', String(nextPage));
+    if (nextFilter?.min != null) q.set('rmin', String(nextFilter.min));
+    if (nextFilter?.max != null) q.set('rmax', String(nextFilter.max));
     router.replace(`/trader/books/${initialData.book}?${q.toString()}`, { scroll: false });
   };
 
-  // A version change reshapes the list, so the page goes back to 1 rather than landing empty.
+  // A version change reshapes the list, so the page goes back to 1 and the result filter clears.
   const handleVersionChange = (nextVersion: string) => {
     setVersion(nextVersion);
     setPage(1);
-    updateUrl(nextVersion, 1);
+    setResultFilter(null);
+    updateUrl(nextVersion, 1, null);
   };
 
   const handlePageChange = (nextPage: number) => {
     setPage(nextPage);
-    updateUrl(version, nextPage);
+    updateUrl(version, nextPage, resultFilter);
     closedPanelRef.current?.scrollIntoView({ behavior: 'auto' });
+  };
+
+  const handleFilterChange = (nextFilter: { min: number; max: number } | null) => {
+    setResultFilter(nextFilter);
+    setPage(1);
+    updateUrl(version, 1, nextFilter);
   };
 
   const data = query.data;
@@ -250,6 +287,49 @@ export function TraderBookScreen({ initialData }: TraderBookScreenProps) {
           </div>
         </Panel>
 
+        {data.series ? (
+          <Panel title="Result over time" level={2}>
+            <ResultOverTime series={data.series} />
+          </Panel>
+        ) : null}
+
+        {data.series || Object.keys(data.exitReasons).length > 0 ? (
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-start">
+            {data.series ? (
+              <Panel title="Result per trade" level={2}>
+                <ResultHistogram
+                  points={data.series[0].points}
+                  basis={data.result.basis === 'net-usdt' ? 'net-usdt' : 'gross-pct'}
+                  selected={
+                    resultFilter && resultFilter.min !== null && resultFilter.max !== null
+                      ? { min: resultFilter.min, max: resultFilter.max }
+                      : null
+                  }
+                  onSelect={handleFilterChange}
+                  filterable={data.result.basis === 'gross-pct'}
+                />
+              </Panel>
+            ) : null}
+            {Object.keys(data.exitReasons).length > 0 ? (
+              <Panel title="How trades ended" level={2}>
+                <ExitReasonBars exitReasons={data.exitReasons} />
+              </Panel>
+            ) : null}
+          </div>
+        ) : null}
+
+        {version !== 'all' ? (
+          <Panel title="Entries per day" level={2}>
+            {versionsQuery.isLoading ? (
+              <div className="bg-muted rounded-[8px] animate-pulse h-[160px]" aria-hidden="true" />
+            ) : entryDays !== null ? (
+              <EntriesPerDay days={entryDays} />
+            ) : versionsQuery.isError ? null : (
+              <span className="text-muted-foreground text-[14px]">n/a</span>
+            )}
+          </Panel>
+        ) : null}
+
         {/* Against BTC Panel */}
         <Panel title="Against BTC" level={2}>
           <div className="space-y-3">
@@ -381,38 +461,19 @@ export function TraderBookScreen({ initialData }: TraderBookScreenProps) {
           </Panel>
         )}
 
-        {/* Exits and orders Panel */}
-        <Panel title="Exits and orders" level={2}>
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-6 text-[14px]">
-            <div>
-              <h3 className="text-[14px] font-semibold text-ink-2 mb-2">Exit reasons</h3>
-              {Object.entries(data.exitReasons).length === 0 ? (
-                <span className="text-muted-foreground">n/a</span>
-              ) : (
-                <ul className="space-y-1.5 font-sans tabular-nums text-foreground">
-                  {Object.entries(data.exitReasons).map(([category, count]) => (
-                    <li key={category}>
-                      {category.replace(/_/g, ' ')} {count}
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </div>
-            <div>
-              <h3 className="text-[14px] font-semibold text-ink-2 mb-2">Orders</h3>
-              {Object.entries(data.orders).length === 0 ? (
-                <span className="text-muted-foreground">n/a</span>
-              ) : (
-                <ul className="space-y-1.5 font-sans tabular-nums text-foreground">
-                  {Object.entries(data.orders).map(([orderType, count]) => (
-                    <li key={orderType}>
-                      {orderType} {count}
-                    </li>
-                  ))}
-                </ul>
-              )}
-            </div>
-          </div>
+        {/* Orders panel (the exit reasons moved into "How trades ended") */}
+        <Panel title="Orders" level={2}>
+          {Object.keys(data.orders).length === 0 ? (
+            <span className="text-muted-foreground text-[14px]">n/a</span>
+          ) : (
+            <ul className="space-y-1.5 font-sans tabular-nums text-foreground text-[14px]">
+              {Object.entries(data.orders).map(([orderType, count]) => (
+                <li key={orderType}>
+                  {orderType} {count}
+                </li>
+              ))}
+            </ul>
+          )}
         </Panel>
 
         {/* Positions Panel */}
@@ -447,6 +508,18 @@ export function TraderBookScreen({ initialData }: TraderBookScreenProps) {
                   </div>
                 </div>
               )}
+              {resultFilter != null ? (
+                <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
+                  <p className="text-[14px] text-muted-foreground">
+                    Showing {data.closedTotal} trades from{' '}
+                    {resultFilter.min !== null ? formatPct(resultFilter.min, { signed: true }) : 'any'}{' '}
+                    to {resultFilter.max !== null ? formatPct(resultFilter.max, { signed: true }) : 'any'}.
+                  </p>
+                  <Button variant="outline" onClick={() => handleFilterChange(null)}>
+                    Clear
+                  </Button>
+                </div>
+              ) : null}
               <ClosedPositionsTable
                 rows={closedPositions}
                 caption={`Closed positions for ${data.ruleTag}`}

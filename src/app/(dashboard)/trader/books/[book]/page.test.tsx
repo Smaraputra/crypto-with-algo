@@ -123,7 +123,7 @@ describe('/trader/books/[book] page', () => {
       counts: {},
     });
 
-    const result = await BookSection({ book: 'control', version: '2', page: '2' });
+    const result = await BookSection({ book: 'control', version: '2', page: '2', rmin: '', rmax: '' });
 
     expect(mockConnectDB).toHaveBeenCalled();
     expect(mockBuildView).toHaveBeenCalledWith('book', expect.any(URLSearchParams));
@@ -134,10 +134,46 @@ describe('/trader/books/[book] page', () => {
     expect(result).toBeTruthy();
   });
 
+  it('calls notFound on a malformed rmin or rmax before any build', async () => {
+    process.env.ADMIN_EMAIL = 'admin@example.com';
+    mockAuth.mockResolvedValue({ user: { email: 'admin@example.com' } });
+
+    await expect(
+      BookPage({
+        params: Promise.resolve({ book: 't80d' }),
+        searchParams: Promise.resolve({ rmin: 'abc' }),
+      })
+    ).rejects.toThrow('NEXT_NOT_FOUND');
+    await expect(
+      BookPage({
+        params: Promise.resolve({ book: 't80d' }),
+        searchParams: Promise.resolve({ rmax: 'Infinity' }),
+      })
+    ).rejects.toThrow('NEXT_NOT_FOUND');
+
+    expect(mockNotFound).toHaveBeenCalledTimes(2);
+    expect(mockBuildView).not.toHaveBeenCalled();
+  });
+
+  it('the book section forwards rmin and rmax to buildView', async () => {
+    mockBuildView.mockResolvedValue({
+      book: 't80d',
+      selection: { version: 8 },
+      positions: [],
+      counts: {},
+    });
+
+    await BookSection({ book: 't80d', version: '8', page: '', rmin: '-1', rmax: '2.5' });
+
+    const params = mockBuildView.mock.calls[0][1] as URLSearchParams;
+    expect(params.get('rmin')).toBe('-1');
+    expect(params.get('rmax')).toBe('2.5');
+  });
+
   it('the book section calls notFound when buildView throws ViewParamError', async () => {
     mockBuildView.mockRejectedValue(new ViewParamError('version must be 1 to 6 or all'));
 
-    await expect(BookSection({ book: 'control', version: '999', page: '' })).rejects.toThrow('NEXT_NOT_FOUND');
+    await expect(BookSection({ book: 'control', version: '999', page: '', rmin: '', rmax: '' })).rejects.toThrow('NEXT_NOT_FOUND');
 
     expect(mockNotFound).toHaveBeenCalledTimes(1);
   });
