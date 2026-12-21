@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added: the Compare tab on /trader puts every book's settings and versioned results side by side
+- `/trader/compare` (admin, between Overview and Positions) shows four panels for a chosen engine version: the rule-settings matrix of every book (short values, the full text on hover and for screen readers, a twin's differing setting bold), the mean-result-a-trade dot plot, per-book statistics (closed, hit rate with a bar, average hold, fees a trade, entries a day, how trades ended as a stacked mix), and the dynamic-minus-static difference per pair once 100 pairs have closed. A withheld book keeps only its counts; a pair below 100 pairs says when its difference appears. The version switch is per-version only and writes `?version=` without scrolling.
+
 ### Fixed: the compare chart's hidden data table no longer widens the trader overview on phones
 - The visually hidden table carried `sr-only` itself, and a table ignores the 1 px box, so it laid out 468 px wide and widened the page at 390 px. The class now sits on a wrapping element.
 

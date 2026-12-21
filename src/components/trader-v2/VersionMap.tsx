@@ -19,7 +19,7 @@ export interface VersionMapProps {
 }
 
 /** The pairs group, in the order the overview lists it. */
-const PAIR_GROUP: TraderBook[] = [
+export const PAIR_GROUP: TraderBook[] = [
   'p1a',
   't80',
   't80d',
@@ -35,7 +35,7 @@ const PAIR_GROUP: TraderBook[] = [
   'stf',
   'stfd',
 ];
-const CONTROL_GROUP: TraderBook[] = ['control'];
+export const CONTROL_GROUP: TraderBook[] = ['control'];
 
 const GROUP_NOTE = 'Groups are not ranked against each other: each reports on its own basis.';
 
@@ -109,9 +109,7 @@ function Cell({ book, version, cell, current }: { book: TraderBook; version: num
     return (
       <td className={tdClass}>
         <span className="block font-semibold text-foreground tabular-nums">{closedText}</span>
-        <span className="block text-[13px] text-muted-foreground">
-          withheld, {cell.pairs.closed} of {cell.pairs.min} pairs
-        </span>
+        <span className="block text-[13px] text-muted-foreground">withheld</span>
         <PairRail closed={cell.pairs.closed} min={cell.pairs.min} label={`${bookTag(book)} in v${version}`} />
       </td>
     );

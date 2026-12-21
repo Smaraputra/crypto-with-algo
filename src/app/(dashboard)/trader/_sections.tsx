@@ -1,8 +1,8 @@
 import React from 'react';
 import { notFound } from 'next/navigation';
 import { connectDB } from '@/lib/mongodb';
-import { buildView, ViewParamError, type BookData, type OverviewData, type PositionsData } from '@/lib/trader/web/views';
-import { TraderBookScreen, TraderOverviewScreen, TraderPositionsScreen } from '@/components/trader-v2';
+import { buildView, ViewParamError, type BookData, type OverviewData, type PositionsData, type VersionsData } from '@/lib/trader/web/views';
+import { TraderBookScreen, TraderCompareScreen, TraderOverviewScreen, TraderPositionsScreen } from '@/components/trader-v2';
 
 /** The overview's reads, inside the page's Suspense so the header and nav stream first. */
 export async function OverviewSection() {
@@ -62,4 +62,15 @@ export async function PositionsSection({ book, status, symbol, version, page }: 
   // the version and page the server used when the URL left them out or asked beyond the last page.
   const initialFilters = { book, status, symbol, version: version || String(data.selection.version), page: String(data.page) };
   return <TraderPositionsScreen initialData={data} initialFilters={initialFilters} />;
+}
+
+export interface CompareSectionProps {
+  /** The validated ?version= value, null when the URL gave none (or 'all'): the screen opens on the current version. */
+  version: number | null;
+}
+
+export async function CompareSection({ version }: CompareSectionProps) {
+  await connectDB();
+  const data = (await buildView('versions', new URLSearchParams())) as VersionsData;
+  return <TraderCompareScreen initialData={data} initialVersion={version ?? data.current} />;
 }

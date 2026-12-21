@@ -85,8 +85,9 @@ describe('VersionMap', () => {
     );
 
     expect(screen.getByText('result never shown (P1-A rule)')).toBeInTheDocument();
-    expect(screen.getByText('withheld, 57 of 100 pairs')).toBeInTheDocument();
+    // The pair progress prints once, inside the rail; the cell line just reads withheld.
     expect(screen.getByRole('img', { name: 'T80 in v9: 57 of 100 closed pairs' })).toBeInTheDocument();
+    expect(screen.getAllByText(/57 of 100 pairs/)).toHaveLength(1);
 
     // The withheld cells carry no result number: the only digits are the pair progress.
     const stfRow = screen.getByRole('rowheader', { name: 'STF' }).closest('tr')!;
