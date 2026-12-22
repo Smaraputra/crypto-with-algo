@@ -792,7 +792,7 @@ def test_13_the_plan(main: W, tmp_path: Path) -> None:
     assert len(planned) == 425 and len(set(ids)) == 425
     assert sum(p.kind == "trial" for p in planned) == 416 and sum(p.kind == "control" for p in planned) == 9
     total = sum(p.configurations for p in planned)
-    registry = scan.PLANNED_BRIEFS[decl.PLANNED_KEY]
+    registry = scan.STUDIES[decl.PLANNED_KEY].planned_cells
     assert total == declaration.counts["charged"] == decl.PLANNED_CHARGED == registry == 425
     assert all(re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}", p.record_id) for p in planned)
     by_id = {p.record_id: p for p in planned}
@@ -1815,7 +1815,8 @@ def test_38_the_seeds_of_the_test_file_are_taken_and_not_reserved() -> None:
 def test_39_the_charged_count_ties_to_the_registry_and_the_declaration() -> None:
     assert decl.COUNTS["charged"] == 425
     assert decl.PLANNED_CHARGED == 425
-    assert scan.PLANNED_BRIEFS[decl.PLANNED_KEY] == 425
+    assert decl.PLANNED_KEY not in scan.PLANNED_BRIEFS
+    assert scan.STUDIES[decl.PLANNED_KEY].planned_cells == 425
     assert len(decl.trial_lines(decl.SIGNALS)) == 416
     assert len(decl.control_ids()) == 9
     assert len(m.lines(decl.SIGNALS)) + len(m.controls()) == 425

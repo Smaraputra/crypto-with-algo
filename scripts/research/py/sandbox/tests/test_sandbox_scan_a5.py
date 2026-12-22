@@ -475,7 +475,7 @@ def test_a_place_held_twice_is_refused_naming_the_second_study() -> None:
     ],
 )
 def test_a_module_study_with_a_bad_list_of_neighbours_is_refused(neighbours: tuple[str, ...], fault: str) -> None:
-    spec = replaced("z9_module", selection="module", place=2, neighbours=neighbours)
+    spec = replaced("z9_module", selection="module", place=5, neighbours=neighbours)
 
     _refused(registry_with(z9_module=spec), "z9_module", fault)
 
@@ -487,7 +487,7 @@ def test_a_signed_study_with_a_neighbour_or_a_place_is_refused() -> None:
 
 def test_a_module_study_that_reads_another_entry_under_a_new_name_is_refused() -> None:
     """A closed module cannot be scanned again under the module line by a registry entry with a new name."""
-    own = replaced("z9_rescan", selection="module", place=2)
+    own = replaced("z9_rescan", selection="module", place=5)
     assert scan.check_selection(registry_with(z9_rescan=own)) is None
 
     same_runs = dataclasses.replace(own, logged_name=scan.STUDIES["xs2_flow_activity"].logged_name)
@@ -523,11 +523,13 @@ def test_the_code_of_amendment_5_is_the_text_it_was_at_its_commit(name: str) -> 
 
 
 def test_a_later_study_may_opt_in_or_stay_signed_and_the_places_sh1_left_are_open() -> None:
-    """SH1 holds place 1 (brief 57e2), so a later module takes a place from 2 to 10 and place 1 is refused."""
+    """SH1 holds place 1 (brief 57e2) and AS1 place 2 (brief 62g), so a later module takes a place from 3 to 10."""
     taken = replaced("z9_taken", selection="module", place=1)
     _refused(registry_with(z9_taken=taken), "z9_taken", "which sh1_short_holds holds already")
+    taken_two = replaced("z9_taken_two", selection="module", place=2)
+    _refused(registry_with(z9_taken_two=taken_two), "z9_taken_two", "which as1_activity_states holds already")
 
-    first = replaced("z9_first", selection="module", place=2)
+    first = replaced("z9_first", selection="module", place=3)
     last = replaced("z9_last", selection="module", place=10, neighbours=("ab1_absorption_retest", "k1_combinations"))
     later = replaced("z9_later")
 

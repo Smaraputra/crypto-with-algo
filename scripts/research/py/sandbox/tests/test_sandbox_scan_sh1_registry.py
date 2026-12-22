@@ -54,8 +54,12 @@ def test_01_the_entry_exists_with_every_field_of_the_brief() -> None:
     assert spec.selection == scan.SELECTION_MODULE == "module"
     assert spec.place == 1
     assert spec.centered is True
-    assert spec.neighbours == NEIGHBOURS == tuple(sorted(name for name in scan.STUDIES if name != STUDY))
-    assert list(scan.STUDIES)[-1] == STUDY
+    assert (
+        spec.neighbours
+        == NEIGHBOURS
+        == tuple(sorted(name for name in scan.STUDIES if name not in (STUDY, "as1_activity_states")))
+    )
+    assert list(scan.STUDIES)[-2:] == [STUDY, "as1_activity_states"]
 
 
 # 2. The cells
@@ -131,8 +135,8 @@ def test_06_the_count_of_sh1_is_in_the_registry_only_and_n_is_8882(tmp_path: Pat
 
     assert STUDY not in scan.PLANNED_BRIEFS
     assert registry[STUDY] == 287
-    assert sum(spec.planned_cells for spec in scan.STUDIES.values()) == 6_233
-    assert sum(scan.PLANNED_BRIEFS.values()) == 2_649
+    assert sum(spec.planned_cells for spec in scan.STUDIES.values()) == 6_658
+    assert sum(scan.PLANNED_BRIEFS.values()) == 2_224
     assert sum(registry.values()) + sum(briefs.values()) == 8_882
     assert scan.trials_of(tmp_path) == (8_882, 8_882, 0)
 
@@ -158,4 +162,4 @@ def test_08_the_other_entries_keep_their_counts_and_selection_fields() -> None:
         assert spec.place is None, name
         assert spec.neighbours == (), name
         assert spec.centered is None, name
-    assert list(scan.STUDIES)[:-1] == list(OTHERS)
+    assert list(scan.STUDIES)[:-2] == list(OTHERS)

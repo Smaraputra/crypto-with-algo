@@ -317,6 +317,7 @@ def test_02_the_planned_count_is_8882_and_xs2_is_counted_once(tmp_path: Path) ->
         "k1_combinations": 53,
         "ab1_absorption_retest": 195,
         "sh1_short_holds": 287,
+        "as1_activity_states": 425,
     }
     assert briefs == {
         "k1_combinations_unrun": 8,
@@ -332,7 +333,6 @@ def test_02_the_planned_count_is_8882_and_xs2_is_counted_once(tmp_path: Path) ->
         "pz1_positioning_fade_banded": 6,
         "pm1_positioning_module": 13,
         "pm1_positioning_module_unrun": 12,
-        "as1_activity_states": 425,
     }
     assert scan.PLANNED_BRIEFS == briefs
     assert sum(registry.values()) + sum(briefs.values()) == 8_882
@@ -358,12 +358,13 @@ def test_03_the_other_entries_are_what_they_were() -> None:
     assert (t1.planned_cells, t1.book, t1.reader, len(t1.cells)) == (675, False, "sandbox.scan_t1", 336)
     c1m = scan.STUDIES["c1m_carry_positioning"]
     assert (c1m.planned_cells, c1m.book, c1m.reader, len(c1m.cells)) == (1_272, True, "sandbox.scan_c1m", 632)
-    assert list(scan.STUDIES)[-5:] == [
+    assert list(scan.STUDIES)[-6:] == [
         "c1m_carry_positioning",
         STUDY,
         "k1_combinations",
         "ab1_absorption_retest",
         "sh1_short_holds",
+        "as1_activity_states",
     ]
     assert list(scan.STUDIES) == [
         "m1_atlas",
@@ -374,6 +375,7 @@ def test_03_the_other_entries_are_what_they_were() -> None:
         "k1_combinations",
         "ab1_absorption_retest",
         "sh1_short_holds",
+        "as1_activity_states",
     ]
 
 

@@ -106,7 +106,7 @@ OWN_SEEDS = (
     TRIAL_SEED,
 )
 
-# The planned count held in `PLANNED_BRIEFS["as1_activity_states"]`, never lowered.
+# The planned count, held in `STUDIES["as1_activity_states"].planned_cells` since build brief 62g, never lowered.
 PLANNED_KEY = "as1_activity_states"
 PLANNED_CHARGED = 425
 

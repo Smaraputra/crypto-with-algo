@@ -225,6 +225,7 @@ def test_the_planned_count_is_8882_and_x1_is_not_counted_twice(tmp_path: Path) -
         "k1_combinations": 53,
         "ab1_absorption_retest": 195,
         "sh1_short_holds": 287,
+        "as1_activity_states": 425,
     }
     assert briefs == {
         "k1_combinations_unrun": 8,
@@ -240,7 +241,6 @@ def test_the_planned_count_is_8882_and_x1_is_not_counted_twice(tmp_path: Path) -
         "pz1_positioning_fade_banded": 6,
         "pm1_positioning_module": 13,
         "pm1_positioning_module_unrun": 12,
-        "as1_activity_states": 425,
     }
     assert sum(registry.values()) + sum(briefs.values()) == 8_882
     assert scan.trials_of(tmp_path) == (8_882, 8_882, 0)

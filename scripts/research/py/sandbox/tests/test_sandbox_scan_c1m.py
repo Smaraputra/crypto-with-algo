@@ -273,6 +273,7 @@ def test_the_planned_count_is_8882_and_c1m_is_counted_once(tmp_path: Path) -> No
         "k1_combinations": 53,
         "ab1_absorption_retest": 195,
         "sh1_short_holds": 287,
+        "as1_activity_states": 425,
     }
     assert briefs == {
         "k1_combinations_unrun": 8,
@@ -288,7 +289,6 @@ def test_the_planned_count_is_8882_and_c1m_is_counted_once(tmp_path: Path) -> No
         "pz1_positioning_fade_banded": 6,
         "pm1_positioning_module": 13,
         "pm1_positioning_module_unrun": 12,
-        "as1_activity_states": 425,
     }
     assert scan.PLANNED_BRIEFS == briefs
     assert sum(registry.values()) + sum(briefs.values()) == 8_882
@@ -318,6 +318,7 @@ def test_the_other_entries_are_what_they_were() -> None:
         "k1_combinations",
         "ab1_absorption_retest",
         "sh1_short_holds",
+        "as1_activity_states",
     ]
 
 

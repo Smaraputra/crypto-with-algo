@@ -46,6 +46,7 @@ from sandbox import (
     EXPLORE_END_MS,
     HISTORY_END_MS,
     ab1_declaration,
+    as1_declaration,
     briefcount,
     c1m_declaration,
     k1_declaration,
@@ -197,11 +198,7 @@ PLANNED_BRIEFS: dict[str, int] = {
     # nominate. No scan reads them and `STUDIES` holds no key of this name, so they are a held count.
     "pm1_positioning_module": 13,
     "pm1_positioning_module_unrun": 12,
-    # AS1's 425 (brief `AS1-activity-states-draft7.md`, "Charged count: 425, study key as1_activity_states": a
-    # cross-sectional book study on XS2's engine with the activity signals `avol`, `ats` and `vret`, all three kept by
-    # its Stage 0 rule). Counted from the owner's approval of 2026-12-19 ("Approve draft 7 (Recommended)"). When its
-    # study registers, this entry moves to `STUDIES`.
-    "as1_activity_states": 425,
+    # AS1's 425 moved to `STUDIES` by brief 62g (2026-12-22).
 }
 
 
@@ -680,6 +677,44 @@ def _sh1_cells() -> tuple[CellSpec, ...]:
     )
 
 
+AS1_READER = "sandbox.scan_as1"
+
+
+def _as1_load(config: dict[str, Any], row: Mapping[str, Any]) -> Market:
+    """The market of an AS1 run, from `sandbox.scan_as1` (imported on use: that module imports this one)."""
+    return importlib.import_module(AS1_READER).load(config, row)
+
+
+def _as1_config(run_dir: Path) -> dict[str, Any]:
+    """The config of an AS1 run, from `sandbox.scan_as1`: its report prints none, see `scan_as1.config_of`."""
+    return importlib.import_module(AS1_READER).config_of(run_dir)
+
+
+def _as1_cells() -> tuple[CellSpec, ...]:
+    """The 208 delay-0 cells of AS1, each with its delay-1 partner and the flat baseline `as1-baseline-flat`.
+
+    Every AS1 cell is a book cell in the sense of Amendment 2, so `book` is set on the entry, as XS2's is. No code of
+    `item_5` or `evaluate_run` changes.
+
+    # CHOICE: as XS2's `_xs2_cells`, the registry is fixed at import and holds the cells of all three signals
+    # (`expand_cells()` with its default). The family of a cell is its signal and direction and its parameter the
+    # lookback L (the full id names the rest). Both are labels of the record only: no item reads them.
+    """
+    cells = []
+    for cell in as1_declaration.expand_cells():
+        cells.append(
+            CellSpec(
+                record_id=as1_declaration.line_id(cell),
+                family=f"{cell.signal}-{cell.direction}",
+                parameter=cell.L,
+                timeframe="1d",
+                arm_id=as1_declaration.line_id(replace(cell, delay=1)),
+                baseline_id=as1_declaration.BASELINE_FLAT_ID,
+            )
+        )
+    return tuple(cells)
+
+
 def _nominable(timeframes: Sequence[str]) -> tuple[str, ...]:
     return tuple(tf for tf in timeframes if complete_bars_in_sealed_span(tf) >= SEALED_BARS_FLOOR)
 
@@ -828,6 +863,42 @@ STUDIES: Mapping[str, StudySpec] = MappingProxyType(
             ),
             place=1,
             centered=True,
+        ),
+        # AS1 (brief `AS1-activity-states-draft7.md`, sha256 `26b4407f...`, approved by the owner on 2026-12-19,
+        # "Approve draft 7 (Recommended)"). It holds place 2 by the order of entry in the scan edit log (SH1 holds
+        # place 1), and m is 6,658 (its 425 and the 6,233 of the eight studies above). Every registered study is a
+        # neighbour. It is a book study whose universe is chosen by rank (the top 30, 50 or 100 by quote volume), so
+        # Amendment 6 cannot cover it and `centered` is False.
+        "as1_activity_states": StudySpec(
+            name="as1_activity_states",
+            # The name the runner logs: the importable module of the study (`sandbox.studies.as1_activity_states`).
+            logged_name="sandbox.studies.as1_activity_states",
+            planned_cells=425,
+            fitted=False,
+            fitted_keys=(),
+            eras=("perp",),
+            timeframes=_nominable(("1d",)),
+            cells=_as1_cells(),
+            config_of=_as1_config,
+            load=_as1_load,
+            book=True,
+            extra_charged_ids=tuple(
+                control for control in as1_declaration.control_ids() if control != as1_declaration.BASELINE_FLAT_ID
+            ),
+            reader=AS1_READER,
+            selection=SELECTION_MODULE,
+            neighbours=(
+                "ab1_absorption_retest",
+                "c1m_carry_positioning",
+                "k1_combinations",
+                "m1_atlas",
+                "sh1_short_holds",
+                "t1_time_series",
+                "x1_cross_section",
+                "xs2_flow_activity",
+            ),
+            place=2,
+            centered=False,
         ),
     }
 )

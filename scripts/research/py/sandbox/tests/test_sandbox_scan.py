@@ -793,8 +793,8 @@ def test_e_n_is_the_larger_of_the_planned_and_the_logged_counts(tmp_path: Path) 
     # 6 of PZ1 (`pz1_positioning_fade_banded`, owner 2026-12-15, "Approve draft 5 (Recommended)"), 8,432, and the held
     # 25 of PM1 (`pm1_positioning_module` 13 and `pm1_positioning_module_unrun` 12, owner 2026-12-16, "Run
     # all-accounts half as diagnostic"), 8,457, and the held 425 of AS1 (`as1_activity_states`, owner 2026-12-19,
-    # "Approve draft 7 (Recommended)"), 8,882 in all. SH1's 287 moved to the registry by brief 57e2 (2026-12-16),
-    # so the briefs hold 2,649 and the registry 6,233.
+    # "Approve draft 7 (Recommended)"), 8,882 in all. SH1's 287 moved to the registry by brief 57e2 (2026-12-16) and
+    # AS1's 425 by brief 62g (2026-12-22), so the briefs hold 2,224 and the registry 6,658.
     assert scan.PLANNED_BRIEFS == {
         "k1_combinations_unrun": 8,
         "dr1_depth_rank": 4,
@@ -809,7 +809,6 @@ def test_e_n_is_the_larger_of_the_planned_and_the_logged_counts(tmp_path: Path) 
         "pz1_positioning_fade_banded": 6,
         "pm1_positioning_module": 13,
         "pm1_positioning_module_unrun": 12,
-        "as1_activity_states": 425,
     }
     assert 867 + 144 + 416 + 32 + 78 + 380 + 260 == 2_177
     assert scan.trials_of(tmp_path) == (8_882, 8_882, 0)
@@ -845,6 +844,7 @@ def test_e_the_parts_of_the_planned_count_are_named() -> None:
             "k1_combinations": 53,
             "ab1_absorption_retest": 195,
             "sh1_short_holds": 287,
+            "as1_activity_states": 425,
         },
         {
             "k1_combinations_unrun": 8,
@@ -860,7 +860,6 @@ def test_e_the_parts_of_the_planned_count_are_named() -> None:
             "pz1_positioning_fade_banded": 6,
             "pm1_positioning_module": 13,
             "pm1_positioning_module_unrun": 12,
-            "as1_activity_states": 425,
         },
     )
 
