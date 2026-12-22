@@ -12,11 +12,11 @@ file (`as1-preflight`). Every reader returns nothing from 2025-01-01 onward: the
 is sealed (owner, 2026-12-02), and no figure of this module is a sealed read. The study reads the preflight file and
 imports no code of the preflight.
 
-A run scores every line and returns the results and the report sections. It writes no file: the four artifacts are build
-part 62f2 and the timing command with the size projection is build part 62f3. The two family-wide views of X1 (the
-family-wise share and the label permutation) are not built (ruling A89 of XS2). One gap is stated here for the scan and
-calibration parts: no look-ahead case passes a score of `scores_from_activity` through `AS1Prepared` and the book engine
-of `as1_cells`.
+A run scores every line and returns the results and the report sections. It writes the four artifacts last, through
+`sandbox.as1_artifacts` (build part 62f2). The timing command with the size projection is build part 62f3. The two
+family-wide views of X1 (the family-wise share and the label permutation) are not built (ruling A89 of XS2). One gap is
+stated here for the scan and calibration parts: no look-ahead case passes a score of `scores_from_activity` through
+`AS1Prepared` and the book engine of `as1_cells`.
 
 The environment variable AS1_WORKERS (default 1, at most 6) sets the number of worker processes of the book part. The
 config has no key for it, and it changes no result. The registered study itself is only run by the runner
@@ -42,7 +42,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from sandbox import EXPLORE_END_MS, as1_cells, book, costs, runner, x1_cells
+from sandbox import EXPLORE_END_MS, as1_artifacts, as1_cells, book, costs, runner, x1_cells
 from sandbox import as1_declaration as decl
 from sandbox import as1_features as feat
 from sandbox.calibrate_x1 import code_digest
@@ -419,7 +419,9 @@ def check_preflight(facts: Mapping[str, Any], declaration: decl.Declaration, mar
     """The structure of the preflight file and its tie to the declaration and the market. No figure of a cell.
 
     Refused: kept signals or windows that differ from the declaration, a candidate entry that is missing, extra or names
-    a day that the panel does not hold, and a summary that differs from the universe of this run.
+    a day that the panel does not hold, a summary that differs from the universe of this run, and a file from which the
+    report section of the study cannot be built. Its last statement builds that section, so that a malformed file is
+    refused here, before any artifact is written.
     """
     as1 = facts["as1"]
     if as1["keptSignals"] != list(declaration.kept):
@@ -451,6 +453,13 @@ def check_preflight(facts: Mapping[str, Any], declaration: decl.Declaration, mar
                         raise _candidate_error(name, length, group, universe)
     if facts["base"]["summary"] != json.loads(json.dumps(market.universe.summary())):
         raise ConfigError("the preflight file: the universe summary differs from the market of this run")
+    # Ruling 13.3 of build brief 62f2: the report section is built from the same facts after the artifacts are written,
+    # so a file it cannot be built from is refused here. The five classes are those a malformed file can raise, and a
+    # Terminated or a KeyboardInterrupt is not among them.
+    try:
+        _preflight_section(facts)
+    except (AttributeError, IndexError, KeyError, TypeError, ValueError) as exc:
+        raise ConfigError("the preflight file: the report section cannot be built from it") from exc
 
 
 # 4. Plan, look-ahead cases
@@ -1019,6 +1028,35 @@ def _year_table(line_list: Sequence[decl.AS1Cell], book_results: Sequence[CellRe
     )
 
 
+def _artifact_section(report: as1_artifacts.ArtifactsReport) -> str:
+    """Built after the writes, from the values they return: it calls nothing on the market."""
+    book_check = report.book.check
+    files = {**report.book.rows, **report.features.rows}
+    sizes = {**report.book.file_bytes, **report.features.file_bytes}
+    rows = [(name, files[name], sizes[name]) for name in report.names]
+    book_text = (
+        f"Book lines (X1's schemas): {as1_artifacts.DAILY_FILE} holds one row per charged book line and day of its "
+        "series (cell, day, gross, cost, funding, netExFunding, net, testedGross, testedNet, held), the book controls "
+        f"included. {as1_artifacts.WEIGHTS_FILE} and {as1_artifacts.FUNDING_FILE} hold the books of every delay-0 and "
+        "delay-1 book line with a figure, one row group per line and book (`cell` for its own book, `twin-<lag>` for "
+        "each twin book of a delay-0 line): the weight held after the day's open, the notional traded and its cost, "
+        "and the funding charged per coin and day. They were read back, and the series of every book line with a "
+        "figure, and its twins, was rebuilt from them through the series builder of the engine within 1e-12 of "
+        f"{as1_artifacts.DAILY_FILE}: gross, cost, funding, netExFunding, net and the coins held, and for a delay-0 "
+        "line testedGross and testedNet. The twins of a delay-1 line are not stored, so its tested columns are not "
+        f"rebuilt. {book_check.cells_rebuilt} lines and {book_check.books_rebuilt} books were rebuilt. The funding "
+        "rows were also re-derived from the raw settlements of the pull for every line with a figure."
+    )
+    features_text = (
+        f"{as1_artifacts.FEATURES_FILE}: one row per coin and day of the whole panel and one column per signal and "
+        f"window ({report.features.matrices} matrices, {report.features.columns} columns with coin and day), a null "
+        "where the score is missing, one row group per coin. It was read back and "
+        f"{report.features.values_checked} values were compared with the score matrices exactly. The scan does not "
+        "read it."
+    )
+    return f"## Artifacts\n\n{book_text}\n\n{features_text}\n\n" + _md_table(("file", "rows", "bytes"), rows)
+
+
 def _header(declaration: decl.Declaration, digest: str, preflight_sha256: str) -> list[str]:
     fingerprints = ", ".join(f"{name} {sha}" for name, sha in sorted(declaration.fingerprints.items()))
     return [
@@ -1065,8 +1103,8 @@ def run(context: Context, planned: list[Planned]) -> StudyOutput:
     """Score every line, map the results, check the starts against the preflight and build the report sections.
 
     All of the work (reading, scoring, mapping, validation of the results against the plan, the check of the starts)
-    happens here and no file is written: the artifacts are build part 62f2. A SIGTERM (while the run is in the main
-    thread) ends the run with `Terminated`.
+    happens here and the four artifacts are written last: a failure of the artifact section after them removes them. A
+    SIGTERM (while the run is in the main thread) ends the run with `Terminated`.
     """
     with _sigterm_raises():
         return _run(context, planned)
@@ -1139,7 +1177,16 @@ def _run(context: Context, planned: list[Planned]) -> StudyOutput:
         _control_table(control_results),
         _year_table(line_list, line_results),
     ]
-    # CHOICE: as XS2's `_run`, part 62f2 writes the artifacts here, last: nothing after them can fail.
-    return StudyOutput(
-        results=results, sections=sections, artifacts=[], header=_header(declaration, digest, preflight_sha256)
+    header = _header(declaration, digest, preflight_sha256)
+    prep = book_prepared(market)
+    # CHOICE: as XS2's `_run` (itself C1m's), the artifacts are written here, last, with a second prepared object built
+    # as XS2 builds it: the writer reads the book engine's own prepared object, never the scorer's.
+    report = as1_artifacts.write_artifacts(
+        prep, market.universe.funding, market.scores, market.panel, line_list, control_list, scored, context.run_dir
     )
+    try:
+        sections.append(_artifact_section(report))
+    except BaseException:
+        as1_artifacts.remove_artifacts(context.run_dir)
+        raise
+    return StudyOutput(results=results, sections=sections, artifacts=list(report.names), header=header)

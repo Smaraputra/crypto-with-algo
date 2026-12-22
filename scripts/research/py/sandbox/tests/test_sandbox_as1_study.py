@@ -456,7 +456,8 @@ def tamper(facts: dict[str, Any], sig: str, length: int, group: str, universe: i
 
 
 def run_cut(w: W, base: Path) -> tuple[runner.Context, list[runner.Planned], runner.StudyOutput]:
-    """Plan and run the cut. The context's run folder is `base / "out"`, created empty: the study writes nothing."""
+    """Plan and run the cut. The context's run folder is `base / "out"`, created empty:
+    the study writes the four artifacts there."""
     out = base / "out"
     out.mkdir(parents=True, exist_ok=True)
     context = make_context(make_config(w), out)
@@ -892,7 +893,7 @@ def test_15_the_preflight_file_reader(main: W, tmp_path: Path) -> None:
             m.read_preflight(path, sha)
 
 
-def test_16_the_preflight_check(main: W, main_built: Built) -> None:
+def test_16_the_preflight_check(main: W, main_built: Built, monkeypatch: pytest.MonkeyPatch) -> None:
     facts = read_facts(main)
     declaration, market = main_built.declaration, main_built.market
     assert m.check_preflight(facts, declaration, market) is None
@@ -929,6 +930,24 @@ def test_16_the_preflight_check(main: W, main_built: Built) -> None:
     summary = copy.deepcopy(facts)
     summary["base"]["summary"]["symbolsInPanel"] += 1
     refused(summary, "universe summary differs")
+    # Ruling 13.3 of build brief 62f2: a file from which the report section cannot be built is refused here.
+    no_bar_days = copy.deepcopy(facts)
+    del no_bar_days["as1"]["usable"]["avol"]["barDays"]
+    refused(no_bar_days, "report section cannot be built")
+    no_defects = copy.deepcopy(facts)
+    no_defects["as1"]["defects"] = []
+    refused(no_defects, "report section cannot be built")
+    no_reader = copy.deepcopy(facts)
+    no_reader["base"]["reader"] = []
+    refused(no_reader, "report section cannot be built")
+
+    # An exception outside the five classes is not turned into a ConfigError.
+    def interrupted(_facts: Any) -> str:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(m, "_preflight_section", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        m.check_preflight(facts, declaration, market)
 
 
 # 17 to 19. The look-ahead cases
@@ -1046,9 +1065,9 @@ def test_22_a_run_end_to_end(cut: W, tmp_path: Path) -> None:
     assert [p.record_id for p in planned] == ids
     assert [r.record_id for r in output.results] == ids
     runner.validate_results(planned, output.results)
-    assert output.artifacts == []
-    assert list((tmp_path / "out").iterdir()) == []
-    assert len(output.sections) == 6
+    assert output.artifacts == ["daily.parquet", "weights.parquet", "funding.parquet", "features.parquet"]
+    assert sorted(p.name for p in (tmp_path / "out").iterdir()) == sorted(output.artifacts)
+    assert len(output.sections) == 7
     assert output.header[:2] == list(m.HEADER_LINES) and len(output.header) == 4
     declaration, _ = m.rebuild_declaration(context.paths, context.datasets)
     market = m.load_market(context.paths, declaration)
@@ -1280,7 +1299,7 @@ def test_28_the_starts_check_refuses(main: W, main_built: Built, scored: list[Ce
 def test_29_the_report_sections(cut: W, tmp_path: Path, main_built: Built) -> None:
     _, _, output = run_cut(cut, tmp_path)
     declaration, digest = main_built.declaration, main_built.digest
-    assert len(output.sections) == 6 and all(s.startswith("## ") for s in output.sections)
+    assert len(output.sections) == 7 and all(s.startswith("## ") for s in output.sections)
     assert [s.splitlines()[0] for s in output.sections] == [
         "## Declaration",
         "## Preflight (return free)",
@@ -1288,6 +1307,7 @@ def test_29_the_report_sections(cut: W, tmp_path: Path, main_built: Built) -> No
         "## Cells",
         "## Controls",
         "## Calendar years",
+        "## Artifacts",
     ]
     assert output.header[0] == f"{m.MARK}."
     assert output.header[1] == "History ends 2025-01-01 (exploration end, exclusive). No figure here is a sealed read."
@@ -1532,6 +1552,7 @@ ALLOWED_IMPORTS: frozenset[tuple[str, str | None]] = frozenset(
         ("types", "MappingProxyType"),
         ("typing", "Any"),
         ("sandbox", "EXPLORE_END_MS"),
+        ("sandbox", "as1_artifacts"),
         ("sandbox", "as1_cells"),
         ("sandbox", "book"),
         ("sandbox", "costs"),
