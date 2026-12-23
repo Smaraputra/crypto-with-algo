@@ -44,7 +44,8 @@ from typing import Any, Literal, NoReturn, Protocol
 
 STEP_VERSION = 1
 BUCKET = "data.binance.vision"
-SIGNED_REGISTRATION_SHA256: str | None = None  # set by a signed commit, the step refuses to run while None
+# Set by a signed commit, the step refuses to run while None.
+SIGNED_REGISTRATION_SHA256: str | None = "1f20ca54772a9b8fd1fd003bf71cf2f3f6dbad65d5fddca8371d418002c2c00f"
 KLINES_PREFIX = "data/futures/um/monthly/klines/"
 AGG_DAILY_PREFIX = "data/futures/um/daily/aggTrades/"
 JULY = "2026-07"

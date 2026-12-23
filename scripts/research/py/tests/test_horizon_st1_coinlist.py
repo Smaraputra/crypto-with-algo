@@ -212,6 +212,7 @@ def test_not_signed_refuses_before_any_archive_call(monkeypatch: pytest.MonkeyPa
     sleeps: list[float] = []
     _, clock = _make_clock()
 
+    monkeypatch.setattr(coinlist, "SIGNED_REGISTRATION_SHA256", None)
     with pytest.raises(NotSigned):
         run_step(archive, registration_sha256=REG_SHA, code_commit=COMMIT_SHA, clock=clock, sleep=sleeps.append)
     assert archive.list_calls == 0
@@ -776,6 +777,7 @@ def test_main_prints_the_record_and_refuses_unsigned(
     monkeypatch.chdir(tmp_path)
     args = ["run", "--registration-sha256", REG_SHA, "--code-commit", COMMIT_SHA]
 
+    monkeypatch.setattr(coinlist, "SIGNED_REGISTRATION_SHA256", None)
     assert main(args) == 3
     unsigned = capsys.readouterr()
     assert unsigned.out == ""
