@@ -2357,3 +2357,94 @@ def test_large_exact_fraction_exceeds_4300_digits() -> None:
     assert meas_invalid.withheld["first_line"] == f"Not valid, withheld until the owner asks: {exp_sentence}"
     assert json.dumps(meas_invalid.result, allow_nan=False)
     assert json.dumps(meas_invalid.withheld, allow_nan=False)
+
+
+def test_additional_measure_input_refusals() -> None:
+    base_coins = _make_24_month_coins(
+        buy_price=101.23456,
+        sell_price=103.65432,
+        buy_ref_60=101.21234,
+        sell_ref_60=103.67891,
+    )
+    t0 = MONTH_STARTS_MS[0] + 10_000
+
+    def _with_coin0(rows: list[dict[str, Any]]) -> list[tuple[str, CoinOrders]]:
+        out = list(base_coins)
+        out[0] = (SYMBOLS_10[0], CoinOrders(orders=_rows_to_table(rows), stream=_dummy_stream()))
+        return out
+
+    # 1. A block of six in which three rows are invalid and three are valid.
+    mixed_rows = [
+        _make_row(
+            coin=0,
+            t=t0,
+            side="buy",
+            window_s=w,
+            status="seller_print",
+            price=None,
+        )
+        for w in REST_WINDOWS_S
+    ] + [
+        _make_row(
+            coin=0,
+            t=t0,
+            side="sell",
+            window_s=w,
+            status="unfilled",
+            price=103.65432,
+            touch_through=False,
+            touch_at=False,
+        )
+        for w in REST_WINDOWS_S
+    ]
+    with pytest.raises(InputError, match=r"all six rows of a posting time must share an invalid verdict"):
+        measure(_with_coin0(mixed_rows), boot_seed=68120)
+
+    # 2. A side of an invalid order with one null and two prices.
+    one_null_rows = [
+        _make_row(
+            coin=0,
+            t=t0,
+            side="buy",
+            window_s=w,
+            status="seller_print",
+            price=None if idx == 0 else 101.23456,
+        )
+        for idx, w in enumerate(REST_WINDOWS_S)
+    ] + [
+        _make_row(
+            coin=0,
+            t=t0,
+            side="sell",
+            window_s=w,
+            status="seller_print",
+            price=103.65432,
+        )
+        for w in REST_WINDOWS_S
+    ]
+    with pytest.raises(InputError, match=r"side price nullability differs"):
+        measure(_with_coin0(one_null_rows), boot_seed=68120)
+
+    # 3a. A filled row with a null age_5.
+    null_age_rows = _make_filled_block(
+        coin=0,
+        t=t0,
+        buy_price=101.23456,
+        buy_ref_60=101.21234,
+        fill_windows=(("buy", 60),),
+    )
+    null_age_rows[1]["age_5"] = None
+    with pytest.raises(InputError, match=r"age_5 must be non-null only for filled orders"):
+        measure(_with_coin0(null_age_rows), boot_seed=68120)
+
+    # 3b. A filled row with a null gap_5.
+    null_gap_rows = _make_filled_block(
+        coin=0,
+        t=t0,
+        buy_price=101.23456,
+        buy_ref_60=101.21234,
+        fill_windows=(("buy", 60),),
+    )
+    null_gap_rows[1]["gap_5"] = None
+    with pytest.raises(InputError, match=r"gap_5 must be non-null only for filled orders"):
+        measure(_with_coin0(null_gap_rows), boot_seed=68120)
