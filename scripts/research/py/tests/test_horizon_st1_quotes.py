@@ -2406,6 +2406,63 @@ def test_item17_section5_200_random_streams(tmp_path: Path) -> None:
                         row_i += 1
 
 
+def test_fixed_numbers_of_the_spec_in_part_b() -> None:
+    """Section 12 of the signed spec, written out: a changed limit is seen here and not only through the module."""
+    assert quotes.BOOK_STALE_MS == 5_000
+    assert (QUOTES_FIRST_MS, QUOTES_END_MS) == (1_684_195_200_000, 1_711_843_200_000)
+    assert QUOTES_POST_LIMIT_MS == 1_711_843_200_000 - 300_000 - 3_600_000
+    assert (len(QUOTES_DATES), QUOTES_DATES[0], QUOTES_DATES[-1]) == (320, "2023-05-16", "2024-03-30")
+    assert (str(quotes.QUOTES_FIRST_DAY), str(quotes.QUOTES_LAST_DAY)) == (QUOTES_DATES[0], QUOTES_DATES[-1])
+    assert (quotes.MAX_FORMAT_DAYS, quotes.SORT_LIMIT_ROWS) == (3, 40_000_000)
+    assert (REST_WINDOWS_S, MARK_MINUTES) == ((10, 60, 300), (1, 5, 15, 60))
+    assert MARK_OFFSETS_MS == (60_000, 300_000, 900_000, 3_600_000)
+    assert (quotecheck.PRIMARY_WINDOW_S, quotecheck.SECONDARY_WINDOWS_S) == (60, (10, 300))
+    assert quotecheck.OUTCOMES == ("through", "queue")
+
+
+def test_table_2_at_every_place_beside_the_book() -> None:
+    """Best bid 100, best ask 101. A buy at or below the bid rested, at or above the ask it crossed, else it improved.
+
+    The same for a sell from the other side. The distance is counted from the best price in bp of the order's price.
+    """
+    buy_prices = [99.5, 100.0, 100.5, 101.0, 101.5]
+    sell_prices = [101.5, 101.0, 100.5, 100.0, 99.5]
+    times = [QUOTES_FIRST_MS + 1_000 * (i + 1) for i in range(5)]
+    orders = _make_orders_table(
+        0,
+        [
+            {"t": t, "status": "gap", "buy": {"price": bp}, "sell": {"price": sp}}
+            for t, bp, sp in zip(times, buy_prices, sell_prices, strict=True)
+        ],
+    )
+    book = {"usable": True, "reason": None, "bid": 100.0, "bid_qty": 1.0, "ask": 101.0, "ask_qty": 1.0, "age_ms": 5}
+    books = pa.Table.from_pylist([{"t": t, **book} for t in times], schema=_BOOKS_SCHEMA)
+    mids = pa.Table.from_pylist([], schema=_MIDS_SCHEMA)
+    _t1, t2, _t4, _post_t, _codes = quotecheck._prepare_coin_table_arrays(orders, books, mids)
+
+    rested, improved, crossed = 0, 1, 2
+    assert t2["is_buy"].tolist() == [True] * 5 + [False] * 5
+    assert t2["standing"].tolist() == [rested, rested, improved, crossed, crossed] * 2
+    buy_dist = [(100.0 - 99.5) / 99.5 * 10000.0, 0.0, 0.0, 0.0, 0.0]
+    sell_dist = [(101.5 - 101.0) / 101.5 * 10000.0, 0.0, 0.0, 0.0, 0.0]
+    assert t2["dist_bps"].tolist() == buy_dist + sell_dist
+
+    rows = quotecheck._build_table_2(("BTCUSDT",), [t2])
+    for side, first in (("buy", buy_dist[0]), ("sell", sell_dist[0])):
+        row = next(r for r in rows if (r["coin"], r["side"], r["period"]) == ("BTCUSDT", side, "all"))
+        assert (row["total"], row["rested"], row["improved"], row["crossed"]) == (5, 2, 1, 2)
+        assert row["rested_distance_bps"]["count"] == 2
+        assert row["rested_distance_bps"]["mean"] == first / 2
+
+
+def test_period_code_at_the_first_and_last_moment() -> None:
+    """The first millisecond of a half-year belongs to it, the last one before it to the half-year before."""
+    h2_2023 = int(datetime(2023, 7, 1, tzinfo=UTC).timestamp()) * 1000
+    h1_2024 = int(datetime(2024, 1, 1, tzinfo=UTC).timestamp()) * 1000
+    moments = [QUOTES_FIRST_MS, h2_2023 - 1, h2_2023, h1_2024 - 1, h1_2024, QUOTES_POST_LIMIT_MS - 1]
+    assert quotecheck._period_code(np.array(moments, dtype=np.int64)).tolist() == [0, 0, 1, 1, 2, 2]
+
+
 def test_order_created_for_invalid_part_a_posting_time(tmp_path: Path) -> None:
     symbol = "BTCUSDT"
     base_t = _utc_ms(2023, 6, 1, 12, 0, 0)
@@ -3999,6 +4056,16 @@ def test_check_refusals_7b(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> N
     sc_p.write_bytes(sc_orig + b" ")
     _expect_refusal("scored_sha256_mismatch")
     sc_p.write_bytes(sc_orig)
+
+    # Quote tables made for another scoring: everything else in the summary is right.
+    qs_p = env["books_dir"] / f"quotes-{sym}.json"
+    qs_orig = qs_p.read_bytes()
+    qs_data = json.loads(qs_orig)
+    assert qs_data["scored_sha256"] == env["scored_sha256"]
+    qs_data["scored_sha256"] = "d" * 64
+    qs_p.write_bytes(_json_bytes(qs_data))
+    _expect_refusal("scored_sha256_mismatch")
+    qs_p.write_bytes(qs_orig)
 
     # Changed byte in orders parquet
     o_p = env["scored_dir"] / f"orders-{sym}.parquet"

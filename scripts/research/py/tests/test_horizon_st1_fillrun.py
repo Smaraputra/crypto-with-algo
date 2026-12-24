@@ -2916,6 +2916,10 @@ def test_item2_score_files_against_pull_log(tmp_path: Path, monkeypatch: pytest.
     capsys.readouterr()
 
 
+def test_free_space_for_the_output_is_five_gib() -> None:
+    assert fillrun.MIN_OUT_FREE_BYTES == 5_368_709_120
+
+
 def test_item3_score_free_space_checked_twice(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any) -> None:
     score = _Score(tmp_path, monkeypatch)
     real_iter = fillrun.iter_rows

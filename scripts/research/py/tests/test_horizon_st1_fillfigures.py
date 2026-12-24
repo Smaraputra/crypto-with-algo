@@ -17,6 +17,7 @@ import numpy as np
 import pyarrow as pa
 import pytest
 
+from horizon.st1 import fillfigures
 from horizon.st1.aggtrades import (
     CSV_COLUMNS,
     DESIGN_END_MS,
@@ -1496,6 +1497,34 @@ def test_posting_month_boundary_235959() -> None:
     ][0]
     assert c1_h1["filled"] == 6
     assert c1_h2["filled"] == 6
+
+
+def test_fixed_numbers_of_the_figures() -> None:
+    """The limits written out, so that a changed one is seen here and not only through the module."""
+    assert fillfigures._LOSS_ABS_LIMIT == 10_000.0
+    assert fillfigures._STALE_AGE_MS == 60_000
+    assert fillfigures._PRICE_MINIMUM == 1e-8
+    assert fillfigures._BAND_DISTANCE == Fraction(1, 1_000_000)
+    assert (fillfigures._N_COINS, fillfigures._N_MONTHS) == (10, 24)
+
+
+def test_posting_month_boundary_first_moment() -> None:
+    """A posting at 00:00:00.000 of a month's first day belongs to that month and to its half-year."""
+    coins = _make_24_month_coins(buy_price=100.0, buy_ref_60=99.99)
+    rows: list[dict[str, Any]] = []
+    for mo in range(24):
+        rows.extend(_make_filled_block(coin=0, t=MONTH_STARTS_MS[mo], buy_price=100.0, buy_ref_60=99.95))
+    coins[0] = (SYMBOLS_10[0], CoinOrders(orders=_rows_to_table(rows), stream=_dummy_stream()))
+    m = measure(coins, boot_seed=68052, min_fills=1)
+    assert m.result["valid"] is True
+    months = [f"{y}-{mo:02d}" for y in (2023, 2024) for mo in range(1, 13)]
+    assert m.result["fills_a_month"]["60"][SYMBOLS_10[0]] == dict.fromkeys(months, 1)
+    filled = {
+        c["period"]: c["filled"]
+        for c in m.result["cells"]
+        if c["window_s"] == 60 and c["coin"] == SYMBOLS_10[0] and c["side"] == "both"
+    }
+    assert filled == {"2023H1": 6, "2023H2": 6, "2024H1": 6, "2024H2": 6, "all": 24}
 
 
 def _collect_loss_and_interval_texts(withheld: dict[str, Any]) -> list[str]:
