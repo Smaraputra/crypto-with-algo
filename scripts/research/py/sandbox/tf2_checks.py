@@ -5,7 +5,7 @@ SANDBOX, exploration, no claim.
     python -m sandbox.tf2_checks --pull DIR --files FILE --day-names FILE --out FILE
 
 The words of the study brief (`tf2/TF2-taker-flow-spot-2018-2019-draft4.md`, "Checks before any return is computed"),
-of its two errata and of build brief 65 (part B) govern. The books run with a return of zero on every day with a bar
+of its errata and of build brief 65 (part B) govern. The books run with a return of zero on every day with a bar
 and with a last-bar flag that comes from the days with a bar alone, so no return is computed. A price enters only as a
 yes or no per bar. The JSON holds counts, dates, names, hashes and, for SYSBTC on one day, the weight set at the
 rebuild. The command prints the five answers, the judged span and the hash of the JSON.
@@ -50,6 +50,7 @@ LATE_DAYS: Mapping[str, str] = {
 MONTHS = tuple(f"{year}-{month:02d}" for year in (2018, 2019) for month in range(1, 13))  # study brief, check 3
 MAX_PAIRS_DIFFERING_ON_A_DAY = 5  # study brief, check 2
 MAX_DIFFERING_DAYS_OF_A_PAIR = 10  # study brief, check 2
+MAX_UNUSABLE_ROWS = 10  # erratum 5: more rows of that kind in all stop the plan
 LATEST_FIRST_DAY = "2018-04-01"  # study brief, check 4
 INVESTED_PERCENT = 95  # study brief, check 4
 MAX_LACKING = 3  # study brief, check 5
@@ -187,7 +188,8 @@ def check_files(directory: Path, listed: frozenset[str]) -> tuple[bool, dict[str
 
 
 def check_days(market: tf2_market.SpotMarket, named: Mapping[str, Sequence[str]]) -> tuple[bool, dict[str, Any]]:
-    """Check 2: at most five pairs differ on any day, and no pair on more than ten days."""
+    """Check 2: at most five pairs differ on any day, no pair on more than ten days, and at most ten rows in all are no
+    bar by erratum 5. Such a row is a difference as well when the archive names its day."""
     panel = market.panel
     days = _span_days()
     bar = _on_days(book.has_bar(panel), panel, days, False)
@@ -202,13 +204,16 @@ def check_days(market: tf2_market.SpotMarket, named: Mapping[str, Sequence[str]]
     differ = (bar != listed) & ~left
     worst_day = int(differ.sum(axis=1).max())
     worst_pair = int(differ.sum(axis=0).max())
+    unusable = sum(len(dates) for dates in market.unusable_rows.values())
     detail = {
+        "unusableRows": unusable,
         "mostPairsOnADay": worst_day,
         "mostDaysOfAPair": worst_pair,
         "barNotNamed": _cases(differ & bar, days, panel.symbols),
         "namedWithoutBar": _cases(differ & listed, days, panel.symbols),
     }
-    return worst_day <= MAX_PAIRS_DIFFERING_ON_A_DAY and worst_pair <= MAX_DIFFERING_DAYS_OF_A_PAIR, detail
+    within = worst_day <= MAX_PAIRS_DIFFERING_ON_A_DAY and worst_pair <= MAX_DIFFERING_DAYS_OF_A_PAIR
+    return within and unusable <= MAX_UNUSABLE_ROWS, detail
 
 
 # 4. Check 3: usable taker volume
@@ -494,6 +499,7 @@ def run_checks(pull: pulls.Pull, listed: frozenset[str], named: Mapping[str, Seq
             "offMidnightRows": {p: list(d) for p, d in market.off_midnight.items()},
             "lateRows": {p: list(d) for p, d in market.late_rows.items()},
             "removedDays": {p: list(d) for p, d in market.removed_days.items()},
+            "unusableRows": {p: list(d) for p, d in market.unusable_rows.items()},
             "rowsDifferingMonthlyAndDaily": dict(market.differing_rows),
         },
         "check1": files_detail,

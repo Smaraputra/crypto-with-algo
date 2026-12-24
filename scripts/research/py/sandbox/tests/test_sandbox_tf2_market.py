@@ -153,21 +153,21 @@ def test_a_row_after_the_last_day_is_refused() -> None:
         market_from_frames({"ETHBTC": frame(["2019-12-31", "2020-01-01"])})
 
 
-def test_a_row_the_panel_cannot_hold_is_refused_with_pair_and_date_only() -> None:
-    bad = frame(["2018-01-01", "2018-01-02"], price=[10.0, -987.654])
-    with pytest.raises(LoaderError) as caught:
-        market_from_frames({"ETHBTC": bad})
-    assert str(caught.value) == "ETHBTC 2018-01-02: a row the panel cannot hold"
+def test_two_rows_of_one_day_are_refused_with_pair_and_date_only() -> None:
     twice = frame(["2018-01-01", "2018-01-01"])
-    with pytest.raises(LoaderError, match="^ETHBTC 2018-01-01: two rows of one day$"):
-        market_from_frames({"ETHBTC": twice})
+    for low in (9.0, 0.0):  # with zero one of the two is no bar by erratum 5, and they are refused all the same
+        twice.loc[1, "low"] = low
+        with pytest.raises(LoaderError, match="^ETHBTC 2018-01-01: two rows of one day$"):
+            market_from_frames({"ETHBTC": twice})
 
 
-def test_an_empty_row_is_no_bar_and_has_no_taker_volume() -> None:
+@pytest.mark.parametrize("price", [10.0, 0.0])
+def test_an_empty_row_is_no_bar_and_has_no_taker_volume(price: float) -> None:
     rows = frame(["2018-01-01", "2018-01-02"])
-    rows.loc[1, ["open", "high", "low", "close"]] = 10.0
+    rows.loc[1, ["open", "high", "low", "close"]] = price
     rows.loc[1, ["volume", "takerBuyVolume"]] = 0.0
     market = market_from_frames({"ETHBTC": rows})
+    assert market.unusable_rows == {}  # an empty row is not counted under erratum 5
     assert bar_dates(market, "ETHBTC") == ["2018-01-01"]
     assert market.taker_buy[0, 0] == 50.0 and np.isnan(market.taker_buy[1, 0])
 
@@ -188,6 +188,134 @@ def test_differing_rows_are_counted_by_pair() -> None:
     one.attrs["conflicts"] = 2
     two.attrs["conflicts"] = 0
     assert market_from_frames({"ETHBTC": one, "LTCBTC": two}).differing_rows == {"ETHBTC": 2}
+
+
+# Erratum 5: a row that is no bar
+
+
+PRICES = ("open", "high", "low", "close")
+
+
+def spoiled(rows: pd.DataFrame, at_row: int, column: str = "low", value: float = 0.0) -> pd.DataFrame:
+    out = rows.copy()
+    out.loc[at_row, column] = value
+    return out
+
+
+def emptied(rows: pd.DataFrame, at_row: int) -> pd.DataFrame:
+    out = rows.copy()
+    out.loc[at_row, list(PRICES)] = 10.0
+    out.loc[at_row, ["volume", "quoteVolume", "takerBuyVolume"]] = 0.0
+    return out
+
+
+@pytest.mark.parametrize("value", [1e-8, 0.0, -1e-8, np.nan, np.inf])
+@pytest.mark.parametrize("column", [*PRICES, "volume", "quoteVolume"])
+def test_a_price_or_a_volume_that_cannot_be_makes_a_row_no_bar(column: str, value: float) -> None:
+    rows = frame(["2018-01-01", "2018-01-02", "2018-01-03"])
+    rows.loc[1, column] = value
+    market = market_from_frames({"ETHBTC": rows, "LTCBTC": frame(["2018-01-02"])})
+    is_bar = value == 1e-8 or (value == 0.0 and column not in PRICES)
+    assert market.unusable_rows == ({} if is_bar else {"ETHBTC": ("2018-01-02",)})
+    assert bar_dates(market, "ETHBTC") == ["2018-01-01", *(["2018-01-02"] if is_bar else []), "2018-01-03"]
+    assert bar_dates(market, "LTCBTC") == ["2018-01-02"]
+    assert bool(np.isfinite(market.taker_buy[1, 0])) is is_bar
+
+
+@pytest.mark.parametrize(
+    "spots",
+    [
+        [(NAMES[0], "2018-01-01")],
+        [(NAMES[0], "2018-06-20")],
+        [(NAMES[0], "2018-07-20")],
+        [(NAMES[0], "2018-06-20"), (NAMES[11], "2018-06-20")],
+    ],
+    ids=["first day", "inside a holding", "last day", "two pairs at once"],
+)
+def test_such_a_row_does_to_the_books_what_an_empty_row_does(spots: list[tuple[str, str]]) -> None:
+    days = dates("2018-01-01", "2018-07-20")  # long enough for the 30-day book, which needs 128 days
+    frames = flowing(12, days)
+    one, other = dict(frames), dict(frames)
+    for pair, date in spots:
+        one[pair] = spoiled(frames[pair], days.index(date), "volume", -100.0)
+        other[pair] = emptied(frames[pair], days.index(date))
+    market, with_empty = market_from_frames(one), market_from_frames(other)
+    assert market.unusable_rows == {pair: (date,) for pair, date in spots}
+    assert with_empty.unusable_rows == {}
+    for name in ("days", "open", "high", "low", "close", "volume", "quote_volume"):
+        np.testing.assert_array_equal(getattr(market.panel, name), getattr(with_empty.panel, name))
+    np.testing.assert_array_equal(market.taker_buy, with_empty.taker_buy)
+    got, wanted, plain = run(market), run(with_empty), run(market_from_frames(frames))
+    np.testing.assert_array_equal(got.rank, wanted.rank)
+    np.testing.assert_array_equal(got.cost, wanted.cost)
+    assert got.start == wanted.start
+    for length in tf2_market.LOOKBACKS:
+        np.testing.assert_array_equal(got.scores[length], wanted.scores[length])
+        assert not np.array_equal(got.scores[length], plain.scores[length], equal_nan=True)
+        assert (got.cells[length].W != 0.0).any()
+        for mine, its in zip(
+            (got.cells[length], *got.stale[length]), (wanted.cells[length], *wanted.stale[length]), strict=True
+        ):
+            for name in ("gross", "cost", "funding", "W", "traded", "exits"):
+                np.testing.assert_array_equal(getattr(mine, name), getattr(its, name))
+            assert mine.first_invested == its.first_invested
+
+
+def test_a_first_day_that_is_no_bar_makes_the_pair_a_candidate_one_day_later() -> None:
+    frames = flowing(12, dates("2018-01-01", "2018-03-31"))
+    pair = NAMES[0]
+    first = []
+    for rows in (frames[pair], spoiled(frames[pair], 0, "open")):
+        scores = run(market_from_frames({**frames, pair: rows})).scores
+        first.append([int(np.flatnonzero(np.isfinite(scores[length][:, 0]))[0]) for length in (1, 3, 7, 14)])
+    assert first[1] == [day + 1 for day in first[0]]
+
+
+def test_a_holding_ends_with_the_last_close_before_such_a_row() -> None:
+    days = dates("2018-01-01", "2018-03-31")
+    frames = flowing(12, days)
+    pair, gap = NAMES[0], days.index("2018-02-20")
+    plain = run(market_from_frames(frames)).cells[1].W[:, 0]
+    got = run(market_from_frames({**frames, pair: spoiled(frames[pair], gap)})).cells[1].W[:, 0]
+    assert (plain[gap - 1 : gap + 2] != 0.0).all()
+    np.testing.assert_array_equal(got[:gap], plain[:gap])
+    assert got[gap] == 0.0
+
+
+def test_a_zero_price_in_a_file_is_no_bar(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(tf2_market, "PAIRS", ("ETHBTC",))
+    files = {("ETHBTC", "2018-01"): line("2018-01-01") + line("2018-01-02", "0.00000000") + line("2018-01-03")}
+    market = tf2_market.load_market(pulls.open_pull(write_pull(tmp_path / "pull", files)))
+    assert market.unusable_rows == {"ETHBTC": ("2018-01-02",)}
+    assert bar_dates(market, "ETHBTC") == ["2018-01-01", "2018-01-03"]
+
+
+def test_such_a_row_is_found_behind_rows_that_other_rules_drop() -> None:
+    days = dates("2018-07-01", "2018-07-06")
+    rows = spoiled(spoiled(frame(days, offsets=[0, 3_600_000, 0, 0, 0, 0]), 4), 5)
+    market = market_from_frames({"ETHBTC": frame(days), "SYSBTC": rows})
+    assert market.off_midnight == {"SYSBTC": ("2018-07-02",)}
+    assert market.removed_days == {"SYSBTC": ("2018-07-03", "2018-07-04")}
+    assert market.unusable_rows == {"SYSBTC": ("2018-07-05", "2018-07-06")}
+    assert bar_dates(market, "SYSBTC") == ["2018-07-01"]
+    assert bar_dates(market, "ETHBTC") == days
+
+
+def test_erratum_5_takes_no_row_that_another_rule_takes_first() -> None:
+    late = spoiled(frame(["2018-10-12", "2018-10-19"]), 1)
+    off = spoiled(frame(["2018-01-01", "2018-01-02"], offsets=[0, 3_600_000]), 1)
+    removed = spoiled(frame(["2018-07-02", "2018-07-03"]), 1)
+    market = market_from_frames({"BCNBTC": late, "ETHBTC": off, "SYSBTC": removed})
+    assert market.unusable_rows == {}
+    assert market.late_rows == {"BCNBTC": ("2018-10-19",)}
+    assert market.off_midnight == {"ETHBTC": ("2018-01-02",)}
+    assert market.removed_days == {"SYSBTC": ("2018-07-03",)}
+    after = spoiled(frame(["2019-02-22", "2019-02-23"]), 1)
+    with pytest.raises(LoaderError, match="^CLOAKBTC 2019-02-23: a row after the end of trading$"):
+        market_from_frames({"CLOAKBTC": after})
+
+
+# The late row
 
 
 def test_the_late_row_would_be_ranked_in_the_one_day_book(monkeypatch: pytest.MonkeyPatch) -> None:

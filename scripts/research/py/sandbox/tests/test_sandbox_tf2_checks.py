@@ -201,6 +201,27 @@ def test_the_command_says_no_and_exits_one(pinned: Path, tmp_path: Path, capsys:
         assert re.fullmatch(r"(first|last) judged day \d{4}-\d{2}-\d{2}|judged days \d+|json hash [0-9a-f]{64}", text)
 
 
+def test_the_command_lists_a_row_that_is_no_bar_by_erratum_5(pinned: Path, tmp_path: Path) -> None:
+    pull = tmp_path / "pull"
+    shutil.copytree(pinned / "pull", pull)
+    key = key_of("AEBTC", "2019-01")
+    path = pull.joinpath("zips", *key.split("/"))
+    lines = [row(date, taker=28.0, quote=4800.0) for date in dates("2019-01-01", "2019-01-31")]
+    lines[30] = lines[30].replace(",100,", ",-100,", 1)  # a volume below zero, the kind that the pull holds
+    with zipfile.ZipFile(path, "w") as zf:
+        zf.writestr("AEBTC-1d-2019-01.csv", "".join(text + "\n" for text in lines))
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()
+    path.with_name(f"{path.name}.CHECKSUM").write_text(f"{digest}  {path.name}\n", encoding="utf-8")
+    write_manifest(pull, [{**r, "sha256": digest} if r["key"] == key else r for r in read_manifest(pull)])
+    assert command(pinned, tmp_path / "checks.json", pull) == 0
+    document = json.loads((tmp_path / "checks.json").read_bytes())
+    where = {"pair": "AEBTC", "date": "2019-01-31"}
+    assert document["loader"]["unusableRows"] == {"AEBTC": ["2019-01-31"]}
+    assert document["check2"]["unusableRows"] == 1
+    assert document["check2"]["namedWithoutBar"] == [where]
+    assert document["beside"]["daysWithoutBar"] == [where]
+
+
 @pytest.mark.parametrize("pin", ["FILES_SHA256", "DAY_NAMES_SHA256"])
 def test_another_list_is_bad_input(
     pinned: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], pin: str
@@ -344,6 +365,18 @@ def test_check_2_allows_ten_days_of_a_pair(days: int, expected: bool) -> None:
     assert detail["mostDaysOfAPair"] == days and len(detail["barNotNamed"]) == days
 
 
+@pytest.mark.parametrize(("rows", "expected"), [(10, True), (11, False)])
+def test_check_2_allows_ten_rows_that_are_no_bar_by_erratum_5(rows: int, expected: bool) -> None:
+    days = dates("2018-03-01", "2018-03-20")
+    frames = {p: frame(days) for p in PAIRS[:4]}
+    for n in range(rows):  # at most four pairs on a day and three days of a pair, so only their number can fail
+        frames[PAIRS[n % 4]].loc[1 + 2 * (n // 4), "low"] = 0.0
+    ok, detail = tf2_checks.check_days(tf2_market.market_from_frames(frames), {p: days for p in PAIRS[:4]})
+    assert ok is expected
+    assert detail["unusableRows"] == rows and len(detail["namedWithoutBar"]) == rows
+    assert (detail["mostPairsOnADay"], detail["mostDaysOfAPair"]) == (4, 3)
+
+
 def test_check_2_leaves_out_sys_and_the_late_days_only() -> None:
     market = tf2_market.market_from_frames({p: frame(["2018-07-02"]) for p in ("ADABTC", "BCNBTC", "SYSBTC")})
     named = named_of(market)
@@ -413,6 +446,16 @@ def test_check_3_counts_only_the_rows_the_loader_kept(tmp_path: Path, monkeypatc
     files[("SYSBTC", "2018-07")][2] = row("2018-07-03", taker_quote=1.0)
     pull = pulls.open_pull(write_pull(tmp_path / "pull", files))
     assert tf2_checks.field9_counts(pull, tf2_market.load_market(pull)) == (0, 3)
+
+
+def test_check_3_leaves_out_a_row_that_is_no_bar_by_erratum_5(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(tf2_market, "PAIRS", ("ETHBTC",))
+    files = monthly("ETHBTC", dates("2018-07-01", "2018-07-03"))
+    wrong = row("2018-07-02", taker_quote=1.0)
+    for name, line, counts in (("bar", wrong, (1, 3)), ("no-bar", wrong.replace(",980,", ",0.00000000,", 1), (0, 2))):
+        files[("ETHBTC", "2018-07")][1] = line
+        pull = pulls.open_pull(write_pull(tmp_path / name, files))
+        assert tf2_checks.field9_counts(pull, tf2_market.load_market(pull)) == counts
 
 
 # Check 4

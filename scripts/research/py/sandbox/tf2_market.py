@@ -2,7 +2,7 @@
 
 SANDBOX, exploration, no claim.
 
-The words of the study brief (`tf2/TF2-taker-flow-spot-2018-2019-draft4.md`), of its two errata and of build brief 65
+The words of the study brief (`tf2/TF2-taker-flow-spot-2018-2019-draft4.md`), of its errata and of build brief 65
 (part B) govern. The loader reads the `spot-1d-btc` pull of 188 pairs, drops the rows that the study brief names, and
 keeps the daily taker-buy volume beside `book.Panel`. `run_books` runs the unchanged rule of TF1
 (`tf1-tbi-h7-u30`) with the unchanged engine of `book.py`, at zero funding. Nothing here computes a return: the caller
@@ -15,7 +15,7 @@ from __future__ import annotations
 
 import zipfile
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import numpy as np
 import pandas as pd
@@ -119,8 +119,8 @@ class SpotMarket:
     """The panel, the taker-buy volume on it and what the loader dropped, by pair.
 
     `taker_buy` is float64 of the panel's shape, NaN where the panel has no bar. `off_midnight`, `late_rows` and
-    `removed_days` hold the dates of the dropped rows, only for pairs that have any. `differing_rows` counts the rows
-    that differ between a monthly and a daily file.
+    `removed_days` hold the dates of the dropped rows, only for pairs that have any, and so does `unusable_rows` for the
+    rows that are no bar by erratum 5. `differing_rows` counts the rows that differ between a monthly and a daily file.
     """
 
     panel: book.Panel
@@ -129,40 +129,49 @@ class SpotMarket:
     late_rows: Mapping[str, tuple[str, ...]]
     removed_days: Mapping[str, tuple[str, ...]]
     differing_rows: Mapping[str, int]
+    unusable_rows: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
 
 
-def _refuse_bad_values(pair: str, frame: pd.DataFrame, days: np.ndarray) -> None:
+def _refuse_a_day_twice(pair: str, days: np.ndarray) -> None:
     """Refuse, with pair and date, what `book.panel_from_frames` would refuse with the pair alone."""
-    # CHOICE: the conditions of `panel_from_frames` are tested here first, because its own messages carry no date.
     seen, counts = np.unique(days, return_counts=True)
     if (counts > 1).any():
         raise LoaderError(f"{pair} {iso_day(seen[counts > 1][0])}: two rows of one day")
+
+
+def _unusable(frame: pd.DataFrame) -> np.ndarray:
+    """True for a row that is no bar by erratum 5 of the study brief: it is not empty, and one of its four prices is
+    zero, below zero or no number, or its volume or quote volume is below zero or no number.
+
+    These are the rows that `book.panel_from_frames` refuses. It treats an empty row as no bar by itself.
+    """
     prices = np.column_stack([frame[c].to_numpy(dtype=np.float64) for c in _PRICE_COLUMNS])
     volumes = np.column_stack([frame[c].to_numpy(dtype=np.float64) for c in _VOLUME_COLUMNS])
     empty = (volumes[:, 0] == 0.0) & (prices == prices[:, :1]).all(axis=1)
     bad_price = ~(np.isfinite(prices) & (prices > 0.0)).all(axis=1)
     bad_volume = ~(np.isfinite(volumes) & (volumes >= 0.0)).all(axis=1)
-    bad = ~empty & (bad_price | bad_volume)
-    if bad.any():
-        raise LoaderError(f"{pair} {iso_day(days[bad][0])}: a row the panel cannot hold")
+    return ~empty & (bad_price | bad_volume)
 
 
 def market_from_frames(frames: Mapping[str, pd.DataFrame]) -> SpotMarket:
     """Build a `SpotMarket` from one daily frame per pair (the columns of `pulls.load_bars`).
 
     For each pair, in this order: drop a row that does not open at 00:00 UTC, drop the row of `LATE_ROWS`, drop the
-    rows of `REMOVED_DAYS`. Any other row after `LAST_TRADE_DAY` of an ended pair is refused, and so is a pair of which
-    the reader left out a row or a file.
+    rows of `REMOVED_DAYS`. Any other row after `LAST_TRADE_DAY` of an ended pair is refused, and so are two rows of
+    one day, also when such a row is no bar by erratum 5. Then drop the rows that are no bar by erratum 5. A pair of
+    which the reader left out a row or a file is refused before all of this.
     """
     last_allowed = day_number(LAST_DAY)
     off_midnight: dict[str, tuple[str, ...]] = {}
     late_rows: dict[str, tuple[str, ...]] = {}
     removed_days: dict[str, tuple[str, ...]] = {}
     differing: dict[str, int] = {}
+    unusable: dict[str, tuple[str, ...]] = {}
     kept: dict[str, pd.DataFrame] = {}
     for pair in sorted(frames):
         frame = frames[pair]
-        # CHOICE: the study brief names no rule for a row that the reader leaves out, so it stops the loader.
+        # CHOICE: a row that the reader leaves out stops the loader, also one whose price is no number, which erratum 5
+        # calls no bar. The reader gives only their number and not their dates, so such a row could not be listed.
         left_out = sum(int(frame.attrs.get(name, 0)) for name in _LEFT_OUT_BY_THE_READER)
         if left_out:
             raise LoaderError(f"{pair}: the reader left out {left_out} rows or files")
@@ -186,8 +195,12 @@ def market_from_frames(frames: Mapping[str, pd.DataFrame]) -> SpotMarket:
         differs = int(frame.attrs.get("conflicts", 0))
         if differs:
             differing[pair] = differs
-        kept[pair] = frame.loc[keep].reset_index(drop=True)
-        _refuse_bad_values(pair, kept[pair], days[keep])
+        _refuse_a_day_twice(pair, days[keep])
+        no_bar = keep.copy()
+        no_bar[keep] = _unusable(frame.loc[keep])
+        if no_bar.any():
+            unusable[pair] = tuple(iso_day(d) for d in np.sort(days[no_bar]))
+        kept[pair] = frame.loc[keep & ~no_bar].reset_index(drop=True)
     panel = book.panel_from_frames(kept)
     taker = np.full(panel.open.shape, np.nan, dtype=np.float64)
     first = int(panel.days[0])
@@ -196,7 +209,7 @@ def market_from_frames(frames: Mapping[str, pd.DataFrame]) -> SpotMarket:
         rows = (as_ms(frame["openTime"], f"{pair} openTime") - first) // book.DAY_MS
         taker[rows, j] = frame[xs2_features.TAKER_COLUMN].to_numpy(dtype=np.float64)
     taker[~book.has_bar(panel)] = np.nan
-    return SpotMarket(panel, taker, off_midnight, late_rows, removed_days, differing)
+    return SpotMarket(panel, taker, off_midnight, late_rows, removed_days, differing, unusable)
 
 
 def load_market(pull: pulls.Pull) -> SpotMarket:
