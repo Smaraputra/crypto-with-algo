@@ -204,10 +204,15 @@ PLANNED_BRIEFS: dict[str, int] = {
     # charged cost, was worked out by formula beside the 7 and is held under its own key.
     "tf1_taker_flow_checks": 7,
     "tf1_charged_sharpe_extra": 1,
+    # TF2's 3 (brief `TF2-taker-flow-spot-2018-2019`, "Charged count: 3, study key tf2_taker_flow_spot": TF1's fixed
+    # rule on Binance spot prices of 2018 and 2019, before costs, after costs, and fresh less stale scores). No scan
+    # reads that study and `STUDIES` holds no key of this name, so it is a held count.
+    "tf2_taker_flow_spot": 3,
     # Scores that other sessions computed on stored results before 2025 outside any registered study (owner 2026-12-24,
-    # "Count all 14,527 (Recommended)"): an upper count, closed by the note `count-closed.md` of TF1. It is a held
-    # count, no brief states it and `STUDIES` holds no key of this name.
-    "edge_audit_scores": 14_527,
+    # "Count all 14,527 (Recommended)"): an upper count, closed by the note `count-closed.md` of TF1, and one more score
+    # made after the closing, counted by the same rule. It is a held count, no brief states it and `STUDIES` holds no
+    # key of this name.
+    "edge_audit_scores": 14_528,
     # AS1's 425 moved to `STUDIES` by brief 62g (2026-12-22).
 }
 

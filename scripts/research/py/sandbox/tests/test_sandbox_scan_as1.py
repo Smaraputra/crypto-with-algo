@@ -112,7 +112,8 @@ BRIEFS = {
     "pm1_positioning_module_unrun": 12,
     "tf1_taker_flow_checks": 7,
     "tf1_charged_sharpe_extra": 1,
-    "edge_audit_scores": 14_527,
+    "tf2_taker_flow_spot": 3,
+    "edge_audit_scores": 14_528,
 }
 
 
@@ -395,12 +396,12 @@ def test_02_the_planned_count_is_the_same_before_and_after_the_move_computed_fro
 
     assert registry == {**OTHERS, STUDY: 425}
     assert briefs == BRIEFS
-    assert (sum(registry.values()), sum(briefs.values())) == (6_658, 16_759)  # UNVERIFIED hand sums
+    assert (sum(registry.values()), sum(briefs.values())) == (6_658, 16_763)  # UNVERIFIED hand sums
     after = sum(registry.values()) + sum(briefs.values())
-    assert after == 23_417
+    assert after == 23_421
     assert scan.trials_of(tmp_path) == (after, after, 0)
     assert briefcount.code_count(STUDY, registry, briefs) == 425
-    assert briefcount.check(empty, registry, briefs)["codeTotal"] == 23_417
+    assert briefcount.check(empty, registry, briefs)["codeTotal"] == 23_421
     with pytest.raises(scan.ScanError, match="both PLANNED_BRIEFS and STUDIES"):
         scan.check_briefs_not_registered({STUDY: 425}, real_studies)
 
@@ -413,7 +414,7 @@ def test_02_the_planned_count_is_the_same_before_and_after_the_move_computed_fro
     assert before == after
     assert scan.trials_of(tmp_path) == (after, after, 0)
     assert briefcount.code_count(STUDY, before_registry, before_briefs) == 425
-    assert briefcount.check(empty, before_registry, before_briefs)["codeTotal"] == 23_417
+    assert briefcount.check(empty, before_registry, before_briefs)["codeTotal"] == 23_421
     scan.check_briefs_not_registered(scan.PLANNED_BRIEFS, scan.STUDIES)
 
 

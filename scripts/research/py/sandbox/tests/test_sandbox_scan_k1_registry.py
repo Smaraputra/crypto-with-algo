@@ -233,7 +233,7 @@ def test_05_no_charged_id_of_k1_is_an_id_of_another_study() -> None:
 # 6. The planned partition
 
 
-def test_06_the_planned_partition_keeps_k1_at_61_in_an_n_of_23417(tmp_path: Path) -> None:
+def test_06_the_planned_partition_keeps_k1_at_61_in_an_n_of_23421(tmp_path: Path) -> None:
     registry, briefs = scan.planned_parts()
     counts = k1_declaration.counts_for(scan.K1_XS2_SIGNALS)
 
@@ -268,7 +268,8 @@ def test_06_the_planned_partition_keeps_k1_at_61_in_an_n_of_23417(tmp_path: Path
         "pm1_positioning_module_unrun": 12,
         "tf1_taker_flow_checks": 7,
         "tf1_charged_sharpe_extra": 1,
-        "edge_audit_scores": 14_527,
+        "tf2_taker_flow_spot": 3,
+        "edge_audit_scores": 14_528,
     }
     assert {UNRUN: briefs[UNRUN]} == {k1_declaration.UNRUN_KEY: counts["unrun"]}
     assert scan.PLANNED_BRIEFS == briefs and STUDY not in scan.PLANNED_BRIEFS
@@ -281,8 +282,8 @@ def test_06_the_planned_partition_keeps_k1_at_61_in_an_n_of_23417(tmp_path: Path
         + briefs[UNRUN]
         == 5_759
     )
-    assert sum(registry.values()) + sum(briefs.values()) == 23_417
-    assert scan.trials_of(tmp_path) == (23_417, 23_417, 0)
+    assert sum(registry.values()) + sum(briefs.values()) == 23_421
+    assert scan.trials_of(tmp_path) == (23_421, 23_421, 0)
     with pytest.raises(scan.ScanError, match="both PLANNED_BRIEFS and STUDIES"):
         scan.check_briefs_not_registered({STUDY: 61}, scan.STUDIES)
     scan.check_briefs_not_registered({UNRUN: 8}, scan.STUDIES)

@@ -795,8 +795,9 @@ def test_e_n_is_the_larger_of_the_planned_and_the_logged_counts(tmp_path: Path) 
     # all-accounts half as diagnostic"), 8,457, and the held 425 of AS1 (`as1_activity_states`, owner 2026-12-19,
     # "Approve draft 7 (Recommended)"), 8,882, and the held 7 and 1 of TF1 (`tf1_taker_flow_checks`,
     # `tf1_charged_sharpe_extra`) and the 14,527 scores of other sessions (`edge_audit_scores`, owner 2026-12-24,
-    # "Count all 14,527 (Recommended)"), 23,417 in all. SH1's 287 moved to the registry by brief 57e2 (2026-12-16) and
-    # AS1's 425 by brief 62g (2026-12-22), so the briefs hold 16,759 and the registry 6,658.
+    # "Count all 14,527 (Recommended)"), 23,417, and the held 3 of TF2 (`tf2_taker_flow_spot`) and one more score of
+    # another session, which makes `edge_audit_scores` 14,528, 23,421 in all. SH1's 287 moved to the registry by brief
+    # 57e2 (2026-12-16) and AS1's 425 by brief 62g (2026-12-22), so the briefs hold 16,763 and the registry 6,658.
     assert scan.PLANNED_BRIEFS == {
         "k1_combinations_unrun": 8,
         "dr1_depth_rank": 4,
@@ -813,19 +814,20 @@ def test_e_n_is_the_larger_of_the_planned_and_the_logged_counts(tmp_path: Path) 
         "pm1_positioning_module_unrun": 12,
         "tf1_taker_flow_checks": 7,
         "tf1_charged_sharpe_extra": 1,
-        "edge_audit_scores": 14_527,
+        "tf2_taker_flow_spot": 3,
+        "edge_audit_scores": 14_528,
     }
     assert 867 + 144 + 416 + 32 + 78 + 380 + 260 == 2_177
-    assert scan.trials_of(tmp_path) == (23_417, 23_417, 0)
+    assert scan.trials_of(tmp_path) == (23_421, 23_421, 0)
 
     small = [(f"t{k}", "trial", 1) for k in range(30)]
     runlog.append_jsonl(tmp_path / runlog.INTENTS_FILE, [_intent("r1", "2026-12-02T10:00:00Z", small)])
-    assert scan.trials_of(tmp_path) == (23_417, 23_417, 30)
+    assert scan.trials_of(tmp_path) == (23_421, 23_421, 30)
 
-    # 24,000 more in another month: the log counts 24,030 over both months, which is more than the planned 23,417.
+    # 24,000 more in another month: the log counts 24,030 over both months, which is more than the planned 23,421.
     more = [("u", "control", 24_000)]
     runlog.append_jsonl(tmp_path / runlog.INTENTS_FILE, [_intent("r2", "2027-01-05T10:00:00Z", more)])
-    assert scan.trials_of(tmp_path) == (24_030, 23_417, 24_030)
+    assert scan.trials_of(tmp_path) == (24_030, 23_421, 24_030)
 
 
 def test_e_without_a_brief_beyond_the_registry_n_is_the_52_of_the_registry(
@@ -867,7 +869,8 @@ def test_e_the_parts_of_the_planned_count_are_named() -> None:
             "pm1_positioning_module_unrun": 12,
             "tf1_taker_flow_checks": 7,
             "tf1_charged_sharpe_extra": 1,
-            "edge_audit_scores": 14_527,
+            "tf2_taker_flow_spot": 3,
+            "edge_audit_scores": 14_528,
         },
     )
 

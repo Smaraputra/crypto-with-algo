@@ -261,7 +261,7 @@ def test_no_item_reads_the_family_or_the_parameter_of_a_cell() -> None:
     assert readers == {"_m1_cells", "_cell_json"}  # M1's cell builder and the record writer: labels only
 
 
-def test_the_planned_count_is_23417_and_c1m_is_counted_once(tmp_path: Path) -> None:
+def test_the_planned_count_is_23421_and_c1m_is_counted_once(tmp_path: Path) -> None:
     registry, briefs = scan.planned_parts()
 
     assert registry == {
@@ -291,11 +291,12 @@ def test_the_planned_count_is_23417_and_c1m_is_counted_once(tmp_path: Path) -> N
         "pm1_positioning_module_unrun": 12,
         "tf1_taker_flow_checks": 7,
         "tf1_charged_sharpe_extra": 1,
-        "edge_audit_scores": 14_527,
+        "tf2_taker_flow_spot": 3,
+        "edge_audit_scores": 14_528,
     }
     assert scan.PLANNED_BRIEFS == briefs
-    assert sum(registry.values()) + sum(briefs.values()) == 23_417
-    assert scan.trials_of(tmp_path) == (23_417, 23_417, 0)
+    assert sum(registry.values()) + sum(briefs.values()) == 23_421
+    assert scan.trials_of(tmp_path) == (23_421, 23_421, 0)
     with pytest.raises(scan.ScanError, match="both PLANNED_BRIEFS and STUDIES"):
         scan.check_briefs_not_registered({STUDY: 1_272}, scan.STUDIES)
     scan.check_briefs_not_registered({}, scan.STUDIES)
