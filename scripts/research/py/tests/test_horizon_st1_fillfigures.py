@@ -1532,8 +1532,19 @@ def _assert_invalid_result_walk(
     expected_first_line = "Not valid: the measurement does not meet its own size rule. The losses are withheld."
     expected_reason = (
         "The measurement is not valid. Its losses, their interval and the comparison with 2.0 bp "
-        "are withheld until the owner asks for them."
+        "are withheld until the owner asks for them. "
+        "The touches and the counts of the trade stream are withheld as well."
     )
+    touch_keys = {
+        "touch_through",
+        "touch_at",
+        "touch_through_rate",
+        "touch_at_rate",
+        "cut_off_touch_through",
+        "cut_off_touch_at",
+        "coverage_unknown_touch_through",
+        "coverage_unknown_touch_at",
+    }
     allowed_top_keys = {
         "first_line",
         "valid",
@@ -1584,15 +1595,19 @@ def _assert_invalid_result_walk(
     assert inv_res["losses_withheld"] is True
     assert inv_res["withheld_reason"] == expected_reason
     assert inv_res["fills_a_month"] == w["fills_a_month"]
-    assert inv_res["stream"] == expected_stream
+    assert inv_res["stream"] is None
+    assert w["stream"] == expected_stream
     assert inv_res["inputs"] == expected_inputs
 
     for k, val in inv_res["registered"].items():
         assert val is None, f"registered[{k}] must be None when not valid"
-    for cell in inv_res["cells"]:
+    for cell, w_cell in zip(inv_res["cells"], w["cells"], strict=True):
         for ck, cv in cell.items():
             assert ck in allowed_cell_non_null
-            if ck != "marks":
+            if ck in touch_keys:
+                assert cv is None, f"cell[{ck}] must be None when not valid"
+            elif ck != "marks":
+                assert cv == w_cell[ck]
                 assert cv is not None
         for m_str, mk_dict in cell["marks"].items():
             for mk_key, mk_val in mk_dict.items():
@@ -2448,3 +2463,71 @@ def test_additional_measure_input_refusals() -> None:
     null_gap_rows[1]["gap_5"] = None
     with pytest.raises(InputError, match=r"gap_5 must be non-null only for filled orders"):
         measure(_with_coin0(null_gap_rows), boot_seed=68120)
+
+
+def test_item6_invalid_masks_touches_and_stream_against_ref() -> None:
+    coins = _make_random_coins(68_501, min_blocks_per_month=1)
+    unique_tokens: list[str] = []
+    # Give each coin unique stream counts that appear nowhere else in the output.
+    tagged_coins: list[tuple[str, CoinOrders]] = []
+    for c_idx, (sym, co) in enumerate(coins):
+        s_rows = 81726300 + c_idx * 101
+        s_gap = 71625200 + c_idx * 103
+        s_miss = 61524100 + c_idx * 107
+        s_rt = 51423000 + c_idx * 109
+        s_cnt = 41322900 + c_idx * 113
+        s_long = 31221800 + c_idx * 127
+        unique_tokens.extend(str(v) for v in (s_rows, s_gap, s_miss, s_rt, s_cnt, s_long))
+        stream = StreamSummary(
+            rows=s_rows,
+            gap_rows=s_gap,
+            missing_ids=s_miss,
+            rows_rt_above_t=s_rt,
+            dt_distribution=RtDiffDistribution(
+                count=s_cnt,
+                p50=11,
+                p90=51,
+                p99=101,
+                p99_9=201,
+                p99_99=301,
+                longest=(LongestInterval(dt_ms=s_long, end_rt=DESIGN_FIRST_MS + 10_000),),
+            ),
+        )
+        tagged_coins.append((sym, CoinOrders(orders=co.orders, stream=stream)))
+
+    ref = _ref_measure(tagged_coins, boot_seed=68_502, min_fills=20_000)
+    meas = measure(tagged_coins, boot_seed=68_502, min_fills=20_000)
+    assert meas.result["valid"] is False
+    assert meas.result["stream"] is None
+    assert meas.withheld is not None
+    assert meas.withheld["stream"] == ref["stream"]
+
+    touch_keys = (
+        "touch_through",
+        "touch_at",
+        "touch_through_rate",
+        "touch_at_rate",
+        "cut_off_touch_through",
+        "cut_off_touch_at",
+        "coverage_unknown_touch_through",
+        "coverage_unknown_touch_at",
+    )
+    assert len(meas.result["cells"]) == len(ref["cells"]) == 495
+    for got_cell, ref_cell in zip(meas.result["cells"], ref["cells"], strict=True):
+        expected_cell = dict(ref_cell)
+        for tk in touch_keys:
+            expected_cell[tk] = None
+        expected_cell["marks"] = {mk: dict.fromkeys(md, None) for mk, md in ref_cell["marks"].items()}
+        assert got_cell == expected_cell
+
+    # Confirm no unique stream token appears in the invalid result JSON, and that touches exist in withheld.
+    inv_text = json.dumps(meas.result, allow_nan=False)
+    for tok in unique_tokens:
+        assert tok not in inv_text
+    assert any(c["touch_through"] > 0 for c in meas.withheld["cells"])
+
+    # Valid run still exposes touches and stream.
+    m_valid = measure(tagged_coins, boot_seed=68_502, min_fills=1)
+    assert m_valid.result["valid"] is True
+    assert m_valid.result["stream"] == ref["stream"]
+    assert m_valid.result["cells"] == ref["cells"]

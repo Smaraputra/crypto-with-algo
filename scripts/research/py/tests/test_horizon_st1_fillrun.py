@@ -1427,8 +1427,7 @@ def test_score_and_figures_e2e_and_prechecks(tmp_path: Path, monkeypatch: pytest
     assert list(empty_out.iterdir()) == []
     monkeypatch.setattr(np, "__version__", "2.5.4")
 
-    # Refusal file blocks score with empty out_dir.
-    (data_dir / f"refused-{SYMBOLS_10[0]}.json").write_text("{}", encoding="utf-8")
+    # Second score into fresh empty folder on already-spent data_dir is refused.
     with pytest.raises(RefusalError) as refused:
         run_score(
             record_path=rec_path,
@@ -1437,12 +1436,28 @@ def test_score_and_figures_e2e_and_prechecks(tmp_path: Path, monkeypatch: pytest
             spec_sha256=SPEC_SHA256,
             code_commit=TEST_COMMIT,
         )
+    assert refused.value.rule == "start_mark_exists"
+    assert list(empty_out.iterdir()) == []
+
+    # Fresh data_dir for the remaining pre-check and error tests.
+    pre_data = _build_24_month_reduced_data(tmp_path / "pre_data", hour0_only_fills=True)
+
+    # Refusal file blocks score with empty out_dir.
+    (pre_data / f"refused-{SYMBOLS_10[0]}.json").write_text("{}", encoding="utf-8")
+    with pytest.raises(RefusalError) as refused:
+        run_score(
+            record_path=rec_path,
+            data_dir=pre_data,
+            out_dir=empty_out,
+            spec_sha256=SPEC_SHA256,
+            code_commit=TEST_COMMIT,
+        )
     assert refused.value.rule == "refusal_file_exists"
     assert list(empty_out.iterdir()) == []
-    (data_dir / f"refused-{SYMBOLS_10[0]}.json").unlink()
+    (pre_data / f"refused-{SYMBOLS_10[0]}.json").unlink()
 
     # Changed Parquet byte refused with empty out_dir.
-    c0_m1 = data_dir / SYMBOLS_10[0] / f"{SYMBOLS_10[0]}-aggTrades-2023-01.parquet"
+    c0_m1 = pre_data / SYMBOLS_10[0] / f"{SYMBOLS_10[0]}-aggTrades-2023-01.parquet"
     orig_c0_m1 = c0_m1.read_bytes()
     bad_c0 = bytearray(orig_c0_m1)
     bad_c0[-1] ^= 1
@@ -1450,7 +1465,7 @@ def test_score_and_figures_e2e_and_prechecks(tmp_path: Path, monkeypatch: pytest
     with pytest.raises(FormatError, match="sha256 mismatch"):
         run_score(
             record_path=rec_path,
-            data_dir=data_dir,
+            data_dir=pre_data,
             out_dir=empty_out,
             spec_sha256=SPEC_SHA256,
             code_commit=TEST_COMMIT,
@@ -1459,8 +1474,8 @@ def test_score_and_figures_e2e_and_prechecks(tmp_path: Path, monkeypatch: pytest
     c0_m1.write_bytes(orig_c0_m1)
 
     # Missing day refused before anything is scored.
-    c0_m2_pq = data_dir / SYMBOLS_10[0] / f"{SYMBOLS_10[0]}-aggTrades-2023-02.parquet"
-    c0_m2_js = data_dir / SYMBOLS_10[0] / f"{SYMBOLS_10[0]}-aggTrades-2023-02.json"
+    c0_m2_pq = pre_data / SYMBOLS_10[0] / f"{SYMBOLS_10[0]}-aggTrades-2023-02.parquet"
+    c0_m2_js = pre_data / SYMBOLS_10[0] / f"{SYMBOLS_10[0]}-aggTrades-2023-02.json"
     c0_m2_pq_bytes = c0_m2_pq.read_bytes()
     c0_m2_js_bytes = c0_m2_js.read_bytes()
     c0_m2_pq.unlink()
@@ -1468,7 +1483,7 @@ def test_score_and_figures_e2e_and_prechecks(tmp_path: Path, monkeypatch: pytest
     with pytest.raises(CoverageError, match="Incomplete coverage"):
         run_score(
             record_path=rec_path,
-            data_dir=data_dir,
+            data_dir=pre_data,
             out_dir=empty_out,
             spec_sha256=SPEC_SHA256,
             code_commit=TEST_COMMIT,
@@ -1487,7 +1502,7 @@ def test_score_and_figures_e2e_and_prechecks(tmp_path: Path, monkeypatch: pytest
             "--record",
             str(rec_path),
             "--data",
-            str(data_dir),
+            str(pre_data),
             "--out",
             str(err_out),
             "--spec-sha256",
@@ -1504,7 +1519,7 @@ def test_score_and_figures_e2e_and_prechecks(tmp_path: Path, monkeypatch: pytest
             "--record",
             str(rec_path),
             "--data",
-            str(data_dir),
+            str(pre_data),
             "--out",
             str(err_out),
             "--spec-sha256",
@@ -1710,6 +1725,27 @@ def test_withholding_and_valid_output(tmp_path: Path, monkeypatch: pytest.Monkey
     )
     assert rec_inv["result"]["registered"]
     assert all(value is None for value in rec_inv["result"]["registered"].values())
+    assert rec_inv["result"]["stream"] is None
+    assert rec_inv["result"]["withheld_reason"] == (
+        "The measurement is not valid. Its losses, their interval and the comparison with 2.0 bp "
+        "are withheld until the owner asks for them. "
+        "The touches and the counts of the trade stream are withheld as well."
+    )
+    touch_keys = (
+        "touch_through",
+        "touch_at",
+        "touch_through_rate",
+        "touch_at_rate",
+        "cut_off_touch_through",
+        "cut_off_touch_at",
+        "coverage_unknown_touch_through",
+        "coverage_unknown_touch_at",
+    )
+    for cell in rec_inv["result"]["cells"]:
+        for tk in touch_keys:
+            assert cell[tk] is None
+        for mk_dict in cell["marks"].values():
+            assert all(v is None for v in mk_dict.values())
     assert rec_inv["result"]["first_line"] == fillfigures._INVALID_FIRST_LINE
     assert set(rec_inv["withheld_file"]) == {"name", "sha256"}
     assert rec_inv["withheld_file"]["sha256"] == hashlib.sha256((rep_inv / "withheld.json").read_bytes()).hexdigest()
@@ -1717,6 +1753,8 @@ def test_withholding_and_valid_output(tmp_path: Path, monkeypatch: pytest.Monkey
     assert "Line not met" not in captured.out
 
     withheld = json.loads((rep_inv / "withheld.json").read_text(encoding="utf-8"))
+    assert withheld["stream"] is not None
+    assert all(c["touch_through"] is not None for c in withheld["cells"])
     texts = _collect_loss_and_interval_texts(withheld)
     long_texts = [t for t in texts if len(t.replace(".", "").replace("-", "").lstrip("0")) >= 10]
     assert len(long_texts) >= 100
@@ -1728,6 +1766,68 @@ def test_withholding_and_valid_output(tmp_path: Path, monkeypatch: pytest.Monkey
     assert withheld["first_line"].split(": ", 1)[1] not in captured.out
     exact = withheld["registered"]["exact"]
     assert exact is None or exact["fraction"] not in captured.out
+
+    # Item 6: unique stream counts never appear in invalid `main` output.
+    u_coins: list[tuple[str, CoinOrders]] = []
+    unique_secrets: list[str] = []
+    for c_idx, sym in enumerate(SYMBOLS_10):
+        rows = []
+        for mo in range(24):
+            bp = 101.1234567 + c_idx * 1.1111111 + mo * 0.0135791
+            br = bp * (1.0 - (0.00017 + c_idx * 0.000013 + mo * 0.0000017))
+            rows.extend(_make_filled_block(coin=c_idx, t=MONTH_STARTS_MS[mo] + 10_000, buy_price=bp, buy_ref_60=br))
+        s_rows = 91827300 + c_idx * 111
+        s_gap = 82736400 + c_idx * 131
+        s_miss = 73645500 + c_idx * 151
+        s_rt = 64554600 + c_idx * 171
+        s_cnt = 55463700 + c_idx * 191
+        unique_secrets.extend(str(x) for x in (s_rows, s_gap, s_miss, s_rt, s_cnt))
+        stream = StreamSummary(
+            rows=s_rows,
+            gap_rows=s_gap,
+            missing_ids=s_miss,
+            rows_rt_above_t=s_rt,
+            dt_distribution=RtDiffDistribution(
+                count=s_cnt,
+                p50=11,
+                p90=51,
+                p99=101,
+                p99_9=201,
+                p99_99=301,
+                longest=(LongestInterval(dt_ms=44556677 + c_idx, end_rt=DESIGN_FIRST_MS + 10_000),),
+            ),
+        )
+        unique_secrets.append(str(44556677 + c_idx))
+        u_coins.append((sym, CoinOrders(orders=_rows_to_table(rows), stream=stream)))
+    u_out = tmp_path / "u_out"
+    u_sha = _write_scored_bundle(u_out, u_coins)
+    u_rep = tmp_path / "u_rep"
+    u_rep.mkdir()
+    rc_u = main(
+        [
+            "figures",
+            "--out",
+            str(u_out),
+            "--scored-sha256",
+            u_sha,
+            "--report",
+            str(u_rep),
+            "--code-commit",
+            TEST_COMMIT,
+            "--spec",
+            str(spec_path),
+        ]
+    )
+    assert rc_u == 0
+    u_cap = capsys.readouterr()
+    assert u_cap.err == ""
+    u_rec = json.loads(u_cap.out)
+    assert u_rec["result"]["stream"] is None
+    for sec in unique_secrets:
+        assert sec not in u_cap.out
+    u_withheld = json.loads((u_rep / "withheld.json").read_text(encoding="utf-8"))
+    for c_idx, sym in enumerate(SYMBOLS_10):
+        assert u_withheld["stream"][sym]["rows"] == 91827300 + c_idx * 111
 
     # Valid run with small min_fills prints all figures and writes no withheld.json.
     rep_val = tmp_path / "rep_val"
@@ -1743,6 +1843,8 @@ def test_withholding_and_valid_output(tmp_path: Path, monkeypatch: pytest.Monkey
     )
     rec_val = json.loads(rec_val_text)
     assert rec_val["result"]["valid"] is True
+    assert rec_val["result"]["stream"] is not None
+    assert all(c["touch_through"] is not None for c in rec_val["result"]["cells"])
     assert rec_val["withheld_file"] is None
     assert not (rep_val / "withheld.json").exists()
     registered = rec_val["result"]["registered"]
@@ -2358,6 +2460,7 @@ class _Score:
     """Small reduced data of ten coins and a `score` through `main` with fake scoring."""
 
     def __init__(self, root: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        root.mkdir(parents=True, exist_ok=True)
         self.rec_path, rec_sha = _write_test_record(root / "record.json")
         monkeypatch.setattr(fillrun, "EXPECTED_RECORD_SHA256", rec_sha)
         monkeypatch.setattr(fillrun, "EXPECTED_REGISTRATION_SHA256", TEST_REG_SHA)
@@ -2402,7 +2505,17 @@ def _rewrite_reduced(path: Path, ids: list[int] | None = None, *, rows_in_manife
         table = pq.read_table(path)
         table = table.set_column(0, table.schema.field(0), pa.array(ids, type=pa.int64()))
         pq.write_table(table, path)
-        manifest["output_sha256"] = hashlib.sha256(path.read_bytes()).hexdigest()
+        new_sha = hashlib.sha256(path.read_bytes()).hexdigest()
+        manifest["output_sha256"] = new_sha
+        log_path = path.parents[1] / f"pull-{manifest['symbol']}.jsonl"
+        period = manifest["period"]
+        lines = []
+        for line in log_path.read_text(encoding="utf-8").splitlines():
+            ev = json.loads(line)
+            if ev.get("event") == "finished_file" and ev.get("period") == period:
+                ev["output_sha256"] = new_sha
+            lines.append(json.dumps(ev, sort_keys=True, ensure_ascii=True) + "\n")
+        log_path.write_text("".join(lines), encoding="utf-8")
     if rows_in_manifest is not None:
         manifest["rows"] = rows_in_manifest
     manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
@@ -2587,6 +2700,553 @@ def test_guard_stops_score_before_a_draw_with_the_registered_seed(
     with pytest.raises(_RegisteredSeedDrawn):
         score.run()
     assert [p.name for p in score.out.iterdir()] == ["started.json"]
+    assert (score.data / "score-started.json").is_file()
+
+
+def _assert_all_pull_locks_free(data_dir: Path) -> None:
+    fds: list[int] = []
+    try:
+        for sym in SYMBOLS_10:
+            fd = take_lock(data_dir / f".pull-{sym}.lock")
+            assert fd is not None, f"lock for {sym} was still held"
+            fds.append(fd)
+    finally:
+        for fd in fds:
+            os.close(fd)
+
+
+def test_item1_score_holds_ten_locks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any) -> None:
+    score = _Score(tmp_path, monkeypatch)
+
+    # 1. One lock held from outside -> pull_running, empty out, no mark, other nine locks free.
+    held_sym = SYMBOLS_10[5]
+    held_fd = take_lock(score.data / f".pull-{held_sym}.lock")
+    assert held_fd is not None
+    try:
+        assert score.run() == 2
+        err = capsys.readouterr().err
+        assert err == f"STOPPED score pre-check, start not spent: pull_running: .pull-{held_sym}.lock\n"
+        assert list(score.out.iterdir()) == []
+        assert not (score.data / "score-started.json").exists()
+        for sym in SYMBOLS_10:
+            if sym == held_sym:
+                continue
+            fd = take_lock(score.data / f".pull-{sym}.lock")
+            assert fd is not None, f"lock for {sym} leaked"
+            os.close(fd)
+    finally:
+        os.close(held_fd)
+
+    # 2. The search for refusal files and the reading of the logs happen while all ten locks are held.
+    held_at: list[tuple[str, bool]] = []
+    real_present = fillrun._present
+    real_read_log = fillrun.read_jsonl_log
+
+    def _all_held() -> bool:
+        for sym in SYMBOLS_10:
+            fd = take_lock(score.data / f".pull-{sym}.lock")
+            if fd is not None:
+                os.close(fd)
+                return False
+        return True
+
+    def _spy_present(path: Path) -> bool:
+        if path.name.startswith("refused-"):
+            held_at.append(("refused", _all_held()))
+        return real_present(path)
+
+    def _spy_read_log(path: Path, **kwargs: Any) -> Any:
+        held_at.append(("log", _all_held()))
+        return real_read_log(path, **kwargs)
+
+    ref_path = score.data / f"refused-{SYMBOLS_10[2]}.json"
+    ref_path.write_text("{}", encoding="utf-8")
+    with monkeypatch.context() as patched:
+        patched.setattr(fillrun, "_present", _spy_present)
+        patched.setattr(fillrun, "read_jsonl_log", _spy_read_log)
+        assert score.run() == 2
+        assert "refusal_file_exists" in capsys.readouterr().err
+        _assert_all_pull_locks_free(score.data)
+        ref_path.unlink()
+        (score.data / f"pull-{SYMBOLS_10[1]}.jsonl").rename(tmp_path / "log_aside")
+        assert score.run() == 2
+        assert "missing_pull_log" in capsys.readouterr().err
+        _assert_all_pull_locks_free(score.data)
+    assert held_at == [("refused", True)] * 13 + [("log", True)]
+
+    # 3. Error in fourth coin -> all ten locks free afterward.
+    score_err = _Score(tmp_path / "err_case", monkeypatch)
+
+    def _boom_fourth(paths: Any, **kwargs: Any) -> CoinOrders:
+        if kwargs["coin_index"] == 3:
+            raise RuntimeError("fourth failed")
+        return score_err.fake_score_coin(paths, **kwargs)
+
+    monkeypatch.setattr(fillrun, "score_coin", _boom_fourth)
+    assert score_err.run() == 2
+    assert f"STOPPED score scoring {SYMBOLS_10[3]}, start spent: RuntimeError" in capsys.readouterr().err
+    _assert_all_pull_locks_free(score_err.data)
+
+    # 4. While scoring a coin, all ten locks are held; after normal exit, all ten are free.
+    score_ok = _Score(tmp_path / "ok_case", monkeypatch)
+    seen_held: list[bool] = []
+
+    def _check_held(paths: Any, **kwargs: Any) -> CoinOrders:
+        for sym in SYMBOLS_10:
+            fd = take_lock(score_ok.data / f".pull-{sym}.lock")
+            seen_held.append(fd is None)
+            if fd is not None:
+                os.close(fd)
+        return score_ok.fake_score_coin(paths, **kwargs)
+
+    monkeypatch.setattr(fillrun, "score_coin", _check_held)
+    assert score_ok.run() == 0
+    capsys.readouterr()
+    assert len(seen_held) == 100
+    assert all(seen_held)
+    _assert_all_pull_locks_free(score_ok.data)
+
+
+def test_item2_score_files_against_pull_log(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any) -> None:
+    score = _Score(tmp_path, monkeypatch)
+    sym = SYMBOLS_10[1]
+    log_path = score.data / f"pull-{sym}.jsonl"
+    orig_log = log_path.read_bytes()
+    feb_pq = score.data / sym / f"{sym}-aggTrades-2023-02.parquet"
+
+    def _rewrite_log(transform: Any) -> None:
+        events = [json.loads(line) for line in orig_log.decode("ascii").splitlines()]
+        new_events = transform(events)
+        log_path.write_text("".join(json.dumps(e, sort_keys=True) + "\n" for e in new_events), encoding="ascii")
+
+    # 1. not_in_pull_log
+    _rewrite_log(
+        lambda evs: [e for e in evs if not (e.get("event") == "finished_file" and e.get("period") == "2023-02")]
+    )
+    assert score.run() == 2
+    err = capsys.readouterr().err
+    assert err == f"STOPPED score pre-check {sym}, start not spent: not_in_pull_log: {feb_pq.name}\n"
+    assert list(score.out.iterdir()) == []
+    assert not (score.data / "score-started.json").exists()
+
+    # 2. pull_log_sha256_mismatch (different hash)
+    def _bad_sha(evs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        for e in evs:
+            if e.get("event") == "finished_file" and e.get("period") == "2023-02":
+                e["output_sha256"] = "0" * 64
+        return evs
+
+    _rewrite_log(_bad_sha)
+    assert score.run() == 2
+    err = capsys.readouterr().err
+    assert err == f"STOPPED score pre-check {sym}, start not spent: pull_log_sha256_mismatch: {feb_pq.name}\n"
+
+    # 3. pull_log_sha256_mismatch (missing hash)
+    def _no_sha(evs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        for e in evs:
+            if e.get("event") == "finished_file" and e.get("period") == "2023-02":
+                del e["output_sha256"]
+        return evs
+
+    _rewrite_log(_no_sha)
+    assert score.run() == 2
+    err = capsys.readouterr().err
+    assert err == f"STOPPED score pre-check {sym}, start not spent: pull_log_sha256_mismatch: {feb_pq.name}\n"
+
+    # 4. pull_log_extra_period
+    def _extra(evs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        evs.insert(
+            -1,
+            {
+                "event": "finished_file",
+                "period": "2023-02-01",
+                "output_sha256": "1" * 64,
+                "time": FIXED_NOW.isoformat(),
+            },
+        )
+        return evs
+
+    _rewrite_log(_extra)
+    assert score.run() == 2
+    err = capsys.readouterr().err
+    assert err == f"STOPPED score pre-check {sym}, start not spent: pull_log_extra_period: {log_path.name}\n"
+
+    # 5. Month made of 31 daily files (2024-12, the last month) all in the log succeeds.
+    log_path.write_bytes(orig_log)
+    dec_pq = score.data / sym / f"{sym}-aggTrades-2024-12.parquet"
+    dec_js = dec_pq.with_suffix(".json")
+    dec_pq.unlink()
+    dec_js.unlink()
+    src = tmp_path / "daily_src"
+    src.mkdir()
+    daily_events: list[dict[str, Any]] = [
+        {"event": "month_unordered", "period": "2024-12", "source_name": f"{sym}-aggTrades-2024-12.zip"}
+    ]
+    for day in range(1, 32):
+        period = f"2024-12-{day:02d}"
+        t_ms = MONTH_STARTS_MS[23] + (day - 1) * 86_400_000
+        zb, cb = _make_aggtrades_zip(sym, period, [(100 + day, t_ms, 100.0, 1.0, True)])
+        zp = src / f"{sym}-aggTrades-{period}.zip"
+        zp.write_bytes(zb)
+        zp.with_name(f"{zp.name}.CHECKSUM").write_bytes(cb)
+        manifest = reduce_zip(zp, score.data / sym)
+        daily_events.append(
+            {
+                "event": "finished_file",
+                "period": period,
+                "cadence": "daily",
+                "source_name": manifest["source_name"],
+                "output_name": manifest["output_name"],
+                "output_sha256": manifest["output_sha256"],
+                "rows": manifest["rows"],
+                "path_taken": manifest["path_taken"],
+                "source_bytes": manifest["source_bytes"],
+                "output_bytes": manifest["output_bytes"],
+                "time": FIXED_NOW.isoformat(),
+            }
+        )
+    _rewrite_log(
+        lambda evs: (
+            [e for e in evs if not (e.get("event") == "finished_file" and e.get("period") == "2024-12")][:-1]
+            + daily_events
+            + [evs[-1]]
+        )
+    )
+    assert score.run() == 0
+    capsys.readouterr()
+
+
+def test_item3_score_free_space_checked_twice(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any) -> None:
+    score = _Score(tmp_path, monkeypatch)
+    real_iter = fillrun.iter_rows
+    read_coins: list[str] = []
+
+    def _spy_iter(paths: Any, **kwargs: Any) -> Any:
+        read_coins.append(kwargs["symbol"])
+        yield from real_iter(paths, **kwargs)
+
+    disk_calls = 0
+
+    def _disk_usage(_path: Path) -> Any:
+        nonlocal disk_calls
+        disk_calls += 1
+        free = fillrun.MIN_OUT_FREE_BYTES if disk_calls == 1 else fillrun.MIN_OUT_FREE_BYTES - 1
+        return type("_Usage", (), {"free": free})()
+
+    monkeypatch.setattr(fillrun, "iter_rows", _spy_iter)
+    monkeypatch.setattr(fillrun.shutil, "disk_usage", _disk_usage)
+    assert score.run() == 2
+    assert capsys.readouterr().err == f"STOPPED score pre-check, start not spent: out_space: {score.out.name}\n"
+    assert disk_calls == 2
+    assert read_coins == list(SYMBOLS_10)
+    assert not (score.data / "score-started.json").exists()
+    assert not (score.out / "started.json").exists()
+    assert list(score.out.iterdir()) == []
+
+
+def test_item4_start_mark_and_rollback(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any) -> None:
+    # 1. Mark content, mode 400, same time as started.json, clock called twice only, second start refused.
+    score = _Score(tmp_path / "normal", monkeypatch)
+    t_start = datetime(2026, 9, 2, 10, 0, 0, tzinfo=UTC)
+    t_end = datetime(2026, 9, 2, 10, 5, 0, tzinfo=UTC)
+    clock_calls = 0
+
+    def _clock() -> datetime:
+        nonlocal clock_calls
+        clock_calls += 1
+        return t_start if clock_calls == 1 else t_end
+
+    assert run_score(
+        record_path=score.rec_path,
+        data_dir=score.data,
+        out_dir=score.out,
+        spec_sha256=SPEC_SHA256,
+        code_commit=TEST_COMMIT,
+        post_seed=68_401,
+        clock=_clock,
+        stdout=io.StringIO(),
+    )
+    assert clock_calls == 2
+    mark_path = score.data / "score-started.json"
+    assert stat.S_IMODE(mark_path.stat().st_mode) == 0o400
+    mark_bytes = mark_path.read_bytes()
+    mark = json.loads(mark_bytes.decode("utf-8"))
+    started = json.loads((score.out / "started.json").read_text(encoding="utf-8"))
+    assert mark == {
+        "time": started["time"],
+        "commit": TEST_COMMIT,
+        "spec_sha256": SPEC_SHA256,
+        "out_dir": str(score.out.resolve()),
+    }
+
+    # status.spent is True at the beginning when mark exists (even with new empty out_dir).
+    fresh_out = tmp_path / "fresh_out"
+    fresh_out.mkdir()
+    st_mark = fillrun.RunStatus()
+    with pytest.raises(RefusalError) as exc_mark:
+        run_score(
+            record_path=score.rec_path,
+            data_dir=score.data,
+            out_dir=fresh_out,
+            spec_sha256=SPEC_SHA256,
+            code_commit=TEST_COMMIT,
+            post_seed=68_401,
+            status=st_mark,
+        )
+    assert exc_mark.value.rule == "start_mark_exists"
+    assert exc_mark.value.file_name == "score-started.json"
+    assert st_mark.step == "pre-check"
+    assert st_mark.spent is True
+    assert mark_path.read_bytes() == mark_bytes
+    assert list(fresh_out.iterdir()) == []
+
+    # Through main with fresh empty out_dir.
+    score.out = fresh_out
+    assert score.run() == 2
+    assert capsys.readouterr().err == "STOPPED score pre-check, start spent: start_mark_exists: score-started.json\n"
+    assert mark_path.read_bytes() == mark_bytes
+
+    # 2. First run dies in fourth coin -> second start into empty out_dir refused and mark byte-identical.
+    s_die = _Score(tmp_path / "die4", monkeypatch)
+
+    def _die_fourth(paths: Any, **kwargs: Any) -> CoinOrders:
+        if kwargs["coin_index"] == 3:
+            raise RuntimeError("boom")
+        return s_die.fake_score_coin(paths, **kwargs)
+
+    monkeypatch.setattr(fillrun, "score_coin", _die_fourth)
+    assert s_die.run() == 2
+    capsys.readouterr()
+    die_mark = (s_die.data / "score-started.json").read_bytes()
+    s_die.out = tmp_path / "die4_out2"
+    s_die.out.mkdir()
+    assert s_die.run() == 2
+    assert capsys.readouterr().err == "STOPPED score pre-check, start spent: start_mark_exists: score-started.json\n"
+    assert (s_die.data / "score-started.json").read_bytes() == die_mark
+
+    # 3. Failing flush of data_dir -> mark removed, start not spent, next start succeeds.
+    s_dsync = _Score(tmp_path / "dsync", monkeypatch)
+    real_sync = fillrun._sync_dir
+    sync_calls: list[Path] = []
+
+    def _fail_data_sync(folder: Path) -> None:
+        sync_calls.append(folder)
+        if folder == s_dsync.data and len(sync_calls) == 1:
+            raise OSError(errno.EIO, "data sync fail")
+        real_sync(folder)
+
+    monkeypatch.setattr(fillrun, "_sync_dir", _fail_data_sync)
+    assert s_dsync.run() == 2
+    assert capsys.readouterr().err == "STOPPED score pre-check, start not spent: OSError\n"
+    assert not (s_dsync.data / "score-started.json").exists()
+    assert not (s_dsync.out / "started.json").exists()
+    assert s_dsync.run() == 0
+    capsys.readouterr()
+
+    # 4. Failing write of started.json -> mark removed, data_dir flushed, start not spent, next start succeeds.
+    s_wfail = _Score(tmp_path / "wfail", monkeypatch)
+    real_wjson = fillrun._write_exclusive_json
+    w_syncs: list[tuple[Path, bool]] = []
+
+    def _spy_sync_w(folder: Path) -> None:
+        w_syncs.append((folder, (s_wfail.data / "score-started.json").exists()))
+        real_sync(folder)
+
+    def _fail_started_write(path: Path, payload: Any, *, readonly: bool = False) -> tuple[int, str]:
+        if path.name == "started.json":
+            raise OSError(errno.ENOSPC, "no space")
+        return real_wjson(path, payload, readonly=readonly)
+
+    monkeypatch.setattr(fillrun, "_sync_dir", _spy_sync_w)
+    monkeypatch.setattr(fillrun, "_write_exclusive_json", _fail_started_write)
+    assert s_wfail.run() == 2
+    assert capsys.readouterr().err == "STOPPED score pre-check, start not spent: OSError\n"
+    assert not (s_wfail.data / "score-started.json").exists()
+    assert not (s_wfail.out / "started.json").exists()
+    assert w_syncs == [(s_wfail.data, True), (s_wfail.data, False)]
+    monkeypatch.setattr(fillrun, "_write_exclusive_json", real_wjson)
+    monkeypatch.setattr(fillrun, "_sync_dir", real_sync)
+    assert s_wfail.run() == 0
+    capsys.readouterr()
+
+    # An interrupt right after the mark was written, and one at the writing of started.json:
+    # the mark goes, the start is not spent, the next start succeeds.
+    for number, name in enumerate(("score-started.json", "started.json")):
+        s_int = _Score(tmp_path / f"interrupt{number}", monkeypatch)
+
+        def _interrupt(path: Path, payload: Any, *, readonly: bool = False, at: str = name) -> tuple[int, str]:
+            if path.name == at == "started.json":
+                raise KeyboardInterrupt
+            done = real_wjson(path, payload, readonly=readonly)
+            if path.name == at:
+                raise KeyboardInterrupt
+            return done
+
+        with monkeypatch.context() as patched:
+            patched.setattr(fillrun, "_write_exclusive_json", _interrupt)
+            assert s_int.run() == 2
+        assert capsys.readouterr().err == "STOPPED score pre-check, start not spent: KeyboardInterrupt\n"
+        assert not (s_int.data / "score-started.json").exists()
+        assert list(s_int.out.iterdir()) == []
+        assert s_int.run() == 0
+        capsys.readouterr()
+
+    # A mark that appears after the first look is not this command's: it is refused and never removed.
+    s_foreign = _Score(tmp_path / "foreign", monkeypatch)
+    foreign = s_foreign.data / "score-started.json"
+
+    def _foreign_mark(path: Path, payload: Any, *, readonly: bool = False) -> tuple[int, str]:
+        if path == foreign:
+            foreign.write_bytes(b"another start")
+        return real_wjson(path, payload, readonly=readonly)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(fillrun, "_write_exclusive_json", _foreign_mark)
+        assert s_foreign.run() == 2
+    assert capsys.readouterr().err == "STOPPED score pre-check, start spent: start_mark_exists: score-started.json\n"
+    assert foreign.read_bytes() == b"another start"
+    assert list(s_foreign.out.iterdir()) == []
+
+    # The output folder fails at the writing of started.json and at every look after it: nobody can tell
+    # whether the file is there, so the mark stays and the line says that the start is spent.
+    s_blind = _Score(tmp_path / "blind", monkeypatch)
+    real_present = fillrun._present
+    failed = False
+
+    def _fail_out(path: Path, payload: Any, *, readonly: bool = False) -> tuple[int, str]:
+        nonlocal failed
+        if path.name == "started.json":
+            failed = True
+            raise OSError(errno.EIO, "out folder fails")
+        return real_wjson(path, payload, readonly=readonly)
+
+    def _blind_present(path: Path) -> bool:
+        if failed and path.name == "started.json":
+            raise OSError(errno.EIO, "out folder fails")
+        return real_present(path)
+
+    with monkeypatch.context() as patched:
+        patched.setattr(fillrun, "_write_exclusive_json", _fail_out)
+        patched.setattr(fillrun, "_present", _blind_present)
+        assert s_blind.run() == 2
+        assert capsys.readouterr().err == "STOPPED score pre-check, start spent: OSError\n"
+        assert (s_blind.data / "score-started.json").is_file()
+        # The same look at the beginning of the next start: the mark alone decides.
+        assert s_blind.run() == 2
+    assert capsys.readouterr().err == ("STOPPED score pre-check, start spent: start_mark_exists: score-started.json\n")
+
+    # 5. Failing flush of out_dir after started.json -> mark and started.json stay, start spent.
+    s_osync = _Score(tmp_path / "osync", monkeypatch)
+
+    def _fail_out_sync(folder: Path) -> None:
+        if folder == s_osync.out:
+            raise OSError(errno.EIO, "out sync fail")
+        real_sync(folder)
+
+    monkeypatch.setattr(fillrun, "_sync_dir", _fail_out_sync)
+    assert s_osync.run() == 2
+    assert capsys.readouterr().err == "STOPPED score started, start spent: OSError\n"
+    assert (s_osync.data / "score-started.json").is_file()
+    assert (s_osync.out / "started.json").is_file()
+
+    # 6. status.spent is True at the beginning when only started.json is present.
+    s_only_st = _Score(tmp_path / "only_st", monkeypatch)
+    (s_only_st.out / "started.json").write_text("{}", encoding="utf-8")
+    st_only = fillrun.RunStatus()
+    with pytest.raises(RefusalError) as exc_ne:
+        run_score(
+            record_path=s_only_st.rec_path,
+            data_dir=s_only_st.data,
+            out_dir=s_only_st.out,
+            spec_sha256=SPEC_SHA256,
+            code_commit=TEST_COMMIT,
+            post_seed=68_402,
+            status=st_only,
+        )
+    assert exc_ne.value.rule == "out_dir_not_empty"
+    assert st_only.spent is True
+
+    # 7. At the beginning each of the two files is looked at by itself: when the look at one fails, the other
+    # one still says that the start is spent.
+    for there, blind in (("started.json", "score-started.json"), ("score-started.json", "started.json")):
+        s_one = _Score(tmp_path / f"blind_{there}", monkeypatch)
+        folder = s_one.out if there == "started.json" else s_one.data
+        (folder / there).write_text("{}", encoding="utf-8")
+
+        def _blind_to_one(path: Path, name: str = blind) -> bool:
+            if path.name == name:
+                raise OSError(errno.EIO, "look fails")
+            return real_present(path)
+
+        st_one = fillrun.RunStatus()
+        with monkeypatch.context() as patched:
+            patched.setattr(fillrun, "_present", _blind_to_one)
+            patched.setattr(np, "__version__", "0.0.0")
+            with pytest.raises(RefusalError) as exc_one:
+                run_score(
+                    record_path=s_one.rec_path,
+                    data_dir=s_one.data,
+                    out_dir=s_one.out,
+                    spec_sha256=SPEC_SHA256,
+                    code_commit=TEST_COMMIT,
+                    post_seed=68_404,
+                    status=st_one,
+                )
+        assert exc_one.value.rule == "bad_numpy_version"
+        assert st_one.spent is True, there
+
+
+def test_item5_score_flush_order_before_prints(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    score = _Score(tmp_path, monkeypatch)
+    real_sync = fillrun._sync_dir
+    events: list[str] = []
+
+    class _SpyOut(io.StringIO):
+        def write(self, text: str) -> int:
+            line = text.strip()
+            if line.startswith("scored.json "):
+                events.append("print:scored.json")
+            elif line:
+                events.append(f"print:{line}")
+            return super().write(text)
+
+    def _spy_sync(folder: Path) -> None:
+        if folder == score.data:
+            has_mark = (score.data / "score-started.json").is_file()
+            has_started = (score.out / "started.json").is_file()
+            events.append(f"sync:data:mark={has_mark}:started={has_started}")
+        else:
+            has_started = (score.out / "started.json").is_file()
+            has_scored = (score.out / "scored.json").is_file()
+            pairs = [
+                sym
+                for sym in SYMBOLS_10
+                if (score.out / f"orders-{sym}.parquet").is_file() and (score.out / f"stream-{sym}.json").is_file()
+            ]
+            events.append(f"sync:out:started={has_started}:n={len(pairs)}:scored={has_scored}")
+        real_sync(folder)
+
+    monkeypatch.setattr(fillrun, "_sync_dir", _spy_sync)
+    out = _SpyOut()
+    assert run_score(
+        record_path=score.rec_path,
+        data_dir=score.data,
+        out_dir=score.out,
+        spec_sha256=SPEC_SHA256,
+        code_commit=TEST_COMMIT,
+        post_seed=68_403,
+        stdout=out,
+    )
+    expected: list[str] = [
+        "sync:data:mark=True:started=False",
+        "sync:out:started=True:n=0:scored=False",
+    ]
+    for idx, sym in enumerate(SYMBOLS_10, start=1):
+        expected.append(f"sync:out:started=True:n={idx}:scored=False")
+        expected.append(f"print:{sym}")
+    expected.append("sync:out:started=True:n=10:scored=True")
+    expected.append("print:scored.json")
+    assert events == expected
 
 
 def test_guard_stops_figures_before_a_draw_with_the_registered_seed(
@@ -2624,12 +3284,26 @@ def test_second_score_and_scored_content(tmp_path: Path, monkeypatch: pytest.Mon
     real_sync = fillrun._sync_dir
 
     def _sync(folder: Path) -> None:
-        order.append(f"sync {(folder / 'started.json').is_file()} {len(score.scored)}")
+        if folder == score.data:
+            order.append(
+                f"data mark={(folder / 'score-started.json').is_file()} "
+                f"started={(score.out / 'started.json').is_file()}"
+            )
+        else:
+            order.append(
+                f"out started={(folder / 'started.json').is_file()} "
+                f"coins={len(score.scored)} scored={(folder / 'scored.json').is_file()}"
+            )
         real_sync(folder)
 
     monkeypatch.setattr(fillrun, "_sync_dir", _sync)
     assert score.run() == 0
-    assert order == ["sync True 0"]
+    assert order == [
+        "data mark=True started=False",
+        "out started=True coins=0 scored=False",
+        *[f"out started=True coins={i} scored=False" for i in range(1, 11)],
+        "out started=True coins=10 scored=True",
+    ]
     capsys.readouterr()
 
     scored = json.loads((score.out / "scored.json").read_text(encoding="utf-8"))
@@ -2771,12 +3445,16 @@ def test_score_sync_error_after_start_reports_started_step(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: Any
 ) -> None:
     score = _Score(tmp_path, monkeypatch)
+    real_sync = fillrun._sync_dir
 
-    def _fail_sync(_folder: Path) -> None:
-        raise OSError(errno.EIO, "sync failed")
+    def _fail_out_sync(folder: Path) -> None:
+        if folder == score.out:
+            raise OSError(errno.EIO, "sync failed")
+        real_sync(folder)
 
-    monkeypatch.setattr(fillrun, "_sync_dir", _fail_sync)
+    monkeypatch.setattr(fillrun, "_sync_dir", _fail_out_sync)
     assert score.run() == 2
+    assert (score.data / "score-started.json").is_file()
     assert (score.out / "started.json").is_file()
     assert score.scored == []
     assert capsys.readouterr().err == "STOPPED score started, start spent: OSError\n"

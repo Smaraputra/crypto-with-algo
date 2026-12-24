@@ -56,7 +56,8 @@ _STALE_AGE_MS = 60_000
 _BINARY64_NOTE = "There is no binary64 figure because a check failed."
 _WITHHELD_REASON = (
     "The measurement is not valid. Its losses, their interval and the comparison with 2.0 bp "
-    "are withheld until the owner asks for them."
+    "are withheld until the owner asks for them. "
+    "The touches and the counts of the trade stream are withheld as well."
 )
 _INVALID_FIRST_LINE = "Not valid: the measurement does not meet its own size rule. The losses are withheld."
 
@@ -865,8 +866,22 @@ def _build_cell(
     }
 
 
+_MASKED_TOUCH_KEYS = (
+    "touch_through",
+    "touch_at",
+    "touch_through_rate",
+    "touch_at_rate",
+    "cut_off_touch_through",
+    "cut_off_touch_at",
+    "coverage_unknown_touch_through",
+    "coverage_unknown_touch_at",
+)
+
+
 def _mask_cell_for_result(cell: dict[str, Any]) -> dict[str, Any]:
     masked = dict(cell)
+    for key in _MASKED_TOUCH_KEYS:
+        masked[key] = None
     masked_marks: dict[str, dict[str, Any]] = {}
     for m_str, mk_dict in cell["marks"].items():
         masked_marks[m_str] = dict.fromkeys(mk_dict, None)
@@ -1101,7 +1116,7 @@ def measure(
         "registered": dict.fromkeys(_REGISTERED_KEYS, None),
         "cells": [_mask_cell_for_result(c) for c in cells],
         "fills_a_month": fills_a_month,
-        "stream": stream_dict,
+        "stream": None,
         "inputs": inputs_dict,
     }
     return Measurement(result=masked_result, withheld=full_dict)

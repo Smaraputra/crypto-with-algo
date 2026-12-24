@@ -948,8 +948,10 @@ def run_score(
     out = sys.stdout if stdout is None else stdout
     status = RunStatus() if status is None else status
     started_path = out_dir / "started.json"
-    with suppress(OSError):
-        status.spent = _present(started_path)
+    mark_path = data_dir / "score-started.json"
+    for start_file in (mark_path, started_path):
+        with suppress(OSError):
+            status.spent = status.spent or _present(start_file)
 
     def _print(line: str) -> None:
         try:
@@ -972,149 +974,215 @@ def run_score(
         raise RefusalError("missing_data_dir", data_dir.name, "data directory does not exist")
 
     symbols = load_coins(record_path)
-    record_sha256 = _sha256_bytes(record_path.read_bytes())
-
-    for sym in symbols:
-        ref_path = data_dir / f"refused-{sym}.json"
-        if _present(ref_path):
-            raise RefusalError("refusal_file_exists", ref_path.name, "refusal file exists")
-
-    code_hashes = _module_sha256s(
-        (
-            ("aggtrades.py", aggtrades),
-            ("fillorders.py", fillorders),
-            ("fillfigures.py", fillfigures),
-            ("fillrun.py", sys.modules[__name__]),
-        )
-    )
-
-    pull_info: dict[str, dict[str, Any]] = {}
-    files_by_coin: dict[str, list[Path]] = {}
-    sources: list[dict[str, Any]] = []
-
-    for sym in symbols:
-        status.step = f"pre-check {sym}"
-        log_path = data_dir / f"pull-{sym}.jsonl"
-        if not log_path.is_file() or log_path.is_symlink():
-            raise RefusalError("missing_pull_log", log_path.name, "pull log missing")
-        log_state = read_jsonl_log(log_path, allow_truncated_tail=False)
-        pull_info[sym] = {
-            "starts": log_state.starts,
-            "retries": len(log_state.retries),
-            "retry_details": log_state.retries,
-            "log_sha256": _sha256_file(log_path),
-            "truncated_lines": log_state.truncated_lines,
-        }
-
-        coin_paths = coin_files(data_dir / sym, sym)
-        files_by_coin[sym] = coin_paths
-        for pq_path in coin_paths:
-            manifest, _m_sym = _load_and_check_manifest(pq_path, sym)
-            for req_key in _SOURCE_KEYS:
-                if req_key not in manifest:
-                    raise RefusalError("bad_manifest", pq_path.with_suffix(".json").name, f"missing {req_key}")
-            source_entry = {key: manifest[key] for key in _SOURCE_KEYS}
-            try:
-                _json_bytes(source_entry)
-            except ValueError as exc:
-                raise RefusalError(
-                    "bad_manifest", pq_path.with_suffix(".json").name, "source entry is not valid JSON"
-                ) from exc
-            sources.append(source_entry)
-
-    status.step = "pre-check"
-    if shutil.disk_usage(out_dir).free < MIN_OUT_FREE_BYTES:
-        raise RefusalError("out_space", out_dir.name, "not enough free space for the output")
-
-    # Everything the data can stop is found here: hash, schema, row count, nulls, years and rising ids.
-    # Nothing is computed from the rows, kept or printed.
-    for sym in symbols:
-        status.step = f"pre-check {sym}"
-        for _chunk in iter_rows(files_by_coin[sym], symbol=sym):
-            pass
-    status.step = "pre-check"
-
-    started_dt = clock().astimezone(UTC)
+    lock_fds: list[int] = []
     try:
-        _write_exclusive_json(
-            started_path,
-            {
-                "time": started_dt.isoformat(),
-                "commit": code_commit,
-                "spec_sha256": spec_sha256,
-            },
-            readonly=True,
+        status.step = "pre-check"
+        for sym in symbols:
+            lock_path = data_dir / f".pull-{sym}.lock"
+            fd = take_lock(lock_path)
+            if fd is None:
+                raise RefusalError("pull_running", lock_path.name, "pull lock held")
+            lock_fds.append(fd)
+
+        if _present(mark_path):
+            status.spent = True
+            raise RefusalError("start_mark_exists", mark_path.name, "score start mark already exists")
+
+        record_sha256 = _sha256_bytes(record_path.read_bytes())
+
+        for sym in symbols:
+            ref_path = data_dir / f"refused-{sym}.json"
+            if _present(ref_path):
+                raise RefusalError("refusal_file_exists", ref_path.name, "refusal file exists")
+
+        code_hashes = _module_sha256s(
+            (
+                ("aggtrades.py", aggtrades),
+                ("fillorders.py", fillorders),
+                ("fillfigures.py", fillfigures),
+                ("fillrun.py", sys.modules[__name__]),
+            )
         )
+
+        pull_info: dict[str, dict[str, Any]] = {}
+        files_by_coin: dict[str, list[Path]] = {}
+        sources: list[dict[str, Any]] = []
+
+        for sym in symbols:
+            status.step = f"pre-check {sym}"
+            log_path = data_dir / f"pull-{sym}.jsonl"
+            if not log_path.is_file() or log_path.is_symlink():
+                raise RefusalError("missing_pull_log", log_path.name, "pull log missing")
+            log_state = read_jsonl_log(log_path, allow_truncated_tail=False)
+            pull_info[sym] = {
+                "starts": log_state.starts,
+                "retries": len(log_state.retries),
+                "retry_details": log_state.retries,
+                "log_sha256": _sha256_file(log_path),
+                "truncated_lines": log_state.truncated_lines,
+            }
+
+            coin_paths = coin_files(data_dir / sym, sym)
+            files_by_coin[sym] = coin_paths
+            seen_periods: set[str] = set()
+            for pq_path in coin_paths:
+                manifest, _m_sym = _load_and_check_manifest(pq_path, sym)
+                for req_key in _SOURCE_KEYS:
+                    if req_key not in manifest:
+                        raise RefusalError("bad_manifest", pq_path.with_suffix(".json").name, f"missing {req_key}")
+                period = parse_source_name(manifest["source_name"]).period
+                if period not in log_state.finished:
+                    raise RefusalError("not_in_pull_log", pq_path.name, "period not finished in pull log")
+                logged_sha = log_state.finished[period].get("output_sha256")
+                if not isinstance(logged_sha, str) or logged_sha != manifest["output_sha256"]:
+                    raise RefusalError(
+                        "pull_log_sha256_mismatch", pq_path.name, "pull log output_sha256 differs from manifest"
+                    )
+                seen_periods.add(period)
+                source_entry = {key: manifest[key] for key in _SOURCE_KEYS}
+                try:
+                    _json_bytes(source_entry)
+                except ValueError as exc:
+                    raise RefusalError(
+                        "bad_manifest", pq_path.with_suffix(".json").name, "source entry is not valid JSON"
+                    ) from exc
+                sources.append(source_entry)
+            if set(log_state.finished) - seen_periods:
+                raise RefusalError(
+                    "pull_log_extra_period", log_path.name, "pull log names finished period without file"
+                )
+
+        status.step = "pre-check"
+        if shutil.disk_usage(out_dir).free < MIN_OUT_FREE_BYTES:
+            raise RefusalError("out_space", out_dir.name, "not enough free space for the output")
+
+        # Everything the data can stop is found here: hash, schema, row count, nulls, years and rising ids.
+        # Nothing is computed from the rows, kept or printed.
+        for sym in symbols:
+            status.step = f"pre-check {sym}"
+            for _chunk in iter_rows(files_by_coin[sym], symbol=sym):
+                pass
+        status.step = "pre-check"
+        if shutil.disk_usage(out_dir).free < MIN_OUT_FREE_BYTES:
+            raise RefusalError("out_space", out_dir.name, "not enough free space for the output")
+
+        started_dt = clock().astimezone(UTC)
+        started_iso = started_dt.isoformat()
+        out_text = str(out_dir.resolve())
+        # Under the ten locks the mark was not there, so from here on a mark is this command's own.
+        own_mark = True
+        # The start counts as spent until a look at the files has shown that neither is there.
+        status.spent = True
+        try:
+            try:
+                _write_exclusive_json(
+                    mark_path,
+                    {
+                        "time": started_iso,
+                        "commit": code_commit,
+                        "spec_sha256": spec_sha256,
+                        "out_dir": out_text,
+                    },
+                    readonly=True,
+                )
+            except RefusalError as exc:
+                if exc.rule == "output_exists":
+                    own_mark = False
+                    raise RefusalError("start_mark_exists", mark_path.name, "score start mark already exists") from exc
+                raise
+            _sync_dir(data_dir)
+            _write_exclusive_json(
+                started_path,
+                {
+                    "time": started_iso,
+                    "commit": code_commit,
+                    "spec_sha256": spec_sha256,
+                },
+                readonly=True,
+            )
+        except BaseException:
+            if own_mark and not _present(started_path):
+                _quiet_unlink(mark_path)
+                with suppress(OSError):
+                    _sync_dir(data_dir)
+            raise
+        finally:
+            with suppress(OSError):
+                status.spent = _present(mark_path) or _present(started_path)
+        status.step = "started"
+        _sync_dir(out_dir)
+
+        written_files: list[dict[str, Any]] = []
+        for coin_idx, sym in enumerate(symbols):
+            status.step = f"scoring {sym}"
+            c_paths = files_by_coin[sym]
+            if not partial and first_hour == 0 and last_hour == HOURS_IN_DESIGN - 1:
+                co = score_coin(c_paths, symbol=sym, coin_index=coin_idx, seed=post_seed)
+                check_posting_times(co.orders, seed=post_seed, coin_index=coin_idx)
+            else:
+                co = score_coin(
+                    c_paths,
+                    symbol=sym,
+                    coin_index=coin_idx,
+                    seed=post_seed,
+                    first_hour=first_hour,
+                    last_hour=last_hour,
+                    partial=partial,
+                )
+                check_posting_times(
+                    co.orders,
+                    seed=post_seed,
+                    coin_index=coin_idx,
+                    first_hour=first_hour,
+                    last_hour=last_hour,
+                )
+
+            orders_name = f"orders-{sym}.parquet"
+            buf = pa.BufferOutputStream()
+            pq.write_table(co.orders, buf, compression="zstd")
+            order_bytes = buf.getvalue().to_pybytes()
+            _write_exclusive_bytes(out_dir / orders_name, order_bytes, readonly=True)
+            written_files.append({"name": orders_name, "bytes": len(order_bytes), "sha256": _sha256_bytes(order_bytes)})
+
+            stream_name = f"stream-{sym}.json"
+            stream_bytes, stream_sha = _write_exclusive_json(out_dir / stream_name, asdict(co.stream), readonly=True)
+            written_files.append({"name": stream_name, "bytes": stream_bytes, "sha256": stream_sha})
+
+            _sync_dir(out_dir)
+            _print(sym)
+
+        status.step = "closing"
+        ended_dt = clock().astimezone(UTC)
+        scored_payload = {
+            "files": written_files,
+            "sources": sources,
+            "pull": pull_info,
+            "symbols": list(symbols),
+            "code": {
+                "commit": code_commit,
+                "modules": code_hashes,
+            },
+            "spec_sha256": spec_sha256,
+            "record_sha256": record_sha256,
+            "versions": {
+                "python": platform.python_version(),
+                "numpy": np.__version__,
+                "pyarrow": pa.__version__,
+            },
+            "started_at": started_dt.isoformat(),
+            "ended_at": ended_dt.isoformat(),
+        }
+        _scored_bytes, scored_sha = _write_exclusive_json(out_dir / "scored.json", scored_payload, readonly=True)
+        _sync_dir(out_dir)
+        _print(
+            f"scored.json {scored_sha} - The order tables hold losses. "
+            "Do not open them before figures has run, and after a not valid measurement only on the owner's word."
+        )
+        return not status.print_failed
     finally:
-        status.spent = _present(started_path)
-    status.step = "started"
-    _sync_dir(out_dir)
-
-    written_files: list[dict[str, Any]] = []
-    for coin_idx, sym in enumerate(symbols):
-        status.step = f"scoring {sym}"
-        c_paths = files_by_coin[sym]
-        if not partial and first_hour == 0 and last_hour == HOURS_IN_DESIGN - 1:
-            co = score_coin(c_paths, symbol=sym, coin_index=coin_idx, seed=post_seed)
-            check_posting_times(co.orders, seed=post_seed, coin_index=coin_idx)
-        else:
-            co = score_coin(
-                c_paths,
-                symbol=sym,
-                coin_index=coin_idx,
-                seed=post_seed,
-                first_hour=first_hour,
-                last_hour=last_hour,
-                partial=partial,
-            )
-            check_posting_times(
-                co.orders,
-                seed=post_seed,
-                coin_index=coin_idx,
-                first_hour=first_hour,
-                last_hour=last_hour,
-            )
-
-        orders_name = f"orders-{sym}.parquet"
-        buf = pa.BufferOutputStream()
-        pq.write_table(co.orders, buf, compression="zstd")
-        order_bytes = buf.getvalue().to_pybytes()
-        _write_exclusive_bytes(out_dir / orders_name, order_bytes, readonly=True)
-        written_files.append({"name": orders_name, "bytes": len(order_bytes), "sha256": _sha256_bytes(order_bytes)})
-
-        stream_name = f"stream-{sym}.json"
-        stream_bytes, stream_sha = _write_exclusive_json(out_dir / stream_name, asdict(co.stream), readonly=True)
-        written_files.append({"name": stream_name, "bytes": stream_bytes, "sha256": stream_sha})
-
-        _print(sym)
-
-    status.step = "closing"
-    ended_dt = clock().astimezone(UTC)
-    scored_payload = {
-        "files": written_files,
-        "sources": sources,
-        "pull": pull_info,
-        "symbols": list(symbols),
-        "code": {
-            "commit": code_commit,
-            "modules": code_hashes,
-        },
-        "spec_sha256": spec_sha256,
-        "record_sha256": record_sha256,
-        "versions": {
-            "python": platform.python_version(),
-            "numpy": np.__version__,
-            "pyarrow": pa.__version__,
-        },
-        "started_at": started_dt.isoformat(),
-        "ended_at": ended_dt.isoformat(),
-    }
-    _scored_bytes, scored_sha = _write_exclusive_json(out_dir / "scored.json", scored_payload, readonly=True)
-    _print(
-        f"scored.json {scored_sha} - The order tables hold losses. "
-        "Do not open them before figures has run, and after a not valid measurement only on the owner's word."
-    )
-    return not status.print_failed
+        for fd in lock_fds:
+            with suppress(OSError):
+                os.close(fd)
 
 
 def _read_known_limits(spec_path: Path) -> list[str]:
