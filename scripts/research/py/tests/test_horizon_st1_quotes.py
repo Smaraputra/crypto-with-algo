@@ -2583,7 +2583,7 @@ def test_fixed_numbers_of_the_spec_in_part_b() -> None:
     assert QUOTES_POST_LIMIT_MS == 1_711_843_200_000 - 300_000 - 3_600_000
     assert (len(QUOTES_DATES), QUOTES_DATES[0], QUOTES_DATES[-1]) == (320, "2023-05-16", "2024-03-30")
     assert (str(quotes.QUOTES_FIRST_DAY), str(quotes.QUOTES_LAST_DAY)) == (QUOTES_DATES[0], QUOTES_DATES[-1])
-    assert (quotes.MAX_FORMAT_DAYS, quotes.SORT_LIMIT_ROWS) == (3, 40_000_000)
+    assert (quotes.MAX_FORMAT_DAYS, quotes.SORT_LIMIT_ROWS) == (3, 60_000_000)
     assert (REST_WINDOWS_S, MARK_MINUTES) == ((10, 60, 300), (1, 5, 15, 60))
     assert MARK_OFFSETS_MS == (60_000, 300_000, 900_000, 3_600_000)
     assert (quotecheck.PRIMARY_WINDOW_S, quotecheck.SECONDARY_WINDOWS_S) == (60, (10, 300))
