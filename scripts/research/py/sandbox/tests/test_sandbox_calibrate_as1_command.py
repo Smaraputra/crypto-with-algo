@@ -687,10 +687,10 @@ def test_timing_projects_3000_panels_of_each_pair_and_500_of_each_view_shape(
     ticks = iter(float(x) for x in range(1_000))
     monkeypatch.setattr(cal.time, "perf_counter", lambda: next(ticks))
     with fake_computation({"flow_and_scores": 0.25, "books": 1.0, "nulls": 2.0}):
-        lines = cal.timing_lines(1)
-    # Each pair and each view shape takes one tick of the fake clock, so 1.00 s per panel everywhere.
-    assert all("1.00 s per panel" in line for line in lines[1:7])
-    core_hours = (4 * 3_000 + 2 * 500) / 3_600
+        lines = cal.timing_lines(4)
+    # Each pair and each view shape takes one tick of the fake clock for its 4 panels, so 0.25 s per panel everywhere.
+    assert all("0.25 s per panel" in line for line in lines[1:7])
+    core_hours = 0.25 * (4 * 3_000 + 2 * 500) / 3_600
     assert lines[8] == f"projected core-hours of the registered design: {core_hours:.1f}"
     assert lines[9] == f"projected hours on 6 processes: {core_hours / 6:.1f}"
 

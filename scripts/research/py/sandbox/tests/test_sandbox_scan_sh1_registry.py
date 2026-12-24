@@ -130,15 +130,15 @@ def test_05_the_5_minute_timeframe_has_enough_complete_bars_in_the_sealed_span()
 # 6. The counts
 
 
-def test_06_the_count_of_sh1_is_in_the_registry_only_and_n_is_8882(tmp_path: Path) -> None:
+def test_06_the_count_of_sh1_is_in_the_registry_only_and_n_is_23417(tmp_path: Path) -> None:
     registry, briefs = scan.planned_parts()
 
     assert STUDY not in scan.PLANNED_BRIEFS
     assert registry[STUDY] == 287
     assert sum(spec.planned_cells for spec in scan.STUDIES.values()) == 6_658
-    assert sum(scan.PLANNED_BRIEFS.values()) == 2_224
-    assert sum(registry.values()) + sum(briefs.values()) == 8_882
-    assert scan.trials_of(tmp_path) == (8_882, 8_882, 0)
+    assert sum(scan.PLANNED_BRIEFS.values()) == 16_759
+    assert sum(registry.values()) + sum(briefs.values()) == 23_417
+    assert scan.trials_of(tmp_path) == (23_417, 23_417, 0)
 
 
 # 7. The reader resolves

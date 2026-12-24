@@ -88,13 +88,14 @@ ID_FORM = "as1-<signal>-L<L>-<direction>-H<H>-U<U>-<weights>-d<delay>"
 CALIBRATION_SEED = 20270301
 MODULE_SEED = 20270302
 SIGN_SEED = 20270303
-# Named here for the later calibration, study and view parts, checked for collision, not hashed (ruling 3). The study
-# brief defines no draw for the view seed and no part of this build draws with it.
+# Named here for the calibration, study and view parts, checked for collision, not hashed (ruling 3). The registered
+# calibration draws its view panels with the view seed (`calibrate_as1`), the study brief itself defines no draw for
+# it.
 CALIBRATION_TIMING_SEED = 20270304
 STUDY_TIMING_SEED = 20270305
 VIEW_SEED = 20270306
 TRIAL_SEED = 49001
-# Tests use no generator, and any seed literal a test passes to code that could draw is at least this.
+# Any seed literal a test passes to code that could draw is at least this.
 TEST_SEED_FLOOR = 49100
 OWN_SEEDS = (
     CALIBRATION_SEED,

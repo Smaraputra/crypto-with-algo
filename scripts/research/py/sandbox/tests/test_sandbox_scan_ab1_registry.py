@@ -104,7 +104,7 @@ def test_a_cell_names_its_arm_and_the_baseline_of_its_own_timeframe() -> None:
         assert spec_cell.baseline_id == ab1_declaration.BASELINE_ID_FORM.format(tf=cell_of_id.timeframe)
 
 
-def test_the_planned_count_is_8882_and_ab1_is_counted_once(tmp_path: Path) -> None:
+def test_the_planned_count_is_23417_and_ab1_is_counted_once(tmp_path: Path) -> None:
     registry, briefs = scan.planned_parts()
 
     assert registry == {
@@ -132,9 +132,12 @@ def test_the_planned_count_is_8882_and_ab1_is_counted_once(tmp_path: Path) -> No
         "pz1_positioning_fade_banded": 6,
         "pm1_positioning_module": 13,
         "pm1_positioning_module_unrun": 12,
+        "tf1_taker_flow_checks": 7,
+        "tf1_charged_sharpe_extra": 1,
+        "edge_audit_scores": 14_527,
     }
-    assert sum(registry.values()) + sum(briefs.values()) == 8_882
-    assert scan.trials_of(tmp_path) == (8_882, 8_882, 0)
+    assert sum(registry.values()) + sum(briefs.values()) == 23_417
+    assert scan.trials_of(tmp_path) == (23_417, 23_417, 0)
     assert scan.PLANNED_BRIEFS == briefs
     assert STUDY not in scan.PLANNED_BRIEFS and ab1_declaration.PLANNED_KEY == STUDY
     with pytest.raises(scan.ScanError, match="both PLANNED_BRIEFS and STUDIES"):

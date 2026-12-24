@@ -198,6 +198,16 @@ PLANNED_BRIEFS: dict[str, int] = {
     # nominate. No scan reads them and `STUDIES` holds no key of this name, so they are a held count.
     "pm1_positioning_module": 13,
     "pm1_positioning_module_unrun": 12,
+    # TF1's 7 (brief `TF1-taker-flow-checks-draft4.md`, "Charged count: 7, study key tf1_taker_flow_checks": checks of
+    # one fixed weekly taker flow rule on stored results before 2025). No scan reads that study and `STUDIES` holds no
+    # key of this name, so it is a held count, as `dr1_depth_rank` is. One more figure of TF1, its tested Sharpe at the
+    # charged cost, was worked out by formula beside the 7 and is held under its own key.
+    "tf1_taker_flow_checks": 7,
+    "tf1_charged_sharpe_extra": 1,
+    # Scores that other sessions computed on stored results before 2025 outside any registered study (owner 2026-12-24,
+    # "Count all 14,527 (Recommended)"): an upper count, closed by the note `count-closed.md` of TF1. It is a held
+    # count, no brief states it and `STUDIES` holds no key of this name.
+    "edge_audit_scores": 14_527,
     # AS1's 425 moved to `STUDIES` by brief 62g (2026-12-22).
 }
 
