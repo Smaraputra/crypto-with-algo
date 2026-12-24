@@ -3,8 +3,10 @@
 import hashlib
 import json
 import zipfile
+from collections.abc import Iterator
 from decimal import Decimal
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pyarrow.parquet as pq
@@ -925,6 +927,43 @@ def test_earliest_and_latest_time_are_found_in_any_batch(tmp_path: Path) -> None
         manifest = reduce_zip(zip_path, out_dir(tmp_path, f"out_{idx}"), block_bytes=block)
         assert (manifest["t_min_ms"], manifest["t_max_ms"]) == (T + 7, T + 90_000)
         assert manifest["time_reversals"] == 2
+
+
+def test_ids_out_of_order_only_at_the_border_of_two_blocks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    def _rows(ids: list[int]) -> list[list[str]]:  # every line has the same length, so the blocks do not move
+        return [[str(i), "5.0", "1.0", "1", "1", str(T + 50_000 + i), "true"] for i in ids]
+
+    real, blocks = aggtrades._iter_csv_batches, []
+
+    def _watched(*args: object, **kwargs: object) -> Iterator[Any]:
+        for arrays, qty_e8 in real(*args, **kwargs):
+            blocks.append([int(i) for i in arrays[0]])
+            yield arrays, qty_e8
+
+    monkeypatch.setattr(aggtrades, "_iter_csv_batches", _watched)
+    ids = list(range(1_000_000, 1_000_400))
+    ordered = reduce_zip(make_zip(tmp_path / "a", NAME, _rows(ids)), out_dir(tmp_path, "out_a"), block_bytes=1024)
+    assert ordered["path_taken"] == "streamed"
+    border = len(blocks[0])
+    assert 1 < border < len(ids)
+
+    blocks.clear()
+    turned = _rows(ids[-border:] + ids[:-border])
+    out = out_dir(tmp_path, "out_b")
+    manifest = reduce_zip(make_zip(tmp_path / "b", NAME, turned), out, block_bytes=1024)
+    assert blocks[0] == ids[-border:]
+    assert blocks[1][0] == ids[0]
+    assert (manifest["path_taken"], manifest["rows_out_of_order"]) == ("sorted", 1)
+    assert manifest["output_sha256"] == ordered["output_sha256"]
+
+
+def test_rows_outside_their_month_are_counted(tmp_path: Path) -> None:
+    start, end = 1675209600000, 1677628800000  # 2023-02-01 and 2023-03-01, 00:00 UTC
+    times = [start - 1, start, end - 1, end, end + 5]
+    rows = [[str(i + 1), "5.0", "1.0", str(i), str(i), str(t), "true"] for i, t in enumerate(times)]
+    manifest = reduce_zip(make_zip(tmp_path / "src", "BTCUSDT-aggTrades-2023-02.zip", rows), out_dir(tmp_path))
+    assert (manifest["period_start_ms"], manifest["period_end_ms"]) == (start, end)
+    assert (manifest["rows"], manifest["rows_outside_period"]) == (5, 3)
 
 
 def test_read_trades_refuses_a_valid_file_with_other_bytes(tmp_path: Path) -> None:

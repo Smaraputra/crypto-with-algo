@@ -1132,6 +1132,176 @@ def test_exact_320_dates_requested(tmp_path: Path) -> None:
     assert opener.requested_keys == expected_keys
 
 
+class _Quotes:
+    """One coin with a book on the first three days, its folders, and a `quotes` on them. Other days have no file."""
+
+    def __init__(self, root: Path) -> None:
+        self.symbol = "ETHUSDT"
+        orders = _make_orders_table(0, [{"t": QUOTES_FIRST_MS + 1000}])
+        self.scored_dir, self.scored_sha = _setup_scored_for_one_coin(root, self.symbol, orders)
+        self.books, self.scratch = root / "books", root / "scratch"
+        self.books.mkdir()
+        self.scratch.mkdir()
+        rows = {}
+        for i, d_str in enumerate(QUOTES_DATES[:3]):
+            t_ms = QUOTES_FIRST_MS + i * 86_400_000 + 500
+            rows[d_str] = [(i + 1, "10.0", "1.0", "10.1", "1.0", t_ms, t_ms)]
+        self.objects = _make_empty_320_objects(self.symbol, rows)
+        self.keys = [quote_key(self.symbol, d_str) for d_str in QUOTES_DATES]
+        self.err = ""
+
+    def run(self, opener: Any, **kwargs: Any) -> int:
+        err = io.StringIO()
+        args: dict[str, Any] = {
+            "scored_dir": self.scored_dir,
+            "scored_sha256": self.scored_sha,
+            "books_dir": self.books,
+            "scratch_dir": self.scratch,
+            "min_free_bytes": 1_000,
+            "symbol": self.symbol,
+            "opener": opener,
+            "sleep": lambda _s: None,
+            "free_bytes_fn": lambda _p: 1_000,
+            "stdout": io.StringIO(),
+            "stderr": err,
+        }
+        args.update(kwargs)
+        code = run_quotes(**args)
+        self.err = err.getvalue()
+        return code
+
+    def finished(self) -> list[tuple[str, Any]]:
+        lines = (self.books / f"quotes-{self.symbol}.jsonl").read_text(encoding="utf-8").splitlines()
+        events = [json.loads(line) for line in lines]
+        return [(e["period"], e["reason"]) for e in events if e["event"] == "finished_file"]
+
+
+@pytest.mark.parametrize("short", ["books", "scratch", "before the checksum file"])
+def test_quotes_stops_under_the_floor_and_asks_for_the_same_day_again(tmp_path: Path, short: str) -> None:
+    env = _Quotes(tmp_path)
+    opener = _FakeOpener(env.objects)
+    day_2 = env.keys[1]
+    zip_name = day_2.rsplit("/", 1)[-1]
+
+    def free(path: Path) -> int:
+        assert path in (env.books, env.scratch)
+        if short == "before the checksum file":
+            return 999 if day_2 in opener.requested_keys else 1_000
+        over = len(opener.requested_keys) >= 2  # the first day's two files
+        return 999 if over and path == getattr(env, short) else 1_000
+
+    assert env.run(opener, free_bytes_fn=lambda _p: 999) == 4
+    assert opener.requested_keys == []
+    assert env.finished() == []
+
+    assert env.run(opener, free_bytes_fn=free) == 4
+    asked = [env.keys[0], f"{env.keys[0]}.CHECKSUM"]
+    stopped_at = zip_name
+    if short == "before the checksum file":
+        asked, stopped_at = [*asked, day_2], f"{zip_name}.CHECKSUM"
+    assert opener.requested_keys == asked
+    assert env.err == f"STOPPED quotes day {QUOTES_DATES[1]} no_space: {stopped_at}\n"
+    assert env.finished() == [(QUOTES_DATES[0], None)]
+    assert not (env.books / f"refused-quotes-{env.symbol}.json").exists()
+    assert not list(env.books.glob("quotes-*.json"))
+    assert list(env.scratch.iterdir()) == []
+
+    # Exactly at the floor it goes on, with the same day.
+    again = _FakeOpener(env.objects)
+    assert env.run(again) == 0
+    assert again.requested_keys[:2] == [day_2, f"{day_2}.CHECKSUM"]
+    assert env.finished()[:4] == [*((d_str, None) for d_str in QUOTES_DATES[:3]), (QUOTES_DATES[3], "missing")]
+
+
+def test_quotes_cut_at_the_checksum_file_is_no_missing_day(tmp_path: Path) -> None:
+    env = _Quotes(tmp_path)
+    day_2 = env.keys[1]
+    cut = _FakeOpener({**env.objects, f"{day_2}.CHECKSUM": urllib.error.URLError("cut")})
+    assert env.run(cut) == 5
+    assert cut.requested_keys == [env.keys[0], f"{env.keys[0]}.CHECKSUM", day_2, *[f"{day_2}.CHECKSUM"] * 4]
+    assert env.err == f"CUT quotes day {QUOTES_DATES[1]} retries_exhausted: {day_2.rsplit('/', 1)[-1]}.CHECKSUM\n"
+    assert env.finished() == [(QUOTES_DATES[0], None)]
+    assert not (env.books / f"refused-quotes-{env.symbol}.json").exists()
+    assert list(env.scratch.iterdir()) == []
+
+    again = _FakeOpener(env.objects)
+    assert env.run(again) == 0
+    assert again.requested_keys[:2] == [day_2, f"{day_2}.CHECKSUM"]
+    assert env.finished()[1] == (QUOTES_DATES[1], None)
+
+
+def test_quotes_refuses_a_coin_that_was_not_scored(tmp_path: Path) -> None:
+    env = _Quotes(tmp_path)
+    opener = _FakeOpener({})
+    assert env.run(opener, symbol="LTCUSDT") == 2
+    assert env.err == "REFUSED quotes setup unknown_symbol: LTCUSDT\n"
+    assert opener.requested_keys == []
+    assert list(env.books.iterdir()) == []
+    assert list(env.scratch.iterdir()) == []
+
+
+def _change_last_byte(path: Path) -> None:
+    raw = bytearray(path.read_bytes())
+    raw[-1] ^= 0xFF
+    path.chmod(0o600)
+    path.write_bytes(bytes(raw))
+
+
+def test_quotes_refuses_when_the_file_of_a_finished_day_is_gone(tmp_path: Path) -> None:
+    env = _Quotes(tmp_path)
+    assert env.run(_FakeOpener({**env.objects, env.keys[2]: urllib.error.URLError("cut")})) == 5
+    assert env.finished() == [(d_str, None) for d_str in QUOTES_DATES[:2]]
+    gone = env.books / f"day-{env.symbol}-{QUOTES_DATES[0]}.json"
+    gone.unlink()
+
+    opener = _FakeOpener(env.objects)
+    assert env.run(opener) == 2
+    assert env.err == f"REFUSED quotes take-over missing_day_file: {gone.name}\n"
+    assert opener.requested_keys == []
+    assert not gone.exists()
+    assert (env.books / f"day-{env.symbol}-{QUOTES_DATES[1]}.json").is_file()
+
+
+@pytest.mark.parametrize("changed", ["scored.json", "orders-ETHUSDT.parquet"])
+def test_quotes_refuses_a_changed_scoring(tmp_path: Path, changed: str) -> None:
+    env = _Quotes(tmp_path)
+    _change_last_byte(env.scored_dir / changed)
+    opener = _FakeOpener(env.objects)
+    assert env.run(opener) == 2
+    rule = "scored_sha256_mismatch" if changed == "scored.json" else "orders_sha256_mismatch"
+    assert env.err == f"REFUSED quotes setup {rule}: {changed}\n"
+    assert opener.requested_keys == []
+    assert list(env.books.iterdir()) == []
+
+
+@pytest.mark.parametrize("table", ["books", "mids"])
+def test_quotes_refuses_a_changed_table_beside_its_summary(tmp_path: Path, table: str) -> None:
+    env = _Quotes(tmp_path)
+    assert env.run(_FakeOpener(env.objects)) == 0
+    assert env.run(_FakeOpener({})) == 0
+    path = env.books / f"{table}-{env.symbol}.parquet"
+    _change_last_byte(path)
+    changed = path.read_bytes()
+
+    opener = _FakeOpener(env.objects)
+    assert env.run(opener) == 2
+    assert env.err == f"REFUSED quotes summary-check table_sha256_mismatch: {path.name}\n"
+    refused = json.loads((env.books / f"refused-quotes-{env.symbol}.json").read_text(encoding="utf-8"))
+    assert refused["rule"] == "table_sha256_mismatch"
+    assert opener.requested_keys == []
+    assert path.read_bytes() == changed
+
+
+def test_quotes_goes_on_after_a_read_only_temporary_day_file(tmp_path: Path) -> None:
+    env = _Quotes(tmp_path)
+    left = quotes._day_tmp_path(env.books, env.symbol, QUOTES_DATES[0])
+    left.write_bytes(b"whole, but not renamed")
+    left.chmod(0o400)
+    assert env.run(_FakeOpener(env.objects)) == 0
+    assert not left.exists()
+    assert env.finished()[0] == (QUOTES_DATES[0], None)
+
+
 def test_day_reasons_wrong_layout_and_format_limit(tmp_path: Path) -> None:
     symbol = "BTCUSDT"
     t0 = QUOTES_FIRST_MS + 1000

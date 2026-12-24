@@ -882,7 +882,8 @@ def test_crash_recovery_at_every_point(tmp_path: Path, monkeypatch: pytest.Monke
     d1, s1 = _fresh_dirs("zip_no_csum")
     (s1 / f"{sym}-aggTrades-2023-01.zip").write_bytes(m1_zip_bytes)
     (s1 / f"{sym}-aggTrades-2023-01.zip.CHECKSUM.part").write_bytes(b"half")
-    _run_ok(d1, s1)
+    op1 = _run_ok(d1, s1)
+    assert op1.calls[0] == f"data/futures/um/monthly/aggTrades/{sym}/{sym}-aggTrades-2023-01.zip"
 
     # 2. Crash during reduce_zip (.tmp files left in data dir).
     d2, s2 = _fresh_dirs("during_reduce")
@@ -2095,6 +2096,115 @@ class _Pull:
 
 def _snapshot(folder: Path) -> dict[str, bytes]:
     return {str(p.relative_to(folder)): p.read_bytes() for p in sorted(folder.rglob("*")) if p.is_file()}
+
+
+def test_pull_refuses_a_coin_outside_the_signed_record(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pull = _Pull(tmp_path, monkeypatch)
+    assert "LTCUSDT" not in SYMBOLS_10
+    assert pull.run(symbol="LTCUSDT") == 2
+    assert pull.err == "REFUSED pull setup unknown_symbol: LTCUSDT\n"
+    assert pull.opener.calls == []
+    assert list(pull.data.iterdir()) == []
+    assert list(pull.scratch.iterdir()) == []
+
+
+def test_fixed_values_of_the_download() -> None:
+    assert fillrun.OBJECT_BASE == "https://data.binance.vision"
+    assert aggtrades.SORT_LIMIT_ROWS == 10_000_000
+
+
+def test_pull_stops_under_the_floor_after_the_first_month(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pull = _Pull(tmp_path, monkeypatch)
+    first, second = _month_key(pull.sym, "2023-01"), _month_key(pull.sym, "2023-02")
+    opener = _ScriptedOpener(pull.objects)
+
+    assert pull.run(opener, free_bytes_fn=lambda _p: 99 if len(opener.calls) >= 2 else 100) == 4
+    assert opener.calls == [first, f"{first}.CHECKSUM"]
+    assert pull.err == f"STOPPED pull month 2023-02 no_space: {second.rsplit('/', 1)[-1]}\n"
+    assert set(read_jsonl_log(pull.log, allow_truncated_tail=False).finished) == {"2023-01"}
+    pair = [f"{pull.sym}-aggTrades-2023-01.json", f"{pull.sym}-aggTrades-2023-01.parquet"]
+    assert sorted(p.name for p in (pull.data / pull.sym).iterdir()) == pair
+    assert list(pull.scratch.iterdir()) == []
+    assert not pull.refused.exists()
+
+    # Exactly at the floor it goes on, with the next file. A zip left from a finished month is cleared, not used.
+    (pull.scratch / first.rsplit("/", 1)[-1]).write_bytes(b"left")
+    assert pull.run(free_bytes_fn=lambda _p: 100) == 0
+    assert list(pull.scratch.iterdir()) == []
+    assert pull.opener.calls[0] == second
+    assert first not in pull.opener.calls
+    assert len(read_jsonl_log(pull.log, allow_truncated_tail=False).finished) == 24
+
+
+@pytest.mark.parametrize("left", ["staging files", "pair without its log line"])
+def test_crash_while_a_daily_file_is_reduced(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, left: str) -> None:
+    pull = _Pull(tmp_path, monkeypatch, unordered_month="2023-02")
+    day_3 = _day_key(pull.sym, "2023-02-03")
+    opener = _ScriptedOpener(pull.objects)
+    opener.scripts[day_3] = [_Crash()]
+    with pytest.raises(_Crash):
+        pull.run(opener, sort_limit_rows=2)
+    folder = pull.data / pull.sym
+    stem = f"{pull.sym}-aggTrades-2023-02-03"
+    if left == "staging files":
+        (folder / f".{stem}.parquet.tmp").write_bytes(b"half")
+        (folder / f".{stem}.json.tmp").write_bytes(b"half")
+    else:
+        source = tmp_path / "source"
+        source.mkdir()
+        (source / f"{stem}.zip").write_bytes(pull.objects[day_3])
+        (source / f"{stem}.zip.CHECKSUM").write_bytes(pull.objects[f"{day_3}.CHECKSUM"])
+        reduce_zip(source / f"{stem}.zip", folder)
+
+    assert pull.run(sort_limit_rows=2) == 0
+    assert pull.opener.calls[:2] == [day_3, f"{day_3}.CHECKSUM"]
+    assert len(read_jsonl_log(pull.log, allow_truncated_tail=False).finished) == 51
+    assert len(list(folder.iterdir())) == 2 * 51
+    assert not list(folder.glob(".*"))
+
+    finished = folder / f"{pull.sym}-aggTrades-2023-02-01.parquet"
+    raw = bytearray(finished.read_bytes())
+    raw[-1] ^= 0xFF
+    finished.write_bytes(bytes(raw))
+    assert pull.run(sort_limit_rows=2) == 2
+    assert pull.rule() == "parquet_sha256_mismatch"
+    assert finished.name in pull.err
+    assert pull.opener.calls == []
+
+
+def test_pull_leaves_a_foreign_file_in_the_folder_of_the_coin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pull = _Pull(tmp_path, monkeypatch)
+    folder = pull.data / pull.sym
+    folder.mkdir()
+    foreign = ("notes.txt", f"{pull.sym}-aggTrades-2025-01.parquet", f".{pull.sym}-aggTrades-2025-01.json.tmp")
+    for name in foreign:
+        (folder / name).write_text(name, encoding="utf-8")
+    assert pull.run() == 0
+    assert pull.run() == 0
+    assert [(folder / name).read_text(encoding="utf-8") for name in foreign] == list(foreign)
+    assert len(list(folder.iterdir())) == 2 * 24 + len(foreign)
+
+
+def test_take_over_refuses_another_valid_pair(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    pull = _Pull(tmp_path, monkeypatch)
+    assert pull.run() == 0
+    folder = pull.data / pull.sym
+    name = f"{pull.sym}-aggTrades-2023-01"
+    source, other = tmp_path / "source", tmp_path / "other"
+    source.mkdir()
+    other.mkdir()
+    rows = [(1, MONTH_STARTS_MS[0] + 1_000, 100.0, 1.0, True), (2, MONTH_STARTS_MS[0] + 2_000, 102.0, 1.0, False)]
+    zip_bytes, checksum = _make_aggtrades_zip(pull.sym, "2023-01", rows)
+    (source / f"{name}.zip").write_bytes(zip_bytes)
+    (source / f"{name}.zip.CHECKSUM").write_bytes(checksum)
+    reduce_zip(source / f"{name}.zip", other)
+    for suffix in ("parquet", "json"):
+        assert (other / f"{name}.{suffix}").read_bytes() != (folder / f"{name}.{suffix}").read_bytes()
+        (other / f"{name}.{suffix}").replace(folder / f"{name}.{suffix}")
+
+    assert pull.run() == 2
+    assert pull.rule() == "parquet_sha256_mismatch"
+    assert pull.opener.calls == []
 
 
 def test_unordered_daily_file_is_refused(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
