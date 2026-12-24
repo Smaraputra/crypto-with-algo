@@ -620,3 +620,25 @@ def test_8_top30_main_70_days_swap_and_refuse_overwrite(
     defect_stdout = capsys.readouterr().out
     assert "rows at or after the history end: 1" in defect_stdout
     assert f"PULL DEFECT: 1 rows at or after {HISTORY_END}" in defect_stdout
+
+
+def test_9_spot_1d_btc_pull_opens_and_an_unknown_dataset_is_refused(tmp_path: Path) -> None:
+    d0 = _utc_ms(2018, 1, 1)
+    key = "data/spot/monthly/klines/ETHBTC/1d/ETHBTC-1d-2018-01.zip"
+
+    def write(name: str, dataset: str) -> Path:
+        return _write_pull(
+            tmp_path / name,
+            dataset,
+            symbols=[{"symbol": "ETHBTC", "flags": [], "files": 1}],
+            manifest_rows=[{"key": key, "symbol": "ETHBTC", "period": "2018-01"}],
+            zip_contents={key: _kline_csv_line(d0, "10", "11", "9", "10.5", "100", "1050") + "\n"},
+        )
+
+    pull = open_pull(write("btc", "spot-1d-btc"))
+    assert pull.dataset == "spot-1d-btc"
+    assert load_bars(pull, "ETHBTC")["openTime"].tolist() == [d0]
+    assert daily_panel(pull)["symbol"].tolist() == ["ETHBTC"]
+
+    with pytest.raises(ValueError, match="unknown dataset"):
+        open_pull(write("unknown", "spot-1d-eth"))

@@ -17,7 +17,9 @@ import {
   MAX_CONCURRENCY,
   MAX_GAP_RANGES,
   PROGRESS_EVERY_FILES,
+  SPOT_BTC_LAST_MONTH,
   assertPeriodAllowed,
+  downloadVerifiedFile,
   isPullSymbol,
   main,
   symbolFlags,
@@ -183,7 +185,7 @@ afterEach(() => {
 });
 
 describe('constants and datasets', () => {
-  it('exports the pinned constants and all 9 datasets', () => {
+  it('exports the pinned constants and all 10 datasets', () => {
     expect(HISTORY_END_MS).toBe(1_793_491_200_000);
     expect(LAST_MONTH).toBe('2026-10');
     expect(LAST_DAY).toBe('2026-10-31');
@@ -193,6 +195,7 @@ describe('constants and datasets', () => {
     expect(MAX_GAP_RANGES).toBe(50);
     expect(Object.keys(DATASETS).sort()).toEqual([
       'spot-1d',
+      'spot-1d-btc',
       'spot-1h',
       'um-1d',
       'um-1h',
@@ -207,17 +210,17 @@ describe('constants and datasets', () => {
 
 describe('1. isPullSymbol and symbolFlags', () => {
   it('validates pull symbols, rejecting delivery contracts and path chars while allowing non-ASCII', () => {
-    expect(isPullSymbol('BTCUSDT')).toBe(true);
-    expect(isPullSymbol('币安USDT')).toBe(true);
-    expect(isPullSymbol('1000PEPEUSDT')).toBe(true);
+    expect(isPullSymbol('BTCUSDT', 'um-1d')).toBe(true);
+    expect(isPullSymbol('币安USDT', 'um-1d')).toBe(true);
+    expect(isPullSymbol('1000PEPEUSDT', 'um-1d')).toBe(true);
 
-    expect(isPullSymbol('BTCUSDT_210625')).toBe(false);
-    expect(isPullSymbol('../BTCUSDT')).toBe(false);
-    expect(isPullSymbol('BTC/USDT')).toBe(false);
-    expect(isPullSymbol('BTC\\USDT')).toBe(false);
-    expect(isPullSymbol('BTC.USDT')).toBe(false);
-    expect(isPullSymbol('BTC USDT')).toBe(false);
-    expect(isPullSymbol('USDT')).toBe(false);
+    expect(isPullSymbol('BTCUSDT_210625', 'um-1d')).toBe(false);
+    expect(isPullSymbol('../BTCUSDT', 'um-1d')).toBe(false);
+    expect(isPullSymbol('BTC/USDT', 'um-1d')).toBe(false);
+    expect(isPullSymbol('BTC\\USDT', 'um-1d')).toBe(false);
+    expect(isPullSymbol('BTC.USDT', 'um-1d')).toBe(false);
+    expect(isPullSymbol('BTC USDT', 'um-1d')).toBe(false);
+    expect(isPullSymbol('USDT', 'um-1d')).toBe(false);
   });
 
   it('computes symbolFlags accurately for spot and always [] for um', () => {
@@ -825,5 +828,176 @@ describe('extra edge cases: 429 waits, path safety, --symbols, badRows, non-ASCI
     const manifest = JSON.parse(readFileSync(join(goodDir, 'manifest.jsonl'), 'utf8').trim());
     expect(manifest.badRows).toBe(1);
     expect(manifest.rows).toBe(1);
+  });
+});
+
+describe('spot-1d-btc', () => {
+  const monthlyKey = (symbol: string, month: string): string =>
+    `data/spot/monthly/klines/${symbol}/1d/${symbol}-1d-${month}.zip`;
+  const dailyKey = (symbol: string, day: string): string =>
+    `data/spot/daily/klines/${symbol}/1d/${symbol}-1d-${day}.zip`;
+
+  /** A monthly or daily file with one row at the start of each given day. */
+  function putDays(bucket: Map<string, Buffer>, key: string, days: string[]): void {
+    const csv = days.map((day) => klineRow(Date.parse(`${day}T00:00:00Z`))).join('\n') + '\n';
+    putZip(bucket, key, key.slice(key.lastIndexOf('/') + 1).replace(/zip$/, 'csv'), csv);
+  }
+
+  function planArgs(planDir: string, symbols: string[]): string[] {
+    const symbolsFile = join(dir, 'btc-symbols.json');
+    writeFileSync(symbolsFile, JSON.stringify(symbols));
+    return ['plan', '--dataset', 'spot-1d-btc', '--dir', planDir, '--symbols', symbolsFile];
+  }
+
+  function readPlan(planDir: string) {
+    return JSON.parse(readFileSync(join(planDir, 'plan.json'), 'utf8'));
+  }
+
+  const plannedKeys = (planDir: string): string[] =>
+    readPlan(planDir).files.map((f: { key: string }) => f.key);
+
+  it('takes Bitcoin pairs only, while spot-1d keeps refusing them', async () => {
+    expect(isPullSymbol('ETHBTC', 'spot-1d-btc')).toBe(true);
+    expect(isPullSymbol('ETHUSDT', 'spot-1d-btc')).toBe(false);
+    expect(isPullSymbol('BTC', 'spot-1d-btc')).toBe(false);
+    expect(isPullSymbol('ethBTC', 'spot-1d-btc')).toBe(false);
+    expect(isPullSymbol('ETHBTC', 'spot-1d')).toBe(false);
+
+    const bucket = new Map<string, Buffer>();
+    const eth = monthlyKey('ETHBTC', '2018-09');
+    putDays(bucket, eth, ['2018-09-01']);
+    putDays(bucket, monthlyKey('ETHUSDT', '2018-09'), ['2018-09-01']);
+    const { deps } = makeFakeDeps(bucket);
+
+    expect(await main(planArgs(join(dir, 'usdt'), ['ETHUSDT']), deps)).toBe(64);
+    expect(await main(planArgs(join(dir, 'btc'), ['ETHBTC']), deps)).toBe(0);
+    expect(plannedKeys(join(dir, 'btc'))).toEqual([eth]);
+    expect(readPlan(join(dir, 'btc')).symbols).toEqual([{ symbol: 'ETHBTC', flags: [], files: 1 }]);
+  });
+
+  it('refuses to plan without --symbols', async () => {
+    const bucket = new Map<string, Buffer>();
+    putDays(bucket, monthlyKey('ETHBTC', '2018-09'), ['2018-09-01']);
+    const { deps, logs } = makeFakeDeps(bucket);
+    const planDir = join(dir, 'p');
+
+    expect(await main(['plan', '--dataset', 'spot-1d-btc', '--dir', planDir], deps)).toBe(64);
+    expect(existsSync(join(planDir, 'plan.json'))).toBe(false);
+    expect(logs).toEqual(['--symbols is required for spot-1d-btc']);
+  });
+
+  it('ends at 2019-12 in plan, in a plan file and at the download', async () => {
+    expect(SPOT_BTC_LAST_MONTH).toBe('2019-12');
+    const bucket = new Map<string, Buffer>();
+    const dec = monthlyKey('ETHBTC', '2019-12');
+    const jan = monthlyKey('ETHBTC', '2020-01');
+    putDays(bucket, dec, ['2019-12-01']);
+    putDays(bucket, jan, ['2020-01-01']);
+    const { deps, fetchRequests, logs } = makeFakeDeps(bucket);
+
+    const planDir = join(dir, 'default');
+    expect(await main(planArgs(planDir, ['ETHBTC']), deps)).toBe(0);
+    expect(readPlan(planDir).toMonth).toBe('2019-12');
+    expect(plannedKeys(planDir)).toEqual([dec]);
+
+    const late = join(dir, 'late');
+    expect(await main([...planArgs(late, ['ETHBTC']), '--to-month', '2020-01'], deps)).toBe(64);
+    expect(existsSync(join(late, 'plan.json'))).toBe(false);
+
+    const planPath = join(planDir, 'plan.json');
+    const plan = readPlan(planDir);
+    plan.files[0].key = jan;
+    writeFileSync(planPath, JSON.stringify(plan, null, 2) + '\n');
+    logs.length = 0;
+    expect(await main(['fetch', '--dir', planDir], deps)).toBe(64);
+    expect(logs.some((l) => l.includes('after 2019-12'))).toBe(true);
+
+    for (const key of [jan, dailyKey('ETHBTC', '2020-01-01')]) {
+      await expect(
+        downloadVerifiedFile(
+          planDir,
+          DATASETS['spot-1d-btc'],
+          key,
+          0,
+          deps as Required<MainDeps>,
+          { diskFull: false }
+        )
+      ).rejects.toThrow('after 2019-12');
+    }
+    expect(fetchRequests).toEqual([]);
+  });
+
+  it('leaves the three late monthly files out and counts their month as missing', async () => {
+    const bucket = new Map<string, Buffer>();
+    const symbols = ['HSRBTC', 'RPXBTC', 'VENBTC'];
+    const expected: string[] = [];
+    for (const symbol of symbols) {
+      const september = monthlyKey(symbol, '2018-09');
+      const earlierDay = dailyKey(symbol, '2018-10-05');
+      putDays(bucket, september, ['2018-09-01']);
+      putDays(bucket, monthlyKey(symbol, '2018-10'), ['2018-10-19']);
+      // Listed only when 2018-10 is searched by day, which needs the monthly file not to count.
+      putDays(bucket, earlierDay, ['2018-10-05']);
+      putDays(bucket, dailyKey(symbol, '2018-10-19'), ['2018-10-19']);
+      expected.push(september, earlierDay);
+    }
+    const { deps } = makeFakeDeps(bucket);
+    const planDir = join(dir, 'p');
+
+    expect(await main(planArgs(planDir, symbols), deps)).toBe(0);
+    expect(plannedKeys(planDir)).toEqual(expected.sort());
+  });
+
+  it('leaves the late daily files of the other five pairs out of a plan', async () => {
+    const bucket = new Map<string, Buffer>();
+    // Symbol, last monthly file, a day the daily search takes, the late day. The daily search stops at the first
+    // empty month, so the monthly file is the one before the late day's month.
+    const late: [string, string, string, string][] = [
+      ['BCCBTC', '2018-10', '2018-11-19', '2018-11-20'],
+      ['BCNBTC', '2018-09', '2018-10-18', '2018-10-19'],
+      ['CHATBTC', '2018-09', '2018-10-18', '2018-10-19'],
+      ['ICNBTC', '2018-09', '2018-10-18', '2018-10-19'],
+      ['TRIGBTC', '2018-09', '2018-10-18', '2018-10-19'],
+    ];
+    const expected: string[] = [];
+    for (const [symbol, month, kept, leftOut] of late) {
+      const monthly = monthlyKey(symbol, month);
+      putDays(bucket, monthly, [`${month}-01`]);
+      putDays(bucket, dailyKey(symbol, kept), [kept]);
+      putDays(bucket, dailyKey(symbol, leftOut), [leftOut]);
+      expected.push(monthly, dailyKey(symbol, kept));
+    }
+    const { deps } = makeFakeDeps(bucket);
+    const planDir = join(dir, 'p');
+    const symbols = late.map(([symbol]) => symbol);
+
+    expect(await main(planArgs(planDir, symbols), deps)).toBe(0);
+    expect(plannedKeys(planDir)).toEqual(expected.sort());
+  });
+
+  it('does not repair BCCBTC 2018-11-20 while it repairs another missing day of that month', async () => {
+    const bucket = new Map<string, Buffer>();
+    const november = monthlyKey('BCCBTC', '2018-11');
+    const missing = dailyKey('BCCBTC', '2018-11-14');
+    const lateDay = dailyKey('BCCBTC', '2018-11-20');
+    const days: string[] = [];
+    for (let d = 1; d <= 15; d++) {
+      if (d !== 14) days.push(`2018-11-${String(d).padStart(2, '0')}`);
+    }
+    putDays(bucket, november, days);
+    putDays(bucket, missing, ['2018-11-14']);
+    putDays(bucket, lateDay, ['2018-11-20']);
+    const { deps, fetchRequests } = makeFakeDeps(bucket);
+    const planDir = join(dir, 'p');
+
+    expect(await main(planArgs(planDir, ['BCCBTC']), deps)).toBe(0);
+    expect(plannedKeys(planDir)).toEqual([november]);
+    expect(await main(['fetch', '--dir', planDir], deps)).toBe(0);
+
+    const downloaded = fetchRequests
+      .filter((u) => u.endsWith('.zip'))
+      .map((u) => new URL(u).pathname.slice(1));
+    expect(downloaded.sort()).toEqual([missing, november].sort());
+    expect(existsSync(join(planDir, 'zips', lateDay))).toBe(false);
   });
 });

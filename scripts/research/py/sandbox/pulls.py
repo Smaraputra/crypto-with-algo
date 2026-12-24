@@ -25,8 +25,8 @@ import pandas as pd
 from sandbox import EXPLORE_END_MS, HISTORY_END, HISTORY_END_MS
 from sandbox.bars import BAR_COLUMNS, note_sealed_file, read_funding_file, read_kline_file, read_metrics_file
 
-_KLINE_DATASETS = frozenset({"spot-1d", "spot-1h", "um-1d", "um-1h", "um-5m", "um-1m", "um-premium-1h"})
-_DAILY_DATASETS = frozenset({"spot-1d", "um-1d"})
+_KLINE_DATASETS = frozenset({"spot-1d", "spot-1d-btc", "spot-1h", "um-1d", "um-1h", "um-5m", "um-1m", "um-premium-1h"})
+_DAILY_DATASETS = frozenset({"spot-1d", "spot-1d-btc", "um-1d"})
 _DATASET_KINDS: dict[str, str] = {
     **{ds: "klines" for ds in _KLINE_DATASETS},
     "um-funding": "funding",

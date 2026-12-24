@@ -45,6 +45,26 @@ export const MAX_GAP_RANGES = 50;
 /** One request, body included. A stalled connection would otherwise hold a pull for good. */
 export const FETCH_TIMEOUT_MS = 120_000;
 export const PROGRESS_EVERY_FILES = 500;
+/** The last month of `spot-1d-btc`: the TF2 test reads 2018 and 2019 only (build brief 65, part A, point 2). */
+export const SPOT_BTC_LAST_MONTH = '2019-12';
+/**
+ * Files of `spot-1d-btc` that are never taken: the one late day of eight ended pairs, and the three monthly files that
+ * name nothing else (TF2 draft 4, "Coins, dates and special cases"; build brief 65, part A, point 4).
+ * CHOICE: matched by file name without `.zip`, which tells a month from a day by its length.
+ */
+const SPOT_BTC_LEFT_OUT: ReadonlySet<string> = new Set([
+  'VENBTC-1d-2018-10',
+  'HSRBTC-1d-2018-10',
+  'RPXBTC-1d-2018-10',
+  'VENBTC-1d-2018-10-19',
+  'HSRBTC-1d-2018-10-19',
+  'RPXBTC-1d-2018-10-19',
+  'BCNBTC-1d-2018-10-19',
+  'CHATBTC-1d-2018-10-19',
+  'ICNBTC-1d-2018-10-19',
+  'TRIGBTC-1d-2018-10-19',
+  'BCCBTC-1d-2018-11-20',
+]);
 
 const HOUR_MS = 3_600_000;
 const DAY_MS = 86_400_000;
@@ -54,6 +74,7 @@ const RETRY_WAITS_MS = [1000, 2000, 4000, 8000] as const;
 export type DatasetId =
   | 'spot-1d'
   | 'spot-1h'
+  | 'spot-1d-btc'
   | 'um-1d'
   | 'um-1h'
   | 'um-5m'
@@ -91,6 +112,16 @@ export const DATASETS: Record<DatasetId, DatasetSpec> = {
     kind: 'klines',
     interval: '1h',
     intervalMs: 3_600_000,
+    monthlyFolder: 'monthly/klines/',
+    dailyFolder: 'daily/klines/',
+  },
+  'spot-1d-btc': {
+    id: 'spot-1d-btc',
+    market: 'spot',
+    root: 'data/spot',
+    kind: 'klines',
+    interval: '1d',
+    intervalMs: 86_400_000,
     monthlyFolder: 'monthly/klines/',
     dailyFolder: 'daily/klines/',
   },
@@ -234,6 +265,8 @@ export interface GapsReport {
 }
 
 const PULL_SYMBOL_RE = /^[^_\/\\.\s]+USDT$/u;
+/** Bitcoin pairs, the names of `spot-1d-btc` only (build brief 65, part A, point 1). */
+const SPOT_BTC_SYMBOL_RE = /^[A-Z0-9]+BTC$/u;
 const MONTH_RE = /^\d{4}-(0[1-9]|1[0-2])$/;
 const DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -255,14 +288,16 @@ const EXTRA_STABLE_OR_FIAT = new Set([
 // Symbols and period guards
 // ---------------------------------------------------------------------------
 
-/** Validates a pullable symbol folder name (excludes delivery contracts and path characters). */
-export function isPullSymbol(name: string): boolean {
-  return PULL_SYMBOL_RE.test(name);
+/** Validates a pullable symbol folder name of a dataset (excludes delivery contracts and path characters). */
+// CHOICE: the dataset is required, so a caller that leaves it out fails the type check.
+export function isPullSymbol(name: string, dataset: DatasetId): boolean {
+  return (dataset === 'spot-1d-btc' ? SPOT_BTC_SYMBOL_RE : PULL_SYMBOL_RE).test(name);
 }
 
 /** Classifies spot symbols as leveraged tokens or stablecoin/fiat pairs; always [] for um. */
 export function symbolFlags(symbol: string, market: 'spot' | 'um', allSymbols: ReadonlySet<string>): string[] {
-  if (market === 'um') return [];
+  // A Bitcoin pair (`spot-1d-btc`) carries no flag. CHOICE: told by its name, as this function takes no dataset.
+  if (market === 'um' || symbol.endsWith('BTC')) return [];
   const base = symbol.endsWith('USDT') ? symbol.slice(0, -4) : symbol;
   const flags: string[] = [];
 
@@ -306,6 +341,19 @@ export function assertPeriodAllowed(period: string): void {
   throw new Error(`Period must be YYYY-MM or YYYY-MM-DD, got "${period}"`);
 }
 
+function lastMonthOf(dataset: DatasetId): string {
+  return dataset === 'spot-1d-btc' ? SPOT_BTC_LAST_MONTH : LAST_MONTH;
+}
+
+/** The history end of `assertPeriodAllowed`, and the earlier last month of a dataset that has one. */
+function assertDatasetPeriodAllowed(dataset: DatasetId, period: string): void {
+  assertPeriodAllowed(period);
+  const lastMonth = lastMonthOf(dataset);
+  if (period.slice(0, 7) > lastMonth) {
+    throw new Error(`Period ${period} is after ${lastMonth}, the last month of ${dataset}`);
+  }
+}
+
 function compareCodeUnits(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
@@ -339,13 +387,13 @@ function parseDatasetKey(dataset: DatasetSpec, key: string): ParsedKey | null {
       const parts = key.slice(prefix.length).split('/');
       if (dataset.kind === 'klines' && dataset.interval !== null && parts.length === 3 && parts[1] === dataset.interval) {
         const sym = parts[0];
-        if (!isPullSymbol(sym)) return null;
+        if (!isPullSymbol(sym, dataset.id)) return null;
         const re = new RegExp(`^${escapeRegExp(sym)}-${escapeRegExp(dataset.interval)}-(\\d{4}-\\d{2})\\.zip$`);
         const m = re.exec(parts[2]);
         if (m && MONTH_RE.test(m[1])) return { cadence: 'monthly', symbol: sym, period: m[1] };
       } else if (dataset.kind === 'funding' && parts.length === 2) {
         const sym = parts[0];
-        if (!isPullSymbol(sym)) return null;
+        if (!isPullSymbol(sym, dataset.id)) return null;
         const re = new RegExp(`^${escapeRegExp(sym)}-fundingRate-(\\d{4}-\\d{2})\\.zip$`);
         const m = re.exec(parts[1]);
         if (m && MONTH_RE.test(m[1])) return { cadence: 'monthly', symbol: sym, period: m[1] };
@@ -360,13 +408,13 @@ function parseDatasetKey(dataset: DatasetSpec, key: string): ParsedKey | null {
       const parts = key.slice(prefix.length).split('/');
       if (dataset.kind === 'klines' && dataset.interval !== null && parts.length === 3 && parts[1] === dataset.interval) {
         const sym = parts[0];
-        if (!isPullSymbol(sym)) return null;
+        if (!isPullSymbol(sym, dataset.id)) return null;
         const re = new RegExp(`^${escapeRegExp(sym)}-${escapeRegExp(dataset.interval)}-(\\d{4}-\\d{2}-\\d{2})\\.zip$`);
         const m = re.exec(parts[2]);
         if (m && isRealCalendarDay(m[1])) return { cadence: 'daily', symbol: sym, period: m[1] };
       } else if (dataset.kind === 'metrics' && parts.length === 2) {
         const sym = parts[0];
-        if (!isPullSymbol(sym)) return null;
+        if (!isPullSymbol(sym, dataset.id)) return null;
         const re = new RegExp(`^${escapeRegExp(sym)}-metrics-(\\d{4}-\\d{2}-\\d{2})\\.zip$`);
         const m = re.exec(parts[1]);
         if (m && isRealCalendarDay(m[1])) return { cadence: 'daily', symbol: sym, period: m[1] };
@@ -503,21 +551,28 @@ function parseCli(argv: string[]): CliArgs {
     if (!Object.hasOwn(DATASETS, datasetRaw)) throw new Error(`Unknown dataset "${datasetRaw}"`);
     if (!dir) throw new Error('--dir is required');
 
+    const datasetId = datasetRaw as DatasetId;
+    // The names of spot-1d-btc come from the reviewed file, never from the archive listing.
+    if (datasetId === 'spot-1d-btc' && !flags.has('symbols')) {
+      throw new Error(`--symbols is required for ${datasetId}`);
+    }
+
     const fromMonth = flags.get('from-month') ?? null;
-    const toMonth = flags.get('to-month') ?? LAST_MONTH;
+    const toMonth = flags.get('to-month') ?? lastMonthOf(datasetId);
     if (fromMonth !== null) {
       if (!MONTH_RE.test(fromMonth)) throw new Error(`--from-month must be YYYY-MM, got "${fromMonth}"`);
-      assertPeriodAllowed(fromMonth);
+      // CHOICE: the last month of the dataset bounds --from-month too.
+      assertDatasetPeriodAllowed(datasetId, fromMonth);
     }
     if (!MONTH_RE.test(toMonth)) throw new Error(`--to-month must be YYYY-MM, got "${toMonth}"`);
-    assertPeriodAllowed(toMonth);
+    assertDatasetPeriodAllowed(datasetId, toMonth);
     if (fromMonth !== null && fromMonth > toMonth) {
       throw new Error(`--from-month ${fromMonth} is after --to-month ${toMonth}`);
     }
 
     return {
       command: 'plan',
-      dataset: datasetRaw as DatasetId,
+      dataset: datasetId,
       dir,
       symbolsFile: flags.get('symbols') ?? null,
       fromMonth,
@@ -584,6 +639,8 @@ function selectZipsFromListing(
   for (const obj of objects) {
     const parsed = parseDatasetKey(dataset, obj.key);
     if (!parsed || parsed.symbol !== symbol || parsed.cadence !== expectedCadence) continue;
+    // Taken out here, so that the plan and the searches for missing months and days never see these files.
+    if (dataset.id === 'spot-1d-btc' && SPOT_BTC_LEFT_OUT.has(basename(obj.key, '.zip'))) continue;
     if (isPeriodAfterEnd(parsed.period)) continue;
     if (!keepPeriod(parsed.period)) continue;
     assertPeriodAllowed(parsed.period);
@@ -620,7 +677,7 @@ async function runPlan(
   }
   for (const names of await Promise.all(prefixCalls)) {
     for (const name of names) {
-      if (isPullSymbol(name)) listedSet.add(name);
+      if (isPullSymbol(name, dataset.id)) listedSet.add(name);
     }
   }
 
@@ -638,7 +695,7 @@ async function runPlan(
       return 64;
     }
     for (const sym of parsedJson) {
-      if (!isPullSymbol(sym)) {
+      if (!isPullSymbol(sym, dataset.id)) {
         deps.log(`Invalid symbol "${sym}" in ${args.symbolsFile}`);
         return 64;
       }
@@ -791,7 +848,9 @@ function readAndValidatePlan(dir: string): { plan: PullPlan; dataset: DatasetSpe
   for (const symEntry of rec.symbols) {
     if (typeof symEntry !== 'object' || symEntry === null) throw new Error('Invalid symbol entry in plan.json');
     const s = (symEntry as Record<string, unknown>).symbol;
-    if (typeof s !== 'string' || !isPullSymbol(s)) throw new Error(`Invalid symbol in plan.json: ${String(s)}`);
+    if (typeof s !== 'string' || !isPullSymbol(s, dataset.id)) {
+      throw new Error(`Invalid symbol in plan.json: ${String(s)}`);
+    }
   }
 
   for (const fileEntry of rec.files) {
@@ -802,7 +861,7 @@ function readAndValidatePlan(dir: string): { plan: PullPlan; dataset: DatasetSpe
     }
     const parsed = parseDatasetKey(dataset, f.key);
     if (!parsed) throw new Error(`Planned key does not match dataset ${dataset.id}: ${f.key}`);
-    assertPeriodAllowed(parsed.period);
+    assertDatasetPeriodAllowed(dataset.id, parsed.period);
   }
 
   return { plan: raw as PullPlan, dataset };
@@ -888,7 +947,9 @@ function unlinkIfExists(filePath: string): void {
   if (existsSync(filePath)) unlinkSync(filePath);
 }
 
-async function downloadVerifiedFile(
+// CHOICE: exported so that a test can reach its period guard. No plan or listing that `main` accepts brings it a
+// later key.
+export async function downloadVerifiedFile(
   dir: string,
   dataset: DatasetSpec,
   key: string,
@@ -898,7 +959,7 @@ async function downloadVerifiedFile(
 ): Promise<'skipped' | 'downloaded'> {
   const parsed = parseDatasetKey(dataset, key);
   if (!parsed) throw new Error(`Invalid dataset key: ${key}`);
-  assertPeriodAllowed(parsed.period);
+  assertDatasetPeriodAllowed(dataset.id, parsed.period);
 
   const zipPath = join(dir, 'zips', ...key.split('/'));
   const checksumPath = `${zipPath}.CHECKSUM`;
