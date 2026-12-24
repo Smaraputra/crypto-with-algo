@@ -3246,8 +3246,8 @@ describe('SignalNotifier', () => {
   });
 
   it('69. The legend of the posting rules: a channel that already has an older legend gets the new one, pinned, and a channel whose legend is not known to be older gets none.', async () => {
-    expect(LEGEND_KEY).toBe('legend:v11');
-    expect(OLDER_LEGEND_KEYS).toEqual(['legend:v1', 'legend:v2', 'legend:v3', 'legend:v4', 'legend:v5', 'legend:v6', 'legend:v7', 'legend:v8', 'legend:v9', 'legend:v10']);
+    expect(LEGEND_KEY).toBe('legend:v12');
+    expect(OLDER_LEGEND_KEYS).toEqual(['legend:v1', 'legend:v2', 'legend:v3', 'legend:v4', 'legend:v5', 'legend:v6', 'legend:v7', 'legend:v8', 'legend:v9', 'legend:v10', 'legend:v11']);
 
     // An older legend was sent and its id is stored.
     const h = createTestHarness();
@@ -3645,15 +3645,15 @@ describe('SignalNotifier', () => {
     expect(controlPost.text).toContain('TP and SL touched in the same minute, order unknown.');
   });
 
-  it('74. A channel that has legend:v9 gets legend:v11 once, pinned. A legend:v9 still waiting in the outbox is skipped, never sent.', async () => {
-    expect(LEGEND_KEY).toBe('legend:v11');
+  it('74. A channel that has legend:v11 gets legend:v12 once, pinned. A legend:v11 still waiting in the outbox is skipped, never sent.', async () => {
+    expect(LEGEND_KEY).toBe('legend:v12');
     const h = createTestHarness();
     h.store.state.sinceT = T;
     h.store.state.legendMessageId = 66;
-    h.store.posts.set('legend:v9', postRow({ postKey: 'legend:v9', positionId: null, kind: 'legend', status: 'sent', messageId: 66, sentAt: T }));
+    h.store.posts.set('legend:v11', postRow({ postKey: 'legend:v11', positionId: null, kind: 'legend', status: 'sent', messageId: 66, sentAt: T }));
     const sender = h.deps.sender as FakeSender;
     await h.notifier.tick(T + 10_000);
-    const legend = h.store.posts.get('legend:v11')!;
+    const legend = h.store.posts.get('legend:v12')!;
     expect(legend.status).toBe('sent');
     expect(legend.text).not.toContain('T80-DYN:');
     expect(legend.text).toContain('PC90-DYN:');
@@ -3668,19 +3668,19 @@ describe('SignalNotifier', () => {
     await h.notifier.tick(T + 20_000);
     await h.notifier.tick(T + 30_000);
     expect(sender.sendCalls.length).toBe(1);
-    expect(h.store.posts.get('legend:v9')!.status).toBe('sent');
+    expect(h.store.posts.get('legend:v11')!.status).toBe('sent');
 
     const waiting = createTestHarness();
     waiting.store.state.sinceT = T;
     waiting.store.state.legendMessageId = null;
     waiting.store.posts.set(
-      'legend:v9',
-      postRow({ postKey: 'legend:v9', positionId: null, kind: 'legend', text: 'the v9 legend', status: 'pending' })
+      'legend:v11',
+      postRow({ postKey: 'legend:v11', positionId: null, kind: 'legend', text: 'the v11 legend', status: 'pending' })
     );
     await waiting.notifier.tick(T + 10_000);
     await waiting.notifier.tick(T + 20_000);
-    expect(waiting.store.posts.get('legend:v9')!.status).toBe('skipped_old');
-    expect((waiting.deps.sender as FakeSender).sendCalls.map((c) => c.text)).toEqual([waiting.store.posts.get('legend:v11')!.text]);
+    expect(waiting.store.posts.get('legend:v11')!.status).toBe('skipped_old');
+    expect((waiting.deps.sender as FakeSender).sendCalls.map((c) => c.text)).toEqual([waiting.store.posts.get('legend:v12')!.text]);
   });
 
   it('76. Engine version 9: a pc90p position with a target price gives a managed row with targetPrice and a signal with the Target line and no TP1 or TP2. A pc90d position gives a row without the targetPrice key. A TP1 touch of a target signal posts nothing and is still stored.', async () => {
@@ -3732,7 +3732,7 @@ describe('SignalNotifier', () => {
     expect('targetPrice' in twinRow.managed!).toBe(false);
     const twinText = twin.store.posts.get('pos-pc90d:signal')!.text;
     expect(twinText).toContain('RULE: PC90-DYN');
-    expect(twinText).toContain('🎯 TP1:');
+    expect(twinText).toContain('🎯 TP1 (not traded):');
     expect(twinText).not.toContain('Target');
     // Its TP1 touch still posts.
     twin.oneMinuteBars.push({ timestamp: T + 60_000, open: 0.9712, high: 0.9910, low: 0.9700, close: 0.9800, volume: 1000 });

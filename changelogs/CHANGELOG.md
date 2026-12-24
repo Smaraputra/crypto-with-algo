@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed: the Telegram signals say which levels are not traded
+- **Why:** the channel showed TP1 and TP2 and replied when one was touched, but no posting rule closes at them, so a touch read like a missed close (owner 2026-12-24).
+- **Texts:** `TP1 (not traded)` and `TP2 (not traded)` on a signal, `Not traded, still open, time limit <time>` (CONTROL: `exits <time>`) at the end of a touch reply, and one sentence in the Levels line of the legend. A real stop and a real take-profit keep their lines.
+- **Legend:** `legend:v12`. After the deploy the notifier sends and pins it once by itself. Text only: no rule, level, size or engine version changes.
+
 ### Added: E2 (`horizon-v1`) volatility state study, registered run read, both trials FAIL
 - **Lock:** the owner signed lock draft 20 on 2026-12-19 ("Sign draft 20 (Recommended)", file `1903a942`, digest `b76975d4`). Two trials: M (`horizon-v1`, a daily log-HAR volatility state as a stay-out filter on an equal-weight long of the ten signal perps) and F (`horizon-v1-flag`, the simple "yesterday in the top fifth" flag), each judged at p <= 0.10 against 10,000 run-length permutations.
 - **Run:** registered run `20261219T074245Z-1879279` on the research server, exit 0, 83 s. Result: M p 0.7557 FAIL, F p 0.8708 FAIL. Records `horizon_v1_result.json` and `horizon_v1_attempts.jsonl` (commit `58259760`). The by-year views are reported, not judged.

@@ -113,6 +113,12 @@ function targetOf(signal: Partial<Pick<TraderSignalRecord, 'managed'>>): number 
   return typeof target === 'number' ? target : null;
 }
 
+/**
+ * Marks a level that is shown but not traded (owner 2026-12-24): a touch of it closes nothing. A real stop
+ * and a real take-profit have their own lines and never carry it.
+ */
+const NOT_TRADED = ' (not traded)';
+
 /** The line that names the rule: in every signal, and first in every reply. */
 function ruleLine(rule: Pick<SignalRule, 'tag'>): string {
   return `RULE: ${rule.tag}`;
@@ -198,10 +204,10 @@ export function formatSignalMessage(input: {
     } else if (signal.levels !== null) {
       const entry = signal.entryPrice;
       parts.push(
-        `🎯 TP1: ${formatSignalPrice(signal.symbol, signal.levels.tp1)} (${levelPct('+', signal.levels.tp1, entry)})`
+        `🎯 TP1${NOT_TRADED}: ${formatSignalPrice(signal.symbol, signal.levels.tp1)} (${levelPct('+', signal.levels.tp1, entry)})`
       );
       parts.push(
-        `🎯 TP2: ${formatSignalPrice(signal.symbol, signal.levels.tp2)} (${levelPct('+', signal.levels.tp2, entry)})`
+        `🎯 TP2${NOT_TRADED}: ${formatSignalPrice(signal.symbol, signal.levels.tp2)} (${levelPct('+', signal.levels.tp2, entry)})`
       );
       if (!managed) {
         parts.push(
@@ -321,10 +327,11 @@ export function formatTouchMessage(input: {
     lines.push('TP and SL touched in the same minute, order unknown.');
   }
 
+  // Only levels that are not traded get a reply: a managed book posts no stop touch, a take-profit book no TP touch.
   if (signal.timeStopAt !== null) {
-    lines.push(rule.managed ? `Still open, time limit ${formatUtc(signal.timeStopAt)}` : `Still open, exits ${formatUtc(signal.timeStopAt)}`);
+    lines.push(`Not traded, still open, ${rule.managed ? 'time limit' : 'exits'} ${formatUtc(signal.timeStopAt)}`);
   } else {
-    lines.push('Still open');
+    lines.push('Not traded, still open');
   }
 
   return lines.join('\n');
@@ -711,7 +718,7 @@ export function formatLegendMessage(rules: readonly SignalRule[] = SIGNAL_RULES)
     );
   }
   lines.push(
-    `Levels: u is the coin's median 4h true range over the last 1000 bars. TP1 2u, TP2 4u, SL1 1u, SL2 2u.${dynamic.length > 0 ? ' The stop of a dynamic rule is its SL2.' : ''}`
+    `Levels: u is the coin's median 4h true range over the last 1000 bars. TP1 2u, TP2 4u, SL1 1u, SL2 2u. TP1 and TP2 are not traded.${dynamic.length > 0 ? ' The stop of a dynamic rule is its SL2.' : ''}`
   );
   lines.push('Each rule holds at most one position per coin. Different rules can hold the same coin, also in opposite directions.');
   const mirrored = rules.filter((r) => r.mirrored).map((r) => r.tag);
