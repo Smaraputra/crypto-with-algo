@@ -3800,11 +3800,11 @@ describe('SignalNotifier', () => {
     expect(dynText.split('\n')[3]).toBe(`DESCRIPTION: ${T80D.description}`);
     expect(p1aText).not.toContain('Status:');
     expect(dynText).not.toContain('Status:');
-    expect(p1aText).toContain('SL2: ');
+    expect(p1aText).toContain('SL2 (not traded): ');
     expect(p1aText).toContain('(time stop)');
     expect(p1aText.split('\n').some((l) => l.startsWith('🛑 Stop:'))).toBe(false);
     expect(dynText).toContain('Stop: 0.9518 (-2.00%)');
-    expect(dynText).not.toContain('SL2: ');
+    expect(dynText).not.toContain('SL2');
 
     expect(h.store.posts.has('pos-p1a:demo_entry')).toBe(false);
     expect(h.store.posts.has('pos-t80d:demo_entry')).toBe(false);

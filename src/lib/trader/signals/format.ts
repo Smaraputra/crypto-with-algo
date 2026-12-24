@@ -211,11 +211,11 @@ export function formatSignalMessage(input: {
       );
       if (!managed) {
         parts.push(
-          `🛑 SL1: ${formatSignalPrice(signal.symbol, signal.levels.sl1)} (${levelPct('-', signal.levels.sl1, entry)})`
+          `🛑 SL1${NOT_TRADED}: ${formatSignalPrice(signal.symbol, signal.levels.sl1)} (${levelPct('-', signal.levels.sl1, entry)})`
         );
         const floorSuffix = signal.levels.flooredOrCapped ? ' (floor)' : '';
         parts.push(
-          `🛑 SL2: ${formatSignalPrice(signal.symbol, signal.levels.sl2)} (${levelPct('-', signal.levels.sl2, entry)})${floorSuffix}`
+          `🛑 SL2${NOT_TRADED}: ${formatSignalPrice(signal.symbol, signal.levels.sl2)} (${levelPct('-', signal.levels.sl2, entry)})${floorSuffix}`
         );
       }
     } else {
@@ -717,8 +717,9 @@ export function formatLegendMessage(rules: readonly SignalRule[] = SIGNAL_RULES)
       `${listOf(firstOnly.map((r) => r.tag))} ${firstOnly.length === 1 ? 'takes' : 'take'} a signal only after the reading was back inside its 60th or 40th percentile (or across 0).`
     );
   }
+  const noStop = rules.filter((r) => !r.managed).map((r) => r.tag);
   lines.push(
-    `Levels: u is the coin's median 4h true range over the last 1000 bars. TP1 2u, TP2 4u, SL1 1u, SL2 2u. TP1 and TP2 are not traded.${dynamic.length > 0 ? ' The stop of a dynamic rule is its SL2.' : ''}`
+    `Levels: u is the coin's median 4h true range over the last 1000 bars. TP1 2u, TP2 4u, SL1 1u, SL2 2u. TP1 and TP2 are not traded${noStop.length > 0 ? `, nor are SL1 and SL2 of ${listOf(noStop)}` : ''}.${dynamic.length > 0 ? ' The stop of a dynamic rule is its SL2.' : ''}`
   );
   lines.push('Each rule holds at most one position per coin. Different rules can hold the same coin, also in opposite directions.');
   const mirrored = rules.filter((r) => r.mirrored).map((r) => r.tag);

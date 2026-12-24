@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed: the Telegram signals say which levels are not traded
 - **Why:** the channel showed TP1 and TP2 and replied when one was touched, but no posting rule closes at them, so a touch read like a missed close (owner 2026-12-24).
-- **Texts:** `TP1 (not traded)` and `TP2 (not traded)` on a signal, `Not traded, still open, time limit <time>` (CONTROL: `exits <time>`) at the end of a touch reply, and one sentence in the Levels line of the legend. A real stop and a real take-profit keep their lines.
+- **Texts:** `TP1 (not traded)` and `TP2 (not traded)` on a signal, the same mark on SL1 and SL2 of CONTROL, which has no stop, `Not traded, still open, time limit <time>` (CONTROL: `exits <time>`) at the end of a touch reply, and one sentence in the Levels line of the legend. A real stop and a real take-profit keep their lines.
 - **Legend:** `legend:v12`. After the deploy the notifier sends and pins it once by itself. Text only: no rule, level, size or engine version changes.
 
 ### Added: E2 (`horizon-v1`) volatility state study, registered run read, both trials FAIL
