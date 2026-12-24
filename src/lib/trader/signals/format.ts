@@ -113,6 +113,12 @@ function targetOf(signal: Partial<Pick<TraderSignalRecord, 'managed'>>): number 
   return typeof target === 'number' ? target : null;
 }
 
+/**
+ * Marks a level that is shown but not traded (owner 2026-12-24): a touch of it closes nothing. A real stop
+ * and a real take-profit have their own lines and never carry it.
+ */
+const NOT_TRADED = ' (not traded)';
+
 /** The line that names the rule: in every signal, and first in every reply. */
 function ruleLine(rule: Pick<SignalRule, 'tag'>): string {
   return `RULE: ${rule.tag}`;
@@ -198,18 +204,18 @@ export function formatSignalMessage(input: {
     } else if (signal.levels !== null) {
       const entry = signal.entryPrice;
       parts.push(
-        `🎯 TP1: ${formatSignalPrice(signal.symbol, signal.levels.tp1)} (${levelPct('+', signal.levels.tp1, entry)})`
+        `🎯 TP1${NOT_TRADED}: ${formatSignalPrice(signal.symbol, signal.levels.tp1)} (${levelPct('+', signal.levels.tp1, entry)})`
       );
       parts.push(
-        `🎯 TP2: ${formatSignalPrice(signal.symbol, signal.levels.tp2)} (${levelPct('+', signal.levels.tp2, entry)})`
+        `🎯 TP2${NOT_TRADED}: ${formatSignalPrice(signal.symbol, signal.levels.tp2)} (${levelPct('+', signal.levels.tp2, entry)})`
       );
       if (!managed) {
         parts.push(
-          `🛑 SL1: ${formatSignalPrice(signal.symbol, signal.levels.sl1)} (${levelPct('-', signal.levels.sl1, entry)})`
+          `🛑 SL1${NOT_TRADED}: ${formatSignalPrice(signal.symbol, signal.levels.sl1)} (${levelPct('-', signal.levels.sl1, entry)})`
         );
         const floorSuffix = signal.levels.flooredOrCapped ? ' (floor)' : '';
         parts.push(
-          `🛑 SL2: ${formatSignalPrice(signal.symbol, signal.levels.sl2)} (${levelPct('-', signal.levels.sl2, entry)})${floorSuffix}`
+          `🛑 SL2${NOT_TRADED}: ${formatSignalPrice(signal.symbol, signal.levels.sl2)} (${levelPct('-', signal.levels.sl2, entry)})${floorSuffix}`
         );
       }
     } else {
@@ -321,10 +327,11 @@ export function formatTouchMessage(input: {
     lines.push('TP and SL touched in the same minute, order unknown.');
   }
 
+  // Only levels that are not traded get a reply: a managed book posts no stop touch, a take-profit book no TP touch.
   if (signal.timeStopAt !== null) {
-    lines.push(rule.managed ? `Still open, time limit ${formatUtc(signal.timeStopAt)}` : `Still open, exits ${formatUtc(signal.timeStopAt)}`);
+    lines.push(`Not traded, still open, ${rule.managed ? 'time limit' : 'exits'} ${formatUtc(signal.timeStopAt)}`);
   } else {
-    lines.push('Still open');
+    lines.push('Not traded, still open');
   }
 
   return lines.join('\n');

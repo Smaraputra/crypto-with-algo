@@ -3732,7 +3732,7 @@ describe('SignalNotifier', () => {
     expect('targetPrice' in twinRow.managed!).toBe(false);
     const twinText = twin.store.posts.get('pos-pc90d:signal')!.text;
     expect(twinText).toContain('RULE: PC90-DYN');
-    expect(twinText).toContain('🎯 TP1:');
+    expect(twinText).toContain('🎯 TP1 (not traded):');
     expect(twinText).not.toContain('Target');
     // Its TP1 touch still posts.
     twin.oneMinuteBars.push({ timestamp: T + 60_000, open: 0.9712, high: 0.9910, low: 0.9700, close: 0.9800, volume: 1000 });
@@ -3800,11 +3800,11 @@ describe('SignalNotifier', () => {
     expect(dynText.split('\n')[3]).toBe(`DESCRIPTION: ${T80D.description}`);
     expect(p1aText).not.toContain('Status:');
     expect(dynText).not.toContain('Status:');
-    expect(p1aText).toContain('SL2: ');
+    expect(p1aText).toContain('SL2 (not traded): ');
     expect(p1aText).toContain('(time stop)');
     expect(p1aText.split('\n').some((l) => l.startsWith('🛑 Stop:'))).toBe(false);
     expect(dynText).toContain('Stop: 0.9518 (-2.00%)');
-    expect(dynText).not.toContain('SL2: ');
+    expect(dynText).not.toContain('SL2');
 
     expect(h.store.posts.has('pos-p1a:demo_entry')).toBe(false);
     expect(h.store.posts.has('pos-t80d:demo_entry')).toBe(false);
