@@ -62,9 +62,9 @@ export function delayedLine(minutes: number): string {
 
 const INSTANCE_ID_PATTERN = /^[A-Za-z0-9-]{8,64}$/;
 /** The legend of the posting rules (POSTING_RULES, since 2026-11-24 five of the eleven), built from the rules. A channel that got an older legend gets this one too. */
-export const LEGEND_KEY = 'legend:v12';
+export const LEGEND_KEY = 'legend:v11';
 /** Keys of the legends before it. */
-export const OLDER_LEGEND_KEYS: readonly string[] = ['legend:v1', 'legend:v2', 'legend:v3', 'legend:v4', 'legend:v5', 'legend:v6', 'legend:v7', 'legend:v8', 'legend:v9', 'legend:v10', 'legend:v11'];
+export const OLDER_LEGEND_KEYS: readonly string[] = ['legend:v1', 'legend:v2', 'legend:v3', 'legend:v4', 'legend:v5', 'legend:v6', 'legend:v7', 'legend:v8', 'legend:v9', 'legend:v10'];
 export { REENTRY_REASON_SUFFIX };
 
 /** End reasons of a follower trade that says nothing in the channel: the follower never meant to follow it. */

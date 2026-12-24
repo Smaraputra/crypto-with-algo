@@ -663,7 +663,7 @@ describe('format', () => {
       "T80-TRAIL and T80-X trail their stop: from 2u in favour it follows the best price 2u behind, only ever tightened.",
       "PC90-TP and T80-EP-TP are PC90-DYN and T80-EP with a take-profit at the stop's distance from the fill, closed at market.",
       "T80-EP and T80-X take a signal only after the reading was back inside its 60th or 40th percentile (or across 0).",
-      "Levels: u is the coin's median 4h true range over the last 1000 bars. TP1 2u, TP2 4u, SL1 1u, SL2 2u. TP1 and TP2 are not traded, nor are SL1 and SL2 of CONTROL and P1-A. The stop of a dynamic rule is its SL2.",
+      "Levels: u is the coin's median 4h true range over the last 1000 bars. TP1 2u, TP2 4u, SL1 1u, SL2 2u. The stop of a dynamic rule is its SL2.",
       "Each rule holds at most one position per coin. Different rules can hold the same coin, also in opposite directions.",
       "Entry Price is the paper fill. Only CONTROL is repeated on the first demo account.",
       "Replies report the levels touched and the close, with the rule's running record.",
@@ -889,8 +889,9 @@ describe('format', () => {
     // A late one keeps its first line, and a cut message keeps the rule's tag and description.
     const late = recordOutput(formatSignalMessage({ signal: { ...signal, postable: 'late' }, rule: P1A, lateMinutes: 7, maxChars: 4096 }));
     expect(late.split('\n').slice(0, 5)).toEqual(['⏳ LATE: entry was 7 min ago', '', '🔔 SIGNAL', '', 'RULE: P1-A']);
-    const cut = recordOutput(formatSignalMessage({ signal, rule: P1A, lateMinutes: 0, maxChars: 450 }));
-    expect(cut.length).toBeLessThanOrEqual(450);
+    const cutAt = formatSignalMessage({ signal, rule: P1A, lateMinutes: 0, maxChars: 4096 }).length - 100;
+    const cut = recordOutput(formatSignalMessage({ signal, rule: P1A, lateMinutes: 0, maxChars: cutAt }));
+    expect(cut.length).toBeLessThanOrEqual(cutAt);
     expect(cut).toContain('RULE: P1-A');
     expect(cut).toContain(`DESCRIPTION: ${P1A.description}`);
 
@@ -1764,7 +1765,7 @@ describe('format', () => {
       `P1-A: ${P1A.description}`,
       `T80-DYN: ${T80D.description}`,
       "T80-DYN in detail: a post-only limit entry at the bar's close or the touch (the better price), then market if the limit is rejected or unfilled after 15 minutes. The real stop is 2u from the fill (0.5% to 25%) and closes at market. It exits at a 4h close where the reading it ranks is back inside its exit percentile (T80-DYN the 60th for a Long and the 40th for a Short) or has crossed 0, within 24 hours, by a limit at the touch (market after 15 minutes).",
-      "Levels: u is the coin's median 4h true range over the last 1000 bars. TP1 2u, TP2 4u, SL1 1u, SL2 2u. TP1 and TP2 are not traded, nor are SL1 and SL2 of CONTROL and P1-A. The stop of a dynamic rule is its SL2.",
+      "Levels: u is the coin's median 4h true range over the last 1000 bars. TP1 2u, TP2 4u, SL1 1u, SL2 2u. The stop of a dynamic rule is its SL2.",
       'Each rule holds at most one position per coin. Different rules can hold the same coin, also in opposite directions.',
       'Entry Price is the paper fill. Only CONTROL is repeated on the first demo account.',
       "Replies report the levels touched and the close, with the rule's running record.",
@@ -1774,7 +1775,7 @@ describe('format', () => {
     const plain = recordOutput(formatLegendMessage([CONTROL, P1A]));
     expect(plain).toContain('one of two paper rules');
     expect(plain).not.toContain('in detail');
-    expect(plain).toContain('TP1 2u, TP2 4u, SL1 1u, SL2 2u. TP1 and TP2 are not traded, nor are SL1 and SL2 of CONTROL and P1-A.\nEach rule holds');
+    expect(plain).toContain('TP1 2u, TP2 4u, SL1 1u, SL2 2u.\nEach rule holds');
 
     // Three managed rules are listed with a comma and an "and", and no rule is mirrored.
     const third: SignalRule = { ...PC90D, tag: 'X-DYN', exit: { reading: 'x', upperPct: 55, lowerPct: 45 } };
