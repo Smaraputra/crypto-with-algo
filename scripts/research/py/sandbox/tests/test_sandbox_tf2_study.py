@@ -263,6 +263,21 @@ def test_two_tranches_that_cancel_and_end_on_one_day_are_an_exit_day() -> None:
             m._check_turnover("L1", dataclasses.replace(one, traded=traded), R, last_bar, 10)
 
 
+def test_the_lines_give_check_2_the_exit_days_of_the_engine(
+    market: tf2_market.SpotMarket,
+    made_books: tuple[np.ndarray, np.ndarray, tf2_market.Books],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, _, books = made_books
+    seen: dict[str, np.ndarray] = {}
+    monkeypatch.setattr(m, "check_turnover", lambda name, W, *rest: seen.update({name: W[:, -1]}))
+    m._lines(market)
+    assert list(seen) == [f"L{length}" for length in LOOKBACKS]
+    for length in LOOKBACKS:
+        np.testing.assert_array_equal(seen[f"L{length}"] > 0.0, books.cells[length].exits > 0)
+    assert (seen["L1"] > 0.0).any()
+
+
 @pytest.mark.parametrize(
     ("p1", "mean1", "mean3", "expected"),
     [

@@ -232,6 +232,18 @@ def line(date: str, price: str = "10.0") -> str:
     return f"{t},{price},11,9,10,100,{t + DAY - 1},1000,7,50,500,0\n"
 
 
+def test_the_reader_takes_the_dataset_from_this_module_and_its_file_does_not_name_it(tmp_path: Path) -> None:
+    assert "spot-1d-btc" not in Path(pulls.__file__).read_text(encoding="utf-8")
+    files = {("ETHBTC", "2018-01"): line("2018-01-01")}
+    pull = pulls.open_pull(write_pull(tmp_path / "btc", files))
+    assert pull.dataset == "spot-1d-btc"
+    assert pulls.load_bars(pull, "ETHBTC")["openTime"].tolist() == [day_number("2018-01-01") * DAY]
+    with pytest.raises(ValueError, match="unknown dataset"):
+        pulls.open_pull(write_pull(tmp_path / "unknown", files, "spot-1d-eth"))
+    with pytest.raises(ValueError, match="daily_panel requires"):
+        pulls.daily_panel(pull)
+
+
 def test_load_market_reads_the_pull_and_counts_a_differing_daily_row(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

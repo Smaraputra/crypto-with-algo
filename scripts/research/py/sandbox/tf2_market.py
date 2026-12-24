@@ -24,6 +24,10 @@ from sandbox import book, pulls, xs2_features
 from sandbox.series import as_ms
 
 DATASET = "spot-1d-btc"  # build brief 65, part A, point 1
+# CHOICE: the name enters the reader's table here and not in `pulls.py` (erratum 4 of the study brief). The
+# calibrations of X1, XS2 and C1m certify the bytes of that file, and their tests pin them. Without this line
+# `pulls.open_pull` refuses the pull as an unknown dataset.
+pulls._DATASET_KINDS[DATASET] = "klines"
 
 # Build brief 65, part B: the 188 names of `tf2/pairs.txt`, ascending.
 PAIRS: tuple[str, ...] = tuple(
