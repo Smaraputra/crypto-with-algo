@@ -38,7 +38,7 @@ export async function loadTrackRun(): Promise<TrackRun | null> {
   );
 }
 
-/** Where the chart hands over from re-scored bars to the live record (see TrackRecordResponse.boundary). */
+/** Where the chart hands over from re-scored bars to the live record (see TrackBarsResponse.boundary). */
 export function boundaryOf(symbol: SymbolTrack | null, interval: string): number | null {
   if (!symbol) return null;
   return symbol.liveSince ?? symbol.last + intervalToMs(interval);
@@ -62,24 +62,36 @@ const liveMatch = (q: LiveQuery) => ({
 /** Buy and sell tiers: the scheduler also writes outcomes for neutral bars, which are not calls. */
 const CALL_TIERS = ['strong_buy', 'buy', 'sell', 'strong_sell'];
 
-/** The scheduler's own resolved calls for the symbol and cell since the live start. */
-export async function liveTrack(q: LiveQuery, since: number | null, costPercent: number): Promise<LiveTrack> {
+/**
+ * The scheduler's own calls for the symbol and cell since the live start that
+ * were resolved before `until`. Matching on when a call was resolved, not on when
+ * it was due, keeps the answer for one `until` the same however late it is asked.
+ */
+export async function liveTrack(
+  q: LiveQuery,
+  since: number | null,
+  until: number,
+  costPercent: number
+): Promise<LiveTrack> {
   if (since === null) {
-    return { since: null, resolved: 0, pending: 0, measures: pointMeasures([], costPercent) };
+    return { since: null, resolved: 0, measures: pointMeasures([], costPercent) };
   }
-  const calls = { ...liveMatch(q), tier: { $in: CALL_TIERS }, candleTimestamp: { $gte: since } };
-  const [rows, pending] = await Promise.all([
-    SignalOutcome.find({ ...calls, status: 'resolved' }, { _id: 0, tier: 1, forwardReturnPercent: 1 }).lean<
-      Array<{ tier: string; forwardReturnPercent: number | null }>
-    >(),
-    SignalOutcome.countDocuments({ ...calls, status: 'pending' }),
-  ]);
+  const rows = await SignalOutcome.find(
+    {
+      ...liveMatch(q),
+      tier: { $in: CALL_TIERS },
+      status: 'resolved',
+      candleTimestamp: { $gte: since },
+      resolvedAt: { $lt: new Date(until) },
+    },
+    { _id: 0, tier: 1, forwardReturnPercent: 1 }
+  ).lean<Array<{ tier: string; forwardReturnPercent: number | null }>>();
   const resolved = rows.filter(
     (r): r is { tier: string; forwardReturnPercent: number } =>
       typeof r.forwardReturnPercent === 'number' && Number.isFinite(r.forwardReturnPercent)
   );
   const measures = pointMeasures(resolved, costPercent);
-  return { since, resolved: measures.calls, pending, measures };
+  return { since, resolved: measures.calls, measures };
 }
 
 interface BarsQuery extends LiveQuery {

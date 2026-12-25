@@ -10,7 +10,6 @@ const NON_ADMIN_ROUTES = [
   'journal',
   'journal/notes',
   'research',
-  'research/record',
   'backtest',
   'cost-check',
 ] as const;

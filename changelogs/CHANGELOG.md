@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added: anyone can read the lab record, and the site promises only what an account gives
+- **Lab record:** `/research/record` opens without an account, at the same address. A visitor sees it inside the public site, a signed-in user inside the app, where a non-admin's menu now has "Lab record" in the place of the admin's "Research". Every other `/research` page still answers only the admin.
+- **Data:** the page reads two new open routes instead of the admin-only ones. `GET /api/public/lab-record` returns each idea's status, dates, counts, evidence and bar, plus the rejected rule's paper result. `GET /api/public/track-record` (moved from `/api/signals/track-record`) returns the price score totals the panel prints. Neither query loads coins, sides, weights or open trades, so the current signals stay behind `/api/signals/*`.
+- **Precision:** exact figures can give away what they were computed from. The paper book's result is in whole percent instead of its equity to the cent, evidence has one decimal, and the live track record moves once a day, at midnight UTC, instead of with every closed call.
+- **Limits:** both routes are cached and rate limited by address, each on its own count (`rateLimit` takes a `scope`), so reading the record does not use up the sign-in limit.
+- **Site text:** since the admin tier of 2026-11-22 the home, features, how it works and docs pages still offered Cost Check, the backtest, the trade journal, the timeframe summary and the round-trip cost to every account. They now list what an account gives and name the private tools as the owner's. `access-claims.test.tsx` ties that text to the access policy.
+- **Failed load:** the record page no longer prints "0 validated" when its data did not load.
+
 ### Changed: the trial ledger carries the December entry of the research sandbox
 - **Entry:** `scripts/research/ledger.ts` gains `sandbox-2026-12` with 21,223 trials, the monthly entry of the sandbox search on history before 2025. 6,695 are charged configurations of its run log (`python -m sandbox.runlog charge --month 2026-12`, read 2026-12-25 03:16:59 UTC, no unfinished run, no bad line). 14,528 are scores that two other sessions computed on stored sandbox results, an upper count that the owner chose to count whole on 2026-12-24.
 - **Total:** from 4,537 to 25,760, with `LEDGER_TOTAL` in `src/content/research/catalog.ts` and the lab-counts route test. The home page and the research page show the new total after the next deploy. No catalog line pin moves (the entry stands last).

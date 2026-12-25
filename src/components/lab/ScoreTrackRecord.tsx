@@ -157,9 +157,6 @@ export const ScoreTrackRecord: React.FC<ScoreTrackRecordProps> = ({ className })
             .filter(Boolean)
             .join(', ');
 
-          const isTooFew =
-            data.live.measures.buyN < 30 || data.live.measures.sellN < 30;
-
           return (
             <div className="space-y-4">
               <p className="text-[15px] font-medium text-foreground leading-relaxed font-sans tabular-nums">
@@ -250,12 +247,12 @@ export const ScoreTrackRecord: React.FC<ScoreTrackRecordProps> = ({ className })
 
               {data.live.since !== null && (
                 <p className="text-[14px] text-muted-foreground leading-relaxed font-sans tabular-nums">
-                  {`Live since ${formatTrackDate(
-                    data.live.since
+                  {`Live from ${formatTrackDate(data.live.since)} to ${formatTrackDate(
+                    data.live.until - 1
                   )}: ${data.live.resolved.toLocaleString()} resolved calls, right ${formatPercent(
-                    data.live.measures.right
-                  )}, average after costs ${formatSignedPercent(data.live.measures.net)}.${
-                    isTooFew
+                    data.live.right
+                  )}, average after costs ${formatSignedPercent(data.live.net)}.${
+                    data.live.tooFew
                       ? ' Too few to judge yet: the research needs 30 calls on each side.'
                       : ''
                   }`}

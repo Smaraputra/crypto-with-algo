@@ -6,10 +6,11 @@ const EXPECTED_SCOPE_FILES = [
   '(auth)/layout.tsx',
   '(dashboard)/layout.tsx',
   '(marketing)/layout.tsx',
+  '(open)/layout.tsx',
 ].sort();
 
 const SINGLE_PROVIDER_REASON =
-  'next-auth keeps a single module-level session state, so two providers must never be mounted at once; only the three route-group layouts may reference SessionScope or SessionProvider.';
+  'next-auth keeps a single module-level session state, so two providers must never be mounted at once; only the four route-group layouts may reference SessionScope or SessionProvider.';
 
 function collectNonTestTsxFiles(dir: string): string[] {
   const results: string[] = [];
@@ -59,7 +60,7 @@ function containsSessionProviderOrScope(source: string): boolean {
 }
 
 describe('SessionScope placement guards', () => {
-  it('only the three route-group layouts under src/app reference SessionScope or SessionProvider', () => {
+  it('only the four route-group layouts under src/app reference SessionScope or SessionProvider', () => {
     const tsxFiles = collectNonTestTsxFiles(__dirname);
     const matchingFiles = tsxFiles
       .filter((filePath) => containsSessionProviderOrScope(readFileSync(filePath, 'utf8')))

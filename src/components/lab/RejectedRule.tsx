@@ -1,23 +1,26 @@
 import React from 'react';
 import { Panel } from '@/components/kit/Panel';
 import { EvidenceChip } from '@/components/kit/EvidenceChip';
-import { useCrossSectionalLatest, type CrossSectionalLatestResponse } from '@/hooks/useSignals';
+import type { PublicRejectedRule } from '@/lib/signals/lab/public-record';
 import { cn } from '@/lib/utils';
 
 export interface RejectedRuleProps {
-  data?: CrossSectionalLatestResponse | null;
+  /** The rule's paper result, null while there is none to show. */
+  record: PublicRejectedRule | null;
   className?: string;
 }
 
-export const RejectedRule: React.FC<RejectedRuleProps> = ({
-  data: propData,
-  className,
-}) => {
-  const query = useCrossSectionalLatest();
-  const data = propData !== undefined ? propData : query.data;
+function formatResult(percent: number): string {
+  return `${percent > 0 ? '+' : ''}${percent}%`;
+}
 
-  const book = data?.book;
-  const rule = data?.rule;
+export const RejectedRule: React.FC<RejectedRuleProps> = ({ record, className }) => {
+  const figures = record
+    ? [
+        { label: 'Taker result', value: record.takerPercent },
+        { label: 'Maker result', value: record.makerPercent },
+      ]
+    : [];
 
   return (
     <Panel
@@ -41,32 +44,16 @@ export const RejectedRule: React.FC<RejectedRuleProps> = ({
           Failed its re-validation on 15 October 2026. Its paper record keeps running as a public record.
         </p>
 
-        {book?.equity && (
+        {figures.length > 0 && (
           <div className="flex flex-wrap gap-4 mt-3 pt-3 border-t border-line text-[14px]">
-            {typeof book.equity.taker === 'number' && (
-              <div>
-                <span className="block text-[12px] text-muted-foreground">Taker equity</span>
+            {figures.map(({ label, value }) => (
+              <div key={label}>
+                <span className="block text-[12px] text-muted-foreground">{label}</span>
                 <span className="font-semibold text-foreground font-sans tabular-nums">
-                  ${book.equity.taker.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
+                  {formatResult(value)}
                 </span>
               </div>
-            )}
-            {typeof book.equity.maker === 'number' && (
-              <div>
-                <span className="block text-[12px] text-muted-foreground">Maker equity</span>
-                <span className="font-semibold text-foreground font-sans tabular-nums">
-                  ${book.equity.maker.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                </span>
-              </div>
-            )}
-            {typeof rule?.startingEquity === 'number' && (
-              <div>
-                <span className="block text-[12px] text-muted-foreground">Starting equity</span>
-                <span className="font-semibold text-foreground font-sans tabular-nums">
-                  ${rule.startingEquity.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}
-                </span>
-              </div>
-            )}
+            ))}
           </div>
         )}
       </div>

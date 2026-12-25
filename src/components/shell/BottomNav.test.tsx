@@ -27,7 +27,7 @@ describe('BottomNav', () => {
     });
   });
 
-  it('renders four items: Market, Portfolio, Notes, More for non-admin', () => {
+  it('renders five items: Market, Lab record, Portfolio, Notes, More for non-admin', () => {
     render(<BottomNav />);
 
     const nav = screen.getByRole('navigation', { name: 'Main' });
@@ -35,6 +35,7 @@ describe('BottomNav', () => {
 
     expect(screen.getByRole('link', { name: 'Market' })).toHaveAttribute('href', '/market');
     expect(screen.queryByRole('link', { name: 'Research' })).not.toBeInTheDocument();
+    expect(screen.getByRole('link', { name: 'Lab record' })).toHaveAttribute('href', '/research/record');
     expect(screen.getByRole('link', { name: 'Portfolio' })).toHaveAttribute('href', '/portfolio');
     expect(screen.getByRole('link', { name: 'Notes' })).toHaveAttribute('href', '/journal/notes');
     expect(screen.queryByRole('link', { name: 'Journal' })).not.toBeInTheDocument();

@@ -16,7 +16,7 @@ export interface NavItem {
  * the same isAdminOnlyPage the layouts enforce, keeps the nav and the gates
  * from drifting. An admin-only item that names an openFallback is swapped for
  * it rather than dropped, so the non-admin menu keeps its shape (the Journal
- * item becomes Notes, which is open).
+ * item becomes Notes and Research becomes the lab record, which are open).
  */
 export function visibleNavItems(items: NavItem[], isAdmin: boolean): NavItem[] {
   if (isAdmin) return items;
@@ -32,7 +32,12 @@ export function visibleNavItems(items: NavItem[], isAdmin: boolean): NavItem[] {
 
 export const PRIMARY_NAV_ITEMS: NavItem[] = [
   { label: 'Market', href: '/market', matchPaths: ['/market'] },
-  { label: 'Research', href: '/research', matchPaths: ['/research'] },
+  {
+    label: 'Research',
+    href: '/research',
+    matchPaths: ['/research'],
+    openFallback: { label: 'Lab record', href: '/research/record', matchPaths: ['/research/record'] },
+  },
   { label: 'Portfolio', href: '/portfolio', matchPaths: ['/portfolio', '/analytics'] },
   {
     label: 'Journal',

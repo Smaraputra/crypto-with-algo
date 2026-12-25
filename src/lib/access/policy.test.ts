@@ -5,6 +5,8 @@ import {
   ADMIN_PAGE_PREFIXES,
   isAdminOnlyApi,
   isAdminOnlyPage,
+  OPEN_PAGE_EXCEPTIONS,
+  PUBLIC_PAGES,
 } from './policy';
 
 describe('access policy', () => {
@@ -17,6 +19,11 @@ describe('access policy', () => {
       '/admin',
       '/journal',
     ]);
+  });
+
+  it('holds the agreed exceptions: notes for a signed-in user, the lab record for anyone', () => {
+    expect([...OPEN_PAGE_EXCEPTIONS]).toEqual(['/journal/notes']);
+    expect([...PUBLIC_PAGES]).toEqual(['/research/record']);
   });
 
   it('holds the agreed admin-only API prefixes', () => {
@@ -40,7 +47,7 @@ describe('access policy', () => {
     it.each([
       '/research',
       '/research/score',
-      '/research/record',
+      '/research/recordx',
       '/research/rv-v1-revalidation',
       '/backtest',
       '/cost-check',
@@ -62,6 +69,7 @@ describe('access policy', () => {
       '/journal/notes',
       '/journal/notes/abc',
       '/journalx',
+      '/research/record',
       '/research-notes',
       '/backdrop',
       '/cost-checklist',
@@ -80,6 +88,15 @@ describe('access policy', () => {
       expect(isAdminOnlyPage('/journal/notes?x=1')).toBe(false);
       expect(isAdminOnlyPage('/journal/notesx')).toBe(true);
       expect(isAdminOnlyPage('/journal')).toBe(true);
+    });
+
+    it('keeps only the lab record open inside research', () => {
+      expect(isAdminOnlyPage('/research/record')).toBe(false);
+      expect(isAdminOnlyPage('/research/record/')).toBe(false);
+      expect(isAdminOnlyPage('/research/recordx')).toBe(true);
+      expect(isAdminOnlyPage('/research/record/x')).toBe(true);
+      expect(isAdminOnlyPage('/research')).toBe(true);
+      expect(isAdminOnlyPage('/research/score')).toBe(true);
     });
 
     it('ignores query strings and hashes', () => {
@@ -141,6 +158,8 @@ describe('access policy', () => {
       '/api/alerts',
       '/api/public/candles',
       '/api/public/lab-counts',
+      '/api/public/lab-record',
+      '/api/public/track-record',
       '/api/auth/register',
       '/api/cron/check-alerts',
       '/api/trader/overview',

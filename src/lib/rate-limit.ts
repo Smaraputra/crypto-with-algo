@@ -74,7 +74,11 @@ export function createRateLimiter(
 export async function rateLimit(
   req: NextRequest,
   limiter: RateLimiter | null,
-  options?: { failClosed?: boolean }
+  options?: {
+    failClosed?: boolean;
+    /** Counts these requests on their own key. Without it, every route shares one count per address. */
+    scope?: string;
+  }
 ): Promise<NextResponse | null> {
   if (!limiter) {
     // Redis not configured at all -- allow the request through.
@@ -86,7 +90,9 @@ export async function rateLimit(
     req.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ?? '127.0.0.1';
 
   try {
-    const { success, remaining, reset } = await limiter.limit(ip);
+    const { success, remaining, reset } = await limiter.limit(
+      options?.scope ? `${options.scope}:${ip}` : ip
+    );
 
     if (!success) {
       return NextResponse.json(
