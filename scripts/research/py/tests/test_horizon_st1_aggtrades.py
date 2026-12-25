@@ -91,6 +91,7 @@ MANIFEST_KEYS = {
     "rows_outside_period",
     "qty_e8_sum",
     "trade_ids_sum",
+    "exponent_rows",
     "columns",
     "output_name",
     "output_sha256",
@@ -206,6 +207,7 @@ def test_hand_example(tmp_path: Path) -> None:
     assert manifest["time_reversals"] == 1
     assert manifest["qty_e8_sum"] == 507500000
     assert manifest["trade_ids_sum"] == 14
+    assert (manifest["reducer_version"], manifest["exponent_rows"]) == (2, 0)
     assert manifest["path_taken"] == "streamed"
     assert manifest["header_present"] is True
     assert manifest["rows_outside_period"] == 0
@@ -457,6 +459,145 @@ def test_format_errors_leave_no_file(tmp_path: Path) -> None:
 
     with pytest.raises(FormatError):
         reduce_zip(make_zip(tmp_path / "ok", NAME, HAND_ROWS), tmp_path / "missing_dir")
+
+
+# The archive's way of writing a size from ten million up, and the same number without an exponent.
+EXPONENT_SIZES = {
+    "1.0E7": "10000000",
+    "1.2345678E7": "12345678",
+    "9.999999E7": "99999990",
+    "1.23456789E8": "123456789",
+    "1.23456789E7": "12345678.9",
+    "1.5E1": "15",
+    "1.0E14": "100000000000000",
+    "1.23456789012345E14": "123456789012345",
+    "9.9999999999999E6": "9999999.9999999",
+}
+
+
+# More than 15 digits with zeros at the end of the decimals, as in the quote files, and the same number without them.
+LONG_SIZES = {
+    "12345678.00000000": "12345678",
+    "10000000.00000000": "10000000",
+    "99999999.10000000": "99999999.1",
+    "100200300.04050600": "100200300.040506",
+    "123456789012345.0": "123456789012345",
+    "100000000000000.00000000": "100000000000000",
+}
+
+
+def test_a_size_with_an_exponent_is_the_plain_number(tmp_path: Path) -> None:
+    def _rows(sizes: list[str]) -> list[list[str]]:
+        return [[str(i), "0.07", size, str(i), str(i), str(T + i), "true"] for i, size in enumerate(sizes, start=5)]
+
+    mixed = [x for size in EXPONENT_SIZES for x in (size, "3.5")]
+    plain = [EXPONENT_SIZES.get(x, x) for x in mixed]
+    want_e8 = sum(int(Decimal(x).scaleb(8)) for x in plain)
+    n = len(EXPONENT_SIZES)
+    written, bare = _rows(mixed), _rows(plain)
+    for label, order in (
+        ("streamed", lambda rows: rows),
+        ("sorted", lambda rows: [rows[-1], *rows[:-1]]),
+    ):
+        for block in (256, DEFAULT_BLOCK_BYTES):
+            src = tmp_path / f"{label}_{block}"
+            out_a, out_b = out_dir(tmp_path, f"{label}_{block}_a"), out_dir(tmp_path, f"{label}_{block}_b")
+            got = reduce_zip(make_zip(src / "a", NAME, order(written)), out_a, block_bytes=block)
+            ref = reduce_zip(make_zip(src / "b", NAME, order(bare)), out_b, block_bytes=block)
+            assert got["path_taken"] == ref["path_taken"] == label
+            assert (got["exponent_rows"], ref["exponent_rows"]) == (n, 0)
+            assert got["qty_e8_sum"] == ref["qty_e8_sum"] == want_e8
+            assert (out_a / got["output_name"]).read_bytes() == (out_b / ref["output_name"]).read_bytes()
+            assert table_rows(out_a / got["output_name"]) == oracle_table(bare)
+            differ = {k for k in got if got[k] != ref[k]}
+            assert differ - {"source_bytes"} == {"exponent_rows", "source_sha256"}
+
+
+def test_zeros_at_the_end_of_a_long_size_change_nothing(tmp_path: Path) -> None:
+    """Alone and beside sizes with an exponent in the same block, which are the only ones that are counted."""
+
+    def _rows(sizes: list[str]) -> list[list[str]]:
+        return [[str(i), "0.07", size, str(i), str(i), str(T + i), "true"] for i, size in enumerate(sizes, start=5)]
+
+    both = {**LONG_SIZES, **EXPONENT_SIZES}
+    for label, texts, n in (("long", list(LONG_SIZES), 0), ("mixed", [*both, "3.50000000"], len(EXPONENT_SIZES))):
+        for block in (256, DEFAULT_BLOCK_BYTES):
+            out_a, out_b = out_dir(tmp_path, f"{label}_{block}_a"), out_dir(tmp_path, f"{label}_{block}_b")
+            plain = _rows([both.get(x, "3.5") for x in texts])
+            got = reduce_zip(make_zip(tmp_path / f"{label}_{block}", NAME, _rows(texts)), out_a, block_bytes=block)
+            ref = reduce_zip(make_zip(tmp_path / f"{label}_{block}_ref", NAME, plain), out_b, block_bytes=block)
+            assert (got["exponent_rows"], ref["exponent_rows"]) == (n, 0)
+            assert got["qty_e8_sum"] == ref["qty_e8_sum"] == sum(int(Decimal(r[2]).scaleb(8)) for r in plain)
+            assert got["output_sha256"] == ref["output_sha256"]
+            assert table_rows(out_a / got["output_name"]) == oracle_table(plain)
+
+
+def test_one_row_written_in_both_ways_is_one_row(tmp_path: Path) -> None:
+    row = ["7", "0.07", "1.2345678E7", "1", "1", str(T + 7), "true"]
+    twin = [*row[:2], "12345678", *row[3:]]
+    manifest = reduce_zip(make_zip(tmp_path / "a", NAME, [row, twin, row]), out_dir(tmp_path, "a_out"))
+    assert (manifest["rows"], manifest["duplicate_rows_dropped"], manifest["exponent_rows"]) == (1, 2, 2)
+    other = [*row[:2], "12345679", *row[3:]]
+    with pytest.raises(FormatError):
+        reduce_zip(make_zip(tmp_path / "b", NAME, [row, other]), out_dir(tmp_path, "b_out"))
+
+
+@pytest.mark.parametrize(
+    "size",
+    [
+        "1E7",
+        "1.E7",
+        ".1E7",
+        "1.0e7",
+        "1.0E+7",
+        "1.0E-7",
+        "1.0E0",
+        "1.0E07",
+        "1.0E",
+        "0.5E7",
+        "0.0E7",
+        "12.3E7",
+        "+1.0E7",
+        "-1.0E7",
+        "1.0E7 ",
+        " 1.0E7",
+        "1.0E7L",
+        "1.0E7.0",
+        "1,0E7",
+        "1.0E15",
+        "1.0E99",
+        "1.0E100",
+        "1.234567890123456E15",
+        "1.2345678901E1",
+        "NaN",
+        "Infinity",
+        "12345678.12345678",
+        "123456789012345.5",
+        "1234567890123450",
+        "1234567890123456.0",
+        "12345678.000000000",
+        "12345678.0000000 ",
+        "+12345678.00000000",
+        "1.2345678E7.00000000",
+    ],
+)
+def test_other_ways_of_writing_a_size_stay_refused(tmp_path: Path, size: str) -> None:
+    good = [["5", "0.07", "1.0E7", "1", "1", str(T + 5), "true"], ["7", "0.07", "2.5", "3", "3", str(T + 7), "true"]]
+    out = out_dir(tmp_path)
+    with pytest.raises(FormatError):
+        reduce_zip(
+            make_zip(tmp_path / "a", NAME, [good[0], ["6", "0.07", size, "2", "2", str(T + 6), "true"], good[1]]), out
+        )
+    assert list(out.iterdir()) == []
+
+
+@pytest.mark.parametrize("price", ["1.6E4", "1.0E7", "1.2345678E7", "12345678.00000000"])
+def test_a_price_with_an_exponent_stays_refused(tmp_path: Path, price: str) -> None:
+    out = out_dir(tmp_path)
+    for size in ("1.0", "1.0E7"):
+        with pytest.raises(FormatError):
+            reduce_zip(make_zip(tmp_path / size, NAME, [["5", price, size, "1", "1", str(T + 5), "true"]]), out)
+    assert list(out.iterdir()) == []
 
 
 def test_existing_output_is_never_overwritten(tmp_path: Path) -> None:
@@ -936,9 +1077,9 @@ def test_ids_out_of_order_only_at_the_border_of_two_blocks(tmp_path: Path, monke
     real, blocks = aggtrades._iter_csv_batches, []
 
     def _watched(*args: object, **kwargs: object) -> Iterator[Any]:
-        for arrays, qty_e8 in real(*args, **kwargs):
+        for arrays, qty_e8, n_exponent in real(*args, **kwargs):
             blocks.append([int(i) for i in arrays[0]])
-            yield arrays, qty_e8
+            yield arrays, qty_e8, n_exponent
 
     monkeypatch.setattr(aggtrades, "_iter_csv_batches", _watched)
     ids = list(range(1_000_000, 1_000_400))

@@ -136,7 +136,7 @@ def _write_reduced_file(
     pq.write_table(table, parquet_path, row_group_size=row_group_size, compression="zstd")
     if write_manifest:
         manifest = {
-            "reducer_version": 1,
+            "reducer_version": 2,
             "pyarrow_version": pa.__version__,
             "source_name": zip_name,
             "source_sha256": "0" * 64,
@@ -165,6 +165,7 @@ def _write_reduced_file(
             "rows_outside_period": 0,
             "qty_e8_sum": 0,
             "trade_ids_sum": len(rows),
+            "exponent_rows": 0,
             "columns": list(TRADE_COLUMNS),
             "output_name": parquet_name,
             "output_sha256": _sha256_file(parquet_path),

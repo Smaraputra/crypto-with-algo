@@ -38,7 +38,7 @@ import pyarrow.compute as pc
 import pyarrow.csv as pacsv
 import pyarrow.parquet as pq
 
-from horizon.st1.aggtrades import _plain_decimal
+from horizon.st1.aggtrades import _plain_decimal, _plain_sizes
 from horizon.st1.coinlist import IntegrityAbort, RetriesExhausted, parse_checksum
 from horizon.st1.fillorders import _ORDERS_SCHEMA, MARK_MINUTES, MARK_OFFSETS_MS, MAX_MARK_MS, MAX_REST_MS
 from horizon.st1.fillrun import (
@@ -192,6 +192,7 @@ class DayBook:
     answers: dict[str, list[Any]] | None = None
     clock_raised_rows: int | None = None
     clock_raised_max_ms: int | None = None
+    exponent_rows: int | None = None  # rows read with a size that held an exponent, dropped duplicates included
 
 
 def quote_key(symbol: str, date_str: str) -> str:
@@ -396,7 +397,8 @@ def _inspect_header(zf: zipfile.ZipFile, entry_name: str, zip_name: str) -> bool
 
 def _validate_and_extract_batch(
     batch: pa.RecordBatch,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, int]:
+    """Check one CSV batch. Returns six columns and the rows of which a size held an exponent."""
     if batch.column(0).null_count > 0:
         empty_row = pc.and_(
             batch.column(0).is_null(),
@@ -418,15 +420,18 @@ def _validate_and_extract_batch(
             raise _EmptyLineSignal
     if any(col.null_count > 0 for col in batch.columns):
         raise _DayFormatSignal
-    for col_idx in (1, 2, 3, 4):
+    for col_idx in (1, 3):
         if not _plain_decimal(batch.column(col_idx)):
             raise _DayFormatSignal
+    bid_sizes, ask_sizes = _plain_sizes(batch.column(2)), _plain_sizes(batch.column(4))
+    if bid_sizes is None or ask_sizes is None:
+        raise _DayFormatSignal
 
     ids = batch.column(0).to_numpy(zero_copy_only=False)
     bid = pc.cast(batch.column(1), pa.float64()).to_numpy(zero_copy_only=False)
-    bid_qty = pc.cast(batch.column(2), pa.float64()).to_numpy(zero_copy_only=False)
+    bid_qty = pc.cast(bid_sizes[0], pa.float64()).to_numpy(zero_copy_only=False)
     ask = pc.cast(batch.column(3), pa.float64()).to_numpy(zero_copy_only=False)
-    ask_qty = pc.cast(batch.column(4), pa.float64()).to_numpy(zero_copy_only=False)
+    ask_qty = pc.cast(ask_sizes[0], pa.float64()).to_numpy(zero_copy_only=False)
     t_ms = batch.column(5).to_numpy(zero_copy_only=False)
 
     if np.any(ids < 0):
@@ -437,7 +442,7 @@ def _validate_and_extract_batch(
         raise _DayFormatSignal
     if np.any((t_ms < QUOTES_FIRST_MS) | (t_ms >= QUOTES_END_MS)):
         raise _ForeignTimeSignal
-    return (ids, bid, bid_qty, ask, ask_qty, t_ms)
+    return (ids, bid, bid_qty, ask, ask_qty, t_ms, int(np.count_nonzero(bid_sizes[1] | ask_sizes[1])))
 
 
 def _iter_csv_batches(
@@ -523,6 +528,15 @@ def _valid_clock_raised(data: dict[str, Any], *, has_book: bool, rows: Any) -> b
     return (c_rows == 0 and c_max == 0) or (c_rows > 0 and c_max > 0)
 
 
+def _valid_exponent_rows(data: dict[str, Any], *, has_book: bool, rows: Any) -> bool:
+    if "exponent_rows" not in data:
+        return False
+    n = data["exponent_rows"]
+    if not has_book:
+        return n is None
+    return _is_int(n) and _is_int(rows) and n >= 0
+
+
 def _record_chunk_answers(
     *,
     bid: np.ndarray,
@@ -602,6 +616,7 @@ def _parse_stream_pass(
     cur_clock: int | None = None
     clock_raised_rows = 0
     clock_raised_max_ms = 0
+    exponent_rows = 0
     prev_row: tuple[float, float, float, float, int] | None = None
     out_x: list[int] = []
     out_bid: list[float] = []
@@ -610,10 +625,11 @@ def _parse_stream_pass(
     out_ask_qty: list[float] = []
     out_clock: list[int] = []
 
-    for ids, bid, bid_qty, ask, ask_qty, t_ms in _iter_csv_batches(
+    for ids, bid, bid_qty, ask, ask_qty, t_ms, n_exponent in _iter_csv_batches(
         zf, entry_name, zip_name, header_present=header_present, block_bytes=block_bytes
     ):
         n = len(ids)
+        exponent_rows += n_exponent
         if prev_id is None:
             min_id = int(ids[0])
             if carry_in is not None and min_id > carry_in.last_id:
@@ -680,6 +696,7 @@ def _parse_stream_pass(
         },
         clock_raised_rows=clock_raised_rows,
         clock_raised_max_ms=clock_raised_max_ms,
+        exponent_rows=exponent_rows,
     )
 
 
@@ -703,9 +720,11 @@ def _parse_sorted_pass(
     needed_x: np.ndarray,
 ) -> DayBook:
     col_lists: list[list[np.ndarray]] = [[] for _ in range(6)]
-    rows_in = 0
-    for arrays in _iter_csv_batches(zf, entry_name, zip_name, header_present=header_present, block_bytes=block_bytes):
+    rows_in = exponent_rows = 0
+    batches = _iter_csv_batches(zf, entry_name, zip_name, header_present=header_present, block_bytes=block_bytes)
+    for *arrays, n_exponent in batches:
         rows_in += len(arrays[0])
+        exponent_rows += n_exponent
         if rows_in > sort_limit_rows:
             raise RefusalError("sort_limit_exceeded", zip_name, "unordered input exceeds sort limit")
         for idx, arr in enumerate(arrays):
@@ -819,6 +838,7 @@ def _parse_sorted_pass(
         },
         clock_raised_rows=clock_raised_rows,
         clock_raised_max_ms=clock_raised_max_ms,
+        exponent_rows=exponent_rows,
     )
 
 
@@ -904,6 +924,7 @@ def _day_book_to_dict(day: DayBook) -> dict[str, Any]:
             "rows": day.rows,
             "clock_raised_rows": None,
             "clock_raised_max_ms": None,
+            "exponent_rows": None,
         }
     assert day.last_row is not None and day.answers is not None
     return {
@@ -920,6 +941,7 @@ def _day_book_to_dict(day: DayBook) -> dict[str, Any]:
         "answers": day.answers,
         "clock_raised_rows": day.clock_raised_rows,
         "clock_raised_max_ms": day.clock_raised_max_ms,
+        "exponent_rows": day.exponent_rows,
     }
 
 
@@ -954,6 +976,8 @@ def _load_and_verify_day_file(
         raise RefusalError("bad_day_json", day_path.name, "invalid day rows")
     if not _valid_clock_raised(data, has_book=(reason is None), rows=rows):
         raise RefusalError("bad_day_json", day_path.name, "invalid clock_raised fields")
+    if not _valid_exponent_rows(data, has_book=(reason is None), rows=rows):
+        raise RefusalError("bad_day_json", day_path.name, "invalid exponent_rows field")
     if log_entry is not None:
         if log_entry.get("reason") != reason:
             raise RefusalError("day_log_mismatch", day_path.name, "day reason disagrees with log")
@@ -1000,6 +1024,7 @@ def _load_and_verify_day_file(
         answers=answers,
         clock_raised_rows=data["clock_raised_rows"],
         clock_raised_max_ms=data["clock_raised_max_ms"],
+        exponent_rows=data["exponent_rows"],
     )
 
 
@@ -1606,6 +1631,7 @@ def run_quotes(
                     "rows": day_book.rows,
                     "clock_raised_rows": day_book.clock_raised_rows,
                     "clock_raised_max_ms": day_book.clock_raised_max_ms,
+                    "exponent_rows": day_book.exponent_rows,
                     "day_sha256": day_sha,
                     "scored_sha256": scored_sha256,
                     "quotes_py_sha256": quotes_py_sha,
@@ -1648,6 +1674,7 @@ def run_quotes(
                     "reason": d.reason,
                     "clock_raised_rows": d.clock_raised_rows,
                     "clock_raised_max_ms": d.clock_raised_max_ms,
+                    "exponent_rows": d.exponent_rows,
                 }
                 for d in days
             ],

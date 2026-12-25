@@ -88,6 +88,7 @@ from horizon.st1.quotes import (
     QUOTES_POST_LIMIT_MS,
     _parse_and_check_orders_bytes,
     _valid_clock_raised,
+    _valid_exponent_rows,
     extract_needed_times,
 )
 
@@ -544,6 +545,8 @@ def _validate_quotes_summary_and_tables(
             raise RefusalError("bad_quotes_dates", summary_path.name, "invalid rows in dates")
         if not _valid_clock_raised(entry, has_book=(reason is None), rows=rows):
             raise RefusalError("bad_quotes_dates", summary_path.name, "invalid clock_raised fields in dates")
+        if not _valid_exponent_rows(entry, has_book=(reason is None), rows=rows):
+            raise RefusalError("bad_quotes_dates", summary_path.name, "invalid exponent_rows field in dates")
     if format_days >= MAX_FORMAT_DAYS:
         raise RefusalError("format_limit", summary_path.name, "quotes summary has three or more format days")
 

@@ -3136,6 +3136,7 @@ def _build_ten_coin_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> dict
                     "reason": "missing",
                     "clock_raised_rows": None,
                     "clock_raised_max_ms": None,
+                    "exponent_rows": None,
                 }
                 for d in QUOTES_DATES
             ],
@@ -5276,6 +5277,197 @@ def _slow_ref_clock_raised(
         prev_last_id = dedup[-1][0]
         prev_last_clock = cur_clk
     return out
+
+
+def _exponent_day_rows(sizes: list[tuple[str, str]]) -> list[tuple[Any, ...]]:
+    t0 = QUOTES_FIRST_MS + 1000
+    return [(i, "0.07", b, "0.08", a, t0 + i, t0 + i) for i, (b, a) in enumerate(sizes, start=1)]
+
+
+def test_quote_sizes_with_an_exponent_are_the_plain_numbers(tmp_path: Path) -> None:
+    """Both passes, two block sizes: the same book as from plain sizes, and the rows are counted once each."""
+    written = [
+        ("1.2345678E7", "5"),
+        ("3", "1.0E7"),
+        ("2.5E8", "9.999999E7"),
+        ("4.5", "0"),
+        ("8.25", "9"),
+        ("1.0E7", "7"),
+    ]
+    plain = [
+        ("12345678", "5"),
+        ("3", "10000000"),
+        ("250000000", "99999990"),
+        ("4.5", "0"),
+        ("8.25", "9"),
+        ("10000000", "7"),
+    ]
+    needed = np.array([QUOTES_FIRST_MS + 1000 + i for i in range(2, 8)], dtype=np.int64)
+    for turned in (False, True):
+        for block in (256, quotes.DEFAULT_BLOCK_BYTES):
+            books = []
+            for label, sizes in (("written", written), ("plain", plain)):
+                rows = _exponent_day_rows(sizes)
+                if turned:
+                    rows = [rows[-1], *rows[:-1], rows[0]]  # out of order, the first row twice
+                folder = tmp_path / f"{turned}_{block}_{label}"
+                folder.mkdir()
+                z_path, sha = _write_book_zip(folder, "DOGEUSDT", QUOTES_DATES[0], rows)
+                books.append(
+                    parse_book_zip(
+                        z_path,
+                        symbol="DOGEUSDT",
+                        date_str=QUOTES_DATES[0],
+                        zip_sha256=sha,
+                        carry_in=None,
+                        needed_x=needed,
+                        block_bytes=block,
+                    )
+                )
+            got, ref = books
+            assert got.reason is None and ref.reason is None
+            assert (got.rows, ref.rows) == (6, 6)
+            assert (got.exponent_rows, ref.exponent_rows) == (4 + turned, 0)
+            assert got.answers == ref.answers and got.last_row == ref.last_row
+            assert got.answers is not None
+            assert got.answers["bid_qty"] == [float(b) for b, _a in plain[:5]]
+            assert got.answers["ask_qty"] == [float(a) for _b, a in plain[:5]]
+            assert got.last_row is not None and got.last_row[1] == 10_000_000.0
+
+
+def test_long_quote_sizes_with_zeros_at_the_end_are_the_plain_numbers(tmp_path: Path) -> None:
+    """Eight decimals make a size from ten million up longer than 15 digits. Same book, and no exponent is counted."""
+    written = [
+        ("12345678.00000000", "5.00000000"),
+        ("3.00000000", "10000000.00000000"),
+        ("99999999.10000000", "0.00000000"),
+    ]
+    plain = [("12345678", "5"), ("3", "10000000"), ("99999999.1", "0")]
+    needed = np.array([QUOTES_FIRST_MS + 1000 + i for i in (2, 3)], dtype=np.int64)
+    for turned in (False, True):
+        books = []
+        for label, sizes in (("written", written), ("plain", plain)):
+            rows = _exponent_day_rows(sizes)
+            folder = tmp_path / f"{turned}_{label}"
+            folder.mkdir()
+            z_path, sha = _write_book_zip(
+                folder, "DOGEUSDT", QUOTES_DATES[0], [rows[-1], *rows[:-1]] if turned else rows
+            )
+            books.append(
+                parse_book_zip(
+                    z_path,
+                    symbol="DOGEUSDT",
+                    date_str=QUOTES_DATES[0],
+                    zip_sha256=sha,
+                    carry_in=None,
+                    needed_x=needed,
+                )
+            )
+        got, ref = books
+        assert (got.reason, got.rows, got.exponent_rows) == (ref.reason, ref.rows, ref.exponent_rows) == (None, 3, 0)
+        assert got.answers == ref.answers and got.last_row == ref.last_row
+        assert got.answers is not None and got.answers["bid_qty"] == [12_345_678.0, 3.0]
+        assert got.last_row is not None and got.last_row[1:4:2] == (99_999_999.1, 0.0)
+
+
+def test_quote_sizes_in_other_forms_and_prices_with_an_exponent_have_no_book(tmp_path: Path) -> None:
+    good = ("0.07", "1.0E7", "0.08", "1.0E7")
+    bad = [(col, text) for col in (1, 3) for text in ("1E7", "1.0e7", "1.0E+7", "1.0E-7", "1.0E15", "-1.0E7", "12.3E7")]
+    bad += [(col, text) for col in (1, 3) for text in ("12345678.12345678", "1234567890123450", "12345678.000000000")]
+    bad += [(col, text) for col in (0, 2) for text in ("1.0E7", "12345678.00000000")]
+    for k, (col, text) in enumerate(bad):
+        cells = [*good[:col], text, *good[col + 1 :]]
+        t0 = QUOTES_FIRST_MS + 1000
+        rows = [(1, *good, t0, t0), (2, *cells, t0 + 1, t0 + 1)]
+        folder = tmp_path / str(k)
+        folder.mkdir()
+        z_path, sha = _write_book_zip(folder, "DOGEUSDT", QUOTES_DATES[0], rows)
+        day = parse_book_zip(
+            z_path,
+            symbol="DOGEUSDT",
+            date_str=QUOTES_DATES[0],
+            zip_sha256=sha,
+            carry_in=None,
+            needed_x=np.array([], dtype=np.int64),
+        )
+        assert (day.reason, day.exponent_rows) == ("format", None), (col, text)
+
+
+def test_exponent_rows_in_the_day_file_the_log_and_the_summary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    symbol = "BTCUSDT"
+    t0 = QUOTES_FIRST_MS + 1000
+    scored_dir, scored_sha = _setup_scored_for_one_coin(tmp_path, symbol, _make_orders_table(0, [{"t": t0 + 50}]))
+    rows = _exponent_day_rows([("1.0E7", "1.0E7"), ("3", "1.0E7"), ("3", "4")])
+    objs = _make_empty_320_objects(symbol, {QUOTES_DATES[0]: rows})
+    books_dir, scratch_dir = tmp_path / "books", tmp_path / "scratch"
+    books_dir.mkdir()
+    scratch_dir.mkdir()
+
+    def _run(objects: dict[str, Any]) -> int:
+        return run_quotes(
+            scored_dir=scored_dir,
+            scored_sha256=scored_sha,
+            books_dir=books_dir,
+            scratch_dir=scratch_dir,
+            min_free_bytes=0,
+            symbol=symbol,
+            opener=_FakeOpener(objects),
+            sleep=lambda _s: None,
+            free_bytes_fn=lambda _p: 10**12,
+            stdout=io.StringIO(),
+            stderr=io.StringIO(),
+        )
+
+    assert _run({**objs, quote_key(symbol, QUOTES_DATES[1]): TimeoutError("cut")}) == 5
+    day_path = books_dir / f"day-{symbol}-{QUOTES_DATES[0]}.json"
+    day = json.loads(day_path.read_text(encoding="utf-8"))
+    assert day["exponent_rows"] == 2
+    assert quotes._load_and_verify_day_file(day_path, QUOTES_DATES[0]).exponent_rows == 2
+    events = [json.loads(line) for line in (books_dir / f"quotes-{symbol}.jsonl").read_text().splitlines()]
+    assert [ev["exponent_rows"] for ev in events if ev.get("event") == "finished_file"] == [2]
+
+    nobook = {
+        "date": QUOTES_DATES[1],
+        "reason": "missing",
+        "zip_sha256": None,
+        "rows": None,
+        "clock_raised_rows": None,
+        "clock_raised_max_ms": None,
+    }
+    without = {k: v for k, v in day.items() if k != "exponent_rows"}
+    changed = [(without, QUOTES_DATES[0]), (nobook, QUOTES_DATES[1]), ({**nobook, "exponent_rows": 0}, QUOTES_DATES[1])]
+    path = tmp_path / "day_dropped_doubles.json"  # rows as read, so dropped doubles can make it more than the rows kept
+    path.write_bytes(_json_bytes({**day, "exponent_rows": day["rows"] + 1}))
+    assert quotes._load_and_verify_day_file(path, QUOTES_DATES[0]).exponent_rows == 4
+    changed += [({**day, "exponent_rows": x}, QUOTES_DATES[0]) for x in (None, -1, True, 1.0, "2")]
+    for k, (data, date_str) in enumerate(changed):
+        path = tmp_path / f"day_{k}.json"
+        path.write_bytes(_json_bytes(data))
+        with pytest.raises(RefusalError) as exc:
+            quotes._load_and_verify_day_file(path, date_str)
+        assert (exc.value.rule, str(exc.value)) == ("bad_day_json", "invalid exponent_rows field"), k
+
+    assert _run(objs) == 0
+    summary = json.loads((books_dir / f"quotes-{symbol}.json").read_text(encoding="utf-8"))
+    assert [d["exponent_rows"] for d in summary["dates"][:2]] == [2, None]
+
+    # the check step holds the summary to the same rule
+    env = _build_ten_coin_env(tmp_path / "check", monkeypatch)
+    path = env["books_dir"] / f"quotes-{TEST_SYMBOLS[0]}.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    del data["dates"][3]["exponent_rows"]
+    path.write_bytes(_json_bytes(data))
+    with pytest.raises(RefusalError) as exc:
+        quotecheck.run_check(
+            record_path=env["record_path"],
+            data_dir=env["data_dir"],
+            scored_dir=env["scored_dir"],
+            scored_sha256=env["scored_sha256"],
+            books_dir=env["books_dir"],
+            report_dir=env["report_dir"],
+            code_commit=TEST_COMMIT,
+        )
+    assert (exc.value.rule, str(exc.value)) == ("bad_quotes_dates", "invalid exponent_rows field in dates")
 
 
 def test_item9_clock_raised_counts_and_validation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

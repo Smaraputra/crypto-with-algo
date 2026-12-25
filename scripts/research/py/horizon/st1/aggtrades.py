@@ -57,7 +57,7 @@ import pyarrow.compute as pc
 import pyarrow.csv as pacsv
 import pyarrow.parquet as pq
 
-REDUCER_VERSION = 1
+REDUCER_VERSION = 2
 CSV_COLUMNS = (
     "agg_trade_id",
     "price",
@@ -80,6 +80,7 @@ _CHUNK_BYTES = 1024 * 1024
 _HEADER_READ_LIMIT = 4096
 _MAX_DIGITS = 15  # a decimal text of up to 15 digits and its float64 give each other back exactly
 _DECIMAL_PATTERN = r"^[0-9]+(\.[0-9]{1,8})?$"
+_EXPONENT_PATTERN = r"^[1-9]\.[0-9]+E[1-9][0-9]?$"  # the archive writes sizes from ten million up like 1.2345678E7
 _NAME_RE = re.compile(r"([A-Z0-9]{1,20}USDT)-aggTrades-(\d{4})-(\d{2})(?:-(\d{2}))?\.zip", re.ASCII)
 _SHA256_RE = re.compile(r"[0-9a-f]{64}", re.ASCII)
 _CSV_DTYPES = (pa.int64(), pa.string(), pa.string(), pa.int64(), pa.int64(), pa.int64(), pa.bool_())
@@ -227,6 +228,10 @@ def _decimal_to_e8(value: Decimal) -> int:
     return int("".join(map(str, digits)) or "0") * 10 ** (exponent + 8)
 
 
+def _digits(col: pa.Array) -> pa.Array:
+    return pc.subtract(pc.utf8_length(col), pc.count_substring(col, pattern="."))
+
+
 def _plain_decimal(col: pa.Array) -> bool:
     """True when every text is digits with at most 8 decimals and at most 15 digits in all.
 
@@ -234,23 +239,47 @@ def _plain_decimal(col: pa.Array) -> bool:
     table holds the archive's prices and quantities without loss.
     """
     plain = pc.match_substring_regex(col, _DECIMAL_PATTERN)
-    digits = pc.subtract(pc.utf8_length(col), pc.count_substring(col, pattern="."))
-    return bool(pc.all(pc.and_(plain, pc.less_equal(digits, _MAX_DIGITS))).as_py())
+    return bool(pc.all(pc.and_(plain, pc.less_equal(_digits(col), _MAX_DIGITS))).as_py())
 
 
-def _validate_and_extract_batch(batch: pa.RecordBatch) -> tuple[tuple[np.ndarray, ...], int]:
-    """Check one CSV batch. Returns its seven columns as numpy arrays and its exact quantity total in 1e-8 units."""
+def _plain_sizes(col: pa.Array) -> tuple[pa.Array, np.ndarray] | None:
+    """The sizes as plain decimals and a mask of the rows that held an exponent, None when a text is not allowed.
+
+    Two forms are written another way, both without a change of the number. The one form of `_EXPONENT_PATTERN` is
+    written out. A plain decimal of more than 15 digits, such as 12345678.00000000 in the quote files, loses the zeros
+    at the end of its decimals. The result has to pass the rule of every other number, `_plain_decimal`.
+    """
+    if _plain_decimal(col):
+        return col, np.zeros(len(col), dtype=np.bool_)
+    exponent = pc.match_substring_regex(col, _EXPONENT_PATTERN)
+    if pc.any(exponent).as_py():
+        texts = [format(Decimal(text), "f") for text in col.filter(exponent).to_pylist()]
+        col = pc.replace_with_mask(col, exponent, pa.array(texts, type=pa.string()))
+    long = pc.and_(pc.match_substring_regex(col, _DECIMAL_PATTERN), pc.greater(_digits(col), _MAX_DIGITS))
+    if pc.any(long).as_py():
+        cut = pc.replace_substring_regex(col.filter(long), pattern=r"(\.[0-9]*?)0+$", replacement=r"\1")
+        col = pc.replace_with_mask(col, long, pc.replace_substring_regex(cut, pattern=r"\.$", replacement=""))
+    return (col, exponent.to_numpy(zero_copy_only=False)) if _plain_decimal(col) else None
+
+
+def _validate_and_extract_batch(batch: pa.RecordBatch) -> tuple[tuple[np.ndarray, ...], int, int]:
+    """Check one CSV batch.
+
+    Returns its seven columns as numpy arrays, its exact quantity total in 1e-8 units and the rows whose quantity held
+    an exponent.
+    """
     if any(col.null_count > 0 for col in batch.columns):
         raise FormatError("CSV contains null values")
-    price_text, qty_text = batch.column(1), batch.column(2)
-    if not (_plain_decimal(price_text) and _plain_decimal(qty_text)):
+    price_text, sizes = batch.column(1), _plain_sizes(batch.column(2))
+    if sizes is None or not _plain_decimal(price_text):
         raise FormatError("Price or quantity is not a plain decimal of at most 15 digits and 8 decimals")
+    qty_text, exponent_mask = sizes
     qty_e8 = _decimal_to_e8(pc.sum(pc.cast(qty_text, pa.decimal128(38, 8))).as_py())
 
     def numbers(index: int) -> np.ndarray:
         col = batch.column(index)
         if index in (1, 2):
-            col = pc.cast(col, pa.float64())
+            col = pc.cast(price_text if index == 1 else qty_text, pa.float64())
         return col.to_numpy(zero_copy_only=False)
 
     cols = tuple(numbers(i) for i in range(7))
@@ -261,7 +290,7 @@ def _validate_and_extract_batch(batch: pa.RecordBatch) -> tuple[tuple[np.ndarray
         raise FormatError("Non-positive price or quantity")
     if np.any((t_ms < DESIGN_FIRST_MS) | (t_ms >= DESIGN_END_MS)):
         raise RefusedPeriod("Row transact_time outside design years 2023-2024")
-    return cols, qty_e8
+    return cols, qty_e8, int(np.count_nonzero(exponent_mask))
 
 
 def _split_sum(values: np.ndarray) -> int:
@@ -293,6 +322,7 @@ class _Accumulator:
     rows_outside_period: int = 0
     trade_ids_sum: int = 0
     qty_e8_sum: int = 0
+    exponent_rows: int = 0  # rows read whose quantity held an exponent, dropped duplicates included
     prev_id: int | None = None
     prev_t: int | None = None
     _buf: list[tuple[np.ndarray, ...]] = field(default_factory=list)
@@ -394,7 +424,7 @@ def _inspect_entry_header(zf: zipfile.ZipFile, entry_name: str) -> bool:
 
 def _iter_csv_batches(
     zf: zipfile.ZipFile, entry_name: str, *, header_present: bool, block_bytes: int
-) -> Iterator[tuple[tuple[np.ndarray, ...], int]]:
+) -> Iterator[tuple[tuple[np.ndarray, ...], int, int]]:
     read_opts = pacsv.ReadOptions(
         column_names=list(CSV_COLUMNS), skip_rows=1 if header_present else 0, block_size=block_bytes
     )
@@ -460,11 +490,13 @@ def _drive_writer(
 
 def _load_sorted_cols(
     zf: zipfile.ZipFile, entry_name: str, *, header_present: bool, block_bytes: int, sort_limit_rows: int
-) -> tuple[tuple[np.ndarray, ...], int, int, int]:
+) -> tuple[tuple[np.ndarray, ...], int, int, int, int]:
     cols: list[list[np.ndarray]] = [[] for _ in range(7)]
-    rows_in = 0
-    for arrays, _qty_e8 in _iter_csv_batches(zf, entry_name, header_present=header_present, block_bytes=block_bytes):
+    rows_in = exponent_rows = 0
+    batches = _iter_csv_batches(zf, entry_name, header_present=header_present, block_bytes=block_bytes)
+    for arrays, _qty_e8, n_exponent in batches:
         rows_in += len(arrays[0])
+        exponent_rows += n_exponent
         if rows_in > sort_limit_rows:
             raise UnorderedInput(f"Unordered input exceeds sort_limit_rows={sort_limit_rows}")
         for idx, arr in enumerate(arrays):
@@ -497,7 +529,7 @@ def _load_sorted_cols(
         keep[dup_idx] = False
         dups_dropped = int(len(dup_idx))
         sorted_cols = tuple(arr[keep] for arr in sorted_cols)
-    return sorted_cols, rows_in, rows_ooo, dups_dropped
+    return sorted_cols, rows_in, rows_ooo, dups_dropped, exponent_rows
 
 
 def _same_file(staged: Path, final: Path) -> bool | None:
@@ -593,13 +625,14 @@ def reduce_zip(
                     batches = _iter_csv_batches(
                         zf, expected_entry, header_present=header_present, block_bytes=block_bytes
                     )
-                    for arrays, qty_e8 in batches:
+                    for arrays, qty_e8, n_exponent in batches:
                         agg_id = arrays[0]
                         if (target.prev_id is not None and int(agg_id[0]) <= target.prev_id) or (
                             len(agg_id) > 1 and np.any(agg_id[1:] <= agg_id[:-1])
                         ):
                             raise _OutOfOrderSignal
                         target.feed(arrays, qty_e8)
+                        target.exponent_rows += n_exponent
 
                 if not _force_sorted:
                     try:
@@ -610,7 +643,7 @@ def reduce_zip(
 
                 if acc is None:
                     path_taken = "sorted"
-                    sorted_cols, rows_in, rows_ooo, dups_dropped = _load_sorted_cols(
+                    sorted_cols, rows_in, rows_ooo, dups_dropped, exponent_rows = _load_sorted_cols(
                         zf,
                         expected_entry,
                         header_present=header_present,
@@ -626,6 +659,7 @@ def reduce_zip(
                             target.feed(part, qty_e8)
 
                     acc = _drive_writer(tmp_parquet, source, gap_list_limit, _feed_sorted)
+                    acc.exponent_rows = exponent_rows
                 staged.append(tmp_parquet)
 
         with tmp_parquet.open("rb") as staged_fh:
@@ -660,6 +694,7 @@ def reduce_zip(
             "id_gap_list_truncated": acc.id_gap_list_truncated,
             "rows_outside_period": acc.rows_outside_period,
             "qty_e8_sum": acc.qty_e8_sum,
+            "exponent_rows": acc.exponent_rows,
             "trade_ids_sum": acc.trade_ids_sum,
             "columns": list(TRADE_COLUMNS),
             "output_name": parquet_name,
