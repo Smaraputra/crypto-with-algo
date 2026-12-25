@@ -11,7 +11,7 @@ Prerequisites: Node.js 18+, MongoDB 7+ (local or Atlas), and a Redis instance
 ```bash
 git clone https://github.com/Smaraputra/crypto-with-algo.git
 cd crypto-with-algo
-npm install
+npm ci --legacy-peer-deps
 cp .env.example .env.local   # then fill in your own values
 docker-compose up -d         # start local MongoDB (required for E2E)
 npm run dev
