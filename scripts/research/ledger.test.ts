@@ -4,8 +4,8 @@ import { LAB_FORWARD_V1_LOCK } from './lab-forward-v1';
 import { LEDGER, ledgerTotal } from './ledger';
 
 describe('ledger', () => {
-  it('returns the running total, 4537 after the horizon-zf1 measurement (0 trials)', () => {
-    expect(ledgerTotal()).toBe(4537);
+  it('returns the running total, 25760 after the December entry of the sandbox', () => {
+    expect(ledgerTotal()).toBe(25760);
   });
 
   it('counts Round 1 and Round 2 separately', () => {
@@ -35,6 +35,7 @@ describe('ledger', () => {
     expect(ledgerTotal('horizon-v1')).toBe(4536);
     expect(ledgerTotal('horizon-v1-flag')).toBe(4537);
     expect(ledgerTotal('horizon-zf1')).toBe(4537);
+    expect(ledgerTotal('sandbox-2026-12')).toBe(25760);
   });
 
   it('matches baseline trials to LAB_FORWARD_V1_LOCK.ledgerAfter', () => {

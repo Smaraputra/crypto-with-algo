@@ -215,6 +215,13 @@ export const LEDGER: readonly LedgerEntry[] = [
     source:
       'scripts/research/py/horizon/zf1/lock.py (study id horizon-zf1, 0 trials, a measurement, rule 14, signed by the owner 2026-12-21 on digest e852d1d9dc79de5c27485fb056bfec051706307c11c0743a76348bd055dced34, lock draft 30): whether the zero-fee account class on Lighter perpetuals is picked off by the faster premium class, measured on real fills of the public trade archive in two legs (M resting orders, T taker orders) over the 20 judged weeks 2026-02-09 to 2026-06-28, one read, PASS, FAIL or CANNOT BE DECIDED per leg against a line of 0.10 scaled bps a fill. No rule is traded, no return of a rule is computed, and the two verdicts are charged to neither the forward ceiling nor the sealed budget. No outcome unparks Lighter, starts a forward test or changes horizon-f1: each verdict is on file for a later owner decision. Registration anchor: scripts/research/py/records/horizon_zf1_registration.json.',
   },
+  {
+    id: 'sandbox-2026-12',
+    date: '2026-12-25',
+    trials: 21223,
+    source:
+      'scripts/research/py/sandbox/ (the research sandbox: history before 2025-01-01, exploration and no claim), the monthly entry of December 2026 in two parts. First, 6,695 configurations of kind trial (6,636) or control (59) in the run log of the research server, counted once per key by python -m sandbox.runlog charge --month 2026-12 on the log as read 2026-12-25 03:16:59 UTC (runs.jsonl sha256 26aad9ef521a51ed4f13e007017662dc3e2aa48eb09a406e279159bade43058f): X1 3,370, C1m 1,272, T1 675, AS1 425, XS2 329, SH1 287, AB1 195, K1 53, M1 52, PM1 13, TF1 7, PZ1 6, DR1 4, DR2 4, TF2 3. Second, 14,528 scores that two other sessions computed on stored sandbox results in the same month: 14,527 by a rule fixed before the numbers (owner 2026-12-24: "Count all 14,527 (Recommended)") and one more Sharpe ratio of TF1 found after it. This second part is an upper count, about 11 of every 13 are the same charged cells at another cost or window. Nine scans named no nominee, 0 of 5 sealed reads are spent. A configuration charged after this read enters the January entry.',
+  },
 ];
 
 /** Sum of trials over the ledger, or over the entries up to and including `throughId`. */

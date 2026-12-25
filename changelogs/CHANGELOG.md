@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed: the trial ledger carries the December entry of the research sandbox
+- **Entry:** `scripts/research/ledger.ts` gains `sandbox-2026-12` with 21,223 trials, the monthly entry of the sandbox search on history before 2025. 6,695 are charged configurations of its run log (`python -m sandbox.runlog charge --month 2026-12`, read 2026-12-25 03:16:59 UTC, no unfinished run, no bad line). 14,528 are scores that two other sessions computed on stored sandbox results, an upper count that the owner chose to count whole on 2026-12-24.
+- **Total:** from 4,537 to 25,760, with `LEDGER_TOTAL` in `src/content/research/catalog.ts` and the lab-counts route test. The home page and the research page show the new total after the next deploy. No catalog line pin moves (the entry stands last).
+- **No result changes:** nine scans named no nominee, 0 of 5 sealed reads are spent, no rule is validated.
+
 ### Changed: the Telegram signals say which levels are not traded
 - **Why:** the channel showed TP1 and TP2 and replied when one was touched, but no posting rule closes at them, so a touch read like a missed close (owner 2026-12-24).
 - **Texts:** `TP1 (not traded)` and `TP2 (not traded)` on a signal, the same mark on SL1 and SL2 of CONTROL, which has no stop, `Not traded, still open, time limit <time>` (a rule without a stop: `exits <time>`) at the end of a touch reply. A real stop and a real take-profit keep their lines.
