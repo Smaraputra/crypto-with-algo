@@ -16,7 +16,7 @@ export function HomePage() {
             A crypto market tracker with an open research lab
           </h1>
           <p className="hero-animate-subline mt-4 max-w-2xl text-base leading-relaxed text-ink-2 sm:text-lg">
-            Track live crypto prices, study a coin with its trading costs, and follow an open record of trading ideas tested on live data.
+            Track live crypto prices, study a coin on its chart, and follow an open record of trading ideas tested on live data.
           </p>
 
           <div className="hero-animate-ctas mt-8 flex flex-wrap items-center gap-4">
@@ -46,7 +46,7 @@ export function HomePage() {
             What you can do
           </h2>
           <p className="mt-2 text-base text-ink-2">
-            Practical tools built around real market data and neutral calculations.
+            A free account gives you the market pages, a portfolio, price alerts, and notes. The lab record needs no account.
           </p>
         </div>
 
@@ -57,13 +57,13 @@ export function HomePage() {
               Market and coin study
             </h3>
             <p className="mt-2 text-sm leading-relaxed text-ink-2">
-              Live prices and charts from Binance public market data, with structure overlays, moving averages, and multi-timeframe summaries.
+              Live prices and charts from Binance public market data, with structure overlays, moving averages, and drawing tools.
             </p>
             <div className="mt-6 border-t border-line pt-4">
               <ul className="space-y-1.5 text-sm text-ink-2">
                 <li>Live prices and charts with the 24-hour change</li>
                 <li>Structure overlays, 50-period moving average, and MACD</li>
-                <li>Estimated round-trip trading costs by hold length</li>
+                <li>Recent headlines for the coin you are looking at</li>
               </ul>
             </div>
           </div>
@@ -71,31 +71,38 @@ export function HomePage() {
           {/* Secondary feature highlight panel */}
           <div className="rounded-panel border border-line bg-card p-6 md:col-span-5 sm:p-8">
             <h3 className="text-lg font-semibold text-foreground">
-              Portfolio and journal
+              Portfolio and notes
             </h3>
             <p className="mt-2 text-sm leading-relaxed text-ink-2">
-              Holdings tracking with FIFO, LIFO, and HIFO cost basis calculations, CSV export, and a trade journal with mistake tags and plain text notes.
+              Holdings tracking with FIFO, LIFO, and HIFO cost basis calculations, CSV export, and plain text notes for your own research.
             </p>
             <div className="mt-6 border-t border-line pt-4">
               <ul className="space-y-1.5 text-sm text-ink-2">
                 <li>Cost basis tracking and CSV export of transactions</li>
-                <li>Trade logging with mistake tags and discipline reminders</li>
+                <li>Holdings and their value over time</li>
                 <li>Plain text research notes</li>
               </ul>
             </div>
           </div>
 
-          {/* Tools row */}
-          <div className="rounded-panel border border-line bg-card p-6 md:col-span-4">
+          {/* Smaller features row */}
+          <div className="rounded-panel border border-line bg-card p-6 md:col-span-6">
             <h3 className="text-base font-semibold text-foreground">
-              Cost Check
+              Lab record
             </h3>
             <p className="mt-1.5 text-sm leading-relaxed text-ink-2">
-              Calculate fees, slippage, and funding for your position size and hold length before you trade.
+              Every trading idea under test with its evidence so far, and the ones that failed.{' '}
+              <Link
+                href="/research/record"
+                className="font-medium text-foreground underline underline-offset-4 hover:text-foreground/80"
+              >
+                Read it without an account
+              </Link>
+              .
             </p>
           </div>
 
-          <div className="rounded-panel border border-line bg-card p-6 md:col-span-4">
+          <div className="rounded-panel border border-line bg-card p-6 md:col-span-6">
             <h3 className="text-base font-semibold text-foreground">
               Price alerts
             </h3>
@@ -103,16 +110,11 @@ export function HomePage() {
               Price and percent-move alerts shown in the app.
             </p>
           </div>
-
-          <div className="rounded-panel border border-line bg-card p-6 md:col-span-4">
-            <h3 className="text-base font-semibold text-foreground">
-              Backtest
-            </h3>
-            <p className="mt-1.5 text-sm leading-relaxed text-ink-2">
-              Test a price score configuration on stored history, with fees and a session breakdown.
-            </p>
-          </div>
         </div>
+
+        <p className="max-w-2xl text-sm leading-relaxed text-ink-2">
+          The site also has Cost Check for trading costs, a backtest, and a trade journal. Those run on the owner&apos;s account only, and a free account does not include them.
+        </p>
       </section>
 
       {/* Live BTC and ETH candles section */}
