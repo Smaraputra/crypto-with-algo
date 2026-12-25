@@ -1,10 +1,8 @@
 'use client';
 
 import React from 'react';
-import { useSignalLab } from '@/hooks/useSignalLab';
-import { useSignalLabV2 } from '@/hooks/useSignalLabV2';
-import { useSignalLabV3 } from '@/hooks/useSignalLabV3';
-import { useSignalLabV4 } from '@/hooks/useSignalLabV4';
+import { usePublicLabRecord } from '@/hooks/usePublicLabRecord';
+import type { LabVersion } from '@/lib/signals/lab/candidates';
 import { PageHeader } from '@/components/kit/PageHeader';
 import { Panel } from '@/components/kit/Panel';
 import { StateNotice } from '@/components/kit/StateNotice';
@@ -19,58 +17,19 @@ export interface LabRecordProps {
   className?: string;
 }
 
+/** What a reader should know about every idea of one lab version. */
+const VERSION_NOTES: Partial<Record<LabVersion, string>> = {
+  'lab-v2': 'An effect this small is unlikely to be confirmed within 24 months.',
+  'lab-v4': 'Lost money on historical data. Recorded forward anyway, so the outcome is public.',
+};
+
 export const LabRecord: React.FC<LabRecordProps> = ({ className }) => {
-  const labV1 = useSignalLab();
-  const labV2 = useSignalLabV2();
-  const labV3 = useSignalLabV3();
-  const labV4 = useSignalLabV4();
+  const { data, isLoading, isError, refetch } = usePublicLabRecord();
 
-  const labQueries = [
-    { key: 'lab-v1', query: labV1 },
-    { key: 'lab-v2', query: labV2 },
-    { key: 'lab-v3', query: labV3 },
-    { key: 'lab-v4', query: labV4 },
-  ];
-
-  const allHypotheses: HypothesisViewLike[] = [];
-
-  if (labV1.data?.hypotheses) {
-    allHypotheses.push(
-      ...labV1.data.hypotheses.map((h) => ({
-        ...h,
-        threshold: h.threshold ?? labV1.data?.threshold ?? 800,
-      }))
-    );
-  }
-
-  if (labV2.data?.hypotheses) {
-    allHypotheses.push(
-      ...labV2.data.hypotheses.map((h) => ({
-        ...h,
-        threshold: h.threshold ?? labV2.data?.threshold ?? 400,
-        note: 'An effect this small is unlikely to be confirmed within 24 months.',
-      }))
-    );
-  }
-
-  if (labV3.data?.hypotheses) {
-    allHypotheses.push(
-      ...labV3.data.hypotheses.map((h) => ({
-        ...h,
-        threshold: h.threshold ?? labV3.data?.threshold ?? 200,
-      }))
-    );
-  }
-
-  if (labV4.data?.hypotheses) {
-    allHypotheses.push(
-      ...labV4.data.hypotheses.map((h) => ({
-        ...h,
-        threshold: h.threshold ?? labV4.data?.threshold ?? 800,
-        note: 'Lost money on historical data. Recorded forward anyway, so the outcome is public.',
-      }))
-    );
-  }
+  const allHypotheses: HypothesisViewLike[] = (data?.hypotheses ?? []).map((h) => ({
+    ...h,
+    note: VERSION_NOTES[h.version],
+  }));
 
   const validatedHypotheses = allHypotheses.filter((h) => h.status === 'validated');
   const underTestHypotheses = allHypotheses.filter((h) => h.status === 'under_test');
@@ -86,12 +45,7 @@ export const LabRecord: React.FC<LabRecordProps> = ({ className }) => {
     'Every trading idea we test is written down before it runs, then judged on live prices only.' +
     (validatedCount > 0 ? ` ${validatedCount} validated.` : '');
 
-  const anyLoading = labQueries.some((q) => q.query.isLoading);
-  const errorQueries = labQueries.filter((q) => q.query.isError);
-  const allLoadedWithoutError = labQueries.every(
-    (q) => !q.query.isLoading && !q.query.isError
-  );
-  const isEmpty = allLoadedWithoutError && allHypotheses.length === 0;
+  const isEmpty = data !== undefined && allHypotheses.length === 0;
 
   return (
     <div className={className}>
@@ -104,27 +58,29 @@ export const LabRecord: React.FC<LabRecordProps> = ({ className }) => {
       <div className="grid grid-cols-1 lg:grid-cols-[1fr_1.6fr] lg:grid-rows-[auto_auto_auto_1fr] gap-6 items-start">
         {/* Summary */}
         <div className="order-1 lg:col-start-1 lg:row-start-1">
-          <LabSummary
-            isLoading={anyLoading}
-            counts={{
-              validated: validatedCount,
-              underTest: underTestCount,
-              rejected: rejectedCount,
-              notStarted: notStartedCount,
-            }}
-          />
+          {(isLoading || data) && (
+            <LabSummary
+              isLoading={isLoading}
+              counts={{
+                validated: validatedCount,
+                underTest: underTestCount,
+                rejected: rejectedCount,
+                notStarted: notStartedCount,
+              }}
+            />
+          )}
         </div>
 
         {/* Groups */}
         <div className="order-2 lg:col-start-2 lg:row-start-1 lg:row-span-4 space-y-4">
-          {anyLoading && (
+          {isLoading && (
             <StateNotice
               kind="loading"
               title="Loading the lab record."
             />
           )}
 
-          {errorQueries.length > 0 && (
+          {isError && (
             <StateNotice
               kind="error"
               title="The lab record did not load."
@@ -132,11 +88,7 @@ export const LabRecord: React.FC<LabRecordProps> = ({ className }) => {
               action={
                 <button
                   type="button"
-                  onClick={() => {
-                    for (const { query } of errorQueries) {
-                      query.refetch();
-                    }
-                  }}
+                  onClick={() => refetch()}
                   className="inline-flex items-center justify-center min-h-[44px] px-4 py-2 rounded-[12px] border border-edge bg-card text-foreground font-semibold text-[13px] hover:bg-muted focus-visible:outline focus-visible:outline-2 focus-visible:outline-ring cursor-pointer"
                 >
                   Try again
@@ -152,7 +104,7 @@ export const LabRecord: React.FC<LabRecordProps> = ({ className }) => {
             />
           )}
 
-          {!anyLoading && validatedHypotheses.length > 0 && (
+          {!isLoading && validatedHypotheses.length > 0 && (
             <Panel as="section" aria-labelledby="group-heading-validated" className="space-y-2">
               <div className="mb-2">
                 <h2 id="group-heading-validated" className="m-0 text-base font-normal">
@@ -165,7 +117,7 @@ export const LabRecord: React.FC<LabRecordProps> = ({ className }) => {
             </Panel>
           )}
 
-          {!anyLoading && underTestHypotheses.length > 0 && (
+          {!isLoading && underTestHypotheses.length > 0 && (
             <Panel as="section" aria-labelledby="group-heading-under-test" className="space-y-2">
               <div className="mb-2">
                 <h2 id="group-heading-under-test" className="m-0 text-base font-normal">
@@ -178,7 +130,7 @@ export const LabRecord: React.FC<LabRecordProps> = ({ className }) => {
             </Panel>
           )}
 
-          {!anyLoading && notStartedHypotheses.length > 0 && (
+          {!isLoading && notStartedHypotheses.length > 0 && (
             <Panel as="section" aria-labelledby="group-heading-not-started" className="space-y-2">
               <div className="mb-2">
                 <h2 id="group-heading-not-started" className="m-0 text-base font-normal">
@@ -191,7 +143,7 @@ export const LabRecord: React.FC<LabRecordProps> = ({ className }) => {
             </Panel>
           )}
 
-          {!anyLoading && notShownHypotheses.length > 0 && (
+          {!isLoading && notShownHypotheses.length > 0 && (
             <Panel as="section" aria-labelledby="group-heading-not-shown" className="space-y-2">
               <div className="mb-2">
                 <h2 id="group-heading-not-shown" className="m-0 text-base font-normal">
@@ -204,7 +156,7 @@ export const LabRecord: React.FC<LabRecordProps> = ({ className }) => {
             </Panel>
           )}
 
-          {!anyLoading && <RejectedRule />}
+          {!isLoading && <RejectedRule record={data?.rejectedRule ?? null} />}
         </div>
 
         {/* Price score */}

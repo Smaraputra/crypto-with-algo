@@ -24,8 +24,8 @@ test.describe('Marketing Pages', () => {
 
     await expect(page.getByRole('heading', { level: 2, name: 'Market and coins', exact: true })).toBeVisible();
     await expect(page.getByRole('heading', { level: 2, name: 'Research', exact: true })).toBeVisible();
-    await expect(page.getByRole('heading', { level: 2, name: 'Your trades', exact: true })).toBeVisible();
-    await expect(page.getByRole('heading', { level: 2, name: 'Tools', exact: true })).toBeVisible();
+    await expect(page.getByRole('heading', { level: 2, name: 'Your account', exact: true })).toBeVisible();
+    await expect(page.getByRole('heading', { level: 2, name: 'Private tools', exact: true })).toBeVisible();
 
     await expect(page.locator('body')).not.toHaveText(/guarantee|beat the market|win rate|tax/i);
   });
@@ -39,7 +39,7 @@ test.describe('Marketing Pages', () => {
     await expect(stepHeadings).toHaveCount(5);
     await expect(page.getByRole('heading', { level: 2, name: /1\.\s*Create an account/i })).toBeVisible();
     await expect(page.getByRole('heading', { level: 2, name: /2\.\s*Pick coins/i })).toBeVisible();
-    await expect(page.getByRole('heading', { level: 2, name: /3\.\s*Study a coin with its costs/i })).toBeVisible();
+    await expect(page.getByRole('heading', { level: 2, name: /3\.\s*Study a coin/i })).toBeVisible();
     await expect(page.getByRole('heading', { level: 2, name: /4\.\s*Record trades and notes/i })).toBeVisible();
     await expect(page.getByRole('heading', { level: 2, name: /5\.\s*Follow the lab's record/i })).toBeVisible();
 
@@ -56,6 +56,23 @@ test.describe('Marketing Pages', () => {
     await expect(page.getByRole('heading', { level: 2, name: 'Data and limits', exact: true })).toBeVisible();
 
     await expect(page.locator('body')).not.toHaveText(/guarantee|beat the market|win rate|tax/i);
+  });
+
+  test('the lab record opens without an account, and the research behind it does not', async ({ page, request }) => {
+    await page.goto('/how-it-works');
+    await page.getByRole('link', { name: 'lab record' }).click();
+    await page.waitForURL('**/research/record');
+    await expect(page.getByRole('heading', { level: 1, name: 'The lab record' })).toBeVisible();
+    await expect(page.getByRole('navigation', { name: 'Main' }).getByRole('link', { name: 'Features' })).toBeVisible();
+    await expect(page.getByRole('heading', { name: 'Relative value, 8 hours' })).toBeVisible({ timeout: 15000 });
+
+    const record = await request.get('/api/public/lab-record');
+    expect(record.status()).toBe(200);
+    expect(await record.text()).not.toMatch(/USDT|openTrades|positions|weights/);
+    expect((await request.get('/api/signals/lab-v4')).status()).toBe(401);
+
+    await page.goto('/research');
+    await page.waitForURL('**/login?callbackUrl=%2Fresearch');
   });
 
   test('Blog page renders h1, h2 empty state, honest title, and compliant copy', async ({ page }) => {

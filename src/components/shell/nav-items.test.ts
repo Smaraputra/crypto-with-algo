@@ -127,6 +127,7 @@ describe('visibleNavItems', () => {
   it('drops admin-only pages for a non-admin', () => {
     expect(visibleNavItems(PRIMARY_NAV_ITEMS, false).map((i) => i.label)).toEqual([
       'Market',
+      'Lab record',
       'Portfolio',
       'Notes',
       'Alerts',
@@ -137,6 +138,7 @@ describe('visibleNavItems', () => {
     ]);
     expect(visibleNavItems(PHONE_NAV_ITEMS, false).map((i) => i.label)).toEqual([
       'Market',
+      'Lab record',
       'Portfolio',
       'Notes',
     ]);
@@ -154,6 +156,16 @@ describe('visibleNavItems', () => {
     expect(visible[visible.indexOf(notes!) + 1].label).toBe('Alerts');
     expect(isNavActive('/journal/notes', notes!)).toBe(true);
     expect(isNavActive('/journal', notes!)).toBe(false);
+  });
+
+  it('swaps the admin-only Research for the open lab record in the same slot', () => {
+    const visible = visibleNavItems(PRIMARY_NAV_ITEMS, false);
+    const record = visible.find((i) => i.label === 'Lab record');
+    expect(record?.href).toBe('/research/record');
+    expect(visible.find((i) => i.label === 'Research')).toBeUndefined();
+    expect(visible[visible.indexOf(record!) - 1].label).toBe('Market');
+    expect(isNavActive('/research/record', record!)).toBe(true);
+    expect(isNavActive('/research', record!)).toBe(false);
   });
 
   it('keeps a page whose name shares a prefix with an admin page open', () => {

@@ -99,6 +99,21 @@ describe('middleware', () => {
     }
   );
 
+  it('allows the lab record without authentication', () => {
+    const res = middleware(makeRequest('/research/record'));
+    expect(res.status).toBe(200);
+    expect(res.headers.get('location')).toBeNull();
+  });
+
+  it.each(['/research', '/research/score', '/research/lab-v4', '/research/recordx', '/research/record/x'])(
+    'still sends a signed-out visitor from %s to /login',
+    (path) => {
+      const res = middleware(makeRequest(path));
+      expect(res.status).toBe(307);
+      expect(new URL(res.headers.get('location')!).pathname).toBe('/login');
+    }
+  );
+
   it('redirects unauthenticated users from /consent to /login', () => {
     const res = middleware(makeRequest('/consent'));
     expect(res.status).toBe(307);

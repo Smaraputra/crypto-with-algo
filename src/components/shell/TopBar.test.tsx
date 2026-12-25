@@ -63,6 +63,7 @@ describe('TopBar', () => {
     const alerts = screen.getByRole('link', { name: 'Alerts' });
     expect(alerts).toHaveAttribute('href', '/alerts');
 
+    expect(screen.getByRole('link', { name: 'Lab record' })).toHaveAttribute('href', '/research/record');
     expect(screen.queryByRole('link', { name: 'Research' })).not.toBeInTheDocument();
     expect(screen.queryByRole('link', { name: 'Signals' })).not.toBeInTheDocument();
     expect(screen.queryByRole('link', { name: 'Lab' })).not.toBeInTheDocument();
