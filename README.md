@@ -1,272 +1,102 @@
-<div align="center">
-
-<img src="public/logo.png" alt="CryptoWithAlgo" width="96" height="96" />
-
 # CryptoWithAlgo
 
-**Algorithmic crypto intelligence.** Track cryptocurrency portfolios with live Binance data,
-interactive technical charts, risk analytics, a multi-indicator signal engine, strategy
-backtesting, and intelligent price alerts, all in one self-hostable dashboard. No exchange
-API keys required for market data.
+CryptoWithAlgo is a crypto market tracker and trading research app that I build and run alone. I use the research side to answer one question about every trading idea. After trading costs, does it still make money on prices it was not built on?
 
-[Live Demo](https://cryptowithalgo.com) &nbsp;&middot;&nbsp; [Features](#features) &nbsp;&middot;&nbsp; [Screenshots](#screenshots) &nbsp;&middot;&nbsp; [Tech Stack](#tech-stack) &nbsp;&middot;&nbsp; [Quick Start](#quick-start) &nbsp;&middot;&nbsp; [Documentation](#documentation) &nbsp;&middot;&nbsp; [License](#license)
+So far no idea has passed all of its tests. The code, the rules and the results, including the failures, are in this repository.
 
-![Version](https://img.shields.io/badge/version-1.0.0-0ecb81?style=flat-square)
-![License](https://img.shields.io/badge/license-MIT-f0b90b?style=flat-square)
-![CI](https://img.shields.io/github/actions/workflow/status/Smaraputra/crypto-with-algo/ci.yml?branch=main&style=flat-square&label=CI)
-![Next.js](https://img.shields.io/badge/Next.js-16-000000?style=flat-square&logo=nextdotjs)
-![TypeScript](https://img.shields.io/badge/TypeScript-5-3178C6?style=flat-square&logo=typescript&logoColor=white)
-![MongoDB](https://img.shields.io/badge/MongoDB-7-47A248?style=flat-square&logo=mongodb&logoColor=white)
-![Tests](https://img.shields.io/badge/tests-passing-0ecb81?style=flat-square)
-![GitHub stars](https://img.shields.io/github/stars/Smaraputra/crypto-with-algo?style=flat-square)
+![The research record page, showing 0 validated ideas and the evidence collected for each idea still under test](assets/screenshots/lab-record.png)
 
-<img src="assets/screenshots/dashboard.png" alt="CryptoWithAlgo dashboard" width="100%" />
+[Live site](https://cryptowithalgo.com) | [Case study](https://agungsmaraputra.com/projects/cryptowithalgo) | [Every study](src/content/research/catalog.ts) | [Result files](scripts/research/py/records)
 
-</div>
+## One idea, from start to finish
 
-## Table of Contents
+On Lighter, a crypto futures exchange, a sharp fall can force traders with borrowed money to sell. The idea was to buy five minutes after a burst of forced selling ends and hold for about two hours.
 
-- [About](#about)
-- [Features](#features)
-- [Screenshots](#screenshots)
-- [Tech Stack](#tech-stack)
-- [Quick Start](#quick-start)
-- [Configuration](#configuration)
-- [Development](#development)
-- [Deployment](#deployment)
-- [Documentation](#documentation)
-- [Project Status](#project-status)
-- [Conventions](#conventions)
-- [Contributing](#contributing)
-- [Disclaimer](#disclaimer)
-- [License](#license)
+1. I wrote down six versions of the rule and what each one had to reach, then ran them on prices from February 2025 to June 2026. One of the six passed. It averaged +0.20% a trade, with each day counted equally. That is after the gap between buy and sell prices, a half-second delay on every order, and the funding payments futures traders make to each other. The account type I tested pays no trading fee on Lighter.
+2. One winner out of six can be luck, so I tested that version again on July to October 2026, months the first test did not use. I fixed the [conditions](scripts/research/py/horizon/l1c/lock.py) before looking at them.
+3. The average fell to +0.10%. With that few trades the true average could be as low as -0.13%, and I had required that low end to stay above +0.013%. The idea [failed](scripts/research/py/records/horizon_l1c_result.json), and I closed it.
 
-## About
+The second test had only 72 days with trades, so it does not prove the idea wrong. It means there is not enough evidence to put money on it.
 
-CryptoWithAlgo is a real-time cryptocurrency portfolio tracker and analysis dashboard built
-with Next.js 16. It combines live Binance market data, interactive trading charts, a
-multi-indicator signal engine, a strategy backtester, a trading journal, and configurable
-price alerts in a single, self-hostable application. It is aimed at traders and developers
-who want an all-in-one, open-source alternative to scattered tools, with no exchange API
-keys required to view market data.
+## How I keep the tests honest
 
-## Features
+- I commit the hypothesis, the number of variations and the pass mark before a study runs. The newer Python studies also store a hash of their own code and refuse to run if it has changed.
+- One [ledger](scripts/research/ledger.ts) counts every configuration tried, across the TypeScript and Python studies. The more you try, the better the luckiest one looks, so I use the [deflated Sharpe ratio](src/lib/stats/deflated-sharpe.ts), a score that gets stricter as the number of attempts grows.
+- The [data loader](scripts/research/load-dataset.ts) holds back the most recent period unless a study is allowed to open it. A test fails if a TypeScript file outside a short approved list reads the raw data directly.
+- The backtester charges [fees, slippage](src/lib/backtest/cost-model.ts) and [funding](src/lib/backtest/funding.ts). It can also run a [random strategy](src/lib/backtest/random-entry-benchmark.ts) that trades about as often as the real one, to show what luck alone would earn.
+- Some ideas are also tracked on live prices, with the pass mark set before the tracking began. The screenshot above shows them.
 
-- Real-time market data: live prices and updates via Binance WebSocket streams
-- Interactive charts: KlineCharts v10 with technical indicators and multiple timeframes
-- Portfolio management: holdings, transactions, cost basis, and realized/unrealized P&L
-- Trading signals: multi-indicator signal engine with per-strategy differentiation and sentiment input
-- Backtesting: test strategies against historical data with position sizing and performance metrics
-- Trading journal: log trades with tags, notes, and performance analytics
-- Analytics: daily snapshots, risk metrics, and tax reporting (FIFO, LIFO, HIFO)
-- Price alerts: configurable, recurring alerts evaluated by a scheduled worker
-- Research and sentiment: market research notes, Fear and Greed Index, and a crypto news feed
+I tested the app's own price score as well. It did not beat chance after costs in any of four studies, so the app labels it as having no edge.
 
-## Screenshots
+## What is in the app
 
-<table>
-  <tr>
-    <td width="50%"><img src="assets/screenshots/signals.png" alt="Multi-indicator trading signals" /><br/><sub>Multi-indicator trading signals</sub></td>
-    <td width="50%"><img src="assets/screenshots/backtest.png" alt="Strategy backtesting" /><br/><sub>Strategy backtesting</sub></td>
-  </tr>
-  <tr>
-    <td><img src="assets/screenshots/analytics.png" alt="Portfolio analytics" /><br/><sub>Portfolio analytics</sub></td>
-    <td><img src="assets/screenshots/portfolio.png" alt="Holdings and P&L" /><br/><sub>Holdings and P&amp;L</sub></td>
-  </tr>
-</table>
+Anyone with an account can use live Binance prices and charts, a portfolio with cost basis (FIFO, LIFO and HIFO), price alerts and notes.
 
-## Tech Stack
+The research record, backtester, cost calculator, trade journal and paper trading pages are limited to my account on the live site. To see them, run the app yourself with your own email as `ADMIN_EMAIL`.
 
-| Area | Technology |
-|------|------------|
-| Framework | Next.js 16 (App Router, React 19, TypeScript) |
-| Authentication | NextAuth.js v5 (credentials, Google, GitHub) |
-| Database | MongoDB 7 (Mongoose ODM) |
-| Cache | Redis 7 via ioredis (market-data and rate-limit caching) |
-| State | Zustand (client), TanStack React Query (server) |
-| Charts | KlineCharts v10 |
-| UI | shadcn/ui (New York style), Tailwind CSS v4 |
-| Validation | Zod v4 |
-| Real-time | Binance WebSocket streams |
-| Testing | Vitest, Testing Library, and Playwright |
+Behind the pages:
 
-## Quick Start
+- Scheduled jobs collect candles, funding rates and futures data into MongoDB, score ten markets, and grade each past score by what the price did next. Every score carries the version of the formula that made it, so a new formula never rewrites old scores.
+- Recorders save live order books, trades and forced sales for later studies.
+- The server relays the Binance price streams, so the browser never connects to Binance directly.
+- A paper trading engine runs rules against live order books. It places no orders and holds no exchange keys.
 
-### Prerequisites
+## Built with
 
-- Node.js 18 or newer
-- MongoDB 7 or newer (local or Atlas)
-- Redis (local or hosted)
-- Docker and Docker Compose (for local MongoDB and Redis)
+| Part | Tools |
+|:--|:--|
+| App | Next.js (App Router), React, TypeScript, Tailwind CSS, shadcn/ui |
+| Data | MongoDB with Mongoose, Redis, Binance REST and WebSocket feeds |
+| Charts | KlineCharts, Recharts, Three.js on the home page |
+| Research | TypeScript and Python |
+| Tests | Vitest, Testing Library, Playwright, pytest |
+| Hosting | Docker Compose and Caddy on my own server, GitHub Actions |
 
-### Installation
+Pull requests run lint, type checks, unit tests and end-to-end tests against a production build. A merge to `main` deploys to the server.
+
+## Run it locally
+
+You need Node.js 20.19 or newer, and Docker for MongoDB and Redis.
 
 ```bash
-# Clone and install
 git clone https://github.com/Smaraputra/crypto-with-algo.git
 cd crypto-with-algo
-npm install
-
-# Configure environment (fill in MONGODB_URI, REDIS_URL, NEXTAUTH_SECRET, and optionally OAuth)
+npm ci --legacy-peer-deps
 cp .env.example .env.local
+docker compose up -d
+```
 
-# Start MongoDB and Redis
-docker-compose up -d
+In `.env.local`, set these values:
 
-# Optionally seed a demo account and sample data (set SEED_EMAIL and SEED_PASSWORD first)
+| Variable | Value |
+|:--|:--|
+| `NEXTAUTH_SECRET` | The output of `openssl rand -base64 32` |
+| `SEED_EMAIL`, `SEED_PASSWORD` | The login for your demo account |
+| `ADMIN_EMAIL` | The same email, to open the research pages |
+
+Then create the demo account and start the app:
+
+```bash
 npm run seed
-
-# Run the dev server
 npm run dev
 ```
 
-The application is then available at [http://localhost:3000](http://localhost:3000). Account
-sign-up is gated by `ALLOW_REGISTRATION=true` (disabled by default); enable it to create your
-first account, or sign in with the seeded demo account.
+Open http://localhost:3000, sign in with the demo account and accept the terms. Market data needs no exchange key. Binance refuses requests from some places, including many US addresses, so you may need to point `BINANCE_API_URL` at an address you can reach. [.env.example](.env.example) explains the other settings.
 
-## Configuration
+## Folders
 
-The application is configured via environment variables. Copy `.env.example` to `.env.local`
-and fill in the values. The most important variables are listed below.
+| Path | What is there |
+|:--|:--|
+| `src/app`, `src/components` | Pages, API routes and interface |
+| `src/lib` | Backtester, cost model, scoring, statistics, paper trading |
+| `scripts/research` | The studies, their rules and their results |
+| `scripts/ops` | Data collection, recorders and the paper trading service |
+| `e2e` | End-to-end tests |
 
-| Variable | Required | Description |
-|----------|----------|-------------|
-| `MONGODB_URI` | Yes | MongoDB connection string |
-| `REDIS_URL` | Yes | Redis connection string (for example `redis://localhost:6379`) |
-| `NEXTAUTH_SECRET` | Yes | NextAuth session and JWT secret |
-| `NEXTAUTH_URL` | Yes | Base URL of the app (for example `http://localhost:3000`) |
-| `BINANCE_API_URL` | Yes | Binance REST endpoint (configurable for proxy or geo-restrictions) |
-| `BINANCE_WS_URL` | No | Server-side Binance WebSocket base for the `/api/stream` relay (default `wss://stream.binance.com:9443`). The browser never connects to Binance directly |
-| `GOOGLE_CLIENT_ID`, `GOOGLE_CLIENT_SECRET` | No | Google OAuth |
-| `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` | No | GitHub OAuth |
-| `CRYPTOPANIC_API_TOKEN` | No | News feed source |
-| `CRON_SECRET` | Production | Bearer token for the cron alert and optimization endpoints |
-| `ALLOW_REGISTRATION` | No | Set to `true` to enable account sign-up |
+## Not financial advice
 
-Generate a value for `NEXTAUTH_SECRET` with:
-
-```bash
-node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"
-```
-
-<details>
-<summary>Full environment variable reference</summary>
-
-See [`.env.example`](.env.example) for the complete, commented list, including SMTP
-(MailerSend), Cloudflare Turnstile, seed-script, and Binance Futures variables.
-
-</details>
-
-> Note on Binance: the REST API returns HTTP 403 from some regions, including many US IP
-> addresses. If you encounter this, point `BINANCE_API_URL` at a permitted endpoint or proxy.
-
-## Development
-
-| Script | Description |
-|--------|-------------|
-| `npm run dev` | Start the development server (port 3000). |
-| `npm run build` | Create a production build. |
-| `npm start` | Run the production server. |
-| `npm run lint` | Run ESLint. |
-| `npm run typecheck` | Run the TypeScript compiler with no emit. |
-| `npm run test` | Run the Vitest unit tests. |
-| `npm run test:watch` | Run unit tests in watch mode. |
-| `npm run test:coverage` | Run unit tests with coverage. |
-| `npm run test:e2e` | Run the Playwright end-to-end tests. |
-| `npm run seed` | Seed demo data. |
-
-End-to-end tests require MongoDB running (`docker-compose up -d`).
-
-<details>
-<summary>Port configuration (dev, production, E2E)</summary>
-
-The app uses separate ports per environment to avoid conflicts:
-
-| Environment | Port | Variable | Usage |
-|-------------|------|----------|-------|
-| Development | 3000 | `PORT` | `npm run dev` |
-| Production | Configurable | `PORT` | `PORT=3002 npm start` |
-| E2E tests | 3300 | `TEST_PORT` | `npm run test:e2e` |
-
-On VPS deployments with multiple sites, each app runs on a different internal port and Caddy
-routes traffic by domain. E2E tests use an isolated port so they do not collide with a
-running dev server. See [VPS-DEPLOYMENT.md](VPS-DEPLOYMENT.md).
-
-</details>
-
-<details>
-<summary>Project structure</summary>
-
-```
-src/
-  app/          Next.js App Router (auth, dashboard, marketing, api)
-  components/   React components (ui, chart, journal, backtest, analytics, marketing)
-  hooks/        Custom React hooks (WebSocket, market data, queries)
-  lib/          Server utilities (models, indicators, backtest, signals, db, auth)
-  stores/       Zustand stores
-  types/        TypeScript type definitions
-e2e/            Playwright end-to-end tests
-docker/         Production Docker, Caddy, and cron configuration
-```
-
-</details>
-
-## Deployment
-
-| Option | Notes |
-|--------|-------|
-| VPS (multi-site) | Caddy reverse proxy with automatic HTTPS, plus PM2. See [VPS-DEPLOYMENT.md](VPS-DEPLOYMENT.md). |
-| Docker | `docker-compose up -d` for the full stack (Next.js, MongoDB, Redis). |
-| Vercel | `vercel deploy`, with MongoDB and Redis provided as managed services. |
-
-Continuous deployment is handled by a GitHub Actions workflow that runs on pushes to `main`:
-it connects to the server over SSH, pulls the latest code, rebuilds and restarts the
-containers, and prunes unused images.
-
-## Documentation
-
-- [PROJECT.md](PROJECT.md): feature and architecture overview
-- [docs/TECHNICAL.md](docs/TECHNICAL.md): detailed technical architecture
-- [VPS-DEPLOYMENT.md](VPS-DEPLOYMENT.md): VPS multi-site deployment guide
-- [changelogs/CHANGELOG.md](changelogs/CHANGELOG.md): version history
-- [CONTRIBUTING.md](CONTRIBUTING.md): development workflow and conventions
-- [SECURITY.md](SECURITY.md): vulnerability reporting policy
-
-## Project Status
-
-Version 1.0.0, feature-complete across the planned build phases, backed by 270+ unit test
-files plus a Playwright end-to-end suite. See [changelogs/CHANGELOG.md](changelogs/CHANGELOG.md)
-for release history.
-
-## Conventions
-
-- Commit messages follow Conventional Commits, for example `feat(signals): add per-style differentiation`.
-- Allowed commit types are `feat`, `fix`, `refactor`, `test`, `chore`, and `docs`.
-- Tests live alongside source files (`src/lib/utils.ts` and `src/lib/utils.test.ts`).
-- Prices are rendered in a monospace, tabular font.
-- Theme colors: bullish green (`#0ecb81`), bearish red (`#f6465d`), accent yellow (`#f0b90b`).
-
-## Contributing
-
-Contributions are welcome. Please read [CONTRIBUTING.md](CONTRIBUTING.md) for local setup,
-the required checks (lint, typecheck, test, build, and E2E), and the Conventional Commits
-convention. By participating, you agree to the [Code of Conduct](CODE_OF_CONDUCT.md).
-
-## Disclaimer
-
-This is an educational and portfolio project. It is not financial advice. The market data,
-signals, backtests, and analytics provided are for informational purposes only and may be
-inaccurate, delayed, or incomplete. Cryptocurrency trading carries significant risk. Do your
-own research and never trade based solely on this software. The software is provided "as is",
-without warranty of any kind; the author accepts no liability for any losses incurred.
+This is a personal research project, and nothing in it is a recommendation to trade. The software comes as is, without warranty.
 
 ## License
 
-Distributed under the MIT License. See [LICENSE](LICENSE).
-
-## Acknowledgments
-
-- Binance for market data
-- KlineCharts for the charting library
-- shadcn/ui for UI components
-- Next.js and the React ecosystem
+[MIT](LICENSE). To report a security problem, see [SECURITY.md](SECURITY.md).

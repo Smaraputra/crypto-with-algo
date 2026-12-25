@@ -397,7 +397,7 @@ async function main() {
   const hashedPassword = await bcrypt.hash(demoPassword, 10);
   const user = await User.findOneAndUpdate(
     { email: demoEmail },
-    { name: DEMO_NAME, email: demoEmail, password: hashedPassword },
+    { name: DEMO_NAME, email: demoEmail, password: hashedPassword, emailVerified: new Date() },
     { upsert: true, returnDocument: 'after' }
   );
   const userId = user._id.toString();
