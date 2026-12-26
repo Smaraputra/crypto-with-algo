@@ -2007,6 +2007,14 @@ def test_example_command(tmp_path: Path) -> None:
     assert len(lines) == 326
     assert all(ln.startswith(EXAMPLE_PREFIX) for ln in lines)
     assert lines[-1] == f"{EXAMPLE_PREFIX}STEP_M_DONE 0"
+    # The example shows a mean from one order on: 1 to 99 filled orders and none of the group late give three numbers.
+    small = [
+        filled_line.split(" before ")[1]
+        for filled_line, kinds_line in zip(lines[1:-1:4], lines[4:-1:4], strict=True)
+        if 0 < int(filled_line.split(" filled ")[1].split(" ")[0]) < 100 and kinds_line.endswith(" late 0")
+    ]
+    assert small
+    assert not any("few" in means for means in small)
     start_lines = starts_path.read_text(encoding="ascii").splitlines()
     assert len(start_lines) == 1
     assert json.loads(start_lines[0])["part"] == "EXAMPLE"
