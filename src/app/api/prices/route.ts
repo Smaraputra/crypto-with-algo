@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { fetchTickers } from '@/lib/binance';
-import { cachedFetch } from '@/lib/redis';
 import { createRateLimiter, rateLimit } from '@/lib/rate-limit';
+import { sharedCachedFetch } from '@/lib/shared-fetch';
 
 const TOP_SYMBOLS = [
   'BTCUSDT', 'ETHUSDT', 'BNBUSDT', 'SOLUSDT', 'XRPUSDT',
@@ -9,13 +9,13 @@ const TOP_SYMBOLS = [
   'MATICUSDT', 'UNIUSDT', 'LTCUSDT', 'ATOMUSDT', 'NEARUSDT',
 ];
 
-const limiter = createRateLimiter(30, 60);
+const limiter = createRateLimiter('prices', 30, 60);
 
 export async function GET(req: NextRequest) {
   const limited = await rateLimit(req, limiter);
   if (limited) return limited;
   try {
-    const tickers = await cachedFetch('tickers:top', async () => {
+    const tickers = await sharedCachedFetch('tickers:top', async () => {
       const all = await fetchTickers();
       return all.filter((t) => TOP_SYMBOLS.includes(t.symbol));
     }, 30);

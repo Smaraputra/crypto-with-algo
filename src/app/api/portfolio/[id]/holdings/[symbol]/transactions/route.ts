@@ -4,16 +4,10 @@ import { auth } from '@/lib/auth';
 import { connectDB } from '@/lib/mongodb';
 import { Portfolio } from '@/lib/models/portfolio';
 import { calculateHoldingState } from '@/lib/portfolio-utils';
+import { transactionFields, transactionLimitError } from '@/lib/portfolio-input';
 import { authenticatedLimiter, rateLimitUser } from '@/lib/rate-limit';
 
-const transactionSchema = z.object({
-  type: z.enum(['buy', 'sell']),
-  quantity: z.number().positive(),
-  price: z.number().nonnegative(),
-  date: z.string().optional(),
-  notes: z.string().optional(),
-  fee: z.number().nonnegative().optional(),
-});
+const transactionSchema = z.object(transactionFields);
 
 export async function GET(
   _req: NextRequest,
@@ -91,6 +85,11 @@ export async function POST(
 
   if (!holding) {
     return NextResponse.json({ error: 'Holding not found' }, { status: 404 });
+  }
+
+  const limitError = transactionLimitError(portfolio.holdings);
+  if (limitError) {
+    return NextResponse.json({ error: limitError }, { status: 400 });
   }
 
   const { type, quantity, price, date, notes, fee } = parsed.data;

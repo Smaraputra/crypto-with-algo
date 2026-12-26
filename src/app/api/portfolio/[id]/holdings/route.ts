@@ -4,18 +4,19 @@ import { auth } from '@/lib/auth';
 import { connectDB } from '@/lib/mongodb';
 import { Portfolio } from '@/lib/models/portfolio';
 import { calculateHoldingState } from '@/lib/portfolio-utils';
+import {
+  MAX_HOLDINGS_PER_PORTFOLIO,
+  transactionFields,
+  transactionLimitError,
+} from '@/lib/portfolio-input';
 import { authenticatedLimiter, rateLimitUser } from '@/lib/rate-limit';
+import { spotSymbolSchema } from '@/lib/symbol-input';
 
 const addHoldingSchema = z.object({
-  symbol: z.string().min(1),
-  baseAsset: z.string().min(1),
-  quoteAsset: z.string().min(1),
-  type: z.enum(['buy', 'sell']),
-  quantity: z.number().positive(),
-  price: z.number().nonnegative(),
-  date: z.string().optional(),
-  notes: z.string().optional(),
-  fee: z.number().nonnegative().optional(),
+  symbol: spotSymbolSchema,
+  baseAsset: z.string().min(1).max(30),
+  quoteAsset: z.string().min(1).max(30),
+  ...transactionFields,
 });
 
 export async function POST(
@@ -56,6 +57,11 @@ export async function POST(
     return NextResponse.json({ error: 'Portfolio not found' }, { status: 404 });
   }
 
+  const limitError = transactionLimitError(portfolio.holdings);
+  if (limitError) {
+    return NextResponse.json({ error: limitError }, { status: 400 });
+  }
+
   const { symbol, baseAsset, quoteAsset, type, quantity, price, date, notes, fee } = parsed.data;
   const transaction = {
     type,
@@ -83,6 +89,12 @@ export async function POST(
     if (type === 'sell') {
       return NextResponse.json(
         { error: 'Cannot sell an asset you do not hold' },
+        { status: 400 }
+      );
+    }
+    if (portfolio.holdings.length >= MAX_HOLDINGS_PER_PORTFOLIO) {
+      return NextResponse.json(
+        { error: `Maximum of ${MAX_HOLDINGS_PER_PORTFOLIO} holdings per portfolio` },
         { status: 400 }
       );
     }

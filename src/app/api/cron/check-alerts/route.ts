@@ -1,9 +1,9 @@
+import { isObjectIdOrHexString } from 'mongoose';
 import { NextRequest, NextResponse } from 'next/server';
 import { connectDB } from '@/lib/mongodb';
 import { Alert, type IAlert } from '@/lib/models/alert';
-import { Portfolio } from '@/lib/models/portfolio';
-import { fetchTickerPrices } from '@/lib/binance';
-import { cachedFetch } from '@/lib/redis';
+import { Portfolio, type IPortfolio } from '@/lib/models/portfolio';
+import { getSpotPrices } from '@/lib/spot-prices';
 import { verifyCronSecret } from '@/lib/cron-auth';
 import { withJobRun } from '@/lib/job-run';
 
@@ -13,10 +13,28 @@ function isWithinCooldown(alert: IAlert): boolean {
   return Date.now() - new Date(alert.lastTriggeredAt).getTime() < cooldownMs;
 }
 
-async function getPrices(symbols: string[]): Promise<Record<string, number>> {
-  if (symbols.length === 0) return {};
-  const cacheKey = `cron:prices:${symbols.sort().join(',')}`;
-  return cachedFetch(cacheKey, () => fetchTickerPrices(symbols), 30);
+type AlertPortfolio = Pick<IPortfolio, 'userId'> & {
+  _id: unknown;
+  holdings: Array<Pick<IPortfolio['holdings'][number], 'symbol' | 'quantity' | 'avgBuyPrice'>>;
+};
+type PortfolioMap = Map<string, AlertPortfolio>;
+
+/** The portfolios that the alerts name. A malformed id would fail the query for every alert. */
+async function loadPortfolios(alerts: IAlert[]): Promise<PortfolioMap> {
+  const ids = [
+    ...new Set(alerts.map((a) => a.portfolioId).filter((id) => isObjectIdOrHexString(id))),
+  ];
+  if (ids.length === 0) return new Map();
+  const portfolios = await Portfolio.find({ _id: { $in: ids } })
+    .select('userId holdings.symbol holdings.quantity holdings.avgBuyPrice')
+    .lean<AlertPortfolio[]>();
+  return new Map(portfolios.map((p) => [String(p._id), p]));
+}
+
+/** The alert's portfolio, only when the same user owns both. */
+function ownPortfolio(alert: IAlert, portfolios: PortfolioMap): AlertPortfolio | null {
+  const portfolio = portfolios.get(alert.portfolioId ?? '');
+  return portfolio && portfolio.userId === alert.userId ? portfolio : null;
 }
 
 async function evaluatePriceAlerts(
@@ -70,24 +88,26 @@ async function evaluatePriceAlerts(
 
 async function evaluatePortfolioAlerts(
   alerts: IAlert[],
+  portfolios: PortfolioMap,
   prices: Record<string, number>
 ): Promise<IAlert[]> {
   const triggered: IAlert[] = [];
   const now = new Date();
 
-  const portfolioIds = [...new Set(alerts.map((a) => a.portfolioId).filter(Boolean))];
-  const portfolios = await Portfolio.find({ _id: { $in: portfolioIds } });
-  const portfolioMap = new Map(portfolios.map((p) => [p._id.toString(), p]));
-
   for (const alert of alerts) {
-    const portfolio = portfolioMap.get(alert.portfolioId ?? '');
+    const portfolio = ownPortfolio(alert, portfolios);
     if (!portfolio) continue;
 
+    // Without a price for every coin the total is only a lower bound: enough to
+    // say that it is above a target, and never that it is below one.
     let totalValue = 0;
+    let complete = true;
     for (const holding of portfolio.holdings) {
       const holdingPrice = prices[holding.symbol];
       if (holdingPrice !== undefined) {
         totalValue += holding.quantity * holdingPrice;
+      } else if (holding.quantity > 0) {
+        complete = false;
       }
     }
 
@@ -102,7 +122,7 @@ async function evaluatePortfolioAlerts(
       alert.type === 'portfolio_value_below' &&
       alert.targetPrice !== null
     ) {
-      shouldTrigger = totalValue <= alert.targetPrice;
+      shouldTrigger = complete && totalValue <= alert.targetPrice;
     }
 
     if (!shouldTrigger) continue;
@@ -127,17 +147,14 @@ async function evaluatePortfolioAlerts(
 
 async function evaluateHoldingAlerts(
   alerts: IAlert[],
+  portfolios: PortfolioMap,
   prices: Record<string, number>
 ): Promise<IAlert[]> {
   const triggered: IAlert[] = [];
   const now = new Date();
 
-  const portfolioIds = [...new Set(alerts.map((a) => a.portfolioId).filter(Boolean))];
-  const portfolios = await Portfolio.find({ _id: { $in: portfolioIds } });
-  const portfolioMap = new Map(portfolios.map((p) => [p._id.toString(), p]));
-
   for (const alert of alerts) {
-    const portfolio = portfolioMap.get(alert.portfolioId ?? '');
+    const portfolio = ownPortfolio(alert, portfolios);
     if (!portfolio) continue;
 
     const holding = portfolio.holdings.find(
@@ -199,35 +216,15 @@ async function handler(req: NextRequest) {
   for (const a of priceAlerts) {
     if (a.symbol) allSymbols.add(a.symbol);
   }
-  // For portfolio/holding alerts, we need to fetch portfolio holdings' symbols
-  const portfolioIds = [
-    ...new Set(
-      [...portfolioAlerts, ...holdingAlerts]
-        .map((a) => a.portfolioId)
-        .filter(Boolean)
-    ),
-  ];
-
-  let portfolioSymbols: string[] = [];
-  if (portfolioIds.length > 0) {
-    const portfolios = await Portfolio.find({ _id: { $in: portfolioIds } });
-    for (const p of portfolios) {
-      for (const h of p.holdings) {
-        allSymbols.add(h.symbol);
-      }
-    }
-    portfolioSymbols = portfolios.flatMap((p) =>
-      p.holdings.map((h: { symbol: string }) => h.symbol)
-    );
+  const portfolios = await loadPortfolios([...portfolioAlerts, ...holdingAlerts]);
+  for (const p of portfolios.values()) {
+    for (const h of p.holdings) allSymbols.add(h.symbol);
   }
-  // Also add holding alert symbols
   for (const a of holdingAlerts) {
     if (a.symbol) allSymbols.add(a.symbol);
   }
 
-  void portfolioSymbols; // collected via allSymbols
-
-  const prices = await getPrices([...allSymbols]);
+  const prices = await getSpotPrices([...allSymbols]);
 
   const allTriggered: IAlert[] = [];
 
@@ -237,12 +234,12 @@ async function handler(req: NextRequest) {
   }
 
   if (portfolioAlerts.length > 0) {
-    const t = await evaluatePortfolioAlerts(portfolioAlerts, prices);
+    const t = await evaluatePortfolioAlerts(portfolioAlerts, portfolios, prices);
     allTriggered.push(...t);
   }
 
   if (holdingAlerts.length > 0) {
-    const t = await evaluateHoldingAlerts(holdingAlerts, prices);
+    const t = await evaluateHoldingAlerts(holdingAlerts, portfolios, prices);
     allTriggered.push(...t);
   }
 
@@ -252,6 +249,6 @@ async function handler(req: NextRequest) {
   });
 }
 
-// The handler body is unchanged; the wrapper only records that the run
-// happened and what it returned. A 401 writes nothing.
+// The wrapper only records that the run happened and what it returned.
+// A 401 writes nothing.
 export const GET = withJobRun('check-alerts', handler);

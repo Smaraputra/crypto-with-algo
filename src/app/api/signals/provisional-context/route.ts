@@ -45,7 +45,7 @@ import type { HtfContext, SentimentData } from '@/types/signal';
  *   not synced yet the response says so instead of fetching it.
  */
 
-const limiter = createRateLimiter(30, 60);
+const limiter = createRateLimiter('provisional-context', 30, 60);
 
 const FEAR_GREED_CACHE_KEY = 'provisional:fear-greed';
 const FEAR_GREED_TTL_SECONDS = 300;

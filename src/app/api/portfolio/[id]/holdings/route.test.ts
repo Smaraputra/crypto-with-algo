@@ -19,6 +19,11 @@ vi.mock('@/lib/models/portfolio', () => ({
 import { POST } from './route';
 import { auth } from '@/lib/auth';
 import { Portfolio } from '@/lib/models/portfolio';
+import {
+  MAX_HOLDINGS_PER_PORTFOLIO,
+  MAX_NOTE_LENGTH,
+  MAX_TRANSACTIONS_PER_PORTFOLIO,
+} from '@/lib/portfolio-input';
 
 const mockSession = { user: { id: 'user-1' } };
 const makeParams = (id: string) => ({ params: Promise.resolve({ id }) });
@@ -188,5 +193,52 @@ describe('POST /api/portfolio/[id]/holdings', () => {
     const res = await POST(req, makeParams('p1'));
     expect(res.status).toBe(200);
     expect(mockPortfolio.holdings).toHaveLength(0);
+  });
+
+  it.each<[string, Record<string, unknown>]>([
+    ['an oversized note', { notes: 'x'.repeat(MAX_NOTE_LENGTH + 1) }],
+    ['a malformed symbol', { symbol: 'not a coin' }],
+    ['an oversized base asset', { baseAsset: 'B'.repeat(5000) }],
+    ['an oversized quote asset', { quoteAsset: 'Q'.repeat(5000) }],
+    ['a date that is not one', { date: 'yesterday-ish' }],
+  ])('returns 400 for %s and saves nothing', async (_label, fields) => {
+    vi.mocked(auth).mockResolvedValue(mockSession as never);
+    const res = await POST(makeRequest({ ...validInput, ...fields }), makeParams('p1'));
+    expect(res.status).toBe(400);
+    expect(Portfolio.findOne).not.toHaveBeenCalled();
+  });
+
+  it('accepts a note of exactly the maximum length', async () => {
+    vi.mocked(auth).mockResolvedValue(mockSession as never);
+    const portfolio = { _id: 'p1', userId: 'user-1', holdings: [], save: vi.fn() };
+    vi.mocked(Portfolio.findOne).mockResolvedValue(portfolio as never);
+    const res = await POST(
+      makeRequest({ ...validInput, notes: 'x'.repeat(MAX_NOTE_LENGTH) }),
+      makeParams('p1')
+    );
+    expect(res.status).toBe(200);
+  });
+
+  it.each([
+    ['transactions', 1, MAX_TRANSACTIONS_PER_PORTFOLIO],
+    ['holdings', MAX_HOLDINGS_PER_PORTFOLIO, 1],
+  ])('returns 400 when the portfolio is full of %s', async (_label, holdings, transactions) => {
+    vi.mocked(auth).mockResolvedValue(mockSession as never);
+    const portfolio = {
+      _id: 'p1',
+      userId: 'user-1',
+      holdings: Array.from({ length: holdings }, (_, i) => ({
+        symbol: `COIN${i}USDT`,
+        quantity: 1,
+        avgBuyPrice: 1,
+        transactions: Array.from({ length: transactions }, () => ({ type: 'buy', quantity: 1, price: 1 })),
+      })),
+      save: vi.fn(),
+    };
+    vi.mocked(Portfolio.findOne).mockResolvedValue(portfolio as never);
+
+    const res = await POST(makeRequest(validInput), makeParams('p1'));
+    expect(res.status).toBe(400);
+    expect(portfolio.save).not.toHaveBeenCalled();
   });
 });

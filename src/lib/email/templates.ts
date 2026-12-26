@@ -4,8 +4,12 @@ export interface EmailContent {
   text: string;
 }
 
+/**
+ * No visitor-chosen text, the account name included: these messages go to an
+ * address that nobody has confirmed yet, so a name could carry a stranger's
+ * link to anyone under our sender address.
+ */
 interface TemplateArgs {
-  name: string;
   url: string;
 }
 
@@ -21,26 +25,26 @@ function layout(heading: string, body: string, cta: { label: string; url: string
   </div></body></html>`;
 }
 
-export function verificationEmail({ name, url }: TemplateArgs): EmailContent {
+export function verificationEmail({ url }: TemplateArgs): EmailContent {
   return {
     subject: 'Verify your email for CryptoWithAlgo',
     html: layout(
-      `Welcome, ${name}`,
+      'Welcome to CryptoWithAlgo',
       'Confirm your email address to activate your CryptoWithAlgo account. This link expires in 24 hours.',
       { label: 'Verify email', url }
     ),
-    text: `Welcome, ${name}.\n\nConfirm your email to activate your CryptoWithAlgo account (link expires in 24 hours):\n${url}\n`,
+    text: `Welcome to CryptoWithAlgo.\n\nConfirm your email to activate your CryptoWithAlgo account (link expires in 24 hours):\n${url}\n`,
   };
 }
 
-export function passwordResetEmail({ name, url }: TemplateArgs): EmailContent {
+export function passwordResetEmail({ url }: TemplateArgs): EmailContent {
   return {
     subject: 'Reset your CryptoWithAlgo password',
     html: layout(
-      `Hi ${name}`,
+      'Reset your password',
       'We received a request to reset your password. This link expires in 1 hour. If you did not request this, you can ignore this email.',
       { label: 'Reset password', url }
     ),
-    text: `Hi ${name}.\n\nReset your CryptoWithAlgo password (link expires in 1 hour):\n${url}\n\nIf you did not request this, ignore this email.\n`,
+    text: `Reset your CryptoWithAlgo password (link expires in 1 hour):\n${url}\n\nIf you did not request this, ignore this email.\n`,
   };
 }

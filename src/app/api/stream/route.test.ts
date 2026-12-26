@@ -163,7 +163,7 @@ describe('GET /api/stream', () => {
     const closedChunk = await reader.read();
     expect(closedChunk.done).toBe(false);
     expect(decoder.decode(closedChunk.value)).toBe(
-      'event: upstream-closed\ndata: {}\n\n'
+      'retry: 30000\nevent: upstream-closed\ndata: {}\n\n'
     );
 
     const doneChunk = await reader.read();
@@ -185,7 +185,7 @@ describe('GET /api/stream', () => {
     const closedChunk = await reader.read();
     expect(closedChunk.done).toBe(false);
     expect(decoder.decode(closedChunk.value)).toBe(
-      'event: upstream-closed\ndata: {}\n\n'
+      'retry: 30000\nevent: upstream-closed\ndata: {}\n\n'
     );
 
     const doneChunk = await reader.read();

@@ -24,14 +24,17 @@ vi.mock('@/lib/models/strategy', () => ({
 }));
 
 vi.mock('@/lib/models/watchlist', () => ({
-  Watchlist: {
-    find: vi.fn(),
-  },
+  Watchlist: { find: vi.fn(), findOne: vi.fn() },
+}));
+
+vi.mock('@/lib/models/user', () => ({
+  User: { findOne: vi.fn() },
 }));
 
 import { GET } from './route';
 import { syncCandles } from '@/lib/candle-ingestion';
 import { Strategy } from '@/lib/models/strategy';
+import { User } from '@/lib/models/user';
 import { Watchlist } from '@/lib/models/watchlist';
 import { SIGNAL_SYMBOLS } from '@/lib/signals/signal-symbols';
 
@@ -47,18 +50,43 @@ function makeRequest(secret?: string, params?: Record<string, string>): NextRequ
   return new NextRequest(url, { headers });
 }
 
-function mockEmptyDB() {
-  vi.mocked(Strategy.find).mockReturnValue({
-    select: vi.fn().mockResolvedValue([]),
-  } as never);
+/** The stored watchlists by user id. The admin account has the id 'admin-1'. */
+function mockWatchlists(byUser: Record<string, string[]>) {
   vi.mocked(Watchlist.find).mockReturnValue({
-    select: vi.fn().mockResolvedValue([]),
+    select: vi.fn().mockResolvedValue(Object.values(byUser).map((symbols) => ({ symbols }))),
   } as never);
+  vi.mocked(Watchlist.findOne).mockImplementation(((query: { userId: string }) => ({
+    select: vi
+      .fn()
+      .mockResolvedValue(byUser[query.userId] ? { symbols: byUser[query.userId] } : null),
+  })) as never);
+  vi.mocked(User.findOne).mockImplementation(((query: { email: string }) => ({
+    select: vi.fn().mockResolvedValue(query.email === 'admin@example.com' ? { _id: 'admin-1' } : null),
+  })) as never);
+}
+
+/** The active strategies by user id, each a list of symbols. */
+function mockStrategies(byUser: Record<string, string[][]>) {
+  vi.mocked(Strategy.find).mockImplementation(((query: { userId?: string }) => ({
+    select: vi
+      .fn()
+      .mockResolvedValue(
+        (query.userId ? (byUser[query.userId] ?? []) : Object.values(byUser).flat()).map(
+          (symbols) => ({ symbols })
+        )
+      ),
+  })) as never);
+}
+
+function mockEmptyDB() {
+  mockStrategies({});
+  mockWatchlists({});
 }
 
 beforeEach(() => {
   vi.clearAllMocks();
   vi.stubEnv('CRON_SECRET', 'test-secret');
+  vi.stubEnv('ADMIN_EMAIL', 'admin@example.com');
 });
 
 describe('GET /api/cron/sync-candles', () => {
@@ -129,17 +157,8 @@ describe('GET /api/cron/sync-candles', () => {
   });
 
   it('deduplicates symbols across strategies, watchlists, and SIGNAL_SYMBOLS', async () => {
-    vi.mocked(Strategy.find).mockReturnValue({
-      select: vi.fn().mockResolvedValue([
-        { symbols: ['BTCUSDT', 'ETHUSDT'] },
-        { symbols: ['BTCUSDT'] },
-      ]),
-    } as never);
-    vi.mocked(Watchlist.find).mockReturnValue({
-      select: vi.fn().mockResolvedValue([
-        { symbols: ['ETHUSDT', 'SOLUSDT'] },
-      ]),
-    } as never);
+    mockStrategies({ 'admin-1': [['BTCUSDT', 'ETHUSDT'], ['BTCUSDT']] });
+    mockWatchlists({ 'admin-1': ['ETHUSDT', 'SOLUSDT'] });
     vi.mocked(syncCandles).mockResolvedValue({ inserted: 1 });
 
     const res = await GET(makeRequest('test-secret', { intervals: '1h' }));
@@ -151,14 +170,8 @@ describe('GET /api/cron/sync-candles', () => {
   });
 
   it('includes extra strategy symbols beyond SIGNAL_SYMBOLS', async () => {
-    vi.mocked(Strategy.find).mockReturnValue({
-      select: vi.fn().mockResolvedValue([
-        { symbols: ['BTCUSDT', 'MATICUSDT', 'AAVEUSDT'] },
-      ]),
-    } as never);
-    vi.mocked(Watchlist.find).mockReturnValue({
-      select: vi.fn().mockResolvedValue([]),
-    } as never);
+    mockStrategies({ 'admin-1': [['BTCUSDT', 'MATICUSDT', 'AAVEUSDT']] });
+    mockWatchlists({});
     vi.mocked(syncCandles).mockResolvedValue({ inserted: 1 });
 
     const res = await GET(makeRequest('test-secret', { intervals: '1h' }));
@@ -172,12 +185,8 @@ describe('GET /api/cron/sync-candles', () => {
   it('limits to MAX_PAIRS_PER_RUN (50)', async () => {
     // 14 symbols x 4 intervals = 56 pairs, capped at 50
     const extraSymbols = ['MATICUSDT', 'AAVEUSDT', 'UNIUSDT', 'SHIBUSDT'];
-    vi.mocked(Strategy.find).mockReturnValue({
-      select: vi.fn().mockResolvedValue([{ symbols: extraSymbols }]),
-    } as never);
-    vi.mocked(Watchlist.find).mockReturnValue({
-      select: vi.fn().mockResolvedValue([]),
-    } as never);
+    mockStrategies({ 'admin-1': [extraSymbols] });
+    mockWatchlists({});
     vi.mocked(syncCandles).mockResolvedValue({ inserted: 1 });
 
     const res = await GET(makeRequest('test-secret'));
@@ -189,12 +198,8 @@ describe('GET /api/cron/sync-candles', () => {
 
   it('syncs every signal pair first and reports droppedPairs with 20 user symbols', async () => {
     const userSymbols = Array.from({ length: 20 }, (_, i) => `USER${i}USDT`);
-    vi.mocked(Strategy.find).mockReturnValue({
-      select: vi.fn().mockResolvedValue([{ symbols: userSymbols }]),
-    } as never);
-    vi.mocked(Watchlist.find).mockReturnValue({
-      select: vi.fn().mockResolvedValue([]),
-    } as never);
+    mockStrategies({ 'admin-1': [userSymbols] });
+    mockWatchlists({});
     vi.mocked(syncCandles).mockResolvedValue({ inserted: 1 });
 
     const res = await GET(makeRequest('test-secret'));
@@ -253,5 +258,52 @@ describe('GET /api/cron/sync-candles', () => {
     expect(data.intervals).toEqual(['1m', '5m']);
     // 10 symbols x 2 intervals = 20
     expect(data.pairs).toBe(20);
+  });
+
+  it("never downloads candles for another user's watchlist", async () => {
+    mockEmptyDB();
+    mockWatchlists({ 'user-2': ['AAVEUSDT', 'UNIUSDT'] });
+    vi.mocked(syncCandles).mockResolvedValue({ inserted: 1 });
+
+    const res = await GET(makeRequest('test-secret', { intervals: '5m' }));
+    expect((await res.json()).pairs).toBe(SIGNAL_SYMBOLS.length);
+    const synced = vi.mocked(syncCandles).mock.calls.map((c) => c[0]);
+    expect(synced).not.toContain('AAVEUSDT');
+    expect(synced).not.toContain('UNIUSDT');
+  });
+
+  it("keeps downloading candles for the admin's own watchlist", async () => {
+    mockEmptyDB();
+    mockWatchlists({ 'admin-1': ['AAVEUSDT'], 'user-2': ['UNIUSDT'] });
+    vi.mocked(syncCandles).mockResolvedValue({ inserted: 1 });
+
+    await GET(makeRequest('test-secret', { intervals: '5m' }));
+    const synced = vi.mocked(syncCandles).mock.calls.map((c) => c[0]);
+    expect(synced).toContain('AAVEUSDT');
+    expect(synced).not.toContain('UNIUSDT');
+  });
+
+  it("never downloads candles for another user's old strategy", async () => {
+    mockEmptyDB();
+    mockStrategies({ 'admin-1': [['AAVEUSDT']], 'user-2': [['UNIUSDT', 'EVILUSDT']] });
+    vi.mocked(syncCandles).mockResolvedValue({ inserted: 1 });
+
+    await GET(makeRequest('test-secret', { intervals: '5m' }));
+    const synced = vi.mocked(syncCandles).mock.calls.map((c) => c[0]);
+    expect(synced).toContain('AAVEUSDT');
+    expect(synced).not.toContain('UNIUSDT');
+    expect(synced).not.toContain('EVILUSDT');
+  });
+
+  it('syncs only the signal coins when no admin is configured', async () => {
+    vi.stubEnv('ADMIN_EMAIL', '');
+    mockEmptyDB();
+    mockWatchlists({ 'admin-1': ['AAVEUSDT'] });
+    mockStrategies({ 'admin-1': [['UNIUSDT']] });
+    vi.mocked(syncCandles).mockResolvedValue({ inserted: 1 });
+
+    const res = await GET(makeRequest('test-secret', { intervals: '5m' }));
+    expect((await res.json()).pairs).toBe(SIGNAL_SYMBOLS.length);
+    expect(User.findOne).not.toHaveBeenCalled();
   });
 });

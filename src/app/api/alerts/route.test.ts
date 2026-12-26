@@ -10,8 +10,8 @@ vi.mock('@/lib/mongodb', () => ({
   connectDB: vi.fn(),
 }));
 
-vi.mock('@/lib/binance', () => ({
-  fetchTickerPrices: vi.fn(),
+vi.mock('@/lib/spot-prices', () => ({
+  getSpotPrices: vi.fn(),
 }));
 
 vi.mock('@/lib/models/alert', () => ({
@@ -22,10 +22,15 @@ vi.mock('@/lib/models/alert', () => ({
   },
 }));
 
+vi.mock('@/lib/models/portfolio', () => ({
+  Portfolio: { exists: vi.fn() },
+}));
+
 import { GET, POST } from './route';
 import { auth } from '@/lib/auth';
 import { Alert } from '@/lib/models/alert';
-import { fetchTickerPrices } from '@/lib/binance';
+import { Portfolio } from '@/lib/models/portfolio';
+import { getSpotPrices } from '@/lib/spot-prices';
 
 function makeGetRequest(status?: string): NextRequest {
   const url = status
@@ -43,9 +48,13 @@ function makePostRequest(body: unknown): NextRequest {
 }
 
 const mockSession = { user: { id: 'user-1' } };
+const P1 = '64b000000000000000000001';
 
 beforeEach(() => {
   vi.clearAllMocks();
+  // P1 belongs to user-1 and nobody else.
+  vi.mocked(Portfolio.exists).mockImplementation((async (query: { _id: string; userId: string }) =>
+    query._id === P1 && query.userId === 'user-1' ? { _id: P1 } : null) as never);
 });
 
 describe('GET /api/alerts', () => {
@@ -126,13 +135,13 @@ describe('POST /api/alerts', () => {
     const data = await res.json();
     expect(data.alert.type).toBe('price_above');
     expect(data.alert.symbol).toBe('BTCUSDT');
-    expect(fetchTickerPrices).not.toHaveBeenCalled();
+    expect(getSpotPrices).not.toHaveBeenCalled();
   });
 
   it('stores a percent alert without referencePrice with the mocked current price', async () => {
     vi.mocked(auth).mockResolvedValue(mockSession as never);
     vi.mocked(Alert.countDocuments).mockResolvedValue(0);
-    vi.mocked(fetchTickerPrices).mockResolvedValue({ BTCUSDT: 95000 });
+    vi.mocked(getSpotPrices).mockResolvedValue({ BTCUSDT: 95000 });
     vi.mocked(Alert.create).mockResolvedValue({
       _id: 'a1',
       type: 'price_change_pct',
@@ -149,7 +158,7 @@ describe('POST /api/alerts', () => {
       })
     );
     expect(res.status).toBe(201);
-    expect(fetchTickerPrices).toHaveBeenCalledWith(['BTCUSDT']);
+    expect(getSpotPrices).toHaveBeenCalledWith(['BTCUSDT']);
     expect(Alert.create).toHaveBeenCalledWith(
       expect.objectContaining({
         userId: 'user-1',
@@ -181,7 +190,7 @@ describe('POST /api/alerts', () => {
       })
     );
     expect(res.status).toBe(201);
-    expect(fetchTickerPrices).not.toHaveBeenCalled();
+    expect(getSpotPrices).not.toHaveBeenCalled();
     expect(Alert.create).toHaveBeenCalledWith(
       expect.objectContaining({
         userId: 'user-1',
@@ -196,7 +205,7 @@ describe('POST /api/alerts', () => {
   it('returns 422 and creates nothing when price fetch fails', async () => {
     vi.mocked(auth).mockResolvedValue(mockSession as never);
     vi.mocked(Alert.countDocuments).mockResolvedValue(0);
-    vi.mocked(fetchTickerPrices).mockRejectedValue(new Error('Network error'));
+    vi.mocked(getSpotPrices).mockRejectedValue(new Error('Network error'));
 
     const res = await POST(
       makePostRequest({
@@ -216,7 +225,7 @@ describe('POST /api/alerts', () => {
   it('returns 422 and creates nothing when fetched price is not a positive number', async () => {
     vi.mocked(auth).mockResolvedValue(mockSession as never);
     vi.mocked(Alert.countDocuments).mockResolvedValue(0);
-    vi.mocked(fetchTickerPrices).mockResolvedValue({ BTCUSDT: -1 });
+    vi.mocked(getSpotPrices).mockResolvedValue({ BTCUSDT: -1 });
 
     const res = await POST(
       makePostRequest({
@@ -239,14 +248,14 @@ describe('POST /api/alerts', () => {
     vi.mocked(Alert.create).mockResolvedValue({
       _id: 'a1',
       type: 'portfolio_value_above',
-      portfolioId: 'p1',
+      portfolioId: P1,
       targetPrice: 50000,
     } as never);
 
     const res = await POST(
       makePostRequest({
         type: 'portfolio_value_above',
-        portfolioId: 'p1',
+        portfolioId: P1,
         targetPrice: 50000,
       })
     );
@@ -259,7 +268,7 @@ describe('POST /api/alerts', () => {
     vi.mocked(Alert.create).mockResolvedValue({
       _id: 'a1',
       type: 'holding_change_pct',
-      portfolioId: 'p1',
+      portfolioId: P1,
       symbol: 'BTCUSDT',
       percentChange: -10,
     } as never);
@@ -267,7 +276,7 @@ describe('POST /api/alerts', () => {
     const res = await POST(
       makePostRequest({
         type: 'holding_change_pct',
-        portfolioId: 'p1',
+        portfolioId: P1,
         symbol: 'BTCUSDT',
         percentChange: -10,
       })
@@ -323,7 +332,7 @@ describe('POST /api/alerts', () => {
     vi.mocked(auth).mockResolvedValue(mockSession as never);
 
     const res = await POST(
-      makePostRequest({ type: 'holding_change_pct', portfolioId: 'p1' })
+      makePostRequest({ type: 'holding_change_pct', portfolioId: P1 })
     );
     expect(res.status).toBe(400);
   });
@@ -347,5 +356,38 @@ describe('POST /api/alerts', () => {
     expect(res.status).toBe(400);
     const data = await res.json();
     expect(data.error).toContain('Maximum of 50 alerts');
+  });
+
+  it("returns 404 for another user's portfolio and stores nothing", async () => {
+    vi.mocked(auth).mockResolvedValue({ user: { id: 'user-2' } } as never);
+    vi.mocked(Alert.countDocuments).mockResolvedValue(0);
+
+    const res = await POST(
+      makePostRequest({ type: 'portfolio_value_above', portfolioId: P1, targetPrice: 1 })
+    );
+    expect(res.status).toBe(404);
+    expect(Alert.create).not.toHaveBeenCalled();
+  });
+
+  it('checks the portfolio on an alert type that does not need one', async () => {
+    vi.mocked(auth).mockResolvedValue({ user: { id: 'user-2' } } as never);
+    vi.mocked(Alert.countDocuments).mockResolvedValue(0);
+
+    const res = await POST(
+      makePostRequest({ type: 'price_above', symbol: 'BTCUSDT', targetPrice: 1, portfolioId: P1 })
+    );
+    expect(res.status).toBe(404);
+  });
+
+  it.each([
+    ['a malformed portfolio id', { type: 'portfolio_value_above', portfolioId: 'x', targetPrice: 1 }],
+    ['a malformed coin', { type: 'price_above', symbol: 'not a coin', targetPrice: 1 }],
+  ])('returns 400 for %s and stores nothing', async (_label, body) => {
+    vi.mocked(auth).mockResolvedValue(mockSession as never);
+    vi.mocked(Alert.countDocuments).mockResolvedValue(0);
+
+    const res = await POST(makePostRequest(body));
+    expect(res.status).toBe(400);
+    expect(Alert.create).not.toHaveBeenCalled();
   });
 });

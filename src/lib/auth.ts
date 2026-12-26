@@ -7,6 +7,7 @@ import bcrypt from 'bcryptjs';
 import { z } from 'zod';
 import { connectDB } from './mongodb';
 import { User } from './models/user';
+import { registrationOpen } from './registration';
 import { MongoClient } from 'mongodb';
 
 export class EmailNotVerifiedError extends CredentialsSignin {
@@ -119,6 +120,21 @@ export async function oauthEmailVerified(
   return false;
 }
 
+/**
+ * Whether an OAuth sign-in may go on: always for an existing account, and for
+ * a new one only while registration is open. A failed lookup is a refusal.
+ */
+async function oauthAccountAllowed(email: string): Promise<boolean> {
+  if (registrationOpen()) return true;
+  try {
+    await connectDB();
+    return (await User.exists({ email })) !== null;
+  } catch (err) {
+    console.error('OAuth account lookup failed:', err);
+    return false;
+  }
+}
+
 export const { handlers, auth, signIn, signOut } = NextAuth({
   trustHost: true,
   adapter: MongoDBAdapter(getMongoClient),
@@ -155,8 +171,12 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
           profile as Record<string, unknown> | undefined,
           account.access_token
         );
-        if (!verified) {
+        if (!verified || !user.email) {
           console.warn(`OAuth sign-in refused: ${account.provider} did not verify the email`);
+          return false;
+        }
+        if (!(await oauthAccountAllowed(user.email))) {
+          console.warn(`OAuth sign-in refused: registration is closed (${account.provider})`);
           return false;
         }
       }

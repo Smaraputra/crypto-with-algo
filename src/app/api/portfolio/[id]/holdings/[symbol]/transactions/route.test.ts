@@ -19,6 +19,7 @@ vi.mock('@/lib/models/portfolio', () => ({
 import { GET, POST } from './route';
 import { auth } from '@/lib/auth';
 import { Portfolio } from '@/lib/models/portfolio';
+import { MAX_NOTE_LENGTH, MAX_TRANSACTIONS_PER_PORTFOLIO } from '@/lib/portfolio-input';
 
 const mockSession = { user: { id: 'user-1' } };
 const makeParams = (id: string, symbol: string) => ({
@@ -172,5 +173,35 @@ describe('POST /api/portfolio/[id]/holdings/[symbol]/transactions', () => {
     const req = makeRequest({ type: 'buy', quantity: 1, price: 40000 });
     const res = await POST(req, makeParams('p1', 'BTCUSDT'));
     expect(res.status).toBe(404);
+  });
+
+  it.each<[string, Record<string, unknown>]>([
+    ['an oversized note', { notes: 'x'.repeat(MAX_NOTE_LENGTH + 1) }],
+    ['a date that is not one', { date: 'yesterday-ish' }],
+  ])('returns 400 for %s and saves nothing', async (_label, fields) => {
+    vi.mocked(auth).mockResolvedValue(mockSession as never);
+    const res = await POST(
+      makeRequest({ type: 'buy', quantity: 1, price: 1, ...fields }),
+      makeParams('p1', 'BTCUSDT')
+    );
+    expect(res.status).toBe(400);
+    expect(Portfolio.findOne).not.toHaveBeenCalled();
+  });
+
+  it('returns 400 when the portfolio holds the maximum number of transactions', async () => {
+    vi.mocked(auth).mockResolvedValue(mockSession as never);
+    const portfolio = makePortfolioWithHolding();
+    portfolio.holdings[0].transactions = Array.from(
+      { length: MAX_TRANSACTIONS_PER_PORTFOLIO },
+      () => mockTransactions[0]
+    );
+    vi.mocked(Portfolio.findOne).mockResolvedValue(portfolio as never);
+
+    const res = await POST(
+      makeRequest({ type: 'buy', quantity: 1, price: 1 }),
+      makeParams('p1', 'BTCUSDT')
+    );
+    expect(res.status).toBe(400);
+    expect(portfolio.save).not.toHaveBeenCalled();
   });
 });

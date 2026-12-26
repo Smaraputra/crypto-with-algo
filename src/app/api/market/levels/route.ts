@@ -27,7 +27,7 @@ const querySchema = z.object({
     }),
 });
 
-const limiter = createRateLimiter(30, 60);
+const limiter = createRateLimiter('market-levels', 30, 60);
 
 export async function GET(req: NextRequest) {
   const denied = await adminApiGuard();

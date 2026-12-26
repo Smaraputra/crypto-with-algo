@@ -1,9 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { fetchKlines } from '@/lib/binance';
-import { cachedFetch } from '@/lib/redis';
 import { createRateLimiter, rateLimit } from '@/lib/rate-limit';
+import { sharedCachedFetch } from '@/lib/shared-fetch';
 
-const limiter = createRateLimiter(30, 60);
+const limiter = createRateLimiter('public-candles', 30, 60);
 
 const ALLOWED_SYMBOLS = new Set(['BTCUSDT', 'ETHUSDT']);
 
@@ -37,7 +37,7 @@ export async function GET(req: NextRequest) {
 
   try {
     const cacheKey = `public-candles:${symbol}:${interval}:${limit}`;
-    const candles = await cachedFetch(
+    const candles = await sharedCachedFetch(
       cacheKey,
       async () => {
         const klines = await fetchKlines(symbol, interval, limit);

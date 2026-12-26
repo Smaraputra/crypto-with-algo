@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { auth } from '@/lib/auth';
 import { connectDB } from '@/lib/mongodb';
 import { Portfolio } from '@/lib/models/portfolio';
+import { MAX_PORTFOLIOS_PER_USER } from '@/lib/portfolio-input';
 import { authenticatedLimiter, rateLimitUser } from '@/lib/rate-limit';
 
 const createSchema = z.object({
@@ -77,6 +78,14 @@ export async function POST(req: NextRequest) {
     return NextResponse.json(
       { error: 'Portfolio with this name already exists' },
       { status: 409 }
+    );
+  }
+
+  const count = await Portfolio.countDocuments({ userId: session.user.id });
+  if (count >= MAX_PORTFOLIOS_PER_USER) {
+    return NextResponse.json(
+      { error: `Maximum of ${MAX_PORTFOLIOS_PER_USER} portfolios per user` },
+      { status: 400 }
     );
   }
 

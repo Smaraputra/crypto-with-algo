@@ -23,7 +23,7 @@ import { trackRecordCell, type TrackRecordResponse } from '@/lib/signals/track-r
  * hindsight, labelled as such by the client, and never joins the live record.
  */
 
-const limiter = createRateLimiter(30, 60);
+const limiter = createRateLimiter('track-record', 30, 60);
 const LIVE_TTL_SECONDS = 120;
 
 export async function GET(req: NextRequest) {

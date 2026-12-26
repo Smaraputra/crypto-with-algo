@@ -2,7 +2,15 @@ import { NextRequest, NextResponse } from 'next/server';
 
 import { auth } from '@/lib/auth';
 import { fetchOpenInterest, fetchOpenInterestHistory } from '@/lib/binance-futures';
-import { cachedFetch } from '@/lib/redis';
+import {
+  clampLimit,
+  futuresErrorResponse,
+  limitFuturesUser,
+  parseFuturesPeriod,
+  parseFuturesSymbol,
+  withFuturesBudget,
+} from '@/lib/futures-request';
+import { sharedCachedFetch } from '@/lib/shared-fetch';
 
 export async function GET(req: NextRequest) {
   const session = await auth();
@@ -10,41 +18,45 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }
 
-  const symbol = req.nextUrl.searchParams.get('symbol');
+  const { id: userId, isAdmin } = session.user;
+  const limited = await limitFuturesUser(userId);
+  if (limited) return limited;
+
+  const symbol = parseFuturesSymbol(req.nextUrl.searchParams.get('symbol'));
   if (!symbol) {
     return NextResponse.json(
-      { error: 'symbol parameter is required' },
+      { error: 'A valid symbol parameter is required' },
       { status: 400 }
     );
   }
 
   const includeHistory = req.nextUrl.searchParams.get('history') === 'true';
+  const period = parseFuturesPeriod(req.nextUrl.searchParams.get('period'), '5m');
+  if (!period) {
+    return NextResponse.json({ error: 'Invalid period' }, { status: 400 });
+  }
 
   try {
-    const current = await cachedFetch(
+    const current = await sharedCachedFetch(
       `futures:oi:${symbol}`,
-      () => fetchOpenInterest(symbol),
+      () => withFuturesBudget(() => fetchOpenInterest(symbol), { isAdmin }),
       60
     );
 
     let history = null;
     if (includeHistory) {
-      const period = req.nextUrl.searchParams.get('period') || '5m';
-      const limit = Math.min(
-        parseInt(req.nextUrl.searchParams.get('limit') || '30', 10),
-        500
-      );
+      const limit = clampLimit(req.nextUrl.searchParams.get('limit'), 30, 500);
 
-      history = await cachedFetch(
+      history = await sharedCachedFetch(
         `futures:oi-hist:${symbol}:${period}:${limit}`,
-        () => fetchOpenInterestHistory(symbol, period, limit),
+        () =>
+          withFuturesBudget(() => fetchOpenInterestHistory(symbol, period, limit), { isAdmin }),
         300
       );
     }
 
     return NextResponse.json({ openInterest: current, history });
   } catch (err) {
-    const message = err instanceof Error ? err.message : 'Failed to fetch open interest';
-    return NextResponse.json({ error: message }, { status: 502 });
+    return futuresErrorResponse(err, 'Failed to fetch open interest');
   }
 }

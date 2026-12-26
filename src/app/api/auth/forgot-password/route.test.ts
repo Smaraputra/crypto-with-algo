@@ -59,4 +59,15 @@ describe('POST /api/auth/forgot-password', () => {
     const res = await POST(makeRequest({ email: 'a@b.com', turnstileToken: 'bad' }));
     expect(res.status).toBe(400);
   });
+
+  it('tells Turnstile the address our own proxy saw, not one the visitor wrote', async () => {
+    vi.mocked(verifyTurnstile).mockResolvedValue(false);
+    const req = new NextRequest('http://localhost/api/auth/forgot-password', {
+      method: 'POST',
+      body: JSON.stringify({ email: 'a@b.com', turnstileToken: 'ok' }),
+      headers: { 'Content-Type': 'application/json', 'x-forwarded-for': '1.2.3.4, 198.51.100.9' },
+    });
+    await POST(req);
+    expect(verifyTurnstile).toHaveBeenCalledWith('ok', '198.51.100.9');
+  });
 });

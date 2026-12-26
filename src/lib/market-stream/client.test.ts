@@ -111,7 +111,7 @@ describe('MarketStreamClient', () => {
     expect(callback).not.toHaveBeenCalled();
   });
 
-  it('reopens with remaining stream after debounce on unsubscribe and closes on complete unsubscribe', () => {
+  it('drops a stream nobody uses after a short wait and closes on complete unsubscribe', () => {
     const unsubBtc = client.subscribe(['btcusdt@ticker'], vi.fn());
     const unsubEth = client.subscribe(['ethusdt@ticker'], vi.fn());
     vi.advanceTimersByTime(250);
@@ -123,6 +123,8 @@ describe('MarketStreamClient', () => {
 
     unsubBtc();
     vi.advanceTimersByTime(250);
+    expect(MockEventSource.instances).toHaveLength(1);
+    vi.advanceTimersByTime(3_000);
 
     expect(MockEventSource.instances).toHaveLength(2);
     expect(MockEventSource.instances[0].closed).toBe(true);
@@ -134,6 +136,43 @@ describe('MarketStreamClient', () => {
     expect(MockEventSource.instances).toHaveLength(2);
     expect(MockEventSource.instances[1].closed).toBe(true);
     expect(client.getSnapshot().status).toBe('connecting');
+  });
+
+  it('opens one connection for a coin switch whose history loads slowly', () => {
+    client.subscribe(['btcusdt@ticker', 'ethusdt@ticker'], vi.fn());
+    const leaveOld = client.subscribe(['btcusdt@kline_1h'], vi.fn());
+    vi.advanceTimersByTime(250);
+    MockEventSource.lastInstance?.simulateOpen();
+
+    leaveOld();
+    vi.advanceTimersByTime(1_500);
+    const onNew = vi.fn();
+    client.subscribe(['ethusdt@kline_1h'], onNew);
+    vi.advanceTimersByTime(10_000);
+
+    expect(MockEventSource.instances).toHaveLength(2);
+    expect(MockEventSource.lastInstance?.url).toBe(
+      '/api/stream?streams=btcusdt@ticker/ethusdt@kline_1h/ethusdt@ticker'
+    );
+    MockEventSource.lastInstance?.simulateMessage({ stream: 'ethusdt@kline_1h', data: {} });
+    expect(onNew).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the connection when a stream is left and joined again', () => {
+    client.subscribe(['btcusdt@ticker'], vi.fn());
+    const leave = client.subscribe(['btcusdt@kline_1h'], vi.fn());
+    vi.advanceTimersByTime(250);
+    MockEventSource.lastInstance?.simulateOpen();
+
+    leave();
+    vi.advanceTimersByTime(400);
+    const again = vi.fn();
+    client.subscribe(['btcusdt@kline_1h'], again);
+    vi.advanceTimersByTime(10_000);
+
+    expect(MockEventSource.instances).toHaveLength(1);
+    MockEventSource.lastInstance?.simulateMessage({ stream: 'btcusdt@kline_1h', data: {} });
+    expect(again).toHaveBeenCalledTimes(1);
   });
 
   it('does not drop another subscriber when unsubscribe is called twice', () => {

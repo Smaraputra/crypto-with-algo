@@ -1,4 +1,6 @@
 // @vitest-environment node
+import { readdirSync, readFileSync } from 'node:fs';
+import path from 'node:path';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { NextRequest } from 'next/server';
 
@@ -25,7 +27,7 @@ describe('createRateLimiter', () => {
     vi.doMock('./redis', () => ({ ioRedisClient: null }));
     vi.resetModules();
     const { createRateLimiter: create } = await import('./rate-limit');
-    const limiter = create(10, 10);
+    const limiter = create('test', 10, 10);
     expect(limiter).toBeNull();
     // Restore for subsequent tests
     vi.doMock('./redis', () => ({ ioRedisClient: { eval: mockEval } }));
@@ -33,7 +35,7 @@ describe('createRateLimiter', () => {
   });
 
   it('returns a limiter with limit method when ioRedisClient exists', () => {
-    const limiter = createRateLimiter(10, 10);
+    const limiter = createRateLimiter('test', 10, 10);
     expect(limiter).not.toBeNull();
     expect(limiter).toHaveProperty('limit');
   });
@@ -47,7 +49,7 @@ describe('rateLimit', () => {
 
   it('returns null when under rate limit', async () => {
     mockEval.mockResolvedValue([1, 9, Date.now() + 10000]);
-    const limiter = createRateLimiter(10, 10)!;
+    const limiter = createRateLimiter('test', 10, 10)!;
     const result = await rateLimit(makeRequest(), limiter);
     expect(result).toBeNull();
   });
@@ -55,7 +57,7 @@ describe('rateLimit', () => {
   it('returns 429 response when over rate limit', async () => {
     const resetTime = Date.now() + 10000;
     mockEval.mockResolvedValue([0, 0, resetTime]);
-    const limiter = createRateLimiter(10, 10)!;
+    const limiter = createRateLimiter('test', 10, 10)!;
     const result = await rateLimit(makeRequest(), limiter);
 
     expect(result).not.toBeNull();
@@ -66,30 +68,60 @@ describe('rateLimit', () => {
     expect(body.error).toBe('Too many requests. Please try again later.');
   });
 
-  it('extracts IP from x-forwarded-for header', async () => {
+  it('counts by the address our own proxy forwarded', async () => {
     mockEval.mockResolvedValue([1, 9, Date.now()]);
-    const limiter = createRateLimiter(10, 10)!;
+    const limiter = createRateLimiter('test', 10, 10)!;
     await rateLimit(makeRequest({ 'x-forwarded-for': '1.2.3.4, 5.6.7.8' }), limiter);
 
     // The key argument should contain the IP
     const evalArgs = mockEval.mock.calls[0];
     const key = evalArgs[2]; // KEYS[1]
-    expect(key).toBe('ratelimit:1.2.3.4');
+    expect(key).toBe('ratelimit:test:5.6.7.8');
   });
 
   it('uses 127.0.0.1 as fallback IP', async () => {
     mockEval.mockResolvedValue([1, 9, Date.now()]);
-    const limiter = createRateLimiter(10, 10)!;
+    const limiter = createRateLimiter('test', 10, 10)!;
     await rateLimit(makeRequest(), limiter);
 
     const evalArgs = mockEval.mock.calls[0];
     const key = evalArgs[2]; // KEYS[1]
-    expect(key).toBe('ratelimit:127.0.0.1');
+    expect(key).toBe('ratelimit:test:127.0.0.1');
+  });
+
+  it('gives two visitors behind the same Cloudflare edge separate counts', async () => {
+    mockEval.mockResolvedValue([1, 9, Date.now()]);
+    const limiter = createRateLimiter('login', 10, 10)!;
+    const edge = { 'x-forwarded-for': '172.64.10.20' };
+    await rateLimit(makeRequest({ ...edge, 'cf-connecting-ip': '203.0.113.7' }), limiter);
+    await rateLimit(makeRequest({ ...edge, 'cf-connecting-ip': '203.0.113.8' }), limiter);
+
+    expect(mockEval.mock.calls.map((c) => c[2])).toEqual([
+      'ratelimit:login:203.0.113.7',
+      'ratelimit:login:203.0.113.8',
+    ]);
+  });
+
+  it('counts a whole IPv6 /48 together for a limiter that asks for it', async () => {
+    mockEval.mockResolvedValue([1, 9, Date.now()]);
+    const limiter = createRateLimiter('login-network', 30, 60)!;
+    for (const ip of ['2001:db8:1:2::1', '2001:db8:1:3::1']) {
+      await rateLimit(makeRequest({ 'x-forwarded-for': ip }), limiter, { ipv6Prefix: 48 });
+    }
+    const [first, second] = mockEval.mock.calls.map((c) => c[2]);
+    expect(first).toBe(second);
+  });
+
+  it('keeps the count of one limiter out of another', async () => {
+    mockEval.mockResolvedValue([1, 9, Date.now()]);
+    await rateLimit(makeRequest(), createRateLimiter('prices', 30, 60)!);
+    await rateLimit(makeRequest(), createRateLimiter('login', 10, 60)!);
+    expect(mockEval.mock.calls[0][2]).not.toBe(mockEval.mock.calls[1][2]);
   });
 
   it('allows request through on eval error', async () => {
     mockEval.mockRejectedValue(new Error('Redis down'));
-    const limiter = createRateLimiter(10, 10)!;
+    const limiter = createRateLimiter('test', 10, 10)!;
     const result = await rateLimit(makeRequest(), limiter);
     expect(result).toBeNull();
   });
@@ -102,7 +134,7 @@ describe('rateLimit', () => {
 
     it('returns 503 on Redis error when failClosed is true', async () => {
       mockEval.mockRejectedValue(new Error('Redis down'));
-      const limiter = createRateLimiter(10, 10)!;
+      const limiter = createRateLimiter('test', 10, 10)!;
       const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
 
       const result = await rateLimit(makeRequest(), limiter, { failClosed: true });
@@ -118,7 +150,7 @@ describe('rateLimit', () => {
 
     it('allows request on Redis error when failClosed is not set', async () => {
       mockEval.mockRejectedValue(new Error('Redis down'));
-      const limiter = createRateLimiter(10, 10)!;
+      const limiter = createRateLimiter('test', 10, 10)!;
       vi.spyOn(console, 'error').mockImplementation(() => {});
 
       const result = await rateLimit(makeRequest(), limiter);
@@ -129,7 +161,7 @@ describe('rateLimit', () => {
 
     it('logs error on Redis failure', async () => {
       mockEval.mockRejectedValue(new Error('Connection refused'));
-      const limiter = createRateLimiter(10, 10)!;
+      const limiter = createRateLimiter('test', 10, 10)!;
       const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
 
       await rateLimit(makeRequest(), limiter);
@@ -140,5 +172,21 @@ describe('rateLimit', () => {
       );
       consoleSpy.mockRestore();
     });
+  });
+});
+
+describe('limiter names', () => {
+  it('are unique, because two limiters with one name share one count', () => {
+    const root = path.resolve(__dirname, '..');
+    const names = readdirSync(root, { recursive: true, encoding: 'utf8' })
+      .filter((file) => /\.tsx?$/.test(file) && !/\.test\.tsx?$/.test(file))
+      .flatMap((file) => [
+        ...readFileSync(path.join(root, file), 'utf8').matchAll(
+          /create(?:RateLimiter|UpstreamBudget)\(\s*'([^']+)'/g
+        ),
+      ])
+      .map((match) => match[1]);
+    expect(names.length).toBeGreaterThan(15);
+    expect(names.filter((name, i) => names.indexOf(name) !== i)).toEqual([]);
   });
 });

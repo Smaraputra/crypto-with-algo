@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 
 import { syncCandles } from '@/lib/candle-ingestion';
 import { Strategy } from '@/lib/models/strategy';
+import { User } from '@/lib/models/user';
 import { Watchlist } from '@/lib/models/watchlist';
 import { VALID_INTERVALS, type CandleInterval } from '@/lib/models/candle';
 import { connectDB } from '@/lib/mongodb';
@@ -32,6 +33,26 @@ function parseIntervals(req: NextRequest): CandleInterval[] {
   return valid.length > 0 ? valid : STANDARD_INTERVALS;
 }
 
+/**
+ * The coins of the admin's active strategies and watchlist, and nobody else's.
+ * A new coin starts a 24-month download that is kept for good, so any other
+ * account could fill the disk. Other accounts can still own strategies from
+ * before these became an admin feature. Only admin features read stored candles.
+ */
+async function adminSymbols(): Promise<string[]> {
+  const email = process.env.ADMIN_EMAIL;
+  if (!email) return [];
+  const admin = await User.findOne({ email }).select('_id');
+  if (!admin) return [];
+  const userId = admin._id.toString();
+  const strategies: Array<{ symbols: string[] }> = await Strategy.find({
+    userId,
+    active: true,
+  }).select('symbols');
+  const watchlist = await Watchlist.findOne({ userId }).select('symbols');
+  return [...strategies.flatMap((s) => s.symbols), ...(watchlist?.symbols ?? [])];
+}
+
 async function handler(req: NextRequest) {
   if (!verifyCronSecret(req)) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
@@ -45,18 +66,8 @@ async function handler(req: NextRequest) {
   // can only ever drop user-only symbols and never the signal coins.
   const symbolSet = new Set<string>(SIGNAL_SYMBOLS);
 
-  const strategies = await Strategy.find({ active: true }).select('symbols');
-  for (const s of strategies) {
-    for (const sym of s.symbols) {
-      symbolSet.add(sym);
-    }
-  }
-
-  const watchlists = await Watchlist.find().select('symbols');
-  for (const w of watchlists) {
-    for (const sym of w.symbols) {
-      symbolSet.add(sym);
-    }
+  for (const sym of await adminSymbols()) {
+    symbolSet.add(sym);
   }
 
   // Build (symbol, interval) pairs

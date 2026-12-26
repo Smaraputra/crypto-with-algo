@@ -1,18 +1,21 @@
+import { isObjectIdOrHexString } from 'mongoose';
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import { auth } from '@/lib/auth';
 import { connectDB } from '@/lib/mongodb';
 import { Alert } from '@/lib/models/alert';
+import { Portfolio } from '@/lib/models/portfolio';
 import { ALERT_TYPES, ALERT_STATUSES } from '@/types/alert';
 import { authenticatedLimiter, rateLimitUser } from '@/lib/rate-limit';
-import { fetchTickerPrices } from '@/lib/binance';
+import { getSpotPrices } from '@/lib/spot-prices';
+import { spotSymbolSchema } from '@/lib/symbol-input';
 
 const MAX_ALERTS_PER_USER = 50;
 
 const createSchema = z
   .object({
-    symbol: z.string().optional(),
-    portfolioId: z.string().optional(),
+    symbol: spotSymbolSchema.optional(),
+    portfolioId: z.string().refine(isObjectIdOrHexString, 'Invalid portfolio ID').optional(),
     type: z.enum(ALERT_TYPES),
     targetPrice: z.number().positive().optional(),
     percentChange: z.number().optional(),
@@ -155,11 +158,19 @@ export async function POST(req: NextRequest) {
     );
   }
 
+  const { portfolioId } = parsed.data;
+  if (
+    portfolioId !== undefined &&
+    !(await Portfolio.exists({ _id: portfolioId, userId: session.user.id }))
+  ) {
+    return NextResponse.json({ error: 'Portfolio not found' }, { status: 404 });
+  }
+
   let referencePrice = parsed.data.referencePrice;
   if (parsed.data.type === 'price_change_pct' && referencePrice === undefined) {
     try {
       const symbol = parsed.data.symbol;
-      const prices = symbol ? await fetchTickerPrices([symbol]) : {};
+      const prices = symbol ? await getSpotPrices([symbol]) : {};
       const price = symbol ? prices[symbol] : undefined;
       if (typeof price !== 'number' || !Number.isFinite(price) || price <= 0) {
         return NextResponse.json(

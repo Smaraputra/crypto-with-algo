@@ -4,9 +4,10 @@ import { auth } from '@/lib/auth';
 import { connectDB } from '@/lib/mongodb';
 import { Watchlist } from '@/lib/models/watchlist';
 import { authenticatedLimiter, rateLimitUser } from '@/lib/rate-limit';
+import { spotSymbolSchema } from '@/lib/symbol-input';
 
 const updateSchema = z.object({
-  symbols: z.array(z.string().min(1)).max(50),
+  symbols: z.array(spotSymbolSchema).max(50),
 });
 
 export async function GET() {
@@ -33,7 +34,12 @@ export async function PUT(req: NextRequest) {
   const limited = await rateLimitUser(session.user.id, authenticatedLimiter);
   if (limited) return limited;
 
-  const body = await req.json();
+  let body: unknown;
+  try {
+    body = await req.json();
+  } catch {
+    return NextResponse.json({ error: 'Invalid JSON body' }, { status: 400 });
+  }
   const parsed = updateSchema.safeParse(body);
   if (!parsed.success) {
     return NextResponse.json(

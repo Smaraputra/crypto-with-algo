@@ -27,6 +27,7 @@ export interface MarketStreamClientOptions {
   url?: string; // default '/api/stream'
   staleAfterMs?: number; // default 15_000
   resubscribeDebounceMs?: number; // default 250
+  unusedStreamMs?: number; // default 3_000
   baseBackoffMs?: number; // default 1_000
   maxBackoffMs?: number; // default 30_000
   now?: () => number; // default Date.now
@@ -48,6 +49,7 @@ export function createMarketStreamClient(
   const url = options?.url ?? '/api/stream';
   const staleAfterMs = options?.staleAfterMs ?? 15_000;
   const resubscribeDebounceMs = options?.resubscribeDebounceMs ?? 250;
+  const unusedStreamMs = options?.unusedStreamMs ?? 3_000;
   const baseBackoffMs = options?.baseBackoffMs ?? 1_000;
   const maxBackoffMs = options?.maxBackoffMs ?? 30_000;
   const now = options?.now ?? Date.now;
@@ -73,6 +75,8 @@ export function createMarketStreamClient(
   const streamRefCount = new Map<string, number>();
 
   let currentSource: EventSource | null = null;
+  /** The streams `currentSource` was opened with. */
+  let connectedStreams = new Set<string>();
   let debounceTimer: ReturnType<typeof setTimeout> | null = null;
   let backoffTimer: ReturnType<typeof setTimeout> | null = null;
   let staleInterval: ReturnType<typeof setInterval> | null = null;
@@ -114,8 +118,31 @@ export function createMarketStreamClient(
     clearDebounceTimer();
     debounceTimer = setTimeout(() => {
       debounceTimer = null;
-      resubscribe();
+      applyStreamChanges();
     }, resubscribeDebounceMs);
+  }
+
+  /**
+   * Reconnects only when the open connection does not fit any more, because the
+   * server allows a user a limited number of new connections. A coin switch
+   * leaves one stream at once and joins the next only when its history has
+   * loaded, so a stream that nobody uses stays a little longer: its frames reach
+   * no one, and the switch costs one connection instead of two.
+   */
+  function applyStreamChanges(): void {
+    const wanted = Array.from(streamRefCount.keys());
+    if (
+      currentSource === null ||
+      wanted.length === 0 ||
+      wanted.some((name) => !connectedStreams.has(name))
+    ) {
+      resubscribe();
+    } else if (wanted.length < connectedStreams.size) {
+      debounceTimer = setTimeout(() => {
+        debounceTimer = null;
+        resubscribe();
+      }, unusedStreamMs);
+    }
   }
 
   function checkStale(): void {
@@ -277,6 +304,7 @@ export function createMarketStreamClient(
 
     const source = new EventSourceImpl(fullUrl);
     currentSource = source;
+    connectedStreams = new Set(names);
 
     source.onopen = () => {
       hadBeenLive = true;

@@ -82,6 +82,19 @@ export async function fetchTickerPrices(
   return result;
 }
 
+/** Every spot symbol's last price, halted coins included. */
+export async function fetchAllTickerPrices(): Promise<Record<string, number>> {
+  const res = await fetch(`${getBaseUrl()}/ticker/price`, {
+    signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+  });
+  if (!res.ok) {
+    throw new Error(`Failed to fetch ticker prices: HTTP ${res.status}`);
+  }
+
+  const data: TickerPrice[] = await res.json();
+  return Object.fromEntries(data.map((item) => [item.symbol, parseFloat(item.price)]));
+}
+
 const KLINES_PAGE_SIZE = 1000;
 const RATE_LIMIT_DELAY_MS = 200;
 

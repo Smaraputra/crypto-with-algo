@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { isValidObjectId } from 'mongoose';
 import { NextRequest } from 'next/server';
 
 vi.mock('@/lib/mongodb', () => ({
@@ -26,10 +27,6 @@ vi.mock('@/lib/models/portfolio', () => ({
   },
 }));
 
-vi.mock('@/lib/binance', () => ({
-  fetchTickerPrices: vi.fn(),
-}));
-
 vi.mock('@/lib/redis', () => ({
   cachedFetch: vi.fn((_key: string, fetcher: () => Promise<unknown>) => fetcher()),
 }));
@@ -37,7 +34,67 @@ vi.mock('@/lib/redis', () => ({
 import { GET } from './route';
 import { Alert } from '@/lib/models/alert';
 import { Portfolio } from '@/lib/models/portfolio';
-import { fetchTickerPrices } from '@/lib/binance';
+
+/**
+ * Binance's /ticker/price: a list that holds one unknown symbol is refused as a
+ * whole with HTTP 400, and without a list every known price comes back.
+ */
+function mockPrices(known: Record<string, number>) {
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (input: unknown) => {
+      const asked = new URL(String(input)).searchParams.get('symbols');
+      const symbols = asked ? (JSON.parse(asked) as string[]) : Object.keys(known);
+      if (symbols.some((s) => !(s in known))) return { ok: false, status: 400 };
+      return {
+        ok: true,
+        json: async () => symbols.map((s) => ({ symbol: s, price: String(known[s]) })),
+      };
+    })
+  );
+}
+
+const P1 = '64b000000000000000000001';
+const PORTFOLIO_FIELDS = [
+  'holdings.avgBuyPrice',
+  'holdings.quantity',
+  'holdings.symbol',
+  'userId',
+];
+
+/** Portfolio.find by ids: like mongoose, one malformed id fails the whole query. */
+function mockPortfolios(stored: Array<{ _id: { toString(): string } } & Record<string, unknown>>) {
+  vi.mocked(Portfolio.find).mockImplementation(((query: { _id: { $in: string[] } }) => ({
+    select: (fields: string) => ({
+      lean: async () => {
+        // A portfolio can hold thousands of transactions, which this job never needs.
+        // Without one of these the alerts would silently never fire.
+        expect(fields.split(' ').sort()).toEqual(PORTFOLIO_FIELDS);
+        const ids = query._id.$in;
+        if (ids.some((id) => !isValidObjectId(id))) throw new Error('Cast to ObjectId failed');
+        return stored.filter((p) => ids.includes(p._id.toString()));
+      },
+    }),
+  })) as never);
+}
+
+function makeAlert(fields: Record<string, unknown>) {
+  return {
+    _id: 'a1',
+    userId: 'user-1',
+    type: 'price_above',
+    symbol: '',
+    portfolioId: null,
+    targetPrice: null,
+    percentChange: null,
+    referencePrice: null,
+    status: 'active',
+    recurring: false,
+    lastTriggeredAt: null,
+    cooldownMinutes: 60,
+    ...fields,
+  };
+}
 
 function makeRequest(secret?: string): NextRequest {
   const headers: Record<string, string> = {};
@@ -92,7 +149,7 @@ describe('GET /api/cron/check-alerts', () => {
         cooldownMinutes: 60,
       },
     ]);
-    vi.mocked(fetchTickerPrices).mockResolvedValue({ BTCUSDT: 105000 });
+    mockPrices({ BTCUSDT: 105000 });
     vi.mocked(Alert.updateOne).mockResolvedValue({} as never);
 
     const res = await GET(makeRequest('test-secret'));
@@ -121,7 +178,7 @@ describe('GET /api/cron/check-alerts', () => {
         cooldownMinutes: 60,
       },
     ]);
-    vi.mocked(fetchTickerPrices).mockResolvedValue({ BTCUSDT: 95000 });
+    mockPrices({ BTCUSDT: 95000 });
 
     const res = await GET(makeRequest('test-secret'));
     const data = await res.json();
@@ -145,7 +202,7 @@ describe('GET /api/cron/check-alerts', () => {
         cooldownMinutes: 60,
       },
     ]);
-    vi.mocked(fetchTickerPrices).mockResolvedValue({ ETHUSDT: 2500 });
+    mockPrices({ ETHUSDT: 2500 });
     vi.mocked(Alert.updateOne).mockResolvedValue({} as never);
 
     const res = await GET(makeRequest('test-secret'));
@@ -169,7 +226,7 @@ describe('GET /api/cron/check-alerts', () => {
         cooldownMinutes: 60,
       },
     ]);
-    vi.mocked(fetchTickerPrices).mockResolvedValue({ BTCUSDT: 106000 });
+    mockPrices({ BTCUSDT: 106000 });
     vi.mocked(Alert.updateOne).mockResolvedValue({} as never);
 
     const res = await GET(makeRequest('test-secret'));
@@ -194,7 +251,7 @@ describe('GET /api/cron/check-alerts', () => {
         lastTriggeredAt: recentTime,
       },
     ]);
-    vi.mocked(fetchTickerPrices).mockResolvedValue({ BTCUSDT: 105000 });
+    mockPrices({ BTCUSDT: 105000 });
 
     const res = await GET(makeRequest('test-secret'));
     const data = await res.json();
@@ -219,7 +276,7 @@ describe('GET /api/cron/check-alerts', () => {
         lastTriggeredAt: oldTime,
       },
     ]);
-    vi.mocked(fetchTickerPrices).mockResolvedValue({ BTCUSDT: 105000 });
+    mockPrices({ BTCUSDT: 105000 });
     vi.mocked(Alert.updateOne).mockResolvedValue({} as never);
 
     const res = await GET(makeRequest('test-secret'));
@@ -237,7 +294,8 @@ describe('GET /api/cron/check-alerts', () => {
         _id: 'a1',
         type: 'portfolio_value_above',
         symbol: '',
-        portfolioId: 'p1',
+        userId: 'user-1',
+        portfolioId: P1,
         targetPrice: 50000,
         status: 'active',
         recurring: false,
@@ -247,16 +305,17 @@ describe('GET /api/cron/check-alerts', () => {
         cooldownMinutes: 60,
       },
     ]);
-    vi.mocked(Portfolio.find).mockResolvedValue([
+    mockPortfolios([
       {
-        _id: { toString: () => 'p1' },
+        _id: { toString: () => P1 },
+        userId: 'user-1',
         holdings: [
           { symbol: 'BTCUSDT', quantity: 0.5 },
           { symbol: 'ETHUSDT', quantity: 10 },
         ],
       },
     ]);
-    vi.mocked(fetchTickerPrices).mockResolvedValue({
+    mockPrices({
       BTCUSDT: 100000,
       ETHUSDT: 3000,
     });
@@ -274,7 +333,8 @@ describe('GET /api/cron/check-alerts', () => {
         _id: 'a1',
         type: 'holding_change_pct',
         symbol: 'BTCUSDT',
-        portfolioId: 'p1',
+        userId: 'user-1',
+        portfolioId: P1,
         targetPrice: null,
         percentChange: -10,
         referencePrice: null,
@@ -284,20 +344,108 @@ describe('GET /api/cron/check-alerts', () => {
         cooldownMinutes: 60,
       },
     ]);
-    vi.mocked(Portfolio.find).mockResolvedValue([
+    mockPortfolios([
       {
-        _id: { toString: () => 'p1' },
+        _id: { toString: () => P1 },
+        userId: 'user-1',
         holdings: [
           { symbol: 'BTCUSDT', quantity: 0.5, avgBuyPrice: 50000 },
         ],
       },
     ]);
-    vi.mocked(fetchTickerPrices).mockResolvedValue({ BTCUSDT: 40000 });
+    mockPrices({ BTCUSDT: 40000 });
     vi.mocked(Alert.updateOne).mockResolvedValue({} as never);
 
     // pct change = (40000-50000)/50000 * 100 = -20% => |−20| >= |−10|
     const res = await GET(makeRequest('test-secret'));
     const data = await res.json();
     expect(data.triggered).toBe(1);
+  });
+
+  it('still checks the other alerts when one names a coin that does not exist', async () => {
+    vi.mocked(Alert.find).mockResolvedValue([
+      makeAlert({ _id: 'bad', userId: 'user-2', symbol: 'NOSUCHCOIN', targetPrice: 1 }),
+      makeAlert({ _id: 'good', symbol: 'BTCUSDT', targetPrice: 100000 }),
+    ]);
+    mockPrices({ BTCUSDT: 105000 });
+    vi.mocked(Alert.updateOne).mockResolvedValue({} as never);
+
+    const res = await GET(makeRequest('test-secret'));
+    expect(res.status).toBe(200);
+    expect((await res.json()).triggered).toBe(1);
+    expect(Alert.updateOne).toHaveBeenCalledExactlyOnceWith({ _id: 'good' }, expect.any(Object));
+  });
+
+  it('still checks the other alerts when one holds a malformed portfolio id', async () => {
+    const target = { type: 'portfolio_value_above', targetPrice: 50000 };
+    vi.mocked(Alert.find).mockResolvedValue([
+      makeAlert({ ...target, _id: 'bad', userId: 'user-2', portfolioId: 'not-an-id' }),
+      makeAlert({ ...target, _id: 'good', portfolioId: P1 }),
+    ]);
+    mockPortfolios([
+      { _id: { toString: () => P1 }, userId: 'user-1', holdings: [{ symbol: 'BTCUSDT', quantity: 1 }] },
+    ]);
+    mockPrices({ BTCUSDT: 105000 });
+    vi.mocked(Alert.updateOne).mockResolvedValue({} as never);
+
+    const res = await GET(makeRequest('test-secret'));
+    expect((await res.json()).triggered).toBe(1);
+    expect(Alert.updateOne).toHaveBeenCalledExactlyOnceWith({ _id: 'good' }, expect.any(Object));
+  });
+
+  it.each([
+    ['value', { type: 'portfolio_value_above', targetPrice: 1 }],
+    ['holding', { type: 'holding_change_pct', symbol: 'BTCUSDT', percentChange: 1 }],
+  ])("never evaluates a %s alert against another user's portfolio", async (_label, fields) => {
+    vi.mocked(Alert.find).mockResolvedValue([
+      makeAlert({ ...fields, userId: 'user-2', portfolioId: P1 }),
+    ]);
+    mockPortfolios([
+      {
+        _id: { toString: () => P1 },
+        userId: 'user-1',
+        holdings: [{ symbol: 'BTCUSDT', quantity: 1, avgBuyPrice: 50000 }],
+      },
+    ]);
+    mockPrices({ BTCUSDT: 105000 });
+
+    const res = await GET(makeRequest('test-secret'));
+    expect((await res.json()).triggered).toBe(0);
+    expect(Alert.updateOne).not.toHaveBeenCalled();
+  });
+
+  describe('a portfolio with a coin that has no price', () => {
+    const portfolioWith = (quantity: number) =>
+      mockPortfolios([
+        {
+          _id: { toString: () => P1 },
+          userId: 'user-1',
+          holdings: [
+            { symbol: 'BTCUSDT', quantity: 1 },
+            { symbol: 'DELISTEDUSDT', quantity },
+          ],
+        },
+      ]);
+    const run = async (type: string, targetPrice: number) => {
+      vi.mocked(Alert.find).mockResolvedValue([makeAlert({ type, targetPrice, portfolioId: P1 })]);
+      vi.mocked(Alert.updateOne).mockResolvedValue({} as never);
+      mockPrices({ BTCUSDT: 100000 });
+      return (await (await GET(makeRequest('test-secret'))).json()).triggered;
+    };
+
+    it('does not report a fall below the target, because the value is not known', async () => {
+      portfolioWith(5);
+      expect(await run('portfolio_value_below', 120000)).toBe(0);
+    });
+
+    it('still reports a rise above the target that the other coins reach alone', async () => {
+      portfolioWith(5);
+      expect(await run('portfolio_value_above', 90000)).toBe(1);
+    });
+
+    it('ignores a coin that was sold completely', async () => {
+      portfolioWith(0);
+      expect(await run('portfolio_value_below', 120000)).toBe(1);
+    });
   });
 });
