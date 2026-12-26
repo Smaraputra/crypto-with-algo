@@ -79,8 +79,9 @@ _LINE_PATTERNS: tuple[re.Pattern[str], ...] = (
     ),
     re.compile(
         r"^A-SUM (?:[1-7]|8-[145]) [0-9]+(?:\.[0-9]+)? "
-        r"fewest [0-9]+\.[0-9] middle [0-9]+\.[0-9] most [0-9]+\.[0-9] fewest at 10 minutes [0-9]+\.[0-9]$"
+        r"fewest [0-9]+\.[0-9] middle [0-9]+\.[0-9] most [0-9]+\.[0-9] best setting at 10 minutes [0-9]+\.[0-9]$"
     ),
+    re.compile(r"^A-OTHER [1-7] [0-9]+(?:\.[0-9]+)? setting [0-9]+ fewest at 10 minutes [0-9]+\.[0-9]$"),
     re.compile(r"^A-PICK [1-7] (?:DROPPED|k [0-9]+(?:\.[0-9]+)? next [0-9]+(?:\.[0-9]+)?)$"),
     re.compile(r"^A-PICK 8-[145] (?:DROPPED|k [0-9]+(?:\.[0-9]+)?)$"),
     re.compile(r"^STEP_A_DONE 0$"),
@@ -407,36 +408,34 @@ def test_account_matches_slow_reference_50_random_lists() -> None:
 
 
 def test_pick_all_rules() -> None:
-    """Check rarest passing, none passing, 10m drop-out, weak month, idea 8 source drop, and next k."""
+    """Check rarest passing, none passing, 10m rule, weak month, idea 8 source drop, and next k."""
     ks3 = IDEAS[3].thresholds  # (1.0, 1.5, 2.0, 3.0, 4.0)
 
     # 1. Rarest that passes (k=4.0 passes -> next_k is next more frequent: 3.0).
     t_rarest = _table_all(120.0, 150.0, ks3)
     p = pick(3, t_rarest)
-    assert p == Pick(idea="3", k=4.0, next_k=3.0, dropped=False, fewest_at_10m=150.0)
+    assert p == Pick(idea="3", k=4.0, next_k=3.0, dropped=False, best_at_10m=150.0)
 
-    # 2. Middle k passes (k=2.0 passes, 3.0 and 4.0 fail -> next_k is 1.5; fewest_at_10m is from k=1.0).
+    # 2. Middle k passes (k=2.0 passes, 3.0 and 4.0 fail -> next_k is 1.5; best_at_10m is max of k=2.0 and k=1.5).
     t_mid = _table_all(119.9, 150.0, ks3)
     t_mid[1.0] = ThresholdCounts(((200.0,) * N_MONTHS,), ((200.0,) * N_MONTHS,))
     t_mid[1.5] = ThresholdCounts(((160.0,) * N_MONTHS,), ((180.0,) * N_MONTHS,))
     t_mid[2.0] = ThresholdCounts(((120.0,) * N_MONTHS,), ((150.0,) * N_MONTHS,))
     p = pick(3, t_mid)
-    assert p == Pick(idea="3", k=2.0, next_k=1.5, dropped=False, fewest_at_10m=200.0)
+    assert p == Pick(idea="3", k=2.0, next_k=1.5, dropped=False, best_at_10m=180.0)
 
-    # 3. None passes at 3600s, but most frequent >= 100 at 600s -> pick k=1.0, next_k=1.5 (rarer end).
+    # 3. None passes at 3600s, both asked k >= 100 at 600s -> pick k=1.0, next_k=1.5 (rarer end).
     t_none = _table_all(105.0, 100.0, ks3)
     p = pick(3, t_none)
-    assert p == Pick(idea="3", k=1.0, next_k=1.5, dropped=False, fewest_at_10m=100.0)
+    assert p == Pick(idea="3", k=1.0, next_k=1.5, dropped=False, best_at_10m=100.0)
 
-    # 4. Drop-out at ten minutes (< 100 in one month at most frequent k).
+    # 4. One month < 100 at k=1.0 does not drop because the second k (1.5) has 120 in every month.
     t_drop = _table_all(110.0, 120.0, ks3)
     bad_600 = list((120.0,) * N_MONTHS)
     bad_600[7] = 99.9
     t_drop[1.0] = ThresholdCounts(((110.0,) * N_MONTHS,), (tuple(bad_600),))
     p = pick(3, t_drop)
-    assert p.dropped is True
-    assert p.k is None and p.next_k is None
-    assert p.fewest_at_10m == pytest.approx(99.9)
+    assert p == Pick(idea="3", k=1.0, next_k=1.5, dropped=False, best_at_10m=120.0)
 
     # 5. Per-month minimum across settings decides (two complementary settings both fail k=3.0).
     s1 = [200.0] * N_MONTHS
@@ -461,11 +460,71 @@ def test_pick_all_rules() -> None:
     bad_600_k3[2] = 99.9
     t8_k[3.0] = ThresholdCounts(((110.0,) * N_MONTHS,), (tuple(bad_600_k3),))
     p8_drop = pick("8-5", t8_k, picked_k=3.0)
-    assert p8_drop == Pick(idea="8-5", k=None, next_k=None, dropped=True, fewest_at_10m=99.9)
+    assert p8_drop == Pick(idea="8-5", k=None, next_k=None, dropped=True, best_at_10m=99.9)
     # When picked_k passes at 10m (even if < 120 at 60m), it keeps picked_k with next_k=None.
     t8_k[3.0] = ThresholdCounts(((105.0,) * N_MONTHS,), ((100.0,) * N_MONTHS,))
     p8_ok = pick("8-5", t8_k, picked_k=3.0)
-    assert p8_ok == Pick(idea="8-5", k=3.0, next_k=None, dropped=False, fewest_at_10m=100.0)
+    assert p8_ok == Pick(idea="8-5", k=3.0, next_k=None, dropped=False, best_at_10m=100.0)
+
+
+def test_drop_out_asks_each_setting_and_two_thresholds() -> None:
+    """Rule 5 asks each setting by itself over the two thresholds step B would run (one for idea 8)."""
+    ks3 = IDEAS[3].thresholds  # (1.0, 1.5, 2.0, 3.0, 4.0)
+    ks5 = IDEAS[5].thresholds  # (1.0, 1.5, 2.0, 2.5, 3.0)
+    base_3600 = (110.0,) * N_MONTHS
+    good = (120.0,) * N_MONTHS
+    weak_list = list(good)
+    weak_list[7] = 99.9
+    weak = tuple(weak_list)
+    weak_2_list = list(good)
+    weak_2_list[2] = 99.9
+    weak_2 = tuple(weak_2_list)
+
+    def _tbl(
+        ks: tuple[float, ...],
+        rows_600: dict[float, tuple[tuple[float, ...], ...]],
+        rows_3600: dict[float, tuple[tuple[float, ...], ...]] | None = None,
+    ) -> dict[float, ThresholdCounts]:
+        return {
+            k: ThresholdCounts(
+                at_3600=rows_3600[k] if rows_3600 and k in rows_3600 else (base_3600, base_3600),
+                at_600=rows_600[k],
+            )
+            for k in ks
+        }
+
+    # 1. One weak setting does not drop the idea when another setting passes at the first k.
+    t1 = _tbl(ks3, {1.0: (weak, good), 1.5: (weak, weak), 2.0: (weak, weak), 3.0: (weak, weak), 4.0: (weak, weak)})
+    assert pick(3, t1) == Pick(idea="3", k=1.0, next_k=1.5, dropped=False, best_at_10m=120.0)
+
+    # 2. The second k alone keeps the idea when the first k has only weak settings.
+    t2 = _tbl(ks3, {1.0: (weak, weak), 1.5: (weak, good), 2.0: (weak, weak), 3.0: (weak, weak), 4.0: (weak, weak)})
+    assert pick(3, t2) == Pick(idea="3", k=1.0, next_k=1.5, dropped=False, best_at_10m=120.0)
+
+    # 3. A k outside the two asked by rule 4 does not save the idea.
+    t3 = _tbl(ks3, {1.0: (weak, weak), 1.5: (weak, weak), 2.0: (good, good), 3.0: (good, good), 4.0: (good, good)})
+    assert pick(3, t3) == Pick(idea="3", k=None, next_k=None, dropped=True, best_at_10m=99.9)
+
+    # 4. Two halves are not one setting: each month has a good setting, no setting passes every month.
+    t4 = _tbl(
+        ks3,
+        {1.0: (weak, weak_2), 1.5: (weak, weak_2), 2.0: (weak, weak), 3.0: (weak, weak), 4.0: (weak, weak)},
+    )
+    assert pick(3, t4) == Pick(idea="3", k=None, next_k=None, dropped=True, best_at_10m=99.9)
+
+    # 5. The two asked k move with rule 4: k=3.0 reaches 130 so rule 4 asks 3.0 and 2.0 only.
+    t5 = _tbl(
+        ks3,
+        {1.0: (good, good), 1.5: (good, good), 2.0: (weak, weak), 3.0: (weak, weak), 4.0: (good, good)},
+        rows_3600={3.0: ((130.0,) * N_MONTHS, (130.0,) * N_MONTHS)},
+    )
+    assert pick(3, t5) == Pick(idea="3", k=None, next_k=None, dropped=True, best_at_10m=99.9)
+
+    # 6. Idea 8 asks its one k alone: one good setting keeps it, weak at that k drops despite other k.
+    t6_keep = _tbl(ks5, {k: (weak, good) if k == 2.0 else (weak, weak) for k in ks5})
+    assert pick("8-5", t6_keep, picked_k=2.0) == Pick(idea="8-5", k=2.0, next_k=None, dropped=False, best_at_10m=120.0)
+    t6_drop = _tbl(ks5, {k: (weak, weak) if k == 2.0 else (good, good) for k in ks5})
+    assert pick("8-5", t6_drop, picked_k=2.0) == Pick(idea="8-5", k=None, next_k=None, dropped=True, best_at_10m=99.9)
 
 
 def test_format_idea_k_block_uses_per_month_min() -> None:
@@ -505,7 +564,7 @@ def test_format_idea_k_block_uses_per_month_min() -> None:
     assert block[1] == "A 3 1 2023-03 signals 20 orders 15 expected 10.0"
     assert f"signals {c1.signals}" in block[14] and f"buys {c1.buys} sells 0" in block[14]
     assert block[15].startswith(f"A-COINS 3 1 AAVE {c1.orders} ADA 0 ")
-    assert block[16] == "A-SUM 3 1 fewest 5.0 middle 10.0 most 10.0 fewest at 10 minutes 5.0"
+    assert block[16] == "A-SUM 3 1 fewest 5.0 middle 10.0 most 10.0 best setting at 10 minutes 10.0"
 
 
 def test_log_before_run_continues_and_refuses_broken(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1025,10 +1084,10 @@ def test_full_cli_run_matches_slow_account(tmp_path: Path) -> None:
     )
     exp_a_coins = "A-COINS 3 1 " + " ".join(f"{sym[:-4]} {c}" for sym, c in zip(COINS, worst.coin_orders, strict=True))
     min_3600 = sorted(min(cnt.month_expected[m] for _s, cnt in entries_3600) for m in range(N_MONTHS))
-    min_600 = [min(cnt.month_expected[m] for _s, cnt in entries_600) for m in range(N_MONTHS)]
+    best_10m = max(min(cnt.month_expected) for _s, cnt in entries_600)
     exp_a_sum = (
         f"A-SUM 3 1 fewest {min_3600[0]:.1f} middle {0.5 * (min_3600[6] + min_3600[7]):.1f} "
-        f"most {min_3600[-1]:.1f} fewest at 10 minutes {min(min_600):.1f}"
+        f"most {min_3600[-1]:.1f} best setting at 10 minutes {best_10m:.1f}"
     )
     assert [ln for ln in lines if ln.startswith("A-ALL 3 1 ")] == [exp_a_all]
     assert [ln for ln in lines if ln.startswith("A-COINS 3 1 ")] == [exp_a_coins]
@@ -1167,6 +1226,24 @@ def _uniform_month_signals(per_month: int) -> SignalArrays:
     return _make_signal_arrays(rows)
 
 
+def _month_signals(per_month: Sequence[int], *, pairs: bool = False) -> SignalArrays:
+    """Build valid touch signals (chance 0.73), `per_month[m]` of them in LOOK month `m`, one hour apart.
+
+    With `pairs` each of them becomes two signals 1800 s apart and the pairs begin 7200 s apart. An account taken
+    for 3600 s then orders once a pair, one taken for 600 s twice.
+    """
+    rows: list[tuple[int, int, int, float, float, bool]] = []
+    for (m_start, _m_end), number in zip(searchcount_mod._MONTH_BOUNDS_S, per_month, strict=True):
+        for i in range(number):
+            if pairs:
+                first = m_start + 100 + i * 2 * HOLD_S_LONG
+                rows.append((first, 0, 0, 2.0, 0.73, True))
+                rows.append((first + HOLD_S_LONG // 2, 0, 0, 2.0, 0.73, True))
+            else:
+                rows.append((m_start + 100 + i * HOLD_S_LONG, 0, 0, 2.0, 0.73, True))
+    return _make_signal_arrays(rows)
+
+
 def _groups_with_counts(
     specs: tuple[Any, ...],
     counts_by_label: dict[str, int],
@@ -1238,12 +1315,112 @@ def test_idea8_stand_in_cases(tmp_path: Path) -> None:
     assert picks_i4["8-4"].dropped is True
     assert "A-PICK 8-4 DROPPED" in lines_i4
 
+    # Case 5: idea 1 stays by its second k alone (k=4 has 102.2), while 8-1 drops at its first k (k=3 has 94.9).
+    log_second = tmp_path / "keep_second_k.jsonl"
+    mid = 140
+    sig_weak = _uniform_month_signals(weak)
+    sig_mid = _uniform_month_signals(mid)
+    sig_strong = _uniform_month_signals(strong)
+    sig_empty = searchcount_mod.empty_signal_arrays()
+    sig_second: dict[tuple[Any, ...], SignalArrays] = {}
+    for sp in specs:
+        if sp.group_key in sig_second:
+            continue
+        if sp.idea_label == "1":
+            sig_second[sp.group_key] = sig_mid if sp.k == 4.0 else sig_weak
+        elif sp.idea_label == "8-1":
+            sig_second[sp.group_key] = sig_weak
+        elif sp.idea_label in ("4", "8-4"):
+            sig_second[sp.group_key] = sig_strong
+        else:
+            sig_second[sp.group_key] = sig_empty
+    lines_second, picks_second = _execute_counts_and_log(specs, sig_second, log_second, 1, "abcdef0", "LOOK")
+    logged_second = {json.loads(ln)["idea"] for ln in log_second.read_text(encoding="ascii").splitlines()}
+    assert picks_second["1"].idea == "1"
+    assert picks_second["1"].k == 3.0
+    assert picks_second["1"].next_k == 4.0
+    assert picks_second["1"].dropped is False
+    assert picks_second["1"].best_at_10m == pytest.approx(102.2)
+    assert picks_second["8-1"].dropped is True
+    assert picks_second["8-4"].dropped is False
+    assert "8-4" in logged_second
+    assert "A-PICK 1 k 3 next 4" in lines_second
+    assert "A-PICK 8-1 DROPPED" in lines_second
+    assert any(ln.startswith("A-PICK 8-4 k ") and " next " not in ln for ln in lines_second)
+    assert not any(ln.startswith("A-OTHER 1 ") for ln in lines_second)
+    assert not any(ln.startswith("A-OTHER 8") for ln in lines_second)
+
     # Verify --coin option is gone from the `time` subcommand.
     parser = _build_parser()
     with pytest.raises(RefusalError):
         parser.parse_args(
             ["time", "--data", "d", "--funding", "f", "--funding-list", "l", "--coin", "BTCUSDT", "--month", "2023-02"]
         )
+
+
+def test_other_thresholds_are_named_when_an_idea_drops(tmp_path: Path) -> None:
+    """A dropped idea names each setting at an unasked k that has 100 at 10 minutes, just before its A-PICK line.
+
+    Idea 4 stays by its counts at 10 minutes alone, at 60 minutes it has half of them.
+    """
+    specs = setting_specs()
+    c_130 = (130,) * N_MONTHS
+    c_140_m7 = tuple(130 if m == 7 else 140 for m in range(N_MONTHS))
+    c_140_m2 = tuple(130 if m == 2 else 140 for m in range(N_MONTHS))
+    sig_130 = _month_signals(c_130)
+    by_group: dict[tuple[Any, ...], SignalArrays] = {
+        (3, 1.0, 120): sig_130,
+        (3, 1.0, 600): sig_130,
+        (3, 1.5, 120): sig_130,
+        (3, 1.5, 600): sig_130,
+        (3, 2.0, 120): _month_signals((70,) * N_MONTHS, pairs=True),
+        (3, 2.0, 600): _month_signals((75,) * N_MONTHS, pairs=True),
+        (3, 3.0, 120): _month_signals(c_140_m7),
+        (3, 3.0, 600): _month_signals(c_140_m2),
+        (3, 4.0, 120): sig_130,
+        (3, 4.0, 600): _month_signals((80,) * N_MONTHS, pairs=True),
+    }
+    assert set(by_group) == {sp.group_key for sp in specs if sp.idea_label == "3"}
+
+    sig_90_pairs = _month_signals((90,) * N_MONTHS, pairs=True)
+    sig_170 = _uniform_month_signals(170)
+    signal_groups: dict[tuple[Any, ...], SignalArrays] = {}
+    for sp in specs:
+        if sp.group_key in signal_groups:
+            continue
+        if sp.idea_label == "3":
+            signal_groups[sp.group_key] = by_group[sp.group_key]
+        elif sp.idea_label == "4":
+            signal_groups[sp.group_key] = sig_90_pairs
+        else:
+            signal_groups[sp.group_key] = sig_170
+
+    lines, picks = _execute_counts_and_log(specs, signal_groups, tmp_path / "other.jsonl", 1, "abcdef0", "LOOK")
+    for ln in lines:
+        assert any(pat.fullmatch(ln) for pat in _LINE_PATTERNS), f"Unexpected line format: {ln!r}"
+    assert picks["3"].dropped is True
+    assert picks["3"].best_at_10m == pytest.approx(94.9)
+
+    expected_other_3 = [
+        "A-OTHER 3 2 setting 1 fewest at 10 minutes 102.2",
+        "A-OTHER 3 2 setting 2 fewest at 10 minutes 102.2",
+        "A-OTHER 3 2 setting 3 fewest at 10 minutes 109.5",
+        "A-OTHER 3 2 setting 4 fewest at 10 minutes 109.5",
+        "A-OTHER 3 4 setting 3 fewest at 10 minutes 116.8",
+        "A-OTHER 3 4 setting 4 fewest at 10 minutes 116.8",
+    ]
+    assert [ln for ln in lines if ln.startswith("A-OTHER 3 ")] == expected_other_3
+    assert [ln for ln in lines if ln.startswith("A-OTHER ")] == expected_other_3
+    pick3_idx = lines.index("A-PICK 3 DROPPED")
+    assert lines[pick3_idx - len(expected_other_3) : pick3_idx] == expected_other_3
+
+    ks4 = IDEAS[4].thresholds
+    assert picks["4"].k == ks4[0] and picks["4"].next_k == ks4[1]
+    assert picks["4"].dropped is False
+    assert picks["4"].best_at_10m == pytest.approx(131.4)
+    assert "A-PICK 4 k 0.1 next 0.15" in lines
+    for k_s in ("0.1", "0.15", "0.2", "0.3", "0.4"):
+        assert f"A-SUM 4 {k_s} fewest 65.7 middle 65.7 most 65.7 best setting at 10 minutes 131.4" in lines
 
 
 def test_example_picks_shows_every_kind(tmp_path: Path) -> None:
@@ -1290,6 +1467,15 @@ def test_example_picks_shows_every_kind(tmp_path: Path) -> None:
         assert [b for b in bodies if b.startswith(f"A 2 3 {month} ")] == [exp_line]
 
     specs = setting_specs()
+    expected_other_6 = [
+        f"A-OTHER 6 8 setting {sp.setting_no} fewest at 10 minutes 102.2"
+        for sp in specs
+        if sp.idea_label == "6" and sp.k == 8.0
+    ]
+    other_lines = [b for b in bodies if b.startswith("A-OTHER ")]
+    assert other_lines == expected_other_6
+    assert not any(b.startswith("A-OTHER 1 ") for b in bodies)
+
     main_specs = [sp for sp in specs if sp.idea_num != 8]
     recs = [json.loads(ln) for ln in log_path.read_text(encoding="ascii").splitlines()]
     assert [r["number"] for r in recs] == list(range(1, len(recs) + 1))

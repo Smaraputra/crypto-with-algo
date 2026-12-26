@@ -184,13 +184,17 @@ class ThresholdCounts:
 
 @dataclass(frozen=True, slots=True)
 class Pick:
-    """Picked threshold `k` and second value `next_k` for one idea, or `dropped=True`."""
+    """Picked threshold `k` and second value `next_k` for one idea, or `dropped=True`.
+
+    `best_at_10m` is the largest, over the settings that rule 5 asks, of a setting's
+    fewest expected trades in a month with the account taken for 10 minutes.
+    """
 
     idea: str
     k: float | None
     next_k: float | None
     dropped: bool
-    fewest_at_10m: float
+    best_at_10m: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -446,9 +450,9 @@ def expected_by_month(count: Count) -> tuple[float, ...]:
 
 def _validate_threshold_table(
     ks: tuple[float, ...], table: Mapping[float, ThresholdCounts], idea_name: str
-) -> tuple[dict[float, tuple[float, ...]], dict[float, tuple[float, ...]]]:
+) -> tuple[dict[float, tuple[float, ...]], dict[float, float]]:
     min_3600: dict[float, tuple[float, ...]] = {}
-    min_600: dict[float, tuple[float, ...]] = {}
+    best_600: dict[float, float] = {}
     for k in ks:
         if k not in table:
             raise ValueError(f"Missing threshold k={k!r} for idea {idea_name}")
@@ -462,8 +466,21 @@ def _validate_threshold_table(
                         f"Expected {N_MONTHS} months in {label} for idea {idea_name} k={k!r}, got {len(row)}"
                     )
         min_3600[k] = tuple(min(row[m] for row in entry.at_3600) for m in range(N_MONTHS))
-        min_600[k] = tuple(min(row[m] for row in entry.at_600) for m in range(N_MONTHS))
-    return min_3600, min_600
+        # Rule 5 asks each setting by itself: its own fewest month, then the best setting.
+        best_600[k] = max(min(row) for row in entry.at_600)
+    return min_3600, best_600
+
+
+def _asked_ks(ks: tuple[float, ...], min_3600: Mapping[float, tuple[float, ...]]) -> tuple[float, float]:
+    """Return the `k` of rule 4 and the second `k` of section 4, the two that step B would run."""
+    # Rule 4: the rarest k with at least 120 expected trades in every month at every setting, else the most frequent.
+    picked_idx = 0
+    for idx in range(len(ks) - 1, -1, -1):
+        if min(min_3600[ks[idx]]) >= PICK_MIN_EXPECTED:
+            picked_idx = idx
+            break
+    next_idx = picked_idx - 1 if picked_idx > 0 else 1
+    return ks[picked_idx], ks[next_idx]
 
 
 def pick(
@@ -478,7 +495,7 @@ def pick(
 
     if idea_name.startswith("8-"):
         if source_dropped and picked_k is None:
-            return Pick(idea=idea_name, k=None, next_k=None, dropped=True, fewest_at_10m=0.0)
+            return Pick(idea=idea_name, k=None, next_k=None, dropped=True, best_at_10m=0.0)
         if picked_k is None:
             if len(table) != 1:
                 raise ValueError(f"Idea {idea_name} requires picked_k when table has {len(table)} thresholds")
@@ -487,50 +504,32 @@ def pick(
             target_k = picked_k
         if target_k not in ks:
             raise ValueError(f"Invalid picked_k={target_k!r} for idea {idea_name}; allowed {ks!r}")
-        _min_3600, min_600 = _validate_threshold_table((target_k,), table, idea_name)
-        fewest_at_10m = min(min_600[target_k])
-        if source_dropped or fewest_at_10m < DROP_MIN_EXPECTED:
+        _min_3600, best_600 = _validate_threshold_table((target_k,), table, idea_name)
+        best_at_10m = best_600[target_k]
+        if source_dropped or best_at_10m < DROP_MIN_EXPECTED:
             return Pick(
                 idea=idea_name,
                 k=None,
                 next_k=None,
                 dropped=True,
-                fewest_at_10m=fewest_at_10m,
+                best_at_10m=best_at_10m,
             )
         return Pick(
             idea=idea_name,
             k=target_k,
             next_k=None,
             dropped=False,
-            fewest_at_10m=fewest_at_10m,
+            best_at_10m=best_at_10m,
         )
 
-    min_3600, min_600 = _validate_threshold_table(ks, table, idea_name)
+    min_3600, best_600 = _validate_threshold_table(ks, table, idea_name)
+    rule4_k, next_k = _asked_ks(ks, min_3600)
 
-    fewest_at_10m = min(min_600[ks[0]])
-    if source_dropped or fewest_at_10m < DROP_MIN_EXPECTED:
-        return Pick(
-            idea=idea_name,
-            k=None,
-            next_k=None,
-            dropped=True,
-            fewest_at_10m=fewest_at_10m,
-        )
-
-    picked_idx = 0
-    for idx in range(len(ks) - 1, -1, -1):
-        if min(min_3600[ks[idx]]) >= PICK_MIN_EXPECTED:
-            picked_idx = idx
-            break
-
-    next_idx = picked_idx - 1 if picked_idx > 0 else 1
-    return Pick(
-        idea=idea_name,
-        k=ks[picked_idx],
-        next_k=ks[next_idx],
-        dropped=False,
-        fewest_at_10m=fewest_at_10m,
-    )
+    # Rule 5: only the two k that step B would run, and one good setting is enough.
+    best_at_10m = max(best_600[rule4_k], best_600[next_k])
+    if source_dropped or best_at_10m < DROP_MIN_EXPECTED:
+        return Pick(idea=idea_name, k=None, next_k=None, dropped=True, best_at_10m=best_at_10m)
+    return Pick(idea=idea_name, k=rule4_k, next_k=next_k, dropped=False, best_at_10m=best_at_10m)
 
 
 class _SignalBuffer:
@@ -733,7 +732,7 @@ _EXAMPLE_PICKS_BASE: dict[str, tuple[int, ...]] = {
     "3": (400, 350, 300, 250, 200),
     "4": (400, 300, 200, 100, 50),
     "5": (500, 400, 165, 164, 50),
-    "6": (100, 80, 60, 40, 20),
+    "6": (100, 80, 60, 40, 140),
     "7": (400, 300, 200, 200, 100),
     "8-5": (300, 300, 300, 300, 300),
     "8-1": (300, 300, 300, 300, 300),
@@ -880,16 +879,15 @@ def _format_idea_k_block(
     coin_parts = " ".join(f"{lbl} {cnt}" for lbl, cnt in zip(COIN_LABELS, worst_cnt.coin_orders, strict=True))
     lines.append(f"A-COINS {idea_label} {k_s} {coin_parts}")
 
-    # A-SUM reflects the per-month minimums across settings that govern `pick`.
+    # A-SUM gives per-month minimums at 60 minutes (rule 4) and the best setting at 10 minutes (rule 5).
     min_3600 = [min(cnt.month_expected[m] for _sno, cnt in entries_3600) for m in range(N_MONTHS)]
-    min_600 = [min(cnt.month_expected[m] for _sno, cnt in entries_600) for m in range(N_MONTHS)]
     fewest = min(min_3600)
     middle = _median_sorted(min_3600)
     most = max(min_3600)
-    fewest_10m = min(min_600)
+    best_10m = max(min(cnt.month_expected) for _sno, cnt in entries_600)
     lines.append(
         f"A-SUM {idea_label} {k_s} fewest {fewest:.1f} middle {middle:.1f} "
-        f"most {most:.1f} fewest at 10 minutes {fewest_10m:.1f}"
+        f"most {most:.1f} best setting at 10 minutes {best_10m:.1f}"
     )
     return lines
 
@@ -915,6 +913,22 @@ def _format_output_lines(
             )
         p = picks[idea_label]
         if p.dropped:
+            min_3600 = {
+                k_val: tuple(
+                    min(cnt.month_expected[m] for _sno, cnt in counts_3600[(idea_label, k_val)])
+                    for m in range(N_MONTHS)
+                )
+                for k_val in ks
+            }
+            asked = set(_asked_ks(ks, min_3600))
+            for k_val in ks:
+                if k_val in asked:
+                    continue
+                k_s = _fmt_k(k_val)
+                for sno, cnt in sorted(counts_600[(idea_label, k_val)], key=lambda item: item[0]):
+                    fewest_s = min(cnt.month_expected)
+                    if fewest_s >= DROP_MIN_EXPECTED:
+                        lines.append(f"A-OTHER {idea_label} {k_s} setting {sno} fewest at 10 minutes {fewest_s:.1f}")
             lines.append(f"A-PICK {idea_label} DROPPED")
         else:
             assert p.k is not None and p.next_k is not None
@@ -1049,7 +1063,7 @@ def _execute_counts_and_log(
         idea_label = f"8-{source_label}"
         src_pick = picks[source_label]
         if src_pick.dropped:
-            picks[idea_label] = Pick(idea=idea_label, k=None, next_k=None, dropped=True, fewest_at_10m=0.0)
+            picks[idea_label] = Pick(idea=idea_label, k=None, next_k=None, dropped=True, best_at_10m=0.0)
             continue
         assert src_pick.k is not None
         src_specs = [sp for sp in specs if sp.idea_label == idea_label and sp.k == src_pick.k]
@@ -1070,7 +1084,7 @@ def _execute_counts_and_log(
         si_pick = picks[stand_in_label]
         if si_pick.dropped:
             picks[idea8_stand_in_label] = Pick(
-                idea=idea8_stand_in_label, k=None, next_k=None, dropped=True, fewest_at_10m=0.0
+                idea=idea8_stand_in_label, k=None, next_k=None, dropped=True, best_at_10m=0.0
             )
         else:
             assert si_pick.k is not None
