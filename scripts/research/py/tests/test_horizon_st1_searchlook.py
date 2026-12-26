@@ -708,7 +708,7 @@ def _slow_reference_check(
                 else:
                     mu_val = float(slow_mus[r["coin"], 0])
                 ne = hold(full_tapes[r["coin"]], order, rr, fundings[r["coin"]], mu=mu_val)
-                busy_ms = pe.end_ms
+                busy_ms = part.end_ms if pe.kind == "part_end" else pe.end_ms
                 filled_rows.append(
                     (
                         COINS[r["coin"]],
@@ -1242,6 +1242,205 @@ def test_account_by_hand_three_coins(tmp_path: Path) -> None:
         (s0 + 2 * DAY_S + 502) * 1000,
     ]
     assert tbl.column("no_rise_result").to_pylist() == [40.0, -107.0, -107.0, 95.0]
+
+
+# 1b. A position closed by the end of the part keeps the account taken (section 2 rule 20).
+def test_account_stays_taken_until_the_end_of_the_part() -> None:
+    first_ms = DESIGN_FIRST_MS + 31 * DAY_MS
+    part = Part(name="HAND-END", first_ms=first_ms, end_ms=first_ms + DAY_MS, warm_ms=DAY_MS)
+    s0 = first_ms // 1000
+    st = Setting(idea=1, number=1, k=3.0, choice=(0.5, 0.25), name="a=0.5 c=0.25")
+    sig_rows = [
+        (s0 + 79_000, 0, SIDE_BUY_SIGN, 100.0, 60, 101.0, 99.0, 5.0, KIND_CODE_TOUCH, True, math.nan),
+        (s0 + 80_000, 1, SIDE_BUY_SIGN, 50.0, 60, 50.5, 49.75, 5.0, KIND_CODE_TOUCH, True, math.nan),
+        (s0 + 81_500, 2, SIDE_SELL_SIGN, 20.0, 60, 19.8, 20.1, 5.0, KIND_CODE_TOUCH, True, math.nan),
+    ]
+    coin0_base: list[tuple[int, float, bool]] = [
+        (78_990_000, 100.0, True),
+        (79_005_000, 99.99, True),
+        (79_200_000, 100.05, False),
+    ]
+    coin1_trades: list[tuple[int, float, bool]] = [
+        (79_990_000, 50.0, True),
+        (80_005_000, 49.99, True),
+        (80_020_000, 50.51, False),
+    ]
+    coin2_trades: list[tuple[int, float, bool]] = [
+        (81_490_000, 20.0, False),
+        (81_505_000, 20.01, False),
+        (81_530_000, 20.11, False),
+        (81_530_500, 20.12, False),
+    ]
+
+    def _to_chunk(rows: list[tuple[int, float, bool]]) -> ChunkArrays:
+        n = len(rows)
+        return (
+            np.arange(1, n + 1, dtype=np.int64),
+            np.array([first_ms + off for off, _px, _bm in rows], dtype=np.int64),
+            np.array([px for _off, px, _bm in rows], dtype=np.float64),
+            np.ones(n, dtype=np.float64),
+            np.array([bm for _off, _px, bm in rows], dtype=np.bool_),
+        )
+
+    def _run_case(coin0_trades: list[tuple[int, float, bool]]) -> tuple[Any, pa.Table]:
+        chunks_by_coin: list[list[ChunkArrays]] = [
+            [_to_chunk(coin0_trades)],
+            [_to_chunk(coin1_trades)],
+            [_to_chunk(coin2_trades)],
+        ] + [[] for _ in range(3, N_COINS)]
+        windows = [
+            Window(chunks_by_coin[c], symbol=sym, first_ms=part.first_ms, part_end_ms=part.end_ms)
+            for c, sym in enumerate(COINS)
+        ]
+        counts_map, tables_map, stopped = run_accounts(
+            [st],
+            {(1, 1): _make_signals(sig_rows)},
+            part,
+            windows=windows,
+            fundings=[_EMPTY_FUNDING] * N_COINS,
+            mus=np.zeros((N_COINS, 1), dtype=np.float64),
+        )
+        assert not stopped
+        return counts_map[(1, 1)], tables_map[(1, 1)]
+
+    # Case A: coin 0's last trade is two hours before the end of the part.
+    cnt_a, tbl_a = _run_case(coin0_base)
+    assert cnt_a.signals == 3
+    assert cnt_a.filled == 1
+    assert cnt_a.skipped == 2
+    assert cnt_a.no_order == 0
+    assert cnt_a.refused == 0
+    assert cnt_a.taken_back == 0
+    assert cnt_a.gap == 0
+    assert cnt_a.ran_out == 0
+    assert tbl_a.num_rows == 1
+    assert tbl_a.column("coin").to_pylist() == ["AAVEUSDT"]
+    assert tbl_a.column("F").to_pylist() == [first_ms + 79_005_000]
+    assert tbl_a.column("X").to_pylist() == [100.05]
+    assert tbl_a.column("end_kind").to_pylist() == ["part_end"]
+    assert tbl_a.column("end_ms").to_pylist() == [first_ms + 79_200_000]
+    assert math.isclose(tbl_a.column("result")[0].as_py(), -2.0025, rel_tol=0.0, abs_tol=1e-6)
+
+    # Case B: control where coin 0 hits its target so the later two trades run.
+    cnt_b, tbl_b = _run_case(coin0_base + [(79_300_000, 101.01, False)])
+    assert cnt_b.filled == 3
+    assert cnt_b.skipped == 0
+    assert tbl_b.column("coin").to_pylist() == ["AAVEUSDT", "ADAUSDT", "BNBUSDT"]
+    assert tbl_b.column("side").to_pylist() == [1, 1, -1]
+    assert tbl_b.column("end_kind").to_pylist() == ["target", "target", "stop"]
+    assert [ms - first_ms for ms in tbl_b.column("end_ms").to_pylist()] == [79_300_000, 80_020_000, 81_531_000]
+    assert tbl_b.column("X").to_pylist() == [101.0, 50.5, 20.12]
+    for got, exp in zip(tbl_b.column("result").to_pylist(), [95.98, 95.98, -67.03], strict=True):
+        assert math.isclose(got, exp, rel_tol=0.0, abs_tol=1e-6)
+
+
+# 1c. Only the plain exit decides how long the account is taken.
+def test_only_the_plain_exit_keeps_the_account_until_the_end() -> None:
+    first_ms = DESIGN_FIRST_MS + 31 * DAY_MS
+    part = Part(name="HAND-END", first_ms=first_ms, end_ms=first_ms + DAY_MS, warm_ms=DAY_MS)
+    s0 = first_ms // 1000
+    st_1 = Setting(idea=1, number=1, k=3.0, choice=(0.5, 0.25), name="a=0.5 c=0.25")
+    st_5 = Setting(idea=5, number=1, k=1.0, choice=(0.25, 0.0), name="q=0.25 e=0")
+    sig_1 = _make_signals(
+        [
+            (s0 + 100, 0, SIDE_BUY_SIGN, 100.0, 60, 101.0, 99.0, 5.0, KIND_CODE_TOUCH, True, math.nan),
+            (s0 + 300, 1, SIDE_BUY_SIGN, 100.0, 60, 101.0, 99.0, 5.0, KIND_CODE_TOUCH, True, math.nan),
+        ]
+    )
+    sig_5 = _make_signals(
+        [
+            (s0 + 100, 2, SIDE_BUY_SIGN, 100.0, 60, 101.0, 99.0, 5.0, KIND_CODE_TOUCH, True, math.nan),
+            (s0 + 300, 1, SIDE_BUY_SIGN, 100.0, 60, 101.0, 99.0, 5.0, KIND_CODE_TOUCH, True, math.nan),
+            (s0 + 82_799, 1, SIDE_BUY_SIGN, 100.0, 60, 101.0, 99.0, 5.0, KIND_CODE_TOUCH, True, math.nan),
+        ]
+    )
+    outcomes: dict[tuple[int, int], OrderOutcome] = {
+        (0, s0 + 100): OrderOutcome(
+            rest=Rest(kind="filled", end_ms=(s0 + 101) * 1000, index=0),
+            plain_exit=Exit(
+                kind="target",
+                price=101.0,
+                resting=True,
+                end_ms=(s0 + 200) * 1000,
+                funding_bp=0.0,
+                result_bp=95.98,
+                ahead=None,
+            ),
+            no_rise_exit=Exit(
+                kind="part_end",
+                price=100.0,
+                resting=False,
+                end_ms=(s0 + 70_000) * 1000,
+                funding_bp=0.0,
+                result_bp=-7.0,
+                ahead=None,
+            ),
+            mu=0.0,
+        ),
+        (2, s0 + 100): OrderOutcome(
+            rest=Rest(kind="filled", end_ms=(s0 + 101) * 1000, index=0),
+            plain_exit=Exit(
+                kind="part_end",
+                price=100.0,
+                resting=False,
+                end_ms=(s0 + 200) * 1000,
+                funding_bp=0.0,
+                result_bp=-7.0,
+                ahead=None,
+            ),
+            no_rise_exit=Exit(
+                kind="target",
+                price=101.0,
+                resting=True,
+                end_ms=(s0 + 150) * 1000,
+                funding_bp=0.0,
+                result_bp=95.98,
+                ahead=None,
+            ),
+            mu=0.0,
+        ),
+        (1, s0 + 300): OrderOutcome(
+            rest=Rest(kind="filled", end_ms=(s0 + 301) * 1000, index=1),
+            plain_exit=Exit(
+                kind="target",
+                price=101.0,
+                resting=True,
+                end_ms=(s0 + 400) * 1000,
+                funding_bp=0.0,
+                result_bp=95.98,
+                ahead=None,
+            ),
+            no_rise_exit=Exit(
+                kind="target",
+                price=101.0,
+                resting=True,
+                end_ms=(s0 + 400) * 1000,
+                funding_bp=0.0,
+                result_bp=95.98,
+                ahead=None,
+            ),
+            mu=0.0,
+        ),
+    }
+
+    called: list[tuple[int, int]] = []
+
+    def fake_run_order(coin_idx: int, order: Order) -> OrderOutcome:
+        called.append((coin_idx, order.s))
+        return outcomes[(coin_idx, order.s)]
+
+    counts_map, _tables_map, stopped = run_accounts(
+        [st_1, st_5],
+        {(1, 1): sig_1, (5, 1): sig_5},
+        part,
+        run_order=fake_run_order,
+    )
+    assert not stopped
+    assert sorted(called) == [(0, s0 + 100), (1, s0 + 300), (2, s0 + 100)]
+    assert counts_map[(1, 1)].filled == 2
+    assert counts_map[(1, 1)].skipped == 0
+    assert counts_map[(5, 1)].filled == 1
+    assert counts_map[(5, 1)].skipped == 2
 
 
 # 2. Two settings do not touch each other.

@@ -1385,7 +1385,11 @@ def run_accounts(
                     if outcome.plain_exit is None or outcome.no_rise_exit is None or outcome.mu is None:
                         raise ValueError("Filled OrderOutcome requires plain_exit, no_rise_exit, and mu")
                     cur_filled += 1
-                    cur_busy = outcome.plain_exit.end_ms
+                    # Rule 20: a position closed by the end of the part keeps the account taken until that end.
+                    if outcome.plain_exit.kind == "part_end":
+                        cur_busy = part.end_ms
+                    else:
+                        cur_busy = outcome.plain_exit.end_ms
                     st_rows.append(coin_idx, int(sig.kind[pos]), order, outcome)
                 else:
                     raise ValueError(f"Unknown rest outcome kind: {r_kind!r}")

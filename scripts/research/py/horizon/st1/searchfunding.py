@@ -11,8 +11,9 @@ GUARDS
   of any other month is performed.
 - Each zip file is read once into memory, hashed against `hashes`, and parsed strictly from those same bytes.
 - Refuses missing months, symlinks, files missing from or disagreeing with `hashes`, zips with != 1 entry, times
-  before their month or more than 1,000 ms after its end, non-rising times over the whole history, and rates that
-  are not plain decimals (scientific notation such as `1e-05` is explicitly refused).
+  before their month or more than 1,000 ms after its end, non-rising times over the whole history, and rates in any
+  form but two: a plain decimal such as `-0.00025`, and the short form in which the files print small rates, such as
+  `1e-05` or `-2.5e-06` (one digit, perhaps a fraction, then an exponent of one or two digits).
 """
 
 import csv
@@ -43,6 +44,7 @@ _SHA256_RE = re.compile(r"[0-9a-f]{64}", re.ASCII)
 _HASH_LINE_RE = re.compile(r"([0-9a-f]{64})  (.+)", re.ASCII)
 _DIGITS_RE = re.compile(r"[0-9]+", re.ASCII)
 _DECIMAL_RATE_RE = re.compile(r"-?[0-9]+(?:\.[0-9]+)?", re.ASCII)
+_SHORT_RATE_RE = re.compile(r"-?[0-9](?:\.[0-9]+)?[eE][+-]?[0-9]{1,2}", re.ASCII)
 
 
 class FundingError(Exception):
@@ -127,12 +129,11 @@ def load_funding_hashes(list_path: Path) -> dict[str, str]:
 
 
 def _parse_rate(raw_rate: str, file_name: str, row_no: int) -> float:
-    if "e" in raw_rate or "E" in raw_rate:
+    if _DECIMAL_RATE_RE.fullmatch(raw_rate) is None and _SHORT_RATE_RE.fullmatch(raw_rate) is None:
         raise FundingError(
-            f"{file_name}:{row_no}: scientific notation funding rate is refused ({raw_rate!r}); plain decimal required"
+            f"{file_name}:{row_no}: funding rate is neither a plain decimal nor a short form such as 1e-05 "
+            f"({raw_rate!r})"
         )
-    if _DECIMAL_RATE_RE.fullmatch(raw_rate) is None:
-        raise FundingError(f"{file_name}:{row_no}: funding rate is not a plain decimal ({raw_rate!r})")
     value = float(raw_rate)
     if not math.isfinite(value):
         raise FundingError(f"{file_name}:{row_no}: non-finite funding rate ({raw_rate!r})")

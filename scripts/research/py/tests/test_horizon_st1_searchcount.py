@@ -57,7 +57,7 @@ from horizon.st1.searchsignals import (
     posting_valid,
     signals,
 )
-from tests.test_horizon_st1_searchsignals import _make_rich_stream, _make_ten_coin_set
+from tests.test_horizon_st1_searchsignals import _blank_day, _make_rich_stream, _make_ten_coin_set
 
 _EPOCH_UTC = datetime(1970, 1, 1, tzinfo=UTC)
 _PY_ROOT = Path(__file__).resolve().parents[1]
@@ -925,16 +925,6 @@ def test_funding_header_no_header_and_refusals(tmp_path: Path) -> None:
     with pytest.raises(FundingError, match="does not rise"):
         read_funding(f_nonrise, sym, "2023-01", {z_name: sha_nr})
 
-    # Refusal: scientific notation rate (1e-05).
-    f_sci = tmp_path / "sci"
-    sha_sci = _write_zip_and_sha(
-        f_sci / sym / z_name,
-        "c.csv",
-        _write_funding_csv([(t0, 8, "1e-05")], with_header=True),
-    )
-    with pytest.raises(FundingError, match="scientific notation"):
-        read_funding(f_sci, sym, "2023-01", {z_name: sha_sci})
-
     # Refusal: non-rising times across month boundary (month 1 ends +500 ms, month 2 starts +200 ms).
     f_xmon = tmp_path / "xmon"
     z2_name = f"{sym}-fundingRate-2023-02.zip"
@@ -957,6 +947,137 @@ def test_funding_header_no_header_and_refusals(tmp_path: Path) -> None:
     bad_list.write_text("not-a-sha  archive/file.zip\n", encoding="utf-8")
     with pytest.raises(FundingError, match="malformed"):
         load_funding_hashes(bad_list)
+
+
+def test_funding_short_rates_equal_their_plain_forms(tmp_path: Path) -> None:
+    """Short funding rate forms match their plain decimal forms and exact values."""
+    sym = "BTCUSDT"
+    z_name = f"{sym}-fundingRate-2023-01.zip"
+    t0 = _utc_ms(2023, 1, 1)
+    pairs = [
+        ("1e-05", "0.00001", 1 / 100_000),
+        ("1E-5", "0.00001", 1 / 100_000),
+        ("-2.5e-06", "-0.0000025", -25 / 10_000_000),
+        ("0E-8", "0.00000000", 0.0),
+        ("9.75e-05", "0.0000975", 975 / 10_000_000),
+        ("-7e-5", "-0.00007", -7 / 100_000),
+        ("1.2e+1", "12", 12.0),
+        ("5e0", "5", 5.0),
+    ]
+    short_rows = [(t0 + i * 8 * 3_600_000, 8, short) for i, (short, _plain, _val) in enumerate(pairs)]
+    plain_rows = [(t0 + i * 8 * 3_600_000, 8, plain) for i, (_short, plain, _val) in enumerate(pairs)]
+    expected = [val for _short, _plain, val in pairs]
+
+    f_short = tmp_path / "short"
+    sha_short = _write_zip_and_sha(
+        f_short / sym / z_name,
+        f"{sym}-fundingRate-2023-01.csv",
+        _write_funding_csv(short_rows, with_header=True),
+    )
+    f_plain = tmp_path / "plain"
+    sha_plain = _write_zip_and_sha(
+        f_plain / sym / z_name,
+        f"{sym}-fundingRate-2023-01.csv",
+        _write_funding_csv(plain_rows, with_header=True),
+    )
+
+    fh_short = read_funding(f_short, sym, "2023-01", {z_name: sha_short})
+    fh_plain = read_funding(f_plain, sym, "2023-01", {z_name: sha_plain})
+    assert fh_short.rates.tolist() == expected
+    assert fh_plain.rates.tolist() == expected
+
+
+def test_funding_other_rate_forms_are_refused(tmp_path: Path) -> None:
+    """Every funding rate outside plain decimal and the short exponent form is refused."""
+    sym = "BTCUSDT"
+    z_name = f"{sym}-fundingRate-2023-01.zip"
+    t0 = _utc_ms(2023, 1, 1)
+    bad_forms = [
+        "1e-005x",
+        "1e-005",
+        "1e-5x",
+        "12e-5",
+        "e-5",
+        "-e-5",
+        "1.e-5",
+        ".5e-5",
+        "1e",
+        "1e-",
+        "+1e-5",
+        "1e-5.0",
+        "1 e-5",
+        "1e--5",
+        "0x1",
+        "nan",
+        "inf",
+        "-inf",
+        "1.",
+        ".5",
+        "",
+    ]
+    for i, raw_rate in enumerate(bad_forms):
+        folder = tmp_path / f"form-{i}"
+        sha = _write_zip_and_sha(
+            folder / sym / z_name,
+            f"{sym}-fundingRate-2023-01.csv",
+            _write_funding_csv([(t0, 8, raw_rate)], with_header=True),
+        )
+        with pytest.raises(FundingError, match="neither a plain decimal"):
+            read_funding(folder, sym, "2023-01", {z_name: sha})
+
+
+def test_funding_short_rate_decides_idea7_rank(tmp_path: Path) -> None:
+    """Short funding rates feed into idea 7's 91-rate rank with exact float equality to plain forms."""
+    sym = "BTCUSDT"
+    s0 = DESIGN_FIRST_MS // 1000 + 40 * DAY_S
+    s = s0 + 1000
+    day = _blank_day(start_s=s0, u={120: 10.0, 300: 10.0, 600: 10.0, 900: 10.0, 3600: 20.0})
+    i = s - day.base_s
+    day.last_price[: i - 1] = 100.00
+    day.last_price[i - 1 :] = 99.80
+    day.last_buy_price[:] = 99.81
+    day.last_sell_price[:] = 99.80
+    day.last_buy_rt[:] = (s - 1) * 1000
+    day.last_sell_rt[:] = (s - 1) * 1000
+
+    feb_start_ms = _utc_ms(2023, 2, 1)
+    z1_name = f"{sym}-fundingRate-2023-01.zip"
+    z2_name = f"{sym}-fundingRate-2023-02.zip"
+
+    def load_case(one: str) -> FundingHistory:
+        rates = [one if k == 40 else "0.00005" for k in range(80)] + ["0.00005"] + ["0.0001"] * 9 + ["1e-04"]
+        assert len(rates) == 91
+        rows = [((s - 10 - (90 - k) * 28_800) * 1000, 8, rates[k]) for k in range(91)]
+        jan_rows = [row for row in rows if row[0] < feb_start_ms]
+        feb_rows = [row for row in rows if row[0] >= feb_start_ms]
+        assert len(jan_rows) == 63
+        assert len(feb_rows) == 28
+
+        folder = tmp_path / one
+        sha1 = _write_zip_and_sha(
+            folder / sym / z1_name,
+            f"{sym}-fundingRate-2023-01.csv",
+            _write_funding_csv(jan_rows, with_header=True),
+        )
+        sha2 = _write_zip_and_sha(
+            folder / sym / z2_name,
+            f"{sym}-fundingRate-2023-02.csv",
+            _write_funding_csv(feb_rows, with_header=True),
+        )
+        return read_funding(folder, sym, "2023-02", {z1_name: sha1, z2_name: sha2})
+
+    hist_short = load_case("9e-05")
+    hist_plain = load_case("0.00009")
+    hist_equal = load_case("1e-04")
+
+    got_short = [sig for sig in signals(day, 7, 1.0, (0.10, 1.0), others=hist_short) if sig.s == s]
+    got_plain = [sig for sig in signals(day, 7, 1.0, (0.10, 1.0), others=hist_plain) if sig.s == s]
+    got_equal = [sig for sig in signals(day, 7, 1.0, (0.10, 1.0), others=hist_equal) if sig.s == s]
+
+    assert len(got_short) == 1 and got_short[0].side == "sell"
+    assert len(got_plain) == 1 and got_plain[0].side == "sell"
+    assert hist_short.rates.tolist() == hist_plain.rates.tolist()
+    assert len(got_equal) == 0
 
 
 def test_full_cli_run_matches_slow_account(tmp_path: Path) -> None:
