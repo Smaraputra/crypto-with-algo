@@ -15,7 +15,7 @@ vi.mock('next/navigation', () => ({
   },
 }));
 
-vi.mock('@/components/shell', () => ({
+vi.mock('@/components/shell/AppShell', () => ({
   AppShell: () => <div data-testid="app-shell">AppShellMock</div>,
 }));
 

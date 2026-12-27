@@ -52,6 +52,18 @@ describe('rateLimit', () => {
     expect(result).toBeNull();
   });
 
+  it('counts a named scope on its own key, apart from the shared one', async () => {
+    mockEval.mockResolvedValue([1, 9, Date.now() + 10000]);
+    const limiter = createRateLimiter(10, 10)!;
+    const req = () => makeRequest({ 'x-forwarded-for': '203.0.113.7' });
+    await rateLimit(req(), limiter);
+    await rateLimit(req(), limiter, { scope: 'track-record' });
+    expect(mockEval.mock.calls.map((call) => call[2])).toEqual([
+      'ratelimit:203.0.113.7',
+      'ratelimit:track-record:203.0.113.7',
+    ]);
+  });
+
   it('returns 429 response when over rate limit', async () => {
     const resetTime = Date.now() + 10000;
     mockEval.mockResolvedValue([0, 0, resetTime]);

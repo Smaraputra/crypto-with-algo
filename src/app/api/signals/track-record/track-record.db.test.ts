@@ -6,7 +6,7 @@
 // only read: every collection hashes the same after they ran, and every cache
 // key is a track-record key.
 import { createHash } from 'node:crypto';
-import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
 import mongoose, { Types } from 'mongoose';
 import { MongoMemoryServer } from 'mongodb-memory-server';
 import { NextRequest } from 'next/server';
@@ -34,6 +34,7 @@ const mocks = vi.hoisted(() => ({
 vi.mock('@/lib/auth', () => ({ auth: async () => mocks.session }));
 vi.mock('@/lib/rate-limit', () => ({
   createRateLimiter: () => null,
+  rateLimit: async () => null,
   rateLimitUser: async () => null,
 }));
 vi.mock('@/lib/mongodb', () => ({ connectDB: vi.fn() }));
@@ -44,10 +45,11 @@ vi.mock('@/lib/redis', () => ({
   },
 }));
 
-import { GET as getSummary } from './route';
+import { GET as getSummary } from '@/app/api/public/track-record/route';
 import { GET as getBars } from './bars/route';
 
 const HOUR = 3_600_000;
+const DAY = 24 * HOUR;
 const DAY0 = Date.UTC(2026, 8, 28);
 /** Re-scored bars: 72 hours from DAY0. The live record starts 48 hours in. */
 const LIVE_SINCE = DAY0 + 48 * HOUR;
@@ -144,7 +146,7 @@ function outcome(overrides: Record<string, unknown>) {
     configVersion: 8,
     candleTimestamp: LIVE_SINCE,
     horizonBars: 24,
-    resolveAt: LIVE_SINCE + 25 * HOUR,
+    resolveAt: ((overrides.candleTimestamp as number | undefined) ?? LIVE_SINCE) + 25 * HOUR,
     status: 'resolved',
     entryPrice: 60_000,
     forwardReturnPercent: 0.4,
@@ -161,6 +163,8 @@ const liveRows = Array.from({ length: 30 }, (_, i) => {
     score,
     tier: tierOf(score),
     status: pending ? 'pending' : 'resolved',
+    // The resolver runs a few minutes after a call is due.
+    resolvedAt: pending ? null : new Date(LIVE_SINCE + (i + 25) * HOUR + 5 * 60_000),
     forwardReturnPercent: pending ? null : fwdAt(i + 7),
   });
 });
@@ -186,9 +190,17 @@ afterAll(async () => {
   await mongoServer.stop();
 });
 
+/** Read a few days after the last live row, so every resolved call closed before that day. */
+const LATER = LIVE_SINCE + 6 * DAY + 5 * HOUR;
+
 beforeEach(() => {
+  vi.useFakeTimers({ now: LATER, toFake: ['Date'] });
   mocks.cacheKeys.length = 0;
   mocks.session = { user: { id: 'user-1', email: 'admin@example.com' } };
+});
+
+afterEach(() => {
+  vi.useRealTimers();
 });
 
 async function seed() {
@@ -250,7 +262,7 @@ process.env.ADMIN_EMAIL = 'admin@example.com';
 
 describe('track-record routes before the run is loaded', () => {
   it('report no run, and no bars', async () => {
-    const summary = (await (await getSummary(request('/api/signals/track-record', CELL))).json()) as TrackRecordResponse;
+    const summary = (await (await getSummary(request('/api/public/track-record', CELL))).json()) as TrackRecordResponse;
     expect(summary).toEqual({ available: false, reason: 'no-run' });
     const bars = (await (
       await getBars(request('/api/signals/track-record/bars', { ...CELL, from: DAY0, to: DAY0 + 10 * HOUR }))
@@ -263,12 +275,12 @@ describe('track-record routes before the run is loaded', () => {
 describe('track-record routes with a loaded run', () => {
   beforeAll(seed);
 
-  it('rejects anonymous callers and bad queries', async () => {
+  it('gives anonymous callers the summary but not the bars, and rejects bad queries', async () => {
     mocks.session = null;
-    expect((await getSummary(request('/api/signals/track-record', CELL))).status).toBe(401);
+    expect((await getSummary(request('/api/public/track-record', CELL))).status).toBe(200);
     expect((await getBars(request('/api/signals/track-record/bars', { ...CELL, from: 0, to: 1 }))).status).toBe(401);
     mocks.session = { user: { id: 'user-1', email: 'admin@example.com' } };
-    expect((await getSummary(request('/api/signals/track-record', { ...CELL, symbol: 'PEPEUSDT' }))).status).toBe(400);
+    expect((await getSummary(request('/api/public/track-record', { ...CELL, symbol: 'PEPEUSDT' }))).status).toBe(400);
     expect(
       (await getBars(request('/api/signals/track-record/bars', { ...CELL, from: DAY0, to: DAY0 + 2_000 * HOUR }))).status
     ).toBe(400);
@@ -277,42 +289,89 @@ describe('track-record routes with a loaded run', () => {
 
   it('answers not-scored for a cell the re-score does not cover', async () => {
     const res = (await (
-      await getSummary(request('/api/signals/track-record', { ...CELL, interval: '1m', style: 'scalping' }))
+      await getSummary(request('/api/public/track-record', { ...CELL, interval: '1m', style: 'scalping' }))
     ).json()) as TrackRecordResponse;
     expect(res).toEqual({ available: false, reason: 'not-scored' });
   });
 
-  it('returns the pooled verdict, the symbol year, the boundary and the live record', async () => {
-    const res = (await (await getSummary(request('/api/signals/track-record', CELL))).json()) as TrackRecordResponse;
-    if (!res.available) throw new Error('expected a track record');
-    expect(res.run.runId).toBe(TRACK_RECORD_RUN_ID);
-    expect(res.run).not.toHaveProperty('cells');
-    expect(res.cell).not.toHaveProperty('symbols');
-    expect(res.cell.pooled.verdict).toBe('NO DETECTABLE EDGE');
-    expect(res.symbol?.symbol).toBe('BTCUSDT');
-    expect(res.boundary).toBe(LIVE_SINCE);
-    expect(res.liveConfigVersion).toBe(8);
+  it('returns the pooled verdict, the symbol year and the live record, and only the printed fields', async () => {
+    const res = (await (await getSummary(request('/api/public/track-record', CELL))).json()) as TrackRecordResponse;
 
     // Neutral bars get outcomes too, but they are not calls: the counts leave them out.
     const isCall = (r: (typeof liveRows)[number]) => r.tier !== 'neutral';
     const resolved = liveRows.filter((r) => r.status === 'resolved');
     expect(resolved.some((r) => !isCall(r))).toBe(true);
-    expect(res.live.since).toBe(LIVE_SINCE);
-    expect(res.live.resolved).toBe(resolved.filter(isCall).length);
-    expect(res.live.pending).toBe(liveRows.filter((r) => r.status === 'pending' && isCall(r)).length);
-    expect(res.live.pending).toBeLessThan(6);
-    expect(res.live.measures).toEqual(
-      pointMeasures(resolved as Array<{ tier: string; forwardReturnPercent: number }>, 0.16)
-    );
+    const year = pointMeasures(rescored.map((b) => ({ tier: b.tier, forwardReturnPercent: b.fwd })), 0.16);
+    const live = pointMeasures(resolved as Array<{ tier: string; forwardReturnPercent: number }>, 0.16);
+
+    expect(res).toEqual({
+      available: true,
+      cell: {
+        costPercent: 0.16,
+        pooled: { verdict: 'NO DETECTABLE EDGE', bh: 0.441, bhLo: 0.387, bhHi: 0.495 },
+      },
+      symbol: {
+        first: rescored[0].t,
+        last: rescored[rescored.length - 1].t,
+        measures: { calls: year.calls, bh: year.bh, breakEven: year.breakEven, net: year.net },
+        intervals: { bh: { lo: 0.4, hi: 0.6 }, net: { lo: -0.3, hi: 0.2 } },
+      },
+      live: {
+        since: LIVE_SINCE,
+        until: LIVE_SINCE + 6 * DAY,
+        resolved: resolved.filter(isCall).length,
+        right: Math.round(live.right! * 1000) / 1000,
+        net: Math.round(live.net! * 100) / 100,
+        tooFew: true,
+      },
+    });
+  });
+
+  // A total that moved with every closed call would show each coin's side to anyone who polls it.
+  it('counts only calls that closed before today, so the live total moves once a day', async () => {
+    const readAt = async (now: number) => {
+      vi.setSystemTime(now);
+      const res = (await (await getSummary(request('/api/public/track-record', CELL))).json()) as TrackRecordResponse;
+      if (!res.available) throw new Error('expected a track record');
+      return res.live;
+    };
+    // Calls close 25 hours after their bar: the first ones on day 2, the rest on day 3.
+    const day2 = LIVE_SINCE + DAY;
+    const morning = await readAt(day2 + 2 * HOUR);
+    const evening = await readAt(day2 + 23 * HOUR);
+    expect(morning).toMatchObject({ until: day2, resolved: 0 });
+    expect(evening).toEqual(morning);
+    expect((await readAt(day2 + DAY + HOUR)).resolved).toBeGreaterThan(0);
+  });
+
+  it('leaves a call due before midnight but resolved after it to the next day', async () => {
+    // Bar 22 is due at 23:00 on day 2 and resolved at 23:05. Move its resolution past midnight.
+    const midnight = LIVE_SINCE + 2 * DAY;
+    const late = { symbol: 'BTCUSDT', interval: '1h', configVersion: 8, source: 'composite', candleTimestamp: LIVE_SINCE + 20 * HOUR };
+    const before = await SignalOutcome.findOne(late).lean<{ resolvedAt: Date; tier: string }>();
+    expect(before?.tier).not.toBe('neutral');
+    const count = async (now: number) => {
+      vi.setSystemTime(now);
+      const res = (await (await getSummary(request('/api/public/track-record', CELL))).json()) as TrackRecordResponse;
+      if (!res.available) throw new Error('expected a track record');
+      return res.live.resolved;
+    };
+    const onTime = await count(midnight + HOUR);
+    try {
+      await SignalOutcome.updateOne(late, { $set: { resolvedAt: new Date(midnight + 3 * 60_000) } });
+      expect(await count(midnight + HOUR)).toBe(onTime - 1);
+      expect(await count(midnight + DAY + HOUR)).toBeGreaterThanOrEqual(onTime);
+    } finally {
+      await SignalOutcome.updateOne(late, { $set: { resolvedAt: before!.resolvedAt } });
+    }
   });
 
   it('falls back to the bar after the last re-scored bar when the symbol has no live start', async () => {
     const res = (await (
-      await getSummary(request('/api/signals/track-record', { ...CELL, symbol: 'ETHUSDT' }))
+      await getSummary(request('/api/public/track-record', { ...CELL, symbol: 'ETHUSDT' }))
     ).json()) as TrackRecordResponse;
     if (!res.available) throw new Error('expected a track record');
-    expect(res.boundary).toBe(rescored[rescored.length - 1].t + HOUR);
-    expect(res.live).toMatchObject({ resolved: 0, pending: 0 });
+    expect(res.live).toMatchObject({ since: rescored[rescored.length - 1].t + HOUR, resolved: 0 });
   });
 
   it('serves re-scored bars before the boundary and live bars from it, nothing foreign', async () => {
@@ -349,8 +408,8 @@ describe('track-record routes with a loaded run', () => {
 
   it('only reads: every collection is unchanged and every cache key is a track-record key', async () => {
     const before = await hashAll();
-    await getSummary(request('/api/signals/track-record', CELL));
-    await getSummary(request('/api/signals/track-record', { ...CELL, symbol: 'ETHUSDT' }));
+    await getSummary(request('/api/public/track-record', CELL));
+    await getSummary(request('/api/public/track-record', { ...CELL, symbol: 'ETHUSDT' }));
     await getBars(request('/api/signals/track-record/bars', { ...CELL, from: DAY0, to: DAY0 + 100 * HOUR }));
     expect(await hashAll()).toBe(before);
     expect(mocks.cacheKeys.length).toBeGreaterThan(0);

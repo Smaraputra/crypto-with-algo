@@ -168,39 +168,46 @@ export interface TrackRun extends TrackRunMeta {
   cells: CellTrack[];
 }
 
-/** The scheduler's own record for the same symbol and cell, read from SignalOutcome. */
+/** The scheduler's own closed calls for the same symbol and cell, read from SignalOutcome. */
 export interface LiveTrack {
   /** Earliest live signal bar at the re-score's configVersion, epoch ms; null when none exists. */
   since: number | null;
   resolved: number;
-  pending: number;
   measures: PointMeasures;
 }
 
 export type TrackRecordUnavailableReason = 'not-scored' | 'no-run';
 
+/** What the open track record panel prints for one symbol in one cell, and nothing more. */
 export type TrackRecordResponse =
   | { available: false; reason: TrackRecordUnavailableReason }
   | {
       available: true;
-      run: TrackRunMeta;
-      cell: Omit<CellTrack, 'symbols'>;
-      symbol: SymbolTrack | null;
-      live: LiveTrack;
-      /**
-       * Where the chart switches from re-scored bars to the live record: the
-       * symbol's liveSince, else the bar after its last re-scored bar. Null when
-       * the run has no rows for the symbol.
-       */
-      boundary: number | null;
-      /** The scorer version running live now; differs from run.configVersion after a scorer bump. */
-      liveConfigVersion: number;
+      cell: { costPercent: number; pooled: Pick<PooledTrack, 'verdict' | 'bh' | 'bhLo' | 'bhHi'> };
+      symbol:
+        | (Pick<SymbolTrack, 'first' | 'last'> & {
+            measures: Pick<PointMeasures, 'calls' | 'bh' | 'breakEven' | 'net'>;
+            intervals: Pick<SymbolTrack['intervals'], 'bh' | 'net'>;
+          })
+        | null;
+      live: Pick<LiveTrack, 'since' | 'resolved'> &
+        Pick<PointMeasures, 'right' | 'net'> & {
+          /** The live totals count calls resolved before this UTC midnight, epoch ms. */
+          until: number;
+          /** Fewer calls on a side than the research needs to judge. */
+          tooFew: boolean;
+        };
     };
 
 export interface TrackBarsResponse {
   available: boolean;
   /** The run's scorer version; the live bars returned are at this version too. Null when unavailable. */
   configVersion: number | null;
+  /**
+   * Where the chart switches from re-scored bars to the live record: the
+   * symbol's liveSince, else the bar after its last re-scored bar. Null when
+   * the run has no rows for the symbol.
+   */
   boundary: number | null;
   horizonBars: number;
   costPercent: number;

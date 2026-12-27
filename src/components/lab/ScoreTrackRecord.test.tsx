@@ -11,93 +11,24 @@ vi.mock('@/hooks/useTrackRecord', () => ({
 
 const mockRealisticData: TrackRecordResponse = {
   available: true,
-  run: {
-    runId: 'v8-rescore-2026-10-10',
-    configVersion: 8,
-    windowStart: '2025-10-01T00:00:00Z',
-    windowEnd: '2026-10-01T00:00:00Z',
-    cutoffs: { buy: 2, strong: 4 },
-    rowsSha256: 'abc',
-    reportSha256: 'def',
-    gitCommit: '1234567',
-    resamples: 1000,
-    seed: 42,
-    loadedAt: '2026-10-10T00:00:00Z',
-  },
   cell: {
-    style: 'day_trading',
-    interval: '1h',
-    horizonBars: 24,
     costPercent: 0.16,
-    pooled: {
-      rows: 15000,
-      buyN: 7500,
-      sellN: 7500,
-      bh: 0.485,
-      bhLo: 0.461,
-      bhHi: 0.509,
-      net: -0.12,
-      netLo: -0.25,
-      netHi: 0.01,
-      spearman: 0.02,
-      level: 0.05,
-      verdict: 'No edge after costs',
-    },
-    parity: {
-      matched: 15000,
-      sameTierShare: 0.95,
-      scoreCorrelation: 0.98,
-    },
+    pooled: { bh: 0.485, bhLo: 0.461, bhHi: 0.509, verdict: 'No edge after costs' },
   },
   symbol: {
-    symbol: 'BTCUSDT',
     first: 1727740800000, // 1 Oct 2024 UTC
     last: 1759276800000, // 1 Oct 2025 UTC
-    liveSince: 1759276800000,
-    measures: {
-      calls: 1520,
-      buyN: 760,
-      sellN: 760,
-      buyHit: 0.44,
-      sellHit: 0.448,
-      bh: 0.444,
-      right: 0.444,
-      meanBefore: -0.08,
-      net: -0.24,
-      wonAfterCost: 0.42,
-      avgWin: 1.2,
-      avgLoss: 1.1,
-      breakEven: 0.518,
-    },
-    intervals: {
-      right: { lo: 0.41, hi: 0.48 },
-      bh: { lo: 0.41, hi: 0.48 },
-      net: { lo: -0.54, hi: 0.04 },
-    },
-    months: [],
+    measures: { calls: 1520, bh: 0.444, breakEven: 0.518, net: -0.24 },
+    intervals: { bh: { lo: 0.41, hi: 0.48 }, net: { lo: -0.54, hi: 0.04 } },
   },
   live: {
     since: 1759276800000,
+    until: 1766620800000, // 25 Dec 2025 UTC, midnight
     resolved: 42,
-    pending: 3,
-    measures: {
-      calls: 42,
-      buyN: 18,
-      sellN: 24,
-      buyHit: 0.45,
-      sellHit: 0.55,
-      bh: 0.50,
-      right: 0.524,
-      meanBefore: 0.01,
-      net: -0.15,
-      wonAfterCost: 0.45,
-      avgWin: 1.1,
-      avgLoss: 1.0,
-      breakEven: 0.52,
-    },
+    right: 0.524,
+    net: -0.15,
+    tooFew: true,
   },
-  boundary: 1759276800000,
-  liveConfigVersion: 8,
 };
 
 describe('ScoreTrackRecord', () => {
@@ -251,24 +182,18 @@ describe('ScoreTrackRecord', () => {
     expect(screen.getByText('No track record for this coin and timeframe.')).toBeInTheDocument();
   });
 
-  it('the live line shows "Too few to judge yet" when buyN is 18 and sellN is 24, and omits it when both are 30 or more', () => {
-    // buyN 18, sellN 24
+  it('the live line shows "Too few to judge yet" while the record says so, and omits it after', () => {
     const { rerender } = render(<ScoreTrackRecord />);
     expect(
       screen.getByText(/Too few to judge yet: the research needs 30 calls on each side\./)
     ).toBeInTheDocument();
 
-    // buyN 30, sellN 35
     vi.mocked(useTrackRecordModule.useTrackRecord).mockReturnValue({
       data: {
         ...mockRealisticData,
         live: {
           ...mockRealisticData.live,
-          measures: {
-            ...mockRealisticData.live.measures,
-            buyN: 30,
-            sellN: 35,
-          },
+          tooFew: false,
         },
       },
       isLoading: false,
@@ -277,7 +202,9 @@ describe('ScoreTrackRecord', () => {
     } as unknown as ReturnType<typeof useTrackRecordModule.useTrackRecord>);
 
     rerender(<ScoreTrackRecord />);
-    expect(screen.getByText(/Live since 1 Oct 2025/)).toBeInTheDocument();
+    expect(
+      screen.getByText(/Live from 1 Oct 2025 to 24 Dec 2025: 42 resolved calls, right 52\.4%, average after costs -0\.15%\./)
+    ).toBeInTheDocument();
     expect(
       screen.queryByText(/Too few to judge yet: the research needs 30 calls on each side\./)
     ).not.toBeInTheDocument();
@@ -298,7 +225,7 @@ describe('ScoreTrackRecord', () => {
     } as unknown as ReturnType<typeof useTrackRecordModule.useTrackRecord>);
 
     render(<ScoreTrackRecord />);
-    expect(screen.queryByText(/Live since/)).not.toBeInTheDocument();
+    expect(screen.queryByText(/Live from/)).not.toBeInTheDocument();
   });
 
   it('renders the calls line and pooled line correctly', () => {

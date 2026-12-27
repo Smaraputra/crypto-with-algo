@@ -1,4 +1,5 @@
 import React from 'react';
+import Link from 'next/link';
 
 export function FeaturesPage() {
   return (
@@ -31,7 +32,7 @@ export function FeaturesPage() {
               Coin study
             </h3>
             <p className="mt-1.5 text-sm leading-relaxed text-ink-2">
-              A chart with structure overlays, a 50-period moving average and MACD, a summary across 15m, 1h, 4h and 1d, headlines, and round-trip trading costs for your hold length.
+              A chart with structure overlays, a 50-period moving average and MACD, drawing tools, and recent headlines for the coin.
             </p>
           </div>
         </div>
@@ -48,7 +49,14 @@ export function FeaturesPage() {
               Research lab
             </h3>
             <p className="mt-1.5 text-sm leading-relaxed text-ink-2">
-              Trading ideas are tested on live data, and ideas that fail stay on the record. You see each test and where it stands after you sign in.
+              Trading ideas are tested on live data, and ideas that fail stay on the record. The{' '}
+              <Link
+                href="/research/record"
+                className="font-medium text-foreground underline underline-offset-4 hover:text-foreground/80"
+              >
+                lab record
+              </Link>{' '}
+              shows each test and where it stands, and you need no account to read it.
             </p>
           </div>
           <div>
@@ -62,12 +70,12 @@ export function FeaturesPage() {
         </div>
       </section>
 
-      {/* Group 3: Your trades */}
+      {/* Group 3: Your account */}
       <section className="rounded-panel border border-line bg-card p-6 sm:p-8">
         <h2 className="text-xl font-semibold text-foreground sm:text-2xl">
-          Your trades
+          Your account
         </h2>
-        <div className="mt-6 grid grid-cols-1 gap-6 sm:grid-cols-2">
+        <div className="mt-6 grid grid-cols-1 gap-6 sm:grid-cols-3">
           <div>
             <h3 className="text-base font-semibold text-foreground">
               Portfolio
@@ -78,23 +86,6 @@ export function FeaturesPage() {
           </div>
           <div>
             <h3 className="text-base font-semibold text-foreground">
-              Journal and notes
-            </h3>
-            <p className="mt-1.5 text-sm leading-relaxed text-ink-2">
-              Log trades with the price score at the time, tag mistakes, see stats, and get discipline reminders. Keep plain text notes for your research.
-            </p>
-          </div>
-        </div>
-      </section>
-
-      {/* Group 4: Tools */}
-      <section className="rounded-panel border border-line bg-card p-6 sm:p-8">
-        <h2 className="text-xl font-semibold text-foreground sm:text-2xl">
-          Tools
-        </h2>
-        <div className="mt-6 grid grid-cols-1 gap-6 sm:grid-cols-3">
-          <div>
-            <h3 className="text-base font-semibold text-foreground">
               Price alerts
             </h3>
             <p className="mt-1.5 text-sm leading-relaxed text-ink-2">
@@ -103,10 +94,30 @@ export function FeaturesPage() {
           </div>
           <div>
             <h3 className="text-base font-semibold text-foreground">
+              Research notes
+            </h3>
+            <p className="mt-1.5 text-sm leading-relaxed text-ink-2">
+              Plain text notes for your own research.
+            </p>
+          </div>
+        </div>
+      </section>
+
+      {/* Group 4: Private tools */}
+      <section className="rounded-panel border border-line bg-card p-6 sm:p-8">
+        <h2 className="text-xl font-semibold text-foreground sm:text-2xl">
+          Private tools
+        </h2>
+        <p className="mt-2 max-w-2xl text-sm leading-relaxed text-ink-2">
+          These run on the owner&apos;s account only. A free account does not include them.
+        </p>
+        <div className="mt-6 grid grid-cols-1 gap-6 sm:grid-cols-3">
+          <div>
+            <h3 className="text-base font-semibold text-foreground">
               Cost Check
             </h3>
             <p className="mt-1.5 text-sm leading-relaxed text-ink-2">
-              Calculate fees, slippage, and funding for your own position size and hold, before you trade.
+              Fees, slippage, and funding for a position size and hold length, before the trade.
             </p>
           </div>
           <div>
@@ -114,7 +125,15 @@ export function FeaturesPage() {
               Backtest
             </h3>
             <p className="mt-1.5 text-sm leading-relaxed text-ink-2">
-              Test a price score configuration on stored history, with fees and a session breakdown.
+              A price score configuration tested on stored history, with fees and a session breakdown.
+            </p>
+          </div>
+          <div>
+            <h3 className="text-base font-semibold text-foreground">
+              Trade journal
+            </h3>
+            <p className="mt-1.5 text-sm leading-relaxed text-ink-2">
+              Trades with the price score at the time, mistake tags, stats, and discipline reminders.
             </p>
           </div>
         </div>
