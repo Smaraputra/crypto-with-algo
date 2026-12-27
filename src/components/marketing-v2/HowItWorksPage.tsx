@@ -1,4 +1,5 @@
 import React from 'react';
+import Link from 'next/link';
 
 export function HowItWorksPage() {
   return (
@@ -19,7 +20,7 @@ export function HowItWorksPage() {
             1. Create an account
           </h2>
           <p className="mt-3 text-base leading-relaxed text-ink-2">
-            Sign up with your email address. All features are free with no exchange connection, deposits, or API keys. Your portfolio holdings and notes stay private to your account.
+            Sign up with your email address. The account is free, with no exchange connection, deposits, or API keys. Your portfolio holdings and notes stay private to your account.
           </p>
         </section>
 
@@ -36,10 +37,10 @@ export function HowItWorksPage() {
         {/* Step 3 */}
         <section className="rounded-panel border border-line bg-card p-6 sm:p-8">
           <h2 className="text-xl font-semibold text-foreground">
-            3. Study a coin with its costs
+            3. Study a coin
           </h2>
           <p className="mt-3 text-base leading-relaxed text-ink-2">
-            Inspect coins with a chart, structure overlays, a 50-period moving average, and MACD. Use Cost Check to evaluate fees, slippage, and funding for your position size and hold length before you trade.
+            Open a coin to see its chart with structure overlays, a 50-period moving average, and MACD. Draw your own levels on it and read recent headlines for the coin.
           </p>
         </section>
 
@@ -49,7 +50,7 @@ export function HowItWorksPage() {
             4. Record trades and notes
           </h2>
           <p className="mt-3 text-base leading-relaxed text-ink-2">
-            Log trades in your journal with the price score at the time, tag mistakes, track cost basis with FIFO, LIFO, and HIFO, and keep plain text research notes.
+            Enter your buys and sells to track holdings and cost basis with FIFO, LIFO, and HIFO, and keep plain text research notes.
           </p>
         </section>
 
@@ -59,7 +60,14 @@ export function HowItWorksPage() {
             5. Follow the lab&apos;s record
           </h2>
           <p className="mt-3 text-base leading-relaxed text-ink-2">
-            Follow trading ideas tested on live data, where ideas that fail stay on the record. You see each test and where it stands after you sign in.
+            Follow trading ideas tested on live data, where ideas that fail stay on the record. The{' '}
+            <Link
+              href="/research/record"
+              className="font-medium text-foreground underline underline-offset-4 hover:text-foreground/80"
+            >
+              lab record
+            </Link>{' '}
+            shows each test and where it stands, with or without an account.
           </p>
         </section>
       </div>

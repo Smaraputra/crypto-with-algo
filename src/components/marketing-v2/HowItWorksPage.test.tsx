@@ -15,7 +15,7 @@ describe('HowItWorksPage', () => {
       screen.getByRole('heading', { level: 2, name: /pick coins/i })
     ).toBeInTheDocument();
     expect(
-      screen.getByRole('heading', { level: 2, name: /study a coin with its costs/i })
+      screen.getByRole('heading', { level: 2, name: /study a coin/i })
     ).toBeInTheDocument();
     expect(
       screen.getByRole('heading', { level: 2, name: /record trades and notes/i })

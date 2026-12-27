@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { isPublicPage } from '@/lib/access/policy';
 
 const authPages = ['/login', '/register'];
 const publicPrefixes = ['/login', '/register', '/verify-email', '/forgot-password', '/reset-password', '/docs', '/blog', '/features', '/how-it-works', '/terms', '/privacy'];
@@ -23,6 +24,7 @@ export function middleware(req: NextRequest) {
 
   const isPublic =
     publicExact.includes(pathname) ||
+    isPublicPage(pathname) ||
     publicPrefixes.some((path) => pathname.startsWith(path));
   if (isPublic) return NextResponse.next();
 

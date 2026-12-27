@@ -36,7 +36,7 @@ export function useTrackRecord(symbol: string, interval: string, style: TradingS
     queryKey: ['trackRecord', symbol, interval, style],
     queryFn: () => {
       const params = new URLSearchParams({ symbol, interval, style: style ?? '' });
-      return fetchJson(`/api/signals/track-record?${params}`);
+      return fetchJson(`/api/public/track-record?${params}`);
     },
     enabled: eligible,
     staleTime: SUMMARY_STALE_MS,

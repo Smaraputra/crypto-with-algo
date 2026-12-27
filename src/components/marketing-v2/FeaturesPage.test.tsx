@@ -9,8 +9,8 @@ describe('FeaturesPage', () => {
     expect(screen.getByRole('heading', { level: 1, name: 'Features' })).toBeInTheDocument();
     expect(screen.getByRole('heading', { level: 2, name: 'Market and coins' })).toBeInTheDocument();
     expect(screen.getByRole('heading', { level: 2, name: 'Research' })).toBeInTheDocument();
-    expect(screen.getByRole('heading', { level: 2, name: 'Your trades' })).toBeInTheDocument();
-    expect(screen.getByRole('heading', { level: 2, name: 'Tools' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { level: 2, name: 'Your account' })).toBeInTheDocument();
+    expect(screen.getByRole('heading', { level: 2, name: 'Private tools' })).toBeInTheDocument();
   });
 
   it('explicitly states that the price score is context only with no measured edge', () => {

@@ -61,7 +61,7 @@ describe('useTrackRecord', () => {
   it('fetches the summary for an eligible cell', async () => {
     const { result } = renderHook(() => useTrackRecord('BTCUSDT', '1h', 'day_trading'), { wrapper: createWrapper() });
     await waitFor(() => expect(result.current.isSuccess).toBe(true));
-    expect(String(fetchMock.mock.calls[0][0])).toBe('/api/signals/track-record?symbol=BTCUSDT&interval=1h&style=day_trading');
+    expect(String(fetchMock.mock.calls[0][0])).toBe('/api/public/track-record?symbol=BTCUSDT&interval=1h&style=day_trading');
     expect(result.current.data).toEqual({ available: false, reason: 'no-run' });
   });
 

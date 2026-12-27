@@ -32,7 +32,8 @@ test.describe('AppShell desktop (authenticated)', () => {
       await page.keyboard.press('Escape');
       await expect(page.getByRole('menuitem', { name: 'Cost Check' })).not.toBeVisible();
     } else {
-      // A non-admin sees neither Research nor a Tools menu (all its items are admin-only)
+      // A non-admin gets the open lab record in Research's place, and no Tools menu (all its items are admin-only)
+      await expect(nav.getByRole('link', { name: 'Lab record' })).toHaveAttribute('href', '/research/record');
       await expect(nav.getByRole('link', { name: 'Research' })).toHaveCount(0);
       await expect(nav.getByRole('button', { name: 'Tools' })).toHaveCount(0);
     }
@@ -78,6 +79,7 @@ test.describe('AppShell phone (authenticated)', () => {
       await expect(bottomNav.getByRole('link', { name: 'Journal' })).toHaveCount(0);
       await expect(bottomNav.getByRole('link', { name: 'Notes' })).toHaveCount(0);
     } else {
+      await expect(bottomNav.getByRole('link', { name: 'Lab record' })).toBeVisible();
       await expect(bottomNav.getByRole('link', { name: 'Notes' })).toBeVisible();
       await expect(bottomNav.getByRole('link', { name: 'Journal' })).toHaveCount(0);
       await expect(bottomNav.getByRole('link', { name: 'Research' })).toHaveCount(0);

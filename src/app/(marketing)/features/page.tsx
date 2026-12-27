@@ -4,7 +4,7 @@ import { FeaturesPage } from '@/components/marketing-v2';
 export const metadata: Metadata = {
   title: 'Features | CryptoWithAlgo',
   description:
-    'Explore live market tracking, research lab hypotheses, portfolio management, and trading cost tools.',
+    'Live market tracking, an open research lab, portfolio tracking, price alerts, and notes.',
 };
 
 export default function MarketingFeaturesPage() {

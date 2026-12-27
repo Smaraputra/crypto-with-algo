@@ -30,9 +30,9 @@ I tested the app's own price score as well. It did not beat chance after costs i
 
 ## What is in the app
 
-Anyone with an account can use live Binance prices and charts, a portfolio with cost basis (FIFO, LIFO and HIFO), price alerts and notes.
+Anyone can read the [research record](https://cryptowithalgo.com/research/record) without signing in. With a free account you can also use live Binance prices and charts, a portfolio with cost basis (FIFO, LIFO and HIFO), price alerts and notes.
 
-The research record, backtester, cost calculator, trade journal and paper trading pages are limited to my account on the live site. To see them, run the app yourself with your own email as `ADMIN_EMAIL`.
+The other research pages, the backtester, the cost calculator, the trade journal and the paper trading pages are limited to my account on the live site. To see them, run the app yourself with your own email as `ADMIN_EMAIL`.
 
 Behind the pages:
 
