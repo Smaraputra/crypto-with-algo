@@ -32,6 +32,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Total:** from 4,537 to 25,760, with `LEDGER_TOTAL` in `src/content/research/catalog.ts` and the lab-counts route test. The home page and the research page show the new total after the next deploy. No catalog line pin moves (the entry stands last).
 - **No result changes:** nine scans named no nominee, 0 of 5 sealed reads are spent, no rule is validated.
 
+### Fixed: the home page's lab counts follow the same limits as the lab record
+- **`/api/public/lab-counts`:** visitors who arrive together share one database read, and the route answers 503 while Redis does not answer, like the two other open lab routes. The home page leaves the live counts out then, as after any other error.
+
 ### Changed: the Telegram signals say which levels are not traded
 - **Why:** the channel showed TP1 and TP2 and replied when one was touched, but no posting rule closes at them, so a touch read like a missed close (owner 2026-12-24).
 - **Texts:** `TP1 (not traded)` and `TP2 (not traded)` on a signal, the same mark on SL1 and SL2 of CONTROL, which has no stop, `Not traded, still open, time limit <time>` (a rule without a stop: `exits <time>`) at the end of a touch reply. A real stop and a real take-profit keep their lines.

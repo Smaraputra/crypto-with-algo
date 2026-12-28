@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { connectDB } from '@/lib/mongodb';
 import { createRateLimiter, rateLimit } from '@/lib/rate-limit';
-import { cachedFetch } from '@/lib/redis';
+import { sharedCachedFetch } from '@/lib/shared-fetch';
 import { labStatusCounts } from '@/lib/signals/lab/status-counts';
 import { LEDGER_TOTAL } from '@/content/research/catalog';
 
@@ -23,11 +23,11 @@ export interface PublicLabCountsResponse {
 }
 
 export async function GET(req: NextRequest) {
-  const limited = await rateLimit(req, limiter);
+  const limited = await rateLimit(req, limiter, { failClosed: true });
   if (limited) return limited;
 
   try {
-    const data = await cachedFetch<PublicLabCountsResponse>(
+    const data = await sharedCachedFetch<PublicLabCountsResponse>(
       'public-lab-counts',
       async () => {
         await connectDB();
