@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed: a slow build no longer stops an update halfway
+- **Deploy limit:** the deploy job may take 45 minutes instead of 20. On 2026-12-28 a full rebuild took 19 minutes and 40 seconds, the limit ended the job while the new containers were created and not yet started, and the site was down for about 80 seconds until they were started by hand.
+
 ### Security: limits on what one account can do to the site
 - **Watchlists:** the candle sync follows the signal coins and the admin's own strategies and watchlist. Any account's watchlist, or a strategy from before those became an admin feature, used to start a 24-month download per coin that was kept for good. Charts are not affected, they read Binance directly.
 - **Alerts and daily snapshots:** one unknown coin or one malformed portfolio id no longer stops the run for everybody. Both jobs read all spot prices in one call (`src/lib/spot-prices.ts`, same request weight) and leave an unknown coin out. An alert is evaluated and accepted only for a portfolio of the same user. A portfolio with a coin that has no price raises no "value below" alert. Both jobs load holdings without their transactions.
