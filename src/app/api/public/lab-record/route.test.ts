@@ -44,10 +44,17 @@ describe('GET /api/public/lab-record', () => {
     expect(res.headers.get('Cache-Control')).toBe('public, s-maxage=300, stale-while-revalidate=600');
     expect(cachedFetch).toHaveBeenCalledWith('public-lab-record', expect.any(Function), 300);
     expect(connectDB).toHaveBeenCalledTimes(1);
-    expect(rateLimit).toHaveBeenCalledWith(expect.anything(), 'mock-limiter', {
-      scope: 'lab-record',
-      failClosed: true,
-    });
+    expect(rateLimit).toHaveBeenCalledWith(expect.anything(), 'mock-limiter', { failClosed: true });
+  });
+
+  it('reads the database once for visitors who arrive together', async () => {
+    vi.mocked(cachedFetch).mockImplementation(async (_key, fn) => fn());
+    vi.mocked(publicLabRecord).mockResolvedValue(RECORD);
+
+    const answers = await Promise.all(Array.from({ length: 20 }, () => GET(makeRequest())));
+    expect(answers.map((res) => res.status)).toEqual(Array(20).fill(200));
+    expect(await answers[19].json()).toEqual(RECORD);
+    expect(publicLabRecord).toHaveBeenCalledTimes(1);
   });
 
   it('returns the rate limit response before it reads anything', async () => {

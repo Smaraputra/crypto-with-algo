@@ -22,7 +22,7 @@ import { TRACK_BARS_MAX_SPAN, trackRecordCell, type TrackBarsResponse } from '@/
  * Read only, like the summary route: no writes, cache keys under `track-record:`.
  */
 
-const limiter = createRateLimiter(120, 60);
+const limiter = createRateLimiter('track-record-bars', 120, 60);
 const BARS_TTL_SECONDS = 60;
 
 const rangeSchema = z

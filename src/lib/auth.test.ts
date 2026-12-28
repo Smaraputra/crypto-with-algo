@@ -1,5 +1,5 @@
 // @vitest-environment node
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 // Mock next-auth and its ecosystem before any imports
 vi.mock('next-auth', () => ({
@@ -28,6 +28,7 @@ const mockFindById = vi.fn();
 vi.mock('./models/user', () => ({
   User: {
     findOne: vi.fn(),
+    exists: vi.fn(),
     findById: (...args: unknown[]) => mockFindById(...args),
     updateOne: vi.fn(),
   },
@@ -51,6 +52,11 @@ const nextAuthConfig = vi.mocked(NextAuth).mock.calls[0]?.[0] as
 
 beforeEach(() => {
   vi.clearAllMocks();
+  vi.stubEnv('ALLOW_REGISTRATION', 'true');
+});
+
+afterEach(() => {
+  vi.unstubAllEnvs();
 });
 
 describe('loginSchema', () => {
@@ -410,6 +416,44 @@ describe('NextAuth configuration', () => {
     });
     expect(ok).toBe(false);
     expect(User.updateOne).not.toHaveBeenCalled();
+  });
+});
+
+describe('OAuth sign-in while registration is closed', () => {
+  const google = (email: string) => ({
+    user: { id: 'u1', email },
+    account: { provider: 'google' },
+    profile: { email_verified: true, email },
+  });
+  const signIn = (args: unknown) =>
+    (nextAuthConfig!.callbacks!.signIn! as (a: unknown) => Promise<unknown>)(args);
+
+  beforeEach(() => {
+    vi.stubEnv('ALLOW_REGISTRATION', '');
+  });
+
+  it('refuses a new account and stores nothing', async () => {
+    vi.mocked(User.exists).mockResolvedValue(null);
+    expect(await signIn(google('stranger@example.com'))).toBe(false);
+    expect(User.exists).toHaveBeenCalledWith({ email: 'stranger@example.com' });
+    expect(User.updateOne).not.toHaveBeenCalled();
+  });
+
+  it('lets an existing account in', async () => {
+    vi.mocked(User.exists).mockResolvedValue({ _id: 'u1' } as never);
+    expect(await signIn(google('owner@example.com'))).toBe(true);
+  });
+
+  it('refuses when the account cannot be looked up', async () => {
+    const consoleSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.mocked(User.exists).mockRejectedValue(new Error('db down'));
+    expect(await signIn(google('stranger@example.com'))).toBe(false);
+    consoleSpy.mockRestore();
+  });
+
+  it('does not touch password sign-ins', async () => {
+    expect(await signIn({ user: { id: 'u1' }, account: { provider: 'credentials' } })).toBe(true);
+    expect(User.exists).not.toHaveBeenCalled();
   });
 });
 

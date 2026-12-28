@@ -23,7 +23,7 @@ const MTF_TTLS: Record<MtfInterval, number> = {
   '1d': 600,
 };
 
-const limiter = createRateLimiter(30, 60);
+const limiter = createRateLimiter('focus-mtf', 30, 60);
 
 export interface MtfIntervalError {
   interval: MtfInterval;

@@ -6,7 +6,7 @@ import { consumeToken } from '@/lib/auth-tokens';
 import { createRateLimiter, rateLimit } from '@/lib/rate-limit';
 
 const schema = z.object({ token: z.string().min(1) });
-const limiter = createRateLimiter(10, 60);
+const limiter = createRateLimiter('verify-email', 10, 60);
 
 export async function POST(req: NextRequest) {
   const limited = await rateLimit(req, limiter);

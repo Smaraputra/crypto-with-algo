@@ -30,10 +30,6 @@ vi.mock('@/lib/models/portfolio-snapshot', () => ({
   }),
 }));
 
-vi.mock('@/lib/binance', () => ({
-  fetchTickerPrices: vi.fn(),
-}));
-
 vi.mock('@/lib/redis', () => ({
   cachedFetch: vi.fn((_key: string, fetcher: () => Promise<unknown>) => fetcher()),
   redis: {
@@ -45,8 +41,43 @@ vi.mock('@/lib/redis', () => ({
 import { GET } from './route';
 import { Portfolio } from '@/lib/models/portfolio';
 import { PortfolioSnapshot } from '@/lib/models/portfolio-snapshot';
-import { fetchTickerPrices } from '@/lib/binance';
 import { redis } from '@/lib/redis';
+
+/**
+ * Binance's /ticker/price: a list that holds one unknown symbol is refused as a
+ * whole with HTTP 400, and without a list every known price comes back.
+ */
+function mockPrices(known: Record<string, number>) {
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (input: unknown) => {
+      const asked = new URL(String(input)).searchParams.get('symbols');
+      const symbols = asked ? (JSON.parse(asked) as string[]) : Object.keys(known);
+      if (symbols.some((s) => !(s in known))) return { ok: false, status: 400 };
+      return {
+        ok: true,
+        json: async () => symbols.map((s) => ({ symbol: s, price: String(known[s]) })),
+      };
+    })
+  );
+}
+
+function mockPortfolios(stored: unknown[]) {
+  vi.mocked(Portfolio.find).mockReturnValue({
+    select: (fields: string) => ({
+      lean: async () => {
+        // A portfolio can hold thousands of transactions, which this job never needs.
+        expect(fields.split(' ').sort()).toEqual([
+          'holdings.avgBuyPrice',
+          'holdings.quantity',
+          'holdings.symbol',
+          'userId',
+        ]);
+        return stored;
+      },
+    }),
+  } as never);
+}
 
 function makeRequest(secret?: string): NextRequest {
   const headers: Record<string, string> = {};
@@ -87,7 +118,7 @@ describe('GET /api/cron/snapshot-portfolios', () => {
   });
 
   it('returns early when no portfolios with holdings', async () => {
-    vi.mocked(Portfolio.find).mockResolvedValue([]);
+    mockPortfolios([]);
 
     const res = await GET(makeRequest('test-secret'));
     const data = await res.json();
@@ -96,7 +127,7 @@ describe('GET /api/cron/snapshot-portfolios', () => {
   });
 
   it('creates snapshot for portfolio with holdings', async () => {
-    vi.mocked(Portfolio.find).mockResolvedValue([
+    mockPortfolios([
       {
         _id: { toString: () => 'p1' },
         userId: 'user-1',
@@ -106,7 +137,7 @@ describe('GET /api/cron/snapshot-portfolios', () => {
         ],
       },
     ]);
-    vi.mocked(fetchTickerPrices).mockResolvedValue({
+    mockPrices({
       BTCUSDT: 42000,
       ETHUSDT: 2800,
     });
@@ -129,7 +160,7 @@ describe('GET /api/cron/snapshot-portfolios', () => {
   });
 
   it('skips holdings with zero quantity', async () => {
-    vi.mocked(Portfolio.find).mockResolvedValue([
+    mockPortfolios([
       {
         _id: { toString: () => 'p1' },
         userId: 'user-1',
@@ -139,7 +170,7 @@ describe('GET /api/cron/snapshot-portfolios', () => {
         ],
       },
     ]);
-    vi.mocked(fetchTickerPrices).mockResolvedValue({ ETHUSDT: 2800 });
+    mockPrices({ ETHUSDT: 2800 });
     vi.mocked(PortfolioSnapshot.findOneAndUpdate).mockResolvedValue({} as never);
 
     const res = await GET(makeRequest('test-secret'));
@@ -153,7 +184,7 @@ describe('GET /api/cron/snapshot-portfolios', () => {
   });
 
   it('skips holdings with missing price', async () => {
-    vi.mocked(Portfolio.find).mockResolvedValue([
+    mockPortfolios([
       {
         _id: { toString: () => 'p1' },
         userId: 'user-1',
@@ -163,7 +194,7 @@ describe('GET /api/cron/snapshot-portfolios', () => {
         ],
       },
     ]);
-    vi.mocked(fetchTickerPrices).mockResolvedValue({ BTCUSDT: 42000 });
+    mockPrices({ BTCUSDT: 42000 });
     vi.mocked(PortfolioSnapshot.findOneAndUpdate).mockResolvedValue({} as never);
 
     const res = await GET(makeRequest('test-secret'));
@@ -176,7 +207,7 @@ describe('GET /api/cron/snapshot-portfolios', () => {
   });
 
   it('handles multiple portfolios', async () => {
-    vi.mocked(Portfolio.find).mockResolvedValue([
+    mockPortfolios([
       {
         _id: { toString: () => 'p1' },
         userId: 'user-1',
@@ -188,7 +219,7 @@ describe('GET /api/cron/snapshot-portfolios', () => {
         holdings: [{ symbol: 'ETHUSDT', quantity: 5, avgBuyPrice: 2000 }],
       },
     ]);
-    vi.mocked(fetchTickerPrices).mockResolvedValue({
+    mockPrices({
       BTCUSDT: 50000,
       ETHUSDT: 3000,
     });
@@ -201,7 +232,7 @@ describe('GET /api/cron/snapshot-portfolios', () => {
   });
 
   it('continues on partial failure (one portfolio errors)', async () => {
-    vi.mocked(Portfolio.find).mockResolvedValue([
+    mockPortfolios([
       {
         _id: { toString: () => 'p1' },
         userId: 'user-1',
@@ -213,7 +244,7 @@ describe('GET /api/cron/snapshot-portfolios', () => {
         holdings: [{ symbol: 'ETHUSDT', quantity: 5, avgBuyPrice: 2000 }],
       },
     ]);
-    vi.mocked(fetchTickerPrices).mockResolvedValue({
+    mockPrices({
       BTCUSDT: 50000,
       ETHUSDT: 3000,
     });
@@ -232,14 +263,14 @@ describe('GET /api/cron/snapshot-portfolios', () => {
   });
 
   it('sets Redis dedup key after successful run', async () => {
-    vi.mocked(Portfolio.find).mockResolvedValue([
+    mockPortfolios([
       {
         _id: { toString: () => 'p1' },
         userId: 'user-1',
         holdings: [{ symbol: 'BTCUSDT', quantity: 1, avgBuyPrice: 40000 }],
       },
     ]);
-    vi.mocked(fetchTickerPrices).mockResolvedValue({ BTCUSDT: 50000 });
+    mockPrices({ BTCUSDT: 50000 });
     vi.mocked(PortfolioSnapshot.findOneAndUpdate).mockResolvedValue({} as never);
 
     await GET(makeRequest('test-secret'));
@@ -252,14 +283,14 @@ describe('GET /api/cron/snapshot-portfolios', () => {
   });
 
   it('uses upsert for idempotent re-runs', async () => {
-    vi.mocked(Portfolio.find).mockResolvedValue([
+    mockPortfolios([
       {
         _id: { toString: () => 'p1' },
         userId: 'user-1',
         holdings: [{ symbol: 'BTCUSDT', quantity: 1, avgBuyPrice: 40000 }],
       },
     ]);
-    vi.mocked(fetchTickerPrices).mockResolvedValue({ BTCUSDT: 50000 });
+    mockPrices({ BTCUSDT: 50000 });
     vi.mocked(PortfolioSnapshot.findOneAndUpdate).mockResolvedValue({} as never);
 
     await GET(makeRequest('test-secret'));
@@ -268,6 +299,32 @@ describe('GET /api/cron/snapshot-portfolios', () => {
       expect.any(Object),
       expect.any(Object),
       expect.objectContaining({ upsert: true })
+    );
+  });
+
+  it("still snapshots everyone else when one user's coin does not exist", async () => {
+    mockPortfolios([
+      {
+        _id: { toString: () => 'bad' },
+        userId: 'user-2',
+        holdings: [{ symbol: 'NOSUCHCOIN', quantity: 1, avgBuyPrice: 1 }],
+      },
+      {
+        _id: { toString: () => 'good' },
+        userId: 'user-1',
+        holdings: [{ symbol: 'BTCUSDT', quantity: 1, avgBuyPrice: 40000 }],
+      },
+    ]);
+    mockPrices({ BTCUSDT: 50000 });
+    vi.mocked(PortfolioSnapshot.findOneAndUpdate).mockResolvedValue({} as never);
+
+    const res = await GET(makeRequest('test-secret'));
+    expect(res.status).toBe(200);
+    expect((await res.json()).snapshots).toBe(1);
+    expect(PortfolioSnapshot.findOneAndUpdate).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ portfolioId: 'good' }),
+      expect.any(Object),
+      expect.any(Object)
     );
   });
 });

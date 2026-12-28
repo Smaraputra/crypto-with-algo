@@ -5,7 +5,7 @@ import { cachedFetch } from '@/lib/redis';
 import { labStatusCounts } from '@/lib/signals/lab/status-counts';
 import { LEDGER_TOTAL } from '@/content/research/catalog';
 
-const limiter = createRateLimiter(30, 60);
+const limiter = createRateLimiter('public-lab-counts', 30, 60);
 
 /**
  * One rejected rule: rv-v1, as counted in useLabSummary (src/components/lab/useLabSummary.ts).

@@ -1,15 +1,15 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { fetchSymbols } from '@/lib/binance';
-import { cachedFetch } from '@/lib/redis';
 import { createRateLimiter, rateLimit } from '@/lib/rate-limit';
+import { sharedCachedFetch } from '@/lib/shared-fetch';
 
-const limiter = createRateLimiter(30, 60);
+const limiter = createRateLimiter('symbols', 30, 60);
 
 export async function GET(req: NextRequest) {
   const limited = await rateLimit(req, limiter);
   if (limited) return limited;
   try {
-    const symbols = await cachedFetch(
+    const symbols = await sharedCachedFetch(
       'symbols:usdt',
       () => fetchSymbols(),
       3600

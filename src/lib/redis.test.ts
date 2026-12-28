@@ -49,6 +49,22 @@ describe('redis client', () => {
   });
 });
 
+describe('reconnecting', () => {
+  it('never gives up, because every rate limit is off while Redis is away', async () => {
+    const { default: RedisMock } = await import('ioredis');
+    await importModule();
+    const [, options] = vi.mocked(RedisMock).mock.lastCall as unknown as [
+      string,
+      { retryStrategy: (times: number) => number | null },
+    ];
+    for (const times of [1, 4, 50, 100_000]) {
+      const delay = options.retryStrategy(times);
+      expect(delay).toBeGreaterThan(0);
+      expect(delay).toBeLessThanOrEqual(1_000);
+    }
+  });
+});
+
 describe('cachedFetch', () => {
   it('returns cached data on hit without calling fetcher', async () => {
     mockGet.mockResolvedValue(JSON.stringify({ price: 100 }));

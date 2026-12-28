@@ -3,7 +3,7 @@ import { SIGNAL_OUTCOME_STATUSES, SignalOutcome, sourceMatch } from '@/lib/model
 import { SignalRescoreBar } from '@/lib/models/signal-rescore-bar';
 import { SignalRescoreRun } from '@/lib/models/signal-rescore-run';
 import type { TradingStyle } from '@/lib/models/signal-template';
-import { cachedFetch } from '@/lib/redis';
+import { sharedCachedFetch } from '@/lib/shared-fetch';
 import type { SignalTier } from '@/types/signal';
 
 import { pointMeasures, tierFromCode } from './measures';
@@ -21,7 +21,7 @@ const RUN_TTL_SECONDS = 300;
 
 /** The pinned run, schema-checked; null until the loader has written it. */
 export async function loadTrackRun(): Promise<TrackRun | null> {
-  return cachedFetch(
+  return sharedCachedFetch(
     `track-record:run:${TRACK_RECORD_RUN_ID}`,
     async () => {
       const doc = await SignalRescoreRun.findOne({ runId: TRACK_RECORD_RUN_ID }).lean<Record<string, unknown>>();

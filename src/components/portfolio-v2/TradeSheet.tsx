@@ -31,6 +31,7 @@ import {
 import { cn } from '@/lib/utils';
 import type { Holding } from '@/types/portfolio';
 import type { Symbol as MarketSymbol } from '@/types/market';
+import { MAX_NOTE_LENGTH } from '@/lib/portfolio-input';
 
 export interface TradeSheetProps {
   open: boolean;
@@ -372,6 +373,7 @@ const TradeForm: React.FC<TradeFormProps> = ({
           id="trade-note"
           type="text"
           placeholder="Optional notes"
+          maxLength={MAX_NOTE_LENGTH}
           value={note}
           onChange={(e) => setNote(e.target.value)}
           className="min-h-[44px] px-3 py-2 rounded-[12px] border border-edge bg-card text-foreground text-[14px] focus-visible:outline-3 focus-visible:outline-ring"

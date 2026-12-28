@@ -344,6 +344,20 @@ describe('track-record routes with a loaded run', () => {
     expect((await readAt(day2 + DAY + HOUR)).resolved).toBeGreaterThan(0);
   });
 
+  it('starts the new day half an hour after the midnight candle close', async () => {
+    const midnight = LIVE_SINCE + 3 * DAY;
+    const liveKeyAt = async (now: number) => {
+      vi.setSystemTime(now);
+      mocks.cacheKeys.length = 0;
+      await getSummary(request('/api/public/track-record', CELL));
+      return mocks.cacheKeys.find((key) => key.startsWith('track-record:live:'));
+    };
+    const evening = await liveKeyAt(midnight - 60_000);
+    expect(evening).toMatch(new RegExp(`:${midnight - DAY}$`));
+    expect(await liveKeyAt(midnight + 30 * 60_000 - 1)).toBe(evening);
+    expect(await liveKeyAt(midnight + 30 * 60_000)).toMatch(new RegExp(`:${midnight}$`));
+  });
+
   it('leaves a call due before midnight but resolved after it to the next day', async () => {
     // Bar 22 is due at 23:00 on day 2 and resolved at 23:05. Move its resolution past midnight.
     const midnight = LIVE_SINCE + 2 * DAY;
@@ -404,6 +418,16 @@ describe('track-record routes with a loaded run', () => {
       await getBars(request('/api/signals/track-record/bars', { ...CELL, from: DAY0, to: DAY0 + 5 * HOUR }))
     ).json()) as TrackBarsResponse;
     expect(res.bars.map((b) => b.source)).toEqual(Array(6).fill('rescore'));
+  });
+
+  it('reads the run and the live calls once for visitors who arrive together', async () => {
+    const answers = await Promise.all(
+      Array.from({ length: 20 }, () => getSummary(request('/api/public/track-record', CELL)))
+    );
+    const bodies = await Promise.all(answers.map((res) => res.json()));
+    expect(bodies[0]).toMatchObject({ available: true });
+    expect(bodies.every((body) => JSON.stringify(body) === JSON.stringify(bodies[0]))).toBe(true);
+    expect(mocks.cacheKeys).toHaveLength(2);
   });
 
   it('only reads: every collection is unchanged and every cache key is a track-record key', async () => {

@@ -3,7 +3,9 @@ import bcrypt from 'bcryptjs';
 import { z } from 'zod';
 import { connectDB } from '@/lib/mongodb';
 import { User } from '@/lib/models/user';
+import { clientIp } from '@/lib/client-ip';
 import { createRateLimiter, rateLimit } from '@/lib/rate-limit';
+import { registrationOpen } from '@/lib/registration';
 import { verifyTurnstile } from '@/lib/turnstile';
 import { createToken } from '@/lib/auth-tokens';
 import { sendEmail } from '@/lib/email/mailer';
@@ -26,10 +28,10 @@ const registerSchema = z.object({
   turnstileToken: z.string().min(1, 'Verification challenge required'),
 });
 
-const limiter = createRateLimiter(5, 60);
+const limiter = createRateLimiter('register', 5, 60);
 
 export async function POST(req: NextRequest) {
-  if (process.env.ALLOW_REGISTRATION !== 'true') {
+  if (!registrationOpen()) {
     return NextResponse.json(
       { error: 'Registration is currently disabled' },
       { status: 403 }
@@ -57,7 +59,7 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  const ip = req.headers.get('x-forwarded-for')?.split(',')[0]?.trim();
+  const ip = clientIp(req.headers);
   const turnstileOk = await verifyTurnstile(parsed.data.turnstileToken, ip);
   if (!turnstileOk) {
     return NextResponse.json({ error: 'Verification challenge failed' }, { status: 400 });
@@ -85,7 +87,7 @@ export async function POST(req: NextRequest) {
     try {
       const token = await createToken(user._id.toString(), 'verify', 24 * 60 * 60);
       const url = `${process.env.NEXTAUTH_URL}/verify-email?token=${token}`;
-      await sendEmail({ to: parsed.data.email, ...verificationEmail({ name: parsed.data.name, url }) });
+      await sendEmail({ to: parsed.data.email, ...verificationEmail({ url }) });
     } catch (mailErr) {
       console.error('Verification email failed to send:', mailErr);
     }

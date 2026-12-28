@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 
 import { connectDB } from '@/lib/mongodb';
 import { createRateLimiter, rateLimit } from '@/lib/rate-limit';
-import { cachedFetch } from '@/lib/redis';
+import { sharedCachedFetch } from '@/lib/shared-fetch';
 import { trackQuerySchema } from '@/lib/signals/track-record/schema';
 import { boundaryOf, liveTrack, loadTrackRun } from '@/lib/signals/track-record/server';
 import { trackRecordCell, type TrackRecordResponse } from '@/lib/signals/track-record/types';
@@ -15,8 +15,10 @@ import { trackRecordCell, type TrackRecordResponse } from '@/lib/signals/track-r
  * scripts/ops/load-rescore.ts), plus the scheduler's own resolved calls since
  * the live start, read from SignalOutcome. Totals only: the scored bars and the
  * calls still open stay behind the admin-only /api/signals/track-record/bars.
- * The live totals move once a day, at midnight UTC. If they moved with every
- * closed call, polling them would show each coin's side.
+ * The live totals move once a day, at 00:30 UTC, so polling them does not
+ * show each call as it closes. Where few calls close in a day (1d, 4h, a quiet
+ * day at 1h), two days compared still give the side of a closed call, never of
+ * an open one.
  *
  * Read only. It writes no collection and no Redis key the scheduler reads
  * (its cache keys start with `track-record:`). The re-scored half is
@@ -24,8 +26,10 @@ import { trackRecordCell, type TrackRecordResponse } from '@/lib/signals/track-r
  */
 
 /** Above the 30 of the other public routes: each coin or timeframe a reader picks is one request. */
-const limiter = createRateLimiter(60, 60);
+const limiter = createRateLimiter('public-track-record', 60, 60);
 const DAY_MS = 86_400_000;
+/** Midnight UTC is also a 4h close, when the signal and trader jobs need the database. */
+const NEW_DAY_DELAY_MS = 30 * 60_000;
 /** The research judges a side from this many calls. */
 const MIN_CALLS_PER_SIDE = 30;
 
@@ -38,7 +42,7 @@ const respond = (body: TrackRecordResponse) =>
   });
 
 export async function GET(req: NextRequest) {
-  const limited = await rateLimit(req, limiter, { scope: 'track-record', failClosed: true });
+  const limited = await rateLimit(req, limiter, { failClosed: true });
   if (limited) return limited;
 
   const params = req.nextUrl.searchParams;
@@ -62,8 +66,8 @@ export async function GET(req: NextRequest) {
     if (!cell) return respond({ available: false, reason: 'not-scored' });
 
     const track = cell.symbols.find((s) => s.symbol === symbol) ?? null;
-    const until = Math.floor(Date.now() / DAY_MS) * DAY_MS;
-    const live = await cachedFetch(
+    const until = Math.floor((Date.now() - NEW_DAY_DELAY_MS) / DAY_MS) * DAY_MS;
+    const live = await sharedCachedFetch(
       `track-record:live:${run.runId}:${symbol}:${interval}:${style}:${until}`,
       () =>
         liveTrack(

@@ -17,6 +17,7 @@ vi.mock('@/lib/rate-limit', () => ({
 }));
 
 import { GET } from './route';
+import { fetchTickers } from '@/lib/binance';
 import { cachedFetch } from '@/lib/redis';
 import { rateLimit } from '@/lib/rate-limit';
 
@@ -106,5 +107,15 @@ describe('GET /api/prices', () => {
 
     const res = await GET(makeRequest());
     expect(res.status).toBe(429);
+  });
+
+  it('asks Binance once when 90 visitors arrive as the cache expires', async () => {
+    vi.mocked(cachedFetch).mockImplementation((async (_key: string, fetcher: () => unknown) =>
+      fetcher()) as never);
+    vi.mocked(fetchTickers).mockResolvedValue(mockTickers);
+
+    const answers = await Promise.all(Array.from({ length: 90 }, () => GET(makeRequest())));
+    expect(answers.every((res) => res.status === 200)).toBe(true);
+    expect(fetchTickers).toHaveBeenCalledTimes(1);
   });
 });

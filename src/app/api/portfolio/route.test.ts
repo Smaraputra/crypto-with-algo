@@ -15,12 +15,14 @@ vi.mock('@/lib/models/portfolio', () => ({
     find: vi.fn(),
     findOne: vi.fn(),
     create: vi.fn(),
+    countDocuments: vi.fn(),
   },
 }));
 
 import { GET, POST } from './route';
 import { auth } from '@/lib/auth';
 import { Portfolio } from '@/lib/models/portfolio';
+import { MAX_PORTFOLIOS_PER_USER } from '@/lib/portfolio-input';
 
 function makeRequest(body?: unknown): NextRequest {
   if (body === undefined) {
@@ -37,6 +39,7 @@ const mockSession = { user: { id: 'user-1' } };
 
 beforeEach(() => {
   vi.clearAllMocks();
+  vi.mocked(Portfolio.countDocuments).mockResolvedValue(1);
 });
 
 describe('GET /api/portfolio', () => {
@@ -146,5 +149,16 @@ describe('POST /api/portfolio', () => {
     expect(res.status).toBe(409);
     const data = await res.json();
     expect(data.error).toContain('already exists');
+  });
+
+  it('returns 400 once the user has the maximum number of portfolios', async () => {
+    vi.mocked(auth).mockResolvedValue(mockSession as never);
+    vi.mocked(Portfolio.findOne).mockResolvedValue(null);
+    vi.mocked(Portfolio.countDocuments).mockResolvedValue(MAX_PORTFOLIOS_PER_USER);
+
+    const res = await POST(makeRequest({ name: 'One more' }));
+    expect(res.status).toBe(400);
+    expect(Portfolio.create).not.toHaveBeenCalled();
+    expect(Portfolio.countDocuments).toHaveBeenCalledWith({ userId: 'user-1' });
   });
 });

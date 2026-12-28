@@ -304,4 +304,15 @@ describe('POST /api/auth/register', () => {
     expect(sent.to).toBe('test@example.com');
     expect(sent.html).toContain('/verify-email?token=rawtoken');
   });
+
+  it('tells Turnstile the address our own proxy saw, not one the visitor wrote', async () => {
+    vi.mocked(verifyTurnstile).mockResolvedValue(false);
+    const req = new NextRequest('http://localhost/api/auth/register', {
+      method: 'POST',
+      body: JSON.stringify({ name: 'Test', email: 'test@example.com', password: 'Secret1!', tosAccepted: true, turnstileToken: 'ok' }),
+      headers: { 'Content-Type': 'application/json', 'x-forwarded-for': '1.2.3.4, 198.51.100.9' },
+    });
+    await POST(req);
+    expect(verifyTurnstile).toHaveBeenCalledWith('ok', '198.51.100.9');
+  });
 });

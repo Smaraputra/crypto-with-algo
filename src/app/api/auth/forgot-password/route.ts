@@ -6,10 +6,11 @@ import { createToken } from '@/lib/auth-tokens';
 import { sendEmail } from '@/lib/email/mailer';
 import { passwordResetEmail } from '@/lib/email/templates';
 import { verifyTurnstile } from '@/lib/turnstile';
+import { clientIp } from '@/lib/client-ip';
 import { createRateLimiter, rateLimit } from '@/lib/rate-limit';
 
 const schema = z.object({ email: z.email(), turnstileToken: z.string().min(1) });
-const limiter = createRateLimiter(3, 3600);
+const limiter = createRateLimiter('forgot-password', 3, 3600);
 
 export async function POST(req: NextRequest) {
   const limited = await rateLimit(req, limiter);
@@ -27,7 +28,7 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: 'Validation failed' }, { status: 400 });
   }
 
-  const ip = req.headers.get('x-forwarded-for')?.split(',')[0]?.trim();
+  const ip = clientIp(req.headers);
   if (!(await verifyTurnstile(parsed.data.turnstileToken, ip))) {
     return NextResponse.json({ error: 'Verification challenge failed' }, { status: 400 });
   }
@@ -38,7 +39,7 @@ export async function POST(req: NextRequest) {
     try {
       const token = await createToken(user._id.toString(), 'reset', 3600);
       const url = `${process.env.NEXTAUTH_URL}/reset-password?token=${token}`;
-      await sendEmail({ to: user.email, ...passwordResetEmail({ name: user.name, url }) });
+      await sendEmail({ to: user.email, ...passwordResetEmail({ url }) });
     } catch (err) {
       console.error('Password reset email failed:', err);
     }

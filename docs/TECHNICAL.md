@@ -664,7 +664,7 @@ The schedule below is taken from `src/lib/cron-jobs.ts` (the source of truth, ke
 | Job | Schedule | Endpoint | Purpose |
 |-----|----------|----------|---------|
 | check-alerts | `*/5 * * * *` | `/api/cron/check-alerts` | Evaluate price alerts against current prices |
-| sync-candles:standard | `*/15 * * * *` | `/api/cron/sync-candles` | Incrementally sync candle data for the standard intervals |
+| sync-candles:standard | `*/15 * * * *` | `/api/cron/sync-candles` | Incrementally sync candle data for the standard intervals, for the signal coins and the admin's strategies and watchlist |
 | sync-candles:1m | `*/1 * * * *` | `/api/cron/sync-candles?intervals=1m` | Sync 1-minute candles |
 | sync-candles:5m | `*/5 * * * *` | `/api/cron/sync-candles?intervals=5m` | Sync 5-minute candles |
 | compute-signals:scalping | `*/1 * * * *` | `/api/cron/compute-signals?style=scalping` | Recompute v8 single-asset signals, scalping style (5m only, 1m scoring stopped 2026-10-15) |

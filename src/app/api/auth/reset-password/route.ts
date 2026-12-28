@@ -17,7 +17,7 @@ const schema = z.object({
       'Password must contain at least one uppercase letter, one digit, and one special character'
     ),
 });
-const limiter = createRateLimiter(10, 60);
+const limiter = createRateLimiter('reset-password', 10, 60);
 
 export async function POST(req: NextRequest) {
   const limited = await rateLimit(req, limiter);

@@ -7,10 +7,10 @@ function createRedisClient(): Redis | null {
   const client = new Redis(url, {
     maxRetriesPerRequest: 3,
     lazyConnect: true,
-    retryStrategy(times) {
-      if (times > 3) return null; // stop retrying
-      return Math.min(times * 200, 2000);
-    },
+    // Never null: ioredis then gives up for good, and until the next restart the
+    // site has no rate limits and no cache, and refuses every login. A command
+    // still fails after maxRetriesPerRequest, so requests do not hang.
+    retryStrategy: (times) => Math.min(times * 200, 1000),
   });
 
   client.on('error', (err) => {

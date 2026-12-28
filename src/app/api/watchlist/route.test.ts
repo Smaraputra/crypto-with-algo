@@ -162,4 +162,19 @@ describe('PUT /api/watchlist', () => {
       { returnDocument: 'after', upsert: true }
     );
   });
+
+  it.each(['btcusdt', '<script>', 'X'.repeat(5000)])('returns 400 for a malformed symbol (%#)', async (symbol) => {
+    vi.mocked(auth).mockResolvedValue({ user: { id: 'user-1' } } as never);
+    const res = await PUT(makeRequest({ symbols: ['BTCUSDT', symbol] }));
+    expect(res.status).toBe(400);
+    expect(Watchlist.findOneAndUpdate).not.toHaveBeenCalled();
+  });
+
+  it('returns 400 instead of failing on a body that is not JSON', async () => {
+    vi.mocked(auth).mockResolvedValue({ user: { id: 'user-1' } } as never);
+    const res = await PUT(
+      new NextRequest('http://localhost/api/watchlist', { method: 'PUT', body: '{' })
+    );
+    expect(res.status).toBe(400);
+  });
 });

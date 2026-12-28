@@ -3,8 +3,11 @@ import { z } from 'zod';
 import { auth } from '@/lib/auth';
 import { fetchKlines } from '@/lib/binance';
 import { fetchPerpKlinesOhlcv } from '@/lib/binance-futures';
-import { cachedFetch } from '@/lib/redis';
-import { createRateLimiter, rateLimit } from '@/lib/rate-limit';
+import { createRateLimiter, rateLimit, rateLimitUser } from '@/lib/rate-limit';
+import { sharedCachedFetch } from '@/lib/shared-fetch';
+import { futuresSymbolSchema } from '@/lib/symbol-input';
+import { createUpstreamBudget } from '@/lib/upstream-budget';
+import { UpstreamBusyError } from '@/lib/upstream-busy-error';
 
 const VALID_INTERVALS = [
   '1m', '3m', '5m', '15m', '30m',
@@ -13,7 +16,7 @@ const VALID_INTERVALS = [
 ] as const;
 
 const querySchema = z.object({
-  symbol: z.string().min(1),
+  symbol: futuresSymbolSchema, // every spot name fits it too
   interval: z.enum(VALID_INTERVALS),
   limit: z.coerce.number().int().min(1).max(1000).default(500),
   startTime: z.coerce.number().int().positive().optional(),
@@ -37,7 +40,11 @@ const TTL_MAP: Record<string, number> = {
   '1M': 3600,
 };
 
-const limiter = createRateLimiter(20, 60);
+const limiter = createRateLimiter('price-history', 20, 60);
+/** Per account as well: one account can use many addresses. */
+const userLimiter = createRateLimiter('price-history-user', 30, 60);
+/** Any `startTime` misses the cache, so misses are counted for the whole site. */
+const withHistoryBudget = createUpstreamBudget('price-history-upstream', 120);
 
 export async function GET(req: NextRequest) {
   const session = await auth();
@@ -45,7 +52,8 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }
 
-  const limited = await rateLimit(req, limiter);
+  const { id: userId, isAdmin } = session.user;
+  const limited = (await rateLimit(req, limiter)) ?? (await rateLimitUser(userId, userLimiter));
   if (limited) return limited;
 
   const { searchParams } = req.nextUrl;
@@ -84,9 +92,9 @@ export async function GET(req: NextRequest) {
     : () => fetchKlines(symbol, interval, limit, startTime, endTime);
 
   try {
-    const data = await cachedFetch(
+    const data = await sharedCachedFetch(
       cacheKey,
-      fetcher,
+      () => withHistoryBudget<unknown>(fetcher, { isAdmin }),
       ttl
     );
 
@@ -96,6 +104,9 @@ export async function GET(req: NextRequest) {
       },
     });
   } catch (error) {
+    if (error instanceof UpstreamBusyError) {
+      return NextResponse.json({ error: error.message }, { status: 503 });
+    }
     console.error('Failed to fetch klines:', error instanceof Error ? error.message : 'Unknown error');
     return NextResponse.json({ error: 'Failed to fetch price history' }, { status: 500 });
   }

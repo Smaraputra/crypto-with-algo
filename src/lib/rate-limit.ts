@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { clientIp, rateLimitIdentity } from './client-ip';
 import { ioRedisClient } from './redis';
 
 export interface RateLimiter {
@@ -37,7 +38,13 @@ else
 end
 `;
 
+/**
+ * `name` keeps the counts of one limiter apart from every other. Limiters that
+ * shared a key also shared the count, and a 60-second window cleared the
+ * entries of an hourly one.
+ */
 export function createRateLimiter(
+  name: string,
   maxRequests: number,
   windowSeconds: number
 ): RateLimiter | null {
@@ -49,7 +56,7 @@ export function createRateLimiter(
   return {
     async limit(identifier: string) {
       const now = Date.now();
-      const key = `ratelimit:${identifier}`;
+      const key = `ratelimit:${name}:${identifier}`;
       const member = `${now}:${Math.random().toString(36).slice(2, 8)}`;
 
       const result = (await client.eval(
@@ -74,11 +81,7 @@ export function createRateLimiter(
 export async function rateLimit(
   req: NextRequest,
   limiter: RateLimiter | null,
-  options?: {
-    failClosed?: boolean;
-    /** Counts these requests on their own key. Without it, every route shares one count per address. */
-    scope?: string;
-  }
+  options?: { failClosed?: boolean; ipv6Prefix?: 48 | 64 }
 ): Promise<NextResponse | null> {
   if (!limiter) {
     // Redis not configured at all -- allow the request through.
@@ -86,12 +89,9 @@ export async function rateLimit(
     return null;
   }
 
-  const ip =
-    req.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ?? '127.0.0.1';
-
   try {
     const { success, remaining, reset } = await limiter.limit(
-      options?.scope ? `${options.scope}:${ip}` : ip
+      rateLimitIdentity(clientIp(req.headers), options?.ipv6Prefix)
     );
 
     if (!success) {
@@ -123,7 +123,7 @@ export async function rateLimit(
  * Shared rate limiter for authenticated user-data endpoints.
  * 60 requests per 60 seconds, keyed by userId.
  */
-export const authenticatedLimiter = createRateLimiter(60, 60);
+export const authenticatedLimiter = createRateLimiter('user', 60, 60);
 
 /**
  * Rate-limit by user ID (for authenticated endpoints).

@@ -5,17 +5,11 @@ import {
   PortfolioSnapshot,
   truncateToMidnightUTC,
 } from '@/lib/models/portfolio-snapshot';
-import { fetchTickerPrices } from '@/lib/binance';
-import { cachedFetch, redis } from '@/lib/redis';
+import { redis } from '@/lib/redis';
+import { getSpotPrices } from '@/lib/spot-prices';
 
 import { verifyCronSecret } from '@/lib/cron-auth';
 import { withJobRun } from '@/lib/job-run';
-
-async function getPrices(symbols: string[]): Promise<Record<string, number>> {
-  if (symbols.length === 0) return {};
-  const cacheKey = `cron:snapshot-prices:${symbols.sort().join(',')}`;
-  return cachedFetch(cacheKey, () => fetchTickerPrices(symbols), 30);
-}
 
 async function handler(req: NextRequest) {
   if (!verifyCronSecret(req)) {
@@ -38,9 +32,9 @@ async function handler(req: NextRequest) {
 
   await connectDB();
 
-  const portfolios: IPortfolio[] = await Portfolio.find({
-    'holdings.0': { $exists: true },
-  });
+  const portfolios = await Portfolio.find({ 'holdings.0': { $exists: true } })
+    .select('userId holdings.symbol holdings.quantity holdings.avgBuyPrice')
+    .lean<IPortfolio[]>();
 
   if (portfolios.length === 0) {
     return NextResponse.json({ snapshots: 0, portfolios: 0 });
@@ -53,7 +47,7 @@ async function handler(req: NextRequest) {
     }
   }
 
-  const prices = await getPrices([...allSymbols]);
+  const prices = await getSpotPrices([...allSymbols]);
 
   let snapshotCount = 0;
 
@@ -121,6 +115,6 @@ async function handler(req: NextRequest) {
   return NextResponse.json({ snapshots: snapshotCount, portfolios: portfolios.length });
 }
 
-// The handler body is unchanged; the wrapper only records that the run
-// happened and what it returned. A 401 writes nothing.
+// The wrapper only records that the run happened and what it returned.
+// A 401 writes nothing.
 export const GET = withJobRun('snapshot-portfolios', handler);

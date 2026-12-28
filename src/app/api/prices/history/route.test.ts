@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { NextRequest } from 'next/server';
+import { NextRequest, NextResponse } from 'next/server';
 import type { OHLCV } from '@/types/market';
 
 vi.mock('@/lib/auth', () => ({
@@ -19,15 +19,22 @@ vi.mock('@/lib/binance-futures', () => ({
   fetchPerpKlinesOhlcv: vi.fn(),
 }));
 
+const { budget } = vi.hoisted(() => ({ budget: { left: Infinity } }));
+
 vi.mock('@/lib/rate-limit', () => ({
-  createRateLimiter: vi.fn(() => 'mock-limiter'),
+  createRateLimiter: vi.fn((name: string) => ({
+    name,
+    limit: vi.fn(async () => ({ success: budget.left-- > 0, remaining: 0, reset: 0 })),
+  })),
   rateLimit: vi.fn(() => null),
+  rateLimitUser: vi.fn(async () => null),
 }));
 
 import { GET } from './route';
 import { auth } from '@/lib/auth';
 import { fetchKlines } from '@/lib/binance';
 import { fetchPerpKlinesOhlcv } from '@/lib/binance-futures';
+import { rateLimitUser } from '@/lib/rate-limit';
 import { cachedFetch } from '@/lib/redis';
 
 const mockKlines: OHLCV[] = [
@@ -48,6 +55,7 @@ const mockSession = { user: { id: 'user-1' } };
 beforeEach(() => {
   vi.clearAllMocks();
   vi.mocked(auth).mockResolvedValue(mockSession as never);
+  budget.left = Infinity;
 });
 
 describe('GET /api/prices/history', () => {
@@ -359,6 +367,65 @@ describe('GET /api/prices/history', () => {
 
       const data = await res.json();
       expect(data.error).toBeDefined();
+    });
+  });
+
+  describe('limits on one account', () => {
+    const missEveryTime = () =>
+      vi.mocked(cachedFetch).mockImplementation((async (_key: string, fetcher: () => unknown) =>
+        fetcher()) as never);
+
+    it('counts by account, so changing the address does not help', async () => {
+      vi.mocked(rateLimitUser).mockResolvedValueOnce(
+        NextResponse.json({ error: 'Too many requests' }, { status: 429 })
+      );
+      const res = await GET(makeRequest({ symbol: 'BTCUSDT', interval: '1m' }));
+      expect(res.status).toBe(429);
+      expect(rateLimitUser).toHaveBeenCalledWith('user-1', expect.anything());
+      expect(cachedFetch).not.toHaveBeenCalled();
+    });
+
+    it.each(['spot', 'perp'])('stops asking Binance for %s bars once the site budget is used up', async (market) => {
+      missEveryTime();
+      vi.mocked(fetchKlines).mockResolvedValue(mockKlines);
+      vi.mocked(fetchPerpKlinesOhlcv).mockResolvedValue(mockKlines);
+      budget.left = 2;
+
+      const statuses: number[] = [];
+      for (let i = 1; i <= 5; i++) {
+        const res = await GET(
+          makeRequest({ symbol: 'BTCUSDT', interval: '1m', limit: '1000', market, startTime: String(i) })
+        );
+        statuses.push(res.status);
+      }
+      expect(statuses).toEqual([200, 200, 503, 503, 503]);
+      const calls =
+        vi.mocked(fetchKlines).mock.calls.length + vi.mocked(fetchPerpKlinesOhlcv).mock.calls.length;
+      expect(calls).toBe(2);
+    });
+
+    it('still answers the admin when the site budget is used up', async () => {
+      missEveryTime();
+      vi.mocked(fetchKlines).mockResolvedValue(mockKlines);
+      vi.mocked(auth).mockResolvedValue({ user: { id: 'admin-1', isAdmin: true } } as never);
+      budget.left = 0;
+      const res = await GET(makeRequest({ symbol: 'BTCUSDT', interval: '1m', startTime: '77' }));
+      expect(res.status).toBe(200);
+    });
+
+    it.each(['BTC:USDT', 'btcusdt', '../ping', 'A'.repeat(31)])(
+      'returns 400 for the symbol %s without asking Binance',
+      async (symbol) => {
+        const res = await GET(makeRequest({ symbol, interval: '1h' }));
+        expect(res.status).toBe(400);
+        expect(cachedFetch).not.toHaveBeenCalled();
+      }
+    );
+
+    it('accepts a dated futures contract', async () => {
+      vi.mocked(cachedFetch).mockResolvedValue(mockKlines);
+      const res = await GET(makeRequest({ symbol: 'BTCUSDT_270326', interval: '1h', market: 'perp' }));
+      expect(res.status).toBe(200);
     });
   });
 });
