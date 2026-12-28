@@ -22,6 +22,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Redis outage:** the site reconnects to Redis for as long as it takes. It used to give up after three tries, and until the next restart it then had no rate limits, no cache and no login.
 - **Registration switch:** `ALLOW_REGISTRATION` now also covers first-time Google and GitHub sign-ins. Existing accounts sign in as before.
 
+### Fixed: shared links show the site's picture
+- **Preview picture:** `metadataBase` is set in `src/app/layout.tsx`, so a link shared from any page carries `https://cryptowithalgo.com/opengraph-image.png`. It was never set, and Next.js then wrote `http://localhost:3000` into the tag. Apps that already saved a link's preview may keep it without a picture for a while.
+- **Track record cache:** the key of the live totals also holds the load time of the re-score, so totals of an earlier load are not shown after `scripts/ops/load-rescore.ts` ran again. Old keys expire by themselves within 24 hours.
+- **Tests:** a setup or cleanup hook has 30 seconds instead of 10 (`vitest.config.ts`). Several test databases that stop at once on a busy disk took longer, and a run without a failed test ended red.
+
 ### Added: anyone can read the lab record, and the site promises only what an account gives
 - **Lab record:** `/research/record` opens without an account, at the same address. A visitor sees it inside the public site, a signed-in user inside the app, where a non-admin's menu now has "Lab record" in the place of the admin's "Research". Every other `/research` page still answers only the admin.
 - **Data:** the page reads two new open routes instead of the admin-only ones. `GET /api/public/lab-record` returns each idea's status, dates, counts, evidence and bar, plus the rejected rule's paper result. `GET /api/public/track-record` (moved from `/api/signals/track-record`) returns the price score totals the panel prints. Neither answer carries the side of a call, weights or open trades, so the current signals stay behind `/api/signals/*`.

@@ -358,6 +358,24 @@ describe('track-record routes with a loaded run', () => {
     expect(await liveKeyAt(midnight + 30 * 60_000)).toMatch(new RegExp(`:${midnight}$`));
   });
 
+  it('reads the live totals again after the run was loaded again under its id', async () => {
+    const liveKey = async () => {
+      mocks.cacheKeys.length = 0;
+      await getSummary(request('/api/public/track-record', CELL));
+      return mocks.cacheKeys.find((key) => key.startsWith('track-record:live:'));
+    };
+    const run = { runId: TRACK_RECORD_RUN_ID };
+    const before = await SignalRescoreRun.findOne(run).lean<{ loadedAt: Date }>();
+    const first = await liveKey();
+    expect(await liveKey()).toBe(first);
+    try {
+      await SignalRescoreRun.updateOne(run, { $set: { loadedAt: new Date(LIVE_SINCE + 9 * DAY) } });
+      expect(await liveKey()).not.toBe(first);
+    } finally {
+      await SignalRescoreRun.updateOne(run, { $set: { loadedAt: before!.loadedAt } });
+    }
+  });
+
   it('leaves a call due before midnight but resolved after it to the next day', async () => {
     // Bar 22 is due at 23:00 on day 2 and resolved at 23:05. Move its resolution past midnight.
     const midnight = LIVE_SINCE + 2 * DAY;
