@@ -30,6 +30,14 @@ test.describe('Landing page (unauthenticated)', () => {
     await expect(h1).toBeVisible();
   });
 
+  test('share pictures point to the public site', async ({ page }) => {
+    test.skip(!process.env.CI, 'next dev always writes its own localhost address, only the production build uses metadataBase');
+    await page.goto('/');
+    for (const tag of ['meta[property="og:image"]', 'meta[name="twitter:image"]']) {
+      await expect(page.locator(tag)).toHaveAttribute('content', /^https:\/\/cryptowithalgo\.com\/opengraph-image\.png/);
+    }
+  });
+
   test('desktop bar shows navigation links, login, and registration links', async ({ page }) => {
     await page.goto('/');
     const banner = page.getByRole('banner');

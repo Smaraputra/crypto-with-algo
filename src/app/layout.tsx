@@ -12,6 +12,8 @@ const outfit = Outfit({
 });
 
 export const metadata: Metadata = {
+  // A constant, not NEXTAUTH_URL: static pages are built without the server's settings.
+  metadataBase: new URL('https://cryptowithalgo.com'),
   title: 'CryptoWithAlgo',
   description:
     'A crypto market tracker with an open research lab: live prices, coin charts, and an open record of trading ideas tested on live data.',

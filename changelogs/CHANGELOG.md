@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed: shared links show the site's picture
+- **Preview picture:** `metadataBase` is set in `src/app/layout.tsx`, so a link shared from any page carries `https://cryptowithalgo.com/opengraph-image.png`. It was never set, and Next.js then wrote `http://localhost:3000` into the tag. Apps that already saved a link's preview may keep it without a picture for a while.
+- **Track record cache:** the key of the live totals also holds the load time of the re-score, so totals of an earlier load are not shown after `scripts/ops/load-rescore.ts` ran again. Old keys expire by themselves within 24 hours.
+- **Tests:** a setup or cleanup hook has 30 seconds instead of 10 (`vitest.config.ts`). Several test databases that stop at once on a busy disk took longer, and a run without a failed test ended red.
+
 ### Security: limits on what one account can do to the site
 - **Watchlists:** the candle sync follows the signal coins and the admin's own strategies and watchlist. Any account's watchlist, or a strategy from before those became an admin feature, used to start a 24-month download per coin that was kept for good. Charts are not affected, they read Binance directly.
 - **Alerts and daily snapshots:** one unknown coin or one malformed portfolio id no longer stops the run for everybody. Both jobs read all spot prices in one call (`src/lib/spot-prices.ts`, same request weight) and leave an unknown coin out. An alert is evaluated and accepted only for a portfolio of the same user. A portfolio with a coin that has no price raises no "value below" alert. Both jobs load holdings without their transactions.
