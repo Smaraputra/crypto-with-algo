@@ -68,7 +68,8 @@ export async function GET(req: NextRequest) {
     const track = cell.symbols.find((s) => s.symbol === symbol) ?? null;
     const until = Math.floor((Date.now() - NEW_DAY_DELAY_MS) / DAY_MS) * DAY_MS;
     const live = await sharedCachedFetch(
-      `track-record:live:${run.runId}:${symbol}:${interval}:${style}:${until}`,
+      // The load time, because the loader writes a new re-score under the same run id.
+      `track-record:live:${run.runId}:${run.loadedAt}:${symbol}:${interval}:${style}:${until}`,
       () =>
         liveTrack(
           { symbol, interval, style, configVersion: run.configVersion },
