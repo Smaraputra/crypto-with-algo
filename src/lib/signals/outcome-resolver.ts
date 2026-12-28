@@ -96,8 +96,7 @@ export async function createPendingOutcomes(
   // the duplicate-key code, mongoose never reaches its validation-error
   // reporting, and the real problem is silently dropped.
   for (const doc of docs) {
-    const validationError = new SignalOutcome(doc).validateSync();
-    if (validationError) throw validationError;
+    await new SignalOutcome(doc).validate();
   }
 
   try {
