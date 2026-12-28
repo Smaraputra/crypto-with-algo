@@ -78,6 +78,22 @@ describe('GET /api/public/lab-counts', () => {
     expect(rawString).not.toMatch(/L[1-4]-|S[1-2]-|N[2-3]-|F1-/);
   });
 
+  it('reads the database once for visitors who arrive together', async () => {
+    vi.mocked(cachedFetch).mockImplementation(async (_key, fn) => fn());
+    vi.mocked(labStatusCounts).mockResolvedValue({ underTest: 12, validated: 0, notStarted: 1, hypotheses: 13 });
+
+    const answers = await Promise.all(Array.from({ length: 20 }, () => GET(makeRequest())));
+    expect(answers.map((res) => res.status)).toEqual(Array(20).fill(200));
+    expect(labStatusCounts).toHaveBeenCalledTimes(1);
+  });
+
+  it('counts each visitor and refuses when the count cannot be read', async () => {
+    vi.mocked(cachedFetch).mockResolvedValue({});
+
+    await GET(makeRequest());
+    expect(rateLimit).toHaveBeenCalledWith(expect.anything(), 'mock-limiter', { failClosed: true });
+  });
+
   it('returns rate limit response when limited', async () => {
     vi.mocked(rateLimit).mockResolvedValue(
       NextResponse.json({ error: 'Too many requests' }, { status: 429 })
@@ -87,6 +103,7 @@ describe('GET /api/public/lab-counts', () => {
     expect(res.status).toBe(429);
     const data = await res.json();
     expect(data.error).toBe('Too many requests');
+    expect(cachedFetch).not.toHaveBeenCalled();
   });
 
   it('uses the public-lab-counts cache key with 300 second TTL', async () => {
