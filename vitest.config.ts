@@ -12,6 +12,9 @@ export default defineConfig({
   test: {
     environment: 'jsdom',
     globals: true,
+    // Stopping a test MongoDB on a busy disk can take longer than the default 10 s
+    // (src/lib/trader/store.db.test.ts drops 544 collections).
+    hookTimeout: 30_000,
     setupFiles: ['./src/test/setup.ts'],
     include: [
       'src/**/*.{test,spec}.{ts,tsx}',
