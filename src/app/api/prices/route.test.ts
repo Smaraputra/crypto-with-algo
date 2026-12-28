@@ -117,5 +117,9 @@ describe('GET /api/prices', () => {
     const answers = await Promise.all(Array.from({ length: 90 }, () => GET(makeRequest())));
     expect(answers.every((res) => res.status === 200)).toBe(true);
     expect(fetchTickers).toHaveBeenCalledTimes(1);
+    const [coins] = vi.mocked(fetchTickers).mock.calls[0];
+    expect(coins).toContain('BTCUSDT');
+    // Above 20 coins Binance counts the request 40 instead of 2.
+    expect(coins!.length).toBeLessThanOrEqual(20);
   });
 });

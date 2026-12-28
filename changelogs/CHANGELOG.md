@@ -27,6 +27,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Site text:** since the admin tier of 2026-11-22 the home, features, how it works and docs pages still offered Cost Check, the backtest, the trade journal, the timeframe summary and the round-trip cost to every account. They now list what an account gives and name the private tools as the owner's. `access-claims.test.tsx` ties that text to the access policy.
 - **Failed load:** the record page no longer prints "0 validated" when its data did not load.
 
+### Changed: the public price list asks Binance only for the coins it shows
+- **`/api/prices`:** 15 coins instead of every coin on Binance, 8 kB instead of 1.9 MB and request weight 2 instead of 80. In the first minute after the update of 2026-12-28 the big download ran into its 10 second limit once, and the route answered 500. The answer itself is unchanged.
+- **Removed coin:** when Binance no longer knows one of the coins, it refuses the whole short list. The route then reads the full list as before.
+
 ### Changed: the trial ledger carries the December entry of the research sandbox
 - **Entry:** `scripts/research/ledger.ts` gains `sandbox-2026-12` with 21,223 trials, the monthly entry of the sandbox search on history before 2025. 6,695 are charged configurations of its run log (`python -m sandbox.runlog charge --month 2026-12`, read 2026-12-25 03:16:59 UTC, no unfinished run, no bad line). 14,528 are scores that two other sessions computed on stored sandbox results, an upper count that the owner chose to count whole on 2026-12-24.
 - **Total:** from 4,537 to 25,760, with `LEDGER_TOTAL` in `src/content/research/catalog.ts` and the lab-counts route test. The home page and the research page show the new total after the next deploy. No catalog line pin moves (the entry stands last).

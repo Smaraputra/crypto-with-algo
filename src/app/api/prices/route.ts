@@ -15,10 +15,7 @@ export async function GET(req: NextRequest) {
   const limited = await rateLimit(req, limiter);
   if (limited) return limited;
   try {
-    const tickers = await sharedCachedFetch('tickers:top', async () => {
-      const all = await fetchTickers();
-      return all.filter((t) => TOP_SYMBOLS.includes(t.symbol));
-    }, 30);
+    const tickers = await sharedCachedFetch('tickers:top', () => fetchTickers(TOP_SYMBOLS), 30);
 
     return NextResponse.json(tickers, {
       headers: {

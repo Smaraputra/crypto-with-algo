@@ -8,10 +8,19 @@ function getBaseUrl(): string {
 
 const FETCH_TIMEOUT_MS = 10_000;
 
-export async function fetchTickers(): Promise<Ticker24h[]> {
-  const res = await fetch(`${getBaseUrl()}/ticker/24hr`, {
+/**
+ * The 24 h figures of every USDT coin, or only of `symbols`. Up to 20 symbols
+ * are a few kB and request weight 2, the full list is 1.9 MB and weight 80.
+ */
+export async function fetchTickers(symbols?: readonly string[]): Promise<Ticker24h[]> {
+  const query = symbols ? `?${new URLSearchParams({ symbols: JSON.stringify(symbols) })}` : '';
+  const res = await fetch(`${getBaseUrl()}/ticker/24hr${query}`, {
     signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
   });
+  // One coin that Binance no longer knows makes it refuse the whole list.
+  if (symbols && res.status === 400) {
+    return (await fetchTickers()).filter((t) => symbols.includes(t.symbol));
+  }
   if (!res.ok) {
     throw new Error(`Failed to fetch tickers: HTTP ${res.status}`);
   }
