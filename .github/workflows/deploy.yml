@@ -22,8 +22,10 @@ jobs:
           username: ${{ secrets.SSH_USER }}
           key: ${{ secrets.SSH_PRIVATE_KEY }}
           # A cold build (a lock file change rebuilds the dependency layer of six images) takes
-          # longer than the default 10 minutes allow on a busy server.
-          command_timeout: 20m
+          # longer than the default 10 minutes allow on a busy server. On 2026-12-28 one took 19m40s, the
+          # limit of 20 minutes cut the start of the new containers in half, and the site was down until
+          # they were started by hand. The limit has to be far above the slowest build.
+          command_timeout: 45m
           script: |
             # Stop at the first failing command, so a failed pull or build fails this job. Without
             # it the job's result was the result of its last command, the image prune, and on
