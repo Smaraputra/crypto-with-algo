@@ -122,6 +122,37 @@ describe('fetchTickers', () => {
 
     await expect(fetchTickers()).rejects.toThrow('fetch failed');
   });
+
+  it('asks Binance only for the coins it is given', async () => {
+    mockFetch.mockResolvedValue(okResponse([{ symbol: 'BTCUSDT', lastPrice: '50000' }]));
+
+    await fetchTickers(['BTCUSDT', 'ETHUSDT']);
+
+    const url = new URL(mockFetch.mock.calls[0][0]);
+    expect(url.pathname).toBe('/api/v3/ticker/24hr');
+    expect(url.searchParams.get('symbols')).toBe('["BTCUSDT","ETHUSDT"]');
+  });
+
+  it('reads the full list when Binance no longer knows one of the coins', async () => {
+    mockFetch.mockResolvedValueOnce(errorResponse(400)).mockResolvedValueOnce(
+      okResponse([
+        { symbol: 'BTCUSDT', lastPrice: '50000' },
+        { symbol: 'XRPUSDT', lastPrice: '2' },
+      ])
+    );
+
+    const result = await fetchTickers(['BTCUSDT', 'GONEUSDT']);
+
+    expect(result.map((t) => t.symbol)).toEqual(['BTCUSDT']);
+    expect(mockFetch.mock.calls[1][0]).toBe('https://proxy.example.com/api/v3/ticker/24hr');
+  });
+
+  it('does not ask again when Binance refuses the server', async () => {
+    mockFetch.mockResolvedValue(errorResponse(429));
+
+    await expect(fetchTickers(['BTCUSDT'])).rejects.toThrow('Failed to fetch tickers: HTTP 429');
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe('fetchKlines', () => {
