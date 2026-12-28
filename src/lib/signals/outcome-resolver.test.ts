@@ -237,6 +237,36 @@ describe('createPendingOutcomes', () => {
     expect(count).toBe(1);
   });
 
+  it('stores none of the batch when one outcome is invalid, and logs no deprecation', async () => {
+    const { createPendingOutcomes, SignalOutcome } = await importModules();
+    const warn = vi.spyOn(process, 'emitWarning').mockImplementation(() => {});
+    const valid = {
+      _id: new mongoose.Types.ObjectId(),
+      symbol: 'BTCUSDT',
+      interval: '1h',
+      tradingStyle: 'day_trading' as const,
+      tier: 'buy' as const,
+      score: 45,
+      configVersion: 3,
+      candleTimestamp: 1_700_000_000_000,
+    };
+
+    try {
+      await expect(
+        createPendingOutcomes([
+          valid,
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          { ...valid, _id: new mongoose.Types.ObjectId(), tier: 'not_a_real_tier' as any },
+        ])
+      ).rejects.toBeInstanceOf(mongoose.Error.ValidationError);
+      expect(await SignalOutcome.countDocuments()).toBe(0);
+      expect(await createPendingOutcomes([valid])).toBe(1);
+      expect(warn.mock.calls.filter(([text]) => String(text).includes('validateSync'))).toEqual([]);
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
   it('writes source composite by default and source llm when asked', async () => {
     const { createPendingOutcomes, SignalOutcome } = await importModules();
 
