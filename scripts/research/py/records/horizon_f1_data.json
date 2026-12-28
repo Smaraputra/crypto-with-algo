@@ -1,0 +1,100 @@
+{
+ "code_commit": "29f8bf28298438999cea6d5ea8f7e93f2d800459",
+ "code_digest": "6bc714d87ed9fc1e3845d6b1f4c41181b6846db132139b007b209260c9b875ca",
+ "disclosure": [
+  "No amendment exists: the signed code digest is unchanged since the code signature of 2026-12-18.",
+  "The run happens on the project's second server, which is used for research only, and not on the recording server (owner's decision of 2026-12-21). For that the files the manifest lists are copied there after this manifest, one day at a time. A day is kept only when its names and sha256 equal the manifest. The copy lies in a folder only root can open, no other container mounts it, and it is deleted after the run.",
+  "As far as this project's records show, no session opened a tape file of the read span before the manifest. Only the hash job and tape-manifest did. The copy reads the files as bytes only. The recorder's state was watched through its heartbeat, its log and gaps.jsonl.",
+  "2026-12-24 16:01 UTC: Docker on the recording server stopped during a stuck image build of another project and every container with it, the tape included. The tape wrote again from 19:05 UTC. It is the longest tape gap after the first read day, see the gap lines.",
+  "2026-12-27 02:28 to 02:29 UTC: the disk reached the tape's floor and the tape paused for 60 seconds. This lies after the last read day.",
+  "The run uses the image of the dry run, with the clean tree attested by environment (HORIZON_GIT_HEAD and HORIZON_TREE_CLEAN=1). Every attempt is listed in the result."
+ ],
+ "gap_lines": {
+  "by_venue_and_reason": {
+   "binance disconnect": 4,
+   "binance stale": 1,
+   "lighter disconnect": 105,
+   "lighter resubscribe": 2438,
+   "lighter stale": 1,
+   "lighter stuck": 895,
+   "tape disk-floor": 2,
+   "tape process-start": 6,
+   "tape sampler-skip": 1
+  },
+  "tape": [
+   {
+    "from_utc": "2026-11-22T02:10:00Z",
+    "reason": "disk-floor",
+    "seconds": 300.2,
+    "to_utc": "2026-11-22T02:15:00Z"
+   },
+   {
+    "from_utc": "2026-11-22T03:30:01Z",
+    "reason": "disk-floor",
+    "seconds": 12428.6,
+    "to_utc": "2026-11-22T06:57:10Z"
+   },
+   {
+    "from_utc": "2026-11-22T13:28:29Z",
+    "reason": "process-start",
+    "seconds": 8.1,
+    "to_utc": "2026-11-22T13:28:37Z"
+   },
+   {
+    "from_utc": "2026-11-22T13:40:01Z",
+    "reason": "process-start",
+    "seconds": 9.0,
+    "to_utc": "2026-11-22T13:40:10Z"
+   },
+   {
+    "from_utc": "2026-11-25T08:24:24Z",
+    "reason": "process-start",
+    "seconds": 15.3,
+    "to_utc": "2026-11-25T08:24:39Z"
+   },
+   {
+    "from_utc": "2026-11-26T03:00:07Z",
+    "reason": "process-start",
+    "seconds": 57.4,
+    "to_utc": "2026-11-26T03:01:05Z"
+   },
+   {
+    "from_utc": "2026-12-11T13:55:06Z",
+    "reason": "process-start",
+    "seconds": 19.3,
+    "to_utc": "2026-12-11T13:55:25Z"
+   },
+   {
+    "from_utc": "2026-12-11T14:49:41Z",
+    "reason": "sampler-skip",
+    "seconds": 0.0,
+    "to_utc": "2026-12-11T14:49:41Z"
+   },
+   {
+    "from_utc": "2026-12-24T16:01:42Z",
+    "reason": "process-start",
+    "seconds": 11017.4,
+    "to_utc": "2026-12-24T19:05:19Z"
+   }
+  ],
+  "total": 3453
+ },
+ "gaps_sha256": "c68eec035261d3b54b6dec807c185fa6aa353bed20a1c1b74736e4f34c32868e",
+ "hash_log_sha256": "412be9a6d8b84d1e41cee1b2d5d47b53973613d7bce51cd1d62db49a46e219c9",
+ "ledger_id": "horizon-f1",
+ "manifest": {
+  "bytes_read_by_the_run": 5504582816,
+  "days": 35,
+  "ended_utc": "2026-12-28T07:08:16Z",
+  "files": 2523,
+  "files_read_by_the_run": 2523,
+  "first_day": "2026-11-22",
+  "image": "crypto-ops:round4-py-02a386b0",
+  "image_id": "sha256:40883de2dd8da1701bd762450262927051343ac04b84946ade15ee94281a24b9",
+  "last_day": "2026-12-26",
+  "started_utc": "2026-12-28T05:21:58Z",
+  "truncated": 0
+ },
+ "manifest_sha256": "8b6a0884fe8ef0f734005dee67d5661620eafa0aece574a4e33080a7db2b1eac",
+ "recorded_utc": "2026-12-28T07:11:12Z"
+}
