@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added: `horizon-f1` registered run read, all three trials FAIL, fast route on Lighter closed
+- **Note for research (rule C11):** the result file holds returns from after 2025-01-01. A session that writes a brief, a plan or a lock takes the verdict from here and does not open the file.
+- **Run:** the one registered run started 2026-12-28T13:22:10Z on the research server and ended 2026-12-29T07:43:35Z with exit 0, first attempt, not resumed. Code `29f8bf28`, lock digest `6bc714d8`, data anchor `d934a2e2` (#293).
+- **Result:** F-5, F-10 and F-30 (a forecast of the Lighter mid price over the next 5, 10 and 30 seconds, traded by a taker order on BTC, ETH and SOL) all FAIL. Clauses (a), (b) and (e) of rule 7 fail in each, the fit gate (d) also fails for F-30. Both data clauses hold, so no trial is inconclusive. By rule 7 the fast route on Lighter is closed for tier 2, and nothing is rerun with other settings.
+- **What it says:** evidence against an edge of about 0.3 bps a trade (0.35 bps for F-30) for this rule on these three coins in these four weeks, and no evidence about other rules, coins or months (the lock's own words on power).
+- **Records:** `scripts/research/py/records/horizon_f1_result.json` (sha256 `398080f4fddf1a2cf6415e7a818bf517a1211d6c7b47574640337ea493bab5b5`, byte for byte as the run wrote it) and `horizon_f1_attempts.jsonl` (sha256 `bb127484`).
+- **Ledger:** no change. The three trials were charged at registration on 2026-11-21.
+- **Clean-up:** the copy of the tape span, the run folder and its container were deleted from the research server on 2026-12-29. The tape itself stays on production.
+
 ### Fixed: a slow build no longer stops an update halfway
 - **Deploy limit:** the deploy job may take 45 minutes instead of 20. On 2026-12-28 a full rebuild took 19 minutes and 40 seconds, the limit ended the job while the new containers were created and not yet started, and the site was down for about 80 seconds until they were started by hand.
 
