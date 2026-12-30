@@ -41,6 +41,7 @@ CASE_UNRUN = 8
 # the research lead without importing the package, `33h-source-pins-9da2eed8.md`. The items, `_judge_cell`, `combine`,
 # `ordered_qualifying`, `complete_runs`, `verify_artifacts`, `build_series` and `_coin_days` are pinned in
 # `test_sandbox_scan_t1.py` and are not repeated.
+# `run_scan` was re-pinned for the code of Amendment 5 (A5.6, approved by the owner 2026-12-13).
 SOURCE_PINS = {
     "evaluate_run": "c3965754119001f9e538f27dbcafcc394e9e0865055f548622aeff068056d6e1",
     "funding_gaps": "fabe2744d0ab9dd70159908740947f49503619be6b62af8d934ba0a44f94c474",
@@ -50,7 +51,7 @@ SOURCE_PINS = {
     "check_registry_counts": "e38fdf99839b0a6428d48a4afb718a62f9d9fd517573437f18f99647c560ac5e",
     "planned_parts": "fc30a5f985d780e58d52b3d8523a8b2a54b554b7378e820497289eb54ccc2c80",
     "trials_of": "37ef23ed887817876a281c895b9cb118ca6ca198e2f1e581540d03c82a5a5dee",
-    "run_scan": "19f4c017efe0fe1191f1509853a2ce051ded7768f6b1033087e9c83390b4bada",
+    "run_scan": "02432593479b5d66c0af9d28d453aa662868a7b14b493f803c5e8cf46372e268",
     "_listed_before": "81e138ae861f6d453133fbaccf338c15c01b2bcfec74372cf485c8c8c10a8249",
     "_closed_patterns": "843ac791a7f9e76cbe45d1e5acdcdc0eb94bc6f4737dd4889c707b322caa1624",
     "probability_qualifies": "1d1ac77d74900113e0e570d0d2a41e1fe267286b858a1cab09234472e8f6f71c",
