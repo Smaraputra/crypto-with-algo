@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security: a Google or GitHub link holds only the link itself
 - **Sign-in data:** the link between an account and Google or GitHub holds the provider, the person's id there and our own user id (`src/lib/auth.ts`). Nothing changes for users.
+- **Privacy page:** section 2.1 names only the provider ID, dated December 31, 2026 (`src/content/legal/PrivacyContent.tsx`).
 - **Tests:** `src/lib/auth-oauth-link.test.ts` plays whole sign-ins through the real sign-in library, with the provider's answers and the database faked.
 
 ### Added: `horizon-f1` registered run read, all three trials FAIL, fast route on Lighter closed
