@@ -135,6 +135,15 @@ async function oauthAccountAllowed(email: string): Promise<boolean> {
   }
 }
 
+/**
+ * What Auth.js keeps of the provider's token answer when it links an OAuth
+ * identity to a user: nothing. By default it stores the access, refresh and ID
+ * token with their scope and expiry, which nothing here ever reads again. The
+ * link itself (provider, the id there, our user id) is added by Auth.js. The
+ * signIn callback runs before this and still gets the fresh token.
+ */
+const keepNoTokens = () => ({});
+
 export const { handlers, auth, signIn, signOut } = NextAuth({
   trustHost: true,
   adapter: MongoDBAdapter(getMongoClient),
@@ -154,10 +163,12 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
     Google({
       clientId: process.env.GOOGLE_CLIENT_ID,
       clientSecret: process.env.GOOGLE_CLIENT_SECRET,
+      account: keepNoTokens,
     }),
     GitHub({
       clientId: process.env.GITHUB_CLIENT_ID,
       clientSecret: process.env.GITHUB_CLIENT_SECRET,
+      account: keepNoTokens,
     }),
   ],
   callbacks: {

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security: a Google or GitHub link holds only the link itself
+- **Sign-in data:** the link between an account and Google or GitHub holds the provider, the person's id there and our own user id (`src/lib/auth.ts`). Nothing changes for users.
+- **Tests:** `src/lib/auth-oauth-link.test.ts` plays whole sign-ins through the real sign-in library, with the provider's answers and the database faked.
+
 ### Added: `horizon-f1` registered run read, all three trials FAIL, fast route on Lighter closed
 - **Note for research (rule C11):** the result file holds returns from after 2025-01-01. A session that writes a brief, a plan or a lock takes the verdict from here and does not open the file.
 - **Run:** the one registered run started 2026-12-28T13:22:10Z on the research server and ended 2026-12-29T07:43:35Z with exit 0, first attempt, not resumed. Code `29f8bf28`, lock digest `6bc714d8`, data anchor `d934a2e2` (#293).
