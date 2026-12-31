@@ -34,7 +34,14 @@ describe('PrivacyContent', () => {
   ];
 
   it('exports the exact last updated date', () => {
-    expect(PRIVACY_LAST_UPDATED).toBe('March 4, 2026');
+    expect(PRIVACY_LAST_UPDATED).toBe('December 31, 2026');
+  });
+
+  it('names the provider ID and no tokens', () => {
+    const { container } = render(<PrivacyContent />);
+
+    expect(screen.getByText('OAuth provider ID')).toBeInTheDocument();
+    expect(container.textContent).not.toMatch(/tokens?\b/i);
   });
 
   it('renders every heading text in order', () => {

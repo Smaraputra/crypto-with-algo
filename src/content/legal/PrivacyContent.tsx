@@ -1,4 +1,4 @@
-export const PRIVACY_LAST_UPDATED = 'March 4, 2026';
+export const PRIVACY_LAST_UPDATED = 'December 31, 2026';
 
 export function PrivacyContent() {
   return (
@@ -22,7 +22,7 @@ export function PrivacyContent() {
           <li>Email address (for email/password registration)</li>
           <li>Password (encrypted and hashed)</li>
           <li>Name and profile information (from OAuth providers like Google or GitHub)</li>
-          <li>OAuth provider ID and access tokens (stored securely)</li>
+          <li>OAuth provider ID</li>
         </ul>
 
         <h3>2.2 Portfolio and Trading Data</h3>
